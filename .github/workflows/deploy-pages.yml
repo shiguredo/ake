@@ -1,0 +1,70 @@
+# サンプル (js/examples) を GitHub Pages へデプロイする
+#
+# - develop への push と、手動の実行で起動する。Markdown だけの更新では起動しない
+# - build ジョブ: サンプルを本番用にビルドし、Pages の成果物としてアップロードする
+#   - 公開先は https://shiguredo.github.io/ake/ であるため、base に /ake/ を指定する
+#   - サンプルは @shiguredo/ake のソースを直接参照するため、先に Wasm の境界のコードを生成する
+# - deploy ジョブ: アップロードした成果物を GitHub Pages へ公開する
+#   - Pages の環境 (github-pages) は、develop からのデプロイだけを許可している。
+#     他のブランチから手動で実行した場合は、このジョブが拒否される
+# - 進行中のデプロイを打ち切ると Pages が中途半端な状態になるため、後から起動した実行は
+#   先の実行が終わるのを待つ (cancel-in-progress: false)
+# - runner:
+#   - build は Rust のビルドを行うため ubuntu-26.04 を使う (ubuntu-slim には Rust がない)
+#   - deploy は ubuntu-slim を使う
+
+name: deploy-pages
+
+on:
+  push:
+    branches:
+      - develop
+    paths-ignore:
+      - "**.md"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: js
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Rust のツールチェーンを用意する
+        run: rustup toolchain install
+      - uses: voidzero-dev/setup-vp@cab1ab9eaff52d4857875f4f2c016e36af8f2c76 # v1.22.0
+        with:
+          working-directory: js
+          node-version: "24"
+          cache: true
+      - uses: ./.github/actions/setup-wasm-bindgen
+      - run: vp run build:wasm
+      - name: サンプルを本番用にビルドする
+        run: vp build examples --base /ake/
+      - uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
+        with:
+          path: js/examples/dist
+
+  deploy:
+    needs: [build]
+    runs-on: ubuntu-slim
+    timeout-minutes: 10
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: GitHub Pages へデプロイする
+        id: deployment
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
