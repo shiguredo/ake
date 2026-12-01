@@ -16,6 +16,10 @@ test("WebRTC の統計情報を溜め込み、DuckDB-Wasm で集計できる", a
   test.skip(browserName === "firefox", "ループバックの WebRTC 接続を確立できない環境がある");
   await page.goto("/index.html");
   await page.waitForFunction(() => "akeTest" in window);
+  // ローカルネットワークへのアクセスが許可されていない環境では、ICE の候補の収集が
+  // 完了せず、ループバックの接続を張れない。CI の macOS のランナーがこれに当たる
+  const loopbackAvailable = await page.evaluate(() => window.akeTest.loopbackAvailable());
+  test.skip(!loopbackAvailable, "ICE の候補を収集できない環境がある");
   // WebKit は、テストを実行するたびに OPFS の内容が残る。テストごとにディレクトリの名前を
   // 変え、前回のテストのセグメントを読み込まないようにする
   const directory = storeDirectory("webrtc");

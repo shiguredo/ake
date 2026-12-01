@@ -493,6 +493,26 @@ const api: AkeTestApi = {
     return [...droppedReasons];
   },
 
+  async loopbackAvailable(): Promise<boolean> {
+    const peer = new RTCPeerConnection();
+    try {
+      const { promise: gathered, resolve: resolveGathered } = Promise.withResolvers<boolean>();
+      const timer = setTimeout(() => {
+        resolveGathered(false);
+      }, CHANNEL_OPEN_TIMEOUT_MS);
+      peer.addEventListener("icecandidate", (event) => {
+        // 候補が 1 つでも集まれば、ループバックの接続を張れる見込みがある
+        clearTimeout(timer);
+        resolveGathered(event.candidate !== null);
+      });
+      peer.createDataChannel("probe");
+      await peer.setLocalDescription(await peer.createOffer());
+      return await gathered;
+    } finally {
+      peer.close();
+    }
+  },
+
   async collectWebRtcStats(options: WebRtcCollectOptions): Promise<WebRtcTally> {
     const table = requireStore().table("webrtc-stats", WEBRTC_STATS_SCHEMA);
 

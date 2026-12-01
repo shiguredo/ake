@@ -107,6 +107,14 @@ export interface AkeTestApi {
   readonly droppedRows: () => number;
   /** 行を保存できずに捨てた理由を、知らされた順に返す */
   readonly droppedReasons: () => string[];
+  /**
+   * この環境で ICE の候補を収集できるかどうかを返す
+   *
+   * ループバックの WebRTC 接続を張れるかどうかを、接続を張る前に確かめるために使う。
+   * macOS の CI のように、ローカルネットワークへのアクセスが許可されていない環境では、
+   * 候補の収集が完了しない。
+   */
+  readonly loopbackAvailable: () => Promise<boolean>;
   /** ループバックの WebRTC 接続を張り、getStats() の結果をテーブル webrtc-stats へ溜める */
   readonly collectWebRtcStats: (options: WebRtcCollectOptions) => Promise<WebRtcTally>;
 }
