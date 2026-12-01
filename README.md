@@ -182,6 +182,14 @@ await connection.close();
 
 スキーマの違うファイルが混ざっている場合は、`read_parquet(..., union_by_name = true)` を指定してください。スキーマはファイルごとに決まります。
 
+## サンプル
+
+<https://shiguredo.github.io/ake/> で、サンプルをブラウザから試せます。
+
+WebRTC の統計情報を Parquet ファイルに溜め、DuckDB-Wasm で集計します。データはブラウザの外へ送りません。
+
+ソースコードは [js/examples/](js/examples) にあります。
+
 ## ライセンス
 
 Apache License 2.0
