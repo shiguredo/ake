@@ -1,6 +1,6 @@
 {
   "name": "@shiguredo/ake",
-  "version": "2026.0.0",
+  "version": "2026.1.0-canary.0",
   "description": "Append-only Storage Engine for Browsers",
   "keywords": [
     "opfs",
