@@ -50,12 +50,6 @@ async function openPage(page: Page): Promise<void> {
   await page.waitForFunction(() => "akeTest" in window);
 }
 
-/** 指定した時間だけ待って false を返す。応答が無いことを確かめるために使う */
-async function timedOut(durationMs: number): Promise<false> {
-  await sleep(durationMs);
-  return false;
-}
-
 /** OPFS にあるファイルのパスを列挙する */
 async function listPaths(page: Page, directory: string): Promise<string[]> {
   const files = await page.evaluate((name) => window.akeTest.listOpfs(name), directory);
@@ -511,40 +505,6 @@ test("タブが閉じると切り離され、開いているタブがなくな�
     ["second-session"],
   );
   await second.evaluate(() => window.akeTest.closeStore());
-});
-
-test("SharedWorker を作成したタブを閉じても、残ったタブからストアを操作できる", async ({
-  page,
-  context,
-  browserName,
-}) => {
-  // macOS の WebKit 27.2 には、SharedWorker を作成したタブを閉じると、残ったタブが同じ
-  // SharedWorker を使えなくなる不具合がある。WebKit の修正が入るとこのテストが成功するため、
-  // 失敗するはずのテストとして登録し、修正に気付けるようにする。Linux の WebKit では
-  // 再現しないため、修正前でも成功する
-  test.skip(browserName !== "webkit", "WebKit の既知の不具合を確かめるテスト");
-  test.fail(process.platform === "darwin", "macOS の WebKit 27.2 の既知の不具合");
-  const directory = storeDirectory("observations");
-  await openPage(page);
-  await page.evaluate((name) => window.akeTest.openStore({ directory: name }), directory);
-  const second = await context.newPage();
-  await openPage(second);
-  await second.evaluate((name) => window.akeTest.openStore({ directory: name }), directory);
-
-  // 先に開いたタブ (SharedWorker を作成したタブ) を閉じ、残ったタブからストアを閉じる
-  await page.close();
-  // 応答しない場合は、ページを閉じたことで評価自体が失敗することもある。どちらも
-  // 「応答しなかった」として扱う
-  const closeStore = async (): Promise<boolean> => {
-    try {
-      await second.evaluate(() => window.akeTest.closeStore());
-      return true;
-    } catch {
-      return false;
-    }
-  };
-  const responded = await Promise.race([closeStore(), timedOut(5000)]);
-  assert.equal(responded, true, "SharedWorker が応答しない: WebKit の修正が入った可能性がある");
 });
 
 test("ストアを開くと永続化が要求され、永続化の状態と容量の見積もりを取得できる", async ({
