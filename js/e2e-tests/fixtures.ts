@@ -9,9 +9,10 @@
 // コンテキストを作る。WebKit は、テストごとに一時的なユーザーデータディレクトリを持つ
 // 永続コンテキストを作る。どちらも、テストごとに OPFS の内容が独立する。
 
+import { execFileSync } from "node:child_process";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 
 import { test as base, webkit } from "@playwright/test";
 import type {
@@ -39,6 +40,8 @@ interface WorkerFixtures {
    * よう、関数にしてある。
    */
   browserProvider: () => Promise<Browser>;
+  /** ワーカーの終了時に、残った WebKit のプロセスを片付ける */
+  strayWebKitProcessCleanup: void;
 }
 
 /** コンテキストの設定を組み立てるときに使う値 */
@@ -79,6 +82,70 @@ function contextOptions(values: ContextOptionValues): BrowserContextOptions {
   return options;
 }
 
+/** ps の 1 行 (プロセス ID、親のプロセス ID、コマンド) */
+const PROCESS_LINE = /^\s*(?<pid>\d+)\s+(?<parent>\d+)\s+(?<command>.*)$/u;
+
+/** プロセスを強制終了する。既に終了している場合は何もしない */
+function killProcess(pid: number): void {
+  try {
+    process.kill(pid, "SIGKILL");
+  } catch {
+    // 既に終了している場合は、片付ける必要がない
+  }
+}
+
+/**
+ * 終了せずに残った WebKit のプロセスを終了させる
+ *
+ * WebKit の補助プロセスが終了せず、標準入出力のパイプを握ったままになることがある。
+ * パイプが閉じないと Playwright のワーカーのプロセスが終了できず、テストがすべて成功して
+ * いても、ランナーが待ち時間の後にワーカーを強制終了してジョブが失敗する。macOS 27 の
+ * ランナーで再現した。テストはすべて終わっているため、残ったプロセスは終了させてよい。
+ *
+ * ブラウザ本体と補助プロセスの実行ファイルは、同じディレクトリの下にある。このワーカーの
+ * 子孫だけを対象にし、他のワーカーのブラウザを巻き込まないようにする。
+ */
+function terminateStrayWebKitProcesses(): void {
+  const root = dirname(webkit.executablePath());
+  let listing: string;
+  try {
+    listing = execFileSync("ps", ["-eo", "pid=,ppid=,command="], { encoding: "utf8" });
+  } catch {
+    // ps を実行できない環境では、片付けずにそのまま終わる
+    return;
+  }
+  /** 親のプロセス ID から、子のプロセスの一覧を引けるようにする */
+  const children = new Map<number, { readonly pid: number; readonly command: string }[]>();
+  for (const line of listing.split("\n")) {
+    const groups = PROCESS_LINE.exec(line)?.groups;
+    const pid = groups?.["pid"];
+    const parent = groups?.["parent"];
+    const command = groups?.["command"];
+    if (pid !== undefined && parent !== undefined && command !== undefined) {
+      const parentId = Number(parent);
+      const entry = { pid: Number(pid), command };
+      const siblings = children.get(parentId);
+      if (siblings === undefined) {
+        children.set(parentId, [entry]);
+      } else {
+        siblings.push(entry);
+      }
+    }
+  }
+  const pending = [process.pid];
+  while (pending.length > 0) {
+    const parent = pending.pop();
+    if (parent !== undefined) {
+      for (const child of children.get(parent) ?? []) {
+        pending.push(child.pid);
+        if (child.command.includes(root)) {
+          killProcess(child.pid);
+        }
+      }
+    }
+  }
+}
+
 /**
  * テストが作ったストアのディレクトリを、OPFS から削除する
  *
@@ -116,6 +183,17 @@ async function removeStoreDirectories(
 }
 
 export const test = base.extend<TestFixtures, WorkerFixtures>({
+  strayWebKitProcessCleanup: [
+    async ({ browserName }, use) => {
+      await use();
+      // Linux の WebKit では、ワーカーが終了しない問題は起きていない
+      if (browserName === "webkit" && process.platform === "darwin") {
+        terminateStrayWebKitProcesses();
+      }
+    },
+    { scope: "worker", auto: true },
+  ],
+
   browserProvider: [
     async ({ playwright, browserName, headless, launchOptions }, use) => {
       let browser: Browser | undefined;
