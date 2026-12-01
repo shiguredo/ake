@@ -133,7 +133,7 @@ jobs:
             install: webkit
             projects: --project=webkit
           - browser: webkit-macos
-            os: macos-latest
+            os: xcode-27
             install: webkit
             projects: --project=webkit
     defaults:
