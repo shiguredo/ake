@@ -1,12 +1,15 @@
 # GitHub Actions によるリリース
 #
-# - タグの push をトリガーに、GitHub Release を作成し、ake を crates.io へ、@shiguredo/ake を npm へ
-#   公開する。ake と @shiguredo/ake は、常に同じバージョンでリリースする
+# - タグの push をトリガーに、GitHub Release を作成し、ake を crates.io へ公開し、@shiguredo/ake を
+#   npm の承認待ちにする。ake と @shiguredo/ake は、常に同じバージョンでリリースする
+# - npm は staged publishing を使う。このワークフローは npm stage publish で承認待ちにするまでを
+#   行い、メンテナーが npmjs.com か npm stage approve で、二要素認証を通して承認すると公開される
+#   - trusted publisher の設定で、npm publish による直接の公開を許可していない
 # - タグは canary.py が付ける。タグの名前は、バージョンそのものである (例: 2026.1.0-canary.1)
 # - verify ジョブ: タグの名前が、Cargo.toml と js/package.json のバージョンと一致することを
-#   確かめる。一致しない場合は、何も公開しない
+#   確かめる。一致しない場合は、何も公開せず、承認待ちにもしない
 # - canary を含むタグは、GitHub Release では prerelease として、npm では canary タグとして扱う
-# - crates.io と npm への公開は、どちらも trusted publishing (OIDC) を使うため、
+# - crates.io への公開と npm の承認待ちは、どちらも trusted publishing (OIDC) を使うため、
 #   id-token: write を要求する。トークンをシークレットとして持たない
 #   - crates.io は environment: release を要求する
 # - runner:
@@ -114,7 +117,7 @@ jobs:
           if-no-files-found: error
 
   npm-publish-canary:
-    name: "@shiguredo/ake を npm へ公開する (canary)"
+    name: "@shiguredo/ake を npm の承認待ちにする (canary)"
     needs: [npm-build]
     if: ${{ contains(github.ref_name, 'canary') }}
     runs-on: ubuntu-slim
@@ -139,13 +142,14 @@ jobs:
       # npm は公開するディレクトリの README だけをパッケージに含めるため、
       # リポジトリのルートの README をコピーする
       - run: cp ../README.md README.md
-      # trusted publishing には、新しい npm が必要である
+      # npm stage と trusted publishing には、新しい npm (11.15.0 以降) が必要である
       - run: npm install -g npm@latest
-      # 配布物は展開済みであり、公開時にスクリプトを走らせる必要はない
-      - run: npm publish --tag canary --ignore-scripts
+      # 配布物は展開済みであり、スクリプトを走らせる必要はない。
+      # タグは承認待ちにするときに決まり、後から変えられない
+      - run: npm stage publish --tag canary --ignore-scripts
 
   npm-publish:
-    name: "@shiguredo/ake を npm へ公開する"
+    name: "@shiguredo/ake を npm の承認待ちにする"
     needs: [npm-build]
     if: ${{ !contains(github.ref_name, 'canary') }}
     runs-on: ubuntu-slim
@@ -170,10 +174,10 @@ jobs:
       # npm は公開するディレクトリの README だけをパッケージに含めるため、
       # リポジトリのルートの README をコピーする
       - run: cp ../README.md README.md
-      # trusted publishing には、新しい npm が必要である
+      # npm stage と trusted publishing には、新しい npm (11.15.0 以降) が必要である
       - run: npm install -g npm@latest
-      # 配布物は展開済みであり、公開時にスクリプトを走らせる必要はない
-      - run: npm publish --ignore-scripts
+      # 配布物は展開済みであり、スクリプトを走らせる必要はない
+      - run: npm stage publish --ignore-scripts
 
   # Slack への通知は、通知先のチャンネルのシークレット (SLACK_CHANNEL) を登録するまで止めておく
   # slack-notify:
