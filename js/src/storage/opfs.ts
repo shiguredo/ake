@@ -14,6 +14,10 @@
 // Living Standard であり、節番号と内容は将来変更される可能性がある。
 // FileSystemFileHandle.move() はこの仕様にまだ含まれておらず、ブラウザごとの実装に
 // 依存している。仕様に取り込まれる際に、挙動が変更される可能性がある。
+//
+// move() の引数もブラウザごとに異なる。WebKit は移動先の親ディレクトリと新しい名前の
+// 2 つを必須とするが、Chromium と Firefox は新しい名前だけでも受け付ける。どのブラウザでも
+// 動くよう、常に 2 つを渡す。
 
 import type { FileEntry } from "../wasm.ts";
 import type { StorageBackend } from "./backend.ts";
@@ -23,7 +27,7 @@ const SEPARATOR = "/";
 
 /** 名前を変える機能を持つファイルのハンドル */
 interface MovableFileHandle extends FileSystemFileHandle {
-  readonly move: (name: string) => Promise<void>;
+  readonly move: (parent: FileSystemDirectoryHandle, name: string) => Promise<void>;
 }
 
 /** ファイルのハンドルが名前を変える機能を持つかどうかを判定する */
@@ -33,6 +37,8 @@ function isMovable(handle: FileSystemFileHandle): handle is MovableFileHandle {
 
 /** 書き込みのために開いているファイル */
 interface OpenFile {
+  /** ファイルがあるディレクトリ。move() で移動先の親として渡す */
+  readonly directory: FileSystemDirectoryHandle;
   readonly handle: FileSystemFileHandle;
   /**
    * 書き込み用のストリーム
@@ -81,7 +87,7 @@ export class OpfsStorage implements StorageBackend {
     const handle = await directory.getFileHandle(name, { create: true });
     // 同じパスのファイルが残っていた場合に備えて、既存の中身は引き継がない
     const stream = await handle.createWritable({ keepExistingData: false });
-    this.#openFiles.set(path, { handle, stream });
+    this.#openFiles.set(path, { directory, handle, stream });
   }
 
   async write(path: string, offset: number, bytes: Uint8Array): Promise<void> {
@@ -128,7 +134,8 @@ export class OpfsStorage implements StorageBackend {
     if (!isMovable(file.handle)) {
       throw new Error("FileSystemFileHandle.move is not supported in this browser");
     }
-    await file.handle.move(target.name);
+    // WebKit は親ディレクトリを要求するため、Chromium と Firefox にも 2 つを渡す
+    await file.handle.move(file.directory, target.name);
   }
 
   async read(path: string): Promise<Uint8Array> {
