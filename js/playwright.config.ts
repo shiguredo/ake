@@ -1,0 +1,85 @@
+import { defineConfig, devices } from "@playwright/test";
+
+/** テストページを配信する開発サーバーのポートの既定値 */
+const DEFAULT_PORT = 5179;
+
+// 既定のポートが使われている環境では、環境変数で別のポートを指定する。
+// 開発サーバーは strictPort で起動するため、使われているポートを指定した場合は
+// 別のアプリを相手にテストすることなく起動に失敗する。
+const port = Number(process.env["AKE_E2E_PORT"] ?? DEFAULT_PORT);
+const baseURL = `http://localhost:${port}`;
+
+// 配布用のビルド (dist) を使ってビルドしたテストページは、次のポートで配信する
+const productionPort = port + 1;
+const productionBaseURL = `http://localhost:${productionPort}`;
+
+export default defineConfig({
+  testDir: "e2e-tests",
+  testMatch: /.*\.spec\.ts$/u,
+  // OPFS と Web Locks はブラウザのコンテキストごとに独立しているため、並列に実行できる
+  fullyParallel: true,
+  forbidOnly: true,
+  retries: 0,
+  reporter: "list",
+  // DuckDB-Wasm の初期化と WebRTC の接続に時間がかかる
+  timeout: 60_000,
+  use: {
+    baseURL,
+  },
+  projects: [
+    {
+      name: "chromium",
+      use: {
+        ...devices["Desktop Chrome"],
+        launchOptions: {
+          // ループバックの WebRTC 接続で、mDNS によるローカルアドレスの隠蔽に依存しないようにする
+          args: ["--disable-features=WebRtcHideLocalIpsWithMdns"],
+        },
+      },
+    },
+    {
+      name: "firefox",
+      use: {
+        ...devices["Desktop Firefox"],
+        launchOptions: {
+          firefoxUserPrefs: {
+            // 同じページの中で 2 つの接続をつなぐ (ループバック) ため、ループバックアドレスの
+            // ICE 候補を許可し、ローカルアドレスの mDNS による隠蔽を無効にする
+            "media.peerconnection.ice.loopback": true,
+            "media.peerconnection.ice.obfuscate_host_addresses": false,
+          },
+        },
+      },
+    },
+    {
+      // 配布用のビルド (dist) を取り込んで本番用にビルドしたテストページを相手にする。
+      // 利用側のバンドラーが、配布物のワーカーと .wasm を扱えることを確かめる
+      name: "chromium-production",
+      use: {
+        ...devices["Desktop Chrome"],
+        baseURL: productionBaseURL,
+        launchOptions: {
+          args: ["--disable-features=WebRtcHideLocalIpsWithMdns"],
+        },
+      },
+    },
+  ],
+  webServer: [
+    {
+      command: `vp dev e2e-tests --port ${port} --strictPort`,
+      url: `${baseURL}/index.html`,
+      // 起動済みのサーバーが別のアプリだった場合に、それを相手にテストしてしまわないようにする
+      reuseExistingServer: false,
+      timeout: 60_000,
+    },
+    {
+      // 配布用のビルド (dist) をパッケージとして取り込み、テストページを本番用にビルドして
+      // 配信する。先に vp run build で dist を作っておく必要がある
+      command: `vp build e2e-tests && vp preview e2e-tests --port ${productionPort} --strictPort`,
+      env: { AKE_E2E_DIST: "1" },
+      url: `${productionBaseURL}/index.html`,
+      reuseExistingServer: false,
+      timeout: 120_000,
+    },
+  ],
+});

@@ -1,0 +1,183 @@
+//! エンジンが返すエラーを定義する。
+
+use alloc::string::String;
+
+use crate::id::{OperationId, TableId};
+
+/// `ake` の操作が返すエラー。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Error {
+    /// テーブル名またはセッション名として使えない名前である。
+    ///
+    /// 1 バイト以上 64 バイト以下の ASCII 英数字・`_`・`-` だけが使える。
+    InvalidName {
+        /// 拒否した名前。
+        name: String,
+    },
+    /// 同じ名前のテーブルが既にある。
+    DuplicateTable {
+        /// 重複しているテーブル名。
+        name: String,
+    },
+    /// 存在しないテーブルを指定した。
+    UnknownTable {
+        /// 指定されたテーブルの ID。
+        table: TableId,
+    },
+    /// 起動時の復旧が完了していない、または復旧に失敗している。
+    NotReady,
+    /// 完了していない書き込みが上限を超えているため、行を追加できない。
+    ///
+    /// 追加しようとしたバッチは取り込まれていない。
+    Backpressure {
+        /// 完了していない書き込みのバイト数。
+        pending_bytes: u64,
+        /// 完了していない書き込みのバイト数の上限。
+        limit: u64,
+    },
+    /// テーブルのセグメントの連番を使い切ったため、新しいセグメントを開けない。
+    ///
+    /// 連番は符号なし 64 bit 整数であり、同じセッション名で最大の連番を持つセグメントが
+    /// 既にある場合に発生する。追加しようとしたバッチは取り込まれていない。
+    SequenceExhausted {
+        /// 連番を使い切ったテーブルの ID。
+        table: TableId,
+    },
+    /// 依頼していない、または既に結果を受け取った I/O 操作の結果を通知された。
+    UnknownOperation {
+        /// 通知された操作の ID。
+        operation: OperationId,
+    },
+    /// I/O 操作の種類に合わない形式で結果を通知された。
+    ///
+    /// ファイルの列挙の成功を [`crate::event::Event::IoCompleted`] で通知した場合や、
+    /// 列挙以外の操作の成功を [`crate::event::Event::Listed`] で通知した場合に発生する。
+    UnexpectedEvent {
+        /// 通知された操作の ID。
+        operation: OperationId,
+    },
+    /// JSON として解釈できない。
+    InvalidJson {
+        /// 問題が見つかった位置 (テキストの先頭からのバイト数)。
+        position: usize,
+        /// パーサーのエラーメッセージ。
+        message: String,
+    },
+    /// JSON の数値が、保存できる範囲を超えている。
+    ///
+    /// 整数は 10 進数で 38 桁まで、小数と指数表記は 64 bit 浮動小数点数の有限の値まで保存できる。
+    JsonNumberOutOfRange {
+        /// 数値の位置 (テキストの先頭からのバイト数)。
+        position: usize,
+    },
+    /// JSON のオブジェクトが同じキーを 2 つ以上持っている。
+    DuplicateJsonKey {
+        /// オブジェクトの位置 (テキストの先頭からのバイト数)。
+        position: usize,
+        /// 重複しているキー。
+        key: String,
+    },
+    /// 型付きのカラムへ写す JSON が、オブジェクトではない。
+    JsonNotObject {
+        /// 値の位置 (テキストの先頭からのバイト数)。
+        position: usize,
+    },
+    /// NULL を許容しないカラムへ写す値が、JSON にない。
+    ///
+    /// キーがない場合と、値が `null` の場合に発生する。
+    JsonValueMissing {
+        /// 写す先のカラム名。
+        column: String,
+        /// 値を探した JSON のキー。
+        key: String,
+    },
+    /// JSON の値の種類が、写す先のカラムのデータ型に合わない。
+    JsonTypeMismatch {
+        /// 写す先のカラム名。
+        column: String,
+        /// 値の位置 (テキストの先頭からのバイト数)。
+        position: usize,
+    },
+    /// JSON の値を時刻として解釈できない。
+    ///
+    /// カラムに指定した表記に合わない場合、存在しない日付や時刻の場合、保存できる範囲を
+    /// 超えている場合に発生する。
+    InvalidJsonTimestamp {
+        /// 写す先のカラム名。
+        column: String,
+        /// 値の位置 (テキストの先頭からのバイト数)。
+        position: usize,
+    },
+    /// セグメントのエンコードに失敗した。
+    Parquet {
+        /// エンコーダーが返したエラー。
+        error: crate::parquet::error::Error,
+    },
+}
+
+impl core::fmt::Display for Error {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Error::InvalidName { name } => write!(f, "invalid name: name={name:?}"),
+            Error::DuplicateTable { name } => write!(f, "table already exists: name={name:?}"),
+            Error::UnknownTable { table } => write!(f, "unknown table: id={}", table.get()),
+            Error::NotReady => write!(f, "engine is not ready"),
+            Error::Backpressure {
+                pending_bytes,
+                limit,
+            } => write!(
+                f,
+                "too many pending writes: pending_bytes={pending_bytes}, limit={limit}"
+            ),
+            Error::SequenceExhausted { table } => {
+                write!(f, "segment sequence exhausted: table={}", table.get())
+            }
+            Error::UnknownOperation { operation } => {
+                write!(f, "unknown operation: id={}", operation.get())
+            }
+            Error::UnexpectedEvent { operation } => {
+                write!(f, "unexpected event for operation: id={}", operation.get())
+            }
+            Error::InvalidJson { position, message } => {
+                write!(f, "invalid json: position={position}, message={message}")
+            }
+            Error::JsonNumberOutOfRange { position } => {
+                write!(f, "json number is out of range: position={position}")
+            }
+            Error::DuplicateJsonKey { position, key } => {
+                write!(
+                    f,
+                    "json object key is duplicated: position={position}, key={key:?}"
+                )
+            }
+            Error::JsonNotObject { position } => {
+                write!(f, "json value is not an object: position={position}")
+            }
+            Error::JsonValueMissing { column, key } => {
+                write!(f, "json value is missing: column={column:?}, key={key:?}")
+            }
+            Error::JsonTypeMismatch { column, position } => {
+                write!(
+                    f,
+                    "json value does not match the column type: column={column:?}, position={position}"
+                )
+            }
+            Error::InvalidJsonTimestamp { column, position } => {
+                write!(
+                    f,
+                    "json value is not a valid timestamp: column={column:?}, position={position}"
+                )
+            }
+            Error::Parquet { error } => write!(f, "parquet encoder error: {error}"),
+        }
+    }
+}
+
+impl core::error::Error for Error {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        match self {
+            Error::Parquet { error } => Some(error),
+            _ => None,
+        }
+    }
+}

@@ -1,0 +1,28 @@
+packages:
+  # Playwright の E2E テストで使うテストページ (e2e-tests/vite.config.ts)
+  - e2e-tests
+  # ベンチマークで使うページ (benchmarks/vite.config.ts)
+  - benchmarks
+  # ブラウザで動かすサンプル (examples/vite.config.ts)
+  - examples
+
+overrides:
+  # vite と vitest を vite-plus 同梱の実体 1 つに統一する。
+  # vite-plus-core は vite-plus と対になる版でリリースされるため、
+  # vite-plus を更新するときは catalog の vite と vitest も揃えること。
+  vite@*: "catalog:"
+  vitest@*: "catalog:"
+
+allowBuilds:
+  esbuild: true
+
+peerDependencyRules:
+  allowAny:
+    - vitest
+  allowedVersions:
+    vitest: "*"
+
+catalog:
+  vite: npm:@voidzero-dev/vite-plus-core@8.3.8001
+  vitest: 5.1.1
+  vite-plus: 1.8.0

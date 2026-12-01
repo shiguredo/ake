@@ -1,0 +1,196 @@
+//! `ake` の `parquet::reader` モジュールの Property-Based Testing。
+//!
+//! エンコーダーが書いたファイルを Reader で読み戻し、追加した内容と一致することを確かめる。
+//! 読み戻した内容を書き直したファイルも、公式の Reader で同じ内容として読めることを確かめる。
+
+use std::cell::Cell as Counter;
+
+use ake::parquet::column::ColumnBatch;
+use ake::parquet::compression::Compression;
+use ake::parquet::encoder::{EncoderOptions, ParquetEncoder};
+use ake::parquet::error::Error;
+use ake::parquet::reader::ParquetReader;
+use ake::parquet::schema::{DataType, Field, Schema};
+use pbt::parquet_reader::{self, Cell};
+
+use super::encoder::{sample_batch, sample_field};
+
+/// 操作の重み (追加・Row Group の確定)。
+const OPERATION_WEIGHTS: [u32; 2] = [3, 1];
+
+/// バッチのカラムごとの値を、行ごとの比較用の値として `cells` の末尾へ足す。
+fn extend_cells(cells: &mut [Vec<Option<Cell>>], batch: &ColumnBatch) {
+    for (cells, column) in cells.iter_mut().zip(batch.columns()) {
+        cells.extend(parquet_reader::cells(column));
+    }
+}
+
+/// エンコーダーが書いたファイルを読み戻すと、追加した内容に戻る。
+///
+/// - スキーマ (カラム名、データ型、NULL を許容するかどうか) が一致する
+/// - Row Group の区切りと、行ごとの値と NULL が一致する。浮動小数点数は NaN や符号付きゼロも
+///   同じビット列に戻る
+/// - NULL を許容するカラムは有効フラグを持ち、許容しないカラムは持たない
+/// - 行数の上限を Row Group の行数より小さくすると、読まずに拒否する
+/// - 読み戻した内容を 1 つの Row Group として書き直したファイルを、公式の Reader が
+///   同じ内容として読める
+#[test]
+fn prop_reader_restores_what_the_encoder_wrote() -> noprop::TestResult {
+    let seed = noprop::seed_from_env_or_time("AKE_PBT_SEED")?;
+    let mut runner = noprop::Runner::new(seed);
+
+    // 以下の計数は、対象の領域に実際に到達して検証できたことを確かめるためのものである
+    let empty_files = Counter::new(0usize);
+    let multi_row_group_files = Counter::new(0usize);
+    let zstd_files = Counter::new(0usize);
+    let uncompressed_files = Counter::new(0usize);
+    let null_chunks = Counter::new(0usize);
+    let variant_chunks = Counter::new(0usize);
+    let rewritten_files = Counter::new(0usize);
+
+    runner.run(256, |ctx| {
+        // カラム数 16 は、Footer のリストの長さが 1 バイトに収まらなくなる境界を越える
+        let column_count =
+            noprop::sample_with_boundaries(ctx, &[1, 16], noprop::Ratio::one_nth(5), |ctx| {
+                noprop::sample_usize_in(ctx, 1..=5)
+            });
+        let fields: Vec<Field> = (0..column_count)
+            .map(|index| sample_field(ctx, index))
+            .collect();
+        let schema = Schema::new(fields.clone())?;
+        let options = EncoderOptions {
+            statistics: noprop::sample_bool(ctx),
+            compression: noprop::sample_choice(
+                ctx,
+                &[Compression::Zstd, Compression::Uncompressed],
+            ),
+            ..EncoderOptions::default()
+        };
+        let mut encoder = ParquetEncoder::new(schema.clone(), options);
+
+        // Row Group ごとの、カラムごとの値
+        let mut expected: Vec<Vec<Vec<Option<Cell>>>> = Vec::new();
+        let mut current: Vec<Vec<Option<Cell>>> = vec![Vec::new(); fields.len()];
+        let steps = noprop::sample_usize_in(ctx, 0..=8);
+        for _ in 0..steps {
+            if noprop::sample_weighted_index(ctx, &OPERATION_WEIGHTS) == 0 {
+                let batch = sample_batch(ctx, &fields)?;
+                encoder.append_batch(&batch)?;
+                extend_cells(&mut current, &batch);
+            } else {
+                encoder.flush_row_group()?;
+                // 行のない Row Group は書かれない
+                if !current[0].is_empty() {
+                    expected.push(std::mem::replace(
+                        &mut current,
+                        vec![Vec::new(); fields.len()],
+                    ));
+                }
+            }
+        }
+        encoder.finish()?;
+        if !current[0].is_empty() {
+            expected.push(current);
+        }
+        let bytes = encoder.drain();
+
+        let reader = ParquetReader::new(&bytes)?;
+        assert_eq!(reader.schema(), &schema);
+        assert_eq!(reader.num_row_groups(), expected.len());
+        let total_rows: usize = expected.iter().map(|row_group| row_group[0].len()).sum();
+        assert_eq!(reader.num_rows(), total_rows as u64);
+
+        // 読み戻した内容を、1 つの Row Group として書き直す
+        let mut rewriter = ParquetEncoder::new(reader.schema().clone(), options);
+        for (index, expected_columns) in expected.iter().enumerate() {
+            let rows = expected_columns[0].len();
+            // 行数の上限が足りなければ、読まずに拒否する
+            assert_eq!(
+                reader.read_row_group(index, rows - 1).err(),
+                Some(Error::TooManyRows {
+                    rows: rows as u64,
+                    limit: rows - 1
+                })
+            );
+            let batch = reader.read_row_group(index, rows)?;
+            assert_eq!(batch.num_rows(), rows);
+            assert_eq!(batch.columns().len(), fields.len());
+            for ((column, cells), field) in
+                batch.columns().iter().zip(expected_columns).zip(&fields)
+            {
+                assert_eq!(
+                    &parquet_reader::cells(column),
+                    cells,
+                    "値が一致しない: {}",
+                    field.name()
+                );
+                assert_eq!(column.validity().is_some(), field.is_nullable());
+                if cells.iter().any(Option::is_none) {
+                    null_chunks.set(null_chunks.get() + 1);
+                }
+                if field.data_type() == DataType::Variant && cells.iter().any(Option::is_some) {
+                    variant_chunks.set(variant_chunks.get() + 1);
+                }
+            }
+            rewriter.append_batch(&batch)?;
+        }
+        // 存在しない Row Group は読めない
+        assert_eq!(
+            reader.read_row_group(expected.len(), usize::MAX).err(),
+            Some(Error::RowGroupOutOfRange {
+                index: expected.len(),
+                count: expected.len()
+            })
+        );
+
+        // 書き直したファイルを、公式の Reader が同じ内容として読める
+        rewriter.finish()?;
+        let rewritten = parquet_reader::read(rewriter.drain())?;
+        assert_eq!(rewritten.num_rows, total_rows as u64);
+        assert_eq!(rewritten.row_groups.len(), usize::from(total_rows > 0));
+        for (index, field) in fields.iter().enumerate() {
+            let merged: Vec<Option<Cell>> = expected
+                .iter()
+                .flat_map(|row_group| row_group[index].iter().cloned())
+                .collect();
+            if let Some(row_group) = rewritten.row_groups.first() {
+                assert_eq!(
+                    row_group[index].cells,
+                    merged,
+                    "書き直した値が一致しない: {}",
+                    field.name()
+                );
+            }
+        }
+        if total_rows > 0 && expected.len() >= 2 {
+            rewritten_files.set(rewritten_files.get() + 1);
+        }
+
+        match expected.len() {
+            0 => empty_files.set(empty_files.get() + 1),
+            1 => {}
+            _ => multi_row_group_files.set(multi_row_group_files.get() + 1),
+        }
+        match options.compression {
+            Compression::Zstd => zstd_files.set(zstd_files.get() + 1),
+            Compression::Uncompressed => uncompressed_files.set(uncompressed_files.get() + 1),
+        }
+        Ok(())
+    })?;
+
+    for (name, count) in [
+        ("Row Group のないファイル", &empty_files),
+        ("複数の Row Group を持つファイル", &multi_row_group_files),
+        ("Zstandard で圧縮したファイル", &zstd_files),
+        ("圧縮していないファイル", &uncompressed_files),
+        ("NULL を含むカラム", &null_chunks),
+        ("値を持つ Variant のカラム", &variant_chunks),
+        (
+            "複数の Row Group を 1 つにまとめた書き直し",
+            &rewritten_files,
+        ),
+    ] {
+        assert!(count.get() > 0, "{name}に一度も到達していない\n{runner}");
+    }
+    Ok(())
+}

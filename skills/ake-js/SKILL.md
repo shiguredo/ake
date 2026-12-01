@@ -1,0 +1,356 @@
+---
+name: ake-js
+description: "時雨堂の追記専用ストレージエンジン Ake のブラウザ向けライブラリ @shiguredo/ake の機能 / API リファレンス。ブラウザの Origin Private File System (OPFS) へ Apache Parquet のファイルとしてデータを保存する。Store / Table / JsonTable の使い方、設定、データ型、JSON の取り込み、コミットと失敗の通知、複数のタブからの利用、コンパクション、DuckDB-Wasm からの読み出し、Parquet の対応範囲に関する質問時に使用。"
+---
+
+# ake-js
+
+ブラウザで動作する追記専用のストレージエンジン Ake の、ブラウザ向けの TypeScript ライブラリ。データを Apache Parquet のファイルとして、Origin Private File System (OPFS) へ保存する。
+
+## 特徴
+
+- ブラウザで動作する
+  - WebAssembly により動作し、OPFS へ保存する
+  - 圧縮と書き込みは SharedWorker の中で行い、メインスレッドの処理を妨げない
+  - 同じストアを複数のタブから開ける。すべてのタブが、1 つのエンジンを共有する
+- 追記専用
+  - 行の更新と削除は行わない
+- Apache Parquet
+  - Zstandard による圧縮に対応する
+  - 保存したファイルは、変換せずに DuckDB-Wasm と DuckDB で読める
+- JSON の取り込み
+  - JSON のテキストを VARIANT のカラムに保存し、指定したキーを型付きのカラムにも写す
+- コンパクション
+  - 小さなファイルを、行を変えずに 1 つのファイルへまとめて書き直す
+- 不完全なファイルを公開しない
+  - Footer まで書き込んで同期した後に、確定済みの名前へ変更する
+
+検索や集計の機能は持たない。保存したファイルは、DuckDB-Wasm、DuckDB、DuckLake で読むことを想定している。
+
+## バージョン情報
+
+| 項目 | 内容 |
+| --- | --- |
+| パッケージ名 | `@shiguredo/ake` |
+| バージョン | 2026.0.0 |
+| ライセンス | Apache-2.0 |
+| 対象のブラウザ | Google Chrome 最新版、Microsoft Edge 最新版、Mozilla Firefox 最新版、Apple Safari 27 以降 |
+| 使うブラウザの機能 | Origin Private File System (OPFS)、File System API、SharedWorker、Web Locks API |
+
+Rust から使う場合は、`ake` クレートを使う (`skills/ake-rs/SKILL.md`)。`ake` と `@shiguredo/ake` は、常に同じバージョンでリリースする。
+
+## クイックスタート
+
+### 行を追加する
+
+```typescript
+import { Store } from "@shiguredo/ake";
+
+const store = await Store.open({ directory: "ake" });
+
+// 末尾に ? を付けたカラムは NULL を許容する
+const stats = store.table("rtc_stats", {
+  timestamp_ms: "float64",
+  kind: "string",
+  packets_received: "int64",
+  jitter: "float64?",
+});
+
+// INT64 のカラムには bigint を渡す。NULL を許容するカラムは省略できる
+stats.append({ timestamp_ms: Date.now(), kind: "audio", packets_received: 1234n, jitter: 0.004 });
+stats.append({ timestamp_ms: Date.now(), kind: "video", packets_received: 5678n });
+
+// 追加した行を、OPFS へ同期した Parquet ファイルとして公開する
+await store.commit();
+
+await store.close();
+```
+
+高頻度の観測データは、カラム単位の値の並びとしてまとめて追加できます。
+
+```typescript
+const samples = store.table("audio_level", { timestamp_ms: "float64", level: "float32" });
+samples.appendBatch({
+  timestamp_ms: Float64Array.of(1000, 1020, 1040),
+  level: Float32Array.of(0.1, 0.2, 0.3),
+});
+```
+
+### JSON を追加する
+
+JSON のテキストを、そのまま 1 行として追加できます。
+
+```typescript
+const events = store.jsonTable("events", {
+  // 指定したキーの値は、型付きのカラムにも入る
+  columns: {
+    time: { key: "time", type: "timestampRfc3339" },
+  },
+  // JSON の全体が入るカラムの名前
+  payload: "payload",
+});
+
+events.appendJson('{"time":"2026-12-01T09:00:00Z","message":"hello"}');
+```
+
+## API
+
+公開しているのは、`Store`、`Table`、`JsonTable` の 3 つのクラスと、型である。
+
+```typescript
+import { Store, Table, JsonTable } from "@shiguredo/ake";
+import type {
+  BatchOf,
+  ColumnType,
+  CompactionResult,
+  Compression,
+  DroppedRows,
+  JsonColumn,
+  JsonColumnType,
+  JsonSchema,
+  RowOf,
+  Schema,
+  SegmentInfo,
+  Snapshot,
+  StorageStatus,
+  StoreOptions,
+} from "@shiguredo/ake";
+```
+
+| API | 内容 |
+| --- | --- |
+| `Store.open(options)` | ストアを開く。`Promise<Store>` を返す |
+| `Store.storageStatus()` | ストレージが永続化されているかどうかと、容量の見積もりを返す。ストアを開いていなくても呼べる |
+| `store.table(name, schema)` | 型付きのカラムを持つテーブルを取得する。初めての名前なら作る |
+| `store.jsonTable(name, schema)` | JSON のテキストを行として取り込むテーブルを取得する。初めての名前なら作る |
+| `store.commit()` | それまでに追加した行を、確定済みの Parquet ファイルにする |
+| `store.compact()` | 小さなファイルをまとめて書き直す。まとめられるファイルがなくなると解決する |
+| `store.snapshot()` | 確定済みのファイルの一覧を取得する |
+| `store.onDropped` | 行を保存できずに捨てたときに呼ばれる関数を設定する |
+| `store.droppedRows` | 保存できずに捨てた行数の合計 |
+| `store.close()` | ストアを閉じる |
+| `table.append(row)` | 行を 1 つ追加する |
+| `table.appendBatch(batch)` | カラム単位の値の並びとして、複数の行をまとめて追加する |
+| `table.flush()` | メインスレッドに溜まっている行を、すぐにワーカーへ送る |
+| `jsonTable.appendJson(text)` | JSON のテキスト 1 件を、1 行として追加する |
+| `jsonTable.flush()` | メインスレッドに溜まっているテキストを、すぐにワーカーへ送る |
+
+- `append()` と `appendJson()` は、応答を待たない。追加できなかった行は `store.onDropped` で知らされる
+- 同じ名前で `table()` や `jsonTable()` を 2 度目以降に呼ぶと、定義を検証せずに作成済みのテーブルを返す
+- `snapshot()` が返す `Snapshot` は、`segments` (確定済みのファイルの一覧) と、`getFile(segment)` (`File` を返す)、`close()` を持つ
+- `SegmentInfo` は、`path`、`table`、`session`、`sequence`、`lastSequence`、`bytes`、`rows` を持つ。`sequence`、`lastSequence`、`bytes`、`rows` は `bigint` である。過去のセッションが書き込んだファイルの `rows` は `undefined` になる
+- `CompactionResult` は、`compacted` (書き直してできたファイルの数) と `replaced` (置き換えた元のファイルの数) を持つ
+- `StorageStatus` は、`persisted`、`usageBytes`、`quotaBytes` を持つ。値はオリジン全体のものである
+
+## 設定
+
+`Store.open()` には次の設定を渡せます。`directory` 以外は省略できます。
+
+| 設定 | 既定値 | 内容 |
+| --- | --- | --- |
+| `directory` | なし | OPFS の直下に作る、ストアのディレクトリの名前 |
+| `session` | エンジンを起動するたびに生成 | セグメントを置くディレクトリの名前 |
+| `persist` | `true` | ブラウザにストレージの永続化を要求するかどうか |
+| `compression` | `"zstd"` | ページの圧縮方式。`"zstd"` または `"uncompressed"` |
+| `statistics` | `true` | Row Group 単位のカラム統計情報を生成するかどうか |
+| `rowGroupTargetBytes` | 256 KiB | Row Group を出力する目安のサイズ |
+| `rowGroupIntervalMs` | 5 秒 | Row Group を出力する間隔 |
+| `segmentMaxBytes` | 32 MiB | セグメントの最大サイズ |
+| `segmentIntervalMs` | 5 秒 | セグメントをローテーションする間隔 |
+| `maxPendingIoBytes` | 16 MiB | 完了していない書き込みのバイト数の上限 |
+| `compactionMinSegments` | 12 | コンパクションを自動で始める、まとめられるファイルの数。0 の場合は自動では始めない |
+| `tickIntervalMs` | 1 秒 | エンジンへ時刻を通知する間隔 |
+| `batchRows` | 1024 行 | `append()` で溜めた行をワーカーへ送る行数 |
+| `batchIntervalMs` | 250 ミリ秒 | `append()` で溜めた行をワーカーへ送る間隔 |
+
+ディレクトリ、セッション、テーブルの名前には、1 バイト以上 64 バイト以下の ASCII 英数字、`_`、`-` だけを使えます。
+
+## データ型
+
+末尾に `?` を付けると、NULL を許容するカラムになります。
+
+`store.table()` で使えるデータ型は次のとおりです。
+
+| データ型 | Parquet の型 | JavaScript の値 |
+| --- | --- | --- |
+| `boolean` | BOOLEAN | `boolean` |
+| `int32` | INT32 | `number` |
+| `int64` | INT64 | `bigint` |
+| `float32` | FLOAT | `number` |
+| `float64` | DOUBLE | `number` |
+| `binary` | BYTE_ARRAY | `Uint8Array` |
+| `string` | BYTE_ARRAY (STRING) | `string` |
+
+`store.jsonTable()` の型付きのカラムで使えるデータ型は次のとおりです。
+
+| データ型 | Parquet の型 | 受け付ける JSON の値 |
+| --- | --- | --- |
+| `boolean` | BOOLEAN | 真偽値 |
+| `int64` | INT64 | 小数点も指数も含まない数値 |
+| `float64` | DOUBLE | 数値 |
+| `string` | BYTE_ARRAY (STRING) | 文字列 |
+| `timestampRfc3339` | INT64 (TIMESTAMP) | RFC 3339 の文字列 (`"2026-12-01T09:00:00.123+09:00"`) |
+| `timestampUnixSeconds` | INT64 (TIMESTAMP) | 1970-01-01T00:00:00 (UTC) からの秒数 |
+| `timestampUnixMilliseconds` | INT64 (TIMESTAMP) | 1970-01-01T00:00:00 (UTC) からのミリ秒数 |
+
+- TIMESTAMP は、UTC の 1970-01-01T00:00:00 からのマイクロ秒である。DuckDB では `TIMESTAMP WITH TIME ZONE` として読める
+- VARIANT は、`store.jsonTable()` の `payload` のカラムで使う。Variant Binary Encoding で書き、Shredding は行わない
+- TIMESTAMP と VARIANT は、DuckDB 2.0.1 と DuckDB-Wasm で読めることを確認している
+- `store.table()` では、TIMESTAMP と VARIANT をまだ指定できない
+- Rust からは、すべてのデータ型をどのテーブルでも使える
+
+## JSON の取り込み
+
+JSON のテキスト 1 件が 1 行になります。型付きのカラムへ写せるのは、最上位のオブジェクトのキーです。
+
+テキストの全体が VARIANT のカラムに入ります。型付きのカラムへ写した値も VARIANT のカラムに残るため、時刻のオフセットのような元の表記は失われません。
+
+- 数値
+  - 原文から直接変換する
+  - `9007199254740993` のような 53 bit を超える整数も、`1796083200123.456` のような小数つきのミリ秒も丸められない
+- 時刻
+  - 数値が秒かミリ秒かは値から確実には区別できないため、推測せずにカラムごとに指定する
+  - マイクロ秒より細かい桁は切り捨てる
+  - オフセットつきの時刻は UTC に直す
+  - RFC 3339 の形だけを受け付ける。日付と時刻を空白で区切った表記や、オフセットのない表記は受け付けない
+  - うるう秒 (`23:59:60`) は、保存先の型で表現できないため受け付けない
+- 行にできないテキスト
+  - JSON として正しくない
+  - オブジェクトのキーが重複している
+  - 整数が 38 桁を超えている
+  - NULL を許容しないカラムへ写す値がない、または `null` である
+  - 値の種類や表記が、カラムのデータ型に合わない (NULL を許容するカラムでも NULL にはならない)
+
+## コミットと失敗の通知
+
+- 追加した行は、いったんメモリ上に溜められる
+- `commit()` が解決した時点で、それまでに追加した行は確定済みの Parquet ファイルになっている
+  - I/O の失敗で行が失われた場合、`commit()` は reject する
+- コミットしなくても、セグメントは一定の時間またはサイズでローテーションされ、確定済みのファイルとして公開される
+- 行を保存できずに捨てた場合は、`store.onDropped` に設定した関数が、理由とともに呼ばれる
+  - 完了していない書き込みが上限を超えた場合
+  - I/O の失敗でセグメントを破棄した場合
+  - JSON のテキストを行にできなかった場合。同じときに追加した他のテキストは保存される
+- 同じディレクトリを複数のタブから開くと、すべてのタブが 1 つのエンジンを共有する
+  - `commit()` は、どのタブが追加した行も確定させる
+  - エンジンの設定は、最初に開いたタブのものを使う。違う設定で開くと、`Store.open()` は reject する
+  - 同じ名前のテーブルを違う定義で使うと、後から使ったタブの行は捨てられる
+  - I/O の失敗でセグメントを破棄した場合は、開いているすべてのタブの `onDropped` が呼ばれる
+  - 開いているタブがなくなると、エンジンは止まる
+
+## ファイルと永続化
+
+パスはストアのルートからの相対パスです。
+
+```text
+tables/<テーブル名>/<セッション名>/000000.parquet         確定済みのセグメント
+tables/<テーブル名>/<セッション名>/000001.parquet.tmp     書き込み中のセグメント
+tables/<テーブル名>/<セッション名>/000002-000005.parquet  連番 2 から 5 のセグメントをまとめたもの
+```
+
+- 書き込みの手順
+  - セグメントは `.tmp` で終わる名前で書き込み、Footer まで書き終えて同期した後に `.parquet` へ名前を変更する
+    - `.parquet` で終わるファイルは、常に完全な Parquet ファイルである
+  - 同期は書き込みの成功を、名前の変更は同期の成功を確認してから依頼する
+  - 1 つのストアに書き込めるエンジンは 1 つだけである。`@shiguredo/ake` は、同じストアを開いたタブを 1 つの SharedWorker につなぎ、エンジンを共有する
+  - `@shiguredo/ake` は、書き込み用のストリームを閉じることで同期する。閉じるまでの内容は、ファイルに反映されない
+- 失敗と異常終了
+  - I/O に失敗したセグメントは再試行せずに破棄し、失われた行数を通知する
+  - コミットもローテーションもされていない行は、異常終了で失われる
+  - 起動時に見つけた `.tmp` のファイルは、異常終了で残った不完全なセグメントとして削除する
+- ブラウザによる削除
+  - 永続化されていないストレージは、容量が足りなくなると、ブラウザがオリジンのデータごと消すことがある
+  - `Store.open()` は、ブラウザにストレージの永続化を要求する。認めるかどうかはブラウザが決める
+    - 許可のダイアログを表示するブラウザもある。`Store.open()` は、その答えを待たない
+    - `persist: false` を渡すと要求しない
+  - 永続化されているかどうかと、容量の見積もりは、`Store.storageStatus()` で取得できる
+- スキーマ
+  - スキーマは保存しない。ストアを開くたびに、テーブルを作るときに渡したものを使う
+  - 以前と違うスキーマを渡すと、同じテーブルのディレクトリに、カラムの構成が違うファイルができる
+    - 読むときは、DuckDB の `read_parquet(..., union_by_name = true)` のように、カラム名で突き合わせる指定を使う
+  - テーブルを作った後に、同じセッションの中でスキーマを変えることはできない
+
+## コンパクション
+
+Ake は、追加したデータを 5 秒ごとに Parquet ファイルとして確定する。タブを閉じても、失われるのは最後の数秒分だけである。その代わりに、小さなファイルがたくさんできる。コンパクションは、小さなファイルを 1 つのファイルへまとめて書き直す。データは失われず、内容も変わらない。
+
+- 小さなファイルが 12 個たまるたびに、自動で 1 つにまとめる
+  - 数は `Store.open()` の `compactionMinSegments` で変えられる。0 を指定すると、自動ではまとめない
+- `store.compact()` で、好きなときにまとめることもできる
+
+```typescript
+// まとめられるファイルがなくなるまで、まとめて書き直す
+const result = await store.compact();
+console.log(result.compacted, result.replaced);
+```
+
+- まとめる対象
+  - 同じテーブルの同じセッションにあり、連番が隣り合う、確定済みのセグメント
+  - `segmentMaxBytes` より小さく、まとめた後の合計が `segmentMaxBytes` 以下になるもの
+  - スキーマが同じもの。過去のセッションのセグメントも対象になる
+- まとめ方
+  - 元のセグメントを読み、行を 1 つのセグメントへ書き直す。Row Group と圧縮もまとまる
+  - 書き直したセグメントは、まとめた連番の範囲を名前に持つ (`000002-000005.parquet`)
+  - 書き直したセグメントを公開した後に、元のセグメントを削除する
+- 途中で終了した場合
+  - 公開する前に終了した場合は、元のセグメントがそのまま残る
+  - 公開した後、元のセグメントを削除し終える前に終了した場合は、次に開いたときに削除する。範囲つきの名前から、置き換え済みであることが分かる
+  - どの時点で終了しても、行は失われない
+- 自動のコンパクション
+  - 他より極端に大きなセグメントは、対象から外す。大きくなったセグメントを、小さなセグメントが少したまるたびに丸ごと書き直さないためである
+- 読めるファイル
+  - ake が書いた形のファイルだけを読む。それ以外の形のファイルは、対象から外す
+- 取得済みの一覧
+  - `snapshot()` で取得済みの一覧や `File` は、元のセグメントを指したままになる。コンパクションの後は取得し直す
+
+## DuckDB-Wasm から読む
+
+保存したファイルは、変換せずに DuckDB-Wasm で読めます。確定済みのファイルを `File` として取得し、DuckDB-Wasm に登録します。
+
+```typescript
+import { DuckDBDataProtocol } from "@duckdb/duckdb-wasm";
+
+// database は初期化済みの AsyncDuckDB
+const snapshot = await store.snapshot();
+const names: string[] = [];
+for (const [index, segment] of snapshot.segments.entries()) {
+  // File は、ファイル全体をメモリへ読み込まずに登録できる
+  const file = await snapshot.getFile(segment);
+  const name = `segment-${index}.parquet`;
+  await database.registerFileHandle(name, file, DuckDBDataProtocol.BROWSER_FILEREADER, true);
+  names.push(`'${name}'`);
+}
+await snapshot.close();
+
+const connection = await database.connect();
+const result = await connection.query(
+  `SELECT kind, count(*) AS rows FROM read_parquet([${names.join(", ")}]) GROUP BY kind`,
+);
+console.log(result.toArray());
+await connection.close();
+```
+
+スキーマの違うファイルが混ざっている場合は、`read_parquet(..., union_by_name = true)` を指定してください。スキーマはファイルごとに決まります (「ファイルと永続化」を参照)。
+
+## Parquet の対応範囲
+
+- 対応しているもの
+  - フラットなスキーマ。VARIANT のカラムだけは、`metadata` と `value` を持つグループとして書く
+  - カラムごとの NULL の許容 (OPTIONAL / REQUIRED)
+  - PLAIN エンコーディング
+  - VARIANT の `metadata` の辞書エンコーディング。同じキーを持つ行が続くと、キーの一覧は 1 回だけ書かれる
+  - Zstandard によるページの圧縮 (圧縮レベルは 1 種類)、または圧縮なし
+  - Row Group 単位のカラム統計情報 (NULL の個数と Min / Max)
+- 対応していないもの
+  - VARIANT 以外のネストした型
+  - STRING、TIMESTAMP、VARIANT 以外の論理型 (DATE や DECIMAL など)
+  - マイクロ秒以外の単位の TIMESTAMP と、UTC に正規化しない TIMESTAMP
+  - VARIANT の Shredding
+  - VARIANT の `metadata` 以外のカラムの辞書エンコーディング
+
+## そのほかの対応していないもの
+
+- JSON の入れ子の中の値を、型付きのカラムへ写すこと
+- 別のセッションのセグメントをまたいだコンパクション
+- 古いセグメントの自動削除
+- 書き込み中のセグメントの、異常終了後の復旧

@@ -1,0 +1,21 @@
+# Dependencies
+node_modules/
+
+# Build output
+dist/
+
+# scripts/build-wasm.mjs が ake-wasm から生成する、境界のコード・型定義・.wasm
+src/wasm/
+
+# npm へ公開するときに、リポジトリのルートからコピーする README
+README.md
+
+# Playwright
+test-results/
+playwright-report/
+
+# pnpm のローカルストア
+.pnpm-store/
+
+# OS
+.DS_Store

@@ -1,0 +1,610 @@
+//! 小さなセグメントをまとめて書き直す (コンパクション)。
+//!
+//! 同じテーブルの同じセッションにあり、連番が隣り合う確定済みのセグメントを読み、
+//! その行を 1 つのセグメントへ書き直す。行は 1 つも失わず、内容も変えない。
+//!
+//! 手順は次のとおり。前の段階の成功を確かめてから、次の段階へ進む。
+//!
+//! 1. 元のセグメントを 1 つずつ読み、行を書き直す
+//! 2. 書き直したセグメントを、書き込み中の名前で書き、ストレージへ同期する
+//! 3. まとめた連番の範囲を持つ名前へ変えて、公開する
+//! 4. 確定済みのセグメントの一覧を入れ替え、元のセグメントの削除を依頼する
+//!
+//! 元のセグメントの削除を依頼するのは、書き直したセグメントを公開した後である。
+//! どの時点で終了しても、行は失われない。3 と 4 の間で終了した場合は、元のセグメントが
+//! 残るが、次に起動したときに、範囲つきの名前から置き換え済みと分かるため削除する。
+//!
+//! まとめた範囲は、元のセグメントの連番の範囲の和とちょうど一致する。連番が隣り合う
+//! セグメントだけをまとめるため、範囲の中に、他のセグメントの連番が入ることはない。
+
+use alloc::string::String;
+use alloc::vec::Vec;
+
+use crate::action::Action;
+use crate::error::Error;
+use crate::id::OperationId;
+use crate::notification::Notification;
+use crate::parquet::column::ColumnBatch;
+use crate::parquet::encoder::ParquetEncoder;
+use crate::parquet::error::Error as ParquetError;
+use crate::parquet::reader::ParquetReader;
+use crate::parquet::schema::Schema;
+use crate::path;
+use crate::segment::SegmentInfo;
+
+use super::{Engine, OperationKind};
+
+/// 1 回のコンパクションでまとめるセグメントの数の下限。
+const MIN_SEGMENTS: usize = 2;
+
+/// 読み戻す Row Group の行数の上限。
+///
+/// 読み戻しには行数に比例したメモリを使う。壊れたファイルが極端に大きな行数を名乗っても
+/// 大量のメモリを確保しないよう、上限を設ける。これを超える Row Group を持つセグメントは、
+/// まとめる対象から外す。
+const MAX_ROW_GROUP_ROWS: usize = 1 << 20;
+
+/// 進行中のコンパクションの段階。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    /// 元のセグメントを読み、行を書き直している。
+    Reading,
+    /// Footer までの書き込みを依頼し、すべての完了を待っている。
+    Writing,
+    /// ストレージへの同期を依頼し、完了を待っている。
+    Syncing,
+    /// 確定済みの名前への変更を依頼し、完了を待っている。
+    Renaming,
+}
+
+/// 進行中のコンパクション 1 つ分の状態。
+pub(super) struct Compaction {
+    /// このコンパクションの通し番号。
+    ///
+    /// 中止したコンパクションが依頼していた操作の結果が、後から届くことがある。
+    /// それを次のコンパクションの結果と取り違えないために使う。
+    generation: u64,
+    table: String,
+    session: String,
+    /// まとめる元のセグメント。連番の順に並ぶ。
+    inputs: Vec<SegmentInfo>,
+    /// 読み終えて、行を書き直した元のセグメントの数。
+    consumed: usize,
+    /// 書き直す先のスキーマ。最初の元のセグメントを読むまでは分からない。
+    schema: Option<Schema>,
+    /// 書き直す先のエンコーダー。最初の元のセグメントを読んだときに作る。
+    encoder: Option<ParquetEncoder>,
+    phase: Phase,
+    /// 書き込み中のファイルのパス。
+    incomplete_path: String,
+    /// ファイルの作成を依頼済みかどうか。
+    created: bool,
+    /// 完了していないファイルの作成と書き込みの数。
+    pending_writes: usize,
+    /// 書き直した行数。
+    rows: u64,
+    /// Footer まで含めたファイルサイズ。Footer を書くまでは 0 である。
+    bytes: u64,
+}
+
+/// 元のセグメントを取り込めなかった理由。
+enum Rejection {
+    /// 元のセグメントを読めない (壊れている、対応していない形である、行数が多すぎる)。
+    Unreadable,
+    /// 元のセグメントのスキーマが、それまでに読んだものと違う。
+    SchemaMismatch,
+    /// 書き直しを続けられない。
+    Fatal,
+}
+
+impl Engine {
+    /// 小さなセグメントをまとめて書き直すコンパクションを、1 つ始める。
+    ///
+    /// 同じテーブルの同じセッションにあり、連番が隣り合う確定済みのセグメントを 2 つ以上
+    /// 選び、1 つのセグメントへ書き直す。対象になるのは、設定のセグメントの最大サイズより
+    /// 小さいセグメントであり、まとめた後の大きさがそれを大きく超えないように選ぶ。
+    /// 過去のセッションのセグメントも対象になる。
+    ///
+    /// 始めた場合は `true` を返す。まとめられるセグメントがない場合と、既にコンパクションが
+    /// 進行中の場合は、何もせずに `false` を返す。
+    ///
+    /// 終わると [`Notification::CompactionCompleted`] を通知する。I/O の失敗などで
+    /// まとめられなかった場合は [`Notification::CompactionFailed`] を通知する。どちらの場合も、
+    /// 行は失われない。続けてこの関数を呼ぶと、残りのセグメントをまとめられる。
+    ///
+    /// 起動時の復旧が完了していない場合は [`Error::NotReady`] を返す。
+    pub fn compact(&mut self) -> Result<bool, Error> {
+        self.ensure_ready()?;
+        Ok(self.start_compaction(MIN_SEGMENTS, false))
+    }
+
+    /// コンパクションが進行中かどうかを返す。
+    pub fn is_compacting(&self) -> bool {
+        self.compaction.is_some()
+    }
+
+    /// まとめられるセグメントが `min_segments` 個以上あれば、コンパクションを始める。
+    ///
+    /// `balanced` が `true` の場合は、他より極端に大きなセグメントをまとめる対象から外す。
+    /// 始めた場合は `true` を返す。
+    pub(super) fn start_compaction(&mut self, min_segments: usize, balanced: bool) -> bool {
+        if self.compaction.is_some() {
+            return false;
+        }
+        let min_segments = min_segments.max(MIN_SEGMENTS);
+        let Some(inputs) = self.select_compaction(min_segments, balanced) else {
+            return false;
+        };
+        let first = inputs
+            .first()
+            .expect("never fails: a compaction has at least two inputs");
+        let last = inputs
+            .last()
+            .expect("never fails: a compaction has at least two inputs");
+        let generation = self.next_compaction;
+        self.next_compaction += 1;
+        self.compaction = Some(Compaction {
+            generation,
+            table: first.table.clone(),
+            session: first.session.clone(),
+            incomplete_path: path::incomplete_compacted_segment_path(
+                &first.table,
+                &first.session,
+                first.sequence,
+                last.last_sequence,
+            ),
+            inputs,
+            consumed: 0,
+            schema: None,
+            encoder: None,
+            phase: Phase::Reading,
+            created: false,
+            pending_writes: 0,
+            rows: 0,
+            bytes: 0,
+        });
+        self.request_compaction_read();
+        true
+    }
+
+    /// まとめる元のセグメントを選ぶ。
+    ///
+    /// 同じテーブルの同じセッションで、連番がちょうど隣り合うセグメントの並びのうち、
+    /// `min_segments` 個以上あるものを返す。大きさの合計は、設定のセグメントの最大サイズ
+    /// 以下にする。読めなかったことがあるセグメントは選ばない。
+    ///
+    /// `balanced` が `true` の場合は、いちばん大きなセグメントが、残りの合計より大きく
+    /// ならない並びだけを選ぶ。自動で繰り返すコンパクションが、大きくなったセグメントを
+    /// 小さなセグメントが少したまるたびに丸ごと書き直すのを防ぐためである。この条件のもとでは、
+    /// まとめるたびに大きさがおよそ倍になるため、同じ行を書き直す回数は、全体の大きさの
+    /// 対数程度で済む。
+    fn select_compaction(&self, min_segments: usize, balanced: bool) -> Option<Vec<SegmentInfo>> {
+        let target = self.config.segment_max_bytes;
+        let mut candidates: Vec<&SegmentInfo> = self.sealed.iter().collect();
+        candidates.sort_by(|left, right| {
+            (&left.table, &left.session, left.sequence).cmp(&(
+                &right.table,
+                &right.session,
+                right.sequence,
+            ))
+        });
+        let eligible = |segment: &SegmentInfo| {
+            segment.num_bytes < target && !self.compaction_skips.contains(&segment.path)
+        };
+
+        let mut start = 0;
+        while start < candidates.len() {
+            let first = candidates[start];
+            if !eligible(first) {
+                start += 1;
+                continue;
+            }
+            let mut end = start + 1;
+            let mut total = first.num_bytes;
+            while let Some(next) = candidates.get(end).copied() {
+                let previous = candidates[end - 1];
+                let adjacent = next.table == previous.table
+                    && next.session == previous.session
+                    && previous.last_sequence.checked_add(1) == Some(next.sequence);
+                let Some(merged) = total.checked_add(next.num_bytes) else {
+                    break;
+                };
+                if !adjacent || !eligible(next) || merged > target {
+                    break;
+                }
+                total = merged;
+                end += 1;
+            }
+            let run = if balanced {
+                balanced_run(&candidates[start..end])
+            } else {
+                &candidates[start..end]
+            };
+            if run.len() >= min_segments {
+                return Some(run.iter().map(|segment| (*segment).clone()).collect());
+            }
+            start += 1;
+        }
+        None
+    }
+
+    /// 次の元のセグメントの読み込みを依頼する。
+    fn request_compaction_read(&mut self) {
+        let compaction = self
+            .compaction
+            .as_ref()
+            .expect("never fails: a read is requested only during a compaction");
+        let generation = compaction.generation;
+        let path = compaction.inputs[compaction.consumed].path.clone();
+        let operation = self.new_operation(OperationKind::CompactionRead(generation), 0);
+        self.actions.push_back(Action::Read { operation, path });
+    }
+
+    /// 読み込みの結果を処理する。
+    ///
+    /// 読んだセグメントの行を書き直し、次のセグメントの読み込みを依頼する。すべて読み終えた
+    /// 場合は、Footer の書き込みへ進む。
+    pub(super) fn handle_read_completed(
+        &mut self,
+        operation: OperationId,
+        bytes: &[u8],
+    ) -> Result<(), Error> {
+        let Some(entry) = self.operations.get(&operation.get()).copied() else {
+            return Err(Error::UnknownOperation { operation });
+        };
+        let OperationKind::CompactionRead(generation) = entry.kind else {
+            return Err(Error::UnexpectedEvent { operation });
+        };
+        self.operations.remove(&operation.get());
+        if !self.is_current_compaction(generation) {
+            // 中止したコンパクションが依頼していた読み込みの、遅れて届いた結果
+            return Ok(());
+        }
+
+        let mut compaction = self
+            .compaction
+            .take()
+            .expect("never fails: the generation was just checked against the compaction");
+        match self.consume_compaction_input(&mut compaction, bytes) {
+            Ok(()) => {
+                compaction.consumed += 1;
+                let finished = compaction.consumed == compaction.inputs.len();
+                self.compaction = Some(compaction);
+                if finished {
+                    self.seal_compaction();
+                } else {
+                    self.request_compaction_read();
+                }
+            }
+            Err(rejection) => {
+                // 行を書き直し終えたセグメントが 2 つ以上あれば、そこまでをまとめる
+                let enough = compaction.consumed >= MIN_SEGMENTS;
+                // 同じ組み合わせを選び直さないよう、原因になったセグメントを対象から外す。
+                // スキーマが違う場合は、どちらのセグメントも読めるため、手前のほうを外す。
+                // 手前までをまとめる場合は、まとめた後のセグメントを外す
+                let skipped = match rejection {
+                    Rejection::Unreadable => {
+                        Some(compaction.inputs[compaction.consumed].path.clone())
+                    }
+                    Rejection::SchemaMismatch if enough => {
+                        compaction.inputs.truncate(compaction.consumed);
+                        Some(compacted_path(&compaction))
+                    }
+                    Rejection::SchemaMismatch => Some(compaction.inputs[0].path.clone()),
+                    Rejection::Fatal => None,
+                };
+                if let Some(path) = &skipped {
+                    self.compaction_skips.insert(path.clone());
+                }
+                if !matches!(rejection, Rejection::Fatal) && enough {
+                    compaction.inputs.truncate(compaction.consumed);
+                    self.compaction = Some(compaction);
+                    self.seal_compaction();
+                } else {
+                    self.compaction = Some(compaction);
+                    self.abort_compaction(skipped);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// 元のセグメント 1 つ分のバイト列を読み、行を書き直す先へ追加する。
+    ///
+    /// エラーを返した場合、書き直す先には、このセグメントの行は 1 つも追加されていない。
+    /// ただし [`Rejection::Fatal`] の場合は、この限りではない。
+    fn consume_compaction_input(
+        &mut self,
+        compaction: &mut Compaction,
+        bytes: &[u8],
+    ) -> Result<(), Rejection> {
+        let reader = ParquetReader::new(bytes).map_err(|_| Rejection::Unreadable)?;
+        if compaction
+            .schema
+            .as_ref()
+            .is_some_and(|schema| schema != reader.schema())
+        {
+            return Err(Rejection::SchemaMismatch);
+        }
+        // 途中で読めなくなった場合に、一部の行だけを追加してしまわないよう、先にすべて読む
+        let mut batches = Vec::new();
+        for index in 0..reader.num_row_groups() {
+            batches.push(
+                reader
+                    .read_row_group(index, MAX_ROW_GROUP_ROWS)
+                    .map_err(|_| Rejection::Unreadable)?,
+            );
+        }
+
+        let mut encoder = match compaction.encoder.take() {
+            Some(encoder) => encoder,
+            None => {
+                compaction.schema = Some(reader.schema().clone());
+                ParquetEncoder::new(reader.schema().clone(), self.config.encoder)
+            }
+        };
+        let result = self.append_compaction_batches(compaction, &mut encoder, &batches);
+        compaction.encoder = Some(encoder);
+        result
+    }
+
+    /// 読み戻したバッチを、書き直す先のエンコーダーへ追加する。
+    ///
+    /// バッファが目安のサイズに達するたびに Row Group を書き出し、その書き込みを依頼する。
+    fn append_compaction_batches(
+        &mut self,
+        compaction: &mut Compaction,
+        encoder: &mut ParquetEncoder,
+        batches: &[ColumnBatch],
+    ) -> Result<(), Rejection> {
+        let target = self.config.row_group_target_bytes;
+        for batch in batches {
+            // 目安のサイズに達していれば、追加する前に Row Group を書き出す
+            let mut flush = encoder.buffered_rows() > 0 && encoder.buffered_bytes() >= target;
+            loop {
+                if flush {
+                    encoder.flush_row_group().map_err(|_| Rejection::Fatal)?;
+                    let offset = encoder.bytes_drained();
+                    let bytes = encoder.drain();
+                    self.request_compaction_write(compaction, offset, bytes);
+                }
+                match encoder.append_batch(batch) {
+                    Ok(()) => break,
+                    // バッファに溜まっている行と合わせると上限を超える場合は、書き出してから
+                    // 追加し直す
+                    Err(ParquetError::RowGroupTooLarge { .. })
+                        if !flush && encoder.buffered_rows() > 0 =>
+                    {
+                        flush = true;
+                    }
+                    Err(_) => return Err(Rejection::Fatal),
+                }
+            }
+            compaction.rows += batch.num_rows() as u64;
+        }
+        Ok(())
+    }
+
+    /// 書き直したセグメントのファイルへの書き込みを依頼する。
+    ///
+    /// 最初の書き込みの場合は、先にファイルの作成を依頼する。
+    fn request_compaction_write(
+        &mut self,
+        compaction: &mut Compaction,
+        offset: u64,
+        bytes: Vec<u8>,
+    ) {
+        if bytes.is_empty() {
+            return;
+        }
+        let kind = OperationKind::CompactionWrite(compaction.generation);
+        if !compaction.created {
+            compaction.created = true;
+            compaction.pending_writes += 1;
+            let operation = self.new_operation(kind, 0);
+            self.actions.push_back(Action::Create {
+                operation,
+                path: compaction.incomplete_path.clone(),
+            });
+        }
+        compaction.pending_writes += 1;
+        let operation = self.new_operation(kind, bytes.len());
+        self.pending_io_bytes += bytes.len() as u64;
+        self.actions.push_back(Action::Write {
+            operation,
+            path: compaction.incomplete_path.clone(),
+            offset,
+            bytes,
+        });
+    }
+
+    /// すべての元のセグメントの行を書き直し終えたことを受けて、Footer の書き込みを依頼する。
+    fn seal_compaction(&mut self) {
+        let mut compaction = self
+            .compaction
+            .take()
+            .expect("never fails: only a running compaction is sealed");
+        let encoder = compaction
+            .encoder
+            .as_mut()
+            .expect("never fails: at least one input was consumed before sealing");
+        if encoder.finish().is_err() {
+            // Footer を生成できなければ完全なファイルにならないため、中止する
+            self.compaction = Some(compaction);
+            self.abort_compaction(None);
+            return;
+        }
+        compaction.bytes = encoder.bytes_written();
+        let offset = encoder.bytes_drained();
+        let bytes = encoder.drain();
+        compaction.encoder = None;
+        compaction.phase = Phase::Writing;
+        self.request_compaction_write(&mut compaction, offset, bytes);
+        self.compaction = Some(compaction);
+    }
+
+    /// 通し番号が、進行中のコンパクションのものかどうかを返す。
+    pub(super) fn is_current_compaction(&self, generation: u64) -> bool {
+        self.compaction
+            .as_ref()
+            .is_some_and(|compaction| compaction.generation == generation)
+    }
+
+    /// コンパクションの書き込み・同期・名前の変更が 1 つ成功したことを受けて、段階を進める。
+    pub(super) fn advance_compaction(&mut self) {
+        let mut compaction = self
+            .compaction
+            .take()
+            .expect("never fails: only a running compaction advances");
+        let kind = OperationKind::CompactionWrite(compaction.generation);
+        match compaction.phase {
+            Phase::Reading => {
+                compaction.pending_writes -= 1;
+            }
+            Phase::Writing => {
+                compaction.pending_writes -= 1;
+                if compaction.pending_writes == 0 {
+                    // Footer まで書き込めたことを確認できたので、同期へ進む
+                    compaction.phase = Phase::Syncing;
+                    let operation = self.new_operation(kind, 0);
+                    self.actions.push_back(Action::Sync {
+                        operation,
+                        path: compaction.incomplete_path.clone(),
+                    });
+                }
+            }
+            Phase::Syncing => {
+                // 同期できたことを確認できたので、確定済みの名前へ変えて公開する
+                compaction.phase = Phase::Renaming;
+                let operation = self.new_operation(kind, 0);
+                self.actions.push_back(Action::Rename {
+                    operation,
+                    from: compaction.incomplete_path.clone(),
+                    to: compacted_path(&compaction),
+                });
+            }
+            Phase::Renaming => {
+                self.complete_compaction(compaction);
+                return;
+            }
+        }
+        self.compaction = Some(compaction);
+    }
+
+    /// 公開まで終えたコンパクションの結果を、確定済みのセグメントの一覧へ反映する。
+    ///
+    /// 一覧の元のセグメントを、書き直したセグメントに入れ替え、元のセグメントの削除を依頼する。
+    fn complete_compaction(&mut self, compaction: Compaction) {
+        let first = compaction
+            .inputs
+            .first()
+            .expect("never fails: a compaction has at least two inputs");
+        let last = compaction
+            .inputs
+            .last()
+            .expect("never fails: a compaction has at least two inputs");
+        let segment = SegmentInfo {
+            path: compacted_path(&compaction),
+            table: compaction.table.clone(),
+            session: compaction.session.clone(),
+            sequence: first.sequence,
+            last_sequence: last.last_sequence,
+            num_bytes: compaction.bytes,
+            num_rows: Some(compaction.rows),
+        };
+
+        // 元のセグメントを一覧から外し、最初の元のセグメントがあった位置へ入れる
+        let position = self
+            .sealed
+            .iter()
+            .position(|sealed| sealed.path == first.path)
+            .expect("never fails: the inputs of a compaction stay sealed until it completes");
+        self.sealed.retain(|sealed| {
+            !compaction
+                .inputs
+                .iter()
+                .any(|input| input.path == sealed.path)
+        });
+        self.sealed
+            .insert(position.min(self.sealed.len()), segment.clone());
+
+        // 書き直したセグメントは公開済みであり、元のセグメントの行をすべて含んでいる。
+        // 削除できなくても、次に起動したときに置き換え済みとして削除するため、結果は問わない
+        for input in &compaction.inputs {
+            let operation = self.new_operation(OperationKind::Cleanup, 0);
+            self.actions.push_back(Action::Delete {
+                operation,
+                path: input.path.clone(),
+            });
+        }
+        self.notifications
+            .push_back(Notification::CompactionCompleted {
+                segment,
+                replaced: compaction.inputs,
+            });
+    }
+
+    /// 進行中のコンパクションを中止する。
+    ///
+    /// 元のセグメントには触れていないため、行は失われない。書きかけのファイルがあれば、
+    /// その削除を依頼する。`skipped` は、対象から外したセグメントのパスである。
+    pub(super) fn abort_compaction(&mut self, skipped: Option<String>) {
+        let compaction = self
+            .compaction
+            .take()
+            .expect("never fails: only a running compaction is aborted");
+        if compaction.created {
+            let operation = self.new_operation(OperationKind::Cleanup, 0);
+            self.actions.push_back(Action::Delete {
+                operation,
+                path: compaction.incomplete_path,
+            });
+        }
+        self.notifications
+            .push_back(Notification::CompactionFailed { skipped });
+    }
+}
+
+/// 連番が隣り合うセグメントの並びから、いちばん大きなセグメントが残りの合計より大きく
+/// ならない、連続した部分を取り出す。
+///
+/// 極端に大きなセグメントが先頭にあれば、それを外す。それ以外の位置にあれば、その手前までに
+/// する。条件を満たす部分が残らなければ、空の並びを返す。
+fn balanced_run<'a>(mut run: &'a [&'a SegmentInfo]) -> &'a [&'a SegmentInfo] {
+    while let Some((position, largest)) = run
+        .iter()
+        .enumerate()
+        .max_by_key(|(_, segment)| segment.num_bytes)
+    {
+        let total: u64 = run.iter().map(|segment| segment.num_bytes).sum();
+        if largest.num_bytes <= total - largest.num_bytes {
+            break;
+        }
+        run = if position == 0 {
+            &run[1..]
+        } else {
+            &run[..position]
+        };
+    }
+    run
+}
+
+/// 書き直したセグメントの、確定済みのパスを返す。
+///
+/// 範囲は、行を書き直した元のセグメントの連番の範囲の和である。
+fn compacted_path(compaction: &Compaction) -> String {
+    let first = compaction
+        .inputs
+        .first()
+        .expect("never fails: a compaction has at least two inputs");
+    let last = compaction
+        .inputs
+        .last()
+        .expect("never fails: a compaction has at least two inputs");
+    path::compacted_segment_path(
+        &compaction.table,
+        &compaction.session,
+        first.sequence,
+        last.last_sequence,
+    )
+}

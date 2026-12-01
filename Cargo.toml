@@ -1,0 +1,51 @@
+[package]
+name = "ake"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Sans I/O Append-only Storage Engine"
+readme = "README.md"
+repository.workspace = true
+license.workspace = true
+include = ["/LICENSE", "/README.md", "/src/**"]
+
+[dependencies]
+# JSON を Variant の値へ変換するためのパーサー
+# no_std で使うため default-features を無効にする
+nojson = { version = "0.3", default-features = false }
+# Pure Rust な Zstandard の圧縮 (Parquet のページの圧縮に使う)
+# no_std で使うため default-features を無効にする (std と、チェックサム用の hash を外す)
+ruzstd = { version = "0.9", default-features = false }
+
+[workspace]
+resolver = "3"
+members = [
+  "pbt",
+  "wasm",
+]
+exclude = [
+  "fuzz",
+]
+
+[workspace.package]
+version = "2026.0.0"
+edition = "2024"
+rust-version = "1.95"
+repository = "https://github.com/shiguredo/ake"
+license = "Apache-2.0"
+
+[workspace.dependencies]
+# Sans I/O なストレージエンジン本体 (ワークスペースのルートのクレート)
+ake = { path = "." }
+
+# noprop は panic 必須 (パニックでケース失敗を検出するため)
+# test プロファイルは dev プロファイルの panic 設定を引き継ぐため dev 側に指定する
+[profile.dev]
+panic = "unwind"
+
+# 配布する .wasm のサイズと実行速度のための設定
+# ライブラリクレートは利用側のプロファイルでビルドされるため、影響するのは ake-wasm だけである
+[profile.release]
+strip = true
+lto = true
+codegen-units = 1

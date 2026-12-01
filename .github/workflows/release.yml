@@ -1,0 +1,194 @@
+# GitHub Actions によるリリース
+#
+# - タグの push をトリガーに、GitHub Release を作成し、ake を crates.io へ、@shiguredo/ake を npm へ
+#   公開する。ake と @shiguredo/ake は、常に同じバージョンでリリースする
+# - タグは canary.py が付ける。タグの名前は、バージョンそのものである (例: 2026.1.0-canary.1)
+# - verify ジョブ: タグの名前が、Cargo.toml と js/package.json のバージョンと一致することを
+#   確かめる。一致しない場合は、何も公開しない
+# - canary を含むタグは、GitHub Release では prerelease として、npm では canary タグとして扱う
+# - crates.io と npm への公開は、どちらも trusted publishing (OIDC) を使うため、
+#   id-token: write を要求する。トークンをシークレットとして持たない
+#   - crates.io は environment: release を要求する
+# - runner:
+#   - Rust のビルドを行うジョブは ubuntu-26.04 を使う (ubuntu-slim には Rust がない)
+#   - それ以外のジョブは ubuntu-slim を使う
+
+name: release
+
+on:
+  push:
+    tags:
+      - "*"
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: バージョンを確かめる
+    runs-on: ubuntu-slim
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: タグの名前とバージョンが一致することを確かめる
+        run: |
+          cargo_version="$(sed -n '/^\[workspace\.package\]$/,/^\[/s/^version = "\(.*\)"$/\1/p' Cargo.toml)"
+          package_version="$(sed -n 's/^  "version": "\(.*\)",$/\1/p' js/package.json)"
+          echo "tag=${GITHUB_REF_NAME} Cargo.toml=${cargo_version} js/package.json=${package_version}"
+          if [ "${GITHUB_REF_NAME}" != "${cargo_version}" ] || [ "${GITHUB_REF_NAME}" != "${package_version}" ]; then
+            echo "tag and versions differ" >&2
+            exit 1
+          fi
+
+  github-release:
+    name: GitHub Release を作成する
+    needs: [verify]
+    runs-on: ubuntu-slim
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: GitHub Release を作成する
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [[ "${GITHUB_REF_NAME}" == *canary* ]]; then
+            gh release create "${GITHUB_REF_NAME}" \
+              --prerelease \
+              --title "${GITHUB_REF_NAME}" \
+              --notes "Release ${GITHUB_REF_NAME}"
+          else
+            gh release create "${GITHUB_REF_NAME}" \
+              --title "${GITHUB_REF_NAME}" \
+              --notes "Release ${GITHUB_REF_NAME}"
+          fi
+
+  crates-publish:
+    name: ake を crates.io へ公開する
+    needs: [verify]
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    environment: release
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Rust のツールチェーンを用意する
+        run: rustup toolchain install
+      - name: crates.io の一時トークンを取得する
+        id: auth
+        uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+      - name: crates.io へ公開する
+        run: cargo publish -p ake
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+
+  npm-build:
+    name: "@shiguredo/ake をビルドする"
+    needs: [verify]
+    runs-on: ubuntu-26.04
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: js
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Rust のツールチェーンを用意する
+        run: rustup toolchain install
+      - uses: voidzero-dev/setup-vp@cab1ab9eaff52d4857875f4f2c016e36af8f2c76 # v1.22.0
+        with:
+          working-directory: js
+          node-version: "24"
+          cache: true
+      - uses: ./.github/actions/setup-wasm-bindgen
+      # ake-wasm から境界のコードと .wasm を生成し、配布用のビルドを行う
+      - run: vp run build
+      - run: vp check
+      - run: vp run typecheck
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: npm-dist
+          path: js/dist/
+          if-no-files-found: error
+
+  npm-publish-canary:
+    name: "@shiguredo/ake を npm へ公開する (canary)"
+    needs: [npm-build]
+    if: ${{ contains(github.ref_name, 'canary') }}
+    runs-on: ubuntu-slim
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write
+    defaults:
+      run:
+        working-directory: js
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "24"
+          registry-url: https://registry.npmjs.org
+      - name: ビルドした配布物をダウンロードする
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: npm-dist
+          path: js/dist/
+      # npm は公開するディレクトリの README だけをパッケージに含めるため、
+      # リポジトリのルートの README をコピーする
+      - run: cp ../README.md README.md
+      # trusted publishing には、新しい npm が必要である
+      - run: npm install -g npm@latest
+      # 配布物は展開済みであり、公開時にスクリプトを走らせる必要はない
+      - run: npm publish --tag canary --ignore-scripts
+
+  npm-publish:
+    name: "@shiguredo/ake を npm へ公開する"
+    needs: [npm-build]
+    if: ${{ !contains(github.ref_name, 'canary') }}
+    runs-on: ubuntu-slim
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write
+    defaults:
+      run:
+        working-directory: js
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "24"
+          registry-url: https://registry.npmjs.org
+      - name: ビルドした配布物をダウンロードする
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: npm-dist
+          path: js/dist/
+      # npm は公開するディレクトリの README だけをパッケージに含めるため、
+      # リポジトリのルートの README をコピーする
+      - run: cp ../README.md README.md
+      # trusted publishing には、新しい npm が必要である
+      - run: npm install -g npm@latest
+      # 配布物は展開済みであり、公開時にスクリプトを走らせる必要はない
+      - run: npm publish --ignore-scripts
+
+  # Slack への通知は、通知先のチャンネルのシークレット (SLACK_CHANNEL) を登録するまで止めておく
+  # slack-notify:
+  #   needs: [verify, github-release, crates-publish, npm-build, npm-publish-canary, npm-publish]
+  #   if: always()
+  #   runs-on: ubuntu-slim
+  #   timeout-minutes: 5
+  #   permissions:
+  #     actions: read
+  #   steps:
+  #     - uses: shiguredo/github-actions/.github/actions/slack-notify@main
+  #       with:
+  #         status: ${{ job.status }}
+  #         slack_webhook: ${{ secrets.SLACK_WEBHOOK }}
+  #         slack_channel: ${{ secrets.SLACK_CHANNEL }}
+  #         notify_mode: failure_and_fixed
+  #       env:
+  #         GH_TOKEN: ${{ github.token }}

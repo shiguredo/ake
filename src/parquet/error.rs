@@ -1,0 +1,203 @@
+//! エンコーダーと Reader が返すエラーを定義する。
+
+use alloc::string::String;
+
+use crate::parquet::schema::DataType;
+
+/// Parquet のエンコードと読み出しの操作が返すエラー。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Error {
+    /// スキーマにカラムが 1 つもない。
+    EmptySchema,
+    /// カラム名が空文字列である。
+    EmptyColumnName {
+        /// 該当するカラムの位置。
+        index: usize,
+    },
+    /// カラム名が重複している。
+    DuplicateColumnName {
+        /// 重複しているカラム名。
+        name: String,
+    },
+    /// バッチ内でカラムの行数が揃っていない。
+    RowCountMismatch {
+        /// 該当するカラムの位置。
+        index: usize,
+        /// 先頭カラムの行数。
+        expected: usize,
+        /// 該当するカラムの行数。
+        actual: usize,
+    },
+    /// 有効フラグの個数が値の個数と一致しない。
+    ValidityLengthMismatch {
+        /// 値の個数。
+        expected: usize,
+        /// 有効フラグの個数。
+        actual: usize,
+    },
+    /// バッチのカラム数がスキーマと一致しない。
+    ColumnCountMismatch {
+        /// スキーマのカラム数。
+        expected: usize,
+        /// バッチのカラム数。
+        actual: usize,
+    },
+    /// バッチのカラムのデータ型がスキーマと一致しない。
+    ColumnTypeMismatch {
+        /// 該当するカラムの位置。
+        index: usize,
+        /// スキーマが定めるデータ型。
+        expected: DataType,
+        /// バッチのカラムのデータ型。
+        actual: DataType,
+    },
+    /// NULL を許容しないカラムに NULL の行が含まれている。
+    UnexpectedNull {
+        /// 該当するカラムの位置。
+        index: usize,
+    },
+    /// バッチを追加すると未確定の Row Group が上限サイズを超える。
+    ///
+    /// 先に Row Group を確定してから追加し直すか、バッチを分割する必要がある。
+    RowGroupTooLarge {
+        /// 追加した場合の Row Group の概算サイズ (バイト)。
+        size: usize,
+        /// Row Group の概算サイズの上限 (バイト)。
+        limit: usize,
+    },
+    /// Footer のメタデータが Parquet で表現できるサイズを超えている。
+    ///
+    /// Row Group の数が多すぎる場合に発生する。
+    FooterTooLarge {
+        /// Footer のメタデータのサイズ (バイト)。
+        size: usize,
+    },
+    /// `finish()` 済みのエンコーダーに対して操作した。
+    Finished,
+    /// Variant のオブジェクトが同じキーを 2 つ以上持っている。
+    DuplicateVariantKey {
+        /// 重複しているキー。
+        key: String,
+    },
+    /// Variant の配列とオブジェクトの入れ子が深すぎる。
+    VariantTooDeep {
+        /// 受け付ける入れ子の深さの上限。
+        limit: usize,
+    },
+    /// Variant の 10 進数が表現できる範囲を超えている。
+    ///
+    /// 小数点以下の桁数が 38 を超えているか、絶対値が 10 進数で 38 桁を超えている。
+    VariantDecimalOutOfRange {
+        /// 指定された小数点以下の桁数。
+        scale: u8,
+    },
+    /// Variant をエンコードした結果が、形式の表現できる大きさを超える。
+    ///
+    /// 文字列の長さ、配列やオブジェクトの要素数とバイト数、辞書のキーの数とバイト数は、
+    /// いずれも符号なし 32 bit 整数で表現される。
+    VariantTooLarge {
+        /// 表現できなかった大きさ。
+        size: usize,
+    },
+    /// 読もうとしたバイト列が、Parquet ファイルとして正しくない。
+    ///
+    /// 壊れている、途中で切れている、または内容が矛盾している。
+    InvalidFile {
+        /// 正しくないと判断した理由。
+        reason: &'static str,
+    },
+    /// 読もうとした Parquet ファイルが、この Reader の対応していない形である。
+    ///
+    /// Reader が読めるのは、このエンコーダーが書く形のファイルだけである。
+    UnsupportedFile {
+        /// 対応していないと判断した理由。
+        reason: &'static str,
+    },
+    /// 読もうとした Row Group の行数が、指定した上限を超えている。
+    TooManyRows {
+        /// Row Group の行数。
+        rows: u64,
+        /// 指定された行数の上限。
+        limit: usize,
+    },
+    /// 存在しない Row Group を指定した。
+    RowGroupOutOfRange {
+        /// 指定された Row Group の位置。
+        index: usize,
+        /// ファイルが持つ Row Group の数。
+        count: usize,
+    },
+}
+
+impl core::fmt::Display for Error {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Error::EmptySchema => write!(f, "schema has no columns"),
+            Error::EmptyColumnName { index } => {
+                write!(f, "column name is empty: index={index}")
+            }
+            Error::DuplicateColumnName { name } => {
+                write!(f, "column name is duplicated: name={name:?}")
+            }
+            Error::RowCountMismatch {
+                index,
+                expected,
+                actual,
+            } => write!(
+                f,
+                "row count mismatch: index={index}, expected={expected}, actual={actual}"
+            ),
+            Error::ValidityLengthMismatch { expected, actual } => write!(
+                f,
+                "validity length mismatch: expected={expected}, actual={actual}"
+            ),
+            Error::UnexpectedNull { index } => {
+                write!(f, "null in a non-nullable column: index={index}")
+            }
+            Error::ColumnCountMismatch { expected, actual } => write!(
+                f,
+                "column count mismatch: expected={expected}, actual={actual}"
+            ),
+            Error::ColumnTypeMismatch {
+                index,
+                expected,
+                actual,
+            } => write!(
+                f,
+                "column type mismatch: index={index}, expected={expected:?}, actual={actual:?}"
+            ),
+            Error::RowGroupTooLarge { size, limit } => {
+                write!(f, "row group is too large: size={size}, limit={limit}")
+            }
+            Error::FooterTooLarge { size } => {
+                write!(f, "footer is too large: size={size}")
+            }
+            Error::Finished => write!(f, "encoder is already finished"),
+            Error::DuplicateVariantKey { key } => {
+                write!(f, "variant object key is duplicated: key={key:?}")
+            }
+            Error::VariantTooDeep { limit } => {
+                write!(f, "variant nesting is too deep: limit={limit}")
+            }
+            Error::VariantDecimalOutOfRange { scale } => write!(
+                f,
+                "variant decimal is out of range: scale={scale}, max_scale=38, max_precision=38"
+            ),
+            Error::VariantTooLarge { size } => {
+                write!(f, "variant is too large: size={size}, limit={}", u32::MAX)
+            }
+            Error::InvalidFile { reason } => write!(f, "invalid parquet file: reason={reason}"),
+            Error::UnsupportedFile { reason } => {
+                write!(f, "unsupported parquet file: reason={reason}")
+            }
+            Error::TooManyRows { rows, limit } => {
+                write!(f, "row group has too many rows: rows={rows}, limit={limit}")
+            }
+            Error::RowGroupOutOfRange { index, count } => {
+                write!(f, "row group is out of range: index={index}, count={count}")
+            }
+        }
+    }
+}
+
+impl core::error::Error for Error {}

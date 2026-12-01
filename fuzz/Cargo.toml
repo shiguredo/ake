@@ -1,0 +1,58 @@
+[package]
+name = "fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[[bin]]
+bench = false
+doc = false
+name = "fuzz_encoder"
+path = "fuzz_targets/fuzz_encoder.rs"
+test = false
+
+[[bin]]
+bench = false
+doc = false
+name = "fuzz_engine"
+path = "fuzz_targets/fuzz_engine.rs"
+test = false
+
+[[bin]]
+bench = false
+doc = false
+name = "fuzz_json"
+path = "fuzz_targets/fuzz_json.rs"
+test = false
+
+[[bin]]
+bench = false
+doc = false
+name = "fuzz_json_batch"
+path = "fuzz_targets/fuzz_json_batch.rs"
+test = false
+
+[[bin]]
+bench = false
+doc = false
+name = "fuzz_reader"
+path = "fuzz_targets/fuzz_reader.rs"
+test = false
+
+[[bin]]
+bench = false
+doc = false
+name = "fuzz_timestamp"
+path = "fuzz_targets/fuzz_timestamp.rs"
+test = false
+
+[dependencies]
+# 検証対象
+ake = { path = ".." }
+# 構造を持った入力を、Fuzzer が生成するバイト列から組み立てる
+arbitrary = { version = "1.4", features = ["derive"] }
+# cargo-fuzz が使う libFuzzer のバインディング
+libfuzzer-sys = "0.4"

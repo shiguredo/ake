@@ -1,0 +1,820 @@
+//! `ake` の `engine` モジュールの Property-Based Testing。
+//!
+//! 行の追加・時刻の経過・コミット・コンパクション・I/O の成功と失敗・異常終了からの
+//! 再起動を無作為に並べ、追加した行の行き先 (公開された・失われた) が常に説明できることを
+//! 確かめる。コンパクションを挟んでも、公開された行が失われず、重複もしないことを確かめる。
+
+use std::cell::Cell as Counter;
+use std::collections::{BTreeMap, BTreeSet};
+
+use ake::action::Action;
+use ake::config::EngineConfig;
+use ake::engine::Engine;
+use ake::error::Error;
+use ake::event::{Event, FileEntry};
+use ake::id::{CommitId, TableId};
+use ake::notification::Notification;
+use ake::parquet::column::{Column, ColumnBatch};
+use ake::parquet::schema::{DataType, Field, Schema};
+use pbt::parquet_reader::{self, Cell};
+use pbt::storage::MemoryStorage;
+
+mod compaction;
+
+/// テーブルの名前。
+const TABLE_NAMES: [&str; 2] = ["alpha", "beta"];
+
+/// 操作の重み (追加・時刻の経過・コミット・I/O の成功・I/O の失敗・コンパクション・
+/// 異常終了と再起動)。
+///
+/// I/O の成功を多めにして公開まで進むケースを確保しつつ、失敗とコンパクションと再起動も
+/// 1 ケースに数回は現れるようにしている。
+const OPERATION_WEIGHTS: [u32; 7] = [6, 3, 2, 10, 1, 2, 1];
+
+/// テーブルごとの行の行き先の集計。
+#[derive(Debug, Default, Clone, Copy)]
+struct Accounting {
+    /// エンジンが受け付けた行数。
+    appended: u64,
+    /// 公開されたセグメントに含まれる行数。
+    sealed: u64,
+    /// 失われた行数 (セグメントの破棄と、異常終了の時点で公開されていなかった行)。
+    lost: u64,
+}
+
+/// エンジンと、その外側の世界 (ストレージと検証用の集計)。
+struct World {
+    engine: Engine,
+    storage: MemoryStorage,
+    tables: Vec<TableId>,
+    accounting: [Accounting; 2],
+    /// 次に追加する行の通し番号 (テーブルごと)。
+    next_ids: [i64; 2],
+    /// 完了を待っているコミットと、依頼した時点で受け付け済みだった行数の合計。
+    commits: BTreeMap<CommitId, u64>,
+    /// 確定済みのセグメントのパスと、その行数。
+    ///
+    /// コンパクションで置き換えられたセグメントは取り除き、書き直したセグメントを加える。
+    /// 再起動した後のエンジンは過去のセグメントの行数を知らないため、ここで覚えておく。
+    sealed_rows: BTreeMap<String, u64>,
+    /// I/O の失敗を通知したファイルのパス。
+    ///
+    /// 失敗した後の内容は不定とみなし、同じファイルへの依頼済みの書き込みも失敗させる。
+    broken: BTreeSet<String>,
+    now_ms: u64,
+    sessions: u32,
+    completed_commits: usize,
+    failed_commits: usize,
+    failed_segments: usize,
+    deleted_incomplete_segments: usize,
+    /// 再起動時に削除を依頼された、置き換え済みのセグメントの数。
+    deleted_superseded_segments: usize,
+    /// 完了したコンパクションの数。
+    completed_compactions: usize,
+    /// 中止されたコンパクションの数。
+    failed_compactions: usize,
+    /// 破棄済みのセグメントに対する書き込みの成功を、遅れて通知した回数。
+    late_successes: usize,
+    /// 破棄済みのセグメントに対する書き込みの失敗を、遅れて通知した回数。
+    late_failures: usize,
+}
+
+impl World {
+    /// 空のストレージの上でエンジンを起動する。
+    fn new(config: &EngineConfig) -> noprop::TestResult<Self> {
+        let mut world = Self {
+            engine: Engine::new(config.clone())?,
+            storage: MemoryStorage::new(),
+            tables: Vec::new(),
+            accounting: [Accounting::default(); 2],
+            next_ids: [0; 2],
+            commits: BTreeMap::new(),
+            sealed_rows: BTreeMap::new(),
+            broken: BTreeSet::new(),
+            now_ms: 0,
+            sessions: 1,
+            completed_commits: 0,
+            failed_commits: 0,
+            failed_segments: 0,
+            deleted_incomplete_segments: 0,
+            deleted_superseded_segments: 0,
+            completed_compactions: 0,
+            failed_compactions: 0,
+            late_successes: 0,
+            late_failures: 0,
+        };
+        world.recover()?;
+        Ok(world)
+    }
+
+    /// 起動時の復旧を最後まで進め、テーブルを作る。
+    fn recover(&mut self) -> noprop::TestResult {
+        let incomplete = self
+            .storage
+            .files
+            .keys()
+            .filter(|path| path.ends_with(".tmp"))
+            .count();
+        // コンパクションで置き換えた後、削除し終える前に終了したセグメントが残っていることがある。
+        // 書き直したセグメントの公開を見届けた時点で、置き換えられたセグメントを確定済みの
+        // 一覧から外しているため、一覧にない確定済みのファイルがそれに当たる
+        let superseded = self
+            .storage
+            .files
+            .keys()
+            .filter(|path| !path.ends_with(".tmp") && !self.sealed_rows.contains_key(*path))
+            .count();
+        let list = self.engine.poll_action().ok_or("列挙が依頼されていない")?;
+        assert!(matches!(list, Action::List { .. }));
+        let event = self.storage.execute(list);
+        self.engine.handle_event(event)?;
+        assert_eq!(
+            self.engine.poll_notification(),
+            Some(Notification::Ready {
+                deleted_incomplete_segments: incomplete,
+                deleted_superseded_segments: superseded,
+            }),
+            "残っていたファイルの数と、削除を依頼した数が一致しない"
+        );
+        self.deleted_incomplete_segments += incomplete;
+        self.deleted_superseded_segments += superseded;
+        // 置き換え済みのセグメントは、起動した時点で一覧から外れている
+        let listed: BTreeSet<&str> = self
+            .engine
+            .segments()
+            .iter()
+            .map(|segment| segment.path.as_str())
+            .collect();
+        let known: BTreeSet<&str> = self.sealed_rows.keys().map(String::as_str).collect();
+        assert_eq!(
+            listed, known,
+            "起動時の一覧が、公開を見届けたセグメントと一致しない"
+        );
+
+        self.tables.clear();
+        let alpha = Schema::new(vec![
+            Field::new("id", DataType::Int64),
+            Field::nullable("text", DataType::String),
+        ])?;
+        let beta = Schema::new(vec![Field::new("id", DataType::Int64)])?;
+        self.tables
+            .push(self.engine.create_table(TABLE_NAMES[0], alpha)?);
+        self.tables
+            .push(self.engine.create_table(TABLE_NAMES[1], beta)?);
+        Ok(())
+    }
+
+    /// テーブルへ、通し番号を持つ行を追加する。
+    fn append(&mut self, table: usize, rows: usize) -> noprop::TestResult {
+        let first = self.next_ids[table];
+        let ids: Vec<i64> = (first..first + rows as i64).collect();
+        let mut columns = vec![Column::int64(ids.clone())];
+        if table == 0 {
+            // 3 行に 1 行を NULL にする
+            let text = Column::string(ids.iter().map(|id| format!("row-{id}")).collect())
+                .with_validity(ids.iter().map(|id| id % 3 != 0).collect())?;
+            columns.push(text);
+        }
+        let batch = ColumnBatch::new(columns)?;
+        match self.engine.append(self.tables[table], &batch) {
+            Ok(()) => {
+                self.next_ids[table] += rows as i64;
+                self.accounting[table].appended += rows as u64;
+                Ok(())
+            }
+            // 完了待ちの書き込みが多すぎて拒否された行は、受け付けられていない
+            Err(Error::Backpressure { .. }) => Ok(()),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    /// 受け付け済みの行数の合計を返す。
+    fn appended_rows(&self) -> u64 {
+        self.accounting.iter().map(|table| table.appended).sum()
+    }
+
+    /// 行き先が決まった (公開された、または失われた) 行数の合計を返す。
+    fn settled_rows(&self) -> u64 {
+        self.accounting
+            .iter()
+            .map(|table| table.sealed + table.lost)
+            .sum()
+    }
+
+    /// コミットを依頼する。
+    fn commit(&mut self) -> noprop::TestResult {
+        let commit = self.engine.commit()?;
+        self.commits.insert(commit, self.appended_rows());
+        Ok(())
+    }
+
+    /// 次に依頼されている I/O 操作を 1 つ処理する。操作がなければ `false` を返す。
+    ///
+    /// `fail` が `true` の場合は、実行せずに失敗を通知する。
+    ///
+    /// I/O が失敗したファイルに対する依頼済みの書き込みは、内容が不定になったファイルへの
+    /// 書き込みであり、実行しない。エンジンは最初の失敗でそのセグメントを破棄しているため、
+    /// 結果はどちらであっても無視されなければならない。`late_success` が `true` の場合は
+    /// 成功を、そうでない場合は失敗を通知する。
+    fn step(&mut self, fail: bool, late_success: bool) -> noprop::TestResult<bool> {
+        let Some(action) = self.engine.poll_action() else {
+            return Ok(false);
+        };
+        let operation = action.operation();
+        let path = match &action {
+            Action::List { .. } => None,
+            Action::Create { path, .. }
+            | Action::Write { path, .. }
+            | Action::Sync { path, .. }
+            | Action::Delete { path, .. }
+            | Action::Read { path, .. }
+            | Action::Rename { from: path, .. } => Some(path.clone()),
+        };
+        if matches!(action, Action::Read { .. }) {
+            // 読み込みの失敗は、確定済みのセグメントの内容を変えない
+            if fail {
+                self.engine.handle_event(Event::IoFailed { operation })?;
+            } else {
+                let event = self.storage.execute(action);
+                self.engine.handle_event(event)?;
+            }
+            return Ok(true);
+        }
+        let already_broken = path.as_ref().is_some_and(|path| self.broken.contains(path));
+        if let Action::Delete { path, .. } = &action {
+            // 削除は、内容が不定になったファイルに対しても実行できる
+            self.broken.remove(path);
+            let event = self.storage.execute(action);
+            self.engine.handle_event(event)?;
+            return Ok(true);
+        }
+        if already_broken {
+            // 書き込みの失敗を通知した後に、同じファイルを同期したり公開したりしてはならない
+            assert!(
+                matches!(action, Action::Write { .. }),
+                "I/O が失敗したファイルに対する操作が依頼された: {action:?}"
+            );
+            if late_success && !fail {
+                self.engine.handle_event(Event::IoCompleted { operation })?;
+                self.late_successes += 1;
+            } else {
+                self.engine.handle_event(Event::IoFailed { operation })?;
+                self.late_failures += 1;
+            }
+            return Ok(true);
+        }
+        if fail {
+            if let Some(path) = path {
+                self.broken.insert(path);
+            }
+            self.engine.handle_event(Event::IoFailed { operation })?;
+        } else {
+            let event = self.storage.execute(action);
+            self.engine.handle_event(event)?;
+        }
+        Ok(true)
+    }
+
+    /// 溜まっている通知をすべて処理し、集計へ反映する。
+    fn drain_notifications(&mut self) {
+        while let Some(notification) = self.engine.poll_notification() {
+            match notification {
+                Notification::SegmentSealed { segment } => {
+                    let table = table_index(&segment.table);
+                    let rows = segment.num_rows.expect("公開したセグメントの行数は分かる");
+                    self.accounting[table].sealed += rows;
+                    assert!(
+                        self.storage.files.contains_key(&segment.path),
+                        "公開が通知されたセグメントがストレージにない: {}",
+                        segment.path
+                    );
+                    assert!(
+                        self.sealed_rows
+                            .insert(segment.path.clone(), rows)
+                            .is_none(),
+                        "同じパスのセグメントが 2 度公開された: {}",
+                        segment.path
+                    );
+                }
+                Notification::CompactionCompleted { segment, replaced } => {
+                    assert!(
+                        self.storage.files.contains_key(&segment.path),
+                        "書き直したセグメントがストレージにない: {}",
+                        segment.path
+                    );
+                    assert!(replaced.len() >= 2, "まとめたセグメントが 2 つに満たない");
+                    // 書き直したセグメントの行数は、置き換えたセグメントの行数の合計と一致する
+                    let mut rows = 0;
+                    for input in &replaced {
+                        rows += self
+                            .sealed_rows
+                            .remove(&input.path)
+                            .expect("置き換えたセグメントは、公開を見届けたものである");
+                        assert_eq!(input.table, segment.table);
+                        assert_eq!(input.session, segment.session);
+                    }
+                    assert_eq!(segment.num_rows, Some(rows), "まとめた前後で行数が違う");
+                    // 範囲は、置き換えたセグメントの連番の範囲の和とちょうど一致する
+                    assert_eq!(segment.sequence, replaced[0].sequence);
+                    assert_eq!(
+                        segment.last_sequence,
+                        replaced[replaced.len() - 1].last_sequence
+                    );
+                    for pair in replaced.windows(2) {
+                        assert_eq!(pair[0].last_sequence + 1, pair[1].sequence);
+                    }
+                    assert!(
+                        self.sealed_rows
+                            .insert(segment.path.clone(), rows)
+                            .is_none(),
+                        "同じパスのセグメントが 2 度公開された: {}",
+                        segment.path
+                    );
+                    self.completed_compactions += 1;
+                }
+                Notification::CompactionFailed { .. } => {
+                    self.failed_compactions += 1;
+                }
+                Notification::SegmentFailed {
+                    table, lost_rows, ..
+                } => {
+                    let index = self
+                        .tables
+                        .iter()
+                        .position(|id| *id == table)
+                        .expect("通知されたテーブルは作成済みである");
+                    self.accounting[index].lost += lost_rows;
+                    self.failed_segments += 1;
+                }
+                Notification::CommitCompleted { commit } => {
+                    let appended = self
+                        .commits
+                        .remove(&commit)
+                        .expect("完了が通知されたコミットは依頼済みである");
+                    // コミットが完了した時点で、依頼より前に受け付けた行は、公開されているか、
+                    // 失われたことが通知されているかのどちらかである
+                    assert!(
+                        self.settled_rows() >= appended,
+                        "行き先の決まっていない行が残ったままコミットが完了した"
+                    );
+                    self.completed_commits += 1;
+                }
+                Notification::CommitFailed { commit } => {
+                    self.commits
+                        .remove(&commit)
+                        .expect("失敗が通知されたコミットは依頼済みである");
+                    let lost: u64 = self.accounting.iter().map(|table| table.lost).sum();
+                    assert!(lost > 0, "失われた行がないのにコミットが失敗した");
+                    self.failed_commits += 1;
+                }
+                Notification::Ready { .. } | Notification::RecoveryFailed => {
+                    panic!("復旧の通知は起動時にだけ届く: {notification:?}");
+                }
+            }
+        }
+    }
+
+    /// 異常終了に見立ててエンジンを捨て、同じストレージの上で新しいセッションを起動する。
+    fn restart(&mut self, config: &EngineConfig) -> noprop::TestResult {
+        // 公開されていなかった行は、通知されることなく失われる
+        for table in &mut self.accounting {
+            table.lost = table.appended - table.sealed;
+        }
+        self.commits.clear();
+        self.broken.clear();
+        let mut config = config.clone();
+        config.session = format!("session-{:03}", self.sessions);
+        self.sessions += 1;
+        self.engine = Engine::new(config)?;
+        self.recover()
+    }
+}
+
+/// テーブルの名前から、テーブルの位置を返す。
+fn table_index(name: &str) -> usize {
+    TABLE_NAMES
+        .iter()
+        .position(|table| *table == name)
+        .expect("テーブルの名前は既知のものである")
+}
+
+/// 追加した行は、公開されたセグメントに含まれるか、失われたことが通知されるかの
+/// どちらかになる。
+///
+/// - ストレージに対する約束 (末尾への追記、同期してからの公開、既存のファイルを
+///   上書きしない) が、I/O の失敗や再起動を挟んでも守られる
+/// - コミットの完了は、それより前に受け付けた行の行き先がすべて決まった後に通知される
+/// - 破棄されたセグメントに対する依頼済みの書き込みの結果は、成功でも失敗でも無視される
+/// - 依頼された I/O の結果をすべて通知し終えると、完了待ちの書き込みのバイト数は 0 に戻る
+/// - 最後にすべての I/O を成功させてコミットすると、書き込み途中のファイルは残らず、
+///   公開されたファイルはすべて公式の Reader で読め、その行数が通知と一致する
+/// - 公開された行の通し番号は、テーブルごとに重複がなく、追加した順に並ぶ
+/// - コンパクションで書き直したセグメントの行数は、置き換えたセグメントの行数の合計と一致し、
+///   連番の範囲は、置き換えたセグメントの範囲の和と一致する
+/// - コンパクションの途中で I/O が失敗しても、再起動しても、公開された行は失われず、
+///   重複もしない
+/// - 最後には、確定済みのセグメントの一覧が、ストレージにあるファイルと一致する
+#[test]
+fn prop_every_appended_row_is_published_or_reported_lost() -> noprop::TestResult {
+    let seed = noprop::seed_from_env_or_time("AKE_PBT_SEED")?;
+    let mut runner = noprop::Runner::new(seed);
+
+    let completed_commits = Counter::new(0usize);
+    let failed_commits = Counter::new(0usize);
+    let failed_segments = Counter::new(0usize);
+    let deleted_incomplete_segments = Counter::new(0usize);
+    let multi_segment_tables = Counter::new(0usize);
+    let lossless_cases = Counter::new(0usize);
+    let late_successes = Counter::new(0usize);
+    let late_failures = Counter::new(0usize);
+    let completed_compactions = Counter::new(0usize);
+    let surviving_compacted_segments = Counter::new(0usize);
+
+    runner.run(128, |ctx| {
+        let mut config = EngineConfig::new("session-000");
+        // Row Group とセグメントが細かく切り替わる設定と、まとまる設定の両方を試す。
+        // 目安のサイズ 0 は、行のない追加でも「目安に達した」ことになる境界である
+        config.row_group_target_bytes = noprop::sample_choice(ctx, &[0, 1, 256, 1 << 20]);
+        config.segment_max_bytes = noprop::sample_choice(ctx, &[1, 4096, 1 << 30]);
+        config.row_group_interval_ms = 100;
+        config.segment_interval_ms = 1_000;
+        config.max_pending_io_bytes = noprop::sample_choice(ctx, &[64, 1 << 30]);
+        // 自動のコンパクションを使わない設定と、時刻の通知で始まる設定の両方を試す
+        config.compaction_min_segments = noprop::sample_choice(ctx, &[0, 0, 2, 3]);
+        let mut world = World::new(&config)?;
+
+        let steps = noprop::sample_usize_in(ctx, 0..=120);
+        for _ in 0..steps {
+            match noprop::sample_weighted_index(ctx, &OPERATION_WEIGHTS) {
+                0 => {
+                    let table = noprop::sample_usize_in(ctx, 0..=1);
+                    let rows = noprop::sample_with_boundaries(
+                        ctx,
+                        &[0, 1],
+                        noprop::Ratio::one_nth(4),
+                        |ctx| noprop::sample_usize_in(ctx, 0..=40),
+                    );
+                    world.append(table, rows)?;
+                }
+                1 => {
+                    world.now_ms += noprop::sample_u64_in(ctx, 0..=600);
+                    world.engine.handle_event(Event::Tick {
+                        now_ms: world.now_ms,
+                    })?;
+                }
+                2 => world.commit()?,
+                3 => {
+                    let late_success = noprop::sample_bool(ctx);
+                    world.step(false, late_success)?;
+                }
+                4 => {
+                    world.step(true, false)?;
+                }
+                5 => {
+                    world.engine.compact()?;
+                }
+                _ => world.restart(&config)?,
+            }
+            world.drain_notifications();
+        }
+
+        // 最後に、I/O をすべて成功させながらコミットが完了するまで進める。
+        // 途中で破棄されたセグメントがあると最初のコミットは失敗として報告されるため、
+        // 完了するまで依頼し直す
+        let mut settled = false;
+        for _ in 0..3 {
+            world.commit()?;
+            while world.step(false, false)? {
+                world.drain_notifications();
+            }
+            world.drain_notifications();
+            assert!(world.commits.is_empty(), "応答のないコミットが残っている");
+            if world.settled_rows() == world.appended_rows() {
+                settled = true;
+                break;
+            }
+        }
+        assert!(
+            settled,
+            "コミットを繰り返しても、行き先の決まらない行が残っている"
+        );
+        // 操作の途中で始めたコンパクションは、I/O の失敗や再起動に遮られて、完了まで進むことが
+        // 少ない。I/O がすべて成功するここで、半分のケースについてコンパクションを始め、
+        // 完了まで進める。以降の確認は、まとめた後の状態に対しても成り立つ
+        if noprop::sample_bool(ctx) && world.engine.compact()? {
+            while world.step(false, false)? {
+                world.drain_notifications();
+            }
+            world.drain_notifications();
+        }
+        // 完了待ちのバイト数が戻らないと、いずれ行の追加が拒否され続けるようになる
+        assert_eq!(
+            world.engine.pending_io_bytes(),
+            0,
+            "すべての I/O の結果を通知したのに、完了待ちの書き込みが残っている"
+        );
+
+        for (table, accounting) in world.accounting.iter().enumerate() {
+            assert_eq!(
+                accounting.appended,
+                accounting.sealed + accounting.lost,
+                "行き先の説明できない行がある: {}",
+                TABLE_NAMES[table]
+            );
+        }
+        assert!(
+            world
+                .storage
+                .files
+                .keys()
+                .all(|path| path.ends_with(".parquet")),
+            "書き込み途中のファイルが残っている: {:?}",
+            world.storage.files.keys().collect::<Vec<_>>()
+        );
+
+        // 確定済みのセグメントの一覧は、ストレージにあるファイルと一致する。
+        // 置き換えたセグメントは残っておらず、書き直したセグメントは一覧に入っている
+        let listed: BTreeSet<&str> = world
+            .engine
+            .segments()
+            .iter()
+            .map(|segment| segment.path.as_str())
+            .collect();
+        let stored: BTreeSet<&str> = world.storage.files.keys().map(String::as_str).collect();
+        assert_eq!(listed, stored, "一覧とストレージのファイルが一致しない");
+        assert_eq!(
+            listed.len(),
+            world.engine.segments().len(),
+            "一覧に重複がある"
+        );
+        if listed.iter().any(|path| {
+            path.contains('-')
+                && path
+                    .rsplit('/')
+                    .next()
+                    .is_some_and(|file| file.contains('-'))
+        }) {
+            surviving_compacted_segments.set(surviving_compacted_segments.get() + 1);
+        }
+
+        // 公開されたファイルを読み戻す。パスはセッション名と連番の順に並んでいる
+        let mut published: [Vec<i64>; 2] = [Vec::new(), Vec::new()];
+        let mut segments = [0usize; 2];
+        for (path, bytes) in &world.storage.files {
+            let table = table_index(path.split('/').nth(1).ok_or("想定していないパス")?);
+            let parquet = parquet_reader::read(bytes.clone())?;
+            segments[table] += 1;
+            for row_group in &parquet.row_groups {
+                for cell in &row_group[0].cells {
+                    let Some(Cell::Int64(id)) = cell else {
+                        return Err(format!("通し番号ではない値: {cell:?}").into());
+                    };
+                    published[table].push(*id);
+                }
+                if table == 0 {
+                    // NULL の位置と値が、通し番号から決まる内容と一致する
+                    for (cell, id) in row_group[1].cells.iter().zip(&row_group[0].cells) {
+                        let Some(Cell::Int64(id)) = id else {
+                            return Err("通し番号がない".into());
+                        };
+                        let expected = (id % 3 != 0).then(|| Cell::String(format!("row-{id}")));
+                        assert_eq!(cell, &expected);
+                    }
+                }
+            }
+        }
+        for (table, ids) in published.iter().enumerate() {
+            assert_eq!(
+                ids.len() as u64,
+                world.accounting[table].sealed,
+                "公開されたファイルの行数が通知と一致しない: {}",
+                TABLE_NAMES[table]
+            );
+            assert!(
+                ids.windows(2).all(|pair| pair[0] < pair[1]),
+                "公開された行が追加した順に並んでいない: {}",
+                TABLE_NAMES[table]
+            );
+        }
+
+        completed_commits.set(completed_commits.get() + world.completed_commits);
+        failed_commits.set(failed_commits.get() + world.failed_commits);
+        failed_segments.set(failed_segments.get() + world.failed_segments);
+        deleted_incomplete_segments
+            .set(deleted_incomplete_segments.get() + world.deleted_incomplete_segments);
+        late_successes.set(late_successes.get() + world.late_successes);
+        late_failures.set(late_failures.get() + world.late_failures);
+        completed_compactions.set(completed_compactions.get() + world.completed_compactions);
+        if segments.iter().any(|count| *count >= 2) {
+            multi_segment_tables.set(multi_segment_tables.get() + 1);
+        }
+        if world.accounting.iter().all(|table| table.lost == 0) && world.appended_rows() > 0 {
+            lossless_cases.set(lossless_cases.get() + 1);
+        }
+        Ok(())
+    })?;
+
+    // コンパクションの中止と、その途中での再起動は、まれにしか現れない。それらは
+    // compaction.rs の Property-Based Testing で、狙って確かめている。
+    // 300 個のシードで計測したところ、どの領域も 128 ケース中 6 ケース以上で現れた。
+    // 最も少ないのは、行が 1 つも失われないケースと、最後まで残ったまとめたセグメントであり、
+    // どちらも中央値は 16 ケース (1 ケースあたり 1/8) である。見逃しは (7/8)^128 ≈ 4e-8 である。
+    // 遅れて届く結果は、作成と書き込みがまとめて依頼された直後の失敗で現れる。8 つのシードで
+    // 計測したところ、成功・失敗ともに 128 ケース中 26 ケース以上 (1 ケースあたり 1/5 以上) で
+    // 現れた。見逃しは (4/5)^128 ≈ 4e-13 以下である
+    for (name, count) in [
+        ("コミットの完了", &completed_commits),
+        ("コミットの失敗", &failed_commits),
+        ("セグメントの破棄", &failed_segments),
+        (
+            "再起動時の書き込み途中のセグメントの削除",
+            &deleted_incomplete_segments,
+        ),
+        ("複数のセグメントを持つテーブル", &multi_segment_tables),
+        ("行が 1 つも失われないケース", &lossless_cases),
+        (
+            "破棄済みのセグメントへ遅れて届いた書き込みの成功",
+            &late_successes,
+        ),
+        (
+            "破棄済みのセグメントへ遅れて届いた書き込みの失敗",
+            &late_failures,
+        ),
+        ("コンパクションの完了", &completed_compactions),
+        (
+            "最後まで残った、まとめたセグメント",
+            &surviving_compacted_segments,
+        ),
+    ] {
+        assert!(count.get() > 0, "{name}に一度も到達していない\n{runner}");
+    }
+    Ok(())
+}
+
+/// 列挙の結果に含めるファイルの、名前から読み取れる内容。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct ListedRange {
+    table: &'static str,
+    session: &'static str,
+    /// 範囲の最初の連番。
+    first: u64,
+    /// 範囲の最後の連番。
+    last: u64,
+}
+
+impl ListedRange {
+    /// 同じテーブルの同じセッションにあり、`inner` より厳密に広い範囲を持つかどうか。
+    fn strictly_contains(self, inner: Self) -> bool {
+        self.table == inner.table
+            && self.session == inner.session
+            && self.first <= inner.first
+            && inner.last <= self.last
+            && (self.first, self.last) != (inner.first, inner.last)
+    }
+}
+
+/// 起動時の復旧が置き換え済みとして削除するセグメントは、同じテーブルの同じセッションにある、
+/// より広い範囲のセグメントに含まれるものだけである。
+///
+/// 列挙の結果として、連番の範囲を名前に持つファイルを無作為に並べて渡す。同じファイルが
+/// 2 回現れる場合と、連番の桁数だけが違う名前のファイルがある場合を含める。
+///
+/// - 列挙の結果のファイルは、残すか、削除を依頼するかのどちらかである
+/// - 削除を依頼するファイルの範囲は、残すファイルのどれかの範囲に含まれ、かつ同じ範囲ではない
+/// - 残すファイルの範囲は、列挙の結果のどのファイルの範囲にも、厳密には含まれない
+/// - 範囲がまったく同じファイルは、互いを理由に削除されることはない
+#[test]
+fn prop_recovery_deletes_only_strictly_contained_segments() -> noprop::TestResult {
+    let seed = noprop::seed_from_env_or_time("AKE_PBT_SEED")?;
+    let mut runner = noprop::Runner::new(seed);
+
+    // 以下の計数は、対象の領域に実際に到達して検証できたことを確かめるためのものである
+    let cases_with_deletion = Counter::new(0usize);
+    let cases_with_identical_ranges = Counter::new(0usize);
+
+    runner.run(1024, |ctx| {
+        let mut engine = Engine::new(EngineConfig::new("session-000"))?;
+        let list = engine.poll_action().expect("列挙が依頼されている");
+
+        // 名前から読み取れる内容と、そのパス
+        let mut listed: Vec<(ListedRange, String)> = Vec::new();
+        let count = noprop::sample_usize_in(ctx, 0..=12);
+        for _ in 0..count {
+            let table = noprop::sample_choice(ctx, &TABLE_NAMES);
+            let session = noprop::sample_choice(ctx, &["session-000", "session-001"]);
+            // 範囲が含まれ合うように、連番は狭い範囲から選ぶ
+            let first = noprop::sample_usize_in(ctx, 0..=4) as u64;
+            let last = first + noprop::sample_usize_in(ctx, 0..=3) as u64;
+            // このエンジンは 6 桁に埋めた名前だけを作るが、埋めていない名前も解釈する
+            let name = match (first == last, noprop::sample_bool(ctx)) {
+                (true, true) => format!("{first:06}"),
+                (true, false) => format!("{first}"),
+                (false, true) => format!("{first:06}-{last:06}"),
+                (false, false) => format!("{first}-{last}"),
+            };
+            let range = ListedRange {
+                table,
+                session,
+                first,
+                last,
+            };
+            listed.push((range, format!("tables/{table}/{session}/{name}.parquet")));
+        }
+        let entries = listed
+            .iter()
+            .map(|(_, path)| FileEntry {
+                path: path.clone(),
+                size: 1,
+            })
+            .collect();
+        engine.handle_event(Event::Listed {
+            operation: list.operation(),
+            entries,
+        })?;
+
+        let deleted: Vec<String> = std::iter::from_fn(|| engine.poll_action())
+            .map(|action| match action {
+                Action::Delete { path, .. } => path,
+                other => panic!("復旧で依頼されるのは削除だけである: {other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            engine.poll_notification(),
+            Some(Notification::Ready {
+                deleted_incomplete_segments: 0,
+                deleted_superseded_segments: deleted.len(),
+            })
+        );
+
+        // 列挙の結果のファイルは、残すか、削除を依頼するかのどちらかである
+        let mut remaining: BTreeMap<&str, usize> = BTreeMap::new();
+        for (_, path) in &listed {
+            *remaining.entry(path.as_str()).or_default() += 1;
+        }
+        let kept = engine.segments();
+        for path in kept
+            .iter()
+            .map(|segment| segment.path.as_str())
+            .chain(deleted.iter().map(String::as_str))
+        {
+            let count = remaining
+                .get_mut(path)
+                .expect("列挙の結果にないファイルが現れた");
+            assert!(*count > 0, "列挙の結果より多く現れた: {path}");
+            *count -= 1;
+        }
+        assert!(
+            remaining.values().all(|count| *count == 0),
+            "残されず、削除も依頼されないファイルがある"
+        );
+
+        let range_of = |path: &str| {
+            listed
+                .iter()
+                .find(|(_, listed_path)| listed_path == path)
+                .expect("列挙の結果にあるファイルである")
+                .0
+        };
+        let kept_ranges: Vec<ListedRange> =
+            kept.iter().map(|segment| range_of(&segment.path)).collect();
+        // 一覧の内容は、名前から読み取れる内容と一致する
+        for (segment, range) in kept.iter().zip(&kept_ranges) {
+            assert_eq!(segment.table, range.table);
+            assert_eq!(segment.session, range.session);
+            assert_eq!(
+                (segment.sequence, segment.last_sequence),
+                (range.first, range.last)
+            );
+        }
+        for path in &deleted {
+            let range = range_of(path);
+            assert!(
+                kept_ranges
+                    .iter()
+                    .any(|outer| outer.strictly_contains(range)),
+                "より広い範囲のセグメントがないのに、削除が依頼された: {path}"
+            );
+        }
+        for range in &kept_ranges {
+            assert!(
+                !listed
+                    .iter()
+                    .any(|(outer, _)| outer.strictly_contains(*range)),
+                "より広い範囲のセグメントがあるのに、残された: {range:?}"
+            );
+        }
+
+        if !deleted.is_empty() {
+            cases_with_deletion.set(cases_with_deletion.get() + 1);
+        }
+        let ranges: BTreeSet<ListedRange> = listed.iter().map(|(range, _)| *range).collect();
+        if ranges.len() < listed.len() {
+            cases_with_identical_ranges.set(cases_with_identical_ranges.get() + 1);
+        }
+        Ok(())
+    })?;
+
+    assert!(cases_with_deletion.get() > 0);
+    assert!(cases_with_identical_ranges.get() > 0);
+    Ok(())
+}

@@ -1,0 +1,464 @@
+---
+name: ake-rs
+description: "時雨堂の Sans I/O / no_std な追記専用ストレージエンジン ake (Rust クレート) の機能 / API リファレンス。追加された行を Apache Parquet のセグメントとして書き出す Engine の動かし方 (Action / Event / Notification)、EngineConfig、スキーマとカラムのバッチ、JSON の取り込み、コミット、コンパクション、ParquetReader、ファイルの配置、エラーに関する質問時に使用。"
+---
+
+# ake-rs
+
+Sans I/O / no_std な、追記専用のストレージエンジン。テーブルごとに追加された行を、Apache Parquet のセグメント (ファイル) として書き出す。
+
+## 特徴
+
+- Sans I/O
+  - ファイル操作、時計、タイマーに触れず、実行すべき I/O を値として出力する
+  - Tokio、同期 I/O、ブラウザの OPFS など、任意のストレージの上で動かせる
+- no_std 対応
+  - `alloc` だけで動く
+- 追記専用
+  - 行の更新と削除は行わない
+- Streaming Write
+  - Row Group を確定するたびに書き出し、ファイル全体をメモリに保持しない
+- Apache Parquet
+  - Zstandard による圧縮に対応する
+  - 保存したファイルは、変換せずに DuckDB で読める
+- JSON の取り込み
+  - JSON のテキストを VARIANT のカラムに保存し、指定したキーを型付きのカラムにも写す
+- コンパクション
+  - 小さなセグメントを、行を変えずに 1 つのセグメントへまとめて書き直す
+- 不完全なファイルを公開しない
+  - Footer まで書き込んで同期した後に、確定済みの名前へ変更する
+
+検索や集計の機能は持たない。保存したファイルは、DuckDB、DuckDB-Wasm、DuckLake で読むことを想定している。
+
+## バージョン情報
+
+| 項目 | 内容 |
+| --- | --- |
+| crate 名 | `ake` |
+| バージョン | 2026.0.0 |
+| Rust Edition | 2024 |
+| 最小 Rust バージョン | 1.95 |
+| ライセンス | Apache-2.0 |
+| 直接の依存 | `nojson` (JSON のパーサー)、`ruzstd` (Zstandard) |
+
+ブラウザから使う場合は、`@shiguredo/ake` を使う (`skills/ake-js/SKILL.md`)。`ake` と `@shiguredo/ake` は、常に同じバージョンでリリースする。
+
+このクレートは re-export を行わない。型は、定義しているモジュールから直接 import する。
+
+```rust
+use ake::config::EngineConfig;
+use ake::engine::Engine;
+use ake::parquet::schema::{DataType, Field, Schema};
+```
+
+## モジュール構成
+
+| モジュール | 役割 |
+| --- | --- |
+| `engine` | `Engine`。行の追加、コミット、コンパクション、I/O の依頼と結果の受け取り |
+| `config` | `EngineConfig`。エンジンの動作設定 |
+| `action` | `Action`。エンジンが依頼する I/O 操作 |
+| `event` | `Event` と `FileEntry`。外部からエンジンへ通知する出来事 |
+| `notification` | `Notification`。エンジンから利用者への通知 |
+| `segment` | `SegmentInfo`。確定済みのセグメントの情報 |
+| `id` | `TableId`、`OperationId`、`CommitId` |
+| `error` | `Error`。エンジンと JSON の変換が返すエラー |
+| `json` | JSON のテキストを行にする `JsonMapping` / `JsonBatch` と、`parse` |
+| `timestamp` | 時刻の表記を、マイクロ秒へ変換する関数 |
+| `parquet::schema` | `Schema`、`Field`、`DataType` |
+| `parquet::column` | `Column`、`ColumnBatch`、`Values`、`VariantValue` |
+| `parquet::compression` | `Compression` |
+| `parquet::encoder` | `ParquetEncoder`、`EncoderOptions`。Parquet のバイト列への逐次エンコード |
+| `parquet::reader` | `ParquetReader`。ake が書いた Parquet ファイルの読み出し |
+| `parquet::variant` | `Variant` (値の木) と、VARIANT のカラムへ渡すバイト列への `encode` |
+| `parquet::error` | Parquet のエンコードと読み出しが返すエラー |
+
+## クイックスタート
+
+エンジンは I/O を行わない。`poll_action()` で得た操作を呼び出し側が実行し、その結果を `handle_event()` で通知する。次の例は、メモリ上のバイト列をストレージに見立てている。同じ内容が `examples/memory_store.rs` にあり、`cargo run --example memory_store` で実行できる。
+
+```rust
+use std::collections::BTreeMap;
+
+use ake::action::Action;
+use ake::config::EngineConfig;
+use ake::engine::Engine;
+use ake::error::Error;
+use ake::event::{Event, FileEntry};
+use ake::notification::Notification;
+use ake::parquet::column::{Column, ColumnBatch};
+use ake::parquet::schema::{DataType, Field, Schema};
+
+/// エンジンが依頼する I/O を、依頼がなくなるまでメモリ上で実行する。
+fn run(engine: &mut Engine, files: &mut BTreeMap<String, Vec<u8>>) -> Result<(), Error> {
+    while let Some(action) = engine.poll_action() {
+        let operation = action.operation();
+        let event = match action {
+            Action::List { .. } => {
+                let entries = files
+                    .iter()
+                    .map(|(path, bytes)| FileEntry {
+                        path: path.clone(),
+                        size: bytes.len() as u64,
+                    })
+                    .collect();
+                Event::Listed { operation, entries }
+            }
+            Action::Create { path, .. } => {
+                files.insert(path, Vec::new());
+                Event::IoCompleted { operation }
+            }
+            Action::Write { path, bytes, .. } => {
+                files.entry(path).or_default().extend(bytes);
+                Event::IoCompleted { operation }
+            }
+            // メモリ上のストレージでは、同期すべきものがない
+            Action::Sync { .. } => Event::IoCompleted { operation },
+            Action::Rename { from, to, .. } => {
+                if let Some(bytes) = files.remove(&from) {
+                    files.insert(to, bytes);
+                }
+                Event::IoCompleted { operation }
+            }
+            // セグメントをまとめて書き直すときに、確定済みのセグメントの全体を読む
+            Action::Read { path, .. } => match files.get(&path) {
+                Some(bytes) => Event::ReadCompleted {
+                    operation,
+                    bytes: bytes.clone(),
+                },
+                None => Event::IoFailed { operation },
+            },
+            Action::Delete { path, .. } => {
+                files.remove(&path);
+                Event::IoCompleted { operation }
+            }
+        };
+        engine.handle_event(event)?;
+    }
+    Ok(())
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // ストレージに見立てた、パスごとのバイト列
+    let mut files = BTreeMap::new();
+    let mut engine = Engine::new(EngineConfig::new("session-1"))?;
+
+    // 起動時の復旧 (ファイルの列挙) が終わると、テーブルを作れるようになる
+    run(&mut engine, &mut files)?;
+    assert!(matches!(
+        engine.poll_notification(),
+        Some(Notification::Ready { .. })
+    ));
+
+    let schema = Schema::new(vec![
+        Field::new("timestamp_ms", DataType::Int64),
+        Field::nullable("rtt_ms", DataType::Float64),
+    ])?;
+    let table = engine.create_table("rtc_stats", schema)?;
+
+    // 2 行目の rtt_ms は NULL
+    let batch = ColumnBatch::new(vec![
+        Column::int64(vec![1_000, 2_000, 3_000]),
+        Column::float64(vec![12.5, 0.0, 13.0]).with_validity(vec![true, false, true])?,
+    ])?;
+    engine.append(table, &batch)?;
+
+    // コミットすると、追加した行が確定済みのセグメントとして公開される
+    let commit = engine.commit()?;
+    run(&mut engine, &mut files)?;
+    while let Some(notification) = engine.poll_notification() {
+        match notification {
+            Notification::SegmentSealed { segment } => println!("sealed: {}", segment.path),
+            Notification::CommitCompleted { commit: completed } => assert_eq!(completed, commit),
+            other => println!("{other:?}"),
+        }
+    }
+
+    assert!(files.contains_key("tables/rtc_stats/session-1/000000.parquet"));
+    Ok(())
+}
+```
+
+## エンジンの動かし方
+
+1. `Engine::new(config)` でエンジンを作る
+2. `poll_action()` で得た `Action` を、得た順に実行する
+3. 実行した結果を、`handle_event()` で通知する
+4. `poll_notification()` で `Notification` を受け取る
+
+- エンジンは、最初に `Action::List` を出力する。その結果を通知して `Notification::Ready` を受け取るまで、テーブルの作成や行の追加はできない (`Error::NotReady`)
+- エンジンは時計を持たない。時刻の経過は `Event::Tick` で通知する。エンジンは通知された時刻だけをもとに、Row Group の出力、セグメントのローテーション、自動のコンパクションを判断する
+- 1 つのストアに書き込めるエンジンは 1 つだけである。排他は呼び出し側が行う
+
+| `Engine` のメソッド | 内容 |
+| --- | --- |
+| `new(config) -> Result<Engine, Error>` | エンジンを作る。セッション名が使えない名前の場合はエラーを返す |
+| `create_table(name, schema) -> Result<TableId, Error>` | テーブルを作る |
+| `append(table, &batch) -> Result<(), Error>` | 行を追加する。エラーを返した場合、バッチは取り込まれていない |
+| `commit() -> Result<CommitId, Error>` | それまでに追加した行の確定を依頼する |
+| `compact() -> Result<bool, Error>` | コンパクションを始める。まとめられるセグメントがなければ `false` を返す |
+| `is_compacting() -> bool` | コンパクションが進行中かどうかを返す |
+| `handle_event(event) -> Result<(), Error>` | I/O の結果や時刻の経過を通知する |
+| `poll_action() -> Option<Action>` | 実行すべき I/O 操作を 1 つ取り出す |
+| `poll_notification() -> Option<Notification>` | 通知を 1 つ取り出す |
+| `segments() -> &[SegmentInfo]` | 確定済みのセグメントの一覧を返す |
+| `pending_io_bytes() -> u64` | 完了していない書き込みのバイト数を返す |
+
+### Action
+
+エンジンが依頼する I/O 操作。どの操作も `operation` (操作の ID) を持ち、`action.operation()` で取り出せる。パスはストアのルートからの相対パスで、区切り文字は `/` である。途中のディレクトリが存在しない場合は、呼び出し側が作る。
+
+| Action | 内容 | 成功の通知 |
+| --- | --- | --- |
+| `List` | ストアにあるすべてのファイルを列挙する | `Event::Listed` |
+| `Create { path }` | 空のファイルを作る。同じパスのファイルが既にある場合は、中身を空にする | `Event::IoCompleted` |
+| `Write { path, offset, bytes }` | ファイルの末尾にバイト列を書き込む。`offset` は、書き込む前のファイルサイズと常に等しい | `Event::IoCompleted` |
+| `Sync { path }` | ファイルに書き込んだ内容を、ストレージへ同期する | `Event::IoCompleted` |
+| `Rename { from, to }` | ファイルの名前を変える。書き込み中のセグメントを公開するために使う | `Event::IoCompleted` |
+| `Read { path }` | ファイルの全体を読む。コンパクションで使う | `Event::ReadCompleted` |
+| `Delete { path }` | ファイルを削除する。対象が存在しない場合は、成功として扱ってよい | `Event::IoCompleted` |
+
+- `Write` は、すべてのバイトを書き込めた場合だけ成功を通知する。一部しか書き込めなかった場合は、失敗を通知する
+- 失敗は、どの操作でも `Event::IoFailed` で通知する
+
+### Event
+
+| Event | 内容 |
+| --- | --- |
+| `Tick { now_ms }` | 時刻が進んだ。起点は任意だが、単調に増加する値でなければならない |
+| `IoCompleted { operation }` | I/O 操作が成功した |
+| `IoFailed { operation }` | I/O 操作が失敗した |
+| `Listed { operation, entries }` | `Action::List` が成功した。`entries` は `FileEntry { path, size }` の並びである |
+| `ReadCompleted { operation, bytes }` | `Action::Read` が成功した |
+
+### Notification
+
+| Notification | 内容 |
+| --- | --- |
+| `Ready { deleted_incomplete_segments, deleted_superseded_segments }` | 起動時の復旧が完了した。削除を依頼した、不完全なセグメントと、置き換え済みのセグメントの数を持つ |
+| `RecoveryFailed` | 起動時の復旧に失敗した。このエンジンは利用できない |
+| `SegmentSealed { segment }` | セグメントを確定済みとして公開した |
+| `SegmentFailed { table, path, lost_rows }` | I/O の失敗によりセグメントを破棄した。このセグメントに追加した行は、すべて失われる |
+| `CommitCompleted { commit }` | コミットが完了した。依頼した時点までに追加した行は、すべて確定済みのセグメントになっている |
+| `CommitFailed { commit }` | コミットが失敗した。対象のセグメントのうち、少なくとも 1 つが破棄された |
+| `CompactionCompleted { segment, replaced }` | コンパクションが完了した。`replaced` は、置き換えた元のセグメントである |
+| `CompactionFailed { skipped }` | コンパクションを中止した。行は失われていない |
+
+`SegmentInfo` は、`path`、`table`、`session`、`sequence`、`last_sequence`、`num_bytes`、`num_rows` を持つ。まとめたセグメントでは、`sequence` が範囲の最初の連番、`last_sequence` が最後の連番になる。起動時に見つけた過去のセグメントの `num_rows` は `None` である。
+
+## 設定
+
+`EngineConfig::new(session)` で既定値の設定を作り、フィールドを書き換える。
+
+| フィールド | 既定値 | 内容 |
+| --- | --- | --- |
+| `session` | なし | セッションの名前。セグメントを置くディレクトリの名前になる |
+| `row_group_target_bytes` | 256 KiB | Row Group を出力する目安のサイズ |
+| `row_group_interval_ms` | 5 秒 | Row Group を出力する間隔 |
+| `segment_max_bytes` | 32 MiB | セグメントの最大サイズ |
+| `segment_interval_ms` | 5 秒 | セグメントをローテーションする間隔 |
+| `max_pending_io_bytes` | 16 MiB | 完了していない書き込みのバイト数の上限。超えている間は、行の追加を `Error::Backpressure` で拒否する |
+| `compaction_min_segments` | 12 | コンパクションを自動で始める、まとめられるセグメントの数。0 の場合は自動では始めない |
+| `encoder.statistics` | `true` | Row Group 単位のカラム統計情報を生成するかどうか |
+| `encoder.compression` | `Compression::Zstd` | ページの圧縮方式。`Compression::Zstd` または `Compression::Uncompressed` |
+| `encoder.max_row_group_bytes` | 1 GiB | 未確定の Row Group としてバッファリングできる概算サイズの上限 |
+
+- テーブル名とセッション名には、1 バイト以上 64 バイト以下の ASCII 英数字、`_`、`-` だけを使える
+- 確定していないセグメントの行は、異常終了で失われる。`segment_interval_ms` を短くすると失われる行は減るが、小さなセグメントが増える。増えたセグメントは、コンパクションでまとめる
+
+## テーブルと行
+
+スキーマは `Schema::new(fields)` で作る。カラムは `Field::new(name, data_type)` (NULL を許容しない) か、`Field::nullable(name, data_type)` (NULL を許容する) で定義する。
+
+| `DataType` | Parquet の型 | `Column` のコンストラクタ |
+| --- | --- | --- |
+| `Boolean` | BOOLEAN | `Column::boolean(Vec<bool>)` |
+| `Int32` | INT32 | `Column::int32(Vec<i32>)` |
+| `Int64` | INT64 | `Column::int64(Vec<i64>)` |
+| `Float32` | FLOAT | `Column::float32(Vec<f32>)` |
+| `Float64` | DOUBLE | `Column::float64(Vec<f64>)` |
+| `Binary` | BYTE_ARRAY | `Column::binary(Vec<Vec<u8>>)` |
+| `String` | BYTE_ARRAY (STRING) | `Column::string(Vec<String>)` |
+| `Timestamp` | INT64 (TIMESTAMP、UTC、マイクロ秒) | `Column::timestamp(Vec<i64>)` |
+| `Variant` | VARIANT (`metadata` と `value` を持つグループ) | `Column::variant(Vec<VariantValue>)` |
+
+- 行は、カラム単位の値の並びである `ColumnBatch::new(columns)` として追加する。カラムの並びと型は、スキーマと一致していなければならない
+- NULL の行は、`column.with_validity(Vec<bool>)` で指定する。`false` の行が NULL になる。NULL の行の値は保存されない
+- `Timestamp` は、UTC の 1970-01-01T00:00:00 からのマイクロ秒である。DuckDB では `TIMESTAMP WITH TIME ZONE` として読める
+- スキーマは保存しない。エンジンを起動するたびに、テーブルを作るときに渡したものを使う
+
+## JSON の取り込み
+
+JSON のテキスト 1 件を、1 行として取り込める。`JsonMapping` で、JSON の最上位のキーから型付きのカラムへの対応を決め、`JsonBatch` でテキストをバッチにする。テキストの全体は VARIANT のカラムに入るため、行ごとに形が違っていてもよい。
+
+```rust
+use ake::json::{JsonColumn, JsonMapping, JsonType, TimestampFormat};
+
+let mapping = JsonMapping::new(
+    vec![JsonColumn::new(
+        "event_time",
+        "time",
+        JsonType::Timestamp(TimestampFormat::Rfc3339),
+    )],
+    "payload",
+)?;
+let table = engine.create_table("events", mapping.schema().clone())?;
+
+let mut batch = mapping.batch();
+// 行にできないテキストはエラーになり、バッチには入らない
+batch.push(r#"{"time":"2026-12-01T09:00:00+09:00","status":200}"#)?;
+engine.append(table, &batch.finish())?;
+```
+
+- `JsonColumn::new(name, key, json_type)` は NULL を許容しないカラム、`JsonColumn::nullable(...)` は NULL を許容するカラムである
+- テーブルのカラムは、型付きのカラムが指定した順に並び、最後に VARIANT のカラムが並ぶ
+
+| `JsonType` | カラムのデータ型 | 受け付ける JSON の値 |
+| --- | --- | --- |
+| `Boolean` | `Boolean` | 真偽値 |
+| `Int64` | `Int64` | 小数点も指数も含まない数値 |
+| `Float64` | `Float64` | 数値 |
+| `String` | `String` | 文字列 |
+| `Timestamp(TimestampFormat::Rfc3339)` | `Timestamp` | RFC 3339 の文字列 (`"2026-12-01T09:00:00.123+09:00"`) |
+| `Timestamp(TimestampFormat::UnixSeconds)` | `Timestamp` | 1970-01-01T00:00:00 (UTC) からの秒数 |
+| `Timestamp(TimestampFormat::UnixMillis)` | `Timestamp` | 1970-01-01T00:00:00 (UTC) からのミリ秒数 |
+
+- 数値
+  - 原文から直接変換する
+  - `9007199254740993` のような 53 bit を超える整数も、`1796083200123.456` のような小数つきのミリ秒も丸められない
+- 時刻
+  - 数値が秒かミリ秒かは値から確実には区別できないため、推測せずにカラムごとに指定する
+  - マイクロ秒より細かい桁は切り捨てる
+  - オフセットつきの時刻は UTC に直す
+  - RFC 3339 の形だけを受け付ける。日付と時刻を空白で区切った表記や、オフセットのない表記は受け付けない
+  - うるう秒 (`23:59:60`) は、保存先の型で表現できないため受け付けない
+- 行にできないテキスト
+  - JSON として正しくない
+  - オブジェクトのキーが重複している
+  - 整数が 38 桁を超えている
+  - NULL を許容しないカラムへ写す値がない、または `null` である
+  - 値の種類や表記が、カラムのデータ型に合わない (NULL を許容するカラムでも NULL にはならない)
+
+変換だけを行う関数もある。
+
+| 関数 | 内容 |
+| --- | --- |
+| `ake::json::parse(text) -> Result<Variant, Error>` | JSON のテキストを、Variant の値の木にする |
+| `ake::parquet::variant::encode(&variant) -> Result<VariantValue, Error>` | 値の木を、VARIANT のカラムへ渡すバイト列にする |
+| `ake::timestamp::from_rfc3339(text) -> Option<i64>` | RFC 3339 の文字列を、マイクロ秒にする |
+| `ake::timestamp::from_unix_seconds(number) -> Option<i64>` | 秒数を表す 10 進数の文字列を、マイクロ秒にする |
+| `ake::timestamp::from_unix_millis(number) -> Option<i64>` | ミリ秒数を表す 10 進数の文字列を、マイクロ秒にする |
+
+## コミットと失敗
+
+- 追加した行は、いったんメモリ上に溜められる
+- `commit()` は `CommitId` を返す。`Notification::CommitCompleted` を受け取った時点で、依頼した時点までに追加した行は、確定済みのセグメントになっている
+- コミットしなくても、セグメントは `segment_interval_ms` または `segment_max_bytes` でローテーションされ、確定済みのセグメントとして公開される
+- I/O に失敗したセグメントは、再試行せずに破棄する。失われた行数は `Notification::SegmentFailed` で通知する
+- 完了していない書き込みが `max_pending_io_bytes` を超えている間、`append()` は `Error::Backpressure` を返す。そのバッチは取り込まれていない
+
+## コンパクション
+
+短い間隔でローテーションやコミットをすると、小さなセグメントがたくさんできる。コンパクションは、それらを 1 つのセグメントへ書き直す。行は失われず、内容も変わらない。
+
+- 始め方
+  - `Event::Tick` のときに、まとめられるセグメントが `compaction_min_segments` 以上あれば、自動で始まる
+  - `engine.compact()` で、好きなときに始められる。設定に関係なく呼べる
+- まとめる対象
+  - 同じテーブルの同じセッションにあり、連番が隣り合う、確定済みのセグメント
+  - `segment_max_bytes` より小さく、まとめた後の合計が `segment_max_bytes` 以下になるもの
+  - スキーマが同じもの。過去のセッションのセグメントも対象になる
+- まとめ方
+  - 元のセグメントを読み (`Action::Read`)、行を 1 つのセグメントへ書き直す。Row Group と圧縮もまとまる
+  - 書き直したセグメントは、まとめた連番の範囲を名前に持つ (`000002-000005.parquet`)
+  - 書き直したセグメントを公開した後に、元のセグメントの削除を依頼する
+- 途中で終了した場合
+  - 公開する前に終了した場合は、元のセグメントがそのまま残る
+  - 公開した後、元のセグメントを削除し終える前に終了した場合は、次の起動で削除を依頼する。範囲つきの名前から、置き換え済みであることが分かる
+  - どの時点で終了しても、行は失われない
+- 自動のコンパクション
+  - 他より極端に大きなセグメントは、対象から外す。大きくなったセグメントを、小さなセグメントが少したまるたびに丸ごと書き直さないためである
+- 読めるファイル
+  - ake が書いた形のファイルだけを読む。それ以外の形のファイルは、対象から外す (`Notification::CompactionFailed` の `skipped`)
+
+## 保存したファイルを読む
+
+`ParquetReader` は、ake が書いた Parquet ファイルを読む。コンパクションが使っているものと同じである。ake が書かない形のファイルは、`ake::parquet::error::Error::UnsupportedFile` で拒否する。
+
+```rust
+use ake::parquet::reader::ParquetReader;
+
+let reader = ParquetReader::new(&bytes)?;
+println!("rows: {}", reader.num_rows());
+for index in 0..reader.num_row_groups() {
+    // 第 2 引数は、読んでよい行数の上限である
+    let batch = reader.read_row_group(index, 1 << 20)?;
+    println!("row group {index}: {} rows", batch.num_rows());
+}
+```
+
+- `bytes` は、ファイルの全体である
+- `read_row_group()` は、行数に比例したメモリを使う。壊れたファイルで大量のメモリを確保しないよう、行数の上限を呼び出し側が決める
+- NULL を許容するカラムは、NULL の行がなくても有効フラグを持つ
+
+## ファイルの配置
+
+パスはストアのルートからの相対パスである。
+
+```text
+tables/<テーブル名>/<セッション名>/000000.parquet         確定済みのセグメント
+tables/<テーブル名>/<セッション名>/000001.parquet.tmp     書き込み中のセグメント
+tables/<テーブル名>/<セッション名>/000002-000005.parquet  連番 2 から 5 のセグメントをまとめたもの
+```
+
+- セグメントは `.tmp` で終わる名前で書き込み、Footer まで書き終えて同期した後に、`.parquet` へ名前を変更する
+  - `.parquet` で終わるファイルは、常に完全な Parquet ファイルである
+- 同期は書き込みの成功を、名前の変更は同期の成功を確認してから依頼する
+- 起動時に見つけた `.tmp` のファイルは、異常終了で残った不完全なセグメントとして、削除を依頼する
+- 同じセッション名で起動し直すと、連番は続きから使う
+
+## Parquet の対応範囲
+
+- 対応しているもの
+  - フラットなスキーマ。VARIANT のカラムだけは、`metadata` と `value` を持つグループとして書く
+  - カラムごとの NULL の許容 (OPTIONAL / REQUIRED)
+  - PLAIN エンコーディング
+  - VARIANT の `metadata` の辞書エンコーディング。同じキーを持つ行が続くと、キーの一覧は 1 回だけ書かれる
+  - Zstandard によるページの圧縮 (圧縮レベルは 1 種類)、または圧縮なし
+  - Row Group 単位のカラム統計情報 (NULL の個数と Min / Max)
+- 対応していないもの
+  - VARIANT 以外のネストした型
+  - STRING、TIMESTAMP、VARIANT 以外の論理型 (DATE や DECIMAL など)
+  - マイクロ秒以外の単位の TIMESTAMP と、UTC に正規化しない TIMESTAMP
+  - VARIANT の Shredding
+  - VARIANT の `metadata` 以外のカラムの辞書エンコーディング
+
+## エラー
+
+エンジンと JSON の変換は `ake::error::Error` を返す。Parquet のエンコードと読み出しは `ake::parquet::error::Error` を返す。
+
+| `ake::error::Error` | 内容 |
+| --- | --- |
+| `InvalidName` | テーブル名またはセッション名として使えない名前である |
+| `DuplicateTable` | 同じ名前のテーブルが既にある |
+| `UnknownTable` | 存在しないテーブルを指定した |
+| `NotReady` | 起動時の復旧が完了していない、または復旧に失敗している |
+| `Backpressure` | 完了していない書き込みが上限を超えているため、行を追加できない |
+| `SequenceExhausted` | セグメントの連番を使い切ったため、新しいセグメントを開けない |
+| `UnknownOperation` | 依頼していない、または既に結果を受け取った I/O 操作の結果を通知された |
+| `UnexpectedEvent` | I/O 操作の種類に合わない形式で結果を通知された |
+| `InvalidJson` | JSON として解釈できない |
+| `JsonNumberOutOfRange` | JSON の数値が、保存できる範囲を超えている |
+| `DuplicateJsonKey` | JSON のオブジェクトが、同じキーを 2 つ以上持っている |
+| `JsonNotObject` | 型付きのカラムへ写す JSON が、オブジェクトではない |
+| `JsonValueMissing` | NULL を許容しないカラムへ写す値が、JSON にない |
+| `JsonTypeMismatch` | JSON の値の種類が、写す先のカラムのデータ型に合わない |
+| `InvalidJsonTimestamp` | JSON の値を時刻として解釈できない |
+| `Parquet` | セグメントのエンコードに失敗した |
+
+## そのほかの対応していないもの
+
+- JSON の入れ子の中の値を、型付きのカラムへ写すこと
+- 別のセッションのセグメントをまたいだコンパクション
+- 古いセグメントの自動削除
+- 書き込み中のセグメントの、異常終了後の復旧

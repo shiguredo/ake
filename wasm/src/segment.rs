@@ -1,0 +1,81 @@
+//! 確定済みのセグメントの一覧の読み出しを提供する。
+//!
+//! 一覧は添字で 1 つずつ読み出す。
+
+use std::string::String;
+
+use ake::segment::SegmentInfo;
+use wasm_bindgen::prelude::wasm_bindgen;
+
+use crate::engine::Engine;
+
+#[wasm_bindgen]
+impl Engine {
+    /// 確定済みのセグメントの数を返す。
+    #[wasm_bindgen(js_name = segmentCount)]
+    pub fn segment_count(&self) -> usize {
+        self.engine.segments().len()
+    }
+
+    /// 確定済みのセグメントのパスを返す。添字が範囲外の場合は空文字列を返す。
+    #[wasm_bindgen(js_name = segmentPath)]
+    pub fn segment_path(&self, index: usize) -> String {
+        self.segment(index)
+            .map_or_else(String::new, |segment| segment.path.clone())
+    }
+
+    /// 確定済みのセグメントが属するテーブルの名前を返す。
+    /// 添字が範囲外の場合は空文字列を返す。
+    #[wasm_bindgen(js_name = segmentTable)]
+    pub fn segment_table(&self, index: usize) -> String {
+        self.segment(index)
+            .map_or_else(String::new, |segment| segment.table.clone())
+    }
+
+    /// 確定済みのセグメントを書き込んだセッションの名前を返す。
+    /// 添字が範囲外の場合は空文字列を返す。
+    #[wasm_bindgen(js_name = segmentSession)]
+    pub fn segment_session(&self, index: usize) -> String {
+        self.segment(index)
+            .map_or_else(String::new, |segment| segment.session.clone())
+    }
+
+    /// 確定済みのセグメントの、セッションの中での連番を返す。
+    /// 添字が範囲外の場合は 0 を返す。
+    #[wasm_bindgen(js_name = segmentSequence)]
+    pub fn segment_sequence(&self, index: usize) -> u64 {
+        self.segment(index).map_or(0, |segment| segment.sequence)
+    }
+
+    /// 確定済みのセグメントの、まとめた範囲の最後の連番を返す。
+    /// 複数のセグメントをまとめたセグメントでなければ、連番と同じ値を返す。
+    /// 添字が範囲外の場合は 0 を返す。
+    #[wasm_bindgen(js_name = segmentLastSequence)]
+    pub fn segment_last_sequence(&self, index: usize) -> u64 {
+        self.segment(index)
+            .map_or(0, |segment| segment.last_sequence)
+    }
+
+    /// 確定済みのセグメントのファイルサイズ (バイト) を返す。
+    /// 添字が範囲外の場合は 0 を返す。
+    #[wasm_bindgen(js_name = segmentBytes)]
+    pub fn segment_bytes(&self, index: usize) -> u64 {
+        self.segment(index).map_or(0, |segment| segment.num_bytes)
+    }
+
+    /// 確定済みのセグメントの行数を返す。
+    ///
+    /// 行数が分からない (過去のセッションが書き込んだ) セグメント、および添字が範囲外の
+    /// 場合は `undefined` を返す。
+    #[wasm_bindgen(js_name = segmentRows)]
+    pub fn segment_rows(&self, index: usize) -> Option<u64> {
+        self.segment(index).and_then(|segment| segment.num_rows)
+    }
+}
+
+impl Engine {
+    /// 一覧から指定した添字のセグメントを返す。
+    fn segment(&self, index: usize) -> Option<&SegmentInfo> {
+        self.engine.segments().get(index)
+    }
+}

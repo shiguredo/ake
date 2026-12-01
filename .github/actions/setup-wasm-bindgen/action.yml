@@ -1,0 +1,35 @@
+# wasm-bindgen の CLI を用意する
+#
+# - CLI は、Cargo.lock に記録されている wasm-bindgen クレートと同じバージョンでなければ、
+#   境界のコードの生成に失敗する (js/scripts/build-wasm.mjs が確かめている)
+# - バージョンは Cargo.lock から取り出すため、クレートを更新すれば CLI も追従する
+# - ソースからのビルドに時間がかかるため、バージョンごとにキャッシュする
+
+name: setup-wasm-bindgen
+description: Cargo.lock の wasm-bindgen クレートと同じバージョンの CLI を用意する
+
+runs:
+  using: composite
+  steps:
+    - name: Cargo.lock から wasm-bindgen のバージョンを取り出す
+      id: version
+      shell: bash
+      run: |
+        version="$(grep -A1 '^name = "wasm-bindgen"$' Cargo.lock | sed -n 's/^version = "\(.*\)"$/\1/p')"
+        if [ -z "${version}" ]; then
+          echo "wasm-bindgen is not found in Cargo.lock" >&2
+          exit 1
+        fi
+        echo "version=${version}" >> "${GITHUB_OUTPUT}"
+    - name: wasm-bindgen の CLI をキャッシュから復元する
+      id: cache
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ~/.cargo/bin/wasm-bindgen
+        key: wasm-bindgen-${{ runner.os }}-${{ runner.arch }}-${{ steps.version.outputs.version }}
+    - name: wasm-bindgen の CLI をインストールする
+      if: steps.cache.outputs.cache-hit != 'true'
+      shell: bash
+      env:
+        WASM_BINDGEN_VERSION: ${{ steps.version.outputs.version }}
+      run: cargo install wasm-bindgen-cli --version "${WASM_BINDGEN_VERSION}" --locked

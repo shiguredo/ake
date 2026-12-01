@@ -1,0 +1,733 @@
+// ake-wasm が wasm-bindgen で公開するクラスと関数を、@shiguredo/ake の型で包む。
+//
+// 境界のコードと型定義 (src/wasm/) は ake-wasm から生成される。種別を表す値は生成された
+// 列挙型を参照し、このファイルでは定義し直さない。
+
+import init, {
+  ActionKind,
+  AppendOutcome,
+  ColumnType,
+  CompressionCodec,
+  Engine,
+  JsonColumnType,
+  NotificationKind,
+  panic_message as panicMessage,
+  panicked,
+} from "./wasm/ake_wasm.js";
+import type { JsonColumnDefinition, JsonValueType } from "./json.ts";
+import type { ColumnData, FieldDefinition, ValueType } from "./schema.ts";
+
+/** UTF-16 の 1 コード単位を UTF-8 にしたときの最大のバイト数 */
+const UTF8_MAX_BYTES_PER_UNIT = 3;
+
+/** データ型に対応する、ake-wasm の列挙型の値 */
+const COLUMN_TYPES: Readonly<Record<ValueType, ColumnType>> = {
+  boolean: ColumnType.Boolean,
+  int32: ColumnType.Int32,
+  int64: ColumnType.Int64,
+  float32: ColumnType.Float32,
+  float64: ColumnType.Float64,
+  binary: ColumnType.Binary,
+  string: ColumnType.String,
+};
+
+/** JSON の値を写す先のデータ型に対応する、ake-wasm の列挙型の値 */
+const JSON_COLUMN_TYPES: Readonly<Record<JsonValueType, JsonColumnType>> = {
+  boolean: JsonColumnType.Boolean,
+  int64: JsonColumnType.Int64,
+  float64: JsonColumnType.Float64,
+  string: JsonColumnType.String,
+  timestampRfc3339: JsonColumnType.TimestampRfc3339,
+  timestampUnixSeconds: JsonColumnType.TimestampUnixSeconds,
+  timestampUnixMilliseconds: JsonColumnType.TimestampUnixMillis,
+};
+
+/** 圧縮方式に対応する、ake-wasm の列挙型の値 */
+const COMPRESSION_CODECS: Readonly<Record<Compression, CompressionCodec>> = {
+  uncompressed: CompressionCodec.Uncompressed,
+  zstd: CompressionCodec.Zstd,
+};
+
+/** ページの圧縮方式 */
+export type Compression = "uncompressed" | "zstd";
+
+/** エンジンの動作設定 */
+export interface EngineOptions {
+  /** セッションの名前。セグメントを置くディレクトリの名前になる */
+  readonly session: string;
+  /** Row Group を出力する目安のサイズ (バイト) */
+  readonly rowGroupTargetBytes: number;
+  /** Row Group を出力する間隔 (ミリ秒) */
+  readonly rowGroupIntervalMs: number;
+  /** セグメントの最大サイズ (バイト) */
+  readonly segmentMaxBytes: number;
+  /** セグメントをローテーションする間隔 (ミリ秒) */
+  readonly segmentIntervalMs: number;
+  /** 完了していない書き込みのバイト数の上限 */
+  readonly maxPendingIoBytes: number;
+  /** コンパクションを自動で始める、まとめられるセグメントの数。0 の場合は自動では始めない */
+  readonly compactionMinSegments: number;
+  /** ページの圧縮方式 */
+  readonly compression: Compression;
+  /** Row Group 単位のカラム統計情報を生成するかどうか */
+  readonly statistics: boolean;
+}
+
+/** エンジンが依頼する I/O 操作 */
+export type Action =
+  | { readonly kind: "list"; readonly operation: bigint }
+  | { readonly kind: "create"; readonly operation: bigint; readonly path: string }
+  | {
+      readonly kind: "write";
+      readonly operation: bigint;
+      readonly path: string;
+      readonly offset: bigint;
+      readonly bytes: Uint8Array;
+    }
+  | { readonly kind: "sync"; readonly operation: bigint; readonly path: string }
+  | {
+      readonly kind: "rename";
+      readonly operation: bigint;
+      readonly from: string;
+      readonly to: string;
+    }
+  | { readonly kind: "delete"; readonly operation: bigint; readonly path: string }
+  | { readonly kind: "read"; readonly operation: bigint; readonly path: string };
+
+/** エンジンからの通知 */
+export type Notification =
+  | {
+      readonly kind: "ready";
+      readonly deletedIncompleteSegments: number;
+      /** 削除を依頼した、まとめたセグメントに置き換え済みのセグメントの数 */
+      readonly deletedSupersededSegments: number;
+    }
+  | { readonly kind: "recoveryFailed" }
+  | {
+      readonly kind: "segmentSealed";
+      readonly path: string;
+      readonly rows: bigint;
+      readonly bytes: bigint;
+    }
+  | {
+      readonly kind: "segmentFailed";
+      readonly table: number;
+      readonly path: string;
+      readonly lostRows: bigint;
+    }
+  | { readonly kind: "commitCompleted"; readonly commit: bigint }
+  | { readonly kind: "commitFailed"; readonly commit: bigint }
+  | {
+      readonly kind: "compactionCompleted";
+      /** 書き直したセグメントのパス */
+      readonly path: string;
+      readonly rows: bigint;
+      readonly bytes: bigint;
+      /** 置き換えた元のセグメントの数 */
+      readonly replaced: number;
+    }
+  | {
+      readonly kind: "compactionFailed";
+      /**
+       * コンパクションの対象から外したセグメントのパス
+       *
+       * 読めなかった、またはスキーマが他と合わなかったセグメントである。I/O の失敗などで
+       * 中止した場合は undefined になる。
+       */
+      readonly skipped: string | undefined;
+    };
+
+/** 確定済みのセグメント (完全な Parquet ファイル) 1 つ分の情報 */
+export interface SegmentInfo {
+  /** ストアのディレクトリからの相対パス。区切り文字は `/` である */
+  readonly path: string;
+  /** セグメントが属するテーブルの名前 */
+  readonly table: string;
+  /** セグメントを書き込んだセッションの名前 */
+  readonly session: string;
+  /** セッションの中でのセグメントの連番。まとめたセグメントでは、まとめた範囲の最初の連番 */
+  readonly sequence: bigint;
+  /** まとめた範囲の最後の連番。まとめたセグメントでなければ sequence と同じである */
+  readonly lastSequence: bigint;
+  /** ファイルサイズ (バイト) */
+  readonly bytes: bigint;
+  /** 行数。過去のセッションが書き込んだセグメントでは分からないため undefined になる */
+  readonly rows: bigint | undefined;
+}
+
+/** ストアにあるファイル 1 つ分の情報 */
+export interface FileEntry {
+  /** ストアのディレクトリからの相対パス。区切り文字は `/` である */
+  readonly path: string;
+  /** ファイルサイズ (バイト) */
+  readonly size: number;
+}
+
+/** 行の追加の結果 */
+export type AppendStatus = "ok" | "backpressure";
+
+/** 行にできなかった JSON のテキスト 1 件分の情報 */
+export interface RejectedJson {
+  /** 渡したテキストの並びの中での位置 */
+  readonly index: number;
+  /** 行にできなかった理由 */
+  readonly reason: string;
+}
+
+/** コンパクションの結果 */
+export interface CompactionResult {
+  /** 書き直してできたセグメントの数 */
+  readonly compacted: number;
+  /** 置き換えた元のセグメントの数 */
+  readonly replaced: number;
+}
+
+/** JSON のテキストの追加の結果 */
+export interface AppendJsonResult {
+  /**
+   * 行にできたテキストの追加の結果
+   *
+   * "backpressure" の場合は、行にできたテキストも追加されていない。
+   */
+  readonly status: AppendStatus;
+  /** 行にできなかったテキスト。位置の昇順に並ぶ */
+  readonly rejected: readonly RejectedJson[];
+}
+
+/**
+ * Wasm のインスタンスの準備。最初にエンジンを作るときに始める
+ *
+ * 生成された境界のコードは、モジュールごとにインスタンスを 1 つだけ持つ。
+ * そのため、同じ JavaScript の実行環境で作るエンジンは、すべて同じインスタンスの上で動く。
+ */
+let instantiation: Promise<void> | undefined;
+
+/**
+ * インスタンスを使えなくした失敗の内容。使える間は undefined
+ *
+ * パニックのメッセージ、またはパニックの記録を伴わないトラップの内容を保持する。
+ */
+let panicReport: string | undefined;
+
+/** 使用中のエンジンごとの、パニックを受け取る関数 */
+const panicListeners = new Set<(message: string) => void>();
+
+/** Wasm のバイト列からインスタンスを準備する。準備済みであれば何もしない */
+async function instantiate(wasm: BufferSource): Promise<void> {
+  instantiation ??= (async (): Promise<void> => {
+    await init({ module_or_path: wasm });
+  })();
+  try {
+    await instantiation;
+  } catch (error) {
+    // 次の呼び出しでやり直せるよう、失敗した準備を捨てる
+    instantiation = undefined;
+    throw error;
+  }
+}
+
+/** パニックまたはトラップの後であれば、インスタンスを使えないことを例外として投げる */
+function ensureNotPanicked(): void {
+  if (panicReport !== undefined) {
+    throw new Error(`wasm instance is unusable after a panic or trap: message=${panicReport}`);
+  }
+}
+
+/**
+ * 呼び出しが投げた例外から、インスタンスを使えなくする失敗の内容を取り出す
+ *
+ * パニックが記録されていれば、そのメッセージを返す。記録がなくても、例外が Wasm のトラップで
+ * あれば、その内容を返す。メモリの確保に失敗した場合は、パニックとして記録されずにトラップ
+ * するためである。どちらでもない (エンジンが返した通常の失敗である) 場合は undefined を返す。
+ */
+function fatalMessage(error: unknown): string | undefined {
+  if (panicked()) {
+    try {
+      return panicMessage();
+    } catch {
+      // メッセージの読み出しにはメモリの確保が要るため、失敗することがある
+      return "message is unavailable";
+    }
+  }
+  if (error instanceof WebAssembly.RuntimeError) {
+    return `trapped without a panic record: ${error.message}`;
+  }
+  return undefined;
+}
+
+/**
+ * パニックまたはトラップが発生していれば、使用中のすべてのエンジンへ知らせる
+ *
+ * その後は、エンジンの内部の状態が分からない。インスタンスを共有しているため、
+ * 失敗を起こしたエンジンだけでなく、すべてのエンジンを使えなくする。
+ */
+function reportPanic(error: unknown): void {
+  if (panicReport !== undefined) {
+    return;
+  }
+  const message = fatalMessage(error);
+  if (message === undefined) {
+    return;
+  }
+  panicReport = message;
+  const listeners = [...panicListeners];
+  panicListeners.clear();
+  for (const listener of listeners) {
+    listener(message);
+  }
+}
+
+/**
+ * Wasm の関数を呼び出す
+ *
+ * 呼び出しが例外を投げた場合は、パニックまたはトラップによるものかどうかを必ず確かめる。
+ * エンジンが返す通常の失敗と違い、これらの後はインスタンスを使い続けられないためである。
+ */
+function call<Result>(body: () => Result): Result {
+  ensureNotPanicked();
+  try {
+    return body();
+  } catch (error) {
+    reportPanic(error);
+    throw error;
+  }
+}
+
+/**
+ * ake-wasm のエンジン 1 つを包むクラス
+ *
+ * ここでは I/O を行わない。エンジンが依頼する操作を取り出し、結果を通知するだけである。
+ */
+export class AkeEngine {
+  readonly #engine: Engine;
+  readonly #onPanic: (message: string) => void;
+  readonly #encoder = new TextEncoder();
+  /** 文字列のカラムを UTF-8 にするための作業領域。足りなくなったら作り直す */
+  #scratch = new Uint8Array(0);
+
+  private constructor(engine: Engine, onPanic: (message: string) => void) {
+    this.#engine = engine;
+    this.#onPanic = onPanic;
+    panicListeners.add(onPanic);
+  }
+
+  /**
+   * Wasm のインスタンスを準備し、その上にエンジンを作る
+   *
+   * インスタンスは JavaScript の実行環境ごとに 1 つだけ作られ、`wasm` は最初の呼び出しの
+   * ものだけが使われる。
+   *
+   * `onPanic` は、エンジンのバグなどで Wasm がパニックしたときにメッセージを受け取る。
+   * パニックした後は、同じインスタンスの上のどのエンジンも使えない。
+   */
+  static async create(
+    wasm: BufferSource,
+    options: EngineOptions,
+    onPanic: (message: string) => void,
+  ): Promise<AkeEngine> {
+    await instantiate(wasm);
+    const engine = call(
+      () =>
+        new Engine(
+          options.session,
+          options.rowGroupTargetBytes,
+          options.rowGroupIntervalMs,
+          options.segmentMaxBytes,
+          options.segmentIntervalMs,
+          options.maxPendingIoBytes,
+          options.compactionMinSegments,
+          COMPRESSION_CODECS[options.compression],
+          options.statistics,
+        ),
+    );
+    return new AkeEngine(engine, onPanic);
+  }
+
+  /** エンジンを破棄する。破棄した後はこのオブジェクトを使えない */
+  free(): void {
+    panicListeners.delete(this.#onPanic);
+    if (panicReport !== undefined) {
+      // パニックした後のインスタンスには触れない。メモリはインスタンスごと捨てられる
+      return;
+    }
+    call(() => {
+      this.#engine.free();
+    });
+  }
+
+  /** 時刻が進んだことを通知する */
+  tick(nowMs: number): void {
+    call(() => {
+      this.#engine.tick(nowMs);
+    });
+  }
+
+  /** テーブルを作り、その ID を返す */
+  createTable(name: string, fields: readonly FieldDefinition[]): number {
+    return call(() => {
+      const engine = this.#engine;
+      engine.schemaClear();
+      for (const field of fields) {
+        engine.schemaAdd(field.name, COLUMN_TYPES[field.type], field.nullable);
+      }
+      return engine.createTable(name);
+    });
+  }
+
+  /**
+   * テーブルに行を追加する
+   *
+   * 完了していない書き込みが多すぎて拒否された場合は "backpressure" を返す。
+   * スキーマに合わないなど、それ以外の理由で追加できなかった場合は例外を投げる。
+   */
+  append(table: number, columns: readonly ColumnData[]): AppendStatus {
+    return call(() => {
+      const engine = this.#engine;
+      engine.batchClear();
+      for (const column of columns) {
+        this.#addColumn(column);
+        if (column.validity !== undefined) {
+          // 直前に追加したカラムへ、行ごとの有効フラグを設定する
+          engine.batchSetValidity(column.validity);
+        }
+      }
+      switch (engine.append(table)) {
+        case AppendOutcome.Appended: {
+          return "ok";
+        }
+        case AppendOutcome.Backpressure: {
+          return "backpressure";
+        }
+      }
+    });
+  }
+
+  /**
+   * JSON のテキストを行として取り込むテーブルを作り、その ID を返す
+   *
+   * `payload` は、テキストの全体を入れる VARIANT のカラムの名前である。
+   */
+  createJsonTable(name: string, columns: readonly JsonColumnDefinition[], payload: string): number {
+    return call(() => {
+      const engine = this.#engine;
+      engine.jsonMappingClear();
+      for (const column of columns) {
+        engine.jsonMappingAdd(
+          column.name,
+          column.key,
+          JSON_COLUMN_TYPES[column.type],
+          column.nullable,
+        );
+      }
+      return engine.createJsonTable(name, payload);
+    });
+  }
+
+  /**
+   * JSON のテキストを 1 件 1 行として、テーブルに追加する
+   *
+   * 行にできなかったテキストは取り込まず、残りのテキストだけを追加する。
+   * JSON を取り込むテーブルではない場合は例外を投げる。
+   */
+  appendJson(table: number, texts: readonly string[]): AppendJsonResult {
+    return call(() => {
+      const engine = this.#engine;
+      const { data, lengths } = this.#encodeStrings(texts);
+      const outcome = engine.appendJson(table, data, lengths);
+      const rejected: RejectedJson[] = [];
+      const count = engine.jsonRejectedCount();
+      for (let index = 0; index < count; index += 1) {
+        rejected.push({
+          index: engine.jsonRejectedIndex(index),
+          reason: engine.jsonRejectedReason(index),
+        });
+      }
+      switch (outcome) {
+        case AppendOutcome.Appended: {
+          return { status: "ok", rejected };
+        }
+        case AppendOutcome.Backpressure: {
+          return { status: "backpressure", rejected };
+        }
+      }
+    });
+  }
+
+  /** コミットを依頼し、その ID を返す */
+  commit(): bigint {
+    return call(() => this.#engine.commit());
+  }
+
+  /**
+   * 次に実行すべき I/O 操作を取り出す
+   *
+   * 書き込むバイト列は Wasm のメモリからコピーして返す。
+   */
+  pollAction(): Action | undefined {
+    return call(() => {
+      const engine = this.#engine;
+      const kind = engine.pollAction();
+      if (kind === undefined) {
+        return;
+      }
+      const operation = engine.actionOperation();
+      switch (kind) {
+        case ActionKind.List: {
+          return { kind: "list", operation };
+        }
+        case ActionKind.Create: {
+          return { kind: "create", operation, path: engine.actionPath() };
+        }
+        case ActionKind.Write: {
+          return {
+            kind: "write",
+            operation,
+            path: engine.actionPath(),
+            offset: engine.actionOffset(),
+            bytes: engine.takeActionBytes(),
+          };
+        }
+        case ActionKind.Sync: {
+          return { kind: "sync", operation, path: engine.actionPath() };
+        }
+        case ActionKind.Rename: {
+          return {
+            kind: "rename",
+            operation,
+            from: engine.actionPath(),
+            to: engine.actionRenameTarget(),
+          };
+        }
+        case ActionKind.Delete: {
+          return { kind: "delete", operation, path: engine.actionPath() };
+        }
+        case ActionKind.Read: {
+          return { kind: "read", operation, path: engine.actionPath() };
+        }
+      }
+    });
+  }
+
+  /** I/O 操作の成功を通知する */
+  ioCompleted(operation: bigint): void {
+    call(() => {
+      this.#engine.ioCompleted(operation);
+    });
+  }
+
+  /** I/O 操作の失敗を通知する */
+  ioFailed(operation: bigint): void {
+    call(() => {
+      this.#engine.ioFailed(operation);
+    });
+  }
+
+  /** ファイルの読み込みの成功を、読んだ内容とともに通知する */
+  readCompleted(operation: bigint, bytes: Uint8Array): void {
+    call(() => {
+      this.#engine.readCompleted(operation, bytes);
+    });
+  }
+
+  /** ファイルの列挙の成功を、その結果とともに通知する */
+  listed(operation: bigint, entries: readonly FileEntry[]): void {
+    call(() => {
+      const engine = this.#engine;
+      engine.listClear();
+      for (const entry of entries) {
+        engine.listAdd(entry.path, entry.size);
+      }
+      engine.listed(operation);
+    });
+  }
+
+  /** 次の通知を取り出す */
+  pollNotification(): Notification | undefined {
+    return call(() => {
+      const engine = this.#engine;
+      const kind = engine.pollNotification();
+      if (kind === undefined) {
+        return;
+      }
+      switch (kind) {
+        case NotificationKind.Ready: {
+          return {
+            kind: "ready",
+            deletedIncompleteSegments: engine.notificationDeletedSegments(),
+            deletedSupersededSegments: engine.notificationSupersededSegments(),
+          };
+        }
+        case NotificationKind.RecoveryFailed: {
+          return { kind: "recoveryFailed" };
+        }
+        case NotificationKind.SegmentSealed: {
+          return {
+            kind: "segmentSealed",
+            path: engine.notificationPath(),
+            rows: engine.notificationRows(),
+            bytes: engine.notificationBytes(),
+          };
+        }
+        case NotificationKind.SegmentFailed: {
+          return {
+            kind: "segmentFailed",
+            table: engine.notificationTable(),
+            path: engine.notificationPath(),
+            lostRows: engine.notificationRows(),
+          };
+        }
+        case NotificationKind.CommitCompleted: {
+          return { kind: "commitCompleted", commit: engine.notificationCommit() };
+        }
+        case NotificationKind.CommitFailed: {
+          return { kind: "commitFailed", commit: engine.notificationCommit() };
+        }
+        case NotificationKind.CompactionCompleted: {
+          return {
+            kind: "compactionCompleted",
+            path: engine.notificationPath(),
+            rows: engine.notificationRows(),
+            bytes: engine.notificationBytes(),
+            replaced: engine.notificationReplacedSegments(),
+          };
+        }
+        case NotificationKind.CompactionFailed: {
+          const skipped = engine.notificationPath();
+          return { kind: "compactionFailed", skipped: skipped === "" ? undefined : skipped };
+        }
+      }
+    });
+  }
+
+  /** 確定済みのセグメントの一覧を返す */
+  segments(): SegmentInfo[] {
+    return call(() => {
+      const engine = this.#engine;
+      const segments: SegmentInfo[] = [];
+      const count = engine.segmentCount();
+      for (let index = 0; index < count; index += 1) {
+        segments.push({
+          path: engine.segmentPath(index),
+          table: engine.segmentTable(index),
+          session: engine.segmentSession(index),
+          sequence: engine.segmentSequence(index),
+          lastSequence: engine.segmentLastSequence(index),
+          bytes: engine.segmentBytes(index),
+          rows: engine.segmentRows(index),
+        });
+      }
+      return segments;
+    });
+  }
+
+  /**
+   * 小さなセグメントをまとめて書き直すコンパクションを、1 つ始める
+   *
+   * 始めた場合は true を返す。まとめられるセグメントがない場合と、既にコンパクションが
+   * 進行中の場合は false を返す。完了または中止は通知で知らされる。
+   */
+  compact(): boolean {
+    return call(() => this.#engine.compact());
+  }
+
+  /** コンパクションが進行中かどうかを返す */
+  isCompacting(): boolean {
+    return call(() => this.#engine.isCompacting());
+  }
+
+  /** 完了していない書き込みの合計バイト数を返す */
+  pendingIoBytes(): number {
+    return call(() => this.#engine.pendingIoBytes());
+  }
+
+  /** 組み立て中のバッチにカラムを 1 つ追加する */
+  #addColumn(column: ColumnData): void {
+    const engine = this.#engine;
+    switch (column.type) {
+      case "boolean": {
+        engine.batchAddBoolean(column.values);
+        return;
+      }
+      case "int32": {
+        engine.batchAddInt32(column.values);
+        return;
+      }
+      case "int64": {
+        engine.batchAddInt64(column.values);
+        return;
+      }
+      case "float32": {
+        engine.batchAddFloat32(column.values);
+        return;
+      }
+      case "float64": {
+        engine.batchAddFloat64(column.values);
+        return;
+      }
+      case "binary": {
+        this.#addBinaries(column.values);
+        return;
+      }
+      case "string": {
+        this.#addStrings(column.values);
+      }
+    }
+  }
+
+  /** 文字列のカラムを追加する */
+  #addStrings(values: readonly string[]): void {
+    const { data, lengths } = this.#encodeStrings(values);
+    this.#engine.batchAddString(data, lengths);
+  }
+
+  /**
+   * 文字列の並びを「連結した UTF-8 のバイト列」と「値ごとの長さの並び」にする
+   *
+   * 値ごとにバイト列を作ると、行数に比例して小さな配列の確保が発生して遅い。
+   * そのため、すべての値を連結した文字列を 1 つの作業領域へ UTF-8 として書き込む。
+   * 返すバイト列は作業領域の一部であり、次に呼び出すまでの間だけ有効である。
+   */
+  #encodeStrings(values: readonly string[]): { data: Uint8Array; lengths: Uint32Array } {
+    const joined = values.join("");
+    // UTF-8 では、UTF-16 の 1 コード単位が最大で 3 バイトになる
+    const capacity = joined.length * UTF8_MAX_BYTES_PER_UNIT;
+    if (this.#scratch.length < capacity) {
+      this.#scratch = new Uint8Array(capacity);
+    }
+    const data = this.#scratch;
+    const lengths = new Uint32Array(values.length);
+    let dataLength = this.#encoder.encodeInto(joined, data).written;
+    if (dataLength === joined.length) {
+      // すべて ASCII であれば、値ごとのバイト数は文字数と等しい
+      for (const [index, value] of values.entries()) {
+        lengths[index] = value.length;
+      }
+    } else {
+      // ASCII 以外を含む場合は、値ごとのバイト数を知るために 1 つずつ書き込み直す
+      dataLength = 0;
+      for (const [index, value] of values.entries()) {
+        const { written } = this.#encoder.encodeInto(value, data.subarray(dataLength));
+        lengths[index] = written;
+        dataLength += written;
+      }
+    }
+    return { data: data.subarray(0, dataLength), lengths };
+  }
+
+  /** バイト列のカラムを「連結したバイト列」と「値ごとの長さの並び」にして追加する */
+  #addBinaries(values: readonly Uint8Array[]): void {
+    let dataLength = 0;
+    for (const value of values) {
+      dataLength += value.length;
+    }
+    const data = new Uint8Array(dataLength);
+    const lengths = new Uint32Array(values.length);
+    let offset = 0;
+    for (const [index, value] of values.entries()) {
+      data.set(value, offset);
+      offset += value.length;
+      lengths[index] = value.length;
+    }
+    this.#engine.batchAddBinary(data, lengths);
+  }
+}

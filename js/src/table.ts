@@ -1,0 +1,80 @@
+// テーブルへ行を追加する公開 API を定義する。
+
+import { RowBuffer, columnsFromBatch } from "./schema.ts";
+import type { BatchOf, ColumnData, FieldDefinition, RowOf, Schema } from "./schema.ts";
+
+/** カラム単位のデータをワーカーへ送る関数 */
+export type SendColumns = (table: string, rowCount: number, columns: ColumnData[]) => void;
+
+/**
+ * テーブル
+ *
+ * `Store.table()` で取得する。追加した行はコミットするまで永続化されない。
+ */
+export class Table<TableSchema extends Schema> {
+  /** テーブルの名前 */
+  readonly name: string;
+  readonly #fields: readonly FieldDefinition[];
+  readonly #buffer: RowBuffer;
+  readonly #send: SendColumns;
+  readonly #batchRows: number;
+
+  /** @internal `Store.table()` から呼び出す */
+  constructor(
+    name: string,
+    fields: readonly FieldDefinition[],
+    batchRows: number,
+    send: SendColumns,
+  ) {
+    this.name = name;
+    this.#fields = fields;
+    this.#buffer = new RowBuffer(fields);
+    this.#batchRows = batchRows;
+    this.#send = send;
+  }
+
+  /**
+   * 行を 1 つ追加する
+   *
+   * 行はいったんメインスレッドに溜め、一定の行数または時間ごとにまとめてワーカーへ送る。
+   * 値がスキーマに合わない場合は例外を投げ、その行は追加しない。
+   *
+   * INT64 のカラムには bigint を渡す。number からの暗黙の変換は行わない。
+   */
+  append(row: RowOf<TableSchema>): void {
+    this.#buffer.append(row);
+    if (this.#buffer.rowCount >= this.#batchRows) {
+      this.flush();
+    }
+  }
+
+  /**
+   * カラム単位の値の並びとして、複数の行をまとめて追加する
+   *
+   * 高頻度の観測データ向けである。渡した配列はコピーするため、呼び出した後に
+   * 書き換えても追加した内容には影響しない。
+   * 行数が揃っていない場合や、値の並びがスキーマに合わない場合は例外を投げる。
+   */
+  appendBatch(batch: BatchOf<TableSchema>): void {
+    const { rowCount, columns } = columnsFromBatch(this.#fields, batch);
+    if (rowCount === 0) {
+      return;
+    }
+    // 行の順序を保つため、先に溜まっている行を送る
+    this.flush();
+    this.#send(this.name, rowCount, columns);
+  }
+
+  /**
+   * メインスレッドに溜まっている行をワーカーへ送る
+   *
+   * コミットの前には自動で呼ばれるため、通常は呼び出す必要はない。
+   */
+  flush(): void {
+    const { rowCount } = this.#buffer;
+    if (rowCount === 0) {
+      return;
+    }
+    this.#send(this.name, rowCount, this.#buffer.take());
+  }
+}

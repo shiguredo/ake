@@ -1,0 +1,20 @@
+[package]
+name = "ake-wasm"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "WebAssembly Bindings for Ake"
+repository.workspace = true
+license.workspace = true
+include = ["/src/**"]
+publish = false
+
+[lib]
+# JavaScript から読み込む .wasm を出力する
+crate-type = ["cdylib"]
+
+[dependencies]
+# ストレージエンジン本体
+ake.workspace = true
+# JavaScript との境界のコードと TypeScript の型定義の生成
+wasm-bindgen = "0.2"

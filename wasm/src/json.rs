@@ -1,0 +1,149 @@
+//! JSON のテキストを行として取り込むテーブルの作成と、行の追加を提供する。
+//!
+//! JSON のキーから型付きのカラムへの対応は、スキーマと同じように、エンジンのオブジェクトが
+//! 持つ作業領域に 1 つずつ追加して組み立てる。
+
+use std::string::{String, ToString};
+
+use ake::error::Error;
+use ake::id::TableId;
+use ake::json::{JsonColumn, JsonMapping, JsonType, TimestampFormat};
+use wasm_bindgen::JsError;
+use wasm_bindgen::prelude::wasm_bindgen;
+
+use crate::engine::{Engine, js_error};
+use crate::kind::{AppendOutcome, JsonColumnType};
+use crate::table::split_values;
+
+#[wasm_bindgen]
+impl Engine {
+    /// 組み立て中の、JSON のキーから型付きのカラムへの対応を空にする。
+    #[wasm_bindgen(js_name = jsonMappingClear)]
+    pub fn json_mapping_clear(&mut self) {
+        self.json_columns.clear();
+    }
+
+    /// 組み立て中の対応に、型付きのカラムを 1 つ追加する。
+    ///
+    /// - `name`: 写す先のカラム名
+    /// - `key`: 値を探す、最上位のオブジェクトのキー
+    /// - `column_type`: データ型
+    /// - `nullable`: NULL を許容するかどうか
+    #[wasm_bindgen(js_name = jsonMappingAdd)]
+    pub fn json_mapping_add(
+        &mut self,
+        name: String,
+        key: String,
+        column_type: JsonColumnType,
+        nullable: bool,
+    ) {
+        let json_type = match column_type {
+            JsonColumnType::Boolean => JsonType::Boolean,
+            JsonColumnType::Int64 => JsonType::Int64,
+            JsonColumnType::Float64 => JsonType::Float64,
+            JsonColumnType::String => JsonType::String,
+            JsonColumnType::TimestampRfc3339 => JsonType::Timestamp(TimestampFormat::Rfc3339),
+            JsonColumnType::TimestampUnixSeconds => {
+                JsonType::Timestamp(TimestampFormat::UnixSeconds)
+            }
+            JsonColumnType::TimestampUnixMillis => JsonType::Timestamp(TimestampFormat::UnixMillis),
+        };
+        self.json_columns.push(if nullable {
+            JsonColumn::nullable(name, key, json_type)
+        } else {
+            JsonColumn::new(name, key, json_type)
+        });
+    }
+
+    /// 組み立てた対応で、JSON のテキストを行として取り込むテーブルを作り、その ID を返す。
+    ///
+    /// テーブルのカラムは、型付きのカラムが追加した順に並び、最後に VARIANT のカラムが並ぶ。
+    /// VARIANT のカラムの名前は `payload` で指定する。
+    ///
+    /// 成功しても失敗しても、組み立て中の対応は空になる。
+    #[wasm_bindgen(js_name = createJsonTable)]
+    pub fn create_json_table(&mut self, name: &str, payload: String) -> Result<u32, JsError> {
+        let columns = core::mem::take(&mut self.json_columns);
+        let mapping = JsonMapping::new(columns, payload).map_err(js_error)?;
+        let table = self
+            .engine
+            .create_table(name, mapping.schema().clone())
+            .map_err(js_error)?;
+        self.json_tables.insert(table.get(), mapping);
+        Ok(table.get())
+    }
+
+    /// JSON のテキストを 1 件 1 行として、テーブルに追加する。
+    ///
+    /// - `table`: [`Engine::create_json_table`] で作ったテーブルの ID
+    /// - `data`: すべてのテキストを順に連結した UTF-8 のバイト列
+    /// - `lengths`: テキストごとの長さ (バイト) の並び
+    ///
+    /// 行にできなかったテキストは取り込まず、残りのテキストだけを追加する。
+    /// 取り込まなかったテキストは、[`Engine::json_rejected_count`] などで読み出せる。
+    /// その内容は、次にこの関数を呼び出すまで保持する。
+    ///
+    /// 完了していない書き込みが多すぎて拒否した場合は、失敗ではなく
+    /// [`AppendOutcome::Backpressure`] を返す。このとき、行にできたテキストも追加されていない。
+    ///
+    /// JSON を取り込むテーブルではない場合、または長さの合計が `data` の長さと一致しない
+    /// 場合は失敗する。
+    #[wasm_bindgen(js_name = appendJson)]
+    pub fn append_json(
+        &mut self,
+        table: u32,
+        data: &[u8],
+        lengths: &[u32],
+    ) -> Result<AppendOutcome, JsError> {
+        self.json_rejected.clear();
+        let Some(mapping) = self.json_tables.get(&table) else {
+            return Err(JsError::new(&format!(
+                "table does not take json: id={table}"
+            )));
+        };
+        let texts = split_values(data, lengths)?;
+
+        let mut batch = mapping.batch();
+        for (index, text) in texts.into_iter().enumerate() {
+            let pushed = match core::str::from_utf8(text) {
+                Ok(text) => batch.push(text).map_err(|error| error.to_string()),
+                Err(error) => Err(format!("text is not valid utf-8: {error}")),
+            };
+            if let Err(message) = pushed {
+                self.json_rejected.push((index, message));
+            }
+        }
+        // 行にできたテキストがなければ、追加するものがない
+        if batch.num_rows() == 0 {
+            return Ok(AppendOutcome::Appended);
+        }
+        match self.engine.append(TableId::new(table), &batch.finish()) {
+            Ok(()) => Ok(AppendOutcome::Appended),
+            Err(Error::Backpressure { .. }) => Ok(AppendOutcome::Backpressure),
+            Err(error) => Err(js_error(error)),
+        }
+    }
+
+    /// 直近の [`Engine::append_json`] で、行にできなかったテキストの数を返す。
+    #[wasm_bindgen(js_name = jsonRejectedCount)]
+    pub fn json_rejected_count(&self) -> usize {
+        self.json_rejected.len()
+    }
+
+    /// 行にできなかったテキストの、渡した並びの中での位置を返す。
+    /// 添字が範囲外の場合は 0 を返す。
+    #[wasm_bindgen(js_name = jsonRejectedIndex)]
+    pub fn json_rejected_index(&self, index: usize) -> usize {
+        self.json_rejected
+            .get(index)
+            .map_or(0, |(position, _)| *position)
+    }
+
+    /// 行にできなかった理由を返す。添字が範囲外の場合は空文字列を返す。
+    #[wasm_bindgen(js_name = jsonRejectedReason)]
+    pub fn json_rejected_reason(&self, index: usize) -> String {
+        self.json_rejected
+            .get(index)
+            .map_or_else(String::new, |(_, reason)| reason.clone())
+    }
+}

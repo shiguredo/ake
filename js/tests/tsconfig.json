@@ -1,0 +1,9 @@
+{
+  "extends": "../tsconfig.json",
+  "compilerOptions": {
+    // テストは Node.js 上で動き、ファイルの読み込みなどに Node.js の API を使う
+    "types": ["node"]
+  },
+  "include": ["./**/*.ts", "../src/**/*.ts", "../vite.config.ts"],
+  "exclude": ["../node_modules"]
+}

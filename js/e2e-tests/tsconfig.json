@@ -1,0 +1,14 @@
+{
+  "extends": "../tsconfig.json",
+  "compilerOptions": {
+    // スペックは Node.js 上の Playwright で動く。
+    // emscripten は、テストページで使う DuckDB-Wasm の型定義が参照する
+    "types": ["node", "emscripten"],
+    "paths": {
+      // テストページは、ビルド成果物ではなく src を直接参照する (vite.config.ts の alias と同じ)
+      "@shiguredo/ake": ["../src/index.ts"]
+    }
+  },
+  "include": ["./**/*.ts", "../src/**/*.ts", "../playwright.config.ts"],
+  "exclude": ["../node_modules"]
+}

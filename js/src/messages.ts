@@ -1,0 +1,146 @@
+// ストアを開いたタブと、SharedWorker の間でやり取りするメッセージを定義する。
+
+import type { JsonColumnDefinition } from "./json.ts";
+import type { ColumnData, FieldDefinition } from "./schema.ts";
+import type { CompactionResult, EngineOptions, SegmentInfo } from "./wasm.ts";
+
+/** ストアを開く依頼 */
+export interface OpenRequest {
+  readonly type: "open";
+  readonly id: number;
+  /** OPFS の直下に作る、ストアのディレクトリの名前 */
+  readonly directory: string;
+  /** ake-wasm の .wasm の URL */
+  readonly wasmUrl: string;
+  /** エンジンへ時刻を通知する間隔 (ミリ秒) */
+  readonly tickIntervalMs: number;
+  /** セッションの名前。undefined の場合は、エンジンを起動するときにワーカーが決める */
+  readonly session: string | undefined;
+  readonly options: Omit<EngineOptions, "session">;
+  /**
+   * 依頼したタブが保持している、Web Locks のロックの名前
+   *
+   * タブが閉じるとロックが解放される。ワーカーは、このロックを取得できたことで、
+   * タブがいなくなったことを知る。
+   */
+  readonly clientLock: string;
+}
+
+/** テーブルを作る依頼 */
+export interface CreateTableRequest {
+  readonly type: "createTable";
+  readonly id: number;
+  readonly name: string;
+  readonly fields: readonly FieldDefinition[];
+}
+
+/**
+ * 行を追加する依頼
+ *
+ * 追加のたびに応答を待つと高頻度の追加で遅延が積み重なるため、応答は返さない。
+ * 追加できなかった場合は DroppedEvent で知らせる。
+ */
+export interface AppendRequest {
+  readonly type: "append";
+  readonly table: string;
+  readonly rowCount: number;
+  readonly columns: readonly ColumnData[];
+}
+
+/** JSON のテキストを行として取り込むテーブルを作る依頼 */
+export interface CreateJsonTableRequest {
+  readonly type: "createJsonTable";
+  readonly id: number;
+  readonly name: string;
+  /** 型付きのカラム */
+  readonly columns: readonly JsonColumnDefinition[];
+  /** テキストの全体を入れる、VARIANT のカラムの名前 */
+  readonly payload: string;
+}
+
+/**
+ * JSON のテキストを行として追加する依頼
+ *
+ * AppendRequest と同じく、応答は返さない。行にできなかったテキストと、追加できなかった行は
+ * DroppedEvent で知らせる。
+ */
+export interface AppendJsonRequest {
+  readonly type: "appendJson";
+  readonly table: string;
+  /** 1 件が 1 行になる、JSON のテキストの並び */
+  readonly texts: readonly string[];
+}
+
+/** コミットの依頼 */
+export interface CommitRequest {
+  readonly type: "commit";
+  readonly id: number;
+}
+
+/**
+ * 小さなセグメントをまとめて書き直す依頼
+ *
+ * 終わるまでに時間がかかるため、ワーカーは終了を待たずに、続くメッセージを処理する。
+ */
+export interface CompactRequest {
+  readonly type: "compact";
+  readonly id: number;
+}
+
+/** 確定済みのセグメントの一覧を得る依頼 */
+export interface SnapshotRequest {
+  readonly type: "snapshot";
+  readonly id: number;
+}
+
+/** ストアを閉じる依頼 */
+export interface CloseRequest {
+  readonly type: "close";
+  readonly id: number;
+}
+
+/** タブからワーカーへ送るメッセージ */
+export type WorkerRequest =
+  | OpenRequest
+  | CreateTableRequest
+  | AppendRequest
+  | CreateJsonTableRequest
+  | AppendJsonRequest
+  | CommitRequest
+  | CompactRequest
+  | SnapshotRequest
+  | CloseRequest;
+
+/** 依頼が成功したときに返す値 */
+export type ResultValue =
+  | { readonly kind: "opened"; readonly deletedIncompleteSegments: number }
+  | { readonly kind: "snapshot"; readonly segments: readonly SegmentInfo[] }
+  | { readonly kind: "compacted"; readonly result: CompactionResult }
+  | { readonly kind: "done" };
+
+/** 依頼の成功を知らせる応答 */
+export interface ResultResponse {
+  readonly type: "result";
+  readonly id: number;
+  readonly value: ResultValue;
+}
+
+/** 依頼の失敗を知らせる応答 */
+export interface ErrorResponse {
+  readonly type: "error";
+  readonly id: number;
+  readonly message: string;
+}
+
+/** 行を保存できずに捨てたことを知らせる通知 */
+export interface DroppedEvent {
+  readonly type: "dropped";
+  /** 行を追加しようとしたテーブルの名前。特定できない場合は空文字列 */
+  readonly table: string;
+  readonly rows: number;
+  /** 捨てた理由 */
+  readonly reason: string;
+}
+
+/** ワーカーからタブへ送るメッセージ */
+export type WorkerResponse = ResultResponse | ErrorResponse | DroppedEvent;

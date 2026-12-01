@@ -1,0 +1,175 @@
+# Configuration file for `prek`, a git hook framework written in Rust.
+# See https://prek.j178.dev for more information.
+#:schema https://www.schemastore.org/prek.json
+
+# 最初に失敗したフックで残りをスキップする
+fail_fast = true
+# stages 未指定のフックは pre-commit でだけ実行される
+default_stages = ["pre-commit"]
+# prek install で pre-commit と pre-push の両方の Git フックを入れる
+default_install_hook_types = ["pre-commit", "pre-push"]
+exclude = { glob = ["target/**", "fuzz/target/**"] }
+
+# prek 組み込みフック (オフラインで動作する Rust ネイティブ実装)
+[[repos]]
+repo = "builtin"
+hooks = [
+  # 行末の空白を取り除く
+  { id = "trailing-whitespace" },
+  # ファイル末尾を改行 1 つで終わらせる
+  { id = "end-of-file-fixer" },
+  # ファイル先頭の UTF-8 BOM を取り除く
+  { id = "fix-byte-order-marker" },
+  # TOML の構文エラーを検出する
+  { id = "check-toml" },
+  # YAML の構文エラーを検出する
+  # pnpm-lock.yaml は複数のドキュメントを持つ自動生成ファイルなので対象外にする
+  { id = "check-yaml", exclude = { glob = "**/pnpm-lock.yaml" } },
+  # JSON の構文エラーと重複キーを検出する
+  # tsconfig.json はコメントを含む JSONC なので対象外にする
+  { id = "check-json", exclude = { glob = "**/tsconfig.json" } },
+  # マージコンフリクトマーカーが残ったコミットを防ぐ
+  { id = "check-merge-conflict" },
+  # 大文字小文字だけが異なるファイル名の衝突を防ぐ
+  { id = "check-case-conflict" },
+  # Windows で使えないファイル名の混入を防ぐ
+  { id = "check-illegal-windows-names" },
+  # 大きなファイルの誤コミットを防ぐ
+  { id = "check-added-large-files" },
+  # 秘密鍵の誤コミットを防ぐ
+  { id = "detect-private-key" },
+  # 改行コードの混在を防ぐ
+  { id = "mixed-line-ending" },
+  # リンク切れのシンボリックリンクを検出する
+  { id = "check-symlinks" },
+  # シンボリックリンクだったファイルが実体ファイルとしてコミットされるのを検出する
+  { id = "destroyed-symlinks" },
+  # 実行権限のあるファイルに shebang があるか確認する
+  { id = "check-executables-have-shebangs" },
+  # shebang 付きスクリプトに実行権限があるか確認する
+  # Rust の inner attribute #![...] が shebang と誤判定されるため Rust ファイルは除外する
+  { id = "check-shebang-scripts-are-executable", exclude_types = ["rust"] },
+]
+
+# tombi: TOML のフォーマッタ・リンタ
+# rev は prek auto-update で更新する
+[[repos]]
+repo = "https://github.com/tombi-toml/tombi-pre-commit"
+rev = "v1.11.3"
+hooks = [
+  # Cargo.lock は自動生成ファイルなので tombi の対象外にする
+  { id = "tombi-lint", exclude = { glob = "**/Cargo.lock" } },
+  { id = "tombi-format", exclude = { glob = "**/Cargo.lock" } },
+]
+
+# プロジェクト固有のローカルフック
+# priority が小さいほど先に実行される。同じ priority なら並列実行される
+[[repos]]
+repo = "local"
+
+# --all でワークスペース全体を対象にし、--check で書き換えずに未フォーマットを検出だけする
+[[repos.hooks]]
+id = "cargo-fmt"
+name = "cargo fmt"
+entry = "cargo fmt --all -- --check"
+language = "system"
+types = ["rust"]
+pass_filenames = false
+priority = 0
+
+# fuzz はワークスペースから除外しているため、マニフェストを指定して別に確認する
+[[repos.hooks]]
+id = "cargo-fmt-fuzz"
+name = "cargo fmt (fuzz)"
+entry = "cargo fmt --manifest-path fuzz/Cargo.toml -- --check"
+language = "system"
+types = ["rust"]
+pass_filenames = false
+priority = 1
+
+# --all-targets でテスト・example も lint し、-D warnings で警告をエラーに昇格する
+[[repos.hooks]]
+id = "cargo-clippy"
+name = "cargo clippy"
+entry = "cargo clippy --workspace --all-targets -- -D warnings"
+language = "system"
+types = ["rust"]
+pass_filenames = false
+priority = 10
+
+# ake-wasm は wasm32 向けに配布するため、配布するターゲットでも lint する
+[[repos.hooks]]
+id = "cargo-clippy-wasm"
+name = "cargo clippy (wasm32)"
+entry = "cargo clippy -p ake-wasm --target wasm32-unknown-unknown -- -D warnings"
+language = "system"
+types = ["rust"]
+pass_filenames = false
+priority = 11
+
+# fuzz はワークスペースから除外しているため、マニフェストを指定して別に lint する
+[[repos.hooks]]
+id = "cargo-clippy-fuzz"
+name = "cargo clippy (fuzz)"
+entry = "cargo clippy --manifest-path fuzz/Cargo.toml --all-targets -- -D warnings"
+language = "system"
+types = ["rust"]
+pass_filenames = false
+priority = 12
+
+# cargo test: コミットを遅くしないため pre-push でだけ実行する
+[[repos.hooks]]
+id = "cargo-test"
+name = "cargo test"
+entry = "cargo test --workspace"
+language = "system"
+types = ["rust"]
+pass_filenames = false
+stages = ["pre-push"]
+priority = 20
+
+# @shiguredo/ake の lint・型検査・テストは、ake-wasm から生成した境界のコードと型定義
+# (js/src/wasm/) を必要とするため、先に生成する
+# Rust のコードの変更でも生成物が変わるため、Rust のクレートの変更でも実行する
+[[repos.hooks]]
+id = "vp-build-wasm"
+name = "vp run build:wasm"
+entry = "bash -c 'cd js && vp run build:wasm'"
+language = "system"
+files = "^(js/|src/|wasm/|Cargo\\.(toml|lock)$)"
+pass_filenames = false
+priority = 29
+
+# vp check: @shiguredo/ake のフォーマット (oxfmt) と lint (oxlint type-aware) をまとめて実行する
+# 公開する関数の変更で型が合わなくなることがあるため、ake-wasm の変更でも実行する
+[[repos.hooks]]
+id = "vp-check"
+name = "vp check"
+entry = "bash -c 'cd js && vp check'"
+language = "system"
+files = "^(js|wasm)/"
+pass_filenames = false
+priority = 30
+
+# tsc --noEmit: @shiguredo/ake の本体、テスト、ベンチマークを型検査する
+[[repos.hooks]]
+id = "vp-typecheck"
+name = "tsc --noEmit"
+entry = "bash -c 'cd js && vp run typecheck'"
+language = "system"
+files = "^(js|wasm)/"
+pass_filenames = false
+priority = 31
+
+# vp test: コミットを遅くしないため pre-push でだけ実行する
+# 単体テストと PBT は ake-wasm のビルド成果物を読み込む
+# Rust のコードの変更でも結果が変わるため、Rust のクレートの変更でも実行する
+[[repos.hooks]]
+id = "vp-test"
+name = "vp test"
+entry = "bash -c 'cd js && vp test run'"
+language = "system"
+files = "^(js/|src/|wasm/|Cargo\\.(toml|lock)$)"
+pass_filenames = false
+stages = ["pre-push"]
+priority = 32

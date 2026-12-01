@@ -1,0 +1,4 @@
+# cargo-fuzz は nightly を必要とする
+[toolchain]
+channel = "nightly"
+components = ["rustfmt", "clippy"]

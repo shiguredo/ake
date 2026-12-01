@@ -1,0 +1,16 @@
+{
+  "extends": "../tsconfig.json",
+  "compilerOptions": {
+    // Preact の JSX を使う
+    "jsx": "react-jsx",
+    "jsxImportSource": "preact",
+    // node は vite.config.ts が、emscripten は DuckDB-Wasm の型定義が参照する
+    "types": ["node", "emscripten"],
+    "paths": {
+      // ビルド成果物ではなく src を直接参照する (vite.config.ts の alias と同じ)
+      "@shiguredo/ake": ["../src/index.ts"]
+    }
+  },
+  "include": ["./**/*.ts", "./**/*.tsx", "../src/**/*.ts"],
+  "exclude": ["../node_modules", "./node_modules"]
+}

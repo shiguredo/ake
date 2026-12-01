@@ -1,0 +1,19 @@
+[package]
+name = "pbt"
+version = "0.0.0"
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+# 検証対象
+ake.workspace = true
+# Reader へ渡すバイト列の表現 (parquet クレートの ChunkReader 実装が bytes::Bytes を要求する)
+bytes = "1.12"
+# PBT (Property-Based Testing) は noprop を使用する
+noprop = "0.2"
+# 生成した Parquet を読み戻して突き合わせるための、Apache 公式の Reader
+# Zstandard で圧縮したページを読むために zstd を有効にする
+parquet = { version = "60.2", default-features = false, features = ["zstd"] }
+# エンコードした Variant を読み戻して突き合わせるための、Apache 公式の Variant の実装
+parquet-variant = "60.2"

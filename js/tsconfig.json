@@ -1,0 +1,54 @@
+{
+  "compilerOptions": {
+    // === 出力ターゲット ===
+    "target": "ES2022",
+    "module": "ES2022",
+    // TS 7.0 で既定値になったが、意図の表明として明示を維持する
+    "strict": true,
+
+    // 型チェックだけを行い、出力はしない
+    "noEmit": true,
+
+    // === モジュール解決 ===
+    // vite 前提のモジュール解決
+    "moduleResolution": "Bundler",
+    // import に拡張子 .ts を書く (出力しないため書き換えは不要)
+    "allowImportingTsExtensions": true,
+    "resolveJsonModule": true,
+
+    // === コード品質: 未使用検出 ===
+    "noUnusedLocals": true,
+    "noUnusedParameters": true,
+    "allowUnusedLabels": false,
+    "allowUnreachableCode": false,
+
+    // === コード品質: 制御フロー ===
+    "noImplicitReturns": true,
+    "noFallthroughCasesInSwitch": true,
+
+    // === 型: 厳格化追加 ===
+    "noUncheckedIndexedAccess": true,
+    "exactOptionalPropertyTypes": true,
+    "noPropertyAccessFromIndexSignature": true,
+    "noImplicitOverride": true,
+
+    // === モジュール: 厳格化 ===
+    "isolatedModules": true,
+    "verbatimModuleSyntax": true,
+    "forceConsistentCasingInFileNames": true,
+    "useDefineForClassFields": true,
+
+    // === エラー報告: 省略させない ===
+    "noErrorTruncation": true,
+    // ライブラリ側の型エラーも検出する
+    "skipLibCheck": false,
+    // 暗黙的に @types/* を取り込まない (必要なものは明示的に指定する)
+    "types": [],
+
+    // ブラウザ (ウィンドウと Dedicated Worker) で動かすため DOM API を使う
+    "lib": ["esnext", "dom", "dom.iterable"]
+  },
+  // 型チェック対象 (テストは tests/tsconfig.json で管理する)
+  "include": ["src/**/*.ts"],
+  "exclude": ["node_modules", "tests"]
+}

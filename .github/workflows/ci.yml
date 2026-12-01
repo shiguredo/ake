@@ -1,0 +1,167 @@
+# GitHub Actions による CI
+#
+# - prek ジョブ: prek.toml のコミット時のフック (cargo fmt / clippy、tombi、vp check、tsc など) を
+#   実行する
+# - rust-test ジョブ: cargo test --workspace (単体テストと Property-Based Testing) に加えて、
+#   ake の no_std ビルドと rustdoc の警告を検査する
+# - js-test ジョブ: @shiguredo/ake の単体テストと Property-Based Testing を実行し、配布用のビルドが
+#   通ることを確かめる
+# - e2e ジョブ: Playwright の E2E テストを、ブラウザごとに分けて実行する
+#   - chrome: 開発サーバーのテストページと、配布用のビルドを取り込んで本番用にビルドした
+#     テストページを相手にする。ブラウザは Playwright の Chromium である
+#   - firefox: 開発サーバーのテストページを相手にする
+# - runner:
+#   - Rust のビルドとブラウザを動かすジョブは ubuntu-26.04 を使う (ubuntu-slim には Rust がなく、
+#     1 vCPU ではビルドとブラウザのテストに足りない)
+# - Rust のツールチェーンは、rust-toolchain.toml の指定を rustup が読んで用意する
+# - Fuzzing は CI では実行しない (fuzz/ の lint だけを prek ジョブで行う)
+
+name: ci
+
+on:
+  # Markdown だけの更新では CI を起動しない (paths-ignore)。
+  # pull_request でも同じ条件を適用する
+  push:
+    branches:
+      - develop
+      - "feature/**"
+    paths-ignore:
+      - "**.md"
+  pull_request:
+    paths-ignore:
+      - "**.md"
+
+permissions:
+  contents: read
+
+jobs:
+  prek:
+    runs-on: ubuntu-26.04
+    # 初回は wasm-bindgen の CLI のビルドと、フックの環境の準備に時間がかかる
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Rust のツールチェーンを用意する
+        # fuzz はワークスペースの外にあり、別のツールチェーン (nightly) を指定している
+        run: |
+          rustup toolchain install
+          cd fuzz && rustup toolchain install
+      # フックが vp を呼ぶため、先に用意する
+      - uses: voidzero-dev/setup-vp@cab1ab9eaff52d4857875f4f2c016e36af8f2c76 # v1.22.0
+        with:
+          working-directory: js
+          node-version: "24"
+          cache: true
+      # フックが ake-wasm から境界のコードを生成するため、先に用意する
+      - uses: ./.github/actions/setup-wasm-bindgen
+      - uses: j178/prek-action@44924fe9ef4a6f88253c4b6b1bf11c689d3ce53d # v3.1.0
+
+  rust-test:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Rust のツールチェーンを用意する
+        run: rustup toolchain install
+      - name: 全テストを実行する
+        run: cargo test --workspace
+      - name: no_std のターゲットを追加する
+        run: rustup target add thumbv7em-none-eabihf
+      - name: ake が no_std でビルドできることを確かめる
+        run: cargo build -p ake --target thumbv7em-none-eabihf
+      - name: rustdoc の警告を検査する
+        run: cargo doc --no-deps -p ake
+        env:
+          RUSTDOCFLAGS: -D warnings
+
+  js-test:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 20
+    strategy:
+      # 1 つの Node.js で失敗しても、他の Node.js の結果を打ち切らない
+      fail-fast: false
+      matrix:
+        node:
+          - "26"
+          - "24"
+    defaults:
+      run:
+        working-directory: js
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Rust のツールチェーンを用意する
+        run: rustup toolchain install
+      - uses: voidzero-dev/setup-vp@cab1ab9eaff52d4857875f4f2c016e36af8f2c76 # v1.22.0
+        with:
+          working-directory: js
+          node-version: ${{ matrix.node }}
+          cache: true
+      - uses: ./.github/actions/setup-wasm-bindgen
+      # テストは、ake-wasm から生成した境界のコードと .wasm を使う。
+      # vp run build は、その生成に続けて配布用のビルドを行う
+      - run: vp run build
+      - run: vp test run
+
+  e2e:
+    name: e2e (${{ matrix.browser }})
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    strategy:
+      # 1 つのブラウザで失敗しても、他のブラウザの結果を打ち切らない
+      fail-fast: false
+      matrix:
+        include:
+          # install は Playwright がインストールするブラウザ、projects は実行する
+          # Playwright のプロジェクト (playwright.config.ts) である
+          - browser: chrome
+            install: chromium
+            projects: --project=chromium --project=chromium-production
+          - browser: firefox
+            install: firefox
+            projects: --project=firefox
+    defaults:
+      run:
+        working-directory: js
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Rust のツールチェーンを用意する
+        run: rustup toolchain install
+      - uses: voidzero-dev/setup-vp@cab1ab9eaff52d4857875f4f2c016e36af8f2c76 # v1.22.0
+        with:
+          working-directory: js
+          node-version: "24"
+          cache: true
+      - uses: ./.github/actions/setup-wasm-bindgen
+      - run: vp exec playwright install --with-deps ${{ matrix.install }}
+      # テストページの配信は、どのプロジェクトでも配布用のビルド (dist) を必要とする
+      - run: vp run build
+      - run: vp exec playwright test ${{ matrix.projects }}
+      # 失敗したときだけ、Playwright が残した診断情報を保存する。調査に必要なのは直近の
+      # 失敗であるため、保存する期間は 7 日にする
+      - name: 失敗時のテスト結果をアップロードする
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: e2e-test-results-${{ matrix.browser }}
+          path: js/test-results/
+          retention-days: 7
+          if-no-files-found: ignore
+
+  # Slack への通知は、通知先のチャンネルのシークレット (SLACK_CHANNEL) を登録するまで止めておく
+  # slack-notify:
+  #   needs: [prek, rust-test, js-test, e2e]
+  #   if: always()
+  #   runs-on: ubuntu-slim
+  #   timeout-minutes: 5
+  #   permissions:
+  #     actions: read
+  #     contents: read
+  #   steps:
+  #     - uses: shiguredo/github-actions/.github/actions/slack-notify@main
+  #       with:
+  #         status: ${{ job.status }}
+  #         slack_webhook: ${{ secrets.SLACK_WEBHOOK }}
+  #         slack_channel: ${{ secrets.SLACK_CHANNEL }}
+  #         notify_mode: failure_and_fixed
+  #       env:
+  #         GH_TOKEN: ${{ github.token }}

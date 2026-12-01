@@ -1,0 +1,6 @@
+# MSRV に固定する。Cargo.toml の rust-version と必ず一致させること
+[toolchain]
+channel = "1.95"
+components = ["rustfmt", "clippy", "llvm-tools"]
+# ブラウザ向けの .wasm (ake-wasm) をビルドするためのターゲット
+targets = ["wasm32-unknown-unknown"]

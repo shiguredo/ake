@@ -1,0 +1,615 @@
+//! `engine::compaction` モジュールの状態遷移とエラーパスを検証する単体テスト。
+//!
+//! まとめた後も行が失われず、重複もしないことは、Property-Based Testing で確かめている。
+
+use ake::action::Action;
+use ake::config::EngineConfig;
+use ake::engine::Engine;
+use ake::error::Error;
+use ake::event::Event;
+use ake::id::{OperationId, TableId};
+use ake::notification::Notification;
+use ake::parquet::column::{Column, ColumnBatch, Values};
+use ake::parquet::reader::ParquetReader;
+use ake::parquet::schema::{DataType, Field, Schema};
+
+use super::memory_storage::MemoryStorage;
+use super::{SESSION, batch, complete_next, fail_next, notifications, ready_engine, schema};
+
+/// テーブルに行を追加してコミットし、確定済みのセグメントを 1 つ作る。
+fn seal_one(engine: &mut Engine, storage: &mut MemoryStorage, table: TableId, rows: i64) {
+    engine.append(table, &batch(rows)).expect("追加できる");
+    engine.commit().expect("コミットできる");
+    storage.run(engine);
+    notifications(engine);
+}
+
+/// I/O を失敗させた後に、依頼済みの残りの操作を処理する。
+///
+/// 作成に失敗したファイルへの書き込みのように、対象のファイルがない操作は、実際の
+/// ストレージと同じく失敗として通知する。それ以外は実行して成功を通知する。
+fn run_after_failure(engine: &mut Engine, storage: &mut MemoryStorage) {
+    while let Some(action) = engine.poll_action() {
+        let missing = match &action {
+            Action::Write { path, .. } | Action::Sync { path, .. } => {
+                !storage.files.contains_key(path)
+            }
+            Action::Rename { from, .. } => !storage.files.contains_key(from),
+            _ => false,
+        };
+        let event = if missing {
+            Event::IoFailed {
+                operation: action.operation(),
+            }
+        } else {
+            storage.execute(action)
+        };
+        engine.handle_event(event).expect("結果は受け付けられる");
+    }
+}
+
+/// 確定済みのセグメントの一覧を、パスの並びにする。
+fn sealed_paths(engine: &Engine) -> Vec<&str> {
+    engine
+        .segments()
+        .iter()
+        .map(|segment| segment.path.as_str())
+        .collect()
+}
+
+/// ストレージにあるファイルの `value` のカラムを、すべての Row Group について読む。
+fn read_values(storage: &MemoryStorage, path: &str) -> Vec<i64> {
+    let bytes = storage.files.get(path).expect("ファイルがある");
+    let reader = ParquetReader::new(bytes).expect("読める");
+    let mut values = Vec::new();
+    for index in 0..reader.num_row_groups() {
+        let batch = reader.read_row_group(index, 1024).expect("読める");
+        let Values::Int64(column) = batch.columns()[0].values() else {
+            panic!("value のカラムが INT64 ではない");
+        };
+        values.extend(column);
+    }
+    values
+}
+
+/// 確定済みのセグメントを 3 つ持つエンジンを作る。行数は順に 1、2、3 である。
+fn engine_with_three_segments() -> (Engine, MemoryStorage) {
+    let (mut engine, mut storage) = ready_engine(EngineConfig::new(SESSION));
+    let table = engine.create_table("clock", schema()).expect("作成できる");
+    for rows in 1..=3 {
+        seal_one(&mut engine, &mut storage, table, rows);
+    }
+    (engine, storage)
+}
+
+/// コンパクションは、元のセグメントを順に読み、書き直したセグメントを公開してから、
+/// 元のセグメントの削除を依頼する。
+#[test]
+fn compaction_publishes_merged_segment_before_deleting_inputs() {
+    let (mut engine, mut storage) = engine_with_three_segments();
+    let inputs = engine.segments().to_vec();
+    let merged = "tables/clock/session-1/000000-000002.parquet";
+    let incomplete = "tables/clock/session-1/000000-000002.parquet.tmp";
+
+    assert!(!engine.is_compacting());
+    assert_eq!(engine.compact(), Ok(true));
+    assert!(engine.is_compacting());
+    // 進行中は、もう 1 つ始めることはない
+    assert_eq!(engine.compact(), Ok(false));
+
+    // 元のセグメントを、連番の順に 1 つずつ読む
+    for input in &inputs {
+        let action = complete_next(&mut engine, &mut storage);
+        assert!(matches!(&action, Action::Read { path, .. } if *path == input.path));
+    }
+    // すべて読み終えてから、書き直したセグメントを書き、同期し、名前を変えて公開する
+    let action = complete_next(&mut engine, &mut storage);
+    assert!(matches!(&action, Action::Create { path, .. } if path == incomplete));
+    let action = complete_next(&mut engine, &mut storage);
+    assert!(matches!(&action, Action::Write { path, offset: 0, .. } if path == incomplete));
+    let action = complete_next(&mut engine, &mut storage);
+    assert!(matches!(&action, Action::Sync { path, .. } if path == incomplete));
+    // 公開するまでは、一覧も通知も変わらない
+    assert_eq!(engine.segments(), inputs);
+    assert!(notifications(&mut engine).is_empty());
+
+    let action = complete_next(&mut engine, &mut storage);
+    assert!(
+        matches!(&action, Action::Rename { from, to, .. } if from == incomplete && to == merged)
+    );
+
+    // 公開した時点で、一覧は書き直したセグメントに入れ替わる。元のファイルは、まだ残っている
+    assert!(!engine.is_compacting());
+    let segment = engine.segments()[0].clone();
+    assert_eq!(sealed_paths(&engine), [merged]);
+    assert_eq!((segment.sequence, segment.last_sequence), (0, 2));
+    assert_eq!(segment.num_rows, Some(6));
+    assert_eq!(
+        segment.num_bytes,
+        storage.files.get(merged).expect("公開されている").len() as u64
+    );
+    assert_eq!(
+        notifications(&mut engine),
+        vec![Notification::CompactionCompleted {
+            segment,
+            replaced: inputs.clone()
+        }]
+    );
+    for input in &inputs {
+        assert!(storage.files.contains_key(&input.path));
+    }
+
+    // 最後に、元のセグメントの削除を依頼する
+    for input in &inputs {
+        let action = complete_next(&mut engine, &mut storage);
+        assert!(matches!(&action, Action::Delete { path, .. } if *path == input.path));
+    }
+    assert!(engine.poll_action().is_none());
+    assert_eq!(
+        storage.files.keys().map(String::as_str).collect::<Vec<_>>(),
+        [merged]
+    );
+    // 行は、元のセグメントの順に、すべて残っている
+    assert_eq!(read_values(&storage, merged), [0, 0, 1, 0, 1, 2]);
+
+    // まとめられるセグメントがなくなった
+    assert_eq!(engine.compact(), Ok(false));
+    assert_eq!(engine.pending_io_bytes(), 0);
+}
+
+/// まとめたセグメントは、その後のセグメントと、さらにまとめられる。
+#[test]
+fn compacted_segment_is_merged_again_with_later_segments() {
+    let (mut engine, mut storage) = engine_with_three_segments();
+    assert_eq!(engine.compact(), Ok(true));
+    storage.run(&mut engine);
+    notifications(&mut engine);
+
+    let table = TableId::new(0);
+    seal_one(&mut engine, &mut storage, table, 1);
+    assert_eq!(
+        sealed_paths(&engine),
+        [
+            "tables/clock/session-1/000000-000002.parquet",
+            "tables/clock/session-1/000003.parquet",
+        ]
+    );
+    assert_eq!(engine.compact(), Ok(true));
+    storage.run(&mut engine);
+    let merged = "tables/clock/session-1/000000-000003.parquet";
+    assert_eq!(sealed_paths(&engine), [merged]);
+    assert_eq!(
+        storage.files.keys().map(String::as_str).collect::<Vec<_>>(),
+        [merged]
+    );
+    assert_eq!(read_values(&storage, merged), [0, 0, 1, 0, 1, 2, 0]);
+}
+
+/// まとめる対象は、同じテーブルの同じセッションで、連番が隣り合う、小さなセグメントだけである。
+#[test]
+fn compaction_needs_adjacent_small_segments_of_the_same_table() {
+    // 復旧が完了するまでは受け付けない
+    let mut recovering = Engine::new(EngineConfig::new(SESSION)).expect("設定は正しい");
+    assert_eq!(recovering.compact(), Err(Error::NotReady));
+
+    // セグメントが 1 つでは、まとめるものがない。別のテーブルのセグメントとはまとめない
+    let (mut engine, mut storage) = ready_engine(EngineConfig::new(SESSION));
+    let clock = engine.create_table("clock", schema()).expect("作成できる");
+    let audio = engine.create_table("audio", schema()).expect("作成できる");
+    assert_eq!(engine.compact(), Ok(false));
+    seal_one(&mut engine, &mut storage, clock, 1);
+    seal_one(&mut engine, &mut storage, audio, 1);
+    assert_eq!(engine.compact(), Ok(false));
+
+    // 連番が飛んでいるセグメントは、まとめない。間の連番は、破棄されたセグメントが使った
+    engine.append(clock, &batch(1)).expect("追加できる");
+    engine.commit().expect("コミットできる");
+    fail_next(&mut engine);
+    run_after_failure(&mut engine, &mut storage);
+    notifications(&mut engine);
+    seal_one(&mut engine, &mut storage, clock, 1);
+    assert_eq!(
+        sealed_paths(&engine),
+        [
+            "tables/clock/session-1/000000.parquet",
+            "tables/audio/session-1/000000.parquet",
+            "tables/clock/session-1/000002.parquet",
+        ]
+    );
+    assert_eq!(engine.compact(), Ok(false));
+
+    // 続きの連番のセグメントができれば、隣り合う 2 つをまとめる
+    seal_one(&mut engine, &mut storage, clock, 1);
+    assert_eq!(engine.compact(), Ok(true));
+    storage.run(&mut engine);
+    assert_eq!(
+        sealed_paths(&engine),
+        [
+            "tables/clock/session-1/000000.parquet",
+            "tables/audio/session-1/000000.parquet",
+            "tables/clock/session-1/000002-000003.parquet",
+        ]
+    );
+
+    // セグメントの最大サイズ以上のセグメントは、まとめる対象にしない
+    let mut config = EngineConfig::new(SESSION);
+    config.segment_max_bytes = 1;
+    let (mut engine, mut storage) = ready_engine(config);
+    let table = engine.create_table("clock", schema()).expect("作成できる");
+    seal_one(&mut engine, &mut storage, table, 1);
+    seal_one(&mut engine, &mut storage, table, 1);
+    assert_eq!(engine.compact(), Ok(false));
+}
+
+/// まとめた後の大きさが、セグメントの最大サイズを超えないように選ぶ。
+#[test]
+fn compaction_stops_adding_inputs_at_the_segment_size_limit() {
+    let (engine, mut storage) = engine_with_three_segments();
+    let sizes: Vec<u64> = engine.segments().iter().map(|s| s.num_bytes).collect();
+    drop(engine);
+
+    // 最初の 2 つは収まるが、3 つ目を足すと超える大きさを上限にする
+    let mut config = EngineConfig::new("session-2");
+    config.segment_max_bytes = sizes[0] + sizes[1] + sizes[2] - 1;
+    let mut engine = Engine::new(config).expect("設定は正しい");
+    storage.run(&mut engine);
+    notifications(&mut engine);
+    assert_eq!(engine.compact(), Ok(true));
+    storage.run(&mut engine);
+    assert_eq!(
+        sealed_paths(&engine),
+        [
+            "tables/clock/session-1/000000-000001.parquet",
+            "tables/clock/session-1/000002.parquet",
+        ]
+    );
+}
+
+/// どの段階の I/O が失敗しても、コンパクションを中止するだけで、元のセグメントは残る。
+#[test]
+fn io_failure_aborts_compaction_and_keeps_inputs() {
+    // 失敗させる操作の位置。0 から 2 は読み込み、3 は作成、4 は書き込み、5 は同期、
+    // 6 は名前の変更である
+    for failing in 0..=6 {
+        let (mut engine, mut storage) = engine_with_three_segments();
+        let inputs = engine.segments().to_vec();
+        assert_eq!(engine.compact(), Ok(true));
+        for _ in 0..failing {
+            complete_next(&mut engine, &mut storage);
+        }
+        fail_next(&mut engine);
+        assert!(!engine.is_compacting(), "失敗させた操作: {failing}");
+        assert_eq!(
+            notifications(&mut engine),
+            vec![Notification::CompactionFailed { skipped: None }],
+            "失敗させた操作: {failing}"
+        );
+        // 残りの操作 (依頼済みの書き込みと、書きかけのファイルの削除) を処理する
+        run_after_failure(&mut engine, &mut storage);
+        assert!(notifications(&mut engine).is_empty());
+        assert_eq!(engine.segments(), inputs, "失敗させた操作: {failing}");
+        assert_eq!(
+            storage.files.keys().collect::<Vec<_>>(),
+            inputs.iter().map(|input| &input.path).collect::<Vec<_>>(),
+            "失敗させた操作: {failing}"
+        );
+        assert_eq!(engine.pending_io_bytes(), 0);
+
+        // 中止した後は、やり直せる
+        assert_eq!(engine.compact(), Ok(true));
+        storage.run(&mut engine);
+        assert_eq!(
+            sealed_paths(&engine),
+            ["tables/clock/session-1/000000-000002.parquet"]
+        );
+    }
+}
+
+/// 読めないセグメントは対象から外し、その手前までをまとめる。
+#[test]
+fn unreadable_segment_is_skipped() {
+    let mut storage = MemoryStorage::new();
+    {
+        let (mut engine, mut written) = ready_engine(EngineConfig::new(SESSION));
+        let table = engine.create_table("clock", schema()).expect("作成できる");
+        for _ in 0..5 {
+            seal_one(&mut engine, &mut written, table, 1);
+        }
+        storage.files = written.files;
+    }
+    // 4 つ目のセグメントを、Parquet ではないバイト列にする
+    let broken = "tables/clock/session-1/000003.parquet";
+    storage.files.insert(broken.to_string(), b"broken".to_vec());
+
+    let mut engine = Engine::new(EngineConfig::new("session-2")).expect("設定は正しい");
+    storage.run(&mut engine);
+    notifications(&mut engine);
+
+    // 読めないセグメントの手前の 3 つをまとめる
+    assert_eq!(engine.compact(), Ok(true));
+    storage.run(&mut engine);
+    let merged = "tables/clock/session-1/000000-000002.parquet";
+    assert!(matches!(
+        notifications(&mut engine).as_slice(),
+        [Notification::CompactionCompleted { segment, replaced }]
+            if segment.path == merged && replaced.len() == 3
+    ));
+
+    // 読めないセグメントは対象から外れ、その前後をまたいでまとめることもない
+    assert_eq!(engine.compact(), Ok(false));
+    assert_eq!(
+        sealed_paths(&engine),
+        [merged, broken, "tables/clock/session-1/000004.parquet"]
+    );
+    assert_eq!(
+        storage.files.get(broken).map(Vec::as_slice),
+        Some(&b"broken"[..])
+    );
+}
+
+/// 先頭のセグメントが読めない場合は、何も書かずに中止し、次からはその後ろをまとめる。
+#[test]
+fn unreadable_first_segment_aborts_without_writing() {
+    let mut storage = MemoryStorage::new();
+    {
+        let (mut engine, mut written) = ready_engine(EngineConfig::new(SESSION));
+        let table = engine.create_table("clock", schema()).expect("作成できる");
+        for _ in 0..3 {
+            seal_one(&mut engine, &mut written, table, 1);
+        }
+        storage.files = written.files;
+    }
+    let broken = "tables/clock/session-1/000000.parquet";
+    storage.files.insert(broken.to_string(), b"broken".to_vec());
+
+    let mut engine = Engine::new(EngineConfig::new("session-2")).expect("設定は正しい");
+    storage.run(&mut engine);
+    notifications(&mut engine);
+
+    assert_eq!(engine.compact(), Ok(true));
+    let action = complete_next(&mut engine, &mut storage);
+    assert!(matches!(&action, Action::Read { path, .. } if path == broken));
+    // 書きかけのファイルを作っていないため、削除も依頼しない。読めなかったセグメントは、
+    // 対象から外したものとして通知される
+    assert!(engine.poll_action().is_none());
+    assert_eq!(
+        notifications(&mut engine),
+        vec![Notification::CompactionFailed {
+            skipped: Some(broken.to_string())
+        }]
+    );
+
+    assert_eq!(engine.compact(), Ok(true));
+    storage.run(&mut engine);
+    assert_eq!(
+        sealed_paths(&engine),
+        [broken, "tables/clock/session-1/000001-000002.parquet"]
+    );
+}
+
+/// スキーマの違うセグメントは、まとめない。同じスキーマのものどうしを、別々にまとめる。
+#[test]
+fn segments_with_different_schemas_are_merged_separately() {
+    // 同じセッション名で開き直し、途中からスキーマを変える
+    let (mut engine, mut storage) = ready_engine(EngineConfig::new(SESSION));
+    let table = engine.create_table("clock", schema()).expect("作成できる");
+    seal_one(&mut engine, &mut storage, table, 1);
+    seal_one(&mut engine, &mut storage, table, 2);
+    drop(engine);
+
+    let mut engine = Engine::new(EngineConfig::new(SESSION)).expect("設定は正しい");
+    storage.run(&mut engine);
+    notifications(&mut engine);
+    let wider = Schema::new(vec![
+        Field::new("value", DataType::Int64),
+        Field::nullable("label", DataType::String),
+    ])
+    .expect("スキーマは正しい");
+    let table = engine.create_table("clock", wider).expect("作成できる");
+    for _ in 0..2 {
+        let batch = ColumnBatch::new(vec![
+            Column::int64(vec![7]),
+            Column::string(vec!["x".to_string()]),
+        ])
+        .expect("バッチは正しい");
+        engine.append(table, &batch).expect("追加できる");
+        engine.commit().expect("コミットできる");
+        storage.run(&mut engine);
+    }
+    notifications(&mut engine);
+
+    // 最初の 2 つをまとめ、スキーマの違う 3 つ目の手前で止まる
+    assert_eq!(engine.compact(), Ok(true));
+    storage.run(&mut engine);
+    assert_eq!(
+        sealed_paths(&engine),
+        [
+            "tables/clock/session-1/000000-000001.parquet",
+            "tables/clock/session-1/000002.parquet",
+            "tables/clock/session-1/000003.parquet",
+        ]
+    );
+    notifications(&mut engine);
+
+    // 次は、スキーマの合わない組み合わせを選び直さず、残りの同じスキーマの 2 つをまとめる
+    assert_eq!(engine.compact(), Ok(true));
+    storage.run(&mut engine);
+    assert_eq!(
+        sealed_paths(&engine),
+        [
+            "tables/clock/session-1/000000-000001.parquet",
+            "tables/clock/session-1/000002-000003.parquet",
+        ]
+    );
+    assert_eq!(engine.compact(), Ok(false));
+    assert_eq!(
+        read_values(&storage, "tables/clock/session-1/000000-000001.parquet"),
+        [0, 0, 1]
+    );
+    assert_eq!(
+        read_values(&storage, "tables/clock/session-1/000002-000003.parquet"),
+        [7, 7]
+    );
+}
+
+/// 中止したコンパクションが依頼していた操作の結果が後から届いても、無視する。
+#[test]
+fn late_results_of_an_aborted_compaction_are_ignored() {
+    let (mut engine, mut storage) = engine_with_three_segments();
+    assert_eq!(engine.compact(), Ok(true));
+    for _ in 0..3 {
+        complete_next(&mut engine, &mut storage);
+    }
+    // ファイルの作成を失敗させる。書き込みは依頼済みのまま残る
+    fail_next(&mut engine);
+    assert_eq!(
+        notifications(&mut engine),
+        vec![Notification::CompactionFailed { skipped: None }]
+    );
+    let write = engine.poll_action().expect("書き込みが依頼済みである");
+    assert!(matches!(write, Action::Write { .. }));
+    assert!(engine.pending_io_bytes() > 0);
+
+    // 次のコンパクションを始めた後で、前のコンパクションの書き込みの成功を通知する
+    assert_eq!(engine.compact(), Ok(true));
+    engine
+        .handle_event(Event::IoCompleted {
+            operation: write.operation(),
+        })
+        .expect("遅れて届いた結果は受け付けられる");
+    assert_eq!(engine.pending_io_bytes(), 0);
+    assert!(engine.is_compacting());
+
+    storage.run(&mut engine);
+    assert_eq!(
+        sealed_paths(&engine),
+        ["tables/clock/session-1/000000-000002.parquet"]
+    );
+}
+
+/// 読み込みの成功は、読んだ内容を伴う通知でなければならない。
+#[test]
+fn read_result_must_carry_the_file() {
+    let (mut engine, _storage) = engine_with_three_segments();
+    assert_eq!(engine.compact(), Ok(true));
+    let read = engine.poll_action().expect("読み込みが依頼されている");
+    let operation = read.operation();
+    assert_eq!(
+        engine.handle_event(Event::IoCompleted { operation }),
+        Err(Error::UnexpectedEvent { operation })
+    );
+    // 拒否した通知は状態を変えないため、正しい形で通知し直せる
+    assert!(engine.is_compacting());
+
+    // 読み込み以外の操作や、依頼していない操作を、読み込みの結果として通知することはできない
+    let unknown = OperationId::new(9999);
+    assert_eq!(
+        engine.handle_event(Event::ReadCompleted {
+            operation: unknown,
+            bytes: Vec::new()
+        }),
+        Err(Error::UnknownOperation { operation: unknown })
+    );
+    let (mut other, _storage) = ready_engine(EngineConfig::new(SESSION));
+    let table = other.create_table("clock", schema()).expect("作成できる");
+    other.append(table, &batch(1)).expect("追加できる");
+    other.commit().expect("コミットできる");
+    let create = other.poll_action().expect("作成が依頼されている");
+    assert_eq!(
+        other.handle_event(Event::ReadCompleted {
+            operation: create.operation(),
+            bytes: Vec::new()
+        }),
+        Err(Error::UnexpectedEvent {
+            operation: create.operation()
+        })
+    );
+}
+
+/// 設定した数のセグメントがたまると、時刻の通知でコンパクションが始まる。
+#[test]
+fn tick_starts_compaction_when_enough_segments_accumulate() {
+    let mut config = EngineConfig::new(SESSION);
+    config.compaction_min_segments = 3;
+    let (mut engine, mut storage) = ready_engine(config);
+    let table = engine.create_table("clock", schema()).expect("作成できる");
+    for _ in 0..2 {
+        seal_one(&mut engine, &mut storage, table, 1);
+    }
+    engine
+        .handle_event(Event::Tick { now_ms: 1 })
+        .expect("時刻の通知は受け付けられる");
+    assert!(!engine.is_compacting());
+    // 自動で始める数に足りなくても、明示的には始められる数である
+    seal_one(&mut engine, &mut storage, table, 1);
+    engine
+        .handle_event(Event::Tick { now_ms: 2 })
+        .expect("時刻の通知は受け付けられる");
+    assert!(engine.is_compacting());
+    storage.run(&mut engine);
+    assert_eq!(
+        sealed_paths(&engine),
+        ["tables/clock/session-1/000000-000002.parquet"]
+    );
+
+    // 既定では、時刻の通知でコンパクションを始めない
+    let (mut engine, mut storage) = ready_engine(EngineConfig::new(SESSION));
+    let table = engine.create_table("clock", schema()).expect("作成できる");
+    for _ in 0..3 {
+        seal_one(&mut engine, &mut storage, table, 1);
+    }
+    engine
+        .handle_event(Event::Tick { now_ms: 1 })
+        .expect("時刻の通知は受け付けられる");
+    assert!(!engine.is_compacting());
+}
+
+/// 自動のコンパクションは、他より極端に大きなセグメントを、小さなセグメントと一緒に
+/// 書き直さない。明示的に呼んだ場合は、大きさの偏りに関係なくまとめる。
+#[test]
+fn automatic_compaction_does_not_rewrite_a_dominating_segment() {
+    let mut config = EngineConfig::new(SESSION);
+    config.compaction_min_segments = 2;
+    let (mut engine, mut storage) = ready_engine(config);
+    let table = engine.create_table("clock", schema()).expect("作成できる");
+    let tick = |engine: &mut Engine, storage: &mut MemoryStorage, now_ms: u64| {
+        engine
+            .handle_event(Event::Tick { now_ms })
+            .expect("時刻の通知は受け付けられる");
+        storage.run(engine);
+        notifications(engine);
+    };
+
+    // 行数の多いセグメントの後ろに、小さなセグメントを 2 つ作る
+    seal_one(&mut engine, &mut storage, table, 2000);
+    seal_one(&mut engine, &mut storage, table, 1);
+    seal_one(&mut engine, &mut storage, table, 1);
+    let large = engine.segments()[0].num_bytes;
+    let small = engine.segments()[1].num_bytes;
+    assert!(
+        large > small * 2,
+        "大きさの差が足りない: {large} と {small}"
+    );
+
+    // 大きなセグメントは外し、小さな 2 つだけをまとめる
+    tick(&mut engine, &mut storage, 1);
+    assert_eq!(
+        sealed_paths(&engine),
+        [
+            "tables/clock/session-1/000000.parquet",
+            "tables/clock/session-1/000001-000002.parquet",
+        ]
+    );
+    // 残りが小さいままでは、大きなセグメントを書き直さない
+    tick(&mut engine, &mut storage, 2);
+    assert!(!engine.is_compacting());
+    assert_eq!(engine.segments().len(), 2);
+
+    // 明示的に呼んだ場合は、大きさの偏りに関係なく、すべてまとめる
+    assert_eq!(engine.compact(), Ok(true));
+    storage.run(&mut engine);
+    assert_eq!(
+        sealed_paths(&engine),
+        ["tables/clock/session-1/000000-000002.parquet"]
+    );
+}
