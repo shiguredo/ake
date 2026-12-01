@@ -221,18 +221,54 @@ async function relayCandidate(to: RTCPeerConnection, candidate: RTCIceCandidate)
   }
 }
 
+/**
+ * ループバックのテストのために、mDNS の名前を使う候補を 127.0.0.1 に置き換える
+ *
+ * WebKit は、ホストの ICE 候補のアドレスを mDNS の名前 (.local) にして隠す。mDNS を
+ * 解決できる環境ではそのまま接続できるが、CI のコンテナのように解決できない環境では
+ * 接続できない。2 つの接続は同じページの中にあるため、127.0.0.1 に置き換えた候補でも届く
+ * ことがある。ただし、OS によっては 127.0.0.1 宛ての通信が届かないため、置き換えた候補は
+ * 元の候補と一緒に渡す。
+ *
+ * 候補の文字列は `candidate:<foundation> <component> <protocol> <priority> <address>
+ * <port> typ ...` の形式である。Chromium と Firefox は mDNS の名前を使わないため、
+ * この置き換えは起きない。
+ */
+function loopbackCandidate(candidate: RTCIceCandidate): RTCIceCandidate {
+  const fields = candidate.candidate.split(" ");
+  const address = fields.at(4);
+  if (address === undefined || !address.endsWith(".local")) {
+    return candidate;
+  }
+  fields[4] = "127.0.0.1";
+  return new RTCIceCandidate({
+    candidate: fields.join(" "),
+    sdpMid: candidate.sdpMid,
+    sdpMLineIndex: candidate.sdpMLineIndex,
+    usernameFragment: candidate.usernameFragment,
+  });
+}
+
 /** ICE の候補が見つかるたびに、相手の接続へ渡すようにする */
 function relayCandidates(from: RTCPeerConnection, to: RTCPeerConnection): void {
   from.addEventListener("icecandidate", (event) => {
     if (event.candidate !== null) {
       // 失敗は relayCandidate の中で処理しているため、完了は待たない
       void relayCandidate(to, event.candidate);
+      const loopback = loopbackCandidate(event.candidate);
+      if (loopback !== event.candidate) {
+        void relayCandidate(to, loopback);
+      }
     }
   });
 }
 
-/** Data Channel が開くのを待つ時間の上限 (ミリ秒) */
-const CHANNEL_OPEN_TIMEOUT_MS = 5000;
+/**
+ * Data Channel が開くのを待つ時間の上限 (ミリ秒)
+ *
+ * CI のランナーは手元より遅く、ICE の候補の収集に時間がかかることがあるため、余裕を持たせる。
+ */
+const CHANNEL_OPEN_TIMEOUT_MS = 10_000;
 
 /**
  * Data Channel が開くまで待つ

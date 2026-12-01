@@ -5,24 +5,30 @@
 
 import assert from "node:assert/strict";
 
-import { test } from "@playwright/test";
+import { storeDirectory } from "./directory.ts";
+import { test } from "./fixtures.ts";
 
 /** 統計情報を溜めるテーブルの名前 */
 const TABLE = "webrtc-stats";
 
 test("WebRTC の統計情報を溜め込み、DuckDB-Wasm で集計できる", async ({ page, browserName }) => {
-  // ループバックの WebRTC 接続を確立できない環境があるため、Chromium だけで実行する
+  // Firefox は、同じページの中で 2 つの接続をつなぐループバックの接続を確立できない
   test.skip(browserName === "firefox", "ループバックの WebRTC 接続を確立できない環境がある");
   await page.goto("/index.html");
   await page.waitForFunction(() => "akeTest" in window);
+  // WebKit は、テストを実行するたびに OPFS の内容が残る。テストごとにディレクトリの名前を
+  // 変え、前回のテストのセグメントを読み込まないようにする
+  const directory = storeDirectory("webrtc");
   // 収集中に Row Group が複数回書き出されるよう、出力の目安を小さくする
-  await page.evaluate(() =>
-    window.akeTest.openStore({
-      directory: "webrtc",
-      rowGroupTargetBytes: 64 * 1024,
-      rowGroupIntervalMs: 500,
-      tickIntervalMs: 100,
-    }),
+  await page.evaluate(
+    (name) =>
+      window.akeTest.openStore({
+        directory: name,
+        rowGroupTargetBytes: 64 * 1024,
+        rowGroupIntervalMs: 500,
+        tickIntervalMs: 100,
+      }),
+    directory,
   );
 
   const tally = await page.evaluate(() =>
