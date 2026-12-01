@@ -52,6 +52,14 @@ export default defineConfig({
       },
     },
     {
+      // モバイル Safari に近い WebKit。WebKit の既定のコンテキストは OPFS を使えないため、
+      // e2e-tests/fixtures.ts が、テストごとに永続コンテキストを起動する
+      name: "webkit",
+      use: {
+        ...devices["iPhone 17"],
+      },
+    },
+    {
       // 配布用のビルド (dist) を取り込んで本番用にビルドしたテストページを相手にする。
       // 利用側のバンドラーが、配布物のワーカーと .wasm を扱えることを確かめる
       name: "chromium-production",

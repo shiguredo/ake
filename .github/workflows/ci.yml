@@ -10,6 +10,12 @@
 #   - chrome: 開発サーバーのテストページと、配布用のビルドを取り込んで本番用にビルドした
 #     テストページを相手にする。ブラウザは Playwright の Chromium である
 #   - firefox: 開発サーバーのテストページを相手にする
+#   - webkit: 開発サーバーのテストページを相手にする。ブラウザは Playwright の WebKit で
+#     あり、Safari のエンジンである。WebKit の既定のコンテキストは OPFS を使えないため、
+#     e2e-tests/fixtures.ts がテストごとに永続コンテキストを起動する
+#   - webkit-macos: webkit と同じテストを macOS のランナーで実行する。macOS の WebKit は
+#     Safari と同じエンジンであり、SharedWorker の既知の不具合が macOS でだけ再現する。
+#     その不具合を、再現する環境で確かめる
 # - runner:
 #   - Rust のビルドとブラウザを動かすジョブは ubuntu-26.04 を使う (ubuntu-slim には Rust がなく、
 #     1 vCPU ではビルドとブラウザのテストに足りない)
@@ -104,21 +110,32 @@ jobs:
 
   e2e:
     name: e2e (${{ matrix.browser }})
-    runs-on: ubuntu-26.04
-    timeout-minutes: 30
+    runs-on: ${{ matrix.os }}
+    # macOS のランナーはビルドが遅いため、他のランナーより長めに取る
+    timeout-minutes: 45
     strategy:
       # 1 つのブラウザで失敗しても、他のブラウザの結果を打ち切らない
       fail-fast: false
       matrix:
         include:
           # install は Playwright がインストールするブラウザ、projects は実行する
-          # Playwright のプロジェクト (playwright.config.ts) である
+          # Playwright のプロジェクト (playwright.config.ts)、os はランナーである
           - browser: chrome
+            os: ubuntu-26.04
             install: chromium
             projects: --project=chromium --project=chromium-production
           - browser: firefox
+            os: ubuntu-26.04
             install: firefox
             projects: --project=firefox
+          - browser: webkit
+            os: ubuntu-26.04
+            install: webkit
+            projects: --project=webkit
+          - browser: webkit-macos
+            os: macos-latest
+            install: webkit
+            projects: --project=webkit
     defaults:
       run:
         working-directory: js
@@ -132,7 +149,14 @@ jobs:
           node-version: "24"
           cache: true
       - uses: ./.github/actions/setup-wasm-bindgen
-      - run: vp exec playwright install --with-deps ${{ matrix.install }}
+      # --with-deps は、ブラウザが依存するライブラリを OS のパッケージマネージャーで
+      # 入れる指定であり、Linux でだけ使う
+      - name: Playwright のブラウザを用意する (Linux)
+        if: runner.os == 'Linux'
+        run: vp exec playwright install --with-deps ${{ matrix.install }}
+      - name: Playwright のブラウザを用意する (macOS)
+        if: runner.os == 'macOS'
+        run: vp exec playwright install ${{ matrix.install }}
       # テストページの配信は、どのプロジェクトでも配布用のビルド (dist) を必要とする
       - run: vp run build
       - run: vp exec playwright test ${{ matrix.projects }}

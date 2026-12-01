@@ -4,11 +4,10 @@
 
 import assert from "node:assert/strict";
 
-import { test } from "@playwright/test";
 import type { Page } from "@playwright/test";
 
-/** テストで使うストアのディレクトリの名前 */
-const DIRECTORY = "json-logs";
+import { storeDirectory } from "./directory.ts";
+import { test } from "./fixtures.ts";
 
 /** JSON のテキストを取り込むテーブルの名前 */
 const TABLE = "http_log";
@@ -20,8 +19,9 @@ async function openPage(page: Page): Promise<void> {
 }
 
 test("JSON のテキストを行として保存し、DuckDB-Wasm で時刻と値を読み戻せる", async ({ page }) => {
+  const directory = storeDirectory("json-logs");
   await openPage(page);
-  await page.evaluate((directory) => window.akeTest.openStore({ directory }), DIRECTORY);
+  await page.evaluate((name) => window.akeTest.openStore({ directory: name }), directory);
 
   // 行にできるテキストと、行にできないテキストを混ぜて追加する。
   // 行にできるテキストは行ごとに形が違い、時刻の表記もオフセットつき・UTC・マイクロ秒の桁つきを混ぜる
