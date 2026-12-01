@@ -58,4 +58,5 @@ vp run build
 
 - リリースは `python3 canary.py` で行う
   - `ake` と `@shiguredo/ake` のバージョンを同じ値に上げ、コミット、タグ付け、プッシュを行う
-  - タグの push で、GitHub Actions が crates.io と npm へ公開する
+  - タグの push で、GitHub Actions が crates.io へ公開し、npm の承認待ちにする
+  - npm は、npmjs.com の Staged Packages で承認すると公開される
