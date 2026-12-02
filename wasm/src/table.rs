@@ -108,10 +108,12 @@ impl Engine {
     /// 長さの合計が `data` の長さと一致しない場合は失敗する。
     #[wasm_bindgen(js_name = batchAddBinary)]
     pub fn batch_add_binary(&mut self, data: &[u8], lengths: &[u32]) -> Result<(), JsError> {
-        let values = split_values(data, lengths)?;
-        self.columns.push(Column::binary(
-            values.into_iter().map(<[u8]>::to_vec).collect(),
-        ));
+        let mut values = Vec::with_capacity(lengths.len());
+        for_each_value(data, lengths, |value| {
+            values.push(value.to_vec());
+            Ok(())
+        })?;
+        self.columns.push(Column::binary(values));
         Ok(())
     }
 
@@ -122,11 +124,11 @@ impl Engine {
     /// 場合は失敗する。
     #[wasm_bindgen(js_name = batchAddString)]
     pub fn batch_add_string(&mut self, data: &[u8], lengths: &[u32]) -> Result<(), JsError> {
-        let values = split_values(data, lengths)?;
-        let mut strings = Vec::new();
-        for value in values {
+        let mut strings = Vec::with_capacity(lengths.len());
+        for_each_value(data, lengths, |value| {
             strings.push(core::str::from_utf8(value).map_err(js_error)?.to_string());
-        }
+            Ok(())
+        })?;
         self.columns.push(Column::string(strings));
         Ok(())
     }
@@ -170,19 +172,31 @@ impl Engine {
 /// 連結されたバイト列を、長さの並びに従って値ごとに切り分ける。
 ///
 /// 長さの合計がバイト列の長さと一致しない場合は失敗する。
-pub(crate) fn split_values<'a>(data: &'a [u8], lengths: &[u32]) -> Result<Vec<&'a [u8]>, JsError> {
+/// 値ごとのスライスを並べた一時的な `Vec` を作らず、見つけた順に本文へ渡す。
+pub(crate) fn for_each_value(
+    data: &[u8],
+    lengths: &[u32],
+    mut body: impl FnMut(&[u8]) -> Result<(), JsError>,
+) -> Result<(), JsError> {
     let mismatch = || JsError::new("value lengths do not match the data length");
-    let mut values = Vec::new();
+    let mut total = 0usize;
+    for length in lengths {
+        let length = usize::try_from(*length).map_err(|_| mismatch())?;
+        total = total.checked_add(length).ok_or_else(mismatch)?;
+    }
+    if total != data.len() {
+        return Err(mismatch());
+    }
     let mut rest = data;
     for length in lengths {
         let length = usize::try_from(*length).map_err(|_| mismatch())?;
         let (value, tail) = rest.split_at_checked(length).ok_or_else(mismatch)?;
-        values.push(value);
+        body(value)?;
         rest = tail;
     }
     // 長さの並びが足りずにデータが余った場合も不一致として扱う
     if !rest.is_empty() {
         return Err(mismatch());
     }
-    Ok(values)
+    Ok(())
 }
