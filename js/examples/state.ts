@@ -14,6 +14,15 @@ import type { Loopback } from "./webrtc.ts";
 /** OPFS の直下に作る、ストアのディレクトリの名前 */
 const DIRECTORY = "ake-example";
 
+/**
+ * このサンプルのタブが、ストアを開いている間だけ共有モードで持つロックの名前
+ *
+ * 保存したファイルを削除するタブは、このロックを排他モードで取る。排他のロックは、すべての
+ * タブがストアを閉じて共有のロックを手放すまで取れない。取れた時点で、ストアを開いている
+ * タブがなく、ワーカーの中のエンジンも止まっていることが分かる。
+ */
+const OPEN_LOCK = "ake-example:open";
+
 /** 統計情報を入れるテーブルの名前 */
 const TABLE = "rtc_stats";
 
@@ -44,6 +53,9 @@ const REFRESH_INTERVAL_MS = 1000;
 
 /** 画面に残す、行を捨てた理由の件数 */
 const DROPPED_REASONS_LIMIT = 5;
+
+/** ほかのタブがストアを閉じるのを待つ時間 (ミリ秒) */
+const CLEAR_LOCK_TIMEOUT_MS = 10_000;
 
 /**
  * 統計情報を取り込むテーブルの定義
@@ -151,9 +163,28 @@ let refreshTimer: ReturnType<typeof setInterval> | undefined;
 /** 自動で実行している途中のクエリ。実行していない間は undefined */
 let autoQuery: Promise<void> | undefined;
 
+/** ストアを開いている印として持っている共有のロックを手放す関数 */
+const openLocks = new Set<() => void>();
+
+/**
+ * ストアの開閉を直列に実行するための、最後に始めた操作の完了を待つ Promise
+ *
+ * タブを開いている途中にほかのタブから削除の依頼が届くなど、開く操作と閉じる操作が
+ * 重なると、ロックとストアの状態が食い違う。開閉は必ずこの Promise につないで 1 つずつ行う。
+ */
+let storeOperation: Promise<void> = Promise.resolve();
+
+/** 保存したファイルの削除を、このサンプルを開いているほかのタブへ知らせるチャンネル */
+const clearChannel = new BroadcastChannel("ake-example:clear");
+
+/** 例外を Error にする */
+function errorOf(error: unknown): Error {
+  return error instanceof Error ? error : new Error(String(error));
+}
+
 /** 例外をメッセージの文字列にする */
 function messageOf(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
+  return errorOf(error).message;
 }
 
 /** 操作を実行し、失敗した場合はその内容を画面の状態へ反映する */
@@ -264,9 +295,84 @@ async function collect(): Promise<void> {
   }
 }
 
+/**
+ * ストアの開閉を直列に実行する
+ *
+ * 前の操作が失敗しても、後から依頼された操作は実行する。
+ */
+function serializeStoreOperation(operation: () => Promise<void>): Promise<void> {
+  const previous = storeOperation;
+  const next = (async (): Promise<void> => {
+    try {
+      await previous;
+    } catch {
+      // 前の操作の失敗は、その操作の呼び出し側が処理する
+    }
+    await operation();
+  })();
+  storeOperation = next;
+  return next;
+}
+
+/**
+ * ストアを開いている印として、共有のロックを取り、手放す関数を返す
+ *
+ * ほかのタブが保存したファイルを削除している間は、削除が終わるまで待つ。
+ * ロックを取れなかった場合は reject する。
+ */
+function holdOpenLock(): Promise<() => void> {
+  const {
+    promise: held,
+    resolve: resolveHeld,
+    reject: rejectHeld,
+  } = Promise.withResolvers<() => void>();
+  const request = async (): Promise<void> => {
+    try {
+      // コールバックが返した Promise が解決するまで、ロックは保持され続ける
+      await navigator.locks.request(OPEN_LOCK, { mode: "shared" }, async () => {
+        const { promise: released, resolve: release } = Promise.withResolvers<void>();
+        let dropped = false;
+        resolveHeld(() => {
+          // 手放す関数が 2 回呼ばれても、ロックの解放は 1 回だけにする
+          if (!dropped) {
+            dropped = true;
+            release();
+          }
+        });
+        await released;
+      });
+    } catch (error) {
+      rejectHeld(errorOf(error));
+    }
+  };
+  // ロックを手放すまで完了しないため、完了は待たない
+  void request();
+  return held;
+}
+
+/** 持っている共有のロックをすべて手放す */
+function dropOpenLocks(): void {
+  for (const release of openLocks) {
+    release();
+  }
+  openLocks.clear();
+}
+
 /** ストアを開く */
-export async function openStore(): Promise<void> {
+export function openStore(): Promise<void> {
+  return serializeStoreOperation(openStoreNow);
+}
+
+/** ストアを開く。ほかの開閉と重ならないように、呼び出し側で直列化する */
+async function openStoreNow(): Promise<void> {
+  // すでに開いている場合は、二重に開かない
+  if (store !== undefined) {
+    return;
+  }
+  storeStatus.value = "opening";
   try {
+    const release = await holdOpenLock();
+    openLocks.add(release);
     const opened = await Store.open({
       directory: DIRECTORY,
       segmentIntervalMs: SEGMENT_INTERVAL_MS,
@@ -289,10 +395,103 @@ export async function openStore(): Promise<void> {
     }, REFRESH_INTERVAL_MS);
     await refreshQuietly();
   } catch (error) {
+    // 開けなかったタブが、ほかのタブによる削除を妨げないようにする
+    dropOpenLocks();
     storeStatus.value = "failed";
     errorMessage.value = messageOf(error);
   }
 }
+
+/**
+ * ストアを閉じ、画面の状態を空に戻す
+ *
+ * 確定していない行は失われる。ほかの開閉と重ならないように、呼び出し側で直列化する。
+ */
+async function closeStoreNow(): Promise<void> {
+  stopCollecting();
+  try {
+    await store?.close();
+  } finally {
+    store = undefined;
+    table = undefined;
+    storeStatus.value = "opening";
+    try {
+      // 読んでいる途中のファイルが削除されないように、クエリの終了を待ってから手放す
+      await waitForAutoQuery();
+      await forgetSegments();
+    } finally {
+      segments.value = [];
+      appendedRows.value = 0;
+      droppedRows.value = 0;
+      droppedReasons.value = [];
+      queryResult.value = undefined;
+      // 失敗しても手放す。持ったままにすると、削除するタブが待ち続ける
+      dropOpenLocks();
+    }
+  }
+}
+
+/** OPFS にあるストアのディレクトリを、まるごと削除する */
+async function removeDirectory(): Promise<void> {
+  const root = await navigator.storage.getDirectory();
+  try {
+    await root.removeEntry(DIRECTORY, { recursive: true });
+  } catch (error) {
+    // まだ何も保存していない場合は、削除するディレクトリがない
+    if (!(error instanceof DOMException && error.name === "NotFoundError")) {
+      throw error;
+    }
+  }
+}
+
+/**
+ * ほかのタブがストアを閉じるのを待って、ディレクトリを削除する
+ *
+ * 待ち時間を超えた場合は削除せずに失敗させる。閉じないタブがあるまま削除すると、
+ * そのタブは削除されたディレクトリへ書き込み続けて失敗する。
+ */
+async function removeDirectoryAfterTabsClose(): Promise<void> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => {
+    controller.abort();
+  }, CLEAR_LOCK_TIMEOUT_MS);
+  try {
+    await navigator.locks.request(
+      OPEN_LOCK,
+      { mode: "exclusive", signal: controller.signal },
+      async () => {
+        // ロックを取れた時点で、ほかのタブを待つ時間は終わる
+        clearTimeout(timer);
+        await removeDirectory();
+      },
+    );
+  } catch (error) {
+    if (controller.signal.aborted) {
+      throw new Error(
+        `timed out waiting for other tabs to close the store: timeoutMs=${CLEAR_LOCK_TIMEOUT_MS}`,
+        { cause: error },
+      );
+    }
+    throw error;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// ほかのタブが保存したファイルを削除するときは、このタブもストアを閉じる。開いたままにすると、
+// ワーカーの中のエンジンが止まらず、削除されたディレクトリへ書き込み続けて失敗する
+clearChannel.addEventListener("message", () => {
+  void run(() =>
+    serializeStoreOperation(async () => {
+      try {
+        await closeStoreNow();
+      } finally {
+        // 共有のロックは削除が終わるまで取れないため、開き直すのは削除の後になる
+        await openStoreNow();
+      }
+    }),
+  );
+});
 
 /** 統計情報の収集を始める */
 export function startCollecting(): Promise<void> {
@@ -377,35 +576,47 @@ export function selectPreset(sql: string): Promise<void> {
  *
  * @shiguredo/ake には保存したファイルを削除する機能がないため、ストアを閉じてから、OPFS の
  * ストアのディレクトリをまるごと削除する。確定していない行も失われる。
+ *
+ * ストアは複数のタブから開けるため、このサンプルを開いているほかのタブにも閉じてもらう。
+ * すべてのタブが閉じるまで削除を待ち、待ち時間を超えた場合は削除せずに失敗する。
  */
 export function clearStorage(): Promise<void> {
-  return run(async () => {
-    stopCollecting();
-    // 開いている間は、書き込み中のファイルを削除できない
-    await store?.close();
-    store = undefined;
-    table = undefined;
-    storeStatus.value = "opening";
+  return run(() => serializeStoreOperation(clearStorageNow));
+}
 
-    const root = await navigator.storage.getDirectory();
+/**
+ * 保存したファイルをすべて削除し、空のストアを開き直す
+ *
+ * ほかの開閉と重ならないように、呼び出し側で直列化する。
+ */
+async function clearStorageNow(): Promise<void> {
+  // ほかのタブに、ストアを閉じて削除の完了を待つよう知らせる
+  clearChannel.postMessage("clear");
+  // 排他の要求は、ほかのタブが開き直すために要求する共有のロックより先に並べる
+  const removal = removeDirectoryAfterTabsClose();
+  let removalError: Error | undefined;
+  const removalFinished = (async (): Promise<void> => {
     try {
-      await root.removeEntry(DIRECTORY, { recursive: true });
+      await removal;
     } catch (error) {
-      // まだ何も保存していない場合は、削除するディレクトリがない
-      if (!(error instanceof DOMException && error.name === "NotFoundError")) {
-        throw error;
-      }
+      removalError = errorOf(error);
     }
-
-    await waitForAutoQuery();
-    await forgetSegments();
-    segments.value = [];
-    appendedRows.value = 0;
-    droppedRows.value = 0;
-    droppedReasons.value = [];
-    queryResult.value = undefined;
-    await openStore();
-  });
+  })();
+  let closeError: Error | undefined;
+  try {
+    await closeStoreNow();
+  } catch (error) {
+    closeError = errorOf(error);
+  }
+  // 削除できなかった場合も、このタブは使える状態へ戻す
+  await removalFinished;
+  await openStoreNow();
+  if (closeError !== undefined) {
+    throw closeError;
+  }
+  if (removalError !== undefined) {
+    throw removalError;
+  }
 }
 
 /** セグメントの Parquet ファイルをダウンロードする */
