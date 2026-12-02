@@ -82,6 +82,8 @@ export class OpfsStorage implements StorageBackend {
   readonly #root: FileSystemDirectoryHandle;
   /** 書き込みのために開いているファイル (キーはパス) */
   readonly #openFiles = new Map<string, OpenFile>();
+  /** ベンチマーク用: ストリームへ書き出した回数 */
+  #streamWriteCalls = 0;
 
   private constructor(root: FileSystemDirectoryHandle) {
     this.#root = root;
@@ -92,6 +94,11 @@ export class OpfsStorage implements StorageBackend {
     const origin = await navigator.storage.getDirectory();
     const root = await origin.getDirectoryHandle(directory, { create: true });
     return new OpfsStorage(root);
+  }
+
+  /** ベンチマーク用: ストリームへ書き出した回数 */
+  get streamWriteCalls(): number {
+    return this.#streamWriteCalls;
   }
 
   async list(): Promise<FileEntry[]> {
@@ -202,6 +209,7 @@ export class OpfsStorage implements StorageBackend {
         data = combined;
       }
       // 書き込めなかった場合は reject される。一部だけを書き込んで成功することはない
+      this.#streamWriteCalls += 1;
       await stream.write({ type: "write", position: start, data });
     }
   }
