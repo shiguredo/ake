@@ -19,6 +19,17 @@ const NULLABLE_FIELDS: readonly FieldDefinition[] = [
   { name: "rtt", type: "float64", nullable: true },
 ];
 
+/** すべてのデータ型を、NULL を許容するカラムとして並べたスキーマ */
+const NULLABLE_ALL_FIELDS: readonly FieldDefinition[] = [
+  { name: "flag", type: "boolean", nullable: true },
+  { name: "count", type: "int32", nullable: true },
+  { name: "sequence", type: "int64", nullable: true },
+  { name: "ratio", type: "float32", nullable: true },
+  { name: "rtt", type: "float64", nullable: true },
+  { name: "blob", type: "binary", nullable: true },
+  { name: "label", type: "string", nullable: true },
+];
+
 test("ファイル名として安全でない名前は拒否される", () => {
   for (const name of ["", "a/b", "..", "a b", "日本語", "x".repeat(65)]) {
     assert.throws(
@@ -151,4 +162,163 @@ test("NULL を許容しないカラムの null と省略は拒否される", () 
     "expected bigint, actual=null",
   );
   assert.equal(buffer.rowCount, 0, "拒否した行が追加されている");
+});
+
+test("NULL を許容するカラムでも、NULL の行がなければ有効フラグを省略する", () => {
+  const buffer = new RowBuffer(NULLABLE_ALL_FIELDS);
+  // true と false、正の値と負の値、32 bit で丸められる値を入れる
+  buffer.append({
+    flag: true,
+    count: 7,
+    sequence: 8n,
+    ratio: 0.1,
+    rtt: 0.1,
+    blob: Uint8Array.of(1, 2),
+    label: "first",
+  });
+  buffer.append({
+    flag: false,
+    count: -7,
+    sequence: -8n,
+    ratio: -2.5,
+    rtt: -0.1,
+    blob: Uint8Array.of(),
+    label: "",
+  });
+
+  const columns = buffer.take();
+  // 有効フラグがなくても、エンジンは全行有効として扱う
+  for (const column of columns) {
+    assert.isUndefined(
+      column.validity,
+      `カラム ${column.type} に NULL の行がないのに有効フラグが付いている`,
+    );
+  }
+  assert.deepEqual(columns, [
+    { type: "boolean", values: Uint8Array.of(1, 0) },
+    { type: "int32", values: Int32Array.of(7, -7) },
+    { type: "int64", values: BigInt64Array.of(8n, -8n) },
+    { type: "float32", values: Float32Array.of(0.1, -2.5) },
+    { type: "float64", values: Float64Array.of(0.1, -0.1) },
+    { type: "binary", values: [Uint8Array.of(1, 2), Uint8Array.of()] },
+    { type: "string", values: ["first", ""] },
+  ]);
+});
+
+test("NULL の行があるカラムには有効フラグが付き、NULL の行には仮の値が入る", () => {
+  const buffer = new RowBuffer(NULLABLE_ALL_FIELDS);
+  buffer.append({
+    flag: true,
+    count: 1,
+    sequence: 2n,
+    ratio: 3.5,
+    rtt: 4.5,
+    blob: Uint8Array.of(5),
+    label: "x",
+  });
+  // すべてのカラムを省略した行は、すべて NULL になる
+  buffer.append({});
+  buffer.append({
+    flag: false,
+    count: -1,
+    sequence: -2n,
+    ratio: -3.5,
+    rtt: -4.5,
+    blob: Uint8Array.of(6),
+    label: "y",
+  });
+
+  // NULL の行の値は、保存されない仮の値 (0、0n、空文字列、空のバイト列) になる
+  assert.deepEqual(buffer.take(), [
+    { type: "boolean", values: Uint8Array.of(1, 0, 0), validity: Uint8Array.of(1, 0, 1) },
+    { type: "int32", values: Int32Array.of(1, 0, -1), validity: Uint8Array.of(1, 0, 1) },
+    { type: "int64", values: BigInt64Array.of(2n, 0n, -2n), validity: Uint8Array.of(1, 0, 1) },
+    { type: "float32", values: Float32Array.of(3.5, 0, -3.5), validity: Uint8Array.of(1, 0, 1) },
+    { type: "float64", values: Float64Array.of(4.5, 0, -4.5), validity: Uint8Array.of(1, 0, 1) },
+    {
+      type: "binary",
+      values: [Uint8Array.of(5), Uint8Array.of(), Uint8Array.of(6)],
+      validity: Uint8Array.of(1, 0, 1),
+    },
+    { type: "string", values: ["x", "", "y"], validity: Uint8Array.of(1, 0, 1) },
+  ]);
+});
+
+test("行の継承プロパティと列挙できないプロパティは読まない", () => {
+  const buffer = new RowBuffer(NULLABLE_FIELDS);
+
+  // プロトタイプ上にある値は、自身のプロパティではないため読まない
+  const fromPrototype: Record<string, unknown> = { sequence: 1n };
+  Object.setPrototypeOf(fromPrototype, { rtt: 1.5 });
+  buffer.append(fromPrototype);
+
+  // 列挙できない自身のプロパティも読まない
+  const nonEnumerable: Record<string, unknown> = { sequence: 2n };
+  Object.defineProperty(nonEnumerable, "rtt", { value: 2.5, enumerable: false });
+  buffer.append(nonEnumerable);
+
+  // スキーマにないキーは無視する
+  buffer.append({ sequence: 3n, rtt: 3.5, unknown: 4 });
+
+  assert.deepEqual(buffer.take(), [
+    { type: "int64", values: BigInt64Array.of(1n, 2n, 3n) },
+    // 継承プロパティと列挙できないプロパティは NULL として扱う
+    { type: "float64", values: Float64Array.of(0, 0, 3.5), validity: Uint8Array.of(0, 0, 1) },
+  ]);
+});
+
+test("NULL を許容しないカラムの欠落は、継承プロパティや列挙できないプロパティでは補えない", () => {
+  const buffer = new RowBuffer(NULLABLE_FIELDS);
+
+  const fromPrototype: Record<string, unknown> = { rtt: 1.5 };
+  Object.setPrototypeOf(fromPrototype, { sequence: 1n });
+  assert.throws(
+    () => {
+      buffer.append(fromPrototype);
+    },
+    TypeError,
+    "column=sequence, type=int64, expected bigint, actual=undefined",
+  );
+
+  const nonEnumerable: Record<string, unknown> = { rtt: 1.5 };
+  Object.defineProperty(nonEnumerable, "sequence", { value: 1n, enumerable: false });
+  assert.throws(
+    () => {
+      buffer.append(nonEnumerable);
+    },
+    TypeError,
+    "column=sequence, type=int64, expected bigint, actual=undefined",
+  );
+
+  assert.equal(buffer.rowCount, 0, "拒否した行が追加されている");
+});
+
+test("検証に失敗した行は、キーの順に検証しても 1 行も追加しない", () => {
+  const buffer = new RowBuffer(NULLABLE_FIELDS);
+  buffer.append({ sequence: 1n, rtt: 1.5 });
+
+  // 先にキー rtt を検証し、後ろのキー sequence で失敗する
+  assert.throws(
+    () => {
+      buffer.append({ rtt: 2.5, sequence: "2" });
+    },
+    TypeError,
+    "column=sequence, type=int64, expected bigint, actual=string",
+  );
+  // 検証の途中で失敗しても、先に検証した rtt はどのカラムにも追加されない
+  assert.throws(
+    () => {
+      buffer.append({ rtt: 3.5 });
+    },
+    TypeError,
+    "column=sequence, type=int64, expected bigint, actual=undefined",
+  );
+  assert.equal(buffer.rowCount, 1, "拒否した行が追加されている");
+
+  // 失敗した行の rtt が作業領域に残っていないことを、次に追加した行が NULL になることで確かめる
+  buffer.append({ sequence: 4n });
+  assert.deepEqual(buffer.take(), [
+    { type: "int64", values: BigInt64Array.of(1n, 4n) },
+    { type: "float64", values: Float64Array.of(1.5, 0), validity: Uint8Array.of(1, 0) },
+  ]);
 });

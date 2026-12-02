@@ -168,12 +168,16 @@ test.prop([tableArbitrary])(
     assertColumnsMatchRows(fromRows, fields, snapshot, "行単位");
     assertColumnsMatchRows(fromBatch.columns, fields, snapshot, "カラム単位");
 
-    // 行単位の追加では、NULL を許容するカラムにだけ有効フラグが付く
+    // 行単位の追加では、NULL の行があるカラムにだけ有効フラグが付く。省略は全行有効を
+    // 意味するため、NULL の行がないカラムでは省略されているはずである
     for (const [index, field] of fields.entries()) {
+      const column = fromRows[index];
+      assert.isDefined(column, `カラム ${field.name} がない`);
+      const hasNull = snapshot.some((row) => row[index]?.kind !== "value");
       assert.equal(
-        fromRows[index]?.validity !== undefined,
-        field.nullable,
-        `カラム ${field.name} の有効フラグの有無が、NULL を許容するかどうかと一致しない`,
+        column.validity !== undefined,
+        hasNull,
+        `カラム ${field.name} の有効フラグの有無が、NULL の行があるかどうかと一致しない`,
       );
     }
   },

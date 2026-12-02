@@ -134,6 +134,39 @@ impl ParquetEncoder {
     /// - NULL を許容しないカラムに NULL の行が含まれている ([`Error::UnexpectedNull`])
     /// - 追加すると Row Group の概算サイズが上限を超える ([`Error::RowGroupTooLarge`])
     pub fn append_batch(&mut self, batch: &ColumnBatch) -> Result<(), Error> {
+        // エラー時に状態を変化させないため、検証をすべて終えてから追加する
+        let size = self.validate_batch(batch)?;
+        for (buffered, column) in self.row_group.iter_mut().zip(batch.columns()) {
+            buffered.append(column);
+        }
+        self.buffered_rows += batch.num_rows();
+        self.buffered_bytes = size;
+        Ok(())
+    }
+
+    /// バッチの所有権を受け取り、未確定の Row Group に追加する。
+    ///
+    /// 意味とエラーは [`ParquetEncoder::append_batch`] と同じである。追加した値を
+    /// 複写せずに移すため、可変長の値のデータ本体を複写しない。
+    ///
+    /// エラーを返した場合、エンコーダーの状態は変化しない。渡したバッチは破棄される。
+    pub fn append_batch_owned(&mut self, batch: ColumnBatch) -> Result<(), Error> {
+        // エラー時に状態を変化させないため、検証をすべて終えてから追加する
+        let size = self.validate_batch(&batch)?;
+        let num_rows = batch.num_rows();
+        for (buffered, column) in self.row_group.iter_mut().zip(batch.into_columns()) {
+            buffered.append_owned(column);
+        }
+        self.buffered_rows += num_rows;
+        self.buffered_bytes = size;
+        Ok(())
+    }
+
+    /// バッチを未確定の Row Group に追加できるか検証し、追加後の概算サイズを返す。
+    ///
+    /// [`ParquetEncoder::append_batch`] と [`ParquetEncoder::append_batch_owned`] の
+    /// 共通処理である。エラーを返した場合、エンコーダーの状態は変化しない。
+    fn validate_batch(&self, batch: &ColumnBatch) -> Result<usize, Error> {
         self.ensure_open()?;
 
         let fields = self.schema.fields();
@@ -165,14 +198,7 @@ impl ParquetEncoder {
                 limit: self.max_row_group_bytes,
             });
         }
-
-        // エラー時に状態を変化させないため、検証をすべて終えてから追加する
-        for (buffered, column) in self.row_group.iter_mut().zip(columns) {
-            buffered.append(column);
-        }
-        self.buffered_rows += batch.num_rows();
-        self.buffered_bytes = size;
-        Ok(())
+        Ok(size)
     }
 
     /// 未確定の Row Group をエンコードし、出力バッファへ書き出す。

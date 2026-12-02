@@ -820,3 +820,89 @@ fn recovery_deletes_segments_superseded_by_a_compacted_segment() {
             .contains_key("tables/clock/session-1/000010.parquet")
     );
 }
+
+/// 同じ操作列を、行の追加だけを [`Engine::append`] と [`Engine::append_owned`] で
+/// 切り替えて実行し、依頼された操作と通知を集める。
+///
+/// 追加のたびに Row Group を書き出す設定にして、作成・書き込み・同期・名前の変更まで
+/// 含めた状態遷移を比較できるようにする。
+fn run_append_scenario(owned: bool) -> (Vec<Action>, Vec<Notification>) {
+    /// 依頼された I/O をすべて実行し、操作を記録する。
+    fn run_io(engine: &mut Engine, storage: &mut MemoryStorage, actions: &mut Vec<Action>) {
+        while let Some(action) = engine.poll_action() {
+            actions.push(action.clone());
+            let event = storage.execute(action);
+            engine
+                .handle_event(event)
+                .expect("依頼した操作の結果は受け付けられる");
+        }
+    }
+
+    let mut config = EngineConfig::new(SESSION);
+    config.row_group_target_bytes = 1;
+    let mut engine = Engine::new(config).expect("設定は正しい");
+    let mut storage = MemoryStorage::new();
+    let mut actions = Vec::new();
+    let mut recorded = Vec::new();
+
+    run_io(&mut engine, &mut storage, &mut actions);
+    recorded.extend(notifications(&mut engine));
+    assert_eq!(
+        recorded,
+        vec![Notification::Ready {
+            deleted_incomplete_segments: 0,
+            deleted_superseded_segments: 0,
+        }],
+        "復旧が完了していない"
+    );
+
+    let table = engine.create_table("clock", schema()).expect("作成できる");
+    // 行のない追加も含め、追加のたびに I/O を完了させる
+    let batches = [batch(3), batch(0), batch(2), batch(5)];
+    for row_batch in batches {
+        if owned {
+            engine
+                .append_owned(table, row_batch)
+                .expect("所有版で追加できる");
+        } else {
+            engine
+                .append(table, &row_batch)
+                .expect("借用版で追加できる");
+        }
+        run_io(&mut engine, &mut storage, &mut actions);
+        recorded.extend(notifications(&mut engine));
+    }
+
+    engine.commit().expect("コミットできる");
+    run_io(&mut engine, &mut storage, &mut actions);
+    recorded.extend(notifications(&mut engine));
+    (actions, recorded)
+}
+
+/// 同じ操作列を借用版と所有版で実行し、依頼する操作と通知が完全に一致することを確かめる。
+///
+/// 操作には書き込むバイト列が含まれるため、セグメントの出力が一致することも確かめられる。
+#[test]
+fn append_owned_matches_append_in_actions_and_notifications() {
+    let (borrowed_actions, borrowed_notifications) = run_append_scenario(false);
+    let (owned_actions, owned_notifications) = run_append_scenario(true);
+    assert_eq!(owned_actions, borrowed_actions, "依頼する操作が一致しない");
+    assert_eq!(
+        owned_notifications, borrowed_notifications,
+        "通知が一致しない"
+    );
+
+    // どちらの経路でも、実際にセグメントを書き出して公開していることを確かめる
+    assert!(
+        borrowed_actions
+            .iter()
+            .any(|action| matches!(action, Action::Write { .. })),
+        "書き込みが依頼されていない"
+    );
+    assert!(
+        borrowed_actions
+            .iter()
+            .any(|action| matches!(action, Action::Rename { .. })),
+        "セグメントが公開されていない"
+    );
+}

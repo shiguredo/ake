@@ -336,6 +336,7 @@ fn metadata_dictionary_is_smaller(cells: &[Option<Cell>]) -> bool {
 /// - 回収したバイト列を連結したものを公式の Reader が読め、値・NULL・行の順序・
 ///   Row Group の区切りが追加した内容と一致する
 /// - 回収のタイミングを変えても、出力のバイト列は変わらない
+/// - バッチを借用して追加しても、所有権ごと渡して追加しても、出力のバイト列は変わらない
 /// - 回収したバイト数が、エンコーダーの報告するオフセットと常に一致する
 /// - Row Group ごとの統計情報 (NULL の個数と Min / Max) が、その Row Group の値と一致する
 /// - 辞書ページを持つのは、Variant の `metadata` を辞書にしたほうが小さくなる Column Chunk だけである
@@ -380,7 +381,7 @@ fn prop_streamed_output_roundtrips_through_official_reader() -> noprop::TestResu
             ),
             ..EncoderOptions::default()
         };
-        // 逐次回収する側と、最後にまとめて回収する側
+        // 逐次回収する借用版と、最後にまとめて回収する所有版
         let mut encoder = ParquetEncoder::new(Schema::new(fields.clone())?, options);
         let mut reference = ParquetEncoder::new(Schema::new(fields.clone())?, options);
 
@@ -401,7 +402,8 @@ fn prop_streamed_output_roundtrips_through_official_reader() -> noprop::TestResu
                         cells.extend(parquet_reader::cells(column));
                     }
                     encoder.append_batch(&batch)?;
-                    reference.append_batch(&batch)?;
+                    // 所有権ごと渡す経路でも、同じ内容のバイト列になることを確かめる
+                    reference.append_batch_owned(batch.clone())?;
                 }
                 1 => {
                     encoder.flush_row_group()?;
@@ -437,7 +439,11 @@ fn prop_streamed_output_roundtrips_through_official_reader() -> noprop::TestResu
             "回収済みのバイト列が再び返された"
         );
         assert_eq!(file.len() as u64, encoder.bytes_written());
-        assert_eq!(file, reference.drain(), "回収のタイミングで出力が変わった");
+        assert_eq!(
+            file,
+            reference.drain(),
+            "借用版と所有版、または回収のタイミングで出力が変わった"
+        );
 
         let parquet = parquet_reader::read(file)?;
         let names: Vec<&str> = fields.iter().map(Field::name).collect();
