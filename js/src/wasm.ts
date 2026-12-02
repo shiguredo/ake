@@ -51,6 +51,23 @@ const COMPRESSION_CODECS: Readonly<Record<Compression, CompressionCodec>> = {
 /** ページの圧縮方式 */
 export type Compression = "uncompressed" | "zstd";
 
+/**
+ * メインスレッドで UTF-8 にした STRING カラム
+ *
+ * 文字列の配列をそのまま worker へ渡すと、structured clone で値ごとに文字列を複写し、
+ * worker でも UTF-8 にする。メインスレッドで UTF-8 にし、バイト列を transfer するための
+ * 形式である。
+ */
+export interface EncodedStringColumn {
+  readonly type: "encoded-string";
+  readonly data: Uint8Array;
+  readonly lengths: Uint32Array;
+  readonly validity?: Uint8Array;
+}
+
+/** worker へ送るカラム */
+export type WireColumnData = ColumnData | EncodedStringColumn;
+
 /** エンジンの動作設定 */
 export interface EngineOptions {
   /** セッションの名前。セグメントを置くディレクトリの名前になる */
@@ -380,7 +397,7 @@ export class AkeEngine {
    * 完了していない書き込みが多すぎて拒否された場合は "backpressure" を返す。
    * スキーマに合わないなど、それ以外の理由で追加できなかった場合は例外を投げる。
    */
-  append(table: number, columns: readonly ColumnData[]): AppendStatus {
+  append(table: number, columns: readonly WireColumnData[]): AppendStatus {
     return call(() => {
       const engine = this.#engine;
       engine.batchClear();
@@ -641,8 +658,12 @@ export class AkeEngine {
   }
 
   /** 組み立て中のバッチにカラムを 1 つ追加する */
-  #addColumn(column: ColumnData): void {
+  #addColumn(column: WireColumnData): void {
     const engine = this.#engine;
+    if (column.type === "encoded-string") {
+      engine.batchAddString(column.data, column.lengths);
+      return;
+    }
     switch (column.type) {
       case "boolean": {
         engine.batchAddBoolean(column.values);

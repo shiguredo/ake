@@ -7,10 +7,42 @@ import { readStorageStatus, requestPersistence } from "./persistence.ts";
 import type { StorageStatus } from "./persistence.ts";
 import { fieldsOf, transferablesOf, validateName } from "./schema.ts";
 import type { ColumnData, FieldDefinition, Schema } from "./schema.ts";
+import { encodeStrings } from "./strings.ts";
 import { Table } from "./table.ts";
-import type { CompactionResult, Compression, SegmentInfo } from "./wasm.ts";
+import type {
+  CompactionResult,
+  Compression,
+  EncodedStringColumn,
+  SegmentInfo,
+  WireColumnData,
+} from "./wasm.ts";
 import wasmUrl from "./wasm/ake_wasm_bg.wasm?url";
 import workerUrl from "./worker.ts?worker&url";
+
+/** メインスレッドで UTF-8 にした文字列カラムを作る */
+function encodeStringColumn(column: ColumnData & { readonly type: "string" }): EncodedStringColumn {
+  const { data, lengths } = encodeStrings(column.values);
+  if (column.validity === undefined) {
+    return { type: "encoded-string", data, lengths };
+  }
+  return { type: "encoded-string", data, lengths, validity: column.validity };
+}
+
+/** worker へ送るカラムの、所有権ごと渡せるバッファを集める */
+function transferablesOfWire(columns: readonly WireColumnData[]): ArrayBufferLike[] {
+  const buffers: ArrayBufferLike[] = [];
+  for (const column of columns) {
+    if (column.type === "encoded-string") {
+      buffers.push(column.data.buffer, column.lengths.buffer);
+      if (column.validity !== undefined) {
+        buffers.push(column.validity.buffer);
+      }
+    } else {
+      buffers.push(...transferablesOf([column]));
+    }
+  }
+  return buffers;
+}
 
 /** ストアを開くときの設定 */
 export interface StoreOptions {
@@ -463,9 +495,12 @@ export class Store {
   /** カラム単位のデータをワーカーへ送る */
   #append(table: string, rowCount: number, columns: ColumnData[]): void {
     this.#ensureOpen();
-    const request: WorkerRequest = { type: "append", table, rowCount, columns };
+    const wireColumns = columns.map((column): WireColumnData =>
+      column.type === "string" ? encodeStringColumn(column) : column,
+    );
+    const request: WorkerRequest = { type: "append", table, rowCount, columns: wireColumns };
     // 数値とバイト列のバッファは、コピーせずに所有権ごとワーカーへ渡す
-    this.#port.postMessage(request, transferablesOf(columns));
+    this.#port.postMessage(request, transferablesOfWire(wireColumns));
   }
 
   /** 応答を返す依頼をワーカーへ送り、その応答を待つ */
