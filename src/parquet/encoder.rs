@@ -420,13 +420,14 @@ impl ParquetEncoder {
                 // 一時バッファへエンコードし、圧縮結果も一時バッファで受ける
                 let mut body = prefix.to_vec();
                 encode_values(&mut body);
+                let body_len = body.len();
                 let mut compressed = Vec::new();
-                self.compressor.compress(&body, &mut compressed);
+                self.compressor.compress(body, &mut compressed);
                 // 縮まないデータでも増えるのはヘッダーの分だけであり、
                 // 圧縮前が 1 GiB 程度までなので圧縮後も i32 に収まる
                 write_header(
                     &mut self.output,
-                    to_page_i32(body.len()),
+                    to_page_i32(body_len),
                     to_page_i32(compressed.len()),
                 );
                 self.output.extend_from_slice(&compressed);
