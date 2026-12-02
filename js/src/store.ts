@@ -92,7 +92,11 @@ export interface StoreOptions {
   readonly compactionMinSegments?: number;
   /** エンジンへ時刻を通知する間隔 (ミリ秒)。既定値は 1 秒 */
   readonly tickIntervalMs?: number;
-  /** `Table.append()` で溜めた行をワーカーへ送る行数。既定値は 1024 行 */
+  /**
+   * `Table.append()` で溜めた行をワーカーへ送る行数
+   *
+   * 既定値は 1024 行。テーブルが 1 つだけのときは 4096 行になる。
+   */
   readonly batchRows?: number;
   /** `Table.append()` で溜めた行をワーカーへ送る間隔 (ミリ秒)。既定値は 250 ミリ秒 */
   readonly batchIntervalMs?: number;
@@ -138,6 +142,8 @@ type RequestBody = WorkerRequest extends infer Request
 const KIBIBYTE = 1024;
 const MEBIBYTE = KIBIBYTE * KIBIBYTE;
 const SECOND_MS = 1000;
+/** テーブルが 1 つだけのときに、行をまとめて送る行数 */
+const SINGLE_TABLE_BATCH_ROWS = 4096;
 
 /** タブが開いている間だけ保持する、ロックの名前の接頭辞 */
 const CLIENT_LOCK_PREFIX = "ake-client:";
@@ -185,7 +191,8 @@ export class Store {
   readonly #port: MessagePort;
   readonly #releaseClientLock: () => void;
   readonly #directory: string;
-  readonly #batchRows: number;
+  readonly #batchRows: { rows: number };
+  readonly #batchRowsFixed: boolean;
   readonly #tables = new Map<string, Table<Schema>>();
   readonly #jsonTables = new Map<string, JsonTable>();
   readonly #pending = new Map<number, PendingRequest>();
@@ -201,7 +208,8 @@ export class Store {
     this.#port = worker.port;
     this.#releaseClientLock = releaseClientLock;
     this.#directory = options.directory;
-    this.#batchRows = options.batchRows ?? KIBIBYTE;
+    this.#batchRows = { rows: options.batchRows ?? KIBIBYTE };
+    this.#batchRowsFixed = options.batchRows !== undefined;
     worker.port.addEventListener("message", (event: MessageEvent<WorkerResponse>) => {
       this.#handleResponse(event.data);
     });
@@ -306,10 +314,16 @@ export class Store {
       throw new RangeError(`table is a json table: name=${name}`);
     }
     const fields = fieldsOf(schema);
-    const table = new Table<TableSchema>(name, fields, this.#batchRows, (...arguments_) => {
-      this.#append(...arguments_);
-    });
+    const table = new Table<TableSchema>(
+      name,
+      fields,
+      () => this.#batchRows.rows,
+      (...arguments_) => {
+        this.#append(...arguments_);
+      },
+    );
     this.#tables.set(name, table);
+    this.#updateBatchRows();
     // 完了は待たない。失敗は #createTable の中で処理している
     void this.#createTable(name, fields);
     return table;
@@ -350,10 +364,15 @@ export class Store {
       throw new RangeError(`table is not a json table: name=${name}`);
     }
     const columns = jsonColumnsOf(schema);
-    const table = new JsonTable(name, this.#batchRows, (...arguments_) => {
-      this.#appendJson(...arguments_);
-    });
+    const table = new JsonTable(
+      name,
+      () => this.#batchRows.rows,
+      (...arguments_) => {
+        this.#appendJson(...arguments_);
+      },
+    );
     this.#jsonTables.set(name, table);
+    this.#updateBatchRows();
     // 完了は待たない。失敗は #createJsonTable の中で処理している
     void this.#createJsonTable(name, columns, schema.payload);
     return table;
@@ -466,6 +485,15 @@ export class Store {
     // ワーカーは、このロックが解放されたことで、タブがいなくなったことを知る
     this.#releaseClientLock();
     this.#failAll(new Error("store is closed"));
+  }
+
+  /** テーブルが 1 つだけなら、行を多めにまとめる */
+  #updateBatchRows(): void {
+    if (this.#batchRowsFixed) {
+      return;
+    }
+    const tableCount = this.#tables.size + this.#jsonTables.size;
+    this.#batchRows.rows = tableCount === 1 ? SINGLE_TABLE_BATCH_ROWS : KIBIBYTE;
   }
 
   /** 閉じた後の操作であれば例外を投げる */

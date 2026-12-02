@@ -138,12 +138,12 @@ export class JsonTable {
   /** テーブルの名前 */
   readonly name: string;
   readonly #send: SendJson;
-  readonly #batchRows: number;
+  readonly #batchRows: () => number;
   /** まだワーカーへ送っていないテキスト */
   #texts: string[] = [];
 
   /** @internal `Store.jsonTable()` から呼び出す */
-  constructor(name: string, batchRows: number, send: SendJson) {
+  constructor(name: string, batchRows: () => number, send: SendJson) {
     this.name = name;
     this.#batchRows = batchRows;
     this.#send = send;
@@ -168,7 +168,7 @@ export class JsonTable {
       throw new TypeError(`invalid json text: expected a string, actual=${typeof value}`);
     }
     this.#texts.push(value);
-    if (this.#texts.length >= this.#batchRows) {
+    if (this.#texts.length >= this.#batchRows()) {
       this.flush();
     }
   }

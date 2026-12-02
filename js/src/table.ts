@@ -17,13 +17,13 @@ export class Table<TableSchema extends Schema> {
   readonly #fields: readonly FieldDefinition[];
   readonly #buffer: RowBuffer;
   readonly #send: SendColumns;
-  readonly #batchRows: number;
+  readonly #batchRows: () => number;
 
   /** @internal `Store.table()` から呼び出す */
   constructor(
     name: string,
     fields: readonly FieldDefinition[],
-    batchRows: number,
+    batchRows: () => number,
     send: SendColumns,
   ) {
     this.name = name;
@@ -48,7 +48,7 @@ export class Table<TableSchema extends Schema> {
    */
   append(row: RowOf<TableSchema>): void {
     this.#buffer.append(row);
-    if (this.#buffer.rowCount >= this.#batchRows) {
+    if (this.#buffer.rowCount >= this.#batchRows()) {
       this.flush();
     }
   }
