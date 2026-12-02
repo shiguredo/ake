@@ -447,9 +447,19 @@ export class AkeEngine {
    * JSON を取り込むテーブルではない場合は例外を投げる。
    */
   appendJson(table: number, texts: readonly string[]): AppendJsonResult {
+    const { data, lengths } = this.#encodeStrings(texts);
+    return this.appendJsonEncoded(table, data, lengths);
+  }
+
+  /**
+   * UTF-8 にした JSON のテキストを 1 件 1 行として、テーブルに追加する
+   *
+   * 呼び出し側で UTF-8 にしておくことで、worker の structured clone と変換を省く。
+   * `lengths` は `data` の値を区切る長さである。
+   */
+  appendJsonEncoded(table: number, data: Uint8Array, lengths: Uint32Array): AppendJsonResult {
     return call(() => {
       const engine = this.#engine;
-      const { data, lengths } = this.#encodeStrings(texts);
       const outcome = engine.appendJson(table, data, lengths);
       const rejected: RejectedJson[] = [];
       const count = engine.jsonRejectedCount();

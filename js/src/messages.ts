@@ -67,8 +67,10 @@ export interface CreateJsonTableRequest {
 export interface AppendJsonRequest {
   readonly type: "appendJson";
   readonly table: string;
-  /** 1 件が 1 行になる、JSON のテキストの並び */
-  readonly texts: readonly string[];
+  /** 1 件が 1 行になる、JSON のテキストを連結した UTF-8 のバイト列 */
+  readonly data: Uint8Array;
+  /** `data` をテキストごとに区切る長さの並び */
+  readonly lengths: Uint32Array;
 }
 
 /** コミットの依頼 */

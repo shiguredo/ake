@@ -146,6 +146,22 @@ export class EngineRunner {
     return result;
   }
 
+  /**
+   * UTF-8 にした JSON のテキストを、テーブルに追加する
+   *
+   * 呼び出し側で UTF-8 にしておくことで、文字列の複写と変換を省く。
+   */
+  appendJsonEncoded(table: string, data: Uint8Array, lengths: Uint32Array): AppendJsonResult {
+    this.#ensureUsable();
+    const tableId = this.#tables.get(table);
+    if (tableId === undefined) {
+      throw new RangeError(`unknown table: name=${table}`);
+    }
+    const result = this.#engine.appendJsonEncoded(tableId, data, lengths);
+    this.#schedule();
+    return result;
+  }
+
   /** 時刻が進んだことを通知する */
   tick(nowMs: number): void {
     if (this.#fatal !== undefined) {

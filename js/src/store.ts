@@ -488,8 +488,9 @@ export class Store {
   /** JSON のテキストの並びをワーカーへ送る */
   #appendJson(table: string, texts: string[]): void {
     this.#ensureOpen();
-    const request: WorkerRequest = { type: "appendJson", table, texts };
-    this.#port.postMessage(request);
+    const { data, lengths } = encodeStrings(texts);
+    const request: WorkerRequest = { type: "appendJson", table, data, lengths };
+    this.#port.postMessage(request, [data.buffer, lengths.buffer]);
   }
 
   /** カラム単位のデータをワーカーへ送る */
