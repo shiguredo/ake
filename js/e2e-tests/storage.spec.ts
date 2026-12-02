@@ -259,6 +259,48 @@ test("NULL を含む行を保存し、DuckDB-Wasm で NULL の位置と値を読
   await page.evaluate(() => window.akeTest.closeStore());
 });
 
+test("1 MiB を超える書き込みを commit し、すべての行を読み戻せる", async ({ page }) => {
+  const directory = storeDirectory("large-writes");
+  await openPage(page);
+  // Row Group を小さくし、複数回の write と中間フラッシュを通す
+  await page.evaluate((options) => window.akeTest.openStore(options), {
+    directory,
+    rowGroupTargetBytes: 64 * 1024,
+  });
+  const rowCount = 2048;
+  const payloadSize = 2048;
+  await page.evaluate(
+    ([table, count, size]) => {
+      window.akeTest.appendLargePayloadRows(table, count, size);
+    },
+    ["large_payload", rowCount, payloadSize] as const,
+  );
+  await page.evaluate(() => window.akeTest.commit());
+  assert.equal(await page.evaluate(() => window.akeTest.droppedRows()), 0);
+
+  // commit 後に全行が読み戻せて、payload の長さの合計も一致する
+  const [summary] = await page.evaluate(
+    (table) =>
+      window.akeTest.query(
+        table,
+        `SELECT count(*) AS rows,
+                min(sequence) AS min_sequence,
+                max(sequence) AS max_sequence,
+                CAST(sum(octet_length(payload)) AS BIGINT) AS payload_bytes
+         FROM t`,
+      ),
+    "large_payload",
+  );
+  assert.deepEqual(summary, {
+    rows: String(rowCount),
+    min_sequence: "0",
+    max_sequence: String(rowCount - 1),
+    payload_bytes: String(rowCount * payloadSize),
+  });
+
+  await page.evaluate(() => window.akeTest.closeStore());
+});
+
 test("再読み込みしてもデータが残り、新しいセッションの追加と合わせて読める", async ({ page }) => {
   const directory = storeDirectory("observations");
   await openPage(page);

@@ -80,6 +80,13 @@ export interface AkeTestApi {
     useBatch: boolean,
   ) => void;
   /**
+   * 1 MiB を超える書き込みを作るため、大きなバイナリの値を持つ行を追加する
+   *
+   * 行番号から決まる疑似乱数のバイト列を payload に入れる。行数と 1 行あたりの
+   * バイト数は引数で指定する。
+   */
+  readonly appendLargePayloadRows: (table: string, count: number, payloadSize: number) => void;
+  /**
    * JSON のテキストを行として取り込むテーブルに、テキストを 1 件ずつ追加する
    *
    * テーブルは、キー `time` (RFC 3339 の文字列) を `event_time` に、キー `ts` (ミリ秒の数値) を
