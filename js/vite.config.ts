@@ -235,6 +235,7 @@ export default defineConfig({
         files: [
           "tests/**/*.ts",
           "e2e-tests/**/*.ts",
+          "examples-tests/**/*.ts",
           "benchmarks/**/*.ts",
           "examples/vite.config.ts",
           "scripts/**/*.mjs",
@@ -254,7 +255,11 @@ export default defineConfig({
       {
         // e2e-tests/*.spec.ts と benchmarks/*.bench.ts は Playwright で実行するものであり、
         // Vitest のテストではない
-        files: ["e2e-tests/**/*.spec.ts", "benchmarks/**/*.bench.ts"],
+        files: [
+          "e2e-tests/**/*.spec.ts",
+          "examples-tests/**/*.spec.ts",
+          "benchmarks/**/*.bench.ts",
+        ],
         rules: {
           "vitest/consistent-test-filename": "off",
         },

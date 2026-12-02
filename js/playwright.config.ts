@@ -9,6 +9,13 @@ const DEFAULT_PORT = 5179;
 const port = Number(process.env["AKE_E2E_PORT"] ?? DEFAULT_PORT);
 const baseURL = `http://localhost:${port}`;
 
+/** サンプルのテストページを配信する開発サーバーのポートの既定値 */
+const EXAMPLES_PORT = 5190;
+
+// サンプルのテストでも、既定のポートが使われている環境では別のポートを指定できる
+const examplesPort = Number(process.env["AKE_EXAMPLES_E2E_PORT"] ?? EXAMPLES_PORT);
+const examplesBaseURL = `http://localhost:${examplesPort}`;
+
 // 配布用のビルド (dist) を使ってビルドしたテストページは、次のポートで配信する
 const productionPort = port + 1;
 const productionBaseURL = `http://localhost:${productionPort}`;
@@ -71,6 +78,35 @@ export default defineConfig({
         },
       },
     },
+    {
+      // サンプルを 2 つのタブで操作する。ほかのプロジェクトとはテストのディレクトリが違う
+      name: "examples-chromium",
+      testDir: "examples-tests",
+      use: {
+        ...devices["Desktop Chrome"],
+        baseURL: examplesBaseURL,
+      },
+    },
+    {
+      // サンプルを Firefox で操作する
+      name: "examples-firefox",
+      testDir: "examples-tests",
+      use: {
+        ...devices["Desktop Firefox"],
+        baseURL: examplesBaseURL,
+      },
+    },
+    {
+      // サンプルを WebKit (Safari のエンジン) で操作する。
+      // WebKit の既定のコンテキストは OPFS を使えないため、fixtures.ts が
+      // テストごとに永続コンテキストを起動する
+      name: "examples-webkit",
+      testDir: "examples-tests",
+      use: {
+        ...devices["Desktop Safari"],
+        baseURL: examplesBaseURL,
+      },
+    },
   ],
   webServer: [
     {
@@ -88,6 +124,13 @@ export default defineConfig({
       url: `${productionBaseURL}/index.html`,
       reuseExistingServer: false,
       timeout: 120_000,
+    },
+    {
+      // サンプルのテストページを配信する。サンプルはソースと src/wasm を直接参照する
+      command: `vp dev examples --port ${examplesPort} --strictPort`,
+      url: `${examplesBaseURL}/index.html`,
+      reuseExistingServer: false,
+      timeout: 60_000,
     },
   ],
 });
