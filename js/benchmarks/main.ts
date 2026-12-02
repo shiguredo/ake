@@ -401,14 +401,19 @@ const api: AkeBenchApi = {
         table.flush();
       }
       longTable.flush();
+      const flushedAt = performance.now();
+      const snapshotStartedAt = performance.now();
       const snapshot = await store.snapshot();
       await snapshot.close();
+      const snapshotEndedAt = performance.now();
       const ingestedAt = performance.now();
 
       totalRows += rows;
       ticks.push({
         rows,
         appendMs: appendedAt - tickStartedAt,
+        flushMs: flushedAt - appendedAt,
+        snapshotMs: snapshotEndedAt - snapshotStartedAt,
         ingestMs: ingestedAt - tickStartedAt,
         lateMs: tickStartedAt - scheduledAt,
       });
