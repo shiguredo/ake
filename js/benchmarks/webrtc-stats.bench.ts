@@ -53,6 +53,8 @@ function fixed(value: number, digits: number): string {
 /** 計測結果を、表の 1 行にする */
 function row(result: RunResult): string {
   const append = result.ticks.map((tick) => tick.appendMs);
+  const flush = result.ticks.map((tick) => tick.flushMs);
+  const snapshot = result.ticks.map((tick) => tick.snapshotMs);
   const ingest = result.ticks.map((tick) => tick.ingestMs);
   const late = result.ticks.map((tick) => tick.lateMs);
   const rowsPerTick = result.rows / result.ticks.length;
@@ -64,6 +66,10 @@ function row(result: RunResult): string {
     Math.round(rowsPerTick),
     fixed(percentile(append, 0.5), 1),
     fixed(Math.max(...append), 1),
+    fixed(percentile(flush, 0.5), 1),
+    fixed(Math.max(...flush), 1),
+    fixed(percentile(snapshot, 0.5), 1),
+    fixed(Math.max(...snapshot), 1),
     fixed(percentile(ingest, 0.5), 1),
     fixed(Math.max(...ingest), 1),
     fixed(Math.max(...late), 1),
@@ -114,6 +120,10 @@ test("WebRTC の統計情報を 1 秒に 1 回投入したときの速度と容�
       "rows/tick",
       "append_p50_ms",
       "append_max_ms",
+      "flush_p50_ms",
+      "flush_max_ms",
+      "snapshot_p50_ms",
+      "snapshot_max_ms",
       "ingest_p50_ms",
       "ingest_max_ms",
       "late_max_ms",

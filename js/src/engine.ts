@@ -3,7 +3,7 @@
 // エンジン (Wasm) 自身は I/O を行わない。このファイルがエンジンとストレージをつなぐ。
 
 import type { JsonColumnDefinition } from "./json.ts";
-import type { ColumnData, FieldDefinition } from "./schema.ts";
+import type { FieldDefinition } from "./schema.ts";
 import type { StorageBackend } from "./storage/backend.ts";
 import { AkeEngine } from "./wasm.ts";
 import type {
@@ -13,6 +13,7 @@ import type {
   CompactionResult,
   EngineOptions,
   SegmentInfo,
+  WireColumnData,
 } from "./wasm.ts";
 
 /** コミットの完了を待っている Promise を解決するための関数の組 */
@@ -111,7 +112,7 @@ export class EngineRunner {
    *
    * 追加によって依頼された I/O は、この関数が戻った後に非同期で実行される。
    */
-  append(table: string, columns: readonly ColumnData[]): AppendStatus {
+  append(table: string, columns: readonly WireColumnData[]): AppendStatus {
     this.#ensureUsable();
     const tableId = this.#tables.get(table);
     if (tableId === undefined) {
@@ -141,6 +142,22 @@ export class EngineRunner {
       throw new RangeError(`unknown table: name=${table}`);
     }
     const result = this.#engine.appendJson(tableId, texts);
+    this.#schedule();
+    return result;
+  }
+
+  /**
+   * UTF-8 にした JSON のテキストを、テーブルに追加する
+   *
+   * 呼び出し側で UTF-8 にしておくことで、文字列の複写と変換を省く。
+   */
+  appendJsonEncoded(table: string, data: Uint8Array, lengths: Uint32Array): AppendJsonResult {
+    this.#ensureUsable();
+    const tableId = this.#tables.get(table);
+    if (tableId === undefined) {
+      throw new RangeError(`unknown table: name=${table}`);
+    }
+    const result = this.#engine.appendJsonEncoded(tableId, data, lengths);
     this.#schedule();
     return result;
   }

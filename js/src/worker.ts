@@ -296,11 +296,15 @@ function append(port: MessagePort, request: AppendRequest): void {
  */
 function appendJson(port: MessagePort, request: AppendJsonRequest): void {
   try {
-    const result = openStore(port).runner.appendJson(request.table, request.texts);
+    const result = openStore(port).runner.appendJsonEncoded(
+      request.table,
+      request.data,
+      request.lengths,
+    );
     for (const rejected of result.rejected) {
       respond(port, { type: "dropped", table: request.table, rows: 1, reason: rejected.reason });
     }
-    const accepted = request.texts.length - result.rejected.length;
+    const accepted = request.lengths.length - result.rejected.length;
     if (result.status === "backpressure" && accepted > 0) {
       respond(port, {
         type: "dropped",
@@ -313,7 +317,7 @@ function appendJson(port: MessagePort, request: AppendJsonRequest): void {
     respond(port, {
       type: "dropped",
       table: request.table,
-      rows: request.texts.length,
+      rows: request.lengths.length,
       reason: messageOf(error),
     });
   }

@@ -13,7 +13,7 @@ use wasm_bindgen::prelude::wasm_bindgen;
 
 use crate::engine::{Engine, js_error};
 use crate::kind::{AppendOutcome, JsonColumnType};
-use crate::table::split_values;
+use crate::table::for_each_value;
 
 #[wasm_bindgen]
 impl Engine {
@@ -101,10 +101,9 @@ impl Engine {
                 "table does not take json: id={table}"
             )));
         };
-        let texts = split_values(data, lengths)?;
-
         let mut batch = mapping.batch();
-        for (index, text) in texts.into_iter().enumerate() {
+        let mut index = 0;
+        for_each_value(data, lengths, |text| {
             let pushed = match core::str::from_utf8(text) {
                 Ok(text) => batch.push(text).map_err(|error| error.to_string()),
                 Err(error) => Err(format!("text is not valid utf-8: {error}")),
@@ -112,7 +111,9 @@ impl Engine {
             if let Err(message) = pushed {
                 self.json_rejected.push((index, message));
             }
-        }
+            index += 1;
+            Ok(())
+        })?;
         // 行にできたテキストがなければ、追加するものがない
         if batch.num_rows() == 0 {
             return Ok(AppendOutcome::Appended);

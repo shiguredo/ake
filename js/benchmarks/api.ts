@@ -48,6 +48,10 @@ export interface TickResult {
   readonly rows: number;
   /** メインスレッドで行を追加し終えるまでの時間 (ミリ秒) */
   readonly appendMs: number;
+  /** 行からカラムを作り、ワーカーへ送り終えるまでの時間 (ミリ秒) */
+  readonly flushMs: number;
+  /** 送信済みの行をワーカーが取り込み、スナップショットを返すまでの時間 (ミリ秒) */
+  readonly snapshotMs: number;
   /** 追加した行をワーカーが取り込み終えるまでの、投入の開始からの時間 (ミリ秒) */
   readonly ingestMs: number;
   /** 予定の時刻から、実際に投入を始めた時刻までの遅れ (ミリ秒) */

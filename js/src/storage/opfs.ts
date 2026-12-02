@@ -46,7 +46,26 @@ interface OpenFile {
    * 同期を終えると閉じられ、undefined になる。それ以降は書き込めない。
    */
   stream: FileSystemWritableFileStream | undefined;
+  /** まだストリームへ書き込んでいない write の並び */
+  pending: PendingWrite[];
+  /** `pending` のバイト数の合計 */
+  pendingBytes: number;
 }
+
+/** ストリームへ書き込む前の write */
+interface PendingWrite {
+  readonly offset: number;
+  readonly bytes: Uint8Array<ArrayBuffer>;
+}
+
+/**
+ * メモリに保持する write の上限 (バイト)
+ *
+ * commit までは write をまとめるが、大きな Row Group を書くときにメモリを保持し続けない
+ * よう、この量を超えたらストリームへ書き出す。ストリームを閉じるまでファイルには
+ * 反映されないため、耐久性の境界は変わらない。
+ */
+const MAX_PENDING_WRITE_BYTES = 1024 * 1024;
 
 /** パスを、親ディレクトリの名前の並びとファイル名に分ける */
 function splitPath(path: string): { directories: string[]; name: string } {
@@ -87,7 +106,13 @@ export class OpfsStorage implements StorageBackend {
     const handle = await directory.getFileHandle(name, { create: true });
     // 同じパスのファイルが残っていた場合に備えて、既存の中身は引き継がない
     const stream = await handle.createWritable({ keepExistingData: false });
-    this.#openFiles.set(path, { directory, handle, stream });
+    this.#openFiles.set(path, {
+      directory,
+      handle,
+      stream,
+      pending: [],
+      pendingBytes: 0,
+    });
   }
 
   async write(path: string, offset: number, bytes: Uint8Array): Promise<void> {
@@ -100,9 +125,18 @@ export class OpfsStorage implements StorageBackend {
     if (!(buffer instanceof ArrayBuffer)) {
       throw new TypeError(`bytes must not be backed by a shared buffer: path=${path}`);
     }
-    const data = new Uint8Array(buffer, bytes.byteOffset, bytes.byteLength);
-    // 書き込めなかった場合は reject される。一部だけを書き込んで成功することはない
-    await stream.write({ type: "write", position: offset, data });
+    const file = this.#openFiles.get(path);
+    if (file?.stream !== stream) {
+      throw new Error(`file is not open for writing: path=${path}`);
+    }
+    file.pending.push({
+      offset,
+      bytes: new Uint8Array(buffer, bytes.byteOffset, bytes.byteLength),
+    });
+    file.pendingBytes += bytes.byteLength;
+    if (file.pendingBytes >= MAX_PENDING_WRITE_BYTES) {
+      await this.#flush(file);
+    }
   }
 
   async sync(path: string): Promise<void> {
@@ -110,11 +144,66 @@ export class OpfsStorage implements StorageBackend {
     if (file?.stream === undefined) {
       throw new Error(`file is not open for writing: path=${path}`);
     }
+    await this.#flush(file);
     // 書き込んだ内容は、ストリームを閉じたときにファイルへ反映される。
     // エンジンは、同期を依頼した後のファイルには書き込まない
     const { stream } = file;
     file.stream = undefined;
     await stream.close();
+  }
+
+  /**
+   * バッファしている write をストリームへ書き出す
+   *
+   * 連続した位置の write は 1 つのバイト列にまとめ、`FileSystemWritableFileStream.write`
+   * の呼び出し回数を減らす。書き込みに失敗した場合は reject し、commit は完了しない。
+   */
+  async #flush(file: OpenFile): Promise<void> {
+    const { stream } = file;
+    if (stream === undefined) {
+      throw new Error("file is not open for writing");
+    }
+    if (file.pending.length === 0) {
+      return;
+    }
+    const { pending } = file;
+    file.pending = [];
+    file.pendingBytes = 0;
+    let index = 0;
+    while (index < pending.length) {
+      const first = pending[index];
+      if (first === undefined) {
+        break;
+      }
+      const start = first.offset;
+      const chunks: Uint8Array<ArrayBuffer>[] = [first.bytes];
+      let end = start + first.bytes.length;
+      index += 1;
+      while (index < pending.length) {
+        const next = pending[index];
+        if (next === undefined || next.offset !== end) {
+          break;
+        }
+        chunks.push(next.bytes);
+        end += next.bytes.length;
+        index += 1;
+      }
+      let data: Uint8Array<ArrayBuffer> | undefined = chunks[0];
+      if (data === undefined) {
+        throw new Error("write chunk is empty");
+      }
+      if (chunks.length > 1) {
+        const combined = new Uint8Array(end - start);
+        let offset = 0;
+        for (const chunk of chunks) {
+          combined.set(chunk, offset);
+          offset += chunk.length;
+        }
+        data = combined;
+      }
+      // 書き込めなかった場合は reject される。一部だけを書き込んで成功することはない
+      await stream.write({ type: "write", position: start, data });
+    }
   }
 
   async rename(from: string, to: string): Promise<void> {
@@ -139,6 +228,11 @@ export class OpfsStorage implements StorageBackend {
   }
 
   async read(path: string): Promise<Uint8Array> {
+    // 書き込み途中のファイルを読む場合は、バッファしている write を先に反映する
+    const open = this.#openFiles.get(path);
+    if (open?.stream !== undefined) {
+      await this.#flush(open);
+    }
     // 確定済みのセグメントは書き込み用に開かれていないため、File として読める
     const { directories, name } = splitPath(path);
     const directory = await this.#directory(directories, false);

@@ -55,6 +55,30 @@ const WEBRTC_STATS_SCHEMA = {
   text: "string",
 } as const;
 
+/** 大きなバイナリを書き込むテーブルのスキーマ */
+const LARGE_PAYLOAD_SCHEMA = {
+  sequence: "int64",
+  payload: "binary",
+} as const;
+
+/**
+ * 行番号から決まる、圧縮されにくいバイト列を作る
+ *
+ * OPFS への中間フラッシュが起こる大きさの書き込みを作るため、同じ並びが繰り返されない
+ * 疑似乱数にする。値そのものはテストの期待値に使わず、長さだけを確かめる。
+ */
+function largePayload(index: number, size: number): Uint8Array {
+  const bytes = new Uint8Array(size);
+  let state = (index + 1) * 2_654_435_769;
+  for (let offset = 0; offset < size; offset += 1) {
+    state ^= state << 13;
+    state ^= state >>> 17;
+    state ^= state << 5;
+    bytes[offset] = state & 255;
+  }
+  return bytes;
+}
+
 /** RTCStats のうち、行の列として別に持つため項目としては保存しないもの */
 const STATS_KEY_NAMES: ReadonlySet<string> = new Set(["id", "type", "timestamp"]);
 
@@ -399,6 +423,18 @@ const api: AkeTestApi = {
       count: rows.map((row) => row.count),
       total: rows.map((row) => row.total),
       ratio: rows.map((row) => row.ratio),
+      payload: rows.map((row) => row.payload),
+    });
+  },
+
+  appendLargePayloadRows(tableName: string, count: number, payloadSize: number): void {
+    const table = requireStore().table(tableName, LARGE_PAYLOAD_SCHEMA);
+    const rows = Array.from({ length: count }, (_, index) => ({
+      sequence: BigInt(index),
+      payload: largePayload(index, payloadSize),
+    }));
+    table.appendBatch({
+      sequence: BigInt64Array.from(rows, (row) => row.sequence),
       payload: rows.map((row) => row.payload),
     });
   },

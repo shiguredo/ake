@@ -1,8 +1,8 @@
 // ストアを開いたタブと、SharedWorker の間でやり取りするメッセージを定義する。
 
 import type { JsonColumnDefinition } from "./json.ts";
-import type { ColumnData, FieldDefinition } from "./schema.ts";
-import type { CompactionResult, EngineOptions, SegmentInfo } from "./wasm.ts";
+import type { FieldDefinition } from "./schema.ts";
+import type { CompactionResult, EngineOptions, SegmentInfo, WireColumnData } from "./wasm.ts";
 
 /** ストアを開く依頼 */
 export interface OpenRequest {
@@ -44,7 +44,7 @@ export interface AppendRequest {
   readonly type: "append";
   readonly table: string;
   readonly rowCount: number;
-  readonly columns: readonly ColumnData[];
+  readonly columns: readonly WireColumnData[];
 }
 
 /** JSON のテキストを行として取り込むテーブルを作る依頼 */
@@ -67,8 +67,10 @@ export interface CreateJsonTableRequest {
 export interface AppendJsonRequest {
   readonly type: "appendJson";
   readonly table: string;
-  /** 1 件が 1 行になる、JSON のテキストの並び */
-  readonly texts: readonly string[];
+  /** 1 件が 1 行になる、JSON のテキストを連結した UTF-8 のバイト列 */
+  readonly data: Uint8Array;
+  /** `data` をテキストごとに区切る長さの並び */
+  readonly lengths: Uint32Array;
 }
 
 /** コミットの依頼 */
