@@ -268,66 +268,161 @@ function validate(field: FieldDefinition, value: unknown): Validated {
 }
 
 /**
+ * 値の並びと有効フラグを、ワーカーへ送るカラム 1 つ分のデータにまとめる
+ *
+ * 有効フラグが不要な場合は省略する。エンジンは省略を全行有効として扱う。
+ */
+function withValidity(column: ColumnValues, validity: Uint8Array | undefined): ColumnData {
+  if (validity === undefined) {
+    return column;
+  }
+  return { ...column, validity };
+}
+
+/**
  * 検証済みの値の並びを、ワーカーへ送るカラム 1 つ分のデータにする
  *
  * NULL の行には、内容が保存されない仮の値 (0 や空文字列) を入れる。
- * NULL を許容するカラムには、NULL の行がなくても有効フラグを付ける。
+ * NULL を許容するカラムでは、値と同じ添字ループで有効フラグを書く。NULL の行が
+ * 1 つもない場合は有効フラグを省略する (エンジンは省略を全行有効として扱う)。
+ * `Array.from` のコールバック呼び出しとイテレータの生成を避けるため、データ型ごとに
+ * 添字ループ 1 回で、値と有効フラグを作る。
  */
 function columnOf(field: FieldDefinition, values: readonly Validated[]): ColumnData {
-  const validity = field.nullable
-    ? { validity: Uint8Array.from(values, (value) => Number(value !== undefined)) }
-    : {};
+  const { length } = values;
+  // NULL を許容するカラムだけ、行数分の有効フラグを用意する。NULL の行は 0 のままにする
+  const validity = field.nullable ? new Uint8Array(length) : undefined;
+  // NULL の行があったかどうか。1 つもなければ有効フラグを省略する
+  let hasNull = false;
   switch (field.type) {
     case "boolean": {
-      return {
-        type: "boolean",
-        values: Uint8Array.from(values, (value) => Number(value === true)),
-        ...validity,
-      };
+      const packed = new Uint8Array(length);
+      for (let index = 0; index < length; index += 1) {
+        const value = values[index];
+        if (value === true) {
+          packed[index] = 1;
+        }
+        if (validity !== undefined) {
+          if (value === undefined) {
+            hasNull = true;
+          } else {
+            validity[index] = 1;
+          }
+        }
+      }
+      return withValidity({ type: "boolean", values: packed }, hasNull ? validity : undefined);
     }
     case "int32": {
-      return {
-        type: "int32",
-        values: Int32Array.from(values, (value) => (typeof value === "number" ? value : 0)),
-        ...validity,
-      };
+      const packed = new Int32Array(length);
+      for (let index = 0; index < length; index += 1) {
+        const value = values[index];
+        if (typeof value === "number") {
+          packed[index] = value;
+        }
+        if (validity !== undefined) {
+          if (value === undefined) {
+            hasNull = true;
+          } else {
+            validity[index] = 1;
+          }
+        }
+      }
+      return withValidity({ type: "int32", values: packed }, hasNull ? validity : undefined);
     }
     case "int64": {
-      return {
-        type: "int64",
-        values: BigInt64Array.from(values, (value) => (typeof value === "bigint" ? value : 0n)),
-        ...validity,
-      };
+      const packed = new BigInt64Array(length);
+      for (let index = 0; index < length; index += 1) {
+        const value = values[index];
+        if (typeof value === "bigint") {
+          packed[index] = value;
+        }
+        if (validity !== undefined) {
+          if (value === undefined) {
+            hasNull = true;
+          } else {
+            validity[index] = 1;
+          }
+        }
+      }
+      return withValidity({ type: "int64", values: packed }, hasNull ? validity : undefined);
     }
     case "float32": {
-      return {
-        type: "float32",
-        values: Float32Array.from(values, (value) => (typeof value === "number" ? value : 0)),
-        ...validity,
-      };
+      const packed = new Float32Array(length);
+      for (let index = 0; index < length; index += 1) {
+        const value = values[index];
+        if (typeof value === "number") {
+          // Float32Array への代入では、値が 32 bit に丸められる
+          packed[index] = value;
+        }
+        if (validity !== undefined) {
+          if (value === undefined) {
+            hasNull = true;
+          } else {
+            validity[index] = 1;
+          }
+        }
+      }
+      return withValidity({ type: "float32", values: packed }, hasNull ? validity : undefined);
     }
     case "float64": {
-      return {
-        type: "float64",
-        values: Float64Array.from(values, (value) => (typeof value === "number" ? value : 0)),
-        ...validity,
-      };
+      const packed = new Float64Array(length);
+      for (let index = 0; index < length; index += 1) {
+        const value = values[index];
+        if (typeof value === "number") {
+          packed[index] = value;
+        }
+        if (validity !== undefined) {
+          if (value === undefined) {
+            hasNull = true;
+          } else {
+            validity[index] = 1;
+          }
+        }
+      }
+      return withValidity({ type: "float64", values: packed }, hasNull ? validity : undefined);
     }
     case "binary": {
-      return {
-        type: "binary",
-        values: values.map((value) => (value instanceof Uint8Array ? value : new Uint8Array())),
-        ...validity,
-      };
+      const packed: Uint8Array[] = [];
+      for (let index = 0; index < length; index += 1) {
+        const value = values[index];
+        // 非 NULL のバイト列は、validate がコピーしたものをそのまま渡す
+        if (value instanceof Uint8Array) {
+          packed.push(value);
+        } else {
+          packed.push(new Uint8Array());
+        }
+        if (validity !== undefined) {
+          if (value === undefined) {
+            hasNull = true;
+          } else {
+            validity[index] = 1;
+          }
+        }
+      }
+      return withValidity({ type: "binary", values: packed }, hasNull ? validity : undefined);
     }
     case "string": {
-      return {
-        type: "string",
-        values: values.map((value) => (typeof value === "string" ? value : "")),
-        ...validity,
-      };
+      const packed: string[] = [];
+      for (let index = 0; index < length; index += 1) {
+        const value = values[index];
+        packed.push(typeof value === "string" ? value : "");
+        if (validity !== undefined) {
+          if (value === undefined) {
+            hasNull = true;
+          } else {
+            validity[index] = 1;
+          }
+        }
+      }
+      return withValidity({ type: "string", values: packed }, hasNull ? validity : undefined);
     }
   }
+}
+
+/** NULL を許容しないカラムの、カラムの並びの中での添字と定義 */
+interface RequiredColumn {
+  readonly index: number;
+  readonly field: FieldDefinition;
 }
 
 /**
@@ -338,13 +433,34 @@ function columnOf(field: FieldDefinition, values: readonly Validated[]): ColumnD
  */
 export class RowBuffer {
   readonly #fields: readonly FieldDefinition[];
+  /** カラム名から、カラムの並びの中での添字への対応 */
+  readonly #indices: ReadonlyMap<string, number>;
+  /** NULL を許容しないカラム */
+  readonly #required: readonly RequiredColumn[];
+  /** 1 行分の検証済みの値を書き込む作業領域。行ごとに配列を作らずに使い回す */
+  readonly #scratch: Validated[];
   /** カラムごとの、検証済みの値の並び */
   #columns: Validated[][];
   #rowCount = 0;
 
   constructor(fields: readonly FieldDefinition[]) {
     this.#fields = fields;
-    this.#columns = fields.map(() => []);
+    const indices = new Map<string, number>();
+    const required: RequiredColumn[] = [];
+    const columns: Validated[][] = [];
+    const scratch: Validated[] = [];
+    for (const [index, field] of fields.entries()) {
+      indices.set(field.name, index);
+      if (!field.nullable) {
+        required.push({ index, field });
+      }
+      columns.push([]);
+      scratch.push(undefined);
+    }
+    this.#indices = indices;
+    this.#required = required;
+    this.#columns = columns;
+    this.#scratch = scratch;
   }
 
   /** 溜まっている行数 */
@@ -356,14 +472,61 @@ export class RowBuffer {
    * 行を 1 つ追加する
    *
    * 値がスキーマに合わない場合は例外を投げ、その行は一切追加しない。
+   * 行はプレーンオブジェクトとし、自身の列挙可能なプロパティだけを読む。プロトタイプ上の
+   * プロパティと、列挙できないプロパティは読まない。スキーマにないプロパティは無視する。
+   * 値の検証はカラムの並び順ではなく、プロパティのキーの順に行う。その後に、スキーマの
+   * 並び順で、足りない NULL を許容しないカラムを検証する。
+   *
    * NULL を許容するカラムは、null または undefined を渡すか、プロパティごと省略すると
-   * NULL になる。
+   * NULL になる。NULL を許容しないカラムを省略した場合は例外を投げる。
    */
   append(row: Readonly<Record<string, unknown>>): void {
-    // 途中のカラムで失敗しても中途半端に追加されないよう、先にすべての値を検証する
-    const values = this.#fields.map((field) => validate(field, row[field.name]));
-    for (const [index, value] of values.entries()) {
-      this.#columns[index]?.push(value);
+    const fields = this.#fields;
+    const indices = this.#indices;
+    const required = this.#required;
+    const scratch = this.#scratch;
+    // 前の行に渡した値が残らないよう、すべて NULL として初期化する
+    // oxlint-disable-next-line unicorn/no-useless-undefined -- undefined で全カラムを NULL に戻す
+    scratch.fill(undefined);
+    // 自身の列挙可能なプロパティだけを読み、スキーマにあるカラムだけを検証する
+    const names = Object.keys(row);
+    // oxlint-disable-next-line typescript/prefer-for-of -- 行ごとのイテレータ生成を避ける
+    for (let position = 0; position < names.length; position += 1) {
+      const name = names[position];
+      if (name === undefined) {
+        // Object.keys の結果は詰まっているため通常は到達しない。念のため打ち切る
+        break;
+      }
+      const index = indices.get(name);
+      // スキーマにないプロパティは無視する
+      if (index !== undefined) {
+        const field = fields[index];
+        if (field !== undefined) {
+          const value = row[name];
+          // NULL を許容するカラムの NULL は、型の判定をせずに NULL のままにする
+          if (!field.nullable || (value !== null && value !== undefined)) {
+            scratch[index] = validate(field, value);
+          }
+        }
+      }
+    }
+    // 足りない NULL を許容しないカラムは、undefined を渡した場合と同じ例外にする。
+    // 途中で例外を投げても、カラムへは 1 つも追加していないため行は追加されない
+    // oxlint-disable-next-line typescript/prefer-for-of -- 行ごとのイテレータ生成を避ける
+    for (let position = 0; position < required.length; position += 1) {
+      const entry = required[position];
+      if (entry !== undefined && scratch[entry.index] === undefined) {
+        // oxlint-disable-next-line unicorn/no-useless-undefined -- undefined を渡した場合と同じエラーにする
+        validate(entry.field, undefined);
+      }
+    }
+    // すべての値を検証できたため、カラムの末尾へ追加する
+    const columns = this.#columns;
+    for (let index = 0; index < columns.length; index += 1) {
+      const column = columns[index];
+      if (column !== undefined) {
+        column.push(scratch[index]);
+      }
     }
     this.#rowCount += 1;
   }
@@ -373,6 +536,9 @@ export class RowBuffer {
     const columns = this.#fields.map((field, index) => columnOf(field, this.#columns[index] ?? []));
     this.#columns = this.#fields.map(() => []);
     this.#rowCount = 0;
+    // 取り出した後に、直前の行の値への参照を作業領域に残さない
+    // oxlint-disable-next-line unicorn/no-useless-undefined -- undefined で全カラムを NULL に戻す
+    this.#scratch.fill(undefined);
     return columns;
   }
 }
