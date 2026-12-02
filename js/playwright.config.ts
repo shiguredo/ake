@@ -79,21 +79,17 @@ export default defineConfig({
       },
     },
     {
-      // サンプルを 2 つのタブで操作する。ほかのプロジェクトとはテストのディレクトリが違う
+      // サンプルを 2 つのタブで操作する。ほかのプロジェクトとはテストのディレクトリが違う。
+      // Firefox は、サンプルの行の追加に使うループバックの WebRTC 接続を確立できない環境が
+      // ある (e2e-tests/webrtc-stats.spec.ts と同じ) ため、サンプルのプロジェクトを持たない
       name: "examples-chromium",
       testDir: "examples-tests",
       use: {
         ...devices["Desktop Chrome"],
         baseURL: examplesBaseURL,
-      },
-    },
-    {
-      // サンプルを Firefox で操作する
-      name: "examples-firefox",
-      testDir: "examples-tests",
-      use: {
-        ...devices["Desktop Firefox"],
-        baseURL: examplesBaseURL,
+        launchOptions: {
+          args: ["--disable-features=WebRtcHideLocalIpsWithMdns"],
+        },
       },
     },
     {

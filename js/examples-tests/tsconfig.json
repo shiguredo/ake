@@ -4,7 +4,7 @@
     // スペックは Node.js 上の Playwright で動く
     "types": ["node"]
   },
-  // WebKit の永続コンテキストを起動するフィクスチャを、E2E テストと共有する
-  "include": ["./**/*.ts", "../e2e-tests/fixtures.ts", "../playwright.config.ts"],
+  // import している e2e-tests のフィクスチャは、import をたどって検査される
+  "include": ["./**/*.ts"],
   "exclude": ["../node_modules"]
 }

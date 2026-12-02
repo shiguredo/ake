@@ -16,8 +16,9 @@
 #   - webkit-macos: webkit と同じテストを macOS のランナーで実行する。macOS の WebKit は
 #     Safari と同じエンジンであり、SharedWorker の既知の不具合が macOS でだけ再現する。
 #     その不具合を、再現する環境で確かめる
-#   - examples-*: サンプル (js/examples) を 2 つのタブで操作するテストを、各ブラウザで
-#     実行する。サンプルはソースを直接参照するため、配布用のビルドは使わない
+#   - examples-*: サンプル (js/examples) を 2 つのタブで操作するテストを、Chromium と
+#     WebKit で実行する。Firefox はループバックの WebRTC 接続を確立できない環境があるため
+#     実行しない
 # - runner:
 #   - Rust のビルドとブラウザを動かすジョブは ubuntu-26.04 を使う (ubuntu-slim には Rust がなく、
 #     1 vCPU ではビルドとブラウザのテストに足りない)
@@ -138,16 +139,11 @@ jobs:
             os: xcode-27
             install: webkit
             projects: --project=webkit
-          # サンプル (js/examples) を 2 つのタブで操作するテストを実行する。
-          # サンプルはソースと src/wasm を直接参照するため、配布用のビルドは使わない
+          # サンプル (js/examples) を 2 つのタブで操作するテストを実行する
           - browser: examples-chromium
             os: ubuntu-26.04
             install: chromium
             projects: --project=examples-chromium
-          - browser: examples-firefox
-            os: ubuntu-26.04
-            install: firefox
-            projects: --project=examples-firefox
           - browser: examples-webkit
             os: ubuntu-26.04
             install: webkit
@@ -173,8 +169,9 @@ jobs:
       - name: Playwright のブラウザを用意する (macOS)
         if: runner.os == 'macOS'
         run: vp exec playwright install ${{ matrix.install }}
-      # e2e-tests のプロジェクトは配布用のビルド (dist) を必要とする。
-      # examples のプロジェクトはソースを直接参照する
+      # Playwright は、選んだプロジェクトに関係なく、playwright.config.ts のサーバーを
+      # すべて起動する。本番用のテストページは配布用のビルド (dist) を必要とするため、
+      # examples のジョブでもビルドする
       - run: vp run build
       - run: vp exec playwright test ${{ matrix.projects }}
       # 失敗したときだけ、Playwright が残した診断情報を保存する。調査に必要なのは直近の
