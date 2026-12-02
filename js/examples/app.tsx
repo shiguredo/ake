@@ -177,7 +177,11 @@ function SegmentRow(props: { readonly segment: SegmentInfo }): JSX.Element {
 /** 確かめてから、保存したファイルをすべて削除する */
 function confirmAndClear(): void {
   // 取り消せない操作のため、実行する前に確かめる
-  if (globalThis.confirm("保存したファイルをすべて削除します。よろしいですか？")) {
+  if (
+    globalThis.confirm(
+      "保存したファイルをすべて削除します。このサンプルを開いているほかのタブも、収集を止めて開き直します。よろしいですか？",
+    )
+  ) {
     void clearStorage();
   }
 }
@@ -225,7 +229,8 @@ function Segments(): JSX.Element {
         />
         <Button label="すべて削除する" variant="danger" onClick={confirmAndClear} />
         <span class="text-xs text-slate-500">
-          OPFS のストアのディレクトリを削除し、空の状態から始め直します。
+          OPFS
+          のストアのディレクトリを削除し、空の状態から始め直します。ほかのタブも収集を止めて開き直します。
         </span>
       </div>
     </Section>
@@ -319,6 +324,7 @@ function Status(): JSX.Element {
   const labels = {
     opening: "ストアを開いています",
     ready: "ストアを開きました",
+    clearing: "保存したファイルを削除しています",
     failed: "ストアを開けませんでした",
   } as const;
   return (

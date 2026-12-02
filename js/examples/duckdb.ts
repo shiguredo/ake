@@ -73,10 +73,12 @@ function columnOf(row: unknown, columnName: string): unknown {
 /**
  * 登録済みのセグメントをすべて取り消す
  *
- * 保存したファイルを削除したときに呼び出す。
+ * 保存したファイルを削除するために、ストアを閉じるときに呼び出す。
  */
 export async function forgetSegments(): Promise<void> {
-  if (duckdb === undefined) {
+  // 登録したものがなければ、DuckDB-Wasm を待たない。初期化に失敗していた場合に、
+  // その失敗を閉じるたびに繰り返さないためである
+  if (duckdb === undefined || registered.size === 0) {
     return;
   }
   const { database } = await duckdb;
