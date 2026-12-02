@@ -135,6 +135,29 @@ impl Values {
         }
     }
 
+    /// 末尾に、同じデータ型の並びの値を、所有権ごと移して追加する。
+    ///
+    /// [`Values::extend`] と意味は同じだが、要素を複写せずに移すため、可変長の値の
+    /// データ本体を複写しない。
+    ///
+    /// # Panics
+    ///
+    /// データ型が一致しない場合はパニックする。
+    fn extend_owned(&mut self, other: Values) {
+        match (self, other) {
+            (Values::Boolean(values), Values::Boolean(mut other)) => values.append(&mut other),
+            (Values::Int32(values), Values::Int32(mut other)) => values.append(&mut other),
+            (Values::Int64(values), Values::Int64(mut other)) => values.append(&mut other),
+            (Values::Float32(values), Values::Float32(mut other)) => values.append(&mut other),
+            (Values::Float64(values), Values::Float64(mut other)) => values.append(&mut other),
+            (Values::Binary(values), Values::Binary(mut other)) => values.append(&mut other),
+            (Values::String(values), Values::String(mut other)) => values.append(&mut other),
+            (Values::Variant(values), Values::Variant(mut other)) => values.append(&mut other),
+            (Values::Timestamp(values), Values::Timestamp(mut other)) => values.append(&mut other),
+            _ => unreachable!("never happens: column types are validated before appending"),
+        }
+    }
+
     /// メモリ上の概算サイズ (バイト) を返す。
     ///
     /// 可変長の値は、データ本体に加えて値ごとの管理領域 (`Vec` / `String` 自体のサイズ) も
@@ -318,6 +341,30 @@ impl Column {
         self.values.extend(&other.values);
     }
 
+    /// 末尾に、同じデータ型のカラムの行を、所有権ごと移して追加する。
+    ///
+    /// [`Column::append`] と意味は同じだが、値の並びを複写せずに移す。
+    ///
+    /// # Panics
+    ///
+    /// データ型が一致しない場合はパニックする。呼び出し前に検証済みであることを前提とする。
+    pub(crate) fn append_owned(&mut self, other: Column) {
+        let rows = self.values.len();
+        let Column { values, validity } = other;
+        match (&mut self.validity, validity) {
+            (None, None) => {}
+            (Some(validity), Some(mut other)) => validity.append(&mut other),
+            (Some(validity), None) => validity.resize(rows + values.len(), true),
+            (None, Some(mut other)) => {
+                // これまでの行はすべて値を持っていたため、有効として埋めてから続きを追加する
+                let mut validity = vec![true; rows];
+                validity.append(&mut other);
+                self.validity = Some(validity);
+            }
+        }
+        self.values.extend_owned(values);
+    }
+
     /// メモリ上の概算サイズ (バイト) を返す。
     ///
     /// 有効フラグを持つ場合は、その分 (1 行 1 バイト) も数える。
@@ -362,5 +409,12 @@ impl ColumnBatch {
     /// 行数を返す。
     pub fn num_rows(&self) -> usize {
         self.num_rows
+    }
+
+    /// カラムの並びを取り出して返す。
+    ///
+    /// 呼び出し側で値を複写せずにエンコーダーへ移すために使う。
+    pub(crate) fn into_columns(self) -> Vec<Column> {
+        self.columns
     }
 }

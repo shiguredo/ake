@@ -117,7 +117,10 @@ impl Engine {
         if batch.num_rows() == 0 {
             return Ok(AppendOutcome::Appended);
         }
-        match self.engine.append(TableId::new(table), &batch.finish()) {
+        match self
+            .engine
+            .append_owned(TableId::new(table), batch.finish())
+        {
             Ok(()) => Ok(AppendOutcome::Appended),
             Err(Error::Backpressure { .. }) => Ok(AppendOutcome::Backpressure),
             Err(error) => Err(js_error(error)),

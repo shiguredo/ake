@@ -2,7 +2,8 @@
 //!
 //! 正常系の出力内容 (読み戻した値や統計情報の一致) は PBT の役割であり、ここでは扱わない。
 
-use ake::parquet::column::{Column, ColumnBatch};
+use ake::parquet::column::{Column, ColumnBatch, VariantValue};
+use ake::parquet::compression::Compression;
 use ake::parquet::encoder::{EncoderOptions, ParquetEncoder};
 use ake::parquet::error::Error;
 use ake::parquet::schema::{DataType, Field, Schema};
@@ -171,4 +172,212 @@ fn null_in_non_nullable_column_is_rejected() {
         .append_batch(&batch)
         .expect("NULL のない有効フラグは受け付けられる");
     encoder.finish().expect("終了できる");
+}
+
+/// Variant の値を 1 つ作る。
+///
+/// キーを持たないメタデータと、短い文字列 1 つ分の Value からなる。このテストは
+/// バイト列の中身を解釈しないため、正しい Variant Binary Encoding であることだけを
+/// 意識して組み立てる。
+fn variant_value(text: &str) -> VariantValue {
+    // キーを持たないメタデータ (バージョン 1、辞書の要素数 0、先頭のオフセット 0)
+    let metadata = vec![0x01, 0x00, 0x00];
+    // 短い文字列 (基本型 1)。長さをヘッダーに持つ
+    let mut value = vec![((text.len() as u8) << 2) | 0x01];
+    value.extend_from_slice(text.as_bytes());
+    VariantValue::from_encoded(metadata, value)
+}
+
+/// 借用版と所有版で同じ内容を追加するための、3 行のバッチを作る。
+///
+/// `note_validity` と `tag_validity` が `Some` のカラムだけが有効フラグを持つ。
+/// 有効フラグを持つカラムと持たないカラムを混ぜることで、カラムを追加するときの
+/// 有効フラグの 4 通りの連結 (None/None、Some/Some、Some/None、None/Some) を通す。
+fn mixed_batch(
+    offset: i64,
+    note_validity: Option<Vec<bool>>,
+    tag_validity: Option<Vec<bool>>,
+) -> ColumnBatch {
+    let id = Column::int64((0..3).map(|index| offset + index).collect());
+    let note = Column::string(
+        (0..3)
+            .map(|index| format!("note-{offset}-{index}"))
+            .collect(),
+    );
+    let note = match note_validity {
+        None => note,
+        Some(validity) => note
+            .with_validity(validity)
+            .expect("有効フラグの個数は一致する"),
+    };
+    let tag = Column::variant(vec![
+        variant_value("a"),
+        variant_value("bb"),
+        variant_value("ccc"),
+    ]);
+    let tag = match tag_validity {
+        None => tag,
+        Some(validity) => tag
+            .with_validity(validity)
+            .expect("有効フラグの個数は一致する"),
+    };
+    ColumnBatch::new(vec![id, note, tag]).expect("バッチは正しい")
+}
+
+/// 同じ内容の別々のバッチを借用版と所有版で処理し、出力バイト列が完全に一致する。
+///
+/// 統計情報の有無と圧縮方式の 4 通りの組み合わせで、NULL を許容する文字列と Variant を
+/// 含む 2 つの Row Group を書き出す。追加のたびにエンコーダーの状態と回収したバイト列も
+/// 突き合わせ、行グループを変化させる処理が同じであることを確かめる。
+#[test]
+fn append_batch_owned_matches_borrowed_output() {
+    let schema = Schema::new(vec![
+        Field::new("id", DataType::Int64),
+        Field::nullable("note", DataType::String),
+        Field::nullable("tag", DataType::Variant),
+    ])
+    .expect("スキーマは正しい");
+    // 2 番目のバッチの後に Row Group を確定する。note は None/None、None/Some、Some/None を、
+    // tag は None/None、None/Some、Some/Some、Some/None を通る。4 通りの連結は 2 つの
+    // カラムを合わせて網羅される
+    let batches = [
+        mixed_batch(0, None, Some(vec![false, true, true])),
+        mixed_batch(
+            100,
+            Some(vec![false, true, true]),
+            Some(vec![true, true, true]),
+        ),
+        mixed_batch(200, Some(vec![true, true, true]), None),
+        mixed_batch(300, None, Some(vec![true, false, false])),
+        mixed_batch(400, Some(vec![true, false, false]), None),
+    ];
+    let options_cases = [
+        EncoderOptions {
+            statistics: true,
+            compression: Compression::Zstd,
+            ..EncoderOptions::default()
+        },
+        EncoderOptions {
+            statistics: false,
+            compression: Compression::Zstd,
+            ..EncoderOptions::default()
+        },
+        EncoderOptions {
+            statistics: true,
+            compression: Compression::Uncompressed,
+            ..EncoderOptions::default()
+        },
+        EncoderOptions {
+            statistics: false,
+            compression: Compression::Uncompressed,
+            ..EncoderOptions::default()
+        },
+    ];
+    for options in options_cases {
+        let mut borrowed = ParquetEncoder::new(schema.clone(), options);
+        let mut owned = ParquetEncoder::new(schema.clone(), options);
+        let mut borrowed_file = Vec::new();
+        let mut owned_file = Vec::new();
+        for (index, batch) in batches.iter().enumerate() {
+            borrowed
+                .append_batch(batch)
+                .expect("借用版にバッチを追加できる");
+            owned
+                .append_batch_owned(batch.clone())
+                .expect("所有版にバッチを追加できる");
+            assert_eq!(
+                owned.buffered_rows(),
+                borrowed.buffered_rows(),
+                "バッファリングしている行数が一致しない"
+            );
+            assert_eq!(
+                owned.buffered_bytes(),
+                borrowed.buffered_bytes(),
+                "バッファリングしているサイズが一致しない"
+            );
+            assert_eq!(
+                owned.bytes_written(),
+                borrowed.bytes_written(),
+                "書き出したバイト数が一致しない"
+            );
+            let borrowed_bytes = borrowed.drain();
+            let owned_bytes = owned.drain();
+            assert_eq!(owned_bytes, borrowed_bytes, "回収したバイト列が一致しない");
+            borrowed_file.extend(borrowed_bytes);
+            owned_file.extend(owned_bytes);
+            if index == 1 {
+                borrowed
+                    .flush_row_group()
+                    .expect("借用版の Row Group を確定できる");
+                owned
+                    .flush_row_group()
+                    .expect("所有版の Row Group を確定できる");
+                assert_eq!(
+                    owned.num_row_groups(),
+                    borrowed.num_row_groups(),
+                    "確定した Row Group の数が一致しない"
+                );
+            }
+        }
+        borrowed.finish().expect("借用版を終了できる");
+        owned.finish().expect("所有版を終了できる");
+        assert_eq!(
+            owned.num_row_groups(),
+            borrowed.num_row_groups(),
+            "確定した Row Group の数が一致しない"
+        );
+        let borrowed_tail = borrowed.drain();
+        let owned_tail = owned.drain();
+        assert_eq!(owned_tail, borrowed_tail, "Footer のバイト列が一致しない");
+        borrowed_file.extend(borrowed_tail);
+        owned_file.extend(owned_tail);
+        assert_eq!(owned.buffered_rows(), 0, "終了した所有版に行が残っている");
+        assert_eq!(
+            owned_file, borrowed_file,
+            "借用版と所有版で出力バイト列が一致しない: options={options:?}"
+        );
+        assert_eq!(
+            owned.bytes_written(),
+            borrowed.bytes_written(),
+            "終了時に書き出したバイト数が一致しない"
+        );
+    }
+}
+
+/// 所有版でも借用版と同じ検証が働き、拒否したバッチはエンコーダーの状態を変えない。
+#[test]
+fn append_batch_owned_is_validated_like_borrowed() {
+    let mut encoder = new_encoder(EncoderOptions::default());
+
+    // カラム数がスキーマと異なるバッチは、借用版と同じエラーで拒否される
+    let wrong_count = ColumnBatch::new(vec![Column::int64(vec![1])]).expect("バッチは正しい");
+    assert_eq!(
+        encoder.append_batch_owned(wrong_count),
+        Err(Error::ColumnCountMismatch {
+            expected: 2,
+            actual: 1,
+        })
+    );
+    assert_eq!(encoder.buffered_rows(), 0, "拒否したバッチの行が残っている");
+    assert_eq!(
+        encoder.buffered_bytes(),
+        0,
+        "拒否したバッチのサイズが残っている"
+    );
+
+    // 正しいバッチは追加でき、`finish()` 済みのエンコーダーへの追加は拒否される
+    encoder
+        .append_batch_owned(one_row_batch())
+        .expect("正しいバッチは追加できる");
+    encoder.finish().expect("終了できる");
+    let written = encoder.bytes_written();
+    assert_eq!(
+        encoder.append_batch_owned(one_row_batch()),
+        Err(Error::Finished)
+    );
+    assert_eq!(
+        encoder.bytes_written(),
+        written,
+        "拒否した操作でバイト列が生成されている"
+    );
 }

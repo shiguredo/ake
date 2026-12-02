@@ -159,7 +159,7 @@ impl Engine {
     pub fn append(&mut self, table: u32) -> Result<AppendOutcome, JsError> {
         let columns = core::mem::take(&mut self.columns);
         let batch = ColumnBatch::new(columns).map_err(js_error)?;
-        match self.engine.append(TableId::new(table), &batch) {
+        match self.engine.append_owned(TableId::new(table), batch) {
             Ok(()) => Ok(AppendOutcome::Appended),
             Err(Error::Backpressure { .. }) => Ok(AppendOutcome::Backpressure),
             Err(error) => Err(js_error(error)),

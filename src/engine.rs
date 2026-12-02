@@ -154,6 +154,35 @@ pub struct Engine {
     recovered_next_sequences: BTreeMap<String, Option<u64>>,
 }
 
+/// [`Engine::append`] と [`Engine::append_owned`] が共通して使う、追加するバッチの持ち方。
+enum BatchInput<'a> {
+    /// 呼び出し側が保持し続けるバッチを借用する。
+    Borrowed(&'a ColumnBatch),
+    /// 呼び出し側から渡されたバッチを所有する。
+    Owned(ColumnBatch),
+}
+
+impl BatchInput<'_> {
+    /// バッチの行数を返す。
+    fn num_rows(&self) -> usize {
+        match self {
+            BatchInput::Borrowed(batch) => batch.num_rows(),
+            BatchInput::Owned(batch) => batch.num_rows(),
+        }
+    }
+
+    /// 未確定の Row Group にバッチを追加する。
+    ///
+    /// 所有しているバッチは値を複写せずに移すため、呼び出しごとに所有権を消費する。
+    fn append_to(self, encoder: &mut ParquetEncoder) -> Result<(), Error> {
+        match self {
+            BatchInput::Borrowed(batch) => encoder.append_batch(batch),
+            BatchInput::Owned(batch) => encoder.append_batch_owned(batch),
+        }
+        .map_err(|error| Error::Parquet { error })
+    }
+}
+
 impl Engine {
     /// 設定からエンジンを作る。
     ///
@@ -246,6 +275,20 @@ impl Engine {
     ///   ([`Error::SequenceExhausted`])
     /// - バッチがテーブルのスキーマに合わない ([`Error::Parquet`])
     pub fn append(&mut self, table: TableId, batch: &ColumnBatch) -> Result<(), Error> {
+        self.append_batch(table, BatchInput::Borrowed(batch))
+    }
+
+    /// テーブルに行を追加する。バッチの所有権を受け取る。
+    ///
+    /// 意味・状態遷移・エラーは [`Engine::append`] と同じである。追加した行を保持する間だけ
+    /// バッチのメモリを使い回すため、可変長の値を深く複写しない。
+    pub fn append_owned(&mut self, table: TableId, batch: ColumnBatch) -> Result<(), Error> {
+        self.append_batch(table, BatchInput::Owned(batch))
+    }
+
+    /// バッチをテーブルに追加する。[`Engine::append`] と [`Engine::append_owned`] の
+    /// 共通処理である。
+    fn append_batch(&mut self, table: TableId, input: BatchInput<'_>) -> Result<(), Error> {
         self.ensure_ready()?;
         let Some(index) = self.table_index(table) else {
             return Err(Error::UnknownTable { table });
@@ -259,6 +302,7 @@ impl Engine {
 
         let now_ms = self.now_ms;
         let row_group_target_bytes = self.config.row_group_target_bytes;
+        let num_rows = input.num_rows();
         let (key, reached_target) = match self.tables[index].open {
             Some(sequence) => {
                 let key = SegmentKey { table, sequence };
@@ -276,13 +320,11 @@ impl Engine {
                     );
                 };
                 let was_empty = encoder.buffered_rows() == 0;
-                encoder
-                    .append_batch(batch)
-                    .map_err(|error| Error::Parquet { error })?;
+                input.append_to(encoder)?;
                 if was_empty {
                     *row_group_started_at_ms = now_ms;
                 }
-                segment.rows += batch.num_rows() as u64;
+                segment.rows += num_rows as u64;
                 // 行がない間は書き出さない。目安のサイズが 0 の場合に、行のない追加だけで
                 // 空の Row Group を書き出そうとするのを防ぐ
                 let reached_target = encoder.buffered_rows() > 0
@@ -297,10 +339,8 @@ impl Engine {
                 // バッチを取り込めることと行があることを確かめてから、セグメントを開く。
                 // 拒否した追加や行のない追加で、行のないセグメントを残さないためである
                 let mut encoder = ParquetEncoder::new(entry.schema.clone(), self.config.encoder);
-                encoder
-                    .append_batch(batch)
-                    .map_err(|error| Error::Parquet { error })?;
-                if batch.num_rows() == 0 {
+                input.append_to(&mut encoder)?;
+                if num_rows == 0 {
                     return Ok(());
                 }
                 let reached_target = encoder.buffered_bytes() >= row_group_target_bytes;
@@ -321,7 +361,7 @@ impl Engine {
                         created: false,
                         pending_writes: 0,
                         opened_at_ms: now_ms,
-                        rows: batch.num_rows() as u64,
+                        rows: num_rows as u64,
                         bytes: 0,
                     },
                 );
