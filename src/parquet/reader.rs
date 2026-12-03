@@ -20,6 +20,9 @@
 
 use alloc::vec::Vec;
 
+use shiguredo_zstd::decoder::{Decoder as ZstdDecoder, RECOMMENDED_MAX_WINDOW_SIZE};
+use shiguredo_zstd::error::Error as ZstdError;
+
 use crate::parquet::column::{Column, ColumnBatch, Values, VariantValue};
 use crate::parquet::compression::Compression;
 use crate::parquet::dictionary;
@@ -28,7 +31,6 @@ use crate::parquet::format::{self, ChunkInfo, FileInfo, PageInfo, PageKind, Valu
 use crate::parquet::levels;
 use crate::parquet::plain;
 use crate::parquet::schema::{DataType, Schema};
-use crate::parquet::zstd::{DecompressError, Decompressor};
 
 /// Footer の末尾にある、メタデータの長さフィールドのバイト数。
 const FOOTER_LENGTH_LEN: usize = 4;
@@ -148,7 +150,9 @@ impl<'a> ParquetReader<'a> {
                 limit: max_rows,
             })?;
 
-        let mut decompressor = Decompressor::new();
+        let mut decompressor = ZstdDecoder::new();
+        // ページの展開サイズとは別に、フレームが要求するウィンドウサイズも制限する
+        decompressor.set_max_window_size(RECOMMENDED_MAX_WINDOW_SIZE);
         let mut chunks = row_group.chunks.iter();
         let mut next_leaf = |values: Values, nullable: bool| {
             let chunk = chunks
@@ -219,7 +223,7 @@ impl<'a> ParquetReader<'a> {
         mut values: Values,
         nullable: bool,
         rows: usize,
-        decompressor: &mut Decompressor,
+        decompressor: &mut ZstdDecoder,
     ) -> Result<Leaf, Error> {
         let (start, end) = chunk_range(chunk, self.data_end)?;
         let mut rest = &self.bytes[start..end];
@@ -341,7 +345,7 @@ fn decompress<'a>(
     compression: Compression,
     compressed: &'a [u8],
     page: &PageInfo,
-    decompressor: &mut Decompressor,
+    decompressor: &mut ZstdDecoder,
     buffer: &'a mut Vec<u8>,
 ) -> Result<&'a [u8], Error> {
     match compression {
@@ -356,10 +360,8 @@ fn decompress<'a>(
             decompressor
                 .decompress(compressed, buffer, page.uncompressed_size)
                 .map_err(|error| match error {
-                    DecompressError::InvalidData => invalid("page is not valid zstandard data"),
-                    DecompressError::OutputTooLarge => {
-                        invalid("page is larger than its header says")
-                    }
+                    ZstdError::OutputTooLarge => invalid("page is larger than its header says"),
+                    _ => invalid("page is not valid zstandard data"),
                 })?;
             if buffer.len() != page.uncompressed_size {
                 return Err(invalid("page is smaller than its header says"));

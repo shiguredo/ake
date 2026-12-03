@@ -9,7 +9,7 @@
 //! 必要なメタデータだけが保持される。
 //!
 //! エンジンがセグメントを書くために使う。Parquet のエンコードは自前で実装しており、
-//! 依存するのは Zstandard の圧縮のための `ruzstd` だけである。
+//! Zstandard の圧縮と伸長にだけ `shiguredo_zstd` を使う。
 //!
 //! [`reader::ParquetReader`] は、このエンコーダーが書いたファイルを読み戻す。小さなファイルを
 //! まとめて書き直すためのものであり、任意の Parquet ファイルを読む汎用の Reader ではない。
@@ -76,4 +76,3 @@ mod statistics;
 mod thrift;
 pub mod variant;
 mod varint;
-mod zstd;

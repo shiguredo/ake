@@ -2,6 +2,8 @@
 
 use alloc::vec::Vec;
 
+use shiguredo_zstd::encoder::append_frame;
+
 use crate::parquet::column::{Column, ColumnBatch, Values, VariantValue};
 use crate::parquet::compression::Compression;
 use crate::parquet::dictionary::Dictionary;
@@ -11,7 +13,6 @@ use crate::parquet::levels;
 use crate::parquet::plain::{self, VariantPart};
 use crate::parquet::schema::Schema;
 use crate::parquet::statistics::{self, Statistics};
-use crate::parquet::zstd::Compressor;
 
 /// 未確定の Row Group としてバッファリングできる概算サイズの上限 (バイト)。
 ///
@@ -85,7 +86,6 @@ pub struct ParquetEncoder {
     schema: Schema,
     statistics: bool,
     compression: Compression,
-    compressor: Compressor,
     max_row_group_bytes: usize,
     /// 未確定の Row Group として保持しているカラムデータ。スキーマと同じ並びである。
     row_group: Vec<Column>,
@@ -109,7 +109,6 @@ impl ParquetEncoder {
             schema,
             statistics: options.statistics,
             compression: options.compression,
-            compressor: Compressor::new(),
             max_row_group_bytes: options.max_row_group_bytes.min(ROW_GROUP_BYTES_HARD_LIMIT),
             row_group,
             buffered_rows: 0,
@@ -422,7 +421,9 @@ impl ParquetEncoder {
                 encode_values(&mut body);
                 let body_len = body.len();
                 let mut compressed = Vec::new();
-                self.compressor.compress(body, &mut compressed);
+                // フレームにはページヘッダーの伸長サイズを重複して書かず、任意のチェックサムも省く
+                append_frame(&body, &mut compressed)
+                    .expect("never fails: encoding without a dictionary cannot fail");
                 // 縮まないデータでも増えるのはヘッダーの分だけであり、
                 // 圧縮前が 1 GiB 程度までなので圧縮後も i32 に収まる
                 write_header(

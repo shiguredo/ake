@@ -7,7 +7,7 @@ name = "ake"
 version = "2026.1.0-canary.2"
 dependencies = [
  "nojson",
- "ruzstd",
+ "shiguredo_zstd",
 ]
 
 [[package]]
@@ -131,10 +131,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f8dcc9c7d52a811697d2151c701e0d08956f92b0e24136cf4cf27b57a6a0d9bf"
 
 [[package]]
-name = "ruzstd"
-version = "0.9.1"
+name = "shiguredo_zstd"
+version = "2026.1.0-canary.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "69e4ce4a039f42bf25920b95667e4d789e98749ab11bbb8d2c2936f788421bb5"
+checksum = "089e30961d31976c91a316e68af6ee1ac39ad0e828ddb36b1b29bcda7bd44b12"
 
 [[package]]
 name = "shlex"
