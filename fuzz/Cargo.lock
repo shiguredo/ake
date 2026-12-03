@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "ake"
-version = "2026.1.0-canary.2"
+version = "2026.1.0-canary.3"
 dependencies = [
  "nojson",
  "shiguredo_zstd",
