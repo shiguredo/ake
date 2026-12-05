@@ -210,7 +210,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 | `append(table, &batch, monotonic_ms) -> Result<(), Error>` | 単調時計の値を添えて行を追加する。エラーを返した場合、バッチは取り込まれていない |
 | `append_owned(table, batch, monotonic_ms) -> Result<(), Error>` | バッチの所有権を受け取って行を追加する。意味とエラーは `append` と同じだが、エラーを返したときはバッチを失う |
 | `commit() -> Result<CommitId, Error>` | それまでに追加した行の確定を依頼する |
-| `compact() -> Result<bool, Error>` | コンパクションを始める。まとめられるセグメントがなければ `false` を返す |
+| `compact() -> Result<bool, Error>` | コンパクションを始める。進行中のコンパクションがある場合と、まとめられるセグメントがない場合は `false` を返す。復旧が完了していない場合は `Error::NotReady` を返す |
 | `is_compacting() -> bool` | コンパクションが進行中かどうかを返す |
 | `handle_event(event) -> Result<(), Error>` | I/O の結果や時刻の経過を通知する |
 | `poll_action() -> Option<Action>` | 実行すべき I/O 操作を 1 つ取り出す |
@@ -253,7 +253,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 | `Ready { deleted_incomplete_segments, deleted_superseded_segments, expiry_candidate_partitions, expiry_candidate_segments, expiry_candidate_bytes }` | 起動時の復旧が完了した。削除を依頼した、不完全なセグメントと置き換え済みのセグメントの数、起動した時点で期限切れに見えるが猶予のため残しているデータの概要を持つ |
 | `PartitionDropped { table, partition_start_ms, segments, bytes }` | 期限切れのパーティションをドロップした |
 | `PartitionDropFailed { table, partition_start_ms, segments, bytes }` | ドロップに失敗した。次の `Event::Tick` 以降に再試行する |
-| `RecoveryFailed { reason }` | 起動時の復旧に失敗した。`reason` に列挙の失敗、旧レイアウト、幅の不一致、整列の不正が入る。このエンジンは利用できない |
+| `RecoveryFailed { reason }` | 起動時の復旧に失敗した。`reason` は `RecoveryFailure` である。このエンジンは利用できない |
 | `SegmentSealed { segment }` | セグメントを確定済みとして公開した |
 | `SegmentFailed { table, path, lost_rows }` | I/O の失敗によりセグメントを破棄した。このセグメントに追加した行は、すべて失われる |
 | `CommitCompleted { commit }` | コミットが完了した。依頼した時点までに追加した行は、すべて確定済みのセグメントになっている |
@@ -262,7 +262,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 | `CompactionFailed { skipped }` | 読み書きの失敗やスキーマ不一致によりコンパクションを中止した。元のセグメントは変わらない |
 | `CompactionCancelledByRetention` | 入力が期限切れになり、コンパクションを中止した。物理的なドロップの結果は別に通知する |
 
+`RecoveryFailure` は `ListFailed`、`LegacyLayout { path }`、`PartitionWidth { path, expected_ms, actual_ms }`、`UnalignedPartition { path, start_ms }` を持つ。
+
 `SegmentInfo` は、`path`、`table`、`partition_ms`、`partition_start_ms`、`sequence`、`last_sequence`、`num_bytes`、`num_rows` を持つ。まとめたセグメントでは、`sequence` が範囲の最初の連番、`last_sequence` が最後の連番になる。起動時に見つけた過去のセグメントの `num_rows` は `None` である。
+
+`PartitionDropped` と `PartitionDropFailed` の `table` は `String`、`SegmentFailed` の `table` は `TableId` である。`expiry_candidate_bytes`、`PartitionDropped.bytes`、`PartitionDropFailed.bytes` は、合計が `u64` の上限を超えると飽和する。`CompactionFailed.skipped` は `Option<String>` である。
 
 ## 設定
 
@@ -276,10 +280,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 | `retention` | 空 | 保持期間。`Retention { max_age_ms, table_max_age_ms }` を持ち、既定ではストア全体でもテーブルごとでもドロップしない |
 | `row_group_target_bytes` | 256 KiB | ローグループを出力する目安のサイズ |
 | `row_group_interval_ms` | 5 秒 | ローグループを出力する間隔 |
-| `segment_max_bytes` | 32 MiB | セグメントの最大サイズ |
+| `segment_max_bytes` | 32 MiB | セグメントの最大サイズの目安。最後に書き出した row group の分だけ超えることがある |
 | `segment_interval_ms` | 5 秒 | セグメントをローテーションする間隔 |
 | `max_pending_io_bytes` | 16 MiB | 完了していない書き込みのバイト数の上限。超えている間は、行の追加を `Error::Backpressure` で拒否する |
-| `compaction_min_segments` | 12 | コンパクションを自動で始める、まとめられるセグメントの数。0 の場合は自動では始めない。自動では、リテンションの期間を過ぎて削除待ちのパーティションを対象にしない |
+| `compaction_min_segments` | 12 | コンパクションを自動で始める、まとめられるセグメントの数。0 の場合は自動では始めない。1 を指定した場合は 2 として扱う。自動では、保持期間を過ぎ、猶予が 1 パーティション幅以内に終わるパーティションを対象にしない |
 | `encoder.statistics` | `true` | ローグループ単位のカラム統計情報を生成するかどうか |
 | `encoder.compression` | `Compression::Zstd` | ページの圧縮方式。`Compression::Zstd` または `Compression::Uncompressed` |
 | `encoder.max_row_group_bytes` | 1 GiB | 未確定のローグループとしてバッファリングできる概算サイズの上限 |
@@ -298,9 +302,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 use std::collections::BTreeMap;
 
 use ake::config::{EngineConfig, Retention};
+use ake::engine::Engine;
 
 let mut config = EngineConfig::new();
 config.partition_ms = 3_600_000;
+// 起動した時点の実時刻と単調時計の値
 config.initial_wall_ms = now_wall_ms;
 config.initial_monotonic_ms = now_monotonic_ms;
 config.retention = Retention {
@@ -347,6 +353,7 @@ let mut engine = Engine::new(config)?;
 | `Variant` | VARIANT (`metadata` と `value` を持つグループ) | `Column::variant(Vec<VariantValue>)` |
 
 - 行は、カラム単位の値の並びである `ColumnBatch::new(columns)` として追加する。カラムの並びと型は、スキーマと一致していなければならない
+- 行のないバッチは、セグメントを開かない。スキーマの検証だけを行う
 - NULL の行は、`column.with_validity(Vec<bool>)` で指定する。`false` の行が NULL になる。NULL の行の値は保存されない
 - `Timestamp` は、UTC の 1970-01-01T00:00:00 からのマイクロ秒である。DuckDB では `TIMESTAMP WITH TIME ZONE` として読める
 - スキーマは保存しない。エンジンを起動するたびに、テーブルを作るときに渡したものを使う
@@ -388,11 +395,12 @@ engine.append(table, &batch.finish(), now_monotonic_ms)?;
 | `Timestamp(TimestampFormat::UnixMillis)` | `Timestamp` | 1970-01-01T00:00:00 (UTC) からのミリ秒数 |
 
 - 数値
-  - 原文から直接変換する
-  - `9007199254740993` のような 53 bit を超える整数も、`1796083200123.456` のような小数つきのミリ秒も丸められない
+  - `Int64` と `Timestamp` は原文の文字列から変換する。`9007199254740993` のような 53 bit を超える整数も、`1796083200123.456` のような小数つきのミリ秒も丸められない
+  - `Float64` へ写す場合は f64 に変換するため、53 bit を超える整数は丸められる
+  - VARIANT の整数は、38 桁までの範囲で原文から変換する
 - 時刻
   - 数値が秒かミリ秒かは値から確実には区別できないため、推測せずにカラムごとに指定する
-  - マイクロ秒より細かい桁は切り捨てる
+  - マイクロ秒より細かい桁は、負の無限大の方向へ切り捨てる。つまり結果は、元の時刻を超えない最大のマイクロ秒になる
   - オフセットつきの時刻は UTC に直す
   - RFC 3339 の形だけを受け付ける。日付と時刻を空白で区切った表記や、オフセットのない表記は受け付けない
   - うるう秒 (`23:59:60`) は、保存先の型で表現できないため受け付けない
@@ -400,6 +408,8 @@ engine.append(table, &batch.finish(), now_monotonic_ms)?;
   - JSON として正しくない
   - オブジェクトのキーが重複している
   - 整数が 38 桁を超えている
+  - 小数や指数表記の値が、有限の浮動小数点数に収まらない
+  - 配列とオブジェクトの入れ子が深すぎる
   - NULL を許容しないカラムへ写す値がない、または `null` である
   - 値の種類や表記が、カラムのデータ型に合わない (NULL を許容するカラムでも NULL にはならない)
 
@@ -410,8 +420,10 @@ engine.append(table, &batch.finish(), now_monotonic_ms)?;
 | `ake::json::parse(text) -> Result<Variant, Error>` | JSON のテキストを、Variant の値の木にする |
 | `ake::parquet::variant::encode(&variant) -> Result<VariantValue, Error>` | 値の木を、VARIANT のカラムへ渡すバイト列にする |
 | `ake::timestamp::from_rfc3339(text) -> Option<i64>` | RFC 3339 の文字列を、マイクロ秒にする |
-| `ake::timestamp::from_unix_seconds(number) -> Option<i64>` | 秒数を表す 10 進数の文字列を、マイクロ秒にする |
-| `ake::timestamp::from_unix_millis(number) -> Option<i64>` | ミリ秒数を表す 10 進数の文字列を、マイクロ秒にする |
+| `ake::timestamp::from_unix_seconds(number) -> Option<i64>` | 秒数を表す JSON の数値の形の文字列を、マイクロ秒にする |
+| `ake::timestamp::from_unix_millis(number) -> Option<i64>` | ミリ秒数を表す JSON の数値の形の文字列を、マイクロ秒にする |
+
+- `from_unix_seconds` と `from_unix_millis` の引数は、指数表記を含む JSON の数値の形でなければならない。先頭の `+`、0 埋め、`.5` のような形は受け付けない
 
 ## コミットと失敗
 
@@ -448,7 +460,7 @@ engine.append(table, &batch.finish(), now_monotonic_ms)?;
 
 ## 保存したファイルを読む
 
-`ParquetReader` は、ake が書いた Parquet ファイルを読む。コンパクションが使っているものと同じである。ake が書かない形のファイルは、`ake::parquet::error::Error::UnsupportedFile` で拒否する。
+`ParquetReader` は、ake が書いた Parquet ファイルを読む。コンパクションが使っているものと同じである。ake が書く形を前提にしており、対応していない形のファイルは `ake::parquet::error::Error::UnsupportedFile` で拒否する。
 
 ```rust
 use ake::parquet::reader::ParquetReader;
@@ -465,6 +477,22 @@ for index in 0..reader.num_row_groups() {
 - `bytes` は、ファイルの全体である
 - `read_row_group()` は、行数に比例したメモリを使う。壊れたファイルで大量のメモリを確保しないよう、行数の上限を呼び出し側が決める
 - NULL を許容するカラムは、NULL の行がなくても有効フラグを持つ
+
+## Parquet を直接エンコードする
+
+`ake::parquet::encoder::ParquetEncoder` は、`Schema` と `EncoderOptions` から作り、`ColumnBatch` を追加して Parquet のバイト列を逐次出力する。`Engine` を使わずに Parquet を書きたい場合に使う。
+
+| メソッド | 内容 |
+| --- | --- |
+| `new(schema, options)` | エンコーダーを作る |
+| `append_batch(&batch)` | バッチを追加する |
+| `append_batch_owned(batch)` | バッチの所有権を受け取って追加する |
+| `flush_row_group()` | 未確定の row group を書き出す |
+| `drain()` | 出力済みのバイト列を取り出す |
+| `finish()` | Footer を書き出す。以降は操作できない |
+| `buffered_rows()` / `buffered_bytes()` | バッファリングしている行数と概算バイト数 |
+| `bytes_written()` / `bytes_drained()` | 書き出したバイト数と取り出したバイト数 |
+| `num_row_groups()` | 書き出した row group の数 |
 
 ## ファイルの配置
 
@@ -493,7 +521,7 @@ tables/<テーブル名>/partition_ms=<ms>/partition_start_ms=<epoch_ms>/000002-
   - PLAIN エンコーディング
   - VARIANT の `metadata` の辞書エンコーディング。同じキーを持つ行が続くと、キーの一覧は 1 回だけ書かれる
   - Zstandard によるページの圧縮 (圧縮レベルは 1 種類)、または圧縮なし
-  - ローグループ単位のカラム統計情報 (NULL の個数と Min / Max)
+  - ローグループ単位のカラム統計情報 (NULL の個数と Min / Max)。Min / Max は、値のある行がない、浮動小数点数の値がすべて NaN、可変長の値が 64 バイトを超える、VARIANT のいずれかの場合に記録しない
 - 対応していないもの
   - VARIANT 以外のネストした型
   - STRING、TIMESTAMP、VARIANT 以外の論理型 (DATE や DECIMAL など)
@@ -524,10 +552,34 @@ tables/<テーブル名>/partition_ms=<ms>/partition_start_ms=<epoch_ms>/000002-
 | `JsonNumberOutOfRange` | JSON の数値が、保存できる範囲を超えている |
 | `DuplicateJsonKey` | JSON のオブジェクトが、同じキーを 2 つ以上持っている |
 | `JsonNotObject` | 型付きのカラムへ写す JSON が、オブジェクトではない |
-| `JsonValueMissing` | NULL を許容しないカラムへ写す値が、JSON にない |
+| `JsonValueMissing` | NULL を許容しないカラムへ写す値が、JSON にない、または `null` である |
 | `JsonTypeMismatch` | JSON の値の種類が、写す先のカラムのデータ型に合わない |
 | `InvalidJsonTimestamp` | JSON の値を時刻として解釈できない |
-| `Parquet` | セグメントのエンコードに失敗した |
+| `Parquet` | セグメントのエンコード、JSON からのスキーマ構築、Variant のエンコードに失敗した |
+
+`ake::parquet::error::Error` は次の variant を持つ。
+
+| `ake::parquet::error::Error` | 内容 |
+| --- | --- |
+| `EmptySchema` | スキーマにカラムがない |
+| `EmptyColumnName` | カラム名が空文字列である |
+| `DuplicateColumnName` | カラム名が重複している |
+| `RowCountMismatch` | バッチ内でカラムの行数が揃っていない |
+| `ValidityLengthMismatch` | 有効フラグの個数が値の個数と一致しない |
+| `ColumnCountMismatch` | バッチのカラム数がスキーマと一致しない |
+| `ColumnTypeMismatch` | バッチのカラムのデータ型がスキーマと一致しない |
+| `UnexpectedNull` | NULL を許容しないカラムに NULL の行が含まれている |
+| `RowGroupTooLarge` | 未確定の row group が上限サイズを超える |
+| `FooterTooLarge` | Footer のメタデータが表現できるサイズを超えている |
+| `Finished` | `finish()` 済みのエンコーダーに対して操作した |
+| `DuplicateVariantKey` | Variant のオブジェクトに同じキーが 2 つ以上ある |
+| `VariantTooDeep` | Variant の入れ子が深すぎる |
+| `VariantDecimalOutOfRange` | Variant の 10 進数が表現できる範囲を超えている |
+| `VariantTooLarge` | Variant をエンコードした結果が表現できる大きさを超える |
+| `InvalidFile` | 読もうとしたバイト列が Parquet ファイルとして正しくない |
+| `UnsupportedFile` | 読もうとしたファイルが対応していない形である |
+| `TooManyRows` | 読もうとした row group の行数が上限を超えている |
+| `RowGroupOutOfRange` | 存在しない row group を指定した |
 
 ## そのほかの対応していないもの
 
