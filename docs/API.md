@@ -53,8 +53,8 @@ try {
 
 | 設定 | 型 | 説明 |
 | --- | --- | --- |
-| `maxAgeMs` | `number` | テーブルごとに指定しなかったときの保持期間。単位はミリ秒。1 時間以上の安全な整数を指定する。省略すると既定値なし |
-| `tableMaxAgeMs` | `Record<string, number>` | テーブル名ごとの保持期間。単位はミリ秒。1 時間以上の安全な整数で、`maxAgeMs` がある場合はその値以下 |
+| `maxAgeMs` | `number` | テーブルごとに指定しなかったときの保持期間。単位はミリ秒。1 時間以上の安全な整数を指定する。デフォルトでは未設定 |
+| `tableMaxAgeMs` | `Readonly<Record<string, number>>` | テーブル名ごとの保持期間。単位はミリ秒。1 時間以上の安全な整数で、`maxAgeMs` がある場合はその値以下 |
 
 `Store.open` の引数は `{ directory: string; retention?: false | RetentionOptions }` である。
 
@@ -150,8 +150,8 @@ OPFS のストアのルートを開く。同じディレクトリを同時に開
 | `rowGroupIntervalMs` | `number` | ローグループを書き出す間隔 (ミリ秒) |
 | `segmentMaxBytes` | `number` | セグメントの最大サイズ (バイト) |
 | `segmentIntervalMs` | `number` | セグメントを切り替える間隔 (ミリ秒) |
-| `maxPendingIoBytes` | `number` | 同時に進行させる I/O の上限 (バイト) |
-| `partitionMs` | `number` | パーティションの幅 (ミリ秒)。省略できる。変更すると既存のストアは開けない |
+| `maxPendingIoBytes` | `number` | 完了していない書き込みの合計がこの値を超えると追記を受け付けない。単位はバイト |
+| `partitionMs` | `number` | パーティションの幅。単位はミリ秒。デフォルトは `3_600_000` で、1 時間に相当する。既存のファイルと異なる幅ではストアを開けない |
 | `initialClock` | `{ wallMs: number; monotonicMs: number }` | 起動したときの実時刻と単調時計の値。省略すると、エンジンを作った時点の `Date.now()` と `performance.now()` を使う |
 | `retention` | `RetentionOptions` | ストア全体とテーブルごとの保持期間。指定する期間は `partitionMs` 以上とする。省略するとドロップしない |
 | `compactionMinSegments` | `number` | 自動でまとめるセグメント数の下限。0 で自動まとめを止める |
