@@ -14,7 +14,7 @@ use ake::parquet::reader::ParquetReader;
 use ake::parquet::schema::{DataType, Field, Schema};
 
 use super::memory_storage::MemoryStorage;
-use super::{SESSION, batch, complete_next, fail_next, notifications, ready_engine, schema};
+use super::{batch, complete_next, fail_next, notifications, ready_engine, schema};
 
 /// テーブルに行を追加してコミットし、確定済みのセグメントを 1 つ作る。
 fn seal_one(engine: &mut Engine, storage: &mut MemoryStorage, table: TableId, rows: i64) {
@@ -57,7 +57,7 @@ fn sealed_paths(engine: &Engine) -> Vec<&str> {
         .collect()
 }
 
-/// ストレージにあるファイルの `value` のカラムを、すべての Row Group について読む。
+/// ストレージにあるファイルの `value` のカラムを、すべてのローグループについて読む。
 fn read_values(storage: &MemoryStorage, path: &str) -> Vec<i64> {
     let bytes = storage.files.get(path).expect("ファイルがある");
     let reader = ParquetReader::new(bytes).expect("読める");
@@ -74,7 +74,7 @@ fn read_values(storage: &MemoryStorage, path: &str) -> Vec<i64> {
 
 /// 確定済みのセグメントを 3 つ持つエンジンを作る。行数は順に 1、2、3 である。
 fn engine_with_three_segments() -> (Engine, MemoryStorage) {
-    let (mut engine, mut storage) = ready_engine(EngineConfig::new(SESSION));
+    let (mut engine, mut storage) = ready_engine(EngineConfig::new());
     let table = engine.create_table("clock", schema()).expect("作成できる");
     for rows in 1..=3 {
         seal_one(&mut engine, &mut storage, table, rows);
@@ -88,8 +88,9 @@ fn engine_with_three_segments() -> (Engine, MemoryStorage) {
 fn compaction_publishes_merged_segment_before_deleting_inputs() {
     let (mut engine, mut storage) = engine_with_three_segments();
     let inputs = engine.segments().to_vec();
-    let merged = "tables/clock/session-1/000000-000002.parquet";
-    let incomplete = "tables/clock/session-1/000000-000002.parquet.tmp";
+    let merged = "tables/clock/partition_ms=3600000/partition_start_ms=0/000000-000002.parquet";
+    let incomplete =
+        "tables/clock/partition_ms=3600000/partition_start_ms=0/000000-000002.parquet.tmp";
 
     assert!(!engine.is_compacting());
     assert_eq!(engine.compact(), Ok(true));
@@ -170,13 +171,13 @@ fn compacted_segment_is_merged_again_with_later_segments() {
     assert_eq!(
         sealed_paths(&engine),
         [
-            "tables/clock/session-1/000000-000002.parquet",
-            "tables/clock/session-1/000003.parquet",
+            "tables/clock/partition_ms=3600000/partition_start_ms=0/000000-000002.parquet",
+            "tables/clock/partition_ms=3600000/partition_start_ms=0/000003.parquet",
         ]
     );
     assert_eq!(engine.compact(), Ok(true));
     storage.run(&mut engine);
-    let merged = "tables/clock/session-1/000000-000003.parquet";
+    let merged = "tables/clock/partition_ms=3600000/partition_start_ms=0/000000-000003.parquet";
     assert_eq!(sealed_paths(&engine), [merged]);
     assert_eq!(
         storage.files.keys().map(String::as_str).collect::<Vec<_>>(),
@@ -185,15 +186,15 @@ fn compacted_segment_is_merged_again_with_later_segments() {
     assert_eq!(read_values(&storage, merged), [0, 0, 1, 0, 1, 2, 0]);
 }
 
-/// まとめる対象は、同じテーブルの同じセッションで、連番が隣り合う、小さなセグメントだけである。
+/// まとめる対象は、同じテーブルの同じパーティションで、連番が隣り合う、小さなセグメントだけである。
 #[test]
 fn compaction_needs_adjacent_small_segments_of_the_same_table() {
     // 復旧が完了するまでは受け付けない
-    let mut recovering = Engine::new(EngineConfig::new(SESSION)).expect("設定は正しい");
+    let mut recovering = Engine::new(EngineConfig::new()).expect("設定は正しい");
     assert_eq!(recovering.compact(), Err(Error::NotReady));
 
     // セグメントが 1 つでは、まとめるものがない。別のテーブルのセグメントとはまとめない
-    let (mut engine, mut storage) = ready_engine(EngineConfig::new(SESSION));
+    let (mut engine, mut storage) = ready_engine(EngineConfig::new());
     let clock = engine.create_table("clock", schema()).expect("作成できる");
     let audio = engine.create_table("audio", schema()).expect("作成できる");
     assert_eq!(engine.compact(), Ok(false));
@@ -211,9 +212,9 @@ fn compaction_needs_adjacent_small_segments_of_the_same_table() {
     assert_eq!(
         sealed_paths(&engine),
         [
-            "tables/clock/session-1/000000.parquet",
-            "tables/audio/session-1/000000.parquet",
-            "tables/clock/session-1/000002.parquet",
+            "tables/clock/partition_ms=3600000/partition_start_ms=0/000000.parquet",
+            "tables/audio/partition_ms=3600000/partition_start_ms=0/000000.parquet",
+            "tables/clock/partition_ms=3600000/partition_start_ms=0/000002.parquet",
         ]
     );
     assert_eq!(engine.compact(), Ok(false));
@@ -225,14 +226,14 @@ fn compaction_needs_adjacent_small_segments_of_the_same_table() {
     assert_eq!(
         sealed_paths(&engine),
         [
-            "tables/clock/session-1/000000.parquet",
-            "tables/audio/session-1/000000.parquet",
-            "tables/clock/session-1/000002-000003.parquet",
+            "tables/clock/partition_ms=3600000/partition_start_ms=0/000000.parquet",
+            "tables/audio/partition_ms=3600000/partition_start_ms=0/000000.parquet",
+            "tables/clock/partition_ms=3600000/partition_start_ms=0/000002-000003.parquet",
         ]
     );
 
     // セグメントの最大サイズ以上のセグメントは、まとめる対象にしない
-    let mut config = EngineConfig::new(SESSION);
+    let mut config = EngineConfig::new();
     config.segment_max_bytes = 1;
     let (mut engine, mut storage) = ready_engine(config);
     let table = engine.create_table("clock", schema()).expect("作成できる");
@@ -249,7 +250,7 @@ fn compaction_stops_adding_inputs_at_the_segment_size_limit() {
     drop(engine);
 
     // 最初の 2 つは収まるが、3 つ目を足すと超える大きさを上限にする
-    let mut config = EngineConfig::new("session-2");
+    let mut config = EngineConfig::new();
     config.segment_max_bytes = sizes[0] + sizes[1] + sizes[2] - 1;
     let mut engine = Engine::new(config).expect("設定は正しい");
     storage.run(&mut engine);
@@ -259,8 +260,8 @@ fn compaction_stops_adding_inputs_at_the_segment_size_limit() {
     assert_eq!(
         sealed_paths(&engine),
         [
-            "tables/clock/session-1/000000-000001.parquet",
-            "tables/clock/session-1/000002.parquet",
+            "tables/clock/partition_ms=3600000/partition_start_ms=0/000000-000001.parquet",
+            "tables/clock/partition_ms=3600000/partition_start_ms=0/000002.parquet",
         ]
     );
 }
@@ -300,7 +301,7 @@ fn io_failure_aborts_compaction_and_keeps_inputs() {
         storage.run(&mut engine);
         assert_eq!(
             sealed_paths(&engine),
-            ["tables/clock/session-1/000000-000002.parquet"]
+            ["tables/clock/partition_ms=3600000/partition_start_ms=0/000000-000002.parquet"]
         );
     }
 }
@@ -310,7 +311,7 @@ fn io_failure_aborts_compaction_and_keeps_inputs() {
 fn unreadable_segment_is_skipped() {
     let mut storage = MemoryStorage::new();
     {
-        let (mut engine, mut written) = ready_engine(EngineConfig::new(SESSION));
+        let (mut engine, mut written) = ready_engine(EngineConfig::new());
         let table = engine.create_table("clock", schema()).expect("作成できる");
         for _ in 0..5 {
             seal_one(&mut engine, &mut written, table, 1);
@@ -318,17 +319,17 @@ fn unreadable_segment_is_skipped() {
         storage.files = written.files;
     }
     // 4 つ目のセグメントを、Parquet ではないバイト列にする
-    let broken = "tables/clock/session-1/000003.parquet";
+    let broken = "tables/clock/partition_ms=3600000/partition_start_ms=0/000003.parquet";
     storage.files.insert(broken.to_string(), b"broken".to_vec());
 
-    let mut engine = Engine::new(EngineConfig::new("session-2")).expect("設定は正しい");
+    let mut engine = Engine::new(EngineConfig::new()).expect("設定は正しい");
     storage.run(&mut engine);
     notifications(&mut engine);
 
     // 読めないセグメントの手前の 3 つをまとめる
     assert_eq!(engine.compact(), Ok(true));
     storage.run(&mut engine);
-    let merged = "tables/clock/session-1/000000-000002.parquet";
+    let merged = "tables/clock/partition_ms=3600000/partition_start_ms=0/000000-000002.parquet";
     assert!(matches!(
         notifications(&mut engine).as_slice(),
         [Notification::CompactionCompleted { segment, replaced }]
@@ -339,7 +340,11 @@ fn unreadable_segment_is_skipped() {
     assert_eq!(engine.compact(), Ok(false));
     assert_eq!(
         sealed_paths(&engine),
-        [merged, broken, "tables/clock/session-1/000004.parquet"]
+        [
+            merged,
+            broken,
+            "tables/clock/partition_ms=3600000/partition_start_ms=0/000004.parquet"
+        ]
     );
     assert_eq!(
         storage.files.get(broken).map(Vec::as_slice),
@@ -352,17 +357,17 @@ fn unreadable_segment_is_skipped() {
 fn unreadable_first_segment_aborts_without_writing() {
     let mut storage = MemoryStorage::new();
     {
-        let (mut engine, mut written) = ready_engine(EngineConfig::new(SESSION));
+        let (mut engine, mut written) = ready_engine(EngineConfig::new());
         let table = engine.create_table("clock", schema()).expect("作成できる");
         for _ in 0..3 {
             seal_one(&mut engine, &mut written, table, 1);
         }
         storage.files = written.files;
     }
-    let broken = "tables/clock/session-1/000000.parquet";
+    let broken = "tables/clock/partition_ms=3600000/partition_start_ms=0/000000.parquet";
     storage.files.insert(broken.to_string(), b"broken".to_vec());
 
-    let mut engine = Engine::new(EngineConfig::new("session-2")).expect("設定は正しい");
+    let mut engine = Engine::new(EngineConfig::new()).expect("設定は正しい");
     storage.run(&mut engine);
     notifications(&mut engine);
 
@@ -383,21 +388,24 @@ fn unreadable_first_segment_aborts_without_writing() {
     storage.run(&mut engine);
     assert_eq!(
         sealed_paths(&engine),
-        [broken, "tables/clock/session-1/000001-000002.parquet"]
+        [
+            broken,
+            "tables/clock/partition_ms=3600000/partition_start_ms=0/000001-000002.parquet"
+        ]
     );
 }
 
 /// スキーマの違うセグメントは、まとめない。同じスキーマのものどうしを、別々にまとめる。
 #[test]
 fn segments_with_different_schemas_are_merged_separately() {
-    // 同じセッション名で開き直し、途中からスキーマを変える
-    let (mut engine, mut storage) = ready_engine(EngineConfig::new(SESSION));
+    // 同じパーティションで開き直し、途中からスキーマを変える
+    let (mut engine, mut storage) = ready_engine(EngineConfig::new());
     let table = engine.create_table("clock", schema()).expect("作成できる");
     seal_one(&mut engine, &mut storage, table, 1);
     seal_one(&mut engine, &mut storage, table, 2);
     drop(engine);
 
-    let mut engine = Engine::new(EngineConfig::new(SESSION)).expect("設定は正しい");
+    let mut engine = Engine::new(EngineConfig::new()).expect("設定は正しい");
     storage.run(&mut engine);
     notifications(&mut engine);
     let wider = Schema::new(vec![
@@ -424,9 +432,9 @@ fn segments_with_different_schemas_are_merged_separately() {
     assert_eq!(
         sealed_paths(&engine),
         [
-            "tables/clock/session-1/000000-000001.parquet",
-            "tables/clock/session-1/000002.parquet",
-            "tables/clock/session-1/000003.parquet",
+            "tables/clock/partition_ms=3600000/partition_start_ms=0/000000-000001.parquet",
+            "tables/clock/partition_ms=3600000/partition_start_ms=0/000002.parquet",
+            "tables/clock/partition_ms=3600000/partition_start_ms=0/000003.parquet",
         ]
     );
     notifications(&mut engine);
@@ -437,17 +445,23 @@ fn segments_with_different_schemas_are_merged_separately() {
     assert_eq!(
         sealed_paths(&engine),
         [
-            "tables/clock/session-1/000000-000001.parquet",
-            "tables/clock/session-1/000002-000003.parquet",
+            "tables/clock/partition_ms=3600000/partition_start_ms=0/000000-000001.parquet",
+            "tables/clock/partition_ms=3600000/partition_start_ms=0/000002-000003.parquet",
         ]
     );
     assert_eq!(engine.compact(), Ok(false));
     assert_eq!(
-        read_values(&storage, "tables/clock/session-1/000000-000001.parquet"),
+        read_values(
+            &storage,
+            "tables/clock/partition_ms=3600000/partition_start_ms=0/000000-000001.parquet"
+        ),
         [0, 0, 1]
     );
     assert_eq!(
-        read_values(&storage, "tables/clock/session-1/000002-000003.parquet"),
+        read_values(
+            &storage,
+            "tables/clock/partition_ms=3600000/partition_start_ms=0/000002-000003.parquet"
+        ),
         [7, 7]
     );
 }
@@ -483,7 +497,7 @@ fn late_results_of_an_aborted_compaction_are_ignored() {
     storage.run(&mut engine);
     assert_eq!(
         sealed_paths(&engine),
-        ["tables/clock/session-1/000000-000002.parquet"]
+        ["tables/clock/partition_ms=3600000/partition_start_ms=0/000000-000002.parquet"]
     );
 }
 
@@ -510,7 +524,7 @@ fn read_result_must_carry_the_file() {
         }),
         Err(Error::UnknownOperation { operation: unknown })
     );
-    let (mut other, _storage) = ready_engine(EngineConfig::new(SESSION));
+    let (mut other, _storage) = ready_engine(EngineConfig::new());
     let table = other.create_table("clock", schema()).expect("作成できる");
     other.append(table, &batch(1)).expect("追加できる");
     other.commit().expect("コミットできる");
@@ -529,7 +543,7 @@ fn read_result_must_carry_the_file() {
 /// 設定した数のセグメントがたまると、時刻の通知でコンパクションが始まる。
 #[test]
 fn tick_starts_compaction_when_enough_segments_accumulate() {
-    let mut config = EngineConfig::new(SESSION);
+    let mut config = EngineConfig::new();
     config.compaction_min_segments = 3;
     let (mut engine, mut storage) = ready_engine(config);
     let table = engine.create_table("clock", schema()).expect("作成できる");
@@ -549,11 +563,11 @@ fn tick_starts_compaction_when_enough_segments_accumulate() {
     storage.run(&mut engine);
     assert_eq!(
         sealed_paths(&engine),
-        ["tables/clock/session-1/000000-000002.parquet"]
+        ["tables/clock/partition_ms=3600000/partition_start_ms=0/000000-000002.parquet"]
     );
 
     // 既定では、時刻の通知でコンパクションを始めない
-    let (mut engine, mut storage) = ready_engine(EngineConfig::new(SESSION));
+    let (mut engine, mut storage) = ready_engine(EngineConfig::new());
     let table = engine.create_table("clock", schema()).expect("作成できる");
     for _ in 0..3 {
         seal_one(&mut engine, &mut storage, table, 1);
@@ -568,7 +582,7 @@ fn tick_starts_compaction_when_enough_segments_accumulate() {
 /// 書き直さない。明示的に呼んだ場合は、大きさの偏りに関係なくまとめる。
 #[test]
 fn automatic_compaction_does_not_rewrite_a_dominating_segment() {
-    let mut config = EngineConfig::new(SESSION);
+    let mut config = EngineConfig::new();
     config.compaction_min_segments = 2;
     let (mut engine, mut storage) = ready_engine(config);
     let table = engine.create_table("clock", schema()).expect("作成できる");
@@ -596,8 +610,8 @@ fn automatic_compaction_does_not_rewrite_a_dominating_segment() {
     assert_eq!(
         sealed_paths(&engine),
         [
-            "tables/clock/session-1/000000.parquet",
-            "tables/clock/session-1/000001-000002.parquet",
+            "tables/clock/partition_ms=3600000/partition_start_ms=0/000000.parquet",
+            "tables/clock/partition_ms=3600000/partition_start_ms=0/000001-000002.parquet",
         ]
     );
     // 残りが小さいままでは、大きなセグメントを書き直さない
@@ -610,6 +624,6 @@ fn automatic_compaction_does_not_rewrite_a_dominating_segment() {
     storage.run(&mut engine);
     assert_eq!(
         sealed_paths(&engine),
-        ["tables/clock/session-1/000000-000002.parquet"]
+        ["tables/clock/partition_ms=3600000/partition_start_ms=0/000000-000002.parquet"]
     );
 }

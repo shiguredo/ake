@@ -4,7 +4,7 @@
 
 import { signal } from "@preact/signals";
 import { Store } from "@shiguredo/ake";
-import type { JsonSchema, JsonTable, SegmentInfo } from "@shiguredo/ake";
+import type { JsonSchema, JsonTable, SegmentInfo, StartupDrops } from "@shiguredo/ake";
 
 import { forgetSegments, runQuery } from "./duckdb.ts";
 import type { QueryResult } from "./duckdb.ts";
@@ -83,8 +83,31 @@ export const COMPACTION_MIN_SEGMENTS = 6;
 /** 確定済みのセグメントの一覧を読み直す間隔 (ミリ秒) */
 const REFRESH_INTERVAL_MS = 1000;
 
+/**
+ * パーティションの幅 (ミリ秒)
+ *
+ * リテンションの期間は、この幅より短くできない。サンプルでは 1 分にして、ドロップが
+ * 起きる様子を短い時間で観察できるようにしている。
+ */
+const PARTITION_MS = 60_000;
+
+/** 既定のリテンションの期間 (ミリ秒) */
+const DEFAULT_RETENTION_MAX_AGE_MS = 60_000;
+
+/** 画面で選べるリテンションの期間。0 はドロップしない */
+export const RETENTION_OPTIONS: readonly { readonly label: string; readonly maxAgeMs: number }[] = [
+  { label: "1 分", maxAgeMs: 60_000 },
+  { label: "2 分", maxAgeMs: 120_000 },
+  { label: "5 分", maxAgeMs: 300_000 },
+  { label: "15 分", maxAgeMs: 900_000 },
+  { label: "なし", maxAgeMs: 0 },
+];
+
 /** 画面に残す、行を捨てた理由の件数 */
 const DROPPED_REASONS_LIMIT = 5;
+
+/** 画面に表示する、OPFS の項目数の上限 */
+const OPFS_ENTRY_LIMIT = 500;
 
 /**
  * ほかのタブがストアを閉じるのを待つ時間 (ミリ秒)
@@ -174,6 +197,38 @@ export const droppedReasons = signal<readonly string[]>([]);
 
 /** 確定済みのセグメントの一覧 */
 export const segments = signal<readonly SegmentInfo[]>([]);
+
+/** OPFS のストアのディレクトリの中の 1 件 */
+interface OpfsEntry {
+  /** ストアのディレクトリからの相対パス */
+  readonly path: string;
+  /** ディレクトリかファイルか */
+  readonly kind: "directory" | "file";
+  /** ファイルのサイズ (バイト)。取得できなかった場合は undefined */
+  readonly size: number | undefined;
+}
+
+/** OPFS のストアのディレクトリの中身。パスの順に並ぶ */
+export const opfsEntries = signal<readonly OpfsEntry[]>([]);
+
+/** OPFS の一覧を上限で打ち切ったかどうか */
+export const opfsTruncated = signal(false);
+
+/** リテンションの期間 (ミリ秒)。0 の場合はドロップしない */
+export const retentionMaxAgeMs = signal(DEFAULT_RETENTION_MAX_AGE_MS);
+
+/** リテンションでドロップしたパーティションの数 */
+export const retentionDrops = signal(0);
+
+/** リテンションのドロップに失敗した回数 */
+export const retentionDropFailures = signal(0);
+
+/** 起動時にドロップ待ちだったデータの概要 */
+export const startupDropsSummary = signal<StartupDrops>({
+  partitions: 0,
+  segments: 0,
+  bytes: 0n,
+});
 
 /** 入力中の SQL */
 export const queryText = signal(PRESETS[0]?.sql ?? "");
@@ -292,11 +347,70 @@ async function refreshSegments(): Promise<boolean> {
     segments.value = next;
     return (
       next.length !== previous.length ||
-      next.some((segment, index) => segment.path !== previous[index]?.path)
+      next.some((segment, index) => {
+        const before = previous[index];
+        // 前回の一覧にないセグメントは、新しいセグメントとして扱う
+        return before === undefined || segment.id !== before.id;
+      })
     );
   } finally {
     await snapshot.close();
   }
+}
+
+/** ファイルのサイズを返す。読めない場合は undefined を返す */
+async function sizeOf(handle: FileSystemFileHandle): Promise<number | undefined> {
+  try {
+    const file = await handle.getFile();
+    return file.size;
+  } catch {
+    // 書き込み中のファイルなど、読めないことがある
+    return undefined;
+  }
+}
+
+/**
+ * OPFS のディレクトリの中身を、パスの順に集める
+ *
+ * 上限に達した場合は true を返す。
+ */
+async function walkOpfs(
+  directory: FileSystemDirectoryHandle,
+  prefix: string,
+  entries: OpfsEntry[],
+  limit: number,
+): Promise<boolean> {
+  for await (const [name, handle] of directory.entries()) {
+    if (entries.length >= limit) {
+      return true;
+    }
+    const path = prefix === "" ? name : `${prefix}/${name}`;
+    if (handle.kind === "directory") {
+      entries.push({ path, kind: "directory", size: undefined });
+      if (await walkOpfs(handle, path, entries, limit)) {
+        return true;
+      }
+    } else {
+      entries.push({ path, kind: "file", size: await sizeOf(handle) });
+    }
+  }
+  return false;
+}
+
+/** OPFS のストアのディレクトリの中身を読み直す */
+async function refreshOpfsEntries(): Promise<void> {
+  const entries: OpfsEntry[] = [];
+  let truncated = false;
+  try {
+    const origin = await navigator.storage.getDirectory();
+    const root = await origin.getDirectoryHandle(DIRECTORY);
+    truncated = await walkOpfs(root, "", entries, OPFS_ENTRY_LIMIT);
+  } catch {
+    // ストアのディレクトリがない場合は、空の一覧にする
+  }
+  entries.sort((left, right) => left.path.localeCompare(right.path));
+  opfsEntries.value = entries;
+  opfsTruncated.value = truncated;
 }
 
 /** 確定済みのセグメントに対して SQL を実行し、結果を画面の状態へ反映する */
@@ -340,6 +454,7 @@ async function waitForAutoQuery(): Promise<void> {
 async function refreshQuietly(): Promise<void> {
   try {
     const changed = await refreshSegments();
+    await refreshOpfsEntries();
     if (changed && !busy.value) {
       autoQuery ??= rerunActiveQuery();
     }
@@ -383,7 +498,7 @@ async function collect(): Promise<void> {
 /**
  * ストアを開いている印として、共有のロックを取得し、それを解放する関数を返す
  *
- * 取得できなかった場合は reject する。
+ * 取得できなかった場合はリジェクトする。
  *
  * 根拠: Web Locks API (W3C Working Draft) の 3.2.1 節 "The request() method"。
  * コールバックが返した Promise が解決するまで、ロックは解放されない。
@@ -435,9 +550,40 @@ export function openStore(): Promise<void> {
 }
 
 /**
+ * 指定したリテンションでストアを開く
+ *
+ * ほかのタブが違う値でエンジンを開いている場合は、そのエンジンの値を使う。
+ */
+async function openWithRetention(maxAgeMs: number | undefined): Promise<Store> {
+  const internal = {
+    segmentIntervalMs: SEGMENT_INTERVAL_MS,
+    compactionMinSegments: COMPACTION_MIN_SEGMENTS,
+    partitionMs: PARTITION_MS,
+  };
+  try {
+    return await Store.open(
+      maxAgeMs === undefined
+        ? { directory: DIRECTORY }
+        : { directory: DIRECTORY, retention: { maxAgeMs } },
+      internal,
+    );
+  } catch (error) {
+    if (
+      maxAgeMs !== undefined &&
+      error instanceof Error &&
+      /retention differs/u.test(error.message)
+    ) {
+      // ほかのタブの設定を引き継ぐ
+      return Store.open({ directory: DIRECTORY }, internal);
+    }
+    throw error;
+  }
+}
+
+/**
  * ストアを開く
  *
- * 失敗した場合は、その内容を画面の状態へ反映し、reject しない。
+ * 失敗した場合は、その内容を画面の状態へ反映し、リジェクトしない。
  * `serializeStoreOperation` の中から呼び出すこと。
  */
 async function openStoreNow(): Promise<void> {
@@ -446,17 +592,24 @@ async function openStoreNow(): Promise<void> {
     await waitForClearToFinish();
     releaseOpenLock = await holdOpenLock();
     storeStatus.value = "opening";
-    opened = await Store.open({
-      directory: DIRECTORY,
-      segmentIntervalMs: SEGMENT_INTERVAL_MS,
-      compactionMinSegments: COMPACTION_MIN_SEGMENTS,
-    });
+    opened = await openWithRetention(
+      retentionMaxAgeMs.value > 0 ? retentionMaxAgeMs.value : undefined,
+    );
+    // ほかのタブのエンジンを共有した場合は、その実効値を画面へ反映する
+    retentionMaxAgeMs.value = opened.retentionMaxAgeMs ?? 0;
+    startupDropsSummary.value = opened.startupDrops;
     opened.onDropped = (dropped): void => {
       droppedRows.value += dropped.rows;
       droppedReasons.value = [dropped.reason, ...droppedReasons.value].slice(
         0,
         DROPPED_REASONS_LIMIT,
       );
+    };
+    opened.onRetentionDrop = (): void => {
+      retentionDrops.value += 1;
+    };
+    opened.onRetentionDropFailed = (): void => {
+      retentionDropFailures.value += 1;
     };
     // テーブルを取得できてから、開いたストアとして扱う
     const openedTable = opened.jsonTable(TABLE, SCHEMA);
@@ -511,6 +664,9 @@ async function closeStoreNow(): Promise<void> {
     appendedRows.value = 0;
     droppedRows.value = 0;
     droppedReasons.value = [];
+    retentionDrops.value = 0;
+    retentionDropFailures.value = 0;
+    startupDropsSummary.value = { partitions: 0, segments: 0, bytes: 0n };
     queryResult.value = undefined;
     // 閉じるのに失敗しても解放する。解放しないと、削除するタブは待ち時間を超えて失敗する
     releaseHeldOpenLock();
@@ -619,6 +775,43 @@ export function stopCollecting(): void {
 }
 
 /**
+ * リテンションの期間を変えて、ストアを開き直す
+ *
+ * リテンションはストアを開くときにしか指定できないため、変更には開き直しが必要である。
+ * ほかのタブがストアを開いている間は、そのエンジンの設定と食い違うため変更できない。
+ */
+export function setRetention(maxAgeMs: number): Promise<void> {
+  return run(() =>
+    serializeStoreOperation(async () => {
+      if (maxAgeMs === retentionMaxAgeMs.value) {
+        return;
+      }
+      const previous = retentionMaxAgeMs.value;
+      const wasCollecting = collecting.value;
+      retentionMaxAgeMs.value = maxAgeMs;
+      if (store === undefined) {
+        return;
+      }
+      // 未確定の行を失わないよう、閉じる前に確定する
+      await store.commit();
+      try {
+        await closeStoreNow();
+      } finally {
+        await openStoreNow();
+      }
+      if (store === undefined) {
+        // 開き直せなかった場合は、元の値で戻す
+        retentionMaxAgeMs.value = previous;
+        await openStoreNow();
+      }
+      if (wasCollecting && store !== undefined) {
+        await startCollecting();
+      }
+    }),
+  );
+}
+
+/**
  * これまでに追加した行を、今すぐ確定済みのセグメントとして公開する
  *
  * 自動の確定を待たずにファイルを作りたいときに使う。
@@ -628,6 +821,7 @@ export function commit(): Promise<void> {
     serializeStoreOperation(async () => {
       await store?.commit();
       await refreshSegments();
+      await refreshOpfsEntries();
       await waitForAutoQuery();
       await queryCommitted(activeQuery.value);
     }),
@@ -637,7 +831,8 @@ export function commit(): Promise<void> {
 /**
  * 小さなセグメントを、今すぐまとめて書き直す
  *
- * 自動のコンパクションを待たずに、ファイルをまとめたいときに使う。行は失われず、
+ * 自動のコンパクションを待たずに、ファイルをまとめたいときに使う。コンパクション自体では
+ * 行は失われず、
  * 内容も変わらない。
  */
 export function compact(): Promise<void> {
@@ -645,6 +840,7 @@ export function compact(): Promise<void> {
     serializeStoreOperation(async () => {
       await store?.compact();
       await refreshSegments();
+      await refreshOpfsEntries();
       await waitForAutoQuery();
       await queryCommitted(activeQuery.value);
     }),
@@ -662,6 +858,7 @@ export function executeQuery(): Promise<void> {
     serializeStoreOperation(async () => {
       await store?.commit();
       await refreshSegments();
+      await refreshOpfsEntries();
       await waitForAutoQuery();
       await queryCommitted(queryText.value);
     }),
@@ -686,8 +883,8 @@ export function selectPreset(sql: string): Promise<void> {
 /**
  * 保存したファイルをすべて削除し、空のストアを開き直す
  *
- * @shiguredo/ake には保存したファイルを削除する機能がないため、ストアを閉じてから、OPFS の
- * ストアのディレクトリをまるごと削除する。確定していない行も失われる。
+ * 複数タブの状態を調整する必要があるため、Store.destroy ではなく、すべてのタブがストアを
+ * 閉じてから、OPFS のストアのディレクトリをまるごと削除する。確定していない行も失われる。
  *
  * ストアは複数のタブから開けるため、このサンプルを開いているほかのタブにもストアを閉じて
  * もらい、すべてのタブがストアを閉じてから削除する。ほかのタブは、収集を止めて開き直す。
@@ -747,7 +944,7 @@ function tryClear(): Promise<ClearAttempt> {
  * ほかのタブに知らせてストアを閉じ、ディレクトリを削除してから開き直す
  *
  * ほかのタブが削除している途中であれば、その削除に任せ、このタブは閉じて開き直すだけにする。
- * 削除できなかった場合も、このタブは開き直してから reject する。
+ * 削除できなかった場合も、このタブは開き直してからリジェクトする。
  * `serializeStoreOperation` の中から呼び出すこと。
  */
 async function clearStorageNow(): Promise<void> {
@@ -783,8 +980,7 @@ export function download(segment: SegmentInfo): Promise<void> {
         const url = URL.createObjectURL(file);
         const anchor = document.createElement("a");
         anchor.href = url;
-        // パスの区切りをファイル名に使える文字へ置き換える
-        anchor.download = segment.path.replaceAll("/", "_");
+        anchor.download = `${segment.id.replaceAll("/", "-")}.parquet`;
         anchor.click();
         URL.revokeObjectURL(url);
       } finally {

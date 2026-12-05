@@ -4,10 +4,18 @@
 // 保存したデータの検索や集計は行わない。DuckDB-Wasm などの外部のクエリエンジンを使う。
 
 export { Store } from "./store.ts";
-export type { DroppedRows, Snapshot, StoreOptions } from "./store.ts";
+export type { TableOptions } from "./store.ts";
+export type {
+  DroppedRows,
+  RetentionDrop,
+  RetentionDropFailed,
+  SegmentInfo,
+  Snapshot,
+  StoreOptions,
+} from "./store.ts";
 export type { StorageStatus } from "./persistence.ts";
 export { Table } from "./table.ts";
 export { JsonTable } from "./json.ts";
 export type { JsonColumn, JsonColumnType, JsonSchema } from "./json.ts";
 export type { BatchOf, ColumnType, RowOf, Schema } from "./schema.ts";
-export type { CompactionResult, Compression, SegmentInfo } from "./wasm.ts";
+export type { CompactionResult, Compression, StartupDrops } from "./wasm.ts";

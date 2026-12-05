@@ -21,6 +21,7 @@
 
 import type { FileEntry } from "../wasm.ts";
 import type { StorageBackend } from "./backend.ts";
+import { acquireLock, UNAVAILABLE } from "../lock.ts";
 
 /** パスの区切り文字 */
 const SEPARATOR = "/";
@@ -61,7 +62,7 @@ interface PendingWrite {
 /**
  * メモリに保持する write の上限 (バイト)
  *
- * commit までは write をまとめるが、大きな Row Group を書くときにメモリを保持し続けない
+ * コミットまでは write をまとめるが、大きなローグループを書くときにメモリを保持し続けない
  * よう、この量を超えたらストリームへ書き出す。ストリームを閉じるまでファイルには
  * 反映されないため、耐久性の境界は変わらない。
  */
@@ -80,20 +81,34 @@ function splitPath(path: string): { directories: string[]; name: string } {
 /** OPFS にファイルを保存するストレージ */
 export class OpfsStorage implements StorageBackend {
   readonly #root: FileSystemDirectoryHandle;
+  /** ストアの排他ロックを解放する関数 */
+  readonly #releaseLock: () => void;
   /** 書き込みのために開いているファイル (キーはパス) */
   readonly #openFiles = new Map<string, OpenFile>();
   /** ベンチマーク用: ストリームへ書き出した回数 */
   #streamWriteCalls = 0;
 
-  private constructor(root: FileSystemDirectoryHandle) {
+  private constructor(root: FileSystemDirectoryHandle, releaseLock: () => void) {
     this.#root = root;
+    this.#releaseLock = releaseLock;
   }
 
   /** OPFS の直下にある指定した名前のディレクトリを、ストアのルートとして開く */
   static async open(directory: string): Promise<OpfsStorage> {
-    const origin = await navigator.storage.getDirectory();
-    const root = await origin.getDirectoryHandle(directory, { create: true });
-    return new OpfsStorage(root);
+    // 同じディレクトリを 2 つのエンジンで同時に開くと、連番と .tmp が衝突してセグメントが失われる
+    const releaseLock = await acquireLock(directory);
+    if (releaseLock === UNAVAILABLE) {
+      throw new Error(`store is already open in another worker: directory=${directory}`);
+    }
+    try {
+      const origin = await navigator.storage.getDirectory();
+      const root = await origin.getDirectoryHandle(directory, { create: true });
+      return new OpfsStorage(root, releaseLock);
+    } catch (error) {
+      // 取得に失敗した場合も、ロックを解放して再試行できるようにする
+      releaseLock();
+      throw error;
+    }
   }
 
   /** ベンチマーク用: ストリームへ書き出した回数 */
@@ -163,7 +178,7 @@ export class OpfsStorage implements StorageBackend {
    * バッファしている write をストリームへ書き出す
    *
    * 連続した位置の write は 1 つのバイト列にまとめ、`FileSystemWritableFileStream.write`
-   * の呼び出し回数を減らす。書き込みに失敗した場合は reject し、commit は完了しない。
+   * の呼び出し回数を減らす。書き込みに失敗した場合はリジェクトし、コミットは完了しない。
    */
   async #flush(file: OpenFile): Promise<void> {
     const { stream } = file;
@@ -208,7 +223,7 @@ export class OpfsStorage implements StorageBackend {
         }
         data = combined;
       }
-      // 書き込めなかった場合は reject される。一部だけを書き込んで成功することはない
+      // 書き込めなかった場合はリジェクトされる。一部だけを書き込んで成功することはない
       this.#streamWriteCalls += 1;
       await stream.write({ type: "write", position: start, data });
     }
@@ -269,15 +284,45 @@ export class OpfsStorage implements StorageBackend {
     }
   }
 
-  async close(): Promise<void> {
-    const files = [...this.#openFiles.values()];
-    this.#openFiles.clear();
-    // 確定していないファイルの内容は捨てる。空のファイルが残り、次の起動で片付けられる
-    await Promise.all(
-      files.map(async (file) => {
+  async deleteDirectory(path: string): Promise<void> {
+    const directories = path.split(SEPARATOR);
+    const name = directories.pop();
+    if (name === undefined || name === "") {
+      throw new RangeError(
+        `invalid path: expected a directory path, actual=${JSON.stringify(path)}`,
+      );
+    }
+    const prefix = `${path}${SEPARATOR}`;
+    for (const [openPath, file] of this.#openFiles) {
+      if (openPath.startsWith(prefix)) {
+        this.#openFiles.delete(openPath);
         await file.stream?.abort();
-      }),
-    );
+      }
+    }
+    try {
+      const directory = await this.#directory(directories, false);
+      await directory.removeEntry(name, { recursive: true });
+    } catch (error) {
+      if (error instanceof DOMException && error.name === "NotFoundError") {
+        return;
+      }
+      throw error;
+    }
+  }
+
+  async close(): Promise<void> {
+    try {
+      const files = [...this.#openFiles.values()];
+      this.#openFiles.clear();
+      // 確定していないファイルの内容は捨てる。空のファイルが残り、次の起動で片付けられる
+      await Promise.all(
+        files.map(async (file) => {
+          await file.stream?.abort();
+        }),
+      );
+    } finally {
+      this.#releaseLock();
+    }
   }
 
   /** ディレクトリの中のファイルを再帰的に列挙する */

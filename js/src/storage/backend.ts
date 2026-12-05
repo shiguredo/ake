@@ -7,7 +7,7 @@ import type { FileEntry } from "../wasm.ts";
  *
  * パスはストアのディレクトリからの相対パスであり、区切り文字は `/` である。
  * 途中のディレクトリが存在しない場合は、ストレージが作成する。
- * どの操作も、実行できなかった場合は例外を投げる (Promise を reject する)。
+ * どの操作も、実行できなかった場合は例外を投げる (Promise をリジェクトする)。
  */
 export interface StorageBackend {
   /** ストアにあるすべてのファイルを列挙する */
@@ -28,6 +28,8 @@ export interface StorageBackend {
   readonly read: (path: string) => Promise<Uint8Array>;
   /** ファイルを削除する。対象が存在しない場合は何もしない */
   readonly delete: (path: string) => Promise<void>;
+  /** ディレクトリを再帰的に削除する。対象が存在しない場合は何もしない */
+  readonly deleteDirectory: (path: string) => Promise<void>;
   /** 開いているファイルをすべて閉じる */
   readonly close: () => Promise<void>;
 }

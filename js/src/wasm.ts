@@ -70,11 +70,17 @@ export type WireColumnData = ColumnData | EncodedStringColumn;
 
 /** エンジンの動作設定 */
 export interface EngineOptions {
-  /** セッションの名前。セグメントを置くディレクトリの名前になる */
-  readonly session: string;
-  /** Row Group を出力する目安のサイズ (バイト) */
+  /** パーティションの幅 (ミリ秒) */
+  readonly partitionMs?: number;
+  /** エンジンを起動した実時刻 (エポックミリ秒) */
+  readonly initialWallMs?: number;
+  /** 保持期間 (ミリ秒)。0 の場合は削除しない */
+  readonly retentionMaxAgeMs?: number;
+  /** 実時刻の前方ジャンプとして許容する最大のずれ (ミリ秒) */
+  readonly maxWallJumpMs?: number;
+  /** ローグループを出力する目安のサイズ (バイト) */
   readonly rowGroupTargetBytes: number;
-  /** Row Group を出力する間隔 (ミリ秒) */
+  /** ローグループを出力する間隔 (ミリ秒) */
   readonly rowGroupIntervalMs: number;
   /** セグメントの最大サイズ (バイト) */
   readonly segmentMaxBytes: number;
@@ -86,7 +92,7 @@ export interface EngineOptions {
   readonly compactionMinSegments: number;
   /** ページの圧縮方式 */
   readonly compression: Compression;
-  /** Row Group 単位のカラム統計情報を生成するかどうか */
+  /** ローグループ単位のカラム統計情報を生成するかどうか */
   readonly statistics: boolean;
 }
 
@@ -109,7 +115,22 @@ export type Action =
       readonly to: string;
     }
   | { readonly kind: "delete"; readonly operation: bigint; readonly path: string }
-  | { readonly kind: "read"; readonly operation: bigint; readonly path: string };
+  | { readonly kind: "read"; readonly operation: bigint; readonly path: string }
+  | {
+      readonly kind: "deleteDirectory";
+      readonly operation: bigint;
+      readonly path: string;
+    };
+
+/** 起動時にドロップ待ちだった期限切れデータの概要 */
+export interface StartupDrops {
+  /** 期限切れパーティションの数 */
+  readonly partitions: number;
+  /** セグメントの数 */
+  readonly segments: number;
+  /** セグメントの合計バイト数 */
+  readonly bytes: bigint;
+}
 
 /** エンジンからの通知 */
 export type Notification =
@@ -118,6 +139,8 @@ export type Notification =
       readonly deletedIncompleteSegments: number;
       /** 削除を依頼した、まとめたセグメントに置き換え済みのセグメントの数 */
       readonly deletedSupersededSegments: number;
+      /** 起動時にドロップ待ちだった期限切れデータの概要 */
+      readonly startupDrops: StartupDrops;
     }
   | { readonly kind: "recoveryFailed" }
   | {
@@ -152,6 +175,20 @@ export type Notification =
        * 中止した場合は undefined になる。
        */
       readonly skipped: string | undefined;
+    }
+  | {
+      readonly kind: "partitionDropped";
+      readonly table: string;
+      readonly partitionStartMs: number;
+      readonly segments: number;
+      readonly bytes: bigint;
+    }
+  | {
+      readonly kind: "partitionDropFailed";
+      readonly table: string;
+      readonly partitionStartMs: number;
+      readonly segments: number;
+      readonly bytes: bigint;
     };
 
 /** 確定済みのセグメント (完全な Parquet ファイル) 1 つ分の情報 */
@@ -160,15 +197,17 @@ export interface SegmentInfo {
   readonly path: string;
   /** セグメントが属するテーブルの名前 */
   readonly table: string;
-  /** セグメントを書き込んだセッションの名前 */
-  readonly session: string;
-  /** セッションの中でのセグメントの連番。まとめたセグメントでは、まとめた範囲の最初の連番 */
+  /** パーティションの幅 (ミリ秒) */
+  readonly partitionMs: number;
+  /** パーティションの開始時刻 (エポックミリ秒) */
+  readonly partitionStartMs: number;
+  /** パーティションの中でのセグメントの連番。まとめたセグメントでは、まとめた範囲の最初の連番 */
   readonly sequence: bigint;
   /** まとめた範囲の最後の連番。まとめたセグメントでなければ sequence と同じである */
   readonly lastSequence: bigint;
   /** ファイルサイズ (バイト) */
   readonly bytes: bigint;
-  /** 行数。過去のセッションが書き込んだセグメントでは分からないため undefined になる */
+  /** 行数。過去に書き込まれたセグメントでは分からないため undefined になる */
   readonly rows: bigint | undefined;
 }
 
@@ -346,7 +385,6 @@ export class AkeEngine {
     const engine = call(
       () =>
         new Engine(
-          options.session,
           options.rowGroupTargetBytes,
           options.rowGroupIntervalMs,
           options.segmentMaxBytes,
@@ -355,6 +393,10 @@ export class AkeEngine {
           options.compactionMinSegments,
           COMPRESSION_CODECS[options.compression],
           options.statistics,
+          options.partitionMs ?? 3_600_000,
+          options.initialWallMs ?? Date.now(),
+          options.retentionMaxAgeMs ?? 0,
+          options.maxWallJumpMs ?? 60_000,
         ),
     );
     return new AkeEngine(engine, onPanic);
@@ -373,21 +415,25 @@ export class AkeEngine {
   }
 
   /** 時刻が進んだことを通知する */
-  tick(nowMs: number): void {
+  tick(monotonicMs: number, wallMs: number = monotonicMs): void {
     call(() => {
-      this.#engine.tick(nowMs);
+      this.#engine.tick(monotonicMs, wallMs);
     });
   }
 
   /** テーブルを作り、その ID を返す */
-  createTable(name: string, fields: readonly FieldDefinition[]): number {
+  createTable(
+    name: string,
+    fields: readonly FieldDefinition[],
+    retentionMaxAgeMs?: number,
+  ): number {
     return call(() => {
       const engine = this.#engine;
       engine.schemaClear();
       for (const field of fields) {
         engine.schemaAdd(field.name, COLUMN_TYPES[field.type], field.nullable);
       }
-      return engine.createTable(name);
+      return engine.createTable(name, retentionMaxAgeMs);
     });
   }
 
@@ -424,7 +470,12 @@ export class AkeEngine {
    *
    * `payload` は、テキストの全体を入れる VARIANT のカラムの名前である。
    */
-  createJsonTable(name: string, columns: readonly JsonColumnDefinition[], payload: string): number {
+  createJsonTable(
+    name: string,
+    columns: readonly JsonColumnDefinition[],
+    payload: string,
+    retentionMaxAgeMs?: number,
+  ): number {
     return call(() => {
       const engine = this.#engine;
       engine.jsonMappingClear();
@@ -436,7 +487,7 @@ export class AkeEngine {
           column.nullable,
         );
       }
-      return engine.createJsonTable(name, payload);
+      return engine.createJsonTable(name, payload, retentionMaxAgeMs);
     });
   }
 
@@ -531,6 +582,13 @@ export class AkeEngine {
         case ActionKind.Read: {
           return { kind: "read", operation, path: engine.actionPath() };
         }
+        case ActionKind.DeleteDirectory: {
+          return {
+            kind: "deleteDirectory",
+            operation,
+            path: engine.actionPath(),
+          };
+        }
       }
     });
   }
@@ -582,6 +640,11 @@ export class AkeEngine {
             kind: "ready",
             deletedIncompleteSegments: engine.notificationDeletedSegments(),
             deletedSupersededSegments: engine.notificationSupersededSegments(),
+            startupDrops: {
+              partitions: engine.notificationExpiredPartitions(),
+              segments: engine.notificationExpiredSegments(),
+              bytes: engine.notificationExpiredBytes(),
+            },
           };
         }
         case NotificationKind.RecoveryFailed: {
@@ -622,6 +685,24 @@ export class AkeEngine {
           const skipped = engine.notificationPath();
           return { kind: "compactionFailed", skipped: skipped === "" ? undefined : skipped };
         }
+        case NotificationKind.PartitionDropped: {
+          return {
+            kind: "partitionDropped",
+            table: engine.notificationPartitionTable(),
+            partitionStartMs: engine.notificationPartitionStartMs(),
+            segments: engine.notificationPartitionSegments(),
+            bytes: engine.notificationPartitionBytes(),
+          };
+        }
+        case NotificationKind.PartitionDropFailed: {
+          return {
+            kind: "partitionDropFailed",
+            table: engine.notificationPartitionTable(),
+            partitionStartMs: engine.notificationPartitionStartMs(),
+            segments: engine.notificationPartitionSegments(),
+            bytes: engine.notificationPartitionBytes(),
+          };
+        }
       }
     });
   }
@@ -636,7 +717,8 @@ export class AkeEngine {
         segments.push({
           path: engine.segmentPath(index),
           table: engine.segmentTable(index),
-          session: engine.segmentSession(index),
+          partitionMs: engine.segmentPartitionMs(index),
+          partitionStartMs: engine.segmentPartitionStartMs(index),
           sequence: engine.segmentSequence(index),
           lastSequence: engine.segmentLastSequence(index),
           bytes: engine.segmentBytes(index),

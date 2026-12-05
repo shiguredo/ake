@@ -114,8 +114,20 @@ export type ColumnData = ColumnValues & { readonly validity?: Uint8Array };
 /** 検証済みの値。undefined は NULL を表す */
 type Validated = boolean | number | bigint | string | Uint8Array | undefined;
 
-/** テーブル名・セッション名・ディレクトリ名として使える名前の形式 */
+/** テーブル名・ディレクトリ名として使える名前の形式 */
 const NAME_PATTERN = /^[A-Za-z0-9_-]{1,64}$/u;
+
+/**
+ * Ake が予約しているカラム名
+ *
+ * Ake は保存したデータの一部を内部の情報から復元するため、同名のカラムがあると
+ * ユーザーの値と衝突する。SQL の識別子は大文字小文字を区別しないため、小文字に
+ * 正規化して比較する。
+ */
+export const RESERVED_COLUMN_NAMES: ReadonlySet<string> = new Set([
+  "partition_ms",
+  "partition_start_ms",
+]);
 
 /** NULL を許容するカラムのデータ型の末尾に付ける記号 */
 const NULLABLE_SUFFIX = "?";
@@ -163,7 +175,7 @@ function describe(value: unknown): string {
 }
 
 /**
- * テーブル名・セッション名・ディレクトリ名として使える名前かどうかを検証する
+ * テーブル名・ディレクトリ名として使える名前かどうかを検証する
  *
  * どのストレージでもそのままファイル名として使えるように、
  * 1 文字以上 64 文字以下の ASCII 英数字・`_`・`-` だけを許可する。
@@ -182,6 +194,11 @@ export function fieldsOf(schema: Schema): FieldDefinition[] {
   for (const [name, columnType] of Object.entries(schema)) {
     if (name === "") {
       throw new RangeError("invalid column name: expected a non-empty string, actual=''");
+    }
+    if (RESERVED_COLUMN_NAMES.has(name.toLowerCase())) {
+      throw new RangeError(
+        `invalid column name: name is reserved by Ake: column=${JSON.stringify(name)}`,
+      );
     }
     const text: unknown = columnType;
     const nullable = typeof text === "string" && text.endsWith(NULLABLE_SUFFIX);

@@ -39,3 +39,8 @@ export function encodeStrings(values: readonly string[]): {
   }
   return { data, lengths };
 }
+
+/** 例外をメッセージの文字列にする */
+export function messageOf(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}

@@ -7,11 +7,32 @@ use crate::id::{OperationId, TableId};
 /// `ake` の操作が返すエラー。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Error {
-    /// テーブル名またはセッション名として使えない名前である。
+    /// テーブル名として使えない名前である。
     ///
     /// 1 バイト以上 64 バイト以下の ASCII 英数字・`_`・`-` だけが使える。
     InvalidName {
         /// 拒否した名前。
+        name: String,
+    },
+    /// パーティションの幅が 0 である。
+    InvalidPartitionMs,
+    /// 保持期間がパーティションの幅より短い。
+    RetentionShorterThanPartition {
+        /// 設定された保持期間 (ミリ秒)。
+        max_age_ms: u64,
+        /// パーティションの幅 (ミリ秒)。
+        partition_ms: u64,
+    },
+    /// テーブルごとの保持期間が、ストア全体の保持期間より長い。
+    TableRetentionExceedsStore {
+        /// テーブルに設定された保持期間 (ミリ秒)。
+        max_age_ms: u64,
+        /// ストア全体の保持期間 (ミリ秒)。
+        store_max_age_ms: u64,
+    },
+    /// 保持期間の Hive パーティション列として予約されたカラム名である。
+    ReservedColumnName {
+        /// 拒否したカラム名。
         name: String,
     },
     /// 同じ名前のテーブルが既にある。
@@ -37,7 +58,7 @@ pub enum Error {
     },
     /// テーブルのセグメントの連番を使い切ったため、新しいセグメントを開けない。
     ///
-    /// 連番は符号なし 64 bit 整数であり、同じセッション名で最大の連番を持つセグメントが
+    /// 連番は符号なし 64 bit 整数であり、同じパーティションで最大の連番を持つセグメントが
     /// 既にある場合に発生する。追加しようとしたバッチは取り込まれていない。
     SequenceExhausted {
         /// 連番を使い切ったテーブルの ID。
@@ -119,6 +140,27 @@ impl core::fmt::Display for Error {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             Error::InvalidName { name } => write!(f, "invalid name: name={name:?}"),
+            Error::InvalidPartitionMs => {
+                write!(f, "partition_ms must be greater than zero")
+            }
+            Error::RetentionShorterThanPartition {
+                max_age_ms,
+                partition_ms,
+            } => write!(
+                f,
+                "retention max_age_ms must be greater than or equal to partition_ms: max_age_ms={max_age_ms}, partition_ms={partition_ms}"
+            ),
+            Error::TableRetentionExceedsStore {
+                max_age_ms,
+                store_max_age_ms,
+            } => write!(
+                f,
+                "table retention max_age_ms must be less than or equal to store retention: max_age_ms={max_age_ms}, store_max_age_ms={store_max_age_ms}"
+            ),
+            Error::ReservedColumnName { name } => write!(
+                f,
+                "column name is reserved for retention partitioning: name={name:?}"
+            ),
             Error::DuplicateTable { name } => write!(f, "table already exists: name={name:?}"),
             Error::UnknownTable { table } => write!(f, "unknown table: id={}", table.get()),
             Error::NotReady => write!(f, "engine is not ready"),

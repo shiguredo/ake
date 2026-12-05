@@ -6,6 +6,59 @@
 
 import type { StorageStatus, StoreOptions } from "@shiguredo/ake";
 
+/** テストページだけで使う、内部のパーティション幅を渡すための設定 */
+export interface StoreTestOptions extends StoreOptions {
+  readonly persist?: boolean;
+  readonly compression?: "uncompressed" | "zstd";
+  readonly statistics?: boolean;
+  readonly rowGroupTargetBytes?: number;
+  readonly rowGroupIntervalMs?: number;
+  readonly segmentMaxBytes?: number;
+  readonly segmentIntervalMs?: number;
+  readonly maxPendingIoBytes?: number;
+  readonly compactionMinSegments?: number;
+  readonly tickIntervalMs?: number;
+  readonly batchRows?: number;
+  readonly batchIntervalMs?: number;
+  readonly partitionMs?: number;
+  readonly initialWallMs?: number;
+  readonly maxWallJumpMs?: number;
+}
+
+/** 低レベル API でストアを開くときの設定 */
+export interface LowLevelOptions {
+  readonly directory: string;
+  readonly partitionMs: number;
+  readonly initialWallMs: number;
+  readonly retentionMaxAgeMs: number;
+  readonly maxWallJumpMs?: number;
+  /** deleteDirectory を失敗させるかどうか */
+  readonly failDeleteDirectory?: boolean;
+  /** sync を失敗させるかどうか */
+  readonly failSync?: boolean;
+  /** rename を失敗させるかどうか */
+  readonly failRename?: boolean;
+}
+
+/** 低レベル API の、パスとパーティションを持つセグメント */
+export interface LowLevelSegment {
+  readonly path: string;
+  readonly table: string;
+  readonly partitionMs: string;
+  readonly partitionStartMs: string;
+  readonly sequence: string;
+  readonly bytes: string;
+  readonly rows: string | undefined;
+}
+
+/** 低レベル API のパーティションドロップ */
+export interface LowLevelDrop {
+  readonly table: string;
+  readonly partitionStartMs: string;
+  readonly segments: number;
+  readonly bytes: string;
+}
+
 /** OPFS にあるファイル 1 つ分の情報 */
 export interface OpfsFile {
   readonly path: string;
@@ -14,12 +67,38 @@ export interface OpfsFile {
 
 /** 確定済みのセグメント 1 つ分の情報 (bigint は 10 進の文字列にする) */
 export interface SegmentSummary {
-  readonly path: string;
   readonly table: string;
-  readonly session: string;
+  readonly partitionStartMs: string;
   readonly sequence: string;
   readonly bytes: string;
   readonly rows: string | undefined;
+}
+
+/** 期限切れでドロップしたデータの概要 (bigint は 10 進の文字列にする) */
+export interface RetentionDropSummary {
+  readonly table: string;
+  readonly segments: number;
+  readonly bytes: string;
+  readonly droppedBeforeMs: number;
+}
+
+/** 起動時にドロップ待ちだった期限切れデータの概要 (bigint は 10 進の文字列にする) */
+export interface StartupDropsSummary {
+  readonly partitions: number;
+  readonly segments: number;
+  readonly bytes: string;
+}
+
+/** Hive 形式のディレクトリを DuckDB-Wasm で読むときの設定 */
+export interface QueryHiveOptions {
+  /** 読むストアのディレクトリ */
+  readonly directory: string;
+  /** 読むテーブルの名前 */
+  readonly table: string;
+  /** 実行する SQL。テーブルは t として参照できる */
+  readonly sql: string;
+  /** read_parquet に glob を渡すかどうか。省略した場合は登録したファイルの一覧を渡す */
+  readonly glob?: boolean;
 }
 
 /** クエリの結果の値 (bigint は 10 進の文字列、バイト列は数値の配列にする) */
@@ -51,9 +130,11 @@ export interface WebRtcTally {
 /** テストページが window.akeTest として公開する関数 */
 export interface AkeTestApi {
   /** ストアを開く */
-  readonly openStore: (options: StoreOptions) => Promise<void>;
+  readonly openStore: (options: StoreTestOptions) => Promise<void>;
   /** ストアを閉じる */
   readonly closeStore: () => Promise<void>;
+  /** ストアのディレクトリと、その中のすべてのファイルを削除する */
+  readonly destroyStore: (directory: string) => Promise<void>;
   /** ストレージが永続化されているかどうかと、容量の見積もりを取得する */
   readonly storageStatus: () => Promise<StorageStatus>;
   /**
@@ -67,6 +148,18 @@ export interface AkeTestApi {
     start: number,
     count: number,
     useBatch: boolean,
+  ) => void;
+  /**
+   * テーブルごとの保持期間を指定して、行番号から決まる値を持つ行を追加する
+   *
+   * 引数の意味は appendSampleRows と同じであり、最後の引数がそのテーブルの保持期間 (ミリ秒) である。
+   */
+  readonly appendSampleRowsWithRetention: (
+    table: string,
+    start: number,
+    count: number,
+    useBatch: boolean,
+    retentionMaxAgeMs: number,
   ) => void;
   /**
    * NULL を許容するカラムを持つテーブルに、行番号から決まる値を持つ行を追加する
@@ -100,6 +193,18 @@ export interface AkeTestApi {
   readonly compact: () => Promise<{ readonly compacted: number; readonly replaced: number }>;
   /** 確定済みのセグメントの一覧を取得する */
   readonly snapshot: () => Promise<SegmentSummary[]>;
+  /** 期限切れでドロップしたデータの一覧を返す */
+  readonly retentionDrops: () => readonly RetentionDropSummary[];
+  /** 起動時にドロップ待ちだった期限切れデータの概要を返す */
+  readonly startupDrops: () => StartupDropsSummary;
+  /** テーブルの作成に失敗したときの通知を返す */
+  readonly tableErrors: () => readonly { readonly name: string; readonly message: string }[];
+  /**
+   * Hive 形式の時間パーティションを DuckDB-Wasm で読み、SQL を実行する
+   *
+   * SQL の中では、テーブルの全 Parquet ファイルを `t` という名前のビューとして参照できる。
+   */
+  readonly queryHive: (options: QueryHiveOptions) => Promise<QueryRow[]>;
   /**
    * テーブルの確定済みのセグメントを DuckDB-Wasm に登録し、SQL を実行する
    *
@@ -124,10 +229,46 @@ export interface AkeTestApi {
   readonly loopbackAvailable: () => Promise<boolean>;
   /** ループバックの WebRTC 接続を張り、getStats() の結果をテーブル webrtc-stats へ溜める */
   readonly collectWebRtcStats: (options: WebRtcCollectOptions) => Promise<WebRtcTally>;
+  /** 低レベル API でエンジンを起動する */
+  readonly openLowLevel: (options: LowLevelOptions) => Promise<void>;
+  /** 低レベル API のテーブルへ行を追加する */
+  readonly appendLowLevelRows: (count: number) => Promise<void>;
+  /** 低レベル API でコミットする */
+  readonly commitLowLevel: () => Promise<void>;
+  /** 低レベル API へ時刻を通知し、I/O を進める */
+  readonly tickLowLevel: (monotonicMs: number, wallMs: number) => Promise<void>;
+  /** 低レベル API でコンパクションする */
+  readonly compactLowLevel: () => Promise<{
+    readonly compacted: number;
+    readonly replaced: number;
+  }>;
+  /** 低レベル API のセグメント一覧を返す */
+  readonly snapshotLowLevel: () => readonly LowLevelSegment[];
+  /** 低レベル API のパーティションドロップを返す */
+  readonly dropsLowLevel: () => readonly LowLevelDrop[];
+  /** 低レベル API のパーティションドロップの失敗を返す */
+  readonly failuresLowLevel: () => readonly LowLevelDropFailure[];
+  /** 低レベル API の deleteDirectory の失敗を切り替える */
+  readonly setLowLevelFailDeleteDirectory: (fail: boolean) => void;
+  /** 低レベル API で観測したセグメントの失敗を返す */
+  readonly segmentFailuresLowLevel: () => readonly LowLevelSegmentFailure[];
+  /** 低レベル API を閉じる */
+  readonly closeLowLevel: () => Promise<void>;
 }
 
 declare global {
   interface Window {
     akeTest: AkeTestApi;
   }
+}
+/** 低レベル API で観測したパーティションドロップの失敗 */
+export interface LowLevelDropFailure {
+  readonly table: string;
+  readonly partitionStartMs: string;
+  readonly segments: number;
+  readonly bytes: string;
+}
+/** 低レベル API で観測したセグメントの失敗 */
+export interface LowLevelSegmentFailure {
+  readonly path: string;
 }

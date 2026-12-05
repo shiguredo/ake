@@ -30,7 +30,7 @@ const GROUP_SIZE: usize = 8;
 /// # Panics
 ///
 /// エンコード後の長さが 32 bit に収まらない場合はパニックする。
-/// エンコーダーが Row Group のサイズを制限しているため、そのような入力は渡されない。
+/// エンコーダーがローグループのサイズを制限しているため、そのような入力は渡されない。
 pub(crate) fn encode_definition_levels(validity: &[bool], out: &mut Vec<u8>) {
     let length_position = out.len();
     out.extend_from_slice(&[0; LENGTH_PREFIX_LEN]);

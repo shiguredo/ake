@@ -8,7 +8,7 @@
 #![no_main]
 
 use ake::action::Action;
-use ake::config::EngineConfig;
+use ake::config::{EngineConfig, Retention};
 use ake::engine::Engine;
 use ake::error::Error;
 use ake::event::{Event, FileEntry};
@@ -29,6 +29,10 @@ enum Operation {
         rows: u8,
     },
     Tick(u32),
+    TickWall {
+        monotonic_delta: u32,
+        wall_ms: u64,
+    },
     Commit,
     /// コンパクションを始める
     Compact,
@@ -54,7 +58,8 @@ enum Operation {
 /// fuzz 入力。
 #[derive(Debug, Arbitrary)]
 struct FuzzInput {
-    session: String,
+    partition_ms: u16,
+    retention_max_age_ms: u16,
     row_group_target_bytes: u16,
     row_group_interval_ms: u16,
     segment_max_bytes: u16,
@@ -82,7 +87,13 @@ fn entries(files: Vec<(String, u32)>) -> Vec<FileEntry> {
 }
 
 fuzz_target!(|input: FuzzInput| {
-    let mut config = EngineConfig::new(input.session);
+    let mut config = EngineConfig::new();
+    config.partition_ms = u64::from(input.partition_ms);
+    if input.retention_max_age_ms > 0 {
+        config.retention = Some(Retention {
+            max_age_ms: u64::from(input.retention_max_age_ms),
+        });
+    }
     config.row_group_target_bytes = usize::from(input.row_group_target_bytes);
     config.row_group_interval_ms = u64::from(input.row_group_interval_ms);
     config.segment_max_bytes = u64::from(input.segment_max_bytes);
@@ -121,6 +132,16 @@ fuzz_target!(|input: FuzzInput| {
             Operation::Tick(delta) => {
                 now_ms += u64::from(delta);
                 check(engine.handle_event(Event::Tick { now_ms }));
+            }
+            Operation::TickWall {
+                monotonic_delta,
+                wall_ms,
+            } => {
+                now_ms += u64::from(monotonic_delta);
+                check(engine.handle_event(Event::TickWall {
+                    monotonic_ms: now_ms,
+                    wall_ms,
+                }));
             }
             Operation::Commit => {
                 check(engine.commit());

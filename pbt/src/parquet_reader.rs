@@ -46,7 +46,7 @@ pub struct ChunkStatistics {
     pub min_max: Option<(Vec<u8>, Vec<u8>)>,
 }
 
-/// 読み戻した、Row Group の中のカラム 1 つ分の情報。
+/// 読み戻した、ローグループの中のカラム 1 つ分の情報。
 ///
 /// Variant のカラムは 2 つの葉のカラム (`metadata` と `value`) の Column Chunk からなる。
 /// 統計情報・圧縮方式・Data Page の数は、2 つの Column Chunk で一致していることを
@@ -76,7 +76,7 @@ pub struct ParquetFile {
     pub nullable: Vec<bool>,
     /// Footer に記録されている総行数。
     pub num_rows: u64,
-    /// Row Group ごとの、カラムの並び。
+    /// ローグループごとの、カラムの並び。
     pub row_groups: Vec<Vec<Chunk>>,
 }
 
@@ -282,7 +282,7 @@ pub fn read(bytes: Vec<u8>) -> Result<ParquetFile, Box<dyn std::error::Error>> {
             }
         }
         if row_group.metadata().num_rows() as usize != columns.first().map_or(0, Vec::len) {
-            return Err("Row Group の行数がメタデータと一致しない".into());
+            return Err("ローグループの行数がメタデータと一致しない".into());
         }
 
         let mut chunks = Vec::new();

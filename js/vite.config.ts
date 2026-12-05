@@ -104,7 +104,10 @@ function akeAssetPlugin(): {
 export default defineConfig({
   // ===== 配布用のビルド (vp pack) =====
   pack: {
-    entry: resolve(import.meta.dirname, "src/index.ts"),
+    entry: [
+      resolve(import.meta.dirname, "src/index.ts"),
+      resolve(import.meta.dirname, "src/api/index.ts"),
+    ],
     format: ["esm"],
     outDir: "dist",
     dts: true,

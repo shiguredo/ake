@@ -220,7 +220,7 @@ test("収集中のタブがあるときに別のタブから削除すると、�
     test.skip(!(await loopbackAvailable(collector)), "ICE の候補を収集できない環境がある");
 
     // 確定済みのセグメントと、確定していない行の両方がある状態で削除する
-    const pathsBeforeClear = await collectAndCommit(collector);
+    await collectAndCommit(collector);
 
     // 取り消せない操作のため、確認のダイアログが表示される。これを許可する
     page.once("dialog", (dialog) => {
@@ -242,22 +242,19 @@ test("収集中のタブがあるときに別のタブから削除すると、�
       (state) => isSettled(state) && !state.collecting && state.segmentPaths.length === 0,
     );
     const remaining = await listStoreFiles(page);
-    for (const path of pathsBeforeClear) {
-      assert.ok(!remaining.includes(path), `削除前のセグメントが OPFS に残っている: ${path}`);
-    }
+    assert.deepEqual(remaining, [], "削除後に OPFS のファイルが残っている");
 
-    // 開き直したストアに、もう一度溜められる。新しいセグメントは OPFS に実在する
+    // 開き直したストアに、もう一度溜められる。新しいセグメントは OPFS に実在する。
+    // ID は partition と連番から作るため、ストアを作り直すと削除前と同じ値になり得る。
+    // そのため、ID ではなく、表示中のセグメント数と OPFS のファイル数の一致で確かめる
     const pathsAfterClear = await collectAndCommit(collector);
-    for (const path of pathsAfterClear) {
-      assert.ok(
-        !pathsBeforeClear.includes(path),
-        `削除前と同じパスのセグメントが表示されている: ${path}`,
-      );
-    }
+    assert.ok(pathsAfterClear.length > 0, "新しいセグメントが表示されていない");
     const stored = await listStoreFiles(collector);
-    for (const path of pathsAfterClear) {
-      assert.ok(stored.includes(path), `確定済みのセグメントが OPFS にない: ${path}`);
-    }
+    assert.equal(
+      stored.filter((path) => path.endsWith(".parquet")).length,
+      pathsAfterClear.length,
+      "表示中のセグメント数と OPFS のファイル数が一致しない",
+    );
 
     // 削除したタブも同じストアを開いており、新しいセグメントを表示する。
     // どちらのタブでも、行を捨てず、失敗も表示していない

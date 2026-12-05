@@ -55,7 +55,7 @@ pub(crate) fn variant_encoded_len(
 /// # Panics
 ///
 /// 長さが 32 bit に収まらないバイト列が含まれる場合はパニックする。
-/// エンコーダーが Row Group のサイズを制限しているため、そのような値は渡されない。
+/// エンコーダーがローグループのサイズを制限しているため、そのような値は渡されない。
 pub(crate) fn encode_variant(
     values: &[VariantValue],
     validity: Option<&[bool]>,
@@ -108,7 +108,7 @@ pub(crate) fn encoded_len(column: &Column) -> usize {
 /// # Panics
 ///
 /// 長さが 32 bit に収まらない可変長の値が含まれる場合はパニックする。
-/// エンコーダーが Row Group のサイズを制限しているため、そのような値は渡されない。
+/// エンコーダーがローグループのサイズを制限しているため、そのような値は渡されない。
 ///
 /// Variant のカラムを渡した場合もパニックする。Variant は 2 つの葉のカラムに分けて書くため、
 /// [`encode_variant`] を使うこと。

@@ -4,12 +4,13 @@
 //! テストでは、操作を 1 つずつ取り出して結果を個別に通知する。
 
 mod compaction;
+mod retention;
 
 #[path = "../helpers/memory_storage.rs"]
 mod memory_storage;
 
 use ake::action::Action;
-use ake::config::EngineConfig;
+use ake::config::{EngineConfig, Retention};
 use ake::engine::Engine;
 use ake::error::Error;
 use ake::event::Event;
@@ -18,9 +19,6 @@ use ake::notification::Notification;
 use ake::parquet::column::{Column, ColumnBatch};
 use ake::parquet::schema::{DataType, Field, Schema};
 use memory_storage::MemoryStorage;
-
-/// テストで使うセッション名。
-const SESSION: &str = "session-1";
 
 /// `value` (INT64) だけを持つスキーマを作る。
 fn schema() -> Schema {
@@ -42,6 +40,9 @@ fn ready_engine(config: EngineConfig) -> (Engine, MemoryStorage) {
         Some(Notification::Ready {
             deleted_incomplete_segments: 0,
             deleted_superseded_segments: 0,
+            expired_partitions: 0,
+            expired_segments: 0,
+            expired_bytes: 0,
         })
     );
     (engine, storage)
@@ -74,7 +75,7 @@ fn fail_next(engine: &mut Engine) -> Action {
 /// 復旧が完了するまでは操作を受け付けず、完了後は受け付ける。
 #[test]
 fn engine_is_not_ready_until_recovery_completes() {
-    let mut engine = Engine::new(EngineConfig::new(SESSION)).expect("設定は正しい");
+    let mut engine = Engine::new(EngineConfig::new()).expect("設定は正しい");
     assert_eq!(engine.create_table("clock", schema()), Err(Error::NotReady));
     assert_eq!(engine.commit(), Err(Error::NotReady));
 
@@ -91,6 +92,9 @@ fn engine_is_not_ready_until_recovery_completes() {
         vec![Notification::Ready {
             deleted_incomplete_segments: 0,
             deleted_superseded_segments: 0,
+            expired_partitions: 0,
+            expired_segments: 0,
+            expired_bytes: 0,
         }]
     );
     engine
@@ -101,7 +105,7 @@ fn engine_is_not_ready_until_recovery_completes() {
 /// 列挙に失敗するとエンジンは利用できなくなる。
 #[test]
 fn recovery_failure_makes_engine_unusable() {
-    let mut engine = Engine::new(EngineConfig::new(SESSION)).expect("設定は正しい");
+    let mut engine = Engine::new(EngineConfig::new()).expect("設定は正しい");
     fail_next(&mut engine);
     assert_eq!(
         notifications(&mut engine),
@@ -113,7 +117,7 @@ fn recovery_failure_makes_engine_unusable() {
 /// 列挙の成功を結果のない形式で通知すると拒否され、正しい形式で通知し直せる。
 #[test]
 fn list_result_must_carry_entries() {
-    let mut engine = Engine::new(EngineConfig::new(SESSION)).expect("設定は正しい");
+    let mut engine = Engine::new(EngineConfig::new()).expect("設定は正しい");
     let action = engine.poll_action().expect("列挙が依頼される");
     let operation = action.operation();
     assert_eq!(
@@ -133,6 +137,9 @@ fn list_result_must_carry_entries() {
         vec![Notification::Ready {
             deleted_incomplete_segments: 0,
             deleted_superseded_segments: 0,
+            expired_partitions: 0,
+            expired_segments: 0,
+            expired_bytes: 0,
         }]
     );
 }
@@ -140,7 +147,7 @@ fn list_result_must_carry_entries() {
 /// 列挙の結果の形式の通知は、列挙以外の操作と依頼していない操作に対しては拒否される。
 #[test]
 fn listed_event_is_rejected_for_other_operations() {
-    let (mut engine, mut storage) = ready_engine(EngineConfig::new(SESSION));
+    let (mut engine, mut storage) = ready_engine(EngineConfig::new());
     let table = engine.create_table("clock", schema()).expect("作成できる");
     engine.append(table, &batch(1)).expect("追加できる");
     let commit = engine.commit().expect("コミットできる");
@@ -175,21 +182,11 @@ fn listed_event_is_rejected_for_other_operations() {
     );
 }
 
-/// ファイル名として安全でないセッション名とテーブル名は拒否される。
+/// テーブル名として安全でない名前は拒否される。
 #[test]
 fn invalid_names_are_rejected() {
-    for name in ["", "a/b", "..", "a b", "日本語", &"x".repeat(65)] {
-        assert_eq!(
-            Engine::new(EngineConfig::new(name)).err(),
-            Some(Error::InvalidName {
-                name: name.to_string()
-            }),
-            "セッション名 {name:?} が受理された"
-        );
-    }
-
-    let (mut engine, _) = ready_engine(EngineConfig::new(SESSION));
-    for name in ["", "a/b", "..", "a.b"] {
+    let (mut engine, _) = ready_engine(EngineConfig::new());
+    for name in ["", "a/b", "..", "a.b", "a b"] {
         assert_eq!(
             engine.create_table(name, schema()),
             Err(Error::InvalidName {
@@ -207,7 +204,7 @@ fn invalid_names_are_rejected() {
 /// 同じ名前のテーブルと、存在しないテーブルへの追加は拒否される。
 #[test]
 fn duplicate_and_unknown_tables_are_rejected() {
-    let (mut engine, _) = ready_engine(EngineConfig::new(SESSION));
+    let (mut engine, _) = ready_engine(EngineConfig::new());
     let table = engine.create_table("clock", schema()).expect("作成できる");
     assert_eq!(
         engine.create_table("clock", schema()),
@@ -226,7 +223,7 @@ fn duplicate_and_unknown_tables_are_rejected() {
 /// スキーマに合わないバッチは拒否され、ファイルは作られない。
 #[test]
 fn mismatched_batch_is_rejected() {
-    let (mut engine, mut storage) = ready_engine(EngineConfig::new(SESSION));
+    let (mut engine, mut storage) = ready_engine(EngineConfig::new());
     let table = engine.create_table("clock", schema()).expect("作成できる");
     let wrong = ColumnBatch::new(vec![Column::int32(vec![1])]).expect("バッチは正しい");
     assert!(matches!(
@@ -247,15 +244,15 @@ fn mismatched_batch_is_rejected() {
 /// コミットは「作成 → 書き込み → 同期 → 名前の変更」を、前の段階の成功を待ってから進める。
 #[test]
 fn commit_publishes_segment_step_by_step() {
-    let (mut engine, mut storage) = ready_engine(EngineConfig::new(SESSION));
+    let (mut engine, mut storage) = ready_engine(EngineConfig::new());
     let table = engine.create_table("clock", schema()).expect("作成できる");
     engine.append(table, &batch(10)).expect("追加できる");
     // 目安のサイズに達していないため、追加しただけでは何も依頼されない
     assert_eq!(engine.poll_action(), None);
 
     let commit = engine.commit().expect("コミットできる");
-    let incomplete = "tables/clock/session-1/000000.parquet.tmp";
-    let published = "tables/clock/session-1/000000.parquet";
+    let incomplete = "tables/clock/partition_ms=3600000/partition_start_ms=0/000000.parquet.tmp";
+    let published = "tables/clock/partition_ms=3600000/partition_start_ms=0/000000.parquet";
 
     // 作成と書き込みはまとめて依頼されるが、同期は書き込みの成功を待つ
     let create = engine.poll_action().expect("作成が依頼される");
@@ -293,7 +290,8 @@ fn commit_publishes_segment_step_by_step() {
     };
     assert_eq!(segment.path, published);
     assert_eq!(segment.table, "clock");
-    assert_eq!(segment.session, SESSION);
+    assert_eq!(segment.partition_ms, 3_600_000);
+    assert_eq!(segment.partition_start_ms, 0);
     assert_eq!(segment.sequence, 0);
     assert_eq!(segment.num_rows, Some(10));
     assert_eq!(sealed[1], Notification::CommitCompleted { commit });
@@ -311,7 +309,7 @@ fn commit_publishes_segment_step_by_step() {
 /// 書き込みに失敗したセグメントは公開されずに破棄され、コミットは失敗する。
 #[test]
 fn write_failure_discards_segment_and_fails_commit() {
-    let (mut engine, mut storage) = ready_engine(EngineConfig::new(SESSION));
+    let (mut engine, mut storage) = ready_engine(EngineConfig::new());
     let table = engine.create_table("clock", schema()).expect("作成できる");
     engine.append(table, &batch(10)).expect("追加できる");
     let commit = engine.commit().expect("コミットできる");
@@ -321,7 +319,7 @@ fn write_failure_discards_segment_and_fails_commit() {
     let write = fail_next(&mut engine);
     assert!(matches!(write, Action::Write { .. }));
 
-    let incomplete = "tables/clock/session-1/000000.parquet.tmp";
+    let incomplete = "tables/clock/partition_ms=3600000/partition_start_ms=0/000000.parquet.tmp";
     assert_eq!(
         notifications(&mut engine),
         vec![
@@ -353,15 +351,15 @@ fn write_failure_discards_segment_and_fails_commit() {
     assert!(
         storage
             .files
-            .contains_key("tables/clock/session-1/000001.parquet")
+            .contains_key("tables/clock/partition_ms=3600000/partition_start_ms=0/000001.parquet")
     );
 }
 
 /// コミット前に破棄されたセグメントがあると、次のコミットは失敗として報告される。
 #[test]
 fn segment_failure_before_commit_fails_next_commit() {
-    let mut config = EngineConfig::new(SESSION);
-    // 追加のたびに Row Group が書き出されるようにする
+    let mut config = EngineConfig::new();
+    // 追加のたびにローグループが書き出されるようにする
     config.row_group_target_bytes = 1;
     let (mut engine, mut storage) = ready_engine(config);
     let table = engine.create_table("clock", schema()).expect("作成できる");
@@ -373,7 +371,8 @@ fn segment_failure_before_commit_fails_next_commit() {
         notifications(&mut engine),
         vec![Notification::SegmentFailed {
             table,
-            path: "tables/clock/session-1/000000.parquet.tmp".to_string(),
+            path: "tables/clock/partition_ms=3600000/partition_start_ms=0/000000.parquet.tmp"
+                .to_string(),
             lost_rows: 5,
         }]
     );
@@ -397,79 +396,73 @@ fn segment_failure_before_commit_fails_next_commit() {
 /// 起動時に不完全なセグメントを削除し、確定済みのセグメントを一覧に加え、連番を引き継ぐ。
 #[test]
 fn recovery_deletes_incomplete_segments_and_continues_numbering() {
+    let old = "tables/clock/partition_ms=3600000/partition_start_ms=0/000000.parquet";
+    let current = "tables/clock/partition_ms=3600000/partition_start_ms=3600000/000000.parquet";
+    let current_incomplete =
+        "tables/clock/partition_ms=3600000/partition_start_ms=3600000/000001.parquet.tmp";
+    let audio_incomplete =
+        "tables/audio/partition_ms=3600000/partition_start_ms=0/000007.parquet.tmp";
+    let notes = "tables/clock/partition_ms=3600000/partition_start_ms=3600000/notes.txt";
+    let backup = "backup/clock/partition_ms=3600000/partition_start_ms=3600000/000009.parquet.tmp";
+    let other = "other/000000.parquet";
+    let plus = "tables/clock/partition_ms=3600000/partition_start_ms=3600000/+00009.parquet.tmp";
+    let dot = "tables/clock/partition_ms=3600000/partition_start_ms=3600000/.parquet.tmp";
     let mut storage = MemoryStorage::new();
     for path in [
-        "tables/clock/session-1/000000.parquet",
-        "tables/clock/session-1/000001.parquet.tmp",
-        "tables/clock/session-0/000000.parquet",
-        "tables/audio/session-0/000007.parquet.tmp",
-        // セグメントの形式に合わないファイルには触れない
-        "tables/clock/session-1/notes.txt",
-        "other/000000.parquet",
-        // 書き込み中のセグメントに似た名前でも、形式に合わなければ削除しない。
-        // 順に、ルートが違う・セッション名に使えない文字がある・連番に符号がある・連番がない
-        "backup/clock/session-1/000009.parquet.tmp",
-        "tables/clock/bad session/000009.parquet.tmp",
-        "tables/clock/session-1/+00009.parquet.tmp",
-        "tables/clock/session-1/.parquet.tmp",
+        old,
+        current,
+        current_incomplete,
+        audio_incomplete,
+        notes,
+        other,
+        backup,
+        plus,
+        dot,
     ] {
         storage.files.insert(path.to_string(), b"dummy".to_vec());
     }
 
-    let mut engine = Engine::new(EngineConfig::new(SESSION)).expect("設定は正しい");
+    let mut engine = Engine::new(EngineConfig::new()).expect("設定は正しい");
     storage.run(&mut engine);
     assert_eq!(
         notifications(&mut engine),
         vec![Notification::Ready {
             deleted_incomplete_segments: 2,
             deleted_superseded_segments: 0,
+            expired_partitions: 0,
+            expired_segments: 0,
+            expired_bytes: 0,
         }]
     );
+    // 旧レイアウトではないが、形式に合わないファイルには触れない
     assert_eq!(
         storage.files.keys().map(String::as_str).collect::<Vec<_>>(),
-        vec![
-            "backup/clock/session-1/000009.parquet.tmp",
-            "other/000000.parquet",
-            "tables/clock/bad session/000009.parquet.tmp",
-            "tables/clock/session-0/000000.parquet",
-            "tables/clock/session-1/+00009.parquet.tmp",
-            "tables/clock/session-1/.parquet.tmp",
-            "tables/clock/session-1/000000.parquet",
-            "tables/clock/session-1/notes.txt",
-        ]
+        vec![backup, other, old, plus, dot, current, notes]
     );
     let paths: Vec<&str> = engine
         .segments()
         .iter()
         .map(|segment| segment.path.as_str())
         .collect();
-    assert_eq!(
-        paths,
-        vec![
-            "tables/clock/session-0/000000.parquet",
-            "tables/clock/session-1/000000.parquet",
-        ]
-    );
+    assert_eq!(paths, vec![old, current]);
     assert_eq!(engine.segments()[0].num_rows, None);
     assert_eq!(engine.segments()[0].num_bytes, 5);
 
-    // 同じセッション名で使用済みの連番 (不完全だった 000001 を含む) の続きから始まる。
+    // 同じパーティションで使用済みの連番 (不完全だった 000001 を含む) の続きから始まる。
     // 形式に合わないファイルの名前に含まれる数字 (000009) は、連番として数えない
     let table = engine.create_table("clock", schema()).expect("作成できる");
     engine.append(table, &batch(1)).expect("追加できる");
     engine.commit().expect("コミットできる");
     storage.run(&mut engine);
-    assert!(
-        storage
-            .files
-            .contains_key("tables/clock/session-1/000002.parquet")
-    );
+    assert!(storage.files.contains_key(
+        "tables/clock/partition_ms=3600000/partition_start_ms=3600000/000002.parquet"
+    ));
 }
 
-/// 時刻の経過で Row Group が書き出され、セグメントがローテーションされる。
+/// 時刻の経過でローグループが書き出され、セグメントがローテーションされる。
 #[test]
 fn tick_flushes_row_group_and_rotates_segment() {
-    let mut config = EngineConfig::new(SESSION);
+    let mut config = EngineConfig::new();
     config.row_group_interval_ms = 1_000;
     config.segment_interval_ms = 5_000;
     let (mut engine, mut storage) = ready_engine(config);
@@ -488,9 +481,9 @@ fn tick_flushes_row_group_and_rotates_segment() {
     assert_eq!(engine.poll_action(), None);
     tick(&mut engine, 11_000);
     storage.run(&mut engine);
-    let incomplete = "tables/clock/session-1/000000.parquet.tmp";
+    let incomplete = "tables/clock/partition_ms=3600000/partition_start_ms=0/000000.parquet.tmp";
     let flushed = storage.files[incomplete].len();
-    assert!(flushed > 4, "Row Group が書き出されていない");
+    assert!(flushed > 4, "ローグループが書き出されていない");
     assert_eq!(engine.poll_notification(), None);
 
     // バッファが空の間は、時間が経っても書き出しは起きない
@@ -506,7 +499,11 @@ fn tick_flushes_row_group_and_rotates_segment() {
         matches!(&sealed[..], [Notification::SegmentSealed { segment }] if segment.num_rows == Some(6)),
         "ローテーションで公開されていない: {sealed:?}"
     );
-    assert!(storage.files["tables/clock/session-1/000000.parquet"].len() > flushed);
+    assert!(
+        storage.files["tables/clock/partition_ms=3600000/partition_start_ms=0/000000.parquet"]
+            .len()
+            > flushed
+    );
 
     // 次の追加は新しいセグメントに入る
     engine.append(table, &batch(1)).expect("追加できる");
@@ -515,14 +512,14 @@ fn tick_flushes_row_group_and_rotates_segment() {
     assert!(
         storage
             .files
-            .contains_key("tables/clock/session-1/000001.parquet")
+            .contains_key("tables/clock/partition_ms=3600000/partition_start_ms=0/000001.parquet")
     );
 }
 
 /// セグメントが最大サイズに達すると、コミットなしで確定して次のセグメントへ移る。
 #[test]
 fn full_segment_is_rotated() {
-    let mut config = EngineConfig::new(SESSION);
+    let mut config = EngineConfig::new();
     config.row_group_target_bytes = 1;
     config.segment_max_bytes = 1;
     let (mut engine, mut storage) = ready_engine(config);
@@ -546,13 +543,13 @@ fn full_segment_is_rotated() {
 /// 完了していない書き込みが上限を超えている間は追加が拒否され、完了すれば再び追加できる。
 #[test]
 fn backpressure_rejects_append_until_writes_complete() {
-    let mut config = EngineConfig::new(SESSION);
+    let mut config = EngineConfig::new();
     config.row_group_target_bytes = 1;
     config.max_pending_io_bytes = 16;
     let (mut engine, mut storage) = ready_engine(config);
     let table = engine.create_table("clock", schema()).expect("作成できる");
 
-    // 最初の追加で Row Group の書き込みが依頼され、完了待ちのバイト数が上限を超える
+    // 最初の追加でローグループの書き込みが依頼され、完了待ちのバイト数が上限を超える
     engine.append(table, &batch(100)).expect("追加できる");
     let pending_bytes = engine.pending_io_bytes();
     assert!(pending_bytes > 16);
@@ -572,7 +569,7 @@ fn backpressure_rejects_append_until_writes_complete() {
 /// 同じ操作の結果を 2 度通知すると拒否され、状態は変化しない。
 #[test]
 fn duplicate_completion_is_rejected() {
-    let (mut engine, mut storage) = ready_engine(EngineConfig::new(SESSION));
+    let (mut engine, mut storage) = ready_engine(EngineConfig::new());
     let table = engine.create_table("clock", schema()).expect("作成できる");
     engine.append(table, &batch(1)).expect("追加できる");
     let commit = engine.commit().expect("コミットできる");
@@ -600,7 +597,7 @@ fn duplicate_completion_is_rejected() {
 /// コミットの ID は依頼のたびに異なり、公開すべきものがなければただちに完了する。
 #[test]
 fn empty_commit_completes_immediately() {
-    let (mut engine, _) = ready_engine(EngineConfig::new(SESSION));
+    let (mut engine, _) = ready_engine(EngineConfig::new());
     let first = engine.commit().expect("コミットできる");
     let second = engine.commit().expect("コミットできる");
     assert_eq!(first, CommitId::new(0));
@@ -618,7 +615,7 @@ fn empty_commit_completes_immediately() {
 /// 行のない追加と拒否された追加はセグメントを開かず、連番も進めない。
 #[test]
 fn rowless_append_does_not_open_segment() {
-    let mut config = EngineConfig::new(SESSION);
+    let mut config = EngineConfig::new();
     config.segment_interval_ms = 5_000;
     let (mut engine, mut storage) = ready_engine(config);
     let table = engine.create_table("clock", schema()).expect("作成できる");
@@ -660,7 +657,7 @@ fn rowless_append_does_not_open_segment() {
     storage.run(&mut engine);
     assert_eq!(
         storage.files.keys().map(String::as_str).collect::<Vec<_>>(),
-        vec!["tables/clock/session-1/000000.parquet"]
+        vec!["tables/clock/partition_ms=3600000/partition_start_ms=0/000000.parquet"]
     );
 }
 
@@ -669,20 +666,25 @@ fn rowless_append_does_not_open_segment() {
 fn exhausted_sequence_rejects_append_without_overwriting() {
     let mut storage = MemoryStorage::new();
     // u64 の最大値と、その 1 つ手前を連番に持つ確定済みのセグメント
-    let last = "tables/clock/session-1/18446744073709551615.parquet";
-    let second_to_last = "tables/audio/session-1/18446744073709551614.parquet";
+    let last =
+        "tables/clock/partition_ms=3600000/partition_start_ms=0/18446744073709551615.parquet";
+    let second_to_last =
+        "tables/audio/partition_ms=3600000/partition_start_ms=0/18446744073709551614.parquet";
     storage.files.insert(last.to_string(), b"sealed".to_vec());
     storage
         .files
         .insert(second_to_last.to_string(), b"sealed".to_vec());
 
-    let mut engine = Engine::new(EngineConfig::new(SESSION)).expect("設定は正しい");
+    let mut engine = Engine::new(EngineConfig::new()).expect("設定は正しい");
     storage.run(&mut engine);
     assert_eq!(
         notifications(&mut engine),
         vec![Notification::Ready {
             deleted_incomplete_segments: 0,
             deleted_superseded_segments: 0,
+            expired_partitions: 0,
+            expired_segments: 0,
+            expired_bytes: 0,
         }]
     );
 
@@ -710,9 +712,9 @@ fn exhausted_sequence_rejects_append_without_overwriting() {
     assert_eq!(
         storage.files.keys().map(String::as_str).collect::<Vec<_>>(),
         vec![
-            "tables/audio/session-1/18446744073709551614.parquet",
-            "tables/audio/session-1/18446744073709551615.parquet",
-            "tables/clock/session-1/18446744073709551615.parquet",
+            "tables/audio/partition_ms=3600000/partition_start_ms=0/18446744073709551614.parquet",
+            "tables/audio/partition_ms=3600000/partition_start_ms=0/18446744073709551615.parquet",
+            "tables/clock/partition_ms=3600000/partition_start_ms=0/18446744073709551615.parquet",
         ]
     );
 
@@ -723,7 +725,7 @@ fn exhausted_sequence_rejects_append_without_overwriting() {
 
 /// 起動時に、まとめたセグメントに置き換え済みのセグメントを削除する。
 ///
-/// 範囲つきの名前のセグメントがあれば、同じテーブルの同じセッションで、その範囲に含まれる
+/// 範囲つきの名前のセグメントがあれば、同じテーブルの同じパーティションで、その範囲に含まれる
 /// セグメントは置き換え済みである。まとめた後、元のセグメントを削除し終える前に終了した
 /// 場合に、この状態になる。
 #[test]
@@ -731,56 +733,59 @@ fn recovery_deletes_segments_superseded_by_a_compacted_segment() {
     let mut storage = MemoryStorage::new();
     for path in [
         // 000000 と 000001 は、まとめたセグメントに置き換え済みである。000002 は範囲の外にある
-        "tables/clock/session-1/000000.parquet",
-        "tables/clock/session-1/000001.parquet",
-        "tables/clock/session-1/000000-000001.parquet",
-        "tables/clock/session-1/000002.parquet",
+        "tables/clock/partition_ms=3600000/partition_start_ms=3600000/000000.parquet",
+        "tables/clock/partition_ms=3600000/partition_start_ms=3600000/000001.parquet",
+        "tables/clock/partition_ms=3600000/partition_start_ms=3600000/000000-000001.parquet",
+        "tables/clock/partition_ms=3600000/partition_start_ms=3600000/000002.parquet",
         // 書きかけの、まとめたセグメント。不完全なセグメントとして削除する
-        "tables/clock/session-1/000007-000009.parquet.tmp",
-        // 別のセッションの同じ連番は、置き換えの対象ではない
-        "tables/clock/session-0/000001.parquet",
+        "tables/clock/partition_ms=3600000/partition_start_ms=3600000/000007-000009.parquet.tmp",
+        // 別のパーティションの同じ連番は、置き換えの対象ではない
+        "tables/clock/partition_ms=3600000/partition_start_ms=0/000001.parquet",
         // まとめたセグメントを、さらにまとめた場合。内側のセグメントはどれも置き換え済みである
-        "tables/audio/session-0/000000-000009.parquet",
-        "tables/audio/session-0/000002-000004.parquet",
-        "tables/audio/session-0/000003.parquet",
-        "tables/audio/session-0/000010.parquet",
+        "tables/audio/partition_ms=3600000/partition_start_ms=0/000000-000009.parquet",
+        "tables/audio/partition_ms=3600000/partition_start_ms=0/000002-000004.parquet",
+        "tables/audio/partition_ms=3600000/partition_start_ms=0/000003.parquet",
+        "tables/audio/partition_ms=3600000/partition_start_ms=0/000010.parquet",
         // 範囲の一部だけが重なるセグメントは、このエンジンは作らない。どちらも残す
-        "tables/video/session-0/000000-000002.parquet",
-        "tables/video/session-0/000002-000004.parquet",
+        "tables/video/partition_ms=3600000/partition_start_ms=0/000000-000002.parquet",
+        "tables/video/partition_ms=3600000/partition_start_ms=0/000002-000004.parquet",
         // 範囲として正しくない名前は、セグメントとして扱わない
-        "tables/clock/session-1/000005-000005.parquet",
-        "tables/clock/session-1/000009-000003.parquet",
-        "tables/clock/session-1/000001-.parquet",
-        "tables/clock/session-1/-000001.parquet",
-        "tables/clock/session-1/000001-000002-000003.parquet",
+        "tables/clock/partition_ms=3600000/partition_start_ms=3600000/000005-000005.parquet",
+        "tables/clock/partition_ms=3600000/partition_start_ms=3600000/000009-000003.parquet",
+        "tables/clock/partition_ms=3600000/partition_start_ms=3600000/000001-.parquet",
+        "tables/clock/partition_ms=3600000/partition_start_ms=3600000/-000001.parquet",
+        "tables/clock/partition_ms=3600000/partition_start_ms=3600000/000001-000002-000003.parquet",
     ] {
         storage.files.insert(path.to_string(), b"dummy".to_vec());
     }
 
-    let mut engine = Engine::new(EngineConfig::new(SESSION)).expect("設定は正しい");
+    let mut engine = Engine::new(EngineConfig::new()).expect("設定は正しい");
     storage.run(&mut engine);
     assert_eq!(
         notifications(&mut engine),
         vec![Notification::Ready {
             deleted_incomplete_segments: 1,
             deleted_superseded_segments: 4,
+            expired_partitions: 0,
+            expired_segments: 0,
+            expired_bytes: 0,
         }]
     );
     assert_eq!(
         storage.files.keys().map(String::as_str).collect::<Vec<_>>(),
         vec![
-            "tables/audio/session-0/000000-000009.parquet",
-            "tables/audio/session-0/000010.parquet",
-            "tables/clock/session-0/000001.parquet",
-            "tables/clock/session-1/-000001.parquet",
-            "tables/clock/session-1/000000-000001.parquet",
-            "tables/clock/session-1/000001-.parquet",
-            "tables/clock/session-1/000001-000002-000003.parquet",
-            "tables/clock/session-1/000002.parquet",
-            "tables/clock/session-1/000005-000005.parquet",
-            "tables/clock/session-1/000009-000003.parquet",
-            "tables/video/session-0/000000-000002.parquet",
-            "tables/video/session-0/000002-000004.parquet",
+            "tables/audio/partition_ms=3600000/partition_start_ms=0/000000-000009.parquet",
+            "tables/audio/partition_ms=3600000/partition_start_ms=0/000010.parquet",
+            "tables/clock/partition_ms=3600000/partition_start_ms=0/000001.parquet",
+            "tables/clock/partition_ms=3600000/partition_start_ms=3600000/-000001.parquet",
+            "tables/clock/partition_ms=3600000/partition_start_ms=3600000/000000-000001.parquet",
+            "tables/clock/partition_ms=3600000/partition_start_ms=3600000/000001-.parquet",
+            "tables/clock/partition_ms=3600000/partition_start_ms=3600000/000001-000002-000003.parquet",
+            "tables/clock/partition_ms=3600000/partition_start_ms=3600000/000002.parquet",
+            "tables/clock/partition_ms=3600000/partition_start_ms=3600000/000005-000005.parquet",
+            "tables/clock/partition_ms=3600000/partition_start_ms=3600000/000009-000003.parquet",
+            "tables/video/partition_ms=3600000/partition_start_ms=0/000000-000002.parquet",
+            "tables/video/partition_ms=3600000/partition_start_ms=0/000002-000004.parquet",
         ]
     );
 
@@ -799,13 +804,41 @@ fn recovery_deletes_segments_superseded_by_a_compacted_segment() {
     assert_eq!(
         listed,
         vec![
-            ("tables/audio/session-0/000000-000009.parquet", 0, 9),
-            ("tables/audio/session-0/000010.parquet", 10, 10),
-            ("tables/clock/session-0/000001.parquet", 1, 1),
-            ("tables/clock/session-1/000000-000001.parquet", 0, 1),
-            ("tables/clock/session-1/000002.parquet", 2, 2),
-            ("tables/video/session-0/000000-000002.parquet", 0, 2),
-            ("tables/video/session-0/000002-000004.parquet", 2, 4),
+            (
+                "tables/audio/partition_ms=3600000/partition_start_ms=0/000000-000009.parquet",
+                0,
+                9
+            ),
+            (
+                "tables/audio/partition_ms=3600000/partition_start_ms=0/000010.parquet",
+                10,
+                10
+            ),
+            (
+                "tables/clock/partition_ms=3600000/partition_start_ms=0/000001.parquet",
+                1,
+                1
+            ),
+            (
+                "tables/clock/partition_ms=3600000/partition_start_ms=3600000/000000-000001.parquet",
+                0,
+                1
+            ),
+            (
+                "tables/clock/partition_ms=3600000/partition_start_ms=3600000/000002.parquet",
+                2,
+                2
+            ),
+            (
+                "tables/video/partition_ms=3600000/partition_start_ms=0/000000-000002.parquet",
+                0,
+                2
+            ),
+            (
+                "tables/video/partition_ms=3600000/partition_start_ms=0/000002-000004.parquet",
+                2,
+                4
+            ),
         ]
     );
 
@@ -814,17 +847,15 @@ fn recovery_deletes_segments_superseded_by_a_compacted_segment() {
     engine.append(table, &batch(1)).expect("追加できる");
     engine.commit().expect("コミットできる");
     storage.run(&mut engine);
-    assert!(
-        storage
-            .files
-            .contains_key("tables/clock/session-1/000010.parquet")
-    );
+    assert!(storage.files.contains_key(
+        "tables/clock/partition_ms=3600000/partition_start_ms=3600000/000010.parquet"
+    ));
 }
 
 /// 同じ操作列を、行の追加だけを [`Engine::append`] と [`Engine::append_owned`] で
 /// 切り替えて実行し、依頼された操作と通知を集める。
 ///
-/// 追加のたびに Row Group を書き出す設定にして、作成・書き込み・同期・名前の変更まで
+/// 追加のたびにローグループを書き出す設定にして、作成・書き込み・同期・名前の変更まで
 /// 含めた状態遷移を比較できるようにする。
 fn run_append_scenario(owned: bool) -> (Vec<Action>, Vec<Notification>) {
     /// 依頼された I/O をすべて実行し、操作を記録する。
@@ -838,7 +869,7 @@ fn run_append_scenario(owned: bool) -> (Vec<Action>, Vec<Notification>) {
         }
     }
 
-    let mut config = EngineConfig::new(SESSION);
+    let mut config = EngineConfig::new();
     config.row_group_target_bytes = 1;
     let mut engine = Engine::new(config).expect("設定は正しい");
     let mut storage = MemoryStorage::new();
@@ -852,6 +883,9 @@ fn run_append_scenario(owned: bool) -> (Vec<Action>, Vec<Notification>) {
         vec![Notification::Ready {
             deleted_incomplete_segments: 0,
             deleted_superseded_segments: 0,
+            expired_partitions: 0,
+            expired_segments: 0,
+            expired_bytes: 0,
         }],
         "復旧が完了していない"
     );
@@ -905,4 +939,116 @@ fn append_owned_matches_append_in_actions_and_notifications() {
             .any(|action| matches!(action, Action::Rename { .. })),
         "セグメントが公開されていない"
     );
+}
+
+#[test]
+fn zero_partition_ms_is_rejected() {
+    let mut config = EngineConfig::new();
+    config.partition_ms = 0;
+    let error = Engine::new(config).expect_err("0 幅の partition_ms は拒否する");
+    assert_eq!(error, Error::InvalidPartitionMs);
+}
+
+#[test]
+fn retention_shorter_than_partition_is_rejected() {
+    let mut config = EngineConfig::new();
+    let partition_ms = config.partition_ms;
+    config.retention = Some(Retention {
+        max_age_ms: partition_ms - 1,
+    });
+    let error = Engine::new(config).expect_err("パーティションの幅より短い保持期間は拒否する");
+    assert_eq!(
+        error,
+        Error::RetentionShorterThanPartition {
+            max_age_ms: partition_ms - 1,
+            partition_ms,
+        }
+    );
+}
+
+#[test]
+fn reserved_column_names_are_rejected() {
+    let (mut engine, _storage) = ready_engine(EngineConfig::new());
+    for name in ["partition_ms", "partition_start_ms", "PARTITION_START_MS"] {
+        let schema =
+            Schema::new(vec![Field::new(name, DataType::Int64)]).expect("スキーマは正しい");
+        let error = engine
+            .create_table("reserved", schema)
+            .expect_err("予約カラム名は拒否する");
+        assert_eq!(
+            error,
+            Error::ReservedColumnName {
+                name: name.to_string()
+            }
+        );
+    }
+}
+/// 同期に失敗したセグメントは公開されずに破棄され、コミットは失敗する。
+#[test]
+fn sync_failure_discards_segment_and_fails_commit() {
+    let (mut engine, mut storage) = ready_engine(EngineConfig::new());
+    let table = engine.create_table("clock", schema()).expect("作成できる");
+    engine.append(table, &batch(10)).expect("追加できる");
+    let commit = engine.commit().expect("コミットできる");
+
+    let create = complete_next(&mut engine, &mut storage);
+    assert!(matches!(create, Action::Create { .. }));
+    let write = complete_next(&mut engine, &mut storage);
+    assert!(matches!(write, Action::Write { .. }));
+    let sync = fail_next(&mut engine);
+    assert!(matches!(sync, Action::Sync { .. }));
+
+    let incomplete = "tables/clock/partition_ms=3600000/partition_start_ms=0/000000.parquet.tmp";
+    assert_eq!(
+        notifications(&mut engine),
+        vec![
+            Notification::SegmentFailed {
+                table,
+                path: incomplete.to_string(),
+                lost_rows: 10,
+            },
+            Notification::CommitFailed { commit },
+        ]
+    );
+    // 同期に失敗したファイルは削除される
+    let delete = complete_next(&mut engine, &mut storage);
+    assert!(matches!(&delete, Action::Delete { path, .. } if path == incomplete));
+    assert_eq!(engine.poll_action(), None);
+    assert!(storage.files.is_empty());
+}
+
+/// 名前の変更に失敗したセグメントは公開されずに破棄され、コミットは失敗する。
+#[test]
+fn rename_failure_discards_segment_and_fails_commit() {
+    let (mut engine, mut storage) = ready_engine(EngineConfig::new());
+    let table = engine.create_table("clock", schema()).expect("作成できる");
+    engine.append(table, &batch(10)).expect("追加できる");
+    let commit = engine.commit().expect("コミットできる");
+
+    let create = complete_next(&mut engine, &mut storage);
+    assert!(matches!(create, Action::Create { .. }));
+    let write = complete_next(&mut engine, &mut storage);
+    assert!(matches!(write, Action::Write { .. }));
+    let sync = complete_next(&mut engine, &mut storage);
+    assert!(matches!(sync, Action::Sync { .. }));
+    let rename = fail_next(&mut engine);
+    assert!(matches!(rename, Action::Rename { .. }));
+
+    let incomplete = "tables/clock/partition_ms=3600000/partition_start_ms=0/000000.parquet.tmp";
+    assert_eq!(
+        notifications(&mut engine),
+        vec![
+            Notification::SegmentFailed {
+                table,
+                path: incomplete.to_string(),
+                lost_rows: 10,
+            },
+            Notification::CommitFailed { commit },
+        ]
+    );
+    // 名前の変更に失敗したファイルは削除される
+    let delete = complete_next(&mut engine, &mut storage);
+    assert!(matches!(&delete, Action::Delete { path, .. } if path == incomplete));
+    assert_eq!(engine.poll_action(), None);
+    assert!(storage.files.is_empty());
 }

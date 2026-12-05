@@ -30,6 +30,7 @@
 //! メモリの確保に失敗した場合は、メッセージを記録せずにトラップする。
 //! JavaScript 側は、この場合もインスタンスを使えなくなる失敗として扱う。
 
+#![forbid(unsafe_code)]
 pub mod action;
 pub mod engine;
 pub mod json;

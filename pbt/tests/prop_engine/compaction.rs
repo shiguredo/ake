@@ -53,8 +53,8 @@ fn prop_compaction_keeps_rows_across_failures_and_restarts() -> noprop::TestResu
     let multi_write_compactions = Counter::new(0usize);
 
     runner.run(256, |ctx| {
-        let mut config = EngineConfig::new("session-000");
-        // 目安のサイズ 1 は、書き直す途中で Row Group を何度も書き出す設定である
+        let mut config = EngineConfig::new();
+        // 目安のサイズ 1 は、書き直す途中でローグループを何度も書き出す設定である
         config.row_group_target_bytes = noprop::sample_choice(ctx, &[1, 256, 1 << 20]);
         let mut world = World::new(&config)?;
 
@@ -100,7 +100,7 @@ fn prop_compaction_keeps_rows_across_failures_and_restarts() -> noprop::TestResu
             }
         }
         settle(&mut world)?;
-        // 目安のサイズが 1 の場合は、バッチを追加するたびに Row Group を書き出す
+        // 目安のサイズが 1 の場合は、バッチを追加するたびにローグループを書き出す
         if config.row_group_target_bytes == 1 && world.completed_compactions > 0 {
             multi_write_compactions.set(multi_write_compactions.get() + 1);
         }
@@ -166,7 +166,7 @@ fn prop_compaction_keeps_rows_across_failures_and_restarts() -> noprop::TestResu
         ),
         ("中断のないコンパクション", &uninterrupted),
         (
-            "Row Group を複数回書き出すコンパクション",
+            "ローグループを複数回書き出すコンパクション",
             &multi_write_compactions,
         ),
     ] {

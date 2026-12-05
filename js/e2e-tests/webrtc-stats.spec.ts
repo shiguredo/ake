@@ -23,7 +23,7 @@ test("WebRTC の統計情報を溜め込み、DuckDB-Wasm で集計できる", a
   // WebKit は、テストを実行するたびに OPFS の内容が残る。テストごとにディレクトリの名前を
   // 変え、前回のテストのセグメントを読み込まないようにする
   const directory = storeDirectory("webrtc");
-  // 収集中に Row Group が複数回書き出されるよう、出力の目安を小さくする
+  // 収集中にローグループが複数回書き出されるよう、出力の目安を小さくする
   await page.evaluate(
     (name) =>
       window.akeTest.openStore({
@@ -108,7 +108,7 @@ test("WebRTC の統計情報を溜め込み、DuckDB-Wasm で集計できる", a
   );
   assert.deepEqual(labels, [{ text: "ake" }]);
 
-  // 収集中に複数の Row Group が書き出され、通し番号の統計情報が Row Group ごとに付いている
+  // 収集中に複数のローグループが書き出され、通し番号の統計情報がローグループごとに付いている
   const rowGroups = await page.evaluate(
     (table) =>
       window.akeTest.query(
@@ -119,7 +119,7 @@ test("WebRTC の統計情報を溜め込み、DuckDB-Wasm で集計できる", a
       ),
     TABLE,
   );
-  assert.ok(rowGroups.length > 1, `Row Group が 1 つにまとまっている: ${rowGroups.length}`);
+  assert.ok(rowGroups.length > 1, `ローグループが 1 つにまとまっている: ${rowGroups.length}`);
   assert.equal(rowGroups[0]?.["min_sample"], 0);
   assert.equal(rowGroups.at(-1)?.["max_sample"], tally.samples - 1);
 

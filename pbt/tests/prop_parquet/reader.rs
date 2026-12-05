@@ -15,7 +15,7 @@ use pbt::parquet_reader::{self, Cell};
 
 use super::encoder::{sample_batch, sample_field};
 
-/// 操作の重み (追加・Row Group の確定)。
+/// 操作の重み (追加・ローグループの確定)。
 const OPERATION_WEIGHTS: [u32; 2] = [3, 1];
 
 /// バッチのカラムごとの値を、行ごとの比較用の値として `cells` の末尾へ足す。
@@ -28,11 +28,11 @@ fn extend_cells(cells: &mut [Vec<Option<Cell>>], batch: &ColumnBatch) {
 /// エンコーダーが書いたファイルを読み戻すと、追加した内容に戻る。
 ///
 /// - スキーマ (カラム名、データ型、NULL を許容するかどうか) が一致する
-/// - Row Group の区切りと、行ごとの値と NULL が一致する。浮動小数点数は NaN や符号付きゼロも
+/// - ローグループの区切りと、行ごとの値と NULL が一致する。浮動小数点数は NaN や符号付きゼロも
 ///   同じビット列に戻る
 /// - NULL を許容するカラムは有効フラグを持ち、許容しないカラムは持たない
-/// - 行数の上限を Row Group の行数より小さくすると、読まずに拒否する
-/// - 読み戻した内容を 1 つの Row Group として書き直したファイルを、公式の Reader が
+/// - 行数の上限をローグループの行数より小さくすると、読まずに拒否する
+/// - 読み戻した内容を 1 つのローグループとして書き直したファイルを、公式の Reader が
 ///   同じ内容として読める
 #[test]
 fn prop_reader_restores_what_the_encoder_wrote() -> noprop::TestResult {
@@ -68,7 +68,7 @@ fn prop_reader_restores_what_the_encoder_wrote() -> noprop::TestResult {
         };
         let mut encoder = ParquetEncoder::new(schema.clone(), options);
 
-        // Row Group ごとの、カラムごとの値
+        // ローグループごとの、カラムごとの値
         let mut expected: Vec<Vec<Vec<Option<Cell>>>> = Vec::new();
         let mut current: Vec<Vec<Option<Cell>>> = vec![Vec::new(); fields.len()];
         let steps = noprop::sample_usize_in(ctx, 0..=8);
@@ -79,7 +79,7 @@ fn prop_reader_restores_what_the_encoder_wrote() -> noprop::TestResult {
                 extend_cells(&mut current, &batch);
             } else {
                 encoder.flush_row_group()?;
-                // 行のない Row Group は書かれない
+                // 行のないローグループは書かれない
                 if !current[0].is_empty() {
                     expected.push(std::mem::replace(
                         &mut current,
@@ -100,7 +100,7 @@ fn prop_reader_restores_what_the_encoder_wrote() -> noprop::TestResult {
         let total_rows: usize = expected.iter().map(|row_group| row_group[0].len()).sum();
         assert_eq!(reader.num_rows(), total_rows as u64);
 
-        // 読み戻した内容を、1 つの Row Group として書き直す
+        // 読み戻した内容を、1 つのローグループとして書き直す
         let mut rewriter = ParquetEncoder::new(reader.schema().clone(), options);
         for (index, expected_columns) in expected.iter().enumerate() {
             let rows = expected_columns[0].len();
@@ -134,7 +134,7 @@ fn prop_reader_restores_what_the_encoder_wrote() -> noprop::TestResult {
             }
             rewriter.append_batch(&batch)?;
         }
-        // 存在しない Row Group は読めない
+        // 存在しないローグループは読めない
         assert_eq!(
             reader.read_row_group(expected.len(), usize::MAX).err(),
             Some(Error::RowGroupOutOfRange {
@@ -179,14 +179,14 @@ fn prop_reader_restores_what_the_encoder_wrote() -> noprop::TestResult {
     })?;
 
     for (name, count) in [
-        ("Row Group のないファイル", &empty_files),
-        ("複数の Row Group を持つファイル", &multi_row_group_files),
+        ("ローグループのないファイル", &empty_files),
+        ("複数のローグループを持つファイル", &multi_row_group_files),
         ("Zstandard で圧縮したファイル", &zstd_files),
         ("圧縮していないファイル", &uncompressed_files),
         ("NULL を含むカラム", &null_chunks),
         ("値を持つ Variant のカラム", &variant_chunks),
         (
-            "複数の Row Group を 1 つにまとめた書き直し",
+            "複数のローグループを 1 つにまとめた書き直し",
             &rewritten_files,
         ),
     ] {

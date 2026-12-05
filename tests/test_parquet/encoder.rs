@@ -76,7 +76,7 @@ fn column_type_mismatch_is_rejected() {
     encoder.finish().expect("終了できる");
 }
 
-/// Row Group の概算サイズが上限を超える追加は拒否され、Row Group を確定すれば再び追加できる。
+/// ローグループの概算サイズが上限を超える追加は拒否され、ローグループを確定すれば再び追加できる。
 #[test]
 fn row_group_size_limit_is_enforced() {
     let schema =
@@ -105,8 +105,8 @@ fn row_group_size_limit_is_enforced() {
     );
     assert_eq!(encoder.buffered_rows(), 8, "拒否したバッチの行が増えている");
 
-    // Row Group を確定すればバッファが空になり、再び追加できる
-    encoder.flush_row_group().expect("Row Group を確定できる");
+    // ローグループを確定すればバッファが空になり、再び追加できる
+    encoder.flush_row_group().expect("ローグループを確定できる");
     assert_eq!(encoder.buffered_bytes(), 0);
     encoder.append_batch(&one).expect("確定後は追加できる");
 }
@@ -227,7 +227,7 @@ fn mixed_batch(
 /// 同じ内容の別々のバッチを借用版と所有版で処理し、出力バイト列が完全に一致する。
 ///
 /// 統計情報の有無と圧縮方式の 4 通りの組み合わせで、NULL を許容する文字列と Variant を
-/// 含む 2 つの Row Group を書き出す。追加のたびにエンコーダーの状態と回収したバイト列も
+/// 含む 2 つのローグループを書き出す。追加のたびにエンコーダーの状態と回収したバイト列も
 /// 突き合わせ、行グループを変化させる処理が同じであることを確かめる。
 #[test]
 fn append_batch_owned_matches_borrowed_output() {
@@ -237,7 +237,7 @@ fn append_batch_owned_matches_borrowed_output() {
         Field::nullable("tag", DataType::Variant),
     ])
     .expect("スキーマは正しい");
-    // 2 番目のバッチの後に Row Group を確定する。note は None/None、None/Some、Some/None を、
+    // 2 番目のバッチの後にローグループを確定する。note は None/None、None/Some、Some/None を、
     // tag は None/None、None/Some、Some/Some、Some/None を通る。4 通りの連結は 2 つの
     // カラムを合わせて網羅される
     let batches = [
@@ -308,14 +308,14 @@ fn append_batch_owned_matches_borrowed_output() {
             if index == 1 {
                 borrowed
                     .flush_row_group()
-                    .expect("借用版の Row Group を確定できる");
+                    .expect("借用版のローグループを確定できる");
                 owned
                     .flush_row_group()
-                    .expect("所有版の Row Group を確定できる");
+                    .expect("所有版のローグループを確定できる");
                 assert_eq!(
                     owned.num_row_groups(),
                     borrowed.num_row_groups(),
-                    "確定した Row Group の数が一致しない"
+                    "確定したローグループの数が一致しない"
                 );
             }
         }
@@ -324,7 +324,7 @@ fn append_batch_owned_matches_borrowed_output() {
         assert_eq!(
             owned.num_row_groups(),
             borrowed.num_row_groups(),
-            "確定した Row Group の数が一致しない"
+            "確定したローグループの数が一致しない"
         );
         let borrowed_tail = borrowed.drain();
         let owned_tail = owned.drain();

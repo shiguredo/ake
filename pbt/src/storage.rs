@@ -104,6 +104,11 @@ impl MemoryStorage {
                 self.files.remove(&path);
                 self.synced.remove(&path);
             }
+            Action::DeleteDirectory { path, .. } => {
+                let prefix = format!("{path}/");
+                self.files.retain(|key, _| !key.starts_with(&prefix));
+                self.synced.retain(|key| !key.starts_with(&prefix));
+            }
         }
         Event::IoCompleted { operation }
     }

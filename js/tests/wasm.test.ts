@@ -12,7 +12,8 @@ import type { EngineOptions } from "../src/wasm.ts";
 
 /** テストで使うエンジンの設定。時間やサイズによる書き出しが起きないよう、十分に大きくする */
 const OPTIONS: EngineOptions = {
-  session: "session-1",
+  partitionMs: 3_600_000,
+  initialWallMs: 0,
   rowGroupTargetBytes: 1024 * 1024,
   rowGroupIntervalMs: 60_000,
   segmentMaxBytes: 1024 * 1024,
@@ -54,6 +55,7 @@ test("書き込み中のファイルの作成の失敗は、セグメントの�
     kind: "ready",
     deletedIncompleteSegments: 0,
     deletedSupersededSegments: 0,
+    startupDrops: { partitions: 0, segments: 0, bytes: 0n },
   });
 
   const table = engine.createTable("audio", [{ name: "level", type: "int32", nullable: false }]);
@@ -66,7 +68,7 @@ test("書き込み中のファイルの作成の失敗は、セグメントの�
   assert.deepEqual(create, {
     kind: "create",
     operation: create.operation,
-    path: "tables/audio/session-1/000000.parquet.tmp",
+    path: "tables/audio/partition_ms=3600000/partition_start_ms=0/000000.parquet.tmp",
   });
   engine.ioFailed(create.operation);
 
@@ -74,7 +76,7 @@ test("書き込み中のファイルの作成の失敗は、セグメントの�
   assert.deepEqual(engine.pollNotification(), {
     kind: "segmentFailed",
     table,
-    path: "tables/audio/session-1/000000.parquet.tmp",
+    path: "tables/audio/partition_ms=3600000/partition_start_ms=0/000000.parquet.tmp",
     lostRows: 2n,
   });
   assert.deepEqual(engine.pollNotification(), { kind: "commitFailed", commit });

@@ -6,6 +6,10 @@
 //!
 //! `no_std` (`alloc` は必要) で動作する。
 //!
+//! 行単位の削除・更新は行わない。保持期間 ([`config::Retention`]) を設定した場合は、
+//! 期限切れになったパーティションを [`action::Action::DeleteDirectory`] でドロップする。ドロップは
+//! [`event::Event::TickWall`] で駆動し、アクティブパーティションはドロップしない。
+//!
 //! # 使い方
 //!
 //! 1. [`engine::Engine::new`] でエンジンを作る
@@ -49,9 +53,9 @@
 //! パスはストアのルートからの相対パスであり、区切り文字は `/` である。
 //!
 //! ```text
-//! tables/<テーブル名>/<セッション名>/000000.parquet         確定済みのセグメント
-//! tables/<テーブル名>/<セッション名>/000001.parquet.tmp     書き込み中のセグメント
-//! tables/<テーブル名>/<セッション名>/000002-000005.parquet  連番 2 から 5 のセグメントをまとめたもの
+//! tables/<テーブル名>/partition_ms=<ms>/partition_start_ms=<epoch_ms>/000000.parquet
+//! tables/<テーブル名>/partition_ms=<ms>/partition_start_ms=<epoch_ms>/000001.parquet.tmp
+//! tables/<テーブル名>/partition_ms=<ms>/partition_start_ms=<epoch_ms>/000002-000005.parquet
 //! ```
 //!
 //! 書き込み中のセグメントは `.tmp` で終わる名前を持ち、Footer まで書き終えて
@@ -61,7 +65,8 @@
 //! # コンパクション
 //!
 //! [`engine::Engine::compact`] は、連番が隣り合う小さなセグメントを読み、その行を 1 つの
-//! セグメントへ書き直す。行は失われず、内容も変わらない。書き直したセグメントを公開した
+//! セグメントへ書き直す。行は失われず、内容も変わらない。ただし保持期間が有効な場合、
+//! 期限切れのパーティションはドロップされ得る。書き直したセグメントを公開した
 //! 後に、元のセグメントの削除を依頼する。書き直したセグメントは、まとめた連番の範囲を
 //! 名前に持つため、途中で終了しても、次に起動したときに置き換え済みのセグメントが分かる。
 //!
@@ -71,6 +76,7 @@
 //! 起動時に見つけた `.tmp` のファイルは、異常終了で残った不完全なセグメントとして削除する。
 
 #![no_std]
+#![forbid(unsafe_code)]
 
 extern crate alloc;
 
@@ -83,6 +89,6 @@ pub mod id;
 pub mod json;
 pub mod notification;
 pub mod parquet;
-mod path;
+mod partition_path;
 pub mod segment;
 pub mod timestamp;

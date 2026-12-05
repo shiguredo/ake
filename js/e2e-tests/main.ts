@@ -8,21 +8,25 @@ import type { AsyncDuckDBConnection } from "@duckdb/duckdb-wasm";
 import duckdbWasmUrl from "@duckdb/duckdb-wasm/dist/duckdb-eh.wasm?url";
 import duckdbWorkerUrl from "@duckdb/duckdb-wasm/dist/duckdb-browser-eh.worker.js?url";
 import { Store } from "@shiguredo/ake";
-import type {
-  DroppedRows,
-  JsonSchema,
-  SegmentInfo,
-  StorageStatus,
-  StoreOptions,
-  Table,
-} from "@shiguredo/ake";
+import type { DroppedRows, JsonSchema, SegmentInfo, StorageStatus, Table } from "@shiguredo/ake";
+import { EngineRunner, OpfsStorage, loadWasm } from "@shiguredo/ake/api";
+import type { EngineOptions, StorageBackend } from "@shiguredo/ake/api";
 
 import type {
   AkeTestApi,
+  LowLevelDrop,
+  LowLevelDropFailure,
+  LowLevelOptions,
+  LowLevelSegmentFailure,
+  LowLevelSegment,
   OpfsFile,
+  QueryHiveOptions,
   QueryRow,
   QueryValue,
+  RetentionDropSummary,
   SegmentSummary,
+  StartupDropsSummary,
+  StoreTestOptions,
   WebRtcCollectOptions,
   WebRtcTally,
 } from "./api.ts";
@@ -100,6 +104,100 @@ let store: Store | undefined;
 
 /** 保存できずに捨てた行数の合計 */
 let droppedRows = 0;
+
+/** テーブルの作成に失敗したときの通知 */
+let tableErrors: { name: string; message: string }[] = [];
+
+/** 期限切れで削除したパーティションの一覧 */
+let retentionDrops: RetentionDropSummary[] = [];
+
+/** 起動時にドロップ待ちだった期限切れデータの概要 */
+let startupDropsState: StartupDropsSummary = { partitions: 0, segments: 0, bytes: "0" };
+
+/** 低レベル API のエンジン */
+let lowLevelRunner: EngineRunner | undefined;
+
+/** 指定した操作を失敗させるストレージ */
+class FailingStorage implements StorageBackend {
+  readonly #inner: StorageBackend;
+  /** sync を失敗させるかどうか */
+  failSync: boolean;
+  /** rename を失敗させるかどうか */
+  failRename: boolean;
+  /** deleteDirectory を失敗させるかどうか */
+  failDeleteDirectory: boolean;
+
+  constructor(
+    inner: StorageBackend,
+    options: {
+      readonly failSync: boolean;
+      readonly failRename: boolean;
+      readonly failDeleteDirectory: boolean;
+    },
+  ) {
+    this.#inner = inner;
+    this.failSync = options.failSync;
+    this.failRename = options.failRename;
+    this.failDeleteDirectory = options.failDeleteDirectory;
+  }
+
+  list(): ReturnType<StorageBackend["list"]> {
+    return this.#inner.list();
+  }
+
+  create(path: string): ReturnType<StorageBackend["create"]> {
+    return this.#inner.create(path);
+  }
+
+  write(path: string, offset: number, bytes: Uint8Array): ReturnType<StorageBackend["write"]> {
+    return this.#inner.write(path, offset, bytes);
+  }
+
+  async sync(path: string): Promise<void> {
+    if (this.failSync) {
+      throw new Error(`sync failed: path=${path}`);
+    }
+    await this.#inner.sync(path);
+  }
+
+  async rename(from: string, to: string): Promise<void> {
+    if (this.failRename) {
+      throw new Error(`rename failed: from=${from}, to=${to}`);
+    }
+    await this.#inner.rename(from, to);
+  }
+
+  read(path: string): ReturnType<StorageBackend["read"]> {
+    return this.#inner.read(path);
+  }
+
+  delete(path: string): ReturnType<StorageBackend["delete"]> {
+    return this.#inner.delete(path);
+  }
+
+  async deleteDirectory(path: string): Promise<void> {
+    if (this.failDeleteDirectory) {
+      throw new Error(`deleteDirectory failed: path=${path}`);
+    }
+    await this.#inner.deleteDirectory(path);
+  }
+
+  close(): ReturnType<StorageBackend["close"]> {
+    return this.#inner.close();
+  }
+}
+
+/** 低レベル API で観測したパーティションドロップ */
+let lowLevelDrops: LowLevelDrop[] = [];
+
+/** 低レベル API で観測したパーティションドロップの失敗 */
+let lowLevelFailures: LowLevelDropFailure[] = [];
+
+/** 低レベル API で観測したセグメントの失敗 */
+let lowLevelSegmentFailures: LowLevelSegmentFailure[] = [];
+
+/** 低レベル API のストレージ。失敗する操作を切り替えるために保持する */
+let lowLevelStorage: FailingStorage | undefined;
 
 /** 行を保存できずに捨てた理由。知らされた順に並ぶ */
 const droppedReasons: string[] = [];
@@ -186,9 +284,8 @@ function quote(text: string): string {
 /** セグメントの情報を、page.evaluate() で受け渡せる形にする */
 function summarize(segment: SegmentInfo): SegmentSummary {
   return {
-    path: segment.path,
     table: segment.table,
-    session: segment.session,
+    partitionStartMs: segment.partitionStartMs.toString(),
     sequence: segment.sequence.toString(),
     bytes: segment.bytes.toString(),
     rows: segment.rows?.toString(),
@@ -219,6 +316,31 @@ async function walk(
       files.push({ path, size: await sizeOf(handle) });
     }
   }
+}
+
+/** OPFS のディレクトリの下のファイルを再帰的に列挙する。存在しない場合は例外を投げる */
+async function listDirectoryFiles(directoryName: string): Promise<OpfsFile[]> {
+  const origin = await navigator.storage.getDirectory();
+  const files: OpfsFile[] = [];
+  const root = await origin.getDirectoryHandle(directoryName);
+  await walk(root, "", files);
+  return files.toSorted((left, right) => left.path.localeCompare(right.path));
+}
+
+/** OPFS のファイルを、DuckDB-Wasm に登録できる File として返す */
+async function opfsFile(directoryName: string, path: string): Promise<File> {
+  const origin = await navigator.storage.getDirectory();
+  let current = await origin.getDirectoryHandle(directoryName);
+  const names = path.split("/");
+  const fileName = names.pop();
+  if (fileName === undefined) {
+    throw new RangeError(`invalid path: path=${JSON.stringify(path)}`);
+  }
+  for (const name of names) {
+    current = await current.getDirectoryHandle(name);
+  }
+  const handle = await current.getFileHandle(fileName);
+  return handle.getFile();
 }
 
 /** RTCStats の 1 項目を、テーブルの value と text の組にする */
@@ -365,12 +487,180 @@ function appendReport(
   }
 }
 
+/** 低レベル API のエンジンを返す */
+function requireLowLevel(): EngineRunner {
+  if (lowLevelRunner === undefined) {
+    throw new Error("low level engine is not open");
+  }
+  return lowLevelRunner;
+}
+
+/** 低レベル API でエンジンを起動する */
+async function openLowLevel(options: LowLevelOptions): Promise<void> {
+  const storage = await OpfsStorage.open(options.directory);
+  const engineOptions: EngineOptions = {
+    rowGroupTargetBytes: 256 * 1024,
+    rowGroupIntervalMs: 5000,
+    segmentMaxBytes: 32 * 1024 * 1024,
+    segmentIntervalMs: 5000,
+    maxPendingIoBytes: 16 * 1024 * 1024,
+    compactionMinSegments: 12,
+    compression: "zstd",
+    statistics: true,
+    partitionMs: options.partitionMs,
+    initialWallMs: options.initialWallMs,
+    retentionMaxAgeMs: options.retentionMaxAgeMs,
+    maxWallJumpMs: options.maxWallJumpMs ?? 60_000,
+  };
+  lowLevelDrops = [];
+  lowLevelFailures = [];
+  lowLevelSegmentFailures = [];
+  const failSync = options.failSync === true;
+  const failRename = options.failRename === true;
+  const failDeleteDirectory = options.failDeleteDirectory === true;
+  lowLevelStorage =
+    failSync || failRename || failDeleteDirectory
+      ? new FailingStorage(storage, { failSync, failRename, failDeleteDirectory })
+      : undefined;
+  const { runner } = await EngineRunner.start(
+    await loadWasm(),
+    lowLevelStorage ?? storage,
+    engineOptions,
+    {
+      onSegmentFailed: (path) => {
+        lowLevelSegmentFailures.push({ path });
+      },
+      onPartitionDropped: (dropped) => {
+        lowLevelDrops.push({
+          table: dropped.table,
+          partitionStartMs: dropped.partitionStartMs.toString(),
+          segments: dropped.segments,
+          bytes: dropped.bytes.toString(),
+        });
+      },
+      onPartitionDropFailed: (failed) => {
+        lowLevelFailures.push({
+          table: failed.table,
+          partitionStartMs: failed.partitionStartMs.toString(),
+          segments: failed.segments,
+          bytes: failed.bytes.toString(),
+        });
+      },
+    },
+  );
+  runner.createTable("low", [{ name: "value", type: "int64", nullable: false }]);
+  lowLevelRunner = runner;
+}
+
+/** 低レベル API のテーブルへ行を追加する */
+function appendLowLevelRows(count: number): Promise<void> {
+  const values = BigInt64Array.from({ length: count }, (_, index) => BigInt(index));
+  const status = requireLowLevel().append("low", [{ type: "int64", values }]);
+  if (status !== "ok") {
+    throw new Error(`low level append was rejected: status=${status}`);
+  }
+  return Promise.resolve();
+}
+
+/** 低レベル API でコミットする */
+async function commitLowLevel(): Promise<void> {
+  await requireLowLevel().commit();
+}
+
+/** 低レベル API へ時刻を通知し、I/O を進める */
+async function tickLowLevel(monotonicMs: number, wallMs: number): Promise<void> {
+  const runner = requireLowLevel();
+  runner.tick(monotonicMs, wallMs);
+  await runner.pump();
+}
+
+/** 低レベル API でコンパクションする */
+function compactLowLevel(): Promise<{
+  readonly compacted: number;
+  readonly replaced: number;
+}> {
+  return requireLowLevel().compact();
+}
+
+/** 低レベル API のセグメント一覧を返す */
+function snapshotLowLevel(): readonly LowLevelSegment[] {
+  return requireLowLevel()
+    .segments()
+    .map((segment) => ({
+      path: segment.path,
+      table: segment.table,
+      partitionMs: segment.partitionMs.toString(),
+      partitionStartMs: segment.partitionStartMs.toString(),
+      sequence: segment.sequence.toString(),
+      bytes: segment.bytes.toString(),
+      rows: segment.rows?.toString(),
+    }));
+}
+
+/** 低レベル API のパーティションドロップを返す */
+function dropsLowLevel(): readonly LowLevelDrop[] {
+  return lowLevelDrops;
+}
+
+/** 低レベル API のパーティションドロップの失敗を返す */
+function failuresLowLevel(): readonly LowLevelDropFailure[] {
+  return lowLevelFailures;
+}
+
+/** 低レベル API の deleteDirectory の失敗を切り替える */
+function setLowLevelFailDeleteDirectory(fail: boolean): void {
+  if (lowLevelStorage === undefined) {
+    throw new Error("low level storage is not failing");
+  }
+  lowLevelStorage.failDeleteDirectory = fail;
+}
+
+/** 低レベル API で観測したセグメントの失敗を返す */
+function segmentFailuresLowLevel(): readonly LowLevelSegmentFailure[] {
+  return lowLevelSegmentFailures;
+}
+
+/** 低レベル API を閉じる */
+async function closeLowLevel(): Promise<void> {
+  await requireLowLevel().close();
+  lowLevelRunner = undefined;
+}
+
 const api: AkeTestApi = {
-  async openStore(options: StoreOptions): Promise<void> {
-    const opened = await Store.open(options);
+  async openStore(options: StoreTestOptions): Promise<void> {
+    retentionDrops = [];
+    tableErrors = [];
+    // リテンションを指定するテストは、短いパーティション幅でドロップを観測する。
+    // 指定が無いテストは既定の 1 時間を使う。
+    const internal = {
+      ...options,
+      partitionMs: options.partitionMs ?? (options.retention === undefined ? 3_600_000 : 500),
+    };
+    // 内部設定は第 2 引数だけに渡す。公開引数に混ぜると Store.open が拒否する
+    const { directory, retention } = options;
+    const opened = await Store.open(
+      retention === undefined ? { directory } : { directory, retention },
+      internal,
+    );
+    startupDropsState = {
+      partitions: opened.startupDrops.partitions,
+      segments: opened.startupDrops.segments,
+      bytes: opened.startupDrops.bytes.toString(),
+    };
     opened.onDropped = (dropped: DroppedRows): void => {
       droppedRows += dropped.rows;
       droppedReasons.push(dropped.reason);
+    };
+    opened.onTableError = (failed): void => {
+      tableErrors.push({ name: failed.name, message: failed.message });
+    };
+    opened.onRetentionDrop = (dropped): void => {
+      retentionDrops.push({
+        table: dropped.table,
+        segments: dropped.segments,
+        bytes: dropped.bytes.toString(),
+        droppedBeforeMs: dropped.droppedBeforeMs,
+      });
     };
     store = opened;
   },
@@ -380,12 +670,45 @@ const api: AkeTestApi = {
     store = undefined;
   },
 
+  async destroyStore(directory: string): Promise<void> {
+    await Store.destroy(directory);
+  },
+
   storageStatus(): Promise<StorageStatus> {
     return Store.storageStatus();
   },
 
   appendSampleRows(tableName: string, start: number, count: number, useBatch: boolean): void {
     const table = requireStore().table(tableName, SAMPLE_SCHEMA);
+    const rows = Array.from({ length: count }, (_, offset) => sampleRow(start + offset));
+    if (!useBatch) {
+      for (const row of rows) {
+        table.append(row);
+      }
+      return;
+    }
+    table.appendBatch({
+      sequence: BigInt64Array.from(rows, (row) => row.sequence),
+      timestamp_ns: BigInt64Array.from(rows, (row) => row.timestamp_ns),
+      sample_rate: Int32Array.from(rows, (row) => row.sample_rate),
+      rms: Float32Array.from(rows, (row) => row.rms),
+      clock_drift: Float64Array.from(rows, (row) => row.clock_drift),
+      vad: rows.map((row) => row.vad),
+      kind: rows.map((row) => row.kind),
+      payload: rows.map((row) => row.payload),
+    });
+  },
+
+  appendSampleRowsWithRetention(
+    tableName: string,
+    start: number,
+    count: number,
+    useBatch: boolean,
+    retentionMaxAgeMs: number,
+  ): void {
+    const table = requireStore().table(tableName, SAMPLE_SCHEMA, {
+      retention: { maxAgeMs: retentionMaxAgeMs },
+    });
     const rows = Array.from({ length: count }, (_, offset) => sampleRow(start + offset));
     if (!useBatch) {
       for (const row of rows) {
@@ -461,6 +784,59 @@ const api: AkeTestApi = {
     } finally {
       await snapshot.close();
     }
+  },
+
+  retentionDrops(): readonly RetentionDropSummary[] {
+    return retentionDrops;
+  },
+
+  startupDrops(): StartupDropsSummary {
+    return startupDropsState;
+  },
+
+  /** テーブルの作成に失敗したときの通知を返す */
+  tableErrors(): readonly { readonly name: string; readonly message: string }[] {
+    return tableErrors;
+  },
+
+  async queryHive(options: QueryHiveOptions): Promise<QueryRow[]> {
+    const { database, connection } = await connectDuckdb();
+    const files = await listDirectoryFiles(options.directory);
+    const prefix = `tables/${options.table}/`;
+    const tableFiles = files.filter(
+      (file) => file.path.startsWith(prefix) && file.path.endsWith(".parquet"),
+    );
+    if (tableFiles.length === 0) {
+      throw new Error(
+        `no parquet files found: directory=${options.directory}, table=${options.table}`,
+      );
+    }
+    registeredFiles += 1;
+    const root = `hive-${registeredFiles}`;
+    const names: string[] = [];
+    for (const file of tableFiles) {
+      const opened = await opfsFile(options.directory, file.path);
+      const name = `${root}/${file.path}`;
+      await database.registerFileHandle(name, opened, DuckDBDataProtocol.BROWSER_FILEREADER, true);
+      names.push(name);
+    }
+    const source =
+      options.glob === true
+        ? quote(`${root}/tables/${options.table}/**/*.parquet`)
+        : `[${names.map((name) => quote(name)).join(", ")}]`;
+    await connection.query(
+      `CREATE OR REPLACE VIEW t AS SELECT * FROM read_parquet(${source}, hive_partitioning = true, union_by_name = true)`,
+    );
+    const result = await connection.query(options.sql);
+    const columnNames = result.schema.fields.map((field) => field.name);
+    const resultRows: readonly unknown[] = result.toArray();
+    return resultRows.map((row) => {
+      const normalized: Record<string, QueryValue> = {};
+      for (const columnName of columnNames) {
+        normalized[columnName] = normalize(columnOf(row, columnName));
+      }
+      return normalized;
+    });
   },
 
   async query(tableName: string, sql: string): Promise<QueryRow[]> {
@@ -624,6 +1000,18 @@ const api: AkeTestApi = {
       callerDataChannelBytesSent: tally.callerDataChannelBytesSent,
     };
   },
+
+  openLowLevel,
+  appendLowLevelRows,
+  commitLowLevel,
+  tickLowLevel,
+  compactLowLevel,
+  snapshotLowLevel,
+  dropsLowLevel,
+  failuresLowLevel,
+  setLowLevelFailDeleteDirectory,
+  segmentFailuresLowLevel,
+  closeLowLevel,
 };
 
 window.akeTest = api;

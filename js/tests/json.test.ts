@@ -101,3 +101,16 @@ test("キーまたはデータ型が正しくない定義は例外になる", ()
     );
   }
 });
+
+test("payload と型付きカラムの予約名は拒否する", () => {
+  // パーティションの列名は、JSON の payload 名と型付きカラム名のどちらでも予約されている
+  assert.throws(() => {
+    jsonColumnsOf({ columns: {}, payload: "partition_ms" });
+  }, /reserved by Ake/u);
+  assert.throws(() => {
+    jsonColumnsOf({
+      columns: { PARTITION_START_MS: { key: "x", type: "int64" } },
+      payload: "payload",
+    });
+  }, /reserved by Ake/u);
+});

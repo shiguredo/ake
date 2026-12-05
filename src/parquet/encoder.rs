@@ -14,10 +14,10 @@ use crate::parquet::plain::{self, VariantPart};
 use crate::parquet::schema::Schema;
 use crate::parquet::statistics::{self, Statistics};
 
-/// 未確定の Row Group としてバッファリングできる概算サイズの上限 (バイト)。
+/// 未確定のローグループとしてバッファリングできる概算サイズの上限 (バイト)。
 ///
 /// Parquet はページのサイズとページ内の値の個数を符号付き 32 bit 整数 (最大約 2 GiB) で
-/// 表現する。Row Group 全体の概算サイズを 1 GiB 以下に抑えておけば、その一部である
+/// 表現する。ローグループ全体の概算サイズを 1 GiB 以下に抑えておけば、その一部である
 /// ページのサイズ・値の個数・個々の値の長さが 32 bit の範囲を超えることはない。
 ///
 /// 上限を 2 GiB ではなく 1 GiB としているのは、ページが概算サイズより大きくなることが
@@ -35,7 +35,7 @@ const ROW_GROUP_BYTES_HARD_LIMIT: usize = 1 << 30;
 /// エンコーダーの動作設定。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EncoderOptions {
-    /// Row Group 単位のカラム統計情報 (Min / Max) を生成するかどうか。
+    /// ローグループ単位のカラム統計情報 (Min / Max) を生成するかどうか。
     ///
     /// 既定値は `true`。
     pub statistics: bool,
@@ -43,7 +43,7 @@ pub struct EncoderOptions {
     ///
     /// 既定値は [`Compression::Zstd`]。
     pub compression: Compression,
-    /// 未確定の Row Group としてバッファリングできる概算サイズの上限 (バイト)。
+    /// 未確定のローグループとしてバッファリングできる概算サイズの上限 (バイト)。
     ///
     /// 上限を超える追加は [`Error::RowGroupTooLarge`] で拒否される。
     /// 1 GiB を超える値を指定した場合は 1 GiB として扱う
@@ -75,7 +75,7 @@ impl Default for EncoderOptions {
 ///
 /// ```text
 /// PAR1
-/// Row Group 0 (葉のカラムごとに Data Page を 1 つずつ。辞書を使うカラムは、その前に辞書ページ)
+/// ローグループ 0 (葉のカラムごとに Data Page を 1 つずつ。辞書を使うカラムは、その前に辞書ページ)
 /// Row Group 1
 /// ...
 /// File Metadata
@@ -87,11 +87,11 @@ pub struct ParquetEncoder {
     statistics: bool,
     compression: Compression,
     max_row_group_bytes: usize,
-    /// 未確定の Row Group として保持しているカラムデータ。スキーマと同じ並びである。
+    /// 未確定のローグループとして保持しているカラムデータ。スキーマと同じ並びである。
     row_group: Vec<Column>,
     buffered_rows: usize,
     buffered_bytes: usize,
-    /// 確定済みの Row Group のメタデータ。Footer を生成するために保持し続ける。
+    /// 確定済みのローグループのメタデータ。Footer を生成するために保持し続ける。
     row_groups: Vec<RowGroupMeta>,
     /// 未回収の出力バイト列。
     output: Vec<u8>,
@@ -120,7 +120,7 @@ impl ParquetEncoder {
         }
     }
 
-    /// バッチを未確定の Row Group に追加する。
+    /// バッチを未確定のローグループに追加する。
     ///
     /// この時点ではエンコードを行わず、バイト列も出力されない。
     /// エラーを返した場合、エンコーダーの状態は変化しない。
@@ -131,7 +131,7 @@ impl ParquetEncoder {
     /// - バッチのカラム数がスキーマと一致しない ([`Error::ColumnCountMismatch`])
     /// - バッチのカラムのデータ型がスキーマと一致しない ([`Error::ColumnTypeMismatch`])
     /// - NULL を許容しないカラムに NULL の行が含まれている ([`Error::UnexpectedNull`])
-    /// - 追加すると Row Group の概算サイズが上限を超える ([`Error::RowGroupTooLarge`])
+    /// - 追加するとローグループの概算サイズが上限を超える ([`Error::RowGroupTooLarge`])
     pub fn append_batch(&mut self, batch: &ColumnBatch) -> Result<(), Error> {
         // エラー時に状態を変化させないため、検証をすべて終えてから追加する
         let size = self.validate_batch(batch)?;
@@ -143,7 +143,7 @@ impl ParquetEncoder {
         Ok(())
     }
 
-    /// バッチの所有権を受け取り、未確定の Row Group に追加する。
+    /// バッチの所有権を受け取り、未確定のローグループに追加する。
     ///
     /// 意味とエラーは [`ParquetEncoder::append_batch`] と同じである。追加した値を
     /// 複写せずに移すため、可変長の値のデータ本体を複写しない。
@@ -161,7 +161,7 @@ impl ParquetEncoder {
         Ok(())
     }
 
-    /// バッチを未確定の Row Group に追加できるか検証し、追加後の概算サイズを返す。
+    /// バッチを未確定のローグループに追加できるか検証し、追加後の概算サイズを返す。
     ///
     /// [`ParquetEncoder::append_batch`] と [`ParquetEncoder::append_batch_owned`] の
     /// 共通処理である。エラーを返した場合、エンコーダーの状態は変化しない。
@@ -200,9 +200,9 @@ impl ParquetEncoder {
         Ok(size)
     }
 
-    /// 未確定の Row Group をエンコードし、出力バッファへ書き出す。
+    /// 未確定のローグループをエンコードし、出力バッファへ書き出す。
     ///
-    /// バッファリングしている行がない場合は何もしない (空の Row Group は生成しない)。
+    /// バッファリングしている行がない場合は何もしない (空のローグループは生成しない)。
     ///
     /// `finish()` 済みの場合は [`Error::Finished`] を返す。
     pub fn flush_row_group(&mut self) -> Result<(), Error> {
@@ -217,7 +217,7 @@ impl ParquetEncoder {
         self.buffered_bytes = 0;
 
         // どのカラムも 1 値あたり 1 バイト以上として概算サイズに数えているため、
-        // 行数は Row Group のサイズ上限 (1 GiB 以下) を超えない
+        // 行数はローグループのサイズ上限 (1 GiB 以下) を超えない
         let num_values = to_page_i32(num_rows);
 
         let mut chunks = Vec::new();
@@ -458,7 +458,7 @@ impl ParquetEncoder {
         bytes
     }
 
-    /// 残りの行を Row Group として確定し、Footer を生成してエンコードを終了する。
+    /// 残りの行をローグループとして確定し、Footer を生成してエンコードを終了する。
     ///
     /// 生成した Footer は出力バッファに入るため、呼び出し後に [`ParquetEncoder::drain`] で
     /// 回収する必要がある。
@@ -469,7 +469,7 @@ impl ParquetEncoder {
     /// - Footer のメタデータが大きすぎる ([`Error::FooterTooLarge`])
     ///
     /// [`Error::FooterTooLarge`] を返した場合、Footer は出力されず、エンコーダーは
-    /// 終了していない状態のままになる。ただし残りの行は Row Group として確定済みになる。
+    /// 終了していない状態のままになる。ただし残りの行はローグループとして確定済みになる。
     pub fn finish(&mut self) -> Result<(), Error> {
         self.flush_row_group()?;
 
@@ -493,15 +493,15 @@ impl ParquetEncoder {
         Ok(())
     }
 
-    /// 未確定の Row Group としてバッファリングしている行数を返す。
+    /// 未確定のローグループとしてバッファリングしている行数を返す。
     pub fn buffered_rows(&self) -> usize {
         self.buffered_rows
     }
 
-    /// 未確定の Row Group としてバッファリングしているデータの概算サイズ (バイト) を返す。
+    /// 未確定のローグループとしてバッファリングしているデータの概算サイズ (バイト) を返す。
     ///
     /// メモリ上の表現に基づく概算であり、エンコード後のサイズとは一致しない。
-    /// 圧縮する前の Row Group のデータ本体は、おおむねこの値以下になる。
+    /// 圧縮する前のローグループのデータ本体は、おおむねこの値以下になる。
     pub fn buffered_bytes(&self) -> usize {
         self.buffered_bytes
     }
@@ -520,12 +520,12 @@ impl ParquetEncoder {
         self.bytes_drained
     }
 
-    /// 確定済みの Row Group の数を返す。
+    /// 確定済みのローグループの数を返す。
     pub fn num_row_groups(&self) -> usize {
         self.row_groups.len()
     }
 
-    /// バッチの追加と Row Group の確定を受け付けられる状態であることを確認する。
+    /// バッチの追加とローグループの確定を受け付けられる状態であることを確認する。
     fn ensure_open(&self) -> Result<(), Error> {
         if self.finished {
             return Err(Error::Finished);
@@ -565,7 +565,7 @@ struct PageSizes {
 /// # Panics
 ///
 /// 値が 32 bit 符号付き整数に収まらない場合はパニックする。
-/// Row Group のサイズを 1 GiB 以下に制限しているため発生しない。
+/// ローグループのサイズを 1 GiB 以下に制限しているため発生しない。
 fn to_page_i32(value: usize) -> i32 {
     i32::try_from(value)
         .expect("never fails: the row group size limit keeps page sizes and counts within i32")

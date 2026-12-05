@@ -20,11 +20,19 @@ import {
   droppedRows,
   errorMessage,
   executeQuery,
+  opfsEntries,
+  opfsTruncated,
+  RETENTION_OPTIONS,
   queryResult,
   queryText,
+  retentionDrops,
+  retentionDropFailures,
+  retentionMaxAgeMs,
   segments,
   selectPreset,
+  setRetention,
   startCollecting,
+  startupDropsSummary,
   stopCollecting,
   storeStatus,
 } from "./state.ts";
@@ -35,7 +43,7 @@ const KIBIBYTE = 1024;
 const SEGMENT_INTERVAL_SECONDS = SEGMENT_INTERVAL_MS / 1000;
 
 /** バイト数を、読みやすい単位の文字列にする */
-function formatBytes(bytes: bigint): string {
+function formatBytes(bytes: number | bigint): string {
   const value = Number(bytes);
   if (value < KIBIBYTE) {
     return `${value} B`;
@@ -74,13 +82,19 @@ function Button(props: {
   readonly variant?: keyof typeof BUTTON_COLORS;
   /** 幅を決めるクラス。文言が状態によって変わるボタンでは、幅が変わらないよう指定する */
   readonly width?: string;
+  /** ストアを開けなかった状態でも押せるかどうか */
+  readonly allowWhenFailed?: boolean;
 }): JSX.Element {
   const color = BUTTON_COLORS[props.variant ?? "secondary"];
+  const disabled =
+    busy.value ||
+    (storeStatus.value !== "ready" &&
+      !(props.allowWhenFailed === true && storeStatus.value === "failed"));
   return (
     <button
       type="button"
       class={`rounded px-3 py-1.5 text-sm font-medium whitespace-nowrap disabled:cursor-not-allowed disabled:opacity-50 ${color} ${props.width ?? ""}`}
-      disabled={busy.value || storeStatus.value !== "ready"}
+      disabled={disabled}
       onClick={props.onClick}
     >
       {props.label}
@@ -128,6 +142,7 @@ function Collector(): JSX.Element {
           }}
         />
       </div>
+      <RetentionSelect />
       <div class="grid grid-cols-2 gap-2 sm:grid-cols-4">
         <Counter label="追加した行" value={appendedRows.value.toLocaleString()} />
         <Counter label="捨てた行" value={droppedRows.value.toLocaleString()} />
@@ -150,13 +165,42 @@ function Collector(): JSX.Element {
   );
 }
 
+/** リテンションの期間を選ぶ。変更するとストアを開き直す */
+function RetentionSelect(): JSX.Element {
+  return (
+    <div class="mb-3 flex flex-wrap items-center gap-2 text-sm">
+      <label class="flex items-center gap-2">
+        <span class="text-slate-600">リテンション</span>
+        <select
+          class="rounded border border-slate-300 px-2 py-1 text-sm disabled:opacity-50"
+          disabled={busy.value || storeStatus.value !== "ready"}
+          value={String(retentionMaxAgeMs.value)}
+          onChange={(event) => {
+            void setRetention(Number(event.currentTarget.value));
+          }}
+        >
+          {RETENTION_OPTIONS.map((option) => (
+            <option key={option.label} value={String(option.maxAgeMs)}>
+              {option.label}
+            </option>
+          ))}
+        </select>
+      </label>
+      <span class="text-xs text-slate-500">
+        変更すると、ストアを開き直します。ほかのタブが開いている間は変更できません。
+      </span>
+    </div>
+  );
+}
+
 /** 確定済みのセグメント 1 つ分の行 */
 function SegmentRow(props: { readonly segment: SegmentInfo }): JSX.Element {
   const { segment } = props;
   return (
     <tr class="border-t border-slate-100">
-      <td class="truncate py-1 pr-3 font-mono text-xs" title={segment.path}>
-        {segment.path}
+      <td class="truncate py-1 pr-3 font-mono text-xs" title={segment.id}>
+        {segment.table} / {segment.sequence.toString()}
+        {segment.lastSequence === segment.sequence ? "" : `-${segment.lastSequence.toString()}`}
       </td>
       <td class="py-1 pr-3 text-right tabular-nums">
         {segment.rows === undefined ? "不明" : segment.rows.toLocaleString()}
@@ -196,7 +240,15 @@ function Segments(): JSX.Element {
       </p>
       <p class="mb-3 text-sm text-slate-600">
         小さなファイルが {COMPACTION_MIN_SEGMENTS} 個たまると、自動で 1
-        つのファイルへまとめて書き直します。行は失われず、内容も変わりません。
+        つのファイルへまとめて書き直します。行は失われず、内容も変わりません。ただしリテンションが有効な場合、期限切れの時間区間はドロップされ得ます。
+      </p>
+      <p class="mb-3 text-sm text-slate-600">
+        {retentionMaxAgeMs.value === 0
+          ? "リテンションは無効です。古いパーティションはドロップされません。"
+          : `リテンションの期間 (${Math.round(retentionMaxAgeMs.value / 60_000)} 分) を過ぎたパーティションを、自動でドロップします。`}
+        これまでにドロップしたパーティションは {retentionDrops.value} 個、ドロップに失敗した回数は{" "}
+        {retentionDropFailures.value} 回です。起動時にドロップ待ちだったパーティションは{" "}
+        {startupDropsSummary.value.partitions} 個です。
       </p>
       {/* ファイルは数秒ごとに増え、まとめると減る。そのたびに下の区画が動かないよう、
           高さを固定して中をスクロールさせる。スクロールバーの分の幅も常に確保する */}
@@ -204,7 +256,7 @@ function Segments(): JSX.Element {
         <table class="w-full table-fixed text-sm">
           <thead class="sticky top-0 bg-white">
             <tr class="text-left text-xs text-slate-500">
-              <th class="py-2 pr-3 font-normal">パス</th>
+              <th class="py-2 pr-3 font-normal">セグメント</th>
               <th class="w-20 py-2 pr-3 text-right font-normal">行数</th>
               <th class="w-24 py-2 pr-3 text-right font-normal">サイズ</th>
               <th class="w-32 py-2" />
@@ -212,7 +264,7 @@ function Segments(): JSX.Element {
           </thead>
           <tbody>
             {segments.value.map((segment) => (
-              <SegmentRow key={segment.path} segment={segment} />
+              <SegmentRow key={segment.id} segment={segment} />
             ))}
           </tbody>
         </table>
@@ -227,7 +279,7 @@ function Segments(): JSX.Element {
             void compact();
           }}
         />
-        <Button label="すべて削除する" variant="danger" onClick={confirmAndClear} />
+        <Button label="すべて削除する" variant="danger" allowWhenFailed onClick={confirmAndClear} />
         <span class="text-xs text-slate-500">
           OPFS
           のストアのディレクトリを削除し、空の状態から始め直します。ほかのタブも収集を止めて開き直します。
@@ -237,15 +289,62 @@ function Segments(): JSX.Element {
   );
 }
 
+/** パスの階層の深さ */
+function pathDepth(path: string): number {
+  return path.split("/").length - 1;
+}
+
+/** OPFS に保存されているファイルの構造 */
+function OpfsTree(): JSX.Element {
+  return (
+    <Section title="3. OPFS のファイル構造">
+      <p class="mb-3 text-sm text-slate-600">
+        保存されたファイルが、OPFS
+        の中でどのように置かれているかを表示します。パーティションの値が、ディレクトリの名前になっています。
+      </p>
+      <p class="mb-3 text-sm text-slate-600">
+        <code class="font-mono">key=value</code> のディレクトリは、DuckDB の{" "}
+        <code class="font-mono">hive_partitioning</code>{" "}
+        を有効にすると、その値がカラムとして読めます。
+      </p>
+      {/* ファイルは数秒ごとに増え、まとめると減る。そのたびに下の区画が動かないよう、
+          高さを固定して中をスクロールさせる。スクロールバーの分の幅も常に確保する */}
+      <div class="h-56 overflow-y-auto rounded border border-slate-200 px-3 py-1 font-mono text-xs [scrollbar-gutter:stable]">
+        {opfsEntries.value.map((entry) => (
+          <div key={entry.path} class="flex items-baseline gap-2 py-0.5">
+            <span class="truncate" style={{ paddingLeft: `${pathDepth(entry.path) * 12}px` }}>
+              {entry.path.split("/").at(-1)}
+              {entry.kind === "directory" ? "/" : ""}
+            </span>
+            {entry.size !== undefined && (
+              <span class="ml-auto shrink-0 text-slate-500">{formatBytes(entry.size)}</span>
+            )}
+          </div>
+        ))}
+        {opfsEntries.value.length === 0 && (
+          <p class="py-2 text-slate-500">OPFS には、まだファイルがありません。</p>
+        )}
+        {opfsTruncated.value && (
+          <p class="py-2 text-slate-500">項目が多いため、途中までを表示しています。</p>
+        )}
+      </div>
+    </Section>
+  );
+}
+
 /** SQL の入力と、その結果の表 */
 function Query(): JSX.Element {
   const result = queryResult.value;
   return (
-    <Section title="3. DuckDB-Wasm で集計する">
+    <Section title="4. DuckDB-Wasm で集計する">
       <p class="mb-3 text-sm text-slate-600">
         確定済みのセグメントを、<code class="font-mono">{VIEW}</code>{" "}
         という名前のビューとして参照できます。共通の項目は型付きのカラムに、統計情報の全体は{" "}
         <code class="font-mono">payload</code> (VARIANT) に入っています。
+      </p>
+      <p class="mb-3 text-sm text-slate-600">
+        パーティションの開始時刻は、<code class="font-mono">partition_start_ms</code>{" "}
+        カラムとして読めます。
       </p>
       <p class="mb-3 text-sm text-slate-600">
         ファイルが確定されるたびに、自動で実行し直します。「今すぐ実行する」は、その時点までの行を
@@ -354,6 +453,7 @@ export function App(): JSX.Element {
       <Status />
       <Collector />
       <Segments />
+      <OpfsTree />
       <Query />
     </main>
   );

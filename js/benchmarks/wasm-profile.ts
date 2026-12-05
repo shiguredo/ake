@@ -79,7 +79,6 @@ const COLUMNS = makeColumns();
 /** エンジンの設定を作る */
 function options(compression: Compression, statistics: boolean): EngineOptions {
   return {
-    session: "wasm-profile",
     rowGroupTargetBytes: 1024 * 1024 * 1024,
     rowGroupIntervalMs: 0,
     segmentMaxBytes: 1024 * 1024 * 1024,
@@ -109,6 +108,7 @@ function completeRecovery(engine: AkeEngine): void {
       }
       case "create":
       case "delete":
+      case "deleteDirectory":
       case "rename":
       case "sync":
       case "write": {

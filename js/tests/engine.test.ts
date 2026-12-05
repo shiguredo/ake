@@ -59,9 +59,10 @@ const JSON_COLUMNS: readonly JsonColumnDefinition[] = [
 const NULL: unknown = JSON.parse("null");
 
 /** テスト用のエンジンの設定を作る */
-function options(session: string): EngineOptions {
+function options(partitionStartMs = 0): EngineOptions {
   return {
-    session,
+    partitionMs: 3_600_000,
+    initialWallMs: partitionStartMs,
     rowGroupTargetBytes: 256 * 1024,
     rowGroupIntervalMs: 5000,
     segmentMaxBytes: 32 * 1024 * 1024,
@@ -80,12 +81,17 @@ async function loadWasm(): Promise<Uint8Array<ArrayBuffer>> {
 }
 
 /** エンジンを起動する。セグメントの破棄は起きない前提とし、起きたらテストを失敗させる */
-async function start(storage: MemoryStorage, session: string): Promise<EngineRunner> {
-  const { runner } = await EngineRunner.start(await loadWasm(), storage, options(session), {
-    onSegmentFailed: (path) => {
-      assert.fail(`セグメントが破棄された: ${path}`);
+async function start(storage: MemoryStorage, partitionStartMs = 0): Promise<EngineRunner> {
+  const { runner } = await EngineRunner.start(
+    await loadWasm(),
+    storage,
+    options(partitionStartMs),
+    {
+      onSegmentFailed: (path) => {
+        assert.fail(`セグメントが破棄された: ${path}`);
+      },
     },
-  });
+  );
   return runner;
 }
 
@@ -96,7 +102,7 @@ function ascii(bytes: Uint8Array, offset: number): string {
 
 test("コミットすると、確定済みの名前を持つ完全な Parquet ファイルだけが残る", async () => {
   const storage = new MemoryStorage();
-  const runner = await start(storage, "session-1");
+  const runner = await start(storage);
   runner.createTable("audio", FIELDS);
   assert.equal(runner.append("audio", columns()), "ok");
   // コミットするまでは、何も書き出されない
@@ -104,17 +110,23 @@ test("コミットすると、確定済みの名前を持つ完全な Parquet �
   assert.equal(storage.files.size, 0);
 
   await runner.commit();
-  assert.deepEqual([...storage.files.keys()], ["tables/audio/session-1/000000.parquet"]);
-  const bytes = storage.files.get("tables/audio/session-1/000000.parquet");
+  assert.deepEqual(
+    [...storage.files.keys()],
+    ["tables/audio/partition_ms=3600000/partition_start_ms=0/000000.parquet"],
+  );
+  const bytes = storage.files.get(
+    "tables/audio/partition_ms=3600000/partition_start_ms=0/000000.parquet",
+  );
   assert.isDefined(bytes);
   assert.equal(ascii(bytes, 0), MAGIC);
   assert.equal(ascii(bytes, bytes.length - MAGIC.length), MAGIC);
 
   assert.deepEqual(runner.segments(), [
     {
-      path: "tables/audio/session-1/000000.parquet",
+      path: "tables/audio/partition_ms=3600000/partition_start_ms=0/000000.parquet",
       table: "audio",
-      session: "session-1",
+      partitionMs: 3_600_000,
+      partitionStartMs: 0,
       sequence: 0n,
       lastSequence: 0n,
       bytes: BigInt(bytes.length),
@@ -124,9 +136,27 @@ test("コミットすると、確定済みの名前を持つ完全な Parquet �
   await runner.close();
 });
 
+test("時刻に非有限値や負の値を渡すと拒否される", async () => {
+  const storage = new MemoryStorage();
+  const runner = await start(storage);
+
+  // 無限大を実時刻として受け入れると、前方ジャンプの制限を超えて全パーティションが
+  // 期限切れになるため、拒否する
+  assert.throws(() => {
+    runner.tick(Number.POSITIVE_INFINITY, 0);
+  }, /invalid monotonicMs/u);
+  assert.throws(() => {
+    runner.tick(0, Number.NaN);
+  }, /invalid wallMs/u);
+  assert.throws(() => {
+    runner.tick(-1, 0);
+  }, /invalid monotonicMs/u);
+  await runner.close();
+});
+
 test("コミットのたびに連番の異なるセグメントが作られる", async () => {
   const storage = new MemoryStorage();
-  const runner = await start(storage, "session-1");
+  const runner = await start(storage);
   runner.createTable("audio", FIELDS);
   runner.append("audio", columns());
   await runner.commit();
@@ -137,25 +167,31 @@ test("コミットのたびに連番の異なるセグメントが作られる",
 
   assert.deepEqual(
     [...storage.files.keys()],
-    ["tables/audio/session-1/000000.parquet", "tables/audio/session-1/000001.parquet"],
+    [
+      "tables/audio/partition_ms=3600000/partition_start_ms=0/000000.parquet",
+      "tables/audio/partition_ms=3600000/partition_start_ms=0/000001.parquet",
+    ],
   );
   await runner.close();
 });
 
 test("起動時に不完全なセグメントを削除し、過去のセグメントを一覧に含める", async () => {
   const storage = new MemoryStorage();
-  const first = await start(storage, "session-1");
+  const first = await start(storage);
   first.createTable("audio", FIELDS);
   first.append("audio", columns());
   await first.commit();
   await first.close();
   // 異常終了で残った、書き込み途中のセグメントに見立てる
-  storage.files.set("tables/audio/session-1/000001.parquet.tmp", Uint8Array.of(1, 2, 3));
+  storage.files.set(
+    "tables/audio/partition_ms=3600000/partition_start_ms=0/000001.parquet.tmp",
+    Uint8Array.of(1, 2, 3),
+  );
 
   const { runner, deletedIncompleteSegments } = await EngineRunner.start(
     await loadWasm(),
     storage,
-    options("session-2"),
+    options(),
     {
       onSegmentFailed: (path) => {
         assert.fail(`セグメントが破棄された: ${path}`);
@@ -164,18 +200,21 @@ test("起動時に不完全なセグメントを削除し、過去のセグメ�
   );
   assert.equal(deletedIncompleteSegments, 1);
   await runner.pump();
-  assert.deepEqual([...storage.files.keys()], ["tables/audio/session-1/000000.parquet"]);
+  assert.deepEqual(
+    [...storage.files.keys()],
+    ["tables/audio/partition_ms=3600000/partition_start_ms=0/000000.parquet"],
+  );
 
-  // 過去のセッションのセグメントは行数が分からない
+  // 過去に書き込まれたセグメントは行数が分からない
   const segments = runner.segments();
   assert.equal(segments.length, 1);
-  assert.equal(segments[0]?.session, "session-1");
+  assert.equal(segments[0]?.partitionStartMs, 0);
   assert.isUndefined(segments[0]?.rows);
   await runner.close();
 });
 
 test("作っていないテーブルへの追加と、スキーマに合わない追加は例外になる", async () => {
-  const runner = await start(new MemoryStorage(), "session-1");
+  const runner = await start(new MemoryStorage());
   runner.createTable("audio", FIELDS);
   assert.throws(
     () => {
@@ -202,7 +241,7 @@ test("作っていないテーブルへの追加と、スキーマに合わな�
 });
 
 test("閉じた後の操作は例外になる", async () => {
-  const runner = await start(new MemoryStorage(), "session-1");
+  const runner = await start(new MemoryStorage());
   await runner.close();
   assert.throws(
     () => {
@@ -214,7 +253,7 @@ test("閉じた後の操作は例外になる", async () => {
 });
 
 test("NULL を許容しないカラムに NULL を含む追加と、行数の合わない有効フラグは例外になる", async () => {
-  const runner = await start(new MemoryStorage(), "session-1");
+  const runner = await start(new MemoryStorage());
   runner.createTable("audio", FIELDS);
 
   const withNull = columns();
@@ -250,7 +289,7 @@ test("NULL を許容しないカラムに NULL を含む追加と、行数の合
 
 test("JSON のテキストを行として追加すると、型付きのカラムと VARIANT のカラムに値が入る", async () => {
   const storage = new MemoryStorage();
-  const runner = await start(storage, "session-1");
+  const runner = await start(storage);
   runner.createJsonTable("http_log", JSON_COLUMNS, "payload");
   const result = runner.appendJson("http_log", [
     // オフセットつきの時刻は UTC に直る。ミリ秒の小数は、マイクロ秒の桁まで保たれる
@@ -282,7 +321,9 @@ test("JSON のテキストを行として追加すると、型付きのカラム
   assert.equal(segments[0]?.rows, 3n);
 
   // 独立に実装された Parquet の Reader (hyparquet) で読み戻す
-  const bytes = storage.files.get("tables/http_log/session-1/000000.parquet");
+  const bytes = storage.files.get(
+    "tables/http_log/partition_ms=3600000/partition_start_ms=0/000000.parquet",
+  );
   assert.isDefined(bytes);
   const rows: Record<string, unknown>[] = await parquetReadObjects({
     // Reader は ArrayBuffer を受け取るため、ファイルの内容をコピーして渡す
@@ -329,7 +370,7 @@ test("JSON のテキストを行として追加すると、型付きのカラム
 
 test("行にできるテキストが 1 件もない追加は、セグメントを作らない", async () => {
   const storage = new MemoryStorage();
-  const runner = await start(storage, "session-1");
+  const runner = await start(storage);
   runner.createJsonTable("http_log", JSON_COLUMNS, "payload");
   const result = runner.appendJson("http_log", ["[]", "{"]);
   assert.equal(result.status, "ok");
@@ -347,7 +388,7 @@ test("行にできるテキストが 1 件もない追加は、セグメント�
 });
 
 test("JSON を取り込むテーブルではないテーブルへの JSON の追加は例外になる", async () => {
-  const runner = await start(new MemoryStorage(), "session-1");
+  const runner = await start(new MemoryStorage());
   runner.createTable("audio", FIELDS);
   runner.createJsonTable("http_log", JSON_COLUMNS, "payload");
   assert.throws(
@@ -381,7 +422,7 @@ test("JSON を取り込むテーブルではないテーブルへの JSON の追
   await runner.close();
 });
 
-/** Promise が reject した理由のメッセージを返す。解決した場合は空文字列を返す */
+/** Promise がリジェクトした理由のメッセージを返す。解決した場合は空文字列を返す */
 async function rejectionMessage(promise: Promise<unknown>): Promise<string> {
   try {
     await promise;
@@ -405,7 +446,7 @@ async function readSequences(bytes: Uint8Array): Promise<unknown[]> {
 
 test("コンパクションは、隣り合うセグメントを 1 つにまとめ、行をそのまま残す", async () => {
   const storage = new MemoryStorage();
-  const runner = await start(storage, "session-1");
+  const runner = await start(storage);
   runner.createTable("audio", FIELDS);
   for (let count = 0; count < 3; count += 1) {
     assert.equal(runner.append("audio", columns()), "ok");
@@ -416,7 +457,7 @@ test("コンパクションは、隣り合うセグメントを 1 つにまと�
   assert.deepEqual(await runner.compact(), { compacted: 1, replaced: 3 });
   // 置き換えた元のセグメントの削除は、完了の後に実行される
   await runner.pump();
-  const merged = "tables/audio/session-1/000000-000002.parquet";
+  const merged = "tables/audio/partition_ms=3600000/partition_start_ms=0/000000-000002.parquet";
   assert.deepEqual([...storage.files.keys()], [merged]);
   const bytes = storage.files.get(merged);
   assert.isDefined(bytes);
@@ -424,7 +465,8 @@ test("コンパクションは、隣り合うセグメントを 1 つにまと�
     {
       path: merged,
       table: "audio",
-      session: "session-1",
+      partitionMs: 3_600_000,
+      partitionStartMs: 0,
       sequence: 0n,
       lastSequence: 2n,
       bytes: BigInt(bytes.length),
@@ -442,7 +484,7 @@ test("コンパクションは、隣り合うセグメントを 1 つにまと�
 
 test("まとめた後のセグメントは、次に開いたときにも 1 つのセグメントとして見える", async () => {
   const storage = new MemoryStorage();
-  const first = await start(storage, "session-1");
+  const first = await start(storage);
   first.createTable("audio", FIELDS);
   for (let count = 0; count < 2; count += 1) {
     assert.equal(first.append("audio", columns()), "ok");
@@ -451,31 +493,34 @@ test("まとめた後のセグメントは、次に開いたときにも 1 つ�
   await first.compact();
   await first.close();
 
-  const second = await start(storage, "session-2");
+  const second = await start(storage);
   const segments = second.segments();
   assert.equal(segments.length, 1);
-  assert.equal(segments[0]?.path, "tables/audio/session-1/000000-000001.parquet");
+  assert.equal(
+    segments[0]?.path,
+    "tables/audio/partition_ms=3600000/partition_start_ms=0/000000-000001.parquet",
+  );
   assert.equal(segments[0]?.sequence, 0n);
   assert.equal(segments[0]?.lastSequence, 1n);
   await second.close();
 });
 
-test("元のセグメントを読めないと、コンパクションは reject し、残りのセグメントは変わらない", async () => {
+test("元のセグメントを読めないと、コンパクションはリジェクトし、残りのセグメントは変わらない", async () => {
   const storage = new MemoryStorage();
-  const runner = await start(storage, "session-1");
+  const runner = await start(storage);
   runner.createTable("audio", FIELDS);
   for (let count = 0; count < 2; count += 1) {
     assert.equal(runner.append("audio", columns()), "ok");
     await runner.commit();
   }
   // 1 つ目のセグメントのファイルを、ストレージから消しておく。読み込みが失敗する
-  const kept = "tables/audio/session-1/000001.parquet";
-  storage.files.delete("tables/audio/session-1/000000.parquet");
+  const kept = "tables/audio/partition_ms=3600000/partition_start_ms=0/000001.parquet";
+  storage.files.delete("tables/audio/partition_ms=3600000/partition_start_ms=0/000000.parquet");
   const before = storage.files.get(kept);
 
   assert.equal(
     await rejectionMessage(runner.compact()),
-    "compaction failed: an I/O operation failed",
+    "compaction aborted: the input could not be compacted",
   );
   await runner.pump();
   assert.deepEqual([...storage.files.keys()], [kept]);
@@ -489,7 +534,7 @@ test("設定した数のセグメントがたまると、時刻の通知でコ�
   const { runner } = await EngineRunner.start(
     await loadWasm(),
     storage,
-    { ...options("session-1"), compactionMinSegments: 2 },
+    { ...options(), compactionMinSegments: 2 },
     {
       onSegmentFailed: (path) => {
         assert.fail(`セグメントが破棄された: ${path}`);
@@ -507,6 +552,58 @@ test("設定した数のセグメントがたまると、時刻の通知でコ�
   // 進行中のコンパクションの終了を待つ。新しく始めるものはない
   assert.deepEqual(await runner.compact(), { compacted: 1, replaced: 2 });
   await runner.pump();
-  assert.deepEqual([...storage.files.keys()], ["tables/audio/session-1/000000-000001.parquet"]);
+  assert.deepEqual(
+    [...storage.files.keys()],
+    ["tables/audio/partition_ms=3600000/partition_start_ms=0/000000-000001.parquet"],
+  );
+  await runner.close();
+});
+
+class FailingDeleteStorage extends MemoryStorage {
+  failDeletes = true;
+
+  override deleteDirectory(path: string): Promise<void> {
+    if (this.failDeletes) {
+      return Promise.reject(new Error(`delete failed: ${path}`));
+    }
+    return super.deleteDirectory(path);
+  }
+}
+
+test("期限切れデータのドロップに失敗すると通知し、次のティックで再試行する", async () => {
+  const storage = new FailingDeleteStorage();
+  const failed: string[] = [];
+  const dropped: string[] = [];
+  const { runner } = await EngineRunner.start(
+    await loadWasm(),
+    storage,
+    { ...options(0), partitionMs: 1000, retentionMaxAgeMs: 1000 },
+    {
+      onSegmentFailed: (path) => {
+        assert.fail(`セグメントが破棄された: ${path}`);
+      },
+      onPartitionDropFailed: (drop) => {
+        failed.push(drop.table);
+      },
+      onPartitionDropped: (drop) => {
+        dropped.push(drop.table);
+      },
+    },
+  );
+  runner.createTable("retention", FIELDS);
+  assert.equal(runner.append("retention", columns()), "ok");
+  await runner.commit();
+
+  // 実時刻を 2 秒進めて、開始時刻 0 のパーティションを期限切れにする
+  runner.tick(2000, 2000);
+  await runner.pump();
+  assert.deepEqual(failed, ["retention"], "ドロップに失敗した通知がない");
+  assert.deepEqual(dropped, [], "失敗したドロップが成功として通知されている");
+
+  // 次のティックで再試行する
+  storage.failDeletes = false;
+  runner.tick(2100, 2100);
+  await runner.pump();
+  assert.deepEqual(dropped, ["retention"], "再試行でドロップされていない");
   await runner.close();
 });

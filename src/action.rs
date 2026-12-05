@@ -82,6 +82,15 @@ pub enum Action {
         /// 削除するファイルのパス。
         path: String,
     },
+    /// ディレクトリを再帰的に削除する。
+    ///
+    /// 期限切れのパーティションのディレクトリを削除するために使う。
+    DeleteDirectory {
+        /// 操作の ID。
+        operation: OperationId,
+        /// 削除するディレクトリのパス。
+        path: String,
+    },
 }
 
 impl Action {
@@ -94,7 +103,8 @@ impl Action {
             | Action::Sync { operation, .. }
             | Action::Rename { operation, .. }
             | Action::Read { operation, .. }
-            | Action::Delete { operation, .. } => *operation,
+            | Action::Delete { operation, .. }
+            | Action::DeleteDirectory { operation, .. } => *operation,
         }
     }
 }

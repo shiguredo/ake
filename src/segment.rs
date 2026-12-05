@@ -9,9 +9,11 @@ pub struct SegmentInfo {
     pub path: String,
     /// セグメントが属するテーブルの名前。
     pub table: String,
-    /// セグメントを書き込んだセッションの名前。
-    pub session: String,
-    /// セッションの中でのセグメントの連番。
+    /// パーティションの幅 (ミリ秒)。
+    pub partition_ms: u64,
+    /// パーティションの開始時刻 (エポックミリ秒)。
+    pub partition_start_ms: u64,
+    /// パーティションの中でのセグメントの連番。
     ///
     /// 複数のセグメントをまとめたセグメントでは、まとめた範囲の最初の連番である。
     pub sequence: u64,
@@ -23,7 +25,7 @@ pub struct SegmentInfo {
     pub num_bytes: u64,
     /// 行数。
     ///
-    /// 過去のセッションが書き込んだセグメントでは、ファイルを読まない限り分からないため
+    /// 起動前に書き込まれたセグメントでは、ファイルを読まない限り分からないため
     /// `None` になる。
     pub num_rows: Option<u64>,
 }

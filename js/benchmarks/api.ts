@@ -38,7 +38,7 @@ export interface RunOptions {
   readonly ticks: number;
   /** 投入する間隔 (ミリ秒) */
   readonly intervalMs: number;
-  /** Row Group を出力する間隔 (ミリ秒) */
+  /** ローグループ を出力する間隔 (ミリ秒) */
   readonly rowGroupIntervalMs: number;
 }
 

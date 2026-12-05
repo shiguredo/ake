@@ -59,7 +59,7 @@ async function listPaths(page: Page, directory: string): Promise<string[]> {
 test("全データ型の行を保存し、DuckDB-Wasm で同じ値を読み戻せる", async ({ page }) => {
   const directory = storeDirectory("observations");
   await openPage(page);
-  // Row Group が複数に分かれるよう、出力の目安を小さくする
+  // ローグループが複数に分かれるよう、出力の目安を小さくする
   await page.evaluate((options) => window.akeTest.openStore(options), {
     directory,
     rowGroupTargetBytes: 64 * 1024,
@@ -77,7 +77,9 @@ test("全データ型の行を保存し、DuckDB-Wasm で同じ値を読み戻�
   assert.equal(segments.length, 1);
   assert.equal(segments[0]?.table, TABLE);
   assert.equal(segments[0]?.rows, "10000");
-  assert.deepEqual(await listPaths(page, directory), [segments[0]?.path]);
+  const storedPaths = await listPaths(page, directory);
+  assert.equal(storedPaths.length, segments.length);
+  assert.match(storedPaths[0] ?? "", /\.parquet$/u);
 
   // 件数と集計値が、行番号から求めた値と一致する
   const [summary] = await page.evaluate(
@@ -145,7 +147,7 @@ test("全データ型の行を保存し、DuckDB-Wasm で同じ値を読み戻�
   );
   assert.deepEqual(order, { row_count: "0" });
 
-  // Zstandard で圧縮された複数の Row Group に分かれ、Row Group ごとの統計情報を持つ
+  // Zstandard で圧縮された複数のローグループに分かれ、ローグループごとの統計情報を持つ
   const [metadata] = await page.evaluate(
     (table) =>
       window.akeTest.query(
@@ -161,9 +163,9 @@ test("全データ型の行を保存し、DuckDB-Wasm で同じ値を読み戻�
   assert.equal(metadata?.["codecs"], "1");
   assert.equal(metadata?.["codec"], "ZSTD");
   assert.equal(metadata?.["without_statistics"], "0");
-  assert.ok(Number(metadata?.["row_groups"]) > 1, "Row Group が 1 つにまとまっている");
+  assert.ok(Number(metadata?.["row_groups"]) > 1, "ローグループが 1 つにまとまっている");
 
-  // Row Group の統計情報は、その Row Group に含まれる行番号の範囲と一致し、隙間なく続く
+  // ローグループの統計情報は、そのローグループに含まれる行番号の範囲と一致し、隙間なく続く
   const statistics = await page.evaluate(
     (table) =>
       window.akeTest.query(
@@ -189,7 +191,7 @@ test("全データ型の行を保存し、DuckDB-Wasm で同じ値を読み戻�
 test("NULL を含む行を保存し、DuckDB-Wasm で NULL の位置と値を読み戻せる", async ({ page }) => {
   const directory = storeDirectory("observations");
   await openPage(page);
-  // 行数が 8 の倍数にならない Row Group に分かれるよう、出力の目安を小さくする
+  // 行数が 8 の倍数にならないローグループに分かれるよう、出力の目安を小さくする
   await page.evaluate((options) => window.akeTest.openStore(options), {
     directory,
     rowGroupTargetBytes: 3000,
@@ -229,7 +231,7 @@ test("NULL を含む行を保存し、DuckDB-Wasm で NULL の位置と値を読
     }),
   );
 
-  // スキーマ上も NULL を許容するカラムとして記録され、Row Group ごとの NULL の個数が合う
+  // スキーマ上も NULL を許容するカラムとして記録され、ローグループごとの NULL の個数が合う
   const metadata = await page.evaluate(() =>
     window.akeTest.query(
       "nullable",
@@ -242,7 +244,7 @@ test("NULL を含む行を保存し、DuckDB-Wasm で NULL の位置と値を読
   const expected = Array.from({ length: 600 }, (_, index) => nullableRow(index));
   const nullCount = (pick: (row: (typeof expected)[number]) => unknown): string =>
     String(expected.filter((row) => pick(row) === undefined).length);
-  assert.ok(Number(metadata[0]?.["row_groups"]) > 1, "Row Group が 1 つにまとまっている");
+  assert.ok(Number(metadata[0]?.["row_groups"]) > 1, "ローグループが 1 つにまとまっている");
   assert.deepEqual(
     metadata.map((row) => [row["name"], row["nulls"]]),
     [
@@ -259,10 +261,10 @@ test("NULL を含む行を保存し、DuckDB-Wasm で NULL の位置と値を読
   await page.evaluate(() => window.akeTest.closeStore());
 });
 
-test("1 MiB を超える書き込みを commit し、すべての行を読み戻せる", async ({ page }) => {
+test("1 MiB を超える書き込みをコミットし、すべての行を読み戻せる", async ({ page }) => {
   const directory = storeDirectory("large-writes");
   await openPage(page);
-  // Row Group を小さくし、複数回の write と中間フラッシュを通す
+  // ローグループを小さくし、複数回の write と中間フラッシュを通す
   await page.evaluate((options) => window.akeTest.openStore(options), {
     directory,
     rowGroupTargetBytes: 64 * 1024,
@@ -278,7 +280,7 @@ test("1 MiB を超える書き込みを commit し、すべての行を読み戻
   await page.evaluate(() => window.akeTest.commit());
   assert.equal(await page.evaluate(() => window.akeTest.droppedRows()), 0);
 
-  // commit 後に全行が読み戻せて、payload の長さの合計も一致する
+  // コミット後に全行が読み戻せて、payload の長さの合計も一致する
   const [summary] = await page.evaluate(
     (table) =>
       window.akeTest.query(
@@ -301,7 +303,7 @@ test("1 MiB を超える書き込みを commit し、すべての行を読み戻
   await page.evaluate(() => window.akeTest.closeStore());
 });
 
-test("再読み込みしてもデータが残り、新しいセッションの追加と合わせて読める", async ({ page }) => {
+test("再読み込みしてもデータが残り、新しいセグメントの追加と合わせて読める", async ({ page }) => {
   const directory = storeDirectory("observations");
   await openPage(page);
   await page.evaluate((name) => window.akeTest.openStore({ directory: name }), directory);
@@ -316,7 +318,7 @@ test("再読み込みしてもデータが残り、新しいセッションの�
   await page.waitForFunction(() => "akeTest" in window);
   await page.evaluate((name) => window.akeTest.openStore({ directory: name }), directory);
 
-  // 前のセッションのセグメントが一覧に含まれる (行数はファイルを読まないと分からない)
+  // 前回のセグメントが一覧に含まれる (行数はファイルを読まないと分からない)
   const before = await page.evaluate(() => window.akeTest.snapshot());
   assert.equal(before.length, 1);
   assert.equal(before[0]?.rows, undefined);
@@ -328,9 +330,11 @@ test("再読み込みしてもデータが残り、新しいセッションの�
 
   const after = await page.evaluate(() => window.akeTest.snapshot());
   assert.equal(after.length, 2);
-  assert.notEqual(after[0]?.session, after[1]?.session, "セッションの名前が使い回されている");
+  const afterFiles = await listPaths(page, directory);
+  const afterPaths = afterFiles.filter((path) => path.endsWith(".parquet"));
+  assert.equal(new Set(afterPaths).size, after.length, "セグメントのファイルが使い回されている");
 
-  // 2 つのセッションのセグメントを合わせて、欠けも重複もなく読める
+  // 2 つのセグメントを合わせて、欠けも重複もなく読める
   const [summary] = await page.evaluate(
     (table) =>
       window.akeTest.query(
@@ -352,7 +356,7 @@ test("コミットせずに終了すると、書き込み途中のセグメン�
 }) => {
   const directory = storeDirectory("observations");
   await openPage(page);
-  // 追加のたびに Row Group が書き出されるよう、出力の目安を最小にする
+  // 追加のたびにローグループが書き出されるよう、出力の目安を最小にする
   await page.evaluate((options) => window.akeTest.openStore(options), {
     directory,
     rowGroupTargetBytes: 1,
@@ -405,7 +409,7 @@ test("コミットせずに終了すると、書き込み途中のセグメン�
 function tryOpen(
   page: Page,
   directory: string,
-  options: { readonly session?: string; readonly segmentMaxBytes?: number },
+  options: { readonly segmentMaxBytes?: number; readonly tickIntervalMs?: number },
 ): Promise<string> {
   return page.evaluate(
     async ([name, extra]) => {
@@ -441,10 +445,9 @@ test("2 つのタブから同じストアを開くと、両方の行が 1 つの
   await page.evaluate(() => window.akeTest.commit());
   await second.evaluate(() => window.akeTest.commit());
 
-  // どちらのタブから見ても、同じセグメントの一覧になる。セッションは 1 つである
+  // どちらのタブから見ても、同じセグメントの一覧になる
   const segments = await page.evaluate(() => window.akeTest.snapshot());
   assert.deepEqual(await second.evaluate(() => window.akeTest.snapshot()), segments);
-  assert.equal(new Set(segments.map((segment) => segment.session)).size, 1);
 
   // 片方のタブがストアを閉じても、もう片方は追加を続けられる
   await page.evaluate(() => window.akeTest.closeStore());
@@ -477,9 +480,6 @@ test("起動済みのエンジンと違う設定では開けず、違う定義�
     window.akeTest.appendSampleRows(table, 0, 10, false);
   }, TABLE);
   await page.evaluate(() => window.akeTest.commit());
-  const [first] = await page.evaluate(() => window.akeTest.snapshot());
-  assert.ok(first !== undefined, "セグメントが 1 つもない");
-
   const second = await context.newPage();
   await openPage(second);
   // エンジンの設定は起動した後に変えられないため、違う設定は拒否する
@@ -488,11 +488,11 @@ test("起動済みのエンジンと違う設定では開けず、違う定義�
     "store is already open with different options: segmentMaxBytes: expected=33554432, actual=1024",
   );
   assert.equal(
-    await tryOpen(second, directory, { session: "another-session" }),
-    `store is already open with different options: session: expected=${first.session}, actual=another-session`,
+    await tryOpen(second, directory, { tickIntervalMs: 2000 }),
+    "store is already open with different options: tickIntervalMs: expected=1000, actual=2000",
   );
-  // 起動済みのエンジンと同じセッションの名前を指定した場合は開ける
-  assert.equal(await tryOpen(second, directory, { session: first.session }), "");
+  // 起動済みのエンジンと同じ設定の場合は開ける
+  assert.equal(await tryOpen(second, directory, {}), "");
 
   // 同じ名前のテーブルを違う定義で使うと、そのタブが追加した行は捨てられる
   await second.evaluate((table) => {
@@ -523,18 +523,19 @@ test("タブが閉じると切り離され、開いているタブがなくな�
   // 残るタブが先にストアを開き、SharedWorker を作る。WebKit 27.2 には、SharedWorker を
   // 作成したタブを閉じると、残ったタブから SharedWorker を使えなくなる不具合がある。
   // 閉じるタブで SharedWorker を作らないようにし、不具合は次のテストで確かめる
-  assert.equal(await tryOpen(second, directory, { session: "first-session" }), "");
+  assert.equal(await tryOpen(second, directory, {}), "");
   assert.equal(await tryOpen(page, directory, {}), "");
 
   // 後から開いたタブを、ストアを閉じずに閉じる
   await page.close();
   await second.evaluate(() => window.akeTest.closeStore());
 
-  // 開いているタブがなくなれば、エンジンは止まり、違うセッションで開き直せる。
+  // 開いているタブがなくなれば、エンジンは止まり、違う設定で開き直せる。
   // 閉じたタブが切り離されるまでは、起動済みのエンジンと違う設定として拒否される
+  const newOptions = { segmentMaxBytes: 1024 };
   await waitUntil(
     "閉じたタブが切り離されること",
-    () => tryOpen(second, directory, { session: "second-session" }),
+    () => tryOpen(second, directory, newOptions),
     (message) => message === "",
   );
   await second.evaluate((table) => {
@@ -542,9 +543,11 @@ test("タブが閉じると切り離され、開いているタブがなくな�
   }, TABLE);
   await second.evaluate(() => window.akeTest.commit());
   const segments = await second.evaluate(() => window.akeTest.snapshot());
-  assert.deepEqual(
-    segments.map((segment) => segment.session),
-    ["second-session"],
+  assert.equal(segments.length, 1);
+  const newPaths = await listPaths(second, directory);
+  assert.match(
+    newPaths[0] ?? "",
+    /^tables\/samples\/partition_ms=\d+\/partition_start_ms=\d+\/000000\.parquet$/u,
   );
   await second.evaluate(() => window.akeTest.closeStore());
 });
@@ -573,7 +576,7 @@ test("ストアを開くと永続化が要求され、永続化の状態と容�
   await page.evaluate(() => window.akeTest.closeStore());
 });
 
-test("時間の経過だけで Row Group が書き出され、セグメントがローテーションされる", async ({
+test("時間の経過だけでローグループが書き出され、セグメントがローテーションされる", async ({
   page,
 }) => {
   const directory = storeDirectory("observations");
@@ -641,7 +644,6 @@ test("コンパクションは、OPFS のセグメントを 1 つにまとめ、
   // 一覧は、書き直したセグメント 1 つになる。行数は、元のセグメントの合計と一致する
   const segments = await page.evaluate(() => window.akeTest.snapshot());
   assert.equal(segments.length, 1);
-  assert.equal(segments[0]?.path, paths[0]);
   assert.equal(segments[0]?.rows, "300");
 
   // 行は 1 つも失われず、重複もせず、追加した順に並んでいる
@@ -673,4 +675,41 @@ test("コンパクションは、OPFS のセグメントを 1 つにまとめ、
     replaced: 0,
   });
   await page.evaluate(() => window.akeTest.closeStore());
+});
+
+test("Store.destroy でストアのファイルをすべて削除できる", async ({ page }) => {
+  const directory = storeDirectory("store-destroy");
+  await openPage(page);
+  await page.evaluate((options) => window.akeTest.openStore(options), { directory });
+  await page.evaluate(() => {
+    window.akeTest.appendSampleRows("samples", 0, 10, false);
+  });
+  await page.evaluate(() => window.akeTest.commit());
+  await page.evaluate(() => window.akeTest.closeStore());
+
+  const before = await page.evaluate((name) => window.akeTest.listOpfs(name), directory);
+  assert.ok(before.length > 0, "削除前のファイルがない");
+  await page.evaluate((name) => window.akeTest.destroyStore(name), directory);
+  const after = await page.evaluate((name) => window.akeTest.listOpfs(name), directory);
+  assert.deepEqual(after, [], "ストアのファイルが残っている");
+});
+
+test("Store.destroy は開いているストアを削除しない", async ({ page }) => {
+  const directory = storeDirectory("store-destroy-open");
+  await openPage(page);
+  await page.evaluate((options) => window.akeTest.openStore(options), { directory });
+  await assert.rejects(
+    page.evaluate((name) => window.akeTest.destroyStore(name), directory),
+    /store is already open/u,
+  );
+  await page.evaluate(() => window.akeTest.closeStore());
+  await page.evaluate((name) => window.akeTest.destroyStore(name), directory);
+});
+
+test("Store.destroy は不正なディレクトリ名を拒否する", async ({ page }) => {
+  await openPage(page);
+  await assert.rejects(
+    page.evaluate(() => window.akeTest.destroyStore("")),
+    /invalid directory/u,
+  );
 });

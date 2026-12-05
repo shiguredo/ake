@@ -156,7 +156,7 @@ impl ColumnChunkMeta {
     }
 }
 
-/// 確定済みの Row Group 1 つ分のメタデータ。
+/// 確定済みのローグループ 1 つ分のメタデータ。
 pub(crate) struct RowGroupMeta {
     /// 行数。
     pub(crate) num_rows: u64,
@@ -363,7 +363,7 @@ pub(crate) fn write_file_metadata(
     writer.end_struct();
 }
 
-/// Row Group のメタデータ (`RowGroup`) をリストの要素として書く。
+/// ローグループのメタデータ (`RowGroup`) をリストの要素として書く。
 fn write_row_group(
     writer: &mut ThriftWriter<'_>,
     schema: &Schema,
@@ -429,7 +429,7 @@ fn write_row_group(
     // 3: required i64 num_rows
     writer.field_i64(3, to_i64(row_group.num_rows));
     if let Some(first) = row_group.columns.first() {
-        // 5: optional i64 file_offset (Row Group の最初のページの位置)
+        // 5: optional i64 file_offset (ローグループの最初のページの位置)
         writer.field_i64(5, to_i64(first.start_offset()));
     }
     // 6: optional i64 total_compressed_size
@@ -613,7 +613,7 @@ pub(crate) struct ChunkInfo {
     pub(crate) compressed_size: u64,
 }
 
-/// 読み戻した Row Group 1 つ分の情報。
+/// 読み戻したローグループ 1 つ分の情報。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct RowGroupInfo {
     /// 行数。
@@ -629,7 +629,7 @@ pub(crate) struct FileInfo {
     pub(crate) schema: Schema,
     /// 総行数。
     pub(crate) num_rows: u64,
-    /// Row Group の並び。
+    /// ローグループの並び。
     pub(crate) row_groups: Vec<RowGroupInfo>,
 }
 
@@ -707,7 +707,7 @@ struct RawChunk {
     dictionary_page_offset: Option<i64>,
 }
 
-/// 読み戻した Row Group のメタデータ。スキーマと照合する前の内容である。
+/// 読み戻したローグループのメタデータ。スキーマと照合する前の内容である。
 struct RawRowGroup {
     num_rows: i64,
     chunks: Vec<RawChunk>,
@@ -1051,7 +1051,7 @@ fn read_column_metadata(reader: &mut ThriftReader<'_>) -> Result<RawChunk, Error
     })
 }
 
-/// Row Group のメタデータ (`RowGroup`) を、リストの要素として読む。
+/// ローグループのメタデータ (`RowGroup`) を、リストの要素として読む。
 fn read_row_group(reader: &mut ThriftReader<'_>) -> Result<RawRowGroup, Error> {
     let mut chunks = None;
     let mut num_rows = None;
@@ -1112,7 +1112,7 @@ fn leaves(schema: &Schema) -> Vec<Leaf<'_>> {
     leaves
 }
 
-/// Row Group のメタデータをスキーマと照合し、読み出しに使う情報にする。
+/// ローグループのメタデータをスキーマと照合し、読み出しに使う情報にする。
 fn check_row_group(leaves: &[Leaf<'_>], raw: &RawRowGroup) -> Result<RowGroupInfo, Error> {
     if raw.chunks.len() != leaves.len() {
         return Err(invalid(

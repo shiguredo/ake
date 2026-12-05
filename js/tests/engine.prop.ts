@@ -40,7 +40,7 @@ const MAX_ROWS = 20;
 /** 1 ケースで生成する操作の数の上限 */
 const MAX_STEPS = 12;
 
-/** Row Group を出力する間隔 (ミリ秒)。時刻の経過による出力が起きるよう、短くしている */
+/** ローグループを出力する間隔 (ミリ秒)。時刻の経過による出力が起きるよう、短くしている */
 const ROW_GROUP_INTERVAL_MS = 100;
 
 /** セグメントをローテーションする間隔 (ミリ秒) */
@@ -118,7 +118,7 @@ function stepArbitrary(
       weight: STEP_WEIGHTS.tick,
       arbitrary: fc.record({
         kind: fc.constant("tick" as const),
-        // Row Group の出力とセグメントのローテーションの、両方の間隔をまたげる幅にする
+        // ローグループの出力とセグメントのローテーションの、両方の間隔をまたげる幅にする
         elapsedMs: fc.integer({ min: 0, max: 600 }),
       }),
     },
@@ -128,7 +128,7 @@ function stepArbitrary(
 /**
  * 1 ケース分の入力を生成する
  *
- * Row Group とセグメントが細かく切り替わる設定と、まとまる設定の両方を試す。
+ * ローグループとセグメントが細かく切り替わる設定と、まとまる設定の両方を試す。
  * 文字列を ASCII の文字だけにするかどうかと、NULL を生成するかどうかは、ケース単位で決める。
  * 文字列のカラムのすべての値が ASCII である場合と、そうでない場合とで、Wasm のメモリへの
  * 書き込み方が分かれるためである。
@@ -151,7 +151,8 @@ const engineCaseArbitrary: fc.Arbitrary<EngineCase> = fc
 /** エンジンの設定を作る */
 function optionsOf(engineCase: EngineCase): EngineOptions {
   return {
-    session: "session-1",
+    partitionMs: 3_600_000,
+    initialWallMs: 0,
     rowGroupTargetBytes: engineCase.rowGroupTargetBytes,
     rowGroupIntervalMs: ROW_GROUP_INTERVAL_MS,
     segmentMaxBytes: engineCase.segmentMaxBytes,

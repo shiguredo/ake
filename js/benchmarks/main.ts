@@ -356,10 +356,10 @@ const api: AkeBenchApi = {
 
   async run(options: RunOptions): Promise<RunResult> {
     runCount += 1;
-    const store = await Store.open({
-      directory: `bench-${runCount}`,
-      rowGroupIntervalMs: options.rowGroupIntervalMs,
-    });
+    const store = await Store.open(
+      { directory: `bench-${runCount}` },
+      { rowGroupIntervalMs: options.rowGroupIntervalMs },
+    );
     let droppedRows = 0;
     store.onDropped = (dropped): void => {
       droppedRows += dropped.rows;

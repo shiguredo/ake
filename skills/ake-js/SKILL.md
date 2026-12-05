@@ -1,6 +1,6 @@
 ---
 name: ake-js
-description: "時雨堂の追記専用ストレージエンジン Ake のブラウザ向けライブラリ @shiguredo/ake の機能 / API リファレンス。ブラウザの Origin Private File System (OPFS) へ Apache Parquet のファイルとしてデータを保存する。Store / Table / JsonTable の使い方、設定、データ型、JSON の取り込み、コミットと失敗の通知、複数のタブからの利用、コンパクション、DuckDB-Wasm からの読み出し、Parquet の対応範囲に関する質問時に使用。"
+description: "時雨堂の追記専用ストレージエンジン Ake のブラウザ向けライブラリ @shiguredo/ake の機能 / API リファレンス。ブラウザの Origin Private File System (OPFS) へ Apache Parquet のファイルとしてデータを保存する。Store / Table / JsonTable の使い方、設定、データ型、JSON の取り込み、コミットと失敗の通知、複数のタブからの利用、リテンション、コンパクション、DuckDB-Wasm からの読み出し、Parquet の対応範囲に関する質問時に使用。"
 ---
 
 # ake-js
@@ -13,8 +13,10 @@ description: "時雨堂の追記専用ストレージエンジン Ake のブラ�
   - WebAssembly により動作し、OPFS へ保存する
   - 圧縮と書き込みは SharedWorker の中で行い、メインスレッドの処理を妨げない
   - 同じストアを複数のタブから開ける。すべてのタブが、1 つのエンジンを共有する
+- リテンション
+  - 指定した期間を過ぎたパーティションを、まとめてドロップする (行単位の削除ではない)
 - 追記専用
-  - 行の更新と削除は行わない
+  - 行の更新と行単位の削除は行わない (リテンションのドロップを除く)
 - Apache Parquet
   - Zstandard による圧縮に対応する
   - 保存したファイルは、変換せずに DuckDB-Wasm と DuckDB で読める
@@ -32,7 +34,7 @@ description: "時雨堂の追記専用ストレージエンジン Ake のブラ�
 | 項目 | 内容 |
 | --- | --- |
 | パッケージ名 | `@shiguredo/ake` |
-| バージョン | 2026.0.0 |
+| バージョン | 2026.1.0-canary.3 |
 | ライセンス | Apache-2.0 |
 | 対象のブラウザ | Google Chrome 最新版、Microsoft Edge 最新版、Mozilla Firefox 最新版、Apple Safari 27 以降 |
 | 使うブラウザの機能 | Origin Private File System (OPFS)、File System API、SharedWorker、Web Locks API |
@@ -66,7 +68,7 @@ await store.commit();
 await store.close();
 ```
 
-高頻度の観測データは、カラム単位の値の並びとしてまとめて追加できます。
+同じ形の行がたくさんある場合は、カラム単位で値をまとめて追加できます。
 
 ```typescript
 const samples = store.table("audio_level", { timestamp_ms: "float64", level: "float32" });
@@ -103,30 +105,39 @@ import type {
   BatchOf,
   ColumnType,
   CompactionResult,
-  Compression,
   DroppedRows,
   JsonColumn,
   JsonColumnType,
   JsonSchema,
+  RetentionDrop,
+  RetentionDropFailed,
   RowOf,
   Schema,
   SegmentInfo,
   Snapshot,
+  StartupDrops,
   StorageStatus,
   StoreOptions,
+  TableOptions,
 } from "@shiguredo/ake";
 ```
 
 | API | 内容 |
 | --- | --- |
-| `Store.open(options)` | ストアを開く。`Promise<Store>` を返す |
+| `Store.open(options)` | ストアを開く。`retention.maxAgeMs` でストア全体のリテンションを指定できる。`Promise<Store>` を返す |
+| `Store.destroy(directory)` | ストアのディレクトリを再帰的に削除する。開いているストアがあるとリジェクトする |
 | `Store.storageStatus()` | ストレージが永続化されているかどうかと、容量の見積もりを返す。ストアを開いていなくても呼べる |
-| `store.table(name, schema)` | 型付きのカラムを持つテーブルを取得する。初めての名前なら作る |
-| `store.jsonTable(name, schema)` | JSON のテキストを行として取り込むテーブルを取得する。初めての名前なら作る |
+| `store.table(name, schema, options?)` | 型付きのカラムを持つテーブルを取得する。初めての名前なら作る。`options.retention.maxAgeMs` でテーブルごとのリテンションを指定できる。パーティション幅以上、かつストア全体のリテンション以下でなければならない |
+| `store.jsonTable(name, schema, options?)` | JSON のテキストを行として取り込むテーブルを取得する。リテンションの指定は `table()` と同じ |
 | `store.commit()` | それまでに追加した行を、確定済みの Parquet ファイルにする |
-| `store.compact()` | 小さなファイルをまとめて書き直す。まとめられるファイルがなくなると解決する |
+| `store.compact()` | 小さなファイルをまとめて書き直す。まとめられるファイルがなくなると解決する。入力のパーティションが期限切れになるとリジェクトする |
 | `store.snapshot()` | 確定済みのファイルの一覧を取得する |
 | `store.onDropped` | 行を保存できずに捨てたときに呼ばれる関数を設定する |
+| `store.onRetentionDrop` | 期限切れのパーティションをドロップしたときに呼ばれる関数を設定する。`droppedBeforeMs` はドロップしたパーティションの終了時刻であり、リテンションの境界ではない |
+| `store.onRetentionDropFailed` | ドロップに失敗したときに呼ばれる関数を設定する。次のティックで再試行する |
+| `store.onTableError` | テーブルの作成に失敗したときに呼ばれる関数を設定する |
+| `store.startupDrops` | 起動時にストア全体のリテンションでドロップ待ちだったデータの概要。`partitions`、`segments`、`bytes` を持つ。2 つ目のタブでは 0 になる |
+| `store.retentionMaxAgeMs` | エンジンが実際に使っているストア全体のリテンションの期間 (ミリ秒)。指定していない場合は `undefined` |
 | `store.droppedRows` | 保存できずに捨てた行数の合計 |
 | `store.close()` | ストアを閉じる |
 | `table.append(row)` | 行を 1 つ追加する |
@@ -136,9 +147,10 @@ import type {
 | `jsonTable.flush()` | メインスレッドに溜まっているテキストを、すぐにワーカーへ送る |
 
 - `append()` と `appendJson()` は、応答を待たない。追加できなかった行は `store.onDropped` で知らされる
-- 同じ名前で `table()` や `jsonTable()` を 2 度目以降に呼ぶと、定義を検証せずに作成済みのテーブルを返す
+  - 捨てた理由には、保存できなかった行と、テーブルの作成に失敗した後の行 (`table could not be created`) がある
+- 同じ名前で `table()` や `jsonTable()` を 2 度目以降に呼ぶと、作成済みのテーブルを返す。リテンションは定義の一部であり、同じ値を指定する必要がある
 - `snapshot()` が返す `Snapshot` は、`segments` (確定済みのファイルの一覧) と、`getFile(segment)` (`File` を返す)、`close()` を持つ
-- `SegmentInfo` は、`path`、`table`、`session`、`sequence`、`lastSequence`、`bytes`、`rows` を持つ。`sequence`、`lastSequence`、`bytes`、`rows` は `bigint` である。過去のセッションが書き込んだファイルの `rows` は `undefined` になる
+- `SegmentInfo` は、`id` (セグメントを一意に識別する ID)、`table`、`partitionStartMs` (パーティションの開始時刻。エポックミリ秒)、`sequence`、`lastSequence`、`bytes`、`rows` を持つ。`sequence`、`lastSequence`、`bytes`、`rows` は `bigint` である。過去の起動で書き込んだファイルの `rows` は `undefined` になる
 - `CompactionResult` は、`compacted` (書き直してできたファイルの数) と `replaced` (置き換えた元のファイルの数) を持つ
 - `StorageStatus` は、`persisted`、`usageBytes`、`quotaBytes` を持つ。値はオリジン全体のものである
 
@@ -149,21 +161,14 @@ import type {
 | 設定 | 既定値 | 内容 |
 | --- | --- | --- |
 | `directory` | なし | OPFS の直下に作る、ストアのディレクトリの名前 |
-| `session` | エンジンを起動するたびに生成 | セグメントを置くディレクトリの名前 |
-| `persist` | `true` | ブラウザにストレージの永続化を要求するかどうか |
-| `compression` | `"zstd"` | ページの圧縮方式。`"zstd"` または `"uncompressed"` |
-| `statistics` | `true` | Row Group 単位のカラム統計情報を生成するかどうか |
-| `rowGroupTargetBytes` | 256 KiB | Row Group を出力する目安のサイズ |
-| `rowGroupIntervalMs` | 5 秒 | Row Group を出力する間隔 |
-| `segmentMaxBytes` | 32 MiB | セグメントの最大サイズ |
-| `segmentIntervalMs` | 5 秒 | セグメントをローテーションする間隔 |
-| `maxPendingIoBytes` | 16 MiB | 完了していない書き込みのバイト数の上限 |
-| `compactionMinSegments` | 12 | コンパクションを自動で始める、まとめられるファイルの数。0 の場合は自動では始めない |
-| `tickIntervalMs` | 1 秒 | エンジンへ時刻を通知する間隔 |
-| `batchRows` | 1024 行 | `append()` で溜めた行をワーカーへ送る行数 |
-| `batchIntervalMs` | 250 ミリ秒 | `append()` で溜めた行をワーカーへ送る間隔 |
+| `retention.maxAgeMs` | なし (ストア全体ではドロップしない) | 期限切れにするまでのリテンションの期間 (ミリ秒)。パーティション幅の既定値である 1 時間以上。最大 `maxAgeMs + 1 時間 + tick 間隔` 残る |
+| 2 つ目のタブ | なし | `maxAgeMs` を省略した場合は最初のタブの値を使い、明示的に違う値を指定した場合はリジェクトする |
 
-ディレクトリ、セッション、テーブルの名前には、1 バイト以上 64 バイト以下の ASCII 英数字、`_`、`-` だけを使えます。
+テーブルごとのリテンションは `store.table(name, schema, { retention: { maxAgeMs } })` で指定します。パーティション幅以上、かつストア全体の設定以下でなければなりません。設定は保存されず、開くたびに指定します。2 つ目のタブも同じ値を指定してください。
+
+ディレクトリとテーブルの名前には、1 バイト以上 64 バイト以下の ASCII 英数字、`_`、`-` だけを使えます。
+
+カラム名には `partition_ms` と `partition_start_ms` を使えません (大文字小文字を区別しない)。パーティションの列として予約されているためです。
 
 ## データ型
 
@@ -225,7 +230,7 @@ JSON のテキスト 1 件が 1 行になります。型付きのカラムへ写
 
 - 追加した行は、いったんメモリ上に溜められる
 - `commit()` が解決した時点で、それまでに追加した行は確定済みの Parquet ファイルになっている
-  - I/O の失敗で行が失われた場合、`commit()` は reject する
+  - I/O の失敗で行が失われた場合、`commit()` はリジェクトする
 - コミットしなくても、セグメントは一定の時間またはサイズでローテーションされ、確定済みのファイルとして公開される
 - 行を保存できずに捨てた場合は、`store.onDropped` に設定した関数が、理由とともに呼ばれる
   - 完了していない書き込みが上限を超えた場合
@@ -233,7 +238,7 @@ JSON のテキスト 1 件が 1 行になります。型付きのカラムへ写
   - JSON のテキストを行にできなかった場合。同じときに追加した他のテキストは保存される
 - 同じディレクトリを複数のタブから開くと、すべてのタブが 1 つのエンジンを共有する
   - `commit()` は、どのタブが追加した行も確定させる
-  - エンジンの設定は、最初に開いたタブのものを使う。違う設定で開くと、`Store.open()` は reject する
+  - エンジンの設定は、最初に開いたタブのものを使う。違う設定で開くと、`Store.open()` はリジェクトする
   - 同じ名前のテーブルを違う定義で使うと、後から使ったタブの行は捨てられる
   - I/O の失敗でセグメントを破棄した場合は、開いているすべてのタブの `onDropped` が呼ばれる
   - 開いているタブがなくなると、エンジンは止まる
@@ -243,9 +248,9 @@ JSON のテキスト 1 件が 1 行になります。型付きのカラムへ写
 パスはストアのルートからの相対パスです。
 
 ```text
-tables/<テーブル名>/<セッション名>/000000.parquet         確定済みのセグメント
-tables/<テーブル名>/<セッション名>/000001.parquet.tmp     書き込み中のセグメント
-tables/<テーブル名>/<セッション名>/000002-000005.parquet  連番 2 から 5 のセグメントをまとめたもの
+tables/<テーブル名>/partition_ms=<ms>/partition_start_ms=<epoch_ms>/000000.parquet         確定済みのセグメント
+tables/<テーブル名>/partition_ms=<ms>/partition_start_ms=<epoch_ms>/000001.parquet.tmp     書き込み中のセグメント
+tables/<テーブル名>/partition_ms=<ms>/partition_start_ms=<epoch_ms>/000002-000005.parquet  連番 2 から 5 のセグメントをまとめたもの
 ```
 
 - 書き込みの手順
@@ -262,20 +267,20 @@ tables/<テーブル名>/<セッション名>/000002-000005.parquet  連番 2 �
   - 永続化されていないストレージは、容量が足りなくなると、ブラウザがオリジンのデータごと消すことがある
   - `Store.open()` は、ブラウザにストレージの永続化を要求する。認めるかどうかはブラウザが決める
     - 許可のダイアログを表示するブラウザもある。`Store.open()` は、その答えを待たない
-    - `persist: false` を渡すと要求しない
+    - 永続化を要求しないようにするには、低レベル API の `EngineRunner` を使う
   - 永続化されているかどうかと、容量の見積もりは、`Store.storageStatus()` で取得できる
 - スキーマ
   - スキーマは保存しない。ストアを開くたびに、テーブルを作るときに渡したものを使う
   - 以前と違うスキーマを渡すと、同じテーブルのディレクトリに、カラムの構成が違うファイルができる
     - 読むときは、DuckDB の `read_parquet(..., union_by_name = true)` のように、カラム名で突き合わせる指定を使う
-  - テーブルを作った後に、同じセッションの中でスキーマを変えることはできない
+  - 同じエンジンの実行中に、スキーマを変えることはできない
 
 ## コンパクション
 
-Ake は、追加したデータを 5 秒ごとに Parquet ファイルとして確定する。タブを閉じても、失われるのは最後の数秒分だけである。その代わりに、小さなファイルがたくさんできる。コンパクションは、小さなファイルを 1 つのファイルへまとめて書き直す。データは失われず、内容も変わらない。
+Ake は、追加したデータを 5 秒ごとに Parquet ファイルとして確定する。タブを閉じても、失われるのは最後の数秒分だけである。その代わりに、小さなファイルがたくさんできる。コンパクションは、小さなファイルを 1 つのファイルへまとめて書き直す。データは失われず、内容も変わらない。ただしリテンションが有効な場合、期限切れの時間区間はドロップされ得る。
 
 - 小さなファイルが 12 個たまるたびに、自動で 1 つにまとめる
-  - 数は `Store.open()` の `compactionMinSegments` で変えられる。0 を指定すると、自動ではまとめない
+  - 数は高レベル API では公開していない。変えるには低レベル API の `EngineRunner` を使う
 - `store.compact()` で、好きなときにまとめることもできる
 
 ```typescript
@@ -285,23 +290,77 @@ console.log(result.compacted, result.replaced);
 ```
 
 - まとめる対象
-  - 同じテーブルの同じセッションにあり、連番が隣り合う、確定済みのセグメント
+  - 同じテーブルの同じパーティションにあり、連番が隣り合う、確定済みのセグメント
   - `segmentMaxBytes` より小さく、まとめた後の合計が `segmentMaxBytes` 以下になるもの
-  - スキーマが同じもの。過去のセッションのセグメントも対象になる
+  - スキーマが同じもの。過去のパーティションのセグメントも対象になる
+
 - まとめ方
-  - 元のセグメントを読み、行を 1 つのセグメントへ書き直す。Row Group と圧縮もまとまる
+  - 元のセグメントを読み、行を 1 つのセグメントへ書き直す。ローグループと圧縮もまとまる
   - 書き直したセグメントは、まとめた連番の範囲を名前に持つ (`000002-000005.parquet`)
   - 書き直したセグメントを公開した後に、元のセグメントを削除する
 - 途中で終了した場合
   - 公開する前に終了した場合は、元のセグメントがそのまま残る
   - 公開した後、元のセグメントを削除し終える前に終了した場合は、次に開いたときに削除する。範囲つきの名前から、置き換え済みであることが分かる
-  - どの時点で終了しても、行は失われない
+  - どの時点で終了しても、コンパクション自体では行は失われない (リテンションが有効な場合、期限切れの時間区間はドロップされ得る)
 - 自動のコンパクション
   - 他より極端に大きなセグメントは、対象から外す。大きくなったセグメントを、小さなセグメントが少したまるたびに丸ごと書き直さないためである
+  - リテンションの期間を過ぎた (次の 1 パーティション幅の間に削除される) パーティションは、対象から外す
 - 読めるファイル
   - ake が書いた形のファイルだけを読む。それ以外の形のファイルは、対象から外す
 - 取得済みの一覧
-  - `snapshot()` で取得済みの一覧や `File` は、元のセグメントを指したままになる。コンパクションの後は取得し直す
+  - `snapshot()` で取得済みの一覧や `File` は、元のセグメントを指したままになる。コンパクションやリテンションのドロップの後は取得し直す
+
+## 低レベル API (`@shiguredo/ake/api`)
+
+`EngineRunner`、`OpfsStorage`、`loadWasm` を公開する。パーティションの幅、初期の実時刻、前方ジャンプ制限、ティック、コンパクションを細かく制御できる。
+
+- `OpfsStorage.open(directory)` はストアの排他ロックを取得する。`close()` で解放する
+- `EngineRunner.start(wasm, storage, options, listener)` は起動時のドロップ概要を返す
+- `runner.tick(monotonicMs, wallMs)` で時計を注入できる。リテンションの期限を進めるには `wallMs` を明示する
+- `listener.onPartitionDropped` / `onPartitionDropFailed` でドロップを通知する
+
+```typescript
+import { EngineRunner, OpfsStorage, loadWasm } from "@shiguredo/ake/api";
+
+const wasm = await loadWasm();
+const storage = await OpfsStorage.open("ake");
+const { runner, startupDrops } = await EngineRunner.start(
+  wasm,
+  storage,
+  {
+    rowGroupTargetBytes: 256 * 1024,
+    rowGroupIntervalMs: 5_000,
+    segmentMaxBytes: 32 * 1024 * 1024,
+    segmentIntervalMs: 5_000,
+    maxPendingIoBytes: 16 * 1024 * 1024,
+    compactionMinSegments: 12,
+    compression: "zstd",
+    statistics: true,
+    partitionMs: 3_600_000,
+    initialWallMs: Date.now(),
+    maxWallJumpMs: 60_000,
+    retentionMaxAgeMs: 7 * 24 * 3_600_000,
+  },
+  {
+    onSegmentFailed: (path, lostRows) => {
+      console.log("segment failed:", path, lostRows);
+    },
+    onPartitionDropped: (dropped) => {
+      console.log(dropped.table, dropped.partitionStartMs, dropped.segments, dropped.bytes);
+    },
+    onPartitionDropFailed: (failed) => {
+      console.log(failed.table, failed.partitionStartMs, failed.segments, failed.bytes);
+    },
+  },
+);
+
+console.log(startupDrops);
+
+runner.tick(performance.now(), Date.now());
+await runner.pump();
+await runner.compact();
+await runner.close();
+```
 
 ## DuckDB-Wasm から読む
 
@@ -316,7 +375,8 @@ const names: string[] = [];
 for (const [index, segment] of snapshot.segments.entries()) {
   // File は、ファイル全体をメモリへ読み込まずに登録できる
   const file = await snapshot.getFile(segment);
-  const name = `segment-${index}.parquet`;
+  // ディレクトリ名を `key=value` にすると、DuckDB がパーティションの値をカラムとして読める
+  const name = `partition_start_ms=${segment.partitionStartMs}/segment-${index}.parquet`;
   await database.registerFileHandle(name, file, DuckDBDataProtocol.BROWSER_FILEREADER, true);
   names.push(`'${name}'`);
 }
@@ -324,7 +384,9 @@ await snapshot.close();
 
 const connection = await database.connect();
 const result = await connection.query(
-  `SELECT kind, count(*) AS rows FROM read_parquet([${names.join(", ")}]) GROUP BY kind`,
+  `SELECT kind, partition_start_ms, count(*) AS rows
+   FROM read_parquet([${names.join(", ")}], hive_partitioning = true)
+   GROUP BY kind, partition_start_ms`,
 );
 console.log(result.toArray());
 await connection.close();
@@ -340,7 +402,7 @@ await connection.close();
   - PLAIN エンコーディング
   - VARIANT の `metadata` の辞書エンコーディング。同じキーを持つ行が続くと、キーの一覧は 1 回だけ書かれる
   - Zstandard によるページの圧縮 (圧縮レベルは 1 種類)、または圧縮なし
-  - Row Group 単位のカラム統計情報 (NULL の個数と Min / Max)
+  - ローグループ単位のカラム統計情報 (NULL の個数と Min / Max)
 - 対応していないもの
   - VARIANT 以外のネストした型
   - STRING、TIMESTAMP、VARIANT 以外の論理型 (DATE や DECIMAL など)
@@ -351,6 +413,5 @@ await connection.close();
 ## そのほかの対応していないもの
 
 - JSON の入れ子の中の値を、型付きのカラムへ写すこと
-- 別のセッションのセグメントをまたいだコンパクション
-- 古いセグメントの自動削除
+- 別のパーティションのセグメントをまたいだコンパクション
 - 書き込み中のセグメントの、異常終了後の復旧

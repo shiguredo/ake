@@ -5,6 +5,7 @@
 
 use std::string::{String, ToString};
 
+use ake::config::Retention;
 use ake::error::Error;
 use ake::id::TableId;
 use ake::json::{JsonColumn, JsonMapping, JsonType, TimestampFormat};
@@ -62,12 +63,30 @@ impl Engine {
     ///
     /// 成功しても失敗しても、組み立て中の対応は空になる。
     #[wasm_bindgen(js_name = createJsonTable)]
-    pub fn create_json_table(&mut self, name: &str, payload: String) -> Result<u32, JsError> {
+    pub fn create_json_table(
+        &mut self,
+        name: &str,
+        payload: String,
+        retention_max_age_ms: Option<f64>,
+    ) -> Result<u32, JsError> {
         let columns = core::mem::take(&mut self.json_columns);
         let mapping = JsonMapping::new(columns, payload).map_err(js_error)?;
+        if let Some(max_age_ms) = retention_max_age_ms
+            && (!max_age_ms.is_finite()
+                || max_age_ms < 0.0
+                || max_age_ms.fract() != 0.0
+                || max_age_ms > u64::MAX as f64)
+        {
+            return Err(JsError::new(&format!(
+                "invalid retention max_age_ms: actual={max_age_ms}"
+            )));
+        }
+        let retention = retention_max_age_ms.map(|max_age_ms| Retention {
+            max_age_ms: max_age_ms as u64,
+        });
         let table = self
             .engine
-            .create_table(name, mapping.schema().clone())
+            .create_table_with_retention(name, mapping.schema().clone(), retention)
             .map_err(js_error)?;
         self.json_tables.insert(table.get(), mapping);
         Ok(table.get())

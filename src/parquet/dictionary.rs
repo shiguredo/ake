@@ -42,7 +42,7 @@ impl<'a> Dictionary<'a> {
     /// # Panics
     ///
     /// 異なる値の個数が 32 bit に収まらない場合はパニックする。
-    /// エンコーダーが Row Group のサイズを制限しているため、そのような入力は渡されない。
+    /// エンコーダーがローグループのサイズを制限しているため、そのような入力は渡されない。
     pub(crate) fn build(values: impl Iterator<Item = &'a [u8]>) -> Self {
         let mut entries: Vec<&'a [u8]> = Vec::new();
         let mut indices = Vec::new();
@@ -86,7 +86,7 @@ impl<'a> Dictionary<'a> {
     /// # Panics
     ///
     /// 長さが 32 bit に収まらない値が含まれる場合はパニックする。
-    /// エンコーダーが Row Group のサイズを制限しているため、そのような値は渡されない。
+    /// エンコーダーがローグループのサイズを制限しているため、そのような値は渡されない。
     pub(crate) fn encode_entries(&self, out: &mut Vec<u8>) {
         for entry in &self.entries {
             let len = u32::try_from(entry.len())

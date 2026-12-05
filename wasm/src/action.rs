@@ -29,6 +29,7 @@ impl Engine {
             Action::Rename { .. } => ActionKind::Rename,
             Action::Delete { .. } => ActionKind::Delete,
             Action::Read { .. } => ActionKind::Read,
+            Action::DeleteDirectory { .. } => ActionKind::DeleteDirectory,
         })
     }
 
@@ -51,6 +52,7 @@ impl Engine {
                 | Action::Write { path, .. }
                 | Action::Sync { path, .. }
                 | Action::Delete { path, .. }
+                | Action::DeleteDirectory { path, .. }
                 | Action::Read { path, .. }
                 | Action::Rename { from: path, .. },
             ) => path.clone(),

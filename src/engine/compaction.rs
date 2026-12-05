@@ -1,6 +1,6 @@
 //! 小さなセグメントをまとめて書き直す (コンパクション)。
 //!
-//! 同じテーブルの同じセッションにあり、連番が隣り合う確定済みのセグメントを読み、
+//! 同じテーブルの同じパーティションにあり、連番が隣り合う確定済みのセグメントを読み、
 //! その行を 1 つのセグメントへ書き直す。行は 1 つも失わず、内容も変えない。
 //!
 //! 手順は次のとおり。前の段階の成功を確かめてから、次の段階へ進む。
@@ -11,7 +11,8 @@
 //! 4. 確定済みのセグメントの一覧を入れ替え、元のセグメントの削除を依頼する
 //!
 //! 元のセグメントの削除を依頼するのは、書き直したセグメントを公開した後である。
-//! どの時点で終了しても、行は失われない。3 と 4 の間で終了した場合は、元のセグメントが
+//! どの時点で終了しても、コンパクション自体では行は失われない。ただし保持期間が有効な
+//! 場合、期限切れのパーティションはドロップされ得る。3 と 4 の間で終了した場合は、元のセグメントが
 //! 残るが、次に起動したときに、範囲つきの名前から置き換え済みと分かるため削除する。
 //!
 //! まとめた範囲は、元のセグメントの連番の範囲の和とちょうど一致する。連番が隣り合う
@@ -29,7 +30,7 @@ use crate::parquet::encoder::ParquetEncoder;
 use crate::parquet::error::Error as ParquetError;
 use crate::parquet::reader::ParquetReader;
 use crate::parquet::schema::Schema;
-use crate::path;
+use crate::partition_path;
 use crate::segment::SegmentInfo;
 
 use super::{Engine, OperationKind};
@@ -37,10 +38,10 @@ use super::{Engine, OperationKind};
 /// 1 回のコンパクションでまとめるセグメントの数の下限。
 const MIN_SEGMENTS: usize = 2;
 
-/// 読み戻す Row Group の行数の上限。
+/// 読み戻すローグループの行数の上限。
 ///
 /// 読み戻しには行数に比例したメモリを使う。壊れたファイルが極端に大きな行数を名乗っても
-/// 大量のメモリを確保しないよう、上限を設ける。これを超える Row Group を持つセグメントは、
+/// 大量のメモリを確保しないよう、上限を設ける。これを超えるローグループを持つセグメントは、
 /// まとめる対象から外す。
 const MAX_ROW_GROUP_ROWS: usize = 1 << 20;
 
@@ -65,7 +66,6 @@ pub(super) struct Compaction {
     /// それを次のコンパクションの結果と取り違えないために使う。
     generation: u64,
     table: String,
-    session: String,
     /// まとめる元のセグメント。連番の順に並ぶ。
     inputs: Vec<SegmentInfo>,
     /// 読み終えて、行を書き直した元のセグメントの数。
@@ -97,25 +97,34 @@ enum Rejection {
     Fatal,
 }
 
+impl Compaction {
+    /// コンパクションの入力セグメントを返す。
+    pub(super) fn inputs(&self) -> &[SegmentInfo] {
+        &self.inputs
+    }
+}
+
 impl Engine {
     /// 小さなセグメントをまとめて書き直すコンパクションを、1 つ始める。
     ///
-    /// 同じテーブルの同じセッションにあり、連番が隣り合う確定済みのセグメントを 2 つ以上
+    /// 同じテーブルの同じパーティションにあり、連番が隣り合う確定済みのセグメントを 2 つ以上
     /// 選び、1 つのセグメントへ書き直す。対象になるのは、設定のセグメントの最大サイズより
     /// 小さいセグメントであり、まとめた後の大きさがそれを大きく超えないように選ぶ。
-    /// 過去のセッションのセグメントも対象になる。
+    /// 過去のパーティションのセグメントも対象になる。
     ///
     /// 始めた場合は `true` を返す。まとめられるセグメントがない場合と、既にコンパクションが
     /// 進行中の場合は、何もせずに `false` を返す。
     ///
     /// 終わると [`Notification::CompactionCompleted`] を通知する。I/O の失敗などで
-    /// まとめられなかった場合は [`Notification::CompactionFailed`] を通知する。どちらの場合も、
-    /// 行は失われない。続けてこの関数を呼ぶと、残りのセグメントをまとめられる。
+    /// まとめられなかった場合は [`Notification::CompactionFailed`] を通知する。入力の
+    /// パーティションが期限切れになった場合も通知する。期限切れの場合は、入力のパーティションが
+    /// リテンションでドロップされるため、そのパーティションの行は失われる。続けてこの関数を
+    /// 呼ぶと、残りのセグメントをまとめられる。
     ///
     /// 起動時の復旧が完了していない場合は [`Error::NotReady`] を返す。
     pub fn compact(&mut self) -> Result<bool, Error> {
         self.ensure_ready()?;
-        Ok(self.start_compaction(MIN_SEGMENTS, false))
+        Ok(self.start_compaction(MIN_SEGMENTS, false, false))
     }
 
     /// コンパクションが進行中かどうかを返す。
@@ -126,13 +135,19 @@ impl Engine {
     /// まとめられるセグメントが `min_segments` 個以上あれば、コンパクションを始める。
     ///
     /// `balanced` が `true` の場合は、他より極端に大きなセグメントをまとめる対象から外す。
-    /// 始めた場合は `true` を返す。
-    pub(super) fn start_compaction(&mut self, min_segments: usize, balanced: bool) -> bool {
+    /// `skip_expiring` が `true` の場合は、保持期間を過ぎて削除待ちのパーティションを対象から
+    /// 外す。始めた場合は `true` を返す。
+    pub(super) fn start_compaction(
+        &mut self,
+        min_segments: usize,
+        balanced: bool,
+        skip_expiring: bool,
+    ) -> bool {
         if self.compaction.is_some() {
             return false;
         }
         let min_segments = min_segments.max(MIN_SEGMENTS);
-        let Some(inputs) = self.select_compaction(min_segments, balanced) else {
+        let Some(inputs) = self.select_compaction(min_segments, balanced, skip_expiring) else {
             return false;
         };
         let first = inputs
@@ -146,10 +161,10 @@ impl Engine {
         self.compaction = Some(Compaction {
             generation,
             table: first.table.clone(),
-            session: first.session.clone(),
-            incomplete_path: path::incomplete_compacted_segment_path(
+            incomplete_path: partition_path::incomplete_compacted_segment_path(
                 &first.table,
-                &first.session,
+                first.partition_ms,
+                first.partition_start_ms,
                 first.sequence,
                 last.last_sequence,
             ),
@@ -169,7 +184,7 @@ impl Engine {
 
     /// まとめる元のセグメントを選ぶ。
     ///
-    /// 同じテーブルの同じセッションで、連番がちょうど隣り合うセグメントの並びのうち、
+    /// 同じテーブルの同じパーティションで、連番がちょうど隣り合うセグメントの並びのうち、
     /// `min_segments` 個以上あるものを返す。大きさの合計は、設定のセグメントの最大サイズ
     /// 以下にする。読めなかったことがあるセグメントは選ばない。
     ///
@@ -178,18 +193,25 @@ impl Engine {
     /// 小さなセグメントが少したまるたびに丸ごと書き直すのを防ぐためである。この条件のもとでは、
     /// まとめるたびに大きさがおよそ倍になるため、同じ行を書き直す回数は、全体の大きさの
     /// 対数程度で済む。
-    fn select_compaction(&self, min_segments: usize, balanced: bool) -> Option<Vec<SegmentInfo>> {
+    fn select_compaction(
+        &self,
+        min_segments: usize,
+        balanced: bool,
+        skip_expiring: bool,
+    ) -> Option<Vec<SegmentInfo>> {
         let target = self.config.segment_max_bytes;
         let mut candidates: Vec<&SegmentInfo> = self.sealed.iter().collect();
         candidates.sort_by(|left, right| {
-            (&left.table, &left.session, left.sequence).cmp(&(
+            (&left.table, left.partition_start_ms, left.sequence).cmp(&(
                 &right.table,
-                &right.session,
+                right.partition_start_ms,
                 right.sequence,
             ))
         });
         let eligible = |segment: &SegmentInfo| {
-            segment.num_bytes < target && !self.compaction_skips.contains(&segment.path)
+            segment.num_bytes < target
+                && !self.compaction_skips.contains(&segment.path)
+                && !(skip_expiring && self.is_past_retention_age(segment))
         };
 
         let mut start = 0;
@@ -204,7 +226,7 @@ impl Engine {
             while let Some(next) = candidates.get(end).copied() {
                 let previous = candidates[end - 1];
                 let adjacent = next.table == previous.table
-                    && next.session == previous.session
+                    && next.partition_start_ms == previous.partition_start_ms
                     && previous.last_sequence.checked_add(1) == Some(next.sequence);
                 let Some(merged) = total.checked_add(next.num_bytes) else {
                     break;
@@ -226,6 +248,22 @@ impl Engine {
             start += 1;
         }
         None
+    }
+
+    /// 保持期間を過ぎたパーティションのセグメントかどうか。
+    ///
+    /// 期限切れの判定はパーティションの幅だけ遅れるため、`partition_start_ms + max_age_ms`
+    /// を過ぎたセグメントは、次の 1 パーティション幅の間に削除される。この間にまとめても、
+    /// 書き直したデータはすぐに削除されるため、自動のコンパクションは対象にしない。
+    fn is_past_retention_age(&self, segment: &SegmentInfo) -> bool {
+        let Some(max_age_ms) = super::retention_max_age_ms(
+            &self.tables,
+            self.config.retention.as_ref(),
+            &segment.table,
+        ) else {
+            return false;
+        };
+        segment.partition_start_ms.saturating_add(max_age_ms) <= self.logical_wall_ms
     }
 
     /// 次の元のセグメントの読み込みを依頼する。
@@ -350,7 +388,7 @@ impl Engine {
 
     /// 読み戻したバッチを、書き直す先のエンコーダーへ追加する。
     ///
-    /// バッファが目安のサイズに達するたびに Row Group を書き出し、その書き込みを依頼する。
+    /// バッファが目安のサイズに達するたびにローグループを書き出し、その書き込みを依頼する。
     fn append_compaction_batches(
         &mut self,
         compaction: &mut Compaction,
@@ -359,7 +397,7 @@ impl Engine {
     ) -> Result<(), Rejection> {
         let target = self.config.row_group_target_bytes;
         for batch in batches {
-            // 目安のサイズに達していれば、追加する前に Row Group を書き出す
+            // 目安のサイズに達していれば、追加する前にローグループを書き出す
             let mut flush = encoder.buffered_rows() > 0 && encoder.buffered_bytes() >= target;
             loop {
                 if flush {
@@ -506,7 +544,8 @@ impl Engine {
         let segment = SegmentInfo {
             path: compacted_path(&compaction),
             table: compaction.table.clone(),
-            session: compaction.session.clone(),
+            partition_ms: first.partition_ms,
+            partition_start_ms: first.partition_start_ms,
             sequence: first.sequence,
             last_sequence: last.last_sequence,
             num_bytes: compaction.bytes,
@@ -546,8 +585,9 @@ impl Engine {
 
     /// 進行中のコンパクションを中止する。
     ///
-    /// 元のセグメントには触れていないため、行は失われない。書きかけのファイルがあれば、
-    /// その削除を依頼する。`skipped` は、対象から外したセグメントのパスである。
+    /// 中止自体では、元のセグメントには触れておらず、行は失われない。ただし、期限切れの
+    /// 場合は入力のパーティションがリテンションでドロップされるため、その行は失われる。書きかけの
+    /// ファイルがあれば、その削除を依頼する。`skipped` は、対象から外したセグメントのパスである。
     pub(super) fn abort_compaction(&mut self, skipped: Option<String>) {
         let compaction = self
             .compaction
@@ -601,9 +641,10 @@ fn compacted_path(compaction: &Compaction) -> String {
         .inputs
         .last()
         .expect("never fails: a compaction has at least two inputs");
-    path::compacted_segment_path(
+    partition_path::compacted_segment_path(
         &compaction.table,
-        &compaction.session,
+        first.partition_ms,
+        first.partition_start_ms,
         first.sequence,
         last.last_sequence,
     )

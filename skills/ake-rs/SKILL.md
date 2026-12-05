@@ -1,6 +1,6 @@
 ---
 name: ake-rs
-description: "時雨堂の Sans I/O / no_std な追記専用ストレージエンジン ake (Rust クレート) の機能 / API リファレンス。追加された行を Apache Parquet のセグメントとして書き出す Engine の動かし方 (Action / Event / Notification)、EngineConfig、スキーマとカラムのバッチ、JSON の取り込み、コミット、コンパクション、ParquetReader、ファイルの配置、エラーに関する質問時に使用。"
+description: "時雨堂の Sans I/O / no_std な追記専用ストレージエンジン ake (Rust クレート) の機能 / API リファレンス。追加された行を Apache Parquet のセグメントとして書き出す Engine の動かし方 (Action / Event / Notification)、EngineConfig、スキーマとカラムのバッチ、JSON の取り込み、コミット、リテンション、コンパクション、ParquetReader、ファイルの配置、エラーに関する質問時に使用。"
 ---
 
 # ake-rs
@@ -14,10 +14,12 @@ Sans I/O / no_std な、追記専用のストレージエンジン。テーブ�
   - Tokio、同期 I/O、ブラウザの OPFS など、任意のストレージの上で動かせる
 - no_std 対応
   - `alloc` だけで動く
+- リテンション
+  - 指定した期間を過ぎたパーティションを、まとめてドロップする
 - 追記専用
-  - 行の更新と削除は行わない
+  - 行の更新と行単位の削除は行わない (リテンションのドロップを除く)
 - Streaming Write
-  - Row Group を確定するたびに書き出し、ファイル全体をメモリに保持しない
+  - ローグループを確定するたびに書き出し、ファイル全体をメモリに保持しない
 - Apache Parquet
   - Zstandard による圧縮に対応する
   - 保存したファイルは、変換せずに DuckDB で読める
@@ -35,11 +37,11 @@ Sans I/O / no_std な、追記専用のストレージエンジン。テーブ�
 | 項目 | 内容 |
 | --- | --- |
 | crate 名 | `ake` |
-| バージョン | 2026.0.0 |
+| バージョン | 2026.1.0-canary.3 |
 | Rust Edition | 2024 |
 | 最小 Rust バージョン | 1.95 |
 | ライセンス | Apache-2.0 |
-| 直接の依存 | `nojson` (JSON のパーサー)、`ruzstd` (Zstandard) |
+| 直接の依存 | `nojson` (JSON のパーサー)、`shiguredo_zstd` (Zstandard) |
 
 ブラウザから使う場合は、`@shiguredo/ake` を使う (`skills/ake-js/SKILL.md`)。`ake` と `@shiguredo/ake` は、常に同じバージョンでリリースする。
 
@@ -132,6 +134,11 @@ fn run(engine: &mut Engine, files: &mut BTreeMap<String, Vec<u8>>) -> Result<(),
                 files.remove(&path);
                 Event::IoCompleted { operation }
             }
+            Action::DeleteDirectory { path, .. } => {
+                let prefix = format!("{path}/");
+                files.retain(|key, _| !key.starts_with(&prefix));
+                Event::IoCompleted { operation }
+            }
         };
         engine.handle_event(event)?;
     }
@@ -141,7 +148,7 @@ fn run(engine: &mut Engine, files: &mut BTreeMap<String, Vec<u8>>) -> Result<(),
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     // ストレージに見立てた、パスごとのバイト列
     let mut files = BTreeMap::new();
-    let mut engine = Engine::new(EngineConfig::new("session-1"))?;
+    let mut engine = Engine::new(EngineConfig::new())?;
 
     // 起動時の復旧 (ファイルの列挙) が終わると、テーブルを作れるようになる
     run(&mut engine, &mut files)?;
@@ -174,7 +181,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
-    assert!(files.contains_key("tables/rtc_stats/session-1/000000.parquet"));
+    assert!(files.contains_key(
+        "tables/rtc_stats/partition_ms=3600000/partition_start_ms=0/000000.parquet"
+    ));
     Ok(())
 }
 ```
@@ -187,13 +196,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 4. `poll_notification()` で `Notification` を受け取る
 
 - エンジンは、最初に `Action::List` を出力する。その結果を通知して `Notification::Ready` を受け取るまで、テーブルの作成や行の追加はできない (`Error::NotReady`)
-- エンジンは時計を持たない。時刻の経過は `Event::Tick` で通知する。エンジンは通知された時刻だけをもとに、Row Group の出力、セグメントのローテーション、自動のコンパクションを判断する
+- エンジンは時計を持たない。時刻の経過は `Event::Tick` または `Event::TickWall` で通知する。エンジンは通知された時刻だけをもとに、ローグループの出力、セグメントのローテーション、自動のコンパクションを判断する
+- パーティションの切り替えと、定期のリテンションのドロップは `Event::TickWall` でだけ行う。`Event::Tick` はパーティションを切り替えず、ドロップもしない。起動時の復旧では、`Event::TickWall` なしで最大 8 個の削除を依頼する
 - 1 つのストアに書き込めるエンジンは 1 つだけである。排他は呼び出し側が行う
 
 | `Engine` のメソッド | 内容 |
 | --- | --- |
-| `new(config) -> Result<Engine, Error>` | エンジンを作る。セッション名が使えない名前の場合はエラーを返す |
+| `new(config) -> Result<Engine, Error>` | エンジンを作る。設定が不正な場合はエラーを返す |
 | `create_table(name, schema) -> Result<TableId, Error>` | テーブルを作る |
+| `create_table_with_retention(name, schema, retention) -> Result<TableId, Error>` | テーブルごとのリテンションを指定して作る |
 | `append(table, &batch) -> Result<(), Error>` | 行を追加する。エラーを返した場合、バッチは取り込まれていない |
 | `commit() -> Result<CommitId, Error>` | それまでに追加した行の確定を依頼する |
 | `compact() -> Result<bool, Error>` | コンパクションを始める。まとめられるセグメントがなければ `false` を返す |
@@ -217,6 +228,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 | `Rename { from, to }` | ファイルの名前を変える。書き込み中のセグメントを公開するために使う | `Event::IoCompleted` |
 | `Read { path }` | ファイルの全体を読む。コンパクションで使う | `Event::ReadCompleted` |
 | `Delete { path }` | ファイルを削除する。対象が存在しない場合は、成功として扱ってよい | `Event::IoCompleted` |
+| `DeleteDirectory { path }` | ディレクトリを再帰的に削除する。リテンションのドロップで使う | `Event::IoCompleted` |
 
 - `Write` は、すべてのバイトを書き込めた場合だけ成功を通知する。一部しか書き込めなかった場合は、失敗を通知する
 - 失敗は、どの操作でも `Event::IoFailed` で通知する
@@ -225,7 +237,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 | Event | 内容 |
 | --- | --- |
-| `Tick { now_ms }` | 時刻が進んだ。起点は任意だが、単調に増加する値でなければならない |
+| `Tick { now_ms }` | 時刻が進んだ。起点は任意だが、単調に増加する値でなければならない。パーティションの切り替えとリテンションによるドロップは行わない |
+| `TickWall { monotonic_ms, wall_ms }` | 実時刻と単調時計が進んだ。パーティションの切り替えとリテンションによるドロップは、こちらでだけ行う |
 | `IoCompleted { operation }` | I/O 操作が成功した |
 | `IoFailed { operation }` | I/O 操作が失敗した |
 | `Listed { operation, entries }` | `Action::List` が成功した。`entries` は `FileEntry { path, size }` の並びである |
@@ -235,36 +248,62 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 | Notification | 内容 |
 | --- | --- |
-| `Ready { deleted_incomplete_segments, deleted_superseded_segments }` | 起動時の復旧が完了した。削除を依頼した、不完全なセグメントと、置き換え済みのセグメントの数を持つ |
+| `Ready { deleted_incomplete_segments, deleted_superseded_segments, expired_partitions, expired_segments, expired_bytes }` | 起動時の復旧が完了した。削除を依頼した、不完全なセグメントと、置き換え済みのセグメントの数、期限切れの概要を持つ |
+| `PartitionDropped { table, partition_start_ms, segments, bytes }` | 期限切れのパーティションをドロップした |
+| `PartitionDropFailed { table, partition_start_ms, segments, bytes }` | ドロップに失敗した。次の `Event::TickWall` で再試行する |
 | `RecoveryFailed` | 起動時の復旧に失敗した。このエンジンは利用できない |
 | `SegmentSealed { segment }` | セグメントを確定済みとして公開した |
 | `SegmentFailed { table, path, lost_rows }` | I/O の失敗によりセグメントを破棄した。このセグメントに追加した行は、すべて失われる |
 | `CommitCompleted { commit }` | コミットが完了した。依頼した時点までに追加した行は、すべて確定済みのセグメントになっている |
 | `CommitFailed { commit }` | コミットが失敗した。対象のセグメントのうち、少なくとも 1 つが破棄された |
 | `CompactionCompleted { segment, replaced }` | コンパクションが完了した。`replaced` は、置き換えた元のセグメントである |
-| `CompactionFailed { skipped }` | コンパクションを中止した。行は失われていない |
+| `CompactionFailed { skipped }` | コンパクションを中止した。中止自体では行は失われないが、期限切れの場合は入力のパーティションがドロップされる |
 
-`SegmentInfo` は、`path`、`table`、`session`、`sequence`、`last_sequence`、`num_bytes`、`num_rows` を持つ。まとめたセグメントでは、`sequence` が範囲の最初の連番、`last_sequence` が最後の連番になる。起動時に見つけた過去のセグメントの `num_rows` は `None` である。
+`SegmentInfo` は、`path`、`table`、`partition_ms`、`partition_start_ms`、`sequence`、`last_sequence`、`num_bytes`、`num_rows` を持つ。まとめたセグメントでは、`sequence` が範囲の最初の連番、`last_sequence` が最後の連番になる。起動時に見つけた過去のセグメントの `num_rows` は `None` である。
 
 ## 設定
 
-`EngineConfig::new(session)` で既定値の設定を作り、フィールドを書き換える。
+`EngineConfig::new()` で既定値の設定を作り、フィールドを書き換える。
 
 | フィールド | 既定値 | 内容 |
 | --- | --- | --- |
-| `session` | なし | セッションの名前。セグメントを置くディレクトリの名前になる |
-| `row_group_target_bytes` | 256 KiB | Row Group を出力する目安のサイズ |
-| `row_group_interval_ms` | 5 秒 | Row Group を出力する間隔 |
+| `partition_ms` | 3,600,000 | パーティションの幅 (ミリ秒)。0 はエラーになる |
+| `initial_wall_ms` | 0 | 起動時の実時刻 (エポックミリ秒)。0 の場合は最初の `Event::TickWall` を基準にする |
+| `max_wall_jump_ms` | 60,000 | 実時刻の前方ジャンプとして許容する最大のずれ (ミリ秒) |
+| `retention` | なし | ストア全体のリテンション。`None` の場合はストア全体ではドロップしない |
+| `row_group_target_bytes` | 256 KiB | ローグループを出力する目安のサイズ |
+| `row_group_interval_ms` | 5 秒 | ローグループを出力する間隔 |
 | `segment_max_bytes` | 32 MiB | セグメントの最大サイズ |
 | `segment_interval_ms` | 5 秒 | セグメントをローテーションする間隔 |
 | `max_pending_io_bytes` | 16 MiB | 完了していない書き込みのバイト数の上限。超えている間は、行の追加を `Error::Backpressure` で拒否する |
-| `compaction_min_segments` | 12 | コンパクションを自動で始める、まとめられるセグメントの数。0 の場合は自動では始めない |
-| `encoder.statistics` | `true` | Row Group 単位のカラム統計情報を生成するかどうか |
+| `compaction_min_segments` | 12 | コンパクションを自動で始める、まとめられるセグメントの数。0 の場合は自動では始めない。自動では、リテンションの期間を過ぎて削除待ちのパーティションを対象にしない |
+| `encoder.statistics` | `true` | ローグループ単位のカラム統計情報を生成するかどうか |
 | `encoder.compression` | `Compression::Zstd` | ページの圧縮方式。`Compression::Zstd` または `Compression::Uncompressed` |
-| `encoder.max_row_group_bytes` | 1 GiB | 未確定の Row Group としてバッファリングできる概算サイズの上限 |
+| `encoder.max_row_group_bytes` | 1 GiB | 未確定のローグループとしてバッファリングできる概算サイズの上限 |
 
-- テーブル名とセッション名には、1 バイト以上 64 バイト以下の ASCII 英数字、`_`、`-` だけを使える
+- テーブル名には、1 バイト以上 64 バイト以下の ASCII 英数字、`_`、`-` だけを使える
+- カラム名には `partition_ms` と `partition_start_ms` を使えない (大文字小文字を区別しない)。パーティションの列として予約されている
 - 確定していないセグメントの行は、異常終了で失われる。`segment_interval_ms` を短くすると失われる行は減るが、小さなセグメントが増える。増えたセグメントは、コンパクションでまとめる
+
+## リテンション
+
+指定した期間を過ぎたパーティションを、まとめてドロップする。行単位の削除はしない。
+
+- 設定
+  - ストア全体は `EngineConfig::retention = Some(Retention { max_age_ms })` で指定する。`None` の場合はストア全体ではドロップしない
+  - テーブルごとは `create_table_with_retention(name, schema, retention)` で指定する。ストア全体のリテンション以下、かつパーティションの幅以上でなければならない
+  - 設定は保存しない。ストアを開くたびに指定する
+- 判定
+  - 期限切れの条件は `partition_start_ms + partition_ms <= logical_wall_ms - max_age_ms` を満たし、かつアクティブパーティションでないこと
+  - 定期の判定とドロップは `Event::TickWall` でだけ動く。`Event::Tick` では動かない。起動時は復旧の途中で最大 8 個の削除を依頼する
+  - アクティブパーティションはドロップしない。書き込みや同期が終わっていないセグメントがあるパーティションも、セグメントが確定するまで待つ
+  - 1 回のティックで依頼する削除は最大 8 パーティションである。超えた分は後続のティックで処理する
+  - 削除に失敗した場合は `Notification::PartitionDropFailed` を通知し、次の `Event::TickWall` で再試行する
+- 起動時
+  - 復旧時はストア全体のリテンションだけを見る。テーブルごとのリテンションは、その接続でテーブルを作った後に適用される
+  - 起動時にドロップ待ちだった概要は、`Notification::Ready` の `expired_partitions`、`expired_segments`、`expired_bytes` で返す
+  - 起動時の削除も `Notification::PartitionDropped` / `PartitionDropFailed` で通知される
+- 自動のコンパクションは、リテンションの期間を過ぎた (次の 1 パーティション幅の間に削除される) パーティションを対象にしない。書き直しても、すぐに削除されるためである
 
 ## テーブルと行
 
@@ -359,25 +398,26 @@ engine.append(table, &batch.finish())?;
 
 ## コンパクション
 
-短い間隔でローテーションやコミットをすると、小さなセグメントがたくさんできる。コンパクションは、それらを 1 つのセグメントへ書き直す。行は失われず、内容も変わらない。
+短い間隔でローテーションやコミットをすると、小さなセグメントがたくさんできる。コンパクションは、それらを 1 つのセグメントへ書き直す。行は失われず、内容も変わらない。ただしリテンションが有効な場合、期限切れのパーティションはドロップされ得る。
 
 - 始め方
-  - `Event::Tick` のときに、まとめられるセグメントが `compaction_min_segments` 以上あれば、自動で始まる
+  - `Event::Tick` または `Event::TickWall` のときに、まとめられるセグメントが `compaction_min_segments` 以上あれば、自動で始まる
   - `engine.compact()` で、好きなときに始められる。設定に関係なく呼べる
 - まとめる対象
-  - 同じテーブルの同じセッションにあり、連番が隣り合う、確定済みのセグメント
+  - 同じテーブルの同じパーティションにあり、連番が隣り合う、確定済みのセグメント
   - `segment_max_bytes` より小さく、まとめた後の合計が `segment_max_bytes` 以下になるもの
-  - スキーマが同じもの。過去のセッションのセグメントも対象になる
+  - スキーマが同じもの。過去のパーティションのセグメントも対象になる
 - まとめ方
-  - 元のセグメントを読み (`Action::Read`)、行を 1 つのセグメントへ書き直す。Row Group と圧縮もまとまる
+  - 元のセグメントを読み (`Action::Read`)、行を 1 つのセグメントへ書き直す。ローグループと圧縮もまとまる
   - 書き直したセグメントは、まとめた連番の範囲を名前に持つ (`000002-000005.parquet`)
   - 書き直したセグメントを公開した後に、元のセグメントの削除を依頼する
 - 途中で終了した場合
   - 公開する前に終了した場合は、元のセグメントがそのまま残る
   - 公開した後、元のセグメントを削除し終える前に終了した場合は、次の起動で削除を依頼する。範囲つきの名前から、置き換え済みであることが分かる
-  - どの時点で終了しても、行は失われない
+  - どの時点で終了しても、コンパクション自体では行は失われない (リテンションが有効な場合、期限切れのパーティションはドロップされ得る)
 - 自動のコンパクション
   - 他より極端に大きなセグメントは、対象から外す。大きくなったセグメントを、小さなセグメントが少したまるたびに丸ごと書き直さないためである
+  - リテンションの期間を過ぎた (次の 1 パーティション幅の間に削除される) パーティションは、対象から外す
 - 読めるファイル
   - ake が書いた形のファイルだけを読む。それ以外の形のファイルは、対象から外す (`Notification::CompactionFailed` の `skipped`)
 
@@ -406,16 +446,16 @@ for index in 0..reader.num_row_groups() {
 パスはストアのルートからの相対パスである。
 
 ```text
-tables/<テーブル名>/<セッション名>/000000.parquet         確定済みのセグメント
-tables/<テーブル名>/<セッション名>/000001.parquet.tmp     書き込み中のセグメント
-tables/<テーブル名>/<セッション名>/000002-000005.parquet  連番 2 から 5 のセグメントをまとめたもの
+tables/<テーブル名>/partition_ms=<ms>/partition_start_ms=<epoch_ms>/000000.parquet         確定済みのセグメント
+tables/<テーブル名>/partition_ms=<ms>/partition_start_ms=<epoch_ms>/000001.parquet.tmp     書き込み中のセグメント
+tables/<テーブル名>/partition_ms=<ms>/partition_start_ms=<epoch_ms>/000002-000005.parquet  連番 2 から 5 のセグメントをまとめたもの
 ```
 
 - セグメントは `.tmp` で終わる名前で書き込み、Footer まで書き終えて同期した後に、`.parquet` へ名前を変更する
   - `.parquet` で終わるファイルは、常に完全な Parquet ファイルである
 - 同期は書き込みの成功を、名前の変更は同期の成功を確認してから依頼する
 - 起動時に見つけた `.tmp` のファイルは、異常終了で残った不完全なセグメントとして、削除を依頼する
-- 同じセッション名で起動し直すと、連番は続きから使う
+- 同じパーティションでは、連番は続きから使う
 
 ## Parquet の対応範囲
 
@@ -425,7 +465,7 @@ tables/<テーブル名>/<セッション名>/000002-000005.parquet  連番 2 �
   - PLAIN エンコーディング
   - VARIANT の `metadata` の辞書エンコーディング。同じキーを持つ行が続くと、キーの一覧は 1 回だけ書かれる
   - Zstandard によるページの圧縮 (圧縮レベルは 1 種類)、または圧縮なし
-  - Row Group 単位のカラム統計情報 (NULL の個数と Min / Max)
+  - ローグループ単位のカラム統計情報 (NULL の個数と Min / Max)
 - 対応していないもの
   - VARIANT 以外のネストした型
   - STRING、TIMESTAMP、VARIANT 以外の論理型 (DATE や DECIMAL など)
@@ -439,7 +479,11 @@ tables/<テーブル名>/<セッション名>/000002-000005.parquet  連番 2 �
 
 | `ake::error::Error` | 内容 |
 | --- | --- |
-| `InvalidName` | テーブル名またはセッション名として使えない名前である |
+| `InvalidName` | テーブル名として使えない名前である |
+| `InvalidPartitionMs` | パーティションの幅として使えない値である |
+| `RetentionShorterThanPartition` | リテンションの期間がパーティションの幅より短い |
+| `TableRetentionExceedsStore` | テーブルごとのリテンションが、ストア全体のリテンションより長い |
+| `ReservedColumnName` | 予約されたカラム名を使っている |
 | `DuplicateTable` | 同じ名前のテーブルが既にある |
 | `UnknownTable` | 存在しないテーブルを指定した |
 | `NotReady` | 起動時の復旧が完了していない、または復旧に失敗している |
@@ -459,6 +503,5 @@ tables/<テーブル名>/<セッション名>/000002-000005.parquet  連番 2 �
 ## そのほかの対応していないもの
 
 - JSON の入れ子の中の値を、型付きのカラムへ写すこと
-- 別のセッションのセグメントをまたいだコンパクション
-- 古いセグメントの自動削除
+- 別のパーティションのセグメントをまたいだコンパクション
 - 書き込み中のセグメントの、異常終了後の復旧

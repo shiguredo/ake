@@ -7,17 +7,18 @@ import { readStorageStatus, requestPersistence } from "./persistence.ts";
 import type { StorageStatus } from "./persistence.ts";
 import { fieldsOf, transferablesOf, validateName } from "./schema.ts";
 import type { ColumnData, FieldDefinition, Schema } from "./schema.ts";
-import { encodeStrings } from "./strings.ts";
+import { encodeStrings, messageOf } from "./strings.ts";
 import { Table } from "./table.ts";
 import type {
   CompactionResult,
   Compression,
   EncodedStringColumn,
-  SegmentInfo,
+  StartupDrops,
   WireColumnData,
 } from "./wasm.ts";
 import wasmUrl from "./wasm/ake_wasm_bg.wasm?url";
 import workerUrl from "./worker.ts?worker&url";
+import { storeLockName } from "./lock.ts";
 
 /** メインスレッドで UTF-8 にした文字列カラムを作る */
 function encodeStringColumn(column: ColumnData & { readonly type: "string" }): EncodedStringColumn {
@@ -49,57 +50,91 @@ export interface StoreOptions {
   /** OPFS の直下に作る、ストアのディレクトリの名前 */
   readonly directory: string;
   /**
-   * セッションの名前
+   * リテンションの期間。指定した場合だけ、期限切れのデータをドロップする
    *
-   * セグメントを置くディレクトリの名前になる。省略した場合は、エンジンを起動するたびに
-   * 新しい名前を作る。
+   * パーティション幅 (既定値は 1 時間) 以上でなければならない。実際に残るのは、最大で
+   * この期間に 1 時間とティック間隔を加えた時間までである。2 つ目のタブが省略した場合は、
+   * 先に開いたタブの値を使う。
    */
-  readonly session?: string;
+  readonly retention?: {
+    /** この期間を過ぎたパーティションをドロップする (ミリ秒) */
+    readonly maxAgeMs: number;
+  };
+}
+
+/** テーブルを作るときの設定 */
+export interface TableOptions {
   /**
-   * ブラウザにストレージの永続化を要求するかどうか。既定値は true
+   * このテーブルだけの保持期間
    *
-   * 永続化されていないストレージは、容量が足りなくなったときに、ブラウザの判断で消される
-   * ことがある。認めるかどうかはブラウザが決め、許可のダイアログを表示するブラウザもある。
-   * `Store.open()` は結果を待たない。結果は `Store.storageStatus()` で確かめられる。
+   * 省略した場合はストア全体の `StoreOptions.retention` を使う。
    */
+  readonly retention?: { readonly maxAgeMs: number };
+}
+
+/**
+ * @internal テスト用の内部設定
+ *
+ * 公開 API には出さない。E2E テストで小さいパーティション幅を使うためにだけ使う。
+ */
+export interface StoreInternalOptions {
   readonly persist?: boolean;
-  /** ページの圧縮方式。既定値は "zstd" */
   readonly compression?: Compression;
-  /** Row Group 単位のカラム統計情報を生成するかどうか。既定値は true */
   readonly statistics?: boolean;
-  /** Row Group を出力する目安のサイズ (バイト)。既定値は 256 KiB */
   readonly rowGroupTargetBytes?: number;
-  /** Row Group を出力する間隔 (ミリ秒)。既定値は 5 秒 */
   readonly rowGroupIntervalMs?: number;
-  /** セグメントの最大サイズ (バイト)。既定値は 32 MiB */
   readonly segmentMaxBytes?: number;
-  /**
-   * セグメントをローテーションする間隔 (ミリ秒)。既定値は 5 秒
-   *
-   * 確定していないセグメントの行は、タブを閉じると失われる。間隔を短くすると失われる行は
-   * 減るが、小さなファイルが増える。増えたファイルは、自動のコンパクションがまとめる。
-   */
   readonly segmentIntervalMs?: number;
-  /** 完了していない書き込みのバイト数の上限。既定値は 16 MiB */
   readonly maxPendingIoBytes?: number;
-  /**
-   * コンパクションを自動で始める、まとめられるセグメントの数。既定値は 12
-   *
-   * 同じテーブルの同じセッションに、連番が隣り合う小さなセグメントがこの数以上たまると、
-   * 自動でまとめて書き直す。0 を指定すると、自動では始めない。`Store.compact()` は、
-   * この設定に関係なく呼べる。
-   */
   readonly compactionMinSegments?: number;
-  /** エンジンへ時刻を通知する間隔 (ミリ秒)。既定値は 1 秒 */
   readonly tickIntervalMs?: number;
-  /**
-   * `Table.append()` で溜めた行をワーカーへ送る行数
-   *
-   * 既定値は 1024 行。テーブルが 1 つだけのときは 4096 行になる。
-   */
   readonly batchRows?: number;
-  /** `Table.append()` で溜めた行をワーカーへ送る間隔 (ミリ秒)。既定値は 250 ミリ秒 */
   readonly batchIntervalMs?: number;
+  readonly partitionMs?: number;
+  readonly initialWallMs?: number;
+  readonly maxWallJumpMs?: number;
+}
+
+/** 確定済みのセグメント */
+export interface SegmentInfo {
+  /** セグメントを一意に識別する ID。パーティションをまたいでも衝突しない */
+  readonly id: string;
+  /** セグメントが属するテーブルの名前 */
+  readonly table: string;
+  /** セグメントが属するパーティションの開始時刻 (エポックミリ秒) */
+  readonly partitionStartMs: number;
+  /** パーティションの中でのセグメントの連番 */
+  readonly sequence: bigint;
+  /** まとめた範囲の最後の連番 */
+  readonly lastSequence: bigint;
+  /** ファイルサイズ (バイト) */
+  readonly bytes: bigint;
+  /** 行数。分からない場合は undefined */
+  readonly rows: bigint | undefined;
+}
+
+/** 期限切れでドロップしたデータ */
+export interface RetentionDrop {
+  /** テーブルの名前 */
+  readonly table: string;
+  /** ドロップしたセグメントの数 */
+  readonly segments: number;
+  /** ドロップしたセグメントの合計バイト数 */
+  readonly bytes: bigint;
+  /** この時刻より前のデータをドロップした (エポックミリ秒) */
+  readonly droppedBeforeMs: number;
+}
+
+/** 期限切れデータのドロップに失敗した */
+export interface RetentionDropFailed {
+  /** テーブルの名前 */
+  readonly table: string;
+  /** ドロップしようとしたセグメントの数 */
+  readonly segments: number;
+  /** ドロップしようとしたセグメントの合計バイト数 */
+  readonly bytes: bigint;
+  /** この時刻より前のデータをドロップしようとした (エポックミリ秒) */
+  readonly droppedBeforeMs: number;
 }
 
 /** 確定済みのセグメントの一覧 */
@@ -110,7 +145,8 @@ export interface Snapshot {
    * セグメントのファイルを取得する
    *
    * 返す File はファイル全体をメモリへ読み込まずに扱えるため、DuckDB-Wasm などへ
-   * そのまま登録できる。
+   * そのまま登録できる。リテンションのドロップの後はファイルが消えている可能性があるため、
+   * 一覧を取り直してから呼ぶこと。
    */
   readonly getFile: (segment: SegmentInfo) => Promise<File>;
   /** 一覧を解放する */
@@ -181,6 +217,29 @@ function holdClientLock(name: string): Promise<() => void> {
   return held;
 }
 
+/** テーブルごとの保持期間を検証する */
+function validateTableRetention(
+  partitionMs: number,
+  storeRetentionMaxAgeMs: number | undefined,
+  retentionMaxAgeMs: number,
+): void {
+  if (!Number.isSafeInteger(retentionMaxAgeMs)) {
+    throw new RangeError(
+      `invalid table retention maxAgeMs: expected a safe integer, actual=${retentionMaxAgeMs}`,
+    );
+  }
+  if (retentionMaxAgeMs < partitionMs) {
+    throw new RangeError(
+      `invalid table retention maxAgeMs: expected at least ${partitionMs}, actual=${retentionMaxAgeMs}`,
+    );
+  }
+  if (storeRetentionMaxAgeMs !== undefined && retentionMaxAgeMs > storeRetentionMaxAgeMs) {
+    throw new RangeError(
+      `invalid table retention maxAgeMs: expected at most the store retention ${storeRetentionMaxAgeMs}, actual=${retentionMaxAgeMs}`,
+    );
+  }
+}
+
 /**
  * ストア
  *
@@ -200,16 +259,37 @@ export class Store {
   #nextRequestId = 0;
   #droppedRows = 0;
   #closed = false;
+  readonly #partitionMs: number;
+  #retentionMaxAgeMs: number | undefined;
+  /** テーブルごとの保持期間。2 回目以降の table() の指定と比べる */
+  readonly #tableRetentions = new Map<string, number | undefined>();
+  /** 作成に失敗したテーブル。以後の行はワーカーへ送らずに捨てた行として数える */
+  readonly #failedTables = new Set<string>();
 
   /** 行を保存できずに捨てたときに呼ばれる関数 */
   onDropped: ((dropped: DroppedRows) => void) | undefined;
 
-  private constructor(worker: SharedWorker, releaseClientLock: () => void, options: StoreOptions) {
+  /** 期限切れのデータをドロップしたときに呼ばれる関数 */
+  onRetentionDrop: ((dropped: RetentionDrop) => void) | undefined;
+  onRetentionDropFailed: ((failed: RetentionDropFailed) => void) | undefined;
+  /** テーブルの作成に失敗したときに呼ばれる関数 */
+  onTableError: ((failed: { readonly name: string; readonly message: string }) => void) | undefined;
+
+  /** 起動時にドロップ待ちだった期限切れデータの概要 */
+  startupDrops: StartupDrops = { partitions: 0, segments: 0, bytes: 0n };
+
+  private constructor(
+    worker: SharedWorker,
+    releaseClientLock: () => void,
+    options: StoreOptions,
+    internal: StoreInternalOptions,
+  ) {
     this.#port = worker.port;
     this.#releaseClientLock = releaseClientLock;
     this.#directory = options.directory;
-    this.#batchRows = { rows: options.batchRows ?? KIBIBYTE };
-    this.#batchRowsFixed = options.batchRows !== undefined;
+    this.#partitionMs = internal.partitionMs ?? 3_600_000;
+    this.#batchRows = { rows: internal.batchRows ?? KIBIBYTE };
+    this.#batchRowsFixed = internal.batchRows !== undefined;
     worker.port.addEventListener("message", (event: MessageEvent<WorkerResponse>) => {
       this.#handleResponse(event.data);
     });
@@ -222,7 +302,7 @@ export class Store {
       () => {
         this.#flushTables();
       },
-      options.batchIntervalMs ?? SECOND_MS / 4,
+      internal.batchIntervalMs ?? SECOND_MS / 4,
     );
   }
 
@@ -231,18 +311,55 @@ export class Store {
    *
    * 同じディレクトリを開いているタブがなければ、ワーカーの中でエンジンを起動し、異常終了で
    * 残った不完全なセグメントを片付けてから解決する。すでに開いているタブがあれば、
-   * そのエンジンを共有する。その場合、`directory` と `persist` と `batchRows` と
-   * `batchIntervalMs` 以外の設定が、起動済みのエンジンの設定と違うと reject する。
-   * `session` は、省略すれば起動済みのエンジンのものを使う。
+   * そのエンジンを共有する。その場合、内部のテスト設定が起動済みのエンジンの設定と違うと
+   * リジェクトする。
    *
    * ブラウザにストレージの永続化も要求する。認められなくても、ストアは開ける。
    */
-  static async open(options: StoreOptions): Promise<Store> {
+  static async open(options: StoreOptions, internal: StoreInternalOptions = {}): Promise<Store> {
     validateName("directory", options.directory);
-    if (options.session !== undefined) {
-      validateName("session", options.session);
+    // 旧版の設定は、黙って無視せずに移行先を案内する
+    for (const key of [
+      "partitionMs",
+      "initialWallMs",
+      "maxWallJumpMs",
+      "retentionMaxAgeMs",
+      "persist",
+      "session",
+      "compression",
+      "statistics",
+      "rowGroupTargetBytes",
+      "rowGroupIntervalMs",
+      "segmentMaxBytes",
+      "segmentIntervalMs",
+      "maxPendingIoBytes",
+      "compactionMinSegments",
+      "tickIntervalMs",
+      "batchRows",
+      "batchIntervalMs",
+    ]) {
+      if (key in options) {
+        throw new TypeError(
+          `unknown store option: name=${key}, use the internal argument or @shiguredo/ake/api`,
+        );
+      }
     }
-    if (options.persist ?? true) {
+    const partitionMs = internal.partitionMs ?? 3_600_000;
+    if (!Number.isSafeInteger(partitionMs) || partitionMs <= 0) {
+      throw new RangeError(
+        `invalid partitionMs: expected a positive safe integer, actual=${partitionMs}`,
+      );
+    }
+    if (
+      options.retention !== undefined &&
+      (!Number.isSafeInteger(options.retention.maxAgeMs) ||
+        options.retention.maxAgeMs < partitionMs)
+    ) {
+      throw new RangeError(
+        `invalid retention maxAgeMs: expected a safe integer of at least ${partitionMs}, actual=${options.retention.maxAgeMs}`,
+      );
+    }
+    if (internal.persist ?? true) {
       await requestPersistence();
     }
 
@@ -253,32 +370,73 @@ export class Store {
       type: "module",
       name: `ake:${options.directory}`,
     });
-    const store = new Store(worker, releaseClientLock, options);
+    const store = new Store(worker, releaseClientLock, options, internal);
     try {
-      await store.#request({
+      const opened = await store.#request({
         type: "open",
         directory: options.directory,
         // ワーカーは自分のスクリプトの場所しか知らないため、絶対 URL にして渡す
         wasmUrl: new URL(wasmUrl, import.meta.url).href,
-        tickIntervalMs: options.tickIntervalMs ?? SECOND_MS,
-        session: options.session,
+        tickIntervalMs: internal.tickIntervalMs ?? SECOND_MS,
         clientLock,
         options: {
-          rowGroupTargetBytes: options.rowGroupTargetBytes ?? 256 * KIBIBYTE,
-          rowGroupIntervalMs: options.rowGroupIntervalMs ?? 5 * SECOND_MS,
-          segmentMaxBytes: options.segmentMaxBytes ?? 32 * MEBIBYTE,
-          segmentIntervalMs: options.segmentIntervalMs ?? 5 * SECOND_MS,
-          maxPendingIoBytes: options.maxPendingIoBytes ?? 16 * MEBIBYTE,
-          compactionMinSegments: options.compactionMinSegments ?? 12,
-          compression: options.compression ?? "zstd",
-          statistics: options.statistics ?? true,
+          rowGroupTargetBytes: internal.rowGroupTargetBytes ?? 256 * KIBIBYTE,
+          rowGroupIntervalMs: internal.rowGroupIntervalMs ?? 5 * SECOND_MS,
+          segmentMaxBytes: internal.segmentMaxBytes ?? 32 * MEBIBYTE,
+          segmentIntervalMs: internal.segmentIntervalMs ?? 5 * SECOND_MS,
+          maxPendingIoBytes: internal.maxPendingIoBytes ?? 16 * MEBIBYTE,
+          compactionMinSegments: internal.compactionMinSegments ?? 12,
+          compression: internal.compression ?? "zstd",
+          statistics: internal.statistics ?? true,
+          partitionMs,
+          initialWallMs: internal.initialWallMs ?? Date.now(),
+          retentionMaxAgeMs: options.retention?.maxAgeMs ?? 0,
+          maxWallJumpMs: internal.maxWallJumpMs ?? 60_000,
         },
       });
+      if (opened.kind !== "opened") {
+        throw new Error("unexpected response: expected opened");
+      }
+      store.startupDrops = opened.startupDrops;
+      // 2 つ目のタブは自分のリテンションをエンジンに反映できないため、エンジンの実効値を使う
+      const effective = opened.retentionMaxAgeMs === 0 ? undefined : opened.retentionMaxAgeMs;
+      // 明示的に違うリテンションを指定した場合は、黙って無視せずに拒否する
+      if (options.retention !== undefined && options.retention.maxAgeMs !== effective) {
+        throw new Error(
+          `store retention differs from the already open store: expected=${effective ?? "none"}, actual=${options.retention.maxAgeMs}`,
+        );
+      }
+      store.#retentionMaxAgeMs = effective;
     } catch (error) {
       store.#terminate();
       throw error;
     }
     return store;
+  }
+
+  /**
+   * ストアを破棄する
+   *
+   * ストアのディレクトリと、その中のすべてのファイルを削除する。ストアを開いている
+   * タブやワーカーがある場合は削除せずにリジェクトする。
+   */
+  static async destroy(directory: string): Promise<void> {
+    validateName("directory", directory);
+    const origin = await navigator.storage.getDirectory();
+    await navigator.locks.request(storeLockName(directory), { ifAvailable: true }, async (lock) => {
+      if (lock === null) {
+        throw new Error(`store is already open in another worker: directory=${directory}`);
+      }
+      try {
+        await origin.removeEntry(directory, { recursive: true });
+      } catch (error) {
+        // 存在しないストアの破棄は成功として扱う
+        if (error instanceof DOMException && error.name === "NotFoundError") {
+          return;
+        }
+        throw error;
+      }
+    });
   }
 
   /**
@@ -296,16 +454,38 @@ export class Store {
   }
 
   /**
+   * エンジンが実際に使っているストア全体のリテンションの期間 (ミリ秒)
+   *
+   * 指定していない場合は undefined。2 つ目のタブが指定を省略した場合は、先に開いた
+   * タブの値になる。
+   */
+  get retentionMaxAgeMs(): number | undefined {
+    return this.#retentionMaxAgeMs;
+  }
+
+  /**
    * テーブルを取得する
    *
    * 初めて指定した名前の場合はテーブルを作る。同じ名前で 2 度目以降に呼び出した場合は、
-   * スキーマを検証せずに作成済みのテーブルを返す。`jsonTable()` で作ったテーブルと同じ名前を
-   * 指定した場合は例外を投げる。
+   * 作成済みのテーブルを返す。ただしリテンションはテーブルの定義の一部であり、2 度目以降も
+   * 同じ値を指定しなければならない。`jsonTable()` で作ったテーブルと同じ名前を指定した
+   * 場合は例外を投げる。
    */
-  table<const TableSchema extends Schema>(name: string, schema: TableSchema): Table<TableSchema> {
+  table<const TableSchema extends Schema>(
+    name: string,
+    schema: TableSchema,
+    options?: TableOptions,
+  ): Table<TableSchema> {
     this.#ensureOpen();
     const existing = this.#tables.get(name);
     if (existing !== undefined) {
+      const existingRetention = this.#tableRetentions.get(name);
+      const requestedRetention = options?.retention?.maxAgeMs;
+      if (existingRetention !== requestedRetention) {
+        throw new RangeError(
+          `table retention conflicts with the existing table: name=${name}, expected=${existingRetention ?? "none"}, actual=${requestedRetention ?? "none"}`,
+        );
+      }
       // 同じ名前のテーブルは最初に指定したスキーマで作成済みであり、型引数だけが異なる
       return existing;
     }
@@ -314,6 +494,14 @@ export class Store {
       throw new RangeError(`table is a json table: name=${name}`);
     }
     const fields = fieldsOf(schema);
+    if (options?.retention !== undefined && options.retention.maxAgeMs === undefined) {
+      throw new TypeError("invalid table retention: expected maxAgeMs");
+    }
+    const retentionMaxAgeMs = options?.retention?.maxAgeMs;
+    if (retentionMaxAgeMs !== undefined) {
+      validateTableRetention(this.#partitionMs, this.#retentionMaxAgeMs, retentionMaxAgeMs);
+    }
+    this.#tableRetentions.set(name, retentionMaxAgeMs);
     const table = new Table<TableSchema>(
       name,
       fields,
@@ -323,23 +511,39 @@ export class Store {
       },
     );
     this.#tables.set(name, table);
+    this.#failedTables.delete(name);
     this.#updateBatchRows();
-    // 完了は待たない。失敗は #createTable の中で処理している
-    void this.#createTable(name, fields);
+    // 完了は待たない。作成に失敗した場合は、次の table() で作り直せる
+    void this.#createTable(name, fields, retentionMaxAgeMs);
     return table;
   }
 
   /**
    * ワーカーへテーブルの作成を依頼する
    *
-   * 作成に失敗した場合、そのテーブルへの行の追加はすべて捨てられ、onDropped で知らされる。
-   * 名前とスキーマはメインスレッドで検証済みのため、通常は失敗しない。
+   * 作成に失敗した場合は、作成待ちのテーブルを消して次の table() で作り直せるようにする。
+   * 名前とスキーマと保持期間はメインスレッドで検証済みのため、通常は失敗しない。
    */
-  async #createTable(name: string, fields: readonly FieldDefinition[]): Promise<void> {
+  async #createTable(
+    name: string,
+    fields: readonly FieldDefinition[],
+    retentionMaxAgeMs?: number,
+  ): Promise<void> {
     try {
-      await this.#request({ type: "createTable", name, fields });
-    } catch {
-      // 行の追加が捨てられたことの通知に任せる
+      await this.#request({ type: "createTable", name, fields, retentionMaxAgeMs });
+    } catch (error) {
+      // 作成に失敗したテーブルの行は、既存のテーブルへ送らずに捨てる
+      this.#failedTables.add(name);
+      const instance = this.#tables.get(name);
+      instance?.flush();
+      this.#tables.delete(name);
+      this.#tableRetentions.delete(name);
+      this.#updateBatchRows();
+      try {
+        this.onTableError?.({ name, message: messageOf(error) });
+      } catch {
+        // 利用者のコールバックの例外は、ほかの処理を止めない
+      }
     }
   }
 
@@ -350,13 +554,20 @@ export class Store {
    * `schema.columns` で指定したキーの値が、型付きのカラムにも入る。
    *
    * 初めて指定した名前の場合はテーブルを作る。同じ名前で 2 度目以降に呼び出した場合は、
-   * 定義を検証せずに作成済みのテーブルを返す。`table()` で作ったテーブルと同じ名前を
-   * 指定した場合は例外を投げる。
+   * 作成済みのテーブルを返す。ただしリテンションは定義の一部であり、違う値を指定すると
+   * 例外を投げる。`table()` で作ったテーブルと同じ名前を指定した場合も例外を投げる。
    */
-  jsonTable(name: string, schema: JsonSchema): JsonTable {
+  jsonTable(name: string, schema: JsonSchema, options?: TableOptions): JsonTable {
     this.#ensureOpen();
     const existing = this.#jsonTables.get(name);
     if (existing !== undefined) {
+      const existingRetention = this.#tableRetentions.get(name);
+      const requestedRetention = options?.retention?.maxAgeMs;
+      if (existingRetention !== requestedRetention) {
+        throw new RangeError(
+          `table retention conflicts with the existing table: name=${name}, expected=${existingRetention ?? "none"}, actual=${requestedRetention ?? "none"}`,
+        );
+      }
       return existing;
     }
     validateName("table name", name);
@@ -364,6 +575,14 @@ export class Store {
       throw new RangeError(`table is not a json table: name=${name}`);
     }
     const columns = jsonColumnsOf(schema);
+    if (options?.retention !== undefined && options.retention.maxAgeMs === undefined) {
+      throw new TypeError("invalid table retention: expected maxAgeMs");
+    }
+    const retentionMaxAgeMs = options?.retention?.maxAgeMs;
+    if (retentionMaxAgeMs !== undefined) {
+      validateTableRetention(this.#partitionMs, this.#retentionMaxAgeMs, retentionMaxAgeMs);
+    }
+    this.#tableRetentions.set(name, retentionMaxAgeMs);
     const table = new JsonTable(
       name,
       () => this.#batchRows.rows,
@@ -372,26 +591,39 @@ export class Store {
       },
     );
     this.#jsonTables.set(name, table);
+    this.#failedTables.delete(name);
     this.#updateBatchRows();
-    // 完了は待たない。失敗は #createJsonTable の中で処理している
-    void this.#createJsonTable(name, columns, schema.payload);
+    // 完了は待たない。作成に失敗した場合は、次の jsonTable() で作り直せる
+    void this.#createJsonTable(name, columns, schema.payload, retentionMaxAgeMs);
     return table;
   }
 
   /**
    * ワーカーへ、JSON のテキストを行として取り込むテーブルの作成を依頼する
    *
-   * 作成に失敗した場合、そのテーブルへの行の追加はすべて捨てられ、onDropped で知らされる。
+   * 作成に失敗した場合は、作成待ちのテーブルを消して次の jsonTable() で作り直せるようにする。
    */
   async #createJsonTable(
     name: string,
     columns: readonly JsonColumnDefinition[],
     payload: string,
+    retentionMaxAgeMs?: number,
   ): Promise<void> {
     try {
-      await this.#request({ type: "createJsonTable", name, columns, payload });
-    } catch {
-      // 行の追加が捨てられたことの通知に任せる
+      await this.#request({ type: "createJsonTable", name, columns, payload, retentionMaxAgeMs });
+    } catch (error) {
+      // 作成に失敗したテーブルの行は、既存のテーブルへ送らずに捨てる
+      this.#failedTables.add(name);
+      const instance = this.#jsonTables.get(name);
+      instance?.flush();
+      this.#jsonTables.delete(name);
+      this.#tableRetentions.delete(name);
+      this.#updateBatchRows();
+      try {
+        this.onTableError?.({ name, message: messageOf(error) });
+      } catch {
+        // 利用者のコールバックの例外は、ほかの処理を止めない
+      }
     }
   }
 
@@ -410,7 +642,7 @@ export class Store {
   /**
    * 小さなセグメントをまとめて書き直す
    *
-   * 同じテーブルの同じセッションにあり、連番が隣り合う確定済みのセグメントを、
+   * 同じテーブルにあり、連番が隣り合う確定済みのセグメントを、
    * 1 つのセグメントへ書き直す。まとめられるセグメントがなくなると解決する。
    * 行は失われず、内容も変わらない。書き直したセグメントのファイル名は、まとめた連番の
    * 範囲になる (`000003-000010.parquet`)。
@@ -418,7 +650,9 @@ export class Store {
    * 置き換えた元のセグメントは削除される。`snapshot()` で取得済みの一覧や File は、
    * 元のセグメントを指したままになるため、コンパクションの後は取得し直すこと。
    *
-   * I/O の失敗でまとめられなかった場合は reject する。その場合も、行は失われない。
+   * I/O の失敗や、入力のパーティションの期限切れでまとめられなかった場合はリジェクトする。
+   * 中止自体では行は失われないが、期限切れの場合は入力のパーティションがリテンションで
+   * ドロップされる。
    */
   async compact(): Promise<CompactionResult> {
     this.#ensureOpen();
@@ -437,16 +671,35 @@ export class Store {
       throw new Error(`unexpected response: expected snapshot, actual=${value.kind}`);
     }
     const directory = this.#directory;
+    // 内部のパスは公開せず、取得したセグメントとファイルの対応だけをこの一覧の中で持つ
+    const paths = new Map<string, string>();
+    const segments: SegmentInfo[] = value.segments.map((segment) => {
+      const info: SegmentInfo = {
+        id: `${segment.table}/${segment.partitionStartMs}/${segment.sequence}-${segment.lastSequence}`,
+        table: segment.table,
+        partitionStartMs: segment.partitionStartMs,
+        sequence: segment.sequence,
+        lastSequence: segment.lastSequence,
+        bytes: segment.bytes,
+        rows: segment.rows,
+      };
+      paths.set(info.id, segment.path);
+      return info;
+    });
     return {
-      segments: value.segments,
-      async getFile(segment: SegmentInfo): Promise<File> {
+      segments,
+      getFile: async (segment: SegmentInfo): Promise<File> => {
+        const path = paths.get(segment.id);
+        if (path === undefined) {
+          throw new Error("unknown segment");
+        }
         // 確定済みのセグメントは書き込み用に開かれていないため、メインスレッドから読める
         const origin = await navigator.storage.getDirectory();
         let current = await origin.getDirectoryHandle(directory);
-        const names = segment.path.split("/");
+        const names = path.split("/");
         const fileName = names.pop();
         if (fileName === undefined) {
-          throw new RangeError(`invalid segment path: actual=${JSON.stringify(segment.path)}`);
+          throw new Error("unknown segment");
         }
         for (const name of names) {
           current = await current.getDirectoryHandle(name);
@@ -455,6 +708,7 @@ export class Store {
         return handle.getFile();
       },
       close(): Promise<void> {
+        paths.clear();
         return Promise.resolve();
       },
     };
@@ -516,6 +770,15 @@ export class Store {
   /** JSON のテキストの並びをワーカーへ送る */
   #appendJson(table: string, texts: string[]): void {
     this.#ensureOpen();
+    if (this.#failedTables.has(table)) {
+      this.#droppedRows += texts.length;
+      try {
+        this.onDropped?.({ table, rows: texts.length, reason: "table could not be created" });
+      } catch {
+        // 利用者のコールバックの例外は、ほかの処理を止めない
+      }
+      return;
+    }
     const { data, lengths } = encodeStrings(texts);
     const request: WorkerRequest = { type: "appendJson", table, data, lengths };
     this.#port.postMessage(request, [data.buffer, lengths.buffer]);
@@ -524,6 +787,15 @@ export class Store {
   /** カラム単位のデータをワーカーへ送る */
   #append(table: string, rowCount: number, columns: ColumnData[]): void {
     this.#ensureOpen();
+    if (this.#failedTables.has(table)) {
+      this.#droppedRows += rowCount;
+      try {
+        this.onDropped?.({ table, rows: rowCount, reason: "table could not be created" });
+      } catch {
+        // 利用者のコールバックの例外は、ほかの処理を止めない
+      }
+      return;
+    }
     const wireColumns = columns.map((column): WireColumnData =>
       column.type === "string" ? encodeStringColumn(column) : column,
     );
@@ -545,13 +817,43 @@ export class Store {
 
   /** ワーカーからのメッセージを処理する */
   #handleResponse(response: WorkerResponse): void {
+    if (response.type === "retentionDrop") {
+      try {
+        this.onRetentionDrop?.({
+          table: response.table,
+          segments: response.segments,
+          bytes: response.bytes,
+          droppedBeforeMs: response.droppedBeforeMs,
+        });
+      } catch {
+        // 利用者のコールバックの例外は、ほかの処理を止めない
+      }
+      return;
+    }
+    if (response.type === "retentionDropFailed") {
+      try {
+        this.onRetentionDropFailed?.({
+          table: response.table,
+          segments: response.segments,
+          bytes: response.bytes,
+          droppedBeforeMs: response.droppedBeforeMs,
+        });
+      } catch {
+        // 利用者のコールバックの例外は、ほかの処理を止めない
+      }
+      return;
+    }
     if (response.type === "dropped") {
       this.#droppedRows += response.rows;
-      this.onDropped?.({
-        table: response.table,
-        rows: response.rows,
-        reason: response.reason,
-      });
+      try {
+        this.onDropped?.({
+          table: response.table,
+          rows: response.rows,
+          reason: response.reason,
+        });
+      } catch {
+        // 利用者のコールバックの例外は、ほかの処理を止めない
+      }
       return;
     }
     const pending = this.#pending.get(response.id);

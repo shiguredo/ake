@@ -21,6 +21,11 @@ export default defineConfig({
   },
   resolve: {
     // 通常は、ビルド成果物ではなく src を直接参照する
-    alias: useDist ? {} : { "@shiguredo/ake": resolve(import.meta.dirname, "../src/index.ts") },
+    alias: useDist
+      ? {}
+      : {
+          "@shiguredo/ake/api": resolve(import.meta.dirname, "../src/api/index.ts"),
+          "@shiguredo/ake": resolve(import.meta.dirname, "../src/index.ts"),
+        },
   },
 });

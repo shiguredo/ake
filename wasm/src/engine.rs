@@ -5,7 +5,7 @@ use std::string::{String, ToString};
 use std::vec::Vec;
 
 use ake::action::Action;
-use ake::config::EngineConfig;
+use ake::config::{EngineConfig, Retention};
 use ake::event::{Event, FileEntry};
 use ake::id::OperationId;
 use ake::json::{JsonColumn, JsonMapping};
@@ -47,32 +47,48 @@ pub(crate) fn js_error(error: impl core::fmt::Display) -> JsError {
     JsError::new(&error.to_string())
 }
 
+/// ミリ秒を表す数値を u64 へ変換する。
+///
+/// 有限でない値、負の値、u64 で表現できない値は拒否する。小数は切り捨てる
+/// (`performance.now()` は小数を返すため)。
+fn to_milliseconds(value: f64, name: &str) -> Result<u64, JsError> {
+    if !value.is_finite() || value < 0.0 || value >= u64::MAX as f64 {
+        return Err(JsError::new(&format!(
+            "invalid {name}: expected a finite non-negative number, actual={value}"
+        )));
+    }
+    Ok(value as u64)
+}
+
 #[wasm_bindgen]
 impl Engine {
     /// エンジンを作る。
     ///
-    /// 数値の設定は JavaScript の number (f64) で受け取り、範囲外の値は表現できる範囲へ
-    /// 丸める (負の値と NaN は 0 になる)。
+    /// 数値の設定は JavaScript の number (f64) で受け取る。サイズと個数の設定は、範囲外の
+    /// 値を表現できる範囲へ丸める (負の値と NaN は 0 になる)。時刻とリテンションの設定は、
+    /// 有限で負でない値だけを受け付ける。
     ///
-    /// - `session`: セッションの名前
-    /// - `row_group_target_bytes`: Row Group を出力する目安のサイズ (バイト)
-    /// - `row_group_interval_ms`: Row Group を出力する間隔 (ミリ秒)
+    /// - `row_group_target_bytes`: ローグループを出力する目安のサイズ (バイト)
+    /// - `row_group_interval_ms`: ローグループを出力する間隔 (ミリ秒)
     /// - `segment_max_bytes`: セグメントの最大サイズ (バイト)
     /// - `segment_interval_ms`: セグメントをローテーションする間隔 (ミリ秒)
     /// - `max_pending_io_bytes`: 完了していない書き込みのバイト数の上限
     /// - `compaction_min_segments`: コンパクションを自動で始める、まとめられるセグメントの数。
     ///   0 の場合は自動では始めない
     /// - `compression`: ページの圧縮方式
-    /// - `statistics`: Row Group 単位のカラム統計情報を生成するかどうか
+    /// - `statistics`: ローグループ単位のカラム統計情報を生成するかどうか
+    /// - `partition_ms`: パーティションの幅 (ミリ秒)。0 はエラーになる
+    /// - `initial_wall_ms`: 起動時の実時刻 (エポックミリ秒)
+    /// - `retention_max_age_ms`: ストア全体の保持期間 (ミリ秒)。0 の場合はドロップしない。
+    ///   負の値、NaN、無限、小数はエラーになる
+    /// - `max_wall_jump_ms`: 実時刻の前方ジャンプとして許容する最大のずれ (ミリ秒)
     ///
-    /// セッションの名前が使えない場合は失敗する。
     #[wasm_bindgen(constructor)]
     #[expect(
         clippy::too_many_arguments,
         reason = "JavaScript から設定を 1 回の呼び出しで受け取るため"
     )]
     pub fn new(
-        session: String,
         row_group_target_bytes: f64,
         row_group_interval_ms: f64,
         segment_max_bytes: f64,
@@ -81,8 +97,12 @@ impl Engine {
         compaction_min_segments: f64,
         compression: CompressionCodec,
         statistics: bool,
+        partition_ms: f64,
+        initial_wall_ms: f64,
+        retention_max_age_ms: f64,
+        max_wall_jump_ms: f64,
     ) -> Result<Engine, JsError> {
-        let mut config = EngineConfig::new(session);
+        let mut config = EngineConfig::new();
         // 浮動小数点数から整数への変換は、範囲外の値を表現できる範囲へ丸める
         config.row_group_target_bytes = row_group_target_bytes as usize;
         config.row_group_interval_ms = row_group_interval_ms as u64;
@@ -90,6 +110,16 @@ impl Engine {
         config.segment_interval_ms = segment_interval_ms as u64;
         config.max_pending_io_bytes = max_pending_io_bytes as u64;
         config.compaction_min_segments = compaction_min_segments as usize;
+        config.partition_ms = to_milliseconds(partition_ms, "partitionMs")?;
+        config.initial_wall_ms = to_milliseconds(initial_wall_ms, "initialWallMs")?;
+        config.max_wall_jump_ms = to_milliseconds(max_wall_jump_ms, "maxWallJumpMs")?;
+        config.retention = if retention_max_age_ms == 0.0 {
+            None
+        } else {
+            Some(Retention {
+                max_age_ms: to_milliseconds(retention_max_age_ms, "retentionMaxAgeMs")?,
+            })
+        };
         config.encoder.compression = match compression {
             CompressionCodec::Uncompressed => Compression::Uncompressed,
             CompressionCodec::Zstd => Compression::Zstd,
@@ -112,12 +142,20 @@ impl Engine {
 
     /// 時刻が進んだことを通知する。
     ///
-    /// `now_ms` は現在時刻 (ミリ秒) であり、単調に増加する値でなければならない。
-    pub fn tick(&mut self, now_ms: f64) {
-        // 時刻の通知は失敗しない
-        let _ = self.engine.handle_event(Event::Tick {
-            now_ms: now_ms as u64,
-        });
+    /// `monotonic_ms` は単調に増加する時刻、`wall_ms` は実時刻 (エポックミリ秒) である。
+    /// 実時刻の前方ジャンプは、エンジンが `monotonic_ms` の進みを超えない範囲に制限する。
+    ///
+    /// 有限でない値、負の値、u64 で表現できない値は拒否する。小数は切り捨てる。
+    pub fn tick(&mut self, monotonic_ms: f64, wall_ms: f64) -> Result<(), JsError> {
+        let monotonic_ms = to_milliseconds(monotonic_ms, "monotonicMs")?;
+        let wall_ms = to_milliseconds(wall_ms, "wallMs")?;
+        self.engine
+            .handle_event(Event::TickWall {
+                monotonic_ms,
+                wall_ms,
+            })
+            .map_err(js_error)?;
+        Ok(())
     }
 
     /// I/O 操作の成功を通知する。

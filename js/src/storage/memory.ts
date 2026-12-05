@@ -65,6 +65,16 @@ export class MemoryStorage implements StorageBackend {
     return Promise.resolve();
   }
 
+  deleteDirectory(path: string): Promise<void> {
+    const prefix = `${path}/`;
+    for (const key of this.files.keys()) {
+      if (key.startsWith(prefix)) {
+        this.files.delete(key);
+      }
+    }
+    return Promise.resolve();
+  }
+
   close(): Promise<void> {
     return Promise.resolve();
   }

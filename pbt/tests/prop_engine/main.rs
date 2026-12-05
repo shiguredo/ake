@@ -62,7 +62,6 @@ struct World {
     /// 失敗した後の内容は不定とみなし、同じファイルへの依頼済みの書き込みも失敗させる。
     broken: BTreeSet<String>,
     now_ms: u64,
-    sessions: u32,
     completed_commits: usize,
     failed_commits: usize,
     failed_segments: usize,
@@ -92,7 +91,6 @@ impl World {
             sealed_rows: BTreeMap::new(),
             broken: BTreeSet::new(),
             now_ms: 0,
-            sessions: 1,
             completed_commits: 0,
             failed_commits: 0,
             failed_segments: 0,
@@ -133,6 +131,9 @@ impl World {
             Some(Notification::Ready {
                 deleted_incomplete_segments: incomplete,
                 deleted_superseded_segments: superseded,
+                expired_partitions: 0,
+                expired_segments: 0,
+                expired_bytes: 0,
             }),
             "残っていたファイルの数と、削除を依頼した数が一致しない"
         );
@@ -227,6 +228,7 @@ impl World {
             | Action::Write { path, .. }
             | Action::Sync { path, .. }
             | Action::Delete { path, .. }
+            | Action::DeleteDirectory { path, .. }
             | Action::Read { path, .. }
             | Action::Rename { from: path, .. } => Some(path.clone()),
         };
@@ -311,7 +313,8 @@ impl World {
                             .remove(&input.path)
                             .expect("置き換えたセグメントは、公開を見届けたものである");
                         assert_eq!(input.table, segment.table);
-                        assert_eq!(input.session, segment.session);
+                        assert_eq!(input.partition_ms, segment.partition_ms);
+                        assert_eq!(input.partition_start_ms, segment.partition_start_ms);
                     }
                     assert_eq!(segment.num_rows, Some(rows), "まとめた前後で行数が違う");
                     // 範囲は、置き換えたセグメントの連番の範囲の和とちょうど一致する
@@ -370,11 +373,17 @@ impl World {
                 Notification::Ready { .. } | Notification::RecoveryFailed => {
                     panic!("復旧の通知は起動時にだけ届く: {notification:?}");
                 }
+                Notification::PartitionDropped { .. }
+                | Notification::PartitionDropFailed { .. } => {
+                    panic!(
+                        "リテンションが None の場合はドロップの通知が届かない: {notification:?}"
+                    );
+                }
             }
         }
     }
 
-    /// 異常終了に見立ててエンジンを捨て、同じストレージの上で新しいセッションを起動する。
+    /// 異常終了に見立ててエンジンを捨て、同じストレージの上で起動し直す。
     fn restart(&mut self, config: &EngineConfig) -> noprop::TestResult {
         // 公開されていなかった行は、通知されることなく失われる
         for table in &mut self.accounting {
@@ -382,10 +391,7 @@ impl World {
         }
         self.commits.clear();
         self.broken.clear();
-        let mut config = config.clone();
-        config.session = format!("session-{:03}", self.sessions);
-        self.sessions += 1;
-        self.engine = Engine::new(config)?;
+        self.engine = Engine::new(config.clone())?;
         self.recover()
     }
 }
@@ -431,8 +437,8 @@ fn prop_every_appended_row_is_published_or_reported_lost() -> noprop::TestResult
     let surviving_compacted_segments = Counter::new(0usize);
 
     runner.run(128, |ctx| {
-        let mut config = EngineConfig::new("session-000");
-        // Row Group とセグメントが細かく切り替わる設定と、まとまる設定の両方を試す。
+        let mut config = EngineConfig::new();
+        // ローグループとセグメントが細かく切り替わる設定と、まとまる設定の両方を試す。
         // 目安のサイズ 0 は、行のない追加でも「目安に達した」ことになる境界である
         config.row_group_target_bytes = noprop::sample_choice(ctx, &[0, 1, 256, 1 << 20]);
         config.segment_max_bytes = noprop::sample_choice(ctx, &[1, 4096, 1 << 30]);
@@ -557,7 +563,7 @@ fn prop_every_appended_row_is_published_or_reported_lost() -> noprop::TestResult
             surviving_compacted_segments.set(surviving_compacted_segments.get() + 1);
         }
 
-        // 公開されたファイルを読み戻す。パスはセッション名と連番の順に並んでいる
+        // 公開されたファイルを読み戻す。パスはパーティション名と連番の順に並んでいる
         let mut published: [Vec<i64>; 2] = [Vec::new(), Vec::new()];
         let mut segments = [0usize; 2];
         for (path, bytes) in &world.storage.files {
@@ -655,7 +661,7 @@ fn prop_every_appended_row_is_published_or_reported_lost() -> noprop::TestResult
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 struct ListedRange {
     table: &'static str,
-    session: &'static str,
+    partition_start_ms: u64,
     /// 範囲の最初の連番。
     first: u64,
     /// 範囲の最後の連番。
@@ -663,17 +669,17 @@ struct ListedRange {
 }
 
 impl ListedRange {
-    /// 同じテーブルの同じセッションにあり、`inner` より厳密に広い範囲を持つかどうか。
+    /// 同じテーブルの同じパーティションにあり、`inner` より厳密に広い範囲を持つかどうか。
     fn strictly_contains(self, inner: Self) -> bool {
         self.table == inner.table
-            && self.session == inner.session
+            && self.partition_start_ms == inner.partition_start_ms
             && self.first <= inner.first
             && inner.last <= self.last
             && (self.first, self.last) != (inner.first, inner.last)
     }
 }
 
-/// 起動時の復旧が置き換え済みとして削除するセグメントは、同じテーブルの同じセッションにある、
+/// 起動時の復旧が置き換え済みとして削除するセグメントは、同じテーブルの同じパーティションにある、
 /// より広い範囲のセグメントに含まれるものだけである。
 ///
 /// 列挙の結果として、連番の範囲を名前に持つファイルを無作為に並べて渡す。同じファイルが
@@ -693,7 +699,7 @@ fn prop_recovery_deletes_only_strictly_contained_segments() -> noprop::TestResul
     let cases_with_identical_ranges = Counter::new(0usize);
 
     runner.run(1024, |ctx| {
-        let mut engine = Engine::new(EngineConfig::new("session-000"))?;
+        let mut engine = Engine::new(EngineConfig::new())?;
         let list = engine.poll_action().expect("列挙が依頼されている");
 
         // 名前から読み取れる内容と、そのパス
@@ -701,7 +707,7 @@ fn prop_recovery_deletes_only_strictly_contained_segments() -> noprop::TestResul
         let count = noprop::sample_usize_in(ctx, 0..=12);
         for _ in 0..count {
             let table = noprop::sample_choice(ctx, &TABLE_NAMES);
-            let session = noprop::sample_choice(ctx, &["session-000", "session-001"]);
+            let partition_start_ms = noprop::sample_choice(ctx, &[0u64, 3_600_000]);
             // 範囲が含まれ合うように、連番は狭い範囲から選ぶ
             let first = noprop::sample_usize_in(ctx, 0..=4) as u64;
             let last = first + noprop::sample_usize_in(ctx, 0..=3) as u64;
@@ -714,11 +720,16 @@ fn prop_recovery_deletes_only_strictly_contained_segments() -> noprop::TestResul
             };
             let range = ListedRange {
                 table,
-                session,
+                partition_start_ms,
                 first,
                 last,
             };
-            listed.push((range, format!("tables/{table}/{session}/{name}.parquet")));
+            listed.push((
+                range,
+                format!(
+                    "tables/{table}/partition_ms=3600000/partition_start_ms={partition_start_ms}/{name}.parquet"
+                ),
+            ));
         }
         let entries = listed
             .iter()
@@ -743,6 +754,9 @@ fn prop_recovery_deletes_only_strictly_contained_segments() -> noprop::TestResul
             Some(Notification::Ready {
                 deleted_incomplete_segments: 0,
                 deleted_superseded_segments: deleted.len(),
+                expired_partitions: 0,
+                expired_segments: 0,
+                expired_bytes: 0,
             })
         );
 
@@ -780,7 +794,7 @@ fn prop_recovery_deletes_only_strictly_contained_segments() -> noprop::TestResul
         // 一覧の内容は、名前から読み取れる内容と一致する
         for (segment, range) in kept.iter().zip(&kept_ranges) {
             assert_eq!(segment.table, range.table);
-            assert_eq!(segment.session, range.session);
+            assert_eq!(segment.partition_start_ms, range.partition_start_ms);
             assert_eq!(
                 (segment.sequence, segment.last_sequence),
                 (range.first, range.last)

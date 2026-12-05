@@ -61,6 +61,11 @@ fn run(engine: &mut Engine, files: &mut BTreeMap<String, Vec<u8>>) -> Result<(),
                 files.remove(&path);
                 Event::IoCompleted { operation }
             }
+            Action::DeleteDirectory { path, .. } => {
+                let prefix = format!("{path}/");
+                files.retain(|key, _| !key.starts_with(&prefix));
+                Event::IoCompleted { operation }
+            }
         };
         engine.handle_event(event)?;
     }
@@ -70,7 +75,7 @@ fn run(engine: &mut Engine, files: &mut BTreeMap<String, Vec<u8>>) -> Result<(),
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     // ストレージに見立てた、パスごとのバイト列
     let mut files = BTreeMap::new();
-    let mut engine = Engine::new(EngineConfig::new("session-1"))?;
+    let mut engine = Engine::new(EngineConfig::new())?;
 
     // 起動時の復旧 (ファイルの列挙) が終わると、テーブルを作れるようになる
     run(&mut engine, &mut files)?;
@@ -103,6 +108,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
-    assert!(files.contains_key("tables/rtc_stats/session-1/000000.parquet"));
+    assert!(
+        files.contains_key(
+            "tables/rtc_stats/partition_ms=3600000/partition_start_ms=0/000000.parquet"
+        )
+    );
     Ok(())
 }

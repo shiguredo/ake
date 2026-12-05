@@ -50,7 +50,7 @@ struct Leaf {
 
 /// メモリ上にある Parquet ファイルを読む Reader。
 ///
-/// ファイルの全体をバイト列として受け取り、Row Group ごとにカラム単位のバッチへ戻す。
+/// ファイルの全体をバイト列として受け取り、ローグループごとにカラム単位のバッチへ戻す。
 pub struct ParquetReader<'a> {
     bytes: &'a [u8],
     /// データ本体が終わる位置 (Footer のメタデータが始まる位置)。
@@ -61,7 +61,7 @@ pub struct ParquetReader<'a> {
 impl<'a> ParquetReader<'a> {
     /// ファイルの全体から Reader を作る。
     ///
-    /// Footer を読み、スキーマと Row Group の位置を確かめる。データ本体はまだ読まない。
+    /// Footer を読み、スキーマとローグループの位置を確かめる。データ本体はまだ読まない。
     ///
     /// 以下の場合はエラーを返す。
     ///
@@ -114,12 +114,12 @@ impl<'a> ParquetReader<'a> {
         self.info.num_rows
     }
 
-    /// Row Group の数を返す。
+    /// ローグループの数を返す。
     pub fn num_row_groups(&self) -> usize {
         self.info.row_groups.len()
     }
 
-    /// Row Group を 1 つ読み、カラム単位のバッチにする。
+    /// ローグループを 1 つ読み、カラム単位のバッチにする。
     ///
     /// バッチのカラムは、スキーマと同じ並びである。NULL を許容するカラムは、NULL の行が
     /// なくても有効フラグを持つ。NULL の行の値は保存されていないため、仮の値になる。
@@ -129,8 +129,8 @@ impl<'a> ParquetReader<'a> {
     ///
     /// 以下の場合はエラーを返す。
     ///
-    /// - `index` が Row Group の数以上である ([`Error::RowGroupOutOfRange`])
-    /// - Row Group の行数が `max_rows` を超えている ([`Error::TooManyRows`])
+    /// - `index` がローグループの数以上である ([`Error::RowGroupOutOfRange`])
+    /// - ローグループの行数が `max_rows` を超えている ([`Error::TooManyRows`])
     /// - ページが壊れている、または内容が Footer と矛盾している ([`Error::InvalidFile`])
     /// - このエンコーダーが書かない形のページである ([`Error::UnsupportedFile`])
     pub fn read_row_group(&self, index: usize, max_rows: usize) -> Result<ColumnBatch, Error> {

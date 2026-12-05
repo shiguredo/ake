@@ -55,7 +55,7 @@ fn dictionary_file(compression: Compression) -> Vec<u8> {
     encoder.drain()
 }
 
-/// ファイルを読み、すべての Row Group を読み終えられるかどうかを返す。
+/// ファイルを読み、すべてのローグループを読み終えられるかどうかを返す。
 fn read_all(bytes: &[u8]) -> Result<u64, Error> {
     let reader = ParquetReader::new(bytes)?;
     let mut rows = 0;
@@ -114,7 +114,7 @@ fn footer_length_must_fit_in_the_file() {
             })
         );
     }
-    // Row Group のないファイルは、Footer がデータ本体の直後から始まる。これは読める
+    // ローグループのないファイルは、Footer がデータ本体の直後から始まる。これは読める
     let schema = Schema::new(vec![Field::new("value", DataType::Int64)]).expect("スキーマは正しい");
     let mut encoder = ParquetEncoder::new(schema, EncoderOptions::default());
     encoder.finish().expect("終了できる");

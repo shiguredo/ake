@@ -64,6 +64,22 @@ test("カラムのないスキーマと未定義のデータ型は拒否され�
   );
 });
 
+test("Ake が予約しているカラム名と同じ名前のカラムは拒否される", () => {
+  // Ake は保存したデータの一部を内部の情報から復元するため、
+  // 同名のカラムがあるとユーザーの値と衝突する。
+  for (const name of ["partition_ms", "partition_start_ms", "PARTITION_START_MS"]) {
+    const schema: Schema = { [name]: "int64" };
+    assert.throws(
+      () => {
+        fieldsOf(schema);
+      },
+      RangeError,
+      "reserved by Ake",
+      `カラム名 ${JSON.stringify(name)} が受理された`,
+    );
+  }
+});
+
 test("INT32 は範囲の両端を受け付け、範囲外と小数を拒否する", () => {
   const buffer = new RowBuffer(FIELDS);
   buffer.append({ count: -2_147_483_648, sequence: 0n });

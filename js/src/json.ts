@@ -1,72 +1,16 @@
 // JSON のテキストを行として取り込むテーブルの定義と、テキストを追加する公開 API を定義する。
 
-/** JSON の値を写す先の、型付きのカラムの値のデータ型 */
-export type JsonValueType =
-  | "boolean"
-  | "int64"
-  | "float64"
-  | "string"
-  | "timestampRfc3339"
-  | "timestampUnixSeconds"
-  | "timestampUnixMilliseconds";
+import type { JsonColumnDefinition, JsonSchema, JsonValueType, SendJson } from "./json-types.ts";
+import { RESERVED_COLUMN_NAMES } from "./schema.ts";
 
-/**
- * JSON の値を写す先の、型付きのカラムのデータ型
- *
- * 末尾に `?` を付けると NULL を許容するカラムになる。
- *
- * - `boolean`: JSON の真偽値
- * - `int64`: 小数点も指数も含まない JSON の数値。符号付き 64 bit に収まらない値は拒否する
- * - `float64`: JSON の数値
- * - `string`: JSON の文字列
- * - `timestampRfc3339`: RFC 3339 の文字列 (`"2026-12-01T09:00:00.123+09:00"`)
- * - `timestampUnixSeconds`: 1970-01-01T00:00:00 (UTC) からの秒数を表す数値
- * - `timestampUnixMilliseconds`: 1970-01-01T00:00:00 (UTC) からのミリ秒数を表す数値
- *
- * 時刻は、UTC のマイクロ秒として保存する。マイクロ秒より細かい桁は切り捨てる。
- * 数値が秒かミリ秒かは値から確実には区別できないため、推測せずにカラムごとに指定する。
- */
-export type JsonColumnType = JsonValueType | `${JsonValueType}?`;
-
-/** JSON のキー 1 つから型付きのカラム 1 つへの対応 */
-export interface JsonColumn {
-  /** 値を探す、最上位のオブジェクトのキー */
-  readonly key: string;
-  /** 写す先のカラムのデータ型 */
-  readonly type: JsonColumnType;
-}
-
-/**
- * JSON のテキストを行として取り込むテーブルの定義
- *
- * テーブルのカラムは、`columns` に列挙した順に型付きのカラムが並び、最後に `payload` の
- * 名前を持つ VARIANT のカラムが並ぶ。VARIANT のカラムにはテキストの全体が入るため、
- * 型付きのカラムへ写した値も、元の表記のまま残る。
- */
-export interface JsonSchema {
-  /**
-   * 型付きのカラム。キーがカラム名である
-   *
-   * 時刻や種別のように、検索の条件によく使う値を指定する。空でもよい。
-   */
-  readonly columns: Readonly<Record<string, JsonColumn>>;
-  /** テキストの全体を入れる、VARIANT のカラムの名前 */
-  readonly payload: string;
-}
-
-/** 型付きのカラム 1 つ分の、検証済みの定義 */
-export interface JsonColumnDefinition {
-  /** 写す先のカラム名 */
-  readonly name: string;
-  /** 値を探す、最上位のオブジェクトのキー */
-  readonly key: string;
-  readonly type: JsonValueType;
-  /** NULL を許容するかどうか */
-  readonly nullable: boolean;
-}
-
-/** JSON のテキストの並びをワーカーへ送る関数 */
-export type SendJson = (table: string, texts: string[]) => void;
+export type {
+  JsonColumn,
+  JsonColumnDefinition,
+  JsonColumnType,
+  JsonSchema,
+  JsonValueType,
+  SendJson,
+} from "./json-types.ts";
 
 /** NULL を許容するカラムのデータ型の末尾に付ける記号 */
 const NULLABLE_SUFFIX = "?";
@@ -100,6 +44,11 @@ export function jsonColumnsOf(schema: JsonSchema): JsonColumnDefinition[] {
       `invalid payload column name: expected a non-empty string, actual=${JSON.stringify(payload)}`,
     );
   }
+  if (RESERVED_COLUMN_NAMES.has(payload.toLowerCase())) {
+    throw new RangeError(
+      `invalid payload column name: name is reserved by Ake: column=${JSON.stringify(payload)}`,
+    );
+  }
   const columns: JsonColumnDefinition[] = [];
   for (const [name, column] of Object.entries(schema.columns)) {
     if (name === "") {
@@ -108,6 +57,11 @@ export function jsonColumnsOf(schema: JsonSchema): JsonColumnDefinition[] {
     if (name === payload) {
       throw new RangeError(
         `invalid column name: expected a name other than the payload column, actual=${JSON.stringify(name)}`,
+      );
+    }
+    if (RESERVED_COLUMN_NAMES.has(name.toLowerCase())) {
+      throw new RangeError(
+        `invalid column name: name is reserved by Ake: column=${JSON.stringify(name)}`,
       );
     }
     const key: unknown = column.key;

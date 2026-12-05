@@ -23,9 +23,9 @@ const DATA_TYPES: [DataType; 9] = [
     DataType::Timestamp,
 ];
 
-/// 操作の重み (追加・Row Group の確定・回収)。
+/// 操作の重み (追加・ローグループの確定・回収)。
 ///
-/// 複数の Row Group を持つファイルと、Row Group の合間の回収の両方が十分に現れるよう、
+/// 複数のローグループを持つファイルと、ローグループの合間の回収の両方が十分に現れるよう、
 /// 追加をやや多めにしている。
 const OPERATION_WEIGHTS: [u32; 3] = [5, 2, 2];
 
@@ -334,11 +334,11 @@ fn metadata_dictionary_is_smaller(cells: &[Option<Cell>]) -> bool {
 /// 逐次回収した出力が、追加した行をそのまま含む正しい Parquet ファイルになる。
 ///
 /// - 回収したバイト列を連結したものを公式の Reader が読め、値・NULL・行の順序・
-///   Row Group の区切りが追加した内容と一致する
+///   ローグループの区切りが追加した内容と一致する
 /// - 回収のタイミングを変えても、出力のバイト列は変わらない
 /// - バッチを借用して追加しても、所有権ごと渡して追加しても、出力のバイト列は変わらない
 /// - 回収したバイト数が、エンコーダーの報告するオフセットと常に一致する
-/// - Row Group ごとの統計情報 (NULL の個数と Min / Max) が、その Row Group の値と一致する
+/// - ローグループごとの統計情報 (NULL の個数と Min / Max) が、そのローグループの値と一致する
 /// - 辞書ページを持つのは、Variant の `metadata` を辞書にしたほうが小さくなる Column Chunk だけである
 #[test]
 fn prop_streamed_output_roundtrips_through_official_reader() -> noprop::TestResult {
@@ -544,12 +544,12 @@ fn prop_streamed_output_roundtrips_through_official_reader() -> noprop::TestResu
     // - 空のファイル: 操作 0 回が 1/15 以上で現れる。見逃しは (14/15)^256 ≈ 2e-8
     // - カラム数 16: 1/10 で現れる。見逃しは (9/10)^256 ≈ 2e-12
     // - ゼロの符号を揃えた Column Chunk: 片側に偏った値だけのカラムが、統計情報を記録する
-    //   Row Group に単独で入ったときに現れる。8 つのシードで計測したところ、最小値・最大値
+    //   ローグループに単独で入ったときに現れる。8 つのシードで計測したところ、最小値・最大値
     //   ともに 256 ケース中 15 ケース以上 (1 ケースあたり 1/18 以上) で現れた。
     //   見逃しは (17/18)^256 ≈ 4e-7 以下
     // - それ以外は 1 ケースあたり 1/4 以上で現れるため、見逃しは (3/4)^256 ≈ 1e-32 以下
     for (name, count) in [
-        ("Row Group のないファイル", &empty_files),
+        ("ローグループのないファイル", &empty_files),
         (
             "metadata を辞書にした Variant の Column Chunk",
             &dictionary_chunks,
@@ -558,8 +558,8 @@ fn prop_streamed_output_roundtrips_through_official_reader() -> noprop::TestResu
             "metadata を PLAIN で書いた Variant の Column Chunk",
             &plain_variant_chunks,
         ),
-        ("複数の Row Group を持つファイル", &multi_row_group_files),
-        ("Row Group の合間の回収", &mid_stream_drains),
+        ("複数のローグループを持つファイル", &multi_row_group_files),
+        ("ローグループの合間の回収", &mid_stream_drains),
         ("値と NULL が混在する Column Chunk", &mixed_null_chunks),
         ("すべて NULL の Column Chunk", &all_null_chunks),
         (

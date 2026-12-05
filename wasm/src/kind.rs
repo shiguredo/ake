@@ -23,6 +23,8 @@ pub enum ActionKind {
     Delete = 5,
     /// ファイルの全体の読み込み。
     Read = 6,
+    /// ディレクトリの再帰的な削除。
+    DeleteDirectory = 7,
 }
 
 /// エンジンからの通知の種類。
@@ -45,6 +47,10 @@ pub enum NotificationKind {
     CompactionCompleted = 6,
     /// コンパクションの中止。
     CompactionFailed = 7,
+    /// 期限切れのパーティションのドロップ。
+    PartitionDropped = 8,
+    /// 期限切れのパーティションのドロップに失敗した。
+    PartitionDropFailed = 9,
 }
 
 /// カラムのデータ型。

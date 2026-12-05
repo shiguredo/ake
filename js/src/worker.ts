@@ -19,23 +19,8 @@ import type {
   WorkerResponse,
 } from "./messages.ts";
 import { OpfsStorage } from "./storage/opfs.ts";
-import type { EngineOptions } from "./wasm.ts";
-
-/** 同じストアを複数のワーカーから同時に開かないための、ロックの名前の接頭辞 */
-const LOCK_PREFIX = "ake:";
-
-/** 省略されたセッションの名前に付ける、乱数部分の基数 */
-const RANDOM_RADIX = 36;
-
-/** 省略されたセッションの名前に付ける、乱数部分のバイト数 */
-const RANDOM_BYTES = 4;
-
-/** エンジンを起動するたびに異なるセッションの名前を作る */
-function newSessionName(): string {
-  const random = crypto.getRandomValues(new Uint8Array(RANDOM_BYTES));
-  const suffix = [...random].map((byte) => byte.toString(RANDOM_RADIX)).join("");
-  return `${Date.now().toString(RANDOM_RADIX)}-${suffix}`;
-}
+import { messageOf } from "./strings.ts";
+import type { EngineOptions, StartupDrops } from "./wasm.ts";
 
 /** 開いているストアの状態 */
 interface OpenStore {
@@ -52,6 +37,8 @@ interface OpenStore {
   readonly clients: Set<MessagePort>;
   /** 作成済みのテーブルの定義 (キーは名前、値は定義を文字列にしたもの) */
   readonly tables: Map<string, string>;
+  /** 定義の不一致で作成に失敗したテーブル。ポートごとに、以後の追加を拒否する */
+  readonly failedTables: Map<MessagePort, Set<string>>;
 }
 
 /** 開いているストア。開いているタブがない間は undefined */
@@ -62,61 +49,11 @@ function respond(port: MessagePort, response: WorkerResponse): void {
   port.postMessage(response);
 }
 
-/** 例外をメッセージの文字列にする */
-function messageOf(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
-}
-
-/** ロックを取得できなかったことを表す値 */
-const UNAVAILABLE = "unavailable";
-
-/**
- * ストアのディレクトリに対する排他ロックを取得する
- *
- * 取得できた場合はロックを解放する関数を返す。他のワーカーが保持している場合は
- * "unavailable" を返す。
- *
- * 同じストアを開くタブは同じワーカーにつながるが、スクリプトの URL が異なると別のワーカーに
- * なる。ページを更新している途中で、古いスクリプトのタブと新しいスクリプトのタブが
- * 混ざった場合などである。そのときに 2 つのエンジンが同じストアへ書き込まないようにする。
- *
- * 根拠: Web Locks API (W3C Working Draft) の 3.2.1 節 "The request() method"。
- * `ifAvailable` を指定すると、取得できない場合に待たずに null でコールバックが呼ばれる。
- * Working Draft であり、将来変更される可能性がある。
- */
-function acquireLock(directory: string): Promise<(() => void) | typeof UNAVAILABLE> {
-  const { promise: acquired, resolve: resolveAcquired } = Promise.withResolvers<
-    (() => void) | typeof UNAVAILABLE
-  >();
-  // コールバックが返した Promise が解決するまで、ロックは保持され続ける
-  const hold = async (lock: Lock | null): Promise<void> => {
-    if (lock === null) {
-      resolveAcquired(UNAVAILABLE);
-      return;
-    }
-    const { promise: released, resolve: release } = Promise.withResolvers<void>();
-    resolveAcquired(release);
-    await released;
-  };
-  const request = async (): Promise<void> => {
-    try {
-      await navigator.locks.request(`${LOCK_PREFIX}${directory}`, { ifAvailable: true }, hold);
-    } catch {
-      // ロックの取得自体に失敗した場合も、取得できなかったものとして扱う
-      resolveAcquired(UNAVAILABLE);
-    }
-  };
-  // ロックを解放するまで完了しないため、完了は待たない。失敗は request の中で処理している
-  void request();
-  return acquired;
-}
-
 /** エンジンを起動し、ストアを開く */
-async function start(request: OpenRequest): Promise<{ opened: OpenStore; deleted: number }> {
-  const releaseLock = await acquireLock(request.directory);
-  if (releaseLock === UNAVAILABLE) {
-    throw new Error(`store is already open in another worker: directory=${request.directory}`);
-  }
+async function start(
+  request: OpenRequest,
+): Promise<{ opened: OpenStore; deleted: number; startupDrops: StartupDrops }> {
+  let storage: OpfsStorage | undefined;
   try {
     const response = await fetch(request.wasmUrl);
     if (!response.ok) {
@@ -125,29 +62,57 @@ async function start(request: OpenRequest): Promise<{ opened: OpenStore; deleted
       );
     }
     const wasm = await response.arrayBuffer();
-    const storage = await OpfsStorage.open(request.directory);
-    const options: EngineOptions = {
-      ...request.options,
-      session: request.session ?? newSessionName(),
+    // ストアの排他ロックは OpfsStorage.open が取得する。ここで二重に取ると自分自身と衝突する
+    storage = await OpfsStorage.open(request.directory);
+    const releaseLock = (): void => {
+      void storage?.close();
     };
+    const options: EngineOptions = { ...request.options };
     const clients = new Set<MessagePort>();
-    const { runner, deletedIncompleteSegments } = await EngineRunner.start(wasm, storage, options, {
-      onSegmentFailed: (path, lostRows) => {
-        // 破棄したセグメントの行が、どのタブのものかは分からない。開いているすべてのタブへ知らせる
-        for (const client of clients) {
-          respond(client, {
-            type: "dropped",
-            table: "",
-            rows: Number(lostRows),
-            reason: `segment was discarded because of an I/O failure: path=${path}`,
-          });
-        }
+    const { runner, deletedIncompleteSegments, startupDrops } = await EngineRunner.start(
+      wasm,
+      storage,
+      options,
+      {
+        onSegmentFailed: (path, lostRows) => {
+          // 破棄したセグメントの行が、どのタブのものかは分からない。開いているすべてのタブへ知らせる
+          for (const client of clients) {
+            respond(client, {
+              type: "dropped",
+              table: "",
+              rows: Number(lostRows),
+              reason: `segment was discarded because of an I/O failure: path=${path}`,
+            });
+          }
+        },
+        onPartitionDropped: (dropped) => {
+          for (const client of clients) {
+            respond(client, {
+              type: "retentionDrop",
+              table: dropped.table,
+              segments: dropped.segments,
+              bytes: dropped.bytes,
+              droppedBeforeMs: dropped.partitionStartMs + (options.partitionMs ?? 3_600_000),
+            });
+          }
+        },
+        onPartitionDropFailed: (failed) => {
+          for (const client of clients) {
+            respond(client, {
+              type: "retentionDropFailed",
+              table: failed.table,
+              segments: failed.segments,
+              bytes: failed.bytes,
+              droppedBeforeMs: failed.partitionStartMs + (options.partitionMs ?? 3_600_000),
+            });
+          }
+        },
       },
-    });
+    );
     // エンジンは時計を持たないため、単調に増加する時刻を定期的に通知する
-    runner.tick(performance.now());
+    runner.tick(performance.now(), Date.now());
     const timer = setInterval(() => {
-      runner.tick(performance.now());
+      runner.tick(performance.now(), Date.now());
     }, request.tickIntervalMs);
     const opened: OpenStore = {
       directory: request.directory,
@@ -158,10 +123,11 @@ async function start(request: OpenRequest): Promise<{ opened: OpenStore; deleted
       releaseLock,
       clients,
       tables: new Map(),
+      failedTables: new Map(),
     };
-    return { opened, deleted: deletedIncompleteSegments };
+    return { opened, deleted: deletedIncompleteSegments, startupDrops };
   } catch (error) {
-    releaseLock();
+    await storage?.close();
     throw error;
   }
 }
@@ -175,16 +141,20 @@ async function start(request: OpenRequest): Promise<{ opened: OpenStore; deleted
 function ensureSameOptions(current: OpenStore, request: OpenRequest): void {
   const expected: Record<string, unknown> = {
     ...current.options,
+    // 起動時刻は開くタブごとに異なるため、設定の比較には使わない
+    initialWallMs: 0,
     directory: current.directory,
     tickIntervalMs: current.tickIntervalMs,
   };
   const actual: Record<string, unknown> = {
     ...request.options,
-    // セッションの名前を省略した場合は、起動済みのエンジンのセッションを使う
-    session: request.session ?? current.options.session,
+    initialWallMs: 0,
     directory: request.directory,
     tickIntervalMs: request.tickIntervalMs,
   };
+  // リテンションの maxAge は開き直すたびに変えられる設定である
+  delete expected["retentionMaxAgeMs"];
+  delete actual["retentionMaxAgeMs"];
   const different = Object.keys(expected).filter((key) => expected[key] !== actual[key]);
   if (different.length > 0) {
     const details = different
@@ -221,16 +191,23 @@ async function open(port: MessagePort, request: OpenRequest): Promise<ResultValu
     throw new Error("store is already open in this tab");
   }
   let deletedIncompleteSegments = 0;
+  let startupDrops: StartupDrops = { partitions: 0, segments: 0, bytes: 0n };
   if (store === undefined) {
-    const { opened, deleted } = await start(request);
+    const { opened, deleted, startupDrops: drops } = await start(request);
     store = opened;
     deletedIncompleteSegments = deleted;
+    startupDrops = drops;
   } else {
     ensureSameOptions(store, request);
   }
   store.clients.add(port);
   watchClient(port, request.clientLock);
-  return { kind: "opened", deletedIncompleteSegments };
+  return {
+    kind: "opened",
+    deletedIncompleteSegments,
+    startupDrops,
+    retentionMaxAgeMs: store.options.retentionMaxAgeMs ?? 0,
+  };
 }
 
 /** タブが開いているストアを返す。開いていなければ例外を投げる */
@@ -248,6 +225,7 @@ function openStore(port: MessagePort): OpenStore {
  */
 function createTable(
   current: OpenStore,
+  port: MessagePort,
   name: string,
   definition: unknown,
   create: () => void,
@@ -257,19 +235,39 @@ function createTable(
   if (existing === undefined) {
     create();
     current.tables.set(name, serialized);
+    current.failedTables.get(port)?.delete(name);
     return;
   }
   if (existing !== serialized) {
+    // このポートでは、このテーブルへの追加を受け付けない
+    let failed = current.failedTables.get(port);
+    if (failed === undefined) {
+      failed = new Set<string>();
+      current.failedTables.set(port, failed);
+    }
+    failed.add(name);
     throw new Error(
       `table is already created with a different definition: name=${name}, expected=${existing}, actual=${serialized}`,
     );
   }
+  // 定義が一致したため、このポートの失敗状態を解除する
+  current.failedTables.get(port)?.delete(name);
 }
 
 /** 行を追加する。追加できなかった場合は、捨てた行数をタブへ知らせる */
 function append(port: MessagePort, request: AppendRequest): void {
   try {
-    const status = openStore(port).runner.append(request.table, request.columns);
+    const current = openStore(port);
+    if (current.failedTables.get(port)?.has(request.table) === true) {
+      respond(port, {
+        type: "dropped",
+        table: request.table,
+        rows: request.rowCount,
+        reason: "table could not be created",
+      });
+      return;
+    }
+    const status = current.runner.append(request.table, request.columns);
     if (status === "backpressure") {
       respond(port, {
         type: "dropped",
@@ -296,11 +294,17 @@ function append(port: MessagePort, request: AppendRequest): void {
  */
 function appendJson(port: MessagePort, request: AppendJsonRequest): void {
   try {
-    const result = openStore(port).runner.appendJsonEncoded(
-      request.table,
-      request.data,
-      request.lengths,
-    );
+    const current = openStore(port);
+    if (current.failedTables.get(port)?.has(request.table) === true) {
+      respond(port, {
+        type: "dropped",
+        table: request.table,
+        rows: request.lengths.length,
+        reason: "table could not be created",
+      });
+      return;
+    }
+    const result = current.runner.appendJsonEncoded(request.table, request.data, request.lengths);
     for (const rejected of result.rejected) {
       respond(port, { type: "dropped", table: request.table, rows: 1, reason: rejected.reason });
     }
@@ -330,6 +334,7 @@ function appendJson(port: MessagePort, request: AppendJsonRequest): void {
  */
 async function detach(port: MessagePort): Promise<void> {
   const current = store;
+  current?.failedTables.delete(port);
   if (current?.clients.delete(port) !== true || current.clients.size > 0) {
     return;
   }
@@ -362,16 +367,29 @@ async function handle(
     }
     case "createTable": {
       const current = openStore(port);
-      createTable(current, request.name, { fields: request.fields }, () => {
-        current.runner.createTable(request.name, request.fields);
+      const definition = {
+        fields: request.fields,
+        retentionMaxAgeMs: request.retentionMaxAgeMs,
+      };
+      createTable(current, port, request.name, definition, () => {
+        current.runner.createTable(request.name, request.fields, request.retentionMaxAgeMs);
       });
       return { kind: "done" };
     }
     case "createJsonTable": {
       const current = openStore(port);
-      const definition = { columns: request.columns, payload: request.payload };
-      createTable(current, request.name, definition, () => {
-        current.runner.createJsonTable(request.name, request.columns, request.payload);
+      const definition = {
+        columns: request.columns,
+        payload: request.payload,
+        retentionMaxAgeMs: request.retentionMaxAgeMs,
+      };
+      createTable(current, port, request.name, definition, () => {
+        current.runner.createJsonTable(
+          request.name,
+          request.columns,
+          request.payload,
+          request.retentionMaxAgeMs,
+        );
       });
       return { kind: "done" };
     }
@@ -439,7 +457,11 @@ let queue: Promise<void> = Promise.resolve();
 /** 前の処理が終わってから、次の処理を実行する */
 function enqueue(task: () => Promise<void>): void {
   const run = async (previous: Promise<void>): Promise<void> => {
-    await previous;
+    try {
+      await previous;
+    } catch {
+      // 前の処理の失敗で、この処理を止めない
+    }
     await task();
   };
   queue = run(queue);

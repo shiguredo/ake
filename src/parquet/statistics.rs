@@ -12,7 +12,7 @@ use crate::parquet::plain::for_each_valid;
 ///
 /// Min / Max のどちらかがこの長さを超える場合は、その Column Chunk の Min / Max を記録しない。
 /// 統計情報は Footer の生成まで保持し続けるため、長い値をそのまま記録すると
-/// Row Group の数に比例してメモリ使用量と Footer が膨らんでしまう。
+/// ローグループの数に比例してメモリ使用量と Footer が膨らんでしまう。
 const MAX_VALUE_LEN: usize = 64;
 
 /// PLAIN でエンコードした最小値と最大値。

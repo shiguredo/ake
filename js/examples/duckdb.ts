@@ -22,7 +22,7 @@ interface Duckdb {
 let duckdb: Promise<Duckdb> | undefined;
 
 /**
- * DuckDB-Wasm に登録済みのセグメント。キーはセグメントのパス、値は登録した名前である
+ * DuckDB-Wasm に登録済みのセグメント。キーはセグメントを識別する内部の値、値は登録した名前である
  *
  * 確定済みのセグメントは書き換えられないため、一度登録したものは登録し直さない。
  */
@@ -92,6 +92,8 @@ export async function forgetSegments(): Promise<void> {
  * テーブルの確定済みのセグメントを `view` という名前のビューにして、SQL を実行する
  *
  * セグメントは、ファイル全体をメモリへ読み込まない File として登録する。
+ * パーティションの開始時刻をディレクトリ名にして登録し、`hive_partitioning` で
+ * `partition_start_ms` カラムとして読む。
  * 確定済みのセグメントが 1 つもない場合は、何も実行せずに undefined を返す。
  */
 export async function runQuery(
@@ -102,13 +104,21 @@ export async function runQuery(
 ): Promise<QueryResult | undefined> {
   const targets = snapshot.segments.filter((segment) => segment.table === table);
   if (targets.length === 0) {
+    // リテンションなどでセグメントが消えた場合は、登録を解除する
+    if (duckdb !== undefined) {
+      const { database } = await duckdb;
+      for (const name of registered.values()) {
+        await database.dropFile(name);
+      }
+      registered.clear();
+    }
     return undefined;
   }
   duckdb ??= startDuckdb();
   const { database, connection } = await duckdb;
 
   // コンパクションで置き換えられたセグメントは、もう読まないため、登録を取り消す
-  const paths = new Set(targets.map((segment) => segment.path));
+  const paths = new Set(targets.map((segment) => segment.id));
   for (const [path, name] of registered) {
     if (!paths.has(path)) {
       await database.dropFile(name);
@@ -118,19 +128,21 @@ export async function runQuery(
 
   const names: string[] = [];
   for (const segment of targets) {
-    let name = registered.get(segment.path);
+    const key = segment.id;
+    let name = registered.get(key);
     if (name === undefined) {
       const file = await snapshot.getFile(segment);
       registeredFiles += 1;
-      name = `segment-${registeredFiles}.parquet`;
+      // ディレクトリ名をキー=値 にすると、DuckDB がパーティションの値をカラムとして読める
+      name = `partition_start_ms=${segment.partitionStartMs}/segment-${registeredFiles}.parquet`;
       await database.registerFileHandle(name, file, DuckDBDataProtocol.BROWSER_FILEREADER, true);
-      registered.set(segment.path, name);
+      registered.set(key, name);
     }
     names.push(quote(name));
   }
-  // スキーマはセグメントごとに決まるため、カラム名で突き合わせて読む
+  // スキーマはセグメントごとに決まるため、カラム名でも突き合わせて読む
   await connection.query(
-    `CREATE OR REPLACE VIEW ${view} AS SELECT * FROM read_parquet([${names.join(", ")}], union_by_name = true)`,
+    `CREATE OR REPLACE VIEW ${view} AS SELECT * FROM read_parquet([${names.join(", ")}], hive_partitioning = true, union_by_name = true)`,
   );
 
   const result = await connection.query(sql);

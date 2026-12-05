@@ -2,7 +2,13 @@
 
 import type { JsonColumnDefinition } from "./json.ts";
 import type { FieldDefinition } from "./schema.ts";
-import type { CompactionResult, EngineOptions, SegmentInfo, WireColumnData } from "./wasm.ts";
+import type {
+  CompactionResult,
+  EngineOptions,
+  SegmentInfo,
+  StartupDrops,
+  WireColumnData,
+} from "./wasm.ts";
 
 /** ストアを開く依頼 */
 export interface OpenRequest {
@@ -14,9 +20,7 @@ export interface OpenRequest {
   readonly wasmUrl: string;
   /** エンジンへ時刻を通知する間隔 (ミリ秒) */
   readonly tickIntervalMs: number;
-  /** セッションの名前。undefined の場合は、エンジンを起動するときにワーカーが決める */
-  readonly session: string | undefined;
-  readonly options: Omit<EngineOptions, "session">;
+  readonly options: EngineOptions;
   /**
    * 依頼したタブが保持している、Web Locks のロックの名前
    *
@@ -32,6 +36,8 @@ export interface CreateTableRequest {
   readonly id: number;
   readonly name: string;
   readonly fields: readonly FieldDefinition[];
+  /** このテーブルだけの保持期間 (ミリ秒)。省略した場合はストア全体の設定を使う。 */
+  readonly retentionMaxAgeMs?: number | undefined;
 }
 
 /**
@@ -56,6 +62,8 @@ export interface CreateJsonTableRequest {
   readonly columns: readonly JsonColumnDefinition[];
   /** テキストの全体を入れる、VARIANT のカラムの名前 */
   readonly payload: string;
+  /** このテーブルだけの保持期間 (ミリ秒)。省略した場合はストア全体の設定を使う。 */
+  readonly retentionMaxAgeMs?: number | undefined;
 }
 
 /**
@@ -115,7 +123,13 @@ export type WorkerRequest =
 
 /** 依頼が成功したときに返す値 */
 export type ResultValue =
-  | { readonly kind: "opened"; readonly deletedIncompleteSegments: number }
+  | {
+      readonly kind: "opened";
+      readonly deletedIncompleteSegments: number;
+      readonly startupDrops: StartupDrops;
+      /** エンジンが実際に使っているストア全体の保持期間 (ミリ秒)。0 は保持期間なし */
+      readonly retentionMaxAgeMs: number;
+    }
   | { readonly kind: "snapshot"; readonly segments: readonly SegmentInfo[] }
   | { readonly kind: "compacted"; readonly result: CompactionResult }
   | { readonly kind: "done" };
@@ -144,5 +158,28 @@ export interface DroppedEvent {
   readonly reason: string;
 }
 
+/** 期限切れのデータをドロップしたことを知らせる通知 */
+export interface RetentionDropEvent {
+  readonly type: "retentionDrop";
+  readonly table: string;
+  readonly segments: number;
+  readonly bytes: bigint;
+  readonly droppedBeforeMs: number;
+}
+
+/** 期限切れのデータのドロップに失敗したことを知らせる通知 */
+export interface RetentionDropFailedEvent {
+  readonly type: "retentionDropFailed";
+  readonly table: string;
+  readonly segments: number;
+  readonly bytes: bigint;
+  readonly droppedBeforeMs: number;
+}
+
 /** ワーカーからタブへ送るメッセージ */
-export type WorkerResponse = ResultResponse | ErrorResponse | DroppedEvent;
+export type WorkerResponse =
+  | ResultResponse
+  | ErrorResponse
+  | DroppedEvent
+  | RetentionDropEvent
+  | RetentionDropFailedEvent;

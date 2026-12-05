@@ -29,6 +29,8 @@ impl Engine {
             Notification::CommitFailed { .. } => NotificationKind::CommitFailed,
             Notification::CompactionCompleted { .. } => NotificationKind::CompactionCompleted,
             Notification::CompactionFailed { .. } => NotificationKind::CompactionFailed,
+            Notification::PartitionDropped { .. } => NotificationKind::PartitionDropped,
+            Notification::PartitionDropFailed { .. } => NotificationKind::PartitionDropFailed,
         })
     }
 
@@ -69,6 +71,43 @@ impl Engine {
                 deleted_superseded_segments,
                 ..
             }) => *deleted_superseded_segments,
+            _ => 0,
+        }
+    }
+
+    /// 取り出した復旧の完了の、期限切れパーティションの数を返す。
+    ///
+    /// それ以外の通知では 0 を返す。
+    #[wasm_bindgen(js_name = notificationExpiredPartitions)]
+    pub fn notification_expired_partitions(&self) -> usize {
+        match &self.notification {
+            Some(Notification::Ready {
+                expired_partitions, ..
+            }) => *expired_partitions,
+            _ => 0,
+        }
+    }
+
+    /// 取り出した復旧の完了の、期限切れパーティションのセグメント数を返す。
+    ///
+    /// それ以外の通知では 0 を返す。
+    #[wasm_bindgen(js_name = notificationExpiredSegments)]
+    pub fn notification_expired_segments(&self) -> usize {
+        match &self.notification {
+            Some(Notification::Ready {
+                expired_segments, ..
+            }) => *expired_segments,
+            _ => 0,
+        }
+    }
+
+    /// 取り出した復旧の完了の、期限切れパーティションの合計バイト数を返す。
+    ///
+    /// それ以外の通知では 0 を返す。
+    #[wasm_bindgen(js_name = notificationExpiredBytes)]
+    pub fn notification_expired_bytes(&self) -> u64 {
+        match &self.notification {
+            Some(Notification::Ready { expired_bytes, .. }) => *expired_bytes,
             _ => 0,
         }
     }
@@ -144,6 +183,66 @@ impl Engine {
                 skipped: Some(path),
             }) => path.clone(),
             _ => String::new(),
+        }
+    }
+
+    /// 取り出したパーティションの削除の、テーブルの名前を返す。
+    ///
+    /// それ以外の通知では空文字列を返す。
+    #[wasm_bindgen(js_name = notificationPartitionTable)]
+    pub fn notification_partition_table(&self) -> String {
+        match &self.notification {
+            Some(
+                Notification::PartitionDropped { table, .. }
+                | Notification::PartitionDropFailed { table, .. },
+            ) => table.clone(),
+            _ => String::new(),
+        }
+    }
+
+    /// 取り出したパーティションの削除の、開始時刻 (エポックミリ秒) を返す。
+    ///
+    /// それ以外の通知では 0 を返す。
+    #[wasm_bindgen(js_name = notificationPartitionStartMs)]
+    pub fn notification_partition_start_ms(&self) -> f64 {
+        match &self.notification {
+            Some(
+                Notification::PartitionDropped {
+                    partition_start_ms, ..
+                }
+                | Notification::PartitionDropFailed {
+                    partition_start_ms, ..
+                },
+            ) => *partition_start_ms as f64,
+            _ => 0.0,
+        }
+    }
+
+    /// 取り出したパーティションの削除の、削除したセグメントの数を返す。
+    ///
+    /// それ以外の通知では 0 を返す。
+    #[wasm_bindgen(js_name = notificationPartitionSegments)]
+    pub fn notification_partition_segments(&self) -> usize {
+        match &self.notification {
+            Some(
+                Notification::PartitionDropped { segments, .. }
+                | Notification::PartitionDropFailed { segments, .. },
+            ) => *segments,
+            _ => 0,
+        }
+    }
+
+    /// 取り出したパーティションの削除の、削除した合計バイト数を返す。
+    ///
+    /// それ以外の通知では 0 を返す。
+    #[wasm_bindgen(js_name = notificationPartitionBytes)]
+    pub fn notification_partition_bytes(&self) -> u64 {
+        match &self.notification {
+            Some(
+                Notification::PartitionDropped { bytes, .. }
+                | Notification::PartitionDropFailed { bytes, .. },
+            ) => *bytes,
+            _ => 0,
         }
     }
 }

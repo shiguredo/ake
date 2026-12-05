@@ -32,15 +32,23 @@ impl Engine {
             .map_or_else(String::new, |segment| segment.table.clone())
     }
 
-    /// 確定済みのセグメントを書き込んだセッションの名前を返す。
-    /// 添字が範囲外の場合は空文字列を返す。
-    #[wasm_bindgen(js_name = segmentSession)]
-    pub fn segment_session(&self, index: usize) -> String {
+    /// 確定済みのセグメントのパーティションの幅 (ミリ秒) を返す。
+    /// 添字が範囲外の場合は 0 を返す。
+    #[wasm_bindgen(js_name = segmentPartitionMs)]
+    pub fn segment_partition_ms(&self, index: usize) -> f64 {
         self.segment(index)
-            .map_or_else(String::new, |segment| segment.session.clone())
+            .map_or(0.0, |segment| segment.partition_ms as f64)
     }
 
-    /// 確定済みのセグメントの、セッションの中での連番を返す。
+    /// 確定済みのセグメントのパーティションの開始時刻 (エポックミリ秒) を返す。
+    /// 添字が範囲外の場合は 0 を返す。
+    #[wasm_bindgen(js_name = segmentPartitionStartMs)]
+    pub fn segment_partition_start_ms(&self, index: usize) -> f64 {
+        self.segment(index)
+            .map_or(0.0, |segment| segment.partition_start_ms as f64)
+    }
+
+    /// 確定済みのセグメントの、パーティションの中での連番を返す。
     /// 添字が範囲外の場合は 0 を返す。
     #[wasm_bindgen(js_name = segmentSequence)]
     pub fn segment_sequence(&self, index: usize) -> u64 {
@@ -65,7 +73,7 @@ impl Engine {
 
     /// 確定済みのセグメントの行数を返す。
     ///
-    /// 行数が分からない (過去のセッションが書き込んだ) セグメント、および添字が範囲外の
+    /// 行数が分からない (過去に書き込まれた) セグメント、および添字が範囲外の
     /// 場合は `undefined` を返す。
     #[wasm_bindgen(js_name = segmentRows)]
     pub fn segment_rows(&self, index: usize) -> Option<u64> {

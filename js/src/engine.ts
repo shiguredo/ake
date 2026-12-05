@@ -13,6 +13,7 @@ import type {
   CompactionResult,
   EngineOptions,
   SegmentInfo,
+  StartupDrops,
   WireColumnData,
 } from "./wasm.ts";
 
@@ -37,6 +38,20 @@ interface CompactionWaiter {
 export interface EngineListener {
   /** I/O の失敗によりセグメントが破棄され、追加済みの行が失われた */
   readonly onSegmentFailed: (path: string, lostRows: bigint) => void;
+  /** 期限切れのパーティションをドロップした */
+  readonly onPartitionDropped?: (dropped: {
+    readonly table: string;
+    readonly partitionStartMs: number;
+    readonly segments: number;
+    readonly bytes: bigint;
+  }) => void;
+  /** 期限切れのパーティションのドロップに失敗した */
+  readonly onPartitionDropFailed?: (failed: {
+    readonly table: string;
+    readonly partitionStartMs: number;
+    readonly segments: number;
+    readonly bytes: bigint;
+  }) => void;
 }
 
 /** エンジンを起動した結果 */
@@ -44,6 +59,8 @@ export interface EngineStartResult {
   readonly runner: EngineRunner;
   /** 起動時に削除を依頼した、不完全なセグメントの数 */
   readonly deletedIncompleteSegments: number;
+  /** 起動時にドロップ待ちだった期限切れデータの概要 */
+  readonly startupDrops: StartupDrops;
 }
 
 /** エンジンとストレージをつなぎ、I/O を順に実行するクラス */
@@ -62,7 +79,10 @@ export class EngineRunner {
   /** I/O の処理の実行中に、新たな処理の開始を求められたかどうか */
   #rerun = false;
   /** 起動時の復旧の結果。まだ通知されていない間は undefined */
-  #recovery: { deletedIncompleteSegments: number } | "failed" | undefined;
+  #recovery:
+    | { deletedIncompleteSegments: number; startupDrops: StartupDrops }
+    | "failed"
+    | undefined;
   /** Wasm のパニックなどで、これ以上続けられなくなった理由 */
   #fatal: Error | undefined;
 
@@ -84,27 +104,36 @@ export class EngineRunner {
     listener: EngineListener,
   ): Promise<EngineStartResult> {
     const holder: { runner: EngineRunner | undefined } = { runner: undefined };
-    const engine = await AkeEngine.create(wasm, options, (message) => {
-      holder.runner?.fail(new Error(`wasm panicked: ${message}`));
-    });
-    const runner = new EngineRunner(engine, storage, listener);
-    holder.runner = runner;
-
-    await runner.pump();
-    if (runner.#fatal !== undefined) {
-      throw runner.#fatal;
+    try {
+      const engine = await AkeEngine.create(wasm, options, (message) => {
+        holder.runner?.fail(new Error(`wasm panicked: ${message}`));
+      });
+      const runner = new EngineRunner(engine, storage, listener);
+      holder.runner = runner;
+      await runner.pump();
+      if (runner.#fatal !== undefined) {
+        throw runner.#fatal;
+      }
+      const recovery = runner.#recovery;
+      if (recovery === undefined || recovery === "failed") {
+        throw new Error("recovery failed: files in the store could not be listed");
+      }
+      return {
+        runner,
+        deletedIncompleteSegments: recovery.deletedIncompleteSegments,
+        startupDrops: recovery.startupDrops,
+      };
+    } catch (error) {
+      // 起動に失敗したエンジンとストレージを解放する
+      await (holder.runner === undefined ? storage.close() : holder.runner.close());
+      throw error;
     }
-    const recovery = runner.#recovery;
-    if (recovery === undefined || recovery === "failed") {
-      throw new Error("recovery failed: files in the store could not be listed");
-    }
-    return { runner, deletedIncompleteSegments: recovery.deletedIncompleteSegments };
   }
 
   /** テーブルを作る */
-  createTable(name: string, fields: readonly FieldDefinition[]): void {
+  createTable(name: string, fields: readonly FieldDefinition[], retentionMaxAgeMs?: number): void {
     this.#ensureUsable();
-    this.#tables.set(name, this.#engine.createTable(name, fields));
+    this.#tables.set(name, this.#engine.createTable(name, fields, retentionMaxAgeMs));
   }
 
   /**
@@ -124,9 +153,14 @@ export class EngineRunner {
   }
 
   /** JSON のテキストを行として取り込むテーブルを作る */
-  createJsonTable(name: string, columns: readonly JsonColumnDefinition[], payload: string): void {
+  createJsonTable(
+    name: string,
+    columns: readonly JsonColumnDefinition[],
+    payload: string,
+    retentionMaxAgeMs?: number,
+  ): void {
     this.#ensureUsable();
-    this.#tables.set(name, this.#engine.createJsonTable(name, columns, payload));
+    this.#tables.set(name, this.#engine.createJsonTable(name, columns, payload, retentionMaxAgeMs));
   }
 
   /**
@@ -163,18 +197,18 @@ export class EngineRunner {
   }
 
   /** 時刻が進んだことを通知する */
-  tick(nowMs: number): void {
+  tick(monotonicMs: number, wallMs: number = monotonicMs): void {
     if (this.#fatal !== undefined) {
       return;
     }
-    this.#engine.tick(nowMs);
+    this.#engine.tick(monotonicMs, wallMs);
     this.#schedule();
   }
 
   /**
    * これまでに追加した行をすべて確定済みのセグメントとして公開する
    *
-   * 公開が終わると解決する。対象の行の一部が I/O の失敗で失われた場合は reject する。
+   * 公開が終わると解決する。対象の行の一部が I/O の失敗で失われた場合はリジェクトする。
    */
   async commit(): Promise<void> {
     this.#ensureUsable();
@@ -194,7 +228,8 @@ export class EngineRunner {
    * コンパクションが進行中の場合は、その終了を待ってから続ける。
    *
    * 読めないセグメントと、スキーマが他と合わないセグメントは、対象から外して続ける。
-   * I/O の失敗で中止した場合は reject する。どの場合も、行は失われない。
+   * I/O の失敗や、入力のパーティションの期限切れで中止した場合はリジェクトする。中止自体では
+   * 行は失われないが、期限切れの場合は入力のパーティションがリテンションでドロップされる。
    */
   async compact(): Promise<CompactionResult> {
     let compacted = 0;
@@ -212,8 +247,8 @@ export class EngineRunner {
         compacted += 1;
         replaced += outcome.replaced;
       } else if (outcome.skipped === undefined) {
-        // 同じ失敗が続く限り、やり直しても同じ結果になるため、繰り返さない
-        throw new Error("compaction failed: an I/O operation failed");
+        // 期限切れのパーティションや I/O の失敗など、まとめられなかった
+        throw new Error("compaction aborted: the input could not be compacted");
       }
     }
   }
@@ -235,12 +270,15 @@ export class EngineRunner {
 
   /** 実行中の I/O の完了を待ち、エンジンとストレージを閉じる */
   async close(): Promise<void> {
-    await this.pump();
-    await this.#storage.close();
-    if (this.#fatal === undefined) {
-      this.#engine.free();
+    try {
+      await this.pump();
+      await this.#storage.close();
+    } finally {
+      if (this.#fatal === undefined) {
+        this.#engine.free();
+      }
+      this.fail(new Error("store is closed"));
     }
-    this.fail(new Error("store is closed"));
   }
 
   /** これ以上続けられないことを記録し、待っているコミットをすべて失敗させる */
@@ -379,6 +417,10 @@ export class EngineRunner {
       }
       case "delete": {
         await this.#storage.delete(action.path);
+        return;
+      }
+      case "deleteDirectory": {
+        await this.#storage.deleteDirectory(action.path);
       }
     }
   }
@@ -390,44 +432,58 @@ export class EngineRunner {
       if (notification === undefined) {
         return;
       }
-      switch (notification.kind) {
-        case "ready": {
-          this.#recovery = {
-            deletedIncompleteSegments: notification.deletedIncompleteSegments,
-          };
-          break;
+      // 利用者のコールバックの例外で、エンジン全体を止めない
+      try {
+        switch (notification.kind) {
+          case "ready": {
+            this.#recovery = {
+              deletedIncompleteSegments: notification.deletedIncompleteSegments,
+              startupDrops: notification.startupDrops,
+            };
+            break;
+          }
+          case "recoveryFailed": {
+            this.#recovery = "failed";
+            break;
+          }
+          case "segmentSealed": {
+            break;
+          }
+          case "segmentFailed": {
+            this.#listener.onSegmentFailed(notification.path, notification.lostRows);
+            break;
+          }
+          case "commitCompleted": {
+            this.#commits.get(notification.commit)?.resolve();
+            this.#commits.delete(notification.commit);
+            break;
+          }
+          case "commitFailed": {
+            this.#commits
+              .get(notification.commit)
+              ?.reject(new Error("commit failed: some rows were lost because of an I/O failure"));
+            this.#commits.delete(notification.commit);
+            break;
+          }
+          case "compactionCompleted": {
+            this.#settleCompaction({ kind: "completed", replaced: notification.replaced });
+            break;
+          }
+          case "compactionFailed": {
+            this.#settleCompaction({ kind: "failed", skipped: notification.skipped });
+            break;
+          }
+          case "partitionDropped": {
+            this.#listener.onPartitionDropped?.(notification);
+            break;
+          }
+          case "partitionDropFailed": {
+            this.#listener.onPartitionDropFailed?.(notification);
+            break;
+          }
         }
-        case "recoveryFailed": {
-          this.#recovery = "failed";
-          break;
-        }
-        case "segmentSealed": {
-          break;
-        }
-        case "segmentFailed": {
-          this.#listener.onSegmentFailed(notification.path, notification.lostRows);
-          break;
-        }
-        case "commitCompleted": {
-          this.#commits.get(notification.commit)?.resolve();
-          this.#commits.delete(notification.commit);
-          break;
-        }
-        case "commitFailed": {
-          this.#commits
-            .get(notification.commit)
-            ?.reject(new Error("commit failed: some rows were lost because of an I/O failure"));
-          this.#commits.delete(notification.commit);
-          break;
-        }
-        case "compactionCompleted": {
-          this.#settleCompaction({ kind: "completed", replaced: notification.replaced });
-          break;
-        }
-        case "compactionFailed": {
-          this.#settleCompaction({ kind: "failed", skipped: notification.skipped });
-          break;
-        }
+      } catch {
+        // 通知の処理に失敗しても、ほかの通知は処理し続ける
       }
     }
   }

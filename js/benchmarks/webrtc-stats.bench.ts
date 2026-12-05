@@ -28,11 +28,11 @@ const CONNECTIONS = [1, 10, 100, 1000] as const;
 /** 計測する保存の形式 */
 const FORMATS: readonly StatsFormat[] = ["wide", "long"];
 
-/** Row Group を出力する間隔 (ミリ秒) の既定値 */
+/** ローグループ を出力する間隔 (ミリ秒) の既定値 */
 const DEFAULT_ROW_GROUP_INTERVAL_MS = 5000;
 
 /**
- * Row Group を出力する間隔を長くした場合の値 (ミリ秒)
+ * ローグループ を出力する間隔を長くした場合の値 (ミリ秒)
  *
  * 計測の時間 (20 秒) より長くし、時間の経過による出力が起きないようにする。
  */
@@ -150,7 +150,7 @@ test("WebRTC の統計情報を 1 秒に 1 回投入したときの速度と容�
       console.log(`RESULT\t${row(result)}`);
     }
   }
-  // 接続が少ないときは Row Group 1 つあたりの行数が少なく、カラムごとの固定の大きさが
+  // 接続が少ないときは ローグループ 1 つあたりの行数が少なく、カラムごとの固定の大きさが
   // 支配的になる。出力の間隔を長くした場合の容量も計測する
   for (const format of FORMATS) {
     for (const connections of [1, 10]) {
