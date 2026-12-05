@@ -15,6 +15,14 @@ import type { Loopback } from "./webrtc.ts";
 const DIRECTORY = "ake-example";
 
 /**
+ * パーティションの幅 (ミリ秒)
+ *
+ * 公開 API の既定値は 1 時間である。サンプルではドロップを数分で観察できるように 1 分にする。
+ * セグメントの確定間隔 (5 秒) の 12 倍であり、自動コンパクションの対象数と一致する。
+ */
+const PARTITION_MS = 60_000;
+
+/**
  * このサンプルのタブが、ストアを開いている間だけ共有モードで保持するロックの名前
  *
  * 保存したファイルを削除するタブは、このロックを排他モードで取得してから削除する。各タブは
@@ -84,19 +92,19 @@ export const COMPACTION_MIN_SEGMENTS = 12;
 const REFRESH_INTERVAL_MS = 1000;
 
 /** 既定のリテンションの期間 (ミリ秒) */
-const DEFAULT_RETENTION_MAX_AGE_MS = 3_600_000;
+const DEFAULT_RETENTION_MAX_AGE_MS = 60_000;
 
 /**
  * 画面で選べるリテンションの期間。0 は明示的に無効にする
  *
- * パーティションの幅は公開 API では変えられず、既定の 1 時間である。リテンションの期間は
- * パーティションの幅以上でなければならないため、1 時間以上の選択肢だけを用意する。
+ * リテンションの期間はパーティションの幅 (1 分) 以上でなければならないため、1 分以上の
+ * 選択肢だけを用意する。
  */
 export const RETENTION_OPTIONS: readonly { readonly label: string; readonly maxAgeMs: number }[] = [
-  { label: "1 時間", maxAgeMs: 3_600_000 },
-  { label: "2 時間", maxAgeMs: 7_200_000 },
-  { label: "5 時間", maxAgeMs: 18_000_000 },
-  { label: "15 時間", maxAgeMs: 54_000_000 },
+  { label: "1 分", maxAgeMs: 60_000 },
+  { label: "2 分", maxAgeMs: 120_000 },
+  { label: "5 分", maxAgeMs: 300_000 },
+  { label: "15 分", maxAgeMs: 900_000 },
   { label: "なし", maxAgeMs: 0 },
 ];
 
@@ -570,6 +578,7 @@ export function openStore(inheritRetention = false): Promise<void> {
 function openWithRetention(maxAgeMs: number | undefined): Promise<Store> {
   return Store.open({
     directory: DIRECTORY,
+    partitionMs: PARTITION_MS,
     // 期間なしは false で明示する。undefined は、先に開いたタブの設定を引き継ぐ意味になる
     retention: maxAgeMs === undefined ? false : { maxAgeMs },
   });
@@ -591,7 +600,7 @@ async function openStoreNow(inheritRetention = false): Promise<boolean> {
     releaseOpenLock = await holdOpenLock();
     storeStatus.value = "opening";
     opened = inheritRetention
-      ? await Store.open({ directory: DIRECTORY })
+      ? await Store.open({ directory: DIRECTORY, partitionMs: PARTITION_MS })
       : await openWithRetention(retentionMaxAgeMs.value > 0 ? retentionMaxAgeMs.value : undefined);
     // ほかのタブのエンジンを共有した場合は、その実効値を画面へ反映する
     retentionMaxAgeMs.value = opened.retention?.maxAgeMs ?? 0;

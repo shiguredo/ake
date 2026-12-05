@@ -77,7 +77,7 @@ export default defineConfig({
         "storage.spec.ts",
         "retention-store.spec.ts",
       ],
-      grep: /JSON のテキストを行として保存し|低レベル API で Hive パス|再読み込みしてもデータが残り|2 つのタブから同じストアを開くと|2 つ目のタブがリテンションを明示的に無効に/u,
+      grep: /JSON のテキストを行として保存し|低レベル API で Hive パス|再読み込みしてもデータが残り|2 つのタブから同じストアを開くと|Store のリテンションで期限切れデータがドロップされる|2 つ目のタブが違うパーティション幅|2 つ目のタブがリテンションを明示的に無効に/u,
       use: {
         ...devices["Desktop Chrome"],
         baseURL: productionBaseURL,

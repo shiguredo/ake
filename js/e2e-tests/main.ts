@@ -317,6 +317,7 @@ function quote(text: string): string {
 function summarize(segment: SegmentInfo): SegmentSummary {
   return {
     table: segment.table,
+    partitionMs: segment.partitionMs.toString(),
     partitionStartMs: segment.partitionStartMs.toString(),
     sequence: segment.sequence.toString(),
     bytes: segment.bytes.toString(),

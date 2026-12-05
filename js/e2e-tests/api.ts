@@ -9,8 +9,8 @@ import type { StorageStatus, StoreOptions } from "@shiguredo/ake";
 /**
  * テストページだけで使う内部設定
  *
- * 公開 API には出さない。短いパーティション幅など、E2E テストでだけ必要な設定を渡す。
- * 配布物を相手にするプロジェクトでは使えない。
+ * 公開 API には出さない。E2E テストでだけ必要な設定を渡す。配布物を相手にする
+ * プロジェクトでは使えない。
  */
 export interface StoreTestOptions extends StoreOptions {
   readonly persist?: boolean;
@@ -25,7 +25,6 @@ export interface StoreTestOptions extends StoreOptions {
   readonly tickIntervalMs?: number;
   readonly batchRows?: number;
   readonly batchIntervalMs?: number;
-  readonly partitionMs?: number;
 }
 
 /** 低レベル API でエンジンへ注入する時計の起点 */
@@ -83,6 +82,7 @@ export interface OpfsFile {
 /** 確定済みのセグメント 1 つ分の情報 (bigint は 10 進の文字列にする) */
 export interface SegmentSummary {
   readonly table: string;
+  readonly partitionMs: string;
   readonly partitionStartMs: string;
   readonly sequence: string;
   readonly bytes: string;

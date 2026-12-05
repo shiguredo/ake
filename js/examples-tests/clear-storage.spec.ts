@@ -18,6 +18,9 @@ import { test } from "../e2e-tests/fixtures.ts";
 /** ストアのディレクトリの名前。サンプルの state.ts の DIRECTORY と同じ値を使う */
 const STORE_DIRECTORY = "ake-example";
 
+/** サンプルのパーティションの幅 (ミリ秒)。state.ts の PARTITION_MS と同じ値を使う */
+const PARTITION_MS = 60_000;
+
 /** ストアを開いたときに表示される文言。サンプルの app.tsx と同じ文言を使う */
 const READY = "ストアを開きました";
 
@@ -284,6 +287,11 @@ test("収集中のタブがあるときに別のタブから削除すると、�
     assert.ok(
       partitionWidth !== undefined && partitionStart !== undefined,
       `Hive のパスが見つからない: ${path}`,
+    );
+    assert.equal(
+      partitionWidth,
+      String(PARTITION_MS),
+      `サンプルのパーティション幅が 1 分ではない: path=${path}`,
     );
 
     await collector.getByRole("button", { name: "パーティションごとの行数" }).click();

@@ -1,7 +1,7 @@
 // ストアのオプション検証を確かめる単体テスト。
 //
-// SharedWorker を起動しないよう、検証で拒否される入力だけを扱う。パーティションの幅は
-// 公開 API からは変えられないため、検証には既定の 1 時間を使う。
+// SharedWorker を起動しないよう、検証で拒否される入力だけを扱う。パーティションの幅も
+// 公開 API から指定できるため、既定値と明示値を両方検証する。
 
 import { assert, test } from "vite-plus/test";
 
@@ -18,8 +18,33 @@ async function openFailure(options: Parameters<typeof Store.open>[0]): Promise<E
   assert.fail("拒否されるはずの設定でストアを開けた");
 }
 
+test("パーティション幅が正の安全な整数でなければストアを開けない", async () => {
+  // 0 / 負数 / NaN / 2^53 / 小数は、どれもストアを開く前に拒否する
+  for (const partitionMs of [0, -1, Number.NaN, 2 ** 53, 1.5]) {
+    const error = await openFailure({ directory: "ake", partitionMs });
+    assert.ok(error instanceof RangeError, `RangeError ではない: ${String(error)}`);
+    assert.ok(
+      error.message.includes("invalid partitionMs"),
+      `エラーメッセージが違う: ${error.message}`,
+    );
+  }
+});
+
 test("保持期間がパーティション幅未満ならストアを開けない", async () => {
   const error = await openFailure({ directory: "ake", retention: { maxAgeMs: 100 } });
+  assert.ok(error instanceof RangeError, `RangeError ではない: ${String(error)}`);
+  assert.ok(
+    error.message.includes("invalid retention maxAgeMs"),
+    `エラーメッセージが違う: ${error.message}`,
+  );
+});
+
+test("保持期間が指定したパーティション幅未満ならストアを開けない", async () => {
+  const error = await openFailure({
+    directory: "ake",
+    partitionMs: 60_000,
+    retention: { maxAgeMs: 30_000 },
+  });
   assert.ok(error instanceof RangeError, `RangeError ではない: ${String(error)}`);
   assert.ok(
     error.message.includes("invalid retention maxAgeMs"),

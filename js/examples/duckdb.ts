@@ -6,9 +6,6 @@ import duckdbWasmUrl from "@duckdb/duckdb-wasm/dist/duckdb-eh.wasm?url";
 import duckdbWorkerUrl from "@duckdb/duckdb-wasm/dist/duckdb-browser-eh.worker.js?url";
 import type { Snapshot } from "@shiguredo/ake";
 
-/** サンプルが使うストアのパーティションの幅。保持期間を変えても 1 時間である */
-const PARTITION_MS = 3_600_000;
-
 /** クエリの結果。値は表示用の文字列にしてある */
 export interface QueryResult {
   readonly columns: readonly string[];
@@ -135,8 +132,9 @@ export async function runQuery(
       const file = await snapshot.getFile(segment);
       registeredFiles += 1;
       // OPFS のパスには依存せず、DuckDB に登録する名前だけを Hive 形式にする。
+      // パーティションの幅は、スナップショットのセグメントが持つ値を使う
       // 根拠: DuckDB 1.5 の文書「Hive Partitioning」節。読み取りオプションは将来変更される可能性がある。
-      name = `partition_ms=${PARTITION_MS}/partition_start_ms=${segment.partitionStartMs}/segment-${registeredFiles}.parquet`;
+      name = `partition_ms=${segment.partitionMs}/partition_start_ms=${segment.partitionStartMs}/segment-${registeredFiles}.parquet`;
       await database.registerFileHandle(name, file, DuckDBDataProtocol.BROWSER_FILEREADER, true);
       registered.set(key, name);
     }

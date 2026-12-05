@@ -188,7 +188,8 @@ function RetentionSelect(): JSX.Element {
         </select>
       </label>
       <span class="text-xs text-slate-500">
-        変更すると、ストアを開き直します。ほかのタブと違う設定にすると、開き直しに失敗します。
+        変更すると、ストアを開き直します。開き直すと、起動時の猶予もやり直しになります。ほかの
+        タブと違う設定にすると、開き直しに失敗します。
       </span>
       {storeStatus.value === "failed" && (
         <Button
@@ -255,10 +256,11 @@ function Segments(): JSX.Element {
       <p class="mb-3 text-sm text-slate-600">
         {retentionMaxAgeMs.value === 0
           ? "リテンションは無効です。古いパーティションはドロップされません。"
-          : `リテンションの期間 (${Math.round(retentionMaxAgeMs.value / 3_600_000)} 時間) を過ぎたパーティションを、自動でドロップします。`}
+          : `リテンションの期間 (${Math.round(retentionMaxAgeMs.value / 60_000)} 分) は、パーティションの終了時刻から数えます。過ぎたパーティションを、自動でドロップします。`}
         これまでにドロップしたパーティションは {retentionDrops.value} 個、ドロップに失敗した回数は{" "}
         {retentionDropFailures.value} 回です。起動時に期限切れに見えたパーティションは{" "}
-        {startupExpiryCandidates.value.partitions} 個です。
+        {startupExpiryCandidates.value.partitions} 個です。起動から保持期間が過ぎるまでは、
+        期限切れに見えても猶予として残します。
       </p>
       {/* ファイルは数秒ごとに増え、まとめると減る。そのたびに下の区画が動かないよう、
           高さを固定して中をスクロールさせる。スクロールバーの分の幅も常に確保する */}
@@ -292,7 +294,7 @@ function Segments(): JSX.Element {
         <Button label="すべて削除する" variant="danger" allowWhenFailed onClick={confirmAndClear} />
         <span class="text-xs text-slate-500">
           OPFS
-          のストアのディレクトリを削除し、空の状態から始め直します。ほかのタブも収集を止めて開き直します。
+          のストアのディレクトリを削除し、空の状態から始め直します。保存形式が変わって開けない場合も、ここから削除できます。ほかのタブも収集を止めて開き直します。
         </span>
       </div>
     </Section>

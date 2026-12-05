@@ -73,10 +73,19 @@ export interface StoreOptions {
   /** OPFS の直下に作る、ストアのディレクトリの名前 */
   readonly directory: string;
   /**
+   * パーティションの幅 (ミリ秒)
+   *
+   * 既定値は 3,600,000 (1 時間) である。幅は保存形式 (Hive のパス) に入るため、
+   * ストアを作った後に変えることはできない。既存のストアと違う幅では開けない。
+   * 同じストアを開くタブは、すべて同じ値を指定する。
+   */
+  readonly partitionMs?: number;
+  /**
    * ストア全体とテーブルごとの保持期間
    *
-   * 保持期間は 1 時間以上で指定する。省略して開くと、すでに起動したストアの設定を
-   * 引き継ぐ。新しく起動する場合はドロップしない。`false` はリテンションなしを明示する。
+   * 保持期間は `partitionMs` 以上で指定する。省略して開くと、すでに起動したストアの
+   * 設定を引き継ぐ。新しく起動する場合はドロップしない。`false` はリテンションなしを
+   * 明示する。
    */
   readonly retention?: RetentionOptions | false;
 }
@@ -84,7 +93,7 @@ export interface StoreOptions {
 /**
  * @internal テスト用の内部設定
  *
- * 公開 API には出さない。E2E テストで小さいパーティション幅を使うためにだけ使う。
+ * 公開 API には出さない。E2E テストで公開 API にない設定を使うためにだけ使う。
  */
 export interface StoreInternalOptions {
   readonly persist?: boolean;
@@ -99,7 +108,6 @@ export interface StoreInternalOptions {
   readonly tickIntervalMs?: number;
   readonly batchRows?: number;
   readonly batchIntervalMs?: number;
-  readonly partitionMs?: number;
 }
 
 /** 非公開の実装を、このモジュール内の試験用入口から呼ぶ */
@@ -119,6 +127,8 @@ export interface SegmentInfo {
   readonly id: string;
   /** セグメントが属するテーブルの名前 */
   readonly table: string;
+  /** セグメントが属するパーティションの幅 (ミリ秒) */
+  readonly partitionMs: number;
   /** セグメントが属するパーティションの開始時刻 (エポックミリ秒) */
   readonly partitionStartMs: number;
   /** パーティションの中でのセグメントの連番 */
@@ -285,12 +295,11 @@ export class Store {
 
   /** ストアを検証し、ワーカーとの接続を開始する */
   static async #open(options: StoreOptions, internal: StoreInternalOptions): Promise<Store> {
-    const { directory, retention: requestedRetention } = options;
+    const { directory, partitionMs: requestedPartitionMs, retention: requestedRetention } = options;
     validateName("directory", directory);
     // 旧版の設定は、黙って無視せずに移行先を案内する。無視すると、指定したつもりの
     // 設定が効かないまま書き込みが続くためである
     for (const key of [
-      "partitionMs",
       "initialClock",
       "initialWallMs",
       "maxWallJumpMs",
@@ -313,7 +322,7 @@ export class Store {
         throw new TypeError(`unknown store option: name=${key}, ${migrationOf(key)}`);
       }
     }
-    const partitionMs = internal.partitionMs ?? DEFAULT_PARTITION_MS;
+    const partitionMs = requestedPartitionMs ?? DEFAULT_PARTITION_MS;
     const retention = normalizeRetention(requestedRetention, partitionMs);
     if (internal.persist ?? true) {
       await requestPersistence();
@@ -568,6 +577,7 @@ export class Store {
       const info: SegmentInfo = {
         id: `${segment.table}/${segment.partitionStartMs}/${segment.sequence}-${segment.lastSequence}`,
         table: segment.table,
+        partitionMs: segment.partitionMs,
         partitionStartMs: segment.partitionStartMs,
         sequence: segment.sequence,
         lastSequence: segment.lastSequence,

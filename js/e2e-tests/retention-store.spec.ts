@@ -75,6 +75,11 @@ test("Store のリテンションで期限切れデータがドロップされ�
 
   const segments = await page.evaluate(() => window.akeTest.snapshot());
   assert.equal(segments.length, 1, "確定済みのセグメントが 1 つではない");
+  assert.equal(
+    segments[0]?.partitionMs,
+    String(PARTITION_MS),
+    "スナップショットのパーティション幅が、公開 API で指定した値と違う",
+  );
   const initialFiles = await page.evaluate((name) => window.akeTest.listOpfs(name), directory);
   const initialPath = initialFiles.find((file) => file.path.endsWith(".parquet"))?.path ?? "";
   assert.match(
@@ -400,6 +405,27 @@ test("2 つ目のタブが違うストアのリテンションを明示すると
   );
   // 1 つ目のタブは、起動したときの実効値を保っている
   assert.equal(await page.evaluate(() => window.akeTest.retentionMaxAgeMs()), 500);
+  await page.evaluate(() => window.akeTest.closeStore());
+});
+
+test("2 つ目のタブが違うパーティション幅を明示すると拒否される", async ({ page, context }) => {
+  const directory = storeDirectory("ret-width");
+  await openPage(page);
+  await page.evaluate((options) => window.akeTest.openStore(options), {
+    ...withPartition({ directory, retention: { maxAgeMs: MAX_AGE_MS } }),
+  });
+  const second = await context.newPage();
+  await openPage(second);
+  const error = await second.evaluate((options) => window.akeTest.openStoreError(options), {
+    directory,
+    partitionMs: PARTITION_MS * 2,
+  });
+  assert.ok(
+    error.includes("different options") && error.includes("partitionMs"),
+    `パーティション幅の不一致が拒否されていない: ${error}`,
+  );
+  // 1 つ目のタブは、起動したときの設定を保っている
+  assert.equal(await page.evaluate(() => window.akeTest.retentionMaxAgeMs()), MAX_AGE_MS);
   await page.evaluate(() => window.akeTest.closeStore());
 });
 

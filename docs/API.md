@@ -47,20 +47,21 @@ try {
 | 設定 | 型 | 説明 |
 | --- | --- | --- |
 | `directory` | `string` | OPFS の直下に作るディレクトリの名前 |
+| `partitionMs` | `number` | パーティションの幅 (ミリ秒)。正の安全な整数。既定は `3_600_000` (1 時間)。既存のストアと違う幅では開けない。同じストアを開くタブは、すべて同じ値を指定する |
 | `retention` | `false \| RetentionOptions` | ストア全体とテーブルごとの保持期間。省略した場合は、最初に開くタブではドロップしない |
 
 `RetentionOptions` は次のものを持つ。
 
 | 設定 | 型 | 説明 |
 | --- | --- | --- |
-| `maxAgeMs` | `number` | テーブルごとに指定しなかったときの保持期間。単位はミリ秒。1 時間以上の安全な整数を指定する。デフォルトでは未設定 |
-| `tableMaxAgeMs` | `Readonly<Record<string, number>>` | テーブル名ごとの保持期間。単位はミリ秒。1 時間以上の安全な整数で、`maxAgeMs` がある場合はその値以下 |
+| `maxAgeMs` | `number` | テーブルごとに指定しなかったときの保持期間。単位はミリ秒。`partitionMs` 以上の安全な整数を指定する。デフォルトでは未設定 |
+| `tableMaxAgeMs` | `Readonly<Record<string, number>>` | テーブル名ごとの保持期間。単位はミリ秒。`partitionMs` 以上の安全な整数で、`maxAgeMs` がある場合はその値以下 |
 
-`Store.open` の引数は `{ directory: string; retention?: false | RetentionOptions }` である。
+`Store.open` の引数は `{ directory: string; partitionMs?: number; retention?: false | RetentionOptions }` である。
 
-保持期間は、ストアを開くときに確定する。開いた後に変えることはできない。設定は保存しないため、次に開くときに指定し直す。テーブルを作るときに保持期間を指定することはできない。
+パーティションの幅は、ストアを開くときに確定する。幅は保存形式 (Hive のパス) に入るため、開いた後に変えることはできず、既存のストアと違う幅ではリジェクトする。保持期間も、ストアを開くときに確定する。開いた後に変えることはできない。設定は保存しないため、次に開くときに指定し直す。テーブルを作るときに保持期間を指定することはできない。
 
-同じストアを開いているタブがある場合、エンジンの設定は最初に開いたタブのものを使う。2 つ目のタブが `retention` を省略すると、既存の設定を引き継ぐ。`false` を指定すると、リテンションなしを明示したものとして扱う。空のオブジェクトも `false` と同じである。明示した設定が既存の設定と違う場合はリジェクトし、そのことは `isStoreRetentionConflictError` で判別できる。
+同じストアを開いているタブがある場合、エンジンの設定は最初に開いたタブのものを使う。`partitionMs` は、すべてのタブで同じ値を指定する。2 つ目のタブが `retention` を省略すると、既存の設定を引き継ぐ。`false` を指定すると、リテンションなしを明示したものとして扱う。空のオブジェクトも `false` と同じである。明示した設定が既存の設定と違う場合はリジェクトし、そのことは `isStoreRetentionConflictError` で判別できる。
 
 アプリの更新後、別の版のワーカーがストアを開いている間は、新しい版から同じストアを開けない。古いタブをすべて閉じるか更新し、排他が解放されてから開き直す。
 
@@ -118,7 +119,7 @@ const store = await Store.open({
 
 ### スナップショット
 
-`snapshot()` は、取得した時点で確定済みだったセグメントの一覧を返す。`segments` の各要素 `SegmentInfo` は、`id`、`table`、`partitionStartMs`、`sequence`、`lastSequence`、`bytes`、`rows` を持つ。
+`snapshot()` は、取得した時点で確定済みだったセグメントの一覧を返す。`segments` の各要素 `SegmentInfo` は、`id`、`table`、`partitionMs`、`partitionStartMs`、`sequence`、`lastSequence`、`bytes`、`rows` を持つ。
 
 スナップショットは、取得したときに開いていたストアに属する。`getFile(segment)` には、その一覧で得た `SegmentInfo` をそのまま渡す。元のストアや一覧を閉じ始めたら取得できない。返された `File` は固定されないため、コンパクションやリテンションで読めなくなったときは一覧を取り直す。
 
