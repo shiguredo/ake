@@ -18,6 +18,7 @@ export class Table<TableSchema extends Schema> {
   readonly #buffer: RowBuffer;
   readonly #send: SendColumns;
   readonly #batchRows: () => number;
+  readonly #ensureOpen: () => void;
 
   /** @internal `Store.table()` から呼び出す */
   constructor(
@@ -25,12 +26,14 @@ export class Table<TableSchema extends Schema> {
     fields: readonly FieldDefinition[],
     batchRows: () => number,
     send: SendColumns,
+    ensureOpen: () => void,
   ) {
     this.name = name;
     this.#fields = fields;
     this.#buffer = new RowBuffer(fields);
     this.#batchRows = batchRows;
     this.#send = send;
+    this.#ensureOpen = ensureOpen;
   }
 
   /**
@@ -47,6 +50,7 @@ export class Table<TableSchema extends Schema> {
    * INT64 のカラムには bigint を渡す。number からの暗黙の変換は行わない。
    */
   append(row: RowOf<TableSchema>): void {
+    this.#ensureOpen();
     this.#buffer.append(row);
     if (this.#buffer.rowCount >= this.#batchRows()) {
       this.flush();
@@ -61,6 +65,7 @@ export class Table<TableSchema extends Schema> {
    * 行数が揃っていない場合や、値の並びがスキーマに合わない場合は例外を投げる。
    */
   appendBatch(batch: BatchOf<TableSchema>): void {
+    this.#ensureOpen();
     const { rowCount, columns } = columnsFromBatch(this.#fields, batch);
     if (rowCount === 0) {
       return;
@@ -76,6 +81,7 @@ export class Table<TableSchema extends Schema> {
    * コミットの前には自動で呼ばれるため、通常は呼び出す必要はない。
    */
   flush(): void {
+    this.#ensureOpen();
     const { rowCount } = this.#buffer;
     if (rowCount === 0) {
       return;

@@ -29,10 +29,8 @@ enum Operation {
         rows: u8,
     },
     Tick(u32),
-    TickWall {
-        monotonic_delta: u32,
-        wall_ms: u64,
-    },
+    /// 任意の単調時計の値を通知する。後退した値も通知できる
+    TickAt(u64),
     Commit,
     /// コンパクションを始める
     Compact,
@@ -90,9 +88,10 @@ fuzz_target!(|input: FuzzInput| {
     let mut config = EngineConfig::new();
     config.partition_ms = u64::from(input.partition_ms);
     if input.retention_max_age_ms > 0 {
-        config.retention = Some(Retention {
-            max_age_ms: u64::from(input.retention_max_age_ms),
-        });
+        config.retention = Retention {
+            max_age_ms: Some(u64::from(input.retention_max_age_ms)),
+            ..Retention::default()
+        };
     }
     config.row_group_target_bytes = usize::from(input.row_group_target_bytes);
     config.row_group_interval_ms = u64::from(input.row_group_interval_ms);
@@ -127,21 +126,15 @@ fuzz_target!(|input: FuzzInput| {
                     .expect("有効フラグの個数は一致している");
                 let batch =
                     ColumnBatch::new(vec![Column::int64(ids), text]).expect("バッチは正しい");
-                check(engine.append(TableId::new(u32::from(table)), &batch));
+                check(engine.append(TableId::new(u32::from(table)), &batch, now_ms));
             }
             Operation::Tick(delta) => {
                 now_ms += u64::from(delta);
                 check(engine.handle_event(Event::Tick { now_ms }));
             }
-            Operation::TickWall {
-                monotonic_delta,
-                wall_ms,
-            } => {
-                now_ms += u64::from(monotonic_delta);
-                check(engine.handle_event(Event::TickWall {
-                    monotonic_ms: now_ms,
-                    wall_ms,
-                }));
+            Operation::TickAt(value) => {
+                // 後退した値も通知し、エラーになることを確かめる
+                check(engine.handle_event(Event::Tick { now_ms: value }));
             }
             Operation::Commit => {
                 check(engine.commit());

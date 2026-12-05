@@ -168,7 +168,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Column::int64(vec![1_000, 2_000, 3_000]),
         Column::float64(vec![12.5, 0.0, 13.0]).with_validity(vec![true, false, true])?,
     ])?;
-    engine.append(table, &batch)?;
+    // 起動時の単調時計の値は 0 である
+    engine.append(table, &batch, 0)?;
 
     // コミットすると、追加した行が確定済みのセグメントとして公開される
     let commit = engine.commit()?;
@@ -196,16 +197,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 4. `poll_notification()` で `Notification` を受け取る
 
 - エンジンは、最初に `Action::List` を出力する。その結果を通知して `Notification::Ready` を受け取るまで、テーブルの作成や行の追加はできない (`Error::NotReady`)
-- エンジンは時計を持たない。時刻の経過は `Event::Tick` または `Event::TickWall` で通知する。エンジンは通知された時刻だけをもとに、ローグループの出力、セグメントのローテーション、自動のコンパクションを判断する
-- パーティションの切り替えと、定期のリテンションのドロップは `Event::TickWall` でだけ行う。`Event::Tick` はパーティションを切り替えず、ドロップもしない。起動時の復旧では、`Event::TickWall` なしで最大 8 個の削除を依頼する
+- エンジンは時計を持たない。時刻の経過は `Event::Tick { now_ms }` で通知する。エンジンは通知された単調時計だけをもとに、ローグループの出力、セグメントのローテーション、パーティションの切り替え、リテンションの判定、自動のコンパクションを判断する
+- 単調時計は、起動時の `initial_monotonic_ms` 以上で、前に受け付けた値以上でなければならない。小さくすると `Error::MonotonicTimeWentBackwards` になり、状態は変化しない
+- 行を追加するときにも単調時計を渡す。値がパーティションの境界を越えていれば、その場でパーティションを切り替え、追加する行を新しいパーティションへ入れる
+- 起動直後は、実時刻の上で期限切れに見える復旧データをドロップしない。起動から保持期間と同じだけ単調時計が進むまでは残し、対象の概要を `Notification::Ready` で知らせる
 - 1 つのストアに書き込めるエンジンは 1 つだけである。排他は呼び出し側が行う
 
 | `Engine` のメソッド | 内容 |
 | --- | --- |
 | `new(config) -> Result<Engine, Error>` | エンジンを作る。設定が不正な場合はエラーを返す |
-| `create_table(name, schema) -> Result<TableId, Error>` | テーブルを作る |
-| `create_table_with_retention(name, schema, retention) -> Result<TableId, Error>` | テーブルごとのリテンションを指定して作る |
-| `append(table, &batch) -> Result<(), Error>` | 行を追加する。エラーを返した場合、バッチは取り込まれていない |
+| `create_table(name, schema) -> Result<TableId, Error>` | テーブルを作る。保持期間は `EngineConfig::retention` で指定する |
+| `append(table, &batch, monotonic_ms) -> Result<(), Error>` | 単調時計の値を添えて行を追加する。エラーを返した場合、バッチは取り込まれていない |
+| `append_owned(table, batch, monotonic_ms) -> Result<(), Error>` | バッチの所有権を受け取って行を追加する。意味とエラーは `append` と同じだが、エラーを返したときはバッチを失う |
 | `commit() -> Result<CommitId, Error>` | それまでに追加した行の確定を依頼する |
 | `compact() -> Result<bool, Error>` | コンパクションを始める。まとめられるセグメントがなければ `false` を返す |
 | `is_compacting() -> bool` | コンパクションが進行中かどうかを返す |
@@ -237,8 +240,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 | Event | 内容 |
 | --- | --- |
-| `Tick { now_ms }` | 時刻が進んだ。起点は任意だが、単調に増加する値でなければならない。パーティションの切り替えとリテンションによるドロップは行わない |
-| `TickWall { monotonic_ms, wall_ms }` | 実時刻と単調時計が進んだ。パーティションの切り替えとリテンションによるドロップは、こちらでだけ行う |
+| `Tick { now_ms }` | 単調時計が進んだ。`initial_monotonic_ms` 以上で、前に受け付けた値以上でなければならない。パーティションの切り替え、期限切れの判定とドロップ、自動のコンパクションはこの通知で進む |
 | `IoCompleted { operation }` | I/O 操作が成功した |
 | `IoFailed { operation }` | I/O 操作が失敗した |
 | `Listed { operation, entries }` | `Action::List` が成功した。`entries` は `FileEntry { path, size }` の並びである |
@@ -248,16 +250,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 | Notification | 内容 |
 | --- | --- |
-| `Ready { deleted_incomplete_segments, deleted_superseded_segments, expired_partitions, expired_segments, expired_bytes }` | 起動時の復旧が完了した。削除を依頼した、不完全なセグメントと、置き換え済みのセグメントの数、期限切れの概要を持つ |
+| `Ready { deleted_incomplete_segments, deleted_superseded_segments, expiry_candidate_partitions, expiry_candidate_segments, expiry_candidate_bytes }` | 起動時の復旧が完了した。削除を依頼した、不完全なセグメントと置き換え済みのセグメントの数、起動した時点で期限切れに見えるが猶予のため残しているデータの概要を持つ |
 | `PartitionDropped { table, partition_start_ms, segments, bytes }` | 期限切れのパーティションをドロップした |
-| `PartitionDropFailed { table, partition_start_ms, segments, bytes }` | ドロップに失敗した。次の `Event::TickWall` で再試行する |
-| `RecoveryFailed` | 起動時の復旧に失敗した。このエンジンは利用できない |
+| `PartitionDropFailed { table, partition_start_ms, segments, bytes }` | ドロップに失敗した。次の `Event::Tick` 以降に再試行する |
+| `RecoveryFailed { reason }` | 起動時の復旧に失敗した。`reason` に列挙の失敗、旧レイアウト、幅の不一致、整列の不正が入る。このエンジンは利用できない |
 | `SegmentSealed { segment }` | セグメントを確定済みとして公開した |
 | `SegmentFailed { table, path, lost_rows }` | I/O の失敗によりセグメントを破棄した。このセグメントに追加した行は、すべて失われる |
 | `CommitCompleted { commit }` | コミットが完了した。依頼した時点までに追加した行は、すべて確定済みのセグメントになっている |
 | `CommitFailed { commit }` | コミットが失敗した。対象のセグメントのうち、少なくとも 1 つが破棄された |
 | `CompactionCompleted { segment, replaced }` | コンパクションが完了した。`replaced` は、置き換えた元のセグメントである |
-| `CompactionFailed { skipped }` | コンパクションを中止した。中止自体では行は失われないが、期限切れの場合は入力のパーティションがドロップされる |
+| `CompactionFailed { skipped }` | 読み書きの失敗やスキーマ不一致によりコンパクションを中止した。元のセグメントは変わらない |
+| `CompactionCancelledByRetention` | 入力が期限切れになり、コンパクションを中止した。物理的なドロップの結果は別に通知する |
 
 `SegmentInfo` は、`path`、`table`、`partition_ms`、`partition_start_ms`、`sequence`、`last_sequence`、`num_bytes`、`num_rows` を持つ。まとめたセグメントでは、`sequence` が範囲の最初の連番、`last_sequence` が最後の連番になる。起動時に見つけた過去のセグメントの `num_rows` は `None` である。
 
@@ -268,9 +271,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 | フィールド | 既定値 | 内容 |
 | --- | --- | --- |
 | `partition_ms` | 3,600,000 | パーティションの幅 (ミリ秒)。0 はエラーになる |
-| `initial_wall_ms` | 0 | 起動時の実時刻 (エポックミリ秒)。0 の場合は最初の `Event::TickWall` を基準にする |
-| `max_wall_jump_ms` | 60,000 | 実時刻の前方ジャンプとして許容する最大のずれ (ミリ秒) |
-| `retention` | なし | ストア全体のリテンション。`None` の場合はストア全体ではドロップしない |
+| `initial_wall_ms` | 0 | 起動時の実時刻 (エポックミリ秒)。ロジカルウォールの起点になる。0 も有効な値である |
+| `initial_monotonic_ms` | 0 | 起動したときの単調時計の値 (ミリ秒)。`Event::Tick` と `append` に渡す値の起点になる |
+| `retention` | 空 | 保持期間。`Retention { max_age_ms, table_max_age_ms }` を持ち、既定ではストア全体でもテーブルごとでもドロップしない |
 | `row_group_target_bytes` | 256 KiB | ローグループを出力する目安のサイズ |
 | `row_group_interval_ms` | 5 秒 | ローグループを出力する間隔 |
 | `segment_max_bytes` | 32 MiB | セグメントの最大サイズ |
@@ -289,21 +292,43 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 指定した期間を過ぎたパーティションを、まとめてドロップする。行単位の削除はしない。
 
-- 設定
-  - ストア全体は `EngineConfig::retention = Some(Retention { max_age_ms })` で指定する。`None` の場合はストア全体ではドロップしない
-  - テーブルごとは `create_table_with_retention(name, schema, retention)` で指定する。ストア全体のリテンション以下、かつパーティションの幅以上でなければならない
-  - 設定は保存しない。ストアを開くたびに指定する
+保持期間は、エンジンを作るときに `EngineConfig::retention` で確定する。開いた後に変えることはできない。テーブルを作るときに保持期間を指定することはできない。
+
+```rust
+use std::collections::BTreeMap;
+
+use ake::config::{EngineConfig, Retention};
+
+let mut config = EngineConfig::new();
+config.partition_ms = 3_600_000;
+config.initial_wall_ms = now_wall_ms;
+config.initial_monotonic_ms = now_monotonic_ms;
+config.retention = Retention {
+    max_age_ms: Some(7 * 24 * 3_600_000),
+    table_max_age_ms: BTreeMap::from([("debug_logs".to_string(), 24 * 3_600_000)]),
+};
+let mut engine = Engine::new(config)?;
+```
+
+- ストア全体の保持期間は `max_age_ms` で指定する。`None` の場合は、ストア全体としてはドロップしない
+- テーブルごとの保持期間は `table_max_age_ms` で指定する。ここにないテーブルは、ストア全体の保持期間を使う
+- テーブルごとの保持期間は、パーティションの幅以上であり、ストア全体の保持期間がある場合はそれ以下でなければならない。ストア全体の設定がない場合は上限がない
+- 起動時に、保持期間がパーティションの幅未満なら `RetentionShorterThanPartition`、テーブルごとの期間がストア全体の期間を超えていれば `TableRetentionExceedsStore`、保持期間を指定したテーブル名が不正なら `InvalidName` を返す
+- 設定は保存しない。エンジンを作るたびに指定する
 - 判定
-  - 期限切れの条件は `partition_start_ms + partition_ms <= logical_wall_ms - max_age_ms` を満たし、かつアクティブパーティションでないこと
-  - 定期の判定とドロップは `Event::TickWall` でだけ動く。`Event::Tick` では動かない。起動時は復旧の途中で最大 8 個の削除を依頼する
+  - ロジカルウォールは、起動時の実時刻に、起動後に単調時計が進んだ分を加えた値である。起動後に実時刻が変わっても反映しない
+  - ロジカルウォールがパーティションの終了時刻から保持期間以上進み、起動後も同じ期間だけ単調時計が進んだときに期限切れになる
   - アクティブパーティションはドロップしない。書き込みや同期が終わっていないセグメントがあるパーティションも、セグメントが確定するまで待つ
-  - 1 回のティックで依頼する削除は最大 8 個のパーティションである。超えた分は後続のティックで処理する
-  - 削除に失敗した場合は `Notification::PartitionDropFailed` を通知し、次の `Event::TickWall` で再試行する
+  - 判定とドロップは `Event::Tick` でだけ行う。1 回のティックで依頼する削除は 1 件だけであり、同時に依頼する削除も 1 件だけである
+  - 削除に失敗した場合は `Notification::PartitionDropFailed` を通知し、待ち行列の末尾に戻して次の `Event::Tick` 以降に再試行する
+  - 物理的な削除はディレクトリを再帰的に消す操作であり、原子的ではない。途中で失敗すると一部のファイルが残ることがあり、次の起動で見つかる場合がある
 - 起動時
-  - 復旧時はストア全体のリテンションだけを見る。テーブルごとのリテンションは、その接続でテーブルを作った後に適用される
-  - 起動時にドロップ待ちだった概要は、`Notification::Ready` の `expired_partitions`、`expired_segments`、`expired_bytes` で返す
-  - 起動時の削除も `Notification::PartitionDropped` / `PartitionDropFailed` で通知される
-- 自動のコンパクションは、リテンションの期間を過ぎた (次の 1 パーティション幅の間に削除される) パーティションを対象にしない。書き直しても、すぐに削除されるためである
+  - 復旧したデータが実時刻の上で期限切れに見えても、起動した直後には物理的なドロップを行わない。起動からそのテーブルの保持期間と同じだけ単調時計が進むまで残す
+  - 猶予の間も、対象のセグメントは確定済みの一覧に残る。猶予が過ぎると、通常の期限切れの判定と同じ条件でドロップする
+  - 起動した時点で期限切れに見えるものの、猶予のため残しているデータの概要は、`Notification::Ready` の `expiry_candidate_partitions`、`expiry_candidate_segments`、`expiry_candidate_bytes` で返す。ドロップが完了した件数ではない
+  - 復旧に失敗した場合は `Notification::RecoveryFailed` を通知し、そのエンジンは利用できない
+- 自動のコンパクションは、まもなくドロップされるパーティションを対象にしない。書き直しても、すぐに削除されるためである
+- `commit()` の完了は、依頼した時点までの行が一度は確定済みのセグメントとして公開されたことを示す。公開後にドロップされても、コミットの結果は変わらない
 
 ## テーブルと行
 
@@ -346,7 +371,7 @@ let table = engine.create_table("events", mapping.schema().clone())?;
 let mut batch = mapping.batch();
 // 行にできないテキストはエラーになり、バッチには入らない
 batch.push(r#"{"time":"2026-12-01T09:00:00+09:00","status":200}"#)?;
-engine.append(table, &batch.finish())?;
+engine.append(table, &batch.finish(), now_monotonic_ms)?;
 ```
 
 - `JsonColumn::new(name, key, json_type)` は NULL を許容しないカラム、`JsonColumn::nullable(...)` は NULL を許容するカラムである
@@ -401,7 +426,7 @@ engine.append(table, &batch.finish())?;
 短い間隔でローテーションやコミットをすると、小さなセグメントがたくさんできる。コンパクションは、それらを 1 つのセグメントへ書き直す。行は失われず、内容も変わらない。ただしリテンションが有効な場合、期限切れのパーティションはドロップされ得る。
 
 - 始め方
-  - `Event::Tick` または `Event::TickWall` のときに、まとめられるセグメントが `compaction_min_segments` 以上あれば、自動で始まる
+  - `Event::Tick` のときに、まとめられるセグメントが `compaction_min_segments` 以上あれば、自動で始まる
   - `engine.compact()` で、好きなときに始められる。設定に関係なく呼べる
 - まとめる対象
   - 同じテーブルの同じパーティションにあり、連番が隣り合う、確定済みのセグメント
@@ -417,7 +442,7 @@ engine.append(table, &batch.finish())?;
   - どの時点で終了しても、コンパクション自体では行は失われない (リテンションが有効な場合、期限切れのパーティションはドロップされ得る)
 - 自動のコンパクション
   - 他より極端に大きなセグメントは、対象から外す。大きくなったセグメントを、小さなセグメントが少したまるたびに丸ごと書き直さないためである
-  - リテンションの期間を過ぎた (次の 1 パーティション幅の間に削除される) パーティションは、対象から外す
+  - まもなくドロップされるパーティションは、対象から外す。書き直しても、すぐに削除されるためである
 - 読めるファイル
   - ake が書いた形のファイルだけを読む。それ以外の形のファイルは、対象から外す (`Notification::CompactionFailed` の `skipped`)
 
@@ -455,7 +480,10 @@ tables/<テーブル名>/partition_ms=<ms>/partition_start_ms=<epoch_ms>/000002-
   - `.parquet` で終わるファイルは、常に完全な Parquet ファイルである
 - 同期は書き込みの成功を、名前の変更は同期の成功を確認してから依頼する
 - 起動時に見つけた `.tmp` のファイルは、異常終了で残った不完全なセグメントとして、削除を依頼する
-- 同じパーティションでは、連番は続きから使う
+- 連番はテーブルとパーティションごとに決まる。同じパーティションでは続きから使い、新しいパーティションでは 0 から始める
+- 復旧は、ファイルを列挙できなかった場合、旧レイアウトのセグメントを見つけた場合、パーティションの幅が設定と違う場合、開始時刻が幅の倍数でない場合に失敗する
+- 未来の開始時刻を持つパーティションのセグメントがあっても、起動した実時刻から決めたパーティションがアクティブになる。ファイルの存在によってアクティブパーティションを先へ進めない。時計がその開始時刻に達したら、復旧した連番の続きから書く
+- 起動時に期限切れに見えたセグメントも、猶予中は確定済みの一覧に含まれる。ドロップの対象になると、物理的な削除より先に一覧から外れる
 
 ## Parquet の対応範囲
 
@@ -487,6 +515,7 @@ tables/<テーブル名>/partition_ms=<ms>/partition_start_ms=<epoch_ms>/000002-
 | `DuplicateTable` | 同じ名前のテーブルが既にある |
 | `UnknownTable` | 存在しないテーブルを指定した |
 | `NotReady` | 起動時の復旧が完了していない、または復旧に失敗している |
+| `MonotonicTimeWentBackwards` | 単調時計が、前に受け付けた値より小さかった。状態は変化しない |
 | `Backpressure` | 完了していない書き込みが上限を超えているため、行を追加できない |
 | `SequenceExhausted` | セグメントの連番を使い切ったため、新しいセグメントを開けない |
 | `UnknownOperation` | 依頼していない、または既に結果を受け取った I/O 操作の結果を通知された |

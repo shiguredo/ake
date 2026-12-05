@@ -49,38 +49,25 @@ pub(crate) fn js_error(error: impl core::fmt::Display) -> JsError {
 
 /// ミリ秒を表す数値を u64 へ変換する。
 ///
-/// 有限でない値、負の値、u64 で表現できない値は拒否する。小数は切り捨てる
-/// (`performance.now()` は小数を返すため)。
-fn to_milliseconds(value: f64, name: &str) -> Result<u64, JsError> {
-    if !value.is_finite() || value < 0.0 || value >= u64::MAX as f64 {
+/// JavaScript の安全な整数の範囲である 0 以上 2^53 - 1 以下の有限値だけを受け付ける。
+/// 単調時計は小数を返すため、小数は切り捨てる。
+pub(crate) fn to_milliseconds(value: f64, name: &str) -> Result<u64, JsError> {
+    if !value.is_finite() || !(0.0..=9_007_199_254_740_991.0).contains(&value) {
         return Err(JsError::new(&format!(
-            "invalid {name}: expected a finite non-negative number, actual={value}"
+            "invalid {name}: expected a non-negative number within the safe integer range, actual={value}"
         )));
     }
     Ok(value as u64)
 }
 
-/// JavaScript から受け取った保持期間を [`Retention`] にする。
-///
-/// `None` と 0 は「ドロップしない」を意味する。有限でない値、負の値、小数、
-/// u64 で表現できない値は拒否する。ストア全体とテーブルごとで同じ規則を使う。
-pub(crate) fn retention_from_milliseconds(
-    value: Option<f64>,
-) -> Result<Option<Retention>, JsError> {
-    let Some(value) = value else {
-        return Ok(None);
-    };
-    if value == 0.0 {
-        return Ok(None);
-    }
-    if !value.is_finite() || value < 0.0 || value.fract() != 0.0 || value >= u64::MAX as f64 {
+/// 幅や保持期間は丸めず、正の整数だけを受け付ける。
+fn positive_milliseconds(value: f64, name: &str) -> Result<u64, JsError> {
+    if value < 1.0 || value.fract() != 0.0 {
         return Err(JsError::new(&format!(
-            "invalid retentionMaxAgeMs: expected a finite non-negative integer, actual={value}"
+            "invalid {name}: expected a positive safe integer, actual={value}"
         )));
     }
-    Ok(Some(Retention {
-        max_age_ms: value as u64,
-    }))
+    to_milliseconds(value, name)
 }
 
 #[wasm_bindgen]
@@ -88,8 +75,8 @@ impl Engine {
     /// エンジンを作る。
     ///
     /// 数値の設定は JavaScript の number (f64) で受け取る。サイズと個数の設定は、範囲外の
-    /// 値を表現できる範囲へ丸める (負の値と NaN は 0 になる)。時刻とリテンションの設定は、
-    /// 有限で負でない値だけを受け付ける。
+    /// 値を表現できる範囲へ丸める。負の値と NaN は 0 になる。実時刻と単調時計の値は
+    /// 0 以上 2^53 - 1 以下とする。パーティションの幅と保持期間には、この範囲内の正の整数を使う。
     ///
     /// - `row_group_target_bytes`: ローグループを出力する目安のサイズ (バイト)
     /// - `row_group_interval_ms`: ローグループを出力する間隔 (ミリ秒)
@@ -100,11 +87,11 @@ impl Engine {
     ///   0 の場合は自動では始めない
     /// - `compression`: ページの圧縮方式
     /// - `statistics`: ローグループ単位のカラム統計情報を生成するかどうか
-    /// - `partition_ms`: パーティションの幅 (ミリ秒)。0 はエラーになる
-    /// - `initial_wall_ms`: 起動時の実時刻 (エポックミリ秒)
-    /// - `retention_max_age_ms`: ストア全体の保持期間 (ミリ秒)。0 の場合はドロップしない。
-    ///   負の値、NaN、無限、小数はエラーになる
-    /// - `max_wall_jump_ms`: 実時刻の前方ジャンプとして許容する最大のずれ (ミリ秒)
+    /// - `partition_ms`: パーティションの幅を表す正の整数。単位はミリ秒
+    /// - `initial_wall_ms`: 起動時の実時刻。単位はエポックミリ秒
+    /// - `initial_monotonic_ms`: 実時刻と同じ時点の単調時刻。単位はミリ秒
+    /// - `retention_table_names` / `retention_table_ages`: テーブル名と保持期間の対応
+    /// - `retention_max_age_ms`: ストア全体の既定の保持期間。省略すると既定値なし
     ///
     #[wasm_bindgen(constructor)]
     #[expect(
@@ -122,8 +109,10 @@ impl Engine {
         statistics: bool,
         partition_ms: f64,
         initial_wall_ms: f64,
-        retention_max_age_ms: f64,
-        max_wall_jump_ms: f64,
+        initial_monotonic_ms: f64,
+        retention_table_names: Vec<String>,
+        retention_table_ages: Vec<f64>,
+        retention_max_age_ms: Option<f64>,
     ) -> Result<Engine, JsError> {
         let mut config = EngineConfig::new();
         // 浮動小数点数から整数への変換は、範囲外の値を表現できる範囲へ丸める
@@ -133,10 +122,28 @@ impl Engine {
         config.segment_interval_ms = segment_interval_ms as u64;
         config.max_pending_io_bytes = max_pending_io_bytes as u64;
         config.compaction_min_segments = compaction_min_segments as usize;
-        config.partition_ms = to_milliseconds(partition_ms, "partitionMs")?;
-        config.initial_wall_ms = to_milliseconds(initial_wall_ms, "initialWallMs")?;
-        config.max_wall_jump_ms = to_milliseconds(max_wall_jump_ms, "maxWallJumpMs")?;
-        config.retention = retention_from_milliseconds(Some(retention_max_age_ms))?;
+        config.partition_ms = positive_milliseconds(partition_ms, "partitionMs")?;
+        config.initial_wall_ms = to_milliseconds(initial_wall_ms, "initialClock.wallMs")?;
+        config.initial_monotonic_ms =
+            to_milliseconds(initial_monotonic_ms, "initialClock.monotonicMs")?;
+        if retention_table_names.len() != retention_table_ages.len() {
+            return Err(JsError::new(
+                "table names and retention ages must have the same length",
+            ));
+        }
+        let mut table_max_age_ms = BTreeMap::new();
+        for (table, age) in retention_table_names.into_iter().zip(retention_table_ages) {
+            let age = positive_milliseconds(age, "table retention max age")?;
+            if table_max_age_ms.insert(table, age).is_some() {
+                return Err(JsError::new("duplicate table retention"));
+            }
+        }
+        config.retention = Retention {
+            max_age_ms: retention_max_age_ms
+                .map(|value| positive_milliseconds(value, "retention.maxAgeMs"))
+                .transpose()?,
+            table_max_age_ms,
+        };
         config.encoder.compression = match compression {
             CompressionCodec::Uncompressed => Compression::Uncompressed,
             CompressionCodec::Zstd => Compression::Zstd,
@@ -159,20 +166,12 @@ impl Engine {
 
     /// 時刻が進んだことを通知する。
     ///
-    /// `monotonic_ms` は単調に増加する時刻、`wall_ms` は実時刻 (エポックミリ秒) である。
-    /// 実時刻の前方ジャンプは、エンジンが `monotonic_ms` の進みを超えない範囲に制限する。
-    ///
-    /// 有限でない値、負の値、u64 で表現できない値は拒否する。小数は切り捨てる。
-    pub fn tick(&mut self, monotonic_ms: f64, wall_ms: f64) -> Result<(), JsError> {
-        let monotonic_ms = to_milliseconds(monotonic_ms, "monotonicMs")?;
-        let wall_ms = to_milliseconds(wall_ms, "wallMs")?;
+    /// `monotonic_ms` は、起動時と同じ時計で取得した単調時刻である。小数は切り捨てる。
+    pub fn tick(&mut self, monotonic_ms: f64) -> Result<(), JsError> {
+        let now_ms = to_milliseconds(monotonic_ms, "monotonicMs")?;
         self.engine
-            .handle_event(Event::TickWall {
-                monotonic_ms,
-                wall_ms,
-            })
-            .map_err(js_error)?;
-        Ok(())
+            .handle_event(Event::Tick { now_ms })
+            .map_err(js_error)
     }
 
     /// I/O 操作の成功を通知する。

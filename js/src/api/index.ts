@@ -17,13 +17,14 @@ export type {
   Notification,
   RejectedJson,
   SegmentInfo,
-  StartupDrops,
+  StartupExpiryCandidates,
   WireColumnData,
 } from "../wasm.ts";
 export { EngineRunner } from "../engine.ts";
 export type { EngineListener, EngineStartResult } from "../engine.ts";
 export { OpfsStorage } from "../storage/opfs.ts";
 export type { StorageBackend } from "../storage/backend.ts";
+export type { RetentionOptions } from "../retention.ts";
 export type { ColumnData, FieldDefinition, Schema, ValueType } from "../schema.ts";
 export type { JsonColumnDefinition } from "../json-types.ts";
 

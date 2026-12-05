@@ -5,6 +5,8 @@
     // emscripten は、テストページで使う DuckDB-Wasm の型定義が参照する
     "types": ["node", "emscripten"],
     "paths": {
+      // テストページは、実行するプロジェクトに応じてストアの開き方を切り替える
+      "@ake/open-store": ["./open-store.ts"],
       // テストページは、ビルド成果物ではなく src を直接参照する (vite.config.ts の alias と同じ)
       "@shiguredo/ake": ["../src/index.ts"],
       "@shiguredo/ake/api": ["../src/api/index.ts"]

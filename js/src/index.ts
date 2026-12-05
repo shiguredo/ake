@@ -4,7 +4,6 @@
 // 保存したデータの検索や集計は行わない。DuckDB-Wasm などの外部のクエリエンジンを使う。
 
 export { Store, isStoreRetentionConflictError } from "./store.ts";
-export type { TableOptions } from "./store.ts";
 export type {
   DroppedRows,
   RetentionDrop,
@@ -14,8 +13,9 @@ export type {
   StoreOptions,
 } from "./store.ts";
 export type { StorageStatus } from "./persistence.ts";
+export type { RetentionOptions } from "./retention.ts";
 export { Table } from "./table.ts";
 export { JsonTable } from "./json.ts";
 export type { JsonColumn, JsonColumnType, JsonSchema } from "./json.ts";
 export type { BatchOf, ColumnType, RowOf, Schema } from "./schema.ts";
-export type { CompactionResult, Compression, StartupDrops } from "./wasm.ts";
+export type { CompactionResult, StartupExpiryCandidates } from "./wasm.ts";

@@ -22,16 +22,30 @@ impl Engine {
         self.notification = self.engine.poll_notification();
         Some(match self.notification.as_ref()? {
             Notification::Ready { .. } => NotificationKind::Ready,
-            Notification::RecoveryFailed => NotificationKind::RecoveryFailed,
+            Notification::RecoveryFailed { .. } => NotificationKind::RecoveryFailed,
             Notification::SegmentSealed { .. } => NotificationKind::SegmentSealed,
             Notification::SegmentFailed { .. } => NotificationKind::SegmentFailed,
             Notification::CommitCompleted { .. } => NotificationKind::CommitCompleted,
             Notification::CommitFailed { .. } => NotificationKind::CommitFailed,
             Notification::CompactionCompleted { .. } => NotificationKind::CompactionCompleted,
             Notification::CompactionFailed { .. } => NotificationKind::CompactionFailed,
+            Notification::CompactionCancelledByRetention => {
+                NotificationKind::CompactionCancelledByRetention
+            }
             Notification::PartitionDropped { .. } => NotificationKind::PartitionDropped,
             Notification::PartitionDropFailed { .. } => NotificationKind::PartitionDropFailed,
         })
+    }
+
+    /// 取り出した復旧の失敗の理由を返す。
+    ///
+    /// それ以外の通知では空文字列を返す。
+    #[wasm_bindgen(js_name = notificationRecoveryReason)]
+    pub fn notification_recovery_reason(&self) -> String {
+        match &self.notification {
+            Some(Notification::RecoveryFailed { reason }) => reason.to_string(),
+            _ => String::new(),
+        }
     }
 
     /// 取り出したコミットの完了または失敗の、コミットの ID を返す。
@@ -75,39 +89,44 @@ impl Engine {
         }
     }
 
-    /// 取り出した復旧の完了の、期限切れパーティションの数を返す。
+    /// 起動時刻では期限を過ぎているが、起動後の保持期間が経過するまで残すパーティション数を返す。
     ///
     /// それ以外の通知では 0 を返す。
-    #[wasm_bindgen(js_name = notificationExpiredPartitions)]
-    pub fn notification_expired_partitions(&self) -> usize {
+    #[wasm_bindgen(js_name = notificationExpiryCandidatePartitions)]
+    pub fn notification_expiry_candidate_partitions(&self) -> usize {
         match &self.notification {
             Some(Notification::Ready {
-                expired_partitions, ..
-            }) => *expired_partitions,
+                expiry_candidate_partitions,
+                ..
+            }) => *expiry_candidate_partitions,
             _ => 0,
         }
     }
 
-    /// 取り出した復旧の完了の、期限切れパーティションのセグメント数を返す。
+    /// 起動時刻では期限を過ぎているが、起動後の保持期間が経過するまで残すセグメント数を返す。
     ///
     /// それ以外の通知では 0 を返す。
-    #[wasm_bindgen(js_name = notificationExpiredSegments)]
-    pub fn notification_expired_segments(&self) -> usize {
+    #[wasm_bindgen(js_name = notificationExpiryCandidateSegments)]
+    pub fn notification_expiry_candidate_segments(&self) -> usize {
         match &self.notification {
             Some(Notification::Ready {
-                expired_segments, ..
-            }) => *expired_segments,
+                expiry_candidate_segments,
+                ..
+            }) => *expiry_candidate_segments,
             _ => 0,
         }
     }
 
-    /// 取り出した復旧の完了の、期限切れパーティションの合計バイト数を返す。
+    /// 起動時刻では期限を過ぎているが、起動後の保持期間が経過するまで残すセグメントの合計バイト数を返す。
     ///
     /// それ以外の通知では 0 を返す。
-    #[wasm_bindgen(js_name = notificationExpiredBytes)]
-    pub fn notification_expired_bytes(&self) -> u64 {
+    #[wasm_bindgen(js_name = notificationExpiryCandidateBytes)]
+    pub fn notification_expiry_candidate_bytes(&self) -> u64 {
         match &self.notification {
-            Some(Notification::Ready { expired_bytes, .. }) => *expired_bytes,
+            Some(Notification::Ready {
+                expiry_candidate_bytes,
+                ..
+            }) => *expiry_candidate_bytes,
             _ => 0,
         }
     }

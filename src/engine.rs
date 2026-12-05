@@ -9,11 +9,11 @@ use crate::parquet::encoder::ParquetEncoder;
 use crate::parquet::schema::Schema;
 
 use crate::action::Action;
-use crate::config::{EngineConfig, Retention};
+use crate::config::EngineConfig;
 use crate::error::Error;
 use crate::event::{Event, FileEntry};
 use crate::id::{CommitId, OperationId, TableId};
-use crate::notification::Notification;
+use crate::notification::{Notification, RecoveryFailure};
 use crate::partition_path;
 use crate::segment::SegmentInfo;
 
@@ -36,10 +36,11 @@ enum State {
 struct Table {
     name: String,
     schema: Schema,
-    /// このテーブルだけの保持期間。`None` の場合はエンジン全体の設定を使う。
-    retention: Option<Retention>,
-    /// 行の追加を受け付けているセグメントの連番。
-    open: Option<u64>,
+    /// 行の追加を受け付けているセグメント。
+    ///
+    /// パーティションの開始時刻も含めて覚えておく。パーティションを切り替えた後に古い
+    /// セグメントの結果が届いても、新しいパーティションのセグメントと取り違えないためである。
+    open: Option<SegmentKey>,
     /// 次に開くセグメントの連番。使い切った場合は `None` である。
     next_sequence: Option<u64>,
 }
@@ -120,37 +121,12 @@ struct PendingCommit {
     waiting: BTreeSet<SegmentKey>,
 }
 
-/// 削除待ちの期限切れパーティションの集計。
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-struct ExpiredPartition {
-    /// 削除するセグメントの数。
-    segments: usize,
-    /// 削除するセグメントの合計バイト数。
-    bytes: u64,
-    /// 削除を依頼した回数。失敗したものを後回しにして、公平に処理するために使う。
-    attempts: u32,
-}
-
-/// テーブルに適用するリテンションの期間を返す。ドロップしない場合は `None` を返す。
+/// 削除待ちの期限切れパーティション。
 ///
-/// テーブルごとの設定は、ストア全体の設定より優先する。復旧時の判定はストア全体だけを
-/// 見るため、この関数は復旧では使わない。
-fn retention_max_age_ms(
-    tables: &[Table],
-    default_retention: Option<&Retention>,
-    table: &str,
-) -> Option<u64> {
-    tables
-        .iter()
-        .find(|candidate| candidate.name == table)
-        .and_then(|table| table.retention.as_ref())
-        .or(default_retention)
-        .map(|retention| retention.max_age_ms)
-}
-
-/// 削除を依頼したパーティションの情報。
+/// 待ち行列へは期限切れを検出した順に積む (FIFO)。削除に失敗したものは、結果を通知した
+/// ときに待ち行列の末尾へ戻す。
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct PendingPartitionDeletion {
+struct PendingDrop {
     /// テーブル名。
     table: String,
     /// パーティションの開始時刻 (エポックミリ秒)。
@@ -159,40 +135,68 @@ struct PendingPartitionDeletion {
     segments: usize,
     /// 削除するセグメントの合計バイト数。
     bytes: u64,
-    /// 削除を依頼した回数。
-    attempts: u32,
 }
 
-/// 1 ティックで削除する期限切れパーティションの上限。
-const MAX_EXPIRED_REMOVALS_PER_TICK: usize = 8;
+/// パーティションの開始時刻を、幅に整列した値として返す。
+fn active_partition_start(wall_ms: u64, partition_ms: u64) -> u64 {
+    wall_ms - (wall_ms % partition_ms)
+}
 
-/// 同時に依頼しておけるディレクトリ削除の上限。
+/// 保持期間の設定を起動時に検証する。
 ///
-/// 削除の完了を待たずに次のティックが届いても、依頼が積み上がり続けないようにする。
-/// セグメントの書き込みを `max_pending_io_bytes` で抑えるのと同じ役割である。
-const MAX_PENDING_PARTITION_DELETIONS: usize = 8;
-
-/// 1 ティックで再試行に回す、失敗済みパーティションの上限。
-///
-/// 失敗したものだけが枠を占有すると、まだ試していないパーティションが後回しになる。
-/// 再試行を先に処理しつつ、残りの枠を新しいパーティションに残す。
-const MAX_PARTITION_DELETION_RETRIES_PER_TICK: usize = 4;
+/// 保持期間はパーティションの幅以上でなければならず、ストア全体の設定がある場合は、
+/// テーブルごとの設定はそれを超えてはならない。
+fn validate_retention(config: &EngineConfig) -> Result<(), Error> {
+    if let Some(max_age_ms) = config.retention.max_age_ms
+        && max_age_ms < config.partition_ms
+    {
+        return Err(Error::RetentionShorterThanPartition {
+            max_age_ms,
+            partition_ms: config.partition_ms,
+        });
+    }
+    for (name, max_age_ms) in &config.retention.table_max_age_ms {
+        if !partition_path::is_valid_name(name) {
+            return Err(Error::InvalidName {
+                name: name.to_string(),
+            });
+        }
+        if *max_age_ms < config.partition_ms {
+            return Err(Error::RetentionShorterThanPartition {
+                max_age_ms: *max_age_ms,
+                partition_ms: config.partition_ms,
+            });
+        }
+        if let Some(store_max_age_ms) = config.retention.max_age_ms
+            && *max_age_ms > store_max_age_ms
+        {
+            return Err(Error::TableRetentionExceedsStore {
+                max_age_ms: *max_age_ms,
+                store_max_age_ms,
+            });
+        }
+    }
+    Ok(())
+}
 
 /// Sans I/O なストレージエンジン。
 ///
 /// I/O・時計・タイマーには触れない。実行すべき I/O を [`Engine::poll_action`] で出力し、
-/// その結果と時刻の経過を [`Engine::handle_event`] で受け取る。
+/// その結果と単調時計の経過を [`Engine::handle_event`] で受け取る。
+///
+/// パーティションの切り替えとリテンションの判定には、起動時の実時刻
+/// ([`EngineConfig::initial_wall_ms`]) に単調時計の経過を加えたロジカルウォールを使う。
+/// ロジカルウォールは巻き戻らない。単調時計の後退は
+/// [`Error::MonotonicTimeWentBackwards`] として拒否する。
 pub struct Engine {
     config: EngineConfig,
     state: State,
-    /// [`Event::Tick`] または [`Event::TickWall`] で最後に通知された単調時計の時刻。
-    now_ms: u64,
-    /// 現在のアクティブパーティションの開始時刻 (エポックミリ秒)。
-    active_partition_start_ms: u64,
+    /// 最後に受け付けた単調時計の値 (ミリ秒)。
+    monotonic_ms: u64,
     /// 巻き戻らないロジカルウォール (エポックミリ秒)。
     logical_wall_ms: u64,
-    /// 最後に受け入れた実時刻 (エポックミリ秒)。
-    wall_ms: u64,
+    /// 現在のアクティブパーティションの開始時刻 (エポックミリ秒)。
+    active_partition_start_ms: u64,
     /// テーブルの一覧。添字が [`TableId`] の値である。
     tables: Vec<Table>,
     /// 進行中 (行を受け付けている、または公開へ進めている) のセグメント。
@@ -222,10 +226,10 @@ pub struct Engine {
     /// 起動時に見つけた、パーティションとテーブルごとの使用済みの連番の次の値。
     /// 使用済みの連番が上限に達していて続きがない場合は `None` である。
     recovered_next_sequences: BTreeMap<(u64, String), Option<u64>>,
-    /// 削除待ちの期限切れパーティション。キーは (開始時刻, テーブル名)。
-    pending_expired: BTreeMap<(u64, String), ExpiredPartition>,
-    /// 削除を依頼中のパーティション。キーは操作の ID。
-    pending_deletions: BTreeMap<u64, PendingPartitionDeletion>,
+    /// 削除待ちの期限切れパーティション。古い順に並ぶ。
+    pending_drops: VecDeque<PendingDrop>,
+    /// 削除を依頼中の期限切れパーティション。同時に 1 つだけ持つ。
+    in_flight_drop: Option<(u64, PendingDrop)>,
 }
 
 /// [`Engine::append`] と [`Engine::append_owned`] が共通して使う、追加するバッチの持ち方。
@@ -262,29 +266,28 @@ impl Engine {
     ///
     /// 作成した時点で、起動時の復旧のための [`Action::List`] が出力待ちになる。
     ///
-    /// `partition_ms` が 0 の場合や、保持期間が `partition_ms` より短い場合もエラーを返す。
+    /// 次の場合はエラーを返す。
+    ///
+    /// - `partition_ms` が 0 である ([`Error::InvalidPartitionMs`])
+    /// - 保持期間が `partition_ms` より短い ([`Error::RetentionShorterThanPartition`])
+    /// - テーブルごとの保持期間が、ストア全体の保持期間より長い
+    ///   ([`Error::TableRetentionExceedsStore`])
+    /// - 保持期間を設定したテーブル名が、テーブル名として使えない ([`Error::InvalidName`])
     pub fn new(config: EngineConfig) -> Result<Self, Error> {
         if config.partition_ms == 0 {
             return Err(Error::InvalidPartitionMs);
         }
-        if let Some(retention) = &config.retention
-            && retention.max_age_ms < config.partition_ms
-        {
-            return Err(Error::RetentionShorterThanPartition {
-                max_age_ms: retention.max_age_ms,
-                partition_ms: config.partition_ms,
-            });
-        }
-        let initial_wall_ms = config.initial_wall_ms;
-        let active_partition_start_ms = initial_wall_ms - (initial_wall_ms % config.partition_ms);
-        let logical_wall_ms = initial_wall_ms;
+        validate_retention(&config)?;
+        let logical_wall_ms = config.initial_wall_ms;
+        let monotonic_ms = config.initial_monotonic_ms;
+        let active_partition_start_ms =
+            active_partition_start(logical_wall_ms, config.partition_ms);
         let mut engine = Self {
             config,
             state: State::Recovering,
-            now_ms: 0,
-            active_partition_start_ms,
+            monotonic_ms,
             logical_wall_ms,
-            wall_ms: initial_wall_ms,
+            active_partition_start_ms,
             tables: Vec::new(),
             segments: BTreeMap::new(),
             operations: BTreeMap::new(),
@@ -300,8 +303,8 @@ impl Engine {
             next_compaction: 0,
             compaction_skips: BTreeSet::new(),
             recovered_next_sequences: BTreeMap::new(),
-            pending_expired: BTreeMap::new(),
-            pending_deletions: BTreeMap::new(),
+            pending_drops: VecDeque::new(),
+            in_flight_drop: None,
         };
         let operation = engine.new_operation(OperationKind::List, 0);
         engine.actions.push_back(Action::List { operation });
@@ -310,7 +313,8 @@ impl Engine {
 
     /// テーブルを作る。
     ///
-    /// 保持期間はストア全体の設定を使う。
+    /// 保持期間は、[`EngineConfig::retention`] のテーブルごとの設定、またはストア全体の
+    /// 設定を使う。テーブルの作成時に保持期間を指定することはできない。
     ///
     /// 以下の場合はエラーを返す。
     ///
@@ -319,46 +323,10 @@ impl Engine {
     /// - 同じ名前のテーブルが既にある ([`Error::DuplicateTable`])
     /// - 保持期間の Hive パーティション列として予約されたカラム名がある ([`Error::ReservedColumnName`])
     pub fn create_table(&mut self, name: &str, schema: Schema) -> Result<TableId, Error> {
-        self.create_table_with_retention(name, schema, None)
-    }
-
-    /// テーブルだけの保持期間を指定してテーブルを作る。
-    ///
-    /// `retention` が `None` の場合はエンジン全体の設定を使う。次の場合はエラーを返す。
-    ///
-    /// - 保持期間がパーティション幅より短い ([`Error::RetentionShorterThanPartition`])
-    /// - 保持期間がストア全体の保持期間より長い ([`Error::TableRetentionExceedsStore`])
-    ///
-    /// 復旧時の期限切れ判定はストア全体の設定だけを見るため、テーブルごとの保持期間は
-    /// ストア全体の保持期間以下でなければならない。
-    pub fn create_table_with_retention(
-        &mut self,
-        name: &str,
-        schema: Schema,
-        retention: Option<Retention>,
-    ) -> Result<TableId, Error> {
         self.ensure_ready()?;
         if !partition_path::is_valid_name(name) {
             return Err(Error::InvalidName {
                 name: name.to_string(),
-            });
-        }
-        if let Some(retention) = &retention
-            && retention.max_age_ms < self.config.partition_ms
-        {
-            return Err(Error::RetentionShorterThanPartition {
-                max_age_ms: retention.max_age_ms,
-                partition_ms: self.config.partition_ms,
-            });
-        }
-        // 復旧時の期限切れ判定はストア全体の設定だけを見るため、テーブルごとの保持期間は
-        // ストア全体より長くできない。
-        if let (Some(store_retention), Some(table_retention)) = (&self.config.retention, &retention)
-            && table_retention.max_age_ms > store_retention.max_age_ms
-        {
-            return Err(Error::TableRetentionExceedsStore {
-                max_age_ms: table_retention.max_age_ms,
-                store_max_age_ms: store_retention.max_age_ms,
             });
         }
         if let Some(field) = schema
@@ -387,7 +355,6 @@ impl Engine {
         self.tables.push(Table {
             name: name.to_string(),
             schema,
-            retention,
             open: None,
             next_sequence,
         });
@@ -400,33 +367,55 @@ impl Engine {
     /// バッファが目安のサイズに達するとローグループの書き込みを依頼し、セグメントが
     /// 最大サイズに達するとセグメントを確定して次のセグメントへ移る。
     ///
+    /// `monotonic_ms` は、[`Event::Tick`] と同じ単調時計の値である。追加の時刻として
+    /// セグメントのローテーションの判定に使い、ロジカルウォールも進める。値が
+    /// パーティションの境界を越えていれば、その場でパーティションを切り替え、追加する行は
+    /// 新しいパーティションへ入れる。古いパーティションへ押し込めることはしない。
+    ///
     /// セグメントは最初の行を取り込むときに開く。行のないバッチはセグメントを開かない。
     ///
-    /// エラーを返した場合、エンジンの状態は変化しない。
+    /// エラーを返した場合、エンジンの状態は変化しない。ただし、所有権を受け取る
+    /// [`Engine::append_owned`] は、エラーのときにバッチを失う。
     ///
     /// 以下の場合はエラーを返す。
     ///
     /// - 起動時の復旧が完了していない ([`Error::NotReady`])
     /// - 存在しないテーブルを指定した ([`Error::UnknownTable`])
     /// - 完了していない書き込みが上限を超えている ([`Error::Backpressure`])
+    /// - 単調時計が、前に受け付けた値より小さい ([`Error::MonotonicTimeWentBackwards`])
     /// - 新しいセグメントを開く必要があるが、連番を使い切っている
     ///   ([`Error::SequenceExhausted`])
     /// - バッチがテーブルのスキーマに合わない ([`Error::Parquet`])
-    pub fn append(&mut self, table: TableId, batch: &ColumnBatch) -> Result<(), Error> {
-        self.append_batch(table, BatchInput::Borrowed(batch))
+    pub fn append(
+        &mut self,
+        table: TableId,
+        batch: &ColumnBatch,
+        monotonic_ms: u64,
+    ) -> Result<(), Error> {
+        self.append_batch(table, BatchInput::Borrowed(batch), monotonic_ms)
     }
 
     /// テーブルに行を追加する。バッチの所有権を受け取る。
     ///
     /// 意味・状態遷移・エラーは [`Engine::append`] と同じである。追加した行を保持する間だけ
     /// バッチのメモリを使い回すため、可変長の値を深く複写しない。
-    pub fn append_owned(&mut self, table: TableId, batch: ColumnBatch) -> Result<(), Error> {
-        self.append_batch(table, BatchInput::Owned(batch))
+    pub fn append_owned(
+        &mut self,
+        table: TableId,
+        batch: ColumnBatch,
+        monotonic_ms: u64,
+    ) -> Result<(), Error> {
+        self.append_batch(table, BatchInput::Owned(batch), monotonic_ms)
     }
 
     /// バッチをテーブルに追加する。[`Engine::append`] と [`Engine::append_owned`] の
     /// 共通処理である。
-    fn append_batch(&mut self, table: TableId, input: BatchInput<'_>) -> Result<(), Error> {
+    fn append_batch(
+        &mut self,
+        table: TableId,
+        input: BatchInput<'_>,
+        monotonic_ms: u64,
+    ) -> Result<(), Error> {
         self.ensure_ready()?;
         let Some(index) = self.table_index(table) else {
             return Err(Error::UnknownTable { table });
@@ -437,85 +426,111 @@ impl Engine {
                 limit: self.config.max_pending_io_bytes,
             });
         }
+        // 単調時計の後退は、時計を進める前に拒否する。状態は変化させない
+        if monotonic_ms < self.monotonic_ms {
+            return Err(Error::MonotonicTimeWentBackwards {
+                last_ms: self.monotonic_ms,
+                now_ms: monotonic_ms,
+            });
+        }
 
-        let now_ms = self.now_ms;
-        let partition_start_ms = self.active_partition_start_ms;
+        // この追加でパーティションを切り替える必要があるかを、時計を進める前に決める
+        let elapsed_ms = monotonic_ms - self.monotonic_ms;
+        let next_logical_wall_ms = self.logical_wall_ms.saturating_add(elapsed_ms);
+        let next_active_partition_start_ms =
+            active_partition_start(next_logical_wall_ms, self.config.partition_ms);
+        let rotates = next_active_partition_start_ms > self.active_partition_start_ms;
         let row_group_target_bytes = self.config.row_group_target_bytes;
         let num_rows = input.num_rows();
-        let (key, reached_target) = match self.tables[index].open {
-            Some(sequence) => {
-                let key = SegmentKey {
-                    table,
-                    partition_start_ms,
-                    sequence,
-                };
-                let segment = self
-                    .segments
-                    .get_mut(&key)
-                    .expect("never fails: a table's open segment is always tracked");
-                let Phase::Open {
-                    encoder,
-                    row_group_started_at_ms,
-                } = &mut segment.phase
-                else {
-                    unreachable!(
-                        "never happens: a table's open segment is always in the open phase"
-                    );
-                };
-                let was_empty = encoder.buffered_rows() == 0;
-                input.append_to(encoder)?;
-                if was_empty {
-                    *row_group_started_at_ms = now_ms;
-                }
-                segment.rows += num_rows as u64;
-                // 行がない間は書き出さない。目安のサイズが 0 の場合に、行のない追加だけで
-                // 空のローグループを書き出そうとするのを防ぐ
-                let reached_target = encoder.buffered_rows() > 0
-                    && encoder.buffered_bytes() >= row_group_target_bytes;
-                (key, reached_target)
-            }
-            None => {
-                let entry = &mut self.tables[index];
-                let Some(sequence) = entry.next_sequence else {
-                    return Err(Error::SequenceExhausted { table });
-                };
-                // バッチを取り込めることと行があることを確かめてから、セグメントを開く。
-                // 拒否した追加や行のない追加で、行のないセグメントを残さないためである
-                let mut encoder = ParquetEncoder::new(entry.schema.clone(), self.config.encoder);
-                input.append_to(&mut encoder)?;
-                if num_rows == 0 {
-                    return Ok(());
-                }
-                let reached_target = encoder.buffered_bytes() >= row_group_target_bytes;
 
-                // 連番が上限に達した場合は、次に開くセグメントがないことを控える。
-                // 連番を巻き戻して使うと、確定済みのセグメントを上書きしてしまう
-                entry.next_sequence = sequence.checked_add(1);
-                entry.open = Some(sequence);
-                let key = SegmentKey {
-                    table,
-                    partition_start_ms,
-                    sequence,
-                };
-                // 開くだけではファイルを作らない。最初の書き込みを依頼するときに作成も依頼する
-                self.segments.insert(
-                    key,
-                    Segment {
-                        phase: Phase::Open {
-                            encoder,
-                            row_group_started_at_ms: now_ms,
-                        },
-                        created: false,
-                        pending_writes: 0,
-                        opened_at_ms: now_ms,
-                        rows: num_rows as u64,
-                        bytes: 0,
-                    },
-                );
-                (key, reached_target)
+        if !rotates && self.tables[index].open.is_some() {
+            // いまのパーティションのセグメントへ追加する。エンコーダーは検証に失敗しても
+            // 状態を変えないため、その場合は時計も進めずに返す
+            let key = self.tables[index]
+                .open
+                .expect("never fails: the open segment was just checked");
+            let segment = self
+                .segments
+                .get_mut(&key)
+                .expect("never fails: a table's open segment is always tracked");
+            let Phase::Open {
+                encoder,
+                row_group_started_at_ms,
+            } = &mut segment.phase
+            else {
+                unreachable!("never happens: a table's open segment is always in the open phase");
+            };
+            let was_empty = encoder.buffered_rows() == 0;
+            input.append_to(encoder)?;
+            if was_empty {
+                *row_group_started_at_ms = monotonic_ms;
             }
+            segment.rows += num_rows as u64;
+            // 行がない間は書き出さない。目安のサイズが 0 の場合に、行のない追加だけで
+            // 空のローグループを書き出そうとするのを防ぐ
+            let reached_target =
+                encoder.buffered_rows() > 0 && encoder.buffered_bytes() >= row_group_target_bytes;
+            self.record_monotonic(monotonic_ms);
+            if reached_target {
+                self.flush_row_group(key);
+            }
+            return Ok(());
+        }
+
+        // 新しいセグメントを開く。パーティションを切り替える場合は、このテーブルが新しい
+        // パーティションで使う連番を先に確かめ、バッチも先に検証する。ここで失敗すれば、
+        // 時計もローテーションも状態も変えない。行のないバッチはセグメントを開かないが、
+        // スキーマの検証だけは同じように行う
+        let next_sequence = if rotates {
+            self.recovered_next_sequences
+                .get(&(
+                    next_active_partition_start_ms,
+                    self.tables[index].name.clone(),
+                ))
+                .copied()
+                .unwrap_or(Some(0))
+        } else {
+            self.tables[index].next_sequence
         };
+        let Some(sequence) = next_sequence else {
+            return Err(Error::SequenceExhausted { table });
+        };
+        let mut encoder =
+            ParquetEncoder::new(self.tables[index].schema.clone(), self.config.encoder);
+        input.append_to(&mut encoder)?;
+        let reached_target = num_rows > 0 && encoder.buffered_bytes() >= row_group_target_bytes;
 
+        // ここから先は、検証で失敗しない
+        self.record_monotonic(monotonic_ms);
+        if rotates {
+            self.roll_partitions(next_active_partition_start_ms);
+        }
+        if num_rows == 0 {
+            return Ok(());
+        }
+
+        let entry = &mut self.tables[index];
+        entry.next_sequence = sequence.checked_add(1);
+        let key = SegmentKey {
+            table,
+            partition_start_ms: self.active_partition_start_ms,
+            sequence,
+        };
+        entry.open = Some(key);
+        self.segments.insert(
+            key,
+            Segment {
+                phase: Phase::Open {
+                    encoder,
+                    row_group_started_at_ms: monotonic_ms,
+                },
+                created: false,
+                pending_writes: 0,
+                opened_at_ms: monotonic_ms,
+                rows: num_rows as u64,
+                bytes: 0,
+            },
+        );
         if reached_target {
             self.flush_row_group(key);
         }
@@ -538,7 +553,7 @@ impl Engine {
         self.next_commit += 1;
 
         for index in 0..self.tables.len() {
-            if let Some(key) = self.open_segment_key(index) {
+            if let Some(key) = self.tables[index].open {
                 self.seal_segment(key);
             }
         }
@@ -571,19 +586,11 @@ impl Engine {
     ///
     /// - 依頼していない、または結果を受け取り済みの操作である ([`Error::UnknownOperation`])
     /// - 操作の種類に合わない形式の通知である ([`Error::UnexpectedEvent`])
+    /// - [`Event::Tick`] の単調時計が、前に受け付けた値より小さい
+    ///   ([`Error::MonotonicTimeWentBackwards`])
     pub fn handle_event(&mut self, event: Event) -> Result<(), Error> {
         match event {
-            Event::Tick { now_ms } => {
-                self.handle_tick(now_ms);
-                Ok(())
-            }
-            Event::TickWall {
-                monotonic_ms,
-                wall_ms,
-            } => {
-                self.handle_tick_with_wall(monotonic_ms, wall_ms);
-                Ok(())
-            }
+            Event::Tick { now_ms } => self.handle_tick(now_ms),
             Event::IoCompleted { operation } => self.handle_io_result(operation, true),
             Event::IoFailed { operation } => self.handle_io_result(operation, false),
             Event::Listed { operation, entries } => self.handle_listed(operation, entries),
@@ -610,7 +617,8 @@ impl Engine {
     /// 確定済みのセグメントの一覧を返す。
     ///
     /// 起動時に見つけた過去のセグメントと、このエンジンが公開したセグメントを含む。
-    /// 書き込み中のセグメントは含まない。
+    /// 書き込み中のセグメントは含まない。期限切れとして扱ったセグメントは、ディレクトリの
+    /// 物理的な削除が完了する前でも一覧から外れる (論理的に除外した時点で外れる)。
     pub fn segments(&self) -> &[SegmentInfo] {
         &self.sealed
     }
@@ -662,20 +670,49 @@ impl Engine {
         OperationId::new(id)
     }
 
-    /// 添字で指定したテーブルの、行の追加を受け付けているセグメントのキーを返す。
+    /// 単調時計を進め、その経過をロジカルウォールへ加える。
     ///
-    /// 開いているセグメントがない場合は `None` を返す。
+    /// 呼び出し側は、`monotonic_ms` が最後に受け付けた値以上であることを確かめていること。
+    fn record_monotonic(&mut self, monotonic_ms: u64) {
+        debug_assert!(
+            monotonic_ms >= self.monotonic_ms,
+            "never happens: callers check that monotonic time does not go backwards"
+        );
+        let elapsed_ms = monotonic_ms.saturating_sub(self.monotonic_ms);
+        self.monotonic_ms = monotonic_ms;
+        self.logical_wall_ms = self.logical_wall_ms.saturating_add(elapsed_ms);
+    }
+
+    /// ロジカルウォールが進んだ先のパーティションへ切り替える。
     ///
-    /// `index` はテーブルの一覧の範囲内でなければならない。
-    fn open_segment_key(&self, index: usize) -> Option<SegmentKey> {
-        let sequence = self.tables[index].open?;
-        let table = u32::try_from(index)
-            .expect("never fails: every table index was checked to fit in u32 on creation");
-        Some(SegmentKey {
-            table: TableId::new(table),
-            partition_start_ms: self.active_partition_start_ms,
-            sequence,
-        })
+    /// 開いているセグメントをすべて確定へ進めてから、アクティブパーティションを変える。
+    /// 新しいパーティションの連番は、復旧したセグメントがあればその続きから始める。
+    ///
+    /// `next_active_partition_start_ms` が現在のアクティブパーティション以下なら何もしない。
+    fn roll_partitions(&mut self, next_active_partition_start_ms: u64) {
+        if next_active_partition_start_ms <= self.active_partition_start_ms {
+            return;
+        }
+        for index in 0..self.tables.len() {
+            if let Some(key) = self.tables[index].open {
+                self.seal_segment(key);
+            }
+        }
+        self.active_partition_start_ms = next_active_partition_start_ms;
+        // 取り込み先は戻らないため、通り過ぎたパーティションの復旧連番は参照しない
+        while self.recovered_next_sequences.first_key_value().is_some_and(
+            |((partition_start_ms, _), _)| *partition_start_ms < next_active_partition_start_ms,
+        ) {
+            self.recovered_next_sequences.pop_first();
+        }
+        for table in &mut self.tables {
+            table.open = None;
+            table.next_sequence = self
+                .recovered_next_sequences
+                .get(&(next_active_partition_start_ms, table.name.clone()))
+                .copied()
+                .unwrap_or(Some(0));
+        }
     }
 
     /// 開いているセグメントのバッファをローグループとして書き出すよう依頼する。
@@ -714,7 +751,9 @@ impl Engine {
         let index = self
             .table_index(key.table)
             .expect("never fails: a segment always belongs to an existing table");
-        self.tables[index].open = None;
+        if self.tables[index].open == Some(key) {
+            self.tables[index].open = None;
+        }
 
         let segment = self
             .segments
@@ -773,22 +812,35 @@ impl Engine {
         });
     }
 
-    /// 時刻の経過を処理する。
+    /// 単調時計の進みを処理する。
     ///
-    /// 時間が経ったローグループの書き出しと、セグメントのローテーションを行う。
-    fn handle_tick(&mut self, now_ms: u64) {
-        // 時刻が巻き戻って通知されても、経過時間の計算が破綻しないようにする
-        self.now_ms = self.now_ms.max(now_ms);
+    /// ロジカルウォールを進めてパーティションを切り替え、経過時間によるローグループの
+    /// 書き出し、セグメントのローテーション、期限切れパーティションのドロップ、
+    /// 自動コンパクションを行う。単調時計が後退していればエラーを返し、状態は変化しない。
+    fn handle_tick(&mut self, now_ms: u64) -> Result<(), Error> {
+        if now_ms < self.monotonic_ms {
+            return Err(Error::MonotonicTimeWentBackwards {
+                last_ms: self.monotonic_ms,
+                now_ms,
+            });
+        }
+        self.record_monotonic(now_ms);
+        let next_active_partition_start_ms =
+            active_partition_start(self.logical_wall_ms, self.config.partition_ms);
+        self.roll_partitions(next_active_partition_start_ms);
         self.handle_tick_intervals();
+        self.expire_partitions();
+        self.start_expired_deletion();
+        self.start_automatic_compaction();
+        Ok(())
     }
 
-    /// 経過時間によるローグループの書き出し、セグメントのローテーション、
-    /// 自動コンパクションを行う。
+    /// 経過時間によるローグループの書き出しと、セグメントのローテーションを行う。
     fn handle_tick_intervals(&mut self) {
-        let now_ms = self.now_ms;
+        let now_ms = self.monotonic_ms;
 
         for index in 0..self.tables.len() {
-            let Some(key) = self.open_segment_key(index) else {
+            let Some(key) = self.tables[index].open else {
                 continue;
             };
             let segment = self
@@ -813,74 +865,52 @@ impl Engine {
                 self.flush_row_group(key);
             }
         }
-
-        // 設定されていれば、まとめられるセグメントがたまった時点でコンパクションを始める
-        if self.state == State::Ready && self.config.compaction_min_segments > 0 {
-            // 繰り返し動くため、大きなセグメントを丸ごと書き直し続けない選び方にする
-            self.start_compaction(self.config.compaction_min_segments, true, true);
-        }
     }
 
-    /// 実時刻と単調時計の進みを処理する。
-    ///
-    /// 実時刻だけが大きく進んだ場合でも、単調時計の進みと `max_wall_jump_ms` を超えて
-    /// パーティションの判定を進めない。アクティブパーティションが変わった場合は、開いている
-    /// セグメントをすべて確定へ進めてから、テーブルの連番を新しいパーティションのものへ切り替える。
-    fn handle_tick_with_wall(&mut self, monotonic_ms: u64, wall_ms: u64) {
-        // 起動時の実時刻が未設定なら、最初のティックの実時刻を基準にする
-        if self.wall_ms == 0 {
-            self.wall_ms = wall_ms;
-            self.logical_wall_ms = self.logical_wall_ms.max(wall_ms);
-        }
-        let monotonic_delta = monotonic_ms.saturating_sub(self.now_ms);
-        let allowed_advance = monotonic_delta.saturating_add(self.config.max_wall_jump_ms);
-        let effective_wall_ms = wall_ms.min(self.wall_ms.saturating_add(allowed_advance));
-        self.now_ms = self.now_ms.max(monotonic_ms);
-        self.wall_ms = self.wall_ms.max(effective_wall_ms);
-        self.logical_wall_ms = self.logical_wall_ms.max(effective_wall_ms);
-
-        let next_active = self.logical_wall_ms - (self.logical_wall_ms % self.config.partition_ms);
-        if next_active > self.active_partition_start_ms {
-            for index in 0..self.tables.len() {
-                if let Some(key) = self.open_segment_key(index) {
-                    self.seal_segment(key);
-                }
-            }
-            self.active_partition_start_ms = next_active;
-            for table in &mut self.tables {
-                table.open = None;
-                table.next_sequence = self
-                    .recovered_next_sequences
-                    .get(&(next_active, table.name.clone()))
-                    .copied()
-                    .unwrap_or(Some(0));
-            }
-        }
-
-        self.expire_partitions();
-        self.handle_tick_intervals();
-        self.start_expired_deletions();
-    }
-
-    /// 期限切れのパーティションを一覧から外し、削除待ちに積む。
-    fn expire_partitions(&mut self) {
-        let default_retention = self.config.retention.as_ref();
-        let logical_wall_ms = self.logical_wall_ms;
-        let tables = &self.tables;
-        if default_retention.is_none() && tables.iter().all(|table| table.retention.is_none()) {
+    /// 設定されていれば、まとめられるセグメントがたまった時点でコンパクションを始める。
+    fn start_automatic_compaction(&mut self) {
+        if self.state != State::Ready || self.config.compaction_min_segments == 0 {
             return;
         }
-        let active_partition_start_ms = self.active_partition_start_ms;
+        // 繰り返し動くため、大きなセグメントを丸ごと書き直し続けない選び方にする
+        self.start_compaction(self.config.compaction_min_segments, true, true);
+    }
+
+    /// 期限切れのパーティションを一覧から外し、削除待ちの末尾に積む。
+    ///
+    /// 期限切れの条件は、パーティションの終わりから保持期間以上ロジカルウォールが
+    /// 進んでいることに加え、このエンジンが起動してから保持期間と同じだけ単調時計が
+    /// 進んでいることである。後者の条件により、実時刻が大きく進んだ状態で再起動しても、
+    /// すぐには復旧したデータを失わない。稼働中に追記したデータは、前者の条件を満たすまでに
+    /// 後者の条件も満たすため、余分な猶予にはならない。
+    fn expire_partitions(&mut self) {
+        // 保持期間が設定されていなければ、確定済みのセグメントを走査する必要がない。
+        // また、起動してからの単調時計の経過が最も短い保持期間にも届いていなければ、
+        // どのパーティションも期限切れにならない
+        let Some(min_max_age_ms) = self.config.retention.min_max_age_ms() else {
+            return;
+        };
+        let elapsed_ms = self
+            .monotonic_ms
+            .saturating_sub(self.config.initial_monotonic_ms);
+        if elapsed_ms < min_max_age_ms {
+            return;
+        }
+
         let partition_ms = self.config.partition_ms;
+        let logical_wall_ms = self.logical_wall_ms;
+        let active_partition_start_ms = self.active_partition_start_ms;
         // 進行中のセグメントがあるパーティションは、そのセグメントが終わるまで削除しない。
         // `.tmp` を消すと、公開の途中の同期が失敗するためである
         let busy = self.busy_partitions();
-        let mut expired: BTreeMap<(u64, String), ExpiredPartition> = BTreeMap::new();
+        let mut expired: BTreeMap<(u64, String), PendingDrop> = BTreeMap::new();
         self.sealed.retain(|segment| {
-            let Some(max_age_ms) = retention_max_age_ms(tables, default_retention, &segment.table)
-            else {
+            let Some(max_age_ms) = self.config.retention.max_age_ms_for(&segment.table) else {
                 return true;
             };
+            if elapsed_ms < max_age_ms {
+                return true;
+            }
             let cutoff = logical_wall_ms.saturating_sub(max_age_ms);
             let partition_start_ms = segment.partition_start_ms;
             if partition_start_ms != active_partition_start_ms
@@ -889,9 +919,16 @@ impl Engine {
             {
                 let entry = expired
                     .entry((partition_start_ms, segment.table.clone()))
-                    .or_default();
+                    .or_insert_with(|| PendingDrop {
+                        table: segment.table.clone(),
+                        partition_start_ms,
+                        segments: 0,
+                        bytes: 0,
+                    });
                 entry.segments += 1;
-                entry.bytes += segment.num_bytes;
+                entry.bytes = entry.bytes.saturating_add(segment.num_bytes);
+                // ドロップ後に、コンパクションの対象から外した記録を残さない
+                self.compaction_skips.remove(&segment.path);
                 false
             } else {
                 true
@@ -906,85 +943,38 @@ impl Engine {
                 .any(|input| expired.contains_key(&(input.partition_start_ms, input.table.clone())))
         });
         if compaction_expired {
-            self.abort_compaction(None);
+            self.expire_compaction();
         }
-        for (key, count) in expired {
-            let entry = self.pending_expired.entry(key).or_default();
-            entry.segments += count.segments;
-            entry.bytes += count.bytes;
+        // 削除待ちの末尾に積む。失敗したものも同じように末尾へ戻すため、特定のパーティションが
+        // 後続を追い越し続けることはない
+        for (_, drop) in expired {
+            self.pending_drops.push_back(drop);
         }
     }
 
-    /// 削除待ちの期限切れパーティションから、最大 [`MAX_EXPIRED_REMOVALS_PER_TICK`] 個の
-    /// ディレクトリ削除を依頼する。
-    fn start_expired_deletions(&mut self) {
-        let busy = self.busy_partitions();
-        let limit = MAX_EXPIRED_REMOVALS_PER_TICK
-            .min(MAX_PENDING_PARTITION_DELETIONS.saturating_sub(self.pending_deletions.len()));
-        if limit == 0 {
+    /// 削除待ちの先頭のパーティションの、ディレクトリ削除を依頼する。
+    ///
+    /// 同時に依頼するのは 1 件だけである。完了を待たずに次のティックが届いても、依頼が
+    /// 積み上がり続けないようにするためである。失敗したパーティションは、結果を通知した
+    /// ときに待ち行列の末尾へ戻す。
+    /// 削除待ちに積んだ時点で追記先は別のパーティションに移り、一覧にもないため、
+    /// 同じディレクトリへの追記やコンパクションは始まらない。
+    fn start_expired_deletion(&mut self) {
+        if self.in_flight_drop.is_some() {
             return;
         }
-        let mut retries = 0;
-        for _ in 0..limit {
-            // 失敗したパーティションを先に、ただし 1 ティックの半分まで再試行する。
-            // 残りの枠は、まだ試していないパーティションに残す。
-            let prefer_retry = retries < MAX_PARTITION_DELETION_RETRIES_PER_TICK;
-            let next = self
-                .next_expired_deletion(&busy, prefer_retry)
-                .or_else(|| self.next_expired_deletion(&busy, !prefer_retry));
-            let Some(key) = next else {
-                break;
-            };
-            let Some(expired) = self.pending_expired.remove(&key) else {
-                break;
-            };
-            if expired.attempts > 0 {
-                retries += 1;
-            }
-            let (partition_start_ms, table) = key;
-            let path = partition_path::partition_directory(
-                &table,
-                self.config.partition_ms,
-                partition_start_ms,
-            );
-            let operation = self.new_operation(OperationKind::DeleteDirectory, 0);
-            self.pending_deletions.insert(
-                operation.get(),
-                PendingPartitionDeletion {
-                    table,
-                    partition_start_ms,
-                    segments: expired.segments,
-                    bytes: expired.bytes,
-                    attempts: expired.attempts,
-                },
-            );
-            self.actions
-                .push_back(Action::DeleteDirectory { operation, path });
-        }
-    }
-
-    /// 削除を依頼する期限切れパーティションを 1 つ選ぶ。
-    ///
-    /// `retry` が `true` の場合は失敗済みのものだけを、`false` の場合はまだ試していない
-    /// ものだけを対象にする。
-    fn next_expired_deletion(
-        &self,
-        busy: &BTreeSet<(u64, String)>,
-        retry: bool,
-    ) -> Option<(u64, String)> {
-        self.pending_expired
-            .iter()
-            .filter(|((partition_start_ms, table), _)| {
-                !busy.contains(&(*partition_start_ms, table.clone()))
-            })
-            .filter(|(_, expired)| (expired.attempts > 0) == retry)
-            .min_by(|left, right| {
-                left.1
-                    .attempts
-                    .cmp(&right.1.attempts)
-                    .then_with(|| left.0.cmp(right.0))
-            })
-            .map(|(key, _)| key.clone())
+        let Some(drop) = self.pending_drops.pop_front() else {
+            return;
+        };
+        let path = partition_path::partition_directory(
+            &drop.table,
+            self.config.partition_ms,
+            drop.partition_start_ms,
+        );
+        let operation = self.new_operation(OperationKind::DeleteDirectory, 0);
+        self.in_flight_drop = Some((operation.get(), drop));
+        self.actions
+            .push_back(Action::DeleteDirectory { operation, path });
     }
 
     /// 進行中のセグメントがあるパーティションの (開始時刻, テーブル名) を返す。
@@ -994,12 +984,7 @@ impl Engine {
     fn busy_partitions(&self) -> BTreeSet<(u64, String)> {
         self.segments
             .keys()
-            .map(|key| {
-                (
-                    key.partition_start_ms,
-                    self.tables[key.table.get() as usize].name.clone(),
-                )
-            })
+            .map(|key| (key.partition_start_ms, self.table_of(*key).name.clone()))
             .collect()
     }
 
@@ -1015,8 +1000,7 @@ impl Engine {
                     return Err(Error::UnexpectedEvent { operation });
                 }
                 self.operations.remove(&operation.get());
-                self.state = State::Failed;
-                self.notifications.push_back(Notification::RecoveryFailed);
+                self.fail_recovery(RecoveryFailure::ListFailed);
             }
             OperationKind::Cleanup => {
                 // 削除できなくても、次に起動したときに削除し直すため、結果は問わない
@@ -1024,33 +1008,32 @@ impl Engine {
             }
             OperationKind::DeleteDirectory => {
                 self.operations.remove(&operation.get());
-                let Some(removal) = self.pending_deletions.remove(&operation.get()) else {
+                let Some((in_flight, drop)) = self.in_flight_drop.take() else {
                     return Ok(());
                 };
+                debug_assert_eq!(
+                    in_flight,
+                    operation.get(),
+                    "never happens: only one directory deletion is in flight"
+                );
                 if succeeded {
                     self.notifications
                         .push_back(Notification::PartitionDropped {
-                            table: removal.table,
-                            partition_start_ms: removal.partition_start_ms,
-                            segments: removal.segments,
-                            bytes: removal.bytes,
+                            table: drop.table,
+                            partition_start_ms: drop.partition_start_ms,
+                            segments: drop.segments,
+                            bytes: drop.bytes,
                         });
                 } else {
-                    // 削除に失敗したパーティションは、次のティックで削除を依頼し直す。失敗も通知する
+                    // 削除に失敗したパーティションは、待ち行列の末尾へ戻す。失敗も通知する
                     self.notifications
                         .push_back(Notification::PartitionDropFailed {
-                            table: removal.table.clone(),
-                            partition_start_ms: removal.partition_start_ms,
-                            segments: removal.segments,
-                            bytes: removal.bytes,
+                            table: drop.table.clone(),
+                            partition_start_ms: drop.partition_start_ms,
+                            segments: drop.segments,
+                            bytes: drop.bytes,
                         });
-                    let entry = self
-                        .pending_expired
-                        .entry((removal.partition_start_ms, removal.table))
-                        .or_default();
-                    entry.segments += removal.segments;
-                    entry.bytes += removal.bytes;
-                    entry.attempts = removal.attempts.saturating_add(1);
+                    self.pending_drops.push_back(drop);
                 }
             }
             OperationKind::CompactionRead(generation) => {
@@ -1190,7 +1173,9 @@ impl Engine {
         let index = self
             .table_index(key.table)
             .expect("never fails: a segment always belongs to an existing table");
-        if self.tables[index].open == Some(key.sequence) {
+        // 同じ連番でもパーティションが違うセグメントの失敗で、新しいパーティションの
+        // 開いているセグメントを閉じてしまわないよう、キー全体を比べる
+        if self.tables[index].open == Some(key) {
             self.tables[index].open = None;
         }
 
@@ -1247,22 +1232,23 @@ impl Engine {
     }
 
     /// 起動時の復旧。
+    ///
+    /// 確定済みのセグメントはすべて一覧に残す。起動した実時刻の上で期限切れに見える
+    /// パーティションも、ここでは物理的にドロップしない。対象の数だけを
+    /// [`Notification::Ready`] で知らせ、実際のドロップは、そのエンジンが保持期間と
+    /// 同じだけ単調時計を進めた後の [`Event::Tick`] で行う。
     fn recover_hive(&mut self, entries: Vec<FileEntry>) -> Result<(), Error> {
-        let max_age_ms = self
-            .config
-            .retention
-            .as_ref()
-            .map(|retention| retention.max_age_ms);
         let partition_ms = self.config.partition_ms;
-        let mut deleted_incomplete_segments = 0;
-        let mut complete_segments: Vec<(SegmentInfo, u64)> = Vec::new();
+        let mut complete_segments = Vec::new();
+        let mut incomplete_paths = Vec::new();
         let mut next_sequences: BTreeMap<(u64, String), Option<u64>> = BTreeMap::new();
-        let mut max_existing: Option<u64> = None;
 
+        // すべてのパスを調べ終えるまでは、一覧に公開したりストレージの操作を依頼したりしない
         for entry in entries {
             let Some(parsed) = partition_path::parse_segment_path(&entry.path) else {
                 if partition_path::is_legacy_path(&entry.path) {
-                    return self.fail_recovery();
+                    self.fail_recovery(RecoveryFailure::LegacyLayout { path: entry.path });
+                    return Ok(());
                 }
                 continue;
             };
@@ -1271,111 +1257,110 @@ impl Engine {
             let sequence = parsed.sequence;
             let last_sequence = parsed.last_sequence;
             let incomplete = parsed.incomplete;
-            let table = parsed.table.to_string();
 
-            if parsed_partition_ms != partition_ms || partition_start_ms % partition_ms != 0 {
-                return self.fail_recovery();
-            }
-            max_existing = Some(match max_existing {
-                Some(current) => current.max(partition_start_ms),
-                None => partition_start_ms,
-            });
-
-            let next = next_sequences
-                .entry((partition_start_ms, table.clone()))
-                .or_insert(Some(0));
-            *next = match (*next, last_sequence.checked_add(1)) {
-                (Some(current), Some(candidate)) => Some(current.max(candidate)),
-                _ => None,
-            };
-
-            if incomplete {
-                let operation = self.new_operation(OperationKind::Cleanup, 0);
-                self.actions.push_back(Action::Delete {
-                    operation,
+            if parsed_partition_ms != partition_ms {
+                self.fail_recovery(RecoveryFailure::PartitionWidth {
                     path: entry.path,
+                    expected_ms: partition_ms,
+                    actual_ms: parsed_partition_ms,
                 });
-                deleted_incomplete_segments += 1;
+                return Ok(());
+            }
+            if partition_start_ms % partition_ms != 0 {
+                self.fail_recovery(RecoveryFailure::UnalignedPartition {
+                    path: entry.path,
+                    start_ms: partition_start_ms,
+                });
+                return Ok(());
+            }
+
+            let table = parsed.table.to_string();
+            // 追記先はロジカルウォールから決める。そこへ到達するまでは未来の連番を使わない
+            if partition_start_ms >= self.active_partition_start_ms {
+                let next = next_sequences
+                    .entry((partition_start_ms, table.clone()))
+                    .or_insert(Some(0));
+                *next = match (*next, last_sequence.checked_add(1)) {
+                    (Some(current), Some(candidate)) => Some(current.max(candidate)),
+                    _ => None,
+                };
+            }
+            if incomplete {
+                incomplete_paths.push(entry.path);
             } else {
-                complete_segments.push((
-                    SegmentInfo {
-                        path: entry.path,
-                        table,
-                        partition_ms,
-                        partition_start_ms,
-                        sequence,
-                        last_sequence,
-                        num_bytes: entry.size,
-                        num_rows: None,
-                    },
+                complete_segments.push(SegmentInfo {
+                    path: entry.path,
+                    table,
+                    partition_ms,
                     partition_start_ms,
-                ));
+                    sequence,
+                    last_sequence,
+                    num_bytes: entry.size,
+                    num_rows: None,
+                });
             }
         }
 
-        let initial_wall_ms = self.config.initial_wall_ms;
-        let initial_partition = initial_wall_ms - (initial_wall_ms % partition_ms);
-        let active_partition_start_ms =
-            initial_partition.max(max_existing.unwrap_or(initial_partition));
-        // 将来のパーティションが残っていても、ロジカルウォールは起動時の実時刻から始める。
-        // そうしないと、時計を戻して再起動しただけで保持期間内のデータを落としてしまう
-        let logical_wall_ms = initial_wall_ms;
-        self.active_partition_start_ms = active_partition_start_ms;
-        self.logical_wall_ms = logical_wall_ms;
-        self.wall_ms = logical_wall_ms;
+        let deleted_incomplete_segments = incomplete_paths.len();
+        for path in incomplete_paths {
+            let operation = self.new_operation(OperationKind::Cleanup, 0);
+            self.actions.push_back(Action::Delete { operation, path });
+        }
         self.recovered_next_sequences = next_sequences;
-
-        let mut pending_expired: BTreeMap<(u64, String), ExpiredPartition> = BTreeMap::new();
-        if let Some(max_age_ms) = max_age_ms {
-            let cutoff = logical_wall_ms.saturating_sub(max_age_ms);
-            for (segment, partition_start_ms) in complete_segments {
-                if partition_start_ms != active_partition_start_ms
-                    && partition_start_ms.saturating_add(partition_ms) <= cutoff
-                {
-                    let entry = pending_expired
-                        .entry((partition_start_ms, segment.table.clone()))
-                        .or_default();
-                    entry.segments += 1;
-                    entry.bytes += segment.num_bytes;
-                } else {
-                    self.sealed.push(segment);
-                }
-            }
-        } else {
-            for (segment, _) in complete_segments {
-                self.sealed.push(segment);
-            }
-        }
-        self.pending_expired = pending_expired;
-
+        self.sealed = complete_segments;
         let deleted_superseded_segments = self.delete_superseded_segments();
         self.sealed
             .sort_by(|left, right| left.path.cmp(&right.path));
 
+        // 期限切れに見える復旧データは、確定済みの一覧から外さずに集計だけする。
+        // 置き換え済みのセグメントを除いた一覧から数えるため、利用者が見る一覧と一致する
+        let (expiry_candidate_partitions, expiry_candidate_segments, expiry_candidate_bytes) =
+            self.expiry_candidates();
+
         self.state = State::Ready;
-        let expired_partitions = self.pending_expired.len();
-        let expired_segments = self
-            .pending_expired
-            .values()
-            .map(|entry| entry.segments)
-            .sum();
-        let expired_bytes = self.pending_expired.values().map(|entry| entry.bytes).sum();
         self.notifications.push_back(Notification::Ready {
             deleted_incomplete_segments,
             deleted_superseded_segments,
-            expired_partitions,
-            expired_segments,
-            expired_bytes,
+            expiry_candidate_partitions,
+            expiry_candidate_segments,
+            expiry_candidate_bytes,
         });
-        self.start_expired_deletions();
         Ok(())
     }
 
+    /// 起動した実時刻の上で、すでに期限切れに見えるパーティションの数を集計する。
+    ///
+    /// 物理的なドロップは行わず、[`Notification::Ready`] で知らせるためだけに使う。
+    /// アクティブパーティションは含めない。
+    fn expiry_candidates(&self) -> (usize, usize, u64) {
+        let partition_ms = self.config.partition_ms;
+        // 起動した実時刻だけを基準にする。単調時計の経過や再起動の猶予は考えない
+        let boot_wall_ms = self.config.initial_wall_ms;
+        let mut partitions: BTreeSet<(u64, String)> = BTreeSet::new();
+        let mut segments = 0usize;
+        let mut bytes = 0u64;
+        for segment in &self.sealed {
+            let Some(max_age_ms) = self.config.retention.max_age_ms_for(&segment.table) else {
+                continue;
+            };
+            if segment.partition_start_ms == self.active_partition_start_ms {
+                continue;
+            }
+            let cutoff = boot_wall_ms.saturating_sub(max_age_ms);
+            if segment.partition_start_ms.saturating_add(partition_ms) <= cutoff {
+                partitions.insert((segment.partition_start_ms, segment.table.clone()));
+                segments += 1;
+                bytes = bytes.saturating_add(segment.num_bytes);
+            }
+        }
+        (partitions.len(), segments, bytes)
+    }
+
     /// 復旧に失敗した状態にする。
-    fn fail_recovery(&mut self) -> Result<(), Error> {
+    fn fail_recovery(&mut self, reason: RecoveryFailure) {
         self.state = State::Failed;
-        self.notifications.push_back(Notification::RecoveryFailed);
-        Ok(())
+        self.notifications
+            .push_back(Notification::RecoveryFailed { reason });
     }
 }
 
@@ -1450,17 +1435,17 @@ impl core::fmt::Debug for Engine {
         // バッファリングしているデータ本体は巨大になりうるため、要約だけを出力する
         f.debug_struct("Engine")
             .field("state", &self.state)
-            .field("now_ms", &self.now_ms)
+            .field("monotonic_ms", &self.monotonic_ms)
             .field("active_partition_start_ms", &self.active_partition_start_ms)
             .field("partition_ms", &self.config.partition_ms)
             .field("logical_wall_ms", &self.logical_wall_ms)
-            .field("wall_ms", &self.wall_ms)
             .field("tables", &self.tables.len())
             .field("active_segments", &self.segments.len())
             .field("pending_operations", &self.operations.len())
             .field("pending_io_bytes", &self.pending_io_bytes)
             .field("sealed_segments", &self.sealed.len())
             .field("compacting", &self.compaction.is_some())
+            .field("pending_drops", &self.pending_drops.len())
             .finish_non_exhaustive()
     }
 }

@@ -7,13 +7,22 @@ import { AsyncDuckDB, DuckDBDataProtocol, VoidLogger } from "@duckdb/duckdb-wasm
 import type { AsyncDuckDBConnection } from "@duckdb/duckdb-wasm";
 import duckdbWasmUrl from "@duckdb/duckdb-wasm/dist/duckdb-eh.wasm?url";
 import duckdbWorkerUrl from "@duckdb/duckdb-wasm/dist/duckdb-browser-eh.worker.js?url";
-import { Store } from "@shiguredo/ake";
-import type { DroppedRows, JsonSchema, SegmentInfo, StorageStatus, Table } from "@shiguredo/ake";
+import { openStore as openConfiguredStore } from "@ake/open-store";
+import { Store, isStoreRetentionConflictError } from "@shiguredo/ake";
+import type {
+  DroppedRows,
+  JsonSchema,
+  SegmentInfo,
+  Snapshot,
+  StorageStatus,
+  Table,
+} from "@shiguredo/ake";
 import { EngineRunner, OpfsStorage, loadWasm } from "@shiguredo/ake/api";
 import type { EngineOptions, StorageBackend } from "@shiguredo/ake/api";
 
 import type {
   AkeTestApi,
+  HeldSnapshotRead,
   LowLevelDrop,
   LowLevelDropFailure,
   LowLevelOptions,
@@ -25,7 +34,7 @@ import type {
   QueryValue,
   RetentionDropSummary,
   SegmentSummary,
-  StartupDropsSummary,
+  StartupExpiryCandidatesSummary,
   StoreTestOptions,
   WebRtcCollectOptions,
   WebRtcTally,
@@ -105,14 +114,15 @@ let store: Store | undefined;
 /** 保存できずに捨てた行数の合計 */
 let droppedRows = 0;
 
-/** テーブルの作成に失敗したときの通知 */
-let tableErrors: { name: string; message: string }[] = [];
-
 /** 期限切れで削除したパーティションの一覧 */
 let retentionDrops: RetentionDropSummary[] = [];
 
-/** 起動時にドロップ待ちだった期限切れデータの概要 */
-let startupDropsState: StartupDropsSummary = { partitions: 0, segments: 0, bytes: "0" };
+/** 起動時に期限切れに見えるが、猶予中で残っているデータの概要 */
+let startupExpiryCandidatesState: StartupExpiryCandidatesSummary = {
+  partitions: 0,
+  segments: 0,
+  bytes: "0",
+};
 
 /** 低レベル API のエンジン */
 let lowLevelRunner: EngineRunner | undefined;
@@ -199,6 +209,15 @@ let lowLevelSegmentFailures: LowLevelSegmentFailure[] = [];
 /** 低レベル API のストレージ。失敗する操作を切り替えるために保持する */
 let lowLevelStorage: FailingStorage | undefined;
 
+/** 低レベル API へ最後に通知した単調時計 */
+let lowLevelMonotonicMs = 0;
+
+/** ストアを閉じた後も保持する、確定済みセグメントの一覧 */
+let heldSnapshot: Snapshot | undefined;
+
+/** ストアを閉じた後も操作を試すために保持する、テーブル */
+let heldSampleTable: Table<typeof SAMPLE_SCHEMA> | undefined;
+
 /** 行を保存できずに捨てた理由。知らされた順に並ぶ */
 const droppedReasons: string[] = [];
 
@@ -231,6 +250,19 @@ function sleep(durationMs: number): Promise<void> {
   const { promise, resolve } = Promise.withResolvers<void>();
   setTimeout(resolve, durationMs);
   return promise;
+}
+
+/** Promise が一定の時間内に解決しなければ失敗させる */
+async function withTimeout<Value>(promise: Promise<Value>, timeoutMs: number): Promise<Value> {
+  const { promise: expired, reject } = Promise.withResolvers<never>();
+  const timer = setTimeout(() => {
+    reject(new Error("timed out reading the held snapshot"));
+  }, timeoutMs);
+  try {
+    return await Promise.race([promise, expired]);
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 /** DuckDB-Wasm を初期化する */
@@ -508,9 +540,9 @@ async function openLowLevel(options: LowLevelOptions): Promise<void> {
     compression: "zstd",
     statistics: true,
     partitionMs: options.partitionMs,
-    initialWallMs: options.initialWallMs,
-    retentionMaxAgeMs: options.retentionMaxAgeMs,
-    maxWallJumpMs: options.maxWallJumpMs ?? 60_000,
+    // exactOptionalPropertyTypes のため、指定がある場合だけ渡す
+    ...(options.initialClock === undefined ? {} : { initialClock: options.initialClock }),
+    ...(options.retention === undefined ? {} : { retention: options.retention }),
   };
   lowLevelDrops = [];
   lowLevelFailures = [];
@@ -550,12 +582,14 @@ async function openLowLevel(options: LowLevelOptions): Promise<void> {
   );
   runner.createTable("low", [{ name: "value", type: "int64", nullable: false }]);
   lowLevelRunner = runner;
+  // 時計の起点を省略した場合は、エンジンが起動時に取得した単調時計より後の値から始める
+  lowLevelMonotonicMs = options.initialClock?.monotonicMs ?? performance.now();
 }
 
 /** 低レベル API のテーブルへ行を追加する */
 function appendLowLevelRows(count: number): Promise<void> {
   const values = BigInt64Array.from({ length: count }, (_, index) => BigInt(index));
-  const status = requireLowLevel().append("low", [{ type: "int64", values }]);
+  const status = requireLowLevel().append("low", [{ type: "int64", values }], lowLevelMonotonicMs);
   if (status !== "ok") {
     throw new Error(`low level append was rejected: status=${status}`);
   }
@@ -568,9 +602,10 @@ async function commitLowLevel(): Promise<void> {
 }
 
 /** 低レベル API へ時刻を通知し、I/O を進める */
-async function tickLowLevel(monotonicMs: number, wallMs: number): Promise<void> {
+async function tickLowLevel(monotonicMs: number): Promise<void> {
   const runner = requireLowLevel();
-  runner.tick(monotonicMs, wallMs);
+  runner.tick(monotonicMs);
+  lowLevelMonotonicMs = monotonicMs;
   await runner.pump();
 }
 
@@ -628,31 +663,20 @@ async function closeLowLevel(): Promise<void> {
 
 const api: AkeTestApi = {
   async openStore(options: StoreTestOptions): Promise<void> {
+    // すでに開いているストアを、別のストアで誤って上書きしないようにする
+    if (store !== undefined) {
+      throw new Error("store is already open in the test page");
+    }
     retentionDrops = [];
-    tableErrors = [];
-    // リテンションを指定するテストは、短いパーティション幅でドロップを観測する。
-    // 指定が無いテストは既定の 1 時間を使う。
-    const internal = {
-      ...options,
-      partitionMs: options.partitionMs ?? (options.retention === undefined ? 3_600_000 : 500),
-    };
-    // 内部設定は第 2 引数だけに渡す。公開引数に混ぜると Store.open が拒否する
-    const { directory, retention } = options;
-    const opened = await Store.open(
-      retention === undefined ? { directory } : { directory, retention },
-      internal,
-    );
-    startupDropsState = {
-      partitions: opened.startupDrops.partitions,
-      segments: opened.startupDrops.segments,
-      bytes: opened.startupDrops.bytes.toString(),
+    const opened = await openConfiguredStore(options);
+    startupExpiryCandidatesState = {
+      partitions: opened.startupExpiryCandidates.partitions,
+      segments: opened.startupExpiryCandidates.segments,
+      bytes: opened.startupExpiryCandidates.bytes.toString(),
     };
     opened.onDropped = (dropped: DroppedRows): void => {
       droppedRows += dropped.rows;
       droppedReasons.push(dropped.reason);
-    };
-    opened.onTableError = (failed): void => {
-      tableErrors.push({ name: failed.name, message: failed.message });
     };
     opened.onRetentionDrop = (dropped): void => {
       retentionDrops.push({
@@ -663,6 +687,20 @@ const api: AkeTestApi = {
       });
     };
     store = opened;
+  },
+
+  async openStoreError(options: StoreTestOptions): Promise<string> {
+    // 開いたストアを閉じるだけのために使い、開いているストアの状態には触れない
+    let opened: Store | undefined;
+    try {
+      opened = await openConfiguredStore(options);
+    } catch (error) {
+      const name = error instanceof Error ? error.name : "Error";
+      const message = error instanceof Error ? error.message : String(error);
+      return `${name}|${String(isStoreRetentionConflictError(error))}|${message}`;
+    }
+    await opened.close();
+    return "";
   },
 
   async closeStore(): Promise<void> {
@@ -678,37 +716,13 @@ const api: AkeTestApi = {
     return Store.storageStatus();
   },
 
-  appendSampleRows(tableName: string, start: number, count: number, useBatch: boolean): void {
-    const table = requireStore().table(tableName, SAMPLE_SCHEMA);
-    const rows = Array.from({ length: count }, (_, offset) => sampleRow(start + offset));
-    if (!useBatch) {
-      for (const row of rows) {
-        table.append(row);
-      }
-      return;
-    }
-    table.appendBatch({
-      sequence: BigInt64Array.from(rows, (row) => row.sequence),
-      timestamp_ns: BigInt64Array.from(rows, (row) => row.timestamp_ns),
-      sample_rate: Int32Array.from(rows, (row) => row.sample_rate),
-      rms: Float32Array.from(rows, (row) => row.rms),
-      clock_drift: Float64Array.from(rows, (row) => row.clock_drift),
-      vad: rows.map((row) => row.vad),
-      kind: rows.map((row) => row.kind),
-      payload: rows.map((row) => row.payload),
-    });
-  },
-
-  appendSampleRowsWithRetention(
+  async appendSampleRows(
     tableName: string,
     start: number,
     count: number,
     useBatch: boolean,
-    retentionMaxAgeMs: number,
-  ): void {
-    const table = requireStore().table(tableName, SAMPLE_SCHEMA, {
-      retention: { maxAgeMs: retentionMaxAgeMs },
-    });
+  ): Promise<void> {
+    const table = await requireStore().table(tableName, SAMPLE_SCHEMA);
     const rows = Array.from({ length: count }, (_, offset) => sampleRow(start + offset));
     if (!useBatch) {
       for (const row of rows) {
@@ -728,8 +742,13 @@ const api: AkeTestApi = {
     });
   },
 
-  appendNullableRows(tableName: string, start: number, count: number, useBatch: boolean): void {
-    const table = requireStore().table(tableName, NULLABLE_SCHEMA);
+  async appendNullableRows(
+    tableName: string,
+    start: number,
+    count: number,
+    useBatch: boolean,
+  ): Promise<void> {
+    const table = await requireStore().table(tableName, NULLABLE_SCHEMA);
     const rows = Array.from({ length: count }, (_, offset) => nullableRow(start + offset));
     if (!useBatch) {
       for (const row of rows) {
@@ -750,8 +769,12 @@ const api: AkeTestApi = {
     });
   },
 
-  appendLargePayloadRows(tableName: string, count: number, payloadSize: number): void {
-    const table = requireStore().table(tableName, LARGE_PAYLOAD_SCHEMA);
+  async appendLargePayloadRows(
+    tableName: string,
+    count: number,
+    payloadSize: number,
+  ): Promise<void> {
+    const table = await requireStore().table(tableName, LARGE_PAYLOAD_SCHEMA);
     const rows = Array.from({ length: count }, (_, index) => ({
       sequence: BigInt(index),
       payload: largePayload(index, payloadSize),
@@ -762,21 +785,8 @@ const api: AkeTestApi = {
     });
   },
 
-  appendJsonTexts(tableName: string, texts: readonly string[]): void {
-    const table = requireStore().jsonTable(tableName, JSON_SCHEMA);
-    for (const text of texts) {
-      table.appendJson(text);
-    }
-  },
-
-  appendJsonTextsWithRetention(
-    tableName: string,
-    texts: readonly string[],
-    retentionMaxAgeMs: number,
-  ): void {
-    const table = requireStore().jsonTable(tableName, JSON_SCHEMA, {
-      retention: { maxAgeMs: retentionMaxAgeMs },
-    });
+  async appendJsonTexts(tableName: string, texts: readonly string[]): Promise<void> {
+    const table = await requireStore().jsonTable(tableName, JSON_SCHEMA);
     for (const text of texts) {
       table.appendJson(text);
     }
@@ -799,17 +809,62 @@ const api: AkeTestApi = {
     }
   },
 
+  async holdSnapshot(): Promise<number> {
+    heldSnapshot = await requireStore().snapshot();
+    return heldSnapshot.segments.length;
+  },
+
+  async readHeldSnapshot(): Promise<HeldSnapshotRead> {
+    const snapshot = heldSnapshot;
+    heldSnapshot = undefined;
+    if (snapshot === undefined) {
+      throw new Error("snapshot is not held");
+    }
+    const [segment] = snapshot.segments;
+    try {
+      if (segment === undefined) {
+        return { segments: 0, read: "missing" };
+      }
+      // 閉じたストアの一覧からファイルを取得しようとした場合に、待ち続けないようにする
+      await withTimeout(snapshot.getFile(segment), 5000);
+      return { segments: snapshot.segments.length, read: "returned" };
+    } catch (error) {
+      return {
+        segments: snapshot.segments.length,
+        read: error instanceof Error ? error.message : String(error),
+      };
+    } finally {
+      await snapshot.close();
+    }
+  },
+
+  async holdSampleTable(tableName: string): Promise<void> {
+    heldSampleTable = await requireStore().table(tableName, SAMPLE_SCHEMA);
+  },
+
+  appendHeldTableRow(): string {
+    const table = heldSampleTable;
+    if (table === undefined) {
+      throw new Error("held table is not set");
+    }
+    try {
+      table.append(sampleRow(0));
+      return "";
+    } catch (error) {
+      return error instanceof Error ? error.message : String(error);
+    }
+  },
+
   retentionDrops(): readonly RetentionDropSummary[] {
     return retentionDrops;
   },
 
-  startupDrops(): StartupDropsSummary {
-    return startupDropsState;
+  retentionMaxAgeMs(): number | undefined {
+    return requireStore().retention?.maxAgeMs;
   },
 
-  /** テーブルの作成に失敗したときの通知を返す */
-  tableErrors(): readonly { readonly name: string; readonly message: string }[] {
-    return tableErrors;
+  startupExpiryCandidates(): StartupExpiryCandidatesSummary {
+    return startupExpiryCandidatesState;
   },
 
   async queryHive(options: QueryHiveOptions): Promise<QueryRow[]> {
@@ -939,7 +994,7 @@ const api: AkeTestApi = {
   },
 
   async collectWebRtcStats(options: WebRtcCollectOptions): Promise<WebRtcTally> {
-    const table = requireStore().table("webrtc-stats", WEBRTC_STATS_SCHEMA);
+    const table = await requireStore().table("webrtc-stats", WEBRTC_STATS_SCHEMA);
 
     // 同じページの中で 2 つの接続をつなぐ (ループバック)
     const caller = new RTCPeerConnection();

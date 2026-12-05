@@ -11,7 +11,7 @@ use ake::json::{JsonColumn, JsonMapping, JsonType, TimestampFormat};
 use wasm_bindgen::JsError;
 use wasm_bindgen::prelude::wasm_bindgen;
 
-use crate::engine::{Engine, js_error, retention_from_milliseconds};
+use crate::engine::{Engine, js_error, to_milliseconds};
 use crate::kind::{AppendOutcome, JsonColumnType};
 use crate::table::for_each_value;
 
@@ -62,18 +62,12 @@ impl Engine {
     ///
     /// 成功しても失敗しても、組み立て中の対応は空になる。
     #[wasm_bindgen(js_name = createJsonTable)]
-    pub fn create_json_table(
-        &mut self,
-        name: &str,
-        payload: String,
-        retention_max_age_ms: Option<f64>,
-    ) -> Result<u32, JsError> {
+    pub fn create_json_table(&mut self, name: &str, payload: String) -> Result<u32, JsError> {
         let columns = core::mem::take(&mut self.json_columns);
         let mapping = JsonMapping::new(columns, payload).map_err(js_error)?;
-        let retention = retention_from_milliseconds(retention_max_age_ms)?;
         let table = self
             .engine
-            .create_table_with_retention(name, mapping.schema().clone(), retention)
+            .create_table(name, mapping.schema().clone())
             .map_err(js_error)?;
         self.json_tables.insert(table.get(), mapping);
         Ok(table.get())
@@ -84,6 +78,7 @@ impl Engine {
     /// - `table`: [`Engine::create_json_table`] で作ったテーブルの ID
     /// - `data`: すべてのテキストを順に連結した UTF-8 のバイト列
     /// - `lengths`: テキストごとの長さ (バイト) の並び
+    /// - `monotonic_ms`: 起動時と同じ時計で取得した単調時刻
     ///
     /// 行にできなかったテキストは取り込まず、残りのテキストだけを追加する。
     /// 取り込まなかったテキストは、[`Engine::json_rejected_count`] などで読み出せる。
@@ -100,8 +95,10 @@ impl Engine {
         table: u32,
         data: &[u8],
         lengths: &[u32],
+        monotonic_ms: f64,
     ) -> Result<AppendOutcome, JsError> {
         self.json_rejected.clear();
+        let monotonic_ms = to_milliseconds(monotonic_ms, "monotonicMs")?;
         let Some(mapping) = self.json_tables.get(&table) else {
             return Err(JsError::new(&format!(
                 "table does not take json: id={table}"
@@ -126,7 +123,7 @@ impl Engine {
         }
         match self
             .engine
-            .append_owned(TableId::new(table), batch.finish())
+            .append_owned(TableId::new(table), batch.finish(), monotonic_ms)
         {
             Ok(()) => Ok(AppendOutcome::Appended),
             Err(Error::Backpressure { .. }) => Ok(AppendOutcome::Backpressure),

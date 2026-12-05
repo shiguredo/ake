@@ -47,8 +47,8 @@ test("低レベル API で Hive パス、コンパクション、期限切れド
   await page.evaluate((options) => window.akeTest.openLowLevel(options), {
     directory,
     partitionMs: 500,
-    initialWallMs: 0,
-    retentionMaxAgeMs: 500,
+    initialClock: { wallMs: 0, monotonicMs: 0 },
+    retention: { maxAgeMs: 500 },
   });
 
   await page.evaluate(() => window.akeTest.appendLowLevelRows(2));
@@ -76,7 +76,7 @@ test("低レベル API で Hive パス、コンパクション、期限切れド
   assert.equal(merged[0]?.rows, "4");
 
   const initialPath = merged[0]?.path ?? "";
-  await page.evaluate(() => window.akeTest.tickLowLevel(2000, 2000));
+  await page.evaluate(() => window.akeTest.tickLowLevel(2000));
   const result = await waitUntil(
     "低レベル API の期限切れドロップ",
     async () => {

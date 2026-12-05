@@ -3,6 +3,8 @@
 //! 行の追加・時刻の経過・コミット・コンパクション・I/O の成功と失敗・異常終了からの
 //! 再起動を無作為に並べ、追加した行の行き先 (公開された・失われた) が常に説明できることを
 //! 確かめる。コンパクションを挟んでも、公開された行が失われず、重複もしないことを確かめる。
+//! リテンションを有効にした場合は、保持期間を過ぎたパーティションだけがドロップされ、
+//! 保持期間内の行はドロップされないことを、公開 API の通知とストレージの内容から確かめる。
 
 use std::cell::Cell as Counter;
 use std::collections::{BTreeMap, BTreeSet};
@@ -36,35 +38,60 @@ const OPERATION_WEIGHTS: [u32; 7] = [6, 3, 2, 10, 1, 2, 1];
 struct Accounting {
     /// エンジンが受け付けた行数。
     appended: u64,
-    /// 公開されたセグメントに含まれる行数。
+    /// いまも残っている、公開されたセグメントに含まれる行数。
     sealed: u64,
-    /// 失われた行数 (セグメントの破棄と、異常終了の時点で公開されていなかった行)。
+    /// リテンションのドロップで失われた行数。
+    dropped: u64,
+    /// I/O の失敗と、異常終了の時点で公開されていなかったことで失われた行数。
     lost: u64,
+}
+
+/// 公開を見届けたセグメントの、試験側で覚えておく内容。
+#[derive(Debug, Clone, Copy)]
+struct PublishedSegment {
+    /// テーブルの位置。
+    table: usize,
+    /// パーティションの開始時刻 (エポックミリ秒)。
+    partition_start_ms: u64,
+    /// セグメントの最初の連番。まとめたセグメントでは、範囲の最初である。
+    sequence: u64,
+    /// 行数。
+    rows: u64,
 }
 
 /// エンジンと、その外側の世界 (ストレージと検証用の集計)。
 struct World {
     engine: Engine,
     storage: MemoryStorage,
+    /// エンジンへ渡した設定。再起動のたびに、時計の起点だけを書き換える。
+    config: EngineConfig,
     tables: Vec<TableId>,
     accounting: [Accounting; 2],
     /// 次に追加する行の通し番号 (テーブルごと)。
     next_ids: [i64; 2],
     /// 完了を待っているコミットと、依頼した時点で受け付け済みだった行数の合計。
     commits: BTreeMap<CommitId, u64>,
-    /// 確定済みのセグメントのパスと、その行数。
+    /// 公開を見届けたセグメントのパスと、その内容。
     ///
     /// コンパクションで置き換えられたセグメントは取り除き、書き直したセグメントを加える。
+    /// リテンションでドロップしたセグメントも取り除く。
     /// 再起動した後のエンジンは過去のセグメントの行数を知らないため、ここで覚えておく。
-    sealed_rows: BTreeMap<String, u64>,
+    published: BTreeMap<String, PublishedSegment>,
     /// I/O の失敗を通知したファイルのパス。
     ///
     /// 失敗した後の内容は不定とみなし、同じファイルへの依頼済みの書き込みも失敗させる。
     broken: BTreeSet<String>,
+    /// この試験シナリオの単調時計の現在値 (ミリ秒)。前へは進めない。
     now_ms: u64,
+    /// いまのエンジンを起動したときの単調時計の値 (ミリ秒)。
+    boot_monotonic_ms: u64,
+    /// いまのエンジンを起動したときの実時刻 (エポックミリ秒)。ロジカルウォールの起点である。
+    boot_wall_ms: u64,
     completed_commits: usize,
     failed_commits: usize,
     failed_segments: usize,
+    /// リテンションでドロップしたパーティションの数。
+    dropped_partitions: usize,
     deleted_incomplete_segments: usize,
     /// 再起動時に削除を依頼された、置き換え済みのセグメントの数。
     deleted_superseded_segments: usize,
@@ -84,16 +111,20 @@ impl World {
         let mut world = Self {
             engine: Engine::new(config.clone())?,
             storage: MemoryStorage::new(),
+            config: config.clone(),
             tables: Vec::new(),
             accounting: [Accounting::default(); 2],
             next_ids: [0; 2],
             commits: BTreeMap::new(),
-            sealed_rows: BTreeMap::new(),
+            published: BTreeMap::new(),
             broken: BTreeSet::new(),
-            now_ms: 0,
+            now_ms: config.initial_monotonic_ms,
+            boot_monotonic_ms: config.initial_monotonic_ms,
+            boot_wall_ms: config.initial_wall_ms,
             completed_commits: 0,
             failed_commits: 0,
             failed_segments: 0,
+            dropped_partitions: 0,
             deleted_incomplete_segments: 0,
             deleted_superseded_segments: 0,
             completed_compactions: 0,
@@ -103,6 +134,45 @@ impl World {
         };
         world.recover()?;
         Ok(world)
+    }
+
+    /// 単調時計を、この試験シナリオの現在値まで進める。
+    fn tick(&mut self) -> noprop::TestResult {
+        self.engine.handle_event(Event::Tick {
+            now_ms: self.now_ms,
+        })?;
+        Ok(())
+    }
+
+    /// 削除が依頼された時点で、そのパーティションの行がすべて最低保持期間を過ぎていることを、
+    /// この試験が独立に進めた単調時計から確かめる。行はパーティションの終わりより前に
+    /// 受理されるため、終わりから保持期間を引いた値がロジカルウォールを越えていればよい。
+    fn assert_partition_may_be_dropped(&self, directory: &str) -> noprop::TestResult {
+        let segment = self
+            .published
+            .iter()
+            .find(|(path, _)| path.starts_with(&format!("{directory}/")))
+            .map(|(_, segment)| *segment)
+            .ok_or_else(|| format!("公開済みのセグメントがない: {directory}"))?;
+        let table = TABLE_NAMES[segment.table];
+        let max_age_ms = self
+            .config
+            .retention
+            .table_max_age_ms
+            .get(table)
+            .copied()
+            .or(self.config.retention.max_age_ms)
+            .ok_or_else(|| format!("保持期間のないテーブルの削除が依頼された: {directory}"))?;
+        assert!(
+            // 起動からの経過とロジカルウォールは、エンジンではなく、この試験が進めた
+            // 単調時計と、この試験が渡した起動時の実時刻から計算する
+            self.now_ms - self.boot_monotonic_ms >= max_age_ms
+                && segment.partition_start_ms + self.config.partition_ms
+                    <= (self.boot_wall_ms + (self.now_ms - self.boot_monotonic_ms))
+                        .saturating_sub(max_age_ms),
+            "保持期間を過ぎていないか、起動からの経過が足りないパーティションの削除が依頼された: {directory}"
+        );
+        Ok(())
     }
 
     /// 起動時の復旧を最後まで進め、テーブルを作る。
@@ -120,21 +190,24 @@ impl World {
             .storage
             .files
             .keys()
-            .filter(|path| !path.ends_with(".tmp") && !self.sealed_rows.contains_key(*path))
+            .filter(|path| !path.ends_with(".tmp") && !self.published.contains_key(*path))
             .count();
         let list = self.engine.poll_action().ok_or("列挙が依頼されていない")?;
         assert!(matches!(list, Action::List { .. }));
         let event = self.storage.execute(list);
         self.engine.handle_event(event)?;
-        assert_eq!(
-            self.engine.poll_notification(),
-            Some(Notification::Ready {
-                deleted_incomplete_segments: incomplete,
-                deleted_superseded_segments: superseded,
-                expired_partitions: 0,
-                expired_segments: 0,
-                expired_bytes: 0,
-            }),
+        // 期限切れに見える復旧データの数は、既存の単体テストで確かめている。
+        // ここでは、残っていたファイルの数と、削除を依頼した数が一致することだけを見る
+        assert!(
+            matches!(
+                self.engine.poll_notification(),
+                Some(Notification::Ready {
+                    deleted_incomplete_segments,
+                    deleted_superseded_segments,
+                    ..
+                }) if deleted_incomplete_segments == incomplete
+                    && deleted_superseded_segments == superseded
+            ),
             "残っていたファイルの数と、削除を依頼した数が一致しない"
         );
         self.deleted_incomplete_segments += incomplete;
@@ -146,7 +219,7 @@ impl World {
             .iter()
             .map(|segment| segment.path.as_str())
             .collect();
-        let known: BTreeSet<&str> = self.sealed_rows.keys().map(String::as_str).collect();
+        let known: BTreeSet<&str> = self.published.keys().map(String::as_str).collect();
         assert_eq!(
             listed, known,
             "起動時の一覧が、公開を見届けたセグメントと一致しない"
@@ -177,7 +250,7 @@ impl World {
             columns.push(text);
         }
         let batch = ColumnBatch::new(columns)?;
-        match self.engine.append(self.tables[table], &batch) {
+        match self.engine.append(self.tables[table], &batch, self.now_ms) {
             Ok(()) => {
                 self.next_ids[table] += rows as i64;
                 self.accounting[table].appended += rows as u64;
@@ -194,11 +267,11 @@ impl World {
         self.accounting.iter().map(|table| table.appended).sum()
     }
 
-    /// 行き先が決まった (公開された、または失われた) 行数の合計を返す。
+    /// 行き先が決まった (公開された、ドロップされた、または失われた) 行数の合計を返す。
     fn settled_rows(&self) -> u64 {
         self.accounting
             .iter()
-            .map(|table| table.sealed + table.lost)
+            .map(|table| table.sealed + table.dropped + table.lost)
             .sum()
     }
 
@@ -234,6 +307,20 @@ impl World {
         };
         if matches!(action, Action::Read { .. }) {
             // 読み込みの失敗は、確定済みのセグメントの内容を変えない
+            if fail {
+                self.engine.handle_event(Event::IoFailed { operation })?;
+            } else {
+                let event = self.storage.execute(action);
+                self.engine.handle_event(event)?;
+            }
+            return Ok(true);
+        }
+        if matches!(action, Action::DeleteDirectory { .. }) {
+            if let Action::DeleteDirectory { path, .. } = &action {
+                self.assert_partition_may_be_dropped(path)?;
+            }
+            // ディレクトリの削除はファイルの内容を変えない。失敗を通知しても、あとで
+            // 再試行できるように内容はそのままにしておく
             if fail {
                 self.engine.handle_event(Event::IoFailed { operation })?;
             } else {
@@ -291,8 +378,16 @@ impl World {
                         segment.path
                     );
                     assert!(
-                        self.sealed_rows
-                            .insert(segment.path.clone(), rows)
+                        self.published
+                            .insert(
+                                segment.path.clone(),
+                                PublishedSegment {
+                                    table,
+                                    partition_start_ms: segment.partition_start_ms,
+                                    sequence: segment.sequence,
+                                    rows,
+                                },
+                            )
                             .is_none(),
                         "同じパスのセグメントが 2 度公開された: {}",
                         segment.path
@@ -308,10 +403,11 @@ impl World {
                     // 書き直したセグメントの行数は、置き換えたセグメントの行数の合計と一致する
                     let mut rows = 0;
                     for input in &replaced {
-                        rows += self
-                            .sealed_rows
+                        let published = self
+                            .published
                             .remove(&input.path)
                             .expect("置き換えたセグメントは、公開を見届けたものである");
+                        rows += published.rows;
                         assert_eq!(input.table, segment.table);
                         assert_eq!(input.partition_ms, segment.partition_ms);
                         assert_eq!(input.partition_start_ms, segment.partition_start_ms);
@@ -327,8 +423,16 @@ impl World {
                         assert_eq!(pair[0].last_sequence + 1, pair[1].sequence);
                     }
                     assert!(
-                        self.sealed_rows
-                            .insert(segment.path.clone(), rows)
+                        self.published
+                            .insert(
+                                segment.path.clone(),
+                                PublishedSegment {
+                                    table: table_index(&segment.table),
+                                    partition_start_ms: segment.partition_start_ms,
+                                    sequence: segment.sequence,
+                                    rows,
+                                },
+                            )
                             .is_none(),
                         "同じパスのセグメントが 2 度公開された: {}",
                         segment.path
@@ -337,6 +441,9 @@ impl World {
                 }
                 Notification::CompactionFailed { .. } => {
                     self.failed_compactions += 1;
+                }
+                Notification::CompactionCancelledByRetention => {
+                    // 行は、対応するパーティションのドロップの結果を受け取ってから数える
                 }
                 Notification::SegmentFailed {
                     table, lost_rows, ..
@@ -370,28 +477,63 @@ impl World {
                     assert!(lost > 0, "失われた行がないのにコミットが失敗した");
                     self.failed_commits += 1;
                 }
-                Notification::Ready { .. } | Notification::RecoveryFailed => {
+                Notification::Ready { .. } | Notification::RecoveryFailed { .. } => {
                     panic!("復旧の通知は起動時にだけ届く: {notification:?}");
                 }
-                Notification::PartitionDropped { .. }
-                | Notification::PartitionDropFailed { .. } => {
-                    panic!(
-                        "リテンションが None の場合はドロップの通知が届かない: {notification:?}"
+                Notification::PartitionDropped {
+                    table,
+                    partition_start_ms,
+                    segments,
+                    ..
+                } => {
+                    let index = table_index(&table);
+                    let prefix = format!(
+                        "tables/{table}/partition_ms={}/partition_start_ms={partition_start_ms}/",
+                        self.config.partition_ms
                     );
+                    // ドロップはパーティション単位で、そこにあった公開済みのセグメントだけを
+                    // 対象にする。ドロップした行は、I/O の失敗で失われた行とは別に数える
+                    let dropped: Vec<(String, PublishedSegment)> = self
+                        .published
+                        .iter()
+                        .filter(|(path, _)| path.starts_with(&prefix))
+                        .map(|(path, segment)| (path.clone(), *segment))
+                        .collect();
+                    assert_eq!(
+                        dropped.len(),
+                        segments,
+                        "ドロップしたセグメントの数が通知と違う: {prefix}"
+                    );
+                    let rows: u64 = dropped.iter().map(|(_, segment)| segment.rows).sum();
+                    for (path, _) in &dropped {
+                        self.published.remove(path);
+                    }
+                    self.accounting[index].sealed -= rows;
+                    self.accounting[index].dropped += rows;
+                    self.dropped_partitions += 1;
+                }
+                Notification::PartitionDropFailed { .. } => {
+                    // 失敗したドロップは、行を移さずに再試行される
                 }
             }
         }
     }
 
     /// 異常終了に見立ててエンジンを捨て、同じストレージの上で起動し直す。
-    fn restart(&mut self, config: &EngineConfig) -> noprop::TestResult {
+    fn restart(&mut self) -> noprop::TestResult {
         // 公開されていなかった行は、通知されることなく失われる
         for table in &mut self.accounting {
-            table.lost = table.appended - table.sealed;
+            table.lost = table.appended - table.sealed - table.dropped;
         }
         self.commits.clear();
         self.broken.clear();
-        self.engine = Engine::new(config.clone())?;
+        // 実際の時計は進んだままである。新しいエンジンには、いまの実時刻と単調時計を
+        // 渡し直す。ロジカルウォールは、前のエンジンが使っていた値から続く
+        self.boot_wall_ms += self.now_ms - self.boot_monotonic_ms;
+        self.boot_monotonic_ms = self.now_ms;
+        self.config.initial_wall_ms = self.boot_wall_ms;
+        self.config.initial_monotonic_ms = self.boot_monotonic_ms;
+        self.engine = Engine::new(self.config.clone())?;
         self.recover()
     }
 }
@@ -404,8 +546,8 @@ fn table_index(name: &str) -> usize {
         .expect("テーブルの名前は既知のものである")
 }
 
-/// 追加した行は、公開されたセグメントに含まれるか、失われたことが通知されるかの
-/// どちらかになる。
+/// 追加した行は、公開されたセグメントに含まれるか、リテンションでドロップされるか、
+/// 失われたことが通知されるかのいずれかになる。
 ///
 /// - ストレージに対する約束 (末尾への追記、同期してからの公開、既存のファイルを
 ///   上書きしない) が、I/O の失敗や再起動を挟んでも守られる
@@ -419,6 +561,10 @@ fn table_index(name: &str) -> usize {
 ///   連番の範囲は、置き換えたセグメントの範囲の和と一致する
 /// - コンパクションの途中で I/O が失敗しても、再起動しても、公開された行は失われず、
 ///   重複もしない
+/// - リテンションでドロップされた行は、I/O の失敗で失われた行とは別に数えられる
+/// - ドロップは、保持期間を過ぎたパーティションにある公開済みのセグメントだけを対象に
+///   まとめて行い、通知のセグメント数は試験側が覚えている数と一致する。保持期間内の
+///   パーティションはドロップされない
 /// - 最後には、確定済みのセグメントの一覧が、ストレージにあるファイルと一致する
 #[test]
 fn prop_every_appended_row_is_published_or_reported_lost() -> noprop::TestResult {
@@ -428,6 +574,7 @@ fn prop_every_appended_row_is_published_or_reported_lost() -> noprop::TestResult
     let completed_commits = Counter::new(0usize);
     let failed_commits = Counter::new(0usize);
     let failed_segments = Counter::new(0usize);
+    let dropped_partitions = Counter::new(0usize);
     let deleted_incomplete_segments = Counter::new(0usize);
     let multi_segment_tables = Counter::new(0usize);
     let lossless_cases = Counter::new(0usize);
@@ -447,6 +594,24 @@ fn prop_every_appended_row_is_published_or_reported_lost() -> noprop::TestResult
         config.max_pending_io_bytes = noprop::sample_choice(ctx, &[64, 1 << 30]);
         // 自動のコンパクションを使わない設定と、時刻の通知で始まる設定の両方を試す
         config.compaction_min_segments = noprop::sample_choice(ctx, &[0, 0, 2, 3]);
+        // パーティションの幅を切り替える。狭い幅は期限切れが現れやすく、広い幅は
+        // 1 ケースの中でパーティションが切り替わらない
+        config.partition_ms = noprop::sample_choice(ctx, &[250, 1_000, 3_600_000]);
+        // 起動した実時刻と単調時計の起点を独立に選ぶ。ロジカルウォールが単調時計そのもの
+        // ではなく、起動した実時刻に進みを足した値であることを確かめられるようにする
+        config.initial_wall_ms = noprop::sample_choice(ctx, &[0, 1_000_000]);
+        config.initial_monotonic_ms = noprop::sample_choice(ctx, &[0, 7_000]);
+        // リテンションの設定は、無効・ストア全体・テーブルごと・その両方を混ぜる。
+        // テーブルごとの設定は、ストア全体の設定以下にする
+        let store_max_age_ms = config.partition_ms * noprop::sample_choice(ctx, &[1, 2, 4]);
+        let table_max_age_ms = config.partition_ms * noprop::sample_choice(ctx, &[1, 2]);
+        config.retention.max_age_ms = noprop::sample_bool(ctx).then_some(store_max_age_ms);
+        if noprop::sample_bool(ctx) {
+            config.retention.table_max_age_ms.insert(
+                TABLE_NAMES[0].to_string(),
+                table_max_age_ms.min(store_max_age_ms),
+            );
+        }
         let mut world = World::new(&config)?;
 
         let steps = noprop::sample_usize_in(ctx, 0..=120);
@@ -464,9 +629,7 @@ fn prop_every_appended_row_is_published_or_reported_lost() -> noprop::TestResult
                 }
                 1 => {
                     world.now_ms += noprop::sample_u64_in(ctx, 0..=600);
-                    world.engine.handle_event(Event::Tick {
-                        now_ms: world.now_ms,
-                    })?;
+                    world.tick()?;
                 }
                 2 => world.commit()?,
                 3 => {
@@ -479,7 +642,7 @@ fn prop_every_appended_row_is_published_or_reported_lost() -> noprop::TestResult
                 5 => {
                     world.engine.compact()?;
                 }
-                _ => world.restart(&config)?,
+                _ => world.restart()?,
             }
             world.drain_notifications();
         }
@@ -505,14 +668,28 @@ fn prop_every_appended_row_is_published_or_reported_lost() -> noprop::TestResult
             "コミットを繰り返しても、行き先の決まらない行が残っている"
         );
         // 操作の途中で始めたコンパクションは、I/O の失敗や再起動に遮られて、完了まで進むことが
-        // 少ない。I/O がすべて成功するここで、半分のケースについてコンパクションを始め、
-        // 完了まで進める。以降の確認は、まとめた後の状態に対しても成り立つ
-        if noprop::sample_bool(ctx) && world.engine.compact()? {
+        // 少ない。I/O がすべて成功するここでコンパクションを始め、完了まで進める。以降の確認は、
+        // まとめた後の状態に対しても成り立つ
+        if world.engine.compact()? {
             while world.step(false, false)? {
                 world.drain_notifications();
             }
             world.drain_notifications();
         }
+        // 期限切れで削除待ちになっているパーティションのドロップを最後まで進める。時刻は
+        // 進めないため、これ以上に新しい期限切れは生まれない。すべての削除を成功させるので、
+        // ここでドロップできるパーティションは、すべてストレージから消える
+        let mut flushed = false;
+        for _ in 0..8192 {
+            world.tick()?;
+            world.drain_notifications();
+            if !world.step(false, false)? {
+                flushed = true;
+                break;
+            }
+            world.drain_notifications();
+        }
+        assert!(flushed, "期限切れパーティションのドロップが終わらない");
         // 完了待ちのバイト数が戻らないと、いずれ行の追加が拒否され続けるようになる
         assert_eq!(
             world.engine.pending_io_bytes(),
@@ -523,7 +700,7 @@ fn prop_every_appended_row_is_published_or_reported_lost() -> noprop::TestResult
         for (table, accounting) in world.accounting.iter().enumerate() {
             assert_eq!(
                 accounting.appended,
-                accounting.sealed + accounting.lost,
+                accounting.sealed + accounting.dropped + accounting.lost,
                 "行き先の説明できない行がある: {}",
                 TABLE_NAMES[table]
             );
@@ -563,11 +740,21 @@ fn prop_every_appended_row_is_published_or_reported_lost() -> noprop::TestResult
             surviving_compacted_segments.set(surviving_compacted_segments.get() + 1);
         }
 
-        // 公開されたファイルを読み戻す。パスはパーティション名と連番の順に並んでいる
+        // 公開されたファイルを読み戻す。順番は、パスを解釈し直さず、公開を見届けたときの
+        // (テーブル, パーティションの開始時刻, 連番) の数値で決める
+        let mut order: Vec<_> = world.published.iter().collect();
+        order.sort_by_key(|(_, segment)| {
+            (segment.table, segment.partition_start_ms, segment.sequence)
+        });
         let mut published: [Vec<i64>; 2] = [Vec::new(), Vec::new()];
         let mut segments = [0usize; 2];
-        for (path, bytes) in &world.storage.files {
-            let table = table_index(path.split('/').nth(1).ok_or("想定していないパス")?);
+        for (path, segment) in order {
+            let table = segment.table;
+            let bytes = world
+                .storage
+                .files
+                .get(path)
+                .expect("公開を見届けたセグメントがストレージにある");
             let parquet = parquet_reader::read(bytes.clone())?;
             segments[table] += 1;
             for row_group in &parquet.row_groups {
@@ -606,6 +793,7 @@ fn prop_every_appended_row_is_published_or_reported_lost() -> noprop::TestResult
         completed_commits.set(completed_commits.get() + world.completed_commits);
         failed_commits.set(failed_commits.get() + world.failed_commits);
         failed_segments.set(failed_segments.get() + world.failed_segments);
+        dropped_partitions.set(dropped_partitions.get() + world.dropped_partitions);
         deleted_incomplete_segments
             .set(deleted_incomplete_segments.get() + world.deleted_incomplete_segments);
         late_successes.set(late_successes.get() + world.late_successes);
@@ -614,7 +802,11 @@ fn prop_every_appended_row_is_published_or_reported_lost() -> noprop::TestResult
         if segments.iter().any(|count| *count >= 2) {
             multi_segment_tables.set(multi_segment_tables.get() + 1);
         }
-        if world.accounting.iter().all(|table| table.lost == 0) && world.appended_rows() > 0 {
+        if world
+            .accounting
+            .iter()
+            .any(|table| table.appended > 0 && table.lost == 0)
+        {
             lossless_cases.set(lossless_cases.get() + 1);
         }
         Ok(())
@@ -622,22 +814,27 @@ fn prop_every_appended_row_is_published_or_reported_lost() -> noprop::TestResult
 
     // コンパクションの中止と、その途中での再起動は、まれにしか現れない。それらは
     // compaction.rs の Property-Based Testing で、狙って確かめている。
-    // 300 個のシードで計測したところ、どの領域も 128 ケース中 6 ケース以上で現れた。
-    // 最も少ないのは、行が 1 つも失われないケースと、最後まで残ったまとめたセグメントであり、
-    // どちらも中央値は 16 ケース (1 ケースあたり 1/8) である。見逃しは (7/8)^128 ≈ 4e-8 である。
+    // 300 個のシードで計測したところ、どの領域も 128 ケース中 10 ケース以上で現れた。
+    // 最も少ないのは、最後まで残ったまとめたセグメントと、コンパクションの完了であり、
+    // どちらも中央値は 20 ケース以上 (1 ケースあたり 1/7 以上) である。見逃しは
+    // (59/64)^128 ≈ 3e-5 以下である。
     // 遅れて届く結果は、作成と書き込みがまとめて依頼された直後の失敗で現れる。8 つのシードで
-    // 計測したところ、成功・失敗ともに 128 ケース中 26 ケース以上 (1 ケースあたり 1/5 以上) で
-    // 現れた。見逃しは (4/5)^128 ≈ 4e-13 以下である
+    // 計測したところ、成功・失敗ともに 128 ケース中 22 ケース以上 (1 ケースあたり 1/6 以上) で
+    // 現れた。見逃しは (53/64)^128 ≈ 3e-11 以下である
     for (name, count) in [
         ("コミットの完了", &completed_commits),
         ("コミットの失敗", &failed_commits),
         ("セグメントの破棄", &failed_segments),
         (
+            "リテンションによるパーティションのドロップ",
+            &dropped_partitions,
+        ),
+        (
             "再起動時の書き込み途中のセグメントの削除",
             &deleted_incomplete_segments,
         ),
         ("複数のセグメントを持つテーブル", &multi_segment_tables),
-        ("行が 1 つも失われないケース", &lossless_cases),
+        ("I/O の失敗で行が失われないテーブル", &lossless_cases),
         (
             "破棄済みのセグメントへ遅れて届いた書き込みの成功",
             &late_successes,
@@ -754,9 +951,9 @@ fn prop_recovery_deletes_only_strictly_contained_segments() -> noprop::TestResul
             Some(Notification::Ready {
                 deleted_incomplete_segments: 0,
                 deleted_superseded_segments: deleted.len(),
-                expired_partitions: 0,
-                expired_segments: 0,
-                expired_bytes: 0,
+                expiry_candidate_partitions: 0,
+                expiry_candidate_segments: 0,
+                expiry_candidate_bytes: 0,
             })
         );
 

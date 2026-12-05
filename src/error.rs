@@ -47,6 +47,15 @@ pub enum Error {
     },
     /// 起動時の復旧が完了していない、または復旧に失敗している。
     NotReady,
+    /// 単調に増加しなければならない時刻が、前に受け付けた値より小さかった。
+    ///
+    /// このエラーを返した場合、エンジンの状態は変化しない。
+    MonotonicTimeWentBackwards {
+        /// 前に受け付けた単調時計の値 (ミリ秒)。
+        last_ms: u64,
+        /// 通知された単調時計の値 (ミリ秒)。
+        now_ms: u64,
+    },
     /// 完了していない書き込みが上限を超えているため、行を追加できない。
     ///
     /// 追加しようとしたバッチは取り込まれていない。
@@ -164,6 +173,10 @@ impl core::fmt::Display for Error {
             Error::DuplicateTable { name } => write!(f, "table already exists: name={name:?}"),
             Error::UnknownTable { table } => write!(f, "unknown table: id={}", table.get()),
             Error::NotReady => write!(f, "engine is not ready"),
+            Error::MonotonicTimeWentBackwards { last_ms, now_ms } => write!(
+                f,
+                "monotonic time went backwards: last_ms={last_ms}, now_ms={now_ms}"
+            ),
             Error::Backpressure {
                 pending_bytes,
                 limit,

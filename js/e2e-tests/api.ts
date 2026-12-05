@@ -6,7 +6,12 @@
 
 import type { StorageStatus, StoreOptions } from "@shiguredo/ake";
 
-/** テストページだけで使う、内部のパーティション幅を渡すための設定 */
+/**
+ * テストページだけで使う内部設定
+ *
+ * 公開 API には出さない。短いパーティション幅など、E2E テストでだけ必要な設定を渡す。
+ * 配布物を相手にするプロジェクトでは使えない。
+ */
 export interface StoreTestOptions extends StoreOptions {
   readonly persist?: boolean;
   readonly compression?: "uncompressed" | "zstd";
@@ -21,17 +26,27 @@ export interface StoreTestOptions extends StoreOptions {
   readonly batchRows?: number;
   readonly batchIntervalMs?: number;
   readonly partitionMs?: number;
-  readonly initialWallMs?: number;
-  readonly maxWallJumpMs?: number;
+}
+
+/** 低レベル API でエンジンへ注入する時計の起点 */
+export interface LowLevelClock {
+  /** エンジンを起動した実時刻 (エポックミリ秒) */
+  readonly wallMs: number;
+  /** エンジンを起動したときの単調時計 (ミリ秒) */
+  readonly monotonicMs: number;
 }
 
 /** 低レベル API でストアを開くときの設定 */
 export interface LowLevelOptions {
   readonly directory: string;
   readonly partitionMs: number;
-  readonly initialWallMs: number;
-  readonly retentionMaxAgeMs: number;
-  readonly maxWallJumpMs?: number;
+  /** 時計の起点。省略した場合はワーカーと同じく実時刻から始まる */
+  readonly initialClock?: LowLevelClock;
+  /** ストア全体とテーブルごとのリテンション。省略した場合はドロップしない */
+  readonly retention?: {
+    readonly maxAgeMs?: number;
+    readonly tableMaxAgeMs?: Readonly<Record<string, number>>;
+  };
   /** deleteDirectory を失敗させるかどうか */
   readonly failDeleteDirectory?: boolean;
   /** sync を失敗させるかどうか */
@@ -82,8 +97,12 @@ export interface RetentionDropSummary {
   readonly droppedBeforeMs: number;
 }
 
-/** 起動時にドロップ待ちだった期限切れデータの概要 (bigint は 10 進の文字列にする) */
-export interface StartupDropsSummary {
+/**
+ * 起動時に期限切れに見えるが、猶予中で残っているデータの概要
+ *
+ * 削除した件数ではない。実際に削除した件数は retentionDrops で返す。
+ */
+export interface StartupExpiryCandidatesSummary {
   readonly partitions: number;
   readonly segments: number;
   readonly bytes: string;
@@ -127,10 +146,29 @@ export interface WebRtcTally {
   readonly callerDataChannelBytesSent: number;
 }
 
+/** 保持しているスナップショットを読み直した結果 */
+export interface HeldSnapshotRead {
+  /** スナップショットが持っていたセグメントの数 */
+  readonly segments: number;
+  /**
+   * 最初のセグメントのファイルを取得した結果
+   *
+   * 取得できた場合は "returned"、失敗した場合は例外のメッセージである。
+   */
+  readonly read: string;
+}
+
 /** テストページが window.akeTest として公開する関数 */
 export interface AkeTestApi {
   /** ストアを開く */
   readonly openStore: (options: StoreTestOptions) => Promise<void>;
+  /**
+   * ストアを開き、失敗した場合はエラーの種類とメッセージを返す
+   *
+   * 成功した場合は空文字列を返す。開いたストアはすぐに閉じる。リテンションの競合など、
+   * 開くこと自体が失敗することを確かめるために使う。
+   */
+  readonly openStoreError: (options: StoreTestOptions) => Promise<string>;
   /** ストアを閉じる */
   readonly closeStore: () => Promise<void>;
   /** ストアのディレクトリと、その中のすべてのファイルを削除する */
@@ -142,25 +180,14 @@ export interface AkeTestApi {
    *
    * `start` 以上 `start + count` 未満の行番号を追加する。`useBatch` が true の場合は
    * カラム単位の API (appendBatch) を、false の場合は行単位の API (append) を使う。
+   * テーブルがまだなければ作り、作成に失敗した場合はリジェクトする。
    */
   readonly appendSampleRows: (
     table: string,
     start: number,
     count: number,
     useBatch: boolean,
-  ) => void;
-  /**
-   * テーブルごとの保持期間を指定して、行番号から決まる値を持つ行を追加する
-   *
-   * 引数の意味は appendSampleRows と同じであり、最後の引数がそのテーブルの保持期間 (ミリ秒) である。
-   */
-  readonly appendSampleRowsWithRetention: (
-    table: string,
-    start: number,
-    count: number,
-    useBatch: boolean,
-    retentionMaxAgeMs: number,
-  ) => void;
+  ) => Promise<void>;
   /**
    * NULL を許容するカラムを持つテーブルに、行番号から決まる値を持つ行を追加する
    *
@@ -171,14 +198,18 @@ export interface AkeTestApi {
     start: number,
     count: number,
     useBatch: boolean,
-  ) => void;
+  ) => Promise<void>;
   /**
    * 1 MiB を超える書き込みを作るため、大きなバイナリの値を持つ行を追加する
    *
    * 行番号から決まる疑似乱数のバイト列を payload に入れる。行数と 1 行あたりの
    * バイト数は引数で指定する。
    */
-  readonly appendLargePayloadRows: (table: string, count: number, payloadSize: number) => void;
+  readonly appendLargePayloadRows: (
+    table: string,
+    count: number,
+    payloadSize: number,
+  ) => Promise<void>;
   /**
    * JSON のテキストを行として取り込むテーブルに、テキストを 1 件ずつ追加する
    *
@@ -186,25 +217,32 @@ export interface AkeTestApi {
    * NULL を許容する `sampled_at` に、キー `status` を NULL を許容する `status` に写し、
    * テキストの全体を `payload` に入れる。
    */
-  readonly appendJsonTexts: (table: string, texts: readonly string[]) => void;
-  /** JSON のテキストを、テーブルごとのリテンションを指定して追加する */
-  readonly appendJsonTextsWithRetention: (
-    table: string,
-    texts: readonly string[],
-    retentionMaxAgeMs: number,
-  ) => void;
+  readonly appendJsonTexts: (table: string, texts: readonly string[]) => Promise<void>;
   /** コミットする */
   readonly commit: () => Promise<void>;
   /** 小さなセグメントをまとめて書き直し、書き直してできた数と、置き換えた数を返す */
   readonly compact: () => Promise<{ readonly compacted: number; readonly replaced: number }>;
   /** 確定済みのセグメントの一覧を取得する */
   readonly snapshot: () => Promise<SegmentSummary[]>;
+  /**
+   * 確定済みのセグメントの一覧を取得し、ストアを閉じた後も保持する
+   *
+   * closeStore() や destroyStore() の後で、古い一覧が新しいファイルを指さないことを
+   * 確かめるために使う。
+   */
+  readonly holdSnapshot: () => Promise<number>;
+  /** 保持しているスナップショットから、最初のセグメントのファイルを取得する */
+  readonly readHeldSnapshot: () => Promise<HeldSnapshotRead>;
+  /** 閉じた後も操作を試すために、テーブルを取得しておく */
+  readonly holdSampleTable: (table: string) => Promise<void>;
+  /** 保持しているテーブルへ行を追加し、失敗した場合はメッセージを返す */
+  readonly appendHeldTableRow: () => string;
   /** 期限切れでドロップしたデータの一覧を返す */
   readonly retentionDrops: () => readonly RetentionDropSummary[];
-  /** 起動時にドロップ待ちだった期限切れデータの概要を返す */
-  readonly startupDrops: () => StartupDropsSummary;
-  /** テーブルの作成に失敗したときの通知を返す */
-  readonly tableErrors: () => readonly { readonly name: string; readonly message: string }[];
+  /** エンジンが実際に使っているストア全体の保持期間 (ミリ秒)。無効な場合は undefined */
+  readonly retentionMaxAgeMs: () => number | undefined;
+  /** 起動時に期限切れに見えるが、猶予中で残っているデータの概要を返す */
+  readonly startupExpiryCandidates: () => StartupExpiryCandidatesSummary;
   /**
    * Hive 形式の時間パーティションを DuckDB-Wasm で読み、SQL を実行する
    *
@@ -242,7 +280,7 @@ export interface AkeTestApi {
   /** 低レベル API でコミットする */
   readonly commitLowLevel: () => Promise<void>;
   /** 低レベル API へ時刻を通知し、I/O を進める */
-  readonly tickLowLevel: (monotonicMs: number, wallMs: number) => Promise<void>;
+  readonly tickLowLevel: (monotonicMs: number) => Promise<void>;
   /** 低レベル API でコンパクションする */
   readonly compactLowLevel: () => Promise<{
     readonly compacted: number;

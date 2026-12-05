@@ -28,16 +28,6 @@ const CONNECTIONS = [1, 10, 100, 1000] as const;
 /** 計測する保存の形式 */
 const FORMATS: readonly StatsFormat[] = ["wide", "long"];
 
-/** ローグループを出力する間隔 (ミリ秒) の既定値 */
-const DEFAULT_ROW_GROUP_INTERVAL_MS = 5000;
-
-/**
- * ローグループを出力する間隔を長くした場合の値 (ミリ秒)
- *
- * 計測の時間 (20 秒) より長くし、時間の経過による出力が起きないようにする。
- */
-const LONG_ROW_GROUP_INTERVAL_MS = 60_000;
-
 /** 数値の並びの、指定した割合の位置にある値を返す */
 function percentile(values: readonly number[], ratio: number): number {
   const sorted = values.toSorted((left, right) => left - right);
@@ -61,7 +51,6 @@ function row(result: RunResult): string {
   return [
     result.format,
     result.connections,
-    result.rowGroupIntervalMs / 1000,
     result.tables,
     Math.round(rowsPerTick),
     fixed(percentile(append, 0.5), 1),
@@ -115,7 +104,6 @@ test("WebRTC の統計情報を 1 秒に 1 回投入したときの速度と容�
       "RESULT",
       "format",
       "connections",
-      "row_group_interval_s",
       "tables",
       "rows/tick",
       "append_p50_ms",
@@ -145,21 +133,6 @@ test("WebRTC の統計情報を 1 秒に 1 回投入したときの速度と容�
         connections,
         ticks: TICKS,
         intervalMs: INTERVAL_MS,
-        rowGroupIntervalMs: DEFAULT_ROW_GROUP_INTERVAL_MS,
-      });
-      console.log(`RESULT\t${row(result)}`);
-    }
-  }
-  // 接続が少ないときはローグループ 1 つあたりの行数が少なく、カラムごとの固定の大きさが
-  // 支配的になる。出力の間隔を長くした場合の容量も計測する
-  for (const format of FORMATS) {
-    for (const connections of [1, 10]) {
-      const result = await page.evaluate((options) => window.akeBench.run(options), {
-        format,
-        connections,
-        ticks: TICKS,
-        intervalMs: INTERVAL_MS,
-        rowGroupIntervalMs: LONG_ROW_GROUP_INTERVAL_MS,
       });
       console.log(`RESULT\t${row(result)}`);
     }

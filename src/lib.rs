@@ -8,7 +8,9 @@
 //!
 //! 行単位の削除・更新は行わない。保持期間 ([`config::Retention`]) を設定した場合は、
 //! 期限切れになったパーティションを [`action::Action::DeleteDirectory`] でドロップする。ドロップは
-//! [`event::Event::TickWall`] で駆動し、アクティブパーティションはドロップしない。
+//! [`event::Event::Tick`] で駆動し、アクティブパーティションはドロップしない。実時刻は
+//! [`config::EngineConfig::initial_wall_ms`] と [`event::Event::Tick`] の単調時計から作る
+//! ロジカルウォールで扱い、単調時計の後退はエラーにする。
 //!
 //! # 使い方
 //!

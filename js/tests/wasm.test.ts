@@ -13,7 +13,7 @@ import type { EngineOptions } from "../src/wasm.ts";
 /** テストで使うエンジンの設定。時間やサイズによる書き出しが起きないよう、十分に大きくする */
 const OPTIONS: EngineOptions = {
   partitionMs: 3_600_000,
-  initialWallMs: 0,
+  initialClock: { wallMs: 0, monotonicMs: 0 },
   rowGroupTargetBytes: 1024 * 1024,
   rowGroupIntervalMs: 60_000,
   segmentMaxBytes: 1024 * 1024,
@@ -41,7 +41,10 @@ test("ファイルの列挙の失敗は、復旧の失敗として通知され�
   assert.isDefined(action);
 
   engine.ioFailed(action.operation);
-  assert.deepEqual(engine.pollNotification(), { kind: "recoveryFailed" });
+  assert.deepEqual(engine.pollNotification(), {
+    kind: "recoveryFailed",
+    reason: "the store could not be listed",
+  });
   assert.isUndefined(engine.pollNotification());
   engine.free();
 });
@@ -55,11 +58,11 @@ test("書き込み中のファイルの作成の失敗は、セグメントの�
     kind: "ready",
     deletedIncompleteSegments: 0,
     deletedSupersededSegments: 0,
-    startupDrops: { partitions: 0, segments: 0, bytes: 0n },
+    startupExpiryCandidates: { partitions: 0, segments: 0, bytes: 0n },
   });
 
   const table = engine.createTable("audio", [{ name: "level", type: "int32", nullable: false }]);
-  assert.equal(engine.append(table, [{ type: "int32", values: Int32Array.of(1, 2) }]), "ok");
+  assert.equal(engine.append(table, [{ type: "int32", values: Int32Array.of(1, 2) }], 0), "ok");
   const commit = engine.commit();
 
   // コミットにより、ファイルの作成と書き込みが依頼される。作成が失敗したと通知する

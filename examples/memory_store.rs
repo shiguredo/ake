@@ -95,7 +95,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Column::int64(vec![1_000, 2_000, 3_000]),
         Column::float64(vec![12.5, 0.0, 13.0]).with_validity(vec![true, false, true])?,
     ])?;
-    engine.append(table, &batch)?;
+    // 追加の時刻は単調時計の値である。ここでは起動直後の 0 ミリ秒を渡す
+    engine.append(table, &batch, 0)?;
 
     // コミットすると、追加した行が確定済みのセグメントとして公開される
     let commit = engine.commit()?;

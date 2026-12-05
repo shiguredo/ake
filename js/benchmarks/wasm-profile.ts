@@ -79,6 +79,8 @@ const COLUMNS = makeColumns();
 /** エンジンの設定を作る */
 function options(compression: Compression, statistics: boolean): EngineOptions {
   return {
+    // 実時刻と単調時計の起点を固定し、パーティションの開始時刻を再現できるようにする
+    initialClock: { wallMs: 0, monotonicMs: 0 },
     rowGroupTargetBytes: 1024 * 1024 * 1024,
     rowGroupIntervalMs: 0,
     segmentMaxBytes: 1024 * 1024 * 1024,
@@ -154,8 +156,10 @@ async function measureAppend(
   for (let sample = 0; sample < SAMPLES; sample += 1) {
     const { engine, table } = await createEngine(wasm, compression, statistics);
     const start = performance.now();
+    let monotonicMs = 0;
     for (let repeat = 0; repeat < REPEATS; repeat += 1) {
-      const status = engine.append(table, COLUMNS);
+      monotonicMs += 1;
+      const status = engine.append(table, COLUMNS, monotonicMs);
       if (status !== "ok") {
         throw new Error(`append: ${status}`);
       }
@@ -176,13 +180,16 @@ async function measureFlush(
   for (let sample = 0; sample < SAMPLES; sample += 1) {
     const { engine, table } = await createEngine(wasm, compression, statistics);
     let total = 0;
+    let monotonicMs = 0;
     for (let repeat = 0; repeat < REPEATS; repeat += 1) {
-      const status = engine.append(table, COLUMNS);
+      monotonicMs += 1;
+      const status = engine.append(table, COLUMNS, monotonicMs);
       if (status !== "ok") {
         throw new Error(`append: ${status}`);
       }
       const start = performance.now();
-      engine.tick(1);
+      monotonicMs += 1;
+      engine.tick(monotonicMs);
       total += performance.now() - start;
     }
     samples.push(total / REPEATS);

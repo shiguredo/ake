@@ -80,7 +80,7 @@ import { Store } from "@shiguredo/ake";
 const store = await Store.open({ directory: "ake" });
 
 // 末尾に ? を付けたカラムは NULL を許容する
-const stats = store.table("rtc_stats", {
+const stats = await store.table("rtc_stats", {
   timestamp_ms: "float64",
   kind: "string",
   packets_received: "int64",
@@ -103,7 +103,7 @@ await Store.destroy("ake");
 同じ形の行がたくさんある場合は、カラム単位で値をまとめて追加できます。
 
 ```typescript
-const samples = store.table("audio_level", { timestamp_ms: "float64", level: "float32" });
+const samples = await store.table("audio_level", { timestamp_ms: "float64", level: "float32" });
 samples.appendBatch({
   timestamp_ms: Float64Array.of(1000, 1020, 1040),
   level: Float32Array.of(0.1, 0.2, 0.3),
@@ -115,7 +115,7 @@ samples.appendBatch({
 JSON のテキストを、そのまま 1 行として追加できます。
 
 ```typescript
-const events = store.jsonTable("events", {
+const events = await store.jsonTable("events", {
   // 指定したキーの値は、型付きのカラムにも入る
   columns: {
     time: { key: "time", type: "timestampRfc3339" },
@@ -129,51 +129,57 @@ events.appendJson('{"time":"2026-12-01T09:00:00Z","message":"hello"}');
 
 #### リテンション
 
-Ake はリテンション機能を持っています。指定した期間より古いデータを、まとめてドロップします。
+Ake は、指定した期間を過ぎたデータをパーティションごとドロップし、古いデータが保存先にたまり続けるのを抑えます。行を 1 つずつ消すことはありません。
 
-Ake はデータをパーティションごとに保存します。リテンションは、そのパーティションが丸ごと古くなったら、パーティションごとドロップします。行を 1 つずつ消すのではなく、古いパーティションをまとめてドロップする仕組みです。ストア全体にも、テーブルごとにも設定できます。
-
-リテンションの期間は 1 時間 (パーティション幅の既定値) 以上で指定します。実際に残るのは、最大でリテンションの期間に 1 時間とティック間隔を加えた時間までです。
+保持期間はストアを開くときに決まります。ストア全体の期間と、テーブルごとの期間を指定できます。テーブルごとの期間を省略したテーブルは、ストア全体の期間を使います。ストア全体の期間を指定した場合は、テーブルごとの期間をその値以下にしてください。設定は保存されないため、開くたびに指定します。
 
 ```typescript
 import { Store } from "@shiguredo/ake";
 
-// ストア全体で、7 日を過ぎたデータをドロップする
 const store = await Store.open({
   directory: "ake",
-  retention: { maxAgeMs: 7 * 24 * 60 * 60 * 1000 },
+  retention: {
+    // ストア全体では、7 日を過ぎたデータをドロップする
+    maxAgeMs: 7 * 24 * 60 * 60 * 1000,
+    // テーブルごとに短い期間を指定できる
+    tableMaxAgeMs: {
+      debug_logs: 24 * 60 * 60 * 1000,
+    },
+  },
 });
 
-// テーブルごとに、ストア全体より短い期間を指定できる
-const shortLived = store.table(
-  "debug_logs",
-  { timestamp_ms: "float64", message: "string" },
-  { retention: { maxAgeMs: 24 * 60 * 60 * 1000 } },
-);
+const debugLogs = await store.table("debug_logs", {
+  timestamp_ms: "float64",
+  message: "string",
+});
+debugLogs.append({ timestamp_ms: Date.now(), message: "started" });
+await store.commit();
 
-// ドロップしたデータと、ドロップできなかったデータを受け取れる
 store.onRetentionDrop = (drop) => {
-  console.log(drop.table, drop.droppedBeforeMs, drop.segments, drop.bytes);
+  console.log(drop.table, drop.segments, drop.bytes, drop.droppedBeforeMs);
 };
 store.onRetentionDropFailed = (failed) => {
-  console.log(failed.table, failed.droppedBeforeMs, failed.segments, failed.bytes);
+  console.log(failed.table, failed.segments, failed.bytes);
 };
 ```
 
-いま書き込み中のパーティションはドロップしません。アプリを開いたときに、ドロップ待ちだったデータの概要を `Store.startupDrops` で確認できます。
+同じストアを開いているタブがある場合、2 つ目のタブが保持期間を省略すると既存の設定を引き継ぎます。`false` を指定すると、リテンションなしを明示します。明示した設定が既存の設定と違う場合は `Store.open` がリジェクトし、`isStoreRetentionConflictError` で判別できます。実際に使っている設定は `store.retention` で確認できます。
 
-> [!NOTE]
-> 内部の保存形式は Hive パーティショニングなので、DuckDB-Wasm の `hive_partitioning` でも読めます。
+保持期間は 1 時間以上で指定します。行の中の時刻ではなく、エンジンが行を受け付けた時刻で追記先を決めます。保持期間をパーティションの終了から数えるため、行によっては判定が指定の期間より最大 1 時間遅くなります。ファイルの削除が終わる時刻は保証しません。
+
+書き込み中のパーティションはドロップしません。開き直した直後は、実時刻の上で期限切れに見えるデータも、起動後に保持期間と同じだけ単調時計が進むまで残します。実時刻が進んだ状態で再起動しても、すぐにはデータを失わないためです。保持期間を過ぎる前に再起動を繰り返すと、起動時から残っているデータのドロップはその分遅れます。
+
+`store.startupExpiryCandidates` は、起動した時点で期限を過ぎているように見えたデータの概要です。ドロップの完了件数ではなく、同じエンジンを共有するタブには同じ値を返します。
 
 #### コンパクション
 
-Ake は、追加したデータをデフォルトでは 5 秒ごとに Parquet ファイルとして確定します。タブを閉じても、失われるのは最後の数秒分だけです。その代わりに、小さなファイルがたくさんできます。
+Ake は、追加したデータを既定でおよそ 5 秒ごとに Parquet ファイルとして確定します。タブを閉じる前に確実に保存したい場合はコミットの完了を待ちます。自動の確定を繰り返すと、小さなファイルがたくさんできます。
 
 コンパクションは、小さなファイルを 1 つのファイルへまとめて書き直します。データは失われず、内容も変わりません。ただしリテンションが有効な場合、古いパーティションはドロップされることがあります。
 
 - 自動で行う
   - 小さなファイルが 12 個たまるたびに、1 つにまとめる
-  - リテンションの期間を過ぎた (次の 1 パーティション幅の間に削除される) パーティションはまとめない
+  - まもなくドロップされるパーティションはまとめない。書き直しても、すぐに削除されるためである
   - 高レベル API では公開していない。変えるには低レベル API を使う。0 を指定すると、自動ではまとめない
 - 途中で止まっても安全である
   - まとめたファイルを確定してから、元のファイルを削除する
@@ -205,8 +211,7 @@ const names: string[] = [];
 for (const [index, segment] of snapshot.segments.entries()) {
   // File は、ファイル全体をメモリへ読み込まずに登録できる
   const file = await snapshot.getFile(segment);
-  // ディレクトリ名を `key=value` にすると、DuckDB がパーティションの値をカラムとして読める
-  const name = `partition_start_ms=${segment.partitionStartMs}/segment-${index}.parquet`;
+  const name = `segment-${index}.parquet`;
   await database.registerFileHandle(name, file, DuckDBDataProtocol.BROWSER_FILEREADER, true);
   names.push(`'${name}'`);
 }
@@ -214,17 +219,17 @@ await snapshot.close();
 
 const connection = await database.connect();
 const result = await connection.query(
-  `SELECT kind, partition_start_ms, count(*) AS rows
-   FROM read_parquet([${names.join(", ")}], hive_partitioning = true)
-   GROUP BY kind, partition_start_ms`,
+  `SELECT kind, count(*) AS rows
+   FROM read_parquet([${names.join(", ")}])
+   GROUP BY kind`,
 );
 console.log(result.toArray());
 await connection.close();
 ```
 
-実際のパスは `partition_ms` と `partition_start_ms` の 2 段ですが、高レベル API は開始時刻だけを公開するため、例では開始時刻の 1 段を使っています。
-
 スキーマの違うファイルが混ざっている場合は、`read_parquet(..., union_by_name = true)` を指定してください。スキーマはファイルごとに決まります。
+
+スナップショットは取得した時点の一覧です。コンパクションやリテンションのドロップの後は、`snapshot()` を呼び直してください。
 
 ## ドキュメント
 

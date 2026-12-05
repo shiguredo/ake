@@ -51,6 +51,8 @@ pub enum NotificationKind {
     PartitionDropped = 8,
     /// 期限切れのパーティションのドロップに失敗した。
     PartitionDropFailed = 9,
+    /// リテンションによるコンパクションの中止。
+    CompactionCancelledByRetention = 10,
 }
 
 /// カラムのデータ型。

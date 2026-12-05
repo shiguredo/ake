@@ -62,7 +62,8 @@ const NULL: unknown = JSON.parse("null");
 function options(partitionStartMs = 0): EngineOptions {
   return {
     partitionMs: 3_600_000,
-    initialWallMs: partitionStartMs,
+    // 実時刻の起点を固定し、テストが渡す単調時計は 0 から始める
+    initialClock: { wallMs: partitionStartMs, monotonicMs: 0 },
     rowGroupTargetBytes: 256 * 1024,
     rowGroupIntervalMs: 5000,
     segmentMaxBytes: 32 * 1024 * 1024,
@@ -104,7 +105,7 @@ test("コミットすると、確定済みの名前を持つ完全な Parquet �
   const storage = new MemoryStorage();
   const runner = await start(storage);
   runner.createTable("audio", FIELDS);
-  assert.equal(runner.append("audio", columns()), "ok");
+  assert.equal(runner.append("audio", columns(), 0), "ok");
   // コミットするまでは、何も書き出されない
   await runner.pump();
   assert.equal(storage.files.size, 0);
@@ -136,21 +137,32 @@ test("コミットすると、確定済みの名前を持つ完全な Parquet �
   await runner.close();
 });
 
-test("時刻に非有限値や負の値を渡すと拒否される", async () => {
+test("単調時計は安全な範囲で進む値だけを受け付ける", async () => {
   const storage = new MemoryStorage();
   const runner = await start(storage);
 
-  // 無限大を実時刻として受け入れると、前方ジャンプの制限を超えて全パーティションが
-  // 期限切れになるため、拒否する
+  // 非有限の値や安全な整数の範囲を超える値を、時計の進みとして使わない
   assert.throws(() => {
-    runner.tick(Number.POSITIVE_INFINITY, 0);
+    runner.tick(Number.POSITIVE_INFINITY);
   }, /invalid monotonicMs/u);
   assert.throws(() => {
-    runner.tick(0, Number.NaN);
-  }, /invalid wallMs/u);
-  assert.throws(() => {
-    runner.tick(-1, 0);
+    runner.tick(Number.NaN);
   }, /invalid monotonicMs/u);
+  assert.throws(() => {
+    runner.tick(-1);
+  }, /invalid monotonicMs/u);
+  assert.throws(() => {
+    runner.tick(2 ** 53);
+  }, /invalid monotonicMs/u);
+  // 単調時計は戻せない
+  runner.tick(100.9);
+  // 同じミリ秒内の値は、小数を切り捨てて扱う
+  runner.tick(100.1);
+  await runner.pump();
+  assert.throws(() => {
+    runner.tick(50);
+  }, /monotonic time went backwards/u);
+  runner.tick(Number.MAX_SAFE_INTEGER);
   await runner.close();
 });
 
@@ -158,9 +170,9 @@ test("コミットのたびに連番の異なるセグメントが作られる",
   const storage = new MemoryStorage();
   const runner = await start(storage);
   runner.createTable("audio", FIELDS);
-  runner.append("audio", columns());
+  runner.append("audio", columns(), 0);
   await runner.commit();
-  runner.append("audio", columns());
+  runner.append("audio", columns(), 0);
   await runner.commit();
   // 追加がなければ、コミットしてもセグメントは増えない
   await runner.commit();
@@ -179,7 +191,7 @@ test("起動時に不完全なセグメントを削除し、過去のセグメ�
   const storage = new MemoryStorage();
   const first = await start(storage);
   first.createTable("audio", FIELDS);
-  first.append("audio", columns());
+  first.append("audio", columns(), 0);
   await first.commit();
   await first.close();
   // 異常終了で残った、書き込み途中のセグメントに見立てる
@@ -218,14 +230,14 @@ test("作っていないテーブルへの追加と、スキーマに合わな�
   runner.createTable("audio", FIELDS);
   assert.throws(
     () => {
-      runner.append("video", columns());
+      runner.append("video", columns(), 0);
     },
     RangeError,
     "unknown table: name=video",
   );
   assert.throws(
     () => {
-      runner.append("audio", columns().slice(1));
+      runner.append("audio", columns().slice(1), 0);
     },
     Error,
     "column count mismatch: expected=7, actual=6",
@@ -264,7 +276,7 @@ test("NULL を許容しないカラムに NULL を含む追加と、行数の合
   };
   assert.throws(
     () => {
-      runner.append("audio", withNull);
+      runner.append("audio", withNull, 0);
     },
     Error,
     "null in a non-nullable column: index=2",
@@ -274,14 +286,14 @@ test("NULL を許容しないカラムに NULL を含む追加と、行数の合
   shortValidity[6] = { type: "string", values: ["a", "b", "c"], validity: Uint8Array.of(1, 0) };
   assert.throws(
     () => {
-      runner.append("audio", shortValidity);
+      runner.append("audio", shortValidity, 0);
     },
     Error,
     "validity length mismatch: expected=3, actual=2",
   );
 
   // 拒否された追加の後でも、正しい追加は受け付けられる
-  assert.equal(runner.append("audio", columns()), "ok");
+  assert.equal(runner.append("audio", columns(), 0), "ok");
   await runner.commit();
   assert.deepEqual(runner.segments()[0]?.rows, 3n);
   await runner.close();
@@ -291,18 +303,22 @@ test("JSON のテキストを行として追加すると、型付きのカラム
   const storage = new MemoryStorage();
   const runner = await start(storage);
   runner.createJsonTable("http_log", JSON_COLUMNS, "payload");
-  const result = runner.appendJson("http_log", [
-    // オフセットつきの時刻は UTC に直る。ミリ秒の小数は、マイクロ秒の桁まで保たれる
-    '{"time":"2026-12-01T09:00:00.123+09:00","ts":1796083200123.456,"status":200,"path":"/"}',
-    // 行ごとに形が違ってよい。NULL を許容するカラムは、キーがなければ NULL になる
-    '{"time":"2026-12-01T00:00:01Z","path":"/データ","big":9007199254740993,"tags":["a",null,true]}',
-    // 以下の 3 件は行にできない
-    "not json",
-    '{"status":500}',
-    '{"time":"2026-12-01 00:00:02","status":1}',
-    // 行にできないテキストの後のテキストも取り込まれる
-    '{"time":"2026-12-01T00:00:03Z","status":null,"nested":{"level":-1}}',
-  ]);
+  const result = runner.appendJson(
+    "http_log",
+    [
+      // オフセットつきの時刻は UTC に直る。ミリ秒の小数は、マイクロ秒の桁まで保たれる
+      '{"time":"2026-12-01T09:00:00.123+09:00","ts":1796083200123.456,"status":200,"path":"/"}',
+      // 行ごとに形が違ってよい。NULL を許容するカラムは、キーがなければ NULL になる
+      '{"time":"2026-12-01T00:00:01Z","path":"/データ","big":9007199254740993,"tags":["a",null,true]}',
+      // 以下の 3 件は行にできない
+      "not json",
+      '{"status":500}',
+      '{"time":"2026-12-01 00:00:02","status":1}',
+      // 行にできないテキストの後のテキストも取り込まれる
+      '{"time":"2026-12-01T00:00:03Z","status":null,"nested":{"level":-1}}',
+    ],
+    0,
+  );
   assert.equal(result.status, "ok");
   assert.deepEqual(result.rejected, [
     {
@@ -372,14 +388,14 @@ test("行にできるテキストが 1 件もない追加は、セグメント�
   const storage = new MemoryStorage();
   const runner = await start(storage);
   runner.createJsonTable("http_log", JSON_COLUMNS, "payload");
-  const result = runner.appendJson("http_log", ["[]", "{"]);
+  const result = runner.appendJson("http_log", ["[]", "{"], 0);
   assert.equal(result.status, "ok");
   assert.deepEqual(
     result.rejected.map((rejected) => rejected.index),
     [0, 1],
   );
   // テキストのない追加も受け付けられる
-  assert.deepEqual(runner.appendJson("http_log", []), { status: "ok", rejected: [] });
+  assert.deepEqual(runner.appendJson("http_log", [], 0), { status: "ok", rejected: [] });
 
   await runner.commit();
   assert.equal(storage.files.size, 0);
@@ -393,14 +409,14 @@ test("JSON を取り込むテーブルではないテーブルへの JSON の追
   runner.createJsonTable("http_log", JSON_COLUMNS, "payload");
   assert.throws(
     () => {
-      runner.appendJson("video", ["{}"]);
+      runner.appendJson("video", ["{}"], 0);
     },
     RangeError,
     "unknown table: name=video",
   );
   assert.throws(
     () => {
-      runner.appendJson("audio", ["{}"]);
+      runner.appendJson("audio", ["{}"], 0);
     },
     Error,
     "table does not take json: id=0",
@@ -415,7 +431,7 @@ test("JSON を取り込むテーブルではないテーブルへの JSON の追
   );
   // 作れなかったテーブルの定義は、次に作るテーブルへ持ち越されない
   runner.createJsonTable("payload_only", [], "payload");
-  assert.deepEqual(runner.appendJson("payload_only", ["[1]", '"text"']), {
+  assert.deepEqual(runner.appendJson("payload_only", ["[1]", '"text"'], 0), {
     status: "ok",
     rejected: [],
   });
@@ -449,7 +465,7 @@ test("コンパクションは、隣り合うセグメントを 1 つにまと�
   const runner = await start(storage);
   runner.createTable("audio", FIELDS);
   for (let count = 0; count < 3; count += 1) {
-    assert.equal(runner.append("audio", columns()), "ok");
+    assert.equal(runner.append("audio", columns(), 0), "ok");
     await runner.commit();
   }
   assert.equal(storage.files.size, 3);
@@ -482,12 +498,46 @@ test("コンパクションは、隣り合うセグメントを 1 つにまと�
   await runner.close();
 });
 
+test("コンパクションの入力が期限切れになっても、残ったパーティションはまとめられる", async () => {
+  const storage = new MemoryStorage();
+  const partitionMs = 1000;
+  const { runner } = await EngineRunner.start(
+    await loadWasm(),
+    storage,
+    { ...options(), partitionMs, retention: { maxAgeMs: partitionMs } },
+    {
+      onSegmentFailed: (path) => {
+        assert.fail(`セグメントが破棄された: ${path}`);
+      },
+    },
+  );
+  runner.createTable("audio", FIELDS);
+  for (const nowMs of [0, 0, partitionMs, partitionMs]) {
+    assert.equal(runner.append("audio", columns(), nowMs), "ok");
+    await runner.commit();
+  }
+
+  // 最初のパーティションをまとめ始め、読み込みの完了を待つ前に時計を進める。
+  // 最初のパーティションは期限切れになるが、次のパーティションには保持期間が残っている
+  const compacting = runner.compact();
+  runner.tick(2 * partitionMs);
+  assert.deepEqual(await compacting, { compacted: 1, replaced: 2 });
+  await runner.pump();
+  const kept = "tables/audio/partition_ms=1000/partition_start_ms=1000/000000-000001.parquet";
+  assert.deepEqual(
+    runner.segments().map((segment) => segment.path),
+    [kept],
+  );
+  assert.deepEqual([...storage.files.keys()], [kept]);
+  await runner.close();
+});
+
 test("まとめた後のセグメントは、次に開いたときにも 1 つのセグメントとして見える", async () => {
   const storage = new MemoryStorage();
   const first = await start(storage);
   first.createTable("audio", FIELDS);
   for (let count = 0; count < 2; count += 1) {
-    assert.equal(first.append("audio", columns()), "ok");
+    assert.equal(first.append("audio", columns(), 0), "ok");
     await first.commit();
   }
   await first.compact();
@@ -510,7 +560,7 @@ test("元のセグメントを読めないと、コンパクションはリジ�
   const runner = await start(storage);
   runner.createTable("audio", FIELDS);
   for (let count = 0; count < 2; count += 1) {
-    assert.equal(runner.append("audio", columns()), "ok");
+    assert.equal(runner.append("audio", columns(), 0), "ok");
     await runner.commit();
   }
   // 1 つ目のセグメントのファイルを、ストレージから消しておく。読み込みが失敗する
@@ -543,7 +593,7 @@ test("設定した数のセグメントがたまると、時刻の通知でコ�
   );
   runner.createTable("audio", FIELDS);
   for (let count = 0; count < 2; count += 1) {
-    assert.equal(runner.append("audio", columns()), "ok");
+    assert.equal(runner.append("audio", columns(), 0), "ok");
     await runner.commit();
   }
   assert.equal(storage.files.size, 2);
@@ -577,7 +627,7 @@ test("期限切れデータのドロップに失敗すると通知し、次の�
   const { runner } = await EngineRunner.start(
     await loadWasm(),
     storage,
-    { ...options(0), partitionMs: 1000, retentionMaxAgeMs: 1000 },
+    { ...options(0), partitionMs: 1000, retention: { maxAgeMs: 1000 } },
     {
       onSegmentFailed: (path) => {
         assert.fail(`セグメントが破棄された: ${path}`);
@@ -591,18 +641,18 @@ test("期限切れデータのドロップに失敗すると通知し、次の�
     },
   );
   runner.createTable("retention", FIELDS);
-  assert.equal(runner.append("retention", columns()), "ok");
+  assert.equal(runner.append("retention", columns(), 0), "ok");
   await runner.commit();
 
   // 実時刻を 2 秒進めて、開始時刻 0 のパーティションを期限切れにする
-  runner.tick(2000, 2000);
+  runner.tick(2000);
   await runner.pump();
   assert.deepEqual(failed, ["retention"], "ドロップに失敗した通知がない");
   assert.deepEqual(dropped, [], "失敗したドロップが成功として通知されている");
 
   // 次のティックで再試行する
   storage.failDeletes = false;
-  runner.tick(2100, 2100);
+  runner.tick(2100);
   await runner.pump();
   assert.deepEqual(dropped, ["retention"], "再試行でドロップされていない");
   await runner.close();

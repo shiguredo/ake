@@ -14,7 +14,9 @@ import init, {
   panic_message as panicMessage,
   panicked,
 } from "./wasm/ake_wasm.js";
-import type { JsonColumnDefinition, JsonValueType } from "./json.ts";
+import type { JsonColumnDefinition, JsonValueType } from "./json-types.ts";
+import { DEFAULT_PARTITION_MS, normalizeRetention } from "./retention.ts";
+import type { RetentionOptions } from "./retention.ts";
 import type { ColumnData, FieldDefinition, ValueType } from "./schema.ts";
 
 /** UTF-16 の 1 コード単位を UTF-8 にしたときの最大のバイト数 */
@@ -72,12 +74,10 @@ export type WireColumnData = ColumnData | EncodedStringColumn;
 export interface EngineOptions {
   /** パーティションの幅 (ミリ秒) */
   readonly partitionMs?: number;
-  /** エンジンを起動した実時刻 (エポックミリ秒) */
-  readonly initialWallMs?: number;
-  /** 保持期間 (ミリ秒)。0 の場合は削除しない */
-  readonly retentionMaxAgeMs?: number;
-  /** 実時刻の前方ジャンプとして許容する最大のずれ (ミリ秒) */
-  readonly maxWallJumpMs?: number;
+  /** 起動時に同時に取得した実時刻と単調時刻。省略時は現在の値を使う */
+  readonly initialClock?: { readonly wallMs: number; readonly monotonicMs: number };
+  /** ストアやテーブルごとの保持期間。省略するとドロップしない */
+  readonly retention?: RetentionOptions;
   /** ローグループを出力する目安のサイズ (バイト) */
   readonly rowGroupTargetBytes: number;
   /** ローグループを出力する間隔 (ミリ秒) */
@@ -122,9 +122,9 @@ export type Action =
       readonly path: string;
     };
 
-/** 起動時にドロップ待ちだった期限切れデータの概要 */
-export interface StartupDrops {
-  /** 期限切れパーティションの数 */
+/** 起動時刻では期限を過ぎているが、起動後の保持期間が経過するまで残すデータの概要 */
+export interface StartupExpiryCandidates {
+  /** パーティションの数 */
   readonly partitions: number;
   /** セグメントの数 */
   readonly segments: number;
@@ -139,10 +139,10 @@ export type Notification =
       readonly deletedIncompleteSegments: number;
       /** 削除を依頼した、まとめたセグメントに置き換え済みのセグメントの数 */
       readonly deletedSupersededSegments: number;
-      /** 起動時にドロップ待ちだった期限切れデータの概要 */
-      readonly startupDrops: StartupDrops;
+      /** 起動時刻では期限を過ぎているが、起動後の猶予中は残すデータの概要 */
+      readonly startupExpiryCandidates: StartupExpiryCandidates;
     }
-  | { readonly kind: "recoveryFailed" }
+  | { readonly kind: "recoveryFailed"; readonly reason: string }
   | {
       readonly kind: "segmentSealed";
       readonly path: string;
@@ -176,6 +176,7 @@ export type Notification =
        */
       readonly skipped: string | undefined;
     }
+  | { readonly kind: "compactionCancelledByRetention" }
   | {
       readonly kind: "partitionDropped";
       readonly table: string;
@@ -381,7 +382,13 @@ export class AkeEngine {
     options: EngineOptions,
     onPanic: (message: string) => void,
   ): Promise<AkeEngine> {
+    const partitionMs = options.partitionMs ?? DEFAULT_PARTITION_MS;
+    const retention = normalizeRetention(options.retention, partitionMs);
+    const tables = Object.entries(retention?.tableMaxAgeMs ?? {});
     await instantiate(wasm);
+    // High Resolution Time Level 3 §2.1 の単調時計を実時刻と同じ実行環境で取得する。
+    // Working Draft であり、仕様が変わる可能性がある。
+    const clock = options.initialClock ?? { wallMs: Date.now(), monotonicMs: performance.now() };
     const engine = call(
       () =>
         new Engine(
@@ -393,10 +400,12 @@ export class AkeEngine {
           options.compactionMinSegments,
           COMPRESSION_CODECS[options.compression],
           options.statistics,
-          options.partitionMs ?? 3_600_000,
-          options.initialWallMs ?? Date.now(),
-          options.retentionMaxAgeMs ?? 0,
-          options.maxWallJumpMs ?? 60_000,
+          partitionMs,
+          clock.wallMs,
+          clock.monotonicMs,
+          tables.map(([name]) => name),
+          Float64Array.from(tables, ([, age]) => age),
+          retention?.maxAgeMs,
         ),
     );
     return new AkeEngine(engine, onPanic);
@@ -414,36 +423,32 @@ export class AkeEngine {
     });
   }
 
-  /** 時刻が進んだことを通知する */
-  tick(monotonicMs: number, wallMs: number = monotonicMs): void {
+  /** 起動時と同じ時計の単調時刻を通知する */
+  tick(monotonicMs: number): void {
     call(() => {
-      this.#engine.tick(monotonicMs, wallMs);
+      this.#engine.tick(monotonicMs);
     });
   }
 
   /** テーブルを作り、その ID を返す */
-  createTable(
-    name: string,
-    fields: readonly FieldDefinition[],
-    retentionMaxAgeMs?: number,
-  ): number {
+  createTable(name: string, fields: readonly FieldDefinition[]): number {
     return call(() => {
       const engine = this.#engine;
       engine.schemaClear();
       for (const field of fields) {
         engine.schemaAdd(field.name, COLUMN_TYPES[field.type], field.nullable);
       }
-      return engine.createTable(name, retentionMaxAgeMs);
+      return engine.createTable(name);
     });
   }
 
   /**
-   * テーブルに行を追加する
+   * 起動時と同じ時計の単調時刻で、テーブルに行を追加する
    *
    * 完了していない書き込みが多すぎて拒否された場合は "backpressure" を返す。
    * スキーマに合わないなど、それ以外の理由で追加できなかった場合は例外を投げる。
    */
-  append(table: number, columns: readonly WireColumnData[]): AppendStatus {
+  append(table: number, columns: readonly WireColumnData[], monotonicMs: number): AppendStatus {
     return call(() => {
       const engine = this.#engine;
       engine.batchClear();
@@ -454,7 +459,7 @@ export class AkeEngine {
           engine.batchSetValidity(column.validity);
         }
       }
-      switch (engine.append(table)) {
+      switch (engine.append(table, monotonicMs)) {
         case AppendOutcome.Appended: {
           return "ok";
         }
@@ -470,12 +475,7 @@ export class AkeEngine {
    *
    * `payload` は、テキストの全体を入れる VARIANT のカラムの名前である。
    */
-  createJsonTable(
-    name: string,
-    columns: readonly JsonColumnDefinition[],
-    payload: string,
-    retentionMaxAgeMs?: number,
-  ): number {
+  createJsonTable(name: string, columns: readonly JsonColumnDefinition[], payload: string): number {
     return call(() => {
       const engine = this.#engine;
       engine.jsonMappingClear();
@@ -487,7 +487,7 @@ export class AkeEngine {
           column.nullable,
         );
       }
-      return engine.createJsonTable(name, payload, retentionMaxAgeMs);
+      return engine.createJsonTable(name, payload);
     });
   }
 
@@ -497,9 +497,9 @@ export class AkeEngine {
    * 行にできなかったテキストは取り込まず、残りのテキストだけを追加する。
    * JSON を取り込むテーブルではない場合は例外を投げる。
    */
-  appendJson(table: number, texts: readonly string[]): AppendJsonResult {
+  appendJson(table: number, texts: readonly string[], monotonicMs: number): AppendJsonResult {
     const { data, lengths } = this.#encodeStrings(texts);
-    return this.appendJsonEncoded(table, data, lengths);
+    return this.appendJsonEncoded(table, data, lengths, monotonicMs);
   }
 
   /**
@@ -508,10 +508,15 @@ export class AkeEngine {
    * 呼び出し側で UTF-8 にしておくことで、worker の structured clone と変換を省く。
    * `lengths` は `data` の値を区切る長さである。
    */
-  appendJsonEncoded(table: number, data: Uint8Array, lengths: Uint32Array): AppendJsonResult {
+  appendJsonEncoded(
+    table: number,
+    data: Uint8Array,
+    lengths: Uint32Array,
+    monotonicMs: number,
+  ): AppendJsonResult {
     return call(() => {
       const engine = this.#engine;
-      const outcome = engine.appendJson(table, data, lengths);
+      const outcome = engine.appendJson(table, data, lengths, monotonicMs);
       const rejected: RejectedJson[] = [];
       const count = engine.jsonRejectedCount();
       for (let index = 0; index < count; index += 1) {
@@ -640,15 +645,15 @@ export class AkeEngine {
             kind: "ready",
             deletedIncompleteSegments: engine.notificationDeletedSegments(),
             deletedSupersededSegments: engine.notificationSupersededSegments(),
-            startupDrops: {
-              partitions: engine.notificationExpiredPartitions(),
-              segments: engine.notificationExpiredSegments(),
-              bytes: engine.notificationExpiredBytes(),
+            startupExpiryCandidates: {
+              partitions: engine.notificationExpiryCandidatePartitions(),
+              segments: engine.notificationExpiryCandidateSegments(),
+              bytes: engine.notificationExpiryCandidateBytes(),
             },
           };
         }
         case NotificationKind.RecoveryFailed: {
-          return { kind: "recoveryFailed" };
+          return { kind: "recoveryFailed", reason: engine.notificationRecoveryReason() };
         }
         case NotificationKind.SegmentSealed: {
           return {
@@ -684,6 +689,9 @@ export class AkeEngine {
         case NotificationKind.CompactionFailed: {
           const skipped = engine.notificationPath();
           return { kind: "compactionFailed", skipped: skipped === "" ? undefined : skipped };
+        }
+        case NotificationKind.CompactionCancelledByRetention: {
+          return { kind: "compactionCancelledByRetention" };
         }
         case NotificationKind.PartitionDropped: {
           return {

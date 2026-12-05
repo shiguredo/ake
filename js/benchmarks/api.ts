@@ -38,8 +38,6 @@ export interface RunOptions {
   readonly ticks: number;
   /** 投入する間隔 (ミリ秒) */
   readonly intervalMs: number;
-  /** ローグループを出力する間隔 (ミリ秒) */
-  readonly rowGroupIntervalMs: number;
 }
 
 /** 1 回の投入の計測結果 */
@@ -62,7 +60,6 @@ export interface TickResult {
 export interface RunResult {
   readonly format: StatsFormat;
   readonly connections: number;
-  readonly rowGroupIntervalMs: number;
   readonly ticks: readonly TickResult[];
   /** テーブルの数 */
   readonly tables: number;

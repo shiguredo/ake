@@ -1,131 +1,196 @@
 # Ake リテンション仕様
 
-## 1. 目的と範囲
+## 1. 目的
 
-Ake の主目的は、ブラウザでアプリのデータを追記し、Parquet として永続化し、DuckDB で分析できることである。リテンションはストレージを有限に保つ補助機能であり、次の制約を守る。
+Ake の主目的は、ブラウザでアプリのデータを追記し、Parquet として永続化し、DuckDB で分析できることである。リテンションは、ストレージを有限に保つための補助機能である。行の不変性、追記の性能、コミットの耐久性、複数のタブからの利用、復旧を壊さないことを条件とする。
 
-- 行の不変性を壊さない。行単位の更新・削除は行わない
-- 追記性能、コミットの耐久性、DuckDB クエリ、複数タブ、復旧を壊さない
-
-リテンションは、指定した期間を過ぎたパーティションを丸ごとドロップする。ドロップは行単位の削除とは区別されるライフサイクル操作である。
+Ake は行単位の更新と削除を行わない。リテンションは、指定した期間を過ぎたパーティションを丸ごとドロップするライフサイクル操作として実装する。
 
 ## 2. 用語
 
-- パーティション: 追記先を時間で区切った単位。幅は `partition_ms` で決まる
+- パーティション: 一定の時間幅に受け付けた行をまとめる単位
 - アクティブパーティション: 現在の追記先のパーティション
-- ドロップ: 期限切れのパーティションのセグメントとディレクトリをまとめて削除すること
-- ロジカルウォール: リテンションの判定に使う時刻。外部から注入された実時刻 (`wall_ms`) を、前方ジャンプの制限を適用して進めた値
-- スナップショット: ある時点で確定済みだったセグメントの一覧
+- ドロップ: 期限切れのパーティションを確定済みの一覧から外し、ディレクトリを削除すること
+- ロジカルウォール: リテンションの判定に使う時刻。起動時の実時刻に、起動からの単調時計の経過を加えた値
+- 期限切れ候補: 起動した実時刻の上では期限切れに見えるが、起動直後の猶予のため残しているパーティション
 
-## 3. ストレージのレイアウト
+## 3. 保存形式
+
+パーティションは、パーティションの幅と開始時刻をディレクトリ名に持つ Hive 形式で保存する。
 
 ```text
 tables/<table>/partition_ms=<ms>/partition_start_ms=<epoch_ms>/<segment>.parquet
 ```
 
-- `partition_ms` はパーティションの幅 (ミリ秒)、`partition_start_ms` はパーティションの開始時刻 (エポックミリ秒)
-- `partition_ms` はリテンションの有無にかかわらず常に使う
-- `partition_ms` を変えると、パスに埋め込まれた幅と一致しなくなるため、既存ストアを開けなくなる
+`partition_ms` はパーティションの幅、`partition_start_ms` はパーティションの開始時刻である。`partition_start_ms` は `partition_ms` の倍数になる。リテンションを指定していないストアでも、パーティションは常にこの形式で作る。
 
-DuckDB-Wasm からは、`hive_partitioning` を有効にすると、パスの `key=value` のディレクトリ名がカラムとして読める。実際のパスは `partition_ms` と `partition_start_ms` の 2 段であり、両方がカラムになる。高レベル API は開始時刻だけを公開するため、次の例では開始時刻の 1 段を使う。
+パーティションの幅を変えると、パスに埋め込まれた幅と設定が一致しなくなるため、既存のストアは開けなくなる。復旧は、ファイルを列挙できなかった場合、旧レイアウトのセグメントを見つけた場合、幅が設定と違う場合、開始時刻が幅の倍数でない場合に失敗する。復旧に失敗したエンジンは利用できない。
+
+DuckDB は、`hive_partitioning` を有効にすると、パスにある `key=value` のディレクトリ名をカラムとして読める。`partition_ms` と `partition_start_ms` は、このためのパーティションの列として予約している。テーブルのカラム名には使えない。
+
+### 低レベル API のパスを DuckDB で扱う
 
 ```typescript
 import { DuckDBDataProtocol } from "@duckdb/duckdb-wasm";
 
 // database は初期化済みの AsyncDuckDB
-const snapshot = await store.snapshot();
+// runner と storage は起動済みの EngineRunner と、それが使う OpfsStorage
 const names: string[] = [];
-for (const [index, segment] of snapshot.segments.entries()) {
-  // File は、ファイル全体をメモリへ読み込まずに登録できる
-  const file = await snapshot.getFile(segment);
-  // ディレクトリ名を `key=value` にすると、DuckDB がパーティションの値をカラムとして読める
-  const name = `partition_start_ms=${segment.partitionStartMs}/segment-${index}.parquet`;
-  await database.registerFileHandle(name, file, DuckDBDataProtocol.BROWSER_FILEREADER, true);
-  names.push(`'${name}'`);
+for (const segment of runner.segments().filter((item) => item.table === "logs")) {
+  const file = await storage.getFile(segment.path);
+  await database.registerFileHandle(segment.path, file, DuckDBDataProtocol.BROWSER_FILEREADER, true);
+  names.push(`'${segment.path}'`);
 }
-await snapshot.close();
 
 const connection = await database.connect();
 const result = await connection.query(
-  `SELECT kind, partition_start_ms, count(*) AS rows
+  `SELECT partition_start_ms, count(*) AS rows
    FROM read_parquet([${names.join(", ")}], hive_partitioning = true)
-   GROUP BY kind, partition_start_ms`,
+   GROUP BY partition_start_ms`,
 );
 ```
 
-## 4. リテンションの判定
+高レベル API で DuckDB にファイルを渡す例は [README](../README.md#duckdb-wasm-から読む) を参照する。
 
-- ストア全体のリテンションは `retention.max_age_ms` で指定する。最初に開くタブが省略した場合、ストア全体としてはドロップしない。2 つ目のタブが省略した場合は、最初に開いたエンジンの値を使う
-- テーブルごとのリテンションは、`create_table_with_retention` (Rust) または `Store.table(name, schema, { retention })` (高レベル JS) で指定する
-- テーブルごとのリテンションは、ストア全体のリテンション以下でなければならない。ストア全体の設定が無い場合は上限が無く、テーブルごとの設定だけでドロップする
-- `max_age_ms >= partition_ms` でなければならない。`max_age_ms == partition_ms` は許すが、実際に残る期間は最大 2 パーティション分の時間になる
-- 期限切れの条件は、`partition_start_ms + partition_ms <= logical_wall_ms - max_age_ms` を満たし、かつアクティブパーティションでないことである
-- 行の寿命はパーティション内の位置に依存し、最大で `max_age_ms + partition_ms` にティック間隔を加えた時間まで残る。パーティションの後半に追加した行ほど短くなる
+## 4. 設定
 
-## 5. ドロップの実行
+保持期間は、ストアを開くときに確定する。開いた後に変えることはできず、次に開くときに指定し直す。設定は保存しない。
 
-- 定期のドロップは `Event::TickWall` でのみ実行する。`Event::Tick` はパーティションの切り替えもドロップもしない。起動時の復旧では、`Event::TickWall` なしで最大 8 個の削除を依頼する
-- 1 回のティックで削除を依頼するパーティションは最大 8 個である。超えた分は後続のティックで 8 個ずつ処理する
-- 削除に失敗したパーティションは後続の `Event::TickWall` で再試行し、失敗を通知する。1 ティックで再試行するのは最大 4 個であり、残りの枠はまだ試していないパーティションに回す
-- リテンションの期間を過ぎた (次の 1 パーティション幅の間に削除される) パーティションは、自動のコンパクションの対象にしない。書き直しても、すぐに削除されるためである
-- ドロップの対象になったパーティションには新しいセグメントを作らない
+- ストア全体の保持期間は `maxAgeMs` で指定する。省略すると、ストア全体としてはドロップしない
+- テーブルごとの保持期間は `tableMaxAgeMs` で指定する。ここにないテーブルは、ストア全体の保持期間を使う
+- 保持期間は、どちらもパーティションの幅以上でなければならない
+- ストア全体の保持期間がある場合、テーブルごとの保持期間はそれ以下でなければならない
+- ストア全体の保持期間がない場合、上限はない。テーブルごとの保持期間を指定したテーブルだけをドロップする
 
-## 6. 保護されるデータ
+```typescript
+const store = await Store.open({
+  directory: "ake",
+  retention: {
+    maxAgeMs: 7 * 24 * 3_600_000,
+    tableMaxAgeMs: {
+      debug_logs: 24 * 3_600_000,
+    },
+  },
+});
+```
 
-- アクティブパーティションはドロップしない。書き込み先であるため
-- 書き込みや同期が終わっていないセグメントがあるパーティションはドロップしない。セグメントが確定するまで待つ
-- コンパクションの入力に期限切れのパーティションが含まれる場合、そのコンパクションを中止してからパーティションをドロップする
-- ドロップはパーティション単位であり、パーティション内の行の一部だけを残すことはない
+`retention` を省略した場合、最初に開いたタブではドロップしない。`false` を指定すると、リテンションなしを明示したものとして扱う。空のオブジェクトも `false` と同じである。
 
-## 7. 起動時の復旧
+同じディレクトリを開いているタブがある場合、後から開くタブは同じエンジンを共有する。保持期間を省略すると起動済みの設定を引き継ぎ、違う設定を明示すると接続できない。既存の設定に保持期間がある場合に `false` を指定したときも同じである。保持期間の不一致は `isStoreRetentionConflictError` で判別できる。実際に使っている設定は `store.retention` で取得できる。
 
-- 復旧時は、ストア全体のリテンションだけを使って期限切れを判定する。テーブルごとのリテンションは、その接続でテーブルを作った後に適用される
-- 起動時にドロップ待ちだった期限切れデータの概要は、`startupDrops` で返す。パーティション数、セグメント数、バイト数を持つ
-- `startupDrops` は、ストア全体のリテンションで期限切れになったパーティションの概要であり、テーブルごとの短いリテンションによるドロップは含まない
-- 復旧時に発行する削除は最大 8 個である。低レベル API の listener には起動時のドロップも通知され、`startupDrops` と重複して受け取る。高レベル `Store` のタブには、起動完了前のため届かない。8 個を超える分は後続のティックでドロップされ、ドロップの通知が届き得る
-- 2 つ目のタブの `startupDrops` は 0 になる。エンジンを起動したタブだけが概要を持つ
+低レベル API と Rust でも、保持期間はエンジンの起動時に確定する。テーブルを作るときに保持期間を指定することはできない。復旧したデータの期限切れの判定にも、この設定を使う。
 
-## 8. 時計
+## 5. 判定
 
-- エンジンは時計を持たない。時刻は `Event::TickWall { monotonic_ms, wall_ms }` で注入する
-- 実時刻の前方ジャンプは、単調時計の進みに `max_wall_jump_ms` を加えた範囲に制限する。既定値は 60 秒
-- `initial_wall_ms` は起動時の実時刻である。Rust の `EngineConfig` では 0 が既定値で、0 の場合は最初の `Event::TickWall` の実時刻を基準にする。低レベル JavaScript の `EngineOptions` では省略すると `Date.now()` になる。リテンションを有効にする場合は、起動時刻を設定する
+エンジンはティックごとの実時刻を受け取らない。起動時の実時刻 `initial_wall_ms` に、起動からの単調時計の経過を加えた値をロジカルウォールとして使う。低レベル JavaScript では、`initialClock` の `wallMs` と `monotonicMs` がこの起点になる。
 
-## 9. API
+起動後に実時刻が変わっても、ロジカルウォールには反映しない。単調時計の値は起動時や前に受け付けた値を下回ってはならない。下回る値は拒否し、状態は変えない。行を受け付ける時刻も同じ時計で測り、次のパーティションに達していれば、追記先をその場で切り替える。
+
+期限切れの条件は、パーティションの終了時刻に保持期間を加えた値がロジカルウォール以下であることである。パーティションの終了時刻は `partition_start_ms + partition_ms` になる。ただし、次の 2 つのパーティションは除く。
+
+- アクティブパーティション
+- 書き込みや同期が終わっていないセグメントがあるパーティション
+
+保持期間はパーティションの終了時刻から数える。その中で早く追加した行ほど、期限の判定まで長く残る。稼働中に追加した行では、保持期間から、保持期間にパーティションの幅を加えた時間までが判定の目安になる。その後のティックで判定するため、実際に一覧から外れる時刻やファイルの削除が終わる時刻の上限ではない。
+
+### 起動直後の猶予
+
+起動した直後は、保存されているデータが実時刻の上で期限切れに見えても、物理的にドロップしない。エンジンが起動してから、そのテーブルの保持期間と同じだけ単調時計が進むまでは残す。実時刻が大きく進んだ状態で再起動しても、データをすぐには失わないためである。
+
+この猶予の間、期限切れに見えるパーティションは確定済みの一覧に残り、読み取りの対象にもなる。猶予の経過とパーティションの期限の両方を満たすと、ドロップの対象になる。保持期間に達する前に再起動を繰り返すと、復旧したデータのドロップは遅れる。稼働中に追加した行では、パーティションの期限が来る時点で猶予も過ぎているため、追加の待ち時間にはならない。
+
+起動した時点で期限切れに見えたデータの概要は、JavaScript では `startupExpiryCandidates`、Rust では `Notification::Ready` の `expiry_candidate_*` で知らせる。起動時点の集計であり、ドロップの完了件数でも、現在残っている件数でもない。同じエンジンを共有するタブは同じ値を受け取る。
+
+未来の開始時刻を持つパーティションのセグメントがストアにあっても、起動した実時刻から決めたパーティションがアクティブになる。ファイルの存在によってアクティブパーティションを先へ進めることはない。時計がその開始時刻に達したら、復旧した連番の続きから書く。
+
+## 6. ドロップの実行
+
+期限切れの判定とドロップの依頼は、ティックのときだけ行う。Rust では `Event::Tick`、低レベル JavaScript では `EngineRunner.tick`、高レベル API ではワーカーが定期的に送るティックである。
+
+- 同時に依頼するディレクトリの削除は 1 件だけであり、1 回のティックで依頼する削除も 1 件だけにする。残りは後続のティックで処理する
+- 失敗したパーティションは待ち行列の末尾へ戻す。特定のパーティションが後続を追い越し続けないようにするためである
+- ドロップの対象になったパーティションには、新しいセグメントを作らない
+
+同じ起動の間は、ドロップの対象になったパーティションのセグメントを、確定済みの一覧からまとめて外す。ディレクトリの削除が終わっていなくても、`segments()` や `snapshot()` には現れない。物理的な削除はディレクトリを再帰的に消す操作であり、原子的ではない。途中で失敗すると、一部のファイルだけが残ることがある。失敗は通知し、次のティック以降に再試行する。物理的な削除が終わるまでの時間に上限はない。
+
+ディレクトリの削除を終える前にエンジンが終了すると、残ったファイルが次の起動の一覧に現れることがある。残ったデータにも、新しいエンジンの設定と猶予を適用する。
+
+コンパクション中のパーティションが期限切れになると、そのパーティションの書き直しを中止してからドロップする。JavaScript でまとめ直しを依頼している場合は、期限切れになっていないセグメントの処理を続ける。Rust では、物理的なドロップの結果とは別に `Notification::CompactionCancelledByRetention` を通知する。
+
+自動のコンパクションは、書き直してもすぐにドロップされるパーティションを最初から対象にしない。
+
+## 7. 通知と概要
+
+| 名前 | 内容 |
+| --- | --- |
+| `PartitionDropped` | 期限切れのパーティションをドロップした。`table`、`partition_start_ms`、`segments`、`bytes` を持つ |
+| `PartitionDropFailed` | ドロップに失敗した。失敗したパーティションは待ち行列の末尾へ戻り、次のティック以降に再試行する |
+| `startupExpiryCandidates` / `Ready` | 起動した時点で期限切れに見えるが、猶予のため残しているデータの概要。高レベル JavaScript では `startupExpiryCandidates`、Rust では `Notification::Ready` の `expiry_candidate_partitions`、`expiry_candidate_segments`、`expiry_candidate_bytes` で受け取る |
+
+高レベル API の `onRetentionDrop` と `onRetentionDropFailed` は、テーブル名、セグメント数、バイト数、ドロップしたパーティションの終了時刻を渡す。終了時刻は `droppedBeforeMs` であり、保持期間の境界ではない。
+
+コミットはリテンションとは別である。`commit()` の完了は、依頼した時点までの行が一度は確定済みのセグメントとして公開されたことを示す。公開の後にリテンションでドロップされても、コミットの結果は変わらない。
+
+## 8. API
 
 ### 高レベル JavaScript (`@shiguredo/ake`)
 
-```ts
+```typescript
+import { Store } from "@shiguredo/ake";
+
 const store = await Store.open({
-  directory: "my-store",
-  retention: { maxAgeMs: 7 * 24 * 3_600_000 },
+  directory: "ake",
+  retention: {
+    maxAgeMs: 7 * 24 * 3_600_000,
+    tableMaxAgeMs: {
+      debug_logs: 24 * 3_600_000,
+    },
+  },
 });
 
+const debugLogs = await store.table("debug_logs", {
+  timestamp_ms: "float64",
+  message: "string",
+});
+debugLogs.append({ timestamp_ms: Date.now(), message: "started" });
+await store.commit();
+
 store.onRetentionDrop = (drop) => {
-  console.log(drop.table, drop.droppedBeforeMs);
+  console.log(drop.table, drop.segments, drop.bytes, drop.droppedBeforeMs);
 };
-
 store.onRetentionDropFailed = (failed) => {
-  console.log(failed.table, failed.droppedBeforeMs);
+  console.log(failed.table, failed.segments, failed.bytes);
 };
 
-console.log(store.startupDrops);
+console.log(store.retention);
+console.log(store.startupExpiryCandidates);
 ```
 
-- 公開の第 1 引数 (`StoreOptions`) に `partitionMs`、`maxWallJumpMs` を出さない。Hive / パスも出さない。内部設定の第 2 引数でのみ指定できる。ただし `SegmentInfo.partitionStartMs` は、DuckDB でパーティションの値を読むために出す
-- `SegmentInfo` は `id`、`table`、`partitionStartMs`、`sequence`、`lastSequence`、`bytes`、`rows` を持つ。ファイルは `Snapshot.getFile()` で解決する
-- ドロップのイベントは `table`、`segments`、`bytes`、`droppedBeforeMs` を返す
-- 2 つ目のタブは、`maxAgeMs` を省略した場合は最初に開いたエンジンの値を使い、明示的に違う値を指定した場合はリジェクトする
-- `Store.destroy(directory)` は、開いているストアがあるとリジェクトする
+2 つ目のタブで、既に開いているストアと違う保持期間を明示した場合を判別できる。
+
+```typescript
+import { Store, isStoreRetentionConflictError } from "@shiguredo/ake";
+
+try {
+  await Store.open({
+    directory: "ake",
+    retention: { maxAgeMs: 24 * 3_600_000 },
+  });
+} catch (error) {
+  if (isStoreRetentionConflictError(error)) {
+    console.log("既に開いているストアと保持期間が違う");
+  }
+}
+```
 
 ### 低レベル JavaScript (`@shiguredo/ake/api`)
 
-```ts
+```typescript
 import { EngineRunner, OpfsStorage, loadWasm } from "@shiguredo/ake/api";
 
 const wasm = await loadWasm();
-const storage = await OpfsStorage.open("my-store");
-const { runner, startupDrops } = await EngineRunner.start(
+const storage = await OpfsStorage.open("ake");
+const { runner, startupExpiryCandidates } = await EngineRunner.start(
   wasm,
   storage,
   {
@@ -138,9 +203,8 @@ const { runner, startupDrops } = await EngineRunner.start(
     compression: "zstd",
     statistics: true,
     partitionMs: 3_600_000,
-    initialWallMs: Date.now(),
-    maxWallJumpMs: 60_000,
-    retentionMaxAgeMs: 7 * 24 * 3_600_000,
+    initialClock: { wallMs: Date.now(), monotonicMs: performance.now() },
+    retention: { maxAgeMs: 7 * 24 * 3_600_000 },
   },
   {
     onSegmentFailed: (path, lostRows) => {
@@ -155,65 +219,66 @@ const { runner, startupDrops } = await EngineRunner.start(
   },
 );
 
-console.log(startupDrops);
+console.log(startupExpiryCandidates);
 
-runner.tick(monotonicMs, wallMs);
-await runner.compact();
-const segments = runner.segments();
+runner.tick(performance.now());
 ```
 
-- `partitionMs`、`initialWallMs`、`maxWallJumpMs`、`retentionMaxAgeMs` を明示できる
-- `onPartitionDropped` と `path` / パーティション付きの `SegmentInfo` を公開する
-- `tick` と `compact` を手動で呼べる
-- `retentionMaxAgeMs` は `EngineOptions` の入力であり、0 の場合はドロップしない。実効値は高レベル API の `Store.retentionMaxAgeMs` で取得する
-- `OpfsStorage.open` はストアの排他ロックを取得し、`close` で解放する
-- 高レベル `Store` はこの低レベル API の上に実装する
-- `StoreInternalOptions` は E2E / benchmark / examples 用の内部設定であり、公開 API としては扱わない
+`tick` と `append`、`appendJson`、`appendJsonEncoded` には、`initialClock.monotonicMs` を起点にした同じ単調時計の値を渡す。値は起点以上で、前に渡した値以上でなければならない。
 
 ### Rust
 
+Rust のエンジンは自身で時計を読まない。実時刻に合わせて保存する場合は、起動時に実時刻と単調時計を取得して渡す。`initial_wall_ms` の既定値は 0 であり、そのまま使うと Unix エポックを起点とするパーティションに書く。将来、実時刻を指定して開き直すと、そのデータは起動時の猶予を過ぎた後にドロップの対象になり得る。
+
 ```rust
+use std::collections::BTreeMap;
+
+use ake::config::{EngineConfig, Retention};
+use ake::engine::Engine;
+use ake::event::Event;
+use ake::notification::Notification;
+
 let mut config = EngineConfig::new();
 config.partition_ms = 3_600_000;
-config.initial_wall_ms = now;
-config.max_wall_jump_ms = 60_000;
-config.retention = Some(Retention { max_age_ms: 7 * 24 * 3_600_000 });
+// 起動した時点の実時刻と単調時計の値
+config.initial_wall_ms = now_wall_ms;
+config.initial_monotonic_ms = now_monotonic_ms;
+config.retention = Retention {
+    max_age_ms: Some(7 * 24 * 3_600_000),
+    table_max_age_ms: BTreeMap::from([("debug_logs".to_string(), 24 * 3_600_000)]),
+};
 
-SegmentInfo {
-    path,
-    table,
-    partition_ms,
-    partition_start_ms,
-    sequence,
-    last_sequence,
-    num_bytes,
-    num_rows,
+let mut engine = Engine::new(config)?;
+// Action::List と Event::Listed を処理して起動時の復旧を終えた後、
+// Notification::Ready で期限切れ候補の概要を受け取れる
+if let Some(Notification::Ready {
+    expiry_candidate_partitions,
+    expiry_candidate_segments,
+    expiry_candidate_bytes,
+    ..
+}) = engine.poll_notification()
+{
+    println!(
+        "{expiry_candidate_partitions} partitions, {expiry_candidate_segments} segments, {expiry_candidate_bytes} bytes"
+    );
 }
 
-Event::TickWall { monotonic_ms, wall_ms }
-Notification::PartitionDropped { table, partition_start_ms, segments, bytes }
-Notification::PartitionDropFailed { table, partition_start_ms, segments, bytes }
+// table と batch は作成済みとする。行を追加するときも、同じ単調時計の値を渡す
+engine.append(table, &batch, now_monotonic_ms)?;
+engine.handle_event(Event::Tick {
+    now_ms: next_monotonic_ms,
+})?;
 ```
 
-- `create_table_with_retention(name, schema, retention)` でテーブルごとのリテンションを指定できる
-- `Engine::new` は `InvalidPartitionMs` と `RetentionShorterThanPartition` を返す
-- `create_table_with_retention` は `RetentionShorterThanPartition`、`TableRetentionExceedsStore`、`ReservedColumnName`、`NotReady`、`InvalidName`、`DuplicateTable` を返す
-- `ReservedColumnName` は、`partition_ms` と `partition_start_ms` を大文字小文字を区別せず予約しているため返る
+- 起動時に、保持期間がパーティションの幅未満なら `RetentionShorterThanPartition`、テーブルごとの期間がストア全体の期間を超えていれば `TableRetentionExceedsStore`、保持期間を指定したテーブル名が不正なら `InvalidName` を返す
+- `SegmentInfo` は `path`、`table`、`partition_ms`、`partition_start_ms`、`sequence`、`last_sequence`、`num_bytes`、`num_rows` を持つ
+- ドロップの通知は `Notification::PartitionDropped` と `Notification::PartitionDropFailed` である
 
-## 10. 通知
-
-| 通知 | 内容 |
-| --- | --- |
-| `PartitionDropped` | 期限切れのパーティションをドロップした。`table`、`partition_start_ms`、`segments`、`bytes` を持つ |
-| `PartitionDropFailed` | ドロップに失敗した。後続の `Event::TickWall` で再試行する |
-| `onRetentionDrop` | 高レベルのドロップ通知。`table`、`segments`、`bytes`、`droppedBeforeMs` を持つ |
-| `onRetentionDropFailed` | 高レベルの、ドロップに失敗したときの通知。後続のティックで再試行する |
-
-- `droppedBeforeMs` は、ドロップしたパーティションの終了時刻 (`partition_start_ms + partition_ms`) である。リテンションの境界ではない
-- 利用者のコールバックの例外で、エンジンやストアの処理を止めない
-
-## 11. 不変条件
+## 9. 不変条件
 
 - アクティブパーティションはドロップしない
 - 書き込みや同期が終わっていないセグメントがあるパーティションは、セグメントが確定するまでドロップしない
 - ドロップはパーティション単位であり、行単位の削除はしない
+- 同じ起動の間は、ドロップの対象になったパーティションのセグメントを一覧に残さない
+- 物理的な削除を終える時刻は保証しない。ドロップ完了は削除が成功してから通知する
+- 単調時計は後退させない

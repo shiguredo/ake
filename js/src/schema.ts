@@ -181,7 +181,7 @@ function describe(value: unknown): string {
  * 1 文字以上 64 文字以下の ASCII 英数字・`_`・`-` だけを許可する。
  */
 export function validateName(kind: string, name: string): void {
-  if (!NAME_PATTERN.test(name)) {
+  if (typeof name !== "string" || !NAME_PATTERN.test(name)) {
     throw new RangeError(
       `invalid ${kind}: expected 1 to 64 characters of [A-Za-z0-9_-], actual=${JSON.stringify(name)}`,
     );

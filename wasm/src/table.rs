@@ -13,7 +13,7 @@ use ake::parquet::schema::{DataType, Field, Schema};
 use wasm_bindgen::JsError;
 use wasm_bindgen::prelude::wasm_bindgen;
 
-use crate::engine::{Engine, js_error, retention_from_milliseconds};
+use crate::engine::{Engine, js_error, to_milliseconds};
 use crate::kind::{AppendOutcome, ColumnType};
 
 #[wasm_bindgen]
@@ -51,16 +51,11 @@ impl Engine {
     ///
     /// 成功しても失敗しても、組み立て中のスキーマは空になる。
     #[wasm_bindgen(js_name = createTable)]
-    pub fn create_table(
-        &mut self,
-        name: &str,
-        retention_max_age_ms: Option<f64>,
-    ) -> Result<u32, JsError> {
+    pub fn create_table(&mut self, name: &str) -> Result<u32, JsError> {
         let fields = core::mem::take(&mut self.fields);
         let schema = Schema::new(fields).map_err(js_error)?;
-        let retention = retention_from_milliseconds(retention_max_age_ms)?;
         self.engine
-            .create_table_with_retention(name, schema, retention)
+            .create_table(name, schema)
             .map(TableId::get)
             .map_err(js_error)
     }
@@ -158,15 +153,19 @@ impl Engine {
         Ok(())
     }
 
-    /// 組み立てたバッチをテーブルに追加する。
+    /// 起動時と同じ時計の単調時刻で、組み立てたバッチをテーブルに追加する。
     ///
     /// 成功しても失敗しても、組み立て中のバッチは空になる。
     /// 完了していない書き込みが多すぎて拒否した場合は、失敗ではなく
     /// [`AppendOutcome::Backpressure`] を返す。
-    pub fn append(&mut self, table: u32) -> Result<AppendOutcome, JsError> {
+    pub fn append(&mut self, table: u32, monotonic_ms: f64) -> Result<AppendOutcome, JsError> {
         let columns = core::mem::take(&mut self.columns);
         let batch = ColumnBatch::new(columns).map_err(js_error)?;
-        match self.engine.append_owned(TableId::new(table), batch) {
+        let monotonic_ms = to_milliseconds(monotonic_ms, "monotonicMs")?;
+        match self
+            .engine
+            .append_owned(TableId::new(table), batch, monotonic_ms)
+        {
             Ok(()) => Ok(AppendOutcome::Appended),
             Err(Error::Backpressure { .. }) => Ok(AppendOutcome::Backpressure),
             Err(error) => Err(js_error(error)),

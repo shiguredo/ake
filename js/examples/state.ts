@@ -3,8 +3,8 @@
 // 状態は signal で持ち、画面は値を読むだけにする。
 
 import { signal } from "@preact/signals";
-import { Store, isStoreRetentionConflictError } from "@shiguredo/ake";
-import type { JsonSchema, JsonTable, SegmentInfo, StartupDrops } from "@shiguredo/ake";
+import { Store } from "@shiguredo/ake";
+import type { JsonSchema, JsonTable, SegmentInfo, StartupExpiryCandidates } from "@shiguredo/ake";
 
 import { forgetSegments, runQuery } from "./duckdb.ts";
 import type { QueryResult } from "./duckdb.ts";
@@ -68,7 +68,7 @@ const COLLECT_INTERVAL_MS = 1000;
  * セグメントを自動で確定する間隔 (ミリ秒)
  *
  * ストアは、コミットしなくても、この間隔でセグメントを確定済みのファイルとして公開する。
- * 既定値と同じ 5 秒である。画面の説明にも使うため、明示して渡す。
+ * 既定値と同じ 5 秒である。画面の説明にも使う。
  */
 export const SEGMENT_INTERVAL_MS = 5000;
 
@@ -76,30 +76,27 @@ export const SEGMENT_INTERVAL_MS = 5000;
  * コンパクションを自動で始める、まとめられるセグメントの数
  *
  * 小さなセグメントがこの数だけたまると、ストアが自動で 1 つのセグメントへ書き直す。
- * 既定値は 12 である。サンプルでは、ファイルがまとまる様子が早く見えるように減らしている。
+ * 既定値と同じ 12 である。画面の説明にも使う。
  */
-export const COMPACTION_MIN_SEGMENTS = 6;
+export const COMPACTION_MIN_SEGMENTS = 12;
 
 /** 確定済みのセグメントの一覧を読み直す間隔 (ミリ秒) */
 const REFRESH_INTERVAL_MS = 1000;
 
-/**
- * パーティションの幅 (ミリ秒)
- *
- * リテンションの期間は、この幅より短くできない。サンプルでは 1 分にして、ドロップが
- * 起きる様子を短い時間で観察できるようにしている。
- */
-const PARTITION_MS = 60_000;
-
 /** 既定のリテンションの期間 (ミリ秒) */
-const DEFAULT_RETENTION_MAX_AGE_MS = 60_000;
+const DEFAULT_RETENTION_MAX_AGE_MS = 3_600_000;
 
-/** 画面で選べるリテンションの期間。0 はドロップしない */
+/**
+ * 画面で選べるリテンションの期間。0 は明示的に無効にする
+ *
+ * パーティションの幅は公開 API では変えられず、既定の 1 時間である。リテンションの期間は
+ * パーティションの幅以上でなければならないため、1 時間以上の選択肢だけを用意する。
+ */
 export const RETENTION_OPTIONS: readonly { readonly label: string; readonly maxAgeMs: number }[] = [
-  { label: "1 分", maxAgeMs: 60_000 },
-  { label: "2 分", maxAgeMs: 120_000 },
-  { label: "5 分", maxAgeMs: 300_000 },
-  { label: "15 分", maxAgeMs: 900_000 },
+  { label: "1 時間", maxAgeMs: 3_600_000 },
+  { label: "2 時間", maxAgeMs: 7_200_000 },
+  { label: "5 時間", maxAgeMs: 18_000_000 },
+  { label: "15 時間", maxAgeMs: 54_000_000 },
   { label: "なし", maxAgeMs: 0 },
 ];
 
@@ -223,8 +220,8 @@ export const retentionDrops = signal(0);
 /** リテンションのドロップに失敗した回数 */
 export const retentionDropFailures = signal(0);
 
-/** 起動時にドロップ待ちだったデータの概要 */
-export const startupDropsSummary = signal<StartupDrops>({
+/** 起動時に期限切れに見えるが、猶予中で残っているデータの概要 */
+export const startupExpiryCandidates = signal<StartupExpiryCandidates>({
   partitions: 0,
   segments: 0,
   bytes: 0n,
@@ -548,55 +545,49 @@ function releaseHeldOpenLock(): void {
 }
 
 /** ストアを開く */
-export function openStore(): Promise<void> {
-  return serializeStoreOperation(openStoreNow);
+export function openStore(inheritRetention = false): Promise<void> {
+  return serializeStoreOperation(async () => {
+    errorMessage.value = "";
+    // 開けなかった理由は openStoreNow が画面の状態へ反映する
+    await openStoreNow(inheritRetention);
+  });
 }
 
 /**
  * 指定したリテンションでストアを開く
  *
- * ほかのタブが違う値でエンジンを開いている場合は、そのエンジンの値を使う。
+ * `maxAgeMs` が 0 の場合は、リテンションを明示的に無効にして開く。省略して
+ * ほかのタブの設定を黙って引き継ぐことはしない。
  */
-async function openWithRetention(maxAgeMs: number | undefined): Promise<Store> {
-  const internal = {
-    segmentIntervalMs: SEGMENT_INTERVAL_MS,
-    compactionMinSegments: COMPACTION_MIN_SEGMENTS,
-    partitionMs: PARTITION_MS,
-  };
-  try {
-    return await Store.open(
-      maxAgeMs === undefined
-        ? { directory: DIRECTORY }
-        : { directory: DIRECTORY, retention: { maxAgeMs } },
-      internal,
-    );
-  } catch (error) {
-    if (maxAgeMs !== undefined && isStoreRetentionConflictError(error)) {
-      // ほかのタブの設定を引き継ぐ
-      return Store.open({ directory: DIRECTORY }, internal);
-    }
-    throw error;
-  }
+function openWithRetention(maxAgeMs: number | undefined): Promise<Store> {
+  return Store.open({
+    directory: DIRECTORY,
+    // 期間なしは false で明示する。undefined は、先に開いたタブの設定を引き継ぐ意味になる
+    retention: maxAgeMs === undefined ? false : { maxAgeMs },
+  });
 }
 
 /**
  * ストアを開く
  *
- * 失敗した場合は、その内容を画面の状態へ反映し、リジェクトしない。
+ * 失敗した場合は、その内容を画面の状態へ反映し、リジェクトせずに false を返す。
  * `serializeStoreOperation` の中から呼び出すこと。
  */
-async function openStoreNow(): Promise<void> {
+async function openStoreNow(inheritRetention = false): Promise<boolean> {
+  if (store !== undefined) {
+    return true;
+  }
   let opened: Store | undefined;
   try {
     await waitForClearToFinish();
     releaseOpenLock = await holdOpenLock();
     storeStatus.value = "opening";
-    opened = await openWithRetention(
-      retentionMaxAgeMs.value > 0 ? retentionMaxAgeMs.value : undefined,
-    );
+    opened = inheritRetention
+      ? await Store.open({ directory: DIRECTORY })
+      : await openWithRetention(retentionMaxAgeMs.value > 0 ? retentionMaxAgeMs.value : undefined);
     // ほかのタブのエンジンを共有した場合は、その実効値を画面へ反映する
-    retentionMaxAgeMs.value = opened.retentionMaxAgeMs ?? 0;
-    startupDropsSummary.value = opened.startupDrops;
+    retentionMaxAgeMs.value = opened.retention?.maxAgeMs ?? 0;
+    startupExpiryCandidates.value = opened.startupExpiryCandidates;
     opened.onDropped = (dropped): void => {
       droppedRows.value += dropped.rows;
       droppedReasons.value = [dropped.reason, ...droppedReasons.value].slice(
@@ -611,7 +602,7 @@ async function openStoreNow(): Promise<void> {
       retentionDropFailures.value += 1;
     };
     // テーブルを取得できてから、開いたストアとして扱う
-    const openedTable = opened.jsonTable(TABLE, SCHEMA);
+    const openedTable = await opened.jsonTable(TABLE, SCHEMA);
     store = opened;
     table = openedTable;
     storeStatus.value = "ready";
@@ -629,7 +620,7 @@ async function openStoreNow(): Promise<void> {
     }
     // 開けなかったタブが、ほかのタブによる削除を妨げないようにする
     releaseHeldOpenLock();
-    return;
+    return false;
   }
   // セグメントは自動で確定されるため、一覧を定期的に読み直す
   refreshTimer ??= setInterval(() => {
@@ -637,6 +628,7 @@ async function openStoreNow(): Promise<void> {
     void refreshQuietly();
   }, REFRESH_INTERVAL_MS);
   await refreshQuietly();
+  return true;
 }
 
 /**
@@ -665,24 +657,20 @@ async function closeStoreNow(): Promise<void> {
     droppedReasons.value = [];
     retentionDrops.value = 0;
     retentionDropFailures.value = 0;
-    startupDropsSummary.value = { partitions: 0, segments: 0, bytes: 0n };
+    startupExpiryCandidates.value = { partitions: 0, segments: 0, bytes: 0n };
     queryResult.value = undefined;
     // 閉じるのに失敗しても解放する。解放しないと、削除するタブは待ち時間を超えて失敗する
     releaseHeldOpenLock();
   }
 }
 
-/** OPFS にあるストアのディレクトリを、まるごと削除する */
+/**
+ * OPFS にあるストアのディレクトリを、まるごと削除する
+ *
+ * ストアの排他は Store.destroy が取得する。開いているストアがある間は削除しない。
+ */
 async function removeDirectory(): Promise<void> {
-  const root = await navigator.storage.getDirectory();
-  try {
-    await root.removeEntry(DIRECTORY, { recursive: true });
-  } catch (error) {
-    // まだ何も保存していない場合は、削除するディレクトリがない
-    if (!(error instanceof DOMException && error.name === "NotFoundError")) {
-      throw error;
-    }
-  }
+  await Store.destroy(DIRECTORY);
 }
 
 /** 指定した時間だけ待つ */
@@ -792,9 +780,10 @@ export function setRetention(maxAgeMs: number): Promise<void> {
     serializeStoreOperation(async () => {
       if (store === undefined) {
         retentionMaxAgeMs.value = maxAgeMs;
+        await openStoreNow();
         return;
       }
-      if (maxAgeMs === store.retentionMaxAgeMs) {
+      if (maxAgeMs === (store.retention?.maxAgeMs ?? 0)) {
         return;
       }
       const previous = retentionMaxAgeMs.value;
@@ -806,14 +795,38 @@ export function setRetention(maxAgeMs: number): Promise<void> {
       try {
         // 未確定の行を失わないよう、閉じる前に確定する
         await store.commit();
-        await closeStoreNow();
-        retentionMaxAgeMs.value = maxAgeMs;
-        await openStoreNow();
       } catch (error) {
-        // 開き直せなかった場合は、元の値で戻す
-        retentionMaxAgeMs.value = previous;
-        await openStoreNow();
+        // 確定に失敗した場合は、開いているストアを閉じない。閉じると、まだ使える
+        // ストアを失ったうえに、開き直しにも失敗することがある
+        if (wasCollecting) {
+          await startCollecting();
+        }
         throw error;
+      }
+      try {
+        await closeStoreNow();
+      } catch (error) {
+        // 閉じるのに失敗した場合も、使える状態へ戻す。値を変えていないため、元の設定で開き直す
+        retentionMaxAgeMs.value = previous;
+        if ((await openStoreNow()) && wasCollecting) {
+          await startCollecting();
+        }
+        throw error;
+      }
+      retentionMaxAgeMs.value = maxAgeMs;
+      if (!(await openStoreNow())) {
+        // 新しい値では開けなかった。理由を残したうえで、元の値で使える状態へ戻す
+        const failure = errorMessage.value;
+        retentionMaxAgeMs.value = previous;
+        if (!(await openStoreNow())) {
+          throw new Error(
+            `failed to reopen the store with the previous retention: message=${errorMessage.value}`,
+          );
+        }
+        if (wasCollecting) {
+          await startCollecting();
+        }
+        throw new Error(failure);
       }
       if (wasCollecting && store !== undefined) {
         await startCollecting();
@@ -987,7 +1000,12 @@ export function download(segment: SegmentInfo): Promise<void> {
       }
       const snapshot = await store.snapshot();
       try {
-        const file = await snapshot.getFile(segment);
+        // 画面のセグメントは前の一覧から来ている。最新の一覧で取得し直す
+        const current = snapshot.segments.find(({ id }) => id === segment.id);
+        if (current === undefined) {
+          throw new Error(`segment is no longer available: id=${segment.id}`);
+        }
+        const file = await snapshot.getFile(current);
         const url = URL.createObjectURL(file);
         const anchor = document.createElement("a");
         anchor.href = url;

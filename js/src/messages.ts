@@ -1,26 +1,33 @@
 // ストアを開いたタブと、SharedWorker の間でやり取りするメッセージを定義する。
 
-import type { JsonColumnDefinition } from "./json.ts";
+import type { JsonColumnDefinition } from "./json-types.ts";
+import type { RetentionOptions } from "./retention.ts";
 import type { FieldDefinition } from "./schema.ts";
 import type {
   CompactionResult,
   EngineOptions,
   SegmentInfo,
-  StartupDrops,
+  StartupExpiryCandidates,
   WireColumnData,
 } from "./wasm.ts";
+
+/** タブと共有ワーカーで照合する版。メッセージの互換性を壊す変更では値を上げる */
+export const WORKER_PROTOCOL_VERSION = 2;
 
 /** ストアを開く依頼 */
 export interface OpenRequest {
   readonly type: "open";
   readonly id: number;
+  readonly protocolVersion: number;
   /** OPFS の直下に作る、ストアのディレクトリの名前 */
   readonly directory: string;
   /** ake-wasm の .wasm の URL */
   readonly wasmUrl: string;
   /** エンジンへ時刻を通知する間隔 (ミリ秒) */
   readonly tickIntervalMs: number;
-  readonly options: EngineOptions;
+  readonly options: Omit<EngineOptions, "initialClock" | "retention">;
+  /** 省略は既存の設定を継承する。false はリテンションなしを明示する */
+  readonly retention: RetentionOptions | false | undefined;
   /**
    * 依頼したタブが保持している、Web Locks のロックの名前
    *
@@ -36,8 +43,6 @@ export interface CreateTableRequest {
   readonly id: number;
   readonly name: string;
   readonly fields: readonly FieldDefinition[];
-  /** このテーブルだけの保持期間 (ミリ秒)。省略した場合はストア全体の設定を使う。 */
-  readonly retentionMaxAgeMs?: number | undefined;
 }
 
 /**
@@ -62,8 +67,20 @@ export interface CreateJsonTableRequest {
   readonly columns: readonly JsonColumnDefinition[];
   /** テキストの全体を入れる、VARIANT のカラムの名前 */
   readonly payload: string;
-  /** このテーブルだけの保持期間 (ミリ秒)。省略した場合はストア全体の設定を使う。 */
-  readonly retentionMaxAgeMs?: number | undefined;
+}
+
+/** テーブル種別とスキーマの照合に使う文字列表現。カラムの順序も定義の一部である */
+export function tableDefinitionOf(
+  request: Omit<CreateTableRequest, "id"> | Omit<CreateJsonTableRequest, "id">,
+): string {
+  return request.type === "createTable"
+    ? JSON.stringify({ type: request.type, fields: request.fields })
+    : JSON.stringify({ type: request.type, columns: request.columns, payload: request.payload });
+}
+
+/** 同名のテーブルが異なる定義で登録されている */
+export function tableDefinitionConflict(name: string): Error {
+  return new Error(`table is already open with a different definition: name=${name}`);
 }
 
 /**
@@ -103,6 +120,13 @@ export interface SnapshotRequest {
   readonly id: number;
 }
 
+/** この接続が取得した一覧にあるファイルを取得する依頼 */
+export interface GetFileRequest {
+  readonly type: "getFile";
+  readonly id: number;
+  readonly path: string;
+}
+
 /** ストアを閉じる依頼 */
 export interface CloseRequest {
   readonly type: "close";
@@ -119,18 +143,19 @@ export type WorkerRequest =
   | CommitRequest
   | CompactRequest
   | SnapshotRequest
+  | GetFileRequest
   | CloseRequest;
 
 /** 依頼が成功したときに返す値 */
 export type ResultValue =
   | {
       readonly kind: "opened";
-      readonly deletedIncompleteSegments: number;
-      readonly startupDrops: StartupDrops;
-      /** エンジンが実際に使っているストア全体の保持期間 (ミリ秒)。0 は保持期間なし */
-      readonly retentionMaxAgeMs: number;
+      readonly protocolVersion: number;
+      readonly startupExpiryCandidates: StartupExpiryCandidates;
+      readonly retention: RetentionOptions | undefined;
     }
   | { readonly kind: "snapshot"; readonly segments: readonly SegmentInfo[] }
+  | { readonly kind: "file"; readonly file: File }
   | { readonly kind: "compacted"; readonly result: CompactionResult }
   | { readonly kind: "done" };
 
@@ -146,6 +171,7 @@ export interface ErrorResponse {
   readonly type: "error";
   readonly id: number;
   readonly message: string;
+  readonly code?: "retentionConflict";
 }
 
 /** 行を保存できずに捨てたことを知らせる通知 */

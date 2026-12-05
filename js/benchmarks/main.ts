@@ -356,10 +356,8 @@ const api: AkeBenchApi = {
 
   async run(options: RunOptions): Promise<RunResult> {
     runCount += 1;
-    const store = await Store.open(
-      { directory: `bench-${runCount}` },
-      { rowGroupIntervalMs: options.rowGroupIntervalMs },
-    );
+    // ベンチマークも公開 API だけを使う。ローグループの出力間隔はストアの既定値に従う
+    const store = await Store.open({ directory: `bench-${runCount}` });
     let droppedRows = 0;
     store.onDropped = (dropped): void => {
       droppedRows += dropped.rows;
@@ -368,10 +366,10 @@ const api: AkeBenchApi = {
     const wideTables = new Map<string, Table<Schema>>();
     if (options.format === "wide") {
       for (const [type, schema] of wideSchemas()) {
-        wideTables.set(type, store.table(`rtc-${type}`, schema));
+        wideTables.set(type, await store.table(`rtc-${type}`, schema));
       }
     }
-    const longTable = store.table(LONG_TABLE, LONG_SCHEMA);
+    const longTable = await store.table(LONG_TABLE, LONG_SCHEMA);
 
     const ticks: TickResult[] = [];
     let totalRows = 0;
@@ -436,7 +434,6 @@ const api: AkeBenchApi = {
     return {
       format: options.format,
       connections: options.connections,
-      rowGroupIntervalMs: options.rowGroupIntervalMs,
       ticks,
       tables: options.format === "wide" ? wideTables.size : 1,
       rows: totalRows,

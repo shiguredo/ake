@@ -51,7 +51,7 @@ import { Store } from "@shiguredo/ake";
 const store = await Store.open({ directory: "ake" });
 
 // 末尾に ? を付けたカラムは NULL を許容する
-const stats = store.table("rtc_stats", {
+const stats = await store.table("rtc_stats", {
   timestamp_ms: "float64",
   kind: "string",
   packets_received: "int64",
@@ -71,7 +71,7 @@ await store.close();
 同じ形の行がたくさんある場合は、カラム単位で値をまとめて追加できます。
 
 ```typescript
-const samples = store.table("audio_level", { timestamp_ms: "float64", level: "float32" });
+const samples = await store.table("audio_level", { timestamp_ms: "float64", level: "float32" });
 samples.appendBatch({
   timestamp_ms: Float64Array.of(1000, 1020, 1040),
   level: Float32Array.of(0.1, 0.2, 0.3),
@@ -83,7 +83,7 @@ samples.appendBatch({
 JSON のテキストを、そのまま 1 行として追加できます。
 
 ```typescript
-const events = store.jsonTable("events", {
+const events = await store.jsonTable("events", {
   // 指定したキーの値は、型付きのカラムにも入る
   columns: {
     time: { key: "time", type: "timestampRfc3339" },
@@ -100,7 +100,7 @@ events.appendJson('{"time":"2026-12-01T09:00:00Z","message":"hello"}');
 公開しているのは、`Store`、`Table`、`JsonTable` の 3 つのクラスと、型である。
 
 ```typescript
-import { Store, Table, JsonTable } from "@shiguredo/ake";
+import { Store, Table, JsonTable, isStoreRetentionConflictError } from "@shiguredo/ake";
 import type {
   BatchOf,
   ColumnType,
@@ -111,35 +111,35 @@ import type {
   JsonSchema,
   RetentionDrop,
   RetentionDropFailed,
+  RetentionOptions,
   RowOf,
   Schema,
   SegmentInfo,
   Snapshot,
-  StartupDrops,
+  StartupExpiryCandidates,
   StorageStatus,
   StoreOptions,
-  TableOptions,
 } from "@shiguredo/ake";
 ```
 
 | API | 内容 |
 | --- | --- |
-| `Store.open(options)` | ストアを開く。`retention.maxAgeMs` でストア全体のリテンションを指定できる。`Promise<Store>` を返す |
+| `Store.open(options)` | ストアを開く。`retention` でストア全体とテーブルごとの保持期間を指定できる。`Promise<Store>` を返す |
 | `Store.destroy(directory)` | ストアのディレクトリを再帰的に削除する。開いているストアがあるとリジェクトする |
 | `Store.storageStatus()` | ストレージが永続化されているかどうかと、容量の見積もりを返す。ストアを開いていなくても呼べる |
-| `store.table(name, schema, options?)` | 型付きのカラムを持つテーブルを取得する。初めての名前なら作る。`options.retention.maxAgeMs` でテーブルごとのリテンションを指定できる。パーティション幅以上、かつストア全体のリテンション以下でなければならない |
-| `store.jsonTable(name, schema, options?)` | JSON のテキストを行として取り込むテーブルを取得する。リテンションの指定は `table()` と同じ |
+| `store.table(name, schema)` | 型付きのカラムを持つテーブルを取得する。初めての名前なら作り、登録が成功してから解決する。保持期間は `Store.open()` の `retention` で指定する |
+| `store.jsonTable(name, schema)` | JSON のテキストを行として取り込むテーブルを取得する。登録が成功してから解決する |
 | `store.commit()` | それまでに追加した行を、確定済みの Parquet ファイルにする |
-| `store.compact()` | 小さなファイルをまとめて書き直す。まとめられるファイルがなくなると解決する。入力のパーティションが期限切れになるとリジェクトする |
+| `store.compact()` | 小さなファイルをまとめて書き直す。処理中に期限切れになった入力は飛ばし、残りをまとめる |
 | `store.snapshot()` | 確定済みのファイルの一覧を取得する |
 | `store.onDropped` | 行を保存できずに捨てたときに呼ばれる関数を設定する |
-| `store.onRetentionDrop` | 期限切れのパーティションをドロップしたときに呼ばれる関数を設定する。`droppedBeforeMs` はドロップしたパーティションの終了時刻であり、リテンションの境界ではない |
-| `store.onRetentionDropFailed` | ドロップに失敗したときに呼ばれる関数を設定する。次のティックで再試行する |
-| `store.onTableError` | テーブルの作成に失敗したときに呼ばれる関数を設定する |
-| `store.startupDrops` | 起動時にストア全体のリテンションでドロップ待ちだったデータの概要。`partitions`、`segments`、`bytes` を持つ。2 つ目のタブでは 0 になる |
-| `store.retentionMaxAgeMs` | エンジンが実際に使っているストア全体のリテンションの期間 (ミリ秒)。指定していない場合は `undefined` |
+| `store.onRetentionDrop` | 期限切れのパーティションをドロップしたときに呼ばれる関数を設定する。`table`、`segments`、`bytes`、`droppedBeforeMs` を受け取る |
+| `store.onRetentionDropFailed` | ドロップに失敗したときに呼ばれる関数を設定する。次のティック以降に再試行する |
+| `store.startupExpiryCandidates` | 起動時に期限切れに見えたデータの概要。`partitions`、`segments`、`bytes` を持つ。同じエンジンを共有するタブには同じ値を返し、ドロップ後も変化しない |
+| `store.retention` | エンジンが実際に使っている保持期間。指定していない場合は `undefined`。2 つ目のタブが省略した場合は、最初に開いたタブの値になる |
 | `store.droppedRows` | 保存できずに捨てた行数の合計 |
 | `store.close()` | ストアを閉じる |
+| `isStoreRetentionConflictError(error)` | エラーが、既に開いているストアとの保持期間の不一致を表すかどうかを返す |
 | `table.append(row)` | 行を 1 つ追加する |
 | `table.appendBatch(batch)` | カラム単位の値の並びとして、複数の行をまとめて追加する |
 | `table.flush()` | メインスレッドに溜まっている行を、すぐにワーカーへ送る |
@@ -147,10 +147,12 @@ import type {
 | `jsonTable.flush()` | メインスレッドに溜まっているテキストを、すぐにワーカーへ送る |
 
 - `append()` と `appendJson()` は、応答を待たない。追加できなかった行は `store.onDropped` で知らされる
-  - 捨てた理由には、保存できなかった行と、テーブルの作成に失敗した後の行 (`table could not be created`) がある
-- 同じ名前で `table()` や `jsonTable()` を 2 度目以降に呼ぶと、作成済みのテーブルを返す。リテンションは定義の一部であり、同じ値を指定する必要がある
+- 捨てた理由には、完了していない書き込みが上限を超えたことと、I/O の失敗でセグメントを破棄したことがある
+- 同じエンジンで登録済みの名前は、カラムの順序と種別を含めて定義が一致するときだけ取得できる。元のストアを閉じ始めた後は、取得済みのテーブルにも追記できない
+- テーブルの作成に失敗した場合、`table()` と `jsonTable()` が返した Promise がリジェクトする
 - `snapshot()` が返す `Snapshot` は、`segments` (確定済みのファイルの一覧) と、`getFile(segment)` (`File` を返す)、`close()` を持つ
-- `SegmentInfo` は、`id` (セグメントを一意に識別する ID)、`table`、`partitionStartMs` (パーティションの開始時刻。エポックミリ秒)、`sequence`、`lastSequence`、`bytes`、`rows` を持つ。`sequence`、`lastSequence`、`bytes`、`rows` は `bigint` である。過去の起動で書き込んだファイルの `rows` は `undefined` になる
+- スナップショットは、取得したときに開いていたストアに属する。`getFile()` には、その一覧で得たセグメントをそのまま渡す。返された `File` は固定されないため、コンパクションやリテンションで読めなくなったときは一覧を取り直す
+- `SegmentInfo` の `id` は同じストアを開いている間の識別子である。ストアを作り直すと再利用されることがある。`partitionStartMs` はパーティションの開始時刻をエポックミリ秒で表す。`sequence`、`lastSequence`、`bytes`、`rows` は `bigint` である。過去の起動で書き込んだファイルの `rows` は `undefined` になる
 - `CompactionResult` は、`compacted` (書き直してできたファイルの数) と `replaced` (置き換えた元のファイルの数) を持つ
 - `StorageStatus` は、`persisted`、`usageBytes`、`quotaBytes` を持つ。値はオリジン全体のものである
 
@@ -161,14 +163,56 @@ import type {
 | 設定 | 既定値 | 内容 |
 | --- | --- | --- |
 | `directory` | なし | OPFS の直下に作る、ストアのディレクトリの名前 |
-| `retention.maxAgeMs` | なし (ストア全体ではドロップしない) | 期限切れにするまでのリテンションの期間 (ミリ秒)。パーティション幅の既定値である 1 時間以上。最大 `maxAgeMs + 1 時間 + ティック間隔` まで残る |
-| 2 つ目のタブ | なし | `maxAgeMs` を省略した場合は最初のタブの値を使い、明示的に違う値を指定した場合はリジェクトする |
+| `retention.maxAgeMs` | なし | テーブルごとに指定しなかったときの保持期間。単位はミリ秒。1 時間以上の安全な整数を指定する |
+| `retention.tableMaxAgeMs` | なし | テーブル名ごとの保持期間 (ミリ秒)。パーティション幅以上であり、`maxAgeMs` がある場合はそれ以下でなければならない |
+| `retention: false` | なし | リテンションなしを明示する。空のオブジェクトも同じ扱いである |
 
-テーブルごとのリテンションは `store.table(name, schema, { retention: { maxAgeMs } })` で指定します。パーティション幅以上、かつストア全体の設定以下でなければなりません。設定は保存されず、開くたびに指定します。2 つ目のタブも同じ値を指定してください。
+保持期間はストアを開くときに確定します。設定は保存されないため、開くたびに指定します。2 つ目のタブが省略した場合は最初のタブの値を使い、明示的に違う値を指定した場合はリジェクトします。2 つ目のタブが別の値を指定したことは、`isStoreRetentionConflictError` で判別できます。
 
 ディレクトリとテーブルの名前には、1 バイト以上 64 バイト以下の ASCII 英数字、`_`、`-` だけを使えます。
 
 カラム名には `partition_ms` と `partition_start_ms` を使えません (大文字小文字を区別しない)。パーティションの列として予約されているためです。
+
+## リテンション
+
+指定した期間を過ぎたパーティションを、まとめてドロップします。行を 1 つずつ削除することはしません。
+
+```typescript
+import { Store } from "@shiguredo/ake";
+
+const store = await Store.open({
+  directory: "ake",
+  retention: {
+    maxAgeMs: 7 * 24 * 60 * 60 * 1000,
+    tableMaxAgeMs: {
+      debug_logs: 24 * 60 * 60 * 1000,
+    },
+  },
+});
+
+const debugLogs = await store.table("debug_logs", {
+  timestamp_ms: "float64",
+  message: "string",
+});
+debugLogs.append({ timestamp_ms: Date.now(), message: "started" });
+await store.commit();
+
+store.onRetentionDrop = (drop) => {
+  console.log(drop.table, drop.segments, drop.bytes);
+};
+store.onRetentionDropFailed = (failed) => {
+  console.log(failed.table, failed.segments, failed.bytes);
+};
+```
+
+- 保持期間は、ストアを開くときに確定する。開いた後に変えることはできない
+- 保持期間は 1 時間以上で指定する。テーブルごとの保持期間は、ストア全体の設定があるときはその値以下にする
+- アクティブパーティションはドロップしない。書き込みや同期が終わっていないセグメントがあるパーティションも、セグメントが確定するまで待つ
+- 起動直後は、実時刻の上で期限切れに見えるデータも、起動からその保持期間と同じだけ単調時計が進むまでドロップしない。保持期間に達する前に再起動を繰り返すと、復旧したデータのドロップは遅れる
+- ドロップはティックで 1 件ずつ行う。失敗したパーティションは待ち行列の末尾へ戻り、次のティック以降に再試行する
+- ディレクトリの削除は原子的ではない。途中で失敗すると一部のファイルが残ることがあり、次の起動で見つかる場合がある
+- `onRetentionDrop` が受け取る `droppedBeforeMs` は、ドロップしたパーティションの終了時刻であり、保持期間の境界ではない
+- `commit()` の完了は、行が一度は確定済みのセグメントとして公開されたことを示す。公開後にドロップされても、コミットの結果は変わらない
 
 ## データ型
 
@@ -229,7 +273,7 @@ JSON のテキスト 1 件が 1 行になります。型付きのカラムへ写
 ## コミットと失敗の通知
 
 - 追加した行は、いったんメモリ上に溜められる
-- `commit()` が解決した時点で、それまでに追加した行は確定済みの Parquet ファイルになっている
+- `commit()` が解決すると、対象の行が一度は確定済みの Parquet ファイルとして公開されたことが分かる
   - I/O の失敗で行が失われた場合、`commit()` はリジェクトする
 - コミットしなくても、セグメントは一定の時間またはサイズでローテーションされ、確定済みのファイルとして公開される
 - 行を保存できずに捨てた場合は、`store.onDropped` に設定した関数が、理由とともに呼ばれる
@@ -237,21 +281,13 @@ JSON のテキスト 1 件が 1 行になります。型付きのカラムへ写
   - I/O の失敗でセグメントを破棄した場合
   - JSON のテキストを行にできなかった場合。同じときに追加した他のテキストは保存される
 - 同じディレクトリを複数のタブから開くと、すべてのタブが 1 つのエンジンを共有する
-  - `commit()` は、どのタブが追加した行も確定させる
+  - `commit()` は、ワーカーがコミットを受け付ける前に受け取った行を確定させる。ほかのタブでワーカーへの送信前の行は含めない
   - エンジンの設定は、最初に開いたタブのものを使う。違う設定で開くと、`Store.open()` はリジェクトする
-  - 同じ名前のテーブルを違う定義で使うと、後から使ったタブの行は捨てられる
+  - 同じ名前のテーブルを違う定義で使おうとすると、`table()` と `jsonTable()` はリジェクトする
   - I/O の失敗でセグメントを破棄した場合は、開いているすべてのタブの `onDropped` が呼ばれる
   - 開いているタブがなくなると、エンジンは止まる
 
 ## ファイルと永続化
-
-パスはストアのルートからの相対パスです。
-
-```text
-tables/<テーブル名>/partition_ms=<ms>/partition_start_ms=<epoch_ms>/000000.parquet         確定済みのセグメント
-tables/<テーブル名>/partition_ms=<ms>/partition_start_ms=<epoch_ms>/000001.parquet.tmp     書き込み中のセグメント
-tables/<テーブル名>/partition_ms=<ms>/partition_start_ms=<epoch_ms>/000002-000005.parquet  連番 2 から 5 のセグメントをまとめたもの
-```
 
 - 書き込みの手順
   - セグメントは `.tmp` で終わる名前で書き込み、Footer まで書き終えて同期した後に `.parquet` へ名前を変更する
@@ -277,7 +313,7 @@ tables/<テーブル名>/partition_ms=<ms>/partition_start_ms=<epoch_ms>/000002-
 
 ## コンパクション
 
-Ake は、追加したデータをデフォルトでは 5 秒ごとに Parquet ファイルとして確定する。タブを閉じても、失われるのは最後の数秒分だけである。その代わりに、小さなファイルがたくさんできる。コンパクションは、小さなファイルを 1 つのファイルへまとめて書き直す。データは失われず、内容も変わらない。ただしリテンションが有効な場合、パーティションはドロップされ得る。
+Ake は、追加したデータを既定でおよそ 5 秒ごとに Parquet ファイルとして確定する。タブを閉じる前に確実に保存したい場合はコミットの完了を待つ。コンパクションでは、小さなファイルを 1 つにまとめて書き直す。コンパクション自体では行は失われないが、リテンションでパーティションがドロップされることはある。
 
 - 小さなファイルが 12 個たまるたびに、自動で 1 つにまとめる
   - 数は高レベル API では公開していない。変えるには低レベル API の `EngineRunner` を使う
@@ -304,19 +340,20 @@ console.log(result.compacted, result.replaced);
   - どの時点で終了しても、コンパクション自体では行は失われない (リテンションが有効な場合、期限切れの時間区間はドロップされ得る)
 - 自動のコンパクション
   - 他より極端に大きなセグメントは、対象から外す。大きくなったセグメントを、小さなセグメントが少したまるたびに丸ごと書き直さないためである
-  - リテンションの期間を過ぎた (次の 1 パーティション幅の間に削除される) パーティションは、対象から外す
+  - まもなくドロップされるパーティションは、対象から外す。書き直しても、すぐに削除されるためである
 - 読めるファイル
   - ake が書いた形のファイルだけを読む。それ以外の形のファイルは、対象から外す
 - 取得済みの一覧
-  - `snapshot()` で取得済みの一覧や `File` は、元のセグメントを指したままになる。コンパクションやリテンションのドロップの後は取得し直す
+  - `snapshot()` で取得済みの一覧や `File` は、取得したストアの世代に属する。コンパクションやリテンションのドロップの後は取得し直す
 
 ## 低レベル API (`@shiguredo/ake/api`)
 
-`EngineRunner`、`OpfsStorage`、`loadWasm` を公開する。パーティションの幅、初期の実時刻、前方ジャンプ制限、ティック、コンパクションを細かく制御できる。
+`EngineRunner`、`OpfsStorage`、`loadWasm` を公開する。パーティションの幅、起動時の時計、ティック、コンパクションを細かく制御できる。
 
 - `OpfsStorage.open(directory)` はストアの排他ロックを取得する。`close()` で解放する
-- `EngineRunner.start(wasm, storage, options, listener)` は起動時のドロップ概要を返す
-- `runner.tick(monotonicMs, wallMs)` で時計を注入できる。リテンションの期限を進めるには `wallMs` を明示する
+- `EngineRunner.start(wasm, storage, options, listener)` は、起動した時点で期限切れに見えるものの、猶予のため残しているデータの概要を `startupExpiryCandidates` で返す
+- `runner.tick(monotonicMs)` で単調時計を通知する。パーティションの切り替え、期限切れの判定とドロップ、自動のコンパクションはこの通知で進む
+- `append`、`appendJson`、`appendJsonEncoded` の最後の引数にも、同じ単調時計の値を渡す
 - `listener.onPartitionDropped` / `onPartitionDropFailed` でドロップを通知する
 
 ```typescript
@@ -324,7 +361,7 @@ import { EngineRunner, OpfsStorage, loadWasm } from "@shiguredo/ake/api";
 
 const wasm = await loadWasm();
 const storage = await OpfsStorage.open("ake");
-const { runner, startupDrops } = await EngineRunner.start(
+const { runner, startupExpiryCandidates } = await EngineRunner.start(
   wasm,
   storage,
   {
@@ -337,9 +374,8 @@ const { runner, startupDrops } = await EngineRunner.start(
     compression: "zstd",
     statistics: true,
     partitionMs: 3_600_000,
-    initialWallMs: Date.now(),
-    maxWallJumpMs: 60_000,
-    retentionMaxAgeMs: 7 * 24 * 3_600_000,
+    initialClock: { wallMs: Date.now(), monotonicMs: performance.now() },
+    retention: { maxAgeMs: 7 * 24 * 3_600_000 },
   },
   {
     onSegmentFailed: (path, lostRows) => {
@@ -354,12 +390,20 @@ const { runner, startupDrops } = await EngineRunner.start(
   },
 );
 
-console.log(startupDrops);
+console.log(startupExpiryCandidates);
 
-runner.tick(performance.now(), Date.now());
+runner.tick(performance.now());
 await runner.pump();
 await runner.compact();
 await runner.close();
+```
+
+低レベル API のセグメントのパスは、内部の Hive 形式である。高レベル API はこのパスを公開しない。
+
+```text
+tables/<テーブル名>/partition_ms=<ms>/partition_start_ms=<epoch_ms>/000000.parquet         確定済みのセグメント
+tables/<テーブル名>/partition_ms=<ms>/partition_start_ms=<epoch_ms>/000001.parquet.tmp     書き込み中のセグメント
+tables/<テーブル名>/partition_ms=<ms>/partition_start_ms=<epoch_ms>/000002-000005.parquet  連番 2 から 5 のセグメントをまとめたもの
 ```
 
 ## DuckDB-Wasm から読む
@@ -375,8 +419,7 @@ const names: string[] = [];
 for (const [index, segment] of snapshot.segments.entries()) {
   // File は、ファイル全体をメモリへ読み込まずに登録できる
   const file = await snapshot.getFile(segment);
-  // ディレクトリ名を `key=value` にすると、DuckDB がパーティションの値をカラムとして読める
-  const name = `partition_start_ms=${segment.partitionStartMs}/segment-${index}.parquet`;
+  const name = `segment-${index}.parquet`;
   await database.registerFileHandle(name, file, DuckDBDataProtocol.BROWSER_FILEREADER, true);
   names.push(`'${name}'`);
 }
@@ -384,9 +427,9 @@ await snapshot.close();
 
 const connection = await database.connect();
 const result = await connection.query(
-  `SELECT kind, partition_start_ms, count(*) AS rows
-   FROM read_parquet([${names.join(", ")}], hive_partitioning = true)
-   GROUP BY kind, partition_start_ms`,
+  `SELECT kind, count(*) AS rows
+   FROM read_parquet([${names.join(", ")}])
+   GROUP BY kind`,
 );
 console.log(result.toArray());
 await connection.close();

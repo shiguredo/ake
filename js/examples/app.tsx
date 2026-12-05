@@ -20,6 +20,7 @@ import {
   droppedRows,
   errorMessage,
   executeQuery,
+  openStore,
   opfsEntries,
   opfsTruncated,
   RETENTION_OPTIONS,
@@ -32,7 +33,7 @@ import {
   selectPreset,
   setRetention,
   startCollecting,
-  startupDropsSummary,
+  startupExpiryCandidates,
   stopCollecting,
   storeStatus,
 } from "./state.ts";
@@ -173,7 +174,7 @@ function RetentionSelect(): JSX.Element {
         <span class="text-slate-600">リテンション</span>
         <select
           class="rounded border border-slate-300 px-2 py-1 text-sm disabled:opacity-50"
-          disabled={busy.value || storeStatus.value !== "ready"}
+          disabled={busy.value || (storeStatus.value !== "ready" && storeStatus.value !== "failed")}
           value={String(retentionMaxAgeMs.value)}
           onChange={(event) => {
             void setRetention(Number(event.currentTarget.value));
@@ -187,8 +188,17 @@ function RetentionSelect(): JSX.Element {
         </select>
       </label>
       <span class="text-xs text-slate-500">
-        変更すると、ストアを開き直します。ほかのタブが開いている間は変更できません。
+        変更すると、ストアを開き直します。ほかのタブと違う設定にすると、開き直しに失敗します。
       </span>
+      {storeStatus.value === "failed" && (
+        <Button
+          label="既存の設定を引き継いで開く"
+          allowWhenFailed
+          onClick={() => {
+            void openStore(true);
+          }}
+        />
+      )}
     </div>
   );
 }
@@ -245,10 +255,10 @@ function Segments(): JSX.Element {
       <p class="mb-3 text-sm text-slate-600">
         {retentionMaxAgeMs.value === 0
           ? "リテンションは無効です。古いパーティションはドロップされません。"
-          : `リテンションの期間 (${Math.round(retentionMaxAgeMs.value / 60_000)} 分) を過ぎたパーティションを、自動でドロップします。`}
+          : `リテンションの期間 (${Math.round(retentionMaxAgeMs.value / 3_600_000)} 時間) を過ぎたパーティションを、自動でドロップします。`}
         これまでにドロップしたパーティションは {retentionDrops.value} 個、ドロップに失敗した回数は{" "}
-        {retentionDropFailures.value} 回です。起動時にドロップ待ちだったパーティションは{" "}
-        {startupDropsSummary.value.partitions} 個です。
+        {retentionDropFailures.value} 回です。起動時に期限切れに見えたパーティションは{" "}
+        {startupExpiryCandidates.value.partitions} 個です。
       </p>
       {/* ファイルは数秒ごとに増え、まとめると減る。そのたびに下の区画が動かないよう、
           高さを固定して中をスクロールさせる。スクロールバーの分の幅も常に確保する */}
@@ -341,10 +351,6 @@ function Query(): JSX.Element {
         確定済みのセグメントを、<code class="font-mono">{VIEW}</code>{" "}
         という名前のビューとして参照できます。共通の項目は型付きのカラムに、統計情報の全体は{" "}
         <code class="font-mono">payload</code> (VARIANT) に入っています。
-      </p>
-      <p class="mb-3 text-sm text-slate-600">
-        パーティションの開始時刻は、<code class="font-mono">partition_start_ms</code>{" "}
-        カラムとして読めます。
       </p>
       <p class="mb-3 text-sm text-slate-600">
         ファイルが確定されるたびに、自動で実行し直します。「今すぐ実行する」は、その時点までの行を

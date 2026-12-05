@@ -18,7 +18,7 @@ use super::{batch, complete_next, fail_next, notifications, ready_engine, schema
 
 /// テーブルに行を追加してコミットし、確定済みのセグメントを 1 つ作る。
 fn seal_one(engine: &mut Engine, storage: &mut MemoryStorage, table: TableId, rows: i64) {
-    engine.append(table, &batch(rows)).expect("追加できる");
+    engine.append(table, &batch(rows), 0).expect("追加できる");
     engine.commit().expect("コミットできる");
     storage.run(engine);
     notifications(engine);
@@ -203,7 +203,7 @@ fn compaction_needs_adjacent_small_segments_of_the_same_table() {
     assert_eq!(engine.compact(), Ok(false));
 
     // 連番が飛んでいるセグメントは、まとめない。間の連番は、破棄されたセグメントが使った
-    engine.append(clock, &batch(1)).expect("追加できる");
+    engine.append(clock, &batch(1), 0).expect("追加できる");
     engine.commit().expect("コミットできる");
     fail_next(&mut engine);
     run_after_failure(&mut engine, &mut storage);
@@ -420,7 +420,7 @@ fn segments_with_different_schemas_are_merged_separately() {
             Column::string(vec!["x".to_string()]),
         ])
         .expect("バッチは正しい");
-        engine.append(table, &batch).expect("追加できる");
+        engine.append(table, &batch, 0).expect("追加できる");
         engine.commit().expect("コミットできる");
         storage.run(&mut engine);
     }
@@ -526,7 +526,7 @@ fn read_result_must_carry_the_file() {
     );
     let (mut other, _storage) = ready_engine(EngineConfig::new());
     let table = other.create_table("clock", schema()).expect("作成できる");
-    other.append(table, &batch(1)).expect("追加できる");
+    other.append(table, &batch(1), 0).expect("追加できる");
     other.commit().expect("コミットできる");
     let create = other.poll_action().expect("作成が依頼されている");
     assert_eq!(
@@ -551,13 +551,13 @@ fn tick_starts_compaction_when_enough_segments_accumulate() {
         seal_one(&mut engine, &mut storage, table, 1);
     }
     engine
-        .handle_event(Event::Tick { now_ms: 1 })
+        .handle_event(Event::Tick { now_ms: 0 })
         .expect("時刻の通知は受け付けられる");
     assert!(!engine.is_compacting());
     // 自動で始める数に足りなくても、明示的には始められる数である
     seal_one(&mut engine, &mut storage, table, 1);
     engine
-        .handle_event(Event::Tick { now_ms: 2 })
+        .handle_event(Event::Tick { now_ms: 0 })
         .expect("時刻の通知は受け付けられる");
     assert!(engine.is_compacting());
     storage.run(&mut engine);

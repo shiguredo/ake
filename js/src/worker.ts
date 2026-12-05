@@ -9,36 +9,45 @@
 // 1 つのワーカーを共有する。Living Standard であり、将来変更される可能性がある。
 
 import { EngineRunner } from "./engine.ts";
+import { WORKER_PROTOCOL_VERSION, tableDefinitionConflict, tableDefinitionOf } from "./messages.ts";
 import type {
   AppendJsonRequest,
   AppendRequest,
-  CompactRequest,
+  CreateJsonTableRequest,
+  CreateTableRequest,
+  GetFileRequest,
   OpenRequest,
   ResultValue,
   WorkerRequest,
   WorkerResponse,
 } from "./messages.ts";
+import { DEFAULT_PARTITION_MS } from "./retention.ts";
+import type { RetentionOptions } from "./retention.ts";
 import { OpfsStorage } from "./storage/opfs.ts";
 import { messageOf } from "./strings.ts";
-import type { EngineOptions, StartupDrops } from "./wasm.ts";
+import type { StartupExpiryCandidates } from "./wasm.ts";
 
 /** 開いているストアの状態 */
 interface OpenStore {
   readonly directory: string;
   readonly runner: EngineRunner;
+  readonly storage: OpfsStorage;
   /** エンジンを起動したときの設定。後から開くタブの設定と比べる */
-  readonly options: EngineOptions;
+  readonly options: OpenRequest["options"];
+  readonly retention: RetentionOptions | undefined;
+  readonly startupExpiryCandidates: StartupExpiryCandidates;
   readonly tickIntervalMs: number;
   /** エンジンへ時刻を通知するタイマーの ID */
   readonly timer: ReturnType<typeof setInterval>;
-  /** ロックを解放する関数 */
-  readonly releaseLock: () => void;
-  /** ストアを開いているタブにつながるポート */
-  readonly clients: Set<MessagePort>;
+  /** ポートごとの、完了の応答を待つコミット */
+  readonly clients: Map<MessagePort, Set<Promise<void>>>;
   /** 作成済みのテーブルの定義 (キーは名前、値は定義を文字列にしたもの) */
   readonly tables: Map<string, string>;
-  /** 定義の不一致で作成に失敗したテーブル。ポートごとに、以後の追加を拒否する */
-  readonly failedTables: Map<MessagePort, Set<string>>;
+}
+
+/** 起動済みのエンジンと異なるリテンションが明示された */
+class RetentionConflictError extends Error {
+  override name = "RetentionConflictError";
 }
 
 /** 開いているストア。開いているタブがない間は undefined */
@@ -52,84 +61,80 @@ function respond(port: MessagePort, response: WorkerResponse): void {
 /** エンジンを起動し、ストアを開く */
 async function start(
   request: OpenRequest,
-): Promise<{ opened: OpenStore; deleted: number; startupDrops: StartupDrops }> {
-  let storage: OpfsStorage | undefined;
-  try {
-    const response = await fetch(request.wasmUrl);
-    if (!response.ok) {
-      throw new Error(
-        `wasm could not be fetched: url=${request.wasmUrl}, status=${response.status}`,
-      );
-    }
-    const wasm = await response.arrayBuffer();
-    // ストアの排他ロックは OpfsStorage.open が取得する。ここで二重に取ると自分自身と衝突する
-    storage = await OpfsStorage.open(request.directory);
-    const releaseLock = (): void => {
-      void storage?.close();
-    };
-    const options: EngineOptions = { ...request.options };
-    const clients = new Set<MessagePort>();
-    const { runner, deletedIncompleteSegments, startupDrops } = await EngineRunner.start(
-      wasm,
-      storage,
-      options,
-      {
-        onSegmentFailed: (path, lostRows) => {
-          // 破棄したセグメントの行が、どのタブのものかは分からない。開いているすべてのタブへ知らせる
-          for (const client of clients) {
-            respond(client, {
-              type: "dropped",
-              table: "",
-              rows: Number(lostRows),
-              reason: `segment was discarded because of an I/O failure: path=${path}`,
-            });
-          }
-        },
-        onPartitionDropped: (dropped) => {
-          for (const client of clients) {
-            respond(client, {
-              type: "retentionDrop",
-              table: dropped.table,
-              segments: dropped.segments,
-              bytes: dropped.bytes,
-              droppedBeforeMs: dropped.partitionStartMs + (options.partitionMs ?? 3_600_000),
-            });
-          }
-        },
-        onPartitionDropFailed: (failed) => {
-          for (const client of clients) {
-            respond(client, {
-              type: "retentionDropFailed",
-              table: failed.table,
-              segments: failed.segments,
-              bytes: failed.bytes,
-              droppedBeforeMs: failed.partitionStartMs + (options.partitionMs ?? 3_600_000),
-            });
-          }
-        },
-      },
-    );
-    // エンジンは時計を持たないため、単調に増加する時刻を定期的に通知する
-    runner.tick(performance.now(), Date.now());
-    const timer = setInterval(() => {
-      runner.tick(performance.now(), Date.now());
-    }, request.tickIntervalMs);
-    const opened: OpenStore = {
-      directory: request.directory,
-      runner,
-      options,
-      tickIntervalMs: request.tickIntervalMs,
-      timer,
-      releaseLock,
-      clients,
-      tables: new Map(),
-      failedTables: new Map(),
-    };
-    return { opened, deleted: deletedIncompleteSegments, startupDrops };
-  } catch (error) {
-    await storage?.close();
-    throw error;
+  retention: RetentionOptions | undefined,
+): Promise<OpenStore> {
+  const response = await fetch(request.wasmUrl);
+  if (!response.ok) {
+    throw new Error(`wasm could not be fetched: url=${request.wasmUrl}, status=${response.status}`);
   }
+  const wasm = await response.arrayBuffer();
+  const storage = await OpfsStorage.open(request.directory);
+  // 起動に失敗した場合も、ストレージと排他ロックの解放は runner に任せる
+  const { options } = request;
+  const clients = new Map<MessagePort, Set<Promise<void>>>();
+  const partitionMs = options.partitionMs ?? DEFAULT_PARTITION_MS;
+  const { runner, startupExpiryCandidates } = await EngineRunner.start(
+    wasm,
+    storage,
+    retention === undefined ? options : { ...options, retention },
+    {
+      onSegmentFailed: (path, lostRows) => {
+        // 破棄したセグメントの行が、どのタブのものかは分からない。開いているすべてのタブへ知らせる
+        for (const client of clients.keys()) {
+          respond(client, {
+            type: "dropped",
+            table: "",
+            rows: Number(lostRows),
+            reason: `segment was discarded because of an I/O failure: path=${path}`,
+          });
+        }
+      },
+      onPartitionDropped: (dropped) => {
+        for (const client of clients.keys()) {
+          respond(client, {
+            type: "retentionDrop",
+            table: dropped.table,
+            segments: dropped.segments,
+            bytes: dropped.bytes,
+            droppedBeforeMs: dropped.partitionStartMs + partitionMs,
+          });
+        }
+      },
+      onPartitionDropFailed: (failed) => {
+        for (const client of clients.keys()) {
+          respond(client, {
+            type: "retentionDropFailed",
+            table: failed.table,
+            segments: failed.segments,
+            bytes: failed.bytes,
+            droppedBeforeMs: failed.partitionStartMs + partitionMs,
+          });
+        }
+      },
+    },
+  );
+  // エンジンの起動時と同じワーカーにある単調時計を使う
+  const timer = setInterval(() => {
+    try {
+      runner.tick(performance.now());
+    } catch (error) {
+      clearInterval(timer);
+      // 継続できないときは、開いているタブの操作に失敗理由を返す
+      runner.fail(new Error(`engine tick failed: ${messageOf(error)}`));
+    }
+  }, request.tickIntervalMs);
+  return {
+    directory: request.directory,
+    runner,
+    storage,
+    options,
+    retention,
+    startupExpiryCandidates,
+    tickIntervalMs: request.tickIntervalMs,
+    timer,
+    clients,
+    tables: new Map(),
+  };
 }
 
 /**
@@ -141,20 +146,14 @@ async function start(
 function ensureSameOptions(current: OpenStore, request: OpenRequest): void {
   const expected: Record<string, unknown> = {
     ...current.options,
-    // 起動時刻は開くタブごとに異なるため、設定の比較には使わない
-    initialWallMs: 0,
     directory: current.directory,
     tickIntervalMs: current.tickIntervalMs,
   };
   const actual: Record<string, unknown> = {
     ...request.options,
-    initialWallMs: 0,
     directory: request.directory,
     tickIntervalMs: request.tickIntervalMs,
   };
-  // 2 つ目のタブの指定は Store 側で実効値と比べるため、ここでは比較しない
-  delete expected["retentionMaxAgeMs"];
-  delete actual["retentionMaxAgeMs"];
   const different = Object.keys(expected).filter((key) => expected[key] !== actual[key]);
   if (different.length > 0) {
     const details = different
@@ -187,26 +186,33 @@ function watchClient(port: MessagePort, clientLock: string): void {
 
 /** ストアを開く。エンジンが起動済みであれば、それを共有する */
 async function open(port: MessagePort, request: OpenRequest): Promise<ResultValue> {
+  if (request.protocolVersion !== WORKER_PROTOCOL_VERSION) {
+    throw new Error("incompatible store worker: reload the application with matching assets");
+  }
   if (store?.clients.has(port) === true) {
     throw new Error("store is already open in this tab");
   }
-  let deletedIncompleteSegments = 0;
-  let startupDrops: StartupDrops = { partitions: 0, segments: 0, bytes: 0n };
+  // 入力はメイン側で正規化済み。false と省略は、合流の可否を判断するまで区別する
+  const retention = request.retention === false ? undefined : request.retention;
   if (store === undefined) {
-    const { opened, deleted, startupDrops: drops } = await start(request);
-    store = opened;
-    deletedIncompleteSegments = deleted;
-    startupDrops = drops;
+    store = await start(request, retention);
   } else {
     ensureSameOptions(store, request);
+    const expected = JSON.stringify(store.retention ?? false);
+    const actual = JSON.stringify(retention ?? false);
+    if (request.retention !== undefined && expected !== actual) {
+      throw new RetentionConflictError(
+        `store retention differs from the already open store: expected=${expected}, actual=${actual}`,
+      );
+    }
   }
-  store.clients.add(port);
+  store.clients.set(port, new Set());
   watchClient(port, request.clientLock);
   return {
     kind: "opened",
-    deletedIncompleteSegments,
-    startupDrops,
-    retentionMaxAgeMs: store.options.retentionMaxAgeMs ?? 0,
+    protocolVersion: WORKER_PROTOCOL_VERSION,
+    startupExpiryCandidates: store.startupExpiryCandidates,
+    retention: store.retention,
   };
 }
 
@@ -225,49 +231,29 @@ function openStore(port: MessagePort): OpenStore {
  */
 function createTable(
   current: OpenStore,
-  port: MessagePort,
-  name: string,
-  definition: unknown,
-  create: () => void,
+  request: CreateTableRequest | CreateJsonTableRequest,
 ): void {
-  const serialized = JSON.stringify(definition);
-  const existing = current.tables.get(name);
-  if (existing === undefined) {
-    create();
-    current.tables.set(name, serialized);
-    current.failedTables.get(port)?.delete(name);
+  const definition = tableDefinitionOf(request);
+  const existing = current.tables.get(request.name);
+  if (existing !== undefined) {
+    if (existing !== definition) {
+      throw tableDefinitionConflict(request.name);
+    }
     return;
   }
-  if (existing !== serialized) {
-    // このポートでは、このテーブルへの追加を受け付けない
-    let failed = current.failedTables.get(port);
-    if (failed === undefined) {
-      failed = new Set<string>();
-      current.failedTables.set(port, failed);
-    }
-    failed.add(name);
-    throw new Error(
-      `table is already created with a different definition: name=${name}, expected=${existing}, actual=${serialized}`,
-    );
+  if (request.type === "createTable") {
+    current.runner.createTable(request.name, request.fields);
+  } else {
+    current.runner.createJsonTable(request.name, request.columns, request.payload);
   }
-  // 定義が一致したため、このポートの失敗状態を解除する
-  current.failedTables.get(port)?.delete(name);
+  current.tables.set(request.name, definition);
 }
 
 /** 行を追加する。追加できなかった場合は、捨てた行数をタブへ知らせる */
 function append(port: MessagePort, request: AppendRequest): void {
   try {
     const current = openStore(port);
-    if (current.failedTables.get(port)?.has(request.table) === true) {
-      respond(port, {
-        type: "dropped",
-        table: request.table,
-        rows: request.rowCount,
-        reason: "table could not be created",
-      });
-      return;
-    }
-    const status = current.runner.append(request.table, request.columns);
+    const status = current.runner.append(request.table, request.columns, performance.now());
     if (status === "backpressure") {
       respond(port, {
         type: "dropped",
@@ -295,16 +281,12 @@ function append(port: MessagePort, request: AppendRequest): void {
 function appendJson(port: MessagePort, request: AppendJsonRequest): void {
   try {
     const current = openStore(port);
-    if (current.failedTables.get(port)?.has(request.table) === true) {
-      respond(port, {
-        type: "dropped",
-        table: request.table,
-        rows: request.lengths.length,
-        reason: "table could not be created",
-      });
-      return;
-    }
-    const result = current.runner.appendJsonEncoded(request.table, request.data, request.lengths);
+    const result = current.runner.appendJsonEncoded(
+      request.table,
+      request.data,
+      request.lengths,
+      performance.now(),
+    );
     for (const rejected of result.rejected) {
       respond(port, { type: "dropped", table: request.table, rows: 1, reason: rejected.reason });
     }
@@ -334,17 +316,13 @@ function appendJson(port: MessagePort, request: AppendJsonRequest): void {
  */
 async function detach(port: MessagePort): Promise<void> {
   const current = store;
-  current?.failedTables.delete(port);
   if (current?.clients.delete(port) !== true || current.clients.size > 0) {
     return;
   }
   store = undefined;
   clearInterval(current.timer);
-  try {
-    await current.runner.close();
-  } finally {
-    current.releaseLock();
-  }
+  // 次の open が同じディレクトリを取得する前に排他の解放まで待つ
+  await current.runner.close();
 }
 
 /** いなくなったタブを切り離す。エンジンを止めるときの失敗は、知らせる相手がいないため無視する */
@@ -357,69 +335,85 @@ async function detachSilently(port: MessagePort): Promise<void> {
 }
 
 /** 応答を返す依頼を処理する */
-async function handle(
+function handle(
   port: MessagePort,
-  request: Exclude<WorkerRequest, AppendRequest | AppendJsonRequest | CompactRequest>,
-): Promise<ResultValue> {
+  request: Extract<
+    WorkerRequest,
+    { type: "open" | "createTable" | "createJsonTable" | "snapshot" }
+  >,
+): ResultValue | Promise<ResultValue> {
   switch (request.type) {
     case "open": {
       return open(port, request);
     }
-    case "createTable": {
-      const current = openStore(port);
-      const definition = {
-        fields: request.fields,
-        retentionMaxAgeMs: request.retentionMaxAgeMs,
-      };
-      createTable(current, port, request.name, definition, () => {
-        current.runner.createTable(request.name, request.fields, request.retentionMaxAgeMs);
-      });
-      return { kind: "done" };
-    }
+    case "createTable":
     case "createJsonTable": {
-      const current = openStore(port);
-      const definition = {
-        columns: request.columns,
-        payload: request.payload,
-        retentionMaxAgeMs: request.retentionMaxAgeMs,
-      };
-      createTable(current, port, request.name, definition, () => {
-        current.runner.createJsonTable(
-          request.name,
-          request.columns,
-          request.payload,
-          request.retentionMaxAgeMs,
-        );
-      });
-      return { kind: "done" };
-    }
-    case "commit": {
-      await openStore(port).runner.commit();
+      createTable(openStore(port), request);
       return { kind: "done" };
     }
     case "snapshot": {
       return { kind: "snapshot", segments: openStore(port).runner.segments() };
     }
-    case "close": {
-      openStore(port);
-      await detach(port);
-      return { kind: "done" };
-    }
   }
 }
 
-/**
- * 小さなセグメントをまとめて書き直し、終わったら応答を返す
- *
- * 例外は投げない。失敗は応答として返す。
- */
-async function compact(port: MessagePort, request: CompactRequest): Promise<void> {
-  try {
-    const result = await openStore(port).runner.compact();
-    respond(port, { type: "result", id: request.id, value: { kind: "compacted", result } });
-  } catch (error) {
-    respond(port, { type: "error", id: request.id, message: messageOf(error) });
+/** ストアを開き直して別の世代から読まないよう、取得の前後で所有者を確認する */
+async function getFile(port: MessagePort, request: GetFileRequest): Promise<ResultValue> {
+  const current = openStore(port);
+  const file = await current.storage.getFile(request.path);
+  if (openStore(port) !== current) {
+    throw new Error("store was closed while opening a segment");
   }
+  // File API §4 では File を構造化複製できる。バイト列を明示的に読み込まずにタブへ返す。
+  return { kind: "file", file };
+}
+
+/** 操作できなかった理由をタブへ返す */
+function respondError(port: MessagePort, id: number, error: unknown): void {
+  const message = messageOf(error);
+  if (error instanceof RetentionConflictError) {
+    respond(port, { type: "error", id, message, code: "retentionConflict" });
+  } else {
+    respond(port, { type: "error", id, message });
+  }
+}
+
+/** 結果を待ち、操作の受け付けとは独立して応答する */
+async function reply(
+  port: MessagePort,
+  id: number,
+  handleRequest: () => ResultValue | Promise<ResultValue>,
+): Promise<void> {
+  try {
+    const value = await handleRequest();
+    respond(port, { type: "result", id, value });
+  } catch (error) {
+    respondError(port, id, error);
+  }
+}
+
+/** コミットを受信順で登録し、完了の応答だけを後から送る */
+function commit(port: MessagePort, id: number): void {
+  const current = openStore(port);
+  const pending = current.clients.get(port);
+  if (pending === undefined) {
+    throw new Error("store is not open");
+  }
+  const completed = reply(port, id, async () => {
+    await current.runner.commit();
+    return { kind: "done" };
+  });
+  pending.add(completed);
+  const forget = async (): Promise<void> => {
+    try {
+      await completed;
+    } catch {
+      // タブへの応答が失敗しても、応答待ちの一覧から外す
+    } finally {
+      pending.delete(completed);
+    }
+  };
+  void forget();
 }
 
 /** タブからのメッセージを処理する */
@@ -432,17 +426,45 @@ async function dispatch(port: MessagePort, request: WorkerRequest): Promise<void
     appendJson(port, request);
     return;
   }
-  if (request.type === "compact") {
-    // 終わるまでに時間がかかる。その間も行の追加やコミットを処理できるよう、終了を待たない。
-    // 失敗は compact の中で応答として返している
-    void compact(port, request);
-    return;
-  }
   try {
-    const value = await handle(port, request);
-    respond(port, { type: "result", id: request.id, value });
+    switch (request.type) {
+      case "commit": {
+        commit(port, request.id);
+        break;
+      }
+      case "close": {
+        const pending = openStore(port).clients.get(port);
+        await detach(port);
+        // このタブへのコミットの応答を先に送る。他のタブの操作は待たせない
+        void reply(port, request.id, async () => {
+          if (pending !== undefined) {
+            await Promise.allSettled(pending);
+          }
+          return { kind: "done" };
+        });
+        break;
+      }
+      case "compact": {
+        void reply(port, request.id, async () => ({
+          kind: "compacted",
+          result: await openStore(port).runner.compact(),
+        }));
+        break;
+      }
+      case "getFile": {
+        void reply(port, request.id, () => getFile(port, request));
+        break;
+      }
+      case "open":
+      case "createTable":
+      case "createJsonTable":
+      case "snapshot": {
+        await reply(port, request.id, () => handle(port, request));
+        break;
+      }
+    }
   } catch (error) {
-    respond(port, { type: "error", id: request.id, message: messageOf(error) });
+    respondError(port, request.id, error);
   }
 }
 

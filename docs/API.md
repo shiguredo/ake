@@ -2,51 +2,125 @@
 
 Ake は、ブラウザでアプリのデータを追記し、Parquet として永続化し、DuckDB で分析するためのストアである。公開 API は 2 層に分かれる。
 
-- 高レベル `@shiguredo/ake`: 通常の利用者向け。Hive、パーティション、パスを意識させない
-- 低レベル `@shiguredo/ake/api`: パーティションの幅、初期の実時刻、前方ジャンプ制限、時計の通知、コンパクションを細かく制御したい利用者向け
+- 高レベル `@shiguredo/ake`: 通常の利用者向け。テーブルの書き込みとスナップショットの読み取りに、内部のパスは必要ない
+- 低レベル `@shiguredo/ake/api`: パーティションの幅、起動時の時計、I/O、コンパクションを細かく制御したい利用者向け
 
 ## 高レベル `@shiguredo/ake`
 
 ```typescript
-import { Store } from "@shiguredo/ake";
+import { Store, isStoreRetentionConflictError } from "@shiguredo/ake";
+
+const store = await Store.open({
+  directory: "ake",
+  retention: { maxAgeMs: 7 * 24 * 3_600_000 },
+});
+
+const stats = await store.table("rtc_stats", {
+  timestamp_ms: "float64",
+  kind: "string",
+});
+
+stats.append({ timestamp_ms: Date.now(), kind: "audio" });
+await store.commit();
+
+store.onRetentionDrop = (drop) => {
+  console.log(drop.table, drop.segments, drop.bytes);
+};
+
+// 2 つ目のタブで、既に開いているストアと違う保持期間を指定した場合
+try {
+  await Store.open({
+    directory: "ake",
+    retention: { maxAgeMs: 24 * 3_600_000 },
+  });
+} catch (error) {
+  if (isStoreRetentionConflictError(error)) {
+    console.log("既に開いているストアと保持期間が違う");
+  }
+}
 ```
 
-### `Store.open(options, internal?)`
+### `Store.open(options)`
 
-ストアを開く。`internal` は内部設定 (E2E / benchmark 用) であり、公開 API としては扱わない。
+ストアを開く。同じディレクトリを複数のタブから開くと、すべてのタブが 1 つのエンジンを共有する。
 
 | 設定 | 型 | 説明 |
 | --- | --- | --- |
 | `directory` | `string` | OPFS の直下に作るディレクトリの名前 |
-| `retention.maxAgeMs` | `number` | 期限切れにするまでのリテンションの期間 (ミリ秒)。パーティション幅 (既定値は 1 時間) 以上。実際に残るのは最大 `maxAgeMs + 1 時間 + ティック間隔`。省略するとストア全体としてはドロップしない |
+| `retention` | `false \| RetentionOptions` | ストア全体とテーブルごとの保持期間。省略した場合は、最初に開くタブではドロップしない |
+
+`RetentionOptions` は次のものを持つ。
+
+| 設定 | 型 | 説明 |
+| --- | --- | --- |
+| `maxAgeMs` | `number` | テーブルごとに指定しなかったときの保持期間。単位はミリ秒。1 時間以上の安全な整数を指定する。省略すると既定値なし |
+| `tableMaxAgeMs` | `Record<string, number>` | テーブル名ごとの保持期間。単位はミリ秒。1 時間以上の安全な整数で、`maxAgeMs` がある場合はその値以下 |
+
+`Store.open` の引数は `{ directory: string; retention?: false | RetentionOptions }` である。
+
+保持期間は、ストアを開くときに確定する。開いた後に変えることはできない。設定は保存しないため、次に開くときに指定し直す。テーブルを作るときに保持期間を指定することはできない。
+
+同じストアを開いているタブがある場合、エンジンの設定は最初に開いたタブのものを使う。2 つ目のタブが `retention` を省略すると、既存の設定を引き継ぐ。`false` を指定すると、リテンションなしを明示したものとして扱う。空のオブジェクトも `false` と同じである。明示した設定が既存の設定と違う場合はリジェクトし、そのことは `isStoreRetentionConflictError` で判別できる。
+
+アプリの更新後、別の版のワーカーがストアを開いている間は、新しい版から同じストアを開けない。古いタブをすべて閉じるか更新し、排他が解放されてから開き直す。
+
+```typescript
+const store = await Store.open({
+  directory: "ake",
+  retention: {
+    maxAgeMs: 7 * 24 * 3_600_000,
+    tableMaxAgeMs: { debug_logs: 24 * 3_600_000 },
+  },
+});
+```
+
+### `Store`
 
 戻り値の `Store` は次のものを持つ。
 
-- `table(name, schema, options?)`: テーブルを取得する。`options.retention.maxAgeMs` でテーブルごとのリテンションを指定できる。省略するとストア全体の設定を使う。パーティション幅以上、かつストア全体のリテンション以下でなければならない (ストア全体の設定が無い場合は上限なし)。2 つ目のタブも同じ値を指定する必要がある
-- `jsonTable(name, schema, options?)`: JSON のテキストを行として取り込むテーブルを取得する。リテンションの指定は `table()` と同じ
-- `onDropped`: 保存できずに捨てた行の通知
-- `onRetentionDrop`: 期限切れのパーティションをドロップしたときの通知。`table`、`droppedBeforeMs`、`segments`、`bytes` を持つ。`droppedBeforeMs` はドロップしたパーティションの終了時刻であり、リテンションの境界ではない
-- `onRetentionDropFailed`: ドロップに失敗したときの通知。次のティックで再試行する
-- `onTableError`: テーブルの作成に失敗したときの通知。`name` と `message` を持つ
-- `startupDrops`: 起動時にストア全体のリテンションでドロップ待ちだった期限切れデータの概要。`partitions`、`segments`、`bytes` を持つ。テーブルごとの短いリテンションによるドロップは含まない。2 つ目のタブでは 0 になる。復旧時にドロップ待ちだったものが 8 個を超える場合、超えた分は後続のティックで 8 個ずつドロップされ、`onRetentionDrop` で通知され得る。復旧時に発行した最大 8 個は概要に含まれ、高レベル API のイベントでは通知されない
-- `snapshot()`: 確定済みのセグメントの一覧を返す。`Snapshot.getFile(segment)` でセグメントのファイルを取得する
-- `Store.storageStatus()`: ストレージの利用状況を返す静的メソッド
-- `retentionMaxAgeMs`: エンジンが実際に使っているストア全体のリテンションの期間 (ミリ秒)。指定していない場合は `undefined`
-- `droppedRows`: 保存できずに捨てた行の数
-- `commit()`: 追加した行を Parquet として確定する
-- `compact()`: 小さなセグメントをまとめる。呼び出さない場合は自動でも行うが、自動の場合はリテンションの期間を過ぎた (次の 1 パーティション幅の間に削除される) パーティションを対象にしない。入力のパーティションが期限切れになるとリジェクトする
-- `close()`: ストアを閉じる
-- `Store.destroy(directory)`: ストアのディレクトリと、その中のすべてのファイルを削除する静的メソッド。開いているストアがあるとリジェクトする
+| API | 内容 |
+| --- | --- |
+| `table(name, schema)` | テーブルを取得する。登録が成功してから解決する。同じエンジンで登録済みの名前は、カラムの順序と種別を含めて定義が一致するときだけ取得できる |
+| `jsonTable(name, schema)` | JSON のテキストを行として取り込むテーブルを取得する。登録が成功してから解決する |
+| `onDropped` | 行を保存できずに捨てたときに呼ばれる関数を設定する |
+| `onRetentionDrop` | 期限切れのパーティションをドロップしたときに呼ばれる関数を設定する。`table`、`segments`、`bytes`、`droppedBeforeMs` を受け取る |
+| `onRetentionDropFailed` | ドロップに失敗したときに呼ばれる関数を設定する。受け取る内容は `onRetentionDrop` と同じで、ドロップは次のティック以降に再試行する |
+| `startupExpiryCandidates` | 起動時に期限切れに見えたデータの概要。`partitions`、`segments`、`bytes` を持つ。同じエンジンを共有するタブには同じ値を返し、ドロップ後も変化しない |
+| `retention` | エンジンが実際に使っている保持期間。指定していない場合は `undefined`。2 つ目のタブが省略した場合は、最初に開いたタブの値になる |
+| `droppedRows` | 保存できずに捨てた行の数 |
+| `commit()` | 追加した行を Parquet として確定する |
+| `compact()` | 小さなセグメントをまとめる。重なった依頼は処理と結果を共有する。処理中に期限切れになった入力は飛ばし、残りをまとめる |
+| `snapshot()` | 確定済みのセグメントの一覧を取得する |
+| `close()` | ストアを閉じる。最後のタブは排他の解放を待つ。ストレージの後始末に失敗した場合は、閉じた上でリジェクトする |
+| `Store.destroy(directory)` | ストアのディレクトリと、その中のすべてのファイルを削除する静的メソッド。開いているストアがあるとリジェクトする |
+| `Store.storageStatus()` | ストレージの利用状況を返す静的メソッド |
+| `isStoreRetentionConflictError(error)` | エラーが、既に開いているストアとの保持期間の不一致を表すかどうかを返す |
+
+`table` と `jsonTable` は非同期である。テーブルの作成に失敗した場合は、返された Promise がリジェクトする。
+
+スキーマは保存しない。すべてのタブを閉じてエンジンを起動し直すと、以前とは別の定義を登録できる。その場合、同じテーブルに異なるスキーマの Parquet ファイルが混在する。
+
+`onRetentionDrop` が受け取る `droppedBeforeMs` は、ドロップしたパーティションの終了時刻である。保持期間の境界ではない。
+
+`commit()` の完了は、依頼した時点までの行が一度は確定済みのセグメントとして公開されたことを示す。公開の後にリテンションでドロップされても、コミットの結果は変わらない。
 
 ### テーブル
 
-`Store.table()` は次のものを持つ。
+`table()` が返す `Table` は次のものを持つ。
 
 - `append(row)`: 行を追加する
 - `appendBatch(columns)`: カラム単位で行を追加する
 - `flush()`: ここまでの行をエンジンへ送る。確定は `Store.commit()`
 
-`Store.jsonTable()` が返す `JsonTable` は `appendJson(text)` で JSON のテキストを追加し、`flush()` でエンジンへ送る。`snapshot()` が返す `Snapshot.segments` の各要素 (`SegmentInfo`) は `id`、`table`、`partitionStartMs`、`sequence`、`lastSequence`、`bytes`、`rows` を持つ。
+`jsonTable()` が返す `JsonTable` は `appendJson(text)` で JSON のテキストを追加し、`flush()` でエンジンへ送る。
+
+元のストアを閉じ始めた後は、取得済みのテーブルにも追記できない。
+
+### スナップショット
+
+`snapshot()` は、取得した時点で確定済みだったセグメントの一覧を返す。`segments` の各要素 `SegmentInfo` は、`id`、`table`、`partitionStartMs`、`sequence`、`lastSequence`、`bytes`、`rows` を持つ。
+
+スナップショットは、取得したときに開いていたストアに属する。`getFile(segment)` には、その一覧で得た `SegmentInfo` をそのまま渡す。元のストアや一覧を閉じ始めたら取得できない。返された `File` は固定されないため、コンパクションやリテンションで読めなくなったときは一覧を取り直す。
 
 ## 低レベル `@shiguredo/ake/api`
 
@@ -62,11 +136,13 @@ import { EngineRunner, OpfsStorage, loadWasm } from "@shiguredo/ake/api";
 
 OPFS のストアのルートを開く。同じディレクトリを同時に開いてよいエンジンは 1 つだけであり、他のワーカーやエンジンが開いている場合はリジェクトする。`StorageBackend` を実装して別のストレージを使うこともできるが、その場合は排他を呼び出し側で行う。
 
+ディレクトリ名に使えるのは、半角英数字、`_`、`-` の 1〜64 文字である。開いていないストアは `OpfsStorage.destroy(directory)` で破棄できる。`getFile(path)` は確定済みのファイルを `File` として返す。I/O と読み取りを順に実行し、閉鎖では受け付け済みの操作と排他の解放を待つ。
+
 ### `EngineRunner.start(wasm, storage, options, listener)`
 
-エンジンを起動する。戻り値は `runner` と `startupDrops`、`deletedIncompleteSegments` を持つ。排他は `OpfsStorage.open` が行う。
+エンジンを起動する。戻り値は `runner`、`deletedIncompleteSegments`、`startupExpiryCandidates` を持つ。排他は `OpfsStorage.open` が行う。
 
-`EngineOptions` は次を持つ。
+`EngineOptions` は次のものを持つ。
 
 | 設定 | 型 | 説明 |
 | --- | --- | --- |
@@ -75,31 +151,60 @@ OPFS のストアのルートを開く。同じディレクトリを同時に開
 | `segmentMaxBytes` | `number` | セグメントの最大サイズ (バイト) |
 | `segmentIntervalMs` | `number` | セグメントを切り替える間隔 (ミリ秒) |
 | `maxPendingIoBytes` | `number` | 同時に進行させる I/O の上限 (バイト) |
-| `partitionMs` | `number` | パーティションの幅 (ミリ秒)。省略できます。変更すると既存ストアは開けません |
-| `initialWallMs` | `number` | 起動時の実時刻 (エポックミリ秒)。省略すると `Date.now()` になります |
-| `maxWallJumpMs` | `number` | 実時刻の前方ジャンプとして許容する最大のずれ (ミリ秒)。省略できます |
-| `retentionMaxAgeMs` | `number` | ストア全体のリテンションの期間。省略または 0 の場合はドロップしません。テーブルごとの設定はこれ以下でなければなりません |
+| `partitionMs` | `number` | パーティションの幅 (ミリ秒)。省略できる。変更すると既存のストアは開けない |
+| `initialClock` | `{ wallMs: number; monotonicMs: number }` | 起動したときの実時刻と単調時計の値。省略すると、エンジンを作った時点の `Date.now()` と `performance.now()` を使う |
+| `retention` | `RetentionOptions` | ストア全体とテーブルごとの保持期間。指定する期間は `partitionMs` 以上とする。省略するとドロップしない |
 | `compactionMinSegments` | `number` | 自動でまとめるセグメント数の下限。0 で自動まとめを止める |
 | `compression` | `Compression` | Parquet の圧縮方式 |
 | `statistics` | `boolean` | Parquet に統計情報を書き込むかどうか |
 
-`EngineListener` は次を持つ。
+`tick` と `append`、`appendJson`、`appendJsonEncoded` には、起動時と同じ単調時計の値を渡す。ミリ秒未満を切り捨てた値が、起動時や前に受け付けた値を下回る場合は例外になる。
+
+`EngineListener` は次のものを持つ。
 
 - `onSegmentFailed`: セグメントを保存できなかったときの通知
 - `onPartitionDropped`: 期限切れのパーティションをドロップしたときの通知。`table`、`partitionStartMs`、`segments`、`bytes` を持つ
-- `onPartitionDropFailed`: ドロップに失敗したときの通知
+- `onPartitionDropFailed`: ドロップに失敗したときの通知。次のティック以降に再試行する
 
 ### `EngineRunner` のメソッド
 
-- `createTable(name, fields, retentionMaxAgeMs?)`: テーブルを作る。`retentionMaxAgeMs` でテーブルごとのリテンションを指定できる。パーティション幅以上、かつストア全体のリテンション以下でなければならない
-- `createJsonTable(name, columns, payload, retentionMaxAgeMs?)`: JSON を取り込むテーブルを作る
-- `append(table, columns)`: 行を追加する
-- `appendJson(table, texts)`: JSON のテキストを追加する
-- `appendJsonEncoded(table, data, lengths)`: エンコード済みの JSON のテキストを追加する
+```typescript
+// wasm と storage は loadWasm() と OpfsStorage.open() で用意する
+const { runner, startupExpiryCandidates } = await EngineRunner.start(
+  wasm,
+  storage,
+  {
+    rowGroupTargetBytes: 256 * 1024,
+    rowGroupIntervalMs: 5_000,
+    segmentMaxBytes: 32 * 1024 * 1024,
+    segmentIntervalMs: 5_000,
+    maxPendingIoBytes: 16 * 1024 * 1024,
+    compactionMinSegments: 12,
+    compression: "zstd",
+    statistics: true,
+    initialClock: { wallMs: Date.now(), monotonicMs: performance.now() },
+    retention: { maxAgeMs: 7 * 24 * 3_600_000 },
+  },
+  {
+    onSegmentFailed: (path, lostRows) => {
+      console.log(path, lostRows);
+    },
+  },
+);
+
+console.log(startupExpiryCandidates);
+runner.tick(performance.now());
+```
+
+- `createTable(name, fields)`: テーブルを作る。保持期間は `EngineOptions.retention` で指定する
+- `createJsonTable(name, columns, payload)`: JSON を取り込むテーブルを作る
+- `append(table, columns, monotonicMs)`: 行を追加する
+- `appendJson(table, texts, monotonicMs)`: JSON のテキストを追加する
+- `appendJsonEncoded(table, data, lengths, monotonicMs)`: エンコード済みの JSON のテキストを追加する
 - `commit()`: 行を確定する
-- `tick(monotonicMs, wallMs?)`: 時刻を通知する。`wallMs` を省略すると `monotonicMs` を実時刻として使う。`initialWallMs` を省略すると起点が `Date.now()` になるため、`wallMs` を省略してもリテンションは進まない。ただし `initialWallMs: 0` の場合は単調時計で進む。リテンションを進めるには `wallMs` を明示する
+- `tick(monotonicMs)`: 単調時計の値を通知する。期限切れの判定とドロップ、自動のコンパクションはこの通知で進む。追記時にもパーティションは切り替わる
 - `pump()`: 進行中の I/O を進める
-- `compact()`: 小さなセグメントをまとめる。入力のパーティションが期限切れになるとリジェクトする
+- `compact()`: 小さなセグメントをまとめる。処理中に期限切れになった入力は飛ばし、残りをまとめる
 - `segments()`: 確定済みのセグメントを返す
 - `close()`: エンジンを閉じる
 
@@ -107,11 +212,15 @@ OPFS のストアのルートを開く。同じディレクトリを同時に開
 
 `AkeEngine` は Wasm のエンジンを直接扱う低レベル API である。`wasmUrl` は配布物に含まれる Wasm の URL である。通常は `EngineRunner` を使う。
 
+復旧に失敗すると、`EngineRunner.start` は理由を含むエラーでリジェクトする。理由には、ファイルを列挙できなかったこと、旧レイアウトのセグメントがあったこと、パーティションの幅が設定と違うこと、開始時刻が幅の倍数でないことが含まれる。
+
+低レベル API は内部の Hive 形式のパスを扱う。セグメントのパスは `tables/<table>/partition_ms=<ms>/partition_start_ms=<epoch_ms>/<segment>.parquet` である。
+
 ### `StorageBackend`
 
 ストレージの実装が満たすインターフェースである。`create`、`list`、`read`、`write`、`sync`、`rename`、`delete`、`deleteDirectory`、`close` を持つ。`deleteDirectory` はディレクトリの中のファイルを再帰的に削除する。リテンションのドロップはこのメソッドを使うため、独自の実装では必ず実装する。
 
-同じストアへの I/O は、同時に実行しないこと。エンジンは操作の完了順を前提にしておらず、削除の後に前の書き込みが完了すると、ドロップしたパーティションにファイルが残ることがある。`EngineRunner` は 1 つずつ実行する。
+I/O は依頼順に、前の操作の結果を返してから次を実行する。ドロップの後に先行する書き込みが完了すると、ドロップしたパーティションにファイルが残るためである。`EngineRunner` が依頼順を守る。独自のバックエンドを併用する場合は、その経路の操作も同じ順序で実行する。
 
 ## 関連ドキュメント
 

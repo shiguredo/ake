@@ -34,8 +34,8 @@ test("JSON のテキストを行として保存し、DuckDB-Wasm で時刻と値
     '{"time":"1969-12-31T23:59:59.999999Z","ts":-0.001,"status":null,"tags":["a",null,true]}',
   ];
   await page.evaluate(
-    ([table, list]) => {
-      window.akeTest.appendJsonTexts(table, list);
+    async ([table, list]) => {
+      await window.akeTest.appendJsonTexts(table, list);
     },
     [TABLE, texts] as const,
   );

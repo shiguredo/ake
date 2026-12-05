@@ -116,10 +116,9 @@ impl Engine {
     /// 進行中の場合は、何もせずに `false` を返す。
     ///
     /// 終わると [`Notification::CompactionCompleted`] を通知する。I/O の失敗などで
-    /// まとめられなかった場合は [`Notification::CompactionFailed`] を通知する。入力の
-    /// パーティションが期限切れになった場合も通知する。期限切れの場合は、入力のパーティションが
-    /// リテンションでドロップされるため、そのパーティションの行は失われる。続けてこの関数を
-    /// 呼ぶと、残りのセグメントをまとめられる。
+    /// まとめられなかった場合は [`Notification::CompactionFailed`] を通知する。入力が
+    /// リテンションのドロップの対象になった場合は [`Notification::CompactionCancelledByRetention`]
+    /// を通知する。続けてこの関数を呼ぶと、残りのセグメントをまとめられる。
     ///
     /// 起動時の復旧が完了していない場合は [`Error::NotReady`] を返す。
     pub fn compact(&mut self) -> Result<bool, Error> {
@@ -250,20 +249,24 @@ impl Engine {
         None
     }
 
-    /// 保持期間を過ぎたパーティションのセグメントかどうか。
+    /// 自動のコンパクションの対象から外すほど、まもなく削除されるパーティションかどうか。
     ///
-    /// 期限切れの判定はパーティションの幅だけ遅れるため、`partition_start_ms + max_age_ms`
-    /// を過ぎたセグメントは、次の 1 パーティション幅の間に削除される。この間にまとめても、
-    /// 書き直したデータはすぐに削除されるため、自動のコンパクションは対象にしない。
+    /// 保持期間を過ぎたパーティションでも、再起動した直後の猶予が長く残っている間は、まだ
+    /// 削除されない。その間はまとめてよい。パーティションの開始から保持期間が経過し、
+    /// かつ猶予も終わっている (または 1 パーティション幅以内に終わる) ときだけ、削除が
+    /// 近いとみなして対象から外す。
     fn is_past_retention_age(&self, segment: &SegmentInfo) -> bool {
-        let Some(max_age_ms) = super::retention_max_age_ms(
-            &self.tables,
-            self.config.retention.as_ref(),
-            &segment.table,
-        ) else {
+        let Some(max_age_ms) = self.config.retention.max_age_ms_for(&segment.table) else {
             return false;
         };
-        segment.partition_start_ms.saturating_add(max_age_ms) <= self.logical_wall_ms
+        if segment.partition_start_ms.saturating_add(max_age_ms) > self.logical_wall_ms {
+            return false;
+        }
+        let elapsed_ms = self
+            .monotonic_ms
+            .saturating_sub(self.config.initial_monotonic_ms);
+        let grace_remaining_ms = max_age_ms.saturating_sub(elapsed_ms);
+        grace_remaining_ms <= self.config.partition_ms
     }
 
     /// 次の元のセグメントの読み込みを依頼する。
@@ -583,12 +586,24 @@ impl Engine {
             });
     }
 
-    /// 進行中のコンパクションを中止する。
+    /// まとめられなかったため、進行中のコンパクションを中止する。
     ///
-    /// 中止自体では、元のセグメントには触れておらず、行は失われない。ただし、期限切れの
-    /// 場合は入力のパーティションがリテンションでドロップされるため、その行は失われる。書きかけの
-    /// ファイルがあれば、その削除を依頼する。`skipped` は、対象から外したセグメントのパスである。
+    /// `skipped` は、対象から外したセグメントのパスである。
     pub(super) fn abort_compaction(&mut self, skipped: Option<String>) {
+        self.discard_compaction();
+        self.notifications
+            .push_back(Notification::CompactionFailed { skipped });
+    }
+
+    /// 入力の期限切れにより、進行中のコンパクションを中止する。
+    pub(super) fn expire_compaction(&mut self) {
+        self.discard_compaction();
+        self.notifications
+            .push_back(Notification::CompactionCancelledByRetention);
+    }
+
+    /// 進行中のコンパクションを取り除き、書きかけのファイルがあれば削除を依頼する。
+    fn discard_compaction(&mut self) {
         let compaction = self
             .compaction
             .take()
@@ -600,8 +615,6 @@ impl Engine {
                 path: compaction.incomplete_path,
             });
         }
-        self.notifications
-            .push_back(Notification::CompactionFailed { skipped });
     }
 }
 

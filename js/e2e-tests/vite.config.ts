@@ -22,8 +22,13 @@ export default defineConfig({
   resolve: {
     // 通常は、ビルド成果物ではなく src を直接参照する
     alias: useDist
-      ? {}
+      ? {
+          // 配布物を相手にする場合は、公開 API だけで開くアダプターを使う
+          "@ake/open-store": resolve(import.meta.dirname, "open-store-public.ts"),
+        }
       : {
+          // ソースを相手にする場合は、内部設定を渡せる入口を使う
+          "@ake/open-store": resolve(import.meta.dirname, "open-store.ts"),
           "@shiguredo/ake/api": resolve(import.meta.dirname, "../src/api/index.ts"),
           "@shiguredo/ake": resolve(import.meta.dirname, "../src/index.ts"),
         },

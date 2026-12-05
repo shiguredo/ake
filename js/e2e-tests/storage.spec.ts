@@ -65,9 +65,9 @@ test("全データ型の行を保存し、DuckDB-Wasm で同じ値を読み戻�
     rowGroupTargetBytes: 64 * 1024,
   });
   // 前半は行単位の API、後半はカラム単位の API で追加する
-  await page.evaluate((table) => {
-    window.akeTest.appendSampleRows(table, 0, 5000, false);
-    window.akeTest.appendSampleRows(table, 5000, 5000, true);
+  await page.evaluate(async (table) => {
+    await window.akeTest.appendSampleRows(table, 0, 5000, false);
+    await window.akeTest.appendSampleRows(table, 5000, 5000, true);
   }, TABLE);
   await page.evaluate(() => window.akeTest.commit());
   assert.equal(await page.evaluate(() => window.akeTest.droppedRows()), 0);
@@ -197,9 +197,9 @@ test("NULL を含む行を保存し、DuckDB-Wasm で NULL の位置と値を読
     rowGroupTargetBytes: 3000,
   });
   // 前半は行単位の API、後半はカラム単位の API で追加する
-  await page.evaluate(() => {
-    window.akeTest.appendNullableRows("nullable", 0, 300, false);
-    window.akeTest.appendNullableRows("nullable", 300, 300, true);
+  await page.evaluate(async () => {
+    await window.akeTest.appendNullableRows("nullable", 0, 300, false);
+    await window.akeTest.appendNullableRows("nullable", 300, 300, true);
   });
   await page.evaluate(() => window.akeTest.commit());
   assert.equal(await page.evaluate(() => window.akeTest.droppedRows()), 0);
@@ -272,8 +272,8 @@ test("1 MiB を超える書き込みをコミットし、すべての行を読�
   const rowCount = 2048;
   const payloadSize = 2048;
   await page.evaluate(
-    ([table, count, size]) => {
-      window.akeTest.appendLargePayloadRows(table, count, size);
+    async ([table, count, size]) => {
+      await window.akeTest.appendLargePayloadRows(table, count, size);
     },
     ["large_payload", rowCount, payloadSize] as const,
   );
@@ -307,8 +307,8 @@ test("再読み込みしてもデータが残り、新しいセグメントの�
   const directory = storeDirectory("observations");
   await openPage(page);
   await page.evaluate((name) => window.akeTest.openStore({ directory: name }), directory);
-  await page.evaluate((table) => {
-    window.akeTest.appendSampleRows(table, 0, 1000, false);
+  await page.evaluate(async (table) => {
+    await window.akeTest.appendSampleRows(table, 0, 1000, false);
   }, TABLE);
   await page.evaluate(() => window.akeTest.commit());
   await page.evaluate(() => window.akeTest.closeStore());
@@ -323,8 +323,8 @@ test("再読み込みしてもデータが残り、新しいセグメントの�
   assert.equal(before.length, 1);
   assert.equal(before[0]?.rows, undefined);
 
-  await page.evaluate((table) => {
-    window.akeTest.appendSampleRows(table, 1000, 500, true);
+  await page.evaluate(async (table) => {
+    await window.akeTest.appendSampleRows(table, 1000, 500, true);
   }, TABLE);
   await page.evaluate(() => window.akeTest.commit());
 
@@ -348,6 +348,26 @@ test("再読み込みしてもデータが残り、新しいセグメントの�
     distinct_sequences: "1500",
     max_sequence: "1499",
   });
+
+  // コミットの完了を待たずに閉じても、依頼済みのコミットは保存され、読み戻せる
+  await page.evaluate(async (table) => {
+    await window.akeTest.appendSampleRows(table, 1500, 10, true);
+    const pending = window.akeTest.commit();
+    await window.akeTest.closeStore();
+    await pending;
+  }, TABLE);
+  await page.reload();
+  await page.waitForFunction(() => "akeTest" in window);
+  await page.evaluate((name) => window.akeTest.openStore({ directory: name }), directory);
+  const [committedOnClose] = await page.evaluate(
+    (table) =>
+      window.akeTest.query(
+        table,
+        "SELECT count(*) AS row_count, max(sequence) AS max_sequence FROM t",
+      ),
+    TABLE,
+  );
+  assert.deepEqual(committedOnClose, { row_count: "1510", max_sequence: "1509" });
   await page.evaluate(() => window.akeTest.closeStore());
 });
 
@@ -361,14 +381,14 @@ test("コミットせずに終了すると、書き込み途中のセグメン�
     directory,
     rowGroupTargetBytes: 1,
   });
-  await page.evaluate((table) => {
-    window.akeTest.appendSampleRows(table, 0, 100, true);
+  await page.evaluate(async (table) => {
+    await window.akeTest.appendSampleRows(table, 0, 100, true);
   }, TABLE);
   await page.evaluate(() => window.akeTest.commit());
 
   // コミットしていない行が、書き込み中のファイルとして OPFS に現れるまで待つ
-  await page.evaluate((table) => {
-    window.akeTest.appendSampleRows(table, 100, 100, true);
+  await page.evaluate(async (table) => {
+    await window.akeTest.appendSampleRows(table, 100, 100, true);
   }, TABLE);
   await waitUntil(
     "書き込み中のファイルが現れること",
@@ -436,11 +456,11 @@ test("2 つのタブから同じストアを開くと、両方の行が 1 つの
   await second.evaluate((name) => window.akeTest.openStore({ directory: name }), directory);
 
   // 同じテーブルへ、2 つのタブから重ならない行番号の行を追加する
-  await page.evaluate((table) => {
-    window.akeTest.appendSampleRows(table, 0, 300, false);
+  await page.evaluate(async (table) => {
+    await window.akeTest.appendSampleRows(table, 0, 300, false);
   }, TABLE);
-  await second.evaluate((table) => {
-    window.akeTest.appendSampleRows(table, 300, 200, true);
+  await second.evaluate(async (table) => {
+    await window.akeTest.appendSampleRows(table, 300, 200, true);
   }, TABLE);
   await page.evaluate(() => window.akeTest.commit());
   await second.evaluate(() => window.akeTest.commit());
@@ -451,8 +471,8 @@ test("2 つのタブから同じストアを開くと、両方の行が 1 つの
 
   // 片方のタブがストアを閉じても、もう片方は追加を続けられる
   await page.evaluate(() => window.akeTest.closeStore());
-  await second.evaluate((table) => {
-    window.akeTest.appendSampleRows(table, 500, 100, false);
+  await second.evaluate(async (table) => {
+    await window.akeTest.appendSampleRows(table, 500, 100, false);
   }, TABLE);
   await second.evaluate(() => window.akeTest.commit());
 
@@ -469,15 +489,15 @@ test("2 つのタブから同じストアを開くと、両方の行が 1 つの
   await second.evaluate(() => window.akeTest.closeStore());
 });
 
-test("起動済みのエンジンと違う設定では開けず、違う定義のテーブルへの行は捨てられる", async ({
+test("起動済みのエンジンと違う設定では開けず、違う定義のテーブルはその場で拒否される", async ({
   page,
   context,
 }) => {
   const directory = storeDirectory("observations");
   await openPage(page);
   await page.evaluate((name) => window.akeTest.openStore({ directory: name }), directory);
-  await page.evaluate((table) => {
-    window.akeTest.appendSampleRows(table, 0, 10, false);
+  await page.evaluate(async (table) => {
+    await window.akeTest.appendSampleRows(table, 0, 10, false);
   }, TABLE);
   await page.evaluate(() => window.akeTest.commit());
   const second = await context.newPage();
@@ -494,19 +514,43 @@ test("起動済みのエンジンと違う設定では開けず、違う定義�
   // 起動済みのエンジンと同じ設定の場合は開ける
   assert.equal(await tryOpen(second, directory, {}), "");
 
-  // 同じ名前のテーブルを違う定義で使うと、そのタブが追加した行は捨てられる
-  await second.evaluate((table) => {
-    window.akeTest.appendNullableRows(table, 0, 5, false);
+  // 同じ名前のテーブルを違う定義で使うと、table() がその場で拒否する
+  const conflict = await second.evaluate(async (table) => {
+    try {
+      await window.akeTest.appendNullableRows(table, 0, 5, false);
+      return "";
+    } catch (error) {
+      return error instanceof Error ? error.message : String(error);
+    }
+  }, TABLE);
+  assert.ok(
+    conflict.includes("table is already open with a different definition") &&
+      conflict.includes(`name=${TABLE}`),
+    `違う定義がその場で拒否されていない: ${conflict}`,
+  );
+  // 拒否された呼び出しは、行をテーブルへ送らないため、捨てた行として数えない
+  assert.equal(await second.evaluate(() => window.akeTest.droppedRows()), 0);
+  // 正しい定義で同じテーブルを取得し直すと、そのタブからも行を保存できる
+  await second.evaluate(async (table) => {
+    await window.akeTest.appendSampleRows(table, 10, 5, false);
   }, TABLE);
   await second.evaluate(() => window.akeTest.commit());
-  assert.equal(await second.evaluate(() => window.akeTest.droppedRows()), 5);
-  // 先に開いたタブの行は、そのまま残っている
-  assert.equal(await page.evaluate(() => window.akeTest.droppedRows()), 0);
-  const [summary] = await page.evaluate(
-    (table) => window.akeTest.query(table, "SELECT count(*) AS row_count FROM t"),
+  // 保存した値は、先に開いたタブからも読める
+  const saved = await page.evaluate(
+    (table) =>
+      window.akeTest.query(
+        table,
+        "SELECT sequence, kind, sample_rate FROM t WHERE sequence >= 10 ORDER BY sequence",
+      ),
     TABLE,
   );
-  assert.deepEqual(summary, { row_count: "10" });
+  assert.deepEqual(
+    saved.map((row) => [row["sequence"], row["kind"], row["sample_rate"]]),
+    Array.from({ length: 5 }, (_, offset) => {
+      const row = sampleRow(10 + offset);
+      return [row.sequence.toString(), row.kind, row.sample_rate];
+    }),
+  );
 
   await page.evaluate(() => window.akeTest.closeStore());
   await second.evaluate(() => window.akeTest.closeStore());
@@ -538,8 +582,8 @@ test("タブが閉じると切り離され、開いているタブがなくな�
     () => tryOpen(second, directory, newOptions),
     (message) => message === "",
   );
-  await second.evaluate((table) => {
-    window.akeTest.appendSampleRows(table, 0, 10, false);
+  await second.evaluate(async (table) => {
+    await window.akeTest.appendSampleRows(table, 0, 10, false);
   }, TABLE);
   await second.evaluate(() => window.akeTest.commit());
   const segments = await second.evaluate(() => window.akeTest.snapshot());
@@ -591,8 +635,8 @@ test("時間の経過だけでローグループが書き出され、セグメ�
       }),
     { directory },
   );
-  await page.evaluate((table) => {
-    window.akeTest.appendSampleRows(table, 0, 50, false);
+  await page.evaluate(async (table) => {
+    await window.akeTest.appendSampleRows(table, 0, 50, false);
   }, TABLE);
 
   // コミットを呼ばなくても、ローテーションによって確定済みのセグメントが現れる
@@ -619,8 +663,8 @@ test("コンパクションは、OPFS のセグメントを 1 つにまとめ、
   // コミットのたびにセグメントが 1 つできる。3 つのセグメントに 100 行ずつ入れる
   for (let segment = 0; segment < 3; segment += 1) {
     await page.evaluate(
-      ([table, start]) => {
-        window.akeTest.appendSampleRows(table, start, 100, false);
+      async ([table, start]) => {
+        await window.akeTest.appendSampleRows(table, start, 100, false);
       },
       [TABLE, segment * 100] as const,
     );
@@ -677,15 +721,64 @@ test("コンパクションは、OPFS のセグメントを 1 つにまとめ、
   await page.evaluate(() => window.akeTest.closeStore());
 });
 
+test("古い Snapshot は、削除して作り直したストアの新しいファイルを返さない", async ({ page }) => {
+  const directory = storeDirectory("observations");
+  // 実行中にパーティションの境界をまたがないよう、幅を実行時間よりはるかに長くする。
+  // 新旧のファイルのパスが実際に同じになったことは、書き込みの後に実測して確かめる
+  const partitionMs = 2 ** 42;
+  await openPage(page);
+  await page.evaluate((options) => window.akeTest.openStore(options), { directory, partitionMs });
+  await page.evaluate(async () => {
+    await window.akeTest.appendSampleRows("samples", 0, 10, false);
+  });
+  await page.evaluate(() => window.akeTest.commit());
+
+  // ストアを閉じる前に取得した一覧を、閉じた後も保持する
+  assert.equal(await page.evaluate(() => window.akeTest.holdSnapshot()), 1);
+  const oldFiles = await listPaths(page, directory);
+  const oldPaths = oldFiles.filter((path) => path.endsWith(".parquet"));
+  assert.equal(oldPaths.length, 1, "閉じる前のセグメントが 1 つではない");
+  await page.evaluate(() => window.akeTest.closeStore());
+  await page.evaluate((name) => window.akeTest.destroyStore(name), directory);
+
+  // 同じパーティションと連番で新しいファイルを作る
+  await page.evaluate((options) => window.akeTest.openStore(options), { directory, partitionMs });
+  await page.evaluate(async () => {
+    await window.akeTest.appendSampleRows("samples", 0, 10, false);
+  });
+  await page.evaluate(() => window.akeTest.commit());
+  const newFiles = await listPaths(page, directory);
+  const newPaths = newFiles.filter((path) => path.endsWith(".parquet"));
+  assert.deepEqual(
+    newPaths,
+    oldPaths,
+    `古い Snapshot と同じパスを作れていない: old=${oldPaths.join(",")}, new=${newPaths.join(",")}`,
+  );
+  const read = await page.evaluate(() => window.akeTest.readHeldSnapshot());
+  assert.equal(read.segments, 1);
+  assert.notEqual(read.read, "returned", "古い Snapshot が新しいファイルを返している");
+  assert.ok(!read.read.includes("timed out"), `古い Snapshot の読み取りが終わらない: ${read.read}`);
+  await page.evaluate(() => window.akeTest.closeStore());
+});
+
 test("Store.destroy でストアのファイルをすべて削除できる", async ({ page }) => {
   const directory = storeDirectory("store-destroy");
   await openPage(page);
   await page.evaluate((options) => window.akeTest.openStore(options), { directory });
-  await page.evaluate(() => {
-    window.akeTest.appendSampleRows("samples", 0, 10, false);
+  await page.evaluate(async () => {
+    await window.akeTest.appendSampleRows("samples", 0, 10, false);
+    await window.akeTest.holdSampleTable("samples");
   });
   await page.evaluate(() => window.akeTest.commit());
   await page.evaluate(() => window.akeTest.closeStore());
+
+  // 閉じた後に、閉じる前から持っているテーブルへ追加しようとすると拒否される
+  const appendError = await page.evaluate(() => window.akeTest.appendHeldTableRow());
+  assert.match(
+    appendError,
+    /closed/u,
+    `閉じたストアのテーブルへの追加が拒否されていない: ${appendError}`,
+  );
 
   const before = await page.evaluate((name) => window.akeTest.listOpfs(name), directory);
   assert.ok(before.length > 0, "削除前のファイルがない");

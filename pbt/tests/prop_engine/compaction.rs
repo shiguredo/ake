@@ -92,7 +92,7 @@ fn prop_compaction_keeps_rows_across_failures_and_restarts() -> noprop::TestResu
         if restart {
             let compacting = world.engine.is_compacting();
             let superseded_before = world.deleted_superseded_segments;
-            world.restart(&config)?;
+            world.restart()?;
             if world.deleted_superseded_segments > superseded_before {
                 restarts_with_superseded.set(restarts_with_superseded.get() + 1);
             } else if compacting {

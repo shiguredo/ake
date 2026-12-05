@@ -118,7 +118,8 @@ function stepArbitrary(
       weight: STEP_WEIGHTS.tick,
       arbitrary: fc.record({
         kind: fc.constant("tick" as const),
-        // ローグループの出力とセグメントのローテーションの、両方の間隔をまたげる幅にする
+        // ローグループの出力とセグメントのローテーションの、両方の間隔をまたげる幅にする。
+        // 0 も許し、単調時計が同じ値のままの通知も生成する (時計は非減少であり、増加を強制しない)
         elapsedMs: fc.integer({ min: 0, max: 600 }),
       }),
     },
@@ -152,7 +153,8 @@ const engineCaseArbitrary: fc.Arbitrary<EngineCase> = fc
 function optionsOf(engineCase: EngineCase): EngineOptions {
   return {
     partitionMs: 3_600_000,
-    initialWallMs: 0,
+    // 実時刻の起点を固定し、テストが渡す単調時計は 0 から始める
+    initialClock: { wallMs: 0, monotonicMs: 0 },
     rowGroupTargetBytes: engineCase.rowGroupTargetBytes,
     rowGroupIntervalMs: ROW_GROUP_INTERVAL_MS,
     segmentMaxBytes: engineCase.segmentMaxBytes,
@@ -270,7 +272,7 @@ test.prop([engineCaseArbitrary])(
     for (const step of steps) {
       switch (step.kind) {
         case "append": {
-          assert.equal(runner.append(TABLE, columnsOf(fields, step)), "ok");
+          assert.equal(runner.append(TABLE, columnsOf(fields, step), nowMs), "ok");
           for (const row of step.rows) {
             expected.push(row.map((generated) => storedCellOf(cellOf(generated))));
           }

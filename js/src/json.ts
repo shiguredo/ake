@@ -93,14 +93,16 @@ export class JsonTable {
   readonly name: string;
   readonly #send: SendJson;
   readonly #batchRows: () => number;
+  readonly #ensureOpen: () => void;
   /** まだワーカーへ送っていないテキスト */
   #texts: string[] = [];
 
   /** @internal `Store.jsonTable()` から呼び出す */
-  constructor(name: string, batchRows: () => number, send: SendJson) {
+  constructor(name: string, batchRows: () => number, send: SendJson, ensureOpen: () => void) {
     this.name = name;
     this.#batchRows = batchRows;
     this.#send = send;
+    this.#ensureOpen = ensureOpen;
   }
 
   /**
@@ -117,6 +119,7 @@ export class JsonTable {
    * 文字列ではない値を渡した場合は例外を投げる。
    */
   appendJson(text: string): void {
+    this.#ensureOpen();
     const value: unknown = text;
     if (typeof value !== "string") {
       throw new TypeError(`invalid json text: expected a string, actual=${typeof value}`);
@@ -133,6 +136,7 @@ export class JsonTable {
    * コミットの前には自動で呼ばれるため、通常は呼び出す必要はない。
    */
   flush(): void {
+    this.#ensureOpen();
     if (this.#texts.length === 0) {
       return;
     }

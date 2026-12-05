@@ -92,8 +92,7 @@ export async function forgetSegments(): Promise<void> {
  * テーブルの確定済みのセグメントを `view` という名前のビューにして、SQL を実行する
  *
  * セグメントは、ファイル全体をメモリへ読み込まない File として登録する。
- * パーティションの開始時刻をディレクトリ名にして登録し、`hive_partitioning` で
- * `partition_start_ms` カラムとして読む。
+ * 一般の読み取りでは Hive の名前を作らず、ファイル名だけで登録する。
  * 確定済みのセグメントが 1 つもない場合は、何も実行せずに undefined を返す。
  */
 export async function runQuery(
@@ -133,8 +132,7 @@ export async function runQuery(
     if (name === undefined) {
       const file = await snapshot.getFile(segment);
       registeredFiles += 1;
-      // ディレクトリ名をキー=値 にすると、DuckDB がパーティションの値をカラムとして読める
-      name = `partition_start_ms=${segment.partitionStartMs}/segment-${registeredFiles}.parquet`;
+      name = `segment-${registeredFiles}.parquet`;
       await database.registerFileHandle(name, file, DuckDBDataProtocol.BROWSER_FILEREADER, true);
       registered.set(key, name);
     }
@@ -142,7 +140,7 @@ export async function runQuery(
   }
   // スキーマはセグメントごとに決まるため、カラム名でも突き合わせて読む
   await connection.query(
-    `CREATE OR REPLACE VIEW ${view} AS SELECT * FROM read_parquet([${names.join(", ")}], hive_partitioning = true, union_by_name = true)`,
+    `CREATE OR REPLACE VIEW ${view} AS SELECT * FROM read_parquet([${names.join(", ")}], union_by_name = true)`,
   );
 
   const result = await connection.query(sql);
