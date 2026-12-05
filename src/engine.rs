@@ -217,6 +217,11 @@ pub struct Engine {
     notifications: VecDeque<Notification>,
     /// 確定済みのセグメントの一覧。
     sealed: Vec<SegmentInfo>,
+    /// 自動コンパクションに候補があり得るパーティションの開始時刻。`None` なら全件を調べる。
+    ///
+    /// 一度候補が見つからなければ、以降は選択に関わる変更があった開始時刻だけを調べる。
+    /// 同じ開始時刻のテーブルはまとめ、探索対象を絞る際のテーブル名の複写や比較を避ける。
+    automatic_compaction_pending: Option<BTreeSet<u64>>,
     /// 進行中のコンパクション。同時に進めるのは 1 つだけである。
     compaction: Option<Compaction>,
     /// 次に始めるコンパクションの通し番号。
@@ -299,6 +304,7 @@ impl Engine {
             actions: VecDeque::new(),
             notifications: VecDeque::new(),
             sealed: Vec::new(),
+            automatic_compaction_pending: None,
             compaction: None,
             next_compaction: 0,
             compaction_skips: BTreeSet::new(),
@@ -867,15 +873,6 @@ impl Engine {
         }
     }
 
-    /// 設定されていれば、まとめられるセグメントがたまった時点でコンパクションを始める。
-    fn start_automatic_compaction(&mut self) {
-        if self.state != State::Ready || self.config.compaction_min_segments == 0 {
-            return;
-        }
-        // 繰り返し動くため、大きなセグメントを丸ごと書き直し続けない選び方にする
-        self.start_compaction(self.config.compaction_min_segments, true, true);
-    }
-
     /// 期限切れのパーティションを一覧から外し、削除待ちの末尾に積む。
     ///
     /// 期限切れの条件は、パーティションの終わりから保持期間以上ロジカルウォールが
@@ -1139,6 +1136,7 @@ impl Engine {
             num_bytes: segment.bytes,
             num_rows: Some(segment.rows),
         };
+        self.revisit_compaction_partition(info.partition_start_ms);
         self.sealed.push(info.clone());
         self.notifications
             .push_back(Notification::SegmentSealed { segment: info });

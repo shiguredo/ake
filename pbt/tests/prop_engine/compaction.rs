@@ -6,7 +6,11 @@
 use std::cell::Cell as Counter;
 use std::collections::BTreeSet;
 
+use ake::action::Action;
 use ake::config::EngineConfig;
+use ake::event::Event;
+use ake::parquet::column::{Column, ColumnBatch};
+use ake::parquet::compression::Compression;
 use pbt::parquet_reader::{self, Cell};
 
 use super::{TABLE_NAMES, World, table_index};
@@ -172,5 +176,101 @@ fn prop_compaction_keeps_rows_across_failures_and_restarts() -> noprop::TestResu
     ] {
         assert!(count.get() > 0, "{name}に一度も到達していない\n{runner}");
     }
+    Ok(())
+}
+
+/// 候補がなかったティックの後で複数のパーティションが候補になっても、選択順を保つ。
+#[test]
+fn prop_automatic_compaction_revisits_updated_partitions() -> noprop::TestResult {
+    let seed = noprop::seed_from_env_or_time("AKE_PBT_SEED")?;
+    let mut runner = noprop::Runner::new(seed);
+    runner.run(128, |ctx| {
+        let mut config = EngineConfig::new();
+        config.compaction_min_segments = noprop::sample_usize_in(ctx, 2..=5);
+        // 同じテーブルのファイルを同じサイズにそろえ、大きさの差で候補から外れないようにする。
+        config.encoder.compression = Compression::Uncompressed;
+        let rows = noprop::sample_usize_in(ctx, 1..=8);
+        let reversed = noprop::sample_bool(ctx);
+        let distinct_partition_starts = noprop::sample_bool(ctx);
+        let fail_first_read = noprop::sample_bool(ctx);
+        let mut world = World::new(&config)?;
+        let batches = [
+            ColumnBatch::new(vec![
+                Column::int64(vec![0; rows]),
+                Column::string(vec!["text".to_owned(); rows]),
+            ])?,
+            ColumnBatch::new(vec![Column::int64(vec![0; rows])])?,
+        ];
+        let publish = |world: &mut World, table: usize| -> noprop::TestResult {
+            world
+                .engine
+                .append(world.tables[table], &batches[table], world.now_ms)?;
+            world.accounting[table].appended += rows as u64;
+            world.commit()?;
+            while world.step(false, false)? {}
+            world.drain_notifications();
+            Ok(())
+        };
+        world.tick()?;
+        assert!(world.engine.poll_action().is_none());
+
+        let order = if reversed { [1, 0] } else { [0, 1] };
+        if distinct_partition_starts {
+            // 追記先の時間が進んでも、ティックに未処理の古い候補を忘れてはならない。
+            for table in order {
+                for _ in 0..config.compaction_min_segments {
+                    publish(&mut world, table)?;
+                }
+                world.now_ms += config.partition_ms;
+            }
+        } else {
+            // 同じ開始時刻に並行して追加したときは、どちらかが下限に達するまで I/O を始めない。
+            for _ in 0..config.compaction_min_segments {
+                world.now_ms += noprop::sample_usize_in(ctx, 1..=10) as u64;
+                world.tick()?;
+                assert!(world.engine.poll_action().is_none());
+                for table in order {
+                    publish(&mut world, table)?;
+                }
+            }
+        }
+
+        // 公開順ではなくテーブル名順で選ぶ。最初の読み込みに失敗しても、次のティックで
+        // 同じ候補を再試行し、その後で残っている候補も選ぶ。
+        for name in TABLE_NAMES {
+            let attempts = if name == TABLE_NAMES[0] && fail_first_read {
+                2
+            } else {
+                1
+            };
+            for attempt in 0..attempts {
+                world.tick()?;
+                let action = world.engine.poll_action().expect("読み込みの依頼がある");
+                let Action::Read {
+                    ref path,
+                    operation,
+                } = action
+                else {
+                    panic!("読み込みではない操作が依頼された: {action:?}");
+                };
+                assert!(
+                    path.starts_with(&format!("tables/{name}/")),
+                    "選択順が異なる: {path}"
+                );
+                if attempt + 1 < attempts {
+                    world.engine.handle_event(Event::IoFailed { operation })?;
+                } else {
+                    world.engine.handle_event(world.storage.execute(action))?;
+                }
+                while world.step(false, false)? {}
+                world.drain_notifications();
+            }
+        }
+        world.tick()?;
+        assert!(world.engine.poll_action().is_none());
+        assert_eq!(world.completed_compactions, TABLE_NAMES.len());
+        assert_eq!(world.settled_rows(), world.appended_rows());
+        Ok(())
+    })?;
     Ok(())
 }

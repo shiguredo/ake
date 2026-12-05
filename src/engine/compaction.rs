@@ -18,6 +18,7 @@
 //! まとめた範囲は、元のセグメントの連番の範囲の和とちょうど一致する。連番が隣り合う
 //! セグメントだけをまとめるため、範囲の中に、他のセグメントの連番が入ることはない。
 
+use alloc::collections::BTreeSet;
 use alloc::string::String;
 use alloc::vec::Vec;
 
@@ -33,7 +34,7 @@ use crate::parquet::schema::Schema;
 use crate::partition_path;
 use crate::segment::SegmentInfo;
 
-use super::{Engine, OperationKind};
+use super::{Engine, OperationKind, State};
 
 /// 1 回のコンパクションでまとめるセグメントの数の下限。
 const MIN_SEGMENTS: usize = 2;
@@ -123,7 +124,15 @@ impl Engine {
     /// 起動時の復旧が完了していない場合は [`Error::NotReady`] を返す。
     pub fn compact(&mut self) -> Result<bool, Error> {
         self.ensure_ready()?;
-        Ok(self.start_compaction(MIN_SEGMENTS, false, false))
+        if self.compaction.is_some() {
+            return Ok(false);
+        }
+        // 手動では下限と対象の条件が異なるため、自動の探索結果を使わない。
+        let Some(inputs) = self.select_compaction(MIN_SEGMENTS, false, None) else {
+            return Ok(false);
+        };
+        self.start_compaction(inputs);
+        Ok(true)
     }
 
     /// コンパクションが進行中かどうかを返す。
@@ -131,24 +140,37 @@ impl Engine {
         self.compaction.is_some()
     }
 
-    /// まとめられるセグメントが `min_segments` 個以上あれば、コンパクションを始める。
-    ///
-    /// `balanced` が `true` の場合は、他より極端に大きなセグメントをまとめる対象から外す。
-    /// `skip_expiring` が `true` の場合は、保持期間を過ぎて削除待ちのパーティションを対象から
-    /// 外す。始めた場合は `true` を返す。
-    pub(super) fn start_compaction(
-        &mut self,
-        min_segments: usize,
-        balanced: bool,
-        skip_expiring: bool,
-    ) -> bool {
-        if self.compaction.is_some() {
-            return false;
+    /// 設定された下限を満たすパーティションがあれば、自動コンパクションを始める。
+    pub(super) fn start_automatic_compaction(&mut self) {
+        let min_segments = self.config.compaction_min_segments;
+        if self.state != State::Ready || min_segments == 0 || self.compaction.is_some() {
+            return;
         }
-        let min_segments = min_segments.max(MIN_SEGMENTS);
-        let Some(inputs) = self.select_compaction(min_segments, balanced, skip_expiring) else {
-            return false;
-        };
+        let pending = self.automatic_compaction_pending.as_ref();
+        if pending.is_some_and(BTreeSet::is_empty) {
+            return;
+        }
+        if let Some(inputs) = self.select_compaction(min_segments.max(MIN_SEGMENTS), true, pending)
+        {
+            // I/O 失敗後の再試行や、選ばれなかった候補の探索に備え、集合は空にしない。
+            self.start_compaction(inputs);
+        } else {
+            // 連番の並びはパーティションをまたがず、時刻が進んでも自動の対象から外れることしか
+            // ない。期限切れでパーティションを丸ごと削除しても、他のパーティションの選択には
+            // 影響しない。以降は公開や書き直しなどで条件が変わった時刻だけを調べればよい。
+            self.automatic_compaction_pending = Some(BTreeSet::new());
+        }
+    }
+
+    /// 一覧または選択除外が変わったパーティションの開始時刻を、次の探索対象にする。
+    pub(super) fn revisit_compaction_partition(&mut self, partition_start_ms: u64) {
+        if let Some(pending) = &mut self.automatic_compaction_pending {
+            pending.insert(partition_start_ms);
+        }
+    }
+
+    /// 選んだセグメントの書き直しを始める。
+    fn start_compaction(&mut self, inputs: Vec<SegmentInfo>) {
         let first = inputs
             .first()
             .expect("never fails: a compaction has at least two inputs");
@@ -178,7 +200,6 @@ impl Engine {
             bytes: 0,
         });
         self.request_compaction_read();
-        true
     }
 
     /// まとめる元のセグメントを選ぶ。
@@ -187,19 +208,28 @@ impl Engine {
     /// `min_segments` 個以上あるものを返す。大きさの合計は、設定のセグメントの最大サイズ
     /// 以下にする。読めなかったことがあるセグメントは選ばない。
     ///
-    /// `balanced` が `true` の場合は、いちばん大きなセグメントが、残りの合計より大きく
-    /// ならない並びだけを選ぶ。自動で繰り返すコンパクションが、大きくなったセグメントを
-    /// 小さなセグメントが少したまるたびに丸ごと書き直すのを防ぐためである。この条件のもとでは、
+    /// 自動の場合は、期限切れが近いパーティションを対象から外す。また、最大のセグメントが
+    /// 残りの合計より大きくならない並びだけを選ぶ。大きくなったセグメントを、小さなセグメントが
+    /// 少したまるたびに自動で丸ごと書き直すのを防ぐためである。
+    ///
     /// まとめるたびに大きさがおよそ倍になるため、同じ行を書き直す回数は、全体の大きさの
     /// 対数程度で済む。
     fn select_compaction(
         &self,
         min_segments: usize,
-        balanced: bool,
-        skip_expiring: bool,
+        automatic: bool,
+        pending: Option<&BTreeSet<u64>>,
     ) -> Option<Vec<SegmentInfo>> {
         let target = self.config.segment_max_bytes;
-        let mut candidates: Vec<&SegmentInfo> = self.sealed.iter().collect();
+        // 絞る単位はパーティション全体である。途中のファイルだけを外すと並びの判定が変わる。
+        let mut candidates: Vec<&SegmentInfo> = if let Some(pending) = pending {
+            self.sealed
+                .iter()
+                .filter(|segment| pending.contains(&segment.partition_start_ms))
+                .collect()
+        } else {
+            self.sealed.iter().collect()
+        };
         candidates.sort_by(|left, right| {
             (&left.table, left.partition_start_ms, left.sequence).cmp(&(
                 &right.table,
@@ -210,7 +240,7 @@ impl Engine {
         let eligible = |segment: &SegmentInfo| {
             segment.num_bytes < target
                 && !self.compaction_skips.contains(&segment.path)
-                && !(skip_expiring && self.is_past_retention_age(segment))
+                && !(automatic && self.is_past_retention_age(segment))
         };
 
         let mut start = 0;
@@ -236,7 +266,7 @@ impl Engine {
                 total = merged;
                 end += 1;
             }
-            let run = if balanced {
+            let run = if automatic {
                 balanced_run(&candidates[start..end])
             } else {
                 &candidates[start..end]
@@ -334,8 +364,10 @@ impl Engine {
                     Rejection::SchemaMismatch => Some(compaction.inputs[0].path.clone()),
                     Rejection::Fatal => None,
                 };
-                if let Some(path) = &skipped {
-                    self.compaction_skips.insert(path.clone());
+                if let Some(path) = &skipped
+                    && self.compaction_skips.insert(path.clone())
+                {
+                    self.revisit_compaction_partition(compaction.inputs[0].partition_start_ms);
                 }
                 if !matches!(rejection, Rejection::Fatal) && enough {
                     compaction.inputs.truncate(compaction.consumed);
@@ -569,6 +601,7 @@ impl Engine {
         });
         self.sealed
             .insert(position.min(self.sealed.len()), segment.clone());
+        self.revisit_compaction_partition(segment.partition_start_ms);
 
         // 書き直したセグメントは公開済みであり、元のセグメントの行をすべて含んでいる。
         // 削除できなくても、次に起動したときに置き換え済みとして削除するため、結果は問わない
