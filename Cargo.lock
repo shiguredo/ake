@@ -18,7 +18,7 @@ dependencies = [
 
 [[package]]
 name = "ake"
-version = "2026.1.0-canary.3"
+version = "2026.1.0-canary.4"
 dependencies = [
  "nojson",
  "shiguredo_zstd",
@@ -26,7 +26,7 @@ dependencies = [
 
 [[package]]
 name = "ake-wasm"
-version = "2026.1.0-canary.3"
+version = "2026.1.0-canary.4"
 dependencies = [
  "ake",
  "wasm-bindgen",
