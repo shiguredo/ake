@@ -44,7 +44,9 @@ panic = "unwind"
 
 # 配布する .wasm のサイズと実行速度のための設定
 # ライブラリクレートは利用側のプロファイルでビルドされるため、影響するのは ake-wasm だけである
+#
+# strip は指定しない。strip すると target_features セクションが消え、wasm-bindgen が
+# 有効な Wasm の機能を検出できなくなるためである。代わりに .wasm は約 35 KiB 大きくなる
 [profile.release]
-strip = true
 lto = true
 codegen-units = 1
