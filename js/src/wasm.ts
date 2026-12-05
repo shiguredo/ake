@@ -3,6 +3,10 @@
 // 境界のコードと型定義 (src/wasm/) は ake-wasm から生成される。種別を表す値は生成された
 // 列挙型を参照し、このファイルでは定義し直さない。
 
+import type { JsonColumnDefinition, JsonValueType } from "./json-types.ts";
+import { DEFAULT_PARTITION_MS, normalizeRetention } from "./retention.ts";
+import type { RetentionOptions } from "./retention.ts";
+import type { ColumnData, FieldDefinition, ValueType } from "./schema.ts";
 import init, {
   ActionKind,
   AppendOutcome,
@@ -14,10 +18,6 @@ import init, {
   panic_message as panicMessage,
   panicked,
 } from "./wasm/ake_wasm.js";
-import type { JsonColumnDefinition, JsonValueType } from "./json-types.ts";
-import { DEFAULT_PARTITION_MS, normalizeRetention } from "./retention.ts";
-import type { RetentionOptions } from "./retention.ts";
-import type { ColumnData, FieldDefinition, ValueType } from "./schema.ts";
 
 /** UTF-16 の 1 コード単位を UTF-8 にしたときの最大のバイト数 */
 const UTF8_MAX_BYTES_PER_UNIT = 3;

@@ -1,4 +1,5 @@
 import { resolve } from "node:path";
+
 import { defineConfig } from "vite-plus";
 
 // ベンチマークで使うページを配信する最小の Vite アプリ。

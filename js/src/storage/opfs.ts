@@ -23,10 +23,10 @@
 // 直接依頼されるファイルの取得が交差すると、削除の途中のファイルを読んだり、閉じる途中の
 // ストリームへ書き込んだりするためである。
 
-import type { FileEntry } from "../wasm.ts";
-import type { StorageBackend } from "./backend.ts";
 import { acquireLock, UNAVAILABLE } from "../lock.ts";
 import { validateName } from "../schema.ts";
+import type { FileEntry } from "../wasm.ts";
+import type { StorageBackend } from "./backend.ts";
 
 /** パスの区切り文字 */
 const SEPARATOR = "/";

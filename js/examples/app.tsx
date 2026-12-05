@@ -271,7 +271,9 @@ function Segments(): JSX.Element {
               <th class="py-2 pr-3 font-normal">セグメント</th>
               <th class="w-20 py-2 pr-3 text-right font-normal">行数</th>
               <th class="w-24 py-2 pr-3 text-right font-normal">サイズ</th>
-              <th class="w-32 py-2" />
+              <th class="w-32 py-2">
+                <span class="sr-only">ダウンロード</span>
+              </th>
             </tr>
           </thead>
           <tbody>

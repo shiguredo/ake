@@ -121,6 +121,8 @@ export default defineConfig({
     include: ["tests/*.test.ts", "tests/*.prop.ts"],
   },
   fmt: {
+    // import の並び順は、lint ではなくフォーマッタで揃える
+    sortImports: true,
     // src/wasm は ake-wasm から生成したコードであり、整形しない
     ignorePatterns: ["dist/**", "test-results/**", "playwright-report/**", "src/wasm/**"],
   },
@@ -135,7 +137,7 @@ export default defineConfig({
       // 不要な lint ディレクティブが残ったらエラーにする
       reportUnusedDisableDirectives: "error",
     },
-    plugins: ["typescript", "oxc", "unicorn", "import", "promise", "vitest"],
+    plugins: ["typescript", "oxc", "unicorn", "import", "promise", "vitest", "jsx-a11y"],
     categories: {
       // 明らかに間違っているコード
       correctness: "error",
@@ -172,6 +174,8 @@ export default defineConfig({
       "no-eval": "error",
       // ライブラリでは console.log を禁止
       "no-console": "error",
+      // モジュールの循環参照を禁止する
+      "import/no-cycle": "error",
       // 1 文字の識別子を禁止する。使わない引数を表す `_` だけは許可する
       "id-length": ["error", { exceptions: ["_"] }],
 
