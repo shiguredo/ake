@@ -353,6 +353,11 @@ function Query(): JSX.Element {
         <code class="font-mono">payload</code> (VARIANT) に入っています。
       </p>
       <p class="mb-3 text-sm text-slate-600">
+        Hive パーティショニングにより、<code class="font-mono">partition_start_ms</code>{" "}
+        に開始時刻、
+        <code class="font-mono">partition_ms</code> にパーティションの幅が入ります。
+      </p>
+      <p class="mb-3 text-sm text-slate-600">
         ファイルが確定されるたびに、自動で実行し直します。「今すぐ実行する」は、その時点までの行を
         コミットしてから実行します。
       </p>

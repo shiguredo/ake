@@ -143,6 +143,14 @@ GROUP BY type
 ORDER BY rows DESC`,
   },
   {
+    label: "パーティションごとの行数",
+    sql: `SELECT CAST(epoch_ms(partition_start_ms) AS VARCHAR) AS partition_start_utc,
+       partition_start_ms, partition_ms, count(*) AS rows
+FROM ${VIEW}
+GROUP BY partition_start_ms, partition_ms
+ORDER BY partition_start_ms DESC`,
+  },
+  {
     label: "Data Channel の送信量",
     sql: `-- 型付きのカラムで絞り込み、VARIANT のカラムから値を取り出す
 SELECT CAST(stats_time AS VARCHAR) AS stats_time,
