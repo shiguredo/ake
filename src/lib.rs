@@ -13,8 +13,12 @@
 //! # 使い方
 //!
 //! 1. [`engine::Engine::new`] でエンジンを作る
-//! 2. [`engine::Engine::poll_action`] で得た [`action::Action`] を、得た順に実行する
+//! 2. [`engine::Engine::poll_action`] で得た [`action::Action`] を、得た順に 1 つずつ実行する
 //! 3. 実行結果を [`engine::Engine::handle_event`] で通知する
+//!
+//! 同じストアに対する I/O は、同時に実行しないこと。エンジンは操作の完了順を前提に
+//! しておらず、削除の後に前の書き込みが完了すると、ドロップしたパーティションに
+//! ファイルが残ることがある。
 //! 4. [`engine::Engine::poll_notification`] で [`notification::Notification`] を受け取る
 //!
 //! エンジンは最初に [`action::Action::List`] を出力する。その結果を通知して

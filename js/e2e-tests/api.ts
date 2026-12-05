@@ -187,6 +187,12 @@ export interface AkeTestApi {
    * テキストの全体を `payload` に入れる。
    */
   readonly appendJsonTexts: (table: string, texts: readonly string[]) => void;
+  /** JSON のテキストを、テーブルごとのリテンションを指定して追加する */
+  readonly appendJsonTextsWithRetention: (
+    table: string,
+    texts: readonly string[],
+    retentionMaxAgeMs: number,
+  ) => void;
   /** コミットする */
   readonly commit: () => Promise<void>;
   /** 小さなセグメントをまとめて書き直し、書き直してできた数と、置き換えた数を返す */

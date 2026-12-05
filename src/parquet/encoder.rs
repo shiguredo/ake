@@ -76,7 +76,7 @@ impl Default for EncoderOptions {
 /// ```text
 /// PAR1
 /// ローグループ 0 (葉のカラムごとに Data Page を 1 つずつ。辞書を使うカラムは、その前に辞書ページ)
-/// Row Group 1
+/// ローグループ 1
 /// ...
 /// File Metadata
 /// Metadata Length

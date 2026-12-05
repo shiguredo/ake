@@ -769,6 +769,19 @@ const api: AkeTestApi = {
     }
   },
 
+  appendJsonTextsWithRetention(
+    tableName: string,
+    texts: readonly string[],
+    retentionMaxAgeMs: number,
+  ): void {
+    const table = requireStore().jsonTable(tableName, JSON_SCHEMA, {
+      retention: { maxAgeMs: retentionMaxAgeMs },
+    });
+    for (const text of texts) {
+      table.appendJson(text);
+    }
+  },
+
   async commit(): Promise<void> {
     await requireStore().commit();
   },

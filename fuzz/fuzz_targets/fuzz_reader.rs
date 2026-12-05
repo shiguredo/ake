@@ -1,7 +1,7 @@
 //! `ake` の Parquet の Reader のパニック安全性を検証する。
 //!
 //! 任意のバイト列と、正しいファイルの一部を書き換えたバイト列を読ませて、パニックしない
-//! ことを確かめる。あわせて、読めた ローグループ は必ずスキーマに合っており、同じスキーマの
+//! ことを確かめる。あわせて、読めたローグループは必ずスキーマに合っており、同じスキーマの
 //! エンコーダーが受け付けることを確かめる。行数の上限を超えるメモリを確保しないことは、
 //! Fuzzer のメモリの上限で確かめられる。
 
@@ -15,7 +15,7 @@ use ake::parquet::schema::{DataType, Field, Schema};
 use arbitrary::Arbitrary;
 use libfuzzer_sys::fuzz_target;
 
-/// 読んでよい行数の上限。これを超える ローグループ は、読まずに拒否されなければならない。
+/// 読んでよい行数の上限。これを超えるローグループは、読まずに拒否されなければならない。
 const MAX_ROWS: usize = 4096;
 
 /// fuzz 入力の 1 行。
@@ -39,7 +39,7 @@ enum FuzzInput {
     /// 正しいファイルを作り、その一部を書き換えてから読ませる
     Mutated {
         rows: Vec<FuzzRow>,
-        /// 何行ごとに ローグループ を区切るか
+        /// 何行ごとにローグループを区切るか
         rows_per_group: u8,
         zstd: bool,
         /// 書き換える (位置、値) の並び。位置はファイルの長さで折り返す
@@ -92,7 +92,7 @@ fn build(rows: &[FuzzRow], rows_per_group: u8, zstd: bool) -> Vec<u8> {
     encoder.drain()
 }
 
-/// バイト列を読ませる。読めた ローグループ を、同じスキーマのエンコーダーへ渡す。
+/// バイト列を読ませる。読めたローグループを、同じスキーマのエンコーダーへ渡す。
 fn read(bytes: &[u8]) {
     let reader = match ParquetReader::new(bytes) {
         Ok(reader) => reader,
@@ -113,7 +113,7 @@ fn read(bytes: &[u8]) {
                     appended.is_ok(),
                     "batch does not match the schema of its own file: {appended:?}"
                 );
-                // 読んだ分を溜め込まないよう、ローグループ ごとに書き出して捨てる
+                // 読んだ分を溜め込まないよう、ローグループごとに書き出して捨てる
                 encoder.flush_row_group().expect("確定できる");
                 let _ = encoder.drain();
             }

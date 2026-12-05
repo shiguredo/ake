@@ -759,11 +759,19 @@ fn failed_partition_drop_does_not_starve_other_partitions() {
         })
         .collect();
     assert_eq!(retried_tables.len(), 8, "1 回のティックで依頼する数が違う");
-    assert_eq!(
-        &retried_tables[..2],
-        ["t8", "t9"],
-        "まだ試していないパーティションが後回しになっている"
-    );
+    // 失敗したパーティションの再試行を先に 4 個まで行い、残りを未試行に回す
+    for table in ["t0", "t1", "t2", "t3"] {
+        assert!(
+            retried_tables.iter().any(|candidate| candidate == table),
+            "失敗したパーティションが再試行されていない: table={table}, actual={retried_tables:?}"
+        );
+    }
+    for table in ["t8", "t9"] {
+        assert!(
+            retried_tables.iter().any(|candidate| candidate == table),
+            "まだ試していないパーティションが後回しになっている: table={table}, actual={retried_tables:?}"
+        );
+    }
 }
 
 /// 多数のテーブルの期限切れパーティションは、ティックごとの上限を守りながらドロップされる。
@@ -962,4 +970,40 @@ fn table_retention_longer_than_store_is_rejected() {
             store_max_age_ms: 10_000,
         }
     ));
+}
+
+/// 削除の完了を待たずにティックが続いても、依頼が積み上がり続けない。
+#[test]
+fn pending_deletions_do_not_accumulate_without_completion() {
+    let (mut engine, mut storage) = ready(config(1_000, 1_000, 0));
+    for index in 0..10 {
+        let table = engine
+            .create_table(&format!("t{index}"), schema())
+            .expect("テーブルを作成できる");
+        append_and_publish(&mut engine, &mut storage, table, 1);
+    }
+    engine
+        .handle_event(Event::TickWall {
+            monotonic_ms: 2_000,
+            wall_ms: 2_000,
+        })
+        .expect("ティックを受け付けられる");
+
+    // 依頼された削除を完了させずに、次のティックを送る
+    let mut issued = 0;
+    while let Some(action) = engine.poll_action() {
+        assert!(matches!(action, Action::DeleteDirectory { .. }));
+        issued += 1;
+    }
+    assert_eq!(issued, 8, "最初のティックで依頼する数が違う");
+    engine
+        .handle_event(Event::TickWall {
+            monotonic_ms: 2_100,
+            wall_ms: 2_100,
+        })
+        .expect("ティックを受け付けられる");
+    assert!(
+        engine.poll_action().is_none(),
+        "未完了の削除があるのに、さらに削除を依頼した"
+    );
 }

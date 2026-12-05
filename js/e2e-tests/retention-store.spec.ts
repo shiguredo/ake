@@ -80,6 +80,17 @@ test("Store のリテンションで期限切れデータがドロップされ�
     `期限切れパーティションの通知がない: ${JSON.stringify(result.removals)}`,
   );
 
+  // droppedBeforeMs は、ドロップしたパーティションの終了時刻である
+  const removed = result.removals.find((candidate) => candidate.table === "samples");
+  const partitionStartMs = Number(
+    /partition_start_ms=(?<start>\d+)\//u.exec(initialPath)?.groups?.["start"],
+  );
+  assert.equal(
+    removed?.droppedBeforeMs,
+    partitionStartMs + 500,
+    "droppedBeforeMs がパーティションの終了時刻と違う",
+  );
+
   await page.evaluate(() => window.akeTest.closeStore());
 });
 
@@ -497,4 +508,63 @@ test("低レベル API の名前変更失敗はセグメントの失敗として
   assert.ok(failure !== undefined, "セグメントの失敗が通知されていない");
   assert.ok(failure.path.endsWith(".tmp"), "失敗したパスが .tmp ではない");
   await page.evaluate(() => window.akeTest.closeLowLevel());
+});
+
+test("JSON テーブルにもテーブルごとのリテンションを指定できる", async ({ page }) => {
+  const directory = storeDirectory("store-retention-json");
+  await openPage(page);
+  // ストア全体のリテンションは指定せず、テーブルごとの設定だけでドロップする
+  await page.evaluate((options) => window.akeTest.openStore(options), {
+    directory,
+    partitionMs: 500,
+  });
+  await page.evaluate(() => {
+    window.akeTest.appendJsonTextsWithRetention(
+      "events",
+      ['{"time":"2026-12-05T00:00:00Z","message":"hello"}'],
+      500,
+    );
+  });
+  await page.evaluate(() => window.akeTest.commit());
+  const drops = await waitUntil(
+    "JSON テーブルの期限切れドロップ",
+    () => page.evaluate(() => window.akeTest.retentionDrops()),
+    (removals) => removals.some((removed) => removed.table === "events"),
+  );
+  assert.ok(
+    drops.some((removed) => removed.table === "events"),
+    `JSON テーブルがドロップされていない: ${JSON.stringify(drops)}`,
+  );
+  await page.evaluate(() => window.akeTest.closeStore());
+});
+
+test("2 つ目のタブが違うストアのリテンションを明示すると拒否される", async ({ page, context }) => {
+  const directory = storeDirectory("store-ret-tab-conflict");
+  await openPage(page);
+  await page.evaluate((options) => window.akeTest.openStore(options), {
+    directory,
+    retention: { maxAgeMs: 500 },
+  });
+  const second = await context.newPage();
+  await openPage(second);
+  const error = await second.evaluate(
+    async (options) => {
+      try {
+        await window.akeTest.openStore(options);
+        return "";
+      } catch (error_) {
+        return error_ instanceof Error ? error_.message : String(error_);
+      }
+    },
+    {
+      directory,
+      retention: { maxAgeMs: 1000 },
+      partitionMs: 500,
+    },
+  );
+  assert.ok(
+    error !== "" && error.includes("store retention differs"),
+    `違うストアのリテンションが拒否されていない: ${error}`,
+  );
+  await page.evaluate(() => window.akeTest.closeStore());
 });

@@ -3,7 +3,7 @@
 // 状態は signal で持ち、画面は値を読むだけにする。
 
 import { signal } from "@preact/signals";
-import { Store } from "@shiguredo/ake";
+import { Store, isStoreRetentionConflictError } from "@shiguredo/ake";
 import type { JsonSchema, JsonTable, SegmentInfo, StartupDrops } from "@shiguredo/ake";
 
 import { forgetSegments, runQuery } from "./duckdb.ts";
@@ -255,6 +255,9 @@ let loopback: Loopback | undefined;
 
 /** getStats() を呼び出すタイマー。収集していない間は undefined */
 let collectTimer: ReturnType<typeof setInterval> | undefined;
+
+/** 実行中の収集。終わるまでストアを閉じないために保持する */
+let collectingTask: Promise<void> | undefined;
 
 /** 確定済みのセグメントの一覧を読み直すタイマー。最初にストアを開いたときに始める */
 let refreshTimer: ReturnType<typeof setInterval> | undefined;
@@ -568,11 +571,7 @@ async function openWithRetention(maxAgeMs: number | undefined): Promise<Store> {
       internal,
     );
   } catch (error) {
-    if (
-      maxAgeMs !== undefined &&
-      error instanceof Error &&
-      /retention differs/u.test(error.message)
-    ) {
+    if (maxAgeMs !== undefined && isStoreRetentionConflictError(error)) {
       // ほかのタブの設定を引き継ぐ
       return Store.open({ directory: DIRECTORY }, internal);
     }
@@ -760,7 +759,7 @@ export function startCollecting(): Promise<void> {
     collecting.value = true;
     collectTimer = setInterval(() => {
       // 失敗は collect の中で画面の状態へ反映するため、完了は待たない
-      void collect();
+      collectingTask = collect();
     }, COLLECT_INTERVAL_MS);
   });
 }
@@ -774,6 +773,14 @@ export function stopCollecting(): void {
   collecting.value = false;
 }
 
+/** 実行中の収集が終わるのを待つ */
+async function waitForCollecting(): Promise<void> {
+  if (collectingTask !== undefined) {
+    await collectingTask;
+    collectingTask = undefined;
+  }
+}
+
 /**
  * リテンションの期間を変えて、ストアを開き直す
  *
@@ -783,26 +790,30 @@ export function stopCollecting(): void {
 export function setRetention(maxAgeMs: number): Promise<void> {
   return run(() =>
     serializeStoreOperation(async () => {
-      if (maxAgeMs === retentionMaxAgeMs.value) {
+      if (store === undefined) {
+        retentionMaxAgeMs.value = maxAgeMs;
+        return;
+      }
+      if (maxAgeMs === store.retentionMaxAgeMs) {
         return;
       }
       const previous = retentionMaxAgeMs.value;
       const wasCollecting = collecting.value;
-      retentionMaxAgeMs.value = maxAgeMs;
-      if (store === undefined) {
-        return;
-      }
-      // 未確定の行を失わないよう、閉じる前に確定する
-      await store.commit();
+      // 収集を止め、実行中の収集が終わってから確定する。そうしないと、確定の後に
+      // 追加された行が、閉じるときに失われる
+      stopCollecting();
+      await waitForCollecting();
       try {
+        // 未確定の行を失わないよう、閉じる前に確定する
+        await store.commit();
         await closeStoreNow();
-      } finally {
+        retentionMaxAgeMs.value = maxAgeMs;
         await openStoreNow();
-      }
-      if (store === undefined) {
+      } catch (error) {
         // 開き直せなかった場合は、元の値で戻す
         retentionMaxAgeMs.value = previous;
         await openStoreNow();
+        throw error;
       }
       if (wasCollecting && store !== undefined) {
         await startCollecting();

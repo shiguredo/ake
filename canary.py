@@ -29,7 +29,14 @@ VERSION_FILES: list[str] = [
     "Cargo.lock",
     "fuzz/Cargo.lock",
     "js/package.json",
+    "skills/ake-js/SKILL.md",
+    "skills/ake-rs/SKILL.md",
 ]
+
+# スキルのバージョン表の行 (例: | バージョン | 2026.1.0-canary.3 |)
+SKILL_VERSION_PATTERN: re.Pattern[str] = re.compile(
+    r"^(\| バージョン \| )([^|]+)( \|)$", re.MULTILINE
+)
 
 # Cargo.toml の [workspace.package] から、次のセクションの手前までを取り出す
 WORKSPACE_PACKAGE_PATTERN: re.Pattern[str] = re.compile(
@@ -169,6 +176,17 @@ def main() -> None:
         PACKAGE_JSON.write_text(
             replace_package_version(package_content, new_version), encoding="utf-8"
         )
+        # スキルのバージョン表も、リリースごとに追随させる
+        for name in ("skills/ake-js/SKILL.md", "skills/ake-rs/SKILL.md"):
+            path = ROOT / name
+            content = path.read_text(encoding="utf-8")
+            path.write_text(
+                SKILL_VERSION_PATTERN.sub(
+                    lambda match: f"{match.group(1)}{new_version}{match.group(3)}",
+                    content,
+                ),
+                encoding="utf-8",
+            )
         print(f"Version updated in Cargo.toml and js/package.json to {new_version}")
 
     # Cargo.lock に記録されている、ワークスペースのクレートのバージョンを更新する。

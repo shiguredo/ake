@@ -166,6 +166,18 @@ struct PendingPartitionDeletion {
 /// 1 ティックで削除する期限切れパーティションの上限。
 const MAX_EXPIRED_REMOVALS_PER_TICK: usize = 8;
 
+/// 同時に依頼しておけるディレクトリ削除の上限。
+///
+/// 削除の完了を待たずに次のティックが届いても、依頼が積み上がり続けないようにする。
+/// セグメントの書き込みを `max_pending_io_bytes` で抑えるのと同じ役割である。
+const MAX_PENDING_PARTITION_DELETIONS: usize = 8;
+
+/// 1 ティックで再試行に回す、失敗済みパーティションの上限。
+///
+/// 失敗したものだけが枠を占有すると、まだ試していないパーティションが後回しになる。
+/// 再試行を先に処理しつつ、残りの枠を新しいパーティションに残す。
+const MAX_PARTITION_DELETION_RETRIES_PER_TICK: usize = 4;
+
 /// Sans I/O なストレージエンジン。
 ///
 /// I/O・時計・タイマーには触れない。実行すべき I/O を [`Engine::poll_action`] で出力し、
@@ -907,28 +919,28 @@ impl Engine {
     /// ディレクトリ削除を依頼する。
     fn start_expired_deletions(&mut self) {
         let busy = self.busy_partitions();
-        for _ in 0..MAX_EXPIRED_REMOVALS_PER_TICK {
-            // 失敗した回数が少ないものから選ぶ。失敗を繰り返すパーティションが枠を
-            // 占有して、ほかのパーティションが永久に処理されないことを防ぐ。
+        let limit = MAX_EXPIRED_REMOVALS_PER_TICK
+            .min(MAX_PENDING_PARTITION_DELETIONS.saturating_sub(self.pending_deletions.len()));
+        if limit == 0 {
+            return;
+        }
+        let mut retries = 0;
+        for _ in 0..limit {
+            // 失敗したパーティションを先に、ただし 1 ティックの半分まで再試行する。
+            // 残りの枠は、まだ試していないパーティションに残す。
+            let prefer_retry = retries < MAX_PARTITION_DELETION_RETRIES_PER_TICK;
             let next = self
-                .pending_expired
-                .iter()
-                .filter(|((partition_start_ms, table), _)| {
-                    !busy.contains(&(*partition_start_ms, table.clone()))
-                })
-                .min_by(|left, right| {
-                    left.1
-                        .attempts
-                        .cmp(&right.1.attempts)
-                        .then_with(|| left.0.cmp(right.0))
-                })
-                .map(|(key, _)| key.clone());
+                .next_expired_deletion(&busy, prefer_retry)
+                .or_else(|| self.next_expired_deletion(&busy, !prefer_retry));
             let Some(key) = next else {
                 break;
             };
             let Some(expired) = self.pending_expired.remove(&key) else {
                 break;
             };
+            if expired.attempts > 0 {
+                retries += 1;
+            }
             let (partition_start_ms, table) = key;
             let path = partition_path::partition_directory(
                 &table,
@@ -949,6 +961,30 @@ impl Engine {
             self.actions
                 .push_back(Action::DeleteDirectory { operation, path });
         }
+    }
+
+    /// 削除を依頼する期限切れパーティションを 1 つ選ぶ。
+    ///
+    /// `retry` が `true` の場合は失敗済みのものだけを、`false` の場合はまだ試していない
+    /// ものだけを対象にする。
+    fn next_expired_deletion(
+        &self,
+        busy: &BTreeSet<(u64, String)>,
+        retry: bool,
+    ) -> Option<(u64, String)> {
+        self.pending_expired
+            .iter()
+            .filter(|((partition_start_ms, table), _)| {
+                !busy.contains(&(*partition_start_ms, table.clone()))
+            })
+            .filter(|(_, expired)| (expired.attempts > 0) == retry)
+            .min_by(|left, right| {
+                left.1
+                    .attempts
+                    .cmp(&right.1.attempts)
+                    .then_with(|| left.0.cmp(right.0))
+            })
+            .map(|(key, _)| key.clone())
     }
 
     /// 進行中のセグメントがあるパーティションの (開始時刻, テーブル名) を返す。

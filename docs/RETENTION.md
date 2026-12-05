@@ -25,6 +25,7 @@ tables/<table>/partition_ms=<ms>/partition_start_ms=<epoch_ms>/<segment>.parquet
 
 - `partition_ms` はパーティションの幅 (ミリ秒)、`partition_start_ms` はパーティションの開始時刻 (エポックミリ秒)
 - `partition_ms` はリテンションの有無にかかわらず常に使う
+- `partition_ms` を変えると、パスに埋め込まれた幅と一致しなくなるため、既存ストアを開けなくなる
 
 DuckDB-Wasm からは、`hive_partitioning` を有効にすると、パスの `key=value` のディレクトリ名がカラムとして読める。実際のパスは `partition_ms` と `partition_start_ms` の 2 段であり、両方がカラムになる。高レベル API は開始時刻だけを公開するため、次の例では開始時刻の 1 段を使う。
 
@@ -54,10 +55,10 @@ const result = await connection.query(
 
 ## 4. リテンションの判定
 
-- ストア全体のリテンションは `retention.max_age_ms` で指定する。省略した場合、ストア全体としてはドロップしない
+- ストア全体のリテンションは `retention.max_age_ms` で指定する。最初に開くタブが省略した場合、ストア全体としてはドロップしない。2 つ目のタブが省略した場合は、最初に開いたエンジンの値を使う
 - テーブルごとのリテンションは、`create_table_with_retention` (Rust) または `Store.table(name, schema, { retention })` (高レベル JS) で指定する
 - テーブルごとのリテンションは、ストア全体のリテンション以下でなければならない。ストア全体の設定が無い場合は上限が無く、テーブルごとの設定だけでドロップする
-- `max_age_ms >= partition_ms` でなければならない。`max_age_ms == partition_ms` は許すが、実際に残る期間は最大 2 パーティションになる
+- `max_age_ms >= partition_ms` でなければならない。`max_age_ms == partition_ms` は許すが、実際に残る期間は最大 2 パーティション分の時間になる
 - 期限切れの条件は、`partition_start_ms + partition_ms <= logical_wall_ms - max_age_ms` を満たし、かつアクティブパーティションでないことである
 - 行の寿命はパーティション内の位置に依存し、最大で `max_age_ms + partition_ms` にティック間隔を加えた時間まで残る。パーティションの後半に追加した行ほど短くなる
 
@@ -65,7 +66,7 @@ const result = await connection.query(
 
 - 定期のドロップは `Event::TickWall` でのみ実行する。`Event::Tick` はパーティションの切り替えもドロップもしない。起動時の復旧では、`Event::TickWall` なしで最大 8 個の削除を依頼する
 - 1 回のティックで削除を依頼するパーティションは最大 8 個である。超えた分は後続のティックで 8 個ずつ処理する
-- 削除に失敗したパーティションは次の `Event::TickWall` で再試行し、失敗を通知する
+- 削除に失敗したパーティションは後続の `Event::TickWall` で再試行し、失敗を通知する。1 ティックで再試行するのは最大 4 個であり、残りの枠はまだ試していないパーティションに回す
 - リテンションの期間を過ぎた (次の 1 パーティション幅の間に削除される) パーティションは、自動のコンパクションの対象にしない。書き直しても、すぐに削除されるためである
 - ドロップの対象になったパーティションには新しいセグメントを作らない
 
@@ -88,7 +89,7 @@ const result = await connection.query(
 
 - エンジンは時計を持たない。時刻は `Event::TickWall { monotonic_ms, wall_ms }` で注入する
 - 実時刻の前方ジャンプは、単調時計の進みに `max_wall_jump_ms` を加えた範囲に制限する。既定値は 60 秒
-- `initial_wall_ms` は起動時の実時刻である。既定値は 0 で、0 の場合は最初の `Event::TickWall` の実時刻を基準にする。リテンションを有効にする場合は、起動時刻を設定する
+- `initial_wall_ms` は起動時の実時刻である。Rust の `EngineConfig` では 0 が既定値で、0 の場合は最初の `Event::TickWall` の実時刻を基準にする。低レベル JavaScript の `EngineOptions` では省略すると `Date.now()` になる。リテンションを有効にする場合は、起動時刻を設定する
 
 ## 9. API
 
@@ -128,6 +129,14 @@ const { runner, startupDrops } = await EngineRunner.start(
   wasm,
   storage,
   {
+    rowGroupTargetBytes: 256 * 1024,
+    rowGroupIntervalMs: 5_000,
+    segmentMaxBytes: 32 * 1024 * 1024,
+    segmentIntervalMs: 5_000,
+    maxPendingIoBytes: 16 * 1024 * 1024,
+    compactionMinSegments: 12,
+    compression: "zstd",
+    statistics: true,
     partitionMs: 3_600_000,
     initialWallMs: Date.now(),
     maxWallJumpMs: 60_000,
@@ -156,7 +165,7 @@ const segments = runner.segments();
 - `partitionMs`、`initialWallMs`、`maxWallJumpMs`、`retentionMaxAgeMs` を明示できる
 - `onPartitionDropped` と `path` / パーティション付きの `SegmentInfo` を公開する
 - `tick` と `compact` を手動で呼べる
-- `retentionMaxAgeMs` は、エンジンが実際に使っているリテンションの期間を返す
+- `retentionMaxAgeMs` は `EngineOptions` の入力であり、0 の場合はドロップしない。実効値は高レベル API の `Store.retentionMaxAgeMs` で取得する
 - `OpfsStorage.open` はストアの排他ロックを取得し、`close` で解放する
 - 高レベル `Store` はこの低レベル API の上に実装する
 - `StoreInternalOptions` は E2E / benchmark / examples 用の内部設定であり、公開 API としては扱わない
@@ -187,7 +196,8 @@ Notification::PartitionDropFailed { table, partition_start_ms, segments, bytes }
 ```
 
 - `create_table_with_retention(name, schema, retention)` でテーブルごとのリテンションを指定できる
-- 次のエラーを返す。`InvalidPartitionMs`、`RetentionShorterThanPartition`、`TableRetentionExceedsStore`、`ReservedColumnName`、`NotReady`、`InvalidName`、`DuplicateTable`
+- `Engine::new` は `InvalidPartitionMs` と `RetentionShorterThanPartition` を返す
+- `create_table_with_retention` は `RetentionShorterThanPartition`、`TableRetentionExceedsStore`、`ReservedColumnName`、`NotReady`、`InvalidName`、`DuplicateTable` を返す
 - `ReservedColumnName` は、`partition_ms` と `partition_start_ms` を大文字小文字を区別せず予約しているため返る
 
 ## 10. 通知
@@ -195,18 +205,15 @@ Notification::PartitionDropFailed { table, partition_start_ms, segments, bytes }
 | 通知 | 内容 |
 | --- | --- |
 | `PartitionDropped` | 期限切れのパーティションをドロップした。`table`、`partition_start_ms`、`segments`、`bytes` を持つ |
-| `PartitionDropFailed` | ドロップに失敗した。次の `Event::TickWall` で再試行する |
+| `PartitionDropFailed` | ドロップに失敗した。後続の `Event::TickWall` で再試行する |
 | `onRetentionDrop` | 高レベルのドロップ通知。`table`、`segments`、`bytes`、`droppedBeforeMs` を持つ |
-| `onRetentionDropFailed` | 高レベルの、ドロップに失敗したときの通知。次の `Event::TickWall` に相当するティックで再試行する |
-| `startupDrops` | 起動時にドロップ待ちだった期限切れデータの概要 |
+| `onRetentionDropFailed` | 高レベルの、ドロップに失敗したときの通知。後続のティックで再試行する |
 
 - `droppedBeforeMs` は、ドロップしたパーティションの終了時刻 (`partition_start_ms + partition_ms`) である。リテンションの境界ではない
 - 利用者のコールバックの例外で、エンジンやストアの処理を止めない
 
 ## 11. 不変条件
 
-- 追記型の不変条件を守る。行の更新と行単位の削除は行わない
 - アクティブパーティションはドロップしない
 - 書き込みや同期が終わっていないセグメントがあるパーティションは、セグメントが確定するまでドロップしない
 - ドロップはパーティション単位であり、行単位の削除はしない
-- タイムスタンプに基づく行の並べ替えや、行の途中挿入はしない。行は追加順にパーティションへ入る

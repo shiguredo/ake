@@ -168,12 +168,8 @@ export interface RetentionDropEvent {
 }
 
 /** 期限切れのデータのドロップに失敗したことを知らせる通知 */
-export interface RetentionDropFailedEvent {
+export interface RetentionDropFailedEvent extends Omit<RetentionDropEvent, "type"> {
   readonly type: "retentionDropFailed";
-  readonly table: string;
-  readonly segments: number;
-  readonly bytes: bigint;
-  readonly droppedBeforeMs: number;
 }
 
 /** ワーカーからタブへ送るメッセージ */

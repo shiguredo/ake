@@ -6,7 +6,6 @@
 use std::string::{String, ToString};
 use std::vec::Vec;
 
-use ake::config::Retention;
 use ake::error::Error;
 use ake::id::TableId;
 use ake::parquet::column::{Column, ColumnBatch};
@@ -14,7 +13,7 @@ use ake::parquet::schema::{DataType, Field, Schema};
 use wasm_bindgen::JsError;
 use wasm_bindgen::prelude::wasm_bindgen;
 
-use crate::engine::{Engine, js_error};
+use crate::engine::{Engine, js_error, retention_from_milliseconds};
 use crate::kind::{AppendOutcome, ColumnType};
 
 #[wasm_bindgen]
@@ -59,19 +58,7 @@ impl Engine {
     ) -> Result<u32, JsError> {
         let fields = core::mem::take(&mut self.fields);
         let schema = Schema::new(fields).map_err(js_error)?;
-        if let Some(max_age_ms) = retention_max_age_ms
-            && (!max_age_ms.is_finite()
-                || max_age_ms < 0.0
-                || max_age_ms.fract() != 0.0
-                || max_age_ms > u64::MAX as f64)
-        {
-            return Err(JsError::new(&format!(
-                "invalid retention max_age_ms: actual={max_age_ms}"
-            )));
-        }
-        let retention = retention_max_age_ms.map(|max_age_ms| Retention {
-            max_age_ms: max_age_ms as u64,
-        });
+        let retention = retention_from_milliseconds(retention_max_age_ms)?;
         self.engine
             .create_table_with_retention(name, schema, retention)
             .map(TableId::get)

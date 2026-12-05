@@ -45,6 +45,27 @@ function transferablesOfWire(columns: readonly WireColumnData[]): ArrayBufferLik
   return buffers;
 }
 
+/** 既に開いているストアとリテンションが違うことを示すエラー名 */
+const RETENTION_CONFLICT_ERROR_NAME = "StoreRetentionConflictError";
+
+/**
+ * 既に開いているストアと、リテンションの期間が違うことを示すエラーを作る
+ *
+ * 2 つ目のタブが、先に開いたエンジンと違う値を明示した場合に使う。
+ */
+function retentionConflictError(message: string): Error {
+  const error = new Error(message);
+  error.name = RETENTION_CONFLICT_ERROR_NAME;
+  return error;
+}
+
+/**
+ * エラーが、既に開いているストアとのリテンションの不一致を表すかどうかを返す
+ */
+export function isStoreRetentionConflictError(error: unknown): boolean {
+  return error instanceof Error && error.name === RETENTION_CONFLICT_ERROR_NAME;
+}
+
 /** ストアを開くときの設定 */
 export interface StoreOptions {
   /** OPFS の直下に作る、ストアのディレクトリの名前 */
@@ -125,17 +146,8 @@ export interface RetentionDrop {
   readonly droppedBeforeMs: number;
 }
 
-/** 期限切れデータのドロップに失敗した */
-export interface RetentionDropFailed {
-  /** テーブルの名前 */
-  readonly table: string;
-  /** ドロップしようとしたセグメントの数 */
-  readonly segments: number;
-  /** ドロップしようとしたセグメントの合計バイト数 */
-  readonly bytes: bigint;
-  /** この時刻より前のデータをドロップしようとした (エポックミリ秒) */
-  readonly droppedBeforeMs: number;
-}
+/** 期限切れデータのドロップに失敗した。内容は [`RetentionDrop`] と同じである */
+export type RetentionDropFailed = RetentionDrop;
 
 /** 確定済みのセグメントの一覧 */
 export interface Snapshot {
@@ -217,6 +229,20 @@ function holdClientLock(name: string): Promise<() => void> {
   return held;
 }
 
+/** 旧版の設定の移行先を返す */
+function migrationOf(key: string): string {
+  if (key === "retentionMaxAgeMs") {
+    return "use the retention option: retention.maxAgeMs";
+  }
+  if (key === "session") {
+    return "the session option was removed";
+  }
+  if (key === "persist") {
+    return "use @shiguredo/ake/api";
+  }
+  return "use the internal argument or @shiguredo/ake/api";
+}
+
 /** テーブルごとの保持期間を検証する */
 function validateTableRetention(
   partitionMs: number,
@@ -271,12 +297,12 @@ export class Store {
 
   /** 期限切れのデータをドロップしたときに呼ばれる関数 */
   onRetentionDrop: ((dropped: RetentionDrop) => void) | undefined;
+  /** 期限切れデータのドロップに失敗したときに呼ばれる関数 */
   onRetentionDropFailed: ((failed: RetentionDropFailed) => void) | undefined;
   /** テーブルの作成に失敗したときに呼ばれる関数 */
   onTableError: ((failed: { readonly name: string; readonly message: string }) => void) | undefined;
 
-  /** 起動時にドロップ待ちだった期限切れデータの概要 */
-  startupDrops: StartupDrops = { partitions: 0, segments: 0, bytes: 0n };
+  #startupDrops: StartupDrops = { partitions: 0, segments: 0, bytes: 0n };
 
   private constructor(
     worker: SharedWorker,
@@ -318,7 +344,8 @@ export class Store {
    */
   static async open(options: StoreOptions, internal: StoreInternalOptions = {}): Promise<Store> {
     validateName("directory", options.directory);
-    // 旧版の設定は、黙って無視せずに移行先を案内する
+    // 旧版の設定は、黙って無視せずに移行先を案内する。無視すると、指定したつもりの
+    // 設定が効かないまま書き込みが続くためである
     for (const key of [
       "partitionMs",
       "initialWallMs",
@@ -339,9 +366,7 @@ export class Store {
       "batchIntervalMs",
     ]) {
       if (key in options) {
-        throw new TypeError(
-          `unknown store option: name=${key}, use the internal argument or @shiguredo/ake/api`,
-        );
+        throw new TypeError(`unknown store option: name=${key}, ${migrationOf(key)}`);
       }
     }
     const partitionMs = internal.partitionMs ?? 3_600_000;
@@ -397,12 +422,12 @@ export class Store {
       if (opened.kind !== "opened") {
         throw new Error("unexpected response: expected opened");
       }
-      store.startupDrops = opened.startupDrops;
+      store.#startupDrops = opened.startupDrops;
       // 2 つ目のタブは自分のリテンションをエンジンに反映できないため、エンジンの実効値を使う
       const effective = opened.retentionMaxAgeMs === 0 ? undefined : opened.retentionMaxAgeMs;
       // 明示的に違うリテンションを指定した場合は、黙って無視せずに拒否する
       if (options.retention !== undefined && options.retention.maxAgeMs !== effective) {
-        throw new Error(
+        throw retentionConflictError(
           `store retention differs from the already open store: expected=${effective ?? "none"}, actual=${options.retention.maxAgeMs}`,
         );
       }
@@ -453,6 +478,11 @@ export class Store {
     return this.#droppedRows;
   }
 
+  /** 起動時にドロップ待ちだった期限切れデータの概要 */
+  get startupDrops(): StartupDrops {
+    return this.#startupDrops;
+  }
+
   /**
    * エンジンが実際に使っているストア全体のリテンションの期間 (ミリ秒)
    *
@@ -495,7 +525,7 @@ export class Store {
     }
     const fields = fieldsOf(schema);
     if (options?.retention !== undefined && options.retention.maxAgeMs === undefined) {
-      throw new TypeError("invalid table retention: expected maxAgeMs");
+      throw new TypeError("invalid table retention: expected maxAgeMs, actual=undefined");
     }
     const retentionMaxAgeMs = options?.retention?.maxAgeMs;
     if (retentionMaxAgeMs !== undefined) {
@@ -576,7 +606,7 @@ export class Store {
     }
     const columns = jsonColumnsOf(schema);
     if (options?.retention !== undefined && options.retention.maxAgeMs === undefined) {
-      throw new TypeError("invalid table retention: expected maxAgeMs");
+      throw new TypeError("invalid table retention: expected maxAgeMs, actual=undefined");
     }
     const retentionMaxAgeMs = options?.retention?.maxAgeMs;
     if (retentionMaxAgeMs !== undefined) {
@@ -691,7 +721,7 @@ export class Store {
       getFile: async (segment: SegmentInfo): Promise<File> => {
         const path = paths.get(segment.id);
         if (path === undefined) {
-          throw new Error("unknown segment");
+          throw new Error(`unknown segment: id=${JSON.stringify(segment.id)}`);
         }
         // 確定済みのセグメントは書き込み用に開かれていないため、メインスレッドから読める
         const origin = await navigator.storage.getDirectory();
@@ -699,7 +729,7 @@ export class Store {
         const names = path.split("/");
         const fileName = names.pop();
         if (fileName === undefined) {
-          throw new Error("unknown segment");
+          throw new Error(`unknown segment: id=${JSON.stringify(segment.id)}`);
         }
         for (const name of names) {
           current = await current.getDirectoryHandle(name);

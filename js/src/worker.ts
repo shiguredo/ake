@@ -152,7 +152,7 @@ function ensureSameOptions(current: OpenStore, request: OpenRequest): void {
     directory: request.directory,
     tickIntervalMs: request.tickIntervalMs,
   };
-  // リテンションの maxAge は開き直すたびに変えられる設定である
+  // 2 つ目のタブの指定は Store 側で実効値と比べるため、ここでは比較しない
   delete expected["retentionMaxAgeMs"];
   delete actual["retentionMaxAgeMs"];
   const different = Object.keys(expected).filter((key) => expected[key] !== actual[key]);

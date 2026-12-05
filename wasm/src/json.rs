@@ -5,14 +5,13 @@
 
 use std::string::{String, ToString};
 
-use ake::config::Retention;
 use ake::error::Error;
 use ake::id::TableId;
 use ake::json::{JsonColumn, JsonMapping, JsonType, TimestampFormat};
 use wasm_bindgen::JsError;
 use wasm_bindgen::prelude::wasm_bindgen;
 
-use crate::engine::{Engine, js_error};
+use crate::engine::{Engine, js_error, retention_from_milliseconds};
 use crate::kind::{AppendOutcome, JsonColumnType};
 use crate::table::for_each_value;
 
@@ -71,19 +70,7 @@ impl Engine {
     ) -> Result<u32, JsError> {
         let columns = core::mem::take(&mut self.json_columns);
         let mapping = JsonMapping::new(columns, payload).map_err(js_error)?;
-        if let Some(max_age_ms) = retention_max_age_ms
-            && (!max_age_ms.is_finite()
-                || max_age_ms < 0.0
-                || max_age_ms.fract() != 0.0
-                || max_age_ms > u64::MAX as f64)
-        {
-            return Err(JsError::new(&format!(
-                "invalid retention max_age_ms: actual={max_age_ms}"
-            )));
-        }
-        let retention = retention_max_age_ms.map(|max_age_ms| Retention {
-            max_age_ms: max_age_ms as u64,
-        });
+        let retention = retention_from_milliseconds(retention_max_age_ms)?;
         let table = self
             .engine
             .create_table_with_retention(name, mapping.schema().clone(), retention)

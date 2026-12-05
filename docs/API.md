@@ -64,7 +64,7 @@ OPFS のストアのルートを開く。同じディレクトリを同時に開
 
 ### `EngineRunner.start(wasm, storage, options, listener)`
 
-エンジンを起動する。戻り値は `runner` と `startupDrops`、`deletedIncompleteSegments` を持つ。同じディレクトリを同時に開いてよいエンジンは 1 つだけである。
+エンジンを起動する。戻り値は `runner` と `startupDrops`、`deletedIncompleteSegments` を持つ。排他は `OpfsStorage.open` が行う。
 
 `EngineOptions` は次を持つ。
 
@@ -75,10 +75,10 @@ OPFS のストアのルートを開く。同じディレクトリを同時に開
 | `segmentMaxBytes` | `number` | セグメントの最大サイズ (バイト) |
 | `segmentIntervalMs` | `number` | セグメントを切り替える間隔 (ミリ秒) |
 | `maxPendingIoBytes` | `number` | 同時に進行させる I/O の上限 (バイト) |
-| `partitionMs` | `number` | パーティションの幅 (ミリ秒) |
-| `initialWallMs` | `number` | 起動時の実時刻 (エポックミリ秒) |
-| `maxWallJumpMs` | `number` | 実時刻の前方ジャンプとして許容する最大のずれ (ミリ秒) |
-| `retentionMaxAgeMs` | `number` | ストア全体のリテンションの期間。省略するとストア全体としてはドロップしない。テーブルごとの設定はこれ以下でなければならない |
+| `partitionMs` | `number` | パーティションの幅 (ミリ秒)。省略できます。変更すると既存ストアは開けません |
+| `initialWallMs` | `number` | 起動時の実時刻 (エポックミリ秒)。省略すると `Date.now()` になります |
+| `maxWallJumpMs` | `number` | 実時刻の前方ジャンプとして許容する最大のずれ (ミリ秒)。省略できます |
+| `retentionMaxAgeMs` | `number` | ストア全体のリテンションの期間。省略または 0 の場合はドロップしません。テーブルごとの設定はこれ以下でなければなりません |
 | `compactionMinSegments` | `number` | 自動でまとめるセグメント数の下限。0 で自動まとめを止める |
 | `compression` | `Compression` | Parquet の圧縮方式 |
 | `statistics` | `boolean` | Parquet に統計情報を書き込むかどうか |
@@ -97,7 +97,7 @@ OPFS のストアのルートを開く。同じディレクトリを同時に開
 - `appendJson(table, texts)`: JSON のテキストを追加する
 - `appendJsonEncoded(table, data, lengths)`: エンコード済みの JSON のテキストを追加する
 - `commit()`: 行を確定する
-- `tick(monotonicMs, wallMs?)`: 時刻を通知する。`monotonicMs` と `wallMs` の両方を省略した場合は、`monotonicMs` を実時刻として使う。`initialWallMs` を省略すると起点が現在時刻になるため、この場合リテンションは進まない。`initialWallMs: 0` の場合は進む。リテンションを進めるには `wallMs` を明示する
+- `tick(monotonicMs, wallMs?)`: 時刻を通知する。`wallMs` を省略すると `monotonicMs` を実時刻として使う。`initialWallMs` を省略すると起点が `Date.now()` になるため、`wallMs` を省略してもリテンションは進まない。ただし `initialWallMs: 0` の場合は単調時計で進む。リテンションを進めるには `wallMs` を明示する
 - `pump()`: 進行中の I/O を進める
 - `compact()`: 小さなセグメントをまとめる。入力のパーティションが期限切れになるとリジェクトする
 - `segments()`: 確定済みのセグメントを返す
@@ -110,6 +110,8 @@ OPFS のストアのルートを開く。同じディレクトリを同時に開
 ### `StorageBackend`
 
 ストレージの実装が満たすインターフェースである。`create`、`list`、`read`、`write`、`sync`、`rename`、`delete`、`deleteDirectory`、`close` を持つ。`deleteDirectory` はディレクトリの中のファイルを再帰的に削除する。リテンションのドロップはこのメソッドを使うため、独自の実装では必ず実装する。
+
+同じストアへの I/O は、同時に実行しないこと。エンジンは操作の完了順を前提にしておらず、削除の後に前の書き込みが完了すると、ドロップしたパーティションにファイルが残ることがある。`EngineRunner` は 1 つずつ実行する。
 
 ## 関連ドキュメント
 

@@ -1,4 +1,4 @@
-// JSON のテキストを行として取り込むテーブルの定義と、テキストを追加する公開 API を定義する。
+// JSON のテキストを行として取り込むテーブルの公開 API を定義する。
 
 import type { JsonColumnDefinition, JsonSchema, JsonValueType, SendJson } from "./json-types.ts";
 import { RESERVED_COLUMN_NAMES } from "./schema.ts";

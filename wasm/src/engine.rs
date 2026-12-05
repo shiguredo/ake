@@ -60,6 +60,29 @@ fn to_milliseconds(value: f64, name: &str) -> Result<u64, JsError> {
     Ok(value as u64)
 }
 
+/// JavaScript から受け取った保持期間を [`Retention`] にする。
+///
+/// `None` と 0 は「ドロップしない」を意味する。有限でない値、負の値、小数、
+/// u64 で表現できない値は拒否する。ストア全体とテーブルごとで同じ規則を使う。
+pub(crate) fn retention_from_milliseconds(
+    value: Option<f64>,
+) -> Result<Option<Retention>, JsError> {
+    let Some(value) = value else {
+        return Ok(None);
+    };
+    if value == 0.0 {
+        return Ok(None);
+    }
+    if !value.is_finite() || value < 0.0 || value.fract() != 0.0 || value >= u64::MAX as f64 {
+        return Err(JsError::new(&format!(
+            "invalid retentionMaxAgeMs: expected a finite non-negative integer, actual={value}"
+        )));
+    }
+    Ok(Some(Retention {
+        max_age_ms: value as u64,
+    }))
+}
+
 #[wasm_bindgen]
 impl Engine {
     /// エンジンを作る。
@@ -113,13 +136,7 @@ impl Engine {
         config.partition_ms = to_milliseconds(partition_ms, "partitionMs")?;
         config.initial_wall_ms = to_milliseconds(initial_wall_ms, "initialWallMs")?;
         config.max_wall_jump_ms = to_milliseconds(max_wall_jump_ms, "maxWallJumpMs")?;
-        config.retention = if retention_max_age_ms == 0.0 {
-            None
-        } else {
-            Some(Retention {
-                max_age_ms: to_milliseconds(retention_max_age_ms, "retentionMaxAgeMs")?,
-            })
-        };
+        config.retention = retention_from_milliseconds(Some(retention_max_age_ms))?;
         config.encoder.compression = match compression {
             CompressionCodec::Uncompressed => Compression::Uncompressed,
             CompressionCodec::Zstd => Compression::Zstd,

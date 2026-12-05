@@ -3,7 +3,7 @@
 // 追記専用のテーブルへ観測データを溜め、OPFS 上の Parquet ファイルとして保存する。
 // 保存したデータの検索や集計は行わない。DuckDB-Wasm などの外部のクエリエンジンを使う。
 
-export { Store } from "./store.ts";
+export { Store, isStoreRetentionConflictError } from "./store.ts";
 export type { TableOptions } from "./store.ts";
 export type {
   DroppedRows,
