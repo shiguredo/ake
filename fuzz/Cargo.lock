@@ -132,9 +132,9 @@ checksum = "f8dcc9c7d52a811697d2151c701e0d08956f92b0e24136cf4cf27b57a6a0d9bf"
 
 [[package]]
 name = "shiguredo_zstd"
-version = "2026.1.0-canary.1"
+version = "2026.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "36a606803bd52f464e1565e6480929071caa175122a37c4bd2518a26a970cb64"
+checksum = "62091f80d501f057c4d5846431829dca3c2a9aa98f9bdf9bdbb397b381b2e467"
 
 [[package]]
 name = "shlex"

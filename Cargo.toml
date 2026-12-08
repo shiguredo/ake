@@ -14,7 +14,7 @@ include = ["/LICENSE", "/README.md", "/src/**"]
 # no_std で使うため default-features を無効にする
 nojson = { version = "0.3", default-features = false }
 # no_std 対応の Zstandard 実装 (Parquet のページの圧縮と伸長に使う)
-shiguredo_zstd = "=2026.1.0-canary.1"
+shiguredo_zstd = "2026.1"
 
 [workspace]
 resolver = "3"
