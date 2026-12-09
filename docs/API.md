@@ -3,8 +3,8 @@
 Ake は、ブラウザでアプリのデータを追記し、Parquet として永続化し、DuckDB で分析するためのストアである。公開 API は 3 つのエントリポイントに分かれる。
 
 - 高レベル `@shiguredo/ake`: 通常の利用者向け。テーブルの書き込みとスナップショットの読み取りに、内部のパスは必要ない
-- 低レベル `@shiguredo/ake/api`: パーティションの幅、起動時の時計、I/O、コンパクションを細かく制御したい利用者向け
 - 独立 `@shiguredo/ake/parquet`: ストアを開かずに、確定済みの Parquet の Footer と列を読む
+- 低レベル `@shiguredo/ake/api`: パーティションの幅、起動時の時計、I/O、コンパクションを細かく制御したい利用者向け
 
 ## 高レベル `@shiguredo/ake`
 
@@ -176,7 +176,9 @@ Footer のメタデータだけを読み、行数、行グループ数、行グ�
 
 ### `numRows(source, options?)`
 
-Footer から行数だけを返す。`readParquetFooter` の糖衣である。
+Footer から行数だけを返す。`readParquetFooter` の糖衣である。`readParquetFooter` と
+`numRows` は `maxFooterBytes` と `signal` だけを使い、`columns` / `maxRows` /
+`maxDecodedBytes` / `maxPageBytes` / `maxBytes` は無視する。
 
 ### `readParquetColumns(source, options?)`
 
@@ -189,7 +191,7 @@ Footer から行数だけを返す。`readParquetFooter` の糖衣である。
 - `maxDecodedBytes` は 1 ファイルで読み出した値が占める推定バイト数の合計の上限である。既定は 256 MiB。ページの展開後のサイズではなく、文字列やバイト列の管理領域も含む。
 - `maxPageBytes` は 1 ページの展開後のバイト数の上限である。既定は 16 MiB。既定値は既定のローグループ (256 KiB) を前提とする。より大きなバッチや `rowGroupTargetBytes` を使う場合は、書き込み側の最大ページ以上に上げる。
 - `maxFooterBytes` は Footer のメタデータのバイト数の上限である。既定は 16 MiB。`readParquetColumns` と `numRows` でも使う。
-- `maxBytes` はファイル全体のバイト数の上限である。既定は 128 MiB。上限を超える場合は、`kind` が `tooLarge` の `ParquetReadError` を返す。ファイルは JavaScript と Wasm の両方に保持されるため、実際のメモリはその約 2 倍になる。
+- `maxBytes` はファイル全体のバイト数の上限である。既定は 128 MiB。上限を超える場合は、`kind` が `tooLarge` の `ParquetReadError` を返す。ファイルは JavaScript と Wasm の両方に保持されるため、実際のメモリはその約 2 倍になる。`columns` が空の場合も検査する。
 - `signal` は読み取りのフェーズでだけ尊重する。Wasm のデコードは中断できない。
 
 値の型は次のとおりである。
@@ -211,7 +213,8 @@ VARIANT のカラムは、初期実装では列として読めない。Footer �
 
 ### エラー
 
-`ParquetReadError` の `kind` で失敗の種類を判別できる。次のヘルパも用意している。
+`ParquetReadError` の `kind` で失敗の種類を判別できる。オプションの値が不正な場合は、
+`ParquetReadError` ではなく `RangeError` を投げる。次のヘルパも用意している。
 
 - `isUnsupportedParquetError(error)`: 未対応の形式
 - `isInvalidParquetError(error)`: 壊れたファイル

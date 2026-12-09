@@ -174,18 +174,6 @@ pub struct ProjectedColumn {
     pub validity: Option<Vec<bool>>,
 }
 
-impl ProjectedColumn {
-    /// 行数を返す。
-    pub fn len(&self) -> usize {
-        self.values.len()
-    }
-
-    /// 行が 1 つもない場合に `true` を返す。
-    pub fn is_empty(&self) -> bool {
-        self.values.is_empty()
-    }
-}
-
 /// 射影して読み出したカラムの集まり。
 #[derive(Debug, Clone, PartialEq)]
 pub struct ProjectedBatch {
@@ -841,11 +829,7 @@ fn consume_values_budget(
         .estimated_bytes()
         .saturating_add(validity.map_or(0, <[bool]>::len));
     check_decoded_bytes(*used_bytes, bytes, 0, 0, limits.max_decoded_bytes)?;
-    *used_bytes = used_bytes
-        .checked_add(bytes)
-        .ok_or(Error::DecodedBytesLimitExceeded {
-            limit: limits.max_decoded_bytes,
-        })?;
+    *used_bytes += bytes;
     Ok(())
 }
 

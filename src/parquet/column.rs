@@ -165,33 +165,7 @@ impl Values {
     /// この値が PLAIN でエンコードした後のサイズを下回ることはない。
     /// Variant は 2 つのカラムに分けて書くが、管理領域も `Vec` 2 つ分あるため同じである。
     pub(crate) fn estimated_bytes(&self) -> usize {
-        match self {
-            Values::Boolean(values) => core::mem::size_of_val(values.as_slice()),
-            Values::Int32(values) => core::mem::size_of_val(values.as_slice()),
-            Values::Int64(values) => core::mem::size_of_val(values.as_slice()),
-            Values::Float32(values) => core::mem::size_of_val(values.as_slice()),
-            Values::Float64(values) => core::mem::size_of_val(values.as_slice()),
-            Values::Timestamp(values) => core::mem::size_of_val(values.as_slice()),
-            Values::Binary(values) => values
-                .iter()
-                .fold(core::mem::size_of_val(values.as_slice()), |total, value| {
-                    total.saturating_add(value.len())
-                }),
-            Values::String(values) => values
-                .iter()
-                .fold(core::mem::size_of_val(values.as_slice()), |total, value| {
-                    total.saturating_add(value.len())
-                }),
-            Values::Variant(values) => {
-                values
-                    .iter()
-                    .fold(core::mem::size_of_val(values.as_slice()), |total, value| {
-                        total
-                            .saturating_add(value.metadata.len())
-                            .saturating_add(value.value.len())
-                    })
-            }
-        }
+        self.estimated_bytes_since(0)
     }
 
     /// 先頭から `start` 個を除いた値の、メモリ上の概算サイズ (バイト) を返す。

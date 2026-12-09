@@ -40,7 +40,8 @@ pub fn parquet_footer(
 
 /// 読み出した Parquet ファイル 1 つ分の状態。
 ///
-/// コンストラクタで Footer を読み、[`ParquetFile::read`] で列を読み出す。
+/// コンストラクタではバイト列を保持するだけで、Footer の検証と列の読み出しは
+/// [`ParquetFile::read`] で行う。
 /// 列の値は、型ごとの `takeColumn*` で取り出す。取り出した列は再利用できない。
 #[wasm_bindgen]
 pub struct ParquetFile {
@@ -58,13 +59,12 @@ pub struct ParquetFile {
 
 #[wasm_bindgen]
 impl ParquetFile {
-    /// ファイルの全体から作り、Footer を読む。
+    /// ファイルの全体を保持する。
     ///
-    /// データ本体はこの時点では読まない。[`ParquetFile::read`] を呼ぶまで、
-    /// 列の値は取り出せない。
+    /// Footer の検証と列の読み出しは [`ParquetFile::read`] で行う。データ本体は
+    /// この時点では読まない。
     #[wasm_bindgen(constructor)]
     pub fn new(bytes: Vec<u8>) -> Result<ParquetFile, JsError> {
-        ParquetReader::new(&bytes).map_err(js_error)?;
         Ok(Self {
             bytes: Some(bytes),
             columns: Vec::new(),
@@ -361,5 +361,19 @@ fn data_type_name(data_type: DataType) -> &'static str {
         DataType::String => "string",
         DataType::Timestamp => "timestamp",
         DataType::Variant => "variant",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::json_escape;
+
+    /// JSON の文字列として特別な意味を持つ文字を、正しくエスケープする。
+    #[test]
+    fn json_escape_handles_special_characters() {
+        assert_eq!(
+            json_escape("a\"b\\c\n\t\r\u{0001}あ"),
+            "a\\\"b\\\\c\\n\\t\\r\\u0001あ"
+        );
     }
 }
