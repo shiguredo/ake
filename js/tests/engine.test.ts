@@ -6,7 +6,6 @@
 
 import { readFile } from "node:fs/promises";
 
-import { decompress } from "fzstd";
 import { parquetReadObjects } from "hyparquet";
 import { assert, test } from "vite-plus/test";
 
@@ -15,6 +14,7 @@ import type { JsonColumnDefinition } from "../src/json.ts";
 import type { ColumnData, FieldDefinition } from "../src/schema.ts";
 import { MemoryStorage } from "../src/storage/memory.ts";
 import type { EngineOptions } from "../src/wasm.ts";
+import { decompressZstd } from "./helpers/zstd.ts";
 
 /** Parquet ファイルの先頭と末尾に置かれる Magic Bytes */
 const MAGIC = "PAR1";
@@ -345,7 +345,7 @@ test("JSON のテキストを行として追加すると、型付きのカラム
     // Reader は ArrayBuffer を受け取るため、ファイルの内容をコピーして渡す
     file: new Uint8Array(bytes).buffer,
     compressors: {
-      ZSTD: (input, outputLength) => decompress(input, new Uint8Array(outputLength)),
+      ZSTD: decompressZstd,
     },
   });
   // Reader は時刻をミリ秒の精度の Date として返すため、ここではミリ秒までを確かめる。
@@ -454,7 +454,7 @@ async function readSequences(bytes: Uint8Array): Promise<unknown[]> {
     // Reader は ArrayBuffer を受け取るため、ファイルの内容をコピーして渡す
     file: new Uint8Array(bytes).buffer,
     compressors: {
-      ZSTD: (input, outputLength) => decompress(input, new Uint8Array(outputLength)),
+      ZSTD: decompressZstd,
     },
   });
   return rows.map((row) => row["sequence"]);

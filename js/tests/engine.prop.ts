@@ -10,7 +10,6 @@
 import { readFile } from "node:fs/promises";
 
 import { fc, test } from "@fast-check/vitest";
-import { decompress } from "fzstd";
 import { parquetReadObjects } from "hyparquet";
 import { assert } from "vite-plus/test";
 
@@ -30,6 +29,7 @@ import {
   sameCell,
 } from "./helpers/rows.ts";
 import type { Cell, GeneratedRow, RowsConstraints } from "./helpers/rows.ts";
+import { decompressZstd } from "./helpers/zstd.ts";
 
 /** 行を追加するテーブルの名前 */
 const TABLE = "data";
@@ -219,7 +219,7 @@ async function readSegment(
     // Reader は ArrayBuffer を受け取るため、ファイルの内容をコピーして渡す
     file: new Uint8Array(bytes).buffer,
     compressors: {
-      ZSTD: (input, outputLength) => decompress(input, new Uint8Array(outputLength)),
+      ZSTD: decompressZstd,
     },
     // 論理型のないバイト列を、文字列として解釈させない
     utf8: false,

@@ -50,7 +50,6 @@
     "@types/emscripten": "1.41.6",
     "@types/node": "26.6.11",
     "fast-check": "4.11.0",
-    "fzstd": "0.1.1",
     "hyparquet": "1.33.2",
     "typescript": "7.0.2",
     "vite-plus": "catalog:",
