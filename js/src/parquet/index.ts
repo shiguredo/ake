@@ -35,6 +35,19 @@ export interface ParquetColumnInfo {
   readonly nullable: boolean;
 }
 
+/** 値として読み出せるカラムのデータ型 */
+export type ParquetReadableColumnType = Exclude<ParquetColumnType, "variant">;
+
+/** 値として読み出せるカラムの情報 */
+export interface ParquetReadableColumnInfo {
+  /** カラム名 */
+  readonly name: string;
+  /** データ型 */
+  readonly type: ParquetReadableColumnType;
+  /** NULL を許容するかどうか */
+  readonly nullable: boolean;
+}
+
 /** Footer から読み取ったメタデータ */
 export interface ParquetFooter {
   /** 総行数 */
@@ -54,15 +67,15 @@ export type ParquetSource = Blob | ArrayBuffer | Uint8Array;
 
 /** 列を読み出すときの設定 */
 export interface ReadParquetOptions {
-  /** 読み出すカラム。省略した場合はすべてのカラムを読む */
+  /** 読み出すカラム。省略した場合はすべてのカラムを読む。VARIANT がある場合はエラー */
   readonly columns?: readonly string[];
   /** 読み出す行数の上限。既定は 1,000,000 行 */
   readonly maxRows?: number;
-  /** 展開するバイト数の合計の上限。既定は 256 MiB */
+  /** 読み出した値の推定バイト数の合計の上限。既定は 256 MiB */
   readonly maxDecodedBytes?: number;
   /** 1 ページの展開後のバイト数の上限。既定は 16 MiB */
   readonly maxPageBytes?: number;
-  /** Footer のメタデータのバイト数の上限。既定は 1 MiB */
+  /** Footer のメタデータのバイト数の上限。既定は 16 MiB */
   readonly maxFooterBytes?: number;
   /** ファイル全体のバイト数の上限。既定は 128 MiB */
   readonly maxBytes?: number;
@@ -70,27 +83,27 @@ export interface ReadParquetOptions {
   readonly signal?: AbortSignal;
 }
 
-/** 読み出したカラムの値 */
-export type ParquetColumnValues =
-  | Uint8Array
-  | Int32Array
-  | BigInt64Array
-  | Float32Array
-  | Float64Array
-  | readonly string[]
-  | readonly Uint8Array[];
-
-/** 読み出したカラム 1 つ分 */
-export interface ParquetColumnData {
+/** 読み出したカラム 1 つ分の共通部分 */
+interface ParquetColumnDataBase {
   /** カラム名 */
   readonly name: string;
-  /** データ型 */
-  readonly type: ParquetColumnType;
-  /** 行ごとの値 */
-  readonly values: ParquetColumnValues;
   /** 行ごとの有効フラグ。0 が NULL。NULL を許容しないカラムでは省略する */
   readonly validity?: Uint8Array;
 }
+
+/** 読み出したカラム 1 つ分 */
+export type ParquetColumnData =
+  | (ParquetColumnDataBase & { readonly type: "boolean"; readonly values: Uint8Array })
+  | (ParquetColumnDataBase & { readonly type: "int32"; readonly values: Int32Array })
+  | (ParquetColumnDataBase & { readonly type: "int64"; readonly values: BigInt64Array })
+  | (ParquetColumnDataBase & { readonly type: "float32"; readonly values: Float32Array })
+  | (ParquetColumnDataBase & { readonly type: "float64"; readonly values: Float64Array })
+  | (ParquetColumnDataBase & { readonly type: "binary"; readonly values: readonly Uint8Array[] })
+  | (ParquetColumnDataBase & { readonly type: "string"; readonly values: readonly string[] })
+  | (ParquetColumnDataBase & { readonly type: "timestamp"; readonly values: BigInt64Array });
+
+/** 読み出したカラムの値 */
+export type ParquetColumnValues = ParquetColumnData["values"];
 
 /** 列を読み出した結果 */
 export interface ParquetReadResult {
@@ -105,14 +118,14 @@ export interface ParquetReadResult {
 /** 読み取りの既定の行数の上限 */
 const DEFAULT_MAX_ROWS = 1_000_000;
 
-/** 読み取りの既定の、展開後のバイト数の上限 */
+/** 読み取りの既定の、読み出した値の推定バイト数の上限 */
 const DEFAULT_MAX_DECODED_BYTES = 256 * 1024 * 1024;
 
 /** 読み取りの既定の、1 ページの展開後のバイト数の上限 */
 const DEFAULT_MAX_PAGE_BYTES = 16 * 1024 * 1024;
 
 /** 読み取りの既定の、Footer のメタデータのバイト数の上限 */
-const DEFAULT_MAX_FOOTER_BYTES = 1024 * 1024;
+const DEFAULT_MAX_FOOTER_BYTES = 16 * 1024 * 1024;
 
 /** 読み取りの既定の、ファイル全体のバイト数の上限 */
 const DEFAULT_MAX_BYTES = 128 * 1024 * 1024;
@@ -240,6 +253,13 @@ export async function readParquetColumns(
   );
   const maxPageBytes = normalizeLimit(options.maxPageBytes, DEFAULT_MAX_PAGE_BYTES, "maxPageBytes");
   const maxBytes = normalizeLimit(options.maxBytes, DEFAULT_MAX_BYTES, "maxBytes");
+  const size = sourceSize(source);
+  if (size > maxBytes) {
+    throw new ParquetReadError(
+      "tooLarge",
+      `file size limit exceeded: size=${size}, limit=${maxBytes}`,
+    );
+  }
 
   const selected = selectColumns(footer, options.columns);
   if (selected.length === 0) {
@@ -274,13 +294,7 @@ export async function readParquetColumns(
     const truncated = file.truncated();
     const columns: ParquetColumnData[] = [];
     for (const [index, info] of selected.entries()) {
-      const validity = callWasmForParquet(() => file.takeColumnValidity(index));
-      const values = readColumnValues(file, index, info.type);
-      columns.push(
-        validity === undefined
-          ? { name: info.name, type: info.type, values }
-          : { name: info.name, type: info.type, values, validity },
-      );
+      columns.push(readColumnData(file, info, index));
     }
     return { numRows: readRows, columns, truncated };
   } catch (error) {
@@ -298,7 +312,10 @@ export async function readParquetColumns(
 
 /** UTC のマイクロ秒を Date にする */
 export function timestampToDate(microseconds: bigint): Date {
-  return new Date(Number(microseconds / 1000n));
+  const milliseconds = microseconds / 1000n;
+  // BigInt の除算は 0 方向へ切り捨てるため、負の値では 1 ms だけ未来になるのを避ける
+  const floored = microseconds % 1000n < 0n ? milliseconds - 1n : milliseconds;
+  return new Date(Number(floored));
 }
 
 /** Wasm の準備 */
@@ -406,7 +423,7 @@ function normalizeLimit(value: number | undefined, fallback: number, name: strin
 function selectColumns(
   footer: ParquetFooter,
   requested: readonly string[] | undefined,
-): readonly ParquetColumnInfo[] {
+): readonly ParquetReadableColumnInfo[] {
   if (requested === undefined) {
     // すべてのカラムを読む。VARIANT は初期実装では読めないため、明示的な指定を求める
     const unsupported = footer.columns.find((column) => column.type === "variant");
@@ -416,16 +433,16 @@ function selectColumns(
         `variant column is not supported: name=${unsupported.name}`,
       );
     }
-    return footer.columns;
+    return footer.columns.filter(isReadableColumn);
   }
 
-  const selected: ParquetColumnInfo[] = [];
+  const selected: ParquetReadableColumnInfo[] = [];
   for (const name of requested) {
     const info = footer.columns.find((column) => column.name === name);
     if (info === undefined) {
       throw new ParquetReadError("unknownColumn", `column is unknown: name=${name}`);
     }
-    if (info.type === "variant") {
+    if (!isReadableColumn(info)) {
       throw new ParquetReadError(
         "unsupportedColumn",
         `variant column is not supported: name=${info.name}`,
@@ -438,44 +455,76 @@ function selectColumns(
   return selected;
 }
 
+/** カラムの情報が、値として読み出せる型かどうかを返す */
+function isReadableColumn(column: ParquetColumnInfo): column is ParquetReadableColumnInfo {
+  return column.type !== "variant";
+}
+
 /** 列の値を、型ごとの関数で取り出す */
-function readColumnValues(
+function readColumnData(
   file: WasmParquetFile,
+  info: ParquetReadableColumnInfo,
   index: number,
-  type: ParquetColumnType,
-): ParquetColumnValues {
-  switch (type) {
+): ParquetColumnData {
+  const validity = callWasmForParquet(() => file.takeColumnValidity(index));
+  const common = {
+    name: info.name,
+    ...(validity === undefined ? {} : { validity }),
+  };
+  switch (info.type) {
     case "boolean": {
-      return callWasmForParquet(() => file.takeColumnBoolean(index));
+      return {
+        ...common,
+        type: "boolean",
+        values: callWasmForParquet(() => file.takeColumnBoolean(index)),
+      };
     }
     case "int32": {
-      return callWasmForParquet(() => file.takeColumnInt32(index));
+      return {
+        ...common,
+        type: "int32",
+        values: callWasmForParquet(() => file.takeColumnInt32(index)),
+      };
     }
     case "int64": {
-      return callWasmForParquet(() => file.takeColumnInt64(index));
+      return {
+        ...common,
+        type: "int64",
+        values: callWasmForParquet(() => file.takeColumnInt64(index)),
+      };
     }
     case "float32": {
-      return callWasmForParquet(() => file.takeColumnFloat32(index));
+      return {
+        ...common,
+        type: "float32",
+        values: callWasmForParquet(() => file.takeColumnFloat32(index)),
+      };
     }
     case "float64": {
-      return callWasmForParquet(() => file.takeColumnFloat64(index));
+      return {
+        ...common,
+        type: "float64",
+        values: callWasmForParquet(() => file.takeColumnFloat64(index)),
+      };
     }
     case "string": {
-      return callWasmForParquet(() => file.takeColumnString(index));
+      return {
+        ...common,
+        type: "string",
+        values: callWasmForParquet(() => file.takeColumnString(index)),
+      };
     }
     case "timestamp": {
-      return callWasmForParquet(() => file.takeColumnTimestamp(index));
+      return {
+        ...common,
+        type: "timestamp",
+        values: callWasmForParquet(() => file.takeColumnTimestamp(index)),
+      };
     }
     case "binary": {
       const data = callWasmForParquet(() => file.takeColumnBinary(index));
       const lengths = callWasmForParquet(() => file.takeColumnBinaryLengths(index));
-      return splitBinary(data, lengths);
-    }
-    case "variant": {
-      throw new ParquetReadError(
-        "unsupportedColumn",
-        `variant column is not supported: index=${index}`,
-      );
+      return { ...common, type: "binary", values: splitBinary(data, lengths) };
     }
   }
 }

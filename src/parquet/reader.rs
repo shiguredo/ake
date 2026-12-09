@@ -12,8 +12,9 @@
 //! - 圧縮は Zstandard またはなし
 //!
 //! 入力は信頼できないものとして扱う。壊れたファイルや、途中で切れたファイルを渡しても
-//! パニックせず、エラーを返す。使うメモリは、ファイルの大きさと、呼び出し側が指定する
-//! 行数の上限で決まる。
+//! パニックせず、エラーを返す。`read_columns` が使うメモリは、ファイルの大きさと
+//! [`ReadLimits`] の 3 つの上限で決まる。`read_row_group` は 1 ページ 1.5 GiB、
+//! 1 ローグループ 3 GiB を上限とする。
 //!
 //! 根拠: Apache Parquet Format の README.md "File format" と `parquet.thrift`。
 //! フォーマットは後方互換を保って拡張されるが、将来変更される可能性はある。
@@ -45,6 +46,19 @@ pub const DEFAULT_MAX_DECODED_BYTES: usize = 256 * 1024 * 1024;
 /// 読み出しの既定の、1 ページの展開後のバイト数の上限。
 pub const DEFAULT_MAX_PAGE_BYTES: usize = 16 * 1024 * 1024;
 
+/// `read_row_group` が 1 ページに許す展開後のバイト数の上限。
+///
+/// エンコーダーは 1 GiB のローグループを上限に書き、ページはその 9 / 8 倍程度まで
+/// 大きくなり得る。1.5 GiB はその上限より大きく、i32 のページサイズ上限 (約 2 GiB)
+/// より小さいため、正常なファイルを通しつつ巨大なページを拒否できる。
+const ROW_GROUP_PAGE_BYTES_LIMIT: usize = 1536 * 1024 * 1024;
+
+/// `read_row_group` が 1 つのローグループに許す推定バイト数の上限。
+///
+/// エンコーダーの 1 GiB のローグループ上限に対し、値の管理領域と辞書の複写分を
+/// 見込んで 3 倍まで許す。
+const ROW_GROUP_DECODED_BYTES_LIMIT: usize = 3 * 1024 * 1024 * 1024;
+
 /// ファイルを読むときの上限。
 ///
 /// 壊れたファイルや悪意のあるファイルで、大量のメモリを確保しないために使う。
@@ -55,10 +69,13 @@ pub struct ReadLimits {
     /// [`ParquetReader::read_columns`] は行グループの境界で打ち切る。1 つの行グループが
     /// この値を超える場合は、その行グループを読まずに打ち切る。
     pub max_rows: usize,
-    /// 1 つのファイルで読み出した値が占める推定バイト数の合計の上限。
+    /// 1 回の読み出しで読み出す値が占める推定バイト数の上限。
     ///
     /// ページの展開後のサイズではなく、文字列やバイト列の管理領域も含む
-    /// [`Values::estimated_bytes`] で数える。
+    /// `Values::estimated_bytes` で数える。
+    ///
+    /// [`ParquetReader::read_columns`] では全ローグループの合計、
+    /// `read_row_group` ではそのローグループ分を数える。
     pub max_decoded_bytes: usize,
     /// 1 ページの展開後のバイト数の上限。
     pub max_page_bytes: usize,
@@ -195,11 +212,21 @@ impl<'a> ParquetReader<'a> {
     ///
     /// Footer を読み、スキーマとローグループの位置を確かめる。データ本体はまだ読まない。
     ///
+    /// Footer のメタデータのサイズは制限しない。信頼できない入力では
+    /// [`ParquetReader::new_with_footer_limit`] を使う。
+    ///
     /// 以下の場合はエラーを返す。
     ///
     /// - Parquet ファイルとして正しくない、または内容が矛盾している ([`Error::InvalidFile`])
     /// - このエンコーダーが書かない形のファイルである ([`Error::UnsupportedFile`])
     pub fn new(bytes: &'a [u8]) -> Result<Self, Error> {
+        Self::new_with_footer_limit(bytes, usize::MAX)
+    }
+
+    /// Footer のメタデータのサイズの上限を指定して Reader を作る。
+    ///
+    /// 上限を超える場合は [`Error::FooterSizeLimitExceeded`] を返す。
+    pub fn new_with_footer_limit(bytes: &'a [u8], max_footer_bytes: usize) -> Result<Self, Error> {
         let magic_len = format::MAGIC.len();
         // 最小のファイルは、先頭の Magic Bytes、長さフィールド、末尾の Magic Bytes からなる
         let footer_start = bytes
@@ -216,9 +243,16 @@ impl<'a> ParquetReader<'a> {
                 .try_into()
                 .expect("never fails: the slice has exactly four bytes"),
         );
-        let data_end = usize::try_from(length)
-            .ok()
-            .and_then(|length| footer_start.checked_sub(length))
+        let footer_bytes =
+            usize::try_from(length).map_err(|_| invalid("footer length does not fit in usize"))?;
+        if footer_bytes > max_footer_bytes {
+            return Err(Error::FooterSizeLimitExceeded {
+                size: footer_bytes,
+                limit: max_footer_bytes,
+            });
+        }
+        let data_end = footer_start
+            .checked_sub(footer_bytes)
             .filter(|start| *start >= magic_len)
             .ok_or_else(|| invalid("footer length exceeds the file size"))?;
         let info = format::read_file_metadata(&bytes[data_end..footer_start])?;
@@ -226,7 +260,7 @@ impl<'a> ParquetReader<'a> {
         // Column Chunk がデータ本体の範囲に収まっていることを、読む前に確かめる
         for row_group in &info.row_groups {
             for chunk in &row_group.chunks {
-                chunk_range(chunk, data_end)?;
+                chunk_range(chunk, data_end as u64)?;
             }
         }
         Ok(Self {
@@ -264,12 +298,41 @@ impl<'a> ParquetReader<'a> {
     /// - `index` がローグループの数以上である ([`Error::RowGroupOutOfRange`])
     /// - ローグループの行数が `max_rows` を超えている ([`Error::TooManyRows`])
     /// - ページが壊れている、または内容が Footer と矛盾している ([`Error::InvalidFile`])
+    /// - 1 ページが 1.5 GiB、または読み出した値の推定バイト数が 3 GiB を超えている
+    ///   ([`Error::PageTooLarge`] / [`Error::DecodedBytesLimitExceeded`])
     /// - このエンコーダーが書かない形のページである ([`Error::UnsupportedFile`])
     pub fn read_row_group(&self, index: usize, max_rows: usize) -> Result<ColumnBatch, Error> {
-        let limits = ReadLimits::new(max_rows, usize::MAX, usize::MAX);
+        let limits = ReadLimits::new(
+            max_rows,
+            ROW_GROUP_DECODED_BYTES_LIMIT,
+            ROW_GROUP_PAGE_BYTES_LIMIT,
+        );
+        self.read_row_group_with_limits(index, &limits)
+    }
+
+    /// 上限を指定して、ローグループを 1 つ読む。
+    ///
+    /// [`ParquetReader::read_row_group`] と同じだが、メモリの上限を呼び出し側が決められる。
+    ///
+    /// `limits.max_rows` を超える行グループは、打ち切らずに
+    /// [`Error::TooManyRows`] を返す。上限の適用単位は 1 ローグループである。
+    ///
+    /// 以下の場合はエラーを返す。
+    ///
+    /// - `index` がローグループの数以上である ([`Error::RowGroupOutOfRange`])
+    /// - ローグループの行数が `limits.max_rows` を超えている ([`Error::TooManyRows`])
+    /// - ページが壊れている、または内容が Footer と矛盾している ([`Error::InvalidFile`])
+    /// - 1 ページが `limits.max_page_bytes`、または読み出した値の推定バイト数が
+    ///   `limits.max_decoded_bytes` を超えている
+    ///   ([`Error::PageTooLarge`] / [`Error::DecodedBytesLimitExceeded`])
+    /// - このエンコーダーが書かない形のページである ([`Error::UnsupportedFile`])
+    fn read_row_group_with_limits(
+        &self,
+        index: usize,
+        limits: &ReadLimits,
+    ) -> Result<ColumnBatch, Error> {
         let mut used_bytes = 0;
-        let batch =
-            self.read_row_group_selected(index, Selection::All, &limits, &mut used_bytes)?;
+        let batch = self.read_row_group_selected(index, Selection::All, limits, &mut used_bytes)?;
         let columns = batch
             .columns
             .into_iter()
@@ -351,7 +414,7 @@ impl<'a> ParquetReader<'a> {
                 data_type: field.data_type(),
                 nullable: field.is_nullable(),
                 values: Values::empty(field.data_type()),
-                validity: None,
+                validity: field.is_nullable().then(Vec::new),
             });
         }
 
@@ -427,6 +490,11 @@ impl<'a> ParquetReader<'a> {
         let mut decompressor = ZstdDecoder::new();
         // ページの展開サイズとは別に、フレームが要求するウィンドウサイズも制限する
         decompressor.set_max_window_size(RECOMMENDED_MAX_WINDOW_SIZE);
+        let mut context = LeafReadContext {
+            decompressor: &mut decompressor,
+            limits,
+            base_bytes: *used_bytes,
+        };
         let mut columns = Vec::with_capacity(indices.len());
         for field_index in indices {
             let field = fields
@@ -436,100 +504,48 @@ impl<'a> ParquetReader<'a> {
                 .get(field_index)
                 .ok_or_else(|| invalid("column chunk index is out of range"))?;
             let nullable = field.is_nullable();
+            context.base_bytes = *used_bytes;
             let leaf = match field.data_type() {
-                DataType::Boolean => self.read_leaf_at(
-                    &row_group.chunks,
-                    chunk_start,
-                    Values::Boolean(Vec::new()),
-                    nullable,
-                    rows,
-                    &mut decompressor,
-                    limits,
-                )?,
-                DataType::Int32 => self.read_leaf_at(
-                    &row_group.chunks,
-                    chunk_start,
-                    Values::Int32(Vec::new()),
-                    nullable,
-                    rows,
-                    &mut decompressor,
-                    limits,
-                )?,
-                DataType::Int64 => self.read_leaf_at(
-                    &row_group.chunks,
-                    chunk_start,
-                    Values::Int64(Vec::new()),
-                    nullable,
-                    rows,
-                    &mut decompressor,
-                    limits,
-                )?,
-                DataType::Float32 => self.read_leaf_at(
-                    &row_group.chunks,
-                    chunk_start,
-                    Values::Float32(Vec::new()),
-                    nullable,
-                    rows,
-                    &mut decompressor,
-                    limits,
-                )?,
-                DataType::Float64 => self.read_leaf_at(
-                    &row_group.chunks,
-                    chunk_start,
-                    Values::Float64(Vec::new()),
-                    nullable,
-                    rows,
-                    &mut decompressor,
-                    limits,
-                )?,
-                DataType::Binary => self.read_leaf_at(
-                    &row_group.chunks,
-                    chunk_start,
-                    Values::Binary(Vec::new()),
-                    nullable,
-                    rows,
-                    &mut decompressor,
-                    limits,
-                )?,
-                DataType::String => self.read_leaf_at(
-                    &row_group.chunks,
-                    chunk_start,
-                    Values::String(Vec::new()),
-                    nullable,
-                    rows,
-                    &mut decompressor,
-                    limits,
-                )?,
-                DataType::Timestamp => self.read_leaf_at(
-                    &row_group.chunks,
-                    chunk_start,
-                    Values::Timestamp(Vec::new()),
-                    nullable,
-                    rows,
-                    &mut decompressor,
-                    limits,
-                )?,
                 DataType::Variant => {
                     // Variant は metadata と value の 2 つの葉のカラムに分かれている。
                     // どちらもグループの中の必須のカラムであり、Definition Level は
                     // グループが NULL かどうかだけを表すため、2 つのカラムで一致する
-                    let metadata = self.read_leaf_at(
-                        &row_group.chunks,
-                        chunk_start,
+                    let metadata_chunk = row_group
+                        .chunks
+                        .get(chunk_start)
+                        .ok_or_else(|| invalid("column chunk is out of range"))?;
+                    let metadata = self.read_leaf(
+                        metadata_chunk,
                         Values::Binary(Vec::new()),
                         nullable,
                         rows,
-                        &mut decompressor,
-                        limits,
+                        &mut context,
                     )?;
-                    let value = self.read_leaf_at(
-                        &row_group.chunks,
-                        chunk_start + 1,
+                    let metadata_bytes = metadata.values.estimated_bytes().saturating_add(
+                        metadata
+                            .validity
+                            .as_ref()
+                            .map_or(0, |validity| validity.len()),
+                    );
+                    let value_base = used_bytes.checked_add(metadata_bytes).ok_or(
+                        Error::DecodedBytesLimitExceeded {
+                            limit: limits.max_decoded_bytes,
+                        },
+                    )?;
+                    let value_chunk_index = chunk_start
+                        .checked_add(1)
+                        .ok_or_else(|| invalid("column chunk index is out of range"))?;
+                    let value_chunk = row_group
+                        .chunks
+                        .get(value_chunk_index)
+                        .ok_or_else(|| invalid("column chunk is out of range"))?;
+                    context.base_bytes = value_base;
+                    let value = self.read_leaf(
+                        value_chunk,
                         Values::Binary(Vec::new()),
                         nullable,
                         rows,
-                        &mut decompressor,
-                        limits,
+                        &mut context,
                     )?;
                     if metadata.validity != value.validity {
                         return Err(invalid("variant leaf columns disagree on null rows"));
@@ -552,6 +568,19 @@ impl<'a> ParquetReader<'a> {
                         validity: metadata.validity,
                     }
                 }
+                data_type => {
+                    let chunk = row_group
+                        .chunks
+                        .get(chunk_start)
+                        .ok_or_else(|| invalid("column chunk is out of range"))?;
+                    self.read_leaf(
+                        chunk,
+                        Values::empty(data_type),
+                        nullable,
+                        rows,
+                        &mut context,
+                    )?
+                }
             };
             consume_values_budget(&leaf.values, leaf.validity.as_deref(), limits, used_bytes)?;
             columns.push(ProjectedColumn {
@@ -570,26 +599,6 @@ impl<'a> ParquetReader<'a> {
         })
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "読み取りの文脈を 1 か所にまとめて渡すため"
-    )]
-    fn read_leaf_at(
-        &self,
-        chunks: &[ChunkInfo],
-        index: usize,
-        values: Values,
-        nullable: bool,
-        rows: usize,
-        decompressor: &mut ZstdDecoder,
-        limits: &ReadLimits,
-    ) -> Result<Leaf, Error> {
-        let chunk = chunks
-            .get(index)
-            .ok_or_else(|| invalid("column chunk is out of range"))?;
-        self.read_leaf(chunk, values, nullable, rows, decompressor, limits)
-    }
-
     /// 葉のカラムの Column Chunk を 1 つ読む。
     ///
     /// `values` は、復号する型を決める空の並びである。`rows` 行を読み終えた時点で、
@@ -600,13 +609,17 @@ impl<'a> ParquetReader<'a> {
         mut values: Values,
         nullable: bool,
         rows: usize,
-        decompressor: &mut ZstdDecoder,
-        limits: &ReadLimits,
+        context: &mut LeafReadContext<'_>,
     ) -> Result<Leaf, Error> {
-        let (start, end) = chunk_range(chunk, self.data_end)?;
+        let (start, end) = chunk_range(chunk, self.data_end as u64)?;
+        let start = usize::try_from(start)
+            .map_err(|_| invalid("column chunk is too large for this platform"))?;
+        let end = usize::try_from(end)
+            .map_err(|_| invalid("column chunk is too large for this platform"))?;
         let mut rest = &self.bytes[start..end];
         let mut validity = nullable.then(Vec::new);
         let mut read_rows = 0;
+        let mut values_bytes = 0;
         let mut body = Vec::new();
 
         // 辞書ページは、Column Chunk の先頭に 1 つだけある。辞書の値は、ページのバイト列を
@@ -628,12 +641,23 @@ impl<'a> ParquetReader<'a> {
                 if u64::try_from(data_start).ok() != Some(chunk.data_page_offset) {
                     return Err(invalid("data page does not follow the dictionary page"));
                 }
-                check_page_size(&page, limits)?;
+                check_page_size(&page, context.limits)?;
+                let dictionary_estimate = page.uncompressed_size.saturating_add(
+                    page.num_values
+                        .saturating_mul(core::mem::size_of::<&[u8]>()),
+                );
+                check_decoded_bytes(
+                    context.base_bytes,
+                    0,
+                    0,
+                    dictionary_estimate,
+                    context.limits.max_decoded_bytes,
+                )?;
                 let entries = decompress(
                     chunk.compression,
                     compressed,
                     &page,
-                    decompressor,
+                    context.decompressor,
                     &mut dictionary_body,
                 )?;
                 Some(dictionary::decode_entries(entries, page.num_values)?)
@@ -656,25 +680,37 @@ impl<'a> ParquetReader<'a> {
             }
             let compressed = page_body(rest, &page)?;
             rest = &rest[page.header_len + page.compressed_size..];
-            check_page_size(&page, limits)?;
+            check_page_size(&page, context.limits)?;
+            let validity_estimate = if nullable { page.num_values } else { 0 };
+            let page_estimate = values
+                .page_estimated_bytes(page.num_values, page.uncompressed_size)
+                .saturating_add(validity_estimate);
+            check_decoded_bytes(
+                context.base_bytes,
+                values_bytes,
+                validity.as_ref().map_or(0, Vec::len),
+                page_estimate,
+                context.limits.max_decoded_bytes,
+            )?;
             let page_body = decompress(
                 chunk.compression,
                 compressed,
                 &page,
-                decompressor,
+                context.decompressor,
                 &mut body,
             )?;
 
             // NULL を許容するカラムでは、値の前に Definition Level が置かれている
-            let (levels_len, page_validity) = match validity.as_mut() {
+            let (levels_len, page_validity, validity_bytes) = match validity.as_mut() {
                 Some(validity) => {
                     let before = validity.len();
                     let consumed =
                         levels::decode_definition_levels(page_body, page.num_values, validity)?;
-                    (consumed, Some(&validity[before..]))
+                    (consumed, Some(&validity[before..]), validity.len())
                 }
-                None => (0, None),
+                None => (0, None, 0),
             };
+            let values_start = values.len();
             match encoding {
                 ValueEncoding::Plain => plain::decode(
                     &mut values,
@@ -698,9 +734,23 @@ impl<'a> ParquetReader<'a> {
                         &page_body[levels_len..],
                         page_validity,
                         page.num_values,
+                        DictionaryBudget {
+                            base_bytes: context.base_bytes,
+                            values_bytes,
+                            validity_bytes,
+                            max_decoded_bytes: context.limits.max_decoded_bytes,
+                        },
                     )?;
                 }
             }
+            values_bytes = values_bytes.saturating_add(values.estimated_bytes_since(values_start));
+            check_decoded_bytes(
+                context.base_bytes,
+                values_bytes,
+                validity_bytes,
+                0,
+                context.limits.max_decoded_bytes,
+            )?;
             read_rows += page.num_values;
         }
         if !rest.is_empty() {
@@ -717,6 +767,18 @@ enum Selection<'a> {
     All,
     /// 指定した位置のカラム。
     Fields(&'a [usize]),
+}
+
+/// 葉のカラムを読むときの文脈。
+///
+/// 展開器・上限・すでに読み出したバイト数をまとめて渡し、引数の数を抑える。
+struct LeafReadContext<'a> {
+    /// ページの展開に使う。
+    decompressor: &'a mut ZstdDecoder,
+    /// 読み取りの上限。
+    limits: &'a ReadLimits,
+    /// この葉を読む前に読み出していた推定バイト数。
+    base_bytes: usize,
 }
 
 /// スキーマのカラムごとの、最初の Column Chunk の位置を返す。
@@ -778,17 +840,30 @@ fn consume_values_budget(
     let bytes = values
         .estimated_bytes()
         .saturating_add(validity.map_or(0, <[bool]>::len));
+    check_decoded_bytes(*used_bytes, bytes, 0, 0, limits.max_decoded_bytes)?;
     *used_bytes = used_bytes
         .checked_add(bytes)
         .ok_or(Error::DecodedBytesLimitExceeded {
             limit: limits.max_decoded_bytes,
         })?;
-    if *used_bytes > limits.max_decoded_bytes {
-        return Err(Error::DecodedBytesLimitExceeded {
-            limit: limits.max_decoded_bytes,
-        });
-    }
     Ok(())
+}
+
+/// 読み出した値の合計が、指定した上限に収まることを確かめる。
+fn check_decoded_bytes(
+    base_bytes: usize,
+    values_bytes: usize,
+    validity_bytes: usize,
+    additional_bytes: usize,
+    limit: usize,
+) -> Result<(), Error> {
+    base_bytes
+        .checked_add(values_bytes)
+        .and_then(|total| total.checked_add(validity_bytes))
+        .and_then(|total| total.checked_add(additional_bytes))
+        .filter(|total| *total <= limit)
+        .map(|_| ())
+        .ok_or(Error::DecodedBytesLimitExceeded { limit })
 }
 
 /// ファイル末尾の `tail` と、ファイル全体の長さから Footer を読む。
@@ -808,8 +883,9 @@ pub fn read_footer(
 ) -> Result<FooterInfo, Error> {
     let magic_len = format::MAGIC.len();
     let trailer_len = FOOTER_LENGTH_LEN + magic_len;
-    let file_len = usize::try_from(file_len).map_err(|_| invalid("file is too large"))?;
-    if file_len < magic_len * 2 + FOOTER_LENGTH_LEN {
+    let magic_len_u64 = magic_len as u64;
+    let trailer_len_u64 = trailer_len as u64;
+    if file_len < magic_len_u64 * 2 + FOOTER_LENGTH_LEN as u64 {
         return Err(invalid("file is too short"));
     }
     if tail.len() < trailer_len {
@@ -819,31 +895,31 @@ pub fn read_footer(
         return Err(invalid("file does not end with the magic bytes"));
     }
     let tail_start = file_len
-        .checked_sub(tail.len())
+        .checked_sub(tail.len() as u64)
         .ok_or_else(|| invalid("tail is longer than the file"))?;
     if tail_start == 0 && tail[..magic_len] != format::MAGIC {
         return Err(invalid("file does not start with the magic bytes"));
     }
     let length_position = tail.len() - trailer_len;
-    let footer_len = usize::try_from(u32::from_le_bytes(
+    let footer_len = u64::from(u32::from_le_bytes(
         tail[length_position..length_position + FOOTER_LENGTH_LEN]
             .try_into()
             .expect("never fails: the slice has exactly four bytes"),
-    ))
-    .expect("never fails: u32 fits in usize");
-    if footer_len > max_footer_bytes {
+    ));
+    if footer_len > max_footer_bytes as u64 {
         return Err(Error::FooterSizeLimitExceeded {
-            size: footer_len,
+            size: usize::try_from(footer_len).unwrap_or(usize::MAX),
             limit: max_footer_bytes,
         });
     }
     let footer_start = file_len
-        .checked_sub(trailer_len)
+        .checked_sub(trailer_len_u64)
         .and_then(|end| end.checked_sub(footer_len))
-        .filter(|start| *start >= magic_len)
+        .filter(|start| *start >= magic_len_u64)
         .ok_or_else(|| invalid("footer length exceeds the file size"))?;
     let metadata_start = footer_start
         .checked_sub(tail_start)
+        .and_then(|start| usize::try_from(start).ok())
         .ok_or_else(|| invalid("footer is not in the tail"))?;
     let metadata_end = tail.len() - trailer_len;
     let metadata = tail
@@ -866,7 +942,7 @@ pub fn read_footer(
             .iter()
             .map(|row_group| row_group.num_rows)
             .collect(),
-        footer_bytes: footer_len,
+        footer_bytes: usize::try_from(footer_len).unwrap_or(usize::MAX),
     })
 }
 
@@ -911,6 +987,18 @@ fn decompress<'a>(
     }
 }
 
+/// 辞書ページの値を複写する前に確かめる、予算の内訳。
+struct DictionaryBudget {
+    /// この葉より前に読み出していた推定バイト数。
+    base_bytes: usize,
+    /// この葉の、ここまでの値の推定バイト数。
+    values_bytes: usize,
+    /// この葉の、ここまでの有効フラグのバイト数。
+    validity_bytes: usize,
+    /// 1 ファイルで読み出してよい推定バイト数。
+    max_decoded_bytes: usize,
+}
+
 /// 辞書エンコーディングのページの値を復号し、行ごとの値を `out` の末尾へ追加する。
 ///
 /// `bytes` には、値のある行の番号だけが並んでいる。NULL の行には、空のバイト列を追加する。
@@ -920,11 +1008,33 @@ fn decode_dictionary_page(
     bytes: &[u8],
     validity: Option<&[bool]>,
     num_values: usize,
+    budget: DictionaryBudget,
 ) -> Result<(), Error> {
     let valid_rows = validity.map_or(num_values, |validity| {
         validity.iter().filter(|valid| **valid).count()
     });
-    let mut indices = dictionary::decode_indices(bytes, valid_rows)?.into_iter();
+    let indices = dictionary::decode_indices(bytes, valid_rows)?;
+    // 辞書の 1 エントリは 1 ページのサイズまで許されるが、行数分だけ複写すると
+    // ページのサイズをはるかに超える。番号を復号した時点で、実際に複写する量を
+    // 求めてから上限を確かめる。番号の並び自体も一時的に確保するため、その分も数える
+    let mut additional_bytes = num_values
+        .saturating_mul(core::mem::size_of::<Vec<u8>>())
+        .saturating_add(indices.len().saturating_mul(core::mem::size_of::<u32>()));
+    for index in &indices {
+        let entry = usize::try_from(*index)
+            .ok()
+            .and_then(|index| entries.get(index))
+            .ok_or_else(|| invalid("dictionary index is out of range"))?;
+        additional_bytes = additional_bytes.saturating_add(entry.len());
+    }
+    check_decoded_bytes(
+        budget.base_bytes,
+        budget.values_bytes,
+        budget.validity_bytes,
+        additional_bytes,
+        budget.max_decoded_bytes,
+    )?;
+    let mut indices = indices.into_iter();
     for row in 0..num_values {
         if validity.is_none_or(|validity| validity[row]) {
             let index = indices
@@ -958,17 +1068,102 @@ impl core::fmt::Debug for ParquetReader<'_> {
 ///
 /// 範囲がデータ本体 (先頭の Magic Bytes の後から、Footer のメタデータの前まで) に
 /// 収まっていない場合はエラーを返す。
-fn chunk_range(chunk: &ChunkInfo, data_end: usize) -> Result<(usize, usize), Error> {
+fn chunk_range(chunk: &ChunkInfo, data_end: u64) -> Result<(u64, u64), Error> {
     let out_of_range = || invalid("column chunk is outside the data area");
     // 辞書ページがある場合は、それが Column Chunk の先頭である
     let first_page = chunk
         .dictionary_page_offset
         .unwrap_or(chunk.data_page_offset);
-    let start = usize::try_from(first_page).map_err(|_| out_of_range())?;
-    let size = usize::try_from(chunk.compressed_size).map_err(|_| out_of_range())?;
-    let end = start.checked_add(size).ok_or_else(out_of_range)?;
-    if start < format::MAGIC.len() || end > data_end {
+    let end = first_page
+        .checked_add(chunk.compressed_size)
+        .ok_or_else(out_of_range)?;
+    if first_page < format::MAGIC.len() as u64 || end > data_end {
         return Err(out_of_range());
     }
-    Ok((start, end))
+    Ok((first_page, end))
+}
+
+#[cfg(test)]
+mod tests {
+    use alloc::vec;
+
+    use super::*;
+
+    /// 4 GiB を超えるオフセットでも、範囲の計算を usize に丸めずに行う。
+    #[test]
+    fn chunk_range_accepts_offsets_above_four_gibibytes() {
+        let base = 1u64 << 32;
+        let chunk = ChunkInfo {
+            compression: Compression::Uncompressed,
+            dictionary_page_offset: Some(base),
+            data_page_offset: base + 10,
+            compressed_size: 20,
+        };
+        assert_eq!(chunk_range(&chunk, base + 100), Ok((base, base + 20)));
+    }
+
+    /// 辞書の複写前検査は、大きなエントリを 1 つも複写せずにエラーを返す。
+    #[test]
+    fn dictionary_page_budget_is_checked_before_copying() {
+        let entry = [0u8; 8 * 1024];
+        let entries: [&[u8]; 1] = [&entry];
+        // ビット幅 1、長さ 2 の RLE Run で、どちらも辞書の 0 番を指す
+        let indices = [0x01, 0x04, 0x00];
+        let mut out = Vec::new();
+        let error = decode_dictionary_page(
+            &mut out,
+            &entries,
+            &indices,
+            None,
+            2,
+            DictionaryBudget {
+                base_bytes: 0,
+                values_bytes: 0,
+                validity_bytes: 0,
+                max_decoded_bytes: 1024,
+            },
+        )
+        .expect_err("上限を超える");
+        assert!(
+            matches!(error, Error::DecodedBytesLimitExceeded { limit: 1024 }),
+            "実際のエラー={error:?}"
+        );
+        assert!(out.is_empty(), "予算を超えた辞書の値を複写してはいけない");
+    }
+
+    /// 4 GiB を超える Column Chunk のオフセットでも Footer を読める。
+    #[test]
+    fn read_footer_accepts_offsets_above_four_gibibytes() {
+        let base = 1u64 << 32;
+        let schema = Schema::new(vec![crate::parquet::schema::Field::new(
+            "value",
+            DataType::Int64,
+        )])
+        .expect("スキーマは正しい");
+        let row_group = format::RowGroupMeta {
+            num_rows: 1,
+            columns: vec![format::ColumnChunkMeta {
+                dictionary_page_offset: None,
+                data_page_offset: base,
+                uncompressed_size: 10,
+                compressed_size: 10,
+                statistics: None,
+            }],
+        };
+        let mut footer = Vec::new();
+        format::write_file_metadata(
+            &mut footer,
+            &schema,
+            Compression::Uncompressed,
+            &[row_group],
+        );
+        let mut tail = footer.clone();
+        tail.extend_from_slice(&(footer.len() as u32).to_le_bytes());
+        tail.extend_from_slice(&format::MAGIC);
+
+        let file_len = base + 100 + tail.len() as u64;
+        let info = read_footer(&tail, file_len, 1024 * 1024).expect("Footer を読める");
+        assert_eq!(info.num_rows(), 1);
+        assert_eq!(info.row_group_rows(), &[1]);
+    }
 }

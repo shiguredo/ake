@@ -214,6 +214,9 @@ DuckDB-Wasm を使わず、確定済みの Parquet から必要な列だけを�
 ```typescript
 import { readParquetColumns, readParquetFooter } from "@shiguredo/ake/parquet";
 
+// 既に取得済みの File または Blob
+declare const file: File;
+
 // Footer だけを読む。ファイル全体をメモリに載せない
 const footer = await readParquetFooter(file);
 console.log(footer.numRows, footer.columns);

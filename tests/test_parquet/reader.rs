@@ -388,6 +388,79 @@ fn footer_is_read_from_the_tail() {
     );
 }
 
+/// Footer の読み取りで、境界ごとのエラーを返す。
+#[test]
+fn footer_errors_are_reported() {
+    let file = multi_row_group_file();
+
+    // ファイル全体が 12 バイト未満
+    assert_eq!(
+        read_footer(&[], 11, 1024 * 1024).err(),
+        Some(Error::InvalidFile {
+            reason: "file is too short"
+        })
+    );
+
+    // tail が Footer の末尾 8 バイトを含まない
+    assert_eq!(
+        read_footer(b"PAR1", 1024, 1024 * 1024).err(),
+        Some(Error::InvalidFile {
+            reason: "footer is not in the tail"
+        })
+    );
+
+    // 末尾の Magic Bytes が壊れている
+    let mut broken = file.clone();
+    let last = broken.len() - 1;
+    broken[last] ^= 0xFF;
+    assert_eq!(
+        read_footer(&broken, broken.len() as u64, 1024 * 1024).err(),
+        Some(Error::InvalidFile {
+            reason: "file does not end with the magic bytes"
+        })
+    );
+
+    // 末尾の 8 バイトが指す Footer がファイルより大きい
+    let mut broken = file.clone();
+    let length_position = broken.len() - 8;
+    let too_long = (broken.len() - 8) as u32;
+    broken[length_position..length_position + 4].copy_from_slice(&too_long.to_le_bytes());
+    assert_eq!(
+        read_footer(&broken, broken.len() as u64, 1024 * 1024).err(),
+        Some(Error::InvalidFile {
+            reason: "footer length exceeds the file size"
+        })
+    );
+
+    // 上限が 0 の場合は、Footer を読む前に拒否する
+    assert_eq!(
+        read_footer(&file, file.len() as u64, 0).err(),
+        Some(Error::FooterSizeLimitExceeded {
+            size: read_footer(&file, file.len() as u64, 1024 * 1024)
+                .expect("Footer を読める")
+                .footer_bytes(),
+            limit: 0,
+        })
+    );
+}
+
+/// Reader の構築時にも Footer のサイズを制限できる。
+#[test]
+fn reader_can_limit_footer_size() {
+    let file = multi_row_group_file();
+    let footer_bytes = read_footer(&file, file.len() as u64, 1024 * 1024)
+        .expect("Footer を読める")
+        .footer_bytes();
+    assert_eq!(
+        ParquetReader::new_with_footer_limit(&file, 1).err(),
+        Some(Error::FooterSizeLimitExceeded {
+            size: footer_bytes,
+            limit: 1,
+        })
+    );
+    assert!(ParquetReader::new(&file).is_ok());
+}
+
 /// 指定したカラムだけが、要求した順に読み出される。
 #[test]
 fn columns_are_projected_in_the_requested_order() {
@@ -522,8 +595,90 @@ fn page_size_limit_is_enforced() {
         .expect_err("拒否される");
     assert!(
         matches!(error, Error::PageTooLarge { limit: 1, .. }),
-        "actual={error:?}"
+        "実際のエラー={error:?}"
     );
+}
+
+/// 辞書ページの展開後のサイズも、max_page_bytes で制限される。
+#[test]
+fn dictionary_page_size_limit_is_enforced() {
+    let file = dictionary_file(Compression::Uncompressed);
+    let reader = ParquetReader::new(&file).expect("読める");
+    let error = reader
+        .read_columns(&["payload"], &ReadLimits::new(10, 1024 * 1024, 1))
+        .expect_err("拒否される");
+    assert!(
+        matches!(error, Error::PageTooLarge { limit: 1, .. }),
+        "実際のエラー={error:?}"
+    );
+}
+
+/// 辞書の増幅は、行数分を確保する前に予算で拒否される。
+#[test]
+fn dictionary_amplification_is_rejected() {
+    let schema =
+        Schema::new(vec![Field::new("payload", DataType::Variant)]).expect("スキーマは正しい");
+    let mut encoder = ParquetEncoder::new(schema, EncoderOptions::default());
+    let metadata = vec![0u8; 8 * 1024];
+    let values = (0..2_000)
+        .map(|value| VariantValue::from_encoded(metadata.clone(), vec![0x0C, value as u8]))
+        .collect();
+    let batch = ColumnBatch::new(vec![Column::variant(values)]).expect("バッチは正しい");
+    encoder.append_batch(&batch).expect("追加できる");
+    encoder.finish().expect("終了できる");
+    let file = encoder.drain();
+    let reader = ParquetReader::new(&file).expect("読める");
+
+    // 辞書ページは 8 KiB で maxPageBytes には収まるが、2,000 行分を複写すると
+    // maxDecodedBytes を大きく超える。複写前に拒否されることを確かめる
+    let error = reader
+        .read_columns(&["payload"], &ReadLimits::new(2_000, 1024, 1024 * 1024))
+        .expect_err("拒否される");
+    assert!(
+        matches!(error, Error::DecodedBytesLimitExceeded { limit: 1024 }),
+        "実際のエラー={error:?}"
+    );
+}
+
+/// 辞書の予算は、実際に参照されたエントリの長さで数える。
+///
+/// 最大エントリ長を全行に掛けると、1 行だけ長いメタデータを持つファイルを
+/// 不当に拒否してしまう。
+#[test]
+fn dictionary_budget_uses_actual_referenced_entries() {
+    let schema =
+        Schema::new(vec![Field::new("payload", DataType::Variant)]).expect("スキーマは正しい");
+    let mut encoder = ParquetEncoder::new(schema, EncoderOptions::default());
+    let large = vec![0u8; 8 * 1024];
+    let small = vec![0u8; 10];
+    let values = (0..2_001)
+        .map(|index| {
+            VariantValue::from_encoded(
+                if index == 0 {
+                    large.clone()
+                } else {
+                    small.clone()
+                },
+                vec![0x0C, index as u8],
+            )
+        })
+        .collect();
+    let batch = ColumnBatch::new(vec![Column::variant(values)]).expect("バッチは正しい");
+    encoder.append_batch(&batch).expect("追加できる");
+    encoder.finish().expect("終了できる");
+    let file = encoder.drain();
+    let reader = ParquetReader::new(&file).expect("読める");
+
+    // 実際の推定値は 1 MiB 未満である。最大エントリ長を全行に掛けると約 15.6 MiB を
+    // 超えるため、このテストは予算の過大評価を検出する
+    let batch = reader
+        .read_columns(
+            &["payload"],
+            &ReadLimits::new(2_001, 1024 * 1024, 1024 * 1024),
+        )
+        .expect("上限内なので読める");
+    assert_eq!(batch.num_rows, 2_001);
+    assert_eq!(batch.columns[0].values.len(), 2_001);
 }
 
 /// 展開したバイト数の合計が上限を超える場合は、展開せずに拒否される。
@@ -536,7 +691,7 @@ fn decoded_bytes_limit_is_enforced() {
         .expect_err("拒否される");
     assert!(
         matches!(error, Error::DecodedBytesLimitExceeded { limit: 1 }),
-        "actual={error:?}"
+        "実際のエラー={error:?}"
     );
 }
 
@@ -594,6 +749,19 @@ fn decoded_bytes_limit_counts_string_overhead_across_row_groups() {
         .expect_err("上限を超える");
     assert!(
         matches!(error, Error::DecodedBytesLimitExceeded { limit: 3_000 }),
-        "actual={error:?}"
+        "実際のエラー={error:?}"
     );
+}
+
+/// NULL を許容するカラムは、0 行でも空の有効フラグを持つ。
+#[test]
+fn nullable_column_has_validity_for_zero_rows() {
+    let file = multi_row_group_file();
+    let reader = ParquetReader::new(&file).expect("読める");
+    let batch = reader
+        .read_columns(&["label"], &ReadLimits::new(1, 1024 * 1024, 1024 * 1024))
+        .expect("読み出せる");
+    assert_eq!(batch.num_rows, 0);
+    assert!(batch.truncated);
+    assert_eq!(batch.columns[0].validity, Some(Vec::new()));
 }

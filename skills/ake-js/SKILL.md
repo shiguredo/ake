@@ -98,6 +98,7 @@ events.appendJson('{"time":"2026-12-01T09:00:00Z","message":"hello"}');
 ## API
 
 公開しているのは、`Store`、`Table`、`JsonTable` の 3 つのクラスと、型である。
+ストアを開かずに確定済みの Parquet を読む `@shiguredo/ake/parquet` も公開している。
 
 ```typescript
 import { Store, Table, JsonTable, isStoreRetentionConflictError } from "@shiguredo/ake";
@@ -473,6 +474,9 @@ await connection.close();
 ```typescript
 import { readParquetColumns, readParquetFooter } from "@shiguredo/ake/parquet";
 
+// 既に取得済みの File または Blob
+declare const file: File;
+
 const footer = await readParquetFooter(file);
 console.log(footer.numRows, footer.columns);
 
@@ -484,9 +488,9 @@ const result = await readParquetColumns(file, {
 console.log(result.numRows, result.columns);
 ```
 
-- `readParquetFooter(source)` は Footer だけを読む。`Blob` の場合は末尾だけを読む
+- `readParquetFooter(source)` は Footer だけを読む。`Blob` の場合は末尾の Footer と先頭の Magic Bytes だけを読む
 - `numRows(source)` は行数だけを返す
-- `readParquetColumns(source, options)` は指定した列だけを返す。`columns` を省略するとすべての列を読む
+- `readParquetColumns(source, options)` は指定した列だけを返す。`columns` を省略するとすべての列を読むが、VARIANT のカラムがある場合は `unsupportedColumn` になる
 - `values` は型ごとの配列である。`timestamp` は UTC マイクロ秒の `BigInt64Array`、`boolean` は 0/1 の `Uint8Array`
 - `maxRows` は行グループの境界で打ち切る。`truncated` で打ち切りを判別できる
 - 読めるのは ake が書いた形の Parquet だけである。VARIANT は Footer には現れるが、列としては読めない

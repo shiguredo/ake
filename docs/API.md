@@ -1,9 +1,10 @@
 # Ake の API リファレンス
 
-Ake は、ブラウザでアプリのデータを追記し、Parquet として永続化し、DuckDB で分析するためのストアである。公開 API は 2 層に分かれる。
+Ake は、ブラウザでアプリのデータを追記し、Parquet として永続化し、DuckDB で分析するためのストアである。公開 API は 3 つのエントリポイントに分かれる。
 
 - 高レベル `@shiguredo/ake`: 通常の利用者向け。テーブルの書き込みとスナップショットの読み取りに、内部のパスは必要ない
 - 低レベル `@shiguredo/ake/api`: パーティションの幅、起動時の時計、I/O、コンパクションを細かく制御したい利用者向け
+- 独立 `@shiguredo/ake/parquet`: ストアを開かずに、確定済みの Parquet の Footer と列を読む
 
 ## 高レベル `@shiguredo/ake`
 
@@ -137,12 +138,16 @@ import {
   timestampToDate,
 } from "@shiguredo/ake/parquet";
 
+// 既に取得済みの File または Blob
+declare const file: Blob;
+
 // Footer だけを読む。ファイル全体をメモリに載せない
 const footer = await readParquetFooter(file);
 console.log(footer.numRows, footer.columns);
 
 // 行数だけを読む
 const rows = await numRows(file);
+console.log(rows);
 
 // 指定した列だけを読む。指定しなかった列は展開しない
 const result = await readParquetColumns(file, {
@@ -153,7 +158,10 @@ const result = await readParquetColumns(file, {
 
 for (const column of result.columns) {
   if (column.type === "timestamp") {
-    console.log(column.name, timestampToDate(column.values[0]));
+    const first = column.values[0];
+    if (first !== undefined) {
+      console.log(column.name, timestampToDate(first));
+    }
   }
 }
 ```
@@ -162,7 +170,7 @@ for (const column of result.columns) {
 
 Footer のメタデータだけを読み、行数、行グループ数、行グループごとの行数、カラムの定義を返す。`source` が `Blob` の場合は、末尾の Footer と先頭の Magic Bytes だけを読む。ファイル全体をメモリに載せない。
 
-`options.maxFooterBytes` は Footer のメタデータのバイト数の上限である。既定は 1 MiB。`options.signal` で読み取りを中断できる。
+`options.maxFooterBytes` は Footer のメタデータのバイト数の上限である。既定は 16 MiB。`options.signal` で読み取りを中断できる。
 
 `rowGroupRows` は行グループごとの行数である。`readParquetColumns` で `columns` を空にした場合も、この値を使って行グループの境界で行数を打ち切る。
 
@@ -176,9 +184,11 @@ Footer から行数だけを返す。`readParquetFooter` の糖衣である。
 
 - `columns` を省略すると、すべてのカラムを読む。VARIANT のカラムがある場合は、`kind` が `unsupportedColumn` の `ParquetReadError` を返す。読むカラムを明示すれば、VARIANT を避けて読める。
 - `columns` に存在しない名前を指定すると、`kind` が `unknownColumn` の `ParquetReadError` を返す。
+- `columns` に同じ名前を複数回指定した場合は、最初の 1 つだけを返す。
 - `maxRows` は読み出す行数の上限である。既定は 1,000,000 行。行グループの境界で打ち切るため、最初の行グループが上限を超える場合は 1 行も読まずに `truncated: true` を返すことがある。
 - `maxDecodedBytes` は 1 ファイルで読み出した値が占める推定バイト数の合計の上限である。既定は 256 MiB。ページの展開後のサイズではなく、文字列やバイト列の管理領域も含む。
-- `maxPageBytes` は 1 ページの展開後のバイト数の上限である。既定は 16 MiB。
+- `maxPageBytes` は 1 ページの展開後のバイト数の上限である。既定は 16 MiB。既定値は既定のローグループ (256 KiB) を前提とする。より大きなバッチや `rowGroupTargetBytes` を使う場合は、書き込み側の最大ページ以上に上げる。
+- `maxFooterBytes` は Footer のメタデータのバイト数の上限である。既定は 16 MiB。`readParquetColumns` と `numRows` でも使う。
 - `maxBytes` はファイル全体のバイト数の上限である。既定は 128 MiB。上限を超える場合は、`kind` が `tooLarge` の `ParquetReadError` を返す。ファイルは JavaScript と Wasm の両方に保持されるため、実際のメモリはその約 2 倍になる。
 - `signal` は読み取りのフェーズでだけ尊重する。Wasm のデコードは中断できない。
 
@@ -215,7 +225,7 @@ VARIANT のカラムは、初期実装では列として読めない。Footer �
 
 ### `timestampToDate(microseconds)`
 
-UTC のマイクロ秒を `Date` にする。`Date` はミリ秒までしか表せないため、マイクロ秒未満は切り捨てられる。
+UTC のマイクロ秒を `Date` にする。`Date` はミリ秒までしか表せないため、1 ms 未満は過去側へ切り下げられる。
 
 ## 低レベル `@shiguredo/ake/api`
 

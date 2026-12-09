@@ -92,6 +92,10 @@ pub(super) struct Compaction {
 enum Rejection {
     /// 元のセグメントを読めない (壊れている、対応していない形である、行数が多すぎる)。
     Unreadable,
+    /// 書き直しの途中で、元のセグメントの行を読み切れなかった。
+    ///
+    /// 追加済みの行があるかもしれないため、手前までを公開せずにコンパクション全体を中止する。
+    Partial,
     /// 元のセグメントのスキーマが、それまでに読んだものと違う。
     SchemaMismatch,
     /// 書き直しを続けられない。
@@ -348,13 +352,14 @@ impl Engine {
                 }
             }
             Err(rejection) => {
-                // 行を書き直し終えたセグメントが 2 つ以上あれば、そこまでをまとめる
+                // 行を書き直し終えたセグメントが 2 つ以上あり、Partial / Fatal でなければ
+                // そこまでをまとめる
                 let enough = compaction.consumed >= MIN_SEGMENTS;
                 // 同じ組み合わせを選び直さないよう、原因になったセグメントを対象から外す。
                 // スキーマが違う場合は、どちらのセグメントも読めるため、手前のほうを外す。
                 // 手前までをまとめる場合は、まとめた後のセグメントを外す
                 let skipped = match rejection {
-                    Rejection::Unreadable => {
+                    Rejection::Unreadable | Rejection::Partial => {
                         Some(compaction.inputs[compaction.consumed].path.clone())
                     }
                     Rejection::SchemaMismatch if enough => {
@@ -369,7 +374,7 @@ impl Engine {
                 {
                     self.revisit_compaction_partition(compaction.inputs[0].partition_start_ms);
                 }
-                if !matches!(rejection, Rejection::Fatal) && enough {
+                if !matches!(rejection, Rejection::Fatal | Rejection::Partial) && enough {
                     compaction.inputs.truncate(compaction.consumed);
                     self.compaction = Some(compaction);
                     self.seal_compaction();
@@ -385,7 +390,7 @@ impl Engine {
     /// 元のセグメント 1 つ分のバイト列を読み、行を書き直す先へ追加する。
     ///
     /// エラーを返した場合、書き直す先には、このセグメントの行は 1 つも追加されていない。
-    /// ただし [`Rejection::Fatal`] の場合は、この限りではない。
+    /// ただし [`Rejection::Partial`] と [`Rejection::Fatal`] の場合は、この限りではない。
     fn consume_compaction_input(
         &mut self,
         compaction: &mut Compaction,
@@ -399,16 +404,6 @@ impl Engine {
         {
             return Err(Rejection::SchemaMismatch);
         }
-        // 途中で読めなくなった場合に、一部の行だけを追加してしまわないよう、先にすべて読む
-        let mut batches = Vec::new();
-        for index in 0..reader.num_row_groups() {
-            batches.push(
-                reader
-                    .read_row_group(index, MAX_ROW_GROUP_ROWS)
-                    .map_err(|_| Rejection::Unreadable)?,
-            );
-        }
-
         let mut encoder = match compaction.encoder.take() {
             Some(encoder) => encoder,
             None => {
@@ -416,9 +411,20 @@ impl Engine {
                 ParquetEncoder::new(reader.schema().clone(), self.config.encoder)
             }
         };
-        let result = self.append_compaction_batches(compaction, &mut encoder, &batches);
+        // 1 ローグループずつ読み、すぐに書き直し先へ追加する。途中で失敗しても、
+        // 書き直したファイルは公開前なので、行が一部だけ公開されることはない。
+        for index in 0..reader.num_row_groups() {
+            let batch = reader
+                .read_row_group(index, MAX_ROW_GROUP_ROWS)
+                .map_err(|_| Rejection::Partial)?;
+            self.append_compaction_batches(
+                compaction,
+                &mut encoder,
+                core::slice::from_ref(&batch),
+            )?;
+        }
         compaction.encoder = Some(encoder);
-        result
+        Ok(())
     }
 
     /// 読み戻したバッチを、書き直す先のエンコーダーへ追加する。

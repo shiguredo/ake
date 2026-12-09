@@ -448,6 +448,8 @@ engine.append(table, &batch.finish(), now_monotonic_ms)?;
   - 元のセグメントを読み (`Action::Read`)、行を 1 つのセグメントへ書き直す。ローグループと圧縮もまとまる
   - 書き直したセグメントは、まとめた連番の範囲を名前に持つ (`000002-000005.parquet`)
   - 書き直したセグメントを公開した後に、元のセグメントの削除を依頼する
+- 読み込み方
+  - 元のセグメントは 1 ローグループずつ読み、書き直し先へ追加する。途中で失敗した場合は、公開前の出力を破棄するため、行が一部だけ公開されることはない
 - 途中で終了した場合
   - 公開する前に終了した場合は、元のセグメントがそのまま残る
   - 公開した後、元のセグメントを削除し終える前に終了した場合は、次の起動で削除を依頼する。範囲つきの名前から、置き換え済みであることが分かる
@@ -475,7 +477,8 @@ for index in 0..reader.num_row_groups() {
 ```
 
 - `bytes` は、ファイルの全体である
-- `read_row_group()` は、行数に比例したメモリを使う。壊れたファイルで大量のメモリを確保しないよう、行数の上限を呼び出し側が決める
+- `read_row_group()` は、行数に比例したメモリを使う。壊れたファイルで大量のメモリを確保しないよう、行数の上限を呼び出し側が決める。1 ページ 1.5 GiB、読み出した値の推定バイト数 3 GiB を超える場合はエラーになる
+- Footer のサイズも制限したい場合は、`ParquetReader::new_with_footer_limit()` を使う
 - NULL を許容するカラムは、NULL の行がなくても有効フラグを持つ
 
 Footer だけを読みたい場合と、指定したカラムだけを読みたい場合は、次の API を使う。
@@ -484,7 +487,7 @@ Footer だけを読みたい場合と、指定したカラムだけを読みた�
 use ake::parquet::reader::{ReadLimits, read_footer};
 
 // ファイルの末尾と、ファイル全体の長さから Footer を読む
-let footer = read_footer(&tail, file_len, 1 << 20)?;
+let footer = read_footer(&tail, file_len, 16 << 20)?;
 println!("rows: {}", footer.num_rows());
 
 // 指定したカラムだけを読む
@@ -499,7 +502,7 @@ for column in &batch.columns {
 
 - `read_footer()` はデータ本体を読まない。`tail` はファイルの末尾で、Footer のメタデータと末尾 8 バイトを含む
 - `read_columns()` は `ProjectedBatch` を返す。カラム名・型・NULL の許容・値・有効フラグを持つ
-- `ReadLimits` の `max_rows` は行グループの境界で打ち切る。`ProjectedBatch::truncated` で判別できる
+- `ReadLimits` の `max_rows` は行グループの境界で打ち切る。`ProjectedBatch` の `truncated` フィールドで判別できる
 - `max_decoded_bytes` は 1 ファイルで読み出した値が占める推定バイト数の合計、`max_page_bytes` は 1 ページの展開後のバイト数の上限である
 
 ## Parquet を直接エンコードする
@@ -604,6 +607,10 @@ tables/<テーブル名>/partition_ms=<ms>/partition_start_ms=<epoch_ms>/000002-
 | `UnsupportedFile` | 読もうとしたファイルが対応していない形である |
 | `TooManyRows` | 読もうとした row group の行数が上限を超えている |
 | `RowGroupOutOfRange` | 存在しない row group を指定した |
+| `UnknownColumn` | 存在しないカラム名を読もうとした |
+| `FooterSizeLimitExceeded` | Footer のメタデータが読み取りの上限を超えている |
+| `PageTooLarge` | ページの展開後のサイズが上限を超えている |
+| `DecodedBytesLimitExceeded` | 読み出した値の推定バイト数が上限を超えている |
 
 ## そのほかの対応していないもの
 

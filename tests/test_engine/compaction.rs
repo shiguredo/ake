@@ -352,6 +352,43 @@ fn unreadable_segment_is_skipped() {
     );
 }
 
+/// Footer は読めるが、Data Page が壊れているセグメントでは、全体を中止する。
+#[test]
+fn corrupted_data_page_aborts_compaction() {
+    let mut storage = MemoryStorage::new();
+    {
+        let (mut engine, mut written) = ready_engine(EngineConfig::new());
+        let table = engine.create_table("clock", schema()).expect("作成できる");
+        for _ in 0..5 {
+            seal_one(&mut engine, &mut written, table, 1);
+        }
+        storage.files = written.files;
+    }
+    let broken = "tables/clock/partition_ms=3600000/partition_start_ms=0/000003.parquet";
+    let bytes = storage.files.get_mut(broken).expect("壊すファイルがある");
+    // Footer と末尾の Magic Bytes は残し、Data Page の先頭付近だけを壊す
+    bytes[8] ^= 0xFF;
+
+    let mut engine = Engine::new(EngineConfig::new()).expect("設定は正しい");
+    storage.run(&mut engine);
+    notifications(&mut engine);
+    let inputs = engine.segments().to_vec();
+
+    assert_eq!(engine.compact(), Ok(true));
+    storage.run(&mut engine);
+    assert!(!engine.is_compacting());
+    assert_eq!(engine.segments(), inputs);
+    assert!(matches!(
+        notifications(&mut engine).as_slice(),
+        [Notification::CompactionFailed { skipped: Some(path) }]
+            if path == broken
+    ));
+    assert_eq!(
+        storage.files.keys().collect::<Vec<_>>(),
+        inputs.iter().map(|input| &input.path).collect::<Vec<_>>()
+    );
+}
+
 /// 先頭のセグメントが読めない場合は、何も書かずに中止し、次からはその後ろをまとめる。
 #[test]
 fn unreadable_first_segment_aborts_without_writing() {

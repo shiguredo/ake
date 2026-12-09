@@ -193,6 +193,70 @@ impl Values {
             }
         }
     }
+
+    /// 先頭から `start` 個を除いた値の、メモリ上の概算サイズ (バイト) を返す。
+    ///
+    /// ページを復号するたびに、そのページで増えた分だけを数えるために使う。
+    /// `start` は値の個数以下でなければならない。
+    pub(crate) fn estimated_bytes_since(&self, start: usize) -> usize {
+        match self {
+            Values::Boolean(values) => core::mem::size_of_val(&values[start..]),
+            Values::Int32(values) => core::mem::size_of_val(&values[start..]),
+            Values::Int64(values) => core::mem::size_of_val(&values[start..]),
+            Values::Float32(values) => core::mem::size_of_val(&values[start..]),
+            Values::Float64(values) => core::mem::size_of_val(&values[start..]),
+            Values::Timestamp(values) => core::mem::size_of_val(&values[start..]),
+            Values::Binary(values) => {
+                let slice = &values[start..];
+                slice
+                    .iter()
+                    .fold(core::mem::size_of_val(slice), |total, value| {
+                        total.saturating_add(value.len())
+                    })
+            }
+            Values::String(values) => {
+                let slice = &values[start..];
+                slice
+                    .iter()
+                    .fold(core::mem::size_of_val(slice), |total, value| {
+                        total.saturating_add(value.len())
+                    })
+            }
+            Values::Variant(values) => {
+                let slice = &values[start..];
+                slice
+                    .iter()
+                    .fold(core::mem::size_of_val(slice), |total, value| {
+                        total
+                            .saturating_add(value.metadata.len())
+                            .saturating_add(value.value.len())
+                    })
+            }
+        }
+    }
+
+    /// 1 ページを復号する前に見積もる、値と有効フラグの最大バイト数を返す。
+    ///
+    /// `page_bytes` はページの展開後のバイト数である。可変長の値は、値ごとの
+    /// 管理領域とページ本体の両方を見込む。
+    pub(crate) fn page_estimated_bytes(&self, num_values: usize, page_bytes: usize) -> usize {
+        match self {
+            Values::Boolean(_) => num_values,
+            Values::Int32(_) | Values::Float32(_) => num_values.saturating_mul(4),
+            Values::Int64(_) | Values::Float64(_) | Values::Timestamp(_) => {
+                num_values.saturating_mul(8)
+            }
+            Values::Binary(_) => num_values
+                .saturating_mul(core::mem::size_of::<Vec<u8>>())
+                .saturating_add(page_bytes),
+            Values::String(_) => num_values
+                .saturating_mul(core::mem::size_of::<String>())
+                .saturating_add(page_bytes),
+            Values::Variant(_) => num_values
+                .saturating_mul(core::mem::size_of::<VariantValue>())
+                .saturating_add(page_bytes),
+        }
+    }
 }
 
 /// 1 つのカラムのデータ。

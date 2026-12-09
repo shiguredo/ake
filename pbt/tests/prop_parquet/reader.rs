@@ -9,7 +9,7 @@ use ake::parquet::column::{Column, ColumnBatch};
 use ake::parquet::compression::Compression;
 use ake::parquet::encoder::{EncoderOptions, ParquetEncoder};
 use ake::parquet::error::Error;
-use ake::parquet::reader::{ParquetReader, ReadLimits};
+use ake::parquet::reader::{ParquetReader, ReadLimits, read_footer};
 use ake::parquet::schema::{DataType, Field, Schema};
 use pbt::parquet_reader::{self, Cell};
 
@@ -110,6 +110,20 @@ fn prop_reader_restores_what_the_encoder_wrote() -> noprop::TestResult {
         assert_eq!(reader.num_row_groups(), expected.len());
         let total_rows: usize = expected.iter().map(|row_group| row_group[0].len()).sum();
         assert_eq!(reader.num_rows(), total_rows as u64);
+
+        // Footer だけを読んでも、Reader と同じスキーマと行グループの行数になる
+        let footer = read_footer(&bytes, bytes.len() as u64, 1024 * 1024)?;
+        assert_eq!(footer.schema(), reader.schema());
+        assert_eq!(footer.num_rows(), reader.num_rows());
+        let expected_rows: Vec<u64> = expected
+            .iter()
+            .map(|row_group| row_group[0].len() as u64)
+            .collect();
+        assert_eq!(footer.row_group_rows(), expected_rows.as_slice());
+        let footer_start = bytes.len() - 8 - footer.footer_bytes();
+        let footer_from_tail =
+            read_footer(&bytes[footer_start..], bytes.len() as u64, 1024 * 1024)?;
+        assert_eq!(footer_from_tail, footer);
 
         // 読み戻した内容を、1 つのローグループとして書き直す
         let mut rewriter = ParquetEncoder::new(reader.schema().clone(), options);

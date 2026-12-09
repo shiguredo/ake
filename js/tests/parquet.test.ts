@@ -23,7 +23,25 @@ import {
 import type { ColumnData, FieldDefinition } from "../src/schema.ts";
 import { MemoryStorage } from "../src/storage/memory.ts";
 import type { EngineOptions } from "../src/wasm.ts";
-import { ensureWasmForParquet, wasmReady } from "../src/wasm.ts";
+import { ensureWasmForParquet, wasmParquetFooter, wasmReady } from "../src/wasm.ts";
+
+/** 非同期の処理が投げた例外を取り出す */
+async function captureRejection(body: () => Promise<unknown>): Promise<unknown> {
+  try {
+    await body();
+    return undefined;
+  } catch (error) {
+    return error;
+  }
+}
+
+/** 例外が DOMException であることを確かめて返す */
+function asDomException(error: unknown): DOMException {
+  if (!(error instanceof DOMException)) {
+    throw new TypeError("DOMException を期待した");
+  }
+  return error;
+}
 
 /** 書き込むファイルのスキーマ */
 const FIELDS: readonly FieldDefinition[] = [
@@ -239,6 +257,44 @@ test("列を指定しない場合も行数の境界が揃う", async () => {
   assert.equal(result.numRows, 0);
   assert.isTrue(result.truncated);
   assert.deepEqual(result.columns, []);
+  assert.isTrue(
+    await expectParquetError(
+      () => readParquetColumns(file, { columns: [], maxBytes: 1 }),
+      isTooLargeParquetError,
+    ),
+  );
+});
+
+/** Blob と ArrayBuffer からも、列を読める */
+test("Blob と ArrayBuffer から列を読める", async () => {
+  await ensureTestWasm();
+  const file = await buildFile();
+  const blobResult = await readParquetColumns(new Blob([file]), { columns: ["value"] });
+  assert.equal(blobResult.columns[0]?.type, "int64");
+  assert.deepEqual(blobResult.columns[0]?.values, BigInt64Array.of(1n, 2n, -(2n ** 63n)));
+
+  const buffer = file.buffer.slice(file.byteOffset, file.byteOffset + file.byteLength);
+  const bufferResult = await readParquetColumns(buffer, { columns: ["value"] });
+  assert.equal(bufferResult.columns[0]?.type, "int64");
+  assert.deepEqual(bufferResult.columns[0]?.values, BigInt64Array.of(1n, 2n, -(2n ** 63n)));
+});
+
+/** columns を省略すると、読める列をすべて読む */
+test("columns を省略すると全カラムを読む", async () => {
+  await ensureTestWasm();
+  const file = await buildFile();
+  const result = await readParquetColumns(file);
+  assert.equal(result.columns.length, FIELDS.length);
+});
+
+/** signal が中断済みなら、読み取りを開始しない */
+test("中断済みの signal では読み取らない", async () => {
+  await ensureTestWasm();
+  const file = await buildFile();
+  const error = asDomException(
+    await captureRejection(() => readParquetColumns(file, { signal: AbortSignal.abort() })),
+  );
+  assert.equal(error.name, "AbortError");
 });
 
 /** 行数の上限は、行グループの境界で打ち切る */
@@ -308,6 +364,15 @@ test("読み取りの上限を超えると拒否される", async () => {
   );
 });
 
+/** wasm32 でも 4 GiB を超えるファイル長を u64 として扱える */
+test("4 GiB を超えるファイル長でも Footer の解析に進む", async () => {
+  await ensureTestWasm();
+  const file = await buildFile();
+  // 実ファイルの前に 4 GiB の余白があるものとして、Footer だけを解析する
+  const json = wasmParquetFooter(file, 2n ** 32n + BigInt(file.length), 16 * 1024 * 1024);
+  assert.include(json, '"numRows":"3"');
+});
+
 /** VARIANT は Footer には現れるが、列としては読めない */
 test("VARIANT のカラムは明示しない限り読まない", async () => {
   await ensureTestWasm();
@@ -328,6 +393,8 @@ test("VARIANT のカラムは明示しない限り読まない", async () => {
   const expectedMicros = BigInt(Date.parse("2026-01-02T03:04:05Z")) * 1000n;
   assert.deepEqual(recordedAt.values, BigInt64Array.of(expectedMicros));
   assert.equal(timestampToDate(expectedMicros).toISOString(), "2026-01-02T03:04:05.000Z");
+  assert.equal(timestampToDate(-1n).getTime(), -1);
+  assert.equal(timestampToDate(-1500n).getTime(), -2);
 
   // すべてのカラムを読む場合は、VARIANT を読めないことを明示的に知らせる
   assert.isTrue(
