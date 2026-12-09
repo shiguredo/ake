@@ -1,0 +1,358 @@
+// Parquet の読み取り API の単体テスト。
+//
+// エンジンが書いた実際の Parquet ファイルを読み、Footer、列射影、NULL、上限、
+// エラーの種類を確かめる。Blob と ArrayBuffer の経路もここで確かめる。
+
+import { readFile } from "node:fs/promises";
+
+import { assert, test } from "vite-plus/test";
+
+import { EngineRunner } from "../src/engine.ts";
+import type { JsonColumnDefinition } from "../src/json.ts";
+import {
+  isInvalidParquetError,
+  isTooLargeParquetError,
+  isUnknownParquetColumnError,
+  isUnsupportedParquetColumnError,
+  isUnsupportedParquetError,
+  numRows,
+  readParquetColumns,
+  readParquetFooter,
+  timestampToDate,
+} from "../src/parquet/index.ts";
+import type { ColumnData, FieldDefinition } from "../src/schema.ts";
+import { MemoryStorage } from "../src/storage/memory.ts";
+import type { EngineOptions } from "../src/wasm.ts";
+import { ensureWasmForParquet, wasmReady } from "../src/wasm.ts";
+
+/** 書き込むファイルのスキーマ */
+const FIELDS: readonly FieldDefinition[] = [
+  { name: "value", type: "int64", nullable: false },
+  { name: "label", type: "string", nullable: true },
+  { name: "flag", type: "boolean", nullable: false },
+  { name: "raw", type: "binary", nullable: false },
+  { name: "small", type: "int32", nullable: false },
+  { name: "ratio32", type: "float32", nullable: false },
+  { name: "ratio64", type: "float64", nullable: false },
+];
+
+/** スキーマに合う 3 行分のデータ */
+function sampleColumns(): ColumnData[] {
+  return [
+    { type: "int64", values: BigInt64Array.of(1n, 2n, -(2n ** 63n)) },
+    // 2 行目は NULL である。NULL の行の値は保存されない
+    { type: "string", values: ["audio", "", "データ"], validity: Uint8Array.of(1, 0, 1) },
+    { type: "boolean", values: Uint8Array.of(1, 0, 1) },
+    {
+      type: "binary",
+      values: [Uint8Array.of(), Uint8Array.of(0, 255), Uint8Array.of(1)],
+    },
+    { type: "int32", values: Int32Array.of(-1, 0, 2_147_483_647) },
+    { type: "float32", values: Float32Array.of(0.5, -0, Number.POSITIVE_INFINITY) },
+    { type: "float64", values: Float64Array.of(1e-6, Number.NaN, -0) },
+  ];
+}
+
+/** テスト用のエンジンの設定を作る */
+function options(): EngineOptions {
+  return {
+    partitionMs: 3_600_000,
+    initialClock: { wallMs: 0, monotonicMs: 0 },
+    rowGroupTargetBytes: 256 * 1024,
+    rowGroupIntervalMs: 5000,
+    segmentMaxBytes: 32 * 1024 * 1024,
+    segmentIntervalMs: 300_000,
+    maxPendingIoBytes: 16 * 1024 * 1024,
+    compactionMinSegments: 0,
+    compression: "zstd",
+    statistics: true,
+  };
+}
+
+/** ビルド済みの Wasm を読み込む */
+async function loadWasm(): Promise<Uint8Array<ArrayBuffer>> {
+  const bytes = await readFile(new URL("../src/wasm/ake_wasm_bg.wasm", import.meta.url));
+  return new Uint8Array(bytes);
+}
+
+/** Parquet の読み取り API が使う Wasm のインスタンスを準備する */
+let wasmInitialization: Promise<void> | undefined;
+async function ensureTestWasm(): Promise<void> {
+  wasmInitialization ??= (async (): Promise<void> => {
+    if (!wasmReady()) {
+      await ensureWasmForParquet(await loadWasm());
+    }
+  })();
+  await wasmInitialization;
+}
+
+/** エンジンで Parquet ファイルを 1 つ書き、そのバイト列を返す */
+async function buildFile(): Promise<Uint8Array<ArrayBuffer>> {
+  const storage = new MemoryStorage();
+  const { runner } = await EngineRunner.start(await loadWasm(), storage, options(), {
+    onSegmentFailed: (path) => {
+      assert.fail(`セグメントが破棄された: ${path}`);
+    },
+  });
+  try {
+    runner.createTable("test", FIELDS);
+    assert.equal(runner.append("test", sampleColumns(), 0), "ok");
+    await runner.commit();
+  } finally {
+    await runner.close();
+  }
+  const [path] = storage.files.keys();
+  if (path === undefined) {
+    assert.fail("Parquet ファイルが書き出されなかった");
+  }
+  const stored = storage.files.get(path);
+  if (stored === undefined) {
+    assert.fail(`Parquet ファイルの中身が無い: path=${path}`);
+  }
+  return new Uint8Array(stored);
+}
+
+/** JSON テーブルから、VARIANT と TIMESTAMP を持つファイルを作る */
+async function buildJsonFile(): Promise<Uint8Array<ArrayBuffer>> {
+  const columns: readonly JsonColumnDefinition[] = [
+    { name: "recorded_at", key: "at", type: "timestampRfc3339", nullable: false },
+  ];
+  const storage = new MemoryStorage();
+  const { runner } = await EngineRunner.start(await loadWasm(), storage, options(), {
+    onSegmentFailed: (path) => {
+      assert.fail(`セグメントが破棄された: ${path}`);
+    },
+  });
+  try {
+    runner.createJsonTable("events", columns, "payload");
+    runner.appendJson("events", ['{"at":"2026-01-02T03:04:05Z","value":1}'], 0);
+    await runner.commit();
+  } finally {
+    await runner.close();
+  }
+  const [path] = storage.files.keys();
+  if (path === undefined) {
+    assert.fail("JSON の Parquet ファイルが書き出されなかった");
+  }
+  const stored = storage.files.get(path);
+  if (stored === undefined) {
+    assert.fail(`JSON の Parquet ファイルの中身が無い: path=${path}`);
+  }
+  return new Uint8Array(stored);
+}
+
+/** 非同期の処理が、期待した種類の Parquet のエラーになることを確かめる */
+async function expectParquetError(
+  action: () => Promise<unknown>,
+  predicate: (error: unknown) => boolean,
+): Promise<boolean> {
+  try {
+    await action();
+    return false;
+  } catch (error) {
+    return predicate(error);
+  }
+}
+
+/** Footer だけを読むと、行数とカラムの定義が返る */
+test("Footer から行数とカラムの定義を読める", async () => {
+  await ensureTestWasm();
+  const file = await buildFile();
+  const footer = await readParquetFooter(file);
+  assert.equal(footer.numRows, 3);
+  assert.equal(footer.numRowGroups, 1);
+  assert.deepEqual(footer.rowGroupRows, [3]);
+  assert.isAbove(footer.footerBytes, 0);
+  assert.deepEqual(
+    footer.columns.map((column) => [column.name, column.type, column.nullable]),
+    [
+      ["value", "int64", false],
+      ["label", "string", true],
+      ["flag", "boolean", false],
+      ["raw", "binary", false],
+      ["small", "int32", false],
+      ["ratio32", "float32", false],
+      ["ratio64", "float64", false],
+    ],
+  );
+  assert.equal(await numRows(file), 3);
+
+  // Blob と ArrayBuffer も受け付ける
+  const blobFooter = await readParquetFooter(new Blob([file]));
+  assert.equal(blobFooter.numRows, 3);
+  const arrayBuffer = new Uint8Array(file).buffer;
+  const arrayBufferFooter = await readParquetFooter(arrayBuffer);
+  assert.equal(arrayBufferFooter.numRows, 3);
+});
+
+/** 指定したカラムだけが、要求した順に返る */
+test("指定したカラムだけを射影して読める", async () => {
+  await ensureTestWasm();
+  const file = await buildFile();
+  const result = await readParquetColumns(file, {
+    columns: ["label", "value", "flag", "raw"],
+  });
+  assert.equal(result.numRows, 3);
+  assert.isFalse(result.truncated);
+  assert.deepEqual(
+    result.columns.map((column) => [column.name, column.type]),
+    [
+      ["label", "string"],
+      ["value", "int64"],
+      ["flag", "boolean"],
+      ["raw", "binary"],
+    ],
+  );
+  const [label, value, flag, raw] = result.columns;
+  assert.isDefined(label);
+  assert.isDefined(value);
+  assert.isDefined(flag);
+  assert.isDefined(raw);
+  assert.deepEqual(label.values, ["audio", "", "データ"]);
+  assert.deepEqual(label.validity, Uint8Array.of(1, 0, 1));
+  assert.deepEqual(value.values, BigInt64Array.of(1n, 2n, -(2n ** 63n)));
+  assert.deepEqual(flag.values, Uint8Array.of(1, 0, 1));
+  assert.deepEqual(raw.values, [Uint8Array.of(), Uint8Array.of(0, 255), Uint8Array.of(1)]);
+});
+
+/** 数値の型ごとの値が、対応する TypedArray で返る */
+test("数値型の列を読める", async () => {
+  await ensureTestWasm();
+  const file = await buildFile();
+  const result = await readParquetColumns(file, {
+    columns: ["small", "ratio32", "ratio64"],
+  });
+  const [small, ratio32, ratio64] = result.columns;
+  assert.isDefined(small);
+  assert.isDefined(ratio32);
+  assert.isDefined(ratio64);
+  assert.deepEqual(small.values, Int32Array.of(-1, 0, 2_147_483_647));
+  assert.deepEqual(ratio32.values, Float32Array.of(0.5, -0, Number.POSITIVE_INFINITY));
+  assert.deepEqual(ratio64.values, Float64Array.of(1e-6, Number.NaN, -0));
+});
+
+/** 列を 1 つも指定しない場合も、行グループの境界で打ち切る */
+test("列を指定しない場合も行数の境界が揃う", async () => {
+  await ensureTestWasm();
+  const file = await buildFile();
+  const result = await readParquetColumns(file, { columns: [], maxRows: 2 });
+  assert.equal(result.numRows, 0);
+  assert.isTrue(result.truncated);
+  assert.deepEqual(result.columns, []);
+});
+
+/** 行数の上限は、行グループの境界で打ち切る */
+test("行数の上限で打ち切られる", async () => {
+  await ensureTestWasm();
+  const file = await buildFile();
+  // 1 つの行グループが 3 行なので、2 行の上限では 1 行も読まない
+  const result = await readParquetColumns(file, { columns: ["value"], maxRows: 2 });
+  assert.equal(result.numRows, 0);
+  assert.isTrue(result.truncated);
+});
+
+/** 存在しないカラムは、判別可能なエラーになる */
+test("存在しないカラムは拒否される", async () => {
+  await ensureTestWasm();
+  const file = await buildFile();
+  assert.isTrue(
+    await expectParquetError(
+      () => readParquetColumns(file, { columns: ["missing"] }),
+      isUnknownParquetColumnError,
+    ),
+  );
+});
+
+/** ページの展開後のサイズが上限を超える場合は拒否される */
+test("ページの上限を超えると拒否される", async () => {
+  await ensureTestWasm();
+  const file = await buildFile();
+  assert.isTrue(
+    await expectParquetError(
+      () => readParquetColumns(file, { columns: ["value"], maxPageBytes: 1 }),
+      isTooLargeParquetError,
+    ),
+  );
+});
+
+/** 壊れたファイルは InvalidParquetError になる */
+test("壊れたファイルは拒否される", async () => {
+  await ensureTestWasm();
+  const file = await buildFile();
+  const broken = new Uint8Array(file);
+  broken[0] = 0;
+  assert.isTrue(await expectParquetError(() => readParquetFooter(broken), isInvalidParquetError));
+});
+
+/** 読み取りの上限を超えた場合は TooLarge になる */
+test("読み取りの上限を超えると拒否される", async () => {
+  await ensureTestWasm();
+  const file = await buildFile();
+  assert.isTrue(
+    await expectParquetError(
+      () => readParquetFooter(file, { maxFooterBytes: 1 }),
+      isTooLargeParquetError,
+    ),
+  );
+  assert.isTrue(
+    await expectParquetError(
+      () => readParquetColumns(file, { maxBytes: 1 }),
+      isTooLargeParquetError,
+    ),
+  );
+  assert.isTrue(
+    await expectParquetError(
+      () => readParquetColumns(file, { columns: ["value"], maxDecodedBytes: 1 }),
+      isTooLargeParquetError,
+    ),
+  );
+});
+
+/** VARIANT は Footer には現れるが、列としては読めない */
+test("VARIANT のカラムは明示しない限り読まない", async () => {
+  await ensureTestWasm();
+  const file = await buildJsonFile();
+  const footer = await readParquetFooter(file);
+  assert.deepEqual(
+    footer.columns.map((column) => [column.name, column.type]),
+    [
+      ["recorded_at", "timestamp"],
+      ["payload", "variant"],
+    ],
+  );
+
+  // 読むカラムを明示すれば、TIMESTAMP は読める
+  const result = await readParquetColumns(file, { columns: ["recorded_at"] });
+  const [recordedAt] = result.columns;
+  assert.isDefined(recordedAt);
+  const expectedMicros = BigInt(Date.parse("2026-01-02T03:04:05Z")) * 1000n;
+  assert.deepEqual(recordedAt.values, BigInt64Array.of(expectedMicros));
+  assert.equal(timestampToDate(expectedMicros).toISOString(), "2026-01-02T03:04:05.000Z");
+
+  // すべてのカラムを読む場合は、VARIANT を読めないことを明示的に知らせる
+  assert.isTrue(
+    await expectParquetError(() => readParquetColumns(file), isUnsupportedParquetColumnError),
+  );
+  assert.isTrue(
+    await expectParquetError(
+      () => readParquetColumns(file, { columns: ["payload"] }),
+      isUnsupportedParquetColumnError,
+    ),
+  );
+});
+
+/** 未対応の形式は UnsupportedParquetError として判別できる */
+test("未対応の形式は判別できる", async () => {
+  await ensureTestWasm();
+  const file = await buildFile();
+  // 最初のページの種類を DATA_PAGE_V2 (3) に変える。Footer はそのままなので、
+  // Footer の読み取りは成功し、列の読み取りだけが未対応として失敗する
+  const bytes = new Uint8Array(file);
+  bytes[5] = 0x06;
+  assert.isTrue(
+    await expectParquetError(
+      () => readParquetColumns(bytes, { columns: ["value"] }),
+      isUnsupportedParquetError,
+    ),
+  );
+});

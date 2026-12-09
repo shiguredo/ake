@@ -29,6 +29,10 @@
     "./api": {
       "types": "./dist/api/index.d.ts",
       "import": "./dist/api/index.js"
+    },
+    "./parquet": {
+      "types": "./dist/parquet/index.d.ts",
+      "import": "./dist/parquet/index.js"
     }
   },
   "publishConfig": {

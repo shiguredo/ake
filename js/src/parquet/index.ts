@@ -1,0 +1,625 @@
+// ストアを開かずに、確定済みの Parquet ファイルを読む API。
+//
+// Footer だけを読む関数と、列を読む関数を分けている。Footer はファイルの末尾だけを
+// 読むため、ファイル全体をメモリに載せない。列を読む場合は、渡されたファイルの全体を
+// 読み、指定した列だけを展開する。
+
+import {
+  WasmParquetFile,
+  callWasmForParquet,
+  ensureWasmForParquet,
+  wasmParquetFooter,
+  wasmReady,
+} from "../wasm.ts";
+import wasmUrl from "../wasm/ake_wasm_bg.wasm?url";
+
+/** Parquet のカラムのデータ型 */
+export type ParquetColumnType =
+  | "boolean"
+  | "int32"
+  | "int64"
+  | "float32"
+  | "float64"
+  | "binary"
+  | "string"
+  | "timestamp"
+  | "variant";
+
+/** Footer から読み取ったカラムの情報 */
+export interface ParquetColumnInfo {
+  /** カラム名 */
+  readonly name: string;
+  /** データ型 */
+  readonly type: ParquetColumnType;
+  /** NULL を許容するかどうか */
+  readonly nullable: boolean;
+}
+
+/** Footer から読み取ったメタデータ */
+export interface ParquetFooter {
+  /** 総行数 */
+  readonly numRows: number;
+  /** 行グループの数 */
+  readonly numRowGroups: number;
+  /** 行グループごとの行数 */
+  readonly rowGroupRows: readonly number[];
+  /** Footer のメタデータのバイト数 */
+  readonly footerBytes: number;
+  /** カラムの定義 */
+  readonly columns: readonly ParquetColumnInfo[];
+}
+
+/** 読み取りの対象 */
+export type ParquetSource = Blob | ArrayBuffer | Uint8Array;
+
+/** 列を読み出すときの設定 */
+export interface ReadParquetOptions {
+  /** 読み出すカラム。省略した場合はすべてのカラムを読む */
+  readonly columns?: readonly string[];
+  /** 読み出す行数の上限。既定は 1,000,000 行 */
+  readonly maxRows?: number;
+  /** 展開するバイト数の合計の上限。既定は 256 MiB */
+  readonly maxDecodedBytes?: number;
+  /** 1 ページの展開後のバイト数の上限。既定は 16 MiB */
+  readonly maxPageBytes?: number;
+  /** Footer のメタデータのバイト数の上限。既定は 1 MiB */
+  readonly maxFooterBytes?: number;
+  /** ファイル全体のバイト数の上限。既定は 128 MiB */
+  readonly maxBytes?: number;
+  /** 読み取りの中断。読み取りのフェーズでだけ尊重する */
+  readonly signal?: AbortSignal;
+}
+
+/** 読み出したカラムの値 */
+export type ParquetColumnValues =
+  | Uint8Array
+  | Int32Array
+  | BigInt64Array
+  | Float32Array
+  | Float64Array
+  | readonly string[]
+  | readonly Uint8Array[];
+
+/** 読み出したカラム 1 つ分 */
+export interface ParquetColumnData {
+  /** カラム名 */
+  readonly name: string;
+  /** データ型 */
+  readonly type: ParquetColumnType;
+  /** 行ごとの値 */
+  readonly values: ParquetColumnValues;
+  /** 行ごとの有効フラグ。0 が NULL。NULL を許容しないカラムでは省略する */
+  readonly validity?: Uint8Array;
+}
+
+/** 列を読み出した結果 */
+export interface ParquetReadResult {
+  /** 実際に読み出した行数 */
+  readonly numRows: number;
+  /** 読み出したカラム。要求した順に並ぶ */
+  readonly columns: readonly ParquetColumnData[];
+  /** 行数の上限で打ち切ったかどうか */
+  readonly truncated: boolean;
+}
+
+/** 読み取りの既定の行数の上限 */
+const DEFAULT_MAX_ROWS = 1_000_000;
+
+/** 読み取りの既定の、展開後のバイト数の上限 */
+const DEFAULT_MAX_DECODED_BYTES = 256 * 1024 * 1024;
+
+/** 読み取りの既定の、1 ページの展開後のバイト数の上限 */
+const DEFAULT_MAX_PAGE_BYTES = 16 * 1024 * 1024;
+
+/** 読み取りの既定の、Footer のメタデータのバイト数の上限 */
+const DEFAULT_MAX_FOOTER_BYTES = 1024 * 1024;
+
+/** 読み取りの既定の、ファイル全体のバイト数の上限 */
+const DEFAULT_MAX_BYTES = 128 * 1024 * 1024;
+
+/** wasm32 の usize で表せる最大値 */
+const MAX_WASM_USIZE = 4_294_967_295;
+
+/** Parquet の読み取りで起きた失敗の種類 */
+export type ParquetErrorKind =
+  | "unsupported"
+  | "invalid"
+  | "tooLarge"
+  | "unknownColumn"
+  | "unsupportedColumn";
+
+/** Parquet を読むときに投げるエラー */
+export class ParquetReadError extends Error {
+  override readonly name = "ParquetReadError";
+  /** 失敗の種類 */
+  readonly kind: ParquetErrorKind;
+
+  constructor(kind: ParquetErrorKind, message: string, options?: ErrorOptions) {
+    super(message, options);
+    this.kind = kind;
+  }
+}
+
+/** 対応していない形式のファイルによるエラーかどうかを返す */
+export function isUnsupportedParquetError(error: unknown): error is ParquetReadError {
+  return error instanceof ParquetReadError && error.kind === "unsupported";
+}
+
+/** 壊れたファイルによるエラーかどうかを返す */
+export function isInvalidParquetError(error: unknown): error is ParquetReadError {
+  return error instanceof ParquetReadError && error.kind === "invalid";
+}
+
+/** 読み取りの上限を超えたエラーかどうかを返す */
+export function isTooLargeParquetError(error: unknown): error is ParquetReadError {
+  return error instanceof ParquetReadError && error.kind === "tooLarge";
+}
+
+/** 存在しないカラムを要求したエラーかどうかを返す */
+export function isUnknownParquetColumnError(error: unknown): error is ParquetReadError {
+  return error instanceof ParquetReadError && error.kind === "unknownColumn";
+}
+
+/** 読めないカラムを要求したエラーかどうかを返す */
+export function isUnsupportedParquetColumnError(error: unknown): error is ParquetReadError {
+  return error instanceof ParquetReadError && error.kind === "unsupportedColumn";
+}
+
+/** Footer だけを読む。ファイル全体をメモリに載せない */
+export async function readParquetFooter(
+  source: ParquetSource,
+  options: ReadParquetOptions = {},
+): Promise<ParquetFooter> {
+  const maxFooterBytes = normalizeLimit(
+    options.maxFooterBytes,
+    DEFAULT_MAX_FOOTER_BYTES,
+    "maxFooterBytes",
+  );
+  const size = sourceSize(source);
+  if (size < 12) {
+    throw new ParquetReadError("invalid", `file is too short: size=${size}`);
+  }
+  options.signal?.throwIfAborted();
+  await ensureWasm();
+
+  // Footer の前に、ファイルの先頭の Magic Bytes も確かめる
+  const head = await readSourceRange(source, 0, 4, options.signal);
+  if (!isMagic(head)) {
+    throw new ParquetReadError("invalid", "file does not start with the magic bytes");
+  }
+
+  const trailer = await readSourceRange(source, size - 8, size, options.signal);
+  if (!isMagic(trailer.subarray(4, 8))) {
+    throw new ParquetReadError("invalid", "file does not end with the magic bytes");
+  }
+  const trailerView = new DataView(trailer.buffer, trailer.byteOffset, trailer.byteLength);
+  const footerLength = trailerView.getUint32(0, true);
+  if (footerLength > maxFooterBytes) {
+    throw new ParquetReadError(
+      "tooLarge",
+      `footer size limit exceeded: size=${footerLength}, limit=${maxFooterBytes}`,
+    );
+  }
+  if (footerLength > size - 12) {
+    throw new ParquetReadError(
+      "invalid",
+      `footer length exceeds the file size: size=${footerLength}, fileSize=${size}`,
+    );
+  }
+  const footerStart = size - 8 - footerLength;
+  const tail = await readSourceRange(source, footerStart, size, options.signal);
+  let json: string;
+  try {
+    json = callWasmForParquet(() => wasmParquetFooter(tail, BigInt(size), maxFooterBytes));
+  } catch (error) {
+    throw mapWasmError(error);
+  }
+  return parseFooterJson(json);
+}
+
+/** 行数だけを返す。Footer だけを読む */
+export async function numRows(
+  source: ParquetSource,
+  options: ReadParquetOptions = {},
+): Promise<number> {
+  const footer = await readParquetFooter(source, options);
+  return footer.numRows;
+}
+
+/** 指定した列を読み出す */
+export async function readParquetColumns(
+  source: ParquetSource,
+  options: ReadParquetOptions = {},
+): Promise<ParquetReadResult> {
+  const footer = await readParquetFooter(source, options);
+  const maxRows = normalizeLimit(options.maxRows, DEFAULT_MAX_ROWS, "maxRows");
+  const maxDecodedBytes = normalizeLimit(
+    options.maxDecodedBytes,
+    DEFAULT_MAX_DECODED_BYTES,
+    "maxDecodedBytes",
+  );
+  const maxPageBytes = normalizeLimit(options.maxPageBytes, DEFAULT_MAX_PAGE_BYTES, "maxPageBytes");
+  const maxBytes = normalizeLimit(options.maxBytes, DEFAULT_MAX_BYTES, "maxBytes");
+
+  const selected = selectColumns(footer, options.columns);
+  if (selected.length === 0) {
+    // 列を読まない場合も、行数の打ち切りは行グループの境界に揃える
+    let rows = 0;
+    let truncated = false;
+    for (const rowGroupRows of footer.rowGroupRows) {
+      const nextRows = rows + rowGroupRows;
+      if (nextRows > maxRows) {
+        truncated = true;
+        break;
+      }
+      rows = nextRows;
+    }
+    return { numRows: rows, columns: [], truncated };
+  }
+
+  const bytes = await readSourceAll(source, maxBytes, options.signal);
+  await ensureWasm();
+  let file: WasmParquetFile;
+  try {
+    file = callWasmForParquet(() => new WasmParquetFile(bytes));
+  } catch (error) {
+    throw mapWasmError(error);
+  }
+  try {
+    const names = selected.map((column) => column.name);
+    callWasmForParquet(() => {
+      file.read(names, maxRows, maxDecodedBytes, maxPageBytes);
+    });
+    const readRows = file.readRows();
+    const truncated = file.truncated();
+    const columns: ParquetColumnData[] = [];
+    for (const [index, info] of selected.entries()) {
+      const validity = callWasmForParquet(() => file.takeColumnValidity(index));
+      const values = readColumnValues(file, index, info.type);
+      columns.push(
+        validity === undefined
+          ? { name: info.name, type: info.type, values }
+          : { name: info.name, type: info.type, values, validity },
+      );
+    }
+    return { numRows: readRows, columns, truncated };
+  } catch (error) {
+    throw mapWasmError(error);
+  } finally {
+    try {
+      callWasmForParquet(() => {
+        file.free();
+      });
+    } catch {
+      // 破棄の失敗で、元の読み取りエラーを隠さない
+    }
+  }
+}
+
+/** UTC のマイクロ秒を Date にする */
+export function timestampToDate(microseconds: bigint): Date {
+  return new Date(Number(microseconds / 1000n));
+}
+
+/** Wasm の準備 */
+let wasmBytes: Promise<Uint8Array<ArrayBuffer>> | undefined;
+
+/** Wasm のインスタンスを準備する */
+async function ensureWasm(): Promise<void> {
+  if (wasmReady()) {
+    await ensureWasmForParquet();
+    return;
+  }
+  wasmBytes ??= (async (): Promise<Uint8Array<ArrayBuffer>> => {
+    const response = await fetch(wasmUrl);
+    if (!response.ok) {
+      throw new Error(`wasm could not be fetched: url=${wasmUrl}, status=${response.status}`);
+    }
+    return new Uint8Array(await response.arrayBuffer());
+  })();
+  try {
+    await ensureWasmForParquet(await wasmBytes);
+  } catch (error) {
+    // 次の呼び出しでやり直せるよう、失敗した準備を捨てる
+    wasmBytes = undefined;
+    throw error;
+  }
+}
+
+/** 読み取りの対象の大きさを返す */
+function sourceSize(source: ParquetSource): number {
+  if (source instanceof Blob) {
+    return source.size;
+  }
+  return source.byteLength;
+}
+
+/** 読み取りの対象の、指定した範囲を返す */
+async function readSourceRange(
+  source: ParquetSource,
+  start: number,
+  end: number,
+  signal: AbortSignal | undefined,
+): Promise<Uint8Array> {
+  signal?.throwIfAborted();
+  if (source instanceof Blob) {
+    const buffer = await source.slice(start, end).arrayBuffer();
+    signal?.throwIfAborted();
+    return new Uint8Array(buffer);
+  }
+  if (source instanceof Uint8Array) {
+    return source.subarray(start, end);
+  }
+  return new Uint8Array(source, start, end - start);
+}
+
+/** 読み取りの対象の全体を返す */
+async function readSourceAll(
+  source: ParquetSource,
+  maxBytes: number,
+  signal: AbortSignal | undefined,
+): Promise<Uint8Array> {
+  const size = sourceSize(source);
+  if (size > maxBytes) {
+    throw new ParquetReadError(
+      "tooLarge",
+      `file size limit exceeded: size=${size}, limit=${maxBytes}`,
+    );
+  }
+  signal?.throwIfAborted();
+  if (source instanceof Blob) {
+    const buffer = await source.arrayBuffer();
+    signal?.throwIfAborted();
+    return new Uint8Array(buffer);
+  }
+  if (source instanceof Uint8Array) {
+    return source;
+  }
+  return new Uint8Array(source);
+}
+
+/** 4 バイトが Parquet の Magic Bytes かどうかを返す */
+function isMagic(bytes: Uint8Array): boolean {
+  return (
+    bytes.length === 4 &&
+    bytes[0] === 0x50 &&
+    bytes[1] === 0x41 &&
+    bytes[2] === 0x52 &&
+    bytes[3] === 0x31
+  );
+}
+
+/** 数値の上限を検証する */
+function normalizeLimit(value: number | undefined, fallback: number, name: string): number {
+  if (value === undefined) {
+    return fallback;
+  }
+  if (!Number.isSafeInteger(value) || value < 0 || value > MAX_WASM_USIZE) {
+    throw new RangeError(
+      `invalid ${name}: expected a non-negative integer within ${MAX_WASM_USIZE}, actual=${value}`,
+    );
+  }
+  return value;
+}
+
+/** 読み出すカラムを決める */
+function selectColumns(
+  footer: ParquetFooter,
+  requested: readonly string[] | undefined,
+): readonly ParquetColumnInfo[] {
+  if (requested === undefined) {
+    // すべてのカラムを読む。VARIANT は初期実装では読めないため、明示的な指定を求める
+    const unsupported = footer.columns.find((column) => column.type === "variant");
+    if (unsupported !== undefined) {
+      throw new ParquetReadError(
+        "unsupportedColumn",
+        `variant column is not supported: name=${unsupported.name}`,
+      );
+    }
+    return footer.columns;
+  }
+
+  const selected: ParquetColumnInfo[] = [];
+  for (const name of requested) {
+    const info = footer.columns.find((column) => column.name === name);
+    if (info === undefined) {
+      throw new ParquetReadError("unknownColumn", `column is unknown: name=${name}`);
+    }
+    if (info.type === "variant") {
+      throw new ParquetReadError(
+        "unsupportedColumn",
+        `variant column is not supported: name=${info.name}`,
+      );
+    }
+    if (!selected.some((column) => column.name === info.name)) {
+      selected.push(info);
+    }
+  }
+  return selected;
+}
+
+/** 列の値を、型ごとの関数で取り出す */
+function readColumnValues(
+  file: WasmParquetFile,
+  index: number,
+  type: ParquetColumnType,
+): ParquetColumnValues {
+  switch (type) {
+    case "boolean": {
+      return callWasmForParquet(() => file.takeColumnBoolean(index));
+    }
+    case "int32": {
+      return callWasmForParquet(() => file.takeColumnInt32(index));
+    }
+    case "int64": {
+      return callWasmForParquet(() => file.takeColumnInt64(index));
+    }
+    case "float32": {
+      return callWasmForParquet(() => file.takeColumnFloat32(index));
+    }
+    case "float64": {
+      return callWasmForParquet(() => file.takeColumnFloat64(index));
+    }
+    case "string": {
+      return callWasmForParquet(() => file.takeColumnString(index));
+    }
+    case "timestamp": {
+      return callWasmForParquet(() => file.takeColumnTimestamp(index));
+    }
+    case "binary": {
+      const data = callWasmForParquet(() => file.takeColumnBinary(index));
+      const lengths = callWasmForParquet(() => file.takeColumnBinaryLengths(index));
+      return splitBinary(data, lengths);
+    }
+    case "variant": {
+      throw new ParquetReadError(
+        "unsupportedColumn",
+        `variant column is not supported: index=${index}`,
+      );
+    }
+  }
+}
+
+/** 連結されたバイト列を、値ごとの長さに従って切り分ける */
+function splitBinary(data: Uint8Array, lengths: Uint32Array): Uint8Array[] {
+  const values: Uint8Array[] = [];
+  let offset = 0;
+  for (const length of lengths) {
+    const end = offset + length;
+    if (end > data.length) {
+      throw new ParquetReadError(
+        "invalid",
+        `binary lengths exceed the data: offset=${offset}, length=${length}, dataLength=${data.length}`,
+      );
+    }
+    values.push(data.subarray(offset, end));
+    offset = end;
+  }
+  if (offset !== data.length) {
+    throw new ParquetReadError(
+      "invalid",
+      `binary lengths do not match the data: consumed=${offset}, dataLength=${data.length}`,
+    );
+  }
+  return values;
+}
+
+/** Footer の JSON を検証して返す */
+function parseFooterJson(text: string): ParquetFooter {
+  const value: unknown = JSON.parse(text);
+  if (!isRecord(value)) {
+    throw new ParquetReadError("invalid", "footer is not a JSON object");
+  }
+  const numRowsText = value["numRows"];
+  if (typeof numRowsText !== "string") {
+    throw new ParquetReadError("invalid", "footer numRows is not a string");
+  }
+  const totalRows = Number(numRowsText);
+  if (!Number.isSafeInteger(totalRows) || totalRows < 0) {
+    throw new ParquetReadError(
+      "tooLarge",
+      `footer numRows is not a safe integer: value=${numRowsText}`,
+    );
+  }
+  const { numRowGroups } = value;
+  if (typeof numRowGroups !== "number" || !Number.isSafeInteger(numRowGroups) || numRowGroups < 0) {
+    throw new ParquetReadError("invalid", "footer numRowGroups is not a safe integer");
+  }
+  const rowGroupRowsValue = value["rowGroupRows"];
+  if (!Array.isArray(rowGroupRowsValue)) {
+    throw new ParquetReadError("invalid", "footer rowGroupRows is not an array");
+  }
+  const rowGroupRows: number[] = [];
+  for (const rowGroupRowsText of rowGroupRowsValue) {
+    if (typeof rowGroupRowsText !== "string") {
+      throw new ParquetReadError("invalid", "footer rowGroupRows is not a string array");
+    }
+    const rowGroupRowsCount = Number(rowGroupRowsText);
+    if (!Number.isSafeInteger(rowGroupRowsCount) || rowGroupRowsCount < 0) {
+      throw new ParquetReadError("invalid", "footer rowGroupRows is not a safe integer");
+    }
+    rowGroupRows.push(rowGroupRowsCount);
+  }
+  const { footerBytes } = value;
+  if (typeof footerBytes !== "number" || !Number.isSafeInteger(footerBytes) || footerBytes < 0) {
+    throw new ParquetReadError("invalid", "footer footerBytes is not a safe integer");
+  }
+  const columnsValue = value["columns"];
+  if (!Array.isArray(columnsValue)) {
+    throw new ParquetReadError("invalid", "footer columns is not an array");
+  }
+  const columns: ParquetColumnInfo[] = [];
+  for (const columnValue of columnsValue) {
+    if (!isRecord(columnValue)) {
+      throw new ParquetReadError("invalid", "footer column is not an object");
+    }
+    const { name } = columnValue;
+    if (typeof name !== "string") {
+      throw new ParquetReadError("invalid", "footer column name is not a string");
+    }
+    const typeValue = columnValue["type"];
+    if (typeof typeValue !== "string") {
+      throw new ParquetReadError("invalid", "footer column type is not a string");
+    }
+    const { nullable } = columnValue;
+    if (typeof nullable !== "boolean") {
+      throw new ParquetReadError("invalid", "footer column nullable is not a boolean");
+    }
+    columns.push({ name, type: parseColumnType(typeValue), nullable });
+  }
+  return { numRows: totalRows, numRowGroups, rowGroupRows, footerBytes, columns };
+}
+
+/** JSON のオブジェクトかどうかを返す */
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null;
+}
+
+/** データ型の名前を、公開する型にする */
+function parseColumnType(value: string): ParquetColumnType {
+  switch (value) {
+    case "boolean":
+    case "int32":
+    case "int64":
+    case "float32":
+    case "float64":
+    case "binary":
+    case "string":
+    case "timestamp":
+    case "variant": {
+      return value;
+    }
+    default: {
+      throw new ParquetReadError("unsupported", `unsupported column type: type=${value}`);
+    }
+  }
+}
+
+/** Wasm のエラーを、判別可能なエラーにする */
+function mapWasmError(error: unknown): ParquetReadError {
+  if (error instanceof ParquetReadError) {
+    return error;
+  }
+  const message = error instanceof Error ? error.message : String(error);
+  if (message.startsWith("unsupported parquet file:")) {
+    return new ParquetReadError("unsupported", message, { cause: error });
+  }
+  if (message.startsWith("invalid parquet file:")) {
+    return new ParquetReadError("invalid", message, { cause: error });
+  }
+  if (
+    message.startsWith("footer size limit exceeded:") ||
+    message.startsWith("page is too large:") ||
+    message.startsWith("decoded bytes limit exceeded:") ||
+    message.startsWith("row group has too many rows:")
+  ) {
+    return new ParquetReadError("tooLarge", message, { cause: error });
+  }
+  if (message.startsWith("column is unknown:")) {
+    return new ParquetReadError("unknownColumn", message, { cause: error });
+  }
+  if (message.startsWith("unexpected column type:")) {
+    return new ParquetReadError("unsupportedColumn", message, { cause: error });
+  }
+  return new ParquetReadError("invalid", message, { cause: error });
+}

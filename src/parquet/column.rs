@@ -99,7 +99,7 @@ impl Values {
     }
 
     /// 値を 1 つも持たない、指定したデータ型の並びを作る。
-    fn empty(data_type: DataType) -> Self {
+    pub(crate) fn empty(data_type: DataType) -> Self {
         match data_type {
             DataType::Boolean => Values::Boolean(Vec::new()),
             DataType::Int32 => Values::Int32(Vec::new()),
@@ -143,7 +143,7 @@ impl Values {
     /// # Panics
     ///
     /// データ型が一致しない場合はパニックする。
-    fn extend_owned(&mut self, other: Values) {
+    pub(crate) fn extend_owned(&mut self, other: Values) {
         match (self, other) {
             (Values::Boolean(values), Values::Boolean(mut other)) => values.append(&mut other),
             (Values::Int32(values), Values::Int32(mut other)) => values.append(&mut other),
@@ -164,7 +164,7 @@ impl Values {
     /// 数える。管理領域は PLAIN Encoding が値ごとに付ける 4 バイトの長さより大きいため、
     /// この値が PLAIN でエンコードした後のサイズを下回ることはない。
     /// Variant は 2 つのカラムに分けて書くが、管理領域も `Vec` 2 つ分あるため同じである。
-    fn estimated_bytes(&self) -> usize {
+    pub(crate) fn estimated_bytes(&self) -> usize {
         match self {
             Values::Boolean(values) => core::mem::size_of_val(values.as_slice()),
             Values::Int32(values) => core::mem::size_of_val(values.as_slice()),

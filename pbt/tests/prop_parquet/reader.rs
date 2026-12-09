@@ -5,11 +5,11 @@
 
 use std::cell::Cell as Counter;
 
-use ake::parquet::column::ColumnBatch;
+use ake::parquet::column::{Column, ColumnBatch};
 use ake::parquet::compression::Compression;
 use ake::parquet::encoder::{EncoderOptions, ParquetEncoder};
 use ake::parquet::error::Error;
-use ake::parquet::reader::ParquetReader;
+use ake::parquet::reader::{ParquetReader, ReadLimits};
 use ake::parquet::schema::{DataType, Field, Schema};
 use pbt::parquet_reader::{self, Cell};
 
@@ -23,6 +23,17 @@ fn extend_cells(cells: &mut [Vec<Option<Cell>>], batch: &ColumnBatch) {
     for (cells, column) in cells.iter_mut().zip(batch.columns()) {
         cells.extend(parquet_reader::cells(column));
     }
+}
+
+/// 射影して読み出したカラムを、比較用のセルの並びにする。
+fn projected_cells(column: &ake::parquet::reader::ProjectedColumn) -> Vec<Option<Cell>> {
+    let output = match &column.validity {
+        Some(validity) => Column::new(column.values.clone())
+            .with_validity(validity.clone())
+            .expect("射影した有効フラグの長さは値の長さと一致する"),
+        None => Column::new(column.values.clone()),
+    };
+    parquet_reader::cells(&output)
 }
 
 /// エンコーダーが書いたファイルを読み戻すと、追加した内容に戻る。
@@ -142,6 +153,34 @@ fn prop_reader_restores_what_the_encoder_wrote() -> noprop::TestResult {
                 count: expected.len()
             })
         );
+
+        // 射影して読んだカラムが、全カラムを読んだ結果と一致する
+        if !fields.is_empty() {
+            let selected = if fields.len() == 1 {
+                vec![0]
+            } else {
+                vec![0, fields.len() - 1]
+            };
+            let names: Vec<&str> = selected.iter().map(|index| fields[*index].name()).collect();
+            let limits = ReadLimits::new(total_rows, usize::MAX, usize::MAX);
+            let projected = reader.read_columns(&names, &limits)?;
+            assert_eq!(projected.num_rows, total_rows);
+            assert!(!projected.truncated);
+            assert_eq!(projected.columns.len(), selected.len());
+            for (column, field_index) in projected.columns.iter().zip(&selected) {
+                assert_eq!(column.name, fields[*field_index].name());
+                let merged: Vec<Option<Cell>> = expected
+                    .iter()
+                    .flat_map(|row_group| row_group[*field_index].iter().cloned())
+                    .collect();
+                assert_eq!(
+                    projected_cells(column),
+                    merged,
+                    "射影して読んだ値が一致しない: {}",
+                    column.name
+                );
+            }
+        }
 
         // 書き直したファイルを、公式の Reader が同じ内容として読める
         rewriter.finish()?;

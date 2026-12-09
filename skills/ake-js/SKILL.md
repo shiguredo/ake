@@ -27,7 +27,7 @@ description: "時雨堂の追記専用ストレージエンジン Ake のブラ�
 - 不完全なファイルを公開しない
   - Footer まで書き込んで同期した後に、確定済みの名前へ変更する
 
-検索や集計の機能は持たない。保存したファイルは、DuckDB-Wasm、DuckDB、DuckLake で読むことを想定している。
+検索や集計の機能は持たない。列の読み出しは `@shiguredo/ake/parquet` で行える。保存したファイルは、DuckDB-Wasm、DuckDB、DuckLake で読むことを想定している。
 
 ## バージョン情報
 
@@ -465,6 +465,32 @@ await connection.close();
 ```
 
 スキーマの違うファイルが混ざっている場合は、`read_parquet(..., union_by_name = true)` を指定してください。スキーマはファイルごとに決まります (「ファイルと永続化」を参照)。
+
+## ake 自身で列を読む
+
+ストアを開かずに、確定済みの Parquet から必要な列だけを読みたい場合は、`@shiguredo/ake/parquet` を使います。
+
+```typescript
+import { readParquetColumns, readParquetFooter } from "@shiguredo/ake/parquet";
+
+const footer = await readParquetFooter(file);
+console.log(footer.numRows, footer.columns);
+
+const result = await readParquetColumns(file, {
+  columns: ["kind", "timestamp_ms"],
+  maxRows: 1_000_000,
+  maxDecodedBytes: 256 * 1024 * 1024,
+});
+console.log(result.numRows, result.columns);
+```
+
+- `readParquetFooter(source)` は Footer だけを読む。`Blob` の場合は末尾だけを読む
+- `numRows(source)` は行数だけを返す
+- `readParquetColumns(source, options)` は指定した列だけを返す。`columns` を省略するとすべての列を読む
+- `values` は型ごとの配列である。`timestamp` は UTC マイクロ秒の `BigInt64Array`、`boolean` は 0/1 の `Uint8Array`
+- `maxRows` は行グループの境界で打ち切る。`truncated` で打ち切りを判別できる
+- 読めるのは ake が書いた形の Parquet だけである。VARIANT は Footer には現れるが、列としては読めない
+- エラーは `ParquetReadError` の `kind` と `isUnsupportedParquetError` などのヘルパで判別できる
 
 ## Parquet の対応範囲
 

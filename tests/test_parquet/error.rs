@@ -96,6 +96,24 @@ fn error_messages_describe_the_cause() {
             "unsupported parquet file: reason=page type is not supported",
         ),
         (
+            Error::UnknownColumn {
+                name: "missing".to_string(),
+            },
+            "column is unknown: name=\"missing\"",
+        ),
+        (
+            Error::FooterSizeLimitExceeded { size: 10, limit: 5 },
+            "footer size limit exceeded: size=10, limit=5",
+        ),
+        (
+            Error::PageTooLarge { size: 10, limit: 5 },
+            "page is too large: size=10, limit=5",
+        ),
+        (
+            Error::DecodedBytesLimitExceeded { limit: 5 },
+            "decoded bytes limit exceeded: limit=5",
+        ),
+        (
             Error::TooManyRows {
                 rows: 2000,
                 limit: 1000,

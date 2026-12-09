@@ -207,6 +207,26 @@ await connection.close();
 
 スナップショットは取得した時点の一覧です。コンパクションやリテンションのドロップの後は、最新の一覧を取り直してください。
 
+## ake 自身で読む
+
+DuckDB-Wasm を使わず、確定済みの Parquet から必要な列だけを読みたい場合は、`@shiguredo/ake/parquet` を使います。ストアを開かないため、記録中のタブがあっても読めます。
+
+```typescript
+import { readParquetColumns, readParquetFooter } from "@shiguredo/ake/parquet";
+
+// Footer だけを読む。ファイル全体をメモリに載せない
+const footer = await readParquetFooter(file);
+console.log(footer.numRows, footer.columns);
+
+// 必要な列だけを読む
+const result = await readParquetColumns(file, {
+  columns: ["kind", "timestamp_ms"],
+});
+console.log(result.numRows, result.columns);
+```
+
+読めるのは ake が書いた形の Parquet ファイルだけです。任意の Parquet ファイルを読む汎用の Reader ではありません。詳しくは [`docs/API.md`](docs/API.md) を参照してください。
+
 ## ドキュメント
 
 - [API リファレンス](docs/API.md)

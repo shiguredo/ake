@@ -852,3 +852,39 @@ export class AkeEngine {
     this.#engine.batchAddBinary(data, lengths);
   }
 }
+
+/**
+ * Parquet の読み出しで使う、生成されたバインディング。
+ *
+ * `@shiguredo/ake/parquet` から使う内部向けの輸出である。公開 API ではない。
+ */
+export {
+  ParquetFile as WasmParquetFile,
+  parquetFooter as wasmParquetFooter,
+} from "./wasm/ake_wasm.js";
+
+/** Wasm のインスタンスの準備が始まっているかを返す */
+export function wasmReady(): boolean {
+  return instantiation !== undefined;
+}
+
+/**
+ * Parquet の読み出しで使う Wasm のインスタンスを準備する
+ *
+ * `wasm` を省略した場合は、既に準備が始まっていることを前提にする。
+ */
+export async function ensureWasmForParquet(wasm?: BufferSource): Promise<void> {
+  if (wasm === undefined) {
+    if (instantiation === undefined) {
+      throw new Error("wasm is not initialized");
+    }
+    await instantiation;
+    return;
+  }
+  await instantiate(wasm);
+}
+
+/** Parquet の読み出しで使う Wasm の関数を呼ぶ */
+export function callWasmForParquet<Result>(body: () => Result): Result {
+  return call(body);
+}

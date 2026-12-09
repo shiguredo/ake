@@ -478,6 +478,30 @@ for index in 0..reader.num_row_groups() {
 - `read_row_group()` は、行数に比例したメモリを使う。壊れたファイルで大量のメモリを確保しないよう、行数の上限を呼び出し側が決める
 - NULL を許容するカラムは、NULL の行がなくても有効フラグを持つ
 
+Footer だけを読みたい場合と、指定したカラムだけを読みたい場合は、次の API を使う。
+
+```rust
+use ake::parquet::reader::{ReadLimits, read_footer};
+
+// ファイルの末尾と、ファイル全体の長さから Footer を読む
+let footer = read_footer(&tail, file_len, 1 << 20)?;
+println!("rows: {}", footer.num_rows());
+
+// 指定したカラムだけを読む
+let batch = reader.read_columns(
+    &["kind", "timestamp_ms"],
+    &ReadLimits::new(1_000_000, 256 * 1024 * 1024, 16 * 1024 * 1024),
+)?;
+for column in &batch.columns {
+    println!("{}: {:?}", column.name, column.data_type);
+}
+```
+
+- `read_footer()` はデータ本体を読まない。`tail` はファイルの末尾で、Footer のメタデータと末尾 8 バイトを含む
+- `read_columns()` は `ProjectedBatch` を返す。カラム名・型・NULL の許容・値・有効フラグを持つ
+- `ReadLimits` の `max_rows` は行グループの境界で打ち切る。`ProjectedBatch::truncated` で判別できる
+- `max_decoded_bytes` は 1 ファイルで読み出した値が占める推定バイト数の合計、`max_page_bytes` は 1 ページの展開後のバイト数の上限である
+
 ## Parquet を直接エンコードする
 
 `ake::parquet::encoder::ParquetEncoder` は、`Schema` と `EncoderOptions` から作り、`ColumnBatch` を追加して Parquet のバイト列を逐次出力する。`Engine` を使わずに Parquet を書きたい場合に使う。

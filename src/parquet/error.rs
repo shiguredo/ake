@@ -113,6 +113,30 @@ pub enum Error {
         /// 対応していないと判断した理由。
         reason: &'static str,
     },
+    /// 読み出し対象のカラム名が、スキーマに存在しない。
+    UnknownColumn {
+        /// 見つからなかったカラム名。
+        name: String,
+    },
+    /// Footer のメタデータのサイズが、読み出しの上限を超えている。
+    FooterSizeLimitExceeded {
+        /// Footer のメタデータのサイズ (バイト)。
+        size: usize,
+        /// 指定された上限 (バイト)。
+        limit: usize,
+    },
+    /// ページの展開後のサイズが、読み出しの上限を超えている。
+    PageTooLarge {
+        /// ページの展開後のサイズ (バイト)。
+        size: usize,
+        /// 指定された上限 (バイト)。
+        limit: usize,
+    },
+    /// 読み出した値が占める推定バイト数の合計が、読み出しの上限を超えている。
+    DecodedBytesLimitExceeded {
+        /// 指定された上限 (バイト)。
+        limit: usize,
+    },
     /// 読もうとしたローグループの行数が、指定した上限を超えている。
     TooManyRows {
         /// ローグループの行数。
@@ -189,6 +213,18 @@ impl core::fmt::Display for Error {
             Error::InvalidFile { reason } => write!(f, "invalid parquet file: reason={reason}"),
             Error::UnsupportedFile { reason } => {
                 write!(f, "unsupported parquet file: reason={reason}")
+            }
+            Error::UnknownColumn { name } => {
+                write!(f, "column is unknown: name={name:?}")
+            }
+            Error::FooterSizeLimitExceeded { size, limit } => {
+                write!(f, "footer size limit exceeded: size={size}, limit={limit}")
+            }
+            Error::PageTooLarge { size, limit } => {
+                write!(f, "page is too large: size={size}, limit={limit}")
+            }
+            Error::DecodedBytesLimitExceeded { limit } => {
+                write!(f, "decoded bytes limit exceeded: limit={limit}")
             }
             Error::TooManyRows { rows, limit } => {
                 write!(f, "row group has too many rows: rows={rows}, limit={limit}")
