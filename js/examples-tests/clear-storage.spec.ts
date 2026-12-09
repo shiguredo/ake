@@ -220,6 +220,7 @@ test("収集中のタブがあるときに別のタブから削除すると、�
     await collector.goto("/");
     await page.getByText(READY, { exact: true }).waitFor();
     await collector.getByText(READY, { exact: true }).waitFor();
+
     test.skip(!(await loopbackAvailable(collector)), "ICE の候補を収集できない環境がある");
 
     // 確定済みのセグメントと、確定していない行の両方がある状態で削除する
