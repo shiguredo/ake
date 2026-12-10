@@ -100,13 +100,16 @@ test("Iceberg の仮想 FS 読み取りを一通り検証する", async ({ page,
   // 読み取り中は、コンパクションの入力ファイル削除が待たされる
   assert.equal(withLease.details["inputsSurvivedWhileLeased"], true);
   assert.equal(withLease.details["resolvedWhileLeased"], true);
+  // 削除が読み取りのリースを待っている間も、追記とコミットは進む
+  assert.equal(withLease.details["commitResolvedWhileLeased"], true);
   assert.equal(withLease.details["inputsDeletedAfterRelease"], true);
   assert.equal(withLease.details["leasedCount"], 6);
   assert.equal(withLease.details["leasedTotal"], 28);
   assert.equal(withLease.details["compactedAfterRelease"], true);
-  assert.equal(withLease.details["afterSegments"], 1);
-  assert.equal(withLease.details["v2Count"], 6);
-  assert.equal(withLease.details["v2Total"], 28);
+  // コンパクションの出力と、リース中に追加したセグメントが残る
+  assert.equal(withLease.details["afterSegments"], 2);
+  assert.equal(withLease.details["v2Count"], 7);
+  assert.equal(withLease.details["v2Total"], 37.5);
   // IndexedDB には v1 と v2 の両方が残る
   assert.equal(withLease.details["v1InCatalog"], true);
   assert.ok(Number(withLease.details["v1CatalogBytes"]) > 0);

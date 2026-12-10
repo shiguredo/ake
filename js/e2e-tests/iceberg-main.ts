@@ -640,6 +640,22 @@ async function compactionWithLeaseScenario(): Promise<Record<string, unknown>> {
       const existingWhileLeased = new Set(filesWhileLeased.map((file) => file.path));
       const inputsSurvivedWhileLeased = inputPaths.every((path) => existingWhileLeased.has(path));
 
+      // 削除が読み取りのリースを待っている間でも、追記とコミットは進む
+      table.append({ id: 7, value: 9.5, name: "eta" });
+      let committedWhileLeased = false;
+      const commitWhileLeased = (async () => {
+        await store.commit();
+        committedWhileLeased = true;
+      })();
+      let commitResolvedWhileLeased = false;
+      for (let attempt = 0; attempt < 100; attempt += 1) {
+        if (committedWhileLeased) {
+          commitResolvedWhileLeased = true;
+          break;
+        }
+        await sleep(50);
+      }
+
       const leasedRows = await duckdb.scan(
         recordV1.tablePath,
         recordV1.version,
@@ -649,6 +665,7 @@ async function compactionWithLeaseScenario(): Promise<Record<string, unknown>> {
 
       await snapshotBefore.close();
       await compaction;
+      await commitWhileLeased;
       const inputsDeletedAfterRelease = await waitForInputsDeleted(directory, inputPaths);
 
       const snapshotAfter = await store.snapshot();
@@ -684,6 +701,7 @@ async function compactionWithLeaseScenario(): Promise<Record<string, unknown>> {
       return {
         inputsSurvivedWhileLeased,
         resolvedWhileLeased,
+        commitResolvedWhileLeased,
         inputsDeletedAfterRelease,
         leasedCount: readNumber(leasedRow, "count"),
         leasedTotal: readNumber(leasedRow, "total"),

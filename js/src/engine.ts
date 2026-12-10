@@ -102,6 +102,8 @@ export class EngineRunner {
   #pumping: Promise<void> | undefined;
   /** I/O の処理の実行中に、新たな処理の開始を求められたかどうか */
   #rerun = false;
+  /** 読み取りのリース解放を待っている削除。ほかの I/O とは並行して進める */
+  readonly #backgroundDeletes = new Set<Promise<void>>();
   /** 起動時の復旧の結果。まだ通知されていない間は undefined */
   #recovery: Extract<Notification, { kind: "ready" | "recoveryFailed" }> | undefined;
   /** Wasm のパニックなどで、これ以上続けられなくなった理由 */
@@ -375,8 +377,15 @@ export class EngineRunner {
   async #drain(): Promise<void> {
     this.#schedule();
     // 待っている間に新たな処理が始まることがあるため、動いているものがなくなるまで待つ
-    while (this.#pumping !== undefined) {
-      await this.#pumping;
+    for (;;) {
+      if (this.#pumping !== undefined) {
+        await this.#pumping;
+      } else if (this.#backgroundDeletes.size > 0) {
+        // 削除の完了で新しい I/O が依頼されることがあるため、そのあとに続けて実行する
+        await Promise.allSettled(this.#backgroundDeletes);
+      } else {
+        return;
+      }
     }
   }
 
@@ -455,6 +464,8 @@ export class EngineRunner {
    * 依頼されている I/O を、取り出した順に 1 つずつ実行する
    *
    * 例外は投げない。エンジンとのやり取りに失敗した場合は fail() に記録して終了する。
+   * 削除だけは、読み取りのリースが解放されるまで待つため、別に進める。削除するファイルは
+   * 以後書き込まれないので、ほかの I/O と並行しても順序は変わらない。
    */
   async #run(): Promise<void> {
     try {
@@ -502,6 +513,11 @@ export class EngineRunner {
       this.#engine.readCompleted(action.operation, bytes);
       return;
     }
+    if (action.kind === "delete" || action.kind === "deleteDirectory") {
+      // 読み取りのリースが解放されるまで待つ削除は、ほかの I/O を止めないよう別に進める
+      this.#startDelete(action);
+      return;
+    }
     try {
       await this.#perform(action);
     } catch (error) {
@@ -522,8 +538,62 @@ export class EngineRunner {
     }
   }
 
+  /**
+   * 削除を、ほかの I/O と並行して進める
+   *
+   * 削除は読み取りのリースが解放されるまで待つ。待っている間も書き込みや読み取りを
+   * 進められるよう、処理をポンプから切り離す。削除するファイルは以後書き込まれない。
+   */
+  #startDelete(action: {
+    readonly kind: "delete" | "deleteDirectory";
+    readonly operation: bigint;
+    readonly path: string;
+  }): void {
+    const task = this.#deleteInBackground(action);
+    this.#backgroundDeletes.add(task);
+    void this.#trackDelete(task);
+  }
+
+  /** 削除の完了を待ち、通知の取り出しと次の処理の開始を行う */
+  async #trackDelete(task: Promise<void>): Promise<void> {
+    try {
+      await task;
+    } finally {
+      this.#backgroundDeletes.delete(task);
+      this.#drainNotifications();
+      this.#schedule();
+    }
+  }
+
+  /** 削除を実行し、結果をエンジンへ通知する。例外は投げない */
+  async #deleteInBackground(action: {
+    readonly kind: "delete" | "deleteDirectory";
+    readonly operation: bigint;
+    readonly path: string;
+  }): Promise<void> {
+    try {
+      await this.#deleteGuard(() =>
+        action.kind === "delete"
+          ? this.#storage.delete(action.path)
+          : this.#storage.deleteDirectory(action.path),
+      );
+    } catch (error) {
+      this.#reportIoFailed(error, action.path);
+      // エンジンが壊れている場合は、もう結果を通知できない
+      if (this.#fatal === undefined) {
+        this.#engine.ioFailed(action.operation);
+      }
+      return;
+    }
+    if (this.#fatal === undefined) {
+      this.#engine.ioCompleted(action.operation);
+    }
+  }
+
   /** ファイルの列挙以外の I/O 操作をストレージで実行する */
-  async #perform(action: Exclude<Action, { kind: "list" | "read" }>): Promise<void> {
+  async #perform(
+    action: Exclude<Action, { kind: "list" | "read" | "delete" | "deleteDirectory" }>,
+  ): Promise<void> {
     switch (action.kind) {
       case "create": {
         await this.#storage.create(action.path);
@@ -544,18 +614,6 @@ export class EngineRunner {
       }
       case "rename": {
         await this.#storage.rename(action.from, action.to);
-        return;
-      }
-      case "delete": {
-        await this.#deleteGuard(async () => {
-          await this.#storage.delete(action.path);
-        });
-        return;
-      }
-      case "deleteDirectory": {
-        await this.#deleteGuard(async () => {
-          await this.#storage.deleteDirectory(action.path);
-        });
       }
     }
   }
