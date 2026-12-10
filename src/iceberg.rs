@@ -64,6 +64,8 @@ pub struct SnapshotFile<'a> {
     pub deleted: bool,
     /// Parquet の Footer から読み取った、field ID ごとの統計情報。
     pub statistics: Option<&'a ColumnStatistics>,
+    /// Parquet の行グループの開始オフセット。
+    pub split_offsets: Option<&'a [i64]>,
 }
 
 /// スナップショットに含まれる、または置き換えで外れたファイルの集計。
@@ -233,6 +235,7 @@ pub fn build_snapshot(input: &SnapshotInput<'_>) -> Result<SnapshotArtifacts, St
             record_count: file.record_count,
             partition_start_ms,
             statistics: file.statistics,
+            split_offsets: file.split_offsets,
         });
     }
     // 削除したファイルを manifest に書けるのは delete と replace のときである。
@@ -429,6 +432,7 @@ mod tests {
             origin,
             deleted,
             statistics: None,
+            split_offsets: None,
         }
     }
 
@@ -658,6 +662,7 @@ mod tests {
             origin: None,
             deleted: false,
             statistics: None as Option<&ColumnStatistics>,
+            split_offsets: None,
         }];
         let artifacts = build_snapshot(&SnapshotInput {
             store_path: "opfs://ake",

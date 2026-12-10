@@ -311,6 +311,15 @@ fn footer_json(info: &FooterInfo) -> String {
             )?;
             o.member("footerBytes", info.footer_bytes())?;
             o.member(
+                "rowGroupOffsets",
+                nojson::array(|a| {
+                    for offset in info.row_group_offsets() {
+                        a.element(offset.to_string())?;
+                    }
+                    Ok(())
+                }),
+            )?;
+            o.member(
                 "columns",
                 nojson::array(|a| {
                     for field in info.schema().fields() {

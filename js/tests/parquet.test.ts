@@ -170,6 +170,15 @@ async function expectParquetError(
   }
 }
 
+/** 行グループの開始オフセットの先頭を返す。無ければテストを失敗させる */
+function firstOffsetOf(offsets: readonly number[]): number {
+  const [first] = offsets;
+  if (first === undefined) {
+    assert.fail("行グループの開始オフセットが無い");
+  }
+  return first;
+}
+
 /** Footer だけを読むと、行数とカラムの定義が返る */
 test("Footer から行数とカラムの定義を読める", async () => {
   await ensureTestWasm();
@@ -178,6 +187,8 @@ test("Footer から行数とカラムの定義を読める", async () => {
   assert.equal(footer.numRows, 3);
   assert.equal(footer.numRowGroups, 1);
   assert.deepEqual(footer.rowGroupRows, [3]);
+  assert.equal(footer.rowGroupOffsets.length, 1);
+  assert.isAbove(firstOffsetOf(footer.rowGroupOffsets), 3);
   assert.isAbove(footer.footerBytes, 0);
   assert.deepEqual(
     footer.columns.map((column) => [column.name, column.type, column.nullable]),

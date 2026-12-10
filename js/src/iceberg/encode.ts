@@ -47,6 +47,7 @@ export interface FileForEncoding {
   readonly recordCount: string;
   readonly firstRowId?: string;
   readonly statistics?: CatalogColumnStatistics;
+  readonly splitOffsets?: readonly string[];
   readonly addedSnapshotId?: number;
   readonly dataSequenceNumber?: number;
   readonly deleted?: boolean;

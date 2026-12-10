@@ -75,6 +75,8 @@ export interface ParquetFooter {
   readonly numRowGroups: number;
   /** 行グループごとの行数 */
   readonly rowGroupRows: readonly number[];
+  /** 行グループごとの、最初のページのファイル内オフセット */
+  readonly rowGroupOffsets: readonly number[];
   /** Footer のメタデータのバイト数 */
   readonly footerBytes: number;
   /** カラムの定義 */
@@ -583,6 +585,21 @@ function parseFooterJson(text: string): ParquetFooter {
     }
     rowGroupRows.push(rowGroupRowsCount);
   }
+  const rowGroupOffsetsValue = value["rowGroupOffsets"];
+  if (!Array.isArray(rowGroupOffsetsValue)) {
+    throw new ParquetReadError("invalid", "footer rowGroupOffsets is not an array");
+  }
+  const rowGroupOffsets: number[] = [];
+  for (const rowGroupOffsetText of rowGroupOffsetsValue) {
+    if (typeof rowGroupOffsetText !== "string") {
+      throw new ParquetReadError("invalid", "footer rowGroupOffsets is not a string array");
+    }
+    const rowGroupOffset = Number(rowGroupOffsetText);
+    if (!Number.isSafeInteger(rowGroupOffset) || rowGroupOffset < 0) {
+      throw new ParquetReadError("invalid", "footer rowGroupOffsets is not a safe integer");
+    }
+    rowGroupOffsets.push(rowGroupOffset);
+  }
   const { footerBytes } = value;
   if (typeof footerBytes !== "number" || !Number.isSafeInteger(footerBytes) || footerBytes < 0) {
     throw new ParquetReadError("invalid", "footer footerBytes is not a safe integer");
@@ -615,7 +632,14 @@ function parseFooterJson(text: string): ParquetFooter {
       statistics: parseColumnStatistics(columnValue),
     });
   }
-  return { numRows: totalRows, numRowGroups, rowGroupRows, footerBytes, columns };
+  return {
+    numRows: totalRows,
+    numRowGroups,
+    rowGroupRows,
+    rowGroupOffsets,
+    footerBytes,
+    columns,
+  };
 }
 
 /** Footer のカラムの統計情報を読む。統計情報を持たないカラムでは `undefined` を返す */

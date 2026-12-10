@@ -115,6 +115,8 @@ pub struct FooterInfo {
     num_row_groups: usize,
     /// 行グループごとの行数。
     row_group_rows: Vec<u64>,
+    /// 行グループごとの、最初のページが始まるファイル内のオフセット。
+    row_group_offsets: Vec<u64>,
     /// カラムごとの統計情報。スキーマの葉のカラムと同じ並びであり、Variant の子は含まない。
     columns: Vec<ColumnStatistics>,
     /// Footer のメタデータのバイト数。
@@ -140,6 +142,11 @@ impl FooterInfo {
     /// 行グループごとの行数を返す。
     pub fn row_group_rows(&self) -> &[u64] {
         &self.row_group_rows
+    }
+
+    /// 行グループごとの、最初のページのファイル内オフセットを返す。
+    pub fn row_group_offsets(&self) -> &[u64] {
+        &self.row_group_offsets
     }
 
     /// カラムごとの統計情報を返す。
@@ -986,6 +993,22 @@ pub fn read_footer(
             .iter()
             .map(|row_group| row_group.num_rows)
             .collect(),
+        row_group_offsets: info
+            .row_groups
+            .iter()
+            .map(|row_group| {
+                row_group
+                    .chunks
+                    .iter()
+                    .map(|chunk| {
+                        chunk
+                            .dictionary_page_offset
+                            .unwrap_or(chunk.data_page_offset)
+                    })
+                    .min()
+                    .unwrap_or(0)
+            })
+            .collect(),
         columns,
         footer_bytes: usize::try_from(footer_len).unwrap_or(usize::MAX),
     })
@@ -1297,6 +1320,12 @@ mod tests {
         let info = read_footer(&bytes, bytes.len() as u64, bytes.len()).expect("読める");
 
         assert_eq!(info.num_row_groups(), 2);
+        // 行グループの開始オフセットは、ファイルの先頭から昇順に並ぶ
+        let offsets = info.row_group_offsets();
+        assert_eq!(offsets.len(), 2);
+        assert!(offsets[0] >= 4, "Magic Bytes の後ろから始まる");
+        assert!(offsets[0] < offsets[1]);
+        assert!(offsets[1] < bytes.len() as u64);
         let columns = info.column_statistics();
         assert_eq!(columns.len(), 2);
         // 整数のカラムは、符号付きの順序で最小値と最大値をまとめる

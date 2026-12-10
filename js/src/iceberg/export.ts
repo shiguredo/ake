@@ -70,6 +70,8 @@ export interface IcebergDataFile {
   readonly file: File;
   /** カラムの統計情報。求められない場合は `undefined` */
   readonly statistics: ManifestColumnStatistics | undefined;
+  /** Parquet の行グループの開始オフセット */
+  readonly splitOffsets: readonly string[];
   /** このスナップショットでの状態 */
   readonly status: "added" | "existing";
   /** ファイルが追加されたスナップショットの ID */
@@ -200,6 +202,8 @@ export interface DataFileOrigin {
   readonly recordCount?: bigint;
   /** カラムの統計情報。古い記録にはない */
   readonly statistics?: ManifestColumnStatistics;
+  /** Parquet の行グループの開始オフセット。古い記録にはない */
+  readonly splitOffsets?: readonly string[];
 }
 
 /** カタログから既存ファイルの情報を復元する */
@@ -215,6 +219,7 @@ function previousFilesOf(record: CatalogRecord): Map<string, DataFileOrigin> {
         ...(file.statistics === undefined
           ? {}
           : { statistics: fromCatalogStatistics(file.statistics) }),
+        ...(file.splitOffsets === undefined ? {} : { splitOffsets: file.splitOffsets }),
       });
     }
   }
@@ -235,6 +240,7 @@ interface FileEntry {
   readonly file: File;
   readonly recordCount: bigint;
   readonly statistics: ManifestColumnStatistics | undefined;
+  readonly splitOffsets: readonly string[];
 }
 
 async function collectFiles(options: BuildFromFieldsOptions): Promise<FileEntry[]> {
@@ -256,12 +262,18 @@ async function collectFiles(options: BuildFromFieldsOptions): Promise<FileEntry[
     const file = await options.snapshot.getFile(segment);
     const origin = previousFiles?.get(segment.path);
     // 既存ファイルはカタログの統計を使い、情報がない場合だけ Footer を読む。
+    let footer: ParquetFooter | undefined;
+    let splitOffsets = origin?.splitOffsets;
+    if (splitOffsets === undefined) {
+      footer = await footerOf(options.directory, segment.path, file);
+      splitOffsets = footer.rowGroupOffsets.map(String);
+    }
     let recordCount: bigint;
     let statistics: ManifestColumnStatistics | undefined;
     if (origin?.recordCount !== undefined && origin.statistics !== undefined) {
       ({ recordCount, statistics } = origin);
     } else {
-      const footer = await footerOf(options.directory, segment.path, file);
+      footer ??= await footerOf(options.directory, segment.path, file);
       recordCount = segment.rows ?? BigInt(footer.numRows);
       statistics = columnStatisticsOf(footer, options.fields);
     }
@@ -270,11 +282,13 @@ async function collectFiles(options: BuildFromFieldsOptions): Promise<FileEntry[
       segment,
       recordCount,
       statistics,
+      splitOffsets,
       wire: {
         relativePath: segment.path,
         sizeInBytes: segment.bytes.toString(),
         recordCount: recordCount.toString(),
         ...(statistics === undefined ? {} : { statistics: toCatalogStatistics(statistics) }),
+        ...(splitOffsets.length === 0 ? {} : { splitOffsets }),
         ...(origin === undefined
           ? {}
           : {
@@ -323,7 +337,7 @@ export async function buildIcebergFromFields(
     ...(options.deleted === undefined ? {} : { replaced: options.deleted }),
   });
   const dataFiles: IcebergDataFile[] = entries.map(
-    ({ wire, segment, file, recordCount, statistics }, index) => {
+    ({ wire, segment, file, recordCount, statistics, splitOffsets }, index) => {
       const origin = originOf(fileOrigins, index);
       return {
         path: `opfs://${options.directory}/${wire.relativePath}`,
@@ -334,6 +348,7 @@ export async function buildIcebergFromFields(
         partitionStartMs: segment.partitionStartMs,
         file,
         statistics,
+        splitOffsets,
         status: origin.dataSequenceNumber === version ? "added" : "existing",
         addedSnapshotId: origin.addedSnapshotId,
         dataSequenceNumber: origin.dataSequenceNumber,
@@ -409,6 +424,7 @@ function liveCatalogFileOf(
     recordCount: file.recordCount,
     firstRowId: origin.firstRowId.toString(),
     ...(file.statistics === undefined ? {} : { statistics: file.statistics }),
+    ...(file.splitOffsets === undefined ? {} : { splitOffsets: file.splitOffsets }),
     addedSnapshotId: origin.addedSnapshotId,
     dataSequenceNumber: origin.dataSequenceNumber,
   };

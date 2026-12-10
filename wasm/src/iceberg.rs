@@ -225,6 +225,7 @@ struct FileInput {
     origin: Option<FileOrigin>,
     deleted: bool,
     statistics: Option<ColumnStatistics>,
+    split_offsets: Vec<i64>,
 }
 
 impl FileInput {
@@ -254,6 +255,12 @@ impl FileInput {
                 .optional()
                 .map(parse_statistics)
                 .transpose()?,
+            split_offsets: optional::<Vec<String>>(input, "splitOffsets")
+                .map_err(text_error)?
+                .unwrap_or_default()
+                .iter()
+                .map(|value| parse_long(value, "splitOffsets"))
+                .collect::<Result<Vec<_>, _>>()?,
         })
     }
 
@@ -265,6 +272,11 @@ impl FileInput {
             origin: self.origin,
             deleted: self.deleted,
             statistics: self.statistics.as_ref(),
+            split_offsets: if self.split_offsets.is_empty() {
+                None
+            } else {
+                Some(&self.split_offsets)
+            },
         }
     }
 }

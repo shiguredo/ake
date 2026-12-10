@@ -24,6 +24,8 @@ export interface CatalogDataFile {
   readonly firstRowId?: string;
   /** カラムの統計情報。古い記録にはない */
   readonly statistics?: CatalogColumnStatistics;
+  /** Parquet の行グループの開始オフセット。古い記録にはない */
+  readonly splitOffsets?: readonly string[];
   /** ファイルが追加されたスナップショットの ID。古い記録にはない */
   readonly addedSnapshotId?: number;
   /** ファイルが追加されたときの sequence number。古い記録にはない */
@@ -190,6 +192,7 @@ export function toCatalogRecord(table: IcebergTableData): CatalogRecord {
       ...(file.statistics === undefined
         ? {}
         : { statistics: toCatalogStatistics(file.statistics) }),
+      splitOffsets: file.splitOffsets,
       addedSnapshotId: file.addedSnapshotId,
       dataSequenceNumber: file.dataSequenceNumber,
     })),

@@ -90,6 +90,8 @@ pub(crate) struct ManifestDataFile<'a> {
     pub(crate) partition_start_ms: i64,
     /// カラムの統計情報。求められない場合は `None`。
     pub(crate) statistics: Option<&'a ColumnStatistics>,
+    /// Parquet の行グループの開始オフセット。読み手の分割に使う。
+    pub(crate) split_offsets: Option<&'a [i64]>,
 }
 
 /// manifest list に書く manifest 1 つ分の情報。
@@ -224,9 +226,21 @@ fn write_manifest_entry(file: &ManifestDataFile<'_>) -> Vec<u8> {
     // 108: column_sizes、109: value_counts、110: null_value_counts、137: nan_value_counts、
     // 125: lower_bounds、128: upper_bounds
     write_statistics_maps(&mut buffer, file.statistics);
-    // 131: key_metadata、132: split_offsets、135: equality_ids、140: sort_order_id
+    // 131: key_metadata
     buffer.write_null();
-    buffer.write_null();
+    // 132: split_offsets。行グループの開始オフセットを書く
+    match file.split_offsets {
+        Some(offsets) => {
+            buffer.write_long(1);
+            buffer.write_array_start(offsets.len());
+            for offset in offsets {
+                buffer.write_long(*offset);
+            }
+            buffer.write_array_end();
+        }
+        None => buffer.write_null(),
+    }
+    // 135: equality_ids、140: sort_order_id
     buffer.write_null();
     buffer.write_null();
     // 142: first_row_id。追加されたファイルは manifest の first_row_id から継承し、
@@ -381,6 +395,7 @@ mod tests {
             record_count: 3,
             partition_start_ms: 0,
             statistics: None,
+            split_offsets: None,
         }
     }
 
@@ -562,6 +577,7 @@ mod tests {
         null_value_counts: BTreeMap<i32, i64>,
         lower_bounds: BTreeMap<i32, Vec<u8>>,
         upper_bounds: BTreeMap<i32, Vec<u8>>,
+        split_offsets: Option<Vec<i64>>,
         first_row_id: Option<i64>,
     }
 
@@ -588,9 +604,22 @@ mod tests {
         cursor.null();
         let lower_bounds = cursor.bytes_map();
         let upper_bounds = cursor.bytes_map();
-        // 131: key_metadata、132: split_offsets、135: equality_ids、140: sort_order_id
+        // 131: key_metadata
         cursor.null();
-        cursor.null();
+        // 132: split_offsets
+        let split_offsets = if cursor.long() == 0 {
+            None
+        } else {
+            let count = cursor.long();
+            let mut offsets = Vec::new();
+            for _ in 0..count {
+                offsets.push(cursor.long());
+            }
+            // 配列の終端
+            assert_eq!(cursor.long(), 0);
+            Some(offsets)
+        };
+        // 135: equality_ids、140: sort_order_id
         cursor.null();
         cursor.null();
         let first_row_id = if cursor.long() == 0 {
@@ -614,6 +643,7 @@ mod tests {
             null_value_counts,
             lower_bounds,
             upper_bounds,
+            split_offsets,
             first_row_id,
         }
     }
@@ -1015,5 +1045,15 @@ mod tests {
                 .expect("fields は配列である");
             assert!(!fields.is_empty(), "fields が空である");
         }
+    }
+
+    /// split_offsets は、行グループの開始オフセットとして manifest に書かれる。
+    #[test]
+    fn manifest_writes_split_offsets() {
+        const OFFSETS: [i64; 2] = [4, 2_048];
+        let mut file = data_file(FileStatus::Existing);
+        file.split_offsets = Some(&OFFSETS);
+        let entries = read_entries(&manifest_of(&[file]));
+        assert_eq!(entries[0].split_offsets, Some(vec![4, 2_048]));
     }
 }
