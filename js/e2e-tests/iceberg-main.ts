@@ -1439,6 +1439,8 @@ async function catalogCompactionScenario(): Promise<Record<string, unknown>> {
     await before.close();
 
     const result = await store.compact();
+    // 2 回目の compact は、包含されている入力を書き直さず、何もしない
+    const repeated = await store.compact();
     const after = await store.snapshot();
     const afterSegments = after.segments.length;
     const catalog = await openCatalog(catalogName);
@@ -1498,11 +1500,39 @@ async function catalogCompactionScenario(): Promise<Record<string, unknown>> {
         hiddenCompactionError = errorMessage(error);
       }
 
+      // 行リネージのフィールドを確かめる
+      const parsedMetadata: unknown = JSON.parse(new TextDecoder().decode(record.metadataBytes));
+      if (!isRecord(parsedMetadata)) {
+        throw new Error("metadata is not an object");
+      }
+      const currentMetadataSnapshot = lastElementOf(parsedMetadata["snapshots"]);
+      const nextRowId = parsedMetadata["next-row-id"];
+      const firstRowId = isRecord(currentMetadataSnapshot)
+        ? currentMetadataSnapshot["first-row-id"]
+        : undefined;
+      const addedRows = isRecord(currentMetadataSnapshot)
+        ? currentMetadataSnapshot["added-rows"]
+        : undefined;
+      const summary = isRecord(currentMetadataSnapshot)
+        ? currentMetadataSnapshot["summary"]
+        : undefined;
+      const summaryOperation = isRecord(summary) ? summary["operation"] : undefined;
+      const deletedDataFiles = isRecord(summary) ? summary["deleted-data-files"] : undefined;
+      const deletedRecords = isRecord(summary) ? summary["deleted-records"] : undefined;
+
       return {
         beforeSegments,
         afterSegments,
         compacted: result.compacted,
         replaced: result.replaced,
+        repeatedCompacted: repeated.compacted,
+        repeatedReplaced: repeated.replaced,
+        nextRowId,
+        firstRowId,
+        addedRows,
+        summaryOperation,
+        deletedDataFiles,
+        deletedRecords,
         count: readNumber(row, "count"),
         total: readNumber(row, "total"),
         dataFiles: record.dataFiles.length,
@@ -1525,66 +1555,116 @@ async function catalogCompactionScenario(): Promise<Record<string, unknown>> {
   }
 }
 
+/**
+ * Iceberg のストアがリテンションを拒否することを確かめるシナリオ
+ *
+ * リテンションのパーティション削除は、保持している過去のスナップショットが参照する
+ * ファイルを消してしまうため、Iceberg のストアでは受け付けない。
+ */
+async function retentionRejectedScenario(): Promise<Record<string, unknown>> {
+  const directory = newDirectory("retention-rejected");
+  const catalogName = catalogNameOf(directory);
+  let rejected = false;
+  let message = "";
+  try {
+    const store = await IcebergStore.open({
+      directory,
+      catalogName,
+      retention: { maxAgeMs: 3_600_000 },
+    });
+    await store.close();
+  } catch (error) {
+    rejected = error instanceof RangeError;
+    message = errorMessage(error);
+  }
+  return { rejected, message };
+}
+
 /** IcebergStore と同じ内部設定で raw Store を開くための設定 */
-const RAW_STORE_OPTIONS = { compactionMinSegments: 4_294_967_295 } as const;
+const RAW_STORE_OPTIONS = {
+  compactionMinSegments: 4_294_967_295,
+  // IcebergStore が起動したエンジンと同じ設定にする
+  keepSupersededSegments: true,
+} as const;
 
 /**
- * IcebergStore が自動コンパクションを行わないことを確かめるシナリオ
+ * 既定の設定で自動コンパクションが動き、同じ入力を書き直さないことを確かめるシナリオ
  *
- * カタログを更新しない自動コンパクションは、カタログが参照するファイルを消す。
- * そのため IcebergStore は自動コンパクションを行わず、compact() を呼んだときだけ
- * カタログを切り替える。
+ * セグメントが autoCompactMinSegments 以上になると、自動コミットの周期でコンパクションが
+ * 動く。2 回目以降の周期で同じ入力を選び直すと、出力の作成に失敗するか、行が重複する。
  */
 async function catalogAutoCompactionScenario(): Promise<Record<string, unknown>> {
   const directory = newDirectory("auto-compact");
   const catalogName = catalogNameOf(directory);
-  const store = await IcebergStore.open({ directory, catalogName, autoCommitIntervalMs: 0 });
+  const store = await IcebergStore.open({
+    directory,
+    catalogName,
+    autoCommitIntervalMs: 100,
+  });
+  const commitErrors: string[] = [];
+  store.onCommitError = (error) => {
+    commitErrors.push(error.message);
+  };
   try {
     const table = await store.table(BASIC_TABLE, BASIC_SCHEMA);
     for (let index = 1; index <= 13; index += 1) {
       table.append({ id: index, value: index, name: `row${index}` });
       await store.commit();
     }
-    // 自動コンパクションの周期が来ても、セグメントが残ることを確かめる
+    // 自動コンパクションが動くまで待つ
     await sleep(1500);
 
-    const before = await store.snapshot();
-    const beforeSegments = before.segments.length;
-    const dataFilesBefore = before.records.get(BASIC_TABLE)?.dataFiles.length;
-    await before.close();
-
-    const result = await store.compact();
-    const after = await store.snapshot();
-    const afterSegments = after.segments.length;
     const catalog = await openCatalog(catalogName);
     try {
       const record = await catalog.load(BASIC_TABLE);
       if (record === undefined) {
         throw new Error("catalog record is missing");
       }
-      const built = await buildIcebergTable({
-        directory,
-        table: BASIC_TABLE,
-        schema: BASIC_SCHEMA,
-        snapshot: after,
-        version: record.version,
-      });
-      const rows = await queryRecord(
-        record,
-        built.dataFiles.map((file) => file.file),
-        "count(*) AS count, sum(value) AS total",
-      );
-      const [row] = rows;
-      await after.close();
+      // アイドル状態で周期が回っても、同じ入力を書き直して新しい版を公開しない
+      const versionAfterCompaction = record.version;
+      const dataFilesAfterCompaction = record.dataFiles.length;
+      await sleep(700);
+      const idle = await catalog.load(BASIC_TABLE);
+      if (idle === undefined) {
+        throw new Error("catalog record after idle is missing");
+      }
+      const versionAfterIdle = idle.version;
+      const dataFilesAfterIdle = idle.dataFiles.length;
+
+      const after = await store.snapshot();
+      let count: number;
+      let total: number;
+      try {
+        const built = await buildIcebergTable({
+          directory,
+          table: BASIC_TABLE,
+          schema: BASIC_SCHEMA,
+          snapshot: after,
+          version: idle.version,
+        });
+        const rows = await queryRecord(
+          idle,
+          built.dataFiles.map((file) => file.file),
+          "count(*) AS count, sum(value) AS total",
+        );
+        const [row] = rows;
+        count = readNumber(row, "count");
+        total = readNumber(row, "total");
+      } finally {
+        await after.close();
+      }
+      // まとめられるセグメントが残っていないため、明示的なコンパクションも何もしない
+      const compacted = await store.compact();
       return {
-        beforeSegments,
-        dataFilesBefore,
-        afterSegments,
-        compacted: result.compacted,
-        replaced: result.replaced,
-        count: readNumber(row, "count"),
-        total: readNumber(row, "total"),
-        catalogVersion: record.version,
+        commitErrors,
+        versionAfterCompaction,
+        dataFilesAfterCompaction,
+        versionAfterIdle,
+        dataFilesAfterIdle,
+        count,
+        total,
+        compacted: compacted.compacted,
+        replaced: compacted.replaced,
       };
     } finally {
       catalog.close();
@@ -2305,6 +2385,7 @@ const SCENARIOS: readonly {
   { name: "rewrite", run: rewriteScenario },
   { name: "crash_rewrite", run: crashRewriteScenario },
   { name: "snapshot_expiry", run: snapshotExpiryScenario },
+  { name: "retention_rejected", run: retentionRejectedScenario },
   { name: "auto_maintenance", run: autoMaintenanceScenario },
   { name: "crash_gc_open", run: crashGcOpenScenario },
   { name: "json_variant", run: jsonVariantScenario },
@@ -2492,6 +2573,15 @@ window.icebergExperiment = {
 };
 
 /** 値がオブジェクトかどうかを返す */
+/** 配列の最後の要素を返す。配列でない場合や空の場合は undefined を返す */
+function lastElementOf(value: unknown): unknown {
+  if (!Array.isArray(value) || value.length === 0) {
+    return undefined;
+  }
+  const element: unknown = Reflect.get(value, value.length - 1);
+  return element;
+}
+
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }

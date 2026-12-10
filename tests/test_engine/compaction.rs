@@ -486,6 +486,18 @@ fn segments_with_different_schemas_are_merged_separately() {
             "tables/clock/partition_ms=3600000/partition_start_ms=0/000002-000003.parquet",
         ]
     );
+    // まとめた出力と、スキーマの違う出力が隣り合うようになったため、1 回だけ試して組を記録する
+    assert_eq!(engine.compact(), Ok(true));
+    storage.run(&mut engine);
+    notifications(&mut engine);
+    assert_eq!(
+        sealed_paths(&engine),
+        [
+            "tables/clock/partition_ms=3600000/partition_start_ms=0/000000-000001.parquet",
+            "tables/clock/partition_ms=3600000/partition_start_ms=0/000002-000003.parquet",
+        ]
+    );
+    // 記録済みの組は選ばないため、次の呼び出しは何もしない
     assert_eq!(engine.compact(), Ok(false));
     assert_eq!(
         read_values(
@@ -858,4 +870,32 @@ fn rewrite_remove_sealed_and_restart_keep_rows() {
         assert!(!storage.files.contains_key(&input.path));
     }
     assert_eq!(read_values(&storage, merged), [0, 0, 1, 0, 1, 2]);
+}
+
+/// 1 回目の rewrite の入力を、2 回目の rewrite が選ばない。
+///
+/// 入力を一覧に残したまま同じ範囲を選ぶと、同じ出力パスを作り直すことになる。
+#[test]
+fn rewrite_does_not_select_superseded_inputs() {
+    let (mut engine, mut storage) = engine_with_three_segments();
+    // 1 回目の rewrite は、3 つの入力を 1 つにまとめる
+    assert_eq!(engine.rewrite(), Ok(true));
+    storage.run(&mut engine);
+    notifications(&mut engine);
+
+    // 入力は一覧に残り、出力に範囲を包含されている
+    assert_eq!(engine.segments().len(), 4);
+    let before: Vec<String> = sealed_paths(&engine)
+        .into_iter()
+        .map(String::from)
+        .collect();
+    assert!(before[0].contains("000000-000002"));
+
+    // 2 回目の rewrite は、包含されている入力を選ばない
+    assert_eq!(engine.rewrite(), Ok(false));
+    let after: Vec<String> = sealed_paths(&engine)
+        .into_iter()
+        .map(String::from)
+        .collect();
+    assert_eq!(after, before);
 }

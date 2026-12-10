@@ -200,7 +200,7 @@ impl Engine {
     /// rewrite で残した元のセグメントを、確定済みの一覧から外して削除を依頼する
     ///
     /// Iceberg の新しいスナップショットを公開した後で呼ぶ。確定済みの一覧にないパスは無視する。
-    /// 削除は読み取りリースが解放されるまで待たされる。
+    /// 削除は依頼として積むだけで、読み取りリースの解放を待つのは呼び出し側の役目である。
     ///
     /// I/O は行わない。ファイルの削除は Action として出力し、呼び出し側が実行する。
     pub fn finalize(&mut self, paths: &[String]) -> Result<usize, Error> {
@@ -239,12 +239,12 @@ impl Engine {
         if self.state != State::Ready || min_segments == 0 || self.compaction.is_some() {
             return;
         }
-        let pending = self.automatic_compaction_pending.as_ref();
-        if pending.is_some_and(BTreeSet::is_empty) {
+        let pending = self.automatic_compaction_pending.clone();
+        if pending.as_ref().is_some_and(BTreeSet::is_empty) {
             return;
         }
         if let Some(inputs) =
-            self.select_compaction(min_segments.max(MIN_SEGMENTS), true, pending, None)
+            self.select_compaction(min_segments.max(MIN_SEGMENTS), true, pending.as_ref(), None)
         {
             // I/O 失敗後の再試行や、選ばれなかった候補の探索に備え、集合は空にしない。
             self.start_compaction(inputs, false);
@@ -307,10 +307,14 @@ impl Engine {
     /// 残りの合計より大きくならない並びだけを選ぶ。大きくなったセグメントを、小さなセグメントが
     /// 少したまるたびに自動で丸ごと書き直すのを防ぐためである。
     ///
+    /// ほかのセグメントに連番の範囲を包含されているセグメントは選ばない。rewrite は入力を
+    /// 一覧に残すため、古いカタログの版だけが参照する入力が残る。これを書き直すと、同じ
+    /// 範囲の出力を作り直すことになるためである。
+    ///
     /// まとめるたびに大きさがおよそ倍になるため、同じ行を書き直す回数は、全体の大きさの
     /// 対数程度で済む。
     fn select_compaction(
-        &self,
+        &mut self,
         min_segments: usize,
         automatic: bool,
         pending: Option<&BTreeSet<u64>>,
@@ -330,12 +334,33 @@ impl Engine {
             candidates.retain(|segment| tables.contains(&segment.table));
         }
         candidates.sort_by(|left, right| {
-            (&left.table, left.partition_start_ms, left.sequence).cmp(&(
-                &right.table,
-                right.partition_start_ms,
-                right.sequence,
-            ))
+            (&left.table, left.partition_start_ms, left.sequence)
+                .cmp(&(&right.table, right.partition_start_ms, right.sequence))
+                .then_with(|| right.last_sequence.cmp(&left.last_sequence))
         });
+        // 同じ範囲を包含するセグメントのうち、最も広いものだけを候補に残す。連番の昇順に
+        // 並んでいるため、直前までに見た最も広いセグメントと比べればよい
+        let mut covered = BTreeSet::new();
+        let mut widest: Option<&SegmentInfo> = None;
+        for segment in &candidates {
+            let Some(cover) = widest else {
+                widest = Some(segment);
+                continue;
+            };
+            if cover.table != segment.table
+                || cover.partition_start_ms != segment.partition_start_ms
+            {
+                widest = Some(segment);
+                continue;
+            }
+            if cover.path != segment.path && cover.last_sequence >= segment.last_sequence {
+                covered.insert(segment.path.as_str());
+            }
+            if segment.last_sequence > cover.last_sequence {
+                widest = Some(segment);
+            }
+        }
+        candidates.retain(|segment| !covered.contains(segment.path.as_str()));
         let eligible = |segment: &SegmentInfo| {
             segment.num_bytes < target
                 && !self.compaction_skips.contains(&segment.path)
@@ -359,7 +384,11 @@ impl Engine {
                 let Some(merged) = total.checked_add(next.num_bytes) else {
                     break;
                 };
-                if !adjacent || !eligible(next) || merged > target {
+                // スキーマが合わなかった組は、隣り合っていてもまとめない
+                let pair_skipped = self
+                    .compaction_pair_skips
+                    .contains(&(previous.path.clone(), next.path.clone()));
+                if !adjacent || pair_skipped || !eligible(next) || merged > target {
                     break;
                 }
                 total = merged;
@@ -450,23 +479,29 @@ impl Engine {
                 // 行を書き直し終えたセグメントが 2 つ以上あり、Partial / Fatal でなければ
                 // そこまでをまとめる
                 let enough = compaction.consumed >= MIN_SEGMENTS;
-                // 同じ組み合わせを選び直さないよう、原因になったセグメントを対象から外す。
-                // スキーマが違う場合は、どちらのセグメントも読めるため、手前のほうを外す。
-                // 手前までをまとめる場合は、まとめた後のセグメントを外す
-                let skipped = match rejection {
+                // 読めないセグメントは以後も選ばない。スキーマが違う場合は、その組を
+                // まとめられない組として記録し、以後はその境界で並びを切る
+                let mut skipped: Option<String> = None;
+                match rejection {
                     Rejection::Unreadable | Rejection::Partial => {
-                        Some(compaction.inputs[compaction.consumed].path.clone())
+                        let path = compaction.inputs[compaction.consumed].path.clone();
+                        self.compaction_skips.insert(path.clone());
+                        skipped = Some(path);
                     }
-                    Rejection::SchemaMismatch if enough => {
-                        compaction.inputs.truncate(compaction.consumed);
-                        Some(compacted_path(&compaction))
+                    Rejection::SchemaMismatch => {
+                        let next = compaction.inputs[compaction.consumed].path.clone();
+                        let previous = if enough {
+                            compaction.inputs.truncate(compaction.consumed);
+                            compacted_path(&compaction)
+                        } else {
+                            compaction.inputs[0].path.clone()
+                        };
+                        self.compaction_pair_skips.insert((previous, next.clone()));
+                        skipped = Some(next);
                     }
-                    Rejection::SchemaMismatch => Some(compaction.inputs[0].path.clone()),
-                    Rejection::Fatal => None,
-                };
-                if let Some(path) = &skipped
-                    && self.compaction_skips.insert(path.clone())
-                {
+                    Rejection::Fatal => {}
+                }
+                if skipped.is_some() {
                     self.revisit_compaction_partition(compaction.inputs[0].partition_start_ms);
                 }
                 if !matches!(rejection, Rejection::Fatal | Rejection::Partial) && enough {

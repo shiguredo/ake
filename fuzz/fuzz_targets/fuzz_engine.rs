@@ -2,9 +2,10 @@
 //!
 //! 任意の設定と、任意の順序・内容の操作や通知でパニックしないことを確かめる。
 //! 依頼していない操作の結果や、種類の合わない結果も通知する。書き込みが必ず空でない
-//! 追記として依頼されることと、完了待ちのバイト数が負にならないことも確かめる。
+//! 追記として依頼されることも確かめる。
 //! コンパクションと rewrite の読み込みには、任意のバイト列を、読んだファイルの内容として渡す。
 //! rewrite と removeSealed と finalize は、任意のパスを渡してもパニックしないことを確かめる。
+//! rewriteTables と appendOwned と、置き換え済みセグメントを残す復旧も対象に含める。
 
 #![no_main]
 
@@ -37,6 +38,13 @@ enum Operation {
     Compact,
     /// 入力を残したまま、まとめられるセグメントを書き直す
     Rewrite,
+    /// 指定したテーブルだけを書き直す
+    RewriteTables(Vec<String>),
+    /// 所有権を渡して追記する
+    AppendOwned {
+        table: u8,
+        rows: u8,
+    },
     /// 指定したパスを確定済みの一覧から外す
     RemoveSealed(Vec<String>),
     /// 指定したパスを確定済みの一覧から外し、削除を依頼する
@@ -70,6 +78,8 @@ struct FuzzInput {
     segment_max_bytes: u16,
     segment_interval_ms: u16,
     max_pending_io_bytes: u16,
+    /// 置き換え済みセグメントを残す復旧を使うかどうか
+    keep_superseded: bool,
     operations: Vec<Operation>,
 }
 
@@ -105,7 +115,12 @@ fuzz_target!(|input: FuzzInput| {
     config.segment_max_bytes = u64::from(input.segment_max_bytes);
     config.segment_interval_ms = u64::from(input.segment_interval_ms);
     config.max_pending_io_bytes = u64::from(input.max_pending_io_bytes);
-    let mut engine = match Engine::new(config) {
+    let created = if input.keep_superseded {
+        Engine::new_keeping_superseded_segments(config)
+    } else {
+        Engine::new(config)
+    };
+    let mut engine = match created {
         Ok(engine) => engine,
         Err(error) => {
             let _ = format!("{error} {error:?}");
@@ -151,6 +166,20 @@ fuzz_target!(|input: FuzzInput| {
             }
             Operation::Rewrite => {
                 check(engine.rewrite());
+            }
+            Operation::RewriteTables(names) => {
+                let tables: std::collections::BTreeSet<String> = names.into_iter().collect();
+                check(engine.rewrite_tables(&tables));
+            }
+            Operation::AppendOwned { table, rows } => {
+                let ids: Vec<i64> = (next_id..next_id + i64::from(rows)).collect();
+                next_id += i64::from(rows);
+                let text = Column::string(ids.iter().map(|id| id.to_string()).collect())
+                    .with_validity(ids.iter().map(|id| id % 2 == 0).collect())
+                    .expect("有効フラグの個数は一致している");
+                let batch =
+                    ColumnBatch::new(vec![Column::int64(ids), text]).expect("バッチは正しい");
+                check(engine.append_owned(TableId::new(u32::from(table)), batch, now_ms));
             }
             Operation::RemoveSealed(paths) => {
                 check(engine.remove_sealed(&paths));

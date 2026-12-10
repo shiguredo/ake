@@ -11,8 +11,14 @@ use crate::parquet::error::Error;
 use crate::parquet::format::{self, ColumnChunkMeta, RowGroupMeta, ValueEncoding};
 use crate::parquet::levels;
 use crate::parquet::plain::{self, VariantPart};
-use crate::parquet::schema::Schema;
+use crate::parquet::schema::{DataType, Schema};
 use crate::parquet::statistics::{self, Statistics};
+
+/// パーティションの開始時刻を繰り返す、INT64 のカラムを作る。
+fn partition_start_column(partition_start_ms: u64, rows: usize) -> Column {
+    let value = i64::try_from(partition_start_ms).unwrap_or(i64::MAX);
+    Column::int64(core::iter::repeat_n(value, rows).collect())
+}
 
 /// 未確定のローグループとしてバッファリングできる概算サイズの上限 (バイト)。
 ///
@@ -161,22 +167,101 @@ impl ParquetEncoder {
         Ok(())
     }
 
+    /// バッチの末尾に、パーティションの開始時刻の列を付けて追加する。
+    ///
+    /// スキーマの最後のカラムは INT64 でなければならない。バッチのカラム数は、スキーマの
+    /// カラム数より 1 つ少ない。エラーを返した場合、エンコーダーの状態は変化しない。
+    pub fn append_batch_with_partition_start(
+        &mut self,
+        batch: &ColumnBatch,
+        partition_start_ms: u64,
+    ) -> Result<(), Error> {
+        let expected_columns = self.partition_batch_columns()?;
+        let rows = batch.num_rows();
+        let extra_bytes = rows.saturating_mul(8);
+        let size = self.validate_batch_columns(batch, expected_columns, extra_bytes)?;
+        for (buffered, column) in self.row_group.iter_mut().zip(batch.columns()) {
+            buffered.append(column);
+        }
+        self.append_partition_column(partition_start_ms, rows);
+        self.buffered_rows += rows;
+        self.buffered_bytes = size;
+        Ok(())
+    }
+
+    /// バッチの所有権を受け取り、末尾にパーティションの開始時刻の列を付けて追加する。
+    ///
+    /// 意味とエラーは [`ParquetEncoder::append_batch_with_partition_start`] と同じである。
+    pub fn append_batch_owned_with_partition_start(
+        &mut self,
+        batch: ColumnBatch,
+        partition_start_ms: u64,
+    ) -> Result<(), Error> {
+        let expected_columns = self.partition_batch_columns()?;
+        let rows = batch.num_rows();
+        let extra_bytes = rows.saturating_mul(8);
+        let size = self.validate_batch_columns(&batch, expected_columns, extra_bytes)?;
+        for (buffered, column) in self.row_group.iter_mut().zip(batch.into_columns()) {
+            buffered.append_owned(column);
+        }
+        self.append_partition_column(partition_start_ms, rows);
+        self.buffered_rows += rows;
+        self.buffered_bytes = size;
+        Ok(())
+    }
+
+    /// パーティションの開始時刻の列を追加できるスキーマか確かめ、バッチのカラム数を返す。
+    fn partition_batch_columns(&self) -> Result<usize, Error> {
+        let fields = self.schema.fields();
+        let Some(last) = fields.last() else {
+            return Err(Error::ColumnCountMismatch {
+                expected: 1,
+                actual: 0,
+            });
+        };
+        if last.data_type() != DataType::Int64 {
+            return Err(Error::ColumnTypeMismatch {
+                index: fields.len() - 1,
+                expected: DataType::Int64,
+                actual: last.data_type(),
+            });
+        }
+        Ok(fields.len() - 1)
+    }
+
+    /// パーティションの開始時刻の列を、未確定のローグループの末尾へ追加する。
+    fn append_partition_column(&mut self, partition_start_ms: u64, rows: usize) {
+        if let Some(buffered) = self.row_group.last_mut() {
+            buffered.append(&partition_start_column(partition_start_ms, rows));
+        }
+    }
+
     /// バッチを未確定のローグループに追加できるか検証し、追加後の概算サイズを返す。
     ///
     /// [`ParquetEncoder::append_batch`] と [`ParquetEncoder::append_batch_owned`] の
     /// 共通処理である。エラーを返した場合、エンコーダーの状態は変化しない。
     fn validate_batch(&self, batch: &ColumnBatch) -> Result<usize, Error> {
+        self.validate_batch_columns(batch, self.schema.fields().len(), 0)
+    }
+
+    /// 指定したカラム数までの検証を行い、追加分の概算バイト数を足したサイズを返す。
+    fn validate_batch_columns(
+        &self,
+        batch: &ColumnBatch,
+        expected_columns: usize,
+        extra_bytes: usize,
+    ) -> Result<usize, Error> {
         self.ensure_open()?;
 
         let fields = self.schema.fields();
         let columns = batch.columns();
-        if columns.len() != fields.len() {
+        if columns.len() != expected_columns {
             return Err(Error::ColumnCountMismatch {
-                expected: fields.len(),
+                expected: expected_columns,
                 actual: columns.len(),
             });
         }
-        let mut batch_bytes = 0usize;
+        let mut batch_bytes = extra_bytes;
         for (index, (field, column)) in fields.iter().zip(columns).enumerate() {
             if column.data_type() != field.data_type() {
                 return Err(Error::ColumnTypeMismatch {

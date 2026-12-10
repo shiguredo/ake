@@ -9,6 +9,7 @@
 // snapshots に保存する。複数のテーブルを 1 つのトランザクションで公開できる。
 
 import type { IcebergTableData } from "./export.ts";
+import type { ManifestColumnStatistics } from "./manifest.ts";
 /** IndexedDB に保存するデータファイル 1 つ分の情報 */
 export interface CatalogDataFile {
   /** Iceberg のメタデータに書く場所 */
@@ -19,10 +20,120 @@ export interface CatalogDataFile {
   readonly sizeInBytes: string;
   /** ファイルの行数。IndexedDB で扱いやすいよう文字列にする */
   readonly recordCount: string;
+  /** ファイルの先頭の行に割り当てた row ID。古い記録にはない */
+  readonly firstRowId?: string;
+  /** カラムの統計情報。古い記録にはない */
+  readonly statistics?: CatalogColumnStatistics;
   /** ファイルが追加されたスナップショットの ID。古い記録にはない */
   readonly addedSnapshotId?: number;
   /** ファイルが追加されたときの sequence number。古い記録にはない */
   readonly dataSequenceNumber?: number;
+}
+
+/** IndexedDB に保存する、データファイルのカラム統計。キーは field ID の文字列 */
+export interface CatalogColumnStatistics {
+  readonly columnSizes?: Readonly<Record<string, string>>;
+  readonly valueCounts?: Readonly<Record<string, string>>;
+  readonly nullValueCounts?: Readonly<Record<string, string>>;
+  readonly lowerBounds?: Readonly<Record<string, string>>;
+  readonly upperBounds?: Readonly<Record<string, string>>;
+}
+
+/** 数値の map を、IndexedDB に保存できるオブジェクトにする */
+function longMapToRecord(
+  map: ReadonlyMap<number, bigint> | undefined,
+): Record<string, string> | undefined {
+  if (map === undefined || map.size === 0) {
+    return undefined;
+  }
+  const record: Record<string, string> = {};
+  for (const [key, value] of map) {
+    record[String(key)] = value.toString();
+  }
+  return record;
+}
+
+/** バイト列の map を、IndexedDB に保存できるオブジェクトにする */
+function bytesMapToRecord(
+  map: ReadonlyMap<number, Uint8Array> | undefined,
+): Record<string, string> | undefined {
+  if (map === undefined || map.size === 0) {
+    return undefined;
+  }
+  const record: Record<string, string> = {};
+  for (const [key, value] of map) {
+    record[String(key)] = hexOfBytes(value);
+  }
+  return record;
+}
+
+/** バイト列を 16 進数にする */
+function hexOfBytes(bytes: Uint8Array): string {
+  let text = "";
+  for (const byte of bytes) {
+    text += byte.toString(16).padStart(2, "0");
+  }
+  return text;
+}
+
+/** 16 進数をバイト列にする */
+function bytesOfHex(text: string): Uint8Array {
+  const bytes = new Uint8Array(text.length / 2);
+  for (let index = 0; index < bytes.length; index += 1) {
+    bytes[index] = Number.parseInt(text.slice(index * 2, index * 2 + 2), 16);
+  }
+  return bytes;
+}
+
+/** 統計情報を、IndexedDB に保存する形へ変換する */
+export function toCatalogStatistics(statistics: ManifestColumnStatistics): CatalogColumnStatistics {
+  const columnSizes = longMapToRecord(statistics.columnSizes);
+  const valueCounts = longMapToRecord(statistics.valueCounts);
+  const nullValueCounts = longMapToRecord(statistics.nullValueCounts);
+  const lowerBounds = bytesMapToRecord(statistics.lowerBounds);
+  const upperBounds = bytesMapToRecord(statistics.upperBounds);
+  return {
+    ...(columnSizes === undefined ? {} : { columnSizes }),
+    ...(valueCounts === undefined ? {} : { valueCounts }),
+    ...(nullValueCounts === undefined ? {} : { nullValueCounts }),
+    ...(lowerBounds === undefined ? {} : { lowerBounds }),
+    ...(upperBounds === undefined ? {} : { upperBounds }),
+  };
+}
+
+/** IndexedDB に保存した統計情報を、manifest に書く形へ戻す */
+export function fromCatalogStatistics(
+  statistics: CatalogColumnStatistics,
+): ManifestColumnStatistics {
+  return {
+    columnSizes: longRecordToMap(statistics.columnSizes),
+    valueCounts: longRecordToMap(statistics.valueCounts),
+    nullValueCounts: longRecordToMap(statistics.nullValueCounts),
+    lowerBounds: bytesRecordToMap(statistics.lowerBounds),
+    upperBounds: bytesRecordToMap(statistics.upperBounds),
+  };
+}
+
+/** 数値の map を戻す */
+function longRecordToMap(
+  record: Readonly<Record<string, string>> | undefined,
+): Map<number, bigint> {
+  const map = new Map<number, bigint>();
+  for (const [key, value] of Object.entries(record ?? {})) {
+    map.set(Number(key), BigInt(value));
+  }
+  return map;
+}
+
+/** バイト列の map を戻す */
+function bytesRecordToMap(
+  record: Readonly<Record<string, string>> | undefined,
+): Map<number, Uint8Array> {
+  const map = new Map<number, Uint8Array>();
+  for (const [key, value] of Object.entries(record ?? {})) {
+    map.set(Number(key), bytesOfHex(value));
+  }
+  return map;
 }
 
 /** IndexedDB に保存するテーブル 1 つ分の情報 */
@@ -66,6 +177,10 @@ export function toCatalogRecord(table: IcebergTableData): CatalogRecord {
       relativePath: file.relativePath,
       sizeInBytes: file.sizeInBytes.toString(),
       recordCount: file.recordCount.toString(),
+      firstRowId: file.firstRowId.toString(),
+      ...(file.statistics === undefined
+        ? {}
+        : { statistics: toCatalogStatistics(file.statistics) }),
       addedSnapshotId: file.addedSnapshotId,
       dataSequenceNumber: file.dataSequenceNumber,
     })),
@@ -231,7 +346,7 @@ export class IcebergCatalog {
    * はじめて開くときは、テーブルを保存するオブジェクトストアを作る。
    */
   static async open(name: string): Promise<IcebergCatalog> {
-    const request = indexedDB.open(name, 2);
+    const request = indexedDB.open(name, 3);
     request.addEventListener(
       "upgradeneeded",
       () => {
@@ -239,8 +354,15 @@ export class IcebergCatalog {
         if (!database.objectStoreNames.contains("tables")) {
           database.createObjectStore("tables", { keyPath: "table" });
         }
-        if (!database.objectStoreNames.contains("snapshots")) {
-          database.createObjectStore("snapshots", { keyPath: "id" });
+        if (database.objectStoreNames.contains("snapshots")) {
+          // v2 以前から更新した場合は、テーブル名の索引を追加する
+          const store = request.transaction?.objectStore("snapshots");
+          if (store !== undefined && !store.indexNames.contains("table")) {
+            store.createIndex("table", "table");
+          }
+        } else {
+          const store = database.createObjectStore("snapshots", { keyPath: "id" });
+          store.createIndex("table", "table");
         }
       },
       { once: true },
@@ -339,7 +461,8 @@ export class IcebergCatalog {
   /** テーブルのすべてのバージョンのスナップショットを、バージョンの昇順で返す */
   async listVersions(table: string): Promise<readonly CatalogRecord[]> {
     const transaction = this.#database.transaction("snapshots", "readonly");
-    const request = transaction.objectStore("snapshots").getAll();
+    // テーブル名の索引を使い、ほかのテーブルの版を読まない
+    const request = transaction.objectStore("snapshots").index("table").getAll(table);
     const records: unknown = await requestResult(request);
     await transactionDone(transaction);
     if (!Array.isArray(records)) {
@@ -350,9 +473,7 @@ export class IcebergCatalog {
       if (!isCatalogRecord(record)) {
         throw new Error("indexeddb record is not an iceberg catalog record");
       }
-      if (record.table === table) {
-        versions.push(record);
-      }
+      versions.push(record);
     }
     return versions.toSorted((left, right) => left.version - right.version);
   }

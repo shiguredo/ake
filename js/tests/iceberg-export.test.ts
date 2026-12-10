@@ -7,7 +7,7 @@
 
 import { assert, test } from "vite-plus/test";
 
-import { dataFileStateOf, segmentRelativePathOf } from "../src/iceberg/export.ts";
+import { allocateRowIds, dataFileStateOf, segmentRelativePathOf } from "../src/iceberg/export.ts";
 import type { SegmentInfo } from "../src/store.ts";
 
 /** テストで使うセグメントを作る。連番以外は同じ値にする */
@@ -60,4 +60,32 @@ test("前のスナップショットにあるファイルは、追加時の情�
     addedSnapshotId: 7,
     dataSequenceNumber: 2,
   });
+});
+
+test("追加されたファイルには、next-row-id から続く範囲を割り当てる", () => {
+  const allocation = allocateRowIds(
+    [
+      { status: "added", recordCount: 2n },
+      { status: "added", recordCount: 3n },
+    ],
+    10n,
+  );
+  assert.deepEqual(allocation.firstRowIds, [10n, 12n]);
+  assert.equal(allocation.firstRowId, 10n);
+  assert.equal(allocation.addedRows, 5n);
+  assert.equal(allocation.nextRowId, 15n);
+});
+
+test("以前からあるファイルは割り当て済みの row ID を使い、ない場合だけ後ろに割り当てる", () => {
+  const allocation = allocateRowIds(
+    [
+      { status: "existing", recordCount: 2n, firstRowId: 3n },
+      { status: "added", recordCount: 1n },
+      { status: "existing", recordCount: 4n },
+    ],
+    10n,
+  );
+  assert.deepEqual(allocation.firstRowIds, [3n, 10n, 11n]);
+  assert.equal(allocation.addedRows, 5n);
+  assert.equal(allocation.nextRowId, 15n);
 });

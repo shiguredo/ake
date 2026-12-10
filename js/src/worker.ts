@@ -38,6 +38,8 @@ interface OpenStore {
   readonly retention: RetentionOptions | undefined;
   readonly startupExpiryCandidates: StartupExpiryCandidates;
   readonly tickIntervalMs: number;
+  /** エンジンを起動したときの、置き換え済みセグメントを残すかどうか */
+  readonly keepSupersededSegments: boolean;
   /** エンジンへ時刻を通知するタイマーの ID */
   readonly timer: ReturnType<typeof setInterval>;
   /** ポートごとの、完了の応答を待つコミット */
@@ -157,6 +159,7 @@ async function start(
     retention,
     startupExpiryCandidates,
     tickIntervalMs: request.tickIntervalMs,
+    keepSupersededSegments: request.keepSupersededSegments,
     timer,
     clients,
     tables: new Map(),
@@ -174,11 +177,13 @@ function ensureSameOptions(current: OpenStore, request: OpenRequest): void {
     ...current.options,
     directory: current.directory,
     tickIntervalMs: current.tickIntervalMs,
+    keepSupersededSegments: current.keepSupersededSegments,
   };
   const actual: Record<string, unknown> = {
     ...request.options,
     directory: request.directory,
     tickIntervalMs: request.tickIntervalMs,
+    keepSupersededSegments: request.keepSupersededSegments,
   };
   const different = Object.keys(expected).filter((key) => expected[key] !== actual[key]);
   if (different.length > 0) {

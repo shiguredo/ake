@@ -67,6 +67,11 @@ function actionPathOf(action: Exclude<Action, { kind: "list" | "read" }>): strin
   return action.kind === "rename" ? action.from : action.path;
 }
 
+/** 書き込み途中で、まだ公開していないファイルのパスかどうかを返す */
+function isIncompletePath(path: string): boolean {
+  return path.endsWith(".tmp");
+}
+
 /** エンジンを起動した結果 */
 export interface EngineStartResult {
   readonly runner: EngineRunner;
@@ -514,6 +519,19 @@ export class EngineRunner {
       return;
     }
     if (action.kind === "delete" || action.kind === "deleteDirectory") {
+      // 書き込み途中のファイルは読み取りの対象にならない。削除を待たせずに直列に実行し、
+      // 同じパスを作り直す次の試行と順序が入れ替わらないようにする
+      if (action.kind === "delete" && isIncompletePath(action.path)) {
+        try {
+          await this.#storage.delete(action.path);
+        } catch (error) {
+          this.#reportIoFailed(error, action.path);
+          this.#engine.ioFailed(action.operation);
+          return;
+        }
+        this.#engine.ioCompleted(action.operation);
+        return;
+      }
       // 読み取りのリースが解放されるまで待つ削除は、ほかの I/O を止めないよう別に進める
       this.#startDelete(action);
       return;

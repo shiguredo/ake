@@ -31,7 +31,7 @@ import type {
 } from "../store.ts";
 import type { Table } from "../table.ts";
 import type { CompactionResult, StartupExpiryCandidates } from "../wasm.ts";
-import { IcebergCatalog, toCatalogRecord } from "./catalog.ts";
+import { IcebergCatalog, fromCatalogStatistics, toCatalogRecord } from "./catalog.ts";
 import type { CatalogRecord } from "./catalog.ts";
 import {
   buildIcebergJsonTable,
@@ -187,6 +187,8 @@ export class IcebergStore {
   #autoCommitRunning = false;
   /** 閉じる処理を始めたかどうか */
   #closed = false;
+  /** このタブ内で、カタログのロック取得を直列化する待ち行列 */
+  #catalogQueue: Promise<void> = Promise.resolve();
 
   /**
    * 自動コミットに失敗したときに呼ばれる関数
@@ -195,6 +197,14 @@ export class IcebergStore {
    * 省略した場合は何もしない。
    */
   onCommitError: ((error: Error) => void) | undefined;
+
+  /** 直近の自動コミットの失敗。次に成功すると undefined に戻る */
+  #lastCommitError: Error | undefined;
+
+  /** 直近の自動コミットの失敗。まだ失敗していない場合は undefined */
+  get lastCommitError(): Error | undefined {
+    return this.#lastCommitError;
+  }
 
   private constructor(
     store: Store,
@@ -221,6 +231,13 @@ export class IcebergStore {
    * 公開に失敗したデータが対象である。開いた後は、一定間隔で自動的にカタログを更新する。
    */
   static async open(options: IcebergStoreOptions): Promise<IcebergStore> {
+    // リテンションはパーティションを丸ごと削除するため、保持している過去のスナップショットが
+    // 参照するファイルも消してしまう。Iceberg のストアでは受け付けない
+    if (options.retention !== undefined && options.retention !== false) {
+      throw new RangeError(
+        "retention is not supported by the iceberg store: it can delete files referenced by retained snapshots",
+      );
+    }
     const snapshotRetentionCount = options.snapshotRetentionCount ?? 2;
     if (!Number.isSafeInteger(snapshotRetentionCount) || snapshotRetentionCount < 1) {
       throw new RangeError("snapshotRetentionCount must be a positive safe integer");
@@ -229,7 +246,9 @@ export class IcebergStore {
     const catalog = await IcebergCatalog.open(catalogName);
     try {
       await gcOrphanParquet(options.directory, catalog);
-      // カタログを更新しない自動コンパクションは行わない。コンパクションは compact() で明示する。
+      // エンジン自身の自動コンパクションは行わない。カタログを更新しない書き換えは、
+      // カタログが参照するファイルを消すためである。Iceberg のカタログは、自動コミットの
+      // 周期で呼ぶ #maybeCompact が更新する
       // 復旧で置き換え済みのセグメントを削除すると、保持している過去のスナップショットが
       // 参照するファイルが消える。カタログが参照しなくなった後に、こちらで削除する
       const store = await openConfiguredStore(options, {
@@ -279,9 +298,33 @@ export class IcebergStore {
     return table;
   }
 
+  /**
+   * カタログのロックの取得を、このタブ内で直列化する
+   *
+   * 読み取りと書き込みの要求が同じタブから交差すると、Web Locks の待ち行列で自分自身の
+   * 共有ロックを待ち続けることがある。取得の手順だけを直列化して防ぐ。
+   */
+  async #withCatalogLockStep<ResultType>(step: () => Promise<ResultType>): Promise<ResultType> {
+    const previous = this.#catalogQueue;
+    const { promise, resolve } = Promise.withResolvers<void>();
+    // 待ち行列の末尾を、前の処理と今の処理が終わったら解決する Promise につなぐ
+    this.#catalogQueue = (async () => {
+      await previous;
+      await promise;
+    })();
+    await previous;
+    try {
+      return await step();
+    } finally {
+      resolve();
+    }
+  }
+
   /** カタログに登録されているテーブルの名前を返す */
   async tables(): Promise<readonly string[]> {
-    const release = await acquireCatalogReadLock(this.#catalogLock);
+    const release = await this.#withCatalogLockStep(() =>
+      acquireCatalogReadLock(this.#catalogLock),
+    );
     try {
       return await this.#catalog.listTables();
     } finally {
@@ -291,7 +334,9 @@ export class IcebergStore {
 
   /** カタログに保持している、指定したテーブルのバージョンを古い順に返す */
   async versions(table: string): Promise<readonly number[]> {
-    const release = await acquireCatalogReadLock(this.#catalogLock);
+    const release = await this.#withCatalogLockStep(() =>
+      acquireCatalogReadLock(this.#catalogLock),
+    );
     try {
       const records = await this.#catalog.listVersions(table);
       return records.map((record) => record.version);
@@ -386,6 +431,7 @@ export class IcebergStore {
     try {
       await this.commit();
       await this.#maybeCompact();
+      this.#lastCommitError = undefined;
     } catch (error) {
       // 次の周期で再試行する。失敗は利用者へ知らせる
       this.#reportCommitError(error);
@@ -396,12 +442,15 @@ export class IcebergStore {
 
   /** 自動コミットの失敗を利用者へ知らせる */
   #reportCommitError(error: unknown): void {
+    const failure = error instanceof Error ? error : new Error(String(error));
+    // ハンドラが未設定でも、最後の失敗として公開 API から参照できるようにする
+    this.#lastCommitError = failure;
     const handler = this.onCommitError;
     if (handler === undefined) {
       return;
     }
     try {
-      handler(error instanceof Error ? error : new Error(String(error)));
+      handler(failure);
     } catch {
       // 通知の失敗で、次の周期の再試行を止めない
     }
@@ -436,11 +485,32 @@ export class IcebergStore {
    */
   async #loadRecords(version?: number): Promise<Map<string, CatalogRecord>> {
     const records = new Map<string, CatalogRecord>();
+    if (version === undefined) {
+      for (const table of this.#tables.keys()) {
+        const record = await this.#catalog.load(table);
+        if (record !== undefined) {
+          records.set(table, record);
+        }
+      }
+      return records;
+    }
+
+    const versionsByTable = new Map<string, readonly CatalogRecord[]>();
+    let newestVersion = 0;
     for (const table of this.#tables.keys()) {
-      const record =
-        version === undefined
-          ? await this.#catalog.load(table)
-          : await this.#catalog.loadVersion(table, version);
+      const versions = await this.#catalog.listVersions(table);
+      versionsByTable.set(table, versions);
+      const newest = versions.at(-1);
+      if (newest !== undefined) {
+        newestVersion = Math.max(newestVersion, newest.version);
+      }
+    }
+    // まだ存在しない版を要求された
+    if (version > newestVersion) {
+      throw new SnapshotVersionNotFoundError(version);
+    }
+    for (const [table, versions] of versionsByTable) {
+      const record = recordAtVersion(versions, version);
       if (record !== undefined) {
         records.set(table, record);
       }
@@ -470,9 +540,19 @@ export class IcebergStore {
     if (record === undefined) {
       return;
     }
-    const { schemas } = parseMetadata(record);
-    const stored: unknown = Array.isArray(schemas) ? schemas[0] : undefined;
-    const actualFields = comparableFieldsOf(isRecord(stored) ? stored["fields"] : undefined);
+    const metadata = parseMetadata(record);
+    const { schemas } = metadata;
+    const currentSchemaId = metadata["current-schema-id"];
+    // 現在のスキーマは current-schema-id が指す要素である。先頭は最古のスキーマかもしれない
+    const schemaList: unknown[] = Array.isArray(schemas) ? schemas : [];
+    const stored = schemaList.find(
+      (schema): schema is Record<string, unknown> =>
+        isRecord(schema) && schema["schema-id"] === currentSchemaId,
+    );
+    if (stored === undefined) {
+      throw new SchemaMismatchError(name);
+    }
+    const actualFields = comparableFieldsOf(stored["fields"]);
     const expectedFields = expected.fields.map(comparableFieldOf);
     if (
       actualFields === undefined ||
@@ -534,6 +614,7 @@ export class IcebergStore {
     after: Snapshot,
     catalogSegments: readonly SegmentInfo[],
     outputs: readonly SegmentInfo[],
+    replaced: readonly SegmentInfo[],
   ): Promise<void> {
     try {
       const publishedRecords: CatalogRecord[] = [];
@@ -552,7 +633,10 @@ export class IcebergStore {
             getFile: after.getFile,
             close: () => Promise.resolve(),
           };
-          publishedRecords.push(await this.#buildRecord(table, registered, tableSnapshot, version));
+          const replacedOfTable = replaced.filter((segment) => segment.table === table);
+          publishedRecords.push(
+            await this.#buildRecord(table, registered, tableSnapshot, version, replacedOfTable),
+          );
         }
       }
       if (publishedRecords.length > 0) {
@@ -587,6 +671,7 @@ export class IcebergStore {
     registered: RegisteredTable,
     snapshot: Snapshot,
     version: number,
+    replaced?: readonly SegmentInfo[],
   ): Promise<CatalogRecord> {
     const versions = await this.#catalog.listVersions(table);
     // 履歴は、保持している最新の metadata が持つスナップショットの一覧から作る。
@@ -604,6 +689,10 @@ export class IcebergStore {
       tableUuid: tableUuidOf(versions) ?? crypto.randomUUID(),
       history,
       metadataLog: versions.map((record) => metadataLogOf(record)),
+      nextRowId: latestMetadata === undefined ? 0n : nextRowIdOf(parseMetadata(latestMetadata)),
+      ...(replaced === undefined
+        ? {}
+        : { operation: "replace" as const, deleted: deletedFilesOf(replaced) }),
       ...(latestMetadata === undefined ? {} : { previousFiles: previousFilesOf(latestMetadata) }),
     };
     const built =
@@ -623,15 +712,18 @@ export class IcebergStore {
    * その snapshot が閉じるまでコミットを待たせる。
    *
    * OPFS へのコミットが成功しても、カタログの公開に失敗した場合はリジェクトする。
-   * そのデータは次の自動コミットまたは明示的な commit で公開される。
+   * そのデータは同じセッションの次の自動コミットまたは明示的な commit で公開される。
+   * 公開できていないデータは、ストアを閉じたときや再起動したときの GC で削除されることがある。
    */
   async commit(): Promise<void> {
     // このストアの snapshot を開いたままだと、自分が保持している共有ロックを待ち続ける。
-    // 呼び出し側が閉じられるよう、待たずにエラーにする
-    if (hasOpenCatalogReadLock(this.#catalogLock)) {
-      throw new SnapshotOpenError("commit");
-    }
-    const release = await acquireWriteLock(this.#catalogLock);
+    // 呼び出し側が閉じられるよう、待たずにエラーにする。検査と取得は直列化する
+    const release = await this.#withCatalogLockStep(() => {
+      if (hasOpenCatalogReadLock(this.#catalogLock)) {
+        throw new SnapshotOpenError("commit");
+      }
+      return acquireWriteLock(this.#catalogLock);
+    });
     try {
       const previousRecords = await this.#loadRecords();
       const retainedPaths = await this.#retainedPathsOf();
@@ -718,7 +810,9 @@ export class IcebergStore {
    * 期限切れになったバージョンは読めず、[`SnapshotVersionNotFoundError`] になる。
    */
   async snapshot(version?: number): Promise<IcebergSnapshot> {
-    const release = await acquireCatalogReadLock(this.#catalogLock);
+    const release = await this.#withCatalogLockStep(() =>
+      acquireCatalogReadLock(this.#catalogLock),
+    );
     let inner: Snapshot;
     try {
       inner = await this.#store.snapshot();
@@ -767,11 +861,14 @@ export class IcebergStore {
    * 解放する。これにより、入力ファイルの削除は新しいカタログの公開後に行われる。
    */
   async compact(): Promise<CompactionResult> {
-    // このストアの snapshot を開いたままだと、自分が保持している共有ロックを待ち続ける
-    if (hasOpenCatalogReadLock(this.#catalogLock)) {
-      throw new SnapshotOpenError("compact");
-    }
-    const release = await acquireWriteLock(this.#catalogLock);
+    // このストアの snapshot を開いたままだと、自分が保持している共有ロックを待ち続ける。
+    // 検査と取得は直列化する
+    const release = await this.#withCatalogLockStep(() => {
+      if (hasOpenCatalogReadLock(this.#catalogLock)) {
+        throw new SnapshotOpenError("compact");
+      }
+      return acquireWriteLock(this.#catalogLock);
+    });
     try {
       const before = await this.#store.snapshot();
       try {
@@ -818,7 +915,7 @@ export class IcebergStore {
           const replacedIds = new Set(replaced.map((segment) => segment.id));
           const catalogSegments = after.segments.filter((segment) => !replacedIds.has(segment.id));
 
-          await this.#publishCompaction(previousRecords, after, catalogSegments, outputs);
+          await this.#publishCompaction(previousRecords, after, catalogSegments, outputs, replaced);
           await this.#expireSnapshots();
         } finally {
           await after.close();
@@ -849,18 +946,64 @@ export class IcebergStore {
     const releases = [...this.#snapshotReleases];
     this.#snapshotReleases.clear();
     await Promise.allSettled(releases.map((close) => close()));
+    let committed = false;
     try {
       // 閉じる前に、残っているデータを Iceberg として公開する
       await this.commit();
+      committed = true;
     } finally {
       try {
         await this.#store.close();
-        await gcOrphanParquet(this.#directory, this.#catalog);
+        // 公開に失敗したデータは、利用者が再試行できるよう、この close では消さない
+        if (committed) {
+          await gcOrphanParquet(this.#directory, this.#catalog);
+        }
       } finally {
         this.#catalog.close();
       }
     }
   }
+}
+
+/**
+ * 指定した版のカタログレコードを返す
+ *
+ * その版で変更されていないテーブルは直前の版を返す。その版より後に作られたテーブル、
+ * または期限切れで版を失ったテーブルは、版が存在しないものとしてエラーにする。
+ */
+function recordAtVersion(
+  versions: readonly CatalogRecord[],
+  version: number,
+): CatalogRecord | undefined {
+  const [oldest] = versions;
+  const newest = versions.at(-1);
+  if (oldest === undefined || newest === undefined) {
+    return undefined;
+  }
+  if (version < oldest.version) {
+    throw new SnapshotVersionNotFoundError(version);
+  }
+  if (version > newest.version) {
+    return newest;
+  }
+  const record = versions.find((candidate) => candidate.version === version);
+  if (record === undefined) {
+    throw new SnapshotVersionNotFoundError(version);
+  }
+  return record;
+}
+
+/** 置き換えたセグメントの概要を返す */
+function deletedFilesOf(segments: readonly SegmentInfo[]): {
+  readonly fileCount: number;
+  readonly rowCount: bigint;
+  readonly fileSize: bigint;
+} {
+  return {
+    fileCount: segments.length,
+    rowCount: segments.reduce((total, segment) => total + (segment.rows ?? 0n), 0n),
+    fileSize: segments.reduce((total, segment) => total + segment.bytes, 0n),
+  };
 }
 
 /** 値がオブジェクトかどうかを返す */
@@ -896,21 +1039,38 @@ function parseMetadata(record: CatalogRecord): Record<string, unknown> {
 /**
  * カタログのレコードから、データファイルが追加されたときの情報を取り出す
  *
- * 古い記録には追加時の情報がないため、その場合はレコードのバージョンを sequence number、
- * metadata.json の現在のスナップショット ID を追加時の ID とみなす。
+ * 追加時の情報を持たない古い記録のファイルは、来歴を推測せず、このスナップショットで
+ * 追加されたファイルとして扱う。
  */
 function previousFilesOf(record: CatalogRecord): Map<string, DataFileOrigin> {
   const files = new Map<string, DataFileOrigin>();
-  const metadata = parseMetadata(record);
-  const currentSnapshotId = metadata["current-snapshot-id"];
-  const fallbackSnapshotId = typeof currentSnapshotId === "number" ? currentSnapshotId : 0;
   for (const file of record.dataFiles) {
-    files.set(file.relativePath, {
-      addedSnapshotId: file.addedSnapshotId ?? fallbackSnapshotId,
-      dataSequenceNumber: file.dataSequenceNumber ?? record.version,
-    });
+    if (file.addedSnapshotId !== undefined && file.dataSequenceNumber !== undefined) {
+      files.set(file.relativePath, {
+        addedSnapshotId: file.addedSnapshotId,
+        dataSequenceNumber: file.dataSequenceNumber,
+        recordCount: BigInt(file.recordCount),
+        ...(file.firstRowId === undefined ? {} : { firstRowId: BigInt(file.firstRowId) }),
+        ...(file.statistics === undefined
+          ? {}
+          : { statistics: fromCatalogStatistics(file.statistics) }),
+      });
+    }
   }
   return files;
+}
+
+/** 数値ならその値、そうでなければ 0 を返す */
+function numberOrZero(value: unknown): number {
+  return typeof value === "number" ? value : 0;
+}
+
+/** metadata.json の next-row-id を返す */
+function nextRowIdOf(metadata: Record<string, unknown>): bigint {
+  const value = metadata["next-row-id"];
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0
+    ? BigInt(value)
+    : 0n;
 }
 
 /** Iceberg のカラム 1 つを、比較できる文字列にする */
@@ -974,6 +1134,8 @@ function snapshotHistoryOf(record: CatalogRecord): SnapshotHistoryEntry[] {
         sequenceNumber,
         timestampMs,
         manifestListPath,
+        firstRowId: numberOrZero(snapshot["first-row-id"]),
+        addedRows: numberOrZero(snapshot["added-rows"]),
         summary: stringRecordOf(snapshot["summary"]),
       },
     ];
@@ -991,10 +1153,14 @@ function metadataLogOf(record: CatalogRecord): MetadataLogEntry {
 
 /** カタログのレコードから、テーブルの UUID を取り出す */
 function tableUuidOf(records: readonly CatalogRecord[]): string | undefined {
-  for (const record of records) {
-    const tableUuid = parseMetadata(record)["table-uuid"];
-    if (typeof tableUuid === "string") {
-      return tableUuid;
+  // テーブルの同一性は、最新の版が持つ UUID を正とする
+  for (let index = records.length - 1; index >= 0; index -= 1) {
+    const record = records[index];
+    if (record !== undefined) {
+      const tableUuid = parseMetadata(record)["table-uuid"];
+      if (typeof tableUuid === "string") {
+        return tableUuid;
+      }
     }
   }
   return undefined;

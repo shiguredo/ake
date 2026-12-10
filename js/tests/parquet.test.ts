@@ -190,6 +190,8 @@ test("Footer から行数とカラムの定義を読める", async () => {
       ["small", "int32", false],
       ["ratio32", "float32", false],
       ["ratio64", "float64", false],
+      // エンジンが書くパーティションのカラムは、ユーザーのカラムの後ろに入る
+      ["_ake_partition_start_ms", "int64", true],
     ],
   );
   assert.equal(await numRows(file), 3);
@@ -283,7 +285,8 @@ test("columns を省略すると全カラムを読む", async () => {
   await ensureTestWasm();
   const file = await buildFile();
   const result = await readParquetColumns(file);
-  assert.equal(result.columns.length, FIELDS.length);
+  // ユーザーのカラムに、パーティションのカラムを加えた数になる
+  assert.equal(result.columns.length, FIELDS.length + 1);
 });
 
 /** signal が中断済みなら、読み取りを開始しない */
@@ -382,6 +385,7 @@ test("VARIANT のカラムは明示しない限り読まない", async () => {
     [
       ["recorded_at", "timestamp"],
       ["payload", "variant"],
+      ["_ake_partition_start_ms", "int64"],
     ],
   );
 

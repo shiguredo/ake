@@ -13,10 +13,11 @@ use ake::action::Action;
 use ake::config::{EngineConfig, Retention};
 use ake::engine::Engine;
 use ake::error::Error;
-use ake::event::Event;
+use ake::event::{Event, FileEntry};
 use ake::id::{CommitId, OperationId, TableId};
 use ake::notification::Notification;
-use ake::parquet::column::{Column, ColumnBatch};
+use ake::parquet::column::{Column, ColumnBatch, Values};
+use ake::parquet::reader::ParquetReader;
 use ake::parquet::schema::{DataType, Field, Schema};
 use memory_storage::MemoryStorage;
 
@@ -1189,4 +1190,65 @@ fn rename_failure_discards_segment_and_fails_commit() {
     assert!(matches!(&delete, Action::Delete { path, .. } if path == incomplete));
     assert_eq!(engine.poll_action(), None);
     assert!(storage.files.is_empty());
+}
+
+/// 列挙に同じパスが 2 回現れても、確定済みの一覧には 1 つだけ残す。
+#[test]
+fn recovery_dedupes_repeated_paths_when_keeping_superseded_segments() {
+    let mut config = EngineConfig::new();
+    config.initial_wall_ms = 3_600_000;
+    let mut engine = Engine::new_keeping_superseded_segments(config).expect("設定は正しい");
+    let action = engine.poll_action().expect("列挙が依頼される");
+    let path =
+        "tables/clock/partition_ms=3600000/partition_start_ms=3600000/000000.parquet".to_string();
+    engine
+        .handle_event(Event::Listed {
+            operation: action.operation(),
+            entries: vec![
+                FileEntry {
+                    path: path.clone(),
+                    size: 10,
+                },
+                FileEntry { path, size: 10 },
+            ],
+        })
+        .expect("結果は受け付けられる");
+
+    let paths: Vec<&str> = engine
+        .segments()
+        .iter()
+        .map(|segment| segment.path.as_str())
+        .collect();
+    assert_eq!(
+        paths,
+        ["tables/clock/partition_ms=3600000/partition_start_ms=3600000/000000.parquet"]
+    );
+}
+
+/// データファイルには、ユーザーのカラムの後ろにパーティションの開始時刻のカラムが入る。
+#[test]
+fn segments_include_the_partition_start_column() {
+    let mut config = EngineConfig::new();
+    config.initial_wall_ms = 7_200_000;
+    let (mut engine, mut storage) = ready_engine(config);
+    let table = engine.create_table("clock", schema()).expect("作成できる");
+    engine.append(table, &batch(2), 0).expect("追加できる");
+    engine.commit().expect("コミットできる");
+    storage.run(&mut engine);
+
+    let path = "tables/clock/partition_ms=3600000/partition_start_ms=7200000/000000.parquet";
+    let bytes = storage.files.get(path).expect("ファイルがある");
+    let reader = ParquetReader::new(bytes).expect("読める");
+    let schema = reader.schema();
+    assert_eq!(schema.fields().len(), 2);
+    assert_eq!(schema.fields()[0].name(), "value");
+    assert_eq!(schema.fields()[1].name(), "_ake_partition_start_ms");
+    assert_eq!(schema.fields()[1].data_type(), DataType::Int64);
+
+    // パーティションの開始時刻が、すべての行に書かれている
+    let batch = reader.read_row_group(0, 1024).expect("読める");
+    let Values::Int64(values) = batch.columns()[1].values() else {
+        panic!("パーティションのカラムが INT64 ではない");
+    };
+    assert_eq!(values, &[7_200_000, 7_200_000]);
 }

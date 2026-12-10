@@ -226,11 +226,12 @@ impl Engine {
     /// - `path`: ストアのルートからの相対パス (区切り文字は `/`)
     /// - `size`: ファイルサイズ (バイト)
     #[wasm_bindgen(js_name = listAdd)]
-    pub fn list_add(&mut self, path: String, size: f64) {
+    pub fn list_add(&mut self, path: String, size: f64) -> Result<(), JsError> {
         self.entries.push(FileEntry {
             path,
-            size: size as u64,
+            size: to_milliseconds(size, "file size")?,
         });
+        Ok(())
     }
 
     /// ファイルの列挙の成功を、組み立てた結果とともに通知する。

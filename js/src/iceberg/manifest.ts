@@ -9,7 +9,6 @@
 //
 // この実装では、次の制限を置く。
 //
-// - カラムの統計 (column_sizes, value_counts, lower_bounds など) は書かない
 // - 1 つの manifest に、そのスナップショットのすべてのデータファイルを入れる
 
 import { AvroBuffer, writeObjectContainerFile } from "./avro.ts";
@@ -19,7 +18,7 @@ import { AvroBuffer, writeObjectContainerFile } from "./avro.ts";
  *
  * Iceberg v3 の manifest_file のフィールドを、field ID 付きで並べている。
  */
-const MANIFEST_LIST_SCHEMA = `{"type":"record","name":"manifest_file","fields":[{"name":"manifest_path","type":"string","field-id":500},{"name":"manifest_length","type":"long","field-id":501},{"name":"partition_spec_id","type":"int","field-id":502},{"name":"content","type":"int","field-id":517},{"name":"sequence_number","type":"long","field-id":515},{"name":"min_sequence_number","type":"long","field-id":516},{"name":"added_snapshot_id","type":"long","field-id":503},{"name":"added_data_files_count","type":"int","field-id":504},{"name":"existing_data_files_count","type":"int","field-id":505},{"name":"deleted_data_files_count","type":"int","field-id":506},{"name":"added_rows_count","type":"long","field-id":512},{"name":"existing_rows_count","type":"long","field-id":513},{"name":"deleted_rows_count","type":"long","field-id":514},{"name":"partitions","type":["null",{"type":"array","items":{"type":"record","name":"r508","fields":[{"name":"contains_null","type":"boolean","field-id":509},{"name":"contains_nan","type":["null","boolean"],"default":null,"field-id":518},{"name":"lower_bound","type":["null","bytes"],"default":null,"field-id":510},{"name":"upper_bound","type":["null","bytes"],"default":null,"field-id":511}]},"element-id":508}],"default":null,"field-id":507}]}`;
+const MANIFEST_LIST_SCHEMA = `{"type":"record","name":"manifest_file","fields":[{"name":"manifest_path","type":"string","field-id":500},{"name":"manifest_length","type":"long","field-id":501},{"name":"partition_spec_id","type":"int","field-id":502},{"name":"content","type":"int","field-id":517},{"name":"sequence_number","type":"long","field-id":515},{"name":"min_sequence_number","type":"long","field-id":516},{"name":"added_snapshot_id","type":"long","field-id":503},{"name":"added_data_files_count","type":"int","field-id":504},{"name":"existing_data_files_count","type":"int","field-id":505},{"name":"deleted_data_files_count","type":"int","field-id":506},{"name":"added_rows_count","type":"long","field-id":512},{"name":"existing_rows_count","type":"long","field-id":513},{"name":"deleted_rows_count","type":"long","field-id":514},{"name":"partitions","type":["null",{"type":"array","items":{"type":"record","name":"r508","fields":[{"name":"contains_null","type":"boolean","field-id":509},{"name":"contains_nan","type":["null","boolean"],"default":null,"field-id":518},{"name":"lower_bound","type":["null","bytes"],"default":null,"field-id":510},{"name":"upper_bound","type":["null","bytes"],"default":null,"field-id":511}]},"element-id":508}],"default":null,"field-id":507},{"name":"first_row_id","type":["null","long"],"default":null,"field-id":520}]}`;
 
 /**
  * manifest の Avro スキーマ
@@ -27,7 +26,7 @@ const MANIFEST_LIST_SCHEMA = `{"type":"record","name":"manifest_file","fields":[
  * Iceberg v3 の manifest_entry のフィールドを、field ID 付きで並べている。
  * パーティションは `_ake_partition_start_ms` の identity partition を表す。
  */
-const MANIFEST_ENTRY_SCHEMA = `{"type":"record","name":"manifest_entry","fields":[{"name":"status","type":"int","field-id":0},{"name":"snapshot_id","type":["null","long"],"default":null,"field-id":1},{"name":"sequence_number","type":["null","long"],"default":null,"field-id":3},{"name":"data_file","type":{"type":"record","name":"r2","fields":[{"name":"content","type":"int","field-id":134},{"name":"file_path","type":"string","field-id":100},{"name":"file_format","type":"string","field-id":101},{"name":"partition","type":{"type":"record","name":"r102","fields":[{"name":"_ake_partition_start_ms","type":"long","field-id":1000}]},"field-id":102},{"name":"record_count","type":"long","field-id":103},{"name":"file_size_in_bytes","type":"long","field-id":104},{"name":"column_sizes","type":["null",{"type":"array","items":{"type":"record","name":"k117_v118","fields":[{"name":"key","type":"int","field-id":117},{"name":"value","type":"long","field-id":118}]},"logicalType":"map"}],"default":null,"field-id":108},{"name":"value_counts","type":["null",{"type":"array","items":{"type":"record","name":"k119_v120","fields":[{"name":"key","type":"int","field-id":119},{"name":"value","type":"long","field-id":120}]},"logicalType":"map"}],"default":null,"field-id":109},{"name":"null_value_counts","type":["null",{"type":"array","items":{"type":"record","name":"k121_v122","fields":[{"name":"key","type":"int","field-id":121},{"name":"value","type":"long","field-id":122}]},"logicalType":"map"}],"default":null,"field-id":110},{"name":"nan_value_counts","type":["null",{"type":"array","items":{"type":"record","name":"k138_v139","fields":[{"name":"key","type":"int","field-id":138},{"name":"value","type":"long","field-id":139}]},"logicalType":"map"}],"default":null,"field-id":137},{"name":"lower_bounds","type":["null",{"type":"array","items":{"type":"record","name":"k126_v127","fields":[{"name":"key","type":"int","field-id":126},{"name":"value","type":"bytes","field-id":127}]},"logicalType":"map"}],"default":null,"field-id":125},{"name":"upper_bounds","type":["null",{"type":"array","items":{"type":"record","name":"k129_v130","fields":[{"name":"key","type":"int","field-id":129},{"name":"value","type":"bytes","field-id":130}]},"logicalType":"map"}],"default":null,"field-id":128},{"name":"key_metadata","type":["null","bytes"],"default":null,"field-id":131},{"name":"split_offsets","type":["null",{"type":"array","items":"long","element-id":133}],"default":null,"field-id":132},{"name":"equality_ids","type":["null",{"type":"array","items":"int","element-id":136}],"default":null,"field-id":135},{"name":"sort_order_id","type":["null","int"],"default":null,"field-id":140}]},"field-id":2}]}`;
+const MANIFEST_ENTRY_SCHEMA = `{"type":"record","name":"manifest_entry","fields":[{"name":"status","type":"int","field-id":0},{"name":"snapshot_id","type":["null","long"],"default":null,"field-id":1},{"name":"sequence_number","type":["null","long"],"default":null,"field-id":3},{"name":"data_file","type":{"type":"record","name":"r2","fields":[{"name":"content","type":"int","field-id":134},{"name":"file_path","type":"string","field-id":100},{"name":"file_format","type":"string","field-id":101},{"name":"partition","type":{"type":"record","name":"r102","fields":[{"name":"_ake_partition_start_ms","type":"long","field-id":1000}]},"field-id":102},{"name":"record_count","type":"long","field-id":103},{"name":"file_size_in_bytes","type":"long","field-id":104},{"name":"column_sizes","type":["null",{"type":"array","items":{"type":"record","name":"k117_v118","fields":[{"name":"key","type":"int","field-id":117},{"name":"value","type":"long","field-id":118}]},"logicalType":"map"}],"default":null,"field-id":108},{"name":"value_counts","type":["null",{"type":"array","items":{"type":"record","name":"k119_v120","fields":[{"name":"key","type":"int","field-id":119},{"name":"value","type":"long","field-id":120}]},"logicalType":"map"}],"default":null,"field-id":109},{"name":"null_value_counts","type":["null",{"type":"array","items":{"type":"record","name":"k121_v122","fields":[{"name":"key","type":"int","field-id":121},{"name":"value","type":"long","field-id":122}]},"logicalType":"map"}],"default":null,"field-id":110},{"name":"nan_value_counts","type":["null",{"type":"array","items":{"type":"record","name":"k138_v139","fields":[{"name":"key","type":"int","field-id":138},{"name":"value","type":"long","field-id":139}]},"logicalType":"map"}],"default":null,"field-id":137},{"name":"lower_bounds","type":["null",{"type":"array","items":{"type":"record","name":"k126_v127","fields":[{"name":"key","type":"int","field-id":126},{"name":"value","type":"bytes","field-id":127}]},"logicalType":"map"}],"default":null,"field-id":125},{"name":"upper_bounds","type":["null",{"type":"array","items":{"type":"record","name":"k129_v130","fields":[{"name":"key","type":"int","field-id":129},{"name":"value","type":"bytes","field-id":130}]},"logicalType":"map"}],"default":null,"field-id":128},{"name":"key_metadata","type":["null","bytes"],"default":null,"field-id":131},{"name":"split_offsets","type":["null",{"type":"array","items":"long","element-id":133}],"default":null,"field-id":132},{"name":"equality_ids","type":["null",{"type":"array","items":"int","element-id":136}],"default":null,"field-id":135},{"name":"sort_order_id","type":["null","int"],"default":null,"field-id":140},{"name":"first_row_id","type":["null","long"],"default":null,"field-id":142}]},"field-id":2}]}`;
 
 /** manifest に書くデータファイル 1 つ分の情報 */
 export interface ManifestDataFile {
@@ -48,6 +47,13 @@ export interface ManifestDataFile {
   readonly sizeInBytes: bigint;
   /** ファイルの行数 */
   readonly recordCount: bigint;
+  /**
+   * このファイルの先頭の行に割り当てる row ID
+   *
+   * 追加されたファイルは manifest の first_row_id から継承するため、manifest には null を
+   * 書く。以前からあるファイルには、割り当て済みの値を明示する。
+   */
+  readonly firstRowId: bigint;
   /** パーティションの開始時刻 (エポックミリ秒) */
   readonly partitionStartMs: bigint;
   /** カラムの統計情報。求められない場合は `undefined` */
@@ -102,6 +108,8 @@ export interface ManifestListInput {
   readonly existingRows: bigint;
   /** manifest に含まれるデータファイルの sequence number の最小値 */
   readonly minSequenceNumber: number;
+  /** 追加されたデータファイルの先頭の row ID */
+  readonly firstRowId: bigint;
 }
 
 /**
@@ -181,6 +189,13 @@ function writeManifestEntry(file: ManifestDataFile): Uint8Array {
   buffer.writeNull();
   buffer.writeNull();
   buffer.writeNull();
+  // 142: first_row_id。追加されたファイルは manifest の first_row_id から継承する
+  if (file.status === "added") {
+    buffer.writeNull();
+  } else {
+    buffer.writeLong(1n);
+    buffer.writeLong(file.firstRowId);
+  }
 
   return buffer.toUint8Array();
 }
@@ -192,6 +207,8 @@ export function writeManifest(input: ManifestInput): Uint8Array {
     schema: MANIFEST_ENTRY_SCHEMA,
     metadata: new Map([
       ["schema", input.schema],
+      // この manifest を書いたスキーマの ID。Ake はスキーマを進化させない
+      ["schema-id", "0"],
       ["partition-spec", input.partitionSpec],
       ["partition-spec-id", "0"],
       // Ake は Iceberg v3 のテーブルだけを書く
@@ -226,6 +243,9 @@ export function writeManifestList(input: ManifestListInput): Uint8Array {
   buffer.writeLong(0n);
   // partitions: 未パーティションなので null を書く
   buffer.writeNull();
+  // 520: first_row_id
+  buffer.writeLong(1n);
+  buffer.writeLong(input.firstRowId);
 
   return writeObjectContainerFile({
     schema: MANIFEST_LIST_SCHEMA,

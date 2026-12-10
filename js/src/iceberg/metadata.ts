@@ -17,6 +17,10 @@ export interface SnapshotHistoryEntry {
   readonly timestampMs: number;
   /** manifest list の場所 */
   readonly manifestListPath: string;
+  /** このスナップショットの先頭の row ID。古い記録にはない */
+  readonly firstRowId?: number;
+  /** このスナップショットで割り当てた row ID の数の上限。古い記録にはない */
+  readonly addedRows?: number;
   /** スナップショットの summary */
   readonly summary: Record<string, string>;
 }
@@ -53,6 +57,12 @@ export interface TableMetadataInput {
   readonly snapshotId: number;
   /** スナップショットの sequence number */
   readonly sequenceNumber: number;
+  /** このスナップショットの先頭の row ID */
+  readonly firstRowId: bigint;
+  /** このスナップショットで割り当てた row ID の数の上限 */
+  readonly addedRows: bigint;
+  /** このスナップショットの後の next-row-id */
+  readonly nextRowId: bigint;
   /** スナップショットを作った時刻 (エポックミリ秒) */
   readonly timestampMs: number;
   /** manifest list の場所 */
@@ -67,6 +77,14 @@ export interface TableMetadataInput {
   readonly addedRowCount: bigint;
   /** このスナップショットで追加されたデータファイルの合計バイト数 */
   readonly addedFileSize: bigint;
+  /** このスナップショットの操作 */
+  readonly operation: "append" | "replace";
+  /** 置き換えで削除したデータファイルの数 */
+  readonly deletedFileCount?: number;
+  /** 置き換えで削除した行数の合計 */
+  readonly deletedRowCount?: bigint;
+  /** 置き換えで削除したデータファイルの合計バイト数 */
+  readonly deletedFileSize?: bigint;
   /** identity partition の定義 */
   readonly partitionField: PartitionField;
   /** 保持している過去のスナップショットの履歴。古い順に並べる */
@@ -128,10 +146,17 @@ export function buildTableMetadata(input: TableMetadataInput): Record<string, un
 
   // summary の値は、Iceberg の仕様ではすべて文字列である
   const summary: Record<string, string> = {
-    operation: "append",
+    operation: input.operation,
     "added-data-files": String(input.addedFileCount),
     "added-records": input.addedRowCount.toString(),
     "added-files-size": input.addedFileSize.toString(),
+    ...(input.operation === "replace"
+      ? {
+          "deleted-data-files": String(input.deletedFileCount ?? 0),
+          "deleted-records": (input.deletedRowCount ?? 0n).toString(),
+          "removed-files-size": (input.deletedFileSize ?? 0n).toString(),
+        }
+      : {}),
     "total-data-files": fileCount,
     "total-records": input.rowCount.toString(),
     "total-files-size": totalFilesSize.toString(),
@@ -145,6 +170,8 @@ export function buildTableMetadata(input: TableMetadataInput): Record<string, un
     "sequence-number": input.sequenceNumber,
     "snapshot-id": input.snapshotId,
     "timestamp-ms": input.timestampMs,
+    "first-row-id": Number(input.firstRowId),
+    "added-rows": Number(input.addedRows),
     summary,
     "manifest-list": input.manifestListPath,
     "schema-id": 0,
@@ -162,6 +189,7 @@ export function buildTableMetadata(input: TableMetadataInput): Record<string, un
     "last-sequence-number": input.sequenceNumber,
     "last-updated-ms": input.timestampMs,
     "last-column-id": input.schema.fields.length,
+    "next-row-id": Number(input.nextRowId),
     schemas: [input.schema],
     "current-schema-id": 0,
     "partition-specs": [
@@ -180,7 +208,7 @@ export function buildTableMetadata(input: TableMetadataInput): Record<string, un
     "default-spec-id": 0,
     "last-partition-id": input.partitionField.fieldId,
     properties: {
-      // ake の Parquet には field ID がまだ無いため、名前で対応付ける
+      // 古いファイルには field ID が無い場合があるため、名前でも対応付ける
       "schema.name-mapping.default": input.nameMapping,
     },
     "current-snapshot-id": input.snapshotId,
@@ -189,6 +217,8 @@ export function buildTableMetadata(input: TableMetadataInput): Record<string, un
         "sequence-number": entry.sequenceNumber,
         "snapshot-id": entry.snapshotId,
         "timestamp-ms": entry.timestampMs,
+        "first-row-id": entry.firstRowId ?? 0,
+        "added-rows": entry.addedRows ?? 0,
         summary: entry.summary,
         "manifest-list": entry.manifestListPath,
         "schema-id": 0,

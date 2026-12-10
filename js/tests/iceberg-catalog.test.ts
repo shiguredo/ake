@@ -1,0 +1,55 @@
+// カタログに保存する統計情報の変換を確かめる単体テスト。
+//
+// IndexedDB には bigint をそのまま保存できないため、数値は文字列、バイト列は 16 進数に
+// して保存する。変換して戻したときに、manifest に書く形へ戻ることを確かめる。
+
+import { assert, test } from "vite-plus/test";
+
+import { fromCatalogStatistics, toCatalogStatistics } from "../src/iceberg/catalog.ts";
+
+test("統計情報を保存する形に変換して戻せる", () => {
+  const statistics = {
+    columnSizes: new Map([
+      [1, 10n],
+      [2, 20n],
+    ]),
+    valueCounts: new Map([[1, 3n]]),
+    nullValueCounts: new Map([[2, 1n]]),
+    lowerBounds: new Map([[1, Uint8Array.of(0, 255)]]),
+    upperBounds: new Map([[2, Uint8Array.of(16, 1)]]),
+  };
+
+  // IndexedDB に保存できるよう、数値は文字列、バイト列は 16 進数になる
+  const stored = toCatalogStatistics(statistics);
+  assert.deepEqual(stored, {
+    columnSizes: { "1": "10", "2": "20" },
+    valueCounts: { "1": "3" },
+    nullValueCounts: { "2": "1" },
+    lowerBounds: { "1": "00ff" },
+    upperBounds: { "2": "1001" },
+  });
+
+  // 戻したときは、field ID をキーにした map とバイト列になる
+  const restored = fromCatalogStatistics(stored);
+  assert.deepEqual(
+    [...restored.columnSizes],
+    [
+      [1, 10n],
+      [2, 20n],
+    ],
+  );
+  assert.deepEqual([...restored.valueCounts], [[1, 3n]]);
+  assert.deepEqual([...restored.nullValueCounts], [[2, 1n]]);
+  assert.deepEqual([...restored.lowerBounds], [[1, Uint8Array.of(0, 255)]]);
+  assert.deepEqual([...restored.upperBounds], [[2, Uint8Array.of(16, 1)]]);
+});
+
+test("統計情報が空でも、空の map に戻せる", () => {
+  // 古い記録や、値のないファイルでは、保存する統計情報がない
+  const restored = fromCatalogStatistics({});
+  assert.equal(restored.columnSizes.size, 0);
+  assert.equal(restored.valueCounts.size, 0);
+  assert.equal(restored.nullValueCounts.size, 0);
+  assert.equal(restored.lowerBounds.size, 0);
+  assert.equal(restored.upperBounds.size, 0);
+});

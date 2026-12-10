@@ -1,15 +1,14 @@
 // 確定済みのセグメントから、Iceberg のテーブルメタデータを組み立てる。
 //
-// このモジュールは実験用である。Iceberg の metadata を ake の書き込み経路から切り離し、
-// 確定済みのセグメント一覧から後付けで作れることを確かめるために置いている。
+// IcebergStore が、カタログに保存するレコードを組み立てるために使う。
 //
 // - データファイルは書き換えず、既存の Parquet をそのまま参照する
 // - 1 つのスナップショットに、そのテーブルの確定済みセグメントをすべて入れる
-// - 履歴は持たない。次に組み立てるときは、また一覧から作り直す
+// - 過去のスナップショットの履歴と metadata-log を引き継ぐ
 // - メタデータはバイト列として返す。OPFS に書くか、IndexedDB に入れるかは呼び出し側が決める
 //
-// パスの組み立ては src/partition_path.rs と同じ規則を、実験用にここへ写している。
-// 本体では、エンジンが持つパスをそのまま渡せるようにするべきである。
+// パスの組み立ては src/partition_path.rs と同じ規則を写している。両者の一致は単体テストと
+// E2E で確かめている。
 
 import { readParquetFooter } from "../api/parquet.ts";
 import type { ParquetFooter } from "../api/parquet.ts";
@@ -45,6 +44,16 @@ export interface BuildIcebergOptions {
   readonly metadataLog?: readonly MetadataLogEntry[];
   /** 前のスナップショットにあったデータファイルと、追加時の情報 */
   readonly previousFiles?: ReadonlyMap<string, DataFileOrigin>;
+  /** 前のスナップショットの後の next-row-id。省略した場合は 0 にする */
+  readonly nextRowId?: bigint;
+  /** スナップショットの操作。省略した場合は append にする */
+  readonly operation?: "append" | "replace";
+  /** 置き換えで削除したデータファイルの概要 */
+  readonly deleted?: {
+    readonly fileCount: number;
+    readonly rowCount: bigint;
+    readonly fileSize: bigint;
+  };
 }
 
 /** JSON テーブルの Iceberg メタデータを組み立てるときに渡す内容 */
@@ -67,6 +76,16 @@ export interface BuildIcebergJsonOptions {
   readonly metadataLog?: readonly MetadataLogEntry[];
   /** 前のスナップショットにあったデータファイルと、追加時の情報 */
   readonly previousFiles?: ReadonlyMap<string, DataFileOrigin>;
+  /** 前のスナップショットの後の next-row-id。省略した場合は 0 にする */
+  readonly nextRowId?: bigint;
+  /** スナップショットの操作。省略した場合は append にする */
+  readonly operation?: "append" | "replace";
+  /** 置き換えで削除したデータファイルの概要 */
+  readonly deleted?: {
+    readonly fileCount: number;
+    readonly rowCount: bigint;
+    readonly fileSize: bigint;
+  };
 }
 
 /** パーティションを表すカラムの名前 */
@@ -116,6 +135,8 @@ export interface IcebergDataFile {
   readonly sizeInBytes: bigint;
   /** ファイルの行数 */
   readonly recordCount: bigint;
+  /** このファイルの先頭の行に割り当てる row ID */
+  readonly firstRowId: bigint;
   /** パーティションの開始時刻 (エポックミリ秒) */
   readonly partitionStartMs: number;
   /** DuckDB-Wasm に登録する File。OPFS から取得したスナップショットである */
@@ -233,7 +254,7 @@ function columnStatisticsOf(
   for (const column of footer.columns) {
     const id = fieldIds.get(column.name);
     const { statistics } = column;
-    // パーティションのカラムと Variant のカラムには統計情報がない
+    // 統計情報を書いていないカラム (Variant など) は飛ばす
     if (id !== undefined && statistics !== undefined) {
       columnSizes.set(id, BigInt(statistics.compressedBytes));
       valueCounts.set(id, BigInt(statistics.numValues));
@@ -269,6 +290,12 @@ export interface DataFileOrigin {
   readonly addedSnapshotId: number;
   /** ファイルが追加されたときの sequence number */
   readonly dataSequenceNumber: number;
+  /** ファイルの先頭の行に割り当て済みの row ID。古い記録にはない */
+  readonly firstRowId?: bigint;
+  /** ファイルの行数。古い記録にはない */
+  readonly recordCount?: bigint;
+  /** カラムの統計情報。古い記録にはない */
+  readonly statistics?: ManifestColumnStatistics;
 }
 
 /** データファイルの、このスナップショットでの状態 */
@@ -295,9 +322,63 @@ export function dataFileStateOf(
       status: "existing",
       addedSnapshotId: previous.addedSnapshotId,
       dataSequenceNumber: previous.dataSequenceNumber,
+      ...(previous.firstRowId === undefined ? {} : { firstRowId: previous.firstRowId }),
     };
   }
   return { status: "added", addedSnapshotId: snapshotId, dataSequenceNumber: version };
+}
+
+/** データファイルに割り当てる row ID の範囲 */
+export interface RowIdAllocation {
+  /** データファイルごとの先頭の row ID。ファイルの並びと同じ順である */
+  readonly firstRowIds: readonly bigint[];
+  /** このスナップショットの先頭の row ID */
+  readonly firstRowId: bigint;
+  /** このスナップショットで割り当てた row ID の数の上限 */
+  readonly addedRows: bigint;
+  /** このスナップショットの後の next-row-id */
+  readonly nextRowId: bigint;
+}
+
+/**
+ * データファイルの row ID を割り当てる
+ *
+ * 追加されたファイルは manifest の first_row_id から継承するため、manifest には値を
+ * 書かないが、並び順どおりに連番を消費する。以前からあるファイルは、割り当て済みの値を
+ * 引き継ぎ、ない場合は追加されたファイルの後ろに続けて割り当てて manifest に明示する。
+ */
+export function allocateRowIds(
+  files: readonly {
+    readonly status: "added" | "existing";
+    readonly recordCount: bigint;
+    readonly firstRowId?: bigint;
+  }[],
+  nextRowId: bigint,
+): RowIdAllocation {
+  const firstRowIds = files.map(() => 0n);
+  let allocated = nextRowId;
+  // 追加されたファイルの row ID は、manifest の first_row_id からの継承で決まる
+  for (const [index, file] of files.entries()) {
+    if (file.status === "added") {
+      firstRowIds[index] = allocated;
+      allocated += file.recordCount;
+    }
+  }
+  // 以前からあるファイルは、割り当て済みの値を使う。ない場合は後ろに続けて割り当てる
+  for (const [index, file] of files.entries()) {
+    if (file.status !== "added") {
+      firstRowIds[index] = file.firstRowId ?? allocated;
+      if (file.firstRowId === undefined) {
+        allocated += file.recordCount;
+      }
+    }
+  }
+  return {
+    firstRowIds,
+    firstRowId: nextRowId,
+    addedRows: allocated - nextRowId,
+    nextRowId: allocated,
+  };
 }
 
 /** Iceberg のスキーマとスナップショットからメタデータを組み立てる */
@@ -312,6 +393,16 @@ interface BuildFromSchemaOptions {
   readonly metadataLog: readonly MetadataLogEntry[];
   /** 前のスナップショットにあったデータファイルと、追加時の情報 */
   readonly previousFiles?: ReadonlyMap<string, DataFileOrigin>;
+  /** 前のスナップショットの後の next-row-id */
+  readonly nextRowId: bigint;
+  /** このスナップショットの操作 */
+  readonly operation: "append" | "replace";
+  /** 置き換えで削除したデータファイルの概要 */
+  readonly deleted?: {
+    readonly fileCount: number;
+    readonly rowCount: bigint;
+    readonly fileSize: bigint;
+  };
 }
 
 async function buildFromSchema(options: BuildFromSchemaOptions): Promise<IcebergTableData> {
@@ -327,32 +418,66 @@ async function buildFromSchema(options: BuildFromSchemaOptions): Promise<Iceberg
       return 0;
     });
 
-  const dataFiles: IcebergDataFile[] = [];
   const snapshotId = randomSnapshotId();
+  const entries: {
+    readonly segment: SegmentInfo;
+    readonly file: File;
+    readonly relativePath: string;
+    readonly recordCount: bigint;
+    readonly statistics: ManifestColumnStatistics | undefined;
+    readonly state: DataFileState;
+  }[] = [];
   for (const segment of segments) {
     const file = await options.snapshot.getFile(segment);
     const relativePath = segmentRelativePathOf(segment);
-    const footer = await footerOf(options.directory, relativePath, file);
     const state = dataFileStateOf(options.previousFiles, relativePath, options.version, snapshotId);
-    // 起動時に復旧したセグメントは行数が分からない。Parquet の Footer から読む
-    const recordCount = segment.rows ?? BigInt(footer.numRows);
-    dataFiles.push({
-      path: `opfs://${options.directory}/${relativePath}`,
-      relativePath,
-      sizeInBytes: segment.bytes,
-      recordCount,
-      partitionStartMs: segment.partitionStartMs,
+    // 前のスナップショットからあるファイルは、保存しておいた行数と統計情報を使う。
+    // 起動時に復旧したセグメントなど、情報がない場合だけ Footer を読む
+    const origin = options.previousFiles?.get(relativePath);
+    let recordCount: bigint;
+    let statistics: ManifestColumnStatistics | undefined;
+    if (origin?.recordCount !== undefined && origin.statistics !== undefined) {
+      ({ recordCount, statistics } = origin);
+    } else {
+      const footer = await footerOf(options.directory, relativePath, file);
+      recordCount = segment.rows ?? BigInt(footer.numRows);
+      statistics = columnStatisticsOf(footer, options.icebergSchema);
+    }
+    entries.push({
+      segment,
       file,
-      statistics: columnStatisticsOf(footer, options.icebergSchema),
-      status: state.status,
-      addedSnapshotId: state.addedSnapshotId,
-      dataSequenceNumber: state.dataSequenceNumber,
+      relativePath,
+      recordCount,
+      statistics,
+      state,
     });
   }
+  const allocation = allocateRowIds(
+    entries.map((entry) => ({
+      status: entry.state.status,
+      recordCount: entry.recordCount,
+      ...(entry.state.firstRowId === undefined ? {} : { firstRowId: entry.state.firstRowId }),
+    })),
+    options.nextRowId,
+  );
+  const dataFiles: IcebergDataFile[] = entries.map((entry, index) => ({
+    path: `opfs://${options.directory}/${entry.relativePath}`,
+    relativePath: entry.relativePath,
+    sizeInBytes: entry.segment.bytes,
+    recordCount: entry.recordCount,
+    firstRowId: allocation.firstRowIds[index] ?? 0n,
+    partitionStartMs: entry.segment.partitionStartMs,
+    file: entry.file,
+    statistics: entry.statistics,
+    status: entry.state.status,
+    addedSnapshotId: entry.state.addedSnapshotId,
+    dataSequenceNumber: entry.state.dataSequenceNumber,
+  }));
   const manifestFiles: ManifestDataFile[] = dataFiles.map((file) => ({
     status: file.status,
     addedSnapshotId: file.addedSnapshotId,
     dataSequenceNumber: file.dataSequenceNumber,
+    firstRowId: file.firstRowId,
     path: file.path,
     sizeInBytes: file.sizeInBytes,
     recordCount: file.recordCount,
@@ -373,7 +498,8 @@ async function buildFromSchema(options: BuildFromSchemaOptions): Promise<Iceberg
   const timestampMs = Date.now();
   const { tableUuid } = options;
   const tableLocation = `opfs://${options.directory}/tables/${options.table}`;
-  const manifestFileName = `${tableUuid}-m0.avro`;
+  // 公開済みの manifest を上書きしないよう、スナップショットごとに別のファイルにする
+  const manifestFileName = `${tableUuid}-m0-${snapshotId}.avro`;
   const manifestListFileName = `snap-${snapshotId}-${options.version}-${tableUuid}.avro`;
   const metadataFileName = `v${options.version}.metadata.json`;
   const manifestPath = `${tableLocation}/metadata/${manifestFileName}`;
@@ -422,6 +548,7 @@ async function buildFromSchema(options: BuildFromSchemaOptions): Promise<Iceberg
     addedRows: addedRowCount,
     existingRows: existingRowCount,
     minSequenceNumber,
+    firstRowId: allocation.firstRowId,
   });
   const metadataBytes = new TextEncoder().encode(
     JSON.stringify(
@@ -436,6 +563,17 @@ async function buildFromSchema(options: BuildFromSchemaOptions): Promise<Iceberg
         manifestListPath,
         files: manifestFiles,
         rowCount,
+        operation: options.operation,
+        ...(options.deleted === undefined
+          ? {}
+          : {
+              deletedFileCount: options.deleted.fileCount,
+              deletedRowCount: options.deleted.rowCount,
+              deletedFileSize: options.deleted.fileSize,
+            }),
+        firstRowId: allocation.firstRowId,
+        addedRows: allocation.addedRows,
+        nextRowId: allocation.nextRowId,
         addedFileCount: addedFiles.length,
         addedRowCount,
         addedFileSize,
@@ -472,6 +610,9 @@ export function buildIcebergTable(options: BuildIcebergOptions): Promise<Iceberg
     tableUuid: options.tableUuid ?? crypto.randomUUID(),
     history: options.history ?? [],
     metadataLog: options.metadataLog ?? [],
+    nextRowId: options.nextRowId ?? 0n,
+    operation: options.operation ?? "append",
+    ...(options.deleted === undefined ? {} : { deleted: options.deleted }),
     ...(options.previousFiles === undefined ? {} : { previousFiles: options.previousFiles }),
   });
 }
@@ -487,6 +628,9 @@ export function buildIcebergJsonTable(options: BuildIcebergJsonOptions): Promise
     tableUuid: options.tableUuid ?? crypto.randomUUID(),
     history: options.history ?? [],
     metadataLog: options.metadataLog ?? [],
+    nextRowId: options.nextRowId ?? 0n,
+    operation: options.operation ?? "append",
+    ...(options.deleted === undefined ? {} : { deleted: options.deleted }),
     ...(options.previousFiles === undefined ? {} : { previousFiles: options.previousFiles }),
   });
 }

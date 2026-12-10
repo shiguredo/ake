@@ -1314,6 +1314,109 @@ mod tests {
         assert_eq!(columns[1].max_value(), Some(b"c".as_slice()));
     }
 
+    /// 統計情報を書かない設定では、NULL の個数も最小値も最大値もない。
+    #[test]
+    fn footer_has_no_statistics_when_disabled() {
+        use crate::parquet::column::{Column, ColumnBatch};
+        use crate::parquet::encoder::{EncoderOptions, ParquetEncoder};
+        use crate::parquet::schema::Field;
+
+        let schema =
+            Schema::new(vec![Field::new("value", DataType::Int64)]).expect("スキーマは正しい");
+        let mut encoder = ParquetEncoder::new(
+            schema,
+            EncoderOptions {
+                statistics: false,
+                ..Default::default()
+            },
+        );
+        let batch = ColumnBatch::new(vec![Column::int64(vec![1, 2])]).expect("バッチは正しい");
+        encoder.append_batch(&batch).expect("追加できる");
+        encoder.finish().expect("終了できる");
+        let bytes = encoder.drain();
+        let info = read_footer(&bytes, bytes.len() as u64, bytes.len()).expect("読める");
+
+        let columns = info.column_statistics();
+        assert_eq!(columns.len(), 1);
+        assert_eq!(columns[0].num_values(), 2);
+        assert_eq!(columns[0].null_count(), None);
+        assert_eq!(columns[0].min_value(), None);
+        assert_eq!(columns[0].max_value(), None);
+    }
+
+    /// 全 NULL のローグループを含むカラムは、NULL の個数を足し、最小値と最大値を落とす。
+    #[test]
+    fn footer_statistics_merge_null_counts_across_row_groups() {
+        use crate::parquet::column::{Column, ColumnBatch};
+        use crate::parquet::encoder::{EncoderOptions, ParquetEncoder};
+        use crate::parquet::schema::Field;
+
+        let schema = Schema::new(vec![
+            Field::new("value", DataType::Int64),
+            Field::nullable("maybe", DataType::Int64),
+        ])
+        .expect("スキーマは正しい");
+        let mut encoder = ParquetEncoder::new(schema, EncoderOptions::default());
+        let first = ColumnBatch::new(vec![
+            Column::int64(vec![1]),
+            Column::int64(vec![0])
+                .with_validity(vec![false])
+                .expect("有効フラグの個数は一致している"),
+        ])
+        .expect("バッチは正しい");
+        encoder.append_batch(&first).expect("追加できる");
+        encoder.flush_row_group().expect("確定できる");
+        let second = ColumnBatch::new(vec![
+            Column::int64(vec![2]),
+            Column::int64(vec![5])
+                .with_validity(vec![true])
+                .expect("有効フラグの個数は一致している"),
+        ])
+        .expect("バッチは正しい");
+        encoder.append_batch(&second).expect("追加できる");
+        encoder.finish().expect("終了できる");
+        let bytes = encoder.drain();
+        let info = read_footer(&bytes, bytes.len() as u64, bytes.len()).expect("読める");
+
+        let columns = info.column_statistics();
+        assert_eq!(columns[1].num_values(), 2);
+        assert_eq!(columns[1].null_count(), Some(1));
+        assert!(columns[1].min_value().is_none());
+        assert!(columns[1].max_value().is_none());
+    }
+
+    /// NaN だけのローグループを含むカラムは、最小値と最大値を落とす。
+    #[test]
+    fn footer_statistics_drop_bounds_for_all_nan_row_groups() {
+        use crate::parquet::column::{Column, ColumnBatch};
+        use crate::parquet::encoder::{EncoderOptions, ParquetEncoder};
+        use crate::parquet::schema::Field;
+
+        let schema =
+            Schema::new(vec![Field::new("value", DataType::Float64)]).expect("スキーマは正しい");
+        let mut encoder = ParquetEncoder::new(schema, EncoderOptions::default());
+        encoder
+            .append_batch(
+                &ColumnBatch::new(vec![Column::float64(vec![f64::NAN])]).expect("バッチは正しい"),
+            )
+            .expect("追加できる");
+        encoder.flush_row_group().expect("確定できる");
+        encoder
+            .append_batch(
+                &ColumnBatch::new(vec![Column::float64(vec![1.0])]).expect("バッチは正しい"),
+            )
+            .expect("追加できる");
+        encoder.finish().expect("終了できる");
+        let bytes = encoder.drain();
+        let info = read_footer(&bytes, bytes.len() as u64, bytes.len()).expect("読める");
+
+        let columns = info.column_statistics();
+        assert_eq!(columns[0].num_values(), 2);
+        assert_eq!(columns[0].null_count(), Some(0));
+        assert!(columns[0].min_value().is_none());
+        assert!(columns[0].max_value().is_none());
+    }
+
     /// 4 GiB を超えるオフセットでも、範囲の計算を usize に丸めずに行う。
     #[test]
     fn chunk_range_accepts_offsets_above_four_gibibytes() {

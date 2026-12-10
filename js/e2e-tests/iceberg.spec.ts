@@ -135,6 +135,17 @@ test("Iceberg の仮想 FS 読み取りを一通り検証する", async ({ page,
   assert.equal(catalogCompaction.details["afterSegments"], 1);
   assert.equal(catalogCompaction.details["compacted"], 1);
   assert.equal(catalogCompaction.details["replaced"], 3);
+  // 同じ入力を 2 回書き直さない
+  assert.equal(catalogCompaction.details["repeatedCompacted"], 0);
+  assert.equal(catalogCompaction.details["repeatedReplaced"], 0);
+  // 行リネージ: 3 行 + コンパクションの 3 行
+  assert.equal(catalogCompaction.details["nextRowId"], 6);
+  assert.equal(catalogCompaction.details["firstRowId"], 3);
+  assert.equal(catalogCompaction.details["addedRows"], 3);
+  // コンパクションは replace として記録する
+  assert.equal(catalogCompaction.details["summaryOperation"], "replace");
+  assert.equal(catalogCompaction.details["deletedDataFiles"], "3");
+  assert.equal(catalogCompaction.details["deletedRecords"], "3");
   assert.equal(catalogCompaction.details["count"], 3);
   assert.equal(catalogCompaction.details["total"], 6);
   assert.equal(catalogCompaction.details["dataFiles"], 1);
@@ -145,6 +156,12 @@ test("Iceberg の仮想 FS 読み取りを一通り検証する", async ({ page,
   assert.equal(catalogCompaction.details["oldTotal"], 6);
   assert.equal(catalogCompaction.details["afterFiles"], 4);
   assert.match(String(catalogCompaction.details["hiddenCompactionError"]), /unpublished segments/u);
+
+  const retentionRejected = scenarioOf(results, "retention_rejected");
+  assertSucceeded(retentionRejected);
+  // Iceberg のストアはリテンションを受け付けない
+  assert.equal(retentionRejected.details["rejected"], true);
+  assert.match(String(retentionRejected.details["message"]), /retention/u);
 
   const timeTravel = scenarioOf(results, "snapshot_time_travel");
   assertSucceeded(timeTravel);
@@ -191,14 +208,22 @@ test("Iceberg の仮想 FS 読み取りを一通り検証する", async ({ page,
 
   const autoCompaction = scenarioOf(results, "catalog_auto_compaction");
   assertSucceeded(autoCompaction);
-  assert.equal(autoCompaction.details["beforeSegments"], 13);
-  assert.equal(autoCompaction.details["dataFilesBefore"], 13);
-  assert.equal(autoCompaction.details["afterSegments"], 1);
-  assert.equal(autoCompaction.details["compacted"], 1);
-  assert.equal(autoCompaction.details["replaced"], 13);
+  // 自動コンパクションが失敗していない
+  assert.deepEqual(autoCompaction.details["commitErrors"], []);
   assert.equal(autoCompaction.details["count"], 13);
   assert.equal(autoCompaction.details["total"], 91);
-  assert.equal(autoCompaction.details["catalogVersion"], 14);
+  // 13 個のセグメントが自動でまとまる
+  const dataFilesAfterCompaction = Number(autoCompaction.details["dataFilesAfterCompaction"]);
+  assert.ok(dataFilesAfterCompaction >= 1 && dataFilesAfterCompaction < 13);
+  // アイドル状態で周期が回っても、版もファイル数も増えない
+  assert.equal(
+    autoCompaction.details["versionAfterIdle"],
+    autoCompaction.details["versionAfterCompaction"],
+  );
+  assert.equal(autoCompaction.details["dataFilesAfterIdle"], dataFilesAfterCompaction);
+  // 明示的な呼び出しは何もしない
+  assert.equal(autoCompaction.details["compacted"], 0);
+  assert.equal(autoCompaction.details["replaced"], 0);
 
   const autoCommit = scenarioOf(results, "auto_commit");
   assertSucceeded(autoCommit);
@@ -306,9 +331,15 @@ test("Iceberg の仮想 FS 読み取りを一通り検証する", async ({ page,
   assert.match(String(format.details["partitionValue"]), /^\d+$/u);
   assert.equal(format.details["hasNameMapping"], true);
   assert.match(String(format.details["variantError"]), /unsupported column type/u);
-  // Parquet のスキーマ要素にも Iceberg と同じ field ID が書かれている
-  assert.deepEqual(format.details["fieldIds"], [1, 2, 3]);
-  assert.deepEqual(format.details["fieldNames"], ["id", "value", "name"]);
+  // Parquet のスキーマ要素にも Iceberg と同じ field ID が書かれている。
+  // パーティションのカラムは、ユーザーのカラムの後ろの field ID 4 になる
+  assert.deepEqual(format.details["fieldIds"], [1, 2, 3, 4]);
+  assert.deepEqual(format.details["fieldNames"], [
+    "id",
+    "value",
+    "name",
+    "_ake_partition_start_ms",
+  ]);
 });
 
 test("2 つのタブから同じ Iceberg テーブルを読める", async ({ page }) => {

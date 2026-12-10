@@ -6,7 +6,7 @@ use alloc::vec::Vec;
 
 use crate::parquet::column::ColumnBatch;
 use crate::parquet::encoder::ParquetEncoder;
-use crate::parquet::schema::Schema;
+use crate::parquet::schema::{DataType, Field, Schema};
 
 use crate::action::Action;
 use crate::config::EngineConfig;
@@ -135,6 +135,23 @@ struct PendingDrop {
     segments: usize,
     /// 削除するセグメントの合計バイト数。
     bytes: u64,
+    /// 削除に失敗した回数。
+    attempts: u32,
+    /// 再試行までに飛ばすティックの数。
+    skip_ticks: u32,
+}
+
+/// パーティションの開始時刻を持つ、データファイルの末尾のカラム名
+pub const PARTITION_START_COLUMN: &str = "_ake_partition_start_ms";
+
+/// ユーザーのスキーマに、データファイルへ書くパーティションのカラムを加える
+///
+/// このカラムは Iceberg のスキーマでは、ユーザーのカラムの後ろに置く。データファイルの
+/// カラムの位置が Iceberg の field ID になるため、末尾に置く必要がある。
+fn storage_schema(schema: &Schema) -> Schema {
+    let mut fields = schema.fields().to_vec();
+    fields.push(Field::nullable(PARTITION_START_COLUMN, DataType::Int64));
+    Schema::new(fields).expect("never fails: the partition column is reserved")
 }
 
 /// パーティションの開始時刻を、幅に整列した値として返す。
@@ -226,8 +243,10 @@ pub struct Engine {
     compaction: Option<Compaction>,
     /// 次に始めるコンパクションの通し番号。
     next_compaction: u64,
-    /// 読めなかった、またはスキーマが合わなかったため、コンパクションの対象から外すセグメントのパス。
+    /// 読めなかったため、コンパクションの対象から外すセグメントのパス。
     compaction_skips: BTreeSet<String>,
+    /// スキーマが合わず、隣り合っていてもまとめられないセグメントの組。
+    compaction_pair_skips: BTreeSet<(String, String)>,
     /// 起動時に見つけた、パーティションとテーブルごとの使用済みの連番の次の値。
     /// 使用済みの連番が上限に達していて続きがない場合は `None` である。
     recovered_next_sequences: BTreeMap<(u64, String), Option<u64>>,
@@ -260,13 +279,17 @@ impl BatchInput<'_> {
         }
     }
 
-    /// 未確定のローグループにバッチを追加する。
+    /// 未確定のローグループに、パーティションの開始時刻のカラムを付けて追加する。
     ///
     /// 所有しているバッチは値を複写せずに移すため、呼び出しごとに所有権を消費する。
-    fn append_to(self, encoder: &mut ParquetEncoder) -> Result<(), Error> {
+    fn append_to(self, encoder: &mut ParquetEncoder, partition_start_ms: u64) -> Result<(), Error> {
         match self {
-            BatchInput::Borrowed(batch) => encoder.append_batch(batch),
-            BatchInput::Owned(batch) => encoder.append_batch_owned(batch),
+            BatchInput::Borrowed(batch) => {
+                encoder.append_batch_with_partition_start(batch, partition_start_ms)
+            }
+            BatchInput::Owned(batch) => {
+                encoder.append_batch_owned_with_partition_start(batch, partition_start_ms)
+            }
         }
         .map_err(|error| Error::Parquet { error })
     }
@@ -333,6 +356,7 @@ impl Engine {
             compaction: None,
             next_compaction: 0,
             compaction_skips: BTreeSet::new(),
+            compaction_pair_skips: BTreeSet::new(),
             recovered_next_sequences: BTreeMap::new(),
             pending_drops: VecDeque::new(),
             in_flight_drop: None,
@@ -493,7 +517,7 @@ impl Engine {
                 unreachable!("never happens: a table's open segment is always in the open phase");
             };
             let was_empty = encoder.buffered_rows() == 0;
-            input.append_to(encoder)?;
+            input.append_to(encoder, key.partition_start_ms)?;
             if was_empty {
                 *row_group_started_at_ms = monotonic_ms;
             }
@@ -527,9 +551,16 @@ impl Engine {
         let Some(sequence) = next_sequence else {
             return Err(Error::SequenceExhausted { table });
         };
-        let mut encoder =
-            ParquetEncoder::new(self.tables[index].schema.clone(), self.config.encoder);
-        input.append_to(&mut encoder)?;
+        let partition_start_ms = if rotates {
+            next_active_partition_start_ms
+        } else {
+            self.active_partition_start_ms
+        };
+        let mut encoder = ParquetEncoder::new(
+            storage_schema(&self.tables[index].schema),
+            self.config.encoder,
+        );
+        input.append_to(&mut encoder, partition_start_ms)?;
         let reached_target = num_rows > 0 && encoder.buffered_bytes() >= row_group_target_bytes;
 
         // ここから先は、検証で失敗しない
@@ -947,11 +978,17 @@ impl Engine {
                         partition_start_ms,
                         segments: 0,
                         bytes: 0,
+                        attempts: 0,
+                        skip_ticks: 0,
                     });
                 entry.segments += 1;
                 entry.bytes = entry.bytes.saturating_add(segment.num_bytes);
                 // ドロップ後に、コンパクションの対象から外した記録を残さない
                 self.compaction_skips.remove(&segment.path);
+                self.compaction_pair_skips
+                    .retain(|(left, right): &(String, String)| {
+                        left != &segment.path && right != &segment.path
+                    });
                 false
             } else {
                 true
@@ -986,7 +1023,18 @@ impl Engine {
         if self.in_flight_drop.is_some() {
             return;
         }
-        let Some(drop) = self.pending_drops.pop_front() else {
+        // 失敗したパーティションは、指定した数のティックを飛ばしてから再試行する
+        for drop in &mut self.pending_drops {
+            drop.skip_ticks = drop.skip_ticks.saturating_sub(1);
+        }
+        let Some(index) = self
+            .pending_drops
+            .iter()
+            .position(|drop| drop.skip_ticks == 0)
+        else {
+            return;
+        };
+        let Some(drop) = self.pending_drops.remove(index) else {
             return;
         };
         let path = partition_path::partition_directory(
@@ -1031,7 +1079,7 @@ impl Engine {
             }
             OperationKind::DeleteDirectory => {
                 self.operations.remove(&operation.get());
-                let Some((in_flight, drop)) = self.in_flight_drop.take() else {
+                let Some((in_flight, mut drop)) = self.in_flight_drop.take() else {
                     return Ok(());
                 };
                 debug_assert_eq!(
@@ -1048,7 +1096,7 @@ impl Engine {
                             bytes: drop.bytes,
                         });
                 } else {
-                    // 削除に失敗したパーティションは、待ち行列の末尾へ戻す。失敗も通知する
+                    // 削除に失敗したパーティションは、間隔を空けて待ち行列の末尾へ戻す。失敗も通知する
                     self.notifications
                         .push_back(Notification::PartitionDropFailed {
                             table: drop.table.clone(),
@@ -1056,6 +1104,9 @@ impl Engine {
                             segments: drop.segments,
                             bytes: drop.bytes,
                         });
+                    drop.attempts = drop.attempts.saturating_add(1);
+                    // 失敗が続くほど、再試行の間隔を倍にする (最大 64 ティック)
+                    drop.skip_ticks = 1u32 << drop.attempts.saturating_sub(1).min(6);
                     self.pending_drops.push_back(drop);
                 }
             }
@@ -1465,7 +1516,9 @@ impl Engine {
 
 /// 保持期間の Hive パーティション列として予約するカラム名かどうかを返す。
 fn is_reserved_column_name(name: &str) -> bool {
-    name.eq_ignore_ascii_case("partition_ms") || name.eq_ignore_ascii_case("partition_start_ms")
+    name.eq_ignore_ascii_case("partition_ms")
+        || name.eq_ignore_ascii_case("partition_start_ms")
+        || name.eq_ignore_ascii_case(PARTITION_START_COLUMN)
 }
 
 impl core::fmt::Debug for Engine {
