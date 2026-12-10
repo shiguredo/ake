@@ -708,6 +708,48 @@ fn rewrite_keeps_inputs_and_adds_output_without_deleting() {
     assert_eq!(read_values(&storage, merged), [0, 0, 1, 0, 1, 2]);
 }
 
+/// rewrite_tables は、指定したテーブルのセグメントだけを書き換える。
+///
+/// Iceberg のカタログを更新できるのは、呼び出し側が登録しているテーブルだけである。
+/// 指定していないテーブルを書き換えると、カタログへ公開できない出力が残る。
+#[test]
+fn rewrite_tables_only_rewrites_the_named_tables() {
+    let (mut engine, mut storage) = ready_engine(EngineConfig::new());
+    let clock = engine.create_table("clock", schema()).expect("作成できる");
+    let audio = engine.create_table("audio", schema()).expect("作成できる");
+    for rows in 1..=3 {
+        seal_one(&mut engine, &mut storage, clock, rows);
+        seal_one(&mut engine, &mut storage, audio, rows);
+    }
+
+    let tables = std::collections::BTreeSet::from(["audio".to_string()]);
+    assert_eq!(engine.rewrite_tables(&tables), Ok(true));
+    storage.run(&mut engine);
+
+    // 指定した audio だけが書き換わり、clock のセグメントはそのまま残る
+    let sealed = sealed_paths(&engine);
+    assert_eq!(
+        sealed
+            .iter()
+            .filter(|path| path.contains("/clock/"))
+            .count(),
+        3
+    );
+    assert_eq!(
+        sealed
+            .iter()
+            .filter(|path| path.contains("/audio/"))
+            .count(),
+        // 出力 1 つと、rewrite が残した入力 3 つ
+        4
+    );
+    assert!(
+        sealed
+            .iter()
+            .any(|path| path.contains("/audio/") && path.contains("000000-000002"))
+    );
+}
+
 /// finalize は rewrite で残した元のセグメントを一覧から外し、削除を依頼する。
 #[test]
 fn finalize_removes_rewritten_inputs_after_publication() {
@@ -737,4 +779,83 @@ fn finalize_removes_rewritten_inputs_after_publication() {
         assert!(!storage.files.contains_key(&input.path));
     }
     assert!(storage.files.contains_key(merged));
+}
+
+/// コンパクションの進行中は、セグメントを一覧から外せない。
+///
+/// 入力を先に外すと、完了したときに出力を元の位置へ戻せず、エンジンが壊れる。
+#[test]
+fn remove_sealed_and_finalize_fail_while_compacting() {
+    let (mut engine, mut storage) = engine_with_three_segments();
+    let inputs = engine.segments().to_vec();
+    let paths = inputs
+        .iter()
+        .map(|segment| segment.path.clone())
+        .collect::<Vec<_>>();
+
+    assert_eq!(engine.rewrite(), Ok(true));
+    assert!(engine.is_compacting());
+    // 進行中は、どちらの操作もエラーになる
+    assert_eq!(
+        engine.remove_sealed(&paths),
+        Err(Error::CompactionInProgress)
+    );
+    assert_eq!(engine.finalize(&paths), Err(Error::CompactionInProgress));
+    // 一覧は変わっていない
+    assert_eq!(engine.segments().len(), 3);
+
+    // 完了すれば、外せる
+    storage.run(&mut engine);
+    notifications(&mut engine);
+    assert!(!engine.is_compacting());
+    assert_eq!(engine.finalize(&paths), Ok(3));
+    assert_eq!(engine.segments().len(), 1);
+}
+
+/// rewrite の出力を公開し、入力を一覧から外してから再起動しても、行は失われない。
+///
+/// Iceberg のカタログを新しいスナップショットへ切り替えた後、古いバージョンが参照しなく
+/// なった入力を removeSealed で外す。次に起動すると、置き換え済みの入力のファイルが
+/// 片付き、出力だけが残る。
+#[test]
+fn rewrite_remove_sealed_and_restart_keep_rows() {
+    let (mut engine, mut storage) = engine_with_three_segments();
+    let inputs = engine.segments().to_vec();
+    let merged = "tables/clock/partition_ms=3600000/partition_start_ms=0/000000-000002.parquet";
+
+    assert_eq!(engine.rewrite(), Ok(true));
+    storage.run(&mut engine);
+    notifications(&mut engine);
+
+    // 出力を公開した後、入力を一覧から外す。ファイルはまだ残っている
+    let input_paths = inputs
+        .iter()
+        .map(|segment| segment.path.clone())
+        .collect::<Vec<_>>();
+    assert_eq!(engine.remove_sealed(&input_paths), Ok(3));
+    assert_eq!(sealed_paths(&engine), [merged]);
+    assert_eq!(read_values(&storage, merged), [0, 0, 1, 0, 1, 2]);
+    for input in &inputs {
+        assert!(storage.files.contains_key(&input.path));
+    }
+
+    // 再起動すると、置き換え済みの入力が片付き、出力だけが残る
+    let mut restarted = Engine::new(EngineConfig::new()).expect("設定は正しい");
+    storage.run(&mut restarted);
+    assert_eq!(
+        notifications(&mut restarted),
+        vec![Notification::Ready {
+            deleted_incomplete_segments: 0,
+            // 一覧から外した入力も、ファイルとしては残っているため片付ける
+            deleted_superseded_segments: 3,
+            expiry_candidate_partitions: 0,
+            expiry_candidate_segments: 0,
+            expiry_candidate_bytes: 0,
+        }]
+    );
+    assert_eq!(sealed_paths(&restarted), [merged]);
+    for input in &inputs {
+        assert!(!storage.files.contains_key(&input.path));
+    }
+    assert_eq!(read_values(&storage, merged), [0, 0, 1, 0, 1, 2]);
 }

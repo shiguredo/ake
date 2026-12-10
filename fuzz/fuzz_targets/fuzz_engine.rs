@@ -3,7 +3,8 @@
 //! 任意の設定と、任意の順序・内容の操作や通知でパニックしないことを確かめる。
 //! 依頼していない操作の結果や、種類の合わない結果も通知する。書き込みが必ず空でない
 //! 追記として依頼されることと、完了待ちのバイト数が負にならないことも確かめる。
-//! コンパクションの読み込みには、任意のバイト列を、読んだファイルの内容として渡す。
+//! コンパクションと rewrite の読み込みには、任意のバイト列を、読んだファイルの内容として渡す。
+//! rewrite と removeSealed と finalize は、任意のパスを渡してもパニックしないことを確かめる。
 
 #![no_main]
 
@@ -34,6 +35,12 @@ enum Operation {
     Commit,
     /// コンパクションを始める
     Compact,
+    /// 入力を残したまま、まとめられるセグメントを書き直す
+    Rewrite,
+    /// 指定したパスを確定済みの一覧から外す
+    RemoveSealed(Vec<String>),
+    /// 指定したパスを確定済みの一覧から外し、削除を依頼する
+    Finalize(Vec<String>),
     /// 次に依頼されている操作を取り出し、読み込みの結果として通知する
     ReadNext(Vec<u8>),
     /// 任意の ID の操作を、読み込みの結果として通知する
@@ -141,6 +148,15 @@ fuzz_target!(|input: FuzzInput| {
             }
             Operation::Compact => {
                 check(engine.compact());
+            }
+            Operation::Rewrite => {
+                check(engine.rewrite());
+            }
+            Operation::RemoveSealed(paths) => {
+                check(engine.remove_sealed(&paths));
+            }
+            Operation::Finalize(paths) => {
+                check(engine.finalize(&paths));
             }
             Operation::ReadNext(bytes) => {
                 if let Some(action) = engine.poll_action() {

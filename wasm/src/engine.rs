@@ -1,6 +1,6 @@
 //! エンジンを表すクラスと、その生成・時刻や I/O 結果の通知・コミットを提供する。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::string::{String, ToString};
 use std::vec::Vec;
 
@@ -92,6 +92,9 @@ impl Engine {
     /// - `initial_monotonic_ms`: 実時刻と同じ時点の単調時刻。単位はミリ秒
     /// - `retention_table_names` / `retention_table_ages`: テーブル名と保持期間の対応
     /// - `retention_max_age_ms`: ストア全体の既定の保持期間。省略すると既定値なし
+    /// - `keep_superseded_segments`: 起動時の復旧で、置き換え済みのセグメントを削除せずに
+    ///   一覧へ残すかどうか。Iceberg のカタログが過去のスナップショットのファイルを参照する
+    ///   場合は真にする
     ///
     #[wasm_bindgen(constructor)]
     #[expect(
@@ -113,6 +116,7 @@ impl Engine {
         retention_table_names: Vec<String>,
         retention_table_ages: Vec<f64>,
         retention_max_age_ms: Option<f64>,
+        keep_superseded_segments: bool,
     ) -> Result<Engine, JsError> {
         let mut config = EngineConfig::new();
         // 浮動小数点数から整数への変換は、範囲外の値を表現できる範囲へ丸める
@@ -150,7 +154,11 @@ impl Engine {
         };
         config.encoder.statistics = statistics;
 
-        let engine = ake::engine::Engine::new(config).map_err(js_error)?;
+        let engine = if keep_superseded_segments {
+            ake::engine::Engine::new_keeping_superseded_segments(config).map_err(js_error)?
+        } else {
+            ake::engine::Engine::new(config).map_err(js_error)?
+        };
         Ok(Self {
             engine,
             action: None,
@@ -266,10 +274,18 @@ impl Engine {
     ///
     /// Iceberg のカタログを新しいスナップショットへ切り替えるまで、元のデータファイルを
     /// 読める状態に保つために使う。
-    pub fn rewrite(&mut self) -> Result<bool, JsError> {
-        self.engine
-            .rewrite()
-            .map_err(|error| JsError::new(&error.to_string()))
+    ///
+    /// `tables` を指定した場合は、そのテーブルのセグメントだけを対象にする。カタログを
+    /// 更新できるのは登録しているテーブルだけであるため、ほかのテーブルを書き換えない。
+    pub fn rewrite(&mut self, tables: Option<Vec<String>>) -> Result<bool, JsError> {
+        let result = match tables {
+            Some(tables) => {
+                let tables: BTreeSet<String> = tables.into_iter().collect();
+                self.engine.rewrite_tables(&tables)
+            }
+            None => self.engine.rewrite(),
+        };
+        result.map_err(js_error)
     }
 
     /// 指定したパスを確定済みの一覧から外す。ファイルは削除しない

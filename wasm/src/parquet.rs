@@ -312,6 +312,7 @@ fn footer_json(info: &FooterInfo) -> String {
     output.push_str("],\"footerBytes\":");
     output.push_str(&info.footer_bytes().to_string());
     output.push_str(",\"columns\":[");
+    let statistics = info.column_statistics();
     for (index, field) in info.schema().fields().iter().enumerate() {
         if index > 0 {
             output.push(',');
@@ -322,9 +323,52 @@ fn footer_json(info: &FooterInfo) -> String {
         output.push_str(data_type_name(field.data_type()));
         output.push_str("\",\"nullable\":");
         output.push_str(if field.is_nullable() { "true" } else { "false" });
+        // フラットなカラムには統計情報がある。Variant のカラムにはない
+        if let Some(column) = statistics
+            .iter()
+            .find(|column| column.path().len() == 1 && column.path()[0] == field.name())
+        {
+            output.push_str(",\"compressedBytes\":\"");
+            output.push_str(&column.compressed_size().to_string());
+            output.push_str("\",\"numValues\":\"");
+            output.push_str(&column.num_values().to_string());
+            output.push_str("\",\"nullCount\":");
+            match column.null_count() {
+                Some(count) => output.push_str(&count.to_string()),
+                None => output.push_str("null"),
+            }
+            output.push_str(",\"minValue\":");
+            match column.min_value() {
+                Some(value) => {
+                    output.push('"');
+                    output.push_str(&hex_encode(value));
+                    output.push('"');
+                }
+                None => output.push_str("null"),
+            }
+            output.push_str(",\"maxValue\":");
+            match column.max_value() {
+                Some(value) => {
+                    output.push('"');
+                    output.push_str(&hex_encode(value));
+                    output.push('"');
+                }
+                None => output.push_str("null"),
+            }
+        }
         output.push('}');
     }
     output.push_str("]}");
+    output
+}
+
+/// バイト列を、小文字の 16 進数の文字列にする
+fn hex_encode(bytes: &[u8]) -> String {
+    use core::fmt::Write;
+    let mut output = String::new();
+    for byte in bytes {
+        write!(output, "{byte:02x}").expect("never fails: writing to a String");
+    }
     output
 }
 

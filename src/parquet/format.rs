@@ -611,7 +611,7 @@ fn to_i64(value: u64) -> i64 {
 }
 
 /// 読み戻した、葉のカラムの Column Chunk 1 つ分の情報。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ChunkInfo {
     /// ページの圧縮方式。
     pub(crate) compression: Compression,
@@ -621,6 +621,24 @@ pub(crate) struct ChunkInfo {
     pub(crate) data_page_offset: u64,
     /// すべてのページの、ページヘッダーと圧縮後のページ本体を合わせたバイト数。
     pub(crate) compressed_size: u64,
+    /// 値の数 (NULL を含む)。
+    pub(crate) num_values: u64,
+    /// 統計情報。書かれていない場合は `None`。
+    pub(crate) statistics: Option<ChunkStatistics>,
+}
+
+/// Column Chunk の統計情報 (`Statistics`) のうち、Iceberg の manifest に使う値。
+///
+/// 根拠: Apache Parquet Format の `parquet.thrift` (`Statistics`)。
+/// 最小値と最大値は PLAIN でエンコードしたバイト列であり、物理型ごとの順序で比べる。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ChunkStatistics {
+    /// NULL の行数。書かれていない場合は `None`。
+    pub(crate) null_count: Option<u64>,
+    /// 最小値。書かれていない場合は `None`。
+    pub(crate) min_value: Option<Vec<u8>>,
+    /// 最大値。書かれていない場合は `None`。
+    pub(crate) max_value: Option<Vec<u8>>,
 }
 
 /// 読み戻したローグループ 1 つ分の情報。
@@ -716,6 +734,7 @@ struct RawChunk {
     compressed_size: i64,
     data_page_offset: i64,
     dictionary_page_offset: Option<i64>,
+    statistics: Option<ChunkStatistics>,
 }
 
 /// 読み戻したローグループのメタデータ。スキーマと照合する前の内容である。
@@ -921,20 +940,20 @@ fn build_schema(elements: &[SchemaElement]) -> Result<Schema, Error> {
         .ok_or_else(|| invalid("schema root has no child count"))?;
 
     let mut fields = Vec::new();
-    let mut field_ids = Vec::new();
     for _ in 0..columns {
         let Some((element, tail)) = rest.split_first() else {
             return Err(invalid("schema has fewer elements than its child count"));
         };
         rest = tail;
         if let Some(field_id) = element.field_id {
-            if field_id <= 0 {
-                return Err(invalid("schema field id is not positive"));
+            // Ake はカラムの並びの 1 始まりを、そのまま field ID にしている。Iceberg の
+            // スキーマの field ID と食い違うファイルは、解釈せずに拒否する
+            let position = to_i32(fields.len() + 1);
+            if field_id != position {
+                return Err(invalid(
+                    "schema field id does not match the column position",
+                ));
             }
-            if field_ids.contains(&field_id) {
-                return Err(invalid("schema field id is duplicated"));
-            }
-            field_ids.push(field_id);
         }
         let nullable = nullable(element)?;
         let data_type = if element.num_children.is_some() {
@@ -1015,6 +1034,7 @@ fn read_column_metadata(reader: &mut ThriftReader<'_>) -> Result<RawChunk, Error
     let mut compressed_size = None;
     let mut data_page_offset = None;
     let mut dictionary_page_offset = None;
+    let mut statistics = None;
     while let Some((id, field_type)) = reader.next_field()? {
         match id {
             // 1: required Type type
@@ -1053,8 +1073,8 @@ fn read_column_metadata(reader: &mut ThriftReader<'_>) -> Result<RawChunk, Error
             9 => data_page_offset = Some(reader.i64(field_type)?),
             // 11: optional i64 dictionary_page_offset
             11 => dictionary_page_offset = Some(reader.i64(field_type)?),
-            // 12: optional Statistics statistics (書き直すときに値から求め直すため、使わない)
-            12 => reader.skip(field_type)?,
+            // 12: optional Statistics statistics
+            12 => statistics = Some(read_statistics(reader, field_type)?),
             // 索引ページ、Bloom Filter などは書かない
             _ => {
                 return Err(unsupported(
@@ -1072,6 +1092,58 @@ fn read_column_metadata(reader: &mut ThriftReader<'_>) -> Result<RawChunk, Error
         compressed_size: compressed_size.ok_or_else(missing)?,
         data_page_offset: data_page_offset.ok_or_else(missing)?,
         dictionary_page_offset,
+        statistics,
+    })
+}
+
+/// Column Chunk の統計情報 (`Statistics`) を読む。
+///
+/// フィールドである構造体を読み始めた直後に呼ぶ。非推奨の `min` / `max` しかない
+/// 場合は、そちらを使う。
+fn read_statistics(
+    reader: &mut ThriftReader<'_>,
+    field_type: u8,
+) -> Result<ChunkStatistics, Error> {
+    reader.field_struct(field_type)?;
+    let mut max = None;
+    let mut min = None;
+    let mut null_count = None;
+    let mut max_value = None;
+    let mut min_value = None;
+    while let Some((id, field_type)) = reader.next_field()? {
+        match id {
+            // 1: optional binary max (非推奨)
+            1 => max = Some(reader.binary(field_type)?.to_vec()),
+            // 2: optional binary min (非推奨)
+            2 => min = Some(reader.binary(field_type)?.to_vec()),
+            // 3: optional i64 null_count
+            3 => null_count = Some(reader.i64(field_type)?),
+            // 4: optional i64 distinct_count (使わない)
+            4 => {
+                reader.i64(field_type)?;
+            }
+            // 5: optional binary max_value
+            5 => max_value = Some(reader.binary(field_type)?.to_vec()),
+            // 6: optional binary min_value
+            6 => min_value = Some(reader.binary(field_type)?.to_vec()),
+            // 7: optional bool is_max_value_exact
+            // 8: optional bool is_min_value_exact
+            // 値の比較には使わない
+            7 | 8 => {
+                reader.bool(field_type)?;
+            }
+            // 将来追加されるフィールドは読み飛ばす
+            _ => reader.skip(field_type)?,
+        }
+    }
+    let null_count = match null_count {
+        Some(value) => Some(to_u64(value)?),
+        None => None,
+    };
+    Ok(ChunkStatistics {
+        null_count,
+        min_value: min_value.or(min),
+        max_value: max_value.or(max),
     })
 }
 
@@ -1136,6 +1208,21 @@ fn leaves(schema: &Schema) -> Vec<Leaf<'_>> {
     leaves
 }
 
+/// スキーマの葉のカラムのパスを、Column Chunk が並ぶ順に返す。
+pub(crate) fn leaf_paths(schema: &Schema) -> Vec<Vec<String>> {
+    let mut paths = Vec::new();
+    for field in schema.fields() {
+        let children = child_names(field.data_type());
+        if children.is_empty() {
+            paths.push(alloc::vec![field.name().to_string()]);
+        }
+        for child in children {
+            paths.push(alloc::vec![field.name().to_string(), (*child).to_string()]);
+        }
+    }
+    paths
+}
+
 /// ローグループのメタデータをスキーマと照合し、読み出しに使う情報にする。
 fn check_row_group(leaves: &[Leaf<'_>], raw: &RawRowGroup) -> Result<RowGroupInfo, Error> {
     if raw.chunks.len() != leaves.len() {
@@ -1156,10 +1243,19 @@ fn check_row_group(leaves: &[Leaf<'_>], raw: &RawRowGroup) -> Result<RowGroupInf
             return Err(invalid("column chunk does not match the schema"));
         }
         // スキーマがフラットであるため、値の個数は NULL の行も含めた行数と等しい
-        if to_u64(chunk.num_values)? != num_rows {
+        let num_values = to_u64(chunk.num_values)?;
+        if num_values != num_rows {
             return Err(invalid(
                 "column chunk value count differs from the row count",
             ));
+        }
+        if chunk
+            .statistics
+            .as_ref()
+            .and_then(|statistics| statistics.null_count)
+            .is_some_and(|count| count > num_values)
+        {
+            return Err(invalid("column statistics have more nulls than values"));
         }
         let compression = match chunk.codec {
             CODEC_UNCOMPRESSED => Compression::Uncompressed,
@@ -1171,6 +1267,8 @@ fn check_row_group(leaves: &[Leaf<'_>], raw: &RawRowGroup) -> Result<RowGroupInf
             dictionary_page_offset: chunk.dictionary_page_offset.map(to_u64).transpose()?,
             data_page_offset: to_u64(chunk.data_page_offset)?,
             compressed_size: to_u64(chunk.compressed_size)?,
+            num_values,
+            statistics: chunk.statistics.clone(),
         });
     }
     Ok(RowGroupInfo { num_rows, chunks })
@@ -1360,4 +1458,67 @@ pub(crate) fn read_page_header(bytes: &[u8]) -> Result<PageInfo, Error> {
         uncompressed_size: to_usize(uncompressed_size.ok_or_else(missing)?)?,
         compressed_size: to_usize(compressed_size.ok_or_else(missing)?)?,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use alloc::vec;
+
+    use super::*;
+
+    /// ルートのスキーマ要素を作る
+    fn root(columns: i32) -> SchemaElement {
+        SchemaElement {
+            physical_type: None,
+            repetition: None,
+            name: "schema".to_string(),
+            num_children: Some(columns),
+            converted_type: None,
+            field_id: None,
+            logical_type: None,
+        }
+    }
+
+    /// INT32 の必須カラムのスキーマ要素を作る
+    fn int32_column(name: &str, field_id: Option<i32>) -> SchemaElement {
+        SchemaElement {
+            physical_type: Some(PhysicalType::Int32 as i32),
+            repetition: Some(REPETITION_REQUIRED),
+            name: name.to_string(),
+            num_children: None,
+            converted_type: None,
+            field_id,
+            logical_type: None,
+        }
+    }
+
+    /// カラムの field ID は、並びの位置と一致していなければならない。
+    #[test]
+    fn schema_field_ids_must_match_the_column_positions() {
+        // 並びと同じ field ID は受け付ける
+        let elements = vec![
+            root(2),
+            int32_column("a", Some(1)),
+            int32_column("b", Some(2)),
+        ];
+        let schema = build_schema(&elements).expect("読める");
+        assert_eq!(schema.fields().len(), 2);
+
+        // 位置と違う field ID は、Iceberg のスキーマと食い違うため拒否する
+        let elements = vec![
+            root(2),
+            int32_column("a", Some(2)),
+            int32_column("b", Some(1)),
+        ];
+        assert_eq!(
+            build_schema(&elements),
+            Err(invalid(
+                "schema field id does not match the column position"
+            ))
+        );
+
+        // field ID がないファイルは、並びの位置で対応付けて読む
+        let elements = vec![root(2), int32_column("a", None), int32_column("b", None)];
+        assert!(build_schema(&elements).is_ok());
+    }
 }

@@ -932,6 +932,63 @@ fn recovery_deletes_segments_superseded_by_a_compacted_segment() {
     ));
 }
 
+/// 復旧で置き換え済みのセグメントを残すエンジンは、入力のファイルも一覧に残す。
+///
+/// Iceberg のカタログは、保持している過去のスナップショットから、まとめる前のファイルを
+/// 参照する。復旧で削除すると、参照先が消えて過去のスナップショットを読めなくなる。
+#[test]
+fn recovery_keeps_superseded_segments_when_configured() {
+    let mut storage = MemoryStorage::new();
+    for path in [
+        // 000000 と 000001 は、まとめたセグメントに置き換え済みである
+        "tables/clock/partition_ms=3600000/partition_start_ms=3600000/000000.parquet",
+        "tables/clock/partition_ms=3600000/partition_start_ms=3600000/000001.parquet",
+        "tables/clock/partition_ms=3600000/partition_start_ms=3600000/000000-000001.parquet",
+    ] {
+        storage.files.insert(path.to_string(), b"dummy".to_vec());
+    }
+
+    // 起動した実時刻を 1 時間にすると、アクティブパーティションは 3600000 になる
+    let mut config = EngineConfig::new();
+    config.initial_wall_ms = 3_600_000;
+    let mut engine = Engine::new_keeping_superseded_segments(config).expect("設定は正しい");
+    storage.run(&mut engine);
+    assert_eq!(
+        notifications(&mut engine),
+        vec![Notification::Ready {
+            deleted_incomplete_segments: 0,
+            // 置き換え済みでも削除しない
+            deleted_superseded_segments: 0,
+            expiry_candidate_partitions: 0,
+            expiry_candidate_segments: 0,
+            expiry_candidate_bytes: 0,
+        }]
+    );
+    // 削除を依頼しないため、入力のファイルも残る
+    assert!(storage.files.contains_key(
+        "tables/clock/partition_ms=3600000/partition_start_ms=3600000/000000.parquet"
+    ));
+    assert!(storage.files.contains_key(
+        "tables/clock/partition_ms=3600000/partition_start_ms=3600000/000001.parquet"
+    ));
+
+    // 入力を含む 3 つのセグメントが、そのまま一覧に入る
+    let mut paths: Vec<&str> = engine
+        .segments()
+        .iter()
+        .map(|segment| segment.path.as_str())
+        .collect();
+    paths.sort_unstable();
+    assert_eq!(
+        paths,
+        vec![
+            "tables/clock/partition_ms=3600000/partition_start_ms=3600000/000000-000001.parquet",
+            "tables/clock/partition_ms=3600000/partition_start_ms=3600000/000000.parquet",
+            "tables/clock/partition_ms=3600000/partition_start_ms=3600000/000001.parquet",
+        ]
+    );
+}
+
 /// 同じ操作列を、行の追加だけを [`Engine::append`] と [`Engine::append_owned`] で
 /// 切り替えて実行し、依頼された操作と通知を集める。
 ///

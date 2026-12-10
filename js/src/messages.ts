@@ -12,7 +12,7 @@ import type {
 } from "./wasm.ts";
 
 /** タブと共有ワーカーで照合する版。メッセージの互換性を壊す変更では値を上げる */
-export const WORKER_PROTOCOL_VERSION = 4;
+export const WORKER_PROTOCOL_VERSION = 5;
 
 /** ストアを開く依頼 */
 export interface OpenRequest {
@@ -23,6 +23,12 @@ export interface OpenRequest {
   readonly directory: string;
   /** ake-wasm の .wasm の URL */
   readonly wasmUrl: string;
+  /**
+   * 起動時の復旧で、置き換え済みのセグメントを削除せずに一覧へ残すかどうか
+   *
+   * エンジンを起動するときにだけ使う。すでに開いているエンジンには影響しない。
+   */
+  readonly keepSupersededSegments: boolean;
   /** エンジンへ時刻を通知する間隔 (ミリ秒) */
   readonly tickIntervalMs: number;
   readonly options: Omit<EngineOptions, "initialClock" | "retention">;
@@ -122,6 +128,8 @@ export interface CompactRequest {
 export interface RewriteRequest {
   readonly type: "rewrite";
   readonly id: number;
+  /** 対象にするテーブルの名前。省略した場合はすべてのテーブルを対象にする */
+  readonly tables?: readonly string[];
 }
 
 /** 指定したセグメントを確定済みの一覧から外す依頼 */
@@ -227,10 +235,22 @@ export interface RetentionDropFailedEvent extends Omit<RetentionDropEvent, "type
   readonly type: "retentionDropFailed";
 }
 
+/** ストレージの I/O に失敗したことを知らせる通知 */
+export interface StorageErrorEvent {
+  readonly type: "storageError";
+  /** ブラウザが返したエラーの名前。`QuotaExceededError` などである */
+  readonly name: string;
+  /** ブラウザが返したエラーのメッセージ */
+  readonly message: string;
+  /** 対象のパス。特定できない場合は undefined */
+  readonly path: string | undefined;
+}
+
 /** ワーカーからタブへ送るメッセージ */
 export type WorkerResponse =
   | ResultResponse
   | ErrorResponse
   | DroppedEvent
   | RetentionDropEvent
-  | RetentionDropFailedEvent;
+  | RetentionDropFailedEvent
+  | StorageErrorEvent;

@@ -36,6 +36,26 @@ export interface ParquetColumnInfo {
   readonly type: ParquetColumnType;
   /** NULL を許容するかどうか */
   readonly nullable: boolean;
+  /**
+   * カラムの統計情報
+   *
+   * Variant のカラムなど、統計情報を持てないカラムでは `undefined` になる。
+   */
+  readonly statistics: ParquetColumnStatistics | undefined;
+}
+
+/** Footer から読み取ったカラムの統計情報 */
+export interface ParquetColumnStatistics {
+  /** 全ローグループの合計の、圧縮後のバイト数 */
+  readonly compressedBytes: number;
+  /** 値の数 (NULL を含む) */
+  readonly numValues: number;
+  /** NULL の数。分からない場合は `undefined` */
+  readonly nullCount: number | undefined;
+  /** 最小値。Parquet の PLAIN エンコードのバイト列 */
+  readonly minValue: Uint8Array | undefined;
+  /** 最大値。Parquet の PLAIN エンコードのバイト列 */
+  readonly maxValue: Uint8Array | undefined;
 }
 
 /** 値として読み出せるカラムのデータ型 */
@@ -49,6 +69,8 @@ export interface ParquetReadableColumnInfo {
   readonly type: ParquetReadableColumnType;
   /** NULL を許容するかどうか */
   readonly nullable: boolean;
+  /** カラムの統計情報 */
+  readonly statistics: ParquetColumnStatistics | undefined;
 }
 
 /** Footer から読み取ったメタデータ */
@@ -618,9 +640,70 @@ function parseFooterJson(text: string): ParquetFooter {
     if (typeof nullable !== "boolean") {
       throw new ParquetReadError("invalid", "footer column nullable is not a boolean");
     }
-    columns.push({ name, type: parseColumnType(typeValue), nullable });
+    columns.push({
+      name,
+      type: parseColumnType(typeValue),
+      nullable,
+      statistics: parseColumnStatistics(columnValue),
+    });
   }
   return { numRows: totalRows, numRowGroups, rowGroupRows, footerBytes, columns };
+}
+
+/** Footer のカラムの統計情報を読む。統計情報を持たないカラムでは `undefined` を返す */
+function parseColumnStatistics(
+  value: Record<string, unknown>,
+): ParquetColumnStatistics | undefined {
+  const { compressedBytes } = value;
+  if (compressedBytes === undefined) {
+    return undefined;
+  }
+  const { numValues, nullCount } = value;
+  return {
+    compressedBytes: parseSizeText(compressedBytes, "compressedBytes"),
+    numValues: parseSizeText(numValues, "numValues"),
+    nullCount: parseOptionalCount(nullCount, "nullCount"),
+    minValue: parseHexBytes(value["minValue"], "minValue"),
+    maxValue: parseHexBytes(value["maxValue"], "maxValue"),
+  };
+}
+
+/** Footer の中で省略できる、0 以上の整数を読む。null の場合は `undefined` を返す */
+function parseOptionalCount(value: unknown, name: string): number | undefined {
+  if (value === null || value === undefined) {
+    return undefined;
+  }
+  if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0) {
+    throw new ParquetReadError("invalid", `footer ${name} is not a non-negative integer`);
+  }
+  return value;
+}
+
+/** Footer の中で文字列になった、0 以上の安全な整数を読む */
+function parseSizeText(value: unknown, name: string): number {
+  if (typeof value !== "string") {
+    throw new ParquetReadError("invalid", `footer ${name} is not a string`);
+  }
+  const number = Number(value);
+  if (!Number.isSafeInteger(number) || number < 0) {
+    throw new ParquetReadError("tooLarge", `footer ${name} is not a safe integer: value=${value}`);
+  }
+  return number;
+}
+
+/** 16 進数の文字列をバイト列にする。null の場合は `undefined` を返す */
+function parseHexBytes(value: unknown, name: string): Uint8Array | undefined {
+  if (value === null || value === undefined) {
+    return undefined;
+  }
+  if (typeof value !== "string" || value.length % 2 !== 0 || !/^[0-9a-f]*$/u.test(value)) {
+    throw new ParquetReadError("invalid", `footer ${name} is not a hexadecimal string`);
+  }
+  const bytes = new Uint8Array(value.length / 2);
+  for (let index = 0; index < bytes.length; index += 1) {
+    bytes[index] = Number.parseInt(value.slice(index * 2, index * 2 + 2), 16);
+  }
+  return bytes;
 }
 
 /** JSON のオブジェクトかどうかを返す */

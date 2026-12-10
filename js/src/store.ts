@@ -114,6 +114,13 @@ export interface StoreInternalOptions {
   readonly tickIntervalMs?: number;
   readonly batchRows?: number;
   readonly batchIntervalMs?: number;
+  /**
+   * 起動時の復旧で、置き換え済みのセグメントを削除せずに一覧へ残すかどうか
+   *
+   * Iceberg のカタログのように、外の索引が過去のスナップショットのファイルを参照する
+   * 場合は真にする。省略した場合は偽であり、復旧で削除する。
+   */
+  readonly keepSupersededSegments?: boolean;
 }
 
 /** 非公開の実装を、このモジュール内の試験用入口から呼ぶ */
@@ -193,6 +200,16 @@ export interface DroppedRows {
   readonly reason: string;
 }
 
+/** ストレージの I/O に失敗したことを表す情報 */
+export interface StorageFailure {
+  /** ブラウザが返したエラーの名前。`QuotaExceededError` などである */
+  readonly name: string;
+  /** ブラウザが返したエラーのメッセージ */
+  readonly message: string;
+  /** 対象のパス。特定できない場合は undefined */
+  readonly path: string | undefined;
+}
+
 /** 応答を待っている依頼を解決するための関数の組 */
 interface PendingRequest {
   readonly resolve: (value: ResultValue) => void;
@@ -260,6 +277,9 @@ export class Store {
 
   /** 行を保存できずに捨てたときに呼ばれる関数 */
   onDropped: ((dropped: DroppedRows) => void) | undefined;
+
+  /** ストレージの I/O に失敗したときに呼ばれる関数 */
+  onStorageError: ((failure: StorageFailure) => void) | undefined;
 
   /** 期限切れのデータをドロップしたときに呼ばれる関数 */
   onRetentionDrop: ((dropped: RetentionDrop) => void) | undefined;
@@ -355,6 +375,9 @@ export class Store {
         type: "open",
         protocolVersion: WORKER_PROTOCOL_VERSION,
         directory,
+        // 復旧で置き換え済みのセグメントを残すかどうかは、エンジンを起動するときにだけ使う。
+        // すでに開いているエンジンには影響しないため、設定の一致の判定には含めない
+        keepSupersededSegments: internal.keepSupersededSegments ?? false,
         // ワーカーは自分のスクリプトの場所しか知らないため、絶対 URL にして渡す
         wasmUrl: new URL(wasmUrl, import.meta.url).href,
         tickIntervalMs: internal.tickIntervalMs ?? SECOND_MS,
@@ -580,9 +603,11 @@ export class Store {
    * 出力を確定済みの一覧へ追加し、元のセグメントも一覧に残す。Iceberg のカタログを
    * 切り替えた後で finalize を呼び、元のセグメントを削除する。
    */
-  async rewrite(): Promise<CompactionResult> {
+  async rewrite(tables?: readonly string[]): Promise<CompactionResult> {
     this.#ensureOpen();
-    const value = await this.#request({ type: "rewrite" });
+    const value = await this.#request(
+      tables === undefined ? { type: "rewrite" } : { type: "rewrite", tables },
+    );
     if (value.kind !== "compacted") {
       throw new Error(`unexpected response: expected compacted, actual=${value.kind}`);
     }
@@ -845,6 +870,18 @@ export class Store {
           table: response.table,
           rows: response.rows,
           reason: response.reason,
+        });
+      } catch {
+        // 利用者のコールバックの例外は、ほかの処理を止めない
+      }
+      return;
+    }
+    if (response.type === "storageError") {
+      try {
+        this.onStorageError?.({
+          name: response.name,
+          message: response.message,
+          path: response.path,
         });
       } catch {
         // 利用者のコールバックの例外は、ほかの処理を止めない

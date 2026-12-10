@@ -136,7 +136,7 @@ impl Engine {
             return Ok(false);
         }
         // 手動では下限と対象の条件が異なるため、自動の探索結果を使わない。
-        let Some(inputs) = self.select_compaction(MIN_SEGMENTS, false, None) else {
+        let Some(inputs) = self.select_compaction(MIN_SEGMENTS, false, None, None) else {
             return Ok(false);
         };
         self.start_compaction(inputs, false);
@@ -158,7 +158,25 @@ impl Engine {
         if self.compaction.is_some() {
             return Ok(false);
         }
-        let Some(inputs) = self.select_compaction(MIN_SEGMENTS, false, None) else {
+        let Some(inputs) = self.select_compaction(MIN_SEGMENTS, false, None, None) else {
+            return Ok(false);
+        };
+        self.start_compaction(inputs, true);
+        Ok(true)
+    }
+
+    /// 指定したテーブルのセグメントだけを対象に、小さなセグメントをまとめて書き直す
+    ///
+    /// Iceberg のカタログを更新できるのは、呼び出し側が登録しているテーブルだけである。
+    /// ほかのテーブルを書き換えると、カタログへ公開できない出力が残るため、対象を限る。
+    ///
+    /// それ以外の動作は [`Engine::rewrite`] と同じである。
+    pub fn rewrite_tables(&mut self, tables: &BTreeSet<String>) -> Result<bool, Error> {
+        self.ensure_ready()?;
+        if self.compaction.is_some() {
+            return Ok(false);
+        }
+        let Some(inputs) = self.select_compaction(MIN_SEGMENTS, false, None, Some(tables)) else {
             return Ok(false);
         };
         self.start_compaction(inputs, true);
@@ -170,6 +188,10 @@ impl Engine {
     /// I/O は行わない。ファイルは呼び出し側の GC が削除する。
     pub fn remove_sealed(&mut self, paths: &[String]) -> Result<usize, Error> {
         self.ensure_ready()?;
+        // 進行中のコンパクションの入力を外すと、完了したときに出力を一覧へ戻せない
+        if self.compaction.is_some() {
+            return Err(Error::CompactionInProgress);
+        }
         let before = self.sealed.len();
         self.sealed.retain(|segment| !paths.contains(&segment.path));
         Ok(before - self.sealed.len())
@@ -183,6 +205,10 @@ impl Engine {
     /// I/O は行わない。ファイルの削除は Action として出力し、呼び出し側が実行する。
     pub fn finalize(&mut self, paths: &[String]) -> Result<usize, Error> {
         self.ensure_ready()?;
+        // 進行中のコンパクションの入力を外すと、完了したときに出力を一覧へ戻せない
+        if self.compaction.is_some() {
+            return Err(Error::CompactionInProgress);
+        }
         let mut removed = Vec::new();
         self.sealed.retain(|segment| {
             if paths.iter().any(|path| path == &segment.path) {
@@ -217,7 +243,8 @@ impl Engine {
         if pending.is_some_and(BTreeSet::is_empty) {
             return;
         }
-        if let Some(inputs) = self.select_compaction(min_segments.max(MIN_SEGMENTS), true, pending)
+        if let Some(inputs) =
+            self.select_compaction(min_segments.max(MIN_SEGMENTS), true, pending, None)
         {
             // I/O 失敗後の再試行や、選ばれなかった候補の探索に備え、集合は空にしない。
             self.start_compaction(inputs, false);
@@ -287,6 +314,7 @@ impl Engine {
         min_segments: usize,
         automatic: bool,
         pending: Option<&BTreeSet<u64>>,
+        tables: Option<&BTreeSet<String>>,
     ) -> Option<Vec<SegmentInfo>> {
         let target = self.config.segment_max_bytes;
         // 絞る単位はパーティション全体である。途中のファイルだけを外すと並びの判定が変わる。
@@ -298,6 +326,9 @@ impl Engine {
         } else {
             self.sealed.iter().collect()
         };
+        if let Some(tables) = tables {
+            candidates.retain(|segment| tables.contains(&segment.table));
+        }
         candidates.sort_by(|left, right| {
             (&left.table, left.partition_start_ms, left.sequence).cmp(&(
                 &right.table,

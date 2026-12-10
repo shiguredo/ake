@@ -235,6 +235,12 @@ pub struct Engine {
     pending_drops: VecDeque<PendingDrop>,
     /// 削除を依頼中の期限切れパーティション。同時に 1 つだけ持つ。
     in_flight_drop: Option<(u64, PendingDrop)>,
+    /// 起動時の復旧で、置き換え済みのセグメントを削除せずに一覧へ残すかどうか。
+    ///
+    /// Iceberg のカタログのように、外の索引が過去のスナップショットのファイルを参照する
+    /// 場合は、復旧で削除すると参照先が消える。そのような呼び出し側は、削除を自分で行う
+    /// ためにこの値を真にする。
+    recovery_keeps_superseded_segments: bool,
 }
 
 /// [`Engine::append`] と [`Engine::append_owned`] が共通して使う、追加するバッチの持ち方。
@@ -279,6 +285,25 @@ impl Engine {
     ///   ([`Error::TableRetentionExceedsStore`])
     /// - 保持期間を設定したテーブル名が、テーブル名として使えない ([`Error::InvalidName`])
     pub fn new(config: EngineConfig) -> Result<Self, Error> {
+        Self::new_with_recovery_policy(config, false)
+    }
+
+    /// 起動時の復旧で、置き換え済みのセグメントを削除せずに残すエンジンを作る。
+    ///
+    /// Iceberg のカタログのように、保持している過去のスナップショットが参照するファイルを、
+    /// 復旧の時点では削除できない呼び出し側が使う。削除は、参照が必要なくなった後に
+    /// [`Engine::remove_sealed`] で行う。
+    ///
+    /// それ以外の条件は [`Engine::new`] と同じである。
+    pub fn new_keeping_superseded_segments(config: EngineConfig) -> Result<Self, Error> {
+        Self::new_with_recovery_policy(config, true)
+    }
+
+    /// 復旧で置き換え済みのセグメントを残すかどうかを指定してエンジンを作る
+    fn new_with_recovery_policy(
+        config: EngineConfig,
+        recovery_keeps_superseded_segments: bool,
+    ) -> Result<Self, Error> {
         if config.partition_ms == 0 {
             return Err(Error::InvalidPartitionMs);
         }
@@ -311,6 +336,7 @@ impl Engine {
             recovered_next_sequences: BTreeMap::new(),
             pending_drops: VecDeque::new(),
             in_flight_drop: None,
+            recovery_keeps_superseded_segments,
         };
         let operation = engine.new_operation(OperationKind::List, 0);
         engine.actions.push_back(Action::List { operation });
@@ -1306,7 +1332,14 @@ impl Engine {
         }
         self.recovered_next_sequences = next_sequences;
         self.sealed = complete_segments;
-        let deleted_superseded_segments = self.delete_superseded_segments();
+        // 置き換え済みのセグメントを残す場合でも、列挙の結果に同じパスが 2 回現れた場合は
+        // 1 つだけを残す
+        let deleted_superseded_segments = if self.recovery_keeps_superseded_segments {
+            self.dedupe_sealed_segments();
+            0
+        } else {
+            self.delete_superseded_segments()
+        };
         self.sealed
             .sort_by(|left, right| left.path.cmp(&right.path));
 
@@ -1420,6 +1453,13 @@ impl Engine {
             });
         }
         count
+    }
+
+    /// 同じパスのセグメントが複数ある場合に、最初の 1 つだけを残す
+    fn dedupe_sealed_segments(&mut self) {
+        let mut seen = BTreeSet::new();
+        self.sealed
+            .retain(|segment| seen.insert(segment.path.clone()));
     }
 }
 

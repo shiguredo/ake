@@ -115,6 +115,8 @@ pub struct FooterInfo {
     num_row_groups: usize,
     /// 行グループごとの行数。
     row_group_rows: Vec<u64>,
+    /// カラムごとの統計情報。スキーマの葉のカラムと同じ並びであり、Variant の子は含まない。
+    columns: Vec<ColumnStatistics>,
     /// Footer のメタデータのバイト数。
     footer_bytes: usize,
 }
@@ -140,9 +142,66 @@ impl FooterInfo {
         &self.row_group_rows
     }
 
+    /// カラムごとの統計情報を返す。
+    pub fn column_statistics(&self) -> &[ColumnStatistics] {
+        &self.columns
+    }
+
     /// Footer のメタデータのバイト数を返す。
     pub fn footer_bytes(&self) -> usize {
         self.footer_bytes
+    }
+}
+
+/// Footer から読み取った、カラム 1 つ分の統計情報。
+///
+/// 複数のローグループの統計をまとめたものである。最小値と最大値は Parquet の
+/// `Statistics` に書かれた、PLAIN でエンコードしたバイト列である。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ColumnStatistics {
+    /// カラムのパス。フラットなスキーマではカラム名 1 つである。
+    path: Vec<String>,
+    /// 全ローグループの合計の、圧縮後のバイト数。
+    compressed_size: u64,
+    /// 値の数 (NULL を含む)。
+    num_values: u64,
+    /// NULL の数。1 つでも書いていないローグループがあれば `None`。
+    null_count: Option<u64>,
+    /// 最小値。求められない場合は `None`。
+    min_value: Option<Vec<u8>>,
+    /// 最大値。求められない場合は `None`。
+    max_value: Option<Vec<u8>>,
+}
+
+impl ColumnStatistics {
+    /// カラムのパスを返す。
+    pub fn path(&self) -> &[String] {
+        &self.path
+    }
+
+    /// 全ローグループの合計の、圧縮後のバイト数を返す。
+    pub fn compressed_size(&self) -> u64 {
+        self.compressed_size
+    }
+
+    /// 値の数 (NULL を含む) を返す。
+    pub fn num_values(&self) -> u64 {
+        self.num_values
+    }
+
+    /// NULL の数を返す。分からない場合は `None`。
+    pub fn null_count(&self) -> Option<u64> {
+        self.null_count
+    }
+
+    /// 最小値を返す。
+    pub fn min_value(&self) -> Option<&[u8]> {
+        self.min_value.as_deref()
+    }
+
+    /// 最大値を返す。
+    pub fn max_value(&self) -> Option<&[u8]> {
+        self.max_value.as_deref()
     }
 }
 
@@ -917,6 +976,7 @@ pub fn read_footer(
             chunk_range(chunk, footer_start)?;
         }
     }
+    let columns = aggregate_columns(&info.schema, &info.row_groups)?;
     Ok(FooterInfo {
         schema: info.schema,
         num_rows: info.num_rows,
@@ -926,8 +986,144 @@ pub fn read_footer(
             .iter()
             .map(|row_group| row_group.num_rows)
             .collect(),
+        columns,
         footer_bytes: usize::try_from(footer_len).unwrap_or(usize::MAX),
     })
+}
+
+/// ローグループごとの統計を、カラムごとの統計にまとめる
+///
+/// フラットなカラムだけを対象にする。Variant の子のカラムは Iceberg のスキーマの
+/// カラムに対応しないため、含めない。
+fn aggregate_columns(
+    schema: &Schema,
+    row_groups: &[format::RowGroupInfo],
+) -> Result<Vec<ColumnStatistics>, Error> {
+    let paths = format::leaf_paths(schema);
+    let mut columns = Vec::new();
+    for (index, path) in paths.iter().enumerate() {
+        if path.len() != 1 {
+            continue;
+        }
+        let [name] = path.as_slice() else {
+            continue;
+        };
+        let Some(field) = schema.fields().iter().find(|field| field.name() == name) else {
+            return Err(invalid("column path does not match the schema"));
+        };
+        let data_type = field.data_type();
+        let mut compressed_size = 0u64;
+        let mut num_values = 0u64;
+        let mut null_count = Some(0u64);
+        let mut min_value: Option<Vec<u8>> = None;
+        let mut max_value: Option<Vec<u8>> = None;
+        let mut bounds_known = true;
+        for row_group in row_groups {
+            let chunk = &row_group.chunks[index];
+            compressed_size = compressed_size
+                .checked_add(chunk.compressed_size)
+                .ok_or_else(|| invalid("column sizes overflow"))?;
+            num_values = num_values
+                .checked_add(chunk.num_values)
+                .ok_or_else(|| invalid("column value counts overflow"))?;
+            let Some(statistics) = &chunk.statistics else {
+                null_count = None;
+                bounds_known = false;
+                continue;
+            };
+            null_count = match (null_count, statistics.null_count) {
+                (Some(total), Some(count)) => total.checked_add(count),
+                _ => None,
+            };
+            match (&statistics.min_value, &statistics.max_value) {
+                (Some(min), Some(max)) => {
+                    min_value = Some(smaller_value(data_type, min_value, min)?);
+                    max_value = Some(larger_value(data_type, max_value, max)?);
+                }
+                _ => bounds_known = false,
+            }
+        }
+        columns.push(ColumnStatistics {
+            path: path.clone(),
+            compressed_size,
+            num_values,
+            null_count,
+            min_value: if bounds_known { min_value } else { None },
+            max_value: if bounds_known { max_value } else { None },
+        });
+    }
+    Ok(columns)
+}
+
+/// 2 つの統計の値を、データ型に応じた順序で比べる
+fn compare_values(
+    data_type: DataType,
+    left: &[u8],
+    right: &[u8],
+) -> Result<core::cmp::Ordering, Error> {
+    match data_type {
+        // false < true の順序で比べる
+        DataType::Boolean => Ok(left.cmp(right)),
+        // 符号付き整数として比べる
+        DataType::Int32 => {
+            Ok(i32::from_le_bytes(fixed(left)?).cmp(&i32::from_le_bytes(fixed(right)?)))
+        }
+        // 時刻は、符号付き整数としての順序で比べる
+        DataType::Int64 | DataType::Timestamp => {
+            Ok(i64::from_le_bytes(fixed(left)?).cmp(&i64::from_le_bytes(fixed(right)?)))
+        }
+        // 浮動小数点数は全順序で比べる
+        DataType::Float32 => Ok(f32::from_bits(u32::from_le_bytes(fixed(left)?))
+            .total_cmp(&f32::from_bits(u32::from_le_bytes(fixed(right)?)))),
+        DataType::Float64 => Ok(f64::from_bits(u64::from_le_bytes(fixed(left)?))
+            .total_cmp(&f64::from_bits(u64::from_le_bytes(fixed(right)?)))),
+        // 符号なしのバイト列として比べる
+        DataType::Binary | DataType::String => Ok(left.cmp(right)),
+        DataType::Variant => Err(invalid("variant columns have no statistics")),
+    }
+}
+
+/// 固定長の値のバイト列を、決まった長さの配列にする
+fn fixed<const N: usize>(bytes: &[u8]) -> Result<[u8; N], Error> {
+    bytes
+        .try_into()
+        .map_err(|_| invalid("column statistics value has an invalid length"))
+}
+
+/// 候補のほうが小さければ、候補を返す
+fn smaller_value(
+    data_type: DataType,
+    current: Option<Vec<u8>>,
+    candidate: &[u8],
+) -> Result<Vec<u8>, Error> {
+    match current {
+        None => Ok(candidate.to_vec()),
+        Some(value) => {
+            if compare_values(data_type, candidate, &value)? == core::cmp::Ordering::Less {
+                Ok(candidate.to_vec())
+            } else {
+                Ok(value)
+            }
+        }
+    }
+}
+
+/// 候補のほうが大きければ、候補を返す
+fn larger_value(
+    data_type: DataType,
+    current: Option<Vec<u8>>,
+    candidate: &[u8],
+) -> Result<Vec<u8>, Error> {
+    match current {
+        None => Ok(candidate.to_vec()),
+        Some(value) => {
+            if compare_values(data_type, candidate, &value)? == core::cmp::Ordering::Greater {
+                Ok(candidate.to_vec())
+            } else {
+                Ok(value)
+            }
+        }
+    }
 }
 
 /// ページヘッダーに続く、圧縮後のページ本体を取り出す。
@@ -1073,6 +1269,51 @@ mod tests {
 
     use super::*;
 
+    /// Footer の統計情報は、ローグループをまたいでカラムごとにまとめられる。
+    #[test]
+    fn footer_aggregates_column_statistics_across_row_groups() {
+        use crate::parquet::column::{Column, ColumnBatch};
+        use crate::parquet::encoder::{EncoderOptions, ParquetEncoder};
+        use crate::parquet::schema::Field;
+
+        let schema = Schema::new(vec![
+            Field::new("value", DataType::Int64),
+            Field::new("name", DataType::String),
+        ])
+        .expect("スキーマは正しい");
+        let mut encoder = ParquetEncoder::new(schema, EncoderOptions::default());
+        for (value, name) in [(7i64, "c"), (-3, "a")] {
+            let batch = ColumnBatch::new(vec![
+                Column::int64(vec![value]),
+                Column::string(vec![name.to_string()]),
+            ])
+            .expect("バッチは正しい");
+            encoder.append_batch(&batch).expect("追加できる");
+            // 1 行ごとにローグループを確定させ、まとめる対象を作る
+            encoder.flush_row_group().expect("確定できる");
+        }
+        encoder.finish().expect("終了できる");
+        let bytes = encoder.drain();
+        let info = read_footer(&bytes, bytes.len() as u64, bytes.len()).expect("読める");
+
+        assert_eq!(info.num_row_groups(), 2);
+        let columns = info.column_statistics();
+        assert_eq!(columns.len(), 2);
+        // 整数のカラムは、符号付きの順序で最小値と最大値をまとめる
+        assert_eq!(columns[0].path(), ["value".to_string()]);
+        assert_eq!(columns[0].num_values(), 2);
+        assert_eq!(columns[0].null_count(), Some(0));
+        assert_eq!(
+            columns[0].min_value(),
+            Some((-3i64).to_le_bytes().as_slice())
+        );
+        assert_eq!(columns[0].max_value(), Some(7i64.to_le_bytes().as_slice()));
+        // 文字列のカラムは、バイト列の辞書順で最小値と最大値をまとめる
+        assert_eq!(columns[1].path(), ["name".to_string()]);
+        assert_eq!(columns[1].min_value(), Some(b"a".as_slice()));
+        assert_eq!(columns[1].max_value(), Some(b"c".as_slice()));
+    }
+
     /// 4 GiB を超えるオフセットでも、範囲の計算を usize に丸めずに行う。
     #[test]
     fn chunk_range_accepts_offsets_above_four_gibibytes() {
@@ -1082,6 +1323,8 @@ mod tests {
             dictionary_page_offset: Some(base),
             data_page_offset: base + 10,
             compressed_size: 20,
+            num_values: 1,
+            statistics: None,
         };
         assert_eq!(chunk_range(&chunk, base + 100), Ok((base, base + 20)));
     }

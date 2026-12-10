@@ -25,8 +25,8 @@ import type {
 import { DEFAULT_PARTITION_MS } from "./retention.ts";
 import type { RetentionOptions } from "./retention.ts";
 import { OpfsStorage } from "./storage/opfs.ts";
-import { messageOf } from "./strings.ts";
-import type { StartupExpiryCandidates } from "./wasm.ts";
+import { messageOf, nameOf } from "./strings.ts";
+import type { EngineOptions, StartupExpiryCandidates } from "./wasm.ts";
 
 /** 開いているストアの状態 */
 interface OpenStore {
@@ -79,10 +79,17 @@ async function start(
   const deleteLock = snapshotLockName(request.directory);
   const deleteGuard = (operation: () => Promise<void>): Promise<void> =>
     navigator.locks.request(deleteLock, { mode: "exclusive" }, operation);
+  // 復旧で置き換え済みのセグメントを残すかどうかは、エンジンを起動するときにだけ使う。
+  // 設定の一致の判定からは外し、ここでエンジンの設定へ渡す
+  const engineOptions: EngineOptions = {
+    ...options,
+    keepSupersededSegments: request.keepSupersededSegments,
+    ...(retention === undefined ? {} : { retention }),
+  };
   const { runner, startupExpiryCandidates } = await EngineRunner.start(
     wasm,
     storage,
-    retention === undefined ? options : { ...options, retention },
+    engineOptions,
     {
       onSegmentFailed: (path, lostRows) => {
         // 破棄したセグメントの行が、どのタブのものかは分からない。開いているすべてのタブへ知らせる
@@ -93,6 +100,18 @@ async function start(
             rows: Number(lostRows),
             reason: `segment was discarded because of an I/O failure: path=${path}`,
           });
+        }
+      },
+      onIoFailed: (error, path) => {
+        // 容量不足など、利用者に知らせるべき原因を、開いているすべてのタブへ知らせる
+        const event: WorkerResponse = {
+          type: "storageError",
+          name: nameOf(error),
+          message: messageOf(error),
+          path,
+        };
+        for (const client of clients.keys()) {
+          respond(client, event);
         }
       },
       onPartitionDropped: (dropped) => {
@@ -461,7 +480,7 @@ async function dispatch(port: MessagePort, request: WorkerRequest): Promise<void
       case "rewrite": {
         void reply(port, request.id, async () => ({
           kind: "compacted",
-          result: await openStore(port).runner.rewrite(),
+          result: await openStore(port).runner.rewrite(request.tables),
         }));
         break;
       }

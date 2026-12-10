@@ -40,6 +40,12 @@ interface CompactionWaiter {
 export interface EngineListener {
   /** I/O の失敗によりセグメントが破棄され、追加済みの行が失われた */
   readonly onSegmentFailed: (path: string, lostRows: bigint) => void;
+  /**
+   * ストレージの I/O に失敗した。エンジンは失敗の扱いを自分で決める
+   *
+   * 容量不足 (`QuotaExceededError`) など、利用者に知らせるべき原因を渡す。
+   */
+  readonly onIoFailed?: (error: unknown, path: string | undefined) => void;
   /** 期限切れのパーティションをドロップした */
   readonly onPartitionDropped?: (dropped: {
     readonly table: string;
@@ -54,6 +60,11 @@ export interface EngineListener {
     readonly segments: number;
     readonly bytes: bigint;
   }) => void;
+}
+
+/** I/O 操作が対象とするパスを返す。列挙のように対象がない場合は undefined を返す */
+function actionPathOf(action: Exclude<Action, { kind: "list" | "read" }>): string | undefined {
+  return action.kind === "rename" ? action.from : action.path;
 }
 
 /** エンジンを起動した結果 */
@@ -277,12 +288,12 @@ export class EngineRunner {
    * 出力を確定済みの一覧へ追加し、元のセグメントも一覧に残す。Iceberg のカタログを
    * 切り替えた後に finalize で元のセグメントを削除する。
    */
-  async rewrite(): Promise<CompactionResult> {
+  async rewrite(tables?: readonly string[]): Promise<CompactionResult> {
     this.#ensureUsable();
     if (this.#compacting !== undefined) {
       return this.#compacting;
     }
-    const rewriting = this.#rewrite();
+    const rewriting = this.#rewrite(tables);
     this.#compacting = rewriting;
     try {
       return await rewriting;
@@ -292,9 +303,9 @@ export class EngineRunner {
   }
 
   /** 入力を残したまま、コンパクションを 1 回行う */
-  async #rewrite(): Promise<CompactionResult> {
+  async #rewrite(tables?: readonly string[]): Promise<CompactionResult> {
     this.#ensureUsable();
-    if (!this.#engine.isCompacting() && !this.#engine.rewrite()) {
+    if (!this.#engine.isCompacting() && !this.#engine.rewrite(tables)) {
       return { compacted: 0, replaced: 0 };
     }
     const { promise, resolve, reject } = Promise.withResolvers<CompactionOutcome>();
@@ -471,7 +482,8 @@ export class EngineRunner {
       let entries;
       try {
         entries = await this.#storage.list();
-      } catch {
+      } catch (error) {
+        this.#reportIoFailed(error);
         this.#engine.ioFailed(action.operation);
         return;
       }
@@ -482,7 +494,8 @@ export class EngineRunner {
       let bytes: Uint8Array;
       try {
         bytes = await this.#storage.read(action.path);
-      } catch {
+      } catch (error) {
+        this.#reportIoFailed(error, action.path);
         this.#engine.ioFailed(action.operation);
         return;
       }
@@ -491,12 +504,22 @@ export class EngineRunner {
     }
     try {
       await this.#perform(action);
-    } catch {
+    } catch (error) {
       // 失敗の扱い (セグメントの破棄やコミットの失敗) はエンジンが決める
+      this.#reportIoFailed(error, actionPathOf(action));
       this.#engine.ioFailed(action.operation);
       return;
     }
     this.#engine.ioCompleted(action.operation);
+  }
+
+  /** I/O の失敗を、原因の分かる形で利用者へ知らせる */
+  #reportIoFailed(error: unknown, path?: string): void {
+    try {
+      this.#listener.onIoFailed?.(error, path);
+    } catch {
+      // 通知の失敗で、エンジンへの結果の通知を止めない
+    }
   }
 
   /** ファイルの列挙以外の I/O 操作をストレージで実行する */

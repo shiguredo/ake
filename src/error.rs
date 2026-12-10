@@ -47,6 +47,11 @@ pub enum Error {
     },
     /// 起動時の復旧が完了していない、または復旧に失敗している。
     NotReady,
+    /// コンパクションが進行中であるため、セグメントを一覧から外せない。
+    ///
+    /// 進行中のコンパクションの入力を一覧から外すと、完了したときに出力を元の位置へ
+    /// 戻せない。完了を待ってから、もう一度呼ぶこと。
+    CompactionInProgress,
     /// 単調に増加しなければならない時刻が、前に受け付けた値より小さかった。
     ///
     /// このエラーを返した場合、エンジンの状態は変化しない。
@@ -173,6 +178,7 @@ impl core::fmt::Display for Error {
             Error::DuplicateTable { name } => write!(f, "table already exists: name={name:?}"),
             Error::UnknownTable { table } => write!(f, "unknown table: id={}", table.get()),
             Error::NotReady => write!(f, "engine is not ready"),
+            Error::CompactionInProgress => write!(f, "compaction is in progress"),
             Error::MonotonicTimeWentBackwards { last_ms, now_ms } => write!(
                 f,
                 "monotonic time went backwards: last_ms={last_ms}, now_ms={now_ms}"

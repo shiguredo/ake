@@ -94,6 +94,13 @@ export interface EngineOptions {
   readonly compression: Compression;
   /** ローグループ単位のカラム統計情報を生成するかどうか */
   readonly statistics: boolean;
+  /**
+   * 起動時の復旧で、置き換え済みのセグメントを削除せずに一覧へ残すかどうか
+   *
+   * Iceberg のカタログのように、外の索引が過去のスナップショットのファイルを参照する
+   * 場合は真にする。省略した場合は偽であり、復旧で削除する。
+   */
+  readonly keepSupersededSegments?: boolean;
 }
 
 /** エンジンが依頼する I/O 操作 */
@@ -406,6 +413,7 @@ export class AkeEngine {
           tables.map(([name]) => name),
           Float64Array.from(tables, ([, age]) => age),
           retention?.maxAgeMs,
+          options.keepSupersededSegments ?? false,
         ),
     );
     return new AkeEngine(engine, onPanic);
@@ -748,8 +756,8 @@ export class AkeEngine {
   }
 
   /** 入力を残したまま、小さなセグメントをまとめて書き直す */
-  rewrite(): boolean {
-    return call(() => this.#engine.rewrite());
+  rewrite(tables?: readonly string[]): boolean {
+    return call(() => this.#engine.rewrite(tables === undefined ? undefined : [...tables]));
   }
 
   /** 指定したパスを確定済みの一覧から外す。ファイルは削除しない */
