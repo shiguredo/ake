@@ -42,7 +42,7 @@ description: "時雨堂の追記専用ストレージエンジン Ake のブラ�
 | パッケージ名 | `@shiguredo/ake` |
 | バージョン | 2026.1.0-canary.5 |
 | ライセンス | Apache-2.0 |
-| 対象のブラウザ | Google Chrome 最新版、Microsoft Edge 最新版、Mozilla Firefox 最新版、Apple Safari 27 以降 |
+| 対象のブラウザ | Google Chrome 最新版、Apple Safari 27 以降 |
 | 使うブラウザの機能 | Origin Private File System (OPFS)、File System API、SharedWorker、Web Locks API |
 
 Rust から使う場合は、`ake` クレートを使う (`skills/ake-rs/SKILL.md`)。`ake` と `@shiguredo/ake` は、常に同じバージョンでリリースする。

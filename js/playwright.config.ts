@@ -45,20 +45,6 @@ export default defineConfig({
       },
     },
     {
-      name: "firefox",
-      use: {
-        ...devices["Desktop Firefox"],
-        launchOptions: {
-          firefoxUserPrefs: {
-            // 同じページの中で 2 つの接続をつなぐ (ループバック) ため、ループバックアドレスの
-            // ICE 候補を許可し、ローカルアドレスの mDNS による隠蔽を無効にする
-            "media.peerconnection.ice.loopback": true,
-            "media.peerconnection.ice.obfuscate_host_addresses": false,
-          },
-        },
-      },
-    },
-    {
       // モバイル Safari に近い WebKit。WebKit の既定のコンテキストは OPFS を使えないため、
       // e2e-tests/fixtures.ts が、テストごとに永続コンテキストを起動する
       name: "webkit",
@@ -87,9 +73,7 @@ export default defineConfig({
       },
     },
     {
-      // サンプルを 2 つのタブで操作する。ほかのプロジェクトとはテストのディレクトリが違う。
-      // Firefox は、サンプルの行の追加に使うループバックの WebRTC 接続を確立できない環境が
-      // ある (e2e-tests/webrtc-stats.spec.ts と同じ) ため、サンプルのプロジェクトを持たない
+      // サンプルを 2 つのタブで操作する。ほかのプロジェクトとはテストのディレクトリが違う
       name: "examples-chromium",
       testDir: "examples-tests",
       use: {

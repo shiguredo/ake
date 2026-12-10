@@ -40,12 +40,8 @@ test("Iceberg の仮想 FS 読み取りを一通り検証する", async ({ page,
   await page.waitForFunction(() => typeof window.icebergExperiment === "object");
 
   const results = await page.evaluate(
-    (args) =>
-      window.icebergExperiment.runAll({
-        includePerformance: args.includePerformance,
-        browserName: args.browserName,
-      }),
-    { includePerformance, browserName },
+    (include) => window.icebergExperiment.runAll({ includePerformance: include }),
+    includePerformance,
   );
   const basic = scenarioOf(results, "basic");
   assertSucceeded(basic);
@@ -130,27 +126,22 @@ test("Iceberg の仮想 FS 読み取りを一通り検証する", async ({ page,
   assert.equal(gc.details["count"], 3);
   assert.equal(gc.details["total"], 8);
 
-  if (browserName !== "firefox") {
-    const catalogCompaction = scenarioOf(results, "catalog_compaction");
-    assertSucceeded(catalogCompaction);
-    assert.equal(catalogCompaction.details["beforeSegments"], 3);
-    assert.equal(catalogCompaction.details["afterSegments"], 1);
-    assert.equal(catalogCompaction.details["compacted"], 1);
-    assert.equal(catalogCompaction.details["replaced"], 3);
-    assert.equal(catalogCompaction.details["count"], 3);
-    assert.equal(catalogCompaction.details["total"], 6);
-    assert.equal(catalogCompaction.details["dataFiles"], 1);
-    assert.equal(catalogCompaction.details["catalogVersion"], 4);
-    assert.equal(catalogCompaction.details["oldCatalogVersion"], 3);
-    assert.equal(catalogCompaction.details["oldDataFiles"], 3);
-    assert.equal(catalogCompaction.details["oldCount"], 3);
-    assert.equal(catalogCompaction.details["oldTotal"], 6);
-    assert.equal(catalogCompaction.details["afterFiles"], 4);
-    assert.match(
-      String(catalogCompaction.details["hiddenCompactionError"]),
-      /unpublished segments/u,
-    );
-  }
+  const catalogCompaction = scenarioOf(results, "catalog_compaction");
+  assertSucceeded(catalogCompaction);
+  assert.equal(catalogCompaction.details["beforeSegments"], 3);
+  assert.equal(catalogCompaction.details["afterSegments"], 1);
+  assert.equal(catalogCompaction.details["compacted"], 1);
+  assert.equal(catalogCompaction.details["replaced"], 3);
+  assert.equal(catalogCompaction.details["count"], 3);
+  assert.equal(catalogCompaction.details["total"], 6);
+  assert.equal(catalogCompaction.details["dataFiles"], 1);
+  assert.equal(catalogCompaction.details["catalogVersion"], 4);
+  assert.equal(catalogCompaction.details["oldCatalogVersion"], 3);
+  assert.equal(catalogCompaction.details["oldDataFiles"], 3);
+  assert.equal(catalogCompaction.details["oldCount"], 3);
+  assert.equal(catalogCompaction.details["oldTotal"], 6);
+  assert.equal(catalogCompaction.details["afterFiles"], 4);
+  assert.match(String(catalogCompaction.details["hiddenCompactionError"]), /unpublished segments/u);
 
   const autoCompaction = scenarioOf(results, "catalog_auto_compaction");
   assertSucceeded(autoCompaction);
@@ -180,68 +171,56 @@ test("Iceberg の仮想 FS 読み取りを一通り検証する", async ({ page,
   assert.equal(rewritten.details["replaced"], 3);
   assert.equal(rewritten.details["oldFileReadable"], true);
 
-  if (browserName !== "firefox") {
-    const crashedRewrite = scenarioOf(results, "crash_rewrite");
-    assertSucceeded(crashedRewrite);
-    assert.equal(crashedRewrite.details["beforeSegments"], 3);
-    assert.equal(crashedRewrite.details["beforeVersion"], 3);
-    assert.equal(crashedRewrite.details["afterSegments"], 3);
-    assert.equal(crashedRewrite.details["filesAfterReopen"], 3);
-    assert.equal(crashedRewrite.details["count"], 3);
-    assert.equal(crashedRewrite.details["total"], 6);
-    assert.equal(crashedRewrite.details["catalogVersion"], 3);
-  }
+  const crashedRewrite = scenarioOf(results, "crash_rewrite");
+  assertSucceeded(crashedRewrite);
+  assert.equal(crashedRewrite.details["beforeSegments"], 3);
+  assert.equal(crashedRewrite.details["beforeVersion"], 3);
+  assert.equal(crashedRewrite.details["afterSegments"], 3);
+  assert.equal(crashedRewrite.details["filesAfterReopen"], 3);
+  assert.equal(crashedRewrite.details["count"], 3);
+  assert.equal(crashedRewrite.details["total"], 6);
+  assert.equal(crashedRewrite.details["catalogVersion"], 3);
 
-  if (browserName !== "firefox") {
-    const snapshotExpiry = scenarioOf(results, "snapshot_expiry");
-    assertSucceeded(snapshotExpiry);
-    assert.equal(snapshotExpiry.details["currentVersion"], 6);
-    assert.equal(snapshotExpiry.details["expired3"], true);
-    assert.equal(snapshotExpiry.details["expired4"], true);
-    assert.equal(snapshotExpiry.details["retained5"], 5);
-    assert.equal(snapshotExpiry.details["parquetFiles"], 3);
-    assert.equal(snapshotExpiry.details["currentCount"], 4);
-    assert.equal(snapshotExpiry.details["currentTotal"], 10);
-    assert.equal(snapshotExpiry.details["oldCount"], 4);
-    assert.equal(snapshotExpiry.details["oldTotal"], 10);
-  }
+  const snapshotExpiry = scenarioOf(results, "snapshot_expiry");
+  assertSucceeded(snapshotExpiry);
+  assert.equal(snapshotExpiry.details["currentVersion"], 6);
+  assert.equal(snapshotExpiry.details["expired3"], true);
+  assert.equal(snapshotExpiry.details["expired4"], true);
+  assert.equal(snapshotExpiry.details["retained5"], 5);
+  assert.equal(snapshotExpiry.details["parquetFiles"], 3);
+  assert.equal(snapshotExpiry.details["currentCount"], 4);
+  assert.equal(snapshotExpiry.details["currentTotal"], 10);
+  assert.equal(snapshotExpiry.details["oldCount"], 4);
+  assert.equal(snapshotExpiry.details["oldTotal"], 10);
 
-  if (browserName !== "firefox") {
-    const autoMaintenance = scenarioOf(results, "auto_maintenance");
-    assertSucceeded(autoMaintenance);
-    assert.equal(autoMaintenance.details["segments"], 1);
-    assert.equal(autoMaintenance.details["count"], 13);
-    assert.equal(autoMaintenance.details["total"], 91);
-  }
+  const autoMaintenance = scenarioOf(results, "auto_maintenance");
+  assertSucceeded(autoMaintenance);
+  assert.equal(autoMaintenance.details["segments"], 1);
+  assert.equal(autoMaintenance.details["count"], 13);
+  assert.equal(autoMaintenance.details["total"], 91);
 
-  if (browserName !== "firefox") {
-    const crashGc = scenarioOf(results, "crash_gc_open");
-    assertSucceeded(crashGc);
-    // 起動前の GC で未公開ファイルが消え、公開済みのデータだけが復旧する
-    assert.equal(crashGc.details["filesBeforeOpen"], 2);
-    assert.equal(crashGc.details["filesAfterOpen"], 1);
-    assert.equal(crashGc.details["segments"], 1);
-    assert.equal(crashGc.details["count"], 3);
-    assert.equal(crashGc.details["total"], 8);
-  }
+  const crashGc = scenarioOf(results, "crash_gc_open");
+  assertSucceeded(crashGc);
+  // 起動前の GC で未公開ファイルが消え、公開済みのデータだけが復旧する
+  assert.equal(crashGc.details["filesBeforeOpen"], 2);
+  assert.equal(crashGc.details["filesAfterOpen"], 1);
+  assert.equal(crashGc.details["segments"], 1);
+  assert.equal(crashGc.details["count"], 3);
+  assert.equal(crashGc.details["total"], 8);
 
-  if (browserName !== "firefox") {
-    const jsonVariant = scenarioOf(results, "json_variant");
-    assertSucceeded(jsonVariant);
-    assert.equal(jsonVariant.details["segments"], 1);
-    assert.equal(jsonVariant.details["count"], 2);
-    assert.equal(jsonVariant.details["statusCount"], 1);
-    assert.equal(jsonVariant.details["path"], "/a");
-    assert.match(String(jsonVariant.details["firstTime"]), /^2026-12-01/u);
-  }
+  const jsonVariant = scenarioOf(results, "json_variant");
+  assertSucceeded(jsonVariant);
+  assert.equal(jsonVariant.details["segments"], 1);
+  assert.equal(jsonVariant.details["count"], 2);
+  assert.equal(jsonVariant.details["statusCount"], 1);
+  assert.equal(jsonVariant.details["path"], "/a");
+  assert.match(String(jsonVariant.details["firstTime"]), /^2026-12-01/u);
 
-  if (browserName !== "firefox") {
-    const precedence = scenarioOf(results, "virtual_fs_precedence");
-    assertSucceeded(precedence);
-    // 実 OPFS の 3 行ではなく、仮想 FS に登録した 2 行が読まれる
-    assert.equal(precedence.details["virtualFsWins"], true);
-    assert.equal(precedence.details["count"], 2);
-  }
+  const precedence = scenarioOf(results, "virtual_fs_precedence");
+  assertSucceeded(precedence);
+  // 実 OPFS の 3 行ではなく、仮想 FS に登録した 2 行が読まれる
+  assert.equal(precedence.details["virtualFsWins"], true);
+  assert.equal(precedence.details["count"], 2);
 
   if (includePerformance) {
     const large = scenarioOf(results, "large_events");
@@ -268,24 +247,22 @@ test("Iceberg の仮想 FS 読み取りを一通り検証する", async ({ page,
     );
   }
 
-  if (browserName !== "firefox") {
-    const format = scenarioOf(results, "format_gaps");
-    assertSucceeded(format);
-    assert.equal(format.details["partitionFields"], 1);
-    assert.equal(format.details["partitionFieldName"], "_ake_partition_start_ms");
-    assert.equal(format.details["partitionTransform"], "identity");
-    assert.equal(format.details["partitionSourceId"], 4);
-    assert.equal(format.details["partitionFieldId"], 1000);
-    // manifest の partition 値が列として読める
-    assert.equal(format.details["partitionQueryError"], "");
-    assert.equal(format.details["partitionCount"], 2);
-    assert.match(String(format.details["partitionValue"]), /^\d+$/u);
-    assert.equal(format.details["hasNameMapping"], true);
-    assert.match(String(format.details["variantError"]), /unsupported column type/u);
-    // Parquet のスキーマ要素にも Iceberg と同じ field ID が書かれている
-    assert.deepEqual(format.details["fieldIds"], [1, 2, 3]);
-    assert.deepEqual(format.details["fieldNames"], ["id", "value", "name"]);
-  }
+  const format = scenarioOf(results, "format_gaps");
+  assertSucceeded(format);
+  assert.equal(format.details["partitionFields"], 1);
+  assert.equal(format.details["partitionFieldName"], "_ake_partition_start_ms");
+  assert.equal(format.details["partitionTransform"], "identity");
+  assert.equal(format.details["partitionSourceId"], 4);
+  assert.equal(format.details["partitionFieldId"], 1000);
+  // manifest の partition 値が列として読める
+  assert.equal(format.details["partitionQueryError"], "");
+  assert.equal(format.details["partitionCount"], 2);
+  assert.match(String(format.details["partitionValue"]), /^\d+$/u);
+  assert.equal(format.details["hasNameMapping"], true);
+  assert.match(String(format.details["variantError"]), /unsupported column type/u);
+  // Parquet のスキーマ要素にも Iceberg と同じ field ID が書かれている
+  assert.deepEqual(format.details["fieldIds"], [1, 2, 3]);
+  assert.deepEqual(format.details["fieldNames"], ["id", "value", "name"]);
 });
 
 test("2 つのタブから同じ Iceberg テーブルを読める", async ({ page }) => {

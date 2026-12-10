@@ -60,8 +60,6 @@ Ake (#CC543A) は、ブラウザで動作する [Apache Iceberg](https://iceberg
 ### ブラウザ
 
 - Google Chrome 最新版
-- Microsoft Edge 最新版
-- Mozilla Firefox 最新版
 - Apple Safari 27 以降
 
 次の機能を使います。
