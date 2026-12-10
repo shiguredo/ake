@@ -255,6 +255,7 @@ WebRTC の統計情報を Iceberg テーブルに溜め、[DuckDB-Wasm](https://
 ## ドキュメント
 
 - [API](docs/API.md)
+- [Iceberg 実装方針](docs/iceberg/README.md)
 - [リテンション](docs/RETENTION.md)
 - [ベンチマーク](docs/BENCHMARK.md)
 
