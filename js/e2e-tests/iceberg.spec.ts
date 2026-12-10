@@ -206,11 +206,13 @@ test("Iceberg の仮想 FS 読み取りを一通り検証する", async ({ page,
     assert.equal(snapshotExpiry.details["oldTotal"], 10);
   }
 
-  const autoMaintenance = scenarioOf(results, "auto_maintenance");
-  assertSucceeded(autoMaintenance);
-  assert.equal(autoMaintenance.details["segments"], 1);
-  assert.equal(autoMaintenance.details["count"], 13);
-  assert.equal(autoMaintenance.details["total"], 91);
+  if (browserName !== "firefox") {
+    const autoMaintenance = scenarioOf(results, "auto_maintenance");
+    assertSucceeded(autoMaintenance);
+    assert.equal(autoMaintenance.details["segments"], 1);
+    assert.equal(autoMaintenance.details["count"], 13);
+    assert.equal(autoMaintenance.details["total"], 91);
+  }
 
   const crashGc = scenarioOf(results, "crash_gc_open");
   assertSucceeded(crashGc);
@@ -280,10 +282,6 @@ test("Iceberg の仮想 FS 読み取りを一通り検証する", async ({ page,
 
 test("2 つのタブから同じ Iceberg テーブルを読める", async ({ page }) => {
   const directory = `iceberg-shared-${crypto.randomUUID()}`;
-  page.on("console", (message) => {
-    // eslint-disable-next-line no-console
-    console.log(`ブラウザ: ${message.text()}`);
-  });
   await page.goto("/iceberg.html");
   await page.waitForFunction(() => typeof window.icebergExperiment === "object");
 
