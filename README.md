@@ -21,13 +21,14 @@ Ake (#CC543A) は、ブラウザで動作する [Apache Iceberg](https://iceberg
 ## 特徴
 
 - Apache Iceberg
-  - Iceberg v3 のテーブルとして保存する
+  - Iceberg v3 のテーブルとして保存する (v2 以前には対応しない)
   - field ID と identity partition に対応する
   - VARIANT を Iceberg v3 の variant として保存する
   - 一定間隔で自動的にスナップショットを公開する
   - カタログを可視性の正本とし、未公開のデータをスナップショットに出さない
   - スナップショットの読み取り中は、コンパクションと GC の削除を待たせる
   - 古いスナップショットを期限切れにし、参照されなくなったデータを GC する
+  - manifest にカラムの統計を書き、読み取り側の列の絞り込みに使える
 - ブラウザ対応
   - WebAssembly で動作する
   - 圧縮と書き込みは SharedWorker で行い、メインスレッドを止めない
@@ -82,6 +83,10 @@ Ake (#CC543A) は、ブラウザで動作する [Apache Iceberg](https://iceberg
 ### ブラウザ
 
 `@shiguredo/ake` を使います。ワーカーの起動と保存は内部で行います。追記したデータは一定間隔で自動的に Iceberg のスナップショットとして保存されます。
+
+```bash
+npm install @shiguredo/ake
+```
 
 #### 行を追加する
 
@@ -174,20 +179,17 @@ const store = await Store.open({
 コンパクションは、書き直したファイルを新しい Iceberg スナップショットとして公開し、古いスナップショットの期限切れと GC で元のファイルを削除します。単なるファイルの統合ではなく、カタログを切り替える操作です。
 
 ```typescript
-// まとめられるファイルがなくなるまで、まとめて書き直す
+// まとめられる範囲を 1 つ書き換える。まだまとめられるファイルがあれば、繰り返し呼ぶ
 const result = await store.compact();
 console.log(result.compacted, result.replaced);
 ```
-
-### Rust
-
-- Rust 1.95 以降
 
 ## DuckDB-Wasm から読む
 
 保存したデータは、[DuckDB-Wasm](https://duckdb.org/docs/stable/clients/wasm/overview) の [Iceberg 拡張](https://duckdb.org/docs/stable/core_extensions/iceberg/overview) で読めます。Iceberg のメタデータと manifest をバッファとして、Parquet のデータファイルをファイルとして DuckDB-Wasm の仮想ファイルシステムに登録し、Iceberg のテーブルとして問い合わせます。
 
 ```typescript
+import { segmentRelativePathOf } from "@shiguredo/ake/api";
 import { DuckDBDataProtocol } from "@duckdb/duckdb-wasm";
 
 // database は初期化済みの AsyncDuckDB
@@ -206,11 +208,16 @@ try {
   );
   await database.registerFileBuffer(record.manifestPath, new Uint8Array(record.manifestBytes));
 
-  const segments = snapshot.segments.filter((segment) => segment.table === "rtc_stats");
-  for (const [index, dataFile] of record.dataFiles.entries()) {
-    const segment = segments[index];
+  // カタログのデータファイルとセグメントは、相対パスで対応付ける。並び順は保証されない
+  const segments = new Map(
+    snapshot.segments
+      .filter((segment) => segment.table === "rtc_stats")
+      .map((segment) => [segmentRelativePathOf(segment), segment]),
+  );
+  for (const dataFile of record.dataFiles) {
+    const segment = segments.get(dataFile.relativePath);
     if (segment === undefined) {
-      throw new Error(`data file is missing: index=${index}`);
+      throw new Error(`data file is missing: path=${dataFile.relativePath}`);
     }
     const file = await snapshot.getFile(segment);
     await database.registerFileHandle(
@@ -246,6 +253,12 @@ Iceberg のメタデータにはテーブルのスキーマが含まれるため
 WebRTC の統計情報を Iceberg テーブルに溜め、[DuckDB-Wasm](https://duckdb.org/docs/stable/clients/wasm/overview) で集計します。データはブラウザの外へ送りません。
 
 ソースコードは [js/examples/](js/examples) にあります。
+
+## ドキュメント
+
+- [API](docs/API.md)
+- [リテンション](docs/RETENTION.md)
+- [ベンチマーク](docs/BENCHMARK.md)
 
 ## ライセンス
 

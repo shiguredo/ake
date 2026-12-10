@@ -14,10 +14,10 @@
 - Parquet のデータファイルは OPFS に保存する
 - Iceberg の metadata.json、manifest、manifest list、カタログは IndexedDB に保存する
 - 公開 API の Store は IcebergStore であり、commit はカタログの更新まで行う
-- 低レベル API の RawStore は `@shiguredo/ake/api` に置く
+- 低レベル API の Store は `@shiguredo/ake/api` に置く
 - カタログを可視性の正本とし、未公開のセグメントを snapshot に出さない
 - スナップショットの読み取り中は、コンパクションと GC の削除を待たせる
-- Iceberg v2 / v3、field ID、identity partition、VARIANT に対応する
+- Iceberg v3 のみに対応する。field ID、identity partition、VARIANT に対応する
 
 ## 追記専用
 
@@ -78,7 +78,7 @@ vp run e2e-test
 vp run build
 
 # サンプル
-(cd examples && vp dev)
+(cd js/examples && vp dev)
 ```
 
 - リリースは `python3 canary.py` で行う

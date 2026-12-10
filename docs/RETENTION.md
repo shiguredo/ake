@@ -277,7 +277,16 @@ engine.handle_event(Event::Tick {
 - `SegmentInfo` は `path`、`table`、`partition_ms`、`partition_start_ms`、`sequence`、`last_sequence`、`num_bytes`、`num_rows` を持つ
 - ドロップの通知は `Notification::PartitionDropped` と `Notification::PartitionDropFailed` である
 
-## 9. 不変条件
+## 9. Iceberg カタログとの関係
+
+- 期限切れの判定とドロップは、エンジンが確定済みの一覧に対して行う
+- ドロップしたセグメントは、次にカタログを公開するまで Iceberg の現在のスナップショットに残る
+  - IcebergStore は、ドロップの後に commit する (自動コミットを含む) と、新しいスナップショットを公開する
+- カタログのどのバージョンからも参照されなくなったファイルは、ストアを閉じたときの GC で削除する
+  - ほかのタブが同じストアを開いている間は、GC を実行しない
+- 保持している過去のバージョンが参照するファイルは、GC でも削除しない
+
+## 10. 不変条件
 
 - アクティブパーティションはドロップしない
 - 書き込みや同期が終わっていないセグメントがあるパーティションは、セグメントが確定するまでドロップしない
