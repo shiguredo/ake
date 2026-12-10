@@ -27,7 +27,7 @@ description: "時雨堂の追記専用ストレージエンジン Ake のブラ�
 - 不完全なファイルを公開しない
   - Footer まで書き込んで同期した後に、確定済みの名前へ変更する
 
-検索や集計の機能は持たない。列の読み出しは `@shiguredo/ake/parquet` で行える。保存したファイルは、DuckDB-Wasm、DuckDB、DuckLake で読むことを想定している。
+検索や集計の機能は持たない。列の読み出しは `@shiguredo/ake/api` で行える。保存したファイルは、DuckDB-Wasm、DuckDB、DuckLake で読むことを想定している。
 
 ## バージョン情報
 
@@ -98,7 +98,7 @@ events.appendJson('{"time":"2026-12-01T09:00:00Z","message":"hello"}');
 ## API
 
 公開しているのは、`Store`、`Table`、`JsonTable` の 3 つのクラスと、型である。
-ストアを開かずに確定済みの Parquet を読む `@shiguredo/ake/parquet` も公開している。
+ストアを開かずに確定済みの Parquet を読む API も、低レベル API である `@shiguredo/ake/api` から公開している。
 
 ```typescript
 import { Store, Table, JsonTable, isStoreRetentionConflictError } from "@shiguredo/ake";
@@ -357,7 +357,7 @@ console.log(result.compacted, result.replaced);
 
 ## 低レベル API (`@shiguredo/ake/api`)
 
-`EngineRunner`、`OpfsStorage`、`loadWasm`、`AkeEngine`、`wasmUrl` を公開する。パーティションの幅、起動時の時計、ティック、コンパクションを細かく制御できる。
+`EngineRunner`、`OpfsStorage`、`loadWasm`、`initWasm`、`AkeEngine`、`wasmUrl`、Parquet の読み取り API を公開する。パーティションの幅、起動時の時計、ティック、コンパクションを細かく制御できる。
 
 - `EngineRunner.start(wasm, storage, options, listener)` は、`runner`、起動時に削除を依頼した不完全なセグメントの数 (`deletedIncompleteSegments`)、`startupExpiryCandidates` を返す
 - `EngineRunner` は `createTable`、`createJsonTable`、`append`、`appendJson`、`appendJsonEncoded`、`commit`、`compact`、`segments`、`tick`、`pump`、`close` を持つ
@@ -366,6 +366,7 @@ console.log(result.compacted, result.replaced);
 - `runner.tick(monotonicMs)` で単調時計を通知する。時間による row group の出力、セグメントのローテーション、期限切れの判定とドロップ、自動のコンパクションはこの通知で進む。パーティションの切り替えは、追記のときにも起きる
 - `append`、`appendJson`、`appendJsonEncoded` の最後の引数にも、同じ単調時計の値を渡す
 - `listener.onPartitionDropped` / `onPartitionDropFailed` でドロップを通知する
+- `initWasm(wasm)` は Wasm のバイト列からインスタンスを準備する。Node.js など `fetch` で配布物の Wasm を読めない環境で使う
 - `AkeEngine` は Wasm のエンジンを直接扱う。`wasmUrl` は配布物に含まれる Wasm の URL である
 
 `EngineOptions` の `partitionMs`、`initialClock`、`retention` 以外は必須である。
@@ -469,10 +470,10 @@ await connection.close();
 
 ## ake 自身で列を読む
 
-ストアを開かずに、確定済みの Parquet から必要な列だけを読みたい場合は、`@shiguredo/ake/parquet` を使います。
+ストアを開かずに、確定済みの Parquet から必要な列だけを読みたい場合は、`@shiguredo/ake/api` の Parquet 読み取り API を使います。
 
 ```typescript
-import { readParquetColumns, readParquetFooter } from "@shiguredo/ake/parquet";
+import { readParquetColumns, readParquetFooter } from "@shiguredo/ake/api";
 
 // 既に取得済みの File または Blob
 declare const file: File;
@@ -487,6 +488,8 @@ const result = await readParquetColumns(file, {
 });
 console.log(result.numRows, result.columns);
 ```
+
+Node.js 24 以上では配布物の `wasmUrl` が `file://` になり `fetch` で読めないため、`initWasm(await readFile(fileURLToPath(wasmUrl)))` で初期化してから呼びます。
 
 - `readParquetFooter(source)` は Footer だけを読む。`Blob` の場合は末尾の Footer と先頭の Magic Bytes だけを読む
 - `numRows(source)` は行数だけを返す

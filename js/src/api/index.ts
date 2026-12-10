@@ -1,11 +1,12 @@
 // 低レベル API。
 //
 // エンジンの設定、Hive 形式のパーティション、I/O を細かく制御したい利用者向けである。
+// ストアを開かない Parquet の読み取りも、この低レベル API に含む。
 // 通常の利用者は高レベルの `@shiguredo/ake` を使う。
 
 import defaultWasmUrl from "../wasm/ake_wasm_bg.wasm?url";
 
-export { AkeEngine } from "../wasm.ts";
+export { AkeEngine, initWasm } from "../wasm.ts";
 export type {
   Action,
   AppendJsonResult,
@@ -47,6 +48,33 @@ export type {
   IcebergStoreOptions,
   IcebergTableData,
 } from "../iceberg/index.ts";
+
+// `./parquet.ts` の公開項目と一致させる。増減した場合はこの一覧も更新する
+export {
+  ParquetReadError,
+  isInvalidParquetError,
+  isTooLargeParquetError,
+  isUnknownParquetColumnError,
+  isUnsupportedParquetColumnError,
+  isUnsupportedParquetError,
+  numRows,
+  readParquetColumns,
+  readParquetFooter,
+  timestampToDate,
+} from "./parquet.ts";
+export type {
+  ParquetColumnData,
+  ParquetColumnInfo,
+  ParquetColumnType,
+  ParquetColumnValues,
+  ParquetErrorKind,
+  ParquetFooter,
+  ParquetReadableColumnInfo,
+  ParquetReadableColumnType,
+  ParquetReadResult,
+  ParquetSource,
+  ReadParquetOptions,
+} from "./parquet.ts";
 
 /** 配布物に含まれる Wasm の URL */
 export const wasmUrl: string = defaultWasmUrl;

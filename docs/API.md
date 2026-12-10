@@ -1,10 +1,9 @@
 # Ake の API リファレンス
 
-Ake は、ブラウザでアプリのデータを追記し、Parquet として永続化し、DuckDB で分析するためのストアである。公開 API は 3 つのエントリポイントに分かれる。
+Ake は、ブラウザでアプリのデータを追記し、Parquet として永続化し、DuckDB で分析するためのストアである。公開 API は 2 つのエントリポイントに分かれる。
 
 - 高レベル `@shiguredo/ake`: 通常の利用者向け。テーブルの書き込みとスナップショットの読み取りに、内部のパスは必要ない
-- 独立 `@shiguredo/ake/parquet`: ストアを開かずに、確定済みの Parquet の Footer と列を読む
-- 低レベル `@shiguredo/ake/api`: パーティションの幅、起動時の時計、I/O、コンパクションを細かく制御したい利用者向け
+- 低レベル `@shiguredo/ake/api`: パーティションの幅、起動時の時計、I/O、コンパクションを細かく制御したい利用者向け。Wasm の読み込みと、ストアを開かない Parquet の読み取りもここに含む
 
 ## 高レベル `@shiguredo/ake`
 
@@ -124,7 +123,30 @@ const store = await Store.open({
 
 スナップショットは、取得したときに開いていたストアに属する。`getFile(segment)` には、その一覧で得た `SegmentInfo` をそのまま渡す。元のストアや一覧を閉じ始めたら取得できない。返された `File` は固定されないため、コンパクションやリテンションで読めなくなったときは一覧を取り直す。
 
-## `@shiguredo/ake/parquet`
+## 低レベル `@shiguredo/ake/api`
+
+```typescript
+import { EngineRunner, OpfsStorage, initWasm, loadWasm, wasmUrl } from "@shiguredo/ake/api";
+```
+
+### `loadWasm(url?)`
+
+Wasm を読み込み、バイト列を返す。`url` を省略すると配布物に含まれる Wasm を使う。
+初期化は行わない。
+
+`wasmUrl` は配布物に含まれる Wasm の URL である。`loadWasm` は `fetch` を使うため、
+`wasmUrl` が `file://` になる Node.js では失敗する。
+
+### `initWasm(wasm)`
+
+Wasm のバイト列から、JavaScript の実行環境ごとに 1 つだけ持つ Wasm のインスタンスを準備する。
+`loadWasm` で読み込んだバイト列や、Node.js で `readFile` したバイト列を渡す。
+既に準備済みの場合は何もしない。準備中の場合は、その準備の完了を待ち、渡された
+バイト列は使わない。準備に失敗した場合はリジェクトし、次の呼び出しで新しい
+バイト列を使える。Wasm がパニックした後は、この関数を呼び直しても例外を投げずに
+解決するが、インスタンスは使えないままである。
+
+### Parquet の読み取り
 
 ストアを開かずに、確定済みの Parquet ファイルを読む API である。`File`、`Blob`、`ArrayBuffer`、`Uint8Array` を受け取る。OPFS の排他ロックを取らないため、記録中のタブがあっても読める。
 
@@ -136,7 +158,7 @@ import {
   readParquetColumns,
   readParquetFooter,
   timestampToDate,
-} from "@shiguredo/ake/parquet";
+} from "@shiguredo/ake/api";
 
 // 既に取得済みの File または Blob
 declare const file: Blob;
@@ -166,7 +188,31 @@ for (const column of result.columns) {
 }
 ```
 
-### `readParquetFooter(source, options?)`
+#### Node.js から使う
+
+Node.js 24 以上で使う。Node.js では `fetch` が `file://` を読めないため、配布物の Wasm を
+自分で読み、`initWasm` に渡す。初期化は 1 回だけでよい。
+
+```typescript
+import { initWasm, readParquetColumns, wasmUrl } from "@shiguredo/ake/api";
+import { readFile } from "node:fs/promises";
+import { fileURLToPath } from "node:url";
+
+// bytes は読む対象の Parquet ファイルのバイト列
+declare const bytes: Uint8Array;
+
+// wasmUrl は Node.js では file:// URL になるため、パスに変換して読む
+await initWasm(await readFile(fileURLToPath(wasmUrl)));
+
+const result = await readParquetColumns(bytes, {
+  columns: ["room_id", "kind"],
+});
+```
+
+`readFile` が返す `Buffer` は、そのまま `initWasm` に渡せる。ブラウザでは
+`readParquetFooter` などが配布物の Wasm を自分で読み込むため、`initWasm` を呼ぶ必要はない。
+
+#### `readParquetFooter(source, options?)`
 
 Footer のメタデータだけを読み、行数、行グループ数、行グループごとの行数、カラムの定義を返す。`source` が `Blob` の場合は、末尾の Footer と先頭の Magic Bytes だけを読む。ファイル全体をメモリに載せない。
 
@@ -174,13 +220,13 @@ Footer のメタデータだけを読み、行数、行グループ数、行グ�
 
 `rowGroupRows` は行グループごとの行数である。`readParquetColumns` で `columns` を空にした場合も、この値を使って行グループの境界で行数を打ち切る。
 
-### `numRows(source, options?)`
+#### `numRows(source, options?)`
 
 Footer から行数だけを返す。`readParquetFooter` の糖衣である。`readParquetFooter` と
 `numRows` は `maxFooterBytes` と `signal` だけを使い、`columns` / `maxRows` /
 `maxDecodedBytes` / `maxPageBytes` / `maxBytes` は無視する。
 
-### `readParquetColumns(source, options?)`
+#### `readParquetColumns(source, options?)`
 
 指定した列を読み出す。戻り値は `{ numRows, columns, truncated }` である。`columns` の各要素は `{ name, type, values, validity? }` を持ち、要求した順に並ぶ。
 
@@ -211,7 +257,7 @@ NULL を許容するカラムは `validity` を持つ。0 が NULL である。N
 
 VARIANT のカラムは、初期実装では列として読めない。Footer には `variant` として現れる。列を読む場合は、VARIANT を含めないよう `columns` を明示する。
 
-### エラー
+#### エラー
 
 `ParquetReadError` の `kind` で失敗の種類を判別できる。オプションの値が不正な場合は、
 `ParquetReadError` ではなく `RangeError` を投げる。次のヘルパも用意している。
@@ -222,23 +268,13 @@ VARIANT のカラムは、初期実装では列として読めない。Footer �
 - `isUnknownParquetColumnError(error)`: 存在しないカラム
 - `isUnsupportedParquetColumnError(error)`: 存在するが読めないカラム
 
-### 読み取りの前提
+#### 読み取りの前提
 
 確定済みの `.parquet` は、Footer まで書いてから rename して公開される。そのため、確定済みのファイルを読むだけならロックは不要である。ただし、読んでいる途中でコンパクションやリテンションがファイルを削除することがある。読み取りに失敗した場合は、一覧を取り直してから再試行する。`.tmp` は読まないこと。コミット済みのファイルだけを読むことは、呼び出し側の責務である。
 
-### `timestampToDate(microseconds)`
+#### `timestampToDate(microseconds)`
 
 UTC のマイクロ秒を `Date` にする。`Date` はミリ秒までしか表せないため、1 ms 未満は過去側へ切り下げられる。
-
-## 低レベル `@shiguredo/ake/api`
-
-```typescript
-import { EngineRunner, OpfsStorage, loadWasm } from "@shiguredo/ake/api";
-```
-
-### `loadWasm(url?)`
-
-エンジンの Wasm を読み込む。`url` を省略すると配布物に含まれる Wasm を使う。
 
 ### `OpfsStorage.open(directory)`
 

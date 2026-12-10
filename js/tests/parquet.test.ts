@@ -7,9 +7,8 @@ import { readFile } from "node:fs/promises";
 
 import { assert, test } from "vite-plus/test";
 
-import { EngineRunner } from "../src/engine.ts";
-import type { JsonColumnDefinition } from "../src/json.ts";
 import {
+  initWasm,
   isInvalidParquetError,
   isTooLargeParquetError,
   isUnknownParquetColumnError,
@@ -19,11 +18,13 @@ import {
   readParquetColumns,
   readParquetFooter,
   timestampToDate,
-} from "../src/parquet/index.ts";
+} from "../src/api/index.ts";
+import { EngineRunner } from "../src/engine.ts";
+import type { JsonColumnDefinition } from "../src/json.ts";
 import type { ColumnData, FieldDefinition } from "../src/schema.ts";
 import { MemoryStorage } from "../src/storage/memory.ts";
 import type { EngineOptions } from "../src/wasm.ts";
-import { ensureWasmForParquet, wasmParquetFooter, wasmReady } from "../src/wasm.ts";
+import { wasmParquetFooter } from "../src/wasm.ts";
 
 /** 非同期の処理が投げた例外を取り出す */
 async function captureRejection(body: () => Promise<unknown>): Promise<unknown> {
@@ -93,13 +94,11 @@ async function loadWasm(): Promise<Uint8Array<ArrayBuffer>> {
   return new Uint8Array(bytes);
 }
 
-/** Parquet の読み取り API が使う Wasm のインスタンスを準備する */
+/** テストで使う Wasm のインスタンスを準備する */
 let wasmInitialization: Promise<void> | undefined;
 async function ensureTestWasm(): Promise<void> {
   wasmInitialization ??= (async (): Promise<void> => {
-    if (!wasmReady()) {
-      await ensureWasmForParquet(await loadWasm());
-    }
+    await initWasm(await loadWasm());
   })();
   await wasmInitialization;
 }

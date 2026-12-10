@@ -11,8 +11,8 @@
 // パスの組み立ては src/partition_path.rs と同じ規則を、実験用にここへ写している。
 // 本体では、エンジンが持つパスをそのまま渡せるようにするべきである。
 
+import { numRows } from "../api/parquet.ts";
 import type { JsonSchema } from "../json-types.ts";
-import { numRows } from "../parquet/index.ts";
 import type { Schema } from "../schema.ts";
 import type { SegmentInfo, Snapshot } from "../store.ts";
 import { writeManifest, writeManifestList } from "./manifest.ts";

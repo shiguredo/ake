@@ -1,5 +1,8 @@
 // ストアを開かずに、確定済みの Parquet ファイルを読む API。
 //
+// `@shiguredo/ake/api` から公開する。
+// 公開する項目を増減した場合は、`./index.ts` の明示的な export も更新する。
+//
 // Footer だけを読む関数と、列を読む関数を分けている。Footer はファイルの末尾だけを
 // 読むため、ファイル全体をメモリに載せない。列を読む場合は、渡されたファイルの全体を
 // 読み、指定した列だけを展開する。
@@ -324,6 +327,7 @@ let wasmBytes: Promise<Uint8Array<ArrayBuffer>> | undefined;
 /** Wasm のインスタンスを準備する */
 async function ensureWasm(): Promise<void> {
   if (wasmReady()) {
+    // 準備が始まっていれば、配布物の Wasm を取得し直さずに待つ
     await ensureWasmForParquet();
     return;
   }

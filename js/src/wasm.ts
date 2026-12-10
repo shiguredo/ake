@@ -856,7 +856,7 @@ export class AkeEngine {
 /**
  * Parquet の読み出しで使う、生成されたバインディング。
  *
- * `@shiguredo/ake/parquet` から使う内部向けの輸出である。公開 API ではない。
+ * `@shiguredo/ake/api` の Parquet 読み取りから使う内部向けの輸出である。公開 API ではない。
  */
 export {
   ParquetFile as WasmParquetFile,
@@ -869,9 +869,23 @@ export function wasmReady(): boolean {
 }
 
 /**
- * Parquet の読み出しで使う Wasm のインスタンスを準備する
+ * Wasm のインスタンスを、バイト列から準備する
  *
- * `wasm` を省略した場合は、既に準備が始まっていることを前提にする。
+ * インスタンスは JavaScript の実行環境ごとに 1 つだけ持つ。既に準備済みの場合は
+ * 何もしない。準備中の場合は、その準備の完了を待ち、渡されたバイト列は使わない。
+ * 準備に失敗した場合はリジェクトし、次の呼び出しで新しいバイト列を使える。Wasm が
+ * パニックした後は復帰しない。呼び直しても例外を投げずに解決するが、インスタンスは
+ * 使えないままである。
+ */
+export async function initWasm(wasm: BufferSource): Promise<void> {
+  await instantiate(wasm);
+}
+
+/**
+ * 既に始まっている Wasm の準備を待つ
+ *
+ * `wasm` を渡した場合は `initWasm` と同じ。省略した場合は、準備が始まっていることを
+ * 前提にする。内部向けの関数である。
  */
 export async function ensureWasmForParquet(wasm?: BufferSource): Promise<void> {
   if (wasm === undefined) {
@@ -881,7 +895,7 @@ export async function ensureWasmForParquet(wasm?: BufferSource): Promise<void> {
     await instantiation;
     return;
   }
-  await instantiate(wasm);
+  await initWasm(wasm);
 }
 
 /** Parquet の読み出しで使う Wasm の関数を呼ぶ */
