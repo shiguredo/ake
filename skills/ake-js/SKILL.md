@@ -207,12 +207,8 @@ import type {
 
 指定した期間を過ぎたパーティションを、まとめてドロップします。行を 1 つずつ削除することはしません。
 
-リテンションは低レベル API (`@shiguredo/ake/api`) の `Store` でだけ使えます。Iceberg のストア
-(`@shiguredo/ake`) では、パーティションの削除が保持している過去のスナップショットのファイルも
-消してしまうため、`retention` を指定すると `RangeError` でリジェクトします。
-
 ```typescript
-import { Store } from "@shiguredo/ake/api";
+import { Store } from "@shiguredo/ake";
 
 const store = await Store.open({
   directory: "ake",
@@ -249,6 +245,7 @@ store.onRetentionDropFailed = (failed) => {
 - ディレクトリの削除は原子的ではない。途中で失敗すると一部のファイルが残ることがあり、次の起動で見つかる場合がある
 - `onRetentionDrop` が受け取る `droppedBeforeMs` は、ドロップしたパーティションの終了時刻であり、保持期間の境界ではない
 - `commit()` の完了は、行が一度は確定済みのセグメントとして公開されたことを示す。公開後にドロップされても、コミットの結果は変わらない
+- Iceberg のストアでリテンションを使うと、期限切れのパーティションのファイルは削除されます。そのファイルを参照する過去のスナップショットは読めなくなるため、タイムトラベルと併用する場合は注意してください
 
 ## データ型
 

@@ -231,13 +231,6 @@ export class IcebergStore {
    * 公開に失敗したデータが対象である。開いた後は、一定間隔で自動的にカタログを更新する。
    */
   static async open(options: IcebergStoreOptions): Promise<IcebergStore> {
-    // リテンションはパーティションを丸ごと削除するため、保持している過去のスナップショットが
-    // 参照するファイルも消してしまう。Iceberg のストアでは受け付けない
-    if (options.retention !== undefined && options.retention !== false) {
-      throw new RangeError(
-        "retention is not supported by the iceberg store: it can delete files referenced by retained snapshots",
-      );
-    }
     const snapshotRetentionCount = options.snapshotRetentionCount ?? 2;
     if (!Number.isSafeInteger(snapshotRetentionCount) || snapshotRetentionCount < 1) {
       throw new RangeError("snapshotRetentionCount must be a positive safe integer");

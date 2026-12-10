@@ -157,12 +157,6 @@ test("Iceberg の仮想 FS 読み取りを一通り検証する", async ({ page,
   assert.equal(catalogCompaction.details["afterFiles"], 4);
   assert.match(String(catalogCompaction.details["hiddenCompactionError"]), /unpublished segments/u);
 
-  const retentionRejected = scenarioOf(results, "retention_rejected");
-  assertSucceeded(retentionRejected);
-  // Iceberg のストアはリテンションを受け付けない
-  assert.equal(retentionRejected.details["rejected"], true);
-  assert.match(String(retentionRejected.details["message"]), /retention/u);
-
   const timeTravel = scenarioOf(results, "snapshot_time_travel");
   assertSucceeded(timeTravel);
   // 現在のスナップショットは 3 つのデータファイルを参照し、過去のバージョンは 1 つだけを参照する
@@ -213,6 +207,7 @@ test("Iceberg の仮想 FS 読み取りを一通り検証する", async ({ page,
   assert.equal(autoCompaction.details["count"], 13);
   assert.equal(autoCompaction.details["total"], 91);
   // 13 個のセグメントが自動でまとまる
+  assert.ok(Number(autoCompaction.details["dataFilesAfterAuto"]) < 13);
   const dataFilesAfterCompaction = Number(autoCompaction.details["dataFilesAfterCompaction"]);
   assert.ok(dataFilesAfterCompaction >= 1 && dataFilesAfterCompaction < 13);
   // アイドル状態で周期が回っても、版もファイル数も増えない

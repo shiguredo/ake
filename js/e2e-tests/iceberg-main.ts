@@ -1555,31 +1555,6 @@ async function catalogCompactionScenario(): Promise<Record<string, unknown>> {
   }
 }
 
-/**
- * Iceberg のストアがリテンションを拒否することを確かめるシナリオ
- *
- * リテンションのパーティション削除は、保持している過去のスナップショットが参照する
- * ファイルを消してしまうため、Iceberg のストアでは受け付けない。
- */
-async function retentionRejectedScenario(): Promise<Record<string, unknown>> {
-  const directory = newDirectory("retention-rejected");
-  const catalogName = catalogNameOf(directory);
-  let rejected = false;
-  let message = "";
-  try {
-    const store = await IcebergStore.open({
-      directory,
-      catalogName,
-      retention: { maxAgeMs: 3_600_000 },
-    });
-    await store.close();
-  } catch (error) {
-    rejected = error instanceof RangeError;
-    message = errorMessage(error);
-  }
-  return { rejected, message };
-}
-
 /** IcebergStore と同じ内部設定で raw Store を開くための設定 */
 const RAW_STORE_OPTIONS = {
   compactionMinSegments: 4_294_967_295,
@@ -1611,8 +1586,40 @@ async function catalogAutoCompactionScenario(): Promise<Record<string, unknown>>
       table.append({ id: index, value: index, name: `row${index}` });
       await store.commit();
     }
-    // 自動コンパクションが動くまで待つ
+    // 自動コンパクションが動くまで待つ。13 個目のコミットが 12 個目のマージに
+    // 間に合わず、2 つのファイルが残ることがあるため、動いたことを確かめてから
+    // 残りを明示的にまとめて安定させる
     await sleep(1500);
+    const autoCatalog = await openCatalog(catalogName);
+    let dataFilesAfterAuto: number;
+    try {
+      const deadline = Date.now() + 10_000;
+      let record = await autoCatalog.load(BASIC_TABLE);
+      if (record === undefined) {
+        throw new Error("catalog record after auto compaction is missing");
+      }
+      dataFilesAfterAuto = record.dataFiles.length;
+      while (dataFilesAfterAuto >= 13 && Date.now() < deadline) {
+        await sleep(200);
+        record = await autoCatalog.load(BASIC_TABLE);
+        if (record === undefined) {
+          throw new Error("catalog record after auto compaction is missing");
+        }
+        dataFilesAfterAuto = record.dataFiles.length;
+      }
+      if (dataFilesAfterAuto >= 13) {
+        throw new Error("automatic compaction did not merge any segment");
+      }
+    } finally {
+      autoCatalog.close();
+    }
+    // 自動コンパクションがまとめきれなかったセグメントを、明示的にまとめる
+    for (let attempt = 0; attempt < 4; attempt += 1) {
+      const result = await store.compact();
+      if (result.compacted === 0) {
+        break;
+      }
+    }
 
     const catalog = await openCatalog(catalogName);
     try {
@@ -1657,6 +1664,7 @@ async function catalogAutoCompactionScenario(): Promise<Record<string, unknown>>
       const compacted = await store.compact();
       return {
         commitErrors,
+        dataFilesAfterAuto,
         versionAfterCompaction,
         dataFilesAfterCompaction,
         versionAfterIdle,
@@ -2385,7 +2393,6 @@ const SCENARIOS: readonly {
   { name: "rewrite", run: rewriteScenario },
   { name: "crash_rewrite", run: crashRewriteScenario },
   { name: "snapshot_expiry", run: snapshotExpiryScenario },
-  { name: "retention_rejected", run: retentionRejectedScenario },
   { name: "auto_maintenance", run: autoMaintenanceScenario },
   { name: "crash_gc_open", run: crashGcOpenScenario },
   { name: "json_variant", run: jsonVariantScenario },
