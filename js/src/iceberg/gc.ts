@@ -53,9 +53,15 @@ export async function gcOrphanParquet(
     }
     const referenced = new Set<string>();
     for (const table of tables) {
+      // 現在のスナップショットと、保持しているすべてのバージョンのファイルを残す
       const record = await catalog.load(table);
       if (record !== undefined) {
         for (const file of record.dataFiles) {
+          referenced.add(file.relativePath);
+        }
+      }
+      for (const version of await catalog.listVersions(table)) {
+        for (const file of version.dataFiles) {
           referenced.add(file.relativePath);
         }
       }

@@ -283,6 +283,40 @@ export class IcebergCatalog {
     return record;
   }
 
+  /** テーブルのすべてのバージョンのスナップショットを、バージョンの昇順で返す */
+  async listVersions(table: string): Promise<readonly CatalogRecord[]> {
+    const transaction = this.#database.transaction("snapshots", "readonly");
+    const request = transaction.objectStore("snapshots").getAll();
+    const records: unknown = await requestResult(request);
+    await transactionDone(transaction);
+    if (!Array.isArray(records)) {
+      throw new TypeError("indexeddb records are not an array");
+    }
+    const versions: CatalogRecord[] = [];
+    for (const record of records) {
+      if (!isCatalogRecord(record)) {
+        throw new Error("indexeddb record is not an iceberg catalog record");
+      }
+      if (record.table === table) {
+        versions.push(record);
+      }
+    }
+    return versions.toSorted((left, right) => left.version - right.version);
+  }
+
+  /** 指定したバージョンのスナップショットを削除する */
+  async deleteVersions(table: string, versions: readonly number[]): Promise<void> {
+    if (versions.length === 0) {
+      return;
+    }
+    const transaction = this.#database.transaction("snapshots", "readwrite");
+    const store = transaction.objectStore("snapshots");
+    for (const version of versions) {
+      store.delete(`${table}@${version}`);
+    }
+    await transactionDone(transaction);
+  }
+
   /** カタログを閉じる */
   close(): void {
     this.#database.close();

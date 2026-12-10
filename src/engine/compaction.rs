@@ -80,6 +80,10 @@ pub(super) struct Compaction {
     incomplete_path: String,
     /// ファイルの作成を依頼済みかどうか。
     created: bool,
+    /// 元のセグメントを削除せず、確定済みの一覧に残すかどうか。
+    ///
+    /// Iceberg のカタログを更新するまで、元のデータファイルを読める状態に保つために使う。
+    retain_inputs: bool,
     /// 完了していないファイルの作成と書き込みの数。
     pending_writes: usize,
     /// 書き直した行数。
@@ -135,8 +139,67 @@ impl Engine {
         let Some(inputs) = self.select_compaction(MIN_SEGMENTS, false, None) else {
             return Ok(false);
         };
-        self.start_compaction(inputs);
+        self.start_compaction(inputs, false);
         Ok(true)
+    }
+
+    /// 小さなセグメントをまとめて書き直すが、元のセグメントは削除しない
+    ///
+    /// 出力を確定済みの一覧へ追加し、元のセグメントも一覧に残す。元のセグメントの削除は
+    /// 依頼しない。Iceberg のカタログを新しいスナップショットへ切り替えるまで、元の
+    /// スナップショットを読める状態に保つために使う。
+    ///
+    /// I/O は行わない。ファイルの読み書きは Action として出力し、呼び出し側が実行する。
+    ///
+    /// 完了すると [`Notification::CompactionCompleted`] を通知する。`replaced` には元の
+    /// セグメントが入る。呼び出し側は、カタログの公開後に元のセグメントを削除する。
+    pub fn rewrite(&mut self) -> Result<bool, Error> {
+        self.ensure_ready()?;
+        if self.compaction.is_some() {
+            return Ok(false);
+        }
+        let Some(inputs) = self.select_compaction(MIN_SEGMENTS, false, None) else {
+            return Ok(false);
+        };
+        self.start_compaction(inputs, true);
+        Ok(true)
+    }
+
+    /// 指定したパスを確定済みの一覧から外す。ファイルは削除しない
+    ///
+    /// I/O は行わない。ファイルは呼び出し側の GC が削除する。
+    pub fn remove_sealed(&mut self, paths: &[String]) -> Result<usize, Error> {
+        self.ensure_ready()?;
+        let before = self.sealed.len();
+        self.sealed.retain(|segment| !paths.contains(&segment.path));
+        Ok(before - self.sealed.len())
+    }
+
+    /// rewrite で残した元のセグメントを、確定済みの一覧から外して削除を依頼する
+    ///
+    /// Iceberg の新しいスナップショットを公開した後で呼ぶ。確定済みの一覧にないパスは無視する。
+    /// 削除は読み取りリースが解放されるまで待たされる。
+    ///
+    /// I/O は行わない。ファイルの削除は Action として出力し、呼び出し側が実行する。
+    pub fn finalize(&mut self, paths: &[String]) -> Result<usize, Error> {
+        self.ensure_ready()?;
+        let mut removed = Vec::new();
+        self.sealed.retain(|segment| {
+            if paths.iter().any(|path| path == &segment.path) {
+                removed.push(segment.path.clone());
+                false
+            } else {
+                true
+            }
+        });
+        for path in &removed {
+            let operation = self.new_operation(OperationKind::Cleanup, 0);
+            self.actions.push_back(Action::Delete {
+                operation,
+                path: path.clone(),
+            });
+        }
+        Ok(removed.len())
     }
 
     /// コンパクションが進行中かどうかを返す。
@@ -157,7 +220,7 @@ impl Engine {
         if let Some(inputs) = self.select_compaction(min_segments.max(MIN_SEGMENTS), true, pending)
         {
             // I/O 失敗後の再試行や、選ばれなかった候補の探索に備え、集合は空にしない。
-            self.start_compaction(inputs);
+            self.start_compaction(inputs, false);
         } else {
             // 連番の並びはパーティションをまたがず、時刻が進んでも自動の対象から外れることしか
             // ない。期限切れでパーティションを丸ごと削除しても、他のパーティションの選択には
@@ -174,7 +237,7 @@ impl Engine {
     }
 
     /// 選んだセグメントの書き直しを始める。
-    fn start_compaction(&mut self, inputs: Vec<SegmentInfo>) {
+    fn start_compaction(&mut self, inputs: Vec<SegmentInfo>, retain_inputs: bool) {
         let first = inputs
             .first()
             .expect("never fails: a compaction has at least two inputs");
@@ -199,6 +262,7 @@ impl Engine {
             encoder: None,
             phase: Phase::Reading,
             created: false,
+            retain_inputs,
             pending_writes: 0,
             rows: 0,
             bytes: 0,
@@ -593,30 +657,36 @@ impl Engine {
             num_rows: Some(compaction.rows),
         };
 
-        // 元のセグメントを一覧から外し、最初の元のセグメントがあった位置へ入れる
+        // 元のセグメントを一覧から外し、最初の元のセグメントがあった位置へ入れる。
+        // rewrite の場合は元のセグメントを一覧に残し、出力だけを追加する
         let position = self
             .sealed
             .iter()
             .position(|sealed| sealed.path == first.path)
             .expect("never fails: the inputs of a compaction stay sealed until it completes");
-        self.sealed.retain(|sealed| {
-            !compaction
-                .inputs
-                .iter()
-                .any(|input| input.path == sealed.path)
-        });
+        if !compaction.retain_inputs {
+            self.sealed.retain(|sealed| {
+                !compaction
+                    .inputs
+                    .iter()
+                    .any(|input| input.path == sealed.path)
+            });
+        }
         self.sealed
             .insert(position.min(self.sealed.len()), segment.clone());
         self.revisit_compaction_partition(segment.partition_start_ms);
 
         // 書き直したセグメントは公開済みであり、元のセグメントの行をすべて含んでいる。
+        // rewrite の場合は、Iceberg のカタログを更新するまで元のセグメントを残す。
         // 削除できなくても、次に起動したときに置き換え済みとして削除するため、結果は問わない
-        for input in &compaction.inputs {
-            let operation = self.new_operation(OperationKind::Cleanup, 0);
-            self.actions.push_back(Action::Delete {
-                operation,
-                path: input.path.clone(),
-            });
+        if !compaction.retain_inputs {
+            for input in &compaction.inputs {
+                let operation = self.new_operation(OperationKind::Cleanup, 0);
+                self.actions.push_back(Action::Delete {
+                    operation,
+                    path: input.path.clone(),
+                });
+            }
         }
         self.notifications
             .push_back(Notification::CompactionCompleted {

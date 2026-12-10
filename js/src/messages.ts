@@ -12,7 +12,7 @@ import type {
 } from "./wasm.ts";
 
 /** タブと共有ワーカーで照合する版。メッセージの互換性を壊す変更では値を上げる */
-export const WORKER_PROTOCOL_VERSION = 3;
+export const WORKER_PROTOCOL_VERSION = 4;
 
 /** ストアを開く依頼 */
 export interface OpenRequest {
@@ -114,6 +114,30 @@ export interface CompactRequest {
   readonly id: number;
 }
 
+/**
+ * 入力を残したまま、小さなセグメントをまとめて書き直す依頼
+ *
+ * カタログを新しいスナップショットへ切り替えた後に、finalize で元のセグメントを削除する。
+ */
+export interface RewriteRequest {
+  readonly type: "rewrite";
+  readonly id: number;
+}
+
+/** 指定したセグメントを確定済みの一覧から外す依頼 */
+export interface RemoveSealedRequest {
+  readonly type: "removeSealed";
+  readonly id: number;
+  readonly paths: readonly string[];
+}
+
+/** rewrite が残した元のセグメントを削除する依頼 */
+export interface FinalizeRequest {
+  readonly type: "finalize";
+  readonly id: number;
+  readonly paths: readonly string[];
+}
+
 /** 確定済みのセグメントの一覧を得る依頼 */
 export interface SnapshotRequest {
   readonly type: "snapshot";
@@ -142,6 +166,9 @@ export type WorkerRequest =
   | AppendJsonRequest
   | CommitRequest
   | CompactRequest
+  | RewriteRequest
+  | FinalizeRequest
+  | RemoveSealedRequest
   | SnapshotRequest
   | GetFileRequest
   | CloseRequest;
@@ -157,6 +184,8 @@ export type ResultValue =
   | { readonly kind: "snapshot"; readonly segments: readonly SegmentInfo[] }
   | { readonly kind: "file"; readonly file: File }
   | { readonly kind: "compacted"; readonly result: CompactionResult }
+  | { readonly kind: "finalized"; readonly removed: number }
+  | { readonly kind: "removedSealed"; readonly removed: number }
   | { readonly kind: "done" };
 
 /** 依頼の成功を知らせる応答 */

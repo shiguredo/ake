@@ -747,6 +747,21 @@ export class AkeEngine {
     return call(() => this.#engine.compact());
   }
 
+  /** 入力を残したまま、小さなセグメントをまとめて書き直す */
+  rewrite(): boolean {
+    return call(() => this.#engine.rewrite());
+  }
+
+  /** 指定したパスを確定済みの一覧から外す。ファイルは削除しない */
+  removeSealed(paths: readonly string[]): number {
+    return call(() => this.#engine.removeSealed([...paths]));
+  }
+
+  /** rewrite が残した元のセグメントを、一覧から外して削除する */
+  finalize(paths: readonly string[]): number {
+    return call(() => this.#engine.finalize([...paths]));
+  }
+
   /** コンパクションが進行中かどうかを返す */
   isCompacting(): boolean {
     return call(() => this.#engine.isCompacting());

@@ -35,6 +35,7 @@ export {
   buildIcebergTable,
   exportIceberg,
   openCatalog,
+  segmentRelativePathOf,
   toCatalogRecord,
   writeIcebergTable,
 } from "../iceberg/index.ts";

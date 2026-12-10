@@ -574,6 +574,50 @@ export class Store {
     return value.result;
   }
 
+  /**
+   * 入力を残したまま、小さなセグメントをまとめて書き直す
+   *
+   * 出力を確定済みの一覧へ追加し、元のセグメントも一覧に残す。Iceberg のカタログを
+   * 切り替えた後で finalize を呼び、元のセグメントを削除する。
+   */
+  async rewrite(): Promise<CompactionResult> {
+    this.#ensureOpen();
+    const value = await this.#request({ type: "rewrite" });
+    if (value.kind !== "compacted") {
+      throw new Error(`unexpected response: expected compacted, actual=${value.kind}`);
+    }
+    return value.result;
+  }
+
+  /**
+   * rewrite が残した元のセグメントを、確定済みの一覧から外して削除する
+   *
+   * Iceberg の新しいスナップショットを公開した後で呼ぶ。削除は読み取りリースが
+   * 解放されるまで待たされる。
+   */
+  async finalize(paths: readonly string[]): Promise<number> {
+    this.#ensureOpen();
+    const value = await this.#request({ type: "finalize", paths });
+    if (value.kind !== "finalized") {
+      throw new Error(`unexpected response: expected finalized, actual=${value.kind}`);
+    }
+    return value.removed;
+  }
+
+  /**
+   * 指定したセグメントを確定済みの一覧から外す。ファイルは削除しない
+   *
+   * 期限切れにした Iceberg のスナップショットのファイルを、次の GC で削除できるようにする。
+   */
+  async removeSealed(paths: readonly string[]): Promise<number> {
+    this.#ensureOpen();
+    const value = await this.#request({ type: "removeSealed", paths });
+    if (value.kind !== "removedSealed") {
+      throw new Error(`unexpected response: expected removedSealed, actual=${value.kind}`);
+    }
+    return value.removed;
+  }
+
   /** 確定済みのセグメントの一覧を取得する */
   snapshot(): Promise<Snapshot> {
     return this.#snapshot(true);

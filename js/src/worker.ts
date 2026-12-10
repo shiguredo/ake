@@ -458,6 +458,27 @@ async function dispatch(port: MessagePort, request: WorkerRequest): Promise<void
         }));
         break;
       }
+      case "rewrite": {
+        void reply(port, request.id, async () => ({
+          kind: "compacted",
+          result: await openStore(port).runner.rewrite(),
+        }));
+        break;
+      }
+      case "finalize": {
+        void reply(port, request.id, async () => ({
+          kind: "finalized",
+          removed: await openStore(port).runner.finalize(request.paths),
+        }));
+        break;
+      }
+      case "removeSealed": {
+        void reply(port, request.id, async () => ({
+          kind: "removedSealed",
+          removed: await openStore(port).runner.removeSealed(request.paths),
+        }));
+        break;
+      }
       case "getFile": {
         void reply(port, request.id, () => getFile(port, request));
         break;

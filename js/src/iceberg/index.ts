@@ -20,3 +20,5 @@ export type {
   IcebergTableData,
   BuildIcebergJsonOptions,
 } from "./export.ts";
+
+export { segmentRelativePathOf } from "./export.ts";

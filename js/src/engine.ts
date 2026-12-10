@@ -271,6 +271,46 @@ export class EngineRunner {
     }
   }
 
+  /**
+   * 入力を残したまま、小さなセグメントをまとめて書き直す
+   *
+   * 出力を確定済みの一覧へ追加し、元のセグメントも一覧に残す。Iceberg のカタログを
+   * 切り替えた後に finalize で元のセグメントを削除する。
+   */
+  async rewrite(): Promise<CompactionResult> {
+    this.#ensureUsable();
+    if (this.#compacting !== undefined) {
+      return this.#compacting;
+    }
+    const rewriting = this.#rewrite();
+    this.#compacting = rewriting;
+    try {
+      return await rewriting;
+    } finally {
+      this.#compacting = undefined;
+    }
+  }
+
+  /** 入力を残したまま、コンパクションを 1 回行う */
+  async #rewrite(): Promise<CompactionResult> {
+    this.#ensureUsable();
+    if (!this.#engine.isCompacting() && !this.#engine.rewrite()) {
+      return { compacted: 0, replaced: 0 };
+    }
+    const { promise, resolve, reject } = Promise.withResolvers<CompactionOutcome>();
+    this.#compactionWaiter = { resolve, reject };
+    this.#schedule();
+    const outcome = await promise;
+    this.#ensureUsable();
+    if (outcome.kind === "compactionCompleted") {
+      return { compacted: 1, replaced: outcome.replaced };
+    }
+    if (outcome.kind === "compactionFailed" && outcome.skipped === undefined) {
+      throw new Error("compaction aborted: the input could not be compacted");
+    }
+    return { compacted: 0, replaced: 0 };
+  }
+
   /** まとめられるセグメントがなくなるまで書き直す */
   async #compact(): Promise<CompactionResult> {
     let compacted = 0;
@@ -291,6 +331,22 @@ export class EngineRunner {
         throw new Error("compaction aborted: the input could not be compacted");
       }
     }
+  }
+
+  /** 指定したパスを確定済みの一覧から外す。ファイルは削除しない */
+  removeSealed(paths: readonly string[]): Promise<number> {
+    this.#ensureUsable();
+    const removed = this.#engine.removeSealed(paths);
+    this.#schedule();
+    return Promise.resolve(removed);
+  }
+
+  /** rewrite が残した元のセグメントを、一覧から外して削除する */
+  finalize(paths: readonly string[]): Promise<number> {
+    this.#ensureUsable();
+    const removed = this.#engine.finalize(paths);
+    this.#schedule();
+    return Promise.resolve(removed);
   }
 
   /** 確定済みのセグメントの一覧を返す */

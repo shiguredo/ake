@@ -18,6 +18,7 @@ import {
   buildIcebergTable,
   openCatalog,
   toCatalogRecord,
+  segmentRelativePathOf,
 } from "@shiguredo/ake/api";
 import type { CatalogRecord, IcebergTableData } from "@shiguredo/ake/api";
 
@@ -1438,8 +1439,32 @@ async function catalogCompactionScenario(): Promise<Record<string, unknown>> {
       const [row] = rows;
       await after.close();
 
-      // 通常の Store から未公開のセグメントを追加すると、コンパクションを拒否する
+      // 旧スナップショットのファイルが残っていることを確かめる
+      const oldRecord = await catalog.loadVersion(BASIC_TABLE, 3);
+      if (oldRecord === undefined) {
+        throw new Error("旧バージョンのカタログレコードがない");
+      }
       rawStore = await openConfiguredStore({ directory }, RAW_STORE_OPTIONS);
+      const rawSnapshot = await rawStore.snapshot();
+      let oldCount: number;
+      let oldTotal: number;
+      try {
+        const oldFiles = await filesOfCatalogRecord(rawSnapshot, oldRecord);
+        const oldRows = await queryRecord(
+          oldRecord,
+          oldFiles,
+          "count(*) AS count, sum(value) AS total",
+        );
+        const [oldRow] = oldRows;
+        oldCount = readNumber(oldRow, "count");
+        oldTotal = readNumber(oldRow, "total");
+      } finally {
+        await rawSnapshot.close();
+      }
+      const files = await listOpfsFiles(directory);
+      const afterFiles = files.filter((file) => file.path.endsWith(".parquet")).length;
+
+      // 通常の Store から未公開のセグメントを追加すると、コンパクションを拒否する
       const rawTable = await rawStore.table(BASIC_TABLE, BASIC_SCHEMA);
       rawTable.append({ id: 99, value: 99, name: "raw" });
       await rawStore.commit();
@@ -1459,6 +1484,11 @@ async function catalogCompactionScenario(): Promise<Record<string, unknown>> {
         total: readNumber(row, "total"),
         dataFiles: record.dataFiles.length,
         catalogVersion: record.version,
+        oldCatalogVersion: oldRecord.version,
+        oldDataFiles: oldRecord.dataFiles.length,
+        oldCount,
+        oldTotal,
+        afterFiles,
         hiddenCompactionError,
       };
     } finally {
@@ -1569,7 +1599,7 @@ async function autoCommitScenario(): Promise<Record<string, unknown>> {
     try {
       const record = snapshot.records.get(BASIC_TABLE);
       if (record === undefined) {
-        throw new Error("catalog record is missing");
+        throw new Error("カタログにテーブルのレコードがない");
       }
       const built = await buildIcebergTable({
         directory,
@@ -1632,7 +1662,7 @@ async function autoMaintenanceScenario(): Promise<Record<string, unknown>> {
     try {
       const record = snapshot.records.get(BASIC_TABLE);
       if (record === undefined) {
-        throw new Error("catalog record is missing");
+        throw new Error("カタログにテーブルのレコードがない");
       }
       const built = await buildIcebergTable({
         directory,
@@ -1661,6 +1691,266 @@ async function autoMaintenanceScenario(): Promise<Record<string, unknown>> {
   }
 }
 
+/** スナップショットから、カタログレコードが参照するデータファイルを取得する */
+async function filesOfCatalogRecord(
+  snapshot: Awaited<ReturnType<Store["snapshot"]>>,
+  record: CatalogRecord,
+): Promise<File[]> {
+  const segmentsByPath = new Map(
+    snapshot.segments.map((segment) => [segmentRelativePathOf(segment), segment]),
+  );
+  const files: File[] = [];
+  for (const file of record.dataFiles) {
+    const segment = segmentsByPath.get(file.relativePath);
+    if (segment === undefined) {
+      throw new Error("カタログレコードのデータファイルがスナップショットにない");
+    }
+    files.push(await snapshot.getFile(segment));
+  }
+  return files;
+}
+
+/**
+ * rewrite が元のセグメントを残したまま、出力を追加するかを確かめるシナリオ
+ */
+async function rewriteScenario(): Promise<Record<string, unknown>> {
+  const directory = newDirectory("rewrite");
+  const store = await Store.open({ directory });
+  try {
+    const table = await store.table(BASIC_TABLE, BASIC_SCHEMA);
+    for (let index = 1; index <= 3; index += 1) {
+      table.append({ id: index, value: index, name: `row${index}` });
+      await store.commit();
+    }
+
+    const before = await store.snapshot();
+    const beforeSegments = before.segments.length;
+    const [firstSegment] = before.segments;
+    if (firstSegment === undefined) {
+      throw new Error("first segment is missing");
+    }
+    const firstFile = await before.getFile(firstSegment);
+    const filesBeforeAll = await listOpfsFiles(directory);
+    const filesBefore = filesBeforeAll.filter((file) => file.path.endsWith(".parquet")).length;
+
+    const result = await store.rewrite();
+    const after = await store.snapshot();
+    const afterSegments = after.segments.length;
+    const filesAfterAll = await listOpfsFiles(directory);
+    const filesAfter = filesAfterAll.filter((file) => file.path.endsWith(".parquet")).length;
+    const oldBytes = await firstFile.arrayBuffer();
+    const oldFileReadable = oldBytes.byteLength > 0;
+
+    await after.close();
+    await before.close();
+    return {
+      beforeSegments,
+      afterSegments,
+      filesBefore,
+      filesAfter,
+      compacted: result.compacted,
+      replaced: result.replaced,
+      oldFileReadable,
+    };
+  } finally {
+    await closeStore(store, directory);
+  }
+}
+
+/**
+ * rewrite 後、カタログを公開する前に落ちた場合の復旧を確かめるシナリオ
+ *
+ * 公開前の出力はカタログから参照されていないため、起動時の GC が削除する。
+ * 元のセグメントとカタログは残り、データは失われない。
+ */
+async function crashRewriteScenario(): Promise<Record<string, unknown>> {
+  const directory = newDirectory("crash-rewrite");
+  const catalogName = catalogNameOf(directory);
+  const store = await IcebergStore.open({ directory, catalogName, autoCommitIntervalMs: 0 });
+  try {
+    const table = await store.table(BASIC_TABLE, BASIC_SCHEMA);
+    for (let index = 1; index <= 3; index += 1) {
+      table.append({ id: index, value: index, name: `row${index}` });
+      await store.commit();
+    }
+    const before = await store.snapshot();
+    const beforeSegments = before.segments.length;
+    const beforeRecord = before.records.get(BASIC_TABLE);
+    const beforeVersion = beforeRecord?.version;
+    await before.close();
+
+    // カタログを更新する前に、raw Store で rewrite だけを行う
+    await store.close();
+    const rawStore = await openConfiguredStore({ directory }, RAW_STORE_OPTIONS);
+    try {
+      const result = await rawStore.rewrite();
+      if (result.compacted !== 1) {
+        throw new Error("rewrite が実行されていない");
+      }
+      const after = await rawStore.snapshot();
+      const rewriteSegments = after.segments.length;
+      await after.close();
+      const files = await listOpfsFiles(directory);
+      const filesAfterRewrite = files.filter((file) => file.path.endsWith(".parquet")).length;
+      // rewrite 直後は入力と出力の両方がある
+      if (rewriteSegments !== 4 || filesAfterRewrite !== 4) {
+        throw new Error(
+          `rewrite 直後の状態が想定と違う: segments=${rewriteSegments}, files=${filesAfterRewrite}`,
+        );
+      }
+    } finally {
+      await rawStore.close();
+    }
+
+    // カタログは rewrite 前のまま。開き直すと GC が未公開の出力を削除する
+    const reopened = await IcebergStore.open({ directory, catalogName, autoCommitIntervalMs: 0 });
+    try {
+      // snapshot の records は登録済みのテーブルだけを含むため、テーブルを登録する
+      await reopened.table(BASIC_TABLE, BASIC_SCHEMA);
+      const snapshot = await reopened.snapshot();
+      const afterSegments = snapshot.segments.length;
+      const record = snapshot.records.get(BASIC_TABLE);
+      if (record === undefined) {
+        throw new Error("カタログにテーブルのレコードがない");
+      }
+      const built = await buildIcebergTable({
+        directory,
+        table: BASIC_TABLE,
+        schema: BASIC_SCHEMA,
+        snapshot,
+        version: record.version,
+      });
+      const rows = await queryRecord(
+        record,
+        built.dataFiles.map((file) => file.file),
+        "count(*) AS count, sum(value) AS total",
+      );
+      const [row] = rows;
+      const files = await listOpfsFiles(directory);
+      const filesAfterReopen = files.filter((file) => file.path.endsWith(".parquet")).length;
+      await snapshot.close();
+      return {
+        beforeSegments,
+        beforeVersion,
+        afterSegments,
+        filesAfterReopen,
+        count: readNumber(row, "count"),
+        total: readNumber(row, "total"),
+        catalogVersion: record.version,
+      };
+    } finally {
+      await reopened.close();
+    }
+  } finally {
+    await store.close();
+  }
+}
+
+/**
+ * 保持数を超えた Iceberg のスナップショットが期限切れになるかを確かめるシナリオ
+ */
+async function snapshotExpiryScenario(): Promise<Record<string, unknown>> {
+  const directory = newDirectory("snapshot-expiry");
+  const catalogName = catalogNameOf(directory);
+  const store = await IcebergStore.open({
+    directory,
+    catalogName,
+    autoCommitIntervalMs: 0,
+    snapshotRetentionCount: 2,
+  });
+  let rawStore: Store | undefined;
+  try {
+    const table = await store.table(BASIC_TABLE, BASIC_SCHEMA);
+    for (let index = 1; index <= 3; index += 1) {
+      table.append({ id: index, value: index, name: `row${index}` });
+      await store.commit();
+    }
+    await store.compact();
+    table.append({ id: 4, value: 4, name: "row4" });
+    await store.commit();
+    await store.compact();
+
+    const catalog = await openCatalog(catalogName);
+    let currentVersion: number;
+    let expired3: boolean;
+    let expired4: boolean;
+    let retained5: number;
+    let currentCount: number;
+    let currentTotal: number;
+    let oldCount: number;
+    let oldTotal: number;
+    try {
+      const current = await catalog.load(BASIC_TABLE);
+      if (current === undefined) {
+        throw new Error("カタログの現在のレコードがない");
+      }
+      const oldRecord = await catalog.loadVersion(BASIC_TABLE, 5);
+      if (oldRecord === undefined) {
+        throw new Error("保持されるべき v5 がない");
+      }
+      currentVersion = current.version;
+      expired3 = (await catalog.loadVersion(BASIC_TABLE, 3)) === undefined;
+      expired4 = (await catalog.loadVersion(BASIC_TABLE, 4)) === undefined;
+      retained5 = oldRecord.version;
+
+      rawStore = await openConfiguredStore({ directory }, RAW_STORE_OPTIONS);
+      const rawSnapshot = await rawStore.snapshot();
+      try {
+        const currentFiles = await filesOfCatalogRecord(rawSnapshot, current);
+        const currentRows = await queryRecord(
+          current,
+          currentFiles,
+          "count(*) AS count, sum(value) AS total",
+        );
+        const [currentRow] = currentRows;
+        currentCount = readNumber(currentRow, "count");
+        currentTotal = readNumber(currentRow, "total");
+
+        const oldFiles = await filesOfCatalogRecord(rawSnapshot, oldRecord);
+        const oldRows = await queryRecord(
+          oldRecord,
+          oldFiles,
+          "count(*) AS count, sum(value) AS total",
+        );
+        const [oldRow] = oldRows;
+        oldCount = readNumber(oldRow, "count");
+        oldTotal = readNumber(oldRow, "total");
+      } finally {
+        await rawSnapshot.close();
+      }
+    } finally {
+      catalog.close();
+    }
+
+    // 期限切れのファイルはストアを閉じたときの GC で削除する。
+    // raw Store が開いていると GC がスキップされるため、先に閉じる
+    if (rawStore !== undefined) {
+      await rawStore.close();
+      rawStore = undefined;
+    }
+    await store.close();
+    const files = await listOpfsFiles(directory);
+    const parquetFiles = files.filter((file) => file.path.endsWith(".parquet")).length;
+
+    return {
+      currentVersion,
+      expired3,
+      expired4,
+      retained5,
+      parquetFiles,
+      currentCount,
+      currentTotal,
+      oldCount,
+      oldTotal,
+    };
+  } finally {
+    if (rawStore !== undefined) {
+      await rawStore.close();
+    }
+    await store.close();
+  }
+}
+
 /** シナリオの一覧 */
 const SCENARIOS: readonly {
   readonly name: string;
@@ -1677,6 +1967,9 @@ const SCENARIOS: readonly {
   { name: "catalog_compaction", run: catalogCompactionScenario },
   { name: "catalog_auto_compaction", run: catalogAutoCompactionScenario },
   { name: "auto_commit", run: autoCommitScenario },
+  { name: "rewrite", run: rewriteScenario },
+  { name: "crash_rewrite", run: crashRewriteScenario },
+  { name: "snapshot_expiry", run: snapshotExpiryScenario },
   { name: "auto_maintenance", run: autoMaintenanceScenario },
   { name: "crash_gc_open", run: crashGcOpenScenario },
   { name: "json_variant", run: jsonVariantScenario },

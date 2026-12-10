@@ -262,6 +262,31 @@ impl Engine {
         self.engine.is_compacting()
     }
 
+    /// 入力を残したまま、小さなセグメントをまとめて書き直す
+    ///
+    /// Iceberg のカタログを新しいスナップショットへ切り替えるまで、元のデータファイルを
+    /// 読める状態に保つために使う。
+    pub fn rewrite(&mut self) -> Result<bool, JsError> {
+        self.engine
+            .rewrite()
+            .map_err(|error| JsError::new(&error.to_string()))
+    }
+
+    /// 指定したパスを確定済みの一覧から外す。ファイルは削除しない
+    ///
+    /// I/O は行わず、ファイルの削除は呼び出し側の GC に任せる。
+    #[wasm_bindgen(js_name = removeSealed)]
+    pub fn remove_sealed(&mut self, paths: Vec<String>) -> Result<usize, JsError> {
+        self.engine.remove_sealed(&paths).map_err(js_error)
+    }
+
+    /// rewrite が残した元のセグメントを、一覧から外して削除を依頼する
+    ///
+    /// I/O は行わず、削除の Action を出力する。
+    pub fn finalize(&mut self, paths: Vec<String>) -> Result<usize, JsError> {
+        self.engine.finalize(&paths).map_err(js_error)
+    }
+
     /// 完了していない書き込みの合計バイト数を返す。
     #[wasm_bindgen(js_name = pendingIoBytes)]
     pub fn pending_io_bytes(&self) -> f64 {

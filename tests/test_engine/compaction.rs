@@ -664,3 +664,77 @@ fn automatic_compaction_does_not_rewrite_a_dominating_segment() {
         ["tables/clock/partition_ms=3600000/partition_start_ms=0/000000-000002.parquet"]
     );
 }
+
+/// rewrite は元のセグメントを確定済みの一覧に残し、出力だけを追加する。
+///
+/// Iceberg のカタログを新しいスナップショットへ切り替えるまで、元のデータファイルを
+/// 読める状態に保つための経路である。
+#[test]
+fn rewrite_keeps_inputs_and_adds_output_without_deleting() {
+    let (mut engine, mut storage) = engine_with_three_segments();
+    let inputs = engine.segments().to_vec();
+    let merged = "tables/clock/partition_ms=3600000/partition_start_ms=0/000000-000002.parquet";
+
+    assert!(!engine.is_compacting());
+    assert_eq!(engine.rewrite(), Ok(true));
+    assert!(engine.is_compacting());
+    // 進行中は、もう 1 つ始めることはない
+    assert_eq!(engine.rewrite(), Ok(false));
+
+    storage.run(&mut engine);
+    assert!(!engine.is_compacting());
+
+    // 出力が先頭に入り、元のセグメントは一覧に残る
+    let sealed = sealed_paths(&engine);
+    assert_eq!(sealed.len(), 4);
+    assert_eq!(sealed[0], merged);
+    for (index, input) in inputs.iter().enumerate() {
+        assert_eq!(sealed[index + 1], input.path);
+        assert!(storage.files.contains_key(&input.path));
+    }
+    assert!(storage.files.contains_key(merged));
+
+    let completed = notifications(&mut engine);
+    assert_eq!(completed.len(), 1);
+    let Notification::CompactionCompleted { segment, replaced } = &completed[0] else {
+        panic!("コンパクションの完了通知ではない");
+    };
+    assert_eq!(segment.path, merged);
+    assert_eq!(replaced, &inputs);
+
+    // 元のセグメントを削除する操作は依頼していない
+    assert!(engine.poll_action().is_none());
+    // 行は、元のセグメントの順に、すべて残っている
+    assert_eq!(read_values(&storage, merged), [0, 0, 1, 0, 1, 2]);
+}
+
+/// finalize は rewrite で残した元のセグメントを一覧から外し、削除を依頼する。
+#[test]
+fn finalize_removes_rewritten_inputs_after_publication() {
+    let (mut engine, mut storage) = engine_with_three_segments();
+    let inputs = engine.segments().to_vec();
+    let merged = "tables/clock/partition_ms=3600000/partition_start_ms=0/000000-000002.parquet";
+
+    assert_eq!(engine.rewrite(), Ok(true));
+    storage.run(&mut engine);
+    notifications(&mut engine);
+    assert_eq!(sealed_paths(&engine).len(), 4);
+
+    let paths = inputs
+        .iter()
+        .map(|segment| segment.path.clone())
+        .collect::<Vec<_>>();
+    assert_eq!(engine.finalize(&paths), Ok(3));
+    assert_eq!(sealed_paths(&engine), [merged]);
+    assert!(storage.files.contains_key(merged));
+
+    for input in &inputs {
+        let action = complete_next(&mut engine, &mut storage);
+        assert!(matches!(&action, Action::Delete { path, .. } if *path == input.path));
+    }
+    assert!(engine.poll_action().is_none());
+    for input in &inputs {
+        assert!(!storage.files.contains_key(&input.path));
+    }
+    assert!(storage.files.contains_key(merged));
+}
