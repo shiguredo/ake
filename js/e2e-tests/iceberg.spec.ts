@@ -148,8 +148,43 @@ test("Iceberg の仮想 FS 読み取りを一通り検証する", async ({ page,
   // 現在のスナップショットは 3 つのデータファイルを参照し、過去のバージョンは 1 つだけを参照する
   assert.equal(timeTravel.details["currentCount"], 3);
   assert.equal(timeTravel.details["olderCount"], 1);
-  assert.equal(timeTravel.details["historyLength"], 4);
+  // 保持するスナップショット数は 3 であり、現在のものも含めて 3 件になる
+  assert.equal(timeTravel.details["historyLength"], 3);
   assert.equal(timeTravel.details["metadataLogLength"], 2);
+  // カタログの一覧を取得でき、保持していない版はエラーで分かる
+  assert.deepEqual(timeTravel.details["tables"], ["events"]);
+  assert.deepEqual(timeTravel.details["versions"], [1, 2, 3]);
+  assert.equal(timeTravel.details["missingVersionError"], "SnapshotVersionNotFoundError");
+
+  const restartTimeTravel = scenarioOf(results, "restart_time_travel");
+  assertSucceeded(restartTimeTravel);
+  // コンパクションで 1 つになった現在のスナップショットを、開き直しても読める
+  assert.equal(restartTimeTravel.details["currentCount"], 1);
+  assert.equal(restartTimeTravel.details["currentRows"], 3);
+  // コンパクションの前の版は 2 つのファイルを参照しており、開き直しても読める
+  assert.equal(restartTimeTravel.details["olderCount"], 2);
+  assert.equal(restartTimeTravel.details["olderRows"], 2);
+
+  const snapshotCommitConflict = scenarioOf(results, "snapshot_commit_conflict");
+  assertSucceeded(snapshotCommitConflict);
+  // snapshot を開いたままの commit は、待たずにエラーになる
+  assert.equal(snapshotCommitConflict.details["rejected"], true);
+  assert.equal(snapshotCommitConflict.details["error"], "SnapshotOpenError");
+  // snapshot を閉じた後の commit は成功し、2 回目の追記まで公開される
+  assert.equal(snapshotCommitConflict.details["dataFiles"], 2);
+
+  const schemaMismatch = scenarioOf(results, "schema_mismatch");
+  assertSucceeded(schemaMismatch);
+  // 同じスキーマは開けて、違うスキーマは SchemaMismatchError になる
+  assert.equal(schemaMismatch.details["mismatchError"], "SchemaMismatchError");
+
+  const crossPartition = scenarioOf(results, "cross_partition");
+  assertSucceeded(crossPartition);
+  // パーティションをまたいだ追記も、前のパーティションのデータを失わない
+  assert.equal(crossPartition.details["dataFiles"], 2);
+  assert.equal(crossPartition.details["partitions"], 2);
+  assert.equal(crossPartition.details["count"], 2);
+  assert.equal(crossPartition.details["total"], 3);
 
   const autoCompaction = scenarioOf(results, "catalog_auto_compaction");
   assertSucceeded(autoCompaction);

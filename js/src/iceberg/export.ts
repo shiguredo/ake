@@ -11,16 +11,19 @@
 // パスの組み立ては src/partition_path.rs と同じ規則を、実験用にここへ写している。
 // 本体では、エンジンが持つパスをそのまま渡せるようにするべきである。
 
-import { numRows } from "../api/parquet.ts";
+import { readParquetFooter } from "../api/parquet.ts";
+import type { ParquetFooter } from "../api/parquet.ts";
 import type { JsonSchema } from "../json-types.ts";
 import type { Schema } from "../schema.ts";
 import type { SegmentInfo, Snapshot } from "../store.ts";
 import { writeManifest, writeManifestList } from "./manifest.ts";
-import type { ManifestDataFile } from "./manifest.ts";
+import type { ManifestColumnStatistics, ManifestDataFile } from "./manifest.ts";
 import { buildTableMetadata } from "./metadata.ts";
 import type { MetadataLogEntry, PartitionField, SnapshotHistoryEntry } from "./metadata.ts";
 import { buildIcebergJsonSchema, buildIcebergSchema } from "./schema.ts";
 import type { IcebergSchema } from "./schema.ts";
+
+export type { IcebergField, IcebergSchema } from "./schema.ts";
 
 /** Iceberg の metadata を組み立てるときに渡す内容 */
 export interface BuildIcebergOptions {
@@ -40,6 +43,8 @@ export interface BuildIcebergOptions {
   readonly history?: readonly SnapshotHistoryEntry[];
   /** 過去の metadata.json の履歴。古い順に並べる */
   readonly metadataLog?: readonly MetadataLogEntry[];
+  /** 前のスナップショットにあったデータファイルと、追加時の情報 */
+  readonly previousFiles?: ReadonlyMap<string, DataFileOrigin>;
 }
 
 /** JSON テーブルの Iceberg メタデータを組み立てるときに渡す内容 */
@@ -60,6 +65,8 @@ export interface BuildIcebergJsonOptions {
   readonly history?: readonly SnapshotHistoryEntry[];
   /** 過去の metadata.json の履歴。古い順に並べる */
   readonly metadataLog?: readonly MetadataLogEntry[];
+  /** 前のスナップショットにあったデータファイルと、追加時の情報 */
+  readonly previousFiles?: ReadonlyMap<string, DataFileOrigin>;
 }
 
 /** パーティションを表すカラムの名前 */
@@ -67,6 +74,37 @@ const PARTITION_COLUMN_NAME = "_ake_partition_start_ms";
 
 /** パーティション自体の field ID。partition spec の field ID と揃える */
 const PARTITION_FIELD_ID = 1000;
+
+/**
+ * ユーザーのスキーマに、パーティションを表すカラムを加えた Iceberg のスキーマを作る
+ *
+ * パーティションのカラムは、ユーザーのカラムの後ろに field ID を続けて置く。
+ * 同じスキーマで登録し直したかを確かめるためにも使う。
+ */
+export function icebergSchemaWithPartition(schema: IcebergSchema): IcebergSchema {
+  return {
+    ...schema,
+    fields: [
+      ...schema.fields,
+      {
+        id: schema.fields.length + 1,
+        name: PARTITION_COLUMN_NAME,
+        required: false,
+        type: "long",
+      },
+    ],
+  };
+}
+
+/** スカラーカラムのテーブルのスキーマを、パーティション列を含む Iceberg のスキーマにする */
+export function icebergSchemaForTable(schema: Schema): IcebergSchema {
+  return icebergSchemaWithPartition(buildIcebergSchema(schema));
+}
+
+/** JSON テーブルのスキーマを、パーティション列を含む Iceberg のスキーマにする */
+export function icebergSchemaForJson(schema: JsonSchema): IcebergSchema {
+  return icebergSchemaWithPartition(buildIcebergJsonSchema(schema));
+}
 
 /** Iceberg のデータファイル 1 つ分の情報 */
 export interface IcebergDataFile {
@@ -82,6 +120,14 @@ export interface IcebergDataFile {
   readonly partitionStartMs: number;
   /** DuckDB-Wasm に登録する File。OPFS から取得したスナップショットである */
   readonly file: File;
+  /** カラムの統計情報。求められない場合は `undefined` */
+  readonly statistics: ManifestColumnStatistics | undefined;
+  /** このスナップショットでの状態 */
+  readonly status: "added" | "existing";
+  /** ファイルが追加されたスナップショットの ID */
+  readonly addedSnapshotId: number;
+  /** ファイルが追加されたときの sequence number */
+  readonly dataSequenceNumber: number;
 }
 
 /** 組み立てた Iceberg テーブルの情報 */
@@ -140,6 +186,74 @@ export function segmentRelativePathOf(segment: SegmentInfo): string {
   return `tables/${segment.table}/partition_ms=${segment.partitionMs}/partition_start_ms=${segment.partitionStartMs}/${name}`;
 }
 
+/** Footer のキャッシュの上限。データファイルは書き換えないため、読んだ結果を使い回せる */
+const FOOTER_CACHE_LIMIT = 4096;
+
+/** 読み込んだ Footer。キーは OPFS 上の場所と、ファイルのバイト数である */
+const footerCache = new Map<string, ParquetFooter>();
+
+/**
+ * データファイルの Footer を読む
+ *
+ * データファイルは書き換えないため、一度読んだ Footer を使い回す。同じ場所に別の
+ * ファイルが書かれる可能性に備えて、バイト数もキーに含める。
+ */
+async function footerOf(
+  directory: string,
+  relativePath: string,
+  file: File,
+): Promise<ParquetFooter> {
+  const key = `${directory}/${relativePath}/${file.size}`;
+  const cached = footerCache.get(key);
+  if (cached !== undefined) {
+    return cached;
+  }
+  const footer = await readParquetFooter(file);
+  if (footerCache.size >= FOOTER_CACHE_LIMIT) {
+    const oldest = footerCache.keys().next().value;
+    if (oldest !== undefined) {
+      footerCache.delete(oldest);
+    }
+  }
+  footerCache.set(key, footer);
+  return footer;
+}
+
+/** Footer のカラムの統計を、Iceberg の field ID ごとの統計にする */
+function columnStatisticsOf(
+  footer: ParquetFooter,
+  schema: IcebergSchema,
+): ManifestColumnStatistics | undefined {
+  const fieldIds = new Map(schema.fields.map((field) => [field.name, field.id]));
+  const columnSizes = new Map<number, bigint>();
+  const valueCounts = new Map<number, bigint>();
+  const nullValueCounts = new Map<number, bigint>();
+  const lowerBounds = new Map<number, Uint8Array>();
+  const upperBounds = new Map<number, Uint8Array>();
+  for (const column of footer.columns) {
+    const id = fieldIds.get(column.name);
+    const { statistics } = column;
+    // パーティションのカラムと Variant のカラムには統計情報がない
+    if (id !== undefined && statistics !== undefined) {
+      columnSizes.set(id, BigInt(statistics.compressedBytes));
+      valueCounts.set(id, BigInt(statistics.numValues));
+      if (statistics.nullCount !== undefined) {
+        nullValueCounts.set(id, BigInt(statistics.nullCount));
+      }
+      if (statistics.minValue !== undefined) {
+        lowerBounds.set(id, statistics.minValue);
+      }
+      if (statistics.maxValue !== undefined) {
+        upperBounds.set(id, statistics.maxValue);
+      }
+    }
+  }
+  if (columnSizes.size === 0) {
+    return undefined;
+  }
+  return { columnSizes, valueCounts, nullValueCounts, lowerBounds, upperBounds };
+}
+
 /** 0 でない安全な整数のスナップショット ID を作る */
 function randomSnapshotId(): number {
   const values = crypto.getRandomValues(new Uint32Array(2));
@@ -149,17 +263,55 @@ function randomSnapshotId(): number {
   return id === 0 ? 1 : id;
 }
 
+/** データファイルが追加されたときの情報 */
+export interface DataFileOrigin {
+  /** ファイルが追加されたスナップショットの ID */
+  readonly addedSnapshotId: number;
+  /** ファイルが追加されたときの sequence number */
+  readonly dataSequenceNumber: number;
+}
+
+/** データファイルの、このスナップショットでの状態 */
+export interface DataFileState extends DataFileOrigin {
+  /** このスナップショットで追加されたか、以前からあるか */
+  readonly status: "added" | "existing";
+}
+
+/**
+ * データファイルの状態を、前のスナップショットの一覧と突き合わせて決める
+ *
+ * 前のスナップショットに同じファイルがあれば、追加時の情報を引き継いで既存のファイルと
+ * する。なければ、このスナップショットで追加されたファイルとする。
+ */
+export function dataFileStateOf(
+  previousFiles: ReadonlyMap<string, DataFileOrigin> | undefined,
+  relativePath: string,
+  version: number,
+  snapshotId: number,
+): DataFileState {
+  const previous = previousFiles?.get(relativePath);
+  if (previous !== undefined) {
+    return {
+      status: "existing",
+      addedSnapshotId: previous.addedSnapshotId,
+      dataSequenceNumber: previous.dataSequenceNumber,
+    };
+  }
+  return { status: "added", addedSnapshotId: snapshotId, dataSequenceNumber: version };
+}
+
 /** Iceberg のスキーマとスナップショットからメタデータを組み立てる */
 interface BuildFromSchemaOptions {
   readonly directory: string;
   readonly table: string;
   readonly snapshot: Snapshot;
   readonly version: number;
-  readonly formatVersion: 3;
   readonly icebergSchema: IcebergSchema;
   readonly tableUuid: string;
   readonly history: readonly SnapshotHistoryEntry[];
   readonly metadataLog: readonly MetadataLogEntry[];
+  /** 前のスナップショットにあったデータファイルと、追加時の情報 */
+  readonly previousFiles?: ReadonlyMap<string, DataFileOrigin>;
 }
 
 async function buildFromSchema(options: BuildFromSchemaOptions): Promise<IcebergTableData> {
@@ -176,11 +328,14 @@ async function buildFromSchema(options: BuildFromSchemaOptions): Promise<Iceberg
     });
 
   const dataFiles: IcebergDataFile[] = [];
+  const snapshotId = randomSnapshotId();
   for (const segment of segments) {
     const file = await options.snapshot.getFile(segment);
-    // 起動時に復旧したセグメントは行数が分からない。Parquet の Footer から読む
-    const recordCount = segment.rows ?? BigInt(await numRows(file));
     const relativePath = segmentRelativePathOf(segment);
+    const footer = await footerOf(options.directory, relativePath, file);
+    const state = dataFileStateOf(options.previousFiles, relativePath, options.version, snapshotId);
+    // 起動時に復旧したセグメントは行数が分からない。Parquet の Footer から読む
+    const recordCount = segment.rows ?? BigInt(footer.numRows);
     dataFiles.push({
       path: `opfs://${options.directory}/${relativePath}`,
       relativePath,
@@ -188,17 +343,33 @@ async function buildFromSchema(options: BuildFromSchemaOptions): Promise<Iceberg
       recordCount,
       partitionStartMs: segment.partitionStartMs,
       file,
+      statistics: columnStatisticsOf(footer, options.icebergSchema),
+      status: state.status,
+      addedSnapshotId: state.addedSnapshotId,
+      dataSequenceNumber: state.dataSequenceNumber,
     });
   }
   const manifestFiles: ManifestDataFile[] = dataFiles.map((file) => ({
+    status: file.status,
+    addedSnapshotId: file.addedSnapshotId,
+    dataSequenceNumber: file.dataSequenceNumber,
     path: file.path,
     sizeInBytes: file.sizeInBytes,
     recordCount: file.recordCount,
     partitionStartMs: BigInt(file.partitionStartMs),
+    statistics: file.statistics,
   }));
   const rowCount = dataFiles.reduce((total, file) => total + file.recordCount, 0n);
-
-  const snapshotId = randomSnapshotId();
+  const addedFiles = dataFiles.filter((file) => file.status === "added");
+  const existingFiles = dataFiles.filter((file) => file.status === "existing");
+  const addedRowCount = addedFiles.reduce((total, file) => total + file.recordCount, 0n);
+  const addedFileSize = addedFiles.reduce((total, file) => total + file.sizeInBytes, 0n);
+  const existingRowCount = existingFiles.reduce((total, file) => total + file.recordCount, 0n);
+  // データファイルがない場合は、このスナップショットの sequence number を使う
+  const minSequenceNumber = dataFiles.reduce(
+    (minimum, file) => Math.min(minimum, file.dataSequenceNumber),
+    options.version,
+  );
   const timestampMs = Date.now();
   const { tableUuid } = options;
   const tableLocation = `opfs://${options.directory}/tables/${options.table}`;
@@ -209,18 +380,7 @@ async function buildFromSchema(options: BuildFromSchemaOptions): Promise<Iceberg
   const manifestListPath = `${tableLocation}/metadata/${manifestListFileName}`;
 
   const partitionColumnId = options.icebergSchema.fields.length + 1;
-  const icebergSchema: IcebergSchema = {
-    ...options.icebergSchema,
-    fields: [
-      ...options.icebergSchema.fields,
-      {
-        id: partitionColumnId,
-        name: PARTITION_COLUMN_NAME,
-        required: false,
-        type: "long",
-      },
-    ],
-  };
+  const icebergSchema = icebergSchemaWithPartition(options.icebergSchema);
   const partitionField: PartitionField = {
     sourceId: partitionColumnId,
     fieldId: PARTITION_FIELD_ID,
@@ -251,16 +411,17 @@ async function buildFromSchema(options: BuildFromSchemaOptions): Promise<Iceberg
     snapshotId,
     sequenceNumber: options.version,
     files: manifestFiles,
-    formatVersion: options.formatVersion,
   });
   const manifestListBytes = writeManifestList({
     snapshotId,
     sequenceNumber: options.version,
     manifestPath,
     manifestLength: manifestBytes.length,
-    fileCount: manifestFiles.length,
-    rowCount,
-    formatVersion: options.formatVersion,
+    addedDataFiles: addedFiles.length,
+    existingDataFiles: existingFiles.length,
+    addedRows: addedRowCount,
+    existingRows: existingRowCount,
+    minSequenceNumber,
   });
   const metadataBytes = new TextEncoder().encode(
     JSON.stringify(
@@ -275,10 +436,12 @@ async function buildFromSchema(options: BuildFromSchemaOptions): Promise<Iceberg
         manifestListPath,
         files: manifestFiles,
         rowCount,
+        addedFileCount: addedFiles.length,
+        addedRowCount,
+        addedFileSize,
         partitionField,
         history: options.history,
         metadataLog: options.metadataLog,
-        formatVersion: options.formatVersion,
       }),
       undefined,
       2,
@@ -305,11 +468,11 @@ export function buildIcebergTable(options: BuildIcebergOptions): Promise<Iceberg
     table: options.table,
     snapshot: options.snapshot,
     version: options.version ?? 1,
-    formatVersion: 3,
     icebergSchema: buildIcebergSchema(options.schema),
     tableUuid: options.tableUuid ?? crypto.randomUUID(),
     history: options.history ?? [],
     metadataLog: options.metadataLog ?? [],
+    ...(options.previousFiles === undefined ? {} : { previousFiles: options.previousFiles }),
   });
 }
 
@@ -320,11 +483,11 @@ export function buildIcebergJsonTable(options: BuildIcebergJsonOptions): Promise
     table: options.table,
     snapshot: options.snapshot,
     version: options.version ?? 1,
-    formatVersion: 3,
     icebergSchema: buildIcebergJsonSchema(options.jsonSchema),
     tableUuid: options.tableUuid ?? crypto.randomUUID(),
     history: options.history ?? [],
     metadataLog: options.metadataLog ?? [],
+    ...(options.previousFiles === undefined ? {} : { previousFiles: options.previousFiles }),
   });
 }
 

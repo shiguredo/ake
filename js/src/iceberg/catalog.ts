@@ -19,6 +19,10 @@ export interface CatalogDataFile {
   readonly sizeInBytes: string;
   /** ファイルの行数。IndexedDB で扱いやすいよう文字列にする */
   readonly recordCount: string;
+  /** ファイルが追加されたスナップショットの ID。古い記録にはない */
+  readonly addedSnapshotId?: number;
+  /** ファイルが追加されたときの sequence number。古い記録にはない */
+  readonly dataSequenceNumber?: number;
 }
 
 /** IndexedDB に保存するテーブル 1 つ分の情報 */
@@ -62,6 +66,8 @@ export function toCatalogRecord(table: IcebergTableData): CatalogRecord {
       relativePath: file.relativePath,
       sizeInBytes: file.sizeInBytes.toString(),
       recordCount: file.recordCount.toString(),
+      addedSnapshotId: file.addedSnapshotId,
+      dataSequenceNumber: file.dataSequenceNumber,
     })),
   };
 }
@@ -118,6 +124,48 @@ function requestResult<Value>(request: IDBRequest<Value>): Promise<Value> {
     "error",
     () => {
       reject(request.error ?? new Error("indexeddb request failed"));
+    },
+    { once: true },
+  );
+  return promise;
+}
+
+/**
+ * IndexedDB のデータベースを開く
+ *
+ * ほかのタブが古い接続を閉じるまで待ち続けると、どちらのタブも進めなくなる。
+ * 更新が妨げられている場合は、待たずにエラーにする。
+ */
+function openDatabase(request: IDBOpenDBRequest, name: string): Promise<IDBDatabase> {
+  const { promise, resolve, reject } = Promise.withResolvers<IDBDatabase>();
+  let settled = false;
+  request.addEventListener(
+    "success",
+    () => {
+      const database = request.result;
+      if (settled) {
+        // 待つのをやめた後に開けた接続は使わないため、そのまま閉じる
+        database.close();
+        return;
+      }
+      settled = true;
+      resolve(database);
+    },
+    { once: true },
+  );
+  request.addEventListener(
+    "error",
+    () => {
+      settled = true;
+      reject(request.error ?? new Error(`indexeddb open failed: name=${name}`));
+    },
+    { once: true },
+  );
+  request.addEventListener(
+    "blocked",
+    () => {
+      settled = true;
+      reject(new Error(`indexeddb open is blocked by another connection: name=${name}`));
     },
     { once: true },
   );
@@ -197,7 +245,12 @@ export class IcebergCatalog {
       },
       { once: true },
     );
-    const database = await requestResult(request);
+    const database = await openDatabase(request, name);
+    // ほかのタブがデータベースを更新しようとしたら、この接続を閉じて邪魔をしない。
+    // 閉じた後の操作は失敗するため、呼び出し側は開き直す
+    database.addEventListener("versionchange", () => {
+      database.close();
+    });
     return new IcebergCatalog(database);
   }
 

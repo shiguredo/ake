@@ -68,6 +68,16 @@ export class AvroBuffer {
     this.writeLong(0n);
   }
 
+  /** Avro の array を書き始める。要素は呼び出し側が続けて書く */
+  writeArrayStart(count: number): void {
+    this.writeLong(BigInt(count));
+  }
+
+  /** Avro の array を書き終える。要素のあとに 0 を書く */
+  writeArrayEnd(): void {
+    this.writeLong(0n);
+  }
+
   /** 書き込んだ内容をバイト列にする */
   toUint8Array(): Uint8Array {
     return Uint8Array.from(this.#bytes);

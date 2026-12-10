@@ -5,7 +5,14 @@
 //
 // 低レベル API は `@shiguredo/ake/api` にある。通常は、このエントリの Store を使う。
 
-export { IcebergStore as Store } from "./iceberg/store.ts";
+export {
+  IcebergStore as Store,
+  SchemaMismatchError,
+  SnapshotOpenError,
+  SnapshotVersionNotFoundError,
+  UnpublishedSegmentsError,
+} from "./iceberg/store.ts";
+export { UnsupportedIcebergFormatError } from "./iceberg/metadata.ts";
 export type { IcebergSnapshot, IcebergStoreOptions as StoreOptions } from "./iceberg/store.ts";
 export type { CatalogRecord } from "./iceberg/catalog.ts";
 export { isStoreRetentionConflictError } from "./store.ts";
@@ -15,6 +22,7 @@ export type {
   RetentionDropFailed,
   SegmentInfo,
   Snapshot,
+  StorageFailure,
 } from "./store.ts";
 export type { StorageStatus } from "./persistence.ts";
 export type { RetentionOptions } from "./retention.ts";

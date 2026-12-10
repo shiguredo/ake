@@ -61,14 +61,64 @@ export interface TableMetadataInput {
   readonly files: readonly ManifestDataFile[];
   /** スナップショットに含まれる行数の合計 */
   readonly rowCount: bigint;
+  /** このスナップショットで追加されたデータファイルの数 */
+  readonly addedFileCount: number;
+  /** このスナップショットで追加された行数の合計 */
+  readonly addedRowCount: bigint;
+  /** このスナップショットで追加されたデータファイルの合計バイト数 */
+  readonly addedFileSize: bigint;
   /** identity partition の定義 */
   readonly partitionField: PartitionField;
   /** 保持している過去のスナップショットの履歴。古い順に並べる */
   readonly history?: readonly SnapshotHistoryEntry[];
   /** 過去の metadata.json の履歴。古い順に並べる */
   readonly metadataLog?: readonly MetadataLogEntry[];
-  /** Iceberg の format version。3 のみ対応する */
-  readonly formatVersion?: 3;
+}
+
+/** 対応していない Iceberg の format version の metadata.json を読んだ */
+export class UnsupportedIcebergFormatError extends Error {
+  constructor(actual: unknown) {
+    super(`unsupported iceberg format version: expected=3, actual=${String(actual)}`);
+    this.name = "UnsupportedIcebergFormatError";
+  }
+}
+
+/**
+ * metadata.json の format version が 3 であることを確かめる
+ *
+ * Ake は Iceberg v3 のテーブルだけを書く。v2 以前のテーブルを v3 として解釈すると、
+ * 存在しないフィールドを読んだり、意味の違う値を読んだりするため、読み込んだ時点で拒否する。
+ */
+export function assertIcebergFormatVersion(metadata: Record<string, unknown>): void {
+  const version = metadata["format-version"];
+  if (version !== 3) {
+    throw new UnsupportedIcebergFormatError(version);
+  }
+}
+
+/**
+ * スナップショットの履歴を、重複を除いて指定した件数まで切り詰める
+ *
+ * 同じ snapshot-id が複数回現れた場合は、最初に現れたものだけを残す。履歴は古い順に
+ * 並んでいるものとし、末尾の keep 件を返す。現在のスナップショットはこの履歴に含めず、
+ * 呼び出し側が別に加える。
+ */
+export function trimSnapshotHistory(
+  history: readonly SnapshotHistoryEntry[],
+  keep: number,
+): SnapshotHistoryEntry[] {
+  const seen = new Set<number>();
+  const unique: SnapshotHistoryEntry[] = [];
+  for (const entry of history) {
+    if (!seen.has(entry.snapshotId)) {
+      seen.add(entry.snapshotId);
+      unique.push(entry);
+    }
+  }
+  if (keep <= 0) {
+    return [];
+  }
+  return unique.slice(-keep);
 }
 
 /** metadata.json の値を作る */
@@ -79,9 +129,9 @@ export function buildTableMetadata(input: TableMetadataInput): Record<string, un
   // summary の値は、Iceberg の仕様ではすべて文字列である
   const summary: Record<string, string> = {
     operation: "append",
-    "added-data-files": fileCount,
-    "added-records": input.rowCount.toString(),
-    "added-files-size": totalFilesSize.toString(),
+    "added-data-files": String(input.addedFileCount),
+    "added-records": input.addedRowCount.toString(),
+    "added-files-size": input.addedFileSize.toString(),
     "total-data-files": fileCount,
     "total-records": input.rowCount.toString(),
     "total-files-size": totalFilesSize.toString(),
@@ -105,7 +155,8 @@ export function buildTableMetadata(input: TableMetadataInput): Record<string, un
   };
 
   return {
-    "format-version": input.formatVersion ?? 3,
+    // Ake は Iceberg v3 のテーブルだけを書く
+    "format-version": 3,
     "table-uuid": input.tableUuid,
     location: input.location,
     "last-sequence-number": input.sequenceNumber,

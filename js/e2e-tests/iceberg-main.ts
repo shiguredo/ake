@@ -11,6 +11,11 @@
 
 import type { JsonSchema, Schema, Table } from "@shiguredo/ake";
 import {
+  SchemaMismatchError,
+  SnapshotOpenError,
+  SnapshotVersionNotFoundError,
+} from "@shiguredo/ake";
+import {
   IcebergStore,
   Store,
   openConfiguredStore,
@@ -1632,6 +1637,242 @@ async function autoCommitScenario(): Promise<Record<string, unknown>> {
 }
 
 /**
+ * 開き直しても、コンパクションの前のスナップショットを読めるかを確かめるシナリオ
+ *
+ * コンパクションは、書き換えた出力を新しいスナップショットとして公開した後も、保持している
+ * 過去の版のために入力のファイルを残す。起動時の復旧が入力を削除すると、過去の版が参照する
+ * ファイルが消えるため、カタログが参照するファイルは復旧でも残す。
+ */
+async function restartTimeTravelScenario(): Promise<Record<string, unknown>> {
+  const directory = newDirectory("restart-time-travel");
+  const catalogName = catalogNameOf(directory);
+  const options = {
+    directory,
+    catalogName,
+    autoCommitIntervalMs: 0,
+    autoCompactMinSegments: 0,
+    snapshotRetentionCount: 3,
+  };
+  const store = await IcebergStore.open(options);
+  let currentVersion: number;
+  try {
+    const table = await store.table(BASIC_TABLE, BASIC_SCHEMA);
+    for (let index = 1; index <= 3; index += 1) {
+      table.append({ id: index, value: index, name: `row${index}` });
+      await store.commit();
+    }
+    // 3 つのセグメントを 1 つにまとめる。書き換える前のファイルは、過去の版が参照する
+    await store.compact();
+    const current = await store.snapshot();
+    try {
+      const record = current.records.get(BASIC_TABLE);
+      if (record === undefined) {
+        throw new Error("カタログにテーブルのレコードがない");
+      }
+      if (record.dataFiles.length !== 1) {
+        throw new Error(
+          `コンパクション後のデータファイル数が想定と違う: actual=${record.dataFiles.length}`,
+        );
+      }
+      currentVersion = record.version;
+    } finally {
+      await current.close();
+    }
+  } finally {
+    await store.close();
+  }
+
+  // 開き直す。復旧で、過去の版が参照するファイルが削除されていてはならない
+  const reopened = await IcebergStore.open(options);
+  try {
+    await reopened.table(BASIC_TABLE, BASIC_SCHEMA);
+
+    // 現在のスナップショットは、コンパクションで 1 つになったファイルを参照する
+    const current = await reopened.snapshot();
+    let currentCount: number;
+    let currentRows: number;
+    try {
+      const record = current.records.get(BASIC_TABLE);
+      if (record === undefined) {
+        throw new Error("現在のスナップショットにレコードがない");
+      }
+      currentCount = record.dataFiles.length;
+      const files = await Promise.all(current.segments.map((segment) => current.getFile(segment)));
+      const rows = await queryRecord(record, files, "count(*) AS count");
+      currentRows = readNumber(rows[0], "count");
+    } finally {
+      await current.close();
+    }
+
+    // 過去の版は、コンパクションの前のファイルを参照する。読めなければ、復旧で消えている
+    const older = await reopened.snapshot(2);
+    let olderCount: number;
+    let olderRows: number;
+    try {
+      const record = older.records.get(BASIC_TABLE);
+      if (record === undefined) {
+        throw new Error("過去のスナップショットにレコードがない");
+      }
+      olderCount = record.dataFiles.length;
+      const files = await Promise.all(older.segments.map((segment) => older.getFile(segment)));
+      const rows = await queryRecord(record, files, "count(*) AS count");
+      olderRows = readNumber(rows[0], "count");
+    } finally {
+      await older.close();
+    }
+
+    return { currentVersion, currentCount, currentRows, olderCount, olderRows };
+  } finally {
+    await reopened.close();
+  }
+}
+
+/**
+ * snapshot を開いたまま commit すると、待たずにエラーになるかを確かめるシナリオ
+ *
+ * カタログの排他ロックは、同じタブが保持している共有ロックも待つ。待つと自分では
+ * 閉じられないまま止まるため、commit はすぐにエラーを返す。
+ */
+async function snapshotCommitConflictScenario(): Promise<Record<string, unknown>> {
+  const directory = newDirectory("snapshot-commit");
+  const store = await IcebergStore.open({
+    directory,
+    autoCommitIntervalMs: 0,
+    autoCompactMinSegments: 0,
+  });
+  try {
+    const table = await store.table(BASIC_TABLE, BASIC_SCHEMA);
+    table.append({ id: 1, value: 1, name: "row1" });
+    await store.commit();
+
+    const snapshot = await store.snapshot();
+    let commitError: string | undefined;
+    try {
+      await store.commit();
+    } catch (error) {
+      // 専用のエラーで、開いている snapshot を閉じれば再試行できることが分かる
+      commitError = error instanceof SnapshotOpenError ? "SnapshotOpenError" : errorMessage(error);
+    } finally {
+      await snapshot.close();
+    }
+
+    // snapshot を閉じた後は、commit できる
+    table.append({ id: 2, value: 2, name: "row2" });
+    await store.commit();
+    const after = await store.snapshot();
+    try {
+      const record = after.records.get(BASIC_TABLE);
+      if (record === undefined) {
+        throw new Error("カタログにテーブルのレコードがない");
+      }
+      return {
+        rejected: commitError !== undefined,
+        error: commitError ?? "",
+        dataFiles: record.dataFiles.length,
+      };
+    } finally {
+      await after.close();
+    }
+  } finally {
+    await store.close();
+  }
+}
+
+/**
+ * カタログに保存しているスキーマと違うスキーマで、同じテーブルを開けないことを確かめる
+ *
+ * Iceberg のスキーマは field ID でカラムを識別するため、違うスキーマを受け入れると、
+ * 過去のデータを誤って読むことになる。
+ */
+async function schemaMismatchScenario(): Promise<Record<string, unknown>> {
+  const directory = newDirectory("schema-mismatch");
+  const catalogName = catalogNameOf(directory);
+  const store = await IcebergStore.open({
+    directory,
+    catalogName,
+    autoCommitIntervalMs: 0,
+    autoCompactMinSegments: 0,
+  });
+  try {
+    const table = await store.table(BASIC_TABLE, BASIC_SCHEMA);
+    table.append({ id: 1, value: 1, name: "row1" });
+    await store.commit();
+  } finally {
+    await store.close();
+  }
+
+  const reopened = await IcebergStore.open({
+    directory,
+    catalogName,
+    autoCommitIntervalMs: 0,
+    autoCompactMinSegments: 0,
+  });
+  try {
+    // 同じスキーマなら開ける
+    await reopened.table(BASIC_TABLE, BASIC_SCHEMA);
+    let mismatchError = "none";
+    try {
+      // 型を変えたスキーマは拒否される
+      await reopened.table(BASIC_TABLE, { id: "int64", value: "float64", name: "string" });
+    } catch (error) {
+      mismatchError = error instanceof SchemaMismatchError ? "SchemaMismatchError" : "unknown";
+    }
+    return { mismatchError };
+  } finally {
+    await reopened.close();
+  }
+}
+
+/**
+ * パーティションをまたいで追記しても、前のパーティションのデータが消えないかを確かめる
+ *
+ * 連番はテーブルとパーティションの組で数える。書き換えの出力かどうかの判定に
+ * パーティションを含めないと、新しいパーティションの小さな連番が前のパーティションの
+ * 範囲に含まれて、新しいデータを削除してしまう。
+ */
+async function crossPartitionScenario(): Promise<Record<string, unknown>> {
+  const directory = newDirectory("cross-partition");
+  const partitionMs = 1000;
+  const store = await IcebergStore.open({
+    directory,
+    autoCommitIntervalMs: 0,
+    autoCompactMinSegments: 0,
+    partitionMs,
+  });
+  try {
+    const table = await store.table(BASIC_TABLE, BASIC_SCHEMA);
+    table.append({ id: 1, value: 1, name: "row1" });
+    await store.commit();
+    // パーティションの幅を 1 秒にしているため、2 秒以上待てば次のパーティションへ移る
+    await sleep(partitionMs * 2 + 100);
+    table.append({ id: 2, value: 2, name: "row2" });
+    await store.commit();
+
+    const snapshot = await store.snapshot();
+    try {
+      const record = snapshot.records.get(BASIC_TABLE);
+      if (record === undefined) {
+        throw new Error("カタログにテーブルのレコードがない");
+      }
+      const segments = snapshot.segments.filter((segment) => segment.table === BASIC_TABLE);
+      const files = await Promise.all(segments.map((segment) => snapshot.getFile(segment)));
+      const rows = await queryRecord(record, files, "count(*) AS count, sum(value) AS total");
+      return {
+        dataFiles: record.dataFiles.length,
+        segments: segments.length,
+        partitions: new Set(segments.map((segment) => segment.partitionStartMs)).size,
+        count: readNumber(rows[0], "count"),
+        total: readNumber(rows[0], "total"),
+      };
+    } finally {
+      await snapshot.close();
+    }
+  } finally {
+    await store.close();
+  }
+}
+
+/**
  * セグメント数が増えると、自動メンテナンスでコンパクションされるかを確かめるシナリオ
  */
 async function autoMaintenanceScenario(): Promise<Record<string, unknown>> {
@@ -1995,7 +2236,28 @@ async function snapshotTimeTravelScenario(): Promise<Record<string, unknown>> {
       await older.close();
     }
 
-    return { currentCount, olderCount, historyLength, metadataLogLength };
+    // カタログの一覧と、保持していない版の指定
+    const tables = await store.tables();
+    const versions = await store.versions(BASIC_TABLE);
+    let missingVersionError: string;
+    try {
+      const missing = await store.snapshot(99);
+      await missing.close();
+      missingVersionError = "none";
+    } catch (error) {
+      missingVersionError =
+        error instanceof SnapshotVersionNotFoundError ? "SnapshotVersionNotFoundError" : "unknown";
+    }
+
+    return {
+      currentCount,
+      olderCount,
+      historyLength,
+      metadataLogLength,
+      tables: [...tables],
+      versions: [...versions],
+      missingVersionError,
+    };
   } finally {
     await store.close();
   }
@@ -2008,6 +2270,10 @@ const SCENARIOS: readonly {
 }[] = [
   { name: "basic", run: basicScenario },
   { name: "snapshot_time_travel", run: snapshotTimeTravelScenario },
+  { name: "restart_time_travel", run: restartTimeTravelScenario },
+  { name: "snapshot_commit_conflict", run: snapshotCommitConflictScenario },
+  { name: "schema_mismatch", run: schemaMismatchScenario },
+  { name: "cross_partition", run: crossPartitionScenario },
   { name: "multi_segment", run: multiSegmentScenario },
   { name: "all_types", run: allTypesScenario },
   { name: "empty_table", run: emptyTableScenario },
