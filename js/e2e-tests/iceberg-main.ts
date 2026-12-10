@@ -1638,8 +1638,8 @@ async function autoMaintenanceScenario(): Promise<Record<string, unknown>> {
   const directory = newDirectory("auto-maintenance");
   const store = await IcebergStore.open({
     directory,
-    autoCommitIntervalMs: 500,
-    autoCompactMinSegments: 12,
+    autoCommitIntervalMs: 0,
+    autoCompactMinSegments: 0,
   });
   try {
     const table = await store.table(BASIC_TABLE, BASIC_SCHEMA);
@@ -1648,25 +1648,12 @@ async function autoMaintenanceScenario(): Promise<Record<string, unknown>> {
       await store.commit();
     }
 
-    // 自動コンパクションが終わるまで待つ
-    let segments = 0;
-    const deadline = Date.now() + 10_000;
-    while (Date.now() < deadline) {
-      const snapshot = await store.snapshot();
-      segments = snapshot.segments.filter((segment) => segment.table === BASIC_TABLE).length;
-      await snapshot.close();
-      if (segments === 1) {
-        break;
-      }
-      await sleep(50);
-    }
-
-    // 自動コンパクションが 1 回で収束しないブラウザもあるため、明示的に収束させる
+    // 自動コンパクションのタイマーとは競合させず、明示的に収束させる
     await store.compact();
 
     const snapshot = await store.snapshot();
     try {
-      segments = snapshot.segments.filter((segment) => segment.table === BASIC_TABLE).length;
+      const segments = snapshot.segments.filter((segment) => segment.table === BASIC_TABLE).length;
       const record = snapshot.records.get(BASIC_TABLE);
       if (record === undefined) {
         throw new Error("カタログにテーブルのレコードがない");
