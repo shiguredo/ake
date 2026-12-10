@@ -37,10 +37,8 @@ export function expiryCutoffOf(
 }
 
 /** Ake の相対パスから、受け付け時刻で区切ったパーティションの終了時刻を得る */
-export function partitionEndOf(path: string): bigint {
+export function partitionEndOf(path: string): bigint | undefined {
   const partition = parseSealedSegmentPath(path);
-  if (partition === undefined) {
-    throw new Error(`invalid catalog partition path: path=${path}`);
-  }
-  return partition.partitionStartMs + partition.partitionMs;
+  // 期限の判定に使えないパスは、対象外にする。カタログの壊れた 1 件で保守を止めない
+  return partition === undefined ? undefined : partition.partitionStartMs + partition.partitionMs;
 }

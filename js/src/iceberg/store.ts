@@ -91,6 +91,9 @@ const DEFAULT_MAINTENANCE_INTERVAL_MS = 5000;
  */
 const openCatalogReadLocks = new Map<string, number>();
 
+/** このタブで開いている IcebergStore のカタログ名 */
+const openCatalogNames = new Set<string>();
+
 /**
  * カタログの読み取りロックを取得する
  *
@@ -187,6 +190,10 @@ export class IcebergStore {
   readonly #retention: RetentionOptions | undefined;
   /** 期限切れに見えるが、エンジンの起動時はまだ削除しないデータ */
   readonly startupExpiryCandidates: StartupExpiryCandidates;
+  /** 正規化済みの保持期間。指定していない場合は undefined */
+  get retention(): RetentionOptions | undefined {
+    return this.#retention;
+  }
   /** このストアで登録したテーブル */
   readonly #tables = new Map<string, RegisteredTable>();
   /** 閉じていない snapshot が保持しているカタログの読み取りロックの解放関数 */
@@ -252,11 +259,21 @@ export class IcebergStore {
       throw new RangeError("snapshotRetentionCount must be a positive safe integer");
     }
     const catalogName = options.catalogName ?? defaultCatalogName(options.directory);
+    if (openCatalogNames.has(catalogName)) {
+      throw new Error(`store is already open in this tab: catalog=${catalogName}`);
+    }
     const lock = catalogLockName(catalogName);
     if (hasOpenCatalogReadLock(lock)) {
       throw new SnapshotOpenError("open");
     }
-    const release = await acquireWriteLock(lock);
+    openCatalogNames.add(catalogName);
+    let release: (() => Promise<void>) | undefined;
+    try {
+      release = await acquireWriteLock(lock);
+    } catch (error) {
+      openCatalogNames.delete(catalogName);
+      throw error;
+    }
     let catalog: IcebergCatalog | undefined;
     let store: Store | undefined;
     try {
@@ -294,6 +311,7 @@ export class IcebergStore {
       icebergStore.#startAutoCommit();
       return icebergStore;
     } catch (error) {
+      openCatalogNames.delete(catalogName);
       try {
         await store?.close();
       } finally {
@@ -301,7 +319,7 @@ export class IcebergStore {
       }
       throw error;
     } finally {
-      await release();
+      await release?.();
     }
   }
 
@@ -434,6 +452,11 @@ export class IcebergStore {
       }
       this.#lastCommitError = undefined;
     } catch (error) {
+      // スナップショットを開いているだけの場合は、次の周期に回す。失敗ではない
+      if (error instanceof SnapshotOpenError) {
+        this.#lastCommitError = undefined;
+        return;
+      }
       // 次の周期で再試行する。失敗は利用者へ知らせる
       this.#reportCommitError(error);
     } finally {
@@ -638,18 +661,24 @@ export class IcebergStore {
       const deadline = expiryCutoffOf(retention, table, clock);
       const current = deadline === undefined ? undefined : await this.#catalog.load(table);
       if (deadline !== undefined && current !== undefined) {
-        const expired = (file: { readonly relativePath: string }): boolean =>
-          partitionEndOf(file.relativePath) <= deadline;
+        const expired = (file: { readonly relativePath: string }): boolean => {
+          const end = partitionEndOf(file.relativePath);
+          // 期限切れの判定に使えないパスは、対象から外して保守を止めない
+          return end !== undefined && end <= deadline;
+        };
+        const versions = await this.#catalog.listVersions(table);
+        // 書き直しでパスが変わった過去版も、同じ期限切れパーティションを参照していれば外す。
+        // 現行版から期限切れファイルが消えている場合でも、過去版だけを外せるようにする。
+        const irrelevant = new Set(
+          versions
+            .filter((record) => record.dataFiles.some(expired))
+            .map((record) => record.version),
+        );
+        if (irrelevant.size > 0) {
+          expiredByAge.set(table, irrelevant);
+        }
         const removed = new Set(current.dataFiles.filter(expired).map((file) => file.relativePath));
         if (removed.size > 0) {
-          const versions = await this.#catalog.listVersions(table);
-          // 書き直しでパスが変わった過去版も、同じ期限切れパーティションを参照していれば外す。
-          const irrelevant = new Set(
-            versions
-              .filter((record) => record.dataFiles.some(expired))
-              .map((record) => record.version),
-          );
-          expiredByAge.set(table, irrelevant);
           const retained = this.#previousVersions(
             versions.filter((record) => !irrelevant.has(record.version)),
           );
@@ -657,7 +686,7 @@ export class IcebergStore {
         }
       }
     }
-    if (records.length > 0 || expiredSegments.size > 0) {
+    if (records.length > 0 || expiredByAge.size > 0 || expiredSegments.size > 0) {
       await this.#publishAndExpire(records, expiredByAge, expiredSegments);
     }
   }
@@ -1083,6 +1112,7 @@ export class IcebergStore {
         }
       } finally {
         this.#catalog.close();
+        openCatalogNames.delete(this.#catalogName);
       }
     }
   }
@@ -1108,7 +1138,8 @@ async function startupExpiryCandidatesOf(
     if (record !== undefined && age !== undefined) {
       const deadline = bootWall - BigInt(age);
       for (const file of record.dataFiles) {
-        if (partitionEndOf(file.relativePath) <= deadline) {
+        const end = partitionEndOf(file.relativePath);
+        if (end !== undefined && end <= deadline) {
           partitions.add(file.relativePath.slice(0, file.relativePath.lastIndexOf("/")));
           segments += 1;
           bytes += BigInt(file.sizeInBytes);

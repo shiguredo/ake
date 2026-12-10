@@ -55,6 +55,11 @@ impl AvroBuffer {
     }
 
     /// union の null を書く。union の先頭が null であるスキーマだけで使う。
+    /// Avro の boolean を書く。
+    pub(crate) fn write_boolean(&mut self, value: bool) {
+        self.write_bytes(&[u8::from(value)]);
+    }
+
     pub(crate) fn write_null(&mut self) {
         self.write_long(0);
     }

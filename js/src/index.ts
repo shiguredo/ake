@@ -18,6 +18,7 @@ export type { CatalogRecord } from "./iceberg/catalog.ts";
 export type { DroppedRows, SegmentInfo, Snapshot, StorageFailure } from "./store.ts";
 export type { StorageStatus } from "./persistence.ts";
 export type { RetentionOptions } from "./retention.ts";
+export { isStoreRetentionConflictError } from "./store.ts";
 export { Table } from "./table.ts";
 export { JsonTable } from "./json.ts";
 export type { JsonColumn, JsonColumnType, JsonSchema } from "./json.ts";

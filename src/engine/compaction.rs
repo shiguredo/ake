@@ -20,6 +20,7 @@
 
 use alloc::collections::BTreeSet;
 use alloc::string::String;
+use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::action::Action;
@@ -784,11 +785,17 @@ impl Engine {
             .take()
             .expect("never fails: only a running compaction is aborted");
         if compaction.created {
-            let operation = self.new_operation(OperationKind::Cleanup, 0);
-            self.actions.push_back(Action::Delete {
-                operation,
-                path: compaction.incomplete_path,
-            });
+            // 書き込み中のファイルに加え、確定名への rename を依頼済みの場合は、その出力も
+            // 消す。rename が完了した後に中止すると、どの一覧にも載らない完成ファイルが残る。
+            // 依頼は rename の後に積まれるため、実行順も rename、delete の順になる。
+            let mut paths = vec![compaction.incomplete_path.clone()];
+            if compaction.phase == Phase::Renaming {
+                paths.push(compacted_path(&compaction));
+            }
+            for path in paths {
+                let operation = self.new_operation(OperationKind::Cleanup, 0);
+                self.actions.push_back(Action::Delete { operation, path });
+            }
         }
     }
 }

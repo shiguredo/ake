@@ -39,6 +39,7 @@ export interface PublicAkeTestApi {
   readonly openStore: (options: {
     readonly directory: string;
     readonly partitionMs?: number;
+    readonly autoCommitIntervalMs?: number;
   }) => Promise<void>;
   /** 行を追加する */
   readonly appendRows: (start: number, count: number) => Promise<void>;
@@ -48,6 +49,12 @@ export interface PublicAkeTestApi {
   readonly segments: () => Promise<readonly PublicSegment[]>;
   /** 現在の版の metadata を返す */
   readonly metadata: () => Promise<PublicMetadata>;
+  /** 保持している版の番号を古い順に返す */
+  readonly versions: () => Promise<readonly number[]>;
+  /** 指定した版に含まれる行数を返す */
+  readonly rowsAtVersion: (version: number) => Promise<number>;
+  /** 登録しているテーブルをコンパクションする */
+  readonly compact: () => Promise<{ readonly compacted: number; readonly replaced: number }>;
   /** 公開されているセグメントの Footer を読む */
   readonly footer: () => Promise<PublicFooter>;
   /** ストアを閉じる */
@@ -133,6 +140,24 @@ const api: PublicAkeTestApi = {
     } finally {
       await snapshot.close();
     }
+  },
+
+  versions(): Promise<readonly number[]> {
+    return requireStore().versions(TABLE);
+  },
+
+  async rowsAtVersion(version: number): Promise<number> {
+    const snapshot = await requireStore().snapshot(version);
+    try {
+      return snapshot.segments.reduce((total, segment) => total + Number(segment.rows ?? 0n), 0);
+    } finally {
+      await snapshot.close();
+    }
+  },
+
+  async compact(): Promise<{ readonly compacted: number; readonly replaced: number }> {
+    const result = await requireStore().compact();
+    return { compacted: result.compacted, replaced: result.replaced };
   },
 
   async footer(): Promise<PublicFooter> {

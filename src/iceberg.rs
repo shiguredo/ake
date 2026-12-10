@@ -121,6 +121,8 @@ pub struct SnapshotInput<'a> {
     pub table_uuid: &'a str,
     /// 新しいスナップショットの ID。
     pub snapshot_id: i64,
+    /// 親になるスナップショットの ID。最初のスナップショットでは `None`。
+    pub parent_snapshot_id: Option<i64>,
     /// 新しい版の番号。Iceberg の sequence number にも使う。
     pub version: i64,
     /// スナップショットを作った時刻 (エポックミリ秒)。
@@ -187,6 +189,7 @@ pub fn build_snapshot(input: &SnapshotInput<'_>) -> Result<SnapshotArtifacts, St
     let mut deleted = FileTotals::default();
     let mut live = FileTotals::default();
     let mut min_sequence_number = input.version;
+    let mut partition_bounds: Option<(i64, i64)> = None;
     let mut seen_paths = BTreeSet::new();
     let mut partitions = Vec::new();
     let mut paths = Vec::new();
@@ -202,6 +205,12 @@ pub fn build_snapshot(input: &SnapshotInput<'_>) -> Result<SnapshotArtifacts, St
             .and_then(|parsed| i64::try_from(parsed.partition_start_ms).ok())
             .ok_or_else(|| format!("invalid iceberg segment path: path={}", file.relative_path))?;
         partitions.push(partition);
+        if !file.deleted {
+            partition_bounds = Some(match partition_bounds {
+                None => (partition, partition),
+                Some((minimum, maximum)) => (minimum.min(partition), maximum.max(partition)),
+            });
+        }
         paths.push(format!("{}/{}", input.store_path, file.relative_path));
     }
 
@@ -292,6 +301,7 @@ pub fn build_snapshot(input: &SnapshotInput<'_>) -> Result<SnapshotArtifacts, St
             deleted_rows: deleted.rows,
             min_sequence_number,
             first_row_id: (added.files > 0).then_some(input.next_row_id),
+            partition_bounds,
         },
         &input.sync_markers[1],
     );
@@ -300,6 +310,7 @@ pub fn build_snapshot(input: &SnapshotInput<'_>) -> Result<SnapshotArtifacts, St
             table_uuid: input.table_uuid,
             table_path: &table_path,
             snapshot_id: input.snapshot_id,
+            parent_snapshot_id: input.parent_snapshot_id,
             sequence_number: input.version,
             timestamp_ms: input.timestamp_ms,
             first_row_id: input.next_row_id,
@@ -464,6 +475,7 @@ mod tests {
             table: "events",
             table_uuid: "00000000-0000-4000-8000-000000000000",
             snapshot_id: 100,
+            parent_snapshot_id: None,
             version: 1,
             timestamp_ms: 1_700_000_000_000,
             fields: &fields(),
@@ -536,6 +548,7 @@ mod tests {
             table: "events",
             table_uuid: "00000000-0000-4000-8000-000000000000",
             snapshot_id: 101,
+            parent_snapshot_id: Some(100),
             version: 2,
             timestamp_ms: 1_700_000_000_001,
             fields: &fields(),
@@ -606,6 +619,7 @@ mod tests {
             table: "events",
             table_uuid: "00000000-0000-4000-8000-000000000000",
             snapshot_id: 101,
+            parent_snapshot_id: Some(100),
             version: 2,
             timestamp_ms: 1_700_000_000_001,
             fields: &fields(),
@@ -634,6 +648,7 @@ mod tests {
             table: "events",
             table_uuid: "00000000-0000-4000-8000-000000000000",
             snapshot_id: 100,
+            parent_snapshot_id: None,
             version: 1,
             timestamp_ms: 1_700_000_000_000,
             fields: &fields(),
@@ -669,6 +684,7 @@ mod tests {
             table: "events",
             table_uuid: "00000000-0000-4000-8000-000000000000",
             snapshot_id: 100,
+            parent_snapshot_id: None,
             version: 1,
             timestamp_ms: 1_700_000_000_000,
             fields: &fields(),
@@ -704,6 +720,7 @@ mod tests {
             table: "events",
             table_uuid: "00000000-0000-4000-8000-000000000000",
             snapshot_id: 101,
+            parent_snapshot_id: Some(100),
             version: 2,
             timestamp_ms: 1_700_000_000_001,
             fields: &fields(),

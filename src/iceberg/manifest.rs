@@ -188,6 +188,10 @@ pub(crate) struct ManifestList<'a> {
     pub(crate) min_sequence_number: i64,
     /// manifest の先頭の row ID。割り当てない場合は `None`。
     pub(crate) first_row_id: Option<i64>,
+    /// 含まれるデータファイルのパーティション開始時刻の最小値と最大値。
+    ///
+    /// manifest list の partition 要約に書き、読み手が走査する manifest を絞り込めるようにする。
+    pub(crate) partition_bounds: Option<(i64, i64)>,
 }
 
 /// union の map を書く。値は long である。
@@ -362,8 +366,27 @@ pub(crate) fn write_manifest_list(input: &ManifestList<'_>, sync: &[u8; 16]) -> 
     buffer.write_long(input.added_rows);
     buffer.write_long(input.existing_rows);
     buffer.write_long(input.deleted_rows);
-    // partitions: 未パーティションなので null を書く
-    buffer.write_null();
+    // 507: partitions。identity partition が 1 つだけなので、その範囲を要約する
+    match input.partition_bounds {
+        Some((minimum, maximum)) => {
+            // union の非 null (array) を選び、要素を 1 つ書く
+            buffer.write_long(1);
+            buffer.write_array_start(1);
+            // contains_null: パーティションの値は常にある
+            buffer.write_boolean(false);
+            // contains_nan: long のパーティションに NaN はない
+            buffer.write_null();
+            // lower_bound / upper_bound は、long を little-endian 8 バイトで表す
+            buffer.write_long(1);
+            buffer.write_long(8);
+            buffer.write_bytes(&minimum.to_le_bytes());
+            buffer.write_long(1);
+            buffer.write_long(8);
+            buffer.write_bytes(&maximum.to_le_bytes());
+            buffer.write_array_end();
+        }
+        None => buffer.write_null(),
+    }
     // 520: first_row_id
     if let Some(first_row_id) = input.first_row_id {
         buffer.write_long(1);
@@ -692,6 +715,7 @@ mod tests {
         existing_rows: i64,
         deleted_rows: i64,
         first_row_id: Option<i64>,
+        partition_bounds: Option<(i64, i64)>,
     }
 
     /// manifest list のバイト列から、レコードをすべて読む。
@@ -713,8 +737,28 @@ mod tests {
             let added_rows = cursor.long();
             let existing_rows = cursor.long();
             let deleted_rows = cursor.long();
-            // 507: partitions は null を書く
-            cursor.null();
+            // 507: partitions。null か、要素 1 つの配列である
+            let mut partition_bounds = None;
+            let partitions = cursor.long();
+            if partitions == 1 {
+                let count = cursor.long();
+                assert_eq!(count, 1, "partition 要約の要素数が違う");
+                let contains_null = cursor.raw(1)[0];
+                assert_eq!(contains_null, 0, "contains_null は false である");
+                cursor.null(); // contains_nan
+                let mut bounds = [0_i64; 2];
+                for bound in &mut bounds {
+                    assert_eq!(cursor.long(), 1, "bound は非 null である");
+                    let length = usize::try_from(cursor.long()).expect("長さが負でない");
+                    assert_eq!(length, 8, "long の bound は 8 バイトである");
+                    let bytes: [u8; 8] = cursor.raw(length).try_into().expect("8 バイトである");
+                    *bound = i64::from_le_bytes(bytes);
+                }
+                partition_bounds = Some((bounds[0], bounds[1]));
+                assert_eq!(cursor.long(), 0, "配列の終端が無い");
+            } else {
+                assert_eq!(partitions, 0, "partitions の union の要素番号が違う");
+            }
             let first_row_id = if cursor.long() == 0 {
                 None
             } else {
@@ -735,6 +779,7 @@ mod tests {
                 existing_rows,
                 deleted_rows,
                 first_row_id,
+                partition_bounds,
             });
         }
         assert!(cursor.done(), "manifest list の読み残しがある");
@@ -756,6 +801,7 @@ mod tests {
             deleted_rows: 7,
             min_sequence_number: 2,
             first_row_id: None,
+            partition_bounds: None,
         }
     }
 
@@ -999,5 +1045,16 @@ mod tests {
             container.record_count, 1,
             "manifest list のレコードは 1 つである"
         );
+    }
+
+    #[test]
+    fn manifest_list_writes_partition_bounds_for_scan_planning() {
+        // 根拠: Apache Iceberg Table Spec の "Manifest Lists" 節の 507 と
+        // "Scan Planning" 節。identity partition の値の範囲を書くと、読み手が
+        // manifest を丸ごと読まずに済む
+        let mut input = manifest_list();
+        input.partition_bounds = Some((1_000, 9_000));
+        let files = read_manifest_files(&write_manifest_list(&input, &[0x33; 16]));
+        assert_eq!(files[0].partition_bounds, Some((1_000, 9_000)));
     }
 }

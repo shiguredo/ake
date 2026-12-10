@@ -74,6 +74,8 @@ pub(crate) struct MetadataInput<'a> {
     pub(crate) table_path: &'a str,
     /// スナップショットの ID。
     pub(crate) snapshot_id: i64,
+    /// 親になるスナップショットの ID。最初のスナップショットでは `None`。
+    pub(crate) parent_snapshot_id: Option<i64>,
     /// スナップショットの sequence number。
     pub(crate) sequence_number: i64,
     /// スナップショットを作った時刻 (エポックミリ秒)。
@@ -200,8 +202,15 @@ pub(crate) fn write_metadata(
     }
     let summary = current_summary(input);
     output.push_str(&format!(
-        "{{\"sequence-number\":{},\"snapshot-id\":{},\"timestamp-ms\":{},\"first-row-id\":{},\"added-rows\":{},\"summary\":",
-        input.sequence_number, input.snapshot_id, input.timestamp_ms, input.first_row_id, input.added_rows
+        "{{\"sequence-number\":{},\"snapshot-id\":{}",
+        input.sequence_number, input.snapshot_id
+    ));
+    if let Some(parent) = input.parent_snapshot_id {
+        output.push_str(&format!(",\"parent-snapshot-id\":{parent}"));
+    }
+    output.push_str(&format!(
+        ",\"timestamp-ms\":{},\"first-row-id\":{},\"added-rows\":{},\"summary\":",
+        input.timestamp_ms, input.first_row_id, input.added_rows
     ));
     write_summary(&mut output, &summary);
     output.push_str(",\"manifest-list\":");
@@ -479,6 +488,7 @@ mod tests {
             table_uuid: "00000000-0000-4000-8000-000000000000",
             table_path: "opfs://ake/tables/events",
             snapshot_id: 99,
+            parent_snapshot_id: Some(3),
             sequence_number: 99,
             timestamp_ms: 1_700_000_000_099,
             first_row_id: 5,
@@ -681,5 +691,22 @@ mod tests {
         assert_eq!(error, "metadata.json is not an object");
         let error = read_previous("42").expect_err("数値は拒否する");
         assert_eq!(error, "metadata.json is not an object");
+    }
+
+    /// 現在のスナップショットに親のスナップショット ID を書く。
+    #[test]
+    fn write_metadata_records_the_parent_snapshot() {
+        let fields = [Field::new("id", DataType::Int64)];
+        let bytes = write_metadata(
+            &input(&[], &[]),
+            &crate::iceberg::schema::schema_json(&fields),
+            &crate::iceberg::schema::partition_fields_json(&fields),
+            &crate::iceberg::schema::name_mapping_json(&fields),
+        );
+        let text = core::str::from_utf8(&bytes).expect("UTF-8 である");
+        assert!(
+            text.contains("\"parent-snapshot-id\":3"),
+            "親がない: {text}"
+        );
     }
 }

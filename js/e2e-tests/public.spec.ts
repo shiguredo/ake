@@ -24,7 +24,9 @@ test("公開 API で行を保存し、Iceberg と Parquet として読み取れ�
     directory,
     partitionMs: 500,
   });
-  await page.evaluate(() => window.publicAkeTest.appendRows(0, 3));
+  await page.evaluate(() => window.publicAkeTest.appendRows(0, 1));
+  await page.evaluate(() => window.publicAkeTest.commit());
+  await page.evaluate(() => window.publicAkeTest.appendRows(1, 2));
   await page.evaluate(() => window.publicAkeTest.commit());
 
   // 公開されているセグメントは、Iceberg のカタログが参照しているものだけである
@@ -35,14 +37,25 @@ test("公開 API で行を保存し、Iceberg と Parquet として読み取れ�
   assert.equal(segment.rows, "3");
   assert.match(
     segment.path,
-    /^tables\/samples\/partition_ms=500\/partition_start_ms=\d+\/000000\.parquet$/u,
+    /^tables\/samples\/partition_ms=3600000\/partition_start_ms=\d+\/000000\.parquet$/u,
   );
 
   // 現在の版は Iceberg v3 で、1 つのデータファイルを参照している
   const metadata = await page.evaluate(() => window.publicAkeTest.metadata());
-  assert.equal(metadata.version, 1);
   assert.equal(metadata.formatVersion, 3);
   assert.equal(metadata.dataFiles, 1);
+  // 保持している版と、版ごとの行数
+  const versions = await page.evaluate(() => window.publicAkeTest.versions());
+  assert.deepEqual(versions, [1, 2]);
+  assert.equal(await page.evaluate(() => window.publicAkeTest.rowsAtVersion(1)), 1);
+  assert.equal(await page.evaluate(() => window.publicAkeTest.rowsAtVersion(2)), 3);
+  // 2 つのセグメントをまとめ、カタログを新しい版へ切り替える
+  const compacted = await page.evaluate(() => window.publicAkeTest.compact());
+  assert.equal(compacted.compacted, 1);
+  assert.equal(compacted.replaced, 2);
+  const compactedMetadata = await page.evaluate(() => window.publicAkeTest.metadata());
+  assert.equal(compactedMetadata.version, 3);
+  assert.equal(compactedMetadata.dataFiles, 1);
 
   // 確定済みの Parquet は、公開 API の読み取り専用 API でも読める
   const footer = await page.evaluate(() => window.publicAkeTest.footer());

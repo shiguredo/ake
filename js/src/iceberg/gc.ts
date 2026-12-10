@@ -77,21 +77,25 @@ export async function gcOrphanParquet(
         (pending.has(path) || (tables.length > 0 && !referenced.has(path))) &&
         parseSealedSegmentPath(path) !== undefined,
     );
+    const failed = new Set<string>();
     for (const { path } of candidates) {
       try {
         await storage.delete(path);
         await storage.pruneEmptySegmentPartition(path);
         deleted.push(path);
-      } catch (error) {
-        if (!pending.delete(path)) {
-          // カタログが知らないファイルを復旧で再公開しないよう、孤立ファイルの削除失敗は伝える。
-          throw error;
-        }
-        // すでに記録している対象は、起動後の回収で再試行する。
+      } catch {
+        // 削除できなかったファイルは、次に開いたときの回収へ回す。1 ファイルの失敗で
+        // ストアを開けなくしない
+        failed.add(path);
+        pending.add(path);
       }
     }
+    // 孤立ファイルとして見つけたものも、削除待ちとして記録してから開く。
+    if (failed.size > 0) {
+      await catalog.publishMaintenance([], new Map(), failed);
+    }
     // ディレクトリの排他を解放する前に完了を記録する。起動後に同じパスで作るファイルは消さない。
-    await catalog.forgetRetiredFiles([...pending]);
+    await catalog.forgetRetiredFiles([...pending].filter((path) => !failed.has(path)));
     return { deleted, kept: entries.length - deleted.length };
   } finally {
     await storage.close();

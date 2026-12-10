@@ -316,6 +316,7 @@ fn encode_snapshot(request: &str, sync: &[u8]) -> Result<SnapshotArtifacts, Stri
         .as_deref()
         .map(read_previous)
         .transpose()?;
+    let parent_snapshot_id = previous.as_ref().map(|previous| previous.snapshot_id);
     let (fields, table_uuid, next_row_id, fallback) = if let Some(previous) = previous {
         timestamp_ms = timestamp_ms.max(previous.timestamp_ms);
         let fallback = if operation == Operation::Delete {
@@ -396,6 +397,7 @@ fn encode_snapshot(request: &str, sync: &[u8]) -> Result<SnapshotArtifacts, Stri
         table: &table,
         table_uuid: &table_uuid,
         snapshot_id: get(input, "snapshotId").map_err(text_error)?,
+        parent_snapshot_id,
         version,
         timestamp_ms,
         fields: &fields,

@@ -5,6 +5,15 @@ import { assert, test } from "vite-plus/test";
 import { expiryCutoffOf, partitionEndOf } from "../src/iceberg/retention.ts";
 import { parseSealedSegmentPath } from "../src/segment-path.ts";
 
+/** パーティションの終了時刻を取得し、取得できなければテストを失敗させる */
+function requiredPartitionEnd(path: string): bigint {
+  const end = partitionEndOf(path);
+  if (end === undefined) {
+    assert.fail(`パーティションの終了時刻を取得できない: path=${path}`);
+  }
+  return end;
+}
+
 test("パーティションの終了時刻と起動後の猶予の両方で期限を判定する", () => {
   const retention = { maxAgeMs: 2000, tableMaxAgeMs: { debug: 1000 } };
   const wallMs = 10_000;
@@ -17,12 +26,14 @@ test("パーティションの終了時刻と起動後の猶予の両方で期�
   );
 
   // 稼働中に書いた行の期限は、パーティションの終了時刻から保持期間だけ経過した時点である。
-  const boundary = partitionEndOf(
+  const boundary = requiredPartitionEnd(
     "tables/debug/partition_ms=500/partition_start_ms=10000/000000.parquet",
   );
   assert.equal(boundary, 10_500n);
   assert.equal(expiryCutoffOf(retention, "debug", { wallMs, elapsedMs: 1499 }), boundary - 1n);
   assert.equal(expiryCutoffOf(retention, "debug", { wallMs, elapsedMs: 1500 }), boundary);
+  // 期限の判定に使えないパスは例外にせず、対象外にする
+  assert.isUndefined(partitionEndOf("tables/debug/not-a-segment.parquet"));
 });
 
 test("物理削除は有効な確定済みセグメントのパスに限定する", () => {
