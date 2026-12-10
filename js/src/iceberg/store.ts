@@ -22,10 +22,10 @@ import { fieldsOf } from "../schema.ts";
 import type { Schema } from "../schema.ts";
 import { Store, openConfiguredStore } from "../store.ts";
 import type { DroppedRows, SegmentInfo, Snapshot, StorageFailure, StoreOptions } from "../store.ts";
-import type { Table } from "../table.ts";
 import type { CompactionResult, StartupExpiryCandidates } from "../wasm.ts";
 import { IcebergCatalog, toCatalogRecord } from "./catalog.ts";
 import type { CatalogRecord } from "./catalog.ts";
+import { scanForDeletions, writeDeletionVectors } from "./delete.ts";
 import {
   buildDeleteSnapshot,
   buildIcebergFromFields,
@@ -171,6 +171,12 @@ function pathsOf(record: CatalogRecord | undefined): Set<string> {
   if (record !== undefined) {
     for (const file of record.dataFiles) {
       paths.add(file.relativePath);
+    }
+    if (record.deleteManifestPath !== undefined) {
+      paths.add(record.deleteManifestPath);
+    }
+    for (const file of record.deleteFiles ?? []) {
+      paths.add(file.puffinRelativePath);
     }
   }
   return paths;
@@ -324,10 +330,7 @@ export class IcebergStore {
   }
 
   /** テーブルを登録する。スキーマは commit 時のメタデータの組み立てに使う */
-  async table<SchemaType extends Schema>(
-    name: string,
-    schema: SchemaType,
-  ): Promise<Table<SchemaType>> {
+  async table<SchemaType extends Schema>(name: string, schema: SchemaType) {
     await this.#ensureSchemaMatches(name, fieldsOf(schema));
     const table = await this.#store.table(name, schema);
     this.#tables.set(name, { kind: "scalar", schema });
@@ -1034,6 +1037,101 @@ export class IcebergStore {
       const result = await this.#compactUnderCatalogLock();
       await this.#reclaimFiles();
       return result;
+    } finally {
+      await release();
+    }
+  }
+
+  /**
+   * 述語に一致する行を削除する
+   *
+   * 行はデータファイル内の位置で削除ベクターに記録する。同じデータファイルにすでに
+   * 削除ベクターがある場合は、位置を統合して 1 つの削除ベクターにする。
+   * 現時点ではスカラーカラムのテーブルだけを対象にする。
+   */
+  async deleteWhere(
+    tableName: string,
+    predicate: (row: Readonly<Record<string, unknown>>) => boolean,
+  ): Promise<number> {
+    if (this.#closed) {
+      throw new Error("store is closed");
+    }
+    const registered = this.#tables.get(tableName);
+    if (registered === undefined) {
+      throw new Error(`table is not registered: table=${tableName}`);
+    }
+    if (registered.kind !== "scalar") {
+      throw new Error("deleteWhere supports only scalar tables");
+    }
+    const fieldDefinitions = fieldsOf(registered.schema);
+    const release = await this.#withCatalogLockStep(() => {
+      if (hasOpenCatalogReadLock(this.#catalogLock)) {
+        throw new SnapshotOpenError("deleteWhere");
+      }
+      return acquireWriteLock(this.#catalogLock);
+    });
+    try {
+      const record = await this.#catalog.load(tableName);
+      if (record === undefined) {
+        return 0;
+      }
+      const versions = await this.#catalog.listVersions(tableName);
+      const retained = this.#previousVersions(versions);
+      const inner = await this.#store.snapshot();
+      try {
+        const tableSegments = inner.segments.filter((segment) => segment.table === tableName);
+        const existing = new Map<string, Set<string>>();
+        for (const file of record.deleteFiles ?? []) {
+          existing.set(file.referencedDataFile, new Set(file.deletedPositions));
+        }
+        const scan = await scanForDeletions({
+          segments: tableSegments,
+          getFile: inner.getFile,
+          dataFiles: record.dataFiles,
+          fields: fieldDefinitions,
+          existing,
+          predicate,
+        });
+        if (scan.newlyDeleted === 0) {
+          return 0;
+        }
+        const { deleteFiles: newDeleteFiles } = await writeDeletionVectors({
+          directory: this.#directory,
+          table: tableName,
+          version: record.version + 1,
+          affected: scan.affected,
+          dataFiles: record.dataFiles,
+        });
+        const newlyAffected = new Set(scan.affected.keys());
+        const deleteFiles = [...newDeleteFiles];
+        // 新しい Puffin に含めなかった既存の削除ベクターは、そのまま引き継ぐ
+        for (const file of record.deleteFiles ?? []) {
+          if (!newlyAffected.has(file.referencedDataFile)) {
+            deleteFiles.push(file);
+          }
+        }
+
+        const tableSnapshot: Snapshot = {
+          segments: tableSegments,
+          getFile: inner.getFile,
+          close: () => Promise.resolve(),
+        };
+        const built = await buildIcebergFromFields({
+          directory: this.#directory,
+          table: tableName,
+          snapshot: tableSnapshot,
+          version: record.version + 1,
+          previous: record,
+          retained,
+          fields: fieldDefinitions,
+          operation: "delete",
+          deleteFiles,
+        });
+        await this.#publishAndExpire([toCatalogRecord(built)]);
+        return scan.newlyDeleted;
+      } finally {
+        await inner.close();
+      }
     } finally {
       await release();
     }

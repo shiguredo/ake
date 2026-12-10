@@ -32,6 +32,26 @@ export interface CatalogDataFile {
   readonly dataSequenceNumber?: number;
 }
 
+/** IndexedDB に保存する、削除ベクター 1 つ分の情報 */
+export interface CatalogDeleteFile {
+  /** Puffin ファイルの、ストアのディレクトリからの相対パス */
+  readonly puffinRelativePath: string;
+  /** Puffin ファイルのバイト数 */
+  readonly puffinSizeInBytes: string;
+  /** 削除ベクターが参照するデータファイルの、相対パス */
+  readonly referencedDataFile: string;
+  /** Puffin ファイル内での削除ベクターの開始オフセット */
+  readonly contentOffset: string;
+  /** Puffin ファイル内での削除ベクターの長さ */
+  readonly contentSizeInBytes: string;
+  /** 削除する行数 */
+  readonly cardinality: string;
+  /** 参照するデータファイルのパーティション開始時刻 */
+  readonly partitionStartMs: number;
+  /** 削除する行の、データファイル内での位置。繰り返しの削除で統合するために持つ */
+  readonly deletedPositions: readonly string[];
+}
+
 /** IndexedDB に保存する、データファイルのカラム統計。キーは field ID の文字列 */
 export interface CatalogColumnStatistics {
   readonly columnSizes?: Readonly<Record<string, string>>;
@@ -169,6 +189,12 @@ export interface CatalogRecord {
   readonly manifestBytes: Uint8Array;
   /** データファイルの一覧 */
   readonly dataFiles: readonly CatalogDataFile[];
+  /** 削除 manifest の相対パス。削除ベクターが無い場合はない */
+  readonly deleteManifestPath?: string;
+  /** 削除 manifest のバイト列。削除ベクターが無い場合はない */
+  readonly deleteManifestBytes?: Uint8Array;
+  /** このスナップショットの削除ベクター */
+  readonly deleteFiles?: readonly CatalogDeleteFile[];
 }
 
 /** 組み立てた Iceberg テーブルを、IndexedDB に保存する形へ変換する */
@@ -183,6 +209,13 @@ export function toCatalogRecord(table: IcebergTableData): CatalogRecord {
     metadataBytes: table.metadataBytes,
     manifestListBytes: table.manifestListBytes,
     manifestBytes: table.manifestBytes,
+    ...(table.deleteManifestPath === undefined
+      ? {}
+      : { deleteManifestPath: table.deleteManifestPath }),
+    ...(table.deleteManifestBytes === undefined
+      ? {}
+      : { deleteManifestBytes: table.deleteManifestBytes }),
+    ...(table.deleteFiles === undefined ? {} : { deleteFiles: [...table.deleteFiles] }),
     dataFiles: table.dataFiles.map((file) => ({
       path: file.path,
       relativePath: file.relativePath,

@@ -29,7 +29,7 @@ import { IcebergStore } from "../src/iceberg/store.ts";
 import { fieldsOf } from "../src/schema.ts";
 import { Store, openConfiguredStore } from "../src/store.ts";
 import { DuckDbIceberg } from "./iceberg/duckdb.ts";
-import { gcOrphans, listOpfsFiles } from "./iceberg/opfs.ts";
+import { gcOrphans, listOpfsFiles, readOpfsFile } from "./iceberg/opfs.ts";
 
 /** 実験のシナリオ 1 つ分の結果 */
 export interface ScenarioResult {
@@ -173,11 +173,12 @@ async function queryRecord(
   record: CatalogRecord,
   files: readonly File[],
   select: string,
+  deleteFiles: readonly { readonly path: string; readonly file: File }[] = [],
 ): Promise<readonly unknown[]> {
   const duckdb = new DuckDbIceberg();
   await duckdb.open();
   try {
-    await duckdb.register(record, files);
+    await duckdb.register(record, files, deleteFiles);
     return await duckdb.scan(record.tablePath, record.version, select);
   } finally {
     await duckdb.close();
@@ -1422,6 +1423,72 @@ async function largeRandomScenario(): Promise<Record<string, unknown>> {
  * 公開済みのセグメントだけをコンパクションし、終わった後にカタログを新しい
  * セグメントへ切り替える。未公開のセグメントがある間はコンパクションを拒否する。
  */
+/**
+ * 述語で行を削除し、DuckDB の Iceberg 拡張が削除ベクターを適用するかを確かめる。
+ */
+async function deletionVectorScenario(): Promise<Record<string, unknown>> {
+  const directory = newDirectory("deletion-vector");
+  const catalogName = catalogNameOf(directory);
+  const store = await IcebergStore.open({ directory, catalogName, autoCommitIntervalMs: 0 });
+  try {
+    const table = await store.table(BASIC_TABLE, BASIC_SCHEMA);
+    for (let index = 1; index <= 5; index += 1) {
+      table.append({ id: index, value: index, name: `row${index}` });
+      await store.commit();
+    }
+    const deleted = await store.deleteWhere(
+      BASIC_TABLE,
+      (row) => Number(row["id"]) === 2 || Number(row["id"]) === 4,
+    );
+    const snapshot = await store.snapshot();
+    try {
+      const record = snapshot.records.get(BASIC_TABLE);
+      if (record === undefined) {
+        throw new Error("catalog record is missing");
+      }
+      const built = await buildIcebergTable({
+        directory,
+        table: BASIC_TABLE,
+        schema: BASIC_SCHEMA,
+        snapshot,
+        version: record.version,
+      });
+      const deleteFiles = [];
+      for (const file of record.deleteFiles ?? []) {
+        deleteFiles.push({
+          path: `opfs://${directory}/${file.puffinRelativePath}`,
+          file: await readOpfsFile(directory, file.puffinRelativePath),
+        });
+      }
+      const rows = await queryRecord(
+        record,
+        built.dataFiles.map((file) => file.file),
+        "count(*) AS count, sum(value) AS total",
+        deleteFiles,
+      );
+      const [row] = rows;
+      return {
+        deleted,
+        count: readNumber(row, "count"),
+        total: readNumber(row, "total"),
+        deleteFiles: record.deleteFiles?.length ?? 0,
+        hasDeleteManifest:
+          record.deleteManifestPath !== undefined && record.deleteManifestBytes !== undefined,
+        dataFiles: record.dataFiles.length,
+      };
+    } finally {
+      await snapshot.close();
+    }
+  } finally {
+    await store.close();
+    try {
+      await Store.destroy(directory);
+    } catch {
+      // 後始末の失敗は、シナリオの結果を変えない
+    }
+  }
+}
+
 async function catalogCompactionScenario(): Promise<Record<string, unknown>> {
   const directory = newDirectory("catalog-compaction");
   const catalogName = catalogNameOf(directory);
@@ -2612,6 +2679,7 @@ const SCENARIOS: readonly {
   { name: "compaction_with_lease", run: compactionWithLeaseScenario },
   { name: "crash_and_gc", run: crashAndGcScenario },
   { name: "catalog_compaction", run: catalogCompactionScenario },
+  { name: "deletion_vector", run: deletionVectorScenario },
   { name: "catalog_auto_compaction", run: catalogAutoCompactionScenario },
   { name: "auto_commit", run: autoCommitScenario },
   { name: "rewrite", run: rewriteScenario },

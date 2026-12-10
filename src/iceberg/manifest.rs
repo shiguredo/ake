@@ -97,39 +97,56 @@ pub(crate) struct ManifestDataFile<'a> {
     /// コンパクションで行を書き直したファイルは、行 ID を新しく割り当てないため、
     /// manifest の継承に頼らず明示する。
     pub(crate) explicit_first_row_id: bool,
+    /// ファイルの内容。0 はデータ、1 は位置削除 (削除ベクター)。
+    pub(crate) content: i32,
+    /// ファイル形式。データは PARQUET、削除ベクターは PUFFIN。
+    pub(crate) file_format: &'a str,
+    /// 削除ベクターが参照するデータファイル。
+    pub(crate) referenced_data_file: Option<&'a str>,
+    /// 削除ベクターの Puffin ファイル内での開始オフセット。
+    pub(crate) content_offset: Option<i64>,
+    /// 削除ベクターの Puffin ファイル内での長さ。
+    pub(crate) content_size_in_bytes: Option<i64>,
 }
 
 /// manifest list に書く manifest 1 つ分の情報。
+#[derive(Debug)]
+pub(crate) struct ManifestListEntry<'a> {
+    /// 0 はデータ、1 は削除ベクター。
+    pub(crate) content: i32,
+    /// manifest の場所。
+    pub(crate) manifest_path: &'a str,
+    /// manifest のバイト数。
+    pub(crate) manifest_length: i64,
+    /// manifest に含まれる、追加されたファイルの数。
+    pub(crate) added_data_files: i32,
+    /// manifest に含まれる、以前からあるファイルの数。
+    pub(crate) existing_data_files: i32,
+    /// manifest に含まれる、削除されたファイルの数。
+    pub(crate) deleted_data_files: i32,
+    /// 追加されたファイルの行数の合計。
+    pub(crate) added_rows: i64,
+    /// 以前からあるファイルの行数の合計。
+    pub(crate) existing_rows: i64,
+    /// 削除されたファイルの行数の合計。
+    pub(crate) deleted_rows: i64,
+    /// manifest に含まれるファイルの sequence number の最小値。
+    pub(crate) min_sequence_number: i64,
+    /// manifest の先頭の row ID。割り当てない場合は `None`。
+    pub(crate) first_row_id: Option<i64>,
+    /// 含まれるファイルのパーティション開始時刻の最小値と最大値。
+    pub(crate) partition_bounds: Option<(i64, i64)>,
+}
+
+/// manifest list 全体の情報。
 #[derive(Debug)]
 pub(crate) struct ManifestList<'a> {
     /// スナップショットの ID。
     pub(crate) snapshot_id: i64,
     /// スナップショットの sequence number。
     pub(crate) sequence_number: i64,
-    /// manifest の場所。
-    pub(crate) manifest_path: &'a str,
-    /// manifest のバイト数。
-    pub(crate) manifest_length: i64,
-    /// manifest に含まれる、追加されたデータファイルの数。
-    pub(crate) added_data_files: i32,
-    /// manifest に含まれる、以前からあるデータファイルの数。
-    pub(crate) existing_data_files: i32,
-    /// manifest に含まれる、削除されたデータファイルの数。
-    pub(crate) deleted_data_files: i32,
-    /// 追加されたデータファイルの行数の合計。
-    pub(crate) added_rows: i64,
-    /// 以前からあるデータファイルの行数の合計。
-    pub(crate) existing_rows: i64,
-    /// 削除されたデータファイルの行数の合計。
-    pub(crate) deleted_rows: i64,
-    /// manifest に含まれるデータファイルの sequence number の最小値。
-    pub(crate) min_sequence_number: i64,
-    /// manifest の先頭の row ID。割り当てない場合は `None`。
-    pub(crate) first_row_id: Option<i64>,
-    /// 含まれるデータファイルのパーティション開始時刻の最小値と最大値。
-    ///
-    /// manifest list の partition 要約に書き、読み手が走査する manifest を絞り込めるようにする。
-    pub(crate) partition_bounds: Option<(i64, i64)>,
+    /// データ manifest と削除 manifest。
+    pub(crate) manifests: Vec<ManifestListEntry<'a>>,
 }
 
 /// union の map を書く。値は long である。
@@ -219,11 +236,9 @@ fn write_manifest_entry(file: &ManifestDataFile<'_>) -> Vec<u8> {
         buffer.write_long(file.data_sequence_number);
     }
 
-    // data_file
-    // content の 0 はデータファイルである
-    buffer.write_int(0);
+    buffer.write_int(file.content);
     buffer.write_string(file.path);
-    buffer.write_string("PARQUET");
+    buffer.write_string(file.file_format);
     // partition: identity partition の値を 1 つ書く
     buffer.write_long(file.partition_start_ms);
     buffer.write_long(file.record_count);
@@ -260,6 +275,30 @@ fn write_manifest_entry(file: &ManifestDataFile<'_>) -> Vec<u8> {
         }
         None => buffer.write_null(),
     }
+    // 143: referenced_data_file
+    match file.referenced_data_file {
+        Some(referenced_data_file) => {
+            buffer.write_long(1);
+            buffer.write_string(referenced_data_file);
+        }
+        None => buffer.write_null(),
+    }
+    // 144: content_offset
+    match file.content_offset {
+        Some(content_offset) => {
+            buffer.write_long(1);
+            buffer.write_long(content_offset);
+        }
+        None => buffer.write_null(),
+    }
+    // 145: content_size_in_bytes
+    match file.content_size_in_bytes {
+        Some(content_size_in_bytes) => {
+            buffer.write_long(1);
+            buffer.write_long(content_size_in_bytes);
+        }
+        None => buffer.write_null(),
+    }
 
     buffer.into_vec()
 }
@@ -273,6 +312,7 @@ fn write_manifest_entry(file: &ManifestDataFile<'_>) -> Vec<u8> {
 pub(crate) fn write_manifest(
     schema: &str,
     partition_fields: &str,
+    content: &str,
     files: &[ManifestDataFile<'_>],
     sync: &[u8; 16],
 ) -> Vec<u8> {
@@ -287,7 +327,7 @@ pub(crate) fn write_manifest(
             ("partition-spec-id", "0"),
             // Ake は Iceberg v3 のテーブルだけを書く
             ("format-version", "3"),
-            ("content", "data"),
+            ("content", content),
         ],
         records: &records,
         sync,
@@ -296,56 +336,58 @@ pub(crate) fn write_manifest(
 
 /// manifest list を組み立てる。
 pub(crate) fn write_manifest_list(input: &ManifestList<'_>, sync: &[u8; 16]) -> Vec<u8> {
-    let mut buffer = AvroBuffer::default();
+    let records: Vec<Vec<u8>> = input
+        .manifests
+        .iter()
+        .map(|manifest| {
+            let mut buffer = AvroBuffer::default();
+            buffer.write_string(manifest.manifest_path);
+            buffer.write_long(manifest.manifest_length);
+            // partition_spec_id と content
+            buffer.write_int(0);
+            buffer.write_int(manifest.content);
+            // manifest を作ったスナップショットの sequence number と、含まれるファイルの最小値
+            buffer.write_long(input.sequence_number);
+            buffer.write_long(manifest.min_sequence_number);
+            // 追加したスナップショットの ID
+            buffer.write_long(input.snapshot_id);
+            // 追加・以前からある・削除したファイルの数
+            buffer.write_int(manifest.added_data_files);
+            buffer.write_int(manifest.existing_data_files);
+            buffer.write_int(manifest.deleted_data_files);
+            // 追加・以前からある・削除した行数
+            buffer.write_long(manifest.added_rows);
+            buffer.write_long(manifest.existing_rows);
+            buffer.write_long(manifest.deleted_rows);
+            // 507: partitions。identity partition が 1 つだけなので、その範囲を要約する
+            match manifest.partition_bounds {
+                Some((minimum, maximum)) => {
+                    buffer.write_long(1);
+                    buffer.write_array_start(1);
+                    buffer.write_boolean(false);
+                    buffer.write_null();
+                    buffer.write_long(1);
+                    buffer.write_long(8);
+                    buffer.write_bytes(&minimum.to_le_bytes());
+                    buffer.write_long(1);
+                    buffer.write_long(8);
+                    buffer.write_bytes(&maximum.to_le_bytes());
+                    buffer.write_array_end();
+                }
+                None => buffer.write_null(),
+            }
+            // 520: first_row_id
+            match manifest.first_row_id {
+                Some(first_row_id) => {
+                    buffer.write_long(1);
+                    buffer.write_long(first_row_id);
+                }
+                None => buffer.write_null(),
+            }
+            buffer.into_vec()
+        })
+        .collect();
 
-    buffer.write_string(input.manifest_path);
-    buffer.write_long(input.manifest_length);
-    // partition_spec_id と content (0 はデータ)
-    buffer.write_int(0);
-    buffer.write_int(0);
-    // manifest を作ったスナップショットの sequence number と、含まれるデータの最小値
-    buffer.write_long(input.sequence_number);
-    buffer.write_long(input.min_sequence_number);
-    // 追加したスナップショットの ID
-    buffer.write_long(input.snapshot_id);
-    // 追加・以前からある・削除したデータファイルの数
-    buffer.write_int(input.added_data_files);
-    buffer.write_int(input.existing_data_files);
-    buffer.write_int(input.deleted_data_files);
-    // 追加・以前からある・削除した行数
-    buffer.write_long(input.added_rows);
-    buffer.write_long(input.existing_rows);
-    buffer.write_long(input.deleted_rows);
-    // 507: partitions。identity partition が 1 つだけなので、その範囲を要約する
-    match input.partition_bounds {
-        Some((minimum, maximum)) => {
-            // union の非 null (array) を選び、要素を 1 つ書く
-            buffer.write_long(1);
-            buffer.write_array_start(1);
-            // contains_null: パーティションの値は常にある
-            buffer.write_boolean(false);
-            // contains_nan: long のパーティションに NaN はない
-            buffer.write_null();
-            // lower_bound / upper_bound は、long を little-endian 8 バイトで表す
-            buffer.write_long(1);
-            buffer.write_long(8);
-            buffer.write_bytes(&minimum.to_le_bytes());
-            buffer.write_long(1);
-            buffer.write_long(8);
-            buffer.write_bytes(&maximum.to_le_bytes());
-            buffer.write_array_end();
-        }
-        None => buffer.write_null(),
-    }
-    // 520: first_row_id
-    if let Some(first_row_id) = input.first_row_id {
-        buffer.write_long(1);
-        buffer.write_long(first_row_id);
-    } else {
-        buffer.write_null();
-    }
-
-    // ヘッダーのメタデータの値は bytes であり、数値を 10 進数の文字列にする
     let snapshot_id = input.snapshot_id.to_string();
     let sequence_number = input.sequence_number.to_string();
     write_object_container_file(&ObjectContainerFile {
@@ -356,7 +398,7 @@ pub(crate) fn write_manifest_list(input: &ManifestList<'_>, sync: &[u8; 16]) -> 
             ("format-version", "3"),
             ("sequence-number", &sequence_number),
         ],
-        records: &[buffer.into_vec()],
+        records: &records,
         sync,
     })
 }
@@ -365,7 +407,7 @@ pub(crate) fn write_manifest_list(input: &ManifestList<'_>, sync: &[u8; 16]) -> 
 mod tests {
     use super::{
         ColumnStatistics, FileStatus, MANIFEST_ENTRY_SCHEMA, MANIFEST_LIST_SCHEMA,
-        ManifestDataFile, ManifestList, write_manifest, write_manifest_list,
+        ManifestDataFile, ManifestList, ManifestListEntry, write_manifest, write_manifest_list,
     };
     use alloc::collections::BTreeMap;
     use alloc::string::String;
@@ -402,6 +444,11 @@ mod tests {
             statistics: None,
             split_offsets: None,
             explicit_first_row_id: false,
+            content: 0,
+            file_format: "PARQUET",
+            referenced_data_file: None,
+            content_offset: None,
+            content_size_in_bytes: None,
         }
     }
 
@@ -563,7 +610,7 @@ mod tests {
 
     /// manifest を 1 つ組み立てる。
     fn manifest_of(files: &[ManifestDataFile<'_>]) -> Vec<u8> {
-        write_manifest(EMPTY_SCHEMA, PARTITION_FIELDS, files, &SYNC)
+        write_manifest(EMPTY_SCHEMA, PARTITION_FIELDS, "data", files, &SYNC)
     }
 
     /// manifest のエントリー 1 つを読む。
@@ -585,6 +632,9 @@ mod tests {
         upper_bounds: BTreeMap<i32, Vec<u8>>,
         split_offsets: Option<Vec<i64>>,
         first_row_id: Option<i64>,
+        referenced_data_file: Option<String>,
+        content_offset: Option<i64>,
+        content_size_in_bytes: Option<i64>,
     }
 
     /// manifest のエントリーを 1 つ読み、カーソルを次へ進める。
@@ -633,6 +683,21 @@ mod tests {
         } else {
             Some(cursor.long())
         };
+        let referenced_data_file = if cursor.long() == 0 {
+            None
+        } else {
+            Some(cursor.string())
+        };
+        let content_offset = if cursor.long() == 0 {
+            None
+        } else {
+            Some(cursor.long())
+        };
+        let content_size_in_bytes = if cursor.long() == 0 {
+            None
+        } else {
+            Some(cursor.long())
+        };
         Entry {
             status,
             snapshot_id,
@@ -651,6 +716,9 @@ mod tests {
             upper_bounds,
             split_offsets,
             first_row_id,
+            referenced_data_file,
+            content_offset,
+            content_size_in_bytes,
         }
     }
 
@@ -758,17 +826,20 @@ mod tests {
         ManifestList {
             snapshot_id: 42,
             sequence_number: 5,
-            manifest_path: "opfs://ake/tables/events/metadata/00000-m0-42.avro",
-            manifest_length: 128,
-            added_data_files: 0,
-            existing_data_files: 1,
-            deleted_data_files: 2,
-            added_rows: 0,
-            existing_rows: 3,
-            deleted_rows: 7,
-            min_sequence_number: 2,
-            first_row_id: None,
-            partition_bounds: None,
+            manifests: vec![ManifestListEntry {
+                content: 0,
+                manifest_path: "opfs://ake/tables/events/metadata/00000-m0-42.avro",
+                manifest_length: 128,
+                added_data_files: 0,
+                existing_data_files: 1,
+                deleted_data_files: 2,
+                added_rows: 0,
+                existing_rows: 3,
+                deleted_rows: 7,
+                min_sequence_number: 2,
+                first_row_id: None,
+                partition_bounds: None,
+            }],
         }
     }
 
@@ -974,14 +1045,15 @@ mod tests {
     #[test]
     fn manifest_list_writes_first_row_id_when_files_are_added() {
         let mut input = manifest_list();
-        input.added_data_files = 2;
-        input.existing_data_files = 0;
-        input.deleted_data_files = 0;
-        input.added_rows = 3;
-        input.existing_rows = 0;
-        input.deleted_rows = 0;
-        input.min_sequence_number = 5;
-        input.first_row_id = Some(100);
+        let entry = &mut input.manifests[0];
+        entry.added_data_files = 2;
+        entry.existing_data_files = 0;
+        entry.deleted_data_files = 0;
+        entry.added_rows = 3;
+        entry.existing_rows = 0;
+        entry.deleted_rows = 0;
+        entry.min_sequence_number = 5;
+        entry.first_row_id = Some(100);
         let files = read_manifest_files(&write_manifest_list(&input, &SYNC_LIST));
         assert_eq!(files[0].first_row_id, Some(100));
     }
@@ -1020,9 +1092,60 @@ mod tests {
         // "Scan Planning" 節。identity partition の値の範囲を書くと、読み手が
         // manifest を丸ごと読まずに済む
         let mut input = manifest_list();
-        input.partition_bounds = Some((1_000, 9_000));
+        input.manifests[0].partition_bounds = Some((1_000, 9_000));
         let files = read_manifest_files(&write_manifest_list(&input, &[0x33; 16]));
         assert_eq!(files[0].partition_bounds, Some((1_000, 9_000)));
+    }
+
+    /// manifest list は、データ manifest と削除 manifest を並べられる。
+    #[test]
+    fn manifest_list_writes_data_and_delete_manifests() {
+        let mut input = manifest_list();
+        input.manifests.push(ManifestListEntry {
+            content: 1,
+            manifest_path: "opfs://ake/tables/events/metadata/00000-d0-42.avro",
+            manifest_length: 64,
+            added_data_files: 1,
+            existing_data_files: 0,
+            deleted_data_files: 0,
+            added_rows: 3,
+            existing_rows: 0,
+            deleted_rows: 0,
+            min_sequence_number: 5,
+            first_row_id: None,
+            partition_bounds: None,
+        });
+        let files = read_manifest_files(&write_manifest_list(&input, &SYNC_LIST));
+        assert_eq!(files.len(), 2);
+        assert_eq!(files[0].content, 0);
+        assert_eq!(files[1].content, 1);
+        assert_eq!(
+            files[1].manifest_path,
+            "opfs://ake/tables/events/metadata/00000-d0-42.avro"
+        );
+        assert_eq!(files[1].added_data_files, 1);
+        assert_eq!(files[1].added_rows, 3);
+    }
+
+    /// 削除 manifest のエントリーは、Puffin の参照情報を持つ。
+    #[test]
+    fn delete_manifest_entry_has_puffin_reference() {
+        let mut file = data_file(FileStatus::Added);
+        file.content = 1;
+        file.file_format = "puffin";
+        file.referenced_data_file = Some("opfs://ake/data.parquet");
+        file.content_offset = Some(4);
+        file.content_size_in_bytes = Some(50);
+        let bytes = write_manifest(EMPTY_SCHEMA, PARTITION_FIELDS, "deletes", &[file], &SYNC);
+        let entries = read_entries(&bytes);
+        assert_eq!(entries[0].content, 1);
+        assert_eq!(entries[0].file_format, "puffin");
+        assert_eq!(
+            entries[0].referenced_data_file.as_deref(),
+            Some("opfs://ake/data.parquet")
+        );
+        assert_eq!(entries[0].content_offset, Some(4));
+        assert_eq!(entries[0].content_size_in_bytes, Some(50));
     }
 
     /// 固定ファイルの Avro スキーマが、JSON の record として読める。

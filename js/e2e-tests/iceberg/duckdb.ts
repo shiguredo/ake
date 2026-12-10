@@ -46,7 +46,11 @@ export class DuckDbIceberg {
    * metadata と manifest はバッファとして、データファイルは File として登録する。
    * File は OPFS から取得したスナップショットであり、元のパスが削除されても読める。
    */
-  async register(record: CatalogRecord, files: readonly File[]): Promise<void> {
+  async register(
+    record: CatalogRecord,
+    files: readonly File[],
+    deleteFiles: readonly { readonly path: string; readonly file: File }[] = [],
+  ): Promise<void> {
     const database = this.#database;
     if (database === undefined) {
       throw new Error("duckdb is not open");
@@ -65,6 +69,22 @@ export class DuckDbIceberg {
     this.#registered.push(record.manifestListPath);
     await database.registerFileBuffer(record.manifestPath, copyBytes(record.manifestBytes));
     this.#registered.push(record.manifestPath);
+    if (record.deleteManifestPath !== undefined && record.deleteManifestBytes !== undefined) {
+      await database.registerFileBuffer(
+        record.deleteManifestPath,
+        copyBytes(record.deleteManifestBytes),
+      );
+      this.#registered.push(record.deleteManifestPath);
+    }
+    for (const deleteFile of deleteFiles) {
+      await database.registerFileHandle(
+        deleteFile.path,
+        deleteFile.file,
+        DuckDBDataProtocol.BROWSER_FILEREADER,
+        true,
+      );
+      this.#registered.push(deleteFile.path);
+    }
 
     for (const [index, dataFile] of record.dataFiles.entries()) {
       const file = files[index];

@@ -54,6 +54,17 @@ export interface FileForEncoding {
   readonly deleted?: boolean;
 }
 
+/** Wasm に渡す削除ベクターの情報。64 bit の値は 10 進文字列で渡す */
+export interface DeleteFileForEncoding {
+  readonly relativePath: string;
+  readonly sizeInBytes: string;
+  readonly referencedDataFile: string;
+  readonly contentOffset: string;
+  readonly contentSizeInBytes: string;
+  readonly cardinality: string;
+  readonly partitionStartMs: number;
+}
+
 /** 外したコンパクション入力の集計 */
 export interface ReplacedFileTotals {
   readonly fileCount: number;
@@ -69,6 +80,7 @@ export interface EncodeIcebergOptions {
   readonly operation: "append" | "replace" | "delete";
   readonly files: readonly FileForEncoding[];
   readonly deletedFiles?: readonly FileForEncoding[];
+  readonly deleteFiles?: readonly DeleteFileForEncoding[];
   readonly fields?: readonly IcebergFieldDefinition[];
   readonly tableUuid?: string;
   readonly nextRowId?: bigint;
@@ -86,6 +98,8 @@ export interface EncodedIcebergSnapshot {
   readonly metadataBytes: Uint8Array;
   readonly manifestListBytes: Uint8Array;
   readonly manifestBytes: Uint8Array;
+  readonly deleteManifestPath: string | undefined;
+  readonly deleteManifestBytes: Uint8Array | undefined;
   /** 残るファイルごとに、先頭の行 ID、追加時のスナップショット ID、sequence number を持つ */
   readonly fileOrigins: BigInt64Array;
 }
@@ -141,6 +155,7 @@ export async function encodeIcebergSnapshot(
     snapshotId,
     operation: options.operation,
     files: [...options.files, ...(options.deletedFiles ?? [])],
+    deleteFiles: options.deleteFiles,
     nextRowId: options.nextRowId?.toString(),
     // 保持版を JS で JSON として読んで作り直すと、64 bit の行 ID が丸められる。
     previousMetadata:
@@ -181,6 +196,8 @@ export async function encodeIcebergSnapshot(
         metadataBytes: artifacts.takeMetadata(),
         manifestListBytes: artifacts.takeManifestList(),
         manifestBytes: artifacts.takeManifest(),
+        deleteManifestPath: artifacts.deleteManifestPath(),
+        deleteManifestBytes: artifacts.takeDeleteManifest(),
         fileOrigins: artifacts.takeFileOrigins(),
       };
     } finally {

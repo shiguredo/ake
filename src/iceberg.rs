@@ -14,7 +14,7 @@ pub mod manifest;
 pub mod metadata;
 pub mod schema;
 
-use manifest::{ColumnStatistics, FileStatus, ManifestDataFile, ManifestList};
+use manifest::{ColumnStatistics, FileStatus, ManifestDataFile, ManifestList, ManifestListEntry};
 use metadata::{MetadataInput, MetadataLogEntry, SnapshotHistoryEntry};
 
 /// 新しいスナップショットの操作。
@@ -70,6 +70,25 @@ pub struct SnapshotFile<'a> {
     pub split_offsets: Option<&'a [i64]>,
 }
 
+/// スナップショットに追加する削除ベクター。
+#[derive(Debug)]
+pub struct DeleteFileInput<'a> {
+    /// Puffin ファイルの、ストアのルートからの相対パス。
+    pub relative_path: &'a str,
+    /// Puffin ファイルのバイト数。
+    pub size_in_bytes: i64,
+    /// 削除ベクターが参照するデータファイルの、相対パス。
+    pub referenced_data_file: &'a str,
+    /// Puffin ファイル内での削除ベクターの開始オフセット。
+    pub content_offset: i64,
+    /// Puffin ファイル内での削除ベクターの長さ。
+    pub content_size_in_bytes: i64,
+    /// 削除する行数。
+    pub cardinality: i64,
+    /// 参照するデータファイルのパーティション開始時刻。
+    pub partition_start_ms: i64,
+}
+
 /// スナップショットに含まれる、または置き換えで外れたファイルの集計。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct FileTotals {
@@ -121,6 +140,8 @@ pub struct SnapshotInput<'a> {
     pub files: &'a [SnapshotFile<'a>],
     /// コンパクションで置き換えた入力。現在の manifest に載せず、summary に集計を記す。
     pub replaced: FileTotals,
+    /// このスナップショットで追加する削除ベクター。
+    pub delete_files: &'a [DeleteFileInput<'a>],
     /// 保持するスナップショットの履歴。古い順に並べる。
     pub history: &'a [SnapshotHistoryEntry],
     /// 保持する metadata.json の履歴。古い順に並べる。
@@ -146,6 +167,10 @@ pub struct SnapshotArtifacts {
     pub manifest_list: Vec<u8>,
     /// manifest の Avro バイト列。
     pub manifest: Vec<u8>,
+    /// 削除 manifest の場所。削除ベクターが無い場合は `None`。
+    pub delete_manifest_path: Option<String>,
+    /// 削除 manifest の Avro バイト列。削除ベクターが無い場合は空である。
+    pub delete_manifest: Vec<u8>,
     /// 生きている入力ファイルの来歴。削除したファイルを除き、入力の順と同じである。
     pub origins: Vec<FileOrigin>,
 }
@@ -242,15 +267,20 @@ pub fn build_snapshot(input: &SnapshotInput<'_>) -> Result<SnapshotArtifacts, St
             statistics: file.statistics,
             split_offsets: file.split_offsets,
             explicit_first_row_id: file.rewritten,
+            content: 0,
+            file_format: "PARQUET",
+            referenced_data_file: None,
+            content_offset: None,
+            content_size_in_bytes: None,
         });
     }
     // 削除したファイルを manifest に書けるのは delete と replace のときである。
     // 追記だけのスナップショットは、削除を含めない。
     match input.operation {
         Operation::Delete => {
-            if deleted.files == 0 {
+            if deleted.files == 0 && input.delete_files.is_empty() {
                 return Err(String::from(
-                    "iceberg delete snapshot must remove at least one file",
+                    "iceberg delete snapshot must remove or mark at least one file",
                 ));
             }
             if added.files > 0 {
@@ -258,6 +288,11 @@ pub fn build_snapshot(input: &SnapshotInput<'_>) -> Result<SnapshotArtifacts, St
             }
         }
         Operation::Append => {
+            if !input.delete_files.is_empty() {
+                return Err(String::from(
+                    "iceberg append snapshot must not add delete files",
+                ));
+            }
             if deleted.files > 0 {
                 return Err(String::from(
                     "iceberg snapshot operation cannot delete files: only delete snapshots can",
@@ -265,7 +300,11 @@ pub fn build_snapshot(input: &SnapshotInput<'_>) -> Result<SnapshotArtifacts, St
             }
         }
         Operation::Replace => {
-            // 置き換えでは、外した入力ファイルを DELETED エントリーとして書く
+            if !input.delete_files.is_empty() {
+                return Err(String::from(
+                    "iceberg replace snapshot must not add delete files",
+                ));
+            }
         }
     }
 
@@ -275,25 +314,108 @@ pub fn build_snapshot(input: &SnapshotInput<'_>) -> Result<SnapshotArtifacts, St
     let manifest = manifest::write_manifest(
         &schema,
         &partition_fields,
+        "data",
         &manifest_files,
         &input.sync_markers[0],
     );
+    let mut manifest_entries = alloc::vec![ManifestListEntry {
+        content: 0,
+        manifest_path: &manifest_path,
+        manifest_length: i64::try_from(manifest.len())
+            .map_err(|_| "iceberg manifest is too large")?,
+        added_data_files: added.files,
+        existing_data_files: existing.files,
+        deleted_data_files: deleted.files,
+        added_rows: added.rows,
+        existing_rows: existing.rows,
+        deleted_rows: deleted.rows,
+        min_sequence_number,
+        first_row_id: (added.files > 0).then_some(input.next_row_id),
+        partition_bounds,
+    }];
+    let mut delete_manifest_path: Option<String> = None;
+    let mut delete_manifest_bytes = Vec::new();
+    let delete_manifest_storage = if input.delete_files.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "{table_path}/metadata/{}-d0-{}.avro",
+            input.table_uuid, input.snapshot_id
+        )
+    };
+    if !input.delete_files.is_empty() {
+        let mut delete_partition_bounds: Option<(i64, i64)> = None;
+        let mut delete_rows = 0_i64;
+        let mut manifest_files = Vec::with_capacity(input.delete_files.len());
+        let mut paths = Vec::with_capacity(input.delete_files.len());
+        let mut referenced = Vec::with_capacity(input.delete_files.len());
+        for file in input.delete_files {
+            let full_path = format!("{}/{}", input.store_path, file.relative_path);
+            let full_referenced = format!("{}/{}", input.store_path, file.referenced_data_file);
+            paths.push(full_path);
+            referenced.push(full_referenced);
+            delete_partition_bounds = Some(match delete_partition_bounds {
+                None => (file.partition_start_ms, file.partition_start_ms),
+                Some((minimum, maximum)) => (
+                    minimum.min(file.partition_start_ms),
+                    maximum.max(file.partition_start_ms),
+                ),
+            });
+            delete_rows = delete_rows
+                .checked_add(file.cardinality)
+                .ok_or("iceberg delete rows exceed i64")?;
+        }
+        for (index, file) in input.delete_files.iter().enumerate() {
+            manifest_files.push(ManifestDataFile {
+                status: FileStatus::Added,
+                snapshot_id: input.snapshot_id,
+                data_sequence_number: input.version,
+                first_row_id: None,
+                path: &paths[index],
+                size_in_bytes: file.size_in_bytes,
+                record_count: file.cardinality,
+                partition_start_ms: file.partition_start_ms,
+                statistics: None,
+                split_offsets: None,
+                explicit_first_row_id: false,
+                content: 1,
+                file_format: "puffin",
+                referenced_data_file: Some(&referenced[index]),
+                content_offset: Some(file.content_offset),
+                content_size_in_bytes: Some(file.content_size_in_bytes),
+            });
+        }
+        let bytes = manifest::write_manifest(
+            &schema,
+            &partition_fields,
+            "deletes",
+            &manifest_files,
+            &input.sync_markers[0],
+        );
+        manifest_entries.push(ManifestListEntry {
+            content: 1,
+            manifest_path: &delete_manifest_storage,
+            manifest_length: i64::try_from(bytes.len())
+                .map_err(|_| "iceberg delete manifest is too large")?,
+            added_data_files: i32::try_from(manifest_files.len())
+                .map_err(|_| "too many iceberg delete files")?,
+            existing_data_files: 0,
+            deleted_data_files: 0,
+            added_rows: delete_rows,
+            existing_rows: 0,
+            deleted_rows: 0,
+            min_sequence_number: input.version,
+            first_row_id: None,
+            partition_bounds: delete_partition_bounds,
+        });
+        delete_manifest_path = Some(delete_manifest_storage.clone());
+        delete_manifest_bytes = bytes;
+    }
     let manifest_list = manifest::write_manifest_list(
         &ManifestList {
             snapshot_id: input.snapshot_id,
             sequence_number: input.version,
-            manifest_path: &manifest_path,
-            manifest_length: i64::try_from(manifest.len())
-                .map_err(|_| "iceberg manifest is too large")?,
-            added_data_files: added.files,
-            existing_data_files: existing.files,
-            deleted_data_files: deleted.files,
-            added_rows: added.rows,
-            existing_rows: existing.rows,
-            deleted_rows: deleted.rows,
-            min_sequence_number,
-            first_row_id: (added.files > 0).then_some(input.next_row_id),
-            partition_bounds,
+            manifests: manifest_entries,
         },
         &input.sync_markers[1],
     );
@@ -330,6 +452,8 @@ pub fn build_snapshot(input: &SnapshotInput<'_>) -> Result<SnapshotArtifacts, St
         metadata,
         manifest_list,
         manifest,
+        delete_manifest_path,
+        delete_manifest: delete_manifest_bytes,
         origins,
     })
 }
@@ -483,6 +607,7 @@ mod tests {
             next_row_id: 0,
             files: &files,
             replaced: super::FileTotals::default(),
+            delete_files: &[],
             history: &[],
             metadata_log: &[],
             sync_markers: sync,
@@ -556,6 +681,7 @@ mod tests {
             next_row_id: 5,
             files: &files,
             replaced: super::FileTotals::default(),
+            delete_files: &[],
             history: &[],
             metadata_log: &[],
             sync_markers: sync,
@@ -601,7 +727,7 @@ mod tests {
 
     /// 削除するファイルが無い delete は拒否する。
     #[test]
-    fn build_snapshot_rejects_delete_without_removed_files() {
+    fn build_snapshot_rejects_delete_without_removed_files_or_vectors() {
         let sync = [[0x33_u8; 16]; 2];
         let origin = FileOrigin {
             snapshot_id: 100,
@@ -627,6 +753,7 @@ mod tests {
             next_row_id: 2,
             files: &files,
             replaced: super::FileTotals::default(),
+            delete_files: &[],
             history: &[],
             metadata_log: &[],
             sync_markers: sync,
@@ -634,7 +761,7 @@ mod tests {
         .expect_err("消すファイルが無い delete は作れない");
         assert_eq!(
             error,
-            "iceberg delete snapshot must remove at least one file"
+            "iceberg delete snapshot must remove or mark at least one file"
         );
     }
 
@@ -656,6 +783,7 @@ mod tests {
             next_row_id: 0,
             files: &files,
             replaced: super::FileTotals::default(),
+            delete_files: &[],
             history: &[],
             metadata_log: &[],
             sync_markers: sync,
@@ -694,6 +822,7 @@ mod tests {
             next_row_id: 0,
             files: &files,
             replaced: super::FileTotals::default(),
+            delete_files: &[],
             history: &[],
             metadata_log: &[],
             sync_markers: sync,
@@ -730,6 +859,7 @@ mod tests {
             next_row_id: 2,
             files: &files,
             replaced: super::FileTotals::default(),
+            delete_files: &[],
             history: &[],
             metadata_log: &[],
             sync_markers: sync,
@@ -774,6 +904,7 @@ mod tests {
                 rows: 2,
                 bytes: 20,
             },
+            delete_files: &[],
             history: &[],
             metadata_log: &[],
             sync_markers: sync,
@@ -844,6 +975,7 @@ mod lineage_rewrite_tests {
                 rows: 2,
                 bytes: 20,
             },
+            delete_files: &[],
             history: &[],
             metadata_log: &[],
             sync_markers: sync,
@@ -878,5 +1010,74 @@ mod lineage_rewrite_tests {
             .expect("整数である");
         assert_eq!(added_rows, 0);
         assert_eq!(artifacts.origins[0].first_row_id, Some(0));
+    }
+}
+#[cfg(test)]
+mod deletion_snapshot_tests {
+    use super::{
+        DeleteFileInput, FileOrigin, Operation, SnapshotFile, SnapshotInput, build_snapshot,
+    };
+    use crate::parquet::schema::{DataType, Field};
+    use alloc::vec;
+    use alloc::vec::Vec;
+
+    fn fields() -> Vec<Field> {
+        vec![Field::new("id", DataType::Int64)]
+    }
+
+    /// 削除ベクターだけの delete スナップショットを組み立てられる。
+    #[test]
+    fn delete_snapshot_writes_delete_manifest() {
+        let sync = [[0x66_u8; 16]; 2];
+        let data_file = "tables/events/partition_ms=3600000/partition_start_ms=0/000000.parquet";
+        let files = [SnapshotFile {
+            relative_path: data_file,
+            size_in_bytes: 20,
+            record_count: 2,
+            origin: Some(FileOrigin {
+                snapshot_id: 1,
+                sequence_number: 1,
+                first_row_id: Some(0),
+            }),
+            deleted: false,
+            rewritten: false,
+            statistics: None,
+            split_offsets: None,
+        }];
+        let delete_files = [DeleteFileInput {
+            relative_path: "tables/events/metadata/dv-1.puffin",
+            size_in_bytes: 100,
+            referenced_data_file: data_file,
+            content_offset: 4,
+            content_size_in_bytes: 50,
+            cardinality: 1,
+            partition_start_ms: 0,
+        }];
+        let artifacts = build_snapshot(&SnapshotInput {
+            store_path: "opfs://ake",
+            table: "events",
+            table_uuid: "00000000-0000-4000-8000-000000000000",
+            snapshot_id: 2,
+            parent_snapshot_id: Some(1),
+            version: 2,
+            timestamp_ms: 1_700_000_000_002,
+            fields: &fields(),
+            operation: Operation::Delete,
+            next_row_id: 2,
+            files: &files,
+            replaced: super::FileTotals::default(),
+            delete_files: &delete_files,
+            history: &[],
+            metadata_log: &[],
+            sync_markers: sync,
+        })
+        .expect("削除スナップショットを作れる");
+        assert_eq!(
+            artifacts.delete_manifest_path.as_deref(),
+            Some(
+                "opfs://ake/tables/events/metadata/00000000-0000-4000-8000-000000000000-d0-2.avro"
+            )
+        );
+        assert!(!artifacts.delete_manifest.is_empty());
     }
 }

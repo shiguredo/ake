@@ -110,3 +110,18 @@ export async function gcOrphans(
   }
   return { deleted, kept };
 }
+
+/** ストアのディレクトリにあるファイルを 1 つ読む */
+export async function readOpfsFile(storeDirectory: string, relativePath: string): Promise<File> {
+  const parts = relativePath.split("/");
+  const name = parts.pop();
+  if (name === undefined || name === "") {
+    throw new Error(`invalid path: path=${JSON.stringify(relativePath)}`);
+  }
+  let directory = await openStoreDirectory(storeDirectory);
+  for (const part of parts) {
+    directory = await directory.getDirectoryHandle(part);
+  }
+  const handle = await directory.getFileHandle(name);
+  return handle.getFile();
+}

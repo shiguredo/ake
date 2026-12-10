@@ -200,6 +200,15 @@ test("Iceberg の仮想 FS 読み取りを一通り検証する", async ({ page,
   assert.equal(crossPartition.details["count"], 2);
   assert.equal(crossPartition.details["total"], 3);
 
+  const deletionVector = scenarioOf(results, "deletion_vector");
+  assertSucceeded(deletionVector);
+  assert.equal(deletionVector.details["deleted"], 2);
+  assert.equal(deletionVector.details["count"], 3);
+  assert.equal(deletionVector.details["total"], 9);
+  assert.equal(deletionVector.details["deleteFiles"], 2);
+  assert.equal(deletionVector.details["hasDeleteManifest"], true);
+  assert.equal(deletionVector.details["dataFiles"], 5);
+
   const autoCompaction = scenarioOf(results, "catalog_auto_compaction");
   assertSucceeded(autoCompaction);
   // 自動コンパクションが失敗していない

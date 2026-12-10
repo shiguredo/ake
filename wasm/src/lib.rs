@@ -41,6 +41,7 @@ pub mod kind;
 pub mod notification;
 pub mod panic;
 pub mod parquet;
+pub mod puffin;
 pub mod runtime;
 pub mod segment;
 pub mod table;

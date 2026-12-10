@@ -98,6 +98,8 @@ pub mod json;
 pub mod notification;
 pub mod parquet;
 mod partition_path;
+#[doc(hidden)]
+pub mod puffin;
 mod row_lineage;
 pub mod segment;
 pub mod timestamp;

@@ -6,8 +6,8 @@ use std::mem;
 use ake::iceberg::manifest::ColumnStatistics;
 use ake::iceberg::metadata::{MetadataLogEntry, SnapshotHistoryEntry, read_history, read_previous};
 use ake::iceberg::{
-    FileOrigin, FileTotals, Operation, SnapshotArtifacts, SnapshotFile, SnapshotInput,
-    build_snapshot,
+    DeleteFileInput, FileOrigin, FileTotals, Operation, SnapshotArtifacts, SnapshotFile,
+    SnapshotInput, build_snapshot,
 };
 use ake::parquet::schema::{DataType, Field, Schema};
 use nojson::{JsonParseError, RawJson, RawJsonValue};
@@ -48,6 +48,18 @@ impl IcebergArtifacts {
     #[wasm_bindgen(js_name = takeManifest)]
     pub fn take_manifest(&mut self) -> Vec<u8> {
         mem::take(&mut self.0.manifest)
+    }
+
+    /// 削除 manifest の場所を返す。削除ベクターが無い場合は `undefined` を返す。
+    #[wasm_bindgen(js_name = deleteManifestPath)]
+    pub fn delete_manifest_path(&self) -> Option<String> {
+        self.0.delete_manifest_path.clone()
+    }
+
+    /// 削除 manifest の内容を取り出す。
+    #[wasm_bindgen(js_name = takeDeleteManifest)]
+    pub fn take_delete_manifest(&mut self) -> Vec<u8> {
+        mem::take(&mut self.0.delete_manifest)
     }
 
     /// 残るファイルごとに、先頭の行 ID、追加時のスナップショット ID、sequence number を返す。
@@ -407,6 +419,44 @@ fn encode_snapshot(request: &str, sync: &[u8]) -> Result<SnapshotArtifacts, Stri
         } else {
             FileTotals::default()
         };
+    struct DeleteFileJson {
+        relative_path: String,
+        size_in_bytes: i64,
+        referenced_data_file: String,
+        content_offset: i64,
+        content_size_in_bytes: i64,
+        cardinality: i64,
+        partition_start_ms: i64,
+    }
+    let delete_inputs: Vec<DeleteFileJson> =
+        optional::<Vec<JsonValue<'_, '_>>>(input, "deleteFiles")
+            .map_err(text_error)?
+            .unwrap_or_default()
+            .into_iter()
+            .map(|file| {
+                Ok(DeleteFileJson {
+                    relative_path: get(file, "relativePath").map_err(text_error)?,
+                    size_in_bytes: long(file, "sizeInBytes")?,
+                    referenced_data_file: get(file, "referencedDataFile").map_err(text_error)?,
+                    content_offset: long(file, "contentOffset")?,
+                    content_size_in_bytes: long(file, "contentSizeInBytes")?,
+                    cardinality: long(file, "cardinality")?,
+                    partition_start_ms: long(file, "partitionStartMs")?,
+                })
+            })
+            .collect::<Result<_, String>>()?;
+    let delete_files: Vec<DeleteFileInput<'_>> = delete_inputs
+        .iter()
+        .map(|file| DeleteFileInput {
+            relative_path: &file.relative_path,
+            size_in_bytes: file.size_in_bytes,
+            referenced_data_file: &file.referenced_data_file,
+            content_offset: file.content_offset,
+            content_size_in_bytes: file.content_size_in_bytes,
+            cardinality: file.cardinality,
+            partition_start_ms: file.partition_start_ms,
+        })
+        .collect();
     let store_path: String = get(input, "storePath").map_err(text_error)?;
     let table: String = get(input, "table").map_err(text_error)?;
     build_snapshot(&SnapshotInput {
@@ -422,6 +472,7 @@ fn encode_snapshot(request: &str, sync: &[u8]) -> Result<SnapshotArtifacts, Stri
         next_row_id,
         files: &files,
         replaced,
+        delete_files: &delete_files,
         history: &history,
         metadata_log: &metadata_log,
         sync_markers,
