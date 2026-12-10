@@ -56,3 +56,5 @@ ake = { path = ".." }
 arbitrary = { version = "1.5", features = ["derive"] }
 # cargo-fuzz が使う libFuzzer のバインディング
 libfuzzer-sys = "0.4"
+
+[workspace]
