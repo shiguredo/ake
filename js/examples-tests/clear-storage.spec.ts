@@ -246,7 +246,8 @@ test("収集中のタブがあるときに別のタブから削除すると、�
       (state) => isSettled(state) && !state.collecting && state.segmentPaths.length === 0,
     );
     const remaining = await listStoreFiles(page);
-    assert.deepEqual(remaining, [], "削除後に OPFS のファイルが残っている");
+    // 空のストアを開き直すので、カタログとディレクトリの対応を記録するファイルだけは作り直す。
+    assert.deepEqual(remaining, ["iceberg-catalog"], "削除後にデータファイルが残っている");
 
     // 開き直したストアに、もう一度溜められる。新しいセグメントは OPFS に実在する。
     // ID は partition と連番から作るため、ストアを作り直すと削除前と同じ値になり得る。

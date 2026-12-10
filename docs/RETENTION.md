@@ -4,7 +4,35 @@
 
 Ake の主目的は、ブラウザでアプリのデータを追記し、Parquet として永続化し、DuckDB で分析できることである。リテンションは、ストレージを有限に保つための補助機能である。行の不変性、追記の性能、コミットの耐久性、複数のタブからの利用、復旧を壊さないことを条件とする。
 
+通常は `@shiguredo/ake` の `Store` を使う。Iceberg のカタログが参照するデータを安全に回収する。低レベル API と Rust のリテンションは、カタログを使わずに Parquet を直接管理する用途に限る。同じディレクトリに両方のリテンションを設定しない。
+
 Ake は行単位の更新と削除を行わない。リテンションは、指定した期間を過ぎたパーティションを丸ごとドロップするライフサイクル操作として実装する。
+
+### Iceberg ストアで使う
+
+```typescript
+import { Store } from "@shiguredo/ake";
+
+const store = await Store.open({
+  directory: "ake",
+  retention: {
+    maxAgeMs: 7 * 24 * 3_600_000,
+    tableMaxAgeMs: { debug_logs: 24 * 3_600_000 },
+  },
+});
+```
+
+- 保持期間は行の時刻カラムではなく、受け付けたパーティションの終了時刻から数える。既定のパーティション幅は 1 時間である
+- `retention` を省略するか `false` を渡すと、経過時間ではデータを削除しない。設定は保存しない。同じストアを同時に開くタブでは同じ設定を渡す
+- パーティションの期限が来ると、Ake はそのデータファイルを参照しない Iceberg の削除スナップショットを公開する。古いスナップショットも、期限切れのパーティションを参照していれば `snapshotRetentionCount` にかかわらず期限切れになる。全データが期限切れになっても、テーブルは空の状態で残る
+- 版の切り替えとファイルの削除待ちを IndexedDB にまとめて記録する。読み取り中のファイルは削除せず、参照されなくなった Parquet だけを OPFS から削除する。コンパクションで置き換えたファイルも、過去版の参照がなくなった後に同じ方法で回収する
+- 追記がなくても、保守周期で回収する。すでに参照を外したファイルの削除は、開き直したときにも再試行する。ブラウザが閉じている間、スナップショットが開いている間、タブの処理が一時停止している間、削除の I/O が失敗している間は回収が遅れる
+
+判定には、ストアのワーカーが起動したときの実時刻に、その後の単調時計の経過を加えた時刻を使う。起動後に実時計が変わっても判定には影響しない。復旧したデータは、実時計が大きく進んだ状態で起動したときにすぐ失わないよう、ワーカーの起動から少なくとも保持期間と同じ長さの猶予を置く。起動時点で期限切れに見えた現行スナップショットのデータ量は `store.startupExpiryCandidates` で確認できる。猶予が過ぎる前に再起動を繰り返すと、復旧したデータの回収は遅れる。
+
+Iceberg のスナップショットの期限切れだけでは、最新の版に含まれる行は消えない。`retention` はデータを最新の版から外した上で、Iceberg のメンテナンスと同じく参照のなくなったファイルを回収する。詳しくは [Apache Iceberg のメンテナンス](https://iceberg.apache.org/docs/latest/maintenance/) を参照する。
+
+以降の節では、カタログを使わない低レベル API と Rust のリテンションを説明する。
 
 ## 2. 用語
 
@@ -64,6 +92,8 @@ const result = await connection.query(
 - ストア全体の保持期間がない場合、上限はない。テーブルごとの保持期間を指定したテーブルだけをドロップする
 
 ```typescript
+import { Store } from "@shiguredo/ake/api";
+
 const store = await Store.open({
   directory: "ake",
   retention: {
@@ -79,7 +109,7 @@ const store = await Store.open({
 
 同じディレクトリを開いているタブがある場合、後から開くタブは同じエンジンを共有する。保持期間を省略すると起動済みの設定を引き継ぎ、違う設定を明示すると接続できない。既存の設定に保持期間がある場合に `false` を指定したときも同じである。保持期間の不一致は `isStoreRetentionConflictError` で判別できる。実際に使っている設定は `store.retention` で取得できる。
 
-低レベル API と Rust でも、保持期間はエンジンの起動時に確定する。テーブルを作るときに保持期間を指定することはできない。復旧したデータの期限切れの判定にも、この設定を使う。
+`EngineRunner` と Rust でも、保持期間はエンジンの起動時に確定する。テーブルを作るときに保持期間を指定することはできない。復旧したデータの期限切れの判定にも、この設定を使う。
 
 ## 5. 判定
 
@@ -106,7 +136,7 @@ const store = await Store.open({
 
 ## 6. ドロップの実行
 
-期限切れの判定とドロップの依頼は、ティックのときだけ行う。Rust では `Event::Tick`、低レベル JavaScript では `EngineRunner.tick`、高レベル API ではワーカーが定期的に送るティックである。
+期限切れの判定とドロップの依頼は、ティックのときだけ行う。Rust では `Event::Tick`、`EngineRunner` では `tick()` を使う。低レベルの `Store` ではワーカーが定期的にティックを送る。
 
 - 同時に依頼するディレクトリの削除は 1 件だけであり、1 回のティックで依頼する削除も 1 件だけにする。残りは後続のティックで処理する
 - 失敗したパーティションは待ち行列の末尾へ戻す。特定のパーティションが後続を追い越し続けないようにするためである
@@ -126,18 +156,18 @@ const store = await Store.open({
 | --- | --- |
 | `PartitionDropped` | 期限切れのパーティションをドロップした。`table`、`partition_start_ms`、`segments`、`bytes` を持つ |
 | `PartitionDropFailed` | ドロップに失敗した。失敗したパーティションは待ち行列の末尾へ戻り、次のティック以降に再試行する |
-| `startupExpiryCandidates` / `Ready` | 起動した時点で期限切れに見えるが、猶予のため残しているデータの概要。高レベル JavaScript では `startupExpiryCandidates`、Rust では `Notification::Ready` の `expiry_candidate_partitions`、`expiry_candidate_segments`、`expiry_candidate_bytes` で受け取る |
+| `startupExpiryCandidates` / `Ready` | 起動した時点で期限切れに見えるが、猶予のため残しているデータの概要。低レベル JavaScript では `startupExpiryCandidates`、Rust では `Notification::Ready` の `expiry_candidate_partitions`、`expiry_candidate_segments`、`expiry_candidate_bytes` で受け取る |
 
-高レベル API の `onRetentionDrop` と `onRetentionDropFailed` は、テーブル名、セグメント数、バイト数、ドロップしたパーティションの終了時刻を渡す。終了時刻は `droppedBeforeMs` であり、保持期間の境界ではない。
+低レベルの `Store` の `onRetentionDrop` と `onRetentionDropFailed` は、テーブル名、セグメント数、バイト数、対象のパーティションの終了時刻を渡す。終了時刻は `droppedBeforeMs` であり、保持期間の境界ではない。
 
 コミットはリテンションとは別である。`commit()` の完了は、依頼した時点までの行が一度は確定済みのセグメントとして公開されたことを示す。公開の後にリテンションでドロップされても、コミットの結果は変わらない。
 
 ## 8. API
 
-### 高レベル JavaScript (`@shiguredo/ake`)
+### 低レベル JavaScript の `Store` (`@shiguredo/ake/api`)
 
 ```typescript
-import { Store } from "@shiguredo/ake";
+import { Store } from "@shiguredo/ake/api";
 
 const store = await Store.open({
   directory: "ake",
@@ -172,7 +202,7 @@ console.log(store.startupExpiryCandidates);
 2 つ目のタブで、既に開いているストアと違う保持期間を明示した場合を判別できる。
 
 ```typescript
-import { Store, isStoreRetentionConflictError } from "@shiguredo/ake";
+import { Store, isStoreRetentionConflictError } from "@shiguredo/ake/api";
 
 try {
   await Store.open({
@@ -181,12 +211,12 @@ try {
   });
 } catch (error) {
   if (isStoreRetentionConflictError(error)) {
-    console.log("既に開いているストアと保持期間が違う");
+    console.log("retention differs from the already open store");
   }
 }
 ```
 
-### 低レベル JavaScript (`@shiguredo/ake/api`)
+### 低レベル JavaScript の `EngineRunner` (`@shiguredo/ake/api`)
 
 ```typescript
 import { EngineRunner, OpfsStorage, loadWasm } from "@shiguredo/ake/api";

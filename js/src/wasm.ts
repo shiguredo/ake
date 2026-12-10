@@ -904,24 +904,15 @@ export async function initWasm(wasm: BufferSource): Promise<void> {
   await instantiate(wasm);
 }
 
-/**
- * 既に始まっている Wasm の準備を待つ
- *
- * `wasm` を渡した場合は `initWasm` と同じ。省略した場合は、準備が始まっていることを
- * 前提にする。内部向けの関数である。
- */
-export async function ensureWasmForParquet(wasm?: BufferSource): Promise<void> {
-  if (wasm === undefined) {
-    if (instantiation === undefined) {
-      throw new Error("wasm is not initialized");
-    }
-    await instantiation;
-    return;
+/** 既に始まっている Wasm の準備を待つ */
+export async function waitForWasm(): Promise<void> {
+  if (instantiation === undefined) {
+    throw new Error("wasm is not initialized");
   }
-  await initWasm(wasm);
+  await instantiation;
 }
 
-/** Parquet の読み出しで使う Wasm の関数を呼ぶ */
-export function callWasmForParquet<Result>(body: () => Result): Result {
+/** 初期化済みの Wasm の関数を呼び、パニックを通常のエラーと区別する */
+export function callInitializedWasm<Result>(body: () => Result): Result {
   return call(body);
 }

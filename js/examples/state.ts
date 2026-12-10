@@ -3,7 +3,7 @@
 // 状態は signal で持ち、画面は値を読むだけにする。
 
 import { signal } from "@preact/signals";
-import type { JsonSchema, JsonTable, SegmentInfo, StartupExpiryCandidates } from "@shiguredo/ake";
+import type { JsonSchema, JsonTable, SegmentInfo } from "@shiguredo/ake";
 import { Store } from "@shiguredo/ake";
 
 import { forgetSegments, runQuery } from "./duckdb.ts";
@@ -17,8 +17,7 @@ const DIRECTORY = "ake-example";
 /**
  * パーティションの幅 (ミリ秒)
  *
- * 公開 API の既定値は 1 時間である。サンプルではドロップを数分で観察できるように 1 分にする。
- * セグメントの確定間隔 (5 秒) の 12 倍であり、自動コンパクションの対象数と一致する。
+ * 公開 API の既定値は 1 時間である。サンプルでは時間区間ごとの集計を試しやすいように 1 分にする。
  */
 const PARTITION_MS = 60_000;
 
@@ -88,25 +87,14 @@ export const SEGMENT_INTERVAL_MS = 5000;
  */
 export const COMPACTION_MIN_SEGMENTS = 12;
 
+/** テーブルごとに保持する最新のスナップショット数。画面の説明にも使う */
+export const SNAPSHOT_RETENTION_COUNT = 2;
+
+/** ログを保存する期間 (分)。パーティションの終了から数える */
+export const RETENTION_MINUTES = 10;
+
 /** 確定済みのセグメントの一覧を読み直す間隔 (ミリ秒) */
 const REFRESH_INTERVAL_MS = 1000;
-
-/** 既定のリテンションの期間 (ミリ秒) */
-const DEFAULT_RETENTION_MAX_AGE_MS = 60_000;
-
-/**
- * 画面で選べるリテンションの期間。0 は明示的に無効にする
- *
- * リテンションの期間はパーティションの幅 (1 分) 以上でなければならないため、1 分以上の
- * 選択肢だけを用意する。
- */
-export const RETENTION_OPTIONS: readonly { readonly label: string; readonly maxAgeMs: number }[] = [
-  { label: "1 分", maxAgeMs: 60_000 },
-  { label: "2 分", maxAgeMs: 120_000 },
-  { label: "5 分", maxAgeMs: 300_000 },
-  { label: "15 分", maxAgeMs: 900_000 },
-  { label: "なし", maxAgeMs: 0 },
-];
 
 /** 画面に残す、行を捨てた理由の件数 */
 const DROPPED_REASONS_LIMIT = 5;
@@ -227,22 +215,6 @@ export const opfsEntries = signal<readonly OpfsEntry[]>([]);
 /** OPFS の一覧を上限で打ち切ったかどうか */
 export const opfsTruncated = signal(false);
 
-/** リテンションの期間 (ミリ秒)。0 の場合はドロップしない */
-export const retentionMaxAgeMs = signal(DEFAULT_RETENTION_MAX_AGE_MS);
-
-/** リテンションでドロップしたパーティションの数 */
-export const retentionDrops = signal(0);
-
-/** リテンションのドロップに失敗した回数 */
-export const retentionDropFailures = signal(0);
-
-/** 起動時に期限切れに見えるが、猶予中で残っているデータの概要 */
-export const startupExpiryCandidates = signal<StartupExpiryCandidates>({
-  partitions: 0,
-  segments: 0,
-  bytes: 0n,
-});
-
 /** 入力中の SQL */
 export const queryText = signal(PRESETS[0]?.sql ?? "");
 
@@ -268,9 +240,6 @@ let loopback: Loopback | undefined;
 
 /** getStats() を呼び出すタイマー。収集していない間は undefined */
 let collectTimer: ReturnType<typeof setInterval> | undefined;
-
-/** 実行中の収集。終わるまでストアを閉じないために保持する */
-let collectingTask: Promise<void> | undefined;
 
 /** 確定済みのセグメントの一覧を読み直すタイマー。最初にストアを開いたときに始める */
 let refreshTimer: ReturnType<typeof setInterval> | undefined;
@@ -561,65 +530,41 @@ function releaseHeldOpenLock(): void {
 }
 
 /** ストアを開く */
-export function openStore(inheritRetention = false): Promise<void> {
+export function openStore(): Promise<void> {
   return serializeStoreOperation(async () => {
     errorMessage.value = "";
     // 開けなかった理由は openStoreNow が画面の状態へ反映する
-    await openStoreNow(inheritRetention);
-  });
-}
-
-/**
- * 指定したリテンションでストアを開く
- *
- * `maxAgeMs` が 0 の場合は、リテンションを明示的に無効にして開く。省略して
- * ほかのタブの設定を黙って引き継ぐことはしない。
- */
-function openWithRetention(maxAgeMs: number | undefined): Promise<Store> {
-  return Store.open({
-    directory: DIRECTORY,
-    partitionMs: PARTITION_MS,
-    // 期間なしは false で明示する。undefined は、先に開いたタブの設定を引き継ぐ意味になる
-    retention: maxAgeMs === undefined ? false : { maxAgeMs },
+    await openStoreNow();
   });
 }
 
 /**
  * ストアを開く
  *
- * 失敗した場合は、その内容を画面の状態へ反映し、リジェクトせずに false を返す。
+ * 失敗した場合は、その内容を画面の状態へ反映する。
  * `serializeStoreOperation` の中から呼び出すこと。
  */
-async function openStoreNow(inheritRetention = false): Promise<boolean> {
+async function openStoreNow(): Promise<void> {
   if (store !== undefined) {
-    return true;
+    return;
   }
   let opened: Store | undefined;
   try {
     await waitForClearToFinish();
     releaseOpenLock = await holdOpenLock();
     storeStatus.value = "opening";
-    opened = inheritRetention
-      ? await Store.open({
-          directory: DIRECTORY,
-          partitionMs: PARTITION_MS,
-        })
-      : await openWithRetention(retentionMaxAgeMs.value > 0 ? retentionMaxAgeMs.value : undefined);
-    // ほかのタブのエンジンを共有した場合は、その実効値を画面へ反映する
-    retentionMaxAgeMs.value = opened.retention?.maxAgeMs ?? 0;
-    startupExpiryCandidates.value = opened.startupExpiryCandidates;
+    opened = await Store.open({
+      directory: DIRECTORY,
+      partitionMs: PARTITION_MS,
+      snapshotRetentionCount: SNAPSHOT_RETENTION_COUNT,
+      retention: { maxAgeMs: RETENTION_MINUTES * 60_000 },
+    });
     opened.onDropped = (dropped): void => {
       droppedRows.value += dropped.rows;
       droppedReasons.value = [dropped.reason, ...droppedReasons.value].slice(
         0,
         DROPPED_REASONS_LIMIT,
       );
-    };
-    opened.onRetentionDrop = (): void => {
-      retentionDrops.value += 1;
-    };
-    opened.onRetentionDropFailed = (): void => {
-      retentionDropFailures.value += 1;
     };
     // テーブルを取得できてから、開いたストアとして扱う
     const openedTable = await opened.jsonTable(TABLE, SCHEMA);
@@ -640,7 +585,7 @@ async function openStoreNow(inheritRetention = false): Promise<boolean> {
     }
     // 開けなかったタブが、ほかのタブによる削除を妨げないようにする
     releaseHeldOpenLock();
-    return false;
+    return;
   }
   // セグメントは自動で確定されるため、一覧を定期的に読み直す
   refreshTimer ??= setInterval(() => {
@@ -648,7 +593,6 @@ async function openStoreNow(inheritRetention = false): Promise<boolean> {
     void refreshQuietly();
   }, REFRESH_INTERVAL_MS);
   await refreshQuietly();
-  return true;
 }
 
 /**
@@ -675,9 +619,6 @@ async function closeStoreNow(): Promise<void> {
     appendedRows.value = 0;
     droppedRows.value = 0;
     droppedReasons.value = [];
-    retentionDrops.value = 0;
-    retentionDropFailures.value = 0;
-    startupExpiryCandidates.value = { partitions: 0, segments: 0, bytes: 0n };
     queryResult.value = undefined;
     // 閉じるのに失敗しても解放する。解放しないと、削除するタブは待ち時間を超えて失敗する
     releaseHeldOpenLock();
@@ -767,7 +708,7 @@ export function startCollecting(): Promise<void> {
     collecting.value = true;
     collectTimer = setInterval(() => {
       // 失敗は collect の中で画面の状態へ反映するため、完了は待たない
-      collectingTask = collect();
+      void collect();
     }, COLLECT_INTERVAL_MS);
   });
 }
@@ -779,80 +720,6 @@ export function stopCollecting(): void {
   loopback?.stop();
   loopback = undefined;
   collecting.value = false;
-}
-
-/** 実行中の収集が終わるのを待つ */
-async function waitForCollecting(): Promise<void> {
-  if (collectingTask !== undefined) {
-    await collectingTask;
-    collectingTask = undefined;
-  }
-}
-
-/**
- * リテンションの期間を変えて、ストアを開き直す
- *
- * リテンションはストアを開くときにしか指定できないため、変更には開き直しが必要である。
- * ほかのタブがストアを開いている間は、そのエンジンの設定と食い違うため変更できない。
- */
-export function setRetention(maxAgeMs: number): Promise<void> {
-  return run(() =>
-    serializeStoreOperation(async () => {
-      if (store === undefined) {
-        retentionMaxAgeMs.value = maxAgeMs;
-        await openStoreNow();
-        return;
-      }
-      if (maxAgeMs === (store.retention?.maxAgeMs ?? 0)) {
-        return;
-      }
-      const previous = retentionMaxAgeMs.value;
-      const wasCollecting = collecting.value;
-      // 収集を止め、実行中の収集が終わってから確定する。そうしないと、確定の後に
-      // 追加された行が、閉じるときに失われる
-      stopCollecting();
-      await waitForCollecting();
-      try {
-        // 未確定の行を失わないよう、閉じる前に確定する
-        await store.commit();
-      } catch (error) {
-        // 確定に失敗した場合は、開いているストアを閉じない。閉じると、まだ使える
-        // ストアを失ったうえに、開き直しにも失敗することがある
-        if (wasCollecting) {
-          await startCollecting();
-        }
-        throw error;
-      }
-      try {
-        await closeStoreNow();
-      } catch (error) {
-        // 閉じるのに失敗した場合も、使える状態へ戻す。値を変えていないため、元の設定で開き直す
-        retentionMaxAgeMs.value = previous;
-        if ((await openStoreNow()) && wasCollecting) {
-          await startCollecting();
-        }
-        throw error;
-      }
-      retentionMaxAgeMs.value = maxAgeMs;
-      if (!(await openStoreNow())) {
-        // 新しい値では開けなかった。理由を残したうえで、元の値で使える状態へ戻す
-        const failure = errorMessage.value;
-        retentionMaxAgeMs.value = previous;
-        if (!(await openStoreNow())) {
-          throw new Error(
-            `failed to reopen the store with the previous retention: message=${errorMessage.value}`,
-          );
-        }
-        if (wasCollecting) {
-          await startCollecting();
-        }
-        throw new Error(failure);
-      }
-      if (wasCollecting && store !== undefined) {
-        await startCollecting();
-      }
-    }),
-  );
 }
 
 /**

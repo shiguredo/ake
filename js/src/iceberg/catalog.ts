@@ -6,10 +6,10 @@
 // システムへ直接登録できる。
 //
 // テーブルごとに現在のスナップショットを tables に、バージョンごとのスナップショットを
-// snapshots に保存する。複数のテーブルを 1 つのトランザクションで公開できる。
+// snapshots に保存する。削除が確定したファイルは、OPFS の削除が済むまで retired-files に残す。
 
 import type { IcebergTableData } from "./export.ts";
-import type { ManifestColumnStatistics } from "./manifest.ts";
+
 /** IndexedDB に保存するデータファイル 1 つ分の情報 */
 export interface CatalogDataFile {
   /** Iceberg のメタデータに書く場所 */
@@ -37,6 +37,15 @@ export interface CatalogColumnStatistics {
   readonly nullValueCounts?: Readonly<Record<string, string>>;
   readonly lowerBounds?: Readonly<Record<string, string>>;
   readonly upperBounds?: Readonly<Record<string, string>>;
+}
+
+/** Parquet の Footer から取り出した、Iceberg の field ID ごとのカラム統計 */
+export interface ManifestColumnStatistics {
+  readonly columnSizes: ReadonlyMap<number, bigint>;
+  readonly valueCounts: ReadonlyMap<number, bigint>;
+  readonly nullValueCounts: ReadonlyMap<number, bigint>;
+  readonly lowerBounds: ReadonlyMap<number, Uint8Array>;
+  readonly upperBounds: ReadonlyMap<number, Uint8Array>;
 }
 
 /** 数値の map を、IndexedDB に保存できるオブジェクトにする */
@@ -346,7 +355,7 @@ export class IcebergCatalog {
    * はじめて開くときは、テーブルを保存するオブジェクトストアを作る。
    */
   static async open(name: string): Promise<IcebergCatalog> {
-    const request = indexedDB.open(name, 3);
+    const request = indexedDB.open(name, 4);
     request.addEventListener(
       "upgradeneeded",
       () => {
@@ -364,6 +373,12 @@ export class IcebergCatalog {
           const store = database.createObjectStore("snapshots", { keyPath: "id" });
           store.createIndex("table", "table");
         }
+        if (!database.objectStoreNames.contains("retired-files")) {
+          database.createObjectStore("retired-files");
+        }
+        if (!database.objectStoreNames.contains("configuration")) {
+          database.createObjectStore("configuration");
+        }
       },
       { once: true },
     );
@@ -376,6 +391,44 @@ export class IcebergCatalog {
     return new IcebergCatalog(database);
   }
 
+  /** カタログを 1 つの OPFS ディレクトリに結び付ける */
+  async bindDirectory(directory: string): Promise<void> {
+    // 以前のカタログを引き継ぐ場合も、別ディレクトリのデータを誤って使わない。
+    for (const table of await this.listTables()) {
+      const record = await this.load(table);
+      if (record !== undefined && record.tablePath !== `opfs://${directory}/tables/${table}`) {
+        throw new Error(
+          `iceberg catalog table belongs to a different directory: location=${record.tablePath}`,
+        );
+      }
+    }
+    // 読み込みと書き込みを同じトランザクション内で行う。
+    const transaction = this.#database.transaction("configuration", "readwrite", {
+      durability: "strict",
+    });
+    const done = transactionDone(transaction);
+    const configuration = transaction.objectStore("configuration");
+    const key = "directory";
+    let actual: unknown;
+    const request = configuration.get(key);
+    request.addEventListener(
+      "success",
+      () => {
+        actual = request.result;
+        if (actual === undefined) {
+          configuration.put(directory, key);
+        }
+      },
+      { once: true },
+    );
+    await done;
+    if (actual !== undefined && actual !== directory) {
+      throw new Error(
+        `iceberg catalog belongs to a different directory: expected=${directory}, actual=${JSON.stringify(actual)}`,
+      );
+    }
+  }
+
   /**
    * テーブルのスナップショットを公開する
    *
@@ -383,13 +436,7 @@ export class IcebergCatalog {
    * あり、物理的な障害に対する絶対的な保証ではない。
    */
   async publish(record: CatalogRecord): Promise<void> {
-    const transaction = this.#database.transaction(["tables", "snapshots"], "readwrite", {
-      durability: "strict",
-    });
-    const stored = toStoredRecord(record);
-    transaction.objectStore("tables").put(stored);
-    transaction.objectStore("snapshots").put(stored);
-    await transactionDone(transaction);
+    await this.publishMany([record]);
   }
 
   /**
@@ -398,15 +445,59 @@ export class IcebergCatalog {
    * 複数テーブルの公開を原子的にしたい場合に使う。
    */
   async publishMany(records: readonly CatalogRecord[]): Promise<void> {
-    const transaction = this.#database.transaction(["tables", "snapshots"], "readwrite", {
-      durability: "strict",
-    });
+    await this.publishMaintenance(records, new Map(), new Set());
+  }
+
+  /** 新しい版の公開、過去版の期限切れ、削除待ちへの追加をまとめて確定する */
+  async publishMaintenance(
+    records: readonly CatalogRecord[],
+    expiredVersions: ReadonlyMap<string, readonly number[]>,
+    retiredPaths: ReadonlySet<string>,
+  ): Promise<void> {
+    const transaction = this.#database.transaction(
+      ["tables", "snapshots", "retired-files"],
+      "readwrite",
+      { durability: "strict" },
+    );
     const currentStore = transaction.objectStore("tables");
     const snapshotStore = transaction.objectStore("snapshots");
+    const retiredStore = transaction.objectStore("retired-files");
+    // ストレージがひっ迫している場合に備え、削除してから新しい版を入れる。
+    for (const [table, versions] of expiredVersions) {
+      for (const version of versions) {
+        snapshotStore.delete(`${table}@${version}`);
+      }
+    }
     for (const record of records) {
       const stored = toStoredRecord(record);
       currentStore.put(stored);
       snapshotStore.put(stored);
+    }
+    for (const path of retiredPaths) {
+      retiredStore.put(path, path);
+    }
+    await transactionDone(transaction);
+  }
+
+  /** OPFS からまだ削除できていないパスを返す */
+  async retiredFiles(): Promise<readonly string[]> {
+    const transaction = this.#database.transaction("retired-files", "readonly");
+    const keys = await requestResult(transaction.objectStore("retired-files").getAllKeys());
+    await transactionDone(transaction);
+    return keys.filter((key): key is string => typeof key === "string");
+  }
+
+  /** OPFS で削除を確認できたパスを再試行の対象から外す */
+  async forgetRetiredFiles(paths: readonly string[]): Promise<void> {
+    if (paths.length === 0) {
+      return;
+    }
+    const transaction = this.#database.transaction("retired-files", "readwrite", {
+      durability: "strict",
+    });
+    const retiredStore = transaction.objectStore("retired-files");
+    for (const path of paths) {
+      retiredStore.delete(path);
     }
     await transactionDone(transaction);
   }

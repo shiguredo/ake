@@ -29,6 +29,7 @@ name = "ake-wasm"
 version = "2026.1.0-canary.5"
 dependencies = [
  "ake",
+ "nojson",
  "wasm-bindgen",
 ]
 

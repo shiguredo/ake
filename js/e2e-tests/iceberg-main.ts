@@ -14,6 +14,7 @@ import {
   SchemaMismatchError,
   SnapshotOpenError,
   SnapshotVersionNotFoundError,
+  Store as PublicStore,
 } from "@shiguredo/ake";
 import {
   IcebergStore,
@@ -27,7 +28,7 @@ import {
 } from "@shiguredo/ake/api";
 import type { CatalogRecord, IcebergTableData } from "@shiguredo/ake/api";
 
-import { buildIcebergSchema } from "../src/iceberg/schema.ts";
+import { fieldsOf } from "../src/schema.ts";
 import { DuckDbIceberg } from "./iceberg/duckdb.ts";
 import { gcOrphans, listOpfsFiles } from "./iceberg/opfs.ts";
 
@@ -1098,7 +1099,7 @@ async function formatGapsScenario(): Promise<Record<string, unknown>> {
       // VARIANT は公開の ColumnType に含まれない。未対応であることを確かめるため、
       // 実験に限って型を偽装する
       // eslint-disable-next-line typescript/no-unsafe-type-assertion -- VARIANT は公開の型に無い
-      buildIcebergSchema({ payload: "variant" } as unknown as Schema);
+      fieldsOf({ payload: "variant" } as unknown as Schema);
     } catch (error) {
       variantError = errorMessage(error);
     }
@@ -1557,7 +1558,7 @@ async function catalogCompactionScenario(): Promise<Record<string, unknown>> {
 
 /** IcebergStore と同じ内部設定で raw Store を開くための設定 */
 const RAW_STORE_OPTIONS = {
-  compactionMinSegments: 4_294_967_295,
+  compactionMinSegments: 0,
   // IcebergStore が起動したエンジンと同じ設定にする
   keepSupersededSegments: true,
 } as const;
@@ -2263,8 +2264,9 @@ async function snapshotExpiryScenario(): Promise<Record<string, unknown>> {
       catalog.close();
     }
 
-    // 期限切れのファイルはストアを閉じたときの GC で削除する。
-    // raw Store が開いていると GC がスキップされるため、先に閉じる
+    // 過去版からも参照されなくなったコンパクション入力は、ストアを開いたまま削除する。
+    const liveFiles = await listOpfsFiles(directory);
+    const filesWhileOpen = liveFiles.filter((file) => file.path.endsWith(".parquet")).length;
     if (rawStore !== undefined) {
       await rawStore.close();
       rawStore = undefined;
@@ -2279,6 +2281,7 @@ async function snapshotExpiryScenario(): Promise<Record<string, unknown>> {
       expired4,
       retained5,
       parquetFiles,
+      filesWhileOpen,
       currentCount,
       currentTotal,
       oldCount,
@@ -2289,6 +2292,228 @@ async function snapshotExpiryScenario(): Promise<Record<string, unknown>> {
       await rawStore.close();
     }
     await store.close();
+  }
+}
+
+/** 高レベルのスナップショットを開いたまま期限を過ぎ、元のファイルが読めることを確かめる */
+async function captureRetentionSnapshot(
+  store: PublicStore,
+  directory: string,
+  waitMs: number,
+): Promise<{
+  oldPath: string;
+  retainedPath: string;
+  version: number;
+  bytes: number;
+  readable: boolean;
+}> {
+  const snapshot = await store.snapshot();
+  try {
+    const record = snapshot.records.get(BASIC_TABLE);
+    const oldPath = record?.dataFiles[0]?.relativePath;
+    const retainedPath = snapshot.records.get(METRICS_TABLE)?.dataFiles[0]?.relativePath;
+    if (record === undefined || oldPath === undefined || retainedPath === undefined) {
+      throw new Error("期限切れ検証のファイルが公開されていない");
+    }
+    const files = await listOpfsFiles(directory);
+    await sleep(waitMs);
+    const [file] = await filesOfCatalogRecord(snapshot, record);
+    const data = await file?.arrayBuffer();
+    return {
+      oldPath,
+      retainedPath,
+      version: record.version,
+      bytes: files.reduce((total, entry) => total + entry.size, 0),
+      readable: data !== undefined && data.byteLength > 0,
+    };
+  } finally {
+    await snapshot.close();
+  }
+}
+
+/** 保守周期で古い版がカタログから外れるまで待つ */
+async function waitForVersionExpiry(store: PublicStore, version: number): Promise<void> {
+  for (let attempt = 0; attempt < 30; attempt += 1) {
+    const versions = await store.versions(BASIC_TABLE);
+    if (!versions.includes(version)) {
+      return;
+    }
+    await sleep(100);
+  }
+  throw new Error("期限切れの過去版がカタログに残っている");
+}
+
+/** 行を追記しなくても、保守周期で期限切れの Parquet を実際に回収する */
+async function dataRetentionScenario(): Promise<Record<string, unknown>> {
+  const directory = newDirectory("data-retention");
+  const maxAgeMs = 2000;
+  const options = {
+    directory,
+    partitionMs: 250,
+    retention: { tableMaxAgeMs: { [BASIC_TABLE]: maxAgeMs } },
+    snapshotRetentionCount: 5,
+    autoCommitIntervalMs: 50,
+    autoCompactMinSegments: 0,
+  };
+  // 保持を有効にする前に書いたデータを使い、再起動時の猶予も実際の時計で確かめる。
+  const seed = await PublicStore.open({ ...options, retention: false, autoCommitIntervalMs: 0 });
+  try {
+    const expired = await seed.table(BASIC_TABLE, BASIC_SCHEMA);
+    const retained = await seed.table(METRICS_TABLE, METRICS_SCHEMA);
+    expired.append({ id: 1, value: 10, name: "expired" });
+    retained.append({ label: "retained", amount: 20n });
+  } finally {
+    await seed.close();
+  }
+  await sleep(maxAgeMs + options.partitionMs);
+  const store = await PublicStore.open(options);
+  try {
+    await store.table(BASIC_TABLE, BASIC_SCHEMA);
+    await store.table(METRICS_TABLE, METRICS_SCHEMA);
+
+    const raw = await openConfiguredStore(
+      { directory, partitionMs: options.partitionMs },
+      RAW_STORE_OPTIONS,
+    );
+    let before: Awaited<ReturnType<typeof captureRetentionSnapshot>>;
+    let keptByFileLease: boolean;
+    try {
+      // 低レベルの読み取りはカタログ更新を妨げず、物理削除だけを待たせる。raw.close() で解放する。
+      await raw.snapshot();
+      before = await captureRetentionSnapshot(store, directory, maxAgeMs + options.partitionMs);
+      await waitForVersionExpiry(store, before.version);
+      // 別のコミットでも、まだ物理的に存在するファイルを公開し直さない。
+      await store.commit();
+      const leasedFiles = await listOpfsFiles(directory);
+      keptByFileLease = leasedFiles.some((file) => file.path === before.oldPath);
+    } finally {
+      await raw.close();
+    }
+
+    // 次の保守で実ファイルが消える。新しい書き込みやストアの閉鎖は行わない。
+    const removedWhileOpen = await waitForInputsDeleted(directory, [before.oldPath]);
+    const after = await listOpfsFiles(directory);
+    const bytesAfter = after.reduce((total, file) => total + file.size, 0);
+    const current = await store.snapshot();
+    let emptyCount: number;
+    let currentVersion: number;
+    try {
+      const record = current.records.get(BASIC_TABLE);
+      if (record === undefined) {
+        throw new Error("すべてのデータが期限切れになったテーブルが消えた");
+      }
+      currentVersion = record.version;
+      const [row] = await queryRecord(record, [], "count(*) AS count");
+      emptyCount = readNumber(row, "count");
+    } finally {
+      await current.close();
+    }
+    const versions = await store.versions(BASIC_TABLE);
+
+    await store.close();
+    // 保持を無効にして開いても、既に削除した行は復活しない。
+    const reopened = await PublicStore.open({ ...options, retention: false });
+    try {
+      const table = await reopened.table(BASIC_TABLE, BASIC_SCHEMA);
+      table.append({ id: 2, value: 42, name: "new" });
+      await reopened.commit();
+      const afterRestart = await reopened.snapshot();
+      try {
+        const record = afterRestart.records.get(BASIC_TABLE);
+        if (record === undefined) {
+          throw new Error("開き直した後にテーブルが公開されていない");
+        }
+        const files = await filesOfCatalogRecord(afterRestart, record);
+        const [row] = await queryRecord(record, files, "count(*) AS count, sum(value) AS total");
+        return {
+          expiryCandidates: store.startupExpiryCandidates.segments,
+          removedWhileOpen,
+          readableWhileHeld: before.readable,
+          keptByFileLease,
+          bytesFreed: before.bytes - bytesAfter,
+          retainedFileExists: after.some((file) => file.path === before.retainedPath),
+          emptyCount,
+          currentVersion,
+          versions,
+          countAfterRestart: readNumber(row, "count"),
+          totalAfterRestart: readNumber(row, "total"),
+        };
+      } finally {
+        await afterRestart.close();
+      }
+    } finally {
+      await reopened.close();
+    }
+  } finally {
+    await store.close();
+    await PublicStore.destroy(directory);
+  }
+}
+
+/** 物理削除が終わらずに閉じても、書き換えたファイルが再公開されないことを確かめる */
+async function restartPendingReclaimScenario(): Promise<Record<string, unknown>> {
+  const directory = newDirectory("reclaim-restart");
+  const options = { directory, autoCommitIntervalMs: 0, snapshotRetentionCount: 1 };
+  const store = await PublicStore.open(options);
+  try {
+    const table = await store.table(BASIC_TABLE, BASIC_SCHEMA);
+    for (let index = 1; index <= 3; index += 1) {
+      table.append({ id: index, value: index, name: "original" });
+      await store.commit();
+    }
+    const raw = await openConfiguredStore({ directory }, RAW_STORE_OPTIONS);
+    let expectedPaths: string[];
+    try {
+      // 物理削除を妨げる。先に高レベルのストアを閉じても、ワーカーの排他は raw が保持する。
+      await raw.snapshot();
+      await store.compact();
+      const published = await store.snapshot();
+      try {
+        expectedPaths =
+          published.records.get(BASIC_TABLE)?.dataFiles.map((file) => file.relativePath) ?? [];
+      } finally {
+        await published.close();
+      }
+      await store.close();
+    } finally {
+      await raw.close();
+    }
+    const before = await listOpfsFiles(directory);
+    const unexpected = await PublicStore.open({
+      ...options,
+      catalogName: `${directory}-wrong`,
+    }).catch((error: unknown) => errorMessage(error));
+    if (typeof unexpected !== "string") {
+      await unexpected.close();
+      throw new Error("別名のカタログで同じディレクトリを開けてしまった");
+    }
+    const reopened = await PublicStore.open(options);
+    try {
+      await reopened.table(BASIC_TABLE, BASIC_SCHEMA);
+      await reopened.commit();
+      const snapshot = await reopened.snapshot();
+      try {
+        const files = await listOpfsFiles(directory);
+        return {
+          wrongCatalogRejected: unexpected.includes("different iceberg catalog"),
+          filesBeforeReopen: before.filter((file) => file.path.endsWith(".parquet")).length,
+          expectedPaths,
+          reopenedPaths: snapshot.records
+            .get(BASIC_TABLE)
+            ?.dataFiles.map((file) => file.relativePath),
+          remainingPaths: files
+            .filter((file) => file.path.endsWith(".parquet"))
+            .map((file) => file.path),
+        };
+      } finally {
+        await snapshot.close();
+      }
+    } finally {
+      await reopened.close();
+    }
+  } finally {
+    await store.close();
+    await PublicStore.destroy(directory);
   }
 }
 
@@ -2393,6 +2618,8 @@ const SCENARIOS: readonly {
   { name: "rewrite", run: rewriteScenario },
   { name: "crash_rewrite", run: crashRewriteScenario },
   { name: "snapshot_expiry", run: snapshotExpiryScenario },
+  { name: "data_retention", run: dataRetentionScenario },
+  { name: "restart_pending_reclaim", run: restartPendingReclaimScenario },
   { name: "auto_maintenance", run: autoMaintenanceScenario },
   { name: "crash_gc_open", run: crashGcOpenScenario },
   { name: "json_variant", run: jsonVariantScenario },

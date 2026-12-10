@@ -87,10 +87,12 @@
 extern crate alloc;
 
 pub mod action;
+mod avro;
 pub mod config;
 pub mod engine;
 pub mod error;
 pub mod event;
+pub mod iceberg;
 pub mod id;
 pub mod json;
 pub mod notification;

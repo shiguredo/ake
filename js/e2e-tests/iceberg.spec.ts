@@ -254,10 +254,33 @@ test("Iceberg の仮想 FS 読み取りを一通り検証する", async ({ page,
   assert.equal(snapshotExpiry.details["expired4"], true);
   assert.equal(snapshotExpiry.details["retained5"], 5);
   assert.equal(snapshotExpiry.details["parquetFiles"], 3);
+  assert.equal(snapshotExpiry.details["filesWhileOpen"], 3);
   assert.equal(snapshotExpiry.details["currentCount"], 4);
   assert.equal(snapshotExpiry.details["currentTotal"], 10);
   assert.equal(snapshotExpiry.details["oldCount"], 4);
   assert.equal(snapshotExpiry.details["oldTotal"], 10);
+
+  const retention = scenarioOf(results, "data_retention");
+  assertSucceeded(retention);
+  assert.equal(retention.details["expiryCandidates"], 1);
+  assert.equal(retention.details["readableWhileHeld"], true);
+  assert.equal(retention.details["keptByFileLease"], true);
+  assert.equal(retention.details["removedWhileOpen"], true);
+  assert.ok(Number(retention.details["bytesFreed"]) > 0, "OPFS のファイル容量が減っていない");
+  assert.equal(retention.details["retainedFileExists"], true);
+  assert.equal(retention.details["emptyCount"], 0);
+  assert.deepEqual(retention.details["versions"], [retention.details["currentVersion"]]);
+  assert.equal(retention.details["countAfterRestart"], 1);
+  assert.equal(retention.details["totalAfterRestart"], 42);
+
+  const restartReclaim = scenarioOf(results, "restart_pending_reclaim");
+  assertSucceeded(restartReclaim);
+  assert.equal(restartReclaim.details["wrongCatalogRejected"], true);
+  assert.equal(restartReclaim.details["filesBeforeReopen"], 4);
+  const { expectedPaths, reopenedPaths, remainingPaths } = restartReclaim.details;
+  assert.ok(Array.isArray(expectedPaths) && expectedPaths.length === 1);
+  assert.deepEqual(reopenedPaths, expectedPaths);
+  assert.deepEqual(remainingPaths, expectedPaths);
 
   const autoMaintenance = scenarioOf(results, "auto_maintenance");
   assertSucceeded(autoMaintenance);
@@ -325,7 +348,7 @@ test("Iceberg の仮想 FS 読み取りを一通り検証する", async ({ page,
   assert.equal(format.details["partitionCount"], 2);
   assert.match(String(format.details["partitionValue"]), /^\d+$/u);
   assert.equal(format.details["hasNameMapping"], true);
-  assert.match(String(format.details["variantError"]), /unsupported column type/u);
+  assert.match(String(format.details["variantError"]), /invalid column type/u);
   // Parquet のスキーマ要素にも Iceberg と同じ field ID が書かれている。
   // パーティションのカラムは、ユーザーのカラムの後ろの field ID 4 になる
   assert.deepEqual(format.details["fieldIds"], [1, 2, 3, 4]);

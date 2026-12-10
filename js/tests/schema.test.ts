@@ -67,7 +67,12 @@ test("カラムのないスキーマと未定義のデータ型は拒否され�
 test("Ake が予約しているカラム名と同じ名前のカラムは拒否される", () => {
   // Ake は保存したデータの一部を内部の情報から復元するため、
   // 同名のカラムがあるとユーザーの値と衝突する。
-  for (const name of ["partition_ms", "partition_start_ms", "PARTITION_START_MS"]) {
+  for (const name of [
+    "partition_ms",
+    "partition_start_ms",
+    "PARTITION_START_MS",
+    "_ake_partition_start_ms",
+  ]) {
     const schema: Schema = { [name]: "int64" };
     assert.throws(
       () => {

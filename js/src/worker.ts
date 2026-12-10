@@ -17,13 +17,16 @@ import type {
   CreateJsonTableRequest,
   CreateTableRequest,
   GetFileRequest,
+  MaintenanceClock,
   OpenRequest,
+  ReclaimFilesRequest,
   ResultValue,
   WorkerRequest,
   WorkerResponse,
 } from "./messages.ts";
 import { DEFAULT_PARTITION_MS } from "./retention.ts";
 import type { RetentionOptions } from "./retention.ts";
+import { parseSealedSegmentPath } from "./segment-path.ts";
 import { OpfsStorage } from "./storage/opfs.ts";
 import { messageOf, nameOf } from "./strings.ts";
 import type { EngineOptions, StartupExpiryCandidates } from "./wasm.ts";
@@ -38,8 +41,26 @@ interface OpenStore {
   readonly retention: RetentionOptions | undefined;
   readonly startupExpiryCandidates: StartupExpiryCandidates;
   readonly tickIntervalMs: number;
+  /** ストアのスナップショットの読み取りと、ファイルの削除を排他にするロックの名前 */
+  readonly snapshotLock: string;
   /** エンジンを起動したときの、置き換え済みセグメントを残すかどうか */
   readonly keepSupersededSegments: boolean;
+  /**
+   * 束縛済みの Iceberg の設定
+   *
+   * 最初に Iceberg の設定を持つ接続が来るまでは undefined であり、そのときに束縛する。
+   * 一度束縛した後は、異なる設定の接続を受け付けない。
+   */
+  icebergSettings: string | undefined;
+  /**
+   * このディレクトリが属することを確かめた Iceberg のカタログの名前
+   *
+   * Iceberg を使わない生の接続として起動した場合は undefined であり、最初に Iceberg の
+   * 接続が来たときに確かめて記録する。2 回目以降は確かめ直さない。
+   */
+  icebergCatalogName: string | undefined;
+  /** エンジンを起動したときの実時刻と単調時計。メンテナンスも同じ起点を使う */
+  readonly clock: { readonly wallMs: number; readonly monotonicMs: number };
   /** エンジンへ時刻を通知するタイマーの ID */
   readonly timer: ReturnType<typeof setInterval>;
   /** ポートごとの、完了の応答を待つコミット */
@@ -61,6 +82,23 @@ function respond(port: MessagePort, response: WorkerResponse): void {
   port.postMessage(response);
 }
 
+/** ストレージの I/O の失敗を、開いているすべてのタブへ知らせる */
+function reportStorageError(
+  clients: ReadonlyMap<MessagePort, Set<Promise<void>>>,
+  error: unknown,
+  path: string | undefined,
+): void {
+  const event: WorkerResponse = {
+    type: "storageError",
+    name: nameOf(error),
+    message: messageOf(error),
+    path,
+  };
+  for (const client of clients.keys()) {
+    respond(client, event);
+  }
+}
+
 /** エンジンを起動し、ストアを開く */
 async function start(
   request: OpenRequest,
@@ -74,17 +112,38 @@ async function start(
   const storage = await OpfsStorage.open(request.directory);
   // 起動に失敗した場合も、ストレージと排他ロックの解放は runner に任せる
   const { options } = request;
+  // ディレクトリが Iceberg のどのカタログのものかを、ストアの排他を保持している間に確かめる。
+  // カタログごとの GC は、この排他を取れなかったときに何もしないため、ここで束縛して
+  // おかないと、GC とワーカーの起動の間に別のカタログが同じディレクトリを扱い得る
+  if (request.icebergCatalogName !== undefined) {
+    try {
+      await storage.bindIcebergCatalog(request.icebergCatalogName);
+    } catch (error) {
+      // エンジンを起動する前に失敗した場合は、ストアの排他を解放して、開き直せるようにする
+      try {
+        await storage.close();
+      } catch {
+        // 排他の解放も失敗した場合は、ディレクトリを開けなかった原因を報告する
+      }
+      throw error;
+    }
+  }
   const clients = new Map<MessagePort, Set<Promise<void>>>();
   const partitionMs = options.partitionMs ?? DEFAULT_PARTITION_MS;
   // ファイルの削除は、スナップショットの読み取りロックと排他にする。読み取り中に
   // OPFS のファイルが消えて、登録済みの File が読めなくなるのを防ぐ
-  const deleteLock = snapshotLockName(request.directory);
+  const snapshotLock = snapshotLockName(request.directory);
   const deleteGuard = (operation: () => Promise<void>): Promise<void> =>
-    navigator.locks.request(deleteLock, { mode: "exclusive" }, operation);
+    navigator.locks.request(snapshotLock, { mode: "exclusive" }, operation);
   // 復旧で置き換え済みのセグメントを残すかどうかは、エンジンを起動するときにだけ使う。
-  // 設定の一致の判定からは外し、ここでエンジンの設定へ渡す
+  // 後から接続するタブでも、ここで設定した値と一致させる。
+  // 実時刻と単調時計は、同じ時点で一度だけ取得する。保守で期限切れを判定するときも、
+  // エンジンがデータへ付ける時刻と同じ起点を使う
+  const wallMs = Date.now();
+  const monotonicMs = Math.floor(performance.now());
   const engineOptions: EngineOptions = {
     ...options,
+    initialClock: { wallMs, monotonicMs },
     keepSupersededSegments: request.keepSupersededSegments,
     ...(retention === undefined ? {} : { retention }),
   };
@@ -106,15 +165,7 @@ async function start(
       },
       onIoFailed: (error, path) => {
         // 容量不足など、利用者に知らせるべき原因を、開いているすべてのタブへ知らせる
-        const event: WorkerResponse = {
-          type: "storageError",
-          name: nameOf(error),
-          message: messageOf(error),
-          path,
-        };
-        for (const client of clients.keys()) {
-          respond(client, event);
-        }
+        reportStorageError(clients, error, path);
       },
       onPartitionDropped: (dropped) => {
         for (const client of clients.keys()) {
@@ -159,7 +210,11 @@ async function start(
     retention,
     startupExpiryCandidates,
     tickIntervalMs: request.tickIntervalMs,
+    snapshotLock,
     keepSupersededSegments: request.keepSupersededSegments,
+    icebergSettings: request.icebergSettings,
+    icebergCatalogName: request.icebergCatalogName,
+    clock: { wallMs, monotonicMs },
     timer,
     clients,
     tables: new Map(),
@@ -192,6 +247,48 @@ function ensureSameOptions(current: OpenStore, request: OpenRequest): void {
       .join("; ");
     throw new Error(`store is already open with different options: ${details}`);
   }
+}
+
+/**
+ * Iceberg の設定を、起動済みのエンジンに束縛し、以後の接続と照合する
+ *
+ * Iceberg を使わない接続は照合に加えない。同じエンジンを共有する接続には、Iceberg の
+ * ストアと、同じディレクトリを直接扱う生のストアが混ざるためである。最初に Iceberg の
+ * 設定を持つ接続が来たときに束縛し、それ以降は同じ値だけを受け付ける。違う設定を黙って
+ * 受け入れると、同じストアのファイルを別の基準で期限切れにしてしまう。
+ */
+function bindIcebergSettings(current: OpenStore, request: OpenRequest): void {
+  const requested = request.icebergSettings;
+  if (requested === undefined) {
+    return;
+  }
+  if (current.icebergSettings === undefined) {
+    current.icebergSettings = requested;
+    return;
+  }
+  if (current.icebergSettings !== requested) {
+    throw new Error(
+      `store is already open with different iceberg settings: expected=${current.icebergSettings}, actual=${requested}`,
+    );
+  }
+}
+
+/**
+ * このディレクトリが、指定した Iceberg のカタログのものであることを確かめる
+ *
+ * 生のストアとして先に起動した場合も、最初に Iceberg の接続が来た時点で確かめて記録する。
+ * ストアの排他は、エンジンが起動している間ずっとこのワーカーが保持しているため、この
+ * 検査の間に別のカタログの GC が同じディレクトリを削除することはない。
+ *
+ * 一度確かめた後は、同じカタログの接続では読み直さない。
+ */
+async function bindIcebergCatalog(current: OpenStore, request: OpenRequest): Promise<void> {
+  const catalogName = request.icebergCatalogName;
+  if (catalogName === undefined || current.icebergCatalogName === catalogName) {
+    return;
+  }
+  await current.storage.bindIcebergCatalog(catalogName);
+  current.icebergCatalogName = catalogName;
 }
 
 /**
@@ -229,6 +326,8 @@ async function open(port: MessagePort, request: OpenRequest): Promise<ResultValu
     store = await start(request, retention);
   } else {
     ensureSameOptions(store, request);
+    // 受け付けない接続の設定を残さないよう、リテンションの不一致は Iceberg の束縛より先に
+    // 判定する。束縛を書いた後に拒否すると、次に正しい設定で開いても不一致が残る
     const expected = JSON.stringify(store.retention ?? false);
     const actual = JSON.stringify(retention ?? false);
     if (request.retention !== undefined && expected !== actual) {
@@ -236,6 +335,10 @@ async function open(port: MessagePort, request: OpenRequest): Promise<ResultValu
         `store retention differs from the already open store: expected=${expected}, actual=${actual}`,
       );
     }
+    // 生の接続として先に起動した場合も、Iceberg の接続が合流する前にディレクトリの
+    // 所属を確かめる。確かめられない場合は、この接続を受け付けない
+    await bindIcebergCatalog(store, request);
+    bindIcebergSettings(store, request);
   }
   store.clients.set(port, new Set());
   watchClient(port, request.clientLock);
@@ -399,6 +502,103 @@ async function getFile(port: MessagePort, request: GetFileRequest): Promise<Resu
   return { kind: "file", file };
 }
 
+/**
+ * 削除するパスを検証し、対象にできるものと拒否したものに分ける
+ *
+ * ストアが書くファイルだけを削除するため、テーブルのセグメントの相対パスだけを受け付ける。
+ * ディレクトリや、Iceberg のメタデータのファイルは対象にしない。対象にできないパスは、
+ * ほかのパスの削除を妨げないよう、失敗として知らせたうえで除外する。重複したパスは 1 つにする。
+ */
+function segmentPathsOf(paths: readonly string[]): {
+  readonly accepted: readonly string[];
+  readonly rejected: readonly string[];
+} {
+  const accepted: string[] = [];
+  const rejected: string[] = [];
+  for (const path of new Set(paths)) {
+    if (parseSealedSegmentPath(path) === undefined) {
+      rejected.push(path);
+    } else {
+      accepted.push(path);
+    }
+  }
+  return { accepted, rejected };
+}
+
+/**
+ * 参照されなくなったセグメントを、一覧から外して削除する
+ *
+ * 一覧から外すのは、読み取り中の一覧があるかどうかによらない。外さないままにすると、
+ * 次の復旧や公開で、参照されていないファイルとして一覧へ戻り、再び公開される。
+ *
+ * 削除は、読み取り中の一覧がない場合だけ行う。読み取り中の一覧が返した File を、削除で
+ * 読めなくしないためである。読み取り中の一覧がある場合は、削除したパスを返さず、次の
+ * 保守で再試行させる。
+ *
+ * ファイルが存在しない場合は、削除できたものとして扱う。1 つのファイルの削除に失敗しても、
+ * ほかのファイルの削除は続ける。失敗は、ストレージの I/O の失敗として開いているタブへ
+ * 知らせ、削除できたパスには含めない。
+ */
+async function reclaimFiles(port: MessagePort, request: ReclaimFilesRequest): Promise<ResultValue> {
+  const current = openStore(port);
+  const { accepted: paths, rejected } = segmentPathsOf(request.paths);
+  for (const path of rejected) {
+    // 削除できなかった他のパスと同じく、失敗として知らせて再試行の対象に残す
+    reportStorageError(
+      current.clients,
+      new RangeError(
+        `refusing to reclaim a path that is not a sealed segment: path=${JSON.stringify(path)}`,
+      ),
+      path,
+    );
+  }
+  if (paths.length === 0) {
+    return { kind: "reclaimed", paths: [] };
+  }
+  // コンパクションの進行中などに一覧から外せなければ、エラーを返して保守全体を中断する。
+  // 一覧に残したままカタログの公開へ進むと、期限切れのファイルを再公開してしまう。
+  await current.runner.removeSealed(paths);
+  let deleted: readonly string[] = [];
+  // Web Locks の排他をすぐに取れるときだけ消す。request() はロックの解放後に解決する。
+  await navigator.locks.request(current.snapshotLock, { ifAvailable: true }, async (lock) => {
+    if (lock !== null) {
+      deleted = await deleteSealedFiles(current, paths);
+    }
+  });
+  return { kind: "reclaimed", paths: deleted };
+}
+
+/** スナップショットの排他ロックを保持している間に、ファイルを順に削除する */
+async function deleteSealedFiles(current: OpenStore, paths: readonly string[]): Promise<string[]> {
+  const deleted: string[] = [];
+  for (const path of paths) {
+    // ワーカーがストアを閉じた場合は、残りを消さずに次の保守に任せる。
+    if (store !== current) {
+      break;
+    }
+    try {
+      await current.storage.delete(path);
+      deleted.push(path);
+      await current.storage.pruneEmptySegmentPartition(path).catch(() => {
+        // ここでストレージが閉じても、消したファイルは完了として返す。
+      });
+    } catch (error) {
+      // 1 つのファイルの失敗で、ほかのファイルの削除を止めない。
+      reportStorageError(current.clients, error, path);
+    }
+  }
+  return deleted;
+}
+
+/** メンテナンスで使う時計の値を返す */
+function maintenanceClock(current: OpenStore): MaintenanceClock {
+  return {
+    wallMs: current.clock.wallMs,
+    // エンジンへ渡す単調時計の値はミリ秒未満を切り捨てるため、経過も同じ丸めで求める
+    elapsedMs: Math.floor(performance.now()) - current.clock.monotonicMs,
+  };
+}
+
 /** 操作できなかった理由をタブへ返す */
 function respondError(port: MessagePort, id: number, error: unknown): void {
   const message = messageOf(error);
@@ -501,6 +701,17 @@ async function dispatch(port: MessagePort, request: WorkerRequest): Promise<void
           kind: "removedSealed",
           removed: await openStore(port).runner.removeSealed(request.paths),
         }));
+        break;
+      }
+      case "maintenanceClock": {
+        void reply(port, request.id, () => ({
+          kind: "maintenanceClock",
+          clock: maintenanceClock(openStore(port)),
+        }));
+        break;
+      }
+      case "reclaimFiles": {
+        void reply(port, request.id, () => reclaimFiles(port, request));
         break;
       }
       case "getFile": {

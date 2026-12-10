@@ -1,0 +1,211 @@
+// Iceberg の生成に必要な情報を、スナップショット単位で Rust へ渡す。
+// バイト列と行 ID は Wasm から型付き配列で取り出し、JS の number を経由させない。
+
+import type { JsonSchema } from "../json-types.ts";
+import { jsonColumnsOf } from "../json.ts";
+import type { ValueType } from "../schema.ts";
+import { ensurePackagedWasm } from "../wasm-loader.ts";
+import { callInitializedWasm } from "../wasm.ts";
+import { icebergSchemaMatches, icebergSnapshot } from "../wasm/ake_wasm.js";
+import type { CatalogColumnStatistics, CatalogRecord } from "./catalog.ts";
+
+/** Iceberg v3 以外のメタデータを読んだ */
+export class UnsupportedIcebergFormatError extends Error {
+  constructor(actual: unknown) {
+    super(`unsupported iceberg format version: expected=3, actual=${String(actual)}`);
+    this.name = "UnsupportedIcebergFormatError";
+  }
+}
+
+/** Wasm に渡す Parquet のカラム定義。Iceberg の型と field ID は Rust が決める */
+export interface IcebergFieldDefinition {
+  readonly name: string;
+  readonly type: ValueType | "timestamp" | "variant";
+  readonly nullable: boolean;
+}
+
+/** 型付きのカラムに加え、JSON 全体が入る VARIANT カラムの定義を渡す */
+export function fieldsForJson(schema: JsonSchema): IcebergFieldDefinition[] {
+  const fields = jsonColumnsOf(schema).map(({ name, type, nullable }): IcebergFieldDefinition => ({
+    name,
+    type:
+      type === "timestampRfc3339" ||
+      type === "timestampUnixSeconds" ||
+      type === "timestampUnixMilliseconds"
+        ? "timestamp"
+        : type,
+    nullable,
+  }));
+  fields.push({ name: schema.payload, type: "variant", nullable: false });
+  return fields;
+}
+
+/** Wasm に渡すファイルの情報。行数とバイト数は桁落ちしない 10 進文字列で渡す */
+export interface FileForEncoding {
+  readonly relativePath: string;
+  readonly sizeInBytes: string;
+  readonly recordCount: string;
+  readonly firstRowId?: string;
+  readonly statistics?: CatalogColumnStatistics;
+  readonly addedSnapshotId?: number;
+  readonly dataSequenceNumber?: number;
+  readonly deleted?: boolean;
+}
+
+/** 外したコンパクション入力の集計 */
+export interface ReplacedFileTotals {
+  readonly fileCount: number;
+  readonly rowCount: bigint;
+  readonly fileSize: bigint;
+}
+
+/** Wasm の生成処理に渡す、現在と保持中の版の情報 */
+export interface EncodeIcebergOptions {
+  readonly directory: string;
+  readonly table: string;
+  readonly version: number;
+  readonly operation: "append" | "replace" | "delete";
+  readonly files: readonly FileForEncoding[];
+  readonly fields?: readonly IcebergFieldDefinition[];
+  readonly tableUuid?: string;
+  readonly nextRowId?: bigint;
+  readonly previous?: CatalogRecord;
+  readonly retained?: readonly CatalogRecord[];
+  readonly replaced?: ReplacedFileTotals;
+}
+
+/** Wasm で生成した、読み手へ公開する 3 ファイルの情報 */
+export interface EncodedIcebergSnapshot {
+  readonly tablePath: string;
+  readonly metadataPath: string;
+  readonly manifestListPath: string;
+  readonly manifestPath: string;
+  readonly metadataBytes: Uint8Array;
+  readonly manifestListBytes: Uint8Array;
+  readonly manifestBytes: Uint8Array;
+  /** 残るファイルごとに、先頭の行 ID、追加時のスナップショット ID、sequence number を持つ */
+  readonly fileOrigins: BigInt64Array;
+}
+
+/** 0 でない安全な整数のスナップショット ID を作る */
+function randomSnapshotId(): number {
+  const values = crypto.getRandomValues(new Uint32Array(2));
+  const high = (values[0] ?? 0) % 2 ** 21;
+  const low = values[1] ?? 0;
+  return high * 2 ** 32 + low || 1;
+}
+
+const unsupportedVersionPrefix = "unsupported iceberg format version: expected=3, actual=";
+
+/** Rust が検出した形式の非対応を、ストアの公開エラー型へ戻す */
+function callIceberg<Result>(body: () => Result): Result {
+  try {
+    return callInitializedWasm(body);
+  } catch (error) {
+    if (error instanceof Error && error.message.startsWith(unsupportedVersionPrefix)) {
+      throw new UnsupportedIcebergFormatError(error.message.slice(unsupportedVersionPrefix.length));
+    }
+    throw error;
+  }
+}
+
+/** カタログにある定義と、登録する Parquet のカラム定義を照合する */
+export async function matchesIcebergSchema(
+  record: CatalogRecord,
+  fields: readonly IcebergFieldDefinition[],
+): Promise<boolean> {
+  await ensurePackagedWasm();
+  const metadata = new TextDecoder().decode(record.metadataBytes);
+  const definitions = JSON.stringify(fields);
+  return callIceberg(() => icebergSchemaMatches(metadata, definitions));
+}
+
+/** Iceberg v3 の生成を 1 回で依頼し、公開前に Wasm の作業領域を解放する */
+export async function encodeIcebergSnapshot(
+  options: EncodeIcebergOptions,
+): Promise<EncodedIcebergSnapshot> {
+  await ensurePackagedWasm();
+  const snapshotId = randomSnapshotId();
+  const decoder = new TextDecoder();
+  const request = {
+    storePath: `opfs://${options.directory}`,
+    table: options.table,
+    tableUuid:
+      options.previous === undefined ? (options.tableUuid ?? crypto.randomUUID()) : undefined,
+    fields: options.fields,
+    version: options.version,
+    timestampMs: Date.now(),
+    snapshotId,
+    operation: options.operation,
+    files: options.files,
+    nextRowId: options.nextRowId?.toString(),
+    // 保持版を JS で JSON として読んで作り直すと、64 bit の行 ID が丸められる。
+    previousMetadata:
+      options.previous === undefined ? undefined : decoder.decode(options.previous.metadataBytes),
+    retainedVersions: options.retained?.map((record) => ({
+      metadata: decoder.decode(record.metadataBytes),
+      metadataPath: record.metadataPath,
+      manifestListPath: record.manifestListPath,
+    })),
+    replaced:
+      options.replaced === undefined
+        ? undefined
+        : {
+            fileCount: options.replaced.fileCount,
+            rowCount: options.replaced.rowCount.toString(),
+            fileSize: options.replaced.fileSize.toString(),
+          },
+  };
+  const json = JSON.stringify(request);
+  const markers = crypto.getRandomValues(new Uint8Array(32));
+  return callIceberg(() => {
+    const artifacts = icebergSnapshot(json, markers);
+    try {
+      const [tablePath, metadataPath, manifestListPath, manifestPath] = artifacts.paths();
+      if (
+        tablePath === undefined ||
+        metadataPath === undefined ||
+        manifestListPath === undefined ||
+        manifestPath === undefined
+      ) {
+        throw new Error("iceberg snapshot has missing artifact paths");
+      }
+      return {
+        tablePath,
+        metadataPath,
+        manifestListPath,
+        manifestPath,
+        metadataBytes: artifacts.takeMetadata(),
+        manifestListBytes: artifacts.takeManifestList(),
+        manifestBytes: artifacts.takeManifest(),
+        fileOrigins: artifacts.takeFileOrigins(),
+      };
+    } finally {
+      artifacts.free();
+    }
+  });
+}
+
+/** Wasm が返した、残るファイル 1 つの来歴を読む */
+export function originOf(
+  origins: BigInt64Array,
+  index: number,
+): {
+  readonly firstRowId: bigint;
+  readonly addedSnapshotId: number;
+  readonly dataSequenceNumber: number;
+} {
+  const offset = index * 3;
+  const firstRowId = origins[offset];
+  const addedSnapshotId = Number(origins[offset + 1]);
+  const dataSequenceNumber = Number(origins[offset + 2]);
+  if (
+    firstRowId === undefined ||
+    firstRowId < 0n ||
+    !Number.isSafeInteger(addedSnapshotId) ||
+    !Number.isSafeInteger(dataSequenceNumber)
+  ) {
+    throw new Error(`invalid iceberg file lineage: index=${index}`);
+  }
+  return { firstRowId, addedSnapshotId, dataSequenceNumber };
+}

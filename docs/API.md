@@ -10,7 +10,7 @@ Ake は、ブラウザでアプリのデータを追記し、Parquet として�
 高レベルの `Store` は `IcebergStore` である。追加した行は一定間隔で自動的に Iceberg のスナップショットとして公開される。カタログとデータファイルの管理は `Store` が行うため、通常の利用者は内部のパスを意識する必要はない。
 
 ```typescript
-import { Store, isStoreRetentionConflictError } from "@shiguredo/ake";
+import { Store } from "@shiguredo/ake";
 
 const store = await Store.open({
   directory: "ake",
@@ -22,7 +22,6 @@ const store = await Store.open({
   // autoCompactMinSegments: 12,
   // 既定は 2
   // snapshotRetentionCount: 2,
-  retention: { maxAgeMs: 7 * 24 * 3_600_000 },
 });
 
 const stats = await store.table("rtc_stats", {
@@ -38,22 +37,6 @@ const snapshot = await store.snapshot();
 const record = snapshot.records.get("rtc_stats");
 console.log(record?.version, record?.dataFiles.length);
 await snapshot.close();
-
-store.onRetentionDrop = (drop) => {
-  console.log(drop.table, drop.segments, drop.bytes);
-};
-
-// 2 つ目のタブで、既に開いているストアと違う保持期間を指定した場合
-try {
-  await Store.open({
-    directory: "ake",
-    retention: { maxAgeMs: 24 * 3_600_000 },
-  });
-} catch (error) {
-  if (isStoreRetentionConflictError(error)) {
-    console.log("既に開いているストアと保持期間が違う");
-  }
-}
 ```
 
 ### `Store.open(options)`
@@ -63,27 +46,18 @@ try {
 | 設定 | 型 | 説明 |
 | --- | --- | --- |
 | `directory` | `string` | OPFS の直下に作るディレクトリの名前 |
-| `catalogName` | `string` | IndexedDB のカタログ名。省略すると `ake-<directory>` になる |
+| `catalogName` | `string` | IndexedDB のカタログ名。省略すると `ake-<directory>` になる。1 つの OPFS ディレクトリに対して 1 つの名前を使う |
 | `autoCommitIntervalMs` | `number` | 自動コミットの間隔 (ミリ秒)。0 以下で無効。既定は 5000 |
 | `autoCompactMinSegments` | `number` | 自動コンパクションを始めるセグメント数の下限。0 以下で無効。既定は 12 |
-| `snapshotRetentionCount` | `number` | 保持する Iceberg のスナップショット数。正の安全な整数。既定は 2。期限切れのスナップショットが参照していたファイルは、ストアを閉じたときの GC で削除する |
+| `snapshotRetentionCount` | `number` | 現在の版を含め、テーブルごとに保持するスナップショット数の上限。正の安全な整数。既定は 2。`retention` の期限切れデータを含む過去版は、この数に達する前でも外す |
+| `retention` | `RetentionOptions \| false` | パーティションの保持期間。`maxAgeMs` は全体、`tableMaxAgeMs` はテーブルごとの設定。既定は無効 |
 | `partitionMs` | `number` | パーティションの幅 (ミリ秒)。正の安全な整数。既定は `3_600_000` (1 時間)。既存のストアと違う幅では開けない。同じストアを開くタブは、すべて同じ値を指定する |
-| `retention` | `false \| RetentionOptions` | ストア全体とテーブルごとの保持期間。省略した場合は、最初に開くタブではドロップしない |
 
-`RetentionOptions` は次のものを持つ。
+`Store.open()` の引数は `IcebergStoreOptions` である。保持期間の値はパーティション幅以上の安全な整数をミリ秒で指定する。全体の保持期間がある場合は、テーブルごとの値をそれ以下にする。詳しくは [リテンション仕様](RETENTION.md) を参照する。
 
-| 設定 | 型 | 説明 |
-| --- | --- | --- |
-| `maxAgeMs` | `number` | テーブルごとに指定しなかったときの保持期間。単位はミリ秒。`partitionMs` 以上の安全な整数を指定する。デフォルトでは未設定 |
-| `tableMaxAgeMs` | `Readonly<Record<string, number>>` | テーブル名ごとの保持期間。単位はミリ秒。`partitionMs` 以上の安全な整数で、`maxAgeMs` がある場合はその値以下 |
+パーティションの幅は、ストアを開くときに確定する。幅は保存形式 (Hive のパス) に入るため、開いた後に変えることはできず、既存のストアと違う幅ではリジェクトする。
 
-`Store.open` の引数は `IcebergStoreOptions` である。
-
-パーティションの幅は、ストアを開くときに確定する。幅は保存形式 (Hive のパス) に入るため、開いた後に変えることはできず、既存のストアと違う幅ではリジェクトする。保持期間も、ストアを開くときに確定する。開いた後に変えることはできない。設定は保存しないため、次に開くときに指定し直す。テーブルを作るときに保持期間を指定することはできない。
-
-Iceberg のストアで `retention` を使うと、期限切れのパーティションのファイルは削除される。そのファイルを参照する過去のスナップショットは読めなくなるため、タイムトラベルと併用する場合は注意する。カタログの参照を考慮したリテンションは未対応である。
-
-同じストアを開いているタブがある場合、エンジンの設定は最初に開いたタブのものを使う。`partitionMs` は、すべてのタブで同じ値を指定する。2 つ目のタブが `retention` を省略すると、既存の設定を引き継ぐ。`false` を指定すると、リテンションなしを明示したものとして扱う。空のオブジェクトも `false` と同じである。明示した設定が既存の設定と違う場合はリジェクトし、そのことは `isStoreRetentionConflictError` で判別できる。
+同じストアを開いているタブがある場合、エンジンの設定は最初に開いたタブのものを使う。`partitionMs`、`retention`、`snapshotRetentionCount` は、すべてのタブで同じ設定にする。変更するには、すべてのタブでストアを閉じてから開き直す。
 
 アプリの更新後、別の版のワーカーがストアを開いている間は、新しい版から同じストアを開けない。古いタブをすべて閉じるか更新し、排他が解放されてから開き直す。
 
@@ -96,13 +70,10 @@ Iceberg のストアで `retention` を使うと、期限切れのパーティ�
 | `table(name, schema)` | テーブルを取得して登録する。登録が成功してから解決する。同じエンジンで登録済みの名前は、カラムの順序と種別を含めて定義が一致するときだけ取得できる。カタログに保存しているスキーマと違う場合は `SchemaMismatchError` でリジェクトする |
 | `jsonTable(name, schema)` | JSON のテキストを行として取り込むテーブルを取得して登録する。登録が成功してから解決する。カタログに保存しているスキーマと違う場合は `SchemaMismatchError` でリジェクトする |
 | `onDropped` | 行を保存できずに捨てたときに呼ばれる関数を設定する |
-| `onCommitError` | 自動コミットに失敗したときに呼ばれる関数を設定する。失敗したデータは次回の自動コミットで再試行する |
+| `onCommitError` | 自動コミットや自動保守に失敗したときに呼ばれる関数を設定する。次の周期で再試行する |
 | `onStorageError` | ストレージの I/O に失敗したときに呼ばれる関数を設定する。`name`、`message`、`path` を受け取る。容量不足は `name` が `QuotaExceededError` になる |
-| `onRetentionDrop` | 期限切れのパーティションをドロップしたときに呼ばれる関数を設定する。`table`、`segments`、`bytes`、`droppedBeforeMs` を受け取る |
-| `onRetentionDropFailed` | ドロップに失敗したときに呼ばれる関数を設定する。受け取る内容は `onRetentionDrop` と同じで、ドロップは次のティック以降に再試行する |
-| `startupExpiryCandidates` | 起動時に期限切れに見えたデータの概要。`partitions`、`segments`、`bytes` を持つ。同じエンジンを共有するタブには同じ値を返し、ドロップ後も変化しない |
-| `retention` | エンジンが実際に使っている保持期間。指定していない場合は `undefined`。2 つ目のタブが省略した場合は、最初に開いたタブの値になる |
 | `droppedRows` | 保存できずに捨てた行の数 |
+| `startupExpiryCandidates` | エンジンの起動時刻では期限切れに見えるが、猶予期間が過ぎるまで残す現行データの概要。`partitions`、`segments`、`bytes` を持つ |
 | `commit()` | 変更のあったテーブルを Iceberg のカタログへ公開する。通常は自動で公開されるため、明示的に公開する場合だけ呼ぶ。このストアの `snapshot()` を開いたまま呼ぶと、待たずに `SnapshotOpenError` でリジェクトする。公開に失敗したデータは同じセッションの次のコミットで再試行されるが、ストアを閉じたときや再起動したときの GC で削除されることがある |
 | `compact()` | カタログを切り替えながら、登録しているテーブルの小さなセグメントをまとめる。1 回の呼び出しでまとめられる範囲を 1 つ書き換えるため、まとめられるファイルが残っていれば繰り返し呼ぶ。未公開のセグメントがあると `UnpublishedSegmentsError`、`snapshot()` を開いたまま呼ぶと `SnapshotOpenError` でリジェクトする。通常は自動で行われるため、明示的に行う場合だけ呼ぶ |
 | `tables()` | カタログに登録されているテーブルの名前を返す |
@@ -111,13 +82,10 @@ Iceberg のストアで `retention` を使うと、期限切れのパーティ�
 | `close()` | ストアを閉じる。残っているデータを Iceberg として公開してから閉じる。最後の公開に失敗した場合は、未公開のデータを消さないよう GC を行わない。最後のタブは排他の解放を待つ |
 | `Store.destroy(directory, catalogName?)` | OPFS のディレクトリと IndexedDB のカタログを削除する静的メソッド。開いているストアがあるとリジェクトする |
 | `Store.storageStatus()` | ストレージの利用状況を返す静的メソッド |
-| `isStoreRetentionConflictError(error)` | エラーが、既に開いているストアとの保持期間の不一致を表すかどうかを返す |
 
 `table` と `jsonTable` は非同期である。テーブルの作成に失敗した場合は、返された Promise がリジェクトする。
 
 スキーマは Iceberg のメタデータとして保存する。同じテーブルを開くときは、`table()` または `jsonTable()` で登録する。スナップショットの `records` は、登録したテーブルだけを含む。
-
-`onRetentionDrop` が受け取る `droppedBeforeMs` は、ドロップしたパーティションの終了時刻である。保持期間の境界ではない。
 
 ### 自動コミットと自動コンパクション
 
@@ -127,17 +95,21 @@ Iceberg のストアで `retention` を使うと、期限切れのパーティ�
 
 自動コミットに失敗しても、次の周期で再試行する。失敗は `onCommitError` に渡す。このストアの `snapshot()` を開いている間は、カタログの更新が終わるまで待たずに次の周期へ回す。
 
+期限切れの判定と参照されなくなったファイルの回収も同じ周期で実行する。自動コミットを無効にした場合も、確定済みのデータの保守は 5 秒ごとに実行する。新しい行は保守だけでは公開しない。
+
 `close()` は、残っているデータを公開してから閉じる。
 
 ### カタログ
 
-カタログは IndexedDB に保存する。カタログ名は `catalogName` で指定し、省略すると `ake-<directory>` になる。同じディレクトリでもカタログ名が違えば、別のカタログとして扱う。
+カタログは IndexedDB に保存する。カタログ名は `catalogName` で指定し、省略すると `ake-<directory>` になる。同じディレクトリを別名のカタログで開いたり、同じカタログで別のディレクトリを開いたりすることはできない。
 
 `snapshot().records` は、テーブル名ごとの現在の `CatalogRecord` を返す。`version`、`metadataPath`、`manifestListPath`、`manifestPath`、`metadataBytes`、`manifestListBytes`、`manifestBytes`、`dataFiles` を持つ。`dataFiles` の各要素は、`path`、`relativePath`、`sizeInBytes`、`recordCount`、`addedSnapshotId`、`dataSequenceNumber` を持つ。`addedSnapshotId` と `dataSequenceNumber` は、そのファイルが追加されたスナップショットの ID と sequence number であり、古い記録にはない場合がある。
 
 各スナップショットの manifest には、そのスナップショットで追加されたファイルを `ADDED`、以前からあるファイルを `EXISTING` として、ファイルが追加されたときのスナップショット ID と sequence number を書く。
 
-古いカタログのバージョンは、`snapshotRetentionCount` の数だけ保持する。期限切れのバージョンだけが参照するデータファイルは、ストアを閉じたときの GC で削除する。保持しているバージョンは `versions(table)` で取得でき、その時点のスナップショットは `snapshot(version)` で読める。
+コミット、コンパクション、リテンションで新しいスナップショットを公開するときに、テーブルごとの最新 `snapshotRetentionCount` 件を超える古いバージョンをカタログから外す。保持数を変更して開き直した場合は、次にそのテーブルの版を公開するときに反映する。保持しているバージョンは `versions(table)` で取得でき、その時点のスナップショットは `snapshot(version)` で読める。
+
+どのバージョンからも参照されなくなったデータファイルは、エンジンの一覧から外し、OPFS から回収する。読み取り中は削除せず、失敗したファイルは次の保守で再試行する。`snapshotRetentionCount` による古い版の期限切れだけでは、最新のスナップショットに含まれる行は削除しない。最新のスナップショットから時間でデータを削除するには `retention` を使う。
 
 ### スナップショット
 
@@ -166,7 +138,7 @@ Iceberg のストアで `retention` を使うと、期限切れのパーティ�
 
 `segments` の各要素 `SegmentInfo` は、`id`、`table`、`partitionMs`、`partitionStartMs`、`sequence`、`lastSequence`、`bytes`、`rows` を持つ。
 
-スナップショットは、取得したときに開いていたストアに属する。`getFile(segment)` には、その一覧で得た `SegmentInfo` をそのまま渡す。元のストアや一覧を閉じ始めたら取得できない。返された `File` は固定されないため、コンパクションやリテンションで読めなくなったときは一覧を取り直す。
+スナップショットは、取得したときに開いていたストアに属する。`getFile(segment)` には、その一覧で得た `SegmentInfo` をそのまま渡す。元のストアやスナップショットを閉じ始めたら取得できない。スナップショットを閉じた後は GC でファイルが削除されることがあるため、ファイルを読み終えるまでスナップショットを開いておく。
 
 スナップショットを閉じるまで、コンパクションによるファイルの削除は待たされる。読み終わったらすぐに `close()` を呼ぶ。
 
@@ -187,6 +159,12 @@ Iceberg のストアで `retention` を使うと、期限切れのパーティ�
 ```typescript
 import { EngineRunner, OpfsStorage, initWasm, loadWasm, wasmUrl } from "@shiguredo/ake/api";
 ```
+
+### 低レベルの `Store.open(options)`
+
+`@shiguredo/ake/api` の `Store` は、Iceberg のカタログを使わずに OPFS のセグメントを直接扱う。`directory`、`partitionMs`、`retention` を指定できる。`retention` の設定、ドロップの通知、設定が違うタブのエラー判定は [リテンション仕様](RETENTION.md) を参照する。
+
+Iceberg が管理するパーティションを削除しないよう、Iceberg のストアとは別のディレクトリを使う。
 
 ### `loadWasm(url?)`
 

@@ -7,14 +7,8 @@
 // 読むため、ファイル全体をメモリに載せない。列を読む場合は、渡されたファイルの全体を
 // 読み、指定した列だけを展開する。
 
-import {
-  WasmParquetFile,
-  callWasmForParquet,
-  ensureWasmForParquet,
-  wasmParquetFooter,
-  wasmReady,
-} from "../wasm.ts";
-import wasmUrl from "../wasm/ake_wasm_bg.wasm?url";
+import { ensurePackagedWasm } from "../wasm-loader.ts";
+import { WasmParquetFile, callInitializedWasm, wasmParquetFooter } from "../wasm.ts";
 
 /** Parquet のカラムのデータ型 */
 export type ParquetColumnType =
@@ -218,7 +212,7 @@ export async function readParquetFooter(
     throw new ParquetReadError("invalid", `file is too short: size=${size}`);
   }
   options.signal?.throwIfAborted();
-  await ensureWasm();
+  await ensurePackagedWasm();
 
   // Footer の前に、ファイルの先頭の Magic Bytes も確かめる
   const head = await readSourceRange(source, 0, 4, options.signal);
@@ -248,7 +242,7 @@ export async function readParquetFooter(
   const tail = await readSourceRange(source, footerStart, size, options.signal);
   let json: string;
   try {
-    json = callWasmForParquet(() => wasmParquetFooter(tail, BigInt(size), maxFooterBytes));
+    json = callInitializedWasm(() => wasmParquetFooter(tail, BigInt(size), maxFooterBytes));
   } catch (error) {
     throw mapWasmError(error);
   }
@@ -303,16 +297,16 @@ export async function readParquetColumns(
   }
 
   const bytes = await readSourceAll(source, maxBytes, options.signal);
-  await ensureWasm();
+  await ensurePackagedWasm();
   let file: WasmParquetFile;
   try {
-    file = callWasmForParquet(() => new WasmParquetFile(bytes));
+    file = callInitializedWasm(() => new WasmParquetFile(bytes));
   } catch (error) {
     throw mapWasmError(error);
   }
   try {
     const names = selected.map((column) => column.name);
-    callWasmForParquet(() => {
+    callInitializedWasm(() => {
       file.read(names, maxRows, maxDecodedBytes, maxPageBytes);
     });
     const readRows = file.readRows();
@@ -326,7 +320,7 @@ export async function readParquetColumns(
     throw mapWasmError(error);
   } finally {
     try {
-      callWasmForParquet(() => {
+      callInitializedWasm(() => {
         file.free();
       });
     } catch {
@@ -341,32 +335,6 @@ export function timestampToDate(microseconds: bigint): Date {
   // BigInt の除算は 0 方向へ切り捨てるため、負の値では 1 ms だけ未来になるのを避ける
   const floored = microseconds % 1000n < 0n ? milliseconds - 1n : milliseconds;
   return new Date(Number(floored));
-}
-
-/** Wasm の準備 */
-let wasmBytes: Promise<Uint8Array<ArrayBuffer>> | undefined;
-
-/** Wasm のインスタンスを準備する */
-async function ensureWasm(): Promise<void> {
-  if (wasmReady()) {
-    // 準備が始まっていれば、配布物の Wasm を取得し直さずに待つ
-    await ensureWasmForParquet();
-    return;
-  }
-  wasmBytes ??= (async (): Promise<Uint8Array<ArrayBuffer>> => {
-    const response = await fetch(wasmUrl);
-    if (!response.ok) {
-      throw new Error(`wasm could not be fetched: url=${wasmUrl}, status=${response.status}`);
-    }
-    return new Uint8Array(await response.arrayBuffer());
-  })();
-  try {
-    await ensureWasmForParquet(await wasmBytes);
-  } catch (error) {
-    // 次の呼び出しでやり直せるよう、失敗した準備を捨てる
-    wasmBytes = undefined;
-    throw error;
-  }
 }
 
 /** 読み取りの対象の大きさを返す */
@@ -492,7 +460,7 @@ function readColumnData(
   info: ParquetReadableColumnInfo,
   index: number,
 ): ParquetColumnData {
-  const validity = callWasmForParquet(() => file.takeColumnValidity(index));
+  const validity = callInitializedWasm(() => file.takeColumnValidity(index));
   const common = {
     name: info.name,
     ...(validity === undefined ? {} : { validity }),
@@ -502,54 +470,54 @@ function readColumnData(
       return {
         ...common,
         type: "boolean",
-        values: callWasmForParquet(() => file.takeColumnBoolean(index)),
+        values: callInitializedWasm(() => file.takeColumnBoolean(index)),
       };
     }
     case "int32": {
       return {
         ...common,
         type: "int32",
-        values: callWasmForParquet(() => file.takeColumnInt32(index)),
+        values: callInitializedWasm(() => file.takeColumnInt32(index)),
       };
     }
     case "int64": {
       return {
         ...common,
         type: "int64",
-        values: callWasmForParquet(() => file.takeColumnInt64(index)),
+        values: callInitializedWasm(() => file.takeColumnInt64(index)),
       };
     }
     case "float32": {
       return {
         ...common,
         type: "float32",
-        values: callWasmForParquet(() => file.takeColumnFloat32(index)),
+        values: callInitializedWasm(() => file.takeColumnFloat32(index)),
       };
     }
     case "float64": {
       return {
         ...common,
         type: "float64",
-        values: callWasmForParquet(() => file.takeColumnFloat64(index)),
+        values: callInitializedWasm(() => file.takeColumnFloat64(index)),
       };
     }
     case "string": {
       return {
         ...common,
         type: "string",
-        values: callWasmForParquet(() => file.takeColumnString(index)),
+        values: callInitializedWasm(() => file.takeColumnString(index)),
       };
     }
     case "timestamp": {
       return {
         ...common,
         type: "timestamp",
-        values: callWasmForParquet(() => file.takeColumnTimestamp(index)),
+        values: callInitializedWasm(() => file.takeColumnTimestamp(index)),
       };
     }
     case "binary": {
-      const data = callWasmForParquet(() => file.takeColumnBinary(index));
-      const lengths = callWasmForParquet(() => file.takeColumnBinaryLengths(index));
+      const data = callInitializedWasm(() => file.takeColumnBinary(index));
+      const lengths = callInitializedWasm(() => file.takeColumnBinaryLengths(index));
       return { ...common, type: "binary", values: splitBinary(data, lengths) };
     }
   }

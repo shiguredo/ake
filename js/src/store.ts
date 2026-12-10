@@ -3,7 +3,7 @@
 import { JsonTable, jsonColumnsOf } from "./json.ts";
 import type { JsonSchema } from "./json.ts";
 import { WORKER_PROTOCOL_VERSION, tableDefinitionConflict, tableDefinitionOf } from "./messages.ts";
-import type { ResultValue, WorkerRequest, WorkerResponse } from "./messages.ts";
+import type { MaintenanceClock, ResultValue, WorkerRequest, WorkerResponse } from "./messages.ts";
 import { readStorageStatus, requestPersistence } from "./persistence.ts";
 import type { StorageStatus } from "./persistence.ts";
 import { DEFAULT_PARTITION_MS, normalizeRetention } from "./retention.ts";
@@ -121,6 +121,22 @@ export interface StoreInternalOptions {
    * 場合は真にする。省略した場合は偽であり、復旧で削除する。
    */
   readonly keepSupersededSegments?: boolean;
+  /**
+   * Iceberg の設定を表す文字列
+   *
+   * カタログの名前、保持するスナップショットの数、正規化した保持期間を JSON にしたもので
+   * ある。同じエンジンを共有する接続は、すべて同じ値を使わなければならない。省略した
+   * 接続は照合に加えず、最初に設定を持つ接続の値へ束縛する。
+   */
+  readonly icebergSettings?: string;
+  /**
+   * Iceberg のカタログの名前
+   *
+   * 指定した場合は、OPFS のディレクトリが同じカタログに属することを、ストアの排他を
+   * 保持している間に確かめてからエンジンを起動する。別のカタログに属するディレクトリは
+   * 開けない。省略した場合は、Iceberg を使わない生の接続として開く。
+   */
+  readonly icebergCatalogName?: string;
 }
 
 /** 非公開の実装を、このモジュール内の試験用入口から呼ぶ */
@@ -138,6 +154,8 @@ export function openConfiguredStore(
 export interface SegmentInfo {
   /** 同じストアを開いている間、セグメントを識別する ID */
   readonly id: string;
+  /** ストアのルートからの相対パス。エンジンが作った値をそのまま返す */
+  readonly path: string;
   /** セグメントが属するテーブルの名前 */
   readonly table: string;
   /** セグメントが属するパーティションの幅 (ミリ秒) */
@@ -378,6 +396,8 @@ export class Store {
         // 復旧で置き換え済みのセグメントを残すかどうかは、エンジンを起動するときにだけ使う。
         // すでに開いているエンジンには影響しないため、設定の一致の判定には含めない
         keepSupersededSegments: internal.keepSupersededSegments ?? false,
+        icebergSettings: internal.icebergSettings,
+        icebergCatalogName: internal.icebergCatalogName,
         // ワーカーは自分のスクリプトの場所しか知らないため、絶対 URL にして渡す
         wasmUrl: new URL(wasmUrl, import.meta.url).href,
         tickIntervalMs: internal.tickIntervalMs ?? SECOND_MS,
@@ -643,6 +663,47 @@ export class Store {
     return value.removed;
   }
 
+  /**
+   * メンテナンスで使う時計の値を取得する
+   *
+   * エンジンを起動したときと同じ起点の時計である。`wallMs` は起点の実時刻、`elapsedMs` は
+   * 起点から経過した単調時計のミリ秒である。Iceberg のスナップショットを期限切れにするかの
+   * 判定に、エンジンがデータへ付ける時刻と同じ基準を使うために使う。
+   *
+   * @internal 高レベル API の実装でだけ使う
+   */
+  async maintenanceClock(): Promise<MaintenanceClock> {
+    this.#ensureOpen();
+    const value = await this.#request({ type: "maintenanceClock" });
+    if (value.kind !== "maintenanceClock") {
+      throw new Error(`unexpected response: expected maintenanceClock, actual=${value.kind}`);
+    }
+    return value.clock;
+  }
+
+  /**
+   * 参照されなくなったセグメントを、確定済みの一覧から外して削除する
+   *
+   * 送信したパスのうち、削除できたものを返す。削除するファイルが存在しない場合は成功と
+   * して扱う。読み取り中の一覧がある間は削除せずに空の配列を返すが、一覧から外すのは
+   * 読み取り中の一覧があるかどうかによらない。削除できなかったパスは返さないため、
+   * 呼び出し側は次の保守で再試行する。
+   *
+   * @internal 高レベル API の実装でだけ使う
+   */
+  async reclaimFiles(paths: readonly string[]): Promise<readonly string[]> {
+    this.#ensureOpen();
+    // 一覧から外す対象も削除する対象もない場合は、ワーカーとの往復を省く
+    if (paths.length === 0) {
+      return [];
+    }
+    const value = await this.#request({ type: "reclaimFiles", paths });
+    if (value.kind !== "reclaimed") {
+      throw new Error(`unexpected response: expected reclaimed, actual=${value.kind}`);
+    }
+    return value.paths;
+  }
+
   /** 確定済みのセグメントの一覧を取得する */
   snapshot(): Promise<Snapshot> {
     return this.#snapshot(true);
@@ -672,7 +733,7 @@ export class Store {
       if (value.kind !== "snapshot") {
         throw new Error(`unexpected response: expected snapshot, actual=${value.kind}`);
       }
-      // 内部のパスは公開せず、取得したセグメントとファイルの対応だけをこの一覧の中で持つ
+      // この一覧を通して得たセグメントだけにファイルの取得を許可する。
       const paths = new Map<SegmentInfo, string>();
       let closed = false;
       const ensureOpen = (): void => {
@@ -684,6 +745,7 @@ export class Store {
       const segments: SegmentInfo[] = value.segments.map((segment) => {
         const info: SegmentInfo = {
           id: `${segment.table}/${segment.partitionStartMs}/${segment.sequence}-${segment.lastSequence}`,
+          path: segment.path,
           table: segment.table,
           partitionMs: segment.partitionMs,
           partitionStartMs: segment.partitionStartMs,

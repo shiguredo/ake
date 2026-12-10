@@ -12,7 +12,15 @@ import type {
 } from "./wasm.ts";
 
 /** タブと共有ワーカーで照合する版。メッセージの互換性を壊す変更では値を上げる */
-export const WORKER_PROTOCOL_VERSION = 5;
+export const WORKER_PROTOCOL_VERSION = 6;
+
+/** メンテナンスで使う時計の値 */
+export interface MaintenanceClock {
+  /** エンジンを起動したときの実時刻。単位はエポックミリ秒 */
+  readonly wallMs: number;
+  /** エンジンを起動してから経過した単調時計のミリ秒 */
+  readonly elapsedMs: number;
+}
 
 /** ストアを開く依頼 */
 export interface OpenRequest {
@@ -23,6 +31,23 @@ export interface OpenRequest {
   readonly directory: string;
   /** ake-wasm の .wasm の URL */
   readonly wasmUrl: string;
+  /**
+   * Iceberg の設定を表す文字列
+   *
+   * カタログの名前、保持するスナップショットの数、正規化した保持期間を JSON にしたもので
+   * ある。同じエンジンを共有する接続は、すべて同じ値を使わなければならない。省略した
+   * 接続は Iceberg を使わない生の接続であり、値の照合には加えない。最初に Iceberg の設定を
+   * 持つ接続が来たときに、その値へ束縛する。
+   */
+  readonly icebergSettings: string | undefined;
+  /**
+   * Iceberg のカタログの名前
+   *
+   * 省略した接続は Iceberg を使わない生の接続である。指定した接続は、OPFS のディレクトリが
+   * 同じカタログに属することを、ストアの排他を保持している間に確かめ、記録する。別の
+   * カタログに属するディレクトリは開けない。
+   */
+  readonly icebergCatalogName: string | undefined;
   /**
    * 起動時の復旧で、置き換え済みのセグメントを削除せずに一覧へ残すかどうか
    *
@@ -139,6 +164,25 @@ export interface RemoveSealedRequest {
   readonly paths: readonly string[];
 }
 
+/** メンテナンスで使う時計を得る依頼 */
+export interface MaintenanceClockRequest {
+  readonly type: "maintenanceClock";
+  readonly id: number;
+}
+
+/**
+ * 指定したセグメントを一覧から外し、削除する依頼
+ *
+ * 一覧から外すのは、読み取り中の一覧があるかどうかによらない。削除は、読み取り中の
+ * 一覧がなければ行う。
+ */
+export interface ReclaimFilesRequest {
+  readonly type: "reclaimFiles";
+  readonly id: number;
+  /** 削除する、テーブルのセグメントの相対パス */
+  readonly paths: readonly string[];
+}
+
 /** rewrite が残した元のセグメントを削除する依頼 */
 export interface FinalizeRequest {
   readonly type: "finalize";
@@ -177,6 +221,8 @@ export type WorkerRequest =
   | RewriteRequest
   | FinalizeRequest
   | RemoveSealedRequest
+  | MaintenanceClockRequest
+  | ReclaimFilesRequest
   | SnapshotRequest
   | GetFileRequest
   | CloseRequest;
@@ -194,6 +240,8 @@ export type ResultValue =
   | { readonly kind: "compacted"; readonly result: CompactionResult }
   | { readonly kind: "finalized"; readonly removed: number }
   | { readonly kind: "removedSealed"; readonly removed: number }
+  | { readonly kind: "maintenanceClock"; readonly clock: MaintenanceClock }
+  | { readonly kind: "reclaimed"; readonly paths: readonly string[] }
   | { readonly kind: "done" };
 
 /** 依頼の成功を知らせる応答 */

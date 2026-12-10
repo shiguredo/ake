@@ -4,11 +4,13 @@
 // セグメントの一覧と実際のファイルが食い違う。GC は OpfsStorage.open() が取得する
 // ストアの排他ロックを使い、誰もストアを開いていないときだけ実行する。
 //
-// カタログにレコードが 1 つもない場合は、まだ何も公開されていないストアを消さないよう、
-// 削除を行わない。最初の公開より前のデータは、利用者が明示的に削除するまで残す。
+// カタログにレコードが 1 つもない場合は、削除待ちに載っているファイルだけを処理する。
+// 最初の公開より前のデータは、まだ削除が確定していなければ残す。
 
+import { catalogLockName } from "../lock.ts";
+import { parseSealedSegmentPath } from "../segment-path.ts";
 import { OpfsStorage } from "../storage/opfs.ts";
-import type { IcebergCatalog } from "./catalog.ts";
+import { IcebergCatalog } from "./catalog.ts";
 
 /** 孤立ファイルの回収結果 */
 export interface OrphanGcResult {
@@ -35,6 +37,7 @@ function isStoreAlreadyOpen(error: unknown): boolean {
 export async function gcOrphanParquet(
   directory: string,
   catalog: IcebergCatalog,
+  catalogName: string,
 ): Promise<OrphanGcResult | undefined> {
   let storage: OpfsStorage;
   try {
@@ -46,11 +49,10 @@ export async function gcOrphanParquet(
     throw error;
   }
   try {
+    await storage.bindIcebergCatalog(catalogName);
     const tables = await catalog.listTables();
     const entries = await storage.list();
-    if (tables.length === 0) {
-      return { deleted: [], kept: entries.length };
-    }
+    const retired = await catalog.retiredFiles();
     const referenced = new Set<string>();
     for (const table of tables) {
       // 現在のスナップショットと、保持しているすべてのバージョンのファイルを残す
@@ -66,19 +68,53 @@ export async function gcOrphanParquet(
         }
       }
     }
+    const pending = new Set(
+      retired.filter((path) => !referenced.has(path) && parseSealedSegmentPath(path) !== undefined),
+    );
     const deleted: string[] = [];
-    for (const entry of entries) {
-      if (
-        entry.path.startsWith("tables/") &&
-        entry.path.endsWith(".parquet") &&
-        !referenced.has(entry.path)
-      ) {
-        await storage.delete(entry.path);
-        deleted.push(entry.path);
+    const candidates = entries.filter(
+      ({ path }) =>
+        (pending.has(path) || (tables.length > 0 && !referenced.has(path))) &&
+        parseSealedSegmentPath(path) !== undefined,
+    );
+    for (const { path } of candidates) {
+      try {
+        await storage.delete(path);
+        await storage.pruneEmptySegmentPartition(path);
+        deleted.push(path);
+      } catch (error) {
+        if (!pending.delete(path)) {
+          // カタログが知らないファイルを復旧で再公開しないよう、孤立ファイルの削除失敗は伝える。
+          throw error;
+        }
+        // すでに記録している対象は、起動後の回収で再試行する。
       }
     }
+    // ディレクトリの排他を解放する前に完了を記録する。起動後に同じパスで作るファイルは消さない。
+    await catalog.forgetRetiredFiles([...pending]);
     return { deleted, kept: entries.length - deleted.length };
   } finally {
     await storage.close();
   }
+}
+
+/** カタログと OPFS の対応を照合してから、データをすべて破棄する */
+export async function destroyIcebergStorage(directory: string, catalogName: string): Promise<void> {
+  await navigator.locks.request(
+    catalogLockName(catalogName),
+    { ifAvailable: true },
+    async (lock) => {
+      if (lock === null) {
+        throw new Error(`iceberg catalog is in use: name=${catalogName}`);
+      }
+      const catalog = await IcebergCatalog.open(catalogName);
+      try {
+        await catalog.bindDirectory(directory);
+        await OpfsStorage.destroy(directory, catalogName);
+      } finally {
+        catalog.close();
+      }
+      await IcebergCatalog.delete(catalogName);
+    },
+  );
 }

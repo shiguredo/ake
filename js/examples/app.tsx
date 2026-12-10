@@ -6,7 +6,9 @@ import type { ComponentChildren, JSX } from "preact";
 import {
   COMPACTION_MIN_SEGMENTS,
   PRESETS,
+  RETENTION_MINUTES,
   SEGMENT_INTERVAL_MS,
+  SNAPSHOT_RETENTION_COUNT,
   VIEW,
   activeQuery,
   appendedRows,
@@ -20,20 +22,13 @@ import {
   droppedRows,
   errorMessage,
   executeQuery,
-  openStore,
   opfsEntries,
   opfsTruncated,
-  RETENTION_OPTIONS,
   queryResult,
   queryText,
-  retentionDrops,
-  retentionDropFailures,
-  retentionMaxAgeMs,
   segments,
   selectPreset,
-  setRetention,
   startCollecting,
-  startupExpiryCandidates,
   stopCollecting,
   storeStatus,
 } from "./state.ts";
@@ -143,7 +138,6 @@ function Collector(): JSX.Element {
           }}
         />
       </div>
-      <RetentionSelect />
       <div class="grid grid-cols-2 gap-2 sm:grid-cols-4">
         <Counter label="追加した行" value={appendedRows.value.toLocaleString()} />
         <Counter label="捨てた行" value={droppedRows.value.toLocaleString()} />
@@ -163,44 +157,6 @@ function Collector(): JSX.Element {
         )}
       </div>
     </Section>
-  );
-}
-
-/** リテンションの期間を選ぶ。変更するとストアを開き直す */
-function RetentionSelect(): JSX.Element {
-  return (
-    <div class="mb-3 flex flex-wrap items-center gap-2 text-sm">
-      <label class="flex items-center gap-2">
-        <span class="text-slate-600">リテンション</span>
-        <select
-          class="rounded border border-slate-300 px-2 py-1 text-sm disabled:opacity-50"
-          disabled={busy.value || (storeStatus.value !== "ready" && storeStatus.value !== "failed")}
-          value={String(retentionMaxAgeMs.value)}
-          onChange={(event) => {
-            void setRetention(Number(event.currentTarget.value));
-          }}
-        >
-          {RETENTION_OPTIONS.map((option) => (
-            <option key={option.label} value={String(option.maxAgeMs)}>
-              {option.label}
-            </option>
-          ))}
-        </select>
-      </label>
-      <span class="text-xs text-slate-500">
-        変更すると、ストアを開き直します。開き直すと、起動時の猶予もやり直しになります。ほかの
-        タブと違う設定にすると、開き直しに失敗します。
-      </span>
-      {storeStatus.value === "failed" && (
-        <Button
-          label="既存の設定を引き継いで開く"
-          allowWhenFailed
-          onClick={() => {
-            void openStore(true);
-          }}
-        />
-      )}
-    </div>
   );
 }
 
@@ -251,16 +207,14 @@ function Segments(): JSX.Element {
       </p>
       <p class="mb-3 text-sm text-slate-600">
         小さなファイルが {COMPACTION_MIN_SEGMENTS} 個たまると、自動で 1
-        つのファイルへまとめて書き直します。行は失われず、内容も変わりません。ただしリテンションが有効な場合、期限切れの時間区間はドロップされ得ます。
+        つのファイルへまとめて書き直します。行は失われず、内容も変わりません。
       </p>
       <p class="mb-3 text-sm text-slate-600">
-        {retentionMaxAgeMs.value === 0
-          ? "リテンションは無効です。古いパーティションはドロップされません。"
-          : `リテンションの期間 (${Math.round(retentionMaxAgeMs.value / 60_000)} 分) は、パーティションの終了時刻から数えます。過ぎたパーティションを、自動でドロップします。`}
-        これまでにドロップしたパーティションは {retentionDrops.value} 個、ドロップに失敗した回数は{" "}
-        {retentionDropFailures.value} 回です。起動時に期限切れに見えたパーティションは{" "}
-        {startupExpiryCandidates.value.partitions} 個です。起動から保持期間が過ぎるまでは、
-        期限切れに見えても猶予として残します。
+        テーブルごとに最新のスナップショットを最大 {SNAPSHOT_RETENTION_COUNT} 件保持します。
+        ログをまとめた 1 分間の区間が終わってから {RETENTION_MINUTES}
+        分を過ぎると、その区間のデータと、それを参照する過去の版を削除します。
+        読み取りが終われば、ストアを開いたままファイルの容量が空きます。
+        開き直したときは、時計のずれに備えて保存済みのデータに猶予を置きます。
       </p>
       {/* ファイルは数秒ごとに増え、まとめると減る。そのたびに下の区画が動かないよう、
           高さを固定して中をスクロールさせる。スクロールバーの分の幅も常に確保する */}
