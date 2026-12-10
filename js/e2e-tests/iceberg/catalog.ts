@@ -1,0 +1,248 @@
+// IndexedDB を Iceberg のカタログとして使う実験用の実装。
+//
+// このモジュールは実験用である。Iceberg のメタデータを OPFS ではなく IndexedDB に置き、
+// スナップショットの公開を IndexedDB のトランザクションで行えるかを確かめる。
+//
+// 本番の実装では、ake の SharedWorker がカタログを所有し、スナップショットの参照や
+// 世代管理も行う。ここでは、テーブルごとに 1 つのレコードを置くだけにしている。
+
+import type { IcebergTableData } from "../../src/iceberg/index.ts";
+/** IndexedDB に保存するデータファイル 1 つ分の情報 */
+export interface CatalogDataFile {
+  /** Iceberg のメタデータに書く場所 */
+  readonly path: string;
+  /** ストアのディレクトリからの相対パス */
+  readonly relativePath: string;
+  /** ファイルのバイト数。IndexedDB で扱いやすいよう文字列にする */
+  readonly sizeInBytes: string;
+  /** ファイルの行数。IndexedDB で扱いやすいよう文字列にする */
+  readonly recordCount: string;
+}
+
+/** IndexedDB に保存するテーブル 1 つ分の情報 */
+export interface CatalogRecord {
+  /** テーブルの名前。オブジェクトストアのキーである */
+  readonly table: string;
+  /** メタデータのバージョン */
+  readonly version: number;
+  /** テーブルの場所 */
+  readonly tablePath: string;
+  /** metadata.json の場所 */
+  readonly metadataPath: string;
+  /** manifest list の場所 */
+  readonly manifestListPath: string;
+  /** manifest の場所 */
+  readonly manifestPath: string;
+  /** metadata.json の内容 */
+  readonly metadataBytes: Uint8Array;
+  /** manifest list の内容 */
+  readonly manifestListBytes: Uint8Array;
+  /** manifest の内容 */
+  readonly manifestBytes: Uint8Array;
+  /** データファイルの一覧 */
+  readonly dataFiles: readonly CatalogDataFile[];
+}
+
+/** 組み立てた Iceberg テーブルを、IndexedDB に保存する形へ変換する */
+export function toCatalogRecord(table: IcebergTableData): CatalogRecord {
+  return {
+    table: table.tablePath.split("/").at(-1) ?? "",
+    version: table.version,
+    tablePath: table.tablePath,
+    metadataPath: table.metadataPath,
+    manifestListPath: table.manifestListPath,
+    manifestPath: table.manifestPath,
+    metadataBytes: table.metadataBytes,
+    manifestListBytes: table.manifestListBytes,
+    manifestBytes: table.manifestBytes,
+    dataFiles: table.dataFiles.map((file) => ({
+      path: file.path,
+      relativePath: file.relativePath,
+      sizeInBytes: file.sizeInBytes.toString(),
+      recordCount: file.recordCount.toString(),
+    })),
+  };
+}
+
+/** IndexedDB に保存するときの、スナップショットの識別子を持つレコード */
+interface StoredCatalogRecord extends CatalogRecord {
+  /** テーブル名とバージョンから作る識別子 */
+  readonly id: string;
+}
+
+/** カタログのレコードに、スナップショットの識別子を付ける */
+function toStoredRecord(record: CatalogRecord): StoredCatalogRecord {
+  return { ...record, id: `${record.table}@${record.version}` };
+}
+
+/** IndexedDB のトランザクションの完了を待つ */
+function transactionDone(transaction: IDBTransaction): Promise<void> {
+  const { promise, resolve, reject } = Promise.withResolvers<void>();
+  transaction.addEventListener(
+    "complete",
+    () => {
+      resolve();
+    },
+    { once: true },
+  );
+  transaction.addEventListener(
+    "error",
+    () => {
+      reject(transaction.error ?? new Error("indexeddb transaction failed"));
+    },
+    { once: true },
+  );
+  transaction.addEventListener(
+    "abort",
+    () => {
+      reject(transaction.error ?? new Error("indexeddb transaction aborted"));
+    },
+    { once: true },
+  );
+  return promise;
+}
+
+/** IndexedDB のリクエストの結果を待つ */
+function requestResult<Value>(request: IDBRequest<Value>): Promise<Value> {
+  const { promise, resolve, reject } = Promise.withResolvers<Value>();
+  request.addEventListener(
+    "success",
+    () => {
+      resolve(request.result);
+    },
+    { once: true },
+  );
+  request.addEventListener(
+    "error",
+    () => {
+      reject(request.error ?? new Error("indexeddb request failed"));
+    },
+    { once: true },
+  );
+  return promise;
+}
+
+/** IndexedDB から読んだ値が、カタログのレコードかどうかを判定する */
+function isCatalogRecord(value: unknown): value is CatalogRecord {
+  if (typeof value !== "object" || value === null) {
+    return false;
+  }
+  const table: unknown = Reflect.get(value, "table");
+  const version: unknown = Reflect.get(value, "version");
+  const metadataBytes: unknown = Reflect.get(value, "metadataBytes");
+  const dataFiles: unknown = Reflect.get(value, "dataFiles");
+  return (
+    typeof table === "string" &&
+    typeof version === "number" &&
+    metadataBytes instanceof Uint8Array &&
+    Array.isArray(dataFiles)
+  );
+}
+
+/** IndexedDB を使うカタログ */
+export class IcebergCatalog {
+  readonly #database: IDBDatabase;
+
+  private constructor(database: IDBDatabase) {
+    this.#database = database;
+  }
+
+  /**
+   * カタログを開く
+   *
+   * はじめて開くときは、テーブルを保存するオブジェクトストアを作る。
+   */
+  static async open(name: string): Promise<IcebergCatalog> {
+    const request = indexedDB.open(name, 2);
+    request.addEventListener(
+      "upgradeneeded",
+      () => {
+        const database = request.result;
+        if (!database.objectStoreNames.contains("tables")) {
+          database.createObjectStore("tables", { keyPath: "table" });
+        }
+        if (!database.objectStoreNames.contains("snapshots")) {
+          database.createObjectStore("snapshots", { keyPath: "id" });
+        }
+      },
+      { once: true },
+    );
+    const database = await requestResult(request);
+    return new IcebergCatalog(database);
+  }
+
+  /**
+   * テーブルのスナップショットを公開する
+   *
+   * durability を strict にして、永続化を優先する。ただし、これはブラウザへのヒントで
+   * あり、物理的な障害に対する絶対的な保証ではない。
+   */
+  async publish(record: CatalogRecord): Promise<void> {
+    const transaction = this.#database.transaction(["tables", "snapshots"], "readwrite", {
+      durability: "strict",
+    });
+    const stored = toStoredRecord(record);
+    transaction.objectStore("tables").put(stored);
+    transaction.objectStore("snapshots").put(stored);
+    await transactionDone(transaction);
+  }
+
+  /**
+   * 複数のテーブルのスナップショットを、1 つのトランザクションでまとめて公開する
+   *
+   * 複数テーブルの公開を原子的にしたい場合に使う。
+   */
+  async publishMany(records: readonly CatalogRecord[]): Promise<void> {
+    const transaction = this.#database.transaction(["tables", "snapshots"], "readwrite", {
+      durability: "strict",
+    });
+    const currentStore = transaction.objectStore("tables");
+    const snapshotStore = transaction.objectStore("snapshots");
+    for (const record of records) {
+      const stored = toStoredRecord(record);
+      currentStore.put(stored);
+      snapshotStore.put(stored);
+    }
+    await transactionDone(transaction);
+  }
+
+  /** テーブルの現在のスナップショットを読む */
+  async load(table: string): Promise<CatalogRecord | undefined> {
+    const transaction = this.#database.transaction("tables", "readonly");
+    const request = transaction.objectStore("tables").get(table);
+    const record: unknown = await requestResult(request);
+    await transactionDone(transaction);
+    if (record === undefined) {
+      return undefined;
+    }
+    if (!isCatalogRecord(record)) {
+      throw new Error("indexeddb record is not an iceberg catalog record");
+    }
+    return record;
+  }
+
+  /** 指定したバージョンのスナップショットを読む */
+  async loadVersion(table: string, version: number): Promise<CatalogRecord | undefined> {
+    const transaction = this.#database.transaction("snapshots", "readonly");
+    const request = transaction.objectStore("snapshots").get(`${table}@${version}`);
+    const record: unknown = await requestResult(request);
+    await transactionDone(transaction);
+    if (record === undefined) {
+      return undefined;
+    }
+    if (!isCatalogRecord(record)) {
+      throw new Error("indexeddb record is not an iceberg catalog record");
+    }
+    return record;
+  }
+
+  /** カタログを閉じる */
+  close(): void {
+    this.#database.close();
+  }
+}
+
+/** 名前を指定してカタログを開く */
+export function openCatalog(name: string): Promise<IcebergCatalog> {
+  return IcebergCatalog.open(name);
+}

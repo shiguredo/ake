@@ -1,0 +1,1182 @@
+// ake で書いた Parquet から Iceberg のメタデータを組み立て、IndexedDB に置いた
+// メタデータと OPFS の File を DuckDB-Wasm の仮想ファイルシステムへ登録して読む。
+//
+// 検証したいこと:
+// - OPFS を DuckDB に直接開かせず、registerFileBuffer() と registerFileHandle() だけで読める
+// - メタデータを IndexedDB に置き、トランザクションで公開できる
+// - 複数セグメント、全データ型、NULL、複数テーブル、空のテーブルを扱える
+// - コンパクションで OPFS のファイルを消すと、登録済みの File は失効する
+// - 読み取り中は Web Locks の共有ロックで守り、コンパクションは排他ロックを取る
+// - 2 つのタブから同じテーブルを同時に読める
+
+import { Store } from "@shiguredo/ake";
+import type { Schema, Table } from "@shiguredo/ake";
+
+import { buildIcebergTable } from "../src/iceberg/index.ts";
+import type { IcebergTableData } from "../src/iceberg/index.ts";
+import { buildIcebergSchema } from "../src/iceberg/schema.ts";
+import { openCatalog, toCatalogRecord } from "./iceberg/catalog.ts";
+import type { CatalogRecord } from "./iceberg/catalog.ts";
+import { DuckDbIceberg } from "./iceberg/duckdb.ts";
+import { gcOrphans } from "./iceberg/opfs.ts";
+
+/** 実験のシナリオ 1 つ分の結果 */
+export interface ScenarioResult {
+  /** シナリオの名前 */
+  readonly name: string;
+  /** 成功したかどうか */
+  readonly ok: boolean;
+  /** 成功したときの詳細 */
+  readonly details: Readonly<Record<string, unknown>>;
+  /** 失敗したときのエラー */
+  readonly error: string | undefined;
+}
+
+/** 基本のテーブルの名前 */
+const BASIC_TABLE = "events";
+
+/** 基本のテーブルのスキーマ */
+const BASIC_SCHEMA = {
+  id: "int32",
+  value: "float64",
+  name: "string",
+} as const;
+
+/** 全データ型のテーブルの名前 */
+const TYPES_TABLE = "types";
+
+/** 全データ型のテーブルのスキーマ */
+const TYPES_SCHEMA = {
+  flag: "boolean",
+  i32: "int32",
+  i64: "int64",
+  f32: "float32",
+  f64: "float64",
+  data: "binary",
+  text: "string",
+  maybe: "int32?",
+} as const;
+
+/** 2 つ目のテーブルの名前 */
+const METRICS_TABLE = "metrics";
+
+/** 2 つ目のテーブルのスキーマ */
+const METRICS_SCHEMA = {
+  label: "string",
+  amount: "int64",
+} as const;
+
+/** 実験ごとに一意なストアのディレクトリ名を作る */
+function newDirectory(prefix: string): string {
+  return `iceberg-${prefix}-${crypto.randomUUID()}`;
+}
+
+/** ストアのディレクトリに対応するカタログの名前を作る */
+function catalogNameOf(directory: string): string {
+  return `ake-iceberg-${directory}`;
+}
+
+/** Arrow の行から、指定したカラムの値を読む */
+function readValue(row: unknown, column: string): unknown {
+  if (typeof row !== "object" || row === null) {
+    throw new Error(`unexpected row: column=${column}, row=${String(row)}`);
+  }
+  return Reflect.get(row, column);
+}
+
+/** Arrow の行から、数値のカラムを読む */
+function readNumber(row: unknown, column: string): number {
+  const value = readValue(row, column);
+  if (typeof value === "number") {
+    return value;
+  }
+  if (typeof value === "bigint") {
+    return Number(value);
+  }
+  throw new Error(`unexpected numeric value: column=${column}, value=${String(value)}`);
+}
+
+/** Arrow の行から、整数のカラムを文字列として読む */
+function readIntegerString(row: unknown, column: string): string {
+  const value = readValue(row, column);
+  if (typeof value === "bigint") {
+    return value.toString();
+  }
+  if (typeof value === "number") {
+    return String(value);
+  }
+  if (typeof value === "string") {
+    return value;
+  }
+  throw new Error(`unexpected integer value: column=${column}, value=${String(value)}`);
+}
+
+/** エラーを短い文字列にする */
+function errorMessage(error: unknown): string {
+  if (error instanceof Error) {
+    return error.message;
+  }
+  return String(error);
+}
+
+/** ストアを閉じて、ディレクトリを削除する */
+async function closeStore(store: Store, directory: string): Promise<void> {
+  await store.close();
+  try {
+    await Store.destroy(directory);
+  } catch {
+    // 後始末の失敗は、シナリオの結果を変えない
+  }
+}
+
+/** 組み立てた Iceberg テーブルを IndexedDB に公開し、読み戻す */
+async function publishAndLoad(directory: string, built: IcebergTableData): Promise<CatalogRecord> {
+  const catalog = await openCatalog(catalogNameOf(directory));
+  try {
+    await catalog.publish(toCatalogRecord(built));
+    const record = await catalog.load(built.tablePath.split("/").at(-1) ?? "");
+    if (record === undefined) {
+      throw new Error(`catalog record is missing: table=${built.tablePath}`);
+    }
+    return record;
+  } finally {
+    catalog.close();
+  }
+}
+
+/** Iceberg のテーブルを仮想 FS に登録して、集計を 1 つ実行する */
+async function queryRecord(
+  record: CatalogRecord,
+  files: readonly File[],
+  select: string,
+): Promise<readonly unknown[]> {
+  const duckdb = new DuckDbIceberg();
+  await duckdb.open();
+  try {
+    await duckdb.register(record, files);
+    return await duckdb.scan(record.tablePath, record.version, select);
+  } finally {
+    await duckdb.close();
+  }
+}
+
+/** 基本のシナリオ */
+async function basicScenario(): Promise<Record<string, unknown>> {
+  const directory = newDirectory("basic");
+  const store = await Store.open({ directory });
+  try {
+    const table = await store.table(BASIC_TABLE, BASIC_SCHEMA);
+    table.append({ id: 1, value: 1.5, name: "alpha" });
+    table.append({ id: 2, value: 2.5, name: "beta" });
+    table.append({ id: 3, value: 4, name: "gamma" });
+    await store.commit();
+
+    const snapshot = await store.snapshot();
+    const built = await buildIcebergTable({
+      directory,
+      table: BASIC_TABLE,
+      schema: BASIC_SCHEMA,
+      snapshot,
+      version: 1,
+    });
+    const record = await publishAndLoad(directory, built);
+    const rows = await queryRecord(
+      record,
+      built.dataFiles.map((file) => file.file),
+      "count(*) AS count, sum(value) AS total",
+    );
+    const [row] = rows;
+    return {
+      count: readNumber(row, "count"),
+      total: readNumber(row, "total"),
+      dataFiles: record.dataFiles.length,
+      metadataBytes: record.metadataBytes.length,
+      metadataMatches: record.metadataBytes.length === built.metadataBytes.length,
+      manifestMatches: record.manifestBytes.length === built.manifestBytes.length,
+    };
+  } finally {
+    await closeStore(store, directory);
+  }
+}
+
+/** 複数セグメントのシナリオ */
+async function multiSegmentScenario(): Promise<Record<string, unknown>> {
+  const directory = newDirectory("segments");
+  const store = await Store.open({ directory });
+  try {
+    const table = await store.table(BASIC_TABLE, BASIC_SCHEMA);
+    table.append({ id: 1, value: 1.5, name: "alpha" });
+    table.append({ id: 2, value: 2.5, name: "beta" });
+    table.append({ id: 3, value: 4, name: "gamma" });
+    await store.commit();
+    table.append({ id: 4, value: 5.5, name: "delta" });
+    table.append({ id: 5, value: 6.5, name: "epsilon" });
+    table.append({ id: 6, value: 8, name: "zeta" });
+    await store.commit();
+
+    const snapshot = await store.snapshot();
+    const built = await buildIcebergTable({
+      directory,
+      table: BASIC_TABLE,
+      schema: BASIC_SCHEMA,
+      snapshot,
+      version: 1,
+    });
+    const record = await publishAndLoad(directory, built);
+    const rows = await queryRecord(
+      record,
+      built.dataFiles.map((file) => file.file),
+      "count(*) AS count, count(DISTINCT id) AS ids, sum(value) AS total",
+    );
+    const [row] = rows;
+    return {
+      count: readNumber(row, "count"),
+      ids: readNumber(row, "ids"),
+      total: readNumber(row, "total"),
+      dataFiles: record.dataFiles.length,
+    };
+  } finally {
+    await closeStore(store, directory);
+  }
+}
+
+/** 全データ型と NULL のシナリオ */
+async function allTypesScenario(): Promise<Record<string, unknown>> {
+  const directory = newDirectory("types");
+  const store = await Store.open({ directory });
+  try {
+    const table = await store.table(TYPES_TABLE, TYPES_SCHEMA);
+    table.append({
+      flag: true,
+      i32: -1,
+      i64: 9_007_199_254_740_993n,
+      f32: 1.5,
+      f64: 2.25,
+      data: new Uint8Array([1, 2, 3]),
+      text: "あ",
+      maybe: 7,
+    });
+    table.append({
+      flag: false,
+      i32: 2,
+      i64: -2n,
+      f32: -0.5,
+      f64: 4.5,
+      data: new Uint8Array([4, 5]),
+      text: "い",
+    });
+    await store.commit();
+
+    const snapshot = await store.snapshot();
+    const built = await buildIcebergTable({
+      directory,
+      table: TYPES_TABLE,
+      schema: TYPES_SCHEMA,
+      snapshot,
+      version: 1,
+    });
+    const record = await publishAndLoad(directory, built);
+    const rows = await queryRecord(
+      record,
+      built.dataFiles.map((file) => file.file),
+      `count(*) AS count,
+       count(maybe) AS non_null,
+       CAST(sum(CASE WHEN flag THEN 1 ELSE 0 END) AS BIGINT) AS true_count,
+       CAST(sum(i32) AS BIGINT) AS i32_sum,
+       CAST(sum(i64) AS BIGINT) AS i64_sum,
+       sum(f32) AS f32_sum,
+       sum(f64) AS f64_sum,
+       CAST(sum(octet_length(data)) AS BIGINT) AS data_bytes,
+       CAST(sum(length(text)) AS BIGINT) AS text_length`,
+    );
+    const [row] = rows;
+    return {
+      count: readNumber(row, "count"),
+      nonNull: readNumber(row, "non_null"),
+      trueCount: readNumber(row, "true_count"),
+      i32Sum: readIntegerString(row, "i32_sum"),
+      i64Sum: readIntegerString(row, "i64_sum"),
+      f32Sum: readNumber(row, "f32_sum"),
+      f64Sum: readNumber(row, "f64_sum"),
+      dataBytes: readIntegerString(row, "data_bytes"),
+      textLength: readIntegerString(row, "text_length"),
+    };
+  } finally {
+    await closeStore(store, directory);
+  }
+}
+
+/** 空のテーブルのシナリオ */
+async function emptyTableScenario(): Promise<Record<string, unknown>> {
+  const directory = newDirectory("empty");
+  const store = await Store.open({ directory });
+  try {
+    await store.table(BASIC_TABLE, BASIC_SCHEMA);
+    await store.commit();
+
+    const snapshot = await store.snapshot();
+    const built = await buildIcebergTable({
+      directory,
+      table: BASIC_TABLE,
+      schema: BASIC_SCHEMA,
+      snapshot,
+      version: 1,
+    });
+    const record = await publishAndLoad(directory, built);
+    const rows = await queryRecord(record, [], "count(*) AS count");
+    const [row] = rows;
+    return {
+      count: readNumber(row, "count"),
+      dataFiles: record.dataFiles.length,
+    };
+  } finally {
+    await closeStore(store, directory);
+  }
+}
+
+/** 複数テーブルのシナリオ */
+async function multiTableScenario(): Promise<Record<string, unknown>> {
+  const directory = newDirectory("tables");
+  const store = await Store.open({ directory });
+  try {
+    const events = await store.table(BASIC_TABLE, BASIC_SCHEMA);
+    events.append({ id: 1, value: 1.5, name: "alpha" });
+    events.append({ id: 2, value: 2.5, name: "beta" });
+    events.append({ id: 3, value: 4, name: "gamma" });
+    const metrics = await store.table(METRICS_TABLE, METRICS_SCHEMA);
+    metrics.append({ label: "a", amount: 10n });
+    metrics.append({ label: "b", amount: 20n });
+    await store.commit();
+
+    const snapshot = await store.snapshot();
+    const builtEvents = await buildIcebergTable({
+      directory,
+      table: BASIC_TABLE,
+      schema: BASIC_SCHEMA,
+      snapshot,
+      version: 1,
+    });
+    const builtMetrics = await buildIcebergTable({
+      directory,
+      table: METRICS_TABLE,
+      schema: METRICS_SCHEMA,
+      snapshot,
+      version: 1,
+    });
+    const records = await (async () => {
+      const catalog = await openCatalog(catalogNameOf(directory));
+      try {
+        await catalog.publishMany([toCatalogRecord(builtEvents), toCatalogRecord(builtMetrics)]);
+        const eventsRecord = await catalog.load(BASIC_TABLE);
+        const metricsRecord = await catalog.load(METRICS_TABLE);
+        if (eventsRecord === undefined || metricsRecord === undefined) {
+          throw new Error("catalog records are missing");
+        }
+        return { eventsRecord, metricsRecord };
+      } finally {
+        catalog.close();
+      }
+    })();
+
+    const duckdb = new DuckDbIceberg();
+    await duckdb.open();
+    try {
+      await duckdb.register(
+        records.eventsRecord,
+        builtEvents.dataFiles.map((file) => file.file),
+      );
+      await duckdb.register(
+        records.metricsRecord,
+        builtMetrics.dataFiles.map((file) => file.file),
+      );
+      const eventRows = await duckdb.scan(
+        records.eventsRecord.tablePath,
+        records.eventsRecord.version,
+        "count(*) AS count, sum(value) AS total",
+      );
+      const metricRows = await duckdb.scan(
+        records.metricsRecord.tablePath,
+        records.metricsRecord.version,
+        "CAST(sum(amount) AS BIGINT) AS total",
+      );
+      const [eventRow] = eventRows;
+      const [metricRow] = metricRows;
+      return {
+        eventsCount: readNumber(eventRow, "count"),
+        eventsTotal: readNumber(eventRow, "total"),
+        metricsTotal: readIntegerString(metricRow, "total"),
+      };
+    } finally {
+      await duckdb.close();
+    }
+  } finally {
+    await closeStore(store, directory);
+  }
+}
+
+/** 指定した時間だけ待つ */
+function sleep(ms: number): Promise<void> {
+  const { promise, resolve } = Promise.withResolvers<void>();
+  setTimeout(() => {
+    resolve();
+  }, ms);
+  return promise;
+}
+
+/** 読み取り側が保持する共有ロックのリース */
+interface ReaderLease {
+  /** リースを解放する */
+  readonly release: () => Promise<void>;
+}
+
+/**
+ * スナップショットの読み取り中に保持する共有ロックを取得する
+ *
+ * 同じ名前の排他ロックを取得しようとする処理は、リースが解放されるまで待つ。
+ */
+async function acquireReaderLease(name: string): Promise<ReaderLease> {
+  const acquired = Promise.withResolvers<void>();
+  const hold = Promise.withResolvers<void>();
+  const request = navigator.locks.request(name, { mode: "shared" }, async () => {
+    acquired.resolve();
+    await hold.promise;
+  });
+  await acquired.promise;
+  return {
+    release: async () => {
+      hold.resolve();
+      await request;
+    },
+  };
+}
+
+/**
+ * リースを取らずにコンパクションした場合のシナリオ
+ *
+ * 登録済みの File は、元の OPFS のファイルが削除されると読めなくなる。これは
+ * 現時点のブラウザの挙動であり、読み取り中の削除を防ぐ仕組みが別途必要であることを示す。
+ */
+async function compactionWithoutLeaseScenario(): Promise<Record<string, unknown>> {
+  const directory = newDirectory("compaction-no-lease");
+  const store = await Store.open({ directory });
+  try {
+    const table = await store.table(BASIC_TABLE, BASIC_SCHEMA);
+    table.append({ id: 1, value: 1.5, name: "alpha" });
+    table.append({ id: 2, value: 2.5, name: "beta" });
+    table.append({ id: 3, value: 4, name: "gamma" });
+    await store.commit();
+    table.append({ id: 4, value: 5.5, name: "delta" });
+    table.append({ id: 5, value: 6.5, name: "epsilon" });
+    table.append({ id: 6, value: 8, name: "zeta" });
+    await store.commit();
+
+    const snapshotBefore = await store.snapshot();
+    const builtV1 = await buildIcebergTable({
+      directory,
+      table: BASIC_TABLE,
+      schema: BASIC_SCHEMA,
+      snapshot: snapshotBefore,
+      version: 1,
+    });
+    const catalog = await openCatalog(catalogNameOf(directory));
+    const duckdb = new DuckDbIceberg();
+    try {
+      await catalog.publish(toCatalogRecord(builtV1));
+      const recordV1 = await catalog.load(BASIC_TABLE);
+      if (recordV1 === undefined) {
+        throw new Error("catalog record v1 is missing");
+      }
+      await duckdb.open();
+      await duckdb.register(
+        recordV1,
+        builtV1.dataFiles.map((file) => file.file),
+      );
+      const beforeRows = await duckdb.scan(
+        recordV1.tablePath,
+        recordV1.version,
+        "count(*) AS count, sum(value) AS total",
+      );
+      const [beforeRow] = beforeRows;
+
+      await store.compact();
+      const snapshotAfter = await store.snapshot();
+      const afterSegments = snapshotAfter.segments.filter(
+        (segment) => segment.table === BASIC_TABLE,
+      ).length;
+
+      // リースを取らずに削除したため、古いスナップショットの File は読めない見込みである
+      let v1Error: string | undefined;
+      try {
+        await duckdb.scan(
+          recordV1.tablePath,
+          recordV1.version,
+          "count(*) AS count, sum(value) AS total",
+        );
+      } catch (error) {
+        v1Error = errorMessage(error);
+      }
+
+      const builtV2 = await buildIcebergTable({
+        directory,
+        table: BASIC_TABLE,
+        schema: BASIC_SCHEMA,
+        snapshot: snapshotAfter,
+        version: 2,
+      });
+      await catalog.publish(toCatalogRecord(builtV2));
+      const recordV2 = await catalog.load(BASIC_TABLE);
+      if (recordV2 === undefined) {
+        throw new Error("catalog record v2 is missing");
+      }
+      await duckdb.dropRegistered();
+      await duckdb.register(
+        recordV2,
+        builtV2.dataFiles.map((file) => file.file),
+      );
+      const v2Rows = await duckdb.scan(
+        recordV2.tablePath,
+        recordV2.version,
+        "count(*) AS count, sum(value) AS total",
+      );
+      const [v2Row] = v2Rows;
+      const v1InCatalog = await catalog.loadVersion(BASIC_TABLE, 1);
+      const currentRecord = await catalog.load(BASIC_TABLE);
+
+      return {
+        beforeSegments: snapshotBefore.segments.filter((segment) => segment.table === BASIC_TABLE)
+          .length,
+        afterSegments,
+        beforeCount: readNumber(beforeRow, "count"),
+        v1Invalidated: v1Error !== undefined,
+        v1Error: v1Error ?? "",
+        v2Count: readNumber(v2Row, "count"),
+        v2Total: readNumber(v2Row, "total"),
+        v2DataFiles: recordV2.dataFiles.length,
+        v1InCatalog: v1InCatalog !== undefined,
+        v1CatalogBytes: v1InCatalog?.metadataBytes.length ?? 0,
+        v2Version: currentRecord?.version ?? 0,
+      };
+    } finally {
+      await duckdb.close();
+      catalog.close();
+    }
+  } finally {
+    await closeStore(store, directory);
+  }
+}
+
+/**
+ * 読み取りリースを取ってコンパクションした場合のシナリオ
+ *
+ * 読み取り中は共有ロックを保持し、コンパクションは排他ロックを取得してから行う。
+ * 排他ロックは共有ロックが解放されるまで待つため、読み取り中にファイルが消えない。
+ */
+async function compactionWithLeaseScenario(): Promise<Record<string, unknown>> {
+  const directory = newDirectory("compaction-lease");
+  const lockName = `iceberg-snapshot-${directory}`;
+  const store = await Store.open({ directory });
+  try {
+    const table = await store.table(BASIC_TABLE, BASIC_SCHEMA);
+    table.append({ id: 1, value: 1.5, name: "alpha" });
+    table.append({ id: 2, value: 2.5, name: "beta" });
+    table.append({ id: 3, value: 4, name: "gamma" });
+    await store.commit();
+    table.append({ id: 4, value: 5.5, name: "delta" });
+    table.append({ id: 5, value: 6.5, name: "epsilon" });
+    table.append({ id: 6, value: 8, name: "zeta" });
+    await store.commit();
+
+    const snapshotBefore = await store.snapshot();
+    const builtV1 = await buildIcebergTable({
+      directory,
+      table: BASIC_TABLE,
+      schema: BASIC_SCHEMA,
+      snapshot: snapshotBefore,
+      version: 1,
+    });
+    const catalog = await openCatalog(catalogNameOf(directory));
+    const duckdb = new DuckDbIceberg();
+    try {
+      await catalog.publish(toCatalogRecord(builtV1));
+      const recordV1 = await catalog.load(BASIC_TABLE);
+      if (recordV1 === undefined) {
+        throw new Error("catalog record v1 is missing");
+      }
+      await duckdb.open();
+      await duckdb.register(
+        recordV1,
+        builtV1.dataFiles.map((file) => file.file),
+      );
+
+      const lease = await acquireReaderLease(lockName);
+      let compacted = false;
+      const compaction = navigator.locks.request(lockName, { mode: "exclusive" }, async () => {
+        await store.compact();
+        compacted = true;
+      });
+
+      // 排他ロックは共有ロックが解放されるまで取得できない
+      await sleep(100);
+      const blockedWhileLeased = !compacted;
+
+      const leasedRows = await duckdb.scan(
+        recordV1.tablePath,
+        recordV1.version,
+        "count(*) AS count, sum(value) AS total",
+      );
+      const [leasedRow] = leasedRows;
+
+      await lease.release();
+      await compaction;
+
+      const snapshotAfter = await store.snapshot();
+      const afterSegments = snapshotAfter.segments.filter(
+        (segment) => segment.table === BASIC_TABLE,
+      ).length;
+      const builtV2 = await buildIcebergTable({
+        directory,
+        table: BASIC_TABLE,
+        schema: BASIC_SCHEMA,
+        snapshot: snapshotAfter,
+        version: 2,
+      });
+      await catalog.publish(toCatalogRecord(builtV2));
+      const recordV2 = await catalog.load(BASIC_TABLE);
+      if (recordV2 === undefined) {
+        throw new Error("catalog record v2 is missing");
+      }
+      await duckdb.dropRegistered();
+      await duckdb.register(
+        recordV2,
+        builtV2.dataFiles.map((file) => file.file),
+      );
+      const v2Rows = await duckdb.scan(
+        recordV2.tablePath,
+        recordV2.version,
+        "count(*) AS count, sum(value) AS total",
+      );
+      const [v2Row] = v2Rows;
+      const v1InCatalog = await catalog.loadVersion(BASIC_TABLE, 1);
+      const currentRecord = await catalog.load(BASIC_TABLE);
+
+      return {
+        blockedWhileLeased,
+        leasedCount: readNumber(leasedRow, "count"),
+        leasedTotal: readNumber(leasedRow, "total"),
+        compactedAfterRelease: compacted,
+        afterSegments,
+        v2Count: readNumber(v2Row, "count"),
+        v2Total: readNumber(v2Row, "total"),
+        v1InCatalog: v1InCatalog !== undefined,
+        v1CatalogBytes: v1InCatalog?.metadataBytes.length ?? 0,
+        v2Version: currentRecord?.version ?? 0,
+      };
+    } finally {
+      await duckdb.close();
+      catalog.close();
+    }
+  } finally {
+    await closeStore(store, directory);
+  }
+}
+
+/**
+ * OPFS に書いたが IndexedDB に公開していないファイルを、GC で回収するシナリオ
+ *
+ * OPFS への書き込みが先に確定し、IndexedDB の公開が後から行われるモデルでは、
+ * 公開されなかったファイルが孤立する。カタログが参照するファイルだけを残し、
+ * それ以外の Parquet を削除できるかを確かめる。
+ */
+async function crashAndGcScenario(): Promise<Record<string, unknown>> {
+  const directory = newDirectory("gc");
+  let record: CatalogRecord | undefined;
+  let segmentsBeforeGc = 0;
+  const store = await Store.open({ directory });
+  try {
+    const table = await store.table(BASIC_TABLE, BASIC_SCHEMA);
+    table.append({ id: 1, value: 1.5, name: "alpha" });
+    table.append({ id: 2, value: 2.5, name: "beta" });
+    table.append({ id: 3, value: 4, name: "gamma" });
+    await store.commit();
+    const snapshot1 = await store.snapshot();
+    const built1 = await buildIcebergTable({
+      directory,
+      table: BASIC_TABLE,
+      schema: BASIC_SCHEMA,
+      snapshot: snapshot1,
+      version: 1,
+    });
+    record = await publishAndLoad(directory, built1);
+
+    // ここで追加した行は OPFS にはコミットするが、IndexedDB には公開しない
+    table.append({ id: 4, value: 5.5, name: "delta" });
+    table.append({ id: 5, value: 6.5, name: "epsilon" });
+    table.append({ id: 6, value: 8, name: "zeta" });
+    await store.commit();
+    const snapshot2 = await store.snapshot();
+    segmentsBeforeGc = snapshot2.segments.filter((segment) => segment.table === BASIC_TABLE).length;
+  } finally {
+    await store.close();
+  }
+  if (record === undefined) {
+    throw new Error("catalog record is missing");
+  }
+
+  const referenced = record.dataFiles.map((file) => file.relativePath);
+  const gc = await gcOrphans(directory, referenced);
+
+  const reopened = await Store.open({ directory });
+  try {
+    const snapshot = await reopened.snapshot();
+    const segmentsAfterGc = snapshot.segments.filter(
+      (segment) => segment.table === BASIC_TABLE,
+    ).length;
+    const built = await buildIcebergTable({
+      directory,
+      table: BASIC_TABLE,
+      schema: BASIC_SCHEMA,
+      snapshot,
+      version: 1,
+    });
+    const filesByPath = new Map(built.dataFiles.map((file) => [file.path, file.file]));
+    const files: File[] = [];
+    for (const dataFile of record.dataFiles) {
+      const file = filesByPath.get(dataFile.path);
+      if (file === undefined) {
+        throw new Error(`data file is missing after gc: path=${dataFile.path}`);
+      }
+      files.push(file);
+    }
+    const rows = await queryRecord(record, files, "count(*) AS count, sum(value) AS total");
+    const [row] = rows;
+    return {
+      segmentsBeforeGc,
+      catalogDataFiles: record.dataFiles.length,
+      deletedOrphans: gc.deleted.length,
+      keptFiles: gc.kept.length,
+      segmentsAfterGc,
+      count: readNumber(row, "count"),
+      total: readNumber(row, "total"),
+    };
+  } finally {
+    await closeStore(reopened, directory);
+  }
+}
+
+/**
+ * 実 OPFS のファイルと、同じ opfs:// 名で登録した仮想ファイルのどちらが優先されるかを確かめる
+ *
+ * 仮想 FS が優先されない場合、メタデータとデータのパスを OPFS と別の体系にする必要がある。
+ */
+async function virtualFsPrecedenceScenario(): Promise<Record<string, unknown>> {
+  const directory = newDirectory("precedence");
+  const otherTable = "other";
+  const store = await Store.open({ directory });
+  try {
+    const events = await store.table(BASIC_TABLE, BASIC_SCHEMA);
+    events.append({ id: 1, value: 1.5, name: "alpha" });
+    events.append({ id: 2, value: 2.5, name: "beta" });
+    events.append({ id: 3, value: 4, name: "gamma" });
+    const other = await store.table(otherTable, BASIC_SCHEMA);
+    other.append({ id: 7, value: 7, name: "x" });
+    other.append({ id: 8, value: 8, name: "y" });
+    await store.commit();
+
+    const snapshot = await store.snapshot();
+    const builtEvents = await buildIcebergTable({
+      directory,
+      table: BASIC_TABLE,
+      schema: BASIC_SCHEMA,
+      snapshot,
+      version: 1,
+    });
+    const builtOther = await buildIcebergTable({
+      directory,
+      table: otherTable,
+      schema: BASIC_SCHEMA,
+      snapshot,
+      version: 1,
+    });
+    const [eventsFile] = builtEvents.dataFiles;
+    const [otherFile] = builtOther.dataFiles;
+    if (eventsFile === undefined || otherFile === undefined) {
+      throw new Error("data files are missing");
+    }
+
+    const duckdb = new DuckDbIceberg();
+    await duckdb.open();
+    try {
+      await duckdb.registerFile(eventsFile.path, otherFile.file);
+      const rows = await duckdb.query(
+        `SELECT count(*) AS count FROM read_parquet(['${eventsFile.path}'])`,
+      );
+      const [row] = rows;
+      const count = readNumber(row, "count");
+      return {
+        registeredRows: 2,
+        realRows: 3,
+        count,
+        virtualFsWins: count === 2,
+      };
+    } finally {
+      await duckdb.close();
+    }
+  } finally {
+    await closeStore(store, directory);
+  }
+}
+
+/** 大量のイベントを保存するテーブルの名前 */
+const LARGE_TABLE = "large_events";
+
+/** 大量のイベントを保存するテーブルのスキーマ */
+const LARGE_SCHEMA = {
+  ts: "int64",
+  metric: "string",
+  value: "float64",
+} as const;
+
+/** 大量のイベントの合計行数 */
+const LARGE_TOTAL_ROWS = 1_000_000;
+
+/** 1 コミットあたりの行数 */
+const LARGE_ROWS_PER_COMMIT = 100_000;
+
+/** メトリクスの種類の数 */
+const LARGE_METRIC_KINDS = 100;
+
+/** メトリクスの名前。辞書圧縮が効きすぎないよう、ある程度の種類を用意する */
+const LARGE_METRICS = Array.from({ length: LARGE_METRIC_KINDS }, (_, index) => `metric_${index}`);
+
+/**
+ * 大量のイベントを Parquet に保存し、Parquet と Iceberg の両方で取得するシナリオ
+ *
+ * 保存と取得の時間、ファイル数、合計サイズも記録する。時間はこの環境での目安であり、
+ * 厳密なベンチマークではない。
+ */
+async function largeEventsScenario(): Promise<Record<string, unknown>> {
+  const directory = newDirectory("large");
+  const store = await Store.open({ directory });
+  try {
+    const table = await store.table(LARGE_TABLE, LARGE_SCHEMA);
+    const ingestStart = performance.now();
+    for (let batch = 0; batch < LARGE_TOTAL_ROWS / LARGE_ROWS_PER_COMMIT; batch += 1) {
+      const ts = new BigInt64Array(LARGE_ROWS_PER_COMMIT);
+      const value = new Float64Array(LARGE_ROWS_PER_COMMIT);
+      const metric: string[] = [];
+      for (let index = 0; index < LARGE_ROWS_PER_COMMIT; index += 1) {
+        const row = batch * LARGE_ROWS_PER_COMMIT + index;
+        ts[index] = BigInt(row);
+        value[index] = row % 1000;
+        metric.push(LARGE_METRICS[row % LARGE_METRICS.length] ?? "cpu");
+      }
+      table.appendBatch({ ts, metric, value });
+      await store.commit();
+    }
+    const ingestMs = performance.now() - ingestStart;
+
+    const snapshot = await store.snapshot();
+    const segments = snapshot.segments.filter((segment) => segment.table === LARGE_TABLE).length;
+    const buildStart = performance.now();
+    const built = await buildIcebergTable({
+      directory,
+      table: LARGE_TABLE,
+      schema: LARGE_SCHEMA,
+      snapshot,
+      version: 1,
+    });
+    const buildMs = performance.now() - buildStart;
+
+    const publishStart = performance.now();
+    const record = await publishAndLoad(directory, built);
+    const publishMs = performance.now() - publishStart;
+
+    const duckdb = new DuckDbIceberg();
+    await duckdb.open();
+    try {
+      const registerStart = performance.now();
+      await duckdb.register(
+        record,
+        built.dataFiles.map((file) => file.file),
+      );
+      const registerMs = performance.now() - registerStart;
+
+      const icebergStart = performance.now();
+      const icebergRows = await duckdb.scan(
+        record.tablePath,
+        record.version,
+        "count(*) AS count, sum(value) AS total",
+      );
+      const icebergQueryMs = performance.now() - icebergStart;
+
+      const paths = built.dataFiles.map((file) => `'${file.path}'`).join(", ");
+      const parquetStart = performance.now();
+      const parquetRows = await duckdb.query(
+        `SELECT count(*) AS count, sum(value) AS total FROM read_parquet([${paths}])`,
+      );
+      const parquetQueryMs = performance.now() - parquetStart;
+
+      const [icebergRow] = icebergRows;
+      const [parquetRow] = parquetRows;
+      const parquetBytes = built.dataFiles.reduce((total, file) => total + file.sizeInBytes, 0n);
+      return {
+        rows: LARGE_TOTAL_ROWS,
+        segments,
+        dataFiles: record.dataFiles.length,
+        metadataBytes: record.metadataBytes.length,
+        parquetBytes: parquetBytes.toString(),
+        ingestMs,
+        buildMs,
+        publishMs,
+        registerMs,
+        icebergQueryMs,
+        parquetQueryMs,
+        icebergCount: readNumber(icebergRow, "count"),
+        icebergTotal: readNumber(icebergRow, "total"),
+        parquetCount: readNumber(parquetRow, "count"),
+        parquetTotal: readNumber(parquetRow, "total"),
+      };
+    } finally {
+      await duckdb.close();
+    }
+  } finally {
+    await closeStore(store, directory);
+  }
+}
+
+/**
+ * Iceberg の形式面で残っている制約を確認するシナリオ
+ *
+ * パーティションの列、Parquet の field ID、VARIANT の対応を確認する。
+ */
+async function formatGapsScenario(): Promise<Record<string, unknown>> {
+  const directory = newDirectory("format");
+  const store = await Store.open({ directory });
+  try {
+    const table = await store.table(BASIC_TABLE, BASIC_SCHEMA);
+    table.append({ id: 1, value: 1.5, name: "alpha" });
+    table.append({ id: 2, value: 2.5, name: "beta" });
+    await store.commit();
+    const snapshot = await store.snapshot();
+    const built = await buildIcebergTable({
+      directory,
+      table: BASIC_TABLE,
+      schema: BASIC_SCHEMA,
+      snapshot,
+      version: 1,
+    });
+    const parsed: unknown = JSON.parse(new TextDecoder().decode(built.metadataBytes));
+    if (typeof parsed !== "object" || parsed === null) {
+      throw new Error("metadata is not an object");
+    }
+
+    let partitionFields = -1;
+    const specs: unknown = Reflect.get(parsed, "partition-specs");
+    if (Array.isArray(specs)) {
+      const firstSpec: unknown = Reflect.get(specs, 0);
+      if (typeof firstSpec === "object" && firstSpec !== null) {
+        const fields: unknown = Reflect.get(firstSpec, "fields");
+        if (Array.isArray(fields)) {
+          partitionFields = fields.length;
+        }
+      }
+    }
+
+    let hasNameMapping = false;
+    const properties: unknown = Reflect.get(parsed, "properties");
+    if (typeof properties === "object" && properties !== null) {
+      const mapping: unknown = Reflect.get(properties, "schema.name-mapping.default");
+      hasNameMapping = typeof mapping === "string";
+    }
+
+    let variantError = "";
+    try {
+      // VARIANT は公開の ColumnType に含まれない。未対応であることを確かめるため、
+      // 実験に限って型を偽装する
+      // eslint-disable-next-line typescript/no-unsafe-type-assertion -- VARIANT は公開の型に無い
+      buildIcebergSchema({ payload: "variant" } as unknown as Schema);
+    } catch (error) {
+      variantError = errorMessage(error);
+    }
+
+    return { partitionFields, hasNameMapping, variantError };
+  } finally {
+    await closeStore(store, directory);
+  }
+}
+
+/** シナリオの一覧 */
+const SCENARIOS: readonly {
+  readonly name: string;
+  readonly run: () => Promise<Record<string, unknown>>;
+}[] = [
+  { name: "basic", run: basicScenario },
+  { name: "multi_segment", run: multiSegmentScenario },
+  { name: "all_types", run: allTypesScenario },
+  { name: "empty_table", run: emptyTableScenario },
+  { name: "multi_table", run: multiTableScenario },
+  { name: "compaction_without_lease", run: compactionWithoutLeaseScenario },
+  { name: "compaction_with_lease", run: compactionWithLeaseScenario },
+  { name: "crash_and_gc", run: crashAndGcScenario },
+  { name: "virtual_fs_precedence", run: virtualFsPrecedenceScenario },
+  { name: "format_gaps", run: formatGapsScenario },
+  { name: "large_events", run: largeEventsScenario },
+];
+
+/** すべてのシナリオを順に実行する */
+async function runAll(): Promise<readonly ScenarioResult[]> {
+  const results: ScenarioResult[] = [];
+  for (const scenario of SCENARIOS) {
+    try {
+      const details = await scenario.run();
+      results.push({ name: scenario.name, ok: true, details, error: undefined });
+    } catch (error) {
+      results.push({
+        name: scenario.name,
+        ok: false,
+        details: {},
+        error: errorMessage(error),
+      });
+    }
+  }
+  return results;
+}
+
+/** 2 つのタブで共有する実験の状態 */
+interface SharedState {
+  readonly directory: string;
+  readonly catalogName: string;
+  readonly store: Store;
+  readonly table: Table<typeof BASIC_SCHEMA>;
+}
+
+/** 2 つのタブで共有する実験の状態 */
+let shared: SharedState | undefined;
+
+/** 共有の実験を開く。2 つ目のタブは、1 つ目のタブがコミットした後に開く */
+async function openShared(directory: string): Promise<void> {
+  if (shared !== undefined) {
+    throw new Error("shared experiment is already open");
+  }
+  const store = await Store.open({ directory });
+  const table = await store.table(BASIC_TABLE, BASIC_SCHEMA);
+  shared = { directory, catalogName: catalogNameOf(directory), store, table };
+}
+
+/** 共有の実験に行を追加する */
+function appendShared(): void {
+  if (shared === undefined) {
+    throw new Error("shared experiment is not open");
+  }
+  shared.table.append({ id: 1, value: 1.5, name: "alpha" });
+  shared.table.append({ id: 2, value: 2.5, name: "beta" });
+  shared.table.append({ id: 3, value: 4, name: "gamma" });
+}
+
+/** 共有の実験をコミットする */
+async function commitShared(): Promise<void> {
+  if (shared === undefined) {
+    throw new Error("shared experiment is not open");
+  }
+  await shared.store.commit();
+}
+
+/** 共有の実験のスナップショットを IndexedDB に公開する */
+async function publishShared(): Promise<Record<string, unknown>> {
+  if (shared === undefined) {
+    throw new Error("shared experiment is not open");
+  }
+  const snapshot = await shared.store.snapshot();
+  const built = await buildIcebergTable({
+    directory: shared.directory,
+    table: BASIC_TABLE,
+    schema: BASIC_SCHEMA,
+    snapshot,
+    version: 1,
+  });
+  const catalog = await openCatalog(shared.catalogName);
+  try {
+    await catalog.publish(toCatalogRecord(built));
+  } finally {
+    catalog.close();
+  }
+  return {
+    version: built.version,
+    tablePath: built.tablePath,
+    dataFiles: built.dataFiles.length,
+  };
+}
+
+/** 共有の実験の Iceberg テーブルを読む */
+async function queryShared(): Promise<Record<string, unknown>> {
+  if (shared === undefined) {
+    throw new Error("shared experiment is not open");
+  }
+  const catalog = await openCatalog(shared.catalogName);
+  try {
+    const record = await catalog.load(BASIC_TABLE);
+    if (record === undefined) {
+      throw new Error("catalog record is missing");
+    }
+    const snapshot = await shared.store.snapshot();
+    const built = await buildIcebergTable({
+      directory: shared.directory,
+      table: BASIC_TABLE,
+      schema: BASIC_SCHEMA,
+      snapshot,
+      version: record.version,
+    });
+    const filesByPath = new Map(built.dataFiles.map((file) => [file.path, file.file]));
+    const files: File[] = [];
+    for (const dataFile of record.dataFiles) {
+      const file = filesByPath.get(dataFile.path);
+      if (file === undefined) {
+        throw new Error(`data file is not in the current snapshot: path=${dataFile.path}`);
+      }
+      files.push(file);
+    }
+    const rows = await queryRecord(record, files, "count(*) AS count, sum(value) AS total");
+    const [row] = rows;
+    return {
+      count: readNumber(row, "count"),
+      total: readNumber(row, "total"),
+      dataFiles: record.dataFiles.length,
+    };
+  } finally {
+    catalog.close();
+  }
+}
+
+/** 共有の実験を閉じる */
+async function closeShared(): Promise<void> {
+  const state = shared;
+  if (state === undefined) {
+    return;
+  }
+  shared = undefined;
+  await state.store.close();
+}
+
+declare global {
+  interface Window {
+    icebergExperiment: {
+      runAll: () => Promise<readonly ScenarioResult[]>;
+      openShared: (directory: string) => Promise<void>;
+      appendShared: () => void;
+      commitShared: () => Promise<void>;
+      publishShared: () => Promise<Record<string, unknown>>;
+      queryShared: () => Promise<Record<string, unknown>>;
+      closeShared: () => Promise<void>;
+    };
+  }
+}
+
+window.icebergExperiment = {
+  runAll,
+  openShared,
+  appendShared,
+  commitShared,
+  publishShared,
+  queryShared,
+  closeShared,
+};
