@@ -795,6 +795,12 @@ export class IcebergStore {
     // カタログに実在し、公開後も参照できる過去版だけを metadata に載せる。
     const latestMetadata = versions.at(-1);
     const retained = this.#previousVersions(versions);
+    const deletedFiles =
+      replaced === undefined || latestMetadata === undefined
+        ? []
+        : latestMetadata.dataFiles.filter((file) =>
+            replaced.some((segment) => segmentRelativePathOf(segment) === file.relativePath),
+          );
     return toCatalogRecord(
       await buildIcebergFromFields({
         directory: this.#directory,
@@ -809,7 +815,11 @@ export class IcebergStore {
         retained,
         ...(replaced === undefined
           ? {}
-          : { operation: "replace" as const, deleted: deletedFilesOf(replaced) }),
+          : {
+              operation: "replace" as const,
+              deleted: deletedFilesOf(replaced),
+              deletedFiles,
+            }),
       }),
     );
   }

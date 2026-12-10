@@ -17,26 +17,6 @@ pub mod schema;
 use manifest::{ColumnStatistics, FileStatus, ManifestDataFile, ManifestList};
 use metadata::{MetadataInput, MetadataLogEntry, SnapshotHistoryEntry};
 
-/// JSON の文字列にする。制御文字と引用符と逆斜線をエスケープする。
-pub(crate) fn quoted(value: &str) -> String {
-    let mut output = String::from("\"");
-    for character in value.chars() {
-        match character {
-            '"' => output.push_str("\\\""),
-            '\\' => output.push_str("\\\\"),
-            '\n' => output.push_str("\\n"),
-            '\r' => output.push_str("\\r"),
-            '\t' => output.push_str("\\t"),
-            character if character <= '\u{1F}' => {
-                output.push_str(&format!("\\u{:04x}", character as u32));
-            }
-            character => output.push(character),
-        }
-    }
-    output.push('"');
-    output
-}
-
 /// 新しいスナップショットの操作。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Operation {
@@ -255,8 +235,8 @@ pub fn build_snapshot(input: &SnapshotInput<'_>) -> Result<SnapshotArtifacts, St
             statistics: file.statistics,
         });
     }
-    // 削除したファイルを manifest に書くのは delete のときだけである。コンパクションで
-    // 置き換えた入力は `replaced` の集計だけを渡し、置き換え後のファイルを files に並べる。
+    // 削除したファイルを manifest に書けるのは delete と replace のときである。
+    // 追記だけのスナップショットは、削除を含めない。
     match input.operation {
         Operation::Delete => {
             if deleted.files == 0 {
@@ -268,12 +248,15 @@ pub fn build_snapshot(input: &SnapshotInput<'_>) -> Result<SnapshotArtifacts, St
                 return Err(String::from("iceberg delete snapshot must not add files"));
             }
         }
-        Operation::Append | Operation::Replace => {
+        Operation::Append => {
             if deleted.files > 0 {
                 return Err(String::from(
                     "iceberg snapshot operation cannot delete files: only delete snapshots can",
                 ));
             }
+        }
+        Operation::Replace => {
+            // 置き換えでは、外した入力ファイルを DELETED エントリーとして書く
         }
     }
 
@@ -320,11 +303,8 @@ pub fn build_snapshot(input: &SnapshotInput<'_>) -> Result<SnapshotArtifacts, St
             last_column_id: input.fields.len() + 1,
             operation: input.operation.as_str(),
             added,
-            deleted: if input.operation == Operation::Replace {
-                input.replaced
-            } else {
-                deleted
-            },
+            // 置き換えでも、実際に外したファイルの集計を summary に書く
+            deleted,
             live,
             history: input.history,
             metadata_log: input.metadata_log,
@@ -702,7 +682,7 @@ mod tests {
 
     /// append と replace は、削除したファイルを files に含められない。
     #[test]
-    fn build_snapshot_rejects_deleted_files_outside_delete_snapshots() {
+    fn build_snapshot_rejects_deleted_files_in_append_snapshots() {
         let sync = [[0x33_u8; 16]; 2];
         let origin = FileOrigin {
             snapshot_id: 100,
@@ -724,6 +704,46 @@ mod tests {
             version: 2,
             timestamp_ms: 1_700_000_000_001,
             fields: &fields(),
+            operation: Operation::Append,
+            next_row_id: 2,
+            files: &files,
+            replaced: super::FileTotals::default(),
+            history: &[],
+            metadata_log: &[],
+            sync_markers: sync,
+        })
+        .expect_err("append に削除したファイルは渡せない");
+        assert_eq!(
+            error,
+            "iceberg snapshot operation cannot delete files: only delete snapshots can"
+        );
+    }
+
+    /// 置き換えでは、外した入力を DELETED として書き、出力だけを live に残す。
+    #[test]
+    fn build_snapshot_replace_writes_deleted_entries_and_keeps_outputs() {
+        let sync = [[0x33_u8; 16]; 2];
+        let removed_path = "tables/events/partition_ms=3600000/partition_start_ms=0/000000.parquet";
+        let output_path =
+            "tables/events/partition_ms=3600000/partition_start_ms=0/000000-000001.parquet";
+        let origin = FileOrigin {
+            snapshot_id: 100,
+            sequence_number: 1,
+            first_row_id: Some(0),
+        };
+        let files = [
+            file(removed_path, 2, Some(origin), true),
+            file(output_path, 2, None, false),
+        ];
+        let artifacts = build_snapshot(&SnapshotInput {
+            store_path: "opfs://ake",
+            table: "events",
+            table_uuid: "00000000-0000-4000-8000-000000000000",
+            snapshot_id: 101,
+            parent_snapshot_id: Some(100),
+            version: 2,
+            timestamp_ms: 1_700_000_000_001,
+            fields: &fields(),
             operation: Operation::Replace,
             next_row_id: 2,
             files: &files,
@@ -736,10 +756,20 @@ mod tests {
             metadata_log: &[],
             sync_markers: sync,
         })
-        .expect_err("replace に削除したファイルは渡せない");
+        .expect("置き換えのスナップショットを作れる");
         assert_eq!(
-            error,
-            "iceberg snapshot operation cannot delete files: only delete snapshots can"
+            artifacts.origins.len(),
+            1,
+            "live は出力の 1 ファイルだけである"
+        );
+        let text = core::str::from_utf8(&artifacts.metadata).expect("UTF-8 である");
+        assert!(
+            text.contains("\"deleted-data-files\":\"1\""),
+            "削除したファイルが summary に無い: {text}"
+        );
+        assert!(
+            text.contains("\"operation\":\"replace\""),
+            "操作が replace ではない: {text}"
         );
     }
 }

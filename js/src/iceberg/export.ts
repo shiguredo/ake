@@ -36,6 +36,8 @@ interface BuildOptions {
   readonly operation?: "append" | "replace";
   /** 置き換えで削除したデータファイルの概要 */
   readonly deleted?: ReplacedFileTotals;
+  /** 置き換えで外した、以前のカタログのデータファイル */
+  readonly deletedFiles?: readonly CatalogDataFile[];
 }
 
 /** スカラーカラムのテーブルの metadata を組み立てるときに渡す内容 */
@@ -294,9 +296,28 @@ export async function buildIcebergFromFields(
 ): Promise<IcebergTableData> {
   const entries = await collectFiles(options);
   const version = options.version ?? 1;
+  const deletedFiles: FileForEncoding[] = (options.deletedFiles ?? []).flatMap((file) => {
+    if (file.addedSnapshotId === undefined || file.dataSequenceNumber === undefined) {
+      // 来歴のない古いファイルは、DELETED エントリーにできない
+      return [];
+    }
+    return [
+      {
+        relativePath: file.relativePath,
+        sizeInBytes: file.sizeInBytes,
+        recordCount: file.recordCount,
+        ...(file.firstRowId === undefined ? {} : { firstRowId: file.firstRowId }),
+        ...(file.statistics === undefined ? {} : { statistics: file.statistics }),
+        addedSnapshotId: file.addedSnapshotId,
+        dataSequenceNumber: file.dataSequenceNumber,
+        deleted: true,
+      },
+    ];
+  });
   const { fileOrigins, ...artifacts } = await encodeIcebergSnapshot({
     ...options,
     files: entries.map((entry) => entry.wire),
+    deletedFiles,
     version,
     operation: options.operation ?? "append",
     ...(options.deleted === undefined ? {} : { replaced: options.deleted }),

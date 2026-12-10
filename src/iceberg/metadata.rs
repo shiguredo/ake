@@ -15,7 +15,6 @@ use alloc::vec::Vec;
 use nojson::{JsonParseError, JsonValueKind, RawJson, RawJsonValue};
 
 use super::FileTotals;
-use super::quoted;
 use super::schema::parse_fields;
 use crate::parquet::schema::Field;
 
@@ -104,20 +103,6 @@ pub(crate) struct MetadataInput<'a> {
     pub(crate) metadata_log: &'a [MetadataLogEntry],
 }
 
-/// 文字列の対応表を JSON のオブジェクトにする。
-fn write_summary(output: &mut String, summary: &BTreeMap<String, String>) {
-    output.push('{');
-    for (index, (key, value)) in summary.iter().enumerate() {
-        if index > 0 {
-            output.push(',');
-        }
-        output.push_str(&quoted(key));
-        output.push(':');
-        output.push_str(&quoted(value));
-    }
-    output.push('}');
-}
-
 /// 現在のスナップショットの summary を作る。
 fn current_summary(input: &MetadataInput<'_>) -> BTreeMap<String, String> {
     let mut summary = BTreeMap::new();
@@ -170,96 +155,129 @@ pub(crate) fn write_metadata(
     partition_fields_json: &str,
     name_mapping_json: &str,
 ) -> Vec<u8> {
-    let mut output = String::new();
-    output.push_str("{\"format-version\":3,\"table-uuid\":");
-    output.push_str(&quoted(input.table_uuid));
-    output.push_str(",\"location\":");
-    output.push_str(&quoted(input.table_path));
-    output.push_str(&format!(
-        ",\"last-sequence-number\":{},\"last-updated-ms\":{},\"last-column-id\":{},\"next-row-id\":{}",
-        input.sequence_number, input.timestamp_ms, input.last_column_id, input.next_row_id
-    ));
-    output.push_str(",\"schemas\":[");
-    output.push_str(schema_json);
-    output.push_str("],\"current-schema-id\":0,\"partition-specs\":[{\"spec-id\":0,\"fields\":");
-    output.push_str(partition_fields_json);
-    output.push_str(&format!(
-        "}}],\"default-spec-id\":0,\"last-partition-id\":{},\"properties\":{{\"schema.name-mapping.default\":",
-        crate::iceberg::schema::PARTITION_FIELD_ID
-    ));
-    output.push_str(&quoted(name_mapping_json));
-    output.push_str("},\"current-snapshot-id\":");
-    output.push_str(&input.snapshot_id.to_string());
-    output.push_str(",\"snapshots\":[");
-    for (index, entry) in input.history.iter().enumerate() {
-        if index > 0 {
-            output.push(',');
-        }
-        write_history_snapshot(&mut output, entry);
-    }
-    if !input.history.is_empty() {
-        output.push(',');
-    }
+    // 生成済みの JSON を、そのまま値として埋め込む
+    let schema = RawJson::parse(schema_json).expect("never fails: generated schema JSON");
+    let partition_fields =
+        RawJson::parse(partition_fields_json).expect("never fails: generated partition JSON");
     let summary = current_summary(input);
-    output.push_str(&format!(
-        "{{\"sequence-number\":{},\"snapshot-id\":{}",
-        input.sequence_number, input.snapshot_id
-    ));
-    if let Some(parent) = input.parent_snapshot_id {
-        output.push_str(&format!(",\"parent-snapshot-id\":{parent}"));
-    }
-    output.push_str(&format!(
-        ",\"timestamp-ms\":{},\"first-row-id\":{},\"added-rows\":{},\"summary\":",
-        input.timestamp_ms, input.first_row_id, input.added_rows
-    ));
-    write_summary(&mut output, &summary);
-    output.push_str(",\"manifest-list\":");
-    output.push_str(&quoted(input.manifest_list_path));
-    output.push_str(",\"schema-id\":0}");
-    output.push_str("],\"snapshot-log\":[");
-    for (index, entry) in input.history.iter().enumerate() {
-        if index > 0 {
-            output.push(',');
-        }
-        output.push_str(&format!(
-            "{{\"timestamp-ms\":{},\"snapshot-id\":{}}}",
-            entry.timestamp_ms, entry.snapshot_id
-        ));
-    }
-    if !input.history.is_empty() {
-        output.push(',');
-    }
-    output.push_str(&format!(
-        "{{\"timestamp-ms\":{},\"snapshot-id\":{}}}",
-        input.timestamp_ms, input.snapshot_id
-    ));
-    output.push_str("],\"metadata-log\":[");
-    for (index, entry) in input.metadata_log.iter().enumerate() {
-        if index > 0 {
-            output.push(',');
-        }
-        output.push_str(&format!(
-            "{{\"timestamp-ms\":{},\"metadata-file\":{}}}",
-            entry.timestamp_ms,
-            quoted(&entry.metadata_path)
-        ));
-    }
-    output.push_str("],\"sort-orders\":[{\"order-id\":0,\"fields\":[]}],\"default-sort-order-id\":0,\"refs\":{\"main\":{\"snapshot-id\":");
-    output.push_str(&input.snapshot_id.to_string());
-    output.push_str(",\"type\":\"branch\"}}}");
-    output.into_bytes()
-}
-
-/// 履歴のスナップショット 1 つを書く。
-fn write_history_snapshot(output: &mut String, entry: &SnapshotHistoryEntry) {
-    output.push_str(&format!(
-        "{{\"sequence-number\":{},\"snapshot-id\":{},\"timestamp-ms\":{},\"first-row-id\":{},\"added-rows\":{},\"summary\":",
-        entry.sequence_number, entry.snapshot_id, entry.timestamp_ms, entry.first_row_id, entry.added_rows
-    ));
-    write_summary(output, &entry.summary);
-    output.push_str(",\"manifest-list\":");
-    output.push_str(&quoted(&entry.manifest_list_path));
-    output.push_str(",\"schema-id\":0}");
+    let history = input.history;
+    let metadata_log = input.metadata_log;
+    nojson::json(|f| {
+        f.object(|o| {
+            o.member("format-version", 3)?;
+            o.member("table-uuid", input.table_uuid)?;
+            o.member("location", input.table_path)?;
+            o.member("last-sequence-number", input.sequence_number)?;
+            o.member("last-updated-ms", input.timestamp_ms)?;
+            o.member("last-column-id", input.last_column_id)?;
+            o.member("next-row-id", input.next_row_id)?;
+            o.member(
+                "schemas",
+                nojson::array(|a| {
+                    a.element(&schema)?;
+                    Ok(())
+                }),
+            )?;
+            o.member("current-schema-id", 0)?;
+            o.member(
+                "partition-specs",
+                nojson::array(|a| {
+                    a.element(nojson::object(|s| {
+                        s.member("spec-id", 0)?;
+                        s.member("fields", &partition_fields)
+                    }))
+                }),
+            )?;
+            o.member("default-spec-id", 0)?;
+            o.member("last-partition-id", 1000)?;
+            o.member(
+                "properties",
+                nojson::object(|p| p.member("schema.name-mapping.default", name_mapping_json)),
+            )?;
+            o.member("current-snapshot-id", input.snapshot_id)?;
+            o.member(
+                "snapshots",
+                nojson::array(|a| {
+                    for entry in history {
+                        a.element(nojson::object(|s| {
+                            s.member("sequence-number", entry.sequence_number)?;
+                            s.member("snapshot-id", entry.snapshot_id)?;
+                            s.member("timestamp-ms", entry.timestamp_ms)?;
+                            s.member("first-row-id", entry.first_row_id)?;
+                            s.member("added-rows", entry.added_rows)?;
+                            s.member("summary", &entry.summary)?;
+                            s.member("manifest-list", entry.manifest_list_path.as_str())?;
+                            s.member("schema-id", 0)
+                        }))?;
+                    }
+                    a.element(nojson::object(|s| {
+                        s.member("sequence-number", input.sequence_number)?;
+                        s.member("snapshot-id", input.snapshot_id)?;
+                        if let Some(parent) = input.parent_snapshot_id {
+                            s.member("parent-snapshot-id", parent)?;
+                        }
+                        s.member("timestamp-ms", input.timestamp_ms)?;
+                        s.member("first-row-id", input.first_row_id)?;
+                        s.member("added-rows", input.added_rows)?;
+                        s.member("summary", &summary)?;
+                        s.member("manifest-list", input.manifest_list_path)?;
+                        s.member("schema-id", 0)
+                    }))
+                }),
+            )?;
+            o.member(
+                "snapshot-log",
+                nojson::array(|a| {
+                    for entry in history {
+                        a.element(nojson::object(|l| {
+                            l.member("timestamp-ms", entry.timestamp_ms)?;
+                            l.member("snapshot-id", entry.snapshot_id)
+                        }))?;
+                    }
+                    a.element(nojson::object(|l| {
+                        l.member("timestamp-ms", input.timestamp_ms)?;
+                        l.member("snapshot-id", input.snapshot_id)
+                    }))
+                }),
+            )?;
+            o.member(
+                "metadata-log",
+                nojson::array(|a| {
+                    for entry in metadata_log {
+                        a.element(nojson::object(|l| {
+                            l.member("timestamp-ms", entry.timestamp_ms)?;
+                            l.member("metadata-file", entry.metadata_path.as_str())
+                        }))?;
+                    }
+                    Ok(())
+                }),
+            )?;
+            o.member(
+                "sort-orders",
+                nojson::array(|a| {
+                    a.element(nojson::object(|s| {
+                        s.member("order-id", 0)?;
+                        s.member("fields", nojson::array(|_| Ok(())))
+                    }))
+                }),
+            )?;
+            o.member("default-sort-order-id", 0)?;
+            o.member(
+                "refs",
+                nojson::object(|r| {
+                    r.member(
+                        "main",
+                        nojson::object(|m| {
+                            m.member("snapshot-id", input.snapshot_id)?;
+                            m.member("type", "branch")
+                        }),
+                    )
+                }),
+            )
+        })
+    })
+    .to_string()
+    .into_bytes()
 }
 
 /// JSON の値から必須の項目を読む。
@@ -581,6 +599,71 @@ mod tests {
             .try_into()
             .expect("文字列である");
         assert_eq!(operation, "append");
+    }
+
+    /// 書き出した metadata は、読み手が必須とするトップレベルの項目を持つ。
+    #[test]
+    fn write_metadata_has_required_top_level_fields() {
+        let fields = [
+            Field::new("id", DataType::Int64),
+            Field::nullable("label", DataType::String),
+        ];
+        let mapping = crate::iceberg::schema::name_mapping_json(&fields);
+        let bytes = write_metadata(
+            &input(&[], &[]),
+            &crate::iceberg::schema::schema_json(&fields),
+            &crate::iceberg::schema::partition_fields_json(&fields),
+            &mapping,
+        );
+        let text = core::str::from_utf8(&bytes).expect("UTF-8 である");
+        let json = RawJson::parse(text).expect("JSON として読める");
+        let root = json.value();
+        let version: i64 = root
+            .to_member("format-version")
+            .expect("format-version がある")
+            .required()
+            .expect("format-version は必須である")
+            .try_into()
+            .expect("整数である");
+        assert_eq!(version, 3);
+        let schemas: Vec<RawJsonValue<'_, '_>> = root
+            .to_member("schemas")
+            .expect("schemas がある")
+            .required()
+            .expect("schemas は必須である")
+            .try_into()
+            .expect("配列である");
+        assert_eq!(schemas.len(), 1);
+        let properties: BTreeMap<String, String> = root
+            .to_member("properties")
+            .expect("properties がある")
+            .required()
+            .expect("properties は必須である")
+            .try_into()
+            .expect("文字列の対応表である");
+        assert_eq!(
+            properties
+                .get("schema.name-mapping.default")
+                .map(String::as_str),
+            Some(mapping.as_str())
+        );
+        let refs = root
+            .to_member("refs")
+            .expect("refs がある")
+            .required()
+            .expect("refs は必須である")
+            .to_member("main")
+            .expect("main がある")
+            .required()
+            .expect("main は必須である");
+        let snapshot: i64 = refs
+            .to_member("snapshot-id")
+            .expect("snapshot-id がある")
+            .required()
+            .expect("snapshot-id は必須である")
+            .try_into()
+            .expect("整数である");
+        assert_eq!(snapshot, 99);
     }
 
     /// 書き出した metadata から、次の版に必要な値と履歴を読み直せる。

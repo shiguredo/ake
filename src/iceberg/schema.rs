@@ -12,7 +12,6 @@ use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
-use super::quoted;
 use nojson::{JsonParseError, RawJsonValue};
 
 use crate::parquet::schema::{DataType, Field, Schema};
@@ -58,39 +57,47 @@ fn parquet_data_type(name: &str) -> Option<DataType> {
 ///
 /// パーティション用のカラムは、ユーザーのカラムの後ろに field ID を続けて置く。
 pub(crate) fn schema_json(fields: &[Field]) -> String {
-    let mut output = String::from("{\"type\":\"struct\",\"schema-id\":0,\"fields\":[");
-    for (index, field) in fields.iter().enumerate() {
-        if index > 0 {
-            output.push(',');
-        }
-        output.push_str(&format!(
-            "{{\"id\":{},\"name\":{},\"required\":{},\"type\":{}}}",
-            index + 1,
-            quoted(field.name()),
-            !field.is_nullable(),
-            quoted(iceberg_type_name(field.data_type())),
-        ));
-    }
-    if !fields.is_empty() {
-        output.push(',');
-    }
-    output.push_str(&format!(
-        "{{\"id\":{},\"name\":{},\"required\":false,\"type\":\"long\"}}",
-        fields.len() + 1,
-        quoted(PARTITION_COLUMN_NAME),
-    ));
-    output.push_str("]}");
-    output
+    nojson::json(|f| {
+        f.object(|o| {
+            o.member("type", "struct")?;
+            o.member("schema-id", 0)?;
+            o.member(
+                "fields",
+                nojson::array(|a| {
+                    for (index, field) in fields.iter().enumerate() {
+                        a.element(nojson::object(|f| {
+                            f.member("id", index + 1)?;
+                            f.member("name", field.name())?;
+                            f.member("required", !field.is_nullable())?;
+                            f.member("type", iceberg_type_name(field.data_type()))
+                        }))?;
+                    }
+                    a.element(nojson::object(|f| {
+                        f.member("id", fields.len() + 1)?;
+                        f.member("name", PARTITION_COLUMN_NAME)?;
+                        f.member("required", false)?;
+                        f.member("type", "long")
+                    }))
+                }),
+            )
+        })
+    })
+    .to_string()
 }
 
 /// manifest のヘッダーに書く、partition spec の fields 配列を作る。
 pub(crate) fn partition_fields_json(fields: &[Field]) -> String {
-    format!(
-        "[{{\"source-id\":{},\"field-id\":{},\"name\":{},\"transform\":\"identity\"}}]",
-        fields.len() + 1,
-        PARTITION_FIELD_ID,
-        quoted(PARTITION_COLUMN_NAME),
-    )
+    nojson::json(|f| {
+        f.array(|a| {
+            a.element(nojson::object(|o| {
+                o.member("source-id", fields.len() + 1)?;
+                o.member("field-id", PARTITION_FIELD_ID)?;
+                o.member("name", PARTITION_COLUMN_NAME)?;
+                o.member("transform", "identity")
+            }))
+        })
+    })
+    .to_string()
 }
 
 /// Parquet の field ID とカラム名の対応表を作る。
@@ -98,27 +105,24 @@ pub(crate) fn partition_fields_json(fields: &[Field]) -> String {
 /// Iceberg の `schema.name-mapping.default` プロパティに JSON 文字列として入れる。
 /// Parquet の field ID が正しくても、名前で読む実装との互換性のために入れておく。
 pub(crate) fn name_mapping_json(fields: &[Field]) -> String {
-    let mut output = String::from("[");
-    for (index, field) in fields.iter().enumerate() {
-        if index > 0 {
-            output.push(',');
-        }
-        output.push_str(&format!(
-            "{{\"field-id\":{},\"names\":[{}]}}",
-            index + 1,
-            quoted(field.name()),
-        ));
-    }
-    if !fields.is_empty() {
-        output.push(',');
-    }
-    output.push_str(&format!(
-        "{{\"field-id\":{},\"names\":[{}]}}",
-        fields.len() + 1,
-        quoted(PARTITION_COLUMN_NAME),
-    ));
-    output.push(']');
-    output
+    nojson::json(|f| {
+        f.array(|a| {
+            for (index, field) in fields.iter().enumerate() {
+                a.element(nojson::object(|o| {
+                    o.member("field-id", index + 1)?;
+                    o.member("names", nojson::array(|names| names.element(field.name())))
+                }))?;
+            }
+            a.element(nojson::object(|o| {
+                o.member("field-id", fields.len() + 1)?;
+                o.member(
+                    "names",
+                    nojson::array(|names| names.element(PARTITION_COLUMN_NAME)),
+                )
+            }))
+        })
+    })
+    .to_string()
 }
 
 /// JSON の値の並びから、ユーザーのカラム定義を読み取る。

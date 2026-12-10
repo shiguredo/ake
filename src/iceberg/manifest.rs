@@ -21,82 +21,13 @@ use crate::avro::{AvroBuffer, ObjectContainerFile, write_object_container_file};
 /// manifest list の Avro スキーマ。
 ///
 /// Iceberg v3 の manifest_file のフィールドを、field ID 付きで並べている。
-const MANIFEST_LIST_SCHEMA: &str = concat!(
-    r#"{"type":"record","name":"manifest_file","fields":["#,
-    r#"{"name":"manifest_path","type":"string","field-id":500},"#,
-    r#"{"name":"manifest_length","type":"long","field-id":501},"#,
-    r#"{"name":"partition_spec_id","type":"int","field-id":502},"#,
-    r#"{"name":"content","type":"int","field-id":517},"#,
-    r#"{"name":"sequence_number","type":"long","field-id":515},"#,
-    r#"{"name":"min_sequence_number","type":"long","field-id":516},"#,
-    r#"{"name":"added_snapshot_id","type":"long","field-id":503},"#,
-    r#"{"name":"added_data_files_count","type":"int","field-id":504},"#,
-    r#"{"name":"existing_data_files_count","type":"int","field-id":505},"#,
-    r#"{"name":"deleted_data_files_count","type":"int","field-id":506},"#,
-    r#"{"name":"added_rows_count","type":"long","field-id":512},"#,
-    r#"{"name":"existing_rows_count","type":"long","field-id":513},"#,
-    r#"{"name":"deleted_rows_count","type":"long","field-id":514},"#,
-    r#"{"name":"partitions","type":["null",{"type":"array","items":{"type":"record","name":"r508","fields":["#,
-    r#"{"name":"contains_null","type":"boolean","field-id":509},"#,
-    r#"{"name":"contains_nan","type":["null","boolean"],"default":null,"field-id":518},"#,
-    r#"{"name":"lower_bound","type":["null","bytes"],"default":null,"field-id":510},"#,
-    r#"{"name":"upper_bound","type":["null","bytes"],"default":null,"field-id":511}"#,
-    r#"]},"element-id":508}],"default":null,"field-id":507},"#,
-    r#"{"name":"first_row_id","type":["null","long"],"default":null,"field-id":520}"#,
-    r#"]}"#,
-);
+const MANIFEST_LIST_SCHEMA: &str = include_str!("../../avro/manifest-list.avsc");
 
 /// manifest の Avro スキーマ。
 ///
 /// Iceberg v3 の manifest_entry のフィールドを、field ID 付きで並べている。
 /// パーティションは `_ake_partition_start_ms` の identity partition を表す。
-const MANIFEST_ENTRY_SCHEMA: &str = concat!(
-    r#"{"type":"record","name":"manifest_entry","fields":["#,
-    r#"{"name":"status","type":"int","field-id":0},"#,
-    r#"{"name":"snapshot_id","type":["null","long"],"default":null,"field-id":1},"#,
-    r#"{"name":"sequence_number","type":["null","long"],"default":null,"field-id":3},"#,
-    r#"{"name":"file_sequence_number","type":["null","long"],"default":null,"field-id":4},"#,
-    r#"{"name":"data_file","type":{"type":"record","name":"r2","fields":["#,
-    r#"{"name":"content","type":"int","field-id":134},"#,
-    r#"{"name":"file_path","type":"string","field-id":100},"#,
-    r#"{"name":"file_format","type":"string","field-id":101},"#,
-    r#"{"name":"partition","type":{"type":"record","name":"r102","fields":["#,
-    r#"{"name":"_ake_partition_start_ms","type":"long","field-id":1000}"#,
-    r#"]},"field-id":102},"#,
-    r#"{"name":"record_count","type":"long","field-id":103},"#,
-    r#"{"name":"file_size_in_bytes","type":"long","field-id":104},"#,
-    r#"{"name":"column_sizes","type":["null",{"type":"array","items":{"type":"record","name":"k117_v118","fields":["#,
-    r#"{"name":"key","type":"int","field-id":117},"#,
-    r#"{"name":"value","type":"long","field-id":118}"#,
-    r#"]},"logicalType":"map"}],"default":null,"field-id":108},"#,
-    r#"{"name":"value_counts","type":["null",{"type":"array","items":{"type":"record","name":"k119_v120","fields":["#,
-    r#"{"name":"key","type":"int","field-id":119},"#,
-    r#"{"name":"value","type":"long","field-id":120}"#,
-    r#"]},"logicalType":"map"}],"default":null,"field-id":109},"#,
-    r#"{"name":"null_value_counts","type":["null",{"type":"array","items":{"type":"record","name":"k121_v122","fields":["#,
-    r#"{"name":"key","type":"int","field-id":121},"#,
-    r#"{"name":"value","type":"long","field-id":122}"#,
-    r#"]},"logicalType":"map"}],"default":null,"field-id":110},"#,
-    r#"{"name":"nan_value_counts","type":["null",{"type":"array","items":{"type":"record","name":"k138_v139","fields":["#,
-    r#"{"name":"key","type":"int","field-id":138},"#,
-    r#"{"name":"value","type":"long","field-id":139}"#,
-    r#"]},"logicalType":"map"}],"default":null,"field-id":137},"#,
-    r#"{"name":"lower_bounds","type":["null",{"type":"array","items":{"type":"record","name":"k126_v127","fields":["#,
-    r#"{"name":"key","type":"int","field-id":126},"#,
-    r#"{"name":"value","type":"bytes","field-id":127}"#,
-    r#"]},"logicalType":"map"}],"default":null,"field-id":125},"#,
-    r#"{"name":"upper_bounds","type":["null",{"type":"array","items":{"type":"record","name":"k129_v130","fields":["#,
-    r#"{"name":"key","type":"int","field-id":129},"#,
-    r#"{"name":"value","type":"bytes","field-id":130}"#,
-    r#"]},"logicalType":"map"}],"default":null,"field-id":128},"#,
-    r#"{"name":"key_metadata","type":["null","bytes"],"default":null,"field-id":131},"#,
-    r#"{"name":"split_offsets","type":["null",{"type":"array","items":"long","element-id":133}],"default":null,"field-id":132},"#,
-    r#"{"name":"equality_ids","type":["null",{"type":"array","items":"int","element-id":136}],"default":null,"field-id":135},"#,
-    r#"{"name":"sort_order_id","type":["null","int"],"default":null,"field-id":140},"#,
-    r#"{"name":"first_row_id","type":["null","long"],"default":null,"field-id":142}"#,
-    r#"]},"field-id":2}"#,
-    r#"]}"#,
-);
+const MANIFEST_ENTRY_SCHEMA: &str = include_str!("../../avro/manifest-entry.avsc");
 
 /// manifest のエントリーの status の値。
 ///
@@ -1056,5 +987,33 @@ mod tests {
         input.partition_bounds = Some((1_000, 9_000));
         let files = read_manifest_files(&write_manifest_list(&input, &[0x33; 16]));
         assert_eq!(files[0].partition_bounds, Some((1_000, 9_000)));
+    }
+
+    /// 固定ファイルの Avro スキーマが、JSON の record として読める。
+    #[test]
+    fn fixed_avro_schemas_are_valid_json_records() {
+        for (schema, expected_name) in [
+            (MANIFEST_ENTRY_SCHEMA, "manifest_entry"),
+            (MANIFEST_LIST_SCHEMA, "manifest_file"),
+        ] {
+            let json = nojson::RawJson::parse(schema).expect("固定スキーマは JSON である");
+            let root = json.value();
+            let name: String = root
+                .to_member("name")
+                .expect("name がある")
+                .required()
+                .expect("name は必須である")
+                .try_into()
+                .expect("name は文字列である");
+            assert_eq!(name, expected_name);
+            let fields: Vec<nojson::RawJsonValue<'_, '_>> = root
+                .to_member("fields")
+                .expect("fields がある")
+                .required()
+                .expect("fields は必須である")
+                .try_into()
+                .expect("fields は配列である");
+            assert!(!fields.is_empty(), "fields が空である");
+        }
     }
 }

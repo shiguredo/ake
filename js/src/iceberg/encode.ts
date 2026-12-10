@@ -66,6 +66,7 @@ export interface EncodeIcebergOptions {
   readonly version: number;
   readonly operation: "append" | "replace" | "delete";
   readonly files: readonly FileForEncoding[];
+  readonly deletedFiles?: readonly FileForEncoding[];
   readonly fields?: readonly IcebergFieldDefinition[];
   readonly tableUuid?: string;
   readonly nextRowId?: bigint;
@@ -137,7 +138,7 @@ export async function encodeIcebergSnapshot(
     timestampMs: Date.now(),
     snapshotId,
     operation: options.operation,
-    files: options.files,
+    files: [...options.files, ...(options.deletedFiles ?? [])],
     nextRowId: options.nextRowId?.toString(),
     // 保持版を JS で JSON として読んで作り直すと、64 bit の行 ID が丸められる。
     previousMetadata:

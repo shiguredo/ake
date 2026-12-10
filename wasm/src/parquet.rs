@@ -295,71 +295,48 @@ fn to_limit(value: f64, name: &str) -> Result<usize, JsError> {
 
 /// Footer のメタデータを JSON にする。
 fn footer_json(info: &FooterInfo) -> String {
-    let mut output = String::new();
-    output.push_str("{\"numRows\":\"");
-    output.push_str(&info.num_rows().to_string());
-    output.push_str("\",\"numRowGroups\":");
-    output.push_str(&info.num_row_groups().to_string());
-    output.push_str(",\"rowGroupRows\":[");
-    for (index, rows) in info.row_group_rows().iter().enumerate() {
-        if index > 0 {
-            output.push(',');
-        }
-        output.push('"');
-        output.push_str(&rows.to_string());
-        output.push('"');
-    }
-    output.push_str("],\"footerBytes\":");
-    output.push_str(&info.footer_bytes().to_string());
-    output.push_str(",\"columns\":[");
     let statistics = info.column_statistics();
-    for (index, field) in info.schema().fields().iter().enumerate() {
-        if index > 0 {
-            output.push(',');
-        }
-        output.push_str("{\"name\":\"");
-        output.push_str(&json_escape(field.name()));
-        output.push_str("\",\"type\":\"");
-        output.push_str(data_type_name(field.data_type()));
-        output.push_str("\",\"nullable\":");
-        output.push_str(if field.is_nullable() { "true" } else { "false" });
-        // フラットなカラムには統計情報がある。Variant のカラムにはない
-        if let Some(column) = statistics
-            .iter()
-            .find(|column| column.path().len() == 1 && column.path()[0] == field.name())
-        {
-            output.push_str(",\"compressedBytes\":\"");
-            output.push_str(&column.compressed_size().to_string());
-            output.push_str("\",\"numValues\":\"");
-            output.push_str(&column.num_values().to_string());
-            output.push_str("\",\"nullCount\":");
-            match column.null_count() {
-                Some(count) => output.push_str(&count.to_string()),
-                None => output.push_str("null"),
-            }
-            output.push_str(",\"minValue\":");
-            match column.min_value() {
-                Some(value) => {
-                    output.push('"');
-                    output.push_str(&hex_encode(value));
-                    output.push('"');
-                }
-                None => output.push_str("null"),
-            }
-            output.push_str(",\"maxValue\":");
-            match column.max_value() {
-                Some(value) => {
-                    output.push('"');
-                    output.push_str(&hex_encode(value));
-                    output.push('"');
-                }
-                None => output.push_str("null"),
-            }
-        }
-        output.push('}');
-    }
-    output.push_str("]}");
-    output
+    nojson::json(|f| {
+        f.object(|o| {
+            o.member("numRows", info.num_rows().to_string())?;
+            o.member("numRowGroups", info.num_row_groups())?;
+            o.member(
+                "rowGroupRows",
+                nojson::array(|a| {
+                    for rows in info.row_group_rows() {
+                        a.element(rows.to_string())?;
+                    }
+                    Ok(())
+                }),
+            )?;
+            o.member("footerBytes", info.footer_bytes())?;
+            o.member(
+                "columns",
+                nojson::array(|a| {
+                    for field in info.schema().fields() {
+                        a.element(nojson::object(|o| {
+                            o.member("name", field.name())?;
+                            o.member("type", data_type_name(field.data_type()))?;
+                            o.member("nullable", field.is_nullable())?;
+                            // フラットなカラムには統計情報がある。Variant のカラムにはない
+                            if let Some(column) = statistics.iter().find(|column| {
+                                column.path().len() == 1 && column.path()[0] == field.name()
+                            }) {
+                                o.member("compressedBytes", column.compressed_size().to_string())?;
+                                o.member("numValues", column.num_values().to_string())?;
+                                o.member("nullCount", column.null_count())?;
+                                o.member("minValue", column.min_value().map(hex_encode))?;
+                                o.member("maxValue", column.max_value().map(hex_encode))?;
+                            }
+                            Ok(())
+                        }))?;
+                    }
+                    Ok(())
+                }),
+            )
+        })
+    })
+    .to_string()
 }
 
 /// バイト列を、小文字の 16 進数の文字列にする
@@ -368,27 +345,6 @@ fn hex_encode(bytes: &[u8]) -> String {
     let mut output = String::new();
     for byte in bytes {
         write!(output, "{byte:02x}").expect("never fails: writing to a String");
-    }
-    output
-}
-
-/// JSON の文字列の中で特別な意味を持つ文字をエスケープする。
-fn json_escape(value: &str) -> String {
-    let mut output = String::new();
-    for character in value.chars() {
-        match character {
-            '"' => output.push_str("\\\""),
-            '\\' => output.push_str("\\\\"),
-            '\n' => output.push_str("\\n"),
-            '\r' => output.push_str("\\r"),
-            '\t' => output.push_str("\\t"),
-            character if character <= '\u{1F}' => {
-                use core::fmt::Write;
-                write!(output, "\\u{:04x}", character as u32)
-                    .expect("never fails: writing to a String");
-            }
-            character => output.push(character),
-        }
     }
     output
 }
@@ -405,19 +361,5 @@ fn data_type_name(data_type: DataType) -> &'static str {
         DataType::String => "string",
         DataType::Timestamp => "timestamp",
         DataType::Variant => "variant",
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::json_escape;
-
-    /// JSON の文字列として特別な意味を持つ文字を、正しくエスケープする。
-    #[test]
-    fn json_escape_handles_special_characters() {
-        assert_eq!(
-            json_escape("a\"b\\c\n\t\r\u{0001}あ"),
-            "a\\\"b\\\\c\\n\\t\\r\\u0001あ"
-        );
     }
 }
