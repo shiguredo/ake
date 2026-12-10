@@ -30,6 +30,7 @@ import { IcebergCatalog, toCatalogRecord } from "./catalog.ts";
 import type { CatalogRecord } from "./catalog.ts";
 import { buildIcebergJsonTable, buildIcebergTable, segmentRelativePathOf } from "./export.ts";
 import { gcOrphanParquet } from "./gc.ts";
+import type { MetadataLogEntry, SnapshotHistoryEntry } from "./metadata.ts";
 
 /** IcebergStore を開くときの設定 */
 export interface IcebergStoreOptions extends StoreOptions {
@@ -277,11 +278,18 @@ export class IcebergStore {
     await this.compact();
   }
 
-  /** 登録したテーブルのカタログレコードを読み込む */
-  async #loadRecords(): Promise<Map<string, CatalogRecord>> {
+  /**
+   * 登録したテーブルのカタログレコードを読み込む
+   *
+   * バージョンを指定した場合は、保持しているそのバージョンのスナップショットを読む。
+   */
+  async #loadRecords(version?: number): Promise<Map<string, CatalogRecord>> {
     const records = new Map<string, CatalogRecord>();
     for (const table of this.#tables.keys()) {
-      const record = await this.#catalog.load(table);
+      const record =
+        version === undefined
+          ? await this.#catalog.load(table)
+          : await this.#catalog.loadVersion(table, version);
       if (record !== undefined) {
         records.set(table, record);
       }
@@ -397,22 +405,20 @@ export class IcebergStore {
     snapshot: Snapshot,
     version: number,
   ): Promise<CatalogRecord> {
+    const versions = await this.#catalog.listVersions(table);
+    const options = {
+      directory: this.#directory,
+      table,
+      snapshot,
+      version,
+      tableUuid: tableUuidOf(versions) ?? crypto.randomUUID(),
+      history: versions.flatMap((record) => snapshotHistoryOf(record)),
+      metadataLog: versions.map((record) => metadataLogOf(record)),
+    };
     const built =
       registered.kind === "scalar"
-        ? await buildIcebergTable({
-            directory: this.#directory,
-            table,
-            schema: registered.schema,
-            snapshot,
-            version,
-          })
-        : await buildIcebergJsonTable({
-            directory: this.#directory,
-            table,
-            jsonSchema: registered.schema,
-            snapshot,
-            version,
-          });
+        ? await buildIcebergTable({ ...options, schema: registered.schema })
+        : await buildIcebergJsonTable({ ...options, jsonSchema: registered.schema });
     return toCatalogRecord(built);
   }
 
@@ -506,8 +512,11 @@ export class IcebergStore {
    *
    * カタログに記録がないテーブルは含まれない。返した一覧を閉じるまで、カタログの
    * 読み取りロックと、基になるストアの読み取りロックを保持する。
+   *
+   * バージョンを指定した場合は、保持しているそのバージョンのスナップショットを返す。
+   * 期限切れになったバージョンは読めない。
    */
-  async snapshot(): Promise<IcebergSnapshot> {
+  async snapshot(version?: number): Promise<IcebergSnapshot> {
     const release = await acquireReadLock(this.#catalogLock);
     let inner: Snapshot;
     try {
@@ -517,7 +526,7 @@ export class IcebergStore {
       throw error;
     }
     try {
-      const records = await this.#loadRecords();
+      const records = await this.#loadRecords(version);
       const visiblePaths = this.#visiblePathsOf(records);
       const segments = inner.segments.filter(
         (segment) =>
@@ -638,4 +647,86 @@ export class IcebergStore {
       }
     }
   }
+}
+
+/** 値がオブジェクトかどうかを返す */
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/** 文字列だけを持つオブジェクトに絞る */
+function stringRecordOf(value: unknown): Record<string, string> {
+  if (!isRecord(value)) {
+    return {};
+  }
+  const result: Record<string, string> = {};
+  for (const [key, item] of Object.entries(value)) {
+    if (typeof item === "string") {
+      result[key] = item;
+    }
+  }
+  return result;
+}
+
+/** カタログのレコードの metadata.json を読む */
+function parseMetadata(record: CatalogRecord): Record<string, unknown> {
+  const parsed: unknown = JSON.parse(new TextDecoder().decode(record.metadataBytes));
+  if (!isRecord(parsed)) {
+    throw new Error("metadata.json is not an object");
+  }
+  return parsed;
+}
+
+/** カタログのレコードから、スナップショットの履歴を取り出す */
+function snapshotHistoryOf(record: CatalogRecord): SnapshotHistoryEntry[] {
+  const { snapshots } = parseMetadata(record);
+  if (!Array.isArray(snapshots)) {
+    return [];
+  }
+  return snapshots.flatMap((snapshot) => {
+    if (!isRecord(snapshot)) {
+      return [];
+    }
+    const snapshotId = snapshot["snapshot-id"];
+    const sequenceNumber = snapshot["sequence-number"];
+    const timestampMs = snapshot["timestamp-ms"];
+    const manifestListPath = snapshot["manifest-list"];
+    if (
+      typeof snapshotId !== "number" ||
+      typeof sequenceNumber !== "number" ||
+      typeof timestampMs !== "number" ||
+      typeof manifestListPath !== "string"
+    ) {
+      return [];
+    }
+    return [
+      {
+        snapshotId,
+        sequenceNumber,
+        timestampMs,
+        manifestListPath,
+        summary: stringRecordOf(snapshot["summary"]),
+      },
+    ];
+  });
+}
+
+/** カタログのレコードから、metadata-log の 1 件分を作る */
+function metadataLogOf(record: CatalogRecord): MetadataLogEntry {
+  const timestampMs = parseMetadata(record)["last-updated-ms"];
+  return {
+    timestampMs: typeof timestampMs === "number" ? timestampMs : 0,
+    metadataPath: record.metadataPath,
+  };
+}
+
+/** カタログのレコードから、テーブルの UUID を取り出す */
+function tableUuidOf(records: readonly CatalogRecord[]): string | undefined {
+  for (const record of records) {
+    const tableUuid = parseMetadata(record)["table-uuid"];
+    if (typeof tableUuid === "string") {
+      return tableUuid;
+    }
+  }
+  return undefined;
 }

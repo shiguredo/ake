@@ -143,6 +143,14 @@ test("Iceberg の仮想 FS 読み取りを一通り検証する", async ({ page,
   assert.equal(catalogCompaction.details["afterFiles"], 4);
   assert.match(String(catalogCompaction.details["hiddenCompactionError"]), /unpublished segments/u);
 
+  const timeTravel = scenarioOf(results, "snapshot_time_travel");
+  assertSucceeded(timeTravel);
+  // 現在のスナップショットは 3 つのデータファイルを参照し、過去のバージョンは 1 つだけを参照する
+  assert.equal(timeTravel.details["currentCount"], 3);
+  assert.equal(timeTravel.details["olderCount"], 1);
+  assert.equal(timeTravel.details["historyLength"], 4);
+  assert.equal(timeTravel.details["metadataLogLength"], 2);
+
   const autoCompaction = scenarioOf(results, "catalog_auto_compaction");
   assertSucceeded(autoCompaction);
   assert.equal(autoCompaction.details["beforeSegments"], 13);

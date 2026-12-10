@@ -1945,12 +1945,69 @@ async function snapshotExpiryScenario(): Promise<Record<string, unknown>> {
   }
 }
 
+/** 保持している過去のカタログバージョンを指定して、スナップショットを読むシナリオ */
+async function snapshotTimeTravelScenario(): Promise<Record<string, unknown>> {
+  const directory = newDirectory("time-travel");
+  const store = await IcebergStore.open({
+    directory,
+    autoCommitIntervalMs: 0,
+    autoCompactMinSegments: 0,
+    snapshotRetentionCount: 3,
+  });
+  try {
+    const table = await store.table(BASIC_TABLE, BASIC_SCHEMA);
+    for (let index = 1; index <= 3; index += 1) {
+      table.append({ id: index, value: index, name: `row${index}` });
+      await store.commit();
+    }
+
+    // 現在のスナップショット
+    const current = await store.snapshot();
+    let currentCount = 0;
+    let historyLength = 0;
+    let metadataLogLength = 0;
+    try {
+      const record = current.records.get(BASIC_TABLE);
+      if (record === undefined) {
+        throw new Error("カタログにテーブルのレコードがない");
+      }
+      const parsed: unknown = JSON.parse(new TextDecoder().decode(record.metadataBytes));
+      const metadata = isRecord(parsed) ? parsed : {};
+      const { snapshots } = metadata;
+      const metadataLog = metadata["metadata-log"];
+      historyLength = Array.isArray(snapshots) ? snapshots.length : 0;
+      metadataLogLength = Array.isArray(metadataLog) ? metadataLog.length : 0;
+      currentCount = record.dataFiles.length;
+    } finally {
+      await current.close();
+    }
+
+    // 保持している過去のバージョン
+    const older = await store.snapshot(1);
+    let olderCount = 0;
+    try {
+      const record = older.records.get(BASIC_TABLE);
+      if (record === undefined) {
+        throw new Error("過去のバージョンにテーブルのレコードがない");
+      }
+      olderCount = record.dataFiles.length;
+    } finally {
+      await older.close();
+    }
+
+    return { currentCount, olderCount, historyLength, metadataLogLength };
+  } finally {
+    await store.close();
+  }
+}
+
 /** シナリオの一覧 */
 const SCENARIOS: readonly {
   readonly name: string;
   readonly run: () => Promise<Record<string, unknown>>;
 }[] = [
   { name: "basic", run: basicScenario },
+  { name: "snapshot_time_travel", run: snapshotTimeTravelScenario },
   { name: "multi_segment", run: multiSegmentScenario },
   { name: "all_types", run: allTypesScenario },
   { name: "empty_table", run: emptyTableScenario },
@@ -2149,3 +2206,8 @@ window.icebergExperiment = {
   queryShared,
   closeShared,
 };
+
+/** 値がオブジェクトかどうかを返す */
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}

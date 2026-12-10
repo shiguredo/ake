@@ -18,7 +18,7 @@ import type { SegmentInfo, Snapshot } from "../store.ts";
 import { writeManifest, writeManifestList } from "./manifest.ts";
 import type { ManifestDataFile } from "./manifest.ts";
 import { buildTableMetadata } from "./metadata.ts";
-import type { PartitionField } from "./metadata.ts";
+import type { MetadataLogEntry, PartitionField, SnapshotHistoryEntry } from "./metadata.ts";
 import { buildIcebergJsonSchema, buildIcebergSchema } from "./schema.ts";
 import type { IcebergSchema } from "./schema.ts";
 
@@ -34,6 +34,12 @@ export interface BuildIcebergOptions {
   readonly snapshot: Snapshot;
   /** メタデータのバージョン。省略した場合は 1 にする */
   readonly version?: number;
+  /** テーブルの UUID。省略した場合は作る */
+  readonly tableUuid?: string;
+  /** 保持している過去のスナップショットの履歴。古い順に並べる */
+  readonly history?: readonly SnapshotHistoryEntry[];
+  /** 過去の metadata.json の履歴。古い順に並べる */
+  readonly metadataLog?: readonly MetadataLogEntry[];
 }
 
 /** JSON テーブルの Iceberg メタデータを組み立てるときに渡す内容 */
@@ -48,6 +54,12 @@ export interface BuildIcebergJsonOptions {
   readonly snapshot: Snapshot;
   /** メタデータのバージョン。省略した場合は 1 にする */
   readonly version?: number;
+  /** テーブルの UUID。省略した場合は作る */
+  readonly tableUuid?: string;
+  /** 保持している過去のスナップショットの履歴。古い順に並べる */
+  readonly history?: readonly SnapshotHistoryEntry[];
+  /** 過去の metadata.json の履歴。古い順に並べる */
+  readonly metadataLog?: readonly MetadataLogEntry[];
 }
 
 /** パーティションを表すカラムの名前 */
@@ -145,6 +157,9 @@ interface BuildFromSchemaOptions {
   readonly version: number;
   readonly formatVersion: 3;
   readonly icebergSchema: IcebergSchema;
+  readonly tableUuid: string;
+  readonly history: readonly SnapshotHistoryEntry[];
+  readonly metadataLog: readonly MetadataLogEntry[];
 }
 
 async function buildFromSchema(options: BuildFromSchemaOptions): Promise<IcebergTableData> {
@@ -185,7 +200,7 @@ async function buildFromSchema(options: BuildFromSchemaOptions): Promise<Iceberg
 
   const snapshotId = randomSnapshotId();
   const timestampMs = Date.now();
-  const tableUuid = crypto.randomUUID();
+  const { tableUuid } = options;
   const tableLocation = `opfs://${options.directory}/tables/${options.table}`;
   const manifestFileName = `${tableUuid}-m0.avro`;
   const manifestListFileName = `snap-${snapshotId}-${options.version}-${tableUuid}.avro`;
@@ -261,6 +276,8 @@ async function buildFromSchema(options: BuildFromSchemaOptions): Promise<Iceberg
         files: manifestFiles,
         rowCount,
         partitionField,
+        history: options.history,
+        metadataLog: options.metadataLog,
         formatVersion: options.formatVersion,
       }),
       undefined,
@@ -290,6 +307,9 @@ export function buildIcebergTable(options: BuildIcebergOptions): Promise<Iceberg
     version: options.version ?? 1,
     formatVersion: 3,
     icebergSchema: buildIcebergSchema(options.schema),
+    tableUuid: options.tableUuid ?? crypto.randomUUID(),
+    history: options.history ?? [],
+    metadataLog: options.metadataLog ?? [],
   });
 }
 
@@ -302,6 +322,9 @@ export function buildIcebergJsonTable(options: BuildIcebergJsonOptions): Promise
     version: options.version ?? 1,
     formatVersion: 3,
     icebergSchema: buildIcebergJsonSchema(options.jsonSchema),
+    tableUuid: options.tableUuid ?? crypto.randomUUID(),
+    history: options.history ?? [],
+    metadataLog: options.metadataLog ?? [],
   });
 }
 
