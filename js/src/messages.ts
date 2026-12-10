@@ -155,6 +155,8 @@ export interface RewriteRequest {
   readonly id: number;
   /** 対象にするテーブルの名前。省略した場合はすべてのテーブルを対象にする */
   readonly tables?: readonly string[];
+  /** 入力パスごとの、先頭行 ID とデータ sequence number。64 bit は文字列 */
+  readonly lineage?: Readonly<Record<string, readonly [string, string]>>;
 }
 
 /** 指定したセグメントを確定済みの一覧から外す依頼 */

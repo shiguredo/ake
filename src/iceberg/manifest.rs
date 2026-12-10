@@ -92,6 +92,11 @@ pub(crate) struct ManifestDataFile<'a> {
     pub(crate) statistics: Option<&'a ColumnStatistics>,
     /// Parquet の行グループの開始オフセット。読み手の分割に使う。
     pub(crate) split_offsets: Option<&'a [i64]>,
+    /// ADDED でも `first_row_id` を明示するかどうか。
+    ///
+    /// コンパクションで行を書き直したファイルは、行 ID を新しく割り当てないため、
+    /// manifest の継承に頼らず明示する。
+    pub(crate) explicit_first_row_id: bool,
 }
 
 /// manifest list に書く manifest 1 つ分の情報。
@@ -247,7 +252,7 @@ fn write_manifest_entry(file: &ManifestDataFile<'_>) -> Vec<u8> {
     // 以前からあるファイルと削除されたファイルは割り当て済みの値を明示する
     let first_row_id = file
         .first_row_id
-        .filter(|_| file.status != FileStatus::Added);
+        .filter(|_| file.status != FileStatus::Added || file.explicit_first_row_id);
     match first_row_id {
         Some(first_row_id) => {
             buffer.write_long(1);
@@ -396,6 +401,7 @@ mod tests {
             partition_start_ms: 0,
             statistics: None,
             split_offsets: None,
+            explicit_first_row_id: false,
         }
     }
 
@@ -1055,5 +1061,16 @@ mod tests {
         file.split_offsets = Some(&OFFSETS);
         let entries = read_entries(&manifest_of(&[file]));
         assert_eq!(entries[0].split_offsets, Some(vec![4, 2_048]));
+    }
+
+    /// 書き直した ADDED ファイルは、manifest の継承ではなく行 ID を明示する。
+    #[test]
+    fn added_rewritten_file_writes_explicit_first_row_id() {
+        let mut file = data_file(FileStatus::Added);
+        file.first_row_id = Some(0);
+        file.explicit_first_row_id = true;
+        let entries = read_entries(&manifest_of(&[file]));
+        assert_eq!(entries[0].first_row_id, Some(0));
+        assert_eq!(entries[0].status, 1);
     }
 }

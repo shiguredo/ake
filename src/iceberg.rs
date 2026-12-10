@@ -62,6 +62,8 @@ pub struct SnapshotFile<'a> {
     pub origin: Option<FileOrigin>,
     /// このスナップショットで外すファイルであるかどうか。
     pub deleted: bool,
+    /// 既存の行を書き直したファイルかどうか。
+    pub rewritten: bool,
     /// Parquet の Footer から読み取った、field ID ごとの統計情報。
     pub statistics: Option<&'a ColumnStatistics>,
     /// Parquet の行グループの開始オフセット。
@@ -203,6 +205,9 @@ pub fn build_snapshot(input: &SnapshotInput<'_>) -> Result<SnapshotArtifacts, St
     {
         let (status, totals) = if file.deleted {
             (FileStatus::Deleted, &mut deleted)
+        } else if file.rewritten {
+            // 書き直したファイルは、既存の行を持つがスナップショットには新しく追加する
+            (FileStatus::Added, &mut added)
         } else if file.origin.is_some() {
             (FileStatus::Existing, &mut existing)
         } else {
@@ -236,6 +241,7 @@ pub fn build_snapshot(input: &SnapshotInput<'_>) -> Result<SnapshotArtifacts, St
             partition_start_ms,
             statistics: file.statistics,
             split_offsets: file.split_offsets,
+            explicit_first_row_id: file.rewritten,
         });
     }
     // 削除したファイルを manifest に書けるのは delete と replace のときである。
@@ -367,7 +373,11 @@ fn assign_row_ids(input: &SnapshotInput<'_>) -> Result<(Vec<FileOrigin>, i64), S
         let origin = if let Some(origin) = file.origin {
             if origin.snapshot_id <= 0
                 || origin.sequence_number <= 0
-                || origin.sequence_number >= input.version
+                || (origin.sequence_number >= input.version && !file.rewritten)
+                || (file.rewritten && origin.first_row_id.is_none())
+                || (file.rewritten
+                    && (origin.snapshot_id != input.snapshot_id
+                        || origin.sequence_number != input.version))
                 || origin.first_row_id.is_some_and(|id| id < 0)
             {
                 return Err(format!(
@@ -376,6 +386,11 @@ fn assign_row_ids(input: &SnapshotInput<'_>) -> Result<(Vec<FileOrigin>, i64), S
                 ));
             }
             origin
+        } else if file.rewritten {
+            return Err(format!(
+                "rewritten iceberg data file has no lineage: path={}",
+                file.relative_path
+            ));
         } else {
             let row_id = next;
             next = next
@@ -433,6 +448,7 @@ mod tests {
             deleted,
             statistics: None,
             split_offsets: None,
+            rewritten: false,
         }
     }
 
@@ -661,6 +677,7 @@ mod tests {
             record_count: 1,
             origin: None,
             deleted: false,
+            rewritten: false,
             statistics: None as Option<&ColumnStatistics>,
             split_offsets: None,
         }];
@@ -776,5 +793,90 @@ mod tests {
             text.contains("\"operation\":\"replace\""),
             "操作が replace ではない: {text}"
         );
+    }
+}
+
+#[cfg(test)]
+mod lineage_rewrite_tests {
+    use super::{FileOrigin, FileTotals, Operation, SnapshotFile, SnapshotInput, build_snapshot};
+    use crate::parquet::schema::{DataType, Field};
+    use alloc::vec;
+    use alloc::vec::Vec;
+    use nojson::{RawJson, RawJsonValue};
+
+    fn fields() -> Vec<Field> {
+        vec![Field::new("id", DataType::Int64)]
+    }
+
+    /// 書き直したファイルは行 ID を増やさず、明示した先頭行 ID を持つ。
+    #[test]
+    fn rewritten_file_keeps_next_row_id_and_added_rows() {
+        let sync = [[0x44_u8; 16]; 2];
+        let path = "tables/events/partition_ms=3600000/partition_start_ms=0/000000-000001.parquet";
+        let files = [SnapshotFile {
+            relative_path: path,
+            size_in_bytes: 20,
+            record_count: 2,
+            origin: Some(FileOrigin {
+                snapshot_id: 2,
+                sequence_number: 2,
+                first_row_id: Some(0),
+            }),
+            deleted: false,
+            rewritten: true,
+            statistics: None,
+            split_offsets: None,
+        }];
+        let artifacts = build_snapshot(&SnapshotInput {
+            store_path: "opfs://ake",
+            table: "events",
+            table_uuid: "00000000-0000-4000-8000-000000000000",
+            snapshot_id: 2,
+            parent_snapshot_id: Some(1),
+            version: 2,
+            timestamp_ms: 1_700_000_000_002,
+            fields: &fields(),
+            operation: Operation::Replace,
+            next_row_id: 2,
+            files: &files,
+            replaced: FileTotals {
+                files: 2,
+                rows: 2,
+                bytes: 20,
+            },
+            history: &[],
+            metadata_log: &[],
+            sync_markers: sync,
+        })
+        .expect("書き直しのスナップショットを作れる");
+
+        let text = core::str::from_utf8(&artifacts.metadata).expect("UTF-8 である");
+        let json = RawJson::parse(text).expect("JSON として読める");
+        let root = json.value();
+        let next: i64 = root
+            .to_member("next-row-id")
+            .expect("next-row-id がある")
+            .required()
+            .expect("next-row-id は必須である")
+            .try_into()
+            .expect("整数である");
+        assert_eq!(next, 2);
+        let snapshots: Vec<RawJsonValue<'_, '_>> = root
+            .to_member("snapshots")
+            .expect("snapshots がある")
+            .required()
+            .expect("snapshots は必須である")
+            .try_into()
+            .expect("配列である");
+        let current = snapshots.last().expect("現在のスナップショットがある");
+        let added_rows: i64 = current
+            .to_member("added-rows")
+            .expect("added-rows がある")
+            .required()
+            .expect("added-rows は必須である")
+            .try_into()
+            .expect("整数である");
+        assert_eq!(added_rows, 0);
+        assert_eq!(artifacts.origins[0].first_row_id, Some(0));
     }
 }

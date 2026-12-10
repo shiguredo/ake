@@ -65,6 +65,8 @@ pub enum Error {
         /// ローグループの概算サイズの上限 (バイト)。
         limit: usize,
     },
+    /// 行 ID の計算が `i64` の範囲を超えた。
+    RowIdOverflow,
     /// Footer のメタデータが Parquet で表現できるサイズを超えている。
     ///
     /// ローグループの数が多すぎる場合に発生する。
@@ -193,6 +195,7 @@ impl core::fmt::Display for Error {
             Error::RowGroupTooLarge { size, limit } => {
                 write!(f, "row group is too large: size={size}, limit={limit}")
             }
+            Error::RowIdOverflow => write!(f, "row id exceeds the i64 range"),
             Error::FooterTooLarge { size } => {
                 write!(f, "footer is too large: size={size}")
             }

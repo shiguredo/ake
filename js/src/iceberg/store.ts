@@ -752,8 +752,22 @@ export class IcebergStore {
             close: () => Promise.resolve(),
           };
           const replacedOfTable = replaced.filter((segment) => segment.table === table);
+          const outputsOfTable = outputs.filter((segment) => segment.table === table);
+          const rewrittenFiles = rewrittenFilesOf(
+            previous,
+            outputsOfTable,
+            replacedOfTable,
+            version,
+          );
           publishedRecords.push(
-            await this.#buildRecord(table, registered, tableSnapshot, version, replacedOfTable),
+            await this.#buildRecord(
+              table,
+              registered,
+              tableSnapshot,
+              version,
+              replacedOfTable,
+              rewrittenFiles,
+            ),
           );
         }
       }
@@ -790,6 +804,10 @@ export class IcebergStore {
     snapshot: Snapshot,
     version: number,
     replaced?: readonly SegmentInfo[],
+    rewrittenFiles?: ReadonlyMap<
+      string,
+      { readonly firstRowId: bigint; readonly dataSequenceNumber: number }
+    >,
   ): Promise<CatalogRecord> {
     const versions = await this.#catalog.listVersions(table);
     // カタログに実在し、公開後も参照できる過去版だけを metadata に載せる。
@@ -813,6 +831,7 @@ export class IcebergStore {
             : fieldsForJson(registered.schema),
         ...(latestMetadata === undefined ? {} : { previous: latestMetadata }),
         retained,
+        ...(rewrittenFiles === undefined ? {} : { rewrittenFiles }),
         ...(replaced === undefined
           ? {}
           : {
@@ -1040,9 +1059,19 @@ export class IcebergStore {
         throw new UnpublishedSegmentsError();
       }
 
+      // 行リネージを保つため、現在のカタログにある各ファイルの来歴を渡す
+      const lineage: Record<string, readonly [string, string]> = {};
+      for (const record of previousRecords.values()) {
+        for (const file of record.dataFiles) {
+          if (file.firstRowId === undefined || file.dataSequenceNumber === undefined) {
+            throw new Error(`row lineage is missing from the catalog: path=${file.relativePath}`);
+          }
+          lineage[file.relativePath] = [file.firstRowId, String(file.dataSequenceNumber)];
+        }
+      }
       // 登録しているテーブルだけを書き換える。ほかのテーブルを書き換えると、
       // カタログへ公開できない出力が残る
-      const result = await this.#store.rewrite([...this.#tables.keys()]);
+      const result = await this.#store.rewrite([...this.#tables.keys()], lineage);
       if (result.compacted === 0 && result.replaced === 0) {
         return result;
       }
@@ -1126,6 +1155,49 @@ export class IcebergStore {
       }
     }
   }
+}
+
+/** 書き直した出力ファイルごとに、先頭行 ID と新しいデータ sequence number を求める */
+function rewrittenFilesOf(
+  previous: CatalogRecord | undefined,
+  outputs: readonly SegmentInfo[],
+  replaced: readonly SegmentInfo[],
+  version: number,
+): Map<string, { firstRowId: bigint; dataSequenceNumber: number }> {
+  const rewrittenFiles = new Map<string, { firstRowId: bigint; dataSequenceNumber: number }>();
+  for (const output of outputs) {
+    const inputs = replaced.filter(
+      (input) =>
+        input.partitionMs === output.partitionMs &&
+        input.partitionStartMs === output.partitionStartMs &&
+        input.sequence >= output.sequence &&
+        input.lastSequence <= output.lastSequence,
+    );
+    const inputFiles = inputs.flatMap((input) => {
+      const path = segmentRelativePathOf(input);
+      const file = previous?.dataFiles.find((candidate) => candidate.relativePath === path);
+      return file === undefined ? [] : [file];
+    });
+    if (inputFiles.length !== inputs.length) {
+      throw new Error(`compaction input is missing from the catalog: table=${output.table}`);
+    }
+    let firstRowId: bigint | undefined;
+    for (const file of inputFiles) {
+      if (file.firstRowId === undefined) {
+        throw new Error(`row lineage is missing from the catalog: path=${file.relativePath}`);
+      }
+      const value = BigInt(file.firstRowId);
+      firstRowId = firstRowId === undefined || value < firstRowId ? value : firstRowId;
+    }
+    if (firstRowId === undefined) {
+      throw new Error(`compaction input is empty: table=${output.table}`);
+    }
+    rewrittenFiles.set(segmentRelativePathOf(output), {
+      firstRowId,
+      dataSequenceNumber: version,
+    });
+  }
+  return rewrittenFiles;
 }
 
 /** ワーカーの起動時点で期限切れに見えた、現在のスナップショットのデータを集計する */

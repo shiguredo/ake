@@ -18,7 +18,7 @@
 //! まとめた範囲は、元のセグメントの連番の範囲の和とちょうど一致する。連番が隣り合う
 //! セグメントだけをまとめるため、範囲の中に、他のセグメントの連番が入ることはない。
 
-use alloc::collections::BTreeSet;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -27,12 +27,13 @@ use crate::action::Action;
 use crate::error::Error;
 use crate::id::OperationId;
 use crate::notification::Notification;
-use crate::parquet::column::ColumnBatch;
+use crate::parquet::column::{Column, ColumnBatch};
 use crate::parquet::encoder::ParquetEncoder;
 use crate::parquet::error::Error as ParquetError;
 use crate::parquet::reader::ParquetReader;
 use crate::parquet::schema::Schema;
 use crate::partition_path;
+use crate::row_lineage;
 use crate::segment::SegmentInfo;
 
 use super::{Engine, OperationKind, State};
@@ -91,6 +92,13 @@ pub(super) struct Compaction {
     rows: u64,
     /// Footer まで含めたファイルサイズ。Footer を書くまでは 0 である。
     bytes: u64,
+    /// 入力パスごとの、先頭行 ID とデータの sequence number。
+    ///
+    /// Iceberg の行リネージを実体カラムとして書き直すときに使う。`None` の場合は
+    /// 行リネージのカラムを書かない。
+    lineage: Option<BTreeMap<String, (i64, i64)>>,
+    /// 現在読んでいる入力の、先頭からの行数。
+    current_input_rows: u64,
 }
 
 /// 元のセグメントを取り込めなかった理由。
@@ -140,7 +148,7 @@ impl Engine {
         let Some(inputs) = self.select_compaction(MIN_SEGMENTS, false, None, None) else {
             return Ok(false);
         };
-        self.start_compaction(inputs, false);
+        self.start_compaction(inputs, false, None);
         Ok(true)
     }
 
@@ -162,7 +170,7 @@ impl Engine {
         let Some(inputs) = self.select_compaction(MIN_SEGMENTS, false, None, None) else {
             return Ok(false);
         };
-        self.start_compaction(inputs, true);
+        self.start_compaction(inputs, true, None);
         Ok(true)
     }
 
@@ -180,7 +188,28 @@ impl Engine {
         let Some(inputs) = self.select_compaction(MIN_SEGMENTS, false, None, Some(tables)) else {
             return Ok(false);
         };
-        self.start_compaction(inputs, true);
+        self.start_compaction(inputs, true, None);
+        Ok(true)
+    }
+
+    /// 行リネージを保ちながら、指定したテーブルのセグメントを書き直す
+    ///
+    /// `lineage` は入力パスごとの、先頭行 ID とデータの sequence number である。
+    /// 出力には `_row_id` と `_last_updated_sequence_number` を実体カラムとして書き、
+    /// 入力にすでにカラムがある場合は、その値をそのまま引き継ぐ。
+    pub fn rewrite_tables_with_lineage(
+        &mut self,
+        tables: &BTreeSet<String>,
+        lineage: &BTreeMap<String, (i64, i64)>,
+    ) -> Result<bool, Error> {
+        self.ensure_ready()?;
+        if self.compaction.is_some() {
+            return Ok(false);
+        }
+        let Some(inputs) = self.select_compaction(MIN_SEGMENTS, false, None, Some(tables)) else {
+            return Ok(false);
+        };
+        self.start_compaction(inputs, true, Some(lineage.clone()));
         Ok(true)
     }
 
@@ -248,7 +277,7 @@ impl Engine {
             self.select_compaction(min_segments.max(MIN_SEGMENTS), true, pending.as_ref(), None)
         {
             // I/O 失敗後の再試行や、選ばれなかった候補の探索に備え、集合は空にしない。
-            self.start_compaction(inputs, false);
+            self.start_compaction(inputs, false, None);
         } else {
             // 連番の並びはパーティションをまたがず、時刻が進んでも自動の対象から外れることしか
             // ない。期限切れでパーティションを丸ごと削除しても、他のパーティションの選択には
@@ -265,7 +294,12 @@ impl Engine {
     }
 
     /// 選んだセグメントの書き直しを始める。
-    fn start_compaction(&mut self, inputs: Vec<SegmentInfo>, retain_inputs: bool) {
+    fn start_compaction(
+        &mut self,
+        inputs: Vec<SegmentInfo>,
+        retain_inputs: bool,
+        lineage: Option<BTreeMap<String, (i64, i64)>>,
+    ) {
         let first = inputs
             .first()
             .expect("never fails: a compaction has at least two inputs");
@@ -294,6 +328,8 @@ impl Engine {
             pending_writes: 0,
             rows: 0,
             bytes: 0,
+            lineage,
+            current_input_rows: 0,
         });
         self.request_compaction_read();
     }
@@ -528,30 +564,55 @@ impl Engine {
         bytes: &[u8],
     ) -> Result<(), Rejection> {
         let reader = ParquetReader::new(bytes).map_err(|_| Rejection::Unreadable)?;
+        let visible = visible_schema(reader.schema()).map_err(|_| Rejection::Fatal)?;
         if compaction
             .schema
             .as_ref()
-            .is_some_and(|schema| schema != reader.schema())
+            .is_some_and(|schema| schema != &visible)
         {
             return Err(Rejection::SchemaMismatch);
         }
+        let input_path = &compaction.inputs[compaction.consumed].path;
+        let has_lineage_columns = reader.schema().fields().iter().any(row_lineage::is_field);
+        let lineage = match &compaction.lineage {
+            Some(lineage) if !has_lineage_columns => {
+                Some(*lineage.get(input_path).ok_or(Rejection::Fatal)?)
+            }
+            _ => None,
+        };
+        let preserve_lineage = compaction.lineage.is_some() && has_lineage_columns;
         let mut encoder = match compaction.encoder.take() {
             Some(encoder) => encoder,
             None => {
-                compaction.schema = Some(reader.schema().clone());
-                ParquetEncoder::new(reader.schema().clone(), self.config.encoder)
+                compaction.schema = Some(visible.clone());
+                let mut fields = visible.fields().to_vec();
+                if compaction.lineage.is_some() {
+                    fields.extend(row_lineage::fields());
+                }
+                let output_schema = Schema::new(fields).map_err(|_| Rejection::Fatal)?;
+                ParquetEncoder::new(output_schema, self.config.encoder)
             }
         };
+        compaction.current_input_rows = 0;
         // 1 ローグループずつ読み、すぐに書き直し先へ追加する。途中で失敗しても、
         // 書き直したファイルは公開前なので、行が一部だけ公開されることはない。
         for index in 0..reader.num_row_groups() {
             let batch = reader
                 .read_row_group(index, MAX_ROW_GROUP_ROWS)
                 .map_err(|_| Rejection::Partial)?;
+            let output_batch = output_batch(
+                &batch,
+                reader.schema(),
+                lineage,
+                preserve_lineage,
+                compaction.current_input_rows,
+            )
+            .map_err(|_| Rejection::Fatal)?;
+            compaction.current_input_rows += batch.num_rows() as u64;
             self.append_compaction_batches(
                 compaction,
                 &mut encoder,
-                core::slice::from_ref(&batch),
+                core::slice::from_ref(&output_batch),
             )?;
         }
         compaction.encoder = Some(encoder);
@@ -843,4 +904,89 @@ fn compacted_path(compaction: &Compaction) -> String {
         first.sequence,
         last.last_sequence,
     )
+}
+
+/// 行リネージのカラムを除いたスキーマを返す。
+fn visible_schema(schema: &Schema) -> Result<Schema, crate::parquet::error::Error> {
+    Schema::new(
+        schema
+            .fields()
+            .iter()
+            .filter(|field| !row_lineage::is_field(field))
+            .cloned()
+            .collect(),
+    )
+}
+
+/// 入力バッチから、行リネージのカラムを除いたユーザーのカラムを取り出す。
+fn visible_batch(batch: &ColumnBatch, schema: &Schema) -> Vec<Column> {
+    batch
+        .columns()
+        .iter()
+        .zip(schema.fields())
+        .filter(|(_, field)| !row_lineage::is_field(field))
+        .map(|(column, _)| column.clone())
+        .collect()
+}
+
+/// 入力バッチから、行リネージのカラムを取り出す。
+fn lineage_batch(batch: &ColumnBatch, schema: &Schema) -> (Option<Column>, Option<Column>) {
+    let mut row_id = None;
+    let mut last_updated = None;
+    for (column, field) in batch.columns().iter().zip(schema.fields()) {
+        if field.name() == row_lineage::ROW_ID {
+            row_id = Some(column.clone());
+        } else if field.name() == row_lineage::LAST_UPDATED_SEQUENCE_NUMBER {
+            last_updated = Some(column.clone());
+        }
+    }
+    (row_id, last_updated)
+}
+
+/// 入力バッチに、出力用の行リネージのカラムを加える。
+///
+/// 入力にカラムがある場合はその値を引き継ぎ、無い場合はカタログの来歴から作る。
+fn output_batch(
+    batch: &ColumnBatch,
+    schema: &Schema,
+    lineage: Option<(i64, i64)>,
+    preserve_lineage: bool,
+    input_row_offset: u64,
+) -> Result<ColumnBatch, crate::parquet::error::Error> {
+    let mut columns = visible_batch(batch, schema);
+    if lineage.is_some() || preserve_lineage {
+        let (row_id, last_updated) = lineage_batch(batch, schema);
+        let rows = batch.num_rows();
+        let row_id = match row_id {
+            Some(row_id) => Some(row_id),
+            None => match lineage {
+                Some((first_row_id, _)) => {
+                    let mut values = Vec::with_capacity(rows);
+                    for index in 0..rows {
+                        let offset = u64::try_from(index)
+                            .ok()
+                            .and_then(|index| input_row_offset.checked_add(index))
+                            .and_then(|offset| i64::try_from(offset).ok())
+                            .and_then(|offset| first_row_id.checked_add(offset))
+                            .ok_or(crate::parquet::error::Error::RowIdOverflow)?;
+                        values.push(offset);
+                    }
+                    Some(Column::int64(values))
+                }
+                None => None,
+            },
+        };
+        let last_updated = match last_updated {
+            Some(last_updated) => Some(last_updated),
+            None => lineage.map(|(_, data_sequence_number)| {
+                Column::int64(alloc::vec![data_sequence_number; rows])
+            }),
+        };
+        let (Some(row_id), Some(last_updated)) = (row_id, last_updated) else {
+            return Err(crate::parquet::error::Error::RowIdOverflow);
+        };
+        columns.push(row_id);
+        columns.push(last_updated);
+    }
+    ColumnBatch::new(columns)
 }

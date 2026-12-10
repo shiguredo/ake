@@ -224,6 +224,7 @@ struct FileInput {
     record_count: i64,
     origin: Option<FileOrigin>,
     deleted: bool,
+    rewritten: bool,
     statistics: Option<ColumnStatistics>,
     split_offsets: Vec<i64>,
 }
@@ -249,6 +250,9 @@ impl FileInput {
             deleted: optional(input, "deleted")
                 .map_err(text_error)?
                 .unwrap_or(false),
+            rewritten: optional(input, "rewritten")
+                .map_err(text_error)?
+                .unwrap_or(false),
             statistics: input
                 .to_member("statistics")
                 .map_err(text_error)?
@@ -271,6 +275,7 @@ impl FileInput {
             record_count: self.record_count,
             origin: self.origin,
             deleted: self.deleted,
+            rewritten: self.rewritten,
             statistics: self.statistics.as_ref(),
             split_offsets: if self.split_offsets.is_empty() {
                 None

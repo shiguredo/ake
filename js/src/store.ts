@@ -623,11 +623,16 @@ export class Store {
    * 出力を確定済みの一覧へ追加し、元のセグメントも一覧に残す。Iceberg のカタログを
    * 切り替えた後で finalize を呼び、元のセグメントを削除する。
    */
-  async rewrite(tables?: readonly string[]): Promise<CompactionResult> {
+  async rewrite(
+    tables?: readonly string[],
+    lineage?: Readonly<Record<string, readonly [string, string]>>,
+  ): Promise<CompactionResult> {
     this.#ensureOpen();
-    const value = await this.#request(
-      tables === undefined ? { type: "rewrite" } : { type: "rewrite", tables },
-    );
+    const value = await this.#request({
+      type: "rewrite",
+      ...(tables === undefined ? {} : { tables }),
+      ...(lineage === undefined ? {} : { lineage }),
+    });
     if (value.kind !== "compacted") {
       throw new Error(`unexpected response: expected compacted, actual=${value.kind}`);
     }

@@ -295,12 +295,15 @@ export class EngineRunner {
    * 出力を確定済みの一覧へ追加し、元のセグメントも一覧に残す。Iceberg のカタログを
    * 切り替えた後に finalize で元のセグメントを削除する。
    */
-  async rewrite(tables?: readonly string[]): Promise<CompactionResult> {
+  async rewrite(
+    tables?: readonly string[],
+    lineage?: Readonly<Record<string, readonly [string, string]>>,
+  ): Promise<CompactionResult> {
     this.#ensureUsable();
     if (this.#compacting !== undefined) {
       return this.#compacting;
     }
-    const rewriting = this.#rewrite(tables);
+    const rewriting = this.#rewrite(tables, lineage);
     this.#compacting = rewriting;
     try {
       return await rewriting;
@@ -310,9 +313,12 @@ export class EngineRunner {
   }
 
   /** 入力を残したまま、コンパクションを 1 回行う */
-  async #rewrite(tables?: readonly string[]): Promise<CompactionResult> {
+  async #rewrite(
+    tables?: readonly string[],
+    lineage?: Readonly<Record<string, readonly [string, string]>>,
+  ): Promise<CompactionResult> {
     this.#ensureUsable();
-    if (!this.#engine.isCompacting() && !this.#engine.rewrite(tables)) {
+    if (!this.#engine.isCompacting() && !this.#engine.rewrite(tables, lineage)) {
       return { compacted: 0, replaced: 0 };
     }
     const { promise, resolve, reject } = Promise.withResolvers<CompactionOutcome>();

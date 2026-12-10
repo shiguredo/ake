@@ -1526,3 +1526,51 @@ mod tests {
         assert_eq!(info.row_group_rows(), &[1]);
     }
 }
+
+#[cfg(test)]
+mod row_lineage_tests {
+    use super::{ParquetReader, read_footer};
+    use crate::parquet::column::{Column, ColumnBatch};
+    use crate::parquet::encoder::{EncoderOptions, ParquetEncoder};
+    use crate::parquet::schema::{DataType, Field, Schema};
+    use crate::row_lineage;
+    use alloc::vec;
+
+    /// 行リネージの予約 field ID を持つ Parquet を、そのまま読み戻せる。
+    #[test]
+    fn reserved_row_lineage_field_ids_round_trip() {
+        let [row_id, last_updated] = row_lineage::fields();
+        assert!(row_lineage::is_field(&row_id));
+        assert!(row_lineage::is_field(&last_updated));
+        let schema = Schema::new(vec![
+            Field::new("id", DataType::Int64),
+            row_id,
+            last_updated,
+        ])
+        .expect("スキーマは正しい");
+        let mut encoder = ParquetEncoder::new(schema.clone(), EncoderOptions::default());
+        let batch = ColumnBatch::new(vec![
+            Column::int64(vec![10]),
+            Column::int64(vec![0]),
+            Column::int64(vec![1]),
+        ])
+        .expect("バッチは正しい");
+        encoder.append_batch(&batch).expect("追加できる");
+        encoder.finish().expect("終了できる");
+        let bytes = encoder.drain();
+
+        let footer = read_footer(&bytes, bytes.len() as u64, bytes.len()).expect("Footer を読める");
+        let fields = footer.schema().fields();
+        assert_eq!(fields.len(), 3);
+        assert_eq!(fields[1].field_id(), Some(row_lineage::ROW_ID_FIELD_ID));
+        assert_eq!(
+            fields[2].field_id(),
+            Some(row_lineage::LAST_UPDATED_SEQUENCE_NUMBER_FIELD_ID)
+        );
+
+        let reader = ParquetReader::new(&bytes).expect("Parquet を読める");
+        let read = reader.read_row_group(0, 10).expect("行グループを読める");
+        assert_eq!(read.num_rows(), 1);
+        assert_eq!(read.columns().len(), 3);
+    }
+}

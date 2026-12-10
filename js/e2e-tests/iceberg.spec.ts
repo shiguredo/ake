@@ -138,10 +138,10 @@ test("Iceberg の仮想 FS 読み取りを一通り検証する", async ({ page,
   // 同じ入力を 2 回書き直さない
   assert.equal(catalogCompaction.details["repeatedCompacted"], 0);
   assert.equal(catalogCompaction.details["repeatedReplaced"], 0);
-  // 行リネージ: 3 行 + コンパクションの 3 行
-  assert.equal(catalogCompaction.details["nextRowId"], 6);
+  // 行リネージ: コンパクションは行を移動するだけで、新しい行 ID を増やさない
+  assert.equal(catalogCompaction.details["nextRowId"], 3);
   assert.equal(catalogCompaction.details["firstRowId"], 3);
-  assert.equal(catalogCompaction.details["addedRows"], 3);
+  assert.equal(catalogCompaction.details["addedRows"], 0);
   // コンパクションは replace として記録する
   assert.equal(catalogCompaction.details["summaryOperation"], "replace");
   assert.equal(catalogCompaction.details["deletedDataFiles"], "3");

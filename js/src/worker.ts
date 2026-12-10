@@ -685,7 +685,7 @@ async function dispatch(port: MessagePort, request: WorkerRequest): Promise<void
       case "rewrite": {
         void reply(port, request.id, async () => ({
           kind: "compacted",
-          result: await openStore(port).runner.rewrite(request.tables),
+          result: await openStore(port).runner.rewrite(request.tables, request.lineage),
         }));
         break;
       }

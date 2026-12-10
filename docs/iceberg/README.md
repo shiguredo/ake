@@ -7,6 +7,7 @@ Iceberg の仕様そのものは [Apache Iceberg Table Spec](https://iceberg.apa
 ## 構成
 
 - [メタデータとスキーマ](metadata.md)
+- [行リネージ](row-lineage.md)
 - [時刻の精度](timestamps.md)
 
 ## 基本方針

@@ -756,8 +756,16 @@ export class AkeEngine {
   }
 
   /** 入力を残したまま、小さなセグメントをまとめて書き直す */
-  rewrite(tables?: readonly string[]): boolean {
-    return call(() => this.#engine.rewrite(tables === undefined ? undefined : [...tables]));
+  rewrite(
+    tables?: readonly string[],
+    lineage?: Readonly<Record<string, readonly [string, string]>>,
+  ): boolean {
+    return call(() =>
+      this.#engine.rewrite(
+        tables === undefined ? undefined : [...tables],
+        lineage === undefined ? undefined : JSON.stringify(lineage),
+      ),
+    );
   }
 
   /** 指定したパスを確定済みの一覧から外す。ファイルは削除しない */

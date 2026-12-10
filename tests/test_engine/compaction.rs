@@ -12,6 +12,7 @@ use ake::notification::Notification;
 use ake::parquet::column::{Column, ColumnBatch, Values};
 use ake::parquet::reader::ParquetReader;
 use ake::parquet::schema::{DataType, Field, Schema};
+use std::collections::{BTreeMap, BTreeSet};
 
 use super::memory_storage::MemoryStorage;
 use super::{batch, complete_next, fail_next, notifications, ready_engine, schema};
@@ -74,12 +75,18 @@ fn read_values(storage: &MemoryStorage, path: &str) -> Vec<i64> {
 
 /// 確定済みのセグメントを 3 つ持つエンジンを作る。行数は順に 1、2、3 である。
 fn engine_with_three_segments() -> (Engine, MemoryStorage) {
+    let (engine, storage, _) = engine_with_three_segments_and_table();
+    (engine, storage)
+}
+
+/// 3 つのセグメントを持つエンジンと、そのテーブル ID を返す。
+fn engine_with_three_segments_and_table() -> (Engine, MemoryStorage, TableId) {
     let (mut engine, mut storage) = ready_engine(EngineConfig::new());
     let table = engine.create_table("clock", schema()).expect("作成できる");
     for rows in 1..=3 {
         seal_one(&mut engine, &mut storage, table, rows);
     }
-    (engine, storage)
+    (engine, storage, table)
 }
 
 /// コンパクションは、元のセグメントを順に読み、書き直したセグメントを公開してから、
@@ -718,6 +725,104 @@ fn rewrite_keeps_inputs_and_adds_output_without_deleting() {
     assert!(engine.poll_action().is_none());
     // 行は、元のセグメントの順に、すべて残っている
     assert_eq!(read_values(&storage, merged), [0, 0, 1, 0, 1, 2]);
+}
+
+/// 来歴付きの rewrite は、行 ID と最終更新 sequence を実体カラムとして書く。
+#[test]
+fn rewrite_with_lineage_writes_row_lineage_columns() {
+    let (mut engine, mut storage) = engine_with_three_segments();
+    let mut lineage = BTreeMap::new();
+    let mut tables = BTreeSet::new();
+    tables.insert(String::from("clock"));
+    let segments = engine.segments().to_vec();
+    assert_eq!(segments.len(), 3);
+    // 行数 1、2、3 のセグメントに、先頭行 ID 0、1、3 を割り当てる。
+    lineage.insert(segments[0].path.clone(), (0, 1));
+    lineage.insert(segments[1].path.clone(), (1, 2));
+    lineage.insert(segments[2].path.clone(), (3, 3));
+
+    assert_eq!(
+        engine.rewrite_tables_with_lineage(&tables, &lineage),
+        Ok(true)
+    );
+    storage.run(&mut engine);
+    assert!(!engine.is_compacting());
+
+    let merged = "tables/clock/partition_ms=3600000/partition_start_ms=0/000000-000002.parquet";
+    let bytes = storage.files.get(merged).expect("出力ファイルがある");
+    let reader = ParquetReader::new(bytes).expect("出力を読める");
+    // value、パーティション開始時刻、行 ID、最終更新 sequence の 4 カラムである。
+    assert_eq!(reader.schema().fields().len(), 4);
+    let batch = reader.read_row_group(0, 1024).expect("行を読める");
+    let Values::Int64(row_ids) = batch.columns()[2].values() else {
+        panic!("行 ID が INT64 ではない");
+    };
+    assert_eq!(row_ids, &[0, 1, 2, 3, 4, 5]);
+    let Values::Int64(last_updated) = batch.columns()[3].values() else {
+        panic!("最終更新 sequence が INT64 ではない");
+    };
+    assert_eq!(last_updated, &[1, 2, 2, 3, 3, 3]);
+}
+
+/// すでに実体カラムを持つ出力を再度まとめても、行ごとの来歴を引き継ぐ。
+#[test]
+fn rewrite_preserves_existing_row_lineage_columns() {
+    let (mut engine, mut storage, table) = engine_with_three_segments_and_table();
+    let inputs = engine.segments().to_vec();
+    let mut lineage = BTreeMap::new();
+    let mut tables = BTreeSet::new();
+    tables.insert(String::from("clock"));
+    lineage.insert(inputs[0].path.clone(), (0, 1));
+    lineage.insert(inputs[1].path.clone(), (1, 2));
+    lineage.insert(inputs[2].path.clone(), (3, 3));
+
+    assert_eq!(
+        engine.rewrite_tables_with_lineage(&tables, &lineage),
+        Ok(true)
+    );
+    storage.run(&mut engine);
+    let first_output = engine.segments()[0].path.clone();
+    assert_eq!(
+        engine.finalize(
+            &inputs
+                .iter()
+                .map(|input| input.path.clone())
+                .collect::<Vec<_>>()
+        ),
+        Ok(3)
+    );
+    storage.run(&mut engine);
+    notifications(&mut engine);
+
+    // 実体カラムを持たない追記を 1 つ加え、出力と一緒にまとめ直す
+    seal_one(&mut engine, &mut storage, table, 1);
+    let appended = engine
+        .segments()
+        .iter()
+        .find(|segment| segment.path != first_output)
+        .expect("追記したセグメントがある")
+        .path
+        .clone();
+    let mut lineage = BTreeMap::new();
+    lineage.insert(appended, (6, 4));
+    assert_eq!(
+        engine.rewrite_tables_with_lineage(&tables, &lineage),
+        Ok(true)
+    );
+    storage.run(&mut engine);
+
+    let output = engine.segments()[0].path.clone();
+    let bytes = storage.files.get(&output).expect("出力ファイルがある");
+    let reader = ParquetReader::new(bytes).expect("出力を読める");
+    let batch = reader.read_row_group(0, 1024).expect("行を読める");
+    let Values::Int64(row_ids) = batch.columns()[2].values() else {
+        panic!("行 ID が INT64 ではない");
+    };
+    assert_eq!(row_ids, &[0, 1, 2, 3, 4, 5, 6]);
+    let Values::Int64(last_updated) = batch.columns()[3].values() else {
+        panic!("最終更新 sequence が INT64 ではない");
+    };
+    assert_eq!(last_updated, &[1, 2, 2, 3, 3, 3, 4]);
 }
 
 /// rewrite_tables は、指定したテーブルのセグメントだけを書き換える。

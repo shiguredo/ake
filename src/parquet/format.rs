@@ -279,8 +279,9 @@ pub(crate) fn write_file_metadata(
             REPETITION_REQUIRED
         };
         // Iceberg のスキーマは field ID でカラムを識別する。Parquet 側にも同じ ID を
-        // 書いておき、名前が変わってもカラムを対応付けられるようにする
-        let field_id = to_i32(index + 1);
+        // 書いておき、名前が変わってもカラムを対応付けられるようにする。
+        // 行リネージの予約カラムだけは、位置ではなく予約された ID を使う。
+        let field_id = field.field_id().unwrap_or_else(|| to_i32(index + 1));
         if field.data_type() == DataType::Variant {
             write_variant_schema(&mut writer, field.name(), repetition, field_id);
             continue;
@@ -947,10 +948,21 @@ fn build_schema(elements: &[SchemaElement]) -> Result<Schema, Error> {
         };
         rest = tail;
         if let Some(field_id) = element.field_id {
-            // Ake はカラムの並びの 1 始まりを、そのまま field ID にしている。Iceberg の
-            // スキーマの field ID と食い違うファイルは、解釈せずに拒否する
+            // Ake はユーザーのカラムの並びの 1 始まりを、そのまま field ID にしている。
+            // 行リネージの予約カラムだけは、末尾に予約 ID で置くことを許す。Iceberg の
+            // スキーマの field ID と食い違う、ほかのカラムは解釈しない
             let position = to_i32(fields.len() + 1);
-            if field_id != position {
+            let lineage = matches!(
+                (field_id, element.name.as_str()),
+                (
+                    crate::row_lineage::ROW_ID_FIELD_ID,
+                    crate::row_lineage::ROW_ID
+                ) | (
+                    crate::row_lineage::LAST_UPDATED_SEQUENCE_NUMBER_FIELD_ID,
+                    crate::row_lineage::LAST_UPDATED_SEQUENCE_NUMBER
+                )
+            );
+            if field_id != position && !lineage {
                 return Err(invalid(
                     "schema field id does not match the column position",
                 ));
@@ -987,10 +999,21 @@ fn build_schema(elements: &[SchemaElement]) -> Result<Schema, Error> {
         } else {
             leaf_data_type(element)?
         };
-        fields.push(if nullable {
+        let field = if nullable {
             Field::nullable(element.name.as_str(), data_type)
         } else {
             Field::new(element.name.as_str(), data_type)
+        };
+        // 通常のカラムの field ID は並び順で決まるため、読み戻した Schema には残さない。
+        // 行リネージの予約カラムだけは、位置ではなく ID で識別するため残す。
+        fields.push(match element.field_id {
+            Some(field_id)
+                if field_id == crate::row_lineage::ROW_ID_FIELD_ID
+                    || field_id == crate::row_lineage::LAST_UPDATED_SEQUENCE_NUMBER_FIELD_ID =>
+            {
+                field.with_field_id(field_id)
+            }
+            _ => field,
         });
     }
     if !rest.is_empty() {

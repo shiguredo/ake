@@ -30,6 +30,11 @@ interface BuildOptions {
   readonly tableUuid?: string;
   /** 前のスナップショットにあったデータファイルと、追加時の情報 */
   readonly previousFiles?: ReadonlyMap<string, DataFileOrigin>;
+  /** コンパクションで書き直した出力の、先頭行 ID とデータ sequence number */
+  readonly rewrittenFiles?: ReadonlyMap<
+    string,
+    { readonly firstRowId: bigint; readonly dataSequenceNumber: number }
+  >;
   /** 前のスナップショットの後の next-row-id。省略した場合は 0 にする */
   readonly nextRowId?: bigint;
   /** このスナップショットの操作。省略した場合は append にする */
@@ -243,6 +248,35 @@ interface FileEntry {
   readonly splitOffsets: readonly string[];
 }
 
+/** 既存ファイルまたは書き直したファイルの、Iceberg の行リネージ情報を作る */
+function lineageFieldsOf(
+  rewritten: { readonly firstRowId: bigint; readonly dataSequenceNumber: number } | undefined,
+  origin: DataFileOrigin | undefined,
+  version: number,
+): {
+  readonly addedSnapshotId?: number;
+  readonly dataSequenceNumber?: number;
+  readonly firstRowId?: string;
+  readonly rewritten?: boolean;
+} {
+  if (rewritten !== undefined) {
+    return {
+      addedSnapshotId: version,
+      dataSequenceNumber: rewritten.dataSequenceNumber,
+      firstRowId: rewritten.firstRowId.toString(),
+      rewritten: true,
+    };
+  }
+  if (origin === undefined) {
+    return {};
+  }
+  return {
+    addedSnapshotId: origin.addedSnapshotId,
+    dataSequenceNumber: origin.dataSequenceNumber,
+    ...(origin.firstRowId === undefined ? {} : { firstRowId: origin.firstRowId.toString() }),
+  };
+}
+
 async function collectFiles(options: BuildFromFieldsOptions): Promise<FileEntry[]> {
   const segments = options.snapshot.segments
     .filter((segment) => segment.table === options.table)
@@ -261,6 +295,7 @@ async function collectFiles(options: BuildFromFieldsOptions): Promise<FileEntry[
   for (const segment of segments) {
     const file = await options.snapshot.getFile(segment);
     const origin = previousFiles?.get(segment.path);
+    const rewritten = options.rewrittenFiles?.get(segment.path);
     // 既存ファイルはカタログの統計を使い、情報がない場合だけ Footer を読む。
     let footer: ParquetFooter | undefined;
     let splitOffsets = origin?.splitOffsets;
@@ -289,15 +324,7 @@ async function collectFiles(options: BuildFromFieldsOptions): Promise<FileEntry[
         recordCount: recordCount.toString(),
         ...(statistics === undefined ? {} : { statistics: toCatalogStatistics(statistics) }),
         ...(splitOffsets.length === 0 ? {} : { splitOffsets }),
-        ...(origin === undefined
-          ? {}
-          : {
-              addedSnapshotId: origin.addedSnapshotId,
-              dataSequenceNumber: origin.dataSequenceNumber,
-              ...(origin.firstRowId === undefined
-                ? {}
-                : { firstRowId: origin.firstRowId.toString() }),
-            }),
+        ...lineageFieldsOf(rewritten, origin, options.version ?? 1),
       },
     });
   }

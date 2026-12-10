@@ -98,5 +98,6 @@ pub mod json;
 pub mod notification;
 pub mod parquet;
 mod partition_path;
+mod row_lineage;
 pub mod segment;
 pub mod timestamp;

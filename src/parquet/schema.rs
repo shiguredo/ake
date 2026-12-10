@@ -39,6 +39,8 @@ pub struct Field {
     name: String,
     data_type: DataType,
     nullable: bool,
+    /// Parquet に書く field ID。省略した場合はカラムの並びから決める。
+    field_id: Option<i32>,
 }
 
 impl Field {
@@ -50,6 +52,7 @@ impl Field {
             name: name.into(),
             data_type,
             nullable: false,
+            field_id: None,
         }
     }
 
@@ -61,6 +64,7 @@ impl Field {
             name: name.into(),
             data_type,
             nullable: true,
+            field_id: None,
         }
     }
 
@@ -77,6 +81,17 @@ impl Field {
     /// NULL を許容するかどうかを返す。
     pub fn is_nullable(&self) -> bool {
         self.nullable
+    }
+
+    /// Parquet に書く field ID を指定する。
+    pub fn with_field_id(mut self, field_id: i32) -> Self {
+        self.field_id = Some(field_id);
+        self
+    }
+
+    /// 指定された field ID を返す。
+    pub fn field_id(&self) -> Option<i32> {
+        self.field_id
     }
 }
 

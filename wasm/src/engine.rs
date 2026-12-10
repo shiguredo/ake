@@ -13,6 +13,7 @@ use ake::notification::Notification;
 use ake::parquet::column::Column;
 use ake::parquet::compression::Compression;
 use ake::parquet::schema::Field;
+use nojson::{RawJson, RawJsonValue};
 use wasm_bindgen::JsError;
 use wasm_bindgen::prelude::wasm_bindgen;
 
@@ -43,6 +44,43 @@ pub struct Engine {
 }
 
 /// エラーを JavaScript の `Error` にする。メッセージはエラーの文字列表現である。
+/// 入力パスごとの、先頭行 ID とデータ sequence number を JSON から読む。
+///
+/// 64 bit の値は JavaScript の number を経由させないよう、文字列で受け取る。
+fn parse_lineage(text: &str) -> Result<BTreeMap<String, (i64, i64)>, JsError> {
+    let json = RawJson::parse(text).map_err(|error| JsError::new(&error.to_string()))?;
+    let mut lineage = BTreeMap::new();
+    for (key, value) in json
+        .value()
+        .to_object()
+        .map_err(|error| JsError::new(&error.to_string()))?
+    {
+        let path: String = key
+            .try_into()
+            .map_err(|error: nojson::JsonParseError| JsError::new(&error.to_string()))?;
+        let values: Vec<RawJsonValue<'_, '_>> = value
+            .try_into()
+            .map_err(|error: nojson::JsonParseError| JsError::new(&error.to_string()))?;
+        if values.len() != 2 {
+            return Err(JsError::new("lineage value must have two entries"));
+        }
+        let first_row_id: String = values[0]
+            .try_into()
+            .map_err(|error: nojson::JsonParseError| JsError::new(&error.to_string()))?;
+        let data_sequence_number: String = values[1]
+            .try_into()
+            .map_err(|error: nojson::JsonParseError| JsError::new(&error.to_string()))?;
+        let first_row_id = first_row_id
+            .parse::<i64>()
+            .map_err(|_| JsError::new("invalid lineage first row id"))?;
+        let data_sequence_number = data_sequence_number
+            .parse::<i64>()
+            .map_err(|_| JsError::new("invalid lineage data sequence number"))?;
+        lineage.insert(path, (first_row_id, data_sequence_number));
+    }
+    Ok(lineage)
+}
+
 pub(crate) fn js_error(error: impl core::fmt::Display) -> JsError {
     JsError::new(&error.to_string())
 }
@@ -278,13 +316,26 @@ impl Engine {
     ///
     /// `tables` を指定した場合は、そのテーブルのセグメントだけを対象にする。カタログを
     /// 更新できるのは登録しているテーブルだけであるため、ほかのテーブルを書き換えない。
-    pub fn rewrite(&mut self, tables: Option<Vec<String>>) -> Result<bool, JsError> {
-        let result = match tables {
-            Some(tables) => {
+    pub fn rewrite(
+        &mut self,
+        tables: Option<Vec<String>>,
+        lineage: Option<String>,
+    ) -> Result<bool, JsError> {
+        let lineage = lineage.as_deref().map(parse_lineage).transpose()?;
+        let result = match (tables, lineage) {
+            (Some(tables), Some(lineage)) => {
+                let tables: BTreeSet<String> = tables.into_iter().collect();
+                self.engine.rewrite_tables_with_lineage(&tables, &lineage)
+            }
+            (Some(tables), None) => {
                 let tables: BTreeSet<String> = tables.into_iter().collect();
                 self.engine.rewrite_tables(&tables)
             }
-            None => self.engine.rewrite(),
+            (None, Some(_lineage)) => {
+                // テーブルを限定せずに来歴を使うことはない
+                return Err(JsError::new("lineage requires an explicit table list"));
+            }
+            (None, None) => self.engine.rewrite(),
         };
         result.map_err(js_error)
     }
