@@ -2017,10 +2017,16 @@ async function runAll(options: RunAllOptions = {}): Promise<readonly ScenarioRes
   });
   const results: ScenarioResult[] = [];
   for (const scenario of scenarios) {
+    // eslint-disable-next-line no-console
+    console.log(`シナリオ開始: ${scenario.name}`);
     try {
       const details = await scenario.run();
       results.push({ name: scenario.name, ok: true, details, error: undefined });
+      // eslint-disable-next-line no-console
+      console.log(`シナリオ完了: ${scenario.name}`);
     } catch (error) {
+      // eslint-disable-next-line no-console
+      console.log(`シナリオ失敗: ${scenario.name}`);
       results.push({
         name: scenario.name,
         ok: false,

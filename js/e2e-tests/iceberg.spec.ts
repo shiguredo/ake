@@ -32,6 +32,10 @@ test("Iceberg の仮想 FS 読み取りを一通り検証する", async ({ page,
 
   test.setTimeout(includePerformance ? 240_000 : 300_000);
 
+  page.on("console", (message) => {
+    // eslint-disable-next-line no-console
+    console.log(`ブラウザ: ${message.text()}`);
+  });
   await page.goto("/iceberg.html");
   await page.waitForFunction(() => typeof window.icebergExperiment === "object");
 
@@ -274,6 +278,10 @@ test("Iceberg の仮想 FS 読み取りを一通り検証する", async ({ page,
 
 test("2 つのタブから同じ Iceberg テーブルを読める", async ({ page }) => {
   const directory = `iceberg-shared-${crypto.randomUUID()}`;
+  page.on("console", (message) => {
+    // eslint-disable-next-line no-console
+    console.log(`ブラウザ: ${message.text()}`);
+  });
   await page.goto("/iceberg.html");
   await page.waitForFunction(() => typeof window.icebergExperiment === "object");
 
