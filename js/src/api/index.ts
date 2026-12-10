@@ -27,6 +27,26 @@ export type { StorageBackend } from "../storage/backend.ts";
 export type { RetentionOptions } from "../retention.ts";
 export type { ColumnData, FieldDefinition, Schema, ValueType } from "../schema.ts";
 export type { JsonColumnDefinition } from "../json-types.ts";
+export {
+  IcebergCatalog,
+  IcebergStore,
+  buildIcebergJsonTable,
+  buildIcebergTable,
+  exportIceberg,
+  openCatalog,
+  toCatalogRecord,
+  writeIcebergTable,
+} from "../iceberg/index.ts";
+export type {
+  BuildIcebergJsonOptions,
+  BuildIcebergOptions,
+  CatalogDataFile,
+  CatalogRecord,
+  IcebergDataFile,
+  IcebergExport,
+  IcebergStoreOptions,
+  IcebergTableData,
+} from "../iceberg/index.ts";
 
 /** 配布物に含まれる Wasm の URL */
 export const wasmUrl: string = defaultWasmUrl;

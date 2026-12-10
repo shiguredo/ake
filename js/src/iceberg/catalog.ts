@@ -1,12 +1,14 @@
-// IndexedDB を Iceberg のカタログとして使う実験用の実装。
+// IndexedDB を Iceberg のカタログとして使う実装。
 //
-// このモジュールは実験用である。Iceberg のメタデータを OPFS ではなく IndexedDB に置き、
-// スナップショットの公開を IndexedDB のトランザクションで行えるかを確かめる。
+// Iceberg の metadata.json、manifest list、manifest を IndexedDB に置き、
+// スナップショットの公開を IndexedDB のトランザクションで行う。metadata は OPFS に
+// 書かないため、Parquet の File と metadata の bytes を DuckDB などの仮想ファイル
+// システムへ直接登録できる。
 //
-// 本番の実装では、ake の SharedWorker がカタログを所有し、スナップショットの参照や
-// 世代管理も行う。ここでは、テーブルごとに 1 つのレコードを置くだけにしている。
+// テーブルごとに現在のスナップショットを tables に、バージョンごとのスナップショットを
+// snapshots に保存する。複数のテーブルを 1 つのトランザクションで公開できる。
 
-import type { IcebergTableData } from "../../src/iceberg/index.ts";
+import type { IcebergTableData } from "./export.ts";
 /** IndexedDB に保存するデータファイル 1 つ分の情報 */
 export interface CatalogDataFile {
   /** Iceberg のメタデータに書く場所 */
@@ -219,6 +221,23 @@ export class IcebergCatalog {
       throw new Error("indexeddb record is not an iceberg catalog record");
     }
     return record;
+  }
+
+  /** カタログにあるテーブルの名前をすべて返す */
+  async listTables(): Promise<readonly string[]> {
+    const transaction = this.#database.transaction("tables", "readonly");
+    const request = transaction.objectStore("tables").getAllKeys();
+    const keys: unknown = await requestResult(request);
+    await transactionDone(transaction);
+    const tables: string[] = [];
+    if (Array.isArray(keys)) {
+      for (const key of keys) {
+        if (typeof key === "string") {
+          tables.push(key);
+        }
+      }
+    }
+    return tables;
   }
 
   /** 指定したバージョンのスナップショットを読む */

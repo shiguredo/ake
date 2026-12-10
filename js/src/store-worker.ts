@@ -4,6 +4,7 @@ import { WORKER_PROTOCOL_VERSION } from "./messages.ts";
 import workerUrl from "./worker.ts?worker&url";
 
 export { default as wasmUrl } from "./wasm/ake_wasm_bg.wasm?url";
+export { acquireReadLock, snapshotLockName } from "./lock.ts";
 
 /** 同じストアを開くタブは、同じワーカーと接続する */
 export function connectStoreWorker(directory: string): SharedWorker {

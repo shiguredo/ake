@@ -1,16 +1,12 @@
 // ake が書いた Parquet から Iceberg のメタデータを組み立て、IndexedDB に置いた
 // メタデータと OPFS の File を DuckDB-Wasm の仮想ファイルシステムへ登録して読む。
 //
-// 実験の範囲は Chromium だけである。Firefox と WebKit の OPFS と File の
-// スナップショット性は別途確かめる。
+// Chromium だけでなく、Firefox と WebKit の CI でも実行する。
 
 import assert from "node:assert/strict";
 
 import { test } from "./fixtures.ts";
 import type { ScenarioResult } from "./iceberg-main.ts";
-
-// 実験は Chromium でだけ確認する。Firefox と WebKit は未検証である
-test.skip(({ browserName }) => browserName !== "chromium", "Chromium 以外は未検証");
 
 /** シナリオの結果から、指定した名前のものを取り出す */
 function scenarioOf(results: readonly ScenarioResult[], name: string): ScenarioResult {
@@ -78,6 +74,8 @@ test("Iceberg の仮想 FS 読み取りを一通り検証する", async ({ page 
   assert.equal(withoutLease.details["beforeSegments"], 2);
   assert.equal(withoutLease.details["afterSegments"], 1);
   assert.equal(withoutLease.details["beforeCount"], 6);
+  // 一覧を閉じたので、コンパクションが入力ファイルを削除できる
+  assert.equal(withoutLease.details["inputsDeleted"], true);
   // リースなしで削除すると、登録済みの File は読めなくなる
   assert.equal(withoutLease.details["v1Invalidated"], true);
   assert.match(String(withoutLease.details["v1Error"]), /NotFoundError/u);
@@ -87,8 +85,9 @@ test("Iceberg の仮想 FS 読み取りを一通り検証する", async ({ page 
 
   const withLease = scenarioOf(results, "compaction_with_lease");
   assertSucceeded(withLease);
-  // 共有ロックを保持している間は、排他ロックを取るコンパクションが待つ
-  assert.equal(withLease.details["blockedWhileLeased"], true);
+  // 読み取り中は、コンパクションの入力ファイル削除が待たされる
+  assert.equal(withLease.details["inputsSurvivedWhileLeased"], true);
+  assert.equal(withLease.details["inputsDeletedAfterRelease"], true);
   assert.equal(withLease.details["leasedCount"], 6);
   assert.equal(withLease.details["leasedTotal"], 28);
   assert.equal(withLease.details["compactedAfterRelease"], true);
@@ -114,6 +113,41 @@ test("Iceberg の仮想 FS 読み取りを一通り検証する", async ({ page 
   assert.equal(gc.details["count"], 3);
   assert.equal(gc.details["total"], 8);
 
+  const catalogVisibility = scenarioOf(results, "catalog_visibility");
+  assertSucceeded(catalogVisibility);
+  // カタログにある 1 セグメントだけが見え、通常の Store の 2 セグメント目は見えない
+  assert.equal(catalogVisibility.details["publishedSegments"], 1);
+  assert.equal(catalogVisibility.details["rawSegments"], 2);
+  assert.equal(catalogVisibility.details["visibleSegments"], 1);
+  assert.equal(catalogVisibility.details["count"], 3);
+  assert.equal(catalogVisibility.details["total"], 8);
+  assert.equal(catalogVisibility.details["catalogVersion"], 1);
+  // 次の commit でも、未公開のセグメントは引き継がない
+  assert.equal(catalogVisibility.details["secondSegments"], 2);
+  assert.equal(catalogVisibility.details["secondCount"], 4);
+  assert.equal(catalogVisibility.details["secondTotal"], 18);
+  assert.equal(catalogVisibility.details["secondVersion"], 2);
+  // close 時の GC で、未公開の Parquet が削除される
+  assert.equal(catalogVisibility.details["parquetBeforeClose"], 3);
+  assert.equal(catalogVisibility.details["parquetAfterClose"], 2);
+
+  const crashGc = scenarioOf(results, "crash_gc_open");
+  assertSucceeded(crashGc);
+  // 起動前の GC で未公開ファイルが消え、公開済みのデータだけが復旧する
+  assert.equal(crashGc.details["filesBeforeOpen"], 2);
+  assert.equal(crashGc.details["filesAfterOpen"], 1);
+  assert.equal(crashGc.details["segments"], 1);
+  assert.equal(crashGc.details["count"], 3);
+  assert.equal(crashGc.details["total"], 8);
+
+  const jsonVariant = scenarioOf(results, "json_variant");
+  assertSucceeded(jsonVariant);
+  assert.equal(jsonVariant.details["segments"], 1);
+  assert.equal(jsonVariant.details["count"], 2);
+  assert.equal(jsonVariant.details["statusCount"], 1);
+  assert.equal(jsonVariant.details["path"], "/a");
+  assert.match(String(jsonVariant.details["firstTime"]), /^2026-12-01/u);
+
   const precedence = scenarioOf(results, "virtual_fs_precedence");
   assertSucceeded(precedence);
   // 実 OPFS の 3 行ではなく、仮想 FS に登録した 2 行が読まれる
@@ -131,11 +165,34 @@ test("Iceberg の仮想 FS 読み取りを一通り検証する", async ({ page 
   assert.equal(typeof large.details["ingestMs"], "number");
   assert.equal(typeof large.details["registerMs"], "number");
 
+  const random = scenarioOf(results, "large_random");
+  assertSucceeded(random);
+  assert.equal(random.details["rows"], 100_000);
+  assert.equal(random.details["icebergCount"], 100_000);
+  assert.equal(random.details["parquetCount"], 100_000);
+  assert.equal(random.details["dataFiles"], random.details["segments"]);
+  assert.ok(Number(random.details["parquetBytes"]) > 1_000_000);
+  assert.ok(
+    Math.abs(Number(random.details["icebergTotal"]) - Number(random.details["parquetTotal"])) <
+      1e-6,
+  );
+
   const format = scenarioOf(results, "format_gaps");
   assertSucceeded(format);
-  assert.equal(format.details["partitionFields"], 0);
+  assert.equal(format.details["partitionFields"], 1);
+  assert.equal(format.details["partitionFieldName"], "_ake_partition_start_ms");
+  assert.equal(format.details["partitionTransform"], "identity");
+  assert.equal(format.details["partitionSourceId"], 4);
+  assert.equal(format.details["partitionFieldId"], 1000);
+  // manifest の partition 値が列として読める
+  assert.equal(format.details["partitionQueryError"], "");
+  assert.equal(format.details["partitionCount"], 2);
+  assert.match(String(format.details["partitionValue"]), /^\d+$/u);
   assert.equal(format.details["hasNameMapping"], true);
   assert.match(String(format.details["variantError"]), /unsupported column type/u);
+  // Parquet のスキーマ要素にも Iceberg と同じ field ID が書かれている
+  assert.deepEqual(format.details["fieldIds"], [1, 2, 3]);
+  assert.deepEqual(format.details["fieldNames"], ["id", "value", "name"]);
 });
 
 test("2 つのタブから同じ Iceberg テーブルを読める", async ({ page }) => {

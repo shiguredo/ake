@@ -9,6 +9,7 @@
 // 1 つのワーカーを共有する。Living Standard であり、将来変更される可能性がある。
 
 import { EngineRunner } from "./engine.ts";
+import { snapshotLockName } from "./lock.ts";
 import { WORKER_PROTOCOL_VERSION, tableDefinitionConflict, tableDefinitionOf } from "./messages.ts";
 import type {
   AppendJsonRequest,
@@ -73,6 +74,11 @@ async function start(
   const { options } = request;
   const clients = new Map<MessagePort, Set<Promise<void>>>();
   const partitionMs = options.partitionMs ?? DEFAULT_PARTITION_MS;
+  // ファイルの削除は、スナップショットの読み取りロックと排他にする。読み取り中に
+  // OPFS のファイルが消えて、登録済みの File が読めなくなるのを防ぐ
+  const deleteLock = snapshotLockName(request.directory);
+  const deleteGuard = (operation: () => Promise<void>): Promise<void> =>
+    navigator.locks.request(deleteLock, { mode: "exclusive" }, operation);
   const { runner, startupExpiryCandidates } = await EngineRunner.start(
     wasm,
     storage,
@@ -112,6 +118,7 @@ async function start(
         }
       },
     },
+    deleteGuard,
   );
   // エンジンの起動時と同じワーカーにある単調時計を使う
   const timer = setInterval(() => {

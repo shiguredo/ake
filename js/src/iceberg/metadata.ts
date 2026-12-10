@@ -7,6 +7,16 @@
 import type { ManifestDataFile } from "./manifest.ts";
 import type { IcebergSchema } from "./schema.ts";
 
+/** Iceberg のパーティション 1 つ分の定義 */
+export interface PartitionField {
+  /** パーティションの元になるカラムの field ID */
+  readonly sourceId: number;
+  /** パーティション自体の field ID */
+  readonly fieldId: number;
+  /** パーティションの名前 */
+  readonly name: string;
+}
+
 /** metadata.json を組み立てるときに渡す内容 */
 export interface TableMetadataInput {
   /** テーブルの UUID */
@@ -29,6 +39,10 @@ export interface TableMetadataInput {
   readonly files: readonly ManifestDataFile[];
   /** スナップショットに含まれる行数の合計 */
   readonly rowCount: bigint;
+  /** identity partition の定義 */
+  readonly partitionField: PartitionField;
+  /** Iceberg の format version。省略した場合は 2 にする */
+  readonly formatVersion?: 2 | 3;
 }
 
 /** metadata.json の値を作る */
@@ -51,7 +65,7 @@ export function buildTableMetadata(input: TableMetadataInput): Record<string, un
   };
 
   return {
-    "format-version": 2,
+    "format-version": input.formatVersion ?? 2,
     "table-uuid": input.tableUuid,
     location: input.location,
     "last-sequence-number": input.sequenceNumber,
@@ -59,9 +73,21 @@ export function buildTableMetadata(input: TableMetadataInput): Record<string, un
     "last-column-id": input.schema.fields.length,
     schemas: [input.schema],
     "current-schema-id": 0,
-    "partition-specs": [{ "spec-id": 0, fields: [] }],
+    "partition-specs": [
+      {
+        "spec-id": 0,
+        fields: [
+          {
+            "source-id": input.partitionField.sourceId,
+            "field-id": input.partitionField.fieldId,
+            name: input.partitionField.name,
+            transform: "identity",
+          },
+        ],
+      },
+    ],
     "default-spec-id": 0,
-    "last-partition-id": 999,
+    "last-partition-id": input.partitionField.fieldId,
     properties: {
       // ake の Parquet には field ID がまだ無いため、名前で対応付ける
       "schema.name-mapping.default": input.nameMapping,

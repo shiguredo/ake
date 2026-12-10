@@ -12,7 +12,7 @@ import type {
 } from "./wasm.ts";
 
 /** タブと共有ワーカーで照合する版。メッセージの互換性を壊す変更では値を上げる */
-export const WORKER_PROTOCOL_VERSION = 2;
+export const WORKER_PROTOCOL_VERSION = 3;
 
 /** ストアを開く依頼 */
 export interface OpenRequest {

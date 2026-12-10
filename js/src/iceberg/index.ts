@@ -1,12 +1,22 @@
-// Iceberg の metadata を組み立てる実験用の実装。
+// Iceberg の metadata とカタログを扱う。
 //
-// 公開 API には含めない。Iceberg の metadata を ake の書き込み経路から切り離し、
-// 確定済みのセグメント一覧から後付けで作れることを確かめるためのものである。
+// 確定済みのセグメント一覧から Iceberg の metadata を組み立て、必要なら OPFS へ
+// 書き出す。IndexedDB をカタログとして使う実装もここに含む。
 
-export { buildIcebergTable, exportIceberg, writeIcebergTable } from "./export.ts";
+export { IcebergCatalog, openCatalog, toCatalogRecord } from "./catalog.ts";
+export { IcebergStore } from "./store.ts";
+export type { IcebergStoreOptions } from "./store.ts";
+export type { CatalogDataFile, CatalogRecord } from "./catalog.ts";
+export {
+  buildIcebergJsonTable,
+  buildIcebergTable,
+  exportIceberg,
+  writeIcebergTable,
+} from "./export.ts";
 export type {
   BuildIcebergOptions,
   IcebergDataFile,
   IcebergExport,
   IcebergTableData,
+  BuildIcebergJsonOptions,
 } from "./export.ts";

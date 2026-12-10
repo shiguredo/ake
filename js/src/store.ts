@@ -11,7 +11,13 @@ import type { RetentionOptions } from "./retention.ts";
 import { fieldsOf, transferablesOf, validateName } from "./schema.ts";
 import type { ColumnData, Schema } from "./schema.ts";
 import { OpfsStorage } from "./storage/opfs.ts";
-import { connectStoreWorker, holdClientLock, wasmUrl } from "./store-worker.ts";
+import {
+  acquireReadLock,
+  connectStoreWorker,
+  holdClientLock,
+  snapshotLockName,
+  wasmUrl,
+} from "./store-worker.ts";
 import { encodeStrings } from "./strings.ts";
 import { Table } from "./table.ts";
 import type {
@@ -164,11 +170,17 @@ export interface Snapshot {
    * セグメントのファイルを取得する
    *
    * この一覧から得たセグメントをそのまま渡す。元のストアや一覧を閉じた場合、ファイルが
-   * すでに削除されている場合は取得できない。返した File も保存先から固定しないため、
-   * コンパクションやリテンションにより読めなくなった場合は、一覧を取り直す。
+   * すでに削除されている場合は取得できない。一覧を閉じるまでは、コンパクションと
+   * リテンションの削除が待つため、取得した File は読める。一覧を閉じた後に削除されると
+   * 読めなくなるため、読み終わったら閉じる。
    */
   readonly getFile: (segment: SegmentInfo) => Promise<File>;
-  /** 一覧を解放する */
+  /**
+   * 一覧を解放する
+   *
+   * この一覧が保持している読み取りロックを解放する。閉じた後にファイルを取得したり、
+   * 一覧のセグメントを使ったりすると失敗する。
+   */
   readonly close: () => Promise<void>;
 }
 
@@ -232,6 +244,9 @@ export class Store {
 
   readonly #port: MessagePort;
   readonly #releaseClientLock: () => void;
+  readonly #snapshotLock: string;
+  /** 閉じていない Snapshot が保持している読み取りロックの解放関数 */
+  readonly #snapshotReleases = new Set<() => Promise<void>>();
   readonly #batchRows: { rows: number };
   readonly #batchRowsFixed: boolean;
   readonly #tables = new Map<string, RegisteredTable>();
@@ -256,9 +271,11 @@ export class Store {
     worker: SharedWorker,
     releaseClientLock: () => void,
     internal: StoreInternalOptions,
+    snapshotLock: string,
   ) {
     this.#port = worker.port;
     this.#releaseClientLock = releaseClientLock;
+    this.#snapshotLock = snapshotLock;
     this.#batchRows = { rows: internal.batchRows ?? KIBIBYTE };
     this.#batchRowsFixed = internal.batchRows !== undefined;
     worker.port.addEventListener("message", (event: MessageEvent<WorkerResponse>) => {
@@ -333,7 +350,7 @@ export class Store {
     let store: Store | undefined;
     try {
       const worker = connectStoreWorker(directory);
-      store = new Store(worker, releaseClientLock, internal);
+      store = new Store(worker, releaseClientLock, internal, snapshotLockName(directory));
       const opened = await store.#request({
         type: "open",
         protocolVersion: WORKER_PROTOCOL_VERSION,
@@ -541,8 +558,9 @@ export class Store {
    * 行は失われず、内容も変わらない。書き直したセグメントのファイル名は、まとめた連番の
    * 範囲になる (`000003-000010.parquet`)。
    *
-   * 置き換えた元のセグメントは削除される。`snapshot()` で取得済みの一覧や File は、
-   * 元のセグメントを指したままになるため、コンパクションの後は取得し直すこと。
+   * 置き換えた元のセグメントは削除される。`snapshot()` を閉じるまでは、その一覧が
+   * 保持している読み取りロックにより削除が待たされる。読み終わったら一覧を閉じること。
+   * 閉じた後に古い File を読むと失敗する。
    *
    * リテンションで期限切れになった入力はドロップの対象とし、残りをまとめる。I/O の失敗で
    * 処理を続けられない場合はリジェクトする。
@@ -559,56 +577,70 @@ export class Store {
   /** 確定済みのセグメントの一覧を取得する */
   async snapshot(): Promise<Snapshot> {
     this.#ensureOpen();
-    const value = await this.#request({ type: "snapshot" });
-    this.#ensureOpen();
-    if (value.kind !== "snapshot") {
-      throw new Error(`unexpected response: expected snapshot, actual=${value.kind}`);
-    }
-    // 内部のパスは公開せず、取得したセグメントとファイルの対応だけをこの一覧の中で持つ
-    const paths = new Map<SegmentInfo, string>();
-    let closed = false;
-    const ensureOpen = (): void => {
+    // 一覧を取得する前に読み取りロックを取る。取得中にコンパクションがファイルを
+    // 削除しないようにするためである
+    const release = await acquireReadLock(this.#snapshotLock);
+    this.#snapshotReleases.add(release);
+    try {
+      const value = await this.#request({ type: "snapshot" });
       this.#ensureOpen();
-      if (closed) {
-        throw new Error("snapshot is closed");
+      if (value.kind !== "snapshot") {
+        throw new Error(`unexpected response: expected snapshot, actual=${value.kind}`);
       }
-    };
-    const segments: SegmentInfo[] = value.segments.map((segment) => {
-      const info: SegmentInfo = {
-        id: `${segment.table}/${segment.partitionStartMs}/${segment.sequence}-${segment.lastSequence}`,
-        table: segment.table,
-        partitionMs: segment.partitionMs,
-        partitionStartMs: segment.partitionStartMs,
-        sequence: segment.sequence,
-        lastSequence: segment.lastSequence,
-        bytes: segment.bytes,
-        rows: segment.rows,
+      // 内部のパスは公開せず、取得したセグメントとファイルの対応だけをこの一覧の中で持つ
+      const paths = new Map<SegmentInfo, string>();
+      let closed = false;
+      const ensureOpen = (): void => {
+        this.#ensureOpen();
+        if (closed) {
+          throw new Error("snapshot is closed");
+        }
       };
-      paths.set(info, segment.path);
-      return info;
-    });
-    return {
-      segments,
-      getFile: async (segment: SegmentInfo): Promise<File> => {
-        ensureOpen();
-        const path = paths.get(segment);
-        if (path === undefined) {
-          throw new Error(`unknown segment: id=${JSON.stringify(segment.id)}`);
-        }
-        // ディレクトリ名を再解決せず、元のストアを所有するワーカーに取得を依頼する
-        const reply = await this.#request({ type: "getFile", path });
-        ensureOpen();
-        if (reply.kind !== "file") {
-          throw new Error(`unexpected response: expected file, actual=${reply.kind}`);
-        }
-        return reply.file;
-      },
-      close(): Promise<void> {
-        closed = true;
-        paths.clear();
-        return Promise.resolve();
-      },
-    };
+      const segments: SegmentInfo[] = value.segments.map((segment) => {
+        const info: SegmentInfo = {
+          id: `${segment.table}/${segment.partitionStartMs}/${segment.sequence}-${segment.lastSequence}`,
+          table: segment.table,
+          partitionMs: segment.partitionMs,
+          partitionStartMs: segment.partitionStartMs,
+          sequence: segment.sequence,
+          lastSequence: segment.lastSequence,
+          bytes: segment.bytes,
+          rows: segment.rows,
+        };
+        paths.set(info, segment.path);
+        return info;
+      });
+      return {
+        segments,
+        getFile: async (segment: SegmentInfo): Promise<File> => {
+          ensureOpen();
+          const path = paths.get(segment);
+          if (path === undefined) {
+            throw new Error(`unknown segment: id=${JSON.stringify(segment.id)}`);
+          }
+          // ディレクトリ名を再解決せず、元のストアを所有するワーカーに取得を依頼する
+          const reply = await this.#request({ type: "getFile", path });
+          ensureOpen();
+          if (reply.kind !== "file") {
+            throw new Error(`unexpected response: expected file, actual=${reply.kind}`);
+          }
+          return reply.file;
+        },
+        close: async (): Promise<void> => {
+          if (closed) {
+            return;
+          }
+          closed = true;
+          paths.clear();
+          this.#snapshotReleases.delete(release);
+          await release();
+        },
+      };
+    } catch (error) {
+      this.#snapshotReleases.delete(release);
+      await release();
+      throw error;
+    }
   }
 
   /**
@@ -631,6 +663,11 @@ export class Store {
 
   /** ワーカーがこのタブを切り離すまで待つ */
   async #close(): Promise<void> {
+    // 閉じていない一覧の読み取りロックを解放する。一覧を閉じ忘れたままストアを閉じても、
+    // ほかのタブのコンパクションとリテンションを妨げないようにする
+    const releases = [...this.#snapshotReleases];
+    this.#snapshotReleases.clear();
+    await Promise.allSettled(releases.map((release) => release()));
     try {
       await this.#request({ type: "close" });
     } finally {

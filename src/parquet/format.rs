@@ -271,14 +271,17 @@ pub(crate) fn write_file_metadata(
         writer.field_i32(5, to_i32(fields.len()));
     }
     writer.end_struct();
-    for field in fields {
+    for (index, field) in fields.iter().enumerate() {
         let repetition = if field.is_nullable() {
             REPETITION_OPTIONAL
         } else {
             REPETITION_REQUIRED
         };
+        // Iceberg のスキーマは field ID でカラムを識別する。Parquet 側にも同じ ID を
+        // 書いておき、名前が変わってもカラムを対応付けられるようにする
+        let field_id = to_i32(index + 1);
         if field.data_type() == DataType::Variant {
-            write_variant_schema(&mut writer, field.name(), repetition);
+            write_variant_schema(&mut writer, field.name(), repetition, field_id);
             continue;
         }
         writer.begin_struct();
@@ -288,10 +291,18 @@ pub(crate) fn write_file_metadata(
         writer.field_i32(3, repetition);
         // 4: required string name
         writer.field_binary(4, field.name().as_bytes());
+        // 9: optional i32 field_id
+        // 6: optional ConvertedType converted_type
+        // logicalType を解釈しない古い Reader のために両方を書く
         if field.data_type() == DataType::String {
-            // 6: optional ConvertedType converted_type
-            // logicalType を解釈しない古い Reader のために両方を書く
             writer.field_i32(6, CONVERTED_TYPE_UTF8);
+        }
+        if field.data_type() == DataType::Timestamp {
+            writer.field_i32(6, CONVERTED_TYPE_TIMESTAMP_MICROS);
+        }
+        // 9: optional i32 field_id
+        writer.field_i32(9, field_id);
+        if field.data_type() == DataType::String {
             // 10: optional LogicalType logicalType
             writer.field_struct(10);
             {
@@ -302,9 +313,6 @@ pub(crate) fn write_file_metadata(
             writer.end_struct();
         }
         if field.data_type() == DataType::Timestamp {
-            // 6: optional ConvertedType converted_type
-            // logicalType を解釈しない古い Reader のために両方を書く
-            writer.field_i32(6, CONVERTED_TYPE_TIMESTAMP_MICROS);
             // 10: optional LogicalType logicalType
             writer.field_struct(10);
             {
@@ -512,7 +520,7 @@ fn write_column_chunk(
 ///
 /// 根拠: Apache Parquet Format の VariantEncoding.md "Variant in Parquet" と、
 /// `parquet.thrift` の `LogicalType` / `VariantType`。
-fn write_variant_schema(writer: &mut ThriftWriter<'_>, name: &str, repetition: i32) {
+fn write_variant_schema(writer: &mut ThriftWriter<'_>, name: &str, repetition: i32, field_id: i32) {
     writer.begin_struct();
     {
         // グループの要素は type を持たない
@@ -522,6 +530,8 @@ fn write_variant_schema(writer: &mut ThriftWriter<'_>, name: &str, repetition: i
         writer.field_binary(4, name.as_bytes());
         // 5: optional i32 num_children
         writer.field_i32(5, to_i32(VARIANT_CHILDREN.len()));
+        // 9: optional i32 field_id
+        writer.field_i32(9, field_id);
         // 10: optional LogicalType logicalType
         writer.field_struct(10);
         {
@@ -693,6 +703,7 @@ struct SchemaElement {
     name: String,
     num_children: Option<i32>,
     converted_type: Option<i32>,
+    field_id: Option<i32>,
     logical_type: Option<LogicalType>,
 }
 
@@ -815,6 +826,7 @@ fn read_schema_element(reader: &mut ThriftReader<'_>) -> Result<SchemaElement, E
         name: String::new(),
         num_children: None,
         converted_type: None,
+        field_id: None,
         logical_type: None,
     };
     let mut has_name = false;
@@ -837,12 +849,14 @@ fn read_schema_element(reader: &mut ThriftReader<'_>) -> Result<SchemaElement, E
             5 => element.num_children = Some(reader.i32(field_type)?),
             // 6: optional ConvertedType converted_type
             6 => element.converted_type = Some(reader.i32(field_type)?),
+            // 9: optional i32 field_id
+            9 => element.field_id = Some(reader.i32(field_type)?),
             // 10: optional LogicalType logicalType
             10 => {
                 reader.field_struct(field_type)?;
                 element.logical_type = Some(read_logical_type(reader)?);
             }
-            // type_length、scale、precision、field_id などは書かない
+            // type_length、scale、precision などは書かない
             _ => {
                 return Err(unsupported(
                     "schema has a field this reader does not support",
@@ -907,11 +921,21 @@ fn build_schema(elements: &[SchemaElement]) -> Result<Schema, Error> {
         .ok_or_else(|| invalid("schema root has no child count"))?;
 
     let mut fields = Vec::new();
+    let mut field_ids = Vec::new();
     for _ in 0..columns {
         let Some((element, tail)) = rest.split_first() else {
             return Err(invalid("schema has fewer elements than its child count"));
         };
         rest = tail;
+        if let Some(field_id) = element.field_id {
+            if field_id <= 0 {
+                return Err(invalid("schema field id is not positive"));
+            }
+            if field_ids.contains(&field_id) {
+                return Err(invalid("schema field id is duplicated"));
+            }
+            field_ids.push(field_id);
+        }
         let nullable = nullable(element)?;
         let data_type = if element.num_children.is_some() {
             // グループは、VARIANT 論理型を付けた、必須の metadata と value だけを持つものに限る

@@ -27,10 +27,24 @@ async function walk(
   for await (const [name, handle] of directory.entries()) {
     const path = `${prefix}${name}`;
     if (handle.kind === "directory") {
-      await walk(handle, `${path}/`, files);
+      try {
+        await walk(handle, `${path}/`, files);
+      } catch (error) {
+        // 列挙中に削除されたディレクトリは、一覧に含めない
+        if (!(error instanceof DOMException && error.name === "NotFoundError")) {
+          throw error;
+        }
+      }
     } else {
-      const file = await handle.getFile();
-      files.push({ path, size: file.size });
+      try {
+        const file = await handle.getFile();
+        files.push({ path, size: file.size });
+      } catch (error) {
+        // 列挙中に削除されたファイルは、一覧に含めない
+        if (!(error instanceof DOMException && error.name === "NotFoundError")) {
+          throw error;
+        }
+      }
     }
   }
 }

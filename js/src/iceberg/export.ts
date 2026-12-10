@@ -11,13 +11,16 @@
 // パスの組み立ては src/partition_path.rs と同じ規則を、実験用にここへ写している。
 // 本体では、エンジンが持つパスをそのまま渡せるようにするべきである。
 
+import type { JsonSchema } from "../json-types.ts";
 import { numRows } from "../parquet/index.ts";
 import type { Schema } from "../schema.ts";
 import type { SegmentInfo, Snapshot } from "../store.ts";
 import { writeManifest, writeManifestList } from "./manifest.ts";
 import type { ManifestDataFile } from "./manifest.ts";
 import { buildTableMetadata } from "./metadata.ts";
-import { buildIcebergSchema, buildNameMapping } from "./schema.ts";
+import type { PartitionField } from "./metadata.ts";
+import { buildIcebergJsonSchema, buildIcebergSchema } from "./schema.ts";
+import type { IcebergSchema } from "./schema.ts";
 
 /** Iceberg の metadata を組み立てるときに渡す内容 */
 export interface BuildIcebergOptions {
@@ -33,6 +36,26 @@ export interface BuildIcebergOptions {
   readonly version?: number;
 }
 
+/** JSON テーブルの Iceberg メタデータを組み立てるときに渡す内容 */
+export interface BuildIcebergJsonOptions {
+  /** ストアの OPFS 上のディレクトリ名 */
+  readonly directory: string;
+  /** テーブルの名前 */
+  readonly table: string;
+  /** JSON テーブルのスキーマ */
+  readonly jsonSchema: JsonSchema;
+  /** 組み立ての対象にするスナップショット */
+  readonly snapshot: Snapshot;
+  /** メタデータのバージョン。省略した場合は 1 にする */
+  readonly version?: number;
+}
+
+/** パーティションを表すカラムの名前 */
+const PARTITION_COLUMN_NAME = "_ake_partition_start_ms";
+
+/** パーティション自体の field ID。partition spec の field ID と揃える */
+const PARTITION_FIELD_ID = 1000;
+
 /** Iceberg のデータファイル 1 つ分の情報 */
 export interface IcebergDataFile {
   /** Iceberg のメタデータに書く場所。opfs:// で始まる */
@@ -43,6 +66,8 @@ export interface IcebergDataFile {
   readonly sizeInBytes: bigint;
   /** ファイルの行数 */
   readonly recordCount: bigint;
+  /** パーティションの開始時刻 (エポックミリ秒) */
+  readonly partitionStartMs: number;
   /** DuckDB-Wasm に登録する File。OPFS から取得したスナップショットである */
   readonly file: File;
 }
@@ -95,7 +120,7 @@ function formatSequence(sequence: bigint): string {
  * パスの規則は src/partition_path.rs の segment_path() と同じである。コンパクションで
  * まとめたセグメントは、まとめた範囲をファイル名に持つ。
  */
-function segmentPathOf(segment: SegmentInfo): string {
+export function segmentRelativePathOf(segment: SegmentInfo): string {
   const first = formatSequence(segment.sequence);
   const last = formatSequence(segment.lastSequence);
   const name =
@@ -112,9 +137,17 @@ function randomSnapshotId(): number {
   return id === 0 ? 1 : id;
 }
 
-/** スナップショットのセグメントから Iceberg のメタデータを組み立てる */
-export async function buildIcebergTable(options: BuildIcebergOptions): Promise<IcebergTableData> {
-  const version = options.version ?? 1;
+/** Iceberg のスキーマとスナップショットからメタデータを組み立てる */
+interface BuildFromSchemaOptions {
+  readonly directory: string;
+  readonly table: string;
+  readonly snapshot: Snapshot;
+  readonly version: number;
+  readonly formatVersion: 2 | 3;
+  readonly icebergSchema: IcebergSchema;
+}
+
+async function buildFromSchema(options: BuildFromSchemaOptions): Promise<IcebergTableData> {
   const segments = options.snapshot.segments
     .filter((segment) => segment.table === options.table)
     .toSorted((left, right) => {
@@ -132,12 +165,13 @@ export async function buildIcebergTable(options: BuildIcebergOptions): Promise<I
     const file = await options.snapshot.getFile(segment);
     // 起動時に復旧したセグメントは行数が分からない。Parquet の Footer から読む
     const recordCount = segment.rows ?? BigInt(await numRows(file));
-    const relativePath = segmentPathOf(segment);
+    const relativePath = segmentRelativePathOf(segment);
     dataFiles.push({
       path: `opfs://${options.directory}/${relativePath}`,
       relativePath,
       sizeInBytes: segment.bytes,
       recordCount,
+      partitionStartMs: segment.partitionStartMs,
       file,
     });
   }
@@ -145,6 +179,7 @@ export async function buildIcebergTable(options: BuildIcebergOptions): Promise<I
     path: file.path,
     sizeInBytes: file.sizeInBytes,
     recordCount: file.recordCount,
+    partitionStartMs: BigInt(file.partitionStartMs),
   }));
   const rowCount = dataFiles.reduce((total, file) => total + file.recordCount, 0n);
 
@@ -153,28 +188,64 @@ export async function buildIcebergTable(options: BuildIcebergOptions): Promise<I
   const tableUuid = crypto.randomUUID();
   const tableLocation = `opfs://${options.directory}/tables/${options.table}`;
   const manifestFileName = `${tableUuid}-m0.avro`;
-  const manifestListFileName = `snap-${snapshotId}-${version}-${tableUuid}.avro`;
-  const metadataFileName = `v${version}.metadata.json`;
+  const manifestListFileName = `snap-${snapshotId}-${options.version}-${tableUuid}.avro`;
+  const metadataFileName = `v${options.version}.metadata.json`;
   const manifestPath = `${tableLocation}/metadata/${manifestFileName}`;
   const manifestListPath = `${tableLocation}/metadata/${manifestListFileName}`;
 
-  const icebergSchema = buildIcebergSchema(options.schema);
-  const nameMapping = buildNameMapping(options.schema);
+  const partitionColumnId = options.icebergSchema.fields.length + 1;
+  const icebergSchema: IcebergSchema = {
+    ...options.icebergSchema,
+    fields: [
+      ...options.icebergSchema.fields,
+      {
+        id: partitionColumnId,
+        name: PARTITION_COLUMN_NAME,
+        required: false,
+        type: "long",
+      },
+    ],
+  };
+  const partitionField: PartitionField = {
+    sourceId: partitionColumnId,
+    fieldId: PARTITION_FIELD_ID,
+    name: PARTITION_COLUMN_NAME,
+  };
+  const partitionSpec = {
+    "spec-id": 0,
+    fields: [
+      {
+        "source-id": partitionField.sourceId,
+        "field-id": partitionField.fieldId,
+        name: partitionField.name,
+        transform: "identity",
+      },
+    ],
+  };
+  // Parquet の field ID と Iceberg の field ID を名前で対応付ける
+  const nameMapping = JSON.stringify(
+    icebergSchema.fields.map((field) => ({
+      "field-id": field.id,
+      names: [field.name],
+    })),
+  );
 
   const manifestBytes = writeManifest({
     schema: JSON.stringify(icebergSchema),
-    partitionSpec: "[]",
+    partitionSpec: JSON.stringify(partitionSpec),
     snapshotId,
-    sequenceNumber: version,
+    sequenceNumber: options.version,
     files: manifestFiles,
+    formatVersion: options.formatVersion,
   });
   const manifestListBytes = writeManifestList({
     snapshotId,
-    sequenceNumber: version,
+    sequenceNumber: options.version,
     manifestPath,
     manifestLength: manifestBytes.length,
     fileCount: manifestFiles.length,
     rowCount,
+    formatVersion: options.formatVersion,
   });
   const metadataBytes = new TextEncoder().encode(
     JSON.stringify(
@@ -184,11 +255,13 @@ export async function buildIcebergTable(options: BuildIcebergOptions): Promise<I
         schema: icebergSchema,
         nameMapping,
         snapshotId,
-        sequenceNumber: version,
+        sequenceNumber: options.version,
         timestampMs,
         manifestListPath,
         files: manifestFiles,
         rowCount,
+        partitionField,
+        formatVersion: options.formatVersion,
       }),
       undefined,
       2,
@@ -197,7 +270,7 @@ export async function buildIcebergTable(options: BuildIcebergOptions): Promise<I
 
   return {
     tablePath: tableLocation,
-    version,
+    version: options.version,
     metadataPath: `${tableLocation}/metadata/${metadataFileName}`,
     manifestListPath,
     manifestPath,
@@ -206,6 +279,30 @@ export async function buildIcebergTable(options: BuildIcebergOptions): Promise<I
     manifestBytes,
     dataFiles,
   };
+}
+
+/** スカラーカラムのテーブルから Iceberg のメタデータを組み立てる */
+export function buildIcebergTable(options: BuildIcebergOptions): Promise<IcebergTableData> {
+  return buildFromSchema({
+    directory: options.directory,
+    table: options.table,
+    snapshot: options.snapshot,
+    version: options.version ?? 1,
+    formatVersion: 2,
+    icebergSchema: buildIcebergSchema(options.schema),
+  });
+}
+
+/** JSON テーブルから Iceberg v3 のメタデータを組み立てる */
+export function buildIcebergJsonTable(options: BuildIcebergJsonOptions): Promise<IcebergTableData> {
+  return buildFromSchema({
+    directory: options.directory,
+    table: options.table,
+    snapshot: options.snapshot,
+    version: options.version ?? 1,
+    formatVersion: 3,
+    icebergSchema: buildIcebergJsonSchema(options.jsonSchema),
+  });
 }
 
 /** OPFS にファイルを書く */

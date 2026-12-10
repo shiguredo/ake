@@ -65,11 +65,20 @@ export interface EngineStartResult {
   readonly startupExpiryCandidates: StartupExpiryCandidates;
 }
 
+/**
+ * ファイルの削除を、読み取り中のスナップショットと排他にする関数
+ *
+ * 共有ロックを保持している読み取りがある間は、関数は削除を待つ。渡された操作の中で
+ * 排他ロックを保持し、操作が終わってから解放する。
+ */
+export type DeleteGuard = (operation: () => Promise<void>) => Promise<void>;
+
 /** エンジンとストレージをつなぎ、I/O を順に実行するクラス */
 export class EngineRunner {
   readonly #engine: AkeEngine;
   readonly #storage: StorageBackend;
   readonly #listener: EngineListener;
+  readonly #deleteGuard: DeleteGuard;
   /** コミットの ID ごとの、完了を待っている Promise */
   readonly #commits = new Map<bigint, CommitWaiter>();
   /** 進行中のコンパクションの結末を待っている Promise */
@@ -89,10 +98,16 @@ export class EngineRunner {
   /** 閉じる処理を開始したら、その結果を後から呼び出した処理とも共有する */
   #closing: Promise<void> | undefined;
 
-  private constructor(engine: AkeEngine, storage: StorageBackend, listener: EngineListener) {
+  private constructor(
+    engine: AkeEngine,
+    storage: StorageBackend,
+    listener: EngineListener,
+    deleteGuard: DeleteGuard,
+  ) {
     this.#engine = engine;
     this.#storage = storage;
     this.#listener = listener;
+    this.#deleteGuard = deleteGuard;
   }
 
   /**
@@ -105,13 +120,14 @@ export class EngineRunner {
     storage: StorageBackend,
     options: EngineOptions,
     listener: EngineListener,
+    deleteGuard: DeleteGuard = (operation) => operation(),
   ): Promise<EngineStartResult> {
     const holder: { runner: EngineRunner | undefined } = { runner: undefined };
     try {
       const engine = await AkeEngine.create(wasm, options, (message) => {
         holder.runner?.fail(new Error(`wasm panicked: ${message}`));
       });
-      const runner = new EngineRunner(engine, storage, listener);
+      const runner = new EngineRunner(engine, storage, listener, deleteGuard);
       holder.runner = runner;
       await runner.pump();
       if (runner.#fatal !== undefined) {
@@ -452,11 +468,15 @@ export class EngineRunner {
         return;
       }
       case "delete": {
-        await this.#storage.delete(action.path);
+        await this.#deleteGuard(async () => {
+          await this.#storage.delete(action.path);
+        });
         return;
       }
       case "deleteDirectory": {
-        await this.#storage.deleteDirectory(action.path);
+        await this.#deleteGuard(async () => {
+          await this.#storage.deleteDirectory(action.path);
+        });
       }
     }
   }
