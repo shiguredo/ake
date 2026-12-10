@@ -94,7 +94,7 @@ test("Iceberg の仮想 FS 読み取りを一通り検証する", async ({ page,
   assert.equal(withoutLease.details["inputsDeleted"], true);
   // リースなしで削除すると、登録済みの File は読めなくなる
   assert.equal(withoutLease.details["v1Invalidated"], true);
-  assert.match(String(withoutLease.details["v1Error"]), /NotFoundError/u);
+  assert.match(String(withoutLease.details["v1Error"]), /NotFoundError|NS_ERROR_FILE_NOT_FOUND/u);
   assert.equal(withoutLease.details["v2Count"], 6);
   assert.equal(withoutLease.details["v2Total"], 28);
   assert.equal(withoutLease.details["v2DataFiles"], 1);
