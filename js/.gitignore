@@ -1,5 +1,5 @@
-# Dependencies
-node_modules/
+# 依存。作業用のシンボリックリンクも無視できるよう、末尾にスラッシュを付けない
+node_modules
 
 # Build output
 dist/
