@@ -8,6 +8,17 @@
 - 設計変更も積極的に行う
 - 間違いを認めよりよい修正をする
 
+## Iceberg 前提
+
+- Ake はブラウザで動く Apache Iceberg 対応ストレージエンジンである
+- Parquet のデータファイルは OPFS に保存する
+- Iceberg の metadata.json、manifest、manifest list、カタログは IndexedDB に保存する
+- 公開 API の Store は IcebergStore であり、commit はカタログの更新まで行う
+- 低レベル API の RawStore は `@shiguredo/ake/api` に置く
+- カタログを可視性の正本とし、未公開のセグメントを snapshot に出さない
+- スナップショットの読み取り中は、コンパクションと GC の削除を待たせる
+- Iceberg v2 / v3、field ID、identity partition、VARIANT に対応する
+
 ## 追記専用
 
 - Ake は追記専用エンジンである
