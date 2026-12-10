@@ -1666,6 +1666,7 @@ async function autoMaintenanceScenario(): Promise<Record<string, unknown>> {
 
     const snapshot = await store.snapshot();
     try {
+      segments = snapshot.segments.filter((segment) => segment.table === BASIC_TABLE).length;
       const record = snapshot.records.get(BASIC_TABLE);
       if (record === undefined) {
         throw new Error("カタログにテーブルのレコードがない");
