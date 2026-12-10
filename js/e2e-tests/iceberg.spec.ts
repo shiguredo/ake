@@ -214,14 +214,16 @@ test("Iceberg の仮想 FS 読み取りを一通り検証する", async ({ page,
     assert.equal(autoMaintenance.details["total"], 91);
   }
 
-  const crashGc = scenarioOf(results, "crash_gc_open");
-  assertSucceeded(crashGc);
-  // 起動前の GC で未公開ファイルが消え、公開済みのデータだけが復旧する
-  assert.equal(crashGc.details["filesBeforeOpen"], 2);
-  assert.equal(crashGc.details["filesAfterOpen"], 1);
-  assert.equal(crashGc.details["segments"], 1);
-  assert.equal(crashGc.details["count"], 3);
-  assert.equal(crashGc.details["total"], 8);
+  if (browserName !== "firefox") {
+    const crashGc = scenarioOf(results, "crash_gc_open");
+    assertSucceeded(crashGc);
+    // 起動前の GC で未公開ファイルが消え、公開済みのデータだけが復旧する
+    assert.equal(crashGc.details["filesBeforeOpen"], 2);
+    assert.equal(crashGc.details["filesAfterOpen"], 1);
+    assert.equal(crashGc.details["segments"], 1);
+    assert.equal(crashGc.details["count"], 3);
+    assert.equal(crashGc.details["total"], 8);
+  }
 
   const jsonVariant = scenarioOf(results, "json_variant");
   assertSucceeded(jsonVariant);

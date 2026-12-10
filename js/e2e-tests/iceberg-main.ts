@@ -1995,6 +1995,7 @@ const CONCURRENT_RAW_STORE_SCENARIO_NAMES: ReadonlySet<string> = new Set([
   "catalog_compaction",
   "snapshot_expiry",
   "crash_rewrite",
+  "crash_gc_open",
   "auto_maintenance",
 ]);
 
