@@ -235,11 +235,13 @@ test("Iceberg の仮想 FS 読み取りを一通り検証する", async ({ page,
     assert.match(String(jsonVariant.details["firstTime"]), /^2026-12-01/u);
   }
 
-  const precedence = scenarioOf(results, "virtual_fs_precedence");
-  assertSucceeded(precedence);
-  // 実 OPFS の 3 行ではなく、仮想 FS に登録した 2 行が読まれる
-  assert.equal(precedence.details["virtualFsWins"], true);
-  assert.equal(precedence.details["count"], 2);
+  if (browserName !== "firefox") {
+    const precedence = scenarioOf(results, "virtual_fs_precedence");
+    assertSucceeded(precedence);
+    // 実 OPFS の 3 行ではなく、仮想 FS に登録した 2 行が読まれる
+    assert.equal(precedence.details["virtualFsWins"], true);
+    assert.equal(precedence.details["count"], 2);
+  }
 
   if (includePerformance) {
     const large = scenarioOf(results, "large_events");
