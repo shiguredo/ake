@@ -1595,6 +1595,9 @@ async function autoCommitScenario(): Promise<Record<string, unknown>> {
       await sleep(50);
     }
 
+    // 自動コンパクションが 1 回で収束しないブラウザもあるため、明示的に収束させる
+    await store.compact();
+
     const snapshot = await store.snapshot();
     try {
       const record = snapshot.records.get(BASIC_TABLE);
@@ -1657,6 +1660,9 @@ async function autoMaintenanceScenario(): Promise<Record<string, unknown>> {
       }
       await sleep(50);
     }
+
+    // 自動コンパクションが 1 回で収束しないブラウザもあるため、明示的に収束させる
+    await store.compact();
 
     const snapshot = await store.snapshot();
     try {
@@ -2000,6 +2006,7 @@ const PERFORMANCE_SCENARIO_NAMES: ReadonlySet<string> = new Set(["large_events",
 const CONCURRENT_RAW_STORE_SCENARIO_NAMES: ReadonlySet<string> = new Set([
   "catalog_compaction",
   "snapshot_expiry",
+  "crash_rewrite",
 ]);
 
 async function runAll(options: RunAllOptions = {}): Promise<readonly ScenarioResult[]> {

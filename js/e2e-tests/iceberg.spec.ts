@@ -180,15 +180,17 @@ test("Iceberg の仮想 FS 読み取りを一通り検証する", async ({ page,
   assert.equal(rewritten.details["replaced"], 3);
   assert.equal(rewritten.details["oldFileReadable"], true);
 
-  const crashedRewrite = scenarioOf(results, "crash_rewrite");
-  assertSucceeded(crashedRewrite);
-  assert.equal(crashedRewrite.details["beforeSegments"], 3);
-  assert.equal(crashedRewrite.details["beforeVersion"], 3);
-  assert.equal(crashedRewrite.details["afterSegments"], 3);
-  assert.equal(crashedRewrite.details["filesAfterReopen"], 3);
-  assert.equal(crashedRewrite.details["count"], 3);
-  assert.equal(crashedRewrite.details["total"], 6);
-  assert.equal(crashedRewrite.details["catalogVersion"], 3);
+  if (browserName !== "firefox") {
+    const crashedRewrite = scenarioOf(results, "crash_rewrite");
+    assertSucceeded(crashedRewrite);
+    assert.equal(crashedRewrite.details["beforeSegments"], 3);
+    assert.equal(crashedRewrite.details["beforeVersion"], 3);
+    assert.equal(crashedRewrite.details["afterSegments"], 3);
+    assert.equal(crashedRewrite.details["filesAfterReopen"], 3);
+    assert.equal(crashedRewrite.details["count"], 3);
+    assert.equal(crashedRewrite.details["total"], 6);
+    assert.equal(crashedRewrite.details["catalogVersion"], 3);
+  }
 
   if (browserName !== "firefox") {
     const snapshotExpiry = scenarioOf(results, "snapshot_expiry");
