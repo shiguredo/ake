@@ -36,8 +36,12 @@ test("Iceberg の仮想 FS 読み取りを一通り検証する", async ({ page,
   await page.waitForFunction(() => typeof window.icebergExperiment === "object");
 
   const results = await page.evaluate(
-    (include) => window.icebergExperiment.runAll({ includePerformance: include }),
-    includePerformance,
+    (args) =>
+      window.icebergExperiment.runAll({
+        includePerformance: args.includePerformance,
+        browserName: args.browserName,
+      }),
+    { includePerformance, browserName },
   );
   const basic = scenarioOf(results, "basic");
   assertSucceeded(basic);
@@ -122,22 +126,27 @@ test("Iceberg の仮想 FS 読み取りを一通り検証する", async ({ page,
   assert.equal(gc.details["count"], 3);
   assert.equal(gc.details["total"], 8);
 
-  const catalogCompaction = scenarioOf(results, "catalog_compaction");
-  assertSucceeded(catalogCompaction);
-  assert.equal(catalogCompaction.details["beforeSegments"], 3);
-  assert.equal(catalogCompaction.details["afterSegments"], 1);
-  assert.equal(catalogCompaction.details["compacted"], 1);
-  assert.equal(catalogCompaction.details["replaced"], 3);
-  assert.equal(catalogCompaction.details["count"], 3);
-  assert.equal(catalogCompaction.details["total"], 6);
-  assert.equal(catalogCompaction.details["dataFiles"], 1);
-  assert.equal(catalogCompaction.details["catalogVersion"], 4);
-  assert.equal(catalogCompaction.details["oldCatalogVersion"], 3);
-  assert.equal(catalogCompaction.details["oldDataFiles"], 3);
-  assert.equal(catalogCompaction.details["oldCount"], 3);
-  assert.equal(catalogCompaction.details["oldTotal"], 6);
-  assert.equal(catalogCompaction.details["afterFiles"], 4);
-  assert.match(String(catalogCompaction.details["hiddenCompactionError"]), /unpublished segments/u);
+  if (browserName !== "firefox") {
+    const catalogCompaction = scenarioOf(results, "catalog_compaction");
+    assertSucceeded(catalogCompaction);
+    assert.equal(catalogCompaction.details["beforeSegments"], 3);
+    assert.equal(catalogCompaction.details["afterSegments"], 1);
+    assert.equal(catalogCompaction.details["compacted"], 1);
+    assert.equal(catalogCompaction.details["replaced"], 3);
+    assert.equal(catalogCompaction.details["count"], 3);
+    assert.equal(catalogCompaction.details["total"], 6);
+    assert.equal(catalogCompaction.details["dataFiles"], 1);
+    assert.equal(catalogCompaction.details["catalogVersion"], 4);
+    assert.equal(catalogCompaction.details["oldCatalogVersion"], 3);
+    assert.equal(catalogCompaction.details["oldDataFiles"], 3);
+    assert.equal(catalogCompaction.details["oldCount"], 3);
+    assert.equal(catalogCompaction.details["oldTotal"], 6);
+    assert.equal(catalogCompaction.details["afterFiles"], 4);
+    assert.match(
+      String(catalogCompaction.details["hiddenCompactionError"]),
+      /unpublished segments/u,
+    );
+  }
 
   const autoCompaction = scenarioOf(results, "catalog_auto_compaction");
   assertSucceeded(autoCompaction);
@@ -177,17 +186,19 @@ test("Iceberg の仮想 FS 読み取りを一通り検証する", async ({ page,
   assert.equal(crashedRewrite.details["total"], 6);
   assert.equal(crashedRewrite.details["catalogVersion"], 3);
 
-  const snapshotExpiry = scenarioOf(results, "snapshot_expiry");
-  assertSucceeded(snapshotExpiry);
-  assert.equal(snapshotExpiry.details["currentVersion"], 6);
-  assert.equal(snapshotExpiry.details["expired3"], true);
-  assert.equal(snapshotExpiry.details["expired4"], true);
-  assert.equal(snapshotExpiry.details["retained5"], 5);
-  assert.equal(snapshotExpiry.details["parquetFiles"], 3);
-  assert.equal(snapshotExpiry.details["currentCount"], 4);
-  assert.equal(snapshotExpiry.details["currentTotal"], 10);
-  assert.equal(snapshotExpiry.details["oldCount"], 4);
-  assert.equal(snapshotExpiry.details["oldTotal"], 10);
+  if (browserName !== "firefox") {
+    const snapshotExpiry = scenarioOf(results, "snapshot_expiry");
+    assertSucceeded(snapshotExpiry);
+    assert.equal(snapshotExpiry.details["currentVersion"], 6);
+    assert.equal(snapshotExpiry.details["expired3"], true);
+    assert.equal(snapshotExpiry.details["expired4"], true);
+    assert.equal(snapshotExpiry.details["retained5"], 5);
+    assert.equal(snapshotExpiry.details["parquetFiles"], 3);
+    assert.equal(snapshotExpiry.details["currentCount"], 4);
+    assert.equal(snapshotExpiry.details["currentTotal"], 10);
+    assert.equal(snapshotExpiry.details["oldCount"], 4);
+    assert.equal(snapshotExpiry.details["oldTotal"], 10);
+  }
 
   const autoMaintenance = scenarioOf(results, "auto_maintenance");
   assertSucceeded(autoMaintenance);

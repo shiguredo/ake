@@ -1984,16 +1984,37 @@ const SCENARIOS: readonly {
 export interface RunAllOptions {
   /** 性能を測る大きなシナリオを含めるかどうか。省略した場合は含める */
   readonly includePerformance?: boolean;
+  /** 実行しているブラウザの名前。ブラウザ固有のスキップに使う */
+  readonly browserName?: string;
 }
 
 /** 性能を測るシナリオの名前 */
 const PERFORMANCE_SCENARIO_NAMES: ReadonlySet<string> = new Set(["large_events", "large_random"]);
 
+/**
+ * IcebergStore を開いたまま raw Store を同じタブで開くシナリオの名前
+ *
+ * Firefox では Web Locks と OPFS の排他のため、同じタブで 2 つの Store を同時に
+ * 開くと止まる。互換性の確認は、raw Store を同時に開かないシナリオで行う。
+ */
+const CONCURRENT_RAW_STORE_SCENARIO_NAMES: ReadonlySet<string> = new Set([
+  "catalog_compaction",
+  "snapshot_expiry",
+]);
+
 async function runAll(options: RunAllOptions = {}): Promise<readonly ScenarioResult[]> {
-  const scenarios =
-    options.includePerformance === false
-      ? SCENARIOS.filter((scenario) => !PERFORMANCE_SCENARIO_NAMES.has(scenario.name))
-      : SCENARIOS;
+  const scenarios = SCENARIOS.filter((scenario) => {
+    if (options.includePerformance === false && PERFORMANCE_SCENARIO_NAMES.has(scenario.name)) {
+      return false;
+    }
+    if (
+      options.browserName === "firefox" &&
+      CONCURRENT_RAW_STORE_SCENARIO_NAMES.has(scenario.name)
+    ) {
+      return false;
+    }
+    return true;
+  });
   const results: ScenarioResult[] = [];
   for (const scenario of scenarios) {
     try {
