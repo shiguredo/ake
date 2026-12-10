@@ -21,7 +21,7 @@ Ake (#CC543A) は、ブラウザで動作する [Apache Iceberg](https://iceberg
 ## 特徴
 
 - Apache Iceberg
-  - Iceberg v2 / v3 に対応する
+  - Iceberg v3 に対応する
   - field ID と identity partition に対応する
   - VARIANT を Iceberg v3 の variant として保存する
   - 一定間隔で自動的にスナップショットを公開する

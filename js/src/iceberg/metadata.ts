@@ -1,6 +1,6 @@
 // Iceberg のテーブルメタデータ (metadata.json) を組み立てる。
 //
-// 根拠: Apache Iceberg Table Spec の "Table Metadata" 節。バージョン 2 のテーブルとして、
+// 根拠: Apache Iceberg Table Spec の "Table Metadata" 節。バージョン 3 のテーブルとして、
 // スナップショットを 1 つだけ持つ。履歴は持たないため、ake の一覧から作り直せる。
 // 仕様はバージョン付きだが、将来変更される可能性はある。
 
@@ -41,8 +41,8 @@ export interface TableMetadataInput {
   readonly rowCount: bigint;
   /** identity partition の定義 */
   readonly partitionField: PartitionField;
-  /** Iceberg の format version。省略した場合は 2 にする */
-  readonly formatVersion?: 2 | 3;
+  /** Iceberg の format version。3 のみ対応する */
+  readonly formatVersion?: 3;
 }
 
 /** metadata.json の値を作る */
@@ -65,7 +65,7 @@ export function buildTableMetadata(input: TableMetadataInput): Record<string, un
   };
 
   return {
-    "format-version": input.formatVersion ?? 2,
+    "format-version": input.formatVersion ?? 3,
     "table-uuid": input.tableUuid,
     location: input.location,
     "last-sequence-number": input.sequenceNumber,

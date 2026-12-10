@@ -143,7 +143,7 @@ interface BuildFromSchemaOptions {
   readonly table: string;
   readonly snapshot: Snapshot;
   readonly version: number;
-  readonly formatVersion: 2 | 3;
+  readonly formatVersion: 3;
   readonly icebergSchema: IcebergSchema;
 }
 
@@ -288,7 +288,7 @@ export function buildIcebergTable(options: BuildIcebergOptions): Promise<Iceberg
     table: options.table,
     snapshot: options.snapshot,
     version: options.version ?? 1,
-    formatVersion: 2,
+    formatVersion: 3,
     icebergSchema: buildIcebergSchema(options.schema),
   });
 }
