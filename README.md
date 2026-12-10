@@ -14,14 +14,21 @@
 
 ## Ake について
 
-Ake (#CC543A) はブラウザで動作する追記専用のストレージエンジンです。
+Ake (#CC543A) は、ブラウザで動作する [Apache Iceberg](https://iceberg.apache.org/) 対応のストレージエンジンです。
 
-ログやイベントなどのデータを、[Apache Parquet](https://parquet.apache.org/) のファイルとして、[Origin Private File System (OPFS)](https://developer.mozilla.org/ja/docs/Web/API/File_System_API/Origin_private_file_system) へ保存します。
+ログやイベントなどのデータを [Apache Parquet](https://parquet.apache.org/) のファイルとして [Origin Private File System (OPFS)](https://developer.mozilla.org/ja/docs/Web/API/File_System_API/Origin_private_file_system) に、Iceberg のメタデータとカタログを [IndexedDB](https://developer.mozilla.org/ja/docs/Web/API/IndexedDB_API) に保存します。Parquet のデータは Iceberg のスナップショットとして管理し、DuckDB-Wasm などのクエリエンジンから Iceberg テーブルとして読み取れます。
 
 ## 特徴
 
+- Apache Iceberg
+  - Iceberg v2 / v3 のメタデータ、manifest、manifest list を IndexedDB に保存する
+  - Parquet のデータファイルは OPFS に保存する
+  - field ID と identity partition に対応する
+  - VARIANT を Iceberg v3 の variant として保存する
+  - カタログを可視性の正本とし、未公開のデータを snapshot に出さない
+  - スナップショットの読み取り中は、コンパクションと GC の削除を待たせる
 - ブラウザ対応
-  - WebAssembly で動作し、Origin Private File System (OPFS) へ保存する
+  - WebAssembly で動作し、Parquet のデータを OPFS に、Iceberg のメタデータとカタログを IndexedDB に保存する
   - 圧縮と書き込みは SharedWorker で行い、メインスレッドを止めない
   - 複数のタブから同じストアを開ける
 - Apache Parquet
@@ -71,14 +78,16 @@ Ake (#CC543A) はブラウザで動作する追記専用のストレージエン
 
 ### ブラウザ
 
-`@shiguredo/ake` を使います。ワーカーの起動と OPFS への書き込みは内部で行います。
+`@shiguredo/ake` を使います。ワーカーの起動、OPFS への Parquet の書き込み、IndexedDB への Iceberg メタデータとカタログの保存は内部で行います。
+
+Iceberg を介さずに OPFS のセグメントを直接扱う低レベル API は `@shiguredo/ake/api` にあります。
 
 #### 行を追加する
 
 ```typescript
 import { Store } from "@shiguredo/ake";
 
-const store = await Store.open({ directory: "ake" });
+const store = await Store.open({ directory: "ake", catalogName: "ake-catalog" });
 
 // 末尾に ? を付けたカラムは NULL を許容する
 const stats = await store.table("rtc_stats", {
@@ -92,13 +101,13 @@ const stats = await store.table("rtc_stats", {
 stats.append({ timestamp_ms: Date.now(), kind: "audio", packets_received: 1234n, jitter: 0.004 });
 stats.append({ timestamp_ms: Date.now(), kind: "video", packets_received: 5678n });
 
-// 追加した行を、OPFS へ同期した Parquet ファイルとして公開する
+// 追加した行を OPFS の Parquet ファイルとして公開し、Iceberg カタログを更新する
 await store.commit();
 
 await store.close();
 
 // 不要になったストアを削除する。開いているストアがあるとリジェクトする
-await Store.destroy("ake");
+await Store.destroy("ake", "ake-catalog");
 ```
 
 同じ形の行がたくさんある場合は、カラム単位で値をまとめて追加できます。
@@ -140,6 +149,7 @@ import { Store } from "@shiguredo/ake";
 const dayMs = 24 * 60 * 60 * 1000;
 const store = await Store.open({
   directory: "ake",
+  catalogName: "ake-catalog",
   retention: {
     maxAgeMs: 7 * dayMs,
     tableMaxAgeMs: { debug_logs: dayMs },

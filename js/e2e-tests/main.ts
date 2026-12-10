@@ -8,7 +8,7 @@ import { AsyncDuckDB, DuckDBDataProtocol, VoidLogger } from "@duckdb/duckdb-wasm
 import type { AsyncDuckDBConnection } from "@duckdb/duckdb-wasm";
 import duckdbWorkerUrl from "@duckdb/duckdb-wasm/dist/duckdb-browser-eh.worker.js?url";
 import duckdbWasmUrl from "@duckdb/duckdb-wasm/dist/duckdb-eh.wasm?url";
-import { Store, isStoreRetentionConflictError } from "@shiguredo/ake";
+import { isStoreRetentionConflictError } from "@shiguredo/ake";
 import type {
   DroppedRows,
   JsonSchema,
@@ -17,7 +17,7 @@ import type {
   StorageStatus,
   Table,
 } from "@shiguredo/ake";
-import { EngineRunner, OpfsStorage, loadWasm } from "@shiguredo/ake/api";
+import { EngineRunner, OpfsStorage, Store, loadWasm } from "@shiguredo/ake/api";
 import type { EngineOptions, StorageBackend } from "@shiguredo/ake/api";
 
 import type {

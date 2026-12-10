@@ -8,7 +8,8 @@
     "types": ["node", "emscripten"],
     "paths": {
       // ビルド成果物ではなく src を直接参照する (vite.config.ts の alias と同じ)
-      "@shiguredo/ake": ["../src/index.ts"]
+      "@shiguredo/ake": ["../src/index.ts"],
+      "@shiguredo/ake/api": ["../src/api/index.ts"]
     }
   },
   "include": ["./**/*.ts", "./**/*.tsx", "../src/**/*.ts"],

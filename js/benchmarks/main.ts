@@ -3,8 +3,8 @@
 // 実際のループバック接続から採取した getStats() の出力を、接続の数だけ一定の間隔で
 // @shiguredo/ake へ投入する。計測の手順は Playwright のスクリプトが制御する。
 
-import { Store } from "@shiguredo/ake";
 import type { Schema, Table } from "@shiguredo/ake";
+import { Store } from "@shiguredo/ake/api";
 
 import type {
   CaptureOptions,

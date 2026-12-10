@@ -63,3 +63,6 @@ export async function loadWasm(url: string = wasmUrl): Promise<Uint8Array<ArrayB
   }
   return new Uint8Array(await response.arrayBuffer());
 }
+
+// 低レベル API のストア。Iceberg のカタログを使わず、OPFS のセグメントを直接扱う
+export * from "../store.ts";

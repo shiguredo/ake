@@ -4,7 +4,8 @@
 // page.evaluate() を通して受け渡すため、引数と戻り値は構造化複製できる値だけにする。
 // bigint は Playwright が受け渡せるが、JSON として扱える文字列にして返す。
 
-import type { StorageStatus, StoreOptions } from "@shiguredo/ake";
+import type { StorageStatus } from "@shiguredo/ake";
+import type { StoreOptions } from "@shiguredo/ake/api";
 
 /**
  * テストページだけで使う内部設定

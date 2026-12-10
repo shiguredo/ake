@@ -21,8 +21,16 @@ export function snapshotLockName(directory: string): string {
   return `${LOCK_PREFIX}snapshot:${directory}`;
 }
 
+/** Iceberg カタログの読み書きを直列化するロックの名前 */
+export function catalogLockName(catalogName: string): string {
+  return `${LOCK_PREFIX}iceberg-catalog:${catalogName}`;
+}
+
+/** Web Locks のモード */
+type LockMode = "shared" | "exclusive";
+
 /**
- * スナップショットの読み取り中に保持する共有ロックを取得する
+ * 指定した名前とモードのロックを取得する
  *
  * 取得できた場合はロックを解放する関数を返す。解放する関数は、Web Locks がロックを
  * 実際に解放するまで解決しない Promise を返す。返された関数を複数回呼んでもよい。
@@ -31,7 +39,7 @@ export function snapshotLockName(directory: string): string {
  * 共有ロックは、同じ名前の排他ロックを待たせる。コールバックが返した Promise が解決する
  * まで、ロックは保持され続ける。Working Draft であり、将来変更される可能性がある。
  */
-export function acquireReadLock(name: string): Promise<() => Promise<void>> {
+function acquireLockWithMode(name: string, mode: LockMode): Promise<() => Promise<void>> {
   const acquired = Promise.withResolvers<() => Promise<void>>();
   const settled = Promise.withResolvers<void>();
   const hold = async (): Promise<void> => {
@@ -48,7 +56,7 @@ export function acquireReadLock(name: string): Promise<() => Promise<void>> {
   };
   const request = async (): Promise<void> => {
     try {
-      await navigator.locks.request(name, { mode: "shared" }, hold);
+      await navigator.locks.request(name, { mode }, hold);
     } catch (error) {
       acquired.reject(error instanceof Error ? error : new Error(String(error)));
     } finally {
@@ -58,6 +66,16 @@ export function acquireReadLock(name: string): Promise<() => Promise<void>> {
   // 解放するまで完了しないため、完了は待たない。失敗は request の中で処理している
   void request();
   return acquired.promise;
+}
+
+/** スナップショットの読み取り中に保持する共有ロックを取得する */
+export function acquireReadLock(name: string): Promise<() => Promise<void>> {
+  return acquireLockWithMode(name, "shared");
+}
+
+/** カタログの更新中に保持する排他ロックを取得する */
+export function acquireWriteLock(name: string): Promise<() => Promise<void>> {
+  return acquireLockWithMode(name, "exclusive");
 }
 
 /**

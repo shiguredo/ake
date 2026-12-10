@@ -5,8 +5,8 @@
 // そのため、配布物を相手にするプロジェクトは、内部設定を必要としないテストだけを実行する。
 // パーティション幅は公開設定なので、内部設定から分けて Store.open へ渡す。
 
-import { Store } from "@shiguredo/ake";
-import type { StoreOptions } from "@shiguredo/ake";
+import { Store } from "@shiguredo/ake/api";
+import type { StoreOptions } from "@shiguredo/ake/api";
 
 import type { StoreTestOptions } from "./api.ts";
 

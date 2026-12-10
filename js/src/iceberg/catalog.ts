@@ -149,6 +149,34 @@ export class IcebergCatalog {
     this.#database = database;
   }
 
+  /** カタログの IndexedDB データベースを削除する */
+  static delete(name: string): Promise<void> {
+    const { promise, resolve, reject } = Promise.withResolvers<void>();
+    const request = indexedDB.deleteDatabase(name);
+    request.addEventListener(
+      "success",
+      () => {
+        resolve();
+      },
+      { once: true },
+    );
+    request.addEventListener(
+      "error",
+      () => {
+        reject(request.error ?? new Error("indexeddb delete failed"));
+      },
+      { once: true },
+    );
+    request.addEventListener(
+      "blocked",
+      () => {
+        reject(new Error("indexeddb delete is blocked by an open connection"));
+      },
+      { once: true },
+    );
+    return promise;
+  }
+
   /**
    * カタログを開く
    *

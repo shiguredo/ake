@@ -9,10 +9,10 @@
 // - 読み取り中は Web Locks の共有ロックで守り、コンパクションは排他ロックを取る
 // - 2 つのタブから同じテーブルを同時に読める
 
-import { Store } from "@shiguredo/ake";
 import type { JsonSchema, Schema, Table } from "@shiguredo/ake";
 import {
   IcebergStore,
+  Store,
   buildIcebergJsonTable,
   buildIcebergTable,
   openCatalog,
@@ -1504,6 +1504,86 @@ async function largeRandomScenario(): Promise<Record<string, unknown>> {
   }
 }
 
+/**
+ * IcebergStore のコンパクションがカタログと整合するかを確かめるシナリオ
+ *
+ * 公開済みのセグメントだけをコンパクションし、終わった後にカタログを新しい
+ * セグメントへ切り替える。未公開のセグメントがある間はコンパクションを拒否する。
+ */
+async function catalogCompactionScenario(): Promise<Record<string, unknown>> {
+  const directory = newDirectory("catalog-compaction");
+  const catalogName = catalogNameOf(directory);
+  const store = await IcebergStore.open({ directory, catalogName });
+  let rawStore: Store | undefined;
+  try {
+    const table = await store.table(BASIC_TABLE, BASIC_SCHEMA);
+    for (let index = 1; index <= 3; index += 1) {
+      table.append({ id: index, value: index, name: `row${index}` });
+      await store.commit();
+    }
+
+    const before = await store.snapshot();
+    const beforeSegments = before.segments.length;
+    await before.close();
+
+    const result = await store.compact();
+    const after = await store.snapshot();
+    const afterSegments = after.segments.length;
+    const catalog = await openCatalog(catalogName);
+    try {
+      const record = await catalog.load(BASIC_TABLE);
+      if (record === undefined) {
+        throw new Error("catalog record is missing");
+      }
+      const built = await buildIcebergTable({
+        directory,
+        table: BASIC_TABLE,
+        schema: BASIC_SCHEMA,
+        snapshot: after,
+        version: record.version,
+      });
+      const rows = await queryRecord(
+        record,
+        built.dataFiles.map((file) => file.file),
+        "count(*) AS count, sum(value) AS total",
+      );
+      const [row] = rows;
+      await after.close();
+
+      // 通常の Store から未公開のセグメントを追加すると、コンパクションを拒否する
+      rawStore = await Store.open({ directory });
+      const rawTable = await rawStore.table(BASIC_TABLE, BASIC_SCHEMA);
+      rawTable.append({ id: 99, value: 99, name: "raw" });
+      await rawStore.commit();
+      let hiddenCompactionError = "";
+      try {
+        await store.compact();
+      } catch (error) {
+        hiddenCompactionError = errorMessage(error);
+      }
+
+      return {
+        beforeSegments,
+        afterSegments,
+        compacted: result.compacted,
+        replaced: result.replaced,
+        count: readNumber(row, "count"),
+        total: readNumber(row, "total"),
+        dataFiles: record.dataFiles.length,
+        catalogVersion: record.version,
+        hiddenCompactionError,
+      };
+    } finally {
+      catalog.close();
+    }
+  } finally {
+    if (rawStore !== undefined) {
+      await rawStore.close();
+    }
+    await store.close();
+  }
+}
+
 /** シナリオの一覧 */
 const SCENARIOS: readonly {
   readonly name: string;
@@ -1518,6 +1598,7 @@ const SCENARIOS: readonly {
   { name: "compaction_with_lease", run: compactionWithLeaseScenario },
   { name: "crash_and_gc", run: crashAndGcScenario },
   { name: "catalog_visibility", run: catalogVisibilityScenario },
+  { name: "catalog_compaction", run: catalogCompactionScenario },
   { name: "crash_gc_open", run: crashGcOpenScenario },
   { name: "json_variant", run: jsonVariantScenario },
   { name: "virtual_fs_precedence", run: virtualFsPrecedenceScenario },
@@ -1527,9 +1608,22 @@ const SCENARIOS: readonly {
 ];
 
 /** すべてのシナリオを順に実行する */
-async function runAll(): Promise<readonly ScenarioResult[]> {
+/** runAll の設定 */
+export interface RunAllOptions {
+  /** 性能を測る大きなシナリオを含めるかどうか。省略した場合は含める */
+  readonly includePerformance?: boolean;
+}
+
+/** 性能を測るシナリオの名前 */
+const PERFORMANCE_SCENARIO_NAMES: ReadonlySet<string> = new Set(["large_events", "large_random"]);
+
+async function runAll(options: RunAllOptions = {}): Promise<readonly ScenarioResult[]> {
+  const scenarios =
+    options.includePerformance === false
+      ? SCENARIOS.filter((scenario) => !PERFORMANCE_SCENARIO_NAMES.has(scenario.name))
+      : SCENARIOS;
   const results: ScenarioResult[] = [];
-  for (const scenario of SCENARIOS) {
+  for (const scenario of scenarios) {
     try {
       const details = await scenario.run();
       results.push({ name: scenario.name, ok: true, details, error: undefined });
@@ -1663,7 +1757,7 @@ async function closeShared(): Promise<void> {
 declare global {
   interface Window {
     icebergExperiment: {
-      runAll: () => Promise<readonly ScenarioResult[]>;
+      runAll: (options?: RunAllOptions) => Promise<readonly ScenarioResult[]>;
       openShared: (directory: string) => Promise<void>;
       appendShared: () => void;
       commitShared: () => Promise<void>;

@@ -26,6 +26,9 @@ export default defineConfig({
       ? {
           // 配布物を相手にする場合は、公開 API だけで開くアダプターを使う
           "@ake/open-store": resolve(import.meta.dirname, "open-store-public.ts"),
+          // ワークツリーの dist を明示する。node_modules 経由で別の dist を拾わないようにする
+          "@shiguredo/ake/api": resolve(import.meta.dirname, "../dist/api/index.js"),
+          "@shiguredo/ake": resolve(import.meta.dirname, "../dist/index.js"),
         }
       : {
           // ソースを相手にする場合は、内部設定を渡せる入口を使う

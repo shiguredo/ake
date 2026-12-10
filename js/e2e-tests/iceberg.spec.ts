@@ -26,11 +26,19 @@ function assertSucceeded(result: ScenarioResult): void {
   );
 }
 
-test("Iceberg の仮想 FS 読み取りを一通り検証する", async ({ page }) => {
+test("Iceberg の仮想 FS 読み取りを一通り検証する", async ({ page, browserName }) => {
+  // 性能シナリオは Chromium でだけ実行する。ほかのブラウザは互換性のシナリオだけを実行する
+  const includePerformance = browserName === "chromium";
+
+  test.setTimeout(includePerformance ? 240_000 : 120_000);
+
   await page.goto("/iceberg.html");
   await page.waitForFunction(() => typeof window.icebergExperiment === "object");
 
-  const results = await page.evaluate(() => window.icebergExperiment.runAll());
+  const results = await page.evaluate(
+    (include) => window.icebergExperiment.runAll({ includePerformance: include }),
+    includePerformance,
+  );
   const basic = scenarioOf(results, "basic");
   assertSucceeded(basic);
   assert.equal(basic.details["count"], 3);
@@ -130,6 +138,18 @@ test("Iceberg の仮想 FS 読み取りを一通り検証する", async ({ page 
   // close 時の GC で、未公開の Parquet が削除される
   assert.equal(catalogVisibility.details["parquetBeforeClose"], 3);
   assert.equal(catalogVisibility.details["parquetAfterClose"], 2);
+
+  const catalogCompaction = scenarioOf(results, "catalog_compaction");
+  assertSucceeded(catalogCompaction);
+  assert.equal(catalogCompaction.details["beforeSegments"], 3);
+  assert.equal(catalogCompaction.details["afterSegments"], 1);
+  assert.equal(catalogCompaction.details["compacted"], 1);
+  assert.equal(catalogCompaction.details["replaced"], 3);
+  assert.equal(catalogCompaction.details["count"], 3);
+  assert.equal(catalogCompaction.details["total"], 6);
+  assert.equal(catalogCompaction.details["dataFiles"], 1);
+  assert.equal(catalogCompaction.details["catalogVersion"], 4);
+  assert.match(String(catalogCompaction.details["hiddenCompactionError"]), /unpublished segments/u);
 
   const crashGc = scenarioOf(results, "crash_gc_open");
   assertSucceeded(crashGc);
