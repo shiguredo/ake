@@ -3,21 +3,19 @@
 // ake の通常の Store は OPFS にあるセグメントをそのまま見せる。このストアは、
 // IndexedDB の Iceberg カタログを可視性の正本にする。
 //
-// - commit のたびに、前回のカタログが参照していたファイルと、その commit で増えた
-//   セグメントだけから Iceberg のメタデータを組み立てて公開する
+// - 一定間隔または commit のたびに、エンジンが確定したセグメントを Iceberg の
+//   データファイルとしてカタログへ公開する
 // - snapshot は、カタログが参照しているデータファイルだけを返す
-// - カタログを更新できなかった場合、その commit のデータは次に公開するまで見えない
+// - カタログを更新できなかった場合、そのデータは次に公開するまで snapshot に出てこない
 // - コンパクションは、カタログが参照しているファイルだけで行い、終わった後に
 //   カタログを新しいセグメントへ切り替える
 //
-// すべての書き込みをこのクラス経由で行うこと。通常の Store を同じディレクトリに開いて
-// 書き込んだデータは、カタログにないため snapshot に出てこない。そのような未公開の
-// セグメントがある間は、コンパクションを拒否する。
+// すべての書き込みをこのクラス経由で行うこと。
 
 import type { JsonSchema, JsonTable } from "../json.ts";
 import { acquireReadLock, acquireWriteLock, catalogLockName } from "../lock.ts";
 import type { Schema } from "../schema.ts";
-import { Store } from "../store.ts";
+import { Store, openConfiguredStore } from "../store.ts";
 import type {
   DroppedRows,
   RetentionDrop,
@@ -34,14 +32,38 @@ import { gcOrphanParquet } from "./gc.ts";
 
 /** IcebergStore を開くときの設定 */
 export interface IcebergStoreOptions extends StoreOptions {
-  /** IndexedDB のカタログの名前 */
-  readonly catalogName: string;
+  /** IndexedDB のカタログの名前。省略した場合はディレクトリから作る */
+  readonly catalogName?: string;
+  /**
+   * 自動コミットの間隔 (ミリ秒)。0 以下で無効にする。既定は 5000
+   *
+   * 追記したデータは、この間隔で自動的に Iceberg のスナップショットとして公開される。
+   */
+  readonly autoCommitIntervalMs?: number;
+  /**
+   * 自動コンパクションを始めるセグメント数の下限。0 以下で無効にする。既定は 12
+   *
+   * テーブルのセグメント数がこの値以上になると、Iceberg のスナップショットを公開した後で
+   * 自動的に小さなファイルをまとめる。
+   */
+  readonly autoCompactMinSegments?: number;
+}
+
+/** ディレクトリから既定のカタログ名を作る */
+function defaultCatalogName(directory: string): string {
+  return `ake-${directory}`;
 }
 
 /** IcebergStore で登録したテーブル */
 type RegisteredTable =
   | { readonly kind: "scalar"; readonly schema: Schema }
   | { readonly kind: "json"; readonly schema: JsonSchema };
+
+/** Iceberg のカタログとデータファイルを、同じ時点で見せるスナップショット */
+export interface IcebergSnapshot extends Snapshot {
+  /** テーブル名ごとのカタログレコード */
+  readonly records: ReadonlyMap<string, CatalogRecord>;
+}
 
 /** カタログのレコードが参照する相対パスの集合を返す */
 function pathsOf(record: CatalogRecord | undefined): Set<string> {
@@ -60,10 +82,16 @@ export class IcebergStore {
   readonly #catalog: IcebergCatalog;
   readonly #directory: string;
   readonly #catalogLock: string;
+  readonly #autoCommitIntervalMs: number;
+  readonly #autoCompactMinSegments: number;
   /** このストアで登録したテーブル */
   readonly #tables = new Map<string, RegisteredTable>();
   /** 閉じていない snapshot が保持しているカタログの読み取りロックの解放関数 */
   readonly #snapshotReleases = new Set<() => Promise<void>>();
+  /** 自動コミットのタイマー */
+  #autoCommitTimer: ReturnType<typeof setInterval> | undefined;
+  /** 自動コミットが実行中かどうか */
+  #autoCommitRunning = false;
   /** 閉じる処理を始めたかどうか */
   #closed = false;
 
@@ -72,30 +100,40 @@ export class IcebergStore {
     catalog: IcebergCatalog,
     directory: string,
     catalogLock: string,
+    autoCommitIntervalMs: number,
+    autoCompactMinSegments: number,
   ) {
     this.#store = store;
     this.#catalog = catalog;
     this.#directory = directory;
     this.#catalogLock = catalogLock;
+    this.#autoCommitIntervalMs = autoCommitIntervalMs;
+    this.#autoCompactMinSegments = autoCompactMinSegments;
   }
 
   /**
    * ストアとカタログを開く
    *
    * エンジンを起動する前に、カタログが参照していない Parquet を回収する。前回の
-   * 公開に失敗したデータや、通常の Store から直接書き込まれたデータが対象である。
+   * 公開に失敗したデータが対象である。開いた後は、一定間隔で自動的にカタログを更新する。
    */
   static async open(options: IcebergStoreOptions): Promise<IcebergStore> {
-    const catalog = await IcebergCatalog.open(options.catalogName);
+    const catalogName = options.catalogName ?? defaultCatalogName(options.directory);
+    const catalog = await IcebergCatalog.open(catalogName);
     try {
       await gcOrphanParquet(options.directory, catalog);
-      const store = await Store.open(options);
-      return new IcebergStore(
+      // カタログを更新しない自動コンパクションは行わない。コンパクションは compact() で明示する
+      const store = await openConfiguredStore(options, { compactionMinSegments: 4_294_967_295 });
+      const icebergStore = new IcebergStore(
         store,
         catalog,
         options.directory,
-        catalogLockName(options.catalogName),
+        catalogLockName(catalogName),
+        options.autoCommitIntervalMs ?? 5000,
+        options.autoCompactMinSegments ?? 12,
       );
+      icebergStore.#startAutoCommit();
+      return icebergStore;
     } catch (error) {
       catalog.close();
       throw error;
@@ -167,27 +205,75 @@ export class IcebergStore {
   }
 
   /** ストアとカタログを破棄する */
-  static async destroy(directory: string, catalogName: string): Promise<void> {
+  static async destroy(directory: string, catalogName?: string): Promise<void> {
     await Store.destroy(directory);
-    await IcebergCatalog.delete(catalogName);
+    await IcebergCatalog.delete(catalogName ?? defaultCatalogName(directory));
   }
 
-  /** スナップショットの中で、指定したテーブルの最大連番を返す */
-  #maxSequence(snapshot: Snapshot, table: string): bigint {
-    let max = -1n;
-    for (const segment of snapshot.segments) {
-      if (segment.table === table && segment.lastSequence > max) {
-        max = segment.lastSequence;
+  /** 一定間隔で追加したデータを Iceberg へ公開する */
+  #startAutoCommit(): void {
+    if (this.#autoCommitIntervalMs <= 0) {
+      return;
+    }
+    this.#autoCommitTimer = setInterval(() => {
+      void this.#runAutoCommit();
+    }, this.#autoCommitIntervalMs);
+  }
+
+  /** 自動コミットを 1 回実行する。失敗しても次の周期で再試行する */
+  async #runAutoCommit(): Promise<void> {
+    if (this.#closed || this.#autoCommitRunning) {
+      return;
+    }
+    this.#autoCommitRunning = true;
+    try {
+      await this.commit();
+      await this.#maybeCompact();
+    } catch {
+      // 次の周期で再試行する
+    } finally {
+      this.#autoCommitRunning = false;
+    }
+  }
+
+  /** セグメント数が下限以上になったテーブルがあれば、自動コンパクションを行う */
+  async #maybeCompact(): Promise<void> {
+    if (this.#autoCompactMinSegments <= 0) {
+      return;
+    }
+    const snapshot = await this.#store.snapshot();
+    try {
+      const counts = new Map<string, number>();
+      for (const segment of snapshot.segments) {
+        if (this.#tables.has(segment.table)) {
+          counts.set(segment.table, (counts.get(segment.table) ?? 0) + 1);
+        }
+      }
+      if (![...counts.values()].some((count) => count >= this.#autoCompactMinSegments)) {
+        return;
+      }
+    } finally {
+      await snapshot.close();
+    }
+    await this.compact();
+  }
+
+  /** 登録したテーブルのカタログレコードを読み込む */
+  async #loadRecords(): Promise<Map<string, CatalogRecord>> {
+    const records = new Map<string, CatalogRecord>();
+    for (const table of this.#tables.keys()) {
+      const record = await this.#catalog.load(table);
+      if (record !== undefined) {
+        records.set(table, record);
       }
     }
-    return max;
+    return records;
   }
 
   /** カタログが参照するすべての相対パスを返す */
-  async #visiblePaths(): Promise<Set<string>> {
+  #visiblePathsOf(records: ReadonlyMap<string, CatalogRecord>): Set<string> {
     const paths = new Set<string>();
-    for (const table of this.#tables.keys()) {
-      const record = await this.#catalog.load(table);
+    for (const record of records.values()) {
       for (const path of pathsOf(record)) {
         paths.add(path);
       }
@@ -222,53 +308,42 @@ export class IcebergStore {
   }
 
   /**
-   * 追加した行を確定し、その結果を Iceberg のカタログへ公開する
+   * 追加した行を確定し、変更のあったテーブルだけを Iceberg のカタログへ公開する
    *
-   * コミットの前にカタログとセグメントの最大連番を記録しておき、コミットで増えた
-   * セグメントだけを新しいスナップショットに加える。通常の Store から直接書き込まれた
-   * セグメントは、カタログにないため引き継がない。
+   * エンジンが確定したセグメントを、そのままテーブルのデータファイルとして扱う。
+   * カタログのファイル一覧と変わらない場合は、カタログを更新しない。
    *
    * カタログの読み書きは排他ロックで直列化する。読み取り中の snapshot がある間は、
    * その snapshot が閉じるまでコミットを待たせる。
    *
    * OPFS へのコミットが成功しても、カタログの公開に失敗した場合はリジェクトする。
-   * そのデータは次に commit が成功するまで snapshot に出てこない。
+   * そのデータは次の自動コミットまたは明示的な commit で公開される。
    */
   async commit(): Promise<void> {
     const release = await acquireWriteLock(this.#catalogLock);
     try {
-      const before = await this.#store.snapshot();
-      const previousRecords = new Map<string, CatalogRecord | undefined>();
-      const maxSequences = new Map<string, bigint>();
-      try {
-        for (const table of this.#tables.keys()) {
-          previousRecords.set(table, await this.#catalog.load(table));
-          maxSequences.set(table, this.#maxSequence(before, table));
-        }
-      } finally {
-        await before.close();
-      }
-
+      const previousRecords = await this.#loadRecords();
       await this.#store.commit();
       const snapshot = await this.#store.snapshot();
       try {
         const records: CatalogRecord[] = [];
         for (const [table, registered] of this.#tables) {
+          const segments = snapshot.segments.filter((segment) => segment.table === table);
           const previous = previousRecords.get(table);
           const previousPaths = pathsOf(previous);
-          const max = maxSequences.get(table) ?? -1n;
-          const segments = snapshot.segments.filter(
-            (segment) =>
-              segment.table === table &&
-              (segment.lastSequence > max || previousPaths.has(segmentRelativePathOf(segment))),
-          );
-          const tableSnapshot: Snapshot = {
-            segments,
-            getFile: snapshot.getFile,
-            close: () => Promise.resolve(),
-          };
-          const version = (previous?.version ?? 0) + 1;
-          records.push(await this.#buildRecord(table, registered, tableSnapshot, version));
+          const currentPaths = new Set(segments.map((segment) => segmentRelativePathOf(segment)));
+          const unchanged =
+            previousPaths.size === currentPaths.size &&
+            [...currentPaths].every((path) => previousPaths.has(path));
+          if (!unchanged) {
+            const tableSnapshot: Snapshot = {
+              segments,
+              getFile: snapshot.getFile,
+              close: () => Promise.resolve(),
+            };
+            const version = (previous?.version ?? 0) + 1;
+            records.push(await this.#buildRecord(table, registered, tableSnapshot, version));
+          }
         }
         if (records.length > 0) {
           await this.#catalog.publishMany(records);
@@ -284,11 +359,10 @@ export class IcebergStore {
   /**
    * カタログが参照しているセグメントだけを返す
    *
-   * カタログに記録がないテーブルや、通常の Store から直接コミットしたセグメントは
-   * 含まれない。返した一覧を閉じるまで、カタログの読み取りロックと、基になる
-   * ストアの読み取りロックを保持する。
+   * カタログに記録がないテーブルは含まれない。返した一覧を閉じるまで、カタログの
+   * 読み取りロックと、基になるストアの読み取りロックを保持する。
    */
-  async snapshot(): Promise<Snapshot> {
+  async snapshot(): Promise<IcebergSnapshot> {
     const release = await acquireReadLock(this.#catalogLock);
     let inner: Snapshot;
     try {
@@ -298,7 +372,8 @@ export class IcebergStore {
       throw error;
     }
     try {
-      const visiblePaths = await this.#visiblePaths();
+      const records = await this.#loadRecords();
+      const visiblePaths = this.#visiblePathsOf(records);
       const segments = inner.segments.filter(
         (segment) =>
           this.#tables.has(segment.table) && visiblePaths.has(segmentRelativePathOf(segment)),
@@ -317,7 +392,7 @@ export class IcebergStore {
         }
       };
       this.#snapshotReleases.add(close);
-      return { segments, getFile: inner.getFile, close };
+      return { segments, getFile: inner.getFile, close, records };
     } catch (error) {
       await inner.close();
       await release();
@@ -329,16 +404,18 @@ export class IcebergStore {
    * カタログが参照しているファイルだけでコンパクションし、カタログを切り替える
    *
    * 未公開のセグメントがある場合は、カタログが参照しているファイルを消さないよう、
-   * コンパクションを拒否する。カタログの読み書きは排他ロックで直列化するため、
-   * 切り替えの途中で新しい snapshot が古いカタログを読むことはない。
+   * コンパクションを拒否する。カタログを公開するまで読み取りリースを保持し、公開後に
+   * 解放する。これにより、入力ファイルの削除は新しいカタログの公開後に行われる。
    */
   async compact(): Promise<CompactionResult> {
     const release = await acquireWriteLock(this.#catalogLock);
     try {
-      // 未公開のセグメントがあると、コンパクションがカタログ参照中のファイルを消す
       const before = await this.#store.snapshot();
+      let rewriteCompleted = false;
+      let published = false;
       try {
-        const visiblePaths = await this.#visiblePaths();
+        const previousRecords = await this.#loadRecords();
+        const visiblePaths = this.#visiblePathsOf(previousRecords);
         const unpublished = before.segments.some(
           (segment) =>
             this.#tables.has(segment.table) && !visiblePaths.has(segmentRelativePathOf(segment)),
@@ -346,30 +423,35 @@ export class IcebergStore {
         if (unpublished) {
           throw new Error("cannot compact: unpublished segments exist");
         }
-      } finally {
-        await before.close();
-      }
 
-      const result = await this.#store.compact();
-      if (result.compacted === 0 && result.replaced === 0) {
+        const result = await this.#store.compact();
+        if (result.compacted === 0 && result.replaced === 0) {
+          return result;
+        }
+        rewriteCompleted = true;
+
+        const after = await this.#store.snapshotWithoutLease();
+        try {
+          const publishedRecords: CatalogRecord[] = [];
+          for (const [table, registered] of this.#tables) {
+            const previous = await this.#catalog.load(table);
+            const version = (previous?.version ?? 0) + 1;
+            publishedRecords.push(await this.#buildRecord(table, registered, after, version));
+          }
+          if (publishedRecords.length > 0) {
+            await this.#catalog.publishMany(publishedRecords);
+          }
+        } finally {
+          await after.close();
+        }
+        published = true;
         return result;
-      }
-
-      const after = await this.#store.snapshot();
-      try {
-        const records: CatalogRecord[] = [];
-        for (const [table, registered] of this.#tables) {
-          const previous = await this.#catalog.load(table);
-          const version = (previous?.version ?? 0) + 1;
-          records.push(await this.#buildRecord(table, registered, after, version));
-        }
-        if (records.length > 0) {
-          await this.#catalog.publishMany(records);
-        }
       } finally {
-        await after.close();
+        // カタログを公開できた場合だけ、入力の削除を許す
+        if (published || !rewriteCompleted) {
+          await before.close();
+        }
       }
-      return result;
     } finally {
       await release();
     }
@@ -385,14 +467,23 @@ export class IcebergStore {
       return;
     }
     this.#closed = true;
+    if (this.#autoCommitTimer !== undefined) {
+      clearInterval(this.#autoCommitTimer);
+      this.#autoCommitTimer = undefined;
+    }
     const releases = [...this.#snapshotReleases];
     this.#snapshotReleases.clear();
     await Promise.allSettled(releases.map((close) => close()));
     try {
-      await this.#store.close();
-      await gcOrphanParquet(this.#directory, this.#catalog);
+      // 閉じる前に、残っているデータを Iceberg として公開する
+      await this.commit();
     } finally {
-      this.#catalog.close();
+      try {
+        await this.#store.close();
+        await gcOrphanParquet(this.#directory, this.#catalog);
+      } finally {
+        this.#catalog.close();
+      }
     }
   }
 }

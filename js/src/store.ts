@@ -575,12 +575,28 @@ export class Store {
   }
 
   /** 確定済みのセグメントの一覧を取得する */
-  async snapshot(): Promise<Snapshot> {
+  snapshot(): Promise<Snapshot> {
+    return this.#snapshot(true);
+  }
+
+  /**
+   * 読み取りリースを取らずに、現在の確定済みセグメントの一覧を取得する
+   *
+   * @internal カタログの切り替え中に、既に保持している読み取りリースの範囲で使う
+   */
+  snapshotWithoutLease(): Promise<Snapshot> {
+    return this.#snapshot(false);
+  }
+
+  /** 確定済みのセグメントの一覧を取得する。lease が true の場合は読み取りロックを取る */
+  async #snapshot(lease: boolean): Promise<Snapshot> {
     this.#ensureOpen();
     // 一覧を取得する前に読み取りロックを取る。取得中にコンパクションがファイルを
     // 削除しないようにするためである
-    const release = await acquireReadLock(this.#snapshotLock);
-    this.#snapshotReleases.add(release);
+    const release = lease ? await acquireReadLock(this.#snapshotLock) : undefined;
+    if (release !== undefined) {
+      this.#snapshotReleases.add(release);
+    }
     try {
       const value = await this.#request({ type: "snapshot" });
       this.#ensureOpen();
@@ -632,13 +648,17 @@ export class Store {
           }
           closed = true;
           paths.clear();
-          this.#snapshotReleases.delete(release);
-          await release();
+          if (release !== undefined) {
+            this.#snapshotReleases.delete(release);
+            await release();
+          }
         },
       };
     } catch (error) {
-      this.#snapshotReleases.delete(release);
-      await release();
+      if (release !== undefined) {
+        this.#snapshotReleases.delete(release);
+        await release();
+      }
       throw error;
     }
   }

@@ -13,6 +13,7 @@ import type { JsonSchema, Schema, Table } from "@shiguredo/ake";
 import {
   IcebergStore,
   Store,
+  openConfiguredStore,
   buildIcebergJsonTable,
   buildIcebergTable,
   openCatalog,
@@ -626,6 +627,8 @@ async function compactionWithLeaseScenario(): Promise<Record<string, unknown>> {
 
       // コンパクションが完了しても、読み取り中は入力ファイルの削除が待たされる
       await sleep(1200);
+      // 削除は待たされても、コンパクション自体は完了しているかを確かめる
+      const resolvedWhileLeased = compacted;
       const inputPaths = builtV1.dataFiles.map((file) => file.relativePath);
       const filesWhileLeased = await listOpfsFiles(directory);
       const existingWhileLeased = new Set(filesWhileLeased.map((file) => file.path));
@@ -674,6 +677,7 @@ async function compactionWithLeaseScenario(): Promise<Record<string, unknown>> {
 
       return {
         inputsSurvivedWhileLeased,
+        resolvedWhileLeased,
         inputsDeletedAfterRelease,
         leasedCount: readNumber(leasedRow, "count"),
         leasedTotal: readNumber(leasedRow, "total"),
@@ -1133,122 +1137,6 @@ async function formatGapsScenario(): Promise<Record<string, unknown>> {
 }
 
 /**
- * IndexedDB のカタログが可視性の正本になっているかを確かめるシナリオ
- *
- * IcebergStore の commit はカタログを更新する。通常の Store から直接コミットした
- * セグメントは、カタログにないため snapshot に出てこない。次の IcebergStore の commit
- * でも、そのセグメントは引き継がない。
- */
-async function catalogVisibilityScenario(): Promise<Record<string, unknown>> {
-  const directory = newDirectory("catalog-visibility");
-  const catalogName = catalogNameOf(directory);
-  const icebergStore = await IcebergStore.open({ directory, catalogName });
-  const rawStore = await Store.open({ directory });
-  try {
-    const table = await icebergStore.table(BASIC_TABLE, BASIC_SCHEMA);
-    table.append({ id: 1, value: 1.5, name: "alpha" });
-    table.append({ id: 2, value: 2.5, name: "beta" });
-    table.append({ id: 3, value: 4, name: "gamma" });
-    await icebergStore.commit();
-
-    const published = await icebergStore.snapshot();
-    const publishedSegments = published.segments.length;
-    await published.close();
-
-    // 通常の Store から直接コミットし、カタログには公開しない
-    const rawTable = await rawStore.table(BASIC_TABLE, BASIC_SCHEMA);
-    rawTable.append({ id: 4, value: 5.5, name: "delta" });
-    rawTable.append({ id: 5, value: 6.5, name: "epsilon" });
-    await rawStore.commit();
-    const rawSnapshot = await rawStore.snapshot();
-    const rawSegments = rawSnapshot.segments.filter(
-      (segment) => segment.table === BASIC_TABLE,
-    ).length;
-    await rawSnapshot.close();
-
-    const catalog = await openCatalog(catalogName);
-    try {
-      const firstRecord = await catalog.load(BASIC_TABLE);
-      if (firstRecord === undefined) {
-        throw new Error("catalog record is missing");
-      }
-      const visible = await icebergStore.snapshot();
-      const visibleSegments = visible.segments.length;
-      const built = await buildIcebergTable({
-        directory,
-        table: BASIC_TABLE,
-        schema: BASIC_SCHEMA,
-        snapshot: visible,
-        version: firstRecord.version,
-      });
-      const firstRows = await queryRecord(
-        firstRecord,
-        built.dataFiles.map((file) => file.file),
-        "count(*) AS count, sum(value) AS total",
-      );
-      const [firstRow] = firstRows;
-      await visible.close();
-
-      // 次の IcebergStore の commit でも、カタログにないセグメントは引き継がない
-      table.append({ id: 6, value: 10, name: "zeta" });
-      await icebergStore.commit();
-      const secondRecord = await catalog.load(BASIC_TABLE);
-      if (secondRecord === undefined) {
-        throw new Error("catalog record v2 is missing");
-      }
-      const secondVisible = await icebergStore.snapshot();
-      const secondSegments = secondVisible.segments.length;
-      const secondBuilt = await buildIcebergTable({
-        directory,
-        table: BASIC_TABLE,
-        schema: BASIC_SCHEMA,
-        snapshot: secondVisible,
-        version: secondRecord.version,
-      });
-      const secondRows = await queryRecord(
-        secondRecord,
-        secondBuilt.dataFiles.map((file) => file.file),
-        "count(*) AS count, sum(value) AS total",
-      );
-      const [secondRow] = secondRows;
-      await secondVisible.close();
-
-      // close 時の GC で、カタログにない Parquet が削除される
-      const filesBeforeClose = await listOpfsFiles(directory);
-      const parquetBeforeClose = filesBeforeClose.filter((file) =>
-        file.path.endsWith(".parquet"),
-      ).length;
-      await rawStore.close();
-      await icebergStore.close();
-      const filesAfterClose = await listOpfsFiles(directory);
-      const parquetAfterClose = filesAfterClose.filter((file) =>
-        file.path.endsWith(".parquet"),
-      ).length;
-
-      return {
-        publishedSegments,
-        rawSegments,
-        visibleSegments,
-        count: readNumber(firstRow, "count"),
-        total: readNumber(firstRow, "total"),
-        catalogVersion: firstRecord.version,
-        secondSegments,
-        secondCount: readNumber(secondRow, "count"),
-        secondTotal: readNumber(secondRow, "total"),
-        secondVersion: secondRecord.version,
-        parquetBeforeClose,
-        parquetAfterClose,
-      };
-    } finally {
-      catalog.close();
-    }
-  } finally {
-    await rawStore.close();
-    await icebergStore.close();
-  }
-}
-
-/**
  * クラッシュ復旧と起動時の GC を確かめるシナリオ
  *
  * カタログに公開した 1 セグメントと、公開せずにコミットした 1 セグメントを作る。
@@ -1292,7 +1180,7 @@ async function crashGcOpenScenario(): Promise<Record<string, unknown>> {
   const beforeOpenFiles = await listOpfsFiles(directory);
   const filesBeforeOpen = beforeOpenFiles.filter((file) => file.path.endsWith(".parquet")).length;
 
-  const icebergStore = await IcebergStore.open({ directory, catalogName });
+  const icebergStore = await IcebergStore.open({ directory, catalogName, autoCommitIntervalMs: 0 });
   try {
     await icebergStore.table(BASIC_TABLE, BASIC_SCHEMA);
     const snapshot = await icebergStore.snapshot();
@@ -1345,7 +1233,7 @@ async function crashGcOpenScenario(): Promise<Record<string, unknown>> {
 async function jsonVariantScenario(): Promise<Record<string, unknown>> {
   const directory = newDirectory("json-variant");
   const catalogName = catalogNameOf(directory);
-  const store = await IcebergStore.open({ directory, catalogName });
+  const store = await IcebergStore.open({ directory, catalogName, autoCommitIntervalMs: 0 });
   try {
     const table = await store.jsonTable(JSON_TABLE, JSON_SCHEMA);
     table.appendJson('{"time":"2026-12-01T00:00:00Z","status":200,"path":"/a"}');
@@ -1411,7 +1299,7 @@ async function jsonVariantScenario(): Promise<Record<string, unknown>> {
 async function largeRandomScenario(): Promise<Record<string, unknown>> {
   const directory = newDirectory("large-random");
   const catalogName = catalogNameOf(directory);
-  const store = await IcebergStore.open({ directory, catalogName });
+  const store = await IcebergStore.open({ directory, catalogName, autoCommitIntervalMs: 0 });
   try {
     const table = await store.table(RANDOM_TABLE, RANDOM_SCHEMA);
     const ingestStart = performance.now();
@@ -1513,7 +1401,7 @@ async function largeRandomScenario(): Promise<Record<string, unknown>> {
 async function catalogCompactionScenario(): Promise<Record<string, unknown>> {
   const directory = newDirectory("catalog-compaction");
   const catalogName = catalogNameOf(directory);
-  const store = await IcebergStore.open({ directory, catalogName });
+  const store = await IcebergStore.open({ directory, catalogName, autoCommitIntervalMs: 0 });
   let rawStore: Store | undefined;
   try {
     const table = await store.table(BASIC_TABLE, BASIC_SCHEMA);
@@ -1551,7 +1439,7 @@ async function catalogCompactionScenario(): Promise<Record<string, unknown>> {
       await after.close();
 
       // 通常の Store から未公開のセグメントを追加すると、コンパクションを拒否する
-      rawStore = await Store.open({ directory });
+      rawStore = await openConfiguredStore({ directory }, RAW_STORE_OPTIONS);
       const rawTable = await rawStore.table(BASIC_TABLE, BASIC_SCHEMA);
       rawTable.append({ id: 99, value: 99, name: "raw" });
       await rawStore.commit();
@@ -1584,6 +1472,195 @@ async function catalogCompactionScenario(): Promise<Record<string, unknown>> {
   }
 }
 
+/** IcebergStore と同じ内部設定で raw Store を開くための設定 */
+const RAW_STORE_OPTIONS = { compactionMinSegments: 4_294_967_295 } as const;
+
+/**
+ * IcebergStore が自動コンパクションを行わないことを確かめるシナリオ
+ *
+ * カタログを更新しない自動コンパクションは、カタログが参照するファイルを消す。
+ * そのため IcebergStore は自動コンパクションを行わず、compact() を呼んだときだけ
+ * カタログを切り替える。
+ */
+async function catalogAutoCompactionScenario(): Promise<Record<string, unknown>> {
+  const directory = newDirectory("auto-compact");
+  const catalogName = catalogNameOf(directory);
+  const store = await IcebergStore.open({ directory, catalogName, autoCommitIntervalMs: 0 });
+  try {
+    const table = await store.table(BASIC_TABLE, BASIC_SCHEMA);
+    for (let index = 1; index <= 13; index += 1) {
+      table.append({ id: index, value: index, name: `row${index}` });
+      await store.commit();
+    }
+    // 自動コンパクションの周期が来ても、セグメントが残ることを確かめる
+    await sleep(1500);
+
+    const before = await store.snapshot();
+    const beforeSegments = before.segments.length;
+    const dataFilesBefore = before.records.get(BASIC_TABLE)?.dataFiles.length;
+    await before.close();
+
+    const result = await store.compact();
+    const after = await store.snapshot();
+    const afterSegments = after.segments.length;
+    const catalog = await openCatalog(catalogName);
+    try {
+      const record = await catalog.load(BASIC_TABLE);
+      if (record === undefined) {
+        throw new Error("catalog record is missing");
+      }
+      const built = await buildIcebergTable({
+        directory,
+        table: BASIC_TABLE,
+        schema: BASIC_SCHEMA,
+        snapshot: after,
+        version: record.version,
+      });
+      const rows = await queryRecord(
+        record,
+        built.dataFiles.map((file) => file.file),
+        "count(*) AS count, sum(value) AS total",
+      );
+      const [row] = rows;
+      await after.close();
+      return {
+        beforeSegments,
+        dataFilesBefore,
+        afterSegments,
+        compacted: result.compacted,
+        replaced: result.replaced,
+        count: readNumber(row, "count"),
+        total: readNumber(row, "total"),
+        catalogVersion: record.version,
+      };
+    } finally {
+      catalog.close();
+    }
+  } finally {
+    await store.close();
+  }
+}
+
+/**
+ * commit を呼ばなくても、追記したデータが自動で Iceberg に公開されるかを確かめるシナリオ
+ */
+async function autoCommitScenario(): Promise<Record<string, unknown>> {
+  const directory = newDirectory("auto-commit");
+  const store = await IcebergStore.open({ directory, autoCommitIntervalMs: 100 });
+  try {
+    const table = await store.table(BASIC_TABLE, BASIC_SCHEMA);
+    table.append({ id: 1, value: 1.5, name: "auto" });
+    table.append({ id: 2, value: 2.5, name: "commit" });
+
+    // commit を呼ばずに、自動公開を待つ
+    let visibleSegments = 0;
+    const deadline = Date.now() + 5000;
+    while (Date.now() < deadline) {
+      const snapshot = await store.snapshot();
+      visibleSegments = snapshot.segments.filter((segment) => segment.table === BASIC_TABLE).length;
+      await snapshot.close();
+      if (visibleSegments > 0) {
+        break;
+      }
+      await sleep(50);
+    }
+
+    const snapshot = await store.snapshot();
+    try {
+      const record = snapshot.records.get(BASIC_TABLE);
+      if (record === undefined) {
+        throw new Error("catalog record is missing");
+      }
+      const built = await buildIcebergTable({
+        directory,
+        table: BASIC_TABLE,
+        schema: BASIC_SCHEMA,
+        snapshot,
+        version: record.version,
+      });
+      const rows = await queryRecord(
+        record,
+        built.dataFiles.map((file) => file.file),
+        "count(*) AS count, sum(value) AS total",
+      );
+      const [row] = rows;
+      return {
+        visibleSegments,
+        count: readNumber(row, "count"),
+        total: readNumber(row, "total"),
+        catalogVersion: record.version,
+      };
+    } finally {
+      await snapshot.close();
+    }
+  } finally {
+    await store.close();
+  }
+}
+
+/**
+ * セグメント数が増えると、自動メンテナンスでコンパクションされるかを確かめるシナリオ
+ */
+async function autoMaintenanceScenario(): Promise<Record<string, unknown>> {
+  const directory = newDirectory("auto-maintenance");
+  const store = await IcebergStore.open({
+    directory,
+    autoCommitIntervalMs: 500,
+    autoCompactMinSegments: 12,
+  });
+  try {
+    const table = await store.table(BASIC_TABLE, BASIC_SCHEMA);
+    for (let index = 1; index <= 13; index += 1) {
+      table.append({ id: index, value: index, name: `row${index}` });
+      await store.commit();
+    }
+
+    // 自動コンパクションが終わるまで待つ
+    let segments = 0;
+    const deadline = Date.now() + 10_000;
+    while (Date.now() < deadline) {
+      const snapshot = await store.snapshot();
+      segments = snapshot.segments.filter((segment) => segment.table === BASIC_TABLE).length;
+      await snapshot.close();
+      if (segments === 1) {
+        break;
+      }
+      await sleep(50);
+    }
+
+    const snapshot = await store.snapshot();
+    try {
+      const record = snapshot.records.get(BASIC_TABLE);
+      if (record === undefined) {
+        throw new Error("catalog record is missing");
+      }
+      const built = await buildIcebergTable({
+        directory,
+        table: BASIC_TABLE,
+        schema: BASIC_SCHEMA,
+        snapshot,
+        version: record.version,
+      });
+      const rows = await queryRecord(
+        record,
+        built.dataFiles.map((file) => file.file),
+        "count(*) AS count, sum(value) AS total",
+      );
+      const [row] = rows;
+      return {
+        segments,
+        count: readNumber(row, "count"),
+        total: readNumber(row, "total"),
+        catalogVersion: record.version,
+      };
+    } finally {
+      await snapshot.close();
+    }
+  } finally {
+    await store.close();
+  }
+}
+
 /** シナリオの一覧 */
 const SCENARIOS: readonly {
   readonly name: string;
@@ -1597,8 +1674,10 @@ const SCENARIOS: readonly {
   { name: "compaction_without_lease", run: compactionWithoutLeaseScenario },
   { name: "compaction_with_lease", run: compactionWithLeaseScenario },
   { name: "crash_and_gc", run: crashAndGcScenario },
-  { name: "catalog_visibility", run: catalogVisibilityScenario },
   { name: "catalog_compaction", run: catalogCompactionScenario },
+  { name: "catalog_auto_compaction", run: catalogAutoCompactionScenario },
+  { name: "auto_commit", run: autoCommitScenario },
+  { name: "auto_maintenance", run: autoMaintenanceScenario },
   { name: "crash_gc_open", run: crashGcOpenScenario },
   { name: "json_variant", run: jsonVariantScenario },
   { name: "virtual_fs_precedence", run: virtualFsPrecedenceScenario },

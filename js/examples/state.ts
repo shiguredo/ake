@@ -14,9 +14,6 @@ import type { Loopback } from "./webrtc.ts";
 /** OPFS の直下に作る、ストアのディレクトリの名前。examples-tests のスペックも同じ値を使う */
 const DIRECTORY = "ake-example";
 
-/** Iceberg カタログの名前 */
-const CATALOG_NAME = "ake-examples-catalog";
-
 /**
  * パーティションの幅 (ミリ秒)
  *
@@ -581,7 +578,6 @@ export function openStore(inheritRetention = false): Promise<void> {
 function openWithRetention(maxAgeMs: number | undefined): Promise<Store> {
   return Store.open({
     directory: DIRECTORY,
-    catalogName: CATALOG_NAME,
     partitionMs: PARTITION_MS,
     // 期間なしは false で明示する。undefined は、先に開いたタブの設定を引き継ぐ意味になる
     retention: maxAgeMs === undefined ? false : { maxAgeMs },
@@ -606,7 +602,6 @@ async function openStoreNow(inheritRetention = false): Promise<boolean> {
     opened = inheritRetention
       ? await Store.open({
           directory: DIRECTORY,
-          catalogName: CATALOG_NAME,
           partitionMs: PARTITION_MS,
         })
       : await openWithRetention(retentionMaxAgeMs.value > 0 ? retentionMaxAgeMs.value : undefined);
@@ -695,7 +690,7 @@ async function closeStoreNow(): Promise<void> {
  * ストアの排他は Store.destroy が取得する。開いているストアがある間は削除しない。
  */
 async function removeDirectory(): Promise<void> {
-  await Store.destroy(DIRECTORY, CATALOG_NAME);
+  await Store.destroy(DIRECTORY);
 }
 
 /** 指定した時間だけ待つ */

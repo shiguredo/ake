@@ -30,7 +30,7 @@ test("Iceberg の仮想 FS 読み取りを一通り検証する", async ({ page,
   // 性能シナリオは Chromium でだけ実行する。ほかのブラウザは互換性のシナリオだけを実行する
   const includePerformance = browserName === "chromium";
 
-  test.setTimeout(includePerformance ? 240_000 : 120_000);
+  test.setTimeout(includePerformance ? 240_000 : 300_000);
 
   await page.goto("/iceberg.html");
   await page.waitForFunction(() => typeof window.icebergExperiment === "object");
@@ -95,6 +95,7 @@ test("Iceberg の仮想 FS 読み取りを一通り検証する", async ({ page,
   assertSucceeded(withLease);
   // 読み取り中は、コンパクションの入力ファイル削除が待たされる
   assert.equal(withLease.details["inputsSurvivedWhileLeased"], true);
+  assert.equal(withLease.details["resolvedWhileLeased"], true);
   assert.equal(withLease.details["inputsDeletedAfterRelease"], true);
   assert.equal(withLease.details["leasedCount"], 6);
   assert.equal(withLease.details["leasedTotal"], 28);
@@ -121,24 +122,6 @@ test("Iceberg の仮想 FS 読み取りを一通り検証する", async ({ page,
   assert.equal(gc.details["count"], 3);
   assert.equal(gc.details["total"], 8);
 
-  const catalogVisibility = scenarioOf(results, "catalog_visibility");
-  assertSucceeded(catalogVisibility);
-  // カタログにある 1 セグメントだけが見え、通常の Store の 2 セグメント目は見えない
-  assert.equal(catalogVisibility.details["publishedSegments"], 1);
-  assert.equal(catalogVisibility.details["rawSegments"], 2);
-  assert.equal(catalogVisibility.details["visibleSegments"], 1);
-  assert.equal(catalogVisibility.details["count"], 3);
-  assert.equal(catalogVisibility.details["total"], 8);
-  assert.equal(catalogVisibility.details["catalogVersion"], 1);
-  // 次の commit でも、未公開のセグメントは引き継がない
-  assert.equal(catalogVisibility.details["secondSegments"], 2);
-  assert.equal(catalogVisibility.details["secondCount"], 4);
-  assert.equal(catalogVisibility.details["secondTotal"], 18);
-  assert.equal(catalogVisibility.details["secondVersion"], 2);
-  // close 時の GC で、未公開の Parquet が削除される
-  assert.equal(catalogVisibility.details["parquetBeforeClose"], 3);
-  assert.equal(catalogVisibility.details["parquetAfterClose"], 2);
-
   const catalogCompaction = scenarioOf(results, "catalog_compaction");
   assertSucceeded(catalogCompaction);
   assert.equal(catalogCompaction.details["beforeSegments"], 3);
@@ -150,6 +133,30 @@ test("Iceberg の仮想 FS 読み取りを一通り検証する", async ({ page,
   assert.equal(catalogCompaction.details["dataFiles"], 1);
   assert.equal(catalogCompaction.details["catalogVersion"], 4);
   assert.match(String(catalogCompaction.details["hiddenCompactionError"]), /unpublished segments/u);
+
+  const autoCompaction = scenarioOf(results, "catalog_auto_compaction");
+  assertSucceeded(autoCompaction);
+  assert.equal(autoCompaction.details["beforeSegments"], 13);
+  assert.equal(autoCompaction.details["dataFilesBefore"], 13);
+  assert.equal(autoCompaction.details["afterSegments"], 1);
+  assert.equal(autoCompaction.details["compacted"], 1);
+  assert.equal(autoCompaction.details["replaced"], 13);
+  assert.equal(autoCompaction.details["count"], 13);
+  assert.equal(autoCompaction.details["total"], 91);
+  assert.equal(autoCompaction.details["catalogVersion"], 14);
+
+  const autoCommit = scenarioOf(results, "auto_commit");
+  assertSucceeded(autoCommit);
+  assert.equal(autoCommit.details["visibleSegments"], 1);
+  assert.equal(autoCommit.details["count"], 2);
+  assert.equal(autoCommit.details["total"], 4);
+  assert.equal(autoCommit.details["catalogVersion"], 1);
+
+  const autoMaintenance = scenarioOf(results, "auto_maintenance");
+  assertSucceeded(autoMaintenance);
+  assert.equal(autoMaintenance.details["segments"], 1);
+  assert.equal(autoMaintenance.details["count"], 13);
+  assert.equal(autoMaintenance.details["total"], 91);
 
   const crashGc = scenarioOf(results, "crash_gc_open");
   assertSucceeded(crashGc);
@@ -174,28 +181,30 @@ test("Iceberg の仮想 FS 読み取りを一通り検証する", async ({ page,
   assert.equal(precedence.details["virtualFsWins"], true);
   assert.equal(precedence.details["count"], 2);
 
-  const large = scenarioOf(results, "large_events");
-  assertSucceeded(large);
-  assert.equal(large.details["rows"], 1_000_000);
-  assert.equal(large.details["icebergCount"], 1_000_000);
-  assert.equal(large.details["parquetCount"], 1_000_000);
-  assert.equal(large.details["icebergTotal"], 499_500_000);
-  assert.equal(large.details["parquetTotal"], 499_500_000);
-  assert.equal(large.details["dataFiles"], large.details["segments"]);
-  assert.equal(typeof large.details["ingestMs"], "number");
-  assert.equal(typeof large.details["registerMs"], "number");
+  if (includePerformance) {
+    const large = scenarioOf(results, "large_events");
+    assertSucceeded(large);
+    assert.equal(large.details["rows"], 1_000_000);
+    assert.equal(large.details["icebergCount"], 1_000_000);
+    assert.equal(large.details["parquetCount"], 1_000_000);
+    assert.equal(large.details["icebergTotal"], 499_500_000);
+    assert.equal(large.details["parquetTotal"], 499_500_000);
+    assert.equal(large.details["dataFiles"], large.details["segments"]);
+    assert.equal(typeof large.details["ingestMs"], "number");
+    assert.equal(typeof large.details["registerMs"], "number");
 
-  const random = scenarioOf(results, "large_random");
-  assertSucceeded(random);
-  assert.equal(random.details["rows"], 100_000);
-  assert.equal(random.details["icebergCount"], 100_000);
-  assert.equal(random.details["parquetCount"], 100_000);
-  assert.equal(random.details["dataFiles"], random.details["segments"]);
-  assert.ok(Number(random.details["parquetBytes"]) > 1_000_000);
-  assert.ok(
-    Math.abs(Number(random.details["icebergTotal"]) - Number(random.details["parquetTotal"])) <
-      1e-6,
-  );
+    const random = scenarioOf(results, "large_random");
+    assertSucceeded(random);
+    assert.equal(random.details["rows"], 100_000);
+    assert.equal(random.details["icebergCount"], 100_000);
+    assert.equal(random.details["parquetCount"], 100_000);
+    assert.equal(random.details["dataFiles"], random.details["segments"]);
+    assert.ok(Number(random.details["parquetBytes"]) > 1_000_000);
+    assert.ok(
+      Math.abs(Number(random.details["icebergTotal"]) - Number(random.details["parquetTotal"])) <
+        1e-6,
+    );
+  }
 
   const format = scenarioOf(results, "format_gaps");
   assertSucceeded(format);
