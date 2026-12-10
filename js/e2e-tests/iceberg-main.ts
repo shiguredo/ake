@@ -1997,6 +1997,7 @@ const CONCURRENT_RAW_STORE_SCENARIO_NAMES: ReadonlySet<string> = new Set([
   "crash_rewrite",
   "crash_gc_open",
   "auto_maintenance",
+  "json_variant",
 ]);
 
 async function runAll(options: RunAllOptions = {}): Promise<readonly ScenarioResult[]> {

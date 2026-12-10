@@ -225,13 +225,15 @@ test("Iceberg の仮想 FS 読み取りを一通り検証する", async ({ page,
     assert.equal(crashGc.details["total"], 8);
   }
 
-  const jsonVariant = scenarioOf(results, "json_variant");
-  assertSucceeded(jsonVariant);
-  assert.equal(jsonVariant.details["segments"], 1);
-  assert.equal(jsonVariant.details["count"], 2);
-  assert.equal(jsonVariant.details["statusCount"], 1);
-  assert.equal(jsonVariant.details["path"], "/a");
-  assert.match(String(jsonVariant.details["firstTime"]), /^2026-12-01/u);
+  if (browserName !== "firefox") {
+    const jsonVariant = scenarioOf(results, "json_variant");
+    assertSucceeded(jsonVariant);
+    assert.equal(jsonVariant.details["segments"], 1);
+    assert.equal(jsonVariant.details["count"], 2);
+    assert.equal(jsonVariant.details["statusCount"], 1);
+    assert.equal(jsonVariant.details["path"], "/a");
+    assert.match(String(jsonVariant.details["firstTime"]), /^2026-12-01/u);
+  }
 
   const precedence = scenarioOf(results, "virtual_fs_precedence");
   assertSucceeded(precedence);
