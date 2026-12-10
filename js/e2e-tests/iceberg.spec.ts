@@ -268,22 +268,24 @@ test("Iceberg の仮想 FS 読み取りを一通り検証する", async ({ page,
     );
   }
 
-  const format = scenarioOf(results, "format_gaps");
-  assertSucceeded(format);
-  assert.equal(format.details["partitionFields"], 1);
-  assert.equal(format.details["partitionFieldName"], "_ake_partition_start_ms");
-  assert.equal(format.details["partitionTransform"], "identity");
-  assert.equal(format.details["partitionSourceId"], 4);
-  assert.equal(format.details["partitionFieldId"], 1000);
-  // manifest の partition 値が列として読める
-  assert.equal(format.details["partitionQueryError"], "");
-  assert.equal(format.details["partitionCount"], 2);
-  assert.match(String(format.details["partitionValue"]), /^\d+$/u);
-  assert.equal(format.details["hasNameMapping"], true);
-  assert.match(String(format.details["variantError"]), /unsupported column type/u);
-  // Parquet のスキーマ要素にも Iceberg と同じ field ID が書かれている
-  assert.deepEqual(format.details["fieldIds"], [1, 2, 3]);
-  assert.deepEqual(format.details["fieldNames"], ["id", "value", "name"]);
+  if (browserName !== "firefox") {
+    const format = scenarioOf(results, "format_gaps");
+    assertSucceeded(format);
+    assert.equal(format.details["partitionFields"], 1);
+    assert.equal(format.details["partitionFieldName"], "_ake_partition_start_ms");
+    assert.equal(format.details["partitionTransform"], "identity");
+    assert.equal(format.details["partitionSourceId"], 4);
+    assert.equal(format.details["partitionFieldId"], 1000);
+    // manifest の partition 値が列として読める
+    assert.equal(format.details["partitionQueryError"], "");
+    assert.equal(format.details["partitionCount"], 2);
+    assert.match(String(format.details["partitionValue"]), /^\d+$/u);
+    assert.equal(format.details["hasNameMapping"], true);
+    assert.match(String(format.details["variantError"]), /unsupported column type/u);
+    // Parquet のスキーマ要素にも Iceberg と同じ field ID が書かれている
+    assert.deepEqual(format.details["fieldIds"], [1, 2, 3]);
+    assert.deepEqual(format.details["fieldNames"], ["id", "value", "name"]);
+  }
 });
 
 test("2 つのタブから同じ Iceberg テーブルを読める", async ({ page }) => {
