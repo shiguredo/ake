@@ -7,11 +7,21 @@ Ake は、ブラウザでアプリのデータを追記し、Parquet として�
 
 ## 高レベル `@shiguredo/ake`
 
+高レベルの `Store` は `IcebergStore` である。追加した行は一定間隔で自動的に Iceberg のスナップショットとして公開される。カタログとデータファイルの管理は `Store` が行うため、通常の利用者は内部のパスを意識する必要はない。
+
 ```typescript
 import { Store, isStoreRetentionConflictError } from "@shiguredo/ake";
 
 const store = await Store.open({
   directory: "ake",
+  // 省略すると "ake-ake" になる
+  // catalogName: "ake-ake",
+  // 既定は 5000 ms。0 以下で無効
+  // autoCommitIntervalMs: 5000,
+  // 既定は 12。0 以下で無効
+  // autoCompactMinSegments: 12,
+  // 既定は 2
+  // snapshotRetentionCount: 2,
   retention: { maxAgeMs: 7 * 24 * 3_600_000 },
 });
 
@@ -21,7 +31,13 @@ const stats = await store.table("rtc_stats", {
 });
 
 stats.append({ timestamp_ms: Date.now(), kind: "audio" });
+// 明示的に公開する場合だけ commit する。通常は自動で公開される
 await store.commit();
+
+const snapshot = await store.snapshot();
+const record = snapshot.records.get("rtc_stats");
+console.log(record?.version, record?.dataFiles.length);
+await snapshot.close();
 
 store.onRetentionDrop = (drop) => {
   console.log(drop.table, drop.segments, drop.bytes);
@@ -47,6 +63,10 @@ try {
 | 設定 | 型 | 説明 |
 | --- | --- | --- |
 | `directory` | `string` | OPFS の直下に作るディレクトリの名前 |
+| `catalogName` | `string` | IndexedDB のカタログ名。省略すると `ake-<directory>` になる |
+| `autoCommitIntervalMs` | `number` | 自動コミットの間隔 (ミリ秒)。0 以下で無効。既定は 5000 |
+| `autoCompactMinSegments` | `number` | 自動コンパクションを始めるセグメント数の下限。0 以下で無効。既定は 12 |
+| `snapshotRetentionCount` | `number` | 保持する Iceberg のスナップショット数。正の安全な整数。既定は 2。期限切れのスナップショットが参照していたファイルは、ストアを閉じたときの GC で削除する |
 | `partitionMs` | `number` | パーティションの幅 (ミリ秒)。正の安全な整数。既定は `3_600_000` (1 時間)。既存のストアと違う幅では開けない。同じストアを開くタブは、すべて同じ値を指定する |
 | `retention` | `false \| RetentionOptions` | ストア全体とテーブルごとの保持期間。省略した場合は、最初に開くタブではドロップしない |
 
@@ -57,7 +77,7 @@ try {
 | `maxAgeMs` | `number` | テーブルごとに指定しなかったときの保持期間。単位はミリ秒。`partitionMs` 以上の安全な整数を指定する。デフォルトでは未設定 |
 | `tableMaxAgeMs` | `Readonly<Record<string, number>>` | テーブル名ごとの保持期間。単位はミリ秒。`partitionMs` 以上の安全な整数で、`maxAgeMs` がある場合はその値以下 |
 
-`Store.open` の引数は `{ directory: string; partitionMs?: number; retention?: false | RetentionOptions }` である。
+`Store.open` の引数は `IcebergStoreOptions` である。
 
 パーティションの幅は、ストアを開くときに確定する。幅は保存形式 (Hive のパス) に入るため、開いた後に変えることはできず、既存のストアと違う幅ではリジェクトする。保持期間も、ストアを開くときに確定する。開いた後に変えることはできない。設定は保存しないため、次に開くときに指定し直す。テーブルを作るときに保持期間を指定することはできない。
 
@@ -65,45 +85,64 @@ try {
 
 アプリの更新後、別の版のワーカーがストアを開いている間は、新しい版から同じストアを開けない。古いタブをすべて閉じるか更新し、排他が解放されてから開き直す。
 
-```typescript
-const store = await Store.open({
-  directory: "ake",
-  retention: {
-    maxAgeMs: 7 * 24 * 3_600_000,
-    tableMaxAgeMs: { debug_logs: 24 * 3_600_000 },
-  },
-});
-```
-
 ### `Store`
 
 戻り値の `Store` は次のものを持つ。
 
 | API | 内容 |
 | --- | --- |
-| `table(name, schema)` | テーブルを取得する。登録が成功してから解決する。同じエンジンで登録済みの名前は、カラムの順序と種別を含めて定義が一致するときだけ取得できる |
-| `jsonTable(name, schema)` | JSON のテキストを行として取り込むテーブルを取得する。登録が成功してから解決する |
+| `table(name, schema)` | テーブルを取得して登録する。登録が成功してから解決する。同じエンジンで登録済みの名前は、カラムの順序と種別を含めて定義が一致するときだけ取得できる |
+| `jsonTable(name, schema)` | JSON のテキストを行として取り込むテーブルを取得して登録する。登録が成功してから解決する |
 | `onDropped` | 行を保存できずに捨てたときに呼ばれる関数を設定する |
 | `onRetentionDrop` | 期限切れのパーティションをドロップしたときに呼ばれる関数を設定する。`table`、`segments`、`bytes`、`droppedBeforeMs` を受け取る |
 | `onRetentionDropFailed` | ドロップに失敗したときに呼ばれる関数を設定する。受け取る内容は `onRetentionDrop` と同じで、ドロップは次のティック以降に再試行する |
 | `startupExpiryCandidates` | 起動時に期限切れに見えたデータの概要。`partitions`、`segments`、`bytes` を持つ。同じエンジンを共有するタブには同じ値を返し、ドロップ後も変化しない |
 | `retention` | エンジンが実際に使っている保持期間。指定していない場合は `undefined`。2 つ目のタブが省略した場合は、最初に開いたタブの値になる |
 | `droppedRows` | 保存できずに捨てた行の数 |
-| `commit()` | 追加した行を Parquet として確定する |
-| `compact()` | 小さなセグメントをまとめる。重なった依頼は処理と結果を共有する。処理中に期限切れになった入力は飛ばし、残りをまとめる |
-| `snapshot()` | 確定済みのセグメントの一覧を取得する |
-| `close()` | ストアを閉じる。最後のタブは排他の解放を待つ。ストレージの後始末に失敗した場合は、閉じた上でリジェクトする |
-| `Store.destroy(directory)` | ストアのディレクトリと、その中のすべてのファイルを削除する静的メソッド。開いているストアがあるとリジェクトする |
+| `commit()` | 変更のあったテーブルを Iceberg のカタログへ公開する。通常は自動で公開されるため、明示的に公開する場合だけ呼ぶ |
+| `compact()` | カタログを切り替えながら小さなセグメントをまとめる。重なった依頼は処理と結果を共有する。通常は自動で行われるため、明示的に行う場合だけ呼ぶ |
+| `snapshot()` | 現在のカタログが参照するセグメントとカタログレコードを返す。詳細は「スナップショット」を参照 |
+| `close()` | ストアを閉じる。残っているデータを Iceberg として公開してから閉じる。最後のタブは排他の解放を待つ |
+| `Store.destroy(directory, catalogName?)` | OPFS のディレクトリと IndexedDB のカタログを削除する静的メソッド。開いているストアがあるとリジェクトする |
 | `Store.storageStatus()` | ストレージの利用状況を返す静的メソッド |
 | `isStoreRetentionConflictError(error)` | エラーが、既に開いているストアとの保持期間の不一致を表すかどうかを返す |
 
 `table` と `jsonTable` は非同期である。テーブルの作成に失敗した場合は、返された Promise がリジェクトする。
 
-スキーマは保存しない。すべてのタブを閉じてエンジンを起動し直すと、以前とは別の定義を登録できる。その場合、同じテーブルに異なるスキーマの Parquet ファイルが混在する。
+スキーマは Iceberg のメタデータとして保存する。同じテーブルを開くときは、`table()` または `jsonTable()` で登録する。スナップショットの `records` は、登録したテーブルだけを含む。
 
 `onRetentionDrop` が受け取る `droppedBeforeMs` は、ドロップしたパーティションの終了時刻である。保持期間の境界ではない。
 
-`commit()` の完了は、依頼した時点までの行が一度は確定済みのセグメントとして公開されたことを示す。公開の後にリテンションでドロップされても、コミットの結果は変わらない。
+### 自動コミットと自動コンパクション
+
+`autoCommitIntervalMs` の間隔で、追加した行を Iceberg のスナップショットとして自動的に公開する。0 以下を指定すると自動コミットは無効になり、`commit()` を呼んだときだけ公開する。
+
+`autoCompactMinSegments` 以上のセグメントがあるテーブルは、自動コミットの後にコンパクションする。0 以下を指定すると自動コンパクションは無効になり、`compact()` を呼んだときだけコンパクションする。
+
+`close()` は、残っているデータを公開してから閉じる。
+
+### カタログ
+
+カタログは IndexedDB に保存する。カタログ名は `catalogName` で指定し、省略すると `ake-<directory>` になる。同じディレクトリでもカタログ名が違えば、別のカタログとして扱う。
+
+`snapshot().records` は、テーブル名ごとの現在の `CatalogRecord` を返す。`version`、`metadataPath`、`manifestListPath`、`manifestPath`、`metadataBytes`、`manifestListBytes`、`manifestBytes`、`dataFiles` を持つ。`dataFiles` の各要素は、`path`、`relativePath`、`sizeInBytes`、`recordCount` を持つ。
+
+古いカタログのバージョンは、`snapshotRetentionCount` の数だけ保持する。期限切れのバージョンだけが参照するデータファイルは、ストアを閉じたときの GC で削除する。古いバージョンを読む場合は、低レベル API の `IcebergCatalog` を使う。
+
+### スナップショット
+
+`snapshot()` は、取得した時点の Iceberg スナップショットを `IcebergSnapshot` として返す。`IcebergSnapshot` は `Snapshot` を拡張し、次を持つ。
+
+- `segments`: 現在のカタログが参照するセグメントの一覧
+- `records`: テーブル名ごとのカタログレコード
+- `getFile(segment)`: セグメントの `File` を返す
+- `close()`: スナップショットを閉じる
+
+`segments` の各要素 `SegmentInfo` は、`id`、`table`、`partitionMs`、`partitionStartMs`、`sequence`、`lastSequence`、`bytes`、`rows` を持つ。
+
+スナップショットは、取得したときに開いていたストアに属する。`getFile(segment)` には、その一覧で得た `SegmentInfo` をそのまま渡す。元のストアや一覧を閉じ始めたら取得できない。返された `File` は固定されないため、コンパクションやリテンションで読めなくなったときは一覧を取り直す。
+
+スナップショットを閉じるまで、コンパクションによるファイルの削除は待たされる。読み終わったらすぐに `close()` を呼ぶ。
 
 ### テーブル
 
@@ -111,17 +150,11 @@ const store = await Store.open({
 
 - `append(row)`: 行を追加する
 - `appendBatch(columns)`: カラム単位で行を追加する
-- `flush()`: ここまでの行をエンジンへ送る。確定は `Store.commit()`
+- `flush()`: ここまでの行をエンジンへ送る。Iceberg への公開は自動コミットか `Store.commit()` で行う
 
-`jsonTable()` が返す `JsonTable` は `appendJson(text)` で JSON のテキストを追加し、`flush()` でエンジンへ送る。
+`jsonTable()` が返す `JsonTable` は `appendJson(text)` で JSON のテキストを追加し、`flush()` でエンジンへ送る。JSON テーブルの VARIANT は Iceberg v3 の variant として保存する。
 
 元のストアを閉じ始めた後は、取得済みのテーブルにも追記できない。
-
-### スナップショット
-
-`snapshot()` は、取得した時点で確定済みだったセグメントの一覧を返す。`segments` の各要素 `SegmentInfo` は、`id`、`table`、`partitionMs`、`partitionStartMs`、`sequence`、`lastSequence`、`bytes`、`rows` を持つ。
-
-スナップショットは、取得したときに開いていたストアに属する。`getFile(segment)` には、その一覧で得た `SegmentInfo` をそのまま渡す。元のストアや一覧を閉じ始めたら取得できない。返された `File` は固定されないため、コンパクションやリテンションで読めなくなったときは一覧を取り直す。
 
 ## 低レベル `@shiguredo/ake/api`
 
@@ -145,6 +178,36 @@ Wasm のバイト列から、JavaScript の実行環境ごとに 1 つだけ持�
 バイト列は使わない。準備に失敗した場合はリジェクトし、次の呼び出しで新しい
 バイト列を使える。Wasm がパニックした後は、この関数を呼び直しても例外を投げずに
 解決するが、インスタンスは使えないままである。
+
+### Iceberg の低レベル API
+
+Iceberg のカタログと、スナップショットから Iceberg のメタデータを組み立てる API も
+`@shiguredo/ake/api` で公開している。高レベルの `Store` を使わず、カタログや
+スナップショットを自分で扱う場合に使う。
+
+- `IcebergCatalog`: IndexedDB に保存したカタログ。`load`、`loadVersion`、`listVersions`、`deleteVersions`、`publishMany` など
+- `openCatalog(name)`: カタログを開く
+- `buildIcebergTable(options)`: スナップショットから metadata.json と manifest を組み立てる
+- `buildIcebergJsonTable(options)`: JSON テーブル版
+- `exportIceberg`、`writeIcebergTable`: Iceberg のメタデータの組み立てと書き込み
+- `segmentRelativePathOf(segment)`: セグメントのストアからの相対パスを返す
+- `toCatalogRecord`、`CatalogRecord`、`CatalogDataFile`、`IcebergTableData`
+
+`writeManifest`、`writeManifestList`、`buildTableMetadata` は内部実装であり、まだ公開していない。
+
+### 低レベル `Store`
+
+`@shiguredo/ake/api` の `Store` は、Iceberg カタログを使わず OPFS のセグメントを直接扱う。IcebergStore はこの低レベル Store の上にカタログを重ねている。
+
+- `compact()`: 小さなセグメントをまとめ、元のセグメントを削除する
+- `rewrite()`: 入力を残したまま小さなセグメントをまとめ直す
+- `finalize(paths)`: `rewrite` が残したセグメントを一覧から外し、削除する
+- `removeSealed(paths)`: セグメントを一覧から外す。ファイルは削除しない
+- `snapshot()`: 確定済みのセグメントの一覧を取得する
+- `snapshot.getFile(segment)`: セグメントの `File` を返す
+- `close()`: ストアを閉じる
+
+IcebergStore のコンパクションは `rewrite` と `finalize` を使い、カタログの公開後にだけ元のセグメントを削除する。低レベル `Store.compact` は、カタログを持たない利用者向けの即時削除である。
 
 ### Parquet の読み取り
 
