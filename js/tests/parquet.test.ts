@@ -8,7 +8,6 @@ import { readFile } from "node:fs/promises";
 import { assert, test } from "vite-plus/test";
 
 import {
-  initWasm,
   isInvalidParquetError,
   isTooLargeParquetError,
   isUnknownParquetColumnError,
@@ -23,8 +22,8 @@ import { EngineRunner } from "../src/engine.ts";
 import type { JsonColumnDefinition } from "../src/json.ts";
 import type { ColumnData, FieldDefinition } from "../src/schema.ts";
 import { MemoryStorage } from "../src/storage/memory.ts";
+import { initWasm, wasmParquetFooter } from "../src/wasm.ts";
 import type { EngineOptions } from "../src/wasm.ts";
-import { wasmParquetFooter } from "../src/wasm.ts";
 
 /** 非同期の処理が投げた例外を取り出す */
 async function captureRejection(body: () => Promise<unknown>): Promise<unknown> {

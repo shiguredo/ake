@@ -4,8 +4,8 @@
 // @shiguredo/ake へ投入する。計測の手順は Playwright のスクリプトが制御する。
 
 import type { Schema, Table } from "@shiguredo/ake";
-import { Store } from "@shiguredo/ake/api";
 
+import { Store } from "../src/store.ts";
 import type {
   CaptureOptions,
   CaptureSummary,

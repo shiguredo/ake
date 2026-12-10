@@ -1,4 +1,4 @@
-// 低レベル API の initWasm のテスト。
+// Wasm の初期化函数のテスト。
 //
 // Wasm のインスタンスは JavaScript の実行環境ごとに 1 つだけなので、初期化に失敗しても
 // 次の呼び出しでやり直せることと、準備済みなら呼び直しても失敗しないことを確かめる。
@@ -7,7 +7,7 @@ import { readFile } from "node:fs/promises";
 
 import { assert, test } from "vite-plus/test";
 
-import { initWasm } from "../src/api/index.ts";
+import { initWasm } from "../src/wasm.ts";
 
 // このファイルは Vitest のファイル単位のモジュール隔離を前提にする。他のテストファイルが
 // 先に Wasm を初期化していると、最初の失敗を検証できない。

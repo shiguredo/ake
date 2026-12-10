@@ -17,18 +17,17 @@ import {
   Store as PublicStore,
 } from "@shiguredo/ake";
 import {
-  IcebergStore,
-  Store,
-  openConfiguredStore,
   buildIcebergJsonTable,
   buildIcebergTable,
-  openCatalog,
-  toCatalogRecord,
   segmentRelativePathOf,
 } from "@shiguredo/ake/api";
-import type { CatalogRecord, IcebergTableData } from "@shiguredo/ake/api";
+import type { IcebergTableData } from "@shiguredo/ake/api";
 
+import { openCatalog, toCatalogRecord } from "../src/iceberg/catalog.ts";
+import type { CatalogRecord } from "../src/iceberg/catalog.ts";
+import { IcebergStore } from "../src/iceberg/store.ts";
 import { fieldsOf } from "../src/schema.ts";
+import { Store, openConfiguredStore } from "../src/store.ts";
 import { DuckDbIceberg } from "./iceberg/duckdb.ts";
 import { gcOrphans, listOpfsFiles } from "./iceberg/opfs.ts";
 

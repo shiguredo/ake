@@ -11,7 +11,7 @@ import { AsyncDuckDB, DuckDBDataProtocol, VoidLogger } from "@duckdb/duckdb-wasm
 import type { AsyncDuckDBConnection } from "@duckdb/duckdb-wasm";
 import duckdbWorkerUrl from "@duckdb/duckdb-wasm/dist/duckdb-browser-eh.worker.js?url";
 import duckdbWasmUrl from "@duckdb/duckdb-wasm/dist/duckdb-eh.wasm?url";
-import type { CatalogRecord } from "@shiguredo/ake/api";
+import type { CatalogRecord } from "@shiguredo/ake";
 
 /** バイト列を複製する */
 function copyBytes(bytes: Uint8Array): Uint8Array {

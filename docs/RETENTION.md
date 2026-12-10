@@ -4,7 +4,7 @@
 
 Ake の主目的は、ブラウザでアプリのデータを追記し、Parquet として永続化し、DuckDB で分析できることである。リテンションは、ストレージを有限に保つための補助機能である。行の不変性、追記の性能、コミットの耐久性、複数のタブからの利用、復旧を壊さないことを条件とする。
 
-通常は `@shiguredo/ake` の `Store` を使う。Iceberg のカタログが参照するデータを安全に回収する。低レベル API と Rust のリテンションは、カタログを使わずに Parquet を直接管理する用途に限る。同じディレクトリに両方のリテンションを設定しない。
+通常は `@shiguredo/ake` の `Store` を使う。Iceberg のカタログが参照するデータを安全に回収する。JavaScript の低レベル API は公開していない。Rust のリテンションは、カタログを使わずに Parquet を直接管理する用途に限る。同じディレクトリに両方のリテンションを設定しない。
 
 Ake は行単位の更新と削除を行わない。リテンションは、指定した期間を過ぎたパーティションを丸ごとドロップするライフサイクル操作として実装する。
 
@@ -32,7 +32,7 @@ const store = await Store.open({
 
 Iceberg のスナップショットの期限切れだけでは、最新の版に含まれる行は消えない。`retention` はデータを最新の版から外した上で、Iceberg のメンテナンスと同じく参照のなくなったファイルを回収する。詳しくは [Apache Iceberg のメンテナンス](https://iceberg.apache.org/docs/latest/maintenance/) を参照する。
 
-以降の節では、カタログを使わない低レベル API と Rust のリテンションを説明する。
+以降の節では、Rust のリテンションと、Iceberg カタログとの関係を説明する。
 
 ## 2. 用語
 
@@ -56,30 +56,6 @@ tables/<table>/partition_ms=<ms>/partition_start_ms=<epoch_ms>/<segment>.parquet
 
 DuckDB は、`hive_partitioning` を有効にすると、パスにある `key=value` のディレクトリ名をカラムとして読める。`partition_ms` と `partition_start_ms` は、このためのパーティションの列として予約している。テーブルのカラム名には使えない。
 
-### 低レベル API のパスを DuckDB で扱う
-
-```typescript
-import { DuckDBDataProtocol } from "@duckdb/duckdb-wasm";
-
-// database は初期化済みの AsyncDuckDB
-// runner と storage は起動済みの EngineRunner と、それが使う OpfsStorage
-const names: string[] = [];
-for (const segment of runner.segments().filter((item) => item.table === "logs")) {
-  const file = await storage.getFile(segment.path);
-  await database.registerFileHandle(segment.path, file, DuckDBDataProtocol.BROWSER_FILEREADER, true);
-  names.push(`'${segment.path}'`);
-}
-
-const connection = await database.connect();
-const result = await connection.query(
-  `SELECT partition_start_ms, count(*) AS rows
-   FROM read_parquet([${names.join(", ")}], hive_partitioning = true)
-   GROUP BY partition_start_ms`,
-);
-```
-
-高レベル API で DuckDB にファイルを渡す例は [README](../README.md#duckdb-wasm-から読む) を参照する。
-
 ## 4. 設定
 
 保持期間は、ストアを開くときに確定する。開いた後に変えることはできず、次に開くときに指定し直す。設定は保存しない。パーティションの幅も、ストアを開くときに確定する。
@@ -92,7 +68,7 @@ const result = await connection.query(
 - ストア全体の保持期間がない場合、上限はない。テーブルごとの保持期間を指定したテーブルだけをドロップする
 
 ```typescript
-import { Store } from "@shiguredo/ake/api";
+import { Store } from "@shiguredo/ake";
 
 const store = await Store.open({
   directory: "ake",
@@ -109,11 +85,11 @@ const store = await Store.open({
 
 同じディレクトリを開いているタブがある場合、後から開くタブは同じエンジンを共有する。保持期間を省略すると起動済みの設定を引き継ぎ、違う設定を明示すると接続できない。既存の設定に保持期間がある場合に `false` を指定したときも同じである。保持期間の不一致は `isStoreRetentionConflictError` で判別できる。実際に使っている設定は `store.retention` で取得できる。
 
-`EngineRunner` と Rust でも、保持期間はエンジンの起動時に確定する。テーブルを作るときに保持期間を指定することはできない。復旧したデータの期限切れの判定にも、この設定を使う。
+Rust でも、保持期間はエンジンの起動時に確定する。テーブルを作るときに保持期間を指定することはできない。復旧したデータの期限切れの判定にも、この設定を使う。
 
 ## 5. 判定
 
-エンジンはティックごとの実時刻を受け取らない。起動時の実時刻 `initial_wall_ms` に、起動からの単調時計の経過を加えた値をロジカルウォールとして使う。低レベル JavaScript では、`initialClock` の `wallMs` と `monotonicMs` がこの起点になる。
+エンジンはティックごとの実時刻を受け取らない。起動時の実時刻 `initial_wall_ms` に、起動からの単調時計の経過を加えた値をロジカルウォールとして使う。高レベル API でも、ワーカーが起動したときの実時刻と単調時計を起点にする。
 
 起動後に実時刻が変わっても、ロジカルウォールには反映しない。単調時計の値は起動時や前に受け付けた値を下回ってはならない。下回る値は拒否し、状態は変えない。行を受け付ける時刻も同じ時計で測り、次のパーティションに達していれば、追記先をその場で切り替える。
 
@@ -136,7 +112,7 @@ const store = await Store.open({
 
 ## 6. ドロップの実行
 
-期限切れの判定とドロップの依頼は、ティックのときだけ行う。Rust では `Event::Tick`、`EngineRunner` では `tick()` を使う。低レベルの `Store` ではワーカーが定期的にティックを送る。
+期限切れの判定とドロップの依頼は、ティックのときだけ行う。Rust では `Event::Tick` を使う。高レベル API では、ワーカーが定期的にティックを送る。
 
 - 同時に依頼するディレクトリの削除は 1 件だけであり、1 回のティックで依頼する削除も 1 件だけにする。残りは後続のティックで処理する
 - 失敗したパーティションは待ち行列の末尾へ戻す。特定のパーティションが後続を追い越し続けないようにするためである
@@ -156,108 +132,11 @@ const store = await Store.open({
 | --- | --- |
 | `PartitionDropped` | 期限切れのパーティションをドロップした。`table`、`partition_start_ms`、`segments`、`bytes` を持つ |
 | `PartitionDropFailed` | ドロップに失敗した。失敗したパーティションは待ち行列の末尾へ戻り、次のティック以降に再試行する |
-| `startupExpiryCandidates` / `Ready` | 起動した時点で期限切れに見えるが、猶予のため残しているデータの概要。低レベル JavaScript では `startupExpiryCandidates`、Rust では `Notification::Ready` の `expiry_candidate_partitions`、`expiry_candidate_segments`、`expiry_candidate_bytes` で受け取る |
-
-低レベルの `Store` の `onRetentionDrop` と `onRetentionDropFailed` は、テーブル名、セグメント数、バイト数、対象のパーティションの終了時刻を渡す。終了時刻は `droppedBeforeMs` であり、保持期間の境界ではない。
+| `startupExpiryCandidates` / `Ready` | 起動した時点で期限切れに見えるが、猶予のため残しているデータの概要。高レベル API では `store.startupExpiryCandidates`、Rust では `Notification::Ready` の `expiry_candidate_partitions`、`expiry_candidate_segments`、`expiry_candidate_bytes` で受け取る |
 
 コミットはリテンションとは別である。`commit()` の完了は、依頼した時点までの行が一度は確定済みのセグメントとして公開されたことを示す。公開の後にリテンションでドロップされても、コミットの結果は変わらない。
 
 ## 8. API
-
-### 低レベル JavaScript の `Store` (`@shiguredo/ake/api`)
-
-```typescript
-import { Store } from "@shiguredo/ake/api";
-
-const store = await Store.open({
-  directory: "ake",
-  retention: {
-    maxAgeMs: 7 * 24 * 3_600_000,
-    tableMaxAgeMs: {
-      debug_logs: 24 * 3_600_000,
-    },
-  },
-});
-
-const debugLogs = await store.table("debug_logs", {
-  timestamp_ms: "float64",
-  message: "string",
-});
-debugLogs.append({ timestamp_ms: Date.now(), message: "started" });
-await store.commit();
-
-store.onRetentionDrop = (drop) => {
-  console.log(drop.table, drop.segments, drop.bytes, drop.droppedBeforeMs);
-};
-store.onRetentionDropFailed = (failed) => {
-  console.log(failed.table, failed.segments, failed.bytes);
-};
-
-console.log(store.retention);
-console.log(store.startupExpiryCandidates);
-```
-
-パーティションの幅を指定する場合は、`partitionMs` を使う。既定値は 1 時間であり、保持期間はこの値以上にする。
-
-2 つ目のタブで、既に開いているストアと違う保持期間を明示した場合を判別できる。
-
-```typescript
-import { Store, isStoreRetentionConflictError } from "@shiguredo/ake/api";
-
-try {
-  await Store.open({
-    directory: "ake",
-    retention: { maxAgeMs: 24 * 3_600_000 },
-  });
-} catch (error) {
-  if (isStoreRetentionConflictError(error)) {
-    console.log("retention differs from the already open store");
-  }
-}
-```
-
-### 低レベル JavaScript の `EngineRunner` (`@shiguredo/ake/api`)
-
-```typescript
-import { EngineRunner, OpfsStorage, loadWasm } from "@shiguredo/ake/api";
-
-const wasm = await loadWasm();
-const storage = await OpfsStorage.open("ake");
-const { runner, startupExpiryCandidates } = await EngineRunner.start(
-  wasm,
-  storage,
-  {
-    rowGroupTargetBytes: 256 * 1024,
-    rowGroupIntervalMs: 5_000,
-    segmentMaxBytes: 32 * 1024 * 1024,
-    segmentIntervalMs: 5_000,
-    maxPendingIoBytes: 16 * 1024 * 1024,
-    compactionMinSegments: 12,
-    compression: "zstd",
-    statistics: true,
-    partitionMs: 3_600_000,
-    initialClock: { wallMs: Date.now(), monotonicMs: performance.now() },
-    retention: { maxAgeMs: 7 * 24 * 3_600_000 },
-  },
-  {
-    onSegmentFailed: (path, lostRows) => {
-      console.log(path, lostRows);
-    },
-    onPartitionDropped: (dropped) => {
-      console.log(dropped.table, dropped.partitionStartMs);
-    },
-    onPartitionDropFailed: (failed) => {
-      console.log(failed.table, failed.partitionStartMs);
-    },
-  },
-);
-
-console.log(startupExpiryCandidates);
-
-runner.tick(performance.now());
-```
-
-`tick` と `append`、`appendJson`、`appendJsonEncoded` には、`initialClock.monotonicMs` を起点にした同じ単調時計の値を渡す。値は起点以上で、前に渡した値以上でなければならない。
 
 ### Rust
 

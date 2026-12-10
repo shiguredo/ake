@@ -5,7 +5,8 @@
 // bigint は Playwright が受け渡せるが、JSON として扱える文字列にして返す。
 
 import type { StorageStatus } from "@shiguredo/ake";
-import type { StoreOptions } from "@shiguredo/ake/api";
+
+import type { StoreOptions } from "../src/store.ts";
 
 /**
  * テストページだけで使う内部設定

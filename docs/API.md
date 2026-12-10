@@ -3,7 +3,7 @@
 Ake は、ブラウザでアプリのデータを追記し、Parquet として永続化し、DuckDB で分析するためのストアである。公開 API は 2 つのエントリポイントに分かれる。
 
 - 高レベル `@shiguredo/ake`: 通常の利用者向け。テーブルの書き込みとスナップショットの読み取りに、内部のパスは必要ない
-- 低レベル `@shiguredo/ake/api`: パーティションの幅、起動時の時計、I/O、コンパクションを細かく制御したい利用者向け。Wasm の読み込みと、ストアを開かない Parquet の読み取りもここに含む
+- 低レベル `@shiguredo/ake/api`: ストアを開かない Parquet の読み取りと、Iceberg のメタデータの組み立て・書き出し。Iceberg の可視性を壊し得る操作は公開しない
 
 ## 高レベル `@shiguredo/ake`
 
@@ -156,62 +156,27 @@ await snapshot.close();
 
 ## 低レベル `@shiguredo/ake/api`
 
-```typescript
-import { EngineRunner, OpfsStorage, initWasm, loadWasm, wasmUrl } from "@shiguredo/ake/api";
-```
+公開しているのは、Iceberg の可視性を変えない API だけである。
 
-### 低レベルの `Store.open(options)`
+- ストアを開かずに、確定済みの Parquet を読む API
+- スナップショットから Iceberg のメタデータを組み立て、書き出す API
+- `segmentRelativePathOf(segment)`: セグメントのストアからの相対パスを返す
+- Wasm の読み込み (`wasmUrl`、`loadWasm`、`initWasm`)
 
-`@shiguredo/ake/api` の `Store` は、Iceberg のカタログを使わずに OPFS のセグメントを直接扱う。`directory`、`partitionMs`、`retention` を指定できる。`retention` の設定、ドロップの通知、設定が違うタブのエラー判定は [リテンション仕様](RETENTION.md) を参照する。
+低レベル `Store`、エンジン、OPFS、IndexedDB のカタログを直接操作する API は公開していない。これらは IcebergStore の可視性、リテンション、コンパクションの前提を壊し得るため、内部専用である。通常の読み書きは `@shiguredo/ake` の `Store` を使う。
 
-Iceberg が管理するパーティションを削除しないよう、Iceberg のストアとは別のディレクトリを使う。
+### Iceberg のメタデータ
 
-### `loadWasm(url?)`
-
-Wasm を読み込み、バイト列を返す。`url` を省略すると配布物に含まれる Wasm を使う。
-初期化は行わない。
-
-`wasmUrl` は配布物に含まれる Wasm の URL である。`loadWasm` は `fetch` を使うため、
-`wasmUrl` が `file://` になる Node.js では失敗する。
-
-### `initWasm(wasm)`
-
-Wasm のバイト列から、JavaScript の実行環境ごとに 1 つだけ持つ Wasm のインスタンスを準備する。
-`loadWasm` で読み込んだバイト列や、Node.js で `readFile` したバイト列を渡す。
-既に準備済みの場合は何もしない。準備中の場合は、その準備の完了を待ち、渡された
-バイト列は使わない。準備に失敗した場合はリジェクトし、次の呼び出しで新しい
-バイト列を使える。Wasm がパニックした後は、この関数を呼び直しても例外を投げずに
-解決するが、インスタンスは使えないままである。
-
-### Iceberg の低レベル API
-
-Iceberg のカタログと、スナップショットから Iceberg のメタデータを組み立てる API も
-`@shiguredo/ake/api` で公開している。高レベルの `Store` を使わず、カタログや
-スナップショットを自分で扱う場合に使う。
-
-- `IcebergCatalog`: IndexedDB に保存したカタログ。`load`、`loadVersion`、`listVersions`、`deleteVersions`、`listTables`、`publish`、`publishMany`、`close` を持つ
-- `openCatalog(name)`: カタログを開く
 - `buildIcebergTable(options)`: スナップショットから metadata.json と manifest を組み立てる
 - `buildIcebergJsonTable(options)`: JSON テーブル版
-- `exportIceberg`、`writeIcebergTable`: Iceberg のメタデータの組み立てと書き込み
+- `exportIceberg`、`writeIcebergTable`: 組み立てたメタデータを OPFS に書き出す
 - `segmentRelativePathOf(segment)`: セグメントのストアからの相対パスを返す
-- `toCatalogRecord`、`CatalogRecord`、`CatalogDataFile`、`IcebergTableData`
 
-`writeManifest`、`writeManifestList`、`buildTableMetadata` は内部実装であり、まだ公開していない。
+`options.snapshot` には、`Store.snapshot()` が返すスナップショットを渡せる。`IcebergCatalog`、`openCatalog`、`toCatalogRecord` は内部実装である。
 
-### 低レベル `Store`
+### Wasm の読み込み
 
-`@shiguredo/ake/api` の `Store` は、Iceberg カタログを使わず OPFS のセグメントを直接扱う。IcebergStore はこの低レベル Store の上にカタログを重ねている。
-
-- `compact()`: 小さなセグメントをまとめ、元のセグメントを削除する
-- `rewrite(tables?)`: 入力を残したまま小さなセグメントをまとめ直す。`tables` を指定すると、そのテーブルのセグメントだけを対象にする
-- `finalize(paths)`: `rewrite` が残したセグメントを一覧から外し、削除する
-- `removeSealed(paths)`: セグメントを一覧から外す。ファイルは削除しない
-- `snapshot()`: 確定済みのセグメントの一覧を取得する
-- `snapshot.getFile(segment)`: セグメントの `File` を返す
-- `close()`: ストアを閉じる
-
-IcebergStore のコンパクションは `rewrite` を使い、カタログを公開した後は、期限切れになったバージョンから `removeSealed` で一覧を外す。ファイルの削除は、ストアを閉じたときの GC が行う。低レベル `Store.compact` は、カタログを持たない利用者向けの即時削除である。
+`wasmUrl` は配布物に含まれる Wasm の URL、`loadWasm(url?)` は読み込んだバイト列を返す。`initWasm(wasm)` は、Node.js など `fetch` が `file://` を読めない環境で、読み込んだバイト列からインスタンスを準備する。ブラウザでは Parquet の読み取り API が自分で読み込むため、呼ぶ必要はない。初期化に失敗した場合は次の呼び出しでやり直せる。
 
 ### Parquet の読み取り
 
@@ -344,100 +309,6 @@ VARIANT のカラムは、初期実装では列として読めない。Footer �
 #### `timestampToDate(microseconds)`
 
 UTC のマイクロ秒を `Date` にする。`Date` はミリ秒までしか表せないため、1 ms 未満は過去側へ切り下げられる。
-
-### `OpfsStorage.open(directory)`
-
-OPFS のストアのルートを開く。同じディレクトリを同時に開いてよいエンジンは 1 つだけであり、他のワーカーやエンジンが開いている場合はリジェクトする。`StorageBackend` を実装して別のストレージを使うこともできるが、その場合は排他を呼び出し側で行う。
-
-ディレクトリ名に使えるのは、半角英数字、`_`、`-` の 1〜64 文字である。開いていないストアは `OpfsStorage.destroy(directory)` で破棄できる。`getFile(path)` は確定済みのファイルを `File` として返す。I/O と読み取りを順に実行し、閉鎖では受け付け済みの操作と排他の解放を待つ。
-
-### `EngineRunner.start(wasm, storage, options, listener)`
-
-エンジンを起動する。戻り値は `runner`、`deletedIncompleteSegments`、`startupExpiryCandidates` を持つ。排他は `OpfsStorage.open` が行う。
-
-`EngineOptions` は次のものを持つ。
-
-| 設定 | 型 | 説明 |
-| --- | --- | --- |
-| `rowGroupTargetBytes` | `number` | ローグループの目標サイズ (バイト) |
-| `rowGroupIntervalMs` | `number` | ローグループを書き出す間隔 (ミリ秒) |
-| `segmentMaxBytes` | `number` | セグメントの最大サイズ (バイト) |
-| `segmentIntervalMs` | `number` | セグメントを切り替える間隔 (ミリ秒) |
-| `maxPendingIoBytes` | `number` | 完了していない書き込みの合計がこの値を超えると追記を受け付けない。単位はバイト |
-| `partitionMs` | `number` | パーティションの幅。単位はミリ秒。デフォルトは `3_600_000` で、1 時間に相当する。既存のファイルと異なる幅ではストアを開けない |
-| `initialClock` | `{ wallMs: number; monotonicMs: number }` | 起動したときの実時刻と単調時計の値。省略すると、エンジンを作った時点の `Date.now()` と `performance.now()` を使う |
-| `retention` | `RetentionOptions` | ストア全体とテーブルごとの保持期間。指定する期間は `partitionMs` 以上とする。省略するとドロップしない |
-| `compactionMinSegments` | `number` | 自動でまとめるセグメント数の下限。0 で自動まとめを止める |
-| `compression` | `Compression` | Parquet の圧縮方式 |
-| `statistics` | `boolean` | Parquet に統計情報を書き込むかどうか |
-
-`tick` と `append`、`appendJson`、`appendJsonEncoded` には、起動時と同じ単調時計の値を渡す。ミリ秒未満を切り捨てた値が、起動時や前に受け付けた値を下回る場合は例外になる。
-
-`EngineListener` は次のものを持つ。
-
-- `onSegmentFailed`: セグメントを保存できなかったときの通知
-- `onPartitionDropped`: 期限切れのパーティションをドロップしたときの通知。`table`、`partitionStartMs`、`segments`、`bytes` を持つ
-- `onPartitionDropFailed`: ドロップに失敗したときの通知。次のティック以降に再試行する
-
-### `EngineRunner` のメソッド
-
-```typescript
-// wasm と storage は loadWasm() と OpfsStorage.open() で用意する
-const { runner, startupExpiryCandidates } = await EngineRunner.start(
-  wasm,
-  storage,
-  {
-    rowGroupTargetBytes: 256 * 1024,
-    rowGroupIntervalMs: 5_000,
-    segmentMaxBytes: 32 * 1024 * 1024,
-    segmentIntervalMs: 5_000,
-    maxPendingIoBytes: 16 * 1024 * 1024,
-    compactionMinSegments: 12,
-    compression: "zstd",
-    statistics: true,
-    initialClock: { wallMs: Date.now(), monotonicMs: performance.now() },
-    retention: { maxAgeMs: 7 * 24 * 3_600_000 },
-  },
-  {
-    onSegmentFailed: (path, lostRows) => {
-      console.log(path, lostRows);
-    },
-  },
-);
-
-console.log(startupExpiryCandidates);
-runner.tick(performance.now());
-```
-
-- `createTable(name, fields)`: テーブルを作る。保持期間は `EngineOptions.retention` で指定する
-- `createJsonTable(name, columns, payload)`: JSON を取り込むテーブルを作る
-- `append(table, columns, monotonicMs)`: 行を追加する
-- `appendJson(table, texts, monotonicMs)`: JSON のテキストを追加する
-- `appendJsonEncoded(table, data, lengths, monotonicMs)`: エンコード済みの JSON のテキストを追加する
-- `commit()`: 行を確定する
-- `tick(monotonicMs)`: 単調時計の値を通知する。期限切れの判定とドロップ、自動のコンパクションはこの通知で進む。追記時にもパーティションは切り替わる
-- `pump()`: 進行中の I/O を進める
-- `compact()`: 小さなセグメントをまとめる。処理中に期限切れになった入力は飛ばし、残りをまとめる
-- `rewrite(tables?)`: 入力を残したままセグメントをまとめ直す。`tables` を指定すると、そのテーブルのセグメントだけを対象にする
-- `removeSealed(paths)`: セグメントを確定済みの一覧から外す。ファイルは削除しない
-- `finalize(paths)`: `rewrite` が残したセグメントを一覧から外し、削除を依頼する
-- `isCompacting()`: コンパクションが進行中かどうかを返す
-- `segments()`: 確定済みのセグメントを返す
-- `close()`: エンジンを閉じる
-
-### `AkeEngine` と `wasmUrl`
-
-`AkeEngine` は Wasm のエンジンを直接扱う低レベル API である。`wasmUrl` は配布物に含まれる Wasm の URL である。通常は `EngineRunner` を使う。
-
-復旧に失敗すると、`EngineRunner.start` は理由を含むエラーでリジェクトする。理由には、ファイルを列挙できなかったこと、旧レイアウトのセグメントがあったこと、パーティションの幅が設定と違うこと、開始時刻が幅の倍数でないことが含まれる。
-
-低レベル API は内部の Hive 形式のパスを扱う。セグメントのパスは `tables/<table>/partition_ms=<ms>/partition_start_ms=<epoch_ms>/<segment>.parquet` である。データファイルには、ユーザーのカラムの後ろに `_ake_partition_start_ms` (INT64) のカラムが入る。この名前は予約されている。
-
-### `StorageBackend`
-
-ストレージの実装が満たすインターフェースである。`create`、`list`、`read`、`write`、`sync`、`rename`、`delete`、`deleteDirectory`、`close` を持つ。`deleteDirectory` はディレクトリの中のファイルを再帰的に削除する。リテンションのドロップはこのメソッドを使うため、独自の実装では必ず実装する。
-
-I/O は依頼順に、前の操作の結果を返してから次を実行する。ドロップの後に先行する書き込みが完了すると、ドロップしたパーティションにファイルが残るためである。`EngineRunner` が依頼順を守る。独自のバックエンドを併用する場合は、その経路の操作も同じ順序で実行する。
 
 ## 関連ドキュメント
 

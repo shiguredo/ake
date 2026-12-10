@@ -42,8 +42,6 @@ Ake (#CC543A) は、ブラウザで動作する [Apache Iceberg](https://iceberg
   - カラムごとの最小値と最大値を書き出す
 - JSON の取り込み
   - JSON のテキストを VARIANT のカラムに保存し、指定したキーを型付きのカラムにも写す
-- リテンション (低レベル API)
-  - 保持期間を過ぎたパーティションをまとめてドロップする
 - コンパクション
   - 小さなファイルを、行を変えずに 1 つのファイルへまとめて書き直す
   - カタログを新しいスナップショットへ切り替えた後に、古いファイルを GC する
@@ -257,7 +255,7 @@ WebRTC の統計情報を Iceberg テーブルに溜め、[DuckDB-Wasm](https://
 ## ドキュメント
 
 - [API](docs/API.md)
-- [リテンション (低レベル API)](docs/RETENTION.md)
+- [リテンション](docs/RETENTION.md)
 - [ベンチマーク](docs/BENCHMARK.md)
 
 ## ライセンス

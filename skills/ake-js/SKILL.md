@@ -307,7 +307,6 @@ JSON のテキスト 1 件が 1 行になります。型付きのカラムへ写
   - 永続化されていないストレージは、容量が足りなくなると、ブラウザがオリジンのデータごと消すことがある
   - `Store.open()` は、ブラウザにストレージの永続化を要求する。認めるかどうかはブラウザが決める
     - 許可のダイアログを表示するブラウザもある。`Store.open()` は、その答えを待たない
-    - 永続化を要求しないようにするには、低レベル API の `EngineRunner` を使う
   - 永続化されているかどうかと、容量の見積もりは、`Store.storageStatus()` で取得できる
 - スキーマ
   - 登録したスキーマは Iceberg のメタデータとして保存する。ストアを開くたびに、`table()` か `jsonTable()` で登録する
@@ -351,85 +350,16 @@ console.log(result.compacted, result.replaced);
 
 ## 低レベル API (`@shiguredo/ake/api`)
 
-`Store`、`EngineRunner`、`OpfsStorage`、Wasm の読み込み、Parquet の読み取り API を公開する。パーティションの幅、起動時の時計、ティック、コンパクションを細かく制御できる。
+公開しているのは、Iceberg の可視性を変えない API だけである。
 
-- 低レベルの `Store` は Iceberg のカタログを使わず、`Store.open()` の `retention` でパーティションの保持期間を指定できる。Iceberg のストアとは別のディレクトリを使う
-- `EngineRunner.start(wasm, storage, options, listener)` は、`runner`、起動時に削除を依頼した不完全なセグメントの数 (`deletedIncompleteSegments`)、`startupExpiryCandidates` を返す
-- `EngineRunner` は `createTable`、`createJsonTable`、`append`、`appendJson`、`appendJsonEncoded`、`commit`、`compact`、`segments`、`tick`、`pump`、`close` を持つ
-  - `rewrite(tables?)` は入力を残したままセグメントをまとめ直し、`removeSealed(paths)` は一覧から外し、`finalize(paths)` は一覧から外して削除を依頼する。Iceberg のカタログを自分で更新する場合に使う
-- `OpfsStorage.open(directory)` はストアの排他ロックを取得する。`close()` で解放する
-- `StorageBackend` を実装して別のストレージを使う場合は、`deleteDirectory` を含むすべてのメソッドを実装する。排他は呼び出し側で行う
-- `runner.tick(monotonicMs)` で単調時計を通知する。時間による row group の出力、セグメントのローテーション、期限切れの判定とドロップ、自動のコンパクションはこの通知で進む。パーティションの切り替えは、追記のときにも起きる
-- `append`、`appendJson`、`appendJsonEncoded` の最後の引数にも、同じ単調時計の値を渡す
-- `listener.onPartitionDropped` / `onPartitionDropFailed` でドロップを通知する
-- `initWasm(wasm)` は Wasm のバイト列からインスタンスを準備する。Node.js など `fetch` で配布物の Wasm を読めない環境で使う
-- `AkeEngine` は Wasm のエンジンを直接扱う。`wasmUrl` は配布物に含まれる Wasm の URL である
+- `readParquetFooter`、`readParquetColumns`、`numRows`: ストアを開かずに、確定済みの Parquet を読む
+- `buildIcebergTable`、`buildIcebergJsonTable`、`exportIceberg`、`writeIcebergTable`: スナップショットから Iceberg のメタデータを組み立て、書き出す
+- `segmentRelativePathOf(segment)`: セグメントのストアからの相対パスを返す
+- `wasmUrl`、`loadWasm`、`initWasm`: Wasm の読み込み。Node.js など `fetch` が `file://` を読めない環境で使う
 
-`EngineOptions` の `partitionMs`、`initialClock`、`retention` 以外は必須である。
+低レベル `Store`、エンジン、OPFS、IndexedDB のカタログを直接操作する API は公開していない。これらは IcebergStore の可視性、リテンション、コンパクションの前提を壊し得るためである。通常の読み書きは `@shiguredo/ake` の `Store` を使う。
 
-| 設定 | 型 | 内容 |
-| --- | --- | --- |
-| `partitionMs` | `number` | パーティションの幅 (ミリ秒)。既定値は `3_600_000` |
-| `initialClock` | `{ wallMs: number; monotonicMs: number }` | 起動時の実時刻と単調時計。省略すると `Date.now()` と `performance.now()` を使う |
-| `retention` | `RetentionOptions` | ストア全体とテーブルごとの保持期間。省略するとドロップしない |
-| `rowGroupTargetBytes` | `number` | row group の目標サイズ (バイト) |
-| `rowGroupIntervalMs` | `number` | row group を書き出す間隔 (ミリ秒) |
-| `segmentMaxBytes` | `number` | セグメントの最大サイズ (バイト) |
-| `segmentIntervalMs` | `number` | セグメントを切り替える間隔 (ミリ秒) |
-| `maxPendingIoBytes` | `number` | 完了していない書き込みの上限 (バイト) |
-| `compactionMinSegments` | `number` | 自動コンパクションの下限。0 で無効、1 を指定した場合は 2 として扱う |
-| `compression` | `Compression` | ページの圧縮方式 |
-| `statistics` | `boolean` | カラム統計情報を生成するか |
-
-```typescript
-import { EngineRunner, OpfsStorage, loadWasm } from "@shiguredo/ake/api";
-
-const wasm = await loadWasm();
-const storage = await OpfsStorage.open("ake");
-const { runner, startupExpiryCandidates } = await EngineRunner.start(
-  wasm,
-  storage,
-  {
-    rowGroupTargetBytes: 256 * 1024,
-    rowGroupIntervalMs: 5_000,
-    segmentMaxBytes: 32 * 1024 * 1024,
-    segmentIntervalMs: 5_000,
-    maxPendingIoBytes: 16 * 1024 * 1024,
-    compactionMinSegments: 12,
-    compression: "zstd",
-    statistics: true,
-    partitionMs: 3_600_000,
-    initialClock: { wallMs: Date.now(), monotonicMs: performance.now() },
-    retention: { maxAgeMs: 7 * 24 * 3_600_000 },
-  },
-  {
-    onSegmentFailed: (path, lostRows) => {
-      console.log("segment failed:", path, lostRows);
-    },
-    onPartitionDropped: (dropped) => {
-      console.log(dropped.table, dropped.partitionStartMs, dropped.segments, dropped.bytes);
-    },
-    onPartitionDropFailed: (failed) => {
-      console.log(failed.table, failed.partitionStartMs, failed.segments, failed.bytes);
-    },
-  },
-);
-
-console.log(startupExpiryCandidates);
-
-runner.tick(performance.now());
-await runner.pump();
-await runner.compact();
-await runner.close();
-```
-
-低レベル API のセグメントのパスは、内部の Hive 形式である。高レベル API はこのパスを公開しない。
-
-```text
-tables/<テーブル名>/partition_ms=<ms>/partition_start_ms=<epoch_ms>/000000.parquet         確定済みのセグメント
-tables/<テーブル名>/partition_ms=<ms>/partition_start_ms=<epoch_ms>/000001.parquet.tmp     書き込み中のセグメント
-tables/<テーブル名>/partition_ms=<ms>/partition_start_ms=<epoch_ms>/000002-000005.parquet  連番 2 から 5 のセグメントをまとめたもの
-```
+`buildIcebergTable` などの `options.snapshot` には、`Store.snapshot()` が返すスナップショットを渡せる。`IcebergCatalog` や `openCatalog` は内部実装である。
 
 ## DuckDB-Wasm から読む
 
