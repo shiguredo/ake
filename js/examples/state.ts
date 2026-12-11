@@ -246,6 +246,8 @@ let refreshTimer: ReturnType<typeof setInterval> | undefined;
 
 /** 自動で実行している途中のクエリ。実行していない間は undefined */
 let autoQuery: Promise<void> | undefined;
+/** 実行中の定期更新。実行していない間は undefined */
+let refreshOperation: Promise<void> | undefined;
 
 /** 実行している途中の操作の数。0 になるまでボタンを押せなくする */
 let runningOperations = 0;
@@ -430,6 +432,27 @@ async function waitForAutoQuery(): Promise<void> {
   }
 }
 
+/** 定期更新を 1 回始める。すでに実行中なら何もしない */
+function startRefresh(): void {
+  if (refreshOperation !== undefined) {
+    return;
+  }
+  refreshOperation = (async (): Promise<void> => {
+    try {
+      await refreshQuietly();
+    } finally {
+      refreshOperation = undefined;
+    }
+  })();
+}
+
+/** 実行している途中の定期更新があれば、その終了を待つ */
+async function waitForRefresh(): Promise<void> {
+  if (refreshOperation !== undefined) {
+    await refreshOperation;
+  }
+}
+
 /**
  * 確定済みのセグメントの一覧を読み直し、新しいファイルが確定されていればクエリを実行し直す
  *
@@ -588,10 +611,7 @@ async function openStoreNow(): Promise<void> {
     return;
   }
   // セグメントは自動で確定されるため、一覧を定期的に読み直す
-  refreshTimer ??= setInterval(() => {
-    // 失敗は refreshQuietly の中で処理しているため、完了は待たない
-    void refreshQuietly();
-  }, REFRESH_INTERVAL_MS);
+  refreshTimer ??= setInterval(startRefresh, REFRESH_INTERVAL_MS);
   await refreshQuietly();
 }
 
@@ -603,6 +623,11 @@ async function openStoreNow(): Promise<void> {
  */
 async function closeStoreNow(): Promise<void> {
   stopCollecting();
+  if (refreshTimer !== undefined) {
+    clearInterval(refreshTimer);
+    refreshTimer = undefined;
+  }
+  await waitForRefresh();
   storeStatus.value = "clearing";
   const closing = store;
   // 以後、一覧の読み直しと自動のクエリが、閉じるストアを使わないようにする
