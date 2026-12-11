@@ -6,8 +6,11 @@
 import { readParquetColumns } from "../api/parquet.ts";
 import type { FieldDefinition } from "../schema.ts";
 import type { Snapshot, SegmentInfo } from "../store.ts";
+import { fromCatalogStatistics } from "./catalog.ts";
 import type { IcebergCatalogDataFile, IcebergCatalogDeleteFile } from "./catalog.ts";
 import { segmentRelativePathOf } from "./export.ts";
+import { matchesFilter, mayMatchStatistics } from "./filter.ts";
+import type { IcebergFilter } from "./filter.ts";
 import { readDeletionPositions } from "./positions.ts";
 import { rowAt } from "./rows.ts";
 
@@ -27,6 +30,8 @@ export interface ReadTableInput {
   readonly deleteFiles: readonly IcebergCatalogDeleteFile[];
   /** ユーザーのカラム定義 */
   readonly fields: readonly FieldDefinition[];
+  /** 行のフィルタ。統計で一致しないと分かったファイルは読まない */
+  readonly where?: IcebergFilter | undefined;
 }
 
 /** 1 つのデータファイルを読み、削除済みの位置を除いた行を返す */
@@ -81,10 +86,19 @@ export async function* iterateTableRows(
 ): AsyncGenerator<Readonly<Record<string, unknown>>> {
   const deletedByFile = await readDeletionPositions(input.directory, input.deleteFiles);
   for (const dataFile of input.dataFiles) {
-    const deleted = deletedByFile.get(dataFile.relativePath) ?? new Set<string>();
-    const fileRows = await readDataFile(input, dataFile, deleted);
-    for (const row of fileRows) {
-      yield row;
+    // 統計から一致する行がないと分かるファイルは読まない
+    const statistics =
+      dataFile.statistics === undefined ? undefined : fromCatalogStatistics(dataFile.statistics);
+    const mayMatch =
+      input.where === undefined || mayMatchStatistics(statistics, input.fields, input.where);
+    if (mayMatch) {
+      const deleted = deletedByFile.get(dataFile.relativePath) ?? new Set<string>();
+      const fileRows = await readDataFile(input, dataFile, deleted);
+      for (const row of fileRows) {
+        if (input.where === undefined || matchesFilter(row, input.where)) {
+          yield row;
+        }
+      }
     }
   }
 }

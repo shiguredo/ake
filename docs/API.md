@@ -73,8 +73,8 @@ await snapshot.close();
 | --- | --- |
 | `table(name, schema, options?)` | テーブルを取得して登録する。登録が成功してから解決する。同じエンジンで登録済みの名前は、カラムの順序と種別を含めて定義が一致するときだけ取得できる。カタログに保存しているスキーマの末尾にカラムを追加できる。NULL を許容しないカラムを追加する場合は、`options.defaults` に既定値を指定する。追加したカラムは、既存の行では既定値、既定値がなければ NULL になる。それ以外のスキーマの変更は `SchemaMismatchError` でリジェクトする |
 | `jsonTable(name, schema)` | JSON のテキストを行として取り込むテーブルを取得して登録する。登録が成功してから解決する。カタログに保存しているスキーマと違う場合は `SchemaMismatchError` でリジェクトする |
-| `read(table)` | 現在のカタログが参照する行を返す。Deletion Vectors に記録された行は除く。現時点ではスカラーカラムのテーブルだけを対象にする |
-| `readStream(table)` | 現在のカタログが参照する行を、1 ファイルずつ返す非同期の反復子を返す。すべての行をメモリに載せない |
+| `read(table, options?)` | 現在のカタログが参照する行を返す。`options.where` にフィルタを渡すと、統計から一致する行がないと分かるファイルを読まず、残りのファイルでも行を絞り込む。Deletion Vectors に記録された行は除く。現時点ではスカラーカラムのテーブルだけを対象にする |
+| `readStream(table, options?)` | 現在のカタログが参照する行を、1 ファイルずつ返す非同期の反復子を返す。`options.where` は `read` と同じである。すべての行をメモリに載せない |
 | `deleteWhere(table, predicate)` | 述語に一致する行を削除し、削除した行数を返す。スカラーカラムのテーブルと、JSON テーブルの型付きカラムを対象にする |
 | `onDropped` | 行を保存できずに捨てたときに呼ばれる関数を設定する |
 | `onCommitError` | 自動コミットや自動保守に失敗したときに呼ばれる関数を設定する。次の周期で再試行する |
@@ -123,6 +123,29 @@ await snapshot.close();
 ### カタログ
 
 カタログは IndexedDB に保存する。カタログ名は `icebergCatalogName` で指定し、省略すると `ake-<directory>` になる。同じディレクトリを別名のカタログで開いたり、同じカタログで別のディレクトリを開いたりすることはできない。
+
+### 読み取りのフィルタ
+
+`read` と `readStream` の `where` は、カラムの比較と論理演算の組み合わせを受け付ける。
+
+```typescript
+const rows = await store.read("events", {
+  where: { column: "value", op: "gt", value: 3 },
+});
+
+for await (const row of store.readStream("events", {
+  where: {
+    and: [
+      { column: "value", op: "gte", value: 1 },
+      { column: "level", op: "notNull" },
+    ],
+  },
+})) {
+  console.log(row);
+}
+```
+
+比較は `eq`、`lt`、`lte`、`gt`、`gte` である。値の型はカラムの型に合わせる。`int64` には `bigint` を渡す。NULL は比較に一致しないため、NULL の判定には `isNull` と `notNull` を使う。`not` は統計による絞り込みを行わない。
 
 `icebergSnapshot().records` は、テーブル名ごとの現在の `IcebergCatalogRecord` を返す。`version`、`metadataPath`、`manifestListPath`、`manifestPath`、`metadataBytes`、`manifestListBytes`、`manifestBytes`、`dataFiles`、必要なら `deleteManifestPath`、`deleteManifestBytes`、`deleteFiles` を持つ。`dataFiles` の各要素は、`path`、`relativePath`、`sizeInBytes`、`recordCount`、`firstRowId`、`partitionStartMs`、`partitionMs`、`statistics`、`splitOffsets`、`addedSnapshotId`、`dataSequenceNumber` を持つ。`firstRowId` 以降の項目は、古い記録にはない場合がある。`statistics` はカラムの統計、`splitOffsets` は Parquet の行グループの開始オフセット、`addedSnapshotId` と `dataSequenceNumber` はそのファイルが追加されたスナップショットの ID と sequence number である。
 

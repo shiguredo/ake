@@ -16,6 +16,7 @@ export {
 } from "./iceberg/store.ts";
 export { UnsupportedIcebergFormatError } from "./iceberg/encode.ts";
 export type { IcebergSnapshot, IcebergStoreOptions as StoreOptions } from "./iceberg/store.ts";
+export type { FilterScalar, IcebergFilter } from "./iceberg/filter.ts";
 export type { IcebergCatalogDeleteFile, IcebergCatalogRecord } from "./iceberg/catalog.ts";
 export type { DroppedRows, SegmentInfo, Snapshot, StorageFailure } from "./store.ts";
 export type { StorageStatus } from "./persistence.ts";

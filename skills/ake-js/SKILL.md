@@ -152,8 +152,8 @@ import type {
 | `store.icebergSnapshot(version?)` | スナップショットを取得する。`version` を指定すると、保持しているそのバージョンのスナップショットを返し、保持していなければ `IcebergSnapshotVersionNotFoundError` になる。`segments`、`records`、`getFile(segment)`、`getDeleteFile(deleteFile)`、`close()` を持つ。DuckDB-Wasm へ渡す場合など、Iceberg の構造を扱うときだけ使う |
 | `store.icebergSnapshotAt(timestampMs)` | 指定した時刻以前の最新のスナップショットを取得する。指定した時刻より後に作られたテーブルは結果に含まれない。保持しているどの版よりも前の時刻を指定すると `IcebergSnapshotAtNotFoundError` になる |
 | `store.withIcebergSnapshot(operation)` | スナップショットを開いてコールバックへ渡し、終了時に必ず閉じる。コールバックが例外を投げても閉じる。`close()` の呼び忘れを避けたいときに使う |
-| `store.read(table)` | 現在のカタログが参照する行を返す。Deletion Vectors の位置の行は除く。通常の読み取りにはこれを使う |
-| `store.readStream(table)` | 現在のカタログが参照する行を、1 ファイルずつ返す非同期の反復子を返す。すべての行をメモリに載せない |
+| `store.read(table, options?)` | 現在のカタログが参照する行を返す。`options.where` でフィルタを渡すと、統計から一致する行がないと分かるファイルを読まない。Deletion Vectors の位置の行は除く。通常の読み取りにはこれを使う |
+| `store.readStream(table, options?)` | 現在のカタログが参照する行を、1 ファイルずつ返す非同期の反復子を返す。`options.where` は `read` と同じである。すべての行をメモリに載せない |
 | `store.deleteWhere(table, predicate)` | 述語に一致する行を削除し、削除した行数を返す。スカラーカラムのテーブルと、JSON テーブルの型付きカラムを対象にする |
 | `store.onDropped` | 行を保存できずに捨てたときに呼ばれる関数を設定する |
 | `store.onCommitError` | 自動コミットに失敗したときに呼ばれる関数を設定する。失敗したデータは次の周期で再試行する |

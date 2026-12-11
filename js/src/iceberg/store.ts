@@ -42,6 +42,7 @@ import {
   segmentRelativePathOf,
 } from "./export.ts";
 import type { IcebergFieldDefinition } from "./export.ts";
+import type { IcebergFilter } from "./filter.ts";
 import { destroyIcebergStorage, gcOrphanFiles } from "./gc.ts";
 import { readDeletionPositions } from "./positions.ts";
 import { iterateTableRows, readTableRows } from "./read.ts";
@@ -1417,7 +1418,10 @@ export class IcebergStore {
    * 現時点ではスカラーカラムのテーブルだけを対象にする。JSON テーブルは
    * `UnsupportedReadError` で拒否する。
    */
-  read(tableName: string): Promise<readonly Readonly<Record<string, unknown>>[]> {
+  read(
+    tableName: string,
+    options: { readonly where?: IcebergFilter } = {},
+  ): Promise<readonly Readonly<Record<string, unknown>>[]> {
     if (this.#closed) {
       throw new Error("store is closed");
     }
@@ -1441,6 +1445,7 @@ export class IcebergStore {
         dataFiles: record.dataFiles,
         deleteFiles: record.deleteFiles ?? [],
         fields: fieldsOf(registered.schema),
+        where: options.where,
       });
     });
   }
@@ -1451,7 +1456,10 @@ export class IcebergStore {
    * `read()` と違い、すべての行をメモリに載せない。反復している間はスナップショットを
    * 開いたままにするため、`for await` を抜けるとスナップショットを閉じる。
    */
-  readStream(tableName: string): AsyncIterable<Readonly<Record<string, unknown>>> {
+  readStream(
+    tableName: string,
+    options: { readonly where?: IcebergFilter } = {},
+  ): AsyncIterable<Readonly<Record<string, unknown>>> {
     if (this.#closed) {
       throw new Error("store is closed");
     }
@@ -1462,13 +1470,14 @@ export class IcebergStore {
     if (registered.kind !== "scalar") {
       throw new UnsupportedReadError(tableName);
     }
-    return this.#readStream(tableName, fieldsOf(registered.schema));
+    return this.#readStream(tableName, fieldsOf(registered.schema), options.where);
   }
 
   /** スナップショットを開いたまま、行を 1 ファイルずつ返す */
   async *#readStream(
     tableName: string,
     fields: readonly FieldDefinition[],
+    where: IcebergFilter | undefined,
   ): AsyncGenerator<Readonly<Record<string, unknown>>> {
     const snapshot = await this.icebergSnapshot();
     try {
@@ -1484,6 +1493,7 @@ export class IcebergStore {
         dataFiles: record.dataFiles,
         deleteFiles: record.deleteFiles ?? [],
         fields,
+        where,
       });
     } finally {
       await snapshot.close();

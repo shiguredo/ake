@@ -1695,6 +1695,17 @@ async function schemaEvolutionScenario(): Promise<Record<string, unknown>> {
     withLevel.append({ id: 6, value: 6, name: "six", level: 7 });
     await store.commit();
 
+    // 統計で絞り込んだ読み取り
+    const filtered = await store.read(BASIC_TABLE, {
+      where: { column: "level", op: "eq", value: 7 },
+    });
+    const streamedIds: number[] = [];
+    for await (const row of store.readStream(BASIC_TABLE, {
+      where: { column: "level", op: "gt", value: 7 },
+    })) {
+      streamedIds.push(Number(row["id"]));
+    }
+
     const rows = await store.read(BASIC_TABLE);
     const valueOf = (id: number, column: string): unknown =>
       rows.find((row) => Number(row["id"]) === id)?.[column];
@@ -1739,6 +1750,8 @@ async function schemaEvolutionScenario(): Promise<Record<string, unknown>> {
       newRegion: valueOf(3, "region"),
       oldLevel: valueOf(1, "level"),
       newLevel: valueOf(5, "level"),
+      filteredCount: filtered.length,
+      streamedIds,
     };
   } finally {
     await store.close();

@@ -240,6 +240,9 @@ test("Iceberg の仮想 FS 読み取りを一通り検証する", async ({ page,
   // 既定値つきで追加したカラムは、既存の行にも埋まる
   assert.equal(schemaEvolution.details["oldLevel"], 7);
   assert.equal(schemaEvolution.details["newLevel"], 9);
+  // フィルタ付きの読み取りは、一致する行だけを返す
+  assert.equal(schemaEvolution.details["filteredCount"], 5);
+  assert.deepEqual(schemaEvolution.details["streamedIds"], [5]);
 
   const deletionVector = scenarioOf(results, "deletion_vector");
   assertSucceeded(deletionVector);
