@@ -20,46 +20,28 @@ Ake (#CC543A) は、ブラウザで動作する [Apache Iceberg](https://iceberg
 
 ## 特徴
 
-- Apache Iceberg
-  - Iceberg v3 のテーブルとして保存する (v2 以前には対応しない)
-  - field ID と identity partition に対応する
-  - VARIANT を Iceberg v3 の variant として保存する
-  - 述語に一致する行を、Iceberg v3 の Puffin 削除ベクターで削除する
-  - 一定間隔で自動的にスナップショットを公開する
-  - 公開したデータだけをスナップショットに出す
-  - スナップショットの読み取り中は、コンパクションと GC の削除を待たせる
-  - パーティションに保持期間を設定できる。期限を過ぎたログと、参照されなくなった Parquet と Puffin を稼働中に回収する
-  - パーティションは [Apache Hive 形式](https://hive.apache.org/) のパスに置く
-  - manifest にカラムの統計を書き、読み取り側の列の絞り込みに使える
-  - Avro の manifest と metadata.json の組み立ては、ブラウザ非依存の Rust (Wasm) で行う
 - ブラウザ対応
-  - WebAssembly で動作する
+  - WebAssembly で動作し、OPFS と IndexedDB だけを使う。データをブラウザの外へ送らない
   - 圧縮と書き込みは SharedWorker で行い、メインスレッドを止めない
   - 複数のタブから同じストアを開ける
   - 公開前に終了しても、次に開いたときに未公開のデータを片付ける
 - Apache Parquet
-  - Zstandard による圧縮に対応
-  - VARIANT 論理型に対応
-  - カラムごとの最小値と最大値を書き出す
+  - 追記したデータを Parquet のファイルとして OPFS に保存する
+  - Zstandard による圧縮と VARIANT 論理型に対応する
+  - カラムごとの最小値と最大値を書き出し、読み取り側の絞り込みに使える
+  - 書き出した分をメモリに保持せず、少ないメモリで書き込む
+- Apache Iceberg
+  - Parquet のファイルを Iceberg v3 のテーブルとして扱う (v2 以前には対応しない)
+  - 追記したデータを一定間隔でスナップショットとして公開し、DuckDB-Wasm などのクエリエンジンから Iceberg テーブルとして読める
+  - 公開したデータだけをスナップショットに出す
+  - 読み取り中のスナップショットは、コンパクションと GC の削除を待たせる
+  - 述語に一致する行を Puffin 削除ベクターで削除する
+  - 小さなファイルをコンパクションでまとめ、保持期間を過ぎたパーティションを稼働中に回収する
 - JSON の取り込み
   - JSON のテキストを VARIANT のカラムに保存し、指定したキーを型付きのカラムにも写す
-- コンパクション
-  - 小さなファイルを、行を変えずに 1 つのファイルへまとめて書き直す
-  - 削除ベクターがあるテーブルでも、削除位置を出力へ引き継いでまとめる
-  - カタログを新しいスナップショットへ切り替えた後に、古いファイルを GC する
-  - テーブルのファイル数が増えると自動で行う
-- 削除
-  - 行の更新は行わない。行の削除は述語で指定する
-  - 削除した行は、読み取りと DuckDB-Wasm の Iceberg 拡張で除外される
-- 不完全なファイルを公開しない
-  - 最後まで書き込んで同期した後に、確定済みの名前へ変更する
-- 少ないメモリで書き込む
-  - 書き出した分はメモリに保持しない
-- [Sans I/O](https://sans-io.readthedocs.io/index.html)
-  - ファイル操作、時計、タイマーに触れず、実行すべき I/O を値として出力する
-- [`no_std`](https://docs.rust-embedded.org/book/intro/no-std.html) 対応
-  - `ake` は `alloc` だけで動く
-  - ブラウザ向けバインディングの `ake-wasm` は `std` を利用
+- 実行環境に依存しないコア
+  - [Sans I/O](https://sans-io.readthedocs.io/index.html)。ファイル操作、時計、タイマーに触れず、実行すべき I/O を値として出力する
+  - [`no_std`](https://docs.rust-embedded.org/book/intro/no-std.html) に対応する。`ake` は `alloc` だけで動き、ブラウザ向けの `ake-wasm` は `std` を利用する
 
 ## 動作環境
 
