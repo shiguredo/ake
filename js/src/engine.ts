@@ -179,6 +179,17 @@ export class EngineRunner {
     this.#tables.set(name, this.#engine.createTable(name, fields));
   }
 
+  /** テーブルのスキーマを、末尾へのカラム追加で広げる */
+  alterTable(name: string, fields: readonly FieldDefinition[]): void {
+    this.#ensureUsable();
+    const tableId = this.#tables.get(name);
+    if (tableId === undefined) {
+      throw new RangeError(`unknown table: name=${name}`);
+    }
+    this.#engine.alterTable(tableId, fields);
+    this.#schedule();
+  }
+
   /**
    * 起動時と同じ時計の単調時刻で、テーブルに行を追加する
    *

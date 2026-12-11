@@ -450,6 +450,18 @@ export class AkeEngine {
     });
   }
 
+  /** テーブルのスキーマを、末尾へのカラム追加で広げる */
+  alterTable(table: number, fields: readonly FieldDefinition[]): void {
+    call(() => {
+      const engine = this.#engine;
+      engine.schemaClear();
+      for (const field of fields) {
+        engine.schemaAdd(field.name, COLUMN_TYPES[field.type], field.nullable);
+      }
+      engine.alterTable(table);
+    });
+  }
+
   /**
    * 起動時と同じ時計の単調時刻で、テーブルに行を追加する
    *
