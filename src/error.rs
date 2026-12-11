@@ -30,7 +30,7 @@ pub enum Error {
         /// ストア全体の保持期間 (ミリ秒)。
         store_max_age_ms: u64,
     },
-    /// 保持期間の Hive パーティション列として予約されたカラム名である。
+    /// Ake が内部で使う予約カラム名である。
     ReservedColumnName {
         /// 拒否したカラム名。
         name: String,
@@ -186,10 +186,9 @@ impl core::fmt::Display for Error {
                 f,
                 "table retention max_age_ms must be less than or equal to store retention: max_age_ms={max_age_ms}, store_max_age_ms={store_max_age_ms}"
             ),
-            Error::ReservedColumnName { name } => write!(
-                f,
-                "column name is reserved for retention partitioning: name={name:?}"
-            ),
+            Error::ReservedColumnName { name } => {
+                write!(f, "column name is reserved by Ake: name={name:?}")
+            }
             Error::DuplicateTable { name } => write!(f, "table already exists: name={name:?}"),
             Error::UnknownTable { table } => write!(f, "unknown table: id={}", table.get()),
             Error::SchemaChangeNotAppendOnly { name } => {

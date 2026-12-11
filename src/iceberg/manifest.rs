@@ -9,8 +9,11 @@
 //!
 //! この実装では、次の制限を置いている。
 //!
-//! - 1 つの manifest に、そのスナップショットのすべてのデータファイルを入れる
-//! - manifest list のレコードは 1 つであり、manifest も 1 つだけである
+//! - 追記のスナップショットは、そのスナップショットで追加したファイルだけを新しい
+//!   manifest に入れ、前の版のデータ manifest を manifest list で引き継ぐ
+//! - ファイルを置き換える・削除するスナップショットは、すべてのデータファイルを 1 つの
+//!   manifest に入れる
+//! - 削除ベクターがある場合は、削除 manifest を 1 つ書き、manifest list に並べる
 
 use alloc::collections::BTreeMap;
 use alloc::string::ToString;

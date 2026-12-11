@@ -13,7 +13,13 @@ import { readStorageStatus, requestPersistence } from "./persistence.ts";
 import type { StorageStatus } from "./persistence.ts";
 import { DEFAULT_PARTITION_MS, normalizeRetention } from "./retention.ts";
 import type { RetentionOptions } from "./retention.ts";
-import { defaultsOf, fieldsOf, transferablesOf, validateName } from "./schema.ts";
+import {
+  defaultsOf,
+  ensureRewritableDefaults,
+  fieldsOf,
+  transferablesOf,
+  validateName,
+} from "./schema.ts";
 import type { ColumnData, ColumnDefaults, FieldDefinition, Schema } from "./schema.ts";
 import { OpfsStorage } from "./storage/opfs.ts";
 import {
@@ -79,7 +85,6 @@ export function isStoreRetentionConflictError(error: unknown): boolean {
   return error instanceof Error && error.name === RETENTION_CONFLICT_ERROR_NAME;
 }
 
-/** ストアを開くときの設定 */
 /** 既定値を、ワーカーへ送る文字列にする */
 function wireDefaultsOf(
   fields: readonly FieldDefinition[],
@@ -520,6 +525,7 @@ export class Store {
     validateName("table name", name);
     const fields = fieldsOf(schema);
     const defaults = defaultsOf(fields, options.defaults);
+    ensureRewritableDefaults(fields, defaults);
     const request = { type: "createTable", name, fields } as const;
     const definition = tableDefinitionOf(request);
     const existing = this.#tables.get(name);
@@ -737,7 +743,7 @@ export class Store {
   }
 
   /**
-   * rewrite が残した元のセグメントを、確定済みの一覧から外して削除する
+   * rewrite が残した元のセグメントを、確定済みの一覧から外す
    *
    * Iceberg の新しいスナップショットを公開した後で呼ぶ。削除は読み取りリースが
    * 解放されるまで待たされる。

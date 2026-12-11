@@ -379,7 +379,6 @@ console.log(result.compacted, result.replaced);
 
 - `readParquetFooter`、`readParquetColumns`、`readParquetVariants`、`numRows`: ストアを開かずに、確定済みの Parquet を読む
 - `buildIcebergTable`、`buildIcebergJsonTable`、`exportIceberg`、`writeIcebergTable`: スナップショットから Iceberg のメタデータを組み立て、書き出す
-- `segmentRelativePathOf(segment)`: セグメントのストアからの相対パスを返す
 - `wasmUrl`、`loadWasm`、`initWasm`: Wasm の読み込み。Node.js など `fetch` が `file://` を読めない環境で使う
 
 低レベル `Store`、エンジン、OPFS、IndexedDB のカタログを直接操作する API は公開していない。これらは Store の可視性、リテンション、コンパクションの前提を壊し得るためである。通常の読み書きは `@shiguredo/ake` の `Store` を使う。
@@ -392,7 +391,6 @@ console.log(result.compacted, result.replaced);
 
 ```typescript
 import { DuckDBDataProtocol } from "@duckdb/duckdb-wasm";
-import { segmentRelativePathOf } from "@shiguredo/ake/api";
 
 // database は初期化済みの AsyncDuckDB
 const snapshot = await store.snapshot();
@@ -417,7 +415,7 @@ try {
   const segments = new Map(
     snapshot.segments
       .filter((segment) => segment.table === "rtc_stats")
-      .map((segment) => [segmentRelativePathOf(segment), segment]),
+      .map((segment) => [segment.path, segment]),
   );
   for (const dataFile of record.dataFiles) {
     const segment = segments.get(dataFile.relativePath);

@@ -261,6 +261,16 @@ impl Engine {
                 name: self.tables[index].name.clone(),
             });
         }
+        // 予約カラムを追加できると、出力スキーマが重複して作れなくなる
+        if let Some(field) = schema
+            .fields()
+            .iter()
+            .find(|field| super::is_reserved_column_name(field.name()))
+        {
+            return Err(Error::ReservedColumnName {
+                name: String::from(field.name()),
+            });
+        }
         if self.compaction.is_some() || paths.is_empty() {
             return Ok(false);
         }

@@ -452,6 +452,19 @@ fn encode_snapshot(request: &str, sync: &[u8]) -> Result<SnapshotArtifacts, Stri
         .iter()
         .map(PreviousManifestInput::as_entry)
         .collect();
+    // metadata.json の properties に書く、名前の対応表以外の値を読む
+    let properties_text: String = optional::<String>(input, "properties")
+        .map_err(text_error)?
+        .unwrap_or_else(|| String::from("{}"));
+    let properties_json = RawJson::parse(&properties_text).map_err(text_error)?;
+    let mut properties: Vec<(String, String)> = Vec::new();
+    for (name, value) in properties_json.value().to_object().map_err(text_error)? {
+        properties.push((name.to_string(), value.to_string()));
+    }
+    let property_pairs: Vec<(&str, &str)> = properties
+        .iter()
+        .map(|(name, value)| (name.as_str(), value.as_str()))
+        .collect();
     let operation: String = get(input, "operation").map_err(text_error)?;
     let operation = match operation.as_str() {
         "append" => Operation::Append,
@@ -609,6 +622,7 @@ fn encode_snapshot(request: &str, sync: &[u8]) -> Result<SnapshotArtifacts, Stri
         files: &files,
         replaced,
         previous_manifests: &previous_entries,
+        properties: &property_pairs,
         delete_files: &delete_files,
         history: &history,
         metadata_log: &metadata_log,

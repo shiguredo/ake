@@ -8,7 +8,6 @@ import type { FieldDefinition } from "../schema.ts";
 import type { Snapshot, SegmentInfo } from "../store.ts";
 import { fromCatalogStatistics } from "./catalog.ts";
 import type { IcebergCatalogDataFile, CatalogDeleteFile } from "./catalog.ts";
-import { segmentRelativePathOf } from "./export.ts";
 import { matchesFilter, mayMatchStatistics, validateFilter } from "./filter.ts";
 import type { ReadFilter } from "./filter.ts";
 import { readDeletionPositions } from "./positions.ts";
@@ -55,8 +54,7 @@ async function readDataFile(
   deleted: ReadonlySet<string>,
 ): Promise<readonly Readonly<Record<string, unknown>>[]> {
   const segment = input.segments.find(
-    (candidate) =>
-      candidate.table === input.table && segmentRelativePathOf(candidate) === dataFile.relativePath,
+    (candidate) => candidate.table === input.table && candidate.path === dataFile.relativePath,
   );
   if (segment === undefined) {
     throw new Error(`data file is missing from the snapshot: path=${dataFile.relativePath}`);
@@ -176,9 +174,7 @@ export async function* iterateJsonTableRows(
   const puffinCache = new Map<string, Uint8Array>();
   for (const dataFile of input.dataFiles) {
     const segment = input.segments.find(
-      (candidate) =>
-        candidate.table === input.table &&
-        segmentRelativePathOf(candidate) === dataFile.relativePath,
+      (candidate) => candidate.table === input.table && candidate.path === dataFile.relativePath,
     );
     if (segment === undefined) {
       throw new Error(`data file is missing from the snapshot: path=${dataFile.relativePath}`);

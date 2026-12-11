@@ -7,7 +7,7 @@
 import type { SegmentInfo } from "../store.ts";
 import type { CatalogDeleteFile, CatalogRecord } from "./catalog.ts";
 import { writeDeletionVectors } from "./delete.ts";
-import { segmentRelativePathOf } from "./export.ts";
+import { readRecordCountOf } from "./export.ts";
 import { readDeletionPositions } from "./positions.ts";
 
 /** コンパクション後の削除ベクターを作る入力 */
@@ -51,17 +51,23 @@ async function mapDeletedPositions(
   for (const output of outputs) {
     const inputs = inputsOf(output, replaced);
     if (inputs.length === 0) {
-      throw new Error(`compaction input is missing: output=${segmentRelativePathOf(output)}`);
+      throw new Error(`compaction input is missing: output=${output.path}`);
     }
-    const inputRows = inputs.reduce((total, input) => total + (input.rows ?? 0n), 0n);
+    // 復旧で読み込んだセグメントは行数を持たない。0 として足すと位置がずれるため、
+    // Footer から実際の行数を読む
+    const inputCounts: bigint[] = [];
+    for (const input of inputs) {
+      inputCounts.push(await recordCountOf(directory, input));
+    }
+    const inputRows = inputCounts.reduce((total, rows) => total + rows, 0n);
     if (inputRows !== (output.rows ?? 0n)) {
-      throw new Error(`compaction row count mismatch: output=${segmentRelativePathOf(output)}`);
+      throw new Error(`compaction row count mismatch: output=${output.path}`);
     }
     let offset = 0n;
     const positions = new Set<string>();
-    for (const input of inputs) {
-      const rows = input.rows ?? 0n;
-      const inputPath = segmentRelativePathOf(input);
+    for (const [inputIndex, input] of inputs.entries()) {
+      const rows = inputCounts[inputIndex] ?? 0n;
+      const inputPath = input.path;
       const deletedPositions = [...(deleted.get(inputPath) ?? [])];
       for (const position of deletedPositions) {
         const index = BigInt(position);
@@ -73,10 +79,18 @@ async function mapDeletedPositions(
       offset += rows;
     }
     if (positions.size > 0) {
-      affected.set(segmentRelativePathOf(output), positions);
+      affected.set(output.path, positions);
     }
   }
   return affected;
+}
+
+/** セグメントの行数を返す。エンジンが行数を持たない場合は Footer から読む */
+function recordCountOf(directory: string, segment: SegmentInfo): Promise<bigint> | bigint {
+  if (segment.rows !== undefined) {
+    return segment.rows;
+  }
+  return readRecordCountOf(directory, segment);
 }
 
 /** コンパクションで置き換えた入力の削除ベクターを、出力向けに作り直す */
@@ -101,7 +115,7 @@ export async function buildCompactionDeletionVectors(
     version: input.version,
     affected,
     dataFiles: input.outputs.map((output) => ({
-      relativePath: segmentRelativePathOf(output),
+      relativePath: output.path,
     })),
   });
   return deleteFiles;

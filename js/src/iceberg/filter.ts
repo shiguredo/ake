@@ -155,12 +155,12 @@ export function matchesFilter(row: Readonly<Record<string, unknown>>, filter: Re
 }
 
 /** 統計の下限と上限から、カラムの値を読む */
-/** 統計の下限と上限から、カラムの値を読む */
 function decodeBound(type: ValueType, bytes: Uint8Array): FilterScalar | undefined {
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   switch (type) {
     case "boolean": {
-      return bytes[0] !== 0;
+      // 長さ 0 の壊れた統計を「真」と解釈しない
+      return bytes.byteLength >= 1 ? bytes[0] !== 0 : undefined;
     }
     case "int32": {
       return bytes.byteLength >= 4 ? view.getInt32(0, true) : undefined;

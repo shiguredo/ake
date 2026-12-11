@@ -17,11 +17,7 @@ import {
   SnapshotVersionNotFoundError,
   Store as PublicStore,
 } from "@shiguredo/ake";
-import {
-  buildIcebergJsonTable,
-  buildIcebergTable,
-  segmentRelativePathOf,
-} from "@shiguredo/ake/api";
+import { buildIcebergJsonTable, buildIcebergTable } from "@shiguredo/ake/api";
 import type { IcebergTableData } from "@shiguredo/ake/api";
 
 import { openCatalog, toIcebergCatalogRecord } from "../src/iceberg/catalog.ts";
@@ -2855,9 +2851,7 @@ async function filesOfIcebergCatalogRecord(
   snapshot: Awaited<ReturnType<Store["snapshot"]>>,
   record: CatalogRecord,
 ): Promise<File[]> {
-  const segmentsByPath = new Map(
-    snapshot.segments.map((segment) => [segmentRelativePathOf(segment), segment]),
-  );
+  const segmentsByPath = new Map(snapshot.segments.map((segment) => [segment.path, segment]));
   const files: File[] = [];
   for (const file of record.dataFiles) {
     const segment = segmentsByPath.get(file.relativePath);

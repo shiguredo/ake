@@ -121,6 +121,23 @@ export type Validated = boolean | number | bigint | string | Uint8Array | undefi
 const NAME_PATTERN = /^[A-Za-z0-9_-]{1,64}$/u;
 
 /** カラムの既定値を検証し、カラム名ごとの対応にする */
+/**
+ * 書き直しのときに Wasm へ渡せない既定値を、登録の時点で拒否する
+ *
+ * `binary` の既定値は、Parquet の書き直しで値を埋める経路がない。登録を許すと、
+ * カラム追加のコミットで初めて失敗し、自動コミットが毎周期失敗し続ける。
+ */
+export function ensureRewritableDefaults(
+  fields: readonly FieldDefinition[],
+  defaults: ColumnDefaults,
+): void {
+  for (const field of fields) {
+    if (defaults[field.name] !== undefined && field.type === "binary") {
+      throw new RangeError(`binary default is not supported: column=${field.name}`);
+    }
+  }
+}
+
 export function defaultsOf(
   fields: readonly FieldDefinition[],
   defaults: ColumnDefaults | undefined,

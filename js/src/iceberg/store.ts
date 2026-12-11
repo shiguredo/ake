@@ -19,7 +19,7 @@
 // ストアの状態に依存するエラーであり、分けると利用者と実装の両方で行き来が必要になる。
 // oxlint-disable max-classes-per-file
 
-import { jsonColumnsOf } from "../json.ts";
+import { jsonColumnsOf, jsonShreddedKeysOf } from "../json.ts";
 import type { JsonSchema, JsonTable } from "../json.ts";
 import { acquireReadLock, acquireWriteLock, catalogLockName } from "../lock.ts";
 import { fieldsExtend } from "../messages.ts";
@@ -39,7 +39,6 @@ import {
   fieldsForJson,
   matchesIcebergSchema,
   readIcebergFile,
-  segmentRelativePathOf,
 } from "./export.ts";
 import type { IcebergFieldDefinition } from "./export.ts";
 import { validateFilter } from "./filter.ts";
@@ -240,6 +239,15 @@ function dataPathsOf(record: CatalogRecord | undefined): Set<string> {
   return paths;
 }
 
+/**
+ * 別のタブがコンパクション中で、確定済みの一覧を変更できなかったかを返す
+ *
+ * Wasm から届くエラーは `Error` に変換されるため、メッセージで判別する。
+ */
+function isCompactionInProgress(error: unknown): boolean {
+  return error instanceof Error && error.message.includes("compaction is in progress");
+}
+
 /** カタログが参照するファイルだけを見せるストア */
 export class IcebergStore {
   readonly #store: Store;
@@ -412,6 +420,7 @@ export class IcebergStore {
   /** JSON テーブルを登録する。VARIANT は Iceberg v3 の variant として書き出す */
   async jsonTable(name: string, schema: JsonSchema): Promise<JsonTable> {
     await this.#ensureSchemaMatches(name, fieldsForJson(schema));
+    await this.#ensureShreddingMatches(name, schema);
     const table = await this.#store.jsonTable(name, schema);
     this.#tables.set(name, { kind: "json", schema });
     return table;
@@ -698,6 +707,30 @@ export class IcebergStore {
     }
   }
 
+  /**
+   * カタログに記録した shredding の構成と、登録しようとしている構成が同じか確かめる
+   *
+   * 構成が変わると、既存ファイルの `typed_value` の持ち方が新しく書くファイルと食い違う。
+   */
+  async #ensureShreddingMatches(name: string, schema: JsonSchema): Promise<void> {
+    const record = await this.#catalog.load(name);
+    if (record === undefined) {
+      return;
+    }
+    const recorded = shreddedColumnsOf(record.metadataBytes);
+    const requested = [...jsonShreddedKeysOf(schema, jsonColumnsOf(schema))];
+    if (recorded === undefined) {
+      // 記録のない古いカタログは、Shredding しない構成として扱う
+      if (requested.length > 0) {
+        throw new SchemaMismatchError(name);
+      }
+      return;
+    }
+    if (recorded.length !== requested.length || recorded.some((key) => !requested.includes(key))) {
+      throw new SchemaMismatchError(name);
+    }
+  }
+
   /** テーブル 1 つ分の既存ファイルを、新しいスキーマで書き直す */
   async #rewriteTableSchema(
     table: string,
@@ -776,13 +809,30 @@ export class IcebergStore {
       const outputs = after.segments.filter((segment) => !beforeIds.has(segment.id));
       // スキーマの書き直しでは、入力をそのまま指定しているため、パスで置き換えを求める
       const replaced = before.segments.filter(
-        (input) =>
-          currentPaths.has(segmentRelativePathOf(input)) &&
-          rewrittenPaths.has(segmentRelativePathOf(input)),
+        (input) => currentPaths.has(input.path) && rewrittenPaths.has(input.path),
       );
       return { previousRecords, before, after, outputs, replaced };
     } catch (error) {
       await after?.close();
+      // 途中まで書き直した出力は、公開しないまま確定済みの一覧に残る。再起動の復旧で
+      // 拾い直されないよう、一覧から外して削除待ちに載せる
+      const interrupted = await this.#store.snapshotWithoutLease();
+      let outputPaths: string[];
+      try {
+        outputPaths = interrupted.segments
+          .filter(
+            (segment) =>
+              !before.segments.some((previous) => previous.id === segment.id) &&
+              this.#tables.has(segment.table),
+          )
+          .map((segment) => segment.path);
+      } finally {
+        await interrupted.close();
+      }
+      if (outputPaths.length > 0) {
+        await this.#store.removeSealed(outputPaths);
+        await this.#catalog.publishMaintenance([], new Map(), new Set(outputPaths));
+      }
       await before.close();
       throw error;
     }
@@ -806,8 +856,7 @@ export class IcebergStore {
       const replacedIds = new Set(rewrite.replaced.map((segment) => segment.id));
       const catalogSegments = [
         ...rewrite.before.segments.filter(
-          (segment) =>
-            currentPaths.has(segmentRelativePathOf(segment)) && !replacedIds.has(segment.id),
+          (segment) => currentPaths.has(segment.path) && !replacedIds.has(segment.id),
         ),
         ...rewrite.outputs,
       ];
@@ -911,7 +960,7 @@ export class IcebergStore {
           deadline !== undefined &&
           BigInt(segment.partitionStartMs) + BigInt(segment.partitionMs) <= deadline
         ) {
-          expiredSegments.add(segmentRelativePathOf(segment));
+          expiredSegments.add(segment.path);
         }
       }
     } finally {
@@ -975,10 +1024,20 @@ export class IcebergStore {
     }
     const sealed = pending.filter((path) => parseSealedSegmentPath(path) !== undefined);
     const puffin = pending.filter((path) => path.startsWith("tables/") && path.endsWith(".puffin"));
-    const deleted = [
-      ...(await this.#store.reclaimFiles(sealed)),
-      ...(await this.#store.deleteFiles(puffin)),
-    ];
+    let deleted: readonly string[];
+    try {
+      deleted = [
+        ...(await this.#store.reclaimFiles(sealed)),
+        ...(await this.#store.deleteFiles(puffin)),
+      ];
+    } catch (error) {
+      // 別のタブがコンパクション中だと、確定済みの一覧を外せない。公開は済んでいるため
+      // コミット自体を失敗にせず、次の保守で再試行する
+      if (isCompactionInProgress(error)) {
+        return;
+      }
+      throw error;
+    }
     await this.#catalog.forgetRetiredFiles(deleted);
   }
 
@@ -1021,7 +1080,7 @@ export class IcebergStore {
     readonly deleteFiles: readonly CatalogDeleteFile[] | undefined;
   }> {
     const rewrittenFiles = rewrittenFilesOf(previous, outputs, replaced, version);
-    const replacedPaths = new Set(replaced.map((segment) => segmentRelativePathOf(segment)));
+    const replacedPaths = new Set(replaced.map((segment) => segment.path));
     let deleteFiles: readonly CatalogDeleteFile[] | undefined;
     if ((previous?.deleteFiles?.length ?? 0) > 0) {
       const carried = (previous?.deleteFiles ?? []).filter(
@@ -1057,7 +1116,7 @@ export class IcebergStore {
         // セグメントの一覧が変わっていないテーブルは、新しいバージョンを作らない
         const unchanged =
           previousPaths.size === segments.length &&
-          segments.every((segment) => previousPaths.has(segmentRelativePathOf(segment)));
+          segments.every((segment) => previousPaths.has(segment.path));
         if (!unchanged) {
           const version = (previous?.version ?? 0) + 1;
           const tableSnapshot: Snapshot = {
@@ -1091,10 +1150,12 @@ export class IcebergStore {
         await this.#publishAndExpire(publishedRecords);
       }
     } catch (error) {
-      // カタログを公開できなかったため、rewrite の出力を一覧から外して元の状態に戻す
-      const outputPaths = outputs.map((segment) => segmentRelativePathOf(segment));
+      // カタログを公開できなかったため、rewrite の出力を一覧から外して元の状態に戻す。
+      // 一覧から外すだけでは再起動の復旧で拾い直されるため、削除待ちにも載せる
+      const outputPaths = outputs.map((segment) => segment.path);
       if (outputPaths.length > 0) {
         await this.#store.removeSealed(outputPaths);
+        await this.#catalog.publishMaintenance([], new Map(), new Set(outputPaths));
       }
       throw error;
     }
@@ -1165,7 +1226,7 @@ export class IcebergStore {
       replaced === undefined || latestMetadata === undefined
         ? []
         : latestMetadata.dataFiles.filter((file) =>
-            replaced.some((segment) => segmentRelativePathOf(segment) === file.relativePath),
+            replaced.some((segment) => segment.path === file.relativePath),
           );
     let deleteFilesForBuild = deleteFilesOverride;
     if (
@@ -1196,6 +1257,8 @@ export class IcebergStore {
               deleted: deletedFilesOf(replaced),
               deletedFiles,
             }),
+        // 既存ファイルの shredding 構成を、再起動後も照合できるよう metadata に残す
+        properties: shreddingPropertiesOf(registered),
       }),
     );
   }
@@ -1244,9 +1307,7 @@ export class IcebergStore {
         await after.close();
         previousRecords = records;
       }
-      const replacedPaths = new Set(
-        (schemaRewrite?.replaced ?? []).map((segment) => segmentRelativePathOf(segment)),
-      );
+      const replacedPaths = new Set((schemaRewrite?.replaced ?? []).map((segment) => segment.path));
       const outputsByTable = new Map<string, SegmentInfo[]>();
       for (const segment of schemaRewrite?.outputs ?? []) {
         const outputs = outputsByTable.get(segment.table) ?? [];
@@ -1266,19 +1327,19 @@ export class IcebergStore {
         // カタログ公開前に落ちた rewrite の出力である。現在のスナップショットを二重に公開しないよう、
         // 一覧から外す。追記されたセグメントは連番が後ろに続くため、ここには含まれない
         const currentSegments = snapshot.segments.filter((segment) =>
-          dataPathsOf(previousRecords.get(segment.table)).has(segmentRelativePathOf(segment)),
+          dataPathsOf(previousRecords.get(segment.table)).has(segment.path),
         );
         const uncoveredSegments = snapshot.segments.filter(
-          (segment) => !retainedPaths.has(segmentRelativePathOf(segment)),
+          (segment) => !retainedPaths.has(segment.path),
         );
         // このコミットのスキーマの書き換えで作った出力は、これから公開する正規のファイルである。
         // 過去に落ちた書き換えの出力だけを、カタログのセグメントと重なるものとして整理する
         const rewriteOutputPaths = new Set(
-          (schemaRewrite?.outputs ?? []).map((segment) => segmentRelativePathOf(segment)),
+          (schemaRewrite?.outputs ?? []).map((segment) => segment.path),
         );
         const covered = uncoveredSegments.filter(
           (segment) =>
-            !rewriteOutputPaths.has(segmentRelativePathOf(segment)) &&
+            !rewriteOutputPaths.has(segment.path) &&
             currentSegments.some(
               (current) =>
                 current.table === segment.table &&
@@ -1292,7 +1353,7 @@ export class IcebergStore {
             ),
         );
         const coveredIds = new Set(covered.map((segment) => segment.id));
-        const coveredPaths = covered.map((segment) => segmentRelativePathOf(segment));
+        const coveredPaths = covered.map((segment) => segment.path);
         if (coveredPaths.length > 0) {
           await this.#publishAndExpire([], new Map(), new Set(coveredPaths));
         }
@@ -1307,7 +1368,7 @@ export class IcebergStore {
             if (segment.table !== table) {
               return false;
             }
-            const path = segmentRelativePathOf(segment);
+            const { path } = segment;
             // スキーマの書き換えで置き換えた入力は、DELETED のエントリーとして別に渡す
             if (replacedPaths.has(path)) {
               return false;
@@ -1317,7 +1378,7 @@ export class IcebergStore {
             }
             return !retainedPaths.has(path) && !coveredIds.has(segment.id);
           });
-          const currentPaths = new Set(segments.map((segment) => segmentRelativePathOf(segment)));
+          const currentPaths = new Set(segments.map((segment) => segment.path));
           const unchanged =
             previousPaths.size === currentPaths.size &&
             [...currentPaths].every((path) => previousPaths.has(path));
@@ -1349,12 +1410,13 @@ export class IcebergStore {
         // 公開できたため、スキーマの書き換えを完了する
         this.#pendingSchemaChanges.clear();
       } catch (error) {
-        // 公開できなかった書き換えの出力は、一覧から外す
-        const outputPaths = (schemaRewrite?.outputs ?? []).map((segment) =>
-          segmentRelativePathOf(segment),
-        );
+        // 公開できなかった書き換えの出力は、確定済みの一覧から外したうえで削除待ちに載せる。
+        // 一覧から外すだけでは、再起動の復旧で完全なファイルとして拾い直され、
+        // 次のコミットで追記ファイルとして公開されて行が二重になる
+        const outputPaths = (schemaRewrite?.outputs ?? []).map((segment) => segment.path);
         if (outputPaths.length > 0) {
           await this.#store.removeSealed(outputPaths);
+          await this.#catalog.publishMaintenance([], new Map(), new Set(outputPaths));
         }
         throw error;
       } finally {
@@ -1446,8 +1508,7 @@ export class IcebergStore {
       }
       const visiblePaths = this.#visiblePathsOf(records);
       const segments = inner.segments.filter(
-        (segment) =>
-          this.#tables.has(segment.table) && visiblePaths.has(segmentRelativePathOf(segment)),
+        (segment) => this.#tables.has(segment.table) && visiblePaths.has(segment.path),
       );
       let closed = false;
       const close = async (): Promise<void> => {
@@ -1595,15 +1656,16 @@ export class IcebergStore {
       });
       return rows;
     }
-    // フィルタの誤りは、カタログの読み取りロックを取る前に拒否する
-    const fields = fieldsOf(registered.schema);
-    if (options.where !== undefined) {
-      validateFilter(fields, options.where);
-    }
     const rows = await this.withSnapshot((snapshot) => {
       const record = snapshot.records.get(tableName);
       if (record === undefined) {
         return [];
+      }
+      // カタログのスキーマで読む。登録済みのスキーマは、コミット前のカラム追加を
+      // 反映しているため、まだ書き直していないファイルには無いカラムを含む
+      const fields = catalogFieldsOf(record, registered.schema);
+      if (options.where !== undefined) {
+        validateFilter(fields, options.where);
       }
       return readTableRows({
         directory: this.#directory,
@@ -1640,24 +1702,25 @@ export class IcebergStore {
       // AsyncIterable なので、where の拒否は反復を始めたときに返す
       return this.#readJsonStream(tableName, registered.schema.payload, options.where);
     }
-    return this.#readStream(tableName, fieldsOf(registered.schema), options.where);
+    return this.#readStream(tableName, registered.schema, options.where);
   }
 
   /** スナップショットを開いたまま、行を 1 ファイルずつ返す */
   async *#readStream(
     tableName: string,
-    fields: readonly FieldDefinition[],
+    schema: Schema,
     where: ReadFilter | undefined,
   ): AsyncGenerator<Readonly<Record<string, unknown>>> {
-    // フィルタの誤りは、スナップショットを開く前に拒否する
-    if (where !== undefined) {
-      validateFilter(fields, where);
-    }
     const snapshot = await this.snapshot();
     try {
       const record = snapshot.records.get(tableName);
       if (record === undefined) {
         return;
+      }
+      const fields = catalogFieldsOf(record, schema);
+      // フィルタの誤りは、スナップショットを開いてスキーマを決めた後に拒否する
+      if (where !== undefined) {
+        validateFilter(fields, where);
       }
       yield* iterateTableRows({
         directory: this.#directory,
@@ -1722,8 +1785,6 @@ export class IcebergStore {
       throw new Error(`table is not registered: table=${tableName}`);
     }
     // JSON テーブルは、型付きのカラムだけを述語に渡す。VARIANT の payload は読まない
-    const scanFields =
-      registered.kind === "scalar" ? fieldsOf(registered.schema) : jsonColumnsOf(registered.schema);
     const buildFields =
       registered.kind === "scalar" ? fieldsOf(registered.schema) : fieldsForJson(registered.schema);
     const release = await this.#withCatalogLockStep(() => {
@@ -1744,6 +1805,12 @@ export class IcebergStore {
         const tableSegments = inner.segments.filter((segment) => segment.table === tableName);
         // 削除位置は Puffin にだけ持つ。繰り返しの削除では、そこから読み直して統合する
         const existing = await readDeletionPositions(this.#directory, record.deleteFiles ?? []);
+        // 走査するカラムもカタログのスキーマから決める。登録済みのスキーマは、
+        // コミット前のカラム追加を反映しており、まだ書き直していないファイルに無い
+        const scanFields =
+          registered.kind === "scalar"
+            ? catalogFieldsOf(record, registered.schema)
+            : jsonColumnsOf(registered.schema);
         const scan = await scanForDeletions({
           segments: tableSegments,
           getFile: inner.getFile,
@@ -1815,8 +1882,7 @@ export class IcebergStore {
         }
       }
       const unpublished = before.segments.some(
-        (segment) =>
-          this.#tables.has(segment.table) && !retainedPaths.has(segmentRelativePathOf(segment)),
+        (segment) => this.#tables.has(segment.table) && !retainedPaths.has(segment.path),
       );
       if (unpublished) {
         throw new UnpublishedSegmentsError();
@@ -1855,7 +1921,7 @@ export class IcebergStore {
         const outputs = after.segments.filter((segment) => !beforeIds.has(segment.id));
         const replaced = before.segments.filter(
           (input) =>
-            currentPaths.has(segmentRelativePathOf(input)) &&
+            currentPaths.has(input.path) &&
             outputs.some(
               (output) =>
                 output.table === input.table &&
@@ -1871,8 +1937,7 @@ export class IcebergStore {
         // 過去版と未公開のファイルは引き継がない。現在の版と今回の出力だけを公開する。
         const catalogSegments = [
           ...before.segments.filter(
-            (segment) =>
-              currentPaths.has(segmentRelativePathOf(segment)) && !replacedIds.has(segment.id),
+            (segment) => currentPaths.has(segment.path) && !replacedIds.has(segment.id),
           ),
           ...outputs,
         ];
@@ -1975,7 +2040,7 @@ function rewrittenFilesOf(
       );
     }
     const inputFiles = inputs.flatMap((input) => {
-      const path = segmentRelativePathOf(input);
+      const { path } = input;
       const file = previous?.dataFiles.find((candidate) => candidate.relativePath === path);
       return file === undefined ? [] : [file];
     });
@@ -1993,7 +2058,7 @@ function rewrittenFilesOf(
     if (firstRowId === undefined) {
       throw new Error(`compaction input is empty: table=${output.table}`);
     }
-    rewrittenFiles.set(segmentRelativePathOf(output), {
+    rewrittenFiles.set(output.path, {
       firstRowId,
       dataSequenceNumber: version,
     });
@@ -2036,8 +2101,8 @@ async function startupExpiryCandidatesOf(
 /**
  * 指定した版のカタログレコードを返す
  *
- * その版で変更されていないテーブルは直前の版を返す。その版より後に作られたテーブル、
- * または期限切れで版を失ったテーブルは、版が存在しないものとしてエラーにする。
+ * 要求した版が、保持している最新の版より後なら最新の版を返す。保持している範囲の
+ * 欠番と、保持している最も古い版より前の版は、版が存在しないものとしてエラーにする。
  */
 function recordAtVersion(
   versions: readonly CatalogRecord[],
@@ -2061,6 +2126,31 @@ function recordAtVersion(
   return record;
 }
 
+/**
+ * JSON テーブルの shredding 構成を、metadata.json の properties に書く形にする
+ *
+ * この構成を変えると、既存ファイルと新しいファイルで `typed_value` の持ち方が変わる。
+ * 再起動後に黙って変えられないよう、metadata に残して照合する。
+ */
+function shreddingPropertiesOf(registered: RegisteredTable): Readonly<Record<string, string>> {
+  if (registered.kind !== "json") {
+    return {};
+  }
+  const keys = [...jsonShreddedKeysOf(registered.schema, jsonColumnsOf(registered.schema))];
+  return keys.length === 0 ? {} : { "ake.shredded-columns": keys.join(",") };
+}
+
+/**
+ * カタログに保存しているスキーマのカラム定義を返す
+ *
+ * 登録済みのスキーマは、まだコミットしていないカラム追加を反映している。そのスキーマで
+ * ファイルを読むと、書き直していないファイルに無いカラムを要求して失敗する。カタログから
+ * 読めない場合は、登録済みのスキーマを使う。
+ */
+function catalogFieldsOf(record: CatalogRecord, schema: Schema): readonly FieldDefinition[] {
+  return userFieldsOfMetadata(record.metadataBytes) ?? fieldsOf(schema);
+}
+
 /** 置き換えたセグメントの概要を返す */
 function deletedFilesOf(segments: readonly SegmentInfo[]): {
   readonly fileCount: number;
@@ -2072,6 +2162,28 @@ function deletedFilesOf(segments: readonly SegmentInfo[]): {
     rowCount: segments.reduce((total, segment) => total + (segment.rows ?? 0n), 0n),
     fileSize: segments.reduce((total, segment) => total + segment.bytes, 0n),
   };
+}
+
+/** metadata.json の properties から、Shredding したカラムの並びを返す */
+function shreddedColumnsOf(metadataBytes: Uint8Array): readonly string[] | undefined {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(new TextDecoder().decode(metadataBytes));
+  } catch {
+    return undefined;
+  }
+  if (typeof parsed !== "object" || parsed === null) {
+    return undefined;
+  }
+  const properties: unknown = Reflect.get(parsed, "properties");
+  if (typeof properties !== "object" || properties === null) {
+    return undefined;
+  }
+  const value: unknown = Reflect.get(properties, "ake.shredded-columns");
+  if (typeof value !== "string" || value === "") {
+    return undefined;
+  }
+  return value.split(",");
 }
 
 /** Iceberg の型を、Ake のスカラーカラムの型へ戻す */

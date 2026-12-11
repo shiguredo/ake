@@ -239,7 +239,6 @@ export function lastUpdatedMsOf(record: CatalogRecord): number {
   return value;
 }
 
-/** 組み立てた Iceberg テーブルを、IndexedDB に保存する形へ変換する */
 /** 次の版へ引き継ぐ、manifest のパスごとの内容を集める */
 function manifestBytesOf(table: IcebergTableData): Readonly<Record<string, Uint8Array>> {
   const candidates: Record<string, Uint8Array> = {
@@ -674,19 +673,6 @@ export class IcebergCatalog {
       versions.push(record);
     }
     return versions.toSorted((left, right) => left.version - right.version);
-  }
-
-  /** 指定したバージョンのスナップショットを削除する */
-  async deleteVersions(table: string, versions: readonly number[]): Promise<void> {
-    if (versions.length === 0) {
-      return;
-    }
-    const transaction = this.#database.transaction("snapshots", "readwrite");
-    const store = transaction.objectStore("snapshots");
-    for (const version of versions) {
-      store.delete(`${table}@${version}`);
-    }
-    await transactionDone(transaction);
   }
 
   /** カタログを閉じる */

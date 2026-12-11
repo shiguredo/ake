@@ -3,13 +3,23 @@
 use std::collections::BTreeMap;
 
 use ake::config::EngineConfig;
+use ake::engine::Engine;
 use ake::error::Error;
+use ake::id::TableId;
 use ake::notification::Notification;
-use ake::parquet::column::{Column, ColumnBatch};
+use ake::parquet::column::{Column, ColumnBatch, DefaultValue, Values};
 use ake::parquet::reader::ParquetReader;
 use ake::parquet::schema::{DataType, Field, Schema};
 
-use super::{batch, ready_engine, schema};
+use super::{MemoryStorage, batch, notifications, ready_engine, schema};
+
+/// 指定した行数のセグメントを 1 つ確定して公開する。
+fn seal_one(engine: &mut Engine, storage: &mut MemoryStorage, table: TableId, rows: i64) {
+    engine.append(table, &batch(rows), 0).expect("追加できる");
+    engine.commit().expect("コミットできる");
+    storage.run(engine);
+    notifications(engine);
+}
 
 /// `value` の後ろに、NULL を許容する `label` を足したスキーマを作る。
 fn extended_schema() -> Schema {
@@ -171,4 +181,148 @@ fn rewrite_segments_with_schema_fills_added_columns_with_null() {
         "パーティション用のカラムがない: {names:?}"
     );
     assert_eq!(rewritten.num_row_groups(), 1);
+}
+
+/// 予約カラム名は、テーブルの作成でもカラム追加でも拒否する。
+///
+/// 予約名を追加できてしまうと、行を書くときの内部スキーマが重複して作れず、
+/// その後の追加がパニックする。
+#[test]
+fn reserved_column_names_are_rejected_on_alter() {
+    let (mut engine, _storage) = ready_engine(EngineConfig::new());
+    let table = engine.create_table("clock", schema()).expect("作成できる");
+
+    for name in [
+        "_ake_partition_start_ms",
+        "_AKE_PARTITION_START_MS",
+        "_row_id",
+        "_last_updated_sequence_number",
+    ] {
+        let extended = Schema::new(vec![
+            Field::new("value", DataType::Int64),
+            Field::nullable(name, DataType::Int64),
+        ])
+        .expect("スキーマは正しい");
+        assert!(
+            matches!(
+                engine.alter_table(table, extended),
+                Err(Error::ReservedColumnName { .. })
+            ),
+            "予約名の追加が拒否されない: name={name}"
+        );
+    }
+}
+
+/// 予約カラム名を含むスキーマでは、テーブルを作れない。
+#[test]
+fn reserved_column_names_are_rejected_on_create() {
+    let (mut engine, _storage) = ready_engine(EngineConfig::new());
+    for name in ["_ake_partition_start_ms", "_row_id"] {
+        let reserved = Schema::new(vec![
+            Field::new("value", DataType::Int64),
+            Field::nullable(name, DataType::Int64),
+        ])
+        .expect("スキーマは正しい");
+        assert!(
+            matches!(
+                engine.create_table("clock", reserved),
+                Err(Error::ReservedColumnName { .. })
+            ),
+            "予約名のテーブルが作れてしまう: name={name}"
+        );
+    }
+}
+
+/// 既定値を渡す書き直しは、追加したカラムを既定値で埋める。
+#[test]
+fn rewrite_with_schema_fills_defaults() {
+    let (mut engine, mut storage) = ready_engine(EngineConfig::new());
+    let table = engine.create_table("clock", schema()).expect("作成できる");
+    seal_one(&mut engine, &mut storage, table, 3);
+    let inputs = engine.segments().to_vec();
+    let mut lineage = BTreeMap::new();
+    lineage.insert(inputs[0].path.clone(), (0, 1));
+
+    let extended = Schema::new(vec![
+        Field::new("value", DataType::Int64),
+        Field::nullable("label", DataType::String),
+    ])
+    .expect("スキーマは正しい");
+    let mut defaults = BTreeMap::new();
+    defaults.insert(
+        String::from("label"),
+        DefaultValue::String(String::from("filled")),
+    );
+    assert_eq!(
+        engine.rewrite_segments_with_schema(
+            table,
+            &[inputs[0].path.clone()],
+            extended,
+            lineage,
+            defaults,
+        ),
+        Ok(true)
+    );
+    storage.run(&mut engine);
+
+    let output = engine
+        .segments()
+        .iter()
+        .find(|segment| segment.path != inputs[0].path)
+        .expect("出力がある")
+        .path
+        .clone();
+    let bytes = storage.files.get(&output).expect("出力ファイルがある");
+    let reader = ParquetReader::new(bytes).expect("出力を読める");
+    let batch = reader.read_row_group(0, 1024).expect("行を読める");
+    let Values::String(labels) = batch.columns()[1].values() else {
+        panic!("label が STRING ではない");
+    };
+    assert_eq!(labels, &["filled", "filled", "filled"]);
+}
+
+/// 既定値の型がカラムと合わない場合は、値を埋めずに NULL にする。
+#[test]
+fn rewrite_with_mismatched_default_leaves_null() {
+    let (mut engine, mut storage) = ready_engine(EngineConfig::new());
+    let table = engine.create_table("clock", schema()).expect("作成できる");
+    seal_one(&mut engine, &mut storage, table, 2);
+    let inputs = engine.segments().to_vec();
+    let mut lineage = BTreeMap::new();
+    lineage.insert(inputs[0].path.clone(), (0, 1));
+
+    let extended = Schema::new(vec![
+        Field::new("value", DataType::Int64),
+        Field::nullable("label", DataType::String),
+    ])
+    .expect("スキーマは正しい");
+    let mut defaults = BTreeMap::new();
+    // 文字列のカラムに整数の既定値を渡す
+    defaults.insert(String::from("label"), DefaultValue::Int64(7));
+    assert_eq!(
+        engine.rewrite_segments_with_schema(
+            table,
+            &[inputs[0].path.clone()],
+            extended,
+            lineage,
+            defaults,
+        ),
+        Ok(true)
+    );
+    storage.run(&mut engine);
+
+    let output = engine
+        .segments()
+        .iter()
+        .find(|segment| segment.path != inputs[0].path)
+        .expect("出力がある")
+        .path
+        .clone();
+    let bytes = storage.files.get(&output).expect("出力ファイルがある");
+    let reader = ParquetReader::new(bytes).expect("出力を読める");
+    let batch = reader.read_row_group(0, 1024).expect("行を読める");
+    assert!(
+        batch.columns()[1].validity().is_some(),
+        "型の合わない既定値は、値を埋めずに NULL にする"
+    );
 }

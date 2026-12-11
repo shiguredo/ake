@@ -115,6 +115,8 @@ pub(crate) struct MetadataInput<'a> {
     pub(crate) history: &'a [SnapshotHistoryEntry],
     /// 保持する metadata.json の履歴。古い順に並べる。
     pub(crate) metadata_log: &'a [MetadataLogEntry],
+    /// `properties` に、名前の対応表に加えて書く値。
+    pub(crate) properties: &'a [(&'a str, &'a str)],
 }
 
 /// 現在のスナップショットの summary を作る。
@@ -232,7 +234,13 @@ pub(crate) fn write_metadata(
             o.member("last-partition-id", 1000)?;
             o.member(
                 "properties",
-                nojson::object(|p| p.member("schema.name-mapping.default", name_mapping_json)),
+                nojson::object(|p| {
+                    p.member("schema.name-mapping.default", name_mapping_json)?;
+                    for (name, value) in input.properties {
+                        p.member(*name, *value)?;
+                    }
+                    Ok(())
+                }),
             )?;
             o.member("current-snapshot-id", input.snapshot_id)?;
             o.member(
@@ -424,18 +432,18 @@ fn parse_object<'text>(text: &'text str) -> Result<RawJson<'text>, String> {
         .to_member("format-version")
         .ok()
         .and_then(|member| member.optional());
-    let actual: Result<i64, String> = value.map_or(Err(String::from("undefined")), |value| {
-        value.try_into().map_err(|_error| value.to_string())
-    });
-    match actual {
-        Ok(EXPECTED_FORMAT_VERSION) => Ok(json),
-        Ok(actual) => Err(format!(
-            "unsupported iceberg format version: expected={EXPECTED_FORMAT_VERSION}, actual={actual}"
-        )),
-        Err(actual) => Err(format!(
-            "unsupported iceberg format version: expected={EXPECTED_FORMAT_VERSION}, actual={actual}"
-        )),
-    }
+    // 数値でない値と、範囲外の数値は、どちらもそのまま文字列にして知らせる
+    let actual = match value {
+        None => String::from("undefined"),
+        Some(value) => match i64::try_from(value) {
+            Ok(EXPECTED_FORMAT_VERSION) => return Ok(json),
+            Ok(actual) => actual.to_string(),
+            Err(_) => value.to_string(),
+        },
+    };
+    Err(format!(
+        "unsupported iceberg format version: expected={EXPECTED_FORMAT_VERSION}, actual={actual}"
+    ))
 }
 
 /// 保存済みの metadata.json から、次の版を作るための値を読み取る。
@@ -594,6 +602,7 @@ mod tests {
             added_delete_files: DeleteFileTotals::default(),
             history,
             metadata_log,
+            properties: &[],
         }
     }
 
@@ -626,10 +635,7 @@ mod tests {
             Field::new("id", DataType::Int64),
             Field::nullable("label", DataType::String),
         ]);
-        let partition = crate::iceberg::schema::partition_fields_json(&[
-            Field::new("id", DataType::Int64),
-            Field::nullable("label", DataType::String),
-        ]);
+        let partition = crate::iceberg::schema::partition_fields_json();
         let mapping = crate::iceberg::schema::name_mapping_json(&[
             Field::new("id", DataType::Int64),
             Field::nullable("label", DataType::String),
@@ -680,7 +686,7 @@ mod tests {
         let bytes = write_metadata(
             &input(&[], &[]),
             &crate::iceberg::schema::schema_json(&fields),
-            &crate::iceberg::schema::partition_fields_json(&fields),
+            &crate::iceberg::schema::partition_fields_json(),
             &mapping,
         );
         let text = core::str::from_utf8(&bytes).expect("UTF-8 である");
@@ -752,7 +758,7 @@ mod tests {
         let bytes = write_metadata(
             &metadata_input,
             &crate::iceberg::schema::schema_json(&fields),
-            &crate::iceberg::schema::partition_fields_json(&fields),
+            &crate::iceberg::schema::partition_fields_json(),
             &crate::iceberg::schema::name_mapping_json(&fields),
         );
         let text = core::str::from_utf8(&bytes).expect("UTF-8 である");
@@ -797,7 +803,7 @@ mod tests {
         let bytes = write_metadata(
             &input,
             &crate::iceberg::schema::schema_json(&fields),
-            &crate::iceberg::schema::partition_fields_json(&fields),
+            &crate::iceberg::schema::partition_fields_json(),
             &crate::iceberg::schema::name_mapping_json(&fields),
         );
         let text = core::str::from_utf8(&bytes).expect("UTF-8 である");
@@ -855,7 +861,7 @@ mod tests {
         let bytes = write_metadata(
             &input(&[], &[]),
             &crate::iceberg::schema::schema_json(&fields),
-            &crate::iceberg::schema::partition_fields_json(&fields),
+            &crate::iceberg::schema::partition_fields_json(),
             &crate::iceberg::schema::name_mapping_json(&fields),
         );
         let text = core::str::from_utf8(&bytes).expect("UTF-8 である");

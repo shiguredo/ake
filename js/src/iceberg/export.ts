@@ -42,6 +42,8 @@ interface BuildOptions {
   >;
   /** 前のスナップショットの後の next-row-id。省略した場合は 0 にする */
   readonly nextRowId?: bigint;
+  /** metadata.json の properties に、名前の対応表に加えて書く値 */
+  readonly properties?: Readonly<Record<string, string>>;
   /** このスナップショットの操作。省略した場合は append にする */
   readonly operation?: "append" | "replace" | "delete";
   /** 置き換えで削除したデータファイルの概要 */
@@ -143,11 +145,6 @@ export interface IcebergExport {
    * version-hint.text は含めない。バージョンを明示して読むため、登録する必要がない。
    */
   readonly files: readonly string[];
-}
-
-/** エンジンが確定したセグメントの相対パスを返す */
-export function segmentRelativePathOf(segment: SegmentInfo): string {
-  return segment.path;
 }
 
 /** Footer のキャッシュの上限。データファイルは書き換えないため、読んだ結果を使い回せる */
@@ -608,6 +605,36 @@ function fileNameOf(path: string): string {
     throw new Error(`invalid path: path=${JSON.stringify(path)}`);
   }
   return name;
+}
+
+/**
+ * セグメントの行数を、Parquet の Footer から読む
+ *
+ * エンジンが行数を持たないセグメント (再起動の復旧で読み込んだもの) に使う。
+ */
+export async function readRecordCountOf(
+  storeDirectory: string,
+  segment: SegmentInfo,
+): Promise<bigint> {
+  const file = await readStoreFile(storeDirectory, segment.path);
+  const footer = await readParquetFooter(file);
+  return BigInt(footer.numRows);
+}
+
+/** OPFS からファイルを読む */
+async function readStoreFile(storeDirectory: string, relativePath: string): Promise<File> {
+  const parts = [storeDirectory, ...relativePath.split("/")];
+  const name = parts.pop();
+  if (name === undefined) {
+    throw new Error(`invalid path: path=${JSON.stringify(relativePath)}`);
+  }
+  let directory = await navigator.storage.getDirectory();
+  for (const part of parts) {
+    directory = await directory.getDirectoryHandle(part);
+  }
+  const handle = await directory.getFileHandle(name);
+  const file = await handle.getFile();
+  return file;
 }
 
 /** Iceberg のメタデータを OPFS に書き出す */

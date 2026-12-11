@@ -388,15 +388,7 @@ impl Engine {
                 name: name.to_string(),
             });
         }
-        if let Some(field) = schema
-            .fields()
-            .iter()
-            .find(|field| is_reserved_column_name(field.name()))
-        {
-            return Err(Error::ReservedColumnName {
-                name: field.name().to_string(),
-            });
-        }
+        ensure_no_reserved_columns(&schema)?;
         if self.tables.iter().any(|table| table.name == name) {
             return Err(Error::DuplicateTable {
                 name: name.to_string(),
@@ -449,6 +441,8 @@ impl Engine {
                 name: self.tables[index].name.clone(),
             });
         }
+        // 予約カラムを追加できると、行を書くときの内部スキーマが重複して作れなくなる
+        ensure_no_reserved_columns(&schema)?;
         if self.tables[index].schema == schema {
             return Ok(());
         }
@@ -1562,6 +1556,22 @@ fn is_reserved_column_name(name: &str) -> bool {
     name.eq_ignore_ascii_case("partition_ms")
         || name.eq_ignore_ascii_case("partition_start_ms")
         || name.eq_ignore_ascii_case(PARTITION_START_COLUMN)
+        || name.eq_ignore_ascii_case(crate::row_lineage::ROW_ID)
+        || name.eq_ignore_ascii_case(crate::row_lineage::LAST_UPDATED_SEQUENCE_NUMBER)
+}
+
+/// 予約カラム名を含むスキーマを拒否する
+fn ensure_no_reserved_columns(schema: &Schema) -> Result<(), Error> {
+    match schema
+        .fields()
+        .iter()
+        .find(|field| is_reserved_column_name(field.name()))
+    {
+        None => Ok(()),
+        Some(field) => Err(Error::ReservedColumnName {
+            name: field.name().to_string(),
+        }),
+    }
 }
 
 impl core::fmt::Debug for Engine {

@@ -17,7 +17,6 @@ export {
   buildIcebergJsonTable,
   buildIcebergTable,
   exportIceberg,
-  segmentRelativePathOf,
   writeIcebergTable,
 } from "../iceberg/export.ts";
 export type {
@@ -62,6 +61,7 @@ export async function loadWasm(url: string = wasmUrl): Promise<Uint8Array<ArrayB
 export type {
   ParquetColumnData,
   ParquetColumnInfo,
+  ParquetColumnStatistics,
   ParquetColumnType,
   ParquetColumnValues,
   ParquetErrorKind,

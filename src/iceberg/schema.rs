@@ -116,7 +116,7 @@ pub(crate) fn schema_json(fields: &[Field]) -> String {
 }
 
 /// manifest のヘッダーに書く、partition spec の fields 配列を作る。
-pub(crate) fn partition_fields_json(_fields: &[Field]) -> String {
+pub(crate) fn partition_fields_json() -> String {
     nojson::json(|f| {
         f.array(|a| {
             a.element(nojson::object(|o| {
@@ -274,7 +274,7 @@ mod tests {
     #[test]
     fn partition_fields_use_identity_transform() {
         assert_eq!(
-            partition_fields_json(&user_fields()),
+            partition_fields_json(),
             format!(
                 "[{{\"source-id\":{PARTITION_COLUMN_ID},\"field-id\":1000,\"name\":\"_ake_partition_start_ms\",\"transform\":\"identity\"}}]"
             )

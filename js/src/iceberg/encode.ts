@@ -89,6 +89,8 @@ export interface EncodeIcebergOptions {
   readonly previous?: CatalogRecord;
   readonly retained?: readonly CatalogRecord[];
   readonly replaced?: ReplacedFileTotals;
+  /** metadata.json の properties に、名前の対応表に加えて書く値 */
+  readonly properties?: Readonly<Record<string, string>>;
 }
 
 /** Wasm で生成した、読み手へ公開する 3 ファイルの情報 */
@@ -164,6 +166,7 @@ export async function encodeIcebergSnapshot(
     deleteFiles: options.deleteFiles,
     // 前の版の manifest list のエントリーを、そのまま次の版へ引き継ぐ
     previousManifests: options.previous?.manifestsJson ?? "[]",
+    properties: JSON.stringify(options.properties ?? {}),
     nextRowId: options.nextRowId?.toString(),
     // 保持版を JS で JSON として読んで作り直すと、64 bit の行 ID が丸められる。
     previousMetadata:
