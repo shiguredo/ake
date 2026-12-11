@@ -117,11 +117,7 @@ fn alter_table_seals_the_open_segment_and_writes_the_new_columns() {
 fn rewrite_segments_with_schema_fills_added_columns_with_null() {
     let (mut engine, mut storage) = ready_engine(EngineConfig::new());
     let table = engine.create_table("clock", schema()).expect("作成できる");
-    // 連番が隣り合う 2 つのセグメントを作る
-    engine.append(table, &batch(1), 0).expect("追加できる");
-    engine.commit().expect("確定できる");
-    storage.run(&mut engine);
-    engine.append(table, &batch(1), 0).expect("追加できる");
+    engine.append(table, &batch(2), 0).expect("追加できる");
     engine.commit().expect("確定できる");
     storage.run(&mut engine);
 
@@ -131,11 +127,8 @@ fn rewrite_segments_with_schema_fills_added_columns_with_null() {
         .filter(|segment| segment.table == "clock")
         .map(|segment| segment.path.clone())
         .collect();
-    assert_eq!(paths.len(), 2, "セグメントが 2 つない");
-    let lineage = BTreeMap::from([
-        (paths[0].clone(), (1_i64, 1_i64)),
-        (paths[1].clone(), (2_i64, 2_i64)),
-    ]);
+    assert_eq!(paths.len(), 1, "セグメントが 1 つでない");
+    let lineage = BTreeMap::from([(paths[0].clone(), (1_i64, 1_i64))]);
     assert!(
         engine
             .rewrite_segments_with_schema(table, &paths, extended_schema(), lineage)

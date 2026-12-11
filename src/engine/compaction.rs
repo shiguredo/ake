@@ -259,14 +259,16 @@ impl Engine {
             })
             .cloned()
             .collect();
-        // 1 つのセグメントだけの書き直しは、出力のパスを決められないため行わない
-        if inputs.len() != paths.len() || inputs.len() < 2 {
+        if inputs.len() != paths.len() {
             return Ok(false);
         }
         inputs.sort_by_key(|segment| segment.sequence);
         let Some(first) = inputs.first() else {
             return Ok(false);
         };
+        if inputs.len() == 1 && first.last_sequence == u64::MAX {
+            return Err(Error::SequenceExhausted { table });
+        }
         let partition_start_ms = first.partition_start_ms;
         if inputs
             .iter()
@@ -372,11 +374,21 @@ impl Engine {
         let first = inputs
             .first()
             .expect("never fails: a compaction has at least two inputs");
-        let last = inputs
-            .last()
-            .expect("never fails: a compaction has at least two inputs");
         let generation = self.next_compaction;
         self.next_compaction += 1;
+        let last_sequence = compaction_last_sequence(&inputs);
+        // 単一のセグメントを書き直す場合は、その次の連番までを出力の範囲に含める。
+        // 同じ範囲を使い続けると、次に開くセグメントの連番と重なるため、次の連番を飛ばす
+        if inputs.len() == 1
+            && first.partition_start_ms == self.active_partition_start_ms
+            && let Some(table) = self
+                .tables
+                .iter_mut()
+                .find(|table| table.name == first.table)
+            && table.next_sequence == Some(first.last_sequence.saturating_add(1))
+        {
+            table.next_sequence = Some(first.last_sequence.saturating_add(2));
+        }
         self.compaction = Some(Compaction {
             generation,
             table: first.table.clone(),
@@ -385,7 +397,7 @@ impl Engine {
                 first.partition_ms,
                 first.partition_start_ms,
                 first.sequence,
-                last.last_sequence,
+                last_sequence,
             ),
             inputs,
             consumed: 0,
@@ -856,17 +868,13 @@ impl Engine {
             .inputs
             .first()
             .expect("never fails: a compaction has at least two inputs");
-        let last = compaction
-            .inputs
-            .last()
-            .expect("never fails: a compaction has at least two inputs");
         let segment = SegmentInfo {
             path: compacted_path(&compaction),
             table: compaction.table.clone(),
             partition_ms: first.partition_ms,
             partition_start_ms: first.partition_start_ms,
             sequence: first.sequence,
-            last_sequence: last.last_sequence,
+            last_sequence: compaction_last_sequence(&compaction.inputs),
             num_bytes: compaction.bytes,
             num_rows: Some(compaction.rows),
         };
@@ -979,17 +987,28 @@ fn compacted_path(compaction: &Compaction) -> String {
         .inputs
         .first()
         .expect("never fails: a compaction has at least two inputs");
-    let last = compaction
-        .inputs
-        .last()
-        .expect("never fails: a compaction has at least two inputs");
     partition_path::compacted_segment_path(
         &compaction.table,
         first.partition_ms,
         first.partition_start_ms,
         first.sequence,
-        last.last_sequence,
+        compaction_last_sequence(&compaction.inputs),
     )
+}
+
+/// コンパクションの出力が含む、最後の連番を返す。
+///
+/// 入力が 1 つの場合は、次に開くセグメントの連番と重ならないよう、その次の連番までを
+/// 出力の範囲に含める。
+fn compaction_last_sequence(inputs: &[SegmentInfo]) -> u64 {
+    let last = inputs
+        .last()
+        .expect("never fails: a compaction has at least one input");
+    if inputs.len() == 1 {
+        last.last_sequence.saturating_add(1)
+    } else {
+        last.last_sequence
+    }
 }
 
 /// 行リネージのカラムを除いたスキーマを返す。
