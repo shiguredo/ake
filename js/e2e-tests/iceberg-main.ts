@@ -153,6 +153,24 @@ async function closeStore(store: Store, directory: string): Promise<void> {
   }
 }
 
+/**
+ * 自動コミットがスナップショットを開いている間は、閉じるまで待ってからコミットする。
+ */
+async function commitWhenIdle(store: IcebergStore): Promise<void> {
+  for (let attempt = 0; attempt < 100; attempt += 1) {
+    try {
+      await store.commit();
+      return;
+    } catch (error) {
+      if (!(error instanceof SnapshotOpenError)) {
+        throw error;
+      }
+      await sleep(50);
+    }
+  }
+  throw new Error("timed out waiting for automatic commit to close its snapshot");
+}
+
 /** 組み立てた Iceberg テーブルを IndexedDB に公開し、読み戻す */
 async function publishAndLoad(directory: string, built: IcebergTableData): Promise<CatalogRecord> {
   const catalog = await openCatalog(catalogNameOf(directory));
@@ -1675,7 +1693,7 @@ async function catalogAutoCompactionScenario(): Promise<Record<string, unknown>>
     const table = await store.table(BASIC_TABLE, BASIC_SCHEMA);
     for (let index = 1; index <= 13; index += 1) {
       table.append({ id: index, value: index, name: `row${index}` });
-      await store.commit();
+      await commitWhenIdle(store);
     }
     // 自動コンパクションが動くまで待つ。13 個目のコミットが 12 個目のマージに
     // 間に合わず、2 つのファイルが残ることがあるため、動いたことを確かめてから
