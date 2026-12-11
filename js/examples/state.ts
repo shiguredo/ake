@@ -327,7 +327,7 @@ async function refreshSegments(): Promise<boolean> {
   if (store === undefined) {
     return false;
   }
-  const snapshot = await store.icebergSnapshot();
+  const snapshot = await store.snapshot();
   try {
     const previous = segments.value;
     const next = snapshot.segments.filter((segment) => segment.table === TABLE);
@@ -405,7 +405,7 @@ async function queryCommitted(sql: string): Promise<void> {
   if (store === undefined) {
     return;
   }
-  const snapshot = await store.icebergSnapshot();
+  const snapshot = await store.snapshot();
   try {
     queryResult.value = await runQuery(snapshot, TABLE, VIEW, sql);
     activeQuery.value = sql;
@@ -579,7 +579,7 @@ async function openStoreNow(): Promise<void> {
     opened = await Store.open({
       directory: DIRECTORY,
       partitionMs: PARTITION_MS,
-      icebergSnapshotRetentionCount: SNAPSHOT_RETENTION_COUNT,
+      snapshotRetentionCount: SNAPSHOT_RETENTION_COUNT,
       retention: { maxAgeMs: RETENTION_MINUTES * 60_000 },
     });
     opened.onDropped = (dropped): void => {
@@ -910,7 +910,7 @@ export function download(segment: SegmentInfo): Promise<void> {
       if (store === undefined) {
         return;
       }
-      const snapshot = await store.icebergSnapshot();
+      const snapshot = await store.snapshot();
       try {
         // 画面のセグメントは前の一覧から来ている。最新の一覧で取得し直す
         const current = snapshot.segments.find(({ id }) => id === segment.id);

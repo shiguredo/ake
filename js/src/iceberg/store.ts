@@ -30,7 +30,7 @@ import { Store, openConfiguredStore } from "../store.ts";
 import type { DroppedRows, SegmentInfo, Snapshot, StorageFailure, StoreOptions } from "../store.ts";
 import type { CompactionResult, StartupExpiryCandidates } from "../wasm.ts";
 import { IcebergCatalog, lastUpdatedMsOf, toIcebergCatalogRecord } from "./catalog.ts";
-import type { IcebergCatalogDeleteFile, IcebergCatalogRecord } from "./catalog.ts";
+import type { CatalogDeleteFile, CatalogRecord } from "./catalog.ts";
 import { buildCompactionDeletionVectors } from "./compact.ts";
 import { scanForDeletions, writeDeletionVectors } from "./delete.ts";
 import {
@@ -42,7 +42,7 @@ import {
   segmentRelativePathOf,
 } from "./export.ts";
 import type { IcebergFieldDefinition } from "./export.ts";
-import type { IcebergFilter } from "./filter.ts";
+import type { ReadFilter } from "./filter.ts";
 import { destroyIcebergStorage, gcOrphanFiles } from "./gc.ts";
 import { readDeletionPositions } from "./positions.ts";
 import { iterateTableRows, readJsonTableRows, readTableRows } from "./read.ts";
@@ -66,7 +66,7 @@ export interface IcebergStoreOptions extends StoreOptions {
    *
    * 通常は変更しない。同じディレクトリを別名のカタログで開く場合だけ指定する。
    */
-  readonly icebergCatalogName?: string;
+  readonly catalogName?: string;
   /**
    * 自動コミットの間隔 (ミリ秒)。0 以下で無効にする。既定は 5000
    *
@@ -87,7 +87,7 @@ export interface IcebergStoreOptions extends StoreOptions {
    * 保持数を超えた古いスナップショットをカタログから外す。期限切れパーティションを
    * 参照する古いスナップショットは、容量を回収するため、この数に達する前でも外す。
    */
-  readonly icebergSnapshotRetentionCount?: number;
+  readonly snapshotRetentionCount?: number;
 }
 
 /** ディレクトリから既定のカタログ名を作る */
@@ -150,10 +150,10 @@ export class UnsupportedReadError extends Error {
   }
 }
 
-export class IcebergSnapshotOpenError extends Error {
+export class SnapshotOpenError extends Error {
   constructor(operation: string) {
     super(`cannot ${operation} while an iceberg snapshot of this store is open: close it first`);
-    this.name = "IcebergSnapshotOpenError";
+    this.name = "SnapshotOpenError";
   }
 }
 
@@ -166,21 +166,21 @@ export class UnpublishedSegmentsError extends Error {
 }
 
 /** 指定したバージョンのスナップショットが、カタログに残っていない */
-export class IcebergSnapshotVersionNotFoundError extends Error {
+export class SnapshotVersionNotFoundError extends Error {
   constructor(version: number) {
     super(`snapshot version is not found: version=${version}`);
-    this.name = "IcebergSnapshotVersionNotFoundError";
+    this.name = "SnapshotVersionNotFoundError";
   }
 }
 
 /** 指定した時刻以前のスナップショットが、カタログに残っていない */
-export class IcebergSnapshotAtNotFoundError extends Error {
+export class SnapshotAtNotFoundError extends Error {
   /** 指定した時刻 (エポックミリ秒) */
   readonly timestampMs: number;
 
   constructor(timestampMs: number) {
     super(`snapshot at the given time is not found: timestampMs=${timestampMs}`);
-    this.name = "IcebergSnapshotAtNotFoundError";
+    this.name = "SnapshotAtNotFoundError";
     this.timestampMs = timestampMs;
   }
 }
@@ -199,25 +199,25 @@ type RegisteredTable =
   | { readonly kind: "json"; readonly schema: JsonSchema };
 
 /** Iceberg のカタログとデータファイルを、同じ時点で見せるスナップショット */
-export interface IcebergSnapshot extends Snapshot {
+export interface CatalogSnapshot extends Snapshot {
   /** テーブル名ごとのカタログレコード */
-  readonly records: ReadonlyMap<string, IcebergCatalogRecord>;
+  readonly records: ReadonlyMap<string, CatalogRecord>;
   /**
    * 削除ベクターの Puffin ファイルを取得する
    *
    * カタログレコードの `deleteFiles` の要素をそのまま渡す。DuckDB などの仮想ファイル
    * システムへ登録する場合に使う。登録先の名前には `puffinPath` を使う。
    */
-  readonly getDeleteFile: (file: IcebergCatalogDeleteFile) => Promise<File>;
+  readonly getDeleteFile: (file: CatalogDeleteFile) => Promise<File>;
 }
 
 /** カタログのレコードが参照する削除ベクターのパスを返す */
-function deletionVectorPathsOf(record: IcebergCatalogRecord | undefined): string[] {
+function deletionVectorPathsOf(record: CatalogRecord | undefined): string[] {
   return (record?.deleteFiles ?? []).map((file) => file.puffinRelativePath);
 }
 
 /** カタログのレコードが参照する相対パスの集合を返す */
-function pathsOf(record: IcebergCatalogRecord | undefined): Set<string> {
+function pathsOf(record: CatalogRecord | undefined): Set<string> {
   const paths = new Set<string>();
   if (record !== undefined) {
     for (const file of record.dataFiles) {
@@ -237,7 +237,7 @@ function pathsOf(record: IcebergCatalogRecord | undefined): Set<string> {
 }
 
 /** カタログが参照するデータファイルの相対パスを返す */
-function dataPathsOf(record: IcebergCatalogRecord | undefined): Set<string> {
+function dataPathsOf(record: CatalogRecord | undefined): Set<string> {
   const paths = new Set<string>();
   for (const file of record?.dataFiles ?? []) {
     paths.add(file.relativePath);
@@ -255,7 +255,7 @@ export class IcebergStore {
   readonly #autoCommitIntervalMs: number;
   readonly #autoCompactMinSegments: number;
   /** 保持する Iceberg のスナップショット数 */
-  readonly #icebergSnapshotRetentionCount: number;
+  readonly #snapshotRetentionCount: number;
   readonly #retention: RetentionOptions | undefined;
   /** 期限切れに見えるが、エンジンの起動時はまだ削除しないデータ */
   readonly startupExpiryCandidates: StartupExpiryCandidates;
@@ -301,7 +301,7 @@ export class IcebergStore {
     catalogName: string,
     autoCommitIntervalMs: number,
     autoCompactMinSegments: number,
-    icebergSnapshotRetentionCount: number,
+    snapshotRetentionCount: number,
     retention: RetentionOptions | undefined,
     startupExpiryCandidates: StartupExpiryCandidates,
   ) {
@@ -312,7 +312,7 @@ export class IcebergStore {
     this.#catalogLock = catalogLockName(catalogName);
     this.#autoCommitIntervalMs = autoCommitIntervalMs;
     this.#autoCompactMinSegments = autoCompactMinSegments;
-    this.#icebergSnapshotRetentionCount = icebergSnapshotRetentionCount;
+    this.#snapshotRetentionCount = snapshotRetentionCount;
     this.#retention = retention;
     this.startupExpiryCandidates = Object.freeze(startupExpiryCandidates);
   }
@@ -325,17 +325,17 @@ export class IcebergStore {
    */
   static async open(options: IcebergStoreOptions): Promise<IcebergStore> {
     const retention = normalizeIcebergRetention(options.retention, options.partitionMs);
-    const icebergSnapshotRetentionCount = options.icebergSnapshotRetentionCount ?? 2;
-    if (!Number.isSafeInteger(icebergSnapshotRetentionCount) || icebergSnapshotRetentionCount < 1) {
-      throw new RangeError("icebergSnapshotRetentionCount must be a positive safe integer");
+    const snapshotRetentionCount = options.snapshotRetentionCount ?? 2;
+    if (!Number.isSafeInteger(snapshotRetentionCount) || snapshotRetentionCount < 1) {
+      throw new RangeError("snapshotRetentionCount must be a positive safe integer");
     }
-    const catalogName = options.icebergCatalogName ?? defaultCatalogName(options.directory);
+    const catalogName = options.catalogName ?? defaultCatalogName(options.directory);
     if (openCatalogNames.has(catalogName)) {
       throw new Error(`store is already open in this tab: catalog=${catalogName}`);
     }
     const lock = catalogLockName(catalogName);
     if (hasOpenCatalogReadLock(lock)) {
-      throw new IcebergSnapshotOpenError("open");
+      throw new SnapshotOpenError("open");
     }
     openCatalogNames.add(catalogName);
     let release: (() => Promise<void>) | undefined;
@@ -363,7 +363,7 @@ export class IcebergStore {
           compactionMinSegments: 0,
           keepSupersededSegments: true,
           icebergCatalogName: catalogName,
-          icebergSettings: JSON.stringify([catalogName, icebergSnapshotRetentionCount, retention]),
+          icebergSettings: JSON.stringify([catalogName, snapshotRetentionCount, retention]),
         },
       );
       const icebergStore = new IcebergStore(
@@ -373,7 +373,7 @@ export class IcebergStore {
         catalogName,
         options.autoCommitIntervalMs ?? DEFAULT_MAINTENANCE_INTERVAL_MS,
         options.autoCompactMinSegments ?? 12,
-        icebergSnapshotRetentionCount,
+        snapshotRetentionCount,
         retention,
         await startupExpiryCandidatesOf(catalog, store, retention),
       );
@@ -457,7 +457,7 @@ export class IcebergStore {
   }
 
   /** カタログに保持している、指定したテーブルのバージョンを古い順に返す */
-  async icebergSnapshotVersions(table: string): Promise<readonly number[]> {
+  async snapshotVersions(table: string): Promise<readonly number[]> {
     const release = await this.#withCatalogLockStep(() =>
       acquireCatalogReadLock(this.#catalogLock),
     );
@@ -532,7 +532,7 @@ export class IcebergStore {
       this.#lastCommitError = undefined;
     } catch (error) {
       // スナップショットを開いているだけの場合は、次の周期に回す。失敗ではない
-      if (error instanceof IcebergSnapshotOpenError) {
+      if (error instanceof SnapshotOpenError) {
         this.#lastCommitError = undefined;
         return;
       }
@@ -584,8 +584,8 @@ export class IcebergStore {
    *
    * バージョンを指定した場合は、保持しているそのバージョンのスナップショットを読む。
    */
-  async #loadRecords(version?: number): Promise<Map<string, IcebergCatalogRecord>> {
-    const records = new Map<string, IcebergCatalogRecord>();
+  async #loadRecords(version?: number): Promise<Map<string, CatalogRecord>> {
+    const records = new Map<string, CatalogRecord>();
     if (version === undefined) {
       for (const table of this.#tables.keys()) {
         const record = await this.#catalog.load(table);
@@ -596,7 +596,7 @@ export class IcebergStore {
       return records;
     }
 
-    const versionsByTable = new Map<string, readonly IcebergCatalogRecord[]>();
+    const versionsByTable = new Map<string, readonly CatalogRecord[]>();
     let newestVersion = 0;
     for (const table of this.#tables.keys()) {
       const versions = await this.#catalog.listVersions(table);
@@ -608,7 +608,7 @@ export class IcebergStore {
     }
     // まだ存在しない版を要求された
     if (version > newestVersion) {
-      throw new IcebergSnapshotVersionNotFoundError(version);
+      throw new SnapshotVersionNotFoundError(version);
     }
     for (const [table, versions] of versionsByTable) {
       const record = recordAtVersion(versions, version);
@@ -625,11 +625,11 @@ export class IcebergStore {
    * テーブルごとに、メタデータの更新時刻が指定した時刻以前である最も新しい
    * バージョンを選ぶ。その時刻より後に作られたテーブルは含まれない。
    */
-  async #loadRecordsAt(timestampMs: number): Promise<Map<string, IcebergCatalogRecord>> {
-    const records = new Map<string, IcebergCatalogRecord>();
+  async #loadRecordsAt(timestampMs: number): Promise<Map<string, CatalogRecord>> {
+    const records = new Map<string, CatalogRecord>();
     for (const table of this.#tables.keys()) {
       const versions = await this.#catalog.listVersions(table);
-      let found: IcebergCatalogRecord | undefined;
+      let found: CatalogRecord | undefined;
       for (const record of versions) {
         if (lastUpdatedMsOf(record) <= timestampMs) {
           found = record;
@@ -643,7 +643,7 @@ export class IcebergStore {
   }
 
   /** カタログが参照するすべての相対パスを返す */
-  #visiblePathsOf(records: ReadonlyMap<string, IcebergCatalogRecord>): Set<string> {
+  #visiblePathsOf(records: ReadonlyMap<string, CatalogRecord>): Set<string> {
     const paths = new Set<string>();
     for (const record of records.values()) {
       for (const path of pathsOf(record)) {
@@ -706,7 +706,7 @@ export class IcebergStore {
   /** テーブル 1 つ分の既存ファイルを、新しいスキーマで書き直す */
   async #rewriteTableSchema(
     table: string,
-    record: IcebergCatalogRecord,
+    record: CatalogRecord,
     schema: Schema,
     defaults: ColumnDefaults,
     rewrittenPaths: Set<string>,
@@ -746,7 +746,7 @@ export class IcebergStore {
    * 公開はしない。呼び出し側が、返したスナップショットを閉じる。
    */
   async #rewriteSchemas(): Promise<{
-    readonly previousRecords: ReadonlyMap<string, IcebergCatalogRecord>;
+    readonly previousRecords: ReadonlyMap<string, CatalogRecord>;
     readonly before: Snapshot;
     readonly after: Snapshot;
     readonly outputs: readonly SegmentInfo[];
@@ -831,7 +831,7 @@ export class IcebergStore {
 
   /** カタログの書き込みロックの下で、新しい版、期限切れの版、削除待ちを原子的に更新する */
   async #publishAndExpire(
-    records: readonly IcebergCatalogRecord[],
+    records: readonly CatalogRecord[],
     expiredByAge: ReadonlyMap<string, ReadonlySet<number>> = new Map(),
     unusedPaths: ReadonlySet<string> = new Set(),
   ): Promise<void> {
@@ -851,10 +851,7 @@ export class IcebergStore {
       const removed = new Set(
         publication === undefined
           ? []
-          : retained.slice(
-              0,
-              Math.max(0, retained.length - this.#icebergSnapshotRetentionCount + 1),
-            ),
+          : retained.slice(0, Math.max(0, retained.length - this.#snapshotRetentionCount + 1)),
       );
       const expired: number[] = [];
       for (const record of versions) {
@@ -926,7 +923,7 @@ export class IcebergStore {
       await snapshot.close();
     }
 
-    const records: IcebergCatalogRecord[] = [];
+    const records: CatalogRecord[] = [];
     const expiredByAge = new Map<string, ReadonlySet<number>>();
     for (const table of await this.#catalog.listTables()) {
       const deadline = expiryCutoffOf(retention, table, clock);
@@ -971,8 +968,8 @@ export class IcebergStore {
   }
 
   /** 次の版を作った後も保持する過去版 */
-  #previousVersions(versions: readonly IcebergCatalogRecord[]): readonly IcebergCatalogRecord[] {
-    return versions.slice(Math.max(0, versions.length - this.#icebergSnapshotRetentionCount + 1));
+  #previousVersions(versions: readonly CatalogRecord[]): readonly CatalogRecord[] {
+    return versions.slice(Math.max(0, versions.length - this.#snapshotRetentionCount + 1));
   }
 
   /** 参照を外したファイルを削除し、削除が済んだものだけを再試行の対象から外す */
@@ -1000,7 +997,7 @@ export class IcebergStore {
     }
     const release = await this.#withCatalogLockStep(() => {
       if (hasOpenCatalogReadLock(this.#catalogLock)) {
-        throw new IcebergSnapshotOpenError("expire data");
+        throw new SnapshotOpenError("expire data");
       }
       return acquireWriteLock(this.#catalogLock);
     });
@@ -1020,17 +1017,17 @@ export class IcebergStore {
    */
   async #replacedArtifacts(
     table: string,
-    previous: IcebergCatalogRecord | undefined,
+    previous: CatalogRecord | undefined,
     version: number,
     outputs: readonly SegmentInfo[],
     replaced: readonly SegmentInfo[],
   ): Promise<{
     readonly rewrittenFiles: Map<string, { firstRowId: bigint; dataSequenceNumber: number }>;
-    readonly deleteFiles: readonly IcebergCatalogDeleteFile[] | undefined;
+    readonly deleteFiles: readonly CatalogDeleteFile[] | undefined;
   }> {
     const rewrittenFiles = rewrittenFilesOf(previous, outputs, replaced, version);
     const replacedPaths = new Set(replaced.map((segment) => segmentRelativePathOf(segment)));
-    let deleteFiles: readonly IcebergCatalogDeleteFile[] | undefined;
+    let deleteFiles: readonly CatalogDeleteFile[] | undefined;
     if ((previous?.deleteFiles?.length ?? 0) > 0) {
       const carried = (previous?.deleteFiles ?? []).filter(
         (file) => !replacedPaths.has(file.referencedDataFile),
@@ -1050,14 +1047,14 @@ export class IcebergStore {
 
   /** コンパクション後のカタログを公開する。失敗した場合は rewrite の出力を一覧から外す */
   async #publishCompaction(
-    previousRecords: ReadonlyMap<string, IcebergCatalogRecord>,
+    previousRecords: ReadonlyMap<string, CatalogRecord>,
     after: Snapshot,
     catalogSegments: readonly SegmentInfo[],
     outputs: readonly SegmentInfo[],
     replaced: readonly SegmentInfo[],
   ): Promise<void> {
     try {
-      const publishedRecords: IcebergCatalogRecord[] = [];
+      const publishedRecords: CatalogRecord[] = [];
       for (const [table, registered] of this.#tables) {
         const previous = previousRecords.get(table);
         const previousPaths = dataPathsOf(previous);
@@ -1127,10 +1124,10 @@ export class IcebergStore {
     registered: RegisteredTable,
     snapshot: Snapshot,
     version: number,
-    previous: IcebergCatalogRecord | undefined,
+    previous: CatalogRecord | undefined,
     replaced: readonly SegmentInfo[],
     outputs: readonly SegmentInfo[],
-  ): Promise<IcebergCatalogRecord> {
+  ): Promise<CatalogRecord> {
     if (replaced.length === 0) {
       return this.#buildRecord(table, registered, snapshot, version);
     }
@@ -1163,8 +1160,8 @@ export class IcebergStore {
       string,
       { readonly firstRowId: bigint; readonly dataSequenceNumber: number }
     >,
-    deleteFilesOverride?: readonly IcebergCatalogDeleteFile[],
-  ): Promise<IcebergCatalogRecord> {
+    deleteFilesOverride?: readonly CatalogDeleteFile[],
+  ): Promise<CatalogRecord> {
     const versions = await this.#catalog.listVersions(table);
     // カタログに実在し、公開後も参照できる過去版だけを metadata に載せる。
     const latestMetadata = versions.at(-1);
@@ -1226,7 +1223,7 @@ export class IcebergStore {
     // 呼び出し側が閉じられるよう、待たずにエラーにする。検査と取得は直列化する
     const release = await this.#withCatalogLockStep(() => {
       if (hasOpenCatalogReadLock(this.#catalogLock)) {
-        throw new IcebergSnapshotOpenError("commit");
+        throw new SnapshotOpenError("commit");
       }
       return acquireWriteLock(this.#catalogLock);
     });
@@ -1243,7 +1240,7 @@ export class IcebergStore {
       // スキーマを広げたテーブルは、既存のファイルを書き直し、通常のコミットと同じ 1 つの版にまとめる
       const schemaRewrite =
         this.#pendingSchemaChanges.size > 0 ? await this.#rewriteSchemas() : undefined;
-      let previousRecords: ReadonlyMap<string, IcebergCatalogRecord>;
+      let previousRecords: ReadonlyMap<string, CatalogRecord>;
       if (schemaRewrite === undefined) {
         previousRecords = await this.#loadRecords();
       } else {
@@ -1305,7 +1302,7 @@ export class IcebergStore {
           await this.#publishAndExpire([], new Map(), new Set(coveredPaths));
         }
 
-        const records: IcebergCatalogRecord[] = [];
+        const records: CatalogRecord[] = [];
         for (const [table, registered] of this.#tables) {
           const previous = previousRecords.get(table);
           const previousPaths = dataPathsOf(previous);
@@ -1381,9 +1378,9 @@ export class IcebergStore {
    * 読み取りロックと、基になるストアの読み取りロックを保持する。
    *
    * バージョンを指定した場合は、保持しているそのバージョンのスナップショットを返す。
-   * 期限切れになったバージョンは読めず、[`IcebergSnapshotVersionNotFoundError`] になる。
+   * 期限切れになったバージョンは読めず、[`SnapshotVersionNotFoundError`] になる。
    */
-  icebergSnapshot(version?: number): Promise<IcebergSnapshot> {
+  snapshot(version?: number): Promise<CatalogSnapshot> {
     return this.#openSnapshot(version);
   }
 
@@ -1392,26 +1389,26 @@ export class IcebergStore {
    *
    * Iceberg のメタデータに書いた更新時刻が、指定した時刻以前である最も新しい
    * スナップショットを返す。保持しているスナップショットがすべて指定した時刻より
-   * 新しい場合は、[`IcebergSnapshotAtNotFoundError`] になる。
+   * 新しい場合は、[`SnapshotAtNotFoundError`] になる。
    */
-  icebergSnapshotAt(timestampMs: number): Promise<IcebergSnapshot> {
+  snapshotAt(timestampMs: number): Promise<CatalogSnapshot> {
     return this.#openSnapshotAt(timestampMs);
   }
 
   /** スナップショットを開く。Iceberg の構造を扱う内部の入口 */
-  #openSnapshot(version?: number): Promise<IcebergSnapshot> {
+  #openSnapshot(version?: number): Promise<CatalogSnapshot> {
     return this.#openSnapshotWith(async () => {
       const records = await this.#loadRecords(version);
       // 登録しているテーブルが 1 つもない場合は、版が存在するかを判断できない
       if (version !== undefined && records.size === 0 && this.#tables.size > 0) {
-        throw new IcebergSnapshotVersionNotFoundError(version);
+        throw new SnapshotVersionNotFoundError(version);
       }
       return records;
     });
   }
 
   /** 指定した時刻以前の最新のスナップショットを開く */
-  #openSnapshotAt(timestampMs: number): Promise<IcebergSnapshot> {
+  #openSnapshotAt(timestampMs: number): Promise<CatalogSnapshot> {
     if (!Number.isSafeInteger(timestampMs) || timestampMs < 0) {
       // 同期的に throw せず、Promise の reject として返す。呼び出し側が catch できる
       return Promise.reject(
@@ -1423,7 +1420,7 @@ export class IcebergStore {
     return this.#openSnapshotWith(async () => {
       const records = await this.#loadRecordsAt(timestampMs);
       if (records.size === 0 && this.#tables.size > 0) {
-        throw new IcebergSnapshotAtNotFoundError(timestampMs);
+        throw new SnapshotAtNotFoundError(timestampMs);
       }
       return records;
     });
@@ -1431,8 +1428,8 @@ export class IcebergStore {
 
   /** レコードを解決してスナップショットを開く */
   async #openSnapshotWith(
-    resolveRecords: () => Promise<Map<string, IcebergCatalogRecord>>,
-  ): Promise<IcebergSnapshot> {
+    resolveRecords: () => Promise<Map<string, CatalogRecord>>,
+  ): Promise<CatalogSnapshot> {
     if (this.#closed) {
       throw new Error("store is closed");
     }
@@ -1474,7 +1471,7 @@ export class IcebergStore {
       return {
         segments,
         getFile: inner.getFile,
-        getDeleteFile: async (file: IcebergCatalogDeleteFile): Promise<File> => {
+        getDeleteFile: async (file: CatalogDeleteFile): Promise<File> => {
           if (closed) {
             throw new Error("snapshot is closed");
           }
@@ -1506,11 +1503,11 @@ export class IcebergStore {
   /**
    * スナップショットを開いて処理し、処理が終わったら必ず閉じる
    *
-   * `icebergSnapshot()` を直接開く場合と違い、例外が起きた場合も close を呼ぶ。スナップショットを
-   * 開いたままにすると、そのストアの commit() と compact() が IcebergSnapshotOpenError になる。
+   * `snapshot()` を直接開く場合と違い、例外が起きた場合も close を呼ぶ。スナップショットを
+   * 開いたままにすると、そのストアの commit() と compact() が SnapshotOpenError になる。
    */
-  async withIcebergSnapshot<Result>(
-    operation: (snapshot: IcebergSnapshot) => Result | Promise<Result>,
+  async withSnapshot<Result>(
+    operation: (snapshot: CatalogSnapshot) => Result | Promise<Result>,
   ): Promise<Result> {
     const snapshot = await this.#openSnapshot();
     try {
@@ -1543,7 +1540,7 @@ export class IcebergStore {
     // 検査と取得は直列化する
     const release = await this.#withCatalogLockStep(() => {
       if (hasOpenCatalogReadLock(this.#catalogLock)) {
-        throw new IcebergSnapshotOpenError("compact");
+        throw new SnapshotOpenError("compact");
       }
       return acquireWriteLock(this.#catalogLock);
     });
@@ -1573,7 +1570,7 @@ export class IcebergStore {
    */
   read(
     tableName: string,
-    options: { readonly where?: IcebergFilter } = {},
+    options: { readonly where?: ReadFilter } = {},
   ): Promise<readonly Readonly<Record<string, unknown>>[]> {
     if (this.#closed) {
       throw new Error("store is closed");
@@ -1586,7 +1583,7 @@ export class IcebergStore {
       if (options.where !== undefined) {
         throw new RangeError("where is not supported for json tables");
       }
-      return this.withIcebergSnapshot((snapshot) => {
+      return this.withSnapshot((snapshot) => {
         const record = snapshot.records.get(tableName);
         if (record === undefined) {
           return [];
@@ -1602,7 +1599,7 @@ export class IcebergStore {
         });
       });
     }
-    return this.withIcebergSnapshot((snapshot) => {
+    return this.withSnapshot((snapshot) => {
       const record = snapshot.records.get(tableName);
       if (record === undefined) {
         return [];
@@ -1628,7 +1625,7 @@ export class IcebergStore {
    */
   readStream(
     tableName: string,
-    options: { readonly where?: IcebergFilter } = {},
+    options: { readonly where?: ReadFilter } = {},
   ): AsyncIterable<Readonly<Record<string, unknown>>> {
     if (this.#closed) {
       throw new Error("store is closed");
@@ -1647,9 +1644,9 @@ export class IcebergStore {
   async *#readStream(
     tableName: string,
     fields: readonly FieldDefinition[],
-    where: IcebergFilter | undefined,
+    where: ReadFilter | undefined,
   ): AsyncGenerator<Readonly<Record<string, unknown>>> {
-    const snapshot = await this.icebergSnapshot();
+    const snapshot = await this.snapshot();
     try {
       const record = snapshot.records.get(tableName);
       if (record === undefined) {
@@ -1695,7 +1692,7 @@ export class IcebergStore {
       registered.kind === "scalar" ? fieldsOf(registered.schema) : fieldsForJson(registered.schema);
     const release = await this.#withCatalogLockStep(() => {
       if (hasOpenCatalogReadLock(this.#catalogLock)) {
-        throw new IcebergSnapshotOpenError("deleteWhere");
+        throw new SnapshotOpenError("deleteWhere");
       }
       return acquireWriteLock(this.#catalogLock);
     });
@@ -1898,7 +1895,7 @@ export class IcebergStore {
 
 /** 書き直すファイルの、先頭の行 ID とデータ sequence number を集める */
 function lineageOf(
-  record: IcebergCatalogRecord,
+  record: CatalogRecord,
   table: string,
 ): Record<string, readonly [string, string]> {
   const lineage: Record<string, readonly [string, string]> = {};
@@ -1918,7 +1915,7 @@ function lineageOf(
 
 /** 書き直した出力ファイルごとに、先頭行 ID と新しいデータ sequence number を求める */
 function rewrittenFilesOf(
-  previous: IcebergCatalogRecord | undefined,
+  previous: CatalogRecord | undefined,
   outputs: readonly SegmentInfo[],
   replaced: readonly SegmentInfo[],
   version: number,
@@ -2007,23 +2004,23 @@ async function startupExpiryCandidatesOf(
  * または期限切れで版を失ったテーブルは、版が存在しないものとしてエラーにする。
  */
 function recordAtVersion(
-  versions: readonly IcebergCatalogRecord[],
+  versions: readonly CatalogRecord[],
   version: number,
-): IcebergCatalogRecord | undefined {
+): CatalogRecord | undefined {
   const [oldest] = versions;
   const newest = versions.at(-1);
   if (oldest === undefined || newest === undefined) {
     return undefined;
   }
   if (version < oldest.version) {
-    throw new IcebergSnapshotVersionNotFoundError(version);
+    throw new SnapshotVersionNotFoundError(version);
   }
   if (version > newest.version) {
     return newest;
   }
   const record = versions.find((candidate) => candidate.version === version);
   if (record === undefined) {
-    throw new IcebergSnapshotVersionNotFoundError(version);
+    throw new SnapshotVersionNotFoundError(version);
   }
   return record;
 }

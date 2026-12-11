@@ -191,7 +191,7 @@ import { segmentRelativePathOf } from "@shiguredo/ake/api";
 import { DuckDBDataProtocol } from "@duckdb/duckdb-wasm";
 
 // database は初期化済みの AsyncDuckDB
-const snapshot = await store.icebergSnapshot();
+const snapshot = await store.snapshot();
 try {
   const record = snapshot.records.get("rtc_stats");
   if (record === undefined) {

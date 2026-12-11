@@ -11,7 +11,7 @@ import { AsyncDuckDB, DuckDBDataProtocol, VoidLogger } from "@duckdb/duckdb-wasm
 import type { AsyncDuckDBConnection } from "@duckdb/duckdb-wasm";
 import duckdbWorkerUrl from "@duckdb/duckdb-wasm/dist/duckdb-browser-eh.worker.js?url";
 import duckdbWasmUrl from "@duckdb/duckdb-wasm/dist/duckdb-eh.wasm?url";
-import type { IcebergCatalogRecord } from "@shiguredo/ake";
+import type { CatalogRecord } from "@shiguredo/ake";
 
 /** バイト列を複製する */
 function copyBytes(bytes: Uint8Array): Uint8Array {
@@ -47,7 +47,7 @@ export class DuckDbIceberg {
    * File は OPFS から取得したスナップショットであり、元のパスが削除されても読める。
    */
   async register(
-    record: IcebergCatalogRecord,
+    record: CatalogRecord,
     files: readonly File[],
     deleteFiles: readonly { readonly path: string; readonly file: File }[] = [],
   ): Promise<void> {

@@ -11,7 +11,7 @@ import { assert } from "vite-plus/test";
 
 import { EngineRunner } from "../../src/engine.ts";
 import { toIcebergCatalogRecord } from "../../src/iceberg/catalog.ts";
-import type { IcebergCatalogDataFile, IcebergCatalogRecord } from "../../src/iceberg/catalog.ts";
+import type { IcebergCatalogDataFile, CatalogRecord } from "../../src/iceberg/catalog.ts";
 import { buildIcebergTable } from "../../src/iceberg/export.ts";
 import type { Schema } from "../../src/schema.ts";
 import { MemoryStorage } from "../../src/storage/memory.ts";
@@ -64,7 +64,7 @@ function columnsOf(ids: readonly number[]) {
 }
 
 /** 2 つのパーティションに 1 ファイルずつ書いた、実際のカタログレコードを作る */
-export async function buildTwoPartitionRecord(nextRowId = 0n): Promise<IcebergCatalogRecord> {
+export async function buildTwoPartitionRecord(nextRowId = 0n): Promise<CatalogRecord> {
   const storage = new MemoryStorage();
   const { runner } = await EngineRunner.start(await loadWasm(), storage, options(), {
     onSegmentFailed: (path) => {
@@ -136,7 +136,7 @@ export async function buildTwoPartitionRecord(nextRowId = 0n): Promise<IcebergCa
 }
 
 /** カタログレコードのデータファイルを、相対パスの昇順で返す */
-export function dataFilesOf(record: IcebergCatalogRecord): readonly IcebergCatalogDataFile[] {
+export function dataFilesOf(record: CatalogRecord): readonly IcebergCatalogDataFile[] {
   return record.dataFiles.toSorted((left, right) =>
     left.relativePath < right.relativePath ? -1 : 1,
   );

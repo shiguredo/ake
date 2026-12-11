@@ -3,7 +3,7 @@
 import { readParquetColumns } from "../api/parquet.ts";
 import { parseSealedSegmentPath } from "../segment-path.ts";
 import type { Snapshot, SegmentInfo } from "../store.ts";
-import type { IcebergCatalogDataFile, IcebergCatalogDeleteFile } from "./catalog.ts";
+import type { IcebergCatalogDataFile, CatalogDeleteFile } from "./catalog.ts";
 import { writeIcebergFile } from "./export.ts";
 import { buildPuffinDeletionVectors } from "./puffin.ts";
 import { rowAt } from "./rows.ts";
@@ -94,7 +94,7 @@ export async function writeDeletionVectors(input: {
   readonly dataFiles?: readonly Pick<IcebergCatalogDataFile, "relativePath">[];
 }): Promise<{
   readonly puffinRelativePath: string;
-  readonly deleteFiles: readonly IcebergCatalogDeleteFile[];
+  readonly deleteFiles: readonly CatalogDeleteFile[];
 }> {
   const dataFilesByRelativePath =
     input.dataFiles === undefined
@@ -108,7 +108,7 @@ export async function writeDeletionVectors(input: {
   const puffinRelativePath = `tables/${input.table}/metadata/dv-${input.version}-${crypto.randomUUID()}.puffin`;
   await writeIcebergFile(input.directory, puffinRelativePath, puffin.bytes);
   const prefix = `opfs://${input.directory}/`;
-  const deleteFiles: IcebergCatalogDeleteFile[] = [];
+  const deleteFiles: CatalogDeleteFile[] = [];
   for (const blob of puffin.blobs) {
     if (!blob.referencedDataFile.startsWith(prefix)) {
       throw new Error(`invalid deletion vector data file: path=${blob.referencedDataFile}`);

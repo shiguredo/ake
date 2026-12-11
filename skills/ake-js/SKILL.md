@@ -113,19 +113,19 @@ import {
   Table,
   JsonTable,
   SchemaMismatchError,
-  IcebergSnapshotOpenError,
-  IcebergSnapshotVersionNotFoundError,
-  UnsupportedIcebergFormatError,
+  SnapshotOpenError,
+  SnapshotVersionNotFoundError,
+  UnsupportedFormatError,
   UnpublishedSegmentsError,
 } from "@shiguredo/ake";
 import type {
   BatchOf,
-  IcebergCatalogDeleteFile,
-  IcebergCatalogRecord,
+  CatalogDeleteFile,
+  CatalogRecord,
   ColumnType,
   CompactionResult,
   DroppedRows,
-  IcebergSnapshot,
+  CatalogSnapshot,
   JsonColumn,
   JsonColumnType,
   JsonSchema,
@@ -140,18 +140,18 @@ import type {
 
 | API | 内容 |
 | --- | --- |
-| `Store.open(options)` | Iceberg のストアを開く。`autoCommitIntervalMs`、`autoCompactMinSegments`、`icebergSnapshotRetentionCount`、`partitionMs`、`retention` を指定できる。`icebergCatalogName` は通常は変更しない。`Promise<Store>` を返す |
-| `Store.destroy(directory, icebergCatalogName?)` | OPFS のディレクトリと IndexedDB のカタログを削除する。開いているストアがあるとリジェクトする |
+| `Store.open(options)` | Iceberg のストアを開く。`autoCommitIntervalMs`、`autoCompactMinSegments`、`snapshotRetentionCount`、`partitionMs`、`retention` を指定できる。`catalogName` は通常は変更しない。`Promise<Store>` を返す |
+| `Store.destroy(directory, catalogName?)` | OPFS のディレクトリと IndexedDB のカタログを削除する。開いているストアがあるとリジェクトする |
 | `Store.storageStatus()` | ストレージが永続化されているかどうかと、容量の見積もりを返す。ストアを開いていなくても呼べる |
 | `store.table(name, schema, options?)` | 型付きのカラムを持つテーブルを取得する。初めての名前なら作り、登録が成功してから解決する。カタログのスキーマの末尾にカラムを追加できる。NULL を許容しないカラムには `options.defaults` で既定値を渡す。追加したカラムは、既存の行では既定値、既定値がなければ NULL になる |
 | `store.jsonTable(name, schema)` | JSON のテキストを行として取り込むテーブルを取得する。登録が成功してから解決する |
-| `store.commit()` | それまでに追加した行を公開する。`autoCommitIntervalMs` の期限が来る前でも公開できる。`icebergSnapshot()` を開いたまま呼ぶと `IcebergSnapshotOpenError` でリジェクトする |
-| `store.compact()` | 登録しているテーブルの小さなファイルをまとめ、カタログを新しいスナップショットに切り替える。Deletion Vectors があるテーブルも、削除位置を出力へ引き継いでまとめる。行リネージを持たない古いカタログのテーブルは対象から外す。1 回でまとめられる範囲を 1 つ書き換えるため、残っていれば繰り返し呼ぶ。未公開のセグメントがあると `UnpublishedSegmentsError`、`icebergSnapshot()` を開いたまま呼ぶと `IcebergSnapshotOpenError` でリジェクトする |
+| `store.commit()` | それまでに追加した行を公開する。`autoCommitIntervalMs` の期限が来る前でも公開できる。`snapshot()` を開いたまま呼ぶと `SnapshotOpenError` でリジェクトする |
+| `store.compact()` | 登録しているテーブルの小さなファイルをまとめ、カタログを新しいスナップショットに切り替える。Deletion Vectors があるテーブルも、削除位置を出力へ引き継いでまとめる。行リネージを持たない古いカタログのテーブルは対象から外す。1 回でまとめられる範囲を 1 つ書き換えるため、残っていれば繰り返し呼ぶ。未公開のセグメントがあると `UnpublishedSegmentsError`、`snapshot()` を開いたまま呼ぶと `SnapshotOpenError` でリジェクトする |
 | `store.tables()` | カタログに登録されているテーブルの名前を返す |
-| `store.icebergSnapshotVersions(table)` | カタログに保持している、指定したテーブルのバージョンを古い順に返す |
-| `store.icebergSnapshot(version?)` | スナップショットを取得する。`version` を指定すると、保持しているそのバージョンのスナップショットを返し、保持していなければ `IcebergSnapshotVersionNotFoundError` になる。`segments`、`records`、`getFile(segment)`、`getDeleteFile(deleteFile)`、`close()` を持つ。DuckDB-Wasm へ渡す場合など、Iceberg の構造を扱うときだけ使う |
-| `store.icebergSnapshotAt(timestampMs)` | 指定した時刻以前の最新のスナップショットを取得する。指定した時刻より後に作られたテーブルは結果に含まれない。保持しているどの版よりも前の時刻を指定すると `IcebergSnapshotAtNotFoundError` になる |
-| `store.withIcebergSnapshot(operation)` | スナップショットを開いてコールバックへ渡し、終了時に必ず閉じる。コールバックが例外を投げても閉じる。`close()` の呼び忘れを避けたいときに使う |
+| `store.snapshotVersions(table)` | カタログに保持している、指定したテーブルのバージョンを古い順に返す |
+| `store.snapshot(version?)` | スナップショットを取得する。`version` を指定すると、保持しているそのバージョンのスナップショットを返し、保持していなければ `SnapshotVersionNotFoundError` になる。`segments`、`records`、`getFile(segment)`、`getDeleteFile(deleteFile)`、`close()` を持つ。DuckDB-Wasm へ渡す場合など、Iceberg の構造を扱うときだけ使う |
+| `store.snapshotAt(timestampMs)` | 指定した時刻以前の最新のスナップショットを取得する。指定した時刻より後に作られたテーブルは結果に含まれない。保持しているどの版よりも前の時刻を指定すると `SnapshotAtNotFoundError` になる |
+| `store.withSnapshot(operation)` | スナップショットを開いてコールバックへ渡し、終了時に必ず閉じる。コールバックが例外を投げても閉じる。`close()` の呼び忘れを避けたいときに使う |
 | `store.read(table, options?)` | 現在のカタログが参照する行を返す。スカラーカラムのテーブルではユーザーが定義したカラムの行を、JSON テーブルでは payload の JSON を返す。`options.where` でフィルタを渡すと、統計から一致する行がないと分かるファイルを読まない。JSON テーブルでは `where` は使えない。Deletion Vectors の位置の行は除く。通常の読み取りにはこれを使う |
 | `store.readStream(table, options?)` | 現在のカタログが参照する行を、1 ファイルずつ返す非同期の反復子を返す。`options.where` は `read` と同じである。すべての行をメモリに載せない。JSON テーブルは未対応 |
 | `store.deleteWhere(table, predicate)` | 述語に一致する行を削除し、削除した行数を返す。スカラーカラムのテーブルと、JSON テーブルの型付きカラムを対象にする |
@@ -160,7 +160,7 @@ import type {
 | `store.onStorageError` | ストレージの I/O に失敗したときに呼ばれる関数を設定する。容量不足は `name` が `QuotaExceededError` になる |
 | `store.droppedRows` | 保存できずに捨てた行の数を返す |
 | `store.close()` | ストアを閉じる。最後のタブは排他の解放を待つ。保存されていないデータは閉じる前に公開する |
-| `IcebergSnapshotOpenError` / `UnpublishedSegmentsError` / `IcebergSnapshotVersionNotFoundError` / `IcebergSnapshotAtNotFoundError` / `SchemaMismatchError` / `UnsupportedIcebergFormatError` | 呼び出し側が判別できるエラーである。`instanceof` で判定する。`UnsupportedIcebergFormatError` は、カタログの metadata.json が v3 ではないことを表す |
+| `SnapshotOpenError` / `UnpublishedSegmentsError` / `SnapshotVersionNotFoundError` / `SnapshotAtNotFoundError` / `SchemaMismatchError` / `UnsupportedFormatError` | 呼び出し側が判別できるエラーである。`instanceof` で判定する。`UnsupportedFormatError` は、カタログの metadata.json が v3 ではないことを表す |
 | `table.append(row)` | 行を 1 つ追加する |
 | `table.appendBatch(batch)` | カラム単位の値の並びとして、複数の行をまとめて追加する |
 | `table.flush()` | メインスレッドに溜まっている行を、すぐにワーカーへ送る |
@@ -172,7 +172,7 @@ import type {
 - ワーカーへ送った後に保存できなかった行は `store.onDropped` で知らされる。捨てた理由には、完了していない書き込みが上限を超えたこと、I/O の失敗でセグメントを破棄したこと、JSON をテキストから行にできなかったことがある
 - 同じエンジンで登録済みの名前は、カラムの順序と種別を含めて定義が一致するときだけ取得できる。元のストアを閉じ始めた後は、取得済みのテーブルにも追記できない
 - テーブルの作成に失敗した場合、`table()` と `jsonTable()` が返した Promise がリジェクトする
-- `icebergSnapshot()` が返す `IcebergSnapshot` は、`segments` (カタログが参照するファイルの一覧) と、`records` (テーブル名ごとのカタログレコード)、`getFile(segment)` (`File` を返す)、`getDeleteFile(deleteFile)` (削除ベクターの Puffin の `File` を返す)、`close()` を持つ
+- `snapshot()` が返す `CatalogSnapshot` は、`segments` (カタログが参照するファイルの一覧) と、`records` (テーブル名ごとのカタログレコード)、`getFile(segment)` (`File` を返す)、`getDeleteFile(deleteFile)` (削除ベクターの Puffin の `File` を返す)、`close()` を持つ
 - スナップショットは、取得したときに開いていたストアに属する。`getFile()` には、その一覧で得たセグメントをそのまま渡す。返された `File` は固定されないため、コンパクションやスナップショットの期限切れで読めなくなったときは一覧を取り直す
 - `SegmentInfo` の `id` は同じストアを開いている間の識別子である。ストアを作り直すと再利用されることがある。`partitionMs` はパーティションの幅 (ミリ秒)、`partitionStartMs` はパーティションの開始時刻をエポックミリ秒で表す。`sequence`、`lastSequence`、`bytes`、`rows` は `bigint` である。過去の起動で書き込んだファイルの `rows` は `undefined` になる
 - `CompactionResult` は、`compacted` (書き直してできたファイルの数) と `replaced` (置き換えた元のファイルの数) を持つ
@@ -185,10 +185,10 @@ import type {
 | 設定 | 既定値 | 内容 |
 | --- | --- | --- |
 | `directory` | なし | OPFS の直下に作る、ストアのディレクトリの名前 |
-| `icebergCatalogName` | `ake-<directory>` | IndexedDB に作る Iceberg カタログの名前。通常は変更しない |
+| `catalogName` | `ake-<directory>` | IndexedDB に作る Iceberg カタログの名前。通常は変更しない |
 | `autoCommitIntervalMs` | `5000` | 自動コミットの間隔 (ミリ秒)。0 以下で無効 |
 | `autoCompactMinSegments` | `12` | 自動コンパクションを始めるセグメント数。0 以下で無効 |
-| `icebergSnapshotRetentionCount` | `2` | テーブルごとに保持する最新のスナップショット数。1 以上の安全な整数を指定する。それ以外は `RangeError` になる |
+| `snapshotRetentionCount` | `2` | テーブルごとに保持する最新のスナップショット数。1 以上の安全な整数を指定する。それ以外は `RangeError` になる |
 | `retention` | 無効 | 受け付けたパーティションの終了時刻から数えるリテンション。`maxAgeMs` は全体、`tableMaxAgeMs` はテーブルごとの設定 |
 | `partitionMs` | `3_600_000` | パーティションの幅 (ミリ秒)。正の安全な整数。保存形式 (Hive のパス) に入るため、既存のストアと違う幅では開けない。同じストアを開くタブは、すべて同じ値を指定する |
 
@@ -200,7 +200,7 @@ import type {
 
 ## スナップショットの保持
 
-`icebergSnapshotRetentionCount` は、テーブルごとに最新のスナップショットを保持する数です。最新のスナップショットに含まれる行を、経過時間で削除する設定ではありません。
+`snapshotRetentionCount` は、テーブルごとに最新のスナップショットを保持する数です。最新のスナップショットに含まれる行を、経過時間で削除する設定ではありません。
 
 ```typescript
 import { Store } from "@shiguredo/ake";
@@ -208,19 +208,19 @@ import { Store } from "@shiguredo/ake";
 const store = await Store.open({
   directory: "ake",
   // 既定は 2。1 以上で指定する
-  icebergSnapshotRetentionCount: 2,
+  snapshotRetentionCount: 2,
   // ログを 7 日間保持する。指定しない限り、時間による削除は行わない
   retention: { maxAgeMs: 7 * 24 * 3_600_000 },
 });
 ```
 
 - 保持数を超えた古いスナップショットは、そのテーブルの新しい版を公開するときにカタログから外す
-- 期限切れのバージョンは `icebergSnapshot(version)` で読めなくなる。保持しているバージョンは `icebergSnapshotVersions(table)` で取得できる
-- `icebergSnapshotAt(timestampMs)` は、指定した時刻以前の最新のスナップショットを返す。指定した時刻より後に作られたテーブルと、その時刻以前の版を保持していないテーブルは結果に含まれない。登録しているどのテーブルにも該当する版がない場合だけ `IcebergSnapshotAtNotFoundError` になる
+- 期限切れのバージョンは `snapshot(version)` で読めなくなる。保持しているバージョンは `snapshotVersions(table)` で取得できる
+- `snapshotAt(timestampMs)` は、指定した時刻以前の最新のスナップショットを返す。指定した時刻より後に作られたテーブルと、その時刻以前の版を保持していないテーブルは結果に含まれない。登録しているどのテーブルにも該当する版がない場合だけ `SnapshotAtNotFoundError` になる
 - `retention` を指定すると、期限切れのパーティションを最新の版から外す。そのパーティションを参照する過去版も、保持数にかかわらず外す
 - 期限の判定には、カタログに保存したパーティションの開始時刻と幅を使う。パスを読み直さない
 - 他の版から参照されなくなった Parquet は、読み取りが終わった後に OPFS から削除する。追記やストアの閉鎖は不要
-- 同じストアを同時に開くタブには、同じ `retention` と `icebergSnapshotRetentionCount` を指定する。`icebergSnapshot()` を直接開いた場合は読み終わったら `close()` を呼ぶ。閉じ忘れを避けるには `withIcebergSnapshot()` を使う
+- 同じストアを同時に開くタブには、同じ `retention` と `snapshotRetentionCount` を指定する。`snapshot()` を直接開いた場合は読み終わったら `close()` を呼ぶ。閉じ忘れを避けるには `withSnapshot()` を使う
 
 ## 行の削除
 
@@ -345,7 +345,7 @@ Ake は、追加したデータを既定でおよそ 5 秒ごとに自動でコ�
 - 小さなファイルが 12 個たまるたびに、自動で 1 つにまとめる (`autoCompactMinSegments`)
 - 自動コミットを無効 (`autoCommitIntervalMs` が 0 以下) にしても、リテンション、GC、自動コンパクションは保守周期で動く
 - `store.compact()` で、好きなときにまとめることもできる
-- 古いカタログバージョンは `icebergSnapshotRetentionCount` に基づいて期限切れになる
+- 古いカタログバージョンは `snapshotRetentionCount` に基づいて期限切れになる
 
 ```typescript
 // まとめられるファイルがなくなるまで、まとめて書き直す
@@ -371,7 +371,7 @@ console.log(result.compacted, result.replaced);
 - 読めるファイル
   - ake が書いた形のファイルだけを読む。それ以外の形のファイルは、対象から外す
 - 取得済みの一覧
-  - `icebergSnapshot()` で取得済みの一覧、カタログレコード、`File` は、取得した世代に属する。最新の一覧が必要になったら、開いているスナップショットを閉じてから取得し直す
+  - `snapshot()` で取得済みの一覧、カタログレコード、`File` は、取得した世代に属する。最新の一覧が必要になったら、開いているスナップショットを閉じてから取得し直す
 
 ## 低レベル API (`@shiguredo/ake/api`)
 
@@ -384,7 +384,7 @@ console.log(result.compacted, result.replaced);
 
 低レベル `Store`、エンジン、OPFS、IndexedDB のカタログを直接操作する API は公開していない。これらは IcebergStore の可視性、リテンション、コンパクションの前提を壊し得るためである。通常の読み書きは `@shiguredo/ake` の `Store` を使う。
 
-`buildIcebergTable` などの `options.snapshot` には、`Store.icebergSnapshot()` が返すスナップショットを渡せる。`IcebergCatalog` や `openCatalog` は内部実装である。
+`buildIcebergTable` などの `options.snapshot` には、`Store.snapshot()` が返すスナップショットを渡せる。`IcebergCatalog` や `openCatalog` は内部実装である。
 
 ## DuckDB-Wasm から読む
 
@@ -395,7 +395,7 @@ import { DuckDBDataProtocol } from "@duckdb/duckdb-wasm";
 import { segmentRelativePathOf } from "@shiguredo/ake/api";
 
 // database は初期化済みの AsyncDuckDB
-const snapshot = await store.icebergSnapshot();
+const snapshot = await store.snapshot();
 try {
   const record = snapshot.records.get("rtc_stats");
   if (record === undefined) {

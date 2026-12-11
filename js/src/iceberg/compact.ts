@@ -5,7 +5,7 @@
 // Parquet を書き直すのではなく、出力に対する削除ベクターを作り直す。
 
 import type { SegmentInfo } from "../store.ts";
-import type { IcebergCatalogDeleteFile, IcebergCatalogRecord } from "./catalog.ts";
+import type { CatalogDeleteFile, CatalogRecord } from "./catalog.ts";
 import { writeDeletionVectors } from "./delete.ts";
 import { segmentRelativePathOf } from "./export.ts";
 import { readDeletionPositions } from "./positions.ts";
@@ -19,7 +19,7 @@ export interface CompactionDeleteInput {
   /** 新しいカタログのバージョン */
   readonly version: number;
   /** コンパクション前のカタログ */
-  readonly previous: IcebergCatalogRecord | undefined;
+  readonly previous: CatalogRecord | undefined;
   /** コンパクションで作った出力 */
   readonly outputs: readonly SegmentInfo[];
   /** コンパクションで置き換えた入力 */
@@ -42,7 +42,7 @@ function inputsOf(output: SegmentInfo, replaced: readonly SegmentInfo[]): Segmen
 /** 入出力の行位置を対応させ、出力ごとの削除位置を返す */
 async function mapDeletedPositions(
   directory: string,
-  previous: IcebergCatalogRecord,
+  previous: CatalogRecord,
   outputs: readonly SegmentInfo[],
   replaced: readonly SegmentInfo[],
 ): Promise<Map<string, Set<string>>> {
@@ -82,7 +82,7 @@ async function mapDeletedPositions(
 /** コンパクションで置き換えた入力の削除ベクターを、出力向けに作り直す */
 export async function buildCompactionDeletionVectors(
   input: CompactionDeleteInput,
-): Promise<readonly IcebergCatalogDeleteFile[]> {
+): Promise<readonly CatalogDeleteFile[]> {
   if (input.previous === undefined || (input.previous.deleteFiles?.length ?? 0) === 0) {
     return [];
   }

@@ -10,16 +10,16 @@ import type { ManifestColumnStatistics } from "./catalog.ts";
 export type FilterScalar = boolean | number | bigint | string | Uint8Array;
 
 /** 読み取りのフィルタ */
-export type IcebergFilter =
+export type ReadFilter =
   | {
       readonly column: string;
       readonly op: "eq" | "lt" | "lte" | "gt" | "gte";
       readonly value: FilterScalar;
     }
   | { readonly column: string; readonly op: "isNull" | "notNull" }
-  | { readonly and: readonly IcebergFilter[] }
-  | { readonly or: readonly IcebergFilter[] }
-  | { readonly not: IcebergFilter };
+  | { readonly and: readonly ReadFilter[] }
+  | { readonly or: readonly ReadFilter[] }
+  | { readonly not: ReadFilter };
 
 /** フィルタで比べられる値かどうかを返す */
 function isFilterScalar(value: unknown): value is FilterScalar {
@@ -101,10 +101,7 @@ function compareSameType(left: FilterScalar, right: FilterScalar): number {
 }
 
 /** 行がフィルタに一致するかどうかを返す */
-export function matchesFilter(
-  row: Readonly<Record<string, unknown>>,
-  filter: IcebergFilter,
-): boolean {
+export function matchesFilter(row: Readonly<Record<string, unknown>>, filter: ReadFilter): boolean {
   if ("and" in filter) {
     return filter.and.every((child) => matchesFilter(row, child));
   }
@@ -193,7 +190,7 @@ function decodeBound(type: ValueType, bytes: Uint8Array): FilterScalar | undefin
 export function mayMatchStatistics(
   statistics: ManifestColumnStatistics | undefined,
   fields: readonly FieldDefinition[],
-  filter: IcebergFilter,
+  filter: ReadFilter,
 ): boolean {
   if (statistics === undefined) {
     return true;

@@ -7,10 +7,10 @@ import { readParquetColumns, readParquetVariants } from "../api/parquet.ts";
 import type { FieldDefinition } from "../schema.ts";
 import type { Snapshot, SegmentInfo } from "../store.ts";
 import { fromCatalogStatistics } from "./catalog.ts";
-import type { IcebergCatalogDataFile, IcebergCatalogDeleteFile } from "./catalog.ts";
+import type { IcebergCatalogDataFile, CatalogDeleteFile } from "./catalog.ts";
 import { segmentRelativePathOf } from "./export.ts";
 import { matchesFilter, mayMatchStatistics } from "./filter.ts";
-import type { IcebergFilter } from "./filter.ts";
+import type { ReadFilter } from "./filter.ts";
 import { readDeletionPositions } from "./positions.ts";
 import { rowAt } from "./rows.ts";
 
@@ -27,11 +27,11 @@ export interface ReadTableInput {
   /** 現在のカタログが参照するデータファイル */
   readonly dataFiles: readonly IcebergCatalogDataFile[];
   /** 現在のカタログが参照する削除ファイル */
-  readonly deleteFiles: readonly IcebergCatalogDeleteFile[];
+  readonly deleteFiles: readonly CatalogDeleteFile[];
   /** ユーザーのカラム定義 */
   readonly fields: readonly FieldDefinition[];
   /** 行のフィルタ。統計で一致しないと分かったファイルは読まない */
-  readonly where?: IcebergFilter | undefined;
+  readonly where?: ReadFilter | undefined;
 }
 
 /** 1 つのデータファイルを読み、削除済みの位置を除いた行を返す */
@@ -116,7 +116,7 @@ export interface ReadJsonTableInput {
   /** 現在のカタログが参照するデータファイル */
   readonly dataFiles: readonly IcebergCatalogDataFile[];
   /** 現在のカタログが参照する削除ファイル */
-  readonly deleteFiles: readonly IcebergCatalogDeleteFile[];
+  readonly deleteFiles: readonly CatalogDeleteFile[];
   /** payload のカラム名 */
   readonly payload: string;
 }

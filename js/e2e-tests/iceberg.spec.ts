@@ -186,7 +186,7 @@ test("Iceberg の仮想 FS 読み取りを一通り検証する", async ({ page,
   // カタログの一覧を取得でき、保持していない版はエラーで分かる
   assert.deepEqual(timeTravel.details["tables"], ["events"]);
   assert.deepEqual(timeTravel.details["versions"], [1, 2, 3]);
-  assert.equal(timeTravel.details["missingVersionError"], "IcebergSnapshotVersionNotFoundError");
+  assert.equal(timeTravel.details["missingVersionError"], "SnapshotVersionNotFoundError");
 
   const snapshotAt = scenarioOf(results, "snapshot_at");
   assertSucceeded(snapshotAt);
@@ -194,7 +194,7 @@ test("Iceberg の仮想 FS 読み取りを一通り検証する", async ({ page,
   assert.equal(snapshotAt.details["firstCount"], 1);
   assert.equal(snapshotAt.details["secondCount"], 2);
   // 保持しているどのスナップショットよりも前の時刻は、エラーで分かる
-  assert.equal(snapshotAt.details["missingTimeError"], "IcebergSnapshotAtNotFoundError");
+  assert.equal(snapshotAt.details["missingTimeError"], "SnapshotAtNotFoundError");
   // 不正な時刻は、同期の throw ではなく Promise の reject になる
   assert.deepEqual(snapshotAt.details["invalidTimeErrors"], [
     "RangeError",
@@ -218,7 +218,7 @@ test("Iceberg の仮想 FS 読み取りを一通り検証する", async ({ page,
   assertSucceeded(snapshotCommitConflict);
   // snapshot を開いたままの commit は、待たずにエラーになる
   assert.equal(snapshotCommitConflict.details["rejected"], true);
-  assert.equal(snapshotCommitConflict.details["error"], "IcebergSnapshotOpenError");
+  assert.equal(snapshotCommitConflict.details["error"], "SnapshotOpenError");
   // snapshot を閉じた後の commit は成功し、2 回目の追記まで公開される
   assert.equal(snapshotCommitConflict.details["dataFiles"], 2);
 

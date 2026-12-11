@@ -6,7 +6,7 @@
 export { IcebergCatalog, openCatalog, toIcebergCatalogRecord } from "./catalog.ts";
 export { IcebergStore, UnsupportedReadError } from "./store.ts";
 export type { IcebergStoreOptions } from "./store.ts";
-export type { IcebergCatalogDataFile, IcebergCatalogRecord } from "./catalog.ts";
+export type { IcebergCatalogDataFile, CatalogRecord } from "./catalog.ts";
 export {
   buildIcebergJsonTable,
   buildIcebergTable,

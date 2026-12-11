@@ -7,13 +7,13 @@ import type { ValueType } from "../schema.ts";
 import { ensurePackagedWasm } from "../wasm-loader.ts";
 import { callInitializedWasm } from "../wasm.ts";
 import { icebergSchemaMatches, icebergSnapshot } from "../wasm/ake_wasm.js";
-import type { CatalogColumnStatistics, IcebergCatalogRecord } from "./catalog.ts";
+import type { CatalogColumnStatistics, CatalogRecord } from "./catalog.ts";
 
 /** Iceberg v3 以外のメタデータを読んだ */
-export class UnsupportedIcebergFormatError extends Error {
+export class UnsupportedFormatError extends Error {
   constructor(actual: unknown) {
     super(`unsupported iceberg format version: expected=3, actual=${String(actual)}`);
-    this.name = "UnsupportedIcebergFormatError";
+    this.name = "UnsupportedFormatError";
   }
 }
 
@@ -86,8 +86,8 @@ export interface EncodeIcebergOptions {
   readonly fields?: readonly IcebergFieldDefinition[];
   readonly tableUuid?: string;
   readonly nextRowId?: bigint;
-  readonly previous?: IcebergCatalogRecord;
-  readonly retained?: readonly IcebergCatalogRecord[];
+  readonly previous?: CatalogRecord;
+  readonly retained?: readonly CatalogRecord[];
   readonly replaced?: ReplacedFileTotals;
 }
 
@@ -126,7 +126,7 @@ function callIceberg<Result>(body: () => Result): Result {
     return callInitializedWasm(body);
   } catch (error) {
     if (error instanceof Error && error.message.startsWith(unsupportedVersionPrefix)) {
-      throw new UnsupportedIcebergFormatError(error.message.slice(unsupportedVersionPrefix.length));
+      throw new UnsupportedFormatError(error.message.slice(unsupportedVersionPrefix.length));
     }
     throw error;
   }
@@ -134,7 +134,7 @@ function callIceberg<Result>(body: () => Result): Result {
 
 /** カタログにある定義と、登録する Parquet のカラム定義を照合する */
 export async function matchesIcebergSchema(
-  record: IcebergCatalogRecord,
+  record: CatalogRecord,
   fields: readonly IcebergFieldDefinition[],
 ): Promise<boolean> {
   await ensurePackagedWasm();

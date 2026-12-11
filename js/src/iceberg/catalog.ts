@@ -37,7 +37,7 @@ export interface IcebergCatalogDataFile {
 }
 
 /** IndexedDB に保存する、削除ベクター 1 つ分の情報 */
-export interface IcebergCatalogDeleteFile {
+export interface CatalogDeleteFile {
   /** Iceberg のメタデータに書く場所。opfs:// で始まる */
   readonly puffinPath: string;
   /** Puffin ファイルの、ストアのディレクトリからの相対パス */
@@ -182,7 +182,7 @@ function bytesRecordToMap(
 }
 
 /** IndexedDB に保存するテーブル 1 つ分の情報 */
-export interface IcebergCatalogRecord {
+export interface CatalogRecord {
   /** テーブルの名前。オブジェクトストアのキーである */
   readonly table: string;
   /** メタデータのバージョン */
@@ -212,7 +212,7 @@ export interface IcebergCatalogRecord {
   /** 削除 manifest のバイト列。削除ベクターが無い場合はない */
   readonly deleteManifestBytes?: Uint8Array;
   /** このスナップショットの削除ベクター */
-  readonly deleteFiles?: readonly IcebergCatalogDeleteFile[];
+  readonly deleteFiles?: readonly CatalogDeleteFile[];
 }
 
 /** メタデータの JSON を復号する */
@@ -223,7 +223,7 @@ const metadataDecoder = new TextDecoder();
  *
  * Iceberg の表記は `last-updated-ms` であり、そのスナップショットを公開した時刻である。
  */
-export function lastUpdatedMsOf(record: IcebergCatalogRecord): number {
+export function lastUpdatedMsOf(record: CatalogRecord): number {
   const parsed: unknown = JSON.parse(metadataDecoder.decode(record.metadataBytes));
   if (typeof parsed !== "object" || parsed === null) {
     throw new Error(
@@ -261,7 +261,7 @@ function manifestBytesOf(table: IcebergTableData): Readonly<Record<string, Uint8
   return bytes;
 }
 
-export function toIcebergCatalogRecord(table: IcebergTableData): IcebergCatalogRecord {
+export function toIcebergCatalogRecord(table: IcebergTableData): CatalogRecord {
   return {
     table: table.tablePath.split("/").at(-1) ?? "",
     version: table.version,
@@ -304,13 +304,13 @@ export function toIcebergCatalogRecord(table: IcebergTableData): IcebergCatalogR
 }
 
 /** IndexedDB に保存するときの、スナップショットの識別子を持つレコード */
-interface StoredIcebergCatalogRecord extends IcebergCatalogRecord {
+interface StoredCatalogRecord extends CatalogRecord {
   /** テーブル名とバージョンから作る識別子 */
   readonly id: string;
 }
 
 /** カタログのレコードに、スナップショットの識別子を付ける */
-function toStoredRecord(record: IcebergCatalogRecord): StoredIcebergCatalogRecord {
+function toStoredRecord(record: CatalogRecord): StoredCatalogRecord {
   return { ...record, id: `${record.table}@${record.version}` };
 }
 
@@ -404,7 +404,7 @@ function openDatabase(request: IDBOpenDBRequest, name: string): Promise<IDBDatab
 }
 
 /** IndexedDB から読んだ値が、カタログのレコードかどうかを判定する */
-function isIcebergCatalogRecord(value: unknown): value is IcebergCatalogRecord {
+function isCatalogRecord(value: unknown): value is CatalogRecord {
   if (typeof value !== "object" || value === null) {
     return false;
   }
@@ -542,7 +542,7 @@ export class IcebergCatalog {
    * durability を strict にして、永続化を優先する。ただし、これはブラウザへのヒントで
    * あり、物理的な障害に対する絶対的な保証ではない。
    */
-  async publish(record: IcebergCatalogRecord): Promise<void> {
+  async publish(record: CatalogRecord): Promise<void> {
     await this.publishMany([record]);
   }
 
@@ -551,13 +551,13 @@ export class IcebergCatalog {
    *
    * 複数テーブルの公開を原子的にしたい場合に使う。
    */
-  async publishMany(records: readonly IcebergCatalogRecord[]): Promise<void> {
+  async publishMany(records: readonly CatalogRecord[]): Promise<void> {
     await this.publishMaintenance(records, new Map(), new Set());
   }
 
   /** 新しい版の公開、過去版の期限切れ、削除待ちへの追加をまとめて確定する */
   async publishMaintenance(
-    records: readonly IcebergCatalogRecord[],
+    records: readonly CatalogRecord[],
     expiredVersions: ReadonlyMap<string, readonly number[]>,
     retiredPaths: ReadonlySet<string>,
   ): Promise<void> {
@@ -610,7 +610,7 @@ export class IcebergCatalog {
   }
 
   /** テーブルの現在のスナップショットを読む */
-  async load(table: string): Promise<IcebergCatalogRecord | undefined> {
+  async load(table: string): Promise<CatalogRecord | undefined> {
     const transaction = this.#database.transaction("tables", "readonly");
     const request = transaction.objectStore("tables").get(table);
     const record: unknown = await requestResult(request);
@@ -618,7 +618,7 @@ export class IcebergCatalog {
     if (record === undefined) {
       return undefined;
     }
-    if (!isIcebergCatalogRecord(record)) {
+    if (!isCatalogRecord(record)) {
       throw new Error("indexeddb record is not an iceberg catalog record");
     }
     return record;
@@ -642,7 +642,7 @@ export class IcebergCatalog {
   }
 
   /** 指定したバージョンのスナップショットを読む */
-  async loadVersion(table: string, version: number): Promise<IcebergCatalogRecord | undefined> {
+  async loadVersion(table: string, version: number): Promise<CatalogRecord | undefined> {
     const transaction = this.#database.transaction("snapshots", "readonly");
     const request = transaction.objectStore("snapshots").get(`${table}@${version}`);
     const record: unknown = await requestResult(request);
@@ -650,14 +650,14 @@ export class IcebergCatalog {
     if (record === undefined) {
       return undefined;
     }
-    if (!isIcebergCatalogRecord(record)) {
+    if (!isCatalogRecord(record)) {
       throw new Error("indexeddb record is not an iceberg catalog record");
     }
     return record;
   }
 
   /** テーブルのすべてのバージョンのスナップショットを、バージョンの昇順で返す */
-  async listVersions(table: string): Promise<readonly IcebergCatalogRecord[]> {
+  async listVersions(table: string): Promise<readonly CatalogRecord[]> {
     const transaction = this.#database.transaction("snapshots", "readonly");
     // テーブル名の索引を使い、ほかのテーブルの版を読まない
     const request = transaction.objectStore("snapshots").index("table").getAll(table);
@@ -666,9 +666,9 @@ export class IcebergCatalog {
     if (!Array.isArray(records)) {
       throw new TypeError("indexeddb records are not an array");
     }
-    const versions: IcebergCatalogRecord[] = [];
+    const versions: CatalogRecord[] = [];
     for (const record of records) {
-      if (!isIcebergCatalogRecord(record)) {
+      if (!isCatalogRecord(record)) {
         throw new Error("indexeddb record is not an iceberg catalog record");
       }
       versions.push(record);
