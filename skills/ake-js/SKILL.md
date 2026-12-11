@@ -1,11 +1,11 @@
 ---
 name: ake-js
-description: "時雨堂のブラウザ向けストレージエンジン Ake のブラウザ向けライブラリ @shiguredo/ake の機能 / API リファレンス。ブラウザの Origin Private File System (OPFS) へ Apache Parquet のファイルとしてデータを保存する。Store / Table / JsonTable の使い方、設定、データ型、JSON の取り込み、コミットと失敗の通知、複数のタブからの利用、スナップショットの期限切れと GC、コンパクション、DuckDB-Wasm からの読み出し、Parquet の対応範囲に関する質問時に使用。"
+description: "時雨堂のブラウザ向けストレージエンジン Ake のブラウザ向けライブラリ @shiguredo/ake の機能 / API リファレンス。ブラウザの Origin Private File System (OPFS) へ Apache Parquet のファイルとしてデータを保存する。Store / Table / JsonTable の使い方、設定、データ型、JSON の取り込み、コミットと失敗の通知、複数のタブからの利用、スナップショットの期限切れと GC、行の削除、過去のスナップショットの読み取り、コンパクション、DuckDB-Wasm からの読み出し、Parquet の対応範囲に関する質問時に使用。"
 ---
 
 # ake-js
 
-ブラウザで動作する追記専用のストレージエンジン Ake の、ブラウザ向けの TypeScript ライブラリ。データを Apache Parquet のファイルとして、Origin Private File System (OPFS) へ保存する。
+ブラウザで動作するストレージエンジン Ake の、ブラウザ向けの TypeScript ライブラリ。データを Apache Parquet のファイルとして、Origin Private File System (OPFS) へ保存する。
 
 ## 特徴
 
@@ -14,13 +14,15 @@ description: "時雨堂のブラウザ向けストレージエンジン Ake の�
   - 圧縮と書き込みは SharedWorker の中で行い、メインスレッドの処理を妨げない
   - 同じストアを複数のタブから開ける。すべてのタブが、1 つのエンジンを共有する
 - Apache Iceberg
-  - Iceberg v3 のテーブルとして保存する (v2 以前には対応しない)。field ID と identity partition を持つ
+  - Iceberg v3 のテーブルとして保存する。field ID と identity transform のパーティションを持つ
   - 一定間隔で自動的にスナップショットを公開する
   - 公開したデータだけをスナップショットに出す
   - スナップショットの読み取り中は、コンパクションと GC の削除を待たせる
+  - 過去のスナップショットを、時刻またはバージョンで読める
   - 古いカタログバージョンを期限切れにし、参照されなくなったデータを削除する
-- 追記専用
-  - 行の更新と行単位の削除は行わない
+- 削除
+  - 条件に一致する行を削除できる。削除した行は読み取りから除外される
+  - 削除は Iceberg v3 の Deletion Vectors に記録し、データファイルは書き換えない
 - Apache Parquet
   - Zstandard による圧縮に対応する
   - 保存したファイルは、変換せずに DuckDB-Wasm と DuckDB で読める
@@ -28,6 +30,7 @@ description: "時雨堂のブラウザ向けストレージエンジン Ake の�
   - JSON のテキストを VARIANT のカラムに保存し、指定したキーを型付きのカラムにも写す
 - コンパクション
   - 小さなファイルを、行を変えずに 1 つのファイルへまとめて書き直す
+  - 削除した行の位置を、出力の行位置へ引き継ぐ
 - 不完全なファイルを公開しない
   - Footer まで書き込んで同期した後に、確定済みの名前へ変更する
 
@@ -41,7 +44,7 @@ description: "時雨堂のブラウザ向けストレージエンジン Ake の�
 | バージョン | 2026.1.0-canary.5 |
 | ライセンス | Apache-2.0 |
 | 対象のブラウザ | Google Chrome 最新版、Apple Safari 27 以降 |
-| 使うブラウザの機能 | Origin Private File System (OPFS)、File System API、SharedWorker、Web Locks API |
+| 使うブラウザの機能 | Origin Private File System (OPFS)、File System API、Storage API、SharedWorker、Web Locks API |
 
 Rust から使う場合は、`ake` クレートを使う (`skills/ake-rs/SKILL.md`)。`ake` と `@shiguredo/ake` は、常に同じバージョンでリリースする。
 
@@ -136,19 +139,19 @@ import type {
 
 | API | 内容 |
 | --- | --- |
-| `Store.open(options)` | Iceberg のストアを開く。`autoCommitIntervalMs`、`autoCompactMinSegments`、`icebergSnapshotRetentionCount`、`partitionMs` を指定できる。`icebergCatalogName` は通常は変更しない。`Promise<Store>` を返す |
+| `Store.open(options)` | Iceberg のストアを開く。`autoCommitIntervalMs`、`autoCompactMinSegments`、`icebergSnapshotRetentionCount`、`partitionMs`、`retention` を指定できる。`icebergCatalogName` は通常は変更しない。`Promise<Store>` を返す |
 | `Store.destroy(directory, icebergCatalogName?)` | OPFS のディレクトリと IndexedDB のカタログを削除する。開いているストアがあるとリジェクトする |
 | `Store.storageStatus()` | ストレージが永続化されているかどうかと、容量の見積もりを返す。ストアを開いていなくても呼べる |
 | `store.table(name, schema)` | 型付きのカラムを持つテーブルを取得する。初めての名前なら作り、登録が成功してから解決する |
 | `store.jsonTable(name, schema)` | JSON のテキストを行として取り込むテーブルを取得する。登録が成功してから解決する |
 | `store.commit()` | それまでに追加した行を公開する。`autoCommitIntervalMs` の期限が来る前でも公開できる。`icebergSnapshot()` を開いたまま呼ぶと `IcebergSnapshotOpenError` でリジェクトする |
-| `store.compact()` | 登録しているテーブルの小さなファイルをまとめ、カタログを新しいスナップショットに切り替える。削除ベクターがあるテーブルも、削除位置を出力へ引き継いでまとめる。行リネージを持たない古いカタログのテーブルは対象から外す。1 回でまとめられる範囲を 1 つ書き換えるため、残っていれば繰り返し呼ぶ。未公開のセグメントがあると `UnpublishedSegmentsError`、`icebergSnapshot()` を開いたまま呼ぶと `IcebergSnapshotOpenError` でリジェクトする |
+| `store.compact()` | 登録しているテーブルの小さなファイルをまとめ、カタログを新しいスナップショットに切り替える。Deletion Vectors があるテーブルも、削除位置を出力へ引き継いでまとめる。行リネージを持たない古いカタログのテーブルは対象から外す。1 回でまとめられる範囲を 1 つ書き換えるため、残っていれば繰り返し呼ぶ。未公開のセグメントがあると `UnpublishedSegmentsError`、`icebergSnapshot()` を開いたまま呼ぶと `IcebergSnapshotOpenError` でリジェクトする |
 | `store.tables()` | カタログに登録されているテーブルの名前を返す |
 | `store.icebergSnapshotVersions(table)` | カタログに保持している、指定したテーブルのバージョンを古い順に返す |
 | `store.icebergSnapshot(version?)` | スナップショットを取得する。`version` を指定すると、保持しているそのバージョンのスナップショットを返し、保持していなければ `IcebergSnapshotVersionNotFoundError` になる。`segments`、`records`、`getFile(segment)`、`close()` を持つ。DuckDB-Wasm へ渡す場合など、Iceberg の構造を扱うときだけ使う |
 | `store.icebergSnapshotAt(timestampMs)` | 指定した時刻以前の最新のスナップショットを取得する。保持しているどの版よりも前の時刻を指定すると `IcebergSnapshotAtNotFoundError` になる |
 | `store.withIcebergSnapshot(operation)` | スナップショットを開いてコールバックへ渡し、終了時に必ず閉じる。コールバックが例外を投げても閉じる。`close()` の呼び忘れを避けたいときに使う |
-| `store.read(table)` | 現在のカタログが参照する行を返す。削除ベクターの位置の行は除く。通常の読み取りにはこれを使う |
+| `store.read(table)` | 現在のカタログが参照する行を返す。Deletion Vectors の位置の行は除く。通常の読み取りにはこれを使う |
 | `store.deleteWhere(table, predicate)` | 述語に一致する行を削除し、削除した行数を返す。スカラーカラムのテーブルと、JSON テーブルの型付きカラムを対象にする |
 | `store.onDropped` | 行を保存できずに捨てたときに呼ばれる関数を設定する |
 | `store.onCommitError` | 自動コミットに失敗したときに呼ばれる関数を設定する。失敗したデータは次の周期で再試行する |
@@ -211,10 +214,24 @@ const store = await Store.open({
 
 - 保持数を超えた古いスナップショットは、そのテーブルの新しい版を公開するときにカタログから外す
 - 期限切れのバージョンは `icebergSnapshot(version)` で読めなくなる。保持しているバージョンは `icebergSnapshotVersions(table)` で取得できる
+- `icebergSnapshotAt(timestampMs)` は、指定した時刻以前の最新のスナップショットを返す。保持しているどの版よりも前の時刻を指定すると `IcebergSnapshotAtNotFoundError` になる
 - `retention` を指定すると、期限切れのパーティションを最新の版から外す。そのパーティションを参照する過去版も、保持数にかかわらず外す
 - 期限の判定には、カタログに保存したパーティションの開始時刻と幅を使う。パスを読み直さない
 - 他の版から参照されなくなった Parquet は、読み取りが終わった後に OPFS から削除する。追記やストアの閉鎖は不要
 - 同じストアを同時に開くタブには、同じ `retention` と `icebergSnapshotRetentionCount` を指定する。`icebergSnapshot()` を直接開いた場合は読み終わったら `close()` を呼ぶ。閉じ忘れを避けるには `withIcebergSnapshot()` を使う
+
+## 行の削除
+
+`store.deleteWhere(table, predicate)` は、述語に一致する行を削除し、削除した行数を返します。述語には、スカラーカラムのテーブルではユーザーが定義したカラム、JSON テーブルでは型付きのカラムだけを渡します。
+
+```typescript
+const deleted = await store.deleteWhere("rtc_stats", (row) => row.kind === "audio");
+```
+
+- 削除は行の位置を Puffin の Deletion Vectors に記録する。データファイルは書き換えない
+- 削除した行は `read()` と、DuckDB-Wasm などの削除 manifest を解釈する読み取り経路で除外される
+- 現在のカタログが参照するデータファイルを読む。1 ファイルあたり 100 万行、128 MiB を超えるファイルは対象にできない
+- JSON テーブルは `read()` では読めない。`UnsupportedReadError` になる
 
 ## データ型
 
@@ -477,6 +494,8 @@ Node.js 24 以上では配布物の `wasmUrl` が `file://` になり `fetch` �
 
 ## そのほかの対応していないもの
 
+- Iceberg v2 以前のテーブルを読むこと
 - JSON の入れ子の中の値を、型付きのカラムへ写すこと
+- JSON テーブルを `read()` で読むこと (DuckDB-Wasm などの Iceberg の読み取り経路で読む)
 - 別のパーティションのセグメントをまたいだコンパクション
 - 書き込み中のセグメントの、異常終了後の復旧

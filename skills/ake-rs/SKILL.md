@@ -20,6 +20,9 @@ Sans I/O / no_std な、追記専用のストレージエンジン。テーブ�
   - 行の更新と行単位の削除は行わない (リテンションのドロップを除く)
 - Streaming Write
   - ローグループを確定するたびに書き出し、ファイル全体をメモリに保持しない
+- Apache Iceberg
+  - Iceberg v3 の metadata.json、manifest list、manifest を組み立てる
+  - Deletion Vectors の Puffin ファイルを組み立てる
 - Apache Parquet
   - Zstandard による圧縮に対応する
   - 保存したファイルは、変換せずに DuckDB で読める
@@ -58,6 +61,8 @@ use ake::parquet::schema::{DataType, Field, Schema};
 | モジュール | 役割 |
 | --- | --- |
 | `engine` | `Engine`。行の追加、コミット、コンパクション、I/O の依頼と結果の受け取り |
+| `iceberg` | Iceberg v3 の metadata.json、manifest list、manifest の組み立て |
+| `puffin` | Puffin ファイルと Deletion Vectors の組み立て |
 | `config` | `EngineConfig`。エンジンの動作設定 |
 | `action` | `Action`。エンジンが依頼する I/O 操作 |
 | `event` | `Event` と `FileEntry`。外部からエンジンへ通知する出来事 |
@@ -206,11 +211,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 | `Engine` のメソッド | 内容 |
 | --- | --- |
 | `new(config) -> Result<Engine, Error>` | エンジンを作る。設定が不正な場合はエラーを返す |
+| `new_keeping_superseded_segments(config) -> Result<Engine, Error>` | 起動時の復旧で、置き換え済みのセグメントを削除せずに残すエンジンを作る。過去のスナップショットが参照するファイルを、復旧の時点では削除できない呼び出し側が使う |
 | `create_table(name, schema) -> Result<TableId, Error>` | テーブルを作る。保持期間は `EngineConfig::retention` で指定する |
 | `append(table, &batch, monotonic_ms) -> Result<(), Error>` | 単調時計の値を添えて行を追加する。エラーを返した場合、バッチは取り込まれていない |
 | `append_owned(table, batch, monotonic_ms) -> Result<(), Error>` | バッチの所有権を受け取って行を追加する。意味とエラーは `append` と同じだが、エラーを返したときはバッチを失う |
 | `commit() -> Result<CommitId, Error>` | それまでに追加した行の確定を依頼する |
 | `compact() -> Result<bool, Error>` | コンパクションを始める。進行中のコンパクションがある場合と、まとめられるセグメントがない場合は `false` を返す。復旧が完了していない場合は `Error::NotReady` を返す |
+| `rewrite() -> Result<bool, Error>` | 小さなセグメントをまとめて書き直すが、元のセグメントは削除しない。カタログを新しいスナップショットへ切り替えるまで、元のスナップショットを読める状態に保つ |
+| `rewrite_tables(tables) -> Result<bool, Error>` | 指定したテーブルのセグメントだけを書き直す。それ以外は `rewrite` と同じである |
+| `rewrite_tables_with_lineage(tables, lineage) -> Result<bool, Error>` | 行リネージを保ちながら、指定したテーブルのセグメントを書き直す |
+| `remove_sealed(paths) -> Result<usize, Error>` | 指定したパスを確定済みの一覧から外す。ファイルは削除しない |
+| `finalize(paths) -> Result<usize, Error>` | `rewrite` で残した元のセグメントを、一覧から外して削除を依頼する |
 | `is_compacting() -> bool` | コンパクションが進行中かどうかを返す |
 | `handle_event(event) -> Result<(), Error>` | I/O の結果や時刻の経過を通知する |
 | `poll_action() -> Option<Action>` | 実行すべき I/O 操作を 1 つ取り出す |
@@ -454,11 +465,33 @@ engine.append(table, &batch.finish(), now_monotonic_ms)?;
   - 公開する前に終了した場合は、元のセグメントがそのまま残る
   - 公開した後、元のセグメントを削除し終える前に終了した場合は、次の起動で削除を依頼する。範囲つきの名前から、置き換え済みであることが分かる
   - どの時点で終了しても、コンパクション自体では行は失われない (リテンションが有効な場合、期限切れのパーティションはドロップされ得る)
+- Iceberg のカタログと組み合わせる場合
+  - `rewrite` は元のセグメントを一覧に残す。カタログを新しいスナップショットへ切り替えた後に `finalize` で削除する
+  - `new_keeping_superseded_segments` は、復旧の時点で置き換え済みのセグメントを削除しない
 - 自動のコンパクション
   - 他より極端に大きなセグメントは、対象から外す。大きくなったセグメントを、小さなセグメントが少したまるたびに丸ごと書き直さないためである
   - まもなくドロップされるパーティションは、対象から外す。書き直しても、すぐに削除されるためである
 - 読めるファイル
   - ake が書いた形のファイルだけを読む。それ以外の形のファイルは、対象から外す (`Notification::CompactionFailed` の `skipped`)
+
+## Iceberg のメタデータ
+
+`iceberg::build_snapshot` は、確定済みのセグメントと Deletion Vectors から、metadata.json、manifest list、manifest のバイト列を組み立てる。
+
+- `format-version` は 3 を書く
+- データ用と削除用の manifest を別々に作り、manifest list に並べる
+- 行リネージの `first-row-id` と `next-row-id` を書く
+- スナップショットの summary に、データファイルと Deletion Vectors の集計を書く
+- 組み立てたバイト列をどこへ保存するかは、呼び出し側が決める
+
+## Deletion Vectors
+
+`puffin::write_deletion_vector` は、行の位置から Deletion Vectors の Blob を組み立てる。`puffin::write_puffin` は、Blob を Puffin ファイルにまとめる。
+
+- 位置は 64 bit で受け付ける。重複を除いて昇順に並べる
+- 4096 個以下は配列コンテナ、それより多ければビットセットコンテナを使う
+- 空の位置や、64 bit の符号なし整数として表現できない位置では `None` を返す
+- Footer には、Blob のオフセットと長さ、参照するデータファイル、cardinality を書く
 
 ## 保存したファイルを読む
 
@@ -570,6 +603,7 @@ tables/<テーブル名>/partition_ms=<ms>/partition_start_ms=<epoch_ms>/000002-
 | `DuplicateTable` | 同じ名前のテーブルが既にある |
 | `UnknownTable` | 存在しないテーブルを指定した |
 | `NotReady` | 起動時の復旧が完了していない、または復旧に失敗している |
+| `CompactionInProgress` | コンパクションが進行中のため、セグメントを一覧から外せない。完了を待ってから、もう一度呼ぶ |
 | `MonotonicTimeWentBackwards` | 単調時計が、前に受け付けた値より小さかった。状態は変化しない |
 | `Backpressure` | 完了していない書き込みが上限を超えているため、行を追加できない |
 | `SequenceExhausted` | セグメントの連番を使い切ったため、新しいセグメントを開けない |

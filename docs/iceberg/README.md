@@ -8,11 +8,11 @@ Iceberg の仕様そのものは [Apache Iceberg Table Spec](https://iceberg.apa
 
 - [メタデータとスキーマ](metadata.md)
 - [行リネージ](row-lineage.md)
-- [削除ベクター](deletion-vectors.md)
+- [Deletion Vectors](deletion-vectors.md)
 - [時刻の精度](timestamps.md)
 
 ## 基本方針
 
 - Iceberg の `format-version` は 3 だけを書く。v2 以前のテーブルは読まない
 - データファイルは Parquet だけを使う
-- 行の更新は行わない。削除は Iceberg v3 の削除ベクターで行う。追記、削除、期限切れパーティションのドロップ、コンパクションによるファイルの置き換えを行う
+- 行の更新は行わない。削除は Iceberg v3 の Deletion Vectors で行う。追記、削除、期限切れパーティションのドロップ、コンパクションによるファイルの置き換えを行う

@@ -7,9 +7,9 @@ Ake は、ブラウザでアプリのデータを追記し、Parquet として�
 
 ## 高レベル `@shiguredo/ake`
 
-高レベルの `Store` は `IcebergStore` である。追加した行は一定間隔で自動的に Iceberg のスナップショットとして公開される。カタログ、データファイル、削除ベクターの管理は `Store` が行うため、通常の利用者は Iceberg を意識する必要はない。
+高レベルの `Store` は `IcebergStore` である。追加した行は一定間隔で自動的に Iceberg のスナップショットとして公開される。カタログ、データファイル、Deletion Vectors の管理は `Store` が行うため、通常の利用者は Iceberg を意識する必要はない。
 
-Iceberg のスナップショット、manifest、削除ベクターを直接扱うのは、DuckDB-Wasm などの外部エンジンへテーブルを渡す場合だけである。通常の読み取りには `read()`、削除には `deleteWhere()` を使う。
+Iceberg のスナップショット、manifest、Deletion Vectors を直接扱うのは、DuckDB-Wasm などの外部エンジンへテーブルを渡す場合だけである。通常の読み取りには `read()`、削除には `deleteWhere()` を使う。
 
 ```typescript
 import { Store } from "@shiguredo/ake";
@@ -73,7 +73,7 @@ await snapshot.close();
 | --- | --- |
 | `table(name, schema)` | テーブルを取得して登録する。登録が成功してから解決する。同じエンジンで登録済みの名前は、カラムの順序と種別を含めて定義が一致するときだけ取得できる。カタログに保存しているスキーマと違う場合は `SchemaMismatchError` でリジェクトする |
 | `jsonTable(name, schema)` | JSON のテキストを行として取り込むテーブルを取得して登録する。登録が成功してから解決する。カタログに保存しているスキーマと違う場合は `SchemaMismatchError` でリジェクトする |
-| `read(table)` | 現在のカタログが参照する行を返す。削除ベクターに記録された行は除く。現時点ではスカラーカラムのテーブルだけを対象にする |
+| `read(table)` | 現在のカタログが参照する行を返す。Deletion Vectors に記録された行は除く。現時点ではスカラーカラムのテーブルだけを対象にする |
 | `deleteWhere(table, predicate)` | 述語に一致する行を削除し、削除した行数を返す。スカラーカラムのテーブルと、JSON テーブルの型付きカラムを対象にする |
 | `onDropped` | 行を保存できずに捨てたときに呼ばれる関数を設定する |
 | `onCommitError` | 自動コミットや自動保守に失敗したときに呼ばれる関数を設定する。次の周期で再試行する |
@@ -81,7 +81,7 @@ await snapshot.close();
 | `droppedRows` | 保存できずに捨てた行の数 |
 | `startupExpiryCandidates` | エンジンの起動時刻では期限切れに見えるが、猶予期間が過ぎるまで残す現行データの概要。`partitions`、`segments`、`bytes` を持つ |
 | `commit()` | 変更のあったテーブルを Iceberg のカタログへ公開する。通常は自動で公開されるため、明示的に公開する場合だけ呼ぶ。このストアの `icebergSnapshot()` を開いたまま呼ぶと、待たずに `IcebergSnapshotOpenError` でリジェクトする。公開に失敗したデータは同じセッションの次のコミットで再試行されるが、ストアを閉じたときや再起動したときの GC で削除されることがある |
-| `compact()` | カタログを切り替えながら、登録しているテーブルの小さなセグメントをまとめる。削除ベクターがあるテーブルも、削除位置を出力の行位置へ引き継いでコンパクションする。行リネージを持たない古いカタログのテーブルは、行 ID を復元できないため対象から外す。1 回の呼び出しでまとめられる範囲を 1 つ書き換えるため、まとめられるファイルが残っていれば繰り返し呼ぶ。未公開のセグメントがあると `UnpublishedSegmentsError`、`icebergSnapshot()` を開いたまま呼ぶと `IcebergSnapshotOpenError` でリジェクトする。通常は自動で行われるため、明示的に行う場合だけ呼ぶ |
+| `compact()` | カタログを切り替えながら、登録しているテーブルの小さなセグメントをまとめる。Deletion Vectors があるテーブルも、削除位置を出力の行位置へ引き継いでコンパクションする。行リネージを持たない古いカタログのテーブルは、行 ID を復元できないため対象から外す。1 回の呼び出しでまとめられる範囲を 1 つ書き換えるため、まとめられるファイルが残っていれば繰り返し呼ぶ。未公開のセグメントがあると `UnpublishedSegmentsError`、`icebergSnapshot()` を開いたまま呼ぶと `IcebergSnapshotOpenError` でリジェクトする。通常は自動で行われるため、明示的に行う場合だけ呼ぶ |
 | `tables()` | カタログに登録されているテーブルの名前を返す |
 | `icebergSnapshotVersions(table)` | カタログに保持している、指定したテーブルのバージョンを古い順に返す |
 | `icebergSnapshot(version?)` | 現在のカタログが参照するセグメントとカタログレコードを返す。DuckDB-Wasm などに渡す Iceberg の情報が必要な場合に使う。バージョンを指定すると、保持しているその時点のスナップショットを返す。詳細は「スナップショット」を参照 |
@@ -111,7 +111,7 @@ await snapshot.close();
 
 通常の利用では、Iceberg を意識する必要はない。`iceberg` の接頭辞が付く API は、Iceberg の構造を直接扱う上級者向けの API である。DuckDB-Wasm にテーブルを渡す場合など、必要な場合だけ使う。
 
-- `icebergSnapshot()`、`withIcebergSnapshot()`、`icebergSnapshotVersions()`
+- `icebergSnapshot()`、`icebergSnapshotAt()`、`withIcebergSnapshot()`、`icebergSnapshotVersions()`
 - 設定の `icebergSnapshotRetentionCount`、`icebergCatalogName`
 - 型の `IcebergSnapshot`、`IcebergCatalogRecord`
 
@@ -152,7 +152,7 @@ const count = await store.withIcebergSnapshot(async (snapshot) => {
 });
 ```
 
-通常の行の読み取りには `read()` を使う。`icebergSnapshot()` は、DuckDB-Wasm へ Iceberg のメタデータと削除ベクターを渡すなど、Iceberg の構造を扱う場合だけ使う。
+通常の行の読み取りには `read()` を使う。`icebergSnapshot()` は、DuckDB-Wasm へ Iceberg のメタデータと Deletion Vectors を渡すなど、Iceberg の構造を扱う場合だけ使う。
 
 ### エラー
 
@@ -197,11 +197,11 @@ const deleted = await store.deleteWhere(
 );
 ```
 
-削除は行の位置を Puffin の削除ベクターに記録する。データファイルは書き換えない。削除ベクターの保存形式と削除 manifest は [削除ベクター](iceberg/deletion-vectors.md) を参照する。
+削除は行の位置を Puffin の Deletion Vectors に記録する。データファイルは書き換えない。Deletion Vectors の保存形式と削除 manifest は [Deletion Vectors](iceberg/deletion-vectors.md) を参照する。
 
 ### 行の読み取り
 
-`read(table)` は、現在のカタログが参照するデータファイルを読み、削除ベクターに記録された位置の行を除いて返す。
+`read(table)` は、現在のカタログが参照するデータファイルを読み、Deletion Vectors に記録された位置の行を除いて返す。
 
 ```javascript
 const rows = await store.read("rtc_stats");
@@ -211,9 +211,9 @@ for (const row of rows) {
 }
 ```
 
-行はユーザーが定義したカラムだけを持ち、`_row_id` などの内部のカラムは含まない。行の順序は、カタログに記録されたデータファイルの順序と、そのファイル内の行位置の昇順である。削除ベクターを持たないテーブルも同じ API で読める。
+行はユーザーが定義したカラムだけを持ち、`_row_id` などの内部のカラムは含まない。行の順序は、カタログに記録されたデータファイルの順序と、そのファイル内の行位置の昇順である。Deletion Vectors を持たないテーブルも同じ API で読める。
 
-現時点ではスカラーカラムのテーブルだけを対象にし、JSON テーブルを読もうとすると `UnsupportedReadError` になる。データファイル 1 つあたり 100 万行、128 MiB を超える場合は、読み取りの上限を超えたことを示すエラーになる。`icebergSnapshot()` の `getFile()` は Parquet をそのまま返すため、削除ベクターを適用した行が必要な場合は `read()` を使う。削除ベクターの保存形式、削除 manifest、コンパクション、GC の詳細は [削除ベクター](iceberg/deletion-vectors.md) を参照する。
+現時点ではスカラーカラムのテーブルだけを対象にし、JSON テーブルを読もうとすると `UnsupportedReadError` になる。データファイル 1 つあたり 100 万行、128 MiB を超える場合は、読み取りの上限を超えたことを示すエラーになる。`icebergSnapshot()` の `getFile()` は Parquet をそのまま返すため、Deletion Vectors を適用した行が必要な場合は `read()` を使う。Deletion Vectors の保存形式、削除 manifest、コンパクション、GC の詳細は [Deletion Vectors](iceberg/deletion-vectors.md) を参照する。
 
 ## 低レベル `@shiguredo/ake/api`
 
