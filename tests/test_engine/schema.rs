@@ -1,7 +1,10 @@
 //! テーブルのスキーマを、末尾へのカラム追加で広げられるかを検証する。
 
+use std::collections::BTreeMap;
+
 use ake::config::EngineConfig;
 use ake::error::Error;
+use ake::notification::Notification;
 use ake::parquet::column::{Column, ColumnBatch};
 use ake::parquet::reader::ParquetReader;
 use ake::parquet::schema::{DataType, Field, Schema};
@@ -107,4 +110,66 @@ fn alter_table_seals_the_open_segment_and_writes_the_new_columns() {
             ],
         ]
     );
+}
+
+/// カラムを足したスキーマで、既存のセグメントを書き直せる。
+#[test]
+fn rewrite_segments_with_schema_fills_added_columns_with_null() {
+    let (mut engine, mut storage) = ready_engine(EngineConfig::new());
+    let table = engine.create_table("clock", schema()).expect("作成できる");
+    // 連番が隣り合う 2 つのセグメントを作る
+    engine.append(table, &batch(1), 0).expect("追加できる");
+    engine.commit().expect("確定できる");
+    storage.run(&mut engine);
+    engine.append(table, &batch(1), 0).expect("追加できる");
+    engine.commit().expect("確定できる");
+    storage.run(&mut engine);
+
+    let paths: Vec<String> = engine
+        .segments()
+        .iter()
+        .filter(|segment| segment.table == "clock")
+        .map(|segment| segment.path.clone())
+        .collect();
+    assert_eq!(paths.len(), 2, "セグメントが 2 つない");
+    let lineage = BTreeMap::from([
+        (paths[0].clone(), (1_i64, 1_i64)),
+        (paths[1].clone(), (2_i64, 2_i64)),
+    ]);
+    assert!(
+        engine
+            .rewrite_segments_with_schema(table, &paths, extended_schema(), lineage)
+            .expect("書き直せる"),
+        "書き直しが始まっていない"
+    );
+    storage.run(&mut engine);
+    let mut completed = false;
+    while let Some(notification) = engine.poll_notification() {
+        if matches!(notification, Notification::CompactionCompleted { .. }) {
+            completed = true;
+            break;
+        }
+    }
+    assert!(completed, "コンパクションが完了していない");
+
+    let rewritten = storage
+        .files
+        .iter()
+        .filter(|(candidate, _)| candidate.ends_with(".parquet") && candidate.contains('-'))
+        .map(|(_, bytes)| ParquetReader::new(bytes).expect("読める"))
+        .next()
+        .expect("書き直したファイルがある");
+    let names: Vec<&str> = rewritten
+        .schema()
+        .fields()
+        .iter()
+        .map(|field| field.name())
+        .collect();
+    // 追加したカラムと、パーティション用のカラムが書かれている
+    assert!(names.contains(&"label"), "追加したカラムがない: {names:?}");
+    assert!(
+        names.contains(&"_ake_partition_start_ms"),
+        "パーティション用のカラムがない: {names:?}"
+    );
+    assert_eq!(rewritten.num_row_groups(), 1);
 }
