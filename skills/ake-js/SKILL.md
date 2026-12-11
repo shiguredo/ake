@@ -120,6 +120,7 @@ import {
 } from "@shiguredo/ake";
 import type {
   BatchOf,
+  IcebergCatalogDeleteFile,
   IcebergCatalogRecord,
   ColumnType,
   CompactionResult,
@@ -148,8 +149,8 @@ import type {
 | `store.compact()` | 登録しているテーブルの小さなファイルをまとめ、カタログを新しいスナップショットに切り替える。Deletion Vectors があるテーブルも、削除位置を出力へ引き継いでまとめる。行リネージを持たない古いカタログのテーブルは対象から外す。1 回でまとめられる範囲を 1 つ書き換えるため、残っていれば繰り返し呼ぶ。未公開のセグメントがあると `UnpublishedSegmentsError`、`icebergSnapshot()` を開いたまま呼ぶと `IcebergSnapshotOpenError` でリジェクトする |
 | `store.tables()` | カタログに登録されているテーブルの名前を返す |
 | `store.icebergSnapshotVersions(table)` | カタログに保持している、指定したテーブルのバージョンを古い順に返す |
-| `store.icebergSnapshot(version?)` | スナップショットを取得する。`version` を指定すると、保持しているそのバージョンのスナップショットを返し、保持していなければ `IcebergSnapshotVersionNotFoundError` になる。`segments`、`records`、`getFile(segment)`、`close()` を持つ。DuckDB-Wasm へ渡す場合など、Iceberg の構造を扱うときだけ使う |
-| `store.icebergSnapshotAt(timestampMs)` | 指定した時刻以前の最新のスナップショットを取得する。保持しているどの版よりも前の時刻を指定すると `IcebergSnapshotAtNotFoundError` になる |
+| `store.icebergSnapshot(version?)` | スナップショットを取得する。`version` を指定すると、保持しているそのバージョンのスナップショットを返し、保持していなければ `IcebergSnapshotVersionNotFoundError` になる。`segments`、`records`、`getFile(segment)`、`getDeleteFile(deleteFile)`、`close()` を持つ。DuckDB-Wasm へ渡す場合など、Iceberg の構造を扱うときだけ使う |
+| `store.icebergSnapshotAt(timestampMs)` | 指定した時刻以前の最新のスナップショットを取得する。指定した時刻より後に作られたテーブルは結果に含まれない。保持しているどの版よりも前の時刻を指定すると `IcebergSnapshotAtNotFoundError` になる |
 | `store.withIcebergSnapshot(operation)` | スナップショットを開いてコールバックへ渡し、終了時に必ず閉じる。コールバックが例外を投げても閉じる。`close()` の呼び忘れを避けたいときに使う |
 | `store.read(table)` | 現在のカタログが参照する行を返す。Deletion Vectors の位置の行は除く。通常の読み取りにはこれを使う |
 | `store.deleteWhere(table, predicate)` | 述語に一致する行を削除し、削除した行数を返す。スカラーカラムのテーブルと、JSON テーブルの型付きカラムを対象にする |
@@ -170,7 +171,7 @@ import type {
 - ワーカーへ送った後に保存できなかった行は `store.onDropped` で知らされる。捨てた理由には、完了していない書き込みが上限を超えたこと、I/O の失敗でセグメントを破棄したこと、JSON をテキストから行にできなかったことがある
 - 同じエンジンで登録済みの名前は、カラムの順序と種別を含めて定義が一致するときだけ取得できる。元のストアを閉じ始めた後は、取得済みのテーブルにも追記できない
 - テーブルの作成に失敗した場合、`table()` と `jsonTable()` が返した Promise がリジェクトする
-- `icebergSnapshot()` が返す `IcebergSnapshot` は、`segments` (カタログが参照するファイルの一覧) と、`records` (テーブル名ごとのカタログレコード)、`getFile(segment)` (`File` を返す)、`close()` を持つ
+- `icebergSnapshot()` が返す `IcebergSnapshot` は、`segments` (カタログが参照するファイルの一覧) と、`records` (テーブル名ごとのカタログレコード)、`getFile(segment)` (`File` を返す)、`getDeleteFile(deleteFile)` (削除ベクターの Puffin の `File` を返す)、`close()` を持つ
 - スナップショットは、取得したときに開いていたストアに属する。`getFile()` には、その一覧で得たセグメントをそのまま渡す。返された `File` は固定されないため、コンパクションやスナップショットの期限切れで読めなくなったときは一覧を取り直す
 - `SegmentInfo` の `id` は同じストアを開いている間の識別子である。ストアを作り直すと再利用されることがある。`partitionMs` はパーティションの幅 (ミリ秒)、`partitionStartMs` はパーティションの開始時刻をエポックミリ秒で表す。`sequence`、`lastSequence`、`bytes`、`rows` は `bigint` である。過去の起動で書き込んだファイルの `rows` は `undefined` になる
 - `CompactionResult` は、`compacted` (書き直してできたファイルの数) と `replaced` (置き換えた元のファイルの数) を持つ
@@ -214,7 +215,7 @@ const store = await Store.open({
 
 - 保持数を超えた古いスナップショットは、そのテーブルの新しい版を公開するときにカタログから外す
 - 期限切れのバージョンは `icebergSnapshot(version)` で読めなくなる。保持しているバージョンは `icebergSnapshotVersions(table)` で取得できる
-- `icebergSnapshotAt(timestampMs)` は、指定した時刻以前の最新のスナップショットを返す。保持しているどの版よりも前の時刻を指定すると `IcebergSnapshotAtNotFoundError` になる
+- `icebergSnapshotAt(timestampMs)` は、指定した時刻以前の最新のスナップショットを返す。指定した時刻より後に作られたテーブルと、その時刻以前の版を保持していないテーブルは結果に含まれない。登録しているどのテーブルにも該当する版がない場合だけ `IcebergSnapshotAtNotFoundError` になる
 - `retention` を指定すると、期限切れのパーティションを最新の版から外す。そのパーティションを参照する過去版も、保持数にかかわらず外す
 - 期限の判定には、カタログに保存したパーティションの開始時刻と幅を使う。パスを読み直さない
 - 他の版から参照されなくなった Parquet は、読み取りが終わった後に OPFS から削除する。追記やストアの閉鎖は不要
@@ -422,6 +423,26 @@ try {
     const file = await snapshot.getFile(segment);
     await database.registerFileHandle(
       dataFile.path,
+      file,
+      DuckDBDataProtocol.BROWSER_FILEREADER,
+      true,
+    );
+  }
+
+  // 削除ベクターがある場合は、削除 manifest と Puffin も登録する
+  if (record.deleteManifestPath !== undefined) {
+    if (record.deleteManifestBytes === undefined) {
+      throw new Error("delete manifest is missing");
+    }
+    await database.registerFileBuffer(
+      record.deleteManifestPath,
+      new Uint8Array(record.deleteManifestBytes),
+    );
+  }
+  for (const deleteFile of record.deleteFiles ?? []) {
+    const file = await snapshot.getDeleteFile(deleteFile);
+    await database.registerFileHandle(
+      deleteFile.puffinPath,
       file,
       DuckDBDataProtocol.BROWSER_FILEREADER,
       true,

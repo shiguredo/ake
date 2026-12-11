@@ -85,7 +85,7 @@ await snapshot.close();
 | `tables()` | カタログに登録されているテーブルの名前を返す |
 | `icebergSnapshotVersions(table)` | カタログに保持している、指定したテーブルのバージョンを古い順に返す |
 | `icebergSnapshot(version?)` | 現在のカタログが参照するセグメントとカタログレコードを返す。DuckDB-Wasm などに渡す Iceberg の情報が必要な場合に使う。バージョンを指定すると、保持しているその時点のスナップショットを返す。詳細は「スナップショット」を参照 |
-| `icebergSnapshotAt(timestampMs)` | 指定した時刻以前の最新のスナップショットを返す。保持しているどの版よりも前の時刻を指定すると `IcebergSnapshotAtNotFoundError` になる |
+| `icebergSnapshotAt(timestampMs)` | 指定した時刻以前の最新のスナップショットを返す。指定した時刻より後に作られたテーブルは結果に含めない。保持しているどの版よりも前の時刻を指定すると `IcebergSnapshotAtNotFoundError` になる |
 | `withIcebergSnapshot(operation)` | スナップショットを開いてコールバックへ渡し、終了時に必ず閉じる。DuckDB-Wasm 連携で `close()` の呼び忘れを避ける場合に使う |
 | `close()` | ストアを閉じる。残っているデータを Iceberg として公開してから閉じる。最後の公開に失敗した場合は、未公開のデータを消さないよう GC を行わない。最後のタブは排他の解放を待つ |
 | `Store.destroy(directory, icebergCatalogName?)` | OPFS のディレクトリと IndexedDB のカタログを削除する静的メソッド。開いているストアがあるとリジェクトする |
@@ -113,7 +113,7 @@ await snapshot.close();
 
 - `icebergSnapshot()`、`icebergSnapshotAt()`、`withIcebergSnapshot()`、`icebergSnapshotVersions()`
 - 設定の `icebergSnapshotRetentionCount`、`icebergCatalogName`
-- 型の `IcebergSnapshot`、`IcebergCatalogRecord`
+- 型の `IcebergSnapshot`、`IcebergCatalogRecord`、`IcebergCatalogDeleteFile`
 
 データの寿命は `retention`、ファイルの統合は `compact()` で扱う。`retention` が時間でデータを消すのに対し、`icebergSnapshotRetentionCount` は Iceberg の版を何個残すかだけを決める。通常は既定の 2 のままでよい。
 
@@ -121,7 +121,9 @@ await snapshot.close();
 
 カタログは IndexedDB に保存する。カタログ名は `icebergCatalogName` で指定し、省略すると `ake-<directory>` になる。同じディレクトリを別名のカタログで開いたり、同じカタログで別のディレクトリを開いたりすることはできない。
 
-`icebergSnapshot().records` は、テーブル名ごとの現在の `IcebergCatalogRecord` を返す。`version`、`metadataPath`、`manifestListPath`、`manifestPath`、`metadataBytes`、`manifestListBytes`、`manifestBytes`、`dataFiles`、必要なら `deleteManifestPath`、`deleteManifestBytes`、`deleteFiles` を持つ。`dataFiles` の各要素は、`path`、`relativePath`、`sizeInBytes`、`recordCount`、`addedSnapshotId`、`dataSequenceNumber` を持つ。`addedSnapshotId` と `dataSequenceNumber` は、そのファイルが追加されたスナップショットの ID と sequence number であり、古い記録にはない場合がある。
+`icebergSnapshot().records` は、テーブル名ごとの現在の `IcebergCatalogRecord` を返す。`version`、`metadataPath`、`manifestListPath`、`manifestPath`、`metadataBytes`、`manifestListBytes`、`manifestBytes`、`dataFiles`、必要なら `deleteManifestPath`、`deleteManifestBytes`、`deleteFiles` を持つ。`dataFiles` の各要素は、`path`、`relativePath`、`sizeInBytes`、`recordCount`、`firstRowId`、`partitionStartMs`、`partitionMs`、`statistics`、`splitOffsets`、`addedSnapshotId`、`dataSequenceNumber` を持つ。`firstRowId` 以降の項目は、古い記録にはない場合がある。`statistics` はカラムの統計、`splitOffsets` は Parquet の行グループの開始オフセット、`addedSnapshotId` と `dataSequenceNumber` はそのファイルが追加されたスナップショットの ID と sequence number である。
+
+`deleteFiles` の各要素は、`puffinPath`、`puffinRelativePath`、`puffinSizeInBytes`、`referencedDataFile`、`contentOffset`、`contentSizeInBytes`、`cardinality`、`partitionStartMs`、`addedSnapshotId`、`dataSequenceNumber` を持つ。`puffinPath` は DuckDB などの仮想ファイルシステムへ登録するときの名前である。
 
 各スナップショットの manifest には、そのスナップショットで追加されたファイルを `ADDED`、以前からあるファイルを `EXISTING` として、ファイルが追加されたときのスナップショット ID と sequence number を書く。
 
@@ -133,13 +135,14 @@ await snapshot.close();
 
 `icebergSnapshot(version?)` は、取得した時点の Iceberg スナップショットを `IcebergSnapshot` として返す。`version` を指定すると、カタログに保持しているそのバージョンのスナップショットを返す。保持していないバージョンを指定すると `IcebergSnapshotVersionNotFoundError` になる。
 
-`icebergSnapshotAt(timestampMs)` は、メタデータに記録した更新時刻が指定した時刻以前である最も新しいスナップショットを返す。保持しているどの版よりも前の時刻を指定すると `IcebergSnapshotAtNotFoundError` になる。
+`icebergSnapshotAt(timestampMs)` は、メタデータに記録した更新時刻が指定した時刻以前である最も新しいスナップショットを返す。Ake は、この更新時刻としてスナップショットを公開した時刻を書く。テーブルごとに、その時刻以前の版があるものだけを含める。指定した時刻より後に作られたテーブルと、その時刻以前の版を保持していないテーブルは含まれない。登録しているどのテーブルにも該当する版がない場合だけ `IcebergSnapshotAtNotFoundError` になる。
 
 `IcebergSnapshot` は `Snapshot` を拡張し、次を持つ。
 
 - `segments`: 現在のカタログが参照するセグメントの一覧
 - `records`: テーブル名ごとのカタログレコード
 - `getFile(segment)`: セグメントの `File` を返す
+- `getDeleteFile(deleteFile)`: 削除ベクターの Puffin の `File` を返す
 - `close()`: スナップショットを閉じる
 
 スナップショットを開いている間は、そのストアの `commit()` と `compact()` は `IcebergSnapshotOpenError` でリジェクトする。同じタブで自分が保持している読み取りロックを待ち続けないようにするためである。読み終わったら `close()` を呼ぶ。

@@ -188,6 +188,15 @@ test("Iceberg の仮想 FS 読み取りを一通り検証する", async ({ page,
   assert.equal(snapshotAt.details["secondCount"], 2);
   // 保持しているどのスナップショットよりも前の時刻は、エラーで分かる
   assert.equal(snapshotAt.details["missingTimeError"], "IcebergSnapshotAtNotFoundError");
+  // 不正な時刻は、同期の throw ではなく Promise の reject になる
+  assert.deepEqual(snapshotAt.details["invalidTimeErrors"], [
+    "RangeError",
+    "RangeError",
+    "RangeError",
+    "RangeError",
+  ]);
+  // 指定した時刻より後に作ったテーブルは、その時刻のスナップショットに含まれない
+  assert.deepEqual(snapshotAt.details["partialTables"], ["events"]);
 
   const restartTimeTravel = scenarioOf(results, "restart_time_travel");
   assertSucceeded(restartTimeTravel);
@@ -238,6 +247,9 @@ test("Iceberg の仮想 FS 読み取りを一通り検証する", async ({ page,
   });
   assert.deepEqual(deletionVector.details["readAfterAppend"], [1, 3, 5, 6]);
   assert.deepEqual(deletionVector.details["readAfterReopen"], [1, 3, 5, 6]);
+  // 削除の後の時刻を指定すると、その時点の削除ベクター付きの版を DuckDB で読める
+  assert.equal(deletionVector.details["oldSnapshotCount"], 3);
+  assert.equal(deletionVector.details["oldSnapshotDeleteFiles"], 2);
   // コンパクション後も削除ベクターが出力へ引き継がれる
   assert.deepEqual(deletionVector.details["compacted"], { compacted: 1, replaced: 6 });
   assert.deepEqual(deletionVector.details["afterCompact"], {

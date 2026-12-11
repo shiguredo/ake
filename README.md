@@ -226,6 +226,26 @@ try {
     );
   }
 
+  // 削除ベクターがある場合は、削除 manifest と Puffin も登録する
+  if (record.deleteManifestPath !== undefined) {
+    if (record.deleteManifestBytes === undefined) {
+      throw new Error("delete manifest is missing");
+    }
+    await database.registerFileBuffer(
+      record.deleteManifestPath,
+      new Uint8Array(record.deleteManifestBytes),
+    );
+  }
+  for (const deleteFile of record.deleteFiles ?? []) {
+    const file = await snapshot.getDeleteFile(deleteFile);
+    await database.registerFileHandle(
+      deleteFile.puffinPath,
+      file,
+      DuckDBDataProtocol.BROWSER_FILEREADER,
+      true,
+    );
+  }
+
   const connection = await database.connect();
   await connection.query("LOAD iceberg");
   const result = await connection.query(

@@ -37,6 +37,7 @@ import {
   buildIcebergFromFields,
   fieldsForJson,
   matchesIcebergSchema,
+  readIcebergFile,
   segmentRelativePathOf,
 } from "./export.ts";
 import type { IcebergFieldDefinition } from "./export.ts";
@@ -199,6 +200,13 @@ type RegisteredTable =
 export interface IcebergSnapshot extends Snapshot {
   /** テーブル名ごとのカタログレコード */
   readonly records: ReadonlyMap<string, IcebergCatalogRecord>;
+  /**
+   * 削除ベクターの Puffin ファイルを取得する
+   *
+   * カタログレコードの `deleteFiles` の要素をそのまま渡す。DuckDB などの仮想ファイル
+   * システムへ登録する場合に使う。登録先の名前には `puffinPath` を使う。
+   */
+  readonly getDeleteFile: (file: IcebergCatalogDeleteFile) => Promise<File>;
 }
 
 /** カタログのレコードが参照する削除ベクターのパスを返す */
@@ -1111,8 +1119,11 @@ export class IcebergStore {
   /** 指定した時刻以前の最新のスナップショットを開く */
   #openSnapshotAt(timestampMs: number): Promise<IcebergSnapshot> {
     if (!Number.isSafeInteger(timestampMs) || timestampMs < 0) {
-      throw new RangeError(
-        `invalid timestampMs: expected a non-negative safe integer, actual=${timestampMs}`,
+      // 同期的に throw せず、Promise の reject として返す。呼び出し側が catch できる
+      return Promise.reject(
+        new RangeError(
+          `invalid timestampMs: expected a non-negative safe integer, actual=${timestampMs}`,
+        ),
       );
     }
     return this.#openSnapshotWith(async () => {
@@ -1166,7 +1177,28 @@ export class IcebergStore {
         }
       };
       this.#snapshotReleases.add(close);
-      return { segments, getFile: inner.getFile, close, records };
+      return {
+        segments,
+        getFile: inner.getFile,
+        getDeleteFile: async (file: IcebergCatalogDeleteFile): Promise<File> => {
+          if (closed) {
+            throw new Error("snapshot is closed");
+          }
+          if (!visiblePaths.has(file.puffinRelativePath)) {
+            throw new Error(
+              `deletion vector is not visible in this snapshot: path=${file.puffinRelativePath}`,
+            );
+          }
+          const bytes = await readIcebergFile(this.#directory, file.puffinRelativePath);
+          // File は SharedArrayBuffer の上のバイト列を受け付けないため、新しい配列へ写す
+          const data = new Uint8Array(bytes.byteLength);
+          data.set(bytes);
+          const name = file.puffinRelativePath.split("/").at(-1) ?? "deletion-vector.puffin";
+          return new File([data], name);
+        },
+        close,
+        records,
+      };
     } catch (error) {
       try {
         await inner.close();

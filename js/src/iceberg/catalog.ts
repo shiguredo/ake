@@ -38,6 +38,8 @@ export interface IcebergCatalogDataFile {
 
 /** IndexedDB に保存する、削除ベクター 1 つ分の情報 */
 export interface IcebergCatalogDeleteFile {
+  /** Iceberg のメタデータに書く場所。opfs:// で始まる */
+  readonly puffinPath: string;
   /** Puffin ファイルの、ストアのディレクトリからの相対パス */
   readonly puffinRelativePath: string;
   /** Puffin ファイルのバイト数 */

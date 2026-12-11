@@ -1347,8 +1347,8 @@ async function jsonVariantScenario(): Promise<Record<string, unknown>> {
         const deleteFiles = [];
         for (const file of record.deleteFiles ?? []) {
           deleteFiles.push({
-            path: `opfs://${directory}/${file.puffinRelativePath}`,
-            file: await readOpfsFile(directory, file.puffinRelativePath),
+            path: file.puffinPath,
+            file: await snapshot.getDeleteFile(file),
           });
         }
         await duckdb.register(
@@ -1443,8 +1443,8 @@ async function largeRandomScenario(): Promise<Record<string, unknown>> {
         const deleteFiles = [];
         for (const file of record.deleteFiles ?? []) {
           deleteFiles.push({
-            path: `opfs://${directory}/${file.puffinRelativePath}`,
-            file: await readOpfsFile(directory, file.puffinRelativePath),
+            path: file.puffinPath,
+            file: await snapshot.getDeleteFile(file),
           });
         }
         await duckdb.register(
@@ -1553,8 +1553,8 @@ async function deletionVectorScenario(): Promise<Record<string, unknown>> {
         const deleteFiles = [];
         for (const file of record.deleteFiles ?? []) {
           deleteFiles.push({
-            path: `opfs://${directory}/${file.puffinRelativePath}`,
-            file: await readOpfsFile(directory, file.puffinRelativePath),
+            path: file.puffinPath,
+            file: await snapshot.getDeleteFile(file),
           });
         }
         const rows = await queryRecord(
@@ -1576,10 +1576,51 @@ async function deletionVectorScenario(): Promise<Record<string, unknown>> {
 
     const afterDelete = await query();
     const readAfterDelete = idsOf(await store.read(BASIC_TABLE));
+
+    // 削除の後の時刻を控え、その後に追記して版を進める
+    await sleep(30);
+    const timeAfterDelete = Date.now();
+    await sleep(30);
     table.append({ id: 6, value: 6, name: "row6" });
     await store.commit();
     const afterAppend = await query();
     const readAfterAppend = idsOf(await store.read(BASIC_TABLE));
+
+    // 削除の後の時刻を指定すると、その時点の削除ベクター付きの版を DuckDB で読める
+    const oldSnapshot = await store.icebergSnapshotAt(timeAfterDelete);
+    let oldSnapshotCount: number;
+    let oldSnapshotDeleteFiles: number;
+    try {
+      const record = oldSnapshot.records.get(BASIC_TABLE);
+      if (record === undefined) {
+        throw new Error("catalog record is missing at the old snapshot");
+      }
+      const built = await buildIcebergTable({
+        directory,
+        table: BASIC_TABLE,
+        schema: BASIC_SCHEMA,
+        snapshot: oldSnapshot,
+        version: record.version,
+      });
+      const deleteFiles = [];
+      for (const file of record.deleteFiles ?? []) {
+        deleteFiles.push({
+          path: file.puffinPath,
+          file: await oldSnapshot.getDeleteFile(file),
+        });
+      }
+      const rows = await queryRecord(
+        record,
+        built.dataFiles.map((file) => file.file),
+        "count(*) AS count",
+        deleteFiles,
+      );
+      const [row] = rows;
+      oldSnapshotCount = readNumber(row, "count");
+      oldSnapshotDeleteFiles = record.deleteFiles?.length ?? 0;
+    } finally {
+      await oldSnapshot.close();
+    }
     // 削除ベクターを出力の行位置へ引き継いでコンパクションする
     const compacted = await store.compact();
     const afterCompact = await query();
@@ -1610,6 +1651,8 @@ async function deletionVectorScenario(): Promise<Record<string, unknown>> {
       afterCompact,
       readAfterCompact,
       readAfterReopen,
+      oldSnapshotCount,
+      oldSnapshotDeleteFiles,
     };
   } finally {
     await store.close();
@@ -3028,9 +3071,58 @@ async function snapshotAtScenario(): Promise<Record<string, unknown>> {
           : "unknown";
     }
 
-    return { firstCount, secondCount, missingTimeError };
+    // 不正な時刻は、同期の throw ではなく Promise の reject になる
+    const invalidTimeErrors: string[] = [];
+    for (const timestampMs of [-1, Number.NaN, Number.POSITIVE_INFINITY, 1.5]) {
+      const outcome = await outcomeOf(() => store.icebergSnapshotAt(timestampMs));
+      if (outcome.kind === "synchronous") {
+        invalidTimeErrors.push("synchronous");
+      } else if (outcome.kind === "error" && outcome.error instanceof RangeError) {
+        invalidTimeErrors.push("RangeError");
+      } else if (outcome.kind === "value") {
+        invalidTimeErrors.push("resolved");
+      } else {
+        invalidTimeErrors.push("unknown");
+      }
+    }
+
+    // 指定した時刻より後に作ったテーブルは、その時刻のスナップショットに含まれない
+    const laterTable = await store.table("later_table", BASIC_SCHEMA);
+    laterTable.append({ id: 1, value: 1, name: "later" });
+    await store.commit();
+    const partial = await store.icebergSnapshotAt(firstTime);
+    let partialTables: string[];
+    try {
+      partialTables = [...partial.records.keys()].toSorted();
+    } finally {
+      await partial.close();
+    }
+
+    return { firstCount, secondCount, missingTimeError, invalidTimeErrors, partialTables };
   } finally {
     await store.close();
+  }
+}
+
+/** 非同期処理の結果。同期の throw と Promise の reject を区別する */
+type AsyncOutcome =
+  | { readonly kind: "synchronous" }
+  | { readonly kind: "value" }
+  | { readonly kind: "error"; readonly error: unknown };
+
+/** 非同期処理を呼び、同期の throw と Promise の reject を区別して返す */
+async function outcomeOf(operation: () => Promise<unknown>): Promise<AsyncOutcome> {
+  let promise: Promise<unknown>;
+  try {
+    promise = operation();
+  } catch {
+    return { kind: "synchronous" };
+  }
+  try {
+    await promise;
+    return { kind: "value" };
+  } catch (error) {
+    return { kind: "error", error };
   }
 }
 

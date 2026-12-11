@@ -129,6 +129,7 @@ export async function writeDeletionVectors(input: {
       throw new Error(`deletion vector positions are missing: path=${relativePath}`);
     }
     deleteFiles.push({
+      puffinPath: `opfs://${input.directory}/${puffinRelativePath}`,
       puffinRelativePath,
       puffinSizeInBytes: String(puffin.bytes.byteLength),
       referencedDataFile: relativePath,
