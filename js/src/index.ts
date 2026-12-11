@@ -8,6 +8,7 @@
 export {
   IcebergStore as Store,
   SchemaMismatchError,
+  IcebergSnapshotAtNotFoundError,
   IcebergSnapshotOpenError,
   IcebergSnapshotVersionNotFoundError,
   UnsupportedReadError,

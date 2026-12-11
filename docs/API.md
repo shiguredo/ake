@@ -85,6 +85,7 @@ await snapshot.close();
 | `tables()` | カタログに登録されているテーブルの名前を返す |
 | `icebergSnapshotVersions(table)` | カタログに保持している、指定したテーブルのバージョンを古い順に返す |
 | `icebergSnapshot(version?)` | 現在のカタログが参照するセグメントとカタログレコードを返す。DuckDB-Wasm などに渡す Iceberg の情報が必要な場合に使う。バージョンを指定すると、保持しているその時点のスナップショットを返す。詳細は「スナップショット」を参照 |
+| `icebergSnapshotAt(timestampMs)` | 指定した時刻以前の最新のスナップショットを返す。保持しているどの版よりも前の時刻を指定すると `IcebergSnapshotAtNotFoundError` になる |
 | `withIcebergSnapshot(operation)` | スナップショットを開いてコールバックへ渡し、終了時に必ず閉じる。DuckDB-Wasm 連携で `close()` の呼び忘れを避ける場合に使う |
 | `close()` | ストアを閉じる。残っているデータを Iceberg として公開してから閉じる。最後の公開に失敗した場合は、未公開のデータを消さないよう GC を行わない。最後のタブは排他の解放を待つ |
 | `Store.destroy(directory, icebergCatalogName?)` | OPFS のディレクトリと IndexedDB のカタログを削除する静的メソッド。開いているストアがあるとリジェクトする |
@@ -132,6 +133,8 @@ await snapshot.close();
 
 `icebergSnapshot(version?)` は、取得した時点の Iceberg スナップショットを `IcebergSnapshot` として返す。`version` を指定すると、カタログに保持しているそのバージョンのスナップショットを返す。保持していないバージョンを指定すると `IcebergSnapshotVersionNotFoundError` になる。
 
+`icebergSnapshotAt(timestampMs)` は、メタデータに記録した更新時刻が指定した時刻以前である最も新しいスナップショットを返す。保持しているどの版よりも前の時刻を指定すると `IcebergSnapshotAtNotFoundError` になる。
+
 `IcebergSnapshot` は `Snapshot` を拡張し、次を持つ。
 
 - `segments`: 現在のカタログが参照するセグメントの一覧
@@ -160,6 +163,7 @@ const count = await store.withIcebergSnapshot(async (snapshot) => {
 | `IcebergSnapshotOpenError` | このストアの `icebergSnapshot()` を開いたまま、`commit()` または `compact()` を呼んだ |
 | `UnpublishedSegmentsError` | 未公開のセグメントがあるため、`compact()` を行えなかった |
 | `IcebergSnapshotVersionNotFoundError` | 指定したバージョンのスナップショットをカタログに保持していない |
+| `IcebergSnapshotAtNotFoundError` | 指定した時刻以前のスナップショットをカタログに保持していない |
 | `SchemaMismatchError` | カタログに保存しているスキーマと違うスキーマで、同じテーブルを登録しようとした |
 | `UnsupportedReadError` | `read()` が対応していないテーブルを読もうとした |
 | `UnsupportedIcebergFormatError` | カタログに保存している metadata.json の format version が 3 ではない |

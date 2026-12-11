@@ -38,7 +38,7 @@ Ake (#CC543A) は、ブラウザで動作する [Apache Iceberg](https://iceberg
   - [Semi-structured Types](https://iceberg.apache.org/spec/#semi-structured-types): 半構造化データを variant 型で保存できる
   - [Row Lineage](https://iceberg.apache.org/spec/#row-lineage): 行ごとの一意な行 ID と最終更新のシーケンス番号を保持し、コンパクションでも変えない
   - [Snapshots](https://iceberg.apache.org/spec/#snapshots): テーブルのある時点の状態。読み取りはこの単位で固定される
-  - [Point in Time Reads (Time Travel)](https://iceberg.apache.org/spec/#point-in-time-reads-time-travel): 保持している過去の Snapshot を読める
+  - [Point in Time Reads (Time Travel)](https://iceberg.apache.org/spec/#point-in-time-reads-time-travel): 時刻またはバージョンを指定して、保持している過去の Snapshot を読める
   - [Partition Specs](https://iceberg.apache.org/spec/#partition-specs): データのフィールドからパーティション値を導く定義
   - [Deletion Vectors](https://iceberg.apache.org/spec/#deletion-vectors): データファイルで削除された行の位置を、ビットマップで記録する
   - [Manifests](https://iceberg.apache.org/spec/#manifests): データファイルを列挙し、カラムの統計をスキャンの計画に使える

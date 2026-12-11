@@ -28,7 +28,7 @@ import { parseSealedSegmentPath } from "../segment-path.ts";
 import { Store, openConfiguredStore } from "../store.ts";
 import type { DroppedRows, SegmentInfo, Snapshot, StorageFailure, StoreOptions } from "../store.ts";
 import type { CompactionResult, StartupExpiryCandidates } from "../wasm.ts";
-import { IcebergCatalog, toIcebergCatalogRecord } from "./catalog.ts";
+import { IcebergCatalog, lastUpdatedMsOf, toIcebergCatalogRecord } from "./catalog.ts";
 import type { IcebergCatalogDeleteFile, IcebergCatalogRecord } from "./catalog.ts";
 import { buildCompactionDeletionVectors } from "./compact.ts";
 import { scanForDeletions, writeDeletionVectors } from "./delete.ts";
@@ -167,6 +167,18 @@ export class IcebergSnapshotVersionNotFoundError extends Error {
   constructor(version: number) {
     super(`snapshot version is not found: version=${version}`);
     this.name = "IcebergSnapshotVersionNotFoundError";
+  }
+}
+
+/** 指定した時刻以前のスナップショットが、カタログに残っていない */
+export class IcebergSnapshotAtNotFoundError extends Error {
+  /** 指定した時刻 (エポックミリ秒) */
+  readonly timestampMs: number;
+
+  constructor(timestampMs: number) {
+    super(`snapshot at the given time is not found: timestampMs=${timestampMs}`);
+    this.name = "IcebergSnapshotAtNotFoundError";
+    this.timestampMs = timestampMs;
   }
 }
 
@@ -566,6 +578,29 @@ export class IcebergStore {
       const record = recordAtVersion(versions, version);
       if (record !== undefined) {
         records.set(table, record);
+      }
+    }
+    return records;
+  }
+
+  /**
+   * 指定した時刻以前の最新のカタログレコードを読み込む
+   *
+   * テーブルごとに、メタデータの更新時刻が指定した時刻以前である最も新しい
+   * バージョンを選ぶ。その時刻より後に作られたテーブルは含まれない。
+   */
+  async #loadRecordsAt(timestampMs: number): Promise<Map<string, IcebergCatalogRecord>> {
+    const records = new Map<string, IcebergCatalogRecord>();
+    for (const table of this.#tables.keys()) {
+      const versions = await this.#catalog.listVersions(table);
+      let found: IcebergCatalogRecord | undefined;
+      for (const record of versions) {
+        if (lastUpdatedMsOf(record) <= timestampMs) {
+          found = record;
+        }
+      }
+      if (found !== undefined) {
+        records.set(table, found);
       }
     }
     return records;
@@ -1050,8 +1085,49 @@ export class IcebergStore {
     return this.#openSnapshot(version);
   }
 
+  /**
+   * 指定した時刻以前の最新のスナップショットを返す
+   *
+   * Iceberg のメタデータに書いた更新時刻が、指定した時刻以前である最も新しい
+   * スナップショットを返す。保持しているスナップショットがすべて指定した時刻より
+   * 新しい場合は、[`IcebergSnapshotAtNotFoundError`] になる。
+   */
+  icebergSnapshotAt(timestampMs: number): Promise<IcebergSnapshot> {
+    return this.#openSnapshotAt(timestampMs);
+  }
+
   /** スナップショットを開く。Iceberg の構造を扱う内部の入口 */
-  async #openSnapshot(version?: number): Promise<IcebergSnapshot> {
+  #openSnapshot(version?: number): Promise<IcebergSnapshot> {
+    return this.#openSnapshotWith(async () => {
+      const records = await this.#loadRecords(version);
+      // 登録しているテーブルが 1 つもない場合は、版が存在するかを判断できない
+      if (version !== undefined && records.size === 0 && this.#tables.size > 0) {
+        throw new IcebergSnapshotVersionNotFoundError(version);
+      }
+      return records;
+    });
+  }
+
+  /** 指定した時刻以前の最新のスナップショットを開く */
+  #openSnapshotAt(timestampMs: number): Promise<IcebergSnapshot> {
+    if (!Number.isSafeInteger(timestampMs) || timestampMs < 0) {
+      throw new RangeError(
+        `invalid timestampMs: expected a non-negative safe integer, actual=${timestampMs}`,
+      );
+    }
+    return this.#openSnapshotWith(async () => {
+      const records = await this.#loadRecordsAt(timestampMs);
+      if (records.size === 0 && this.#tables.size > 0) {
+        throw new IcebergSnapshotAtNotFoundError(timestampMs);
+      }
+      return records;
+    });
+  }
+
+  /** レコードを解決してスナップショットを開く */
+  async #openSnapshotWith(
+    resolveRecords: () => Promise<Map<string, IcebergCatalogRecord>>,
+  ): Promise<IcebergSnapshot> {
     if (this.#closed) {
       throw new Error("store is closed");
     }
@@ -1066,14 +1142,10 @@ export class IcebergStore {
       throw error;
     }
     try {
-      const records = await this.#loadRecords(version);
+      const records = await resolveRecords();
       // ストアを閉じ始めた後に新しい読み取りリースが残ると、最後のコミットを妨げる。
       if (this.#closed) {
         throw new Error("store is closed");
-      }
-      // 登録しているテーブルが 1 つもない場合は、版が存在するかを判断できない
-      if (version !== undefined && records.size === 0 && this.#tables.size > 0) {
-        throw new IcebergSnapshotVersionNotFoundError(version);
       }
       const visiblePaths = this.#visiblePathsOf(records);
       const segments = inner.segments.filter(

@@ -181,6 +181,14 @@ test("Iceberg の仮想 FS 読み取りを一通り検証する", async ({ page,
   assert.deepEqual(timeTravel.details["versions"], [1, 2, 3]);
   assert.equal(timeTravel.details["missingVersionError"], "IcebergSnapshotVersionNotFoundError");
 
+  const snapshotAt = scenarioOf(results, "snapshot_at");
+  assertSucceeded(snapshotAt);
+  // 1 回目のコミットの後の時刻では 1 つ、2 回目のコミットの後では 2 つのデータファイルを参照する
+  assert.equal(snapshotAt.details["firstCount"], 1);
+  assert.equal(snapshotAt.details["secondCount"], 2);
+  // 保持しているどのスナップショットよりも前の時刻は、エラーで分かる
+  assert.equal(snapshotAt.details["missingTimeError"], "IcebergSnapshotAtNotFoundError");
+
   const restartTimeTravel = scenarioOf(results, "restart_time_travel");
   assertSucceeded(restartTimeTravel);
   // コンパクションで 1 つになった現在のスナップショットを、開き直しても読める

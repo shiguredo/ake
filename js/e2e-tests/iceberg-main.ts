@@ -12,6 +12,7 @@
 import type { CompactionResult, JsonSchema, Schema, Table } from "@shiguredo/ake";
 import {
   SchemaMismatchError,
+  IcebergSnapshotAtNotFoundError,
   IcebergSnapshotOpenError,
   IcebergSnapshotVersionNotFoundError,
   Store as PublicStore,
@@ -2960,6 +2961,79 @@ async function snapshotTimeTravelScenario(): Promise<Record<string, unknown>> {
   }
 }
 
+/**
+ * 時刻を指定して、その時点のスナップショットを読めるかを確かめるシナリオ
+ *
+ * 2 回に分けてコミットし、1 回目のコミットの後の時刻と、2 回目のコミットの後の時刻を
+ * 指定する。指定した時刻によって、参照するデータファイルの数が変わることを確かめる。
+ * 保持しているどのスナップショットよりも前の時刻を指定した場合は、エラーになる。
+ */
+async function snapshotAtScenario(): Promise<Record<string, unknown>> {
+  const directory = newDirectory("snapshot-at");
+  const store = await IcebergStore.open({
+    directory,
+    autoCommitIntervalMs: 0,
+    autoCompactMinSegments: 0,
+    icebergSnapshotRetentionCount: 3,
+  });
+  try {
+    const table = await store.table(BASIC_TABLE, BASIC_SCHEMA);
+
+    // 1 回目のコミットの後に時刻を控え、2 回目のコミットの時刻と区別できるようにする
+    table.append({ id: 1, value: 1, name: "row1" });
+    await store.commit();
+    await sleep(30);
+    const firstTime = Date.now();
+    await sleep(30);
+
+    table.append({ id: 2, value: 2, name: "row2" });
+    await store.commit();
+    await sleep(30);
+    const secondTime = Date.now();
+
+    const first = await store.icebergSnapshotAt(firstTime);
+    let firstCount: number;
+    try {
+      const record = first.records.get(BASIC_TABLE);
+      if (record === undefined) {
+        throw new Error("指定した時刻のスナップショットにレコードがない");
+      }
+      firstCount = record.dataFiles.length;
+    } finally {
+      await first.close();
+    }
+
+    const second = await store.icebergSnapshotAt(secondTime);
+    let secondCount: number;
+    try {
+      const record = second.records.get(BASIC_TABLE);
+      if (record === undefined) {
+        throw new Error("指定した時刻のスナップショットにレコードがない");
+      }
+      secondCount = record.dataFiles.length;
+    } finally {
+      await second.close();
+    }
+
+    // 保持しているどのスナップショットよりも前の時刻
+    let missingTimeError: string;
+    try {
+      const missing = await store.icebergSnapshotAt(0);
+      await missing.close();
+      missingTimeError = "none";
+    } catch (error) {
+      missingTimeError =
+        error instanceof IcebergSnapshotAtNotFoundError
+          ? "IcebergSnapshotAtNotFoundError"
+          : "unknown";
+    }
+
+    return { firstCount, secondCount, missingTimeError };
+  } finally {
+    await store.close();
+  }
+}
+
 /** シナリオの一覧 */
 const SCENARIOS: readonly {
   readonly name: string;
@@ -2967,6 +3041,7 @@ const SCENARIOS: readonly {
 }[] = [
   { name: "basic", run: basicScenario },
   { name: "snapshot_time_travel", run: snapshotTimeTravelScenario },
+  { name: "snapshot_at", run: snapshotAtScenario },
   { name: "restart_time_travel", run: restartTimeTravelScenario },
   { name: "snapshot_commit_conflict", run: snapshotCommitConflictScenario },
   { name: "schema_mismatch", run: schemaMismatchScenario },

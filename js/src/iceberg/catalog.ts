@@ -209,6 +209,30 @@ export interface IcebergCatalogRecord {
   readonly deleteFiles?: readonly IcebergCatalogDeleteFile[];
 }
 
+/** メタデータの JSON を復号する */
+const metadataDecoder = new TextDecoder();
+
+/**
+ * カタログのレコードから、メタデータを最後に更新した時刻を返す
+ *
+ * Iceberg の表記は `last-updated-ms` であり、そのスナップショットを公開した時刻である。
+ */
+export function lastUpdatedMsOf(record: IcebergCatalogRecord): number {
+  const parsed: unknown = JSON.parse(metadataDecoder.decode(record.metadataBytes));
+  if (typeof parsed !== "object" || parsed === null) {
+    throw new Error(
+      `iceberg metadata is not an object: table=${record.table}, version=${record.version}`,
+    );
+  }
+  const value: unknown = Reflect.get(parsed, "last-updated-ms");
+  if (typeof value !== "number" || !Number.isSafeInteger(value)) {
+    throw new TypeError(
+      `iceberg metadata has no last-updated-ms: table=${record.table}, version=${record.version}`,
+    );
+  }
+  return value;
+}
+
 /** 組み立てた Iceberg テーブルを、IndexedDB に保存する形へ変換する */
 export function toIcebergCatalogRecord(table: IcebergTableData): IcebergCatalogRecord {
   return {

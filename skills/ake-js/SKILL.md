@@ -146,6 +146,7 @@ import type {
 | `store.tables()` | カタログに登録されているテーブルの名前を返す |
 | `store.icebergSnapshotVersions(table)` | カタログに保持している、指定したテーブルのバージョンを古い順に返す |
 | `store.icebergSnapshot(version?)` | スナップショットを取得する。`version` を指定すると、保持しているそのバージョンのスナップショットを返し、保持していなければ `IcebergSnapshotVersionNotFoundError` になる。`segments`、`records`、`getFile(segment)`、`close()` を持つ。DuckDB-Wasm へ渡す場合など、Iceberg の構造を扱うときだけ使う |
+| `store.icebergSnapshotAt(timestampMs)` | 指定した時刻以前の最新のスナップショットを取得する。保持しているどの版よりも前の時刻を指定すると `IcebergSnapshotAtNotFoundError` になる |
 | `store.withIcebergSnapshot(operation)` | スナップショットを開いてコールバックへ渡し、終了時に必ず閉じる。コールバックが例外を投げても閉じる。`close()` の呼び忘れを避けたいときに使う |
 | `store.read(table)` | 現在のカタログが参照する行を返す。削除ベクターの位置の行は除く。通常の読み取りにはこれを使う |
 | `store.deleteWhere(table, predicate)` | 述語に一致する行を削除し、削除した行数を返す。スカラーカラムのテーブルと、JSON テーブルの型付きカラムを対象にする |
@@ -154,7 +155,7 @@ import type {
 | `store.onStorageError` | ストレージの I/O に失敗したときに呼ばれる関数を設定する。容量不足は `name` が `QuotaExceededError` になる |
 | `store.droppedRows` | 保存できずに捨てた行の数を返す |
 | `store.close()` | ストアを閉じる。最後のタブは排他の解放を待つ。保存されていないデータは閉じる前に公開する |
-| `IcebergSnapshotOpenError` / `UnpublishedSegmentsError` / `IcebergSnapshotVersionNotFoundError` / `SchemaMismatchError` / `UnsupportedIcebergFormatError` | 呼び出し側が判別できるエラーである。`instanceof` で判定する。`UnsupportedIcebergFormatError` は、カタログの metadata.json が v3 ではないことを表す |
+| `IcebergSnapshotOpenError` / `UnpublishedSegmentsError` / `IcebergSnapshotVersionNotFoundError` / `IcebergSnapshotAtNotFoundError` / `SchemaMismatchError` / `UnsupportedIcebergFormatError` | 呼び出し側が判別できるエラーである。`instanceof` で判定する。`UnsupportedIcebergFormatError` は、カタログの metadata.json が v3 ではないことを表す |
 | `table.append(row)` | 行を 1 つ追加する |
 | `table.appendBatch(batch)` | カラム単位の値の並びとして、複数の行をまとめて追加する |
 | `table.flush()` | メインスレッドに溜まっている行を、すぐにワーカーへ送る |
