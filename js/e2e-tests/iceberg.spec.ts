@@ -8,6 +8,13 @@ import assert from "node:assert/strict";
 import { test } from "./fixtures.ts";
 import type { ScenarioResult } from "./iceberg-main.ts";
 
+/** 値が数値の配列なら、数値だけを取り出す */
+function numbersOf(value: unknown): number[] {
+  return Array.isArray(value)
+    ? value.filter((entry): entry is number => typeof entry === "number")
+    : [];
+}
+
 /** シナリオの結果から、指定した名前のものを取り出す */
 function scenarioOf(results: readonly ScenarioResult[], name: string): ScenarioResult {
   const result = results.find((candidate) => candidate.name === name);
@@ -243,6 +250,21 @@ test("Iceberg の仮想 FS 読み取りを一通り検証する", async ({ page,
   // フィルタ付きの読み取りは、一致する行だけを返す
   assert.equal(schemaEvolution.details["filteredCount"], 5);
   assert.deepEqual(schemaEvolution.details["streamedIds"], [5]);
+  // カラム追加で schema ID が変わり、保持するスナップショットのスキーマも metadata に残る
+  const {
+    schemaIds: schemaIdsValue,
+    historySchemaIds: historySchemaIdsValue,
+    currentSchemaId,
+  } = schemaEvolution.details;
+  const schemaIds = numbersOf(schemaIdsValue);
+  const historySchemaIds = numbersOf(historySchemaIdsValue);
+  assert.equal(typeof currentSchemaId, "number");
+  assert.ok(schemaIds.length >= 2, "前の版のスキーマが残っていない");
+  assert.ok(historySchemaIds.length > 0);
+  for (const id of historySchemaIds) {
+    assert.ok(schemaIds.includes(id), `スナップショットの schema ID が schemas にない: id=${id}`);
+  }
+  assert.ok(schemaIds.includes(Number(currentSchemaId)), "現在のスキーマが schemas にない");
 
   const deletionVector = scenarioOf(results, "deletion_vector");
   assertSucceeded(deletionVector);
@@ -442,7 +464,7 @@ test("Iceberg の仮想 FS 読み取りを一通り検証する", async ({ page,
   assert.equal(format.details["partitionFields"], 1);
   assert.equal(format.details["partitionFieldName"], "_ake_partition_start_ms");
   assert.equal(format.details["partitionTransform"], "identity");
-  assert.equal(format.details["partitionSourceId"], 4);
+  assert.equal(format.details["partitionSourceId"], 1_000_000);
   assert.equal(format.details["partitionFieldId"], 1000);
   // manifest の partition 値が列として読める
   assert.equal(format.details["partitionQueryError"], "");
@@ -451,8 +473,8 @@ test("Iceberg の仮想 FS 読み取りを一通り検証する", async ({ page,
   assert.equal(format.details["hasNameMapping"], true);
   assert.match(String(format.details["variantError"]), /invalid column type/u);
   // Parquet のスキーマ要素にも Iceberg と同じ field ID が書かれている。
-  // パーティションのカラムは、ユーザーのカラムの後ろの field ID 4 になる
-  assert.deepEqual(format.details["fieldIds"], [1, 2, 3, 4]);
+  // パーティション用のカラムの field ID は、カラムの追加で変わらないよう固定である
+  assert.deepEqual(format.details["fieldIds"], [1, 2, 3, 1_000_000]);
   assert.deepEqual(format.details["fieldNames"], [
     "id",
     "value",

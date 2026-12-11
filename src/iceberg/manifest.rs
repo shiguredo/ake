@@ -314,6 +314,7 @@ pub(crate) fn write_manifest(
     partition_fields: &str,
     content: &str,
     files: &[ManifestDataFile<'_>],
+    schema_id: i32,
     sync: &[u8; 16],
 ) -> Vec<u8> {
     let records: Vec<Vec<u8>> = files.iter().map(write_manifest_entry).collect();
@@ -321,8 +322,8 @@ pub(crate) fn write_manifest(
         schema: MANIFEST_ENTRY_SCHEMA,
         metadata: &[
             ("schema", schema),
-            // この manifest を書いたスキーマの ID。Ake はスキーマを進化させない
-            ("schema-id", "0"),
+            // この manifest を書いたスキーマの ID
+            ("schema-id", &schema_id.to_string()),
             ("partition-spec", partition_fields),
             ("partition-spec-id", "0"),
             // Ake は Iceberg v3 のテーブルだけを書く
@@ -610,7 +611,7 @@ mod tests {
 
     /// manifest を 1 つ組み立てる。
     fn manifest_of(files: &[ManifestDataFile<'_>]) -> Vec<u8> {
-        write_manifest(EMPTY_SCHEMA, PARTITION_FIELDS, "data", files, &SYNC)
+        write_manifest(EMPTY_SCHEMA, PARTITION_FIELDS, "data", files, 0, &SYNC)
     }
 
     /// manifest のエントリー 1 つを読む。
@@ -1136,7 +1137,7 @@ mod tests {
         file.referenced_data_file = Some("opfs://ake/data.parquet");
         file.content_offset = Some(4);
         file.content_size_in_bytes = Some(50);
-        let bytes = write_manifest(EMPTY_SCHEMA, PARTITION_FIELDS, "deletes", &[file], &SYNC);
+        let bytes = write_manifest(EMPTY_SCHEMA, PARTITION_FIELDS, "deletes", &[file], 0, &SYNC);
         let entries = read_entries(&bytes);
         assert_eq!(entries[0].content, 1);
         assert_eq!(entries[0].file_format, "puffin");

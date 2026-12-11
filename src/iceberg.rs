@@ -326,7 +326,18 @@ pub fn build_snapshot(input: &SnapshotInput<'_>) -> Result<SnapshotArtifacts, St
         Operation::Replace => {}
     }
 
+    let schema_id = schema::schema_id(input.fields);
     let schema = schema::schema_json(input.fields);
+    // 保持するスナップショットが使ったスキーマも、読めるように metadata へ残す
+    let mut history_schemas: Vec<String> = Vec::new();
+    for entry in input.history {
+        if !entry.schema_fields.is_empty() {
+            let text = schema::schema_json(&entry.schema_fields);
+            if !history_schemas.iter().any(|existing| existing == &text) {
+                history_schemas.push(text);
+            }
+        }
+    }
     let partition_fields = schema::partition_fields_json(input.fields);
     let name_mapping = schema::name_mapping_json(input.fields);
     let manifest = manifest::write_manifest(
@@ -334,6 +345,7 @@ pub fn build_snapshot(input: &SnapshotInput<'_>) -> Result<SnapshotArtifacts, St
         &partition_fields,
         "data",
         &manifest_files,
+        schema_id,
         &input.sync_markers[0],
     );
     let mut manifest_entries = alloc::vec![ManifestListEntry {
@@ -434,6 +446,7 @@ pub fn build_snapshot(input: &SnapshotInput<'_>) -> Result<SnapshotArtifacts, St
             &partition_fields,
             "deletes",
             &manifest_files,
+            schema_id,
             &input.sync_markers[0],
         );
         manifest_entries.push(ManifestListEntry {
@@ -474,8 +487,10 @@ pub fn build_snapshot(input: &SnapshotInput<'_>) -> Result<SnapshotArtifacts, St
             added_rows: next_row_id - input.next_row_id,
             next_row_id,
             manifest_list_path: &manifest_list_path,
-            last_column_id: input.fields.len() + 1,
+            last_column_id: schema::PARTITION_COLUMN_ID as usize,
+            schema_id,
             operation: input.operation.as_str(),
+            history_schemas: &history_schemas,
             added,
             // 置き換えでも、実際に外したファイルの集計を summary に書く
             deleted,

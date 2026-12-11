@@ -307,6 +307,8 @@ fn parse_history(entry: JsonValue<'_, '_>) -> Result<SnapshotHistoryEntry, JsonP
         first_row_id: optional(entry, "firstRowId")?.unwrap_or(0),
         added_rows: optional(entry, "addedRows")?.unwrap_or(0),
         summary: get(entry, "summary")?,
+        schema_id: optional(entry, "schemaId")?.unwrap_or(0),
+        schema_fields: Vec::new(),
     })
 }
 

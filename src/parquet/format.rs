@@ -942,30 +942,21 @@ fn build_schema(elements: &[SchemaElement]) -> Result<Schema, Error> {
         .ok_or_else(|| invalid("schema root has no child count"))?;
 
     let mut fields = Vec::new();
+    let mut seen_field_ids = alloc::collections::BTreeSet::new();
     for _ in 0..columns {
         let Some((element, tail)) = rest.split_first() else {
             return Err(invalid("schema has fewer elements than its child count"));
         };
         rest = tail;
         if let Some(field_id) = element.field_id {
-            // Ake はユーザーのカラムの並びの 1 始まりを、そのまま field ID にしている。
-            // 行リネージの予約カラムだけは、末尾に予約 ID で置くことを許す。Iceberg の
-            // スキーマの field ID と食い違う、ほかのカラムは解釈しない
-            let position = to_i32(fields.len() + 1);
-            let lineage = matches!(
-                (field_id, element.name.as_str()),
-                (
-                    crate::row_lineage::ROW_ID_FIELD_ID,
-                    crate::row_lineage::ROW_ID
-                ) | (
-                    crate::row_lineage::LAST_UPDATED_SEQUENCE_NUMBER_FIELD_ID,
-                    crate::row_lineage::LAST_UPDATED_SEQUENCE_NUMBER
-                )
-            );
-            if field_id != position && !lineage {
-                return Err(invalid(
-                    "schema field id does not match the column position",
-                ));
+            // Ake はユーザーのカラムの並びの 1 始まりを field ID にする。パーティション用の
+            // カラムと行リネージの予約カラムは、並びの位置とは違う固定の ID を持つ。
+            // ID の重複は、すべてのカラムを読んだ後に確かめる
+            if field_id <= 0 {
+                return Err(invalid("schema field id must be positive"));
+            }
+            if !seen_field_ids.insert(field_id) {
+                return Err(invalid("schema field ids are not unique"));
             }
         }
         let nullable = nullable(element)?;
@@ -1004,15 +995,12 @@ fn build_schema(elements: &[SchemaElement]) -> Result<Schema, Error> {
         } else {
             Field::new(element.name.as_str(), data_type)
         };
-        // 通常のカラムの field ID は並び順で決まるため、読み戻した Schema には残さない。
-        // 行リネージの予約カラムだけは、位置ではなく ID で識別するため残す。
+        // 並びの位置と同じ field ID は、並び順から決まるため Schema に残さない。
+        // パーティション用のカラムと行リネージの予約カラムは、位置とは違う固定の ID を
+        // 持つため残す
+        let position = to_i32(fields.len() + 1);
         fields.push(match element.field_id {
-            Some(field_id)
-                if field_id == crate::row_lineage::ROW_ID_FIELD_ID
-                    || field_id == crate::row_lineage::LAST_UPDATED_SEQUENCE_NUMBER_FIELD_ID =>
-            {
-                field.with_field_id(field_id)
-            }
+            Some(field_id) if field_id != position => field.with_field_id(field_id),
             _ => field,
         });
     }
@@ -1516,29 +1504,34 @@ mod tests {
         }
     }
 
-    /// カラムの field ID は、並びの位置と一致していなければならない。
+    /// カラムの field ID は、位置と違っても読む。ただし正で、重複してはならない。
     #[test]
-    fn schema_field_ids_must_match_the_column_positions() {
-        // 並びと同じ field ID は受け付ける
+    fn schema_field_ids_are_read_and_must_be_unique() {
+        // 並びと違う field ID も読める。パーティション用のカラムは固定の ID を持つ
         let elements = vec![
             root(2),
             int32_column("a", Some(1)),
-            int32_column("b", Some(2)),
+            int32_column("b", Some(1_000_000)),
         ];
         let schema = build_schema(&elements).expect("読める");
-        assert_eq!(schema.fields().len(), 2);
+        assert_eq!(schema.fields()[1].field_id(), Some(1_000_000));
 
-        // 位置と違う field ID は、Iceberg のスキーマと食い違うため拒否する
+        // field ID の重複は拒否する
         let elements = vec![
             root(2),
-            int32_column("a", Some(2)),
+            int32_column("a", Some(1)),
             int32_column("b", Some(1)),
         ];
         assert_eq!(
             build_schema(&elements),
-            Err(invalid(
-                "schema field id does not match the column position"
-            ))
+            Err(invalid("schema field ids are not unique"))
+        );
+
+        // 正でない field ID は拒否する
+        let elements = vec![root(1), int32_column("a", Some(0))];
+        assert_eq!(
+            build_schema(&elements),
+            Err(invalid("schema field id must be positive"))
         );
 
         // field ID がないファイルは、並びの位置で対応付けて読む

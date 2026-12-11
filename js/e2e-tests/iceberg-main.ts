@@ -91,6 +91,54 @@ const METRICS_SCHEMA = {
   amount: "int64",
 } as const;
 
+/** metadata から読み取った、スキーマの ID の概要 */
+interface SchemaSummary {
+  readonly schemaCount: number;
+  readonly currentSchemaId: number;
+  readonly schemaIds: readonly number[];
+  readonly historySchemaIds: readonly number[];
+}
+
+/** metadata から、スキーマの ID と、履歴のスナップショットが使ったスキーマ ID を読む */
+function schemasOfMetadata(metadataBytes: Uint8Array): SchemaSummary {
+  const schemaIds: number[] = [];
+  const historySchemaIds: number[] = [];
+  let schemaCount = -1;
+  let currentSchemaId = -1;
+  const metadata: unknown = JSON.parse(new TextDecoder().decode(metadataBytes));
+  if (typeof metadata !== "object" || metadata === null) {
+    return { schemaCount, currentSchemaId, schemaIds, historySchemaIds };
+  }
+  const schemas: unknown = Reflect.get(metadata, "schemas");
+  if (Array.isArray(schemas)) {
+    schemaCount = schemas.length;
+    for (const schema of schemas) {
+      if (typeof schema === "object" && schema !== null) {
+        const id: unknown = Reflect.get(schema, "schema-id");
+        if (typeof id === "number") {
+          schemaIds.push(id);
+        }
+      }
+    }
+  }
+  const current: unknown = Reflect.get(metadata, "current-schema-id");
+  if (typeof current === "number") {
+    currentSchemaId = current;
+  }
+  const snapshots: unknown = Reflect.get(metadata, "snapshots");
+  if (Array.isArray(snapshots)) {
+    for (const entry of snapshots) {
+      if (typeof entry === "object" && entry !== null) {
+        const id: unknown = Reflect.get(entry, "schema-id");
+        if (typeof id === "number") {
+          historySchemaIds.push(id);
+        }
+      }
+    }
+  }
+  return { schemaCount, currentSchemaId, schemaIds, historySchemaIds };
+}
+
 /** 実験ごとに一意なストアのディレクトリ名を作る */
 function newDirectory(prefix: string): string {
   return `iceberg-${prefix}-${crypto.randomUUID()}`;
@@ -1672,7 +1720,11 @@ async function deletionVectorScenario(): Promise<Record<string, unknown>> {
 /** 末尾にカラムを追加できるかを確かめるシナリオ */
 async function schemaEvolutionScenario(): Promise<Record<string, unknown>> {
   const directory = newDirectory("schema-evolution");
-  const store = await IcebergStore.open({ directory, autoCommitIntervalMs: 0 });
+  const store = await IcebergStore.open({
+    directory,
+    autoCommitIntervalMs: 0,
+    icebergSnapshotRetentionCount: 5,
+  });
   try {
     const table = await store.table(BASIC_TABLE, BASIC_SCHEMA);
     table.append({ id: 1, value: 1, name: "one" });
@@ -1715,11 +1767,19 @@ async function schemaEvolutionScenario(): Promise<Record<string, unknown>> {
     let regions: number;
     let levels: number;
     let levelSum: number;
+    let schemaSummary: SchemaSummary = {
+      schemaCount: -1,
+      currentSchemaId: -1,
+      schemaIds: [],
+      historySchemaIds: [],
+    };
     try {
       const record = snapshot.records.get(BASIC_TABLE);
       if (record === undefined) {
         throw new Error("catalog record is missing");
       }
+      // カラムを追加した版の metadata は、前の版のスキーマも残す
+      schemaSummary = schemasOfMetadata(record.metadataBytes);
       const built = await buildIcebergTable({
         directory,
         table: BASIC_TABLE,
@@ -1752,6 +1812,7 @@ async function schemaEvolutionScenario(): Promise<Record<string, unknown>> {
       newLevel: valueOf(5, "level"),
       filteredCount: filtered.length,
       streamedIds,
+      ...schemaSummary,
     };
   } finally {
     await store.close();

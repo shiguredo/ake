@@ -38,6 +38,12 @@ pub struct SnapshotHistoryEntry {
     pub added_rows: i64,
     /// スナップショットの summary。値はすべて文字列である。
     pub summary: BTreeMap<String, String>,
+    /// このスナップショットが使ったスキーマの ID。
+    pub schema_id: i64,
+    /// このスナップショットが使ったスキーマの、ユーザーのカラム定義。
+    ///
+    /// 保持する版の metadata から読み直したときに、`schemas` を組み直すために使う。
+    pub schema_fields: Vec<Field>,
 }
 
 /// 過去の metadata.json の履歴 1 つ分。
@@ -89,8 +95,12 @@ pub(crate) struct MetadataInput<'a> {
     pub(crate) manifest_list_path: &'a str,
     /// パーティション用のカラムを含む、最後の field ID。
     pub(crate) last_column_id: usize,
+    /// 現在のスキーマの ID。
+    pub(crate) schema_id: i32,
     /// このスナップショットの操作。`append`、`replace`、`delete` のいずれか。
     pub(crate) operation: &'static str,
+    /// 保持するスナップショットが使ったスキーマの JSON。古い順に並べる。
+    pub(crate) history_schemas: &'a [String],
     /// このスナップショットで追加したファイルの集計。
     pub(crate) added: FileTotals,
     /// このスナップショットで外したファイルの集計。
@@ -196,11 +206,19 @@ pub(crate) fn write_metadata(
             o.member(
                 "schemas",
                 nojson::array(|a| {
+                    for history_schema in input.history_schemas {
+                        if history_schema.as_str() != schema_json {
+                            // 生成済みの JSON を、そのまま値として埋め込む
+                            let parsed = RawJson::parse(history_schema)
+                                .expect("never fails: generated schema JSON");
+                            a.element(&parsed)?;
+                        }
+                    }
                     a.element(&schema)?;
                     Ok(())
                 }),
             )?;
-            o.member("current-schema-id", 0)?;
+            o.member("current-schema-id", input.schema_id)?;
             o.member(
                 "partition-specs",
                 nojson::array(|a| {
@@ -229,7 +247,7 @@ pub(crate) fn write_metadata(
                             s.member("added-rows", entry.added_rows)?;
                             s.member("summary", &entry.summary)?;
                             s.member("manifest-list", entry.manifest_list_path.as_str())?;
-                            s.member("schema-id", 0)
+                            s.member("schema-id", entry.schema_id)
                         }))?;
                     }
                     a.element(nojson::object(|s| {
@@ -243,7 +261,7 @@ pub(crate) fn write_metadata(
                         s.member("added-rows", input.added_rows)?;
                         s.member("summary", &summary)?;
                         s.member("manifest-list", input.manifest_list_path)?;
-                        s.member("schema-id", 0)
+                        s.member("schema-id", input.schema_id)
                     }))
                 }),
             )?;
@@ -486,6 +504,26 @@ pub fn read_history(
         nullable_i64(snapshot, "first-row-id", "iceberg snapshot")?.unwrap_or_default();
     let added_rows = nullable_i64(snapshot, "added-rows", "iceberg snapshot")?.unwrap_or_default();
     let summary = string_map(snapshot, "summary", "iceberg snapshot")?;
+    let schema_id: i64 = required(snapshot, "schema-id", "iceberg snapshot")?;
+    // このスナップショットが使ったスキーマを、metadata の schemas から探す
+    let schemas: Vec<RawJsonValue<'_, '_>> = required(root, "schemas", "iceberg metadata")?;
+    let schema = schemas
+        .into_iter()
+        .find(|schema| {
+            let id: Option<i64> = optional(*schema, "schema-id", "iceberg metadata")
+                .ok()
+                .flatten();
+            id == Some(schema_id)
+        })
+        .ok_or_else(|| {
+            format!("invalid iceberg metadata: schema is missing: schema-id={schema_id}")
+        })?;
+    let fields_value = schema
+        .to_member("fields")
+        .map_err(|error| format!("invalid iceberg metadata: {error}"))?
+        .required()
+        .map_err(|error| format!("invalid iceberg metadata: {error}"))?;
+    let schema_fields = parse_fields(fields_value)?;
     let last_updated_ms: i64 = required(root, "last-updated-ms", "iceberg metadata")?;
     Ok((
         SnapshotHistoryEntry {
@@ -496,6 +534,8 @@ pub fn read_history(
             first_row_id,
             added_rows,
             summary,
+            schema_id,
+            schema_fields,
         },
         MetadataLogEntry {
             timestamp_ms: last_updated_ms,
@@ -536,7 +576,9 @@ mod tests {
             next_row_id: 7,
             manifest_list_path: "opfs://ake/tables/events/metadata/snap-99.avro",
             last_column_id: 2,
+            schema_id: 0,
             operation: "append",
+            history_schemas: &[],
             added: FileTotals {
                 files: 1,
                 rows: 2,
@@ -567,6 +609,8 @@ mod tests {
             first_row_id: id * 10,
             added_rows: 1,
             summary,
+            schema_id: 0,
+            schema_fields: Vec::new(),
         }
     }
 
@@ -693,7 +737,7 @@ mod tests {
     /// 書き出した metadata から、次の版に必要な値と履歴を読み直せる。
     #[test]
     fn read_previous_and_history_round_trip() {
-        let history = vec![history(2)];
+        let mut history = vec![history(2)];
         let log = vec![MetadataLogEntry {
             timestamp_ms: 1_700_000_000_000,
             metadata_path: String::from("opfs://ake/tables/events/metadata/v1.metadata.json"),
@@ -702,8 +746,11 @@ mod tests {
             Field::new("id", DataType::Int64),
             Field::nullable("label", DataType::String),
         ];
+        history[0].schema_id = i64::from(crate::iceberg::schema::schema_id(&fields));
+        let mut metadata_input = input(&history, &log);
+        metadata_input.schema_id = crate::iceberg::schema::schema_id(&fields);
         let bytes = write_metadata(
-            &input(&history, &log),
+            &metadata_input,
             &crate::iceberg::schema::schema_json(&fields),
             &crate::iceberg::schema::partition_fields_json(&fields),
             &crate::iceberg::schema::name_mapping_json(&fields),
@@ -745,6 +792,7 @@ mod tests {
             Field::nullable("label", DataType::String),
         ];
         let mut input = input(&[], &[]);
+        input.schema_id = crate::iceberg::schema::schema_id(&fields);
         input.next_row_id = 9_007_199_254_740_993;
         let bytes = write_metadata(
             &input,
@@ -764,7 +812,7 @@ mod tests {
     /// 履歴の row ID が null や欠落でも 0 として読み、summary は文字列だけを残す。
     #[test]
     fn read_history_tolerates_missing_row_ids_and_non_string_summary_values() {
-        let text = r#"{"format-version":3,"last-updated-ms":5,"snapshots":[{"sequence-number":2,"snapshot-id":10,"timestamp-ms":3,"first-row-id":null,"added-rows":null,"manifest-list":"opfs://ake/x.avro","summary":{"operation":"append","ignored":7,"missing":null}}]}"#;
+        let text = r#"{"format-version":3,"last-updated-ms":5,"schemas":[{"type":"struct","schema-id":0,"fields":[{"id":1,"name":"id","required":true,"type":"long"},{"id":1000000,"name":"_ake_partition_start_ms","required":false,"type":"long"}]}],"snapshots":[{"sequence-number":2,"snapshot-id":10,"timestamp-ms":3,"first-row-id":null,"added-rows":null,"manifest-list":"opfs://ake/x.avro","summary":{"operation":"append","ignored":7,"missing":null},"schema-id":0}]}"#;
         let (snapshot, metadata_log) =
             read_history(text, "opfs://ake/x.avro", "opfs://ake/v1.metadata.json")
                 .expect("欠落した値があっても読める");

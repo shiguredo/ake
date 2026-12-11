@@ -2,8 +2,10 @@
 //!
 //! 根拠: Apache Iceberg Table Spec の "Schemas and Data Types" 節と "Partitioning" 節。
 //! バージョン 3 のテーブルだけを扱い、カラムの並び順をそのまま field ID にする。
-//! Ake はスキーマを進化させないため、ID の割り当て直しは行わない。仕様はバージョン付きだが、
-//! 将来変更される可能性はある。
+//! Ake はカラムを末尾に追加するだけなので、既存のカラムの field ID は変わらない。
+//! パーティション用のカラムの field ID は固定し、カラムの追加で変わらないようにする。
+//! スキーマの内容が変わると schema ID も変わる。仕様はバージョン付きだが、将来変更される
+//! 可能性はある。
 //!
 //! パーティションは受け付けた時刻の開始位置を表す `_ake_partition_start_ms` の identity
 //! partition である。ユーザーのカラムの後ろに、パーティション用のカラムを 1 つ足す。
@@ -21,6 +23,11 @@ pub(crate) const PARTITION_COLUMN_NAME: &str = "_ake_partition_start_ms";
 
 /// パーティション自体の field ID。partition spec の field ID と揃える。
 pub(crate) const PARTITION_FIELD_ID: i32 = 1000;
+
+/// パーティション用のカラムの field ID。
+///
+/// カラムを追加しても変わらないよう、ユーザーのカラムと重ならない大きな値にする。
+pub(crate) const PARTITION_COLUMN_ID: i32 = 1_000_000;
 
 /// Iceberg のデータ型の名前を返す。
 fn iceberg_type_name(data_type: DataType) -> &'static str {
@@ -53,14 +60,37 @@ fn parquet_data_type(name: &str) -> Option<DataType> {
     }
 }
 
-/// ユーザーのカラム定義と、パーティション用のカラムを並べた Iceberg のスキーマを作る。
+/// スキーマの内容から、テーブル内で一意な schema ID を作る。
 ///
-/// パーティション用のカラムは、ユーザーのカラムの後ろに field ID を続けて置く。
+/// 同じスキーマからは同じ ID を作る。カラムを追加すると ID が変わるため、過去の版の
+/// metadata.json と混ざらない。ハッシュを使うため、ID の順序に意味はない。
+pub(crate) fn schema_id(fields: &[Field]) -> i32 {
+    fn mix(mut hash: u32, bytes: &[u8]) -> u32 {
+        for byte in bytes {
+            hash ^= u32::from(*byte);
+            hash = hash.wrapping_mul(0x0100_0193);
+        }
+        hash
+    }
+    let mut hash: u32 = 0x811c_9dc5;
+    for field in fields {
+        hash = mix(hash, field.name().as_bytes());
+        hash = mix(hash, iceberg_type_name(field.data_type()).as_bytes());
+        hash = mix(hash, &[u8::from(field.is_nullable())]);
+    }
+    hash = mix(hash, PARTITION_COLUMN_NAME.as_bytes());
+    // 0 は未設定と区別しにくいため使わない
+    let id = (hash & 0x7fff_ffff) as i32;
+    if id == 0 { 1 } else { id }
+}
+
+/// ユーザーのカラム定義と、パーティション用のカラムを並べた Iceberg のスキーマを作る。
 pub(crate) fn schema_json(fields: &[Field]) -> String {
+    let schema_id = schema_id(fields);
     nojson::json(|f| {
         f.object(|o| {
             o.member("type", "struct")?;
-            o.member("schema-id", 0)?;
+            o.member("schema-id", schema_id)?;
             o.member(
                 "fields",
                 nojson::array(|a| {
@@ -73,7 +103,7 @@ pub(crate) fn schema_json(fields: &[Field]) -> String {
                         }))?;
                     }
                     a.element(nojson::object(|f| {
-                        f.member("id", fields.len() + 1)?;
+                        f.member("id", PARTITION_COLUMN_ID)?;
                         f.member("name", PARTITION_COLUMN_NAME)?;
                         f.member("required", false)?;
                         f.member("type", "long")
@@ -86,11 +116,11 @@ pub(crate) fn schema_json(fields: &[Field]) -> String {
 }
 
 /// manifest のヘッダーに書く、partition spec の fields 配列を作る。
-pub(crate) fn partition_fields_json(fields: &[Field]) -> String {
+pub(crate) fn partition_fields_json(_fields: &[Field]) -> String {
     nojson::json(|f| {
         f.array(|a| {
             a.element(nojson::object(|o| {
-                o.member("source-id", fields.len() + 1)?;
+                o.member("source-id", PARTITION_COLUMN_ID)?;
                 o.member("field-id", PARTITION_FIELD_ID)?;
                 o.member("name", PARTITION_COLUMN_NAME)?;
                 o.member("transform", "identity")
@@ -114,7 +144,7 @@ pub(crate) fn name_mapping_json(fields: &[Field]) -> String {
                 }))?;
             }
             a.element(nojson::object(|o| {
-                o.member("field-id", fields.len() + 1)?;
+                o.member("field-id", PARTITION_COLUMN_ID)?;
                 o.member(
                     "names",
                     nojson::array(|names| names.element(PARTITION_COLUMN_NAME)),
@@ -146,7 +176,7 @@ pub(crate) fn parse_fields(fields: RawJsonValue<'_, '_>) -> Result<Vec<Field>, S
         ));
     }
     let partition_id: i64 = required(*partition, "id")?;
-    if partition_id != i64::try_from(user_fields.len() + 1).map_err(text_error)? {
+    if partition_id != i64::from(PARTITION_COLUMN_ID) {
         return Err(format!(
             "invalid iceberg schema: the partition column has an unexpected field id: actual={partition_id}"
         ));
@@ -201,9 +231,11 @@ fn text_error(error: impl core::fmt::Display) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        PARTITION_COLUMN_NAME, name_mapping_json, parse_fields, partition_fields_json, schema_json,
+        PARTITION_COLUMN_ID, PARTITION_COLUMN_NAME, name_mapping_json, parse_fields,
+        partition_fields_json, schema_id, schema_json,
     };
     use crate::parquet::schema::{DataType, Field};
+    use alloc::format;
     use alloc::vec;
     use alloc::vec::Vec;
     use nojson::RawJson;
@@ -221,8 +253,21 @@ mod tests {
         let schema = schema_json(&user_fields());
         assert_eq!(
             schema,
-            "{\"type\":\"struct\",\"schema-id\":0,\"fields\":[{\"id\":1,\"name\":\"id\",\"required\":true,\"type\":\"int\"},{\"id\":2,\"name\":\"label\",\"required\":false,\"type\":\"string\"},{\"id\":3,\"name\":\"_ake_partition_start_ms\",\"required\":false,\"type\":\"long\"}]}"
+            format!(
+                "{{\"type\":\"struct\",\"schema-id\":{},\"fields\":[{{\"id\":1,\"name\":\"id\",\"required\":true,\"type\":\"int\"}},{{\"id\":2,\"name\":\"label\",\"required\":false,\"type\":\"string\"}},{{\"id\":{PARTITION_COLUMN_ID},\"name\":\"_ake_partition_start_ms\",\"required\":false,\"type\":\"long\"}}]}}",
+                schema_id(&user_fields())
+            )
         );
+    }
+
+    /// スキーマの内容が変わると schema ID も変わる。
+    #[test]
+    fn schema_id_changes_when_a_column_is_added() {
+        let base = user_fields();
+        let mut extended = base.clone();
+        extended.push(Field::new("extra", DataType::Int32));
+        assert_eq!(schema_id(&base), schema_id(&user_fields()));
+        assert_ne!(schema_id(&base), schema_id(&extended));
     }
 
     /// パーティションの field ID と変換は固定である。
@@ -230,7 +275,9 @@ mod tests {
     fn partition_fields_use_identity_transform() {
         assert_eq!(
             partition_fields_json(&user_fields()),
-            "[{\"source-id\":3,\"field-id\":1000,\"name\":\"_ake_partition_start_ms\",\"transform\":\"identity\"}]"
+            format!(
+                "[{{\"source-id\":{PARTITION_COLUMN_ID},\"field-id\":1000,\"name\":\"_ake_partition_start_ms\",\"transform\":\"identity\"}}]"
+            )
         );
     }
 
@@ -239,7 +286,9 @@ mod tests {
     fn name_mapping_lists_every_column() {
         assert_eq!(
             name_mapping_json(&user_fields()),
-            "[{\"field-id\":1,\"names\":[\"id\"]},{\"field-id\":2,\"names\":[\"label\"]},{\"field-id\":3,\"names\":[\"_ake_partition_start_ms\"]}]"
+            format!(
+                "[{{\"field-id\":1,\"names\":[\"id\"]}},{{\"field-id\":2,\"names\":[\"label\"]}},{{\"field-id\":{PARTITION_COLUMN_ID},\"names\":[\"_ake_partition_start_ms\"]}}]"
+            )
         );
     }
 

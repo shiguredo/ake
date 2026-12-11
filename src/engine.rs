@@ -150,7 +150,10 @@ pub const PARTITION_START_COLUMN: &str = "_ake_partition_start_ms";
 /// カラムの位置が Iceberg の field ID になるため、末尾に置く必要がある。
 fn storage_schema(schema: &Schema) -> Schema {
     let mut fields = schema.fields().to_vec();
-    fields.push(Field::nullable(PARTITION_START_COLUMN, DataType::Int64));
+    fields.push(
+        Field::nullable(PARTITION_START_COLUMN, DataType::Int64)
+            .with_field_id(crate::iceberg::schema::PARTITION_COLUMN_ID),
+    );
     Schema::new(fields).expect("never fails: the partition column is reserved")
 }
 
