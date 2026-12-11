@@ -676,6 +676,39 @@ mod tests {
             .try_into()
             .expect("整数である");
         assert_eq!(next_row_id, 5);
+        // Ake は並び順を指定しない。Iceberg v3 の既定の sort order だけを書く
+        let default_sort_order_id: i64 = root
+            .to_member("default-sort-order-id")
+            .expect("default-sort-order-id がある")
+            .required()
+            .expect("default-sort-order-id は必須である")
+            .try_into()
+            .expect("整数である");
+        assert_eq!(default_sort_order_id, 0);
+        let sort_orders: Vec<::nojson::RawJsonValue<'_, '_>> = root
+            .to_member("sort-orders")
+            .expect("sort-orders がある")
+            .required()
+            .expect("sort-orders は必須である")
+            .try_into()
+            .expect("配列である");
+        assert_eq!(sort_orders.len(), 1);
+        let order_id: i64 = sort_orders[0]
+            .to_member("order-id")
+            .expect("order-id がある")
+            .required()
+            .expect("order-id は必須である")
+            .try_into()
+            .expect("整数である");
+        assert_eq!(order_id, 0);
+        let sort_fields: Vec<::nojson::RawJsonValue<'_, '_>> = sort_orders[0]
+            .to_member("fields")
+            .expect("fields がある")
+            .required()
+            .expect("fields は必須である")
+            .try_into()
+            .expect("配列である");
+        assert!(sort_fields.is_empty());
         let snapshots: Vec<::nojson::RawJsonValue<'_, '_>> = root
             .to_member("snapshots")
             .expect("snapshots がある")
