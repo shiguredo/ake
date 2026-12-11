@@ -1,7 +1,14 @@
 // テーブルへ行を追加する公開 API を定義する。
 
 import { RowBuffer, columnsFromBatch } from "./schema.ts";
-import type { BatchOf, ColumnData, FieldDefinition, RowOf, Schema } from "./schema.ts";
+import type {
+  BatchOf,
+  ColumnData,
+  ColumnDefaults,
+  FieldDefinition,
+  RowOf,
+  Schema,
+} from "./schema.ts";
 
 /** カラム単位のデータをワーカーへ送る関数 */
 export type SendColumns = (table: string, rowCount: number, columns: ColumnData[]) => void;
@@ -15,6 +22,7 @@ export class Table<TableSchema extends Schema> {
   /** テーブルの名前 */
   readonly name: string;
   readonly #fields: readonly FieldDefinition[];
+  readonly #defaults: ColumnDefaults;
   readonly #buffer: RowBuffer;
   readonly #send: SendColumns;
   readonly #batchRows: () => number;
@@ -24,13 +32,15 @@ export class Table<TableSchema extends Schema> {
   constructor(
     name: string,
     fields: readonly FieldDefinition[],
+    defaults: ColumnDefaults,
     batchRows: () => number,
     send: SendColumns,
     ensureOpen: () => void,
   ) {
     this.name = name;
     this.#fields = fields;
-    this.#buffer = new RowBuffer(fields);
+    this.#defaults = defaults;
+    this.#buffer = new RowBuffer(fields, new Map(Object.entries(defaults)));
     this.#batchRows = batchRows;
     this.#send = send;
     this.#ensureOpen = ensureOpen;
@@ -66,7 +76,11 @@ export class Table<TableSchema extends Schema> {
    */
   appendBatch(batch: BatchOf<TableSchema>): void {
     this.#ensureOpen();
-    const { rowCount, columns } = columnsFromBatch(this.#fields, batch);
+    const { rowCount, columns } = columnsFromBatch(
+      this.#fields,
+      batch,
+      new Map(Object.entries(this.#defaults)),
+    );
     if (rowCount === 0) {
       return;
     }

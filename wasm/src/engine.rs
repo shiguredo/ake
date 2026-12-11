@@ -10,7 +10,7 @@ use ake::event::{Event, FileEntry};
 use ake::id::{OperationId, TableId};
 use ake::json::{JsonColumn, JsonMapping};
 use ake::notification::Notification;
-use ake::parquet::column::Column;
+use ake::parquet::column::{Column, DefaultValue};
 use ake::parquet::compression::Compression;
 use ake::parquet::schema::Field;
 use nojson::{RawJson, RawJsonValue};
@@ -31,6 +31,8 @@ pub struct Engine {
     pub(crate) notification: Option<Notification>,
     /// 組み立て中のスキーマ。
     pub(crate) fields: Vec<Field>,
+    /// 組み立て中の、追加したカラムの既定値。
+    pub(crate) defaults: BTreeMap<String, DefaultValue>,
     /// 組み立て中のバッチ。
     pub(crate) columns: Vec<Column>,
     /// 組み立て中のファイル列挙の結果。
@@ -202,6 +204,7 @@ impl Engine {
             action: None,
             notification: None,
             fields: Vec::new(),
+            defaults: BTreeMap::new(),
             columns: Vec::new(),
             entries: Vec::new(),
             json_columns: Vec::new(),
@@ -352,10 +355,11 @@ impl Engine {
         lineage: String,
     ) -> Result<bool, JsError> {
         let fields = core::mem::take(&mut self.fields);
+        let defaults = core::mem::take(&mut self.defaults);
         let schema = ake::parquet::schema::Schema::new(fields).map_err(js_error)?;
         let lineage = parse_lineage(&lineage)?;
         self.engine
-            .rewrite_segments_with_schema(TableId::new(table), &paths, schema, lineage)
+            .rewrite_segments_with_schema(TableId::new(table), &paths, schema, lineage, defaults)
             .map_err(js_error)
     }
 

@@ -734,6 +734,7 @@ async function dispatch(port: MessagePort, request: WorkerRequest): Promise<void
             request.table,
             request.paths,
             request.fields,
+            request.defaults,
             request.lineage,
           ),
         }));

@@ -231,10 +231,15 @@ test("Iceberg の仮想 FS 読み取りを一通り検証する", async ({ page,
   const schemaEvolution = scenarioOf(results, "schema_evolution");
   assertSucceeded(schemaEvolution);
   // カラム追加の前の行は NULL、後の行は値を持つ
-  assert.equal(schemaEvolution.details["count"], 4);
-  assert.equal(schemaEvolution.details["regions"], 2);
+  assert.equal(schemaEvolution.details["count"], 6);
+  assert.equal(schemaEvolution.details["regions"], 3);
+  assert.equal(schemaEvolution.details["levels"], 6);
+  assert.equal(schemaEvolution.details["levelSum"], 44);
   assert.equal(schemaEvolution.details["oldRegion"], undefined);
   assert.equal(schemaEvolution.details["newRegion"], "tyo");
+  // 既定値つきで追加したカラムは、既存の行にも埋まる
+  assert.equal(schemaEvolution.details["oldLevel"], 7);
+  assert.equal(schemaEvolution.details["newLevel"], 9);
 
   const deletionVector = scenarioOf(results, "deletion_vector");
   assertSucceeded(deletionVector);

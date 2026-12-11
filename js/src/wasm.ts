@@ -785,6 +785,7 @@ export class AkeEngine {
     table: number,
     paths: readonly string[],
     fields: readonly FieldDefinition[],
+    defaults: Readonly<Record<string, string>>,
     lineage: Readonly<Record<string, readonly [string, string]>>,
   ): boolean {
     return call(() => {
@@ -792,6 +793,10 @@ export class AkeEngine {
       engine.schemaClear();
       for (const field of fields) {
         engine.schemaAdd(field.name, COLUMN_TYPES[field.type], field.nullable);
+        const value = defaults[field.name];
+        if (value !== undefined) {
+          engine.schemaSetDefault(field.name, COLUMN_TYPES[field.type], value);
+        }
       }
       return engine.rewriteSegments(table, [...paths], JSON.stringify(lineage));
     });

@@ -112,7 +112,7 @@ export function tableDefinitionOf(
 /**
  * スキーマが、既存のカラムを変えずに末尾へ追加する形になっているかどうかを返す
  *
- * 追加するカラムは NULL を許容しなければならない。既存の行を既定値なしでは埋められないためである。
+ * 追加するカラムに既定値が必要かどうかは、呼び出し側が確かめる。
  */
 export function fieldsExtend(
   current: readonly FieldDefinition[],
@@ -128,8 +128,7 @@ export function fieldsExtend(
         field.type === other.type &&
         field.nullable === other.nullable
       );
-    }) &&
-    next.slice(current.length).every((field) => field.nullable)
+    })
   );
 }
 
@@ -190,6 +189,8 @@ export interface RewriteSegmentsRequest {
   readonly table: string;
   readonly paths: readonly string[];
   readonly fields: readonly FieldDefinition[];
+  /** 追加したカラムの既定値。値は文字列にしたものである */
+  readonly defaults: Readonly<Record<string, string>>;
   readonly lineage: Readonly<Record<string, readonly [string, string]>>;
 }
 

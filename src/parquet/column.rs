@@ -233,6 +233,35 @@ impl Values {
     }
 }
 
+/// カラムの既定値。
+#[derive(Debug, Clone, PartialEq)]
+pub enum DefaultValue {
+    Boolean(bool),
+    Int32(i32),
+    Int64(i64),
+    Float32(f32),
+    Float64(f64),
+    Binary(Vec<u8>),
+    String(String),
+    Timestamp(i64),
+}
+
+impl DefaultValue {
+    /// 既定値のデータ型を返す。
+    pub fn data_type(&self) -> DataType {
+        match self {
+            DefaultValue::Boolean(_) => DataType::Boolean,
+            DefaultValue::Int32(_) => DataType::Int32,
+            DefaultValue::Int64(_) => DataType::Int64,
+            DefaultValue::Float32(_) => DataType::Float32,
+            DefaultValue::Float64(_) => DataType::Float64,
+            DefaultValue::Binary(_) => DataType::Binary,
+            DefaultValue::String(_) => DataType::String,
+            DefaultValue::Timestamp(_) => DataType::Timestamp,
+        }
+    }
+}
+
 /// 1 つのカラムのデータ。
 ///
 /// 値の並びと、行ごとに値があるか (NULL でないか) を表す有効フラグの並びからなる。

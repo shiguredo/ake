@@ -23,8 +23,8 @@ import { jsonColumnsOf } from "../json.ts";
 import type { JsonSchema, JsonTable } from "../json.ts";
 import { acquireReadLock, acquireWriteLock, catalogLockName } from "../lock.ts";
 import { fieldsExtend } from "../messages.ts";
-import { fieldsOf } from "../schema.ts";
-import type { FieldDefinition, Schema, ValueType } from "../schema.ts";
+import { defaultsOf, fieldsOf } from "../schema.ts";
+import type { ColumnDefaults, FieldDefinition, Schema, ValueType } from "../schema.ts";
 import { parseSealedSegmentPath } from "../segment-path.ts";
 import { Store, openConfiguredStore } from "../store.ts";
 import type { DroppedRows, SegmentInfo, Snapshot, StorageFailure, StoreOptions } from "../store.ts";
@@ -194,7 +194,7 @@ export class SchemaMismatchError extends Error {
 
 /** IcebergStore で登録したテーブル */
 type RegisteredTable =
-  | { readonly kind: "scalar"; readonly schema: Schema }
+  | { readonly kind: "scalar"; readonly schema: Schema; readonly defaults: ColumnDefaults }
   | { readonly kind: "json"; readonly schema: JsonSchema };
 
 /** Iceberg のカタログとデータファイルを、同じ時点で見せるスナップショット */
@@ -382,14 +382,19 @@ export class IcebergStore {
   }
 
   /** テーブルを登録する。スキーマは commit 時のメタデータの組み立てに使う */
-  async table<SchemaType extends Schema>(name: string, schema: SchemaType) {
+  async table<SchemaType extends Schema>(
+    name: string,
+    schema: SchemaType,
+    options: { readonly defaults?: ColumnDefaults } = {},
+  ) {
     const fields = fieldsOf(schema);
-    const change = await this.#schemaChangeOf(name, fields);
+    const defaults = defaultsOf(fields, options.defaults);
+    const change = await this.#schemaChangeOf(name, fields, defaults);
     if (change === "mismatch") {
       throw new SchemaMismatchError(name);
     }
-    const table = await this.#store.table(name, schema);
-    this.#tables.set(name, { kind: "scalar", schema });
+    const table = await this.#store.table(name, schema, { defaults });
+    this.#tables.set(name, { kind: "scalar", schema, defaults });
     if (change === "extend") {
       this.#pendingSchemaChanges.add(name);
     }
@@ -644,6 +649,7 @@ export class IcebergStore {
   async #schemaChangeOf(
     name: string,
     fields: readonly FieldDefinition[],
+    defaults: ColumnDefaults,
   ): Promise<"same" | "extend" | "mismatch"> {
     const record = await this.#catalog.load(name);
     if (record === undefined) {
@@ -653,10 +659,16 @@ export class IcebergStore {
       return "same";
     }
     const current = userFieldsOfMetadata(record.metadataBytes);
-    if (current === undefined) {
+    if (current === undefined || !fieldsExtend(current, fields)) {
       return "mismatch";
     }
-    return fieldsExtend(current, fields) ? "extend" : "mismatch";
+    // 既存の行を埋める必要があるため、NULL を許容しないカラムには既定値が要る
+    for (const field of fields.slice(current.length)) {
+      if (!field.nullable && defaults[field.name] === undefined) {
+        return "mismatch";
+      }
+    }
+    return "extend";
   }
 
   /**
@@ -732,6 +744,7 @@ export class IcebergStore {
             table,
             paths,
             fieldsOf(registered.schema),
+            registered.defaults,
             lineage,
           );
           if (result.compacted === 0) {

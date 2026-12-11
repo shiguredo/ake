@@ -333,6 +333,7 @@ export class EngineRunner {
     table: string,
     paths: readonly string[],
     fields: readonly FieldDefinition[],
+    defaults: Readonly<Record<string, string>>,
     lineage: Readonly<Record<string, readonly [string, string]>>,
   ): Promise<CompactionResult> {
     this.#ensureUsable();
@@ -343,7 +344,7 @@ export class EngineRunner {
     if (this.#compacting !== undefined) {
       return this.#compacting;
     }
-    const rewriting = this.#rewriteSegments(tableId, paths, fields, lineage);
+    const rewriting = this.#rewriteSegments(tableId, paths, fields, defaults, lineage);
     this.#compacting = rewriting;
     try {
       return await rewriting;
@@ -357,12 +358,13 @@ export class EngineRunner {
     tableId: number,
     paths: readonly string[],
     fields: readonly FieldDefinition[],
+    defaults: Readonly<Record<string, string>>,
     lineage: Readonly<Record<string, readonly [string, string]>>,
   ): Promise<CompactionResult> {
     this.#ensureUsable();
     if (
       !this.#engine.isCompacting() &&
-      !this.#engine.rewriteSegments(tableId, paths, fields, lineage)
+      !this.#engine.rewriteSegments(tableId, paths, fields, defaults, lineage)
     ) {
       return { compacted: 0, replaced: 0 };
     }

@@ -27,7 +27,7 @@ use crate::action::Action;
 use crate::error::Error;
 use crate::id::{OperationId, TableId};
 use crate::notification::Notification;
-use crate::parquet::column::{Column, ColumnBatch};
+use crate::parquet::column::{Column, ColumnBatch, DefaultValue};
 use crate::parquet::encoder::ParquetEncoder;
 use crate::parquet::error::Error as ParquetError;
 use crate::parquet::reader::ParquetReader;
@@ -81,6 +81,8 @@ pub(super) struct Compaction {
     ///
     /// 入力の連番をそのまま使うと、元のファイルと名前が重なるため、新しい連番を使う。
     output_sequence: Option<u64>,
+    /// 追加したカラムを埋める既定値。キーはカラムの名前である。
+    defaults: BTreeMap<String, DefaultValue>,
     /// 書き直す先のエンコーダー。最初の元のセグメントを読んだときに作る。
     encoder: Option<ParquetEncoder>,
     phase: Phase,
@@ -154,7 +156,7 @@ impl Engine {
         let Some(inputs) = self.select_compaction(MIN_SEGMENTS, false, None, None) else {
             return Ok(false);
         };
-        self.start_compaction(inputs, false, None, None, None);
+        self.start_compaction(inputs, false, None, None, None, BTreeMap::new());
         Ok(true)
     }
 
@@ -176,7 +178,7 @@ impl Engine {
         let Some(inputs) = self.select_compaction(MIN_SEGMENTS, false, None, None) else {
             return Ok(false);
         };
-        self.start_compaction(inputs, true, None, None, None);
+        self.start_compaction(inputs, true, None, None, None, BTreeMap::new());
         Ok(true)
     }
 
@@ -194,7 +196,7 @@ impl Engine {
         let Some(inputs) = self.select_compaction(MIN_SEGMENTS, false, None, Some(tables)) else {
             return Ok(false);
         };
-        self.start_compaction(inputs, true, None, None, None);
+        self.start_compaction(inputs, true, None, None, None, BTreeMap::new());
         Ok(true)
     }
 
@@ -215,7 +217,14 @@ impl Engine {
         let Some(inputs) = self.select_compaction(MIN_SEGMENTS, false, None, Some(tables)) else {
             return Ok(false);
         };
-        self.start_compaction(inputs, true, Some(lineage.clone()), None, None);
+        self.start_compaction(
+            inputs,
+            true,
+            Some(lineage.clone()),
+            None,
+            None,
+            BTreeMap::new(),
+        );
         Ok(true)
     }
 
@@ -232,6 +241,7 @@ impl Engine {
         paths: &[String],
         schema: Schema,
         lineage: BTreeMap<String, (i64, i64)>,
+        defaults: BTreeMap<String, DefaultValue>,
     ) -> Result<bool, Error> {
         self.ensure_ready()?;
         let index = self
@@ -304,7 +314,14 @@ impl Engine {
         self.tables[index].schema = schema.clone();
         // 出力には、ユーザーのカラムに加えてパーティション用のカラムを書く
         let target = super::storage_schema(&schema);
-        self.start_compaction(inputs, true, Some(lineage), Some(target), output_sequence);
+        self.start_compaction(
+            inputs,
+            true,
+            Some(lineage),
+            Some(target),
+            output_sequence,
+            defaults,
+        );
         Ok(true)
     }
 
@@ -372,7 +389,7 @@ impl Engine {
             self.select_compaction(min_segments.max(MIN_SEGMENTS), true, pending.as_ref(), None)
         {
             // I/O 失敗後の再試行や、選ばれなかった候補の探索に備え、集合は空にしない。
-            self.start_compaction(inputs, false, None, None, None);
+            self.start_compaction(inputs, false, None, None, None, BTreeMap::new());
         } else {
             // 連番の並びはパーティションをまたがず、時刻が進んでも自動の対象から外れることしか
             // ない。期限切れでパーティションを丸ごと削除しても、他のパーティションの選択には
@@ -396,6 +413,7 @@ impl Engine {
         lineage: Option<BTreeMap<String, (i64, i64)>>,
         target_schema: Option<Schema>,
         output_sequence: Option<u64>,
+        defaults: BTreeMap<String, DefaultValue>,
     ) {
         let first = inputs
             .first()
@@ -429,6 +447,7 @@ impl Engine {
             consumed: 0,
             schema: None,
             target_schema,
+            defaults,
             encoder: None,
             phase: Phase::Reading,
             created: false,
@@ -719,6 +738,7 @@ impl Engine {
                     &batch,
                     reader.schema(),
                     target,
+                    &compaction.defaults,
                     lineage,
                     preserve_lineage,
                     compaction.current_input_rows,
@@ -1110,6 +1130,7 @@ fn output_batch_for_target(
     batch: &ColumnBatch,
     input: &Schema,
     target: &Schema,
+    defaults: &BTreeMap<String, DefaultValue>,
     lineage: Option<(i64, i64)>,
     preserve_lineage: bool,
     input_row_offset: u64,
@@ -1132,14 +1153,20 @@ fn output_batch_for_target(
                 }
                 columns.push(column);
             }
-            None if field.is_nullable() => {
-                columns.push(
-                    null_column(field, batch.num_rows())
-                        .ok_or(crate::parquet::error::Error::UnexpectedNull { index })?,
-                );
-            }
             None => {
-                return Err(crate::parquet::error::Error::UnexpectedNull { index });
+                let fallback = defaults
+                    .get(field.name())
+                    .filter(|default| default.data_type() == field.data_type());
+                match fallback {
+                    Some(default) => columns.push(constant_column(default, batch.num_rows())),
+                    None if field.is_nullable() => columns.push(
+                        null_column(field, batch.num_rows())
+                            .ok_or(crate::parquet::error::Error::UnexpectedNull { index })?,
+                    ),
+                    None => {
+                        return Err(crate::parquet::error::Error::UnexpectedNull { index });
+                    }
+                }
             }
         }
     }
@@ -1151,6 +1178,22 @@ fn output_batch_for_target(
         preserve_lineage,
         input_row_offset,
     )
+}
+
+/// すべての行に同じ既定値を持つカラムを作る
+fn constant_column(value: &DefaultValue, rows: usize) -> Column {
+    use crate::parquet::column::Values;
+    let values = match value {
+        DefaultValue::Boolean(value) => Values::Boolean(alloc::vec![*value; rows]),
+        DefaultValue::Int32(value) => Values::Int32(alloc::vec![*value; rows]),
+        DefaultValue::Int64(value) => Values::Int64(alloc::vec![*value; rows]),
+        DefaultValue::Float32(value) => Values::Float32(alloc::vec![*value; rows]),
+        DefaultValue::Float64(value) => Values::Float64(alloc::vec![*value; rows]),
+        DefaultValue::Binary(value) => Values::Binary(alloc::vec![value.clone(); rows]),
+        DefaultValue::String(value) => Values::String(alloc::vec![value.clone(); rows]),
+        DefaultValue::Timestamp(value) => Values::Timestamp(alloc::vec![*value; rows]),
+    };
+    Column::new(values)
 }
 
 /// 値を持たないカラムを作る

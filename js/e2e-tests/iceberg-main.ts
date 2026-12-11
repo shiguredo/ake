@@ -1685,13 +1685,25 @@ async function schemaEvolutionScenario(): Promise<Record<string, unknown>> {
     extended.append({ id: 4, value: 4, name: "four", region: "osa" });
     await store.commit();
 
+    // NULL を許容しないカラムも、既定値があれば追加できる
+    const withLevel = await store.table(
+      BASIC_TABLE,
+      { ...BASIC_SCHEMA, region: "string?", level: "int32" },
+      { defaults: { level: 7 } },
+    );
+    withLevel.append({ id: 5, value: 5, name: "five", region: "nag", level: 9 });
+    withLevel.append({ id: 6, value: 6, name: "six", level: 7 });
+    await store.commit();
+
     const rows = await store.read(BASIC_TABLE);
-    const regionOf = (id: number): unknown =>
-      rows.find((row) => Number(row["id"]) === id)?.["region"];
+    const valueOf = (id: number, column: string): unknown =>
+      rows.find((row) => Number(row["id"]) === id)?.[column];
 
     const snapshot = await store.icebergSnapshot();
     let count: number;
     let regions: number;
+    let levels: number;
+    let levelSum: number;
     try {
       const record = snapshot.records.get(BASIC_TABLE);
       if (record === undefined) {
@@ -1700,18 +1712,20 @@ async function schemaEvolutionScenario(): Promise<Record<string, unknown>> {
       const built = await buildIcebergTable({
         directory,
         table: BASIC_TABLE,
-        schema: { ...BASIC_SCHEMA, region: "string?" },
+        schema: { ...BASIC_SCHEMA, region: "string?", level: "int32" },
         snapshot,
         version: record.version,
       });
       const result = await queryRecord(
         record,
         built.dataFiles.map((file) => file.file),
-        "count(*) AS count, count(region) AS regions",
+        "count(*) AS count, count(region) AS regions, count(level) AS levels, CAST(sum(level) AS DOUBLE) AS level_sum",
       );
       const [row] = result;
       count = readNumber(row, "count");
       regions = readNumber(row, "regions");
+      levels = readNumber(row, "levels");
+      levelSum = readNumber(row, "level_sum");
     } finally {
       await snapshot.close();
     }
@@ -1719,8 +1733,12 @@ async function schemaEvolutionScenario(): Promise<Record<string, unknown>> {
     return {
       count,
       regions,
-      oldRegion: regionOf(1),
-      newRegion: regionOf(3),
+      levels,
+      levelSum,
+      oldRegion: valueOf(1, "region"),
+      newRegion: valueOf(3, "region"),
+      oldLevel: valueOf(1, "level"),
+      newLevel: valueOf(5, "level"),
     };
   } finally {
     await store.close();

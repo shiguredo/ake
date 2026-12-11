@@ -131,7 +131,13 @@ fn rewrite_segments_with_schema_fills_added_columns_with_null() {
     let lineage = BTreeMap::from([(paths[0].clone(), (1_i64, 1_i64))]);
     assert!(
         engine
-            .rewrite_segments_with_schema(table, &paths, extended_schema(), lineage)
+            .rewrite_segments_with_schema(
+                table,
+                &paths,
+                extended_schema(),
+                lineage,
+                BTreeMap::new(),
+            )
             .expect("書き直せる"),
         "書き直しが始まっていない"
     );

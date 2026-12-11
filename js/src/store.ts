@@ -13,8 +13,8 @@ import { readStorageStatus, requestPersistence } from "./persistence.ts";
 import type { StorageStatus } from "./persistence.ts";
 import { DEFAULT_PARTITION_MS, normalizeRetention } from "./retention.ts";
 import type { RetentionOptions } from "./retention.ts";
-import { fieldsOf, transferablesOf, validateName } from "./schema.ts";
-import type { ColumnData, FieldDefinition, Schema } from "./schema.ts";
+import { defaultsOf, fieldsOf, transferablesOf, validateName } from "./schema.ts";
+import type { ColumnData, ColumnDefaults, FieldDefinition, Schema } from "./schema.ts";
 import { OpfsStorage } from "./storage/opfs.ts";
 import {
   acquireReadLock,
@@ -80,6 +80,24 @@ export function isStoreRetentionConflictError(error: unknown): boolean {
 }
 
 /** ストアを開くときの設定 */
+/** 既定値を、ワーカーへ送る文字列にする */
+function wireDefaultsOf(
+  fields: readonly FieldDefinition[],
+  defaults: ColumnDefaults,
+): Record<string, string> {
+  const values: Record<string, string> = {};
+  for (const field of fields) {
+    const value = defaults[field.name];
+    if (value !== undefined) {
+      if (field.type === "binary") {
+        throw new RangeError(`binary default is not supported: column=${field.name}`);
+      }
+      values[field.name] = String(value);
+    }
+  }
+  return values;
+}
+
 export interface StoreOptions {
   /** OPFS の直下に作る、ストアのディレクトリの名前 */
   readonly directory: string;
@@ -496,10 +514,12 @@ export class Store {
   async table<const TableSchema extends Schema>(
     name: string,
     schema: TableSchema,
+    options: { readonly defaults?: ColumnDefaults } = {},
   ): Promise<Table<TableSchema>> {
     this.#ensureOpen();
     validateName("table name", name);
     const fields = fieldsOf(schema);
+    const defaults = defaultsOf(fields, options.defaults);
     const request = { type: "createTable", name, fields } as const;
     const definition = tableDefinitionOf(request);
     const existing = this.#tables.get(name);
@@ -514,10 +534,19 @@ export class Store {
       if (!fieldsExtend(existing.fields, fields)) {
         throw tableDefinitionConflict(name);
       }
+      // 既存の行を埋める必要があるため、NULL を許容しないカラムには既定値が要る
+      for (const field of fields.slice(existing.fields.length)) {
+        if (!field.nullable && defaults[field.name] === undefined) {
+          throw new RangeError(
+            `default value is required for a non-nullable added column: column=${field.name}`,
+          );
+        }
+      }
       await this.#registerTable(request);
       const table = new Table<TableSchema>(
         name,
         fields,
+        defaults,
         () => this.#batchRows.rows,
         (...arguments_) => {
           this.#append(...arguments_);
@@ -539,6 +568,7 @@ export class Store {
     const table = new Table<TableSchema>(
       name,
       fields,
+      defaults,
       () => this.#batchRows.rows,
       (...arguments_) => {
         this.#append(...arguments_);
@@ -681,6 +711,7 @@ export class Store {
     table: string,
     paths: readonly string[],
     fields: readonly FieldDefinition[],
+    defaults: ColumnDefaults,
     lineage: Readonly<Record<string, readonly [string, string]>>,
   ): Promise<CompactionResult> {
     this.#ensureOpen();
@@ -689,6 +720,7 @@ export class Store {
       table,
       paths,
       fields,
+      defaults: wireDefaultsOf(fields, defaults),
       lineage,
     });
     if (value.kind !== "compacted") {
