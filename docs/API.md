@@ -258,6 +258,8 @@ for (const row of rows) {
 
 スカラーカラムのテーブルでは、行はユーザーが定義したカラムだけを持ち、`_row_id` などの内部のカラムは含まない。JSON テーブルでは、行は payload の JSON の値そのものである。行の順序は、カタログに記録されたデータファイルの順序と、そのファイル内の行位置の昇順である。Deletion Vectors を持たないテーブルも同じ API で読める。JSON テーブルの payload がオブジェクトでない場合はエラーになる。payload は `JSON.parse` で読むため、数値は IEEE-754 の倍精度になる。`2^53` を超える整数は丸まるため、そのような値は文字列として入れる。
 
+`readStream()` はファイルの境界で待つため、削除ベクターやファイルの読み取りに失敗すると、それまでに返した行の後にエラーになる。反復が終わるとスナップショットを閉じる。JSON テーブルでも `read()` と同じ payload を返し、`where` は受け付けない。
+
 データファイル 1 つあたり 100 万行、128 MiB を超える場合は、読み取りの上限を超えたことを示すエラーになる。`snapshot()` の `getFile()` は Parquet をそのまま返すため、Deletion Vectors を適用した行が必要な場合は `read()` を使う。Deletion Vectors の保存形式、削除 manifest、コンパクション、GC の詳細は [Deletion Vectors](iceberg/deletion-vectors.md) を参照する。
 
 ## 低レベル `@shiguredo/ake/api`

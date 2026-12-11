@@ -459,6 +459,12 @@ test("Iceberg の仮想 FS 読み取りを一通り検証する", async ({ page,
   // readStream も read と同じ行を返す
   assert.equal(jsonRead.details["streamCount"], 3);
   assert.deepEqual(jsonRead.details["streamFirst"], jsonRead.details["first"]);
+  // where は JSON テーブルでは受け付けず、read も readStream も拒否する
+  assert.equal(jsonRead.details["readWhereErrorName"], "RangeError");
+  assert.equal(jsonRead.details["streamWhereErrorName"], "RangeError");
+  // 削除ベクターを適用した readStream は、削除した行を返さない
+  assert.equal(jsonRead.details["deleted"], 1);
+  assert.equal(jsonRead.details["streamCountAfterDelete"], 2);
 
   const manifestAppend = scenarioOf(results, "manifest_append");
   assertSucceeded(manifestAppend);

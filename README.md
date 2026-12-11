@@ -204,7 +204,10 @@ try {
     record.manifestListPath,
     new Uint8Array(record.manifestListBytes),
   );
-  await database.registerFileBuffer(record.manifestPath, new Uint8Array(record.manifestBytes));
+  // manifest list が参照する manifest を、すべて登録する
+  for (const [path, bytes] of Object.entries(record.manifestBytesByPath ?? {})) {
+    await database.registerFileBuffer(path, new Uint8Array(bytes));
+  }
 
   // カタログのデータファイルとセグメントは、相対パスで対応付ける。並び順は保証されない
   const segments = new Map(

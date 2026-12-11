@@ -2032,6 +2032,34 @@ async function jsonReadScenario(): Promise<Record<string, unknown>> {
     for await (const row of store.readStream(JSON_TABLE)) {
       streamed.push(row);
     }
+
+    // where は JSON テーブルでは受け付けない。read は Promise の拒否、readStream は
+    // 反復を始めたときにエラーになる
+    let readWhereError: unknown;
+    try {
+      await store.read(JSON_TABLE, { where: { column: "status", op: "eq", value: 200 } });
+    } catch (error) {
+      readWhereError = error;
+    }
+    let streamWhereError: unknown;
+    const whereRows: unknown[] = [];
+    try {
+      for await (const row of store.readStream(JSON_TABLE, {
+        where: { column: "status", op: "eq", value: 200 },
+      })) {
+        whereRows.push(row);
+      }
+    } catch (error) {
+      streamWhereError = error;
+    }
+
+    // 削除ベクターを適用した readStream も確かめる
+    // int64 の型付きカラムは bigint で渡る
+    const deleted = await store.deleteWhere(JSON_TABLE, (row) => row["status"] === 200n);
+    const streamedAfterDelete: Readonly<Record<string, unknown>>[] = [];
+    for await (const row of store.readStream(JSON_TABLE)) {
+      streamedAfterDelete.push(row);
+    }
     return {
       count: rows.length,
       first: rows[0],
@@ -2039,6 +2067,12 @@ async function jsonReadScenario(): Promise<Record<string, unknown>> {
       big: rows[2]?.["big"],
       streamCount: streamed.length,
       streamFirst: streamed[0],
+      readWhereErrorName:
+        readWhereError instanceof Error ? readWhereError.name : String(readWhereError),
+      streamWhereErrorName:
+        streamWhereError instanceof Error ? streamWhereError.name : String(streamWhereError),
+      deleted,
+      streamCountAfterDelete: streamedAfterDelete.length,
     };
   } finally {
     await store.close();

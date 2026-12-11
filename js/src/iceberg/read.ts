@@ -39,11 +39,12 @@ async function deletedPositionsOf(
   directory: string,
   deleteFiles: readonly CatalogDeleteFile[],
   relativePath: string,
+  cache: Map<string, Uint8Array>,
 ): Promise<ReadonlySet<string>> {
   if (deleteFiles.length === 0) {
     return new Set<string>();
   }
-  const positions = await readDeletionPositions(directory, deleteFiles);
+  const positions = await readDeletionPositions(directory, deleteFiles, cache);
   return positions.get(relativePath) ?? new Set<string>();
 }
 
@@ -101,6 +102,8 @@ export async function* iterateTableRows(
     // 統計の有無や `and` の枝刈りに左右されず、不正なフィルタは読み取りの前に拒否する
     validateFilter(input.fields, input.where);
   }
+  // 複数のデータファイルが同じ Puffin を参照しても、反復の間は 1 回だけ読む
+  const puffinCache = new Map<string, Uint8Array>();
   for (const dataFile of input.dataFiles) {
     // 統計から一致する行がないと分かるファイルは読まない
     const statistics =
@@ -112,7 +115,12 @@ export async function* iterateTableRows(
       const deleteFiles = input.deleteFiles.filter(
         (file) => file.referencedDataFile === dataFile.relativePath,
       );
-      const deleted = await deletedPositionsOf(input.directory, deleteFiles, dataFile.relativePath);
+      const deleted = await deletedPositionsOf(
+        input.directory,
+        deleteFiles,
+        dataFile.relativePath,
+        puffinCache,
+      );
       const fileRows = await readDataFile(input, dataFile, deleted);
       for (const row of fileRows) {
         if (input.where === undefined || matchesFilter(row, input.where)) {
@@ -165,6 +173,7 @@ export async function readJsonTableRows(
 export async function* iterateJsonTableRows(
   input: ReadJsonTableInput,
 ): AsyncGenerator<Readonly<Record<string, unknown>>> {
+  const puffinCache = new Map<string, Uint8Array>();
   for (const dataFile of input.dataFiles) {
     const segment = input.segments.find(
       (candidate) =>
@@ -183,7 +192,12 @@ export async function* iterateJsonTableRows(
     const deleteFiles = input.deleteFiles.filter(
       (deleteFile) => deleteFile.referencedDataFile === dataFile.relativePath,
     );
-    const deleted = await deletedPositionsOf(input.directory, deleteFiles, dataFile.relativePath);
+    const deleted = await deletedPositionsOf(
+      input.directory,
+      deleteFiles,
+      dataFile.relativePath,
+      puffinCache,
+    );
     for (let position = 0; position < values.length; position += 1) {
       if (!deleted.has(String(position))) {
         const text = values[position];

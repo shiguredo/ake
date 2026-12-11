@@ -42,6 +42,7 @@ import {
   segmentRelativePathOf,
 } from "./export.ts";
 import type { IcebergFieldDefinition } from "./export.ts";
+import { validateFilter } from "./filter.ts";
 import type { ReadFilter } from "./filter.ts";
 import { destroyIcebergStorage, gcOrphanFiles } from "./gc.ts";
 import { readDeletionPositions } from "./positions.ts";
@@ -1562,7 +1563,7 @@ export class IcebergStore {
    * スカラーカラムのテーブルでは `where` を受け付ける。JSON テーブルでは `where` を
    * 受け付けず、payload をそのまま JSON の値として返す。
    */
-  read(
+  async read(
     tableName: string,
     options: { readonly where?: ReadFilter } = {},
   ): Promise<readonly Readonly<Record<string, unknown>>[]> {
@@ -1577,7 +1578,7 @@ export class IcebergStore {
       if (options.where !== undefined) {
         throw new RangeError("where is not supported for json tables");
       }
-      return this.withSnapshot((snapshot) => {
+      const rows = await this.withSnapshot((snapshot) => {
         const record = snapshot.records.get(tableName);
         if (record === undefined) {
           return [];
@@ -1592,8 +1593,14 @@ export class IcebergStore {
           payload: registered.schema.payload,
         });
       });
+      return rows;
     }
-    return this.withSnapshot((snapshot) => {
+    // フィルタの誤りは、カタログの読み取りロックを取る前に拒否する
+    const fields = fieldsOf(registered.schema);
+    if (options.where !== undefined) {
+      validateFilter(fields, options.where);
+    }
+    const rows = await this.withSnapshot((snapshot) => {
       const record = snapshot.records.get(tableName);
       if (record === undefined) {
         return [];
@@ -1605,10 +1612,11 @@ export class IcebergStore {
         getFile: snapshot.getFile,
         dataFiles: record.dataFiles,
         deleteFiles: record.deleteFiles ?? [],
-        fields: fieldsOf(registered.schema),
+        fields,
         where: options.where,
       });
     });
+    return rows;
   }
 
   /**
@@ -1629,10 +1637,8 @@ export class IcebergStore {
       throw new Error(`table is not registered: table=${tableName}`);
     }
     if (registered.kind === "json") {
-      if (options.where !== undefined) {
-        throw new RangeError("where is not supported for json tables");
-      }
-      return this.#readJsonStream(tableName, registered.schema.payload);
+      // AsyncIterable なので、where の拒否は反復を始めたときに返す
+      return this.#readJsonStream(tableName, registered.schema.payload, options.where);
     }
     return this.#readStream(tableName, fieldsOf(registered.schema), options.where);
   }
@@ -1668,7 +1674,11 @@ export class IcebergStore {
   async *#readJsonStream(
     tableName: string,
     payload: string,
+    where: ReadFilter | undefined,
   ): AsyncGenerator<Readonly<Record<string, unknown>>> {
+    if (where !== undefined) {
+      throw new RangeError("where is not supported for json tables");
+    }
     const snapshot = await this.snapshot();
     try {
       const record = snapshot.records.get(tableName);
