@@ -45,7 +45,7 @@ import type { IcebergFieldDefinition } from "./export.ts";
 import type { IcebergFilter } from "./filter.ts";
 import { destroyIcebergStorage, gcOrphanFiles } from "./gc.ts";
 import { readDeletionPositions } from "./positions.ts";
-import { iterateTableRows, readTableRows } from "./read.ts";
+import { iterateTableRows, readJsonTableRows, readTableRows } from "./read.ts";
 import {
   expiryCutoffOf,
   normalizeIcebergRetention,
@@ -1429,8 +1429,25 @@ export class IcebergStore {
     if (registered === undefined) {
       throw new Error(`table is not registered: table=${tableName}`);
     }
-    if (registered.kind !== "scalar") {
-      throw new UnsupportedReadError(tableName);
+    if (registered.kind === "json") {
+      if (options.where !== undefined) {
+        throw new RangeError("where is not supported for json tables");
+      }
+      return this.withIcebergSnapshot((snapshot) => {
+        const record = snapshot.records.get(tableName);
+        if (record === undefined) {
+          return [];
+        }
+        return readJsonTableRows({
+          directory: this.#directory,
+          table: tableName,
+          segments: snapshot.segments,
+          getFile: snapshot.getFile,
+          dataFiles: record.dataFiles,
+          deleteFiles: record.deleteFiles ?? [],
+          payload: registered.schema.payload,
+        });
+      });
     }
     return this.withIcebergSnapshot((snapshot) => {
       const record = snapshot.records.get(tableName);

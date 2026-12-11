@@ -73,8 +73,8 @@ await snapshot.close();
 | --- | --- |
 | `table(name, schema, options?)` | テーブルを取得して登録する。登録が成功してから解決する。同じエンジンで登録済みの名前は、カラムの順序と種別を含めて定義が一致するときだけ取得できる。カタログに保存しているスキーマの末尾にカラムを追加できる。NULL を許容しないカラムを追加する場合は、`options.defaults` に既定値を指定する。追加したカラムは、既存の行では既定値、既定値がなければ NULL になる。それ以外のスキーマの変更は `SchemaMismatchError` でリジェクトする |
 | `jsonTable(name, schema)` | JSON のテキストを行として取り込むテーブルを取得して登録する。登録が成功してから解決する。カタログに保存しているスキーマと違う場合は `SchemaMismatchError` でリジェクトする |
-| `read(table, options?)` | 現在のカタログが参照する行を返す。`options.where` にフィルタを渡すと、統計から一致する行がないと分かるファイルを読まず、残りのファイルでも行を絞り込む。Deletion Vectors に記録された行は除く。現時点ではスカラーカラムのテーブルだけを対象にする |
-| `readStream(table, options?)` | 現在のカタログが参照する行を、1 ファイルずつ返す非同期の反復子を返す。`options.where` は `read` と同じである。すべての行をメモリに載せない |
+| `read(table, options?)` | 現在のカタログが参照する行を返す。スカラーカラムのテーブルでは、ユーザーが定義したカラムの行を返す。JSON テーブルでは、payload の JSON をそのまま返す。`options.where` にフィルタを渡すと、統計から一致する行がないと分かるファイルを読まず、残りのファイルでも行を絞り込む。JSON テーブルでは `where` を受け付けない。Deletion Vectors に記録された行は除く |
+| `readStream(table, options?)` | 現在のカタログが参照する行を、1 ファイルずつ返す非同期の反復子を返す。`options.where` は `read` と同じである。すべての行をメモリに載せない。JSON テーブルは未対応で、`UnsupportedReadError` になる |
 | `deleteWhere(table, predicate)` | 述語に一致する行を削除し、削除した行数を返す。スカラーカラムのテーブルと、JSON テーブルの型付きカラムを対象にする |
 | `onDropped` | 行を保存できずに捨てたときに呼ばれる関数を設定する |
 | `onCommitError` | 自動コミットや自動保守に失敗したときに呼ばれる関数を設定する。次の周期で再試行する |
@@ -240,9 +240,9 @@ for (const row of rows) {
 }
 ```
 
-行はユーザーが定義したカラムだけを持ち、`_row_id` などの内部のカラムは含まない。行の順序は、カタログに記録されたデータファイルの順序と、そのファイル内の行位置の昇順である。Deletion Vectors を持たないテーブルも同じ API で読める。
+スカラーカラムのテーブルでは、行はユーザーが定義したカラムだけを持ち、`_row_id` などの内部のカラムは含まない。JSON テーブルでは、行は payload の JSON の値そのものである。行の順序は、カタログに記録されたデータファイルの順序と、そのファイル内の行位置の昇順である。Deletion Vectors を持たないテーブルも同じ API で読める。JSON テーブルの payload がオブジェクトでない場合はエラーになる。
 
-現時点ではスカラーカラムのテーブルだけを対象にし、JSON テーブルを読もうとすると `UnsupportedReadError` になる。データファイル 1 つあたり 100 万行、128 MiB を超える場合は、読み取りの上限を超えたことを示すエラーになる。`icebergSnapshot()` の `getFile()` は Parquet をそのまま返すため、Deletion Vectors を適用した行が必要な場合は `read()` を使う。Deletion Vectors の保存形式、削除 manifest、コンパクション、GC の詳細は [Deletion Vectors](iceberg/deletion-vectors.md) を参照する。
+データファイル 1 つあたり 100 万行、128 MiB を超える場合は、読み取りの上限を超えたことを示すエラーになる。`icebergSnapshot()` の `getFile()` は Parquet をそのまま返すため、Deletion Vectors を適用した行が必要な場合は `read()` を使う。Deletion Vectors の保存形式、削除 manifest、コンパクション、GC の詳細は [Deletion Vectors](iceberg/deletion-vectors.md) を参照する。
 
 ## 低レベル `@shiguredo/ake/api`
 
@@ -279,6 +279,7 @@ import {
   numRows,
   readParquetColumns,
   readParquetFooter,
+  readParquetVariants,
   timestampToDate,
 } from "@shiguredo/ake/api";
 
@@ -378,6 +379,10 @@ Footer から行数だけを返す。`readParquetFooter` の糖衣である。`r
 | `timestamp` | `BigInt64Array` (UTC の 1970-01-01T00:00:00 からのマイクロ秒) |
 
 NULL を許容するカラムは `validity` を持つ。0 が NULL である。NULL の行の `values` の要素は存在するが、内容は保存されていない。
+
+#### `readParquetVariants(source, options)`
+
+VARIANT のカラムを読み出す。`columns` に VARIANT のカラム名を 1 つ以上指定する。戻り値は `{ numRows, columns, truncated }` である。`columns` の各要素は `{ name, type: "variant", values }` を持ち、`values` は行ごとの JSON のテキストである。`maxRows` などの上限と `signal` は `readParquetColumns` と同じである。
 
 VARIANT のカラムは、初期実装では列として読めない。Footer には `variant` として現れる。列を読む場合は、VARIANT を含めないよう `columns` を明示する。
 

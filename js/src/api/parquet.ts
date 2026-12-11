@@ -451,6 +451,103 @@ function selectColumns(
   return selected;
 }
 
+/** VARIANT のカラム 1 つ分の、読み出した値 */
+export interface ParquetVariantColumnData {
+  /** カラム名 */
+  readonly name: string;
+  /** データ型 */
+  readonly type: "variant";
+  /** 行ごとの JSON のテキスト */
+  readonly values: readonly string[];
+}
+
+/** VARIANT のカラムを読み出した結果 */
+export interface ParquetVariantReadResult {
+  /** 実際に読み出した行数 */
+  readonly numRows: number;
+  /** 読み出したカラム。要求した順に並ぶ */
+  readonly columns: readonly ParquetVariantColumnData[];
+  /** 行数の上限で打ち切ったかどうか */
+  readonly truncated: boolean;
+}
+
+/** 指定した VARIANT のカラムを読み出す */
+export async function readParquetVariants(
+  source: ParquetSource,
+  options: ReadParquetOptions & { readonly columns: readonly string[] },
+): Promise<ParquetVariantReadResult> {
+  if (options.columns.length === 0) {
+    throw new ParquetReadError("invalid", "columns must not be empty");
+  }
+  const footer = await readParquetFooter(source, options);
+  const selected: ParquetColumnInfo[] = [];
+  for (const name of options.columns) {
+    const info = footer.columns.find((column) => column.name === name);
+    if (info === undefined) {
+      throw new ParquetReadError("unknownColumn", `column is unknown: name=${name}`);
+    }
+    if (info.type !== "variant") {
+      throw new ParquetReadError(
+        "invalid",
+        `column is not variant: name=${name}, type=${info.type}`,
+      );
+    }
+    if (!selected.some((column) => column.name === name)) {
+      selected.push(info);
+    }
+  }
+  const maxRows = normalizeLimit(options.maxRows, DEFAULT_MAX_ROWS, "maxRows");
+  const maxDecodedBytes = normalizeLimit(
+    options.maxDecodedBytes,
+    DEFAULT_MAX_DECODED_BYTES,
+    "maxDecodedBytes",
+  );
+  const maxPageBytes = normalizeLimit(options.maxPageBytes, DEFAULT_MAX_PAGE_BYTES, "maxPageBytes");
+  const maxBytes = normalizeLimit(options.maxBytes, DEFAULT_MAX_BYTES, "maxBytes");
+  const size = sourceSize(source);
+  if (size > maxBytes) {
+    throw new ParquetReadError(
+      "tooLarge",
+      `file size limit exceeded: size=${size}, limit=${maxBytes}`,
+    );
+  }
+  const bytes = await readSourceAll(source, maxBytes, options.signal);
+  await ensurePackagedWasm();
+  let file: WasmParquetFile;
+  try {
+    file = callInitializedWasm(() => new WasmParquetFile(bytes));
+  } catch (error) {
+    throw mapWasmError(error);
+  }
+  try {
+    const names = selected.map((column) => column.name);
+    callInitializedWasm(() => {
+      file.read(names, maxRows, maxDecodedBytes, maxPageBytes);
+    });
+    const readRows = file.readRows();
+    const truncated = file.truncated();
+    const columns: ParquetVariantColumnData[] = [];
+    for (const [index, info] of selected.entries()) {
+      columns.push({
+        name: info.name,
+        type: "variant",
+        values: callInitializedWasm(() => file.takeVariantJson(index)),
+      });
+    }
+    return { numRows: readRows, columns, truncated };
+  } catch (error) {
+    throw mapWasmError(error);
+  } finally {
+    try {
+      callInitializedWasm(() => {
+        file.free();
+      });
+    } catch {
+      // 破棄の失敗で、元の読み取りエラーを隠さない
+    }
+  }
+}
+
 /** カラムの情報が、値として読み出せる型かどうかを返す */
 function isReadableColumn(column: ParquetColumnInfo): column is ParquetReadableColumnInfo {
   return column.type !== "variant";

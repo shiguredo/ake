@@ -233,6 +233,23 @@ impl ParquetFile {
         }
     }
 
+    /// VARIANT のカラムの値を、行ごとの JSON のテキストとして取り出す。
+    #[wasm_bindgen(js_name = takeVariantJson)]
+    pub fn take_variant_json(&mut self, index: usize) -> Result<Vec<String>, JsError> {
+        let column = self.take_column(index)?;
+        let values = match column.values {
+            Values::Variant(values) => values,
+            other => return Err(unexpected_type(other.data_type(), "variant")),
+        };
+        let mut texts = Vec::with_capacity(values.len());
+        for value in values {
+            let decoded =
+                ake::parquet::variant::decode(value.metadata(), value.value()).map_err(js_error)?;
+            texts.push(ake::parquet::variant::to_json(&decoded));
+        }
+        Ok(texts)
+    }
+
     /// カラムの行ごとの有効フラグを、1 値 1 バイトの並びとして取り出す。
     ///
     /// NULL を許容しないカラムでは `undefined` を返す。値の取り出しより先に呼ぶ。

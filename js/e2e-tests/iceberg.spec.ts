@@ -384,6 +384,21 @@ test("Iceberg の仮想 FS 読み取りを一通り検証する", async ({ page,
   assert.equal(jsonVariant.details["path"], undefined);
   assert.match(String(jsonVariant.details["firstTime"]), /^2026-12-01/u);
 
+  const jsonRead = scenarioOf(results, "json_read");
+  assertSucceeded(jsonRead);
+  assert.equal(jsonRead.details["count"], 2);
+  // payload の JSON をそのまま読み戻せる
+  assert.deepEqual(
+    jsonRead.details["first"],
+    JSON.parse(
+      '{"time":"2026-12-01T00:00:00Z","status":200,"path":"/a","ok":true,"value":1.5,"items":[1,"x",null],"nested":{"ok":false,"n":2}}',
+    ),
+  );
+  assert.deepEqual(
+    jsonRead.details["second"],
+    JSON.parse('{"time":"2026-12-01T00:00:01Z","ts":1796083201000,"status":null}'),
+  );
+
   const deletionGc = scenarioOf(results, "deletion_gc");
   assertSucceeded(deletionGc);
   assert.deepEqual(deletionGc.details["ids"], [1, 3]);

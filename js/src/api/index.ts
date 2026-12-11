@@ -39,6 +39,7 @@ export {
   numRows,
   readParquetColumns,
   readParquetFooter,
+  readParquetVariants,
   timestampToDate,
 } from "./parquet.ts";
 
@@ -69,5 +70,7 @@ export type {
   ParquetReadableColumnType,
   ParquetReadResult,
   ParquetSource,
+  ParquetVariantColumnData,
+  ParquetVariantReadResult,
   ReadParquetOptions,
 } from "./parquet.ts";

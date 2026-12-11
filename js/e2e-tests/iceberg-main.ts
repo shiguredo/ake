@@ -1763,6 +1763,34 @@ async function schemaEvolutionScenario(): Promise<Record<string, unknown>> {
   }
 }
 
+/** JSON テーブルの payload を読み戻せるかを確かめるシナリオ */
+async function jsonReadScenario(): Promise<Record<string, unknown>> {
+  const directory = newDirectory("json-read");
+  const store = await IcebergStore.open({ directory, autoCommitIntervalMs: 0 });
+  try {
+    const table = await store.jsonTable(JSON_TABLE, JSON_SCHEMA);
+    table.appendJson(
+      '{"time":"2026-12-01T00:00:00Z","status":200,"path":"/a","ok":true,"value":1.5,"items":[1,"x",null],"nested":{"ok":false,"n":2}}',
+    );
+    table.appendJson('{"time":"2026-12-01T00:00:01Z","ts":1796083201000,"status":null}');
+    await store.commit();
+
+    const rows = await store.read(JSON_TABLE);
+    return {
+      count: rows.length,
+      first: rows[0],
+      second: rows[1],
+    };
+  } finally {
+    await store.close();
+    try {
+      await Store.destroy(directory);
+    } catch {
+      // 後始末の失敗は、シナリオの結果を変えない
+    }
+  }
+}
+
 /** コンパクションで参照を外した Puffin を回収できるかを確かめる */
 async function deletionGcScenario(): Promise<Record<string, unknown>> {
   const directory = newDirectory("deletion-gc");
@@ -3259,6 +3287,7 @@ const SCENARIOS: readonly {
   { name: "auto_maintenance", run: autoMaintenanceScenario },
   { name: "crash_gc_open", run: crashGcOpenScenario },
   { name: "json_variant", run: jsonVariantScenario },
+  { name: "json_read", run: jsonReadScenario },
   { name: "deletion_gc", run: deletionGcScenario },
   { name: "virtual_fs_precedence", run: virtualFsPrecedenceScenario },
   { name: "format_gaps", run: formatGapsScenario },
