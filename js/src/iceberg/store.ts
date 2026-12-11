@@ -15,24 +15,35 @@
 // カタログ、削除、読み取り、保持を 1 か所で調停するため、依存が多くなる
 // oxlint-disable import/max-dependencies
 
-// 状態に応じて呼び出し側が判別できるエラーを、このモジュールで一緒に公開する。
-// ストアの状態に依存するエラーであり、分けると利用者と実装の両方で行き来が必要になる。
-// oxlint-disable max-classes-per-file
-
 import { jsonColumnsOf, jsonShreddedKeysOf } from "../json.ts";
 import type { JsonSchema, JsonTable } from "../json.ts";
 import { acquireReadLock, acquireWriteLock, catalogLockName } from "../lock.ts";
 import { fieldsExtend } from "../messages.ts";
 import { defaultsOf, fieldsOf } from "../schema.ts";
-import type { ColumnDefaults, FieldDefinition, Schema, ValueType } from "../schema.ts";
+import type { ColumnDefaults, FieldDefinition, Schema } from "../schema.ts";
 import { parseSealedSegmentPath } from "../segment-path.ts";
 import { Store, openConfiguredStore } from "../store.ts";
 import type { DroppedRows, SegmentInfo, Snapshot, StorageFailure, StoreOptions } from "../store.ts";
 import type { CompactionResult, StartupExpiryCandidates } from "../wasm.ts";
+import {
+  catalogFieldsOf,
+  deletedFilesOf,
+  shreddingPropertiesOf,
+  shreddedColumnsOf,
+  userFieldsOfMetadata,
+} from "./catalog-schema.ts";
+import type { RegisteredTable } from "./catalog-schema.ts";
 import { IcebergCatalog, lastUpdatedMsOf, toIcebergCatalogRecord } from "./catalog.ts";
 import type { CatalogDeleteFile, CatalogRecord } from "./catalog.ts";
 import { buildCompactionDeletionVectors } from "./compact.ts";
 import { scanForDeletions, writeDeletionVectors } from "./delete.ts";
+import {
+  SchemaMismatchError,
+  SnapshotAtNotFoundError,
+  SnapshotOpenError,
+  SnapshotVersionNotFoundError,
+  UnpublishedSegmentsError,
+} from "./errors.ts";
 import {
   buildDeleteSnapshot,
   buildIcebergFromFields,
@@ -44,6 +55,7 @@ import type { IcebergFieldDefinition } from "./export.ts";
 import { validateFilter } from "./filter.ts";
 import type { ReadFilter } from "./filter.ts";
 import { destroyIcebergStorage, gcOrphanFiles } from "./gc.ts";
+import { isDeletionVectorPath } from "./paths.ts";
 import { readDeletionPositions } from "./positions.ts";
 import {
   iterateJsonTableRows,
@@ -58,6 +70,7 @@ import {
   retentionAgeOf,
 } from "./retention.ts";
 import type { RetentionOptions } from "./retention.ts";
+import { hasSamePartitionRange, isInputOf, rangesOverlap } from "./segments.ts";
 
 /**
  * IcebergStore を開くときの設定
@@ -142,55 +155,6 @@ async function acquireCatalogReadLock(name: string): Promise<() => Promise<void>
 function hasOpenCatalogReadLock(name: string): boolean {
   return (openCatalogReadLocks.get(name) ?? 0) > 0;
 }
-
-/** 行の読み取りに対応していないテーブル */
-export class SnapshotOpenError extends Error {
-  constructor(operation: string) {
-    super(`cannot ${operation} while an iceberg snapshot of this store is open: close it first`);
-    this.name = "SnapshotOpenError";
-  }
-}
-
-/** 未公開のセグメントがあるため、コンパクションを行えなかった */
-export class UnpublishedSegmentsError extends Error {
-  constructor() {
-    super("cannot compact: unpublished segments exist");
-    this.name = "UnpublishedSegmentsError";
-  }
-}
-
-/** 指定したバージョンのスナップショットが、カタログに残っていない */
-export class SnapshotVersionNotFoundError extends Error {
-  constructor(version: number) {
-    super(`snapshot version is not found: version=${version}`);
-    this.name = "SnapshotVersionNotFoundError";
-  }
-}
-
-/** 指定した時刻以前のスナップショットが、カタログに残っていない */
-export class SnapshotAtNotFoundError extends Error {
-  /** 指定した時刻 (エポックミリ秒) */
-  readonly timestampMs: number;
-
-  constructor(timestampMs: number) {
-    super(`snapshot at the given time is not found: timestampMs=${timestampMs}`);
-    this.name = "SnapshotAtNotFoundError";
-    this.timestampMs = timestampMs;
-  }
-}
-
-/** カタログに保存しているスキーマと、登録しようとしているスキーマが違う */
-export class SchemaMismatchError extends Error {
-  constructor(table: string) {
-    super(`schema does not match the catalog: table=${table}`);
-    this.name = "SchemaMismatchError";
-  }
-}
-
-/** IcebergStore で登録したテーブル */
-type RegisteredTable =
-  | { readonly kind: "scalar"; readonly schema: Schema; readonly defaults: ColumnDefaults }
-  | { readonly kind: "json"; readonly schema: JsonSchema };
 
 /** Iceberg のカタログとデータファイルを、同じ時点で見せるスナップショット */
 export interface CatalogSnapshot extends Snapshot {
@@ -1023,7 +987,7 @@ export class IcebergStore {
       return;
     }
     const sealed = pending.filter((path) => parseSealedSegmentPath(path) !== undefined);
-    const puffin = pending.filter((path) => path.startsWith("tables/") && path.endsWith(".puffin"));
+    const puffin = pending.filter((path) => isDeletionVectorPath(path));
     let deleted: readonly string[];
     try {
       deleted = [
@@ -1340,17 +1304,7 @@ export class IcebergStore {
         const covered = uncoveredSegments.filter(
           (segment) =>
             !rewriteOutputPaths.has(segment.path) &&
-            currentSegments.some(
-              (current) =>
-                current.table === segment.table &&
-                // 連番はテーブルとパーティションの組で数えるため、パーティションも比べる。
-                // パーティションを比べないと、別のパーティションの新しいセグメントを
-                // 書き換えの出力と誤認して削除する
-                current.partitionMs === segment.partitionMs &&
-                current.partitionStartMs === segment.partitionStartMs &&
-                segment.sequence <= current.lastSequence &&
-                current.sequence <= segment.lastSequence,
-            ),
+            currentSegments.some((current) => rangesOverlap(current, segment)),
         );
         const coveredIds = new Set(covered.map((segment) => segment.id));
         const coveredPaths = covered.map((segment) => segment.path);
@@ -2023,21 +1977,11 @@ function rewrittenFilesOf(
 ): Map<string, { firstRowId: bigint; dataSequenceNumber: number }> {
   const rewrittenFiles = new Map<string, { firstRowId: bigint; dataSequenceNumber: number }>();
   for (const output of outputs) {
-    let inputs = replaced.filter(
-      (input) =>
-        input.partitionMs === output.partitionMs &&
-        input.partitionStartMs === output.partitionStartMs &&
-        input.sequence >= output.sequence &&
-        input.lastSequence <= output.lastSequence,
-    );
+    let inputs = replaced.filter((input) => isInputOf(output, input));
     if (inputs.length === 0) {
       // スキーマを変える書き直しでは、出力に新しい連番を割り当てるため、
       // 連番の範囲では入力を求められない。同じパーティションの入力を対応させる
-      inputs = replaced.filter(
-        (input) =>
-          input.partitionMs === output.partitionMs &&
-          input.partitionStartMs === output.partitionStartMs,
-      );
+      inputs = replaced.filter((input) => hasSamePartitionRange(output, input));
     }
     const inputFiles = inputs.flatMap((input) => {
       const { path } = input;
@@ -2124,132 +2068,4 @@ function recordAtVersion(
     throw new SnapshotVersionNotFoundError(version);
   }
   return record;
-}
-
-/**
- * JSON テーブルの shredding 構成を、metadata.json の properties に書く形にする
- *
- * この構成を変えると、既存ファイルと新しいファイルで `typed_value` の持ち方が変わる。
- * 再起動後に黙って変えられないよう、metadata に残して照合する。
- */
-function shreddingPropertiesOf(registered: RegisteredTable): Readonly<Record<string, string>> {
-  if (registered.kind !== "json") {
-    return {};
-  }
-  const keys = [...jsonShreddedKeysOf(registered.schema, jsonColumnsOf(registered.schema))];
-  return keys.length === 0 ? {} : { "ake.shredded-columns": keys.join(",") };
-}
-
-/**
- * カタログに保存しているスキーマのカラム定義を返す
- *
- * 登録済みのスキーマは、まだコミットしていないカラム追加を反映している。そのスキーマで
- * ファイルを読むと、書き直していないファイルに無いカラムを要求して失敗する。カタログから
- * 読めない場合は、登録済みのスキーマを使う。
- */
-function catalogFieldsOf(record: CatalogRecord, schema: Schema): readonly FieldDefinition[] {
-  return userFieldsOfMetadata(record.metadataBytes) ?? fieldsOf(schema);
-}
-
-/** 置き換えたセグメントの概要を返す */
-function deletedFilesOf(segments: readonly SegmentInfo[]): {
-  readonly fileCount: number;
-  readonly rowCount: bigint;
-  readonly fileSize: bigint;
-} {
-  return {
-    fileCount: segments.length,
-    rowCount: segments.reduce((total, segment) => total + (segment.rows ?? 0n), 0n),
-    fileSize: segments.reduce((total, segment) => total + segment.bytes, 0n),
-  };
-}
-
-/** metadata.json の properties から、Shredding したカラムの並びを返す */
-function shreddedColumnsOf(metadataBytes: Uint8Array): readonly string[] | undefined {
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(new TextDecoder().decode(metadataBytes));
-  } catch {
-    return undefined;
-  }
-  if (typeof parsed !== "object" || parsed === null) {
-    return undefined;
-  }
-  const properties: unknown = Reflect.get(parsed, "properties");
-  if (typeof properties !== "object" || properties === null) {
-    return undefined;
-  }
-  const value: unknown = Reflect.get(properties, "ake.shredded-columns");
-  if (typeof value !== "string" || value === "") {
-    return undefined;
-  }
-  return value.split(",");
-}
-
-/** Iceberg の型を、Ake のスカラーカラムの型へ戻す */
-const ICEBERG_VALUE_TYPES: Readonly<Record<string, ValueType>> = {
-  boolean: "boolean",
-  int: "int32",
-  long: "int64",
-  float: "float32",
-  double: "float64",
-  binary: "binary",
-  string: "string",
-};
-
-/** パーティション用のカラムの名前 */
-const PARTITION_COLUMN_NAME = "_ake_partition_start_ms";
-
-/** metadata.json のスキーマから、ユーザーのカラム定義を読む */
-function userFieldsOfMetadata(metadataBytes: Uint8Array): FieldDefinition[] | undefined {
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(new TextDecoder().decode(metadataBytes));
-  } catch {
-    return undefined;
-  }
-  if (typeof parsed !== "object" || parsed === null) {
-    return undefined;
-  }
-  const schemasValue: unknown = Reflect.get(parsed, "schemas");
-  const currentIdValue: unknown = Reflect.get(parsed, "current-schema-id");
-  if (!Array.isArray(schemasValue)) {
-    return undefined;
-  }
-  const currentId = typeof currentIdValue === "number" ? currentIdValue : 0;
-  const current: unknown = schemasValue.find(
-    (candidate) =>
-      typeof candidate === "object" &&
-      candidate !== null &&
-      Reflect.get(candidate, "schema-id") === currentId,
-  );
-  if (typeof current !== "object" || current === null) {
-    return undefined;
-  }
-  const rawFields: unknown = Reflect.get(current, "fields");
-  if (!Array.isArray(rawFields)) {
-    return undefined;
-  }
-  const fields: FieldDefinition[] = [];
-  for (const raw of rawFields) {
-    if (typeof raw !== "object" || raw === null) {
-      return undefined;
-    }
-    const name: unknown = Reflect.get(raw, "name");
-    const required: unknown = Reflect.get(raw, "required");
-    const typeName: unknown = Reflect.get(raw, "type");
-    if (typeof name !== "string" || typeof required !== "boolean" || typeof typeName !== "string") {
-      return undefined;
-    }
-    // パーティション用のカラムは、ユーザーのカラムではない
-    if (name !== PARTITION_COLUMN_NAME) {
-      const type = ICEBERG_VALUE_TYPES[typeName];
-      if (type === undefined) {
-        // timestamp や variant を含むテーブルは、スキーマの拡張をまだ受け付けない
-        return undefined;
-      }
-      fields.push({ name, type, nullable: !required });
-    }
-  }
-  return fields;
 }

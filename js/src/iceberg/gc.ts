@@ -11,6 +11,7 @@ import { catalogLockName } from "../lock.ts";
 import { parseSealedSegmentPath } from "../segment-path.ts";
 import { OpfsStorage } from "../storage/opfs.ts";
 import { IcebergCatalog } from "./catalog.ts";
+import { isDeletionVectorPath } from "./paths.ts";
 
 /** 孤立ファイルの回収結果 */
 export interface OrphanGcResult {
@@ -25,10 +26,7 @@ const STORE_ALREADY_OPEN_PREFIX = "store is already open in another worker:";
 
 /** Iceberg のストアが保存するファイルかどうか */
 function isKnownStoredFile(path: string): boolean {
-  return (
-    parseSealedSegmentPath(path) !== undefined ||
-    (path.startsWith("tables/") && path.endsWith(".puffin"))
-  );
+  return parseSealedSegmentPath(path) !== undefined || isDeletionVectorPath(path);
 }
 
 /** ストアがほかのワーカーで開かれているかどうか */

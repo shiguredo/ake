@@ -9,10 +9,13 @@ import { callInitializedWasm } from "../wasm.ts";
 import { icebergSchemaMatches, icebergSnapshot } from "../wasm/ake_wasm.js";
 import type { CatalogColumnStatistics, CatalogRecord } from "./catalog.ts";
 
+/** Iceberg v3 以外のメタデータを読んだときに、Rust が返すメッセージの先頭 */
+const UNSUPPORTED_VERSION_PREFIX = "unsupported iceberg format version: expected=3, actual=";
+
 /** Iceberg v3 以外のメタデータを読んだ */
 export class UnsupportedFormatError extends Error {
   constructor(actual: unknown) {
-    super(`unsupported iceberg format version: expected=3, actual=${String(actual)}`);
+    super(`${UNSUPPORTED_VERSION_PREFIX}${String(actual)}`);
     this.name = "UnsupportedFormatError";
   }
 }
@@ -120,15 +123,13 @@ function randomSnapshotId(): number {
   return high * 2 ** 32 + low || 1;
 }
 
-const unsupportedVersionPrefix = "unsupported iceberg format version: expected=3, actual=";
-
 /** Rust が検出した形式の非対応を、ストアの公開エラー型へ戻す */
 function callIceberg<Result>(body: () => Result): Result {
   try {
     return callInitializedWasm(body);
   } catch (error) {
-    if (error instanceof Error && error.message.startsWith(unsupportedVersionPrefix)) {
-      throw new UnsupportedFormatError(error.message.slice(unsupportedVersionPrefix.length));
+    if (error instanceof Error && error.message.startsWith(UNSUPPORTED_VERSION_PREFIX)) {
+      throw new UnsupportedFormatError(error.message.slice(UNSUPPORTED_VERSION_PREFIX.length));
     }
     throw error;
   }

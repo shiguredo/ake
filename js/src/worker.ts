@@ -82,6 +82,8 @@ interface OpenStore {
   readonly clients: Map<MessagePort, Set<Promise<void>>>;
   /** 作成済みのテーブルの定義 (キーは名前、値は定義を文字列にしたもの) */
   readonly tables: Map<string, TableRegistration>;
+  /** ワーカーがこのストアを閉じたかどうか */
+  closed: boolean;
 }
 
 /** 起動済みのエンジンと異なるリテンションが明示された */
@@ -233,6 +235,7 @@ async function start(
     timer,
     clients,
     tables: new Map(),
+    closed: false,
   };
 }
 
@@ -485,6 +488,7 @@ async function detach(port: MessagePort): Promise<void> {
     return;
   }
   store = undefined;
+  current.closed = true;
   clearInterval(current.timer);
   // 次の open が同じディレクトリを取得する前に排他の解放まで待つ
   await current.runner.close();
@@ -604,7 +608,7 @@ async function deleteSealedFiles(current: OpenStore, paths: readonly string[]): 
   const deleted: string[] = [];
   for (const path of paths) {
     // ワーカーがストアを閉じた場合は、残りを消さずに次の保守に任せる。
-    if (store !== current) {
+    if (current.closed) {
       break;
     }
     try {

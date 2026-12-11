@@ -5,6 +5,7 @@ import { parseSealedSegmentPath } from "../segment-path.ts";
 import type { Snapshot, SegmentInfo } from "../store.ts";
 import type { IcebergCatalogDataFile, CatalogDeleteFile } from "./catalog.ts";
 import { writeIcebergFile } from "./export.ts";
+import { deletionVectorPathOf } from "./paths.ts";
 import { buildPuffinDeletionVectors } from "./puffin.ts";
 import { rowAt } from "./rows.ts";
 
@@ -105,7 +106,7 @@ export async function writeDeletionVectors(input: {
     positions: [...positions].map(BigInt).toSorted(comparePositions),
   }));
   const puffin = await buildPuffinDeletionVectors(vectors);
-  const puffinRelativePath = `tables/${input.table}/metadata/dv-${input.version}-${crypto.randomUUID()}.puffin`;
+  const puffinRelativePath = deletionVectorPathOf(input.table, input.version);
   await writeIcebergFile(input.directory, puffinRelativePath, puffin.bytes);
   const prefix = `opfs://${input.directory}/`;
   const deleteFiles: CatalogDeleteFile[] = [];
