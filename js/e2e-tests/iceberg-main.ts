@@ -2022,13 +2022,23 @@ async function jsonReadScenario(): Promise<Record<string, unknown>> {
       '{"time":"2026-12-01T00:00:00Z","status":200,"path":"/a","ok":true,"value":1.5,"items":[1,"x",null],"nested":{"ok":false,"n":2}}',
     );
     table.appendJson('{"time":"2026-12-01T00:00:01Z","ts":1796083201000,"status":null}');
+    // 2^53 を超える整数は、JSON.parse により IEEE-754 の倍精度へ丸まる
+    table.appendJson('{"time":"2026-12-01T00:00:02Z","big":9007199254740993}');
     await store.commit();
 
     const rows = await store.read(JSON_TABLE);
+    // readStream も read と同じ payload を返す
+    const streamed: Readonly<Record<string, unknown>>[] = [];
+    for await (const row of store.readStream(JSON_TABLE)) {
+      streamed.push(row);
+    }
     return {
       count: rows.length,
       first: rows[0],
       second: rows[1],
+      big: rows[2]?.["big"],
+      streamCount: streamed.length,
+      streamFirst: streamed[0],
     };
   } finally {
     await store.close();

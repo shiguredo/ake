@@ -1,7 +1,7 @@
 // 配布物 (dist) を相手にする E2E テスト用のページ。
 //
 // 公開 API だけを使う。低レベル Store、エンジン、OPFS、カタログの直接操作は公開して
-// いないため、ここでは IcebergStore (`@shiguredo/ake` の Store) と、読み取り専用の
+// いないため、ここでは `@shiguredo/ake` の Store と、読み取り専用の
 // Parquet API だけを使う。
 
 import { Store } from "@shiguredo/ake";

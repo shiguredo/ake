@@ -9,7 +9,7 @@ import type { Snapshot, SegmentInfo } from "../store.ts";
 import { fromCatalogStatistics } from "./catalog.ts";
 import type { IcebergCatalogDataFile, CatalogDeleteFile } from "./catalog.ts";
 import { segmentRelativePathOf } from "./export.ts";
-import { matchesFilter, mayMatchStatistics } from "./filter.ts";
+import { matchesFilter, mayMatchStatistics, validateFilter } from "./filter.ts";
 import type { ReadFilter } from "./filter.ts";
 import { readDeletionPositions } from "./positions.ts";
 import { rowAt } from "./rows.ts";
@@ -32,6 +32,19 @@ export interface ReadTableInput {
   readonly fields: readonly FieldDefinition[];
   /** 行のフィルタ。統計で一致しないと分かったファイルは読まない */
   readonly where?: ReadFilter | undefined;
+}
+
+/** データファイル 1 つ分の削除位置を読む。削除ベクターが無ければ空を返す */
+async function deletedPositionsOf(
+  directory: string,
+  deleteFiles: readonly CatalogDeleteFile[],
+  relativePath: string,
+): Promise<ReadonlySet<string>> {
+  if (deleteFiles.length === 0) {
+    return new Set<string>();
+  }
+  const positions = await readDeletionPositions(directory, deleteFiles);
+  return positions.get(relativePath) ?? new Set<string>();
 }
 
 /** 1 つのデータファイルを読み、削除済みの位置を除いた行を返す */
@@ -84,7 +97,10 @@ export async function readTableRows(
 export async function* iterateTableRows(
   input: ReadTableInput,
 ): AsyncGenerator<Readonly<Record<string, unknown>>> {
-  const deletedByFile = await readDeletionPositions(input.directory, input.deleteFiles);
+  if (input.where !== undefined) {
+    // 統計の有無や `and` の枝刈りに左右されず、不正なフィルタは読み取りの前に拒否する
+    validateFilter(input.fields, input.where);
+  }
   for (const dataFile of input.dataFiles) {
     // 統計から一致する行がないと分かるファイルは読まない
     const statistics =
@@ -92,7 +108,11 @@ export async function* iterateTableRows(
     const mayMatch =
       input.where === undefined || mayMatchStatistics(statistics, input.fields, input.where);
     if (mayMatch) {
-      const deleted = deletedByFile.get(dataFile.relativePath) ?? new Set<string>();
+      // 刈り込んだファイルの Puffin は読まない。削除ベクターはファイルごとに読む
+      const deleteFiles = input.deleteFiles.filter(
+        (file) => file.referencedDataFile === dataFile.relativePath,
+      );
+      const deleted = await deletedPositionsOf(input.directory, deleteFiles, dataFile.relativePath);
       const fileRows = await readDataFile(input, dataFile, deleted);
       for (const row of fileRows) {
         if (input.where === undefined || matchesFilter(row, input.where)) {
@@ -130,8 +150,21 @@ export interface ReadJsonTableInput {
 export async function readJsonTableRows(
   input: ReadJsonTableInput,
 ): Promise<readonly Readonly<Record<string, unknown>>[]> {
-  const deletedByFile = await readDeletionPositions(input.directory, input.deleteFiles);
   const rows: Readonly<Record<string, unknown>>[] = [];
+  for await (const row of iterateJsonTableRows(input)) {
+    rows.push(row);
+  }
+  return rows;
+}
+
+/**
+ * JSON テーブルの行を、1 ファイルずつ読む
+ *
+ * 行の順序と削除ベクターの適用は [`readJsonTableRows`] と同じである。
+ */
+export async function* iterateJsonTableRows(
+  input: ReadJsonTableInput,
+): AsyncGenerator<Readonly<Record<string, unknown>>> {
   for (const dataFile of input.dataFiles) {
     const segment = input.segments.find(
       (candidate) =>
@@ -147,7 +180,10 @@ export async function readJsonTableRows(
       throw new Error(`too many rows to read: path=${dataFile.relativePath}`);
     }
     const values = result.columns[0]?.values ?? [];
-    const deleted = deletedByFile.get(dataFile.relativePath) ?? new Set<string>();
+    const deleteFiles = input.deleteFiles.filter(
+      (deleteFile) => deleteFile.referencedDataFile === dataFile.relativePath,
+    );
+    const deleted = await deletedPositionsOf(input.directory, deleteFiles, dataFile.relativePath);
     for (let position = 0; position < values.length; position += 1) {
       if (!deleted.has(String(position))) {
         const text = values[position];
@@ -162,9 +198,8 @@ export async function readJsonTableRows(
             `json payload is not an object: table=${input.table}, path=${dataFile.relativePath}, position=${position}`,
           );
         }
-        rows.push(Object.fromEntries(Object.entries(parsed)));
+        yield Object.fromEntries(Object.entries(parsed));
       }
     }
   }
-  return rows;
 }

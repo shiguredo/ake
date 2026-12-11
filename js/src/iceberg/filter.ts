@@ -263,3 +263,42 @@ export function mayMatchStatistics(
     }
   }
 }
+
+/**
+ * フィルタが、テーブルのカラムと型に対して正しいことを確かめる
+ *
+ * 統計の有無にかかわらず、読み取りの開始時に 1 回だけ呼ぶ。ファイルごとの統計判定で
+ * 検証すると、統計のないファイルだけ不正なフィルタが素通りしたり、`and` の前段で
+ * ファイルが刈られた後段が検証されなかったりする。
+ */
+export function validateFilter(fields: readonly FieldDefinition[], filter: ReadFilter): void {
+  if ("and" in filter) {
+    for (const child of filter.and) {
+      validateFilter(fields, child);
+    }
+    return;
+  }
+  if ("or" in filter) {
+    for (const child of filter.or) {
+      validateFilter(fields, child);
+    }
+    return;
+  }
+  if ("not" in filter) {
+    validateFilter(fields, filter.not);
+    return;
+  }
+  const field = fields.find((candidate) => candidate.name === filter.column);
+  if (field === undefined) {
+    throw new RangeError(`unknown filter column: column=${filter.column}`);
+  }
+  // isNull と notNull は値を取らない
+  if (!("value" in filter)) {
+    return;
+  }
+  if (!valueMatchesType(field.type, filter.value)) {
+    throw new RangeError(
+      `filter value does not match the column type: column=${filter.column}, type=${field.type}`,
+    );
+  }
+}

@@ -233,7 +233,7 @@ const deleted = await store.deleteWhere("rtc_stats", (row) => row.kind === "audi
 - 削除は行の位置を Puffin の Deletion Vectors に記録する。データファイルは書き換えない
 - 削除した行は `read()` と、DuckDB-Wasm などの削除 manifest を解釈する読み取り経路で除外される
 - 現在のカタログが参照するデータファイルを読む。1 ファイルあたり 100 万行、128 MiB を超えるファイルは対象にできない
-- JSON テーブルは `read()` では読めない。`UnsupportedReadError` になる
+- JSON テーブルも `read()` と `readStream()` で読める。payload の JSON の値を返す。`where` は受け付けない
 
 ## データ型
 
@@ -266,7 +266,7 @@ const deleted = await store.deleteWhere("rtc_stats", (row) => row.kind === "audi
 | `timestampUnixMilliseconds` | INT64 (TIMESTAMP) | 1970-01-01T00:00:00 (UTC) からのミリ秒数 |
 
 - TIMESTAMP は、UTC の 1970-01-01T00:00:00 からのマイクロ秒である。DuckDB では `TIMESTAMP WITH TIME ZONE` として読める
-- VARIANT は、`store.jsonTable()` の `payload` のカラムで使う。Variant Binary Encoding で書き、Shredding は行わない
+- VARIANT は、`store.jsonTable()` の `payload` のカラムで使う。Variant Binary Encoding で書く。`jsonTable()` の `shredded` に指定したトップレベルのスカラーカラムは、Shredding して `typed_value` に書く
 - TIMESTAMP と VARIANT は、DuckDB 2.0.1 と DuckDB-Wasm で読めることを確認している
 - `store.table()` では、TIMESTAMP と VARIANT をまだ指定できない
 - Rust からは、すべてのデータ型をどのテーブルでも使える
@@ -382,7 +382,7 @@ console.log(result.compacted, result.replaced);
 - `segmentRelativePathOf(segment)`: セグメントのストアからの相対パスを返す
 - `wasmUrl`、`loadWasm`、`initWasm`: Wasm の読み込み。Node.js など `fetch` が `file://` を読めない環境で使う
 
-低レベル `Store`、エンジン、OPFS、IndexedDB のカタログを直接操作する API は公開していない。これらは IcebergStore の可視性、リテンション、コンパクションの前提を壊し得るためである。通常の読み書きは `@shiguredo/ake` の `Store` を使う。
+低レベル `Store`、エンジン、OPFS、IndexedDB のカタログを直接操作する API は公開していない。これらは Store の可視性、リテンション、コンパクションの前提を壊し得るためである。通常の読み書きは `@shiguredo/ake` の `Store` を使う。
 
 `buildIcebergTable` などの `options.snapshot` には、`Store.snapshot()` が返すスナップショットを渡せる。`IcebergCatalog` や `openCatalog` は内部実装である。
 

@@ -7,7 +7,7 @@ Ake は、ブラウザでアプリのデータを追記し、Parquet として�
 
 ## 高レベル `@shiguredo/ake`
 
-高レベルの `Store` は `IcebergStore` である。追加した行は一定間隔で自動的に Iceberg のスナップショットとして公開される。カタログ、データファイル、Deletion Vectors の管理は `Store` が行うため、通常の利用者は Iceberg を意識する必要はない。
+高レベルの `Store` は、Iceberg のメタデータを内部で管理する。追加した行は一定間隔で自動的に Iceberg のスナップショットとして公開される。カタログ、データファイル、Deletion Vectors の管理は `Store` が行うため、通常の利用者は Iceberg を意識する必要はない。
 
 Iceberg のスナップショット、manifest、Deletion Vectors を直接扱うのは、DuckDB-Wasm などの外部エンジンへテーブルを渡す場合だけである。通常の読み取りには `read()`、削除には `deleteWhere()` を使う。
 
@@ -57,7 +57,7 @@ await snapshot.close();
 
 `retention` はデータの寿命、`snapshotRetentionCount` は Iceberg の版の保持数である。通常の利用で変更するのは `retention` だけでよい。
 
-`Store.open()` の引数は `IcebergStoreOptions` である。リテンションの値はパーティション幅以上の安全な整数をミリ秒で指定する。全体の値がある場合は、テーブルごとの値をそれ以下にする。詳しくは [リテンション仕様](RETENTION.md) を参照する。
+`Store.open()` の引数は `StoreOptions` である。リテンションの値はパーティション幅以上の安全な整数をミリ秒で指定する。全体の値がある場合は、テーブルごとの値をそれ以下にする。詳しくは [リテンション仕様](RETENTION.md) を参照する。
 
 パーティションの幅は、ストアを開くときに確定する。幅は保存形式 (Hive のパス) に入るため、開いた後に変えることはできず、既存のストアと違う幅ではリジェクトする。
 
@@ -74,7 +74,7 @@ await snapshot.close();
 | `table(name, schema, options?)` | テーブルを取得して登録する。登録が成功してから解決する。同じエンジンで登録済みの名前は、カラムの順序と種別を含めて定義が一致するときだけ取得できる。カタログに保存しているスキーマの末尾にカラムを追加できる。NULL を許容しないカラムを追加する場合は、`options.defaults` に既定値を指定する。追加したカラムは、既存の行では既定値、既定値がなければ NULL になる。それ以外のスキーマの変更は `SchemaMismatchError` でリジェクトする |
 | `jsonTable(name, schema)` | JSON のテキストを行として取り込むテーブルを取得して登録する。登録が成功してから解決する。カタログに保存しているスキーマと違う場合は `SchemaMismatchError` でリジェクトする |
 | `read(table, options?)` | 現在のカタログが参照する行を返す。スカラーカラムのテーブルでは、ユーザーが定義したカラムの行を返す。JSON テーブルでは、payload の JSON をそのまま返す。`options.where` にフィルタを渡すと、統計から一致する行がないと分かるファイルを読まず、残りのファイルでも行を絞り込む。JSON テーブルでは `where` を受け付けない。Deletion Vectors に記録された行は除く |
-| `readStream(table, options?)` | 現在のカタログが参照する行を、1 ファイルずつ返す非同期の反復子を返す。`options.where` は `read` と同じである。すべての行をメモリに載せない。JSON テーブルは未対応で、`UnsupportedReadError` になる |
+| `readStream(table, options?)` | 現在のカタログが参照する行を、1 ファイルずつ返す非同期の反復子を返す。`options.where` は `read` と同じである。すべての行をメモリに載せない。JSON テーブルでも `read()` と同じ payload を返す。JSON テーブルでは `where` を受け付けない |
 | `deleteWhere(table, predicate)` | 述語に一致する行を削除し、削除した行数を返す。スカラーカラムのテーブルと、JSON テーブルの型付きカラムを対象にする |
 | `onDropped` | 行を保存できずに捨てたときに呼ばれる関数を設定する |
 | `onCommitError` | 自動コミットや自動保守に失敗したときに呼ばれる関数を設定する。次の周期で再試行する |
@@ -194,7 +194,6 @@ const count = await store.withSnapshot(async (snapshot) => {
 | `SnapshotVersionNotFoundError` | 指定したバージョンのスナップショットをカタログに保持していない |
 | `SnapshotAtNotFoundError` | 指定した時刻以前のスナップショットをカタログに保持していない |
 | `SchemaMismatchError` | カタログに保存しているスキーマと違うスキーマで、同じテーブルを登録しようとした |
-| `UnsupportedReadError` | `read()` が対応していないテーブルを読もうとした |
 | `UnsupportedFormatError` | カタログに保存している metadata.json の format version が 3 ではない |
 
 `segments` の各要素 `SegmentInfo` は、`id`、`table`、`partitionMs`、`partitionStartMs`、`sequence`、`lastSequence`、`bytes`、`rows` を持つ。
@@ -257,7 +256,7 @@ for (const row of rows) {
 }
 ```
 
-スカラーカラムのテーブルでは、行はユーザーが定義したカラムだけを持ち、`_row_id` などの内部のカラムは含まない。JSON テーブルでは、行は payload の JSON の値そのものである。行の順序は、カタログに記録されたデータファイルの順序と、そのファイル内の行位置の昇順である。Deletion Vectors を持たないテーブルも同じ API で読める。JSON テーブルの payload がオブジェクトでない場合はエラーになる。
+スカラーカラムのテーブルでは、行はユーザーが定義したカラムだけを持ち、`_row_id` などの内部のカラムは含まない。JSON テーブルでは、行は payload の JSON の値そのものである。行の順序は、カタログに記録されたデータファイルの順序と、そのファイル内の行位置の昇順である。Deletion Vectors を持たないテーブルも同じ API で読める。JSON テーブルの payload がオブジェクトでない場合はエラーになる。payload は `JSON.parse` で読むため、数値は IEEE-754 の倍精度になる。`2^53` を超える整数は丸まるため、そのような値は文字列として入れる。
 
 データファイル 1 つあたり 100 万行、128 MiB を超える場合は、読み取りの上限を超えたことを示すエラーになる。`snapshot()` の `getFile()` は Parquet をそのまま返すため、Deletion Vectors を適用した行が必要な場合は `read()` を使う。Deletion Vectors の保存形式、削除 manifest、コンパクション、GC の詳細は [Deletion Vectors](iceberg/deletion-vectors.md) を参照する。
 
@@ -270,7 +269,7 @@ for (const row of rows) {
 - `segmentRelativePathOf(segment)`: セグメントのストアからの相対パスを返す
 - Wasm の読み込み (`wasmUrl`、`loadWasm`、`initWasm`)
 
-低レベル `Store`、エンジン、OPFS、IndexedDB のカタログを直接操作する API は公開していない。これらは IcebergStore の可視性、リテンション、コンパクションの前提を壊し得るため、内部専用である。通常の読み書きは `@shiguredo/ake` の `Store` を使う。
+低レベル `Store`、エンジン、OPFS、IndexedDB のカタログを直接操作する API は公開していない。これらは Store の可視性、リテンション、コンパクションの前提を壊し得るため、内部専用である。通常の読み書きは `@shiguredo/ake` の `Store` を使う。
 
 ### Iceberg のメタデータ
 
@@ -401,7 +400,7 @@ NULL を許容するカラムは `validity` を持つ。0 が NULL である。N
 
 VARIANT のカラムを読み出す。`columns` に VARIANT のカラム名を 1 つ以上指定する。戻り値は `{ numRows, columns, truncated }` である。`columns` の各要素は `{ name, type: "variant", values }` を持ち、`values` は行ごとの JSON のテキストである。`maxRows` などの上限と `signal` は `readParquetColumns` と同じである。
 
-VARIANT のカラムは、初期実装では列として読めない。Footer には `variant` として現れる。列を読む場合は、VARIANT を含めないよう `columns` を明示する。
+VARIANT のカラムは `readParquetColumns` では列として読めない。Footer には `variant` として現れる。VARIANT を含めないよう `columns` を明示するか、`readParquetVariants` を使う。`readParquetVariants` は VARIANT を JSON のテキストとして返す。
 
 #### エラー
 

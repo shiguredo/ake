@@ -1,7 +1,7 @@
 // 配布物 (dist) を相手に、公開 API だけで保存と読み取りができることを確かめる。
 //
 // 低レベル Store、エンジン、OPFS、カタログの直接操作は公開していない。ここでは
-// IcebergStore と読み取り専用の Parquet API だけを使う。
+// Store と読み取り専用の Parquet API だけを使う。
 
 import assert from "node:assert/strict";
 

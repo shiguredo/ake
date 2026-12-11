@@ -47,7 +47,7 @@ manifest list にはデータ manifest と削除 manifest を別のエントリ�
 
 `Store.read(table)` は、カタログが参照するデータファイルを読み、Deletion Vectors の位置の行を除いて返す。`snapshot()` の `getFile()` は Parquet をそのまま返すため、Deletion Vectors を適用したい場合は `read()` を使う。DuckDB-Wasm の Iceberg 拡張のように削除 manifest を解釈する読み取り経路は、`getFile()` が返す Parquet をそのまま読んでも削除を適用できる。
 
-現在の `read()` はスカラーカラムのテーブルだけを対象にする。JSON テーブルは `UnsupportedReadError` で拒否する。
+`read()` はスカラーカラムのテーブルと JSON テーブルの両方を対象にする。JSON テーブルでは payload をそのまま返し、`where` は受け付けない。
 
 ## コンパクション
 

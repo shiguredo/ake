@@ -45,7 +45,12 @@ import type { IcebergFieldDefinition } from "./export.ts";
 import type { ReadFilter } from "./filter.ts";
 import { destroyIcebergStorage, gcOrphanFiles } from "./gc.ts";
 import { readDeletionPositions } from "./positions.ts";
-import { iterateTableRows, readJsonTableRows, readTableRows } from "./read.ts";
+import {
+  iterateJsonTableRows,
+  iterateTableRows,
+  readJsonTableRows,
+  readTableRows,
+} from "./read.ts";
 import {
   expiryCutoffOf,
   normalizeIcebergRetention,
@@ -139,17 +144,6 @@ function hasOpenCatalogReadLock(name: string): boolean {
 }
 
 /** 行の読み取りに対応していないテーブル */
-export class UnsupportedReadError extends Error {
-  /** 読み取ろうとしたテーブル */
-  readonly table: string;
-
-  constructor(table: string) {
-    super(`read is not supported for this table: table=${table}`);
-    this.name = "UnsupportedReadError";
-    this.table = table;
-  }
-}
-
 export class SnapshotOpenError extends Error {
   constructor(operation: string) {
     super(`cannot ${operation} while an iceberg snapshot of this store is open: close it first`);
@@ -1565,8 +1559,8 @@ export class IcebergStore {
    * 除いて返す。削除ベクターを適用するのはこの API であり、`snapshot()` の
    * `getFile()` が返す Parquet には削除済みの行も含まれる。
    *
-   * 現時点ではスカラーカラムのテーブルだけを対象にする。JSON テーブルは
-   * `UnsupportedReadError` で拒否する。
+   * スカラーカラムのテーブルでは `where` を受け付ける。JSON テーブルでは `where` を
+   * 受け付けず、payload をそのまま JSON の値として返す。
    */
   read(
     tableName: string,
@@ -1634,8 +1628,11 @@ export class IcebergStore {
     if (registered === undefined) {
       throw new Error(`table is not registered: table=${tableName}`);
     }
-    if (registered.kind !== "scalar") {
-      throw new UnsupportedReadError(tableName);
+    if (registered.kind === "json") {
+      if (options.where !== undefined) {
+        throw new RangeError("where is not supported for json tables");
+      }
+      return this.#readJsonStream(tableName, registered.schema.payload);
     }
     return this.#readStream(tableName, fieldsOf(registered.schema), options.where);
   }
@@ -1661,6 +1658,31 @@ export class IcebergStore {
         deleteFiles: record.deleteFiles ?? [],
         fields,
         where,
+      });
+    } finally {
+      await snapshot.close();
+    }
+  }
+
+  /** スナップショットを開いたまま、JSON テーブルの行を 1 ファイルずつ返す */
+  async *#readJsonStream(
+    tableName: string,
+    payload: string,
+  ): AsyncGenerator<Readonly<Record<string, unknown>>> {
+    const snapshot = await this.snapshot();
+    try {
+      const record = snapshot.records.get(tableName);
+      if (record === undefined) {
+        return;
+      }
+      yield* iterateJsonTableRows({
+        directory: this.#directory,
+        table: tableName,
+        segments: snapshot.segments,
+        getFile: snapshot.getFile,
+        dataFiles: record.dataFiles,
+        deleteFiles: record.deleteFiles ?? [],
+        payload,
       });
     } finally {
       await snapshot.close();

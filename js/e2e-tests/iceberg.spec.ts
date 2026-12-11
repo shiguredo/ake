@@ -442,7 +442,7 @@ test("Iceberg の仮想 FS 読み取りを一通り検証する", async ({ page,
 
   const jsonRead = scenarioOf(results, "json_read");
   assertSucceeded(jsonRead);
-  assert.equal(jsonRead.details["count"], 2);
+  assert.equal(jsonRead.details["count"], 3);
   // payload の JSON をそのまま読み戻せる
   assert.deepEqual(
     jsonRead.details["first"],
@@ -454,6 +454,11 @@ test("Iceberg の仮想 FS 読み取りを一通り検証する", async ({ page,
     jsonRead.details["second"],
     JSON.parse('{"time":"2026-12-01T00:00:01Z","ts":1796083201000,"status":null}'),
   );
+  // 2^53 を超える整数は倍精度に丸まる。この制限は docs/API.md に書く
+  assert.equal(jsonRead.details["big"], 9_007_199_254_740_992);
+  // readStream も read と同じ行を返す
+  assert.equal(jsonRead.details["streamCount"], 3);
+  assert.deepEqual(jsonRead.details["streamFirst"], jsonRead.details["first"]);
 
   const manifestAppend = scenarioOf(results, "manifest_append");
   assertSucceeded(manifestAppend);

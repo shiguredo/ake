@@ -3,7 +3,7 @@
 import { assert, test } from "vite-plus/test";
 
 import type { ManifestColumnStatistics } from "../src/iceberg/catalog.ts";
-import { mayMatchStatistics, matchesFilter } from "../src/iceberg/filter.ts";
+import { mayMatchStatistics, matchesFilter, validateFilter } from "../src/iceberg/filter.ts";
 import { fieldsOf } from "../src/schema.ts";
 
 /** value は INT32、label は STRING のカラム */
@@ -126,4 +126,24 @@ test("論理演算と NULL の統計を扱う", () => {
     mayMatchStatistics(undefined, FIELDS, { column: "value", op: "eq", value: 1 }),
     true,
   );
+});
+
+test("不正なフィルタは読み取りの前に拒否する", () => {
+  // 統計がないファイルでも、存在しないカラムは拒否する
+  assert.throws(() => {
+    validateFilter(FIELDS, { column: "missing", op: "eq", value: 1 });
+  }, RangeError);
+  // カラムの型と違う値も拒否する
+  assert.throws(() => {
+    validateFilter(FIELDS, { column: "value", op: "eq", value: "x" });
+  }, RangeError);
+  // and の後段にある不正も、ファイルを刈る前に拒否する
+  assert.throws(() => {
+    validateFilter(FIELDS, {
+      and: [
+        { column: "value", op: "eq", value: 1 },
+        { column: "missing", op: "eq", value: 1 },
+      ],
+    });
+  }, RangeError);
 });
