@@ -9,7 +9,7 @@
 // - 読み取り中は Web Locks の共有ロックで守り、コンパクションは排他ロックを取る
 // - 2 つのタブから同じテーブルを同時に読める
 
-import type { JsonSchema, Schema, Table } from "@shiguredo/ake";
+import type { CompactionResult, JsonSchema, Schema, Table } from "@shiguredo/ake";
 import {
   SchemaMismatchError,
   SnapshotOpenError,
@@ -161,6 +161,23 @@ async function commitWhenIdle(store: IcebergStore): Promise<void> {
     try {
       await store.commit();
       return;
+    } catch (error) {
+      if (!(error instanceof SnapshotOpenError)) {
+        throw error;
+      }
+      await sleep(50);
+    }
+  }
+  throw new Error("timed out waiting for automatic commit to close its snapshot");
+}
+
+/**
+ * 自動コミットがスナップショットを開いている間は、閉じるまで待ってからコンパクションする。
+ */
+async function compactWhenIdle(store: IcebergStore): Promise<CompactionResult> {
+  for (let attempt = 0; attempt < 100; attempt += 1) {
+    try {
+      return await store.compact();
     } catch (error) {
       if (!(error instanceof SnapshotOpenError)) {
         throw error;
@@ -1724,7 +1741,7 @@ async function catalogAutoCompactionScenario(): Promise<Record<string, unknown>>
     }
     // 自動コンパクションがまとめきれなかったセグメントを、明示的にまとめる
     for (let attempt = 0; attempt < 4; attempt += 1) {
-      const result = await store.compact();
+      const result = await compactWhenIdle(store);
       if (result.compacted === 0) {
         break;
       }
@@ -1815,19 +1832,8 @@ async function autoCommitScenario(): Promise<Record<string, unknown>> {
       await sleep(50);
     }
 
-    // 自動コンパクションが 1 回で収束しないブラウザもあるため、明示的に収束させる。
-    // 自動コミットがスナップショットを開いている間は、次の機会に再試行する
-    for (let attempt = 0; attempt < 20; attempt += 1) {
-      try {
-        await store.compact();
-        break;
-      } catch (error) {
-        if (!(error instanceof SnapshotOpenError)) {
-          throw error;
-        }
-        await sleep(50);
-      }
-    }
+    // 自動コンパクションが 1 回で収束しないブラウザもあるため、明示的に収束させる
+    await compactWhenIdle(store);
 
     const snapshot = await store.snapshot();
     try {
