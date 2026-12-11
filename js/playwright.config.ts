@@ -104,7 +104,8 @@ export default defineConfig({
       // 配信する。先に vp run build で dist を作っておく必要がある
       command: `vp build e2e-tests && vp preview e2e-tests --port ${productionPort} --strictPort`,
       env: { AKE_E2E_DIST: "1" },
-      url: `${productionBaseURL}/index.html`,
+      // 配布物向けのビルドは、公開 API だけを使う public.html だけを出力する
+      url: `${productionBaseURL}/public.html`,
       reuseExistingServer: false,
       timeout: 120_000,
     },
