@@ -55,6 +55,8 @@ struct PublishedSegment {
     partition_start_ms: u64,
     /// セグメントの最初の連番。まとめたセグメントでは、範囲の最初である。
     sequence: u64,
+    /// セグメントの最後の連番。まとめていなければ `sequence` と同じである。
+    last_sequence: u64,
     /// 行数。
     rows: u64,
 }
@@ -183,15 +185,19 @@ impl World {
             .keys()
             .filter(|path| path.ends_with(".tmp"))
             .count();
-        // コンパクションで置き換えた後、削除し終える前に終了したセグメントが残っていることがある。
-        // 書き直したセグメントの公開を見届けた時点で、置き換えられたセグメントを確定済みの
-        // 一覧から外しているため、一覧にない確定済みのファイルがそれに当たる
-        let superseded = self
-            .storage
-            .files
-            .keys()
-            .filter(|path| !path.ends_with(".tmp") && !self.published.contains_key(*path))
-            .count();
+        // 確定済みのセグメントは、パスから読み取れる連番の範囲だけが手がかりである
+        let mut completed = Vec::new();
+        for path in self.storage.files.keys() {
+            if path.ends_with(".tmp") {
+                continue;
+            }
+            completed.push((path.clone(), parse_recovered_range(path)?));
+        }
+        // 復旧が置き換え済みとみなすセグメントは、公開を見届けたかどうかではなく、残った
+        // ファイルの範囲の含み関係で決まる。コンパクションの名前の変更を依頼した後に中止すると、
+        // 置き換えたセグメントと、確定済みの名前で公開された書き直したファイルの両方が
+        // ストレージに残る。そのため、一覧にないファイルの数と、削除を依頼する数は一致しない
+        let (kept, superseded) = split_recovered_files(&completed);
         let list = self.engine.poll_action().ok_or("列挙が依頼されていない")?;
         assert!(matches!(list, Action::List { .. }));
         let event = self.storage.execute(list);
@@ -212,13 +218,71 @@ impl World {
         );
         self.deleted_incomplete_segments += incomplete;
         self.deleted_superseded_segments += superseded;
-        // 置き換え済みのセグメントは、起動した時点で一覧から外れている
+        // 起動したエンジンの一覧は、この試験が残ったファイルから独立に求めた一覧と一致する
         let listed: BTreeSet<&str> = self
             .engine
             .segments()
             .iter()
             .map(|segment| segment.path.as_str())
             .collect();
+        let expected: BTreeSet<&str> = kept.iter().map(|(path, _)| path.as_str()).collect();
+        assert_eq!(
+            listed, expected,
+            "起動時の一覧が、残っているファイルから決まる一覧と一致しない"
+        );
+        // 公開を見届けていなかったファイルが残っている場合は、コンパクションの書き直した
+        // ファイルである。公開の依頼の後に終了したため、エンジンはその行数を知らない。
+        // 範囲に厳密に含まれる、公開を見届けたセグメントから行数を引き継ぐ
+        for (path, range) in kept {
+            if self.published.contains_key(&path) {
+                continue;
+            }
+            let mut covered: Vec<(String, PublishedSegment)> = self
+                .published
+                .iter()
+                .filter(|(_, segment)| range.strictly_contains(&published_range(segment)))
+                .map(|(path, segment)| (path.clone(), *segment))
+                .collect();
+            covered.sort_by_key(|(_, segment)| segment.sequence);
+            assert!(
+                !covered.is_empty(),
+                "一覧にないファイルに、置き換えたセグメントがない: {path}"
+            );
+            // 書き直したファイルの範囲は、置き換えたセグメントの範囲の和とちょうど一致する
+            assert_eq!(
+                covered[0].1.sequence, range.sequence,
+                "書き直したファイルの範囲が、置き換えたセグメントの範囲の和と一致しない: {path}"
+            );
+            for pair in covered.windows(2) {
+                assert_eq!(
+                    pair[0].1.last_sequence + 1,
+                    pair[1].1.sequence,
+                    "書き直したファイルの範囲が、置き換えたセグメントの範囲の和と一致しない: {path}"
+                );
+            }
+            assert_eq!(
+                covered[covered.len() - 1].1.last_sequence,
+                range.last_sequence,
+                "書き直したファイルの範囲が、置き換えたセグメントの範囲の和と一致しない: {path}"
+            );
+            let rows: u64 = covered.iter().map(|(_, segment)| segment.rows).sum();
+            for (covered_path, _) in covered {
+                assert!(
+                    self.published.remove(&covered_path).is_some(),
+                    "置き換えたセグメントが公開の一覧から外れていない: {covered_path}"
+                );
+            }
+            self.published.insert(
+                path,
+                PublishedSegment {
+                    table: table_index(&range.table),
+                    partition_start_ms: range.partition_start_ms,
+                    sequence: range.sequence,
+                    last_sequence: range.last_sequence,
+                    rows,
+                },
+            );
+        }
         let known: BTreeSet<&str> = self.published.keys().map(String::as_str).collect();
         assert_eq!(
             listed, known,
@@ -385,6 +449,7 @@ impl World {
                                     table,
                                     partition_start_ms: segment.partition_start_ms,
                                     sequence: segment.sequence,
+                                    last_sequence: segment.last_sequence,
                                     rows,
                                 },
                             )
@@ -430,6 +495,7 @@ impl World {
                                     table: table_index(&segment.table),
                                     partition_start_ms: segment.partition_start_ms,
                                     sequence: segment.sequence,
+                                    last_sequence: segment.last_sequence,
                                     rows,
                                 },
                             )
@@ -546,6 +612,105 @@ fn table_index(name: &str) -> usize {
         .expect("テーブルの名前は既知のものである")
 }
 
+/// 公開を見届けたセグメントの、連番の範囲。
+///
+/// 起動時の復旧は範囲の含み関係でセグメントを選ぶため、公開の記録にも範囲を持たせる。
+fn published_range(segment: &PublishedSegment) -> RecoveredRange {
+    RecoveredRange {
+        table: TABLE_NAMES[segment.table].to_string(),
+        partition_start_ms: segment.partition_start_ms,
+        sequence: segment.sequence,
+        last_sequence: segment.last_sequence,
+    }
+}
+
+/// 起動時の復旧でストレージから読み取れる、確定済みのセグメントの範囲。
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct RecoveredRange {
+    /// テーブル名。
+    table: String,
+    /// パーティションの開始時刻 (エポックミリ秒)。
+    partition_start_ms: u64,
+    /// 範囲の最初の連番。
+    sequence: u64,
+    /// 範囲の最後の連番。
+    last_sequence: u64,
+}
+
+impl RecoveredRange {
+    /// 同じテーブルの同じパーティションにあり、`inner` より厳密に広い範囲を持つかどうか。
+    ///
+    /// 範囲がまったく同じ場合は、どちらも置き換え済みとはみなさない。
+    fn strictly_contains(&self, inner: &Self) -> bool {
+        self.table == inner.table
+            && self.partition_start_ms == inner.partition_start_ms
+            && self.sequence <= inner.sequence
+            && inner.last_sequence <= self.last_sequence
+            && (self.sequence, self.last_sequence) != (inner.sequence, inner.last_sequence)
+    }
+}
+
+/// 確定済みのセグメントのパスから、テーブル名・パーティションの開始時刻・連番の範囲を読み取る。
+///
+/// パスの形は `tables/<table>/partition_ms=<ms>/partition_start_ms=<ms>/<最初>[-<最後>].parquet`
+/// である。パーティションの幅は、復旧で置き換え済みかどうかの判定に使わないため読み取らない。
+/// 連番は、エンジンが付ける 0 埋めの名前も、0 埋めのない名前も受け付ける。
+fn parse_recovered_range(path: &str) -> Result<RecoveredRange, String> {
+    let parts: Vec<&str> = path.split('/').collect();
+    let [tables, table, partition_ms, partition_start_ms, file] = parts.as_slice() else {
+        return Err(format!("復旧するファイルのパスを解釈できない: {path}"));
+    };
+    if *tables != "tables" || !partition_ms.starts_with("partition_ms=") {
+        return Err(format!("復旧するファイルのパスを解釈できない: {path}"));
+    }
+    let partition_start_ms = partition_start_ms
+        .strip_prefix("partition_start_ms=")
+        .and_then(|digits| digits.parse::<u64>().ok())
+        .ok_or_else(|| format!("パーティションの開始時刻を読み取れない: {path}"))?;
+    let name = file
+        .strip_suffix(".parquet")
+        .ok_or_else(|| format!("確定済みのセグメントの名前ではない: {path}"))?;
+    let (first, last) = name.split_once('-').unwrap_or((name, name));
+    let sequence = first
+        .parse::<u64>()
+        .map_err(|_| format!("範囲の最初の連番を読み取れない: {path}"))?;
+    let last_sequence = last
+        .parse::<u64>()
+        .map_err(|_| format!("範囲の最後の連番を読み取れない: {path}"))?;
+    if last_sequence < sequence {
+        return Err(format!("範囲の最初と最後が逆である: {path}"));
+    }
+    Ok(RecoveredRange {
+        table: (*table).to_string(),
+        partition_start_ms,
+        sequence,
+        last_sequence,
+    })
+}
+
+/// ストレージに残った確定済みのファイルを、起動時の復旧の規則で分ける。
+///
+/// 同じテーブルの同じパーティションに、連番の範囲がより広いセグメントがあれば、その範囲に
+/// 厳密に含まれるセグメントは置き換え済みとして削除を依頼される。範囲がまったく同じ
+/// セグメントは、どちらも残す。残すファイルと、削除を依頼されるファイルの数を返す。
+fn split_recovered_files(
+    files: &[(String, RecoveredRange)],
+) -> (Vec<(String, RecoveredRange)>, usize) {
+    let mut kept = Vec::new();
+    let mut superseded = 0;
+    for (path, range) in files {
+        if files
+            .iter()
+            .any(|(_, other)| other.strictly_contains(range))
+        {
+            superseded += 1;
+        } else {
+            kept.push((path.clone(), range.clone()));
+        }
+    }
+    (kept, superseded)
+}
+
 /// 追加した行は、公開されたセグメントに含まれるか、リテンションでドロップされるか、
 /// 失われたことが通知されるかのいずれかになる。
 ///
@@ -561,14 +726,15 @@ fn table_index(name: &str) -> usize {
 ///   連番の範囲は、置き換えたセグメントの範囲の和と一致する
 /// - コンパクションの途中で I/O が失敗しても、再起動しても、公開された行は失われず、
 ///   重複もしない
+/// - コンパクションの名前の変更を依頼した後に終了し、書き直したファイルと置き換えた
+///   セグメントの両方がストレージに残っていても、起動時の復旧は範囲の広いファイルを
+///   残し、狭い範囲のファイルを削除して、行を失わない
 /// - リテンションでドロップされた行は、I/O の失敗で失われた行とは別に数えられる
 /// - ドロップは、保持期間を過ぎたパーティションにある公開済みのセグメントだけを対象に
 ///   まとめて行い、通知のセグメント数は試験側が覚えている数と一致する。保持期間内の
 ///   パーティションはドロップされない
 /// - 最後には、確定済みのセグメントの一覧が、ストレージにあるファイルと一致する
-#[test]
-fn prop_every_appended_row_is_published_or_reported_lost() -> noprop::TestResult {
-    let seed = noprop::seed_from_env_or_time("AKE_PBT_SEED")?;
+fn run_every_appended_row_is_published_or_reported_lost(seed: u64) -> noprop::TestResult {
     let mut runner = noprop::Runner::new(seed);
 
     let completed_commits = Counter::new(0usize);
@@ -851,6 +1017,149 @@ fn prop_every_appended_row_is_published_or_reported_lost() -> noprop::TestResult
     ] {
         assert!(count.get() > 0, "{name}に一度も到達していない\n{runner}");
     }
+    Ok(())
+}
+
+/// 環境変数のシードで、追加した行の行き先が常に説明できることを確かめる。
+#[test]
+fn prop_every_appended_row_is_published_or_reported_lost() -> noprop::TestResult {
+    run_every_appended_row_is_published_or_reported_lost(noprop::seed_from_env_or_time(
+        "AKE_PBT_SEED",
+    )?)
+}
+
+/// シード 0x18f02f76a1994dcd で見つかった、起動時の復旧の数え方の不一致を固定して確かめる。
+///
+/// このシードの 31 ケース目 (添字 30) で、コンパクションの名前の変更を依頼した後に中止した
+/// ために、置き換えたセグメントと、確定済みの名前で公開された書き直したファイルの両方が
+/// 残る状態が現れた。修正前の PBT モデルは、この状態で残っていたファイルの数と、削除を
+/// 依頼した数が一致しなかった。環境変数に依存せず、同じシードで常に同じケースを通す。
+#[test]
+fn regression_recovery_count_on_fixed_seed() -> noprop::TestResult {
+    run_every_appended_row_is_published_or_reported_lost(0x18f02f76a1994dcd)
+}
+
+/// 書き直したセグメントの名前の変更を依頼した後に、保持期間の期限切れでコンパクションが
+/// 中止されると、置き換えたセグメントと、確定済みの名前で公開された書き直したファイルの
+/// 両方がストレージに残る。この状態で異常終了しても、起動時の復旧は範囲の広い書き直した
+/// ファイルを残し、その範囲に厳密に含まれる元のセグメントを削除するため、行は失われない。
+///
+/// シード 0x18f02f76a1994dcd の 31 ケース目 (添字 30) で、この状態が実際に現れた。
+/// 環境変数に依存せず、同じ状態を直接作って確かめる。
+#[test]
+fn recovery_keeps_compacted_segment_published_after_cancellation() -> noprop::TestResult {
+    let mut config = EngineConfig::new();
+    config.partition_ms = 1_000;
+    config.retention.max_age_ms = Some(1_000);
+    config.initial_monotonic_ms = 0;
+    config.initial_wall_ms = 0;
+    let mut world = World::new(&config)?;
+    // まとめる対象になる 2 つのセグメントを公開する
+    for rows in [3, 4] {
+        world.append(1, rows)?;
+        world.commit()?;
+        while world.step(false, false)? {}
+        world.drain_notifications();
+    }
+    assert_eq!(
+        world.engine.segments().len(),
+        2,
+        "コンパクションの対象がない"
+    );
+    let output = "tables/beta/partition_ms=1000/partition_start_ms=0/000000-000001.parquet";
+
+    // コンパクションを、確定済みの名前への変更を依頼するところまで進める。名前の変更は
+    // 依頼だけを受けて、まだ実行しない
+    assert!(world.engine.compact()?, "コンパクションが開始されていない");
+    let mut pending_rename = None;
+    while let Some(action) = world.engine.poll_action() {
+        if matches!(action, Action::Rename { .. }) {
+            pending_rename = Some(action);
+            break;
+        }
+        let event = world.storage.execute(action);
+        world.engine.handle_event(event)?;
+    }
+    let pending_rename = pending_rename.expect("コンパクションの名前の変更が依頼されていない");
+
+    // 名前の変更の結果を返す前に、パーティションを期限切れにしてコンパクションを中止する
+    world.now_ms = 2_000;
+    world.tick()?;
+    assert_eq!(
+        world.engine.poll_notification(),
+        Some(Notification::CompactionCancelledByRetention),
+        "リテンションによるコンパクションの中止が通知されていない"
+    );
+    // 中止した後に、依頼済みの名前の変更を実行する。エンジンは中止したコンパクションの
+    // 結果として無視するが、ストレージには確定済みの名前のファイルが残る
+    let event = world.storage.execute(pending_rename);
+    world.engine.handle_event(event)?;
+    assert!(
+        world.engine.poll_notification().is_none(),
+        "中止したコンパクションの完了が通知された"
+    );
+    assert!(
+        world.storage.files.contains_key(output),
+        "書き直したファイルがストレージにない"
+    );
+    // 中止したコンパクションが依頼した削除は実行せずにエンジンを捨てる。名前の変更だけが
+    // 実行された状態で異常終了したことになる。起動し直すと、書き直したファイルだけが
+    // 確定済みのセグメントとして残る
+    world.restart()?;
+    let segments = world.engine.segments().to_vec();
+    assert_eq!(
+        segments.len(),
+        1,
+        "置き換え済みのセグメントが一覧から外れていない"
+    );
+    assert_eq!(
+        segments[0].path, output,
+        "残ったセグメントが書き直したファイルではない"
+    );
+    assert_eq!(
+        (segments[0].sequence, segments[0].last_sequence),
+        (0, 1),
+        "書き直したファイルの範囲が違う"
+    );
+    assert_eq!(
+        world.deleted_superseded_segments, 2,
+        "置き換え済みとして削除を依頼したセグメントの数が違う"
+    );
+    // 行数は、公開を見届けた元のセグメントから引き継ぐ
+    assert_eq!(
+        world.published[output].rows, 7,
+        "書き直したファイルの行数が違う"
+    );
+
+    // 削除を進めると、置き換えたセグメントだけがストレージから消える
+    while world.step(false, false)? {}
+    world.drain_notifications();
+    assert_eq!(
+        world
+            .storage
+            .files
+            .keys()
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
+        vec![output],
+        "置き換えたセグメントがストレージから消えていない"
+    );
+    // 書き直したファイルには、置き換えたセグメントの行がすべて入っている
+    let parquet = parquet_reader::read(world.storage.files[output].clone())?;
+    let mut ids = Vec::new();
+    for row_group in &parquet.row_groups {
+        for cell in &row_group[0].cells {
+            let Some(Cell::Int64(id)) = cell else {
+                return Err(format!("通し番号ではない値: {cell:?}").into());
+            };
+            ids.push(*id);
+        }
+    }
+    assert_eq!(
+        ids,
+        (0..7).collect::<Vec<i64>>(),
+        "書き直したファイルに、置き換えたセグメントの行が残っていない"
+    );
     Ok(())
 }
 
