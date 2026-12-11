@@ -7,7 +7,7 @@ use std::vec::Vec;
 use ake::action::Action;
 use ake::config::{EngineConfig, Retention};
 use ake::event::{Event, FileEntry};
-use ake::id::OperationId;
+use ake::id::{OperationId, TableId};
 use ake::json::{JsonColumn, JsonMapping};
 use ake::notification::Notification;
 use ake::parquet::column::Column;
@@ -338,6 +338,25 @@ impl Engine {
             (None, None) => self.engine.rewrite(),
         };
         result.map_err(js_error)
+    }
+
+    /// 指定したセグメントを、組み立て中のスキーマで書き直す
+    ///
+    /// スキーマは末尾へのカラム追加でなければならない。追加したカラムは NULL で埋める。
+    /// 元のセグメントは、カタログが新しいスナップショットを公開するまで一覧に残す。
+    #[wasm_bindgen(js_name = rewriteSegments)]
+    pub fn rewrite_segments(
+        &mut self,
+        table: u32,
+        paths: Vec<String>,
+        lineage: String,
+    ) -> Result<bool, JsError> {
+        let fields = core::mem::take(&mut self.fields);
+        let schema = ake::parquet::schema::Schema::new(fields).map_err(js_error)?;
+        let lineage = parse_lineage(&lineage)?;
+        self.engine
+            .rewrite_segments_with_schema(TableId::new(table), &paths, schema, lineage)
+            .map_err(js_error)
     }
 
     /// 指定したパスを確定済みの一覧から外す。ファイルは削除しない

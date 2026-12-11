@@ -702,6 +702,18 @@ async function dispatch(port: MessagePort, request: WorkerRequest): Promise<void
         }));
         break;
       }
+      case "rewriteSegments": {
+        void reply(port, request.id, async () => ({
+          kind: "compacted",
+          result: await openStore(port).runner.rewriteSegments(
+            request.table,
+            request.paths,
+            request.fields,
+            request.lineage,
+          ),
+        }));
+        break;
+      }
       case "finalize": {
         void reply(port, request.id, async () => ({
           kind: "finalized",

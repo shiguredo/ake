@@ -159,6 +159,16 @@ export interface RewriteRequest {
   readonly lineage?: Readonly<Record<string, readonly [string, string]>>;
 }
 
+/** 指定したセグメントを、指定したスキーマで書き直す依頼 */
+export interface RewriteSegmentsRequest {
+  readonly type: "rewriteSegments";
+  readonly id: number;
+  readonly table: string;
+  readonly paths: readonly string[];
+  readonly fields: readonly FieldDefinition[];
+  readonly lineage: Readonly<Record<string, readonly [string, string]>>;
+}
+
 /** 指定したセグメントを確定済みの一覧から外す依頼 */
 export interface RemoveSealedRequest {
   readonly type: "removeSealed";
@@ -229,6 +239,7 @@ export type WorkerRequest =
   | CommitRequest
   | CompactRequest
   | RewriteRequest
+  | RewriteSegmentsRequest
   | FinalizeRequest
   | RemoveSealedRequest
   | MaintenanceClockRequest

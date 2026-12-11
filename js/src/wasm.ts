@@ -780,6 +780,23 @@ export class AkeEngine {
     );
   }
 
+  /** 指定したセグメントを、指定したスキーマで書き直す */
+  rewriteSegments(
+    table: number,
+    paths: readonly string[],
+    fields: readonly FieldDefinition[],
+    lineage: Readonly<Record<string, readonly [string, string]>>,
+  ): boolean {
+    return call(() => {
+      const engine = this.#engine;
+      engine.schemaClear();
+      for (const field of fields) {
+        engine.schemaAdd(field.name, COLUMN_TYPES[field.type], field.nullable);
+      }
+      return engine.rewriteSegments(table, [...paths], JSON.stringify(lineage));
+    });
+  }
+
   /** 指定したパスを確定済みの一覧から外す。ファイルは削除しない */
   removeSealed(paths: readonly string[]): number {
     return call(() => this.#engine.removeSealed([...paths]));

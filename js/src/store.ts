@@ -9,7 +9,7 @@ import type { StorageStatus } from "./persistence.ts";
 import { DEFAULT_PARTITION_MS, normalizeRetention } from "./retention.ts";
 import type { RetentionOptions } from "./retention.ts";
 import { fieldsOf, transferablesOf, validateName } from "./schema.ts";
-import type { ColumnData, Schema } from "./schema.ts";
+import type { ColumnData, FieldDefinition, Schema } from "./schema.ts";
 import { OpfsStorage } from "./storage/opfs.ts";
 import {
   acquireReadLock,
@@ -632,6 +632,32 @@ export class Store {
       type: "rewrite",
       ...(tables === undefined ? {} : { tables }),
       ...(lineage === undefined ? {} : { lineage }),
+    });
+    if (value.kind !== "compacted") {
+      throw new Error(`unexpected response: expected compacted, actual=${value.kind}`);
+    }
+    return value.result;
+  }
+
+  /**
+   * 指定したセグメントを、指定したスキーマで書き直す
+   *
+   * スキーマは末尾へのカラム追加でなければならない。元のセグメントは、カタログを
+   * 新しいスナップショットへ切り替えた後に finalize で削除する。
+   */
+  async rewriteSegments(
+    table: string,
+    paths: readonly string[],
+    fields: readonly FieldDefinition[],
+    lineage: Readonly<Record<string, readonly [string, string]>>,
+  ): Promise<CompactionResult> {
+    this.#ensureOpen();
+    const value = await this.#request({
+      type: "rewriteSegments",
+      table,
+      paths,
+      fields,
+      lineage,
     });
     if (value.kind !== "compacted") {
       throw new Error(`unexpected response: expected compacted, actual=${value.kind}`);

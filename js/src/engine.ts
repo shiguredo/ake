@@ -323,6 +323,63 @@ export class EngineRunner {
     }
   }
 
+  /**
+   * 指定したセグメントを、指定したスキーマで書き直す
+   *
+   * スキーマは末尾へのカラム追加でなければならない。追加したカラムは NULL で埋める。
+   * 元のセグメントは、カタログを新しいスナップショットへ切り替えた後に finalize で削除する。
+   */
+  async rewriteSegments(
+    table: string,
+    paths: readonly string[],
+    fields: readonly FieldDefinition[],
+    lineage: Readonly<Record<string, readonly [string, string]>>,
+  ): Promise<CompactionResult> {
+    this.#ensureUsable();
+    const tableId = this.#tables.get(table);
+    if (tableId === undefined) {
+      throw new RangeError(`unknown table: name=${table}`);
+    }
+    if (this.#compacting !== undefined) {
+      return this.#compacting;
+    }
+    const rewriting = this.#rewriteSegments(tableId, paths, fields, lineage);
+    this.#compacting = rewriting;
+    try {
+      return await rewriting;
+    } finally {
+      this.#compacting = undefined;
+    }
+  }
+
+  /** 指定したセグメントを、指定したスキーマで 1 回書き直す */
+  async #rewriteSegments(
+    tableId: number,
+    paths: readonly string[],
+    fields: readonly FieldDefinition[],
+    lineage: Readonly<Record<string, readonly [string, string]>>,
+  ): Promise<CompactionResult> {
+    this.#ensureUsable();
+    if (
+      !this.#engine.isCompacting() &&
+      !this.#engine.rewriteSegments(tableId, paths, fields, lineage)
+    ) {
+      return { compacted: 0, replaced: 0 };
+    }
+    const { promise, resolve, reject } = Promise.withResolvers<CompactionOutcome>();
+    this.#compactionWaiter = { resolve, reject };
+    this.#schedule();
+    const outcome = await promise;
+    this.#ensureUsable();
+    if (outcome.kind === "compactionCompleted") {
+      return { compacted: 1, replaced: outcome.replaced };
+    }
+    if (outcome.kind === "compactionFailed" && outcome.skipped === undefined) {
+      throw new Error("compaction aborted: the input could not be compacted");
+    }
+    return { compacted: 0, replaced: 0 };
+  }
+
   /** 入力を残したまま、コンパクションを 1 回行う */
   async #rewrite(
     tables?: readonly string[],
