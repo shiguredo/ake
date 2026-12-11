@@ -41,6 +41,7 @@ import {
 } from "./export.ts";
 import type { IcebergFieldDefinition } from "./export.ts";
 import { destroyIcebergStorage, gcOrphanFiles } from "./gc.ts";
+import { readDeletionPositions } from "./positions.ts";
 import { readTableRows } from "./read.ts";
 import {
   expiryCutoffOf,
@@ -522,7 +523,7 @@ export class IcebergStore {
     } finally {
       await snapshot.close();
     }
-    await this.compact();
+    await this.#runCompaction(false);
   }
 
   /**
@@ -1116,7 +1117,17 @@ export class IcebergStore {
    * コンパクションを拒否する。カタログを公開するまで読み取りリースを保持し、公開後に
    * 解放する。これにより、入力ファイルの削除は新しいカタログの公開後に行われる。
    */
-  async compact(): Promise<CompactionResult> {
+  compact(): Promise<CompactionResult> {
+    return this.#runCompaction(true);
+  }
+
+  /**
+   * コンパクションを 1 回実行する
+   *
+   * `maintainBefore` が false の場合は、コンパクションの前に期限切れと回収を行わない。
+   * 自動の周期では、直前に commit が同じ保守を行っているため、重ねて走らせない。
+   */
+  async #runCompaction(maintainBefore: boolean): Promise<CompactionResult> {
     // このストアの snapshot を開いたままだと、自分が保持している共有ロックを待ち続ける。
     // 検査と取得は直列化する
     const release = await this.#withCatalogLockStep(() => {
@@ -1126,9 +1137,12 @@ export class IcebergStore {
       return acquireWriteLock(this.#catalogLock);
     });
     try {
-      await this.#expireData();
-      await this.#reclaimFiles();
+      if (maintainBefore) {
+        await this.#expireData();
+        await this.#reclaimFiles();
+      }
       const result = await this.#compactUnderCatalogLock();
+      // 置き換えたファイルの回収は、公開の後で必ず行う
       await this.#reclaimFiles();
       return result;
     } finally {
@@ -1163,6 +1177,7 @@ export class IcebergStore {
         return [];
       }
       return readTableRows({
+        directory: this.#directory,
         table: tableName,
         segments: snapshot.segments,
         getFile: snapshot.getFile,
@@ -1212,10 +1227,8 @@ export class IcebergStore {
       const inner = await this.#store.snapshot();
       try {
         const tableSegments = inner.segments.filter((segment) => segment.table === tableName);
-        const existing = new Map<string, Set<string>>();
-        for (const file of record.deleteFiles ?? []) {
-          existing.set(file.referencedDataFile, new Set(file.deletedPositions));
-        }
+        // 削除位置は Puffin にだけ持つ。繰り返しの削除では、そこから読み直して統合する
+        const existing = await readDeletionPositions(this.#directory, record.deleteFiles ?? []);
         const scan = await scanForDeletions({
           segments: tableSegments,
           getFile: inner.getFile,

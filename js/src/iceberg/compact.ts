@@ -8,6 +8,7 @@ import type { SegmentInfo } from "../store.ts";
 import type { CatalogDeleteFile, CatalogRecord } from "./catalog.ts";
 import { writeDeletionVectors } from "./delete.ts";
 import { segmentRelativePathOf } from "./export.ts";
+import { readDeletionPositions } from "./positions.ts";
 
 /** コンパクション後の削除ベクターを作る入力 */
 export interface CompactionDeleteInput {
@@ -39,11 +40,13 @@ function inputsOf(output: SegmentInfo, replaced: readonly SegmentInfo[]): Segmen
 }
 
 /** 入出力の行位置を対応させ、出力ごとの削除位置を返す */
-function mapDeletedPositions(
+async function mapDeletedPositions(
+  directory: string,
   previous: CatalogRecord,
   outputs: readonly SegmentInfo[],
   replaced: readonly SegmentInfo[],
-): Map<string, Set<string>> {
+): Promise<Map<string, Set<string>>> {
+  const deleted = await readDeletionPositions(directory, previous.deleteFiles ?? []);
   const affected = new Map<string, Set<string>>();
   for (const output of outputs) {
     const inputs = inputsOf(output, replaced);
@@ -59,10 +62,7 @@ function mapDeletedPositions(
     for (const input of inputs) {
       const rows = input.rows ?? 0n;
       const inputPath = segmentRelativePathOf(input);
-      const inputFiles = (previous.deleteFiles ?? []).filter(
-        (file) => file.referencedDataFile === inputPath,
-      );
-      const deletedPositions = inputFiles.flatMap((file) => file.deletedPositions);
+      const deletedPositions = [...(deleted.get(inputPath) ?? [])];
       for (const position of deletedPositions) {
         const index = BigInt(position);
         if (index < 0n || index >= rows) {
@@ -86,7 +86,12 @@ export async function buildCompactionDeletionVectors(
   if (input.previous === undefined || (input.previous.deleteFiles?.length ?? 0) === 0) {
     return [];
   }
-  const affected = mapDeletedPositions(input.previous, input.outputs, input.replaced);
+  const affected = await mapDeletedPositions(
+    input.directory,
+    input.previous,
+    input.outputs,
+    input.replaced,
+  );
   if (affected.size === 0) {
     return [];
   }

@@ -525,6 +525,8 @@ function liveCatalogFileOf(
     sizeInBytes: file.sizeInBytes,
     recordCount: file.recordCount,
     firstRowId: origin.firstRowId.toString(),
+    ...(file.partitionStartMs === undefined ? {} : { partitionStartMs: file.partitionStartMs }),
+    ...(file.partitionMs === undefined ? {} : { partitionMs: file.partitionMs }),
     ...(file.statistics === undefined ? {} : { statistics: file.statistics }),
     ...(file.splitOffsets === undefined ? {} : { splitOffsets: file.splitOffsets }),
     addedSnapshotId: origin.addedSnapshotId,
@@ -555,6 +557,25 @@ export async function writeIcebergFile(
   data.set(bytes);
   await stream.write(data);
   await stream.close();
+}
+
+/** OPFS からファイルを読む */
+export async function readIcebergFile(
+  storeDirectory: string,
+  relativePath: string,
+): Promise<Uint8Array> {
+  const parts = [storeDirectory, ...relativePath.split("/")];
+  const name = parts.pop();
+  if (name === undefined) {
+    throw new Error(`invalid path: path=${JSON.stringify(relativePath)}`);
+  }
+  let directory = await navigator.storage.getDirectory();
+  for (const part of parts) {
+    directory = await directory.getDirectoryHandle(part);
+  }
+  const handle = await directory.getFileHandle(name);
+  const file = await handle.getFile();
+  return new Uint8Array(await file.arrayBuffer());
 }
 
 /** パスの最後の要素をファイル名として返す */

@@ -8,10 +8,13 @@ import type { FieldDefinition } from "../schema.ts";
 import type { Snapshot, SegmentInfo } from "../store.ts";
 import type { CatalogDataFile, CatalogDeleteFile } from "./catalog.ts";
 import { segmentRelativePathOf } from "./export.ts";
+import { readDeletionPositions } from "./positions.ts";
 import { rowAt } from "./rows.ts";
 
 /** テーブルの行を読む入力 */
 export interface ReadTableInput {
+  /** ストアの OPFS 上のディレクトリ名 */
+  readonly directory: string;
   /** テーブルの名前 */
   readonly table: string;
   /** 現在のカタログが参照するセグメント */
@@ -24,24 +27,6 @@ export interface ReadTableInput {
   readonly deleteFiles: readonly CatalogDeleteFile[];
   /** ユーザーのカラム定義 */
   readonly fields: readonly FieldDefinition[];
-}
-
-/** データファイルの相対パスごとの、削除済みの行位置 */
-function deletedPositionsOf(
-  deleteFiles: readonly CatalogDeleteFile[],
-): Map<string, ReadonlySet<string>> {
-  const positions = new Map<string, Set<string>>();
-  for (const file of deleteFiles) {
-    let target = positions.get(file.referencedDataFile);
-    if (target === undefined) {
-      target = new Set<string>();
-      positions.set(file.referencedDataFile, target);
-    }
-    for (const position of file.deletedPositions) {
-      target.add(position);
-    }
-  }
-  return positions;
 }
 
 /** 1 つのデータファイルを読み、削除済みの位置を除いた行を返す */
@@ -78,7 +63,7 @@ async function readDataFile(
 export async function readTableRows(
   input: ReadTableInput,
 ): Promise<readonly Readonly<Record<string, unknown>>[]> {
-  const deletedByFile = deletedPositionsOf(input.deleteFiles);
+  const deletedByFile = await readDeletionPositions(input.directory, input.deleteFiles);
   const rows: Readonly<Record<string, unknown>>[] = [];
   for (const dataFile of input.dataFiles) {
     const deleted = deletedByFile.get(dataFile.relativePath) ?? new Set<string>();

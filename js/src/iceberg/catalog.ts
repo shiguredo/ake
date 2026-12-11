@@ -52,8 +52,6 @@ export interface CatalogDeleteFile {
   readonly cardinality: string;
   /** 参照するデータファイルのパーティション開始時刻 */
   readonly partitionStartMs: number;
-  /** 削除する行の、データファイル内での位置。繰り返しの削除で統合するために持つ */
-  readonly deletedPositions: readonly string[];
   /** 削除ベクターが追加されたスナップショットの ID */
   readonly addedSnapshotId: number;
   /** 削除ベクターが追加されたときの sequence number */

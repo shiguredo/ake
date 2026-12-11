@@ -10,7 +10,7 @@ Ake は Iceberg v3 の位置削除 (positional delete) を、Puffin の削除ベ
 tables/<table>/metadata/dv-<version>-<uuid>.puffin
 ```
 
-IndexedDB のカタログには、Puffin のパスとサイズ、参照するデータファイル、Puffin 内の Blob のオフセットと長さ、削除する行数、削除する行位置を保存する。カタログのレコードは、データファイルと同じくスナップショットごとに保持する。
+IndexedDB のカタログには、Puffin のパスとサイズ、参照するデータファイル、Puffin 内の Blob のオフセットと長さ、削除する行数を保存する。削除する行の位置はカタログに持たず、必要になったときに Puffin の Blob から読む。同じ情報を二重に保存しないためである。カタログのレコードは、データファイルと同じくスナップショットごとに保持する。
 
 ## Puffin の内容
 
