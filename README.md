@@ -25,25 +25,39 @@ Ake (#CC543A) は、ブラウザで動作する [Apache Iceberg](https://iceberg
   - 圧縮と書き込みは SharedWorker で行い、メインスレッドを止めない
   - 複数のタブから同じストアを開ける
   - 公開前に終了しても、次に開いたときに未公開のデータを片付ける
-- Apache Iceberg
-  - Parquet のファイルを Iceberg v3 のテーブルとして扱う (v2 以前には対応しない)
-  - 追記したデータを一定間隔でスナップショットとして公開する
-  - 確定したデータだけがスナップショットとして公開される
-  - コンパクションやリテンションで削除しても、読み取り中のデータが消えることはない
+- リテンション
+  - パーティションに保持期間を設定できる
+  - 期限を過ぎたパーティションを、稼働中に削除する
+- コンパクション
+  - 小さなファイルが増えたら自動でまとめる
+  - 削除した行の位置を、まとめた後の位置へ引き継ぐ
+- 削除
   - 条件に一致する行を削除できる。削除した行は読み取りから除外される
-  - ファイルが増えたら自動でまとめ、リテンションで期限を過ぎたパーティションを稼働中に回収する
+- Apache Iceberg
+  - [Version 3](https://iceberg.apache.org/spec/#version-3-extended-types-and-capabilities): テーブルの形式として使う
+  - [Semi-structured Types](https://iceberg.apache.org/spec/#semi-structured-types): 半構造化データを variant 型で保存できる
+  - [Row Lineage](https://iceberg.apache.org/spec/#row-lineage): 行ごとの一意な行 ID と最終更新のシーケンス番号を保持し、コンパクションでも変えない
+  - [Snapshots](https://iceberg.apache.org/spec/#snapshots): テーブルのある時点の状態。読み取りはこの単位で固定される
+  - [Point in Time Reads (Time Travel)](https://iceberg.apache.org/spec/#point-in-time-reads-time-travel): 保持している過去の Snapshot を読める
+  - [Partition Specs](https://iceberg.apache.org/spec/#partition-specs): データのフィールドからパーティション値を導く定義
+  - [Deletion Vectors](https://iceberg.apache.org/spec/#deletion-vectors): データファイルで削除された行の位置を、ビットマップで記録する
+  - [Manifests](https://iceberg.apache.org/spec/#manifests): データファイルを列挙し、カラムの統計をスキャンの計画に使える
 - Apache Parquet
   - 追記したデータを Parquet のファイルとして OPFS に保存する
-  - Zstandard による圧縮と VARIANT 論理型に対応する
+  - Zstandard による圧縮に対応する
   - カラムの統計を書き出すので、クエリエンジンが不要なファイルを読み飛ばせる
   - 書き出した分をメモリに保持せず、少ないメモリで書き込む
 - DuckDB / DuckDB-Wasm
-  - Iceberg 拡張で読める
+  - [Iceberg 拡張](https://duckdb.org/docs/stable/core_extensions/iceberg/overview) で読める
 - JSON の取り込み
-  - JSON のテキストを VARIANT のカラムに保存し、指定したキーを型付きのカラムにも写す
-- 実行環境に依存しないコア
-  - [Sans I/O](https://sans-io.readthedocs.io/index.html)。ファイル操作、時計、タイマーに触れず、実行すべき I/O を値として出力する
-  - [`no_std`](https://docs.rust-embedded.org/book/intro/no-std.html) に対応する。`ake` は `alloc` だけで動き、ブラウザ向けの `ake-wasm` は `std` を利用する
+  - JSON のテキストを variant のカラムに保存し、指定したキーを型付きのカラムにも写す
+- [Sans I/O](https://sans-io.readthedocs.io/index.html)
+  - ファイル操作、時計、タイマーに触れず、実行すべき I/O を値として出力する
+- [`no_std`](https://doc.rust-lang.org/reference/names/preludes.html#the-no_std-attribute) 対応
+  - `ake` は `alloc` だけで動く
+  - ブラウザ向けバインディングの `ake-wasm` は `std` を利用
+- unsafe 0
+  - `ake` と `ake-wasm` の両方で `#![forbid(unsafe_code)]` を指定する
 
 ## 動作環境
 
@@ -52,10 +66,11 @@ Ake (#CC543A) は、ブラウザで動作する [Apache Iceberg](https://iceberg
 - Google Chrome 最新版
 - Apple Safari 27 以降
 
-次の機能を使います。
+### 利用機能
 
 - [Origin Private File System (OPFS)](https://developer.mozilla.org/ja/docs/Web/API/File_System_API/Origin_private_file_system)
 - [File System API](https://developer.mozilla.org/ja/docs/Web/API/File_System_API)
+- [Storage API](https://developer.mozilla.org/ja/docs/Web/API/Storage_API)
 - [IndexedDB](https://developer.mozilla.org/ja/docs/Web/API/IndexedDB_API)
 - [SharedWorker](https://developer.mozilla.org/ja/docs/Web/API/SharedWorker)
 - [Web Locks API](https://developer.mozilla.org/ja/docs/Web/API/Web_Locks_API)
@@ -150,15 +165,15 @@ const store = await Store.open({
 });
 ```
 
-期限は書き込みを受け付けたパーティションの終了時刻から数えます。期限を過ぎたパーティションは、それを参照する過去の版とともにカタログから外し、OPFS から回収します。既定ではリテンションは無効で、期間による削除は行いません。
+期限は書き込みを受け付けたパーティションの終了時刻から数えます。期限を過ぎたパーティションは、ストアを開いたまま削除します。既定ではリテンションは無効で、期間による削除は行いません。
 
-Iceberg の版の保持数は既定のままで問題ありません。詳しくは [リテンション仕様](docs/RETENTION.md) を参照してください。
+Iceberg のスナップショットの保持数は既定のままで問題ありません。詳しくは [リテンション仕様](docs/RETENTION.md) を参照してください。
 
 #### コンパクション
 
 小さなファイルがたまると、自動で 1 つのファイルにまとめます。明示的にまとめることもできます。
 
-コンパクションは、書き直したファイルを新しい Iceberg スナップショットとして公開します。元のファイルは過去の版から参照されなくなるまで残し、その後、リテンションと同じ方法で OPFS から回収します。
+コンパクションは、小さなファイルをまとめて書き直します。置き換えたファイルは、読み取りが終わってから削除します。
 
 ```typescript
 // まとめられる範囲を 1 つ書き換える。まだまとめられるファイルがあれば、繰り返し呼ぶ
@@ -168,7 +183,7 @@ console.log(result.compacted, result.replaced);
 
 ## DuckDB-Wasm から読む
 
-保存したデータは、[DuckDB-Wasm](https://duckdb.org/docs/stable/clients/wasm/overview) の [Iceberg 拡張](https://duckdb.org/docs/stable/core_extensions/iceberg/overview) で読めます。Iceberg のメタデータと manifest をバッファとして、Parquet のデータファイルをファイルとして DuckDB-Wasm の仮想ファイルシステムに登録し、Iceberg のテーブルとして問い合わせます。
+保存したデータは、[DuckDB-Wasm](https://duckdb.org/docs/stable/clients/wasm/overview) の [Iceberg 拡張](https://duckdb.org/docs/stable/core_extensions/iceberg/overview) で読めます。Iceberg のメタデータとマニフェストをバッファとして、Parquet のデータファイルをファイルとして DuckDB-Wasm の仮想ファイルシステムに登録し、Iceberg のテーブルとして問い合わせます。
 
 ```typescript
 import { segmentRelativePathOf } from "@shiguredo/ake/api";
@@ -182,7 +197,7 @@ try {
     throw new Error("catalog record is missing");
   }
 
-  // メタデータと manifest はバッファとして、データファイルはファイルとして登録する
+  // メタデータとマニフェストはバッファとして、データファイルはファイルとして登録する
   await database.registerFileBuffer(record.metadataPath, new Uint8Array(record.metadataBytes));
   await database.registerFileBuffer(
     record.manifestListPath,
