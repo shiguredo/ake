@@ -1795,6 +1795,90 @@ async function catalogCompactionScenario(): Promise<Record<string, unknown>> {
   }
 }
 
+/** 自動コミットを無効にしても、自動コンパクションと保守が動くことを確かめる */
+async function maintenanceWithoutAutoCommitScenario(): Promise<Record<string, unknown>> {
+  const directory = newDirectory("maintenance");
+  const catalogName = catalogNameOf(directory);
+  const store = await IcebergStore.open({
+    directory,
+    catalogName,
+    autoCommitIntervalMs: 0,
+    autoCompactMinSegments: 2,
+  });
+  const errors: string[] = [];
+  store.onCommitError = (error) => {
+    errors.push(error.message);
+  };
+  try {
+    const table = await store.table(BASIC_TABLE, BASIC_SCHEMA);
+    for (let index = 1; index <= 3; index += 1) {
+      table.append({ id: index, value: index, name: `row${index}` });
+      await store.commit();
+    }
+    const catalog = await openCatalog(catalogName);
+    let dataFiles = 3;
+    try {
+      const deadline = Date.now() + 12_000;
+      while (Date.now() < deadline) {
+        const record = await catalog.load(BASIC_TABLE);
+        dataFiles = record?.dataFiles.length ?? 0;
+        if (dataFiles === 1) {
+          break;
+        }
+        await sleep(200);
+      }
+    } finally {
+      catalog.close();
+    }
+    return {
+      dataFiles,
+      errors,
+      ids: idsOf(await store.read(BASIC_TABLE)),
+    };
+  } finally {
+    await store.close();
+    await Store.destroy(directory);
+  }
+}
+
+/** 行リネージを持たない古いカタログでは、コンパクションを安全に諦める */
+async function oldLineageCompactionScenario(): Promise<Record<string, unknown>> {
+  const directory = newDirectory("old-lineage");
+  const catalogName = catalogNameOf(directory);
+  const store = await IcebergStore.open({ directory, catalogName, autoCommitIntervalMs: 0 });
+  try {
+    const table = await store.table(BASIC_TABLE, BASIC_SCHEMA);
+    for (let index = 1; index <= 2; index += 1) {
+      table.append({ id: index, value: index, name: `row${index}` });
+      await store.commit();
+    }
+    const catalog = await openCatalog(catalogName);
+    try {
+      const record = await catalog.load(BASIC_TABLE);
+      if (record === undefined) {
+        throw new Error("catalog record is missing");
+      }
+      await catalog.publish({
+        ...record,
+        dataFiles: record.dataFiles.map((file) => {
+          const { firstRowId: _firstRowId, dataSequenceNumber: _sequence, ...rest } = file;
+          return rest;
+        }),
+      });
+    } finally {
+      catalog.close();
+    }
+    const compacted = await store.compact();
+    return {
+      compacted,
+      ids: idsOf(await store.read(BASIC_TABLE)),
+    };
+  } finally {
+    await store.close();
+    await Store.destroy(directory);
+  }
+}
+
 /** IcebergStore と同じ内部設定で raw Store を開くための設定 */
 const RAW_STORE_OPTIONS = {
   compactionMinSegments: 0,
@@ -2852,6 +2936,8 @@ const SCENARIOS: readonly {
   { name: "compaction_with_lease", run: compactionWithLeaseScenario },
   { name: "crash_and_gc", run: crashAndGcScenario },
   { name: "catalog_compaction", run: catalogCompactionScenario },
+  { name: "maintenance_without_auto_commit", run: maintenanceWithoutAutoCommitScenario },
+  { name: "old_lineage_compaction", run: oldLineageCompactionScenario },
   { name: "deletion_vector", run: deletionVectorScenario },
   { name: "catalog_auto_compaction", run: catalogAutoCompactionScenario },
   { name: "auto_commit", run: autoCommitScenario },

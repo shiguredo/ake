@@ -49,6 +49,8 @@ export interface PublicAkeTestApi {
   readonly deleteRows: (ids: readonly number[]) => Promise<number>;
   /** 削除を反映した行の ID を昇順に返す */
   readonly readIds: () => Promise<readonly number[]>;
+  /** withSnapshot のコールバック内でセグメント数を数える */
+  readonly scopedSegmentCount: () => Promise<number>;
   /** 公開されているセグメントを返す */
   readonly segments: () => Promise<readonly PublicSegment[]>;
   /** 現在の版の metadata を返す */
@@ -121,6 +123,10 @@ const api: PublicAkeTestApi = {
   async readIds(): Promise<readonly number[]> {
     const rows = await requireStore().read(TABLE);
     return rows.map((row) => Number(row["sequence"])).toSorted((left, right) => left - right);
+  },
+
+  scopedSegmentCount(): Promise<number> {
+    return requireStore().withSnapshot((snapshot) => snapshot.segments.length);
   },
 
   async segments(): Promise<readonly PublicSegment[]> {

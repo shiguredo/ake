@@ -465,16 +465,16 @@ export class IcebergStore {
     );
   }
 
-  /** 自動コミットを 1 回実行する。失敗しても次の周期で再試行する */
+  /** 自動コミットと保守を 1 回実行する。失敗しても次の周期で再試行する */
   async #runAutoCommit(): Promise<void> {
     try {
+      // 自動コミットを無効にしていても、リテンション、GC、自動コンパクションは独立して回す
       if (this.#autoCommitIntervalMs > 0) {
         await this.commit();
-        if (!this.#closed) {
-          await this.#maybeCompact();
-        }
-      } else {
-        await this.#runRetention();
+      }
+      await this.#runRetention();
+      if (!this.#closed) {
+        await this.#maybeCompact();
       }
       this.#lastCommitError = undefined;
     } catch (error) {
@@ -1085,6 +1085,24 @@ export class IcebergStore {
   }
 
   /**
+   * スナップショットを開いて処理し、処理が終わったら必ず閉じる
+   *
+   * `snapshot()` を直接開く場合と違い、例外が起きた場合も close を呼ぶ。スナップショットを
+   * 開いたままにすると、そのストアの commit() と compact() が SnapshotOpenError になる。
+   */
+  async withSnapshot<Result>(
+    operation: (snapshot: IcebergSnapshot) => Result | Promise<Result>,
+  ): Promise<Result> {
+    const snapshot = await this.snapshot();
+    try {
+      const result = await operation(snapshot);
+      return result;
+    } finally {
+      await snapshot.close();
+    }
+  }
+
+  /**
    * カタログが参照しているファイルだけでコンパクションし、カタログを切り替える
    *
    * 未公開のセグメントがある場合は、カタログが参照しているファイルを消さないよう、
@@ -1121,7 +1139,7 @@ export class IcebergStore {
    * 現時点ではスカラーカラムのテーブルだけを対象にする。JSON テーブルは
    * `UnsupportedReadError` で拒否する。
    */
-  async read(tableName: string): Promise<readonly Readonly<Record<string, unknown>>[]> {
+  read(tableName: string): Promise<readonly Readonly<Record<string, unknown>>[]> {
     if (this.#closed) {
       throw new Error("store is closed");
     }
@@ -1132,13 +1150,12 @@ export class IcebergStore {
     if (registered.kind !== "scalar") {
       throw new UnsupportedReadError(tableName);
     }
-    const snapshot = await this.snapshot();
-    try {
+    return this.withSnapshot((snapshot) => {
       const record = snapshot.records.get(tableName);
       if (record === undefined) {
         return [];
       }
-      return await readTableRows({
+      return readTableRows({
         table: tableName,
         segments: snapshot.segments,
         getFile: snapshot.getFile,
@@ -1146,9 +1163,7 @@ export class IcebergStore {
         deleteFiles: record.deleteFiles ?? [],
         fields: fieldsOf(registered.schema),
       });
-    } finally {
-      await snapshot.close();
-    }
+    });
   }
 
   /**
@@ -1267,19 +1282,28 @@ export class IcebergStore {
         throw new UnpublishedSegmentsError();
       }
 
-      // 行リネージを保つため、現在のカタログにある各ファイルの来歴を渡す
+      // 行リネージを保つため、現在のカタログにある各ファイルの来歴を渡す。
+      // 来歴を持たない古いカタログは、書き換えると行 ID を復元できないため対象から外す。
       const lineage: Record<string, readonly [string, string]> = {};
-      for (const record of previousRecords.values()) {
+      const rewriteTables = new Set<string>();
+      for (const [table, record] of previousRecords) {
+        let complete = true;
         for (const file of record.dataFiles) {
           if (file.firstRowId === undefined || file.dataSequenceNumber === undefined) {
-            throw new Error(`row lineage is missing from the catalog: path=${file.relativePath}`);
+            complete = false;
+            break;
           }
           lineage[file.relativePath] = [file.firstRowId, String(file.dataSequenceNumber)];
         }
+        if (complete) {
+          rewriteTables.add(table);
+        }
       }
-      // 登録しているテーブルだけを書き換える。ほかのテーブルを書き換えると、
-      // カタログへ公開できない出力が残る
-      const result = await this.#store.rewrite([...this.#tables.keys()], lineage);
+      if (rewriteTables.size === 0) {
+        return { compacted: 0, replaced: 0 };
+      }
+      // 登録しているテーブルのうち、来歴を復元できるものだけを書き換える
+      const result = await this.#store.rewrite([...rewriteTables], lineage);
       if (result.compacted === 0 && result.replaced === 0) {
         return result;
       }

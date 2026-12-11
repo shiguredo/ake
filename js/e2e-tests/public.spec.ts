@@ -39,6 +39,9 @@ test("公開 API で行を保存し、Iceberg と Parquet として読み取れ�
   assert.match(first.path, /\/0000\d{2}(?:-0000\d{2})?\.parquet$/u);
   assert.match(second.path, /\/0000\d{2}(?:-0000\d{2})?\.parquet$/u);
 
+  // withSnapshot はコールバックの後にスナップショットを閉じる
+  assert.equal(await page.evaluate(() => window.publicAkeTest.scopedSegmentCount()), 2);
+
   // 現在の版は Iceberg v3 で、2 つのデータファイルを参照している
   const metadata = await page.evaluate(() => window.publicAkeTest.metadata());
   assert.equal(metadata.formatVersion, 3);
