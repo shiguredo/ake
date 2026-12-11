@@ -417,6 +417,46 @@ impl Engine {
         Ok(TableId::new(id))
     }
 
+    /// テーブルのスキーマを、末尾へのカラム追加だけで広げる。
+    ///
+    /// 開いているセグメントを確定してからスキーマを広げる。追加したカラムは、それ以降の
+    /// 行から書く。既存のカラムの型、並び、NULL の許容は変えられない。
+    ///
+    /// 次の場合はエラーを返す。
+    ///
+    /// - 起動時の復旧が完了していない ([`Error::NotReady`])
+    /// - 存在しないテーブルを指定した ([`Error::UnknownTable`])
+    /// - 既存のカラムを変える、または削除する ([`Error::SchemaChangeNotAppendOnly`])
+    pub fn alter_table(&mut self, table: TableId, schema: Schema) -> Result<(), Error> {
+        self.ensure_ready()?;
+        let index = self
+            .table_index(table)
+            .ok_or(Error::UnknownTable { table })?;
+        let extends = {
+            let current = &self.tables[index].schema;
+            current.fields().len() <= schema.fields().len()
+                && current
+                    .fields()
+                    .iter()
+                    .zip(schema.fields())
+                    .all(|(old, new)| old == new)
+        };
+        if !extends {
+            return Err(Error::SchemaChangeNotAppendOnly {
+                name: self.tables[index].name.clone(),
+            });
+        }
+        if self.tables[index].schema == schema {
+            return Ok(());
+        }
+        // 開いているセグメントは古いスキーマで書いているため、先に確定へ進める
+        if let Some(key) = self.tables[index].open {
+            self.seal_segment(key);
+        }
+        self.tables[index].schema = schema;
+        Ok(())
+    }
+
     /// テーブルに行を追加する。
     ///
     /// 追加した行はメモリ上にバッファリングされるだけで、この時点では永続化されない。

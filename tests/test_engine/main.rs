@@ -5,6 +5,7 @@
 
 mod compaction;
 mod retention;
+mod schema;
 
 #[path = "../helpers/memory_storage.rs"]
 mod memory_storage;

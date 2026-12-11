@@ -45,6 +45,11 @@ pub enum Error {
         /// 指定されたテーブルの ID。
         table: TableId,
     },
+    /// テーブルのスキーマが、既存のカラムを変えずに末尾へ追加する形になっていない。
+    SchemaChangeNotAppendOnly {
+        /// 変更しようとしたテーブルの名前。
+        name: String,
+    },
     /// 起動時の復旧が完了していない、または復旧に失敗している。
     NotReady,
     /// コンパクションが進行中であるため、セグメントを一覧から外せない。
@@ -177,6 +182,9 @@ impl core::fmt::Display for Error {
             ),
             Error::DuplicateTable { name } => write!(f, "table already exists: name={name:?}"),
             Error::UnknownTable { table } => write!(f, "unknown table: id={}", table.get()),
+            Error::SchemaChangeNotAppendOnly { name } => {
+                write!(f, "schema change must only append columns: name={name:?}")
+            }
             Error::NotReady => write!(f, "engine is not ready"),
             Error::CompactionInProgress => write!(f, "compaction is in progress"),
             Error::MonotonicTimeWentBackwards { last_ms, now_ms } => write!(
