@@ -30,7 +30,8 @@ test("Iceberg の仮想 FS 読み取りを一通り検証する", async ({ page,
   // 性能シナリオは Chromium でだけ実行する。ほかのブラウザは互換性のシナリオだけを実行する
   const includePerformance = browserName === "chromium";
 
-  test.setTimeout(includePerformance ? 240_000 : 300_000);
+  // WebKit はシナリオの後半で処理が遅くなることがあるため、余裕を持たせる
+  test.setTimeout(includePerformance ? 240_000 : 420_000);
 
   page.on("console", (message) => {
     // eslint-disable-next-line no-console
