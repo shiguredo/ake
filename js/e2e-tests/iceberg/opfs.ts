@@ -111,6 +111,30 @@ export async function gcOrphans(
   return { deleted, kept };
 }
 
+/** ストアのディレクトリにファイルを 1 つ書く */
+export async function writeOpfsFile(
+  storeDirectory: string,
+  relativePath: string,
+  bytes: Uint8Array<ArrayBuffer>,
+): Promise<void> {
+  const parts = relativePath.split("/");
+  const name = parts.pop();
+  if (name === undefined || name === "") {
+    throw new Error(`invalid path: path=${JSON.stringify(relativePath)}`);
+  }
+  let directory = await openStoreDirectory(storeDirectory);
+  for (const part of parts) {
+    directory = await directory.getDirectoryHandle(part, { create: true });
+  }
+  const handle = await directory.getFileHandle(name, { create: true });
+  const writable = await handle.createWritable();
+  try {
+    await writable.write(bytes);
+  } finally {
+    await writable.close();
+  }
+}
+
 /** ストアのディレクトリにあるファイルを 1 つ読む */
 export async function readOpfsFile(storeDirectory: string, relativePath: string): Promise<File> {
   const parts = relativePath.split("/");

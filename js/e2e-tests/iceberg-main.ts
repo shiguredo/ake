@@ -29,7 +29,7 @@ import { IcebergStore } from "../src/iceberg/store.ts";
 import { fieldsOf } from "../src/schema.ts";
 import { Store, openConfiguredStore } from "../src/store.ts";
 import { DuckDbIceberg } from "./iceberg/duckdb.ts";
-import { gcOrphans, listOpfsFiles, readOpfsFile } from "./iceberg/opfs.ts";
+import { gcOrphans, listOpfsFiles, readOpfsFile, writeOpfsFile } from "./iceberg/opfs.ts";
 
 /** 実験のシナリオ 1 つ分の結果 */
 export interface ScenarioResult {
@@ -1305,6 +1305,11 @@ async function jsonVariantScenario(): Promise<Record<string, unknown>> {
     table.appendJson('{"time":"2026-12-01T00:00:01Z","ts":1796083201000,"status":null}');
     await store.commit();
 
+    // JSON テーブルも、型付きのカラムを使った述語で削除できる
+    const deleted = await store.deleteWhere(JSON_TABLE, (row) => Number(row["status"]) === 200);
+    // 同じ述語をもう一度適用しても、新しく削除する行はない
+    const repeated = await store.deleteWhere(JSON_TABLE, (row) => Number(row["status"]) === 200);
+
     const snapshot = await store.snapshot();
     const segments = snapshot.segments.length;
     const catalog = await openCatalog(catalogName);
@@ -1319,13 +1324,22 @@ async function jsonVariantScenario(): Promise<Record<string, unknown>> {
         jsonSchema: JSON_SCHEMA,
         snapshot,
         version: record.version,
+        ...(record.deleteFiles === undefined ? {} : { deleteFiles: record.deleteFiles }),
       });
       const duckdb = new DuckDbIceberg();
       await duckdb.open();
       try {
+        const deleteFiles = [];
+        for (const file of record.deleteFiles ?? []) {
+          deleteFiles.push({
+            path: `opfs://${directory}/${file.puffinRelativePath}`,
+            file: await readOpfsFile(directory, file.puffinRelativePath),
+          });
+        }
         await duckdb.register(
           record,
           built.dataFiles.map((file) => file.file),
+          deleteFiles,
         );
         const rows = await duckdb.scan(
           record.tablePath,
@@ -1339,9 +1353,11 @@ async function jsonVariantScenario(): Promise<Record<string, unknown>> {
         await snapshot.close();
         return {
           segments,
+          deleted,
+          repeated,
           count: readNumber(row, "count"),
           statusCount: readNumber(row, "status_count"),
-          path: readValue(row, "path"),
+          path: readValue(row, "path") ?? undefined,
           firstTime: readValue(row, "first_time"),
         };
       } finally {
@@ -1405,9 +1421,17 @@ async function largeRandomScenario(): Promise<Record<string, unknown>> {
       await duckdb.open();
       try {
         const registerStart = performance.now();
+        const deleteFiles = [];
+        for (const file of record.deleteFiles ?? []) {
+          deleteFiles.push({
+            path: `opfs://${directory}/${file.puffinRelativePath}`,
+            file: await readOpfsFile(directory, file.puffinRelativePath),
+          });
+        }
         await duckdb.register(
           record,
           built.dataFiles.map((file) => file.file),
+          deleteFiles,
         );
         const registerMs = performance.now() - registerStart;
 
@@ -1466,8 +1490,8 @@ async function largeRandomScenario(): Promise<Record<string, unknown>> {
 /**
  * 述語で行を削除し、DuckDB の Iceberg 拡張が削除ベクターを適用するかを確かめる。
  *
- * 削除後に追記しても削除ベクターが引き継がれることと、削除ベクターがある間は
- * コンパクションを拒否することも確認する。
+ * 削除後に追記しても削除ベクターが引き継がれることと、コンパクション後も
+ * 出力の行位置へ削除が引き継がれることを確認する。
  */
 async function deletionVectorScenario(): Promise<Record<string, unknown>> {
   const directory = newDirectory("deletion-vector");
@@ -1533,12 +1557,10 @@ async function deletionVectorScenario(): Promise<Record<string, unknown>> {
     await store.commit();
     const afterAppend = await query();
     const readAfterAppend = idsOf(await store.read(BASIC_TABLE));
-    let compactionError = "";
-    try {
-      await store.compact();
-    } catch (error) {
-      compactionError = errorMessage(error);
-    }
+    // 削除ベクターを出力の行位置へ引き継いでコンパクションする
+    const compacted = await store.compact();
+    const afterCompact = await query();
+    const readAfterCompact = idsOf(await store.read(BASIC_TABLE));
     // 削除ベクターがカタログに残っていれば、開き直しても削除済みの行は読めない
     await store.close();
     const reopened = await IcebergStore.open({
@@ -1561,8 +1583,10 @@ async function deletionVectorScenario(): Promise<Record<string, unknown>> {
       readAfterDelete,
       afterAppend,
       readAfterAppend,
+      compacted,
+      afterCompact,
+      readAfterCompact,
       readAfterReopen,
-      compactionError,
     };
   } finally {
     await store.close();
@@ -1570,6 +1594,70 @@ async function deletionVectorScenario(): Promise<Record<string, unknown>> {
       await Store.destroy(directory);
     } catch {
       // 後始末の失敗は、シナリオの結果を変えない
+    }
+  }
+}
+
+/** コンパクションで参照を外した Puffin を回収できるかを確かめる */
+async function deletionGcScenario(): Promise<Record<string, unknown>> {
+  const directory = newDirectory("deletion-gc");
+  const store = await IcebergStore.open({
+    directory,
+    autoCommitIntervalMs: 0,
+    snapshotRetentionCount: 1,
+  });
+  try {
+    const table = await store.table(BASIC_TABLE, BASIC_SCHEMA);
+    for (let index = 1; index <= 4; index += 1) {
+      table.append({ id: index, value: index, name: `row${index}` });
+      await store.commit();
+    }
+    await store.deleteWhere(
+      BASIC_TABLE,
+      (row) => Number(row["id"]) === 2 || Number(row["id"]) === 4,
+    );
+    await store.compact();
+    const rows = await store.read(BASIC_TABLE);
+    const snapshot = await store.snapshot();
+    let catalogDeleteFiles: number;
+    try {
+      catalogDeleteFiles = snapshot.records.get(BASIC_TABLE)?.deleteFiles?.length ?? 0;
+    } finally {
+      await snapshot.close();
+    }
+    await store.close();
+    const files = await listOpfsFiles(directory);
+    const currentPuffin = files.find((file) => file.path.endsWith(".puffin"));
+    if (currentPuffin === undefined) {
+      throw new Error("current Puffin file is missing");
+    }
+    // 起動時の孤立ファイル回収が Puffin も削除することを確かめる
+    const currentFile = await readOpfsFile(directory, currentPuffin.path);
+    const currentBytes: Uint8Array<ArrayBuffer> = new Uint8Array(await currentFile.arrayBuffer());
+    const orphanPath = "tables/events/metadata/orphan.puffin";
+    await writeOpfsFile(directory, orphanPath, currentBytes);
+    const reopened = await IcebergStore.open({
+      directory,
+      autoCommitIntervalMs: 0,
+      snapshotRetentionCount: 1,
+    });
+    try {
+      await reopened.table(BASIC_TABLE, BASIC_SCHEMA);
+    } finally {
+      await reopened.close();
+    }
+    const afterGc = await listOpfsFiles(directory);
+    return {
+      ids: idsOf(rows),
+      catalogDeleteFiles,
+      puffinFileCount: afterGc.filter((file) => file.path.endsWith(".puffin")).length,
+      orphanRemoved: !afterGc.some((file) => file.path === orphanPath),
+    };
+  } finally {
+    try {
+      await store.close();
+    } finally {
+      await Store.destroy(directory);
     }
   }
 }
@@ -2775,6 +2863,7 @@ const SCENARIOS: readonly {
   { name: "auto_maintenance", run: autoMaintenanceScenario },
   { name: "crash_gc_open", run: crashGcOpenScenario },
   { name: "json_variant", run: jsonVariantScenario },
+  { name: "deletion_gc", run: deletionGcScenario },
   { name: "virtual_fs_precedence", run: virtualFsPrecedenceScenario },
   { name: "format_gaps", run: formatGapsScenario },
   { name: "large_events", run: largeEventsScenario },

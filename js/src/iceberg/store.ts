@@ -19,15 +19,18 @@
 // ストアの状態に依存するエラーであり、分けると利用者と実装の両方で行き来が必要になる。
 // oxlint-disable max-classes-per-file
 
+import { jsonColumnsOf } from "../json.ts";
 import type { JsonSchema, JsonTable } from "../json.ts";
 import { acquireReadLock, acquireWriteLock, catalogLockName } from "../lock.ts";
 import { fieldsOf } from "../schema.ts";
 import type { Schema } from "../schema.ts";
+import { parseSealedSegmentPath } from "../segment-path.ts";
 import { Store, openConfiguredStore } from "../store.ts";
 import type { DroppedRows, SegmentInfo, Snapshot, StorageFailure, StoreOptions } from "../store.ts";
 import type { CompactionResult, StartupExpiryCandidates } from "../wasm.ts";
 import { IcebergCatalog, toCatalogRecord } from "./catalog.ts";
-import type { CatalogRecord } from "./catalog.ts";
+import type { CatalogDeleteFile, CatalogRecord } from "./catalog.ts";
+import { buildCompactionDeletionVectors } from "./compact.ts";
 import { scanForDeletions, writeDeletionVectors } from "./delete.ts";
 import {
   buildDeleteSnapshot,
@@ -37,7 +40,7 @@ import {
   segmentRelativePathOf,
 } from "./export.ts";
 import type { IcebergFieldDefinition } from "./export.ts";
-import { destroyIcebergStorage, gcOrphanParquet } from "./gc.ts";
+import { destroyIcebergStorage, gcOrphanFiles } from "./gc.ts";
 import { readTableRows } from "./read.ts";
 import {
   expiryCutoffOf,
@@ -126,17 +129,6 @@ function hasOpenCatalogReadLock(name: string): boolean {
   return (openCatalogReadLocks.get(name) ?? 0) > 0;
 }
 
-/** 開いている snapshot があるため、カタログを排他で更新できなかった */
-export class CompactionWithDeletionVectorsError extends Error {
-  override readonly name = "CompactionWithDeletionVectorsError";
-  readonly table: string;
-
-  constructor(table: string) {
-    super(`compaction is not supported for a table with deletion vectors: table=${table}`);
-    this.table = table;
-  }
-}
-
 /** 行の読み取りに対応していないテーブル */
 export class UnsupportedReadError extends Error {
   /** 読み取ろうとしたテーブル */
@@ -189,6 +181,11 @@ type RegisteredTable =
 export interface IcebergSnapshot extends Snapshot {
   /** テーブル名ごとのカタログレコード */
   readonly records: ReadonlyMap<string, CatalogRecord>;
+}
+
+/** カタログのレコードが参照する削除ベクターのパスを返す */
+function deletionVectorPathsOf(record: CatalogRecord | undefined): string[] {
+  return (record?.deleteFiles ?? []).map((file) => file.puffinRelativePath);
 }
 
 /** カタログのレコードが参照する相対パスの集合を返す */
@@ -311,7 +308,7 @@ export class IcebergStore {
     try {
       catalog = await IcebergCatalog.open(catalogName);
       await catalog.bindDirectory(options.directory);
-      await gcOrphanParquet(options.directory, catalog, catalogName);
+      await gcOrphanFiles(options.directory, catalog, catalogName);
       // エンジン自身の自動コンパクションは行わない。カタログを更新しない書き換えは、
       // カタログが参照するファイルを消すためである。Iceberg のカタログは、自動コミットの
       // 周期で呼ぶ #maybeCompact が更新する
@@ -516,10 +513,6 @@ export class IcebergStore {
     }
     const snapshot = await this.snapshot();
     try {
-      // 削除ベクターがある間は、コンパクションで削除を失わないよう自動でも行わない
-      if ([...snapshot.records.values()].some((record) => (record.deleteFiles?.length ?? 0) > 0)) {
-        return;
-      }
       const counts = new Map<string, number>();
       for (const segment of snapshot.segments) {
         counts.set(segment.table, (counts.get(segment.table) ?? 0) + 1);
@@ -637,14 +630,23 @@ export class IcebergStore {
           for (const file of record.dataFiles) {
             candidates.add(file.relativePath);
           }
+          for (const path of deletionVectorPathsOf(record)) {
+            candidates.add(path);
+          }
         } else {
           for (const file of record.dataFiles) {
             referenced.add(file.relativePath);
+          }
+          for (const path of deletionVectorPathsOf(record)) {
+            referenced.add(path);
           }
         }
       }
       for (const file of current?.dataFiles ?? []) {
         referenced.add(file.relativePath);
+      }
+      for (const path of deletionVectorPathsOf(current)) {
+        referenced.add(path);
       }
       if (expired.length > 0) {
         expiredVersions.set(table, expired);
@@ -732,9 +734,16 @@ export class IcebergStore {
   /** 参照を外したファイルを削除し、削除が済んだものだけを再試行の対象から外す */
   async #reclaimFiles(): Promise<void> {
     const pending = await this.#catalog.retiredFiles();
-    if (pending.length > 0) {
-      await this.#catalog.forgetRetiredFiles(await this.#store.reclaimFiles(pending));
+    if (pending.length === 0) {
+      return;
     }
+    const sealed = pending.filter((path) => parseSealedSegmentPath(path) !== undefined);
+    const puffin = pending.filter((path) => path.startsWith("tables/") && path.endsWith(".puffin"));
+    const deleted = [
+      ...(await this.#store.reclaimFiles(sealed)),
+      ...(await this.#store.deleteFiles(puffin)),
+    ];
+    await this.#catalog.forgetRetiredFiles(deleted);
   }
 
   /** 自動コミットを無効にしている場合も、既存データの回収は進める */
@@ -792,6 +801,25 @@ export class IcebergStore {
             replacedOfTable,
             version,
           );
+          const replacedPaths = new Set(
+            replacedOfTable.map((segment) => segmentRelativePathOf(segment)),
+          );
+          const hasDeletionVectors = (previous?.deleteFiles?.length ?? 0) > 0;
+          let deleteFiles: readonly CatalogDeleteFile[] | undefined;
+          if (hasDeletionVectors) {
+            const carried = (previous?.deleteFiles ?? []).filter(
+              (file) => !replacedPaths.has(file.referencedDataFile),
+            );
+            const rewritten = await buildCompactionDeletionVectors({
+              directory: this.#directory,
+              table,
+              version,
+              previous,
+              outputs: outputsOfTable,
+              replaced: replacedOfTable,
+            });
+            deleteFiles = [...carried, ...rewritten];
+          }
           publishedRecords.push(
             await this.#buildRecord(
               table,
@@ -800,6 +828,7 @@ export class IcebergStore {
               version,
               replacedOfTable,
               rewrittenFiles,
+              deleteFiles,
             ),
           );
         }
@@ -841,6 +870,7 @@ export class IcebergStore {
       string,
       { readonly firstRowId: bigint; readonly dataSequenceNumber: number }
     >,
+    deleteFilesOverride?: readonly CatalogDeleteFile[],
   ): Promise<CatalogRecord> {
     const versions = await this.#catalog.listVersions(table);
     // カタログに実在し、公開後も参照できる過去版だけを metadata に載せる。
@@ -852,6 +882,14 @@ export class IcebergStore {
         : latestMetadata.dataFiles.filter((file) =>
             replaced.some((segment) => segmentRelativePathOf(segment) === file.relativePath),
           );
+    let deleteFilesForBuild = deleteFilesOverride;
+    if (
+      deleteFilesForBuild === undefined &&
+      replaced === undefined &&
+      latestMetadata?.deleteFiles !== undefined
+    ) {
+      deleteFilesForBuild = latestMetadata.deleteFiles;
+    }
     return toCatalogRecord(
       await buildIcebergFromFields({
         directory: this.#directory,
@@ -865,9 +903,7 @@ export class IcebergStore {
         ...(latestMetadata === undefined ? {} : { previous: latestMetadata }),
         retained,
         ...(rewrittenFiles === undefined ? {} : { rewrittenFiles }),
-        ...(replaced !== undefined || latestMetadata?.deleteFiles === undefined
-          ? {}
-          : { deleteFiles: latestMetadata.deleteFiles }),
+        ...(deleteFilesForBuild === undefined ? {} : { deleteFiles: deleteFilesForBuild }),
         ...(replaced === undefined
           ? {}
           : {
@@ -1120,7 +1156,7 @@ export class IcebergStore {
    *
    * 行はデータファイル内の位置で削除ベクターに記録する。同じデータファイルにすでに
    * 削除ベクターがある場合は、位置を統合して 1 つの削除ベクターにする。
-   * 現時点ではスカラーカラムのテーブルだけを対象にする。
+   * JSON テーブルでは、型付きのカラムだけを述語の行に渡す。VARIANT の payload は渡さない。
    */
   async deleteWhere(
     tableName: string,
@@ -1133,10 +1169,11 @@ export class IcebergStore {
     if (registered === undefined) {
       throw new Error(`table is not registered: table=${tableName}`);
     }
-    if (registered.kind !== "scalar") {
-      throw new Error("deleteWhere supports only scalar tables");
-    }
-    const fieldDefinitions = fieldsOf(registered.schema);
+    // JSON テーブルは、型付きのカラムだけを述語に渡す。VARIANT の payload は読まない
+    const scanFields =
+      registered.kind === "scalar" ? fieldsOf(registered.schema) : jsonColumnsOf(registered.schema);
+    const buildFields =
+      registered.kind === "scalar" ? fieldsOf(registered.schema) : fieldsForJson(registered.schema);
     const release = await this.#withCatalogLockStep(() => {
       if (hasOpenCatalogReadLock(this.#catalogLock)) {
         throw new SnapshotOpenError("deleteWhere");
@@ -1161,7 +1198,7 @@ export class IcebergStore {
           segments: tableSegments,
           getFile: inner.getFile,
           dataFiles: record.dataFiles,
-          fields: fieldDefinitions,
+          fields: scanFields,
           existing,
           predicate,
         });
@@ -1196,7 +1233,7 @@ export class IcebergStore {
           version: record.version + 1,
           previous: record,
           retained,
-          fields: fieldDefinitions,
+          fields: buildFields,
           operation: "delete",
           deleteFiles,
         });
@@ -1215,11 +1252,6 @@ export class IcebergStore {
     const before = await this.#store.snapshot();
     try {
       const previousRecords = await this.#loadRecords();
-      for (const [table, record] of previousRecords) {
-        if ((record.deleteFiles?.length ?? 0) > 0) {
-          throw new CompactionWithDeletionVectorsError(table);
-        }
-      }
       const retainedPaths = await this.#retainedPathsOf();
       const currentPaths = new Set<string>();
       for (const record of previousRecords.values()) {
@@ -1321,7 +1353,7 @@ export class IcebergStore {
         if (committed) {
           await navigator.locks.request(this.#catalogLock, { ifAvailable: true }, async (lock) => {
             if (lock !== null) {
-              await gcOrphanParquet(this.#directory, this.#catalog, this.#catalogName);
+              await gcOrphanFiles(this.#directory, this.#catalog, this.#catalogName);
             }
           });
         }

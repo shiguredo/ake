@@ -385,8 +385,12 @@ export async function buildIcebergFromFields(
               contentSizeInBytes: file.contentSizeInBytes,
               cardinality: file.cardinality,
               partitionStartMs: String(file.partitionStartMs),
-              addedSnapshotId: file.addedSnapshotId?.toString(),
-              dataSequenceNumber: file.dataSequenceNumber?.toString(),
+              ...(file.newlyAdded === true
+                ? {}
+                : {
+                    addedSnapshotId: file.addedSnapshotId?.toString(),
+                    dataSequenceNumber: file.dataSequenceNumber?.toString(),
+                  }),
             })),
           }),
       version,
@@ -466,8 +470,12 @@ export async function buildDeleteSnapshot(
               contentSizeInBytes: file.contentSizeInBytes,
               cardinality: file.cardinality,
               partitionStartMs: String(file.partitionStartMs),
-              addedSnapshotId: file.addedSnapshotId?.toString(),
-              dataSequenceNumber: file.dataSequenceNumber?.toString(),
+              ...(file.newlyAdded === true
+                ? {}
+                : {
+                    addedSnapshotId: file.addedSnapshotId?.toString(),
+                    dataSequenceNumber: file.dataSequenceNumber?.toString(),
+                  }),
             })),
           }),
       files: record.dataFiles.map((file) => ({

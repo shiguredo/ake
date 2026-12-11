@@ -1,4 +1,4 @@
-// カタログが参照していない Parquet を、OPFS から回収する。
+// カタログが参照していない Parquet と Puffin を、OPFS から回収する。
 //
 // ストアがほかのワーカーで開かれている間にファイルを削除すると、エンジンが持っている
 // セグメントの一覧と実際のファイルが食い違う。GC は OpfsStorage.open() が取得する
@@ -23,18 +23,26 @@ export interface OrphanGcResult {
 /** ストアがほかのワーカーで開かれていることを表すエラーの接頭辞 */
 const STORE_ALREADY_OPEN_PREFIX = "store is already open in another worker:";
 
+/** Iceberg のストアが保存するファイルかどうか */
+function isKnownStoredFile(path: string): boolean {
+  return (
+    parseSealedSegmentPath(path) !== undefined ||
+    (path.startsWith("tables/") && path.endsWith(".puffin"))
+  );
+}
+
 /** ストアがほかのワーカーで開かれているかどうか */
 function isStoreAlreadyOpen(error: unknown): boolean {
   return error instanceof Error && error.message.startsWith(STORE_ALREADY_OPEN_PREFIX);
 }
 
 /**
- * カタログが参照していない Parquet を削除する
+ * カタログが参照していない Parquet と Puffin を削除する
  *
  * ストアがほかのワーカーで開かれている場合は、ファイルの安全性を優先して何もしない。
  * 戻り値が undefined の場合は、ほかのワーカーが開いているため実行しなかったことを表す。
  */
-export async function gcOrphanParquet(
+export async function gcOrphanFiles(
   directory: string,
   catalog: IcebergCatalog,
   catalogName: string,
@@ -61,21 +69,27 @@ export async function gcOrphanParquet(
         for (const file of record.dataFiles) {
           referenced.add(file.relativePath);
         }
+        for (const file of record.deleteFiles ?? []) {
+          referenced.add(file.puffinRelativePath);
+        }
       }
       for (const version of await catalog.listVersions(table)) {
         for (const file of version.dataFiles) {
           referenced.add(file.relativePath);
         }
+        for (const file of version.deleteFiles ?? []) {
+          referenced.add(file.puffinRelativePath);
+        }
       }
     }
     const pending = new Set(
-      retired.filter((path) => !referenced.has(path) && parseSealedSegmentPath(path) !== undefined),
+      retired.filter((path) => !referenced.has(path) && isKnownStoredFile(path)),
     );
     const deleted: string[] = [];
     const candidates = entries.filter(
       ({ path }) =>
         (pending.has(path) || (tables.length > 0 && !referenced.has(path))) &&
-        parseSealedSegmentPath(path) !== undefined,
+        isKnownStoredFile(path),
     );
     const failed = new Set<string>();
     for (const { path } of candidates) {

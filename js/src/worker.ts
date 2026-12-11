@@ -13,6 +13,7 @@ import { snapshotLockName } from "./lock.ts";
 import { WORKER_PROTOCOL_VERSION, tableDefinitionConflict, tableDefinitionOf } from "./messages.ts";
 import type {
   AppendJsonRequest,
+  DeleteFilesRequest,
   AppendRequest,
   CreateJsonTableRequest,
   CreateTableRequest,
@@ -590,6 +591,18 @@ async function deleteSealedFiles(current: OpenStore, paths: readonly string[]): 
   return deleted;
 }
 
+/** 確定済みの一覧に属さないファイルを、読み取り中の一覧がなければ削除する */
+async function deleteFiles(port: MessagePort, request: DeleteFilesRequest): Promise<ResultValue> {
+  const current = openStore(port);
+  let deleted: readonly string[] = [];
+  await navigator.locks.request(current.snapshotLock, { ifAvailable: true }, async (lock) => {
+    if (lock !== null) {
+      deleted = await deleteSealedFiles(current, request.paths);
+    }
+  });
+  return { kind: "reclaimed", paths: deleted };
+}
+
 /** メンテナンスで使う時計の値を返す */
 function maintenanceClock(current: OpenStore): MaintenanceClock {
   return {
@@ -712,6 +725,10 @@ async function dispatch(port: MessagePort, request: WorkerRequest): Promise<void
       }
       case "reclaimFiles": {
         void reply(port, request.id, () => reclaimFiles(port, request));
+        break;
+      }
+      case "deleteFiles": {
+        void reply(port, request.id, () => deleteFiles(port, request));
         break;
       }
       case "getFile": {

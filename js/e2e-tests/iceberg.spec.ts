@@ -219,8 +219,14 @@ test("Iceberg の仮想 FS 読み取りを一通り検証する", async ({ page,
   });
   assert.deepEqual(deletionVector.details["readAfterAppend"], [1, 3, 5, 6]);
   assert.deepEqual(deletionVector.details["readAfterReopen"], [1, 3, 5, 6]);
-  // 削除ベクターがある間は、コンパクションを拒否する
-  assert.match(String(deletionVector.details["compactionError"]), /deletion vectors/u);
+  // コンパクション後も削除ベクターが出力へ引き継がれる
+  assert.deepEqual(deletionVector.details["compacted"], { compacted: 1, replaced: 6 });
+  assert.deepEqual(deletionVector.details["afterCompact"], {
+    count: 4,
+    total: 15,
+    deleteFiles: 1,
+  });
+  assert.deepEqual(deletionVector.details["readAfterCompact"], [1, 3, 5, 6]);
 
   const autoCompaction = scenarioOf(results, "catalog_auto_compaction");
   assertSucceeded(autoCompaction);
@@ -322,10 +328,19 @@ test("Iceberg の仮想 FS 読み取りを一通り検証する", async ({ page,
   const jsonVariant = scenarioOf(results, "json_variant");
   assertSucceeded(jsonVariant);
   assert.equal(jsonVariant.details["segments"], 1);
-  assert.equal(jsonVariant.details["count"], 2);
-  assert.equal(jsonVariant.details["statusCount"], 1);
-  assert.equal(jsonVariant.details["path"], "/a");
+  assert.equal(jsonVariant.details["deleted"], 1);
+  assert.equal(jsonVariant.details["repeated"], 0);
+  assert.equal(jsonVariant.details["count"], 1);
+  assert.equal(jsonVariant.details["statusCount"], 0);
+  assert.equal(jsonVariant.details["path"], undefined);
   assert.match(String(jsonVariant.details["firstTime"]), /^2026-12-01/u);
+
+  const deletionGc = scenarioOf(results, "deletion_gc");
+  assertSucceeded(deletionGc);
+  assert.deepEqual(deletionGc.details["ids"], [1, 3]);
+  assert.equal(deletionGc.details["catalogDeleteFiles"], 1);
+  assert.equal(deletionGc.details["puffinFileCount"], 1);
+  assert.equal(deletionGc.details["orphanRemoved"], true);
 
   const precedence = scenarioOf(results, "virtual_fs_precedence");
   assertSucceeded(precedence);

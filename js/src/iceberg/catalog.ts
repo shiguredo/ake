@@ -54,6 +54,12 @@ export interface CatalogDeleteFile {
   readonly addedSnapshotId: number;
   /** 削除ベクターが追加されたときの sequence number */
   readonly dataSequenceNumber: number;
+  /**
+   * このスナップショットで新しく作った削除ベクターかどうか
+   *
+   * カタログへ保存するときには外し、次回以降は既存の削除ベクターとして扱う。
+   */
+  readonly newlyAdded?: boolean;
 }
 
 /** IndexedDB に保存する、データファイルのカラム統計。キーは field ID の文字列 */
@@ -219,7 +225,11 @@ export function toCatalogRecord(table: IcebergTableData): CatalogRecord {
     ...(table.deleteManifestBytes === undefined
       ? {}
       : { deleteManifestBytes: table.deleteManifestBytes }),
-    ...(table.deleteFiles === undefined ? {} : { deleteFiles: [...table.deleteFiles] }),
+    ...(table.deleteFiles === undefined
+      ? {}
+      : {
+          deleteFiles: table.deleteFiles.map(({ newlyAdded: _newlyAdded, ...file }) => file),
+        }),
     dataFiles: table.dataFiles.map((file) => ({
       path: file.path,
       relativePath: file.relativePath,

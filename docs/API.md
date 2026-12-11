@@ -70,14 +70,14 @@ await snapshot.close();
 | `table(name, schema)` | テーブルを取得して登録する。登録が成功してから解決する。同じエンジンで登録済みの名前は、カラムの順序と種別を含めて定義が一致するときだけ取得できる。カタログに保存しているスキーマと違う場合は `SchemaMismatchError` でリジェクトする |
 | `jsonTable(name, schema)` | JSON のテキストを行として取り込むテーブルを取得して登録する。登録が成功してから解決する。カタログに保存しているスキーマと違う場合は `SchemaMismatchError` でリジェクトする |
 | `read(table)` | 現在のカタログが参照する行を返す。削除ベクターに記録された行は除く。現時点ではスカラーカラムのテーブルだけを対象にする |
-| `deleteWhere(table, predicate)` | 述語に一致する行を削除し、削除した行数を返す。現時点ではスカラーカラムのテーブルだけを対象にする |
+| `deleteWhere(table, predicate)` | 述語に一致する行を削除し、削除した行数を返す。スカラーカラムのテーブルと、JSON テーブルの型付きカラムを対象にする |
 | `onDropped` | 行を保存できずに捨てたときに呼ばれる関数を設定する |
 | `onCommitError` | 自動コミットや自動保守に失敗したときに呼ばれる関数を設定する。次の周期で再試行する |
 | `onStorageError` | ストレージの I/O に失敗したときに呼ばれる関数を設定する。`name`、`message`、`path` を受け取る。容量不足は `name` が `QuotaExceededError` になる |
 | `droppedRows` | 保存できずに捨てた行の数 |
 | `startupExpiryCandidates` | エンジンの起動時刻では期限切れに見えるが、猶予期間が過ぎるまで残す現行データの概要。`partitions`、`segments`、`bytes` を持つ |
 | `commit()` | 変更のあったテーブルを Iceberg のカタログへ公開する。通常は自動で公開されるため、明示的に公開する場合だけ呼ぶ。このストアの `snapshot()` を開いたまま呼ぶと、待たずに `SnapshotOpenError` でリジェクトする。公開に失敗したデータは同じセッションの次のコミットで再試行されるが、ストアを閉じたときや再起動したときの GC で削除されることがある |
-| `compact()` | カタログを切り替えながら、登録しているテーブルの小さなセグメントをまとめる。1 回の呼び出しでまとめられる範囲を 1 つ書き換えるため、まとめられるファイルが残っていれば繰り返し呼ぶ。未公開のセグメントがあると `UnpublishedSegmentsError`、`snapshot()` を開いたまま呼ぶと `SnapshotOpenError` でリジェクトする。通常は自動で行われるため、明示的に行う場合だけ呼ぶ |
+| `compact()` | カタログを切り替えながら、登録しているテーブルの小さなセグメントをまとめる。削除ベクターがあるテーブルも、削除位置を出力の行位置へ引き継いでコンパクションする。1 回の呼び出しでまとめられる範囲を 1 つ書き換えるため、まとめられるファイルが残っていれば繰り返し呼ぶ。未公開のセグメントがあると `UnpublishedSegmentsError`、`snapshot()` を開いたまま呼ぶと `SnapshotOpenError` でリジェクトする。通常は自動で行われるため、明示的に行う場合だけ呼ぶ |
 | `tables()` | カタログに登録されているテーブルの名前を返す |
 | `versions(table)` | カタログに保持している、指定したテーブルのバージョンを古い順に返す |
 | `snapshot(version?)` | 現在のカタログが参照するセグメントとカタログレコードを返す。バージョンを指定すると、保持しているその時点のスナップショットを返す。詳細は「スナップショット」を参照 |
@@ -105,13 +105,13 @@ await snapshot.close();
 
 カタログは IndexedDB に保存する。カタログ名は `catalogName` で指定し、省略すると `ake-<directory>` になる。同じディレクトリを別名のカタログで開いたり、同じカタログで別のディレクトリを開いたりすることはできない。
 
-`snapshot().records` は、テーブル名ごとの現在の `CatalogRecord` を返す。`version`、`metadataPath`、`manifestListPath`、`manifestPath`、`metadataBytes`、`manifestListBytes`、`manifestBytes`、`dataFiles` を持つ。`dataFiles` の各要素は、`path`、`relativePath`、`sizeInBytes`、`recordCount`、`addedSnapshotId`、`dataSequenceNumber` を持つ。`addedSnapshotId` と `dataSequenceNumber` は、そのファイルが追加されたスナップショットの ID と sequence number であり、古い記録にはない場合がある。
+`snapshot().records` は、テーブル名ごとの現在の `CatalogRecord` を返す。`version`、`metadataPath`、`manifestListPath`、`manifestPath`、`metadataBytes`、`manifestListBytes`、`manifestBytes`、`dataFiles`、必要なら `deleteManifestPath`、`deleteManifestBytes`、`deleteFiles` を持つ。`dataFiles` の各要素は、`path`、`relativePath`、`sizeInBytes`、`recordCount`、`addedSnapshotId`、`dataSequenceNumber` を持つ。`addedSnapshotId` と `dataSequenceNumber` は、そのファイルが追加されたスナップショットの ID と sequence number であり、古い記録にはない場合がある。
 
 各スナップショットの manifest には、そのスナップショットで追加されたファイルを `ADDED`、以前からあるファイルを `EXISTING` として、ファイルが追加されたときのスナップショット ID と sequence number を書く。
 
 コミット、コンパクション、リテンションで新しいスナップショットを公開するときに、テーブルごとの最新 `snapshotRetentionCount` 件を超える古いバージョンをカタログから外す。保持数を変更して開き直した場合は、次にそのテーブルの版を公開するときに反映する。保持しているバージョンは `versions(table)` で取得でき、その時点のスナップショットは `snapshot(version)` で読める。
 
-どのバージョンからも参照されなくなったデータファイルは、エンジンの一覧から外し、OPFS から回収する。読み取り中は削除せず、失敗したファイルは次の保守で再試行する。`snapshotRetentionCount` による古い版の期限切れだけでは、最新のスナップショットに含まれる行は削除しない。最新のスナップショットから時間でデータを削除するには `retention` を使う。
+どのバージョンからも参照されなくなったデータファイルと Puffin は、エンジンの一覧から外し、OPFS から回収する。読み取り中は削除せず、失敗したファイルは次の保守で再試行する。`snapshotRetentionCount` による古い版の期限切れだけでは、最新のスナップショットに含まれる行は削除しない。最新のスナップショットから時間でデータを削除するには `retention` を使う。
 
 ### スナップショット
 
@@ -157,12 +157,24 @@ await snapshot.close();
 
 元のストアを閉じ始めた後は、取得済みのテーブルにも追記できない。
 
+### 行の削除
+
+`deleteWhere(table, predicate)` は、述語に一致する行を削除し、削除した行数を返す。述語には、スカラーカラムのテーブルではユーザーが定義したカラム、JSON テーブルでは型付きのカラムだけを渡す。JSON テーブルの VARIANT の payload は渡さない。
+
+```javascript
+const deleted = await store.deleteWhere(
+  "rtc_stats",
+  (row) => row.kind === "audio",
+);
+```
+
+削除は行の位置を Puffin の削除ベクターに記録する。データファイルは書き換えない。削除ベクターの保存形式と削除 manifest は [削除ベクター](iceberg/deletion-vectors.md) を参照する。
+
 ### 行の読み取り
 
 `read(table)` は、現在のカタログが参照するデータファイルを読み、削除ベクターに記録された位置の行を除いて返す。
 
 ```javascript
-await store.deleteWhere("rtc_stats", (row) => row.kind === "audio");
 const rows = await store.read("rtc_stats");
 // 削除した行は含まれない
 for (const row of rows) {
@@ -172,7 +184,7 @@ for (const row of rows) {
 
 行はユーザーが定義したカラムだけを持ち、`_row_id` などの内部のカラムは含まない。行の順序は、カタログに記録されたデータファイルの順序と、そのファイル内の行位置の昇順である。削除ベクターを持たないテーブルも同じ API で読める。
 
-現時点ではスカラーカラムのテーブルだけを対象にし、JSON テーブルを読もうとすると `UnsupportedReadError` になる。データファイル 1 つあたり 100 万行、128 MiB を超える場合は、読み取りの上限を超えたことを示すエラーになる。`snapshot()` の `getFile()` は Parquet をそのまま返すため、削除ベクターを適用した行が必要な場合は `read()` を使う。
+現時点ではスカラーカラムのテーブルだけを対象にし、JSON テーブルを読もうとすると `UnsupportedReadError` になる。データファイル 1 つあたり 100 万行、128 MiB を超える場合は、読み取りの上限を超えたことを示すエラーになる。`snapshot()` の `getFile()` は Parquet をそのまま返すため、削除ベクターを適用した行が必要な場合は `read()` を使う。削除ベクターの保存形式、削除 manifest、コンパクション、GC の詳細は [削除ベクター](iceberg/deletion-vectors.md) を参照する。
 
 ## 低レベル `@shiguredo/ake/api`
 

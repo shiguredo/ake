@@ -296,13 +296,8 @@ pub fn build_snapshot(input: &SnapshotInput<'_>) -> Result<SnapshotArtifacts, St
                 ));
             }
         }
-        Operation::Replace => {
-            if !input.delete_files.is_empty() {
-                return Err(String::from(
-                    "iceberg replace snapshot must not add delete files",
-                ));
-            }
-        }
+        // コンパクションでも、出力へ引き継いだ削除ベクターを加えられる
+        Operation::Replace => {}
     }
 
     let schema = schema::schema_json(input.fields);
@@ -556,7 +551,9 @@ fn assign_row_ids(input: &SnapshotInput<'_>) -> Result<(Vec<FileOrigin>, i64), S
 
 #[cfg(test)]
 mod tests {
-    use super::{FileOrigin, Operation, SnapshotFile, SnapshotInput, build_snapshot};
+    use super::{
+        DeleteFileInput, FileOrigin, Operation, SnapshotFile, SnapshotInput, build_snapshot,
+    };
     use crate::iceberg::manifest::ColumnStatistics;
     use crate::parquet::schema::{DataType, Field};
     use alloc::string::String;
@@ -937,6 +934,64 @@ mod tests {
         assert!(
             text.contains("\"operation\":\"replace\""),
             "操作が replace ではない: {text}"
+        );
+    }
+    /// コンパクションでも、出力へ引き継いだ削除ベクターを加えられる。
+    #[test]
+    fn build_snapshot_replace_accepts_delete_files() {
+        let sync = [[0x33_u8; 16]; 2];
+        let removed_path = "tables/events/partition_ms=3600000/partition_start_ms=0/000000.parquet";
+        let output_path =
+            "tables/events/partition_ms=3600000/partition_start_ms=0/000000-000001.parquet";
+        let origin = FileOrigin {
+            snapshot_id: 100,
+            sequence_number: 1,
+            first_row_id: Some(0),
+        };
+        let files = [
+            file(removed_path, 2, Some(origin), true),
+            file(output_path, 2, None, false),
+        ];
+        let delete_files = [DeleteFileInput {
+            relative_path: "tables/events/metadata/dv-2.puffin",
+            size_in_bytes: 64,
+            referenced_data_file: output_path,
+            content_offset: 4,
+            content_size_in_bytes: 32,
+            cardinality: 1,
+            partition_start_ms: 0,
+            origin: None,
+        }];
+        let artifacts = build_snapshot(&SnapshotInput {
+            store_path: "opfs://ake",
+            table: "events",
+            table_uuid: "00000000-0000-4000-8000-000000000000",
+            snapshot_id: 101,
+            parent_snapshot_id: Some(100),
+            version: 2,
+            timestamp_ms: 1_700_000_000_001,
+            fields: &fields(),
+            operation: Operation::Replace,
+            next_row_id: 2,
+            files: &files,
+            replaced: super::FileTotals {
+                files: 1,
+                rows: 2,
+                bytes: 20,
+            },
+            delete_files: &delete_files,
+            history: &[],
+            metadata_log: &[],
+            sync_markers: sync,
+        })
+        .expect("削除ベクター付きの置き換えを作れる");
+        assert!(
+            artifacts.delete_manifest_path.is_some(),
+            "削除 manifest が書かれていない"
+        );
+        assert!(
+            !artifacts.delete_manifest.is_empty(),
+            "削除 manifest が空である"
         );
     }
 }

@@ -1,7 +1,6 @@
 // 述語に一致する行を探し、Iceberg v3 の削除ベクターを書き出す。
 
 import { readParquetColumns } from "../api/parquet.ts";
-import type { FieldDefinition } from "../schema.ts";
 import { parseSealedSegmentPath } from "../segment-path.ts";
 import type { Snapshot, SegmentInfo } from "../store.ts";
 import type { CatalogDataFile, CatalogDeleteFile } from "./catalog.ts";
@@ -17,8 +16,8 @@ export interface DeletionScanInput {
   readonly getFile: Snapshot["getFile"];
   /** 現在のカタログにあるデータファイル */
   readonly dataFiles: readonly CatalogDataFile[];
-  /** ユーザーのカラム定義 */
-  readonly fields: readonly FieldDefinition[];
+  /** 行として返すカラムの定義 */
+  readonly fields: readonly { readonly name: string }[];
   /** すでに削除済みの位置。キーはデータファイルの相対パス */
   readonly existing: ReadonlyMap<string, ReadonlySet<string>>;
   /** 削除する行を選ぶ述語 */
@@ -91,12 +90,16 @@ export async function writeDeletionVectors(input: {
   readonly table: string;
   readonly version: number;
   readonly affected: ReadonlyMap<string, ReadonlySet<string>>;
-  readonly dataFiles: readonly CatalogDataFile[];
+  /** 検証に使う、既知のデータファイル。出力を新しく作る場合は省略する */
+  readonly dataFiles?: readonly Pick<CatalogDataFile, "relativePath">[];
 }): Promise<{
   readonly puffinRelativePath: string;
   readonly deleteFiles: readonly CatalogDeleteFile[];
 }> {
-  const dataFilesByRelativePath = new Map(input.dataFiles.map((file) => [file.relativePath, file]));
+  const dataFilesByRelativePath =
+    input.dataFiles === undefined
+      ? undefined
+      : new Map(input.dataFiles.map((file) => [file.relativePath, file]));
   const vectors = [...input.affected].map(([relativePath, positions]) => ({
     referencedDataFile: `opfs://${input.directory}/${relativePath}`,
     positions: [...positions].map(BigInt).toSorted(comparePositions),
@@ -111,8 +114,7 @@ export async function writeDeletionVectors(input: {
       throw new Error(`invalid deletion vector data file: path=${blob.referencedDataFile}`);
     }
     const relativePath = blob.referencedDataFile.slice(prefix.length);
-    const dataFile = dataFilesByRelativePath.get(relativePath);
-    if (dataFile === undefined) {
+    if (dataFilesByRelativePath !== undefined && !dataFilesByRelativePath.has(relativePath)) {
       throw new Error(`deletion vector data file is unknown: path=${relativePath}`);
     }
     const parsed = parseSealedSegmentPath(relativePath);
@@ -137,6 +139,7 @@ export async function writeDeletionVectors(input: {
       deletedPositions: [...positions].map(BigInt).toSorted(comparePositions).map(String),
       addedSnapshotId: input.version,
       dataSequenceNumber: input.version,
+      newlyAdded: true,
     });
   }
   return { puffinRelativePath, deleteFiles };

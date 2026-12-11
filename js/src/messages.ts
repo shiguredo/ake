@@ -185,6 +185,14 @@ export interface ReclaimFilesRequest {
   readonly paths: readonly string[];
 }
 
+/** 確定済みの一覧に属さないファイルを削除する依頼 */
+export interface DeleteFilesRequest {
+  readonly type: "deleteFiles";
+  readonly id: number;
+  /** 削除する、ストアからの相対パス */
+  readonly paths: readonly string[];
+}
+
 /** rewrite が残した元のセグメントを削除する依頼 */
 export interface FinalizeRequest {
   readonly type: "finalize";
@@ -225,6 +233,7 @@ export type WorkerRequest =
   | RemoveSealedRequest
   | MaintenanceClockRequest
   | ReclaimFilesRequest
+  | DeleteFilesRequest
   | SnapshotRequest
   | GetFileRequest
   | CloseRequest;

@@ -709,6 +709,26 @@ export class Store {
     return value.paths;
   }
 
+  /**
+   * 確定済みの一覧に属さないファイルを削除する
+   *
+   * Puffin など、エンジンが管理しないファイルを回収するために使う。読み取り中の
+   * 一覧がある場合は削除せず、削除できたパスだけを返す。
+   *
+   * @internal 高レベル API の実装でだけ使う
+   */
+  async deleteFiles(paths: readonly string[]): Promise<readonly string[]> {
+    this.#ensureOpen();
+    if (paths.length === 0) {
+      return [];
+    }
+    const value = await this.#request({ type: "deleteFiles", paths });
+    if (value.kind !== "reclaimed") {
+      throw new Error(`unexpected response: expected reclaimed, actual=${value.kind}`);
+    }
+    return value.paths;
+  }
+
   /** 確定済みのセグメントの一覧を取得する */
   snapshot(): Promise<Snapshot> {
     return this.#snapshot(true);

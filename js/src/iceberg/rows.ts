@@ -4,7 +4,6 @@
 // 読み取りの両方で、同じ方法で行を組み立てる必要がある。
 
 import type { ParquetColumnData } from "../api/parquet.ts";
-import type { FieldDefinition } from "../schema.ts";
 
 /** Parquet のカラムから、指定した位置の値を取り出す */
 export function columnValueAt(column: ParquetColumnData | undefined, position: number): unknown {
@@ -38,7 +37,7 @@ export function columnValueAt(column: ParquetColumnData | undefined, position: n
 /** Parquet の行を、ユーザーのカラム名を持つオブジェクトにする */
 export function rowAt(
   columns: ReadonlyMap<string, ParquetColumnData>,
-  fields: readonly FieldDefinition[],
+  fields: readonly { readonly name: string }[],
   position: number,
 ): Record<string, unknown> {
   const row: Record<string, unknown> = {};
