@@ -164,14 +164,14 @@ const store = await Store.open({
     maxAgeMs: 7 * 24 * 3_600_000,
     tableMaxAgeMs: { debug_logs: 24 * 3_600_000 },
   },
-  // 保持するスナップショットの数。既定は 2
-  snapshotRetentionCount: 2,
+  // Iceberg の版の保持数。既定は 2 で、通常は変更しない
+  icebergSnapshotRetentionCount: 2,
 });
 ```
 
 期限は書き込みを受け付けたパーティションの終了時刻から数えます。期限を過ぎると、そのパーティションと、それを参照する過去のスナップショットをカタログから外します。読み取りを妨げないことを確認してから、ストアを開いたまま OPFS の Parquet ファイルを削除します。
 
-既定ではログを期間で削除しません。`snapshotRetentionCount` だけを指定した場合は古い版の数を制限し、最新の版に含まれる行は削除しません。詳しくは [リテンション仕様](docs/RETENTION.md) を参照してください。
+既定ではログを期間で削除しません。`icebergSnapshotRetentionCount` だけを指定した場合は古い版の数を制限し、最新の版に含まれる行は削除しません。詳しくは [リテンション仕様](docs/RETENTION.md) を参照してください。
 
 #### コンパクション
 
@@ -194,7 +194,7 @@ import { segmentRelativePathOf } from "@shiguredo/ake/api";
 import { DuckDBDataProtocol } from "@duckdb/duckdb-wasm";
 
 // database は初期化済みの AsyncDuckDB
-const snapshot = await store.snapshot();
+const snapshot = await store.icebergSnapshot();
 try {
   const record = snapshot.records.get("rtc_stats");
   if (record === undefined) {

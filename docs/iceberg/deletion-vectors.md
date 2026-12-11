@@ -43,7 +43,7 @@ manifest list にはデータ manifest と削除 manifest を別のエントリ�
 
 ## 読み取り
 
-`Store.read(table)` は、カタログが参照するデータファイルを読み、削除ベクターの位置の行を除いて返す。`snapshot()` の `getFile()` は Parquet をそのまま返すため、削除ベクターを適用したい場合は `read()` を使う。DuckDB-Wasm の Iceberg 拡張のように削除 manifest を解釈する読み取り経路は、`getFile()` が返す Parquet をそのまま読んでも削除を適用できる。
+`Store.read(table)` は、カタログが参照するデータファイルを読み、削除ベクターの位置の行を除いて返す。`icebergSnapshot()` の `getFile()` は Parquet をそのまま返すため、削除ベクターを適用したい場合は `read()` を使う。DuckDB-Wasm の Iceberg 拡張のように削除 manifest を解釈する読み取り経路は、`getFile()` が返す Parquet をそのまま読んでも削除を適用できる。
 
 現在の `read()` はスカラーカラムのテーブルだけを対象にする。JSON テーブルは `UnsupportedReadError` で拒否する。
 
