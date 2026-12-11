@@ -153,7 +153,7 @@ import type {
 | `store.snapshotAt(timestampMs)` | 指定した時刻以前の最新のスナップショットを取得する。指定した時刻より後に作られたテーブルは結果に含まれない。保持しているどの版よりも前の時刻を指定すると `SnapshotAtNotFoundError` になる |
 | `store.withSnapshot(operation)` | スナップショットを開いてコールバックへ渡し、終了時に必ず閉じる。コールバックが例外を投げても閉じる。`close()` の呼び忘れを避けたいときに使う |
 | `store.read(table, options?)` | 現在のカタログが参照する行を返す。スカラーカラムのテーブルではユーザーが定義したカラムの行を、JSON テーブルでは payload の JSON を返す。`options.where` でフィルタを渡すと、統計から一致する行がないと分かるファイルを読まない。JSON テーブルでは `where` は使えない。Deletion Vectors の位置の行は除く。通常の読み取りにはこれを使う |
-| `store.readStream(table, options?)` | 現在のカタログが参照する行を、1 ファイルずつ返す非同期の反復子を返す。`options.where` は `read` と同じである。すべての行をメモリに載せない。JSON テーブルは未対応 |
+| `store.readStream(table, options?)` | 現在のカタログが参照する行を、1 ファイルずつ返す非同期の反復子を返す。`options.where` は `read` と同じである。すべての行をメモリに載せない。JSON テーブルでも `read()` と同じ payload を返す。JSON テーブルでは `where` を受け付けない |
 | `store.deleteWhere(table, predicate)` | 述語に一致する行を削除し、削除した行数を返す。スカラーカラムのテーブルと、JSON テーブルの型付きカラムを対象にする |
 | `store.onDropped` | 行を保存できずに捨てたときに呼ばれる関数を設定する |
 | `store.onCommitError` | 自動コミットに失敗したときに呼ばれる関数を設定する。失敗したデータは次の周期で再試行する |

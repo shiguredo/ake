@@ -1649,6 +1649,10 @@ export class IcebergStore {
     fields: readonly FieldDefinition[],
     where: ReadFilter | undefined,
   ): AsyncGenerator<Readonly<Record<string, unknown>>> {
+    // フィルタの誤りは、スナップショットを開く前に拒否する
+    if (where !== undefined) {
+      validateFilter(fields, where);
+    }
     const snapshot = await this.snapshot();
     try {
       const record = snapshot.records.get(tableName);
