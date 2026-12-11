@@ -52,12 +52,12 @@ await snapshot.close();
 | `autoCommitIntervalMs` | `number` | 自動コミットの間隔 (ミリ秒)。0 以下で自動コミットを無効にする。既定は 5000。0 でもリテンション、GC、自動コンパクションは保守周期で動く |
 | `autoCompactMinSegments` | `number` | 自動コンパクションを始めるセグメント数の下限。0 以下で無効。既定は 12 |
 | `icebergSnapshotRetentionCount` | `number` | 現在の版を含め、テーブルごとに保持するスナップショット数の上限。正の安全な整数。既定は 2。`retention` の期限切れデータを含む過去版は、この数に達する前でも外す |
-| `retention` | `RetentionOptions \| false` | パーティションの保持期間。`maxAgeMs` は全体、`tableMaxAgeMs` はテーブルごとの設定。既定は無効 |
+| `retention` | `RetentionOptions \| false` | リテンションの設定。パーティションを残す期間。`maxAgeMs` は全体、`tableMaxAgeMs` はテーブルごとの設定。既定は無効 |
 | `partitionMs` | `number` | パーティションの幅 (ミリ秒)。正の安全な整数。既定は `3_600_000` (1 時間)。既存のストアと違う幅では開けない。同じストアを開くタブは、すべて同じ値を指定する |
 
 `retention` はデータの寿命、`icebergSnapshotRetentionCount` は Iceberg の版の保持数である。通常の利用で変更するのは `retention` だけでよい。
 
-`Store.open()` の引数は `IcebergStoreOptions` である。保持期間の値はパーティション幅以上の安全な整数をミリ秒で指定する。全体の保持期間がある場合は、テーブルごとの値をそれ以下にする。詳しくは [リテンション仕様](RETENTION.md) を参照する。
+`Store.open()` の引数は `IcebergStoreOptions` である。リテンションの値はパーティション幅以上の安全な整数をミリ秒で指定する。全体の値がある場合は、テーブルごとの値をそれ以下にする。詳しくは [リテンション仕様](RETENTION.md) を参照する。
 
 パーティションの幅は、ストアを開くときに確定する。幅は保存形式 (Hive のパス) に入るため、開いた後に変えることはできず、既存のストアと違う幅ではリジェクトする。
 
