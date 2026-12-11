@@ -46,7 +46,7 @@ export async function readDeletionPositions(
     if (offset + length > loaded.bytes.byteLength) {
       throw new Error(`deletion vector is out of range: path=${file.puffinRelativePath}`);
     }
-    const decoded = decodeDeletionVector(loaded.bytes.subarray(offset, offset + length));
+    const decoded = await decodeDeletionVector(loaded.bytes.subarray(offset, offset + length));
     let target = positions.get(file.referencedDataFile);
     if (target === undefined) {
       target = new Set<string>();

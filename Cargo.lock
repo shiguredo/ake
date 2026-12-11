@@ -30,6 +30,7 @@ version = "2026.1.0-canary.5"
 dependencies = [
  "ake",
  "nojson",
+ "shiguredo_s3_crc",
  "wasm-bindgen",
 ]
 
@@ -462,6 +463,12 @@ dependencies = [
  "serde_core",
  "zmij",
 ]
+
+[[package]]
+name = "shiguredo_s3_crc"
+version = "2026.1.0-canary.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "40e9b924c5be4dd57aa5921beb0d642d62b347e4ac192065d439ea4e02df0d54"
 
 [[package]]
 name = "shiguredo_zstd"

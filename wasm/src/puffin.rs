@@ -69,3 +69,42 @@ pub fn build_deletion_vectors(request: &str) -> Result<Vec<u8>, JsError> {
     }
     Ok(write_puffin(&blobs))
 }
+
+/// 削除ベクターの Blob を検証する。
+///
+/// 長さ、Magic、CRC-32 を確かめる。壊れている場合はエラーを返す。
+#[wasm_bindgen(js_name = verifyDeletionVector)]
+pub fn verify_deletion_vector(blob: &[u8]) -> Result<(), JsError> {
+    // 長さ (4 バイト)、Magic (4 バイト)、CRC-32 (4 バイト) が最低限必要
+    if blob.len() < 12 {
+        return Err(JsError::new("deletion vector is too short"));
+    }
+    let length = u32::from_be_bytes(blob[..4].try_into().expect("never fails: 4 bytes"));
+    if usize::try_from(length)
+        .ok()
+        .and_then(|length| length.checked_add(8))
+        != Some(blob.len())
+    {
+        return Err(JsError::new(
+            "deletion vector length does not match the blob",
+        ));
+    }
+    const MAGIC: [u8; 4] = [0xD1, 0xD3, 0x39, 0x64];
+    if blob[4..8] != MAGIC {
+        return Err(JsError::new("deletion vector magic does not match"));
+    }
+    // CRC-32 は、Magic と Roaring bitmap の全体を対象にする
+    let body_end = blob.len() - 4;
+    let expected = u32::from_be_bytes(
+        blob[body_end..]
+            .try_into()
+            .expect("never fails: the last 4 bytes"),
+    );
+    let actual = shiguredo_s3_crc::crc32(&blob[4..body_end]);
+    if actual != expected {
+        return Err(JsError::new(&format!(
+            "deletion vector checksum does not match: expected={expected:08x}, actual={actual:08x}"
+        )));
+    }
+    Ok(())
+}

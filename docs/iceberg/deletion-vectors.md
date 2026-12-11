@@ -23,6 +23,8 @@ Puffin の Footer には、`deletion-vector-v1` の Blob を 1 つ以上書く�
 
 64 bit の Roaring bitmap は、上位 32 bit のキーごとに 32 bit の Roaring bitmap を持つ。Ake は run container を使わず、値が 4096 個以下なら配列コンテナ、それより多ければビットセットコンテナを使う。
 
+読み取り時は、長さ、Magic、CRC-32 を検証する。削除位置の唯一の保存先が Puffin であるため、壊れたビットマップを受け入れると、削除していない行を読み取りから除外してしまう。検証に失敗した削除ベクターは、削除位置として使わない。
+
 ## 削除 manifest
 
 Deletion Vectors は Iceberg の削除 manifest に次のように記録する。

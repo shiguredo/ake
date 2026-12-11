@@ -9,6 +9,13 @@
 //
 // 64 bit の Roaring bitmap は、上位 32 bit のキーごとに 32 bit の Roaring bitmap を持つ。
 // 32 bit の Roaring bitmap は、配列・ビットセット・run のコンテナを持つ。
+//
+// CRC-32 の検証は Rust の Wasm に任せる。削除位置の唯一の保存先が Puffin になったため、
+// 壊れたビットマップを受け入れると、削除していない行を読み取りから除外してしまう。
+
+import { ensurePackagedWasm } from "../wasm-loader.ts";
+import { callInitializedWasm } from "../wasm.ts";
+import { verifyDeletionVector } from "../wasm/ake_wasm.js";
 
 /** Blob の Magic (D1 D3 39 64) */
 const DELETION_VECTOR_MAGIC = [209, 211, 57, 100] as const;
@@ -244,8 +251,14 @@ function readRoaringContainers(
  * 削除ベクターの Blob から、削除する行の位置を読む
  *
  * 位置は、データファイルの先頭を 0 とした行番号である。64 bit の値として返す。
+ * 長さ、Magic、CRC-32 を検証し、壊れている Blob は例外にする。
  */
-export function decodeDeletionVector(blob: Uint8Array): bigint[] {
+export async function decodeDeletionVector(blob: Uint8Array): Promise<bigint[]> {
+  await ensurePackagedWasm();
+  // CRC-32 の検証は Rust の Wasm で行う。壊れていればここで例外になる
+  callInitializedWasm(() => {
+    verifyDeletionVector(blob);
+  });
   if (blob.byteLength < 12) {
     throw new Error("deletion vector is too short");
   }

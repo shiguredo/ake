@@ -37,6 +37,17 @@ function compareBigInt(left: bigint, right: bigint): number {
   return 0;
 }
 
+/** 非同期の処理が投げた例外のメッセージを返す */
+async function errorMessageOf(operation: () => Promise<unknown>): Promise<string> {
+  try {
+    await operation();
+  } catch (error) {
+    assert.ok(error instanceof Error, "例外が Error ではない");
+    return error.message;
+  }
+  assert.fail("例外が投げられなかった");
+}
+
 /** 指定した位置の削除ベクターを作り、読み戻した位置を返す */
 async function roundTrip(positions: readonly bigint[]): Promise<bigint[]> {
   await ensureTestWasm();
@@ -50,7 +61,8 @@ async function roundTrip(positions: readonly bigint[]): Promise<bigint[]> {
   const [blob] = puffin.blobs;
   assert.ok(blob !== undefined, "削除ベクターの Blob がない");
   const bytes = puffin.bytes.subarray(blob.offset, blob.offset + blob.length);
-  return decodeDeletionVector(bytes).toSorted(compareBigInt);
+  const decoded = await decodeDeletionVector(bytes);
+  return decoded.toSorted(compareBigInt);
 }
 
 test("配列コンテナの削除位置を読み戻せる", async () => {
@@ -86,7 +98,28 @@ test("壊れた削除ベクターは拒否する", async () => {
   assert.ok(blob !== undefined, "削除ベクターの Blob がない");
   const bytes = puffin.bytes.subarray(blob.offset, blob.offset + blob.length);
   bytes[4] = 0;
-  assert.throws(() => {
-    decodeDeletionVector(bytes);
-  }, /magic/u);
+  const message = await errorMessageOf(async () => {
+    await decodeDeletionVector(bytes);
+  });
+  assert.ok(/magic/u.test(message), `magic のエラーではない: message=${message}`);
+});
+
+test("ビットマップが壊れた削除ベクターは CRC-32 の不一致で拒否する", async () => {
+  await ensureTestWasm();
+  const puffin = await buildPuffinDeletionVectors([
+    {
+      referencedDataFile:
+        "opfs://ake/tables/events/partition_ms=1/partition_start_ms=0/000000.parquet",
+      positions: [1n, 2n, 3n],
+    },
+  ]);
+  const [blob] = puffin.blobs;
+  assert.ok(blob !== undefined, "削除ベクターの Blob がない");
+  const bytes = puffin.bytes.subarray(blob.offset, blob.offset + blob.length);
+  // 長さ (4 バイト) と Magic (4 バイト) の後ろのビットマップを壊す
+  bytes.fill(255, 12, 13);
+  const message = await errorMessageOf(async () => {
+    await decodeDeletionVector(bytes);
+  });
+  assert.ok(/checksum/u.test(message), `CRC-32 のエラーではない: message=${message}`);
 });
