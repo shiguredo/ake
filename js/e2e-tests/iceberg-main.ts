@@ -1899,6 +1899,122 @@ async function manifestAppendScenario(): Promise<Record<string, unknown>> {
   }
 }
 
+/**
+ * VARIANT を Shredding した JSON テーブルを、read() と DuckDB の両方から読めるかを確かめる
+ * シナリオ
+ *
+ * 宣言した型付きのカラムのキーを Shredding する。Shredding したフィールドと、`value` に
+ * 残したフィールドの両方が、どちらの読み手からも元の値として読めることを確かめる。
+ */
+async function jsonShreddedScenario(): Promise<Record<string, unknown>> {
+  const directory = newDirectory("json-shredded");
+  const catalogName = catalogNameOf(directory);
+  const schema = {
+    columns: {
+      event_time: { key: "time", type: "timestampRfc3339" },
+      status: { key: "status", type: "int64?" },
+      path: { key: "path", type: "string?" },
+      ok: { key: "ok", type: "boolean?" },
+      value: { key: "value", type: "float64?" },
+    },
+    payload: "payload",
+    // 時刻のカラムは VARIANT の値として時刻を持たないため、Shredding しない
+    shredded: ["status", "path", "ok", "value"],
+  } as const satisfies JsonSchema;
+  const store = await IcebergStore.open({
+    directory,
+    icebergCatalogName: catalogName,
+    autoCommitIntervalMs: 0,
+  });
+  try {
+    const table = await store.jsonTable(JSON_TABLE, schema);
+    table.appendJson(
+      '{"time":"2026-12-01T00:00:00Z","status":200,"path":"/a","ok":true,"value":1.5,"items":[1,"x",null],"nested":{"ok":false,"n":2}}',
+    );
+    await store.commit();
+    // Shredding したフィールドの一部だけを持ち、残りは `value` にだけ入る行
+    table.appendJson('{"time":"2026-12-01T00:00:01Z","status":5,"extra":"kept"}');
+    // Shredding したフィールドが null の行
+    table.appendJson('{"time":"2026-12-01T00:00:02Z","status":null}');
+    await store.commit();
+
+    // コンパクションは、Shredding したファイルを読み、同じ定義で書き直す
+    const beforeCompaction = await store.icebergSnapshot();
+    const segments = beforeCompaction.segments.length;
+    await beforeCompaction.close();
+    const compactResult = await store.compact();
+
+    // Ake の read() は、Shredding したフィールドと `value` に残したフィールドを合わせて返す
+    const rows = await store.read(JSON_TABLE);
+
+    const snapshot = await store.icebergSnapshot();
+    try {
+      const catalog = await openCatalog(catalogName);
+      try {
+        const record = await catalog.load(JSON_TABLE);
+        if (record === undefined) {
+          throw new Error("catalog record is missing");
+        }
+        const built = await buildIcebergJsonTable({
+          directory,
+          table: JSON_TABLE,
+          jsonSchema: schema,
+          snapshot,
+          version: record.version,
+          ...(record.deleteFiles === undefined ? {} : { deleteFiles: record.deleteFiles }),
+        });
+        const duckdb = new DuckDbIceberg();
+        await duckdb.open();
+        try {
+          await duckdb.register(
+            record,
+            built.dataFiles.map((file) => file.file),
+            [],
+          );
+          const scanned = await duckdb.scan(
+            record.tablePath,
+            record.version,
+            `count(*) AS count,
+             count(*) FILTER (WHERE CAST(payload.status AS BIGINT) = 200) AS status_count,
+             min(CAST(payload.path AS VARCHAR)) AS path,
+             min(CAST(payload.ok AS BOOLEAN)) AS ok,
+             sum(CAST(payload.value AS DOUBLE)) AS total,
+             min(CAST(payload.extra AS VARCHAR)) AS extra`,
+          );
+          const [row] = scanned;
+          return {
+            segments,
+            compacted: compactResult.compacted,
+            count: readNumber(row, "count"),
+            statusCount: readNumber(row, "status_count"),
+            path: readValue(row, "path") ?? undefined,
+            ok: readValue(row, "ok") ?? undefined,
+            total: readValue(row, "total") ?? undefined,
+            extra: readValue(row, "extra") ?? undefined,
+            readCount: rows.length,
+            first: rows[0],
+            second: rows[1],
+            third: rows[2],
+          };
+        } finally {
+          await duckdb.close();
+        }
+      } finally {
+        catalog.close();
+      }
+    } finally {
+      await snapshot.close();
+    }
+  } finally {
+    await store.close();
+    try {
+      await Store.destroy(directory);
+    } catch {
+      // 後始末の失敗は、シナリオの結果を変えない
+    }
+  }
+}
+
 /** JSON テーブルの payload を読み戻せるかを確かめるシナリオ */
 async function jsonReadScenario(): Promise<Record<string, unknown>> {
   const directory = newDirectory("json-read");
@@ -3424,6 +3540,7 @@ const SCENARIOS: readonly {
   { name: "crash_gc_open", run: crashGcOpenScenario },
   { name: "json_variant", run: jsonVariantScenario },
   { name: "json_read", run: jsonReadScenario },
+  { name: "json_shredded", run: jsonShreddedScenario },
   { name: "manifest_append", run: manifestAppendScenario },
   { name: "deletion_gc", run: deletionGcScenario },
   { name: "virtual_fs_precedence", run: virtualFsPrecedenceScenario },

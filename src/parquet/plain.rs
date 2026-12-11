@@ -8,62 +8,35 @@
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
-use crate::parquet::column::{Column, Values, VariantValue};
+use crate::parquet::column::{Column, Values};
 use crate::parquet::error::Error;
 
 /// 可変長の値の前に置く長さフィールドのバイト数。
 const LENGTH_PREFIX_LEN: usize = 4;
 
-/// Variant のカラムを構成する 2 つの葉のカラム。
+/// バイト列の並びを PLAIN でエンコードしたときのバイト数を返す。
 ///
-/// Variant のカラムは、メタデータと値を別々の BYTE_ARRAY のカラムとして書く。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum VariantPart {
-    /// キーの辞書を持つ `metadata`。
-    Metadata,
-    /// 値を持つ `value`。
-    Value,
-}
-
-impl VariantPart {
-    /// Variant の値から、この葉のカラムに書くバイト列を取り出す。
-    fn bytes(self, value: &VariantValue) -> &[u8] {
-        match self {
-            VariantPart::Metadata => value.metadata(),
-            VariantPart::Value => value.value(),
-        }
-    }
-}
-
-/// Variant の値のある行の、指定した葉のカラムを PLAIN でエンコードしたときのバイト数を返す。
-pub(crate) fn variant_encoded_len(
-    values: &[VariantValue],
-    validity: Option<&[bool]>,
-    part: VariantPart,
-) -> usize {
+/// `validity` がある場合は、値のある行だけを数える。
+pub(crate) fn byte_array_encoded_len(values: &[Vec<u8>], validity: Option<&[bool]>) -> usize {
     let mut total = 0;
     for_each_valid(values, validity, |value| {
-        total += LENGTH_PREFIX_LEN + part.bytes(value).len();
+        total += LENGTH_PREFIX_LEN + value.len();
     });
     total
 }
 
-/// Variant の値のある行の、指定した葉のカラムを PLAIN でエンコードし、`out` の末尾へ追記する。
+/// バイト列の並びを PLAIN でエンコードし、`out` の末尾へ追記する。
 ///
-/// 追記されるバイト数は [`variant_encoded_len`] の値と一致する。
+/// `validity` がある場合は、値のある行だけを書く。
+/// 追記されるバイト数は [`byte_array_encoded_len`] の値と一致する。
 ///
 /// # Panics
 ///
 /// 長さが 32 bit に収まらないバイト列が含まれる場合はパニックする。
 /// エンコーダーがローグループのサイズを制限しているため、そのような値は渡されない。
-pub(crate) fn encode_variant(
-    values: &[VariantValue],
-    validity: Option<&[bool]>,
-    part: VariantPart,
-    out: &mut Vec<u8>,
-) {
+pub(crate) fn encode_byte_arrays(values: &[Vec<u8>], validity: Option<&[bool]>, out: &mut Vec<u8>) {
     for_each_valid(values, validity, |value| {
-        encode_byte_array(part.bytes(value), out);
+        encode_byte_array(value, out);
     });
 }
 
@@ -71,8 +44,8 @@ pub(crate) fn encode_variant(
 ///
 /// # Panics
 ///
-/// Variant のカラムを渡した場合はパニックする。Variant は 2 つの葉のカラムに分けて書くため、
-/// [`variant_encoded_len`] を使うこと。
+/// Variant のカラムを渡した場合はパニックする。Variant は複数の葉のカラムに分けて書くため、
+/// 葉ごとにバイト列や値のカラムを作ること。
 pub(crate) fn encoded_len(column: &Column) -> usize {
     let validity = column.validity();
     let valid_rows = column.len() - column.null_count();
@@ -110,8 +83,8 @@ pub(crate) fn encoded_len(column: &Column) -> usize {
 /// 長さが 32 bit に収まらない可変長の値が含まれる場合はパニックする。
 /// エンコーダーがローグループのサイズを制限しているため、そのような値は渡されない。
 ///
-/// Variant のカラムを渡した場合もパニックする。Variant は 2 つの葉のカラムに分けて書くため、
-/// [`encode_variant`] を使うこと。
+/// Variant のカラムを渡した場合もパニックする。Variant は複数の葉のカラムに分けて書くため、
+/// 葉ごとにバイト列や値のカラムを作ること。
 pub(crate) fn encode(column: &Column, out: &mut Vec<u8>) {
     let validity = column.validity();
     match column.values() {
@@ -235,7 +208,8 @@ fn take_byte_array<'a>(bytes: &'a [u8], position: &mut usize) -> Result<&'a [u8]
 /// 値がある。NULL の行には、保存されない仮の値 (ゼロや空のバイト列) を追加する。
 /// `validity` の長さは `num_values` と一致していなければならない。
 ///
-/// 復号する型は `values` の種類で決まる。Variant の葉のカラムは、バイト列として復号する。
+/// 復号する型は `values` の種類で決まる。Variant の葉のカラムは、バイト列や
+/// Shredding した `typed_value` のデータ型として復号する。
 ///
 /// 以下の場合はエラーを返す。このとき `values` に追加した分は取り除かない。
 ///
@@ -244,7 +218,7 @@ fn take_byte_array<'a>(bytes: &'a [u8], position: &mut usize) -> Result<&'a [u8]
 ///
 /// # Panics
 ///
-/// `values` が Variant の場合はパニックする。Variant は 2 つの葉のカラムに分かれているため、
+/// `values` が Variant の場合はパニックする。Variant は複数の葉のカラムに分かれているため、
 /// それぞれをバイト列として復号すること。
 pub(crate) fn decode(
     values: &mut Values,

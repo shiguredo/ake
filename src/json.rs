@@ -14,6 +14,10 @@
 //! 型付きのカラムは、時刻や種別のように検索の条件によく使う値のためのものである。
 //! 写した値も VARIANT のカラムに残るため、元の表記 (時刻のオフセットなど) は失われない。
 //!
+//! 型付きのカラムのキーのうち指定したものは、VARIANT のカラムの `typed_value` としても
+//! 書く (Shredding)。Shredding すると、そのキーの値は列指向の表現とカラム統計で読める
+//! ようになる。根拠: Apache Parquet Format の VariantShredding.md。
+//!
 //! 根拠: RFC 8259 (The JavaScript Object Notation (JSON) Data Interchange Format) の
 //! 4 節 (Objects) と 6 節 (Numbers)。この RFC が将来改訂された場合は見直す必要がある。
 
@@ -22,7 +26,7 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
 use crate::parquet::column::{Column, ColumnBatch, Values, VariantValue};
-use crate::parquet::schema::{DataType, Field, Schema};
+use crate::parquet::schema::{DataType, Field, Schema, VariantShreddedField, VariantShredding};
 use crate::parquet::variant::{self, Variant};
 use nojson::{JsonParseError, JsonValueKind, RawJson, RawJsonValue};
 
@@ -180,6 +184,21 @@ impl JsonType {
             JsonType::Timestamp(_) => DataType::Timestamp,
         }
     }
+
+    /// Shredding した `typed_value` に書くデータ型を返す。
+    ///
+    /// 時刻は、Variant の値としては文字列や数値で持つ。仕様の `typed_value` の型は
+    /// 時刻を表す整数になるため、Variant の値をそのまま切り出せない。対応しない場合は
+    /// `None` を返す。
+    fn shredded_data_type(self) -> Option<DataType> {
+        match self {
+            JsonType::Boolean => Some(DataType::Boolean),
+            JsonType::Int64 => Some(DataType::Int64),
+            JsonType::Float64 => Some(DataType::Float64),
+            JsonType::String => Some(DataType::String),
+            JsonType::Timestamp(_) => None,
+        }
+    }
 }
 
 /// JSON のキー 1 つから型付きのカラム 1 つへの対応。
@@ -246,6 +265,8 @@ impl JsonColumn {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct JsonMapping {
     columns: Vec<JsonColumn>,
+    /// VARIANT のカラムで Shredding するフィールドの定義。指定がなければ `None`。
+    shredding: Option<VariantShredding>,
     schema: Schema,
 }
 
@@ -257,6 +278,60 @@ impl JsonMapping {
     ///
     /// カラム名が空である、または重複している場合は [`Error::Parquet`] を返す。
     pub fn new(columns: Vec<JsonColumn>, payload: impl Into<String>) -> Result<Self, Error> {
+        Self::with_shredding(columns, payload, Vec::new())
+    }
+
+    /// Shredding するキーを指定して作る。
+    ///
+    /// `shredded` に並べたキーの値は、VARIANT のカラムの `typed_value` としても書き、列指向の
+    /// 表現とカラム統計で読めるようにする。キーは `columns` で宣言した型付きのカラムのもの
+    /// でなければならない。`shredded` は空でもよい。その場合は Shredding しない。
+    ///
+    /// 根拠: Apache Parquet Format の VariantShredding.md "Value Shredding" / "Objects"。
+    ///
+    /// 以下の場合はエラーを返す。
+    ///
+    /// - 宣言していないキーを指定した
+    /// - 同じキーを 2 つ以上指定した
+    /// - 時刻のカラムのキーを指定した (Variant の値は時刻ではなく、文字列や数値で持つため)
+    ///   ([`Error::InvalidJsonShredding`])
+    /// - カラム名が空である、または重複している ([`Error::Parquet`])
+    pub fn with_shredding(
+        columns: Vec<JsonColumn>,
+        payload: impl Into<String>,
+        shredded: Vec<String>,
+    ) -> Result<Self, Error> {
+        let mut shredding = None;
+        if !shredded.is_empty() {
+            let mut fields = Vec::new();
+            for (index, key) in shredded.iter().enumerate() {
+                if shredded[..index].iter().any(|other| other == key) {
+                    return Err(Error::InvalidJsonShredding {
+                        key: key.clone(),
+                        reason: "shredded keys are not unique",
+                    });
+                }
+                let column = columns
+                    .iter()
+                    .find(|column| column.key == *key)
+                    .ok_or_else(|| Error::InvalidJsonShredding {
+                        key: key.clone(),
+                        reason: "shredded key has no typed column",
+                    })?;
+                let data_type =
+                    column
+                        .json_type
+                        .shredded_data_type()
+                        .ok_or(Error::InvalidJsonShredding {
+                            key: key.clone(),
+                            reason: "shredded column type is not supported",
+                        })?;
+                fields.push(VariantShreddedField::new(key.clone(), data_type));
+            }
+            shredding =
+                Some(VariantShredding::new(fields).map_err(|error| Error::Parquet { error })?);
+        }
+
         let mut fields: Vec<Field> = columns
             .iter()
             .map(|column| {
@@ -268,9 +343,20 @@ impl JsonMapping {
                 }
             })
             .collect();
-        fields.push(Field::new(payload, DataType::Variant));
+        // Shredding の定義は、VARIANT のカラムのスキーマに載せる
+        let mut payload_field = Field::new(payload, DataType::Variant);
+        if let Some(shredding) = &shredding {
+            payload_field = payload_field
+                .with_variant_shredding(shredding.clone())
+                .map_err(|error| Error::Parquet { error })?;
+        }
+        fields.push(payload_field);
         let schema = Schema::new(fields).map_err(|error| Error::Parquet { error })?;
-        Ok(Self { columns, schema })
+        Ok(Self {
+            columns,
+            shredding,
+            schema,
+        })
     }
 
     /// 型付きのカラムへの対応を返す。
@@ -372,7 +458,12 @@ impl JsonBatch<'_> {
                 .optional();
             cells.push(extract(column, member)?);
         }
-        let payload = variant::encode(&value).map_err(|error| Error::Parquet { error })?;
+        // Shredding する場合は、宣言したキーの値を `typed_value` にも分けて書く
+        let payload = match &self.mapping.shredding {
+            Some(shredding) => variant::encode_shredded(&value, shredding),
+            None => variant::encode(&value),
+        }
+        .map_err(|error| Error::Parquet { error })?;
 
         for (builder, cell) in self.columns.iter_mut().zip(cells) {
             builder.validity.push(!matches!(cell, Cell::Null));

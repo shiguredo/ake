@@ -148,6 +148,16 @@ pub enum Error {
         /// 値の位置 (テキストの先頭からのバイト数)。
         position: usize,
     },
+    /// JSON テーブルの VARIANT の Shredding の指定が正しくない。
+    ///
+    /// 宣言していないキーを指定した、同じキーを 2 つ以上指定した、または Shredding に
+    /// 対応していないデータ型のキーを指定した場合に発生する。
+    InvalidJsonShredding {
+        /// 問題のある JSON のキー。
+        key: String,
+        /// 正しくないと判断した理由。
+        reason: &'static str,
+    },
     /// セグメントのエンコードに失敗した。
     Parquet {
         /// エンコーダーが返したエラー。
@@ -236,6 +246,9 @@ impl core::fmt::Display for Error {
                     f,
                     "json value is not a valid timestamp: column={column:?}, position={position}"
                 )
+            }
+            Error::InvalidJsonShredding { key, reason } => {
+                write!(f, "invalid json shredding: key={key:?}, reason={reason}")
             }
             Error::Parquet { error } => write!(f, "parquet encoder error: {error}"),
         }

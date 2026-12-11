@@ -1,17 +1,21 @@
 //! カラムバッチを Parquet のバイト列へ逐次エンコードする。
 
+use alloc::string::String;
+use alloc::vec;
 use alloc::vec::Vec;
 
 use shiguredo_zstd::encoder::append_frame;
 
-use crate::parquet::column::{Column, ColumnBatch, Values, VariantValue};
+use crate::parquet::column::{
+    Column, ColumnBatch, ShreddedScalar, ShreddedVariant, Values, VariantValue,
+};
 use crate::parquet::compression::Compression;
 use crate::parquet::dictionary::Dictionary;
 use crate::parquet::error::Error;
 use crate::parquet::format::{self, ColumnChunkMeta, RowGroupMeta, ValueEncoding};
 use crate::parquet::levels;
-use crate::parquet::plain::{self, VariantPart};
-use crate::parquet::schema::{DataType, Schema};
+use crate::parquet::plain;
+use crate::parquet::schema::{DataType, Schema, VariantShredding};
 use crate::parquet::statistics::{self, Statistics};
 
 /// パーティションの開始時刻を繰り返す、INT64 のカラムを作る。
@@ -273,6 +277,9 @@ impl ParquetEncoder {
             if !field.is_nullable() && column.null_count() > 0 {
                 return Err(Error::UnexpectedNull { index });
             }
+            if let Some(shredding) = field.variant_shredding() {
+                validate_shredded_variant(column, shredding)?;
+            }
             batch_bytes = batch_bytes.saturating_add(column.estimated_bytes());
         }
         let size = self.buffered_bytes.saturating_add(batch_bytes);
@@ -305,63 +312,290 @@ impl ParquetEncoder {
         // 行数はローグループのサイズ上限 (1 GiB 以下) を超えない
         let num_values = to_page_i32(num_rows);
 
+        // カラムごとのスキーマの情報を先に取り出す。書き出す関数は `&mut self` を借りるため、
+        // スキーマを借りたままにはできない
+        let layouts: Vec<(bool, Option<VariantShredding>)> = self
+            .schema
+            .fields()
+            .iter()
+            .map(|field| (field.is_nullable(), field.variant_shredding().cloned()))
+            .collect();
+
         let mut chunks = Vec::new();
         // カラムを 1 つずつ消費し、エンコードし終えたカラムのメモリを順に解放する
-        for (index, column) in columns.into_iter().enumerate() {
+        for (column, (nullable, shredding)) in columns.into_iter().zip(layouts) {
+            let with_statistics = self.statistics;
+            let group_def = u8::from(nullable);
+            if matches!(column.values(), Values::Variant(_)) {
+                // Variant は複数の葉のカラムに分かれており、Shredding の定義によって
+                // 葉の数と Definition Level の深さが変わる
+                let statistics = with_statistics.then(|| statistics::compute(&column));
+                let (values, validity) = column.into_parts();
+                let Values::Variant(values) = values else {
+                    unreachable!("never happens: the column is a variant column");
+                };
+                match shredding {
+                    None => {
+                        chunks.extend(self.write_unshredded_variant(
+                            num_values, group_def, values, validity, statistics,
+                        ));
+                    }
+                    Some(shredding) => {
+                        chunks.extend(self.write_shredded_variant(
+                            num_values, group_def, values, validity, &shredding,
+                        )?);
+                    }
+                }
+                continue;
+            }
             // NULL を許容するカラムでは、NULL の行がなくても値の前に Definition Level を置く。
             // 許容しないカラムには置かない
             let mut definition_levels = Vec::new();
-            if self.schema.fields()[index].is_nullable() {
-                match column.validity() {
-                    Some(validity) => {
-                        levels::encode_definition_levels(validity, &mut definition_levels);
-                    }
-                    None => {
-                        let validity = alloc::vec![true; column.len()];
-                        levels::encode_definition_levels(&validity, &mut definition_levels);
-                    }
-                }
+            if nullable {
+                let rows = column.len();
+                let levels: Vec<u8> = match column.validity() {
+                    Some(validity) => validity.iter().map(|valid| u8::from(*valid)).collect(),
+                    None => alloc::vec![1; rows],
+                };
+                levels::encode_definition_levels(&levels, group_def, &mut definition_levels);
             }
-            let with_statistics = self.statistics;
-            let compute_statistics = || with_statistics.then(|| statistics::compute(&column));
-            match column.values() {
-                Values::Variant(values) => {
-                    // Variant は metadata と value の 2 つの葉のカラムとして、この順に書く。
-                    // どちらもグループの中の必須のカラムなので、Definition Level は
-                    // グループが NULL かどうかだけを表し、2 つのカラムで同じになる
-                    let validity = column.validity();
-                    chunks.push(self.write_variant_metadata(
-                        num_values,
-                        &definition_levels,
-                        values,
-                        validity,
-                        compute_statistics(),
-                    ));
-                    chunks.push(self.write_plain_chunk(
-                        num_values,
-                        &definition_levels,
-                        plain::variant_encoded_len(values, validity, VariantPart::Value),
-                        |out| plain::encode_variant(values, validity, VariantPart::Value, out),
-                        compute_statistics(),
-                    ));
-                }
-                _ => {
-                    let chunk = self.write_plain_chunk(
-                        num_values,
-                        &definition_levels,
-                        plain::encoded_len(&column),
-                        |out| plain::encode(&column, out),
-                        compute_statistics(),
-                    );
-                    chunks.push(chunk);
-                }
-            }
+            let chunk = self.write_plain_chunk(
+                num_values,
+                &definition_levels,
+                plain::encoded_len(&column),
+                |out| plain::encode(&column, out),
+                with_statistics.then(|| statistics::compute(&column)),
+            );
+            chunks.push(chunk);
         }
         self.row_groups.push(RowGroupMeta {
             num_rows: num_rows as u64,
             columns: chunks,
         });
         Ok(())
+    }
+
+    /// Shredding しない VARIANT のカラムを、`metadata` と `value` の 2 つの葉として書き出す。
+    ///
+    /// どちらもグループの中の必須のカラムなので、Definition Level はグループが NULL か
+    /// どうかだけを表し、2 つのカラムで同じになる。
+    fn write_unshredded_variant(
+        &mut self,
+        num_values: i32,
+        group_def: u8,
+        values: Vec<VariantValue>,
+        validity: Option<Vec<bool>>,
+        statistics: Option<Statistics>,
+    ) -> Vec<ColumnChunkMeta> {
+        let mut definition_levels = Vec::new();
+        if group_def > 0 {
+            let levels: Vec<u8> = match &validity {
+                Some(validity) => validity.iter().map(|valid| u8::from(*valid)).collect(),
+                None => alloc::vec![group_def; values.len()],
+            };
+            levels::encode_definition_levels(&levels, group_def, &mut definition_levels);
+        }
+        let mut metadata_values = Vec::with_capacity(values.len());
+        let mut value_values = Vec::with_capacity(values.len());
+        for value in values {
+            let (metadata, value, _) = value.into_parts();
+            metadata_values.push(metadata);
+            value_values.push(value);
+        }
+        let validity = validity.as_deref();
+        // `metadata` はキーの辞書であり、同じ形の値が続く限り、すべての行で同じバイト列になる。
+        // 辞書エンコーディングのほうが小さくなる場合は、辞書ページに 1 回ずつ書く
+        vec![
+            self.write_variant_metadata(
+                num_values,
+                &definition_levels,
+                &metadata_values,
+                validity,
+                statistics.clone(),
+            ),
+            self.write_plain_chunk(
+                num_values,
+                &definition_levels,
+                plain::byte_array_encoded_len(&value_values, validity),
+                |out| plain::encode_byte_arrays(&value_values, validity, out),
+                statistics,
+            ),
+        ]
+    }
+
+    /// Shredding した VARIANT のカラムを、`metadata`、`value`、`typed_value` の葉として
+    /// 書き出す。
+    ///
+    /// 根拠: Apache Parquet Format の VariantShredding.md "Value Shredding" / "Objects"。
+    ///
+    /// 葉は `metadata`、`value`、そして Shredding したフィールドごとの `value` と
+    /// `typed_value` の順に並ぶ。Definition Level の最大値は、NULL を許容する親の数で決まる。
+    ///
+    /// 値がスキーマの Shredding の定義と一致しない場合は
+    /// [`Error::VariantShreddingMismatch`] を返す。
+    fn write_shredded_variant(
+        &mut self,
+        num_values: i32,
+        group_def: u8,
+        values: Vec<VariantValue>,
+        validity: Option<Vec<bool>>,
+        shredding: &VariantShredding,
+    ) -> Result<Vec<ColumnChunkMeta>, Error> {
+        let rows = values.len();
+        let validity = validity.unwrap_or_else(|| alloc::vec![true; rows]);
+        let expected = shredding.fields().len();
+        // `value` の葉は任意であり、`typed_value` のグループも任意である
+        let value_max_def = group_def + 1;
+        let typed_group_def = group_def + 1;
+        // Shredding したフィールドの葉は、`typed_value` のグループとフィールドの葉の分だけ深い
+        let shredded_max_def = group_def + 2;
+
+        let mut metadata_leaf = BinaryLeafBuilder::default();
+        let mut value_leaf = BinaryLeafBuilder::default();
+        let mut shredded_leaves: Vec<(BinaryLeafBuilder, TypedLeafBuilder)> = shredding
+            .fields()
+            .iter()
+            .map(|field| {
+                (
+                    BinaryLeafBuilder::default(),
+                    TypedLeafBuilder::new(field.data_type()),
+                )
+            })
+            .collect();
+
+        for (row, value) in values.into_iter().enumerate() {
+            let (metadata, encoded, shredded) = value.into_parts();
+            // グループが NULL の行は、どの葉も Definition Level を 0 にする
+            if !validity[row] {
+                metadata_leaf.push(None, 0, 0);
+                value_leaf.push(None, 0, 0);
+                for (field_value, typed_value) in &mut shredded_leaves {
+                    field_value.push(None, 0, 0);
+                    typed_value.push(None, 0, 0);
+                }
+                continue;
+            }
+            metadata_leaf.push(Some(metadata), group_def, group_def);
+            match shredded {
+                // オブジェクトではない値は、`value` に全体を書き、`typed_value` のグループを
+                // 持たない
+                Some(ShreddedVariant::NotObject) => {
+                    value_leaf.push(Some(encoded), value_max_def, group_def);
+                    for (field_value, typed_value) in &mut shredded_leaves {
+                        field_value.push(None, shredded_max_def, group_def);
+                        typed_value.push(None, shredded_max_def, group_def);
+                    }
+                }
+                Some(ShreddedVariant::Object { object, fields }) => {
+                    if fields.len() != expected {
+                        return Err(Error::VariantShreddingMismatch {
+                            expected,
+                            actual: fields.len(),
+                        });
+                    }
+                    // オブジェクトのフィールドをすべて Shredding した行では、`value` が NULL になる
+                    value_leaf.push(object, value_max_def, group_def);
+                    for ((field_value, typed_value), field) in
+                        shredded_leaves.iter_mut().zip(fields)
+                    {
+                        // フィールドが存在しない場合は、`value` と `typed_value` の
+                        // どちらも NULL にする
+                        field_value.push(field.value, shredded_max_def, typed_group_def);
+                        typed_value.push(field.typed_value, shredded_max_def, typed_group_def);
+                    }
+                }
+                // Shredding の定義に従っていない値は、バッチの追加で拒否済みである
+                None => {
+                    return Err(Error::VariantShreddingMismatch {
+                        expected,
+                        actual: 0,
+                    });
+                }
+            }
+        }
+
+        let mut chunks = Vec::with_capacity(2 + expected * 2);
+        // `metadata` は辞書エンコーディングを使える
+        let (metadata_levels, metadata_column) = metadata_leaf.into_parts();
+        let mut definition_levels = Vec::new();
+        if group_def > 0 {
+            levels::encode_definition_levels(&metadata_levels, group_def, &mut definition_levels);
+        }
+        let Values::Binary(metadata_values) = metadata_column.values() else {
+            unreachable!("never happens: the metadata leaf is a binary column");
+        };
+        chunks.push(
+            self.write_variant_metadata(
+                num_values,
+                &definition_levels,
+                metadata_values,
+                metadata_column.validity(),
+                self.statistics
+                    .then(|| statistics::null_count_only(&metadata_column)),
+            ),
+        );
+        // トップレベルの `value`。エンコード済みのバイト列の大小は値の大小を表さないため、
+        // Min / Max は書かずに NULL の個数だけを書く
+        let (levels, column) = value_leaf.into_parts();
+        let value_statistics = self
+            .statistics
+            .then(|| statistics::null_count_only(&column));
+        chunks.push(self.write_leaf_column(
+            num_values,
+            value_max_def,
+            levels,
+            column,
+            value_statistics,
+        ));
+        for (field_value, typed_value) in shredded_leaves {
+            let (levels, column) = field_value.into_parts();
+            let field_statistics = self
+                .statistics
+                .then(|| statistics::null_count_only(&column));
+            chunks.push(self.write_leaf_column(
+                num_values,
+                shredded_max_def,
+                levels,
+                column,
+                field_statistics,
+            ));
+            // `typed_value` は対応する Parquet の型のカラムであるため、Min / Max も書ける
+            let (levels, column) = typed_value.into_parts();
+            let typed_statistics = self.statistics.then(|| statistics::compute(&column));
+            chunks.push(self.write_leaf_column(
+                num_values,
+                shredded_max_def,
+                levels,
+                column,
+                typed_statistics,
+            ));
+        }
+        Ok(chunks)
+    }
+
+    /// 葉のカラム 1 つ分を、PLAIN の Data Page 1 つとして出力バッファへ書き出す。
+    ///
+    /// `max_def` が 0 の葉は Definition Level を持たない。`levels` の長さは、値の個数と
+    /// 一致していなければならない。
+    fn write_leaf_column(
+        &mut self,
+        num_values: i32,
+        max_def: u8,
+        levels: Vec<u8>,
+        column: Column,
+        statistics: Option<Statistics>,
+    ) -> ColumnChunkMeta {
+        let mut definition_levels = Vec::new();
+        if max_def > 0 {
+            levels::encode_definition_levels(&levels, max_def, &mut definition_levels);
+        }
+        self.write_plain_chunk(
+            num_values,
+            &definition_levels,
+            plain::encoded_len(&column),
+            |out| plain::encode(&column, out),
+            statistics,
+        )
     }
 
     /// Variant の `metadata` のカラムを書き出し、その Column Chunk のメタデータを返す。
@@ -374,17 +608,17 @@ impl ParquetEncoder {
         &mut self,
         num_values: i32,
         definition_levels: &[u8],
-        values: &[VariantValue],
+        values: &[Vec<u8>],
         validity: Option<&[bool]>,
         statistics: Option<Statistics>,
     ) -> ColumnChunkMeta {
-        let plain_len = plain::variant_encoded_len(values, validity, VariantPart::Metadata);
+        let plain_len = plain::byte_array_encoded_len(values, validity);
         // 値のある行の metadata だけを、行の順に並べる
         let metadata = values
             .iter()
             .enumerate()
             .filter(|(row, _)| validity.is_none_or(|validity| validity[*row]))
-            .map(|(_, value)| value.metadata());
+            .map(|(_, value)| value.as_slice());
         let dictionary = Dictionary::build(metadata);
         let entries_len = dictionary.entries_len();
         let indices_len = dictionary.indices_len();
@@ -394,7 +628,7 @@ impl ParquetEncoder {
                 num_values,
                 definition_levels,
                 plain_len,
-                |out| plain::encode_variant(values, validity, VariantPart::Metadata, out),
+                |out| plain::encode_byte_arrays(values, validity, out),
                 statistics,
             );
         }
@@ -635,6 +869,42 @@ impl core::fmt::Debug for ParquetEncoder {
     }
 }
 
+/// バッチの VARIANT の値が、スキーマの Shredding の定義に合っているか確かめる。
+///
+/// 合っていない値は、ローグループを書き出すときに初めて分かる。ここで拒否しておけば、
+/// 追加した行を失わずに呼び出し側へエラーを返せる。
+fn validate_shredded_variant(column: &Column, shredding: &VariantShredding) -> Result<(), Error> {
+    let Values::Variant(values) = column.values() else {
+        return Ok(());
+    };
+    let expected = shredding.fields().len();
+    let validity = column.validity();
+    for (row, value) in values.iter().enumerate() {
+        // グループが NULL の行の値は保存されないため、内容を問わない
+        if !validity.is_none_or(|validity| validity[row]) {
+            continue;
+        }
+        match value.shredded() {
+            // Shredding の定義に従っていない値である
+            None => {
+                return Err(Error::VariantShreddingMismatch {
+                    expected,
+                    actual: 0,
+                });
+            }
+            // オブジェクトではない値は、`typed_value` を持たない
+            Some(ShreddedVariant::NotObject) => {}
+            Some(ShreddedVariant::Object { fields, .. }) => {
+                let actual = fields.len();
+                if actual != expected {
+                    return Err(Error::VariantShreddingMismatch { expected, actual });
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// 書き出したページ 1 つ分の、位置とサイズ。
 struct PageSizes {
     /// ページヘッダーが始まる、ファイル内での絶対オフセット。
@@ -663,4 +933,100 @@ fn empty_columns(schema: &Schema) -> Vec<Column> {
         .iter()
         .map(|field| Column::empty(field.data_type()))
         .collect()
+}
+
+/// 組み立て中の、バイト列の葉のカラム 1 つ分の値。
+#[derive(Debug, Default)]
+struct BinaryLeafBuilder {
+    /// 行ごとの値。NULL の行には、保存されない空のバイト列が入る。
+    values: Vec<Vec<u8>>,
+    /// 行ごとの有効フラグ。
+    validity: Vec<bool>,
+    /// 行ごとの Definition Level。
+    levels: Vec<u8>,
+}
+
+impl BinaryLeafBuilder {
+    /// 1 行分の値を追加する。
+    ///
+    /// `value` があれば Definition Level を `present_level` に、なければ `absent_level` にする。
+    fn push(&mut self, value: Option<Vec<u8>>, present_level: u8, absent_level: u8) {
+        let present = value.is_some();
+        self.levels
+            .push(if present { present_level } else { absent_level });
+        self.validity.push(present);
+        self.values.push(value.unwrap_or_default());
+    }
+
+    /// 組み立てた Definition Level とカラムを返す。
+    fn into_parts(self) -> (Vec<u8>, Column) {
+        let column = Column::new(Values::Binary(self.values))
+            .with_validity(self.validity)
+            .expect("never fails: every value has one validity flag");
+        (self.levels, column)
+    }
+}
+
+/// 組み立て中の、`typed_value` の葉のカラム 1 つ分の値。
+#[derive(Debug)]
+struct TypedLeafBuilder {
+    /// 行ごとの値。NULL の行には、保存されない仮の値が入る。
+    values: Values,
+    /// 行ごとの有効フラグ。
+    validity: Vec<bool>,
+    /// 行ごとの Definition Level。
+    levels: Vec<u8>,
+}
+
+impl TypedLeafBuilder {
+    /// データ型から、値を持たない組み立てを作る。
+    fn new(data_type: DataType) -> Self {
+        Self {
+            values: Values::empty(data_type),
+            validity: Vec::new(),
+            levels: Vec::new(),
+        }
+    }
+
+    /// 1 行分の値を追加する。
+    ///
+    /// `value` があれば Definition Level を `present_level` に、なければ `absent_level` にする。
+    fn push(&mut self, value: Option<ShreddedScalar>, present_level: u8, absent_level: u8) {
+        let present = value.is_some();
+        self.levels
+            .push(if present { present_level } else { absent_level });
+        self.validity.push(present);
+        push_shredded_scalar(&mut self.values, value.as_ref());
+    }
+
+    /// 組み立てた Definition Level とカラムを返す。
+    fn into_parts(self) -> (Vec<u8>, Column) {
+        let column = Column::new(self.values)
+            .with_validity(self.validity)
+            .expect("never fails: every value has one validity flag");
+        (self.levels, column)
+    }
+}
+
+/// `typed_value` に書く値を、データ型に合う並びへ追加する。
+///
+/// `value` が `None` の行には、保存されない仮の値を置く。
+///
+/// # Panics
+///
+/// 値のデータ型が並びのデータ型と一致しない場合はパニックする。
+/// [`ShreddedScalar`] は `encode_shredded` が Shredding の定義に合わせて作るため、
+/// 一致しない値は渡されない。
+fn push_shredded_scalar(values: &mut Values, value: Option<&ShreddedScalar>) {
+    match (values, value) {
+        (Values::Boolean(out), Some(ShreddedScalar::Boolean(value))) => out.push(*value),
+        (Values::Boolean(out), None) => out.push(false),
+        (Values::Int64(out), Some(ShreddedScalar::Int64(value))) => out.push(*value),
+        (Values::Int64(out), None) => out.push(0),
+        (Values::Float64(out), Some(ShreddedScalar::Float64(value))) => out.push(*value),
+        (Values::Float64(out), None) => out.push(0.0),
+        (Values::String(out), Some(ShreddedScalar::String(value))) => out.push(value.clone()),
+        (Values::String(out), None) => out.push(String::new()),
+        _ => unreachable!("never happens: a shredded value has the data type of its own field"),
+    }
 }

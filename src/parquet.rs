@@ -19,9 +19,12 @@
 //! - データ型: BOOLEAN / INT32 / INT64 / FLOAT / DOUBLE / BYTE_ARRAY / STRING / TIMESTAMP / VARIANT
 //!   - TIMESTAMP は、UTC に正規化したマイクロ秒を INT64 として書く
 //! - フラットなスキーマ。カラムごとに NULL を許容するか (OPTIONAL / REQUIRED) を指定できる
-//!   - VARIANT のカラムだけは、`metadata` と `value` を持つグループとして書く。
-//!     エンコード済みのバイト列を受け取り、Shredding は行わない
-//!   - [`variant::encode`] は、値の木から VARIANT のカラムへ渡すバイト列を作る
+//!   - VARIANT のカラムだけは、`metadata` と `value` を持つグループとして書く
+//!   - [`schema::Field::with_variant_shredding`] を指定すると、トップレベルのオブジェクトの
+//!     フィールドを `typed_value` へ切り出す (Shredding)。
+//!     根拠: Apache Parquet Format の VariantShredding.md
+//!   - [`variant::encode`] は、値の木から VARIANT のカラムへ渡すバイト列を作る。
+//!     Shredding するカラムへは [`variant::encode_shredded`] を使う
 //! - エンコーディング: PLAIN
 //! - 圧縮: Zstandard (既定) / なし
 //! - ローグループ単位のカラム統計情報 (NULL の個数と Min / Max)

@@ -101,6 +101,21 @@ pub enum Error {
         /// 表現できなかった大きさ。
         size: usize,
     },
+    /// Variant の Shredding の定義が正しくない。
+    InvalidVariantShredding {
+        /// 正しくないと判断した理由。
+        reason: &'static str,
+    },
+    /// Variant の値が、スキーマが定める Shredding の定義と一致しない。
+    ///
+    /// Shredding するカラムへは、[`crate::parquet::variant::encode_shredded`] が返す値を
+    /// 渡さなければならない。
+    VariantShreddingMismatch {
+        /// スキーマが定める、Shredding したフィールドの数。
+        expected: usize,
+        /// 値が持つ、Shredding したフィールドの数。
+        actual: usize,
+    },
     /// 読もうとしたバイト列が、Parquet ファイルとして正しくない。
     ///
     /// 壊れている、途中で切れている、または内容が矛盾している。
@@ -213,6 +228,13 @@ impl core::fmt::Display for Error {
             Error::VariantTooLarge { size } => {
                 write!(f, "variant is too large: size={size}, limit={}", u32::MAX)
             }
+            Error::InvalidVariantShredding { reason } => {
+                write!(f, "invalid variant shredding: reason={reason}")
+            }
+            Error::VariantShreddingMismatch { expected, actual } => write!(
+                f,
+                "variant shredding mismatch: expected={expected}, actual={actual}"
+            ),
             Error::InvalidFile { reason } => write!(f, "invalid parquet file: reason={reason}"),
             Error::UnsupportedFile { reason } => {
                 write!(f, "unsupported parquet file: reason={reason}")

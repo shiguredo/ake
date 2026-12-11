@@ -12,8 +12,9 @@ use alloc::collections::BTreeSet;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
-use crate::parquet::column::VariantValue;
+use crate::parquet::column::{ShreddedScalar, ShreddedVariant, ShreddedVariantField, VariantValue};
 use crate::parquet::error::Error;
+use crate::parquet::schema::{DataType, VariantShredding};
 
 /// 受け付ける、配列とオブジェクトの入れ子の深さの上限。
 ///
@@ -115,6 +116,149 @@ pub fn encode(value: &Variant) -> Result<VariantValue, Error> {
     let mut encoded = Vec::new();
     encode_value(value, &dictionary, &mut encoded)?;
     Ok(VariantValue::from_encoded(metadata, encoded))
+}
+
+/// Variant の値を、Shredding の定義に従って `value` と `typed_value` に分けてエンコードする。
+///
+/// 根拠: Apache Parquet Format の VariantShredding.md "Value Shredding" と "Objects"。
+///
+/// トップレベルのオブジェクトのフィールドのうち、`shredding` に並べたものだけを
+/// `typed_value` へ切り出す。次の場合は、仕様に従って次のように書く。
+///
+/// - 値がオブジェクトではない: `typed_value` を書かず、`value` に全体を書く
+/// - フィールドがない: フィールドの `value` と `typed_value` のどちらも NULL にする
+/// - フィールドの値が `null`: フィールドの `value` に Variant の null を書く
+/// - フィールドの値の型が `typed_value` の型と一致する: `typed_value` に書く
+/// - フィールドの値の型が一致しない: フィールドの `value` に Variant として書く
+///
+/// `typed_value` へ切り出したフィールドは、トップレベルの `value` には書かない。
+/// オブジェクトのフィールドがすべて Shredding された場合は、トップレベルの `value` が
+/// NULL になる。
+///
+/// エラーを返す条件は [`encode`] と同じである。
+pub fn encode_shredded(
+    value: &Variant,
+    shredding: &VariantShredding,
+) -> Result<VariantValue, Error> {
+    let mut keys = BTreeSet::new();
+    collect_keys(value, 0, &mut keys)?;
+    let dictionary: Vec<&str> = keys.into_iter().collect();
+
+    let metadata = encode_metadata(&dictionary)?;
+    let mut encoded = Vec::new();
+    encode_value(value, &dictionary, &mut encoded)?;
+
+    // オブジェクト以外の値は Shredding できない。`typed_value` を書かず、`value` に全体を書く
+    let Variant::Object(fields) = value else {
+        return Ok(VariantValue::from_shredded(
+            metadata,
+            encoded,
+            ShreddedVariant::NotObject,
+        ));
+    };
+
+    // フィールド ID とオフセットはキーの辞書順に並べるため、ここでもキーの順に並べる。
+    // キーの重複は、エンコードする前に拒否する
+    let mut sorted: Vec<(&str, &Variant)> = fields
+        .iter()
+        .map(|(key, field)| (key.as_str(), field))
+        .collect();
+    sorted.sort_by(|left, right| left.0.cmp(right.0));
+    if let Some(pair) = sorted.windows(2).find(|pair| pair[0].0 == pair[1].0) {
+        return Err(Error::DuplicateVariantKey {
+            key: pair[0].0.to_string(),
+        });
+    }
+
+    // Shredding の定義と同じ順に、フィールドごとの値を並べる
+    let shredded_fields = shredding.fields();
+    let mut shredded: Vec<Option<ShreddedVariantField>> = alloc::vec![None; shredded_fields.len()];
+    let mut remainder: Vec<(String, Variant)> = Vec::new();
+    for (key, field) in sorted {
+        let Some(index) = shredded_fields
+            .iter()
+            .position(|shredded_field| shredded_field.name() == key)
+        else {
+            remainder.push((key.to_string(), field.clone()));
+            continue;
+        };
+        let data_type = shredded_fields[index].data_type();
+        let values = match field {
+            // フィールドは存在するが値が null である。`value` に Variant の null を書く
+            Variant::Null => ShreddedVariantField {
+                value: Some(alloc::vec![primitive_header(PRIMITIVE_NULL)]),
+                typed_value: None,
+            },
+            // 型が一致すれば `typed_value` に、一致しなければ `value` に Variant として書く
+            field => match shredded_scalar(data_type, field) {
+                Some(scalar) => ShreddedVariantField {
+                    value: None,
+                    typed_value: Some(scalar),
+                },
+                None => {
+                    let mut bytes = Vec::new();
+                    encode_value(field, &dictionary, &mut bytes)?;
+                    ShreddedVariantField {
+                        value: Some(bytes),
+                        typed_value: None,
+                    }
+                }
+            },
+        };
+        shredded[index] = Some(values);
+    }
+    // 値がないフィールドは、`value` と `typed_value` のどちらも NULL にする
+    let fields = shredded
+        .into_iter()
+        .map(|field| {
+            field.unwrap_or(ShreddedVariantField {
+                value: None,
+                typed_value: None,
+            })
+        })
+        .collect();
+
+    // 残ったフィールドは、トップレベルの `value` に部分的に Shredding したオブジェクトとして
+    // 書く。フィールドが 1 つも残らない場合は `value` を NULL にする
+    let object = if remainder.is_empty() {
+        None
+    } else {
+        let mut bytes = Vec::new();
+        encode_value(&Variant::Object(remainder), &dictionary, &mut bytes)?;
+        Some(bytes)
+    };
+    Ok(VariantValue::from_shredded(
+        metadata,
+        encoded,
+        ShreddedVariant::Object { object, fields },
+    ))
+}
+
+/// Shredding する型と Variant の値の型が一致すれば、`typed_value` に書く値を返す。
+///
+/// 型が一致しない場合は `None` を返す。Variant の整数は幅によらずこの表現に収まるため、
+/// int8 から int64 までの幅は同じ型として扱う。整数と浮動小数点数は区別する。
+fn shredded_scalar(data_type: DataType, value: &Variant) -> Option<ShreddedScalar> {
+    match (data_type, value) {
+        (DataType::Boolean, Variant::Boolean(value)) => Some(ShreddedScalar::Boolean(*value)),
+        (DataType::Int64, Variant::Integer(value)) => Some(ShreddedScalar::Int64(*value)),
+        (DataType::Float64, Variant::Double(value)) => Some(ShreddedScalar::Float64(*value)),
+        (DataType::String, Variant::String(value)) => Some(ShreddedScalar::String(value.clone())),
+        _ => None,
+    }
+}
+
+/// `typed_value` に書いた値から、Variant の値を作る。
+///
+/// 根拠: Apache Parquet Format の VariantShredding.md "Reconstructing a Shredded Variant"。
+/// 整数は Variant の整数に、浮動小数点数は Variant の倍精度浮動小数点数になる。
+pub(crate) fn from_shredded_scalar(scalar: &ShreddedScalar) -> Variant {
+    match scalar {
+        ShreddedScalar::Boolean(value) => Variant::Boolean(*value),
+        ShreddedScalar::Int64(value) => Variant::Integer(*value),
+        ShreddedScalar::Float64(value) => Variant::Double(*value),
+        ShreddedScalar::String(value) => Variant::String(value.clone()),
+    }
 }
 
 /// 値に現れるすべてのキーを集める。入れ子の深さもここで確かめる。

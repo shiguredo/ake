@@ -495,7 +495,12 @@ export class AkeEngine {
    *
    * `payload` は、テキストの全体を入れる VARIANT のカラムの名前である。
    */
-  createJsonTable(name: string, columns: readonly JsonColumnDefinition[], payload: string): number {
+  createJsonTable(
+    name: string,
+    columns: readonly JsonColumnDefinition[],
+    payload: string,
+    shredded: readonly string[],
+  ): number {
     return call(() => {
       const engine = this.#engine;
       engine.jsonMappingClear();
@@ -506,6 +511,9 @@ export class AkeEngine {
           JSON_COLUMN_TYPES[column.type],
           column.nullable,
         );
+      }
+      for (const key of shredded) {
+        engine.jsonShreddingAdd(key);
       }
       return engine.createJsonTable(name, payload);
     });

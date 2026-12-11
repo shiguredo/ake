@@ -1,6 +1,6 @@
 // ストアの公開 API を定義する。SharedWorker につなぎ、メッセージで操作を依頼する。
 
-import { JsonTable, jsonColumnsOf } from "./json.ts";
+import { JsonTable, jsonColumnsOf, jsonShreddedKeysOf } from "./json.ts";
 import type { JsonSchema } from "./json.ts";
 import {
   WORKER_PROTOCOL_VERSION,
@@ -595,7 +595,14 @@ export class Store {
     this.#ensureOpen();
     validateName("table name", name);
     const columns = jsonColumnsOf(schema);
-    const request = { type: "createJsonTable", name, columns, payload: schema.payload } as const;
+    const shredded = jsonShreddedKeysOf(schema, columns);
+    const request = {
+      type: "createJsonTable",
+      name,
+      columns,
+      payload: schema.payload,
+      shredded,
+    } as const;
     const definition = tableDefinitionOf(request);
     const existing = this.#registeredTable(name, definition);
     if (existing !== undefined) {

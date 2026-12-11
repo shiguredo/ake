@@ -410,6 +410,36 @@ test("Iceberg の仮想 FS 読み取りを一通り検証する", async ({ page,
   assert.equal(jsonVariant.details["path"], undefined);
   assert.match(String(jsonVariant.details["firstTime"]), /^2026-12-01/u);
 
+  const jsonShredded = scenarioOf(results, "json_shredded");
+  assertSucceeded(jsonShredded);
+  // コンパクションは、Shredding したファイルを読み、同じ定義で書き直す
+  assert.equal(jsonShredded.details["segments"], 2);
+  assert.equal(jsonShredded.details["compacted"], 1);
+  // DuckDB も、Shredding した VARIANT を元の値として読める
+  assert.equal(jsonShredded.details["count"], 3);
+  assert.equal(jsonShredded.details["statusCount"], 1);
+  assert.equal(jsonShredded.details["path"], "/a");
+  assert.equal(jsonShredded.details["ok"], true);
+  assert.equal(jsonShredded.details["total"], 1.5);
+  // Shredding しなかったフィールドは、`value` に残っていても読める
+  assert.equal(jsonShredded.details["extra"], "kept");
+  // read() も、Shredding したフィールドと `value` に残したフィールドを合わせて返す
+  assert.equal(jsonShredded.details["readCount"], 3);
+  assert.deepEqual(
+    jsonShredded.details["first"],
+    JSON.parse(
+      '{"time":"2026-12-01T00:00:00Z","status":200,"path":"/a","ok":true,"value":1.5,"items":[1,"x",null],"nested":{"ok":false,"n":2}}',
+    ),
+  );
+  assert.deepEqual(
+    jsonShredded.details["second"],
+    JSON.parse('{"time":"2026-12-01T00:00:01Z","status":5,"extra":"kept"}'),
+  );
+  assert.deepEqual(
+    jsonShredded.details["third"],
+    JSON.parse('{"time":"2026-12-01T00:00:02Z","status":null}'),
+  );
+
   const jsonRead = scenarioOf(results, "json_read");
   assertSucceeded(jsonRead);
   assert.equal(jsonRead.details["count"], 2);

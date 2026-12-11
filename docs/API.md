@@ -213,6 +213,23 @@ const count = await store.withIcebergSnapshot(async (snapshot) => {
 
 `jsonTable()` が返す `JsonTable` は `appendJson(text)` で JSON のテキストを追加し、`flush()` でエンジンへ送る。JSON テーブルの VARIANT は Iceberg v3 の variant として保存する。
 
+`jsonTable()` に渡す定義は、`columns` (キーから型付きのカラムへの対応)、`payload` (JSON 全体を入れる VARIANT のカラムの名前)、`shredded` (省略可) を持つ。`shredded` に並べたキーの値は、VARIANT のカラムの `typed_value` としても書き、列指向の表現とカラム統計で読めるようにする (Parquet の Variant Shredding)。`shredded` は `columns` で宣言したキーだけを指定でき、`boolean`、`int64`、`float64`、`string` のカラムに限る。時刻のカラムは、VARIANT の値として時刻ではなく文字列や数値を持つため指定できない。読む側は Shredding を意識せず、`read()` でも DuckDB でも元の JSON として読める。
+
+```javascript
+const table = await store.jsonTable("http_log", {
+  columns: {
+    event_time: { key: "time", type: "timestampRfc3339" },
+    status: { key: "status", type: "int64?" },
+    path: { key: "path", type: "string?" },
+  },
+  payload: "payload",
+  // status と path を VARIANT の typed_value にも書く
+  shredded: ["status", "path"],
+});
+```
+
+Shredding の定義は Parquet のスキーマの一部であり、Iceberg のスキーマには現れない。同じテーブルへ書き込むときは、同じ `shredded` を指定する。定義を変えると、Parquet のスキーマが違うファイルが同じテーブルに混ざり、コンパクションが `SchemaMismatchError` で止まる。詳しくは [Variant の shredding](iceberg/variant-shredding.md) を参照する。
+
 元のストアを閉じ始めた後は、取得済みのテーブルにも追記できない。
 
 ### 行の削除

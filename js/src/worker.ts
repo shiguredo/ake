@@ -404,7 +404,12 @@ function createTable(
     current.runner.createTable(request.name, request.fields);
     current.tables.set(request.name, { definition, fields: request.fields });
   } else {
-    current.runner.createJsonTable(request.name, request.columns, request.payload);
+    current.runner.createJsonTable(
+      request.name,
+      request.columns,
+      request.payload,
+      request.shredded,
+    );
     current.tables.set(request.name, { definition });
   }
 }

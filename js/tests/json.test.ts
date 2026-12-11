@@ -5,7 +5,7 @@
 
 import { assert, test } from "vite-plus/test";
 
-import { jsonColumnsOf } from "../src/json.ts";
+import { jsonColumnsOf, jsonShreddedKeysOf } from "../src/json.ts";
 import type { JsonSchema } from "../src/json.ts";
 
 test("定義は、列挙した順の型付きのカラムの並びになる", () => {
@@ -113,4 +113,60 @@ test("payload と型付きカラムの予約名は拒否する", () => {
       payload: "payload",
     });
   }, /reserved by Ake/u);
+});
+
+test("Shredding するキーは、宣言した型付きカラムのキーだけを受け付ける", () => {
+  const schema: JsonSchema = {
+    columns: {
+      status: { key: "status", type: "int64?" },
+      path: { key: "path", type: "string" },
+      time: { key: "time", type: "timestampRfc3339" },
+    },
+    payload: "payload",
+    shredded: ["status", "path"],
+  };
+  assert.deepEqual(jsonShreddedKeysOf(schema, jsonColumnsOf(schema)), ["status", "path"]);
+  // 指定しなければ Shredding しない
+  const plain: JsonSchema = { columns: schema.columns, payload: "payload" };
+  assert.deepEqual(jsonShreddedKeysOf(plain, jsonColumnsOf(plain)), []);
+});
+
+test("Shredding するキーの指定が正しくない場合は例外になる", () => {
+  const columns = jsonColumnsOf({
+    columns: {
+      status: { key: "status", type: "int64?" },
+      time: { key: "time", type: "timestampRfc3339" },
+    },
+    payload: "payload",
+  });
+  // 型付きのカラムにないキーは指定できない
+  assert.throws(
+    () => {
+      jsonShreddedKeysOf(unchecked({ columns: {}, payload: "payload", shredded: ["missing"] }), []);
+    },
+    RangeError,
+    'invalid shredded key: key has no typed column, key="missing"',
+  );
+  // 同じキーは 1 つだけ指定できる
+  assert.throws(
+    () => {
+      jsonShreddedKeysOf(
+        unchecked({ columns: {}, payload: "payload", shredded: ["status", "status"] }),
+        columns,
+      );
+    },
+    RangeError,
+    'invalid shredded key: key is duplicated, key="status"',
+  );
+  // 時刻のカラムは、VARIANT の値として時刻を持たないため Shredding できない
+  assert.throws(
+    () => {
+      jsonShreddedKeysOf(
+        unchecked({ columns: {}, payload: "payload", shredded: ["time"] }),
+        columns,
+      );
+    },
+    RangeError,
+    'invalid shredded key: timestamp columns cannot be shredded, key="time"',
+  );
 });

@@ -207,9 +207,14 @@ export class EngineRunner {
   }
 
   /** JSON のテキストを行として取り込むテーブルを作る */
-  createJsonTable(name: string, columns: readonly JsonColumnDefinition[], payload: string): void {
+  createJsonTable(
+    name: string,
+    columns: readonly JsonColumnDefinition[],
+    payload: string,
+    shredded: readonly string[],
+  ): void {
     this.#ensureUsable();
-    this.#tables.set(name, this.#engine.createJsonTable(name, columns, payload));
+    this.#tables.set(name, this.#engine.createJsonTable(name, columns, payload, shredded));
   }
 
   /**

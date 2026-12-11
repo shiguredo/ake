@@ -39,6 +39,8 @@ pub struct Engine {
     pub(crate) entries: Vec<FileEntry>,
     /// 組み立て中の、JSON のキーから型付きのカラムへの対応。
     pub(crate) json_columns: Vec<JsonColumn>,
+    /// 組み立て中の、VARIANT のカラムで Shredding する JSON のキー。
+    pub(crate) json_shredding: Vec<String>,
     /// JSON のテキストを行として取り込むテーブルの、行にする方法。キーはテーブルの ID である。
     pub(crate) json_tables: BTreeMap<u32, JsonMapping>,
     /// 直近の JSON の追加で行にできなかったテキストの、渡した並びの中での位置と理由。
@@ -208,6 +210,7 @@ impl Engine {
             columns: Vec::new(),
             entries: Vec::new(),
             json_columns: Vec::new(),
+            json_shredding: Vec::new(),
             json_tables: BTreeMap::new(),
             json_rejected: Vec::new(),
         })

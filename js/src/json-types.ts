@@ -51,6 +51,18 @@ export interface JsonSchema {
   readonly columns: Readonly<Record<string, JsonColumn>>;
   /** テキストの全体を入れる、VARIANT のカラムの名前 */
   readonly payload: string;
+  /**
+   * VARIANT のカラムで Shredding する JSON のキー
+   *
+   * キーは `columns` で宣言した型付きのカラムのものでなければならない。指定したキーの値は、
+   * VARIANT のカラムの `typed_value` としても書く。省略した場合は Shredding しない。
+   *
+   * 時刻のカラムのキーは指定できない。VARIANT の値は時刻ではなく文字列や数値で持つため、
+   * 仕様の `typed_value` (時刻を表す整数) へは切り出せない。
+   *
+   * 根拠: Apache Parquet Format の VariantShredding.md "Value Shredding"。
+   */
+  readonly shredded?: readonly string[];
 }
 
 /** 型付きのカラム 1 つ分の、検証済みの定義 */

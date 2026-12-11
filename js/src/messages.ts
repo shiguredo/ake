@@ -12,7 +12,7 @@ import type {
 } from "./wasm.ts";
 
 /** タブと共有ワーカーで照合する版。メッセージの互換性を壊す変更では値を上げる */
-export const WORKER_PROTOCOL_VERSION = 6;
+export const WORKER_PROTOCOL_VERSION = 7;
 
 /** メンテナンスで使う時計の値 */
 export interface MaintenanceClock {
@@ -98,6 +98,8 @@ export interface CreateJsonTableRequest {
   readonly columns: readonly JsonColumnDefinition[];
   /** テキストの全体を入れる、VARIANT のカラムの名前 */
   readonly payload: string;
+  /** VARIANT のカラムで Shredding する JSON のキー */
+  readonly shredded: readonly string[];
 }
 
 /** テーブル種別とスキーマの照合に使う文字列表現。カラムの順序も定義の一部である */
@@ -106,7 +108,12 @@ export function tableDefinitionOf(
 ): string {
   return request.type === "createTable"
     ? JSON.stringify({ type: request.type, fields: request.fields })
-    : JSON.stringify({ type: request.type, columns: request.columns, payload: request.payload });
+    : JSON.stringify({
+        type: request.type,
+        columns: request.columns,
+        payload: request.payload,
+        shredded: request.shredded,
+      });
 }
 
 /**
