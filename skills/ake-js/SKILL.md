@@ -1,6 +1,6 @@
 ---
 name: ake-js
-description: "時雨堂の追記専用ストレージエンジン Ake のブラウザ向けライブラリ @shiguredo/ake の機能 / API リファレンス。ブラウザの Origin Private File System (OPFS) へ Apache Parquet のファイルとしてデータを保存する。Store / Table / JsonTable の使い方、設定、データ型、JSON の取り込み、コミットと失敗の通知、複数のタブからの利用、スナップショットの期限切れと GC、コンパクション、DuckDB-Wasm からの読み出し、Parquet の対応範囲に関する質問時に使用。"
+description: "時雨堂のブラウザ向けストレージエンジン Ake のブラウザ向けライブラリ @shiguredo/ake の機能 / API リファレンス。ブラウザの Origin Private File System (OPFS) へ Apache Parquet のファイルとしてデータを保存する。Store / Table / JsonTable の使い方、設定、データ型、JSON の取り込み、コミットと失敗の通知、複数のタブからの利用、スナップショットの期限切れと GC、コンパクション、DuckDB-Wasm からの読み出し、Parquet の対応範囲に関する質問時に使用。"
 ---
 
 # ake-js
@@ -142,10 +142,13 @@ import type {
 | `store.table(name, schema)` | 型付きのカラムを持つテーブルを取得する。初めての名前なら作り、登録が成功してから解決する |
 | `store.jsonTable(name, schema)` | JSON のテキストを行として取り込むテーブルを取得する。登録が成功してから解決する |
 | `store.commit()` | それまでに追加した行を公開する。`autoCommitIntervalMs` の期限が来る前でも公開できる。`snapshot()` を開いたまま呼ぶと `SnapshotOpenError` でリジェクトする |
-| `store.compact()` | 登録しているテーブルの小さなファイルをまとめ、カタログを新しいスナップショットに切り替える。1 回でまとめられる範囲を 1 つ書き換えるため、残っていれば繰り返し呼ぶ。未公開のセグメントがあると `UnpublishedSegmentsError`、`snapshot()` を開いたまま呼ぶと `SnapshotOpenError` でリジェクトする |
+| `store.compact()` | 登録しているテーブルの小さなファイルをまとめ、カタログを新しいスナップショットに切り替える。削除ベクターがあるテーブルも、削除位置を出力へ引き継いでまとめる。行リネージを持たない古いカタログのテーブルは対象から外す。1 回でまとめられる範囲を 1 つ書き換えるため、残っていれば繰り返し呼ぶ。未公開のセグメントがあると `UnpublishedSegmentsError`、`snapshot()` を開いたまま呼ぶと `SnapshotOpenError` でリジェクトする |
 | `store.tables()` | カタログに登録されているテーブルの名前を返す |
 | `store.versions(table)` | カタログに保持している、指定したテーブルのバージョンを古い順に返す |
-| `store.snapshot(version?)` | スナップショットを取得する。`version` を指定すると、保持しているそのバージョンのスナップショットを返し、保持していなければ `SnapshotVersionNotFoundError` になる。`segments`、`records`、`getFile(segment)`、`close()` を持つ |
+| `store.snapshot(version?)` | スナップショットを取得する。`version` を指定すると、保持しているそのバージョンのスナップショットを返し、保持していなければ `SnapshotVersionNotFoundError` になる。`segments`、`records`、`getFile(segment)`、`close()` を持つ。DuckDB-Wasm へ渡す場合など、Iceberg の構造を扱うときだけ使う |
+| `store.withSnapshot(operation)` | スナップショットを開いてコールバックへ渡し、終了時に必ず閉じる。コールバックが例外を投げても閉じる。`close()` の呼び忘れを避けたいときに使う |
+| `store.read(table)` | 現在のカタログが参照する行を返す。削除ベクターの位置の行は除く。通常の読み取りにはこれを使う |
+| `store.deleteWhere(table, predicate)` | 述語に一致する行を削除し、削除した行数を返す。スカラーカラムのテーブルと、JSON テーブルの型付きカラムを対象にする |
 | `store.onDropped` | 行を保存できずに捨てたときに呼ばれる関数を設定する |
 | `store.onCommitError` | 自動コミットに失敗したときに呼ばれる関数を設定する。失敗したデータは次の周期で再試行する |
 | `store.onStorageError` | ストレージの I/O に失敗したときに呼ばれる関数を設定する。容量不足は `name` が `QuotaExceededError` になる |
@@ -208,8 +211,9 @@ const store = await Store.open({
 - 保持数を超えた古いスナップショットは、そのテーブルの新しい版を公開するときにカタログから外す
 - 期限切れのバージョンは `snapshot(version)` で読めなくなる。保持しているバージョンは `versions(table)` で取得できる
 - `retention` を指定すると、期限切れのパーティションを最新の版から外す。そのパーティションを参照する過去版も、保持数にかかわらず外す
+- 期限の判定には、カタログに保存したパーティションの開始時刻と幅を使う。パスを読み直さない
 - 他の版から参照されなくなった Parquet は、読み取りが終わった後に OPFS から削除する。追記やストアの閉鎖は不要
-- 同じストアを同時に開くタブには、同じ `retention` と `snapshotRetentionCount` を指定する。`snapshot()` は読み終わったら `close()` を呼ぶ
+- 同じストアを同時に開くタブには、同じ `retention` と `snapshotRetentionCount` を指定する。`snapshot()` を直接開いた場合は読み終わったら `close()` を呼ぶ。閉じ忘れを避けるには `withSnapshot()` を使う
 
 ## データ型
 
@@ -319,6 +323,7 @@ JSON のテキスト 1 件が 1 行になります。型付きのカラムへ写
 Ake は、追加したデータを既定でおよそ 5 秒ごとに自動でコミットし、Iceberg の新しいスナップショットとして公開する。タブを閉じる前に確実に保存したい場合は `commit()` の完了を待つ。コンパクションでは、小さなファイルを 1 つにまとめて書き直し、行を変えずにカタログを新しいスナップショットへ切り替える。
 
 - 小さなファイルが 12 個たまるたびに、自動で 1 つにまとめる (`autoCompactMinSegments`)
+- 自動コミットを無効 (`autoCommitIntervalMs` が 0 以下) にしても、リテンション、GC、自動コンパクションは保守周期で動く
 - `store.compact()` で、好きなときにまとめることもできる
 - 古いカタログバージョンは `snapshotRetentionCount` に基づいて期限切れになる
 
