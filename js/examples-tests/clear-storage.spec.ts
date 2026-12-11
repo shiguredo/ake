@@ -64,6 +64,8 @@ interface TabState {
   readonly appendedRows: number;
   /** 捨てた行がないかどうか */
   readonly noDroppedRows: boolean;
+  /** 画面に表示されている失敗の内容 */
+  readonly errors: readonly string[];
 }
 
 /** タブの画面から状態を読み取る */
@@ -84,6 +86,7 @@ async function readTab(tab: Page): Promise<TabState> {
     // 3 桁ごとの区切りを取り除いて数にする
     appendedRows: Number((appendedText ?? "").replaceAll(/\D/gu, "")),
     noDroppedRows: await tab.getByText(NO_DROPPED_ROWS, { exact: true }).isVisible(),
+    errors: await tab.locator("p.fixed").allTextContents(),
   };
 }
 
