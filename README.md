@@ -16,7 +16,7 @@
 
 Ake (#CC543A) は、ブラウザで動作する [Apache Iceberg](https://iceberg.apache.org/) 対応のストレージエンジンです。
 
-ログやイベントなどのデータを [Apache Parquet](https://parquet.apache.org/) のファイルとして [Origin Private File System (OPFS)](https://developer.mozilla.org/ja/docs/Web/API/File_System_API/Origin_private_file_system) に、Iceberg のメタデータとカタログを [IndexedDB](https://developer.mozilla.org/ja/docs/Web/API/IndexedDB_API) に保存します。Parquet のデータは Iceberg のスナップショットとして管理し、[DuckDB-Wasm](https://duckdb.org/docs/stable/clients/wasm/overview) などのクエリエンジンから Iceberg テーブルとして読み取れます。
+ログやイベントなどのデータを [Apache Parquet](https://parquet.apache.org/) のファイルとして [Origin Private File System (OPFS)](https://developer.mozilla.org/ja/docs/Web/API/File_System_API/Origin_private_file_system) に、Iceberg のメタデータとカタログを [IndexedDB](https://developer.mozilla.org/ja/docs/Web/API/IndexedDB_API) に保存します。Parquet のデータは Iceberg のスナップショットとして管理し、[DuckDB-Wasm](https://duckdb.org/docs/stable/clients/wasm/overview) から Iceberg テーブルとして読み取れます。
 
 ## 特徴
 
@@ -25,18 +25,18 @@ Ake (#CC543A) は、ブラウザで動作する [Apache Iceberg](https://iceberg
   - 圧縮と書き込みは SharedWorker で行い、メインスレッドを止めない
   - 複数のタブから同じストアを開ける
   - 公開前に終了しても、次に開いたときに未公開のデータを片付ける
+- Apache Iceberg
+  - Parquet のファイルを Iceberg v3 のテーブルとして扱う (v2 以前には対応しない)
+  - 追記したデータを一定間隔でスナップショットとして公開し、DuckDB-Wasm から Iceberg テーブルとして読める
+  - 公開したデータだけをスナップショットに出す
+  - 読み取り中のスナップショットは、コンパクションと GC の削除を待たせる
+  - 述語に一致する行を Puffin 削除ベクターで削除する
+  - 小さなファイルをコンパクションでまとめ、保持期間を過ぎたパーティションを稼働中に回収する
 - Apache Parquet
   - 追記したデータを Parquet のファイルとして OPFS に保存する
   - Zstandard による圧縮と VARIANT 論理型に対応する
   - カラムごとの最小値と最大値を書き出し、読み取り側の絞り込みに使える
   - 書き出した分をメモリに保持せず、少ないメモリで書き込む
-- Apache Iceberg
-  - Parquet のファイルを Iceberg v3 のテーブルとして扱う (v2 以前には対応しない)
-  - 追記したデータを一定間隔でスナップショットとして公開し、DuckDB-Wasm などのクエリエンジンから Iceberg テーブルとして読める
-  - 公開したデータだけをスナップショットに出す
-  - 読み取り中のスナップショットは、コンパクションと GC の削除を待たせる
-  - 述語に一致する行を Puffin 削除ベクターで削除する
-  - 小さなファイルをコンパクションでまとめ、保持期間を過ぎたパーティションを稼働中に回収する
 - JSON の取り込み
   - JSON のテキストを VARIANT のカラムに保存し、指定したキーを型付きのカラムにも写す
 - 実行環境に依存しないコア
