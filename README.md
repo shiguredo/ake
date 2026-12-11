@@ -21,43 +21,44 @@ Ake (#CC543A) は、ブラウザで動作する [Apache Iceberg](https://iceberg
 ## 特徴
 
 - ブラウザ対応
-  - WebAssembly で動作し、OPFS と IndexedDB だけを使う。データをブラウザの外へ送らない
-  - 圧縮と書き込みは SharedWorker で行い、メインスレッドを止めない
-  - 複数のタブから同じストアを開ける
-  - 公開前に終了しても、次に開いたときに未公開のデータを片付ける
+  - サーバが要らない。データはブラウザの外へ出ない
+  - 重い処理をしても画面が固まらない
+  - 複数のタブで同じデータを共有できる
+  - 落ちても中途半端なファイルを残さない
 - リテンション
-  - パーティションに保持期間を設定できる
-  - 期限を過ぎたパーティションを、稼働中に削除する
+  - 古いデータを自動で消せる
+  - 稼働中に消せるので、止めなくてよい
 - コンパクション
-  - 小さなファイルが増えたら自動でまとめる
-  - 削除した行の位置を、まとめた後の位置へ引き継ぐ
+  - ファイルが増えても読み取りが遅くならない
+  - 削除した行があっても読み続けられる
 - 削除
-  - 条件に一致する行を削除できる。削除した行は読み取りから除外される
+  - データファイルを書き換えずに行を消せる
+  - 削除した行は読み取りに出てこない
 - Apache Iceberg
-  - [Version 3](https://iceberg.apache.org/spec/#version-3-extended-types-and-capabilities): テーブルの形式として使う
-  - [Semi-structured Types](https://iceberg.apache.org/spec/#semi-structured-types): 半構造化データを variant 型で保存できる
-  - [Row Lineage](https://iceberg.apache.org/spec/#row-lineage): 行ごとの一意な行 ID と最終更新のシーケンス番号を保持し、コンパクションでも変えない
-  - [Snapshots](https://iceberg.apache.org/spec/#snapshots): テーブルのある時点の状態。読み取りはこの単位で固定される
-  - [Point in Time Reads (Time Travel)](https://iceberg.apache.org/spec/#point-in-time-reads-time-travel): 時刻またはバージョンを指定して、保持している過去の Snapshot を読める
-  - [Partition Specs](https://iceberg.apache.org/spec/#partition-specs): データのフィールドからパーティション値を導く定義
-  - [Deletion Vectors](https://iceberg.apache.org/spec/#deletion-vectors): データファイルで削除された行の位置を、ビットマップで記録する
-  - [Manifests](https://iceberg.apache.org/spec/#manifests): データファイルを列挙し、カラムの統計をスキャンの計画に使える
+  - [Version 3](https://iceberg.apache.org/spec/#version-3-extended-types-and-capabilities): Iceberg 対応ツールでそのまま読める
+  - [Semi-structured Types](https://iceberg.apache.org/spec/#semi-structured-types): スキーマを変えずに JSON を保存できる
+  - [Row Lineage](https://iceberg.apache.org/spec/#row-lineage): 行を一意に追跡できる。コンパクションでも変わらない
+  - [Snapshots](https://iceberg.apache.org/spec/#snapshots): 読み取り中に内容が変わらない
+  - [Point in Time Reads (Time Travel)](https://iceberg.apache.org/spec/#point-in-time-reads-time-travel): 過去の状態を読める
+  - [Partition Specs](https://iceberg.apache.org/spec/#partition-specs): パーティション単位でリテンションできる
+  - [Deletion Vectors](https://iceberg.apache.org/spec/#deletion-vectors): データファイルを書き換えずに消せる
+  - [Manifests](https://iceberg.apache.org/spec/#manifests): 不要なファイルを読み飛ばせる
 - Apache Parquet
-  - 追記したデータを Parquet のファイルとして OPFS に保存する
-  - Zstandard による圧縮に対応する
-  - カラムの統計を書き出すので、クエリエンジンが不要なファイルを読み飛ばせる
-  - 書き出した分をメモリに保持せず、少ないメモリで書き込む
+  - 変換せずに DuckDB で読める
+  - 小さく圧縮できる
+  - 少ないメモリで大量に書ける
 - DuckDB / DuckDB-Wasm
-  - [Iceberg 拡張](https://duckdb.org/docs/stable/core_extensions/iceberg/overview) で読める
+  - [Iceberg 拡張](https://duckdb.org/docs/stable/core_extensions/iceberg/overview) でそのまま読める
+  - ブラウザでもネイティブでも読める
 - JSON の取り込み
-  - JSON のテキストを variant のカラムに保存し、指定したキーを型付きのカラムにも写す
+  - 形を決めずに JSON を保存できる
+  - 指定したキーは型付きのカラムになる
 - [Sans I/O](https://sans-io.readthedocs.io/index.html)
-  - ファイル操作、時計、タイマーに触れず、実行すべき I/O を値として出力する
+  - 好きなストレージの上で動かせる
 - [`no_std`](https://doc.rust-lang.org/reference/names/preludes.html#the-no_std-attribute) 対応
-  - `ake` は `alloc` だけで動く
-  - ブラウザ向けバインディングの `ake-wasm` は `std` を利用
+  - 小さい環境にも載せられる
 - unsafe 0
-  - `ake` と `ake-wasm` の両方で `#![forbid(unsafe_code)]` を指定する
+  - メモリの誤りを心配しなくてよい
 
 ## 動作環境
 
