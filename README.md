@@ -26,7 +26,7 @@ Ake (#CC543A) は、ブラウザで動作する [Apache Iceberg](https://iceberg
   - VARIANT を Iceberg v3 の variant として保存する
   - 述語に一致する行を、Iceberg v3 の Puffin 削除ベクターで削除する
   - 一定間隔で自動的にスナップショットを公開する
-  - カタログを可視性の正本とし、未公開のデータをスナップショットに出さない
+  - 公開したデータだけをスナップショットに出す
   - スナップショットの読み取り中は、コンパクションと GC の削除を待たせる
   - パーティションに保持期間を設定できる。期限を過ぎたログと、参照されなくなった Parquet と Puffin を稼働中に回収する
   - パーティションは [Apache Hive 形式](https://hive.apache.org/) のパスに置く
@@ -92,7 +92,7 @@ npm install @shiguredo/ake
 
 #### 行を追加する
 
-テーブルの定義を渡してテーブルを取得します。追加した行は、一定間隔で自動的に Iceberg のスナップショットとして保存されます。
+テーブルの定義を渡してテーブルを取得します。
 
 ```typescript
 import { Store } from "@shiguredo/ake";
@@ -114,8 +114,7 @@ const stats = await store.table("rtc_stats", {
 stats.append({ timestamp_ms: Date.now(), kind: "audio", packets_received: 1234n, jitter: 0.004 });
 stats.append({ timestamp_ms: Date.now(), kind: "video", packets_received: 5678n });
 
-// 追記したデータは一定間隔で自動的に Iceberg へ保存される。
-// 閉じるときにも残りが保存される
+// 閉じるときにも、まだ公開していないデータが保存される
 await store.close();
 
 // 不要になったストアを削除する。開いているストアがあるとリジェクトする
@@ -151,7 +150,7 @@ const events = await store.jsonTable("events", {
 events.appendJson('{"time":"2026-12-01T09:00:00Z","message":"hello"}');
 ```
 
-#### データの保持期間とスナップショット
+#### データの保持期間
 
 ログを一定期間だけ保存するには、`Store.open()` に `retention` を渡します。以下では全体で 7 日、`debug_logs` だけ 1 日保存します。
 
@@ -164,14 +163,12 @@ const store = await Store.open({
     maxAgeMs: 7 * 24 * 3_600_000,
     tableMaxAgeMs: { debug_logs: 24 * 3_600_000 },
   },
-  // Iceberg の版の保持数。既定は 2 で、通常は変更しない
-  icebergSnapshotRetentionCount: 2,
 });
 ```
 
-期限は書き込みを受け付けたパーティションの終了時刻から数えます。期限を過ぎると、そのパーティションと、それを参照する過去のスナップショットをカタログから外します。読み取りを妨げないことを確認してから、ストアを開いたまま OPFS の Parquet ファイルを削除します。
+期限は書き込みを受け付けたパーティションの終了時刻から数えます。期限を過ぎたパーティションは、それを参照する過去の版とともにカタログから外し、OPFS から回収します。既定では、期間による削除は行いません。
 
-既定ではログを期間で削除しません。`icebergSnapshotRetentionCount` だけを指定した場合は古い版の数を制限し、最新の版に含まれる行は削除しません。詳しくは [リテンション仕様](docs/RETENTION.md) を参照してください。
+Iceberg の版の保持数は `icebergSnapshotRetentionCount` で変えられます。通常は既定のままで問題ありません。詳しくは [リテンション仕様](docs/RETENTION.md) を参照してください。
 
 #### コンパクション
 
@@ -245,7 +242,7 @@ try {
 
 Iceberg のメタデータにはテーブルのスキーマが含まれるため、データファイルごとのスキーマの違いは意識しません。
 
-スナップショットは取得した時点の一覧です。コンパクションやスナップショットの期限切れの後は、最新の一覧を取り直してください。
+スナップショットは取得した時点の一覧です。コンパクションや保持期間による削除の後は、最新の一覧を取り直してください。
 
 ## サンプル
 

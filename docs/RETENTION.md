@@ -188,7 +188,7 @@ engine.handle_event(Event::Tick {
 
 ## 9. Iceberg カタログとの関係
 
-`@shiguredo/ake` の `Store` では、エンジン自身のリテンションとコンパクションを無効にし、Iceberg のカタログを可視性の正本にする。
+`@shiguredo/ake` の `Store` では、エンジン自身のリテンションとコンパクションを無効にし、Iceberg のカタログを公開済みデータの一覧として扱う。
 
 - 期限切れの判定は `IcebergStore` が行い、期限切れのパーティションを除いた delete スナップショットをその場で公開する
   - 次のコミットを待たない

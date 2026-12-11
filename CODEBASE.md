@@ -15,7 +15,7 @@
 - Iceberg の metadata.json、manifest、manifest list、カタログは IndexedDB に保存する
 - 公開 API の Store は IcebergStore であり、commit はカタログの更新まで行う
 - Iceberg の可視性やカタログを壊し得る低レベル API (Store、エンジン、OPFS、カタログ) は公開せず、内部専用にする
-- カタログを可視性の正本とし、未公開のセグメントを snapshot に出さない
+- 公開したセグメントだけを snapshot に出す
 - スナップショットの読み取り中は、コンパクションと GC の削除を待たせる
 - Iceberg v3 のみに対応する。field ID、identity partition、VARIANT に対応する
 
