@@ -18,7 +18,5 @@ crate-type = ["cdylib"]
 ake.workspace = true
 # スナップショットをまとめて受け取るための境界の JSON を読む
 nojson = { version = "0.3", default-features = false }
-# 削除ベクターの CRC-32 の検証
-shiguredo_s3_crc = "2026.1.0-canary.9"
 # JavaScript との境界のコードと TypeScript の型定義の生成
 wasm-bindgen = "0.2"

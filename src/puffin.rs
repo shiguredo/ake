@@ -6,6 +6,7 @@
 //! シリアライズする。Ake は削除ベクターを 1 つの Puffin ファイルにまとめる。
 
 use alloc::collections::BTreeMap;
+use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
@@ -136,6 +137,43 @@ pub fn write_deletion_vector(positions: &[u64]) -> Option<Vec<u8>> {
     Some(output)
 }
 
+/// 削除ベクターの Blob を検証する。
+///
+/// 長さ、Magic、CRC-32 を確かめる。壊れている場合は理由を返す。
+pub fn verify_deletion_vector(blob: &[u8]) -> Result<(), String> {
+    // 長さ (4 バイト)、Magic (4 バイト)、CRC-32 (4 バイト) が最低限必要
+    if blob.len() < 12 {
+        return Err(String::from("deletion vector is too short"));
+    }
+    let length = u32::from_be_bytes(blob[..4].try_into().expect("never fails: 4 bytes"));
+    if usize::try_from(length)
+        .ok()
+        .and_then(|length| length.checked_add(8))
+        != Some(blob.len())
+    {
+        return Err(String::from(
+            "deletion vector length does not match the blob",
+        ));
+    }
+    if blob[4..8] != DELETION_VECTOR_MAGIC {
+        return Err(String::from("deletion vector magic does not match"));
+    }
+    // CRC-32 は、Magic と Roaring bitmap の全体を対象にする
+    let body_end = blob.len() - 4;
+    let expected = u32::from_be_bytes(
+        blob[body_end..]
+            .try_into()
+            .expect("never fails: the last 4 bytes"),
+    );
+    let actual = crc32(&blob[4..body_end]);
+    if actual != expected {
+        return Err(format!(
+            "deletion vector checksum does not match: expected={expected:08x}, actual={actual:08x}"
+        ));
+    }
+    Ok(())
+}
+
 /// 32 bit の Roaring bitmap を、portable format で書く。
 ///
 /// run container は使わない。cardinality が 4096 以下なら配列コンテナ、それより多ければ
@@ -215,7 +253,7 @@ fn crc32(bytes: &[u8]) -> u32 {
 
 #[cfg(test)]
 mod tests {
-    use super::{PuffinBlob, crc32, write_deletion_vector, write_puffin};
+    use super::{PuffinBlob, crc32, verify_deletion_vector, write_deletion_vector, write_puffin};
     use alloc::collections::BTreeMap;
     use alloc::string::String;
     use alloc::vec;
@@ -285,6 +323,45 @@ mod tests {
         // ビットセットコンテナは 8192 バイト
         assert!(first.len() >= 16 + 8_192);
         assert_eq!(first[16] & 1, 1);
+    }
+
+    /// 正しい削除ベクターは検証を通る。
+    #[test]
+    fn verify_deletion_vector_accepts_a_valid_blob() {
+        let bytes = write_deletion_vector(&[5, 10, 1_000]).expect("作れる");
+        assert!(verify_deletion_vector(&bytes).is_ok());
+    }
+
+    /// ビットマップを壊すと、CRC-32 の不一致で拒否する。
+    #[test]
+    fn verify_deletion_vector_rejects_a_corrupted_bitmap() {
+        let mut bytes = write_deletion_vector(&[5, 10, 1_000]).expect("作れる");
+        // CRC-32 の直前のバイトは、Roaring bitmap の一部である
+        let last_bitmap_byte = bytes.len() - 5;
+        bytes[last_bitmap_byte] ^= 0xFF;
+        let error = verify_deletion_vector(&bytes).expect_err("拒否する");
+        assert!(
+            error.contains("checksum"),
+            "エラーが CRC-32 ではない: {error}"
+        );
+    }
+
+    /// Magic を壊すと拒否する。
+    #[test]
+    fn verify_deletion_vector_rejects_a_broken_magic() {
+        let mut bytes = write_deletion_vector(&[1]).expect("作れる");
+        bytes[4] = 0;
+        let error = verify_deletion_vector(&bytes).expect_err("拒否する");
+        assert!(error.contains("magic"), "エラーが Magic ではない: {error}");
+    }
+
+    /// 長さが実際の Blob と合わない場合は拒否する。
+    #[test]
+    fn verify_deletion_vector_rejects_a_truncated_blob() {
+        let mut bytes = write_deletion_vector(&[1]).expect("作れる");
+        bytes.pop();
+        let error = verify_deletion_vector(&bytes).expect_err("拒否する");
+        assert!(error.contains("length"), "エラーが長さではない: {error}");
     }
 
     /// 空の削除位置は削除ベクターにしない。
