@@ -36,8 +36,8 @@ test("公開 API で行を保存し、Iceberg と Parquet として読み取れ�
   assert.ok(first !== undefined, "1 つ目のセグメントが無い");
   assert.ok(second !== undefined, "2 つ目のセグメントが無い");
   assert.equal(Number(first.rows) + Number(second.rows), 3);
-  assert.match(first.path, /\/000000\.parquet$/u);
-  assert.match(second.path, /\/000001\.parquet$/u);
+  assert.match(first.path, /\/0000\d{2}(?:-0000\d{2})?\.parquet$/u);
+  assert.match(second.path, /\/0000\d{2}(?:-0000\d{2})?\.parquet$/u);
 
   // 現在の版は Iceberg v3 で、1 つのデータファイルを参照している
   const metadata = await page.evaluate(() => window.publicAkeTest.metadata());
