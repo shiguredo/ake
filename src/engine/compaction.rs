@@ -77,6 +77,10 @@ pub(super) struct Compaction {
     schema: Option<Schema>,
     /// スキーマを広げる書き直しの、出力のスキーマ。指定しない場合は入力に合わせる。
     target_schema: Option<Schema>,
+    /// 入力を 1 つだけ書き直す場合の、出力に割り当てる連番。
+    ///
+    /// 入力の連番をそのまま使うと、元のファイルと名前が重なるため、新しい連番を使う。
+    output_sequence: Option<u64>,
     /// 書き直す先のエンコーダー。最初の元のセグメントを読んだときに作る。
     encoder: Option<ParquetEncoder>,
     phase: Phase,
@@ -150,7 +154,7 @@ impl Engine {
         let Some(inputs) = self.select_compaction(MIN_SEGMENTS, false, None, None) else {
             return Ok(false);
         };
-        self.start_compaction(inputs, false, None, None);
+        self.start_compaction(inputs, false, None, None, None);
         Ok(true)
     }
 
@@ -172,7 +176,7 @@ impl Engine {
         let Some(inputs) = self.select_compaction(MIN_SEGMENTS, false, None, None) else {
             return Ok(false);
         };
-        self.start_compaction(inputs, true, None, None);
+        self.start_compaction(inputs, true, None, None, None);
         Ok(true)
     }
 
@@ -190,7 +194,7 @@ impl Engine {
         let Some(inputs) = self.select_compaction(MIN_SEGMENTS, false, None, Some(tables)) else {
             return Ok(false);
         };
-        self.start_compaction(inputs, true, None, None);
+        self.start_compaction(inputs, true, None, None, None);
         Ok(true)
     }
 
@@ -211,7 +215,7 @@ impl Engine {
         let Some(inputs) = self.select_compaction(MIN_SEGMENTS, false, None, Some(tables)) else {
             return Ok(false);
         };
-        self.start_compaction(inputs, true, Some(lineage.clone()), None);
+        self.start_compaction(inputs, true, Some(lineage.clone()), None, None);
         Ok(true)
     }
 
@@ -266,9 +270,6 @@ impl Engine {
         let Some(first) = inputs.first() else {
             return Ok(false);
         };
-        if inputs.len() == 1 && first.last_sequence == u64::MAX {
-            return Err(Error::SequenceExhausted { table });
-        }
         let partition_start_ms = first.partition_start_ms;
         if inputs
             .iter()
@@ -276,10 +277,34 @@ impl Engine {
         {
             return Ok(false);
         }
+        // 入力を 1 つだけ書き直す場合は、出力に新しい連番を割り当てる。
+        // 入力の連番を使い回すと、元のファイルと名前が重なるためである
+        let output_sequence = if inputs.len() == 1 {
+            let maximum = self
+                .sealed
+                .iter()
+                .filter(|segment| {
+                    segment.table == name && segment.partition_start_ms == partition_start_ms
+                })
+                .map(|segment| segment.last_sequence)
+                .max()
+                .unwrap_or(first.last_sequence);
+            let sequence = maximum
+                .checked_add(1)
+                .ok_or(Error::SequenceExhausted { table })?;
+            // アクティブパーティションでは、次に開くセグメントの連番を出力より後ろへ進める
+            if partition_start_ms == self.active_partition_start_ms {
+                let table = &mut self.tables[index];
+                table.next_sequence = sequence.checked_add(1);
+            }
+            Some(sequence)
+        } else {
+            None
+        };
         self.tables[index].schema = schema.clone();
         // 出力には、ユーザーのカラムに加えてパーティション用のカラムを書く
         let target = super::storage_schema(&schema);
-        self.start_compaction(inputs, true, Some(lineage), Some(target));
+        self.start_compaction(inputs, true, Some(lineage), Some(target), output_sequence);
         Ok(true)
     }
 
@@ -347,7 +372,7 @@ impl Engine {
             self.select_compaction(min_segments.max(MIN_SEGMENTS), true, pending.as_ref(), None)
         {
             // I/O 失敗後の再試行や、選ばれなかった候補の探索に備え、集合は空にしない。
-            self.start_compaction(inputs, false, None, None);
+            self.start_compaction(inputs, false, None, None, None);
         } else {
             // 連番の並びはパーティションをまたがず、時刻が進んでも自動の対象から外れることしか
             // ない。期限切れでパーティションを丸ごと削除しても、他のパーティションの選択には
@@ -370,35 +395,36 @@ impl Engine {
         retain_inputs: bool,
         lineage: Option<BTreeMap<String, (i64, i64)>>,
         target_schema: Option<Schema>,
+        output_sequence: Option<u64>,
     ) {
         let first = inputs
             .first()
             .expect("never fails: a compaction has at least two inputs");
         let generation = self.next_compaction;
         self.next_compaction += 1;
-        let last_sequence = compaction_last_sequence(&inputs);
-        // 単一のセグメントを書き直す場合は、その次の連番までを出力の範囲に含める。
-        // 同じ範囲を使い続けると、次に開くセグメントの連番と重なるため、次の連番を飛ばす
-        if inputs.len() == 1
-            && first.partition_start_ms == self.active_partition_start_ms
-            && let Some(table) = self
-                .tables
-                .iter_mut()
-                .find(|table| table.name == first.table)
-            && table.next_sequence == Some(first.last_sequence.saturating_add(1))
-        {
-            table.next_sequence = Some(first.last_sequence.saturating_add(2));
-        }
-        self.compaction = Some(Compaction {
-            generation,
-            table: first.table.clone(),
-            incomplete_path: partition_path::incomplete_compacted_segment_path(
+        let incomplete_path = match output_sequence {
+            Some(sequence) => partition_path::incomplete_segment_path(
+                &first.table,
+                first.partition_ms,
+                first.partition_start_ms,
+                sequence,
+            ),
+            None => partition_path::incomplete_compacted_segment_path(
                 &first.table,
                 first.partition_ms,
                 first.partition_start_ms,
                 first.sequence,
-                last_sequence,
+                inputs
+                    .last()
+                    .expect("never fails: a compaction has at least one input")
+                    .last_sequence,
             ),
+        };
+        self.compaction = Some(Compaction {
+            generation,
+            table: first.table.clone(),
+            incomplete_path,
+            output_sequence,
             inputs,
             consumed: 0,
             schema: None,
@@ -868,13 +894,24 @@ impl Engine {
             .inputs
             .first()
             .expect("never fails: a compaction has at least two inputs");
+        let sequence = compaction.output_sequence.unwrap_or(first.sequence);
+        let last_sequence = match compaction.output_sequence {
+            Some(sequence) => sequence,
+            None => {
+                compaction
+                    .inputs
+                    .last()
+                    .expect("never fails: a compaction has at least one input")
+                    .last_sequence
+            }
+        };
         let segment = SegmentInfo {
             path: compacted_path(&compaction),
             table: compaction.table.clone(),
             partition_ms: first.partition_ms,
             partition_start_ms: first.partition_start_ms,
-            sequence: first.sequence,
-            last_sequence: compaction_last_sequence(&compaction.inputs),
+            sequence,
+            last_sequence,
             num_bytes: compaction.bytes,
             num_rows: Some(compaction.rows),
         };
@@ -987,27 +1024,24 @@ fn compacted_path(compaction: &Compaction) -> String {
         .inputs
         .first()
         .expect("never fails: a compaction has at least two inputs");
-    partition_path::compacted_segment_path(
-        &compaction.table,
-        first.partition_ms,
-        first.partition_start_ms,
-        first.sequence,
-        compaction_last_sequence(&compaction.inputs),
-    )
-}
-
-/// コンパクションの出力が含む、最後の連番を返す。
-///
-/// 入力が 1 つの場合は、次に開くセグメントの連番と重ならないよう、その次の連番までを
-/// 出力の範囲に含める。
-fn compaction_last_sequence(inputs: &[SegmentInfo]) -> u64 {
-    let last = inputs
-        .last()
-        .expect("never fails: a compaction has at least one input");
-    if inputs.len() == 1 {
-        last.last_sequence.saturating_add(1)
-    } else {
-        last.last_sequence
+    match compaction.output_sequence {
+        Some(sequence) => partition_path::segment_path(
+            &compaction.table,
+            first.partition_ms,
+            first.partition_start_ms,
+            sequence,
+        ),
+        None => partition_path::compacted_segment_path(
+            &compaction.table,
+            first.partition_ms,
+            first.partition_start_ms,
+            first.sequence,
+            compaction
+                .inputs
+                .last()
+                .expect("never fails: a compaction has at least one input")
+                .last_sequence,
+        ),
     }
 }
 

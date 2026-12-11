@@ -148,7 +148,7 @@ fn rewrite_segments_with_schema_fills_added_columns_with_null() {
     let rewritten = storage
         .files
         .iter()
-        .filter(|(candidate, _)| candidate.ends_with(".parquet") && candidate.contains('-'))
+        .filter(|(candidate, _)| candidate.ends_with(".parquet") && *candidate != &paths[0])
         .map(|(_, bytes)| ParquetReader::new(bytes).expect("読める"))
         .next()
         .expect("書き直したファイルがある");
