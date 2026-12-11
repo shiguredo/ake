@@ -69,6 +69,8 @@ await snapshot.close();
 | --- | --- |
 | `table(name, schema)` | テーブルを取得して登録する。登録が成功してから解決する。同じエンジンで登録済みの名前は、カラムの順序と種別を含めて定義が一致するときだけ取得できる。カタログに保存しているスキーマと違う場合は `SchemaMismatchError` でリジェクトする |
 | `jsonTable(name, schema)` | JSON のテキストを行として取り込むテーブルを取得して登録する。登録が成功してから解決する。カタログに保存しているスキーマと違う場合は `SchemaMismatchError` でリジェクトする |
+| `read(table)` | 現在のカタログが参照する行を返す。削除ベクターに記録された行は除く。現時点ではスカラーカラムのテーブルだけを対象にする |
+| `deleteWhere(table, predicate)` | 述語に一致する行を削除し、削除した行数を返す。現時点ではスカラーカラムのテーブルだけを対象にする |
 | `onDropped` | 行を保存できずに捨てたときに呼ばれる関数を設定する |
 | `onCommitError` | 自動コミットや自動保守に失敗したときに呼ばれる関数を設定する。次の周期で再試行する |
 | `onStorageError` | ストレージの I/O に失敗したときに呼ばれる関数を設定する。`name`、`message`、`path` を受け取る。容量不足は `name` が `QuotaExceededError` になる |
@@ -134,6 +136,7 @@ await snapshot.close();
 | `UnpublishedSegmentsError` | 未公開のセグメントがあるため、`compact()` を行えなかった |
 | `SnapshotVersionNotFoundError` | 指定したバージョンのスナップショットをカタログに保持していない |
 | `SchemaMismatchError` | カタログに保存しているスキーマと違うスキーマで、同じテーブルを登録しようとした |
+| `UnsupportedReadError` | `read()` が対応していないテーブルを読もうとした |
 | `UnsupportedIcebergFormatError` | カタログに保存している metadata.json の format version が 3 ではない |
 
 `segments` の各要素 `SegmentInfo` は、`id`、`table`、`partitionMs`、`partitionStartMs`、`sequence`、`lastSequence`、`bytes`、`rows` を持つ。
@@ -153,6 +156,23 @@ await snapshot.close();
 `jsonTable()` が返す `JsonTable` は `appendJson(text)` で JSON のテキストを追加し、`flush()` でエンジンへ送る。JSON テーブルの VARIANT は Iceberg v3 の variant として保存する。
 
 元のストアを閉じ始めた後は、取得済みのテーブルにも追記できない。
+
+### 行の読み取り
+
+`read(table)` は、現在のカタログが参照するデータファイルを読み、削除ベクターに記録された位置の行を除いて返す。
+
+```javascript
+await store.deleteWhere("rtc_stats", (row) => row.kind === "audio");
+const rows = await store.read("rtc_stats");
+// 削除した行は含まれない
+for (const row of rows) {
+  console.log(row);
+}
+```
+
+行はユーザーが定義したカラムだけを持ち、`_row_id` などの内部のカラムは含まない。行の順序は、カタログに記録されたデータファイルの順序と、そのファイル内の行位置の昇順である。削除ベクターを持たないテーブルも同じ API で読める。
+
+現時点ではスカラーカラムのテーブルだけを対象にし、JSON テーブルを読もうとすると `UnsupportedReadError` になる。データファイル 1 つあたり 100 万行、128 MiB を超える場合は、読み取りの上限を超えたことを示すエラーになる。`snapshot()` の `getFile()` は Parquet をそのまま返すため、削除ベクターを適用した行が必要な場合は `read()` を使う。
 
 ## 低レベル `@shiguredo/ake/api`
 

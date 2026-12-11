@@ -11,6 +11,7 @@ export {
   SchemaMismatchError,
   SnapshotOpenError,
   SnapshotVersionNotFoundError,
+  UnsupportedReadError,
   UnpublishedSegmentsError,
 } from "./iceberg/store.ts";
 export { UnsupportedIcebergFormatError } from "./iceberg/encode.ts";

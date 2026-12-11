@@ -45,6 +45,10 @@ export interface PublicAkeTestApi {
   readonly appendRows: (start: number, count: number) => Promise<void>;
   /** 追加した行を確定する */
   readonly commit: () => Promise<void>;
+  /** 指定した ID の行を削除し、削除した行数を返す */
+  readonly deleteRows: (ids: readonly number[]) => Promise<number>;
+  /** 削除を反映した行の ID を昇順に返す */
+  readonly readIds: () => Promise<readonly number[]>;
   /** 公開されているセグメントを返す */
   readonly segments: () => Promise<readonly PublicSegment[]>;
   /** 現在の版の metadata を返す */
@@ -108,6 +112,15 @@ const api: PublicAkeTestApi = {
 
   async commit(): Promise<void> {
     await requireStore().commit();
+  },
+
+  deleteRows(ids): Promise<number> {
+    return requireStore().deleteWhere(TABLE, (row) => ids.includes(Number(row["sequence"])));
+  },
+
+  async readIds(): Promise<readonly number[]> {
+    const rows = await requireStore().read(TABLE);
+    return rows.map((row) => Number(row["sequence"])).toSorted((left, right) => left - right);
   },
 
   async segments(): Promise<readonly PublicSegment[]> {

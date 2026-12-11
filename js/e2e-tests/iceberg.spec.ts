@@ -202,6 +202,7 @@ test("Iceberg の仮想 FS 読み取りを一通り検証する", async ({ page,
 
   const deletionVector = scenarioOf(results, "deletion_vector");
   assertSucceeded(deletionVector);
+  assert.deepEqual(deletionVector.details["readBeforeDelete"], [1, 2, 3, 4, 5]);
   assert.equal(deletionVector.details["deleted"], 2);
   assert.equal(deletionVector.details["repeated"], 0);
   assert.deepEqual(deletionVector.details["afterDelete"], {
@@ -209,12 +210,15 @@ test("Iceberg の仮想 FS 読み取りを一通り検証する", async ({ page,
     total: 9,
     deleteFiles: 2,
   });
+  assert.deepEqual(deletionVector.details["readAfterDelete"], [1, 3, 5]);
   // 追記後も削除ベクターが引き継がれ、削除済みの行は戻らない
   assert.deepEqual(deletionVector.details["afterAppend"], {
     count: 4,
     total: 15,
     deleteFiles: 2,
   });
+  assert.deepEqual(deletionVector.details["readAfterAppend"], [1, 3, 5, 6]);
+  assert.deepEqual(deletionVector.details["readAfterReopen"], [1, 3, 5, 6]);
   // 削除ベクターがある間は、コンパクションを拒否する
   assert.match(String(deletionVector.details["compactionError"]), /deletion vectors/u);
 

@@ -76,3 +76,29 @@ test("公開 API で行を保存し、Iceberg と Parquet として読み取れ�
   await page.evaluate(() => window.publicAkeTest.close());
   await page.evaluate((name) => window.publicAkeTest.destroy(name), directory);
 });
+
+test("公開 API で削除した行を読み取りから除外する", async ({ page }) => {
+  const directory = storeDirectory("public-delete");
+  await openPage(page);
+
+  await page.evaluate((options) => window.publicAkeTest.openStore(options), {
+    directory,
+    partitionMs: 60_000,
+  });
+  await page.evaluate(() => window.publicAkeTest.appendRows(1, 5));
+  await page.evaluate(() => window.publicAkeTest.commit());
+
+  assert.deepEqual(await page.evaluate(() => window.publicAkeTest.readIds()), [1, 2, 3, 4, 5]);
+  assert.equal(await page.evaluate(() => window.publicAkeTest.deleteRows([2, 4])), 2);
+  assert.deepEqual(await page.evaluate(() => window.publicAkeTest.readIds()), [1, 3, 5]);
+
+  // 開き直しても、カタログの削除ベクターが読み取りに適用される
+  await page.evaluate(() => window.publicAkeTest.close());
+  await page.evaluate((options) => window.publicAkeTest.openStore(options), {
+    directory,
+    partitionMs: 60_000,
+  });
+  assert.deepEqual(await page.evaluate(() => window.publicAkeTest.readIds()), [1, 3, 5]);
+  await page.evaluate(() => window.publicAkeTest.close());
+  await page.evaluate((name) => window.publicAkeTest.destroy(name), directory);
+});

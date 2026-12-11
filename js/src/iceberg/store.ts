@@ -12,6 +12,9 @@
 //
 // すべての書き込みをこのクラス経由で行うこと。
 
+// カタログ、削除、読み取り、保持を 1 か所で調停するため、依存が多くなる
+// oxlint-disable import/max-dependencies
+
 // 状態に応じて呼び出し側が判別できるエラーを、このモジュールで一緒に公開する。
 // ストアの状態に依存するエラーであり、分けると利用者と実装の両方で行き来が必要になる。
 // oxlint-disable max-classes-per-file
@@ -35,6 +38,7 @@ import {
 } from "./export.ts";
 import type { IcebergFieldDefinition } from "./export.ts";
 import { destroyIcebergStorage, gcOrphanParquet } from "./gc.ts";
+import { readTableRows } from "./read.ts";
 import {
   expiryCutoffOf,
   normalizeIcebergRetention,
@@ -129,6 +133,18 @@ export class CompactionWithDeletionVectorsError extends Error {
 
   constructor(table: string) {
     super(`compaction is not supported for a table with deletion vectors: table=${table}`);
+    this.table = table;
+  }
+}
+
+/** 行の読み取りに対応していないテーブル */
+export class UnsupportedReadError extends Error {
+  /** 読み取ろうとしたテーブル */
+  readonly table: string;
+
+  constructor(table: string) {
+    super(`read is not supported for this table: table=${table}`);
+    this.name = "UnsupportedReadError";
     this.table = table;
   }
 }
@@ -1056,6 +1072,46 @@ export class IcebergStore {
       return result;
     } finally {
       await release();
+    }
+  }
+
+  /**
+   * 登録したテーブルの行を読む
+   *
+   * 現在のカタログが参照するデータファイルを読み、削除ベクターに記録された位置の行を
+   * 除いて返す。削除ベクターを適用するのはこの API であり、`snapshot()` の
+   * `getFile()` が返す Parquet には削除済みの行も含まれる。
+   *
+   * 現時点ではスカラーカラムのテーブルだけを対象にする。JSON テーブルは
+   * `UnsupportedReadError` で拒否する。
+   */
+  async read(tableName: string): Promise<readonly Readonly<Record<string, unknown>>[]> {
+    if (this.#closed) {
+      throw new Error("store is closed");
+    }
+    const registered = this.#tables.get(tableName);
+    if (registered === undefined) {
+      throw new Error(`table is not registered: table=${tableName}`);
+    }
+    if (registered.kind !== "scalar") {
+      throw new UnsupportedReadError(tableName);
+    }
+    const snapshot = await this.snapshot();
+    try {
+      const record = snapshot.records.get(tableName);
+      if (record === undefined) {
+        return [];
+      }
+      return await readTableRows({
+        table: tableName,
+        segments: snapshot.segments,
+        getFile: snapshot.getFile,
+        dataFiles: record.dataFiles,
+        deleteFiles: record.deleteFiles ?? [],
+        fields: fieldsOf(registered.schema),
+      });
+    } finally {
+      await snapshot.close();
     }
   }
 

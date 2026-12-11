@@ -120,6 +120,11 @@ function readNumber(row: unknown, column: string): number {
   throw new Error(`unexpected numeric value: column=${column}, value=${String(value)}`);
 }
 
+/** 読み取った行から、ID を昇順に取り出す */
+function idsOf(rows: readonly Readonly<Record<string, unknown>>[]): number[] {
+  return rows.map((row) => Number(row["id"])).toSorted((left, right) => left - right);
+}
+
 /** Arrow の行から、整数のカラムを文字列として読む */
 function readIntegerString(row: unknown, column: string): string {
   const value = readValue(row, column);
@@ -1474,6 +1479,7 @@ async function deletionVectorScenario(): Promise<Record<string, unknown>> {
       table.append({ id: index, value: index, name: `row${index}` });
       await store.commit();
     }
+    const readBeforeDelete = idsOf(await store.read(BASIC_TABLE));
     const deleted = await store.deleteWhere(
       BASIC_TABLE,
       (row) => Number(row["id"]) === 2 || Number(row["id"]) === 4,
@@ -1522,20 +1528,40 @@ async function deletionVectorScenario(): Promise<Record<string, unknown>> {
     };
 
     const afterDelete = await query();
+    const readAfterDelete = idsOf(await store.read(BASIC_TABLE));
     table.append({ id: 6, value: 6, name: "row6" });
     await store.commit();
     const afterAppend = await query();
+    const readAfterAppend = idsOf(await store.read(BASIC_TABLE));
     let compactionError = "";
     try {
       await store.compact();
     } catch (error) {
       compactionError = errorMessage(error);
     }
+    // 削除ベクターがカタログに残っていれば、開き直しても削除済みの行は読めない
+    await store.close();
+    const reopened = await IcebergStore.open({
+      directory,
+      catalogName,
+      autoCommitIntervalMs: 0,
+    });
+    let readAfterReopen: number[];
+    try {
+      await reopened.table(BASIC_TABLE, BASIC_SCHEMA);
+      readAfterReopen = idsOf(await reopened.read(BASIC_TABLE));
+    } finally {
+      await reopened.close();
+    }
     return {
       deleted,
       repeated,
+      readBeforeDelete,
       afterDelete,
+      readAfterDelete,
       afterAppend,
+      readAfterAppend,
+      readAfterReopen,
       compactionError,
     };
   } finally {

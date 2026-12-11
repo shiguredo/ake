@@ -1,13 +1,13 @@
 // 述語に一致する行を探し、Iceberg v3 の削除ベクターを書き出す。
 
 import { readParquetColumns } from "../api/parquet.ts";
-import type { ParquetColumnData } from "../api/parquet.ts";
 import type { FieldDefinition } from "../schema.ts";
 import { parseSealedSegmentPath } from "../segment-path.ts";
 import type { Snapshot, SegmentInfo } from "../store.ts";
 import type { CatalogDataFile, CatalogDeleteFile } from "./catalog.ts";
 import { writeIcebergFile } from "./export.ts";
 import { buildPuffinDeletionVectors } from "./puffin.ts";
+import { rowAt } from "./rows.ts";
 
 /** 行の削除を調べる入力 */
 export interface DeletionScanInput {
@@ -31,48 +31,6 @@ export interface DeletionScan {
   readonly affected: ReadonlyMap<string, ReadonlySet<string>>;
   /** 新しく削除する行数 */
   readonly newlyDeleted: number;
-}
-
-/** Parquet のカラムから、指定した位置の値を取り出す */
-function columnValueAt(column: ParquetColumnData | undefined, position: number): unknown {
-  if (column === undefined) {
-    return undefined;
-  }
-  if (column.validity !== undefined && column.validity[position] === 0) {
-    return undefined;
-  }
-  switch (column.type) {
-    case "boolean": {
-      return column.values[position] !== 0;
-    }
-    case "int32":
-    case "float32":
-    case "float64":
-    case "string": {
-      return column.values[position];
-    }
-    case "int64":
-    case "timestamp":
-    case "binary": {
-      return column.values[position];
-    }
-    default: {
-      return undefined;
-    }
-  }
-}
-
-/** Parquet の行を、ユーザーのカラム名を持つオブジェクトにする */
-function rowAt(
-  columns: ReadonlyMap<string, ParquetColumnData>,
-  fields: readonly FieldDefinition[],
-  position: number,
-): Record<string, unknown> {
-  const row: Record<string, unknown> = {};
-  for (const field of fields) {
-    row[field.name] = columnValueAt(columns.get(field.name), position);
-  }
-  return row;
 }
 
 /** データファイル 1 つを読み、述語に一致する新しい位置を返す */
