@@ -63,14 +63,28 @@ async function readDataFile(
 export async function readTableRows(
   input: ReadTableInput,
 ): Promise<readonly Readonly<Record<string, unknown>>[]> {
-  const deletedByFile = await readDeletionPositions(input.directory, input.deleteFiles);
   const rows: Readonly<Record<string, unknown>>[] = [];
+  for await (const row of iterateTableRows(input)) {
+    rows.push(row);
+  }
+  return rows;
+}
+
+/**
+ * カタログが参照するデータファイルを、1 ファイルずつ読む
+ *
+ * すべての行をメモリに載せない。ファイルの境界で待つため、読み取り中にファイルが
+ * 削除されても、次に読むファイルから取り直せる。
+ */
+export async function* iterateTableRows(
+  input: ReadTableInput,
+): AsyncGenerator<Readonly<Record<string, unknown>>> {
+  const deletedByFile = await readDeletionPositions(input.directory, input.deleteFiles);
   for (const dataFile of input.dataFiles) {
     const deleted = deletedByFile.get(dataFile.relativePath) ?? new Set<string>();
     const fileRows = await readDataFile(input, dataFile, deleted);
     for (const row of fileRows) {
-      rows.push(row);
+      yield row;
     }
   }
-  return rows;
 }

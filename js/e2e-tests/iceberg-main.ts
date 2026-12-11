@@ -1585,6 +1585,10 @@ async function deletionVectorScenario(): Promise<Record<string, unknown>> {
     await store.commit();
     const afterAppend = await query();
     const readAfterAppend = idsOf(await store.read(BASIC_TABLE));
+    const streamedIds: number[] = [];
+    for await (const row of store.readStream(BASIC_TABLE)) {
+      streamedIds.push(Number(row["id"]));
+    }
 
     // 削除の後の時刻を指定すると、その時点の削除ベクター付きの版を DuckDB で読める
     const oldSnapshot = await store.icebergSnapshotAt(timeAfterDelete);
@@ -1647,6 +1651,7 @@ async function deletionVectorScenario(): Promise<Record<string, unknown>> {
       readAfterDelete,
       afterAppend,
       readAfterAppend,
+      streamedIds,
       compacted,
       afterCompact,
       readAfterCompact,

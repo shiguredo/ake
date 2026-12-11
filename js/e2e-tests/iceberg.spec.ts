@@ -246,6 +246,8 @@ test("Iceberg の仮想 FS 読み取りを一通り検証する", async ({ page,
     deleteFiles: 2,
   });
   assert.deepEqual(deletionVector.details["readAfterAppend"], [1, 3, 5, 6]);
+  // ストリーミングでも、削除ベクターを適用した同じ行が返る
+  assert.deepEqual(deletionVector.details["streamedIds"], [1, 3, 5, 6]);
   assert.deepEqual(deletionVector.details["readAfterReopen"], [1, 3, 5, 6]);
   // 削除の後の時刻を指定すると、その時点の削除ベクター付きの版を DuckDB で読める
   assert.equal(deletionVector.details["oldSnapshotCount"], 3);

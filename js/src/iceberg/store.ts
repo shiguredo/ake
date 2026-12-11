@@ -23,7 +23,7 @@ import { jsonColumnsOf } from "../json.ts";
 import type { JsonSchema, JsonTable } from "../json.ts";
 import { acquireReadLock, acquireWriteLock, catalogLockName } from "../lock.ts";
 import { fieldsOf } from "../schema.ts";
-import type { Schema } from "../schema.ts";
+import type { FieldDefinition, Schema } from "../schema.ts";
 import { parseSealedSegmentPath } from "../segment-path.ts";
 import { Store, openConfiguredStore } from "../store.ts";
 import type { DroppedRows, SegmentInfo, Snapshot, StorageFailure, StoreOptions } from "../store.ts";
@@ -43,7 +43,7 @@ import {
 import type { IcebergFieldDefinition } from "./export.ts";
 import { destroyIcebergStorage, gcOrphanFiles } from "./gc.ts";
 import { readDeletionPositions } from "./positions.ts";
-import { readTableRows } from "./read.ts";
+import { iterateTableRows, readTableRows } from "./read.ts";
 import {
   expiryCutoffOf,
   normalizeIcebergRetention,
@@ -1303,6 +1303,51 @@ export class IcebergStore {
         fields: fieldsOf(registered.schema),
       });
     });
+  }
+
+  /**
+   * 行を 1 つずつ読む
+   *
+   * `read()` と違い、すべての行をメモリに載せない。反復している間はスナップショットを
+   * 開いたままにするため、`for await` を抜けるとスナップショットを閉じる。
+   */
+  readStream(tableName: string): AsyncIterable<Readonly<Record<string, unknown>>> {
+    if (this.#closed) {
+      throw new Error("store is closed");
+    }
+    const registered = this.#tables.get(tableName);
+    if (registered === undefined) {
+      throw new Error(`table is not registered: table=${tableName}`);
+    }
+    if (registered.kind !== "scalar") {
+      throw new UnsupportedReadError(tableName);
+    }
+    return this.#readStream(tableName, fieldsOf(registered.schema));
+  }
+
+  /** スナップショットを開いたまま、行を 1 ファイルずつ返す */
+  async *#readStream(
+    tableName: string,
+    fields: readonly FieldDefinition[],
+  ): AsyncGenerator<Readonly<Record<string, unknown>>> {
+    const snapshot = await this.icebergSnapshot();
+    try {
+      const record = snapshot.records.get(tableName);
+      if (record === undefined) {
+        return;
+      }
+      yield* iterateTableRows({
+        directory: this.#directory,
+        table: tableName,
+        segments: snapshot.segments,
+        getFile: snapshot.getFile,
+        dataFiles: record.dataFiles,
+        deleteFiles: record.deleteFiles ?? [],
+        fields,
+      });
+    } finally {
+      await snapshot.close();
+    }
   }
 
   /**
