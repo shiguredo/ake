@@ -6,7 +6,7 @@
 import { readParquetColumns } from "../api/parquet.ts";
 import type { FieldDefinition } from "../schema.ts";
 import type { Snapshot, SegmentInfo } from "../store.ts";
-import type { CatalogDataFile, CatalogDeleteFile } from "./catalog.ts";
+import type { IcebergCatalogDataFile, IcebergCatalogDeleteFile } from "./catalog.ts";
 import { segmentRelativePathOf } from "./export.ts";
 import { readDeletionPositions } from "./positions.ts";
 import { rowAt } from "./rows.ts";
@@ -22,9 +22,9 @@ export interface ReadTableInput {
   /** セグメントのファイルを取得する */
   readonly getFile: Snapshot["getFile"];
   /** 現在のカタログが参照するデータファイル */
-  readonly dataFiles: readonly CatalogDataFile[];
+  readonly dataFiles: readonly IcebergCatalogDataFile[];
   /** 現在のカタログが参照する削除ファイル */
-  readonly deleteFiles: readonly CatalogDeleteFile[];
+  readonly deleteFiles: readonly IcebergCatalogDeleteFile[];
   /** ユーザーのカラム定義 */
   readonly fields: readonly FieldDefinition[];
 }
@@ -32,7 +32,7 @@ export interface ReadTableInput {
 /** 1 つのデータファイルを読み、削除済みの位置を除いた行を返す */
 async function readDataFile(
   input: ReadTableInput,
-  dataFile: CatalogDataFile,
+  dataFile: IcebergCatalogDataFile,
   deleted: ReadonlySet<string>,
 ): Promise<readonly Readonly<Record<string, unknown>>[]> {
   const segment = input.segments.find(

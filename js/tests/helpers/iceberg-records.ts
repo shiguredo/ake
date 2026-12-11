@@ -10,8 +10,8 @@ import { readFile } from "node:fs/promises";
 import { assert } from "vite-plus/test";
 
 import { EngineRunner } from "../../src/engine.ts";
-import { toCatalogRecord } from "../../src/iceberg/catalog.ts";
-import type { CatalogDataFile, CatalogRecord } from "../../src/iceberg/catalog.ts";
+import { toIcebergCatalogRecord } from "../../src/iceberg/catalog.ts";
+import type { IcebergCatalogDataFile, IcebergCatalogRecord } from "../../src/iceberg/catalog.ts";
 import { buildIcebergTable } from "../../src/iceberg/export.ts";
 import type { Schema } from "../../src/schema.ts";
 import { MemoryStorage } from "../../src/storage/memory.ts";
@@ -64,7 +64,7 @@ function columnsOf(ids: readonly number[]) {
 }
 
 /** 2 つのパーティションに 1 ファイルずつ書いた、実際のカタログレコードを作る */
-export async function buildTwoPartitionRecord(nextRowId = 0n): Promise<CatalogRecord> {
+export async function buildTwoPartitionRecord(nextRowId = 0n): Promise<IcebergCatalogRecord> {
   const storage = new MemoryStorage();
   const { runner } = await EngineRunner.start(await loadWasm(), storage, options(), {
     onSegmentFailed: (path) => {
@@ -132,11 +132,11 @@ export async function buildTwoPartitionRecord(nextRowId = 0n): Promise<CatalogRe
     version: 1,
     nextRowId,
   });
-  return toCatalogRecord(built);
+  return toIcebergCatalogRecord(built);
 }
 
 /** カタログレコードのデータファイルを、相対パスの昇順で返す */
-export function dataFilesOf(record: CatalogRecord): readonly CatalogDataFile[] {
+export function dataFilesOf(record: IcebergCatalogRecord): readonly IcebergCatalogDataFile[] {
   return record.dataFiles.toSorted((left, right) =>
     left.relativePath < right.relativePath ? -1 : 1,
   );
@@ -168,7 +168,7 @@ export function readMetadata(bytes: Uint8Array): Record<string, unknown> {
 
 /** カタログのデータファイルから、必須の数値を取り出す */
 export function numberFieldOf(
-  file: CatalogDataFile,
+  file: IcebergCatalogDataFile,
   key: "addedSnapshotId" | "dataSequenceNumber",
 ): number {
   const value = file[key];
@@ -179,7 +179,7 @@ export function numberFieldOf(
 }
 
 /** カタログのデータファイルから、必須の文字列を取り出す */
-export function firstRowIdOf(file: CatalogDataFile): string {
+export function firstRowIdOf(file: IcebergCatalogDataFile): string {
   const value = file.firstRowId;
   if (value === undefined) {
     assert.fail(`firstRowId が無い: relativePath=${file.relativePath}`);

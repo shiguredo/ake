@@ -9,10 +9,10 @@ import type { Schema } from "../schema.ts";
 import type { SegmentInfo, Snapshot } from "../store.ts";
 import { fromCatalogStatistics, toCatalogStatistics } from "./catalog.ts";
 import type {
-  CatalogDataFile,
-  CatalogRecord,
+  IcebergCatalogDataFile,
+  IcebergCatalogRecord,
   ManifestColumnStatistics,
-  CatalogDeleteFile,
+  IcebergCatalogDeleteFile,
 } from "./catalog.ts";
 import { encodeIcebergSnapshot, fieldsForJson, originOf } from "./encode.ts";
 import type { FileForEncoding, IcebergFieldDefinition, ReplacedFileTotals } from "./encode.ts";
@@ -47,9 +47,9 @@ interface BuildOptions {
   /** 置き換えで削除したデータファイルの概要 */
   readonly deleted?: ReplacedFileTotals;
   /** 置き換えで外した、以前のカタログのデータファイル */
-  readonly deletedFiles?: readonly CatalogDataFile[];
+  readonly deletedFiles?: readonly IcebergCatalogDataFile[];
   /** このスナップショットで追加する削除ベクター */
-  readonly deleteFiles?: readonly CatalogDeleteFile[];
+  readonly deleteFiles?: readonly IcebergCatalogDeleteFile[];
 }
 
 /** スカラーカラムのテーブルの metadata を組み立てるときに渡す内容 */
@@ -117,7 +117,7 @@ export interface IcebergTableData {
   /** 削除 manifest の内容。削除ベクターが無い場合はない */
   readonly deleteManifestBytes?: Uint8Array;
   /** このスナップショットの削除ベクター */
-  readonly deleteFiles?: readonly CatalogDeleteFile[];
+  readonly deleteFiles?: readonly IcebergCatalogDeleteFile[];
   /** データファイルの一覧。連番の昇順に並ぶ */
   readonly dataFiles: readonly IcebergDataFile[];
 }
@@ -227,7 +227,7 @@ export interface DataFileOrigin {
 }
 
 /** カタログから既存ファイルの情報を復元する */
-function previousFilesOf(record: CatalogRecord): Map<string, DataFileOrigin> {
+function previousFilesOf(record: IcebergCatalogRecord): Map<string, DataFileOrigin> {
   const files = new Map<string, DataFileOrigin>();
   for (const file of record.dataFiles) {
     if (file.addedSnapshotId !== undefined && file.dataSequenceNumber !== undefined) {
@@ -249,8 +249,8 @@ function previousFilesOf(record: CatalogRecord): Map<string, DataFileOrigin> {
 /** IndexedDB への公開に使う版の情報を加えた組み立てオプション */
 interface BuildFromFieldsOptions extends BuildOptions {
   readonly fields: readonly IcebergFieldDefinition[];
-  readonly previous?: CatalogRecord;
-  readonly retained?: readonly CatalogRecord[];
+  readonly previous?: IcebergCatalogRecord;
+  readonly retained?: readonly IcebergCatalogRecord[];
 }
 
 /** File と、Rust へ渡す確定済みの情報を組み合わせる */
@@ -431,10 +431,10 @@ export async function buildIcebergFromFields(
 
 /** 現行版からパーティションを除き、Parquet を開かずに公開用の新しい版を作る */
 export async function buildDeleteSnapshot(
-  record: CatalogRecord,
+  record: IcebergCatalogRecord,
   removedPaths: ReadonlySet<string>,
-  retained: readonly CatalogRecord[] = [],
-): Promise<CatalogRecord> {
+  retained: readonly IcebergCatalogRecord[] = [],
+): Promise<IcebergCatalogRecord> {
   const remaining = record.dataFiles.filter((file) => !removedPaths.has(file.relativePath));
   if (removedPaths.size === 0 || record.dataFiles.length - remaining.length !== removedPaths.size) {
     throw new Error(
@@ -512,13 +512,13 @@ export function buildIcebergJsonTable(options: BuildIcebergJsonOptions): Promise
 
 /** 削除した版に残るファイルを、新しい来歴でカタログの形に組み直す */
 function liveCatalogFileOf(
-  file: CatalogDataFile,
+  file: IcebergCatalogDataFile,
   origin: {
     readonly firstRowId: bigint;
     readonly addedSnapshotId: number;
     readonly dataSequenceNumber: number;
   },
-): CatalogDataFile {
+): IcebergCatalogDataFile {
   return {
     path: file.path,
     relativePath: file.relativePath,

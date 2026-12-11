@@ -12,8 +12,8 @@
 import type { CompactionResult, JsonSchema, Schema, Table } from "@shiguredo/ake";
 import {
   SchemaMismatchError,
-  SnapshotOpenError,
-  SnapshotVersionNotFoundError,
+  IcebergSnapshotOpenError,
+  IcebergSnapshotVersionNotFoundError,
   Store as PublicStore,
 } from "@shiguredo/ake";
 import {
@@ -23,8 +23,8 @@ import {
 } from "@shiguredo/ake/api";
 import type { IcebergTableData } from "@shiguredo/ake/api";
 
-import { openCatalog, toCatalogRecord } from "../src/iceberg/catalog.ts";
-import type { CatalogRecord } from "../src/iceberg/catalog.ts";
+import { openCatalog, toIcebergCatalogRecord } from "../src/iceberg/catalog.ts";
+import type { IcebergCatalogRecord } from "../src/iceberg/catalog.ts";
 import { IcebergStore } from "../src/iceberg/store.ts";
 import { fieldsOf } from "../src/schema.ts";
 import { Store, openConfiguredStore } from "../src/store.ts";
@@ -167,7 +167,7 @@ async function commitWhenIdle(store: IcebergStore): Promise<void> {
       await store.commit();
       return;
     } catch (error) {
-      if (!(error instanceof SnapshotOpenError)) {
+      if (!(error instanceof IcebergSnapshotOpenError)) {
         throw error;
       }
       await sleep(50);
@@ -184,7 +184,7 @@ async function compactWhenIdle(store: IcebergStore): Promise<CompactionResult> {
     try {
       return await store.compact();
     } catch (error) {
-      if (!(error instanceof SnapshotOpenError)) {
+      if (!(error instanceof IcebergSnapshotOpenError)) {
         throw error;
       }
       await sleep(50);
@@ -194,10 +194,13 @@ async function compactWhenIdle(store: IcebergStore): Promise<CompactionResult> {
 }
 
 /** 組み立てた Iceberg テーブルを IndexedDB に公開し、読み戻す */
-async function publishAndLoad(directory: string, built: IcebergTableData): Promise<CatalogRecord> {
+async function publishAndLoad(
+  directory: string,
+  built: IcebergTableData,
+): Promise<IcebergCatalogRecord> {
   const catalog = await openCatalog(catalogNameOf(directory));
   try {
-    await catalog.publish(toCatalogRecord(built));
+    await catalog.publish(toIcebergCatalogRecord(built));
     const record = await catalog.load(built.tablePath.split("/").at(-1) ?? "");
     if (record === undefined) {
       throw new Error(`catalog record is missing: table=${built.tablePath}`);
@@ -210,7 +213,7 @@ async function publishAndLoad(directory: string, built: IcebergTableData): Promi
 
 /** Iceberg のテーブルを仮想 FS に登録して、集計を 1 つ実行する */
 async function queryRecord(
-  record: CatalogRecord,
+  record: IcebergCatalogRecord,
   files: readonly File[],
   select: string,
   deleteFiles: readonly { readonly path: string; readonly file: File }[] = [],
@@ -431,7 +434,10 @@ async function multiTableScenario(): Promise<Record<string, unknown>> {
     const records = await (async () => {
       const catalog = await openCatalog(catalogNameOf(directory));
       try {
-        await catalog.publishMany([toCatalogRecord(builtEvents), toCatalogRecord(builtMetrics)]);
+        await catalog.publishMany([
+          toIcebergCatalogRecord(builtEvents),
+          toIcebergCatalogRecord(builtMetrics),
+        ]);
         const eventsRecord = await catalog.load(BASIC_TABLE);
         const metricsRecord = await catalog.load(METRICS_TABLE);
         if (eventsRecord === undefined || metricsRecord === undefined) {
@@ -532,7 +538,7 @@ async function compactionWithoutLeaseScenario(): Promise<Record<string, unknown>
     const catalog = await openCatalog(catalogNameOf(directory));
     const duckdb = new DuckDbIceberg();
     try {
-      await catalog.publish(toCatalogRecord(builtV1));
+      await catalog.publish(toIcebergCatalogRecord(builtV1));
       const recordV1 = await catalog.load(BASIC_TABLE);
       if (recordV1 === undefined) {
         throw new Error("catalog record v1 is missing");
@@ -580,7 +586,7 @@ async function compactionWithoutLeaseScenario(): Promise<Record<string, unknown>
         snapshot: snapshotAfter,
         version: 2,
       });
-      await catalog.publish(toCatalogRecord(builtV2));
+      await catalog.publish(toIcebergCatalogRecord(builtV2));
       const recordV2 = await catalog.load(BASIC_TABLE);
       if (recordV2 === undefined) {
         throw new Error("catalog record v2 is missing");
@@ -654,7 +660,7 @@ async function compactionWithLeaseScenario(): Promise<Record<string, unknown>> {
     const catalog = await openCatalog(catalogNameOf(directory));
     const duckdb = new DuckDbIceberg();
     try {
-      await catalog.publish(toCatalogRecord(builtV1));
+      await catalog.publish(toIcebergCatalogRecord(builtV1));
       const recordV1 = await catalog.load(BASIC_TABLE);
       if (recordV1 === undefined) {
         throw new Error("catalog record v1 is missing");
@@ -720,7 +726,7 @@ async function compactionWithLeaseScenario(): Promise<Record<string, unknown>> {
         snapshot: snapshotAfter,
         version: 2,
       });
-      await catalog.publish(toCatalogRecord(builtV2));
+      await catalog.publish(toIcebergCatalogRecord(builtV2));
       const recordV2 = await catalog.load(BASIC_TABLE);
       if (recordV2 === undefined) {
         throw new Error("catalog record v2 is missing");
@@ -772,7 +778,7 @@ async function compactionWithLeaseScenario(): Promise<Record<string, unknown>> {
  */
 async function crashAndGcScenario(): Promise<Record<string, unknown>> {
   const directory = newDirectory("gc");
-  let record: CatalogRecord | undefined;
+  let record: IcebergCatalogRecord | undefined;
   let segmentsBeforeGc = 0;
   const store = await Store.open({ directory });
   try {
@@ -1148,7 +1154,7 @@ async function formatGapsScenario(): Promise<Record<string, unknown>> {
     if (dataFile === undefined) {
       throw new Error("data file is missing");
     }
-    const record = toCatalogRecord(built);
+    const record = toIcebergCatalogRecord(built);
     const duckdb = new DuckDbIceberg();
     await duckdb.open();
     try {
@@ -1228,7 +1234,7 @@ async function crashGcOpenScenario(): Promise<Record<string, unknown>> {
         snapshot,
         version: 1,
       });
-      await catalog.publish(toCatalogRecord(built));
+      await catalog.publish(toIcebergCatalogRecord(built));
       await snapshot.close();
 
       // このコミットは OPFS にだけ書き、カタログには公開しない
@@ -1245,10 +1251,14 @@ async function crashGcOpenScenario(): Promise<Record<string, unknown>> {
   const beforeOpenFiles = await listOpfsFiles(directory);
   const filesBeforeOpen = beforeOpenFiles.filter((file) => file.path.endsWith(".parquet")).length;
 
-  const icebergStore = await IcebergStore.open({ directory, catalogName, autoCommitIntervalMs: 0 });
+  const icebergStore = await IcebergStore.open({
+    directory,
+    icebergCatalogName: catalogName,
+    autoCommitIntervalMs: 0,
+  });
   try {
     await icebergStore.table(BASIC_TABLE, BASIC_SCHEMA);
-    const snapshot = await icebergStore.snapshot();
+    const snapshot = await icebergStore.icebergSnapshot();
     const segments = snapshot.segments.length;
     const afterOpenFiles = await listOpfsFiles(directory);
     const filesAfterOpen = afterOpenFiles.filter((file) => file.path.endsWith(".parquet")).length;
@@ -1298,7 +1308,11 @@ async function crashGcOpenScenario(): Promise<Record<string, unknown>> {
 async function jsonVariantScenario(): Promise<Record<string, unknown>> {
   const directory = newDirectory("json-variant");
   const catalogName = catalogNameOf(directory);
-  const store = await IcebergStore.open({ directory, catalogName, autoCommitIntervalMs: 0 });
+  const store = await IcebergStore.open({
+    directory,
+    icebergCatalogName: catalogName,
+    autoCommitIntervalMs: 0,
+  });
   try {
     const table = await store.jsonTable(JSON_TABLE, JSON_SCHEMA);
     table.appendJson('{"time":"2026-12-01T00:00:00Z","status":200,"path":"/a"}');
@@ -1310,7 +1324,7 @@ async function jsonVariantScenario(): Promise<Record<string, unknown>> {
     // 同じ述語をもう一度適用しても、新しく削除する行はない
     const repeated = await store.deleteWhere(JSON_TABLE, (row) => Number(row["status"]) === 200);
 
-    const snapshot = await store.snapshot();
+    const snapshot = await store.icebergSnapshot();
     const segments = snapshot.segments.length;
     const catalog = await openCatalog(catalogName);
     try {
@@ -1380,7 +1394,11 @@ async function jsonVariantScenario(): Promise<Record<string, unknown>> {
 async function largeRandomScenario(): Promise<Record<string, unknown>> {
   const directory = newDirectory("large-random");
   const catalogName = catalogNameOf(directory);
-  const store = await IcebergStore.open({ directory, catalogName, autoCommitIntervalMs: 0 });
+  const store = await IcebergStore.open({
+    directory,
+    icebergCatalogName: catalogName,
+    autoCommitIntervalMs: 0,
+  });
   try {
     const table = await store.table(RANDOM_TABLE, RANDOM_SCHEMA);
     const ingestStart = performance.now();
@@ -1399,7 +1417,7 @@ async function largeRandomScenario(): Promise<Record<string, unknown>> {
     }
     const ingestMs = performance.now() - ingestStart;
 
-    const snapshot = await store.snapshot();
+    const snapshot = await store.icebergSnapshot();
     const segments = snapshot.segments.length;
     const catalog = await openCatalog(catalogName);
     try {
@@ -1496,7 +1514,11 @@ async function largeRandomScenario(): Promise<Record<string, unknown>> {
 async function deletionVectorScenario(): Promise<Record<string, unknown>> {
   const directory = newDirectory("deletion-vector");
   const catalogName = catalogNameOf(directory);
-  const store = await IcebergStore.open({ directory, catalogName, autoCommitIntervalMs: 0 });
+  const store = await IcebergStore.open({
+    directory,
+    icebergCatalogName: catalogName,
+    autoCommitIntervalMs: 0,
+  });
   try {
     const table = await store.table(BASIC_TABLE, BASIC_SCHEMA);
     for (let index = 1; index <= 5; index += 1) {
@@ -1514,7 +1536,7 @@ async function deletionVectorScenario(): Promise<Record<string, unknown>> {
     );
 
     const query = async (): Promise<{ count: number; total: number; deleteFiles: number }> => {
-      const snapshot = await store.snapshot();
+      const snapshot = await store.icebergSnapshot();
       try {
         const record = snapshot.records.get(BASIC_TABLE);
         if (record === undefined) {
@@ -1565,7 +1587,7 @@ async function deletionVectorScenario(): Promise<Record<string, unknown>> {
     await store.close();
     const reopened = await IcebergStore.open({
       directory,
-      catalogName,
+      icebergCatalogName: catalogName,
       autoCommitIntervalMs: 0,
     });
     let readAfterReopen: number[];
@@ -1604,7 +1626,7 @@ async function deletionGcScenario(): Promise<Record<string, unknown>> {
   const store = await IcebergStore.open({
     directory,
     autoCommitIntervalMs: 0,
-    snapshotRetentionCount: 1,
+    icebergSnapshotRetentionCount: 1,
   });
   try {
     const table = await store.table(BASIC_TABLE, BASIC_SCHEMA);
@@ -1618,7 +1640,7 @@ async function deletionGcScenario(): Promise<Record<string, unknown>> {
     );
     await store.compact();
     const rows = await store.read(BASIC_TABLE);
-    const snapshot = await store.snapshot();
+    const snapshot = await store.icebergSnapshot();
     let catalogDeleteFiles: number;
     try {
       catalogDeleteFiles = snapshot.records.get(BASIC_TABLE)?.deleteFiles?.length ?? 0;
@@ -1639,7 +1661,7 @@ async function deletionGcScenario(): Promise<Record<string, unknown>> {
     const reopened = await IcebergStore.open({
       directory,
       autoCommitIntervalMs: 0,
-      snapshotRetentionCount: 1,
+      icebergSnapshotRetentionCount: 1,
     });
     try {
       await reopened.table(BASIC_TABLE, BASIC_SCHEMA);
@@ -1665,7 +1687,11 @@ async function deletionGcScenario(): Promise<Record<string, unknown>> {
 async function catalogCompactionScenario(): Promise<Record<string, unknown>> {
   const directory = newDirectory("catalog-compaction");
   const catalogName = catalogNameOf(directory);
-  const store = await IcebergStore.open({ directory, catalogName, autoCommitIntervalMs: 0 });
+  const store = await IcebergStore.open({
+    directory,
+    icebergCatalogName: catalogName,
+    autoCommitIntervalMs: 0,
+  });
   let rawStore: Store | undefined;
   try {
     const table = await store.table(BASIC_TABLE, BASIC_SCHEMA);
@@ -1674,14 +1700,14 @@ async function catalogCompactionScenario(): Promise<Record<string, unknown>> {
       await store.commit();
     }
 
-    const before = await store.snapshot();
+    const before = await store.icebergSnapshot();
     const beforeSegments = before.segments.length;
     await before.close();
 
     const result = await store.compact();
     // 2 回目の compact は、包含されている入力を書き直さず、何もしない
     const repeated = await store.compact();
-    const after = await store.snapshot();
+    const after = await store.icebergSnapshot();
     const afterSegments = after.segments.length;
     const catalog = await openCatalog(catalogName);
     try {
@@ -1714,7 +1740,7 @@ async function catalogCompactionScenario(): Promise<Record<string, unknown>> {
       let oldCount: number;
       let oldTotal: number;
       try {
-        const oldFiles = await filesOfCatalogRecord(rawSnapshot, oldRecord);
+        const oldFiles = await filesOfIcebergCatalogRecord(rawSnapshot, oldRecord);
         const oldRows = await queryRecord(
           oldRecord,
           oldFiles,
@@ -1801,7 +1827,7 @@ async function maintenanceWithoutAutoCommitScenario(): Promise<Record<string, un
   const catalogName = catalogNameOf(directory);
   const store = await IcebergStore.open({
     directory,
-    catalogName,
+    icebergCatalogName: catalogName,
     autoCommitIntervalMs: 0,
     autoCompactMinSegments: 2,
   });
@@ -1845,7 +1871,11 @@ async function maintenanceWithoutAutoCommitScenario(): Promise<Record<string, un
 async function oldLineageCompactionScenario(): Promise<Record<string, unknown>> {
   const directory = newDirectory("old-lineage");
   const catalogName = catalogNameOf(directory);
-  const store = await IcebergStore.open({ directory, catalogName, autoCommitIntervalMs: 0 });
+  const store = await IcebergStore.open({
+    directory,
+    icebergCatalogName: catalogName,
+    autoCommitIntervalMs: 0,
+  });
   try {
     const table = await store.table(BASIC_TABLE, BASIC_SCHEMA);
     for (let index = 1; index <= 2; index += 1) {
@@ -1897,7 +1927,7 @@ async function catalogAutoCompactionScenario(): Promise<Record<string, unknown>>
   const catalogName = catalogNameOf(directory);
   const store = await IcebergStore.open({
     directory,
-    catalogName,
+    icebergCatalogName: catalogName,
     autoCommitIntervalMs: 100,
   });
   const commitErrors: string[] = [];
@@ -1962,7 +1992,7 @@ async function catalogAutoCompactionScenario(): Promise<Record<string, unknown>>
       const versionAfterIdle = idle.version;
       const dataFilesAfterIdle = idle.dataFiles.length;
 
-      const after = await store.snapshot();
+      const after = await store.icebergSnapshot();
       let count: number;
       let total: number;
       try {
@@ -2021,7 +2051,7 @@ async function autoCommitScenario(): Promise<Record<string, unknown>> {
     let visibleSegments = 0;
     const deadline = Date.now() + 5000;
     while (Date.now() < deadline) {
-      const snapshot = await store.snapshot();
+      const snapshot = await store.icebergSnapshot();
       visibleSegments = snapshot.segments.filter((segment) => segment.table === BASIC_TABLE).length;
       await snapshot.close();
       if (visibleSegments > 0) {
@@ -2033,7 +2063,7 @@ async function autoCommitScenario(): Promise<Record<string, unknown>> {
     // 自動コンパクションが 1 回で収束しないブラウザもあるため、明示的に収束させる
     await compactWhenIdle(store);
 
-    const snapshot = await store.snapshot();
+    const snapshot = await store.icebergSnapshot();
     try {
       const record = snapshot.records.get(BASIC_TABLE);
       if (record === undefined) {
@@ -2078,10 +2108,10 @@ async function restartTimeTravelScenario(): Promise<Record<string, unknown>> {
   const catalogName = catalogNameOf(directory);
   const options = {
     directory,
-    catalogName,
+    icebergCatalogName: catalogName,
     autoCommitIntervalMs: 0,
     autoCompactMinSegments: 0,
-    snapshotRetentionCount: 3,
+    icebergSnapshotRetentionCount: 3,
   };
   const store = await IcebergStore.open(options);
   let currentVersion: number;
@@ -2093,7 +2123,7 @@ async function restartTimeTravelScenario(): Promise<Record<string, unknown>> {
     }
     // 3 つのセグメントを 1 つにまとめる。書き換える前のファイルは、過去の版が参照する
     await store.compact();
-    const current = await store.snapshot();
+    const current = await store.icebergSnapshot();
     try {
       const record = current.records.get(BASIC_TABLE);
       if (record === undefined) {
@@ -2118,7 +2148,7 @@ async function restartTimeTravelScenario(): Promise<Record<string, unknown>> {
     await reopened.table(BASIC_TABLE, BASIC_SCHEMA);
 
     // 現在のスナップショットは、コンパクションで 1 つになったファイルを参照する
-    const current = await reopened.snapshot();
+    const current = await reopened.icebergSnapshot();
     let currentCount: number;
     let currentRows: number;
     try {
@@ -2135,7 +2165,7 @@ async function restartTimeTravelScenario(): Promise<Record<string, unknown>> {
     }
 
     // 過去の版は、コンパクションの前のファイルを参照する。読めなければ、復旧で消えている
-    const older = await reopened.snapshot(2);
+    const older = await reopened.icebergSnapshot(2);
     let olderCount: number;
     let olderRows: number;
     try {
@@ -2175,13 +2205,16 @@ async function snapshotCommitConflictScenario(): Promise<Record<string, unknown>
     table.append({ id: 1, value: 1, name: "row1" });
     await store.commit();
 
-    const snapshot = await store.snapshot();
+    const snapshot = await store.icebergSnapshot();
     let commitError: string | undefined;
     try {
       await store.commit();
     } catch (error) {
       // 専用のエラーで、開いている snapshot を閉じれば再試行できることが分かる
-      commitError = error instanceof SnapshotOpenError ? "SnapshotOpenError" : errorMessage(error);
+      commitError =
+        error instanceof IcebergSnapshotOpenError
+          ? "IcebergSnapshotOpenError"
+          : errorMessage(error);
     } finally {
       await snapshot.close();
     }
@@ -2189,7 +2222,7 @@ async function snapshotCommitConflictScenario(): Promise<Record<string, unknown>
     // snapshot を閉じた後は、commit できる
     table.append({ id: 2, value: 2, name: "row2" });
     await store.commit();
-    const after = await store.snapshot();
+    const after = await store.icebergSnapshot();
     try {
       const record = after.records.get(BASIC_TABLE);
       if (record === undefined) {
@@ -2219,7 +2252,7 @@ async function schemaMismatchScenario(): Promise<Record<string, unknown>> {
   const catalogName = catalogNameOf(directory);
   const store = await IcebergStore.open({
     directory,
-    catalogName,
+    icebergCatalogName: catalogName,
     autoCommitIntervalMs: 0,
     autoCompactMinSegments: 0,
   });
@@ -2233,7 +2266,7 @@ async function schemaMismatchScenario(): Promise<Record<string, unknown>> {
 
   const reopened = await IcebergStore.open({
     directory,
-    catalogName,
+    icebergCatalogName: catalogName,
     autoCommitIntervalMs: 0,
     autoCompactMinSegments: 0,
   });
@@ -2278,7 +2311,7 @@ async function crossPartitionScenario(): Promise<Record<string, unknown>> {
     table.append({ id: 2, value: 2, name: "row2" });
     await store.commit();
 
-    const snapshot = await store.snapshot();
+    const snapshot = await store.icebergSnapshot();
     try {
       const record = snapshot.records.get(BASIC_TABLE);
       if (record === undefined) {
@@ -2322,7 +2355,7 @@ async function autoMaintenanceScenario(): Promise<Record<string, unknown>> {
     // 自動コンパクションのタイマーとは競合させず、明示的に収束させる
     await store.compact();
 
-    const snapshot = await store.snapshot();
+    const snapshot = await store.icebergSnapshot();
     try {
       const segments = snapshot.segments.filter((segment) => segment.table === BASIC_TABLE).length;
       const record = snapshot.records.get(BASIC_TABLE);
@@ -2357,9 +2390,9 @@ async function autoMaintenanceScenario(): Promise<Record<string, unknown>> {
 }
 
 /** スナップショットから、カタログレコードが参照するデータファイルを取得する */
-async function filesOfCatalogRecord(
+async function filesOfIcebergCatalogRecord(
   snapshot: Awaited<ReturnType<Store["snapshot"]>>,
-  record: CatalogRecord,
+  record: IcebergCatalogRecord,
 ): Promise<File[]> {
   const segmentsByPath = new Map(
     snapshot.segments.map((segment) => [segmentRelativePathOf(segment), segment]),
@@ -2431,14 +2464,18 @@ async function rewriteScenario(): Promise<Record<string, unknown>> {
 async function crashRewriteScenario(): Promise<Record<string, unknown>> {
   const directory = newDirectory("crash-rewrite");
   const catalogName = catalogNameOf(directory);
-  const store = await IcebergStore.open({ directory, catalogName, autoCommitIntervalMs: 0 });
+  const store = await IcebergStore.open({
+    directory,
+    icebergCatalogName: catalogName,
+    autoCommitIntervalMs: 0,
+  });
   try {
     const table = await store.table(BASIC_TABLE, BASIC_SCHEMA);
     for (let index = 1; index <= 3; index += 1) {
       table.append({ id: index, value: index, name: `row${index}` });
       await store.commit();
     }
-    const before = await store.snapshot();
+    const before = await store.icebergSnapshot();
     const beforeSegments = before.segments.length;
     const beforeRecord = before.records.get(BASIC_TABLE);
     const beforeVersion = beforeRecord?.version;
@@ -2468,11 +2505,15 @@ async function crashRewriteScenario(): Promise<Record<string, unknown>> {
     }
 
     // カタログは rewrite 前のまま。開き直すと GC が未公開の出力を削除する
-    const reopened = await IcebergStore.open({ directory, catalogName, autoCommitIntervalMs: 0 });
+    const reopened = await IcebergStore.open({
+      directory,
+      icebergCatalogName: catalogName,
+      autoCommitIntervalMs: 0,
+    });
     try {
       // snapshot の records は登録済みのテーブルだけを含むため、テーブルを登録する
       await reopened.table(BASIC_TABLE, BASIC_SCHEMA);
-      const snapshot = await reopened.snapshot();
+      const snapshot = await reopened.icebergSnapshot();
       const afterSegments = snapshot.segments.length;
       const record = snapshot.records.get(BASIC_TABLE);
       if (record === undefined) {
@@ -2519,9 +2560,9 @@ async function snapshotExpiryScenario(): Promise<Record<string, unknown>> {
   const catalogName = catalogNameOf(directory);
   const store = await IcebergStore.open({
     directory,
-    catalogName,
+    icebergCatalogName: catalogName,
     autoCommitIntervalMs: 0,
-    snapshotRetentionCount: 2,
+    icebergSnapshotRetentionCount: 2,
   });
   let rawStore: Store | undefined;
   try {
@@ -2561,7 +2602,7 @@ async function snapshotExpiryScenario(): Promise<Record<string, unknown>> {
       rawStore = await openConfiguredStore({ directory }, RAW_STORE_OPTIONS);
       const rawSnapshot = await rawStore.snapshot();
       try {
-        const currentFiles = await filesOfCatalogRecord(rawSnapshot, current);
+        const currentFiles = await filesOfIcebergCatalogRecord(rawSnapshot, current);
         const currentRows = await queryRecord(
           current,
           currentFiles,
@@ -2571,7 +2612,7 @@ async function snapshotExpiryScenario(): Promise<Record<string, unknown>> {
         currentCount = readNumber(currentRow, "count");
         currentTotal = readNumber(currentRow, "total");
 
-        const oldFiles = await filesOfCatalogRecord(rawSnapshot, oldRecord);
+        const oldFiles = await filesOfIcebergCatalogRecord(rawSnapshot, oldRecord);
         const oldRows = await queryRecord(
           oldRecord,
           oldFiles,
@@ -2630,7 +2671,7 @@ async function captureRetentionSnapshot(
   bytes: number;
   readable: boolean;
 }> {
-  const snapshot = await store.snapshot();
+  const snapshot = await store.icebergSnapshot();
   try {
     const record = snapshot.records.get(BASIC_TABLE);
     const oldPath = record?.dataFiles[0]?.relativePath;
@@ -2640,7 +2681,7 @@ async function captureRetentionSnapshot(
     }
     const files = await listOpfsFiles(directory);
     await sleep(waitMs);
-    const [file] = await filesOfCatalogRecord(snapshot, record);
+    const [file] = await filesOfIcebergCatalogRecord(snapshot, record);
     const data = await file?.arrayBuffer();
     return {
       oldPath,
@@ -2657,7 +2698,7 @@ async function captureRetentionSnapshot(
 /** 保守周期で古い版がカタログから外れるまで待つ */
 async function waitForVersionExpiry(store: PublicStore, version: number): Promise<void> {
   for (let attempt = 0; attempt < 30; attempt += 1) {
-    const versions = await store.versions(BASIC_TABLE);
+    const versions = await store.icebergSnapshotVersions(BASIC_TABLE);
     if (!versions.includes(version)) {
       return;
     }
@@ -2674,7 +2715,7 @@ async function dataRetentionScenario(): Promise<Record<string, unknown>> {
     directory,
     partitionMs: 250,
     retention: { tableMaxAgeMs: { [BASIC_TABLE]: maxAgeMs } },
-    snapshotRetentionCount: 5,
+    icebergSnapshotRetentionCount: 5,
     autoCommitIntervalMs: 50,
     autoCompactMinSegments: 0,
   };
@@ -2717,7 +2758,7 @@ async function dataRetentionScenario(): Promise<Record<string, unknown>> {
     const removedWhileOpen = await waitForInputsDeleted(directory, [before.oldPath]);
     const after = await listOpfsFiles(directory);
     const bytesAfter = after.reduce((total, file) => total + file.size, 0);
-    const current = await store.snapshot();
+    const current = await store.icebergSnapshot();
     let emptyCount: number;
     let currentVersion: number;
     try {
@@ -2731,7 +2772,7 @@ async function dataRetentionScenario(): Promise<Record<string, unknown>> {
     } finally {
       await current.close();
     }
-    const versions = await store.versions(BASIC_TABLE);
+    const versions = await store.icebergSnapshotVersions(BASIC_TABLE);
 
     await store.close();
     // 保持を無効にして開いても、既に削除した行は復活しない。
@@ -2740,13 +2781,13 @@ async function dataRetentionScenario(): Promise<Record<string, unknown>> {
       const table = await reopened.table(BASIC_TABLE, BASIC_SCHEMA);
       table.append({ id: 2, value: 42, name: "new" });
       await reopened.commit();
-      const afterRestart = await reopened.snapshot();
+      const afterRestart = await reopened.icebergSnapshot();
       try {
         const record = afterRestart.records.get(BASIC_TABLE);
         if (record === undefined) {
           throw new Error("開き直した後にテーブルが公開されていない");
         }
-        const files = await filesOfCatalogRecord(afterRestart, record);
+        const files = await filesOfIcebergCatalogRecord(afterRestart, record);
         const [row] = await queryRecord(record, files, "count(*) AS count, sum(value) AS total");
         return {
           expiryCandidates: store.startupExpiryCandidates.segments,
@@ -2776,7 +2817,7 @@ async function dataRetentionScenario(): Promise<Record<string, unknown>> {
 /** 物理削除が終わらずに閉じても、書き換えたファイルが再公開されないことを確かめる */
 async function restartPendingReclaimScenario(): Promise<Record<string, unknown>> {
   const directory = newDirectory("reclaim-restart");
-  const options = { directory, autoCommitIntervalMs: 0, snapshotRetentionCount: 1 };
+  const options = { directory, autoCommitIntervalMs: 0, icebergSnapshotRetentionCount: 1 };
   const store = await PublicStore.open(options);
   try {
     const table = await store.table(BASIC_TABLE, BASIC_SCHEMA);
@@ -2790,7 +2831,7 @@ async function restartPendingReclaimScenario(): Promise<Record<string, unknown>>
       // 物理削除を妨げる。先に高レベルのストアを閉じても、ワーカーの排他は raw が保持する。
       await raw.snapshot();
       await store.compact();
-      const published = await store.snapshot();
+      const published = await store.icebergSnapshot();
       try {
         expectedPaths =
           published.records.get(BASIC_TABLE)?.dataFiles.map((file) => file.relativePath) ?? [];
@@ -2804,7 +2845,7 @@ async function restartPendingReclaimScenario(): Promise<Record<string, unknown>>
     const before = await listOpfsFiles(directory);
     const unexpected = await PublicStore.open({
       ...options,
-      catalogName: `${directory}-wrong`,
+      icebergCatalogName: `${directory}-wrong`,
     }).catch((error: unknown) => errorMessage(error));
     if (typeof unexpected !== "string") {
       await unexpected.close();
@@ -2814,7 +2855,7 @@ async function restartPendingReclaimScenario(): Promise<Record<string, unknown>>
     try {
       await reopened.table(BASIC_TABLE, BASIC_SCHEMA);
       await reopened.commit();
-      const snapshot = await reopened.snapshot();
+      const snapshot = await reopened.icebergSnapshot();
       try {
         const files = await listOpfsFiles(directory);
         return {
@@ -2847,7 +2888,7 @@ async function snapshotTimeTravelScenario(): Promise<Record<string, unknown>> {
     directory,
     autoCommitIntervalMs: 0,
     autoCompactMinSegments: 0,
-    snapshotRetentionCount: 3,
+    icebergSnapshotRetentionCount: 3,
   });
   try {
     const table = await store.table(BASIC_TABLE, BASIC_SCHEMA);
@@ -2857,7 +2898,7 @@ async function snapshotTimeTravelScenario(): Promise<Record<string, unknown>> {
     }
 
     // 現在のスナップショット
-    const current = await store.snapshot();
+    const current = await store.icebergSnapshot();
     let currentCount = 0;
     let historyLength = 0;
     let metadataLogLength = 0;
@@ -2878,7 +2919,7 @@ async function snapshotTimeTravelScenario(): Promise<Record<string, unknown>> {
     }
 
     // 保持している過去のバージョン
-    const older = await store.snapshot(1);
+    const older = await store.icebergSnapshot(1);
     let olderCount = 0;
     try {
       const record = older.records.get(BASIC_TABLE);
@@ -2892,15 +2933,17 @@ async function snapshotTimeTravelScenario(): Promise<Record<string, unknown>> {
 
     // カタログの一覧と、保持していない版の指定
     const tables = await store.tables();
-    const versions = await store.versions(BASIC_TABLE);
+    const versions = await store.icebergSnapshotVersions(BASIC_TABLE);
     let missingVersionError: string;
     try {
-      const missing = await store.snapshot(99);
+      const missing = await store.icebergSnapshot(99);
       await missing.close();
       missingVersionError = "none";
     } catch (error) {
       missingVersionError =
-        error instanceof SnapshotVersionNotFoundError ? "SnapshotVersionNotFoundError" : "unknown";
+        error instanceof IcebergSnapshotVersionNotFoundError
+          ? "IcebergSnapshotVersionNotFoundError"
+          : "unknown";
     }
 
     return {
@@ -3048,7 +3091,7 @@ async function publishShared(): Promise<Record<string, unknown>> {
   });
   const catalog = await openCatalog(shared.catalogName);
   try {
-    await catalog.publish(toCatalogRecord(built));
+    await catalog.publish(toIcebergCatalogRecord(built));
   } finally {
     catalog.close();
   }

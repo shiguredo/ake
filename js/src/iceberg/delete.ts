@@ -3,7 +3,7 @@
 import { readParquetColumns } from "../api/parquet.ts";
 import { parseSealedSegmentPath } from "../segment-path.ts";
 import type { Snapshot, SegmentInfo } from "../store.ts";
-import type { CatalogDataFile, CatalogDeleteFile } from "./catalog.ts";
+import type { IcebergCatalogDataFile, IcebergCatalogDeleteFile } from "./catalog.ts";
 import { writeIcebergFile } from "./export.ts";
 import { buildPuffinDeletionVectors } from "./puffin.ts";
 import { rowAt } from "./rows.ts";
@@ -15,7 +15,7 @@ export interface DeletionScanInput {
   /** セグメントのファイルを取得する */
   readonly getFile: Snapshot["getFile"];
   /** 現在のカタログにあるデータファイル */
-  readonly dataFiles: readonly CatalogDataFile[];
+  readonly dataFiles: readonly IcebergCatalogDataFile[];
   /** 行として返すカラムの定義 */
   readonly fields: readonly { readonly name: string }[];
   /** すでに削除済みの位置。キーはデータファイルの相対パス */
@@ -35,7 +35,7 @@ export interface DeletionScan {
 /** データファイル 1 つを読み、述語に一致する新しい位置を返す */
 async function scanDataFile(
   input: DeletionScanInput,
-  dataFile: CatalogDataFile,
+  dataFile: IcebergCatalogDataFile,
 ): Promise<{ readonly positions: Set<string>; readonly newlyDeleted: number }> {
   const segment = input.segments.find((candidate) => candidate.path === dataFile.relativePath);
   if (segment === undefined) {
@@ -91,10 +91,10 @@ export async function writeDeletionVectors(input: {
   readonly version: number;
   readonly affected: ReadonlyMap<string, ReadonlySet<string>>;
   /** 検証に使う、既知のデータファイル。出力を新しく作る場合は省略する */
-  readonly dataFiles?: readonly Pick<CatalogDataFile, "relativePath">[];
+  readonly dataFiles?: readonly Pick<IcebergCatalogDataFile, "relativePath">[];
 }): Promise<{
   readonly puffinRelativePath: string;
-  readonly deleteFiles: readonly CatalogDeleteFile[];
+  readonly deleteFiles: readonly IcebergCatalogDeleteFile[];
 }> {
   const dataFilesByRelativePath =
     input.dataFiles === undefined
@@ -108,7 +108,7 @@ export async function writeDeletionVectors(input: {
   const puffinRelativePath = `tables/${input.table}/metadata/dv-${input.version}-${crypto.randomUUID()}.puffin`;
   await writeIcebergFile(input.directory, puffinRelativePath, puffin.bytes);
   const prefix = `opfs://${input.directory}/`;
-  const deleteFiles: CatalogDeleteFile[] = [];
+  const deleteFiles: IcebergCatalogDeleteFile[] = [];
   for (const blob of puffin.blobs) {
     if (!blob.referencedDataFile.startsWith(prefix)) {
       throw new Error(`invalid deletion vector data file: path=${blob.referencedDataFile}`);

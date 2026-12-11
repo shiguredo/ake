@@ -49,7 +49,7 @@ export interface PublicAkeTestApi {
   readonly deleteRows: (ids: readonly number[]) => Promise<number>;
   /** 削除を反映した行の ID を昇順に返す */
   readonly readIds: () => Promise<readonly number[]>;
-  /** withSnapshot のコールバック内でセグメント数を数える */
+  /** withIcebergSnapshot のコールバック内でセグメント数を数える */
   readonly scopedSegmentCount: () => Promise<number>;
   /** 公開されているセグメントを返す */
   readonly segments: () => Promise<readonly PublicSegment[]>;
@@ -87,7 +87,7 @@ function requireStore(): Store {
 
 /** 公開されているセグメントの一覧を返す */
 async function segmentsOf(): Promise<readonly SegmentInfo[]> {
-  const snapshot = await requireStore().snapshot();
+  const snapshot = await requireStore().icebergSnapshot();
   try {
     return snapshot.segments;
   } finally {
@@ -126,7 +126,7 @@ const api: PublicAkeTestApi = {
   },
 
   scopedSegmentCount(): Promise<number> {
-    return requireStore().withSnapshot((snapshot) => snapshot.segments.length);
+    return requireStore().withIcebergSnapshot((snapshot) => snapshot.segments.length);
   },
 
   async segments(): Promise<readonly PublicSegment[]> {
@@ -139,7 +139,7 @@ const api: PublicAkeTestApi = {
   },
 
   async metadata(): Promise<PublicMetadata> {
-    const snapshot = await requireStore().snapshot();
+    const snapshot = await requireStore().icebergSnapshot();
     try {
       const record = snapshot.records.get(TABLE);
       if (record === undefined) {
@@ -164,11 +164,11 @@ const api: PublicAkeTestApi = {
   },
 
   versions(): Promise<readonly number[]> {
-    return requireStore().versions(TABLE);
+    return requireStore().icebergSnapshotVersions(TABLE);
   },
 
   async rowsAtVersion(version: number): Promise<number> {
-    const snapshot = await requireStore().snapshot(version);
+    const snapshot = await requireStore().icebergSnapshot(version);
     try {
       return snapshot.segments.reduce((total, segment) => total + Number(segment.rows ?? 0n), 0);
     } finally {
@@ -182,7 +182,7 @@ const api: PublicAkeTestApi = {
   },
 
   async footer(): Promise<PublicFooter> {
-    const snapshot = await requireStore().snapshot();
+    const snapshot = await requireStore().icebergSnapshot();
     try {
       const [segment] = snapshot.segments;
       if (segment === undefined) {

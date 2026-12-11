@@ -3,10 +3,10 @@
 // 確定済みのセグメント一覧から Iceberg の metadata を組み立て、必要なら OPFS へ
 // 書き出す。IndexedDB をカタログとして使う実装もここに含む。
 
-export { IcebergCatalog, openCatalog, toCatalogRecord } from "./catalog.ts";
+export { IcebergCatalog, openCatalog, toIcebergCatalogRecord } from "./catalog.ts";
 export { IcebergStore, UnsupportedReadError } from "./store.ts";
 export type { IcebergStoreOptions } from "./store.ts";
-export type { CatalogDataFile, CatalogRecord } from "./catalog.ts";
+export type { IcebergCatalogDataFile, IcebergCatalogRecord } from "./catalog.ts";
 export {
   buildIcebergJsonTable,
   buildIcebergTable,

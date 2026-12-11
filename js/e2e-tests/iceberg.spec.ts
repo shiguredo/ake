@@ -179,7 +179,7 @@ test("Iceberg の仮想 FS 読み取りを一通り検証する", async ({ page,
   // カタログの一覧を取得でき、保持していない版はエラーで分かる
   assert.deepEqual(timeTravel.details["tables"], ["events"]);
   assert.deepEqual(timeTravel.details["versions"], [1, 2, 3]);
-  assert.equal(timeTravel.details["missingVersionError"], "SnapshotVersionNotFoundError");
+  assert.equal(timeTravel.details["missingVersionError"], "IcebergSnapshotVersionNotFoundError");
 
   const restartTimeTravel = scenarioOf(results, "restart_time_travel");
   assertSucceeded(restartTimeTravel);
@@ -194,7 +194,7 @@ test("Iceberg の仮想 FS 読み取りを一通り検証する", async ({ page,
   assertSucceeded(snapshotCommitConflict);
   // snapshot を開いたままの commit は、待たずにエラーになる
   assert.equal(snapshotCommitConflict.details["rejected"], true);
-  assert.equal(snapshotCommitConflict.details["error"], "SnapshotOpenError");
+  assert.equal(snapshotCommitConflict.details["error"], "IcebergSnapshotOpenError");
   // snapshot を閉じた後の commit は成功し、2 回目の追記まで公開される
   assert.equal(snapshotCommitConflict.details["dataFiles"], 2);
 

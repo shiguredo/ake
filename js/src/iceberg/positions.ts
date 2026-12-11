@@ -3,7 +3,7 @@
 // 位置はカタログに持たず、Puffin の Blob から読む。カタログに持つと、Puffin と
 // IndexedDB に同じ情報を二重に保存することになり、削除する行が多いほど無駄が増える。
 
-import type { CatalogDeleteFile } from "./catalog.ts";
+import type { IcebergCatalogDeleteFile } from "./catalog.ts";
 import { readIcebergFile } from "./export.ts";
 import { decodeDeletionVector } from "./roaring.ts";
 
@@ -28,7 +28,7 @@ function longOf(text: string, name: string): number {
  */
 export async function readDeletionPositions(
   storeDirectory: string,
-  deleteFiles: readonly CatalogDeleteFile[],
+  deleteFiles: readonly IcebergCatalogDeleteFile[],
 ): Promise<Map<string, Set<string>>> {
   const positions = new Map<string, Set<string>>();
   if (deleteFiles.length === 0) {

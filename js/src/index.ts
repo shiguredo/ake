@@ -8,14 +8,14 @@
 export {
   IcebergStore as Store,
   SchemaMismatchError,
-  SnapshotOpenError,
-  SnapshotVersionNotFoundError,
+  IcebergSnapshotOpenError,
+  IcebergSnapshotVersionNotFoundError,
   UnsupportedReadError,
   UnpublishedSegmentsError,
 } from "./iceberg/store.ts";
 export { UnsupportedIcebergFormatError } from "./iceberg/encode.ts";
 export type { IcebergSnapshot, IcebergStoreOptions as StoreOptions } from "./iceberg/store.ts";
-export type { CatalogRecord } from "./iceberg/catalog.ts";
+export type { IcebergCatalogRecord } from "./iceberg/catalog.ts";
 export type { DroppedRows, SegmentInfo, Snapshot, StorageFailure } from "./store.ts";
 export type { StorageStatus } from "./persistence.ts";
 export type { RetentionOptions } from "./retention.ts";

@@ -7,7 +7,7 @@ import type { ValueType } from "../schema.ts";
 import { ensurePackagedWasm } from "../wasm-loader.ts";
 import { callInitializedWasm } from "../wasm.ts";
 import { icebergSchemaMatches, icebergSnapshot } from "../wasm/ake_wasm.js";
-import type { CatalogColumnStatistics, CatalogRecord } from "./catalog.ts";
+import type { CatalogColumnStatistics, IcebergCatalogRecord } from "./catalog.ts";
 
 /** Iceberg v3 以外のメタデータを読んだ */
 export class UnsupportedIcebergFormatError extends Error {
@@ -86,8 +86,8 @@ export interface EncodeIcebergOptions {
   readonly fields?: readonly IcebergFieldDefinition[];
   readonly tableUuid?: string;
   readonly nextRowId?: bigint;
-  readonly previous?: CatalogRecord;
-  readonly retained?: readonly CatalogRecord[];
+  readonly previous?: IcebergCatalogRecord;
+  readonly retained?: readonly IcebergCatalogRecord[];
   readonly replaced?: ReplacedFileTotals;
 }
 
@@ -130,7 +130,7 @@ function callIceberg<Result>(body: () => Result): Result {
 
 /** カタログにある定義と、登録する Parquet のカラム定義を照合する */
 export async function matchesIcebergSchema(
-  record: CatalogRecord,
+  record: IcebergCatalogRecord,
   fields: readonly IcebergFieldDefinition[],
 ): Promise<boolean> {
   await ensurePackagedWasm();
