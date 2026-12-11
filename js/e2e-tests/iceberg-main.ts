@@ -139,6 +139,16 @@ function schemasOfMetadata(metadataBytes: Uint8Array): SchemaSummary {
   return { schemaCount, currentSchemaId, schemaIds, historySchemaIds };
 }
 
+/** カタログに記録されている、テーブルの現在のバージョンを返す */
+async function currentVersionOf(store: IcebergStore, table: string): Promise<number> {
+  const snapshot = await store.icebergSnapshot();
+  try {
+    return snapshot.records.get(table)?.version ?? -1;
+  } finally {
+    await snapshot.close();
+  }
+}
+
 /** 実験ごとに一意なストアのディレクトリ名を作る */
 function newDirectory(prefix: string): string {
   return `iceberg-${prefix}-${crypto.randomUUID()}`;
@@ -1730,12 +1740,15 @@ async function schemaEvolutionScenario(): Promise<Record<string, unknown>> {
     table.append({ id: 1, value: 1, name: "one" });
     table.append({ id: 2, value: 2, name: "two" });
     await store.commit();
+    const initialVersion = await currentVersionOf(store, BASIC_TABLE);
 
     // 末尾に NULL を許容するカラムを足す
     const extended = await store.table(BASIC_TABLE, { ...BASIC_SCHEMA, region: "string?" });
     extended.append({ id: 3, value: 3, name: "three", region: "tyo" });
     extended.append({ id: 4, value: 4, name: "four", region: "osa" });
     await store.commit();
+    // スキーマの書き換えと追記は、1 つの版にまとまる
+    const regionVersion = await currentVersionOf(store, BASIC_TABLE);
 
     // NULL を許容しないカラムも、既定値があれば追加できる
     const withLevel = await store.table(
@@ -1746,6 +1759,7 @@ async function schemaEvolutionScenario(): Promise<Record<string, unknown>> {
     withLevel.append({ id: 5, value: 5, name: "five", region: "nag", level: 9 });
     withLevel.append({ id: 6, value: 6, name: "six", level: 7 });
     await store.commit();
+    const levelVersion = await currentVersionOf(store, BASIC_TABLE);
 
     // 統計で絞り込んだ読み取り
     const filtered = await store.read(BASIC_TABLE, {
@@ -1812,6 +1826,7 @@ async function schemaEvolutionScenario(): Promise<Record<string, unknown>> {
       newLevel: valueOf(5, "level"),
       filteredCount: filtered.length,
       streamedIds,
+      versions: [initialVersion, regionVersion, levelVersion],
       ...schemaSummary,
     };
   } finally {

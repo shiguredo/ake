@@ -691,13 +691,55 @@ export class IcebergStore {
     }
   }
 
+  /** テーブル 1 つ分の既存ファイルを、新しいスキーマで書き直す */
+  async #rewriteTableSchema(
+    table: string,
+    record: IcebergCatalogRecord,
+    schema: Schema,
+    defaults: ColumnDefaults,
+    rewrittenPaths: Set<string>,
+  ): Promise<void> {
+    if (record.dataFiles.length === 0) {
+      return;
+    }
+    const lineage = lineageOf(record, table);
+    // 書き直しはパーティション単位で行う。エンジンの 1 回の書き直しは 1 パーティションだけを扱う
+    const partitions = new Map<string, string[]>();
+    for (const file of record.dataFiles) {
+      const key = `${file.partitionMs}/${file.partitionStartMs}`;
+      const paths = partitions.get(key) ?? [];
+      paths.push(file.relativePath);
+      partitions.set(key, paths);
+    }
+    for (const paths of partitions.values()) {
+      const result = await this.#store.rewriteSegments(
+        table,
+        paths,
+        fieldsOf(schema),
+        defaults,
+        lineage,
+      );
+      if (result.compacted === 0) {
+        throw new Error(`cannot rewrite a table for a schema change: table=${table}`);
+      }
+      for (const path of paths) {
+        rewrittenPaths.add(path);
+      }
+    }
+  }
+
   /**
-   * スキーマを広げたテーブルの既存ファイルを、新しいスキーマで書き直して公開する
+   * スキーマを広げたテーブルの既存ファイルを、新しいスキーマで書き直す
    *
-   * 現在のスナップショットのファイルがすべて新しいスキーマになるよう、すべてのパーティションを
-   * 書き直す。元のファイルは、過去の版が参照しなくなるまで残す。
+   * 公開はしない。呼び出し側が、返したスナップショットを閉じる。
    */
-  async #rewriteSchemasAndPublish(): Promise<void> {
+  async #rewriteSchemas(): Promise<{
+    readonly previousRecords: ReadonlyMap<string, IcebergCatalogRecord>;
+    readonly before: Snapshot;
+    readonly after: Snapshot;
+    readonly outputs: readonly SegmentInfo[];
+    readonly replaced: readonly SegmentInfo[];
+  }> {
     const before = await this.#store.snapshotWithoutLease();
     let after: Snapshot | undefined;
     try {
@@ -712,48 +754,14 @@ export class IcebergStore {
       for (const table of this.#pendingSchemaChanges) {
         const record = previousRecords.get(table);
         const registered = this.#tables.get(table);
-        if (
-          record === undefined ||
-          registered?.kind !== "scalar" ||
-          record.dataFiles.length === 0
-        ) {
-          // eslint-disable-next-line no-continue -- 書き換えないテーブルは飛ばす
-          continue;
-        }
-        const lineage: Record<string, readonly [string, string]> = {};
-        for (const file of record.dataFiles) {
-          if (
-            file.firstRowId === undefined ||
-            file.dataSequenceNumber === undefined ||
-            file.partitionMs === undefined ||
-            file.partitionStartMs === undefined
-          ) {
-            throw new Error(`cannot rewrite a table without lineage or partition: table=${table}`);
-          }
-          lineage[file.relativePath] = [file.firstRowId, String(file.dataSequenceNumber)];
-        }
-        // 書き直しはパーティション単位で行う。エンジンの 1 回の書き直しは 1 パーティションだけを扱う
-        const partitions = new Map<string, string[]>();
-        for (const file of record.dataFiles) {
-          const key = `${file.partitionMs}/${file.partitionStartMs}`;
-          const paths = partitions.get(key) ?? [];
-          paths.push(file.relativePath);
-          partitions.set(key, paths);
-        }
-        for (const paths of partitions.values()) {
-          const result = await this.#store.rewriteSegments(
+        if (record !== undefined && registered?.kind === "scalar") {
+          await this.#rewriteTableSchema(
             table,
-            paths,
-            fieldsOf(registered.schema),
+            record,
+            registered.schema,
             registered.defaults,
-            lineage,
+            rewrittenPaths,
           );
-          if (result.compacted === 0) {
-            throw new Error(`cannot rewrite a table for a schema change: table=${table}`);
-          }
-          for (const path of paths) {
-            rewrittenPaths.add(path);
-          }
         }
       }
       after = await this.#store.snapshotWithoutLease();
@@ -765,18 +773,47 @@ export class IcebergStore {
           currentPaths.has(segmentRelativePathOf(input)) &&
           rewrittenPaths.has(segmentRelativePathOf(input)),
       );
-      const replacedIds = new Set(replaced.map((segment) => segment.id));
+      return { previousRecords, before, after, outputs, replaced };
+    } catch (error) {
+      await after?.close();
+      await before.close();
+      throw error;
+    }
+  }
+
+  /**
+   * スキーマを広げたテーブルの既存ファイルを、新しいスキーマで書き直して公開する
+   *
+   * 現在のスナップショットのファイルがすべて新しいスキーマになるよう、すべてのパーティションを
+   * 書き直す。元のファイルは、過去の版が参照しなくなるまで残す。
+   */
+  async #rewriteSchemasAndPublish(): Promise<void> {
+    const rewrite = await this.#rewriteSchemas();
+    try {
+      const currentPaths = new Set<string>();
+      for (const record of rewrite.previousRecords.values()) {
+        for (const path of pathsOf(record)) {
+          currentPaths.add(path);
+        }
+      }
+      const replacedIds = new Set(rewrite.replaced.map((segment) => segment.id));
       const catalogSegments = [
-        ...before.segments.filter(
+        ...rewrite.before.segments.filter(
           (segment) =>
             currentPaths.has(segmentRelativePathOf(segment)) && !replacedIds.has(segment.id),
         ),
-        ...outputs,
+        ...rewrite.outputs,
       ];
-      await this.#publishCompaction(previousRecords, after, catalogSegments, outputs, replaced);
+      await this.#publishCompaction(
+        rewrite.previousRecords,
+        rewrite.after,
+        catalogSegments,
+        rewrite.outputs,
+        rewrite.replaced,
+      );
     } finally {
-      await after?.close();
-      await before.close();
+      await rewrite.after.close();
+      await rewrite.before.close();
     }
   }
 
@@ -963,6 +1000,42 @@ export class IcebergStore {
     }
   }
 
+  /**
+   * 置き換えたファイルの来歴と、引き継ぐ削除ベクターを求める
+   *
+   * 書き直したファイルには、元のファイルの先頭の行 ID を引き継ぎ、データ sequence number を
+   * 新しい版にする。削除ベクターは、置き換えたファイルを参照するものを新しいファイルへ移す。
+   */
+  async #replacedArtifacts(
+    table: string,
+    previous: IcebergCatalogRecord | undefined,
+    version: number,
+    outputs: readonly SegmentInfo[],
+    replaced: readonly SegmentInfo[],
+  ): Promise<{
+    readonly rewrittenFiles: Map<string, { firstRowId: bigint; dataSequenceNumber: number }>;
+    readonly deleteFiles: readonly IcebergCatalogDeleteFile[] | undefined;
+  }> {
+    const rewrittenFiles = rewrittenFilesOf(previous, outputs, replaced, version);
+    const replacedPaths = new Set(replaced.map((segment) => segmentRelativePathOf(segment)));
+    let deleteFiles: readonly IcebergCatalogDeleteFile[] | undefined;
+    if ((previous?.deleteFiles?.length ?? 0) > 0) {
+      const carried = (previous?.deleteFiles ?? []).filter(
+        (file) => !replacedPaths.has(file.referencedDataFile),
+      );
+      const rewritten = await buildCompactionDeletionVectors({
+        directory: this.#directory,
+        table,
+        version,
+        previous,
+        outputs,
+        replaced,
+      });
+      deleteFiles = [...carried, ...rewritten];
+    }
+    return { rewrittenFiles, deleteFiles };
+  }
+
   /** コンパクション後のカタログを公開する。失敗した場合は rewrite の出力を一覧から外す */
   async #publishCompaction(
     previousRecords: ReadonlyMap<string, IcebergCatalogRecord>,
@@ -990,31 +1063,13 @@ export class IcebergStore {
           };
           const replacedOfTable = replaced.filter((segment) => segment.table === table);
           const outputsOfTable = outputs.filter((segment) => segment.table === table);
-          const rewrittenFiles = rewrittenFilesOf(
+          const { rewrittenFiles, deleteFiles } = await this.#replacedArtifacts(
+            table,
             previous,
+            version,
             outputsOfTable,
             replacedOfTable,
-            version,
           );
-          const replacedPaths = new Set(
-            replacedOfTable.map((segment) => segmentRelativePathOf(segment)),
-          );
-          const hasDeletionVectors = (previous?.deleteFiles?.length ?? 0) > 0;
-          let deleteFiles: readonly IcebergCatalogDeleteFile[] | undefined;
-          if (hasDeletionVectors) {
-            const carried = (previous?.deleteFiles ?? []).filter(
-              (file) => !replacedPaths.has(file.referencedDataFile),
-            );
-            const rewritten = await buildCompactionDeletionVectors({
-              directory: this.#directory,
-              table,
-              version,
-              previous,
-              outputs: outputsOfTable,
-              replaced: replacedOfTable,
-            });
-            deleteFiles = [...carried, ...rewritten];
-          }
           publishedRecords.push(
             await this.#buildRecord(
               table,
@@ -1052,6 +1107,37 @@ export class IcebergStore {
       }
     }
     return paths;
+  }
+
+  /** コミット 1 回分の、テーブル 1 つ分のレコードを組み立てる */
+  async #buildCommitRecord(
+    table: string,
+    registered: RegisteredTable,
+    snapshot: Snapshot,
+    version: number,
+    previous: IcebergCatalogRecord | undefined,
+    replaced: readonly SegmentInfo[],
+    outputs: readonly SegmentInfo[],
+  ): Promise<IcebergCatalogRecord> {
+    if (replaced.length === 0) {
+      return this.#buildRecord(table, registered, snapshot, version);
+    }
+    const { rewrittenFiles, deleteFiles } = await this.#replacedArtifacts(
+      table,
+      previous,
+      version,
+      outputs,
+      replaced,
+    );
+    return this.#buildRecord(
+      table,
+      registered,
+      snapshot,
+      version,
+      replaced,
+      rewrittenFiles,
+      deleteFiles,
+    );
   }
 
   /** テーブルのスキーマに応じた Iceberg のレコードを組み立てる */
@@ -1142,12 +1228,33 @@ export class IcebergStore {
         await this.#expireData();
         await this.#reclaimFiles();
       }
-      // スキーマを広げたテーブルは、カタログを公開する前に既存のファイルを書き直す
-      if (this.#pendingSchemaChanges.size > 0) {
-        await this.#rewriteSchemasAndPublish();
-        this.#pendingSchemaChanges.clear();
+      // スキーマを広げたテーブルは、既存のファイルを書き直し、通常のコミットと同じ 1 つの版にまとめる
+      const schemaRewrite =
+        this.#pendingSchemaChanges.size > 0 ? await this.#rewriteSchemas() : undefined;
+      let previousRecords: ReadonlyMap<string, IcebergCatalogRecord>;
+      if (schemaRewrite === undefined) {
+        previousRecords = await this.#loadRecords();
+      } else {
+        const { before, after, previousRecords: records } = schemaRewrite;
+        await before.close();
+        await after.close();
+        previousRecords = records;
       }
-      const previousRecords = await this.#loadRecords();
+      const replacedPaths = new Set(
+        (schemaRewrite?.replaced ?? []).map((segment) => segmentRelativePathOf(segment)),
+      );
+      const outputsByTable = new Map<string, SegmentInfo[]>();
+      for (const segment of schemaRewrite?.outputs ?? []) {
+        const outputs = outputsByTable.get(segment.table) ?? [];
+        outputs.push(segment);
+        outputsByTable.set(segment.table, outputs);
+      }
+      const replacedByTable = new Map<string, SegmentInfo[]>();
+      for (const segment of schemaRewrite?.replaced ?? []) {
+        const replaced = replacedByTable.get(segment.table) ?? [];
+        replaced.push(segment);
+        replacedByTable.set(segment.table, replaced);
+      }
       const retainedPaths = await this.#retainedPathsOf();
       const snapshot = await this.#store.snapshot();
       try {
@@ -1160,18 +1267,25 @@ export class IcebergStore {
         const uncoveredSegments = snapshot.segments.filter(
           (segment) => !retainedPaths.has(segmentRelativePathOf(segment)),
         );
-        const covered = uncoveredSegments.filter((segment) =>
-          currentSegments.some(
-            (current) =>
-              current.table === segment.table &&
-              // 連番はテーブルとパーティションの組で数えるため、パーティションも比べる。
-              // パーティションを比べないと、別のパーティションの新しいセグメントを
-              // 書き換えの出力と誤認して削除する
-              current.partitionMs === segment.partitionMs &&
-              current.partitionStartMs === segment.partitionStartMs &&
-              segment.sequence <= current.lastSequence &&
-              current.sequence <= segment.lastSequence,
-          ),
+        // このコミットのスキーマの書き換えで作った出力は、これから公開する正規のファイルである。
+        // 過去に落ちた書き換えの出力だけを、カタログのセグメントと重なるものとして整理する
+        const rewriteOutputPaths = new Set(
+          (schemaRewrite?.outputs ?? []).map((segment) => segmentRelativePathOf(segment)),
+        );
+        const covered = uncoveredSegments.filter(
+          (segment) =>
+            !rewriteOutputPaths.has(segmentRelativePathOf(segment)) &&
+            currentSegments.some(
+              (current) =>
+                current.table === segment.table &&
+                // 連番はテーブルとパーティションの組で数えるため、パーティションも比べる。
+                // パーティションを比べないと、別のパーティションの新しいセグメントを
+                // 書き換えの出力と誤認して削除する
+                current.partitionMs === segment.partitionMs &&
+                current.partitionStartMs === segment.partitionStartMs &&
+                segment.sequence <= current.lastSequence &&
+                current.sequence <= segment.lastSequence,
+            ),
         );
         const coveredIds = new Set(covered.map((segment) => segment.id));
         const coveredPaths = covered.map((segment) => segmentRelativePathOf(segment));
@@ -1190,6 +1304,10 @@ export class IcebergStore {
               return false;
             }
             const path = segmentRelativePathOf(segment);
+            // スキーマの書き換えで置き換えた入力は、DELETED のエントリーとして別に渡す
+            if (replacedPaths.has(path)) {
+              return false;
+            }
             if (previousPaths.has(path)) {
               return true;
             }
@@ -1199,19 +1317,42 @@ export class IcebergStore {
           const unchanged =
             previousPaths.size === currentPaths.size &&
             [...currentPaths].every((path) => previousPaths.has(path));
-          if (!unchanged) {
+          // スキーマが変わったテーブルは、ファイルの一覧が変わらなくても新しい版を作る
+          const schemaChanged = this.#pendingSchemaChanges.has(table) && previous !== undefined;
+          if (!unchanged || schemaChanged) {
             const tableSnapshot: Snapshot = {
               segments,
               getFile: snapshot.getFile,
               close: () => Promise.resolve(),
             };
             const version = (previous?.version ?? 0) + 1;
-            records.push(await this.#buildRecord(table, registered, tableSnapshot, version));
+            records.push(
+              await this.#buildCommitRecord(
+                table,
+                registered,
+                tableSnapshot,
+                version,
+                previous,
+                replacedByTable.get(table) ?? [],
+                outputsByTable.get(table) ?? [],
+              ),
+            );
           }
         }
         if (records.length > 0) {
           await this.#publishAndExpire(records);
         }
+        // 公開できたため、スキーマの書き換えを完了する
+        this.#pendingSchemaChanges.clear();
+      } catch (error) {
+        // 公開できなかった書き換えの出力は、一覧から外す
+        const outputPaths = (schemaRewrite?.outputs ?? []).map((segment) =>
+          segmentRelativePathOf(segment),
+        );
+        if (outputPaths.length > 0) {
+          await this.#store.removeSealed(outputPaths);
+        }
+        throw error;
       } finally {
         await snapshot.close();
       }
@@ -1741,6 +1882,26 @@ export class IcebergStore {
       }
     }
   }
+}
+
+/** 書き直すファイルの、先頭の行 ID とデータ sequence number を集める */
+function lineageOf(
+  record: IcebergCatalogRecord,
+  table: string,
+): Record<string, readonly [string, string]> {
+  const lineage: Record<string, readonly [string, string]> = {};
+  for (const file of record.dataFiles) {
+    if (
+      file.firstRowId === undefined ||
+      file.dataSequenceNumber === undefined ||
+      file.partitionMs === undefined ||
+      file.partitionStartMs === undefined
+    ) {
+      throw new Error(`cannot rewrite a table without lineage or partition: table=${table}`);
+    }
+    lineage[file.relativePath] = [file.firstRowId, String(file.dataSequenceNumber)];
+  }
+  return lineage;
 }
 
 /** 書き直した出力ファイルごとに、先頭行 ID と新しいデータ sequence number を求める */

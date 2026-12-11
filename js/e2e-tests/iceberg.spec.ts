@@ -250,6 +250,8 @@ test("Iceberg の仮想 FS 読み取りを一通り検証する", async ({ page,
   // フィルタ付きの読み取りは、一致する行だけを返す
   assert.equal(schemaEvolution.details["filteredCount"], 5);
   assert.deepEqual(schemaEvolution.details["streamedIds"], [5]);
+  // スキーマの書き換えと追記は、1 回のコミットで 1 つの版になる
+  assert.deepEqual(schemaEvolution.details["versions"], [1, 2, 3]);
   // カラム追加で schema ID が変わり、保持するスナップショットのスキーマも metadata に残る
   const {
     schemaIds: schemaIdsValue,
