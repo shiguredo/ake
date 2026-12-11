@@ -155,6 +155,9 @@ export class DuckDbIceberg {
     await this.dropRegistered();
     await this.#connection?.close();
     this.#connection = undefined;
+    const database = this.#database;
     this.#database = undefined;
+    // Worker を止めないと、シナリオを重ねるほど WebKit の資源が残る
+    await database?.terminate();
   }
 }
