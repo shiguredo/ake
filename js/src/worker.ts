@@ -10,7 +10,12 @@
 
 import { EngineRunner } from "./engine.ts";
 import { snapshotLockName } from "./lock.ts";
-import { WORKER_PROTOCOL_VERSION, tableDefinitionConflict, tableDefinitionOf } from "./messages.ts";
+import {
+  WORKER_PROTOCOL_VERSION,
+  fieldsExtend,
+  tableDefinitionConflict,
+  tableDefinitionOf,
+} from "./messages.ts";
 import type {
   AppendJsonRequest,
   DeleteFilesRequest,
@@ -27,10 +32,19 @@ import type {
 } from "./messages.ts";
 import { DEFAULT_PARTITION_MS } from "./retention.ts";
 import type { RetentionOptions } from "./retention.ts";
+import type { FieldDefinition } from "./schema.ts";
 import { parseSealedSegmentPath } from "./segment-path.ts";
 import { OpfsStorage } from "./storage/opfs.ts";
 import { messageOf, nameOf } from "./strings.ts";
 import type { EngineOptions, StartupExpiryCandidates } from "./wasm.ts";
+
+/** ワーカーが登録したテーブルの定義 */
+interface TableRegistration {
+  /** テーブル種別とスキーマの照合に使う文字列表現 */
+  readonly definition: string;
+  /** スカラーカラムのテーブルの場合は、そのカラム定義 */
+  readonly fields?: readonly FieldDefinition[];
+}
 
 /** 開いているストアの状態 */
 interface OpenStore {
@@ -67,7 +81,7 @@ interface OpenStore {
   /** ポートごとの、完了の応答を待つコミット */
   readonly clients: Map<MessagePort, Set<Promise<void>>>;
   /** 作成済みのテーブルの定義 (キーは名前、値は定義を文字列にしたもの) */
-  readonly tables: Map<string, string>;
+  readonly tables: Map<string, TableRegistration>;
 }
 
 /** 起動済みのエンジンと異なるリテンションが明示された */
@@ -371,17 +385,28 @@ function createTable(
   const definition = tableDefinitionOf(request);
   const existing = current.tables.get(request.name);
   if (existing !== undefined) {
-    if (existing !== definition) {
-      throw tableDefinitionConflict(request.name);
+    if (existing.definition === definition) {
+      return;
     }
-    return;
+    // 末尾へのカラム追加は、エンジンのスキーマを広げる。既存のデータは NULL で埋める
+    if (
+      request.type === "createTable" &&
+      existing.fields !== undefined &&
+      fieldsExtend(existing.fields, request.fields)
+    ) {
+      current.runner.alterTable(request.name, request.fields);
+      current.tables.set(request.name, { definition, fields: request.fields });
+      return;
+    }
+    throw tableDefinitionConflict(request.name);
   }
   if (request.type === "createTable") {
     current.runner.createTable(request.name, request.fields);
+    current.tables.set(request.name, { definition, fields: request.fields });
   } else {
     current.runner.createJsonTable(request.name, request.columns, request.payload);
+    current.tables.set(request.name, { definition });
   }
-  current.tables.set(request.name, definition);
 }
 
 /** 行を追加する。追加できなかった場合は、捨てた行数をタブへ知らせる */

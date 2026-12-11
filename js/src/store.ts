@@ -2,7 +2,12 @@
 
 import { JsonTable, jsonColumnsOf } from "./json.ts";
 import type { JsonSchema } from "./json.ts";
-import { WORKER_PROTOCOL_VERSION, tableDefinitionConflict, tableDefinitionOf } from "./messages.ts";
+import {
+  WORKER_PROTOCOL_VERSION,
+  fieldsExtend,
+  tableDefinitionConflict,
+  tableDefinitionOf,
+} from "./messages.ts";
 import type { MaintenanceClock, ResultValue, WorkerRequest, WorkerResponse } from "./messages.ts";
 import { readStorageStatus, requestPersistence } from "./persistence.ts";
 import type { StorageStatus } from "./persistence.ts";
@@ -263,7 +268,13 @@ function migrationOf(key: string): string {
 
 /** ワーカーの登録に成功したテーブルと、その定義 */
 type RegisteredTable =
-  | { readonly type: "table"; readonly definition: string; readonly table: Table<Schema> }
+  | {
+      readonly type: "table";
+      readonly definition: string;
+      /** 登録しているスキーマのカラム定義 */
+      readonly fields: readonly FieldDefinition[];
+      readonly table: Table<Schema>;
+    }
   | { readonly type: "jsonTable"; readonly definition: string; readonly table: JsonTable };
 
 /**
@@ -491,17 +502,38 @@ export class Store {
     const fields = fieldsOf(schema);
     const request = { type: "createTable", name, fields } as const;
     const definition = tableDefinitionOf(request);
-    const existing = this.#registeredTable(name, definition);
+    const existing = this.#tables.get(name);
     if (existing !== undefined) {
       if (existing.type !== "table") {
         throw tableDefinitionConflict(name);
       }
-      return existing.table;
+      if (existing.definition === definition) {
+        return existing.table;
+      }
+      // 末尾へのカラム追加は、ワーカーがエンジンのスキーマを広げる
+      if (!fieldsExtend(existing.fields, fields)) {
+        throw tableDefinitionConflict(name);
+      }
+      await this.#registerTable(request);
+      const table = new Table<TableSchema>(
+        name,
+        fields,
+        () => this.#batchRows.rows,
+        (...arguments_) => {
+          this.#append(...arguments_);
+        },
+        () => {
+          this.#ensureOpen();
+        },
+      );
+      this.#tables.set(name, { type: "table", definition, fields, table });
+      this.#updateBatchRows();
+      return table;
     }
     await this.#registerTable(request);
     // 同じ定義で同時に登録を求めた呼び出しが先に解決した場合は、同じバッファを使う
-    const registered = this.#registeredTable(name, definition);
-    if (registered?.type === "table") {
+    const registered = this.#tables.get(name);
+    if (registered?.type === "table" && registered.definition === definition) {
       return registered.table;
     }
     const table = new Table<TableSchema>(
@@ -515,7 +547,7 @@ export class Store {
         this.#ensureOpen();
       },
     );
-    this.#tables.set(name, { type: "table", definition, table });
+    this.#tables.set(name, { type: "table", definition, fields, table });
     this.#updateBatchRows();
     return table;
   }

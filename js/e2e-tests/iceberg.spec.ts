@@ -228,6 +228,14 @@ test("Iceberg の仮想 FS 読み取りを一通り検証する", async ({ page,
   assert.equal(crossPartition.details["count"], 2);
   assert.equal(crossPartition.details["total"], 3);
 
+  const schemaEvolution = scenarioOf(results, "schema_evolution");
+  assertSucceeded(schemaEvolution);
+  // カラム追加の前の行は NULL、後の行は値を持つ
+  assert.equal(schemaEvolution.details["count"], 4);
+  assert.equal(schemaEvolution.details["regions"], 2);
+  assert.equal(schemaEvolution.details["oldRegion"], undefined);
+  assert.equal(schemaEvolution.details["newRegion"], "tyo");
+
   const deletionVector = scenarioOf(results, "deletion_vector");
   assertSucceeded(deletionVector);
   assert.deepEqual(deletionVector.details["readBeforeDelete"], [1, 2, 3, 4, 5]);

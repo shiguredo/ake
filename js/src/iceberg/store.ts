@@ -22,8 +22,9 @@
 import { jsonColumnsOf } from "../json.ts";
 import type { JsonSchema, JsonTable } from "../json.ts";
 import { acquireReadLock, acquireWriteLock, catalogLockName } from "../lock.ts";
+import { fieldsExtend } from "../messages.ts";
 import { fieldsOf } from "../schema.ts";
-import type { FieldDefinition, Schema } from "../schema.ts";
+import type { FieldDefinition, Schema, ValueType } from "../schema.ts";
 import { parseSealedSegmentPath } from "../segment-path.ts";
 import { Store, openConfiguredStore } from "../store.ts";
 import type { DroppedRows, SegmentInfo, Snapshot, StorageFailure, StoreOptions } from "../store.ts";
@@ -251,6 +252,8 @@ export class IcebergStore {
   }
   /** このストアで登録したテーブル */
   readonly #tables = new Map<string, RegisteredTable>();
+  /** スキーマを広げたが、まだカタログを新しいスキーマにしていないテーブル */
+  readonly #pendingSchemaChanges = new Set<string>();
   /** 閉じていない snapshot が保持しているカタログの読み取りロックの解放関数 */
   readonly #snapshotReleases = new Set<() => Promise<void>>();
   /** 自動コミットのタイマー */
@@ -380,9 +383,16 @@ export class IcebergStore {
 
   /** テーブルを登録する。スキーマは commit 時のメタデータの組み立てに使う */
   async table<SchemaType extends Schema>(name: string, schema: SchemaType) {
-    await this.#ensureSchemaMatches(name, fieldsOf(schema));
+    const fields = fieldsOf(schema);
+    const change = await this.#schemaChangeOf(name, fields);
+    if (change === "mismatch") {
+      throw new SchemaMismatchError(name);
+    }
     const table = await this.#store.table(name, schema);
     this.#tables.set(name, { kind: "scalar", schema });
+    if (change === "extend") {
+      this.#pendingSchemaChanges.add(name);
+    }
     return table;
   }
 
@@ -626,6 +636,30 @@ export class IcebergStore {
   }
 
   /**
+   * カタログに保存しているスキーマに対して、登録しようとしているスキーマがどう違うかを返す
+   *
+   * 同じなら `same`、末尾への NULL を許容するカラムの追加なら `extend`、
+   * それ以外の変更は `mismatch` である。
+   */
+  async #schemaChangeOf(
+    name: string,
+    fields: readonly FieldDefinition[],
+  ): Promise<"same" | "extend" | "mismatch"> {
+    const record = await this.#catalog.load(name);
+    if (record === undefined) {
+      return "same";
+    }
+    if (await matchesIcebergSchema(record, fields)) {
+      return "same";
+    }
+    const current = userFieldsOfMetadata(record.metadataBytes);
+    if (current === undefined) {
+      return "mismatch";
+    }
+    return fieldsExtend(current, fields) ? "extend" : "mismatch";
+  }
+
+  /**
    * カタログに保存しているスキーマと、登録しようとしているスキーマが同じかどうかを確かめる
    *
    * Iceberg のスキーマは field ID でカラムを識別する。違うスキーマで登録し直すと、
@@ -641,6 +675,94 @@ export class IcebergStore {
     }
     if (!(await matchesIcebergSchema(record, fields))) {
       throw new SchemaMismatchError(name);
+    }
+  }
+
+  /**
+   * スキーマを広げたテーブルの既存ファイルを、新しいスキーマで書き直して公開する
+   *
+   * 現在のスナップショットのファイルがすべて新しいスキーマになるよう、すべてのパーティションを
+   * 書き直す。元のファイルは、過去の版が参照しなくなるまで残す。
+   */
+  async #rewriteSchemasAndPublish(): Promise<void> {
+    const before = await this.#store.snapshotWithoutLease();
+    let after: Snapshot | undefined;
+    try {
+      const previousRecords = await this.#loadRecords();
+      const currentPaths = new Set<string>();
+      for (const record of previousRecords.values()) {
+        for (const path of pathsOf(record)) {
+          currentPaths.add(path);
+        }
+      }
+      const rewrittenPaths = new Set<string>();
+      for (const table of this.#pendingSchemaChanges) {
+        const record = previousRecords.get(table);
+        const registered = this.#tables.get(table);
+        if (
+          record === undefined ||
+          registered?.kind !== "scalar" ||
+          record.dataFiles.length === 0
+        ) {
+          // eslint-disable-next-line no-continue -- 書き換えないテーブルは飛ばす
+          continue;
+        }
+        const lineage: Record<string, readonly [string, string]> = {};
+        for (const file of record.dataFiles) {
+          if (
+            file.firstRowId === undefined ||
+            file.dataSequenceNumber === undefined ||
+            file.partitionMs === undefined ||
+            file.partitionStartMs === undefined
+          ) {
+            throw new Error(`cannot rewrite a table without lineage or partition: table=${table}`);
+          }
+          lineage[file.relativePath] = [file.firstRowId, String(file.dataSequenceNumber)];
+        }
+        // 書き直しはパーティション単位で行う。エンジンの 1 回の書き直しは 1 パーティションだけを扱う
+        const partitions = new Map<string, string[]>();
+        for (const file of record.dataFiles) {
+          const key = `${file.partitionMs}/${file.partitionStartMs}`;
+          const paths = partitions.get(key) ?? [];
+          paths.push(file.relativePath);
+          partitions.set(key, paths);
+        }
+        for (const paths of partitions.values()) {
+          const result = await this.#store.rewriteSegments(
+            table,
+            paths,
+            fieldsOf(registered.schema),
+            lineage,
+          );
+          if (result.compacted === 0) {
+            throw new Error(`cannot rewrite a table for a schema change: table=${table}`);
+          }
+          for (const path of paths) {
+            rewrittenPaths.add(path);
+          }
+        }
+      }
+      after = await this.#store.snapshotWithoutLease();
+      const beforeIds = new Set(before.segments.map((segment) => segment.id));
+      const outputs = after.segments.filter((segment) => !beforeIds.has(segment.id));
+      // スキーマの書き直しでは、入力をそのまま指定しているため、パスで置き換えを求める
+      const replaced = before.segments.filter(
+        (input) =>
+          currentPaths.has(segmentRelativePathOf(input)) &&
+          rewrittenPaths.has(segmentRelativePathOf(input)),
+      );
+      const replacedIds = new Set(replaced.map((segment) => segment.id));
+      const catalogSegments = [
+        ...before.segments.filter(
+          (segment) =>
+            currentPaths.has(segmentRelativePathOf(segment)) && !replacedIds.has(segment.id),
+        ),
+        ...outputs,
+      ];
+      await this.#publishCompaction(previousRecords, after, catalogSegments, outputs, replaced);
+    } finally {
+      await after?.close();
+      await before.close();
     }
   }
 
@@ -1005,6 +1127,11 @@ export class IcebergStore {
         // コミットで確定したファイルも、公開前に期限を判定する。
         await this.#expireData();
         await this.#reclaimFiles();
+      }
+      // スキーマを広げたテーブルは、カタログを公開する前に既存のファイルを書き直す
+      if (this.#pendingSchemaChanges.size > 0) {
+        await this.#rewriteSchemasAndPublish();
+        this.#pendingSchemaChanges.clear();
       }
       const previousRecords = await this.#loadRecords();
       const retainedPaths = await this.#retainedPathsOf();
@@ -1448,6 +1575,11 @@ export class IcebergStore {
   async #compactUnderCatalogLock(): Promise<CompactionResult> {
     const before = await this.#store.snapshot();
     try {
+      // スキーマを広げたテーブルは、カタログを公開する前に既存のファイルを書き直す
+      if (this.#pendingSchemaChanges.size > 0) {
+        await this.#rewriteSchemasAndPublish();
+        this.#pendingSchemaChanges.clear();
+      }
       const previousRecords = await this.#loadRecords();
       const retainedPaths = await this.#retainedPathsOf();
       const currentPaths = new Set<string>();
@@ -1580,13 +1712,22 @@ function rewrittenFilesOf(
 ): Map<string, { firstRowId: bigint; dataSequenceNumber: number }> {
   const rewrittenFiles = new Map<string, { firstRowId: bigint; dataSequenceNumber: number }>();
   for (const output of outputs) {
-    const inputs = replaced.filter(
+    let inputs = replaced.filter(
       (input) =>
         input.partitionMs === output.partitionMs &&
         input.partitionStartMs === output.partitionStartMs &&
         input.sequence >= output.sequence &&
         input.lastSequence <= output.lastSequence,
     );
+    if (inputs.length === 0) {
+      // スキーマを変える書き直しでは、出力に新しい連番を割り当てるため、
+      // 連番の範囲では入力を求められない。同じパーティションの入力を対応させる
+      inputs = replaced.filter(
+        (input) =>
+          input.partitionMs === output.partitionMs &&
+          input.partitionStartMs === output.partitionStartMs,
+      );
+    }
     const inputFiles = inputs.flatMap((input) => {
       const path = segmentRelativePathOf(input);
       const file = previous?.dataFiles.find((candidate) => candidate.relativePath === path);
@@ -1685,4 +1826,72 @@ function deletedFilesOf(segments: readonly SegmentInfo[]): {
     rowCount: segments.reduce((total, segment) => total + (segment.rows ?? 0n), 0n),
     fileSize: segments.reduce((total, segment) => total + segment.bytes, 0n),
   };
+}
+
+/** Iceberg の型を、Ake のスカラーカラムの型へ戻す */
+const ICEBERG_VALUE_TYPES: Readonly<Record<string, ValueType>> = {
+  boolean: "boolean",
+  int: "int32",
+  long: "int64",
+  float: "float32",
+  double: "float64",
+  binary: "binary",
+  string: "string",
+};
+
+/** パーティション用のカラムの名前 */
+const PARTITION_COLUMN_NAME = "_ake_partition_start_ms";
+
+/** metadata.json のスキーマから、ユーザーのカラム定義を読む */
+function userFieldsOfMetadata(metadataBytes: Uint8Array): FieldDefinition[] | undefined {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(new TextDecoder().decode(metadataBytes));
+  } catch {
+    return undefined;
+  }
+  if (typeof parsed !== "object" || parsed === null) {
+    return undefined;
+  }
+  const schemasValue: unknown = Reflect.get(parsed, "schemas");
+  const currentIdValue: unknown = Reflect.get(parsed, "current-schema-id");
+  if (!Array.isArray(schemasValue)) {
+    return undefined;
+  }
+  const currentId = typeof currentIdValue === "number" ? currentIdValue : 0;
+  const current: unknown = schemasValue.find(
+    (candidate) =>
+      typeof candidate === "object" &&
+      candidate !== null &&
+      Reflect.get(candidate, "schema-id") === currentId,
+  );
+  if (typeof current !== "object" || current === null) {
+    return undefined;
+  }
+  const rawFields: unknown = Reflect.get(current, "fields");
+  if (!Array.isArray(rawFields)) {
+    return undefined;
+  }
+  const fields: FieldDefinition[] = [];
+  for (const raw of rawFields) {
+    if (typeof raw !== "object" || raw === null) {
+      return undefined;
+    }
+    const name: unknown = Reflect.get(raw, "name");
+    const required: unknown = Reflect.get(raw, "required");
+    const typeName: unknown = Reflect.get(raw, "type");
+    if (typeof name !== "string" || typeof required !== "boolean" || typeof typeName !== "string") {
+      return undefined;
+    }
+    // パーティション用のカラムは、ユーザーのカラムではない
+    if (name !== PARTITION_COLUMN_NAME) {
+      const type = ICEBERG_VALUE_TYPES[typeName];
+      if (type === undefined) {
+        // timestamp や variant を含むテーブルは、スキーマの拡張をまだ受け付けない
+        return undefined;
+      }
+      fields.push({ name, type, nullable: !required });
+    }
+  }
+  return fields;
 }

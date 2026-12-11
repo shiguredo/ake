@@ -109,6 +109,30 @@ export function tableDefinitionOf(
     : JSON.stringify({ type: request.type, columns: request.columns, payload: request.payload });
 }
 
+/**
+ * スキーマが、既存のカラムを変えずに末尾へ追加する形になっているかどうかを返す
+ *
+ * 追加するカラムは NULL を許容しなければならない。既存の行を既定値なしでは埋められないためである。
+ */
+export function fieldsExtend(
+  current: readonly FieldDefinition[],
+  next: readonly FieldDefinition[],
+): boolean {
+  return (
+    next.length > current.length &&
+    current.every((field, index) => {
+      const other = next[index];
+      return (
+        other !== undefined &&
+        field.name === other.name &&
+        field.type === other.type &&
+        field.nullable === other.nullable
+      );
+    }) &&
+    next.slice(current.length).every((field) => field.nullable)
+  );
+}
+
 /** 同名のテーブルが異なる定義で登録されている */
 export function tableDefinitionConflict(name: string): Error {
   return new Error(`table is already open with a different definition: name=${name}`);

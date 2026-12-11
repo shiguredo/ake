@@ -362,7 +362,9 @@ fn encode_snapshot(request: &str, sync: &[u8]) -> Result<SnapshotArtifacts, Stri
             previous.fields
         } else {
             let fields = parse_fields(member(input, "fields").map_err(text_error)?)?;
-            if fields != previous.fields {
+            if fields != previous.fields
+                && (operation != Operation::Replace || !fields_extend(&previous.fields, &fields))
+            {
                 return Err(String::from(
                     "iceberg schema does not match the previous snapshot",
                 ));
@@ -486,4 +488,14 @@ fn encode_snapshot(request: &str, sync: &[u8]) -> Result<SnapshotArtifacts, Stri
         metadata_log: &metadata_log,
         sync_markers,
     })
+}
+
+/// スキーマが、既存のカラムを変えずに末尾へ追加する形になっているかどうかを返す。
+fn fields_extend(previous: &[Field], next: &[Field]) -> bool {
+    previous.len() < next.len()
+        && previous.iter().zip(next).all(|(old, new)| {
+            old.name() == new.name()
+                && old.data_type() == new.data_type()
+                && old.is_nullable() == new.is_nullable()
+        })
 }

@@ -1669,6 +1669,69 @@ async function deletionVectorScenario(): Promise<Record<string, unknown>> {
   }
 }
 
+/** 末尾にカラムを追加できるかを確かめるシナリオ */
+async function schemaEvolutionScenario(): Promise<Record<string, unknown>> {
+  const directory = newDirectory("schema-evolution");
+  const store = await IcebergStore.open({ directory, autoCommitIntervalMs: 0 });
+  try {
+    const table = await store.table(BASIC_TABLE, BASIC_SCHEMA);
+    table.append({ id: 1, value: 1, name: "one" });
+    table.append({ id: 2, value: 2, name: "two" });
+    await store.commit();
+
+    // 末尾に NULL を許容するカラムを足す
+    const extended = await store.table(BASIC_TABLE, { ...BASIC_SCHEMA, region: "string?" });
+    extended.append({ id: 3, value: 3, name: "three", region: "tyo" });
+    extended.append({ id: 4, value: 4, name: "four", region: "osa" });
+    await store.commit();
+
+    const rows = await store.read(BASIC_TABLE);
+    const regionOf = (id: number): unknown =>
+      rows.find((row) => Number(row["id"]) === id)?.["region"];
+
+    const snapshot = await store.icebergSnapshot();
+    let count: number;
+    let regions: number;
+    try {
+      const record = snapshot.records.get(BASIC_TABLE);
+      if (record === undefined) {
+        throw new Error("catalog record is missing");
+      }
+      const built = await buildIcebergTable({
+        directory,
+        table: BASIC_TABLE,
+        schema: { ...BASIC_SCHEMA, region: "string?" },
+        snapshot,
+        version: record.version,
+      });
+      const result = await queryRecord(
+        record,
+        built.dataFiles.map((file) => file.file),
+        "count(*) AS count, count(region) AS regions",
+      );
+      const [row] = result;
+      count = readNumber(row, "count");
+      regions = readNumber(row, "regions");
+    } finally {
+      await snapshot.close();
+    }
+
+    return {
+      count,
+      regions,
+      oldRegion: regionOf(1),
+      newRegion: regionOf(3),
+    };
+  } finally {
+    await store.close();
+    try {
+      await Store.destroy(directory);
+    } catch {
+      // 後始末の失敗は、シナリオの結果を変えない
+    }
+  }
+}
+
 /** コンパクションで参照を外した Puffin を回収できるかを確かめる */
 async function deletionGcScenario(): Promise<Record<string, unknown>> {
   const directory = newDirectory("deletion-gc");
@@ -3154,6 +3217,7 @@ const SCENARIOS: readonly {
   { name: "maintenance_without_auto_commit", run: maintenanceWithoutAutoCommitScenario },
   { name: "old_lineage_compaction", run: oldLineageCompactionScenario },
   { name: "deletion_vector", run: deletionVectorScenario },
+  { name: "schema_evolution", run: schemaEvolutionScenario },
   { name: "catalog_auto_compaction", run: catalogAutoCompactionScenario },
   { name: "auto_commit", run: autoCommitScenario },
   { name: "rewrite", run: rewriteScenario },
