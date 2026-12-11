@@ -177,6 +177,8 @@ export async function writeDeletionVectors(input: {
       cardinality: String(blob.cardinality),
       partitionStartMs: Number(parsed.partitionStartMs),
       deletedPositions: [...positions].map(BigInt).toSorted(comparePositions).map(String),
+      addedSnapshotId: input.version,
+      dataSequenceNumber: input.version,
     });
   }
   return { puffinRelativePath, deleteFiles };

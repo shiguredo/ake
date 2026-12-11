@@ -87,6 +87,8 @@ pub struct DeleteFileInput<'a> {
     pub cardinality: i64,
     /// 参照するデータファイルのパーティション開始時刻。
     pub partition_start_ms: i64,
+    /// 以前からある削除ベクターの来歴。新しく追加する場合は `None`。
+    pub origin: Option<FileOrigin>,
 }
 
 /// スナップショットに含まれる、または置き換えで外れたファイルの集計。
@@ -288,11 +290,6 @@ pub fn build_snapshot(input: &SnapshotInput<'_>) -> Result<SnapshotArtifacts, St
             }
         }
         Operation::Append => {
-            if !input.delete_files.is_empty() {
-                return Err(String::from(
-                    "iceberg append snapshot must not add delete files",
-                ));
-            }
             if deleted.files > 0 {
                 return Err(String::from(
                     "iceberg snapshot operation cannot delete files: only delete snapshots can",
@@ -345,7 +342,6 @@ pub fn build_snapshot(input: &SnapshotInput<'_>) -> Result<SnapshotArtifacts, St
     };
     if !input.delete_files.is_empty() {
         let mut delete_partition_bounds: Option<(i64, i64)> = None;
-        let mut delete_rows = 0_i64;
         let mut manifest_files = Vec::with_capacity(input.delete_files.len());
         let mut paths = Vec::with_capacity(input.delete_files.len());
         let mut referenced = Vec::with_capacity(input.delete_files.len());
@@ -361,15 +357,36 @@ pub fn build_snapshot(input: &SnapshotInput<'_>) -> Result<SnapshotArtifacts, St
                     maximum.max(file.partition_start_ms),
                 ),
             });
-            delete_rows = delete_rows
-                .checked_add(file.cardinality)
-                .ok_or("iceberg delete rows exceed i64")?;
         }
+        let mut added_delete_files = 0;
+        let mut existing_delete_files = 0;
+        let mut added_delete_rows = 0_i64;
+        let mut existing_delete_rows = 0_i64;
         for (index, file) in input.delete_files.iter().enumerate() {
+            let (status, snapshot_id, data_sequence_number) = match file.origin {
+                Some(origin) => {
+                    existing_delete_files += 1;
+                    existing_delete_rows = existing_delete_rows
+                        .checked_add(file.cardinality)
+                        .ok_or("iceberg delete rows exceed i64")?;
+                    (
+                        FileStatus::Existing,
+                        origin.snapshot_id,
+                        origin.sequence_number,
+                    )
+                }
+                None => {
+                    added_delete_files += 1;
+                    added_delete_rows = added_delete_rows
+                        .checked_add(file.cardinality)
+                        .ok_or("iceberg delete rows exceed i64")?;
+                    (FileStatus::Added, input.snapshot_id, input.version)
+                }
+            };
             manifest_files.push(ManifestDataFile {
-                status: FileStatus::Added,
-                snapshot_id: input.snapshot_id,
-                data_sequence_number: input.version,
+                status,
+                snapshot_id,
+                data_sequence_number,
                 first_row_id: None,
                 path: &paths[index],
                 size_in_bytes: file.size_in_bytes,
@@ -397,12 +414,11 @@ pub fn build_snapshot(input: &SnapshotInput<'_>) -> Result<SnapshotArtifacts, St
             manifest_path: &delete_manifest_storage,
             manifest_length: i64::try_from(bytes.len())
                 .map_err(|_| "iceberg delete manifest is too large")?,
-            added_data_files: i32::try_from(manifest_files.len())
-                .map_err(|_| "too many iceberg delete files")?,
-            existing_data_files: 0,
+            added_data_files: added_delete_files,
+            existing_data_files: existing_delete_files,
             deleted_data_files: 0,
-            added_rows: delete_rows,
-            existing_rows: 0,
+            added_rows: added_delete_rows,
+            existing_rows: existing_delete_rows,
             deleted_rows: 0,
             min_sequence_number: input.version,
             first_row_id: None,
@@ -1052,6 +1068,7 @@ mod deletion_snapshot_tests {
             content_size_in_bytes: 50,
             cardinality: 1,
             partition_start_ms: 0,
+            origin: None,
         }];
         let artifacts = build_snapshot(&SnapshotInput {
             store_path: "opfs://ake",

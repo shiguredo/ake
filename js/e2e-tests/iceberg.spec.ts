@@ -203,11 +203,20 @@ test("Iceberg の仮想 FS 読み取りを一通り検証する", async ({ page,
   const deletionVector = scenarioOf(results, "deletion_vector");
   assertSucceeded(deletionVector);
   assert.equal(deletionVector.details["deleted"], 2);
-  assert.equal(deletionVector.details["count"], 3);
-  assert.equal(deletionVector.details["total"], 9);
-  assert.equal(deletionVector.details["deleteFiles"], 2);
-  assert.equal(deletionVector.details["hasDeleteManifest"], true);
-  assert.equal(deletionVector.details["dataFiles"], 5);
+  assert.equal(deletionVector.details["repeated"], 0);
+  assert.deepEqual(deletionVector.details["afterDelete"], {
+    count: 3,
+    total: 9,
+    deleteFiles: 2,
+  });
+  // 追記後も削除ベクターが引き継がれ、削除済みの行は戻らない
+  assert.deepEqual(deletionVector.details["afterAppend"], {
+    count: 4,
+    total: 15,
+    deleteFiles: 2,
+  });
+  // 削除ベクターがある間は、コンパクションを拒否する
+  assert.match(String(deletionVector.details["compactionError"]), /deletion vectors/u);
 
   const autoCompaction = scenarioOf(results, "catalog_auto_compaction");
   assertSucceeded(autoCompaction);

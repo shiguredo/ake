@@ -123,6 +123,16 @@ function hasOpenCatalogReadLock(name: string): boolean {
 }
 
 /** 開いている snapshot があるため、カタログを排他で更新できなかった */
+export class CompactionWithDeletionVectorsError extends Error {
+  override readonly name = "CompactionWithDeletionVectorsError";
+  readonly table: string;
+
+  constructor(table: string) {
+    super(`compaction is not supported for a table with deletion vectors: table=${table}`);
+    this.table = table;
+  }
+}
+
 export class SnapshotOpenError extends Error {
   constructor(operation: string) {
     super(`cannot ${operation} while a snapshot of this store is open: close the snapshot first`);
@@ -490,6 +500,10 @@ export class IcebergStore {
     }
     const snapshot = await this.snapshot();
     try {
+      // 削除ベクターがある間は、コンパクションで削除を失わないよう自動でも行わない
+      if ([...snapshot.records.values()].some((record) => (record.deleteFiles?.length ?? 0) > 0)) {
+        return;
+      }
       const counts = new Map<string, number>();
       for (const segment of snapshot.segments) {
         counts.set(segment.table, (counts.get(segment.table) ?? 0) + 1);
@@ -835,6 +849,9 @@ export class IcebergStore {
         ...(latestMetadata === undefined ? {} : { previous: latestMetadata }),
         retained,
         ...(rewrittenFiles === undefined ? {} : { rewrittenFiles }),
+        ...(replaced !== undefined || latestMetadata?.deleteFiles === undefined
+          ? {}
+          : { deleteFiles: latestMetadata.deleteFiles }),
         ...(replaced === undefined
           ? {}
           : {
@@ -879,6 +896,11 @@ export class IcebergStore {
         await this.#reclaimFiles();
       }
       const previousRecords = await this.#loadRecords();
+      for (const [table, record] of previousRecords) {
+        if ((record.deleteFiles?.length ?? 0) > 0) {
+          throw new CompactionWithDeletionVectorsError(table);
+        }
+      }
       const retainedPaths = await this.#retainedPathsOf();
       const snapshot = await this.#store.snapshot();
       try {
@@ -1142,6 +1164,11 @@ export class IcebergStore {
     const before = await this.#store.snapshot();
     try {
       const previousRecords = await this.#loadRecords();
+      for (const [table, record] of previousRecords) {
+        if ((record.deleteFiles?.length ?? 0) > 0) {
+          throw new CompactionWithDeletionVectorsError(table);
+        }
+      }
       const retainedPaths = await this.#retainedPathsOf();
       const currentPaths = new Set<string>();
       for (const record of previousRecords.values()) {

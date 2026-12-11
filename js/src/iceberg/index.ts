@@ -4,7 +4,7 @@
 // 書き出す。IndexedDB をカタログとして使う実装もここに含む。
 
 export { IcebergCatalog, openCatalog, toCatalogRecord } from "./catalog.ts";
-export { IcebergStore } from "./store.ts";
+export { CompactionWithDeletionVectorsError, IcebergStore } from "./store.ts";
 export type { IcebergStoreOptions } from "./store.ts";
 export type { CatalogDataFile, CatalogRecord } from "./catalog.ts";
 export {

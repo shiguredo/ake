@@ -1425,6 +1425,9 @@ async function largeRandomScenario(): Promise<Record<string, unknown>> {
  */
 /**
  * 述語で行を削除し、DuckDB の Iceberg 拡張が削除ベクターを適用するかを確かめる。
+ *
+ * 削除後に追記しても削除ベクターが引き継がれることと、削除ベクターがある間は
+ * コンパクションを拒否することも確認する。
  */
 async function deletionVectorScenario(): Promise<Record<string, unknown>> {
   const directory = newDirectory("deletion-vector");
@@ -1440,45 +1443,66 @@ async function deletionVectorScenario(): Promise<Record<string, unknown>> {
       BASIC_TABLE,
       (row) => Number(row["id"]) === 2 || Number(row["id"]) === 4,
     );
-    const snapshot = await store.snapshot();
-    try {
-      const record = snapshot.records.get(BASIC_TABLE);
-      if (record === undefined) {
-        throw new Error("catalog record is missing");
-      }
-      const built = await buildIcebergTable({
-        directory,
-        table: BASIC_TABLE,
-        schema: BASIC_SCHEMA,
-        snapshot,
-        version: record.version,
-      });
-      const deleteFiles = [];
-      for (const file of record.deleteFiles ?? []) {
-        deleteFiles.push({
-          path: `opfs://${directory}/${file.puffinRelativePath}`,
-          file: await readOpfsFile(directory, file.puffinRelativePath),
+    const repeated = await store.deleteWhere(
+      BASIC_TABLE,
+      (row) => Number(row["id"]) === 2 || Number(row["id"]) === 4,
+    );
+
+    const query = async (): Promise<{ count: number; total: number; deleteFiles: number }> => {
+      const snapshot = await store.snapshot();
+      try {
+        const record = snapshot.records.get(BASIC_TABLE);
+        if (record === undefined) {
+          throw new Error("catalog record is missing");
+        }
+        const built = await buildIcebergTable({
+          directory,
+          table: BASIC_TABLE,
+          schema: BASIC_SCHEMA,
+          snapshot,
+          version: record.version,
         });
+        const deleteFiles = [];
+        for (const file of record.deleteFiles ?? []) {
+          deleteFiles.push({
+            path: `opfs://${directory}/${file.puffinRelativePath}`,
+            file: await readOpfsFile(directory, file.puffinRelativePath),
+          });
+        }
+        const rows = await queryRecord(
+          record,
+          built.dataFiles.map((file) => file.file),
+          "count(*) AS count, sum(value) AS total",
+          deleteFiles,
+        );
+        const [row] = rows;
+        return {
+          count: readNumber(row, "count"),
+          total: readNumber(row, "total"),
+          deleteFiles: record.deleteFiles?.length ?? 0,
+        };
+      } finally {
+        await snapshot.close();
       }
-      const rows = await queryRecord(
-        record,
-        built.dataFiles.map((file) => file.file),
-        "count(*) AS count, sum(value) AS total",
-        deleteFiles,
-      );
-      const [row] = rows;
-      return {
-        deleted,
-        count: readNumber(row, "count"),
-        total: readNumber(row, "total"),
-        deleteFiles: record.deleteFiles?.length ?? 0,
-        hasDeleteManifest:
-          record.deleteManifestPath !== undefined && record.deleteManifestBytes !== undefined,
-        dataFiles: record.dataFiles.length,
-      };
-    } finally {
-      await snapshot.close();
+    };
+
+    const afterDelete = await query();
+    table.append({ id: 6, value: 6, name: "row6" });
+    await store.commit();
+    const afterAppend = await query();
+    let compactionError = "";
+    try {
+      await store.compact();
+    } catch (error) {
+      compactionError = errorMessage(error);
     }
+    return {
+      deleted,
+      repeated,
+      afterDelete,
+      afterAppend,
+      compactionError,
+    };
   } finally {
     await store.close();
     try {

@@ -63,6 +63,8 @@ export interface DeleteFileForEncoding {
   readonly contentSizeInBytes: string;
   readonly cardinality: string;
   readonly partitionStartMs: number;
+  readonly addedSnapshotId?: number;
+  readonly dataSequenceNumber?: number;
 }
 
 /** 外したコンパクション入力の集計 */

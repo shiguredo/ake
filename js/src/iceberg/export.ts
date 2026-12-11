@@ -385,6 +385,8 @@ export async function buildIcebergFromFields(
               contentSizeInBytes: file.contentSizeInBytes,
               cardinality: file.cardinality,
               partitionStartMs: file.partitionStartMs,
+              addedSnapshotId: file.addedSnapshotId,
+              dataSequenceNumber: file.dataSequenceNumber,
             })),
           }),
       version,
@@ -442,6 +444,9 @@ export async function buildDeleteSnapshot(
     throw new Error(`invalid iceberg catalog table path: path=${record.tablePath}`);
   }
   const version = record.version + 1;
+  const deleteFiles = (record.deleteFiles ?? []).filter(
+    (file) => !removedPaths.has(file.referencedDataFile),
+  );
   const { fileOrigins, deleteManifestPath, deleteManifestBytes, ...artifacts } =
     await encodeIcebergSnapshot({
       retained,
@@ -450,6 +455,21 @@ export async function buildDeleteSnapshot(
       previous: record,
       version,
       operation: "delete",
+      ...(deleteFiles.length === 0
+        ? {}
+        : {
+            deleteFiles: deleteFiles.map((file) => ({
+              relativePath: file.puffinRelativePath,
+              sizeInBytes: file.puffinSizeInBytes,
+              referencedDataFile: file.referencedDataFile,
+              contentOffset: file.contentOffset,
+              contentSizeInBytes: file.contentSizeInBytes,
+              cardinality: file.cardinality,
+              partitionStartMs: file.partitionStartMs,
+              addedSnapshotId: file.addedSnapshotId,
+              dataSequenceNumber: file.dataSequenceNumber,
+            })),
+          }),
       files: record.dataFiles.map((file) => ({
         ...file,
         deleted: removedPaths.has(file.relativePath),
@@ -465,6 +485,7 @@ export async function buildDeleteSnapshot(
     dataFiles,
     ...(deleteManifestPath === undefined ? {} : { deleteManifestPath }),
     ...(deleteManifestBytes === undefined ? {} : { deleteManifestBytes }),
+    ...(deleteFiles.length === 0 ? {} : { deleteFiles }),
   };
 }
 

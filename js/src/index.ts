@@ -6,6 +6,7 @@
 // 低レベル API は `@shiguredo/ake/api` にある。通常は、このエントリの Store を使う。
 
 export {
+  CompactionWithDeletionVectorsError,
   IcebergStore as Store,
   SchemaMismatchError,
   SnapshotOpenError,

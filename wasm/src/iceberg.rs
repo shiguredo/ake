@@ -427,6 +427,7 @@ fn encode_snapshot(request: &str, sync: &[u8]) -> Result<SnapshotArtifacts, Stri
         content_size_in_bytes: i64,
         cardinality: i64,
         partition_start_ms: i64,
+        origin: Option<FileOrigin>,
     }
     let delete_inputs: Vec<DeleteFileJson> =
         optional::<Vec<JsonValue<'_, '_>>>(input, "deleteFiles")
@@ -442,6 +443,14 @@ fn encode_snapshot(request: &str, sync: &[u8]) -> Result<SnapshotArtifacts, Stri
                     content_size_in_bytes: long(file, "contentSizeInBytes")?,
                     cardinality: long(file, "cardinality")?,
                     partition_start_ms: long(file, "partitionStartMs")?,
+                    origin: optional::<i64>(file, "addedSnapshotId")
+                        .map_err(text_error)?
+                        .zip(optional::<i64>(file, "dataSequenceNumber").map_err(text_error)?)
+                        .map(|(snapshot_id, sequence_number)| FileOrigin {
+                            snapshot_id,
+                            sequence_number,
+                            first_row_id: None,
+                        }),
                 })
             })
             .collect::<Result<_, String>>()?;
@@ -455,6 +464,7 @@ fn encode_snapshot(request: &str, sync: &[u8]) -> Result<SnapshotArtifacts, Stri
             content_size_in_bytes: file.content_size_in_bytes,
             cardinality: file.cardinality,
             partition_start_ms: file.partition_start_ms,
+            origin: file.origin,
         })
         .collect();
     let store_path: String = get(input, "storePath").map_err(text_error)?;
