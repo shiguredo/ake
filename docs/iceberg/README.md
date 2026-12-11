@@ -9,6 +9,7 @@ Iceberg の仕様そのものは [Apache Iceberg Table Spec](https://iceberg.apa
 - [メタデータとスキーマ](metadata.md)
 - [行リネージ](row-lineage.md)
 - [Deletion Vectors](deletion-vectors.md)
+- [スキーマ進化と既定値](schema-evolution.md)
 - [時刻の精度](timestamps.md)
 
 ## 基本方針
