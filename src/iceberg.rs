@@ -115,6 +115,29 @@ impl FileTotals {
     }
 }
 
+/// 削除ファイル (Puffin の削除ベクター) の集計。
+///
+/// summary の `total-delete-files` や `added-position-deletes` に書く。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DeleteFileTotals {
+    /// 削除ファイル数。
+    pub files: i32,
+    /// 削除する行数の合計。
+    pub position_deletes: i64,
+    /// 削除ファイルのバイト数の合計。
+    pub bytes: i64,
+}
+
+impl DeleteFileTotals {
+    /// 削除ベクター 1 つ分を加える。オーバーフローした場合は `None` を返す。
+    fn add(&mut self, file: &DeleteFileInput<'_>) -> Option<()> {
+        self.files = self.files.checked_add(1)?;
+        self.position_deletes = self.position_deletes.checked_add(file.cardinality)?;
+        self.bytes = self.bytes.checked_add(file.size_in_bytes)?;
+        Some(())
+    }
+}
+
 /// Iceberg v3 のスナップショットを生成するための入力。
 #[derive(Debug)]
 pub struct SnapshotInput<'a> {
@@ -199,6 +222,9 @@ pub fn build_snapshot(input: &SnapshotInput<'_>) -> Result<SnapshotArtifacts, St
     let mut existing = FileTotals::default();
     let mut deleted = FileTotals::default();
     let mut live = FileTotals::default();
+    // 削除ファイルの集計は、summary に書くためデータファイルとは別に数える
+    let mut delete_total = DeleteFileTotals::default();
+    let mut delete_added = DeleteFileTotals::default();
     let mut min_sequence_number = input.version;
     let mut partition_bounds: Option<(i64, i64)> = None;
     let mut seen_paths = BTreeSet::new();
@@ -358,6 +384,9 @@ pub fn build_snapshot(input: &SnapshotInput<'_>) -> Result<SnapshotArtifacts, St
         let mut added_delete_rows = 0_i64;
         let mut existing_delete_rows = 0_i64;
         for (index, file) in input.delete_files.iter().enumerate() {
+            delete_total
+                .add(file)
+                .ok_or("iceberg delete file totals overflow")?;
             let (status, snapshot_id, data_sequence_number) = match file.origin {
                 Some(origin) => {
                     existing_delete_files += 1;
@@ -375,6 +404,9 @@ pub fn build_snapshot(input: &SnapshotInput<'_>) -> Result<SnapshotArtifacts, St
                     added_delete_rows = added_delete_rows
                         .checked_add(file.cardinality)
                         .ok_or("iceberg delete rows exceed i64")?;
+                    delete_added
+                        .add(file)
+                        .ok_or("iceberg delete file totals overflow")?;
                     (FileStatus::Added, input.snapshot_id, input.version)
                 }
             };
@@ -448,6 +480,8 @@ pub fn build_snapshot(input: &SnapshotInput<'_>) -> Result<SnapshotArtifacts, St
             // 置き換えでも、実際に外したファイルの集計を summary に書く
             deleted,
             live,
+            delete_files: delete_total,
+            added_delete_files: delete_added,
             history: input.history,
             metadata_log: input.metadata_log,
         },
@@ -992,6 +1026,83 @@ mod tests {
         assert!(
             !artifacts.delete_manifest.is_empty(),
             "削除 manifest が空である"
+        );
+    }
+
+    /// 削除ベクターの集計が summary に載る。
+    #[test]
+    fn build_snapshot_delete_summary_counts_position_deletes() {
+        let sync = [[0x33_u8; 16]; 2];
+        let live = "tables/events/partition_ms=3600000/partition_start_ms=0/000000.parquet";
+        let origin = FileOrigin {
+            snapshot_id: 100,
+            sequence_number: 1,
+            first_row_id: Some(0),
+        };
+        let files = [file(live, 3, Some(origin), false)];
+        let delete_files = [
+            DeleteFileInput {
+                relative_path: "tables/events/metadata/dv-2.puffin",
+                size_in_bytes: 64,
+                referenced_data_file: live,
+                content_offset: 4,
+                content_size_in_bytes: 32,
+                cardinality: 2,
+                partition_start_ms: 0,
+                origin: None,
+            },
+            DeleteFileInput {
+                relative_path: "tables/events/metadata/dv-1.puffin",
+                size_in_bytes: 48,
+                referenced_data_file: live,
+                content_offset: 4,
+                content_size_in_bytes: 24,
+                cardinality: 1,
+                partition_start_ms: 0,
+                origin: Some(FileOrigin {
+                    snapshot_id: 100,
+                    sequence_number: 1,
+                    first_row_id: None,
+                }),
+            },
+        ];
+        let artifacts = build_snapshot(&SnapshotInput {
+            store_path: "opfs://ake",
+            table: "events",
+            table_uuid: "00000000-0000-4000-8000-000000000000",
+            snapshot_id: 101,
+            parent_snapshot_id: Some(100),
+            version: 2,
+            timestamp_ms: 1_700_000_000_001,
+            fields: &fields(),
+            operation: Operation::Delete,
+            next_row_id: 3,
+            files: &files,
+            replaced: super::FileTotals::default(),
+            delete_files: &delete_files,
+            history: &[],
+            metadata_log: &[],
+            sync_markers: sync,
+        })
+        .expect("削除ベクター付きのスナップショットを作れる");
+        let text = core::str::from_utf8(&artifacts.metadata).expect("UTF-8 である");
+        // 参照する削除ファイルは 2 つ、削除する行は 3 行である
+        assert!(
+            text.contains("\"total-delete-files\":\"2\""),
+            "削除ファイル数が summary に無い: {text}"
+        );
+        assert!(
+            text.contains("\"total-position-deletes\":\"3\""),
+            "削除行数が summary に無い: {text}"
+        );
+        // 新しく追加したのは 1 ファイルで、2 行を削除する
+        assert!(
+            text.contains("\"added-delete-files\":\"1\""),
+            "追加した削除ファイル数が summary に無い: {text}"
+        );
+        assert!(
+            text.contains("\"added-position-deletes\":\"2\""),
+            "追加した削除行数が summary に無い: {text}"
         );
     }
 }

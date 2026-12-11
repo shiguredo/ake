@@ -22,6 +22,10 @@ export interface CatalogDataFile {
   readonly recordCount: string;
   /** ファイルの先頭の行に割り当てた row ID。古い記録にはない */
   readonly firstRowId?: string;
+  /** パーティションの開始時刻 (エポックミリ秒)。古い記録にはない */
+  readonly partitionStartMs?: number;
+  /** パーティションの幅 (ミリ秒)。古い記録にはない */
+  readonly partitionMs?: number;
   /** カラムの統計情報。古い記録にはない */
   readonly statistics?: CatalogColumnStatistics;
   /** Parquet の行グループの開始オフセット。古い記録にはない */
@@ -236,6 +240,8 @@ export function toCatalogRecord(table: IcebergTableData): CatalogRecord {
       sizeInBytes: file.sizeInBytes.toString(),
       recordCount: file.recordCount.toString(),
       firstRowId: file.firstRowId.toString(),
+      partitionStartMs: file.partitionStartMs,
+      partitionMs: file.partitionMs,
       ...(file.statistics === undefined
         ? {}
         : { statistics: toCatalogStatistics(file.statistics) }),

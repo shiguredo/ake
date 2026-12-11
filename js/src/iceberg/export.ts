@@ -78,6 +78,8 @@ export interface IcebergDataFile {
   readonly firstRowId: bigint;
   /** パーティションの開始時刻 (エポックミリ秒) */
   readonly partitionStartMs: number;
+  /** パーティションの幅 (ミリ秒) */
+  readonly partitionMs: number;
   /** DuckDB-Wasm に登録する File。OPFS から取得したスナップショットである */
   readonly file: File;
   /** カラムの統計情報。求められない場合は `undefined` */
@@ -407,6 +409,7 @@ export async function buildIcebergFromFields(
         recordCount,
         firstRowId: origin.firstRowId,
         partitionStartMs: segment.partitionStartMs,
+        partitionMs: segment.partitionMs,
         file,
         statistics,
         splitOffsets,

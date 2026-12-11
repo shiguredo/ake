@@ -14,8 +14,8 @@ use alloc::vec::Vec;
 
 use nojson::{JsonParseError, JsonValueKind, RawJson, RawJsonValue};
 
-use super::FileTotals;
 use super::schema::parse_fields;
+use super::{DeleteFileTotals, FileTotals};
 use crate::parquet::schema::Field;
 
 /// Iceberg v3 のテーブルだけを扱うことを確かめる。
@@ -97,6 +97,10 @@ pub(crate) struct MetadataInput<'a> {
     pub(crate) deleted: FileTotals,
     /// このスナップショットに残るファイルの集計。
     pub(crate) live: FileTotals,
+    /// このスナップショットが参照する削除ファイルの集計。
+    pub(crate) delete_files: DeleteFileTotals,
+    /// このスナップショットで追加した削除ファイルの集計。
+    pub(crate) added_delete_files: DeleteFileTotals,
     /// 保持するスナップショットの履歴。古い順に並べる。
     pub(crate) history: &'a [SnapshotHistoryEntry],
     /// 保持する metadata.json の履歴。古い順に並べる。
@@ -139,9 +143,27 @@ fn current_summary(input: &MetadataInput<'_>) -> BTreeMap<String, String> {
         String::from("total-files-size"),
         input.live.bytes.to_string(),
     );
-    summary.insert(String::from("total-delete-files"), String::from("0"));
-    summary.insert(String::from("total-position-deletes"), String::from("0"));
+    // 削除ベクターの集計は、データファイルの集計とは別に数える。
+    // Ake は position delete だけを使い、equality delete は書かない。
+    summary.insert(
+        String::from("total-delete-files"),
+        input.delete_files.files.to_string(),
+    );
+    summary.insert(
+        String::from("total-position-deletes"),
+        input.delete_files.position_deletes.to_string(),
+    );
     summary.insert(String::from("total-equality-deletes"), String::from("0"));
+    if input.added_delete_files.files > 0 {
+        summary.insert(
+            String::from("added-delete-files"),
+            input.added_delete_files.files.to_string(),
+        );
+        summary.insert(
+            String::from("added-position-deletes"),
+            input.added_delete_files.position_deletes.to_string(),
+        );
+    }
     summary
 }
 
@@ -488,7 +510,7 @@ mod tests {
         MetadataInput, MetadataLogEntry, SnapshotHistoryEntry, read_history, read_previous,
         write_metadata,
     };
-    use crate::iceberg::FileTotals;
+    use crate::iceberg::{DeleteFileTotals, FileTotals};
     use crate::parquet::schema::{DataType, Field};
     use alloc::collections::BTreeMap;
     use alloc::format;
@@ -526,6 +548,8 @@ mod tests {
                 rows: 2,
                 bytes: 10,
             },
+            delete_files: DeleteFileTotals::default(),
+            added_delete_files: DeleteFileTotals::default(),
             history,
             metadata_log,
         }

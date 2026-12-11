@@ -468,11 +468,10 @@ export class IcebergStore {
   /** 自動コミットと保守を 1 回実行する。失敗しても次の周期で再試行する */
   async #runAutoCommit(): Promise<void> {
     try {
-      // 自動コミットを無効にしていても、リテンション、GC、自動コンパクションは独立して回す
-      if (this.#autoCommitIntervalMs > 0) {
-        await this.commit();
-      }
-      await this.#runRetention();
+      // commit は期限切れと回収も行うため、この周期で重ねて実行しない。
+      // 自動コミットを無効にしている場合だけ、保守を単独で回す
+      await (this.#autoCommitIntervalMs > 0 ? this.commit() : this.#runRetention());
+      // 自動コンパクションは、自動コミットの有無にかかわらず独立して回す
       if (!this.#closed) {
         await this.#maybeCompact();
       }
@@ -696,7 +695,15 @@ export class IcebergStore {
       const deadline = expiryCutoffOf(retention, table, clock);
       const current = deadline === undefined ? undefined : await this.#catalog.load(table);
       if (deadline !== undefined && current !== undefined) {
-        const expired = (file: { readonly relativePath: string }): boolean => {
+        // カタログにパーティションの情報があれば、パスを読み直さずに期限を判定する
+        const expired = (file: {
+          readonly relativePath: string;
+          readonly partitionStartMs?: number;
+          readonly partitionMs?: number;
+        }): boolean => {
+          if (file.partitionStartMs !== undefined && file.partitionMs !== undefined) {
+            return BigInt(file.partitionStartMs) + BigInt(file.partitionMs) <= deadline;
+          }
           const end = partitionEndOf(file.relativePath);
           // 期限切れの判定に使えないパスは、対象から外して保守を止めない
           return end !== undefined && end <= deadline;
