@@ -1797,8 +1797,19 @@ async function autoCommitScenario(): Promise<Record<string, unknown>> {
       await sleep(50);
     }
 
-    // 自動コンパクションが 1 回で収束しないブラウザもあるため、明示的に収束させる
-    await store.compact();
+    // 自動コンパクションが 1 回で収束しないブラウザもあるため、明示的に収束させる。
+    // 自動コミットがスナップショットを開いている間は、次の機会に再試行する
+    for (let attempt = 0; attempt < 20; attempt += 1) {
+      try {
+        await store.compact();
+        break;
+      } catch (error) {
+        if (!(error instanceof SnapshotOpenError)) {
+          throw error;
+        }
+        await sleep(50);
+      }
+    }
 
     const snapshot = await store.snapshot();
     try {

@@ -443,9 +443,8 @@ fn encode_snapshot(request: &str, sync: &[u8]) -> Result<SnapshotArtifacts, Stri
                     content_size_in_bytes: long(file, "contentSizeInBytes")?,
                     cardinality: long(file, "cardinality")?,
                     partition_start_ms: long(file, "partitionStartMs")?,
-                    origin: optional::<i64>(file, "addedSnapshotId")
-                        .map_err(text_error)?
-                        .zip(optional::<i64>(file, "dataSequenceNumber").map_err(text_error)?)
+                    origin: optional_long(file, "addedSnapshotId")?
+                        .zip(optional_long(file, "dataSequenceNumber")?)
                         .map(|(snapshot_id, sequence_number)| FileOrigin {
                             snapshot_id,
                             sequence_number,

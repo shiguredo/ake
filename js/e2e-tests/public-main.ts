@@ -95,6 +95,8 @@ const api: PublicAkeTestApi = {
       throw new Error("store is already open");
     }
     store = await Store.open(options);
+    // snapshot は登録したテーブルだけを返すため、テストページでも開いた時点で登録する
+    await store.table(TABLE, SAMPLE_SCHEMA);
   },
 
   async appendRows(start, count): Promise<void> {

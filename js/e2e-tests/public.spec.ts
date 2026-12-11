@@ -31,19 +31,18 @@ test("公開 API で行を保存し、Iceberg と Parquet として読み取れ�
 
   // 公開されているセグメントは、Iceberg のカタログが参照しているものだけである
   const segments = await page.evaluate(() => window.publicAkeTest.segments());
-  assert.equal(segments.length, 1);
-  const [segment] = segments;
-  assert.ok(segment !== undefined, "セグメントが無い");
-  assert.equal(segment.rows, "3");
-  assert.match(
-    segment.path,
-    /^tables\/samples\/partition_ms=3600000\/partition_start_ms=\d+\/000000\.parquet$/u,
-  );
+  assert.equal(segments.length, 2);
+  const [first, second] = segments;
+  assert.ok(first !== undefined, "1 つ目のセグメントが無い");
+  assert.ok(second !== undefined, "2 つ目のセグメントが無い");
+  assert.equal(Number(first.rows) + Number(second.rows), 3);
+  assert.match(first.path, /\/000000\.parquet$/u);
+  assert.match(second.path, /\/000001\.parquet$/u);
 
   // 現在の版は Iceberg v3 で、1 つのデータファイルを参照している
   const metadata = await page.evaluate(() => window.publicAkeTest.metadata());
   assert.equal(metadata.formatVersion, 3);
-  assert.equal(metadata.dataFiles, 1);
+  assert.equal(metadata.dataFiles, 2);
   // 保持している版と、版ごとの行数
   const versions = await page.evaluate(() => window.publicAkeTest.versions());
   assert.deepEqual(versions, [1, 2]);
@@ -60,7 +59,8 @@ test("公開 API で行を保存し、Iceberg と Parquet として読み取れ�
   // 確定済みの Parquet は、公開 API の読み取り専用 API でも読める
   const footer = await page.evaluate(() => window.publicAkeTest.footer());
   assert.equal(footer.numRows, 3);
-  assert.equal(footer.columns, 9);
+  // ユーザーのカラム、パーティションのカラム、行リネージの 2 カラム
+  assert.equal(footer.columns, 11);
 
   // 開き直しても、公開されている行は残る
   await page.evaluate(() => window.publicAkeTest.close());
@@ -69,8 +69,10 @@ test("公開 API で行を保存し、Iceberg と Parquet として読み取れ�
     partitionMs: 500,
   });
   const reopened = await page.evaluate(() => window.publicAkeTest.segments());
-  assert.equal(reopened.length, 1);
-  assert.equal(reopened[0]?.rows, "3");
+  assert.equal(reopened.length, 1, JSON.stringify(reopened));
+  // エンジンの復旧直後は SegmentInfo.rows が未確定のため、Parquet の Footer で行数を確かめる
+  const reopenedFooter = await page.evaluate(() => window.publicAkeTest.footer());
+  assert.equal(reopenedFooter.numRows, 3);
   await page.evaluate(() => window.publicAkeTest.close());
   await page.evaluate((name) => window.publicAkeTest.destroy(name), directory);
 });

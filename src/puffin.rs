@@ -119,7 +119,7 @@ pub fn write_deletion_vector(positions: &[u64]) -> Option<Vec<u8>> {
     }
 
     let mut vector = Vec::new();
-    let count = u32::try_from(bitmaps.len()).expect("never fails: bitmap count fits in u32");
+    let count = u64::try_from(bitmaps.len()).expect("never fails: bitmap count fits in u64");
     vector.extend_from_slice(&count.to_le_bytes());
     for (key, sub_positions) in bitmaps {
         vector.extend_from_slice(&key.to_le_bytes());
@@ -221,6 +221,13 @@ mod tests {
     use alloc::vec;
     use alloc::vec::Vec;
 
+    /// 1 つの位置の削除ベクターは、8 バイトのビットマップ数を持つ。
+    #[test]
+    fn single_position_deletion_vector_length() {
+        let bytes = write_deletion_vector(&[0]).expect("作れる");
+        assert_eq!(bytes.len(), 42);
+    }
+
     /// 削除ベクターは、長さ・Magic・Roaring bitmap・CRC を持つ。
     #[test]
     fn deletion_vector_has_length_magic_and_checksum() {
@@ -240,11 +247,12 @@ mod tests {
     fn deletion_vector_uses_array_container() {
         let bytes = write_deletion_vector(&[5, 10, 1_000]).expect("作れる");
         let vector = &bytes[8..bytes.len() - 4];
-        // count=1, key=0
+        // ビットマップ数 (u64) と key
         assert_eq!(&vector[..8], &[1, 0, 0, 0, 0, 0, 0, 0]);
-        let bitmap = &vector[8..];
+        assert_eq!(&vector[8..12], &[0, 0, 0, 0]);
+        let bitmap = &vector[12..];
         assert_eq!(&bitmap[..8], &[0x3A, 0x30, 0, 0, 1, 0, 0, 0]);
-        // key=0, cardinality-1=2
+        // cardinality-1=2
         assert_eq!(&bitmap[8..12], &[0, 0, 2, 0]);
         // コンテナのオフセット
         assert_eq!(&bitmap[12..16], &[16, 0, 0, 0]);
@@ -264,10 +272,10 @@ mod tests {
         positions.push((1_u64 << 32) + 7);
         let bytes = write_deletion_vector(&positions).expect("作れる");
         let vector = &bytes[8..bytes.len() - 4];
-        // 64 bit のキーは 0 と 1 の 2 つ
-        assert_eq!(&vector[..4], &[2, 0, 0, 0]);
-        assert_eq!(&vector[4..8], &[0, 0, 0, 0]);
-        let first = &vector[8..];
+        // ビットマップ数 (u64) と、64 bit のキー 0
+        assert_eq!(&vector[..8], &[2, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(&vector[8..12], &[0, 0, 0, 0]);
+        let first = &vector[12..];
         // key=0、cardinality-1=4999 (0x1387) で、カーディナリティが 4096 を超える
         assert_eq!(&first[..4], &[0x3A, 0x30, 0, 0]);
         assert_eq!(&first[4..8], &[1, 0, 0, 0]);

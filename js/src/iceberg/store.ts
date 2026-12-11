@@ -896,11 +896,6 @@ export class IcebergStore {
         await this.#reclaimFiles();
       }
       const previousRecords = await this.#loadRecords();
-      for (const [table, record] of previousRecords) {
-        if ((record.deleteFiles?.length ?? 0) > 0) {
-          throw new CompactionWithDeletionVectorsError(table);
-        }
-      }
       const retainedPaths = await this.#retainedPathsOf();
       const snapshot = await this.#store.snapshot();
       try {

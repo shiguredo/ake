@@ -251,7 +251,7 @@ pub fn build_snapshot(input: &SnapshotInput<'_>) -> Result<SnapshotArtifacts, St
         }
         manifest_files.push(ManifestDataFile {
             status,
-            snapshot_id: if file.deleted {
+            snapshot_id: if file.deleted || file.rewritten {
                 input.snapshot_id
             } else {
                 origin.snapshot_id
@@ -515,9 +515,7 @@ fn assign_row_ids(input: &SnapshotInput<'_>) -> Result<(Vec<FileOrigin>, i64), S
                 || origin.sequence_number <= 0
                 || (origin.sequence_number >= input.version && !file.rewritten)
                 || (file.rewritten && origin.first_row_id.is_none())
-                || (file.rewritten
-                    && (origin.snapshot_id != input.snapshot_id
-                        || origin.sequence_number != input.version))
+                || (file.rewritten && origin.sequence_number != input.version)
                 || origin.first_row_id.is_some_and(|id| id < 0)
             {
                 return Err(format!(
