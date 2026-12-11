@@ -60,6 +60,18 @@ impl Engine {
             .map_err(js_error)
     }
 
+    /// 組み立てたスキーマで、テーブルのスキーマを末尾に広げる。
+    ///
+    /// 成功しても失敗しても、組み立て中のスキーマは空になる。
+    #[wasm_bindgen(js_name = alterTable)]
+    pub fn alter_table(&mut self, table: u32) -> Result<(), JsError> {
+        let fields = core::mem::take(&mut self.fields);
+        let schema = Schema::new(fields).map_err(js_error)?;
+        self.engine
+            .alter_table(TableId::new(table), schema)
+            .map_err(js_error)
+    }
+
     /// 組み立て中のバッチを空にする。
     #[wasm_bindgen(js_name = batchClear)]
     pub fn batch_clear(&mut self) {
