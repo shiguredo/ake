@@ -22,7 +22,7 @@ test("公開 API で行を保存し、Iceberg と Parquet として読み取れ�
 
   await page.evaluate((options) => window.publicAkeTest.openStore(options), {
     directory,
-    partitionMs: 500,
+    partitionMs: 60_000,
   });
   await page.evaluate(() => window.publicAkeTest.appendRows(0, 1));
   await page.evaluate(() => window.publicAkeTest.commit());
@@ -39,7 +39,7 @@ test("公開 API で行を保存し、Iceberg と Parquet として読み取れ�
   assert.match(first.path, /\/0000\d{2}(?:-0000\d{2})?\.parquet$/u);
   assert.match(second.path, /\/0000\d{2}(?:-0000\d{2})?\.parquet$/u);
 
-  // 現在の版は Iceberg v3 で、1 つのデータファイルを参照している
+  // 現在の版は Iceberg v3 で、2 つのデータファイルを参照している
   const metadata = await page.evaluate(() => window.publicAkeTest.metadata());
   assert.equal(metadata.formatVersion, 3);
   assert.equal(metadata.dataFiles, 2);
@@ -66,7 +66,7 @@ test("公開 API で行を保存し、Iceberg と Parquet として読み取れ�
   await page.evaluate(() => window.publicAkeTest.close());
   await page.evaluate((options) => window.publicAkeTest.openStore(options), {
     directory,
-    partitionMs: 500,
+    partitionMs: 60_000,
   });
   const reopened = await page.evaluate(() => window.publicAkeTest.segments());
   assert.equal(reopened.length, 1, JSON.stringify(reopened));
