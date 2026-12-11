@@ -104,6 +104,10 @@ export interface EncodedIcebergSnapshot {
   readonly deleteManifestBytes: Uint8Array | undefined;
   /** 残るファイルごとに、先頭の行 ID、追加時のスナップショット ID、sequence number を持つ */
   readonly fileOrigins: BigInt64Array;
+  /** この版の manifest list のエントリー。次の版へ引き継ぐ */
+  readonly manifestEntriesJson: string;
+  /** この版の manifest list が参照する manifest のパス */
+  readonly manifestPaths: readonly string[];
 }
 
 /** 0 でない安全な整数のスナップショット ID を作る */
@@ -158,6 +162,8 @@ export async function encodeIcebergSnapshot(
     operation: options.operation,
     files: [...options.files, ...(options.deletedFiles ?? [])],
     deleteFiles: options.deleteFiles,
+    // 前の版の manifest list のエントリーを、そのまま次の版へ引き継ぐ
+    previousManifests: options.previous?.manifestsJson ?? "[]",
     nextRowId: options.nextRowId?.toString(),
     // 保持版を JS で JSON として読んで作り直すと、64 bit の行 ID が丸められる。
     previousMetadata:
@@ -201,6 +207,8 @@ export async function encodeIcebergSnapshot(
         deleteManifestPath: artifacts.deleteManifestPath(),
         deleteManifestBytes: artifacts.takeDeleteManifest(),
         fileOrigins: artifacts.takeFileOrigins(),
+        manifestEntriesJson: artifacts.manifests(),
+        manifestPaths: artifacts.manifestPaths(),
       };
     } finally {
       artifacts.free();

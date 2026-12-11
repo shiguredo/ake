@@ -226,9 +226,21 @@ function pathsOf(record: IcebergCatalogRecord | undefined): Set<string> {
     if (record.deleteManifestPath !== undefined) {
       paths.add(record.deleteManifestPath);
     }
+    for (const path of Object.keys(record.manifestBytesByPath ?? {})) {
+      paths.add(path);
+    }
     for (const file of record.deleteFiles ?? []) {
       paths.add(file.puffinRelativePath);
     }
+  }
+  return paths;
+}
+
+/** カタログが参照するデータファイルの相対パスを返す */
+function dataPathsOf(record: IcebergCatalogRecord | undefined): Set<string> {
+  const paths = new Set<string>();
+  for (const file of record?.dataFiles ?? []) {
+    paths.add(file.relativePath);
   }
   return paths;
 }
@@ -1048,7 +1060,7 @@ export class IcebergStore {
       const publishedRecords: IcebergCatalogRecord[] = [];
       for (const [table, registered] of this.#tables) {
         const previous = previousRecords.get(table);
-        const previousPaths = pathsOf(previous);
+        const previousPaths = dataPathsOf(previous);
         const segments = catalogSegments.filter((segment) => segment.table === table);
         // セグメントの一覧が変わっていないテーブルは、新しいバージョンを作らない
         const unchanged =
@@ -1101,7 +1113,7 @@ export class IcebergStore {
     const paths = new Set<string>();
     for (const table of this.#tables.keys()) {
       for (const record of await this.#catalog.listVersions(table)) {
-        for (const path of pathsOf(record)) {
+        for (const path of dataPathsOf(record)) {
           paths.add(path);
         }
       }
@@ -1262,7 +1274,7 @@ export class IcebergStore {
         // カタログ公開前に落ちた rewrite の出力である。現在のスナップショットを二重に公開しないよう、
         // 一覧から外す。追記されたセグメントは連番が後ろに続くため、ここには含まれない
         const currentSegments = snapshot.segments.filter((segment) =>
-          pathsOf(previousRecords.get(segment.table)).has(segmentRelativePathOf(segment)),
+          dataPathsOf(previousRecords.get(segment.table)).has(segmentRelativePathOf(segment)),
         );
         const uncoveredSegments = snapshot.segments.filter(
           (segment) => !retainedPaths.has(segmentRelativePathOf(segment)),
@@ -1296,7 +1308,7 @@ export class IcebergStore {
         const records: IcebergCatalogRecord[] = [];
         for (const [table, registered] of this.#tables) {
           const previous = previousRecords.get(table);
-          const previousPaths = pathsOf(previous);
+          const previousPaths = dataPathsOf(previous);
           // 現在のスナップショットと、まだどのバージョンにもないセグメントだけを公開する。
           // 古いスナップショットだけが参照するセグメントは、そのスナップショットのものとして残す
           const segments = snapshot.segments.filter((segment) => {
@@ -1765,7 +1777,7 @@ export class IcebergStore {
       const retainedPaths = await this.#retainedPathsOf();
       const currentPaths = new Set<string>();
       for (const record of previousRecords.values()) {
-        for (const path of pathsOf(record)) {
+        for (const path of dataPathsOf(record)) {
           currentPaths.add(path);
         }
       }

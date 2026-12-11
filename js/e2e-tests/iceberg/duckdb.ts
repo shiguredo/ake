@@ -67,14 +67,10 @@ export class DuckDbIceberg {
     this.#registered.push(record.metadataPath);
     await database.registerFileBuffer(record.manifestListPath, copyBytes(record.manifestListBytes));
     this.#registered.push(record.manifestListPath);
-    await database.registerFileBuffer(record.manifestPath, copyBytes(record.manifestBytes));
-    this.#registered.push(record.manifestPath);
-    if (record.deleteManifestPath !== undefined && record.deleteManifestBytes !== undefined) {
-      await database.registerFileBuffer(
-        record.deleteManifestPath,
-        copyBytes(record.deleteManifestBytes),
-      );
-      this.#registered.push(record.deleteManifestPath);
+    // manifest list が参照する manifest を、すべて仮想 FS に登録する
+    for (const [path, bytes] of Object.entries(record.manifestBytesByPath ?? {})) {
+      await database.registerFileBuffer(path, copyBytes(bytes));
+      this.#registered.push(path);
     }
     for (const deleteFile of deleteFiles) {
       await database.registerFileHandle(

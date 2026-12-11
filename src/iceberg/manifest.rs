@@ -118,6 +118,10 @@ pub(crate) struct ManifestListEntry<'a> {
     pub(crate) manifest_path: &'a str,
     /// manifest のバイト数。
     pub(crate) manifest_length: i64,
+    /// manifest を作ったスナップショットの sequence number。
+    pub(crate) sequence_number: i64,
+    /// manifest を追加したスナップショットの ID。
+    pub(crate) added_snapshot_id: i64,
     /// manifest に含まれる、追加されたファイルの数。
     pub(crate) added_data_files: i32,
     /// manifest に含まれる、以前からあるファイルの数。
@@ -348,10 +352,10 @@ pub(crate) fn write_manifest_list(input: &ManifestList<'_>, sync: &[u8; 16]) -> 
             buffer.write_int(0);
             buffer.write_int(manifest.content);
             // manifest を作ったスナップショットの sequence number と、含まれるファイルの最小値
-            buffer.write_long(input.sequence_number);
+            buffer.write_long(manifest.sequence_number);
             buffer.write_long(manifest.min_sequence_number);
             // 追加したスナップショットの ID
-            buffer.write_long(input.snapshot_id);
+            buffer.write_long(manifest.added_snapshot_id);
             // 追加・以前からある・削除したファイルの数
             buffer.write_int(manifest.added_data_files);
             buffer.write_int(manifest.existing_data_files);
@@ -831,6 +835,8 @@ mod tests {
                 content: 0,
                 manifest_path: "opfs://ake/tables/events/metadata/00000-m0-42.avro",
                 manifest_length: 128,
+                sequence_number: 5,
+                added_snapshot_id: 42,
                 added_data_files: 0,
                 existing_data_files: 1,
                 deleted_data_files: 2,
@@ -1106,6 +1112,8 @@ mod tests {
             content: 1,
             manifest_path: "opfs://ake/tables/events/metadata/00000-d0-42.avro",
             manifest_length: 64,
+            sequence_number: 5,
+            added_snapshot_id: 42,
             added_data_files: 1,
             existing_data_files: 0,
             deleted_data_files: 0,

@@ -1787,6 +1787,7 @@ async function schemaEvolutionScenario(): Promise<Record<string, unknown>> {
       schemaIds: [],
       historySchemaIds: [],
     };
+    let manifestCount = -1;
     try {
       const record = snapshot.records.get(BASIC_TABLE);
       if (record === undefined) {
@@ -1794,6 +1795,11 @@ async function schemaEvolutionScenario(): Promise<Record<string, unknown>> {
       }
       // カラムを追加した版の metadata は、前の版のスキーマも残す
       schemaSummary = schemasOfMetadata(record.metadataBytes);
+      const manifestEntries: unknown = JSON.parse(record.manifestsJson ?? "[]");
+      if (!Array.isArray(manifestEntries)) {
+        throw new TypeError("manifest entries are not an array");
+      }
+      manifestCount = manifestEntries.length;
       const built = await buildIcebergTable({
         directory,
         table: BASIC_TABLE,
@@ -1827,8 +1833,62 @@ async function schemaEvolutionScenario(): Promise<Record<string, unknown>> {
       filteredCount: filtered.length,
       streamedIds,
       versions: [initialVersion, regionVersion, levelVersion],
+      manifestCount,
       ...schemaSummary,
     };
+  } finally {
+    await store.close();
+    try {
+      await Store.destroy(directory);
+    } catch {
+      // 後始末の失敗は、シナリオの結果を変えない
+    }
+  }
+}
+
+/** 追記だけのコミットで manifest が増えるかを確かめるシナリオ */
+async function manifestAppendScenario(): Promise<Record<string, unknown>> {
+  const directory = newDirectory("manifest-append");
+  const store = await IcebergStore.open({ directory, autoCommitIntervalMs: 0 });
+  try {
+    const table = await store.table(BASIC_TABLE, BASIC_SCHEMA);
+    for (let index = 1; index <= 3; index += 1) {
+      table.append({ id: index, value: index, name: `row${index}` });
+      await store.commit();
+    }
+
+    const rows = await store.read(BASIC_TABLE);
+    const snapshot = await store.icebergSnapshot();
+    let manifestCount = -1;
+    let count = -1;
+    try {
+      const record = snapshot.records.get(BASIC_TABLE);
+      if (record === undefined) {
+        throw new Error("catalog record is missing");
+      }
+      const entries: unknown = JSON.parse(record.manifestsJson ?? "[]");
+      if (!Array.isArray(entries)) {
+        throw new TypeError("manifest entries are not an array");
+      }
+      manifestCount = entries.length;
+      const built = await buildIcebergTable({
+        directory,
+        table: BASIC_TABLE,
+        schema: BASIC_SCHEMA,
+        snapshot,
+        version: record.version,
+      });
+      const result = await queryRecord(
+        record,
+        built.dataFiles.map((file) => file.file),
+        "count(*) AS count",
+      );
+      count = readNumber(result[0], "count");
+    } finally {
+      await snapshot.close();
+    }
+
+    return { manifestCount, count, readCount: rows.length };
   } finally {
     await store.close();
     try {
@@ -3364,6 +3424,7 @@ const SCENARIOS: readonly {
   { name: "crash_gc_open", run: crashGcOpenScenario },
   { name: "json_variant", run: jsonVariantScenario },
   { name: "json_read", run: jsonReadScenario },
+  { name: "manifest_append", run: manifestAppendScenario },
   { name: "deletion_gc", run: deletionGcScenario },
   { name: "virtual_fs_precedence", run: virtualFsPrecedenceScenario },
   { name: "format_gaps", run: formatGapsScenario },

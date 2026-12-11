@@ -408,7 +408,10 @@ try {
     record.manifestListPath,
     new Uint8Array(record.manifestListBytes),
   );
-  await database.registerFileBuffer(record.manifestPath, new Uint8Array(record.manifestBytes));
+  // manifest list が参照する manifest を、すべて登録する
+  for (const [path, bytes] of Object.entries(record.manifestBytesByPath ?? {})) {
+    await database.registerFileBuffer(path, new Uint8Array(bytes));
+  }
 
   // カタログのデータファイルとセグメントは、相対パスで対応付ける。並び順は保証されない
   const segments = new Map(
@@ -430,16 +433,7 @@ try {
     );
   }
 
-  // 削除ベクターがある場合は、削除 manifest と Puffin も登録する
-  if (record.deleteManifestPath !== undefined) {
-    if (record.deleteManifestBytes === undefined) {
-      throw new Error("delete manifest is missing");
-    }
-    await database.registerFileBuffer(
-      record.deleteManifestPath,
-      new Uint8Array(record.deleteManifestBytes),
-    );
-  }
+  // 削除ベクターがある場合は、Puffin も登録する
   for (const deleteFile of record.deleteFiles ?? []) {
     const file = await snapshot.getDeleteFile(deleteFile);
     await database.registerFileHandle(

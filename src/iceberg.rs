@@ -110,6 +110,13 @@ impl FileTotals {
         Some(())
     }
 
+    fn add_manifest(&mut self, file: &ManifestDataFile<'_>) -> Option<()> {
+        self.files = self.files.checked_add(1)?;
+        self.rows = self.rows.checked_add(file.record_count)?;
+        self.bytes = self.bytes.checked_add(file.size_in_bytes)?;
+        Some(())
+    }
+
     fn nonnegative(self) -> bool {
         self.files >= 0 && self.rows >= 0 && self.bytes >= 0
     }
@@ -136,6 +143,44 @@ impl DeleteFileTotals {
         self.bytes = self.bytes.checked_add(file.size_in_bytes)?;
         Some(())
     }
+}
+
+/// 前のスナップショットの manifest list から引き継ぐ、manifest 1 つ分の情報。
+#[derive(Debug, Clone)]
+pub struct PreviousManifestEntry<'a> {
+    pub content: i32,
+    pub manifest_path: &'a str,
+    pub manifest_length: i64,
+    pub sequence_number: i64,
+    pub added_snapshot_id: i64,
+    pub added_data_files: i32,
+    pub existing_data_files: i32,
+    pub deleted_data_files: i32,
+    pub added_rows: i64,
+    pub existing_rows: i64,
+    pub deleted_rows: i64,
+    pub min_sequence_number: i64,
+    pub first_row_id: Option<i64>,
+    pub partition_bounds: Option<(i64, i64)>,
+}
+
+/// 生成した manifest list の、所有するエントリー。次の版へ引き継ぐために返す。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ManifestListEntryOwned {
+    pub content: i32,
+    pub manifest_path: String,
+    pub manifest_length: i64,
+    pub sequence_number: i64,
+    pub added_snapshot_id: i64,
+    pub added_data_files: i32,
+    pub existing_data_files: i32,
+    pub deleted_data_files: i32,
+    pub added_rows: i64,
+    pub existing_rows: i64,
+    pub deleted_rows: i64,
+    pub min_sequence_number: i64,
+    pub first_row_id: Option<i64>,
+    pub partition_bounds: Option<(i64, i64)>,
 }
 
 /// Iceberg v3 のスナップショットを生成するための入力。
@@ -165,6 +210,8 @@ pub struct SnapshotInput<'a> {
     pub files: &'a [SnapshotFile<'a>],
     /// コンパクションで置き換えた入力。現在の manifest に載せず、summary に集計を記す。
     pub replaced: FileTotals,
+    /// 前のスナップショットの manifest list のエントリー。データ manifest を引き継ぐ。
+    pub previous_manifests: &'a [PreviousManifestEntry<'a>],
     /// このスナップショットで追加する削除ベクター。
     pub delete_files: &'a [DeleteFileInput<'a>],
     /// 保持するスナップショットの履歴。古い順に並べる。
@@ -198,6 +245,8 @@ pub struct SnapshotArtifacts {
     pub delete_manifest: Vec<u8>,
     /// 生きている入力ファイルの来歴。削除したファイルを除き、入力の順と同じである。
     pub origins: Vec<FileOrigin>,
+    /// この版の manifest list のエントリー。次の版へ引き継ぐ。
+    pub manifest_entries: Vec<ManifestListEntryOwned>,
 }
 
 /// 新しい Iceberg v3 のスナップショットを生成する。
@@ -275,32 +324,36 @@ pub fn build_snapshot(input: &SnapshotInput<'_>) -> Result<SnapshotArtifacts, St
             min_sequence_number = min_sequence_number.min(origin.sequence_number);
             origins.push(origin);
         }
-        manifest_files.push(ManifestDataFile {
-            status,
-            snapshot_id: if file.deleted || file.rewritten {
-                input.snapshot_id
-            } else {
-                origin.snapshot_id
-            },
-            data_sequence_number: origin.sequence_number,
-            // 削除したファイルの行 ID が分からない古い記録では null を書く。delete の
-            // manifest は追加ファイルを持たず manifest list の first_row_id も null に
-            // なるため、読み手が先行エントリーから値を継承して別の行 ID を割り当てることは
-            // ない。根拠: Apache Iceberg Table Spec の "First Row ID Inheritance" 節。
-            first_row_id: origin.first_row_id,
-            path,
-            size_in_bytes: file.size_in_bytes,
-            record_count: file.record_count,
-            partition_start_ms,
-            statistics: file.statistics,
-            split_offsets: file.split_offsets,
-            explicit_first_row_id: file.rewritten,
-            content: 0,
-            file_format: "PARQUET",
-            referenced_data_file: None,
-            content_offset: None,
-            content_size_in_bytes: None,
-        });
+        // 追記だけのスナップショットは、追加したファイルだけを manifest に書く。
+        // ファイルを置き換える・削除するスナップショットは、すべてのファイルを書き直す
+        if input.operation != Operation::Append || status != FileStatus::Existing {
+            manifest_files.push(ManifestDataFile {
+                status,
+                snapshot_id: if file.deleted || file.rewritten {
+                    input.snapshot_id
+                } else {
+                    origin.snapshot_id
+                },
+                data_sequence_number: origin.sequence_number,
+                // 削除したファイルの行 ID が分からない古い記録では null を書く。delete の
+                // manifest は追加ファイルを持たず manifest list の first_row_id も null に
+                // なるため、読み手が先行エントリーから値を継承して別の行 ID を割り当てることは
+                // ない。根拠: Apache Iceberg Table Spec の "First Row ID Inheritance" 節。
+                first_row_id: origin.first_row_id,
+                path,
+                size_in_bytes: file.size_in_bytes,
+                record_count: file.record_count,
+                partition_start_ms,
+                statistics: file.statistics,
+                split_offsets: file.split_offsets,
+                explicit_first_row_id: file.rewritten,
+                content: 0,
+                file_format: "PARQUET",
+                referenced_data_file: None,
+                content_offset: None,
+                content_size_in_bytes: None,
+            });
+        }
     }
     // 削除したファイルを manifest に書けるのは delete と replace のときである。
     // 追記だけのスナップショットは、削除を含めない。
@@ -348,21 +401,74 @@ pub fn build_snapshot(input: &SnapshotInput<'_>) -> Result<SnapshotArtifacts, St
         schema_id,
         &input.sync_markers[0],
     );
-    let mut manifest_entries = alloc::vec![ManifestListEntry {
+    // 新しい manifest に載るファイル (追加したものと削除したもの) を集計する
+    let mut entry_added = FileTotals::default();
+    let mut entry_existing = FileTotals::default();
+    let mut entry_deleted = FileTotals::default();
+    let mut entry_min_sequence_number = input.version;
+    let mut entry_partition_bounds: Option<(i64, i64)> = None;
+    for file in &manifest_files {
+        entry_min_sequence_number = entry_min_sequence_number.min(file.data_sequence_number);
+        entry_partition_bounds = Some(match entry_partition_bounds {
+            None => (file.partition_start_ms, file.partition_start_ms),
+            Some((minimum, maximum)) => (
+                minimum.min(file.partition_start_ms),
+                maximum.max(file.partition_start_ms),
+            ),
+        });
+        let totals = match file.status {
+            FileStatus::Added => &mut entry_added,
+            FileStatus::Existing => &mut entry_existing,
+            FileStatus::Deleted => &mut entry_deleted,
+        };
+        totals
+            .add_manifest(file)
+            .ok_or("iceberg file totals exceed their integer range")?;
+    }
+    // 前の版のデータ manifest は、そのまま manifest list に引き継ぐ。
+    // 削除 manifest は毎回すべての削除ベクターで書き直すため、引き継がない
+    let mut manifest_entries: Vec<ManifestListEntry<'_>> = if input.operation == Operation::Append {
+        input
+            .previous_manifests
+            .iter()
+            .filter(|entry| entry.content == 0)
+            .map(|entry| ManifestListEntry {
+                content: entry.content,
+                manifest_path: entry.manifest_path,
+                manifest_length: entry.manifest_length,
+                sequence_number: entry.sequence_number,
+                added_snapshot_id: entry.added_snapshot_id,
+                added_data_files: entry.added_data_files,
+                existing_data_files: entry.existing_data_files,
+                deleted_data_files: entry.deleted_data_files,
+                added_rows: entry.added_rows,
+                existing_rows: entry.existing_rows,
+                deleted_rows: entry.deleted_rows,
+                min_sequence_number: entry.min_sequence_number,
+                first_row_id: entry.first_row_id,
+                partition_bounds: entry.partition_bounds,
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    manifest_entries.push(ManifestListEntry {
         content: 0,
         manifest_path: &manifest_path,
         manifest_length: i64::try_from(manifest.len())
             .map_err(|_| "iceberg manifest is too large")?,
-        added_data_files: added.files,
-        existing_data_files: existing.files,
-        deleted_data_files: deleted.files,
-        added_rows: added.rows,
-        existing_rows: existing.rows,
-        deleted_rows: deleted.rows,
-        min_sequence_number,
-        first_row_id: (added.files > 0).then_some(input.next_row_id),
-        partition_bounds,
-    }];
+        sequence_number: input.version,
+        added_snapshot_id: input.snapshot_id,
+        added_data_files: entry_added.files,
+        existing_data_files: entry_existing.files,
+        deleted_data_files: entry_deleted.files,
+        added_rows: entry_added.rows,
+        existing_rows: entry_existing.rows,
+        deleted_rows: entry_deleted.rows,
+        min_sequence_number: entry_min_sequence_number,
+        first_row_id: (entry_added.files > 0).then_some(input.next_row_id),
+        partition_bounds: entry_partition_bounds,
+    });
     let mut delete_manifest_path: Option<String> = None;
     let mut delete_manifest_bytes = Vec::new();
     let delete_manifest_storage = if input.delete_files.is_empty() {
@@ -454,6 +560,8 @@ pub fn build_snapshot(input: &SnapshotInput<'_>) -> Result<SnapshotArtifacts, St
             manifest_path: &delete_manifest_storage,
             manifest_length: i64::try_from(bytes.len())
                 .map_err(|_| "iceberg delete manifest is too large")?,
+            sequence_number: input.version,
+            added_snapshot_id: input.snapshot_id,
             added_data_files: added_delete_files,
             existing_data_files: existing_delete_files,
             deleted_data_files: 0,
@@ -467,6 +575,25 @@ pub fn build_snapshot(input: &SnapshotInput<'_>) -> Result<SnapshotArtifacts, St
         delete_manifest_path = Some(delete_manifest_storage.clone());
         delete_manifest_bytes = bytes;
     }
+    let manifest_entry_records: Vec<ManifestListEntryOwned> = manifest_entries
+        .iter()
+        .map(|entry| ManifestListEntryOwned {
+            content: entry.content,
+            manifest_path: String::from(entry.manifest_path),
+            manifest_length: entry.manifest_length,
+            sequence_number: entry.sequence_number,
+            added_snapshot_id: entry.added_snapshot_id,
+            added_data_files: entry.added_data_files,
+            existing_data_files: entry.existing_data_files,
+            deleted_data_files: entry.deleted_data_files,
+            added_rows: entry.added_rows,
+            existing_rows: entry.existing_rows,
+            deleted_rows: entry.deleted_rows,
+            min_sequence_number: entry.min_sequence_number,
+            first_row_id: entry.first_row_id,
+            partition_bounds: entry.partition_bounds,
+        })
+        .collect();
     let manifest_list = manifest::write_manifest_list(
         &ManifestList {
             snapshot_id: input.snapshot_id,
@@ -515,6 +642,7 @@ pub fn build_snapshot(input: &SnapshotInput<'_>) -> Result<SnapshotArtifacts, St
         delete_manifest_path,
         delete_manifest: delete_manifest_bytes,
         origins,
+        manifest_entries: manifest_entry_records,
     })
 }
 
@@ -670,6 +798,7 @@ mod tests {
             delete_files: &[],
             history: &[],
             metadata_log: &[],
+            previous_manifests: &[],
             sync_markers: sync,
         })
         .expect("最初のスナップショットを作れる");
@@ -777,6 +906,7 @@ mod tests {
             delete_files: &[],
             history: &[],
             metadata_log: &[],
+            previous_manifests: &[],
             sync_markers: sync,
         })
         .expect("削除のスナップショットを作れる");
@@ -849,6 +979,7 @@ mod tests {
             delete_files: &[],
             history: &[],
             metadata_log: &[],
+            previous_manifests: &[],
             sync_markers: sync,
         })
         .expect_err("消すファイルが無い delete は作れない");
@@ -879,6 +1010,7 @@ mod tests {
             delete_files: &[],
             history: &[],
             metadata_log: &[],
+            previous_manifests: &[],
             sync_markers: sync,
         })
         .expect_err("不正なパスは拒否する");
@@ -918,6 +1050,7 @@ mod tests {
             delete_files: &[],
             history: &[],
             metadata_log: &[],
+            previous_manifests: &[],
             sync_markers: sync,
         })
         .expect("統計情報が無くても作れる");
@@ -955,6 +1088,7 @@ mod tests {
             delete_files: &[],
             history: &[],
             metadata_log: &[],
+            previous_manifests: &[],
             sync_markers: sync,
         })
         .expect_err("append に削除したファイルは渡せない");
@@ -1000,6 +1134,7 @@ mod tests {
             delete_files: &[],
             history: &[],
             metadata_log: &[],
+            previous_manifests: &[],
             sync_markers: sync,
         })
         .expect("置き換えのスナップショットを作れる");
@@ -1064,6 +1199,7 @@ mod tests {
             delete_files: &delete_files,
             history: &[],
             metadata_log: &[],
+            previous_manifests: &[],
             sync_markers: sync,
         })
         .expect("削除ベクター付きの置き換えを作れる");
@@ -1130,6 +1266,7 @@ mod tests {
             delete_files: &delete_files,
             history: &[],
             metadata_log: &[],
+            previous_manifests: &[],
             sync_markers: sync,
         })
         .expect("削除ベクター付きのスナップショットを作れる");
@@ -1206,6 +1343,7 @@ mod lineage_rewrite_tests {
             delete_files: &[],
             history: &[],
             metadata_log: &[],
+            previous_manifests: &[],
             sync_markers: sync,
         })
         .expect("書き直しのスナップショットを作れる");
@@ -1298,6 +1436,7 @@ mod deletion_snapshot_tests {
             delete_files: &delete_files,
             history: &[],
             metadata_log: &[],
+            previous_manifests: &[],
             sync_markers: sync,
         })
         .expect("削除スナップショットを作れる");

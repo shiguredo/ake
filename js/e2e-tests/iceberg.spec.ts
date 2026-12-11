@@ -252,6 +252,8 @@ test("Iceberg の仮想 FS 読み取りを一通り検証する", async ({ page,
   assert.deepEqual(schemaEvolution.details["streamedIds"], [5]);
   // スキーマの書き換えと追記は、1 回のコミットで 1 つの版になる
   assert.deepEqual(schemaEvolution.details["versions"], [1, 2, 3]);
+  // ファイルを置き換えるコミットは manifest を書き直す
+  assert.equal(schemaEvolution.details["manifestCount"], 1);
   // カラム追加で schema ID が変わり、保持するスナップショットのスキーマも metadata に残る
   const {
     schemaIds: schemaIdsValue,
@@ -422,6 +424,13 @@ test("Iceberg の仮想 FS 読み取りを一通り検証する", async ({ page,
     jsonRead.details["second"],
     JSON.parse('{"time":"2026-12-01T00:00:01Z","ts":1796083201000,"status":null}'),
   );
+
+  const manifestAppend = scenarioOf(results, "manifest_append");
+  assertSucceeded(manifestAppend);
+  // 追記だけのコミットは manifest を追加し、前の版の manifest を引き継ぐ
+  assert.equal(manifestAppend.details["manifestCount"], 3);
+  assert.equal(manifestAppend.details["count"], 3);
+  assert.equal(manifestAppend.details["readCount"], 3);
 
   const deletionGc = scenarioOf(results, "deletion_gc");
   assertSucceeded(deletionGc);

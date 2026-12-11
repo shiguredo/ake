@@ -112,6 +112,14 @@ export interface IcebergTableData {
   readonly manifestListBytes: Uint8Array;
   /** manifest の内容 */
   readonly manifestBytes: Uint8Array;
+  /** manifest list のエントリー。JSON のテキスト */
+  readonly manifestEntriesJson: string;
+  /** manifest list が参照する manifest のパス */
+  readonly manifestPaths: readonly string[];
+  /** 前の版の manifest list のエントリー */
+  readonly previousManifestsJson?: string;
+  /** 前の版の、manifest のパスごとの内容 */
+  readonly previousManifestBytes?: Readonly<Record<string, Uint8Array>>;
   /** 削除 manifest の相対パス。削除ベクターが無い場合はない */
   readonly deleteManifestPath?: string;
   /** 削除 manifest の内容。削除ベクターが無い場合はない */
@@ -423,6 +431,12 @@ export async function buildIcebergFromFields(
     ...artifacts,
     version,
     dataFiles,
+    ...(options.previous === undefined
+      ? {}
+      : {
+          previousManifestsJson: options.previous.manifestsJson,
+          previousManifestBytes: options.previous.manifestBytesByPath,
+        }),
     ...(deleteManifestPath === undefined ? {} : { deleteManifestPath }),
     ...(deleteManifestBytes === undefined ? {} : { deleteManifestBytes }),
     ...(buildDeleteFiles === undefined ? {} : { deleteFiles: buildDeleteFiles }),
@@ -489,11 +503,20 @@ export async function buildDeleteSnapshot(
   const dataFiles = remaining.map((file, index) =>
     liveCatalogFileOf(file, originOf(fileOrigins, index)),
   );
+  // 削除のスナップショットは manifest を書き直すため、新しい manifest だけを参照する
+  const manifestBytesByPath: Record<string, Uint8Array> = {
+    [artifacts.manifestPath]: artifacts.manifestBytes,
+    ...(deleteManifestPath === undefined || deleteManifestBytes === undefined
+      ? {}
+      : { [deleteManifestPath]: deleteManifestBytes }),
+  };
   return {
     ...artifacts,
     table: record.table,
     version,
     dataFiles,
+    manifestsJson: artifacts.manifestEntriesJson,
+    manifestBytesByPath,
     ...(deleteManifestPath === undefined ? {} : { deleteManifestPath }),
     ...(deleteManifestBytes === undefined ? {} : { deleteManifestBytes }),
     ...(deleteFiles.length === 0 ? {} : { deleteFiles }),

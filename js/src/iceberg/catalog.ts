@@ -201,6 +201,10 @@ export interface IcebergCatalogRecord {
   readonly manifestListBytes: Uint8Array;
   /** manifest の内容 */
   readonly manifestBytes: Uint8Array;
+  /** manifest list が参照するデータ manifest のエントリー。JSON のテキスト */
+  readonly manifestsJson?: string;
+  /** manifest list が参照する manifest のパスごとの内容 */
+  readonly manifestBytesByPath?: Readonly<Record<string, Uint8Array>>;
   /** データファイルの一覧 */
   readonly dataFiles: readonly IcebergCatalogDataFile[];
   /** 削除 manifest の相対パス。削除ベクターが無い場合はない */
@@ -236,6 +240,27 @@ export function lastUpdatedMsOf(record: IcebergCatalogRecord): number {
 }
 
 /** 組み立てた Iceberg テーブルを、IndexedDB に保存する形へ変換する */
+/** 次の版へ引き継ぐ、manifest のパスごとの内容を集める */
+function manifestBytesOf(table: IcebergTableData): Readonly<Record<string, Uint8Array>> {
+  const candidates: Record<string, Uint8Array> = {
+    ...table.previousManifestBytes,
+    [table.manifestPath]: table.manifestBytes,
+  };
+  if (table.deleteManifestPath !== undefined && table.deleteManifestBytes !== undefined) {
+    candidates[table.deleteManifestPath] = table.deleteManifestBytes;
+  }
+  // 前の版の manifest のうち、新しい manifest list が参照しないものは引き継がない
+  const bytes: Record<string, Uint8Array> = {};
+  for (const path of table.manifestPaths) {
+    const data = candidates[path];
+    if (data === undefined) {
+      throw new Error(`manifest bytes are missing: path=${path}`);
+    }
+    bytes[path] = data;
+  }
+  return bytes;
+}
+
 export function toIcebergCatalogRecord(table: IcebergTableData): IcebergCatalogRecord {
   return {
     table: table.tablePath.split("/").at(-1) ?? "",
@@ -247,6 +272,8 @@ export function toIcebergCatalogRecord(table: IcebergTableData): IcebergCatalogR
     metadataBytes: table.metadataBytes,
     manifestListBytes: table.manifestListBytes,
     manifestBytes: table.manifestBytes,
+    manifestsJson: table.manifestEntriesJson,
+    manifestBytesByPath: manifestBytesOf(table),
     ...(table.deleteManifestPath === undefined
       ? {}
       : { deleteManifestPath: table.deleteManifestPath }),

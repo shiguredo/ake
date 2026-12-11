@@ -6,8 +6,8 @@ use std::mem;
 use ake::iceberg::manifest::ColumnStatistics;
 use ake::iceberg::metadata::{MetadataLogEntry, SnapshotHistoryEntry, read_history, read_previous};
 use ake::iceberg::{
-    DeleteFileInput, FileOrigin, FileTotals, Operation, SnapshotArtifacts, SnapshotFile,
-    SnapshotInput, build_snapshot,
+    DeleteFileInput, FileOrigin, FileTotals, Operation, PreviousManifestEntry, SnapshotArtifacts,
+    SnapshotFile, SnapshotInput, build_snapshot,
 };
 use ake::parquet::schema::{DataType, Field, Schema};
 use nojson::{JsonParseError, RawJson, RawJsonValue};
@@ -48,6 +48,50 @@ impl IcebergArtifacts {
     #[wasm_bindgen(js_name = takeManifest)]
     pub fn take_manifest(&mut self) -> Vec<u8> {
         mem::take(&mut self.0.manifest)
+    }
+
+    /// manifest list が参照する manifest のパスを、並び順に返す。
+    #[wasm_bindgen(js_name = manifestPaths)]
+    pub fn manifest_paths(&self) -> Vec<String> {
+        self.0
+            .manifest_entries
+            .iter()
+            .map(|entry| entry.manifest_path.clone())
+            .collect()
+    }
+
+    /// この版の manifest list のエントリーを、JSON のテキストで返す。
+    ///
+    /// 次の版の生成に渡すことで、前の版の manifest を引き継ぐ。
+    pub fn manifests(&self) -> String {
+        nojson::array(|a| {
+            for entry in &self.0.manifest_entries {
+                a.element(nojson::object(|o| {
+                    o.member("content", entry.content)?;
+                    o.member("manifestPath", entry.manifest_path.as_str())?;
+                    o.member("manifestLength", entry.manifest_length.to_string())?;
+                    o.member("sequenceNumber", entry.sequence_number.to_string())?;
+                    o.member("addedSnapshotId", entry.added_snapshot_id.to_string())?;
+                    o.member("addedDataFiles", entry.added_data_files)?;
+                    o.member("existingDataFiles", entry.existing_data_files)?;
+                    o.member("deletedDataFiles", entry.deleted_data_files)?;
+                    o.member("addedRows", entry.added_rows.to_string())?;
+                    o.member("existingRows", entry.existing_rows.to_string())?;
+                    o.member("deletedRows", entry.deleted_rows.to_string())?;
+                    o.member("minSequenceNumber", entry.min_sequence_number.to_string())?;
+                    if let Some(first_row_id) = entry.first_row_id {
+                        o.member("firstRowId", first_row_id.to_string())?;
+                    }
+                    if let Some((minimum, maximum)) = entry.partition_bounds {
+                        o.member("partitionStartMs", minimum.to_string())?;
+                        o.member("partitionEndMs", maximum.to_string())?;
+                    }
+                    Ok(())
+                }))?;
+            }
+            Ok(())
+        })
+        .to_string()
     }
 
     /// 削除 manifest の場所を返す。削除ベクターが無い場合は `undefined` を返す。
@@ -229,6 +273,71 @@ fn parse_statistics(input: JsonValue<'_, '_>) -> Result<ColumnStatistics, String
     })
 }
 
+/// 前の manifest list から引き継ぐ manifest 1 つ分の入力。
+#[derive(Debug)]
+struct PreviousManifestInput {
+    content: i32,
+    manifest_path: String,
+    manifest_length: i64,
+    sequence_number: i64,
+    added_snapshot_id: i64,
+    added_data_files: i32,
+    existing_data_files: i32,
+    deleted_data_files: i32,
+    added_rows: i64,
+    existing_rows: i64,
+    deleted_rows: i64,
+    min_sequence_number: i64,
+    first_row_id: Option<i64>,
+    partition_bounds: Option<(i64, i64)>,
+}
+
+impl PreviousManifestInput {
+    fn parse(input: JsonValue<'_, '_>) -> Result<Self, String> {
+        Ok(Self {
+            content: get(input, "content").map_err(text_error)?,
+            manifest_path: get(input, "manifestPath").map_err(text_error)?,
+            manifest_length: long(input, "manifestLength")?,
+            sequence_number: long(input, "sequenceNumber")?,
+            added_snapshot_id: long(input, "addedSnapshotId")?,
+            added_data_files: get(input, "addedDataFiles").map_err(text_error)?,
+            existing_data_files: get(input, "existingDataFiles").map_err(text_error)?,
+            deleted_data_files: get(input, "deletedDataFiles").map_err(text_error)?,
+            added_rows: long(input, "addedRows")?,
+            existing_rows: long(input, "existingRows")?,
+            deleted_rows: long(input, "deletedRows")?,
+            min_sequence_number: long(input, "minSequenceNumber")?,
+            first_row_id: optional_long(input, "firstRowId")?,
+            partition_bounds: match (
+                optional_long(input, "partitionStartMs")?,
+                optional_long(input, "partitionEndMs")?,
+            ) {
+                (Some(minimum), Some(maximum)) => Some((minimum, maximum)),
+                _ => None,
+            },
+        })
+    }
+
+    fn as_entry(&self) -> PreviousManifestEntry<'_> {
+        PreviousManifestEntry {
+            content: self.content,
+            manifest_path: &self.manifest_path,
+            manifest_length: self.manifest_length,
+            sequence_number: self.sequence_number,
+            added_snapshot_id: self.added_snapshot_id,
+            added_data_files: self.added_data_files,
+            existing_data_files: self.existing_data_files,
+            deleted_data_files: self.deleted_data_files,
+            added_rows: self.added_rows,
+            existing_rows: self.existing_rows,
+            deleted_rows: self.deleted_rows,
+            min_sequence_number: self.min_sequence_number,
+            first_row_id: self.first_row_id,
+            partition_bounds: self.partition_bounds,
+        }
+    }
+}
+
 #[derive(Debug)]
 struct FileInput {
     relative_path: String,
@@ -329,6 +438,20 @@ fn encode_snapshot(request: &str, sync: &[u8]) -> Result<SnapshotArtifacts, Stri
     ];
     let json = RawJson::parse(request).map_err(text_error)?;
     let input = json.value();
+    let previous_manifests_text: String = optional::<String>(input, "previousManifests")
+        .map_err(text_error)?
+        .unwrap_or_else(|| String::from("[]"));
+    let previous_manifests_json = RawJson::parse(&previous_manifests_text).map_err(text_error)?;
+    let previous_manifests: Vec<PreviousManifestInput> = previous_manifests_json
+        .value()
+        .to_array()
+        .map_err(text_error)?
+        .map(PreviousManifestInput::parse)
+        .collect::<Result<Vec<_>, String>>()?;
+    let previous_entries: Vec<PreviousManifestEntry<'_>> = previous_manifests
+        .iter()
+        .map(PreviousManifestInput::as_entry)
+        .collect();
     let operation: String = get(input, "operation").map_err(text_error)?;
     let operation = match operation.as_str() {
         "append" => Operation::Append,
@@ -485,6 +608,7 @@ fn encode_snapshot(request: &str, sync: &[u8]) -> Result<SnapshotArtifacts, Stri
         next_row_id,
         files: &files,
         replaced,
+        previous_manifests: &previous_entries,
         delete_files: &delete_files,
         history: &history,
         metadata_log: &metadata_log,
