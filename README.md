@@ -47,7 +47,7 @@ Ake (#CC543A) は、ブラウザで動作する [Apache Iceberg](https://iceberg
   - Zstandard で圧縮できる
   - 少ないメモリで大量に書ける
 - DuckDB-Wasm
-  - [Iceberg 拡張](https://duckdb.org/docs/stable/core_extensions/iceberg/overview) でそのまま読める
+  - Iceberg 拡張でそのまま読める
 - JSON の取り込み
   - 形を決めずに JSON を保存できる
   - 指定したキーは型付きのカラムになる
