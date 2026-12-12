@@ -68,6 +68,14 @@ const TABLE = "rtc_stats";
 /** SQL の中でテーブルを参照する名前 */
 export const VIEW = "stats";
 
+/** データがない間に画面へ出す iceberg_scan の例。実際の版に置き換えて実行する */
+const EXAMPLE_SOURCE = `(SELECT *, ${PARTITION_MS} AS partition_ms FROM iceberg_scan('opfs://${DIRECTORY}/tables/${TABLE}', version = '1')) AS ake_scan`;
+
+/** プリセットの目印を、画面表示用の iceberg_scan に置き換える */
+function displaySql(sql: string): string {
+  return sql.replaceAll(ICEBERG_SCAN, EXAMPLE_SOURCE);
+}
+
 /** getStats() を呼び出す間隔 (ミリ秒) */
 const COLLECT_INTERVAL_MS = 1000;
 
@@ -216,7 +224,7 @@ export const opfsEntries = signal<readonly OpfsEntry[]>([]);
 export const opfsTruncated = signal(false);
 
 /** 入力中の SQL */
-export const queryText = signal(PRESETS[0]?.sql ?? "");
+export const queryText = signal(displaySql(PRESETS[0]?.sql ?? ""));
 
 /**
  * 結果を表示している SQL
@@ -224,7 +232,7 @@ export const queryText = signal(PRESETS[0]?.sql ?? "");
  * ファイルが確定されるたびに、この SQL を自動で実行し直す。入力中の SQL は、
  * 「今すぐ実行する」を押すまでここへ反映しない。
  */
-export const activeQuery = signal(PRESETS[0]?.sql ?? "");
+export const activeQuery = signal(displaySql(PRESETS[0]?.sql ?? ""));
 
 /** 直近のクエリの結果。確定済みのセグメントがまだなければ undefined */
 export const queryResult = signal<QueryResult | undefined>();
@@ -411,8 +419,8 @@ async function queryCommitted(sql: string): Promise<void> {
     queryResult.value = result;
     if (result !== undefined) {
       activeQuery.value = result.sql;
-      // 目印の入った SQL だけ、実際の iceberg_scan の呼び出しに置き換える
-      if (queryText.value.includes(ICEBERG_SCAN)) {
+      // 目印か例の SQL のままなら、実際の iceberg_scan の呼び出しに置き換える
+      if (queryText.value.includes(ICEBERG_SCAN) || queryText.value.includes(EXAMPLE_SOURCE)) {
         queryText.value = result.sql;
       }
     }
@@ -816,7 +824,7 @@ export function executeQuery(): Promise<void> {
  * 選んだだけではコミットしない。
  */
 export function selectPreset(sql: string): Promise<void> {
-  queryText.value = sql;
+  queryText.value = displaySql(sql);
   return run(() =>
     serializeStoreOperation(async () => {
       await waitForAutoQuery();

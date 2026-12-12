@@ -223,6 +223,9 @@ test("収集中のタブがあるときに別のタブから削除すると、�
     await collector.goto("/");
     await page.getByText(READY, { exact: true }).waitFor();
     await collector.getByText(READY, { exact: true }).waitFor();
+    // データがない間も、画面には iceberg_scan の呼び出しを出す
+    const initialSql = await page.locator("textarea").inputValue();
+    assert.ok(initialSql.includes("iceberg_scan("), "初期表示の SQL に iceberg_scan がない");
 
     test.skip(!(await loopbackAvailable(collector)), "ICE の候補を収集できない環境がある");
 

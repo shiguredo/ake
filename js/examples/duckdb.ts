@@ -225,8 +225,9 @@ export async function runQuery(
   const source = `(SELECT *, ${String(partitionMs)} AS partition_ms FROM ${scan}) AS ake_scan`;
   await connection.query(`CREATE OR REPLACE VIEW ${view} AS SELECT * FROM ${source}`);
 
-  // 表示する SQL にも iceberg_scan を出す。目印がなければそのまま実行する
-  const expandedSql = sql.replaceAll(ICEBERG_SCAN, source);
+  // データがない間に画面へ出している例も、実際のスナップショットへ置き換える
+  const exampleSource = `(SELECT *, ${String(partitionMs)} AS partition_ms FROM iceberg_scan(${quote(tablePath)}, version = '1')) AS ake_scan`;
+  const expandedSql = sql.replaceAll(ICEBERG_SCAN, source).replaceAll(exampleSource, source);
   const result = await connection.query(expandedSql);
   const columns = result.schema.fields.map((field) => field.name);
   // 行と値の型は SQL によって実行時に決まるため、unknown として受け取って変換する
