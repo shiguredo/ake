@@ -46,7 +46,7 @@ description: "時雨堂のブラウザ向けストレージエンジン Ake の�
 | 対象のブラウザ | Google Chrome 最新版、Apple Safari 27 以降 |
 | 使うブラウザの機能 | Origin Private File System (OPFS)、File System API、Storage API、IndexedDB、SharedWorker、Web Locks API |
 
-Rust から使う場合は、`ake` クレートを使う (`skills/ake-rs/SKILL.md`)。`ake` と `@shiguredo/ake` は、常に同じバージョンでリリースする。
+Rust から使う場合は、`ake` クレートを使う (ake-rs スキル)。`ake` と `@shiguredo/ake` は、常に同じバージョンでリリースする。
 
 ## クイックスタート
 

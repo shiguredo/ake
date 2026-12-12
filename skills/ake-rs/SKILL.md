@@ -46,7 +46,7 @@ Sans I/O / no_std な、追記専用のストレージエンジン。テーブ�
 | ライセンス | Apache-2.0 |
 | 直接の依存 | `nojson` (JSON のパーサー)、`shiguredo_zstd` (Zstandard) |
 
-ブラウザから使う場合は、`@shiguredo/ake` を使う (`skills/ake-js/SKILL.md`)。`ake` と `@shiguredo/ake` は、常に同じバージョンでリリースする。
+ブラウザから使う場合は、`@shiguredo/ake` を使う (ake-js スキル)。`ake` と `@shiguredo/ake` は、常に同じバージョンでリリースする。
 
 このクレートは re-export を行わない。型は、定義しているモジュールから直接 import する。
 
