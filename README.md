@@ -67,7 +67,7 @@ Ake (#CC543A) は、ブラウザで動作する [Apache Iceberg](https://iceberg
 - Google Chrome 最新版
 - Apple Safari 27 以降
 
-### 利用機能
+#### 利用機能
 
 - [Origin Private File System (OPFS)](https://developer.mozilla.org/ja/docs/Web/API/File_System_API/Origin_private_file_system)
 - [File System API](https://developer.mozilla.org/ja/docs/Web/API/File_System_API)
