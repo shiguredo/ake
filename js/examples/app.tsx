@@ -356,9 +356,8 @@ function Query(): JSX.Element {
         <code class="font-mono">payload</code> (VARIANT) に入っています。
       </p>
       <p class="mb-3 text-sm text-slate-600">
-        Iceberg のパーティション列 <code class="font-mono">_ake_partition_start_ms</code>{" "}
-        に開始時刻が入ります。<code class="font-mono">partition_ms</code>{" "}
-        には、ストアの設定からパーティションの幅を入れています。
+        Iceberg のパーティションは <code class="font-mono">hour</code> transform で、
+        <code class="font-mono">_ake_partition_start</code> に開始時刻が入ります。
       </p>
       <p class="mb-3 text-sm text-slate-600">
         ファイルが確定されるたびに、自動で実行し直します。「今すぐ実行する」は、その時点までの行を

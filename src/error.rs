@@ -16,6 +16,13 @@ pub enum Error {
     },
     /// パーティションの幅が 0 である。
     InvalidPartitionMs,
+    /// パーティションの幅が、標準の時間 transform の単位に合わない。
+    InvalidPartitionWidth {
+        /// 設定されたパーティションの幅 (ミリ秒)。
+        partition_ms: u64,
+        /// 単位の幅 (ミリ秒)。
+        unit_ms: u64,
+    },
     /// 保持期間がパーティションの幅より短い。
     RetentionShorterThanPartition {
         /// 設定された保持期間 (ミリ秒)。
@@ -172,6 +179,13 @@ impl core::fmt::Display for Error {
             Error::InvalidPartitionMs => {
                 write!(f, "partition_ms must be greater than zero")
             }
+            Error::InvalidPartitionWidth {
+                partition_ms,
+                unit_ms,
+            } => write!(
+                f,
+                "partition_ms must divide the partition unit: partition_ms={partition_ms}, unit_ms={unit_ms}"
+            ),
             Error::RetentionShorterThanPartition {
                 max_age_ms,
                 partition_ms,

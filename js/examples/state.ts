@@ -69,7 +69,7 @@ const TABLE = "rtc_stats";
 export const VIEW = "stats";
 
 /** データがない間に画面へ出す iceberg_scan の例 */
-const EXAMPLE_SOURCE = `(SELECT *, ${PARTITION_MS} AS partition_ms FROM iceberg_scan('opfs://${DIRECTORY}/tables/${TABLE}')) AS ake_scan`;
+const EXAMPLE_SOURCE = `iceberg_scan('opfs://${DIRECTORY}/tables/${TABLE}')`;
 
 /** プリセットの目印を、画面表示用の iceberg_scan に置き換える */
 function displaySql(sql: string): string {
@@ -148,11 +148,11 @@ ORDER BY rows DESC`,
   },
   {
     label: "パーティションごとの行数",
-    sql: `SELECT CAST(epoch_ms(_ake_partition_start_ms) AS VARCHAR) AS partition_start_utc,
-       _ake_partition_start_ms AS partition_start_ms, partition_ms, count(*) AS rows
+    sql: `SELECT CAST(epoch_ms(_ake_partition_start) AS VARCHAR) AS partition_start_utc,
+       epoch_ms(_ake_partition_start) AS partition_start_ms, count(*) AS rows
 FROM ${ICEBERG_SCAN}
-GROUP BY _ake_partition_start_ms, partition_ms
-ORDER BY _ake_partition_start_ms DESC`,
+GROUP BY _ake_partition_start
+ORDER BY _ake_partition_start DESC`,
   },
   {
     label: "Data Channel の送信量",
@@ -422,7 +422,7 @@ async function queryCommitted(sql: string): Promise<void> {
   }
   const snapshot = await store.snapshot();
   try {
-    const result = await runQuery(snapshot, TABLE, VIEW, PARTITION_MS, sql);
+    const result = await runQuery(snapshot, TABLE, VIEW, sql);
     queryResult.value = result;
     if (result !== undefined) {
       activeQuery.value = result.sql;

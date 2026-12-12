@@ -12,8 +12,13 @@ import type { CatalogRecord } from "./catalog.ts";
 
 /** IcebergStore で登録したテーブルの種別 */
 export type RegisteredTable =
-  | { readonly kind: "scalar"; readonly schema: Schema; readonly defaults: ColumnDefaults }
-  | { readonly kind: "json"; readonly schema: JsonSchema };
+  | {
+      readonly kind: "scalar";
+      readonly schema: Schema;
+      readonly defaults: ColumnDefaults;
+      readonly partition: "hour" | "day";
+    }
+  | { readonly kind: "json"; readonly schema: JsonSchema; readonly partition: "hour" | "day" };
 
 /**
  * JSON テーブルの shredding 構成を、metadata.json の properties に書く形にする
@@ -89,7 +94,7 @@ const ICEBERG_VALUE_TYPES: Readonly<Record<string, ValueType>> = {
 };
 
 /** パーティション用のカラムの名前 */
-const PARTITION_COLUMN_NAME = "_ake_partition_start_ms";
+const PARTITION_COLUMN_NAME = "_ake_partition_start";
 
 /** metadata.json のスキーマから、ユーザーのカラム定義を読む */
 export function userFieldsOfMetadata(metadataBytes: Uint8Array): FieldDefinition[] | undefined {

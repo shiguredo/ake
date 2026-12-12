@@ -177,8 +177,8 @@ export function validateDefault(field: FieldDefinition, value: unknown): Validat
 export const RESERVED_COLUMN_NAMES: ReadonlySet<string> = new Set([
   "partition_ms",
   "partition_start_ms",
-  // Iceberg の identity partition を表す列として、メタデータに必ず追加する
-  "_ake_partition_start_ms",
+  // Iceberg の時間 transform を表す列として、メタデータに必ず追加する
+  "_ake_partition_start",
 ]);
 
 /** NULL を許容するカラムのデータ型の末尾に付ける記号 */

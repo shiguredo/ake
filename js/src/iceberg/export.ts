@@ -52,6 +52,8 @@ interface BuildOptions {
   readonly deletedFiles?: readonly IcebergCatalogDataFile[];
   /** このスナップショットで追加する削除ベクター */
   readonly deleteFiles?: readonly CatalogDeleteFile[];
+  /** パーティションの transform。省略した場合は hour にする */
+  readonly partition?: "hour" | "day";
 }
 
 /** スカラーカラムのテーブルの metadata を組み立てるときに渡す内容 */
@@ -450,6 +452,7 @@ export async function buildDeleteSnapshot(
   record: CatalogRecord,
   removedPaths: ReadonlySet<string>,
   retained: readonly CatalogRecord[] = [],
+  partition: "hour" | "day" = "hour",
 ): Promise<CatalogRecord> {
   const remaining = record.dataFiles.filter((file) => !removedPaths.has(file.relativePath));
   if (removedPaths.size === 0 || record.dataFiles.length - remaining.length !== removedPaths.size) {
@@ -478,6 +481,7 @@ export async function buildDeleteSnapshot(
       previous: record,
       version,
       operation: "delete",
+      partition,
       ...(deleteFiles.length === 0
         ? {}
         : {

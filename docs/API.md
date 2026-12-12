@@ -53,7 +53,7 @@ await snapshot.close();
 | `autoCompactMinSegments` | `number` | 自動コンパクションを始めるセグメント数の下限。0 以下で無効。既定は 12 |
 | `snapshotRetentionCount` | `number` | 現在の版を含め、テーブルごとに保持するスナップショット数の上限。正の安全な整数。既定は 2。`retention` の期限切れデータを含む過去版は、この数に達する前でも外す |
 | `retention` | `RetentionOptions \| false` | リテンションの設定。パーティションを残す期間。`maxAgeMs` は全体、`tableMaxAgeMs` はテーブルごとの設定。既定は無効 |
-| `partitionMs` | `number` | パーティションの幅 (ミリ秒)。正の安全な整数。既定は `3_600_000` (1 時間)。既存のストアと違う幅では開けない。同じストアを開くタブは、すべて同じ値を指定する |
+| `partitionMs` | `number` | 内部のパーティションの幅 (ミリ秒)。正の安全な整数で、`3_600_000` 以下かつ `3_600_000` を割り切る値。既定は `3_600_000` (1 時間)。Iceberg の partition は `hour` transform なので、幅は 1 時間以内の区間になる。既存のストアと違う幅では開けない。同じストアを開くタブは、すべて同じ値を指定する |
 
 `retention` はデータの寿命、`snapshotRetentionCount` は Iceberg の版の保持数である。通常の利用で変更するのは `retention` だけでよい。
 
@@ -205,6 +205,8 @@ const count = await store.withSnapshot(async (snapshot) => {
 スナップショットを閉じるまで、コンパクションによるファイルの削除は待たされる。読み終わったらすぐに `close()` を呼ぶ。
 
 ### テーブル
+
+`table()` の第 3 引数の `partition` には `"hour"` または `"day"` を指定する。省略すると `"hour"` になる。`jsonTable()` も同じ指定を受け付ける。
 
 `table()` が返す `Table` は次のものを持つ。
 

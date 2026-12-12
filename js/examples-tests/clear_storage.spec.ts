@@ -324,7 +324,7 @@ test("収集中のタブがあるときに別のタブから削除すると、�
       assert.ok(!state.failed, `${name}で失敗が表示されている: ${failure ?? ""}`);
     }
 
-    // 開き直したストアの集計でも、Hive のパーティション列が OPFS のディレクトリ名と一致する。
+    // 開き直したストアの集計でも、パーティションの開始時刻が OPFS のパスと一致する。
     // ファイル一覧は集計の完了前に表示されるため、処理が終わってから集計例を選ぶ。
     await waitUntil("コミット後の集計が終わること", () => readTab(collector), isSettled);
     const path = stored.find((file) => file.endsWith(".parquet"));
@@ -346,8 +346,7 @@ test("収集中のタブがあるときに別のタブから削除すると、�
     await collector.getByRole("button", { name: "パーティションごとの行数" }).click();
     const partitionRow = collector
       .getByRole("row")
-      .filter({ has: collector.getByRole("cell", { name: partitionStart, exact: true }) })
-      .filter({ has: collector.getByRole("cell", { name: partitionWidth, exact: true }) });
+      .filter({ has: collector.getByRole("cell", { name: partitionStart, exact: true }) });
     await partitionRow.waitFor({ timeout: WAIT_TIMEOUT_MS });
     assert.ok(
       Number(await partitionRow.getByRole("cell").last().textContent()) > 0,

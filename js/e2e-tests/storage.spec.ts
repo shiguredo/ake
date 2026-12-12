@@ -248,7 +248,7 @@ test("NULL を含む行を保存し、DuckDB-Wasm で NULL の位置と値を読
   assert.deepEqual(
     metadata.map((row) => [row["name"], row["nulls"]]),
     [
-      ["_ake_partition_start_ms", "0"],
+      ["_ake_partition_start", "0"],
       ["count", nullCount((row) => row.count)],
       ["flag", nullCount((row) => row.flag)],
       ["label", nullCount((row) => row.label)],
@@ -726,7 +726,7 @@ test("古い Snapshot は、削除して作り直したストアの新しいフ�
   const directory = storeDirectory("observations");
   // 実行中にパーティションの境界をまたがないよう、幅を実行時間よりはるかに長くする。
   // 新旧のファイルのパスが実際に同じになったことは、書き込みの後に実測して確かめる
-  const partitionMs = 2 ** 42;
+  const partitionMs = 3_600_000;
   await openPage(page);
   await page.evaluate((options) => window.akeTest.openStore(options), { directory, partitionMs });
   await page.evaluate(async () => {

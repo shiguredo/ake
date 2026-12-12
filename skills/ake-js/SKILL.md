@@ -14,7 +14,7 @@ description: "時雨堂のブラウザ向けストレージエンジン Ake の�
   - 圧縮と書き込みは SharedWorker の中で行い、メインスレッドの処理を妨げない
   - 同じストアを複数のタブから開ける。すべてのタブが、1 つのエンジンを共有する
 - Apache Iceberg
-  - Iceberg v3 のテーブルとして保存する。field ID と identity transform のパーティションを持つ
+  - Iceberg v3 のテーブルとして保存する。field ID と `hour` transform のパーティションを持つ
   - 一定間隔で自動的にスナップショットを公開する
   - 公開したデータだけをスナップショットに出す
   - スナップショットの読み取り中は、コンパクションと GC の削除を待たせる
@@ -143,7 +143,7 @@ import type {
 | `Store.open(options)` | Iceberg のストアを開く。`autoCommitIntervalMs`、`autoCompactMinSegments`、`snapshotRetentionCount`、`partitionMs`、`retention` を指定できる。`catalogName` は通常は変更しない。`Promise<Store>` を返す |
 | `Store.destroy(directory, catalogName?)` | OPFS のディレクトリと IndexedDB のカタログを削除する。開いているストアがあるとリジェクトする |
 | `Store.storageStatus()` | ストレージが永続化されているかどうかと、容量の見積もりを返す。ストアを開いていなくても呼べる |
-| `store.table(name, schema, options?)` | 型付きのカラムを持つテーブルを取得する。初めての名前なら作り、登録が成功してから解決する。カタログのスキーマの末尾にカラムを追加できる。NULL を許容しないカラムには `options.defaults` で既定値を渡す。追加したカラムは、既存の行では既定値、既定値がなければ NULL になる |
+| `store.table(name, schema, options?)` | 型付きのカラムを持つテーブルを取得する。初めての名前なら作り、登録が成功してから解決する。カタログのスキーマの末尾にカラムを追加できる。NULL を許容しないカラムには `options.defaults` で既定値を渡す。追加したカラムは、既存の行では既定値、既定値がなければ NULL になる。`options.partition` には `"hour"` または `"day"` を指定できる (既定は `"hour"`) |
 | `store.jsonTable(name, schema)` | JSON のテキストを行として取り込むテーブルを取得する。登録が成功してから解決する |
 | `store.commit()` | それまでに追加した行を公開する。`autoCommitIntervalMs` の期限が来る前でも公開できる。`snapshot()` を開いたまま呼ぶと `SnapshotOpenError` でリジェクトする |
 | `store.compact()` | 登録しているテーブルの小さなファイルをまとめ、カタログを新しいスナップショットに切り替える。Deletion Vectors があるテーブルも、削除位置を出力へ引き継いでまとめる。行リネージを持たない古いカタログのテーブルは対象から外す。1 回でまとめられる範囲を 1 つ書き換えるため、残っていれば繰り返し呼ぶ。未公開のセグメントがあると `UnpublishedSegmentsError`、`snapshot()` を開いたまま呼ぶと `SnapshotOpenError` でリジェクトする |
@@ -190,13 +190,13 @@ import type {
 | `autoCompactMinSegments` | `12` | 自動コンパクションを始めるセグメント数。0 以下で無効 |
 | `snapshotRetentionCount` | `2` | テーブルごとに保持する最新のスナップショット数。1 以上の安全な整数を指定する。それ以外は `RangeError` になる |
 | `retention` | 無効 | 受け付けたパーティションの終了時刻から数えるリテンション。`maxAgeMs` は全体、`tableMaxAgeMs` はテーブルごとの設定 |
-| `partitionMs` | `3_600_000` | パーティションの幅 (ミリ秒)。正の安全な整数。保存形式 (Hive のパス) に入るため、既存のストアと違う幅では開けない。同じストアを開くタブは、すべて同じ値を指定する |
+| `partitionMs` | `3_600_000` | 内部のパーティションの幅 (ミリ秒)。`3_600_000` 以下かつ `3_600_000` を割り切る値。Iceberg の partition は `hour` transform になる。既存のストアと違う幅では開けない。同じストアを開くタブは、すべて同じ値を指定する |
 
 パーティションの幅はストアを開くときに確定します。設定は保存されないため、開くたびに指定します。既存のストアと違う幅では開けません。同じストアを複数のタブから開く場合は、すべてのタブで同じ値を指定します。
 
 ディレクトリとテーブルの名前には、1 バイト以上 64 バイト以下の ASCII 英数字、`_`、`-` だけを使えます。
 
-カラム名には `partition_ms`、`partition_start_ms`、`_ake_partition_start_ms` を使えません (大文字小文字を区別しない)。パーティションの列として予約されているためです。データファイルには、ユーザーのカラムの後ろに `_ake_partition_start_ms` (INT64) のカラムが入ります。
+カラム名には `partition_ms`、`partition_start_ms`、`_ake_partition_start` を使えません (大文字小文字を区別しない)。パーティションの列として予約されているためです。データファイルには、ユーザーのカラムの後ろに `_ake_partition_start` (timestamp) のカラムが入ります。
 
 ## スナップショットの保持
 

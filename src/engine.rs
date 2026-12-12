@@ -142,7 +142,7 @@ struct PendingDrop {
 }
 
 /// パーティションの開始時刻を持つ、データファイルの末尾のカラム名
-pub const PARTITION_START_COLUMN: &str = "_ake_partition_start_ms";
+pub const PARTITION_START_COLUMN: &str = "_ake_partition_start";
 
 /// ユーザーのスキーマに、データファイルへ書くパーティションのカラムを加える
 ///
@@ -151,7 +151,7 @@ pub const PARTITION_START_COLUMN: &str = "_ake_partition_start_ms";
 fn storage_schema(schema: &Schema) -> Schema {
     let mut fields = schema.fields().to_vec();
     fields.push(
-        Field::nullable(PARTITION_START_COLUMN, DataType::Int64)
+        Field::nullable(PARTITION_START_COLUMN, DataType::Timestamp)
             .with_field_id(crate::iceberg::schema::PARTITION_COLUMN_ID),
     );
     Schema::new(fields).expect("never fails: the partition column is reserved")
@@ -332,6 +332,14 @@ impl Engine {
     ) -> Result<Self, Error> {
         if config.partition_ms == 0 {
             return Err(Error::InvalidPartitionMs);
+        }
+        // Iceberg の partition spec は 1 時間単位の transform を使う。内部のパーティション
+        // の幅は、その 1 時間を超えず、かつ 1 時間を割り切る必要がある
+        if config.partition_ms > 3_600_000 || 3_600_000 % config.partition_ms != 0 {
+            return Err(Error::InvalidPartitionWidth {
+                partition_ms: config.partition_ms,
+                unit_ms: 3_600_000,
+            });
         }
         validate_retention(&config)?;
         let logical_wall_ms = config.initial_wall_ms;

@@ -7,8 +7,9 @@
 //! スキーマの内容が変わると schema ID も変わる。仕様はバージョン付きだが、将来変更される
 //! 可能性はある。
 //!
-//! パーティションは受け付けた時刻の開始位置を表す `_ake_partition_start_ms` の identity
-//! partition である。ユーザーのカラムの後ろに、パーティション用のカラムを 1 つ足す。
+//! パーティションは受け付けた時刻の開始位置を持つ `_ake_partition_start` の時間 transform
+//! (`hour` または `day`) である。ユーザーのカラムの後ろに、パーティション用のカラムを
+//! 1 つ足す。
 
 use alloc::format;
 use alloc::string::{String, ToString};
@@ -19,7 +20,7 @@ use nojson::{JsonParseError, RawJsonValue};
 use crate::parquet::schema::{DataType, Field, Schema};
 
 /// パーティションを表すカラムの名前。Parquet の Footer と同じ名前を使う。
-pub(crate) const PARTITION_COLUMN_NAME: &str = "_ake_partition_start_ms";
+pub(crate) const PARTITION_COLUMN_NAME: &str = "_ake_partition_start";
 
 /// パーティション自体の field ID。partition spec の field ID と揃える。
 pub(crate) const PARTITION_FIELD_ID: i32 = 1000;
@@ -28,6 +29,46 @@ pub(crate) const PARTITION_FIELD_ID: i32 = 1000;
 ///
 /// カラムを追加しても変わらないよう、ユーザーのカラムと重ならない大きな値にする。
 pub(crate) const PARTITION_COLUMN_ID: i32 = 1_000_000;
+
+/// パーティションの transform。
+///
+/// Ake は受け付けた時刻の開始位置をパーティションのソースにし、Iceberg の標準の時間
+/// transform だけを使う。任意幅のパーティションは Iceberg の仕様で表せないため使わない。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PartitionTransform {
+    /// 1 時間ごとのパーティション。
+    Hour,
+    /// 1 日ごとのパーティション。
+    Day,
+}
+
+impl PartitionTransform {
+    /// 設定や境界で使う名前を返す。
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Hour => "hour",
+            Self::Day => "day",
+        }
+    }
+
+    /// 名前から transform を返す。未対応の名前は `None`。
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "hour" => Some(Self::Hour),
+            "day" => Some(Self::Day),
+            _ => None,
+        }
+    }
+
+    /// パーティションの開始時刻 (エポックミリ秒) から、Iceberg の partition 値を返す。
+    pub fn value(self, partition_start_ms: i64) -> i64 {
+        let unit = match self {
+            Self::Hour => 3_600_000,
+            Self::Day => 86_400_000,
+        };
+        partition_start_ms.div_euclid(unit)
+    }
+}
 
 /// Iceberg のデータ型の名前を返す。
 fn iceberg_type_name(data_type: DataType) -> &'static str {
@@ -106,7 +147,7 @@ pub(crate) fn schema_json(fields: &[Field]) -> String {
                         f.member("id", PARTITION_COLUMN_ID)?;
                         f.member("name", PARTITION_COLUMN_NAME)?;
                         f.member("required", false)?;
-                        f.member("type", "long")
+                        f.member("type", "timestamptz")
                     }))
                 }),
             )
@@ -116,14 +157,14 @@ pub(crate) fn schema_json(fields: &[Field]) -> String {
 }
 
 /// manifest のヘッダーに書く、partition spec の fields 配列を作る。
-pub(crate) fn partition_fields_json() -> String {
+pub(crate) fn partition_fields_json(transform: PartitionTransform) -> String {
     nojson::json(|f| {
         f.array(|a| {
             a.element(nojson::object(|o| {
                 o.member("source-id", PARTITION_COLUMN_ID)?;
                 o.member("field-id", PARTITION_FIELD_ID)?;
                 o.member("name", PARTITION_COLUMN_NAME)?;
-                o.member("transform", "identity")
+                o.member("transform", transform.as_str())
             }))
         })
     })
@@ -170,7 +211,10 @@ pub(crate) fn parse_fields(fields: RawJsonValue<'_, '_>) -> Result<Vec<Field>, S
     let partition_name: String = required(*partition, "name")?;
     let partition_type: String = required(*partition, "type")?;
     let partition_required: bool = required(*partition, "required")?;
-    if partition_name != PARTITION_COLUMN_NAME || partition_type != "long" || partition_required {
+    if partition_name != PARTITION_COLUMN_NAME
+        || partition_type != "timestamptz"
+        || partition_required
+    {
         return Err(String::from(
             "invalid iceberg schema: the last field is not the Ake partition column",
         ));
@@ -231,8 +275,8 @@ fn text_error(error: impl core::fmt::Display) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        PARTITION_COLUMN_ID, PARTITION_COLUMN_NAME, name_mapping_json, parse_fields,
-        partition_fields_json, schema_id, schema_json,
+        PARTITION_COLUMN_ID, PARTITION_COLUMN_NAME, PartitionTransform, name_mapping_json,
+        parse_fields, partition_fields_json, schema_id, schema_json,
     };
     use crate::parquet::schema::{DataType, Field};
     use alloc::format;
@@ -254,7 +298,7 @@ mod tests {
         assert_eq!(
             schema,
             format!(
-                "{{\"type\":\"struct\",\"schema-id\":{},\"fields\":[{{\"id\":1,\"name\":\"id\",\"required\":true,\"type\":\"int\"}},{{\"id\":2,\"name\":\"label\",\"required\":false,\"type\":\"string\"}},{{\"id\":{PARTITION_COLUMN_ID},\"name\":\"_ake_partition_start_ms\",\"required\":false,\"type\":\"long\"}}]}}",
+                "{{\"type\":\"struct\",\"schema-id\":{},\"fields\":[{{\"id\":1,\"name\":\"id\",\"required\":true,\"type\":\"int\"}},{{\"id\":2,\"name\":\"label\",\"required\":false,\"type\":\"string\"}},{{\"id\":{PARTITION_COLUMN_ID},\"name\":\"_ake_partition_start\",\"required\":false,\"type\":\"timestamptz\"}}]}}",
                 schema_id(&user_fields())
             )
         );
@@ -272,11 +316,17 @@ mod tests {
 
     /// パーティションの field ID と変換は固定である。
     #[test]
-    fn partition_fields_use_identity_transform() {
+    fn partition_fields_use_standard_transform() {
         assert_eq!(
-            partition_fields_json(),
+            partition_fields_json(PartitionTransform::Hour),
             format!(
-                "[{{\"source-id\":{PARTITION_COLUMN_ID},\"field-id\":1000,\"name\":\"_ake_partition_start_ms\",\"transform\":\"identity\"}}]"
+                "[{{\"source-id\":{PARTITION_COLUMN_ID},\"field-id\":1000,\"name\":\"_ake_partition_start\",\"transform\":\"hour\"}}]"
+            )
+        );
+        assert_eq!(
+            partition_fields_json(PartitionTransform::Day),
+            format!(
+                "[{{\"source-id\":{PARTITION_COLUMN_ID},\"field-id\":1000,\"name\":\"_ake_partition_start\",\"transform\":\"day\"}}]"
             )
         );
     }
@@ -287,7 +337,7 @@ mod tests {
         assert_eq!(
             name_mapping_json(&user_fields()),
             format!(
-                "[{{\"field-id\":1,\"names\":[\"id\"]}},{{\"field-id\":2,\"names\":[\"label\"]}},{{\"field-id\":{PARTITION_COLUMN_ID},\"names\":[\"_ake_partition_start_ms\"]}}]"
+                "[{{\"field-id\":1,\"names\":[\"id\"]}},{{\"field-id\":2,\"names\":[\"label\"]}},{{\"field-id\":{PARTITION_COLUMN_ID},\"names\":[\"_ake_partition_start\"]}}]"
             )
         );
     }
@@ -334,7 +384,7 @@ mod tests {
     #[test]
     fn parse_fields_rejects_unexpected_partition_field_id() {
         let json = RawJson::parse(
-            r#"{"fields":[{"id":1,"name":"id","required":true,"type":"int"},{"id":5,"name":"_ake_partition_start_ms","required":false,"type":"long"}]}"#,
+            r#"{"fields":[{"id":1,"name":"id","required":true,"type":"int"},{"id":5,"name":"_ake_partition_start","required":false,"type":"timestamptz"}]}"#,
         )
         .expect("テストの JSON は正しい");
         let error = parse_fields(

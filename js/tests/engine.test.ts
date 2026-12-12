@@ -355,7 +355,7 @@ test("JSON のテキストを行として追加すると、型付きのカラム
       event_time: new Date("2026-12-01T00:00:00.123Z"),
       sampled_at: new Date("2026-12-01T00:00:00.123Z"),
       status: 200n,
-      _ake_partition_start_ms: 0n,
+      _ake_partition_start: new Date(0),
       payload: {
         time: "2026-12-01T09:00:00.123+09:00",
         ts: 1_796_083_200_123.456,
@@ -367,7 +367,7 @@ test("JSON のテキストを行として追加すると、型付きのカラム
       event_time: new Date("2026-12-01T00:00:01.000Z"),
       sampled_at: NULL,
       status: NULL,
-      _ake_partition_start_ms: 0n,
+      _ake_partition_start: new Date(0),
       payload: {
         time: "2026-12-01T00:00:01Z",
         path: "/データ",
@@ -380,7 +380,7 @@ test("JSON のテキストを行として追加すると、型付きのカラム
       event_time: new Date("2026-12-01T00:00:03.000Z"),
       sampled_at: NULL,
       status: NULL,
-      _ake_partition_start_ms: 0n,
+      _ake_partition_start: new Date(0),
       payload: { time: "2026-12-01T00:00:03Z", status: NULL, nested: { level: -1 } },
     },
   ]);

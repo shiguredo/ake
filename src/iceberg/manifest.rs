@@ -4,7 +4,7 @@
 //! Apache Avro Specification 1.12.0。スキーマは Iceberg v3 の manifest で使うフィールドのうち、
 //! Ake が必要とするものを並べる。仕様はバージョン付きだが、将来変更される可能性はある。
 //!
-//! パーティションは `_ake_partition_start_ms` の identity transform で表す。データファイル
+//! パーティションは `_ake_partition_start` の identity transform で表す。データファイル
 //! 1 つにつき 1 つのパーティション値を持つ。
 //!
 //! この実装では、次の制限を置いている。
@@ -29,7 +29,7 @@ const MANIFEST_LIST_SCHEMA: &str = include_str!("../../avro/manifest-list.avsc")
 /// manifest の Avro スキーマ。
 ///
 /// Iceberg v3 の manifest_entry のフィールドを、field ID 付きで並べている。
-/// パーティションは `_ake_partition_start_ms` の identity partition を表す。
+/// パーティションは `_ake_partition_start` の identity partition を表す。
 const MANIFEST_ENTRY_SCHEMA: &str = include_str!("../../avro/manifest-entry.avsc");
 
 /// manifest のエントリーの status の値。
@@ -89,8 +89,8 @@ pub(crate) struct ManifestDataFile<'a> {
     pub(crate) size_in_bytes: i64,
     /// ファイルの行数。
     pub(crate) record_count: i64,
-    /// パーティションの開始時刻 (エポックミリ秒)。
-    pub(crate) partition_start_ms: i64,
+    /// このファイルの Iceberg の partition 値。transform の結果である。
+    pub(crate) partition_value: i64,
     /// カラムの統計情報。求められない場合は `None`。
     pub(crate) statistics: Option<&'a ColumnStatistics>,
     /// Parquet の行グループの開始オフセット。読み手の分割に使う。
@@ -246,8 +246,8 @@ fn write_manifest_entry(file: &ManifestDataFile<'_>) -> Vec<u8> {
     buffer.write_int(file.content);
     buffer.write_string(file.path);
     buffer.write_string(file.file_format);
-    // partition: identity partition の値を 1 つ書く
-    buffer.write_long(file.partition_start_ms);
+    // partition: 時間 transform の partition 値を 1 つ書く
+    buffer.write_int(i32::try_from(file.partition_value).unwrap_or(0));
     buffer.write_long(file.record_count);
     buffer.write_long(file.size_in_bytes);
     // 108: column_sizes、109: value_counts、110: null_value_counts、137: nan_value_counts、
@@ -375,11 +375,11 @@ pub(crate) fn write_manifest_list(input: &ManifestList<'_>, sync: &[u8; 16]) -> 
                     buffer.write_boolean(false);
                     buffer.write_null();
                     buffer.write_long(1);
-                    buffer.write_long(8);
-                    buffer.write_bytes(&minimum.to_le_bytes());
+                    buffer.write_long(4);
+                    buffer.write_bytes(&i32::try_from(minimum).unwrap_or(0).to_le_bytes());
                     buffer.write_long(1);
-                    buffer.write_long(8);
-                    buffer.write_bytes(&maximum.to_le_bytes());
+                    buffer.write_long(4);
+                    buffer.write_bytes(&i32::try_from(maximum).unwrap_or(0).to_le_bytes());
                     buffer.write_array_end();
                 }
                 None => buffer.write_null(),
@@ -426,7 +426,7 @@ mod tests {
     const EMPTY_SCHEMA: &str = r#"{"type":"struct","schema-id":0,"fields":[]}"#;
 
     /// テストで使う partition spec の fields 配列。
-    const PARTITION_FIELDS: &str = r#"[{"source-id":1,"field-id":1000,"name":"_ake_partition_start_ms","transform":"identity"}]"#;
+    const PARTITION_FIELDS: &str = r#"[{"source-id":1000000,"field-id":1000,"name":"_ake_partition_start","transform":"hour"}]"#;
 
     /// テストで使う同期マーカー。
     const SYNC: [u8; 16] = [0x11; 16];
@@ -448,7 +448,7 @@ mod tests {
             path: FILE_PATH,
             size_in_bytes: 1024,
             record_count: 3,
-            partition_start_ms: 0,
+            partition_value: 0,
             statistics: None,
             split_offsets: None,
             explicit_first_row_id: false,
@@ -630,7 +630,7 @@ mod tests {
         content: i32,
         path: String,
         file_format: String,
-        partition_start_ms: i64,
+        partition_value: i64,
         record_count: i64,
         size_in_bytes: i64,
         column_sizes: BTreeMap<i32, i64>,
@@ -658,7 +658,7 @@ mod tests {
         let content = cursor.int();
         let path = cursor.string();
         let file_format = cursor.string();
-        let partition_start_ms = cursor.long();
+        let partition_value = i64::from(cursor.int());
         let record_count = cursor.long();
         let size_in_bytes = cursor.long();
         let column_sizes = cursor.long_map();
@@ -714,7 +714,7 @@ mod tests {
             content,
             path,
             file_format,
-            partition_start_ms,
+            partition_value,
             record_count,
             size_in_bytes,
             column_sizes,
@@ -789,15 +789,15 @@ mod tests {
                 let contains_null = cursor.raw(1)[0];
                 assert_eq!(contains_null, 0, "contains_null は false である");
                 cursor.null(); // contains_nan
-                let mut bounds = [0_i64; 2];
+                let mut bounds = [0_i32; 2];
                 for bound in &mut bounds {
                     assert_eq!(cursor.long(), 1, "bound は非 null である");
                     let length = usize::try_from(cursor.long()).expect("長さが負でない");
-                    assert_eq!(length, 8, "long の bound は 8 バイトである");
-                    let bytes: [u8; 8] = cursor.raw(length).try_into().expect("8 バイトである");
-                    *bound = i64::from_le_bytes(bytes);
+                    assert_eq!(length, 4, "int の bound は 4 バイトである");
+                    let bytes: [u8; 4] = cursor.raw(length).try_into().expect("4 バイトである");
+                    *bound = i32::from_le_bytes(bytes);
                 }
-                partition_bounds = Some((bounds[0], bounds[1]));
+                partition_bounds = Some((i64::from(bounds[0]), i64::from(bounds[1])));
                 assert_eq!(cursor.long(), 0, "配列の終端が無い");
             } else {
                 assert_eq!(partitions, 0, "partitions の union の要素番号が違う");
@@ -966,12 +966,12 @@ mod tests {
         let mut file = data_file(FileStatus::Deleted);
         file.record_count = 9;
         file.size_in_bytes = 2048;
-        file.partition_start_ms = 3_600_000;
+        file.partition_value = 1;
         let entries = read_entries(&manifest_of(&[file]));
         assert_eq!(entries[0].content, 0, "content の 0 はデータファイルである");
         assert_eq!(entries[0].path, FILE_PATH);
         assert_eq!(entries[0].file_format, "PARQUET");
-        assert_eq!(entries[0].partition_start_ms, 3_600_000);
+        assert_eq!(entries[0].partition_value, 1);
         assert_eq!(entries[0].record_count, 9);
         assert_eq!(entries[0].size_in_bytes, 2048);
     }

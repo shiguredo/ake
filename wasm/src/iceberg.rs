@@ -5,6 +5,7 @@ use std::mem;
 
 use ake::iceberg::manifest::ColumnStatistics;
 use ake::iceberg::metadata::{MetadataLogEntry, SnapshotHistoryEntry, read_history, read_previous};
+use ake::iceberg::schema::PartitionTransform;
 use ake::iceberg::{
     DeleteFileInput, FileOrigin, FileTotals, Operation, PreviousManifestEntry, SnapshotArtifacts,
     SnapshotFile, SnapshotInput, build_snapshot,
@@ -498,6 +499,9 @@ fn encode_snapshot(request: &str, sync: &[u8]) -> Result<SnapshotArtifacts, Stri
             ));
         }
     };
+    let partition: String = get(input, "partition").map_err(text_error)?;
+    let partition = PartitionTransform::from_name(&partition)
+        .ok_or_else(|| format!("unsupported iceberg partition transform: partition={partition}"))?;
     let version: i64 = get(input, "version").map_err(text_error)?;
     let mut timestamp_ms: i64 = get(input, "timestampMs").map_err(text_error)?;
     let previous = optional::<String>(input, "previousMetadata")
@@ -640,6 +644,7 @@ fn encode_snapshot(request: &str, sync: &[u8]) -> Result<SnapshotArtifacts, Stri
         timestamp_ms,
         fields: &fields,
         operation,
+        partition,
         next_row_id,
         files: &files,
         replaced,

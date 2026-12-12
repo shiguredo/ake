@@ -644,7 +644,9 @@ mod tests {
             Field::new("id", DataType::Int64),
             Field::nullable("label", DataType::String),
         ]);
-        let partition = crate::iceberg::schema::partition_fields_json();
+        let partition = crate::iceberg::schema::partition_fields_json(
+            crate::iceberg::schema::PartitionTransform::Hour,
+        );
         let mapping = crate::iceberg::schema::name_mapping_json(&[
             Field::new("id", DataType::Int64),
             Field::nullable("label", DataType::String),
@@ -703,7 +705,9 @@ mod tests {
         let bytes = write_metadata(
             &input(&[], &[]),
             &crate::iceberg::schema::schema_json(&fields),
-            &crate::iceberg::schema::partition_fields_json(),
+            &crate::iceberg::schema::partition_fields_json(
+                crate::iceberg::schema::PartitionTransform::Hour,
+            ),
             &mapping,
         );
         let text = core::str::from_utf8(&bytes).expect("UTF-8 である");
@@ -777,7 +781,9 @@ mod tests {
         let bytes = write_metadata(
             &metadata_input,
             &crate::iceberg::schema::schema_json(&fields),
-            &crate::iceberg::schema::partition_fields_json(),
+            &crate::iceberg::schema::partition_fields_json(
+                crate::iceberg::schema::PartitionTransform::Hour,
+            ),
             &crate::iceberg::schema::name_mapping_json(&fields),
         );
         let text = core::str::from_utf8(&bytes).expect("UTF-8 である");
@@ -824,7 +830,9 @@ mod tests {
         let bytes = write_metadata(
             &input,
             &crate::iceberg::schema::schema_json(&fields),
-            &crate::iceberg::schema::partition_fields_json(),
+            &crate::iceberg::schema::partition_fields_json(
+                crate::iceberg::schema::PartitionTransform::Hour,
+            ),
             &crate::iceberg::schema::name_mapping_json(&fields),
         );
         let text = core::str::from_utf8(&bytes).expect("UTF-8 である");
@@ -839,7 +847,7 @@ mod tests {
     /// 履歴の row ID が null や欠落でも 0 として読み、summary は文字列だけを残す。
     #[test]
     fn read_history_tolerates_missing_row_ids_and_non_string_summary_values() {
-        let text = r#"{"format-version":3,"last-updated-ms":5,"schemas":[{"type":"struct","schema-id":0,"fields":[{"id":1,"name":"id","required":true,"type":"long"},{"id":1000000,"name":"_ake_partition_start_ms","required":false,"type":"long"}]}],"snapshots":[{"sequence-number":2,"snapshot-id":10,"timestamp-ms":3,"first-row-id":null,"added-rows":null,"manifest-list":"opfs://ake/x.avro","summary":{"operation":"append","ignored":7,"missing":null},"schema-id":0}]}"#;
+        let text = r#"{"format-version":3,"last-updated-ms":5,"schemas":[{"type":"struct","schema-id":0,"fields":[{"id":1,"name":"id","required":true,"type":"long"},{"id":1000000,"name":"_ake_partition_start","required":false,"type":"timestamptz"}]}],"snapshots":[{"sequence-number":2,"snapshot-id":10,"timestamp-ms":3,"first-row-id":null,"added-rows":null,"manifest-list":"opfs://ake/x.avro","summary":{"operation":"append","ignored":7,"missing":null},"schema-id":0}]}"#;
         let (snapshot, metadata_log) =
             read_history(text, "opfs://ake/x.avro", "opfs://ake/v1.metadata.json")
                 .expect("欠落した値があっても読める");
@@ -882,7 +890,9 @@ mod tests {
         let bytes = write_metadata(
             &input(&[], &[]),
             &crate::iceberg::schema::schema_json(&fields),
-            &crate::iceberg::schema::partition_fields_json(),
+            &crate::iceberg::schema::partition_fields_json(
+                crate::iceberg::schema::PartitionTransform::Hour,
+            ),
             &crate::iceberg::schema::name_mapping_json(&fields),
         );
         let text = core::str::from_utf8(&bytes).expect("UTF-8 である");

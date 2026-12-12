@@ -18,10 +18,12 @@ use crate::parquet::plain;
 use crate::parquet::schema::{DataType, Schema, VariantShredding};
 use crate::parquet::statistics::{self, Statistics};
 
-/// パーティションの開始時刻を繰り返す、INT64 のカラムを作る。
+/// パーティションの開始時刻を繰り返す、timestamp のカラムを作る。
 fn partition_start_column(partition_start_ms: u64, rows: usize) -> Column {
-    let value = i64::try_from(partition_start_ms).unwrap_or(i64::MAX);
-    Column::int64(core::iter::repeat_n(value, rows).collect())
+    let micros = i64::try_from(partition_start_ms)
+        .unwrap_or(i64::MAX)
+        .saturating_mul(1_000);
+    Column::timestamp(core::iter::repeat_n(micros, rows).collect())
 }
 
 /// 未確定のローグループとしてバッファリングできる概算サイズの上限 (バイト)。
@@ -223,10 +225,10 @@ impl ParquetEncoder {
                 actual: 0,
             });
         };
-        if last.data_type() != DataType::Int64 {
+        if last.data_type() != DataType::Timestamp {
             return Err(Error::ColumnTypeMismatch {
                 index: fields.len() - 1,
-                expected: DataType::Int64,
+                expected: DataType::Timestamp,
                 actual: last.data_type(),
             });
         }

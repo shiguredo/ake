@@ -1234,7 +1234,7 @@ async function formatGapsScenario(): Promise<Record<string, unknown>> {
       let partitionQueryError = "";
       try {
         const partitionRows = await duckdb.query(
-          `SELECT _ake_partition_start_ms AS partition_start_ms, count(*) AS count
+          `SELECT epoch_ms(_ake_partition_start) AS partition_start_ms, count(*) AS count
            FROM iceberg_scan('${record.tablePath}', version = '${record.version}')
            GROUP BY 1`,
         );

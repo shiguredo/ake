@@ -1243,13 +1243,13 @@ fn segments_include_the_partition_start_column() {
     let schema = reader.schema();
     assert_eq!(schema.fields().len(), 2);
     assert_eq!(schema.fields()[0].name(), "value");
-    assert_eq!(schema.fields()[1].name(), "_ake_partition_start_ms");
-    assert_eq!(schema.fields()[1].data_type(), DataType::Int64);
+    assert_eq!(schema.fields()[1].name(), "_ake_partition_start");
+    assert_eq!(schema.fields()[1].data_type(), DataType::Timestamp);
 
     // パーティションの開始時刻が、すべての行に書かれている
     let batch = reader.read_row_group(0, 1024).expect("読める");
-    let Values::Int64(values) = batch.columns()[1].values() else {
-        panic!("パーティションのカラムが INT64 ではない");
+    let Values::Timestamp(values) = batch.columns()[1].values() else {
+        panic!("パーティションのカラムが TIMESTAMP ではない");
     };
-    assert_eq!(values, &[7_200_000, 7_200_000]);
+    assert_eq!(values, &[7_200_000_000, 7_200_000_000]);
 }

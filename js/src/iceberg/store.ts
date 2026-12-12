@@ -391,7 +391,10 @@ export class IcebergStore {
   async table<SchemaType extends Schema>(
     name: string,
     schema: SchemaType,
-    options: { readonly defaults?: ColumnDefaults } = {},
+    options: {
+      readonly defaults?: ColumnDefaults;
+      readonly partition?: "hour" | "day";
+    } = {},
   ) {
     const fields = fieldsOf(schema);
     const defaults = defaultsOf(fields, options.defaults);
@@ -400,7 +403,12 @@ export class IcebergStore {
       throw new SchemaMismatchError(name);
     }
     const table = await this.#store.table(name, schema, { defaults });
-    this.#tables.set(name, { kind: "scalar", schema, defaults });
+    this.#tables.set(name, {
+      kind: "scalar",
+      schema,
+      defaults,
+      partition: options.partition ?? "hour",
+    });
     if (change === "extend") {
       this.#pendingSchemaChanges.add(name);
     }
@@ -408,11 +416,15 @@ export class IcebergStore {
   }
 
   /** JSON テーブルを登録する。VARIANT は Iceberg v3 の variant として書き出す */
-  async jsonTable(name: string, schema: JsonSchema): Promise<JsonTable> {
+  async jsonTable(
+    name: string,
+    schema: JsonSchema,
+    options: { readonly partition?: "hour" | "day" } = {},
+  ): Promise<JsonTable> {
     await this.#ensureSchemaMatches(name, fieldsForJson(schema));
     await this.#ensureShreddingMatches(name, schema);
     const table = await this.#store.jsonTable(name, schema);
-    this.#tables.set(name, { kind: "json", schema });
+    this.#tables.set(name, { kind: "json", schema, partition: options.partition ?? "hour" });
     return table;
   }
 
@@ -989,7 +1001,14 @@ export class IcebergStore {
           const retained = this.#previousVersions(
             versions.filter((record) => !irrelevant.has(record.version)),
           );
-          records.push(await buildDeleteSnapshot(current, removed, retained));
+          records.push(
+            await buildDeleteSnapshot(
+              current,
+              removed,
+              retained,
+              this.#tables.get(current.table)?.partition ?? "hour",
+            ),
+          );
         }
       }
     }
@@ -1243,6 +1262,7 @@ export class IcebergStore {
             }),
         // 既存ファイルの shredding 構成を、再起動後も照合できるよう metadata に残す
         properties: shreddingPropertiesOf(registered),
+        partition: registered.partition,
       }),
     );
   }
@@ -1824,6 +1844,7 @@ export class IcebergStore {
           fields: buildFields,
           operation: "delete",
           deleteFiles,
+          partition: this.#tables.get(tableName)?.partition ?? "hour",
         });
         await this.#publishAndExpire([toIcebergCatalogRecord(built)]);
         return scan.newlyDeleted;

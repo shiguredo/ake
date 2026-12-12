@@ -83,6 +83,8 @@ export interface EncodeIcebergOptions {
   readonly table: string;
   readonly version: number;
   readonly operation: "append" | "replace" | "delete";
+  /** パーティションの transform */
+  readonly partition?: "hour" | "day";
   readonly files: readonly FileForEncoding[];
   readonly deletedFiles?: readonly FileForEncoding[];
   readonly deleteFiles?: readonly DeleteFileForEncoding[];
@@ -167,6 +169,7 @@ export async function encodeIcebergSnapshot(
     timestampMs: Date.now(),
     snapshotId,
     operation: options.operation,
+    partition: options.partition ?? "hour",
     files: [...options.files, ...(options.deletedFiles ?? [])],
     deleteFiles: options.deleteFiles,
     // 前の版の manifest list のエントリーを、そのまま次の版へ引き継ぐ

@@ -109,14 +109,11 @@ fn alter_table_seals_the_open_segment_and_writes_the_new_columns() {
     assert_eq!(
         schemas,
         vec![
-            vec![
-                String::from("value"),
-                String::from("_ake_partition_start_ms")
-            ],
+            vec![String::from("value"), String::from("_ake_partition_start")],
             vec![
                 String::from("value"),
                 String::from("label"),
-                String::from("_ake_partition_start_ms")
+                String::from("_ake_partition_start")
             ],
         ]
     );
@@ -177,7 +174,7 @@ fn rewrite_segments_with_schema_fills_added_columns_with_null() {
     // 追加したカラムと、パーティション用のカラムが書かれている
     assert!(names.contains(&"label"), "追加したカラムがない: {names:?}");
     assert!(
-        names.contains(&"_ake_partition_start_ms"),
+        names.contains(&"_ake_partition_start"),
         "パーティション用のカラムがない: {names:?}"
     );
     assert_eq!(rewritten.num_row_groups(), 1);
@@ -193,8 +190,8 @@ fn reserved_column_names_are_rejected_on_alter() {
     let table = engine.create_table("clock", schema()).expect("作成できる");
 
     for name in [
-        "_ake_partition_start_ms",
-        "_AKE_PARTITION_START_MS",
+        "_ake_partition_start",
+        "_AKE_PARTITION_START",
         "_row_id",
         "_last_updated_sequence_number",
     ] {
@@ -217,7 +214,7 @@ fn reserved_column_names_are_rejected_on_alter() {
 #[test]
 fn reserved_column_names_are_rejected_on_create() {
     let (mut engine, _storage) = ready_engine(EngineConfig::new());
-    for name in ["_ake_partition_start_ms", "_row_id"] {
+    for name in ["_ake_partition_start", "_row_id"] {
         let reserved = Schema::new(vec![
             Field::new("value", DataType::Int64),
             Field::nullable(name, DataType::Int64),

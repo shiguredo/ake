@@ -204,6 +204,8 @@ pub struct SnapshotInput<'a> {
     pub fields: &'a [Field],
     /// このスナップショットの操作。
     pub operation: Operation,
+    /// パーティションの transform。
+    pub partition: schema::PartitionTransform,
     /// 新しく行 ID を割り当てる範囲の開始位置。
     pub next_row_id: i64,
     /// ファイルの一覧。削除したもの以外は、新しい版でこの順を維持する。
@@ -297,17 +299,24 @@ pub fn build_snapshot(input: &SnapshotInput<'_>) -> Result<SnapshotArtifacts, St
                 file.relative_path
             ));
         }
-        let partition = parse_segment_path(file.relative_path)
+        let partition_start_ms = parse_segment_path(file.relative_path)
             .filter(|parsed| !parsed.incomplete && parsed.table == input.table)
             .and_then(|parsed| i64::try_from(parsed.partition_start_ms).ok())
             .ok_or_else(|| format!("invalid iceberg segment path: path={}", file.relative_path))?;
-        partitions.push(partition);
+        let partition_value = input.partition.value(partition_start_ms);
+        if i32::try_from(partition_value).is_err() {
+            return Err(format!(
+                "iceberg partition value exceeds the int range: path={}",
+                file.relative_path
+            ));
+        }
+        partitions.push(partition_value);
         paths.push(format!("{}/{}", input.store_path, file.relative_path));
     }
 
     let mut manifest_files = Vec::new();
     let mut origins = Vec::new();
-    for (((file, origin), partition_start_ms), path) in
+    for (((file, origin), partition_value), path) in
         input.files.iter().zip(assigned).zip(partitions).zip(&paths)
     {
         let status = if file.deleted {
@@ -358,7 +367,7 @@ pub fn build_snapshot(input: &SnapshotInput<'_>) -> Result<SnapshotArtifacts, St
                 path,
                 size_in_bytes: file.size_in_bytes,
                 record_count: file.record_count,
-                partition_start_ms,
+                partition_value,
                 statistics: file.statistics,
                 split_offsets: file.split_offsets,
                 explicit_first_row_id: file.rewritten,
@@ -406,7 +415,7 @@ pub fn build_snapshot(input: &SnapshotInput<'_>) -> Result<SnapshotArtifacts, St
             }
         }
     }
-    let partition_fields = schema::partition_fields_json();
+    let partition_fields = schema::partition_fields_json(input.partition);
     let name_mapping = schema::name_mapping_json(input.fields);
     let manifest = manifest::write_manifest(
         &schema,
@@ -425,10 +434,10 @@ pub fn build_snapshot(input: &SnapshotInput<'_>) -> Result<SnapshotArtifacts, St
     for file in &manifest_files {
         entry_min_sequence_number = entry_min_sequence_number.min(file.data_sequence_number);
         entry_partition_bounds = Some(match entry_partition_bounds {
-            None => (file.partition_start_ms, file.partition_start_ms),
+            None => (file.partition_value, file.partition_value),
             Some((minimum, maximum)) => (
-                minimum.min(file.partition_start_ms),
-                maximum.max(file.partition_start_ms),
+                minimum.min(file.partition_value),
+                maximum.max(file.partition_value),
             ),
         });
         let totals = match file.status {
@@ -575,7 +584,7 @@ pub fn build_snapshot(input: &SnapshotInput<'_>) -> Result<SnapshotArtifacts, St
                 path: &paths[index],
                 size_in_bytes: file.size_in_bytes,
                 record_count: file.cardinality,
-                partition_start_ms: file.partition_start_ms,
+                partition_value: input.partition.value(file.partition_start_ms),
                 statistics: None,
                 split_offsets: None,
                 explicit_first_row_id: false,
@@ -588,7 +597,7 @@ pub fn build_snapshot(input: &SnapshotInput<'_>) -> Result<SnapshotArtifacts, St
         }
         let bytes = manifest::write_manifest(
             &schema,
-            &partition_fields,
+            &schema::partition_fields_json(input.partition),
             "deletes",
             &manifest_files,
             schema_id,
@@ -669,7 +678,7 @@ pub fn build_snapshot(input: &SnapshotInput<'_>) -> Result<SnapshotArtifacts, St
             properties: input.properties,
         },
         &schema,
-        &partition_fields,
+        &schema::partition_fields_json(input.partition),
         &name_mapping,
     );
     Ok(SnapshotArtifacts {
@@ -835,6 +844,7 @@ mod tests {
             timestamp_ms: 1_700_000_000_000,
             fields: &fields(),
             operation: Operation::Append,
+            partition: crate::iceberg::schema::PartitionTransform::Hour,
             next_row_id: 0,
             files: &files,
             replaced: super::FileTotals::default(),
@@ -951,6 +961,7 @@ mod tests {
             timestamp_ms: 1_700_000_000_001,
             fields: &fields(),
             operation: Operation::Delete,
+            partition: crate::iceberg::schema::PartitionTransform::Hour,
             next_row_id: 5,
             files: &files,
             replaced: super::FileTotals::default(),
@@ -1025,6 +1036,7 @@ mod tests {
             timestamp_ms: 1_700_000_000_001,
             fields: &fields(),
             operation: Operation::Delete,
+            partition: crate::iceberg::schema::PartitionTransform::Hour,
             next_row_id: 2,
             files: &files,
             replaced: super::FileTotals::default(),
@@ -1057,6 +1069,7 @@ mod tests {
             timestamp_ms: 1_700_000_000_000,
             fields: &fields(),
             operation: Operation::Append,
+            partition: crate::iceberg::schema::PartitionTransform::Hour,
             next_row_id: 0,
             files: &files,
             replaced: super::FileTotals::default(),
@@ -1098,6 +1111,7 @@ mod tests {
             timestamp_ms: 1_700_000_000_000,
             fields: &fields(),
             operation: Operation::Append,
+            partition: crate::iceberg::schema::PartitionTransform::Hour,
             next_row_id: 0,
             files: &files,
             replaced: super::FileTotals::default(),
@@ -1137,6 +1151,7 @@ mod tests {
             timestamp_ms: 1_700_000_000_001,
             fields: &fields(),
             operation: Operation::Append,
+            partition: crate::iceberg::schema::PartitionTransform::Hour,
             next_row_id: 2,
             files: &files,
             replaced: super::FileTotals::default(),
@@ -1180,6 +1195,7 @@ mod tests {
             timestamp_ms: 1_700_000_000_001,
             fields: &fields(),
             operation: Operation::Replace,
+            partition: crate::iceberg::schema::PartitionTransform::Hour,
             next_row_id: 2,
             files: &files,
             replaced: super::FileTotals {
@@ -1246,6 +1262,7 @@ mod tests {
             timestamp_ms: 1_700_000_000_001,
             fields: &fields(),
             operation: Operation::Replace,
+            partition: crate::iceberg::schema::PartitionTransform::Hour,
             next_row_id: 2,
             files: &files,
             replaced: super::FileTotals {
@@ -1324,6 +1341,7 @@ mod tests {
             timestamp_ms: 1_700_000_000_001,
             fields: &fields(),
             operation: Operation::Delete,
+            partition: crate::iceberg::schema::PartitionTransform::Hour,
             next_row_id: 3,
             files: &files,
             replaced: super::FileTotals::default(),
@@ -1409,6 +1427,7 @@ mod lineage_rewrite_tests {
             timestamp_ms: 1_700_000_000_002,
             fields: &fields(),
             operation: Operation::Replace,
+            partition: crate::iceberg::schema::PartitionTransform::Hour,
             next_row_id: 2,
             files: &files,
             replaced: FileTotals {
@@ -1507,6 +1526,7 @@ mod deletion_snapshot_tests {
             timestamp_ms: 1_700_000_000_002,
             fields: &fields(),
             operation: Operation::Delete,
+            partition: crate::iceberg::schema::PartitionTransform::Hour,
             next_row_id: 2,
             files: &files,
             replaced: super::FileTotals::default(),
