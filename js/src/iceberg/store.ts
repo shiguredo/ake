@@ -21,20 +21,20 @@ import { acquireReadLock, acquireWriteLock, catalogLockName } from "../lock.ts";
 import { fieldsExtend } from "../messages.ts";
 import { defaultsOf, fieldsOf } from "../schema.ts";
 import type { ColumnDefaults, FieldDefinition, Schema } from "../schema.ts";
-import { parseSealedSegmentPath } from "../segment-path.ts";
+import { parseSealedSegmentPath } from "../segment_path.ts";
 import { Store, openConfiguredStore } from "../store.ts";
 import type { DroppedRows, SegmentInfo, Snapshot, StorageFailure, StoreOptions } from "../store.ts";
 import type { CompactionResult, StartupExpiryCandidates } from "../wasm.ts";
+import { IcebergCatalog, lastUpdatedMsOf, toIcebergCatalogRecord } from "./catalog.ts";
+import type { CatalogDeleteFile, CatalogRecord } from "./catalog.ts";
 import {
   catalogFieldsOf,
   deletedFilesOf,
   shreddingPropertiesOf,
   shreddedColumnsOf,
   userFieldsOfMetadata,
-} from "./catalog-schema.ts";
-import type { RegisteredTable } from "./catalog-schema.ts";
-import { IcebergCatalog, lastUpdatedMsOf, toIcebergCatalogRecord } from "./catalog.ts";
-import type { CatalogDeleteFile, CatalogRecord } from "./catalog.ts";
+} from "./catalog_schema.ts";
+import type { RegisteredTable } from "./catalog_schema.ts";
 import { buildCompactionDeletionVectors } from "./compact.ts";
 import { scanForDeletions, writeDeletionVectors } from "./delete.ts";
 import {

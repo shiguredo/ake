@@ -28,7 +28,7 @@ import {
   holdClientLock,
   snapshotLockName,
   wasmUrl,
-} from "./store-worker.ts";
+} from "./store_worker.ts";
 import { encodeStrings } from "./strings.ts";
 import { Table } from "./table.ts";
 import type {

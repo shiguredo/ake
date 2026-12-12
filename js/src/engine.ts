@@ -2,7 +2,7 @@
 //
 // エンジン (Wasm) 自身は I/O を行わない。このファイルがエンジンとストレージをつなぐ。
 
-import type { JsonColumnDefinition } from "./json-types.ts";
+import type { JsonColumnDefinition } from "./json_types.ts";
 import type { FieldDefinition } from "./schema.ts";
 import type { StorageBackend } from "./storage/backend.ts";
 import { AkeEngine } from "./wasm.ts";

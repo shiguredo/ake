@@ -8,7 +8,7 @@
 // 最初の公開より前のデータは、まだ削除が確定していなければ残す。
 
 import { catalogLockName } from "../lock.ts";
-import { parseSealedSegmentPath } from "../segment-path.ts";
+import { parseSealedSegmentPath } from "../segment_path.ts";
 import { OpfsStorage } from "../storage/opfs.ts";
 import { IcebergCatalog } from "./catalog.ts";
 import { isDeletionVectorPath } from "./paths.ts";

@@ -13,9 +13,9 @@
 // CRC-32 の検証は Rust の Wasm に任せる。削除位置の唯一の保存先が Puffin になったため、
 // 壊れたビットマップを受け入れると、削除していない行を読み取りから除外してしまう。
 
-import { ensurePackagedWasm } from "../wasm-loader.ts";
 import { callInitializedWasm } from "../wasm.ts";
 import { verifyDeletionVector } from "../wasm/ake_wasm.js";
+import { ensurePackagedWasm } from "../wasm_loader.ts";
 
 /** Blob の Magic (D1 D3 39 64) */
 const DELETION_VECTOR_MAGIC = [209, 211, 57, 100] as const;

@@ -3,7 +3,7 @@
 import type { MaintenanceClock } from "../messages.ts";
 import { DEFAULT_PARTITION_MS, normalizeRetention } from "../retention.ts";
 import type { RetentionOptions } from "../retention.ts";
-import { parseSealedSegmentPath } from "../segment-path.ts";
+import { parseSealedSegmentPath } from "../segment_path.ts";
 
 export type { RetentionOptions } from "../retention.ts";
 

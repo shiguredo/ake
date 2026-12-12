@@ -25,7 +25,7 @@ import {
   readMetadata,
   snapshotAt,
   snapshotIdsOf,
-} from "./helpers/iceberg-records.ts";
+} from "./helpers/iceberg_records.ts";
 
 test("安全な整数の範囲を超える row ID を JSON で丸めずに引き継ぐ", async () => {
   // 読み戻しに Number を使うと、この値と次の値を区別できない。

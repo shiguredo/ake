@@ -3,9 +3,9 @@
 // バイト列の生成は Rust に任せ、Footer の JSON だけを JavaScript で読む。Footer には
 // データファイルごとの Blob のオフセットと長さが入っており、削除 manifest に必要である。
 
-import { ensurePackagedWasm } from "../wasm-loader.ts";
 import { callInitializedWasm } from "../wasm.ts";
 import { buildDeletionVectors } from "../wasm/ake_wasm.js";
+import { ensurePackagedWasm } from "../wasm_loader.ts";
 
 /** Puffin に書く削除ベクター 1 つ分の入力 */
 export interface DeletionVectorInput {

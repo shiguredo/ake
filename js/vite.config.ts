@@ -238,6 +238,20 @@ export default defineConfig({
     },
     overrides: [
       {
+        // TypeScript のファイル名は snake_case に統一する
+        files: ["**/*.ts", "**/*.tsx"],
+        rules: {
+          "unicorn/filename-case": ["error", { case: "snakeCase" }],
+        },
+      },
+      {
+        // ビルド用の .mjs は npm script から直接呼ぶため、名前を変えない
+        files: ["scripts/**/*.mjs"],
+        rules: {
+          "unicorn/filename-case": "off",
+        },
+      },
+      {
         // テスト・設定・ビルド用のスクリプトは Node.js 上で動く
         files: [
           "tests/**/*.ts",

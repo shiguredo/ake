@@ -3,7 +3,7 @@
 // @shiguredo/ake でデータを溜め、DuckDB-Wasm で読み戻すための関数を window.akeTest として
 // 公開する。検証そのものはスペックの側で行う。
 
-import { openStore as openConfiguredStore } from "@ake/open-store";
+import { openStore as openConfiguredStore } from "@ake/open_store";
 import { AsyncDuckDB, DuckDBDataProtocol, VoidLogger } from "@duckdb/duckdb-wasm";
 import type { AsyncDuckDBConnection } from "@duckdb/duckdb-wasm";
 import duckdbWorkerUrl from "@duckdb/duckdb-wasm/dist/duckdb-browser-eh.worker.js?url";

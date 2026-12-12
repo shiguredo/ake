@@ -1,7 +1,7 @@
 // 述語に一致する行を探し、Iceberg v3 の削除ベクターを書き出す。
 
 import { readParquetColumns } from "../api/parquet.ts";
-import { parseSealedSegmentPath } from "../segment-path.ts";
+import { parseSealedSegmentPath } from "../segment_path.ts";
 import type { Snapshot, SegmentInfo } from "../store.ts";
 import type { IcebergCatalogDataFile, CatalogDeleteFile } from "./catalog.ts";
 import { writeIcebergFile } from "./export.ts";

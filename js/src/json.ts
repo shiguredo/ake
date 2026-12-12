@@ -1,6 +1,6 @@
 // JSON のテキストを行として取り込むテーブルの公開 API を定義する。
 
-import type { JsonColumnDefinition, JsonSchema, JsonValueType, SendJson } from "./json-types.ts";
+import type { JsonColumnDefinition, JsonSchema, JsonValueType, SendJson } from "./json_types.ts";
 import { RESERVED_COLUMN_NAMES } from "./schema.ts";
 
 export type {
@@ -10,7 +10,7 @@ export type {
   JsonSchema,
   JsonValueType,
   SendJson,
-} from "./json-types.ts";
+} from "./json_types.ts";
 
 /** NULL を許容するカラムのデータ型の末尾に付ける記号 */
 const NULLABLE_SUFFIX = "?";

@@ -1,7 +1,7 @@
 // AkeEngine を直接使い、JS の値の変換と wasm の append / flush をブラウザで測る。
 //
 // worker と OPFS は含まない。エンジン単体の wasm の計測であり、end-to-end の計測は
-// 既存の webrtc-stats.bench.ts が担当する。
+// 既存の webrtc_stats.bench.ts が担当する。
 
 import { columnsFromBatch } from "../src/schema.ts";
 import type { ColumnData, FieldDefinition } from "../src/schema.ts";

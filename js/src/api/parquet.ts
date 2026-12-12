@@ -7,8 +7,8 @@
 // 読むため、ファイル全体をメモリに載せない。列を読む場合は、渡されたファイルの全体を
 // 読み、指定した列だけを展開する。
 
-import { ensurePackagedWasm } from "../wasm-loader.ts";
 import { WasmParquetFile, callInitializedWasm, wasmParquetFooter } from "../wasm.ts";
+import { ensurePackagedWasm } from "../wasm_loader.ts";
 
 /** Parquet のカラムのデータ型 */
 export type ParquetColumnType =

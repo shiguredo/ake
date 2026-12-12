@@ -3,7 +3,7 @@
 import { assert, test } from "vite-plus/test";
 
 import { expiryCutoffOf, partitionEndOf } from "../src/iceberg/retention.ts";
-import { parseSealedSegmentPath } from "../src/segment-path.ts";
+import { parseSealedSegmentPath } from "../src/segment_path.ts";
 
 /** パーティションの終了時刻を取得し、取得できなければテストを失敗させる */
 function requiredPartitionEnd(path: string): bigint {

@@ -3,7 +3,7 @@
 
 import { readParquetFooter } from "../api/parquet.ts";
 import type { ParquetFooter } from "../api/parquet.ts";
-import type { JsonSchema } from "../json-types.ts";
+import type { JsonSchema } from "../json_types.ts";
 import { fieldsOf } from "../schema.ts";
 import type { Schema } from "../schema.ts";
 import type { SegmentInfo, Snapshot } from "../store.ts";

@@ -5,7 +5,7 @@
 // このモジュールに閉じ込めて使う。パーティション幅は公開設定なので、内部設定とは分けて
 // Store.open へ渡す。
 //
-// 配布物 (dist) を相手にする E2E は open-store-public.ts を使う。切り替えは
+// 配布物 (dist) を相手にする E2E は、公開 API だけを使う public_main.ts を使う。切り替えは
 // vite.config.ts の alias と tsconfig.json の paths で行う。
 
 import { openConfiguredStore } from "../src/store.ts";

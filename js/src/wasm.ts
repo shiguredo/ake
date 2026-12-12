@@ -3,7 +3,7 @@
 // 境界のコードと型定義 (src/wasm/) は ake-wasm から生成される。種別を表す値は生成された
 // 列挙型を参照し、このファイルでは定義し直さない。
 
-import type { JsonColumnDefinition, JsonValueType } from "./json-types.ts";
+import type { JsonColumnDefinition, JsonValueType } from "./json_types.ts";
 import { DEFAULT_PARTITION_MS, normalizeRetention } from "./retention.ts";
 import type { RetentionOptions } from "./retention.ts";
 import type { ColumnData, FieldDefinition, ValueType } from "./schema.ts";

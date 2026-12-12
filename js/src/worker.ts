@@ -33,7 +33,7 @@ import type {
 import { DEFAULT_PARTITION_MS } from "./retention.ts";
 import type { RetentionOptions } from "./retention.ts";
 import type { FieldDefinition } from "./schema.ts";
-import { parseSealedSegmentPath } from "./segment-path.ts";
+import { parseSealedSegmentPath } from "./segment_path.ts";
 import { OpfsStorage } from "./storage/opfs.ts";
 import { messageOf, nameOf } from "./strings.ts";
 import type { EngineOptions, StartupExpiryCandidates } from "./wasm.ts";

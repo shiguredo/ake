@@ -1,6 +1,6 @@
 // ストアを開いたタブと、SharedWorker の間でやり取りするメッセージを定義する。
 
-import type { JsonColumnDefinition } from "./json-types.ts";
+import type { JsonColumnDefinition } from "./json_types.ts";
 import type { RetentionOptions } from "./retention.ts";
 import type { FieldDefinition } from "./schema.ts";
 import type {

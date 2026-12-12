@@ -41,7 +41,7 @@ export default defineConfig({
         }
       : {
           // ソースを相手にする場合は、内部設定を渡せる入口を使う
-          "@ake/open-store": resolve(import.meta.dirname, "open-store.ts"),
+          "@ake/open_store": resolve(import.meta.dirname, "open_store.ts"),
           "@shiguredo/ake/api": resolve(import.meta.dirname, "../src/api/index.ts"),
           "@shiguredo/ake": resolve(import.meta.dirname, "../src/index.ts"),
         },

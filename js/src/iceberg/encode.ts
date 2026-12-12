@@ -1,12 +1,12 @@
 // Iceberg の生成に必要な情報を、スナップショット単位で Rust へ渡す。
 // バイト列と行 ID は Wasm から型付き配列で取り出し、JS の number を経由させない。
 
-import type { JsonSchema } from "../json-types.ts";
 import { jsonColumnsOf } from "../json.ts";
+import type { JsonSchema } from "../json_types.ts";
 import type { ValueType } from "../schema.ts";
-import { ensurePackagedWasm } from "../wasm-loader.ts";
 import { callInitializedWasm } from "../wasm.ts";
 import { icebergSchemaMatches, icebergSnapshot } from "../wasm/ake_wasm.js";
+import { ensurePackagedWasm } from "../wasm_loader.ts";
 import type { CatalogColumnStatistics, CatalogRecord } from "./catalog.ts";
 
 /** Iceberg v3 以外のメタデータを読んだときに、Rust が返すメッセージの先頭 */

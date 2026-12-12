@@ -6,7 +6,7 @@
 import assert from "node:assert/strict";
 
 import { test } from "./fixtures.ts";
-import type { ScenarioResult } from "./iceberg-main.ts";
+import type { ScenarioResult } from "./iceberg_main.ts";
 
 /** 値が数値の配列なら、数値だけを取り出す */
 function numbersOf(value: unknown): number[] {
