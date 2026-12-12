@@ -1,19 +1,14 @@
-# Variant の shredding
+# Variant の Shredding
 
-## 現在の状態
+Ake は VARIANT を、`metadata` と `value` の 2 つのバイナリカラムを持つグループとして書く。Shredding は、JSON テーブルのスキーマで `shredded` に指定したトップレベルのスカラーにだけ行う。指定しなければ Shredding しない。
 
-Ake は VARIANT を、`metadata` と `value` の 2 つのバイナリカラムを持つグループとして書く。Shredding は、JSON テーブルのスキーマで指定したキーにだけ行う。
-
-- `src/parquet/format.rs` は、Shredding の定義がある VARIANT のグループに `typed_value` を書く
-- `src/parquet/encoder.rs` は、`value` と `typed_value` を葉のカラムに分けて書く
-- `src/parquet/reader.rs` は、`value` と `typed_value` から元の VARIANT を組み立てる
+- Shredding するキーは、`jsonTable()` の `shredded` で指定する
 - JSON テーブルの型付きカラムは、payload から取り出した値を別のカラムに書く。これはテーブル単位の切り出しであり、Parquet の VARIANT の Shredding とは別である
-- Shredding するキーは、`jsonTable()` の `shredded` で指定する。指定しなければ Shredding しない
-- Shredding しないファイルは、これまでどおり `metadata` と `value` だけで読み書きできる
+- Shredding しないファイルは、`metadata` と `value` だけで読み書きできる
 
 ## 仕様
 
-根拠: Apache Parquet Format の `VariantShredding.md`。
+根拠: Apache Parquet Format の Variant Shredding の仕様。
 
 - `value` の隣に、任意で `typed_value` を置く
 - `value` と `typed_value` は、どちらか一方だけが非 NULL になる。ただし、オブジェクトを部分的に Shredding した場合は両方が非 NULL になる
@@ -23,9 +18,7 @@ Ake は VARIANT を、`metadata` と `value` の 2 つのバイナリカラム�
 - 読み手は、`value` と `typed_value` から元の Variant を組み立てる。オブジェクトの Shredding では、`value` にあるキーと `typed_value` にあるキーは重複してはならない
 - `typed_value` の統計は、対応する `value` がすべて NULL のときにデータのスキップに使える
 
-## 実装
-
-### Parquet の形
+## Parquet の形
 
 オブジェクトのトップレベルのフィールドを Shredding した VARIANT のグループは、次の形になる。
 
@@ -85,8 +78,6 @@ JSON テーブルで型付きのカラムとして宣言したキーのうち、
 
 `read()` は、`value` と `typed_value` から元の Variant を組み立ててから行を返す。組み立てた値は、スキーマの Shredding の定義に従ってエンコードし直す。そのため、コンパクションで書き直しても同じ形のファイルになる。
 
-Shredding したカラムだけを読む最適化は、必要になってから行う。
-
 ### 統計
 
 Shredding した `typed_value` の葉は、対応する Parquet の型のカラムであるため、値の順序で Min / Max を求めて Column Chunk の統計に書く。
@@ -96,17 +87,12 @@ Iceberg の manifest の統計には載せない。Iceberg の統計はカラム
 ### 制約
 
 - 配列と、オブジェクトの入れ子の Shredding は行わない
-- 時刻は Shredding しない。Ake は時刻を Variant の値として持たず、JSON の文字列や数値をそのまま Variant に入れる。仕様の `typed_value` は時刻を表す整数であり、Variant の値をそのまま切り出せない。VariantEncoding.md の timestamp のプリミティブ型は、Ake の Variant の実装がまだ扱わない
+- 時刻は Shredding しない。Ake は時刻を Variant の値として持たず、JSON の文字列や数値をそのまま Variant に入れる。仕様の `typed_value` は時刻を表す整数であり、Variant の値をそのまま切り出せない。Variant Encoding の仕様にある timestamp のプリミティブ型は、Ake の Variant の実装がまだ扱わない
 - 同じテーブルのファイルは、同じ Shredding の定義を持つ。定義を変えると Parquet のスキーマが変わるため、違う定義のファイルが混ざったテーブルのコンパクションは `SchemaMismatchError` で止まる。定義を変えるときは、既存のファイルを書き直す
 - Shredding したカラムだけを読む最適化は行わない
 
 ### DuckDB
 
-DuckDB は、Shredding された VARIANT を読める。E2E で使っている DuckDB-Wasm 1.33.1-dev57.0 で、`typed_value` に書いたフィールドと `value` に残したフィールドのどちらも、元の値として読めることを確かめている。
+DuckDB は、Shredding された VARIANT を読める。DuckDB-Wasm 1.33.1-dev57.0 で、`typed_value` に書いたフィールドと `value` に残したフィールドのどちらも、元の値として読めることを確かめている。
 
 読めない DuckDB を使う場合は、Ake の `read()` だけを使う。Ake は Shredding しないファイルも書けるため、必要なら `shredded` を指定せずにテーブルを作る。
-
-## テスト
-
-- `tests/test_parquet/shredding.rs` で、仕様の表にある値の組み合わせの往復と、Shredding しないファイルの読み書きを確かめる
-- `js/e2e-tests/iceberg-main.ts` の `json_shredded` シナリオで、`read()` と DuckDB の両方から、Shredding したフィールドと `value` に残したフィールドを読めることを確かめる

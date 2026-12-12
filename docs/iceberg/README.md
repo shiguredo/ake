@@ -11,7 +11,7 @@ Iceberg の仕様そのものは [Apache Iceberg Table Spec](https://iceberg.apa
 - [Deletion Vectors](deletion-vectors.md)
 - [スキーマ進化と既定値](schema-evolution.md)
 - [時刻の精度](timestamps.md)
-- [Variant の shredding](variant-shredding.md)
+- [Variant の Shredding](variant-shredding.md)
 
 ## 基本方針
 

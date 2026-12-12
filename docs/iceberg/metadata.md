@@ -6,9 +6,7 @@
 - 追記だけのスナップショットは、追加したファイルだけを新しい manifest に書き、manifest list には前の版までのデータ用 manifest も並べる
 - ファイルを置き換える・削除するスナップショットは、データ用 manifest をすべてのファイルで書き直し、manifest list もその 1 つだけにする
 - Deletion Vectors がある場合は、削除用の manifest も 1 つ持つ。削除用 manifest は毎回すべての削除ベクターで書き直す
-- manifest と manifest list の Avro スキーマは仕様で固定されているため、`avro/` 配下の `.avsc` ファイルに置く
-- Rust からは `include_str!` で Avro スキーマを読み込む
-
+- manifest と manifest list の Avro スキーマは仕様で固定されているため、`.avsc` ファイルとして持つ
 
 ## field ID と schema ID
 
@@ -30,6 +28,5 @@ Ake は並び順を指定しない。metadata.json には Iceberg v3 の既定�
 - テーブルスキーマ
 - partition spec
 - name mapping
-- Parquet Footer
 
 JSON の生成には nojson を使う。仕様で固定された Avro スキーマだけを `.avsc` ファイルとして持つ。

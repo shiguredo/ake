@@ -40,14 +40,7 @@ Ake は `timestamp_ns` と `timestamptz_ns` を現時点では実装しない。
 - サーバやネイティブクロックが記録したナノ秒のタイムスタンプを、Ake に取り込む必要がある
 - その値を 7 桁目以降も含めて保存し、DuckDB などの読み手に渡す必要がある
 
-実装する場合は、ブラウザ時計の精度向上としては扱わない。
-
-- JSON の入力では、RFC 3339 の 9 桁の小数部を切り捨てずに解釈する
-- ナノ秒の値は JavaScript の `number` ではなく `BigInt` で扱い、Rust では `i64` で扱う
-- Parquet には `TIMESTAMP(NANOS)` を書く
-- Iceberg の型は `timestamp_ns` または `timestamptz_ns` にする
-- `Temporal.Instant.from()` は、外部から渡された文字列の解析にだけ使う
-- `Temporal.Now.instant()` をナノ秒の現在時刻の取得には使わない
+実装する場合は、ブラウザ時計の精度向上としては扱わない。JSON の入力では RFC 3339 の 9 桁の小数部を切り捨てずに `BigInt` で扱い、Parquet には `TIMESTAMP(NANOS)`、Iceberg には `timestamp_ns` または `timestamptz_ns` を書く。`Temporal.Instant.from()` は外部から渡された文字列の解析にだけ使い、`Temporal.Now.instant()` をナノ秒の現在時刻の取得には使わない。
 
 ## 参考
 

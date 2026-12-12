@@ -36,12 +36,3 @@ Iceberg v3 では、すべての行に `_row_id` と `_last_updated_sequence_num
 ## 既存カタログとの互換性
 
 カタログの各データファイルには、`firstRowId` と `dataSequenceNumber` が必要である。これらを持たない古いカタログは、行リネージを正しく復元できないため、コンパクションの対象にしない。既存のカタログを移行する処理は持たない。
-
-## E2E で確認する値
-
-3 行を追記してからコンパクションした場合、次の値を確認する。
-
-- `next-row-id` は 3 のまま
-- snapshot の `first-row-id` は 3
-- snapshot の `added-rows` は 0
-- コンパクション後の行数と値は、コンパクション前と同じ
