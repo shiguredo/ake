@@ -44,7 +44,6 @@ Ake (#CC543A) は、ブラウザで動作する [Apache Iceberg](https://iceberg
   - [Deletion Vectors](https://iceberg.apache.org/spec/#deletion-vectors): データファイルを書き換えずに消せる
   - [Manifests](https://iceberg.apache.org/spec/#manifests): 不要なファイルを読み飛ばせる
 - Apache Parquet
-  - 変換せずに DuckDB-Wasm で読める
   - 小さく圧縮できる
   - 少ないメモリで大量に書ける
 - DuckDB-Wasm
