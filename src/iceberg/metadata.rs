@@ -26,6 +26,8 @@ const EXPECTED_FORMAT_VERSION: i64 = 3;
 pub struct SnapshotHistoryEntry {
     /// スナップショットの ID。
     pub snapshot_id: i64,
+    /// 親のスナップショットの ID。最初のスナップショットでは `None`。
+    pub parent_snapshot_id: Option<i64>,
     /// スナップショットの sequence number。
     pub sequence_number: i64,
     /// スナップショットを作った時刻 (エポックミリ秒)。
@@ -250,6 +252,9 @@ pub(crate) fn write_metadata(
                         a.element(nojson::object(|s| {
                             s.member("sequence-number", entry.sequence_number)?;
                             s.member("snapshot-id", entry.snapshot_id)?;
+                            if let Some(parent) = entry.parent_snapshot_id {
+                                s.member("parent-snapshot-id", parent)?;
+                            }
                             s.member("timestamp-ms", entry.timestamp_ms)?;
                             s.member("first-row-id", entry.first_row_id)?;
                             s.member("added-rows", entry.added_rows)?;
@@ -506,6 +511,7 @@ pub fn read_history(
             )
         })?;
     let snapshot_id: i64 = required(snapshot, "snapshot-id", "iceberg snapshot")?;
+    let parent_snapshot_id = nullable_i64(snapshot, "parent-snapshot-id", "iceberg snapshot")?;
     let sequence_number: i64 = required(snapshot, "sequence-number", "iceberg snapshot")?;
     let timestamp_ms: i64 = required(snapshot, "timestamp-ms", "iceberg snapshot")?;
     let first_row_id =
@@ -536,6 +542,7 @@ pub fn read_history(
     Ok((
         SnapshotHistoryEntry {
             snapshot_id,
+            parent_snapshot_id,
             sequence_number,
             timestamp_ms,
             manifest_list_path: manifest_list_path.to_string(),
@@ -612,6 +619,8 @@ mod tests {
         summary.insert(String::from("operation"), String::from("append"));
         SnapshotHistoryEntry {
             snapshot_id: id,
+            // 2 番目以降の履歴は、1 つ前の履歴を親にする
+            parent_snapshot_id: (id > 2).then_some(id - 1),
             sequence_number: id,
             timestamp_ms: 1_700_000_000_000 + id,
             manifest_list_path: format!("opfs://ake/tables/events/metadata/snap-{id}.avro"),
@@ -660,6 +669,14 @@ mod tests {
             .try_into()
             .expect("配列である");
         assert_eq!(snapshots.len(), 3);
+        // 履歴にも親のスナップショット ID が載る。読み手はこれで履歴をたどる
+        let parent = snapshots[1]
+            .to_member("parent-snapshot-id")
+            .expect("parent-snapshot-id がある")
+            .required()
+            .expect("parent-snapshot-id は必須である");
+        let parent: i64 = parent.try_into().expect("整数である");
+        assert_eq!(parent, 2);
         let summary = snapshots[2]
             .to_member("summary")
             .expect("summary がある")
@@ -743,7 +760,7 @@ mod tests {
     /// 書き出した metadata から、次の版に必要な値と履歴を読み直せる。
     #[test]
     fn read_previous_and_history_round_trip() {
-        let mut history = vec![history(2)];
+        let mut history = vec![history(2), history(3)];
         let log = vec![MetadataLogEntry {
             timestamp_ms: 1_700_000_000_000,
             metadata_path: String::from("opfs://ake/tables/events/metadata/v1.metadata.json"),
@@ -752,7 +769,9 @@ mod tests {
             Field::new("id", DataType::Int64),
             Field::nullable("label", DataType::String),
         ];
-        history[0].schema_id = i64::from(crate::iceberg::schema::schema_id(&fields));
+        for entry in &mut history {
+            entry.schema_id = i64::from(crate::iceberg::schema::schema_id(&fields));
+        }
         let mut metadata_input = input(&history, &log);
         metadata_input.schema_id = crate::iceberg::schema::schema_id(&fields);
         let bytes = write_metadata(
@@ -769,12 +788,14 @@ mod tests {
         assert_eq!(previous.fields, fields);
         let (snapshot, metadata_log) = read_history(
             text,
-            "opfs://ake/tables/events/metadata/snap-2.avro",
+            "opfs://ake/tables/events/metadata/snap-3.avro",
             "opfs://ake/tables/events/metadata/v1.metadata.json",
         )
         .expect("履歴を読める");
-        assert_eq!(snapshot.snapshot_id, 2);
-        assert_eq!(snapshot.first_row_id, 20);
+        assert_eq!(snapshot.snapshot_id, 3);
+        // 履歴の parent-snapshot-id も読み直せる
+        assert_eq!(snapshot.parent_snapshot_id, Some(2));
+        assert_eq!(snapshot.first_row_id, 30);
         assert_eq!(metadata_log.timestamp_ms, 1_700_000_000_099);
     }
 

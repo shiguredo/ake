@@ -17,7 +17,7 @@ import {
   SnapshotVersionNotFoundError,
   Store as PublicStore,
 } from "@shiguredo/ake";
-import { buildIcebergJsonTable, buildIcebergTable } from "@shiguredo/ake/api";
+import { buildIcebergJsonTable, buildIcebergTable, writeIcebergTable } from "@shiguredo/ake/api";
 import type { IcebergTableData } from "@shiguredo/ake/api";
 
 import { openCatalog, toIcebergCatalogRecord } from "../src/iceberg/catalog.ts";
@@ -1202,6 +1202,13 @@ async function formatGapsScenario(): Promise<Record<string, unknown>> {
       variantError = errorMessage(error);
     }
 
+    // version-hint.text は改行を含めない。DuckDB は中身をトリムせずに使うため、
+    // 改行があると metadata のファイル名が壊れる
+    await writeIcebergTable(directory, built);
+    // version-hint.text は metadata のディレクトリに置く
+    const hintFile = await readOpfsFile(directory, "tables/events/metadata/version-hint.text");
+    const versionHint = await hintFile.text();
+
     const [dataFile] = built.dataFiles;
     if (dataFile === undefined) {
       throw new Error("data file is missing");
@@ -1244,6 +1251,7 @@ async function formatGapsScenario(): Promise<Record<string, unknown>> {
         partitionSourceId: partitionSpec.sourceId,
         partitionFieldId: partitionSpec.fieldId,
         hasNameMapping,
+        versionHint,
         variantError,
         fieldIds,
         fieldNames,

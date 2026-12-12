@@ -672,7 +672,7 @@ export async function writeIcebergTable(
   await writeIcebergFile(
     storeDirectory,
     `${directory}/version-hint.text`,
-    new TextEncoder().encode(`${table.version}\n`),
+    new TextEncoder().encode(`${table.version}`),
   );
 }
 

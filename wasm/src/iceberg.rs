@@ -410,6 +410,7 @@ impl FileInput {
 fn parse_history(entry: JsonValue<'_, '_>) -> Result<SnapshotHistoryEntry, JsonParseError> {
     Ok(SnapshotHistoryEntry {
         snapshot_id: get(entry, "snapshotId")?,
+        parent_snapshot_id: optional(entry, "parentSnapshotId")?,
         sequence_number: get(entry, "sequenceNumber")?,
         timestamp_ms: get(entry, "timestampMs")?,
         manifest_list_path: get(entry, "manifestListPath")?,

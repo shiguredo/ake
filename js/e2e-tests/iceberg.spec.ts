@@ -550,6 +550,8 @@ test("Iceberg の仮想 FS 読み取りを一通り検証する", async ({ page,
   assert.equal(format.details["partitionCount"], 2);
   assert.match(String(format.details["partitionValue"]), /^\d+$/u);
   assert.equal(format.details["hasNameMapping"], true);
+  // version-hint.text は改行を含めない。DuckDB は中身をトリムせずに使う
+  assert.equal(format.details["versionHint"], "1");
   assert.match(String(format.details["variantError"]), /invalid column type/u);
   // Parquet のスキーマ要素にも Iceberg と同じ field ID が書かれている。
   // パーティション用のカラムの field ID は、カラムの追加で変わらないよう固定である
