@@ -214,12 +214,11 @@ export async function runQuery(
     }
   }
 
-  // Iceberg のパーティション列に、Hive パーティションで読んでいた名前を付ける。
-  // パーティションの幅は Iceberg のメタデータにないため、ストアの設定を渡す
+  // 開始時刻は Iceberg のパーティション列をそのまま使う。
+  // パーティションの幅は Iceberg のメタデータにないため、ストアの設定を列として足す
   await connection.query(
     `CREATE OR REPLACE VIEW ${view} AS
-     SELECT *, ${String(partitionMs)} AS partition_ms,
-            _ake_partition_start_ms AS partition_start_ms
+     SELECT *, ${String(partitionMs)} AS partition_ms
      FROM iceberg_scan(${quote(tablePath)}, version = ${quote(String(version))})`,
   );
 

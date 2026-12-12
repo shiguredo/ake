@@ -140,11 +140,11 @@ ORDER BY rows DESC`,
   },
   {
     label: "パーティションごとの行数",
-    sql: `SELECT CAST(epoch_ms(partition_start_ms) AS VARCHAR) AS partition_start_utc,
-       partition_start_ms, partition_ms, count(*) AS rows
+    sql: `SELECT CAST(epoch_ms(_ake_partition_start_ms) AS VARCHAR) AS partition_start_utc,
+       _ake_partition_start_ms AS partition_start_ms, partition_ms, count(*) AS rows
 FROM ${VIEW}
-GROUP BY partition_start_ms, partition_ms
-ORDER BY partition_start_ms DESC`,
+GROUP BY _ake_partition_start_ms, partition_ms
+ORDER BY _ake_partition_start_ms DESC`,
   },
   {
     label: "Data Channel の送信量",
