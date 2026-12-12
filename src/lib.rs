@@ -59,10 +59,13 @@
 //! パスはストアのルートからの相対パスであり、区切り文字は `/` である。
 //!
 //! ```text
-//! tables/<テーブル名>/partition_ms=<ms>/partition_start_ms=<epoch_ms>/000000.parquet
-//! tables/<テーブル名>/partition_ms=<ms>/partition_start_ms=<epoch_ms>/000001.parquet.tmp
-//! tables/<テーブル名>/partition_ms=<ms>/partition_start_ms=<epoch_ms>/000002-000005.parquet
+//! tables/<テーブル名>/p/<epoch_ms>/000000.parquet
+//! tables/<テーブル名>/p/<epoch_ms>/000001.parquet.tmp
+//! tables/<テーブル名>/p/<epoch_ms>/000002-000005.parquet
 //! ```
+//!
+//! パスは不透明な保存形式であり、パーティションの幅はパスに含めない。幅は設定
+//! (`partition_ms`) から取る。
 //!
 //! 書き込み中のセグメントは `.tmp` で終わる名前を持ち、Footer まで書き終えて
 //! ストレージへ同期した後に `.parquet` へ名前を変えて公開する。

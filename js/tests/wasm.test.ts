@@ -71,7 +71,7 @@ test("書き込み中のファイルの作成の失敗は、セグメントの�
   assert.deepEqual(create, {
     kind: "create",
     operation: create.operation,
-    path: "tables/audio/partition_ms=3600000/partition_start_ms=0/000000.parquet.tmp",
+    path: "tables/audio/p/0/000000.parquet.tmp",
   });
   engine.ioFailed(create.operation);
 
@@ -79,7 +79,7 @@ test("書き込み中のファイルの作成の失敗は、セグメントの�
   assert.deepEqual(engine.pollNotification(), {
     kind: "segmentFailed",
     table,
-    path: "tables/audio/partition_ms=3600000/partition_start_ms=0/000000.parquet.tmp",
+    path: "tables/audio/p/0/000000.parquet.tmp",
     lostRows: 2n,
   });
   assert.deepEqual(engine.pollNotification(), { kind: "commitFailed", commit });

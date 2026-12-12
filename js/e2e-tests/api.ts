@@ -110,8 +110,8 @@ export interface StartupExpiryCandidatesSummary {
   readonly bytes: string;
 }
 
-/** Hive 形式のディレクトリを DuckDB-Wasm で読むときの設定 */
-export interface QueryHiveOptions {
+/** ストアのディレクトリにある Parquet を DuckDB-Wasm で読むときの設定 */
+export interface QueryParquetFilesOptions {
   /** 読むストアのディレクトリ */
   readonly directory: string;
   /** 読むテーブルの名前 */
@@ -246,11 +246,11 @@ export interface AkeTestApi {
   /** 起動時に期限切れに見えるが、猶予中で残っているデータの概要を返す */
   readonly startupExpiryCandidates: () => StartupExpiryCandidatesSummary;
   /**
-   * Hive 形式の時間パーティションを DuckDB-Wasm で読み、SQL を実行する
+   * ストアのディレクトリにある Parquet を DuckDB-Wasm で読み、SQL を実行する
    *
    * SQL の中では、テーブルの全 Parquet ファイルを `t` という名前のビューとして参照できる。
    */
-  readonly queryHive: (options: QueryHiveOptions) => Promise<QueryRow[]>;
+  readonly queryParquetFiles: (options: QueryParquetFilesOptions) => Promise<QueryRow[]>;
   /**
    * テーブルの確定済みのセグメントを DuckDB-Wasm に登録し、SQL を実行する
    *

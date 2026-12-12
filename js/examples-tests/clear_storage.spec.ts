@@ -18,9 +18,6 @@ import { test } from "../e2e-tests/fixtures.ts";
 /** ストアのディレクトリの名前。サンプルの state.ts の DIRECTORY と同じ値を使う */
 const STORE_DIRECTORY = "ake-example";
 
-/** サンプルのパーティションの幅 (ミリ秒)。state.ts の PARTITION_MS と同じ値を使う */
-const PARTITION_MS = 60_000;
-
 /** ストアを開いたときに表示される文言。サンプルの app.tsx と同じ文言を使う */
 const READY = "ストアを開きました";
 
@@ -328,19 +325,10 @@ test("収集中のタブがあるときに別のタブから削除すると、�
     // ファイル一覧は集計の完了前に表示されるため、処理が終わってから集計例を選ぶ。
     await waitUntil("コミット後の集計が終わること", () => readTab(collector), isSettled);
     const path = stored.find((file) => file.endsWith(".parquet"));
-    const partition = /\/partition_ms=(?<width>\d+)\/partition_start_ms=(?<start>\d+)\//u.exec(
-      path ?? "",
-    )?.groups;
-    const partitionWidth = partition?.["width"];
-    const partitionStart = partition?.["start"];
+    const partitionStart = /\/p\/(?<start>\d+)\//u.exec(path ?? "")?.groups?.["start"];
     assert.ok(
-      partitionWidth !== undefined && partitionStart !== undefined,
-      `Hive のパスが見つからない: ${path}`,
-    );
-    assert.equal(
-      partitionWidth,
-      String(PARTITION_MS),
-      `サンプルのパーティション幅が 1 分ではない: path=${path}`,
+      partitionStart !== undefined,
+      `パーティションの開始時刻を含むパスが見つからない: ${path}`,
     );
 
     await collector.getByRole("button", { name: "パーティションごとの行数" }).click();

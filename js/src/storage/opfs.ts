@@ -436,10 +436,13 @@ export class OpfsStorage implements StorageBackend {
     return this.#enqueue(async () => {
       const { directories } = splitPath(path);
       const name = directories.pop();
+      // パーティションのディレクトリは `tables/<table>/p/<開始時刻>` である。
+      // 開始時刻の名前は先頭に 0 を付けない数字だけであり、それ以外は掃除しない
       if (
         directories.length !== 3 ||
+        directories[2] !== "p" ||
         name === undefined ||
-        !name.startsWith("partition_start_ms=")
+        !/^(?:0|[1-9][0-9]*)$/u.test(name)
       ) {
         return;
       }

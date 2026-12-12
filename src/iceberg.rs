@@ -821,18 +821,8 @@ mod tests {
     fn build_snapshot_assigns_row_ids_to_added_files() {
         let sync = [[0x33_u8; 16]; 2];
         let files = [
-            file(
-                "tables/events/partition_ms=3600000/partition_start_ms=0/000000.parquet",
-                2,
-                None,
-                false,
-            ),
-            file(
-                "tables/events/partition_ms=3600000/partition_start_ms=0/000001.parquet",
-                3,
-                None,
-                false,
-            ),
+            file("tables/events/p/0/000000.parquet", 2, None, false),
+            file("tables/events/p/0/000001.parquet", 3, None, false),
         ];
         let artifacts = build_snapshot(&SnapshotInput {
             store_path: "opfs://ake",
@@ -940,8 +930,8 @@ mod tests {
     #[test]
     fn build_snapshot_delete_keeps_live_lineage_and_counts_deleted_files() {
         let sync = [[0x33_u8; 16]; 2];
-        let live = "tables/events/partition_ms=3600000/partition_start_ms=0/000000.parquet";
-        let removed = "tables/events/partition_ms=3600000/partition_start_ms=0/000001.parquet";
+        let live = "tables/events/p/0/000000.parquet";
+        let removed = "tables/events/p/0/000001.parquet";
         let origin = FileOrigin {
             snapshot_id: 100,
             sequence_number: 1,
@@ -1021,7 +1011,7 @@ mod tests {
             first_row_id: Some(0),
         };
         let files = [file(
-            "tables/events/partition_ms=3600000/partition_start_ms=0/000000.parquet",
+            "tables/events/p/0/000000.parquet",
             2,
             Some(origin),
             false,
@@ -1092,7 +1082,7 @@ mod tests {
     fn build_snapshot_allows_files_without_statistics() {
         let sync = [[0x33_u8; 16]; 2];
         let files = [SnapshotFile {
-            relative_path: "tables/events/partition_ms=3600000/partition_start_ms=0/000000.parquet",
+            relative_path: "tables/events/p/0/000000.parquet",
             size_in_bytes: 10,
             record_count: 1,
             origin: None,
@@ -1136,7 +1126,7 @@ mod tests {
             first_row_id: Some(0),
         };
         let files = [file(
-            "tables/events/partition_ms=3600000/partition_start_ms=0/000000.parquet",
+            "tables/events/p/0/000000.parquet",
             2,
             Some(origin),
             true,
@@ -1173,9 +1163,8 @@ mod tests {
     #[test]
     fn build_snapshot_replace_writes_deleted_entries_and_keeps_outputs() {
         let sync = [[0x33_u8; 16]; 2];
-        let removed_path = "tables/events/partition_ms=3600000/partition_start_ms=0/000000.parquet";
-        let output_path =
-            "tables/events/partition_ms=3600000/partition_start_ms=0/000000-000001.parquet";
+        let removed_path = "tables/events/p/0/000000.parquet";
+        let output_path = "tables/events/p/0/000000-000001.parquet";
         let origin = FileOrigin {
             snapshot_id: 100,
             sequence_number: 1,
@@ -1230,9 +1219,8 @@ mod tests {
     #[test]
     fn build_snapshot_replace_accepts_delete_files() {
         let sync = [[0x33_u8; 16]; 2];
-        let removed_path = "tables/events/partition_ms=3600000/partition_start_ms=0/000000.parquet";
-        let output_path =
-            "tables/events/partition_ms=3600000/partition_start_ms=0/000000-000001.parquet";
+        let removed_path = "tables/events/p/0/000000.parquet";
+        let output_path = "tables/events/p/0/000000-000001.parquet";
         let origin = FileOrigin {
             snapshot_id: 100,
             sequence_number: 1,
@@ -1292,10 +1280,10 @@ mod tests {
     #[test]
     fn build_snapshot_delete_summary_counts_position_deletes() {
         let sync = [[0x33_u8; 16]; 2];
-        let live = "tables/events/partition_ms=3600000/partition_start_ms=0/000000.parquet";
+        let live = "tables/events/p/0/000000.parquet";
         // 仕様は 1 つのデータファイルにつき削除ベクターを 1 つだけ許すため、
         // 引き継ぐ削除ベクターは別のデータファイルを参照する
-        let other = "tables/events/partition_ms=3600000/partition_start_ms=0/000001.parquet";
+        let other = "tables/events/p/0/000001.parquet";
         let origin = FileOrigin {
             snapshot_id: 100,
             sequence_number: 1,
@@ -1402,7 +1390,7 @@ mod lineage_rewrite_tests {
     #[test]
     fn rewritten_file_keeps_next_row_id_and_added_rows() {
         let sync = [[0x44_u8; 16]; 2];
-        let path = "tables/events/partition_ms=3600000/partition_start_ms=0/000000-000001.parquet";
+        let path = "tables/events/p/0/000000-000001.parquet";
         let files = [SnapshotFile {
             relative_path: path,
             size_in_bytes: 20,
@@ -1491,7 +1479,7 @@ mod deletion_snapshot_tests {
     #[test]
     fn delete_snapshot_writes_delete_manifest() {
         let sync = [[0x66_u8; 16]; 2];
-        let data_file = "tables/events/partition_ms=3600000/partition_start_ms=0/000000.parquet";
+        let data_file = "tables/events/p/0/000000.parquet";
         let files = [SnapshotFile {
             relative_path: data_file,
             size_in_bytes: 20,

@@ -26,7 +26,7 @@ import type {
   LowLevelSegmentFailure,
   LowLevelSegment,
   OpfsFile,
-  QueryHiveOptions,
+  QueryParquetFilesOptions,
   QueryRow,
   QueryValue,
   RetentionDropSummary,
@@ -873,7 +873,7 @@ const api: AkeTestApi = {
     return startupExpiryCandidatesState;
   },
 
-  async queryHive(options: QueryHiveOptions): Promise<QueryRow[]> {
+  async queryParquetFiles(options: QueryParquetFilesOptions): Promise<QueryRow[]> {
     const { database, connection } = await connectDuckdb();
     const files = await listDirectoryFiles(options.directory);
     const prefix = `tables/${options.table}/`;
@@ -886,7 +886,7 @@ const api: AkeTestApi = {
       );
     }
     registeredFiles += 1;
-    const root = `hive-${registeredFiles}`;
+    const root = `stored-${registeredFiles}`;
     const names: string[] = [];
     for (const file of tableFiles) {
       const opened = await opfsFile(options.directory, file.path);
@@ -899,7 +899,7 @@ const api: AkeTestApi = {
         ? quote(`${root}/tables/${options.table}/**/*.parquet`)
         : `[${names.map((name) => quote(name)).join(", ")}]`;
     await connection.query(
-      `CREATE OR REPLACE VIEW t AS SELECT * FROM read_parquet(${source}, hive_partitioning = true, union_by_name = true)`,
+      `CREATE OR REPLACE VIEW t AS SELECT * FROM read_parquet(${source}, union_by_name = true)`,
     );
     const result = await connection.query(options.sql);
     const columnNames = result.schema.fields.map((field) => field.name);

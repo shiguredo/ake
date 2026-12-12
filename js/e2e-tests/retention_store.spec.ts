@@ -84,8 +84,8 @@ test("Store のリテンションで期限切れデータがドロップされ�
   const initialPath = initialFiles.find((file) => file.path.endsWith(".parquet"))?.path ?? "";
   assert.match(
     initialPath,
-    /^tables\/samples\/partition_ms=500\/partition_start_ms=\d+\/000000\.parquet$/u,
-    `Hive 形式のパスではない: path=${initialPath}`,
+    /^tables\/samples\/p\/\d+\/000000\.parquet$/u,
+    `新しい形式のパスではない: path=${initialPath}`,
   );
 
   const result = await waitUntil(
@@ -105,9 +105,7 @@ test("Store のリテンションで期限切れデータがドロップされ�
 
   // droppedBeforeMs は、ドロップしたパーティションの終了時刻である
   const removed = result.removals.find((candidate) => candidate.table === "samples");
-  const partitionStartMs = Number(
-    /partition_start_ms=(?<start>\d+)\//u.exec(initialPath)?.groups?.["start"],
-  );
+  const partitionStartMs = Number(/\/p\/(?<start>\d+)\//u.exec(initialPath)?.groups?.["start"]);
   assert.equal(
     removed?.droppedBeforeMs,
     partitionStartMs + PARTITION_MS,
@@ -179,13 +177,13 @@ test("保持期間が短すぎる設定ではストアを開けない", async ({
   );
 });
 
-test("実エンジンが書いた Hive パーティションを DuckDB-Wasm で読める", async ({ page }) => {
+test("実エンジンが書いたパーティションを DuckDB-Wasm で読める", async ({ page }) => {
   const directory = storeDirectory("store-retention-duckdb");
   await openPage(page);
   await page.evaluate((options) => window.akeTest.openStore(options), {
     ...withPartition({
       directory,
-      // このテストでは期限切れを起こさず、Hive 形式の読み取りだけを確かめる
+      // このテストでは期限切れを起こさず、DuckDB での読み取りだけを確かめる
       retention: { maxAgeMs: 86_400_000 },
       // 2 つのパーティションにまたがるデータを作るため、ティックの間隔を短くする
       tickIntervalMs: 100,
@@ -208,14 +206,14 @@ test("実エンジンが書いた Hive パーティションを DuckDB-Wasm で�
   const segments = await page.evaluate(() => window.akeTest.snapshot());
   await page.evaluate(() => window.akeTest.closeStore());
 
-  const sql = `SELECT CAST(partition_ms AS BIGINT) AS partition_ms,
-                      CAST(partition_start_ms AS BIGINT) AS partition_start_ms,
+  // パスは不透明な保存形式であるため、DuckDB は Parquet のカラムからパーティションを読む
+  const sql = `SELECT epoch_ms(_ake_partition_start) AS partition_start_ms,
                       count(*) AS rows
                FROM t
-               GROUP BY 1, 2
-               ORDER BY 2`;
+               GROUP BY 1
+               ORDER BY 1`;
   const query = (glob: boolean): Promise<readonly QueryRow[]> =>
-    page.evaluate((options) => window.akeTest.queryHive(options), {
+    page.evaluate((options) => window.akeTest.queryParquetFiles(options), {
       directory,
       table: "samples",
       sql,
@@ -230,7 +228,6 @@ test("実エンジンが書いた Hive パーティションを DuckDB-Wasm で�
     let total = 0;
     const starts: number[] = [];
     for (const row of rows) {
-      assert.equal(Number(row["partition_ms"]), PARTITION_MS, `partition_ms が違う: ${label}`);
       const start = Number(row["partition_start_ms"]);
       assert.equal(
         start % PARTITION_MS,

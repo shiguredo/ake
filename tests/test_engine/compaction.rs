@@ -95,9 +95,8 @@ fn engine_with_three_segments_and_table() -> (Engine, MemoryStorage, TableId) {
 fn compaction_publishes_merged_segment_before_deleting_inputs() {
     let (mut engine, mut storage) = engine_with_three_segments();
     let inputs = engine.segments().to_vec();
-    let merged = "tables/clock/partition_ms=3600000/partition_start_ms=0/000000-000002.parquet";
-    let incomplete =
-        "tables/clock/partition_ms=3600000/partition_start_ms=0/000000-000002.parquet.tmp";
+    let merged = "tables/clock/p/0/000000-000002.parquet";
+    let incomplete = "tables/clock/p/0/000000-000002.parquet.tmp";
 
     assert!(!engine.is_compacting());
     assert_eq!(engine.compact(), Ok(true));
@@ -178,13 +177,13 @@ fn compacted_segment_is_merged_again_with_later_segments() {
     assert_eq!(
         sealed_paths(&engine),
         [
-            "tables/clock/partition_ms=3600000/partition_start_ms=0/000000-000002.parquet",
-            "tables/clock/partition_ms=3600000/partition_start_ms=0/000003.parquet",
+            "tables/clock/p/0/000000-000002.parquet",
+            "tables/clock/p/0/000003.parquet",
         ]
     );
     assert_eq!(engine.compact(), Ok(true));
     storage.run(&mut engine);
-    let merged = "tables/clock/partition_ms=3600000/partition_start_ms=0/000000-000003.parquet";
+    let merged = "tables/clock/p/0/000000-000003.parquet";
     assert_eq!(sealed_paths(&engine), [merged]);
     assert_eq!(
         storage.files.keys().map(String::as_str).collect::<Vec<_>>(),
@@ -219,9 +218,9 @@ fn compaction_needs_adjacent_small_segments_of_the_same_table() {
     assert_eq!(
         sealed_paths(&engine),
         [
-            "tables/clock/partition_ms=3600000/partition_start_ms=0/000000.parquet",
-            "tables/audio/partition_ms=3600000/partition_start_ms=0/000000.parquet",
-            "tables/clock/partition_ms=3600000/partition_start_ms=0/000002.parquet",
+            "tables/clock/p/0/000000.parquet",
+            "tables/audio/p/0/000000.parquet",
+            "tables/clock/p/0/000002.parquet",
         ]
     );
     assert_eq!(engine.compact(), Ok(false));
@@ -233,9 +232,9 @@ fn compaction_needs_adjacent_small_segments_of_the_same_table() {
     assert_eq!(
         sealed_paths(&engine),
         [
-            "tables/clock/partition_ms=3600000/partition_start_ms=0/000000.parquet",
-            "tables/audio/partition_ms=3600000/partition_start_ms=0/000000.parquet",
-            "tables/clock/partition_ms=3600000/partition_start_ms=0/000002-000003.parquet",
+            "tables/clock/p/0/000000.parquet",
+            "tables/audio/p/0/000000.parquet",
+            "tables/clock/p/0/000002-000003.parquet",
         ]
     );
 
@@ -267,8 +266,8 @@ fn compaction_stops_adding_inputs_at_the_segment_size_limit() {
     assert_eq!(
         sealed_paths(&engine),
         [
-            "tables/clock/partition_ms=3600000/partition_start_ms=0/000000-000001.parquet",
-            "tables/clock/partition_ms=3600000/partition_start_ms=0/000002.parquet",
+            "tables/clock/p/0/000000-000001.parquet",
+            "tables/clock/p/0/000002.parquet",
         ]
     );
 }
@@ -308,7 +307,7 @@ fn io_failure_aborts_compaction_and_keeps_inputs() {
         storage.run(&mut engine);
         assert_eq!(
             sealed_paths(&engine),
-            ["tables/clock/partition_ms=3600000/partition_start_ms=0/000000-000002.parquet"]
+            ["tables/clock/p/0/000000-000002.parquet"]
         );
     }
 }
@@ -326,7 +325,7 @@ fn unreadable_segment_is_skipped() {
         storage.files = written.files;
     }
     // 4 つ目のセグメントを、Parquet ではないバイト列にする
-    let broken = "tables/clock/partition_ms=3600000/partition_start_ms=0/000003.parquet";
+    let broken = "tables/clock/p/0/000003.parquet";
     storage.files.insert(broken.to_string(), b"broken".to_vec());
 
     let mut engine = Engine::new(EngineConfig::new()).expect("設定は正しい");
@@ -336,7 +335,7 @@ fn unreadable_segment_is_skipped() {
     // 読めないセグメントの手前の 3 つをまとめる
     assert_eq!(engine.compact(), Ok(true));
     storage.run(&mut engine);
-    let merged = "tables/clock/partition_ms=3600000/partition_start_ms=0/000000-000002.parquet";
+    let merged = "tables/clock/p/0/000000-000002.parquet";
     assert!(matches!(
         notifications(&mut engine).as_slice(),
         [Notification::CompactionCompleted { segment, replaced }]
@@ -347,11 +346,7 @@ fn unreadable_segment_is_skipped() {
     assert_eq!(engine.compact(), Ok(false));
     assert_eq!(
         sealed_paths(&engine),
-        [
-            merged,
-            broken,
-            "tables/clock/partition_ms=3600000/partition_start_ms=0/000004.parquet"
-        ]
+        [merged, broken, "tables/clock/p/0/000004.parquet"]
     );
     assert_eq!(
         storage.files.get(broken).map(Vec::as_slice),
@@ -371,7 +366,7 @@ fn corrupted_data_page_aborts_compaction() {
         }
         storage.files = written.files;
     }
-    let broken = "tables/clock/partition_ms=3600000/partition_start_ms=0/000003.parquet";
+    let broken = "tables/clock/p/0/000003.parquet";
     let bytes = storage.files.get_mut(broken).expect("壊すファイルがある");
     // Footer と末尾の Magic Bytes は残し、Data Page の先頭付近だけを壊す
     bytes[8] ^= 0xFF;
@@ -408,7 +403,7 @@ fn unreadable_first_segment_aborts_without_writing() {
         }
         storage.files = written.files;
     }
-    let broken = "tables/clock/partition_ms=3600000/partition_start_ms=0/000000.parquet";
+    let broken = "tables/clock/p/0/000000.parquet";
     storage.files.insert(broken.to_string(), b"broken".to_vec());
 
     let mut engine = Engine::new(EngineConfig::new()).expect("設定は正しい");
@@ -432,10 +427,7 @@ fn unreadable_first_segment_aborts_without_writing() {
     storage.run(&mut engine);
     assert_eq!(
         sealed_paths(&engine),
-        [
-            broken,
-            "tables/clock/partition_ms=3600000/partition_start_ms=0/000001-000002.parquet"
-        ]
+        [broken, "tables/clock/p/0/000001-000002.parquet"]
     );
 }
 
@@ -476,9 +468,9 @@ fn segments_with_different_schemas_are_merged_separately() {
     assert_eq!(
         sealed_paths(&engine),
         [
-            "tables/clock/partition_ms=3600000/partition_start_ms=0/000000-000001.parquet",
-            "tables/clock/partition_ms=3600000/partition_start_ms=0/000002.parquet",
-            "tables/clock/partition_ms=3600000/partition_start_ms=0/000003.parquet",
+            "tables/clock/p/0/000000-000001.parquet",
+            "tables/clock/p/0/000002.parquet",
+            "tables/clock/p/0/000003.parquet",
         ]
     );
     notifications(&mut engine);
@@ -489,8 +481,8 @@ fn segments_with_different_schemas_are_merged_separately() {
     assert_eq!(
         sealed_paths(&engine),
         [
-            "tables/clock/partition_ms=3600000/partition_start_ms=0/000000-000001.parquet",
-            "tables/clock/partition_ms=3600000/partition_start_ms=0/000002-000003.parquet",
+            "tables/clock/p/0/000000-000001.parquet",
+            "tables/clock/p/0/000002-000003.parquet",
         ]
     );
     // まとめた出力と、スキーマの違う出力が隣り合うようになったため、1 回だけ試して組を記録する
@@ -500,24 +492,18 @@ fn segments_with_different_schemas_are_merged_separately() {
     assert_eq!(
         sealed_paths(&engine),
         [
-            "tables/clock/partition_ms=3600000/partition_start_ms=0/000000-000001.parquet",
-            "tables/clock/partition_ms=3600000/partition_start_ms=0/000002-000003.parquet",
+            "tables/clock/p/0/000000-000001.parquet",
+            "tables/clock/p/0/000002-000003.parquet",
         ]
     );
     // 記録済みの組は選ばないため、次の呼び出しは何もしない
     assert_eq!(engine.compact(), Ok(false));
     assert_eq!(
-        read_values(
-            &storage,
-            "tables/clock/partition_ms=3600000/partition_start_ms=0/000000-000001.parquet"
-        ),
+        read_values(&storage, "tables/clock/p/0/000000-000001.parquet"),
         [0, 0, 1]
     );
     assert_eq!(
-        read_values(
-            &storage,
-            "tables/clock/partition_ms=3600000/partition_start_ms=0/000002-000003.parquet"
-        ),
+        read_values(&storage, "tables/clock/p/0/000002-000003.parquet"),
         [7, 7]
     );
 }
@@ -553,7 +539,7 @@ fn late_results_of_an_aborted_compaction_are_ignored() {
     storage.run(&mut engine);
     assert_eq!(
         sealed_paths(&engine),
-        ["tables/clock/partition_ms=3600000/partition_start_ms=0/000000-000002.parquet"]
+        ["tables/clock/p/0/000000-000002.parquet"]
     );
 }
 
@@ -619,7 +605,7 @@ fn tick_starts_compaction_when_enough_segments_accumulate() {
     storage.run(&mut engine);
     assert_eq!(
         sealed_paths(&engine),
-        ["tables/clock/partition_ms=3600000/partition_start_ms=0/000000-000002.parquet"]
+        ["tables/clock/p/0/000000-000002.parquet"]
     );
 
     // 既定では、時刻の通知でコンパクションを始めない
@@ -666,8 +652,8 @@ fn automatic_compaction_does_not_rewrite_a_dominating_segment() {
     assert_eq!(
         sealed_paths(&engine),
         [
-            "tables/clock/partition_ms=3600000/partition_start_ms=0/000000.parquet",
-            "tables/clock/partition_ms=3600000/partition_start_ms=0/000001-000002.parquet",
+            "tables/clock/p/0/000000.parquet",
+            "tables/clock/p/0/000001-000002.parquet",
         ]
     );
     // 残りが小さいままでは、大きなセグメントを書き直さない
@@ -680,7 +666,7 @@ fn automatic_compaction_does_not_rewrite_a_dominating_segment() {
     storage.run(&mut engine);
     assert_eq!(
         sealed_paths(&engine),
-        ["tables/clock/partition_ms=3600000/partition_start_ms=0/000000-000002.parquet"]
+        ["tables/clock/p/0/000000-000002.parquet"]
     );
 }
 
@@ -692,7 +678,7 @@ fn automatic_compaction_does_not_rewrite_a_dominating_segment() {
 fn rewrite_keeps_inputs_and_adds_output_without_deleting() {
     let (mut engine, mut storage) = engine_with_three_segments();
     let inputs = engine.segments().to_vec();
-    let merged = "tables/clock/partition_ms=3600000/partition_start_ms=0/000000-000002.parquet";
+    let merged = "tables/clock/p/0/000000-000002.parquet";
 
     assert!(!engine.is_compacting());
     assert_eq!(engine.rewrite(), Ok(true));
@@ -748,7 +734,7 @@ fn rewrite_with_lineage_writes_row_lineage_columns() {
     storage.run(&mut engine);
     assert!(!engine.is_compacting());
 
-    let merged = "tables/clock/partition_ms=3600000/partition_start_ms=0/000000-000002.parquet";
+    let merged = "tables/clock/p/0/000000-000002.parquet";
     let bytes = storage.files.get(merged).expect("出力ファイルがある");
     let reader = ParquetReader::new(bytes).expect("出力を読める");
     // value、パーティション開始時刻、行 ID、最終更新 sequence の 4 カラムである。
@@ -872,7 +858,7 @@ fn rewrite_tables_only_rewrites_the_named_tables() {
 fn finalize_removes_rewritten_inputs_after_publication() {
     let (mut engine, mut storage) = engine_with_three_segments();
     let inputs = engine.segments().to_vec();
-    let merged = "tables/clock/partition_ms=3600000/partition_start_ms=0/000000-000002.parquet";
+    let merged = "tables/clock/p/0/000000-000002.parquet";
 
     assert_eq!(engine.rewrite(), Ok(true));
     storage.run(&mut engine);
@@ -938,7 +924,7 @@ fn remove_sealed_and_finalize_fail_while_compacting() {
 fn rewrite_remove_sealed_and_restart_keep_rows() {
     let (mut engine, mut storage) = engine_with_three_segments();
     let inputs = engine.segments().to_vec();
-    let merged = "tables/clock/partition_ms=3600000/partition_start_ms=0/000000-000002.parquet";
+    let merged = "tables/clock/p/0/000000-000002.parquet";
 
     assert_eq!(engine.rewrite(), Ok(true));
     storage.run(&mut engine);

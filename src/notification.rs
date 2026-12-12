@@ -16,15 +16,6 @@ pub enum RecoveryFailure {
         /// 見つけたセグメントのパス。
         path: String,
     },
-    /// パーティションの幅が、設定とファイルの名前で違う。
-    PartitionWidth {
-        /// 見つけたセグメントのパス。
-        path: String,
-        /// 設定の幅 (ミリ秒)。
-        expected_ms: u64,
-        /// ファイルの名前の幅 (ミリ秒)。
-        actual_ms: u64,
-    },
     /// パーティションの開始時刻が、幅の倍数でない。
     UnalignedPartition {
         /// 見つけたセグメントのパス。
@@ -41,14 +32,6 @@ impl core::fmt::Display for RecoveryFailure {
             RecoveryFailure::LegacyLayout { path } => {
                 write!(formatter, "legacy layout: path={path}")
             }
-            RecoveryFailure::PartitionWidth {
-                path,
-                expected_ms,
-                actual_ms,
-            } => write!(
-                formatter,
-                "partition width mismatch: path={path}, expected={expected_ms}, actual={actual_ms}"
-            ),
             RecoveryFailure::UnalignedPartition { path, start_ms } => write!(
                 formatter,
                 "partition start is not aligned: path={path}, start_ms={start_ms}"

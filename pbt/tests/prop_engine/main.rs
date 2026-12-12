@@ -553,10 +553,7 @@ impl World {
                     ..
                 } => {
                     let index = table_index(&table);
-                    let prefix = format!(
-                        "tables/{table}/partition_ms={}/partition_start_ms={partition_start_ms}/",
-                        self.config.partition_ms
-                    );
+                    let prefix = format!("tables/{table}/p/{partition_start_ms}/");
                     // ドロップはパーティション単位で、そこにあった公開済みのセグメントだけを
                     // 対象にする。ドロップした行は、I/O の失敗で失われた行とは別に数える
                     let dropped: Vec<(String, PublishedSegment)> = self
@@ -652,21 +649,20 @@ impl RecoveredRange {
 
 /// 確定済みのセグメントのパスから、テーブル名・パーティションの開始時刻・連番の範囲を読み取る。
 ///
-/// パスの形は `tables/<table>/partition_ms=<ms>/partition_start_ms=<ms>/<最初>[-<最後>].parquet`
-/// である。パーティションの幅は、復旧で置き換え済みかどうかの判定に使わないため読み取らない。
+/// パスの形は `tables/<table>/p/<epoch_ms>/<最初>[-<最後>].parquet` である。
+/// パーティションの幅はパスに含まれず、復旧で置き換え済みかどうかの判定にも使わない。
 /// 連番は、エンジンが付ける 0 埋めの名前も、0 埋めのない名前も受け付ける。
 fn parse_recovered_range(path: &str) -> Result<RecoveredRange, String> {
     let parts: Vec<&str> = path.split('/').collect();
-    let [tables, table, partition_ms, partition_start_ms, file] = parts.as_slice() else {
+    let [tables, table, partition_directory, partition_start_ms, file] = parts.as_slice() else {
         return Err(format!("復旧するファイルのパスを解釈できない: {path}"));
     };
-    if *tables != "tables" || !partition_ms.starts_with("partition_ms=") {
+    if *tables != "tables" || *partition_directory != "p" {
         return Err(format!("復旧するファイルのパスを解釈できない: {path}"));
     }
     let partition_start_ms = partition_start_ms
-        .strip_prefix("partition_start_ms=")
-        .and_then(|digits| digits.parse::<u64>().ok())
-        .ok_or_else(|| format!("パーティションの開始時刻を読み取れない: {path}"))?;
+        .parse::<u64>()
+        .map_err(|_| format!("パーティションの開始時刻を読み取れない: {path}"))?;
     let name = file
         .strip_suffix(".parquet")
         .ok_or_else(|| format!("確定済みのセグメントの名前ではない: {path}"))?;
@@ -1066,7 +1062,7 @@ fn recovery_keeps_compacted_segment_published_after_cancellation() -> noprop::Te
         2,
         "コンパクションの対象がない"
     );
-    let output = "tables/beta/partition_ms=1000/partition_start_ms=0/000000-000001.parquet";
+    let output = "tables/beta/p/0/000000-000001.parquet";
 
     // コンパクションを、確定済みの名前への変更を依頼するところまで進める。名前の変更は
     // 依頼だけを受けて、まだ実行しない
@@ -1232,9 +1228,7 @@ fn prop_recovery_deletes_only_strictly_contained_segments() -> noprop::TestResul
             };
             listed.push((
                 range,
-                format!(
-                    "tables/{table}/partition_ms=3600000/partition_start_ms={partition_start_ms}/{name}.parquet"
-                ),
+                format!("tables/{table}/p/{partition_start_ms}/{name}.parquet"),
             ));
         }
         let entries = listed

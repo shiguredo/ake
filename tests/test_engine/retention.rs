@@ -1,4 +1,4 @@
-//! 時計、Hive パス、パーティションのローテーション、期限切れ削除、コンパクションを検証する。
+//! 時計、パスの形、パーティションのローテーション、期限切れ削除、コンパクションを検証する。
 
 use std::collections::BTreeMap;
 
@@ -97,17 +97,14 @@ fn recovery_fails_with(path: &str, config: EngineConfig) {
 }
 
 #[test]
-fn hive_paths_are_used() {
+fn partition_paths_are_used() {
     let (mut engine, mut storage) = ready(config(1_000, 1_000, 0));
     let table = create_retention_table(&mut engine);
     append_and_publish(&mut engine, &mut storage, table, 3, 0);
 
     let segments = engine.segments();
     assert_eq!(segments.len(), 1);
-    assert_eq!(
-        segments[0].path,
-        "tables/retention/partition_ms=1000/partition_start_ms=0/000000.parquet"
-    );
+    assert_eq!(segments[0].path, "tables/retention/p/0/000000.parquet");
     assert_eq!(segments[0].partition_ms, 1_000);
     assert_eq!(segments[0].partition_start_ms, 0);
 }
@@ -123,9 +120,9 @@ fn logical_wall_is_boot_wall_plus_monotonic_elapsed() {
     // 単調時計が 1000 のときのロジカルウォールは 5000 であり、パーティションは 5000 になる
     append_and_publish(&mut engine, &mut storage, table, 1, 1_000);
     assert!(
-        storage.files.contains_key(
-            "tables/retention/partition_ms=1000/partition_start_ms=5000/000000.parquet"
-        ),
+        storage
+            .files
+            .contains_key("tables/retention/p/5000/000000.parquet"),
         "起動した実時刻がロジカルウォールの起点になっていない"
     );
 
@@ -133,9 +130,9 @@ fn logical_wall_is_boot_wall_plus_monotonic_elapsed() {
     tick(&mut engine, 2_000);
     append_and_publish(&mut engine, &mut storage, table, 1, 2_000);
     assert!(
-        storage.files.contains_key(
-            "tables/retention/partition_ms=1000/partition_start_ms=6000/000000.parquet"
-        ),
+        storage
+            .files
+            .contains_key("tables/retention/p/6000/000000.parquet"),
         "単調時計の経過がロジカルウォールに加わっていない"
     );
 }
@@ -154,17 +151,17 @@ fn tick_rolls_partition_and_resets_sequence() {
     assert!(
         storage
             .files
-            .contains_key("tables/retention/partition_ms=1000/partition_start_ms=0/000001.parquet")
+            .contains_key("tables/retention/p/0/000001.parquet")
     );
     assert!(
-        storage.files.contains_key(
-            "tables/retention/partition_ms=1000/partition_start_ms=1000/000000.parquet"
-        )
+        storage
+            .files
+            .contains_key("tables/retention/p/1000/000000.parquet")
     );
     assert!(
-        !storage.files.contains_key(
-            "tables/retention/partition_ms=1000/partition_start_ms=1000/000001.parquet"
-        )
+        !storage
+            .files
+            .contains_key("tables/retention/p/1000/000001.parquet")
     );
 }
 
@@ -179,9 +176,9 @@ fn append_rolls_partition_without_waiting_for_a_tick() {
     append_and_publish(&mut engine, &mut storage, table, 1, 3_600_000);
 
     assert!(
-        storage.files.contains_key(
-            "tables/retention/partition_ms=1000/partition_start_ms=3600000/000000.parquet"
-        ),
+        storage
+            .files
+            .contains_key("tables/retention/p/3600000/000000.parquet"),
         "追加の時刻でパーティションが切り替わっていない"
     );
 }
@@ -203,18 +200,8 @@ fn retention_empty_rolls_partitions_without_dropping() {
     tick(&mut engine, 3_000);
     storage.run(&mut engine);
 
-    assert!(
-        storage
-            .files
-            .keys()
-            .any(|path| path.contains("partition_start_ms=0/"))
-    );
-    assert!(
-        storage
-            .files
-            .keys()
-            .any(|path| path.contains("partition_start_ms=1000/"))
-    );
+    assert!(storage.files.keys().any(|path| path.contains("/p/0/")));
+    assert!(storage.files.keys().any(|path| path.contains("/p/1000/")));
     assert_eq!(engine.segments().len(), 2);
     assert!(
         notifications(&mut engine)
@@ -246,18 +233,8 @@ fn retention_drops_only_fully_expired_partitions() {
         )
     }));
 
-    assert!(
-        !storage
-            .files
-            .keys()
-            .any(|path| path.contains("partition_start_ms=0/"))
-    );
-    assert!(
-        storage
-            .files
-            .keys()
-            .any(|path| path.contains("partition_start_ms=1000/"))
-    );
+    assert!(!storage.files.keys().any(|path| path.contains("/p/0/")));
+    assert!(storage.files.keys().any(|path| path.contains("/p/1000/")));
     assert_eq!(engine.segments().len(), 1);
     assert_eq!(engine.segments()[0].partition_ms, 1_000);
     assert_eq!(engine.segments()[0].partition_start_ms, 1_000);
@@ -276,18 +253,8 @@ fn active_partition_is_kept_when_older_partitions_expire() {
     storage.run(&mut engine);
     notifications(&mut engine);
 
-    assert!(
-        !storage
-            .files
-            .keys()
-            .any(|path| path.contains("partition_start_ms=0/"))
-    );
-    assert!(
-        storage
-            .files
-            .keys()
-            .any(|path| path.contains("partition_start_ms=1000/"))
-    );
+    assert!(!storage.files.keys().any(|path| path.contains("/p/0/")));
+    assert!(storage.files.keys().any(|path| path.contains("/p/1000/")));
     assert_eq!(engine.segments().len(), 1);
 }
 
@@ -338,9 +305,9 @@ fn forward_jump_is_not_clamped_for_new_rows() {
     // 大きく進んだ時刻で追加する。古いパーティションへは入れない
     append_and_publish(&mut engine, &mut storage, table, 1, 3_600_000);
     assert!(
-        storage.files.contains_key(
-            "tables/retention/partition_ms=1000/partition_start_ms=3600000/000000.parquet"
-        ),
+        storage
+            .files
+            .contains_key("tables/retention/p/3600000/000000.parquet"),
         "前方ジャンプで追加した行が新しいパーティションに入っていない"
     );
 
@@ -348,10 +315,7 @@ fn forward_jump_is_not_clamped_for_new_rows() {
     tick(&mut engine, 3_600_000);
     storage.run(&mut engine);
     assert!(
-        !storage
-            .files
-            .keys()
-            .any(|path| path.contains("partition_start_ms=0/")),
+        !storage.files.keys().any(|path| path.contains("/p/0/")),
         "前方ジャンプで古いパーティションが期限切れになっていない"
     );
 }
@@ -398,10 +362,7 @@ fn restart_keeps_expiry_candidates_until_age_of_monotonic_elapsed() {
     assert_eq!(engine.poll_action(), None, "起動時に物理ドロップを依頼した");
     assert_eq!(engine.segments().len(), 2, "候補が一覧から外れている");
     assert!(
-        storage
-            .files
-            .keys()
-            .any(|path| path.contains("partition_start_ms=0/")),
+        storage.files.keys().any(|path| path.contains("/p/0/")),
         "起動時にファイルが消えている"
     );
 
@@ -417,7 +378,7 @@ fn restart_keeps_expiry_candidates_until_age_of_monotonic_elapsed() {
         panic!("期限切れパーティションの削除が依頼されていない: {action:?}");
     };
     assert_eq!(
-        path, "tables/retention/partition_ms=1000/partition_start_ms=0",
+        path, "tables/retention/p/0",
         "古いパーティションから削除していない"
     );
     let event = storage.execute(action);
@@ -437,7 +398,7 @@ fn restart_keeps_expiry_candidates_until_age_of_monotonic_elapsed() {
 #[test]
 fn future_files_are_kept_and_sequence_continues_on_arrival() {
     let mut storage = MemoryStorage::new();
-    let future = "tables/retention/partition_ms=1000/partition_start_ms=5000/000003.parquet";
+    let future = "tables/retention/p/5000/000003.parquet";
     storage.files.insert(future.to_string(), b"dummy".to_vec());
 
     // 起動した実時刻は 1000 である。5000 のパーティションはまだ未来である
@@ -457,9 +418,9 @@ fn future_files_are_kept_and_sequence_continues_on_arrival() {
     let table = create_retention_table(&mut engine);
     append_and_publish(&mut engine, &mut storage, table, 1, 0);
     assert!(
-        storage.files.contains_key(
-            "tables/retention/partition_ms=1000/partition_start_ms=1000/000000.parquet"
-        ),
+        storage
+            .files
+            .contains_key("tables/retention/p/1000/000000.parquet"),
         "現在のパーティションに書けていない"
     );
 
@@ -467,9 +428,9 @@ fn future_files_are_kept_and_sequence_continues_on_arrival() {
     tick(&mut engine, 4_000);
     append_and_publish(&mut engine, &mut storage, table, 1, 4_000);
     assert!(
-        storage.files.contains_key(
-            "tables/retention/partition_ms=1000/partition_start_ms=5000/000004.parquet"
-        ),
+        storage
+            .files
+            .contains_key("tables/retention/p/5000/000004.parquet"),
         "復旧した連番の続きから始まっていない"
     );
 }
@@ -480,13 +441,11 @@ fn expiry_candidate_and_drop_bytes_saturate() {
     // ファイルサイズは列挙の結果から受け取るため、u64::MAX のセグメントを模擬できる
     let entries = vec![
         FileEntry {
-            path: "tables/retention/partition_ms=1000/partition_start_ms=0/000000.parquet"
-                .to_string(),
+            path: "tables/retention/p/0/000000.parquet".to_string(),
             size: u64::MAX,
         },
         FileEntry {
-            path: "tables/retention/partition_ms=1000/partition_start_ms=1000/000000.parquet"
-                .to_string(),
+            path: "tables/retention/p/1000/000000.parquet".to_string(),
             size: u64::MAX,
         },
     ];
@@ -533,35 +492,25 @@ fn expiry_candidate_and_drop_bytes_saturate() {
 }
 
 #[test]
-fn width_mismatch_fails_recovery() {
-    recovery_fails_with(
-        "tables/retention/partition_ms=2000/partition_start_ms=0/000000.parquet",
-        config(1_000, 1_000, 0),
-    );
-}
-
-#[test]
 fn unaligned_partition_fails_recovery() {
     recovery_fails_with(
-        "tables/retention/partition_ms=1000/partition_start_ms=500/000000.parquet",
+        "tables/retention/p/500/000000.parquet",
         config(1_000, 1_000, 0),
     );
 }
 
 #[test]
 fn recovery_failure_reports_the_reason() {
-    // 幅の不一致は、設定とファイルの名前の両方を通知する
+    // 開始時刻が幅の倍数でない場合は、そのパスと開始時刻を通知する
     let mut storage = MemoryStorage::new();
     // 壊れたセグメントより先に並ぶ不完全なセグメントを混ぜる。復旧が失敗した場合、
     // この .tmp の削除も依頼してはならない
-    let incomplete = "tables/retention/partition_ms=1000/partition_start_ms=0/000000.parquet.tmp";
+    let incomplete = "tables/retention/p/0/000000.parquet.tmp";
     storage
         .files
         .insert(incomplete.to_string(), b"partial".to_vec());
-    storage.files.insert(
-        "tables/retention/partition_ms=2000/partition_start_ms=0/000000.parquet".to_string(),
-        Vec::new(),
-    );
+    let unaligned = "tables/retention/p/500/000000.parquet";
+    storage.files.insert(unaligned.to_string(), Vec::new());
     let mut engine = Engine::new(config(1_000, 1_000, 0)).expect("設定は正しい");
     let list = engine.poll_action().expect("列挙が依頼される");
     let event = storage.execute(list);
@@ -571,12 +520,8 @@ fn recovery_failure_reports_the_reason() {
     assert!(matches!(
         engine.poll_notification(),
         Some(Notification::RecoveryFailed {
-            reason: RecoveryFailure::PartitionWidth {
-                expected_ms: 1_000,
-                actual_ms: 2_000,
-                ..
-            }
-        })
+            reason: RecoveryFailure::UnalignedPartition { path, start_ms: 500 }
+        }) if path == unaligned
     ));
     // 失敗した復旧は I/O を 1 つも発行せず、.tmp も削除しない
     assert_eq!(engine.poll_action(), None, "失敗した復旧が I/O を発行した");
@@ -619,12 +564,8 @@ fn compaction_does_not_cross_partitions() {
         .map(|segment| segment.path.as_str())
         .collect();
     assert_eq!(paths.len(), 2);
-    assert!(paths.contains(
-        &"tables/retention/partition_ms=1000/partition_start_ms=0/000000-000001.parquet"
-    ));
-    assert!(paths.contains(
-        &"tables/retention/partition_ms=1000/partition_start_ms=1000/000000-000001.parquet"
-    ));
+    assert!(paths.contains(&"tables/retention/p/0/000000-000001.parquet"));
+    assert!(paths.contains(&"tables/retention/p/1000/000000-000001.parquet"));
 }
 
 /// 保持期間を過ぎて削除待ちのパーティションは、自動のコンパクションでまとめない。
@@ -722,16 +663,16 @@ fn sequence_continues_within_partition_and_resets_after_rollover() {
     assert!(
         storage
             .files
-            .contains_key("tables/retention/partition_ms=1000/partition_start_ms=0/000002.parquet")
+            .contains_key("tables/retention/p/0/000002.parquet")
     );
 
     tick(&mut engine, 1_000);
     storage.run(&mut engine);
     append_and_publish(&mut engine, &mut storage, table, 1, 1_000);
     assert!(
-        storage.files.contains_key(
-            "tables/retention/partition_ms=1000/partition_start_ms=1000/000000.parquet"
-        )
+        storage
+            .files
+            .contains_key("tables/retention/p/1000/000000.parquet")
     );
 }
 
@@ -741,8 +682,7 @@ fn failed_partition_drop_is_retried() {
     let (mut engine, mut storage) = ready(config(1_000, 1_000, 0));
     let table = create_retention_table(&mut engine);
     append_and_publish(&mut engine, &mut storage, table, 2, 0);
-    let segment_path =
-        "tables/retention/partition_ms=1000/partition_start_ms=0/000000.parquet".to_string();
+    let segment_path = "tables/retention/p/0/000000.parquet".to_string();
     assert!(
         storage.files.contains_key(&segment_path),
         "公開したセグメントがない"
@@ -757,10 +697,7 @@ fn failed_partition_drop_is_retried() {
     else {
         panic!("期限切れパーティションの削除が依頼されていない: {action:?}");
     };
-    assert_eq!(
-        directory,
-        "tables/retention/partition_ms=1000/partition_start_ms=0"
-    );
+    assert_eq!(directory, "tables/retention/p/0");
     assert!(
         storage.files.contains_key(&segment_path),
         "失敗した削除でファイルが消えている"
@@ -844,10 +781,7 @@ fn expiry_aborts_compaction_of_the_expired_partition() {
         "期限切れパーティションのセグメントが残っている"
     );
     assert!(
-        !storage
-            .files
-            .keys()
-            .any(|path| path.contains("partition_start_ms=0/")),
+        !storage.files.keys().any(|path| path.contains("/p/0/")),
         "期限切れパーティションのファイルが残っている"
     );
     assert!(
@@ -997,7 +931,7 @@ fn expiry_waits_for_in_flight_segment() {
         storage
             .files
             .keys()
-            .any(|path| path.contains("partition_start_ms=0/") && path.ends_with(".tmp")),
+            .any(|path| path.contains("/p/0/") && path.ends_with(".tmp")),
         "公開中のファイルが消えた"
     );
     let after_tick = notifications(&mut engine);

@@ -36,9 +36,13 @@ export function expiryCutoffOf(
     : BigInt(clock.wallMs) + BigInt(clock.elapsedMs) - BigInt(age);
 }
 
-/** Ake の相対パスから、受け付け時刻で区切ったパーティションの終了時刻を得る */
-export function partitionEndOf(path: string): bigint | undefined {
+/**
+ * Ake の相対パスから、受け付け時刻で区切ったパーティションの終了時刻を得る
+ *
+ * パスにはパーティションの幅が入っていないため、ストアの設定の幅を使う。
+ */
+export function partitionEndOf(path: string, partitionMs: number): bigint | undefined {
   const partition = parseSealedSegmentPath(path);
   // 期限の判定に使えないパスは、対象外にする。カタログの壊れた 1 件で保守を止めない
-  return partition === undefined ? undefined : partition.partitionStartMs + partition.partitionMs;
+  return partition === undefined ? undefined : partition.partitionStartMs + BigInt(partitionMs);
 }

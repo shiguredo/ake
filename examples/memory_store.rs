@@ -109,10 +109,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
-    assert!(
-        files.contains_key(
-            "tables/rtc_stats/partition_ms=3600000/partition_start_ms=0/000000.parquet"
-        )
-    );
+    assert!(files.contains_key("tables/rtc_stats/p/0/000000.parquet"));
     Ok(())
 }

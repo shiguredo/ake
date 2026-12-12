@@ -168,7 +168,7 @@ test("保持する版の履歴と metadata-log は、カタログの記録から
 test("消すファイルが記録に無い場合は、取り違えを隠さずにエラーにする", async () => {
   const record = await buildTwoPartitionRecord();
   // 現在のレコードが参照していないパスを渡す
-  const unknownPath = "tables/events/partition_ms=3600000/partition_start_ms=0/000099.parquet";
+  const unknownPath = "tables/events/p/0/000099.parquet";
   const unknownFailure = await buildDeleteSnapshot(record, new Set([unknownPath])).catch(
     (error: unknown) => error,
   );

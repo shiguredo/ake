@@ -5,9 +5,12 @@ import { assert, test } from "vite-plus/test";
 import { expiryCutoffOf, partitionEndOf } from "../src/iceberg/retention.ts";
 import { parseSealedSegmentPath } from "../src/segment_path.ts";
 
+/** テストで使うパーティションの幅 (ミリ秒) */
+const PARTITION_MS = 500;
+
 /** パーティションの終了時刻を取得し、取得できなければテストを失敗させる */
 function requiredPartitionEnd(path: string): bigint {
-  const end = partitionEndOf(path);
+  const end = partitionEndOf(path, PARTITION_MS);
   if (end === undefined) {
     assert.fail(`パーティションの終了時刻を取得できない: path=${path}`);
   }
@@ -26,20 +29,19 @@ test("パーティションの終了時刻と起動後の猶予の両方で期�
   );
 
   // 稼働中に書いた行の期限は、パーティションの終了時刻から保持期間だけ経過した時点である。
-  const boundary = requiredPartitionEnd(
-    "tables/debug/partition_ms=500/partition_start_ms=10000/000000.parquet",
-  );
+  // パスには幅が入っていないため、幅はストアの設定から取る。
+  const boundary = requiredPartitionEnd("tables/debug/p/10000/000000.parquet");
   assert.equal(boundary, 10_500n);
   assert.equal(expiryCutoffOf(retention, "debug", { wallMs, elapsedMs: 1499 }), boundary - 1n);
   assert.equal(expiryCutoffOf(retention, "debug", { wallMs, elapsedMs: 1500 }), boundary);
   // 期限の判定に使えないパスは例外にせず、対象外にする
-  assert.isUndefined(partitionEndOf("tables/debug/not-a-segment.parquet"));
+  assert.isUndefined(partitionEndOf("tables/debug/not-a-segment.parquet", PARTITION_MS));
 });
 
 test("物理削除は有効な確定済みセグメントのパスに限定する", () => {
-  const partition = "tables/debug/partition_ms=500/partition_start_ms=10000";
+  const partition = "tables/debug/p/10000";
   const parsed = parseSealedSegmentPath(`${partition}/000000-000002.parquet`);
-  assert.deepEqual(parsed, { table: "debug", partitionMs: 500n, partitionStartMs: 10_000n });
+  assert.deepEqual(parsed, { table: "debug", partitionStartMs: 10_000n });
   for (const invalid of [
     `${partition}/000000.parquet.tmp`,
     `${partition}/000002-000000.parquet`,
@@ -47,6 +49,8 @@ test("物理削除は有効な確定済みセグメントのパスに限定す�
     `${partition}/000000.parquet\n`,
     `${partition}/../000000.parquet`,
     "tables/debug/metadata/v1.metadata.json",
+    // Hive 形式の旧パスは、パーティションのディレクトリが `p` ではないため受け付けない
+    "tables/debug/partition_ms=500/partition_start_ms=10000/000000.parquet",
   ]) {
     assert.isUndefined(
       parseSealedSegmentPath(invalid),

@@ -388,7 +388,7 @@ impl Engine {
     /// - 起動時の復旧が完了していない ([`Error::NotReady`])
     /// - テーブル名として使えない名前である ([`Error::InvalidName`])
     /// - 同じ名前のテーブルが既にある ([`Error::DuplicateTable`])
-    /// - 保持期間の Hive パーティション列として予約されたカラム名がある ([`Error::ReservedColumnName`])
+    /// - 予約されたカラム名がある ([`Error::ReservedColumnName`])
     pub fn create_table(&mut self, name: &str, schema: Schema) -> Result<TableId, Error> {
         self.ensure_ready()?;
         if !partition_path::is_valid_name(name) {
@@ -764,7 +764,6 @@ impl Engine {
     fn incomplete_path(&self, key: SegmentKey) -> String {
         partition_path::incomplete_segment_path(
             &self.table_of(key).name,
-            self.config.partition_ms,
             key.partition_start_ms,
             key.sequence,
         )
@@ -1082,11 +1081,7 @@ impl Engine {
         let Some(drop) = self.pending_drops.remove(index) else {
             return;
         };
-        let path = partition_path::partition_directory(
-            &drop.table,
-            self.config.partition_ms,
-            drop.partition_start_ms,
-        );
+        let path = partition_path::partition_directory(&drop.table, drop.partition_start_ms);
         let operation = self.new_operation(OperationKind::DeleteDirectory, 0);
         self.in_flight_drop = Some((operation.get(), drop));
         self.actions
@@ -1215,12 +1210,8 @@ impl Engine {
                 segment.phase = Phase::Renaming;
                 let table = self.table_of(key);
                 let from = self.incomplete_path(key);
-                let to = partition_path::segment_path(
-                    &table.name,
-                    self.config.partition_ms,
-                    key.partition_start_ms,
-                    key.sequence,
-                );
+                let to =
+                    partition_path::segment_path(&table.name, key.partition_start_ms, key.sequence);
                 let operation = self.new_operation(OperationKind::Segment(key), 0);
                 self.actions.push_back(Action::Rename {
                     operation,
@@ -1244,12 +1235,7 @@ impl Engine {
             .expect("never fails: only a tracked segment finishes its publication");
         let table = self.table_of(key);
         let info = SegmentInfo {
-            path: partition_path::segment_path(
-                &table.name,
-                self.config.partition_ms,
-                key.partition_start_ms,
-                key.sequence,
-            ),
+            path: partition_path::segment_path(&table.name, key.partition_start_ms, key.sequence),
             table: table.name.clone(),
             partition_ms: self.config.partition_ms,
             partition_start_ms: key.partition_start_ms,
@@ -1348,7 +1334,7 @@ impl Engine {
         }
         self.operations.remove(&operation.get());
 
-        self.recover_hive(entries)
+        self.recover_segments(entries)
     }
 
     /// 起動時の復旧。
@@ -1357,7 +1343,7 @@ impl Engine {
     /// パーティションも、ここでは物理的にドロップしない。対象の数だけを
     /// [`Notification::Ready`] で知らせ、実際のドロップは、そのエンジンが保持期間と
     /// 同じだけ単調時計を進めた後の [`Event::Tick`] で行う。
-    fn recover_hive(&mut self, entries: Vec<FileEntry>) -> Result<(), Error> {
+    fn recover_segments(&mut self, entries: Vec<FileEntry>) -> Result<(), Error> {
         let partition_ms = self.config.partition_ms;
         let mut complete_segments = Vec::new();
         let mut incomplete_paths = Vec::new();
@@ -1372,20 +1358,12 @@ impl Engine {
                 }
                 continue;
             };
-            let parsed_partition_ms = parsed.partition_ms;
             let partition_start_ms = parsed.partition_start_ms;
             let sequence = parsed.sequence;
             let last_sequence = parsed.last_sequence;
             let incomplete = parsed.incomplete;
 
-            if parsed_partition_ms != partition_ms {
-                self.fail_recovery(RecoveryFailure::PartitionWidth {
-                    path: entry.path,
-                    expected_ms: partition_ms,
-                    actual_ms: parsed_partition_ms,
-                });
-                return Ok(());
-            }
+            // パスから幅は読み取れないため、設定の幅でパーティションの区切りを確かめる
             if partition_start_ms % partition_ms != 0 {
                 self.fail_recovery(RecoveryFailure::UnalignedPartition {
                     path: entry.path,
@@ -1559,7 +1537,11 @@ impl Engine {
     }
 }
 
-/// 保持期間の Hive パーティション列として予約するカラム名かどうかを返す。
+/// 予約するカラム名かどうかを返す。
+///
+/// `partition_ms` と `partition_start_ms` は、以前の Hive 形式のパスを DuckDB の
+/// `hive_partitioning` で読むときにカラムとして現れる。古いストアのファイルを読んでも
+/// ユーザーのカラムと衝突しないよう、引き続き予約する。
 fn is_reserved_column_name(name: &str) -> bool {
     name.eq_ignore_ascii_case("partition_ms")
         || name.eq_ignore_ascii_case("partition_start_ms")

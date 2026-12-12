@@ -433,13 +433,11 @@ impl Engine {
         let incomplete_path = match output_sequence {
             Some(sequence) => partition_path::incomplete_segment_path(
                 &first.table,
-                first.partition_ms,
                 first.partition_start_ms,
                 sequence,
             ),
             None => partition_path::incomplete_compacted_segment_path(
                 &first.table,
-                first.partition_ms,
                 first.partition_start_ms,
                 first.sequence,
                 inputs
@@ -1055,15 +1053,11 @@ fn compacted_path(compaction: &Compaction) -> String {
         .first()
         .expect("never fails: a compaction has at least two inputs");
     match compaction.output_sequence {
-        Some(sequence) => partition_path::segment_path(
-            &compaction.table,
-            first.partition_ms,
-            first.partition_start_ms,
-            sequence,
-        ),
+        Some(sequence) => {
+            partition_path::segment_path(&compaction.table, first.partition_start_ms, sequence)
+        }
         None => partition_path::compacted_segment_path(
             &compaction.table,
-            first.partition_ms,
             first.partition_start_ms,
             first.sequence,
             compaction

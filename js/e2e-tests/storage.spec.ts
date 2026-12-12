@@ -590,10 +590,7 @@ test("タブが閉じると切り離され、開いているタブがなくな�
   const segments = await second.evaluate(() => window.akeTest.snapshot());
   assert.equal(segments.length, 1);
   const newPaths = await listPaths(second, directory);
-  assert.match(
-    newPaths[0] ?? "",
-    /^tables\/samples\/partition_ms=\d+\/partition_start_ms=\d+\/000000\.parquet$/u,
-  );
+  assert.match(newPaths[0] ?? "", /^tables\/samples\/p\/\d+\/000000\.parquet$/u);
   await second.evaluate(() => window.akeTest.closeStore());
 });
 

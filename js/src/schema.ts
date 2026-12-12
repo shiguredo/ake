@@ -171,8 +171,10 @@ export function validateDefault(field: FieldDefinition, value: unknown): Validat
  * Ake が予約しているカラム名
  *
  * Ake は保存したデータの一部を内部の情報から復元するため、同名のカラムがあると
- * ユーザーの値と衝突する。SQL の識別子は大文字小文字を区別しないため、小文字に
- * 正規化して比較する。
+ * ユーザーの値と衝突する。`partition_ms` と `partition_start_ms` は、以前の Hive 形式の
+ * パスを DuckDB の hive_partitioning で読むときにカラムとして現れる。古いストアの
+ * ファイルを読んでもユーザーのカラムと衝突しないよう、引き続き予約する。
+ * SQL の識別子は大文字小文字を区別しないため、小文字に正規化して比較する。
  */
 export const RESERVED_COLUMN_NAMES: ReadonlySet<string> = new Set([
   "partition_ms",

@@ -435,8 +435,7 @@ mod tests {
     const SYNC_LIST: [u8; 16] = [0x22; 16];
 
     /// テストで使うデータファイルの場所。
-    const FILE_PATH: &str =
-        "opfs://ake/tables/events/partition_ms=3600000/partition_start_ms=0/000001.parquet";
+    const FILE_PATH: &str = "opfs://ake/tables/events/p/0/000001.parquet";
 
     /// テストで使うデータファイル 1 つ分の情報を作る。
     fn data_file(status: FileStatus) -> ManifestDataFile<'static> {

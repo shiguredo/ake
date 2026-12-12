@@ -19,6 +19,7 @@ import { jsonColumnsOf, jsonShreddedKeysOf } from "../json.ts";
 import type { JsonSchema, JsonTable } from "../json.ts";
 import { acquireReadLock, acquireWriteLock, catalogLockName } from "../lock.ts";
 import { fieldsExtend } from "../messages.ts";
+import { DEFAULT_PARTITION_MS } from "../retention.ts";
 import { defaultsOf, fieldsOf } from "../schema.ts";
 import type { ColumnDefaults, FieldDefinition, Schema } from "../schema.ts";
 import { parseSealedSegmentPath } from "../segment_path.ts";
@@ -249,6 +250,8 @@ export class IcebergStore {
   readonly #autoCompactMinSegments: number;
   /** 保持する Iceberg のスナップショット数 */
   readonly #snapshotRetentionCount: number;
+  /** パーティションの幅 (ミリ秒)。パスに含まれないため、期限の判定にはこの値を使う */
+  readonly #partitionMs: number;
   readonly #retention: RetentionOptions | undefined;
   /** 期限切れに見えるが、エンジンの起動時はまだ削除しないデータ */
   readonly startupExpiryCandidates: StartupExpiryCandidates;
@@ -295,6 +298,7 @@ export class IcebergStore {
     autoCommitIntervalMs: number,
     autoCompactMinSegments: number,
     snapshotRetentionCount: number,
+    partitionMs: number,
     retention: RetentionOptions | undefined,
     startupExpiryCandidates: StartupExpiryCandidates,
   ) {
@@ -306,6 +310,7 @@ export class IcebergStore {
     this.#autoCommitIntervalMs = autoCommitIntervalMs;
     this.#autoCompactMinSegments = autoCompactMinSegments;
     this.#snapshotRetentionCount = snapshotRetentionCount;
+    this.#partitionMs = partitionMs;
     this.#retention = retention;
     this.startupExpiryCandidates = Object.freeze(startupExpiryCandidates);
   }
@@ -317,6 +322,7 @@ export class IcebergStore {
    * 公開に失敗したデータが対象である。開いた後は、一定間隔で自動的にカタログを更新する。
    */
   static async open(options: IcebergStoreOptions): Promise<IcebergStore> {
+    const partitionMs = options.partitionMs ?? DEFAULT_PARTITION_MS;
     const retention = normalizeIcebergRetention(options.retention, options.partitionMs);
     const snapshotRetentionCount = options.snapshotRetentionCount ?? 2;
     if (!Number.isSafeInteger(snapshotRetentionCount) || snapshotRetentionCount < 1) {
@@ -367,8 +373,9 @@ export class IcebergStore {
         options.autoCommitIntervalMs ?? DEFAULT_MAINTENANCE_INTERVAL_MS,
         options.autoCompactMinSegments ?? 12,
         snapshotRetentionCount,
+        partitionMs,
         retention,
-        await startupExpiryCandidatesOf(catalog, store, retention),
+        await startupExpiryCandidatesOf(catalog, store, retention, partitionMs),
       );
       // すでに参照を外したファイルだけを起動時に回収する。保持数の変更は次の公開と同時に適用する。
       await icebergStore.#reclaimFiles();
@@ -981,7 +988,7 @@ export class IcebergStore {
           if (file.partitionStartMs !== undefined && file.partitionMs !== undefined) {
             return BigInt(file.partitionStartMs) + BigInt(file.partitionMs) <= deadline;
           }
-          const end = partitionEndOf(file.relativePath);
+          const end = partitionEndOf(file.relativePath, this.#partitionMs);
           // 期限切れの判定に使えないパスは、対象から外して保守を止めない
           return end !== undefined && end <= deadline;
         };
@@ -2053,6 +2060,7 @@ async function startupExpiryCandidatesOf(
   catalog: IcebergCatalog,
   store: Store,
   retention: RetentionOptions | undefined,
+  partitionMs: number,
 ): Promise<StartupExpiryCandidates> {
   if (retention === undefined) {
     return { partitions: 0, segments: 0, bytes: 0n };
@@ -2068,7 +2076,7 @@ async function startupExpiryCandidatesOf(
     if (record !== undefined && age !== undefined) {
       const deadline = bootWall - BigInt(age);
       for (const file of record.dataFiles) {
-        const end = partitionEndOf(file.relativePath);
+        const end = partitionEndOf(file.relativePath, partitionMs);
         if (end !== undefined && end <= deadline) {
           partitions.add(file.relativePath.slice(0, file.relativePath.lastIndexOf("/")));
           segments += 1;

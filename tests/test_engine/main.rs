@@ -255,8 +255,8 @@ fn commit_publishes_segment_step_by_step() {
     assert_eq!(engine.poll_action(), None);
 
     let commit = engine.commit().expect("コミットできる");
-    let incomplete = "tables/clock/partition_ms=3600000/partition_start_ms=0/000000.parquet.tmp";
-    let published = "tables/clock/partition_ms=3600000/partition_start_ms=0/000000.parquet";
+    let incomplete = "tables/clock/p/0/000000.parquet.tmp";
+    let published = "tables/clock/p/0/000000.parquet";
 
     // 作成と書き込みはまとめて依頼されるが、同期は書き込みの成功を待つ
     let create = engine.poll_action().expect("作成が依頼される");
@@ -323,7 +323,7 @@ fn write_failure_discards_segment_and_fails_commit() {
     let write = fail_next(&mut engine);
     assert!(matches!(write, Action::Write { .. }));
 
-    let incomplete = "tables/clock/partition_ms=3600000/partition_start_ms=0/000000.parquet.tmp";
+    let incomplete = "tables/clock/p/0/000000.parquet.tmp";
     assert_eq!(
         notifications(&mut engine),
         vec![
@@ -355,7 +355,7 @@ fn write_failure_discards_segment_and_fails_commit() {
     assert!(
         storage
             .files
-            .contains_key("tables/clock/partition_ms=3600000/partition_start_ms=0/000001.parquet")
+            .contains_key("tables/clock/p/0/000001.parquet")
     );
 }
 
@@ -375,8 +375,7 @@ fn segment_failure_before_commit_fails_next_commit() {
         notifications(&mut engine),
         vec![Notification::SegmentFailed {
             table,
-            path: "tables/clock/partition_ms=3600000/partition_start_ms=0/000000.parquet.tmp"
-                .to_string(),
+            path: "tables/clock/p/0/000000.parquet.tmp".to_string(),
             lost_rows: 5,
         }]
     );
@@ -438,7 +437,7 @@ fn old_partition_failure_does_not_stall_a_new_partition_commit() {
             Notification::SegmentFailed {
                 path,
                 ..
-            } if path.contains("partition_start_ms=0/")
+            } if path.contains("/p/0/")
         )
     }));
     assert!(
@@ -462,7 +461,7 @@ fn old_partition_failure_does_not_stall_a_new_partition_commit() {
     assert!(
         storage
             .files
-            .contains_key("tables/clock/partition_ms=1000/partition_start_ms=1000/000000.parquet"),
+            .contains_key("tables/clock/p/1000/000000.parquet"),
         "新しいパーティションのセグメントが公開されていない"
     );
 }
@@ -470,17 +469,15 @@ fn old_partition_failure_does_not_stall_a_new_partition_commit() {
 /// 起動時に不完全なセグメントを削除し、確定済みのセグメントを一覧に加え、連番を引き継ぐ。
 #[test]
 fn recovery_deletes_incomplete_segments_and_continues_numbering() {
-    let old = "tables/clock/partition_ms=3600000/partition_start_ms=0/000000.parquet";
-    let current = "tables/clock/partition_ms=3600000/partition_start_ms=3600000/000000.parquet";
-    let current_incomplete =
-        "tables/clock/partition_ms=3600000/partition_start_ms=3600000/000001.parquet.tmp";
-    let audio_incomplete =
-        "tables/audio/partition_ms=3600000/partition_start_ms=0/000007.parquet.tmp";
-    let notes = "tables/clock/partition_ms=3600000/partition_start_ms=3600000/notes.txt";
-    let backup = "backup/clock/partition_ms=3600000/partition_start_ms=3600000/000009.parquet.tmp";
+    let old = "tables/clock/p/0/000000.parquet";
+    let current = "tables/clock/p/3600000/000000.parquet";
+    let current_incomplete = "tables/clock/p/3600000/000001.parquet.tmp";
+    let audio_incomplete = "tables/audio/p/0/000007.parquet.tmp";
+    let notes = "tables/clock/p/3600000/notes.txt";
+    let backup = "backup/clock/p/3600000/000009.parquet.tmp";
     let other = "other/000000.parquet";
-    let plus = "tables/clock/partition_ms=3600000/partition_start_ms=3600000/+00009.parquet.tmp";
-    let dot = "tables/clock/partition_ms=3600000/partition_start_ms=3600000/.parquet.tmp";
+    let plus = "tables/clock/p/3600000/+00009.parquet.tmp";
+    let dot = "tables/clock/p/3600000/.parquet.tmp";
     let mut storage = MemoryStorage::new();
     for path in [
         old,
@@ -531,9 +528,11 @@ fn recovery_deletes_incomplete_segments_and_continues_numbering() {
     engine.append(table, &batch(1), 0).expect("追加できる");
     engine.commit().expect("コミットできる");
     storage.run(&mut engine);
-    assert!(storage.files.contains_key(
-        "tables/clock/partition_ms=3600000/partition_start_ms=3600000/000002.parquet"
-    ));
+    assert!(
+        storage
+            .files
+            .contains_key("tables/clock/p/3600000/000002.parquet")
+    );
 }
 
 /// 時刻の経過でローグループが書き出され、セグメントがローテーションされる。
@@ -558,7 +557,7 @@ fn tick_flushes_row_group_and_rotates_segment() {
     assert_eq!(engine.poll_action(), None);
     tick(&mut engine, 11_000);
     storage.run(&mut engine);
-    let incomplete = "tables/clock/partition_ms=3600000/partition_start_ms=0/000000.parquet.tmp";
+    let incomplete = "tables/clock/p/0/000000.parquet.tmp";
     let flushed = storage.files[incomplete].len();
     assert!(flushed > 4, "ローグループが書き出されていない");
     assert_eq!(engine.poll_notification(), None);
@@ -576,11 +575,7 @@ fn tick_flushes_row_group_and_rotates_segment() {
         matches!(&sealed[..], [Notification::SegmentSealed { segment }] if segment.num_rows == Some(6)),
         "ローテーションで公開されていない: {sealed:?}"
     );
-    assert!(
-        storage.files["tables/clock/partition_ms=3600000/partition_start_ms=0/000000.parquet"]
-            .len()
-            > flushed
-    );
+    assert!(storage.files["tables/clock/p/0/000000.parquet"].len() > flushed);
 
     // 次の追加は新しいセグメントに入る
     engine.append(table, &batch(1), 15_000).expect("追加できる");
@@ -589,7 +584,7 @@ fn tick_flushes_row_group_and_rotates_segment() {
     assert!(
         storage
             .files
-            .contains_key("tables/clock/partition_ms=3600000/partition_start_ms=0/000001.parquet")
+            .contains_key("tables/clock/p/0/000001.parquet")
     );
 }
 
@@ -736,7 +731,7 @@ fn rowless_append_does_not_open_segment() {
     storage.run(&mut engine);
     assert_eq!(
         storage.files.keys().map(String::as_str).collect::<Vec<_>>(),
-        vec!["tables/clock/partition_ms=3600000/partition_start_ms=0/000000.parquet"]
+        vec!["tables/clock/p/0/000000.parquet"]
     );
 }
 
@@ -745,10 +740,8 @@ fn rowless_append_does_not_open_segment() {
 fn exhausted_sequence_rejects_append_without_overwriting() {
     let mut storage = MemoryStorage::new();
     // u64 の最大値と、その 1 つ手前を連番に持つ確定済みのセグメント
-    let last =
-        "tables/clock/partition_ms=3600000/partition_start_ms=0/18446744073709551615.parquet";
-    let second_to_last =
-        "tables/audio/partition_ms=3600000/partition_start_ms=0/18446744073709551614.parquet";
+    let last = "tables/clock/p/0/18446744073709551615.parquet";
+    let second_to_last = "tables/audio/p/0/18446744073709551614.parquet";
     storage.files.insert(last.to_string(), b"sealed".to_vec());
     storage
         .files
@@ -791,9 +784,9 @@ fn exhausted_sequence_rejects_append_without_overwriting() {
     assert_eq!(
         storage.files.keys().map(String::as_str).collect::<Vec<_>>(),
         vec![
-            "tables/audio/partition_ms=3600000/partition_start_ms=0/18446744073709551614.parquet",
-            "tables/audio/partition_ms=3600000/partition_start_ms=0/18446744073709551615.parquet",
-            "tables/clock/partition_ms=3600000/partition_start_ms=0/18446744073709551615.parquet",
+            "tables/audio/p/0/18446744073709551614.parquet",
+            "tables/audio/p/0/18446744073709551615.parquet",
+            "tables/clock/p/0/18446744073709551615.parquet",
         ]
     );
 
@@ -812,28 +805,28 @@ fn recovery_deletes_segments_superseded_by_a_compacted_segment() {
     let mut storage = MemoryStorage::new();
     for path in [
         // 000000 と 000001 は、まとめたセグメントに置き換え済みである。000002 は範囲の外にある
-        "tables/clock/partition_ms=3600000/partition_start_ms=3600000/000000.parquet",
-        "tables/clock/partition_ms=3600000/partition_start_ms=3600000/000001.parquet",
-        "tables/clock/partition_ms=3600000/partition_start_ms=3600000/000000-000001.parquet",
-        "tables/clock/partition_ms=3600000/partition_start_ms=3600000/000002.parquet",
+        "tables/clock/p/3600000/000000.parquet",
+        "tables/clock/p/3600000/000001.parquet",
+        "tables/clock/p/3600000/000000-000001.parquet",
+        "tables/clock/p/3600000/000002.parquet",
         // 書きかけの、まとめたセグメント。不完全なセグメントとして削除する
-        "tables/clock/partition_ms=3600000/partition_start_ms=3600000/000007-000009.parquet.tmp",
+        "tables/clock/p/3600000/000007-000009.parquet.tmp",
         // 別のパーティションの同じ連番は、置き換えの対象ではない
-        "tables/clock/partition_ms=3600000/partition_start_ms=0/000001.parquet",
+        "tables/clock/p/0/000001.parquet",
         // まとめたセグメントを、さらにまとめた場合。内側のセグメントはどれも置き換え済みである
-        "tables/audio/partition_ms=3600000/partition_start_ms=0/000000-000009.parquet",
-        "tables/audio/partition_ms=3600000/partition_start_ms=0/000002-000004.parquet",
-        "tables/audio/partition_ms=3600000/partition_start_ms=0/000003.parquet",
-        "tables/audio/partition_ms=3600000/partition_start_ms=0/000010.parquet",
+        "tables/audio/p/0/000000-000009.parquet",
+        "tables/audio/p/0/000002-000004.parquet",
+        "tables/audio/p/0/000003.parquet",
+        "tables/audio/p/0/000010.parquet",
         // 範囲の一部だけが重なるセグメントは、このエンジンは作らない。どちらも残す
-        "tables/video/partition_ms=3600000/partition_start_ms=0/000000-000002.parquet",
-        "tables/video/partition_ms=3600000/partition_start_ms=0/000002-000004.parquet",
+        "tables/video/p/0/000000-000002.parquet",
+        "tables/video/p/0/000002-000004.parquet",
         // 範囲として正しくない名前は、セグメントとして扱わない
-        "tables/clock/partition_ms=3600000/partition_start_ms=3600000/000005-000005.parquet",
-        "tables/clock/partition_ms=3600000/partition_start_ms=3600000/000009-000003.parquet",
-        "tables/clock/partition_ms=3600000/partition_start_ms=3600000/000001-.parquet",
-        "tables/clock/partition_ms=3600000/partition_start_ms=3600000/-000001.parquet",
-        "tables/clock/partition_ms=3600000/partition_start_ms=3600000/000001-000002-000003.parquet",
+        "tables/clock/p/3600000/000005-000005.parquet",
+        "tables/clock/p/3600000/000009-000003.parquet",
+        "tables/clock/p/3600000/000001-.parquet",
+        "tables/clock/p/3600000/-000001.parquet",
+        "tables/clock/p/3600000/000001-000002-000003.parquet",
     ] {
         storage.files.insert(path.to_string(), b"dummy".to_vec());
     }
@@ -856,18 +849,18 @@ fn recovery_deletes_segments_superseded_by_a_compacted_segment() {
     assert_eq!(
         storage.files.keys().map(String::as_str).collect::<Vec<_>>(),
         vec![
-            "tables/audio/partition_ms=3600000/partition_start_ms=0/000000-000009.parquet",
-            "tables/audio/partition_ms=3600000/partition_start_ms=0/000010.parquet",
-            "tables/clock/partition_ms=3600000/partition_start_ms=0/000001.parquet",
-            "tables/clock/partition_ms=3600000/partition_start_ms=3600000/-000001.parquet",
-            "tables/clock/partition_ms=3600000/partition_start_ms=3600000/000000-000001.parquet",
-            "tables/clock/partition_ms=3600000/partition_start_ms=3600000/000001-.parquet",
-            "tables/clock/partition_ms=3600000/partition_start_ms=3600000/000001-000002-000003.parquet",
-            "tables/clock/partition_ms=3600000/partition_start_ms=3600000/000002.parquet",
-            "tables/clock/partition_ms=3600000/partition_start_ms=3600000/000005-000005.parquet",
-            "tables/clock/partition_ms=3600000/partition_start_ms=3600000/000009-000003.parquet",
-            "tables/video/partition_ms=3600000/partition_start_ms=0/000000-000002.parquet",
-            "tables/video/partition_ms=3600000/partition_start_ms=0/000002-000004.parquet",
+            "tables/audio/p/0/000000-000009.parquet",
+            "tables/audio/p/0/000010.parquet",
+            "tables/clock/p/0/000001.parquet",
+            "tables/clock/p/3600000/-000001.parquet",
+            "tables/clock/p/3600000/000000-000001.parquet",
+            "tables/clock/p/3600000/000001-.parquet",
+            "tables/clock/p/3600000/000001-000002-000003.parquet",
+            "tables/clock/p/3600000/000002.parquet",
+            "tables/clock/p/3600000/000005-000005.parquet",
+            "tables/clock/p/3600000/000009-000003.parquet",
+            "tables/video/p/0/000000-000002.parquet",
+            "tables/video/p/0/000002-000004.parquet",
         ]
     );
 
@@ -886,41 +879,13 @@ fn recovery_deletes_segments_superseded_by_a_compacted_segment() {
     assert_eq!(
         listed,
         vec![
-            (
-                "tables/audio/partition_ms=3600000/partition_start_ms=0/000000-000009.parquet",
-                0,
-                9
-            ),
-            (
-                "tables/audio/partition_ms=3600000/partition_start_ms=0/000010.parquet",
-                10,
-                10
-            ),
-            (
-                "tables/clock/partition_ms=3600000/partition_start_ms=0/000001.parquet",
-                1,
-                1
-            ),
-            (
-                "tables/clock/partition_ms=3600000/partition_start_ms=3600000/000000-000001.parquet",
-                0,
-                1
-            ),
-            (
-                "tables/clock/partition_ms=3600000/partition_start_ms=3600000/000002.parquet",
-                2,
-                2
-            ),
-            (
-                "tables/video/partition_ms=3600000/partition_start_ms=0/000000-000002.parquet",
-                0,
-                2
-            ),
-            (
-                "tables/video/partition_ms=3600000/partition_start_ms=0/000002-000004.parquet",
-                2,
-                4
-            ),
+            ("tables/audio/p/0/000000-000009.parquet", 0, 9),
+            ("tables/audio/p/0/000010.parquet", 10, 10),
+            ("tables/clock/p/0/000001.parquet", 1, 1),
+            ("tables/clock/p/3600000/000000-000001.parquet", 0, 1),
+            ("tables/clock/p/3600000/000002.parquet", 2, 2),
+            ("tables/video/p/0/000000-000002.parquet", 0, 2),
+            ("tables/video/p/0/000002-000004.parquet", 2, 4),
         ]
     );
 
@@ -929,9 +894,11 @@ fn recovery_deletes_segments_superseded_by_a_compacted_segment() {
     engine.append(table, &batch(1), 0).expect("追加できる");
     engine.commit().expect("コミットできる");
     storage.run(&mut engine);
-    assert!(storage.files.contains_key(
-        "tables/clock/partition_ms=3600000/partition_start_ms=3600000/000010.parquet"
-    ));
+    assert!(
+        storage
+            .files
+            .contains_key("tables/clock/p/3600000/000010.parquet")
+    );
 }
 
 /// 復旧で置き換え済みのセグメントを残すエンジンは、入力のファイルも一覧に残す。
@@ -943,9 +910,9 @@ fn recovery_keeps_superseded_segments_when_configured() {
     let mut storage = MemoryStorage::new();
     for path in [
         // 000000 と 000001 は、まとめたセグメントに置き換え済みである
-        "tables/clock/partition_ms=3600000/partition_start_ms=3600000/000000.parquet",
-        "tables/clock/partition_ms=3600000/partition_start_ms=3600000/000001.parquet",
-        "tables/clock/partition_ms=3600000/partition_start_ms=3600000/000000-000001.parquet",
+        "tables/clock/p/3600000/000000.parquet",
+        "tables/clock/p/3600000/000001.parquet",
+        "tables/clock/p/3600000/000000-000001.parquet",
     ] {
         storage.files.insert(path.to_string(), b"dummy".to_vec());
     }
@@ -967,12 +934,16 @@ fn recovery_keeps_superseded_segments_when_configured() {
         }]
     );
     // 削除を依頼しないため、入力のファイルも残る
-    assert!(storage.files.contains_key(
-        "tables/clock/partition_ms=3600000/partition_start_ms=3600000/000000.parquet"
-    ));
-    assert!(storage.files.contains_key(
-        "tables/clock/partition_ms=3600000/partition_start_ms=3600000/000001.parquet"
-    ));
+    assert!(
+        storage
+            .files
+            .contains_key("tables/clock/p/3600000/000000.parquet")
+    );
+    assert!(
+        storage
+            .files
+            .contains_key("tables/clock/p/3600000/000001.parquet")
+    );
 
     // 入力を含む 3 つのセグメントが、そのまま一覧に入る
     let mut paths: Vec<&str> = engine
@@ -984,9 +955,9 @@ fn recovery_keeps_superseded_segments_when_configured() {
     assert_eq!(
         paths,
         vec![
-            "tables/clock/partition_ms=3600000/partition_start_ms=3600000/000000-000001.parquet",
-            "tables/clock/partition_ms=3600000/partition_start_ms=3600000/000000.parquet",
-            "tables/clock/partition_ms=3600000/partition_start_ms=3600000/000001.parquet",
+            "tables/clock/p/3600000/000000-000001.parquet",
+            "tables/clock/p/3600000/000000.parquet",
+            "tables/clock/p/3600000/000001.parquet",
         ]
     );
 }
@@ -1138,7 +1109,7 @@ fn sync_failure_discards_segment_and_fails_commit() {
     let sync = fail_next(&mut engine);
     assert!(matches!(sync, Action::Sync { .. }));
 
-    let incomplete = "tables/clock/partition_ms=3600000/partition_start_ms=0/000000.parquet.tmp";
+    let incomplete = "tables/clock/p/0/000000.parquet.tmp";
     assert_eq!(
         notifications(&mut engine),
         vec![
@@ -1174,7 +1145,7 @@ fn rename_failure_discards_segment_and_fails_commit() {
     let rename = fail_next(&mut engine);
     assert!(matches!(rename, Action::Rename { .. }));
 
-    let incomplete = "tables/clock/partition_ms=3600000/partition_start_ms=0/000000.parquet.tmp";
+    let incomplete = "tables/clock/p/0/000000.parquet.tmp";
     assert_eq!(
         notifications(&mut engine),
         vec![
@@ -1200,8 +1171,7 @@ fn recovery_dedupes_repeated_paths_when_keeping_superseded_segments() {
     config.initial_wall_ms = 3_600_000;
     let mut engine = Engine::new_keeping_superseded_segments(config).expect("設定は正しい");
     let action = engine.poll_action().expect("列挙が依頼される");
-    let path =
-        "tables/clock/partition_ms=3600000/partition_start_ms=3600000/000000.parquet".to_string();
+    let path = "tables/clock/p/3600000/000000.parquet".to_string();
     engine
         .handle_event(Event::Listed {
             operation: action.operation(),
@@ -1220,10 +1190,7 @@ fn recovery_dedupes_repeated_paths_when_keeping_superseded_segments() {
         .iter()
         .map(|segment| segment.path.as_str())
         .collect();
-    assert_eq!(
-        paths,
-        ["tables/clock/partition_ms=3600000/partition_start_ms=3600000/000000.parquet"]
-    );
+    assert_eq!(paths, ["tables/clock/p/3600000/000000.parquet"]);
 }
 
 /// データファイルには、ユーザーのカラムの後ろにパーティションの開始時刻のカラムが入る。
@@ -1237,7 +1204,7 @@ fn segments_include_the_partition_start_column() {
     engine.commit().expect("コミットできる");
     storage.run(&mut engine);
 
-    let path = "tables/clock/partition_ms=3600000/partition_start_ms=7200000/000000.parquet";
+    let path = "tables/clock/p/7200000/000000.parquet";
     let bytes = storage.files.get(path).expect("ファイルがある");
     let reader = ParquetReader::new(bytes).expect("読める");
     let schema = reader.schema();

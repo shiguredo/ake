@@ -111,20 +111,15 @@ test("コミットすると、確定済みの名前を持つ完全な Parquet �
   assert.equal(storage.files.size, 0);
 
   await runner.commit();
-  assert.deepEqual(
-    [...storage.files.keys()],
-    ["tables/audio/partition_ms=3600000/partition_start_ms=0/000000.parquet"],
-  );
-  const bytes = storage.files.get(
-    "tables/audio/partition_ms=3600000/partition_start_ms=0/000000.parquet",
-  );
+  assert.deepEqual([...storage.files.keys()], ["tables/audio/p/0/000000.parquet"]);
+  const bytes = storage.files.get("tables/audio/p/0/000000.parquet");
   assert.isDefined(bytes);
   assert.equal(ascii(bytes, 0), MAGIC);
   assert.equal(ascii(bytes, bytes.length - MAGIC.length), MAGIC);
 
   assert.deepEqual(runner.segments(), [
     {
-      path: "tables/audio/partition_ms=3600000/partition_start_ms=0/000000.parquet",
+      path: "tables/audio/p/0/000000.parquet",
       table: "audio",
       partitionMs: 3_600_000,
       partitionStartMs: 0,
@@ -179,10 +174,7 @@ test("コミットのたびに連番の異なるセグメントが作られる",
 
   assert.deepEqual(
     [...storage.files.keys()],
-    [
-      "tables/audio/partition_ms=3600000/partition_start_ms=0/000000.parquet",
-      "tables/audio/partition_ms=3600000/partition_start_ms=0/000001.parquet",
-    ],
+    ["tables/audio/p/0/000000.parquet", "tables/audio/p/0/000001.parquet"],
   );
   await runner.close();
 });
@@ -195,10 +187,7 @@ test("起動時に不完全なセグメントを削除し、過去のセグメ�
   await first.commit();
   await first.close();
   // 異常終了で残った、書き込み途中のセグメントに見立てる
-  storage.files.set(
-    "tables/audio/partition_ms=3600000/partition_start_ms=0/000001.parquet.tmp",
-    Uint8Array.of(1, 2, 3),
-  );
+  storage.files.set("tables/audio/p/0/000001.parquet.tmp", Uint8Array.of(1, 2, 3));
 
   const { runner, deletedIncompleteSegments } = await EngineRunner.start(
     await loadWasm(),
@@ -212,10 +201,7 @@ test("起動時に不完全なセグメントを削除し、過去のセグメ�
   );
   assert.equal(deletedIncompleteSegments, 1);
   await runner.pump();
-  assert.deepEqual(
-    [...storage.files.keys()],
-    ["tables/audio/partition_ms=3600000/partition_start_ms=0/000000.parquet"],
-  );
+  assert.deepEqual([...storage.files.keys()], ["tables/audio/p/0/000000.parquet"]);
 
   // 過去に書き込まれたセグメントは行数が分からない
   const segments = runner.segments();
@@ -337,9 +323,7 @@ test("JSON のテキストを行として追加すると、型付きのカラム
   assert.equal(segments[0]?.rows, 3n);
 
   // 独立に実装された Parquet の Reader (hyparquet) で読み戻す
-  const bytes = storage.files.get(
-    "tables/http_log/partition_ms=3600000/partition_start_ms=0/000000.parquet",
-  );
+  const bytes = storage.files.get("tables/http_log/p/0/000000.parquet");
   assert.isDefined(bytes);
   const rows: Record<string, unknown>[] = await parquetReadObjects({
     // Reader は ArrayBuffer を受け取るため、ファイルの内容をコピーして渡す
@@ -476,7 +460,7 @@ test("コンパクションは、隣り合うセグメントを 1 つにまと�
   assert.deepEqual(await runner.compact(), { compacted: 1, replaced: 3 });
   // 置き換えた元のセグメントの削除は、完了の後に実行される
   await runner.pump();
-  const merged = "tables/audio/partition_ms=3600000/partition_start_ms=0/000000-000002.parquet";
+  const merged = "tables/audio/p/0/000000-000002.parquet";
   assert.deepEqual([...storage.files.keys()], [merged]);
   const bytes = storage.files.get(merged);
   assert.isDefined(bytes);
@@ -526,7 +510,7 @@ test("コンパクションの入力が期限切れになっても、残った�
   runner.tick(2 * partitionMs);
   assert.deepEqual(await compacting, { compacted: 1, replaced: 2 });
   await runner.pump();
-  const kept = "tables/audio/partition_ms=1000/partition_start_ms=1000/000000-000001.parquet";
+  const kept = "tables/audio/p/1000/000000-000001.parquet";
   assert.deepEqual(
     runner.segments().map((segment) => segment.path),
     [kept],
@@ -549,10 +533,7 @@ test("まとめた後のセグメントは、次に開いたときにも 1 つ�
   const second = await start(storage);
   const segments = second.segments();
   assert.equal(segments.length, 1);
-  assert.equal(
-    segments[0]?.path,
-    "tables/audio/partition_ms=3600000/partition_start_ms=0/000000-000001.parquet",
-  );
+  assert.equal(segments[0]?.path, "tables/audio/p/0/000000-000001.parquet");
   assert.equal(segments[0]?.sequence, 0n);
   assert.equal(segments[0]?.lastSequence, 1n);
   await second.close();
@@ -567,8 +548,8 @@ test("元のセグメントを読めないと、コンパクションはリジ�
     await runner.commit();
   }
   // 1 つ目のセグメントのファイルを、ストレージから消しておく。読み込みが失敗する
-  const kept = "tables/audio/partition_ms=3600000/partition_start_ms=0/000001.parquet";
-  storage.files.delete("tables/audio/partition_ms=3600000/partition_start_ms=0/000000.parquet");
+  const kept = "tables/audio/p/0/000001.parquet";
+  storage.files.delete("tables/audio/p/0/000000.parquet");
   const before = storage.files.get(kept);
 
   assert.equal(
@@ -605,10 +586,7 @@ test("設定した数のセグメントがたまると、時刻の通知でコ�
   // 進行中のコンパクションの終了を待つ。新しく始めるものはない
   assert.deepEqual(await runner.compact(), { compacted: 1, replaced: 2 });
   await runner.pump();
-  assert.deepEqual(
-    [...storage.files.keys()],
-    ["tables/audio/partition_ms=3600000/partition_start_ms=0/000000-000001.parquet"],
-  );
+  assert.deepEqual([...storage.files.keys()], ["tables/audio/p/0/000000-000001.parquet"]);
   await runner.close();
 });
 

@@ -188,7 +188,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     assert!(files.contains_key(
-        "tables/rtc_stats/partition_ms=3600000/partition_start_ms=0/000000.parquet"
+        "tables/rtc_stats/p/0/000000.parquet"
     ));
     Ok(())
 }
@@ -273,7 +273,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 | `CompactionFailed { skipped }` | 読み書きの失敗やスキーマ不一致によりコンパクションを中止した。元のセグメントは変わらない |
 | `CompactionCancelledByRetention` | 入力が期限切れになり、コンパクションを中止した。物理的なドロップの結果は別に通知する |
 
-`RecoveryFailure` は `ListFailed`、`LegacyLayout { path }`、`PartitionWidth { path, expected_ms, actual_ms }`、`UnalignedPartition { path, start_ms }` を持つ。
+`RecoveryFailure` は `ListFailed`、`LegacyLayout { path }`、`UnalignedPartition { path, start_ms }` を持つ。
 
 `SegmentInfo` は、`path`、`table`、`partition_ms`、`partition_start_ms`、`sequence`、`last_sequence`、`num_bytes`、`num_rows` を持つ。まとめたセグメントでは、`sequence` が範囲の最初の連番、`last_sequence` が最後の連番になる。起動時に見つけた過去のセグメントの `num_rows` は `None` である。
 
@@ -300,7 +300,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 | `encoder.max_row_group_bytes` | 1 GiB | 未確定のローグループとしてバッファリングできる概算サイズの上限 |
 
 - テーブル名には、1 バイト以上 64 バイト以下の ASCII 英数字、`_`、`-` だけを使える
-- カラム名には `partition_ms` と `partition_start_ms` を使えない (大文字小文字を区別しない)。パーティションの列として予約されている
+- カラム名には `partition_ms` と `partition_start_ms` を使えない (大文字小文字を区別しない)。以前の Hive 形式のパスを DuckDB の `hive_partitioning` で読むときに現れる名前であるため、予約されている
 - 確定していないセグメントの行は、異常終了で失われる。`segment_interval_ms` を短くすると失われる行は減るが、小さなセグメントが増える。増えたセグメントは、コンパクションでまとめる
 
 ## リテンション
@@ -561,17 +561,18 @@ for column in &batch.columns {
 パスはストアのルートからの相対パスである。
 
 ```text
-tables/<テーブル名>/partition_ms=<ms>/partition_start_ms=<epoch_ms>/000000.parquet         確定済みのセグメント
-tables/<テーブル名>/partition_ms=<ms>/partition_start_ms=<epoch_ms>/000001.parquet.tmp     書き込み中のセグメント
-tables/<テーブル名>/partition_ms=<ms>/partition_start_ms=<epoch_ms>/000002-000005.parquet  連番 2 から 5 のセグメントをまとめたもの
+tables/<テーブル名>/p/<epoch_ms>/000000.parquet         確定済みのセグメント
+tables/<テーブル名>/p/<epoch_ms>/000001.parquet.tmp     書き込み中のセグメント
+tables/<テーブル名>/p/<epoch_ms>/000002-000005.parquet  連番 2 から 5 のセグメントをまとめたもの
 ```
 
+- パスは不透明な保存形式であり、パーティションの幅は含まれない。幅は設定の `partition_ms` から取る
 - セグメントは `.tmp` で終わる名前で書き込み、Footer まで書き終えて同期した後に、`.parquet` へ名前を変更する
   - `.parquet` で終わるファイルは、常に完全な Parquet ファイルである
 - 同期は書き込みの成功を、名前の変更は同期の成功を確認してから依頼する
 - 起動時に見つけた `.tmp` のファイルは、異常終了で残った不完全なセグメントとして、削除を依頼する
 - 連番はテーブルとパーティションごとに決まる。同じパーティションでは続きから使い、新しいパーティションでは 0 から始める
-- 復旧は、ファイルを列挙できなかった場合、旧レイアウトのセグメントを見つけた場合、パーティションの幅が設定と違う場合、開始時刻が幅の倍数でない場合に失敗する
+- 復旧は、ファイルを列挙できなかった場合、旧 4 要素レイアウトのセグメントを見つけた場合、開始時刻が設定の幅の倍数でない場合に失敗する
 - 未来の開始時刻を持つパーティションのセグメントがあっても、起動した実時刻から決めたパーティションがアクティブになる。ファイルの存在によってアクティブパーティションを先へ進めない。時計がその開始時刻に達したら、復旧した連番の続きから書く
 - 起動時に期限切れに見えたセグメントも、猶予中は確定済みの一覧に含まれる。ドロップの対象になると、物理的な削除より先に一覧から外れる
 
