@@ -68,6 +68,11 @@ interface TabState {
   readonly errors: readonly string[];
 }
 
+/** 画面に表示している SQL から、iceberg_scan に渡している版を取り出す */
+function versionOf(sql: string): string | undefined {
+  return /version = '(?<version>\d+)'/u.exec(sql)?.groups?.["version"];
+}
+
 /** タブの画面から状態を読み取る */
 async function readTab(tab: Page): Promise<TabState> {
   const appendedText = await tab
@@ -230,7 +235,17 @@ test("収集中のタブがあるときに別のタブから削除すると、�
     test.skip(!(await loopbackAvailable(collector)), "ICE の候補を収集できない環境がある");
 
     // 確定済みのセグメントと、確定していない行の両方がある状態で削除する
+    const versionBeforeCommit = versionOf(await collector.locator("textarea").inputValue());
     await collectAndCommit(collector);
+    // 版が進んでも、画面の SQL は現在のスナップショットに結び直される
+    await waitUntil(
+      "表示中の SQL の版が進むこと",
+      () => collector.locator("textarea").inputValue(),
+      (sql) => {
+        const version = versionOf(sql);
+        return version !== undefined && version !== versionBeforeCommit;
+      },
+    );
     // 画面に出す SQL は、目印ではなく実際の iceberg_scan の呼び出しになっている
     const shownSql = await waitUntil(
       "集計の SQL に iceberg_scan が出ること",

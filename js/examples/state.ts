@@ -234,6 +234,9 @@ export const queryText = signal(displaySql(PRESETS[0]?.sql ?? ""));
  */
 export const activeQuery = signal(displaySql(PRESETS[0]?.sql ?? ""));
 
+/** 画面に出している SQL。ユーザーが編集していなければ、実行結果に合わせて更新する */
+let displayedSql = activeQuery.value;
+
 /** 直近のクエリの結果。確定済みのセグメントがまだなければ undefined */
 export const queryResult = signal<QueryResult | undefined>();
 
@@ -419,10 +422,11 @@ async function queryCommitted(sql: string): Promise<void> {
     queryResult.value = result;
     if (result !== undefined) {
       activeQuery.value = result.sql;
-      // 目印か例の SQL のままなら、実際の iceberg_scan の呼び出しに置き換える
-      if (queryText.value.includes(ICEBERG_SCAN) || queryText.value.includes(EXAMPLE_SOURCE)) {
+      // ユーザーが編集していなければ、画面の SQL も実行した内容に合わせる
+      if (queryText.value === displayedSql) {
         queryText.value = result.sql;
       }
+      displayedSql = result.sql;
     }
   } finally {
     await snapshot.close();
@@ -825,6 +829,7 @@ export function executeQuery(): Promise<void> {
  */
 export function selectPreset(sql: string): Promise<void> {
   queryText.value = displaySql(sql);
+  displayedSql = queryText.value;
   return run(() =>
     serializeStoreOperation(async () => {
       await waitForAutoQuery();

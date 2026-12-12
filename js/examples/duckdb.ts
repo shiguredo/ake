@@ -51,6 +51,11 @@ async function startDuckdb(): Promise<Duckdb> {
   return { database, connection };
 }
 
+/** 正規表現のメタ文字をエスケープする */
+function escapeRegExp(text: string): string {
+  return text.replaceAll(/[.*+?^${}()|[\]\\]/gu, String.raw`\$&`);
+}
+
 /** SQL の文字列リテラルにする */
 function quote(text: string): string {
   return `'${text.replaceAll("'", "''")}'`;
@@ -225,9 +230,14 @@ export async function runQuery(
   const source = `(SELECT *, ${String(partitionMs)} AS partition_ms FROM ${scan}) AS ake_scan`;
   await connection.query(`CREATE OR REPLACE VIEW ${view} AS SELECT * FROM ${source}`);
 
-  // データがない間に画面へ出している例も、実際のスナップショットへ置き換える
-  const exampleSource = `(SELECT *, ${String(partitionMs)} AS partition_ms FROM iceberg_scan(${quote(tablePath)}, version = '1')) AS ake_scan`;
-  const expandedSql = sql.replaceAll(ICEBERG_SCAN, source).replaceAll(exampleSource, source);
+  // 画面の SQL は前回のスナップショットの版を持つことがある。版は実行時に
+  // 現在のスナップショットへ結び直す。時間をさかのぼる場合は snapshot(version) を使う
+  const quotedTablePath = escapeRegExp(quote(tablePath));
+  const tableScan = new RegExp(
+    `\\{\\{iceberg_scan\\}\\}|\\(SELECT \\*, \\d+ AS partition_ms FROM iceberg_scan\\(${quotedTablePath}, version = '[^']*'\\)\\) AS ake_scan|iceberg_scan\\(${quotedTablePath}, version = '[^']*'\\)`,
+    "gu",
+  );
+  const expandedSql = sql.replaceAll(tableScan, source);
   const result = await connection.query(expandedSql);
   const columns = result.schema.fields.map((field) => field.name);
   // 行と値の型は SQL によって実行時に決まるため、unknown として受け取って変換する
