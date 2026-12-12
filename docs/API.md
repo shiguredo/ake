@@ -206,7 +206,7 @@ const count = await store.withSnapshot(async (snapshot) => {
 
 ### テーブル
 
-`table()` の第 3 引数の `partition` には `"hour"` または `"day"` を指定する。省略すると `"hour"` になる。`jsonTable()` も同じ指定を受け付ける。
+`table()` の第 3 引数の `partition` には `"hour"`、`"day"`、`"month"`、`"year"` を指定する。省略すると `"hour"` になる。`jsonTable()` も同じ指定を受け付ける。
 
 `table()` が返す `Table` は次のものを持つ。
 

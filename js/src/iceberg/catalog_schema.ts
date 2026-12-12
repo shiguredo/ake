@@ -16,9 +16,13 @@ export type RegisteredTable =
       readonly kind: "scalar";
       readonly schema: Schema;
       readonly defaults: ColumnDefaults;
-      readonly partition: "hour" | "day";
+      readonly partition: "hour" | "day" | "month" | "year";
     }
-  | { readonly kind: "json"; readonly schema: JsonSchema; readonly partition: "hour" | "day" };
+  | {
+      readonly kind: "json";
+      readonly schema: JsonSchema;
+      readonly partition: "hour" | "day" | "month" | "year";
+    };
 
 /**
  * JSON テーブルの shredding 構成を、metadata.json の properties に書く形にする

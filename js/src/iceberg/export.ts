@@ -53,7 +53,7 @@ interface BuildOptions {
   /** このスナップショットで追加する削除ベクター */
   readonly deleteFiles?: readonly CatalogDeleteFile[];
   /** パーティションの transform。省略した場合は hour にする */
-  readonly partition?: "hour" | "day";
+  readonly partition?: "hour" | "day" | "month" | "year";
 }
 
 /** スカラーカラムのテーブルの metadata を組み立てるときに渡す内容 */
@@ -452,7 +452,7 @@ export async function buildDeleteSnapshot(
   record: CatalogRecord,
   removedPaths: ReadonlySet<string>,
   retained: readonly CatalogRecord[] = [],
-  partition: "hour" | "day" = "hour",
+  partition: "hour" | "day" | "month" | "year" = "hour",
 ): Promise<CatalogRecord> {
   const remaining = record.dataFiles.filter((file) => !removedPaths.has(file.relativePath));
   if (removedPaths.size === 0 || record.dataFiles.length - remaining.length !== removedPaths.size) {

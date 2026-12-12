@@ -36,6 +36,10 @@ pub(crate) const PARTITION_COLUMN_ID: i32 = 1_000_000;
 /// transform だけを使う。任意幅のパーティションは Iceberg の仕様で表せないため使わない。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PartitionTransform {
+    /// 1970 年からの年数。
+    Year,
+    /// 1970-01 からの月数。
+    Month,
     /// 1 時間ごとのパーティション。
     Hour,
     /// 1 日ごとのパーティション。
@@ -46,6 +50,8 @@ impl PartitionTransform {
     /// 設定や境界で使う名前を返す。
     pub fn as_str(self) -> &'static str {
         match self {
+            Self::Year => "year",
+            Self::Month => "month",
             Self::Hour => "hour",
             Self::Day => "day",
         }
@@ -54,6 +60,8 @@ impl PartitionTransform {
     /// 名前から transform を返す。未対応の名前は `None`。
     pub fn from_name(name: &str) -> Option<Self> {
         match name {
+            "year" => Some(Self::Year),
+            "month" => Some(Self::Month),
             "hour" => Some(Self::Hour),
             "day" => Some(Self::Day),
             _ => None,
@@ -62,12 +70,42 @@ impl PartitionTransform {
 
     /// パーティションの開始時刻 (エポックミリ秒) から、Iceberg の partition 値を返す。
     pub fn value(self, partition_start_ms: i64) -> i64 {
-        let unit = match self {
-            Self::Hour => 3_600_000,
-            Self::Day => 86_400_000,
-        };
-        partition_start_ms.div_euclid(unit)
+        let day = partition_start_ms.div_euclid(86_400_000);
+        match self {
+            Self::Hour => partition_start_ms.div_euclid(3_600_000),
+            Self::Day => day,
+            Self::Month => {
+                let (year, month) = civil_year_month(day);
+                (year - 1970) * 12 + (month - 1)
+            }
+            Self::Year => civil_year_month(day).0 - 1970,
+        }
     }
+}
+
+/// 1970-01-01 からの日数から、暦の年と月を返す。
+///
+/// うるう年を扱うため、固定のミリ秒では年・月を求められない。Howard Hinnant の
+/// civil_from_days と同じ計算で、負の日数 (1970 年より前) も扱う。
+fn civil_year_month(days: i64) -> (i64, i64) {
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let year_of_era = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let month_prime = (5 * doy + 2) / 153;
+    let month = if month_prime < 10 {
+        month_prime + 3
+    } else {
+        month_prime - 9
+    };
+    let year = if month <= 2 {
+        year_of_era + 1
+    } else {
+        year_of_era
+    };
+    (year, month)
 }
 
 /// Iceberg のデータ型の名前を返す。
@@ -329,6 +367,42 @@ mod tests {
                 "[{{\"source-id\":{PARTITION_COLUMN_ID},\"field-id\":1000,\"name\":\"_ake_partition_start\",\"transform\":\"day\"}}]"
             )
         );
+        assert_eq!(
+            partition_fields_json(PartitionTransform::Month),
+            format!(
+                "[{{\"source-id\":{PARTITION_COLUMN_ID},\"field-id\":1000,\"name\":\"_ake_partition_start\",\"transform\":\"month\"}}]"
+            )
+        );
+        assert_eq!(
+            partition_fields_json(PartitionTransform::Year),
+            format!(
+                "[{{\"source-id\":{PARTITION_COLUMN_ID},\"field-id\":1000,\"name\":\"_ake_partition_start\",\"transform\":\"year\"}}]"
+            )
+        );
+    }
+
+    /// 時間 transform の partition 値は、Iceberg の仕様どおりの単位になる。
+    #[test]
+    fn partition_values_follow_iceberg_time_transforms() {
+        // 1970-01-01T00:00:00Z
+        assert_eq!(PartitionTransform::Hour.value(0), 0);
+        assert_eq!(PartitionTransform::Day.value(0), 0);
+        assert_eq!(PartitionTransform::Month.value(0), 0);
+        assert_eq!(PartitionTransform::Year.value(0), 0);
+        // 1970-02-01T00:00:00Z (31 日)
+        let february = 31 * 86_400_000;
+        assert_eq!(PartitionTransform::Hour.value(february), 744);
+        assert_eq!(PartitionTransform::Day.value(february), 31);
+        assert_eq!(PartitionTransform::Month.value(february), 1);
+        // 1971-01-01T00:00:00Z (365 日)
+        let year_1971 = 365 * 86_400_000;
+        assert_eq!(PartitionTransform::Year.value(year_1971), 1);
+        assert_eq!(PartitionTransform::Month.value(year_1971), 12);
+        // 2000-03-01T00:00:00Z。うるう年の 2 月を挟んでも月がずれない
+        let march_2000 = 11_017 * 86_400_000;
+        assert_eq!(PartitionTransform::Day.value(march_2000), 11_017);
+        assert_eq!(PartitionTransform::Year.value(march_2000), 30);
+        assert_eq!(PartitionTransform::Month.value(march_2000), 362);
     }
 
     /// 名前の対応表は、全カラムの field ID と名前を並べる。

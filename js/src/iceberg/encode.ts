@@ -84,7 +84,7 @@ export interface EncodeIcebergOptions {
   readonly version: number;
   readonly operation: "append" | "replace" | "delete";
   /** パーティションの transform */
-  readonly partition?: "hour" | "day";
+  readonly partition?: "hour" | "day" | "month" | "year";
   readonly files: readonly FileForEncoding[];
   readonly deletedFiles?: readonly FileForEncoding[];
   readonly deleteFiles?: readonly DeleteFileForEncoding[];

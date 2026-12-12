@@ -393,7 +393,7 @@ export class IcebergStore {
     schema: SchemaType,
     options: {
       readonly defaults?: ColumnDefaults;
-      readonly partition?: "hour" | "day";
+      readonly partition?: "hour" | "day" | "month" | "year";
     } = {},
   ) {
     const fields = fieldsOf(schema);
@@ -419,7 +419,7 @@ export class IcebergStore {
   async jsonTable(
     name: string,
     schema: JsonSchema,
-    options: { readonly partition?: "hour" | "day" } = {},
+    options: { readonly partition?: "hour" | "day" | "month" | "year" } = {},
   ): Promise<JsonTable> {
     await this.#ensureSchemaMatches(name, fieldsForJson(schema));
     await this.#ensureShreddingMatches(name, schema);
