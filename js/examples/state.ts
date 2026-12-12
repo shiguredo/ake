@@ -6,7 +6,7 @@ import { signal } from "@preact/signals";
 import type { JsonSchema, JsonTable, SegmentInfo } from "@shiguredo/ake";
 import { Store } from "@shiguredo/ake";
 
-import { forgetSegments, runQuery } from "./duckdb.ts";
+import { forgetFiles, runQuery } from "./duckdb.ts";
 import type { QueryResult } from "./duckdb.ts";
 import { startLoopback } from "./webrtc.ts";
 import type { Loopback } from "./webrtc.ts";
@@ -407,7 +407,7 @@ async function queryCommitted(sql: string): Promise<void> {
   }
   const snapshot = await store.snapshot();
   try {
-    queryResult.value = await runQuery(snapshot, TABLE, VIEW, sql);
+    queryResult.value = await runQuery(snapshot, TABLE, VIEW, PARTITION_MS, sql);
     activeQuery.value = sql;
   } finally {
     await snapshot.close();
@@ -418,6 +418,8 @@ async function queryCommitted(sql: string): Promise<void> {
 async function rerunActiveQuery(): Promise<void> {
   try {
     await queryCommitted(activeQuery.value);
+    // 削除の途中などで一度失敗しても、次のクエリが成功したら失敗の表示を消す
+    errorMessage.value = "";
   } catch (error) {
     errorMessage.value = messageOf(error);
   } finally {
@@ -638,7 +640,7 @@ async function closeStoreNow(): Promise<void> {
     await waitForAutoQuery();
     await closing?.close();
     // 削除するファイルを、DuckDB-Wasm に登録したままにしない
-    await forgetSegments();
+    await forgetFiles();
   } finally {
     segments.value = [];
     appendedRows.value = 0;

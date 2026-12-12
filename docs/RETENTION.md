@@ -52,7 +52,7 @@ tables/<table>/partition_ms=<ms>/partition_start_ms=<epoch_ms>/<segment>.parquet
 
 パーティションの幅を変えると、パスに埋め込まれた幅と設定が一致しなくなるため、既存のストアは開けなくなる。復旧は、ファイルを列挙できなかった場合、旧レイアウトのセグメントを見つけた場合、幅が設定と違う場合、開始時刻が幅の倍数でない場合に失敗する。復旧に失敗したエンジンは利用できない。
 
-DuckDB は、`hive_partitioning` を有効にすると、パスにある `key=value` のディレクトリ名をカラムとして読める。`partition_ms` と `partition_start_ms` は、このためのパーティションの列として予約している。テーブルのカラム名には使えない。
+パスは Hive 形式であるため、DuckDB の `hive_partitioning` でも `key=value` をカラムとして読める。Iceberg の読み取りでは、パーティションの開始時刻が `_ake_partition_start_ms` として現れる。`partition_ms` と `partition_start_ms` は、Hive 形式の読み取りのために予約した名前であり、テーブルのカラム名には使えない。
 
 ## 4. 設定
 

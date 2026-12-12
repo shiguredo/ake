@@ -276,8 +276,9 @@ test("収集中のタブがあるときに別のタブから削除すると、�
       ["収集していたタブ", collector],
     ] as const) {
       const state = await readTab(tab);
+      const failure = state.failed ? await tab.locator("p.fixed").first().textContent() : undefined;
       assert.ok(state.noDroppedRows, `${name}で行が捨てられている`);
-      assert.ok(!state.failed, `${name}で失敗が表示されている`);
+      assert.ok(!state.failed, `${name}で失敗が表示されている: ${failure ?? ""}`);
     }
 
     // 開き直したストアの集計でも、Hive のパーティション列が OPFS のディレクトリ名と一致する。

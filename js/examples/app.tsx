@@ -271,9 +271,8 @@ function OpfsTree(): JSX.Element {
         の中でどのように置かれているかを表示します。パーティションの値が、ディレクトリの名前になっています。
       </p>
       <p class="mb-3 text-sm text-slate-600">
-        <code class="font-mono">key=value</code> のディレクトリは、DuckDB の{" "}
-        <code class="font-mono">hive_partitioning</code>{" "}
-        を有効にすると、その値がカラムとして読めます。
+        <code class="font-mono">key=value</code> のディレクトリは、Iceberg
+        のパーティションを表します。パーティションの値は manifest に記録されます。
       </p>
       {/* ファイルは数秒ごとに増え、まとめると減る。そのたびに下の区画が動かないよう、
           高さを固定して中をスクロールさせる。スクロールバーの分の幅も常に確保する */}
@@ -306,14 +305,13 @@ function Query(): JSX.Element {
   return (
     <Section title="4. DuckDB-Wasm で集計する">
       <p class="mb-3 text-sm text-slate-600">
-        確定済みのセグメントを、<code class="font-mono">{VIEW}</code>{" "}
+        保存した Iceberg のテーブルを、<code class="font-mono">{VIEW}</code>{" "}
         という名前のビューとして参照できます。共通の項目は型付きのカラムに、統計情報の全体は{" "}
         <code class="font-mono">payload</code> (VARIANT) に入っています。
       </p>
       <p class="mb-3 text-sm text-slate-600">
-        Hive パーティショニングにより、<code class="font-mono">partition_start_ms</code>{" "}
-        に開始時刻、
-        <code class="font-mono">partition_ms</code> にパーティションの幅が入ります。
+        Iceberg のパーティション列から、<code class="font-mono">partition_start_ms</code>{" "}
+        に開始時刻、<code class="font-mono">partition_ms</code> にパーティションの幅が入ります。
       </p>
       <p class="mb-3 text-sm text-slate-600">
         ファイルが確定されるたびに、自動で実行し直します。「今すぐ実行する」は、その時点までの行を
