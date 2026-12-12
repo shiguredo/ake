@@ -203,6 +203,11 @@ test("実エンジンが書いた Hive パーティションを DuckDB-Wasm で�
   }, "samples");
   await page.evaluate(() => window.akeTest.commit());
 
+  // ストアを閉じてから DuckDB で読む。ストアのワーカーと DuckDB のワーカーが
+  // 同時に OPFS を触らないようにする
+  const segments = await page.evaluate(() => window.akeTest.snapshot());
+  await page.evaluate(() => window.akeTest.closeStore());
+
   const sql = `SELECT CAST(partition_ms AS BIGINT) AS partition_ms,
                       CAST(partition_start_ms AS BIGINT) AS partition_start_ms,
                       count(*) AS rows
@@ -246,7 +251,6 @@ test("実エンジンが書いた Hive パーティションを DuckDB-Wasm で�
   // 高レベル API が返す開始時刻が、DuckDB が読んだ値と一致する
   const readRows = await query(false);
   const readStarts = readRows.map((row) => Number(row["partition_start_ms"]));
-  const segments = await page.evaluate(() => window.akeTest.snapshot());
   assert.deepEqual(
     segments
       .map((segment) => Number(segment.partitionStartMs))
@@ -254,8 +258,6 @@ test("実エンジンが書いた Hive パーティションを DuckDB-Wasm で�
     readStarts,
     "高レベル API のパーティション開始時刻が DuckDB の値と違う",
   );
-
-  await page.evaluate(() => window.akeTest.closeStore());
 });
 
 test("リテンションの maxAge は開き直すたびに変えられる", async ({ page }) => {
