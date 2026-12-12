@@ -77,7 +77,7 @@ use ake::parquet::schema::{DataType, Field, Schema};
 | `parquet::compression` | `Compression` |
 | `parquet::encoder` | `ParquetEncoder`、`EncoderOptions`。Parquet のバイト列への逐次エンコード |
 | `parquet::reader` | `ParquetReader`。ake が書いた Parquet ファイルの読み出し |
-| `parquet::variant` | `Variant` (値の木) と、VARIANT のカラムへ渡すバイト列への `encode` |
+| `parquet::variant` | `Variant` (値の木) と、VARIANT のカラムへ渡すバイト列への `encode`、Shredding する `encode_shredded` |
 | `parquet::error` | Parquet のエンコードと読み出しが返すエラー |
 
 ## クイックスタート
@@ -479,7 +479,9 @@ engine.append(table, &batch.finish(), now_monotonic_ms)?;
 `iceberg::build_snapshot` は、確定済みのセグメントと Deletion Vectors から、metadata.json、manifest list、manifest のバイト列を組み立てる。
 
 - `format-version` は 3 を書く
-- データ用と削除用の manifest を別々に作り、manifest list に並べる
+- 追記だけのスナップショットは、`previous_manifests` で渡したデータ用 manifest を引き継ぎ、新しいデータ用 manifest を足す
+- 書き直しと削除のスナップショットは、データ用と削除用の manifest を作り直す
+- 履歴のスナップショットにも `parent-snapshot-id` を書く
 - 行リネージの `first-row-id` と `next-row-id` を書く
 - スナップショットの summary に、データファイルと Deletion Vectors の集計を書く
 - 組み立てたバイト列をどこへ保存するかは、呼び出し側が決める
@@ -586,7 +588,7 @@ tables/<テーブル名>/partition_ms=<ms>/partition_start_ms=<epoch_ms>/000002-
   - VARIANT 以外のネストした型
   - STRING、TIMESTAMP、VARIANT 以外の論理型 (DATE や DECIMAL など)
   - マイクロ秒以外の単位の TIMESTAMP と、UTC に正規化しない TIMESTAMP
-  - VARIANT の Shredding
+  - VARIANT の Shredding を `Column::variant()` から自動で行うこと (必要な場合は `encode_shredded` でバイト列を作る)
   - VARIANT の `metadata` 以外のカラムの辞書エンコーディング
 
 ## エラー

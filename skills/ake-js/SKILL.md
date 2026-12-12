@@ -44,7 +44,7 @@ description: "時雨堂のブラウザ向けストレージエンジン Ake の�
 | バージョン | 2026.1.0-canary.5 |
 | ライセンス | Apache-2.0 |
 | 対象のブラウザ | Google Chrome 最新版、Apple Safari 27 以降 |
-| 使うブラウザの機能 | Origin Private File System (OPFS)、File System API、Storage API、SharedWorker、Web Locks API |
+| 使うブラウザの機能 | Origin Private File System (OPFS)、File System API、Storage API、IndexedDB、SharedWorker、Web Locks API |
 
 Rust から使う場合は、`ake` クレートを使う (`skills/ake-rs/SKILL.md`)。`ake` と `@shiguredo/ake` は、常に同じバージョンでリリースする。
 
@@ -507,13 +507,12 @@ Node.js 24 以上では配布物の `wasmUrl` が `file://` になり `fetch` �
   - VARIANT 以外のネストした型
   - STRING、TIMESTAMP、VARIANT 以外の論理型 (DATE や DECIMAL など)
   - マイクロ秒以外の単位の TIMESTAMP と、UTC に正規化しない TIMESTAMP
-  - VARIANT の Shredding
+  - VARIANT の Shredding (トップレベルのスカラー以外)
   - VARIANT の `metadata` 以外のカラムの辞書エンコーディング
 
 ## そのほかの対応していないもの
 
 - Iceberg v2 以前のテーブルを読むこと
 - JSON の入れ子の中の値を、型付きのカラムへ写すこと
-- JSON テーブルを `read()` で読むこと (DuckDB-Wasm などの Iceberg の読み取り経路で読む)
 - 別のパーティションのセグメントをまたいだコンパクション
 - 書き込み中のセグメントの、異常終了後の復旧

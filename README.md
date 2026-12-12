@@ -183,7 +183,6 @@ console.log(result.compacted, result.replaced);
 保存したデータは、[DuckDB-Wasm](https://duckdb.org/docs/stable/clients/wasm/overview) の [Iceberg 拡張](https://duckdb.org/docs/stable/core_extensions/iceberg/overview) で読めます。
 
 ```typescript
-import { segmentRelativePathOf } from "@shiguredo/ake/api";
 import { DuckDBDataProtocol } from "@duckdb/duckdb-wasm";
 
 // database は初期化済みの AsyncDuckDB
@@ -209,7 +208,7 @@ try {
   const segments = new Map(
     snapshot.segments
       .filter((segment) => segment.table === "rtc_stats")
-      .map((segment) => [segmentRelativePathOf(segment), segment]),
+      .map((segment) => [segment.path, segment]),
   );
   for (const dataFile of record.dataFiles) {
     const segment = segments.get(dataFile.relativePath);
