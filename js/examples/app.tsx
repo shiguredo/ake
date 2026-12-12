@@ -413,7 +413,7 @@ export function App(): JSX.Element {
   return (
     <main class="mx-auto flex max-w-4xl flex-col gap-4 p-4">
       <header>
-        <h1 class="text-2xl font-bold">Ake のサンプル</h1>
+        <h1 class="text-2xl font-bold">Ake と DuckDB-Wasm Iceberg 拡張のサンプル</h1>
         <p class="mt-1 text-sm text-slate-600">
           WebRTC の統計情報をブラウザの中の Iceberg
           のテーブルに溜め、その場で集計します。データはブラウザの外へ送りません。
