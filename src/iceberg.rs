@@ -306,8 +306,8 @@ pub fn build_snapshot(input: &SnapshotInput<'_>) -> Result<SnapshotArtifacts, St
         let parsed = parse_segment_path(file.relative_path)
             .filter(|parsed| !parsed.incomplete && parsed.table == input.table)
             .ok_or_else(|| format!("invalid iceberg segment path: path={}", file.relative_path))?;
-        let partition_value =
-            data_partition_value(&input.partition, parsed.partition).ok_or_else(|| {
+        let partition_value = data_partition_value(&input.partition, &parsed.partition)
+            .ok_or_else(|| {
                 format!(
                     "iceberg partition key does not match the partition spec: path={}",
                     file.relative_path
@@ -448,7 +448,7 @@ pub fn build_snapshot(input: &SnapshotInput<'_>) -> Result<SnapshotArtifacts, St
     for file in &manifest_files {
         entry_min_sequence_number = entry_min_sequence_number.min(file.data_sequence_number);
         entry_partition_bounds = Some(match entry_partition_bounds {
-            None => (file.partition_value, file.partition_value),
+            None => (file.partition_value.clone(), file.partition_value.clone()),
             Some((minimum, maximum)) => {
                 let mixed = || {
                     format!(
@@ -456,8 +456,12 @@ pub fn build_snapshot(input: &SnapshotInput<'_>) -> Result<SnapshotArtifacts, St
                         file.path
                     )
                 };
-                let minimum = minimum.minimum(file.partition_value).ok_or_else(mixed)?;
-                let maximum = maximum.maximum(file.partition_value).ok_or_else(mixed)?;
+                let minimum = minimum
+                    .minimum(file.partition_value.clone())
+                    .ok_or_else(mixed)?;
+                let maximum = maximum
+                    .maximum(file.partition_value.clone())
+                    .ok_or_else(mixed)?;
                 (minimum, maximum)
             }
         });
@@ -491,7 +495,7 @@ pub fn build_snapshot(input: &SnapshotInput<'_>) -> Result<SnapshotArtifacts, St
                 deleted_rows: entry.deleted_rows,
                 min_sequence_number: entry.min_sequence_number,
                 first_row_id: entry.first_row_id,
-                partition_bounds: entry.partition_bounds,
+                partition_bounds: entry.partition_bounds.clone(),
             })
             .collect()
     } else {
@@ -559,7 +563,7 @@ pub fn build_snapshot(input: &SnapshotInput<'_>) -> Result<SnapshotArtifacts, St
             referenced.push(full_referenced);
             let partition_value = delete_partition_value(input, file)?;
             delete_partition_bounds = Some(match delete_partition_bounds {
-                None => (partition_value, partition_value),
+                None => (partition_value.clone(), partition_value.clone()),
                 Some((minimum, maximum)) => {
                     let mixed = || {
                         format!(
@@ -567,8 +571,8 @@ pub fn build_snapshot(input: &SnapshotInput<'_>) -> Result<SnapshotArtifacts, St
                             file.relative_path
                         )
                     };
-                    let minimum = minimum.minimum(partition_value).ok_or_else(mixed)?;
-                    let maximum = maximum.maximum(partition_value).ok_or_else(mixed)?;
+                    let minimum = minimum.minimum(partition_value.clone()).ok_or_else(mixed)?;
+                    let maximum = maximum.maximum(partition_value.clone()).ok_or_else(mixed)?;
                     (minimum, maximum)
                 }
             });
@@ -616,7 +620,7 @@ pub fn build_snapshot(input: &SnapshotInput<'_>) -> Result<SnapshotArtifacts, St
                 path: &paths[index],
                 size_in_bytes: file.size_in_bytes,
                 record_count: file.cardinality,
-                partition_value: partition_values[index],
+                partition_value: partition_values[index].clone(),
                 statistics: None,
                 split_offsets: None,
                 explicit_first_row_id: false,
@@ -673,7 +677,7 @@ pub fn build_snapshot(input: &SnapshotInput<'_>) -> Result<SnapshotArtifacts, St
             deleted_rows: entry.deleted_rows,
             min_sequence_number: entry.min_sequence_number,
             first_row_id: entry.first_row_id,
-            partition_bounds: entry.partition_bounds,
+            partition_bounds: entry.partition_bounds.clone(),
         })
         .collect();
     let manifest_list = manifest::write_manifest_list(
@@ -754,33 +758,42 @@ fn validate_input(input: &SnapshotInput<'_>) -> Result<(), String> {
 /// パーティションキーから、manifest に書くパーティション値を求める。
 ///
 /// transform とキーの種類が合わない場合は `None` を返す。時間 transform と bucket transform は
-/// `int`、identity transform と truncate transform は `long`、void transform は null になる。
+/// `int`、Int64 の identity transform と truncate transform は `long`、String の identity
+/// transform は `string`、void transform は null になる。
 fn data_partition_value(
     partition: &schema::PartitionSpec,
-    key: PartitionKey,
+    key: &PartitionKey,
 ) -> Option<PartitionValue> {
-    match (partition.transform, key) {
+    let value = match (partition.transform, key) {
         (schema::PartitionTransform::Identity, PartitionKey::Identity(value)) => {
-            Some(PartitionValue::Long(value))
+            PartitionValue::Long(*value)
+        }
+        (schema::PartitionTransform::Identity, PartitionKey::StringIdentity(value)) => {
+            PartitionValue::Str(value.clone())
         }
         (schema::PartitionTransform::Bucket(buckets), PartitionKey::Bucket(value)) => {
             // パスに書かれた値が、spec の bucket の数に収まっていることを確かめる
-            (value < buckets).then_some(PartitionValue::Int(i64::from(value)))
+            if *value >= buckets {
+                return None;
+            }
+            PartitionValue::Int(i64::from(*value))
         }
         (schema::PartitionTransform::Truncate(_), PartitionKey::Truncated(value)) => {
             // 切り捨てた値は、Int64 の範囲の端では 2 の補数で折り返すため、幅との関係を
             // パスだけからは確かめられない。パスは復旧で作ったものだけを受け付ける
-            Some(PartitionValue::Long(value))
+            PartitionValue::Long(*value)
         }
-        (schema::PartitionTransform::Void, PartitionKey::Void) => Some(PartitionValue::Void),
+        (schema::PartitionTransform::Void, PartitionKey::Void) => PartitionValue::Void,
         (transform, PartitionKey::TimeWindow(partition_start_ms)) if transform.is_time() => {
-            let partition_start_ms = i64::try_from(partition_start_ms).ok()?;
-            transform
-                .time_value(partition_start_ms)
-                .map(PartitionValue::Int)
+            let partition_start_ms = i64::try_from(*partition_start_ms).ok()?;
+            PartitionValue::Int(transform.time_value(partition_start_ms)?)
         }
-        _ => None,
-    }
+        _ => return None,
+    };
+    // パスから作った値の型が partition spec の型と合わなければ拒否する。Int64 の identity
+    // transform のテーブルに String のパスが混ざるなど、パーティションの種類を変えた
+    // ストアを、型を取り違えたまま公開しないためである
+    (value.kind() == partition.value_kind()).then_some(value)
 }
 
 /// 削除ベクターが属するパーティションの値を求める。
@@ -798,7 +811,7 @@ fn delete_partition_value(
         .and_then(|path| path.strip_prefix('/'))
         .unwrap_or(file.referenced_data_file);
     if let Some(parsed) = parse_segment_path(relative)
-        && let Some(value) = data_partition_value(&input.partition, parsed.partition)
+        && let Some(value) = data_partition_value(&input.partition, &parsed.partition)
     {
         return Ok(value);
     }
@@ -1585,6 +1598,7 @@ mod deletion_snapshot_tests {
     use super::{
         DeleteFileInput, FileOrigin, Operation, SnapshotFile, SnapshotInput, build_snapshot,
     };
+    use crate::iceberg::manifest::PartitionValueKind;
     use crate::parquet::schema::{DataType, Field};
     use alloc::string::String;
     use alloc::vec;
@@ -1769,13 +1783,120 @@ mod deletion_snapshot_tests {
         // manifest list の境界は、identity transform の 8 バイトの long になる
         let bounds = artifacts.manifest_entries[0]
             .partition_bounds
+            .clone()
             .expect("パーティションの境界がある");
-        assert_eq!(bounds.minimum, -1);
-        assert_eq!(bounds.maximum, 2);
+        assert_eq!(bounds.minimum_i64(), Some(-1));
+        assert_eq!(bounds.maximum_i64(), Some(2));
         assert_eq!(
-            bounds.kind,
+            bounds.kind(),
             crate::iceberg::manifest::PartitionValueKind::Long,
             "8 バイトの long の境界ではない"
+        );
+    }
+
+    /// String の identity transform のスナップショットは、string の値と境界を持つ。
+    #[test]
+    fn build_snapshot_writes_a_string_identity_partition_spec() {
+        let sync = [[0x33_u8; 16]; 2];
+        let fields = [
+            Field::new("id", DataType::Int32),
+            Field::new("kind", DataType::String),
+        ];
+        // 空文字列と Unicode の値を含む。境界は UTF-8 のバイト列の順で決まる
+        let files = [
+            file("tables/events/p/s_44GC/000000.parquet", 2, None, false),
+            file("tables/events/p/s_/000000.parquet", 1, None, false),
+            file("tables/events/p/s_YWJj/000000.parquet", 3, None, false),
+        ];
+        let artifacts = build_snapshot(&SnapshotInput {
+            store_path: "opfs://ake",
+            table: "events",
+            table_uuid: "00000000-0000-4000-8000-000000000000",
+            snapshot_id: 100,
+            parent_snapshot_id: None,
+            version: 1,
+            timestamp_ms: 1_700_000_000_000,
+            fields: &fields,
+            operation: Operation::Append,
+            partition: crate::iceberg::schema::PartitionSpec::string_identity(2, "kind"),
+            next_row_id: 0,
+            files: &files,
+            replaced: super::FileTotals::default(),
+            delete_files: &[],
+            history: &[],
+            metadata_log: &[],
+            previous_manifests: &[],
+            properties: &[],
+            sync_markers: sync,
+        })
+        .expect("String の identity transform のスナップショットを作れる");
+
+        assert_partition_transform(&artifacts.metadata, (2, "identity", "kind"));
+
+        // manifest の partition フィールドの Avro の型は string になる。manifest は Avro の
+        // バイナリを含むため、ヘッダーのスキーマのバイト列を探して確かめる
+        const PARTITION_FIELD: &[u8] = br#""name":"kind","type":"string","field-id":1000"#;
+        assert!(
+            artifacts
+                .manifest
+                .windows(PARTITION_FIELD.len())
+                .any(|window| window == PARTITION_FIELD),
+            "manifest の partition が string ではない"
+        );
+
+        // manifest list の境界は、UTF-8 のバイト列になる。最小値は空文字列である
+        let bounds = artifacts.manifest_entries[0]
+            .partition_bounds
+            .clone()
+            .expect("パーティションの境界がある");
+        assert_eq!(bounds.kind(), PartitionValueKind::String);
+        assert_eq!(bounds.minimum_string(), Some(""));
+        assert_eq!(bounds.maximum_string(), Some("あ"));
+        assert_eq!(bounds.minimum_i64(), None);
+        assert_eq!(bounds.maximum_i64(), None);
+    }
+
+    /// partition spec の型とパスの型が違うファイルは拒否する。
+    #[test]
+    fn build_snapshot_rejects_a_partition_value_type_that_does_not_match_the_spec() {
+        let sync = [[0x33_u8; 16]; 2];
+        let fields = [
+            Field::new("id", DataType::Int32),
+            Field::new("kind", DataType::String),
+        ];
+        // String の identity transform のテーブルに、Int64 の identity transform のパスを
+        // 混ぜると、manifest の partition の型と値が食い違う
+        let files = [file(
+            "tables/events/p/i64_0000000000000001/000000.parquet",
+            1,
+            None,
+            false,
+        )];
+        let error = build_snapshot(&SnapshotInput {
+            store_path: "opfs://ake",
+            table: "events",
+            table_uuid: "00000000-0000-4000-8000-000000000000",
+            snapshot_id: 100,
+            parent_snapshot_id: None,
+            version: 1,
+            timestamp_ms: 1_700_000_000_000,
+            fields: &fields,
+            operation: Operation::Append,
+            partition: crate::iceberg::schema::PartitionSpec::string_identity(2, "kind"),
+            next_row_id: 0,
+            files: &files,
+            replaced: super::FileTotals::default(),
+            delete_files: &[],
+            history: &[],
+            metadata_log: &[],
+            previous_manifests: &[],
+            properties: &[],
+            sync_markers: sync,
+        })
+        .expect_err("型の違うパスを受け付けた");
+        assert!(
+            error.contains("does not match the partition spec"),
+            "予期しないエラー: {error}"
         );
     }
 
@@ -1852,10 +1973,14 @@ mod deletion_snapshot_tests {
 
         let bounds = artifacts.manifest_entries[0]
             .partition_bounds
+            .clone()
             .expect("パーティションの境界がある");
-        assert_eq!((bounds.minimum, bounds.maximum), (3, 9));
         assert_eq!(
-            bounds.kind,
+            (bounds.minimum_i64(), bounds.maximum_i64()),
+            (Some(3), Some(9))
+        );
+        assert_eq!(
+            bounds.kind(),
             crate::iceberg::manifest::PartitionValueKind::Int,
             "4 バイトの int の境界ではない"
         );
@@ -1909,10 +2034,14 @@ mod deletion_snapshot_tests {
 
         let bounds = artifacts.manifest_entries[0]
             .partition_bounds
+            .clone()
             .expect("パーティションの境界がある");
-        assert_eq!((bounds.minimum, bounds.maximum), (-10, 0));
         assert_eq!(
-            bounds.kind,
+            (bounds.minimum_i64(), bounds.maximum_i64()),
+            (Some(-10), Some(0))
+        );
+        assert_eq!(
+            bounds.kind(),
             crate::iceberg::manifest::PartitionValueKind::Long,
             "8 バイトの long の境界ではない"
         );
@@ -1956,9 +2085,10 @@ mod deletion_snapshot_tests {
 
         let bounds = artifacts.manifest_entries[0]
             .partition_bounds
+            .clone()
             .expect("パーティションの要約がある");
         assert_eq!(
-            bounds.kind,
+            bounds.kind(),
             crate::iceberg::manifest::PartitionValueKind::Void,
             "null の要約ではない"
         );

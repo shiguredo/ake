@@ -100,10 +100,27 @@ impl IcebergArtifacts {
                     if let Some(first_row_id) = entry.first_row_id {
                         o.member("firstRowId", first_row_id.to_string())?;
                     }
-                    if let Some(bounds) = entry.partition_bounds {
-                        o.member("partitionMinimum", bounds.minimum.to_string())?;
-                        o.member("partitionMaximum", bounds.maximum.to_string())?;
-                        o.member("partitionKind", partition_value_kind_name(bounds.kind))?;
+                    if let Some(bounds) = &entry.partition_bounds {
+                        match bounds.kind() {
+                            // string の境界は、UTF-8 の文字列としてそのまま返す
+                            PartitionValueKind::String => {
+                                o.member("partitionMinimum", bounds.minimum_string())?;
+                                o.member("partitionMaximum", bounds.maximum_string())?;
+                            }
+                            PartitionValueKind::Int
+                            | PartitionValueKind::Long
+                            | PartitionValueKind::Void => {
+                                o.member(
+                                    "partitionMinimum",
+                                    bounds.minimum_i64().unwrap_or(0).to_string(),
+                                )?;
+                                o.member(
+                                    "partitionMaximum",
+                                    bounds.maximum_i64().unwrap_or(0).to_string(),
+                                )?;
+                            }
+                        }
+                        o.member("partitionKind", partition_value_kind_name(bounds.kind()))?;
                     }
                     Ok(())
                 }))?;
@@ -247,47 +264,40 @@ fn optional_long(object: JsonValue<'_, '_>, key: &str) -> Result<Option<i64>, St
 /// 値の型を long かどうかだけで区別していた。その形も読めるようにしておく。
 fn parse_partition_bounds(input: JsonValue<'_, '_>) -> Result<Option<PartitionBounds>, String> {
     if let Some(kind) = optional::<String>(input, "partitionKind").map_err(text_error)? {
-        let kind = match kind.as_str() {
-            "int" => PartitionValueKind::Int,
-            "long" => PartitionValueKind::Long,
-            "void" => {
-                // void transform は境界を持たない
-                return Ok(Some(PartitionBounds {
-                    minimum: 0,
-                    maximum: 0,
-                    kind: PartitionValueKind::Void,
-                }));
-            }
-            _ => {
-                return Err(format!(
-                    "unsupported iceberg partition value kind: kind={kind}"
-                ));
-            }
+        return match kind.as_str() {
+            "int" => Ok(Some(PartitionBounds::int(
+                long(input, "partitionMinimum")?,
+                long(input, "partitionMaximum")?,
+            ))),
+            "long" => Ok(Some(PartitionBounds::long(
+                long(input, "partitionMinimum")?,
+                long(input, "partitionMaximum")?,
+            ))),
+            "string" => Ok(Some(PartitionBounds::string(
+                get(input, "partitionMinimum").map_err(text_error)?,
+                get(input, "partitionMaximum").map_err(text_error)?,
+            ))),
+            // void transform は境界を持たない
+            "void" => Ok(Some(PartitionBounds::void())),
+            _ => Err(format!(
+                "unsupported iceberg partition value kind: kind={kind}"
+            )),
         };
-        let minimum = long(input, "partitionMinimum")?;
-        let maximum = long(input, "partitionMaximum")?;
-        return Ok(Some(PartitionBounds {
-            minimum,
-            maximum,
-            kind,
-        }));
     }
     match (
         optional_long(input, "partitionStartMs")?,
         optional_long(input, "partitionEndMs")?,
     ) {
-        (Some(minimum), Some(maximum)) => Ok(Some(PartitionBounds {
-            minimum,
-            maximum,
-            kind: if optional::<bool>(input, "partitionIdentity")
+        (Some(minimum), Some(maximum)) => Ok(Some(
+            if optional::<bool>(input, "partitionIdentity")
                 .map_err(text_error)?
                 .unwrap_or(false)
             {
-                PartitionValueKind::Long
+                PartitionBounds::long(minimum, maximum)
             } else {
-                PartitionValueKind::Int
+                PartitionBounds::int(minimum, maximum)
             },
-        })),
+        )),
         _ => Ok(None),
     }
 }
@@ -297,6 +307,7 @@ fn partition_value_kind_name(kind: PartitionValueKind) -> &'static str {
     match kind {
         PartitionValueKind::Int => "int",
         PartitionValueKind::Long => "long",
+        PartitionValueKind::String => "string",
         PartitionValueKind::Void => "void",
     }
 }
@@ -406,7 +417,7 @@ impl PreviousManifestInput {
             deleted_rows: self.deleted_rows,
             min_sequence_number: self.min_sequence_number,
             first_row_id: self.first_row_id,
-            partition_bounds: self.partition_bounds,
+            partition_bounds: self.partition_bounds.clone(),
         }
     }
 }
@@ -730,9 +741,9 @@ fn fields_extend(previous: &[Field], next: &[Field]) -> bool {
 
 /// パーティションの指定を、Iceberg の partition spec にする。
 ///
-/// 値 transform (`identity`、`bucket[N]`、`truncate[W]`、`void`) のソースは Int64 で NULL を
-/// 許容しないユーザーのカラムでなければならない。時間 transform のソースは受け付けた時刻から
-/// 作る合成カラムだけである。
+/// 値 transform のソースは NULL を許容しないユーザーのカラムでなければならない。identity
+/// transform は Int64 か String のカラムを受け付け、bucket / truncate / void は Int64 の
+/// カラムだけを受け付ける。時間 transform のソースは受け付けた時刻から作る合成カラムだけである。
 fn partition_spec_of(
     fields: &[Field],
     transform: PartitionTransform,
@@ -745,10 +756,20 @@ fn partition_spec_of(
                 .position(|field| field.name() == column)
                 .ok_or_else(|| format!("unknown partition column: column={column}"))?;
             let field = &fields[index];
-            if field.data_type() != DataType::Int64 {
-                return Err(format!(
-                    "partition source column must be int64: column={column}"
-                ));
+            // identity transform だけが String のカラムをソースにできる
+            let supported = if transform.is_identity() {
+                matches!(field.data_type(), DataType::Int64 | DataType::String)
+            } else {
+                field.data_type() == DataType::Int64
+            };
+            if !supported {
+                return Err(if transform.is_identity() {
+                    format!(
+                        "partition source column must be int64 or string for the identity transform: column={column}"
+                    )
+                } else {
+                    format!("partition source column must be int64: column={column}")
+                });
             }
             if field.is_nullable() {
                 return Err(format!(
@@ -757,7 +778,12 @@ fn partition_spec_of(
             }
             let source_id =
                 i32::try_from(index + 1).map_err(|_| String::from("too many partition columns"))?;
-            Ok(PartitionSpec::user_column(source_id, column, transform))
+            Ok(PartitionSpec::user_column(
+                source_id,
+                column,
+                transform,
+                field.data_type(),
+            ))
         }
         (true, None) => Err(format!(
             "value transform requires a source column: transform={}",

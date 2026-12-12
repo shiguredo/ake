@@ -1,9 +1,10 @@
 // テーブルのパーティションの指定。
 //
 // Ake が扱うのは、受け付けた時刻の時間 transform (hour / day / month / year) と、
-// ユーザーの Int64 カラムの値を使う値 transform (identity / bucket[N] / truncate[W] / void)
-// である。時間 transform のソースは Ake が付ける合成の timestamp カラムだけであり、値
-// transform のソースは Int64 で NULL を許容しないユーザーのカラムだけである。
+// ユーザーのカラムの値を使う値 transform (identity / bucket[N] / truncate[W] / void) である。
+// 時間 transform のソースは Ake が付ける合成の timestamp カラムだけである。値 transform の
+// ソースは NULL を許容しないユーザーのカラムであり、identity transform は Int64 と String、
+// bucket / truncate / void は Int64 だけを受け付ける。
 //
 // 根拠: Apache Iceberg Table Spec の "Partition Transforms" 節。bucket の N と truncate の W
 // は 32 bit の符号付き整数として扱う。仕様はバージョン付きだが、将来変更される可能性がある。
@@ -86,8 +87,10 @@ function isTransformParameter(parameter: string | undefined): boolean {
 /**
  * パーティションの指定を、スキーマと突き合わせて検証する
  *
- * 値 transform のソースは Int64 で NULL を許容しないカラムでなければならない。時間
- * transform のソースは Ake が付ける合成カラムだけであるため、カラムを指定できない。
+ * 値 transform のソースは NULL を許容しないカラムでなければならない。identity transform は
+ * Int64 か String のカラムを受け付け、bucket / truncate / void は Int64 のカラムだけを
+ * 受け付ける。時間 transform のソースは Ake が付ける合成カラムだけであるため、カラムを
+ * 指定できない。
  */
 export function validatePartition(
   partition: PartitionDefinition,
@@ -110,7 +113,14 @@ export function validatePartition(
   if (field === undefined) {
     throw new RangeError(`unknown partition column: column=${partition.column}`);
   }
-  if (field.type !== "int64") {
+  // identity transform だけが String のカラムをソースにできる
+  if (partition.transform === "identity") {
+    if (field.type !== "int64" && field.type !== "string") {
+      throw new RangeError(
+        `partition source column must be int64 or string: column=${partition.column}, type=${field.type}`,
+      );
+    }
+  } else if (field.type !== "int64") {
     throw new RangeError(
       `partition source column must be int64: column=${partition.column}, type=${field.type}`,
     );

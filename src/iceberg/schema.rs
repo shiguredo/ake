@@ -8,10 +8,11 @@
 //! 可能性はある。
 //!
 //! パーティションは、受け付けた時刻の開始位置を持つ `_ake_partition_start` の時間 transform
-//! (`year`、`month`、`hour`、`day`) か、ユーザーの Int64 カラムを使う値 transform
-//! (`identity`、`bucket[N]`、`truncate[W]`、`void`) である。ユーザーのカラムの後ろに、
-//! パーティション用のカラムを 1 つ足す。値 transform でもこのカラムは残す。データファイルの
-//! 形をパーティションの種類によらず同じにするためである。
+//! (`year`、`month`、`hour`、`day`) か、ユーザーのカラムを使う値 transform (`identity`、
+//! `bucket[N]`、`truncate[W]`、`void`) である。identity transform のソースは Int64 か
+//! String のカラムであり、ほかの値 transform のソースは Int64 のカラムである。ユーザーの
+//! カラムの後ろに、パーティション用のカラムを 1 つ足す。値 transform でもこのカラムは残す。
+//! データファイルの形をパーティションの種類によらず同じにするためである。
 
 use alloc::format;
 use alloc::string::{String, ToString};
@@ -38,11 +39,29 @@ pub(crate) const PARTITION_COLUMN_ID: i32 = 1_000_000;
 /// bucket の結果が `int` に収まらなくなるため受け付けない。
 pub const MAX_TRANSFORM_PARAMETER: u32 = i32::MAX as u32;
 
+/// パーティションのフィールドの、Iceberg のデータ型。
+///
+/// manifest の partition フィールドの Avro の型と、manifest list の partition summary の
+/// 境界のバイト数を、この型で決める。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PartitionValueKind {
+    /// Avro の `int`。時間 transform と bucket transform が使う。
+    Int,
+    /// Avro の `long`。Int64 の identity transform と truncate transform が使う。
+    Long,
+    /// Avro の `string`。String の identity transform が使う。
+    String,
+    /// Avro の `["null", "long"]`。void transform が使う。
+    Void,
+}
+
 /// パーティションの transform。
 ///
 /// Ake は受け付けた時刻の開始位置をパーティションのソースにする時間 transform と、
-/// ユーザーの Int64 カラムを使う値 transform (`identity`、`bucket[N]`、`truncate[W]`、
-/// `void`) を使う。任意幅の時間パーティションは Iceberg の仕様で表せないため使わない。
+/// ユーザーのカラムを使う値 transform (`identity`、`bucket[N]`、`truncate[W]`、`void`) を
+/// 使う。identity transform のソースは Int64 か String のカラムであり、ほかの値 transform の
+/// ソースは Int64 のカラムである。任意幅の時間パーティションは Iceberg の仕様で表せないため
+/// 使わない。
 ///
 /// 根拠: Apache Iceberg Table Spec の "Partition Transforms" 節。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -194,6 +213,11 @@ pub struct PartitionSpec {
     pub transform: PartitionTransform,
     /// partition spec に書くフィールド名。
     pub name: String,
+    /// パーティションのフィールドの Iceberg のデータ型。
+    ///
+    /// identity transform は、ソースのカラムの型 (Int64 は `long`、String は `string`) に
+    /// なる。ほかの transform は transform だけで決まる。
+    pub value_kind: PartitionValueKind,
 }
 
 impl PartitionSpec {
@@ -203,39 +227,73 @@ impl PartitionSpec {
             source_id: PARTITION_COLUMN_ID,
             transform,
             name: PARTITION_COLUMN_NAME.to_string(),
+            value_kind: PartitionValueKind::Int,
         }
     }
 
-    /// ユーザーのカラムの Int64 値を使う値 transform の spec を作る。
+    /// ユーザーのカラムの値を使う値 transform の spec を作る。
     ///
     /// `column` はソースのカラム名であり、partition spec に書くフィールド名は transform に
-    /// 合わせて決める。
-    pub fn user_column(source_id: i32, column: &str, transform: PartitionTransform) -> Self {
+    /// 合わせて決める。`source_type` はソースのカラムの型であり、identity transform の
+    /// パーティションの型を決める。identity transform では Int64 か String、ほかの値
+    /// transform では Int64 でなければならない。
+    pub fn user_column(
+        source_id: i32,
+        column: &str,
+        transform: PartitionTransform,
+        source_type: DataType,
+    ) -> Self {
         Self {
             source_id,
             transform,
             name: transform.partition_field_name(column),
+            value_kind: value_kind_of(transform, source_type),
         }
     }
 
     /// ユーザーのカラムの Int64 値を使う identity transform の spec を作る。
     pub fn identity(source_id: i32, column: &str) -> Self {
-        Self::user_column(source_id, column, PartitionTransform::Identity)
+        Self::user_column(
+            source_id,
+            column,
+            PartitionTransform::Identity,
+            DataType::Int64,
+        )
+    }
+
+    /// ユーザーのカラムの String 値を使う identity transform の spec を作る。
+    pub fn string_identity(source_id: i32, column: &str) -> Self {
+        Self::user_column(
+            source_id,
+            column,
+            PartitionTransform::Identity,
+            DataType::String,
+        )
     }
 
     /// ユーザーのカラムの Int64 値を使う bucket transform の spec を作る。
     pub fn bucket(source_id: i32, column: &str, buckets: u32) -> Self {
-        Self::user_column(source_id, column, PartitionTransform::Bucket(buckets))
+        Self::user_column(
+            source_id,
+            column,
+            PartitionTransform::Bucket(buckets),
+            DataType::Int64,
+        )
     }
 
     /// ユーザーのカラムの Int64 値を使う truncate transform の spec を作る。
     pub fn truncate(source_id: i32, column: &str, width: u32) -> Self {
-        Self::user_column(source_id, column, PartitionTransform::Truncate(width))
+        Self::user_column(
+            source_id,
+            column,
+            PartitionTransform::Truncate(width),
+            DataType::Int64,
+        )
     }
 
     /// ユーザーのカラムの Int64 値を使う void transform の spec を作る。
     pub fn void(source_id: i32, column: &str) -> Self {
-        Self::user_column(source_id, column, PartitionTransform::Void)
+        Self::user_column(source_id, column, PartitionTransform::Void, DataType::Int64)
     }
 
     /// identity transform の spec かどうかを返す。
@@ -246,6 +304,32 @@ impl PartitionSpec {
     /// ユーザーのカラムを使う値 transform の spec かどうかを返す。
     pub fn uses_user_column(&self) -> bool {
         self.transform.is_user_column()
+    }
+
+    /// パーティションのフィールドの Iceberg のデータ型を返す。
+    pub fn value_kind(&self) -> PartitionValueKind {
+        self.value_kind
+    }
+}
+
+/// ソースのカラムの型から、パーティションのフィールドの Iceberg のデータ型を決める。
+///
+/// 時間 transform は `int`、bucket transform は `int`、truncate transform は `long`、
+/// void transform は null になる。identity transform はソースの型をそのまま使うため、
+/// Int64 は `long`、String は `string` になる。
+fn value_kind_of(transform: PartitionTransform, source_type: DataType) -> PartitionValueKind {
+    match transform {
+        PartitionTransform::Year
+        | PartitionTransform::Month
+        | PartitionTransform::Hour
+        | PartitionTransform::Day
+        | PartitionTransform::Bucket(_) => PartitionValueKind::Int,
+        PartitionTransform::Truncate(_) => PartitionValueKind::Long,
+        PartitionTransform::Identity => match source_type {
+            DataType::String => PartitionValueKind::String,
+            _ => PartitionValueKind::Long,
+        },
+        PartitionTransform::Void => PartitionValueKind::Void,
     }
 }
 
@@ -480,8 +564,8 @@ fn text_error(error: impl core::fmt::Display) -> String {
 mod tests {
     use super::{
         MAX_TRANSFORM_PARAMETER, PARTITION_COLUMN_ID, PARTITION_COLUMN_NAME, PartitionSpec,
-        PartitionTransform, name_mapping_json, parse_fields, partition_fields_json, schema_id,
-        schema_json,
+        PartitionTransform, PartitionValueKind, name_mapping_json, parse_fields,
+        partition_fields_json, schema_id, schema_json,
     };
     use crate::parquet::schema::{DataType, Field};
     use alloc::format;
@@ -557,6 +641,39 @@ mod tests {
         );
         assert!(PartitionSpec::identity(2, "kind").is_identity());
         assert!(!PartitionSpec::time(PartitionTransform::Day).is_identity());
+    }
+
+    /// String の identity transform の spec は、パーティションの型が string になる。
+    #[test]
+    fn string_identity_partition_uses_the_string_value_kind() {
+        let spec = PartitionSpec::string_identity(2, "kind");
+        assert_eq!(
+            partition_fields_json(&spec),
+            "[{\"source-id\":2,\"field-id\":1000,\"name\":\"kind\",\"transform\":\"identity\"}]"
+        );
+        assert_eq!(spec.value_kind(), PartitionValueKind::String);
+        // Int64 の identity transform は long のままである
+        assert_eq!(
+            PartitionSpec::identity(2, "kind").value_kind(),
+            PartitionValueKind::Long
+        );
+        // ほかの transform の型も変えない
+        assert_eq!(
+            PartitionSpec::time(PartitionTransform::Hour).value_kind(),
+            PartitionValueKind::Int
+        );
+        assert_eq!(
+            PartitionSpec::bucket(2, "kind", 16).value_kind(),
+            PartitionValueKind::Int
+        );
+        assert_eq!(
+            PartitionSpec::truncate(2, "kind", 8).value_kind(),
+            PartitionValueKind::Long
+        );
+        assert_eq!(
+            PartitionSpec::void(2, "kind").value_kind(),
+            PartitionValueKind::Void
+        );
     }
 
     /// bucket / truncate / void の partition spec は、transform の名前とソースを使う。

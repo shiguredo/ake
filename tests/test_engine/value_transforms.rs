@@ -47,7 +47,7 @@ fn sealed_segments(notifications: &[Notification]) -> Vec<(String, PartitionKey)
         .iter()
         .filter_map(|notification| match notification {
             Notification::SegmentSealed { segment } => {
-                Some((segment.path.clone(), segment.partition))
+                Some((segment.path.clone(), segment.partition.clone()))
             }
             _ => None,
         })

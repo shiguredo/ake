@@ -63,13 +63,16 @@
 //! tables/<テーブル名>/p/<epoch_ms>/000001.parquet.tmp
 //! tables/<テーブル名>/p/<epoch_ms>/000002-000005.parquet
 //! tables/<テーブル名>/p/i64_<16 桁 16 進>/000000.parquet
+//! tables/<テーブル名>/p/s_<URL-safe base64>/000000.parquet
 //! tables/<テーブル名>/p/bucket_<値>/000000.parquet
 //! tables/<テーブル名>/p/trunc_<16 桁 16 進>/000000.parquet
 //! tables/<テーブル名>/p/void/000000.parquet
 //! ```
 //!
-//! 値 transform のパーティションは、transform の結果を衝突しない表現で表す。identity と
-//! truncate は Int64 を two's complement の 16 桁 16 進数にし、負の値も一意に戻せる。
+//! 値 transform のパーティションは、transform の結果を衝突しない表現で表す。Int64 の
+//! identity transform と truncate は Int64 を two's complement の 16 桁 16 進数にし、
+//! 負の値も一意に戻せる。String の identity transform は `s_` に続く UTF-8 バイト列の
+//! URL-safe base64 (パディングなし) であり、Unicode と空文字列も一意に表現できる。
 //! bucket は `bucket_` に続く 10 進数、void は `void` である。
 //!
 //! パスは不透明な保存形式であり、パーティションの幅はパスに含めない。幅は設定
@@ -99,6 +102,7 @@ extern crate alloc;
 
 pub mod action;
 mod avro;
+mod base64url;
 pub mod config;
 pub mod engine;
 pub mod error;

@@ -1,10 +1,14 @@
 //! パーティションキーと、テーブルごとのパーティションの決め方を定義する。
 //!
 //! Ake は Iceberg の transform のうち、受け付けた時刻を使う時間 transform と、
-//! ユーザーの Int64 カラムを使う値 transform (`identity`、`bucket[N]`、`truncate[W]`、
-//! `void`) を扱う。両者はパーティションの意味がまったく違うため、[`PartitionKey`] で
-//! 区別する。時間 transform のキーはパーティションの開始時刻であり、値 transform のキーは
+//! ユーザーのカラムを使う値 transform (`identity`、`bucket[N]`、`truncate[W]`、`void`) を
+//! 扱う。両者はパーティションの意味がまったく違うため、[`PartitionKey`] で区別する。
+//! 時間 transform のキーはパーティションの開始時刻であり、値 transform のキーは
 //! transform を適用した結果である。
+//!
+//! 値 transform のソースは、identity transform では Int64 か String のカラムであり、
+//! bucket / truncate / void では Int64 のカラムである。String の identity transform の
+//! キーは、値そのものではなく値の UTF-8 バイト列を URL-safe base64 で表したものである。
 
 use alloc::format;
 use alloc::string::String;
@@ -15,12 +19,17 @@ use crate::iceberg::schema::PartitionTransform;
 ///
 /// 同じテーブルの中では、どれか 1 つの種類だけを使う。並び順は、時間 transform のキーが
 /// 先、値 transform のキーが後である。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+///
+/// String の identity transform のキーは値の文字列を所有するため、この列挙子は `Copy`
+/// ではない。パーティションキーを何度も使う箇所では、必要なときだけ複写する。
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum PartitionKey {
     /// 時間 transform のパーティションの開始時刻 (エポックミリ秒)。
     TimeWindow(u64),
     /// identity transform の Int64 値。
     Identity(i64),
+    /// identity transform の String 値。
+    StringIdentity(String),
     /// bucket transform の値。`0` 以上 `N` 未満である。
     Bucket(u32),
     /// truncate transform の Int64 値。幅で切り捨てた結果である。
@@ -31,65 +40,111 @@ pub enum PartitionKey {
 
 impl PartitionKey {
     /// 時間 transform の開始時刻を返す。時間 transform ではないキーでは `None` を返す。
-    pub fn time_window(self) -> Option<u64> {
+    pub fn time_window(&self) -> Option<u64> {
         match self {
-            Self::TimeWindow(partition_start_ms) => Some(partition_start_ms),
-            Self::Identity(_) | Self::Bucket(_) | Self::Truncated(_) | Self::Void => None,
+            Self::TimeWindow(partition_start_ms) => Some(*partition_start_ms),
+            Self::Identity(_)
+            | Self::StringIdentity(_)
+            | Self::Bucket(_)
+            | Self::Truncated(_)
+            | Self::Void => None,
         }
     }
 
-    /// identity transform の値を返す。identity transform ではないキーでは `None` を返す。
-    pub fn identity_value(self) -> Option<i64> {
+    /// identity transform の Int64 値を返す。
+    ///
+    /// Int64 の identity transform ではないキーでは `None` を返す。String の identity
+    /// transform の値は [`PartitionKey::string_identity_value`] で取り出す。
+    pub fn identity_value(&self) -> Option<i64> {
         match self {
-            Self::Identity(value) => Some(value),
-            Self::TimeWindow(_) | Self::Bucket(_) | Self::Truncated(_) | Self::Void => None,
+            Self::Identity(value) => Some(*value),
+            Self::TimeWindow(_)
+            | Self::StringIdentity(_)
+            | Self::Bucket(_)
+            | Self::Truncated(_)
+            | Self::Void => None,
+        }
+    }
+
+    /// identity transform の String 値を返す。
+    ///
+    /// String の identity transform ではないキーでは `None` を返す。
+    pub fn string_identity_value(&self) -> Option<&str> {
+        match self {
+            Self::StringIdentity(value) => Some(value),
+            Self::TimeWindow(_)
+            | Self::Identity(_)
+            | Self::Bucket(_)
+            | Self::Truncated(_)
+            | Self::Void => None,
         }
     }
 
     /// bucket transform の値を返す。bucket transform ではないキーでは `None` を返す。
-    pub fn bucket_value(self) -> Option<u32> {
+    pub fn bucket_value(&self) -> Option<u32> {
         match self {
-            Self::Bucket(value) => Some(value),
-            Self::TimeWindow(_) | Self::Identity(_) | Self::Truncated(_) | Self::Void => None,
+            Self::Bucket(value) => Some(*value),
+            Self::TimeWindow(_)
+            | Self::Identity(_)
+            | Self::StringIdentity(_)
+            | Self::Truncated(_)
+            | Self::Void => None,
         }
     }
 
     /// truncate transform の値を返す。truncate transform ではないキーでは `None` を返す。
-    pub fn truncated_value(self) -> Option<i64> {
+    pub fn truncated_value(&self) -> Option<i64> {
         match self {
-            Self::Truncated(value) => Some(value),
-            Self::TimeWindow(_) | Self::Identity(_) | Self::Bucket(_) | Self::Void => None,
+            Self::Truncated(value) => Some(*value),
+            Self::TimeWindow(_)
+            | Self::Identity(_)
+            | Self::StringIdentity(_)
+            | Self::Bucket(_)
+            | Self::Void => None,
         }
     }
 
     /// identity transform のキーかどうかを返す。
-    pub fn is_identity(self) -> bool {
-        matches!(self, Self::Identity(_))
+    ///
+    /// Int64 と String のどちらのソースでも真になる。
+    pub fn is_identity(&self) -> bool {
+        matches!(self, Self::Identity(_) | Self::StringIdentity(_))
+    }
+
+    /// String の identity transform のキーかどうかを返す。
+    pub fn is_string_identity(&self) -> bool {
+        matches!(self, Self::StringIdentity(_))
     }
 
     /// void transform のキーかどうかを返す。
-    pub fn is_void(self) -> bool {
+    pub fn is_void(&self) -> bool {
         matches!(self, Self::Void)
     }
 
     /// 時間 transform のキーかどうかを返す。
-    pub fn is_time_window(self) -> bool {
+    pub fn is_time_window(&self) -> bool {
         matches!(self, Self::TimeWindow(_))
     }
 
     /// 保存パスに使う、パーティションのディレクトリ名を返す。
     ///
     /// 時間 transform では開始時刻の 10 進表記、identity transform では
-    /// `i64_` に続く Int64 の two's complement の 16 桁 16 進表記である。bucket transform は
-    /// `bucket_` に続く 10 進表記、truncate transform は `trunc_` に続く 16 桁 16 進表記、
-    /// void transform は `void` である。負の値も 16 桁で表現でき、文字列から元の値へ一意に
-    /// 戻せる。
-    pub(crate) fn directory_name(self) -> String {
+    /// `i64_` に続く Int64 の two's complement の 16 桁 16 進表記、String の identity
+    /// transform では `s_` に続く UTF-8 バイト列の URL-safe base64 (パディングなし) で
+    /// ある。bucket transform は `bucket_` に続く 10 進表記、truncate transform は
+    /// `trunc_` に続く 16 桁 16 進表記、void transform は `void` である。どの表現も
+    /// 文字列から元の値へ一意に戻せる。
+    pub(crate) fn directory_name(&self) -> String {
         match self {
             Self::TimeWindow(partition_start_ms) => format!("{partition_start_ms}"),
-            Self::Identity(value) => format!("i64_{:016x}", value as u64),
+            Self::Identity(value) => format!("i64_{:016x}", *value as u64),
+            // 空文字列も `s_` という一意な名前になり、値の文字列を含まないため
+            // ファイル名に使えない文字 (NUL や `/`) を含む値も表現できる
+            Self::StringIdentity(value) => {
+                format!("s_{}", crate::base64url::encode(value.as_bytes()))
+            }
             Self::Bucket(value) => format!("bucket_{value}"),
-            Self::Truncated(value) => format!("trunc_{:016x}", value as u64),
+            Self::Truncated(value) => format!("trunc_{:016x}", *value as u64),
             Self::Void => String::from("void"),
         }
     }
@@ -200,7 +255,9 @@ impl PartitionSpec {
         }
     }
 
-    /// ユーザーのカラムの Int64 値を使う値 transform の spec を作る。
+    /// ユーザーのカラムの値を使う値 transform の spec を作る。
+    ///
+    /// ソースのカラムの型は、テーブルを作るときにスキーマと突き合わせて検証する。
     pub fn user_column(column_index: usize, transform: PartitionTransform) -> Self {
         Self {
             source: PartitionSource::UserColumn(column_index),
@@ -208,7 +265,10 @@ impl PartitionSpec {
         }
     }
 
-    /// ユーザーのカラムの Int64 値で分ける identity transform の spec を作る。
+    /// ユーザーのカラムの値で分ける identity transform の spec を作る。
+    ///
+    /// ソースのカラムは Int64 か String であり、NULL を許容しない。Int64 の値は
+    /// [`PartitionKey::Identity`]、String の値は [`PartitionKey::StringIdentity`] になる。
     pub fn identity(column_index: usize) -> Self {
         Self::user_column(column_index, PartitionTransform::Identity)
     }
@@ -264,6 +324,8 @@ impl PartitionSpec {
 
 #[cfg(test)]
 mod tests {
+    use alloc::string::String;
+
     use super::{PartitionKey, PartitionSpec, bucket_value, murmur3_x86_32, truncate_value};
     use crate::iceberg::schema::PartitionTransform;
 
@@ -348,6 +410,53 @@ mod tests {
         assert_eq!(PartitionKey::Truncated(-10).time_window(), None);
         assert!(PartitionKey::Void.is_void());
         assert!(!PartitionKey::Void.is_identity());
+    }
+
+    /// String の identity transform のキーは、値の UTF-8 バイト列の URL-safe base64 になる。
+    #[test]
+    fn string_identity_key_uses_the_url_safe_base64() {
+        // 空文字列も `s_` という一意な名前になり、値そのものはパスに現れない
+        assert_eq!(
+            PartitionKey::StringIdentity(String::new()).directory_name(),
+            "s_"
+        );
+        // ASCII は base64 の標準的な例と同じ並びになる
+        assert_eq!(
+            PartitionKey::StringIdentity(String::from("abc")).directory_name(),
+            "s_YWJj"
+        );
+        // 値に `/` を含んでも、保存パスの区切りにはならない
+        assert_eq!(
+            PartitionKey::StringIdentity(String::from("a/b")).directory_name(),
+            "s_YS9i"
+        );
+        // Unicode も UTF-8 のバイト列として表現する
+        assert_eq!(
+            PartitionKey::StringIdentity(String::from("あ")).directory_name(),
+            "s_44GC"
+        );
+        // 0xf0 台のバイト列を含む値も、パディングなしの 3 文字になる
+        assert_eq!(
+            PartitionKey::StringIdentity(String::from("😀")).directory_name(),
+            "s_8J-YgA"
+        );
+    }
+
+    /// String の identity transform のキーは、ほかのキーと取り違えない。
+    #[test]
+    fn string_identity_key_is_distinguishable() {
+        let key = PartitionKey::StringIdentity(String::from("1"));
+        assert!(key.is_identity());
+        assert!(key.is_string_identity());
+        assert_eq!(key.string_identity_value(), Some("1"));
+        // Int64 の identity transform とは別のキーであり、値も取り違えない
+        assert_eq!(key.identity_value(), None);
+        assert_eq!(PartitionKey::Identity(1).string_identity_value(), None);
+        assert_ne!(key, PartitionKey::Identity(1));
+        assert_eq!(key.time_window(), None);
+        assert_eq!(key.bucket_value(), None);
+        assert_eq!(key.truncated_value(), None);
+        assert!(!key.is_void());
     }
 
     /// bucket は仕様の例と同じ Murmur3 x86 32 bit のハッシュを使う。

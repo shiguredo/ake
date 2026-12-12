@@ -632,6 +632,55 @@ test("Iceberg の仮想 FS 読み取りを一通り検証する", async ({ page,
   assert.match(String(identity.details["retentionOpenError"]), /identity/u);
   assert.match(String(identity.details["retentionTableError"]), /identity/u);
 
+  const stringIdentity = scenarioOf(results, "string_identity_partition");
+  assertSucceeded(stringIdentity);
+  // String の値ごとにデータファイルを作り、空文字列と Unicode も一意なパスになる
+  assert.equal(stringIdentity.details["dataFiles"], 3);
+  const stringIdentityPaths = stringIdentity.details["paths"];
+  assert.ok(Array.isArray(stringIdentityPaths));
+  for (const path of stringIdentityPaths) {
+    assert.match(
+      String(path),
+      /^tables\/string_identity_events\/p\/s_[A-Za-z0-9_-]*\/000000\.parquet$/u,
+      `String の identity transform のパスではない: path=${String(path)}`,
+    );
+  }
+  assert.ok(
+    stringIdentityPaths.includes("tables/string_identity_events/p/s_/000000.parquet"),
+    "空文字列のパーティションのパスがない",
+  );
+  // metadata.json の partition spec は、ソースのカラムと identity transform になる
+  assert.deepEqual(stringIdentity.details["spec"], {
+    fields: 1,
+    name: "kind",
+    transform: "identity",
+    sourceId: 2,
+    fieldId: 1000,
+  });
+  // DuckDB が string の kind ごとに正しい行数を返す
+  assert.deepEqual(stringIdentity.details["duckKinds"], [
+    ["", 1],
+    ["abc", 2],
+    ["あ", 1],
+  ]);
+  assert.equal(stringIdentity.details["duckCount"], 4);
+  // iceberg_partition_stats() も string の identity transform として読める
+  assert.equal(stringIdentity.details["partitionStatsError"], "");
+  const stringPartitionStats = recordsOf(stringIdentity.details["partitionStats"]);
+  assert.equal(stringPartitionStats.length, 1);
+  const [stringStat] = stringPartitionStats;
+  assert.equal(stringStat?.["transform"], "identity");
+  assert.equal(stringStat?.["name"], "kind");
+  assert.match(String(stringStat?.["source"]), /kind/u);
+  // 境界は UTF-8 のバイト列であり、空文字列から あ までを覆う
+  assert.equal(String(stringStat?.["lower"]), "");
+  assert.equal(String(stringStat?.["upper"]), "あ");
+  // 開き直しても同じ指定なら使え、変えた指定は拒否する
+  assert.equal(stringIdentity.details["reopenedCount"], 4);
+  assert.equal(stringIdentity.details["mismatchError"], "PartitionSpecMismatchError");
+  // String の identity transform と保持期間も併用できない
+  assert.match(String(stringIdentity.details["retentionOpenError"]), /identity/u);
+
   const valueTransforms = scenarioOf(results, "value_transforms");
   assertSucceeded(valueTransforms);
   const valueFileCounts = valueTransforms.details["dataFiles"];

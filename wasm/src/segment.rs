@@ -52,13 +52,25 @@ impl Engine {
             .map_or(0.0, |partition_start_ms| partition_start_ms as f64)
     }
 
-    /// 確定済みのセグメントの identity transform のパーティションの値を返す。
+    /// 確定済みのセグメントの、Int64 の identity transform のパーティションの値を返す。
     ///
-    /// 時間 transform のパーティション、および添字が範囲外の場合は `undefined` を返す。
+    /// 時間 transform と String の identity transform のパーティション、および添字が
+    /// 範囲外の場合は `undefined` を返す。
     #[wasm_bindgen(js_name = segmentPartitionIdentityValue)]
     pub fn segment_partition_identity_value(&self, index: usize) -> Option<i64> {
         self.segment(index)
             .and_then(|segment| segment.partition_identity_value())
+    }
+
+    /// 確定済みのセグメントの、String の identity transform のパーティションの値を返す。
+    ///
+    /// String の identity transform ではないパーティション、および添字が範囲外の場合は
+    /// `undefined` を返す。
+    #[wasm_bindgen(js_name = segmentPartitionStringIdentityValue)]
+    pub fn segment_partition_string_identity_value(&self, index: usize) -> Option<String> {
+        self.segment(index)
+            .and_then(|segment| segment.partition_string_identity_value())
+            .map(String::from)
     }
 
     /// 確定済みのセグメントの bucket transform のパーティションの値を返す。

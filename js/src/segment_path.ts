@@ -1,15 +1,18 @@
 // OPFS に確定済みのセグメントを置くパスを読む。
 // src/partition_path.rs の生成規則に合わせ、.tmp やメタデータは扱わない。
 
+import { decodeBase64Url } from "./base64url.ts";
+
 /**
  * パーティションのディレクトリ名は `p` である。時間 transform は開始時刻 (先頭に 0 を
- * 付けない 10 進数)、identity transform は `i64_` に続く Int64 の two's complement の
- * 16 桁 16 進数、bucket transform は `bucket_` に続く 10 進数、truncate transform は
- * `trunc_` に続く 16 桁 16 進数、void transform は `void` である。ファイル名の連番は
- * 最低 6 桁にそろえる。
+ * 付けない 10 進数)、Int64 の identity transform は `i64_` に続く Int64 の two's
+ * complement の 16 桁 16 進数、String の identity transform は `s_` に続く UTF-8 の
+ * URL-safe base64 (パディングなし)、bucket transform は `bucket_` に続く 10 進数、
+ * truncate transform は `trunc_` に続く 16 桁 16 進数、void transform は `void` である。
+ * ファイル名の連番は最低 6 桁にそろえる。
  */
 const SEALED_SEGMENT_PATTERN =
-  /^tables\/(?<table>[A-Za-z0-9_-]{1,64})\/p\/(?:(?<start>0|[1-9][0-9]{0,19})|i64_(?<identity>[0-9a-f]{16})|bucket_(?<bucket>0|[1-9][0-9]{0,9})|trunc_(?<truncated>[0-9a-f]{16})|(?<void>void))\/(?<first>[0-9]{6,20})(?:-(?<last>[0-9]{6,20}))?\.parquet$/u;
+  /^tables\/(?<table>[A-Za-z0-9_-]{1,64})\/p\/(?:(?<start>0|[1-9][0-9]{0,19})|i64_(?<identity>[0-9a-f]{16})|s_(?<stringIdentity>[A-Za-z0-9_-]*)|bucket_(?<bucket>0|[1-9][0-9]{0,9})|trunc_(?<truncated>[0-9a-f]{16})|(?<void>void))\/(?<first>[0-9]{6,20})(?:-(?<last>[0-9]{6,20}))?\.parquet$/u;
 
 /** パスに入る数値の上限 */
 const MAX_U64 = 18_446_744_073_709_551_615n;
@@ -25,8 +28,10 @@ interface SegmentPartition {
   readonly table: string;
   /** 時間 transform のパーティションの開始時刻。時間 transform では無い */
   readonly partitionStartMs?: bigint;
-  /** identity transform のパーティションの値。identity transform では無い */
+  /** Int64 の identity transform のパーティションの値。identity transform では無い */
   readonly partitionIdentity?: bigint;
+  /** String の identity transform のパーティションの値。String の identity transform では無い */
+  readonly partitionStringIdentity?: string;
   /** bucket transform のパーティションの値。bucket transform では無い */
   readonly partitionBucket?: number;
   /** truncate transform のパーティションの値。truncate transform では無い */
@@ -43,7 +48,17 @@ export function parseSealedSegmentPath(path: string): SegmentPartition | undefin
   if (match?.[0] !== path || groups === undefined) {
     return;
   }
-  const { table, start, identity, bucket, truncated, void: voidPartition, first, last } = groups;
+  const {
+    table,
+    start,
+    identity,
+    stringIdentity,
+    bucket,
+    truncated,
+    void: voidPartition,
+    first,
+    last,
+  } = groups;
   if (table === undefined || first === undefined) {
     return;
   }
@@ -65,6 +80,14 @@ export function parseSealedSegmentPath(path: string): SegmentPartition | undefin
       return;
     }
     return { table, partitionIdentity: value };
+  }
+  if (stringIdentity !== undefined) {
+    // URL-safe base64 を厳密に復号する。復号できない場合は確定済みのセグメントではない
+    const value = decodeBase64Url(stringIdentity);
+    if (value === undefined) {
+      return;
+    }
+    return { table, partitionStringIdentity: value };
   }
   if (truncated !== undefined) {
     const value = BigInt.asIntN(64, BigInt(`0x${truncated}`));

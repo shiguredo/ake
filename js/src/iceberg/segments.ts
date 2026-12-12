@@ -13,6 +13,7 @@ export function isSamePartition(left: SegmentInfo, right: SegmentInfo): boolean 
     left.partitionMs === right.partitionMs &&
     left.partitionStartMs === right.partitionStartMs &&
     left.partitionIdentity === right.partitionIdentity &&
+    left.partitionStringIdentity === right.partitionStringIdentity &&
     left.partitionBucket === right.partitionBucket &&
     left.partitionTruncated === right.partitionTruncated &&
     left.partitionVoid === right.partitionVoid
@@ -42,6 +43,7 @@ export function hasSamePartitionRange(left: SegmentInfo, right: SegmentInfo): bo
     left.partitionMs === right.partitionMs &&
     left.partitionStartMs === right.partitionStartMs &&
     left.partitionIdentity === right.partitionIdentity &&
+    left.partitionStringIdentity === right.partitionStringIdentity &&
     left.partitionBucket === right.partitionBucket &&
     left.partitionTruncated === right.partitionTruncated &&
     left.partitionVoid === right.partitionVoid

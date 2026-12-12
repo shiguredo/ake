@@ -65,6 +65,11 @@ function segmentPartitionKey(segment: WorkerSegmentInfo): string {
   if (segment.partitionIdentity !== undefined) {
     return `i64_${segment.partitionIdentity.toString()}`;
   }
+  if (segment.partitionStringIdentity !== undefined) {
+    // 値そのものは `/` など ID に使えない文字を含み得るため、保存パスのパーティションの
+    // ディレクトリ名 (`s_<URL-safe base64>`) を使う。この名前は値ごとに一意である
+    return segment.path.split("/").at(-2) ?? segment.partitionStringIdentity;
+  }
   if (segment.partitionBucket !== undefined) {
     return `bucket_${segment.partitionBucket}`;
   }
@@ -81,6 +86,7 @@ function segmentPartitionKey(segment: WorkerSegmentInfo): string {
 export function isTimePartitionSegment(segment: SegmentInfo): boolean {
   return (
     segment.partitionIdentity === undefined &&
+    segment.partitionStringIdentity === undefined &&
     segment.partitionBucket === undefined &&
     segment.partitionTruncated === undefined &&
     segment.partitionVoid === undefined
@@ -230,8 +236,10 @@ export interface SegmentInfo {
   readonly partitionMs: number;
   /** セグメントが属するパーティションの開始時刻 (エポックミリ秒)。時間 transform ではない場合は 0 */
   readonly partitionStartMs: number;
-  /** identity transform のパーティションの値。identity transform では無い場合 undefined */
+  /** Int64 の identity transform のパーティションの値。identity transform では無い場合 undefined */
   readonly partitionIdentity?: bigint;
+  /** String の identity transform のパーティションの値。String の identity では無い場合 undefined */
+  readonly partitionStringIdentity?: string;
   /** bucket transform のパーティションの値。bucket transform では無い場合 undefined */
   readonly partitionBucket?: number;
   /** truncate transform のパーティションの値。truncate transform では無い場合 undefined */
@@ -943,6 +951,9 @@ export class Store {
         };
         if (segment.partitionIdentity !== undefined) {
           Object.assign(info, { partitionIdentity: segment.partitionIdentity });
+        }
+        if (segment.partitionStringIdentity !== undefined) {
+          Object.assign(info, { partitionStringIdentity: segment.partitionStringIdentity });
         }
         if (segment.partitionBucket !== undefined) {
           Object.assign(info, { partitionBucket: segment.partitionBucket });

@@ -49,7 +49,7 @@ struct Table {
 }
 
 /// 進行中のセグメントを識別するキー。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct SegmentKey {
     table: TableId,
     /// パーティションキー。
@@ -92,7 +92,7 @@ struct Segment {
 }
 
 /// 完了を待っている I/O 操作の種類。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum OperationKind {
     /// 起動時のファイル列挙。
     List,
@@ -110,7 +110,7 @@ enum OperationKind {
 }
 
 /// 完了を待っている I/O 操作 1 つ分の情報。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct Operation {
     kind: OperationKind,
     /// 書き込みの場合のバイト数。それ以外は 0 である。
@@ -204,9 +204,9 @@ fn validate_retention(config: &EngineConfig) -> Result<(), Error> {
 
 /// テーブルのパーティションの指定を、スキーマと突き合わせて検証する。
 ///
-/// 値 transform (`identity`、`bucket[N]`、`truncate[W]`、`void`) のソースは Int64 で NULL を
-/// 許容しないユーザーのカラムでなければならない。時間 transform のソースは受け付けた時刻から
-/// 作る合成カラムだけである。
+/// 値 transform のソースは NULL を許容しないユーザーのカラムでなければならない。identity
+/// transform は Int64 か String のカラムを受け付け、bucket / truncate / void は Int64 の
+/// カラムだけを受け付ける。時間 transform のソースは受け付けた時刻から作る合成カラムだけである。
 fn validate_partition_spec(schema: &Schema, partition: &PartitionSpec) -> Result<(), Error> {
     // transform のパラメータは、直接 spec を組み立てた場合にも検証する。0 を受け付けると
     // 追記のたびに 0 で割ることになり、上限を超えると Iceberg の int に収まらない
@@ -258,9 +258,22 @@ fn validate_partition_spec(schema: &Schema, partition: &PartitionSpec) -> Result
             let Some(field) = schema.fields().get(index) else {
                 return Err(Error::UnknownPartitionSource { index });
             };
-            if field.data_type() != DataType::Int64 {
-                return Err(Error::PartitionSourceNotInt64 {
-                    name: field.name().to_string(),
+            // identity transform だけが String のカラムをソースにできる。ほかの値 transform は
+            // 値から数値を計算するため Int64 のカラムだけを受け付ける
+            let supported = if partition.transform().is_identity() {
+                matches!(field.data_type(), DataType::Int64 | DataType::String)
+            } else {
+                field.data_type() == DataType::Int64
+            };
+            if !supported {
+                return Err(if partition.transform().is_identity() {
+                    Error::PartitionSourceNotIdentityType {
+                        name: field.name().to_string(),
+                    }
+                } else {
+                    Error::PartitionSourceNotInt64 {
+                        name: field.name().to_string(),
+                    }
                 });
             }
             if field.is_nullable() {
@@ -276,16 +289,32 @@ fn validate_partition_spec(schema: &Schema, partition: &PartitionSpec) -> Result
 /// パーティションキーが、transform が作る種類と合っているかを返す。
 ///
 /// 復旧で見つけたセグメントのパーティションの種類が、テーブルの spec と食い違ったまま
-/// 書き込むと、リテンションやコンパクションの対象を誤るため確かめる。
-fn partition_key_matches_transform(key: PartitionKey, transform: PartitionTransform) -> bool {
-    match (key, transform) {
+/// 書き込むと、リテンションやコンパクションの対象を誤るため確かめる。identity transform
+/// では、Int64 のキーと String のキーをソースのカラムの型で区別する。
+fn partition_key_matches_transform(
+    key: &PartitionKey,
+    partition: &PartitionSpec,
+    schema: &Schema,
+) -> bool {
+    match (key, partition.transform()) {
         (PartitionKey::TimeWindow(_), transform) => transform.is_time(),
-        (PartitionKey::Identity(_), PartitionTransform::Identity) => true,
+        (PartitionKey::Identity(_), PartitionTransform::Identity) => {
+            partition_source_type(partition, schema) == Some(DataType::Int64)
+        }
+        (PartitionKey::StringIdentity(_), PartitionTransform::Identity) => {
+            partition_source_type(partition, schema) == Some(DataType::String)
+        }
         (PartitionKey::Bucket(_), PartitionTransform::Bucket(_)) => true,
         (PartitionKey::Truncated(_), PartitionTransform::Truncate(_)) => true,
         (PartitionKey::Void, PartitionTransform::Void) => true,
         _ => false,
     }
+}
+
+/// 値 transform のソースのカラムの型を返す。時間 transform では `None` を返す。
+fn partition_source_type(partition: &PartitionSpec, schema: &Schema) -> Option<DataType> {
+    let index = partition.source_column()?;
+    schema.fields().get(index).map(Field::data_type)
 }
 
 /// Sans I/O なストレージエンジン。
@@ -342,10 +371,12 @@ pub struct Engine {
     /// パーティションとテーブルごとの、次に開くセグメントの連番。
     ///
     /// 起動時に見つけたセグメント (書きかけで削除するものを含む) の続きから始まる。
-    /// テーブル名で引くのは、復旧ではテーブルの ID がまだ分からないためである。
+    /// テーブル名で引くのは、復旧ではテーブルの ID がまだ分からないためである。テーブル
+    /// ごとに分けているのは、パーティションキーが String の値を所有するため、テーブル名を
+    /// 複写せずにパーティションだけで引けるようにするためである。
     /// 使い切った場合は `None` である。期限切れでパーティションをドロップしたら、
     /// そのパーティションの項目は取り除く。
-    next_sequences: BTreeMap<(PartitionKey, String), Option<u64>>,
+    next_sequences: BTreeMap<String, BTreeMap<PartitionKey, Option<u64>>>,
     /// 削除待ちの期限切れパーティション。古い順に並ぶ。
     pending_drops: VecDeque<PendingDrop>,
     /// 削除を依頼中の期限切れパーティション。同時に 1 つだけ持つ。
@@ -446,12 +477,14 @@ fn partition_key_of_value(transform: PartitionTransform, value: i64) -> Partitio
 /// バッチを、値 transform の結果ごとに分割する。
 ///
 /// 並び順はパーティションキーの昇順であり、どのパーティションでも元の行の順序を保つ。
-/// ソースのカラムが Int64 でない場合と、NULL を含む場合は、エンコーダーと同じエラーで
-/// 拒否する。
+/// ソースのカラムがテーブルのスキーマの型と違う場合と、NULL を含む場合は、エンコーダーと
+/// 同じエラーで拒否する。`source_type` はテーブルのスキーマにあるソースのカラムの型であり、
+/// identity transform では Int64 か String、それ以外の値 transform では Int64 である。
 fn partition_groups(
     batch: &ColumnBatch,
     transform: PartitionTransform,
     source_index: usize,
+    source_type: DataType,
     expected_columns: usize,
 ) -> Result<Vec<PartitionGroup>, Error> {
     let Some(source) = batch.columns().get(source_index) else {
@@ -462,15 +495,15 @@ fn partition_groups(
             },
         });
     };
-    let crate::parquet::column::Values::Int64(values) = source.values() else {
+    if source.data_type() != source_type {
         return Err(Error::Parquet {
             error: crate::parquet::error::Error::ColumnTypeMismatch {
                 index: source_index,
-                expected: DataType::Int64,
+                expected: source_type,
                 actual: source.data_type(),
             },
         });
-    };
+    }
     if source.null_count() > 0 {
         return Err(Error::Parquet {
             error: crate::parquet::error::Error::UnexpectedNull {
@@ -480,11 +513,45 @@ fn partition_groups(
     }
     // パーティションキーごとに行の位置を集める。行は元の順序のまま残す
     let mut rows_by_partition: BTreeMap<PartitionKey, Vec<usize>> = BTreeMap::new();
-    for (row, value) in values.iter().enumerate() {
-        rows_by_partition
-            .entry(partition_key_of_value(transform, *value))
-            .or_default()
-            .push(row);
+    match source.values() {
+        crate::parquet::column::Values::Int64(values) => {
+            for (row, value) in values.iter().enumerate() {
+                rows_by_partition
+                    .entry(partition_key_of_value(transform, *value))
+                    .or_default()
+                    .push(row);
+            }
+        }
+        crate::parquet::column::Values::String(values) => {
+            // String のカラムをソースにできるのは identity transform だけである。テーブルの
+            // 作成時に検証しているため、ここには来ない
+            if !transform.is_identity() {
+                return Err(Error::Parquet {
+                    error: crate::parquet::error::Error::ColumnTypeMismatch {
+                        index: source_index,
+                        expected: DataType::Int64,
+                        actual: source.data_type(),
+                    },
+                });
+            }
+            // 値ごとに行の位置を集める。値の複写は 1 パーティションにつき 1 回にする
+            let mut rows_by_value: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
+            for (row, value) in values.iter().enumerate() {
+                rows_by_value.entry(value.as_str()).or_default().push(row);
+            }
+            for (value, rows) in rows_by_value {
+                rows_by_partition.insert(PartitionKey::StringIdentity(value.to_string()), rows);
+            }
+        }
+        _ => {
+            return Err(Error::Parquet {
+                error: crate::parquet::error::Error::ColumnTypeMismatch {
+                    index: source_index,
+                    expected: source_type,
+                    actual: source.data_type(),
+                },
+            });
+        }
     }
     let mut groups = Vec::with_capacity(rows_by_partition.len());
     for (partition, rows) in rows_by_partition {
@@ -608,7 +675,7 @@ impl Engine {
     /// - 予約されたカラム名がある ([`Error::ReservedColumnName`])
     /// - パーティションの指定が正しくない ([`Error::InvalidPartitionSpec`]、
     ///   [`Error::UnknownPartitionSource`]、[`Error::PartitionSourceNotInt64`]、
-    ///   [`Error::PartitionSourceNullable`])
+    ///   [`Error::PartitionSourceNotIdentityType`]、[`Error::PartitionSourceNullable`])
     /// - 値 transform のパーティションに保持期間を適用しようとした
     ///   ([`Error::IdentityPartitionWithRetention`]、[`Error::ValuePartitionWithRetention`])
     /// - 復旧で見つけた同じテーブルのセグメントのパーティションの種類が、spec と違う
@@ -631,7 +698,7 @@ impl Engine {
         // 食い違ったまま書き込むと、リテンションやコンパクションの対象を誤る
         if self.sealed.iter().any(|segment| {
             segment.table == name
-                && !partition_key_matches_transform(segment.partition, partition.transform())
+                && !partition_key_matches_transform(&segment.partition, &partition, &schema)
         }) {
             return Err(Error::PartitionKindMismatch {
                 name: name.to_string(),
@@ -701,7 +768,7 @@ impl Engine {
         }
         // 開いているセグメントは古いスキーマで書いているため、すべて先に確定へ進める。
         // パーティションごとに開いているセグメントがあり得る
-        let open: Vec<SegmentKey> = self.tables[index].open.values().copied().collect();
+        let open: Vec<SegmentKey> = self.tables[index].open.values().cloned().collect();
         for key in open {
             self.seal_segment(key);
         }
@@ -887,7 +954,7 @@ impl Engine {
         // 追加先のパーティションで、すでにセグメントを開いていれば、そこへ追加する。
         // エンコーダーは検証に失敗しても状態を変えないため、その場合は時計もローテーションも
         // 状態も変えない
-        if let Some(key) = self.tables[index].open.get(&partition).copied() {
+        if let Some(key) = self.tables[index].open.get(&partition).cloned() {
             let segment = self
                 .segments
                 .get_mut(&key)
@@ -914,7 +981,7 @@ impl Engine {
                 self.roll_partitions(partition_start_ms);
             }
             if reached_target {
-                self.flush_row_group(key);
+                self.flush_row_group(&key);
             }
             return Ok(());
         }
@@ -922,7 +989,7 @@ impl Engine {
         // 新しいセグメントを開く。このパーティションで使う連番を先に確かめ、バッチも先に
         // 検証する。ここで失敗すれば、時計もローテーションも状態も変えない。行のない
         // バッチはセグメントを開かないが、スキーマの検証だけは同じように行う
-        let Some(sequence) = self.next_sequence(index, partition) else {
+        let Some(sequence) = self.next_sequence(index, &partition) else {
             return Err(Error::SequenceExhausted { table });
         };
         let mut encoder = ParquetEncoder::new(
@@ -941,15 +1008,17 @@ impl Engine {
             return Ok(());
         }
 
-        self.advance_sequence(index, partition, sequence);
+        self.advance_sequence(index, &partition, sequence);
         let key = SegmentKey {
             table,
             partition,
             sequence,
         };
-        self.tables[index].open.insert(partition, key);
+        self.tables[index]
+            .open
+            .insert(key.partition.clone(), key.clone());
         self.segments.insert(
-            key,
+            key.clone(),
             Segment {
                 phase: Phase::Open {
                     encoder,
@@ -963,17 +1032,18 @@ impl Engine {
             },
         );
         if reached_target {
-            self.flush_row_group(key);
+            self.flush_row_group(&key);
         }
         Ok(())
     }
 
     /// 値 transform のパーティションへ、バッチを追加する。
     ///
-    /// ソースのカラムの Int64 値に transform を適用し、結果ごとにバッチを分割して、
-    /// 結果ごとのセグメントへ追加する。結果ごとにセグメントを開いたままにするため、
-    /// アクティブパーティションのローテーションは使わない。セグメントのローテーションは、
-    /// サイズとコミットだけで行う。
+    /// ソースのカラムの値に transform を適用し、結果ごとにバッチを分割して、結果ごとの
+    /// セグメントへ追加する。identity transform では Int64 の値と String の値のどちらも
+    /// パーティションのキーになり、String では値ごとに `p/s_<base64url>/` のセグメントへ
+    /// 分かれる。結果ごとにセグメントを開いたままにするため、アクティブパーティションの
+    /// ローテーションは使わない。セグメントのローテーションは、サイズとコミットだけで行う。
     ///
     /// 状態を変える前に、分割したすべてのバッチを検証する。1 つでも検証に失敗した場合は、
     /// 時計もセグメントも変えない。
@@ -1000,11 +1070,13 @@ impl Engine {
             .partition
             .source_column()
             .expect("never fails: a value transform partition has a source column");
+        let source_type = self.tables[index].schema.fields()[source_index].data_type();
         let schema = storage_schema(&self.tables[index].schema);
         let groups = partition_groups(
             input.batch(),
             transform,
             source_index,
+            source_type,
             self.tables[index].schema.fields().len(),
         )?;
 
@@ -1033,7 +1105,7 @@ impl Engine {
                 sequences.push(None);
             } else {
                 let sequence = self
-                    .next_sequence(index, group.partition)
+                    .next_sequence(index, &group.partition)
                     .ok_or(Error::SequenceExhausted { table })?;
                 sequences.push(Some(sequence));
             }
@@ -1055,7 +1127,7 @@ impl Engine {
                     let key = self.tables[index]
                         .open
                         .get(&group.partition)
-                        .copied()
+                        .cloned()
                         .expect("never fails: the target is open");
                     let segment = self
                         .segments
@@ -1079,7 +1151,7 @@ impl Engine {
             let rows = group.batch.num_rows();
             match sequence {
                 Some(sequence) => {
-                    self.advance_sequence(index, group.partition, sequence);
+                    self.advance_sequence(index, &group.partition, sequence);
                     let mut encoder = ParquetEncoder::new(
                         storage_schema(&self.tables[index].schema),
                         self.config.encoder,
@@ -1094,12 +1166,14 @@ impl Engine {
                         rows > 0 && encoder.buffered_bytes() >= row_group_target_bytes;
                     let key = SegmentKey {
                         table,
-                        partition: group.partition,
+                        partition: group.partition.clone(),
                         sequence,
                     };
-                    self.tables[index].open.insert(group.partition, key);
+                    self.tables[index]
+                        .open
+                        .insert(group.partition.clone(), key.clone());
                     self.segments.insert(
-                        key,
+                        key.clone(),
                         Segment {
                             phase: Phase::Open {
                                 encoder,
@@ -1113,14 +1187,14 @@ impl Engine {
                         },
                     );
                     if reached_target {
-                        self.flush_row_group(key);
+                        self.flush_row_group(&key);
                     }
                 }
                 None => {
                     let key = self.tables[index]
                         .open
                         .get(&group.partition)
-                        .copied()
+                        .cloned()
                         .expect("never fails: the target is open");
                     let segment = self
                         .segments
@@ -1149,7 +1223,7 @@ impl Engine {
                     let reached_target = encoder.buffered_rows() > 0
                         && encoder.buffered_bytes() >= row_group_target_bytes;
                     if reached_target {
-                        self.flush_row_group(key);
+                        self.flush_row_group(&key);
                     }
                 }
             }
@@ -1161,32 +1235,35 @@ impl Engine {
     ///
     /// 復旧で見つけたセグメントの続き、またはこの起動で開いたセグメントの続きから始まる。
     /// 連番を使い切っている場合は `None` を返す。
-    fn next_sequence(&self, index: usize, partition: PartitionKey) -> Option<u64> {
+    fn next_sequence(&self, index: usize, partition: &PartitionKey) -> Option<u64> {
         self.next_sequences
-            .get(&(partition, self.tables[index].name.clone()))
+            .get(&self.tables[index].name)
+            .and_then(|sequences| sequences.get(partition))
             .copied()
             .unwrap_or(Some(0))
     }
 
     /// セグメントを開いたことを、パーティションとテーブルごとの連番の記録へ反映する。
-    fn advance_sequence(&mut self, index: usize, partition: PartitionKey, sequence: u64) {
+    fn advance_sequence(&mut self, index: usize, partition: &PartitionKey, sequence: u64) {
         let table = self.tables[index].name.clone();
         self.next_sequences
-            .insert((partition, table), sequence.checked_add(1));
+            .entry(table)
+            .or_default()
+            .insert(partition.clone(), sequence.checked_add(1));
     }
 
     /// 確定済みのセグメントに割り当てた連番を、次に開くセグメントの連番の記録へ反映する。
     ///
     /// 復旧で見つけた、書きかけで削除したセグメントの連番の方が先に進んでいる場合は、
     /// その記録を巻き戻さない。連番の記録が `None` (使い切った) の場合も変えない。
-    fn reserve_sequence_for_table(&mut self, table: &str, partition: PartitionKey, sequence: u64) {
-        let key = (partition, table.to_string());
-        let current = self.next_sequences.get(&key).copied().unwrap_or(Some(0));
+    fn reserve_sequence_for_table(&mut self, table: &str, partition: &PartitionKey, sequence: u64) {
+        let sequences = self.next_sequences.entry(table.to_string()).or_default();
+        let current = sequences.get(partition).copied().unwrap_or(Some(0));
         let next = match (current, sequence.checked_add(1)) {
             (Some(current), Some(next)) => Some(current.max(next)),
             _ => None,
         };
-        self.next_sequences.insert(key, next);
+        sequences.insert(partition.clone(), next);
     }
 
     /// これまでに追加した行をすべて確定済みのセグメントとして公開するよう依頼する。
@@ -1207,7 +1284,7 @@ impl Engine {
         // 開いているセグメントがすべてパーティションごとにあり得るため、すべて確定へ進める。
         // 確定したセグメントはコミットの完了を待つ対象になる
         for index in 0..self.tables.len() {
-            let open: Vec<SegmentKey> = self.tables[index].open.values().copied().collect();
+            let open: Vec<SegmentKey> = self.tables[index].open.values().cloned().collect();
             for key in open {
                 self.seal_segment(key);
             }
@@ -1223,7 +1300,7 @@ impl Engine {
 
         // 開いていたセグメントは確定へ進めたため、残っている進行中のセグメントは
         // すべて公開待ちである
-        let waiting: BTreeSet<SegmentKey> = self.segments.keys().copied().collect();
+        let waiting: BTreeSet<SegmentKey> = self.segments.keys().cloned().collect();
         if waiting.is_empty() {
             self.notifications
                 .push_back(Notification::CommitCompleted { commit: id });
@@ -1308,7 +1385,7 @@ impl Engine {
     }
 
     /// 進行中のセグメントが属するテーブルを返す。
-    fn table_of(&self, key: SegmentKey) -> &Table {
+    fn table_of(&self, key: &SegmentKey) -> &Table {
         let index = self
             .table_index(key.table)
             .expect("never fails: a segment always belongs to an existing table");
@@ -1316,10 +1393,10 @@ impl Engine {
     }
 
     /// 進行中のセグメントの、書き込み中のファイルのパスを返す。
-    fn incomplete_path(&self, key: SegmentKey) -> String {
+    fn incomplete_path(&self, key: &SegmentKey) -> String {
         partition_path::incomplete_segment_path(
             &self.table_of(key).name,
-            key.partition,
+            &key.partition,
             key.sequence,
         )
     }
@@ -1361,7 +1438,7 @@ impl Engine {
             let key = self.tables[index]
                 .open
                 .get(&PartitionKey::TimeWindow(active_partition_start_ms))
-                .copied();
+                .cloned();
             if let Some(key) = key {
                 self.seal_segment(key);
             }
@@ -1375,11 +1452,11 @@ impl Engine {
     ///
     /// `key` は、行の追加を受け付けており、バッファに行があるセグメントのものでなければ
     /// ならない。
-    fn flush_row_group(&mut self, key: SegmentKey) {
+    fn flush_row_group(&mut self, key: &SegmentKey) {
         let segment_max_bytes = self.config.segment_max_bytes;
         let segment = self
             .segments
-            .get_mut(&key)
+            .get_mut(key)
             .expect("never fails: a table's open segment is always tracked");
         let Phase::Open { encoder, .. } = &mut segment.phase else {
             unreachable!("never happens: a table's open segment is always in the open phase");
@@ -1392,7 +1469,7 @@ impl Engine {
         let full = encoder.bytes_written() >= segment_max_bytes;
         self.request_write(key, offset, bytes);
         if full {
-            self.seal_segment(key);
+            self.seal_segment(key.clone());
         }
     }
 
@@ -1429,7 +1506,7 @@ impl Engine {
         segment.bytes = encoder.bytes_written();
         let offset = encoder.bytes_drained();
         let bytes = encoder.drain();
-        self.request_write(key, offset, bytes);
+        self.request_write(&key, offset, bytes);
     }
 
     /// セグメントのファイルへの書き込みを依頼する。
@@ -1437,7 +1514,7 @@ impl Engine {
     /// そのセグメントで最初の書き込みの場合は、先にファイルの作成を依頼する。
     ///
     /// `key` は進行中のセグメントのものでなければならず、`bytes` は空であってはならない。
-    fn request_write(&mut self, key: SegmentKey, offset: u64, bytes: Vec<u8>) {
+    fn request_write(&mut self, key: &SegmentKey, offset: u64, bytes: Vec<u8>) {
         debug_assert!(
             !bytes.is_empty(),
             "never happens: a row group and a footer are never empty"
@@ -1445,20 +1522,20 @@ impl Engine {
         let path = self.incomplete_path(key);
         let segment = self
             .segments
-            .get_mut(&key)
+            .get_mut(key)
             .expect("never fails: writes are requested only for tracked segments");
         let create = !segment.created;
         segment.created = true;
         segment.pending_writes += if create { 2 } else { 1 };
 
         if create {
-            let operation = self.new_operation(OperationKind::Segment(key), 0);
+            let operation = self.new_operation(OperationKind::Segment(key.clone()), 0);
             self.actions.push_back(Action::Create {
                 operation,
                 path: path.clone(),
             });
         }
-        let operation = self.new_operation(OperationKind::Segment(key), bytes.len());
+        let operation = self.new_operation(OperationKind::Segment(key.clone()), bytes.len());
         self.pending_io_bytes += bytes.len() as u64;
         self.actions.push_back(Action::Write {
             operation,
@@ -1505,7 +1582,7 @@ impl Engine {
         let open: Vec<SegmentKey> = self
             .tables
             .iter()
-            .flat_map(|table| table.open.values().copied())
+            .flat_map(|table| table.open.values().cloned())
             .collect();
 
         for key in open {
@@ -1530,7 +1607,7 @@ impl Engine {
             } else if encoder.buffered_rows() > 0
                 && row_group_age_ms >= self.config.row_group_interval_ms
             {
-                self.flush_row_group(key);
+                self.flush_row_group(&key);
             }
         }
     }
@@ -1620,8 +1697,10 @@ impl Engine {
         // 後続を追い越し続けることはない。連番の記録は、パーティションをドロップしたら
         // 参照しないため取り除く
         for ((partition_start_ms, table), drop) in expired {
-            self.next_sequences
-                .remove(&(PartitionKey::TimeWindow(partition_start_ms), table));
+            // 連番の記録は、パーティションをドロップしたら参照しないため取り除く
+            if let Some(sequences) = self.next_sequences.get_mut(&table) {
+                sequences.remove(&PartitionKey::TimeWindow(partition_start_ms));
+            }
             self.pending_drops.push_back(drop);
         }
     }
@@ -1653,7 +1732,7 @@ impl Engine {
         };
         let path = partition_path::partition_directory(
             &drop.table,
-            PartitionKey::TimeWindow(drop.partition_start_ms),
+            &PartitionKey::TimeWindow(drop.partition_start_ms),
         );
         let operation = self.new_operation(OperationKind::DeleteDirectory, 0);
         self.in_flight_drop = Some((operation.get(), drop));
@@ -1671,7 +1750,7 @@ impl Engine {
             .filter_map(|key| {
                 // identity transform のパーティションは期限切れにならないため数えない
                 let partition_start_ms = key.partition.time_window()?;
-                Some((partition_start_ms, self.table_of(*key).name.clone()))
+                Some((partition_start_ms, self.table_of(key).name.clone()))
             })
             .collect()
     }
@@ -1692,7 +1771,7 @@ impl Engine {
 
     /// ファイルの列挙以外の I/O 操作の結果を処理する。
     fn handle_io_result(&mut self, operation: OperationId, succeeded: bool) -> Result<(), Error> {
-        let Some(entry) = self.operations.get(&operation.get()).copied() else {
+        let Some(entry) = self.operations.get(&operation.get()).cloned() else {
             return Err(Error::UnknownOperation { operation });
         };
         match entry.kind {
@@ -1791,18 +1870,18 @@ impl Engine {
                 if segment.pending_writes == 0 {
                     // Footer まで書き込めたことを確認できたので、同期へ進む
                     segment.phase = Phase::Syncing;
-                    let path = self.incomplete_path(key);
-                    let operation = self.new_operation(OperationKind::Segment(key), 0);
+                    let path = self.incomplete_path(&key);
+                    let operation = self.new_operation(OperationKind::Segment(key.clone()), 0);
                     self.actions.push_back(Action::Sync { operation, path });
                 }
             }
             Phase::Syncing => {
                 // 同期できたことを確認できたので、確定済みの名前へ変えて公開する
                 segment.phase = Phase::Renaming;
-                let table = self.table_of(key);
-                let from = self.incomplete_path(key);
-                let to = partition_path::segment_path(&table.name, key.partition, key.sequence);
-                let operation = self.new_operation(OperationKind::Segment(key), 0);
+                let table = self.table_of(&key);
+                let from = self.incomplete_path(&key);
+                let to = partition_path::segment_path(&table.name, &key.partition, key.sequence);
+                let operation = self.new_operation(OperationKind::Segment(key.clone()), 0);
                 self.actions.push_back(Action::Rename {
                     operation,
                     from,
@@ -1823,18 +1902,18 @@ impl Engine {
             .segments
             .remove(&key)
             .expect("never fails: only a tracked segment finishes its publication");
-        let table = self.table_of(key);
+        let table = self.table_of(&key);
         let info = SegmentInfo {
-            path: partition_path::segment_path(&table.name, key.partition, key.sequence),
+            path: partition_path::segment_path(&table.name, &key.partition, key.sequence),
             table: table.name.clone(),
             partition_ms: self.config.partition_ms,
-            partition: key.partition,
+            partition: key.partition.clone(),
             sequence: key.sequence,
             last_sequence: key.sequence,
             num_bytes: segment.bytes,
             num_rows: Some(segment.rows),
         };
-        self.revisit_compaction_partition(info.partition);
+        self.revisit_compaction_partition(info.partition.clone());
         self.sealed.push(info.clone());
         self.notifications
             .push_back(Notification::SegmentSealed { segment: info });
@@ -1861,7 +1940,7 @@ impl Engine {
     /// 書き込み位置が不明になった可能性があるため再試行はせず、追加済みの行を諦める。
     /// 作成済みのファイルの削除を依頼し、このセグメントを待っていたコミットを失敗させる。
     fn fail_segment(&mut self, key: SegmentKey) {
-        let path = self.incomplete_path(key);
+        let path = self.incomplete_path(&key);
         let Some(segment) = self.segments.remove(&key) else {
             // 同じセグメントに対する別の操作の失敗で、既に破棄済みである
             return;
@@ -1916,7 +1995,7 @@ impl Engine {
         operation: OperationId,
         entries: Vec<FileEntry>,
     ) -> Result<(), Error> {
-        let Some(entry) = self.operations.get(&operation.get()).copied() else {
+        let Some(entry) = self.operations.get(&operation.get()).cloned() else {
             return Err(Error::UnknownOperation { operation });
         };
         if entry.kind != OperationKind::List {
@@ -1937,7 +2016,8 @@ impl Engine {
         let partition_ms = self.config.partition_ms;
         let mut complete_segments = Vec::new();
         let mut incomplete_paths = Vec::new();
-        let mut next_sequences: BTreeMap<(PartitionKey, String), Option<u64>> = BTreeMap::new();
+        let mut next_sequences: BTreeMap<String, BTreeMap<PartitionKey, Option<u64>>> =
+            BTreeMap::new();
 
         // すべてのパスを調べ終えるまでは、一覧に公開したりストレージの操作を依頼したりしない
         for entry in entries {
@@ -1971,7 +2051,9 @@ impl Engine {
             // 連番も覚えておく。書きかけで削除するセグメントの連番も使用済みとして扱い、
             // 公開済みのファイルを上書きしないようにする
             let next = next_sequences
-                .entry((partition, table.clone()))
+                .entry(table.clone())
+                .or_default()
+                .entry(partition.clone())
                 .or_insert(Some(0));
             *next = match (*next, last_sequence.checked_add(1)) {
                 (Some(current), Some(candidate)) => Some(current.max(candidate)),
@@ -2083,8 +2165,8 @@ impl Engine {
         // テーブルとパーティションごとに、範囲の始まりの昇順、同じ始まりなら範囲の広い順に並べる。
         // こう並べると、あるセグメントを含むセグメントは、必ずそれより前に現れる
         self.sealed.sort_by(|left, right| {
-            (&left.table, left.partition, left.sequence)
-                .cmp(&(&right.table, right.partition, right.sequence))
+            (&left.table, &left.partition, left.sequence)
+                .cmp(&(&right.table, &right.partition, right.sequence))
                 .then(right.last_sequence.cmp(&left.last_sequence))
         });
 

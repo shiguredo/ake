@@ -3,9 +3,11 @@
 //! ストアは `<root>/tables/<table>/p/<partition>/` にセグメントを置く。
 //! `<partition>` はパーティションキーを表す不透明な名前であり、時間 transform では
 //! 開始時刻の 10 進表記 (`3600000`)、identity transform では `i64_` に続く Int64 の
-//! two's complement の 16 桁 16 進表記 (`i64_ffffffffffffffff`) である。bucket transform は
-//! `bucket_` に続く 10 進表記 (`bucket_3`)、truncate transform は `trunc_` に続く 16 桁の
-//! 16 進表記 (`trunc_fffffffffffffff6`)、void transform は `void` である。
+//! two's complement の 16 桁 16 進表記 (`i64_ffffffffffffffff`)、String の identity
+//! transform では `s_` に続く UTF-8 バイト列の URL-safe base64 (パディングなし)
+//! (`s_44GC`、空文字列は `s_`) である。bucket transform は `bucket_` に続く 10 進表記
+//! (`bucket_3`)、truncate transform は `trunc_` に続く 16 桁の 16 進表記
+//! (`trunc_fffffffffffffff6`)、void transform は `void` である。
 //! パスは不透明な保存形式であり、時間 transform のパーティションの幅はパスに含めない。
 //! 幅はストアの設定 (`partition_ms`) から取る。Iceberg の読み手は manifest を使うため、
 //! パスの形には依存しない。
@@ -30,6 +32,9 @@ const IDENTITY_PREFIX: &str = "i64_";
 ///
 /// Int64 を two's complement で表すため、常に 16 桁である。
 const IDENTITY_DIGITS: usize = 16;
+
+/// String の identity transform のパーティションのディレクトリ名の接頭辞。
+const STRING_IDENTITY_PREFIX: &str = "s_";
 
 /// bucket transform のパーティションのディレクトリ名の接頭辞。
 const BUCKET_PREFIX: &str = "bucket_";
@@ -142,6 +147,23 @@ fn parse_truncated_value(component: &str) -> Option<i64> {
     Some(value)
 }
 
+/// String の identity transform のパーティションのディレクトリ名を、元の文字列として解釈する。
+///
+/// `s_` に続く URL-safe base64 (パディングなし) を厳密に復号し、UTF-8 として読める場合だけ
+/// 受け付ける。復号したバイト列を符号化し直した結果が、書き出した名前と一致することも
+/// 確かめる。同じ文字列を表す別のディレクトリが 2 つできないようにするためである。
+fn parse_string_identity_value(component: &str) -> Option<String> {
+    let encoded = component.strip_prefix(STRING_IDENTITY_PREFIX)?;
+    let bytes = crate::base64url::decode(encoded)?;
+    // 復号したバイト列が UTF-8 でなければ、元の String の値にならない
+    let value = core::str::from_utf8(&bytes).ok()?;
+    // 書き出した名前と一致する場合だけ受け付ける。空文字列も受け付ける
+    if PartitionKey::StringIdentity(value.to_string()).directory_name() != component {
+        return None;
+    }
+    Some(value.to_string())
+}
+
 /// bucket transform のパーティションのディレクトリ名を、u32 の値として解釈する。
 ///
 /// 先頭に 0 を付けない 10 進表記だけを受け付ける。
@@ -170,11 +192,14 @@ fn parse_partition_key(component: &str) -> Option<PartitionKey> {
     if let Some(value) = parse_identity_value(component) {
         return Some(PartitionKey::Identity(value));
     }
+    if let Some(value) = parse_string_identity_value(component) {
+        return Some(PartitionKey::StringIdentity(value));
+    }
     parse_canonical_number(component).map(PartitionKey::TimeWindow)
 }
 
 /// パーティションのディレクトリのパスを返す。
-pub(crate) fn partition_directory(table: &str, partition: PartitionKey) -> String {
+pub(crate) fn partition_directory(table: &str, partition: &PartitionKey) -> String {
     format!(
         "{TABLES_DIRECTORY}/{table}/{PARTITION_DIRECTORY}/{}",
         partition.directory_name()
@@ -193,7 +218,7 @@ fn segment_file_name(first_sequence: u64, last_sequence: u64, incomplete: bool) 
 }
 
 /// 確定済みセグメントのパスを返す。
-pub(crate) fn segment_path(table: &str, partition: PartitionKey, sequence: u64) -> String {
+pub(crate) fn segment_path(table: &str, partition: &PartitionKey, sequence: u64) -> String {
     format!(
         "{}/{}",
         partition_directory(table, partition),
@@ -204,7 +229,7 @@ pub(crate) fn segment_path(table: &str, partition: PartitionKey, sequence: u64) 
 /// 書き込み中のセグメントのパスを返す。
 pub(crate) fn incomplete_segment_path(
     table: &str,
-    partition: PartitionKey,
+    partition: &PartitionKey,
     sequence: u64,
 ) -> String {
     format!(
@@ -219,7 +244,7 @@ pub(crate) fn incomplete_segment_path(
 /// `first` は `last` より小さくなければならない。
 pub(crate) fn compacted_segment_path(
     table: &str,
-    partition: PartitionKey,
+    partition: &PartitionKey,
     first: u64,
     last: u64,
 ) -> String {
@@ -237,7 +262,7 @@ pub(crate) fn compacted_segment_path(
 /// まとめたセグメントの、書き込み中のパスを返す。
 pub(crate) fn incomplete_compacted_segment_path(
     table: &str,
-    partition: PartitionKey,
+    partition: &PartitionKey,
     first: u64,
     last: u64,
 ) -> String {
@@ -327,6 +352,8 @@ pub(crate) fn parse_segment_path(path: &str) -> Option<ParsedSegmentPath<'_>> {
 #[cfg(test)]
 mod tests {
     use alloc::format;
+    use alloc::string::String;
+    use alloc::string::ToString;
 
     use super::{
         compacted_segment_path, incomplete_compacted_segment_path, incomplete_segment_path,
@@ -336,10 +363,10 @@ mod tests {
 
     #[test]
     fn segment_path_round_trip() {
-        let path = segment_path("rtc_stats", PartitionKey::TimeWindow(0), 3);
+        let path = segment_path("rtc_stats", &PartitionKey::TimeWindow(0), 3);
         assert_eq!(path, "tables/rtc_stats/p/0/000003.parquet");
         assert_eq!(
-            partition_directory("rtc_stats", PartitionKey::TimeWindow(0)),
+            partition_directory("rtc_stats", &PartitionKey::TimeWindow(0)),
             "tables/rtc_stats/p/0"
         );
         let parsed = parse_segment_path(&path).expect("セグメントとして解釈できる");
@@ -353,7 +380,7 @@ mod tests {
     #[test]
     fn range_and_incomplete_paths_round_trip() {
         let partition = PartitionKey::TimeWindow(2_000);
-        let path = incomplete_compacted_segment_path("rtc_stats", partition, 3, 5);
+        let path = incomplete_compacted_segment_path("rtc_stats", &partition, 3, 5);
         assert_eq!(path, "tables/rtc_stats/p/2000/000003-000005.parquet.tmp");
         let parsed = parse_segment_path(&path).expect("セグメントとして解釈できる");
         assert_eq!(parsed.partition, partition);
@@ -362,11 +389,11 @@ mod tests {
         assert!(parsed.incomplete);
 
         assert_eq!(
-            compacted_segment_path("rtc_stats", partition, 3, 5),
+            compacted_segment_path("rtc_stats", &partition, 3, 5),
             "tables/rtc_stats/p/2000/000003-000005.parquet"
         );
         assert_eq!(
-            incomplete_segment_path("rtc_stats", partition, 7),
+            incomplete_segment_path("rtc_stats", &partition, 7),
             "tables/rtc_stats/p/2000/000007.parquet.tmp"
         );
     }
@@ -383,10 +410,10 @@ mod tests {
         ] {
             let partition = PartitionKey::Identity(value);
             assert_eq!(
-                partition_directory("events", partition),
+                partition_directory("events", &partition),
                 format!("tables/events/p/{component}")
             );
-            let path = segment_path("events", partition, 2);
+            let path = segment_path("events", &partition, 2);
             assert_eq!(path, format!("tables/events/p/{component}/000002.parquet"));
             let parsed = parse_segment_path(&path).expect("セグメントとして解釈できる");
             assert_eq!(parsed.partition, partition);
@@ -409,15 +436,78 @@ mod tests {
             (PartitionKey::Void, "void"),
         ] {
             assert_eq!(
-                partition_directory("events", partition),
+                partition_directory("events", &partition),
                 format!("tables/events/p/{component}")
             );
-            let path = segment_path("events", partition, 4);
+            let path = segment_path("events", &partition, 4);
             assert_eq!(path, format!("tables/events/p/{component}/000004.parquet"));
             let parsed = parse_segment_path(&path).expect("セグメントとして解釈できる");
             assert_eq!(parsed.partition, partition);
             assert_eq!(parsed.sequence, 4);
         }
+    }
+
+    /// String の identity transform のパスは、Unicode と空文字列も含めて値と往復する。
+    #[test]
+    fn string_identity_paths_round_trip() {
+        // 長い文字列も、値そのものをパスに含めずに表現できる
+        let long = "x".repeat(100);
+        for (value, component) in [
+            // 空文字列は `s_` になり、値そのものはパスに現れない
+            ("", "s_"),
+            ("abc", "s_YWJj"),
+            // `/` を含む値でも、保存パスの区切りにはならない
+            ("a/b", "s_YS9i"),
+            // Unicode の値も UTF-8 のバイト列として表現する
+            ("あ", "s_44GC"),
+            ("こんにちは 😀", "s_44GT44KT44Gr44Gh44GvIPCfmIA"),
+            (
+                long.as_str(),
+                "s_eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eA",
+            ),
+        ] {
+            let partition = PartitionKey::StringIdentity(value.to_string());
+            assert_eq!(
+                partition_directory("events", &partition),
+                format!("tables/events/p/{component}")
+            );
+            let path = segment_path("events", &partition, 5);
+            assert_eq!(path, format!("tables/events/p/{component}/000005.parquet"));
+            let parsed = parse_segment_path(&path).expect("セグメントとして解釈できる");
+            assert_eq!(parsed.partition, partition);
+            assert_eq!(parsed.sequence, 5);
+            assert!(!parsed.incomplete);
+        }
+    }
+
+    /// String の identity transform のディレクトリ名は、不正な base64 を受け付けない。
+    #[test]
+    fn invalid_string_identity_components_are_rejected() {
+        for component in [
+            // 標準の base64 の文字 (URL-safe ではない)
+            "s_ab+c", "s_ab/c", // パディングは付けない
+            "s_YQ==",
+            // 4 で割って 1 余る長さはどのバイト列も表さない
+            "s_A",
+            // 末尾のビットが 0 でない表現は、同じ文字列の別の表現になる
+            "s_Zh", "s_44G",
+            // UTF-8 として読めないバイト列
+            "s__w",
+            // 接頭辞だけの `s_` は空文字列として正しいため、ここには入れない
+        ] {
+            let path = format!("tables/events/p/{component}/000000.parquet");
+            assert!(
+                parse_segment_path(&path).is_none(),
+                "不正な名前を受け入れた: component={component}"
+            );
+        }
+        // 空文字列は `s_` として正しく解釈する
+        let parsed =
+            parse_segment_path("tables/events/p/s_/000000.parquet").expect("空文字列として読める");
+        assert_eq!(
+            parsed.partition,
+            PartitionKey::StringIdentity(String::new())
+        );
     }
 
     #[test]

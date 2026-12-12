@@ -8,6 +8,8 @@ import { Store } from "@shiguredo/ake";
 
 import { ICEBERG_SCAN, forgetFiles, runQuery } from "./duckdb.ts";
 import type { QueryResult } from "./duckdb.ts";
+import { runStringIdentityDemo } from "./string_identity.ts";
+import type { StringIdentityRow } from "./string_identity.ts";
 import { startLoopback } from "./webrtc.ts";
 import type { Loopback } from "./webrtc.ts";
 
@@ -209,6 +211,16 @@ export const droppedReasons = signal<readonly string[]>([]);
 
 /** 確定済みのセグメントの一覧 */
 export const segments = signal<readonly SegmentInfo[]>([]);
+
+/**
+ * String の identity transform のデモの結果
+ *
+ * まだ実行していなければ undefined である。
+ */
+export const stringIdentityRows = signal<readonly StringIdentityRow[] | undefined>();
+
+/** String の identity transform のデモを実行しているかどうか */
+export const stringIdentityRunning = signal(false);
 
 /** OPFS のストアのディレクトリの中の 1 件 */
 interface OpfsEntry {
@@ -575,6 +587,28 @@ async function waitForClearToFinish(): Promise<void> {
 function releaseHeldOpenLock(): void {
   releaseOpenLock?.();
   releaseOpenLock = undefined;
+}
+
+/**
+ * String の identity transform のデモを実行する
+ *
+ * 保持期間を設定したストアでは値 transform のテーブルを作れないため、このデモは本体とは
+ * 別の、保持期間を設定しないストアを使う。結果は値ごとのパスと行数である。
+ */
+export async function runStringIdentityDemoOnce(): Promise<void> {
+  if (stringIdentityRunning.value) {
+    return;
+  }
+  stringIdentityRunning.value = true;
+  errorMessage.value = "";
+  notice.value = "";
+  try {
+    stringIdentityRows.value = await runStringIdentityDemo();
+  } catch (error) {
+    errorMessage.value = messageOf(error);
+  } finally {
+    stringIdentityRunning.value = false;
+  }
 }
 
 /** ストアを開く */

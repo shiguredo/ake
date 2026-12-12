@@ -18,9 +18,9 @@ pub struct SegmentInfo {
     pub partition_ms: u64,
     /// セグメントが属するパーティションのキー。
     ///
-    /// 時間 transform ではパーティションの開始時刻、identity transform では Int64 の
-    /// カラムの値である。区別しないと、時間のパーティションと identity のパーティションを
-    /// 取り違えて、リテンションやコンパクションの対象を誤る。
+    /// 時間 transform ではパーティションの開始時刻、identity transform では Int64 か
+    /// String のカラムの値である。区別しないと、時間のパーティションと identity の
+    /// パーティションを取り違えて、リテンションやコンパクションの対象を誤る。
     pub partition: PartitionKey,
     /// パーティションの中でのセグメントの連番。
     ///
@@ -47,11 +47,18 @@ impl SegmentInfo {
         self.partition.time_window()
     }
 
-    /// identity transform のパーティションの値を返す。
+    /// identity transform の Int64 のパーティションの値を返す。
     ///
-    /// 時間 transform のパーティションでは `None` を返す。
+    /// 時間 transform と String の identity transform のパーティションでは `None` を返す。
     pub fn partition_identity_value(&self) -> Option<i64> {
         self.partition.identity_value()
+    }
+
+    /// identity transform の String のパーティションの値を返す。
+    ///
+    /// 時間 transform と Int64 の identity transform のパーティションでは `None` を返す。
+    pub fn partition_string_identity_value(&self) -> Option<&str> {
+        self.partition.string_identity_value()
     }
 
     /// bucket transform のパーティションの値を返す。

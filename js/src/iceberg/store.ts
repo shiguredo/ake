@@ -2007,6 +2007,7 @@ export class IcebergStore {
                 output.partitionMs === input.partitionMs &&
                 output.partitionStartMs === input.partitionStartMs &&
                 output.partitionIdentity === input.partitionIdentity &&
+                output.partitionStringIdentity === input.partitionStringIdentity &&
                 output.partitionBucket === input.partitionBucket &&
                 output.partitionTruncated === input.partitionTruncated &&
                 output.partitionVoid === input.partitionVoid &&

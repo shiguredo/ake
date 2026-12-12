@@ -291,8 +291,8 @@ impl Engine {
         let Some(first) = inputs.first() else {
             return Ok(false);
         };
-        let partition = first.partition;
-        if inputs.iter().any(|segment| segment.partition != partition) {
+        let partition = &first.partition;
+        if inputs.iter().any(|segment| &segment.partition != partition) {
             return Ok(false);
         }
         // 入力を 1 つだけ書き直す場合は、出力に新しい連番を割り当てる。
@@ -301,7 +301,7 @@ impl Engine {
             let maximum = self
                 .sealed
                 .iter()
-                .filter(|segment| segment.table == name && segment.partition == partition)
+                .filter(|segment| segment.table == name && &segment.partition == partition)
                 .map(|segment| segment.last_sequence)
                 .max()
                 .unwrap_or(first.last_sequence);
@@ -426,11 +426,11 @@ impl Engine {
         self.next_compaction += 1;
         let incomplete_path = match output_sequence {
             Some(sequence) => {
-                partition_path::incomplete_segment_path(&first.table, first.partition, sequence)
+                partition_path::incomplete_segment_path(&first.table, &first.partition, sequence)
             }
             None => partition_path::incomplete_compacted_segment_path(
                 &first.table,
-                first.partition,
+                &first.partition,
                 first.sequence,
                 inputs
                     .last()
@@ -498,8 +498,8 @@ impl Engine {
             candidates.retain(|segment| tables.contains(&segment.table));
         }
         candidates.sort_by(|left, right| {
-            (&left.table, left.partition, left.sequence)
-                .cmp(&(&right.table, right.partition, right.sequence))
+            (&left.table, &left.partition, left.sequence)
+                .cmp(&(&right.table, &right.partition, right.sequence))
                 .then_with(|| right.last_sequence.cmp(&left.last_sequence))
         });
         // 同じ範囲を包含するセグメントのうち、最も広いものだけを候補に残す。連番の昇順に
@@ -614,7 +614,7 @@ impl Engine {
         operation: OperationId,
         bytes: &[u8],
     ) -> Result<(), Error> {
-        let Some(entry) = self.operations.get(&operation.get()).copied() else {
+        let Some(entry) = self.operations.get(&operation.get()).cloned() else {
             return Err(Error::UnknownOperation { operation });
         };
         let OperationKind::CompactionRead(generation) = entry.kind else {
@@ -668,7 +668,7 @@ impl Engine {
                     Rejection::Fatal => {}
                 }
                 if skipped.is_some() {
-                    self.revisit_compaction_partition(compaction.inputs[0].partition);
+                    self.revisit_compaction_partition(compaction.inputs[0].partition.clone());
                 }
                 if !matches!(rejection, Rejection::Fatal | Rejection::Partial) && enough {
                     compaction.inputs.truncate(compaction.consumed);
@@ -818,7 +818,7 @@ impl Engine {
         if !compaction.created {
             compaction.created = true;
             compaction.pending_writes += 1;
-            let operation = self.new_operation(kind, 0);
+            let operation = self.new_operation(kind.clone(), 0);
             self.actions.push_back(Action::Create {
                 operation,
                 path: compaction.incomplete_path.clone(),
@@ -883,7 +883,7 @@ impl Engine {
                 if compaction.pending_writes == 0 {
                     // Footer まで書き込めたことを確認できたので、同期へ進む
                     compaction.phase = Phase::Syncing;
-                    let operation = self.new_operation(kind, 0);
+                    let operation = self.new_operation(kind.clone(), 0);
                     self.actions.push_back(Action::Sync {
                         operation,
                         path: compaction.incomplete_path.clone(),
@@ -893,7 +893,7 @@ impl Engine {
             Phase::Syncing => {
                 // 同期できたことを確認できたので、確定済みの名前へ変えて公開する
                 compaction.phase = Phase::Renaming;
-                let operation = self.new_operation(kind, 0);
+                let operation = self.new_operation(kind.clone(), 0);
                 self.actions.push_back(Action::Rename {
                     operation,
                     from: compaction.incomplete_path.clone(),
@@ -931,7 +931,7 @@ impl Engine {
             path: compacted_path(&compaction),
             table: compaction.table.clone(),
             partition_ms: first.partition_ms,
-            partition: first.partition,
+            partition: first.partition.clone(),
             sequence,
             last_sequence,
             num_bytes: compaction.bytes,
@@ -955,7 +955,7 @@ impl Engine {
         }
         self.sealed
             .insert(position.min(self.sealed.len()), segment.clone());
-        self.revisit_compaction_partition(segment.partition);
+        self.revisit_compaction_partition(segment.partition.clone());
 
         // 書き直したセグメントは公開済みであり、元のセグメントの行をすべて含んでいる。
         // rewrite の場合は、Iceberg のカタログを更新するまで元のセグメントを残す。
@@ -1048,11 +1048,11 @@ fn compacted_path(compaction: &Compaction) -> String {
         .expect("never fails: a compaction has at least two inputs");
     match compaction.output_sequence {
         Some(sequence) => {
-            partition_path::segment_path(&compaction.table, first.partition, sequence)
+            partition_path::segment_path(&compaction.table, &first.partition, sequence)
         }
         None => partition_path::compacted_segment_path(
             &compaction.table,
-            first.partition,
+            &first.partition,
             first.sequence,
             compaction
                 .inputs

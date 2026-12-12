@@ -47,9 +47,11 @@ fn sealed_segments(notifications: &[Notification]) -> Vec<(String, PartitionKey,
     notifications
         .iter()
         .filter_map(|notification| match notification {
-            Notification::SegmentSealed { segment } => {
-                Some((segment.path.clone(), segment.partition, segment.sequence))
-            }
+            Notification::SegmentSealed { segment } => Some((
+                segment.path.clone(),
+                segment.partition.clone(),
+                segment.sequence,
+            )),
             _ => None,
         })
         .collect()
@@ -197,7 +199,7 @@ fn recovery_restores_identity_sequences_and_values() {
     let recovered_values: Vec<PartitionKey> = engine
         .segments()
         .iter()
-        .map(|segment| segment.partition)
+        .map(|segment| segment.partition.clone())
         .collect();
     assert!(
         recovered_values.contains(&PartitionKey::Identity(-7))
@@ -259,13 +261,22 @@ fn identity_partition_cannot_be_combined_with_retention() {
     );
 }
 
-/// ソースに使えるのは、Int64 で NULL を許容しないユーザーのカラムだけである。
+/// ソースに使えるのは、Int64 か String で NULL を許容しないユーザーのカラムだけである。
 #[test]
-fn identity_source_must_be_a_non_nullable_int64_column() {
+fn identity_source_must_be_a_non_nullable_int64_or_string_column() {
     let (mut engine, _storage) = ready_engine(EngineConfig::new());
+    // identity transform が扱えるのは Int64 と String だけである
+    let float_schema = Schema::new(vec![Field::new("kind", DataType::Float64)]).expect("正しい");
+    assert_eq!(
+        engine.create_table_with_partition("floats", float_schema, PartitionSpec::identity(0)),
+        Err(Error::PartitionSourceNotIdentityType {
+            name: String::from("kind"),
+        })
+    );
+    // bucket transform は Int64 のカラムだけを受け付ける
     let string_schema = Schema::new(vec![Field::new("kind", DataType::String)]).expect("正しい");
     assert_eq!(
-        engine.create_table_with_partition("strings", string_schema, PartitionSpec::identity(0)),
+        engine.create_table_with_partition("strings", string_schema, PartitionSpec::bucket(0, 4)),
         Err(Error::PartitionSourceNotInt64 {
             name: String::from("kind"),
         })

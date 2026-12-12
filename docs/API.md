@@ -206,7 +206,7 @@ const count = await store.withSnapshot(async (snapshot) => {
 
 ### テーブル
 
-`table()` の第 3 引数の `partition` には `"hour"`、`"day"`、`"month"`、`"year"` を指定する。省略すると `"hour"` になる。値 transform を使う場合は `{ column: "kind", transform: "identity" }`、`{ column: "kind", transform: "bucket[16]" }`、`{ column: "kind", transform: "truncate[8]" }`、`{ column: "kind", transform: "void" }` を指定する。`column` はスキーマにある Int64 で NULL を許容しないカラムでなければならない。`bucket[N]` の N と `truncate[W]` の W は 1 以上 `2147483647` 以下の整数である。時間 transform に `column` は指定できない。再オープン時に metadata.json の partition spec と食い違う指定をすると `PartitionSpecMismatchError` になる。保持期間を設定したストアでは値 transform のテーブルを作れない。`jsonTable()` は時間 transform の指定だけを受け付ける。
+`table()` の第 3 引数の `partition` には `"hour"`、`"day"`、`"month"`、`"year"` を指定する。省略すると `"hour"` になる。値 transform を使う場合は `{ column: "kind", transform: "identity" }`、`{ column: "kind", transform: "bucket[16]" }`、`{ column: "kind", transform: "truncate[8]" }`、`{ column: "kind", transform: "void" }` を指定する。`column` はスキーマにある NULL を許容しないカラムでなければならない。`identity` は Int64 と String のカラムを使え、`bucket[N]`、`truncate[W]`、`void` は Int64 のカラムだけを使える。`bucket[N]` の N と `truncate[W]` の W は 1 以上 `2147483647` 以下の整数である。時間 transform に `column` は指定できない。再オープン時に metadata.json の partition spec と食い違う指定をすると `PartitionSpecMismatchError` になる。保持期間を設定したストアでは値 transform のテーブルを作れない。`jsonTable()` は時間 transform の指定だけを受け付ける。
 
 `table()` が返す `Table` は次のものを持つ。
 

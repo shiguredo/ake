@@ -209,8 +209,10 @@ export interface SegmentInfo {
   readonly partitionMs: number;
   /** パーティションの開始時刻 (エポックミリ秒)。時間 transform ではない場合は 0 になる */
   readonly partitionStartMs: number;
-  /** identity transform のパーティションの値。identity transform では無い場合 undefined */
+  /** Int64 の identity transform のパーティションの値。identity transform では無い場合 undefined */
   readonly partitionIdentity?: bigint;
+  /** String の identity transform のパーティションの値。String の identity では無い場合 undefined */
+  readonly partitionStringIdentity?: string;
   /** bucket transform のパーティションの値。bucket transform では無い場合 undefined */
   readonly partitionBucket?: number;
   /** truncate transform のパーティションの値。truncate transform では無い場合 undefined */
@@ -766,6 +768,7 @@ export class AkeEngine {
       const count = engine.segmentCount();
       for (let index = 0; index < count; index += 1) {
         const partitionIdentity = engine.segmentPartitionIdentityValue(index);
+        const partitionStringIdentity = engine.segmentPartitionStringIdentityValue(index);
         const partitionBucket = engine.segmentPartitionBucketValue(index);
         const partitionTruncated = engine.segmentPartitionTruncatedValue(index);
         const partitionVoid = engine.segmentPartitionIsVoid(index);
@@ -775,6 +778,7 @@ export class AkeEngine {
           partitionMs: engine.segmentPartitionMs(index),
           partitionStartMs: engine.segmentPartitionStartMs(index),
           ...(partitionIdentity === undefined ? {} : { partitionIdentity }),
+          ...(partitionStringIdentity === undefined ? {} : { partitionStringIdentity }),
           ...(partitionBucket === undefined ? {} : { partitionBucket }),
           ...(partitionTruncated === undefined ? {} : { partitionTruncated }),
           ...(partitionVoid === undefined ? {} : { partitionVoid }),

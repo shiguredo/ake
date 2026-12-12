@@ -31,6 +31,9 @@ import {
   startCollecting,
   stopCollecting,
   storeStatus,
+  runStringIdentityDemoOnce,
+  stringIdentityRows,
+  stringIdentityRunning,
 } from "./state.ts";
 
 const KIBIBYTE = 1024;
@@ -431,6 +434,60 @@ function Query(): JSX.Element {
   );
 }
 
+/**
+ * String の identity transform のデモを行う区画
+ *
+ * 値ごとにデータファイルが分かれ、保存パスが `p/s_<URL-safe base64>/` になることを見せる。
+ * 保持期間と値 transform のパーティションは併用できないため、このデモは本体とは別の、
+ * 保持期間を設定しないストアを使う。
+ */
+function StringIdentityDemo(): JSX.Element {
+  const rows = stringIdentityRows.value;
+  return (
+    <Section title="5. String の identity transform">
+      <p class="mb-3 text-sm text-slate-600">
+        文字列のカラムの値ごとにデータファイルを分ける identity transform
+        のデモです。値そのものではなく、UTF-8 のバイト列を URL-safe base64
+        にした名前のディレクトリへ保存するため、Unicode や空文字列も一意に扱えます。
+        保持期間を設定したストアでは値 transform
+        のパーティションを使えないため、このデモは本体とは別の、保持期間を設定しないストアを使います。
+      </p>
+      <Button
+        label="デモを実行する"
+        variant="secondary"
+        onClick={() => {
+          void runStringIdentityDemoOnce();
+        }}
+      />
+      {stringIdentityRunning.value && (
+        <span class="ml-3 text-xs text-slate-500">デモを実行しています。</span>
+      )}
+      {rows !== undefined && (
+        <div class="mt-3 overflow-auto rounded border border-slate-200">
+          <table class="w-full text-sm">
+            <thead>
+              <tr class="text-left text-xs text-slate-500">
+                <th class="px-3 py-2 font-normal">値</th>
+                <th class="px-3 py-2 font-normal">行数</th>
+                <th class="px-3 py-2 font-normal">データファイル</th>
+              </tr>
+            </thead>
+            <tbody>
+              {rows.map((row) => (
+                <tr class="border-t border-slate-100">
+                  <td class="px-3 py-1 font-mono text-xs">{JSON.stringify(row.value)}</td>
+                  <td class="px-3 py-1 tabular-nums">{row.rows}</td>
+                  <td class="px-3 py-1 font-mono text-xs">{row.path}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+    </Section>
+  );
+}
+
 /** ストアの状態と、直近の失敗の内容 */
 function Status(): JSX.Element {
   const labels = {
@@ -468,6 +525,7 @@ export function App(): JSX.Element {
       <DataFiles />
       <OpfsTree />
       <Query />
+      <StringIdentityDemo />
     </main>
   );
 }

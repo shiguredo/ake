@@ -122,8 +122,15 @@ pub enum Error {
     },
     /// 値 transform のソースに指定したカラムが Int64 ではない。
     ///
-    /// Ake の値 transform は Int64 のカラムだけを扱う。
+    /// 値 transform のうち bucket / truncate / void は Int64 のカラムだけを扱う。
     PartitionSourceNotInt64 {
+        /// ソースに指定したカラムの名前。
+        name: String,
+    },
+    /// identity transform のソースに指定したカラムが Int64 でも String でもない。
+    ///
+    /// identity transform は Int64 か String のカラムだけを扱う。
+    PartitionSourceNotIdentityType {
         /// ソースに指定したカラムの名前。
         name: String,
     },
@@ -321,6 +328,10 @@ impl core::fmt::Display for Error {
             Error::PartitionSourceNotInt64 { name } => {
                 write!(f, "partition source column must be int64: name={name:?}")
             }
+            Error::PartitionSourceNotIdentityType { name } => write!(
+                f,
+                "partition source column must be int64 or string for the identity transform: name={name:?}"
+            ),
             Error::PartitionSourceNullable { name } => write!(
                 f,
                 "partition source column must not be nullable: name={name:?}"
