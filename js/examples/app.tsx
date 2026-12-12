@@ -160,11 +160,25 @@ function Collector(): JSX.Element {
   );
 }
 
+/** パーティションの開始時刻を、UTC の分まで表示する */
+function formatPartitionStart(startMs: number): string {
+  return `${new Date(startMs).toISOString().slice(0, 16).replace("T", " ")} UTC`;
+}
+
+/** パーティションの幅を表示する */
+function formatPartitionWidth(widthMs: number): string {
+  return widthMs % 60_000 === 0 ? `${widthMs / 60_000} 分` : `${widthMs} ミリ秒`;
+}
+
 /** 確定済みのデータファイル 1 つ分の行 */
 function DataFileRow(props: { readonly dataFile: SegmentInfo }): JSX.Element {
   const { dataFile } = props;
   return (
     <tr class="border-t border-slate-100">
+      <td class="py-1 pr-3 text-xs">
+        {formatPartitionStart(dataFile.partitionStartMs)}
+        <span class="text-slate-500"> / {formatPartitionWidth(dataFile.partitionMs)}</span>
+      </td>
       <td class="truncate py-1 pr-3 font-mono text-xs" title={dataFile.path}>
         {dataFile.path.split("/").at(-1)}
       </td>
@@ -203,7 +217,8 @@ function DataFiles(): JSX.Element {
       <p class="mb-3 text-sm text-slate-600">
         Iceberg のデータファイルは OPFS に保存されます。Iceberg のメタデータとカタログは IndexedDB
         にあります。ダウンロードしたデータファイルは、Parquet として手元の DuckDB でも読めます。
-        表の 1 行が、1 つの Iceberg のデータファイルです。
+        表の 1 行が、1 つの Iceberg のデータファイルです。ファイル名はパーティションごとに
+        振り直されるため、パーティションの開始時刻と幅も表示します。
       </p>
       <p class="mb-3 text-sm text-slate-600">
         小さなデータファイルが {COMPACTION_MIN_SEGMENTS} 個たまると、自動で 1
@@ -222,6 +237,7 @@ function DataFiles(): JSX.Element {
         <table class="w-full table-fixed text-sm">
           <thead class="sticky top-0 bg-white">
             <tr class="text-left text-xs text-slate-500">
+              <th class="py-2 pr-3 font-normal">パーティション</th>
               <th class="py-2 pr-3 font-normal">データファイル</th>
               <th class="w-20 py-2 pr-3 text-right font-normal">行数</th>
               <th class="w-24 py-2 pr-3 text-right font-normal">サイズ</th>
