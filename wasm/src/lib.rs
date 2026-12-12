@@ -13,6 +13,7 @@
 //!   [`table`] / [`json`] / [`action`] / [`notification`] / [`segment`] に分けて定義している
 //! - [`kind`][]: 種別を表す列挙型。JavaScript 側でも同じ名前と値で参照できる
 //! - [`mod@parquet`][]: ストアを開かずに、確定済みの Parquet の Footer と列を読む
+//! - [`mod@iceberg`][]: Iceberg v3 のスナップショットを組み立てる
 //! - [`mod@panic`][]: パニックの有無とメッセージを読み出す関数
 //!
 //! # 受け渡しの規約
@@ -34,11 +35,13 @@
 #![forbid(unsafe_code)]
 pub mod action;
 pub mod engine;
+pub mod iceberg;
 pub mod json;
 pub mod kind;
 pub mod notification;
 pub mod panic;
 pub mod parquet;
+pub mod puffin;
 pub mod runtime;
 pub mod segment;
 pub mod table;

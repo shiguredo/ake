@@ -1,17 +1,34 @@
 // ストアの公開 API を定義する。SharedWorker につなぎ、メッセージで操作を依頼する。
 
-import { JsonTable, jsonColumnsOf } from "./json.ts";
+import { JsonTable, jsonColumnsOf, jsonShreddedKeysOf } from "./json.ts";
 import type { JsonSchema } from "./json.ts";
-import { WORKER_PROTOCOL_VERSION, tableDefinitionConflict, tableDefinitionOf } from "./messages.ts";
-import type { ResultValue, WorkerRequest, WorkerResponse } from "./messages.ts";
+import {
+  WORKER_PROTOCOL_VERSION,
+  fieldsExtend,
+  tableDefinitionConflict,
+  tableDefinitionOf,
+} from "./messages.ts";
+import type { MaintenanceClock, ResultValue, WorkerRequest, WorkerResponse } from "./messages.ts";
 import { readStorageStatus, requestPersistence } from "./persistence.ts";
 import type { StorageStatus } from "./persistence.ts";
 import { DEFAULT_PARTITION_MS, normalizeRetention } from "./retention.ts";
 import type { RetentionOptions } from "./retention.ts";
-import { fieldsOf, transferablesOf, validateName } from "./schema.ts";
-import type { ColumnData, Schema } from "./schema.ts";
+import {
+  defaultsOf,
+  ensureRewritableDefaults,
+  fieldsOf,
+  transferablesOf,
+  validateName,
+} from "./schema.ts";
+import type { ColumnData, ColumnDefaults, FieldDefinition, Schema } from "./schema.ts";
 import { OpfsStorage } from "./storage/opfs.ts";
-import { connectStoreWorker, holdClientLock, wasmUrl } from "./store-worker.ts";
+import {
+  acquireReadLock,
+  connectStoreWorker,
+  holdClientLock,
+  snapshotLockName,
+  wasmUrl,
+} from "./store-worker.ts";
 import { encodeStrings } from "./strings.ts";
 import { Table } from "./table.ts";
 import type {
@@ -68,7 +85,24 @@ export function isStoreRetentionConflictError(error: unknown): boolean {
   return error instanceof Error && error.name === RETENTION_CONFLICT_ERROR_NAME;
 }
 
-/** ストアを開くときの設定 */
+/** 既定値を、ワーカーへ送る文字列にする */
+function wireDefaultsOf(
+  fields: readonly FieldDefinition[],
+  defaults: ColumnDefaults,
+): Record<string, string> {
+  const values: Record<string, string> = {};
+  for (const field of fields) {
+    const value = defaults[field.name];
+    if (value !== undefined) {
+      if (field.type === "binary") {
+        throw new RangeError(`binary default is not supported: column=${field.name}`);
+      }
+      values[field.name] = String(value);
+    }
+  }
+  return values;
+}
+
 export interface StoreOptions {
   /** OPFS の直下に作る、ストアのディレクトリの名前 */
   readonly directory: string;
@@ -108,6 +142,29 @@ export interface StoreInternalOptions {
   readonly tickIntervalMs?: number;
   readonly batchRows?: number;
   readonly batchIntervalMs?: number;
+  /**
+   * 起動時の復旧で、置き換え済みのセグメントを削除せずに一覧へ残すかどうか
+   *
+   * Iceberg のカタログのように、外の索引が過去のスナップショットのファイルを参照する
+   * 場合は真にする。省略した場合は偽であり、復旧で削除する。
+   */
+  readonly keepSupersededSegments?: boolean;
+  /**
+   * Iceberg の設定を表す文字列
+   *
+   * カタログの名前、保持するスナップショットの数、正規化した保持期間を JSON にしたもので
+   * ある。同じエンジンを共有する接続は、すべて同じ値を使わなければならない。省略した
+   * 接続は照合に加えず、最初に設定を持つ接続の値へ束縛する。
+   */
+  readonly icebergSettings?: string;
+  /**
+   * Iceberg のカタログの名前
+   *
+   * 指定した場合は、OPFS のディレクトリが同じカタログに属することを、ストアの排他を
+   * 保持している間に確かめてからエンジンを起動する。別のカタログに属するディレクトリは
+   * 開けない。省略した場合は、Iceberg を使わない生の接続として開く。
+   */
+  readonly icebergCatalogName?: string;
 }
 
 /** 非公開の実装を、このモジュール内の試験用入口から呼ぶ */
@@ -125,6 +182,8 @@ export function openConfiguredStore(
 export interface SegmentInfo {
   /** 同じストアを開いている間、セグメントを識別する ID */
   readonly id: string;
+  /** ストアのルートからの相対パス。エンジンが作った値をそのまま返す */
+  readonly path: string;
   /** セグメントが属するテーブルの名前 */
   readonly table: string;
   /** セグメントが属するパーティションの幅 (ミリ秒) */
@@ -164,11 +223,17 @@ export interface Snapshot {
    * セグメントのファイルを取得する
    *
    * この一覧から得たセグメントをそのまま渡す。元のストアや一覧を閉じた場合、ファイルが
-   * すでに削除されている場合は取得できない。返した File も保存先から固定しないため、
-   * コンパクションやリテンションにより読めなくなった場合は、一覧を取り直す。
+   * すでに削除されている場合は取得できない。一覧を閉じるまでは、コンパクションと
+   * リテンションの削除が待つため、取得した File は読める。一覧を閉じた後に削除されると
+   * 読めなくなるため、読み終わったら閉じる。
    */
   readonly getFile: (segment: SegmentInfo) => Promise<File>;
-  /** 一覧を解放する */
+  /**
+   * 一覧を解放する
+   *
+   * この一覧が保持している読み取りロックを解放する。閉じた後にファイルを取得したり、
+   * 一覧のセグメントを使ったりすると失敗する。
+   */
   readonly close: () => Promise<void>;
 }
 
@@ -179,6 +244,16 @@ export interface DroppedRows {
   readonly rows: number;
   /** 捨てた理由 */
   readonly reason: string;
+}
+
+/** ストレージの I/O に失敗したことを表す情報 */
+export interface StorageFailure {
+  /** ブラウザが返したエラーの名前。`QuotaExceededError` などである */
+  readonly name: string;
+  /** ブラウザが返したエラーのメッセージ */
+  readonly message: string;
+  /** 対象のパス。特定できない場合は undefined */
+  readonly path: string | undefined;
 }
 
 /** 応答を待っている依頼を解決するための関数の組 */
@@ -216,7 +291,13 @@ function migrationOf(key: string): string {
 
 /** ワーカーの登録に成功したテーブルと、その定義 */
 type RegisteredTable =
-  | { readonly type: "table"; readonly definition: string; readonly table: Table<Schema> }
+  | {
+      readonly type: "table";
+      readonly definition: string;
+      /** 登録しているスキーマのカラム定義 */
+      readonly fields: readonly FieldDefinition[];
+      readonly table: Table<Schema>;
+    }
   | { readonly type: "jsonTable"; readonly definition: string; readonly table: JsonTable };
 
 /**
@@ -232,6 +313,9 @@ export class Store {
 
   readonly #port: MessagePort;
   readonly #releaseClientLock: () => void;
+  readonly #snapshotLock: string;
+  /** 閉じていない Snapshot が保持している読み取りロックの解放関数 */
+  readonly #snapshotReleases = new Set<() => Promise<void>>();
   readonly #batchRows: { rows: number };
   readonly #batchRowsFixed: boolean;
   readonly #tables = new Map<string, RegisteredTable>();
@@ -246,6 +330,9 @@ export class Store {
   /** 行を保存できずに捨てたときに呼ばれる関数 */
   onDropped: ((dropped: DroppedRows) => void) | undefined;
 
+  /** ストレージの I/O に失敗したときに呼ばれる関数 */
+  onStorageError: ((failure: StorageFailure) => void) | undefined;
+
   /** 期限切れのデータをドロップしたときに呼ばれる関数 */
   onRetentionDrop: ((dropped: RetentionDrop) => void) | undefined;
   /** 期限切れデータのドロップに失敗したときに呼ばれる関数 */
@@ -256,9 +343,11 @@ export class Store {
     worker: SharedWorker,
     releaseClientLock: () => void,
     internal: StoreInternalOptions,
+    snapshotLock: string,
   ) {
     this.#port = worker.port;
     this.#releaseClientLock = releaseClientLock;
+    this.#snapshotLock = snapshotLock;
     this.#batchRows = { rows: internal.batchRows ?? KIBIBYTE };
     this.#batchRowsFixed = internal.batchRows !== undefined;
     worker.port.addEventListener("message", (event: MessageEvent<WorkerResponse>) => {
@@ -333,11 +422,16 @@ export class Store {
     let store: Store | undefined;
     try {
       const worker = connectStoreWorker(directory);
-      store = new Store(worker, releaseClientLock, internal);
+      store = new Store(worker, releaseClientLock, internal, snapshotLockName(directory));
       const opened = await store.#request({
         type: "open",
         protocolVersion: WORKER_PROTOCOL_VERSION,
         directory,
+        // 復旧で置き換え済みのセグメントを残すかどうかは、エンジンを起動するときにだけ使う。
+        // すでに開いているエンジンには影響しないため、設定の一致の判定には含めない
+        keepSupersededSegments: internal.keepSupersededSegments ?? false,
+        icebergSettings: internal.icebergSettings,
+        icebergCatalogName: internal.icebergCatalogName,
         // ワーカーは自分のスクリプトの場所しか知らないため、絶対 URL にして渡す
         wasmUrl: new URL(wasmUrl, import.meta.url).href,
         tickIntervalMs: internal.tickIntervalMs ?? SECOND_MS,
@@ -425,28 +519,62 @@ export class Store {
   async table<const TableSchema extends Schema>(
     name: string,
     schema: TableSchema,
+    options: { readonly defaults?: ColumnDefaults } = {},
   ): Promise<Table<TableSchema>> {
     this.#ensureOpen();
     validateName("table name", name);
     const fields = fieldsOf(schema);
+    const defaults = defaultsOf(fields, options.defaults);
+    ensureRewritableDefaults(fields, defaults);
     const request = { type: "createTable", name, fields } as const;
     const definition = tableDefinitionOf(request);
-    const existing = this.#registeredTable(name, definition);
+    const existing = this.#tables.get(name);
     if (existing !== undefined) {
       if (existing.type !== "table") {
         throw tableDefinitionConflict(name);
       }
-      return existing.table;
+      if (existing.definition === definition) {
+        return existing.table;
+      }
+      // 末尾へのカラム追加は、ワーカーがエンジンのスキーマを広げる
+      if (!fieldsExtend(existing.fields, fields)) {
+        throw tableDefinitionConflict(name);
+      }
+      // 既存の行を埋める必要があるため、NULL を許容しないカラムには既定値が要る
+      for (const field of fields.slice(existing.fields.length)) {
+        if (!field.nullable && defaults[field.name] === undefined) {
+          throw new RangeError(
+            `default value is required for a non-nullable added column: column=${field.name}`,
+          );
+        }
+      }
+      await this.#registerTable(request);
+      const table = new Table<TableSchema>(
+        name,
+        fields,
+        defaults,
+        () => this.#batchRows.rows,
+        (...arguments_) => {
+          this.#append(...arguments_);
+        },
+        () => {
+          this.#ensureOpen();
+        },
+      );
+      this.#tables.set(name, { type: "table", definition, fields, table });
+      this.#updateBatchRows();
+      return table;
     }
     await this.#registerTable(request);
     // 同じ定義で同時に登録を求めた呼び出しが先に解決した場合は、同じバッファを使う
-    const registered = this.#registeredTable(name, definition);
-    if (registered?.type === "table") {
+    const registered = this.#tables.get(name);
+    if (registered?.type === "table" && registered.definition === definition) {
       return registered.table;
     }
     const table = new Table<TableSchema>(
       name,
       fields,
+      defaults,
       () => this.#batchRows.rows,
       (...arguments_) => {
         this.#append(...arguments_);
@@ -455,7 +583,7 @@ export class Store {
         this.#ensureOpen();
       },
     );
-    this.#tables.set(name, { type: "table", definition, table });
+    this.#tables.set(name, { type: "table", definition, fields, table });
     this.#updateBatchRows();
     return table;
   }
@@ -473,7 +601,14 @@ export class Store {
     this.#ensureOpen();
     validateName("table name", name);
     const columns = jsonColumnsOf(schema);
-    const request = { type: "createJsonTable", name, columns, payload: schema.payload } as const;
+    const shredded = jsonShreddedKeysOf(schema, columns);
+    const request = {
+      type: "createJsonTable",
+      name,
+      columns,
+      payload: schema.payload,
+      shredded,
+    } as const;
     const definition = tableDefinitionOf(request);
     const existing = this.#registeredTable(name, definition);
     if (existing !== undefined) {
@@ -541,8 +676,9 @@ export class Store {
    * 行は失われず、内容も変わらない。書き直したセグメントのファイル名は、まとめた連番の
    * 範囲になる (`000003-000010.parquet`)。
    *
-   * 置き換えた元のセグメントは削除される。`snapshot()` で取得済みの一覧や File は、
-   * 元のセグメントを指したままになるため、コンパクションの後は取得し直すこと。
+   * 置き換えた元のセグメントは削除される。`snapshot()` を閉じるまでは、その一覧が
+   * 保持している読み取りロックにより削除が待たされる。読み終わったら一覧を閉じること。
+   * 閉じた後に古い File を読むと失敗する。
    *
    * リテンションで期限切れになった入力はドロップの対象とし、残りをまとめる。I/O の失敗で
    * 処理を続けられない場合はリジェクトする。
@@ -556,59 +692,234 @@ export class Store {
     return value.result;
   }
 
-  /** 確定済みのセグメントの一覧を取得する */
-  async snapshot(): Promise<Snapshot> {
+  /**
+   * 入力を残したまま、小さなセグメントをまとめて書き直す
+   *
+   * 出力を確定済みの一覧へ追加し、元のセグメントも一覧に残す。Iceberg のカタログを
+   * 切り替えた後で finalize を呼び、元のセグメントを削除する。
+   */
+  async rewrite(
+    tables?: readonly string[],
+    lineage?: Readonly<Record<string, readonly [string, string]>>,
+  ): Promise<CompactionResult> {
     this.#ensureOpen();
-    const value = await this.#request({ type: "snapshot" });
-    this.#ensureOpen();
-    if (value.kind !== "snapshot") {
-      throw new Error(`unexpected response: expected snapshot, actual=${value.kind}`);
-    }
-    // 内部のパスは公開せず、取得したセグメントとファイルの対応だけをこの一覧の中で持つ
-    const paths = new Map<SegmentInfo, string>();
-    let closed = false;
-    const ensureOpen = (): void => {
-      this.#ensureOpen();
-      if (closed) {
-        throw new Error("snapshot is closed");
-      }
-    };
-    const segments: SegmentInfo[] = value.segments.map((segment) => {
-      const info: SegmentInfo = {
-        id: `${segment.table}/${segment.partitionStartMs}/${segment.sequence}-${segment.lastSequence}`,
-        table: segment.table,
-        partitionMs: segment.partitionMs,
-        partitionStartMs: segment.partitionStartMs,
-        sequence: segment.sequence,
-        lastSequence: segment.lastSequence,
-        bytes: segment.bytes,
-        rows: segment.rows,
-      };
-      paths.set(info, segment.path);
-      return info;
+    const value = await this.#request({
+      type: "rewrite",
+      ...(tables === undefined ? {} : { tables }),
+      ...(lineage === undefined ? {} : { lineage }),
     });
-    return {
-      segments,
-      getFile: async (segment: SegmentInfo): Promise<File> => {
-        ensureOpen();
-        const path = paths.get(segment);
-        if (path === undefined) {
-          throw new Error(`unknown segment: id=${JSON.stringify(segment.id)}`);
+    if (value.kind !== "compacted") {
+      throw new Error(`unexpected response: expected compacted, actual=${value.kind}`);
+    }
+    return value.result;
+  }
+
+  /**
+   * 指定したセグメントを、指定したスキーマで書き直す
+   *
+   * スキーマは末尾へのカラム追加でなければならない。元のセグメントは、カタログを
+   * 新しいスナップショットへ切り替えた後に finalize で削除する。
+   */
+  async rewriteSegments(
+    table: string,
+    paths: readonly string[],
+    fields: readonly FieldDefinition[],
+    defaults: ColumnDefaults,
+    lineage: Readonly<Record<string, readonly [string, string]>>,
+  ): Promise<CompactionResult> {
+    this.#ensureOpen();
+    const value = await this.#request({
+      type: "rewriteSegments",
+      table,
+      paths,
+      fields,
+      defaults: wireDefaultsOf(fields, defaults),
+      lineage,
+    });
+    if (value.kind !== "compacted") {
+      throw new Error(`unexpected response: expected compacted, actual=${value.kind}`);
+    }
+    return value.result;
+  }
+
+  /**
+   * rewrite が残した元のセグメントを、確定済みの一覧から外す
+   *
+   * Iceberg の新しいスナップショットを公開した後で呼ぶ。削除は読み取りリースが
+   * 解放されるまで待たされる。
+   */
+  async finalize(paths: readonly string[]): Promise<number> {
+    this.#ensureOpen();
+    const value = await this.#request({ type: "finalize", paths });
+    if (value.kind !== "finalized") {
+      throw new Error(`unexpected response: expected finalized, actual=${value.kind}`);
+    }
+    return value.removed;
+  }
+
+  /**
+   * 指定したセグメントを確定済みの一覧から外す。ファイルは削除しない
+   *
+   * 期限切れにした Iceberg のスナップショットのファイルを、次の GC で削除できるようにする。
+   */
+  async removeSealed(paths: readonly string[]): Promise<number> {
+    this.#ensureOpen();
+    const value = await this.#request({ type: "removeSealed", paths });
+    if (value.kind !== "removedSealed") {
+      throw new Error(`unexpected response: expected removedSealed, actual=${value.kind}`);
+    }
+    return value.removed;
+  }
+
+  /**
+   * メンテナンスで使う時計の値を取得する
+   *
+   * エンジンを起動したときと同じ起点の時計である。`wallMs` は起点の実時刻、`elapsedMs` は
+   * 起点から経過した単調時計のミリ秒である。Iceberg のスナップショットを期限切れにするかの
+   * 判定に、エンジンがデータへ付ける時刻と同じ基準を使うために使う。
+   *
+   * @internal 高レベル API の実装でだけ使う
+   */
+  async maintenanceClock(): Promise<MaintenanceClock> {
+    this.#ensureOpen();
+    const value = await this.#request({ type: "maintenanceClock" });
+    if (value.kind !== "maintenanceClock") {
+      throw new Error(`unexpected response: expected maintenanceClock, actual=${value.kind}`);
+    }
+    return value.clock;
+  }
+
+  /**
+   * 参照されなくなったセグメントを、確定済みの一覧から外して削除する
+   *
+   * 送信したパスのうち、削除できたものを返す。削除するファイルが存在しない場合は成功と
+   * して扱う。読み取り中の一覧がある間は削除せずに空の配列を返すが、一覧から外すのは
+   * 読み取り中の一覧があるかどうかによらない。削除できなかったパスは返さないため、
+   * 呼び出し側は次の保守で再試行する。
+   *
+   * @internal 高レベル API の実装でだけ使う
+   */
+  async reclaimFiles(paths: readonly string[]): Promise<readonly string[]> {
+    this.#ensureOpen();
+    // 一覧から外す対象も削除する対象もない場合は、ワーカーとの往復を省く
+    if (paths.length === 0) {
+      return [];
+    }
+    const value = await this.#request({ type: "reclaimFiles", paths });
+    if (value.kind !== "reclaimed") {
+      throw new Error(`unexpected response: expected reclaimed, actual=${value.kind}`);
+    }
+    return value.paths;
+  }
+
+  /**
+   * 確定済みの一覧に属さないファイルを削除する
+   *
+   * Puffin など、エンジンが管理しないファイルを回収するために使う。読み取り中の
+   * 一覧がある場合は削除せず、削除できたパスだけを返す。
+   *
+   * @internal 高レベル API の実装でだけ使う
+   */
+  async deleteFiles(paths: readonly string[]): Promise<readonly string[]> {
+    this.#ensureOpen();
+    if (paths.length === 0) {
+      return [];
+    }
+    const value = await this.#request({ type: "deleteFiles", paths });
+    if (value.kind !== "reclaimed") {
+      throw new Error(`unexpected response: expected reclaimed, actual=${value.kind}`);
+    }
+    return value.paths;
+  }
+
+  /** 確定済みのセグメントの一覧を取得する */
+  snapshot(): Promise<Snapshot> {
+    return this.#snapshot(true);
+  }
+
+  /**
+   * 読み取りリースを取らずに、現在の確定済みセグメントの一覧を取得する
+   *
+   * @internal カタログの切り替え中に、既に保持している読み取りリースの範囲で使う
+   */
+  snapshotWithoutLease(): Promise<Snapshot> {
+    return this.#snapshot(false);
+  }
+
+  /** 確定済みのセグメントの一覧を取得する。lease が true の場合は読み取りロックを取る */
+  async #snapshot(lease: boolean): Promise<Snapshot> {
+    this.#ensureOpen();
+    // 一覧を取得する前に読み取りロックを取る。取得中にコンパクションがファイルを
+    // 削除しないようにするためである
+    const release = lease ? await acquireReadLock(this.#snapshotLock) : undefined;
+    if (release !== undefined) {
+      this.#snapshotReleases.add(release);
+    }
+    try {
+      const value = await this.#request({ type: "snapshot" });
+      this.#ensureOpen();
+      if (value.kind !== "snapshot") {
+        throw new Error(`unexpected response: expected snapshot, actual=${value.kind}`);
+      }
+      // この一覧を通して得たセグメントだけにファイルの取得を許可する。
+      const paths = new Map<SegmentInfo, string>();
+      let closed = false;
+      const ensureOpen = (): void => {
+        this.#ensureOpen();
+        if (closed) {
+          throw new Error("snapshot is closed");
         }
-        // ディレクトリ名を再解決せず、元のストアを所有するワーカーに取得を依頼する
-        const reply = await this.#request({ type: "getFile", path });
-        ensureOpen();
-        if (reply.kind !== "file") {
-          throw new Error(`unexpected response: expected file, actual=${reply.kind}`);
-        }
-        return reply.file;
-      },
-      close(): Promise<void> {
-        closed = true;
-        paths.clear();
-        return Promise.resolve();
-      },
-    };
+      };
+      const segments: SegmentInfo[] = value.segments.map((segment) => {
+        const info: SegmentInfo = {
+          id: `${segment.table}/${segment.partitionStartMs}/${segment.sequence}-${segment.lastSequence}`,
+          path: segment.path,
+          table: segment.table,
+          partitionMs: segment.partitionMs,
+          partitionStartMs: segment.partitionStartMs,
+          sequence: segment.sequence,
+          lastSequence: segment.lastSequence,
+          bytes: segment.bytes,
+          rows: segment.rows,
+        };
+        paths.set(info, segment.path);
+        return info;
+      });
+      return {
+        segments,
+        getFile: async (segment: SegmentInfo): Promise<File> => {
+          ensureOpen();
+          const path = paths.get(segment);
+          if (path === undefined) {
+            throw new Error(`unknown segment: id=${JSON.stringify(segment.id)}`);
+          }
+          // ディレクトリ名を再解決せず、元のストアを所有するワーカーに取得を依頼する
+          const reply = await this.#request({ type: "getFile", path });
+          ensureOpen();
+          if (reply.kind !== "file") {
+            throw new Error(`unexpected response: expected file, actual=${reply.kind}`);
+          }
+          return reply.file;
+        },
+        close: async (): Promise<void> => {
+          if (closed) {
+            return;
+          }
+          closed = true;
+          paths.clear();
+          if (release !== undefined) {
+            this.#snapshotReleases.delete(release);
+            await release();
+          }
+        },
+      };
+    } catch (error) {
+      if (release !== undefined) {
+        this.#snapshotReleases.delete(release);
+        await release();
+      }
+      throw error;
+    }
   }
 
   /**
@@ -631,6 +942,11 @@ export class Store {
 
   /** ワーカーがこのタブを切り離すまで待つ */
   async #close(): Promise<void> {
+    // 閉じていない一覧の読み取りロックを解放する。一覧を閉じ忘れたままストアを閉じても、
+    // ほかのタブのコンパクションとリテンションを妨げないようにする
+    const releases = [...this.#snapshotReleases];
+    this.#snapshotReleases.clear();
+    await Promise.allSettled(releases.map((release) => release()));
     try {
       await this.#request({ type: "close" });
     } finally {
@@ -744,6 +1060,18 @@ export class Store {
           table: response.table,
           rows: response.rows,
           reason: response.reason,
+        });
+      } catch {
+        // 利用者のコールバックの例外は、ほかの処理を止めない
+      }
+      return;
+    }
+    if (response.type === "storageError") {
+      try {
+        this.onStorageError?.({
+          name: response.name,
+          message: response.message,
+          path: response.path,
         });
       } catch {
         // 利用者のコールバックの例外は、ほかの処理を止めない

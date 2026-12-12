@@ -12,6 +12,7 @@ use ake::notification::Notification;
 use ake::parquet::column::{Column, ColumnBatch, Values};
 use ake::parquet::reader::ParquetReader;
 use ake::parquet::schema::{DataType, Field, Schema};
+use std::collections::{BTreeMap, BTreeSet};
 
 use super::memory_storage::MemoryStorage;
 use super::{batch, complete_next, fail_next, notifications, ready_engine, schema};
@@ -74,12 +75,18 @@ fn read_values(storage: &MemoryStorage, path: &str) -> Vec<i64> {
 
 /// 確定済みのセグメントを 3 つ持つエンジンを作る。行数は順に 1、2、3 である。
 fn engine_with_three_segments() -> (Engine, MemoryStorage) {
+    let (engine, storage, _) = engine_with_three_segments_and_table();
+    (engine, storage)
+}
+
+/// 3 つのセグメントを持つエンジンと、そのテーブル ID を返す。
+fn engine_with_three_segments_and_table() -> (Engine, MemoryStorage, TableId) {
     let (mut engine, mut storage) = ready_engine(EngineConfig::new());
     let table = engine.create_table("clock", schema()).expect("作成できる");
     for rows in 1..=3 {
         seal_one(&mut engine, &mut storage, table, rows);
     }
-    (engine, storage)
+    (engine, storage, table)
 }
 
 /// コンパクションは、元のセグメントを順に読み、書き直したセグメントを公開してから、
@@ -486,6 +493,18 @@ fn segments_with_different_schemas_are_merged_separately() {
             "tables/clock/partition_ms=3600000/partition_start_ms=0/000002-000003.parquet",
         ]
     );
+    // まとめた出力と、スキーマの違う出力が隣り合うようになったため、1 回だけ試して組を記録する
+    assert_eq!(engine.compact(), Ok(true));
+    storage.run(&mut engine);
+    notifications(&mut engine);
+    assert_eq!(
+        sealed_paths(&engine),
+        [
+            "tables/clock/partition_ms=3600000/partition_start_ms=0/000000-000001.parquet",
+            "tables/clock/partition_ms=3600000/partition_start_ms=0/000002-000003.parquet",
+        ]
+    );
+    // 記録済みの組は選ばないため、次の呼び出しは何もしない
     assert_eq!(engine.compact(), Ok(false));
     assert_eq!(
         read_values(
@@ -663,4 +682,325 @@ fn automatic_compaction_does_not_rewrite_a_dominating_segment() {
         sealed_paths(&engine),
         ["tables/clock/partition_ms=3600000/partition_start_ms=0/000000-000002.parquet"]
     );
+}
+
+/// rewrite は元のセグメントを確定済みの一覧に残し、出力だけを追加する。
+///
+/// Iceberg のカタログを新しいスナップショットへ切り替えるまで、元のデータファイルを
+/// 読める状態に保つための経路である。
+#[test]
+fn rewrite_keeps_inputs_and_adds_output_without_deleting() {
+    let (mut engine, mut storage) = engine_with_three_segments();
+    let inputs = engine.segments().to_vec();
+    let merged = "tables/clock/partition_ms=3600000/partition_start_ms=0/000000-000002.parquet";
+
+    assert!(!engine.is_compacting());
+    assert_eq!(engine.rewrite(), Ok(true));
+    assert!(engine.is_compacting());
+    // 進行中は、もう 1 つ始めることはない
+    assert_eq!(engine.rewrite(), Ok(false));
+
+    storage.run(&mut engine);
+    assert!(!engine.is_compacting());
+
+    // 出力が先頭に入り、元のセグメントは一覧に残る
+    let sealed = sealed_paths(&engine);
+    assert_eq!(sealed.len(), 4);
+    assert_eq!(sealed[0], merged);
+    for (index, input) in inputs.iter().enumerate() {
+        assert_eq!(sealed[index + 1], input.path);
+        assert!(storage.files.contains_key(&input.path));
+    }
+    assert!(storage.files.contains_key(merged));
+
+    let completed = notifications(&mut engine);
+    assert_eq!(completed.len(), 1);
+    let Notification::CompactionCompleted { segment, replaced } = &completed[0] else {
+        panic!("コンパクションの完了通知ではない");
+    };
+    assert_eq!(segment.path, merged);
+    assert_eq!(replaced, &inputs);
+
+    // 元のセグメントを削除する操作は依頼していない
+    assert!(engine.poll_action().is_none());
+    // 行は、元のセグメントの順に、すべて残っている
+    assert_eq!(read_values(&storage, merged), [0, 0, 1, 0, 1, 2]);
+}
+
+/// 来歴付きの rewrite は、行 ID と最終更新 sequence を実体カラムとして書く。
+#[test]
+fn rewrite_with_lineage_writes_row_lineage_columns() {
+    let (mut engine, mut storage) = engine_with_three_segments();
+    let mut lineage = BTreeMap::new();
+    let mut tables = BTreeSet::new();
+    tables.insert(String::from("clock"));
+    let segments = engine.segments().to_vec();
+    assert_eq!(segments.len(), 3);
+    // 行数 1、2、3 のセグメントに、先頭行 ID 0、1、3 を割り当てる。
+    lineage.insert(segments[0].path.clone(), (0, 1));
+    lineage.insert(segments[1].path.clone(), (1, 2));
+    lineage.insert(segments[2].path.clone(), (3, 3));
+
+    assert_eq!(
+        engine.rewrite_tables_with_lineage(&tables, &lineage),
+        Ok(true)
+    );
+    storage.run(&mut engine);
+    assert!(!engine.is_compacting());
+
+    let merged = "tables/clock/partition_ms=3600000/partition_start_ms=0/000000-000002.parquet";
+    let bytes = storage.files.get(merged).expect("出力ファイルがある");
+    let reader = ParquetReader::new(bytes).expect("出力を読める");
+    // value、パーティション開始時刻、行 ID、最終更新 sequence の 4 カラムである。
+    assert_eq!(reader.schema().fields().len(), 4);
+    let batch = reader.read_row_group(0, 1024).expect("行を読める");
+    let Values::Int64(row_ids) = batch.columns()[2].values() else {
+        panic!("行 ID が INT64 ではない");
+    };
+    assert_eq!(row_ids, &[0, 1, 2, 3, 4, 5]);
+    let Values::Int64(last_updated) = batch.columns()[3].values() else {
+        panic!("最終更新 sequence が INT64 ではない");
+    };
+    assert_eq!(last_updated, &[1, 2, 2, 3, 3, 3]);
+}
+
+/// すでに実体カラムを持つ出力を再度まとめても、行ごとの来歴を引き継ぐ。
+#[test]
+fn rewrite_preserves_existing_row_lineage_columns() {
+    let (mut engine, mut storage, table) = engine_with_three_segments_and_table();
+    let inputs = engine.segments().to_vec();
+    let mut lineage = BTreeMap::new();
+    let mut tables = BTreeSet::new();
+    tables.insert(String::from("clock"));
+    lineage.insert(inputs[0].path.clone(), (0, 1));
+    lineage.insert(inputs[1].path.clone(), (1, 2));
+    lineage.insert(inputs[2].path.clone(), (3, 3));
+
+    assert_eq!(
+        engine.rewrite_tables_with_lineage(&tables, &lineage),
+        Ok(true)
+    );
+    storage.run(&mut engine);
+    let first_output = engine.segments()[0].path.clone();
+    assert_eq!(
+        engine.finalize(
+            &inputs
+                .iter()
+                .map(|input| input.path.clone())
+                .collect::<Vec<_>>()
+        ),
+        Ok(3)
+    );
+    storage.run(&mut engine);
+    notifications(&mut engine);
+
+    // 実体カラムを持たない追記を 1 つ加え、出力と一緒にまとめ直す
+    seal_one(&mut engine, &mut storage, table, 1);
+    let appended = engine
+        .segments()
+        .iter()
+        .find(|segment| segment.path != first_output)
+        .expect("追記したセグメントがある")
+        .path
+        .clone();
+    let mut lineage = BTreeMap::new();
+    lineage.insert(appended, (6, 4));
+    assert_eq!(
+        engine.rewrite_tables_with_lineage(&tables, &lineage),
+        Ok(true)
+    );
+    storage.run(&mut engine);
+
+    let output = engine.segments()[0].path.clone();
+    let bytes = storage.files.get(&output).expect("出力ファイルがある");
+    let reader = ParquetReader::new(bytes).expect("出力を読める");
+    let batch = reader.read_row_group(0, 1024).expect("行を読める");
+    let Values::Int64(row_ids) = batch.columns()[2].values() else {
+        panic!("行 ID が INT64 ではない");
+    };
+    assert_eq!(row_ids, &[0, 1, 2, 3, 4, 5, 6]);
+    let Values::Int64(last_updated) = batch.columns()[3].values() else {
+        panic!("最終更新 sequence が INT64 ではない");
+    };
+    assert_eq!(last_updated, &[1, 2, 2, 3, 3, 3, 4]);
+}
+
+/// rewrite_tables は、指定したテーブルのセグメントだけを書き換える。
+///
+/// Iceberg のカタログを更新できるのは、呼び出し側が登録しているテーブルだけである。
+/// 指定していないテーブルを書き換えると、カタログへ公開できない出力が残る。
+#[test]
+fn rewrite_tables_only_rewrites_the_named_tables() {
+    let (mut engine, mut storage) = ready_engine(EngineConfig::new());
+    let clock = engine.create_table("clock", schema()).expect("作成できる");
+    let audio = engine.create_table("audio", schema()).expect("作成できる");
+    for rows in 1..=3 {
+        seal_one(&mut engine, &mut storage, clock, rows);
+        seal_one(&mut engine, &mut storage, audio, rows);
+    }
+
+    let tables = std::collections::BTreeSet::from(["audio".to_string()]);
+    assert_eq!(engine.rewrite_tables(&tables), Ok(true));
+    storage.run(&mut engine);
+
+    // 指定した audio だけが書き換わり、clock のセグメントはそのまま残る
+    let sealed = sealed_paths(&engine);
+    assert_eq!(
+        sealed
+            .iter()
+            .filter(|path| path.contains("/clock/"))
+            .count(),
+        3
+    );
+    assert_eq!(
+        sealed
+            .iter()
+            .filter(|path| path.contains("/audio/"))
+            .count(),
+        // 出力 1 つと、rewrite が残した入力 3 つ
+        4
+    );
+    assert!(
+        sealed
+            .iter()
+            .any(|path| path.contains("/audio/") && path.contains("000000-000002"))
+    );
+}
+
+/// finalize は rewrite で残した元のセグメントを一覧から外し、削除を依頼する。
+#[test]
+fn finalize_removes_rewritten_inputs_after_publication() {
+    let (mut engine, mut storage) = engine_with_three_segments();
+    let inputs = engine.segments().to_vec();
+    let merged = "tables/clock/partition_ms=3600000/partition_start_ms=0/000000-000002.parquet";
+
+    assert_eq!(engine.rewrite(), Ok(true));
+    storage.run(&mut engine);
+    notifications(&mut engine);
+    assert_eq!(sealed_paths(&engine).len(), 4);
+
+    let paths = inputs
+        .iter()
+        .map(|segment| segment.path.clone())
+        .collect::<Vec<_>>();
+    assert_eq!(engine.finalize(&paths), Ok(3));
+    assert_eq!(sealed_paths(&engine), [merged]);
+    assert!(storage.files.contains_key(merged));
+
+    for input in &inputs {
+        let action = complete_next(&mut engine, &mut storage);
+        assert!(matches!(&action, Action::Delete { path, .. } if *path == input.path));
+    }
+    assert!(engine.poll_action().is_none());
+    for input in &inputs {
+        assert!(!storage.files.contains_key(&input.path));
+    }
+    assert!(storage.files.contains_key(merged));
+}
+
+/// コンパクションの進行中は、セグメントを一覧から外せない。
+///
+/// 入力を先に外すと、完了したときに出力を元の位置へ戻せず、エンジンが壊れる。
+#[test]
+fn remove_sealed_and_finalize_fail_while_compacting() {
+    let (mut engine, mut storage) = engine_with_three_segments();
+    let inputs = engine.segments().to_vec();
+    let paths = inputs
+        .iter()
+        .map(|segment| segment.path.clone())
+        .collect::<Vec<_>>();
+
+    assert_eq!(engine.rewrite(), Ok(true));
+    assert!(engine.is_compacting());
+    // 進行中は、どちらの操作もエラーになる
+    assert_eq!(
+        engine.remove_sealed(&paths),
+        Err(Error::CompactionInProgress)
+    );
+    assert_eq!(engine.finalize(&paths), Err(Error::CompactionInProgress));
+    // 一覧は変わっていない
+    assert_eq!(engine.segments().len(), 3);
+
+    // 完了すれば、外せる
+    storage.run(&mut engine);
+    notifications(&mut engine);
+    assert!(!engine.is_compacting());
+    assert_eq!(engine.finalize(&paths), Ok(3));
+    assert_eq!(engine.segments().len(), 1);
+}
+
+/// rewrite の出力を公開し、入力を一覧から外してから再起動しても、行は失われない。
+///
+/// Iceberg のカタログを新しいスナップショットへ切り替えた後、古いバージョンが参照しなく
+/// なった入力を removeSealed で外す。次に起動すると、置き換え済みの入力のファイルが
+/// 片付き、出力だけが残る。
+#[test]
+fn rewrite_remove_sealed_and_restart_keep_rows() {
+    let (mut engine, mut storage) = engine_with_three_segments();
+    let inputs = engine.segments().to_vec();
+    let merged = "tables/clock/partition_ms=3600000/partition_start_ms=0/000000-000002.parquet";
+
+    assert_eq!(engine.rewrite(), Ok(true));
+    storage.run(&mut engine);
+    notifications(&mut engine);
+
+    // 出力を公開した後、入力を一覧から外す。ファイルはまだ残っている
+    let input_paths = inputs
+        .iter()
+        .map(|segment| segment.path.clone())
+        .collect::<Vec<_>>();
+    assert_eq!(engine.remove_sealed(&input_paths), Ok(3));
+    assert_eq!(sealed_paths(&engine), [merged]);
+    assert_eq!(read_values(&storage, merged), [0, 0, 1, 0, 1, 2]);
+    for input in &inputs {
+        assert!(storage.files.contains_key(&input.path));
+    }
+
+    // 再起動すると、置き換え済みの入力が片付き、出力だけが残る
+    let mut restarted = Engine::new(EngineConfig::new()).expect("設定は正しい");
+    storage.run(&mut restarted);
+    assert_eq!(
+        notifications(&mut restarted),
+        vec![Notification::Ready {
+            deleted_incomplete_segments: 0,
+            // 一覧から外した入力も、ファイルとしては残っているため片付ける
+            deleted_superseded_segments: 3,
+            expiry_candidate_partitions: 0,
+            expiry_candidate_segments: 0,
+            expiry_candidate_bytes: 0,
+        }]
+    );
+    assert_eq!(sealed_paths(&restarted), [merged]);
+    for input in &inputs {
+        assert!(!storage.files.contains_key(&input.path));
+    }
+    assert_eq!(read_values(&storage, merged), [0, 0, 1, 0, 1, 2]);
+}
+
+/// 1 回目の rewrite の入力を、2 回目の rewrite が選ばない。
+///
+/// 入力を一覧に残したまま同じ範囲を選ぶと、同じ出力パスを作り直すことになる。
+#[test]
+fn rewrite_does_not_select_superseded_inputs() {
+    let (mut engine, mut storage) = engine_with_three_segments();
+    // 1 回目の rewrite は、3 つの入力を 1 つにまとめる
+    assert_eq!(engine.rewrite(), Ok(true));
+    storage.run(&mut engine);
+    notifications(&mut engine);
+
+    // 入力は一覧に残り、出力に範囲を包含されている
+    assert_eq!(engine.segments().len(), 4);
+    let before: Vec<String> = sealed_paths(&engine)
+        .into_iter()
+        .map(String::from)
+        .collect();
+    assert!(before[0].contains("000000-000002"));
+
+    // 2 回目の rewrite は、包含されている入力を選ばない
+    assert_eq!(engine.rewrite(), Ok(false));
+    let after: Vec<String> = sealed_paths(&engine)
+        .into_iter()
+        .map(String::from)
+        .collect();
+    assert_eq!(after, before);
 }

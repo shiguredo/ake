@@ -1,0 +1,646 @@
+//! Iceberg v3 のスナップショット生成とスキーマ照合を JavaScript へ公開する。
+
+use std::collections::BTreeMap;
+use std::mem;
+
+use ake::iceberg::manifest::ColumnStatistics;
+use ake::iceberg::metadata::{MetadataLogEntry, SnapshotHistoryEntry, read_history, read_previous};
+use ake::iceberg::{
+    DeleteFileInput, FileOrigin, FileTotals, Operation, PreviousManifestEntry, SnapshotArtifacts,
+    SnapshotFile, SnapshotInput, build_snapshot,
+};
+use ake::parquet::schema::{DataType, Field, Schema};
+use nojson::{JsonParseError, RawJson, RawJsonValue};
+use wasm_bindgen::JsError;
+use wasm_bindgen::prelude::wasm_bindgen;
+
+use crate::engine::js_error;
+
+/// 生成した 3 ファイルを、Wasm のメモリから取り出すための値。
+#[wasm_bindgen]
+pub struct IcebergArtifacts(SnapshotArtifacts);
+
+#[wasm_bindgen]
+impl IcebergArtifacts {
+    /// テーブル、metadata.json、manifest list、manifest の場所をこの順に返す。
+    pub fn paths(&self) -> Vec<String> {
+        vec![
+            self.0.table_path.clone(),
+            self.0.metadata_path.clone(),
+            self.0.manifest_list_path.clone(),
+            self.0.manifest_path.clone(),
+        ]
+    }
+
+    /// metadata.json の内容を取り出す。
+    #[wasm_bindgen(js_name = takeMetadata)]
+    pub fn take_metadata(&mut self) -> Vec<u8> {
+        mem::take(&mut self.0.metadata)
+    }
+
+    /// manifest list の内容を取り出す。
+    #[wasm_bindgen(js_name = takeManifestList)]
+    pub fn take_manifest_list(&mut self) -> Vec<u8> {
+        mem::take(&mut self.0.manifest_list)
+    }
+
+    /// manifest の内容を取り出す。
+    #[wasm_bindgen(js_name = takeManifest)]
+    pub fn take_manifest(&mut self) -> Vec<u8> {
+        mem::take(&mut self.0.manifest)
+    }
+
+    /// manifest list が参照する manifest のパスを、並び順に返す。
+    #[wasm_bindgen(js_name = manifestPaths)]
+    pub fn manifest_paths(&self) -> Vec<String> {
+        self.0
+            .manifest_entries
+            .iter()
+            .map(|entry| entry.manifest_path.clone())
+            .collect()
+    }
+
+    /// この版の manifest list のエントリーを、JSON のテキストで返す。
+    ///
+    /// 次の版の生成に渡すことで、前の版の manifest を引き継ぐ。
+    pub fn manifests(&self) -> String {
+        nojson::array(|a| {
+            for entry in &self.0.manifest_entries {
+                a.element(nojson::object(|o| {
+                    o.member("content", entry.content)?;
+                    o.member("manifestPath", entry.manifest_path.as_str())?;
+                    o.member("manifestLength", entry.manifest_length.to_string())?;
+                    o.member("sequenceNumber", entry.sequence_number.to_string())?;
+                    o.member("addedSnapshotId", entry.added_snapshot_id.to_string())?;
+                    o.member("addedDataFiles", entry.added_data_files)?;
+                    o.member("existingDataFiles", entry.existing_data_files)?;
+                    o.member("deletedDataFiles", entry.deleted_data_files)?;
+                    o.member("addedRows", entry.added_rows.to_string())?;
+                    o.member("existingRows", entry.existing_rows.to_string())?;
+                    o.member("deletedRows", entry.deleted_rows.to_string())?;
+                    o.member("minSequenceNumber", entry.min_sequence_number.to_string())?;
+                    if let Some(first_row_id) = entry.first_row_id {
+                        o.member("firstRowId", first_row_id.to_string())?;
+                    }
+                    if let Some((minimum, maximum)) = entry.partition_bounds {
+                        o.member("partitionStartMs", minimum.to_string())?;
+                        o.member("partitionEndMs", maximum.to_string())?;
+                    }
+                    Ok(())
+                }))?;
+            }
+            Ok(())
+        })
+        .to_string()
+    }
+
+    /// 削除 manifest の場所を返す。削除ベクターが無い場合は `undefined` を返す。
+    #[wasm_bindgen(js_name = deleteManifestPath)]
+    pub fn delete_manifest_path(&self) -> Option<String> {
+        self.0.delete_manifest_path.clone()
+    }
+
+    /// 削除 manifest の内容を取り出す。
+    #[wasm_bindgen(js_name = takeDeleteManifest)]
+    pub fn take_delete_manifest(&mut self) -> Vec<u8> {
+        mem::take(&mut self.0.delete_manifest)
+    }
+
+    /// 残るファイルごとに、先頭の行 ID、追加時のスナップショット ID、sequence number を返す。
+    #[wasm_bindgen(js_name = takeFileOrigins)]
+    pub fn take_file_origins(&mut self) -> Vec<i64> {
+        mem::take(&mut self.0.origins)
+            .into_iter()
+            .flat_map(|origin| {
+                [
+                    origin.first_row_id.unwrap_or(-1),
+                    origin.snapshot_id,
+                    origin.sequence_number,
+                ]
+            })
+            .collect()
+    }
+}
+
+/// 保持する版と確定済みファイルの情報から、Iceberg のスナップショットを生成する。
+///
+/// `request` は境界用の JSON。ファイルのサイズ・行数・行 ID・カラム統計の 64 bit 整数は
+/// 10 進文字列で受ける。`sync` は manifest と manifest list に使う 32 バイトである。
+/// 不正な入力や Iceberg v3 以外のメタデータを受けたときは例外を投げる。
+#[wasm_bindgen(js_name = icebergSnapshot)]
+pub fn iceberg_snapshot(request: &str, sync: &[u8]) -> Result<IcebergArtifacts, JsError> {
+    encode_snapshot(request, sync)
+        .map(IcebergArtifacts)
+        .map_err(js_error)
+}
+
+/// カタログにある Iceberg のスキーマと、登録する Parquet のカラム定義を照合する。
+///
+/// `definitions` はカラム定義の配列を含む JSON である。不正な入力は例外にする。
+#[wasm_bindgen(js_name = icebergSchemaMatches)]
+pub fn iceberg_schema_matches(metadata: &str, definitions: &str) -> Result<bool, JsError> {
+    let stored = read_previous(metadata).map_err(js_error)?;
+    let definitions = RawJson::parse(definitions).map_err(js_error)?;
+    Ok(stored.fields == parse_fields(definitions.value()).map_err(js_error)?)
+}
+
+type JsonValue<'text, 'raw> = RawJsonValue<'text, 'raw>;
+
+fn get<'text, 'raw, Output: TryFrom<JsonValue<'text, 'raw>, Error = JsonParseError>>(
+    object: JsonValue<'text, 'raw>,
+    key: &str,
+) -> Result<Output, JsonParseError> {
+    object.to_member(key)?.required()?.try_into()
+}
+
+fn optional<'text, 'raw, Output: TryFrom<JsonValue<'text, 'raw>, Error = JsonParseError>>(
+    object: JsonValue<'text, 'raw>,
+    key: &str,
+) -> Result<Option<Output>, JsonParseError> {
+    object
+        .to_member(key)?
+        .optional()
+        .map(Output::try_from)
+        .transpose()
+}
+
+/// オブジェクトから必須の項目を、JSON の値のまま取り出す。
+fn member<'text, 'raw>(
+    object: JsonValue<'text, 'raw>,
+    key: &str,
+) -> Result<JsonValue<'text, 'raw>, JsonParseError> {
+    object.to_member(key)?.required()
+}
+
+fn parse_fields(input: JsonValue<'_, '_>) -> Result<Vec<Field>, String> {
+    let mut fields = Vec::new();
+    for column in input.to_array().map_err(text_error)? {
+        let name: String = get(column, "name").map_err(text_error)?;
+        let kind: String = get(column, "type").map_err(text_error)?;
+        let nullable = get(column, "nullable").map_err(text_error)?;
+        let data_type = match kind.as_str() {
+            "boolean" => DataType::Boolean,
+            "int32" => DataType::Int32,
+            "int64" => DataType::Int64,
+            "float32" => DataType::Float32,
+            "float64" => DataType::Float64,
+            "binary" => DataType::Binary,
+            "string" => DataType::String,
+            "timestamp" => DataType::Timestamp,
+            "variant" => DataType::Variant,
+            _ => return Err(format!("unsupported iceberg column type: type={kind}")),
+        };
+        fields.push(if nullable {
+            Field::nullable(name, data_type)
+        } else {
+            Field::new(name, data_type)
+        });
+    }
+    let schema = Schema::new(fields).map_err(text_error)?;
+    Ok(schema.fields().to_vec())
+}
+
+fn text_error(error: impl std::fmt::Display) -> String {
+    error.to_string()
+}
+
+fn parse_long(value: &str, field: &str) -> Result<i64, String> {
+    value
+        .parse::<i64>()
+        .map_err(|_| format!("invalid iceberg long: field={field}, value={value}"))
+}
+
+fn long(object: JsonValue<'_, '_>, key: &str) -> Result<i64, String> {
+    let value: String = get(object, key).map_err(text_error)?;
+    parse_long(&value, key)
+}
+
+fn optional_long(object: JsonValue<'_, '_>, key: &str) -> Result<Option<i64>, String> {
+    optional::<String>(object, key)
+        .map_err(text_error)?
+        .map(|value| parse_long(&value, key))
+        .transpose()
+}
+
+fn hex_bytes(value: &str) -> Result<Vec<u8>, String> {
+    if !value.len().is_multiple_of(2) {
+        return Err(String::from(
+            "invalid hexadecimal iceberg column statistics",
+        ));
+    }
+    value
+        .as_bytes()
+        .chunks_exact(2)
+        .map(|pair| {
+            std::str::from_utf8(pair)
+                .ok()
+                .and_then(|digits| u8::from_str_radix(digits, 16).ok())
+                .ok_or_else(|| String::from("invalid hexadecimal iceberg column statistics"))
+        })
+        .collect()
+}
+
+fn statistics_map<Value>(
+    input: JsonValue<'_, '_>,
+    key: &str,
+    parse: impl Fn(&str) -> Result<Value, String>,
+) -> Result<BTreeMap<i32, Value>, String> {
+    let mapping = optional::<BTreeMap<String, String>>(input, key)
+        .map_err(text_error)?
+        .unwrap_or_default();
+    mapping
+        .into_iter()
+        .map(|(name, value)| {
+            let id = name.parse::<i32>().map_err(text_error)?;
+            Ok((id, parse(&value)?))
+        })
+        .collect()
+}
+
+fn parse_statistics(input: JsonValue<'_, '_>) -> Result<ColumnStatistics, String> {
+    Ok(ColumnStatistics {
+        column_sizes: statistics_map(input, "columnSizes", |value| {
+            parse_long(value, "columnSizes")
+        })?,
+        value_counts: statistics_map(input, "valueCounts", |value| {
+            parse_long(value, "valueCounts")
+        })?,
+        null_value_counts: statistics_map(input, "nullValueCounts", |value| {
+            parse_long(value, "nullValueCounts")
+        })?,
+        lower_bounds: statistics_map(input, "lowerBounds", hex_bytes)?,
+        upper_bounds: statistics_map(input, "upperBounds", hex_bytes)?,
+    })
+}
+
+/// 前の manifest list から引き継ぐ manifest 1 つ分の入力。
+#[derive(Debug)]
+struct PreviousManifestInput {
+    content: i32,
+    manifest_path: String,
+    manifest_length: i64,
+    sequence_number: i64,
+    added_snapshot_id: i64,
+    added_data_files: i32,
+    existing_data_files: i32,
+    deleted_data_files: i32,
+    added_rows: i64,
+    existing_rows: i64,
+    deleted_rows: i64,
+    min_sequence_number: i64,
+    first_row_id: Option<i64>,
+    partition_bounds: Option<(i64, i64)>,
+}
+
+impl PreviousManifestInput {
+    fn parse(input: JsonValue<'_, '_>) -> Result<Self, String> {
+        Ok(Self {
+            content: get(input, "content").map_err(text_error)?,
+            manifest_path: get(input, "manifestPath").map_err(text_error)?,
+            manifest_length: long(input, "manifestLength")?,
+            sequence_number: long(input, "sequenceNumber")?,
+            added_snapshot_id: long(input, "addedSnapshotId")?,
+            added_data_files: get(input, "addedDataFiles").map_err(text_error)?,
+            existing_data_files: get(input, "existingDataFiles").map_err(text_error)?,
+            deleted_data_files: get(input, "deletedDataFiles").map_err(text_error)?,
+            added_rows: long(input, "addedRows")?,
+            existing_rows: long(input, "existingRows")?,
+            deleted_rows: long(input, "deletedRows")?,
+            min_sequence_number: long(input, "minSequenceNumber")?,
+            first_row_id: optional_long(input, "firstRowId")?,
+            partition_bounds: match (
+                optional_long(input, "partitionStartMs")?,
+                optional_long(input, "partitionEndMs")?,
+            ) {
+                (Some(minimum), Some(maximum)) => Some((minimum, maximum)),
+                _ => None,
+            },
+        })
+    }
+
+    fn as_entry(&self) -> PreviousManifestEntry<'_> {
+        PreviousManifestEntry {
+            content: self.content,
+            manifest_path: &self.manifest_path,
+            manifest_length: self.manifest_length,
+            sequence_number: self.sequence_number,
+            added_snapshot_id: self.added_snapshot_id,
+            added_data_files: self.added_data_files,
+            existing_data_files: self.existing_data_files,
+            deleted_data_files: self.deleted_data_files,
+            added_rows: self.added_rows,
+            existing_rows: self.existing_rows,
+            deleted_rows: self.deleted_rows,
+            min_sequence_number: self.min_sequence_number,
+            first_row_id: self.first_row_id,
+            partition_bounds: self.partition_bounds,
+        }
+    }
+}
+
+#[derive(Debug)]
+struct FileInput {
+    relative_path: String,
+    size_in_bytes: i64,
+    record_count: i64,
+    origin: Option<FileOrigin>,
+    deleted: bool,
+    rewritten: bool,
+    statistics: Option<ColumnStatistics>,
+    split_offsets: Vec<i64>,
+}
+
+impl FileInput {
+    fn parse(input: JsonValue<'_, '_>, fallback: Option<FileOrigin>) -> Result<Self, String> {
+        let snapshot_id = optional(input, "addedSnapshotId").map_err(text_error)?;
+        let sequence_number = optional(input, "dataSequenceNumber").map_err(text_error)?;
+        let first_row_id = optional_long(input, "firstRowId")?;
+        let origin = snapshot_id
+            .or(fallback.map(|file| file.snapshot_id))
+            .zip(sequence_number.or(fallback.map(|file| file.sequence_number)))
+            .map(|(snapshot_id, sequence_number)| FileOrigin {
+                snapshot_id,
+                sequence_number,
+                first_row_id,
+            });
+        Ok(Self {
+            relative_path: get(input, "relativePath").map_err(text_error)?,
+            size_in_bytes: long(input, "sizeInBytes")?,
+            record_count: long(input, "recordCount")?,
+            origin,
+            deleted: optional(input, "deleted")
+                .map_err(text_error)?
+                .unwrap_or(false),
+            rewritten: optional(input, "rewritten")
+                .map_err(text_error)?
+                .unwrap_or(false),
+            statistics: input
+                .to_member("statistics")
+                .map_err(text_error)?
+                .optional()
+                .map(parse_statistics)
+                .transpose()?,
+            split_offsets: optional::<Vec<String>>(input, "splitOffsets")
+                .map_err(text_error)?
+                .unwrap_or_default()
+                .iter()
+                .map(|value| parse_long(value, "splitOffsets"))
+                .collect::<Result<Vec<_>, _>>()?,
+        })
+    }
+
+    fn as_snapshot_file(&self) -> SnapshotFile<'_> {
+        SnapshotFile {
+            relative_path: &self.relative_path,
+            size_in_bytes: self.size_in_bytes,
+            record_count: self.record_count,
+            origin: self.origin,
+            deleted: self.deleted,
+            rewritten: self.rewritten,
+            statistics: self.statistics.as_ref(),
+            split_offsets: if self.split_offsets.is_empty() {
+                None
+            } else {
+                Some(&self.split_offsets)
+            },
+        }
+    }
+}
+
+fn parse_history(entry: JsonValue<'_, '_>) -> Result<SnapshotHistoryEntry, JsonParseError> {
+    Ok(SnapshotHistoryEntry {
+        snapshot_id: get(entry, "snapshotId")?,
+        parent_snapshot_id: optional(entry, "parentSnapshotId")?,
+        sequence_number: get(entry, "sequenceNumber")?,
+        timestamp_ms: get(entry, "timestampMs")?,
+        manifest_list_path: get(entry, "manifestListPath")?,
+        first_row_id: optional(entry, "firstRowId")?.unwrap_or(0),
+        added_rows: optional(entry, "addedRows")?.unwrap_or(0),
+        summary: get(entry, "summary")?,
+        schema_id: optional(entry, "schemaId")?.unwrap_or(0),
+        schema_fields: Vec::new(),
+    })
+}
+
+fn parse_log(entry: JsonValue<'_, '_>) -> Result<MetadataLogEntry, JsonParseError> {
+    Ok(MetadataLogEntry {
+        timestamp_ms: get(entry, "timestampMs")?,
+        metadata_path: get(entry, "metadataPath")?,
+    })
+}
+
+fn encode_snapshot(request: &str, sync: &[u8]) -> Result<SnapshotArtifacts, String> {
+    let (manifest_sync, manifest_list_sync) = sync
+        .split_at_checked(16)
+        .ok_or("iceberg sync markers must be 32 bytes")?;
+    let sync_markers = [
+        manifest_sync.try_into().map_err(text_error)?,
+        manifest_list_sync.try_into().map_err(text_error)?,
+    ];
+    let json = RawJson::parse(request).map_err(text_error)?;
+    let input = json.value();
+    let previous_manifests_text: String = optional::<String>(input, "previousManifests")
+        .map_err(text_error)?
+        .unwrap_or_else(|| String::from("[]"));
+    let previous_manifests_json = RawJson::parse(&previous_manifests_text).map_err(text_error)?;
+    let previous_manifests: Vec<PreviousManifestInput> = previous_manifests_json
+        .value()
+        .to_array()
+        .map_err(text_error)?
+        .map(PreviousManifestInput::parse)
+        .collect::<Result<Vec<_>, String>>()?;
+    let previous_entries: Vec<PreviousManifestEntry<'_>> = previous_manifests
+        .iter()
+        .map(PreviousManifestInput::as_entry)
+        .collect();
+    // metadata.json の properties に書く、名前の対応表以外の値を読む
+    let properties_text: String = optional::<String>(input, "properties")
+        .map_err(text_error)?
+        .unwrap_or_else(|| String::from("{}"));
+    let properties_json = RawJson::parse(&properties_text).map_err(text_error)?;
+    let mut properties: Vec<(String, String)> = Vec::new();
+    for (name, value) in properties_json.value().to_object().map_err(text_error)? {
+        // キーと値は、どちらも引用符を外した文字列として読む
+        properties.push((
+            name.as_string_str().map_err(text_error)?.to_string(),
+            value.as_string_str().map_err(text_error)?.to_string(),
+        ));
+    }
+    let property_pairs: Vec<(&str, &str)> = properties
+        .iter()
+        .map(|(name, value)| (name.as_str(), value.as_str()))
+        .collect();
+    let operation: String = get(input, "operation").map_err(text_error)?;
+    let operation = match operation.as_str() {
+        "append" => Operation::Append,
+        "replace" => Operation::Replace,
+        "delete" => Operation::Delete,
+        _ => {
+            return Err(format!(
+                "unsupported iceberg snapshot operation: operation={operation}"
+            ));
+        }
+    };
+    let version: i64 = get(input, "version").map_err(text_error)?;
+    let mut timestamp_ms: i64 = get(input, "timestampMs").map_err(text_error)?;
+    let previous = optional::<String>(input, "previousMetadata")
+        .map_err(text_error)?
+        .as_deref()
+        .map(read_previous)
+        .transpose()?;
+    let parent_snapshot_id = previous.as_ref().map(|previous| previous.snapshot_id);
+    let (fields, table_uuid, next_row_id, fallback) = if let Some(previous) = previous {
+        timestamp_ms = timestamp_ms.max(previous.timestamp_ms);
+        let fallback = if operation == Operation::Delete {
+            Some(FileOrigin {
+                snapshot_id: previous.snapshot_id,
+                sequence_number: version.checked_sub(1).ok_or("invalid iceberg version")?,
+                first_row_id: None,
+            })
+        } else {
+            None
+        };
+        // 保持期間の処理では、すでにカタログにあるスキーマを使う。
+        let fields = if operation == Operation::Delete {
+            previous.fields
+        } else {
+            let fields = parse_fields(member(input, "fields").map_err(text_error)?)?;
+            if fields != previous.fields
+                && (operation != Operation::Replace || !fields_extend(&previous.fields, &fields))
+            {
+                return Err(String::from(
+                    "iceberg schema does not match the previous snapshot",
+                ));
+            }
+            fields
+        };
+        (fields, previous.table_uuid, previous.next_row_id, fallback)
+    } else {
+        (
+            parse_fields(member(input, "fields").map_err(text_error)?)?,
+            get(input, "tableUuid").map_err(text_error)?,
+            optional_long(input, "nextRowId")?.unwrap_or(0),
+            None,
+        )
+    };
+    let files: Vec<FileInput> = get::<Vec<JsonValue<'_, '_>>>(input, "files")
+        .map_err(text_error)?
+        .into_iter()
+        .map(|file| FileInput::parse(file, fallback))
+        .collect::<Result<_, _>>()?;
+    let files: Vec<_> = files.iter().map(FileInput::as_snapshot_file).collect();
+    let mut history = Vec::new();
+    let mut metadata_log = Vec::new();
+    for entry in optional::<Vec<JsonValue<'_, '_>>>(input, "history")
+        .map_err(text_error)?
+        .unwrap_or_default()
+    {
+        history.push(parse_history(entry).map_err(text_error)?);
+    }
+    for entry in optional::<Vec<JsonValue<'_, '_>>>(input, "metadataLog")
+        .map_err(text_error)?
+        .unwrap_or_default()
+    {
+        metadata_log.push(parse_log(entry).map_err(text_error)?);
+    }
+    for entry in optional::<Vec<JsonValue<'_, '_>>>(input, "retainedVersions")
+        .map_err(text_error)?
+        .unwrap_or_default()
+    {
+        let metadata: String = get(entry, "metadata").map_err(text_error)?;
+        let manifest_list_path: String = get(entry, "manifestListPath").map_err(text_error)?;
+        let metadata_path: String = get(entry, "metadataPath").map_err(text_error)?;
+        let (snapshot, log) = read_history(&metadata, &manifest_list_path, &metadata_path)?;
+        history.push(snapshot);
+        metadata_log.push(log);
+    }
+    let replaced =
+        if let Some(replaced) = input.to_member("replaced").map_err(text_error)?.optional() {
+            FileTotals {
+                files: get(replaced, "fileCount").map_err(text_error)?,
+                rows: long(replaced, "rowCount")?,
+                bytes: long(replaced, "fileSize")?,
+            }
+        } else {
+            FileTotals::default()
+        };
+    struct DeleteFileJson {
+        relative_path: String,
+        size_in_bytes: i64,
+        referenced_data_file: String,
+        content_offset: i64,
+        content_size_in_bytes: i64,
+        cardinality: i64,
+        partition_start_ms: i64,
+        origin: Option<FileOrigin>,
+    }
+    let delete_inputs: Vec<DeleteFileJson> =
+        optional::<Vec<JsonValue<'_, '_>>>(input, "deleteFiles")
+            .map_err(text_error)?
+            .unwrap_or_default()
+            .into_iter()
+            .map(|file| {
+                Ok(DeleteFileJson {
+                    relative_path: get(file, "relativePath").map_err(text_error)?,
+                    size_in_bytes: long(file, "sizeInBytes")?,
+                    referenced_data_file: get(file, "referencedDataFile").map_err(text_error)?,
+                    content_offset: long(file, "contentOffset")?,
+                    content_size_in_bytes: long(file, "contentSizeInBytes")?,
+                    cardinality: long(file, "cardinality")?,
+                    partition_start_ms: long(file, "partitionStartMs")?,
+                    origin: optional_long(file, "addedSnapshotId")?
+                        .zip(optional_long(file, "dataSequenceNumber")?)
+                        .map(|(snapshot_id, sequence_number)| FileOrigin {
+                            snapshot_id,
+                            sequence_number,
+                            first_row_id: None,
+                        }),
+                })
+            })
+            .collect::<Result<_, String>>()?;
+    let delete_files: Vec<DeleteFileInput<'_>> = delete_inputs
+        .iter()
+        .map(|file| DeleteFileInput {
+            relative_path: &file.relative_path,
+            size_in_bytes: file.size_in_bytes,
+            referenced_data_file: &file.referenced_data_file,
+            content_offset: file.content_offset,
+            content_size_in_bytes: file.content_size_in_bytes,
+            cardinality: file.cardinality,
+            partition_start_ms: file.partition_start_ms,
+            origin: file.origin,
+        })
+        .collect();
+    let store_path: String = get(input, "storePath").map_err(text_error)?;
+    let table: String = get(input, "table").map_err(text_error)?;
+    build_snapshot(&SnapshotInput {
+        store_path: &store_path,
+        table: &table,
+        table_uuid: &table_uuid,
+        snapshot_id: get(input, "snapshotId").map_err(text_error)?,
+        parent_snapshot_id,
+        version,
+        timestamp_ms,
+        fields: &fields,
+        operation,
+        next_row_id,
+        files: &files,
+        replaced,
+        previous_manifests: &previous_entries,
+        properties: &property_pairs,
+        delete_files: &delete_files,
+        history: &history,
+        metadata_log: &metadata_log,
+        sync_markers,
+    })
+}
+
+/// スキーマが、既存のカラムを変えずに末尾へ追加する形になっているかどうかを返す。
+fn fields_extend(previous: &[Field], next: &[Field]) -> bool {
+    previous.len() < next.len()
+        && previous.iter().zip(next).all(|(old, new)| {
+            old.name() == new.name()
+                && old.data_type() == new.data_type()
+                && old.is_nullable() == new.is_nullable()
+        })
+}

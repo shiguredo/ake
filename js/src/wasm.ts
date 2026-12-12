@@ -94,6 +94,13 @@ export interface EngineOptions {
   readonly compression: Compression;
   /** ローグループ単位のカラム統計情報を生成するかどうか */
   readonly statistics: boolean;
+  /**
+   * 起動時の復旧で、置き換え済みのセグメントを削除せずに一覧へ残すかどうか
+   *
+   * Iceberg のカタログのように、外の索引が過去のスナップショットのファイルを参照する
+   * 場合は真にする。省略した場合は偽であり、復旧で削除する。
+   */
+  readonly keepSupersededSegments?: boolean;
 }
 
 /** エンジンが依頼する I/O 操作 */
@@ -406,6 +413,7 @@ export class AkeEngine {
           tables.map(([name]) => name),
           Float64Array.from(tables, ([, age]) => age),
           retention?.maxAgeMs,
+          options.keepSupersededSegments ?? false,
         ),
     );
     return new AkeEngine(engine, onPanic);
@@ -442,6 +450,18 @@ export class AkeEngine {
     });
   }
 
+  /** テーブルのスキーマを、末尾へのカラム追加で広げる */
+  alterTable(table: number, fields: readonly FieldDefinition[]): void {
+    call(() => {
+      const engine = this.#engine;
+      engine.schemaClear();
+      for (const field of fields) {
+        engine.schemaAdd(field.name, COLUMN_TYPES[field.type], field.nullable);
+      }
+      engine.alterTable(table);
+    });
+  }
+
   /**
    * 起動時と同じ時計の単調時刻で、テーブルに行を追加する
    *
@@ -475,7 +495,12 @@ export class AkeEngine {
    *
    * `payload` は、テキストの全体を入れる VARIANT のカラムの名前である。
    */
-  createJsonTable(name: string, columns: readonly JsonColumnDefinition[], payload: string): number {
+  createJsonTable(
+    name: string,
+    columns: readonly JsonColumnDefinition[],
+    payload: string,
+    shredded: readonly string[],
+  ): number {
     return call(() => {
       const engine = this.#engine;
       engine.jsonMappingClear();
@@ -486,6 +511,9 @@ export class AkeEngine {
           JSON_COLUMN_TYPES[column.type],
           column.nullable,
         );
+      }
+      for (const key of shredded) {
+        engine.jsonShreddingAdd(key);
       }
       return engine.createJsonTable(name, payload);
     });
@@ -747,6 +775,51 @@ export class AkeEngine {
     return call(() => this.#engine.compact());
   }
 
+  /** 入力を残したまま、小さなセグメントをまとめて書き直す */
+  rewrite(
+    tables?: readonly string[],
+    lineage?: Readonly<Record<string, readonly [string, string]>>,
+  ): boolean {
+    return call(() =>
+      this.#engine.rewrite(
+        tables === undefined ? undefined : [...tables],
+        lineage === undefined ? undefined : JSON.stringify(lineage),
+      ),
+    );
+  }
+
+  /** 指定したセグメントを、指定したスキーマで書き直す */
+  rewriteSegments(
+    table: number,
+    paths: readonly string[],
+    fields: readonly FieldDefinition[],
+    defaults: Readonly<Record<string, string>>,
+    lineage: Readonly<Record<string, readonly [string, string]>>,
+  ): boolean {
+    return call(() => {
+      const engine = this.#engine;
+      engine.schemaClear();
+      for (const field of fields) {
+        engine.schemaAdd(field.name, COLUMN_TYPES[field.type], field.nullable);
+        const value = defaults[field.name];
+        if (value !== undefined) {
+          engine.schemaSetDefault(field.name, COLUMN_TYPES[field.type], value);
+        }
+      }
+      return engine.rewriteSegments(table, [...paths], JSON.stringify(lineage));
+    });
+  }
+
+  /** 指定したパスを確定済みの一覧から外す。ファイルは削除しない */
+  removeSealed(paths: readonly string[]): number {
+    return call(() => this.#engine.removeSealed([...paths]));
+  }
+
+  /** rewrite が残した元のセグメントを、一覧から外して削除する */
+  finalize(paths: readonly string[]): number {
+    return call(() => this.#engine.finalize([...paths]));
+  }
+
   /** コンパクションが進行中かどうかを返す */
   isCompacting(): boolean {
     return call(() => this.#engine.isCompacting());
@@ -856,7 +929,7 @@ export class AkeEngine {
 /**
  * Parquet の読み出しで使う、生成されたバインディング。
  *
- * `@shiguredo/ake/parquet` から使う内部向けの輸出である。公開 API ではない。
+ * `@shiguredo/ake/api` の Parquet 読み取りから使う内部向けの輸出である。公開 API ではない。
  */
 export {
   ParquetFile as WasmParquetFile,
@@ -869,22 +942,27 @@ export function wasmReady(): boolean {
 }
 
 /**
- * Parquet の読み出しで使う Wasm のインスタンスを準備する
+ * Wasm のインスタンスを、バイト列から準備する
  *
- * `wasm` を省略した場合は、既に準備が始まっていることを前提にする。
+ * インスタンスは JavaScript の実行環境ごとに 1 つだけ持つ。既に準備済みの場合は
+ * 何もしない。準備中の場合は、その準備の完了を待ち、渡されたバイト列は使わない。
+ * 準備に失敗した場合はリジェクトし、次の呼び出しで新しいバイト列を使える。Wasm が
+ * パニックした後は復帰しない。呼び直しても例外を投げずに解決するが、インスタンスは
+ * 使えないままである。
  */
-export async function ensureWasmForParquet(wasm?: BufferSource): Promise<void> {
-  if (wasm === undefined) {
-    if (instantiation === undefined) {
-      throw new Error("wasm is not initialized");
-    }
-    await instantiation;
-    return;
-  }
+export async function initWasm(wasm: BufferSource): Promise<void> {
   await instantiate(wasm);
 }
 
-/** Parquet の読み出しで使う Wasm の関数を呼ぶ */
-export function callWasmForParquet<Result>(body: () => Result): Result {
+/** 既に始まっている Wasm の準備を待つ */
+export async function waitForWasm(): Promise<void> {
+  if (instantiation === undefined) {
+    throw new Error("wasm is not initialized");
+  }
+  await instantiation;
+}
+
+/** 初期化済みの Wasm の関数を呼び、パニックを通常のエラーと区別する */
+export function callInitializedWasm<Result>(body: () => Result): Result {
   return call(body);
 }

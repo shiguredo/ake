@@ -20,6 +20,7 @@ export default defineConfig({
     alias: {
       // サンプルは、配布用のビルドではなく、ソースを直接参照する
       "@shiguredo/ake": resolve(import.meta.dirname, "../src/index.ts"),
+      "@shiguredo/ake/api": resolve(import.meta.dirname, "../src/api/index.ts"),
     },
   },
 });

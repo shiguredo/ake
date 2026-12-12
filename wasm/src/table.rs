@@ -8,7 +8,7 @@ use std::vec::Vec;
 
 use ake::error::Error;
 use ake::id::TableId;
-use ake::parquet::column::{Column, ColumnBatch};
+use ake::parquet::column::{Column, ColumnBatch, DefaultValue};
 use ake::parquet::schema::{DataType, Field, Schema};
 use wasm_bindgen::JsError;
 use wasm_bindgen::prelude::wasm_bindgen;
@@ -22,6 +22,7 @@ impl Engine {
     #[wasm_bindgen(js_name = schemaClear)]
     pub fn schema_clear(&mut self) {
         self.fields.clear();
+        self.defaults.clear();
     }
 
     /// 組み立て中のスキーマにカラムを 1 つ追加する。
@@ -47,6 +48,49 @@ impl Engine {
         });
     }
 
+    /// 組み立て中のスキーマに、カラムの既定値を設定する。
+    ///
+    /// 値は文字列で受け取る。真偽値は `true` か `false`、数値は 10 進表記である。
+    #[wasm_bindgen(js_name = schemaSetDefault)]
+    pub fn schema_set_default(
+        &mut self,
+        name: String,
+        column_type: ColumnType,
+        value: String,
+    ) -> Result<(), JsError> {
+        let default = match column_type {
+            ColumnType::Boolean => match value.as_str() {
+                "true" => DefaultValue::Boolean(true),
+                "false" => DefaultValue::Boolean(false),
+                _ => return Err(JsError::new("invalid boolean default")),
+            },
+            ColumnType::Int32 => DefaultValue::Int32(
+                value
+                    .parse()
+                    .map_err(|_| JsError::new("invalid int32 default"))?,
+            ),
+            ColumnType::Int64 => DefaultValue::Int64(
+                value
+                    .parse()
+                    .map_err(|_| JsError::new("invalid int64 default"))?,
+            ),
+            ColumnType::Float32 => DefaultValue::Float32(
+                value
+                    .parse()
+                    .map_err(|_| JsError::new("invalid float32 default"))?,
+            ),
+            ColumnType::Float64 => DefaultValue::Float64(
+                value
+                    .parse()
+                    .map_err(|_| JsError::new("invalid float64 default"))?,
+            ),
+            ColumnType::Binary => return Err(JsError::new("binary default is not supported")),
+            ColumnType::String => DefaultValue::String(value),
+        };
+        self.defaults.insert(name, default);
+        Ok(())
+    }
+
     /// 組み立てたスキーマでテーブルを作り、その ID を返す。
     ///
     /// 成功しても失敗しても、組み立て中のスキーマは空になる。
@@ -57,6 +101,18 @@ impl Engine {
         self.engine
             .create_table(name, schema)
             .map(TableId::get)
+            .map_err(js_error)
+    }
+
+    /// 組み立てたスキーマで、テーブルのスキーマを末尾に広げる。
+    ///
+    /// 成功しても失敗しても、組み立て中のスキーマは空になる。
+    #[wasm_bindgen(js_name = alterTable)]
+    pub fn alter_table(&mut self, table: u32) -> Result<(), JsError> {
+        let fields = core::mem::take(&mut self.fields);
+        let schema = Schema::new(fields).map_err(js_error)?;
+        self.engine
+            .alter_table(TableId::new(table), schema)
             .map_err(js_error)
     }
 

@@ -18,6 +18,7 @@ const MAX_VALUE_LEN: usize = 64;
 /// PLAIN でエンコードした最小値と最大値。
 ///
 /// 可変長の値は長さフィールドを付けず、データ本体だけを保持する。
+#[derive(Debug, Clone)]
 pub(crate) struct MinMax {
     /// 最小値。
     pub(crate) min: Vec<u8>,
@@ -26,6 +27,7 @@ pub(crate) struct MinMax {
 }
 
 /// Column Chunk 1 つ分の統計情報。
+#[derive(Debug, Clone)]
 pub(crate) struct Statistics {
     /// NULL の行数。
     pub(crate) null_count: u64,
@@ -44,6 +46,9 @@ pub(crate) struct Statistics {
 /// - 浮動小数点数のカラムで、値のある行がすべて NaN である
 /// - 可変長のカラムで、最小値または最大値が長すぎる
 /// - Variant のカラムである (エンコード済みのバイト列の大小は、値の大小を表さない)
+///
+/// Shredding した `typed_value` の葉のカラムは、Variant ではなく対応する Parquet の型の
+/// カラムであるため、値の順序で Min / Max を求められる。
 pub(crate) fn compute(column: &Column) -> Statistics {
     let validity = column.validity();
     let min_max = match column.values() {
@@ -74,6 +79,17 @@ pub(crate) fn compute(column: &Column) -> Statistics {
     Statistics {
         null_count: column.null_count() as u64,
         min_max,
+    }
+}
+
+/// カラムの NULL の個数だけを求める。
+///
+/// Variant の `metadata` と `value` のように、エンコード済みのバイト列の大小が値の大小を
+/// 表さないカラムの統計情報に使う。Min / Max は書かない。
+pub(crate) fn null_count_only(column: &Column) -> Statistics {
+    Statistics {
+        null_count: column.null_count() as u64,
+        min_max: None,
     }
 }
 

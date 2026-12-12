@@ -302,7 +302,7 @@ test("NULL を許容しないカラムに NULL を含む追加と、行数の合
 test("JSON のテキストを行として追加すると、型付きのカラムと VARIANT のカラムに値が入る", async () => {
   const storage = new MemoryStorage();
   const runner = await start(storage);
-  runner.createJsonTable("http_log", JSON_COLUMNS, "payload");
+  runner.createJsonTable("http_log", JSON_COLUMNS, "payload", []);
   const result = runner.appendJson(
     "http_log",
     [
@@ -355,6 +355,7 @@ test("JSON のテキストを行として追加すると、型付きのカラム
       event_time: new Date("2026-12-01T00:00:00.123Z"),
       sampled_at: new Date("2026-12-01T00:00:00.123Z"),
       status: 200n,
+      _ake_partition_start_ms: 0n,
       payload: {
         time: "2026-12-01T09:00:00.123+09:00",
         ts: 1_796_083_200_123.456,
@@ -366,6 +367,7 @@ test("JSON のテキストを行として追加すると、型付きのカラム
       event_time: new Date("2026-12-01T00:00:01.000Z"),
       sampled_at: NULL,
       status: NULL,
+      _ake_partition_start_ms: 0n,
       payload: {
         time: "2026-12-01T00:00:01Z",
         path: "/データ",
@@ -378,6 +380,7 @@ test("JSON のテキストを行として追加すると、型付きのカラム
       event_time: new Date("2026-12-01T00:00:03.000Z"),
       sampled_at: NULL,
       status: NULL,
+      _ake_partition_start_ms: 0n,
       payload: { time: "2026-12-01T00:00:03Z", status: NULL, nested: { level: -1 } },
     },
   ]);
@@ -387,7 +390,7 @@ test("JSON のテキストを行として追加すると、型付きのカラム
 test("行にできるテキストが 1 件もない追加は、セグメントを作らない", async () => {
   const storage = new MemoryStorage();
   const runner = await start(storage);
-  runner.createJsonTable("http_log", JSON_COLUMNS, "payload");
+  runner.createJsonTable("http_log", JSON_COLUMNS, "payload", []);
   const result = runner.appendJson("http_log", ["[]", "{"], 0);
   assert.equal(result.status, "ok");
   assert.deepEqual(
@@ -406,7 +409,7 @@ test("行にできるテキストが 1 件もない追加は、セグメント�
 test("JSON を取り込むテーブルではないテーブルへの JSON の追加は例外になる", async () => {
   const runner = await start(new MemoryStorage());
   runner.createTable("audio", FIELDS);
-  runner.createJsonTable("http_log", JSON_COLUMNS, "payload");
+  runner.createJsonTable("http_log", JSON_COLUMNS, "payload", []);
   assert.throws(
     () => {
       runner.appendJson("video", ["{}"], 0);
@@ -424,13 +427,13 @@ test("JSON を取り込むテーブルではないテーブルへの JSON の追
   // カラム名が重複する定義では、テーブルを作れない
   assert.throws(
     () => {
-      runner.createJsonTable("broken", JSON_COLUMNS, "status");
+      runner.createJsonTable("broken", JSON_COLUMNS, "status", []);
     },
     Error,
     'column name is duplicated: name="status"',
   );
   // 作れなかったテーブルの定義は、次に作るテーブルへ持ち越されない
-  runner.createJsonTable("payload_only", [], "payload");
+  runner.createJsonTable("payload_only", [], "payload", []);
   assert.deepEqual(runner.appendJson("payload_only", ["[1]", '"text"'], 0), {
     status: "ok",
     rejected: [],

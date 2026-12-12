@@ -30,7 +30,7 @@ pub enum Error {
         /// ストア全体の保持期間 (ミリ秒)。
         store_max_age_ms: u64,
     },
-    /// 保持期間の Hive パーティション列として予約されたカラム名である。
+    /// Ake が内部で使う予約カラム名である。
     ReservedColumnName {
         /// 拒否したカラム名。
         name: String,
@@ -45,8 +45,18 @@ pub enum Error {
         /// 指定されたテーブルの ID。
         table: TableId,
     },
+    /// テーブルのスキーマが、既存のカラムを変えずに末尾へ追加する形になっていない。
+    SchemaChangeNotAppendOnly {
+        /// 変更しようとしたテーブルの名前。
+        name: String,
+    },
     /// 起動時の復旧が完了していない、または復旧に失敗している。
     NotReady,
+    /// コンパクションが進行中であるため、セグメントを一覧から外せない。
+    ///
+    /// 進行中のコンパクションの入力を一覧から外すと、完了したときに出力を元の位置へ
+    /// 戻せない。完了を待ってから、もう一度呼ぶこと。
+    CompactionInProgress,
     /// 単調に増加しなければならない時刻が、前に受け付けた値より小さかった。
     ///
     /// このエラーを返した場合、エンジンの状態は変化しない。
@@ -138,6 +148,16 @@ pub enum Error {
         /// 値の位置 (テキストの先頭からのバイト数)。
         position: usize,
     },
+    /// JSON テーブルの VARIANT の Shredding の指定が正しくない。
+    ///
+    /// 宣言していないキーを指定した、同じキーを 2 つ以上指定した、または Shredding に
+    /// 対応していないデータ型のキーを指定した場合に発生する。
+    InvalidJsonShredding {
+        /// 問題のある JSON のキー。
+        key: String,
+        /// 正しくないと判断した理由。
+        reason: &'static str,
+    },
     /// セグメントのエンコードに失敗した。
     Parquet {
         /// エンコーダーが返したエラー。
@@ -166,13 +186,16 @@ impl core::fmt::Display for Error {
                 f,
                 "table retention max_age_ms must be less than or equal to store retention: max_age_ms={max_age_ms}, store_max_age_ms={store_max_age_ms}"
             ),
-            Error::ReservedColumnName { name } => write!(
-                f,
-                "column name is reserved for retention partitioning: name={name:?}"
-            ),
+            Error::ReservedColumnName { name } => {
+                write!(f, "column name is reserved by Ake: name={name:?}")
+            }
             Error::DuplicateTable { name } => write!(f, "table already exists: name={name:?}"),
             Error::UnknownTable { table } => write!(f, "unknown table: id={}", table.get()),
+            Error::SchemaChangeNotAppendOnly { name } => {
+                write!(f, "schema change must only append columns: name={name:?}")
+            }
             Error::NotReady => write!(f, "engine is not ready"),
+            Error::CompactionInProgress => write!(f, "compaction is in progress"),
             Error::MonotonicTimeWentBackwards { last_ms, now_ms } => write!(
                 f,
                 "monotonic time went backwards: last_ms={last_ms}, now_ms={now_ms}"
@@ -222,6 +245,9 @@ impl core::fmt::Display for Error {
                     f,
                     "json value is not a valid timestamp: column={column:?}, position={position}"
                 )
+            }
+            Error::InvalidJsonShredding { key, reason } => {
+                write!(f, "invalid json shredding: key={key:?}, reason={reason}")
             }
             Error::Parquet { error } => write!(f, "parquet encoder error: {error}"),
         }

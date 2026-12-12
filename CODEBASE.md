@@ -8,6 +8,17 @@
 - 設計変更も積極的に行う
 - 間違いを認めよりよい修正をする
 
+## Iceberg 前提
+
+- Ake はブラウザで動く Apache Iceberg 対応ストレージエンジンである
+- Parquet のデータファイルは OPFS に保存する
+- Iceberg の metadata.json、manifest、manifest list、カタログは IndexedDB に保存する
+- 公開 API の Store は IcebergStore であり、commit はカタログの更新まで行う
+- Iceberg の可視性やカタログを壊し得る低レベル API (Store、エンジン、OPFS、カタログ) は公開せず、内部専用にする
+- 公開したセグメントだけを snapshot に出す
+- スナップショットの読み取り中は、コンパクションと GC の削除を待たせる
+- Iceberg v3 のみに対応する。field ID、identity partition、VARIANT に対応する
+
 ## 追記専用
 
 - Ake は追記専用エンジンである
@@ -65,7 +76,7 @@ vp run e2e-test
 vp run build
 
 # サンプル
-(cd examples && vp dev)
+(cd js/examples && vp dev)
 ```
 
 - リリースは `python3 canary.py` で行う

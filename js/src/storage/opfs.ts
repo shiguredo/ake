@@ -31,9 +31,38 @@ import type { StorageBackend } from "./backend.ts";
 /** パスの区切り文字 */
 const SEPARATOR = "/";
 
+/** ディレクトリの取り違えを防ぐ、Iceberg カタログ名の記録 */
+const ICEBERG_CATALOG_FILE = "iceberg-catalog";
+
 /** エラーが、対象の不在を表すかどうかを返す */
 function isNotFound(error: unknown): boolean {
   return error instanceof DOMException && error.name === "NotFoundError";
+}
+
+/** カタログ名の記録があれば照合する。空の記録は途中で中断した初回作成として扱う */
+async function icebergCatalogBinding(
+  directory: FileSystemDirectoryHandle,
+  catalogName: string,
+): Promise<boolean> {
+  try {
+    const handle = await directory.getFileHandle(ICEBERG_CATALOG_FILE);
+    const binding = await handle.getFile();
+    if (binding.size === 0) {
+      return false;
+    }
+    const actual: unknown = JSON.parse(await binding.text());
+    if (actual !== catalogName) {
+      throw new Error(
+        `store belongs to a different iceberg catalog: expected=${JSON.stringify(catalogName)}, actual=${JSON.stringify(actual)}`,
+      );
+    }
+    return true;
+  } catch (error) {
+    if (isNotFound(error)) {
+      return false;
+    }
+    throw error;
+  }
 }
 
 /** 名前を変える機能を持つファイルのハンドル */
@@ -205,6 +234,23 @@ export class OpfsStorage implements StorageBackend {
     }
   }
 
+  /** Iceberg のカタログ名を、ディレクトリの排他を保持している間に記録する */
+  bindIcebergCatalog(catalogName: string): Promise<void> {
+    return this.#enqueue(async () => {
+      if (!(await icebergCatalogBinding(this.#root, catalogName))) {
+        const handle = await this.#root.getFileHandle(ICEBERG_CATALOG_FILE, { create: true });
+        const stream = await handle.createWritable();
+        try {
+          await stream.write(JSON.stringify(catalogName));
+          await stream.close();
+        } catch (error) {
+          await stream.abort().catch(() => {});
+          throw error;
+        }
+      }
+    });
+  }
+
   /**
    * OPFS の直下にあるストアのディレクトリを、中身ごと削除する
    *
@@ -213,7 +259,7 @@ export class OpfsStorage implements StorageBackend {
    * 保持し、ロックが実際に解放されるまで解決しない。削除の後に同じストアを開こうとする
    * ワーカーが、削除の途中のディレクトリを開かないようにするためである。
    */
-  static async destroy(directory: string): Promise<void> {
+  static async destroy(directory: string, catalogName?: string): Promise<void> {
     validateDirectory(directory);
     const releaseLock = await acquireLock(directory);
     if (releaseLock === UNAVAILABLE) {
@@ -221,6 +267,16 @@ export class OpfsStorage implements StorageBackend {
     }
     try {
       const origin = await navigator.storage.getDirectory();
+      if (catalogName !== undefined) {
+        try {
+          const root = await origin.getDirectoryHandle(directory);
+          await icebergCatalogBinding(root, catalogName);
+        } catch (error) {
+          if (!isNotFound(error)) {
+            throw error;
+          }
+        }
+      }
       await removeDirectory(origin, directory);
     } finally {
       // 削除を終えてからロックを解放し、解放が完了するまで待つ
@@ -371,6 +427,28 @@ export class OpfsStorage implements StorageBackend {
           return;
         }
         throw error;
+      }
+    });
+  }
+
+  /** 確定済みのファイルを消した後、空になったパーティションだけを掃除する */
+  pruneEmptySegmentPartition(path: string): Promise<void> {
+    return this.#enqueue(async () => {
+      const { directories } = splitPath(path);
+      const name = directories.pop();
+      if (
+        directories.length !== 3 ||
+        name === undefined ||
+        !name.startsWith("partition_start_ms=")
+      ) {
+        return;
+      }
+      try {
+        const parent = await this.#directory(directories, false);
+        // 再帰削除を使わない。未確定の .tmp や参照が残るファイルは削除しない。
+        await parent.removeEntry(name);
+      } catch {
+        // 空でない、すでに消えた、または掃除できなかった場合も、ファイル削除は成功済みである。
       }
     });
   }

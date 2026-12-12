@@ -1,32 +1,46 @@
 // 低レベル API。
 //
-// エンジンの設定、Hive 形式のパーティション、I/O を細かく制御したい利用者向けである。
-// 通常の利用者は高レベルの `@shiguredo/ake` を使う。
+// 公開するのは、Iceberg の可視性やカタログを変えないものだけである。
+//
+// - ストアを開かずに、確定済みの Parquet を読む API
+// - スナップショットから Iceberg のメタデータを組み立て、書き出す API
+//
+// エンジン、OPFS、IndexedDB のカタログを直接操作する API は、IcebergStore の可視性、
+// リテンション、コンパクションの前提を壊し得るため、パッケージの公開面には出さない。
+// 通常の読み書きは `@shiguredo/ake` の Store を使う。
 
 import defaultWasmUrl from "../wasm/ake_wasm_bg.wasm?url";
 
-export { AkeEngine } from "../wasm.ts";
+export { initWasm } from "../wasm.ts";
+
+export {
+  buildIcebergJsonTable,
+  buildIcebergTable,
+  exportIceberg,
+  writeIcebergTable,
+} from "../iceberg/export.ts";
 export type {
-  Action,
-  AppendJsonResult,
-  AppendStatus,
-  CompactionResult,
-  Compression,
-  EngineOptions,
-  FileEntry,
-  Notification,
-  RejectedJson,
-  SegmentInfo,
-  StartupExpiryCandidates,
-  WireColumnData,
-} from "../wasm.ts";
-export { EngineRunner } from "../engine.ts";
-export type { EngineListener, EngineStartResult } from "../engine.ts";
-export { OpfsStorage } from "../storage/opfs.ts";
-export type { StorageBackend } from "../storage/backend.ts";
-export type { RetentionOptions } from "../retention.ts";
-export type { ColumnData, FieldDefinition, Schema, ValueType } from "../schema.ts";
-export type { JsonColumnDefinition } from "../json-types.ts";
+  BuildIcebergJsonOptions,
+  BuildIcebergOptions,
+  IcebergDataFile,
+  IcebergExport,
+  IcebergTableData,
+} from "../iceberg/export.ts";
+
+// `./parquet.ts` の公開項目と一致させる。増減した場合はこの一覧も更新する
+export {
+  ParquetReadError,
+  isInvalidParquetError,
+  isTooLargeParquetError,
+  isUnknownParquetColumnError,
+  isUnsupportedParquetColumnError,
+  isUnsupportedParquetError,
+  numRows,
+  readParquetColumns,
+  readParquetFooter,
+  readParquetVariants,
+  timestampToDate,
+} from "./parquet.ts";
 
 /** 配布物に含まれる Wasm の URL */
 export const wasmUrl: string = defaultWasmUrl;
@@ -34,7 +48,8 @@ export const wasmUrl: string = defaultWasmUrl;
 /**
  * 配布物の Wasm を読み込む
  *
- * ブラウザの場合は、`wasmUrl` をそのまま使える。別の場所から読み込む場合は `url` を指定する。
+ * Node.js など `fetch` が `file://` を読めない環境では、`wasmUrl` をパスに変換して
+ * 自分で読み、`initWasm` に渡す。
  */
 export async function loadWasm(url: string = wasmUrl): Promise<Uint8Array<ArrayBuffer>> {
   const response = await fetch(url);
@@ -43,3 +58,19 @@ export async function loadWasm(url: string = wasmUrl): Promise<Uint8Array<ArrayB
   }
   return new Uint8Array(await response.arrayBuffer());
 }
+export type {
+  ParquetColumnData,
+  ParquetColumnInfo,
+  ParquetColumnStatistics,
+  ParquetColumnType,
+  ParquetColumnValues,
+  ParquetErrorKind,
+  ParquetFooter,
+  ParquetReadableColumnInfo,
+  ParquetReadableColumnType,
+  ParquetReadResult,
+  ParquetSource,
+  ParquetVariantColumnData,
+  ParquetVariantReadResult,
+  ReadParquetOptions,
+} from "./parquet.ts";

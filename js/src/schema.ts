@@ -85,6 +85,9 @@ export type BatchOf<TableSchema extends Schema> = {
   readonly [Name in keyof TableSchema]: ColumnValuesOf<TableSchema[Name]>;
 };
 
+/** カラム名から既定値への対応 */
+export type ColumnDefaults = Readonly<Record<string, Validated>>;
+
 /** カラム 1 つ分の定義 */
 export interface FieldDefinition {
   readonly name: string;
@@ -112,10 +115,57 @@ type ColumnValues =
 export type ColumnData = ColumnValues & { readonly validity?: Uint8Array };
 
 /** 検証済みの値。undefined は NULL を表す */
-type Validated = boolean | number | bigint | string | Uint8Array | undefined;
+export type Validated = boolean | number | bigint | string | Uint8Array | undefined;
 
 /** テーブル名・ディレクトリ名として使える名前の形式 */
 const NAME_PATTERN = /^[A-Za-z0-9_-]{1,64}$/u;
+
+/** カラムの既定値を検証し、カラム名ごとの対応にする */
+/**
+ * 書き直しのときに Wasm へ渡せない既定値を、登録の時点で拒否する
+ *
+ * `binary` の既定値は、Parquet の書き直しで値を埋める経路がない。登録を許すと、
+ * カラム追加のコミットで初めて失敗し、自動コミットが毎周期失敗し続ける。
+ */
+export function ensureRewritableDefaults(
+  fields: readonly FieldDefinition[],
+  defaults: ColumnDefaults,
+): void {
+  for (const field of fields) {
+    if (defaults[field.name] !== undefined && field.type === "binary") {
+      throw new RangeError(`binary default is not supported: column=${field.name}`);
+    }
+  }
+}
+
+export function defaultsOf(
+  fields: readonly FieldDefinition[],
+  defaults: ColumnDefaults | undefined,
+): Record<string, Validated> {
+  const values: Record<string, Validated> = {};
+  for (const [name, value] of Object.entries(defaults ?? {})) {
+    const field = fields.find((candidate) => candidate.name === name);
+    if (field === undefined) {
+      throw new RangeError(`default value is given for an unknown column: column=${name}`);
+    }
+    const validated = validateDefault(field, value);
+    if (validated !== undefined) {
+      values[name] = validated;
+    }
+  }
+  return values;
+}
+
+/** 既定値を検証し、保存に使う値にして返す。スキーマに合わない場合は例外を投げる */
+export function validateDefault(field: FieldDefinition, value: unknown): Validated {
+  if (value === null) {
+    if (!field.nullable) {
+      throw new RangeError(`default value is null for a non-nullable column: column=${field.name}`);
+    }
+    return undefined;
+  }
+  return validate(field, value);
+}
 
 /**
  * Ake が予約しているカラム名
@@ -127,6 +177,8 @@ const NAME_PATTERN = /^[A-Za-z0-9_-]{1,64}$/u;
 export const RESERVED_COLUMN_NAMES: ReadonlySet<string> = new Set([
   "partition_ms",
   "partition_start_ms",
+  // Iceberg の identity partition を表す列として、メタデータに必ず追加する
+  "_ake_partition_start_ms",
 ]);
 
 /** NULL を許容するカラムのデータ型の末尾に付ける記号 */
@@ -454,14 +506,20 @@ export class RowBuffer {
   readonly #indices: ReadonlyMap<string, number>;
   /** NULL を許容しないカラム */
   readonly #required: readonly RequiredColumn[];
+  /** 値を省略したときに使う既定値。キーはカラムの名前である */
+  readonly #defaults: ReadonlyMap<string, Validated>;
   /** 1 行分の検証済みの値を書き込む作業領域。行ごとに配列を作らずに使い回す */
   readonly #scratch: Validated[];
   /** カラムごとの、検証済みの値の並び */
   #columns: Validated[][];
   #rowCount = 0;
 
-  constructor(fields: readonly FieldDefinition[]) {
+  constructor(
+    fields: readonly FieldDefinition[],
+    defaults: ReadonlyMap<string, Validated> = new Map(),
+  ) {
     this.#fields = fields;
+    this.#defaults = defaults;
     const indices = new Map<string, number>();
     const required: RequiredColumn[] = [];
     const columns: Validated[][] = [];
@@ -533,8 +591,13 @@ export class RowBuffer {
     for (let position = 0; position < required.length; position += 1) {
       const entry = required[position];
       if (entry !== undefined && scratch[entry.index] === undefined) {
-        // oxlint-disable-next-line unicorn/no-useless-undefined -- undefined を渡した場合と同じエラーにする
-        validate(entry.field, undefined);
+        const fallback = this.#defaults.get(entry.field.name);
+        if (fallback === undefined) {
+          // oxlint-disable-next-line unicorn/no-useless-undefined -- undefined を渡した場合と同じエラーにする
+          validate(entry.field, undefined);
+        } else {
+          scratch[entry.index] = fallback;
+        }
       }
     }
     // すべての値を検証できたため、カラムの末尾へ追加する
@@ -611,9 +674,39 @@ function columnFromValues(field: FieldDefinition, values: unknown): ColumnData {
 export function columnsFromBatch(
   fields: readonly FieldDefinition[],
   batch: Readonly<Record<string, unknown>>,
+  defaults: ReadonlyMap<string, Validated> = new Map(),
 ): { rowCount: number; columns: ColumnData[] } {
-  const columns = fields.map((field) => columnFromValues(field, batch[field.name]));
-  const rowCount = columns[0]?.values.length ?? 0;
+  // 行数は、値が渡されたカラムの長さから決める
+  let rowCount = 0;
+  for (const field of fields) {
+    const values = batch[field.name];
+    if (typeof values === "object" && values !== null) {
+      const length: unknown = Reflect.get(values, "length");
+      if (typeof length === "number") {
+        rowCount = length;
+        break;
+      }
+    }
+  }
+  const columns = fields.map((field) => {
+    const values = batch[field.name];
+    if (values !== undefined) {
+      return columnFromValues(field, values);
+    }
+    // 値を省略したカラムは、既定値か NULL で埋める
+    const fallback = defaults.get(field.name);
+    if (fallback !== undefined) {
+      return columnOf(
+        field,
+        Array.from({ length: rowCount }, () => fallback),
+      );
+    }
+    if (!field.nullable) {
+      // oxlint-disable-next-line unicorn/no-useless-undefined -- undefined を渡した場合と同じエラーにする
+      validate(field, undefined);
+    }
+    return columnOf(field, Array.from({ length: rowCount }));
+  });
   for (const [index, column] of columns.entries()) {
     if (column.values.length !== rowCount) {
       throw new RangeError(

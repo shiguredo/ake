@@ -20,12 +20,24 @@ export default defineConfig({
     // 既に使われているポートへ黙って切り替わらないようにする
     strictPort: true,
   },
+  // 配布物を相手にする場合は、公開 API だけで動くページだけをビルドする。
+  // 低レベル API を使うテストページは、ソースを相手にするときだけ配信する
+  ...(useDist
+    ? {
+        build: {
+          rolldownOptions: {
+            input: resolve(import.meta.dirname, "public.html"),
+          },
+        },
+      }
+    : {}),
   resolve: {
     // 通常は、ビルド成果物ではなく src を直接参照する
     alias: useDist
       ? {
-          // 配布物を相手にする場合は、公開 API だけで開くアダプターを使う
-          "@ake/open-store": resolve(import.meta.dirname, "open-store-public.ts"),
+          // ワークツリーの dist を明示する。node_modules 経由で別の dist を拾わないようにする
+          "@shiguredo/ake/api": resolve(import.meta.dirname, "../dist/api/index.js"),
+          "@shiguredo/ake": resolve(import.meta.dirname, "../dist/index.js"),
         }
       : {
           // ソースを相手にする場合は、内部設定を渡せる入口を使う

@@ -107,7 +107,6 @@ export default defineConfig({
     entry: [
       resolve(import.meta.dirname, "src/index.ts"),
       resolve(import.meta.dirname, "src/api/index.ts"),
-      resolve(import.meta.dirname, "src/parquet/index.ts"),
     ],
     format: ["esm"],
     outDir: "dist",

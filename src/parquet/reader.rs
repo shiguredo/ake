@@ -7,7 +7,10 @@
 //!
 //! 対応している形は次のとおり。
 //!
-//! - フラットなスキーマと、VARIANT のグループ (Shredding なし)
+//! - フラットなスキーマと、VARIANT のグループ
+//!   - Shredding は、オブジェクトのトップレベルのフィールドを `typed_value` へ切り出した形に
+//!     対応する。根拠: Apache Parquet Format の VariantShredding.md "Objects"
+//!   - 配列と、オブジェクトの入れ子の Shredding には対応しない
 //! - Data Page (V1)、PLAIN エンコーディング、Definition Level は RLE / Bit-Packing Hybrid
 //! - 圧縮は Zstandard またはなし
 //!
@@ -25,14 +28,15 @@ use alloc::vec::Vec;
 use shiguredo_zstd::decoder::{Decoder as ZstdDecoder, RECOMMENDED_MAX_WINDOW_SIZE};
 use shiguredo_zstd::error::Error as ZstdError;
 
-use crate::parquet::column::{Column, ColumnBatch, Values, VariantValue};
+use crate::parquet::column::{Column, ColumnBatch, ShreddedScalar, Values, VariantValue};
 use crate::parquet::compression::Compression;
 use crate::parquet::dictionary;
 use crate::parquet::error::Error;
 use crate::parquet::format::{self, ChunkInfo, FileInfo, PageInfo, PageKind, ValueEncoding};
 use crate::parquet::levels;
 use crate::parquet::plain;
-use crate::parquet::schema::{DataType, Schema};
+use crate::parquet::schema::{DataType, Field, Schema, VariantShredding};
+use crate::parquet::variant::{self, Variant};
 
 /// Footer の末尾にある、メタデータの長さフィールドのバイト数。
 const FOOTER_LENGTH_LEN: usize = 4;
@@ -115,6 +119,10 @@ pub struct FooterInfo {
     num_row_groups: usize,
     /// 行グループごとの行数。
     row_group_rows: Vec<u64>,
+    /// 行グループごとの、最初のページが始まるファイル内のオフセット。
+    row_group_offsets: Vec<u64>,
+    /// カラムごとの統計情報。スキーマの葉のカラムと同じ並びであり、Variant の子は含まない。
+    columns: Vec<ColumnStatistics>,
     /// Footer のメタデータのバイト数。
     footer_bytes: usize,
 }
@@ -140,9 +148,71 @@ impl FooterInfo {
         &self.row_group_rows
     }
 
+    /// 行グループごとの、最初のページのファイル内オフセットを返す。
+    pub fn row_group_offsets(&self) -> &[u64] {
+        &self.row_group_offsets
+    }
+
+    /// カラムごとの統計情報を返す。
+    pub fn column_statistics(&self) -> &[ColumnStatistics] {
+        &self.columns
+    }
+
     /// Footer のメタデータのバイト数を返す。
     pub fn footer_bytes(&self) -> usize {
         self.footer_bytes
+    }
+}
+
+/// Footer から読み取った、カラム 1 つ分の統計情報。
+///
+/// 複数のローグループの統計をまとめたものである。最小値と最大値は Parquet の
+/// `Statistics` に書かれた、PLAIN でエンコードしたバイト列である。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ColumnStatistics {
+    /// カラムのパス。フラットなスキーマではカラム名 1 つである。
+    path: Vec<String>,
+    /// 全ローグループの合計の、圧縮後のバイト数。
+    compressed_size: u64,
+    /// 値の数 (NULL を含む)。
+    num_values: u64,
+    /// NULL の数。1 つでも書いていないローグループがあれば `None`。
+    null_count: Option<u64>,
+    /// 最小値。求められない場合は `None`。
+    min_value: Option<Vec<u8>>,
+    /// 最大値。求められない場合は `None`。
+    max_value: Option<Vec<u8>>,
+}
+
+impl ColumnStatistics {
+    /// カラムのパスを返す。
+    pub fn path(&self) -> &[String] {
+        &self.path
+    }
+
+    /// 全ローグループの合計の、圧縮後のバイト数を返す。
+    pub fn compressed_size(&self) -> u64 {
+        self.compressed_size
+    }
+
+    /// 値の数 (NULL を含む) を返す。
+    pub fn num_values(&self) -> u64 {
+        self.num_values
+    }
+
+    /// NULL の数を返す。分からない場合は `None`。
+    pub fn null_count(&self) -> Option<u64> {
+        self.null_count
+    }
+
+    /// 最小値を返す。
+    pub fn min_value(&self) -> Option<&[u8]> {
+        self.min_value.as_deref()
+    }
+
+    /// 最大値を返す。
+    pub fn max_value(&self) -> Option<&[u8]> {
+        self.max_value.as_deref()
     }
 }
 
@@ -155,8 +225,35 @@ fn invalid(reason: &'static str) -> Error {
 struct Leaf {
     /// 行ごとの値。NULL の行には、保存されない仮の値が入っている。
     values: Values,
-    /// 行ごとの有効フラグ。Definition Level を持たないカラムでは `None`。
-    validity: Option<Vec<bool>>,
+    /// 行ごとの Definition Level。Definition Level を持たないカラムでは `None`。
+    levels: Option<Vec<u8>>,
+    /// Definition Level の最大値。NULL を許容する親の数である。
+    max_def: u8,
+}
+
+impl Leaf {
+    /// 行に値があるかどうかを表す有効フラグを返す。
+    ///
+    /// Definition Level を持たないカラムは、すべての行に値があるため `None` を返す。
+    fn validity(&self) -> Option<Vec<bool>> {
+        self.levels
+            .as_ref()
+            .map(|levels| levels.iter().map(|level| *level == self.max_def).collect())
+    }
+
+    /// 行に値があるかどうかを返す。
+    fn present(&self, row: usize) -> bool {
+        self.levels
+            .as_ref()
+            .is_none_or(|levels| levels[row] == self.max_def)
+    }
+
+    /// この葉が占める推定バイト数を返す。
+    fn estimated_bytes(&self) -> usize {
+        self.values
+            .estimated_bytes()
+            .saturating_add(self.levels.as_ref().map_or(0, Vec::len))
+    }
 }
 
 /// 射影して読み出したカラム 1 つ分。
@@ -493,91 +590,52 @@ impl<'a> ParquetReader<'a> {
                 .ok_or_else(|| invalid("column chunk index is out of range"))?;
             let nullable = field.is_nullable();
             context.base_bytes = *used_bytes;
-            let leaf = match field.data_type() {
+            match field.data_type() {
+                // VARIANT は複数の葉のカラムに分かれており、Shredding する場合は
+                // `typed_value` のグループの下にも葉がある
                 DataType::Variant => {
-                    // Variant は metadata と value の 2 つの葉のカラムに分かれている。
-                    // どちらもグループの中の必須のカラムであり、Definition Level は
-                    // グループが NULL かどうかだけを表すため、2 つのカラムで一致する
-                    let metadata_chunk = row_group
-                        .chunks
-                        .get(chunk_start)
-                        .ok_or_else(|| invalid("column chunk is out of range"))?;
-                    let metadata = self.read_leaf(
-                        metadata_chunk,
-                        Values::Binary(Vec::new()),
-                        nullable,
+                    let (values, validity) = self.read_variant_column(
+                        &row_group.chunks,
+                        chunk_start,
+                        field,
                         rows,
+                        *used_bytes,
                         &mut context,
                     )?;
-                    let metadata_bytes = metadata.values.estimated_bytes().saturating_add(
-                        metadata
-                            .validity
-                            .as_ref()
-                            .map_or(0, |validity| validity.len()),
-                    );
-                    let value_base = used_bytes.checked_add(metadata_bytes).ok_or(
-                        Error::DecodedBytesLimitExceeded {
-                            limit: limits.max_decoded_bytes,
-                        },
-                    )?;
-                    let value_chunk_index = chunk_start
-                        .checked_add(1)
-                        .ok_or_else(|| invalid("column chunk index is out of range"))?;
-                    let value_chunk = row_group
-                        .chunks
-                        .get(value_chunk_index)
-                        .ok_or_else(|| invalid("column chunk is out of range"))?;
-                    context.base_bytes = value_base;
-                    let value = self.read_leaf(
-                        value_chunk,
-                        Values::Binary(Vec::new()),
+                    let validity_bytes = validity.as_ref().map_or(0, Vec::len);
+                    consume_values_budget(&values, validity_bytes, limits, used_bytes)?;
+                    columns.push(ProjectedColumn {
+                        name: field.name().to_string(),
+                        data_type: DataType::Variant,
                         nullable,
-                        rows,
-                        &mut context,
-                    )?;
-                    if metadata.validity != value.validity {
-                        return Err(invalid("variant leaf columns disagree on null rows"));
-                    }
-                    let (Values::Binary(metadata_values), Values::Binary(value_values)) =
-                        (metadata.values, value.values)
-                    else {
-                        unreachable!("never happens: variant leaf columns are read as binary");
-                    };
-                    Leaf {
-                        values: Values::Variant(
-                            metadata_values
-                                .into_iter()
-                                .zip(value_values)
-                                .map(|(metadata, value)| {
-                                    VariantValue::from_encoded(metadata, value)
-                                })
-                                .collect(),
-                        ),
-                        validity: metadata.validity,
-                    }
+                        values,
+                        validity,
+                    });
                 }
                 data_type => {
                     let chunk = row_group
                         .chunks
                         .get(chunk_start)
                         .ok_or_else(|| invalid("column chunk is out of range"))?;
-                    self.read_leaf(
+                    let leaf = self.read_leaf(
                         chunk,
                         Values::empty(data_type),
-                        nullable,
+                        u8::from(nullable),
                         rows,
                         &mut context,
-                    )?
+                    )?;
+                    let validity_bytes = leaf.levels.as_ref().map_or(0, Vec::len);
+                    let validity = leaf.validity();
+                    consume_values_budget(&leaf.values, validity_bytes, limits, used_bytes)?;
+                    columns.push(ProjectedColumn {
+                        name: field.name().to_string(),
+                        data_type,
+                        nullable,
+                        values: leaf.values,
+                        validity,
+                    });
                 }
-            };
-            consume_values_budget(&leaf.values, leaf.validity.as_deref(), limits, used_bytes)?;
-            columns.push(ProjectedColumn {
-                name: field.name().to_string(),
-                data_type: field.data_type(),
-                nullable,
-                values: leaf.values,
-                validity: leaf.validity,
-            });
+            }
         }
 
         Ok(ProjectedBatch {
@@ -587,15 +645,103 @@ impl<'a> ParquetReader<'a> {
         })
     }
 
+    /// VARIANT のカラムを 1 つ読み、`value` と `typed_value` から値を組み立てる。
+    ///
+    /// `chunk_start` は、このカラムの最初の葉の Column Chunk の位置である。`used_bytes` は、
+    /// このカラムを読む前に読み出していた推定バイト数である。
+    ///
+    /// 返す値は Shredding を解いた Variant の値であり、グループが NULL の行には
+    /// Variant の null が入る。
+    fn read_variant_column(
+        &self,
+        chunks: &[ChunkInfo],
+        chunk_start: usize,
+        field: &Field,
+        rows: usize,
+        used_bytes: usize,
+        context: &mut LeafReadContext<'_>,
+    ) -> Result<(Values, Option<Vec<bool>>), Error> {
+        let shredding = field.variant_shredding();
+        let group_def = u8::from(field.is_nullable());
+        // `value` は、Shredding する場合だけ任意である
+        let value_max_def = group_def + u8::from(shredding.is_some());
+        // Shredding したフィールドの葉は、`typed_value` のグループの分だけ深い
+        let shredded_max_def = group_def + 2;
+
+        let chunk = |offset: usize| -> Result<&ChunkInfo, Error> {
+            let index = chunk_start
+                .checked_add(offset)
+                .ok_or_else(|| invalid("column chunk index is out of range"))?;
+            chunks
+                .get(index)
+                .ok_or_else(|| invalid("column chunk is out of range"))
+        };
+
+        let mut base = used_bytes;
+        context.base_bytes = base;
+        let metadata = self.read_leaf(
+            chunk(0)?,
+            Values::Binary(Vec::new()),
+            group_def,
+            rows,
+            context,
+        )?;
+        base = checked_leaf_bytes(base, &metadata, context.limits)?;
+
+        context.base_bytes = base;
+        let value = self.read_leaf(
+            chunk(1)?,
+            Values::Binary(Vec::new()),
+            value_max_def,
+            rows,
+            context,
+        )?;
+        base = checked_leaf_bytes(base, &value, context.limits)?;
+
+        let mut shredded = Vec::new();
+        if let Some(shredding) = shredding {
+            shredded.reserve(shredding.fields().len());
+            for (index, shredded_field) in shredding.fields().iter().enumerate() {
+                let value_offset = 2 + index * 2;
+                context.base_bytes = base;
+                let field_value = self.read_leaf(
+                    chunk(value_offset)?,
+                    Values::Binary(Vec::new()),
+                    shredded_max_def,
+                    rows,
+                    context,
+                )?;
+                base = checked_leaf_bytes(base, &field_value, context.limits)?;
+                context.base_bytes = base;
+                let typed_value = self.read_leaf(
+                    chunk(value_offset + 1)?,
+                    Values::empty(shredded_field.data_type()),
+                    shredded_max_def,
+                    rows,
+                    context,
+                )?;
+                base = checked_leaf_bytes(base, &typed_value, context.limits)?;
+                shredded.push(ShreddedLeaves {
+                    value: field_value,
+                    typed: typed_value,
+                });
+            }
+        }
+        let validity = metadata.validity();
+        let values = reconstruct_variant(metadata, value, shredded, shredding, rows)?;
+        Ok((Values::Variant(values), validity))
+    }
+
     /// 葉のカラムの Column Chunk を 1 つ読む。
     ///
-    /// `values` は、復号する型を決める空の並びである。`rows` 行を読み終えた時点で、
+    /// `values` は、復号する型を決める空の並びである。`max_def` は Definition Level の
+    /// 最大値であり、0 の場合は Definition Level を持たない。`rows` 行を読み終えた時点で、
     /// Column Chunk のバイト列をちょうど使い切っていなければならない。
     fn read_leaf(
         &self,
         chunk: &ChunkInfo,
         mut values: Values,
-        nullable: bool,
+        max_def: u8,
         rows: usize,
         context: &mut LeafReadContext<'_>,
     ) -> Result<Leaf, Error> {
@@ -605,7 +751,7 @@ impl<'a> ParquetReader<'a> {
         let end = usize::try_from(end)
             .map_err(|_| invalid("column chunk is too large for this platform"))?;
         let mut rest = &self.bytes[start..end];
-        let mut validity = nullable.then(Vec::new);
+        let mut levels = (max_def > 0).then(Vec::new);
         let mut read_rows = 0;
         let mut values_bytes = 0;
         let mut body = Vec::new();
@@ -669,14 +815,14 @@ impl<'a> ParquetReader<'a> {
             let compressed = page_body(rest, &page)?;
             rest = &rest[page.header_len + page.compressed_size..];
             check_page_size(&page, context.limits)?;
-            let validity_estimate = if nullable { page.num_values } else { 0 };
+            let validity_estimate = if max_def > 0 { page.num_values } else { 0 };
             let page_estimate = values
                 .page_estimated_bytes(page.num_values, page.uncompressed_size)
                 .saturating_add(validity_estimate);
             check_decoded_bytes(
                 context.base_bytes,
                 values_bytes,
-                validity.as_ref().map_or(0, Vec::len),
+                levels.as_ref().map_or(0, Vec::len),
                 page_estimate,
                 context.limits.max_decoded_bytes,
             )?;
@@ -688,13 +834,21 @@ impl<'a> ParquetReader<'a> {
                 &mut body,
             )?;
 
-            // NULL を許容するカラムでは、値の前に Definition Level が置かれている
-            let (levels_len, page_validity, validity_bytes) = match validity.as_mut() {
-                Some(validity) => {
-                    let before = validity.len();
-                    let consumed =
-                        levels::decode_definition_levels(page_body, page.num_values, validity)?;
-                    (consumed, Some(&validity[before..]), validity.len())
+            // Definition Level を持つカラムでは、値の前に Definition Level が置かれている
+            let (levels_len, page_validity, validity_bytes) = match levels.as_mut() {
+                Some(levels) => {
+                    let before = levels.len();
+                    let consumed = levels::decode_definition_levels(
+                        page_body,
+                        page.num_values,
+                        max_def,
+                        levels,
+                    )?;
+                    let validity: Vec<bool> = levels[before..]
+                        .iter()
+                        .map(|level| *level == max_def)
+                        .collect();
+                    (consumed, Some(validity), levels.len())
                 }
                 None => (0, None, 0),
             };
@@ -703,7 +857,7 @@ impl<'a> ParquetReader<'a> {
                 ValueEncoding::Plain => plain::decode(
                     &mut values,
                     &page_body[levels_len..],
-                    page_validity,
+                    page_validity.as_deref(),
                     page.num_values,
                 )?,
                 ValueEncoding::Dictionary => {
@@ -720,7 +874,7 @@ impl<'a> ParquetReader<'a> {
                         out,
                         entries,
                         &page_body[levels_len..],
-                        page_validity,
+                        page_validity.as_deref(),
                         page.num_values,
                         DictionaryBudget {
                             base_bytes: context.base_bytes,
@@ -744,8 +898,206 @@ impl<'a> ParquetReader<'a> {
         if !rest.is_empty() {
             return Err(invalid("column chunk has bytes left after its pages"));
         }
-        Ok(Leaf { values, validity })
+        Ok(Leaf {
+            values,
+            levels,
+            max_def,
+        })
     }
+}
+
+/// Shredding したフィールド 1 つ分の、読み出した葉。
+struct ShreddedLeaves {
+    /// フィールドの `value` の葉。
+    value: Leaf,
+    /// フィールドの `typed_value` の葉。
+    typed: Leaf,
+}
+
+/// 葉のカラムが占める推定バイト数を足し、読み出しの上限を超えないことを確かめる。
+fn checked_leaf_bytes(base: usize, leaf: &Leaf, limits: &ReadLimits) -> Result<usize, Error> {
+    base.checked_add(leaf.estimated_bytes())
+        .filter(|total| *total <= limits.max_decoded_bytes)
+        .ok_or(Error::DecodedBytesLimitExceeded {
+            limit: limits.max_decoded_bytes,
+        })
+}
+
+/// `typed_value` の葉の、`row` 行目の値を取り出す。
+///
+/// 値がない行の内容は使わない。
+///
+/// # Panics
+///
+/// `values` が Shredding した `typed_value` のデータ型ではない場合はパニックする。
+/// スキーマから同じデータ型の葉を作っているため、そのような値は渡されない。
+fn typed_scalar_at(values: &Values, row: usize) -> ShreddedScalar {
+    match values {
+        Values::Boolean(values) => ShreddedScalar::Boolean(values[row]),
+        Values::Int64(values) => ShreddedScalar::Int64(values[row]),
+        Values::Float64(values) => ShreddedScalar::Float64(values[row]),
+        Values::String(values) => ShreddedScalar::String(values[row].clone()),
+        _ => unreachable!("never happens: a shredded value column has a primitive type"),
+    }
+}
+
+/// Shredding された VARIANT の葉のカラムから、元の Variant の値を組み立てる。
+///
+/// 根拠: Apache Parquet Format の VariantShredding.md "Reconstructing a Shredded Variant"。
+///
+/// 組み立てた値は、スキーマの Shredding の定義に従って
+/// [`variant::encode_shredded`] でエンコードし直す。こうすることで、Shredding の定義が
+/// 同じファイルを書き直すときに、同じ形の値をそのまま渡せる。
+///
+/// 以下の場合はエラーを返す。
+///
+/// - `value` と `typed_value` のどちらも持つフィールドがある
+/// - 部分的に Shredding した `value` がオブジェクトではない
+/// - Shredding したフィールドの葉が、`typed_value` のグループの有無で食い違っている
+fn reconstruct_variant(
+    metadata: Leaf,
+    value: Leaf,
+    shredded: Vec<ShreddedLeaves>,
+    shredding: Option<&VariantShredding>,
+    rows: usize,
+) -> Result<Vec<VariantValue>, Error> {
+    let Leaf {
+        values: Values::Binary(metadata_values),
+        levels: metadata_levels,
+        max_def: metadata_max_def,
+    } = metadata
+    else {
+        unreachable!("never happens: the variant metadata leaf is a binary column");
+    };
+    let Leaf {
+        values: Values::Binary(value_values),
+        levels: value_levels,
+        max_def: value_max_def,
+    } = value
+    else {
+        unreachable!("never happens: the variant value leaf is a binary column");
+    };
+    let group_def = metadata_max_def;
+    // Shredding したフィールドの `value` は、行の位置で引けるように持っておく
+    let mut field_values = Vec::with_capacity(shredded.len());
+    let mut typed_leaves = Vec::with_capacity(shredded.len());
+    for leaves in shredded {
+        let ShreddedLeaves { value, typed } = leaves;
+        let Leaf {
+            values: Values::Binary(values),
+            levels,
+            max_def,
+        } = value
+        else {
+            unreachable!("never happens: a shredded variant value leaf is a binary column");
+        };
+        field_values.push((values, levels, max_def));
+        typed_leaves.push(typed);
+    }
+
+    let mut metadata_values = metadata_values.into_iter();
+    let mut value_values = value_values.into_iter();
+    // Shredding したフィールドの葉の Definition Level を、行の位置で引く
+    let field_level = |index: usize, row: usize| -> Option<u8> {
+        field_values[index].1.as_ref().map(|levels| levels[row])
+    };
+    let mut values = Vec::with_capacity(rows);
+    for row in 0..rows {
+        let metadata = metadata_values
+            .next()
+            .expect("never fails: the leaf has one value per row");
+        let value_bytes = value_values
+            .next()
+            .expect("never fails: the leaf has one value per row");
+        // グループが NULL の行は、値が保存されていない。仕様どおり Variant の null を返す
+        let group_present = metadata_levels
+            .as_ref()
+            .is_none_or(|levels| levels[row] == group_def);
+        if !group_present {
+            values.push(variant::encode(&Variant::Null)?);
+            continue;
+        }
+        let value_present = value_levels
+            .as_ref()
+            .is_none_or(|levels| levels[row] == value_max_def);
+        let Some(shredding) = shredding else {
+            // Shredding しない VARIANT は、`value` に全体が入っている
+            if value_present {
+                values.push(VariantValue::from_encoded(metadata, value_bytes));
+            } else {
+                values.push(variant::encode(&Variant::Null)?);
+            }
+            continue;
+        };
+        // `typed_value` のグループがあるかどうかは、Shredding したフィールドの葉の
+        // Definition Level で分かる。フィールドの葉は、`typed_value` のグループが
+        // 存在する行では、その分だけ深い Definition Level を持つ
+        let typed_group_def = group_def + 1;
+        let typed_group_present = field_level(0, row).is_some_and(|level| level >= typed_group_def);
+        for index in 0..shredding.fields().len() {
+            if field_level(index, row)
+                .is_some_and(|level| (level >= typed_group_def) != typed_group_present)
+            {
+                return Err(invalid(
+                    "shredded variant leaves disagree on the typed value group",
+                ));
+            }
+        }
+        if !typed_group_present {
+            // オブジェクトではない値は、`value` に全体が入っている
+            if value_present {
+                values.push(VariantValue::from_encoded(metadata, value_bytes));
+            } else {
+                values.push(variant::encode(&Variant::Null)?);
+            }
+            continue;
+        }
+        // オブジェクトである。Shredding したフィールドと、`value` に残したフィールドを合わせる
+        let mut fields: Vec<(String, Variant)> = Vec::new();
+        for (index, shredded_field) in shredding.fields().iter().enumerate() {
+            let field_bytes = &field_values[index].0[row];
+            let field_present =
+                field_level(index, row).is_some_and(|level| level == field_values[index].2);
+            let typed_present = typed_leaves[index].present(row);
+            match (field_present, typed_present) {
+                (true, true) => {
+                    return Err(invalid(
+                        "shredded variant field has both value and typed_value",
+                    ));
+                }
+                // フィールドが存在しない
+                (false, false) => continue,
+                // 型が一致しない値は、`value` に Variant として入っている
+                (true, false) => {
+                    let field = variant::decode(metadata.as_slice(), field_bytes)?;
+                    fields.push((shredded_field.name().to_string(), field));
+                }
+                // 型が一致した値は、`typed_value` に入っている
+                (false, true) => {
+                    let scalar = typed_scalar_at(&typed_leaves[index].values, row);
+                    fields.push((
+                        shredded_field.name().to_string(),
+                        variant::from_shredded_scalar(&scalar),
+                    ));
+                }
+            }
+        }
+        // `value` に残したフィールドを足す。Shredding したフィールドと同じキーがあれば、
+        // 再エンコードのときに重複したキーとして拒否される
+        if value_present {
+            let partial = variant::decode(metadata.as_slice(), &value_bytes)?;
+            let Variant::Object(rest) = partial else {
+                return Err(invalid("partially shredded variant value is not an object"));
+            };
+            fields.extend(rest);
+        }
+        let object = Variant::Object(fields);
+        values.push(
+            variant::encode_shredded(&object, shredding)
+                .map_err(|_| invalid("shredded variant value cannot be encoded"))?,
+        );
+    }
+    Ok(values)
 }
 
 /// 読み出すカラムの選択。
@@ -771,16 +1123,13 @@ struct LeafReadContext<'a> {
 
 /// スキーマのカラムごとの、最初の Column Chunk の位置を返す。
 ///
-/// Variant は 2 つの葉のカラムを持つため、1 つ分ではなく 2 つ分進める。
+/// VARIANT は Shredding の定義に応じて複数の葉のカラムを持つため、その数だけ進める。
 fn column_chunk_starts(schema: &Schema) -> Vec<usize> {
     let mut starts = Vec::with_capacity(schema.fields().len());
     let mut next = 0;
     for field in schema.fields() {
         starts.push(next);
-        next += match field.data_type() {
-            DataType::Variant => 2,
-            _ => 1,
-        };
+        next += format::leaf_count(field);
     }
     starts
 }
@@ -816,18 +1165,18 @@ fn check_page_size(page: &PageInfo, limits: &ReadLimits) -> Result<(), Error> {
 
 /// 読み出した値が占める推定バイト数を、ファイル全体の上限へ足す。
 ///
+/// `validity_bytes` は、Definition Level の並びが占めるバイト数である。
+///
 /// ページの展開後のサイズではなく、`Vec<String>` や `Vec<Vec<u8>>` の管理領域も含む
 /// [`Values::estimated_bytes`] を使う。ページの上限だけでは、短い値が多数ある場合の
 /// メモリ量を抑えられないためである。
 fn consume_values_budget(
     values: &Values,
-    validity: Option<&[bool]>,
+    validity_bytes: usize,
     limits: &ReadLimits,
     used_bytes: &mut usize,
 ) -> Result<(), Error> {
-    let bytes = values
-        .estimated_bytes()
-        .saturating_add(validity.map_or(0, <[bool]>::len));
+    let bytes = values.estimated_bytes().saturating_add(validity_bytes);
     check_decoded_bytes(*used_bytes, bytes, 0, 0, limits.max_decoded_bytes)?;
     *used_bytes += bytes;
     Ok(())
@@ -917,6 +1266,7 @@ pub fn read_footer(
             chunk_range(chunk, footer_start)?;
         }
     }
+    let columns = aggregate_columns(&info.schema, &info.row_groups)?;
     Ok(FooterInfo {
         schema: info.schema,
         num_rows: info.num_rows,
@@ -926,8 +1276,160 @@ pub fn read_footer(
             .iter()
             .map(|row_group| row_group.num_rows)
             .collect(),
+        row_group_offsets: info
+            .row_groups
+            .iter()
+            .map(|row_group| {
+                row_group
+                    .chunks
+                    .iter()
+                    .map(|chunk| {
+                        chunk
+                            .dictionary_page_offset
+                            .unwrap_or(chunk.data_page_offset)
+                    })
+                    .min()
+                    .unwrap_or(0)
+            })
+            .collect(),
+        columns,
         footer_bytes: usize::try_from(footer_len).unwrap_or(usize::MAX),
     })
+}
+
+/// ローグループごとの統計を、カラムごとの統計にまとめる
+///
+/// フラットなカラムだけを対象にする。Variant の子のカラムは Iceberg のスキーマの
+/// カラムに対応しないため、含めない。
+fn aggregate_columns(
+    schema: &Schema,
+    row_groups: &[format::RowGroupInfo],
+) -> Result<Vec<ColumnStatistics>, Error> {
+    let paths = format::leaf_paths(schema);
+    let mut columns = Vec::new();
+    for (index, path) in paths.iter().enumerate() {
+        if path.len() != 1 {
+            continue;
+        }
+        let [name] = path.as_slice() else {
+            continue;
+        };
+        let Some(field) = schema.fields().iter().find(|field| field.name() == name) else {
+            return Err(invalid("column path does not match the schema"));
+        };
+        let data_type = field.data_type();
+        let mut compressed_size = 0u64;
+        let mut num_values = 0u64;
+        let mut null_count = Some(0u64);
+        let mut min_value: Option<Vec<u8>> = None;
+        let mut max_value: Option<Vec<u8>> = None;
+        let mut bounds_known = true;
+        for row_group in row_groups {
+            let chunk = &row_group.chunks[index];
+            compressed_size = compressed_size
+                .checked_add(chunk.compressed_size)
+                .ok_or_else(|| invalid("column sizes overflow"))?;
+            num_values = num_values
+                .checked_add(chunk.num_values)
+                .ok_or_else(|| invalid("column value counts overflow"))?;
+            let Some(statistics) = &chunk.statistics else {
+                null_count = None;
+                bounds_known = false;
+                continue;
+            };
+            null_count = match (null_count, statistics.null_count) {
+                (Some(total), Some(count)) => total.checked_add(count),
+                _ => None,
+            };
+            match (&statistics.min_value, &statistics.max_value) {
+                (Some(min), Some(max)) => {
+                    min_value = Some(smaller_value(data_type, min_value, min)?);
+                    max_value = Some(larger_value(data_type, max_value, max)?);
+                }
+                _ => bounds_known = false,
+            }
+        }
+        columns.push(ColumnStatistics {
+            path: path.clone(),
+            compressed_size,
+            num_values,
+            null_count,
+            min_value: if bounds_known { min_value } else { None },
+            max_value: if bounds_known { max_value } else { None },
+        });
+    }
+    Ok(columns)
+}
+
+/// 2 つの統計の値を、データ型に応じた順序で比べる
+fn compare_values(
+    data_type: DataType,
+    left: &[u8],
+    right: &[u8],
+) -> Result<core::cmp::Ordering, Error> {
+    match data_type {
+        // false < true の順序で比べる
+        DataType::Boolean => Ok(left.cmp(right)),
+        // 符号付き整数として比べる
+        DataType::Int32 => {
+            Ok(i32::from_le_bytes(fixed(left)?).cmp(&i32::from_le_bytes(fixed(right)?)))
+        }
+        // 時刻は、符号付き整数としての順序で比べる
+        DataType::Int64 | DataType::Timestamp => {
+            Ok(i64::from_le_bytes(fixed(left)?).cmp(&i64::from_le_bytes(fixed(right)?)))
+        }
+        // 浮動小数点数は全順序で比べる
+        DataType::Float32 => Ok(f32::from_bits(u32::from_le_bytes(fixed(left)?))
+            .total_cmp(&f32::from_bits(u32::from_le_bytes(fixed(right)?)))),
+        DataType::Float64 => Ok(f64::from_bits(u64::from_le_bytes(fixed(left)?))
+            .total_cmp(&f64::from_bits(u64::from_le_bytes(fixed(right)?)))),
+        // 符号なしのバイト列として比べる
+        DataType::Binary | DataType::String => Ok(left.cmp(right)),
+        DataType::Variant => Err(invalid("variant columns have no statistics")),
+    }
+}
+
+/// 固定長の値のバイト列を、決まった長さの配列にする
+fn fixed<const N: usize>(bytes: &[u8]) -> Result<[u8; N], Error> {
+    bytes
+        .try_into()
+        .map_err(|_| invalid("column statistics value has an invalid length"))
+}
+
+/// 候補のほうが小さければ、候補を返す
+fn smaller_value(
+    data_type: DataType,
+    current: Option<Vec<u8>>,
+    candidate: &[u8],
+) -> Result<Vec<u8>, Error> {
+    match current {
+        None => Ok(candidate.to_vec()),
+        Some(value) => {
+            if compare_values(data_type, candidate, &value)? == core::cmp::Ordering::Less {
+                Ok(candidate.to_vec())
+            } else {
+                Ok(value)
+            }
+        }
+    }
+}
+
+/// 候補のほうが大きければ、候補を返す
+fn larger_value(
+    data_type: DataType,
+    current: Option<Vec<u8>>,
+    candidate: &[u8],
+) -> Result<Vec<u8>, Error> {
+    match current {
+        None => Ok(candidate.to_vec()),
+        Some(value) => {
+            if compare_values(data_type, candidate, &value)? == core::cmp::Ordering::Greater {
+                Ok(candidate.to_vec())
+            } else {
+                Ok(value)
+            }
+        }
+    }
 }
 
 /// ページヘッダーに続く、圧縮後のページ本体を取り出す。
@@ -1073,6 +1575,160 @@ mod tests {
 
     use super::*;
 
+    /// Footer の統計情報は、ローグループをまたいでカラムごとにまとめられる。
+    #[test]
+    fn footer_aggregates_column_statistics_across_row_groups() {
+        use crate::parquet::column::{Column, ColumnBatch};
+        use crate::parquet::encoder::{EncoderOptions, ParquetEncoder};
+        use crate::parquet::schema::Field;
+
+        let schema = Schema::new(vec![
+            Field::new("value", DataType::Int64),
+            Field::new("name", DataType::String),
+        ])
+        .expect("スキーマは正しい");
+        let mut encoder = ParquetEncoder::new(schema, EncoderOptions::default());
+        for (value, name) in [(7i64, "c"), (-3, "a")] {
+            let batch = ColumnBatch::new(vec![
+                Column::int64(vec![value]),
+                Column::string(vec![name.to_string()]),
+            ])
+            .expect("バッチは正しい");
+            encoder.append_batch(&batch).expect("追加できる");
+            // 1 行ごとにローグループを確定させ、まとめる対象を作る
+            encoder.flush_row_group().expect("確定できる");
+        }
+        encoder.finish().expect("終了できる");
+        let bytes = encoder.drain();
+        let info = read_footer(&bytes, bytes.len() as u64, bytes.len()).expect("読める");
+
+        assert_eq!(info.num_row_groups(), 2);
+        // 行グループの開始オフセットは、ファイルの先頭から昇順に並ぶ
+        let offsets = info.row_group_offsets();
+        assert_eq!(offsets.len(), 2);
+        assert!(offsets[0] >= 4, "Magic Bytes の後ろから始まる");
+        assert!(offsets[0] < offsets[1]);
+        assert!(offsets[1] < bytes.len() as u64);
+        let columns = info.column_statistics();
+        assert_eq!(columns.len(), 2);
+        // 整数のカラムは、符号付きの順序で最小値と最大値をまとめる
+        assert_eq!(columns[0].path(), ["value".to_string()]);
+        assert_eq!(columns[0].num_values(), 2);
+        assert_eq!(columns[0].null_count(), Some(0));
+        assert_eq!(
+            columns[0].min_value(),
+            Some((-3i64).to_le_bytes().as_slice())
+        );
+        assert_eq!(columns[0].max_value(), Some(7i64.to_le_bytes().as_slice()));
+        // 文字列のカラムは、バイト列の辞書順で最小値と最大値をまとめる
+        assert_eq!(columns[1].path(), ["name".to_string()]);
+        assert_eq!(columns[1].min_value(), Some(b"a".as_slice()));
+        assert_eq!(columns[1].max_value(), Some(b"c".as_slice()));
+    }
+
+    /// 統計情報を書かない設定では、NULL の個数も最小値も最大値もない。
+    #[test]
+    fn footer_has_no_statistics_when_disabled() {
+        use crate::parquet::column::{Column, ColumnBatch};
+        use crate::parquet::encoder::{EncoderOptions, ParquetEncoder};
+        use crate::parquet::schema::Field;
+
+        let schema =
+            Schema::new(vec![Field::new("value", DataType::Int64)]).expect("スキーマは正しい");
+        let mut encoder = ParquetEncoder::new(
+            schema,
+            EncoderOptions {
+                statistics: false,
+                ..Default::default()
+            },
+        );
+        let batch = ColumnBatch::new(vec![Column::int64(vec![1, 2])]).expect("バッチは正しい");
+        encoder.append_batch(&batch).expect("追加できる");
+        encoder.finish().expect("終了できる");
+        let bytes = encoder.drain();
+        let info = read_footer(&bytes, bytes.len() as u64, bytes.len()).expect("読める");
+
+        let columns = info.column_statistics();
+        assert_eq!(columns.len(), 1);
+        assert_eq!(columns[0].num_values(), 2);
+        assert_eq!(columns[0].null_count(), None);
+        assert_eq!(columns[0].min_value(), None);
+        assert_eq!(columns[0].max_value(), None);
+    }
+
+    /// 全 NULL のローグループを含むカラムは、NULL の個数を足し、最小値と最大値を落とす。
+    #[test]
+    fn footer_statistics_merge_null_counts_across_row_groups() {
+        use crate::parquet::column::{Column, ColumnBatch};
+        use crate::parquet::encoder::{EncoderOptions, ParquetEncoder};
+        use crate::parquet::schema::Field;
+
+        let schema = Schema::new(vec![
+            Field::new("value", DataType::Int64),
+            Field::nullable("maybe", DataType::Int64),
+        ])
+        .expect("スキーマは正しい");
+        let mut encoder = ParquetEncoder::new(schema, EncoderOptions::default());
+        let first = ColumnBatch::new(vec![
+            Column::int64(vec![1]),
+            Column::int64(vec![0])
+                .with_validity(vec![false])
+                .expect("有効フラグの個数は一致している"),
+        ])
+        .expect("バッチは正しい");
+        encoder.append_batch(&first).expect("追加できる");
+        encoder.flush_row_group().expect("確定できる");
+        let second = ColumnBatch::new(vec![
+            Column::int64(vec![2]),
+            Column::int64(vec![5])
+                .with_validity(vec![true])
+                .expect("有効フラグの個数は一致している"),
+        ])
+        .expect("バッチは正しい");
+        encoder.append_batch(&second).expect("追加できる");
+        encoder.finish().expect("終了できる");
+        let bytes = encoder.drain();
+        let info = read_footer(&bytes, bytes.len() as u64, bytes.len()).expect("読める");
+
+        let columns = info.column_statistics();
+        assert_eq!(columns[1].num_values(), 2);
+        assert_eq!(columns[1].null_count(), Some(1));
+        assert!(columns[1].min_value().is_none());
+        assert!(columns[1].max_value().is_none());
+    }
+
+    /// NaN だけのローグループを含むカラムは、最小値と最大値を落とす。
+    #[test]
+    fn footer_statistics_drop_bounds_for_all_nan_row_groups() {
+        use crate::parquet::column::{Column, ColumnBatch};
+        use crate::parquet::encoder::{EncoderOptions, ParquetEncoder};
+        use crate::parquet::schema::Field;
+
+        let schema =
+            Schema::new(vec![Field::new("value", DataType::Float64)]).expect("スキーマは正しい");
+        let mut encoder = ParquetEncoder::new(schema, EncoderOptions::default());
+        encoder
+            .append_batch(
+                &ColumnBatch::new(vec![Column::float64(vec![f64::NAN])]).expect("バッチは正しい"),
+            )
+            .expect("追加できる");
+        encoder.flush_row_group().expect("確定できる");
+        encoder
+            .append_batch(
+                &ColumnBatch::new(vec![Column::float64(vec![1.0])]).expect("バッチは正しい"),
+            )
+            .expect("追加できる");
+        encoder.finish().expect("終了できる");
+        let bytes = encoder.drain();
+        let info = read_footer(&bytes, bytes.len() as u64, bytes.len()).expect("読める");
+
+        let columns = info.column_statistics();
+        assert_eq!(columns[0].num_values(), 2);
+        assert_eq!(columns[0].null_count(), Some(0));
+        assert!(columns[0].min_value().is_none());
+        assert!(columns[0].max_value().is_none());
+    }
+
     /// 4 GiB を超えるオフセットでも、範囲の計算を usize に丸めずに行う。
     #[test]
     fn chunk_range_accepts_offsets_above_four_gibibytes() {
@@ -1082,6 +1738,8 @@ mod tests {
             dictionary_page_offset: Some(base),
             data_page_offset: base + 10,
             compressed_size: 20,
+            num_values: 1,
+            statistics: None,
         };
         assert_eq!(chunk_range(&chunk, base + 100), Ok((base, base + 20)));
     }
@@ -1149,5 +1807,53 @@ mod tests {
         let info = read_footer(&tail, file_len, 1024 * 1024).expect("Footer を読める");
         assert_eq!(info.num_rows(), 1);
         assert_eq!(info.row_group_rows(), &[1]);
+    }
+}
+
+#[cfg(test)]
+mod row_lineage_tests {
+    use super::{ParquetReader, read_footer};
+    use crate::parquet::column::{Column, ColumnBatch};
+    use crate::parquet::encoder::{EncoderOptions, ParquetEncoder};
+    use crate::parquet::schema::{DataType, Field, Schema};
+    use crate::row_lineage;
+    use alloc::vec;
+
+    /// 行リネージの予約 field ID を持つ Parquet を、そのまま読み戻せる。
+    #[test]
+    fn reserved_row_lineage_field_ids_round_trip() {
+        let [row_id, last_updated] = row_lineage::fields();
+        assert!(row_lineage::is_field(&row_id));
+        assert!(row_lineage::is_field(&last_updated));
+        let schema = Schema::new(vec![
+            Field::new("id", DataType::Int64),
+            row_id,
+            last_updated,
+        ])
+        .expect("スキーマは正しい");
+        let mut encoder = ParquetEncoder::new(schema.clone(), EncoderOptions::default());
+        let batch = ColumnBatch::new(vec![
+            Column::int64(vec![10]),
+            Column::int64(vec![0]),
+            Column::int64(vec![1]),
+        ])
+        .expect("バッチは正しい");
+        encoder.append_batch(&batch).expect("追加できる");
+        encoder.finish().expect("終了できる");
+        let bytes = encoder.drain();
+
+        let footer = read_footer(&bytes, bytes.len() as u64, bytes.len()).expect("Footer を読める");
+        let fields = footer.schema().fields();
+        assert_eq!(fields.len(), 3);
+        assert_eq!(fields[1].field_id(), Some(row_lineage::ROW_ID_FIELD_ID));
+        assert_eq!(
+            fields[2].field_id(),
+            Some(row_lineage::LAST_UPDATED_SEQUENCE_NUMBER_FIELD_ID)
+        );
+
+        let reader = ParquetReader::new(&bytes).expect("Parquet を読める");
+        let read = reader.read_row_group(0, 10).expect("行グループを読める");
+        assert_eq!(read.num_rows(), 1);
+        assert_eq!(read.columns().len(), 3);
     }
 }

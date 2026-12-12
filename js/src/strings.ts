@@ -44,3 +44,19 @@ export function encodeStrings(values: readonly string[]): {
 export function messageOf(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
+
+/**
+ * 例外の名前を取り出す
+ *
+ * ブラウザの `DOMException` は、`Error` ではなくても `name` に種類を持つ。
+ * 容量不足は `QuotaExceededError` として判別できる。
+ */
+export function nameOf(error: unknown): string {
+  if (typeof error === "object" && error !== null) {
+    const name: unknown = Reflect.get(error, "name");
+    if (typeof name === "string" && name !== "") {
+      return name;
+    }
+  }
+  return "Error";
+}

@@ -5,6 +5,7 @@
 
 mod compaction;
 mod retention;
+mod schema;
 
 #[path = "../helpers/memory_storage.rs"]
 mod memory_storage;
@@ -13,10 +14,11 @@ use ake::action::Action;
 use ake::config::{EngineConfig, Retention};
 use ake::engine::Engine;
 use ake::error::Error;
-use ake::event::Event;
+use ake::event::{Event, FileEntry};
 use ake::id::{CommitId, OperationId, TableId};
 use ake::notification::Notification;
-use ake::parquet::column::{Column, ColumnBatch};
+use ake::parquet::column::{Column, ColumnBatch, Values};
+use ake::parquet::reader::ParquetReader;
 use ake::parquet::schema::{DataType, Field, Schema};
 use memory_storage::MemoryStorage;
 
@@ -932,6 +934,63 @@ fn recovery_deletes_segments_superseded_by_a_compacted_segment() {
     ));
 }
 
+/// 復旧で置き換え済みのセグメントを残すエンジンは、入力のファイルも一覧に残す。
+///
+/// Iceberg のカタログは、保持している過去のスナップショットから、まとめる前のファイルを
+/// 参照する。復旧で削除すると、参照先が消えて過去のスナップショットを読めなくなる。
+#[test]
+fn recovery_keeps_superseded_segments_when_configured() {
+    let mut storage = MemoryStorage::new();
+    for path in [
+        // 000000 と 000001 は、まとめたセグメントに置き換え済みである
+        "tables/clock/partition_ms=3600000/partition_start_ms=3600000/000000.parquet",
+        "tables/clock/partition_ms=3600000/partition_start_ms=3600000/000001.parquet",
+        "tables/clock/partition_ms=3600000/partition_start_ms=3600000/000000-000001.parquet",
+    ] {
+        storage.files.insert(path.to_string(), b"dummy".to_vec());
+    }
+
+    // 起動した実時刻を 1 時間にすると、アクティブパーティションは 3600000 になる
+    let mut config = EngineConfig::new();
+    config.initial_wall_ms = 3_600_000;
+    let mut engine = Engine::new_keeping_superseded_segments(config).expect("設定は正しい");
+    storage.run(&mut engine);
+    assert_eq!(
+        notifications(&mut engine),
+        vec![Notification::Ready {
+            deleted_incomplete_segments: 0,
+            // 置き換え済みでも削除しない
+            deleted_superseded_segments: 0,
+            expiry_candidate_partitions: 0,
+            expiry_candidate_segments: 0,
+            expiry_candidate_bytes: 0,
+        }]
+    );
+    // 削除を依頼しないため、入力のファイルも残る
+    assert!(storage.files.contains_key(
+        "tables/clock/partition_ms=3600000/partition_start_ms=3600000/000000.parquet"
+    ));
+    assert!(storage.files.contains_key(
+        "tables/clock/partition_ms=3600000/partition_start_ms=3600000/000001.parquet"
+    ));
+
+    // 入力を含む 3 つのセグメントが、そのまま一覧に入る
+    let mut paths: Vec<&str> = engine
+        .segments()
+        .iter()
+        .map(|segment| segment.path.as_str())
+        .collect();
+    paths.sort_unstable();
+    assert_eq!(
+        paths,
+        vec![
+            "tables/clock/partition_ms=3600000/partition_start_ms=3600000/000000-000001.parquet",
+            "tables/clock/partition_ms=3600000/partition_start_ms=3600000/000000.parquet",
+            "tables/clock/partition_ms=3600000/partition_start_ms=3600000/000001.parquet",
+        ]
+    );
+}
+
 /// 同じ操作列を、行の追加だけを [`Engine::append`] と [`Engine::append_owned`] で
 /// 切り替えて実行し、依頼された操作と通知を集める。
 ///
@@ -1132,4 +1191,65 @@ fn rename_failure_discards_segment_and_fails_commit() {
     assert!(matches!(&delete, Action::Delete { path, .. } if path == incomplete));
     assert_eq!(engine.poll_action(), None);
     assert!(storage.files.is_empty());
+}
+
+/// 列挙に同じパスが 2 回現れても、確定済みの一覧には 1 つだけ残す。
+#[test]
+fn recovery_dedupes_repeated_paths_when_keeping_superseded_segments() {
+    let mut config = EngineConfig::new();
+    config.initial_wall_ms = 3_600_000;
+    let mut engine = Engine::new_keeping_superseded_segments(config).expect("設定は正しい");
+    let action = engine.poll_action().expect("列挙が依頼される");
+    let path =
+        "tables/clock/partition_ms=3600000/partition_start_ms=3600000/000000.parquet".to_string();
+    engine
+        .handle_event(Event::Listed {
+            operation: action.operation(),
+            entries: vec![
+                FileEntry {
+                    path: path.clone(),
+                    size: 10,
+                },
+                FileEntry { path, size: 10 },
+            ],
+        })
+        .expect("結果は受け付けられる");
+
+    let paths: Vec<&str> = engine
+        .segments()
+        .iter()
+        .map(|segment| segment.path.as_str())
+        .collect();
+    assert_eq!(
+        paths,
+        ["tables/clock/partition_ms=3600000/partition_start_ms=3600000/000000.parquet"]
+    );
+}
+
+/// データファイルには、ユーザーのカラムの後ろにパーティションの開始時刻のカラムが入る。
+#[test]
+fn segments_include_the_partition_start_column() {
+    let mut config = EngineConfig::new();
+    config.initial_wall_ms = 7_200_000;
+    let (mut engine, mut storage) = ready_engine(config);
+    let table = engine.create_table("clock", schema()).expect("作成できる");
+    engine.append(table, &batch(2), 0).expect("追加できる");
+    engine.commit().expect("コミットできる");
+    storage.run(&mut engine);
+
+    let path = "tables/clock/partition_ms=3600000/partition_start_ms=7200000/000000.parquet";
+    let bytes = storage.files.get(path).expect("ファイルがある");
+    let reader = ParquetReader::new(bytes).expect("読める");
+    let schema = reader.schema();
+    assert_eq!(schema.fields().len(), 2);
+    assert_eq!(schema.fields()[0].name(), "value");
+    assert_eq!(schema.fields()[1].name(), "_ake_partition_start_ms");
+    assert_eq!(schema.fields()[1].data_type(), DataType::Int64);
+
+    // パーティションの開始時刻が、すべての行に書かれている
+    let batch = reader.read_row_group(0, 1024).expect("読める");
+    let Values::Int64(values) = batch.columns()[1].values() else {
+        panic!("パーティションのカラムが INT64 ではない");
+    };
+    assert_eq!(values, &[7_200_000, 7_200_000]);
 }

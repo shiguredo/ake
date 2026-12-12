@@ -29,8 +29,103 @@ pub enum DataType {
     /// 半構造化データ (JSON のように、行ごとに形の異なる値)。
     ///
     /// Parquet の VARIANT 論理型を付けたグループとして保存する。グループは BYTE_ARRAY の
-    /// `metadata` と `value` を持ち、値を型付きのカラムへ切り出す Shredding は行わない。
+    /// `metadata` と `value` を持ち、[`Field::with_variant_shredding`] で指定した
+    /// フィールドを型付きの `typed_value` へ切り出す (Shredding) ことができる。
     Variant,
+}
+
+/// Variant の Shredding で、型付きの `typed_value` へ切り出すフィールド 1 つ分の定義。
+///
+/// 根拠: Apache Parquet Format の VariantShredding.md "Objects"。
+/// フォーマットは後方互換を保って拡張されるが、将来変更される可能性はある。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VariantShreddedField {
+    name: String,
+    data_type: DataType,
+}
+
+impl VariantShreddedField {
+    /// フィールド名と、`typed_value` に書くデータ型から作る。
+    ///
+    /// データ型として使えるのは、Variant のプリミティブ型に対応する
+    /// [`DataType::Boolean`] / [`DataType::Int64`] / [`DataType::Float64`] /
+    /// [`DataType::String`] だけである。検証は [`VariantShredding::new`] で行う。
+    pub fn new(name: impl Into<String>, data_type: DataType) -> Self {
+        Self {
+            name: name.into(),
+            data_type,
+        }
+    }
+
+    /// フィールド名を返す。
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// `typed_value` に書くデータ型を返す。
+    pub fn data_type(&self) -> DataType {
+        self.data_type
+    }
+}
+
+/// Variant の Shredding の定義。
+///
+/// トップレベルのオブジェクトのフィールドのうち、ここに並べたものを `typed_value` へ
+/// 切り出す。並びは Parquet の `typed_value` のグループに現れる順である。
+///
+/// Shredding は任意であり、この定義を持たない VARIANT のカラムは、`metadata` と `value`
+/// だけを持つグループとして書く。
+///
+/// Shredding するカラムへ渡す値は、[`crate::parquet::variant::encode_shredded`] で、この
+/// 定義に従ってエンコードしなければならない。定義は Parquet のスキーマの一部であるため、
+/// 同じテーブルのファイルは同じ定義を持つようにする。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VariantShredding {
+    fields: Vec<VariantShreddedField>,
+}
+
+impl VariantShredding {
+    /// フィールドの並びから Shredding の定義を作る。
+    ///
+    /// 以下の場合はエラーを返す。
+    ///
+    /// - フィールドが 1 つもない
+    /// - フィールド名が空文字列である、または重複している
+    /// - データ型が Variant のプリミティブ型に対応していない
+    pub fn new(fields: Vec<VariantShreddedField>) -> Result<Self, Error> {
+        if fields.is_empty() {
+            return Err(Error::InvalidVariantShredding {
+                reason: "shredded fields are empty",
+            });
+        }
+        for (index, field) in fields.iter().enumerate() {
+            if field.name.is_empty() {
+                return Err(Error::InvalidVariantShredding {
+                    reason: "shredded field name is empty",
+                });
+            }
+            // フィールド数は少数である前提のため、集合を作らず総当たりで重複を調べる
+            if fields[..index].iter().any(|other| other.name == field.name) {
+                return Err(Error::InvalidVariantShredding {
+                    reason: "shredded field names are not unique",
+                });
+            }
+            if !matches!(
+                field.data_type,
+                DataType::Boolean | DataType::Int64 | DataType::Float64 | DataType::String
+            ) {
+                return Err(Error::InvalidVariantShredding {
+                    reason: "shredded field type is not supported",
+                });
+            }
+        }
+        Ok(Self { fields })
+    }
+
+    /// フィールドの並びを返す。
+    pub fn fields(&self) -> &[VariantShreddedField] {
+        &self.fields
+    }
 }
 
 /// スキーマを構成する 1 つのカラムの定義。
@@ -39,6 +134,10 @@ pub struct Field {
     name: String,
     data_type: DataType,
     nullable: bool,
+    /// Parquet に書く field ID。省略した場合はカラムの並びから決める。
+    field_id: Option<i32>,
+    /// VARIANT のカラムの Shredding の定義。`None` なら Shredding しない。
+    variant_shredding: Option<VariantShredding>,
 }
 
 impl Field {
@@ -50,6 +149,8 @@ impl Field {
             name: name.into(),
             data_type,
             nullable: false,
+            field_id: None,
+            variant_shredding: None,
         }
     }
 
@@ -61,6 +162,8 @@ impl Field {
             name: name.into(),
             data_type,
             nullable: true,
+            field_id: None,
+            variant_shredding: None,
         }
     }
 
@@ -77,6 +180,38 @@ impl Field {
     /// NULL を許容するかどうかを返す。
     pub fn is_nullable(&self) -> bool {
         self.nullable
+    }
+
+    /// Parquet に書く field ID を指定する。
+    pub fn with_field_id(mut self, field_id: i32) -> Self {
+        self.field_id = Some(field_id);
+        self
+    }
+
+    /// 指定された field ID を返す。
+    pub fn field_id(&self) -> Option<i32> {
+        self.field_id
+    }
+
+    /// VARIANT のカラムに Shredding の定義を設定する。
+    ///
+    /// データ型が [`DataType::Variant`] ではない場合は
+    /// [`Error::InvalidVariantShredding`] を返す。
+    pub fn with_variant_shredding(mut self, shredding: VariantShredding) -> Result<Self, Error> {
+        if self.data_type != DataType::Variant {
+            return Err(Error::InvalidVariantShredding {
+                reason: "shredding is only allowed for variant columns",
+            });
+        }
+        self.variant_shredding = Some(shredding);
+        Ok(self)
+    }
+
+    /// VARIANT のカラムの Shredding の定義を返す。
+    ///
+    /// Shredding しない場合は `None` を返す。
+    pub fn variant_shredding(&self) -> Option<&VariantShredding> {
+        self.variant_shredding.as_ref()
     }
 }
 
@@ -103,6 +238,13 @@ impl Schema {
         for (index, field) in fields.iter().enumerate() {
             if field.name.is_empty() {
                 return Err(Error::EmptyColumnName { index });
+            }
+            // Shredding の定義は VARIANT のカラムにだけ付けられる。`Field` の
+            // 組み立てで検証しているが、複写や組み替えで崩れていないか確かめる
+            if field.variant_shredding.is_some() && field.data_type != DataType::Variant {
+                return Err(Error::InvalidVariantShredding {
+                    reason: "shredding is only allowed for variant columns",
+                });
             }
             // カラム数は少数である前提のため、集合を作らず総当たりで重複を調べる
             if fields[..index].iter().any(|other| other.name == field.name) {

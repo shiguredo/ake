@@ -18,9 +18,22 @@ use crate::table::for_each_value;
 #[wasm_bindgen]
 impl Engine {
     /// 組み立て中の、JSON のキーから型付きのカラムへの対応を空にする。
+    ///
+    /// Shredding するキーの指定も空にする。
     #[wasm_bindgen(js_name = jsonMappingClear)]
     pub fn json_mapping_clear(&mut self) {
         self.json_columns.clear();
+        self.json_shredding.clear();
+    }
+
+    /// 組み立て中の対応に、VARIANT のカラムで Shredding するキーを 1 つ追加する。
+    ///
+    /// `key` は [`Engine::json_mapping_add`] で追加した型付きのカラムのキーでなければ
+    /// ならない。指定したキーの値は、VARIANT のカラムの `typed_value` としても書き、
+    /// 列指向の表現とカラム統計で読めるようにする。
+    #[wasm_bindgen(js_name = jsonShreddingAdd)]
+    pub fn json_shredding_add(&mut self, key: String) {
+        self.json_shredding.push(key);
     }
 
     /// 組み立て中の対応に、型付きのカラムを 1 つ追加する。
@@ -64,7 +77,8 @@ impl Engine {
     #[wasm_bindgen(js_name = createJsonTable)]
     pub fn create_json_table(&mut self, name: &str, payload: String) -> Result<u32, JsError> {
         let columns = core::mem::take(&mut self.json_columns);
-        let mapping = JsonMapping::new(columns, payload).map_err(js_error)?;
+        let shredded = core::mem::take(&mut self.json_shredding);
+        let mapping = JsonMapping::with_shredding(columns, payload, shredded).map_err(js_error)?;
         let table = self
             .engine
             .create_table(name, mapping.schema().clone())

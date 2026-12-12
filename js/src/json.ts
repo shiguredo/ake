@@ -84,6 +84,51 @@ export function jsonColumnsOf(schema: JsonSchema): JsonColumnDefinition[] {
 }
 
 /**
+ * Shredding するキーを検証して返す
+ *
+ * 指定がなければ空の並びを返す。キーが文字列ではない、同じキーを 2 つ以上指定した、
+ * 型付きのカラムにないキーを指定した、時刻のカラムのキーを指定した場合は例外を投げる。
+ */
+export function jsonShreddedKeysOf(
+  schema: JsonSchema,
+  columns: readonly JsonColumnDefinition[],
+): string[] {
+  const keys: unknown = schema.shredded;
+  if (keys === undefined) {
+    return [];
+  }
+  if (!Array.isArray(keys)) {
+    throw new TypeError(
+      `invalid shredded keys: expected an array of strings, actual=${typeof keys}`,
+    );
+  }
+  const shredded: string[] = [];
+  for (const [index, key] of keys.entries()) {
+    if (typeof key !== "string") {
+      throw new TypeError(
+        `invalid shredded key: expected a string, index=${index}, actual=${typeof key}`,
+      );
+    }
+    if (shredded.includes(key)) {
+      throw new RangeError(`invalid shredded key: key is duplicated, key=${JSON.stringify(key)}`);
+    }
+    const column = columns.find((definition) => definition.key === key);
+    if (column === undefined) {
+      throw new RangeError(
+        `invalid shredded key: key has no typed column, key=${JSON.stringify(key)}`,
+      );
+    }
+    if (column.type.startsWith("timestamp")) {
+      throw new RangeError(
+        `invalid shredded key: timestamp columns cannot be shredded, key=${JSON.stringify(key)}`,
+      );
+    }
+    shredded.push(key);
+  }
+  return shredded;
+}
+
+/**
  * JSON のテキストを行として取り込むテーブル
  *
  * `Store.jsonTable()` で取得する。追加した行はコミットするまで永続化されない。

@@ -12,7 +12,15 @@ import type {
 } from "./wasm.ts";
 
 /** タブと共有ワーカーで照合する版。メッセージの互換性を壊す変更では値を上げる */
-export const WORKER_PROTOCOL_VERSION = 2;
+export const WORKER_PROTOCOL_VERSION = 7;
+
+/** メンテナンスで使う時計の値 */
+export interface MaintenanceClock {
+  /** エンジンを起動したときの実時刻。単位はエポックミリ秒 */
+  readonly wallMs: number;
+  /** エンジンを起動してから経過した単調時計のミリ秒 */
+  readonly elapsedMs: number;
+}
 
 /** ストアを開く依頼 */
 export interface OpenRequest {
@@ -23,6 +31,29 @@ export interface OpenRequest {
   readonly directory: string;
   /** ake-wasm の .wasm の URL */
   readonly wasmUrl: string;
+  /**
+   * Iceberg の設定を表す文字列
+   *
+   * カタログの名前、保持するスナップショットの数、正規化した保持期間を JSON にしたもので
+   * ある。同じエンジンを共有する接続は、すべて同じ値を使わなければならない。省略した
+   * 接続は Iceberg を使わない生の接続であり、値の照合には加えない。最初に Iceberg の設定を
+   * 持つ接続が来たときに、その値へ束縛する。
+   */
+  readonly icebergSettings: string | undefined;
+  /**
+   * Iceberg のカタログの名前
+   *
+   * 省略した接続は Iceberg を使わない生の接続である。指定した接続は、OPFS のディレクトリが
+   * 同じカタログに属することを、ストアの排他を保持している間に確かめ、記録する。別の
+   * カタログに属するディレクトリは開けない。
+   */
+  readonly icebergCatalogName: string | undefined;
+  /**
+   * 起動時の復旧で、置き換え済みのセグメントを削除せずに一覧へ残すかどうか
+   *
+   * エンジンを起動するときにだけ使う。すでに開いているエンジンには影響しない。
+   */
+  readonly keepSupersededSegments: boolean;
   /** エンジンへ時刻を通知する間隔 (ミリ秒) */
   readonly tickIntervalMs: number;
   readonly options: Omit<EngineOptions, "initialClock" | "retention">;
@@ -67,6 +98,8 @@ export interface CreateJsonTableRequest {
   readonly columns: readonly JsonColumnDefinition[];
   /** テキストの全体を入れる、VARIANT のカラムの名前 */
   readonly payload: string;
+  /** VARIANT のカラムで Shredding する JSON のキー */
+  readonly shredded: readonly string[];
 }
 
 /** テーブル種別とスキーマの照合に使う文字列表現。カラムの順序も定義の一部である */
@@ -75,7 +108,35 @@ export function tableDefinitionOf(
 ): string {
   return request.type === "createTable"
     ? JSON.stringify({ type: request.type, fields: request.fields })
-    : JSON.stringify({ type: request.type, columns: request.columns, payload: request.payload });
+    : JSON.stringify({
+        type: request.type,
+        columns: request.columns,
+        payload: request.payload,
+        shredded: request.shredded,
+      });
+}
+
+/**
+ * スキーマが、既存のカラムを変えずに末尾へ追加する形になっているかどうかを返す
+ *
+ * 追加するカラムに既定値が必要かどうかは、呼び出し側が確かめる。
+ */
+export function fieldsExtend(
+  current: readonly FieldDefinition[],
+  next: readonly FieldDefinition[],
+): boolean {
+  return (
+    next.length > current.length &&
+    current.every((field, index) => {
+      const other = next[index];
+      return (
+        other !== undefined &&
+        field.name === other.name &&
+        field.type === other.type &&
+        field.nullable === other.nullable
+      );
+    })
+  );
 }
 
 /** 同名のテーブルが異なる定義で登録されている */
@@ -114,6 +175,73 @@ export interface CompactRequest {
   readonly id: number;
 }
 
+/**
+ * 入力を残したまま、小さなセグメントをまとめて書き直す依頼
+ *
+ * カタログを新しいスナップショットへ切り替えた後に、finalize で元のセグメントを削除する。
+ */
+export interface RewriteRequest {
+  readonly type: "rewrite";
+  readonly id: number;
+  /** 対象にするテーブルの名前。省略した場合はすべてのテーブルを対象にする */
+  readonly tables?: readonly string[];
+  /** 入力パスごとの、先頭行 ID とデータ sequence number。64 bit は文字列 */
+  readonly lineage?: Readonly<Record<string, readonly [string, string]>>;
+}
+
+/** 指定したセグメントを、指定したスキーマで書き直す依頼 */
+export interface RewriteSegmentsRequest {
+  readonly type: "rewriteSegments";
+  readonly id: number;
+  readonly table: string;
+  readonly paths: readonly string[];
+  readonly fields: readonly FieldDefinition[];
+  /** 追加したカラムの既定値。値は文字列にしたものである */
+  readonly defaults: Readonly<Record<string, string>>;
+  readonly lineage: Readonly<Record<string, readonly [string, string]>>;
+}
+
+/** 指定したセグメントを確定済みの一覧から外す依頼 */
+export interface RemoveSealedRequest {
+  readonly type: "removeSealed";
+  readonly id: number;
+  readonly paths: readonly string[];
+}
+
+/** メンテナンスで使う時計を得る依頼 */
+export interface MaintenanceClockRequest {
+  readonly type: "maintenanceClock";
+  readonly id: number;
+}
+
+/**
+ * 指定したセグメントを一覧から外し、削除する依頼
+ *
+ * 一覧から外すのは、読み取り中の一覧があるかどうかによらない。削除は、読み取り中の
+ * 一覧がなければ行う。
+ */
+export interface ReclaimFilesRequest {
+  readonly type: "reclaimFiles";
+  readonly id: number;
+  /** 削除する、テーブルのセグメントの相対パス */
+  readonly paths: readonly string[];
+}
+
+/** 確定済みの一覧に属さないファイルを削除する依頼 */
+export interface DeleteFilesRequest {
+  readonly type: "deleteFiles";
+  readonly id: number;
+  /** 削除する、ストアからの相対パス */
+  readonly paths: readonly string[];
+}
+
+/** rewrite が残した元のセグメントを削除する依頼 */
+export interface FinalizeRequest {
+  readonly type: "finalize";
+  readonly id: number;
+  readonly paths: readonly string[];
+}
+
 /** 確定済みのセグメントの一覧を得る依頼 */
 export interface SnapshotRequest {
   readonly type: "snapshot";
@@ -142,6 +270,13 @@ export type WorkerRequest =
   | AppendJsonRequest
   | CommitRequest
   | CompactRequest
+  | RewriteRequest
+  | RewriteSegmentsRequest
+  | FinalizeRequest
+  | RemoveSealedRequest
+  | MaintenanceClockRequest
+  | ReclaimFilesRequest
+  | DeleteFilesRequest
   | SnapshotRequest
   | GetFileRequest
   | CloseRequest;
@@ -157,6 +292,10 @@ export type ResultValue =
   | { readonly kind: "snapshot"; readonly segments: readonly SegmentInfo[] }
   | { readonly kind: "file"; readonly file: File }
   | { readonly kind: "compacted"; readonly result: CompactionResult }
+  | { readonly kind: "finalized"; readonly removed: number }
+  | { readonly kind: "removedSealed"; readonly removed: number }
+  | { readonly kind: "maintenanceClock"; readonly clock: MaintenanceClock }
+  | { readonly kind: "reclaimed"; readonly paths: readonly string[] }
   | { readonly kind: "done" };
 
 /** 依頼の成功を知らせる応答 */
@@ -198,10 +337,22 @@ export interface RetentionDropFailedEvent extends Omit<RetentionDropEvent, "type
   readonly type: "retentionDropFailed";
 }
 
+/** ストレージの I/O に失敗したことを知らせる通知 */
+export interface StorageErrorEvent {
+  readonly type: "storageError";
+  /** ブラウザが返したエラーの名前。`QuotaExceededError` などである */
+  readonly name: string;
+  /** ブラウザが返したエラーのメッセージ */
+  readonly message: string;
+  /** 対象のパス。特定できない場合は undefined */
+  readonly path: string | undefined;
+}
+
 /** ワーカーからタブへ送るメッセージ */
 export type WorkerResponse =
   | ResultResponse
   | ErrorResponse
   | DroppedEvent
   | RetentionDropEvent
-  | RetentionDropFailedEvent;
+  | RetentionDropFailedEvent
+  | StorageErrorEvent;

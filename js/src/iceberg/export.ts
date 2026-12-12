@@ -1,0 +1,695 @@
+// 確定済みの Parquet とカタログを、Rust の Iceberg スナップショット生成に接続する。
+// データの読み取りと OPFS への書き出しは、この層が担当する。
+
+import { readParquetFooter } from "../api/parquet.ts";
+import type { ParquetFooter } from "../api/parquet.ts";
+import type { JsonSchema } from "../json-types.ts";
+import { fieldsOf } from "../schema.ts";
+import type { Schema } from "../schema.ts";
+import type { SegmentInfo, Snapshot } from "../store.ts";
+import { fromCatalogStatistics, toCatalogStatistics } from "./catalog.ts";
+import type {
+  IcebergCatalogDataFile,
+  CatalogRecord,
+  ManifestColumnStatistics,
+  CatalogDeleteFile,
+} from "./catalog.ts";
+import { encodeIcebergSnapshot, fieldsForJson, originOf } from "./encode.ts";
+import type { FileForEncoding, IcebergFieldDefinition, ReplacedFileTotals } from "./encode.ts";
+
+// Iceberg のスキーマ照合は生成処理と同じ境界を使うため、このモジュールからも参照できる。
+export { fieldsForJson, matchesIcebergSchema } from "./encode.ts";
+export type { IcebergFieldDefinition } from "./encode.ts";
+
+/** Iceberg の組み立てに必要な、テーブルの種類に依存しない情報 */
+interface BuildOptions {
+  /** ストアの OPFS 上のディレクトリ名 */
+  readonly directory: string;
+  /** テーブルの名前 */
+  readonly table: string;
+  /** 組み立ての対象にするスナップショット */
+  readonly snapshot: Snapshot;
+  /** メタデータのバージョン。省略した場合は 1 にする */
+  readonly version?: number;
+  /** テーブルの UUID。省略した場合は作る */
+  readonly tableUuid?: string;
+  /** 前のスナップショットにあったデータファイルと、追加時の情報 */
+  readonly previousFiles?: ReadonlyMap<string, DataFileOrigin>;
+  /** コンパクションで書き直した出力の、先頭行 ID とデータ sequence number */
+  readonly rewrittenFiles?: ReadonlyMap<
+    string,
+    { readonly firstRowId: bigint; readonly dataSequenceNumber: number }
+  >;
+  /** 前のスナップショットの後の next-row-id。省略した場合は 0 にする */
+  readonly nextRowId?: bigint;
+  /** metadata.json の properties に、名前の対応表に加えて書く値 */
+  readonly properties?: Readonly<Record<string, string>>;
+  /** このスナップショットの操作。省略した場合は append にする */
+  readonly operation?: "append" | "replace" | "delete";
+  /** 置き換えで削除したデータファイルの概要 */
+  readonly deleted?: ReplacedFileTotals;
+  /** 置き換えで外した、以前のカタログのデータファイル */
+  readonly deletedFiles?: readonly IcebergCatalogDataFile[];
+  /** このスナップショットで追加する削除ベクター */
+  readonly deleteFiles?: readonly CatalogDeleteFile[];
+}
+
+/** スカラーカラムのテーブルの metadata を組み立てるときに渡す内容 */
+export interface BuildIcebergOptions extends BuildOptions {
+  /** テーブルのスキーマ */
+  readonly schema: Schema;
+}
+
+/** JSON テーブルの metadata を組み立てるときに渡す内容 */
+export interface BuildIcebergJsonOptions extends BuildOptions {
+  /** JSON テーブルのスキーマ */
+  readonly jsonSchema: JsonSchema;
+}
+
+/** Iceberg のデータファイル 1 つ分の情報 */
+export interface IcebergDataFile {
+  /** Iceberg のメタデータに書く場所。opfs:// で始まる */
+  readonly path: string;
+  /** ストアのディレクトリからの相対パス */
+  readonly relativePath: string;
+  /** ファイルのバイト数 */
+  readonly sizeInBytes: bigint;
+  /** ファイルの行数 */
+  readonly recordCount: bigint;
+  /** このファイルの先頭の行に割り当てる row ID */
+  readonly firstRowId: bigint;
+  /** パーティションの開始時刻 (エポックミリ秒) */
+  readonly partitionStartMs: number;
+  /** パーティションの幅 (ミリ秒) */
+  readonly partitionMs: number;
+  /** DuckDB-Wasm に登録する File。OPFS から取得したスナップショットである */
+  readonly file: File;
+  /** カラムの統計情報。求められない場合は `undefined` */
+  readonly statistics: ManifestColumnStatistics | undefined;
+  /** Parquet の行グループの開始オフセット */
+  readonly splitOffsets: readonly string[];
+  /** このスナップショットでの状態 */
+  readonly status: "added" | "existing";
+  /** ファイルが追加されたスナップショットの ID */
+  readonly addedSnapshotId: number;
+  /** ファイルが追加されたときの sequence number */
+  readonly dataSequenceNumber: number;
+}
+
+/** 組み立てた Iceberg テーブルの情報 */
+export interface IcebergTableData {
+  /** テーブルの場所。iceberg_scan() に渡す */
+  readonly tablePath: string;
+  /** メタデータのバージョン */
+  readonly version: number;
+  /** metadata.json の場所 */
+  readonly metadataPath: string;
+  /** manifest list の場所 */
+  readonly manifestListPath: string;
+  /** manifest の場所 */
+  readonly manifestPath: string;
+  /** metadata.json の内容 */
+  readonly metadataBytes: Uint8Array;
+  /** manifest list の内容 */
+  readonly manifestListBytes: Uint8Array;
+  /** manifest の内容 */
+  readonly manifestBytes: Uint8Array;
+  /** manifest list のエントリー。JSON のテキスト */
+  readonly manifestEntriesJson: string;
+  /** manifest list が参照する manifest のパス */
+  readonly manifestPaths: readonly string[];
+  /** 前の版の manifest list のエントリー */
+  readonly previousManifestsJson?: string;
+  /** 前の版の、manifest のパスごとの内容 */
+  readonly previousManifestBytes?: Readonly<Record<string, Uint8Array>>;
+  /** 削除 manifest の相対パス。削除ベクターが無い場合はない */
+  readonly deleteManifestPath?: string;
+  /** 削除 manifest の内容。削除ベクターが無い場合はない */
+  readonly deleteManifestBytes?: Uint8Array;
+  /** このスナップショットの削除ベクター */
+  readonly deleteFiles?: readonly CatalogDeleteFile[];
+  /** データファイルの一覧。連番の昇順に並ぶ */
+  readonly dataFiles: readonly IcebergDataFile[];
+}
+
+/** OPFS に書き出した Iceberg テーブルの情報 */
+export interface IcebergExport {
+  /** テーブルの場所。iceberg_scan() に渡す */
+  readonly tablePath: string;
+  /** 書き出した metadata のバージョン */
+  readonly version: number;
+  /**
+   * DuckDB-Wasm に登録するファイルの一覧
+   *
+   * Iceberg の metadata、manifest list、manifest、データファイルの順に並ぶ。
+   * version-hint.text は含めない。バージョンを明示して読むため、登録する必要がない。
+   */
+  readonly files: readonly string[];
+}
+
+/** Footer のキャッシュの上限。データファイルは書き換えないため、読んだ結果を使い回せる */
+const FOOTER_CACHE_LIMIT = 4096;
+
+/** 読み込んだ Footer。キーは OPFS 上の場所と、ファイルのバイト数である */
+const footerCache = new Map<string, ParquetFooter>();
+
+/**
+ * データファイルの Footer を読む
+ *
+ * データファイルは書き換えないため、一度読んだ Footer を使い回す。同じ場所に別の
+ * ファイルが書かれる可能性に備えて、バイト数もキーに含める。
+ */
+async function footerOf(
+  directory: string,
+  relativePath: string,
+  file: File,
+): Promise<ParquetFooter> {
+  const key = `${directory}/${relativePath}/${file.size}`;
+  const cached = footerCache.get(key);
+  if (cached !== undefined) {
+    return cached;
+  }
+  const footer = await readParquetFooter(file);
+  if (footerCache.size >= FOOTER_CACHE_LIMIT) {
+    const oldest = footerCache.keys().next().value;
+    if (oldest !== undefined) {
+      footerCache.delete(oldest);
+    }
+  }
+  footerCache.set(key, footer);
+  return footer;
+}
+
+/** Footer のカラムの統計を、Iceberg の field ID ごとの統計にする */
+function columnStatisticsOf(
+  footer: ParquetFooter,
+  fields: readonly IcebergFieldDefinition[],
+): ManifestColumnStatistics | undefined {
+  const fieldIds = new Map(fields.map((field, index) => [field.name, index + 1]));
+  const columnSizes = new Map<number, bigint>();
+  const valueCounts = new Map<number, bigint>();
+  const nullValueCounts = new Map<number, bigint>();
+  const lowerBounds = new Map<number, Uint8Array>();
+  const upperBounds = new Map<number, Uint8Array>();
+  for (const column of footer.columns) {
+    const id = fieldIds.get(column.name);
+    const { statistics } = column;
+    // 統計情報を書いていないカラム (Variant など) は飛ばす
+    if (id !== undefined && statistics !== undefined) {
+      columnSizes.set(id, BigInt(statistics.compressedBytes));
+      valueCounts.set(id, BigInt(statistics.numValues));
+      if (statistics.nullCount !== undefined) {
+        nullValueCounts.set(id, BigInt(statistics.nullCount));
+      }
+      if (statistics.minValue !== undefined) {
+        lowerBounds.set(id, statistics.minValue);
+      }
+      if (statistics.maxValue !== undefined) {
+        upperBounds.set(id, statistics.maxValue);
+      }
+    }
+  }
+  if (columnSizes.size === 0) {
+    return undefined;
+  }
+  return { columnSizes, valueCounts, nullValueCounts, lowerBounds, upperBounds };
+}
+
+/** データファイルが追加されたときの情報 */
+export interface DataFileOrigin {
+  /** ファイルが追加されたスナップショットの ID */
+  readonly addedSnapshotId: number;
+  /** ファイルが追加されたときの sequence number */
+  readonly dataSequenceNumber: number;
+  /** ファイルの先頭の行に割り当て済みの行 ID。古い記録にはない */
+  readonly firstRowId?: bigint;
+  /** ファイルの行数。古い記録にはない */
+  readonly recordCount?: bigint;
+  /** カラムの統計情報。古い記録にはない */
+  readonly statistics?: ManifestColumnStatistics;
+  /** Parquet の行グループの開始オフセット。古い記録にはない */
+  readonly splitOffsets?: readonly string[];
+}
+
+/** カタログから既存ファイルの情報を復元する */
+function previousFilesOf(record: CatalogRecord): Map<string, DataFileOrigin> {
+  const files = new Map<string, DataFileOrigin>();
+  for (const file of record.dataFiles) {
+    if (file.addedSnapshotId !== undefined && file.dataSequenceNumber !== undefined) {
+      files.set(file.relativePath, {
+        addedSnapshotId: file.addedSnapshotId,
+        dataSequenceNumber: file.dataSequenceNumber,
+        recordCount: BigInt(file.recordCount),
+        ...(file.firstRowId === undefined ? {} : { firstRowId: BigInt(file.firstRowId) }),
+        ...(file.statistics === undefined
+          ? {}
+          : { statistics: fromCatalogStatistics(file.statistics) }),
+        ...(file.splitOffsets === undefined ? {} : { splitOffsets: file.splitOffsets }),
+      });
+    }
+  }
+  return files;
+}
+
+/** IndexedDB への公開に使う版の情報を加えた組み立てオプション */
+interface BuildFromFieldsOptions extends BuildOptions {
+  readonly fields: readonly IcebergFieldDefinition[];
+  readonly previous?: CatalogRecord;
+  readonly retained?: readonly CatalogRecord[];
+}
+
+/** File と、Rust へ渡す確定済みの情報を組み合わせる */
+interface FileEntry {
+  readonly wire: FileForEncoding;
+  readonly segment: SegmentInfo;
+  readonly file: File;
+  readonly recordCount: bigint;
+  readonly statistics: ManifestColumnStatistics | undefined;
+  readonly splitOffsets: readonly string[];
+}
+
+/** 既存ファイルまたは書き直したファイルの、Iceberg の行リネージ情報を作る */
+function lineageFieldsOf(
+  rewritten: { readonly firstRowId: bigint; readonly dataSequenceNumber: number } | undefined,
+  origin: DataFileOrigin | undefined,
+  version: number,
+): {
+  readonly addedSnapshotId?: number;
+  readonly dataSequenceNumber?: number;
+  readonly firstRowId?: string;
+  readonly rewritten?: boolean;
+} {
+  if (rewritten !== undefined) {
+    return {
+      addedSnapshotId: version,
+      dataSequenceNumber: rewritten.dataSequenceNumber,
+      firstRowId: rewritten.firstRowId.toString(),
+      rewritten: true,
+    };
+  }
+  if (origin === undefined) {
+    return {};
+  }
+  return {
+    addedSnapshotId: origin.addedSnapshotId,
+    dataSequenceNumber: origin.dataSequenceNumber,
+    ...(origin.firstRowId === undefined ? {} : { firstRowId: origin.firstRowId.toString() }),
+  };
+}
+
+async function collectFiles(options: BuildFromFieldsOptions): Promise<FileEntry[]> {
+  const segments = options.snapshot.segments
+    .filter((segment) => segment.table === options.table)
+    .toSorted((left, right) => {
+      if (left.sequence < right.sequence) {
+        return -1;
+      }
+      if (left.sequence > right.sequence) {
+        return 1;
+      }
+      return 0;
+    });
+  const previousFiles =
+    options.previous === undefined ? options.previousFiles : previousFilesOf(options.previous);
+  const files: FileEntry[] = [];
+  for (const segment of segments) {
+    const file = await options.snapshot.getFile(segment);
+    const origin = previousFiles?.get(segment.path);
+    const rewritten = options.rewrittenFiles?.get(segment.path);
+    // 既存ファイルはカタログの統計を使い、情報がない場合だけ Footer を読む。
+    let footer: ParquetFooter | undefined;
+    let splitOffsets = origin?.splitOffsets;
+    if (splitOffsets === undefined) {
+      footer = await footerOf(options.directory, segment.path, file);
+      splitOffsets = footer.rowGroupOffsets.map(String);
+    }
+    let recordCount: bigint;
+    let statistics: ManifestColumnStatistics | undefined;
+    if (origin?.recordCount !== undefined && origin.statistics !== undefined) {
+      ({ recordCount, statistics } = origin);
+    } else {
+      footer ??= await footerOf(options.directory, segment.path, file);
+      recordCount = segment.rows ?? BigInt(footer.numRows);
+      statistics = columnStatisticsOf(footer, options.fields);
+    }
+    files.push({
+      file,
+      segment,
+      recordCount,
+      statistics,
+      splitOffsets,
+      wire: {
+        relativePath: segment.path,
+        sizeInBytes: segment.bytes.toString(),
+        recordCount: recordCount.toString(),
+        ...(statistics === undefined ? {} : { statistics: toCatalogStatistics(statistics) }),
+        ...(splitOffsets.length === 0 ? {} : { splitOffsets }),
+        ...lineageFieldsOf(rewritten, origin, options.version ?? 1),
+      },
+    });
+  }
+  return files;
+}
+
+/** 確定済みの Parquet から Iceberg の公開用ファイルを生成する */
+export async function buildIcebergFromFields(
+  options: BuildFromFieldsOptions,
+): Promise<IcebergTableData> {
+  const { deleteFiles: buildDeleteFiles, ...encodeOptions } = options;
+  const entries = await collectFiles(options);
+  const version = options.version ?? 1;
+  const deletedFiles: FileForEncoding[] = (options.deletedFiles ?? []).flatMap((file) => {
+    if (file.addedSnapshotId === undefined || file.dataSequenceNumber === undefined) {
+      // 来歴のない古いファイルは、DELETED エントリーにできない
+      return [];
+    }
+    return [
+      {
+        relativePath: file.relativePath,
+        sizeInBytes: file.sizeInBytes,
+        recordCount: file.recordCount,
+        ...(file.firstRowId === undefined ? {} : { firstRowId: file.firstRowId }),
+        ...(file.statistics === undefined ? {} : { statistics: file.statistics }),
+        addedSnapshotId: file.addedSnapshotId,
+        dataSequenceNumber: file.dataSequenceNumber,
+        deleted: true,
+      },
+    ];
+  });
+  const { fileOrigins, deleteManifestPath, deleteManifestBytes, ...artifacts } =
+    await encodeIcebergSnapshot({
+      ...encodeOptions,
+      files: entries.map((entry) => entry.wire),
+      deletedFiles,
+      ...(buildDeleteFiles === undefined
+        ? {}
+        : {
+            deleteFiles: buildDeleteFiles.map((file) => ({
+              relativePath: file.puffinRelativePath,
+              sizeInBytes: file.puffinSizeInBytes,
+              referencedDataFile: file.referencedDataFile,
+              contentOffset: file.contentOffset,
+              contentSizeInBytes: file.contentSizeInBytes,
+              cardinality: file.cardinality,
+              partitionStartMs: String(file.partitionStartMs),
+              ...(file.newlyAdded === true
+                ? {}
+                : {
+                    addedSnapshotId: file.addedSnapshotId?.toString(),
+                    dataSequenceNumber: file.dataSequenceNumber?.toString(),
+                  }),
+            })),
+          }),
+      version,
+      operation: options.operation ?? "append",
+      ...(options.deleted === undefined ? {} : { replaced: options.deleted }),
+    });
+  const dataFiles: IcebergDataFile[] = entries.map(
+    ({ wire, segment, file, recordCount, statistics, splitOffsets }, index) => {
+      const origin = originOf(fileOrigins, index);
+      return {
+        path: `opfs://${options.directory}/${wire.relativePath}`,
+        relativePath: wire.relativePath,
+        sizeInBytes: segment.bytes,
+        recordCount,
+        firstRowId: origin.firstRowId,
+        partitionStartMs: segment.partitionStartMs,
+        partitionMs: segment.partitionMs,
+        file,
+        statistics,
+        splitOffsets,
+        status: origin.dataSequenceNumber === version ? "added" : "existing",
+        addedSnapshotId: origin.addedSnapshotId,
+        dataSequenceNumber: origin.dataSequenceNumber,
+      };
+    },
+  );
+  return {
+    ...artifacts,
+    version,
+    dataFiles,
+    ...(options.previous === undefined
+      ? {}
+      : {
+          previousManifestsJson: options.previous.manifestsJson,
+          previousManifestBytes: options.previous.manifestBytesByPath,
+        }),
+    ...(deleteManifestPath === undefined ? {} : { deleteManifestPath }),
+    ...(deleteManifestBytes === undefined ? {} : { deleteManifestBytes }),
+    ...(buildDeleteFiles === undefined ? {} : { deleteFiles: buildDeleteFiles }),
+  };
+}
+
+/** 現行版からパーティションを除き、Parquet を開かずに公開用の新しい版を作る */
+export async function buildDeleteSnapshot(
+  record: CatalogRecord,
+  removedPaths: ReadonlySet<string>,
+  retained: readonly CatalogRecord[] = [],
+): Promise<CatalogRecord> {
+  const remaining = record.dataFiles.filter((file) => !removedPaths.has(file.relativePath));
+  if (removedPaths.size === 0 || record.dataFiles.length - remaining.length !== removedPaths.size) {
+    throw new Error(
+      `delete snapshot must remove files from the current table: table=${record.table}`,
+    );
+  }
+  const prefix = "opfs://";
+  const suffix = `/tables/${record.table}`;
+  if (!record.tablePath.startsWith(prefix) || !record.tablePath.endsWith(suffix)) {
+    throw new Error(`invalid iceberg catalog table path: path=${record.tablePath}`);
+  }
+  const directory = record.tablePath.slice(prefix.length, record.tablePath.length - suffix.length);
+  if (directory === "") {
+    throw new Error(`invalid iceberg catalog table path: path=${record.tablePath}`);
+  }
+  const version = record.version + 1;
+  const deleteFiles = (record.deleteFiles ?? []).filter(
+    (file) => !removedPaths.has(file.referencedDataFile),
+  );
+  const { fileOrigins, deleteManifestPath, deleteManifestBytes, ...artifacts } =
+    await encodeIcebergSnapshot({
+      retained,
+      directory,
+      table: record.table,
+      previous: record,
+      version,
+      operation: "delete",
+      ...(deleteFiles.length === 0
+        ? {}
+        : {
+            deleteFiles: deleteFiles.map((file) => ({
+              relativePath: file.puffinRelativePath,
+              sizeInBytes: file.puffinSizeInBytes,
+              referencedDataFile: file.referencedDataFile,
+              contentOffset: file.contentOffset,
+              contentSizeInBytes: file.contentSizeInBytes,
+              cardinality: file.cardinality,
+              partitionStartMs: String(file.partitionStartMs),
+              ...(file.newlyAdded === true
+                ? {}
+                : {
+                    addedSnapshotId: file.addedSnapshotId?.toString(),
+                    dataSequenceNumber: file.dataSequenceNumber?.toString(),
+                  }),
+            })),
+          }),
+      files: record.dataFiles.map((file) => ({
+        ...file,
+        deleted: removedPaths.has(file.relativePath),
+      })),
+    });
+  const dataFiles = remaining.map((file, index) =>
+    liveCatalogFileOf(file, originOf(fileOrigins, index)),
+  );
+  // 削除のスナップショットは manifest を書き直すため、新しい manifest だけを参照する
+  const manifestBytesByPath: Record<string, Uint8Array> = {
+    [artifacts.manifestPath]: artifacts.manifestBytes,
+    ...(deleteManifestPath === undefined || deleteManifestBytes === undefined
+      ? {}
+      : { [deleteManifestPath]: deleteManifestBytes }),
+  };
+  return {
+    ...artifacts,
+    table: record.table,
+    version,
+    dataFiles,
+    manifestsJson: artifacts.manifestEntriesJson,
+    manifestBytesByPath,
+    ...(deleteManifestPath === undefined ? {} : { deleteManifestPath }),
+    ...(deleteManifestBytes === undefined ? {} : { deleteManifestBytes }),
+    ...(deleteFiles.length === 0 ? {} : { deleteFiles }),
+  };
+}
+
+/** スカラーカラムのテーブルから Iceberg v3 のメタデータを組み立てる */
+export function buildIcebergTable(options: BuildIcebergOptions): Promise<IcebergTableData> {
+  return buildIcebergFromFields({ ...options, fields: fieldsOf(options.schema) });
+}
+
+/** JSON テーブルから Iceberg v3 のメタデータを組み立てる */
+export function buildIcebergJsonTable(options: BuildIcebergJsonOptions): Promise<IcebergTableData> {
+  return buildIcebergFromFields({ ...options, fields: fieldsForJson(options.jsonSchema) });
+}
+
+/** 削除した版に残るファイルを、新しい来歴でカタログの形に組み直す */
+function liveCatalogFileOf(
+  file: IcebergCatalogDataFile,
+  origin: {
+    readonly firstRowId: bigint;
+    readonly addedSnapshotId: number;
+    readonly dataSequenceNumber: number;
+  },
+): IcebergCatalogDataFile {
+  return {
+    path: file.path,
+    relativePath: file.relativePath,
+    sizeInBytes: file.sizeInBytes,
+    recordCount: file.recordCount,
+    firstRowId: origin.firstRowId.toString(),
+    ...(file.partitionStartMs === undefined ? {} : { partitionStartMs: file.partitionStartMs }),
+    ...(file.partitionMs === undefined ? {} : { partitionMs: file.partitionMs }),
+    ...(file.statistics === undefined ? {} : { statistics: file.statistics }),
+    ...(file.splitOffsets === undefined ? {} : { splitOffsets: file.splitOffsets }),
+    addedSnapshotId: origin.addedSnapshotId,
+    dataSequenceNumber: origin.dataSequenceNumber,
+  };
+}
+
+/** OPFS にファイルを書く */
+export async function writeIcebergFile(
+  storeDirectory: string,
+  relativePath: string,
+  bytes: Uint8Array,
+): Promise<void> {
+  const parts = [storeDirectory, ...relativePath.split("/")];
+  const name = parts.pop();
+  if (name === undefined) {
+    throw new Error(`invalid path: path=${JSON.stringify(relativePath)}`);
+  }
+  let directory = await navigator.storage.getDirectory();
+  for (const part of parts) {
+    directory = await directory.getDirectoryHandle(part, { create: true });
+  }
+  const handle = await directory.getFileHandle(name, { create: true });
+  const stream = await handle.createWritable({ keepExistingData: false });
+  // createWritable() は SharedArrayBuffer の上のバイト列を受け付けない。ここで作る
+  // バイト列は ArrayBuffer の上にあるが、型を絞るために新しい配列へ写す
+  const data = new Uint8Array(bytes.byteLength);
+  data.set(bytes);
+  await stream.write(data);
+  await stream.close();
+}
+
+/** OPFS からファイルを読む */
+export async function readIcebergFile(
+  storeDirectory: string,
+  relativePath: string,
+): Promise<Uint8Array> {
+  const parts = [storeDirectory, ...relativePath.split("/")];
+  const name = parts.pop();
+  if (name === undefined) {
+    throw new Error(`invalid path: path=${JSON.stringify(relativePath)}`);
+  }
+  let directory = await navigator.storage.getDirectory();
+  for (const part of parts) {
+    directory = await directory.getDirectoryHandle(part);
+  }
+  const handle = await directory.getFileHandle(name);
+  const file = await handle.getFile();
+  return new Uint8Array(await file.arrayBuffer());
+}
+
+/** パスの最後の要素をファイル名として返す */
+function fileNameOf(path: string): string {
+  const name = path.split("/").at(-1);
+  if (name === undefined || name === "") {
+    throw new Error(`invalid path: path=${JSON.stringify(path)}`);
+  }
+  return name;
+}
+
+/**
+ * セグメントの行数を、Parquet の Footer から読む
+ *
+ * エンジンが行数を持たないセグメント (再起動の復旧で読み込んだもの) に使う。
+ */
+export async function readRecordCountOf(
+  storeDirectory: string,
+  segment: SegmentInfo,
+): Promise<bigint> {
+  const file = await readStoreFile(storeDirectory, segment.path);
+  const footer = await readParquetFooter(file);
+  return BigInt(footer.numRows);
+}
+
+/** OPFS からファイルを読む */
+async function readStoreFile(storeDirectory: string, relativePath: string): Promise<File> {
+  const parts = [storeDirectory, ...relativePath.split("/")];
+  const name = parts.pop();
+  if (name === undefined) {
+    throw new Error(`invalid path: path=${JSON.stringify(relativePath)}`);
+  }
+  let directory = await navigator.storage.getDirectory();
+  for (const part of parts) {
+    directory = await directory.getDirectoryHandle(part);
+  }
+  const handle = await directory.getFileHandle(name);
+  const file = await handle.getFile();
+  return file;
+}
+
+/** Iceberg のメタデータを OPFS に書き出す */
+export async function writeIcebergTable(
+  storeDirectory: string,
+  table: IcebergTableData,
+): Promise<void> {
+  const tableName = table.tablePath.split("/").at(-1);
+  if (tableName === undefined || tableName === "") {
+    throw new Error(`invalid table path: path=${JSON.stringify(table.tablePath)}`);
+  }
+  const directory = `tables/${tableName}/metadata`;
+  await writeIcebergFile(
+    storeDirectory,
+    `${directory}/${fileNameOf(table.manifestPath)}`,
+    table.manifestBytes,
+  );
+  await writeIcebergFile(
+    storeDirectory,
+    `${directory}/${fileNameOf(table.manifestListPath)}`,
+    table.manifestListBytes,
+  );
+  if (table.deleteManifestPath !== undefined && table.deleteManifestBytes !== undefined) {
+    await writeIcebergFile(
+      storeDirectory,
+      `${directory}/${fileNameOf(table.deleteManifestPath)}`,
+      table.deleteManifestBytes,
+    );
+  }
+  await writeIcebergFile(
+    storeDirectory,
+    `${directory}/${fileNameOf(table.metadataPath)}`,
+    table.metadataBytes,
+  );
+  await writeIcebergFile(
+    storeDirectory,
+    `${directory}/version-hint.text`,
+    new TextEncoder().encode(`${table.version}`),
+  );
+}
+
+/** スナップショットのセグメントから Iceberg のテーブルメタデータを OPFS に書き出す */
+export async function exportIceberg(options: BuildIcebergOptions): Promise<IcebergExport> {
+  const table = await buildIcebergTable(options);
+  await writeIcebergTable(options.directory, table);
+  return {
+    tablePath: table.tablePath,
+    version: table.version,
+    files: [
+      table.metadataPath,
+      table.manifestListPath,
+      table.manifestPath,
+      ...(table.deleteManifestPath === undefined ? [] : [table.deleteManifestPath]),
+      ...(table.deleteFiles ?? []).map((file) => `opfs://${file.puffinRelativePath}`),
+      ...table.dataFiles.map((file) => file.path),
+    ],
+  };
+}

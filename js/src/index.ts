@@ -1,19 +1,26 @@
 // @shiguredo/ake の公開 API。
 //
-// 追記専用のテーブルへ観測データを溜め、OPFS 上の Parquet ファイルとして保存する。
-// 保存したデータの検索や集計は行わない。DuckDB-Wasm などの外部のクエリエンジンを使う。
+// Ake は、OPFS に Parquet のデータファイルを、IndexedDB に Iceberg のメタデータと
+// カタログを保存する、ブラウザ向けの Apache Iceberg 対応ストレージエンジンである。
+//
+// 低レベル API は `@shiguredo/ake/api` にある。通常は、このエントリの Store を使う。
 
-export { Store, isStoreRetentionConflictError } from "./store.ts";
-export type {
-  DroppedRows,
-  RetentionDrop,
-  RetentionDropFailed,
-  SegmentInfo,
-  Snapshot,
-  StoreOptions,
-} from "./store.ts";
+export { IcebergStore as Store } from "./iceberg/store.ts";
+export {
+  SchemaMismatchError,
+  SnapshotAtNotFoundError,
+  SnapshotOpenError,
+  SnapshotVersionNotFoundError,
+  UnpublishedSegmentsError,
+} from "./iceberg/errors.ts";
+export { UnsupportedFormatError } from "./iceberg/encode.ts";
+export type { CatalogSnapshot, IcebergStoreOptions as StoreOptions } from "./iceberg/store.ts";
+export type { FilterScalar, ReadFilter } from "./iceberg/filter.ts";
+export type { CatalogDeleteFile, CatalogRecord } from "./iceberg/catalog.ts";
+export type { DroppedRows, SegmentInfo, Snapshot, StorageFailure } from "./store.ts";
 export type { StorageStatus } from "./persistence.ts";
 export type { RetentionOptions } from "./retention.ts";
+export { isStoreRetentionConflictError } from "./store.ts";
 export { Table } from "./table.ts";
 export { JsonTable } from "./json.ts";
 export type { JsonColumn, JsonColumnType, JsonSchema } from "./json.ts";

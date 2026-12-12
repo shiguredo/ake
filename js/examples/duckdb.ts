@@ -1,10 +1,10 @@
-// 確定済みのセグメントを DuckDB-Wasm に登録し、SQL で集計する。
+// 確定済みのデータを Iceberg のテーブルとして DuckDB-Wasm に登録し、SQL で集計する。
 
 import { AsyncDuckDB, DuckDBDataProtocol, VoidLogger } from "@duckdb/duckdb-wasm";
 import type { AsyncDuckDBConnection } from "@duckdb/duckdb-wasm";
 import duckdbWorkerUrl from "@duckdb/duckdb-wasm/dist/duckdb-browser-eh.worker.js?url";
 import duckdbWasmUrl from "@duckdb/duckdb-wasm/dist/duckdb-eh.wasm?url";
-import type { Snapshot } from "@shiguredo/ake";
+import type { CatalogSnapshot } from "@shiguredo/ake";
 
 /** クエリの結果。値は表示用の文字列にしてある */
 export interface QueryResult {
@@ -22,21 +22,27 @@ interface Duckdb {
 let duckdb: Promise<Duckdb> | undefined;
 
 /**
- * DuckDB-Wasm に登録済みのセグメント。キーはセグメントを識別する内部の値、値は登録した名前である
+ * DuckDB-Wasm に登録済みのパス
  *
- * 確定済みのセグメントは書き換えられないため、一度登録したものは登録し直さない。
+ * Iceberg の metadata、manifest、データファイル、削除ベクターは、一度登録すると内容が
+ * 変わらない。同じパスを登録し直さないために覚えておく。
  */
-const registered = new Map<string, string>();
+const registered = new Set<string>();
 
-/** DuckDB-Wasm に登録したファイルの通し番号 */
-let registeredFiles = 0;
+/** バイト列を複製する */
+function copyBytes(bytes: Uint8Array): Uint8Array {
+  const copy = new Uint8Array(bytes.byteLength);
+  copy.set(bytes);
+  return copy;
+}
 
-/** DuckDB-Wasm を初期化する */
+/** DuckDB-Wasm を初期化し、Iceberg 拡張を読み込む */
 async function startDuckdb(): Promise<Duckdb> {
   const worker = new Worker(duckdbWorkerUrl);
   const database = new AsyncDuckDB(new VoidLogger(), worker);
   await database.instantiate(duckdbWasmUrl);
   const connection = await database.connect();
+  await connection.query("LOAD iceberg");
   return { database, connection };
 }
 
@@ -71,42 +77,126 @@ function columnOf(row: unknown, columnName: string): unknown {
 }
 
 /**
- * 登録済みのセグメントをすべて取り消す
+ * DuckDB-Wasm を終了し、登録したファイルをすべて取り消す
  *
- * 保存したファイルを削除するために、ストアを閉じるときに呼び出す。
+ * ストアを削除して作り直すと、同じパスとバージョンの metadata が別の内容になる。
+ * DuckDB は一度読んだ metadata を接続の中で覚えることがあるため、登録を外すだけでなく、
+ * データベースごと作り直す。
  */
-export async function forgetSegments(): Promise<void> {
-  // 登録したものがなければ、DuckDB-Wasm を待たない。初期化に失敗していた場合に、
-  // その失敗を閉じるたびに繰り返さないためである
-  if (duckdb === undefined || registered.size === 0) {
+export async function forgetFiles(): Promise<void> {
+  const current = duckdb;
+  // 初期化に失敗していた場合に、閉じるたびにその失敗を繰り返さないよう先に消す
+  duckdb = undefined;
+  registered.clear();
+  if (current === undefined) {
     return;
   }
-  const { database } = await duckdb;
-  for (const name of registered.values()) {
-    await database.dropFile(name);
-  }
-  registered.clear();
+  const { connection, database } = await current;
+  await connection.close();
+  await database.terminate();
 }
 
 /**
- * テーブルの確定済みのセグメントを `view` という名前のビューにして、SQL を実行する
+ * スナップショットの Iceberg のファイルを、仮想ファイルシステムへ登録する
  *
- * セグメントは、ファイル全体をメモリへ読み込まない File として登録する。
- * 確定済みのセグメントが 1 つもない場合は、何も実行せずに undefined を返す。
+ * metadata と manifest はバッファとして、データファイルと削除ベクターは File として登録する。
+ * 登録したパスの集合を返すため、参照しなくなったファイルを見分けられる。
+ */
+async function registerSnapshot(
+  snapshot: CatalogSnapshot,
+  table: string,
+  database: AsyncDuckDB,
+): Promise<{ readonly tablePath: string; readonly version: number; readonly paths: Set<string> }> {
+  const record = snapshot.records.get(table);
+  if (record === undefined) {
+    throw new Error(`table is not registered: table=${table}`);
+  }
+
+  const paths = new Set<string>();
+  // 同じ DuckDB を使っている間は、登録したファイルの内容は変わらない。
+  // ストアを作り直すときは forgetFiles() が DuckDB ごと終了する
+  const registerBuffer = async (path: string, bytes: Uint8Array): Promise<void> => {
+    paths.add(path);
+    if (registered.has(path)) {
+      return;
+    }
+    // registerFileBuffer() はバッファを Worker へ転送する。呼び出し側の配列を
+    // 切り離さないよう、毎回複製して渡す
+    await database.registerFileBuffer(path, copyBytes(bytes));
+    registered.add(path);
+  };
+
+  await registerBuffer(record.metadataPath, record.metadataBytes);
+  await registerBuffer(record.manifestListPath, record.manifestListBytes);
+  // 追記型の manifest では複数の manifest を参照する。すべて登録する
+  const manifests =
+    record.manifestBytesByPath ??
+    (record.manifestBytes === undefined ? {} : { [record.manifestPath]: record.manifestBytes });
+  for (const [path, bytes] of Object.entries(manifests)) {
+    await registerBuffer(path, bytes);
+  }
+  if (record.deleteManifestPath !== undefined && record.deleteManifestBytes !== undefined) {
+    await registerBuffer(record.deleteManifestPath, record.deleteManifestBytes);
+  }
+
+  const segments = new Map(
+    snapshot.segments
+      .filter((segment) => segment.table === table)
+      .map((segment) => [segment.path, segment]),
+  );
+  for (const dataFile of record.dataFiles) {
+    const segment = segments.get(dataFile.relativePath);
+    if (segment === undefined) {
+      throw new Error(`data file is missing: path=${dataFile.relativePath}`);
+    }
+    paths.add(dataFile.path);
+    if (!registered.has(dataFile.path)) {
+      const file = await snapshot.getFile(segment);
+      await database.registerFileHandle(
+        dataFile.path,
+        file,
+        DuckDBDataProtocol.BROWSER_FILEREADER,
+        true,
+      );
+      registered.add(dataFile.path);
+    }
+  }
+  for (const deleteFile of record.deleteFiles ?? []) {
+    paths.add(deleteFile.puffinPath);
+    if (!registered.has(deleteFile.puffinPath)) {
+      const file = await snapshot.getDeleteFile(deleteFile);
+      await database.registerFileHandle(
+        deleteFile.puffinPath,
+        file,
+        DuckDBDataProtocol.BROWSER_FILEREADER,
+        true,
+      );
+      registered.add(deleteFile.puffinPath);
+    }
+  }
+
+  return { tablePath: record.tablePath, version: record.version, paths };
+}
+
+/**
+ * Iceberg のテーブルを `view` という名前のビューにして、SQL を実行する
+ *
+ * テーブルにデータファイルがない場合は、何も実行せずに undefined を返す。
  */
 export async function runQuery(
-  snapshot: Snapshot,
+  snapshot: CatalogSnapshot,
   table: string,
   view: string,
+  partitionMs: number,
   sql: string,
 ): Promise<QueryResult | undefined> {
-  const targets = snapshot.segments.filter((segment) => segment.table === table);
-  if (targets.length === 0) {
-    // リテンションなどでセグメントが消えた場合は、登録を解除する
+  const record = snapshot.records.get(table);
+  if (record === undefined || record.dataFiles.length === 0) {
+    // リテンションなどでテーブルが空になった場合は、登録を解除する
     if (duckdb !== undefined) {
       const { database } = await duckdb;
-      for (const name of registered.values()) {
-        await database.dropFile(name);
+      for (const path of registered) {
+        await database.dropFile(path);
       }
       registered.clear();
     }
@@ -114,35 +204,23 @@ export async function runQuery(
   }
   duckdb ??= startDuckdb();
   const { database, connection } = await duckdb;
+  const { tablePath, version, paths } = await registerSnapshot(snapshot, table, database);
 
-  // コンパクションやリテンションで一覧から外れたセグメントは、登録を取り消す
-  const ids = new Set(targets.map((segment) => segment.id));
-  for (const [id, name] of registered) {
-    if (!ids.has(id)) {
-      await database.dropFile(name);
-      registered.delete(id);
+  // コンパクションやリテンションで参照されなくなったファイルは、登録を取り消す
+  for (const path of registered) {
+    if (!paths.has(path)) {
+      await database.dropFile(path);
+      registered.delete(path);
     }
   }
 
-  const names: string[] = [];
-  for (const segment of targets) {
-    const key = segment.id;
-    let name = registered.get(key);
-    if (name === undefined) {
-      const file = await snapshot.getFile(segment);
-      registeredFiles += 1;
-      // OPFS のパスには依存せず、DuckDB に登録する名前だけを Hive 形式にする。
-      // パーティションの幅は、スナップショットのセグメントが持つ値を使う
-      // 根拠: DuckDB 1.5 の文書「Hive Partitioning」節。読み取りオプションは将来変更される可能性がある。
-      name = `partition_ms=${segment.partitionMs}/partition_start_ms=${segment.partitionStartMs}/segment-${registeredFiles}.parquet`;
-      await database.registerFileHandle(name, file, DuckDBDataProtocol.BROWSER_FILEREADER, true);
-      registered.set(key, name);
-    }
-    names.push(quote(name));
-  }
-  // スキーマはセグメントごとに決まるため、カラム名でも突き合わせて読む
+  // Iceberg のパーティション列に、Hive パーティションで読んでいた名前を付ける。
+  // パーティションの幅は Iceberg のメタデータにないため、ストアの設定を渡す
   await connection.query(
-    `CREATE OR REPLACE VIEW ${view} AS SELECT * FROM read_parquet([${names.join(", ")}], hive_partitioning = true, union_by_name = true)`,
+    `CREATE OR REPLACE VIEW ${view} AS
+     SELECT *, ${String(partitionMs)} AS partition_ms,
+            _ake_partition_start_ms AS partition_start_ms
+     FROM iceberg_scan(${quote(tablePath)}, version = ${quote(String(version))})`,
   );
 
   const result = await connection.query(sql);

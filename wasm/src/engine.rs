@@ -1,18 +1,19 @@
 //! エンジンを表すクラスと、その生成・時刻や I/O 結果の通知・コミットを提供する。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::string::{String, ToString};
 use std::vec::Vec;
 
 use ake::action::Action;
 use ake::config::{EngineConfig, Retention};
 use ake::event::{Event, FileEntry};
-use ake::id::OperationId;
+use ake::id::{OperationId, TableId};
 use ake::json::{JsonColumn, JsonMapping};
 use ake::notification::Notification;
-use ake::parquet::column::Column;
+use ake::parquet::column::{Column, DefaultValue};
 use ake::parquet::compression::Compression;
 use ake::parquet::schema::Field;
+use nojson::{RawJson, RawJsonValue};
 use wasm_bindgen::JsError;
 use wasm_bindgen::prelude::wasm_bindgen;
 
@@ -30,12 +31,16 @@ pub struct Engine {
     pub(crate) notification: Option<Notification>,
     /// 組み立て中のスキーマ。
     pub(crate) fields: Vec<Field>,
+    /// 組み立て中の、追加したカラムの既定値。
+    pub(crate) defaults: BTreeMap<String, DefaultValue>,
     /// 組み立て中のバッチ。
     pub(crate) columns: Vec<Column>,
     /// 組み立て中のファイル列挙の結果。
     pub(crate) entries: Vec<FileEntry>,
     /// 組み立て中の、JSON のキーから型付きのカラムへの対応。
     pub(crate) json_columns: Vec<JsonColumn>,
+    /// 組み立て中の、VARIANT のカラムで Shredding する JSON のキー。
+    pub(crate) json_shredding: Vec<String>,
     /// JSON のテキストを行として取り込むテーブルの、行にする方法。キーはテーブルの ID である。
     pub(crate) json_tables: BTreeMap<u32, JsonMapping>,
     /// 直近の JSON の追加で行にできなかったテキストの、渡した並びの中での位置と理由。
@@ -43,6 +48,43 @@ pub struct Engine {
 }
 
 /// エラーを JavaScript の `Error` にする。メッセージはエラーの文字列表現である。
+/// 入力パスごとの、先頭行 ID とデータ sequence number を JSON から読む。
+///
+/// 64 bit の値は JavaScript の number を経由させないよう、文字列で受け取る。
+fn parse_lineage(text: &str) -> Result<BTreeMap<String, (i64, i64)>, JsError> {
+    let json = RawJson::parse(text).map_err(|error| JsError::new(&error.to_string()))?;
+    let mut lineage = BTreeMap::new();
+    for (key, value) in json
+        .value()
+        .to_object()
+        .map_err(|error| JsError::new(&error.to_string()))?
+    {
+        let path: String = key
+            .try_into()
+            .map_err(|error: nojson::JsonParseError| JsError::new(&error.to_string()))?;
+        let values: Vec<RawJsonValue<'_, '_>> = value
+            .try_into()
+            .map_err(|error: nojson::JsonParseError| JsError::new(&error.to_string()))?;
+        if values.len() != 2 {
+            return Err(JsError::new("lineage value must have two entries"));
+        }
+        let first_row_id: String = values[0]
+            .try_into()
+            .map_err(|error: nojson::JsonParseError| JsError::new(&error.to_string()))?;
+        let data_sequence_number: String = values[1]
+            .try_into()
+            .map_err(|error: nojson::JsonParseError| JsError::new(&error.to_string()))?;
+        let first_row_id = first_row_id
+            .parse::<i64>()
+            .map_err(|_| JsError::new("invalid lineage first row id"))?;
+        let data_sequence_number = data_sequence_number
+            .parse::<i64>()
+            .map_err(|_| JsError::new("invalid lineage data sequence number"))?;
+        lineage.insert(path, (first_row_id, data_sequence_number));
+    }
+    Ok(lineage)
+}
+
 pub(crate) fn js_error(error: impl core::fmt::Display) -> JsError {
     JsError::new(&error.to_string())
 }
@@ -92,6 +134,9 @@ impl Engine {
     /// - `initial_monotonic_ms`: 実時刻と同じ時点の単調時刻。単位はミリ秒
     /// - `retention_table_names` / `retention_table_ages`: テーブル名と保持期間の対応
     /// - `retention_max_age_ms`: ストア全体の既定の保持期間。省略すると既定値なし
+    /// - `keep_superseded_segments`: 起動時の復旧で、置き換え済みのセグメントを削除せずに
+    ///   一覧へ残すかどうか。Iceberg のカタログが過去のスナップショットのファイルを参照する
+    ///   場合は真にする
     ///
     #[wasm_bindgen(constructor)]
     #[expect(
@@ -113,6 +158,7 @@ impl Engine {
         retention_table_names: Vec<String>,
         retention_table_ages: Vec<f64>,
         retention_max_age_ms: Option<f64>,
+        keep_superseded_segments: bool,
     ) -> Result<Engine, JsError> {
         let mut config = EngineConfig::new();
         // 浮動小数点数から整数への変換は、範囲外の値を表現できる範囲へ丸める
@@ -150,15 +196,21 @@ impl Engine {
         };
         config.encoder.statistics = statistics;
 
-        let engine = ake::engine::Engine::new(config).map_err(js_error)?;
+        let engine = if keep_superseded_segments {
+            ake::engine::Engine::new_keeping_superseded_segments(config).map_err(js_error)?
+        } else {
+            ake::engine::Engine::new(config).map_err(js_error)?
+        };
         Ok(Self {
             engine,
             action: None,
             notification: None,
             fields: Vec::new(),
+            defaults: BTreeMap::new(),
             columns: Vec::new(),
             entries: Vec::new(),
             json_columns: Vec::new(),
+            json_shredding: Vec::new(),
             json_tables: BTreeMap::new(),
             json_rejected: Vec::new(),
         })
@@ -218,11 +270,12 @@ impl Engine {
     /// - `path`: ストアのルートからの相対パス (区切り文字は `/`)
     /// - `size`: ファイルサイズ (バイト)
     #[wasm_bindgen(js_name = listAdd)]
-    pub fn list_add(&mut self, path: String, size: f64) {
+    pub fn list_add(&mut self, path: String, size: f64) -> Result<(), JsError> {
         self.entries.push(FileEntry {
             path,
-            size: size as u64,
+            size: to_milliseconds(size, "file size")?,
         });
+        Ok(())
     }
 
     /// ファイルの列挙の成功を、組み立てた結果とともに通知する。
@@ -260,6 +313,72 @@ impl Engine {
     #[wasm_bindgen(js_name = isCompacting)]
     pub fn is_compacting(&self) -> bool {
         self.engine.is_compacting()
+    }
+
+    /// 入力を残したまま、小さなセグメントをまとめて書き直す
+    ///
+    /// Iceberg のカタログを新しいスナップショットへ切り替えるまで、元のデータファイルを
+    /// 読める状態に保つために使う。
+    ///
+    /// `tables` を指定した場合は、そのテーブルのセグメントだけを対象にする。カタログを
+    /// 更新できるのは登録しているテーブルだけであるため、ほかのテーブルを書き換えない。
+    pub fn rewrite(
+        &mut self,
+        tables: Option<Vec<String>>,
+        lineage: Option<String>,
+    ) -> Result<bool, JsError> {
+        let lineage = lineage.as_deref().map(parse_lineage).transpose()?;
+        let result = match (tables, lineage) {
+            (Some(tables), Some(lineage)) => {
+                let tables: BTreeSet<String> = tables.into_iter().collect();
+                self.engine.rewrite_tables_with_lineage(&tables, &lineage)
+            }
+            (Some(tables), None) => {
+                let tables: BTreeSet<String> = tables.into_iter().collect();
+                self.engine.rewrite_tables(&tables)
+            }
+            (None, Some(_lineage)) => {
+                // テーブルを限定せずに来歴を使うことはない
+                return Err(JsError::new("lineage requires an explicit table list"));
+            }
+            (None, None) => self.engine.rewrite(),
+        };
+        result.map_err(js_error)
+    }
+
+    /// 指定したセグメントを、組み立て中のスキーマで書き直す
+    ///
+    /// スキーマは末尾へのカラム追加でなければならない。追加したカラムは NULL で埋める。
+    /// 元のセグメントは、カタログが新しいスナップショットを公開するまで一覧に残す。
+    #[wasm_bindgen(js_name = rewriteSegments)]
+    pub fn rewrite_segments(
+        &mut self,
+        table: u32,
+        paths: Vec<String>,
+        lineage: String,
+    ) -> Result<bool, JsError> {
+        let fields = core::mem::take(&mut self.fields);
+        let defaults = core::mem::take(&mut self.defaults);
+        let schema = ake::parquet::schema::Schema::new(fields).map_err(js_error)?;
+        let lineage = parse_lineage(&lineage)?;
+        self.engine
+            .rewrite_segments_with_schema(TableId::new(table), &paths, schema, lineage, defaults)
+            .map_err(js_error)
+    }
+
+    /// 指定したパスを確定済みの一覧から外す。ファイルは削除しない
+    ///
+    /// I/O は行わず、ファイルの削除は呼び出し側の GC に任せる。
+    #[wasm_bindgen(js_name = removeSealed)]
+    pub fn remove_sealed(&mut self, paths: Vec<String>) -> Result<usize, JsError> {
+        self.engine.remove_sealed(&paths).map_err(js_error)
+    }
+
+    /// rewrite が残した元のセグメントを、一覧から外して削除を依頼する
+    ///
+    /// I/O は行わず、削除の Action を出力する。
+    pub fn finalize(&mut self, paths: Vec<String>) -> Result<usize, JsError> {
+        self.engine.finalize(&paths).map_err(js_error)
     }
 
     /// 完了していない書き込みの合計バイト数を返す。

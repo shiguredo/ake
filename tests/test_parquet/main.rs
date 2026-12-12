@@ -5,4 +5,5 @@ mod encoder;
 mod error;
 mod reader;
 mod schema;
+mod shredding;
 mod variant;

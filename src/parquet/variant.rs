@@ -12,8 +12,9 @@ use alloc::collections::BTreeSet;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
-use crate::parquet::column::VariantValue;
+use crate::parquet::column::{ShreddedScalar, ShreddedVariant, ShreddedVariantField, VariantValue};
 use crate::parquet::error::Error;
+use crate::parquet::schema::{DataType, VariantShredding};
 
 /// 受け付ける、配列とオブジェクトの入れ子の深さの上限。
 ///
@@ -115,6 +116,149 @@ pub fn encode(value: &Variant) -> Result<VariantValue, Error> {
     let mut encoded = Vec::new();
     encode_value(value, &dictionary, &mut encoded)?;
     Ok(VariantValue::from_encoded(metadata, encoded))
+}
+
+/// Variant の値を、Shredding の定義に従って `value` と `typed_value` に分けてエンコードする。
+///
+/// 根拠: Apache Parquet Format の VariantShredding.md "Value Shredding" と "Objects"。
+///
+/// トップレベルのオブジェクトのフィールドのうち、`shredding` に並べたものだけを
+/// `typed_value` へ切り出す。次の場合は、仕様に従って次のように書く。
+///
+/// - 値がオブジェクトではない: `typed_value` を書かず、`value` に全体を書く
+/// - フィールドがない: フィールドの `value` と `typed_value` のどちらも NULL にする
+/// - フィールドの値が `null`: フィールドの `value` に Variant の null を書く
+/// - フィールドの値の型が `typed_value` の型と一致する: `typed_value` に書く
+/// - フィールドの値の型が一致しない: フィールドの `value` に Variant として書く
+///
+/// `typed_value` へ切り出したフィールドは、トップレベルの `value` には書かない。
+/// オブジェクトのフィールドがすべて Shredding された場合は、トップレベルの `value` が
+/// NULL になる。
+///
+/// エラーを返す条件は [`encode`] と同じである。
+pub fn encode_shredded(
+    value: &Variant,
+    shredding: &VariantShredding,
+) -> Result<VariantValue, Error> {
+    let mut keys = BTreeSet::new();
+    collect_keys(value, 0, &mut keys)?;
+    let dictionary: Vec<&str> = keys.into_iter().collect();
+
+    let metadata = encode_metadata(&dictionary)?;
+    let mut encoded = Vec::new();
+    encode_value(value, &dictionary, &mut encoded)?;
+
+    // オブジェクト以外の値は Shredding できない。`typed_value` を書かず、`value` に全体を書く
+    let Variant::Object(fields) = value else {
+        return Ok(VariantValue::from_shredded(
+            metadata,
+            encoded,
+            ShreddedVariant::NotObject,
+        ));
+    };
+
+    // フィールド ID とオフセットはキーの辞書順に並べるため、ここでもキーの順に並べる。
+    // キーの重複は、エンコードする前に拒否する
+    let mut sorted: Vec<(&str, &Variant)> = fields
+        .iter()
+        .map(|(key, field)| (key.as_str(), field))
+        .collect();
+    sorted.sort_by(|left, right| left.0.cmp(right.0));
+    if let Some(pair) = sorted.windows(2).find(|pair| pair[0].0 == pair[1].0) {
+        return Err(Error::DuplicateVariantKey {
+            key: pair[0].0.to_string(),
+        });
+    }
+
+    // Shredding の定義と同じ順に、フィールドごとの値を並べる
+    let shredded_fields = shredding.fields();
+    let mut shredded: Vec<Option<ShreddedVariantField>> = alloc::vec![None; shredded_fields.len()];
+    let mut remainder: Vec<(String, Variant)> = Vec::new();
+    for (key, field) in sorted {
+        let Some(index) = shredded_fields
+            .iter()
+            .position(|shredded_field| shredded_field.name() == key)
+        else {
+            remainder.push((key.to_string(), field.clone()));
+            continue;
+        };
+        let data_type = shredded_fields[index].data_type();
+        let values = match field {
+            // フィールドは存在するが値が null である。`value` に Variant の null を書く
+            Variant::Null => ShreddedVariantField {
+                value: Some(alloc::vec![primitive_header(PRIMITIVE_NULL)]),
+                typed_value: None,
+            },
+            // 型が一致すれば `typed_value` に、一致しなければ `value` に Variant として書く
+            field => match shredded_scalar(data_type, field) {
+                Some(scalar) => ShreddedVariantField {
+                    value: None,
+                    typed_value: Some(scalar),
+                },
+                None => {
+                    let mut bytes = Vec::new();
+                    encode_value(field, &dictionary, &mut bytes)?;
+                    ShreddedVariantField {
+                        value: Some(bytes),
+                        typed_value: None,
+                    }
+                }
+            },
+        };
+        shredded[index] = Some(values);
+    }
+    // 値がないフィールドは、`value` と `typed_value` のどちらも NULL にする
+    let fields = shredded
+        .into_iter()
+        .map(|field| {
+            field.unwrap_or(ShreddedVariantField {
+                value: None,
+                typed_value: None,
+            })
+        })
+        .collect();
+
+    // 残ったフィールドは、トップレベルの `value` に部分的に Shredding したオブジェクトとして
+    // 書く。フィールドが 1 つも残らない場合は `value` を NULL にする
+    let object = if remainder.is_empty() {
+        None
+    } else {
+        let mut bytes = Vec::new();
+        encode_value(&Variant::Object(remainder), &dictionary, &mut bytes)?;
+        Some(bytes)
+    };
+    Ok(VariantValue::from_shredded(
+        metadata,
+        encoded,
+        ShreddedVariant::Object { object, fields },
+    ))
+}
+
+/// Shredding する型と Variant の値の型が一致すれば、`typed_value` に書く値を返す。
+///
+/// 型が一致しない場合は `None` を返す。Variant の整数は幅によらずこの表現に収まるため、
+/// int8 から int64 までの幅は同じ型として扱う。整数と浮動小数点数は区別する。
+fn shredded_scalar(data_type: DataType, value: &Variant) -> Option<ShreddedScalar> {
+    match (data_type, value) {
+        (DataType::Boolean, Variant::Boolean(value)) => Some(ShreddedScalar::Boolean(*value)),
+        (DataType::Int64, Variant::Integer(value)) => Some(ShreddedScalar::Int64(*value)),
+        (DataType::Float64, Variant::Double(value)) => Some(ShreddedScalar::Float64(*value)),
+        (DataType::String, Variant::String(value)) => Some(ShreddedScalar::String(value.clone())),
+        _ => None,
+    }
+}
+
+/// `typed_value` に書いた値から、Variant の値を作る。
+///
+/// 根拠: Apache Parquet Format の VariantShredding.md "Reconstructing a Shredded Variant"。
+/// 整数は Variant の整数に、浮動小数点数は Variant の倍精度浮動小数点数になる。
+pub(crate) fn from_shredded_scalar(scalar: &ShreddedScalar) -> Variant {
+    match scalar {
+        ShreddedScalar::Boolean(value) => Variant::Boolean(*value),
+        ShreddedScalar::Int64(value) => Variant::Integer(*value),
+        ShreddedScalar::Float64(value) => Variant::Double(*value),
+        ShreddedScalar::String(value) => Variant::String(value.clone()),
+    }
 }
 
 /// 値に現れるすべてのキーを集める。入れ子の深さもここで確かめる。
@@ -373,4 +517,405 @@ fn unsigned_size(value: usize) -> Result<usize, Error> {
 /// `value` は `size` バイトに収まっていなければならない ([`unsigned_size`] で求めた大きさを渡す)。
 fn write_unsigned(out: &mut Vec<u8>, value: usize, size: usize) {
     out.extend_from_slice(&(value as u64).to_le_bytes()[..size]);
+}
+
+/// Variant Binary Encoding のバイト列を、値に戻す。
+///
+/// `metadata` は Parquet の VARIANT の metadata のカラム、`value` は value のカラムの
+/// 1 行分のバイト列である。形式が正しくない場合は [`Error::InvalidFile`] を返す。
+pub fn decode(metadata: &[u8], value: &[u8]) -> Result<Variant, Error> {
+    let dictionary = decode_metadata(metadata)?;
+    let mut position = 0;
+    let decoded = decode_value(value, &mut position, &dictionary, 0)?;
+    if position != value.len() {
+        return Err(invalid("variant value has trailing bytes"));
+    }
+    Ok(decoded)
+}
+
+/// Variant のバイト列が正しくないことを表すエラーを返す。
+fn invalid(reason: &'static str) -> Error {
+    Error::InvalidFile { reason }
+}
+
+/// バイト列から `size` バイトを切り出し、位置を進める。
+fn read_bytes<'a>(bytes: &'a [u8], position: &mut usize, size: usize) -> Result<&'a [u8], Error> {
+    let end = position
+        .checked_add(size)
+        .ok_or_else(|| invalid("variant size overflows"))?;
+    if end > bytes.len() {
+        return Err(invalid("variant bytes are truncated"));
+    }
+    let slice = &bytes[*position..end];
+    *position = end;
+    Ok(slice)
+}
+
+/// リトルエンディアンの符号なし整数を読む。`size` は 1 から 4 である。
+fn read_unsigned(bytes: &[u8], position: &mut usize, size: usize) -> Result<usize, Error> {
+    if !(1..=4).contains(&size) {
+        return Err(invalid("invalid variant integer size"));
+    }
+    let slice = read_bytes(bytes, position, size)?;
+    let mut value = 0usize;
+    for (index, byte) in slice.iter().enumerate() {
+        value |= usize::from(*byte) << (index * 8);
+    }
+    Ok(value)
+}
+
+/// リトルエンディアンの固定幅のバイト列を読む。
+fn read_fixed<const N: usize>(bytes: &[u8], position: &mut usize) -> Result<[u8; N], Error> {
+    let slice = read_bytes(bytes, position, N)?;
+    let mut value = [0u8; N];
+    value.copy_from_slice(slice);
+    Ok(value)
+}
+
+/// メタデータから、キーの辞書を読む。
+///
+/// ヘッダー、辞書の要素数、`要素数 + 1` 個のオフセット、キーのバイト列の順に並ぶ。
+fn decode_metadata(metadata: &[u8]) -> Result<Vec<String>, Error> {
+    let mut position = 0;
+    let header = read_unsigned(metadata, &mut position, 1)?;
+    if header & 0x0F != usize::from(METADATA_VERSION) {
+        return Err(invalid("unsupported variant metadata version"));
+    }
+    let offset_size = ((header >> 6) & 0x03) + 1;
+    let count = read_unsigned(metadata, &mut position, offset_size)?;
+    // 要素数とオフセットだけで、残りのバイト数を超えてしまう場合は壊れている
+    let needed = count
+        .checked_mul(offset_size)
+        .and_then(|value| value.checked_add(offset_size))
+        .ok_or_else(|| invalid("variant dictionary size overflows"))?;
+    if needed > metadata.len() - position {
+        return Err(invalid("variant dictionary is truncated"));
+    }
+    let mut offsets = Vec::with_capacity(count + 1);
+    for _ in 0..=count {
+        offsets.push(read_unsigned(metadata, &mut position, offset_size)?);
+    }
+    let data_length = metadata.len() - position;
+    if offsets.last().copied() != Some(data_length) {
+        return Err(invalid("invalid variant dictionary offsets"));
+    }
+    let mut previous = 0;
+    for offset in &offsets {
+        if *offset < previous {
+            return Err(invalid("invalid variant dictionary offsets"));
+        }
+        previous = *offset;
+    }
+    let data = &metadata[position..];
+    let mut keys = Vec::with_capacity(count);
+    for index in 0..count {
+        let start = offsets[index];
+        let end = offsets[index + 1];
+        let bytes = data
+            .get(start..end)
+            .ok_or_else(|| invalid("invalid variant dictionary offsets"))?;
+        let key = core::str::from_utf8(bytes)
+            .map_err(|_| invalid("variant dictionary key is not UTF-8"))?;
+        keys.push(key.to_string());
+    }
+    Ok(keys)
+}
+
+/// 値を 1 つ読み、位置を進める。
+fn decode_value(
+    bytes: &[u8],
+    position: &mut usize,
+    dictionary: &[String],
+    depth: usize,
+) -> Result<Variant, Error> {
+    let header = read_unsigned(bytes, position, 1)?;
+    let basic_type = header & 0x03;
+    let header = header >> 2;
+    match basic_type {
+        0 => decode_primitive(bytes, position, header),
+        1 => {
+            let value = read_bytes(bytes, position, header)?;
+            let text =
+                core::str::from_utf8(value).map_err(|_| invalid("variant string is not UTF-8"))?;
+            Ok(Variant::String(text.to_string()))
+        }
+        2 => decode_object(bytes, position, header, dictionary, depth),
+        3 => decode_array(bytes, position, header, dictionary, depth),
+        _ => Err(invalid("unsupported variant basic type")),
+    }
+}
+
+/// プリミティブ型の値を読む。
+fn decode_primitive(bytes: &[u8], position: &mut usize, header: usize) -> Result<Variant, Error> {
+    match header {
+        0 => Ok(Variant::Null),
+        1 => Ok(Variant::Boolean(true)),
+        2 => Ok(Variant::Boolean(false)),
+        3 => Ok(Variant::Integer(i64::from(i8::from_le_bytes(
+            read_fixed::<1>(bytes, position)?,
+        )))),
+        4 => Ok(Variant::Integer(i64::from(i16::from_le_bytes(
+            read_fixed::<2>(bytes, position)?,
+        )))),
+        5 => Ok(Variant::Integer(i64::from(i32::from_le_bytes(
+            read_fixed::<4>(bytes, position)?,
+        )))),
+        6 => Ok(Variant::Integer(i64::from_le_bytes(read_fixed::<8>(
+            bytes, position,
+        )?))),
+        7 => Ok(Variant::Double(f64::from_le_bytes(read_fixed::<8>(
+            bytes, position,
+        )?))),
+        8 => {
+            let scale = read_unsigned(bytes, position, 1)? as u8;
+            let unscaled = i32::from_le_bytes(read_fixed::<4>(bytes, position)?);
+            Ok(Variant::Decimal {
+                unscaled: i128::from(unscaled),
+                scale,
+            })
+        }
+        9 => {
+            let scale = read_unsigned(bytes, position, 1)? as u8;
+            let unscaled = i64::from_le_bytes(read_fixed::<8>(bytes, position)?);
+            Ok(Variant::Decimal {
+                unscaled: i128::from(unscaled),
+                scale,
+            })
+        }
+        10 => {
+            let scale = read_unsigned(bytes, position, 1)? as u8;
+            let unscaled = i128::from_le_bytes(read_fixed::<16>(bytes, position)?);
+            Ok(Variant::Decimal { unscaled, scale })
+        }
+        16 => {
+            let length = read_unsigned(bytes, position, 4)?;
+            let value = read_bytes(bytes, position, length)?;
+            let text =
+                core::str::from_utf8(value).map_err(|_| invalid("variant string is not UTF-8"))?;
+            Ok(Variant::String(text.to_string()))
+        }
+        _ => Err(invalid("unsupported variant primitive type")),
+    }
+}
+
+/// 要素数を読む。`is_large` なら 4 バイト、そうでなければ 1 バイトである。
+fn read_count(bytes: &[u8], position: &mut usize, is_large: bool) -> Result<usize, Error> {
+    read_unsigned(bytes, position, if is_large { 4 } else { 1 })
+}
+
+/// オフセットの並びを読み、先頭からの相対位置として検証する。
+fn read_offsets(
+    bytes: &[u8],
+    position: &mut usize,
+    count: usize,
+    offset_size: usize,
+) -> Result<Vec<usize>, Error> {
+    let needed = count
+        .checked_mul(offset_size)
+        .and_then(|value| value.checked_add(offset_size))
+        .ok_or_else(|| invalid("variant container size overflows"))?;
+    if needed > bytes.len() - *position {
+        return Err(invalid("variant container is truncated"));
+    }
+    let mut offsets = Vec::with_capacity(count + 1);
+    for _ in 0..=count {
+        offsets.push(read_unsigned(bytes, position, offset_size)?);
+    }
+    let body_length = bytes.len() - *position;
+    if offsets.last().copied() != Some(body_length) {
+        return Err(invalid("invalid variant container offsets"));
+    }
+    let mut previous = 0;
+    for offset in &offsets {
+        if *offset < previous {
+            return Err(invalid("invalid variant container offsets"));
+        }
+        previous = *offset;
+    }
+    Ok(offsets)
+}
+
+/// オブジェクトの値を読む。
+fn decode_object(
+    bytes: &[u8],
+    position: &mut usize,
+    header: usize,
+    dictionary: &[String],
+    depth: usize,
+) -> Result<Variant, Error> {
+    if depth >= MAX_DEPTH {
+        return Err(Error::VariantTooDeep { limit: MAX_DEPTH });
+    }
+    let is_large = (header >> 4) & 1 != 0;
+    let field_id_size = ((header >> 2) & 0x03) + 1;
+    let offset_size = (header & 0x03) + 1;
+    let count = read_count(bytes, position, is_large)?;
+    let needed = count
+        .checked_mul(field_id_size)
+        .ok_or_else(|| invalid("variant object size overflows"))?;
+    if needed > bytes.len() - *position {
+        return Err(invalid("variant object is truncated"));
+    }
+    let mut field_ids = Vec::with_capacity(count);
+    for _ in 0..count {
+        field_ids.push(read_unsigned(bytes, position, field_id_size)?);
+    }
+    let offsets = read_offsets(bytes, position, count, offset_size)?;
+    let body_start = *position;
+    let mut fields = Vec::with_capacity(count);
+    for index in 0..count {
+        let field_id = field_ids[index];
+        let key = dictionary
+            .get(field_id)
+            .ok_or_else(|| invalid("variant field ID is out of range"))?;
+        let start = body_start + offsets[index];
+        let end = body_start + offsets[index + 1];
+        let slice = &bytes[start..end];
+        let mut inner = 0;
+        let value = decode_value(slice, &mut inner, dictionary, depth + 1)?;
+        if inner != slice.len() {
+            return Err(invalid("variant field has trailing bytes"));
+        }
+        fields.push((key.clone(), value));
+    }
+    // 辞書に同じキーが複数ある場合は、オブジェクトのキーが重複する
+    if fields.windows(2).any(|pair| pair[0].0 == pair[1].0) {
+        return Err(invalid("variant object keys are duplicated"));
+    }
+    // 本体をすべて読んだため、位置を本体の末尾へ進める
+    *position += offsets.last().copied().unwrap_or(0);
+    Ok(Variant::Object(fields))
+}
+
+/// 配列の値を読む。
+fn decode_array(
+    bytes: &[u8],
+    position: &mut usize,
+    header: usize,
+    dictionary: &[String],
+    depth: usize,
+) -> Result<Variant, Error> {
+    if depth >= MAX_DEPTH {
+        return Err(Error::VariantTooDeep { limit: MAX_DEPTH });
+    }
+    let is_large = (header >> 2) & 1 != 0;
+    let offset_size = (header & 0x03) + 1;
+    let count = read_count(bytes, position, is_large)?;
+    let offsets = read_offsets(bytes, position, count, offset_size)?;
+    let body_start = *position;
+    let mut elements = Vec::with_capacity(count);
+    for index in 0..count {
+        let start = body_start + offsets[index];
+        let end = body_start + offsets[index + 1];
+        let slice = &bytes[start..end];
+        let mut inner = 0;
+        let value = decode_value(slice, &mut inner, dictionary, depth + 1)?;
+        if inner != slice.len() {
+            return Err(invalid("variant element has trailing bytes"));
+        }
+        elements.push(value);
+    }
+    // 本体をすべて読んだため、位置を本体の末尾へ進める
+    *position += offsets.last().copied().unwrap_or(0);
+    Ok(Variant::Array(elements))
+}
+
+/// Variant の値を、JSON のテキストにする。
+///
+/// オブジェクトのキーは、エンコードしたときの並び (キーの辞書順) で書く。
+pub fn to_json(value: &Variant) -> String {
+    let mut out = String::new();
+    write_json(value, &mut out);
+    out
+}
+
+/// 値を JSON のテキストとして書く。
+fn write_json(value: &Variant, out: &mut String) {
+    match value {
+        Variant::Null => out.push_str("null"),
+        Variant::Boolean(true) => out.push_str("true"),
+        Variant::Boolean(false) => out.push_str("false"),
+        Variant::Integer(value) => out.push_str(&value.to_string()),
+        Variant::Decimal { unscaled, scale } => write_decimal(*unscaled, *scale, out),
+        Variant::Double(value) => {
+            if value.is_finite() {
+                out.push_str(&value.to_string());
+            } else {
+                // JSON は NaN と無限大を表せない。エンコーダーは受け付けないため、
+                // ここへ来るのは壊れたバイト列を読んだ場合である
+                out.push_str("null");
+            }
+        }
+        Variant::String(value) => write_json_string(value, out),
+        Variant::Array(elements) => {
+            out.push('[');
+            for (index, element) in elements.iter().enumerate() {
+                if index > 0 {
+                    out.push(',');
+                }
+                write_json(element, out);
+            }
+            out.push(']');
+        }
+        Variant::Object(fields) => {
+            out.push('{');
+            for (index, (key, field)) in fields.iter().enumerate() {
+                if index > 0 {
+                    out.push(',');
+                }
+                write_json_string(key, out);
+                out.push(':');
+                write_json(field, out);
+            }
+            out.push('}');
+        }
+    }
+}
+
+/// 10 進数を JSON の数として書く。
+fn write_decimal(unscaled: i128, scale: u8, out: &mut String) {
+    if unscaled < 0 {
+        out.push('-');
+    }
+    let digits = unscaled.unsigned_abs().to_string();
+    let scale = usize::from(scale);
+    if scale == 0 {
+        out.push_str(&digits);
+        return;
+    }
+    if digits.len() <= scale {
+        out.push_str("0.");
+        for _ in 0..(scale - digits.len()) {
+            out.push('0');
+        }
+        out.push_str(&digits);
+        return;
+    }
+    let split = digits.len() - scale;
+    out.push_str(&digits[..split]);
+    out.push('.');
+    out.push_str(&digits[split..]);
+}
+
+/// JSON の文字列として書く。
+fn write_json_string(value: &str, out: &mut String) {
+    use core::fmt::Write as _;
+    out.push('"');
+    for character in value.chars() {
+        match character {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\u{08}' => out.push_str("\\b"),
+            '\u{0C}' => out.push_str("\\f"),
+            character if character < '\u{20}' => {
+                write!(out, "\\u{:04x}", u32::from(character))
+                    .expect("never fails: writing to a String");
+            }
+            character => out.push(character),
+        }
+    }
+    out.push('"');
 }

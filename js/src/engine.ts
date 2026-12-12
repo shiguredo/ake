@@ -40,6 +40,12 @@ interface CompactionWaiter {
 export interface EngineListener {
   /** I/O の失敗によりセグメントが破棄され、追加済みの行が失われた */
   readonly onSegmentFailed: (path: string, lostRows: bigint) => void;
+  /**
+   * ストレージの I/O に失敗した。エンジンは失敗の扱いを自分で決める
+   *
+   * 容量不足 (`QuotaExceededError`) など、利用者に知らせるべき原因を渡す。
+   */
+  readonly onIoFailed?: (error: unknown, path: string | undefined) => void;
   /** 期限切れのパーティションをドロップした */
   readonly onPartitionDropped?: (dropped: {
     readonly table: string;
@@ -56,6 +62,16 @@ export interface EngineListener {
   }) => void;
 }
 
+/** I/O 操作が対象とするパスを返す。列挙のように対象がない場合は undefined を返す */
+function actionPathOf(action: Exclude<Action, { kind: "list" | "read" }>): string | undefined {
+  return action.kind === "rename" ? action.from : action.path;
+}
+
+/** 書き込み途中で、まだ公開していないファイルのパスかどうかを返す */
+function isIncompletePath(path: string): boolean {
+  return path.endsWith(".tmp");
+}
+
 /** エンジンを起動した結果 */
 export interface EngineStartResult {
   readonly runner: EngineRunner;
@@ -65,11 +81,20 @@ export interface EngineStartResult {
   readonly startupExpiryCandidates: StartupExpiryCandidates;
 }
 
+/**
+ * ファイルの削除を、読み取り中のスナップショットと排他にする関数
+ *
+ * 共有ロックを保持している読み取りがある間は、関数は削除を待つ。渡された操作の中で
+ * 排他ロックを保持し、操作が終わってから解放する。
+ */
+export type DeleteGuard = (operation: () => Promise<void>) => Promise<void>;
+
 /** エンジンとストレージをつなぎ、I/O を順に実行するクラス */
 export class EngineRunner {
   readonly #engine: AkeEngine;
   readonly #storage: StorageBackend;
   readonly #listener: EngineListener;
+  readonly #deleteGuard: DeleteGuard;
   /** コミットの ID ごとの、完了を待っている Promise */
   readonly #commits = new Map<bigint, CommitWaiter>();
   /** 進行中のコンパクションの結末を待っている Promise */
@@ -82,6 +107,8 @@ export class EngineRunner {
   #pumping: Promise<void> | undefined;
   /** I/O の処理の実行中に、新たな処理の開始を求められたかどうか */
   #rerun = false;
+  /** 読み取りのリース解放を待っている削除。ほかの I/O とは並行して進める */
+  readonly #backgroundDeletes = new Set<Promise<void>>();
   /** 起動時の復旧の結果。まだ通知されていない間は undefined */
   #recovery: Extract<Notification, { kind: "ready" | "recoveryFailed" }> | undefined;
   /** Wasm のパニックなどで、これ以上続けられなくなった理由 */
@@ -89,10 +116,16 @@ export class EngineRunner {
   /** 閉じる処理を開始したら、その結果を後から呼び出した処理とも共有する */
   #closing: Promise<void> | undefined;
 
-  private constructor(engine: AkeEngine, storage: StorageBackend, listener: EngineListener) {
+  private constructor(
+    engine: AkeEngine,
+    storage: StorageBackend,
+    listener: EngineListener,
+    deleteGuard: DeleteGuard,
+  ) {
     this.#engine = engine;
     this.#storage = storage;
     this.#listener = listener;
+    this.#deleteGuard = deleteGuard;
   }
 
   /**
@@ -105,13 +138,14 @@ export class EngineRunner {
     storage: StorageBackend,
     options: EngineOptions,
     listener: EngineListener,
+    deleteGuard: DeleteGuard = (operation) => operation(),
   ): Promise<EngineStartResult> {
     const holder: { runner: EngineRunner | undefined } = { runner: undefined };
     try {
       const engine = await AkeEngine.create(wasm, options, (message) => {
         holder.runner?.fail(new Error(`wasm panicked: ${message}`));
       });
-      const runner = new EngineRunner(engine, storage, listener);
+      const runner = new EngineRunner(engine, storage, listener, deleteGuard);
       holder.runner = runner;
       await runner.pump();
       if (runner.#fatal !== undefined) {
@@ -145,6 +179,17 @@ export class EngineRunner {
     this.#tables.set(name, this.#engine.createTable(name, fields));
   }
 
+  /** テーブルのスキーマを、末尾へのカラム追加で広げる */
+  alterTable(name: string, fields: readonly FieldDefinition[]): void {
+    this.#ensureUsable();
+    const tableId = this.#tables.get(name);
+    if (tableId === undefined) {
+      throw new RangeError(`unknown table: name=${name}`);
+    }
+    this.#engine.alterTable(tableId, fields);
+    this.#schedule();
+  }
+
   /**
    * 起動時と同じ時計の単調時刻で、テーブルに行を追加する
    *
@@ -162,9 +207,14 @@ export class EngineRunner {
   }
 
   /** JSON のテキストを行として取り込むテーブルを作る */
-  createJsonTable(name: string, columns: readonly JsonColumnDefinition[], payload: string): void {
+  createJsonTable(
+    name: string,
+    columns: readonly JsonColumnDefinition[],
+    payload: string,
+    shredded: readonly string[],
+  ): void {
     this.#ensureUsable();
-    this.#tables.set(name, this.#engine.createJsonTable(name, columns, payload));
+    this.#tables.set(name, this.#engine.createJsonTable(name, columns, payload, shredded));
   }
 
   /**
@@ -255,6 +305,111 @@ export class EngineRunner {
     }
   }
 
+  /**
+   * 入力を残したまま、小さなセグメントをまとめて書き直す
+   *
+   * 出力を確定済みの一覧へ追加し、元のセグメントも一覧に残す。Iceberg のカタログを
+   * 切り替えた後に finalize で元のセグメントを削除する。
+   */
+  async rewrite(
+    tables?: readonly string[],
+    lineage?: Readonly<Record<string, readonly [string, string]>>,
+  ): Promise<CompactionResult> {
+    this.#ensureUsable();
+    if (this.#compacting !== undefined) {
+      return this.#compacting;
+    }
+    const rewriting = this.#rewrite(tables, lineage);
+    this.#compacting = rewriting;
+    try {
+      return await rewriting;
+    } finally {
+      this.#compacting = undefined;
+    }
+  }
+
+  /**
+   * 指定したセグメントを、指定したスキーマで書き直す
+   *
+   * スキーマは末尾へのカラム追加でなければならない。追加したカラムは NULL で埋める。
+   * 元のセグメントは、カタログを新しいスナップショットへ切り替えた後に finalize で削除する。
+   */
+  async rewriteSegments(
+    table: string,
+    paths: readonly string[],
+    fields: readonly FieldDefinition[],
+    defaults: Readonly<Record<string, string>>,
+    lineage: Readonly<Record<string, readonly [string, string]>>,
+  ): Promise<CompactionResult> {
+    this.#ensureUsable();
+    const tableId = this.#tables.get(table);
+    if (tableId === undefined) {
+      throw new RangeError(`unknown table: name=${table}`);
+    }
+    if (this.#compacting !== undefined) {
+      return this.#compacting;
+    }
+    const rewriting = this.#rewriteSegments(tableId, paths, fields, defaults, lineage);
+    this.#compacting = rewriting;
+    try {
+      return await rewriting;
+    } finally {
+      this.#compacting = undefined;
+    }
+  }
+
+  /** 指定したセグメントを、指定したスキーマで 1 回書き直す */
+  async #rewriteSegments(
+    tableId: number,
+    paths: readonly string[],
+    fields: readonly FieldDefinition[],
+    defaults: Readonly<Record<string, string>>,
+    lineage: Readonly<Record<string, readonly [string, string]>>,
+  ): Promise<CompactionResult> {
+    this.#ensureUsable();
+    if (
+      !this.#engine.isCompacting() &&
+      !this.#engine.rewriteSegments(tableId, paths, fields, defaults, lineage)
+    ) {
+      return { compacted: 0, replaced: 0 };
+    }
+    const { promise, resolve, reject } = Promise.withResolvers<CompactionOutcome>();
+    this.#compactionWaiter = { resolve, reject };
+    this.#schedule();
+    const outcome = await promise;
+    this.#ensureUsable();
+    if (outcome.kind === "compactionCompleted") {
+      return { compacted: 1, replaced: outcome.replaced };
+    }
+    if (outcome.kind === "compactionFailed" && outcome.skipped === undefined) {
+      throw new Error("compaction aborted: the input could not be compacted");
+    }
+    return { compacted: 0, replaced: 0 };
+  }
+
+  /** 入力を残したまま、コンパクションを 1 回行う */
+  async #rewrite(
+    tables?: readonly string[],
+    lineage?: Readonly<Record<string, readonly [string, string]>>,
+  ): Promise<CompactionResult> {
+    this.#ensureUsable();
+    if (!this.#engine.isCompacting() && !this.#engine.rewrite(tables, lineage)) {
+      return { compacted: 0, replaced: 0 };
+    }
+    const { promise, resolve, reject } = Promise.withResolvers<CompactionOutcome>();
+    this.#compactionWaiter = { resolve, reject };
+    this.#schedule();
+    const outcome = await promise;
+    this.#ensureUsable();
+    if (outcome.kind === "compactionCompleted") {
+      return { compacted: 1, replaced: outcome.replaced };
+    }
+    if (outcome.kind === "compactionFailed" && outcome.skipped === undefined) {
+      throw new Error("compaction aborted: the input could not be compacted");
+    }
+    return { compacted: 0, replaced: 0 };
+  }
+
   /** まとめられるセグメントがなくなるまで書き直す */
   async #compact(): Promise<CompactionResult> {
     let compacted = 0;
@@ -277,6 +432,22 @@ export class EngineRunner {
     }
   }
 
+  /** 指定したパスを確定済みの一覧から外す。ファイルは削除しない */
+  removeSealed(paths: readonly string[]): Promise<number> {
+    this.#ensureUsable();
+    const removed = this.#engine.removeSealed(paths);
+    this.#schedule();
+    return Promise.resolve(removed);
+  }
+
+  /** rewrite が残した元のセグメントを、一覧から外して削除する */
+  finalize(paths: readonly string[]): Promise<number> {
+    this.#ensureUsable();
+    const removed = this.#engine.finalize(paths);
+    this.#schedule();
+    return Promise.resolve(removed);
+  }
+
   /** 確定済みのセグメントの一覧を返す */
   segments(): SegmentInfo[] {
     this.#ensureUsable();
@@ -292,8 +463,15 @@ export class EngineRunner {
   async #drain(): Promise<void> {
     this.#schedule();
     // 待っている間に新たな処理が始まることがあるため、動いているものがなくなるまで待つ
-    while (this.#pumping !== undefined) {
-      await this.#pumping;
+    for (;;) {
+      if (this.#pumping !== undefined) {
+        await this.#pumping;
+      } else if (this.#backgroundDeletes.size > 0) {
+        // 削除の完了で新しい I/O が依頼されることがあるため、そのあとに続けて実行する
+        await Promise.allSettled(this.#backgroundDeletes);
+      } else {
+        return;
+      }
     }
   }
 
@@ -372,6 +550,8 @@ export class EngineRunner {
    * 依頼されている I/O を、取り出した順に 1 つずつ実行する
    *
    * 例外は投げない。エンジンとのやり取りに失敗した場合は fail() に記録して終了する。
+   * 削除だけは、読み取りのリースが解放されるまで待つため、別に進める。削除するファイルは
+   * 以後書き込まれないので、ほかの I/O と並行しても順序は変わらない。
    */
   async #run(): Promise<void> {
     try {
@@ -399,7 +579,8 @@ export class EngineRunner {
       let entries;
       try {
         entries = await this.#storage.list();
-      } catch {
+      } catch (error) {
+        this.#reportIoFailed(error);
         this.#engine.ioFailed(action.operation);
         return;
       }
@@ -410,25 +591,108 @@ export class EngineRunner {
       let bytes: Uint8Array;
       try {
         bytes = await this.#storage.read(action.path);
-      } catch {
+      } catch (error) {
+        this.#reportIoFailed(error, action.path);
         this.#engine.ioFailed(action.operation);
         return;
       }
       this.#engine.readCompleted(action.operation, bytes);
       return;
     }
+    if (action.kind === "delete" || action.kind === "deleteDirectory") {
+      // 書き込み途中のファイルは読み取りの対象にならない。削除を待たせずに直列に実行し、
+      // 同じパスを作り直す次の試行と順序が入れ替わらないようにする
+      if (action.kind === "delete" && isIncompletePath(action.path)) {
+        try {
+          await this.#storage.delete(action.path);
+        } catch (error) {
+          this.#reportIoFailed(error, action.path);
+          this.#engine.ioFailed(action.operation);
+          return;
+        }
+        this.#engine.ioCompleted(action.operation);
+        return;
+      }
+      // 読み取りのリースが解放されるまで待つ削除は、ほかの I/O を止めないよう別に進める
+      this.#startDelete(action);
+      return;
+    }
     try {
       await this.#perform(action);
-    } catch {
+    } catch (error) {
       // 失敗の扱い (セグメントの破棄やコミットの失敗) はエンジンが決める
+      this.#reportIoFailed(error, actionPathOf(action));
       this.#engine.ioFailed(action.operation);
       return;
     }
     this.#engine.ioCompleted(action.operation);
   }
 
+  /** I/O の失敗を、原因の分かる形で利用者へ知らせる */
+  #reportIoFailed(error: unknown, path?: string): void {
+    try {
+      this.#listener.onIoFailed?.(error, path);
+    } catch {
+      // 通知の失敗で、エンジンへの結果の通知を止めない
+    }
+  }
+
+  /**
+   * 削除を、ほかの I/O と並行して進める
+   *
+   * 削除は読み取りのリースが解放されるまで待つ。待っている間も書き込みや読み取りを
+   * 進められるよう、処理をポンプから切り離す。削除するファイルは以後書き込まれない。
+   */
+  #startDelete(action: {
+    readonly kind: "delete" | "deleteDirectory";
+    readonly operation: bigint;
+    readonly path: string;
+  }): void {
+    const task = this.#deleteInBackground(action);
+    this.#backgroundDeletes.add(task);
+    void this.#trackDelete(task);
+  }
+
+  /** 削除の完了を待ち、通知の取り出しと次の処理の開始を行う */
+  async #trackDelete(task: Promise<void>): Promise<void> {
+    try {
+      await task;
+    } finally {
+      this.#backgroundDeletes.delete(task);
+      this.#drainNotifications();
+      this.#schedule();
+    }
+  }
+
+  /** 削除を実行し、結果をエンジンへ通知する。例外は投げない */
+  async #deleteInBackground(action: {
+    readonly kind: "delete" | "deleteDirectory";
+    readonly operation: bigint;
+    readonly path: string;
+  }): Promise<void> {
+    try {
+      await this.#deleteGuard(() =>
+        action.kind === "delete"
+          ? this.#storage.delete(action.path)
+          : this.#storage.deleteDirectory(action.path),
+      );
+    } catch (error) {
+      this.#reportIoFailed(error, action.path);
+      // エンジンが壊れている場合は、もう結果を通知できない
+      if (this.#fatal === undefined) {
+        this.#engine.ioFailed(action.operation);
+      }
+      return;
+    }
+    if (this.#fatal === undefined) {
+      this.#engine.ioCompleted(action.operation);
+    }
+  }
+
   /** ファイルの列挙以外の I/O 操作をストレージで実行する */
-  async #perform(action: Exclude<Action, { kind: "list" | "read" }>): Promise<void> {
+  async #perform(
+    action: Exclude<Action, { kind: "list" | "read" | "delete" | "deleteDirectory" }>,
+  ): Promise<void> {
     switch (action.kind) {
       case "create": {
         await this.#storage.create(action.path);
@@ -449,14 +713,6 @@ export class EngineRunner {
       }
       case "rename": {
         await this.#storage.rename(action.from, action.to);
-        return;
-      }
-      case "delete": {
-        await this.#storage.delete(action.path);
-        return;
-      }
-      case "deleteDirectory": {
-        await this.#storage.deleteDirectory(action.path);
       }
     }
   }

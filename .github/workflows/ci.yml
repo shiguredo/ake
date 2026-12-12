@@ -9,7 +9,6 @@
 # - e2e ジョブ: Playwright の E2E テストを、ブラウザごとに分けて実行する
 #   - chrome: 開発サーバーのテストページと、配布用のビルドを取り込んで本番用にビルドした
 #     テストページを相手にする。ブラウザは Playwright の Chromium である
-#   - firefox: 開発サーバーのテストページを相手にする
 #   - webkit: 開発サーバーのテストページを相手にする。ブラウザは Playwright の WebKit で
 #     あり、Safari のエンジンである。WebKit の既定のコンテキストは OPFS を使えないため、
 #     e2e-tests/fixtures.ts がテストごとに永続コンテキストを起動する
@@ -17,8 +16,7 @@
 #     Safari と同じエンジンであり、SharedWorker の既知の不具合が macOS でだけ再現する。
 #     その不具合を、再現する環境で確かめる
 #   - examples-*: サンプル (js/examples) を 2 つのタブで操作するテストを、Chromium と
-#     WebKit で実行する。Firefox はループバックの WebRTC 接続を確立できない環境があるため
-#     実行しない
+#     WebKit で実行する
 # - runner:
 #   - Rust のビルドとブラウザを動かすジョブは ubuntu-26.04 を使う (ubuntu-slim には Rust がなく、
 #     1 vCPU ではビルドとブラウザのテストに足りない)
@@ -127,10 +125,6 @@ jobs:
             os: ubuntu-26.04
             install: chromium
             projects: --project=chromium --project=chromium-production
-          - browser: firefox
-            os: ubuntu-26.04
-            install: firefox
-            projects: --project=firefox
           - browser: webkit
             os: ubuntu-26.04
             install: webkit

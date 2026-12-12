@@ -3,6 +3,7 @@
 //! 読み戻すのは、このモジュールが書き出す形のメタデータだけである。このモジュールが
 //! 書かないフィールドを持つメタデータは、対応していないものとして拒否する。意味の分からない
 //! フィールドを読み飛ばすと、書き直したときにその情報を黙って失うためである。
+//! ただし統計情報 (Statistics) は、書き戻さずに読むだけなので、未知のフィールドを読み飛ばす。
 //!
 //! 根拠: Apache Parquet Format の `parquet.thrift`。
 //! コメント中の構造体名・フィールド名・フィールド番号・enum の値はこの定義に従う。
@@ -13,7 +14,7 @@ use alloc::vec::Vec;
 
 use crate::parquet::compression::Compression;
 use crate::parquet::error::Error;
-use crate::parquet::schema::{DataType, Field, Schema};
+use crate::parquet::schema::{DataType, Field, Schema, VariantShreddedField, VariantShredding};
 use crate::parquet::statistics::Statistics;
 use crate::parquet::thrift::{ThriftReader, ThriftType, ThriftWriter};
 
@@ -119,11 +120,20 @@ impl ValueEncoding {
     }
 }
 
-/// Variant のグループが持つ葉のカラムの名前。この順に並べる。
+/// Variant のグループが持つ、`metadata` と `value` の名前。この順に並べる。
 ///
 /// 根拠: Apache Parquet Format の VariantEncoding.md "Variant in Parquet"。
-/// Shredding を行わない場合、グループは必須の `metadata` と `value` だけを持つ。
 const VARIANT_CHILDREN: [&str; 2] = ["metadata", "value"];
+
+/// Variant のグループが Shredding する場合に持つ、`typed_value` グループの名前。
+///
+/// 根拠: Apache Parquet Format の VariantShredding.md "Value Shredding"。
+const VARIANT_TYPED_VALUE: &str = "typed_value";
+
+/// Shredding したフィールドのグループが持つ、`value` と `typed_value` の名前。
+///
+/// 根拠: Apache Parquet Format の VariantShredding.md "Objects"。
+const VARIANT_SHREDDED_CHILDREN: [&str; 2] = ["value", "typed_value"];
 
 /// `VariantType.specification_version` に書く、Variant の仕様のバージョン。
 ///
@@ -257,10 +267,7 @@ pub(crate) fn write_file_metadata(
     // 2: required list<SchemaElement> schema
     // ルート要素に続けて、カラムを深さ優先の順に並べる。
     // Variant のカラムだけはグループであり、グループの要素に続けて子の要素を並べる
-    let schema_elements: usize = fields
-        .iter()
-        .map(|field| 1 + child_names(field.data_type()).len())
-        .sum();
+    let schema_elements: usize = fields.iter().map(schema_element_count).sum();
     writer.field_list(2, ThriftType::Struct, 1 + schema_elements);
     writer.begin_struct();
     {
@@ -271,14 +278,24 @@ pub(crate) fn write_file_metadata(
         writer.field_i32(5, to_i32(fields.len()));
     }
     writer.end_struct();
-    for field in fields {
+    for (index, field) in fields.iter().enumerate() {
         let repetition = if field.is_nullable() {
             REPETITION_OPTIONAL
         } else {
             REPETITION_REQUIRED
         };
+        // Iceberg のスキーマは field ID でカラムを識別する。Parquet 側にも同じ ID を
+        // 書いておき、名前が変わってもカラムを対応付けられるようにする。
+        // 行リネージの予約カラムだけは、位置ではなく予約された ID を使う。
+        let field_id = field.field_id().unwrap_or_else(|| to_i32(index + 1));
         if field.data_type() == DataType::Variant {
-            write_variant_schema(&mut writer, field.name(), repetition);
+            write_variant_schema(
+                &mut writer,
+                field.name(),
+                repetition,
+                field_id,
+                field.variant_shredding(),
+            );
             continue;
         }
         writer.begin_struct();
@@ -288,10 +305,18 @@ pub(crate) fn write_file_metadata(
         writer.field_i32(3, repetition);
         // 4: required string name
         writer.field_binary(4, field.name().as_bytes());
+        // 9: optional i32 field_id
+        // 6: optional ConvertedType converted_type
+        // logicalType を解釈しない古い Reader のために両方を書く
         if field.data_type() == DataType::String {
-            // 6: optional ConvertedType converted_type
-            // logicalType を解釈しない古い Reader のために両方を書く
             writer.field_i32(6, CONVERTED_TYPE_UTF8);
+        }
+        if field.data_type() == DataType::Timestamp {
+            writer.field_i32(6, CONVERTED_TYPE_TIMESTAMP_MICROS);
+        }
+        // 9: optional i32 field_id
+        writer.field_i32(9, field_id);
+        if field.data_type() == DataType::String {
             // 10: optional LogicalType logicalType
             writer.field_struct(10);
             {
@@ -302,9 +327,6 @@ pub(crate) fn write_file_metadata(
             writer.end_struct();
         }
         if field.data_type() == DataType::Timestamp {
-            // 6: optional ConvertedType converted_type
-            // logicalType を解釈しない古い Reader のために両方を書く
-            writer.field_i32(6, CONVERTED_TYPE_TIMESTAMP_MICROS);
             // 10: optional LogicalType logicalType
             writer.field_struct(10);
             {
@@ -345,12 +367,9 @@ pub(crate) fn write_file_metadata(
     // 7: optional list<ColumnOrder> column_orders
     // これを書かないと、Reader は Statistics の min_value / max_value を信用しない。
     // 葉のカラムごとに 1 つずつ並べる
-    let leaves: usize = fields
-        .iter()
-        .map(|field| child_names(field.data_type()).len().max(1))
-        .sum();
-    writer.field_list(7, ThriftType::Struct, leaves);
-    for _ in 0..leaves {
+    let leaf_count = leaves(schema).len();
+    writer.field_list(7, ThriftType::Struct, leaf_count);
+    for _ in 0..leaf_count {
         writer.begin_struct();
         {
             // union ColumnOrder の 1: TypeDefinedOrder TYPE_ORDER (中身のない構造体)
@@ -391,37 +410,18 @@ fn write_row_group(
     // Column Chunk は葉のカラムごとに 1 つあり、スキーマの葉のカラムと同じ順に並んでいる
     writer.field_list(1, ThriftType::Struct, row_group.columns.len());
     let mut chunks = row_group.columns.iter();
-    for field in schema.fields() {
-        let physical_type = physical_type(field.data_type());
-        let children = child_names(field.data_type());
-        if children.is_empty() {
-            let chunk = chunks
-                .next()
-                .expect("never fails: a row group has one column chunk per leaf column");
-            let path = [field.name()];
-            write_column_chunk(
-                writer,
-                physical_type,
-                &path,
-                codec,
-                row_group.num_rows,
-                chunk,
-            );
-        }
-        for child in children {
-            let chunk = chunks
-                .next()
-                .expect("never fails: a row group has one column chunk per leaf column");
-            let path = [field.name(), child];
-            write_column_chunk(
-                writer,
-                physical_type,
-                &path,
-                codec,
-                row_group.num_rows,
-                chunk,
-            );
-        }
+    for leaf in leaves(schema) {
+        let chunk = chunks
+            .next()
+            .expect("never fails: a row group has one column chunk per leaf column");
+        write_column_chunk(
+            writer,
+            leaf.physical_type,
+            &leaf.path,
+            codec,
+            row_group.num_rows,
+            chunk,
+        );
     }
 
     // 2: required i64 total_byte_size
@@ -444,7 +444,7 @@ fn write_row_group(
 fn write_column_chunk(
     writer: &mut ThriftWriter<'_>,
     physical_type: PhysicalType,
-    path: &[&str],
+    path: &[String],
     codec: i32,
     num_rows: u64,
     chunk: &ColumnChunkMeta,
@@ -507,12 +507,22 @@ fn write_column_chunk(
 
 /// Variant のカラムのスキーマ要素を、リストの要素として書く。
 ///
-/// VARIANT 論理型を付けたグループの要素に続けて、必須の BYTE_ARRAY である
-/// `metadata` と `value` の要素を書く。
+/// VARIANT 論理型を付けたグループの要素に続けて、BYTE_ARRAY である `metadata` と
+/// `value` の要素を書く。Shredding する場合は、続けて `typed_value` のグループと、
+/// 切り出すフィールドごとのグループを書く。
 ///
-/// 根拠: Apache Parquet Format の VariantEncoding.md "Variant in Parquet" と、
+/// 根拠: Apache Parquet Format の VariantEncoding.md "Variant in Parquet"、
+/// VariantShredding.md "Value Shredding" / "Objects" と、
 /// `parquet.thrift` の `LogicalType` / `VariantType`。
-fn write_variant_schema(writer: &mut ThriftWriter<'_>, name: &str, repetition: i32) {
+fn write_variant_schema(
+    writer: &mut ThriftWriter<'_>,
+    name: &str,
+    repetition: i32,
+    field_id: i32,
+    shredding: Option<&VariantShredding>,
+) {
+    // Shredding する場合は `typed_value` のグループが増える
+    let children = VARIANT_CHILDREN.len() + usize::from(shredding.is_some());
     writer.begin_struct();
     {
         // グループの要素は type を持たない
@@ -521,7 +531,9 @@ fn write_variant_schema(writer: &mut ThriftWriter<'_>, name: &str, repetition: i
         // 4: required string name
         writer.field_binary(4, name.as_bytes());
         // 5: optional i32 num_children
-        writer.field_i32(5, to_i32(VARIANT_CHILDREN.len()));
+        writer.field_i32(5, to_i32(children));
+        // 9: optional i32 field_id
+        writer.field_i32(9, field_id);
         // 10: optional LogicalType logicalType
         writer.field_struct(10);
         {
@@ -534,25 +546,91 @@ fn write_variant_schema(writer: &mut ThriftWriter<'_>, name: &str, repetition: i
         writer.end_struct();
     }
     writer.end_struct();
-    for child in VARIANT_CHILDREN {
+    // `metadata` は常に必須である
+    write_variant_binary_leaf(writer, VARIANT_CHILDREN[0], REPETITION_REQUIRED);
+    // `value` は、Shredding する場合は NULL になり得るため任意である
+    let value_repetition = match shredding {
+        None => REPETITION_REQUIRED,
+        Some(_) => REPETITION_OPTIONAL,
+    };
+    write_variant_binary_leaf(writer, VARIANT_CHILDREN[1], value_repetition);
+    let Some(shredding) = shredding else {
+        return;
+    };
+    // `typed_value` のグループ。値がオブジェクトではない行では NULL になるため任意である
+    writer.begin_struct();
+    // グループの要素は type を持たない
+    // 3: optional FieldRepetitionType repetition_type
+    writer.field_i32(3, REPETITION_OPTIONAL);
+    // 4: required string name
+    writer.field_binary(4, VARIANT_TYPED_VALUE.as_bytes());
+    // 5: optional i32 num_children
+    writer.field_i32(5, to_i32(shredding.fields().len()));
+    writer.end_struct();
+    for field in shredding.fields() {
+        // フィールドのグループは必須である。フィールドが存在しない場合は、中の
+        // `value` と `typed_value` をどちらも NULL にする
         writer.begin_struct();
-        // 1: optional Type type
-        writer.field_i32(1, PhysicalType::ByteArray as i32);
         // 3: optional FieldRepetitionType repetition_type
-        // Shredding を行わないため、どちらも必須である
         writer.field_i32(3, REPETITION_REQUIRED);
         // 4: required string name
-        writer.field_binary(4, child.as_bytes());
+        writer.field_binary(4, field.name().as_bytes());
+        // 5: optional i32 num_children
+        writer.field_i32(5, to_i32(VARIANT_SHREDDED_CHILDREN.len()));
+        writer.end_struct();
+        // フィールドの `value` は、型が一致しない値を Variant として書くため任意である
+        write_variant_binary_leaf(writer, VARIANT_SHREDDED_CHILDREN[0], REPETITION_OPTIONAL);
+        // フィールドの `typed_value` は、型が一致する値を書くため任意である
+        writer.begin_struct();
+        // 1: optional Type type
+        writer.field_i32(1, physical_type(field.data_type()) as i32);
+        // 3: optional FieldRepetitionType repetition_type
+        writer.field_i32(3, REPETITION_OPTIONAL);
+        // 4: required string name
+        writer.field_binary(4, VARIANT_SHREDDED_CHILDREN[1].as_bytes());
+        if field.data_type() == DataType::String {
+            // 6: optional ConvertedType converted_type
+            writer.field_i32(6, CONVERTED_TYPE_UTF8);
+        }
+        if field.data_type() == DataType::String {
+            // 10: optional LogicalType logicalType
+            writer.field_struct(10);
+            {
+                // union LogicalType の 1: StringType STRING (中身のない構造体)
+                writer.field_struct(1);
+                writer.end_struct();
+            }
+            writer.end_struct();
+        }
         writer.end_struct();
     }
 }
 
-/// データ型がグループである場合に、その子である葉のカラムの名前を返す。
+/// BYTE_ARRAY の葉のカラムのスキーマ要素を、リストの要素として書く。
+fn write_variant_binary_leaf(writer: &mut ThriftWriter<'_>, name: &str, repetition: i32) {
+    writer.begin_struct();
+    // 1: optional Type type
+    writer.field_i32(1, PhysicalType::ByteArray as i32);
+    // 3: optional FieldRepetitionType repetition_type
+    writer.field_i32(3, repetition);
+    // 4: required string name
+    writer.field_binary(4, name.as_bytes());
+    writer.end_struct();
+}
+
+/// スキーマ要素 (`SchemaElement`) のうち、カラム 1 つ分が占める個数を返す。
 ///
-/// グループではない (それ自身が葉のカラムである) データ型には、空の並びを返す。
-fn child_names(data_type: DataType) -> &'static [&'static str] {
-    match data_type {
-        DataType::Variant => &VARIANT_CHILDREN,
+/// グループは、それ自身に加えて子の要素も占める。
+fn schema_element_count(field: &Field) -> usize {
+    match field.data_type() {
+        // VARIANT のグループは、`metadata` と `value` を持ち、Shredding する場合は
+        // `typed_value` のグループと、切り出すフィールドごとのグループを持つ
+        DataType::Variant => {
+            let shredded = field.variant_shredding().map_or(0, |shredding| {
+                1 + shredding.fields().len() * (1 + VARIANT_SHREDDED_CHILDREN.len())
+            });
+            1 + VARIANT_CHILDREN.len() + shredded
+        }
         DataType::Boolean
         | DataType::Int32
         | DataType::Int64
@@ -560,7 +638,7 @@ fn child_names(data_type: DataType) -> &'static [&'static str] {
         | DataType::Float64
         | DataType::Binary
         | DataType::String
-        | DataType::Timestamp => &[],
+        | DataType::Timestamp => 1,
     }
 }
 
@@ -601,7 +679,7 @@ fn to_i64(value: u64) -> i64 {
 }
 
 /// 読み戻した、葉のカラムの Column Chunk 1 つ分の情報。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ChunkInfo {
     /// ページの圧縮方式。
     pub(crate) compression: Compression,
@@ -611,6 +689,24 @@ pub(crate) struct ChunkInfo {
     pub(crate) data_page_offset: u64,
     /// すべてのページの、ページヘッダーと圧縮後のページ本体を合わせたバイト数。
     pub(crate) compressed_size: u64,
+    /// 値の数 (NULL を含む)。
+    pub(crate) num_values: u64,
+    /// 統計情報。書かれていない場合は `None`。
+    pub(crate) statistics: Option<ChunkStatistics>,
+}
+
+/// Column Chunk の統計情報 (`Statistics`) のうち、Iceberg の manifest に使う値。
+///
+/// 根拠: Apache Parquet Format の `parquet.thrift` (`Statistics`)。
+/// 最小値と最大値は PLAIN でエンコードしたバイト列であり、物理型ごとの順序で比べる。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ChunkStatistics {
+    /// NULL の行数。書かれていない場合は `None`。
+    pub(crate) null_count: Option<u64>,
+    /// 最小値。書かれていない場合は `None`。
+    pub(crate) min_value: Option<Vec<u8>>,
+    /// 最大値。書かれていない場合は `None`。
+    pub(crate) max_value: Option<Vec<u8>>,
 }
 
 /// 読み戻したローグループ 1 つ分の情報。
@@ -658,9 +754,9 @@ pub(crate) struct PageInfo {
 }
 
 /// 葉のカラム 1 つ分の、スキーマから決まる情報。
-struct Leaf<'a> {
+struct Leaf {
     /// ルートの直下からこの葉のカラムまでの名前の並び。
-    path: Vec<&'a str>,
+    path: Vec<String>,
     /// 物理型。
     physical_type: PhysicalType,
 }
@@ -693,6 +789,7 @@ struct SchemaElement {
     name: String,
     num_children: Option<i32>,
     converted_type: Option<i32>,
+    field_id: Option<i32>,
     logical_type: Option<LogicalType>,
 }
 
@@ -705,6 +802,7 @@ struct RawChunk {
     compressed_size: i64,
     data_page_offset: i64,
     dictionary_page_offset: Option<i64>,
+    statistics: Option<ChunkStatistics>,
 }
 
 /// 読み戻したローグループのメタデータ。スキーマと照合する前の内容である。
@@ -815,6 +913,7 @@ fn read_schema_element(reader: &mut ThriftReader<'_>) -> Result<SchemaElement, E
         name: String::new(),
         num_children: None,
         converted_type: None,
+        field_id: None,
         logical_type: None,
     };
     let mut has_name = false;
@@ -837,12 +936,14 @@ fn read_schema_element(reader: &mut ThriftReader<'_>) -> Result<SchemaElement, E
             5 => element.num_children = Some(reader.i32(field_type)?),
             // 6: optional ConvertedType converted_type
             6 => element.converted_type = Some(reader.i32(field_type)?),
+            // 9: optional i32 field_id
+            9 => element.field_id = Some(reader.i32(field_type)?),
             // 10: optional LogicalType logicalType
             10 => {
                 reader.field_struct(field_type)?;
                 element.logical_type = Some(read_logical_type(reader)?);
             }
-            // type_length、scale、precision、field_id などは書かない
+            // type_length、scale、precision などは書かない
             _ => {
                 return Err(unsupported(
                     "schema has a field this reader does not support",
@@ -893,6 +994,156 @@ fn leaf_data_type(element: &SchemaElement) -> Result<DataType, Error> {
     }
 }
 
+/// スキーマ要素の並びの先頭を 1 つ取り、残りを `elements` に残す。
+fn next_element<'e>(elements: &mut &'e [SchemaElement]) -> Result<&'e SchemaElement, Error> {
+    let Some((element, rest)) = elements.split_first() else {
+        return Err(invalid("schema has fewer elements than its child count"));
+    };
+    *elements = rest;
+    Ok(element)
+}
+
+/// バイト列の葉のカラムのスキーマ要素を確かめる。
+fn expect_binary_leaf(
+    element: &SchemaElement,
+    name: &str,
+    repetition: i32,
+    reason: &'static str,
+) -> Result<(), Error> {
+    if element.name != name
+        || element.physical_type != Some(PhysicalType::ByteArray as i32)
+        || element.repetition != Some(repetition)
+        || element.num_children.is_some()
+        || element.converted_type.is_some()
+        || element.logical_type.is_some()
+    {
+        return Err(unsupported(reason));
+    }
+    Ok(())
+}
+
+/// VARIANT のグループの子のスキーマ要素を読み、Shredding の定義を返す。
+///
+/// `elements` は、グループの要素を読み終えた位置から始まる並びである。読み終えた位置まで
+/// 進める。Shredding しない場合は `None` を返す。
+///
+/// 根拠: Apache Parquet Format の VariantShredding.md "Value Shredding" / "Objects"。
+///
+/// 以下の場合は、この Reader が対応していない形として拒否する。
+///
+/// - `metadata` と `value` 以外の子を持つ
+/// - `metadata` が必須のバイト列ではない
+/// - Shredding する場合に `value` が任意のバイト列ではない、または Shredding しない
+///   場合に `value` が必須のバイト列ではない
+/// - `typed_value` の下の形が、仕様のオブジェクトの Shredding と違う
+fn parse_variant_group(
+    element: &SchemaElement,
+    elements: &mut &[SchemaElement],
+) -> Result<Option<VariantShredding>, Error> {
+    let children = element
+        .num_children
+        .ok_or_else(|| invalid("variant group has no child count"))?;
+    if children != 2 && children != 3 {
+        return Err(unsupported("variant group has an unsupported child count"));
+    }
+    let metadata = next_element(elements)?;
+    expect_binary_leaf(
+        metadata,
+        VARIANT_CHILDREN[0],
+        REPETITION_REQUIRED,
+        "variant group has an unsupported metadata column",
+    )?;
+    let value = next_element(elements)?;
+    // Shredding する場合、オブジェクトのフィールドをすべて切り出した行では `value` が
+    // NULL になるため、`value` は任意である
+    let value_repetition = match children {
+        2 => REPETITION_REQUIRED,
+        _ => REPETITION_OPTIONAL,
+    };
+    expect_binary_leaf(
+        value,
+        VARIANT_CHILDREN[1],
+        value_repetition,
+        "variant group has an unsupported value column",
+    )?;
+    if children == 2 {
+        return Ok(None);
+    }
+
+    let typed_value = next_element(elements)?;
+    let fields = typed_value
+        .num_children
+        .ok_or_else(|| invalid("variant typed value group has no child count"))?;
+    if typed_value.name != VARIANT_TYPED_VALUE
+        || typed_value.physical_type.is_some()
+        || typed_value.repetition != Some(REPETITION_OPTIONAL)
+        || typed_value.converted_type.is_some()
+        || typed_value.logical_type.is_some()
+        || fields <= 0
+    {
+        return Err(unsupported("variant typed value group is not supported"));
+    }
+    let mut shredded = Vec::new();
+    for _ in 0..fields {
+        let group = next_element(elements)?;
+        let group_children = group
+            .num_children
+            .ok_or_else(|| invalid("shredded variant field has no child count"))?;
+        if group.name.is_empty()
+            || group.physical_type.is_some()
+            || group.repetition != Some(REPETITION_REQUIRED)
+            || group.converted_type.is_some()
+            || group.logical_type.is_some()
+            || group_children != VARIANT_SHREDDED_CHILDREN.len() as i32
+        {
+            return Err(unsupported("shredded variant field is not supported"));
+        }
+        let field_value = next_element(elements)?;
+        expect_binary_leaf(
+            field_value,
+            VARIANT_SHREDDED_CHILDREN[0],
+            REPETITION_OPTIONAL,
+            "shredded variant field has an unsupported value column",
+        )?;
+        let typed = next_element(elements)?;
+        if typed.name != VARIANT_SHREDDED_CHILDREN[1]
+            || typed.repetition != Some(REPETITION_OPTIONAL)
+            || typed.num_children.is_some()
+        {
+            return Err(unsupported(
+                "shredded variant field has an unsupported typed value column",
+            ));
+        }
+        shredded.push(VariantShreddedField::new(
+            group.name.as_str(),
+            shredded_leaf_data_type(typed)?,
+        ));
+    }
+    VariantShredding::new(shredded)
+        .map(Some)
+        .map_err(|_| unsupported("invalid variant shredding definition"))
+}
+
+/// Shredding した `typed_value` のスキーマ要素から、データ型を得る。
+///
+/// 対応するのは、Variant のプリミティブ型のうち、値の木へ戻せる型だけである。
+/// 時刻は Variant のプリミティブ型として表現しないため、対応しない。
+fn shredded_leaf_data_type(element: &SchemaElement) -> Result<DataType, Error> {
+    let physical_type = element
+        .physical_type
+        .and_then(PhysicalType::from_value)
+        .ok_or_else(|| unsupported("shredded variant value has no supported physical type"))?;
+    match (physical_type, element.logical_type, element.converted_type) {
+        (PhysicalType::Boolean, None, None) => Ok(DataType::Boolean),
+        (PhysicalType::Int64, None, None) => Ok(DataType::Int64),
+        (PhysicalType::Double, None, None) => Ok(DataType::Float64),
+        (PhysicalType::ByteArray, Some(LogicalType::String), None | Some(CONVERTED_TYPE_UTF8)) => {
+            Ok(DataType::String)
+        }
+        _ => Err(unsupported("shredded variant value type is not supported")),
+    }
+}
+
 /// スキーマ要素の並びから、スキーマを組み立てる。
 fn build_schema(elements: &[SchemaElement]) -> Result<Schema, Error> {
     let Some((root, mut rest)) = elements.split_first() else {
@@ -907,46 +1158,58 @@ fn build_schema(elements: &[SchemaElement]) -> Result<Schema, Error> {
         .ok_or_else(|| invalid("schema root has no child count"))?;
 
     let mut fields = Vec::new();
+    let mut seen_field_ids = alloc::collections::BTreeSet::new();
     for _ in 0..columns {
         let Some((element, tail)) = rest.split_first() else {
             return Err(invalid("schema has fewer elements than its child count"));
         };
         rest = tail;
+        if let Some(field_id) = element.field_id {
+            // Ake はユーザーのカラムの並びの 1 始まりを field ID にする。パーティション用の
+            // カラムと行リネージの予約カラムは、並びの位置とは違う固定の ID を持つ。
+            // ID の重複は、すべてのカラムを読んだ後に確かめる
+            if field_id <= 0 {
+                return Err(invalid("schema field id must be positive"));
+            }
+            if !seen_field_ids.insert(field_id) {
+                return Err(invalid("schema field ids are not unique"));
+            }
+        }
         let nullable = nullable(element)?;
+        let mut shredding = None;
         let data_type = if element.num_children.is_some() {
-            // グループは、VARIANT 論理型を付けた、必須の metadata と value だけを持つものに限る
+            // グループは、VARIANT 論理型を付けた VARIANT のグループだけを受け付ける
             if element.physical_type.is_some()
                 || element.converted_type.is_some()
                 || element.logical_type != Some(LogicalType::Variant)
-                || element.num_children != Some(VARIANT_CHILDREN.len() as i32)
             {
                 return Err(unsupported(
                     "nested columns other than variant are not supported",
                 ));
             }
-            for child_name in VARIANT_CHILDREN {
-                let Some((child, tail)) = rest.split_first() else {
-                    return Err(invalid("variant group has fewer children than declared"));
-                };
-                rest = tail;
-                if child.name != child_name
-                    || child.physical_type != Some(PhysicalType::ByteArray as i32)
-                    || child.repetition != Some(REPETITION_REQUIRED)
-                    || child.num_children.is_some()
-                    || child.converted_type.is_some()
-                    || child.logical_type.is_some()
-                {
-                    return Err(unsupported("shredded variant is not supported"));
-                }
-            }
+            shredding = parse_variant_group(element, &mut rest)?;
             DataType::Variant
         } else {
             leaf_data_type(element)?
         };
-        fields.push(if nullable {
+        let field = if nullable {
             Field::nullable(element.name.as_str(), data_type)
         } else {
             Field::new(element.name.as_str(), data_type)
+        };
+        let field = match shredding {
+            Some(shredding) => field
+                .with_variant_shredding(shredding)
+                .map_err(|_| unsupported("invalid variant shredding definition"))?,
+            None => field,
+        };
+        // 並びの位置と同じ field ID は、並び順から決まるため Schema に残さない。
+        // パーティション用のカラムと行リネージの予約カラムは、位置とは違う固定の ID を
+        // 持つため残す
+        let position = to_i32(fields.len() + 1);
+        fields.push(match element.field_id {
+            Some(field_id) if field_id != position => field.with_field_id(field_id),
+            _ => field,
         });
     }
     if !rest.is_empty() {
@@ -991,6 +1254,7 @@ fn read_column_metadata(reader: &mut ThriftReader<'_>) -> Result<RawChunk, Error
     let mut compressed_size = None;
     let mut data_page_offset = None;
     let mut dictionary_page_offset = None;
+    let mut statistics = None;
     while let Some((id, field_type)) = reader.next_field()? {
         match id {
             // 1: required Type type
@@ -1029,8 +1293,8 @@ fn read_column_metadata(reader: &mut ThriftReader<'_>) -> Result<RawChunk, Error
             9 => data_page_offset = Some(reader.i64(field_type)?),
             // 11: optional i64 dictionary_page_offset
             11 => dictionary_page_offset = Some(reader.i64(field_type)?),
-            // 12: optional Statistics statistics (書き直すときに値から求め直すため、使わない)
-            12 => reader.skip(field_type)?,
+            // 12: optional Statistics statistics
+            12 => statistics = Some(read_statistics(reader, field_type)?),
             // 索引ページ、Bloom Filter などは書かない
             _ => {
                 return Err(unsupported(
@@ -1048,6 +1312,58 @@ fn read_column_metadata(reader: &mut ThriftReader<'_>) -> Result<RawChunk, Error
         compressed_size: compressed_size.ok_or_else(missing)?,
         data_page_offset: data_page_offset.ok_or_else(missing)?,
         dictionary_page_offset,
+        statistics,
+    })
+}
+
+/// Column Chunk の統計情報 (`Statistics`) を読む。
+///
+/// フィールドである構造体を読み始めた直後に呼ぶ。非推奨の `min` / `max` しかない
+/// 場合は、そちらを使う。
+fn read_statistics(
+    reader: &mut ThriftReader<'_>,
+    field_type: u8,
+) -> Result<ChunkStatistics, Error> {
+    reader.field_struct(field_type)?;
+    let mut max = None;
+    let mut min = None;
+    let mut null_count = None;
+    let mut max_value = None;
+    let mut min_value = None;
+    while let Some((id, field_type)) = reader.next_field()? {
+        match id {
+            // 1: optional binary max (非推奨)
+            1 => max = Some(reader.binary(field_type)?.to_vec()),
+            // 2: optional binary min (非推奨)
+            2 => min = Some(reader.binary(field_type)?.to_vec()),
+            // 3: optional i64 null_count
+            3 => null_count = Some(reader.i64(field_type)?),
+            // 4: optional i64 distinct_count (使わない)
+            4 => {
+                reader.i64(field_type)?;
+            }
+            // 5: optional binary max_value
+            5 => max_value = Some(reader.binary(field_type)?.to_vec()),
+            // 6: optional binary min_value
+            6 => min_value = Some(reader.binary(field_type)?.to_vec()),
+            // 7: optional bool is_max_value_exact
+            // 8: optional bool is_min_value_exact
+            // 値の比較には使わない
+            7 | 8 => {
+                reader.bool(field_type)?;
+            }
+            // 将来追加されるフィールドは読み飛ばす
+            _ => reader.skip(field_type)?,
+        }
+    }
+    let null_count = match null_count {
+        Some(value) => Some(to_u64(value)?),
+        None => None,
+    };
+    Ok(ChunkStatistics {
+        null_count,
+        min_value: min_value.or(min),
+        max_value: max_value.or(max),
     })
 }
 
@@ -1091,29 +1407,81 @@ fn read_row_group(reader: &mut ThriftReader<'_>) -> Result<RawRowGroup, Error> {
 }
 
 /// スキーマの葉のカラムを、Column Chunk が並ぶ順に列挙する。
-fn leaves(schema: &Schema) -> Vec<Leaf<'_>> {
+///
+/// VARIANT のカラムは、`metadata`、`value`、そして Shredding する場合は
+/// `typed_value` のグループの下の葉を、この順に並べる。
+fn leaves(schema: &Schema) -> Vec<Leaf> {
     let mut leaves = Vec::new();
     for field in schema.fields() {
-        let physical_type = physical_type(field.data_type());
-        let children = child_names(field.data_type());
-        if children.is_empty() {
+        let name = field.name();
+        // グループではないカラムは、それ自身が葉である
+        if field.data_type() != DataType::Variant {
             leaves.push(Leaf {
-                path: alloc::vec![field.name()],
-                physical_type,
+                path: alloc::vec![name.to_string()],
+                physical_type: physical_type(field.data_type()),
+            });
+            continue;
+        }
+        // VARIANT のグループは、`metadata` と `value` の 2 つの葉を持つ
+        for child in VARIANT_CHILDREN {
+            leaves.push(Leaf {
+                path: alloc::vec![name.to_string(), child.to_string()],
+                physical_type: PhysicalType::ByteArray,
             });
         }
-        for child in children {
+        let Some(shredding) = field.variant_shredding() else {
+            continue;
+        };
+        for shredded in shredding.fields() {
+            let typed_physical = physical_type(shredded.data_type());
             leaves.push(Leaf {
-                path: alloc::vec![field.name(), child],
-                physical_type,
+                path: alloc::vec![
+                    name.to_string(),
+                    VARIANT_TYPED_VALUE.to_string(),
+                    shredded.name().to_string(),
+                    VARIANT_SHREDDED_CHILDREN[0].to_string(),
+                ],
+                physical_type: PhysicalType::ByteArray,
+            });
+            leaves.push(Leaf {
+                path: alloc::vec![
+                    name.to_string(),
+                    VARIANT_TYPED_VALUE.to_string(),
+                    shredded.name().to_string(),
+                    VARIANT_SHREDDED_CHILDREN[1].to_string(),
+                ],
+                physical_type: typed_physical,
             });
         }
     }
     leaves
 }
 
+/// スキーマの葉のカラムのパスを、Column Chunk が並ぶ順に返す。
+pub(crate) fn leaf_paths(schema: &Schema) -> Vec<Vec<String>> {
+    leaves(schema).into_iter().map(|leaf| leaf.path).collect()
+}
+
+/// カラム 1 つが持つ葉のカラムの数を返す。
+pub(crate) fn leaf_count(field: &Field) -> usize {
+    let shredded = field.variant_shredding().map_or(0, |shredding| {
+        shredding.fields().len() * VARIANT_SHREDDED_CHILDREN.len()
+    });
+    match field.data_type() {
+        DataType::Variant => VARIANT_CHILDREN.len() + shredded,
+        DataType::Boolean
+        | DataType::Int32
+        | DataType::Int64
+        | DataType::Float32
+        | DataType::Float64
+        | DataType::Binary
+        | DataType::String
+        | DataType::Timestamp => 1,
+    }
+}
+
 /// ローグループのメタデータをスキーマと照合し、読み出しに使う情報にする。
-fn check_row_group(leaves: &[Leaf<'_>], raw: &RawRowGroup) -> Result<RowGroupInfo, Error> {
+fn check_row_group(leaves: &[Leaf], raw: &RawRowGroup) -> Result<RowGroupInfo, Error> {
     if raw.chunks.len() != leaves.len() {
         return Err(invalid(
             "row group does not have one column chunk per leaf column",
@@ -1127,15 +1495,24 @@ fn check_row_group(leaves: &[Leaf<'_>], raw: &RawRowGroup) -> Result<RowGroupInf
                 .path
                 .iter()
                 .map(String::as_str)
-                .eq(leaf.path.iter().copied())
+                .eq(leaf.path.iter().map(String::as_str))
         {
             return Err(invalid("column chunk does not match the schema"));
         }
         // スキーマがフラットであるため、値の個数は NULL の行も含めた行数と等しい
-        if to_u64(chunk.num_values)? != num_rows {
+        let num_values = to_u64(chunk.num_values)?;
+        if num_values != num_rows {
             return Err(invalid(
                 "column chunk value count differs from the row count",
             ));
+        }
+        if chunk
+            .statistics
+            .as_ref()
+            .and_then(|statistics| statistics.null_count)
+            .is_some_and(|count| count > num_values)
+        {
+            return Err(invalid("column statistics have more nulls than values"));
         }
         let compression = match chunk.codec {
             CODEC_UNCOMPRESSED => Compression::Uncompressed,
@@ -1147,6 +1524,8 @@ fn check_row_group(leaves: &[Leaf<'_>], raw: &RawRowGroup) -> Result<RowGroupInf
             dictionary_page_offset: chunk.dictionary_page_offset.map(to_u64).transpose()?,
             data_page_offset: to_u64(chunk.data_page_offset)?,
             compressed_size: to_u64(chunk.compressed_size)?,
+            num_values,
+            statistics: chunk.statistics.clone(),
         });
     }
     Ok(RowGroupInfo { num_rows, chunks })
@@ -1336,4 +1715,72 @@ pub(crate) fn read_page_header(bytes: &[u8]) -> Result<PageInfo, Error> {
         uncompressed_size: to_usize(uncompressed_size.ok_or_else(missing)?)?,
         compressed_size: to_usize(compressed_size.ok_or_else(missing)?)?,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use alloc::vec;
+
+    use super::*;
+
+    /// ルートのスキーマ要素を作る
+    fn root(columns: i32) -> SchemaElement {
+        SchemaElement {
+            physical_type: None,
+            repetition: None,
+            name: "schema".to_string(),
+            num_children: Some(columns),
+            converted_type: None,
+            field_id: None,
+            logical_type: None,
+        }
+    }
+
+    /// INT32 の必須カラムのスキーマ要素を作る
+    fn int32_column(name: &str, field_id: Option<i32>) -> SchemaElement {
+        SchemaElement {
+            physical_type: Some(PhysicalType::Int32 as i32),
+            repetition: Some(REPETITION_REQUIRED),
+            name: name.to_string(),
+            num_children: None,
+            converted_type: None,
+            field_id,
+            logical_type: None,
+        }
+    }
+
+    /// カラムの field ID は、位置と違っても読む。ただし正で、重複してはならない。
+    #[test]
+    fn schema_field_ids_are_read_and_must_be_unique() {
+        // 並びと違う field ID も読める。パーティション用のカラムは固定の ID を持つ
+        let elements = vec![
+            root(2),
+            int32_column("a", Some(1)),
+            int32_column("b", Some(1_000_000)),
+        ];
+        let schema = build_schema(&elements).expect("読める");
+        assert_eq!(schema.fields()[1].field_id(), Some(1_000_000));
+
+        // field ID の重複は拒否する
+        let elements = vec![
+            root(2),
+            int32_column("a", Some(1)),
+            int32_column("b", Some(1)),
+        ];
+        assert_eq!(
+            build_schema(&elements),
+            Err(invalid("schema field ids are not unique"))
+        );
+
+        // 正でない field ID は拒否する
+        let elements = vec![root(1), int32_column("a", Some(0))];
+        assert_eq!(
+            build_schema(&elements),
+            Err(invalid("schema field id must be positive"))
+        );
+
+        // field ID がないファイルは、並びの位置で対応付けて読む
+        let elements = vec![root(2), int32_column("a", None), int32_column("b", None)];
+        assert!(build_schema(&elements).is_ok());
+    }
 }

@@ -7,7 +7,7 @@ description = "Sans I/O Append-only Storage Engine"
 readme = "README.md"
 repository.workspace = true
 license.workspace = true
-include = ["/LICENSE", "/README.md", "/src/**"]
+include = ["/LICENSE", "/README.md", "/avro/**", "/src/**"]
 
 [dependencies]
 # JSON を Variant の値へ変換するためのパーサー

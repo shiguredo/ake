@@ -9,23 +9,45 @@ use crate::parquet::schema::DataType;
 
 /// Variant Binary Encoding でエンコード済みの、Variant の値 1 つ分。
 ///
-/// メタデータ (キーの辞書) と値の 2 つのバイト列からなる。
+/// メタデータ (キーの辞書) と値の 2 つのバイト列からなる。Shredding する場合は、
+/// 仕様の `value` と `typed_value` に分けた形も持つ。
 ///
-/// 根拠: Apache Parquet Format の VariantEncoding.md。
+/// 根拠: Apache Parquet Format の VariantEncoding.md と、VariantShredding.md。
 /// フォーマットは後方互換を保って拡張されるが、将来変更される可能性はある。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct VariantValue {
     metadata: Vec<u8>,
     value: Vec<u8>,
+    /// Shredding した場合の、`value` と `typed_value` への分け方。
+    ///
+    /// `None` は Shredding しないことを表し、`value` に全体を書く。
+    shredded: Option<ShreddedVariant>,
 }
 
 impl VariantValue {
-    /// エンコード済みのメタデータと値から作る。
+    /// エンコード済みのメタデータと値から、Shredding しない値を作る。
     ///
     /// バイト列が Variant Binary Encoding として正しいかどうかは検証しない。
     /// 正しくないバイト列を渡すと、Reader が読めないファイルになる。
     pub fn from_encoded(metadata: Vec<u8>, value: Vec<u8>) -> Self {
-        Self { metadata, value }
+        Self {
+            metadata,
+            value,
+            shredded: None,
+        }
+    }
+
+    /// エンコード済みのメタデータと値に、Shredding した形を添えて作る。
+    pub(crate) fn from_shredded(
+        metadata: Vec<u8>,
+        value: Vec<u8>,
+        shredded: ShreddedVariant,
+    ) -> Self {
+        Self {
+            metadata,
+            value,
+            shredded: Some(shredded),
+        }
     }
 
     /// エンコード済みのメタデータを返す。
@@ -33,9 +55,117 @@ impl VariantValue {
         &self.metadata
     }
 
-    /// エンコード済みの値を返す。
+    /// エンコード済みの値 (Shredding する前の全体) を返す。
     pub fn value(&self) -> &[u8] {
         &self.value
+    }
+
+    /// Shredding した形を返す。
+    ///
+    /// Shredding しない値の場合は `None` を返す。
+    pub(crate) fn shredded(&self) -> Option<&ShreddedVariant> {
+        self.shredded.as_ref()
+    }
+
+    /// バイト列を取り出して返す。
+    ///
+    /// エンコーダーが、値を複写せずに葉のカラムへ分配するために使う。
+    pub(crate) fn into_parts(self) -> (Vec<u8>, Vec<u8>, Option<ShreddedVariant>) {
+        (self.metadata, self.value, self.shredded)
+    }
+
+    /// メモリ上の概算サイズ (バイト) を返す。
+    fn estimated_bytes(&self) -> usize {
+        let shredded = self
+            .shredded
+            .as_ref()
+            .map_or(0, ShreddedVariant::estimated_bytes);
+        self.metadata
+            .len()
+            .saturating_add(self.value.len())
+            .saturating_add(shredded)
+    }
+}
+
+/// Shredding の定義に従ってエンコードした、Variant の値の分け方。
+///
+/// 根拠: Apache Parquet Format の VariantShredding.md "Objects"。
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum ShreddedVariant {
+    /// 値がオブジェクトではない。`typed_value` を書かず、`value` に全体を書く。
+    NotObject,
+    /// 値がオブジェクトである。`value` と `typed_value` に分けて書く。
+    Object {
+        /// トップレベルの `value` に書く値。Shredding したフィールド以外が残らない場合は
+        /// `None`。
+        object: Option<Vec<u8>>,
+        /// Shredding の定義と同じ順に並ぶ、フィールドごとの値。
+        fields: Vec<ShreddedVariantField>,
+    },
+}
+
+impl ShreddedVariant {
+    /// メモリ上の概算サイズ (バイト) を返す。
+    fn estimated_bytes(&self) -> usize {
+        match self {
+            ShreddedVariant::NotObject => 0,
+            ShreddedVariant::Object { object, fields } => {
+                let object = object.as_ref().map_or(0, Vec::len);
+                fields.iter().fold(object, |total, field| {
+                    total.saturating_add(field.estimated_bytes())
+                })
+            }
+        }
+    }
+}
+
+/// Shredding したフィールド 1 つ分の値。
+///
+/// `value` と `typed_value` のどちらか一方だけが `Some` になる。フィールドが存在しない
+/// 場合は、どちらも `None` になる。
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct ShreddedVariantField {
+    /// フィールドの `value` に書く、Variant でエンコードした値。
+    pub(crate) value: Option<Vec<u8>>,
+    /// フィールドの `typed_value` に書く値。
+    pub(crate) typed_value: Option<ShreddedScalar>,
+}
+
+impl ShreddedVariantField {
+    /// メモリ上の概算サイズ (バイト) を返す。
+    fn estimated_bytes(&self) -> usize {
+        let value = self.value.as_ref().map_or(0, Vec::len);
+        let typed_value = self
+            .typed_value
+            .as_ref()
+            .map_or(0, ShreddedScalar::estimated_bytes);
+        value.saturating_add(typed_value)
+    }
+}
+
+/// `typed_value` に書く、Shredding したフィールドの値。
+///
+/// データ型は、Parquet の型に対応する Variant のプリミティブ型である。
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum ShreddedScalar {
+    /// 真偽値。
+    Boolean(bool),
+    /// 符号付き 64 bit 整数。
+    Int64(i64),
+    /// 64 bit 浮動小数点数。
+    Float64(f64),
+    /// UTF-8 文字列。
+    String(String),
+}
+
+impl ShreddedScalar {
+    /// メモリ上の概算サイズ (バイト) を返す。
+    fn estimated_bytes(&self) -> usize {
+        match self {
+            ShreddedScalar::Boolean(_) => 1,
+            ShreddedScalar::Int64(_) | ShreddedScalar::Float64(_) => 8,
+            ShreddedScalar::String(value) => value.len(),
+        }
     }
 }
 
@@ -201,9 +331,7 @@ impl Values {
                 slice
                     .iter()
                     .fold(core::mem::size_of_val(slice), |total, value| {
-                        total
-                            .saturating_add(value.metadata.len())
-                            .saturating_add(value.value.len())
+                        total.saturating_add(value.estimated_bytes())
                     })
             }
         }
@@ -229,6 +357,35 @@ impl Values {
             Values::Variant(_) => num_values
                 .saturating_mul(core::mem::size_of::<VariantValue>())
                 .saturating_add(page_bytes),
+        }
+    }
+}
+
+/// カラムの既定値。
+#[derive(Debug, Clone, PartialEq)]
+pub enum DefaultValue {
+    Boolean(bool),
+    Int32(i32),
+    Int64(i64),
+    Float32(f32),
+    Float64(f64),
+    Binary(Vec<u8>),
+    String(String),
+    Timestamp(i64),
+}
+
+impl DefaultValue {
+    /// 既定値のデータ型を返す。
+    pub fn data_type(&self) -> DataType {
+        match self {
+            DefaultValue::Boolean(_) => DataType::Boolean,
+            DefaultValue::Int32(_) => DataType::Int32,
+            DefaultValue::Int64(_) => DataType::Int64,
+            DefaultValue::Float32(_) => DataType::Float32,
+            DefaultValue::Float64(_) => DataType::Float64,
+            DefaultValue::Binary(_) => DataType::Binary,
+            DefaultValue::String(_) => DataType::String,
+            DefaultValue::Timestamp(_) => DataType::Timestamp,
         }
     }
 }
@@ -356,6 +513,13 @@ impl Column {
     /// 行を 1 つも持たない、指定したデータ型のカラムを作る。
     pub(crate) fn empty(data_type: DataType) -> Self {
         Self::new(Values::empty(data_type))
+    }
+
+    /// 値の並びと有効フラグを取り出して返す。
+    ///
+    /// 値を複写せずに、別のカラムへ分配するために使う。
+    pub(crate) fn into_parts(self) -> (Values, Option<Vec<bool>>) {
+        (self.values, self.validity)
     }
 
     /// 末尾に、同じデータ型のカラムの行を追加する。

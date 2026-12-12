@@ -64,6 +64,8 @@ interface TabState {
   readonly appendedRows: number;
   /** 捨てた行がないかどうか */
   readonly noDroppedRows: boolean;
+  /** 画面に表示されている失敗の内容 */
+  readonly errors: readonly string[];
 }
 
 /** タブの画面から状態を読み取る */
@@ -84,6 +86,7 @@ async function readTab(tab: Page): Promise<TabState> {
     // 3 桁ごとの区切りを取り除いて数にする
     appendedRows: Number((appendedText ?? "").replaceAll(/\D/gu, "")),
     noDroppedRows: await tab.getByText(NO_DROPPED_ROWS, { exact: true }).isVisible(),
+    errors: await tab.locator("p.fixed").allTextContents(),
   };
 }
 
@@ -246,7 +249,8 @@ test("収集中のタブがあるときに別のタブから削除すると、�
       (state) => isSettled(state) && !state.collecting && state.segmentPaths.length === 0,
     );
     const remaining = await listStoreFiles(page);
-    assert.deepEqual(remaining, [], "削除後に OPFS のファイルが残っている");
+    // 空のストアを開き直すので、カタログとディレクトリの対応を記録するファイルだけは作り直す。
+    assert.deepEqual(remaining, ["iceberg-catalog"], "削除後にデータファイルが残っている");
 
     // 開き直したストアに、もう一度溜められる。新しいセグメントは OPFS に実在する。
     // ID は partition と連番から作るため、ストアを作り直すと削除前と同じ値になり得る。
@@ -272,8 +276,9 @@ test("収集中のタブがあるときに別のタブから削除すると、�
       ["収集していたタブ", collector],
     ] as const) {
       const state = await readTab(tab);
+      const failure = state.failed ? await tab.locator("p.fixed").first().textContent() : undefined;
       assert.ok(state.noDroppedRows, `${name}で行が捨てられている`);
-      assert.ok(!state.failed, `${name}で失敗が表示されている`);
+      assert.ok(!state.failed, `${name}で失敗が表示されている: ${failure ?? ""}`);
     }
 
     // 開き直したストアの集計でも、Hive のパーティション列が OPFS のディレクトリ名と一致する。

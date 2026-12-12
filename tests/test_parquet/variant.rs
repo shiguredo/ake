@@ -95,3 +95,55 @@ fn decimal_out_of_range_is_rejected() {
         );
     }
 }
+
+/// エンコードした値を読み戻せる。
+#[test]
+fn encoded_values_are_decoded() {
+    let long = "x".repeat(70);
+    let value = Variant::Object(vec![
+        ("a".to_string(), Variant::Integer(-7)),
+        (
+            "b".to_string(),
+            Variant::Array(vec![
+                Variant::String(long.clone()),
+                Variant::Boolean(true),
+                Variant::Null,
+            ]),
+        ),
+        (
+            "c".to_string(),
+            Variant::Decimal {
+                unscaled: -12345,
+                scale: 2,
+            },
+        ),
+        ("d".to_string(), Variant::Double(1.5)),
+        ("e".to_string(), Variant::String("short".to_string())),
+    ]);
+    let encoded = variant::encode(&value).expect("エンコードできる");
+    assert_eq!(
+        variant::decode(encoded.metadata(), encoded.value()),
+        Ok(value.clone())
+    );
+    assert_eq!(
+        variant::to_json(&value),
+        format!(r#"{{"a":-7,"b":["{long}",true,null],"c":-123.45,"d":1.5,"e":"short"}}"#)
+    );
+}
+
+/// JSON の文字列は、必要な文字をエスケープして書く。
+#[test]
+fn strings_are_escaped_in_json() {
+    assert_eq!(
+        variant::to_json(&Variant::String("a\"b\\c\n\t\u{1}".to_string())),
+        r#""a\"b\\c\n\t\u0001""#
+    );
+}
+
+/// 壊れたバイト列は、値を読めないエラーになる。
+#[test]
+fn malformed_bytes_are_rejected() {
+    let encoded = variant::encode(&Variant::Integer(1)).expect("エンコードできる");
+    assert!(variant::decode(&[], &[]).is_err());
+    assert!(variant::decode(encoded.metadata(), &encoded.value()[..1]).is_err());
+}

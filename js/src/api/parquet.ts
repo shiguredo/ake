@@ -1,17 +1,14 @@
 // ストアを開かずに、確定済みの Parquet ファイルを読む API。
 //
+// `@shiguredo/ake/api` から公開する。
+// 公開する項目を増減した場合は、`./index.ts` の明示的な export も更新する。
+//
 // Footer だけを読む関数と、列を読む関数を分けている。Footer はファイルの末尾だけを
 // 読むため、ファイル全体をメモリに載せない。列を読む場合は、渡されたファイルの全体を
 // 読み、指定した列だけを展開する。
 
-import {
-  WasmParquetFile,
-  callWasmForParquet,
-  ensureWasmForParquet,
-  wasmParquetFooter,
-  wasmReady,
-} from "../wasm.ts";
-import wasmUrl from "../wasm/ake_wasm_bg.wasm?url";
+import { ensurePackagedWasm } from "../wasm-loader.ts";
+import { WasmParquetFile, callInitializedWasm, wasmParquetFooter } from "../wasm.ts";
 
 /** Parquet のカラムのデータ型 */
 export type ParquetColumnType =
@@ -33,6 +30,26 @@ export interface ParquetColumnInfo {
   readonly type: ParquetColumnType;
   /** NULL を許容するかどうか */
   readonly nullable: boolean;
+  /**
+   * カラムの統計情報
+   *
+   * Variant のカラムなど、統計情報を持てないカラムでは `undefined` になる。
+   */
+  readonly statistics: ParquetColumnStatistics | undefined;
+}
+
+/** Footer から読み取ったカラムの統計情報 */
+export interface ParquetColumnStatistics {
+  /** 全ローグループの合計の、圧縮後のバイト数 */
+  readonly compressedBytes: number;
+  /** 値の数 (NULL を含む) */
+  readonly numValues: number;
+  /** NULL の数。分からない場合は `undefined` */
+  readonly nullCount: number | undefined;
+  /** 最小値。Parquet の PLAIN エンコードのバイト列 */
+  readonly minValue: Uint8Array | undefined;
+  /** 最大値。Parquet の PLAIN エンコードのバイト列 */
+  readonly maxValue: Uint8Array | undefined;
 }
 
 /** 値として読み出せるカラムのデータ型 */
@@ -46,6 +63,8 @@ export interface ParquetReadableColumnInfo {
   readonly type: ParquetReadableColumnType;
   /** NULL を許容するかどうか */
   readonly nullable: boolean;
+  /** カラムの統計情報 */
+  readonly statistics: ParquetColumnStatistics | undefined;
 }
 
 /** Footer から読み取ったメタデータ */
@@ -56,6 +75,8 @@ export interface ParquetFooter {
   readonly numRowGroups: number;
   /** 行グループごとの行数 */
   readonly rowGroupRows: readonly number[];
+  /** 行グループごとの、最初のページのファイル内オフセット */
+  readonly rowGroupOffsets: readonly number[];
   /** Footer のメタデータのバイト数 */
   readonly footerBytes: number;
   /** カラムの定義 */
@@ -193,7 +214,7 @@ export async function readParquetFooter(
     throw new ParquetReadError("invalid", `file is too short: size=${size}`);
   }
   options.signal?.throwIfAborted();
-  await ensureWasm();
+  await ensurePackagedWasm();
 
   // Footer の前に、ファイルの先頭の Magic Bytes も確かめる
   const head = await readSourceRange(source, 0, 4, options.signal);
@@ -223,7 +244,7 @@ export async function readParquetFooter(
   const tail = await readSourceRange(source, footerStart, size, options.signal);
   let json: string;
   try {
-    json = callWasmForParquet(() => wasmParquetFooter(tail, BigInt(size), maxFooterBytes));
+    json = callInitializedWasm(() => wasmParquetFooter(tail, BigInt(size), maxFooterBytes));
   } catch (error) {
     throw mapWasmError(error);
   }
@@ -278,16 +299,16 @@ export async function readParquetColumns(
   }
 
   const bytes = await readSourceAll(source, maxBytes, options.signal);
-  await ensureWasm();
+  await ensurePackagedWasm();
   let file: WasmParquetFile;
   try {
-    file = callWasmForParquet(() => new WasmParquetFile(bytes));
+    file = callInitializedWasm(() => new WasmParquetFile(bytes));
   } catch (error) {
     throw mapWasmError(error);
   }
   try {
     const names = selected.map((column) => column.name);
-    callWasmForParquet(() => {
+    callInitializedWasm(() => {
       file.read(names, maxRows, maxDecodedBytes, maxPageBytes);
     });
     const readRows = file.readRows();
@@ -301,7 +322,7 @@ export async function readParquetColumns(
     throw mapWasmError(error);
   } finally {
     try {
-      callWasmForParquet(() => {
+      callInitializedWasm(() => {
         file.free();
       });
     } catch {
@@ -316,31 +337,6 @@ export function timestampToDate(microseconds: bigint): Date {
   // BigInt の除算は 0 方向へ切り捨てるため、負の値では 1 ms だけ未来になるのを避ける
   const floored = microseconds % 1000n < 0n ? milliseconds - 1n : milliseconds;
   return new Date(Number(floored));
-}
-
-/** Wasm の準備 */
-let wasmBytes: Promise<Uint8Array<ArrayBuffer>> | undefined;
-
-/** Wasm のインスタンスを準備する */
-async function ensureWasm(): Promise<void> {
-  if (wasmReady()) {
-    await ensureWasmForParquet();
-    return;
-  }
-  wasmBytes ??= (async (): Promise<Uint8Array<ArrayBuffer>> => {
-    const response = await fetch(wasmUrl);
-    if (!response.ok) {
-      throw new Error(`wasm could not be fetched: url=${wasmUrl}, status=${response.status}`);
-    }
-    return new Uint8Array(await response.arrayBuffer());
-  })();
-  try {
-    await ensureWasmForParquet(await wasmBytes);
-  } catch (error) {
-    // 次の呼び出しでやり直せるよう、失敗した準備を捨てる
-    wasmBytes = undefined;
-    throw error;
-  }
 }
 
 /** 読み取りの対象の大きさを返す */
@@ -455,6 +451,103 @@ function selectColumns(
   return selected;
 }
 
+/** VARIANT のカラム 1 つ分の、読み出した値 */
+export interface ParquetVariantColumnData {
+  /** カラム名 */
+  readonly name: string;
+  /** データ型 */
+  readonly type: "variant";
+  /** 行ごとの JSON のテキスト */
+  readonly values: readonly string[];
+}
+
+/** VARIANT のカラムを読み出した結果 */
+export interface ParquetVariantReadResult {
+  /** 実際に読み出した行数 */
+  readonly numRows: number;
+  /** 読み出したカラム。要求した順に並ぶ */
+  readonly columns: readonly ParquetVariantColumnData[];
+  /** 行数の上限で打ち切ったかどうか */
+  readonly truncated: boolean;
+}
+
+/** 指定した VARIANT のカラムを読み出す */
+export async function readParquetVariants(
+  source: ParquetSource,
+  options: ReadParquetOptions & { readonly columns: readonly string[] },
+): Promise<ParquetVariantReadResult> {
+  if (options.columns.length === 0) {
+    throw new ParquetReadError("invalid", "columns must not be empty");
+  }
+  const footer = await readParquetFooter(source, options);
+  const selected: ParquetColumnInfo[] = [];
+  for (const name of options.columns) {
+    const info = footer.columns.find((column) => column.name === name);
+    if (info === undefined) {
+      throw new ParquetReadError("unknownColumn", `column is unknown: name=${name}`);
+    }
+    if (info.type !== "variant") {
+      throw new ParquetReadError(
+        "invalid",
+        `column is not variant: name=${name}, type=${info.type}`,
+      );
+    }
+    if (!selected.some((column) => column.name === name)) {
+      selected.push(info);
+    }
+  }
+  const maxRows = normalizeLimit(options.maxRows, DEFAULT_MAX_ROWS, "maxRows");
+  const maxDecodedBytes = normalizeLimit(
+    options.maxDecodedBytes,
+    DEFAULT_MAX_DECODED_BYTES,
+    "maxDecodedBytes",
+  );
+  const maxPageBytes = normalizeLimit(options.maxPageBytes, DEFAULT_MAX_PAGE_BYTES, "maxPageBytes");
+  const maxBytes = normalizeLimit(options.maxBytes, DEFAULT_MAX_BYTES, "maxBytes");
+  const size = sourceSize(source);
+  if (size > maxBytes) {
+    throw new ParquetReadError(
+      "tooLarge",
+      `file size limit exceeded: size=${size}, limit=${maxBytes}`,
+    );
+  }
+  const bytes = await readSourceAll(source, maxBytes, options.signal);
+  await ensurePackagedWasm();
+  let file: WasmParquetFile;
+  try {
+    file = callInitializedWasm(() => new WasmParquetFile(bytes));
+  } catch (error) {
+    throw mapWasmError(error);
+  }
+  try {
+    const names = selected.map((column) => column.name);
+    callInitializedWasm(() => {
+      file.read(names, maxRows, maxDecodedBytes, maxPageBytes);
+    });
+    const readRows = file.readRows();
+    const truncated = file.truncated();
+    const columns: ParquetVariantColumnData[] = [];
+    for (const [index, info] of selected.entries()) {
+      columns.push({
+        name: info.name,
+        type: "variant",
+        values: callInitializedWasm(() => file.takeVariantJson(index)),
+      });
+    }
+    return { numRows: readRows, columns, truncated };
+  } catch (error) {
+    throw mapWasmError(error);
+  } finally {
+    try {
+      callInitializedWasm(() => {
+        file.free();
+      });
+    } catch {
+      // 破棄の失敗で、元の読み取りエラーを隠さない
+    }
+  }
+}
+
 /** カラムの情報が、値として読み出せる型かどうかを返す */
 function isReadableColumn(column: ParquetColumnInfo): column is ParquetReadableColumnInfo {
   return column.type !== "variant";
@@ -466,7 +559,7 @@ function readColumnData(
   info: ParquetReadableColumnInfo,
   index: number,
 ): ParquetColumnData {
-  const validity = callWasmForParquet(() => file.takeColumnValidity(index));
+  const validity = callInitializedWasm(() => file.takeColumnValidity(index));
   const common = {
     name: info.name,
     ...(validity === undefined ? {} : { validity }),
@@ -476,54 +569,54 @@ function readColumnData(
       return {
         ...common,
         type: "boolean",
-        values: callWasmForParquet(() => file.takeColumnBoolean(index)),
+        values: callInitializedWasm(() => file.takeColumnBoolean(index)),
       };
     }
     case "int32": {
       return {
         ...common,
         type: "int32",
-        values: callWasmForParquet(() => file.takeColumnInt32(index)),
+        values: callInitializedWasm(() => file.takeColumnInt32(index)),
       };
     }
     case "int64": {
       return {
         ...common,
         type: "int64",
-        values: callWasmForParquet(() => file.takeColumnInt64(index)),
+        values: callInitializedWasm(() => file.takeColumnInt64(index)),
       };
     }
     case "float32": {
       return {
         ...common,
         type: "float32",
-        values: callWasmForParquet(() => file.takeColumnFloat32(index)),
+        values: callInitializedWasm(() => file.takeColumnFloat32(index)),
       };
     }
     case "float64": {
       return {
         ...common,
         type: "float64",
-        values: callWasmForParquet(() => file.takeColumnFloat64(index)),
+        values: callInitializedWasm(() => file.takeColumnFloat64(index)),
       };
     }
     case "string": {
       return {
         ...common,
         type: "string",
-        values: callWasmForParquet(() => file.takeColumnString(index)),
+        values: callInitializedWasm(() => file.takeColumnString(index)),
       };
     }
     case "timestamp": {
       return {
         ...common,
         type: "timestamp",
-        values: callWasmForParquet(() => file.takeColumnTimestamp(index)),
+        values: callInitializedWasm(() => file.takeColumnTimestamp(index)),
       };
     }
     case "binary": {
-      const data = callWasmForParquet(() => file.takeColumnBinary(index));
-      const lengths = callWasmForParquet(() => file.takeColumnBinaryLengths(index));
+      const data = callInitializedWasm(() => file.takeColumnBinary(index));
+      const lengths = callInitializedWasm(() => file.takeColumnBinaryLengths(index));
       return { ...common, type: "binary", values: splitBinary(data, lengths) };
     }
   }
@@ -589,6 +682,21 @@ function parseFooterJson(text: string): ParquetFooter {
     }
     rowGroupRows.push(rowGroupRowsCount);
   }
+  const rowGroupOffsetsValue = value["rowGroupOffsets"];
+  if (!Array.isArray(rowGroupOffsetsValue)) {
+    throw new ParquetReadError("invalid", "footer rowGroupOffsets is not an array");
+  }
+  const rowGroupOffsets: number[] = [];
+  for (const rowGroupOffsetText of rowGroupOffsetsValue) {
+    if (typeof rowGroupOffsetText !== "string") {
+      throw new ParquetReadError("invalid", "footer rowGroupOffsets is not a string array");
+    }
+    const rowGroupOffset = Number(rowGroupOffsetText);
+    if (!Number.isSafeInteger(rowGroupOffset) || rowGroupOffset < 0) {
+      throw new ParquetReadError("invalid", "footer rowGroupOffsets is not a safe integer");
+    }
+    rowGroupOffsets.push(rowGroupOffset);
+  }
   const { footerBytes } = value;
   if (typeof footerBytes !== "number" || !Number.isSafeInteger(footerBytes) || footerBytes < 0) {
     throw new ParquetReadError("invalid", "footer footerBytes is not a safe integer");
@@ -614,9 +722,77 @@ function parseFooterJson(text: string): ParquetFooter {
     if (typeof nullable !== "boolean") {
       throw new ParquetReadError("invalid", "footer column nullable is not a boolean");
     }
-    columns.push({ name, type: parseColumnType(typeValue), nullable });
+    columns.push({
+      name,
+      type: parseColumnType(typeValue),
+      nullable,
+      statistics: parseColumnStatistics(columnValue),
+    });
   }
-  return { numRows: totalRows, numRowGroups, rowGroupRows, footerBytes, columns };
+  return {
+    numRows: totalRows,
+    numRowGroups,
+    rowGroupRows,
+    rowGroupOffsets,
+    footerBytes,
+    columns,
+  };
+}
+
+/** Footer のカラムの統計情報を読む。統計情報を持たないカラムでは `undefined` を返す */
+function parseColumnStatistics(
+  value: Record<string, unknown>,
+): ParquetColumnStatistics | undefined {
+  const { compressedBytes } = value;
+  if (compressedBytes === undefined) {
+    return undefined;
+  }
+  const { numValues, nullCount } = value;
+  return {
+    compressedBytes: parseSizeText(compressedBytes, "compressedBytes"),
+    numValues: parseSizeText(numValues, "numValues"),
+    nullCount: parseOptionalCount(nullCount, "nullCount"),
+    minValue: parseHexBytes(value["minValue"], "minValue"),
+    maxValue: parseHexBytes(value["maxValue"], "maxValue"),
+  };
+}
+
+/** Footer の中で省略できる、0 以上の整数を読む。null の場合は `undefined` を返す */
+function parseOptionalCount(value: unknown, name: string): number | undefined {
+  if (value === null || value === undefined) {
+    return undefined;
+  }
+  if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0) {
+    throw new ParquetReadError("invalid", `footer ${name} is not a non-negative integer`);
+  }
+  return value;
+}
+
+/** Footer の中で文字列になった、0 以上の安全な整数を読む */
+function parseSizeText(value: unknown, name: string): number {
+  if (typeof value !== "string") {
+    throw new ParquetReadError("invalid", `footer ${name} is not a string`);
+  }
+  const number = Number(value);
+  if (!Number.isSafeInteger(number) || number < 0) {
+    throw new ParquetReadError("tooLarge", `footer ${name} is not a safe integer: value=${value}`);
+  }
+  return number;
+}
+
+/** 16 進数の文字列をバイト列にする。null の場合は `undefined` を返す */
+function parseHexBytes(value: unknown, name: string): Uint8Array | undefined {
+  if (value === null || value === undefined) {
+    return undefined;
+  }
+  if (typeof value !== "string" || value.length % 2 !== 0 || !/^[0-9a-f]*$/u.test(value)) {
+    throw new ParquetReadError("invalid", `footer ${name} is not a hexadecimal string`);
+  }
+  const bytes = new Uint8Array(value.length / 2);
+  for (let index = 0; index < bytes.length; index += 1) {
+    bytes[index] = Number.parseInt(value.slice(index * 2, index * 2 + 2), 16);
+  }
+  return bytes;
 }
 
 /** JSON のオブジェクトかどうかを返す */

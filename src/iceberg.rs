@@ -1,0 +1,1511 @@
+//! Iceberg v3 のスナップショットを、ファイルの情報から Sans I/O で組み立てる。
+//!
+//! ファイルの読み書き、時計、乱数、カタログのトランザクションは呼び出し側が担当する。
+
+use alloc::collections::BTreeSet;
+use alloc::format;
+use alloc::string::String;
+use alloc::vec::Vec;
+
+use crate::parquet::schema::Field;
+use crate::partition_path::parse_segment_path;
+
+pub mod manifest;
+pub mod metadata;
+pub mod schema;
+
+use manifest::{ColumnStatistics, FileStatus, ManifestDataFile, ManifestList, ManifestListEntry};
+use metadata::{MetadataInput, MetadataLogEntry, SnapshotHistoryEntry};
+
+/// 新しいスナップショットの操作。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Operation {
+    /// データファイルを追加する。
+    Append,
+    /// コンパクションでファイルを置き換える。
+    Replace,
+    /// 期限切れのパーティションをスナップショットから外す。
+    Delete,
+}
+
+impl Operation {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Append => "append",
+            Self::Replace => "replace",
+            Self::Delete => "delete",
+        }
+    }
+}
+
+/// データファイルの来歴と、割り当て済みの先頭の行 ID。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FileOrigin {
+    /// ファイルが追加されたスナップショットの ID。
+    pub snapshot_id: i64,
+    /// ファイルが追加されたときの sequence number。
+    pub sequence_number: i64,
+    /// ファイルの先頭の行 ID。未割り当てなら `None`。
+    pub first_row_id: Option<i64>,
+}
+
+/// スナップショットの対象になる確定済み Parquet ファイル。
+#[derive(Debug)]
+pub struct SnapshotFile<'a> {
+    /// ストアのルートからの相対パス。パーティションはこのパスから読み取る。
+    pub relative_path: &'a str,
+    /// ファイルのバイト数。
+    pub size_in_bytes: i64,
+    /// ファイルに含まれる行数。
+    pub record_count: i64,
+    /// 以前からあるファイルの来歴。新規ファイルでは `None`。
+    pub origin: Option<FileOrigin>,
+    /// このスナップショットで外すファイルであるかどうか。
+    pub deleted: bool,
+    /// 既存の行を書き直したファイルかどうか。
+    pub rewritten: bool,
+    /// Parquet の Footer から読み取った、field ID ごとの統計情報。
+    pub statistics: Option<&'a ColumnStatistics>,
+    /// Parquet の行グループの開始オフセット。
+    pub split_offsets: Option<&'a [i64]>,
+}
+
+/// スナップショットに追加する削除ベクター。
+#[derive(Debug)]
+pub struct DeleteFileInput<'a> {
+    /// Puffin ファイルの、ストアのルートからの相対パス。
+    pub relative_path: &'a str,
+    /// Puffin ファイルのバイト数。
+    pub size_in_bytes: i64,
+    /// 削除ベクターが参照するデータファイルの、相対パス。
+    pub referenced_data_file: &'a str,
+    /// Puffin ファイル内での削除ベクターの開始オフセット。
+    pub content_offset: i64,
+    /// Puffin ファイル内での削除ベクターの長さ。
+    pub content_size_in_bytes: i64,
+    /// 削除する行数。
+    pub cardinality: i64,
+    /// 参照するデータファイルのパーティション開始時刻。
+    pub partition_start_ms: i64,
+    /// 以前からある削除ベクターの来歴。新しく追加する場合は `None`。
+    pub origin: Option<FileOrigin>,
+}
+
+/// スナップショットに含まれる、または置き換えで外れたファイルの集計。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FileTotals {
+    /// ファイル数。
+    pub files: i32,
+    /// ファイルに含まれる行数の合計。
+    pub rows: i64,
+    /// ファイルのバイト数の合計。
+    pub bytes: i64,
+}
+
+impl FileTotals {
+    fn add(&mut self, file: &SnapshotFile<'_>) -> Option<()> {
+        self.files = self.files.checked_add(1)?;
+        self.rows = self.rows.checked_add(file.record_count)?;
+        self.bytes = self.bytes.checked_add(file.size_in_bytes)?;
+        Some(())
+    }
+
+    fn add_manifest(&mut self, file: &ManifestDataFile<'_>) -> Option<()> {
+        self.files = self.files.checked_add(1)?;
+        self.rows = self.rows.checked_add(file.record_count)?;
+        self.bytes = self.bytes.checked_add(file.size_in_bytes)?;
+        Some(())
+    }
+
+    fn nonnegative(self) -> bool {
+        self.files >= 0 && self.rows >= 0 && self.bytes >= 0
+    }
+}
+
+/// 削除ファイル (Puffin の削除ベクター) の集計。
+///
+/// summary の `total-delete-files` や `added-position-deletes` に書く。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DeleteFileTotals {
+    /// 削除ファイル数。
+    pub files: i32,
+    /// 削除する行数の合計。
+    pub position_deletes: i64,
+    /// 削除ファイルのバイト数の合計。
+    pub bytes: i64,
+}
+
+impl DeleteFileTotals {
+    /// 削除ベクター 1 つ分を加える。オーバーフローした場合は `None` を返す。
+    fn add(&mut self, file: &DeleteFileInput<'_>) -> Option<()> {
+        self.files = self.files.checked_add(1)?;
+        self.position_deletes = self.position_deletes.checked_add(file.cardinality)?;
+        self.bytes = self.bytes.checked_add(file.size_in_bytes)?;
+        Some(())
+    }
+}
+
+/// 前のスナップショットの manifest list から引き継ぐ、manifest 1 つ分の情報。
+#[derive(Debug, Clone)]
+pub struct PreviousManifestEntry<'a> {
+    pub content: i32,
+    pub manifest_path: &'a str,
+    pub manifest_length: i64,
+    pub sequence_number: i64,
+    pub added_snapshot_id: i64,
+    pub added_data_files: i32,
+    pub existing_data_files: i32,
+    pub deleted_data_files: i32,
+    pub added_rows: i64,
+    pub existing_rows: i64,
+    pub deleted_rows: i64,
+    pub min_sequence_number: i64,
+    pub first_row_id: Option<i64>,
+    pub partition_bounds: Option<(i64, i64)>,
+}
+
+/// 生成した manifest list の、所有するエントリー。次の版へ引き継ぐために返す。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ManifestListEntryOwned {
+    pub content: i32,
+    pub manifest_path: String,
+    pub manifest_length: i64,
+    pub sequence_number: i64,
+    pub added_snapshot_id: i64,
+    pub added_data_files: i32,
+    pub existing_data_files: i32,
+    pub deleted_data_files: i32,
+    pub added_rows: i64,
+    pub existing_rows: i64,
+    pub deleted_rows: i64,
+    pub min_sequence_number: i64,
+    pub first_row_id: Option<i64>,
+    pub partition_bounds: Option<(i64, i64)>,
+}
+
+/// Iceberg v3 のスナップショットを生成するための入力。
+#[derive(Debug)]
+pub struct SnapshotInput<'a> {
+    /// ストアの OPFS 上での場所。`opfs://` から始まり、末尾に `/` を付けない。
+    pub store_path: &'a str,
+    /// テーブル名。
+    pub table: &'a str,
+    /// テーブルの UUID。以前からあるテーブルでは前の版と同じ値を渡す。
+    pub table_uuid: &'a str,
+    /// 新しいスナップショットの ID。
+    pub snapshot_id: i64,
+    /// 親になるスナップショットの ID。最初のスナップショットでは `None`。
+    pub parent_snapshot_id: Option<i64>,
+    /// 新しい版の番号。Iceberg の sequence number にも使う。
+    pub version: i64,
+    /// スナップショットを作った時刻 (エポックミリ秒)。
+    pub timestamp_ms: i64,
+    /// Parquet に保存するテーブルのスキーマ。
+    pub fields: &'a [Field],
+    /// このスナップショットの操作。
+    pub operation: Operation,
+    /// 新しく行 ID を割り当てる範囲の開始位置。
+    pub next_row_id: i64,
+    /// ファイルの一覧。削除したもの以外は、新しい版でこの順を維持する。
+    pub files: &'a [SnapshotFile<'a>],
+    /// コンパクションで置き換えた入力。現在の manifest に載せず、summary に集計を記す。
+    pub replaced: FileTotals,
+    /// 前のスナップショットの manifest list のエントリー。データ manifest を引き継ぐ。
+    pub previous_manifests: &'a [PreviousManifestEntry<'a>],
+    /// metadata.json の `properties` に書く値。名前の対応表に加えて書く。
+    pub properties: &'a [(&'a str, &'a str)],
+    /// このスナップショットで生きている、すべての削除ベクター。
+    ///
+    /// 前のスナップショットから引き継ぐものも含める。削除 manifest は毎回すべての
+    /// 削除ベクターで書き直すため、追加分だけを渡すと前の版の削除が消える。
+    pub delete_files: &'a [DeleteFileInput<'a>],
+    /// 保持するスナップショットの履歴。古い順に並べる。
+    pub history: &'a [SnapshotHistoryEntry],
+    /// 保持する metadata.json の履歴。古い順に並べる。
+    pub metadata_log: &'a [MetadataLogEntry],
+    /// manifest と manifest list それぞれの Avro 同期マーカー。
+    pub sync_markers: [[u8; 16]; 2],
+}
+
+/// 組み立てたスナップショットから得られる各ファイルの内容と、行の来歴。
+#[derive(Debug)]
+pub struct SnapshotArtifacts {
+    /// テーブルの場所。
+    pub table_path: String,
+    /// metadata.json の場所。
+    pub metadata_path: String,
+    /// manifest list の場所。
+    pub manifest_list_path: String,
+    /// manifest の場所。
+    pub manifest_path: String,
+    /// metadata.json の UTF-8 バイト列。
+    pub metadata: Vec<u8>,
+    /// manifest list の Avro バイト列。
+    pub manifest_list: Vec<u8>,
+    /// manifest の Avro バイト列。
+    pub manifest: Vec<u8>,
+    /// 削除 manifest の場所。削除ベクターが無い場合は `None`。
+    pub delete_manifest_path: Option<String>,
+    /// 削除 manifest の Avro バイト列。削除ベクターが無い場合は空である。
+    pub delete_manifest: Vec<u8>,
+    /// 生きている入力ファイルの来歴。削除したファイルを除き、入力の順と同じである。
+    pub origins: Vec<FileOrigin>,
+    /// この版の manifest list のエントリー。次の版へ引き継ぐ。
+    pub manifest_entries: Vec<ManifestListEntryOwned>,
+}
+
+/// 新しい Iceberg v3 のスナップショットを生成する。
+///
+/// 不正なファイル、負の行数やバイト数、履歴と重複するスナップショット ID、集計や行 ID
+/// のオーバーフロー、操作とファイルの状態の不一致はエラーにする。
+pub fn build_snapshot(input: &SnapshotInput<'_>) -> Result<SnapshotArtifacts, String> {
+    validate_input(input)?;
+    let table_path = format!("{}/tables/{}", input.store_path, input.table);
+    let metadata_path = format!("{table_path}/metadata/v{}.metadata.json", input.version);
+    let manifest_path = format!(
+        "{table_path}/metadata/{}-m0-{}.avro",
+        input.table_uuid, input.snapshot_id
+    );
+    let manifest_list_path = format!(
+        "{table_path}/metadata/snap-{}-{}-{}.avro",
+        input.snapshot_id, input.version, input.table_uuid
+    );
+
+    let (assigned, next_row_id) = assign_row_ids(input)?;
+    let mut added = FileTotals::default();
+    let mut deleted = FileTotals::default();
+    let mut live = FileTotals::default();
+    // 削除ファイルの集計は、summary に書くためデータファイルとは別に数える
+    let mut delete_total = DeleteFileTotals::default();
+    let mut delete_added = DeleteFileTotals::default();
+    let mut seen_paths = BTreeSet::new();
+    let mut partitions = Vec::new();
+    let mut paths = Vec::new();
+    for file in input.files {
+        if !seen_paths.insert(file.relative_path) {
+            return Err(format!(
+                "duplicate iceberg data file: path={}",
+                file.relative_path
+            ));
+        }
+        let partition = parse_segment_path(file.relative_path)
+            .filter(|parsed| !parsed.incomplete && parsed.table == input.table)
+            .and_then(|parsed| i64::try_from(parsed.partition_start_ms).ok())
+            .ok_or_else(|| format!("invalid iceberg segment path: path={}", file.relative_path))?;
+        partitions.push(partition);
+        paths.push(format!("{}/{}", input.store_path, file.relative_path));
+    }
+
+    let mut manifest_files = Vec::new();
+    let mut origins = Vec::new();
+    for (((file, origin), partition_start_ms), path) in
+        input.files.iter().zip(assigned).zip(partitions).zip(&paths)
+    {
+        let status = if file.deleted {
+            FileStatus::Deleted
+        } else if file.rewritten {
+            // 書き直したファイルは、既存の行を持つがスナップショットには新しく追加する
+            FileStatus::Added
+        } else if file.origin.is_some() {
+            FileStatus::Existing
+        } else {
+            FileStatus::Added
+        };
+        // 集計は追加と削除に分ける。既存ファイルは summary の追加にも削除にも数えない
+        match status {
+            FileStatus::Added => {
+                added
+                    .add(file)
+                    .ok_or("iceberg file totals exceed their integer range")?;
+            }
+            FileStatus::Deleted => {
+                deleted
+                    .add(file)
+                    .ok_or("iceberg file totals exceed their integer range")?;
+            }
+            FileStatus::Existing => {}
+        }
+        if !file.deleted {
+            live.add(file)
+                .ok_or("iceberg file totals exceed their integer range")?;
+            origins.push(origin);
+        }
+        // 追記だけのスナップショットは、追加したファイルだけを manifest に書く。
+        // ファイルを置き換える・削除するスナップショットは、すべてのファイルを書き直す
+        if input.operation != Operation::Append || status != FileStatus::Existing {
+            manifest_files.push(ManifestDataFile {
+                status,
+                snapshot_id: if file.deleted || file.rewritten {
+                    input.snapshot_id
+                } else {
+                    origin.snapshot_id
+                },
+                data_sequence_number: origin.sequence_number,
+                // 削除したファイルの行 ID が分からない古い記録では null を書く。delete の
+                // manifest は追加ファイルを持たず manifest list の first_row_id も null に
+                // なるため、読み手が先行エントリーから値を継承して別の行 ID を割り当てることは
+                // ない。根拠: Apache Iceberg Table Spec の "First Row ID Inheritance" 節。
+                first_row_id: origin.first_row_id,
+                path,
+                size_in_bytes: file.size_in_bytes,
+                record_count: file.record_count,
+                partition_start_ms,
+                statistics: file.statistics,
+                split_offsets: file.split_offsets,
+                explicit_first_row_id: file.rewritten,
+                content: 0,
+                file_format: "PARQUET",
+                referenced_data_file: None,
+                content_offset: None,
+                content_size_in_bytes: None,
+            });
+        }
+    }
+    // 削除したファイルを manifest に書けるのは delete と replace のときである。
+    // 追記だけのスナップショットは、削除を含めない。
+    match input.operation {
+        Operation::Delete => {
+            if deleted.files == 0 && input.delete_files.is_empty() {
+                return Err(String::from(
+                    "iceberg delete snapshot must remove or mark at least one file",
+                ));
+            }
+            if added.files > 0 {
+                return Err(String::from("iceberg delete snapshot must not add files"));
+            }
+        }
+        Operation::Append => {
+            if deleted.files > 0 {
+                return Err(String::from(
+                    "iceberg snapshot operation cannot delete files: only delete snapshots can",
+                ));
+            }
+        }
+        // コンパクションでも、出力へ引き継いだ削除ベクターを加えられる
+        Operation::Replace => {}
+    }
+
+    let schema_id = schema::schema_id(input.fields);
+    let schema = schema::schema_json(input.fields);
+    // 保持するスナップショットが使ったスキーマも、読めるように metadata へ残す
+    let mut history_schemas: Vec<String> = Vec::new();
+    for entry in input.history {
+        if !entry.schema_fields.is_empty() {
+            let text = schema::schema_json(&entry.schema_fields);
+            if !history_schemas.iter().any(|existing| existing == &text) {
+                history_schemas.push(text);
+            }
+        }
+    }
+    let partition_fields = schema::partition_fields_json();
+    let name_mapping = schema::name_mapping_json(input.fields);
+    let manifest = manifest::write_manifest(
+        &schema,
+        &partition_fields,
+        "data",
+        &manifest_files,
+        schema_id,
+        &input.sync_markers[0],
+    );
+    // 新しい manifest に載るファイル (追加したものと削除したもの) を集計する
+    let mut entry_added = FileTotals::default();
+    let mut entry_existing = FileTotals::default();
+    let mut entry_deleted = FileTotals::default();
+    let mut entry_min_sequence_number = input.version;
+    let mut entry_partition_bounds: Option<(i64, i64)> = None;
+    for file in &manifest_files {
+        entry_min_sequence_number = entry_min_sequence_number.min(file.data_sequence_number);
+        entry_partition_bounds = Some(match entry_partition_bounds {
+            None => (file.partition_start_ms, file.partition_start_ms),
+            Some((minimum, maximum)) => (
+                minimum.min(file.partition_start_ms),
+                maximum.max(file.partition_start_ms),
+            ),
+        });
+        let totals = match file.status {
+            FileStatus::Added => &mut entry_added,
+            FileStatus::Existing => &mut entry_existing,
+            FileStatus::Deleted => &mut entry_deleted,
+        };
+        totals
+            .add_manifest(file)
+            .ok_or("iceberg file totals exceed their integer range")?;
+    }
+    // 前の版のデータ manifest は、そのまま manifest list に引き継ぐ。
+    // 削除 manifest は毎回すべての削除ベクターで書き直すため、引き継がない
+    let mut manifest_entries: Vec<ManifestListEntry<'_>> = if input.operation == Operation::Append {
+        input
+            .previous_manifests
+            .iter()
+            .filter(|entry| entry.content == 0)
+            .map(|entry| ManifestListEntry {
+                content: entry.content,
+                manifest_path: entry.manifest_path,
+                manifest_length: entry.manifest_length,
+                sequence_number: entry.sequence_number,
+                added_snapshot_id: entry.added_snapshot_id,
+                added_data_files: entry.added_data_files,
+                existing_data_files: entry.existing_data_files,
+                deleted_data_files: entry.deleted_data_files,
+                added_rows: entry.added_rows,
+                existing_rows: entry.existing_rows,
+                deleted_rows: entry.deleted_rows,
+                min_sequence_number: entry.min_sequence_number,
+                first_row_id: entry.first_row_id,
+                partition_bounds: entry.partition_bounds,
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    manifest_entries.push(ManifestListEntry {
+        content: 0,
+        manifest_path: &manifest_path,
+        manifest_length: i64::try_from(manifest.len())
+            .map_err(|_| "iceberg manifest is too large")?,
+        sequence_number: input.version,
+        added_snapshot_id: input.snapshot_id,
+        added_data_files: entry_added.files,
+        existing_data_files: entry_existing.files,
+        deleted_data_files: entry_deleted.files,
+        added_rows: entry_added.rows,
+        existing_rows: entry_existing.rows,
+        deleted_rows: entry_deleted.rows,
+        min_sequence_number: entry_min_sequence_number,
+        first_row_id: (entry_added.files > 0).then_some(input.next_row_id),
+        partition_bounds: entry_partition_bounds,
+    });
+    let mut delete_manifest_path: Option<String> = None;
+    let mut delete_manifest_bytes = Vec::new();
+    let delete_manifest_storage = if input.delete_files.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "{table_path}/metadata/{}-d0-{}.avro",
+            input.table_uuid, input.snapshot_id
+        )
+    };
+    if !input.delete_files.is_empty() {
+        let mut delete_partition_bounds: Option<(i64, i64)> = None;
+        let mut manifest_files = Vec::with_capacity(input.delete_files.len());
+        let mut paths = Vec::with_capacity(input.delete_files.len());
+        let mut referenced = Vec::with_capacity(input.delete_files.len());
+        // 仕様は、1 つのデータファイルにつき削除ベクターを 1 つだけ許す。
+        // 複数あると、読み手によって適用する位置が変わる
+        let mut seen_referenced = BTreeSet::new();
+        for file in input.delete_files {
+            // 1 つの Puffin に複数のデータファイルの削除ベクターを入れられるため、
+            // Puffin のパスではなく、参照するデータファイルの重複を見る
+            if !seen_referenced.insert(file.referenced_data_file) {
+                return Err(format!(
+                    "duplicate iceberg deletion vector: path={}",
+                    file.referenced_data_file
+                ));
+            }
+            if file.size_in_bytes < 0
+                || file.content_offset < 0
+                || file.content_size_in_bytes < 0
+                || file.cardinality < 0
+            {
+                return Err(format!(
+                    "iceberg deletion vector has a negative value: path={}",
+                    file.relative_path
+                ));
+            }
+            let full_path = format!("{}/{}", input.store_path, file.relative_path);
+            let full_referenced = format!("{}/{}", input.store_path, file.referenced_data_file);
+            paths.push(full_path);
+            referenced.push(full_referenced);
+            delete_partition_bounds = Some(match delete_partition_bounds {
+                None => (file.partition_start_ms, file.partition_start_ms),
+                Some((minimum, maximum)) => (
+                    minimum.min(file.partition_start_ms),
+                    maximum.max(file.partition_start_ms),
+                ),
+            });
+        }
+        let mut added_delete_files = 0;
+        let mut existing_delete_files = 0;
+        let mut delete_min_sequence_number = input.version;
+        let mut added_delete_rows = 0_i64;
+        let mut existing_delete_rows = 0_i64;
+        for (index, file) in input.delete_files.iter().enumerate() {
+            delete_total
+                .add(file)
+                .ok_or("iceberg delete file totals overflow")?;
+            let (status, snapshot_id, data_sequence_number) = match file.origin {
+                Some(origin) => {
+                    existing_delete_files += 1;
+                    delete_min_sequence_number =
+                        delete_min_sequence_number.min(origin.sequence_number);
+                    existing_delete_rows = existing_delete_rows
+                        .checked_add(file.cardinality)
+                        .ok_or("iceberg delete rows exceed i64")?;
+                    (
+                        FileStatus::Existing,
+                        origin.snapshot_id,
+                        origin.sequence_number,
+                    )
+                }
+                None => {
+                    added_delete_files += 1;
+                    added_delete_rows = added_delete_rows
+                        .checked_add(file.cardinality)
+                        .ok_or("iceberg delete rows exceed i64")?;
+                    delete_added
+                        .add(file)
+                        .ok_or("iceberg delete file totals overflow")?;
+                    (FileStatus::Added, input.snapshot_id, input.version)
+                }
+            };
+            manifest_files.push(ManifestDataFile {
+                status,
+                snapshot_id,
+                data_sequence_number,
+                first_row_id: None,
+                path: &paths[index],
+                size_in_bytes: file.size_in_bytes,
+                record_count: file.cardinality,
+                partition_start_ms: file.partition_start_ms,
+                statistics: None,
+                split_offsets: None,
+                explicit_first_row_id: false,
+                content: 1,
+                file_format: "puffin",
+                referenced_data_file: Some(&referenced[index]),
+                content_offset: Some(file.content_offset),
+                content_size_in_bytes: Some(file.content_size_in_bytes),
+            });
+        }
+        let bytes = manifest::write_manifest(
+            &schema,
+            &partition_fields,
+            "deletes",
+            &manifest_files,
+            schema_id,
+            &input.sync_markers[0],
+        );
+        manifest_entries.push(ManifestListEntry {
+            content: 1,
+            manifest_path: &delete_manifest_storage,
+            manifest_length: i64::try_from(bytes.len())
+                .map_err(|_| "iceberg delete manifest is too large")?,
+            sequence_number: input.version,
+            added_snapshot_id: input.snapshot_id,
+            added_data_files: added_delete_files,
+            existing_data_files: existing_delete_files,
+            deleted_data_files: 0,
+            added_rows: added_delete_rows,
+            existing_rows: existing_delete_rows,
+            deleted_rows: 0,
+            // 引き継いだ削除ベクターは、追加時点の sequence number を持つ
+            min_sequence_number: delete_min_sequence_number,
+            first_row_id: None,
+            partition_bounds: delete_partition_bounds,
+        });
+        delete_manifest_path = Some(delete_manifest_storage.clone());
+        delete_manifest_bytes = bytes;
+    }
+    let manifest_entry_records: Vec<ManifestListEntryOwned> = manifest_entries
+        .iter()
+        .map(|entry| ManifestListEntryOwned {
+            content: entry.content,
+            manifest_path: String::from(entry.manifest_path),
+            manifest_length: entry.manifest_length,
+            sequence_number: entry.sequence_number,
+            added_snapshot_id: entry.added_snapshot_id,
+            added_data_files: entry.added_data_files,
+            existing_data_files: entry.existing_data_files,
+            deleted_data_files: entry.deleted_data_files,
+            added_rows: entry.added_rows,
+            existing_rows: entry.existing_rows,
+            deleted_rows: entry.deleted_rows,
+            min_sequence_number: entry.min_sequence_number,
+            first_row_id: entry.first_row_id,
+            partition_bounds: entry.partition_bounds,
+        })
+        .collect();
+    let manifest_list = manifest::write_manifest_list(
+        &ManifestList {
+            snapshot_id: input.snapshot_id,
+            sequence_number: input.version,
+            manifests: manifest_entries,
+        },
+        &input.sync_markers[1],
+    );
+    let metadata = metadata::write_metadata(
+        &MetadataInput {
+            table_uuid: input.table_uuid,
+            table_path: &table_path,
+            snapshot_id: input.snapshot_id,
+            parent_snapshot_id: input.parent_snapshot_id,
+            sequence_number: input.version,
+            timestamp_ms: input.timestamp_ms,
+            first_row_id: input.next_row_id,
+            added_rows: next_row_id - input.next_row_id,
+            next_row_id,
+            manifest_list_path: &manifest_list_path,
+            last_column_id: schema::PARTITION_COLUMN_ID as usize,
+            schema_id,
+            operation: input.operation.as_str(),
+            history_schemas: &history_schemas,
+            added,
+            // 置き換えでも、実際に外したファイルの集計を summary に書く
+            deleted,
+            live,
+            delete_files: delete_total,
+            added_delete_files: delete_added,
+            history: input.history,
+            metadata_log: input.metadata_log,
+            properties: input.properties,
+        },
+        &schema,
+        &partition_fields,
+        &name_mapping,
+    );
+    Ok(SnapshotArtifacts {
+        table_path,
+        metadata_path,
+        manifest_list_path,
+        manifest_path,
+        metadata,
+        manifest_list,
+        manifest,
+        delete_manifest_path,
+        delete_manifest: delete_manifest_bytes,
+        origins,
+        manifest_entries: manifest_entry_records,
+    })
+}
+
+fn validate_input(input: &SnapshotInput<'_>) -> Result<(), String> {
+    let mut snapshot_ids = BTreeSet::new();
+    snapshot_ids.insert(input.snapshot_id);
+    if input.version < 1
+        || input.snapshot_id < 1
+        || input.timestamp_ms < 0
+        || input.next_row_id < 0
+        || !input.replaced.nonnegative()
+        || (input.operation != Operation::Replace && input.replaced != FileTotals::default())
+        || !input
+            .history
+            .iter()
+            .all(|entry| snapshot_ids.insert(entry.snapshot_id))
+        || !crate::partition_path::is_valid_name(input.table)
+    {
+        return Err(String::from("invalid iceberg snapshot input"));
+    }
+    Ok(())
+}
+
+/// 生きているファイルの行 ID を割り当て、次に使える行 ID を返す。
+fn assign_row_ids(input: &SnapshotInput<'_>) -> Result<(Vec<FileOrigin>, i64), String> {
+    let mut next = input.next_row_id;
+    let mut origins = Vec::new();
+    // 根拠: Apache Iceberg Table Spec の "Row Lineage" 節。仕様は将来変更される可能性がある。
+    // 追加したファイルの行 ID は、manifest の先頭からその並び順のまま継承できるようにする。
+    for file in input.files {
+        if file.record_count < 0
+            || file.size_in_bytes < 0
+            || (file.deleted && file.origin.is_none())
+        {
+            return Err(format!(
+                "invalid iceberg data file: path={}",
+                file.relative_path
+            ));
+        }
+        let origin = if let Some(origin) = file.origin {
+            if origin.snapshot_id <= 0
+                || origin.sequence_number <= 0
+                || (origin.sequence_number >= input.version && !file.rewritten)
+                || (file.rewritten && origin.first_row_id.is_none())
+                || (file.rewritten && origin.sequence_number != input.version)
+                || origin.first_row_id.is_some_and(|id| id < 0)
+            {
+                return Err(format!(
+                    "invalid iceberg file lineage: path={}",
+                    file.relative_path
+                ));
+            }
+            origin
+        } else if file.rewritten {
+            return Err(format!(
+                "rewritten iceberg data file has no lineage: path={}",
+                file.relative_path
+            ));
+        } else {
+            let row_id = next;
+            next = next
+                .checked_add(file.record_count)
+                .ok_or("iceberg row IDs exceed i64")?;
+            FileOrigin {
+                snapshot_id: input.snapshot_id,
+                sequence_number: input.version,
+                first_row_id: Some(row_id),
+            }
+        };
+        origins.push(origin);
+    }
+    // 以前からあるファイルに行 ID がない場合だけ、追加分の後ろに割り当てて明示する。
+    for (file, origin) in input.files.iter().zip(&mut origins) {
+        if !file.deleted && origin.first_row_id.is_none() {
+            origin.first_row_id = Some(next);
+            next = next
+                .checked_add(file.record_count)
+                .ok_or("iceberg row IDs exceed i64")?;
+        }
+    }
+    Ok((origins, next))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        DeleteFileInput, FileOrigin, Operation, SnapshotFile, SnapshotInput, build_snapshot,
+    };
+    use crate::iceberg::manifest::ColumnStatistics;
+    use crate::parquet::schema::{DataType, Field};
+    use alloc::string::String;
+    use alloc::vec;
+    use alloc::vec::Vec;
+
+    /// テストで使うスキーマ。
+    fn fields() -> Vec<Field> {
+        vec![
+            Field::new("id", DataType::Int32),
+            Field::nullable("label", DataType::String),
+        ]
+    }
+
+    /// テストで使うファイル。
+    fn file(
+        relative_path: &str,
+        record_count: i64,
+        origin: Option<FileOrigin>,
+        deleted: bool,
+    ) -> SnapshotFile<'_> {
+        SnapshotFile {
+            relative_path,
+            size_in_bytes: record_count * 10,
+            record_count,
+            origin,
+            deleted,
+            statistics: None,
+            split_offsets: None,
+            rewritten: false,
+        }
+    }
+
+    /// 最初のスナップショットで、追加したファイルに行 ID を割り当てる。
+    #[test]
+    fn build_snapshot_assigns_row_ids_to_added_files() {
+        let sync = [[0x33_u8; 16]; 2];
+        let files = [
+            file(
+                "tables/events/partition_ms=3600000/partition_start_ms=0/000000.parquet",
+                2,
+                None,
+                false,
+            ),
+            file(
+                "tables/events/partition_ms=3600000/partition_start_ms=0/000001.parquet",
+                3,
+                None,
+                false,
+            ),
+        ];
+        let artifacts = build_snapshot(&SnapshotInput {
+            store_path: "opfs://ake",
+            table: "events",
+            table_uuid: "00000000-0000-4000-8000-000000000000",
+            snapshot_id: 100,
+            parent_snapshot_id: None,
+            version: 1,
+            timestamp_ms: 1_700_000_000_000,
+            fields: &fields(),
+            operation: Operation::Append,
+            next_row_id: 0,
+            files: &files,
+            replaced: super::FileTotals::default(),
+            delete_files: &[],
+            history: &[],
+            metadata_log: &[],
+            previous_manifests: &[],
+            properties: &[],
+            sync_markers: sync,
+        })
+        .expect("最初のスナップショットを作れる");
+
+        assert_eq!(artifacts.origins.len(), 2);
+        assert_eq!(artifacts.origins[0].first_row_id, Some(0));
+        assert_eq!(artifacts.origins[1].first_row_id, Some(2));
+        assert_eq!(artifacts.origins[0].snapshot_id, 100);
+        let json = ::nojson::RawJson::parse(
+            core::str::from_utf8(&artifacts.metadata).expect("UTF-8 である"),
+        )
+        .expect("metadata は JSON である");
+        let root = json.value();
+        let next_row_id: i64 = root
+            .to_member("next-row-id")
+            .expect("next-row-id がある")
+            .required()
+            .expect("next-row-id は必須である")
+            .try_into()
+            .expect("整数である");
+        assert_eq!(next_row_id, 5);
+        // Ake は並び順を指定しない。Iceberg v3 の既定の sort order だけを書く
+        let default_sort_order_id: i64 = root
+            .to_member("default-sort-order-id")
+            .expect("default-sort-order-id がある")
+            .required()
+            .expect("default-sort-order-id は必須である")
+            .try_into()
+            .expect("整数である");
+        assert_eq!(default_sort_order_id, 0);
+        let sort_orders: Vec<::nojson::RawJsonValue<'_, '_>> = root
+            .to_member("sort-orders")
+            .expect("sort-orders がある")
+            .required()
+            .expect("sort-orders は必須である")
+            .try_into()
+            .expect("配列である");
+        assert_eq!(sort_orders.len(), 1);
+        let order_id: i64 = sort_orders[0]
+            .to_member("order-id")
+            .expect("order-id がある")
+            .required()
+            .expect("order-id は必須である")
+            .try_into()
+            .expect("整数である");
+        assert_eq!(order_id, 0);
+        let sort_fields: Vec<::nojson::RawJsonValue<'_, '_>> = sort_orders[0]
+            .to_member("fields")
+            .expect("fields がある")
+            .required()
+            .expect("fields は必須である")
+            .try_into()
+            .expect("配列である");
+        assert!(sort_fields.is_empty());
+        let snapshots: Vec<::nojson::RawJsonValue<'_, '_>> = root
+            .to_member("snapshots")
+            .expect("snapshots がある")
+            .required()
+            .expect("snapshots は必須である")
+            .try_into()
+            .expect("配列である");
+        let summary = snapshots[0]
+            .to_member("summary")
+            .expect("summary がある")
+            .required()
+            .expect("summary は必須である");
+        let operation: String = summary
+            .to_member("operation")
+            .expect("operation がある")
+            .required()
+            .expect("operation は必須である")
+            .try_into()
+            .expect("文字列である");
+        assert_eq!(operation, "append");
+    }
+
+    /// 削除のスナップショットは、残るファイルの来歴を保ち、消した数を summary に書く。
+    #[test]
+    fn build_snapshot_delete_keeps_live_lineage_and_counts_deleted_files() {
+        let sync = [[0x33_u8; 16]; 2];
+        let live = "tables/events/partition_ms=3600000/partition_start_ms=0/000000.parquet";
+        let removed = "tables/events/partition_ms=3600000/partition_start_ms=0/000001.parquet";
+        let origin = FileOrigin {
+            snapshot_id: 100,
+            sequence_number: 1,
+            first_row_id: Some(0),
+        };
+        let files = [
+            file(live, 2, Some(origin), false),
+            file(removed, 3, Some(origin), true),
+        ];
+        let artifacts = build_snapshot(&SnapshotInput {
+            store_path: "opfs://ake",
+            table: "events",
+            table_uuid: "00000000-0000-4000-8000-000000000000",
+            snapshot_id: 101,
+            parent_snapshot_id: Some(100),
+            version: 2,
+            timestamp_ms: 1_700_000_000_001,
+            fields: &fields(),
+            operation: Operation::Delete,
+            next_row_id: 5,
+            files: &files,
+            replaced: super::FileTotals::default(),
+            delete_files: &[],
+            history: &[],
+            metadata_log: &[],
+            previous_manifests: &[],
+            properties: &[],
+            sync_markers: sync,
+        })
+        .expect("削除のスナップショットを作れる");
+        assert_eq!(artifacts.origins.len(), 1);
+        assert_eq!(artifacts.origins[0], origin);
+        let json = ::nojson::RawJson::parse(
+            core::str::from_utf8(&artifacts.metadata).expect("UTF-8 である"),
+        )
+        .expect("metadata は JSON である");
+        let summary = json
+            .value()
+            .to_member("snapshots")
+            .expect("snapshots がある")
+            .required()
+            .expect("snapshots は必須である")
+            .to_array()
+            .expect("配列である")
+            .next()
+            .expect("現在のスナップショットがある")
+            .to_member("summary")
+            .expect("summary がある")
+            .required()
+            .expect("summary は必須である");
+        let deleted: String = summary
+            .to_member("deleted-data-files")
+            .expect("deleted-data-files がある")
+            .required()
+            .expect("deleted-data-files は必須である")
+            .try_into()
+            .expect("文字列である");
+        assert_eq!(deleted, "1");
+        let total: String = summary
+            .to_member("total-data-files")
+            .expect("total-data-files がある")
+            .required()
+            .expect("total-data-files は必須である")
+            .try_into()
+            .expect("文字列である");
+        assert_eq!(total, "1");
+    }
+
+    /// 削除するファイルが無い delete は拒否する。
+    #[test]
+    fn build_snapshot_rejects_delete_without_removed_files_or_vectors() {
+        let sync = [[0x33_u8; 16]; 2];
+        let origin = FileOrigin {
+            snapshot_id: 100,
+            sequence_number: 1,
+            first_row_id: Some(0),
+        };
+        let files = [file(
+            "tables/events/partition_ms=3600000/partition_start_ms=0/000000.parquet",
+            2,
+            Some(origin),
+            false,
+        )];
+        let error = build_snapshot(&SnapshotInput {
+            store_path: "opfs://ake",
+            table: "events",
+            table_uuid: "00000000-0000-4000-8000-000000000000",
+            snapshot_id: 101,
+            parent_snapshot_id: Some(100),
+            version: 2,
+            timestamp_ms: 1_700_000_000_001,
+            fields: &fields(),
+            operation: Operation::Delete,
+            next_row_id: 2,
+            files: &files,
+            replaced: super::FileTotals::default(),
+            delete_files: &[],
+            history: &[],
+            metadata_log: &[],
+            previous_manifests: &[],
+            properties: &[],
+            sync_markers: sync,
+        })
+        .expect_err("消すファイルが無い delete は作れない");
+        assert_eq!(
+            error,
+            "iceberg delete snapshot must remove or mark at least one file"
+        );
+    }
+
+    /// 不正なパスは、パーティションを取り違えないよう拒否する。
+    #[test]
+    fn build_snapshot_rejects_invalid_segment_paths() {
+        let sync = [[0x33_u8; 16]; 2];
+        let files = [file("tables/events/not-a-segment.parquet", 1, None, false)];
+        let error = build_snapshot(&SnapshotInput {
+            store_path: "opfs://ake",
+            table: "events",
+            table_uuid: "00000000-0000-4000-8000-000000000000",
+            snapshot_id: 100,
+            parent_snapshot_id: None,
+            version: 1,
+            timestamp_ms: 1_700_000_000_000,
+            fields: &fields(),
+            operation: Operation::Append,
+            next_row_id: 0,
+            files: &files,
+            replaced: super::FileTotals::default(),
+            delete_files: &[],
+            history: &[],
+            metadata_log: &[],
+            previous_manifests: &[],
+            properties: &[],
+            sync_markers: sync,
+        })
+        .expect_err("不正なパスは拒否する");
+        assert!(
+            error.starts_with("invalid iceberg segment path"),
+            "実際のエラー: {error}"
+        );
+    }
+
+    /// 統計情報を持たないファイルでも、空の manifest を書ける。
+    #[test]
+    fn build_snapshot_allows_files_without_statistics() {
+        let sync = [[0x33_u8; 16]; 2];
+        let files = [SnapshotFile {
+            relative_path: "tables/events/partition_ms=3600000/partition_start_ms=0/000000.parquet",
+            size_in_bytes: 10,
+            record_count: 1,
+            origin: None,
+            deleted: false,
+            rewritten: false,
+            statistics: None as Option<&ColumnStatistics>,
+            split_offsets: None,
+        }];
+        let artifacts = build_snapshot(&SnapshotInput {
+            store_path: "opfs://ake",
+            table: "events",
+            table_uuid: "00000000-0000-4000-8000-000000000000",
+            snapshot_id: 100,
+            parent_snapshot_id: None,
+            version: 1,
+            timestamp_ms: 1_700_000_000_000,
+            fields: &fields(),
+            operation: Operation::Append,
+            next_row_id: 0,
+            files: &files,
+            replaced: super::FileTotals::default(),
+            delete_files: &[],
+            history: &[],
+            metadata_log: &[],
+            previous_manifests: &[],
+            properties: &[],
+            sync_markers: sync,
+        })
+        .expect("統計情報が無くても作れる");
+        assert!(!artifacts.manifest.is_empty());
+    }
+
+    /// append と replace は、削除したファイルを files に含められない。
+    #[test]
+    fn build_snapshot_rejects_deleted_files_in_append_snapshots() {
+        let sync = [[0x33_u8; 16]; 2];
+        let origin = FileOrigin {
+            snapshot_id: 100,
+            sequence_number: 1,
+            first_row_id: Some(0),
+        };
+        let files = [file(
+            "tables/events/partition_ms=3600000/partition_start_ms=0/000000.parquet",
+            2,
+            Some(origin),
+            true,
+        )];
+        let error = build_snapshot(&SnapshotInput {
+            store_path: "opfs://ake",
+            table: "events",
+            table_uuid: "00000000-0000-4000-8000-000000000000",
+            snapshot_id: 101,
+            parent_snapshot_id: Some(100),
+            version: 2,
+            timestamp_ms: 1_700_000_000_001,
+            fields: &fields(),
+            operation: Operation::Append,
+            next_row_id: 2,
+            files: &files,
+            replaced: super::FileTotals::default(),
+            delete_files: &[],
+            history: &[],
+            metadata_log: &[],
+            previous_manifests: &[],
+            properties: &[],
+            sync_markers: sync,
+        })
+        .expect_err("append に削除したファイルは渡せない");
+        assert_eq!(
+            error,
+            "iceberg snapshot operation cannot delete files: only delete snapshots can"
+        );
+    }
+
+    /// 置き換えでは、外した入力を DELETED として書き、出力だけを live に残す。
+    #[test]
+    fn build_snapshot_replace_writes_deleted_entries_and_keeps_outputs() {
+        let sync = [[0x33_u8; 16]; 2];
+        let removed_path = "tables/events/partition_ms=3600000/partition_start_ms=0/000000.parquet";
+        let output_path =
+            "tables/events/partition_ms=3600000/partition_start_ms=0/000000-000001.parquet";
+        let origin = FileOrigin {
+            snapshot_id: 100,
+            sequence_number: 1,
+            first_row_id: Some(0),
+        };
+        let files = [
+            file(removed_path, 2, Some(origin), true),
+            file(output_path, 2, None, false),
+        ];
+        let artifacts = build_snapshot(&SnapshotInput {
+            store_path: "opfs://ake",
+            table: "events",
+            table_uuid: "00000000-0000-4000-8000-000000000000",
+            snapshot_id: 101,
+            parent_snapshot_id: Some(100),
+            version: 2,
+            timestamp_ms: 1_700_000_000_001,
+            fields: &fields(),
+            operation: Operation::Replace,
+            next_row_id: 2,
+            files: &files,
+            replaced: super::FileTotals {
+                files: 1,
+                rows: 2,
+                bytes: 20,
+            },
+            delete_files: &[],
+            history: &[],
+            metadata_log: &[],
+            previous_manifests: &[],
+            properties: &[],
+            sync_markers: sync,
+        })
+        .expect("置き換えのスナップショットを作れる");
+        assert_eq!(
+            artifacts.origins.len(),
+            1,
+            "live は出力の 1 ファイルだけである"
+        );
+        let text = core::str::from_utf8(&artifacts.metadata).expect("UTF-8 である");
+        assert!(
+            text.contains("\"deleted-data-files\":\"1\""),
+            "削除したファイルが summary に無い: {text}"
+        );
+        assert!(
+            text.contains("\"operation\":\"replace\""),
+            "操作が replace ではない: {text}"
+        );
+    }
+    /// コンパクションでも、出力へ引き継いだ削除ベクターを加えられる。
+    #[test]
+    fn build_snapshot_replace_accepts_delete_files() {
+        let sync = [[0x33_u8; 16]; 2];
+        let removed_path = "tables/events/partition_ms=3600000/partition_start_ms=0/000000.parquet";
+        let output_path =
+            "tables/events/partition_ms=3600000/partition_start_ms=0/000000-000001.parquet";
+        let origin = FileOrigin {
+            snapshot_id: 100,
+            sequence_number: 1,
+            first_row_id: Some(0),
+        };
+        let files = [
+            file(removed_path, 2, Some(origin), true),
+            file(output_path, 2, None, false),
+        ];
+        let delete_files = [DeleteFileInput {
+            relative_path: "tables/events/metadata/dv-2.puffin",
+            size_in_bytes: 64,
+            referenced_data_file: output_path,
+            content_offset: 4,
+            content_size_in_bytes: 32,
+            cardinality: 1,
+            partition_start_ms: 0,
+            origin: None,
+        }];
+        let artifacts = build_snapshot(&SnapshotInput {
+            store_path: "opfs://ake",
+            table: "events",
+            table_uuid: "00000000-0000-4000-8000-000000000000",
+            snapshot_id: 101,
+            parent_snapshot_id: Some(100),
+            version: 2,
+            timestamp_ms: 1_700_000_000_001,
+            fields: &fields(),
+            operation: Operation::Replace,
+            next_row_id: 2,
+            files: &files,
+            replaced: super::FileTotals {
+                files: 1,
+                rows: 2,
+                bytes: 20,
+            },
+            delete_files: &delete_files,
+            history: &[],
+            metadata_log: &[],
+            previous_manifests: &[],
+            properties: &[],
+            sync_markers: sync,
+        })
+        .expect("削除ベクター付きの置き換えを作れる");
+        assert!(
+            artifacts.delete_manifest_path.is_some(),
+            "削除 manifest が書かれていない"
+        );
+        assert!(
+            !artifacts.delete_manifest.is_empty(),
+            "削除 manifest が空である"
+        );
+    }
+
+    /// 削除ベクターの集計が summary に載る。
+    #[test]
+    fn build_snapshot_delete_summary_counts_position_deletes() {
+        let sync = [[0x33_u8; 16]; 2];
+        let live = "tables/events/partition_ms=3600000/partition_start_ms=0/000000.parquet";
+        // 仕様は 1 つのデータファイルにつき削除ベクターを 1 つだけ許すため、
+        // 引き継ぐ削除ベクターは別のデータファイルを参照する
+        let other = "tables/events/partition_ms=3600000/partition_start_ms=0/000001.parquet";
+        let origin = FileOrigin {
+            snapshot_id: 100,
+            sequence_number: 1,
+            first_row_id: Some(0),
+        };
+        let files = [
+            file(live, 3, Some(origin), false),
+            file(other, 1, Some(origin), false),
+        ];
+        let delete_files = [
+            DeleteFileInput {
+                relative_path: "tables/events/metadata/dv-2.puffin",
+                size_in_bytes: 64,
+                referenced_data_file: live,
+                content_offset: 4,
+                content_size_in_bytes: 32,
+                cardinality: 2,
+                partition_start_ms: 0,
+                origin: None,
+            },
+            DeleteFileInput {
+                relative_path: "tables/events/metadata/dv-1.puffin",
+                size_in_bytes: 48,
+                referenced_data_file: other,
+                content_offset: 4,
+                content_size_in_bytes: 24,
+                cardinality: 1,
+                partition_start_ms: 0,
+                origin: Some(FileOrigin {
+                    snapshot_id: 100,
+                    sequence_number: 1,
+                    first_row_id: None,
+                }),
+            },
+        ];
+        let artifacts = build_snapshot(&SnapshotInput {
+            store_path: "opfs://ake",
+            table: "events",
+            table_uuid: "00000000-0000-4000-8000-000000000000",
+            snapshot_id: 101,
+            parent_snapshot_id: Some(100),
+            version: 2,
+            timestamp_ms: 1_700_000_000_001,
+            fields: &fields(),
+            operation: Operation::Delete,
+            next_row_id: 3,
+            files: &files,
+            replaced: super::FileTotals::default(),
+            delete_files: &delete_files,
+            history: &[],
+            metadata_log: &[],
+            previous_manifests: &[],
+            properties: &[],
+            sync_markers: sync,
+        })
+        .expect("削除ベクター付きのスナップショットを作れる");
+        let text = core::str::from_utf8(&artifacts.metadata).expect("UTF-8 である");
+        // 参照する削除ファイルは 2 つ、削除する行は 3 行である
+        assert!(
+            text.contains("\"total-delete-files\":\"2\""),
+            "削除ファイル数が summary に無い: {text}"
+        );
+        assert!(
+            text.contains("\"total-position-deletes\":\"3\""),
+            "削除行数が summary に無い: {text}"
+        );
+        // 新しく追加したのは 1 ファイルで、2 行を削除する
+        assert!(
+            text.contains("\"added-delete-files\":\"1\""),
+            "追加した削除ファイル数が summary に無い: {text}"
+        );
+        assert!(
+            text.contains("\"added-position-deletes\":\"2\""),
+            "追加した削除行数が summary に無い: {text}"
+        );
+        // 引き継いだ削除ベクターの sequence number が 1 なので、削除 manifest の
+        // min_sequence_number は新しい版の 2 ではなく 1 になる
+        let delete_manifest = artifacts
+            .manifest_entries
+            .iter()
+            .find(|entry| entry.content == 1)
+            .expect("削除 manifest がある");
+        assert_eq!(
+            delete_manifest.min_sequence_number, 1,
+            "削除 manifest の min_sequence_number が実値と違う"
+        );
+    }
+}
+
+#[cfg(test)]
+mod lineage_rewrite_tests {
+    use super::{FileOrigin, FileTotals, Operation, SnapshotFile, SnapshotInput, build_snapshot};
+    use crate::parquet::schema::{DataType, Field};
+    use alloc::vec;
+    use alloc::vec::Vec;
+    use nojson::{RawJson, RawJsonValue};
+
+    fn fields() -> Vec<Field> {
+        vec![Field::new("id", DataType::Int64)]
+    }
+
+    /// 書き直したファイルは行 ID を増やさず、明示した先頭行 ID を持つ。
+    #[test]
+    fn rewritten_file_keeps_next_row_id_and_added_rows() {
+        let sync = [[0x44_u8; 16]; 2];
+        let path = "tables/events/partition_ms=3600000/partition_start_ms=0/000000-000001.parquet";
+        let files = [SnapshotFile {
+            relative_path: path,
+            size_in_bytes: 20,
+            record_count: 2,
+            origin: Some(FileOrigin {
+                snapshot_id: 2,
+                sequence_number: 2,
+                first_row_id: Some(0),
+            }),
+            deleted: false,
+            rewritten: true,
+            statistics: None,
+            split_offsets: None,
+        }];
+        let artifacts = build_snapshot(&SnapshotInput {
+            store_path: "opfs://ake",
+            table: "events",
+            table_uuid: "00000000-0000-4000-8000-000000000000",
+            snapshot_id: 2,
+            parent_snapshot_id: Some(1),
+            version: 2,
+            timestamp_ms: 1_700_000_000_002,
+            fields: &fields(),
+            operation: Operation::Replace,
+            next_row_id: 2,
+            files: &files,
+            replaced: FileTotals {
+                files: 2,
+                rows: 2,
+                bytes: 20,
+            },
+            delete_files: &[],
+            history: &[],
+            metadata_log: &[],
+            previous_manifests: &[],
+            properties: &[],
+            sync_markers: sync,
+        })
+        .expect("書き直しのスナップショットを作れる");
+
+        let text = core::str::from_utf8(&artifacts.metadata).expect("UTF-8 である");
+        let json = RawJson::parse(text).expect("JSON として読める");
+        let root = json.value();
+        let next: i64 = root
+            .to_member("next-row-id")
+            .expect("next-row-id がある")
+            .required()
+            .expect("next-row-id は必須である")
+            .try_into()
+            .expect("整数である");
+        assert_eq!(next, 2);
+        let snapshots: Vec<RawJsonValue<'_, '_>> = root
+            .to_member("snapshots")
+            .expect("snapshots がある")
+            .required()
+            .expect("snapshots は必須である")
+            .try_into()
+            .expect("配列である");
+        let current = snapshots.last().expect("現在のスナップショットがある");
+        let added_rows: i64 = current
+            .to_member("added-rows")
+            .expect("added-rows がある")
+            .required()
+            .expect("added-rows は必須である")
+            .try_into()
+            .expect("整数である");
+        assert_eq!(added_rows, 0);
+        assert_eq!(artifacts.origins[0].first_row_id, Some(0));
+    }
+}
+#[cfg(test)]
+mod deletion_snapshot_tests {
+    use super::{
+        DeleteFileInput, FileOrigin, Operation, SnapshotFile, SnapshotInput, build_snapshot,
+    };
+    use crate::parquet::schema::{DataType, Field};
+    use alloc::vec;
+    use alloc::vec::Vec;
+
+    fn fields() -> Vec<Field> {
+        vec![Field::new("id", DataType::Int64)]
+    }
+
+    /// 削除ベクターだけの delete スナップショットを組み立てられる。
+    #[test]
+    fn delete_snapshot_writes_delete_manifest() {
+        let sync = [[0x66_u8; 16]; 2];
+        let data_file = "tables/events/partition_ms=3600000/partition_start_ms=0/000000.parquet";
+        let files = [SnapshotFile {
+            relative_path: data_file,
+            size_in_bytes: 20,
+            record_count: 2,
+            origin: Some(FileOrigin {
+                snapshot_id: 1,
+                sequence_number: 1,
+                first_row_id: Some(0),
+            }),
+            deleted: false,
+            rewritten: false,
+            statistics: None,
+            split_offsets: None,
+        }];
+        let delete_files = [DeleteFileInput {
+            relative_path: "tables/events/metadata/dv-1.puffin",
+            size_in_bytes: 100,
+            referenced_data_file: data_file,
+            content_offset: 4,
+            content_size_in_bytes: 50,
+            cardinality: 1,
+            partition_start_ms: 0,
+            origin: None,
+        }];
+        let artifacts = build_snapshot(&SnapshotInput {
+            store_path: "opfs://ake",
+            table: "events",
+            table_uuid: "00000000-0000-4000-8000-000000000000",
+            snapshot_id: 2,
+            parent_snapshot_id: Some(1),
+            version: 2,
+            timestamp_ms: 1_700_000_000_002,
+            fields: &fields(),
+            operation: Operation::Delete,
+            next_row_id: 2,
+            files: &files,
+            replaced: super::FileTotals::default(),
+            delete_files: &delete_files,
+            history: &[],
+            metadata_log: &[],
+            previous_manifests: &[],
+            properties: &[],
+            sync_markers: sync,
+        })
+        .expect("削除スナップショットを作れる");
+        assert_eq!(
+            artifacts.delete_manifest_path.as_deref(),
+            Some(
+                "opfs://ake/tables/events/metadata/00000000-0000-4000-8000-000000000000-d0-2.avro"
+            )
+        );
+        assert!(!artifacts.delete_manifest.is_empty());
+    }
+}

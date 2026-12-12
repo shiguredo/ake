@@ -7,8 +7,6 @@ import { readFile } from "node:fs/promises";
 
 import { assert, test } from "vite-plus/test";
 
-import { EngineRunner } from "../src/engine.ts";
-import type { JsonColumnDefinition } from "../src/json.ts";
 import {
   isInvalidParquetError,
   isTooLargeParquetError,
@@ -19,11 +17,13 @@ import {
   readParquetColumns,
   readParquetFooter,
   timestampToDate,
-} from "../src/parquet/index.ts";
+} from "../src/api/index.ts";
+import { EngineRunner } from "../src/engine.ts";
+import type { JsonColumnDefinition } from "../src/json.ts";
 import type { ColumnData, FieldDefinition } from "../src/schema.ts";
 import { MemoryStorage } from "../src/storage/memory.ts";
+import { initWasm, wasmParquetFooter } from "../src/wasm.ts";
 import type { EngineOptions } from "../src/wasm.ts";
-import { ensureWasmForParquet, wasmParquetFooter, wasmReady } from "../src/wasm.ts";
 
 /** 非同期の処理が投げた例外を取り出す */
 async function captureRejection(body: () => Promise<unknown>): Promise<unknown> {
@@ -93,13 +93,11 @@ async function loadWasm(): Promise<Uint8Array<ArrayBuffer>> {
   return new Uint8Array(bytes);
 }
 
-/** Parquet の読み取り API が使う Wasm のインスタンスを準備する */
+/** テストで使う Wasm のインスタンスを準備する */
 let wasmInitialization: Promise<void> | undefined;
 async function ensureTestWasm(): Promise<void> {
   wasmInitialization ??= (async (): Promise<void> => {
-    if (!wasmReady()) {
-      await ensureWasmForParquet(await loadWasm());
-    }
+    await initWasm(await loadWasm());
   })();
   await wasmInitialization;
 }
@@ -142,7 +140,7 @@ async function buildJsonFile(): Promise<Uint8Array<ArrayBuffer>> {
     },
   });
   try {
-    runner.createJsonTable("events", columns, "payload");
+    runner.createJsonTable("events", columns, "payload", []);
     runner.appendJson("events", ['{"at":"2026-01-02T03:04:05Z","value":1}'], 0);
     await runner.commit();
   } finally {
@@ -172,6 +170,15 @@ async function expectParquetError(
   }
 }
 
+/** 行グループの開始オフセットの先頭を返す。無ければテストを失敗させる */
+function firstOffsetOf(offsets: readonly number[]): number {
+  const [first] = offsets;
+  if (first === undefined) {
+    assert.fail("行グループの開始オフセットが無い");
+  }
+  return first;
+}
+
 /** Footer だけを読むと、行数とカラムの定義が返る */
 test("Footer から行数とカラムの定義を読める", async () => {
   await ensureTestWasm();
@@ -180,6 +187,8 @@ test("Footer から行数とカラムの定義を読める", async () => {
   assert.equal(footer.numRows, 3);
   assert.equal(footer.numRowGroups, 1);
   assert.deepEqual(footer.rowGroupRows, [3]);
+  assert.equal(footer.rowGroupOffsets.length, 1);
+  assert.isAbove(firstOffsetOf(footer.rowGroupOffsets), 3);
   assert.isAbove(footer.footerBytes, 0);
   assert.deepEqual(
     footer.columns.map((column) => [column.name, column.type, column.nullable]),
@@ -191,6 +200,8 @@ test("Footer から行数とカラムの定義を読める", async () => {
       ["small", "int32", false],
       ["ratio32", "float32", false],
       ["ratio64", "float64", false],
+      // エンジンが書くパーティションのカラムは、ユーザーのカラムの後ろに入る
+      ["_ake_partition_start_ms", "int64", true],
     ],
   );
   assert.equal(await numRows(file), 3);
@@ -284,7 +295,8 @@ test("columns を省略すると全カラムを読む", async () => {
   await ensureTestWasm();
   const file = await buildFile();
   const result = await readParquetColumns(file);
-  assert.equal(result.columns.length, FIELDS.length);
+  // ユーザーのカラムに、パーティションのカラムを加えた数になる
+  assert.equal(result.columns.length, FIELDS.length + 1);
 });
 
 /** signal が中断済みなら、読み取りを開始しない */
@@ -383,6 +395,7 @@ test("VARIANT のカラムは明示しない限り読まない", async () => {
     [
       ["recorded_at", "timestamp"],
       ["payload", "variant"],
+      ["_ake_partition_start_ms", "int64"],
     ],
   );
 

@@ -248,6 +248,7 @@ test("NULL を含む行を保存し、DuckDB-Wasm で NULL の位置と値を読
   assert.deepEqual(
     metadata.map((row) => [row["name"], row["nulls"]]),
     [
+      ["_ake_partition_start_ms", "0"],
       ["count", nullCount((row) => row.count)],
       ["flag", nullCount((row) => row.flag)],
       ["label", nullCount((row) => row.label)],

@@ -6,7 +6,7 @@ use alloc::vec::Vec;
 
 use crate::parquet::column::ColumnBatch;
 use crate::parquet::encoder::ParquetEncoder;
-use crate::parquet::schema::Schema;
+use crate::parquet::schema::{DataType, Field, Schema};
 
 use crate::action::Action;
 use crate::config::EngineConfig;
@@ -135,6 +135,26 @@ struct PendingDrop {
     segments: usize,
     /// 削除するセグメントの合計バイト数。
     bytes: u64,
+    /// 削除に失敗した回数。
+    attempts: u32,
+    /// 再試行までに飛ばすティックの数。
+    skip_ticks: u32,
+}
+
+/// パーティションの開始時刻を持つ、データファイルの末尾のカラム名
+pub const PARTITION_START_COLUMN: &str = "_ake_partition_start_ms";
+
+/// ユーザーのスキーマに、データファイルへ書くパーティションのカラムを加える
+///
+/// このカラムは Iceberg のスキーマでは、ユーザーのカラムの後ろに置く。データファイルの
+/// カラムの位置が Iceberg の field ID になるため、末尾に置く必要がある。
+fn storage_schema(schema: &Schema) -> Schema {
+    let mut fields = schema.fields().to_vec();
+    fields.push(
+        Field::nullable(PARTITION_START_COLUMN, DataType::Int64)
+            .with_field_id(crate::iceberg::schema::PARTITION_COLUMN_ID),
+    );
+    Schema::new(fields).expect("never fails: the partition column is reserved")
 }
 
 /// パーティションの開始時刻を、幅に整列した値として返す。
@@ -226,8 +246,10 @@ pub struct Engine {
     compaction: Option<Compaction>,
     /// 次に始めるコンパクションの通し番号。
     next_compaction: u64,
-    /// 読めなかった、またはスキーマが合わなかったため、コンパクションの対象から外すセグメントのパス。
+    /// 読めなかったため、コンパクションの対象から外すセグメントのパス。
     compaction_skips: BTreeSet<String>,
+    /// スキーマが合わず、隣り合っていてもまとめられないセグメントの組。
+    compaction_pair_skips: BTreeSet<(String, String)>,
     /// 起動時に見つけた、パーティションとテーブルごとの使用済みの連番の次の値。
     /// 使用済みの連番が上限に達していて続きがない場合は `None` である。
     recovered_next_sequences: BTreeMap<(u64, String), Option<u64>>,
@@ -235,6 +257,12 @@ pub struct Engine {
     pending_drops: VecDeque<PendingDrop>,
     /// 削除を依頼中の期限切れパーティション。同時に 1 つだけ持つ。
     in_flight_drop: Option<(u64, PendingDrop)>,
+    /// 起動時の復旧で、置き換え済みのセグメントを削除せずに一覧へ残すかどうか。
+    ///
+    /// Iceberg のカタログのように、外の索引が過去のスナップショットのファイルを参照する
+    /// 場合は、復旧で削除すると参照先が消える。そのような呼び出し側は、削除を自分で行う
+    /// ためにこの値を真にする。
+    recovery_keeps_superseded_segments: bool,
 }
 
 /// [`Engine::append`] と [`Engine::append_owned`] が共通して使う、追加するバッチの持ち方。
@@ -254,13 +282,17 @@ impl BatchInput<'_> {
         }
     }
 
-    /// 未確定のローグループにバッチを追加する。
+    /// 未確定のローグループに、パーティションの開始時刻のカラムを付けて追加する。
     ///
     /// 所有しているバッチは値を複写せずに移すため、呼び出しごとに所有権を消費する。
-    fn append_to(self, encoder: &mut ParquetEncoder) -> Result<(), Error> {
+    fn append_to(self, encoder: &mut ParquetEncoder, partition_start_ms: u64) -> Result<(), Error> {
         match self {
-            BatchInput::Borrowed(batch) => encoder.append_batch(batch),
-            BatchInput::Owned(batch) => encoder.append_batch_owned(batch),
+            BatchInput::Borrowed(batch) => {
+                encoder.append_batch_with_partition_start(batch, partition_start_ms)
+            }
+            BatchInput::Owned(batch) => {
+                encoder.append_batch_owned_with_partition_start(batch, partition_start_ms)
+            }
         }
         .map_err(|error| Error::Parquet { error })
     }
@@ -279,6 +311,25 @@ impl Engine {
     ///   ([`Error::TableRetentionExceedsStore`])
     /// - 保持期間を設定したテーブル名が、テーブル名として使えない ([`Error::InvalidName`])
     pub fn new(config: EngineConfig) -> Result<Self, Error> {
+        Self::new_with_recovery_policy(config, false)
+    }
+
+    /// 起動時の復旧で、置き換え済みのセグメントを削除せずに残すエンジンを作る。
+    ///
+    /// Iceberg のカタログのように、保持している過去のスナップショットが参照するファイルを、
+    /// 復旧の時点では削除できない呼び出し側が使う。削除は、参照が必要なくなった後に
+    /// [`Engine::remove_sealed`] で行う。
+    ///
+    /// それ以外の条件は [`Engine::new`] と同じである。
+    pub fn new_keeping_superseded_segments(config: EngineConfig) -> Result<Self, Error> {
+        Self::new_with_recovery_policy(config, true)
+    }
+
+    /// 復旧で置き換え済みのセグメントを残すかどうかを指定してエンジンを作る
+    fn new_with_recovery_policy(
+        config: EngineConfig,
+        recovery_keeps_superseded_segments: bool,
+    ) -> Result<Self, Error> {
         if config.partition_ms == 0 {
             return Err(Error::InvalidPartitionMs);
         }
@@ -308,9 +359,11 @@ impl Engine {
             compaction: None,
             next_compaction: 0,
             compaction_skips: BTreeSet::new(),
+            compaction_pair_skips: BTreeSet::new(),
             recovered_next_sequences: BTreeMap::new(),
             pending_drops: VecDeque::new(),
             in_flight_drop: None,
+            recovery_keeps_superseded_segments,
         };
         let operation = engine.new_operation(OperationKind::List, 0);
         engine.actions.push_back(Action::List { operation });
@@ -335,15 +388,7 @@ impl Engine {
                 name: name.to_string(),
             });
         }
-        if let Some(field) = schema
-            .fields()
-            .iter()
-            .find(|field| is_reserved_column_name(field.name()))
-        {
-            return Err(Error::ReservedColumnName {
-                name: field.name().to_string(),
-            });
-        }
+        ensure_no_reserved_columns(&schema)?;
         if self.tables.iter().any(|table| table.name == name) {
             return Err(Error::DuplicateTable {
                 name: name.to_string(),
@@ -365,6 +410,48 @@ impl Engine {
             next_sequence,
         });
         Ok(TableId::new(id))
+    }
+
+    /// テーブルのスキーマを、末尾へのカラム追加だけで広げる。
+    ///
+    /// 開いているセグメントを確定してからスキーマを広げる。追加したカラムは、それ以降の
+    /// 行から書く。既存のカラムの型、並び、NULL の許容は変えられない。
+    ///
+    /// 次の場合はエラーを返す。
+    ///
+    /// - 起動時の復旧が完了していない ([`Error::NotReady`])
+    /// - 存在しないテーブルを指定した ([`Error::UnknownTable`])
+    /// - 既存のカラムを変える、または削除する ([`Error::SchemaChangeNotAppendOnly`])
+    pub fn alter_table(&mut self, table: TableId, schema: Schema) -> Result<(), Error> {
+        self.ensure_ready()?;
+        let index = self
+            .table_index(table)
+            .ok_or(Error::UnknownTable { table })?;
+        let extends = {
+            let current = &self.tables[index].schema;
+            current.fields().len() <= schema.fields().len()
+                && current
+                    .fields()
+                    .iter()
+                    .zip(schema.fields())
+                    .all(|(old, new)| old == new)
+        };
+        if !extends {
+            return Err(Error::SchemaChangeNotAppendOnly {
+                name: self.tables[index].name.clone(),
+            });
+        }
+        // 予約カラムを追加できると、行を書くときの内部スキーマが重複して作れなくなる
+        ensure_no_reserved_columns(&schema)?;
+        if self.tables[index].schema == schema {
+            return Ok(());
+        }
+        // 開いているセグメントは古いスキーマで書いているため、先に確定へ進める
+        if let Some(key) = self.tables[index].open {
+            self.seal_segment(key);
+        }
+        self.tables[index].schema = schema;
+        Ok(())
     }
 
     /// テーブルに行を追加する。
@@ -467,7 +554,7 @@ impl Engine {
                 unreachable!("never happens: a table's open segment is always in the open phase");
             };
             let was_empty = encoder.buffered_rows() == 0;
-            input.append_to(encoder)?;
+            input.append_to(encoder, key.partition_start_ms)?;
             if was_empty {
                 *row_group_started_at_ms = monotonic_ms;
             }
@@ -501,9 +588,16 @@ impl Engine {
         let Some(sequence) = next_sequence else {
             return Err(Error::SequenceExhausted { table });
         };
-        let mut encoder =
-            ParquetEncoder::new(self.tables[index].schema.clone(), self.config.encoder);
-        input.append_to(&mut encoder)?;
+        let partition_start_ms = if rotates {
+            next_active_partition_start_ms
+        } else {
+            self.active_partition_start_ms
+        };
+        let mut encoder = ParquetEncoder::new(
+            storage_schema(&self.tables[index].schema),
+            self.config.encoder,
+        );
+        input.append_to(&mut encoder, partition_start_ms)?;
         let reached_target = num_rows > 0 && encoder.buffered_bytes() >= row_group_target_bytes;
 
         // ここから先は、検証で失敗しない
@@ -921,11 +1015,17 @@ impl Engine {
                         partition_start_ms,
                         segments: 0,
                         bytes: 0,
+                        attempts: 0,
+                        skip_ticks: 0,
                     });
                 entry.segments += 1;
                 entry.bytes = entry.bytes.saturating_add(segment.num_bytes);
                 // ドロップ後に、コンパクションの対象から外した記録を残さない
                 self.compaction_skips.remove(&segment.path);
+                self.compaction_pair_skips
+                    .retain(|(left, right): &(String, String)| {
+                        left != &segment.path && right != &segment.path
+                    });
                 false
             } else {
                 true
@@ -960,7 +1060,18 @@ impl Engine {
         if self.in_flight_drop.is_some() {
             return;
         }
-        let Some(drop) = self.pending_drops.pop_front() else {
+        // 失敗したパーティションは、指定した数のティックを飛ばしてから再試行する
+        for drop in &mut self.pending_drops {
+            drop.skip_ticks = drop.skip_ticks.saturating_sub(1);
+        }
+        let Some(index) = self
+            .pending_drops
+            .iter()
+            .position(|drop| drop.skip_ticks == 0)
+        else {
+            return;
+        };
+        let Some(drop) = self.pending_drops.remove(index) else {
             return;
         };
         let path = partition_path::partition_directory(
@@ -1005,7 +1116,7 @@ impl Engine {
             }
             OperationKind::DeleteDirectory => {
                 self.operations.remove(&operation.get());
-                let Some((in_flight, drop)) = self.in_flight_drop.take() else {
+                let Some((in_flight, mut drop)) = self.in_flight_drop.take() else {
                     return Ok(());
                 };
                 debug_assert_eq!(
@@ -1022,7 +1133,7 @@ impl Engine {
                             bytes: drop.bytes,
                         });
                 } else {
-                    // 削除に失敗したパーティションは、待ち行列の末尾へ戻す。失敗も通知する
+                    // 削除に失敗したパーティションは、間隔を空けて待ち行列の末尾へ戻す。失敗も通知する
                     self.notifications
                         .push_back(Notification::PartitionDropFailed {
                             table: drop.table.clone(),
@@ -1030,6 +1141,9 @@ impl Engine {
                             segments: drop.segments,
                             bytes: drop.bytes,
                         });
+                    drop.attempts = drop.attempts.saturating_add(1);
+                    // 失敗が続くほど、再試行の間隔を倍にする (最大 64 ティック)
+                    drop.skip_ticks = 1u32 << drop.attempts.saturating_sub(1).min(6);
                     self.pending_drops.push_back(drop);
                 }
             }
@@ -1306,7 +1420,14 @@ impl Engine {
         }
         self.recovered_next_sequences = next_sequences;
         self.sealed = complete_segments;
-        let deleted_superseded_segments = self.delete_superseded_segments();
+        // 置き換え済みのセグメントを残す場合でも、列挙の結果に同じパスが 2 回現れた場合は
+        // 1 つだけを残す
+        let deleted_superseded_segments = if self.recovery_keeps_superseded_segments {
+            self.dedupe_sealed_segments();
+            0
+        } else {
+            self.delete_superseded_segments()
+        };
         self.sealed
             .sort_by(|left, right| left.path.cmp(&right.path));
 
@@ -1421,11 +1542,36 @@ impl Engine {
         }
         count
     }
+
+    /// 同じパスのセグメントが複数ある場合に、最初の 1 つだけを残す
+    fn dedupe_sealed_segments(&mut self) {
+        let mut seen = BTreeSet::new();
+        self.sealed
+            .retain(|segment| seen.insert(segment.path.clone()));
+    }
 }
 
 /// 保持期間の Hive パーティション列として予約するカラム名かどうかを返す。
 fn is_reserved_column_name(name: &str) -> bool {
-    name.eq_ignore_ascii_case("partition_ms") || name.eq_ignore_ascii_case("partition_start_ms")
+    name.eq_ignore_ascii_case("partition_ms")
+        || name.eq_ignore_ascii_case("partition_start_ms")
+        || name.eq_ignore_ascii_case(PARTITION_START_COLUMN)
+        || name.eq_ignore_ascii_case(crate::row_lineage::ROW_ID)
+        || name.eq_ignore_ascii_case(crate::row_lineage::LAST_UPDATED_SEQUENCE_NUMBER)
+}
+
+/// 予約カラム名を含むスキーマを拒否する
+fn ensure_no_reserved_columns(schema: &Schema) -> Result<(), Error> {
+    match schema
+        .fields()
+        .iter()
+        .find(|field| is_reserved_column_name(field.name()))
+    {
+        None => Ok(()),
+        Some(field) => Err(Error::ReservedColumnName {
+            name: field.name().to_string(),
+        }),
+    }
 }
 
 impl core::fmt::Debug for Engine {
