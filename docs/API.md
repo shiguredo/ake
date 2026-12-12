@@ -198,7 +198,7 @@ const count = await store.withSnapshot(async (snapshot) => {
 | `SchemaMismatchError` | カタログに保存しているスキーマと違うスキーマで、同じテーブルを登録しようとした |
 | `UnsupportedFormatError` | カタログに保存している metadata.json の format version が 3 ではない |
 
-`segments` の各要素 `SegmentInfo` は、`id`、`path`、`table`、`partitionMs`、`partitionStartMs`、`partitionIsTime`、`partitionName`、`partitionSpecId`、`sequence`、`lastSequence`、`bytes`、`rows` を持つ。`partitionName` は保存パスのパーティションのディレクトリ名であり、spec 1 以降は `v<specId>_` の接頭辞を含む。`partitionSpecId` はセグメントが使った partition spec の ID である。値 transform のパーティションでは `partitionStartMs` が 0 になり、transform に応じて `partitionIdentity` (`bigint`)、`partitionStringIdentity` (`string`)、`partitionBucket` (`number`)、`partitionTruncated` (`bigint`)、`partitionVoid` (`true`)、`partitionNull` (`true`) のどれか 1 つを持つ。`partitionNull` は、値 transform のソースのカラムが NULL である行のパーティションである。`rows` は行数が分からない場合に `undefined` になる。
+`segments` の各要素 `SegmentInfo` は、`id`、`path`、`table`、`partitionMs`、`partitionStartMs`、`partitionIsTime`、`partitionName`、`partitionSpecId`、`sequence`、`lastSequence`、`bytes`、`rows` を持つ。`partitionName` は保存パスのパーティションのディレクトリ名であり、spec 1 以降は `v<specId>_` の接頭辞を含む。`partitionSpecId` はセグメントが使った partition spec の ID である。値 transform のパーティションでは `partitionStartMs` が 0 になり、transform に応じて `partitionIdentity` (`bigint`)、`partitionStringIdentity` (`string`)、`partitionBucket` (`number`)、`partitionVoid` (`true`)、`partitionNull` (`true`) のどれか 1 つを持つ。`partitionNull` は、値 transform のソースのカラムが NULL である行のパーティションである。`rows` は行数が分からない場合に `undefined` になる。
 
 スナップショットは、取得したときに開いていたストアに属する。`getFile(segment)` には、その一覧で得た `SegmentInfo` をそのまま渡す。元のストアやスナップショットを閉じ始めたら取得できない。スナップショットを閉じた後は GC でファイルが削除されることがあるため、ファイルを読み終えるまでスナップショットを開いておく。
 
@@ -206,7 +206,7 @@ const count = await store.withSnapshot(async (snapshot) => {
 
 ### テーブル
 
-`table()` の第 3 引数の `partition` には `"hour"`、`"day"`、`"month"`、`"year"` を指定する。省略すると `"hour"` になる。値 transform を使う場合は `{ column: "kind", transform: "identity" }`、`{ column: "kind", transform: "bucket[16]" }`、`{ column: "kind", transform: "truncate[8]" }`、`{ column: "kind", transform: "void" }` を指定する。`column` はスキーマにあるカラムで、NULL を許容していてもよい。`identity` は Int64 と String のカラムを使え、`bucket[N]`、`truncate[W]`、`void` は Int64 のカラムだけを使える。NULL の行は transform を適用せず、そのフィールドを `null` のコンポーネントにする (`void` は NULL の行も含めたすべての行を 1 つのコンポーネントにする)。`bucket[N]` の N と `truncate[W]` の W は 1 以上 `2147483647` 以下の整数である。時間 transform に `column` は指定できない。
+`table()` の第 3 引数の `partition` には `"hour"`、`"day"`、`"month"` を指定する。省略すると `"hour"` になる。値 transform を使う場合は `{ column: "kind", transform: "identity" }`、`{ column: "kind", transform: "bucket[16]" }`、`{ column: "kind", transform: "void" }` を指定する。`column` はスキーマにあるカラムで、NULL を許容していてもよい。`identity` は Int64 と String のカラムを使え、`bucket[N]`、`void` は Int64 のカラムだけを使える。NULL の行は transform を適用せず、そのフィールドを `null` のコンポーネントにする (`void` は NULL の行も含めたすべての行を 1 つのコンポーネントにする)。`bucket[N]` の N は 1 以上 `2147483647` 以下の整数である。時間 transform に `column` は指定できない。
 
 `partition` には指定の配列も渡せる。配列の場合は、並び順のまま複数フィールドのパーティションになり、行ごとに全フィールドのキーを並べた複合キーでパーティションが決まる。例えば `[{ transform: "hour" }, { column: "kind", transform: "identity" }]` を指定すると、受け付けた時刻のパーティションと `kind` の値の組ごとにデータファイルが分かれる。時間 transform のフィールドは 1 つまでで、同じソースと同じ transform の組を 2 回は指定できない。保存パスは、各コンポーネントを型付きで表した名前を `.` で結合したものになる (`tables/<テーブル名>/p/t3600000.s_YWJj/`)。
 

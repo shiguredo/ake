@@ -34,7 +34,7 @@ WebRTC の統計情報を、ブラウザの中の Iceberg のテーブルに溜�
   - このデモも本体とは別の、保持期間を設定しないストアを使い、終わったら削除する
 - NULL を含む値 transform を試す
   - 値 transform のソースのカラムが NULL の行は、transform を適用せずに `p/null` のパーティションへ入る
-  - identity / bucket / truncate のデモを実行し、transform の結果のパーティションと NULL のパーティションのパスと行数を並べて確認できる
+  - identity / bucket のデモを実行し、transform の結果のパーティションと NULL のパーティションのパスと行数を並べて確認できる
   - このデモも本体とは別の、保持期間を設定しないストアを使い、終わったら削除する
 
 ## 動かし方

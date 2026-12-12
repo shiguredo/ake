@@ -213,7 +213,7 @@ fn validate_retention(config: &EngineConfig) -> Result<(), Error> {
 /// テーブルのパーティションの指定を、スキーマと突き合わせて検証する。
 ///
 /// 値 transform のソースはユーザーのカラムでなければならない。identity transform は Int64
-/// か String のカラムを受け付け、bucket / truncate / void は Int64 のカラムだけを受け付ける。
+/// か String のカラムを受け付け、bucket / void は Int64 のカラムだけを受け付ける。
 /// NULL を許容するカラムも受け付け、NULL の行はそのフィールドを NULL のコンポーネントに
 /// する。時間 transform のソースは受け付けた時刻から作る合成カラムだけである。
 ///
@@ -259,18 +259,6 @@ fn validate_partition_spec(schema: &Schema, partition: &PartitionSpec) -> Result
             {
                 return Err(Error::InvalidPartitionSpec {
                     reason: "the bucket count exceeds the maximum",
-                });
-            }
-            PartitionTransform::Truncate(0) => {
-                return Err(Error::InvalidPartitionSpec {
-                    reason: "the truncate width must be positive",
-                });
-            }
-            PartitionTransform::Truncate(width)
-                if width > crate::iceberg::schema::MAX_TRANSFORM_PARAMETER =>
-            {
-                return Err(Error::InvalidPartitionSpec {
-                    reason: "the truncate width exceeds the maximum",
                 });
             }
             _ => {}
@@ -323,7 +311,7 @@ fn validate_partition_spec(schema: &Schema, partition: &PartitionSpec) -> Result
 /// 保持期間を適用できる partition spec かどうかを返す。
 ///
 /// 保持期間は、受け付けた時刻の時間 transform 1 フィールドだけの spec に適用する。値
-/// transform (`identity`、`bucket[N]`、`truncate[W]`、`void`) を含む spec と複数フィールドの
+/// transform (`identity`、`bucket[N]`、`void`) を含む spec と複数フィールドの
 /// spec は、パーティションの開始時刻だけで期限を決められないため対象外である。
 fn retention_partition_error(name: &str, partition: &PartitionSpec) -> Option<Error> {
     if partition.is_time() {
@@ -492,14 +480,8 @@ fn partition_component_of_value(transform: PartitionTransform, value: i64) -> Pa
         PartitionTransform::Bucket(buckets) => {
             PartitionComponent::Bucket(crate::partition::bucket_value(value, buckets))
         }
-        PartitionTransform::Truncate(width) => {
-            PartitionComponent::Truncated(crate::partition::truncate_value(value, width))
-        }
         PartitionTransform::Void => PartitionComponent::Void,
-        PartitionTransform::Year
-        | PartitionTransform::Month
-        | PartitionTransform::Hour
-        | PartitionTransform::Day => {
+        PartitionTransform::Month | PartitionTransform::Hour | PartitionTransform::Day => {
             unreachable!("never happens: a time transform never uses a user column as its source")
         }
     }
@@ -749,7 +731,7 @@ impl Engine {
     /// 保持期間は、[`EngineConfig::retention`] のテーブルごとの設定、またはストア全体の
     /// 設定を使う。テーブルの作成時に保持期間を指定することはできない。保持期間を適用
     /// できるのは、受け付けた時刻の時間 transform 1 フィールドだけの spec である。値
-    /// transform (`identity`、`bucket[N]`、`truncate[W]`、`void`) を含む spec と複数
+    /// transform (`identity`、`bucket[N]`、`void`) を含む spec と複数
     /// フィールドの spec は、パーティションの開始時刻だけで期限を決められないため、
     /// 保持期間が適用されるテーブルとして作ることはできない。
     ///

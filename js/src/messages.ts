@@ -77,8 +77,8 @@ export interface CreateTableRequest {
   /**
    * パーティションの指定。省略した場合は受け付けた時刻の 1 時間ごとのパーティションになる
    *
-   * 1 つ以上のフィールドの指定である。値 transform (`identity`、`bucket[N]`、
-   * `truncate[W]`、`void`) のソースはユーザーのカラムに限る。指定はテーブルの定義の一部で
+   * 1 つ以上のフィールドの指定である。値 transform (`identity`、`bucket[N]`、`void`) の
+   * ソースはユーザーのカラムに限る。指定はテーブルの定義の一部で
    * あり、同じ名前で違う指定のテーブルは登録できない。
    */
   readonly partition?: readonly PartitionDefinition[];

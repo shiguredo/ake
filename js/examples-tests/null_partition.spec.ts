@@ -73,14 +73,6 @@ test("NULL を含む値 transform のデモが、p/null のパスと行数を表
         "いいえ",
       ],
       ["identity", "identity", "tables/identity/p/null/000000.parquet", "2", "はい"],
-      ["truncate", "truncate[10]", "tables/truncate/p/null/000000.parquet", "2", "はい"],
-      [
-        "truncate",
-        "truncate[10]",
-        "tables/truncate/p/trunc_fffffffffffffff6/000000.parquet",
-        "2",
-        "いいえ",
-      ],
     ],
   );
 });

@@ -6,8 +6,8 @@
 //!
 //! パーティションは partition spec のフィールドの並び順のタプルで表す。データファイル 1 つに
 //! つき、フィールドの数と同じ数のパーティション値を持つ。時間 transform と bucket transform
-//! の値は Avro の `int`、identity transform と truncate transform の値は Avro の `long`、
-//! String の identity transform の値は Avro の `string` で書き、manifest list の境界は
+//! の値は Avro の `int`、Int64 の identity transform の値は Avro の `long`、String の
+//! identity transform の値は Avro の `string` で書き、manifest list の境界は
 //! それぞれ 4 バイト、8 バイト、UTF-8 のバイト列にする。void transform の値は常に null で
 //! あり、境界を書かずに `contains_null` だけを真にする。manifest list の `partitions` は、
 //! フィールドごとの要約をフィールドの並び順に並べた配列である。
@@ -1221,7 +1221,7 @@ mod tests {
     /// manifest のバイト列から、エントリーをすべて読む。
     /// manifest のバイト列から、エントリーをすべて読む。
     ///
-    /// `long_partition` が真なら long の値 transform (identity / truncate)、偽なら時間
+    /// `long_partition` が真なら long の値 transform (Int64 の identity)、偽なら時間
     /// transform の manifest として読む。時間 transform の partition フィールドは NULL を
     /// 取らないため、union の添字を読まない。
     fn read_entries(bytes: &[u8], long_partition: bool) -> Vec<Entry> {
@@ -2061,43 +2061,6 @@ mod tests {
         assert_eq!(
             partition_spec,
             r#"[{"source-id":2,"field-id":1000,"name":"kind_bucket","transform":"bucket[16]"}]"#
-        );
-    }
-
-    /// truncate transform の manifest は、partition 値を long で書く。
-    #[test]
-    fn truncate_manifest_writes_the_partition_value_as_long() {
-        let mut file = data_file(FileStatus::Added);
-        file.partition_values = alloc::vec![Some(PartitionValue::Long(-20))];
-        let bytes = write_manifest(
-            EMPTY_SCHEMA,
-            PartitionSpecHeader {
-                spec: &PartitionSpec::truncate(2, "kind", 10),
-                spec_id: 0,
-                first_field_id: 1000,
-            },
-            "data",
-            &[file],
-            0,
-            &SYNC,
-        );
-        let entries = read_entries(&bytes, true);
-        assert_eq!(entries[0].partition_value, Some(-20));
-
-        let container = read_container(&bytes);
-        let avro_schema = String::from_utf8(
-            container
-                .metadata
-                .get("avro.schema")
-                .expect("avro.schema がある")
-                .clone(),
-        )
-        .expect("UTF-8 である");
-        assert!(
-            avro_schema.contains(
-                r#""name":"kind_trunc","type":["null","long"],"default":null,"field-id":1000"#
-            ),
-            "partition が long ではない: {avro_schema}"
         );
     }
 

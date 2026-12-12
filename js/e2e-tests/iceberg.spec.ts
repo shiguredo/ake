@@ -692,7 +692,7 @@ test("Iceberg の仮想 FS 読み取りを一通り検証する", async ({ page,
   const valueFileCounts = valueTransforms.details["dataFiles"];
   assert.deepEqual(valueFileCounts, {
     bucket_events: 4,
-    truncate_events: 4,
+    identity_events: 2,
     void_events: 1,
   });
 
@@ -711,15 +711,15 @@ test("Iceberg の仮想 FS 読み取りを一通り検証する", async ({ page,
       `bucket transform のパスではない: path=${path}`,
     );
   }
-  const truncatePaths = valuePaths["truncate_events"];
-  if (!isStringArray(truncatePaths)) {
-    assert.fail("truncate_events の paths が文字列の配列ではない");
+  const int64IdentityPaths = valuePaths["identity_events"];
+  if (!isStringArray(int64IdentityPaths)) {
+    assert.fail("identity_events の paths が文字列の配列ではない");
   }
-  for (const path of truncatePaths) {
+  for (const path of int64IdentityPaths) {
     assert.match(
       path,
-      /^tables\/truncate_events\/p\/trunc_[0-9a-f]{16}\/000000\.parquet$/u,
-      `truncate transform のパスではない: path=${path}`,
+      /^tables\/identity_events\/p\/i64_[0-9a-f]{16}\/000000\.parquet$/u,
+      `Int64 の identity transform のパスではない: path=${path}`,
     );
   }
   assert.deepEqual(valuePaths["void_events"], ["tables/void_events/p/void/000000.parquet"]);
@@ -739,14 +739,14 @@ test("Iceberg の仮想 FS 読み取りを一通り検証する", async ({ page,
     transforms: ["bucket[16]"],
     fieldIds: [1000],
   });
-  assert.deepEqual(valueSpecs["truncate_events"], {
+  assert.deepEqual(valueSpecs["identity_events"], {
     fields: 1,
-    name: "kind_trunc",
-    transform: "truncate[10]",
+    name: "kind",
+    transform: "identity",
     sourceId: 2,
     fieldId: 1000,
-    names: ["kind_trunc"],
-    transforms: ["truncate[10]"],
+    names: ["kind"],
+    transforms: ["identity"],
     fieldIds: [1000],
   });
   assert.deepEqual(valueSpecs["void_events"], {
@@ -771,12 +771,9 @@ test("Iceberg の仮想 FS 読み取りを一通り検証する", async ({ page,
     ["34", 2],
     ["100", 1],
   ]);
-  assert.deepEqual(valueKinds["truncate_events"], [
-    ["-11", 1],
-    ["-10", 1],
+  assert.deepEqual(valueKinds["identity_events"], [
     ["-1", 1],
-    ["1", 1],
-    ["10", 1],
+    ["1", 2],
   ]);
   assert.deepEqual(valueKinds["void_events"], [
     ["-5", 1],
@@ -785,7 +782,7 @@ test("Iceberg の仮想 FS 読み取りを一通り検証する", async ({ page,
   ]);
   assert.deepEqual(valueTransforms.details["duckCounts"], {
     bucket_events: 5,
-    truncate_events: 5,
+    identity_events: 3,
     void_events: 3,
   });
 
@@ -794,7 +791,7 @@ test("Iceberg の仮想 FS 読み取りを一通り検証する", async ({ page,
   if (!isRecord(valueStatsErrors)) {
     assert.fail("value_transforms の partitionStatsErrors が対応表ではない");
   }
-  for (const table of ["bucket_events", "truncate_events", "void_events"]) {
+  for (const table of ["bucket_events", "identity_events", "void_events"]) {
     assert.equal(valueStatsErrors[table], "", `統計の取得に失敗した: table=${table}`);
   }
   const valueStats = valueTransforms.details["partitionStats"];
@@ -803,7 +800,7 @@ test("Iceberg の仮想 FS 読み取りを一通り検証する", async ({ page,
   }
   for (const [table, name, transform] of [
     ["bucket_events", "kind_bucket", "bucket[16]"],
-    ["truncate_events", "kind_trunc", "truncate[10]"],
+    ["identity_events", "kind", "identity"],
     ["void_events", "kind_void", "void"],
   ] as const) {
     const stats = recordsOf(valueStats[table]);
@@ -815,7 +812,7 @@ test("Iceberg の仮想 FS 読み取りを一通り検証する", async ({ page,
   }
 
   // 開き直しても同じ指定なら使え、変えた指定は拒否する
-  assert.equal(valueTransforms.details["reopenedCount"], 13);
+  assert.equal(valueTransforms.details["reopenedCount"], 11);
   assert.equal(valueTransforms.details["mismatchError"], "PartitionSpecMismatchError");
   // 値 transform と保持期間は併用できず、開くときもテーブルを作るときも拒否する
   assert.match(String(valueTransforms.details["retentionOpenError"]), /value partition/u);
@@ -905,7 +902,6 @@ test("Iceberg の仮想 FS 読み取りを一通り検証する", async ({ page,
   assert.deepEqual(nullPartition.details["dataFiles"], {
     null_identity_events: 3,
     null_bucket_events: 2,
-    null_truncate_events: 2,
     null_string_events: 3,
   });
 
@@ -923,11 +919,6 @@ test("Iceberg の仮想 FS 読み取りを一通り検証する", async ({ page,
     [
       "null_bucket_events",
       /^tables\/null_bucket_events\/p\/(?<partition>bucket_[0-9]+|null)\/000000\.parquet$/u,
-      2,
-    ],
-    [
-      "null_truncate_events",
-      /^tables\/null_truncate_events\/p\/(?<partition>trunc_[0-9a-f]{16}|null)\/000000\.parquet$/u,
       2,
     ],
     [
@@ -964,10 +955,6 @@ test("Iceberg の仮想 FS 読み取りを一通り検証する", async ({ page,
     ["34", 2],
     ["null", 2],
   ]);
-  assert.deepEqual(nullKinds["null_truncate_events"], [
-    ["-1", 2],
-    ["null", 2],
-  ]);
   assert.deepEqual(nullKinds["null_string_events"], [
     ["", 1],
     ["a", 1],
@@ -976,7 +963,6 @@ test("Iceberg の仮想 FS 読み取りを一通り検証する", async ({ page,
   assert.deepEqual(nullPartition.details["duckCounts"], {
     null_identity_events: 5,
     null_bucket_events: 4,
-    null_truncate_events: 4,
     null_string_events: 4,
   });
 
@@ -992,7 +978,6 @@ test("Iceberg の仮想 FS 読み取りを一通り検証する", async ({ page,
   for (const [table, name, transform] of [
     ["null_identity_events", "kind", "identity"],
     ["null_bucket_events", "kind_bucket", "bucket[16]"],
-    ["null_truncate_events", "kind_trunc", "truncate[10]"],
     ["null_string_events", "kind", "identity"],
   ] as const) {
     assert.equal(nullStatsErrors[table], "", `統計の取得に失敗した: table=${table}`);
@@ -1005,7 +990,7 @@ test("Iceberg の仮想 FS 読み取りを一通り検証する", async ({ page,
   }
 
   // 開き直しても、NULL の行も含めてすべての行を読める
-  assert.equal(nullPartition.details["reopenedCount"], 17);
+  assert.equal(nullPartition.details["reopenedCount"], 13);
 });
 
 test("2 つのタブから同じ Iceberg テーブルを読める", async ({ page }) => {

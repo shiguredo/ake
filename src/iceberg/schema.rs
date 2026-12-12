@@ -8,8 +8,8 @@
 //! 可能性はある。
 //!
 //! パーティションのフィールドは、受け付けた時刻の開始位置を持つ `_ake_partition_start` の
-//! 時間 transform (`year`、`month`、`hour`、`day`) か、ユーザーのカラムを使う値 transform
-//! (`identity`、`bucket[N]`、`truncate[W]`、`void`) である。1 つ以上のフィールドを並べた
+//! 時間 transform (`month`、`hour`、`day`) か、ユーザーのカラムを使う値 transform
+//! (`identity`、`bucket[N]`、`void`) である。1 つ以上のフィールドを並べた
 //! partition spec を作り、フィールドの field ID は 1000 から連番で振る。identity transform の
 //! ソースは Int64 か String のカラムであり、ほかの値 transform のソースは Int64 のカラムで
 //! ある。ユーザーのカラムの後ろに、パーティション用のカラムを 1 つ足す。値 transform でも
@@ -34,10 +34,10 @@ pub(crate) const PARTITION_FIELD_ID: i32 = 1000;
 /// カラムを追加しても変わらないよう、ユーザーのカラムと重ならない大きな値にする。
 pub(crate) const PARTITION_COLUMN_ID: i32 = 1_000_000;
 
-/// transform のパラメータ (`bucket[N]` の N、`truncate[W]` の W) の上限。
+/// transform のパラメータ (`bucket[N]` の N) の上限。
 ///
-/// Iceberg の仕様では、どちらも 32 bit の符号付き整数として扱う。上限を超えると、
-/// bucket の結果が `int` に収まらなくなるため受け付けない。
+/// Iceberg の仕様では 32 bit の符号付き整数として扱う。上限を超えると、bucket の結果が
+/// `int` に収まらなくなるため受け付けない。
 pub const MAX_TRANSFORM_PARAMETER: u32 = i32::MAX as u32;
 
 /// パーティションのフィールドの、Iceberg のデータ型。
@@ -49,7 +49,7 @@ pub const MAX_TRANSFORM_PARAMETER: u32 = i32::MAX as u32;
 pub enum PartitionValueKind {
     /// Avro の `int`。時間 transform と bucket transform が使う。
     Int,
-    /// Avro の `long`。Int64 の identity transform と truncate transform が使う。
+    /// Avro の `long`。Int64 の identity transform が使う。
     Long,
     /// Avro の `string`。String の identity transform が使う。
     String,
@@ -60,7 +60,7 @@ pub enum PartitionValueKind {
 /// パーティションの transform。
 ///
 /// Ake は受け付けた時刻の開始位置をパーティションのソースにする時間 transform と、
-/// ユーザーのカラムを使う値 transform (`identity`、`bucket[N]`、`truncate[W]`、`void`) を
+/// ユーザーのカラムを使う値 transform (`identity`、`bucket[N]`、`void`) を
 /// 使う。identity transform のソースは Int64 か String のカラムであり、ほかの値 transform の
 /// ソースは Int64 のカラムである。任意幅の時間パーティションは Iceberg の仕様で表せないため
 /// 使わない。
@@ -68,8 +68,6 @@ pub enum PartitionValueKind {
 /// 根拠: Apache Iceberg Table Spec の "Partition Transforms" 節。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PartitionTransform {
-    /// 1970 年からの年数。
-    Year,
     /// 1970-01 からの月数。
     Month,
     /// 1 時間ごとのパーティション。
@@ -80,8 +78,6 @@ pub enum PartitionTransform {
     Identity,
     /// ソースの値のハッシュを N で割った余りを使うパーティション。
     Bucket(u32),
-    /// ソースの値を幅 W で切り捨てるパーティション。
-    Truncate(u32),
     /// 常に null を返すパーティション。パーティションを実質的に無効にする。
     Void,
 }
@@ -89,16 +85,14 @@ pub enum PartitionTransform {
 impl PartitionTransform {
     /// 設定や Iceberg のメタデータで使う名前を返す。
     ///
-    /// パラメータを持つ transform は `bucket[N]` や `truncate[W]` の形になる。
+    /// パラメータを持つ transform は `bucket[N]` の形になる。
     pub fn name(self) -> String {
         match self {
-            Self::Year => String::from("year"),
             Self::Month => String::from("month"),
             Self::Hour => String::from("hour"),
             Self::Day => String::from("day"),
             Self::Identity => String::from("identity"),
             Self::Bucket(buckets) => format!("bucket[{buckets}]"),
-            Self::Truncate(width) => format!("truncate[{width}]"),
             Self::Void => String::from("void"),
         }
     }
@@ -110,7 +104,6 @@ impl PartitionTransform {
     /// 照合で取り違えるためである。
     pub fn from_name(name: &str) -> Option<Self> {
         match name {
-            "year" => Some(Self::Year),
             "month" => Some(Self::Month),
             "hour" => Some(Self::Hour),
             "day" => Some(Self::Day),
@@ -119,9 +112,6 @@ impl PartitionTransform {
             _ => {
                 if let Some(parameter) = transform_parameter(name, "bucket") {
                     return parse_transform_parameter(parameter).map(Self::Bucket);
-                }
-                if let Some(parameter) = transform_parameter(name, "truncate") {
-                    return parse_transform_parameter(parameter).map(Self::Truncate);
                 }
                 None
             }
@@ -135,15 +125,12 @@ impl PartitionTransform {
 
     /// 受け付けた時刻を使う時間 transform かどうかを返す。
     pub fn is_time(self) -> bool {
-        matches!(self, Self::Year | Self::Month | Self::Hour | Self::Day)
+        matches!(self, Self::Month | Self::Hour | Self::Day)
     }
 
     /// ユーザーのカラムを使う値 transform かどうかを返す。
     pub fn is_user_column(self) -> bool {
-        matches!(
-            self,
-            Self::Identity | Self::Bucket(_) | Self::Truncate(_) | Self::Void
-        )
+        matches!(self, Self::Identity | Self::Bucket(_) | Self::Void)
     }
 
     /// パーティションの開始時刻 (エポックミリ秒) から、Iceberg の partition 値を返す。
@@ -158,8 +145,7 @@ impl PartitionTransform {
                 let (year, month) = civil_year_month(day);
                 (year - 1970) * 12 + (month - 1)
             }
-            Self::Year => civil_year_month(day).0 - 1970,
-            Self::Identity | Self::Bucket(_) | Self::Truncate(_) | Self::Void => return None,
+            Self::Identity | Self::Bucket(_) | Self::Void => return None,
         })
     }
 
@@ -171,11 +157,8 @@ impl PartitionTransform {
         match self {
             Self::Identity => String::from(column),
             Self::Bucket(_) => format!("{column}_bucket"),
-            Self::Truncate(_) => format!("{column}_trunc"),
             Self::Void => format!("{column}_void"),
-            Self::Year | Self::Month | Self::Hour | Self::Day => {
-                String::from(PARTITION_COLUMN_NAME)
-            }
+            Self::Month | Self::Hour | Self::Day => String::from(PARTITION_COLUMN_NAME),
         }
     }
 }
@@ -284,16 +267,6 @@ impl PartitionField {
         )
     }
 
-    /// ユーザーのカラムの Int64 値を使う truncate transform のフィールドを作る。
-    pub fn truncate(source_id: i32, column: &str, width: u32) -> Self {
-        Self::user_column(
-            source_id,
-            column,
-            PartitionTransform::Truncate(width),
-            DataType::Int64,
-        )
-    }
-
     /// ユーザーのカラムの Int64 値を使う void transform のフィールドを作る。
     pub fn void(source_id: i32, column: &str) -> Self {
         Self::user_column(source_id, column, PartitionTransform::Void, DataType::Int64)
@@ -330,13 +303,11 @@ impl PartitionField {
     /// 値 transform の結果として NULL のパーティションを持ち得るかどうかを返す。
     ///
     /// void transform はすべての行を 1 つのパーティションへ送るため、transform の結果として
-    /// NULL のパーティションを持つのは identity / bucket / truncate だけである。
+    /// NULL のパーティションを持つのは identity / bucket だけである。
     pub fn has_null_partition(&self) -> bool {
         matches!(
             self.transform,
-            PartitionTransform::Identity
-                | PartitionTransform::Bucket(_)
-                | PartitionTransform::Truncate(_)
+            PartitionTransform::Identity | PartitionTransform::Bucket(_)
         )
     }
 }
@@ -411,13 +382,6 @@ impl PartitionSpec {
     pub fn bucket(source_id: i32, column: &str, buckets: u32) -> Self {
         Self::new(alloc::vec![PartitionField::bucket(
             source_id, column, buckets,
-        )])
-    }
-
-    /// ユーザーのカラムの Int64 値を使う truncate transform の spec を作る。
-    pub fn truncate(source_id: i32, column: &str, width: u32) -> Self {
-        Self::new(alloc::vec![PartitionField::truncate(
-            source_id, column, width,
         )])
     }
 
@@ -517,17 +481,15 @@ fn transform_suffix(transform: PartitionTransform) -> String {
 
 /// ソースのカラムの型から、パーティションのフィールドの Iceberg のデータ型を決める。
 ///
-/// 時間 transform は `int`、bucket transform は `int`、truncate transform は `long`、
-/// void transform は null になる。identity transform はソースの型をそのまま使うため、
+/// 時間 transform は `int`、bucket transform は `int`、void transform は null になる。
+/// identity transform はソースの型をそのまま使うため、
 /// Int64 は `long`、String は `string` になる。
 fn value_kind_of(transform: PartitionTransform, source_type: DataType) -> PartitionValueKind {
     match transform {
-        PartitionTransform::Year
-        | PartitionTransform::Month
+        PartitionTransform::Month
         | PartitionTransform::Hour
         | PartitionTransform::Day
         | PartitionTransform::Bucket(_) => PartitionValueKind::Int,
-        PartitionTransform::Truncate(_) => PartitionValueKind::Long,
         PartitionTransform::Identity => match source_type {
             DataType::String => PartitionValueKind::String,
             _ => PartitionValueKind::Long,
@@ -907,12 +869,6 @@ mod tests {
                 "[{{\"source-id\":{PARTITION_COLUMN_ID},\"field-id\":1000,\"name\":\"_ake_partition_start\",\"transform\":\"month\"}}]"
             )
         );
-        assert_eq!(
-            partition_fields_json(&PartitionSpec::time(PartitionTransform::Year)),
-            format!(
-                "[{{\"source-id\":{PARTITION_COLUMN_ID},\"field-id\":1000,\"name\":\"_ake_partition_start\",\"transform\":\"year\"}}]"
-            )
-        );
     }
 
     /// identity transform の partition spec は、ソースのカラムの field ID と名前を使う。
@@ -950,16 +906,12 @@ mod tests {
             PartitionValueKind::Int
         );
         assert_eq!(
-            PartitionSpec::truncate(2, "kind", 8).value_kind(),
-            PartitionValueKind::Long
-        );
-        assert_eq!(
             PartitionSpec::void(2, "kind").value_kind(),
             PartitionValueKind::Void
         );
     }
 
-    /// bucket / truncate / void の partition spec は、transform の名前とソースを使う。
+    /// bucket / void の partition spec は、transform の名前とソースを使う。
     #[test]
     fn value_partition_fields_use_the_transform_name() {
         assert_eq!(
@@ -967,15 +919,10 @@ mod tests {
             "[{\"source-id\":2,\"field-id\":1000,\"name\":\"kind_bucket\",\"transform\":\"bucket[16]\"}]"
         );
         assert_eq!(
-            partition_fields_json(&PartitionSpec::truncate(2, "kind", 8)),
-            "[{\"source-id\":2,\"field-id\":1000,\"name\":\"kind_trunc\",\"transform\":\"truncate[8]\"}]"
-        );
-        assert_eq!(
             partition_fields_json(&PartitionSpec::void(2, "kind")),
             "[{\"source-id\":2,\"field-id\":1000,\"name\":\"kind_void\",\"transform\":\"void\"}]"
         );
         assert!(PartitionSpec::bucket(2, "kind", 16).uses_user_column());
-        assert!(PartitionSpec::truncate(2, "kind", 8).uses_user_column());
         assert!(PartitionSpec::void(2, "kind").uses_user_column());
         assert!(!PartitionSpec::void(2, "kind").is_identity());
     }
@@ -990,7 +937,6 @@ mod tests {
             PartitionSpec::identity(2, "kind"),
             PartitionSpec::string_identity(2, "kind"),
             PartitionSpec::bucket(2, "kind", 16),
-            PartitionSpec::truncate(2, "kind", 8),
             PartitionSpec::void(2, "kind"),
         ] {
             assert!(
@@ -1006,7 +952,6 @@ mod tests {
             PartitionSpec::identity(2, "kind"),
             PartitionSpec::string_identity(2, "kind"),
             PartitionSpec::bucket(2, "kind", 16),
-            PartitionSpec::truncate(2, "kind", 8),
         ] {
             assert!(
                 spec.has_null_partition(),
@@ -1020,7 +965,6 @@ mod tests {
     #[test]
     fn transform_names_round_trip() {
         for transform in [
-            PartitionTransform::Year,
             PartitionTransform::Month,
             PartitionTransform::Hour,
             PartitionTransform::Day,
@@ -1028,9 +972,6 @@ mod tests {
             PartitionTransform::Bucket(1),
             PartitionTransform::Bucket(16),
             PartitionTransform::Bucket(MAX_TRANSFORM_PARAMETER),
-            PartitionTransform::Truncate(1),
-            PartitionTransform::Truncate(8),
-            PartitionTransform::Truncate(MAX_TRANSFORM_PARAMETER),
             PartitionTransform::Void,
         ] {
             let name = transform.name();
@@ -1046,12 +987,11 @@ mod tests {
             "bucket[1.5]",
             "bucket[]",
             "bucket[4294967296]",
-            "truncate[0]",
-            "truncate[0008]",
-            "truncate[2147483648]",
             "bucket[16",
             "bucket16]",
             "Bucket[16]",
+            "year",
+            "truncate[8]",
             "voids",
         ] {
             assert_eq!(
@@ -1069,20 +1009,17 @@ mod tests {
         assert_eq!(PartitionTransform::Hour.time_value(0), Some(0));
         assert_eq!(PartitionTransform::Day.time_value(0), Some(0));
         assert_eq!(PartitionTransform::Month.time_value(0), Some(0));
-        assert_eq!(PartitionTransform::Year.time_value(0), Some(0));
         // 1970-02-01T00:00:00Z (31 日)
         let february = 31 * 86_400_000;
         assert_eq!(PartitionTransform::Hour.time_value(february), Some(744));
         assert_eq!(PartitionTransform::Day.time_value(february), Some(31));
         assert_eq!(PartitionTransform::Month.time_value(february), Some(1));
         // 1971-01-01T00:00:00Z (365 日)
-        let year_1971 = 365 * 86_400_000;
-        assert_eq!(PartitionTransform::Year.time_value(year_1971), Some(1));
-        assert_eq!(PartitionTransform::Month.time_value(year_1971), Some(12));
+        let january_1971 = 365 * 86_400_000;
+        assert_eq!(PartitionTransform::Month.time_value(january_1971), Some(12));
         // 2000-03-01T00:00:00Z。うるう年の 2 月を挟んでも月がずれない
         let march_2000 = 11_017 * 86_400_000;
         assert_eq!(PartitionTransform::Day.time_value(march_2000), Some(11_017));
-        assert_eq!(PartitionTransform::Year.time_value(march_2000), Some(30));
         assert_eq!(PartitionTransform::Month.time_value(march_2000), Some(362));
         // identity transform は時刻を使わない
         assert_eq!(PartitionTransform::Identity.time_value(0), None);

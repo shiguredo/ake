@@ -1,7 +1,7 @@
 //! パーティションキーと、テーブルごとのパーティションの決め方を定義する。
 //!
 //! Ake は Iceberg の transform のうち、受け付けた時刻を使う時間 transform と、
-//! ユーザーのカラムを使う値 transform (`identity`、`bucket[N]`、`truncate[W]`、`void`) を
+//! ユーザーのカラムを使う値 transform (`identity`、`bucket[N]`、`void`) を
 //! 扱う。両者はパーティションの意味がまったく違うため、[`PartitionComponent`] で区別する。
 //! 時間 transform のキーはパーティションの開始時刻であり、値 transform のキーは
 //! transform を適用した結果である。
@@ -11,7 +11,7 @@
 //! それらを並べた複合キー ([`PartitionKey`]) でパーティションを識別する。
 //!
 //! 値 transform のソースは、identity transform では Int64 か String のカラムであり、
-//! bucket / truncate / void では Int64 のカラムである。String の identity transform の
+//! bucket / void では Int64 のカラムである。String の identity transform の
 //! キーは、値そのものではなく値の UTF-8 バイト列を URL-safe base64 で表したものである。
 //! 値 transform のソースのカラムは NULL を許容し、NULL の行は transform を適用せずに
 //! そのフィールドを NULL のコンポーネント ([`PartitionComponent::Null`]) にする。複合キーの
@@ -55,8 +55,6 @@ pub enum PartitionComponent {
     StringIdentity(String),
     /// bucket transform の値。`0` 以上 `N` 未満である。
     Bucket(u32),
-    /// truncate transform の Int64 値。幅で切り捨てた結果である。
-    Truncated(i64),
     /// void transform のキー。すべての行が 1 つのパーティションに入る。
     Void,
     /// 値 transform のソースのカラムが NULL である行のキー。
@@ -105,14 +103,6 @@ impl PartitionComponent {
         }
     }
 
-    /// truncate transform の値を返す。truncate transform ではないキーでは `None` を返す。
-    pub fn truncated_value(&self) -> Option<i64> {
-        match self {
-            Self::Truncated(value) => Some(*value),
-            _ => None,
-        }
-    }
-
     /// identity transform のキーかどうかを返す。
     ///
     /// Int64 と String のどちらのソースでも真になる。
@@ -149,9 +139,8 @@ impl PartitionComponent {
     /// 時間 transform では開始時刻の 10 進表記、identity transform では
     /// `i64_` に続く Int64 の two's complement の 16 桁 16 進表記、String の identity
     /// transform では `s_` に続く UTF-8 バイト列の URL-safe base64 (パディングなし) で
-    /// ある。bucket transform は `bucket_` に続く 10 進表記、truncate transform は
-    /// `trunc_` に続く 16 桁 16 進表記、void transform は `void`、NULL パーティションは
-    /// `null` である。どの表現も文字列から元の値へ一意に戻せる。
+    /// ある。bucket transform は `bucket_` に続く 10 進表記、void transform は `void`、
+    /// NULL パーティションは `null` である。どの表現も文字列から元の値へ一意に戻せる。
     pub(crate) fn directory_name(&self, typed_time: bool) -> String {
         match self {
             Self::TimeWindow(partition_start_ms) => {
@@ -168,7 +157,6 @@ impl PartitionComponent {
                 format!("s_{}", crate::base64url::encode(value.as_bytes()))
             }
             Self::Bucket(value) => format!("bucket_{value}"),
-            Self::Truncated(value) => format!("trunc_{:016x}", *value as u64),
             Self::Void => String::from("void"),
             Self::Null => String::from("null"),
         }
@@ -251,11 +239,6 @@ impl PartitionKey {
     /// bucket transform の値から、コンポーネント 1 つだけの複合キーを作る。
     pub fn bucket(value: u32) -> Self {
         Self::single(PartitionComponent::Bucket(value))
-    }
-
-    /// truncate transform の値から、コンポーネント 1 つだけの複合キーを作る。
-    pub fn truncated(value: i64) -> Self {
-        Self::single(PartitionComponent::Truncated(value))
     }
 
     /// void transform のコンポーネント 1 つだけの複合キーを作る。
@@ -355,14 +338,6 @@ impl PartitionKey {
     pub fn bucket_value(&self) -> Option<u32> {
         match self.components.as_slice() {
             [PartitionComponent::Bucket(value)] => Some(*value),
-            _ => None,
-        }
-    }
-
-    /// truncate transform の値を返す。単一フィールドのキーではない場合は `None`。
-    pub fn truncated_value(&self) -> Option<i64> {
-        match self.components.as_slice() {
-            [PartitionComponent::Truncated(value)] => Some(*value),
             _ => None,
         }
     }
@@ -574,16 +549,6 @@ pub(crate) fn bucket_value(value: i64, buckets: u32) -> u32 {
     (hash & 0x7fff_ffff) % buckets
 }
 
-/// Int64 の値を幅 `width` で切り捨てる。
-///
-/// 根拠: Apache Iceberg Table Spec の "Truncate Transform Details" 節。余りは常に正になる
-/// ため、負の値は小さい側へ切り捨てる。`i64::MIN` の近くでは数学的な結果が Int64 の範囲を
-/// 出るが、Iceberg の参照実装 (Java) と同じく 2 の補数で折り返す。
-pub(crate) fn truncate_value(value: i64, width: u32) -> i64 {
-    debug_assert!(width > 0, "never happens: truncate widths are positive");
-    value.wrapping_sub(value.rem_euclid(i64::from(width)))
-}
-
 /// パーティションの値を取り出すソース。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PartitionSource {
@@ -702,13 +667,6 @@ impl PartitionSpec {
         Self::user_column(column_index, PartitionTransform::Bucket(buckets))
     }
 
-    /// ユーザーのカラムの Int64 値を幅 W で切り捨てる spec を作る。
-    ///
-    /// NULL の行は切り捨てずに [`PartitionComponent::Null`] へ送る。
-    pub fn truncate(column_index: usize, width: u32) -> Self {
-        Self::user_column(column_index, PartitionTransform::Truncate(width))
-    }
-
     /// ユーザーのカラムの Int64 値をすべて 1 つのパーティションへ送る spec を作る。
     pub fn void(column_index: usize) -> Self {
         Self::user_column(column_index, PartitionTransform::Void)
@@ -781,7 +739,7 @@ mod tests {
 
     use super::{
         PartitionComponent, PartitionField, PartitionKey, PartitionSource, PartitionSpec,
-        PartitionSpecs, bucket_value, murmur3_x86_32, truncate_value,
+        PartitionSpecs, bucket_value, murmur3_x86_32,
     };
     use crate::iceberg::schema::PartitionTransform;
 
@@ -875,24 +833,10 @@ mod tests {
             PartitionKey::bucket(u32::MAX).directory_name(),
             "bucket_4294967295"
         );
-        assert_eq!(
-            PartitionKey::truncated(0).directory_name(),
-            "trunc_0000000000000000"
-        );
-        assert_eq!(
-            PartitionKey::truncated(-10).directory_name(),
-            "trunc_fffffffffffffff6"
-        );
-        assert_eq!(
-            PartitionKey::truncated(i64::MIN).directory_name(),
-            "trunc_8000000000000000"
-        );
         assert_eq!(PartitionKey::void().directory_name(), "void");
 
         assert_eq!(PartitionKey::bucket(3).bucket_value(), Some(3));
         assert_eq!(PartitionKey::bucket(3).identity_value(), None);
-        assert_eq!(PartitionKey::truncated(-10).truncated_value(), Some(-10));
-        assert_eq!(PartitionKey::truncated(-10).time_window(), None);
         assert!(PartitionKey::void().is_void());
         assert!(!PartitionKey::void().is_identity());
     }
@@ -910,7 +854,6 @@ mod tests {
         assert_eq!(PartitionKey::null().identity_value(), None);
         assert_eq!(PartitionKey::null().string_identity_value(), None);
         assert_eq!(PartitionKey::null().bucket_value(), None);
-        assert_eq!(PartitionKey::null().truncated_value(), None);
         assert!(!PartitionKey::void().is_null());
         assert_ne!(PartitionKey::null(), PartitionKey::void());
         // 値 transform のキーの中でも、NULL はどの値とも一致しない
@@ -918,7 +861,6 @@ mod tests {
             PartitionKey::identity(0),
             PartitionKey::string_identity(String::from("null")),
             PartitionKey::bucket(0),
-            PartitionKey::truncated(0),
             PartitionKey::time(0),
         ] {
             assert_ne!(
@@ -972,7 +914,6 @@ mod tests {
         assert_ne!(key, PartitionKey::identity(1));
         assert_eq!(key.time_window(), None);
         assert_eq!(key.bucket_value(), None);
-        assert_eq!(key.truncated_value(), None);
         assert!(!key.is_void());
     }
 
@@ -1127,25 +1068,6 @@ mod tests {
         }
     }
 
-    /// truncate は余りを正にしたうえで切り捨てるため、負の値は小さい側へ寄る。
-    #[test]
-    fn truncate_value_rounds_toward_negative_infinity() {
-        assert_eq!(truncate_value(0, 10), 0);
-        assert_eq!(truncate_value(1, 10), 0);
-        assert_eq!(truncate_value(9, 10), 0);
-        assert_eq!(truncate_value(10, 10), 10);
-        assert_eq!(truncate_value(11, 10), 10);
-        assert_eq!(truncate_value(-1, 10), -10);
-        assert_eq!(truncate_value(-9, 10), -10);
-        assert_eq!(truncate_value(-10, 10), -10);
-        assert_eq!(truncate_value(-11, 10), -20);
-        assert_eq!(truncate_value(1, 1), 1);
-        assert_eq!(truncate_value(-1, 1), -1);
-        assert_eq!(truncate_value(i64::MAX, 1), i64::MAX);
-        // i64::MIN の近くでは 2 の補数で折り返す
-        assert_eq!(truncate_value(i64::MIN, 10), i64::MAX - 1);
-    }
-
     /// 値 transform の spec は、transform を取り違えない。
     #[test]
     fn partition_spec_builds_value_transforms() {
@@ -1154,15 +1076,10 @@ mod tests {
             Some(PartitionTransform::Bucket(16))
         );
         assert_eq!(
-            PartitionSpec::truncate(0, 8).transform(),
-            Some(PartitionTransform::Truncate(8))
-        );
-        assert_eq!(
             PartitionSpec::void(0).transform(),
             Some(PartitionTransform::Void)
         );
         assert!(PartitionSpec::bucket(0, 16).uses_user_column());
-        assert!(PartitionSpec::truncate(0, 8).uses_user_column());
         assert!(PartitionSpec::void(0).uses_user_column());
         assert!(!PartitionSpec::time(PartitionTransform::Hour).uses_user_column());
         assert!(PartitionSpec::time(PartitionTransform::Hour).is_time());

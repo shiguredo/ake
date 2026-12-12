@@ -4232,8 +4232,8 @@ async function observeValueTable(
 }
 
 /**
- * bucket / truncate / void transform のパーティションを、DuckDB から読めることを確かめる
- * シナリオ
+ * Int64 の identity / bucket / void transform のパーティションを、DuckDB から読めることを
+ * 確かめるシナリオ
  *
  * Int64 のカラムに transform を適用した結果ごとにデータファイルを作り、DuckDB が
  * manifest の partition 値を int / long / null として読み、行数を数えられることを確かめる。
@@ -4249,9 +4249,9 @@ async function valueTransformsScenario(): Promise<Record<string, unknown>> {
       kinds: [34n, 0n, 34n, -1n, 100n],
     },
     {
-      table: "truncate_events",
-      partition: { column: "kind", transform: "truncate[10]" },
-      kinds: [1n, -1n, 10n, -10n, -11n],
+      table: "identity_events",
+      partition: { column: "kind", transform: "identity" },
+      kinds: [1n, -1n, 1n],
     },
     {
       table: "void_events",
@@ -4570,9 +4570,9 @@ async function compositePartitionScenario(): Promise<Record<string, unknown>> {
 /**
  * NULL を含む値 transform のパーティションを、DuckDB から読めることを確かめるシナリオ
  *
- * identity / bucket / truncate のソースに NULL の行を混ぜ、NULL の行だけのパーティションが
- * `p/null` のデータファイルになり、DuckDB が manifest の null の partition 値を読めることを
- * 確かめる。String の identity transform も含める。行数は NULL の行も含めて数えられる。
+ * identity / bucket のソースに NULL の行を混ぜ、NULL の行だけのパーティションが `p/null` の
+ * データファイルになり、DuckDB が manifest の null の partition 値を読めることを確かめる。
+ * String の identity transform も含める。行数は NULL の行も含めて数えられる。
  */
 async function nullPartitionScenario(): Promise<Record<string, unknown>> {
   const directory = newDirectory("null-partition");
@@ -4589,13 +4589,6 @@ async function nullPartitionScenario(): Promise<Record<string, unknown>> {
       partition: { column: "kind", transform: "bucket[16]" },
       // 34 の bucket は 3 である
       kinds: [34n, undefined, 34n, undefined],
-    },
-    {
-      table: "null_truncate_events",
-      schema: { id: "int32", kind: "int64?" },
-      partition: { column: "kind", transform: "truncate[10]" },
-      // -1 は幅 10 で小さい側へ切り捨てられて -10 になる
-      kinds: [-1n, undefined, -1n, undefined],
     },
     {
       table: "null_string_events",

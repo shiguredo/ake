@@ -235,8 +235,6 @@ export interface SegmentInfo {
   readonly partitionStringIdentity?: string;
   /** bucket transform のパーティションの値。bucket transform では無い場合 undefined */
   readonly partitionBucket?: number;
-  /** truncate transform のパーティションの値。truncate transform では無い場合 undefined */
-  readonly partitionTruncated?: bigint;
   /** void transform のパーティションであれば true */
   readonly partitionVoid?: boolean;
   /** 値 transform のソースが NULL である行のパーティションであれば true */
@@ -1030,9 +1028,6 @@ export class Store {
         }
         if (segment.partitionBucket !== undefined) {
           Object.assign(info, { partitionBucket: segment.partitionBucket });
-        }
-        if (segment.partitionTruncated !== undefined) {
-          Object.assign(info, { partitionTruncated: segment.partitionTruncated });
         }
         if (segment.partitionVoid !== undefined) {
           Object.assign(info, { partitionVoid: segment.partitionVoid });

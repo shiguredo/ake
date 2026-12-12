@@ -268,7 +268,7 @@ fn null_rows_only_null_their_own_component() {
 
 /// 値 transform だけを組み合わせた複合キーでも、フィールドごとのコンポーネントになる。
 ///
-/// bucket と truncate の組、identity と void の組を確かめる。void のフィールドは、NULL の
+/// bucket と identity の組、identity と void の組を確かめる。void のフィールドは、NULL の
 /// 行も含めたすべての行を同じコンポーネントへ送る。
 #[test]
 fn value_transforms_work_in_every_composite_field() {
@@ -280,12 +280,12 @@ fn value_transforms_work_in_every_composite_field() {
     .expect("スキーマは正しい");
     let spec = PartitionSpec::new(vec![
         PartitionField::user_column(0, PartitionTransform::Bucket(16)),
-        PartitionField::user_column(1, PartitionTransform::Truncate(10)),
+        PartitionField::user_column(1, PartitionTransform::Identity),
     ]);
     let table = engine
         .create_table_with_partition("events", schema, spec)
         .expect("複合キーのテーブルを作れる");
-    // 34 の bucket は 3 であり、-11 は truncate[10] で -20 になる
+    // 34 の bucket は 3 であり、値の identity は -11 と 9 で分かれる
     let batch = ColumnBatch::new(vec![
         Column::int64(vec![34, 34]),
         Column::int64(vec![-11, 9]),
@@ -297,10 +297,10 @@ fn value_transforms_work_in_every_composite_field() {
     assert_eq!(
         sealed_paths(&notifications(&mut engine)),
         vec![
-            "tables/events/p/bucket_3.trunc_0000000000000000/000000.parquet".to_string(),
-            "tables/events/p/bucket_3.trunc_ffffffffffffffec/000000.parquet".to_string(),
+            "tables/events/p/bucket_3.i64_0000000000000009/000000.parquet".to_string(),
+            "tables/events/p/bucket_3.i64_fffffffffffffff5/000000.parquet".to_string(),
         ],
-        "bucket と truncate の複合キーになっていない"
+        "bucket と identity の複合キーになっていない"
     );
 
     // identity と void の組では、void のフィールドが全行を同じコンポーネントへ送る

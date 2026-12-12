@@ -1,4 +1,4 @@
-//! bucket / truncate / void transform のパーティションを検証する。
+//! bucket / void transform のパーティションを検証する。
 //!
 //! ソースの Int64 カラムに transform を適用した結果ごとにバッチを分割し、結果ごとの
 //! セグメントへ追記する。保存パスは transform ごとに衝突しない表現になり、負の値も含めて
@@ -118,60 +118,6 @@ fn append_routes_rows_by_the_bucket_value() {
     assert_eq!(kinds_of(bucket_0), vec![100]);
 }
 
-/// truncate transform は、負の値も小さい側へ切り捨てて行を振り分ける。
-#[test]
-fn append_routes_rows_by_the_truncated_value() {
-    let (mut engine, mut storage) = ready_engine(EngineConfig::new());
-    let table = create_table(&mut engine, "events", PartitionSpec::truncate(0, 10));
-
-    engine
-        .append(table, &batch(&[1, -1, 10, -10, 11, -11]), 0)
-        .expect("追加できる");
-    engine.commit().expect("コミットできる");
-    storage.run(&mut engine);
-
-    let mut sealed = sealed_segments(&notifications(&mut engine));
-    sealed.sort();
-    assert_eq!(
-        sealed,
-        vec![
-            (
-                "tables/events/p/trunc_0000000000000000/000000.parquet".to_string(),
-                PartitionKey::truncated(0)
-            ),
-            (
-                "tables/events/p/trunc_000000000000000a/000000.parquet".to_string(),
-                PartitionKey::truncated(10)
-            ),
-            (
-                "tables/events/p/trunc_ffffffffffffffec/000000.parquet".to_string(),
-                PartitionKey::truncated(-20)
-            ),
-            (
-                "tables/events/p/trunc_fffffffffffffff6/000000.parquet".to_string(),
-                PartitionKey::truncated(-10)
-            ),
-        ],
-        "truncate した値ごとに、衝突しないパスのセグメントができる"
-    );
-
-    let zero = storage
-        .files
-        .get("tables/events/p/trunc_0000000000000000/000000.parquet")
-        .expect("0 のファイルがある");
-    assert_eq!(kinds_of(zero), vec![1]);
-    let minus_ten = storage
-        .files
-        .get("tables/events/p/trunc_fffffffffffffff6/000000.parquet")
-        .expect("-10 のファイルがある");
-    assert_eq!(kinds_of(minus_ten), vec![-1, -10]);
-    let minus_twenty = storage
-        .files
-        .get("tables/events/p/trunc_ffffffffffffffec/000000.parquet")
-        .expect("-20 のファイルがある");
-    assert_eq!(kinds_of(minus_twenty), vec![-11]);
-}
-
 /// void transform は、すべての行を 1 つのパーティションへ送る。
 #[test]
 fn append_sends_every_row_to_the_void_partition() {
@@ -199,12 +145,11 @@ fn append_sends_every_row_to_the_void_partition() {
     assert_eq!(kinds_of(bytes), vec![-5, 0, 7]);
 }
 
-/// bucket / truncate / void のパーティションへは、追記先を明示できない。
+/// bucket / void のパーティションへは、追記先を明示できない。
 #[test]
 fn explicit_partition_is_rejected_for_value_transforms() {
     for (name, partition) in [
         ("bucket", PartitionSpec::bucket(0, 16)),
-        ("truncate", PartitionSpec::truncate(0, 10)),
         ("void", PartitionSpec::void(0)),
     ] {
         let (mut engine, _storage) = ready_engine(EngineConfig::new());
@@ -227,7 +172,6 @@ fn value_transforms_are_rejected_with_retention() {
     };
     for (name, partition, transform) in [
         ("bucket", PartitionSpec::bucket(0, 16), "bucket[16]"),
-        ("truncate", PartitionSpec::truncate(0, 10), "truncate[10]"),
         ("void", PartitionSpec::void(0), "void"),
     ] {
         let (mut engine, _storage) = ready_engine(config.clone());
@@ -247,7 +191,7 @@ fn value_transforms_are_rejected_with_retention() {
     }
 }
 
-/// bucket の数と truncate の幅は、直接 spec を組み立てても 1 以上で上限以下に限る。
+/// bucket の数は、直接 spec を組み立てても 1 以上で上限以下に限る。
 #[test]
 fn transform_parameters_must_be_within_the_valid_range() {
     let (mut engine, _storage) = ready_engine(EngineConfig::new());
@@ -262,22 +206,11 @@ fn transform_parameters_must_be_within_the_valid_range() {
             "the bucket count must be positive",
         ),
         (
-            PartitionSpec::truncate(0, 0),
-            "the truncate width must be positive",
-        ),
-        (
             PartitionSpec::user_column(
                 0,
                 ake::iceberg::schema::PartitionTransform::Bucket(u32::MAX),
             ),
             "the bucket count exceeds the maximum",
-        ),
-        (
-            PartitionSpec::user_column(
-                0,
-                ake::iceberg::schema::PartitionTransform::Truncate(u32::MAX),
-            ),
-            "the truncate width exceeds the maximum",
         ),
     ] {
         assert_eq!(
@@ -292,9 +225,10 @@ fn transform_parameters_must_be_within_the_valid_range() {
 #[test]
 fn recovery_continues_the_sequence_of_each_value_partition() {
     let (mut engine, mut storage) = ready_engine(EngineConfig::new());
-    let table = create_table(&mut engine, "events", PartitionSpec::truncate(0, 10));
+    // 34 は bucket 3、100 は bucket 0 に入る
+    let table = create_table(&mut engine, "events", PartitionSpec::bucket(0, 16));
     engine
-        .append(table, &batch(&[1, -1]), 0)
+        .append(table, &batch(&[34, 100]), 0)
         .expect("追加できる");
     engine.commit().expect("コミットできる");
     storage.run(&mut engine);
@@ -305,9 +239,9 @@ fn recovery_continues_the_sequence_of_each_value_partition() {
     let mut engine = Engine::new(EngineConfig::new()).expect("設定は正しい");
     storage.run(&mut engine);
     let _ready = engine.poll_notification();
-    let table = create_table(&mut engine, "events", PartitionSpec::truncate(0, 10));
+    let table = create_table(&mut engine, "events", PartitionSpec::bucket(0, 16));
     engine
-        .append(table, &batch(&[2, -2]), 0)
+        .append(table, &batch(&[34, 100]), 0)
         .expect("追加できる");
     engine.commit().expect("コミットできる");
     storage.run(&mut engine);
@@ -317,11 +251,11 @@ fn recovery_continues_the_sequence_of_each_value_partition() {
         .map(|segment| segment.path.clone())
         .collect();
     assert!(
-        paths.contains(&"tables/events/p/trunc_0000000000000000/000001.parquet".to_string()),
+        paths.contains(&"tables/events/p/bucket_0/000001.parquet".to_string()),
         "復旧後の連番が続いていない: paths={paths:?}"
     );
     assert!(
-        paths.contains(&"tables/events/p/trunc_fffffffffffffff6/000001.parquet".to_string()),
+        paths.contains(&"tables/events/p/bucket_3/000001.parquet".to_string()),
         "復旧後の連番が続いていない: paths={paths:?}"
     );
 }
@@ -345,7 +279,7 @@ fn recovery_rejects_a_table_whose_value_transform_changed() {
     ])
     .expect("スキーマは正しい");
     assert_eq!(
-        engine.create_table_with_partition("events", schema, PartitionSpec::truncate(0, 10)),
+        engine.create_table_with_partition("events", schema, PartitionSpec::void(0)),
         Err(Error::PartitionKindMismatch {
             name: "events".to_string(),
         })

@@ -9,8 +9,8 @@ import { decodeBase64Url } from "./base64url.ts";
  * 時間 transform は開始時刻 (先頭に 0 を付けない 10 進数)、Int64 の identity transform は
  * `i64_` に続く Int64 の two's complement の 16 桁 16 進数、String の identity transform は
  * `s_` に続く UTF-8 の URL-safe base64 (パディングなし)、bucket transform は `bucket_` に
- * 続く 10 進数、truncate transform は `trunc_` に続く 16 桁 16 進数、void transform は
- * `void`、値 transform のソースが NULL である行は `null` である。
+ * 続く 10 進数、void transform は `void`、値 transform のソースが NULL である行は `null`
+ * である。
  *
  * 複数フィールドの spec では、各フィールドのコンポーネントを `.` で結合する。時間
  * transform のコンポーネントには、複合キーでは `t` の接頭辞を付ける (`t3600000.s_YWJj`)。
@@ -24,13 +24,12 @@ const SEALED_SEGMENT_PATTERN =
 
 /** コンポーネント 1 つの表現。複合キーのコンポーネントは、この形のどれかである */
 const COMPONENT_PATTERN =
-  /^(?:t(?:0|[1-9][0-9]{0,19})|i64_[0-9a-f]{16}|s_[A-Za-z0-9_-]*|bucket_(?:0|[1-9][0-9]{0,9})|trunc_[0-9a-f]{16}|void|null)$/u;
+  /^(?:t(?:0|[1-9][0-9]{0,19})|i64_[0-9a-f]{16}|s_[A-Za-z0-9_-]*|bucket_(?:0|[1-9][0-9]{0,9})|void|null)$/u;
 
 /** 単一フィールドの、各コンポーネントの表現 */
 const TIME_COMPONENT_PATTERN = /^(?:0|[1-9][0-9]{0,19})$/u;
 const IDENTITY_COMPONENT_PATTERN = /^i64_[0-9a-f]{16}$/u;
 const STRING_IDENTITY_COMPONENT_PATTERN = /^s_[A-Za-z0-9_-]*$/u;
-const TRUNCATED_COMPONENT_PATTERN = /^trunc_[0-9a-f]{16}$/u;
 const BUCKET_COMPONENT_PATTERN = /^bucket_(?:0|[1-9][0-9]{0,9})$/u;
 
 /** パスのコンポーネントの区切り */
@@ -42,7 +41,7 @@ const MAX_U64 = 18_446_744_073_709_551_615n;
 /** bucket の値の上限 */
 const MAX_U32 = 4_294_967_295n;
 
-/** identity / truncate transform の値の 16 進表記の桁数 */
+/** identity transform の値の 16 進表記の桁数 */
 const IDENTITY_DIGITS = 16;
 
 /** パーティションのフィールドの最大の数。Rust 側の `MAX_PARTITION_FIELDS` と同じ値である */
@@ -69,8 +68,6 @@ interface SegmentPartition {
   readonly partitionStringIdentity?: string;
   /** bucket transform のパーティションの値。bucket transform では無い */
   readonly partitionBucket?: number;
-  /** truncate transform のパーティションの値。truncate transform では無い */
-  readonly partitionTruncated?: bigint;
   /** void transform のパーティションかどうか */
   readonly partitionVoid?: boolean;
   /** 値 transform のソースが NULL である行のパーティションかどうか */
@@ -176,15 +173,6 @@ function parsePartitionName(table: string, name: string): SegmentPartition | und
       return;
     }
     return withSpec({ partitionStringIdentity: value });
-  }
-  if (TRUNCATED_COMPONENT_PATTERN.test(components)) {
-    const truncated = components.slice("trunc_".length);
-    const value = BigInt.asIntN(64, BigInt(`0x${truncated}`));
-    // 書き出した表現だけを受け付ける
-    if (BigInt.asUintN(64, value).toString(16).padStart(IDENTITY_DIGITS, "0") !== truncated) {
-      return;
-    }
-    return withSpec({ partitionTruncated: value });
   }
   if (BUCKET_COMPONENT_PATTERN.test(components)) {
     const bucket = components.slice("bucket_".length);

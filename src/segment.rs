@@ -70,13 +70,6 @@ impl SegmentInfo {
         self.partition.bucket_value()
     }
 
-    /// truncate transform のパーティションの値を返す。
-    ///
-    /// truncate transform ではないパーティションでは `None` を返す。
-    pub fn partition_truncated_value(&self) -> Option<i64> {
-        self.partition.truncated_value()
-    }
-
     /// void transform のパーティションかどうかを返す。
     pub fn partition_is_void(&self) -> bool {
         self.partition.is_void()

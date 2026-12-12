@@ -1,4 +1,4 @@
-// bucket / truncate / void transform のパーティションを、実際のエンジンが書いた Parquet から
+// bucket / void transform のパーティションを、実際のエンジンが書いた Parquet から
 // 確かめる。
 //
 // モックを使わず、エンジンに Int64 のカラムへ transform を適用した結果ごとのセグメントを
@@ -113,10 +113,6 @@ function partitionKeyOf(segment: ReturnType<EngineRunner["segments"]>[number]): 
   if (segment.partitionBucket !== undefined) {
     return `bucket_${segment.partitionBucket}`;
   }
-  if (segment.partitionTruncated !== undefined) {
-    const truncated = BigInt.asUintN(64, segment.partitionTruncated).toString(16);
-    return `trunc_${truncated.padStart(16, "0")}`;
-  }
   if (segment.partitionVoid === true) {
     return "void";
   }
@@ -146,9 +142,6 @@ function snapshotOf(storage: MemoryStorage, written: ReturnType<EngineRunner["se
     }
     if (segment.partitionBucket !== undefined) {
       Object.assign(info, { partitionBucket: segment.partitionBucket });
-    }
-    if (segment.partitionTruncated !== undefined) {
-      Object.assign(info, { partitionTruncated: segment.partitionTruncated });
     }
     if (segment.partitionVoid !== undefined) {
       Object.assign(info, { partitionVoid: segment.partitionVoid });
@@ -239,59 +232,6 @@ test("bucket transform は値ごとのパスでセグメントを書き、partit
   }
 });
 
-test("truncate transform は負の値を切り捨てたパスでセグメントを書き、partition spec を truncate[W] にする", async () => {
-  const partition = { column: "kind", transform: "truncate[10]" } as const;
-  const { runner, storage, written } = await writeValueTable(partition, [1n, -1n, 10n, -10n, -11n]);
-  try {
-    const sealed = written
-      .map((segment) => ({
-        path: segment.path,
-        truncated: segment.partitionTruncated,
-      }))
-      .toSorted((left, right) => left.path.localeCompare(right.path));
-    assert.deepEqual(sealed, [
-      {
-        path: "tables/events/p/trunc_0000000000000000/000000.parquet",
-        truncated: 0n,
-      },
-      {
-        path: "tables/events/p/trunc_000000000000000a/000000.parquet",
-        truncated: 10n,
-      },
-      {
-        path: "tables/events/p/trunc_ffffffffffffffec/000000.parquet",
-        truncated: -20n,
-      },
-      {
-        path: "tables/events/p/trunc_fffffffffffffff6/000000.parquet",
-        truncated: -10n,
-      },
-    ]);
-
-    const snapshot = snapshotOf(storage, written);
-    const built = await buildIcebergTable({
-      directory: DIRECTORY,
-      table: TABLE,
-      snapshot,
-      version: 1,
-      schema: { kind: "int64", value: "int64" },
-      partition,
-    });
-    const record = toIcebergCatalogRecord(built);
-    const spec = partitionSpecOfMetadata(record.metadataBytes);
-    assert.deepEqual(spec, [
-      {
-        sourceId: 1,
-        name: "kind_trunc",
-        transform: "truncate[10]",
-      },
-    ]);
-    assert.deepEqual(expectedPartitionSpec(partition, FIELDS), spec);
-  } finally {
-    await runner.close();
-  }
-});
-
 test("void transform はすべての行を 1 つのパーティションへ書き、partition spec を void にする", async () => {
   const partition = { column: "kind", transform: "void" } as const;
   const { runner, storage, written } = await writeValueTable(partition, [-5n, 0n, 7n]);
@@ -344,14 +284,6 @@ test("値 transform のパーティションを、負の値も含めてパスか
     table: "events",
     partitionBucket: 4_294_967_295,
   });
-  assert.deepEqual(
-    parseSealedSegmentPath("tables/events/p/trunc_fffffffffffffff6/000000.parquet"),
-    { table: "events", partitionTruncated: -10n },
-  );
-  assert.deepEqual(
-    parseSealedSegmentPath("tables/events/p/trunc_8000000000000000/000001.parquet"),
-    { table: "events", partitionTruncated: -9_223_372_036_854_775_808n },
-  );
   assert.deepEqual(parseSealedSegmentPath("tables/events/p/void/000000.parquet"), {
     table: "events",
     partitionVoid: true,
@@ -362,9 +294,9 @@ test("値 transform のパーティションを、負の値も含めてパスか
     "tables/events/p/bucket_00/000000.parquet",
     "tables/events/p/bucket_-1/000000.parquet",
     "tables/events/p/bucket_4294967296/000000.parquet",
-    // truncate は 16 桁の小文字 16 進数である
-    "tables/events/p/trunc_0/000000.parquet",
-    "tables/events/p/trunc_FFFFFFFFFFFFFFFF/000000.parquet",
+    // truncate transform は削除したため、そのパスの表現も受け付けない
+    "tables/events/p/trunc_0000000000000000/000000.parquet",
+    "tables/events/p/trunc_fffffffffffffff6/000000.parquet",
     // void は完全に一致する場合だけ受け付ける
     "tables/events/p/Void/000000.parquet",
     "tables/events/p/void_/000000.parquet",
@@ -377,15 +309,11 @@ test("値 transform の指定は、正の整数のパラメータと Int64 の�
   assert.deepEqual(normalizePartition({ column: "kind", transform: "bucket[16]" }), [
     { column: "kind", transform: "bucket[16]" },
   ]);
-  assert.deepEqual(normalizePartition({ column: "kind", transform: "truncate[8]" }), [
-    { column: "kind", transform: "truncate[8]" },
-  ]);
   assert.deepEqual(normalizePartition({ column: "kind", transform: "void" }), [
     { column: "kind", transform: "void" },
   ]);
   assert.equal(partitionFieldName({ column: "kind", transform: "identity" }), "kind");
   assert.equal(partitionFieldName({ column: "kind", transform: "bucket[16]" }), "kind_bucket");
-  assert.equal(partitionFieldName({ column: "kind", transform: "truncate[8]" }), "kind_trunc");
   assert.equal(partitionFieldName({ column: "kind", transform: "void" }), "kind_void");
 
   // パラメータは 1 以上で、先頭に 0 を付けない 10 進数だけを受け付ける
@@ -396,8 +324,11 @@ test("値 transform の指定は、正の整数のパラメータと Int64 の�
     "bucket[-1]",
     "bucket[1.5]",
     "bucket[4294967296]",
+    // year と truncate は対象外であり、transform として受け付けない
+    "year",
     "truncate[0]",
     "truncate[08]",
+    "truncate[8]",
     "truncate[2147483648]",
   ]) {
     assert.throws(
@@ -411,7 +342,7 @@ test("値 transform の指定は、正の整数のパラメータと Int64 の�
 
   // 値 transform にはソースのカラムが必要であり、Int64 でなければならない。
   // NULL を許容するカラムは受け付ける (NULL の行は NULL パーティションへ送る)
-  for (const transform of ["identity", "bucket[16]", "truncate[8]", "void"] as const) {
+  for (const transform of ["identity", "bucket[16]", "void"] as const) {
     assert.throws(
       () => {
         validatePartition({ transform }, FIELDS);

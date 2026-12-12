@@ -228,8 +228,6 @@ export interface SegmentInfo {
   readonly partitionStringIdentity?: string;
   /** bucket transform のパーティションの値。bucket transform では無い場合 undefined */
   readonly partitionBucket?: number;
-  /** truncate transform のパーティションの値。truncate transform では無い場合 undefined */
-  readonly partitionTruncated?: bigint;
   /** void transform のパーティションであれば true */
   readonly partitionVoid?: boolean;
   /** 値 transform のソースが NULL である行のパーティションであれば true */
@@ -808,7 +806,6 @@ export class AkeEngine {
         const partitionIdentity = engine.segmentPartitionIdentityValue(index);
         const partitionStringIdentity = engine.segmentPartitionStringIdentityValue(index);
         const partitionBucket = engine.segmentPartitionBucketValue(index);
-        const partitionTruncated = engine.segmentPartitionTruncatedValue(index);
         const partitionVoid = engine.segmentPartitionIsVoid(index);
         const partitionNull = engine.segmentPartitionIsNull(index);
         const path = engine.segmentPath(index);
@@ -826,7 +823,6 @@ export class AkeEngine {
           ...(partitionIdentity === undefined ? {} : { partitionIdentity }),
           ...(partitionStringIdentity === undefined ? {} : { partitionStringIdentity }),
           ...(partitionBucket === undefined ? {} : { partitionBucket }),
-          ...(partitionTruncated === undefined ? {} : { partitionTruncated }),
           ...(partitionVoid === undefined ? {} : { partitionVoid }),
           ...(partitionNull === undefined ? {} : { partitionNull }),
           sequence: engine.segmentSequence(index),

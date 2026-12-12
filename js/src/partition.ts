@@ -1,18 +1,18 @@
 // テーブルのパーティションの指定。
 //
-// Ake が扱うのは、受け付けた時刻の時間 transform (hour / day / month / year) と、
-// ユーザーのカラムの値を使う値 transform (identity / bucket[N] / truncate[W] / void) である。
+// Ake が扱うのは、受け付けた時刻の時間 transform (hour / day / month) と、
+// ユーザーのカラムの値を使う値 transform (identity / bucket[N] / void) である。
 // 時間 transform のソースは Ake が付ける合成の timestamp カラムだけである。値 transform の
-// ソースはユーザーのカラムであり、identity transform は Int64 と String、bucket / truncate /
-// void は Int64 だけを受け付ける。ソースのカラムは NULL を許容でき、NULL の行は transform を
-// 適用せずにそのフィールドを NULL のコンポーネント (`null`) にする。
+// ソースはユーザーのカラムであり、identity transform は Int64 と String、bucket / void は
+// Int64 だけを受け付ける。ソースのカラムは NULL を許容でき、NULL の行は transform を適用
+// せずにそのフィールドを NULL のコンポーネント (`null`) にする。
 //
 // パーティションは 1 つ以上のフィールドからなる。指定は 1 つだけでも、配列でもよい。
 // 配列の場合は、並び順のまま複数フィールドのパーティションになる。時間 transform の
 // フィールドは 1 つまでである。
 //
-// 根拠: Apache Iceberg Table Spec の "Partition Transforms" 節。bucket の N と truncate の W
-// は 32 bit の符号付き整数として扱う。仕様はバージョン付きだが、将来変更される可能性がある。
+// 根拠: Apache Iceberg Table Spec の "Partition Transforms" 節。bucket の N は 32 bit の
+// 符号付き整数として扱う。仕様はバージョン付きだが、将来変更される可能性がある。
 
 import type {
   FieldDefinition,
@@ -44,16 +44,16 @@ export interface PartitionHistory {
 }
 
 /** 時間 transform の名前 */
-const TIME_TRANSFORMS: readonly PartitionTransform[] = ["hour", "day", "month", "year"];
+const TIME_TRANSFORMS: readonly PartitionTransform[] = ["hour", "day", "month"];
 
-/** transform のパラメータ (N と W) の上限 */
+/** transform のパラメータ (N) の上限 */
 const MAX_TRANSFORM_PARAMETER = 2_147_483_647;
 
 /** パーティションのフィールドの最大の数。Rust 側の `MAX_PARTITION_FIELDS` と同じ値である */
 const MAX_PARTITION_FIELDS = 32;
 
 /** transform の名前から、パラメータを取り出すための正規表現 */
-const TRANSFORM_PARAMETER_PATTERN = /^(?<transform>bucket|truncate)\[(?<parameter>[^[\]]+)\]$/u;
+const TRANSFORM_PARAMETER_PATTERN = /^(?<transform>bucket)\[(?<parameter>[^[\]]+)\]$/u;
 
 /** 時間 transform かどうかを返す */
 export function isTimeTransform(transform: PartitionTransform): boolean {
@@ -142,7 +142,7 @@ function isTransformParameter(parameter: string | undefined): boolean {
  * パーティションの指定を、スキーマと突き合わせて検証する
  *
  * 値 transform のソースはユーザーのカラムでなければならない。identity transform は Int64 か
- * String のカラムを受け付け、bucket / truncate / void は Int64 のカラムだけを受け付ける。
+ * String のカラムを受け付け、bucket / void は Int64 のカラムだけを受け付ける。
  * NULL を許容するカラムも受け付ける (NULL の行は NULL のコンポーネントへ送る)。時間 transform
  * のソースは Ake が付ける合成カラムだけであるため、カラムを指定できない。時間 transform の
  * フィールドは 1 つまでであり、同じソースと transform の組を 2 回指定できない。
@@ -291,9 +291,6 @@ export function partitionFieldName(partition: PartitionDefinition): string {
   const match = TRANSFORM_PARAMETER_PATTERN.exec(partition.transform);
   if (match?.groups?.["transform"] === "bucket") {
     return `${column}_bucket`;
-  }
-  if (match?.groups?.["transform"] === "truncate") {
-    return `${column}_trunc`;
   }
   return column;
 }

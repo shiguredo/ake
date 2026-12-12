@@ -119,10 +119,6 @@ function partitionKeyOf(segment: ReturnType<EngineRunner["segments"]>[number]): 
   if (segment.partitionBucket !== undefined) {
     return `bucket_${segment.partitionBucket}`;
   }
-  if (segment.partitionTruncated !== undefined) {
-    const truncated = BigInt.asUintN(64, segment.partitionTruncated).toString(16);
-    return `trunc_${truncated.padStart(16, "0")}`;
-  }
   if (segment.partitionVoid === true) {
     return "void";
   }
@@ -159,9 +155,6 @@ function snapshotOf(storage: MemoryStorage, written: ReturnType<EngineRunner["se
     if (segment.partitionBucket !== undefined) {
       Object.assign(info, { partitionBucket: segment.partitionBucket });
     }
-    if (segment.partitionTruncated !== undefined) {
-      Object.assign(info, { partitionTruncated: segment.partitionTruncated });
-    }
     if (segment.partitionVoid !== undefined) {
       Object.assign(info, { partitionVoid: segment.partitionVoid });
     }
@@ -190,11 +183,11 @@ test("値 transform は NULL の行を p/null のパーティションへ書き�
   for (const [partition, kind, valuePath] of [
     // 34 の bucket は 3 である
     [{ column: "kind", transform: "bucket[16]" }, 34n, "tables/events/p/bucket_3/000000.parquet"],
-    // 20 は幅 10 で切り捨てても 20 のままである
+    // Int64 の identity transform は、値そのものを two's complement の 16 進数にする
     [
-      { column: "kind", transform: "truncate[10]" },
+      { column: "kind", transform: "identity" },
       20n,
-      "tables/events/p/trunc_0000000000000014/000000.parquet",
+      "tables/events/p/i64_0000000000000014/000000.parquet",
     ],
   ] as const) {
     const { runner, written } = await writeNullTable(FIELDS, partition, [

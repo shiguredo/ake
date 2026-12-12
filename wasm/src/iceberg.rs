@@ -962,7 +962,7 @@ fn parse_partition_definitions(
 /// パーティションの指定 1 つを、Iceberg の partition spec のフィールドにする。
 ///
 /// 値 transform のソースはユーザーのカラムでなければならない。identity transform は Int64 か
-/// String のカラムを受け付け、bucket / truncate / void は Int64 のカラムだけを受け付ける。
+/// String のカラムを受け付け、bucket / void は Int64 のカラムだけを受け付ける。
 /// NULL を許容するカラムも受け付ける (NULL の行は NULL パーティションへ送る)。時間 transform
 /// のソースは受け付けた時刻から作る合成カラムだけである。
 fn partition_field_of(

@@ -6,9 +6,8 @@
 //! two's complement の 16 桁 16 進表記 (`i64_ffffffffffffffff`)、String の identity
 //! transform では `s_` に続く UTF-8 バイト列の URL-safe base64 (パディングなし)
 //! (`s_44GC`、空文字列は `s_`) である。bucket transform は `bucket_` に続く 10 進表記
-//! (`bucket_3`)、truncate transform は `trunc_` に続く 16 桁の 16 進表記
-//! (`trunc_fffffffffffffff6`)、void transform は `void`、値 transform のソースが NULL で
-//! ある行のパーティションは `null` である。
+//! (`bucket_3`)、void transform は `void`、値 transform のソースが NULL である行の
+//! パーティションは `null` である。
 //!
 //! 複数フィールドの spec では、各フィールドのコンポーネントの名前を `.` で結合する。
 //! 時間 transform のコンポーネントには `t` の接頭辞を付け、コンポーネントの種類を
@@ -53,9 +52,6 @@ const STRING_IDENTITY_PREFIX: &str = "s_";
 
 /// bucket transform のパーティションのディレクトリ名の接頭辞。
 const BUCKET_PREFIX: &str = "bucket_";
-
-/// truncate transform のパーティションのディレクトリ名の接頭辞。
-const TRUNCATE_PREFIX: &str = "trunc_";
 
 /// void transform のパーティションのディレクトリ名。
 const VOID_COMPONENT: &str = "void";
@@ -150,28 +146,6 @@ fn parse_identity_value(component: &str) -> Option<i64> {
     Some(value)
 }
 
-/// truncate transform のパーティションのディレクトリ名を、Int64 の値として解釈する。
-///
-/// identity transform と同じく、常に 16 桁の小文字 16 進数であり、書き出した名前と一致する
-/// 場合だけ受け付ける。
-fn parse_truncated_value(component: &str) -> Option<i64> {
-    let digits = component.strip_prefix(TRUNCATE_PREFIX)?;
-    if digits.len() != IDENTITY_DIGITS
-        || !digits
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-    {
-        return None;
-    }
-    let value = u64::from_str_radix(digits, 16).ok()?;
-    let value = value as i64;
-    // 正規の表現だけを受け付ける
-    if PartitionComponent::Truncated(value).directory_name(false) != component {
-        return None;
-    }
-    Some(value)
-}
-
 /// String の identity transform のパーティションのディレクトリ名を、元の文字列として解釈する。
 ///
 /// `s_` に続く URL-safe base64 (パディングなし) を厳密に復号し、UTF-8 として読める場合だけ
@@ -215,8 +189,6 @@ fn parse_component(component: &str, typed_time: bool) -> Option<PartitionCompone
         PartitionComponent::Null
     } else if let Some(value) = parse_bucket_value(component) {
         PartitionComponent::Bucket(value)
-    } else if let Some(value) = parse_truncated_value(component) {
-        PartitionComponent::Truncated(value)
     } else if let Some(value) = parse_identity_value(component) {
         PartitionComponent::Identity(value)
     } else if let Some(value) = parse_string_identity_value(component) {
@@ -480,17 +452,12 @@ pub(crate) fn partition_matches_spec(
                 PartitionComponent::Bucket(_),
                 crate::iceberg::schema::PartitionTransform::Bucket(_),
             ) => true,
-            (
-                PartitionComponent::Truncated(_),
-                crate::iceberg::schema::PartitionTransform::Truncate(_),
-            ) => true,
             (PartitionComponent::Void, crate::iceberg::schema::PartitionTransform::Void) => true,
             // NULL のコンポーネントは、NULL を取り得る値 transform のキーである
             (PartitionComponent::Null, transform) => matches!(
                 transform,
                 crate::iceberg::schema::PartitionTransform::Identity
                     | crate::iceberg::schema::PartitionTransform::Bucket(_)
-                    | crate::iceberg::schema::PartitionTransform::Truncate(_)
             ),
             _ => false,
         })
@@ -599,17 +566,13 @@ mod tests {
         }
     }
 
-    /// bucket / truncate / void のパスも、値と往復する。
+    /// bucket / void のパスも、値と往復する。
     #[test]
     fn value_partition_paths_round_trip() {
         for (partition, component) in [
             (PartitionKey::bucket(0), "bucket_0"),
             (PartitionKey::bucket(3), "bucket_3"),
             (PartitionKey::bucket(u32::MAX), "bucket_4294967295"),
-            (PartitionKey::truncated(0), "trunc_0000000000000000"),
-            (PartitionKey::truncated(-10), "trunc_fffffffffffffff6"),
-            (PartitionKey::truncated(i64::MIN), "trunc_8000000000000000"),
-            (PartitionKey::truncated(i64::MAX), "trunc_7fffffffffffffff"),
             (PartitionKey::void(), "void"),
             (PartitionKey::null(), "null"),
         ] {
@@ -715,10 +678,10 @@ mod tests {
             ),
             (
                 PartitionKey::new(vec![
-                    PartitionComponent::Truncated(-10),
+                    PartitionComponent::Bucket(3),
                     PartitionComponent::Void,
                 ]),
-                "trunc_fffffffffffffff6.void",
+                "bucket_3.void",
             ),
             (
                 PartitionKey::new(vec![
@@ -1019,16 +982,6 @@ mod tests {
             parse_segment_path("tables/rtc_stats/p/bucket_4294967296/000000.parquet").is_none()
         );
         assert!(parse_segment_path("tables/rtc_stats/p/bucket_-1/000000.parquet").is_none());
-        // truncate のディレクトリ名は、16 桁の小文字 16 進数だけを受け付ける
-        assert!(parse_segment_path("tables/rtc_stats/p/trunc_0/000000.parquet").is_none());
-        assert!(
-            parse_segment_path("tables/rtc_stats/p/trunc_FFFFFFFFFFFFFFFF/000000.parquet")
-                .is_none()
-        );
-        assert!(
-            parse_segment_path("tables/rtc_stats/p/trunc_00000000000000000/000000.parquet")
-                .is_none()
-        );
         // void のディレクトリ名は、完全に一致する場合だけ受け付ける
         assert!(parse_segment_path("tables/rtc_stats/p/void/000000.parquet").is_some());
         assert!(parse_segment_path("tables/rtc_stats/p/Void/000000.parquet").is_none());

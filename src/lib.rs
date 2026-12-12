@@ -65,15 +65,14 @@
 //! tables/<テーブル名>/p/i64_<16 桁 16 進>/000000.parquet
 //! tables/<テーブル名>/p/s_<URL-safe base64>/000000.parquet
 //! tables/<テーブル名>/p/bucket_<値>/000000.parquet
-//! tables/<テーブル名>/p/trunc_<16 桁 16 進>/000000.parquet
 //! tables/<テーブル名>/p/void/000000.parquet
 //! tables/<テーブル名>/p/null/000000.parquet
 //! tables/<テーブル名>/p/t<epoch_ms>.s_<URL-safe base64>/000000.parquet
 //! ```
 //!
 //! 値 transform のパーティションは、transform の結果を衝突しない表現で表す。Int64 の
-//! identity transform と truncate は Int64 を two's complement の 16 桁 16 進数にし、
-//! 負の値も一意に戻せる。String の identity transform は `s_` に続く UTF-8 バイト列の
+//! identity transform は Int64 を two's complement の 16 桁 16 進数にし、負の値も一意に
+//! 戻せる。String の identity transform は `s_` に続く UTF-8 バイト列の
 //! URL-safe base64 (パディングなし) であり、Unicode と空文字列も一意に表現できる。
 //! bucket は `bucket_` に続く 10 進数、void は `void`、値 transform のソースが NULL の行は
 //! `null` である。複数フィールドの spec では、各フィールドのコンポーネントを `.` で結合し、

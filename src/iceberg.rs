@@ -954,9 +954,8 @@ impl PartitionSummaries {
 ///
 /// 戻り値は partition spec のフィールドの並び順であり、フィールドの数と同じ数だけ並ぶ。
 /// transform とキーの種類が合わない場合と、コンポーネントの数がフィールドの数と違う場合は
-/// `None` を返す。時間 transform と bucket transform は `int`、Int64 の identity transform と
-/// truncate transform は `long`、String の identity transform は `string`、void transform は
-/// null になる。
+/// `None` を返す。時間 transform と bucket transform は `int`、Int64 の identity transform は
+/// `long`、String の identity transform は `string`、void transform は null になる。
 fn data_partition_values(
     partition: &schema::PartitionSpec,
     key: &PartitionKey,
@@ -998,11 +997,6 @@ fn data_partition_value(
                 return None;
             }
             PartitionValue::Int(i64::from(*value))
-        }
-        (schema::PartitionTransform::Truncate(_), PartitionComponent::Truncated(value)) => {
-            // 切り捨てた値は、Int64 の範囲の端では 2 の補数で折り返すため、幅との関係を
-            // パスだけからは確かめられない。パスは復旧で作ったものだけを受け付ける
-            PartitionValue::Long(*value)
         }
         (schema::PartitionTransform::Void, PartitionComponent::Void) => PartitionValue::Void,
         (transform, PartitionComponent::TimeWindow(partition_start_ms)) if transform.is_time() => {
@@ -2411,69 +2405,6 @@ mod deletion_snapshot_tests {
             "4 バイトの int の境界ではない"
         );
         assert_partition_transform(&artifacts.metadata, (2, "bucket[16]", "kind_bucket"));
-    }
-
-    /// truncate transform のスナップショットは、long の partition spec と 8 バイトの境界を持つ。
-    #[test]
-    fn build_snapshot_writes_a_truncate_partition_spec() {
-        let sync = [[0x33_u8; 16]; 2];
-        let fields = [
-            Field::new("id", DataType::Int32),
-            Field::new("kind", DataType::Int64),
-        ];
-        let files = [
-            file(
-                "tables/events/p/trunc_fffffffffffffff6/000000.parquet",
-                2,
-                None,
-                false,
-            ),
-            file(
-                "tables/events/p/trunc_0000000000000000/000000.parquet",
-                3,
-                None,
-                false,
-            ),
-        ];
-        let artifacts = build_snapshot(&SnapshotInput {
-            store_path: "opfs://ake",
-            table: "events",
-            table_uuid: "00000000-0000-4000-8000-000000000000",
-            snapshot_id: 100,
-            parent_snapshot_id: None,
-            version: 1,
-            timestamp_ms: 1_700_000_000_000,
-            fields: &fields,
-            operation: Operation::Append,
-            partitions: &[crate::iceberg::schema::PartitionSpec::truncate(
-                2, "kind", 10,
-            )],
-            default_spec_id: 0,
-            next_row_id: 0,
-            files: &files,
-            replaced: super::FileTotals::default(),
-            delete_files: &[],
-            history: &[],
-            metadata_log: &[],
-            previous_manifests: &[],
-            properties: &[],
-            sync_markers: sync,
-        })
-        .expect("truncate transform のスナップショットを作れる");
-
-        let bounds = first_bounds(&artifacts.manifest_entries[0])
-            .cloned()
-            .expect("パーティションの境界がある");
-        assert_eq!(
-            (bounds.minimum_i64(), bounds.maximum_i64()),
-            (Some(-10), Some(0))
-        );
-        assert_eq!(
-            bounds.kind(),
-            crate::iceberg::manifest::PartitionValueKind::Long,
-            "8 バイトの long の境界ではない"
-        );
-        assert_partition_transform(&artifacts.metadata, (2, "truncate[10]", "kind_trunc"));
     }
 
     /// void transform のスナップショットは、境界を持たず contains_null を真にする。

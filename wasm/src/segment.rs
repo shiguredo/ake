@@ -105,16 +105,6 @@ impl Engine {
             .and_then(|segment| segment.partition_bucket_value())
     }
 
-    /// 確定済みのセグメントの truncate transform のパーティションの値を返す。
-    ///
-    /// truncate transform ではないパーティション、および添字が範囲外の場合は `undefined` を
-    /// 返す。
-    #[wasm_bindgen(js_name = segmentPartitionTruncatedValue)]
-    pub fn segment_partition_truncated_value(&self, index: usize) -> Option<i64> {
-        self.segment(index)
-            .and_then(|segment| segment.partition_truncated_value())
-    }
-
     /// 確定済みのセグメントが void transform のパーティションに属するかを返す。
     ///
     /// void transform ではないパーティション、および添字が範囲外の場合は `undefined` を

@@ -36,12 +36,6 @@ const DEMO_TABLES: readonly {
     // 34 の bucket は 4 つのうちの 3 である
     kinds: [34n, undefined, 34n, undefined],
   },
-  {
-    table: "truncate",
-    partition: { column: "kind", transform: "truncate[10]" },
-    // -1 は幅 10 で小さい側へ切り捨てられて -10 になる
-    kinds: [-1n, undefined, -1n, undefined],
-  },
 ];
 
 /** デモの結果の 1 行 */

@@ -192,7 +192,7 @@ fn null_only_batch_opens_the_null_partition() {
         &mut engine,
         "events",
         int64_schema(),
-        PartitionSpec::truncate(0, 10),
+        PartitionSpec::bucket(0, 16),
     );
     engine
         .append(table, &int64_batch(&[None, None, None]), 0)
@@ -271,60 +271,52 @@ fn string_identity_routes_null_rows_to_the_null_partition() {
     assert_eq!(strings_of(bytes), (vec![String::new()], Some(vec![true])));
 }
 
-/// bucket と truncate の transform でも、NULL の行は NULL パーティションへ送る。
+/// bucket transform でも、NULL の行は NULL パーティションへ送る。
 #[test]
-fn bucket_and_truncate_route_null_rows_to_the_null_partition() {
-    for (name, partition, kind, value_path) in [
-        (
-            "buckets",
-            PartitionSpec::bucket(0, 16),
-            // 34 の bucket は 3 である
-            34,
-            "tables/buckets/p/bucket_3/000000.parquet",
-        ),
-        (
-            "truncated",
-            PartitionSpec::truncate(0, 10),
-            // 20 は幅 10 で切り捨てても 20 のままである
-            20,
-            "tables/truncated/p/trunc_0000000000000014/000000.parquet",
-        ),
-    ] {
-        let (mut engine, mut storage) = ready_engine(EngineConfig::new());
-        let table = create_table(&mut engine, name, int64_schema(), partition);
-        engine
-            .append(table, &int64_batch(&[Some(kind), None, Some(kind)]), 0)
-            .expect("追加できる");
-        engine.commit().expect("コミットできる");
-        storage.run(&mut engine);
+fn bucket_routes_null_rows_to_the_null_partition() {
+    let (mut engine, mut storage) = ready_engine(EngineConfig::new());
+    let table = create_table(
+        &mut engine,
+        "buckets",
+        int64_schema(),
+        PartitionSpec::bucket(0, 16),
+    );
+    // 34 の bucket は 3 である
+    engine
+        .append(table, &int64_batch(&[Some(34), None, Some(34)]), 0)
+        .expect("追加できる");
+    engine.commit().expect("コミットできる");
+    storage.run(&mut engine);
 
-        let mut sealed = sealed_segments(&notifications(&mut engine));
-        sealed.sort();
-        assert_eq!(
-            sealed.len(),
-            2,
-            "transform の結果のパーティションと NULL パーティションに分かれなかった: table={name}"
-        );
-        // 並び順はパスに依存するため、どちらのパーティションも含まれることを確かめる
-        assert!(
-            sealed
-                .iter()
-                .any(|(path, key)| path == value_path && *key != PartitionKey::null()),
-            "transform の結果のパーティションが無い: table={name}, sealed={sealed:?}"
-        );
-        assert!(
-            sealed.iter().any(|(path, key)| {
-                *path == format!("tables/{name}/p/null/000000.parquet")
-                    && *key == PartitionKey::null()
-            }),
-            "NULL パーティションが無い: table={name}, sealed={sealed:?}"
-        );
-        let bytes = storage
-            .files
-            .get(&format!("tables/{name}/p/null/000000.parquet"))
-            .expect("NULL パーティションのファイルがある");
-        assert_eq!(rows_of(bytes), (vec![1], Some(vec![false])));
-    }
+    let mut sealed = sealed_segments(&notifications(&mut engine));
+    sealed.sort();
+    assert_eq!(
+        sealed,
+        vec![
+            (
+                "tables/buckets/p/bucket_3/000000.parquet".to_string(),
+                PartitionKey::bucket(3)
+            ),
+            (
+                "tables/buckets/p/null/000000.parquet".to_string(),
+                PartitionKey::null()
+            ),
+        ],
+        "bucket の値のパーティションと NULL パーティションに分かれなかった"
+    );
+
+    // transform の結果のパーティションには NULL 以外の行だけが入る
+    let bytes = storage
+        .files
+        .get("tables/buckets/p/bucket_3/000000.parquet")
+        .expect("bucket 3 のファイルがある");
+    assert_eq!(rows_of(bytes), (vec![0, 2], Some(vec![true, true])));
+    // NULL パーティションには NULL の行だけが入る
+    let bytes = storage
+        .files
+        .get("tables/buckets/p/null/000000.parquet")
+        .expect("NULL パーティションのファイルがある");
+    assert_eq!(rows_of(bytes), (vec![1], Some(vec![false])));
 }
 
 /// void transform は NULL の行も含めて、すべての行を 1 つのパーティションへ送る。
@@ -477,7 +469,7 @@ fn null_partition_is_not_a_time_partition() {
         &mut engine,
         "events",
         int64_schema(),
-        PartitionSpec::truncate(0, 10),
+        PartitionSpec::bucket(0, 16),
     );
     engine
         .append(table, &int64_batch(&[None]), 0)

@@ -122,7 +122,7 @@ pub enum Error {
     },
     /// 値 transform のソースに指定したカラムが Int64 ではない。
     ///
-    /// 値 transform のうち bucket / truncate / void は Int64 のカラムだけを扱う。
+    /// 値 transform のうち bucket / void は Int64 のカラムだけを扱う。
     PartitionSourceNotInt64 {
         /// ソースに指定したカラムの名前。
         name: String,
@@ -143,8 +143,7 @@ pub enum Error {
     },
     /// identity 以外の値 transform のパーティションを、保持期間つきのストアで作ろうとした。
     ///
-    /// bucket / truncate / void のパーティションは受け付けた時刻を持たないため、
-    /// 期限切れにできない。
+    /// bucket / void のパーティションは受け付けた時刻を持たないため、期限切れにできない。
     ValuePartitionWithRetention {
         /// 作ろうとしたテーブルの名前。
         name: String,
