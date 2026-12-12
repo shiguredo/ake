@@ -35,6 +35,12 @@ pub(crate) const COMPONENT_SEPARATOR: char = '.';
 /// フィールドのときはコンポーネントの種類を明示する。
 pub(crate) const TIME_COMPONENT_PREFIX: &str = "t";
 
+/// パーティションのディレクトリ名に付ける、spec ID の接頭辞。
+///
+/// spec 0 は既存の保存パスとの互換性のために接頭辞を付けない。spec 1 以降は
+/// `v<specId>_` を付けたうえで、コンポーネントの名前を続ける。既存のどのコンポーネントの
+/// 表現も `v` で始まらないため、接頭辞の有無で spec ID を一意に切り分けられる。
+pub(crate) const SPEC_ID_PREFIX: char = 'v';
 /// パーティションキーの 1 つのコンポーネント。
 ///
 /// 複合キーの中では、フィールドの並び順のままこの値が並ぶ。String の identity transform の
@@ -178,6 +184,12 @@ impl PartitionComponent {
 /// `Copy` ではない。パーティションキーを何度も使う箇所では、必要なときだけ複写する。
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct PartitionKey {
+    /// このキーを作った partition spec の ID。
+    ///
+    /// spec を変えると、同じコンポーネントの並びでも別のパーティションとして扱う。spec ID を
+    /// キーに含めることで、連番・開いているセグメント・コンパクションの対象が spec ごとに
+    /// 自然に分かれる。
+    spec_id: u32,
     /// フィールドの並び順のまま並ぶコンポーネント。空にはならない。
     components: Vec<PartitionComponent>,
 }
@@ -185,13 +197,23 @@ pub struct PartitionKey {
 impl PartitionKey {
     /// コンポーネントの並びから複合キーを作る。
     ///
-    /// コンポーネントは 1 つ以上でなければならない。
+    /// spec ID は 0 になる。コンポーネントは 1 つ以上でなければならない。
     pub fn new(components: Vec<PartitionComponent>) -> Self {
+        Self::in_spec(0, components)
+    }
+
+    /// 指定した spec ID の複合キーを、コンポーネントの並びから作る。
+    ///
+    /// コンポーネントは 1 つ以上でなければならない。
+    pub fn in_spec(spec_id: u32, components: Vec<PartitionComponent>) -> Self {
         debug_assert!(
             !components.is_empty(),
             "never happens: a partition key has at least one component"
         );
-        Self { components }
+        Self {
+            spec_id,
+            components,
+        }
     }
 
     /// コンポーネント 1 つだけの複合キーを作る。
@@ -199,11 +221,21 @@ impl PartitionKey {
         Self::new(alloc::vec![component])
     }
 
+    /// 指定した spec ID の、コンポーネント 1 つだけの複合キーを作る。
+    pub fn single_in_spec(spec_id: u32, component: PartitionComponent) -> Self {
+        Self::in_spec(spec_id, alloc::vec![component])
+    }
+
     /// 時間 transform の開始時刻から、コンポーネント 1 つだけの複合キーを作る。
     ///
     /// 単一フィールドの時間 transform で使う。既存の保存パスとの互換性のために用意する。
     pub fn time(partition_start_ms: u64) -> Self {
         Self::single(PartitionComponent::TimeWindow(partition_start_ms))
+    }
+
+    /// 指定した spec ID の、時間 transform の開始時刻から複合キーを作る。
+    pub fn time_in_spec(spec_id: u32, partition_start_ms: u64) -> Self {
+        Self::single_in_spec(spec_id, PartitionComponent::TimeWindow(partition_start_ms))
     }
 
     /// identity transform の Int64 値から、コンポーネント 1 つだけの複合キーを作る。
@@ -239,6 +271,19 @@ impl PartitionKey {
     /// コンポーネントの並びを返す。
     pub fn components(&self) -> &[PartitionComponent] {
         &self.components
+    }
+
+    /// このキーを作った partition spec の ID を返す。
+    pub fn spec_id(&self) -> u32 {
+        self.spec_id
+    }
+
+    /// 同じコンポーネントの並びのまま、spec ID だけを変えたキーを作る。
+    pub fn with_spec_id(&self, spec_id: u32) -> Self {
+        Self {
+            spec_id,
+            components: self.components.clone(),
+        }
     }
 
     /// コンポーネントの数を返す。
@@ -357,18 +402,105 @@ impl PartitionKey {
     /// パスと同じ表現になる)。複数フィールドの spec では、各コンポーネントの名前を
     /// [`COMPONENT_SEPARATOR`] で結合する。時間 transform のコンポーネントには `t` の
     /// 接頭辞を付け、コンポーネントの種類を明示する。
+    ///
+    /// spec 1 以降は、名前の先頭に `v<specId>_` を付ける。spec 0 は既存の保存パスとの
+    /// 互換性のために付けない。
     pub(crate) fn directory_name(&self) -> String {
-        if let [component] = self.components.as_slice() {
-            return component.directory_name(false);
-        }
-        let mut name = String::new();
-        for (index, component) in self.components.iter().enumerate() {
-            if index > 0 {
-                name.push(COMPONENT_SEPARATOR);
+        let name = if let [component] = self.components.as_slice() {
+            component.directory_name(false)
+        } else {
+            let mut name = String::new();
+            for (index, component) in self.components.iter().enumerate() {
+                if index > 0 {
+                    name.push(COMPONENT_SEPARATOR);
+                }
+                name.push_str(&component.directory_name(true));
             }
-            name.push_str(&component.directory_name(true));
+            name
+        };
+        if self.spec_id == 0 {
+            name
+        } else {
+            format!("{SPEC_ID_PREFIX}{}_{name}", self.spec_id)
         }
-        name
+    }
+}
+
+/// テーブルの partition spec の履歴と、現在の spec ID。
+///
+/// spec ID は履歴の添字であり 0 から連番である。既存のストアは spec 0 だけの履歴として
+/// 扱う。新しい spec は履歴の末尾へ追加するだけで、過去の spec とその ID は変えない。
+/// 古いデータファイルは作成時の spec ID のまま読める。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PartitionSpecs {
+    /// spec ID の昇順に並ぶ履歴。空にはならない。
+    specs: Vec<PartitionSpec>,
+    /// 新しい書き込みに使う spec の ID。`specs` の添字である。
+    current_spec_id: u32,
+}
+
+impl PartitionSpecs {
+    /// spec 1 つだけの履歴を作る。spec ID は 0 になる。
+    pub fn single(partition: PartitionSpec) -> Self {
+        Self {
+            specs: alloc::vec![partition],
+            current_spec_id: 0,
+        }
+    }
+
+    /// spec の履歴と現在の spec ID から作る。
+    ///
+    /// 履歴が空の場合と、現在の spec ID が履歴の範囲外の場合は `None` を返す。
+    pub fn new(specs: Vec<PartitionSpec>, current_spec_id: u32) -> Option<Self> {
+        if specs.is_empty() || usize::try_from(current_spec_id).ok()? >= specs.len() {
+            return None;
+        }
+        Some(Self {
+            specs,
+            current_spec_id,
+        })
+    }
+
+    /// spec の履歴を spec ID の昇順で返す。
+    pub fn specs(&self) -> &[PartitionSpec] {
+        &self.specs
+    }
+
+    /// 現在の spec を返す。
+    pub fn current(&self) -> &PartitionSpec {
+        &self.specs[usize::try_from(self.current_spec_id)
+            .expect("never fails: the current spec id is an index of the history")]
+    }
+
+    /// 現在の spec ID を返す。
+    pub fn current_spec_id(&self) -> u32 {
+        self.current_spec_id
+    }
+
+    /// 指定した ID の spec を返す。履歴に無い場合は `None` を返す。
+    pub fn get(&self, spec_id: u32) -> Option<&PartitionSpec> {
+        self.specs.get(usize::try_from(spec_id).ok()?)
+    }
+
+    /// 履歴の数を返す。
+    pub fn len(&self) -> usize {
+        self.specs.len()
+    }
+
+    /// 履歴が空かどうかを返す。
+    ///
+    /// spec の履歴は 1 つ以上あるため、常に `false` である。
+    pub fn is_empty(&self) -> bool {
+        self.specs.is_empty()
+    }
+
+    /// 新しい spec を履歴の末尾へ追加し、現在の spec にする。追加した spec ID を返す。
+    pub fn push(&mut self, partition: PartitionSpec) -> u32 {
+        let spec_id = u32::try_from(self.specs.len())
+            .expect("never fails: the number of partition specs fits in u32");
+        self.specs.push(partition);
+        self.current_spec_id = spec_id;
+        spec_id
     }
 }
 
@@ -645,10 +777,11 @@ impl PartitionSpec {
 mod tests {
     use alloc::string::String;
     use alloc::vec;
+    use alloc::vec::Vec;
 
     use super::{
         PartitionComponent, PartitionField, PartitionKey, PartitionSource, PartitionSpec,
-        bucket_value, murmur3_x86_32, truncate_value,
+        PartitionSpecs, bucket_value, murmur3_x86_32, truncate_value,
     };
     use crate::iceberg::schema::PartitionTransform;
 
@@ -890,6 +1023,71 @@ mod tests {
         // 名前もコンポーネントの並びのとおりになる
         assert_eq!(left.directory_name(), "bucket_1.i64_0000000000000002");
         assert_eq!(right.directory_name(), "i64_0000000000000002.bucket_1");
+    }
+
+    /// spec ID は保存パスの接頭辞になり、spec 0 だけは既存の形を保つ。
+    #[test]
+    fn partition_key_carries_the_spec_id_in_the_directory_name() {
+        // spec 0 は既存の保存パスと同じ表現である
+        assert_eq!(PartitionKey::time(3_600_000).spec_id(), 0);
+        assert_eq!(PartitionKey::time(3_600_000).directory_name(), "3600000");
+        // spec 1 以降は `v<specId>_` の接頭辞が付く
+        assert_eq!(PartitionKey::time_in_spec(1, 3_600_000).spec_id(), 1);
+        assert_eq!(
+            PartitionKey::time_in_spec(1, 3_600_000).directory_name(),
+            "v1_3600000"
+        );
+        assert_eq!(
+            PartitionKey::time_in_spec(42, 3_600_000).directory_name(),
+            "v42_3600000"
+        );
+        // 複合キーでも、接頭辞の後ろに型付きのコンポーネントが続く
+        let composite = PartitionKey::in_spec(
+            2,
+            vec![
+                PartitionComponent::TimeWindow(0),
+                PartitionComponent::StringIdentity(String::from("abc")),
+            ],
+        );
+        assert_eq!(composite.directory_name(), "v2_t0.s_YWJj");
+        // spec ID が違えば、同じコンポーネントの並びでも別のキーになる
+        assert_ne!(
+            PartitionKey::time_in_spec(0, 0),
+            PartitionKey::time_in_spec(1, 0)
+        );
+        let rekeyed = PartitionKey::time_in_spec(0, 0).with_spec_id(3);
+        assert_eq!(rekeyed.spec_id(), 3);
+        assert_eq!(rekeyed.components(), PartitionKey::time(0).components());
+    }
+
+    /// spec の履歴は spec ID の昇順を保ち、追加した spec が現在の spec になる。
+    #[test]
+    fn partition_specs_track_the_history_and_current_spec() {
+        let hourly = PartitionSpec::time(PartitionTransform::Hour);
+        let by_kind = PartitionSpec::identity(1);
+        let mut specs = PartitionSpecs::single(hourly.clone());
+        assert_eq!(specs.len(), 1);
+        assert!(!specs.is_empty());
+        assert_eq!(specs.current_spec_id(), 0);
+        assert_eq!(specs.current(), &hourly);
+        assert_eq!(specs.get(0), Some(&hourly));
+        assert_eq!(specs.get(1), None);
+
+        // 追加した spec の ID は履歴の末尾の添字であり、現在の spec になる
+        let spec_id = specs.push(by_kind.clone());
+        assert_eq!(spec_id, 1);
+        assert_eq!(specs.current_spec_id(), 1);
+        assert_eq!(specs.current(), &by_kind);
+        assert_eq!(specs.specs(), &[hourly.clone(), by_kind.clone()]);
+
+        // 履歴と現在の spec ID から作り直せる
+        let restored =
+            PartitionSpecs::new(vec![hourly.clone(), by_kind.clone()], 0).expect("履歴を作れる");
+        assert_eq!(restored.current_spec_id(), 0);
+        assert_eq!(restored.current(), &hourly);
+        // 履歴が空の場合と、現在の spec ID が範囲外の場合は作れない
+        assert!(PartitionSpecs::new(Vec::new(), 0).is_none());
+        assert!(PartitionSpecs::new(vec![hourly], 1).is_none());
     }
 
     /// bucket は仕様の例と同じ Murmur3 x86 32 bit のハッシュを使う。

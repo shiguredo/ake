@@ -31,7 +31,7 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
 use crate::avro::{AvroBuffer, ObjectContainerFile, write_object_container_file};
-use crate::iceberg::schema::{PARTITION_FIELD_ID, PartitionSpec, partition_fields_json};
+use crate::iceberg::schema::{PartitionSpec, partition_fields_json_with_offset};
 
 /// manifest list の Avro スキーマ。
 ///
@@ -328,6 +328,8 @@ pub(crate) struct ManifestDataFile<'a> {
 pub(crate) struct ManifestListEntry<'a> {
     /// 0 はデータ、1 は削除ベクター。
     pub(crate) content: i32,
+    /// この manifest が使う partition spec の ID。
+    pub(crate) partition_spec_id: i32,
     /// manifest の場所。
     pub(crate) manifest_path: &'a str,
     /// manifest のバイト数。
@@ -605,7 +607,7 @@ fn write_manifest_entry(file: &ManifestDataFile<'_>, partition: &PartitionSpec) 
 /// フィールド ID・transform の値の型に差し替える。値 transform は NULL のパーティションを
 /// 表せるように `["null", ...]` の union にする。名前は JSON の文字列として正しく引用符を
 /// 外す必要があるため、nojson で組み立てる。
-fn manifest_entry_schema(partition: &PartitionSpec) -> String {
+fn manifest_entry_schema(partition: &PartitionSpec, first_partition_field_id: i32) -> String {
     // 固定のスキーマにある、時間 transform 1 つの partition のタプル
     const PARTITION_TUPLE: &str =
         r#"[{"name":"_ake_partition_start","type":"int","field-id":1000}]"#;
@@ -623,7 +625,7 @@ fn manifest_entry_schema(partition: &PartitionSpec) -> String {
             // void transform は値を持たない
             PartitionValueKind::Void => "long",
         };
-        let field_id = PARTITION_FIELD_ID
+        let field_id = first_partition_field_id
             + i32::try_from(index).expect("never fails: a partition spec has few fields");
         if field.partition_field_is_nullable() {
             fields.push_str(&format!(
@@ -643,28 +645,46 @@ fn manifest_entry_schema(partition: &PartitionSpec) -> String {
     MANIFEST_ENTRY_SCHEMA.replacen(PARTITION_TUPLE, &fields, 1)
 }
 
+/// manifest を書くときの partition spec と、その spec の ID・field ID の開始位置。
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct PartitionSpecHeader<'a> {
+    /// manifest が使う partition spec。
+    pub(crate) spec: &'a PartitionSpec,
+    /// この spec の履歴での ID。
+    pub(crate) spec_id: i32,
+    /// この spec の最初のパーティションのフィールドの field ID。
+    ///
+    /// field ID はテーブル全体で一意でなければならないため、履歴の前の spec のフィールドの
+    /// 数だけ進めた値を使う。
+    pub(crate) first_field_id: i32,
+}
+
 /// manifest を組み立てる。
 ///
 /// `partition` は partition spec である。`partition-spec` の fields 配列と、partition
 /// フィールドの Avro の型 (時間 transform は `int`、Int64 の identity transform は `long`、
 /// String の identity transform は `string`) をここから決める。
+/// `partition_spec_id` は spec の履歴での ID、`first_partition_field_id` はこの spec の
+/// 最初のパーティションのフィールドの field ID である。field ID はテーブル全体で一意で
+/// なければならないため、履歴の前の spec のフィールドの数だけ進めた値を使う。
 /// 根拠: Apache Iceberg Table Spec の "Manifests" 節。manifest のヘッダーの
 /// `partition-spec` には spec ID を持たない fields 配列を書き、`partition-spec-id` に
 /// 別途 spec の ID を書く。
 pub(crate) fn write_manifest(
     schema: &str,
-    partition: &PartitionSpec,
+    header: PartitionSpecHeader<'_>,
     content: &str,
     files: &[ManifestDataFile<'_>],
     schema_id: i32,
     sync: &[u8; 16],
 ) -> Vec<u8> {
-    let partition_fields = partition_fields_json(partition);
+    let partition = header.spec;
+    let partition_fields = partition_fields_json_with_offset(partition, header.first_field_id);
     let records: Vec<Vec<u8>> = files
         .iter()
         .map(|file| write_manifest_entry(file, partition))
         .collect();
-    let avro_schema = manifest_entry_schema(partition);
+    let avro_schema = manifest_entry_schema(partition, header.first_field_id);
     write_object_container_file(&ObjectContainerFile {
         schema: &avro_schema,
         metadata: &[
@@ -672,7 +692,7 @@ pub(crate) fn write_manifest(
             // この manifest を書いたスキーマの ID
             ("schema-id", &schema_id.to_string()),
             ("partition-spec", &partition_fields),
-            ("partition-spec-id", "0"),
+            ("partition-spec-id", &header.spec_id.to_string()),
             // Ake は Iceberg v3 のテーブルだけを書く
             ("format-version", "3"),
             ("content", content),
@@ -701,7 +721,7 @@ pub(crate) fn write_manifest_list(input: &ManifestList<'_>, sync: &[u8; 16]) -> 
             buffer.write_string(manifest.manifest_path);
             buffer.write_long(manifest.manifest_length);
             // partition_spec_id と content
-            buffer.write_int(0);
+            buffer.write_int(manifest.partition_spec_id);
             buffer.write_int(manifest.content);
             // manifest を作ったスナップショットの sequence number と、含まれるファイルの最小値
             buffer.write_long(manifest.sequence_number);
@@ -817,9 +837,12 @@ mod tests {
     use super::{
         ColumnStatistics, FileStatus, MANIFEST_ENTRY_SCHEMA, MANIFEST_LIST_SCHEMA,
         ManifestDataFile, ManifestList, ManifestListEntry, PartitionBounds, PartitionFieldSummary,
-        PartitionValue, PartitionValueKind, write_manifest, write_manifest_list,
+        PartitionSpecHeader, PartitionValue, PartitionValueKind, write_manifest,
+        write_manifest_list,
     };
-    use crate::iceberg::schema::{PartitionSpec, PartitionTransform, partition_fields_json};
+    use crate::iceberg::schema::{
+        PartitionSpec, PartitionTransform, partition_fields_json, partition_fields_json_with_offset,
+    };
     use alloc::collections::BTreeMap;
     use alloc::string::String;
     use alloc::vec;
@@ -1027,12 +1050,34 @@ mod tests {
 
     /// manifest を 1 つ組み立てる。
     fn manifest_of(files: &[ManifestDataFile<'_>]) -> Vec<u8> {
-        write_manifest(EMPTY_SCHEMA, &partition_spec(), "data", files, 0, &SYNC)
+        write_manifest(
+            EMPTY_SCHEMA,
+            PartitionSpecHeader {
+                spec: &partition_spec(),
+                spec_id: 0,
+                first_field_id: 1000,
+            },
+            "data",
+            files,
+            0,
+            &SYNC,
+        )
     }
 
     /// identity transform の manifest を 1 つ組み立てる。
     fn identity_manifest_of(files: &[ManifestDataFile<'_>]) -> Vec<u8> {
-        write_manifest(EMPTY_SCHEMA, &identity_spec(), "data", files, 0, &SYNC)
+        write_manifest(
+            EMPTY_SCHEMA,
+            PartitionSpecHeader {
+                spec: &identity_spec(),
+                spec_id: 0,
+                first_field_id: 1000,
+            },
+            "data",
+            files,
+            0,
+            &SYNC,
+        )
     }
 
     /// manifest のエントリー 1 つを読む。
@@ -1374,6 +1419,7 @@ mod tests {
             sequence_number: 5,
             manifests: vec![ManifestListEntry {
                 content: 0,
+                partition_spec_id: 0,
                 manifest_path: "opfs://ake/tables/events/metadata/00000-m0-42.avro",
                 manifest_length: 128,
                 sequence_number: 5,
@@ -1407,6 +1453,46 @@ mod tests {
             entries.iter().map(|entry| entry.status).collect::<Vec<_>>(),
             vec![1, 0, 2],
             "status は ADDED=1、EXISTING=0、DELETED=2 である"
+        );
+    }
+
+    /// manifest のヘッダーは、渡された spec ID と partition field ID の開始位置を書く。
+    #[test]
+    fn manifest_header_uses_the_given_partition_spec_id_and_field_offset() {
+        let bytes = write_manifest(
+            EMPTY_SCHEMA,
+            PartitionSpecHeader {
+                spec: &partition_spec(),
+                spec_id: 1,
+                first_field_id: 1005,
+            },
+            "data",
+            &[data_file(FileStatus::Added)],
+            0,
+            &SYNC,
+        );
+        let container = read_container(&bytes);
+        let text = |key: &str| {
+            String::from_utf8(
+                container
+                    .metadata
+                    .get(key)
+                    .unwrap_or_else(|| panic!("{key} が無い"))
+                    .clone(),
+            )
+            .expect("UTF-8 である")
+        };
+        // spec を変えたテーブルでは、manifest は自分の spec ID を書く
+        assert_eq!(text("partition-spec-id"), "1");
+        assert_eq!(
+            text("partition-spec"),
+            partition_fields_json_with_offset(&partition_spec(), 1005)
+        );
+        // Avro スキーマの partition のフィールド ID も、履歴の前の spec のフィールドの数だけ
+        // 進めた値になる
+        assert!(
+            text("avro.schema").contains(r#""field-id":1005"#),
+            "partition field の field ID がずれている"
         );
     }
 
@@ -1658,6 +1744,7 @@ mod tests {
         let mut input = manifest_list();
         input.manifests.push(ManifestListEntry {
             content: 1,
+            partition_spec_id: 1,
             manifest_path: "opfs://ake/tables/events/metadata/00000-d0-42.avro",
             manifest_length: 64,
             sequence_number: 5,
@@ -1676,6 +1763,9 @@ mod tests {
         assert_eq!(files.len(), 2);
         assert_eq!(files[0].content, 0);
         assert_eq!(files[1].content, 1);
+        // manifest list の partition_spec_id は、manifest ごとに書く
+        assert_eq!(files[0].partition_spec_id, 0);
+        assert_eq!(files[1].partition_spec_id, 1);
         assert_eq!(
             files[1].manifest_path,
             "opfs://ake/tables/events/metadata/00000-d0-42.avro"
@@ -1695,7 +1785,11 @@ mod tests {
         file.content_size_in_bytes = Some(50);
         let bytes = write_manifest(
             EMPTY_SCHEMA,
-            &partition_spec(),
+            PartitionSpecHeader {
+                spec: &partition_spec(),
+                spec_id: 0,
+                first_field_id: 1000,
+            },
             "deletes",
             &[file],
             0,
@@ -1828,7 +1922,11 @@ mod tests {
         file.partition_values = alloc::vec![Some(PartitionValue::Str(String::from("あ/b")))];
         let bytes = write_manifest(
             EMPTY_SCHEMA,
-            &PartitionSpec::string_identity(2, "kind"),
+            PartitionSpecHeader {
+                spec: &PartitionSpec::string_identity(2, "kind"),
+                spec_id: 0,
+                first_field_id: 1000,
+            },
             "data",
             &[file],
             0,
@@ -1924,7 +2022,11 @@ mod tests {
         file.partition_values = alloc::vec![Some(PartitionValue::Int(3))];
         let bytes = write_manifest(
             EMPTY_SCHEMA,
-            &PartitionSpec::bucket(2, "kind", 16),
+            PartitionSpecHeader {
+                spec: &PartitionSpec::bucket(2, "kind", 16),
+                spec_id: 0,
+                first_field_id: 1000,
+            },
             "data",
             &[file],
             0,
@@ -1969,7 +2071,11 @@ mod tests {
         file.partition_values = alloc::vec![Some(PartitionValue::Long(-20))];
         let bytes = write_manifest(
             EMPTY_SCHEMA,
-            &PartitionSpec::truncate(2, "kind", 10),
+            PartitionSpecHeader {
+                spec: &PartitionSpec::truncate(2, "kind", 10),
+                spec_id: 0,
+                first_field_id: 1000,
+            },
             "data",
             &[file],
             0,
@@ -2002,7 +2108,11 @@ mod tests {
         file.partition_values = alloc::vec![Some(PartitionValue::Void)];
         let bytes = write_manifest(
             EMPTY_SCHEMA,
-            &PartitionSpec::void(2, "kind"),
+            PartitionSpecHeader {
+                spec: &PartitionSpec::void(2, "kind"),
+                spec_id: 0,
+                first_field_id: 1000,
+            },
             "data",
             &[file],
             0,
@@ -2108,7 +2218,18 @@ mod tests {
         let mut file = data_file(FileStatus::Added);
         file.partition_values =
             alloc::vec![Some(PartitionValue::Int(1)), Some(PartitionValue::Long(-1)),];
-        let bytes = write_manifest(EMPTY_SCHEMA, &spec, "data", &[file], 0, &SYNC);
+        let bytes = write_manifest(
+            EMPTY_SCHEMA,
+            PartitionSpecHeader {
+                spec: &spec,
+                spec_id: 0,
+                first_field_id: 1000,
+            },
+            "data",
+            &[file],
+            0,
+            &SYNC,
+        );
 
         // partition-spec の fields は、2 つのフィールドを field-id 1000 から連番で並べる
         let container = read_container(&bytes);

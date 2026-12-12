@@ -52,6 +52,16 @@ impl Engine {
             .map_or(0.0, |partition_start_ms| partition_start_ms as f64)
     }
 
+    /// 確定済みのセグメントが属する partition spec の ID を返す。
+    ///
+    /// パスに `v<specId>_` の接頭辞が付く spec では 1 以上になる。spec 0 のセグメントは 0 を
+    /// 返す。添字が範囲外の場合は 0 を返す。
+    #[wasm_bindgen(js_name = segmentPartitionSpecId)]
+    pub fn segment_partition_spec_id(&self, index: usize) -> u32 {
+        self.segment(index)
+            .map_or(0, |segment| segment.partition.spec_id())
+    }
+
     /// 確定済みのセグメントが、単一フィールドの時間 transform のパーティションに属するかを
     /// 返す。
     ///

@@ -15,6 +15,9 @@ import { decodeBase64Url } from "./base64url.ts";
  * 複数フィールドの spec では、各フィールドのコンポーネントを `.` で結合する。時間
  * transform のコンポーネントには、複合キーでは `t` の接頭辞を付ける (`t3600000.s_YWJj`)。
  * ファイル名の連番は最低 6 桁にそろえる。
+ *
+ * partition spec を変えたテーブルでは、spec 1 以降のディレクトリ名の先頭に `v<specId>_` が
+ * 付く (`v1_t3600000.s_YWJj`)。spec 0 は既存の保存パスとの互換性のために付けない。
  */
 const SEALED_SEGMENT_PATTERN =
   /^tables\/(?<table>[A-Za-z0-9_-]{1,64})\/p\/(?<partition>[^/]+)\/(?<first>[0-9]{6,20})(?:-(?<last>[0-9]{6,20}))?\.parquet$/u;
@@ -45,9 +48,19 @@ const IDENTITY_DIGITS = 16;
 /** パーティションのフィールドの最大の数。Rust 側の `MAX_PARTITION_FIELDS` と同じ値である */
 const MAX_PARTITION_FIELDS = 32;
 
+/** パーティションのディレクトリ名に付く、spec ID の接頭辞の表現 */
+const SPEC_ID_PREFIX_PATTERN = /^v(?<specId>0|[1-9][0-9]{0,9})_(?<name>.+)$/u;
+
 /** セグメントのパスから読み取ったパーティション */
 interface SegmentPartition {
   readonly table: string;
+  /**
+   * パーティションが使う partition spec の ID
+   *
+   * spec 0 のパーティションは、既存のパスの形を変えないため省略する。spec 1 以降だけが
+   * `v<specId>_` の接頭辞を持ち、その ID がここに入る。
+   */
+  readonly specId?: number;
   /** 時間 transform のパーティションの開始時刻。時間 transform では無い */
   readonly partitionStartMs?: bigint;
   /** Int64 の identity transform のパーティションの値。identity transform では無い */
@@ -109,25 +122,44 @@ function parseSequenceRange(
  * 接頭辞を付けない。書き出した表現と一致しない名前は受け付けない。
  */
 function parsePartitionName(table: string, name: string): SegmentPartition | undefined {
+  // spec 1 以降は `v<specId>_` の接頭辞が付く。spec 0 は接頭辞を付けない
+  let specId = 0;
+  let remainder = name;
+  const prefix = SPEC_ID_PREFIX_PATTERN.exec(name)?.groups;
+  if (prefix?.["name"] !== undefined && prefix["specId"] !== undefined) {
+    const parsed = Number(prefix["specId"]);
+    // spec 0 は接頭辞を付けないため、`v0_` は書き出した名前ではない
+    if (!Number.isSafeInteger(parsed) || parsed === 0 || parsed > 4_294_967_295) {
+      return;
+    }
+    specId = parsed;
+    remainder = prefix["name"];
+  }
+  const components = remainder;
+  // spec 0 のパーティションは識別子を持たない。spec 1 以降だけ specId を返す
+  const withSpec = (fields: Omit<SegmentPartition, "table" | "specId">): SegmentPartition =>
+    specId === 0 ? { table, ...fields } : { table, specId, ...fields };
   if (name.includes(COMPONENT_SEPARATOR)) {
-    const components = name.split(COMPONENT_SEPARATOR);
+    const parts = components.split(COMPONENT_SEPARATOR);
     if (
-      components.length > MAX_PARTITION_FIELDS ||
-      components.some((component) => !COMPONENT_PATTERN.test(component))
+      parts.length > MAX_PARTITION_FIELDS ||
+      parts.some((component) => !COMPONENT_PATTERN.test(component))
     ) {
       return;
     }
     // 複合キーは開始時刻を持たない。リテンションとカタログの期限の判定では、値 transform の
     // パーティションと同じく、時刻では扱わない
-    return { table };
+    return withSpec({});
   }
-  if (name === "void") {
-    return { table, partitionVoid: true };
+  if (components === "void") {
+    return withSpec({ partitionVoid: true });
   }
-  if (name === "null") {
-    return { table, partitionNull: true };
+  if (components === "null") {
+    return withSpec({ partitionNull: true });
   }
-  const identity = IDENTITY_COMPONENT_PATTERN.test(name) ? name.slice("i64_".length) : undefined;
+  const identity = IDENTITY_COMPONENT_PATTERN.test(components)
+    ? components.slice("i64_".length)
+    : undefined;
   if (identity !== undefined) {
     // 16 桁の 16 進数は、そのまま Int64 の two's complement である
     const value = BigInt.asIntN(64, BigInt(`0x${identity}`));
@@ -135,35 +167,45 @@ function parsePartitionName(table: string, name: string): SegmentPartition | und
     if (BigInt.asUintN(64, value).toString(16).padStart(IDENTITY_DIGITS, "0") !== identity) {
       return;
     }
-    return { table, partitionIdentity: value };
+    return withSpec({ partitionIdentity: value });
   }
-  if (STRING_IDENTITY_COMPONENT_PATTERN.test(name)) {
+  if (STRING_IDENTITY_COMPONENT_PATTERN.test(components)) {
     // URL-safe base64 を厳密に復号する。復号できない場合は確定済みのセグメントではない
-    const value = decodeBase64Url(name.slice("s_".length));
+    const value = decodeBase64Url(components.slice("s_".length));
     if (value === undefined) {
       return;
     }
-    return { table, partitionStringIdentity: value };
+    return withSpec({ partitionStringIdentity: value });
   }
-  if (TRUNCATED_COMPONENT_PATTERN.test(name)) {
-    const truncated = name.slice("trunc_".length);
+  if (TRUNCATED_COMPONENT_PATTERN.test(components)) {
+    const truncated = components.slice("trunc_".length);
     const value = BigInt.asIntN(64, BigInt(`0x${truncated}`));
     // 書き出した表現だけを受け付ける
     if (BigInt.asUintN(64, value).toString(16).padStart(IDENTITY_DIGITS, "0") !== truncated) {
       return;
     }
-    return { table, partitionTruncated: value };
+    return withSpec({ partitionTruncated: value });
   }
-  if (BUCKET_COMPONENT_PATTERN.test(name)) {
-    const bucket = name.slice("bucket_".length);
+  if (BUCKET_COMPONENT_PATTERN.test(components)) {
+    const bucket = components.slice("bucket_".length);
     const value = BigInt(bucket);
     if (value > MAX_U32) {
       return;
     }
-    return { table, partitionBucket: Number(value) };
+    return withSpec({ partitionBucket: Number(value) });
   }
-  if (!TIME_COMPONENT_PATTERN.test(name)) {
+  if (!TIME_COMPONENT_PATTERN.test(components)) {
     return;
   }
-  return { table, partitionStartMs: BigInt(name) };
+  return withSpec({ partitionStartMs: BigInt(components) });
+}
+
+/**
+ * パーティションのディレクトリ名として正しいかどうかを返す
+ *
+ * spec ID の接頭辞を含めて確かめる。空のパーティションのディレクトリを削除してよいかの
+ * 判定に使う。
+ */
+export function isPartitionDirectoryName(name: string): boolean {
+  return parsePartitionName("t", name) !== undefined;
 }

@@ -12,6 +12,8 @@ import { ICEBERG_SCAN, forgetFiles, runQuery } from "./duckdb.ts";
 import type { QueryResult } from "./duckdb.ts";
 import { runNullPartitionDemo } from "./null_partition.ts";
 import type { NullPartitionRow } from "./null_partition.ts";
+import { runPartitionEvolutionDemo } from "./partition_evolution.ts";
+import type { PartitionEvolutionRow } from "./partition_evolution.ts";
 import { runStringIdentityDemo } from "./string_identity.ts";
 import type { StringIdentityRow } from "./string_identity.ts";
 import { startLoopback } from "./webrtc.ts";
@@ -245,6 +247,16 @@ export const compositePartitionRows = signal<readonly CompositePartitionRow[] | 
 
 /** 複数フィールドのパーティションのデモを実行しているかどうか */
 export const compositePartitionRunning = signal(false);
+
+/**
+ * partition spec の変更のデモの結果
+ *
+ * まだ実行していなければ undefined である。
+ */
+export const partitionEvolutionRows = signal<readonly PartitionEvolutionRow[] | undefined>();
+
+/** partition spec の変更のデモを実行しているかどうか */
+export const partitionEvolutionRunning = signal(false);
 
 /** OPFS のストアのディレクトリの中の 1 件 */
 interface OpfsEntry {
@@ -654,6 +666,29 @@ export async function runCompositePartitionDemoOnce(): Promise<void> {
     errorMessage.value = messageOf(error);
   } finally {
     compositePartitionRunning.value = false;
+  }
+}
+
+/**
+ * partition spec の変更のデモを実行する
+ *
+ * 古い spec のデータファイルと新しい spec のデータファイルが、1 つのテーブルに残ることを
+ * 見せる。保持期間を設定したストアでは値 transform の spec を使えないため、このデモは
+ * 本体とは別の、保持期間を設定しないストアを使う。
+ */
+export async function runPartitionEvolutionDemoOnce(): Promise<void> {
+  if (partitionEvolutionRunning.value) {
+    return;
+  }
+  partitionEvolutionRunning.value = true;
+  errorMessage.value = "";
+  notice.value = "";
+  try {
+    partitionEvolutionRows.value = await runPartitionEvolutionDemo();
+  } catch (error) {
+    errorMessage.value = messageOf(error);
+  } finally {
+    partitionEvolutionRunning.value = false;
   }
 }
 

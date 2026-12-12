@@ -70,6 +70,48 @@ impl IcebergArtifacts {
         mem::take(&mut self.0.manifest)
     }
 
+    /// 新しく書いたデータ manifest のパスを、spec ID の昇順に返す。
+    #[wasm_bindgen(js_name = writtenManifestPaths)]
+    pub fn written_manifest_paths(&self) -> Vec<String> {
+        self.0
+            .manifests
+            .iter()
+            .map(|(path, _)| path.clone())
+            .collect()
+    }
+
+    /// 指定した添字の、新しく書いたデータ manifest の内容を取り出す。
+    ///
+    /// 添字が範囲外の場合は空のバイト列を返す。
+    #[wasm_bindgen(js_name = takeWrittenManifest)]
+    pub fn take_written_manifest(&mut self, index: usize) -> Vec<u8> {
+        self.0
+            .manifests
+            .get_mut(index)
+            .map_or_else(Vec::new, |(_, bytes)| mem::take(bytes))
+    }
+
+    /// 新しく書いた削除 manifest のパスを、spec ID の昇順に返す。
+    #[wasm_bindgen(js_name = writtenDeleteManifestPaths)]
+    pub fn written_delete_manifest_paths(&self) -> Vec<String> {
+        self.0
+            .delete_manifests
+            .iter()
+            .map(|(path, _)| path.clone())
+            .collect()
+    }
+
+    /// 指定した添字の、新しく書いた削除 manifest の内容を取り出す。
+    ///
+    /// 添字が範囲外の場合は空のバイト列を返す。
+    #[wasm_bindgen(js_name = takeWrittenDeleteManifest)]
+    pub fn take_written_delete_manifest(&mut self, index: usize) -> Vec<u8> {
+        self.0
+            .delete_manifests
+            .get_mut(index)
+            .map_or_else(Vec::new, |(_, bytes)| mem::take(bytes))
+    }
+
     /// manifest list が参照する manifest のパスを、並び順に返す。
     #[wasm_bindgen(js_name = manifestPaths)]
     pub fn manifest_paths(&self) -> Vec<String> {
@@ -88,6 +130,7 @@ impl IcebergArtifacts {
             for entry in &self.0.manifest_entries {
                 a.element(nojson::object(|o| {
                     o.member("content", entry.content)?;
+                    o.member("partitionSpecId", entry.partition_spec_id)?;
                     o.member("manifestPath", entry.manifest_path.as_str())?;
                     o.member("manifestLength", entry.manifest_length.to_string())?;
                     o.member("sequenceNumber", entry.sequence_number.to_string())?;
@@ -465,6 +508,7 @@ fn parse_statistics(input: JsonValue<'_, '_>) -> Result<ColumnStatistics, String
 #[derive(Debug)]
 struct PreviousManifestInput {
     content: i32,
+    partition_spec_id: i32,
     manifest_path: String,
     manifest_length: i64,
     sequence_number: i64,
@@ -485,6 +529,11 @@ impl PreviousManifestInput {
     fn parse(input: JsonValue<'_, '_>) -> Result<Self, String> {
         Ok(Self {
             content: get(input, "content").map_err(text_error)?,
+            // partition spec の履歴を持つ前の版は partitionSpecId を書いていない。
+            // その場合は spec 0 の manifest として引き継ぐ
+            partition_spec_id: optional(input, "partitionSpecId")
+                .map_err(text_error)?
+                .unwrap_or(0),
             manifest_path: get(input, "manifestPath").map_err(text_error)?,
             manifest_length: long(input, "manifestLength")?,
             sequence_number: long(input, "sequenceNumber")?,
@@ -504,6 +553,7 @@ impl PreviousManifestInput {
     fn as_entry(&self) -> PreviousManifestEntry<'_> {
         PreviousManifestEntry {
             content: self.content,
+            partition_spec_id: self.partition_spec_id,
             manifest_path: &self.manifest_path,
             manifest_length: self.manifest_length,
             sequence_number: self.sequence_number,
@@ -664,21 +714,49 @@ fn encode_snapshot(request: &str, sync: &[u8]) -> Result<SnapshotArtifacts, Stri
             ));
         }
     };
-    // パーティションの指定は、1 つの指定か指定の配列である。配列の場合は並び順のまま
-    // 複数フィールドの spec になる
-    let partition_json = member(input, "partition").map_err(text_error)?;
-    let partition_entries: Vec<JsonValue<'_, '_>> = match partition_json.to_array() {
-        Ok(array) => array.collect(),
-        Err(_) => vec![partition_json],
-    };
-    let mut partition_definitions = Vec::with_capacity(partition_entries.len());
-    for entry in partition_entries {
-        let transform: String = get(entry, "transform").map_err(text_error)?;
-        let transform = PartitionTransform::from_name(&transform).ok_or_else(|| {
-            format!("unsupported iceberg partition transform: partition={transform}")
-        })?;
-        let column: Option<String> = optional(entry, "column").map_err(text_error)?;
-        partition_definitions.push((transform, column));
+    // partition spec の履歴を読む。`partitionSpecs` は spec ID の昇順に並ぶ
+    // `{"specId", "fields"}` の配列である。省略した場合は、`partition` を spec 0 だけの
+    // 履歴として扱う
+    let mut partition_definitions: Vec<Vec<(PartitionTransform, Option<String>)>> = Vec::new();
+    if let Some(history) = input
+        .to_member("partitionSpecs")
+        .map_err(text_error)?
+        .optional()
+    {
+        for (index, entry) in history.to_array().map_err(text_error)?.enumerate() {
+            let spec_id: i32 = get(entry, "specId").map_err(text_error)?;
+            let expected = i32::try_from(index).map_err(text_error)?;
+            if spec_id != expected {
+                return Err(format!(
+                    "iceberg partition spec ids must be sequential: expected={expected}, actual={spec_id}"
+                ));
+            }
+            let fields = entry
+                .to_member("fields")
+                .map_err(text_error)?
+                .required()
+                .map_err(text_error)?;
+            partition_definitions.push(parse_partition_definitions(fields)?);
+        }
+        if partition_definitions.is_empty() {
+            return Err(String::from(
+                "iceberg partition spec history requires at least one spec",
+            ));
+        }
+    } else {
+        partition_definitions.push(parse_partition_definitions(
+            member(input, "partition").map_err(text_error)?,
+        )?);
+    }
+    let default_spec_id: i32 = optional(input, "defaultSpecId")
+        .map_err(text_error)?
+        .unwrap_or(0);
+    if default_spec_id < 0
+        || usize::try_from(default_spec_id).map_or(true, |id| id >= partition_definitions.len())
+    {
+        return Err(format!(
+            "iceberg default partition spec id is out of range: id={default_spec_id}"
+        ));
     }
     let version: i64 = get(input, "version").map_err(text_error)?;
     let mut timestamp_ms: i64 = get(input, "timestampMs").map_err(text_error)?;
@@ -723,11 +801,14 @@ fn encode_snapshot(request: &str, sync: &[u8]) -> Result<SnapshotArtifacts, Stri
         )
     };
     // パーティションのソースのカラムは、スキーマと突き合わせて検証する
-    let mut partition_fields = Vec::with_capacity(partition_definitions.len());
-    for (transform, column) in &partition_definitions {
-        partition_fields.push(partition_field_of(&fields, *transform, column.as_deref())?);
+    let mut partitions = Vec::with_capacity(partition_definitions.len());
+    for definitions in &partition_definitions {
+        let mut partition_fields = Vec::with_capacity(definitions.len());
+        for (transform, column) in definitions {
+            partition_fields.push(partition_field_of(&fields, *transform, column.as_deref())?);
+        }
+        partitions.push(PartitionSpec::new(partition_fields));
     }
-    let partition = PartitionSpec::new(partition_fields);
     let files: Vec<FileInput> = get::<Vec<JsonValue<'_, '_>>>(input, "files")
         .map_err(text_error)?
         .into_iter()
@@ -828,7 +909,8 @@ fn encode_snapshot(request: &str, sync: &[u8]) -> Result<SnapshotArtifacts, Stri
         timestamp_ms,
         fields: &fields,
         operation,
-        partition,
+        partitions: &partitions,
+        default_spec_id,
         next_row_id,
         files: &files,
         replaced,
@@ -849,6 +931,32 @@ fn fields_extend(previous: &[Field], next: &[Field]) -> bool {
                 && old.data_type() == new.data_type()
                 && old.is_nullable() == new.is_nullable()
         })
+}
+
+/// 1 つの partition spec の指定を、transform とソースのカラムの並びにする。
+///
+/// 指定は 1 つだけでも、配列でもよい。配列の場合は並び順のまま複数フィールドの spec に
+/// なる。値 transform のソースのカラムは、スキーマと突き合わせて検証する。
+fn parse_partition_definitions(
+    input: JsonValue<'_, '_>,
+) -> Result<Vec<(PartitionTransform, Option<String>)>, String> {
+    let entries: Vec<JsonValue<'_, '_>> = match input.to_array() {
+        Ok(array) => array.collect(),
+        Err(_) => vec![input],
+    };
+    let mut definitions = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let transform: String = get(entry, "transform").map_err(text_error)?;
+        let transform = PartitionTransform::from_name(&transform).ok_or_else(|| {
+            format!("unsupported iceberg partition transform: partition={transform}")
+        })?;
+        let column: Option<String> = optional(entry, "column").map_err(text_error)?;
+        definitions.push((transform, column));
+    }
+    if definitions.is_empty() {
+        return Err(String::from("a partition spec requires at least one field"));
+    }
+    Ok(definitions)
 }
 
 /// パーティションの指定 1 つを、Iceberg の partition spec のフィールドにする。

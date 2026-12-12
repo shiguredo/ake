@@ -8,6 +8,7 @@ Ake はブラウザで動作する Apache Iceberg v3 のストアである。Ice
 - [行リネージ](row_lineage.md)
 - [Deletion Vectors](deletion_vectors.md)
 - [スキーマ進化と既定値](schema_evolution.md)
+- [パーティションの変更](partition_evolution.md)
 - [時刻の精度](timestamps.md)
 - [Variant の Shredding](variant_shredding.md)
 

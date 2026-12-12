@@ -127,6 +127,7 @@ function snapshotOf(storage: MemoryStorage, written: ReturnType<EngineRunner["se
     partitionStartMs: segment.partitionStartMs,
     partitionIsTime: segment.partitionIsTime,
     partitionName: segment.partitionName,
+    partitionSpecId: segment.partitionSpecId,
     sequence: segment.sequence,
     lastSequence: segment.lastSequence,
     bytes: segment.bytes,

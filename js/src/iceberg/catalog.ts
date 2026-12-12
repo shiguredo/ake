@@ -245,10 +245,16 @@ export function lastUpdatedMsOf(record: CatalogRecord): number {
 
 /** 次の版へ引き継ぐ、manifest のパスごとの内容を集める */
 function manifestBytesOf(table: IcebergTableData): Readonly<Record<string, Uint8Array>> {
-  const candidates: Record<string, Uint8Array> = {
-    ...table.previousManifestBytes,
-    [table.manifestPath]: table.manifestBytes,
-  };
+  const candidates: Record<string, Uint8Array> = { ...table.previousManifestBytes };
+  // spec を変えたテーブルでは、データ manifest も削除 manifest も spec ごとに分かれる
+  for (const manifest of table.manifests) {
+    candidates[manifest.path] = manifest.bytes;
+  }
+  for (const manifest of table.deleteManifests) {
+    candidates[manifest.path] = manifest.bytes;
+  }
+  // 古い呼び出し側が単数形の manifest だけを渡した場合にも対応する
+  candidates[table.manifestPath] = table.manifestBytes;
   if (table.deleteManifestPath !== undefined && table.deleteManifestBytes !== undefined) {
     candidates[table.deleteManifestPath] = table.deleteManifestBytes;
   }

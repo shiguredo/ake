@@ -29,6 +29,20 @@ export type {
   PartitionTransform,
 } from "./schema.ts";
 
+/**
+ * テーブルの partition spec の履歴
+ *
+ * spec ID は履歴の添字であり 0 から連番である。既存のテーブルは spec 0 だけの履歴として
+ * 扱う。新しい spec は履歴の末尾へ追加し、過去の spec とその ID は変えない。古いデータは
+ * 作成時の spec ID のまま読める。
+ */
+export interface PartitionHistory {
+  /** spec ID の昇順に並ぶ履歴。空にはならない */
+  readonly specs: readonly (readonly PartitionDefinition[])[];
+  /** 新しい書き込みに使う spec の ID。`specs` の添字である */
+  readonly currentSpecId: number;
+}
+
 /** 時間 transform の名前 */
 const TIME_TRANSFORMS: readonly PartitionTransform[] = ["hour", "day", "month", "year"];
 
@@ -82,6 +96,11 @@ function normalizePartitionField(input: PartitionInput): PartitionDefinition {
     return { transform: definition.transform };
   }
   return { column: definition.column, transform: definition.transform };
+}
+
+/** 文字列を transform として解釈する。未知の名前の場合は undefined を返す */
+export function partitionTransformOf(value: string): PartitionTransform | undefined {
+  return isPartitionTransform(value) ? value : undefined;
 }
 
 /** 値が transform の名前かどうかを返す */
@@ -197,6 +216,58 @@ function validatePartitionField(
 export function isSingleTimePartition(partition: PartitionSpec): boolean {
   const normalized = normalizePartition(partition);
   return normalized.length === 1 && isTimeTransform(normalized[0]?.transform ?? "identity");
+}
+
+/** 単一の時間 transform のフィールドだけの spec かどうかを返す */
+export function isSingleTimePartitionDefinition(
+  partition: readonly PartitionDefinition[],
+): boolean {
+  return partition.length === 1 && isTimeTransform(partition[0]?.transform ?? "identity");
+}
+
+/**
+ * パーティションの指定を、spec 1 つだけの履歴にする
+ *
+ * 省略した場合は受け付けた時刻の 1 時間ごとの spec になる。
+ */
+export function partitionHistoryOf(partition?: PartitionSpec): PartitionHistory {
+  return { specs: [normalizePartition(partition)], currentSpecId: 0 };
+}
+
+/** 履歴の現在の spec を返す */
+export function currentPartitionOf(history: PartitionHistory): readonly PartitionDefinition[] {
+  const current = history.specs[history.currentSpecId];
+  if (current === undefined) {
+    throw new RangeError(
+      `partition spec history has no current spec: specId=${history.currentSpecId}, count=${history.specs.length}`,
+    );
+  }
+  return current;
+}
+
+/**
+ * パーティションの指定の履歴を正規化する
+ *
+ * 現在の spec ID を省略した場合は、履歴の最後の spec を使う。履歴が空の場合と、現在の
+ * spec ID が範囲外の場合は例外を投げる。
+ */
+export function normalizePartitionHistory(
+  specs: readonly PartitionSpec[],
+  currentSpecId?: number,
+): PartitionHistory {
+  if (specs.length === 0) {
+    throw new RangeError("a partition spec history requires at least one spec");
+  }
+  const current = currentSpecId ?? specs.length - 1;
+  if (!Number.isSafeInteger(current) || current < 0 || current >= specs.length) {
+    throw new RangeError(
+      `partition spec id is out of range: specId=${current}, count=${specs.length}`,
+    );
+  }
+  return {
+    specs: specs.map((spec) => normalizePartition(spec)),
+    currentSpecId: current,
+  };
 }
 
 /**

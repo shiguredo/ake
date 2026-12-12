@@ -867,6 +867,38 @@ test("Iceberg の仮想 FS 読み取りを一通り検証する", async ({ page,
   assert.equal(composite.details["reopenedCount"], 3);
   assert.equal(composite.details["mismatchError"], "PartitionSpecMismatchError");
 
+  const evolution = scenarioOf(results, "partition_evolution");
+  assertSucceeded(evolution);
+  // spec の履歴が 2 つあり、現在の spec は identity である
+  assert.equal(evolution.details["specCount"], 2);
+  assert.equal(evolution.details["defaultSpecId"], 1);
+  assert.deepEqual(evolution.details["specTransforms"], ["hour", "identity"]);
+  // manifest は spec ごとに分かれ、manifest list にも spec ID が載る。行を追加しない
+  // コミットで作った新 spec の空の manifest も、次のコミットへ引き継がれる
+  assert.deepEqual(evolution.details["manifestSpecIds"], [0, 1, 1]);
+  // 古い spec の行と新しい spec の行を、DuckDB が同じテーブルとして読める
+  assert.equal(evolution.details["duckCount"], 4);
+  assert.equal(evolution.details["duckIds"], 4);
+  assert.equal(evolution.details["duckTotal"], 10);
+  assert.equal(evolution.details["reopenedCount"], 4);
+  assert.equal(evolution.details["mismatchError"], "PartitionSpecMismatchError");
+  // 行を追加しないコミットでも metadata.json の spec 履歴が更新され、古い spec の行は読める
+  assert.equal(evolution.details["metadataOnlyDefaultSpecId"], 1);
+  assert.equal(evolution.details["metadataOnlyDataFiles"], 1);
+  assert.equal(evolution.details["metadataOnlyDuckCount"], 2);
+  // 古い spec のデータファイルは接頭辞なし、新しい spec は `v1_` 付きである
+  const evolutionPaths = evolution.details["paths"];
+  assert.ok(Array.isArray(evolutionPaths));
+  const pathTexts = evolutionPaths.filter((path): path is string => typeof path === "string");
+  assert.ok(
+    pathTexts.some((path) => path.includes("/p/v1_")),
+    "新しい spec のデータファイルがない",
+  );
+  assert.ok(
+    pathTexts.some((path) => !path.includes("/p/v1_")),
+    "古い spec のデータファイルがない",
+  );
+
   const nullPartition = scenarioOf(results, "null_partition");
   assertSucceeded(nullPartition);
   // transform の結果のパーティションごとと、NULL パーティションにデータファイルができる

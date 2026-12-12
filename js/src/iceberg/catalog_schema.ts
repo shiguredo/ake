@@ -5,7 +5,13 @@
 
 import { jsonColumnsOf, jsonShreddedKeysOf } from "../json.ts";
 import type { JsonSchema } from "../json.ts";
-import { isTimeTransform, normalizePartition, partitionFieldNames } from "../partition.ts";
+import {
+  isTimeTransform,
+  normalizePartition,
+  partitionFieldNames,
+  partitionTransformOf,
+} from "../partition.ts";
+import type { PartitionHistory } from "../partition.ts";
 import { fieldsOf } from "../schema.ts";
 import type {
   PartitionDefinition,
@@ -24,12 +30,14 @@ export type RegisteredTable =
       readonly kind: "scalar";
       readonly schema: Schema;
       readonly defaults: ColumnDefaults;
-      readonly partition: readonly PartitionDefinition[];
+      /** partition spec の履歴と現在の spec */
+      readonly partitions: PartitionHistory;
     }
   | {
       readonly kind: "json";
       readonly schema: JsonSchema;
-      readonly partition: readonly PartitionDefinition[];
+      /** partition spec の履歴と現在の spec */
+      readonly partitions: PartitionHistory;
     };
 
 /**
@@ -132,29 +140,82 @@ export type MetadataPartitionSpec = readonly MetadataPartitionField[];
 export function partitionSpecOfMetadata(
   metadataBytes: Uint8Array,
 ): MetadataPartitionSpec | undefined {
+  const specs = partitionSpecsOfMetadata(metadataBytes);
+  const defaultSpecId = defaultSpecIdOfMetadata(metadataBytes);
+  if (specs === undefined || defaultSpecId === undefined) {
+    return undefined;
+  }
+  return specs[defaultSpecId];
+}
+
+/**
+ * metadata.json の partition spec の履歴を、spec ID の昇順で読む
+ *
+ * spec ID が 0 から連番でない場合と、フィールドを持たない spec がある場合は undefined を
+ * 返す。古いデータファイルは作成時の spec ID の spec で読むため、履歴の順序と ID が
+ * 欠けたりずれたりしてはならない。
+ */
+export function partitionSpecsOfMetadata(
+  metadataBytes: Uint8Array,
+): readonly MetadataPartitionSpec[] | undefined {
+  const parsed = parseMetadataObject(metadataBytes);
+  if (parsed === undefined) {
+    return undefined;
+  }
+  const specsValue: unknown = Reflect.get(parsed, "partition-specs");
+  if (!Array.isArray(specsValue)) {
+    return undefined;
+  }
+  const candidates: readonly unknown[] = specsValue;
+  const byId = new Map<number, object>();
+  for (const candidate of candidates) {
+    if (typeof candidate !== "object" || candidate === null) {
+      return undefined;
+    }
+    const specId: unknown = Reflect.get(candidate, "spec-id");
+    if (typeof specId !== "number" || !Number.isSafeInteger(specId) || byId.has(specId)) {
+      return undefined;
+    }
+    byId.set(specId, candidate);
+  }
+  const specs: MetadataPartitionSpec[] = [];
+  for (let specId = 0; specId < byId.size; specId += 1) {
+    const spec = byId.get(specId);
+    if (spec === undefined) {
+      return undefined;
+    }
+    const parsedSpec = partitionFieldsOfSpec(spec);
+    if (parsedSpec === undefined) {
+      return undefined;
+    }
+    specs.push(parsedSpec);
+  }
+  return specs;
+}
+
+/** metadata.json の default-spec-id を返す。読めない場合は undefined を返す */
+export function defaultSpecIdOfMetadata(metadataBytes: Uint8Array): number | undefined {
+  const parsed = parseMetadataObject(metadataBytes);
+  if (parsed === undefined) {
+    return undefined;
+  }
+  const value: unknown = Reflect.get(parsed, "default-spec-id");
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : undefined;
+}
+
+/** metadata.json を、オブジェクトとして読む */
+function parseMetadataObject(metadataBytes: Uint8Array): object | undefined {
   let parsed: unknown;
   try {
     parsed = JSON.parse(new TextDecoder().decode(metadataBytes));
   } catch {
     return undefined;
   }
-  if (typeof parsed !== "object" || parsed === null) {
-    return undefined;
-  }
-  const specs: unknown = Reflect.get(parsed, "partition-specs");
-  const defaultSpecId: unknown = Reflect.get(parsed, "default-spec-id");
-  if (!Array.isArray(specs) || typeof defaultSpecId !== "number") {
-    return undefined;
-  }
-  const spec: unknown = specs.find(
-    (candidate) =>
-      typeof candidate === "object" &&
-      candidate !== null &&
-      Reflect.get(candidate, "spec-id") === defaultSpecId,
-  );
-  if (typeof spec !== "object" || spec === null) {
-    return undefined;
-  }
+  return typeof parsed === "object" && parsed !== null ? parsed : undefined;
+}
+
+/** metadata.json の spec 1 つ分から、フィールドの並びを読む */
+function partitionFieldsOfSpec(spec: object): MetadataPartitionSpec | undefined {
   const fields: unknown = Reflect.get(spec, "fields");
   if (!Array.isArray(fields) || fields.length === 0) {
     return undefined;
@@ -173,6 +234,60 @@ export function partitionSpecOfMetadata(
     result.push({ sourceId, name, transform });
   }
   return result;
+}
+
+/**
+ * metadata.json の partition spec の履歴を、Ake の指定に戻す
+ *
+ * 値 transform のソースは、metadata.json のスキーマの field ID からカラム名を解決する。
+ * 読めない場合は undefined を返す。
+ */
+export function partitionHistoryOfMetadata(
+  metadataBytes: Uint8Array,
+): PartitionHistory | undefined {
+  const specs = partitionSpecsOfMetadata(metadataBytes);
+  const defaultSpecId = defaultSpecIdOfMetadata(metadataBytes);
+  // パーティションのソースのカラム名は、型に関係なくスキーマの field ID から解決する。
+  // VARIANT など、Ake のスカラーカラムに戻せない型のカラムも名前だけは要る
+  const fieldNames = schemaFieldNamesOfMetadata(metadataBytes);
+  if (specs === undefined || defaultSpecId === undefined || fieldNames === undefined) {
+    return undefined;
+  }
+  const definitions: (readonly PartitionDefinition[])[] = [];
+  for (const spec of specs) {
+    const converted: PartitionDefinition[] = [];
+    for (const field of spec) {
+      const transform = partitionTransformOf(field.transform);
+      if (transform === undefined) {
+        return undefined;
+      }
+      if (field.sourceId === PARTITION_COLUMN_ID) {
+        // 時間 transform のソースは、Ake の合成 timestamp カラムだけである
+        if (!isTimeTransform(transform)) {
+          return undefined;
+        }
+        converted.push({ transform });
+      } else {
+        const source = fieldNames[field.sourceId - 1];
+        if (source === undefined) {
+          return undefined;
+        }
+        converted.push({ column: source, transform });
+      }
+    }
+    try {
+      definitions.push(normalizePartition(converted));
+    } catch {
+      return undefined;
+    }
+  }
+  if (definitions.length === 0 || defaultSpecId >= definitions.length) {
+    return undefined;
+  }
+  return {
+    specs: definitions,
+    currentSpecId: defaultSpecId,
+  };
 }
 
 /**
@@ -202,6 +317,54 @@ export function expectedPartitionSpec(
       transform: field.transform,
     };
   });
+}
+
+/**
+ * metadata.json の現在のスキーマから、ユーザーのカラムの名前を field ID の順に読む
+ *
+ * 型は問わない。partition spec のソースのカラム名を解決するために使う。
+ */
+export function schemaFieldNamesOfMetadata(
+  metadataBytes: Uint8Array,
+): readonly string[] | undefined {
+  const parsed = parseMetadataObject(metadataBytes);
+  if (parsed === undefined) {
+    return undefined;
+  }
+  const schemasValue: unknown = Reflect.get(parsed, "schemas");
+  const currentIdValue: unknown = Reflect.get(parsed, "current-schema-id");
+  if (!Array.isArray(schemasValue)) {
+    return undefined;
+  }
+  const currentId = typeof currentIdValue === "number" ? currentIdValue : 0;
+  const current: unknown = schemasValue.find(
+    (candidate) =>
+      typeof candidate === "object" &&
+      candidate !== null &&
+      Reflect.get(candidate, "schema-id") === currentId,
+  );
+  if (typeof current !== "object" || current === null) {
+    return undefined;
+  }
+  const rawFields: unknown = Reflect.get(current, "fields");
+  if (!Array.isArray(rawFields)) {
+    return undefined;
+  }
+  const names: string[] = [];
+  for (const raw of rawFields) {
+    if (typeof raw !== "object" || raw === null) {
+      return undefined;
+    }
+    const name: unknown = Reflect.get(raw, "name");
+    if (typeof name !== "string") {
+      return undefined;
+    }
+    // パーティション用のカラムは、ユーザーのカラムではない
+    if (name !== PARTITION_COLUMN_NAME) {
+      names.push(name);
+    }
+  }
+  return names;
 }
 
 /** metadata.json のスキーマから、ユーザーのカラム定義を読む */

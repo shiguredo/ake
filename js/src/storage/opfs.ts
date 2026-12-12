@@ -25,6 +25,7 @@
 
 import { acquireLock, UNAVAILABLE } from "../lock.ts";
 import { validateName } from "../schema.ts";
+import { isPartitionDirectoryName } from "../segment_path.ts";
 import type { FileEntry } from "../wasm.ts";
 import type { StorageBackend } from "./backend.ts";
 
@@ -437,18 +438,13 @@ export class OpfsStorage implements StorageBackend {
       const { directories } = splitPath(path);
       const name = directories.pop();
       // パーティションのディレクトリは `tables/<table>/p/<パーティション>` である。
-      // 時間 transform の名前は先頭に 0 を付けない数字、Int64 の identity transform と
-      // truncate transform の名前は接頭辞に続く 16 桁の 16 進数、String の identity
-      // transform は `s_` に続く URL-safe base64、bucket transform は `bucket_` に続く
-      // 10 進数、void transform は `void`、値 transform のソースが NULL である行は `null`
-      // だけであり、それ以外は掃除しない
+      // 名前はパーティションキーの表現であり、spec 1 以降は `v<specId>_` の接頭辞が付く。
+      // パーティションのディレクトリとして解釈できない名前は掃除しない
       if (
         directories.length !== 3 ||
         directories[2] !== "p" ||
         name === undefined ||
-        !/^(?:(?:0|[1-9][0-9]*)|i64_[0-9a-f]{16}|s_[A-Za-z0-9_-]*|bucket_(?:0|[1-9][0-9]*)|trunc_[0-9a-f]{16}|void|null)$/u.test(
-          name,
-        )
+        !isPartitionDirectoryName(name)
       ) {
         return;
       }

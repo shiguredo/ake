@@ -86,6 +86,14 @@ export interface EncodeIcebergOptions {
   readonly operation: "append" | "replace" | "delete";
   /** パーティションの指定。省略した場合は受け付けた時刻の 1 時間ごとになる */
   readonly partition?: PartitionSpec;
+  /**
+   * partition spec の履歴。spec ID の昇順に並ぶ
+   *
+   * 省略した場合は `partition` を spec 0 だけの履歴として扱う。
+   */
+  readonly partitions?: readonly PartitionSpec[];
+  /** 新しい書き込みに使う spec の ID。省略した場合は履歴の最後の spec を使う */
+  readonly defaultSpecId?: number;
   readonly files: readonly FileForEncoding[];
   readonly deletedFiles?: readonly FileForEncoding[];
   readonly deleteFiles?: readonly DeleteFileForEncoding[];
@@ -105,6 +113,8 @@ export interface EncodedIcebergSnapshot {
   readonly metadataPath: string;
   readonly manifestListPath: string;
   readonly manifestPath: string;
+  /** 新しく書いたデータ manifest のパスとバイト列。spec ID の昇順に並ぶ */
+  readonly manifests: readonly { readonly path: string; readonly bytes: Uint8Array }[];
   /** カタログを持たない読み手が最新版を解決するための hint の場所 */
   readonly versionHintPath: string;
   /** hint の内容。版番号だけで、改行を含めない */
@@ -114,6 +124,8 @@ export interface EncodedIcebergSnapshot {
   readonly manifestBytes: Uint8Array;
   readonly deleteManifestPath: string | undefined;
   readonly deleteManifestBytes: Uint8Array | undefined;
+  /** 新しく書いた削除 manifest のパスとバイト列。spec ID の昇順に並ぶ */
+  readonly deleteManifests: readonly { readonly path: string; readonly bytes: Uint8Array }[];
   /** 残るファイルごとに、先頭の行 ID、追加時のスナップショット ID、sequence number を持つ */
   readonly fileOrigins: BigInt64Array;
   /** この版の manifest list のエントリー。次の版へ引き継ぐ */
@@ -170,7 +182,14 @@ export async function encodeIcebergSnapshot(
     timestampMs: Date.now(),
     snapshotId,
     operation: options.operation,
-    partition: normalizePartition(options.partition),
+    // spec の履歴を渡す。省略した場合は、現在のパーティションの指定だけの履歴になる
+    partitionSpecs: (options.partitions ?? [options.partition]).map((spec, specId) => ({
+      specId,
+      fields: normalizePartition(spec),
+    })),
+    defaultSpecId:
+      options.defaultSpecId ??
+      (options.partitions === undefined ? 0 : options.partitions.length - 1),
     files: [...options.files, ...(options.deletedFiles ?? [])],
     deleteFiles: options.deleteFiles,
     // 前の版の manifest list のエントリーを、そのまま次の版へ引き継ぐ
@@ -208,18 +227,33 @@ export async function encodeIcebergSnapshot(
       ) {
         throw new Error("iceberg snapshot has missing artifact paths");
       }
+      // spec ごとに分かれた manifest を、パスとバイト列の組として取り出す
+      const manifests = artifacts.writtenManifestPaths().map((path, index) => ({
+        path,
+        bytes: artifacts.takeWrittenManifest(index),
+      }));
+      const deleteManifests = artifacts
+        .writtenDeleteManifestPaths()
+        .map((deleteManifestPath, index) => ({
+          path: deleteManifestPath,
+          bytes: artifacts.takeWrittenDeleteManifest(index),
+        }));
+      const [firstManifest] = manifests;
+      const [firstDeleteManifest] = deleteManifests;
       return {
         tablePath,
         metadataPath,
         manifestListPath,
         manifestPath,
+        manifests,
         versionHintPath: artifacts.versionHintPath(),
         versionHint: artifacts.versionHint(),
         metadataBytes: artifacts.takeMetadata(),
         manifestListBytes: artifacts.takeManifestList(),
-        manifestBytes: artifacts.takeManifest(),
-        deleteManifestPath: artifacts.deleteManifestPath(),
-        deleteManifestBytes: artifacts.takeDeleteManifest(),
+        manifestBytes: firstManifest?.bytes ?? artifacts.takeManifest(),
+        deleteManifestPath: firstDeleteManifest?.path ?? artifacts.deleteManifestPath(),
+        deleteManifestBytes: firstDeleteManifest?.bytes ?? artifacts.takeDeleteManifest(),
+        deleteManifests,
         fileOrigins: artifacts.takeFileOrigins(),
         manifestEntriesJson: artifacts.manifests(),
         manifestPaths: artifacts.manifestPaths(),

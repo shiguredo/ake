@@ -7,7 +7,13 @@ import type { JsonColumnDefinition, JsonValueType } from "./json_types.ts";
 import { normalizePartition } from "./partition.ts";
 import { DEFAULT_PARTITION_MS, normalizeRetention } from "./retention.ts";
 import type { RetentionOptions } from "./retention.ts";
-import type { ColumnData, FieldDefinition, PartitionSpec, ValueType } from "./schema.ts";
+import type {
+  ColumnData,
+  FieldDefinition,
+  PartitionDefinition,
+  PartitionSpec,
+  ValueType,
+} from "./schema.ts";
 import init, {
   ActionKind,
   AppendOutcome,
@@ -214,6 +220,8 @@ export interface SegmentInfo {
   readonly partitionIsTime: boolean;
   /** パーティションのディレクトリ名。型付きのコンポーネントを `.` で結合した名前である */
   readonly partitionName: string;
+  /** パーティションが使う partition spec の ID。spec 0 は 0 である */
+  readonly partitionSpecId: number;
   /** Int64 の identity transform のパーティションの値。identity transform では無い場合 undefined */
   readonly partitionIdentity?: bigint;
   /** String の identity transform のパーティションの値。String の identity では無い場合 undefined */
@@ -468,6 +476,33 @@ export class AkeEngine {
         partition === undefined ? undefined : JSON.stringify(normalizePartition(partition)),
       );
     });
+  }
+
+  /**
+   * partition spec の履歴を持つテーブルを作り、その ID を返す
+   *
+   * `partitions` は spec ID の昇順に並ぶ spec の指定である。既存のストアを開き直すときに、
+   * カタログに記録した履歴を渡す。`defaultSpecId` は新しい書き込みに使う spec の ID である。
+   */
+  createTableWithHistory(
+    name: string,
+    fields: readonly FieldDefinition[],
+    partitions: readonly (readonly PartitionDefinition[])[],
+    defaultSpecId: number,
+  ): number {
+    return call(() => {
+      const engine = this.#engine;
+      engine.schemaClear();
+      for (const field of fields) {
+        engine.schemaAdd(field.name, COLUMN_TYPES[field.type], field.nullable);
+      }
+      return engine.createTableWithHistory(name, JSON.stringify(partitions), defaultSpecId);
+    });
+  }
+
+  /** テーブルの partition spec を変更し、新しい spec ID を返す */
+  alterPartition(table: number, partition: readonly PartitionDefinition[]): number {
+    return call(() => this.#engine.alterPartition(table, JSON.stringify(partition)));
   }
 
   /** テーブルのスキーマを、末尾へのカラム追加で広げる */
@@ -787,6 +822,7 @@ export class AkeEngine {
           partitionStartMs: engine.segmentPartitionStartMs(index),
           partitionIsTime: engine.segmentPartitionIsTime(index),
           partitionName,
+          partitionSpecId: engine.segmentPartitionSpecId(index),
           ...(partitionIdentity === undefined ? {} : { partitionIdentity }),
           ...(partitionStringIdentity === undefined ? {} : { partitionStringIdentity }),
           ...(partitionBucket === undefined ? {} : { partitionBucket }),

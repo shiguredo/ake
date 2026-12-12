@@ -651,7 +651,21 @@ pub(crate) fn schema_json(fields: &[Field]) -> String {
 ///
 /// field ID は [`PARTITION_FIELD_ID`] から始まる連番である。フィールドの並び順は spec の
 /// 並び順と同じであり、manifest の partition タプルの並び順と一致する。
+#[cfg(test)]
 pub(crate) fn partition_fields_json(partition: &PartitionSpec) -> String {
+    partition_fields_json_with_offset(partition, PARTITION_FIELD_ID)
+}
+
+/// 先頭の field ID を指定して、partition spec の fields 配列を作る。
+///
+/// partition spec を変えたテーブルでは、履歴の spec ごとにフィールドの field ID が重ならない
+/// ようにする。Iceberg の partition field ID はテーブル全体で一意であり、`last-partition-id`
+/// は履歴のすべてのフィールドの最大の ID である。Ake は spec ID の昇順に、それぞれの spec の
+/// フィールドの数だけ ID を進める。
+pub(crate) fn partition_fields_json_with_offset(
+    partition: &PartitionSpec,
+    first_field_id: i32,
+) -> String {
     nojson::json(|f| {
         f.array(|a| {
             for (index, field) in partition.fields().iter().enumerate() {
@@ -659,12 +673,67 @@ pub(crate) fn partition_fields_json(partition: &PartitionSpec) -> String {
                     o.member("source-id", field.source_id)?;
                     o.member(
                         "field-id",
-                        PARTITION_FIELD_ID
+                        first_field_id
                             + i32::try_from(index)
                                 .expect("never fails: a partition spec has few fields"),
                     )?;
                     o.member("name", field.name.as_str())?;
                     o.member("transform", field.transform.name())
+                }))?;
+            }
+            Ok(())
+        })
+    })
+    .to_string()
+}
+
+/// spec の履歴の、各 spec の先頭の partition field ID を返す。
+///
+/// spec ID の昇順に、前の spec までのフィールドの数だけ ID を進める。
+pub(crate) fn first_partition_field_ids(specs: &[PartitionSpec]) -> Vec<i32> {
+    let mut next = PARTITION_FIELD_ID;
+    let mut ids = Vec::with_capacity(specs.len());
+    for spec in specs {
+        ids.push(next);
+        next += i32::try_from(spec.fields().len())
+            .expect("never fails: a partition spec has few fields");
+    }
+    ids
+}
+
+/// spec の履歴の、最後の partition field ID を返す。
+///
+/// 履歴が空の場合は `None` を返す。
+pub(crate) fn last_partition_field_id(specs: &[PartitionSpec]) -> Option<i32> {
+    let total: i32 = specs
+        .iter()
+        .map(|spec| {
+            i32::try_from(spec.fields().len())
+                .expect("never fails: a partition spec has few fields")
+        })
+        .sum();
+    (total > 0).then_some(PARTITION_FIELD_ID + total - 1)
+}
+
+/// metadata.json に書く、partition spec の履歴を返す。
+///
+/// spec ID は履歴の添字である。それぞれの spec の fields は、テーブル全体で一意な
+/// partition field ID を持つ。
+pub(crate) fn partition_specs_json(specs: &[PartitionSpec]) -> String {
+    let first_field_ids = first_partition_field_ids(specs);
+    nojson::json(|f| {
+        f.array(|a| {
+            for (spec_id, (spec, first_field_id)) in specs.iter().zip(&first_field_ids).enumerate()
+            {
+                let fields = partition_fields_json_with_offset(spec, *first_field_id);
+                let fields = nojson::RawJson::parse(&fields)
+                    .expect("never fails: generated partition fields JSON");
+                a.element(nojson::object(|o| {
+                    o.member(
+                        "spec-id",
+                        i32::try_from(spec_id).expect("never fails: few specs"),
+                    )?;
+                    o.member("fields", &fields)
                 }))?;
             }
             Ok(())

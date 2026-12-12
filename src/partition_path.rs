@@ -15,6 +15,11 @@
 //! 明示する (`t3600000.s_YWJj`、`i64_0000000000000001.null`)。どのコンポーネントの表現も
 //! `.` を含まないため、名前からコンポーネントを一意に切り分けられる。
 //!
+//! partition spec を変えたテーブルでは、spec 1 以降のパーティションのディレクトリ名の
+//! 先頭に `v<specId>_` を付ける (`v1_t3600000.i64_0000000000000001`)。spec 0 は既存の
+//! 保存パスとの互換性のために接頭辞を付けない。既存のどのコンポーネントの表現も `v` で
+//! 始まらないため、接頭辞の有無で spec ID を一意に切り分けられる。
+//!
 //! パスは不透明な保存形式であり、時間 transform のパーティションの幅はパスに含めない。
 //! 幅はストアの設定 (`partition_ms`) から取る。Iceberg の読み手は manifest を使うため、
 //! パスの形には依存しない。
@@ -22,7 +27,10 @@ use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
-use crate::partition::{COMPONENT_SEPARATOR, PartitionComponent, PartitionKey, PartitionSpec};
+use crate::partition::{
+    COMPONENT_SEPARATOR, PartitionComponent, PartitionKey, PartitionSpec, PartitionSpecs,
+    SPEC_ID_PREFIX,
+};
 
 /// すべてのテーブルを置くディレクトリの名前。
 const TABLES_DIRECTORY: &str = "tables";
@@ -231,12 +239,39 @@ fn parse_component(component: &str, typed_time: bool) -> Option<PartitionCompone
     Some(parsed)
 }
 
+/// パーティションのディレクトリ名から、spec ID の接頭辞を切り分ける。
+///
+/// 接頭辞は `v<specId>_` であり、spec ID は 1 以上で先頭に 0 を付けない 10 進表記だけを
+/// 受け付ける。接頭辞が無い名前は spec 0 のパーティションである。戻り値は spec ID と、
+/// 接頭辞を除いた残りの名前である。
+fn split_spec_prefix(name: &str) -> Option<(u32, &str)> {
+    if let Some(rest) = name.strip_prefix(SPEC_ID_PREFIX)
+        && let Some((digits, suffix)) = rest.split_once('_')
+        && !digits.is_empty()
+        && digits.bytes().all(|byte| byte.is_ascii_digit())
+    {
+        let spec_id = parse_canonical_number(digits)?;
+        // spec 0 は接頭辞を付けないため、`v0_` は書き出した名前ではない
+        if spec_id == 0 {
+            return None;
+        }
+        // 接頭辞だけの名前は、コンポーネントを持たない
+        if suffix.is_empty() {
+            return None;
+        }
+        return Some((u32::try_from(spec_id).ok()?, suffix));
+    }
+    // 接頭辞の形をしていない名前は、spec 0 のパーティションである
+    Some((0, name))
+}
+
 /// パーティションのディレクトリ名を、パーティションキーとして解釈する。
 ///
 /// 複合キーは型付きのコンポーネントを `.` で結合した名前であり、単一フィールドのキーは
 /// 接頭辞の無い時間 transform のコンポーネントを含み得る。`.` を含む名前と含まない名前で
 /// 解釈を分け、どちらの表現も一意に戻せるようにする。
 fn parse_partition_key(name: &str) -> Option<PartitionKey> {
+    let (spec_id, name) = split_spec_prefix(name)?;
     if name.contains(COMPONENT_SEPARATOR) {
         let mut components = Vec::new();
         for component in name.split(COMPONENT_SEPARATOR) {
@@ -251,9 +286,12 @@ fn parse_partition_key(name: &str) -> Option<PartitionKey> {
             components.len() >= 2,
             "never happens: the name has a separator"
         );
-        Some(PartitionKey::new(components))
+        Some(PartitionKey::in_spec(spec_id, components))
     } else {
-        Some(PartitionKey::single(parse_component(name, false)?))
+        Some(PartitionKey::single_in_spec(
+            spec_id,
+            parse_component(name, false)?,
+        ))
     }
 }
 
@@ -458,6 +496,21 @@ pub(crate) fn partition_matches_spec(
         })
 }
 
+/// 復旧で見つけたパーティションキーが、テーブルの spec の履歴と矛盾しないかどうかを返す。
+///
+/// パスから復元した spec ID の spec が履歴にあり、その spec とコンポーネントの並びが
+/// 一致する場合だけ真になる。存在しない spec ID のパスを受け入れると、どの spec の
+/// データか分からないまま公開してしまう。
+pub(crate) fn partition_matches_specs(
+    partition: &PartitionKey,
+    specs: &PartitionSpecs,
+    schema: &crate::parquet::schema::Schema,
+) -> bool {
+    specs
+        .get(partition.spec_id())
+        .is_some_and(|spec| partition_matches_spec(partition, spec, schema))
+}
+
 /// パーティションのフィールドのソースのカラムの型を返す。時間 transform では `None` を返す。
 fn source_type(
     schema: &crate::parquet::schema::Schema,
@@ -477,11 +530,13 @@ mod tests {
     use super::{
         MAX_PARTITION_FIELDS, compacted_segment_path, incomplete_compacted_segment_path,
         incomplete_segment_path, is_legacy_path, parse_segment_path, partition_directory,
-        partition_matches_spec, segment_path,
+        partition_matches_spec, partition_matches_specs, segment_path,
     };
     use crate::iceberg::schema::PartitionTransform;
     use crate::parquet::schema::DataType;
-    use crate::partition::{PartitionComponent, PartitionField, PartitionKey, PartitionSpec};
+    use crate::partition::{
+        PartitionComponent, PartitionField, PartitionKey, PartitionSpec, PartitionSpecs,
+    };
 
     #[test]
     fn segment_path_round_trip() {
@@ -721,6 +776,133 @@ mod tests {
             parse_segment_path(&format!("tables/events/p/{components}/000000.parquet")).is_some(),
             "上限ちょうどのコンポーネント数を拒否した"
         );
+    }
+
+    /// spec ID を含むパスは、spec ID とパーティションキーを往復する。
+    #[test]
+    fn partition_paths_include_the_spec_id() {
+        // spec 0 のパスは既存の形のままである
+        assert_eq!(
+            partition_directory("events", &PartitionKey::time(0)),
+            "tables/events/p/0"
+        );
+        // spec 1 以降は `v<specId>_` の接頭辞が付く
+        let key = PartitionKey::time_in_spec(1, 3_600_000);
+        assert_eq!(
+            partition_directory("events", &key),
+            "tables/events/p/v1_3600000"
+        );
+        let path = segment_path("events", &key, 2);
+        assert_eq!(path, "tables/events/p/v1_3600000/000002.parquet");
+        let parsed = parse_segment_path(&path).expect("セグメントとして解釈できる");
+        assert_eq!(parsed.partition, key);
+        assert_eq!(parsed.partition.spec_id(), 1);
+        assert_eq!(parsed.partition.time_window(), Some(3_600_000));
+
+        // 複合キーでも spec ID が付く
+        let composite = PartitionKey::in_spec(
+            2,
+            vec![
+                PartitionComponent::TimeWindow(0),
+                PartitionComponent::StringIdentity(String::from("abc")),
+            ],
+        );
+        assert_eq!(
+            partition_directory("events", &composite),
+            "tables/events/p/v2_t0.s_YWJj"
+        );
+        let parsed = parse_segment_path("tables/events/p/v2_t0.s_YWJj/000000.parquet")
+            .expect("複合キーとして解釈できる");
+        assert_eq!(parsed.partition, composite);
+
+        // spec 1 以降の値 transform のパスも往復する
+        for (key, name) in [
+            (
+                PartitionKey::single_in_spec(1, PartitionComponent::Identity(-1)),
+                "v1_i64_ffffffffffffffff",
+            ),
+            (
+                PartitionKey::single_in_spec(3, PartitionComponent::Void),
+                "v3_void",
+            ),
+            (
+                PartitionKey::single_in_spec(4, PartitionComponent::Null),
+                "v4_null",
+            ),
+        ] {
+            assert_eq!(
+                partition_directory("events", &key),
+                format!("tables/events/p/{name}")
+            );
+            let path = format!("tables/events/p/{name}/000000.parquet");
+            let parsed = parse_segment_path(&path).expect("セグメントとして解釈できる");
+            assert_eq!(parsed.partition, key);
+        }
+    }
+
+    /// spec ID の接頭辞として不正な名前は受け付けない。
+    #[test]
+    fn invalid_spec_id_prefixes_are_rejected() {
+        for name in [
+            // spec 0 は接頭辞を付けない
+            "v0_0",
+            // 先頭に 0 を付けた spec ID
+            "v01_0",
+            // 接頭辞だけでコンポーネントが無い
+            "v1_",
+            // 数値でない spec ID
+            "vx_0",
+            // 31 bit を超える spec ID (u32 に収まらない)
+            "v4294967296_0",
+        ] {
+            let path = format!("tables/events/p/{name}/000000.parquet");
+            assert!(
+                parse_segment_path(&path).is_none(),
+                "不正な spec ID を受け入れた: name={name}"
+            );
+        }
+        // spec ID の上限に近い値も、正しく往復する
+        let key = PartitionKey::time_in_spec(u32::MAX, 0);
+        let path = segment_path("events", &key, 0);
+        let parsed = parse_segment_path(&path).expect("上限の spec ID を解釈できる");
+        assert_eq!(parsed.partition, key);
+    }
+
+    /// 復旧で見つけたパーティションは、spec ID の spec と突き合わせる。
+    #[test]
+    fn recovery_checks_the_spec_history() {
+        let schema = crate::parquet::schema::Schema::new(vec![crate::parquet::schema::Field::new(
+            "label",
+            DataType::String,
+        )])
+        .expect("テストのスキーマは正しい");
+        let hourly = PartitionSpec::time(PartitionTransform::Hour);
+        let by_label = PartitionSpec::identity(0);
+        let specs = PartitionSpecs::new(vec![hourly, by_label], 1).expect("履歴は正しい");
+        // spec 0 の時間 transform のキーは、履歴の spec 0 と一致する
+        assert!(partition_matches_specs(
+            &PartitionKey::time(0),
+            &specs,
+            &schema
+        ));
+        // spec 1 の String の identity transform のキーは、履歴の spec 1 と一致する
+        assert!(partition_matches_specs(
+            &PartitionKey::single_in_spec(1, PartitionComponent::StringIdentity(String::from("a"))),
+            &specs,
+            &schema
+        ));
+        // 履歴に無い spec ID のキーは受け付けない
+        assert!(!partition_matches_specs(
+            &PartitionKey::time_in_spec(2, 0),
+            &specs,
+            &schema
+        ));
+        // spec ID が合っていても、コンポーネントの種類が spec と違えば受け付けない
+        assert!(!partition_matches_specs(
+            &PartitionKey::single_in_spec(1, PartitionComponent::Identity(1)),
+            &specs,
+            &schema
+        ));
     }
 
     /// 復旧で見つけたパーティションのコンポーネントは、spec のフィールドと突き合わせる。

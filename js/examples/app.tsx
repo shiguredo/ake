@@ -34,6 +34,9 @@ import {
   compositePartitionRows,
   compositePartitionRunning,
   runCompositePartitionDemoOnce,
+  partitionEvolutionRows,
+  partitionEvolutionRunning,
+  runPartitionEvolutionDemoOnce,
   runStringIdentityDemoOnce,
   stringIdentityRows,
   stringIdentityRunning,
@@ -552,6 +555,63 @@ function CompositePartitionDemo(): JSX.Element {
 }
 
 /**
+ * partition spec の変更のデモを行う区画
+ *
+ * 最初は時間 transform の spec で行を書き、そのあと spec を kind の identity transform に
+ * 変える。古いデータファイルは spec 0 のまま、新しいデータファイルは `v1_` の接頭辞を持つ
+ * パスに書かれ、両方が 1 つのテーブルに残ることを見せる。
+ */
+function PartitionEvolutionDemo(): JSX.Element {
+  const rows = partitionEvolutionRows.value;
+  return (
+    <Section title="8. パーティションの変更">
+      <p class="mb-3 text-sm text-slate-600">
+        実行中に partition spec を変えるデモです。最初は時間 transform で行を書き、そのあと
+        保存済みのテーブルの spec を <code class="font-mono text-xs">kind</code> の identity
+        transform に変えて続きの行を書きます。古いデータファイルは作成時の spec ID のまま残り、
+        新しいデータファイルは <code class="font-mono text-xs">p/v1_&lt;キー&gt;</code>{" "}
+        のパスに書かれます。保持期間を 設定したストアでは値 transform の spec
+        を使えないため、このデモも本体とは別の、 保持期間を設定しないストアを使います。
+      </p>
+      <Button
+        label="デモを実行する"
+        variant="secondary"
+        onClick={() => {
+          void runPartitionEvolutionDemoOnce();
+        }}
+      />
+      {partitionEvolutionRunning.value && (
+        <span class="ml-3 text-xs text-slate-500">デモを実行しています。</span>
+      )}
+      {rows !== undefined && (
+        <div class="mt-3 overflow-auto rounded border border-slate-200">
+          <table class="w-full text-sm">
+            <thead>
+              <tr class="text-left text-xs text-slate-500">
+                <th class="px-3 py-2 font-normal">パーティション</th>
+                <th class="px-3 py-2 font-normal">spec ID</th>
+                <th class="px-3 py-2 font-normal">行数</th>
+                <th class="px-3 py-2 font-normal">データファイル</th>
+              </tr>
+            </thead>
+            <tbody>
+              {rows.map((row) => (
+                <tr class="border-t border-slate-100">
+                  <td class="px-3 py-1 font-mono text-xs">{row.partition}</td>
+                  <td class="px-3 py-1 tabular-nums">{row.specId}</td>
+                  <td class="px-3 py-1 tabular-nums">{row.rows}</td>
+                  <td class="px-3 py-1 font-mono text-xs">{row.path}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+    </Section>
+  );
+}
+
+/**
  * NULL を含む値 transform のデモを行う区画
  *
  * ソースのカラムが NULL の行は transform を適用せず、`p/null` の 1 つのパーティションへ
@@ -648,6 +708,7 @@ export function App(): JSX.Element {
       <StringIdentityDemo />
       <NullPartitionDemo />
       <CompositePartitionDemo />
+      <PartitionEvolutionDemo />
     </main>
   );
 }

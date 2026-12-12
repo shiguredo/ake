@@ -8,6 +8,7 @@ mod composite;
 mod identity;
 mod null_partition;
 mod partition;
+mod partition_evolution;
 mod retention;
 mod schema;
 mod string_identity;

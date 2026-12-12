@@ -12,7 +12,7 @@ import type {
 } from "./wasm.ts";
 
 /** タブと共有ワーカーで照合する版。メッセージの互換性を壊す変更では値を上げる */
-export const WORKER_PROTOCOL_VERSION = 8;
+export const WORKER_PROTOCOL_VERSION = 9;
 
 /** メンテナンスで使う時計の値 */
 export interface MaintenanceClock {
@@ -82,6 +82,24 @@ export interface CreateTableRequest {
    * あり、同じ名前で違う指定のテーブルは登録できない。
    */
   readonly partition?: readonly PartitionDefinition[];
+  /**
+   * partition spec の履歴。spec ID の昇順に並び、添字が spec ID である
+   *
+   * 省略した場合は `partition` を spec 0 だけの履歴として扱う。既存のストアを開き直す
+   * ときに、カタログに記録した履歴を渡す。
+   */
+  readonly partitions?: readonly (readonly PartitionDefinition[])[];
+  /** 新しい書き込みに使う spec の ID。省略した場合は履歴の最後の spec を使う */
+  readonly defaultSpecId?: number;
+}
+
+/** テーブルの partition spec を変更する依頼 */
+export interface AlterPartitionRequest {
+  readonly type: "alterPartition";
+  readonly id: number;
+  readonly name: string;
+  /** 新しい spec のパーティションの指定 */
+  readonly partition: readonly PartitionDefinition[];
 }
 
 /**
@@ -279,6 +297,7 @@ export interface CloseRequest {
 export type WorkerRequest =
   | OpenRequest
   | CreateTableRequest
+  | AlterPartitionRequest
   | AppendRequest
   | CreateJsonTableRequest
   | AppendJsonRequest
@@ -310,6 +329,7 @@ export type ResultValue =
   | { readonly kind: "removedSealed"; readonly removed: number }
   | { readonly kind: "maintenanceClock"; readonly clock: MaintenanceClock }
   | { readonly kind: "reclaimed"; readonly paths: readonly string[] }
+  | { readonly kind: "alteredPartition"; readonly specId: number }
   | { readonly kind: "done" };
 
 /** 依頼の成功を知らせる応答 */

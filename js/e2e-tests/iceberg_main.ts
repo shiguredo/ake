@@ -4682,6 +4682,196 @@ async function nullPartitionScenario(): Promise<Record<string, unknown>> {
   };
 }
 
+/**
+ * 実行中に partition spec を変えても、古い spec と新しい spec の行を両方読めることを確かめる
+ *
+ * 受け付けた時刻の 1 時間ごとの spec で書いた行と、kind の identity transform に変えた後の
+ * 行を同じテーブルに入れる。metadata.json には spec の履歴が残り、manifest は spec ごとに
+ * 分かれる。DuckDB は両方の spec のデータファイルを 1 つのテーブルとして読む。
+ */
+async function partitionEvolutionScenario(): Promise<Record<string, unknown>> {
+  const directory = newDirectory("partition-evolution");
+  const tableName = "evolved_events";
+  const schema = { id: "int32", kind: "string" } as const;
+
+  let dataFiles = 0;
+  let paths: readonly string[] = [];
+  let specCount = -1;
+  let defaultSpecId = -1;
+  let specTransforms: readonly string[] = [];
+  let manifestSpecIds: readonly number[] = [];
+  let duckCount = 0;
+  let duckTotal = 0;
+  let duckIds = 0;
+  let metadataOnlyDefaultSpecId = -1;
+  let metadataOnlyDataFiles = 0;
+  let metadataOnlyDuckCount = 0;
+
+  const store = await IcebergStore.open({
+    directory,
+    autoCommitIntervalMs: 0,
+    autoCompactMinSegments: 0,
+    snapshotRetentionCount: 3,
+  });
+  try {
+    const table = await store.table(tableName, schema, { partition: { transform: "hour" } });
+    table.append({ id: 1, kind: "a" });
+    table.append({ id: 2, kind: "b" });
+    await store.commit();
+
+    // 同じテーブルの spec を identity に変える。開いていたセグメントは確定し、以降の行は
+    // 新しい spec で書かれる
+    const specId = await store.alterPartition(tableName, { column: "kind", transform: "identity" });
+    if (specId !== 1) {
+      throw new Error(`partition spec id is not 1: specId=${specId}`);
+    }
+
+    // 行を追加せずにコミットしても、metadata.json の spec の履歴だけを新しい版として公開する
+    await store.commit();
+    const metadataOnly = await store.snapshot();
+    try {
+      const record = metadataOnly.records.get(tableName);
+      if (record === undefined) {
+        throw new Error("カタログにテーブルのレコードがない");
+      }
+      metadataOnlyDataFiles = record.dataFiles.length;
+      const metadata = JSON.parse(new TextDecoder().decode(record.metadataBytes)) as unknown;
+      if (typeof metadata === "object" && metadata !== null) {
+        const defaultId: unknown = Reflect.get(metadata, "default-spec-id");
+        metadataOnlyDefaultSpecId = typeof defaultId === "number" ? defaultId : -1;
+      }
+      const duckdb = new DuckDbIceberg();
+      await duckdb.open();
+      try {
+        await duckdb.register(record, await filesOfRecord(metadataOnly, tableName, record));
+        const rows = await duckdb.query(
+          `SELECT count(*) AS count FROM iceberg_scan('${record.tablePath}', version = '${record.version}')`,
+        );
+        metadataOnlyDuckCount = readNumber(rows[0], "count");
+      } finally {
+        await duckdb.close();
+      }
+    } finally {
+      await metadataOnly.close();
+    }
+
+    table.append({ id: 3, kind: "a" });
+    table.append({ id: 4, kind: "c" });
+    await store.commit();
+
+    const snapshot = await store.snapshot();
+    try {
+      const record = snapshot.records.get(tableName);
+      if (record === undefined) {
+        throw new Error("カタログにテーブルのレコードがない");
+      }
+      dataFiles = record.dataFiles.length;
+      paths = record.dataFiles.map((file) => file.relativePath).toSorted();
+
+      // metadata.json の partition-specs は履歴全体であり、default-spec-id が現在の spec
+      const metadata: unknown = JSON.parse(new TextDecoder().decode(record.metadataBytes));
+      if (typeof metadata === "object" && metadata !== null) {
+        const specs: unknown = Reflect.get(metadata, "partition-specs");
+        if (Array.isArray(specs)) {
+          specCount = specs.length;
+          specTransforms = specs.flatMap((spec) => {
+            if (typeof spec !== "object" || spec === null) {
+              return [];
+            }
+            const fields: unknown = Reflect.get(spec, "fields");
+            return Array.isArray(fields)
+              ? fields.map((field) =>
+                  typeof field === "object" && field !== null
+                    ? String(Reflect.get(field, "transform"))
+                    : "",
+                )
+              : [];
+          });
+        }
+        const defaultId: unknown = Reflect.get(metadata, "default-spec-id");
+        defaultSpecId = typeof defaultId === "number" ? defaultId : -1;
+      }
+      // manifest list のエントリーは、spec ID ごとに分かれている
+      const manifests: unknown = JSON.parse(record.manifestsJson ?? "[]");
+      if (Array.isArray(manifests)) {
+        manifestSpecIds = manifests
+          .map((entry): unknown =>
+            typeof entry === "object" && entry !== null
+              ? Reflect.get(entry, "partitionSpecId")
+              : undefined,
+          )
+          .filter((value): value is number => typeof value === "number")
+          .toSorted((left, right) => left - right);
+      }
+
+      const duckdb = new DuckDbIceberg();
+      await duckdb.open();
+      try {
+        await duckdb.register(record, await filesOfRecord(snapshot, tableName, record));
+        const rows = await duckdb.query(
+          `SELECT count(*) AS count, count(DISTINCT id) AS ids, CAST(sum(id) AS BIGINT) AS total FROM iceberg_scan('${record.tablePath}', version = '${record.version}')`,
+        );
+        const [row] = rows;
+        duckCount = readNumber(row, "count");
+        duckIds = readNumber(row, "ids");
+        duckTotal = Number(readIntegerString(row, "total"));
+      } finally {
+        await duckdb.close();
+      }
+    } finally {
+      await snapshot.close();
+    }
+  } finally {
+    await store.close();
+  }
+
+  // 同じディレクトリを開き直しても、履歴を復元して現在の spec で登録できる
+  let reopenedCount = 0;
+  let mismatchError = "";
+  const reopened = await IcebergStore.open({
+    directory,
+    autoCommitIntervalMs: 0,
+    autoCompactMinSegments: 0,
+  });
+  try {
+    await reopened.table(tableName, schema, {
+      partition: { column: "kind", transform: "identity" },
+    });
+    const reopenedRows = await reopened.read(tableName);
+    reopenedCount = reopenedRows.length;
+    try {
+      // 現在の spec と違う指定での登録は拒否する。変更は alterPartition でだけ行える
+      await reopened.table(tableName, schema, { partition: { transform: "hour" } });
+      mismatchError = "none";
+    } catch (error) {
+      mismatchError =
+        error instanceof PartitionSpecMismatchError
+          ? "PartitionSpecMismatchError"
+          : errorMessage(error);
+    }
+  } finally {
+    await reopened.close();
+    await IcebergStore.destroy(directory);
+  }
+
+  return {
+    dataFiles,
+    paths,
+    specCount,
+    defaultSpecId,
+    specTransforms,
+    manifestSpecIds,
+    duckCount,
+    duckIds,
+    duckTotal,
+    metadataOnlyDefaultSpecId,
+    metadataOnlyDataFiles,
+    metadataOnlyDuckCount,
+    reopenedCount,
+    mismatchError,
+  };
+}
+
 /** シナリオの一覧 */
 const SCENARIOS: readonly {
   readonly name: string;
@@ -4731,6 +4921,7 @@ const SCENARIOS: readonly {
   { name: "value_transforms", run: valueTransformsScenario },
   { name: "composite_partition", run: compositePartitionScenario },
   { name: "null_partition", run: nullPartitionScenario },
+  { name: "partition_evolution", run: partitionEvolutionScenario },
   { name: "large_events", run: largeEventsScenario },
   { name: "large_random", run: largeRandomScenario },
 ];
@@ -4761,7 +4952,7 @@ async function runAll(options: RunAllOptions = {}): Promise<readonly ScenarioRes
       console.log(`シナリオ完了: ${scenario.name}`);
     } catch (error) {
       // eslint-disable-next-line no-console
-      console.log(`シナリオ失敗: ${scenario.name}`);
+      console.log(`シナリオ失敗: ${scenario.name}: ${errorMessage(error)}`);
       results.push({
         name: scenario.name,
         ok: false,

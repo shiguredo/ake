@@ -10,7 +10,13 @@ import {
   tableDefinitionOf,
 } from "./messages.ts";
 import type { MaintenanceClock, ResultValue, WorkerRequest, WorkerResponse } from "./messages.ts";
-import { normalizePartition } from "./partition.ts";
+import {
+  currentPartitionOf,
+  normalizePartition,
+  normalizePartitionHistory,
+  partitionHistoryOf,
+  validatePartition,
+} from "./partition.ts";
 import { readStorageStatus, requestPersistence } from "./persistence.ts";
 import type { StorageStatus } from "./persistence.ts";
 import { DEFAULT_PARTITION_MS, normalizeRetention } from "./retention.ts";
@@ -26,6 +32,7 @@ import type {
   ColumnData,
   ColumnDefaults,
   FieldDefinition,
+  PartitionDefinition,
   PartitionSpec,
   Schema,
 } from "./schema.ts";
@@ -220,6 +227,8 @@ export interface SegmentInfo {
   readonly partitionIsTime: boolean;
   /** パーティションのディレクトリ名。複数フィールドでは `.` で結合した名前である */
   readonly partitionName: string;
+  /** パーティションが使う partition spec の ID。spec 0 は 0 である */
+  readonly partitionSpecId: number;
   /** Int64 の identity transform のパーティションの値。identity transform では無い場合 undefined */
   readonly partitionIdentity?: bigint;
   /** String の identity transform のパーティションの値。String の identity では無い場合 undefined */
@@ -338,6 +347,8 @@ type RegisteredTable =
       readonly definition: string;
       /** 登録しているスキーマのカラム定義 */
       readonly fields: readonly FieldDefinition[];
+      /** 現在の partition spec の指定 */
+      readonly partition?: readonly PartitionDefinition[];
       readonly table: Table<Schema>;
     }
   | { readonly type: "jsonTable"; readonly definition: string; readonly table: JsonTable };
@@ -565,6 +576,15 @@ export class Store {
       readonly defaults?: ColumnDefaults;
       /** パーティションの指定。省略した場合は受け付けた時刻の 1 時間ごとになる */
       readonly partition?: PartitionSpec;
+      /**
+       * partition spec の履歴。spec ID の昇順に並ぶ
+       *
+       * 省略した場合は `partition` を spec 0 だけの履歴として扱う。Iceberg のカタログに
+       * 記録した履歴を、ストアを開き直すときに渡す。
+       */
+      readonly partitions?: readonly PartitionSpec[];
+      /** 新しい書き込みに使う spec の ID。省略した場合は履歴の最後の spec を使う */
+      readonly defaultSpecId?: number;
     } = {},
   ): Promise<Table<TableSchema>> {
     this.#ensureOpen();
@@ -572,13 +592,21 @@ export class Store {
     const fields = fieldsOf(schema);
     const defaults = defaultsOf(fields, options.defaults);
     ensureRewritableDefaults(fields, defaults);
+    // 履歴が指定された場合は、現在の spec を履歴から決める。指定が無ければ、現在の
+    // パーティションの指定を spec 1 つだけの履歴として扱う
+    const history =
+      options.partitions === undefined
+        ? partitionHistoryOf(options.partition)
+        : normalizePartitionHistory(options.partitions, options.defaultSpecId);
+    const currentPartition = currentPartitionOf(history);
     const request = {
       type: "createTable",
       name,
       fields,
-      ...(options.partition === undefined
+      partition: currentPartition,
+      ...(options.partitions === undefined
         ? {}
-        : { partition: normalizePartition(options.partition) }),
+        : { partitions: history.specs, defaultSpecId: history.currentSpecId }),
     } as const;
     const definition = tableDefinitionOf(request);
     const existing = this.#tables.get(name);
@@ -614,7 +642,13 @@ export class Store {
           this.#ensureOpen();
         },
       );
-      this.#tables.set(name, { type: "table", definition, fields, table });
+      this.#tables.set(name, {
+        type: "table",
+        definition,
+        fields,
+        partition: currentPartition,
+        table,
+      });
       this.#updateBatchRows();
       return table;
     }
@@ -636,9 +670,57 @@ export class Store {
         this.#ensureOpen();
       },
     );
-    this.#tables.set(name, { type: "table", definition, fields, table });
+    this.#tables.set(name, {
+      type: "table",
+      definition,
+      fields,
+      partition: currentPartition,
+      table,
+    });
     this.#updateBatchRows();
     return table;
+  }
+
+  /**
+   * テーブルの partition spec を変更する
+   *
+   * 新しい spec を履歴の末尾へ追加し、以降の行の追加を新しい spec で行う。開いている
+   * セグメントは先に確定する。既存のデータファイルは、作成時の spec のまま読める。
+   * 追加した spec ID を返す。
+   *
+   * 存在しないテーブルを指定した場合と、パーティションの指定が正しくない場合は例外を
+   * 投げる。
+   */
+  async alterPartition(name: string, partition: PartitionSpec): Promise<number> {
+    this.#ensureOpen();
+    const existing = this.#tables.get(name);
+    if (existing === undefined || existing.type !== "table") {
+      throw new RangeError(`unknown table: name=${name}`);
+    }
+    const current = normalizePartition(partition);
+    validatePartition(current, existing.fields);
+    const value = await this.#request({
+      type: "alterPartition",
+      name,
+      partition: current,
+    });
+    if (value.kind !== "alteredPartition") {
+      throw new Error(`unexpected response: expected alteredPartition, actual=${value.kind}`);
+    }
+    this.#ensureOpen();
+    this.#tables.set(name, {
+      type: "table",
+      definition: tableDefinitionOf({
+        type: "createTable",
+        name,
+        fields: existing.fields,
+        partition: current,
+      }),
+      fields: existing.fields,
+      partition: current,
+      table: existing.table,
+    });
+    return value.specId;
   }
 
   /**
@@ -934,6 +1016,7 @@ export class Store {
           partitionStartMs: segment.partitionStartMs,
           partitionIsTime: segment.partitionIsTime,
           partitionName: segment.partitionName,
+          partitionSpecId: segment.partitionSpecId,
           sequence: segment.sequence,
           lastSequence: segment.lastSequence,
           bytes: segment.bytes,

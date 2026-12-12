@@ -4,6 +4,7 @@
 
 - 1 つのスナップショットは、1 つの manifest list を持つ
 - 追記だけのスナップショットは、追加したファイルだけを新しい manifest に書き、manifest list には前の版までのデータ用 manifest も並べる
+- partition spec の履歴があるテーブルでは、データ manifest も削除 manifest も spec ごとに分ける。詳しくは [パーティションの変更](partition_evolution.md) を参照する
 - ファイルを置き換える・削除するスナップショットは、データ用 manifest をすべてのファイルで書き直し、manifest list もその 1 つだけにする
 - Deletion Vectors がある場合は、削除用の manifest も 1 つ持つ。削除用 manifest は毎回すべての削除ベクターで書き直す
 - manifest と manifest list の Avro スキーマは仕様で固定されているため、`.avsc` ファイルとして持つ

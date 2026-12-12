@@ -17,6 +17,7 @@ import {
   tableDefinitionOf,
 } from "./messages.ts";
 import type {
+  AlterPartitionRequest,
   AppendJsonRequest,
   DeleteFilesRequest,
   AppendRequest,
@@ -45,8 +46,12 @@ interface TableRegistration {
   readonly definition: string;
   /** スカラーカラムのテーブルの場合は、そのカラム定義 */
   readonly fields?: readonly FieldDefinition[];
-  /** スカラーカラムのテーブルの場合の、パーティションの指定 */
+  /** スカラーカラムのテーブルの場合の、パーティションの指定 (現在の spec) */
   readonly partition?: readonly PartitionDefinition[];
+  /** スカラーカラムのテーブルの場合の、partition spec の履歴 */
+  readonly partitions?: readonly (readonly PartitionDefinition[])[];
+  /** 新しい書き込みに使う spec の ID */
+  readonly defaultSpecId?: number;
 }
 
 /** 開いているストアの状態 */
@@ -415,11 +420,26 @@ function createTable(
     throw tableDefinitionConflict(request.name);
   }
   if (request.type === "createTable") {
-    current.runner.createTable(request.name, request.fields, partition);
+    // カタログに記録した spec の履歴があれば、それを使ってエンジンのテーブルを作る。
+    // 省略した場合は、現在の spec だけの履歴になる
+    const { partitions } = request;
+    if (partitions === undefined) {
+      current.runner.createTable(request.name, request.fields, partition);
+    } else {
+      const defaultSpecId = request.defaultSpecId ?? partitions.length - 1;
+      current.runner.createTableWithHistory(
+        request.name,
+        request.fields,
+        partitions,
+        defaultSpecId,
+      );
+    }
     current.tables.set(request.name, {
       definition,
       fields: request.fields,
       ...(partition === undefined ? {} : { partition }),
+      ...(partitions === undefined ? {} : { partitions }),
+      ...(request.defaultSpecId === undefined ? {} : { defaultSpecId: request.defaultSpecId }),
     });
   } else {
     current.runner.createJsonTable(
@@ -430,6 +450,40 @@ function createTable(
     );
     current.tables.set(request.name, { definition });
   }
+}
+
+/**
+ * テーブルの partition spec を変更する
+ *
+ * エンジンは開いているセグメントを確定し、以降の追加を新しい spec で書く。同じワーカーを
+ * 共有するタブのために、登録している現在の spec も新しいものへ置き換える。
+ */
+function alterPartition(current: OpenStore, request: AlterPartitionRequest): number {
+  const existing = current.tables.get(request.name);
+  if (existing === undefined) {
+    throw new RangeError(`unknown table: name=${request.name}`);
+  }
+  const specId = current.runner.alterPartition(request.name, request.partition);
+  if (existing.fields !== undefined) {
+    // 現在の spec が変わったため、テーブルの定義も作り直す。履歴は末尾へ追加する
+    const partitions = [
+      ...(existing.partitions ?? [existing.partition ?? [{ transform: "hour" }]]),
+      request.partition,
+    ];
+    current.tables.set(request.name, {
+      definition: tableDefinitionOf({
+        type: "createTable",
+        name: request.name,
+        fields: existing.fields,
+        partition: request.partition,
+      }),
+      fields: existing.fields,
+      partition: request.partition,
+      partitions,
+      defaultSpecId: specId,
+    });
+  }
+  return specId;
 }
 
 /** 行を追加する。追加できなかった場合は、捨てた行数をタブへ知らせる */
@@ -761,6 +815,13 @@ async function dispatch(port: MessagePort, request: WorkerRequest): Promise<void
             request.defaults,
             request.lineage,
           ),
+        }));
+        break;
+      }
+      case "alterPartition": {
+        void reply(port, request.id, () => ({
+          kind: "alteredPartition",
+          specId: alterPartition(openStore(port), request),
         }));
         break;
       }
