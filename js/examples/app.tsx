@@ -17,7 +17,7 @@ import {
   collecting,
   commit,
   compact,
-  download,
+  downloadSegments,
   droppedReasons,
   droppedRows,
   errorMessage,
@@ -170,28 +170,55 @@ function formatPartitionRange(startMs: number, widthMs: number): string {
   return `${formatPartitionTime(startMs)} – ${formatPartitionTime(startMs + widthMs)} UTC`;
 }
 
-/** 確定済みのデータファイル 1 つ分の行 */
-function DataFileRow(props: { readonly dataFile: SegmentInfo }): JSX.Element {
-  const { dataFile } = props;
+/** パーティション 1 つ分の、データファイルのまとまり */
+interface PartitionGroup {
+  readonly startMs: number;
+  readonly widthMs: number;
+  readonly files: readonly SegmentInfo[];
+}
+
+/** データファイルをパーティションごとにまとめる */
+function partitionGroupsOf(files: readonly SegmentInfo[]): readonly PartitionGroup[] {
+  const groups = new Map<string, { startMs: number; widthMs: number; files: SegmentInfo[] }>();
+  for (const file of files) {
+    const key = `${file.partitionMs}:${file.partitionStartMs}`;
+    const group = groups.get(key);
+    if (group === undefined) {
+      groups.set(key, {
+        startMs: file.partitionStartMs,
+        widthMs: file.partitionMs,
+        files: [file],
+      });
+    } else {
+      group.files.push(file);
+    }
+  }
+  return [...groups.values()].toSorted((left, right) => left.startMs - right.startMs);
+}
+
+/** パーティション 1 つ分の行 */
+function PartitionRow(props: { readonly group: PartitionGroup }): JSX.Element {
+  const { group } = props;
+  const rows = group.files.every((file) => file.rows !== undefined)
+    ? group.files.reduce((total, file) => total + (file.rows ?? 0n), 0n)
+    : undefined;
+  const bytes = group.files.reduce((total, file) => total + file.bytes, 0n);
   return (
-    <tr class="border-t border-slate-100">
-      <td class="py-1 pr-3 text-xs" title={dataFile.path}>
-        <span class="block">
-          {formatPartitionRange(dataFile.partitionStartMs, dataFile.partitionMs)}
-        </span>
-        <span class="block truncate font-mono text-[11px] text-slate-500">
-          {dataFile.path.split("/").at(-1)}
-        </span>
-      </td>
+    <tr
+      class="border-t border-slate-100"
+      data-files={group.files.map((file) => file.path).join("\n")}
+    >
+      <td class="py-1 pr-3 text-xs">{formatPartitionRange(group.startMs, group.widthMs)}</td>
+      <td class="py-1 pr-3 text-right tabular-nums">{group.files.length.toLocaleString()}</td>
       <td class="py-1 pr-3 text-right tabular-nums">
-        {dataFile.rows === undefined ? "不明" : dataFile.rows.toLocaleString()}
+        {rows === undefined ? "不明" : rows.toLocaleString()}
       </td>
-      <td class="py-1 pr-3 text-right tabular-nums">{formatBytes(dataFile.bytes)}</td>
+      <td class="py-1 pr-3 text-right tabular-nums">{formatBytes(bytes)}</td>
       <td class="py-1 text-right">
         <Button
           label="ダウンロード"
           onClick={() => {
-            void download(dataFile);
+            void downloadSegments(group.files);
           }}
         />
       </td>
@@ -217,9 +244,8 @@ function DataFiles(): JSX.Element {
     <Section title="2. 保存された Iceberg のデータファイル">
       <p class="mb-3 text-sm text-slate-600">
         Iceberg のデータファイルは OPFS に保存されます。Iceberg のメタデータとカタログは IndexedDB
-        にあります。ダウンロードしたデータファイルは、Parquet として手元の DuckDB でも読めます。
-        表の 1 行が、1 つの Iceberg のデータファイルです。どのパーティションのファイルかを、
-        パーティションの期間で示します。
+        にあります。ダウンロードしたデータファイルは、Parquet として手元の DuckDB でも読めます。 1
+        分ごとのパーティションごとに、データファイルの数と行数を表示します。
       </p>
       <p class="mb-3 text-sm text-slate-600">
         小さなデータファイルが {COMPACTION_MIN_SEGMENTS} 個たまると、自動で 1
@@ -239,6 +265,7 @@ function DataFiles(): JSX.Element {
           <thead class="sticky top-0 bg-white">
             <tr class="text-left text-xs text-slate-500">
               <th class="py-2 pr-3 font-normal">パーティション (UTC)</th>
+              <th class="w-24 py-2 pr-3 text-right font-normal">データファイル</th>
               <th class="w-20 py-2 pr-3 text-right font-normal">行数</th>
               <th class="w-24 py-2 pr-3 text-right font-normal">サイズ</th>
               <th class="w-32 py-2">
@@ -247,13 +274,13 @@ function DataFiles(): JSX.Element {
             </tr>
           </thead>
           <tbody>
-            {segments.value.map((dataFile) => (
-              <DataFileRow key={dataFile.id} dataFile={dataFile} />
+            {partitionGroupsOf(segments.value).map((group) => (
+              <PartitionRow key={`${group.startMs}:${group.widthMs}`} group={group} />
             ))}
           </tbody>
         </table>
         {segments.value.length === 0 && (
-          <p class="py-2 text-sm text-slate-500">確定済みのデータファイルは、まだありません。</p>
+          <p class="py-2 text-sm text-slate-500">確定済みのパーティションは、まだありません。</p>
         )}
       </div>
       <div class="mt-3 flex items-center gap-3">

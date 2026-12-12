@@ -941,8 +941,8 @@ async function clearStorageNow(): Promise<void> {
   }
 }
 
-/** セグメントの Parquet ファイルをダウンロードする */
-export function download(segment: SegmentInfo): Promise<void> {
+/** データファイルの Parquet をダウンロードする */
+export function downloadSegments(dataFiles: readonly SegmentInfo[]): Promise<void> {
   return run(() =>
     serializeStoreOperation(async () => {
       if (store === undefined) {
@@ -950,18 +950,20 @@ export function download(segment: SegmentInfo): Promise<void> {
       }
       const snapshot = await store.snapshot();
       try {
-        // 画面のセグメントは前の一覧から来ている。最新の一覧で取得し直す
-        const current = snapshot.segments.find(({ id }) => id === segment.id);
-        if (current === undefined) {
-          throw new Error(`segment is no longer available: id=${segment.id}`);
+        for (const segment of dataFiles) {
+          // 画面の一覧は前のスナップショットから来ている。最新の一覧で取得し直す
+          const current = snapshot.segments.find(({ id }) => id === segment.id);
+          if (current === undefined) {
+            throw new Error(`segment is no longer available: id=${segment.id}`);
+          }
+          const file = await snapshot.getFile(current);
+          const url = URL.createObjectURL(file);
+          const anchor = document.createElement("a");
+          anchor.href = url;
+          anchor.download = `${segment.id.replaceAll("/", "-")}.parquet`;
+          anchor.click();
+          URL.revokeObjectURL(url);
         }
-        const file = await snapshot.getFile(current);
-        const url = URL.createObjectURL(file);
-        const anchor = document.createElement("a");
-        anchor.href = url;
-        anchor.download = `${segment.id.replaceAll("/", "-")}.parquet`;
-        anchor.click();
-        URL.revokeObjectURL(url);
       } finally {
         await snapshot.close();
       }

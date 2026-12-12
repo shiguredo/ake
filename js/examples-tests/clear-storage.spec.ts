@@ -86,8 +86,10 @@ async function readTab(tab: Page): Promise<TabState> {
     failed: (await tab.locator("p.fixed").count()) > 0,
     collecting: await tab.getByRole("button", { name: "収集を止める" }).isVisible(),
     segmentPaths: await tab
-      .locator("td[title]")
-      .evaluateAll((cells) => cells.map((cell) => cell.getAttribute("title") ?? "")),
+      .locator("tr[data-files]")
+      .evaluateAll((rows) =>
+        rows.flatMap((row) => (row.dataset["files"] ?? "").split("\n").filter(Boolean)),
+      ),
     // 3 桁ごとの区切りを取り除いて数にする
     appendedRows: Number((appendedText ?? "").replaceAll(/\D/gu, "")),
     noDroppedRows: await tab.getByText(NO_DROPPED_ROWS, { exact: true }).isVisible(),
