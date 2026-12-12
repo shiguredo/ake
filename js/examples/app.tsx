@@ -9,7 +9,6 @@ import {
   RETENTION_MINUTES,
   SEGMENT_INTERVAL_MS,
   SNAPSHOT_RETENTION_COUNT,
-  VIEW,
   activeQuery,
   appendedRows,
   busy,
@@ -305,8 +304,8 @@ function Query(): JSX.Element {
   return (
     <Section title="4. DuckDB-Wasm で集計する">
       <p class="mb-3 text-sm text-slate-600">
-        保存した Iceberg のテーブルを、<code class="font-mono">{VIEW}</code>{" "}
-        という名前のビューとして参照できます。共通の項目は型付きのカラムに、統計情報の全体は{" "}
+        保存した Iceberg のテーブルを、<code class="font-mono">iceberg_scan</code>{" "}
+        で読みます。共通の項目は型付きのカラムに、統計情報の全体は{" "}
         <code class="font-mono">payload</code> (VARIANT) に入っています。
       </p>
       <p class="mb-3 text-sm text-slate-600">

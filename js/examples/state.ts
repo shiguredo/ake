@@ -6,7 +6,7 @@ import { signal } from "@preact/signals";
 import type { JsonSchema, JsonTable, SegmentInfo } from "@shiguredo/ake";
 import { Store } from "@shiguredo/ake";
 
-import { forgetFiles, runQuery } from "./duckdb.ts";
+import { ICEBERG_SCAN, forgetFiles, runQuery } from "./duckdb.ts";
 import type { QueryResult } from "./duckdb.ts";
 import { startLoopback } from "./webrtc.ts";
 import type { Loopback } from "./webrtc.ts";
@@ -134,7 +134,7 @@ export const PRESETS: readonly { readonly label: string; readonly sql: string }[
   {
     label: "種類ごとの行数",
     sql: `SELECT type, count(*) AS rows, CAST(min(stats_time) AS VARCHAR) AS first_time, CAST(max(stats_time) AS VARCHAR) AS last_time
-FROM ${VIEW}
+FROM ${ICEBERG_SCAN}
 GROUP BY type
 ORDER BY rows DESC`,
   },
@@ -142,7 +142,7 @@ ORDER BY rows DESC`,
     label: "パーティションごとの行数",
     sql: `SELECT CAST(epoch_ms(_ake_partition_start_ms) AS VARCHAR) AS partition_start_utc,
        _ake_partition_start_ms AS partition_start_ms, partition_ms, count(*) AS rows
-FROM ${VIEW}
+FROM ${ICEBERG_SCAN}
 GROUP BY _ake_partition_start_ms, partition_ms
 ORDER BY _ake_partition_start_ms DESC`,
   },
@@ -152,7 +152,7 @@ ORDER BY _ake_partition_start_ms DESC`,
 SELECT CAST(stats_time AS VARCHAR) AS stats_time,
        CAST(payload.bytesSent AS BIGINT) AS bytes_sent,
        CAST(payload.messagesSent AS BIGINT) AS messages_sent
-FROM ${VIEW}
+FROM ${ICEBERG_SCAN}
 WHERE type = 'data-channel' AND connection = 'caller'
 ORDER BY stats_time DESC
 LIMIT 10`,
@@ -163,7 +163,7 @@ LIMIT 10`,
        CAST(payload.framesEncoded AS BIGINT) AS frames_encoded,
        CAST(payload.bytesSent AS BIGINT) AS bytes_sent,
        CAST(payload.framesPerSecond AS DOUBLE) AS frames_per_second
-FROM ${VIEW}
+FROM ${ICEBERG_SCAN}
 WHERE type = 'outbound-rtp'
 ORDER BY stats_time DESC
 LIMIT 10`,
@@ -407,8 +407,15 @@ async function queryCommitted(sql: string): Promise<void> {
   }
   const snapshot = await store.snapshot();
   try {
-    queryResult.value = await runQuery(snapshot, TABLE, VIEW, PARTITION_MS, sql);
-    activeQuery.value = sql;
+    const result = await runQuery(snapshot, TABLE, VIEW, PARTITION_MS, sql);
+    queryResult.value = result;
+    if (result !== undefined) {
+      activeQuery.value = result.sql;
+      // 目印の入った SQL だけ、実際の iceberg_scan の呼び出しに置き換える
+      if (queryText.value.includes(ICEBERG_SCAN)) {
+        queryText.value = result.sql;
+      }
+    }
   } finally {
     await snapshot.close();
   }

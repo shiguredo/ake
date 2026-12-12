@@ -228,6 +228,13 @@ test("収集中のタブがあるときに別のタブから削除すると、�
 
     // 確定済みのセグメントと、確定していない行の両方がある状態で削除する
     await collectAndCommit(collector);
+    // 画面に出す SQL は、目印ではなく実際の iceberg_scan の呼び出しになっている
+    const shownSql = await waitUntil(
+      "集計の SQL に iceberg_scan が出ること",
+      () => collector.locator("textarea").inputValue(),
+      (text) => text.includes("iceberg_scan("),
+    );
+    assert.ok(!shownSql.includes("{{iceberg_scan}}"), "SQL の目印が展開されていない");
 
     // 取り消せない操作のため、確認のダイアログが表示される。これを許可する
     page.once("dialog", (dialog) => {

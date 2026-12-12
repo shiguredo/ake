@@ -10,7 +10,12 @@ import type { CatalogSnapshot } from "@shiguredo/ake";
 export interface QueryResult {
   readonly columns: readonly string[];
   readonly rows: readonly (readonly string[])[];
+  /** 実際に実行した SQL。iceberg_scan の呼び出しを展開したものである */
+  readonly sql: string;
 }
+
+/** SQL の中で iceberg_scan の呼び出しに置き換える目印 */
+export const ICEBERG_SCAN = "{{iceberg_scan}}";
 
 /** DuckDB-Wasm のデータベースと接続 */
 interface Duckdb {
@@ -214,20 +219,21 @@ export async function runQuery(
     }
   }
 
+  const scan = `iceberg_scan(${quote(tablePath)}, version = ${quote(String(version))})`;
   // 開始時刻は Iceberg のパーティション列をそのまま使う。
   // パーティションの幅は Iceberg のメタデータにないため、ストアの設定を列として足す
-  await connection.query(
-    `CREATE OR REPLACE VIEW ${view} AS
-     SELECT *, ${String(partitionMs)} AS partition_ms
-     FROM iceberg_scan(${quote(tablePath)}, version = ${quote(String(version))})`,
-  );
+  const source = `(SELECT *, ${String(partitionMs)} AS partition_ms FROM ${scan}) AS ake_scan`;
+  await connection.query(`CREATE OR REPLACE VIEW ${view} AS SELECT * FROM ${source}`);
 
-  const result = await connection.query(sql);
+  // 表示する SQL にも iceberg_scan を出す。目印がなければそのまま実行する
+  const expandedSql = sql.replaceAll(ICEBERG_SCAN, source);
+  const result = await connection.query(expandedSql);
   const columns = result.schema.fields.map((field) => field.name);
   // 行と値の型は SQL によって実行時に決まるため、unknown として受け取って変換する
   const resultRows: readonly unknown[] = result.toArray();
   return {
     columns,
     rows: resultRows.map((row) => columns.map((column) => display(columnOf(row, column)))),
+    sql: expandedSql,
   };
 }
