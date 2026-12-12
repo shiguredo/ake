@@ -115,8 +115,8 @@ function Collector(): JSX.Element {
     <Section title="1. 統計情報を溜める">
       <p class="mb-3 text-sm text-slate-600">
         同じページの中で 2 つの WebRTC の接続をつなぎ、1 秒ごとの getStats() の結果を JSON
-        のまま追加します。追加した行は、{SEGMENT_INTERVAL_SECONDS} 秒ごとに自動で Parquet
-        ファイルとして確定されます。
+        のまま追加します。追加した行は、{SEGMENT_INTERVAL_SECONDS} 秒ごとに Iceberg
+        のスナップショットとして公開されます。
       </p>
       <div class="mb-3 flex gap-2">
         {collecting.value ? (
@@ -200,10 +200,10 @@ function confirmAndClear(): void {
 /** 確定済みのセグメントの一覧 */
 function Segments(): JSX.Element {
   return (
-    <Section title="2. 保存された Parquet ファイル">
+    <Section title="2. 保存された Iceberg のファイル">
       <p class="mb-3 text-sm text-slate-600">
-        確定されたファイルは OPFS に保存されます。ダウンロードしたファイルは、手元の DuckDB
-        でもそのまま読めます。
+        Iceberg のデータファイルは OPFS に保存されます。Iceberg のメタデータとカタログは IndexedDB
+        にあります。ダウンロードしたデータファイルは、手元の DuckDB でもそのまま読めます。
       </p>
       <p class="mb-3 text-sm text-slate-600">
         小さなファイルが {COMPACTION_MIN_SEGMENTS} 個たまると、自動で 1
@@ -415,8 +415,8 @@ export function App(): JSX.Element {
       <header>
         <h1 class="text-2xl font-bold">Ake のサンプル</h1>
         <p class="mt-1 text-sm text-slate-600">
-          WebRTC の統計情報をブラウザの中の Parquet
-          ファイルに溜め、その場で集計します。データはブラウザの外へ送りません。
+          WebRTC の統計情報をブラウザの中の Iceberg
+          のテーブルに溜め、その場で集計します。データはブラウザの外へ送りません。
         </p>
       </header>
       <Status />
