@@ -113,21 +113,17 @@ async function registerSnapshot(
   }
 
   const paths = new Set<string>();
-  // ストアを削除して作り直すと、同じパスのファイルが別の内容で作り直される。
-  // 登録済みのパスは先に外してから、新しい内容を登録する
-  const replaceRegistered = async (path: string, register: () => Promise<void>): Promise<void> => {
-    if (registered.has(path)) {
-      await database.dropFile(path);
-      registered.delete(path);
-    }
-    await register();
-    registered.add(path);
-  };
+  // 同じ DuckDB を使っている間は、登録したファイルの内容は変わらない。
+  // ストアを作り直すときは forgetFiles() が DuckDB ごと終了する
   const registerBuffer = async (path: string, bytes: Uint8Array): Promise<void> => {
     paths.add(path);
+    if (registered.has(path)) {
+      return;
+    }
     // registerFileBuffer() はバッファを Worker へ転送する。呼び出し側の配列を
     // 切り離さないよう、毎回複製して渡す
-    await replaceRegistered(path, () => database.registerFileBuffer(path, copyBytes(bytes)));
+    await database.registerFileBuffer(path, copyBytes(bytes));
+    registered.add(path);
   };
 
   await registerBuffer(record.metadataPath, record.metadataBytes);
@@ -154,25 +150,29 @@ async function registerSnapshot(
       throw new Error(`data file is missing: path=${dataFile.relativePath}`);
     }
     paths.add(dataFile.path);
-    // ストアを削除して作り直すと、同じパスのファイルが別の内容で作り直される。
-    // 古い File を読まないよう、データファイルは毎回登録し直す
-    const file = await snapshot.getFile(segment);
-    await replaceRegistered(dataFile.path, () =>
-      database.registerFileHandle(dataFile.path, file, DuckDBDataProtocol.BROWSER_FILEREADER, true),
-    );
+    if (!registered.has(dataFile.path)) {
+      const file = await snapshot.getFile(segment);
+      await database.registerFileHandle(
+        dataFile.path,
+        file,
+        DuckDBDataProtocol.BROWSER_FILEREADER,
+        true,
+      );
+      registered.add(dataFile.path);
+    }
   }
   for (const deleteFile of record.deleteFiles ?? []) {
     paths.add(deleteFile.puffinPath);
-    // データファイルと同じく、削除ベクターも毎回登録し直す
-    const file = await snapshot.getDeleteFile(deleteFile);
-    await replaceRegistered(deleteFile.puffinPath, () =>
-      database.registerFileHandle(
+    if (!registered.has(deleteFile.puffinPath)) {
+      const file = await snapshot.getDeleteFile(deleteFile);
+      await database.registerFileHandle(
         deleteFile.puffinPath,
         file,
         DuckDBDataProtocol.BROWSER_FILEREADER,
         true,
-      ),
-    );
+      );
+      registered.add(deleteFile.puffinPath);
+    }
   }
 
   return { tablePath: record.tablePath, version: record.version, paths };
