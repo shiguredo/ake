@@ -227,7 +227,7 @@ const table = await store.jsonTable("http_log", {
 });
 ```
 
-Shredding の定義は Parquet のスキーマの一部であり、Iceberg のスキーマには現れない。同じテーブルへ書き込むときは、同じ `shredded` を指定する。定義を変えると、Parquet のスキーマが違うファイルが同じテーブルに混ざり、コンパクションが `SchemaMismatchError` で止まる。詳しくは [Variant の Shredding](iceberg/variant-shredding.md) を参照する。
+Shredding の定義は Parquet のスキーマの一部であり、Iceberg のスキーマには現れない。同じテーブルへ書き込むときは、同じ `shredded` を指定する。定義を変えると、Parquet のスキーマが違うファイルが同じテーブルに混ざり、コンパクションが `SchemaMismatchError` で止まる。詳しくは [Variant の Shredding](iceberg/variant_shredding.md) を参照する。
 
 元のストアを閉じ始めた後は、取得済みのテーブルにも追記できない。
 
@@ -242,7 +242,7 @@ const deleted = await store.deleteWhere(
 );
 ```
 
-削除は行の位置を Puffin の Deletion Vectors に記録する。データファイルは書き換えない。Deletion Vectors の保存形式と削除 manifest は [Deletion Vectors](iceberg/deletion-vectors.md) を参照する。
+削除は行の位置を Puffin の Deletion Vectors に記録する。データファイルは書き換えない。Deletion Vectors の保存形式と削除 manifest は [Deletion Vectors](iceberg/deletion_vectors.md) を参照する。
 
 ### 行の読み取り
 
@@ -260,7 +260,7 @@ for (const row of rows) {
 
 `readStream()` はファイルの境界で待つため、削除ベクターやファイルの読み取りに失敗すると、それまでに返した行の後にエラーになる。反復が終わるとスナップショットを閉じる。JSON テーブルでも `read()` と同じ payload を返し、`where` は受け付けない。カラムの追加をコミットする前でも、読み取りはカタログに保存しているスキーマで行うため、追加前のファイルを読める。
 
-データファイル 1 つあたり 100 万行、128 MiB を超える場合は、読み取りの上限を超えたことを示すエラーになる。`snapshot()` の `getFile()` は Parquet をそのまま返すため、Deletion Vectors を適用した行が必要な場合は `read()` を使う。Deletion Vectors の保存形式、削除 manifest、コンパクション、GC の詳細は [Deletion Vectors](iceberg/deletion-vectors.md) を参照する。
+データファイル 1 つあたり 100 万行、128 MiB を超える場合は、読み取りの上限を超えたことを示すエラーになる。`snapshot()` の `getFile()` は Parquet をそのまま返すため、Deletion Vectors を適用した行が必要な場合は `read()` を使う。Deletion Vectors の保存形式、削除 manifest、コンパクション、GC の詳細は [Deletion Vectors](iceberg/deletion_vectors.md) を参照する。
 
 ## 低レベル `@shiguredo/ake/api`
 
