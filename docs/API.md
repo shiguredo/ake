@@ -71,10 +71,10 @@ await snapshot.close();
 
 | API | 内容 |
 | --- | --- |
-| `table(name, schema, options?)` | テーブルを取得して登録する。登録が成功してから解決する。同じエンジンで登録済みの名前は、カラムの順序と種別を含めて定義が一致するときだけ取得できる。カタログに保存しているスキーマの末尾にカラムを追加できる。NULL を許容しないカラムを追加する場合は、`options.defaults` に既定値を指定する。追加したカラムは、既存の行では既定値、既定値がなければ NULL になる。それ以外のスキーマの変更は `SchemaMismatchError` でリジェクトする |
+| `table(name, schema, options?)` | テーブルを取得して登録する。登録が成功してから解決する。同じエンジンで登録済みの名前は、定義が同じか、カタログに保存しているスキーマへの末尾の追加であるときだけ取得できる。NULL を許容しないカラムを追加する場合は、`options.defaults` に既定値を指定する。追加したカラムは、既存の行では既定値、既定値がなければ NULL になる。それ以外のスキーマの変更は `SchemaMismatchError` でリジェクトする |
 | `jsonTable(name, schema)` | JSON のテキストを行として取り込むテーブルを取得して登録する。登録が成功してから解決する。カタログに保存しているスキーマと違う場合は `SchemaMismatchError` でリジェクトする |
 | `read(table, options?)` | 現在のカタログが参照する行を返す。スカラーカラムのテーブルでは、ユーザーが定義したカラムの行を返す。JSON テーブルでは、payload の JSON をそのまま返す。`options.where` にフィルタを渡すと、統計から一致する行がないと分かるファイルを読まず、残りのファイルでも行を絞り込む。JSON テーブルでは `where` を受け付けない。Deletion Vectors に記録された行は除く |
-| `readStream(table, options?)` | 現在のカタログが参照する行を、1 ファイルずつ返す非同期の反復子を返す。`options.where` は `read` と同じである。すべての行をメモリに載せない。JSON テーブルでも `read()` と同じ payload を返す。JSON テーブルでは `where` を受け付けない |
+| `readStream(table, options?)` | 現在のカタログが参照する行を、1 ファイルずつ読みながら返す非同期の反復子を返す。`options.where` は `read` と同じである。すべての行をメモリに載せない。JSON テーブルでも `read()` と同じ payload を返す。JSON テーブルでは `where` を受け付けない |
 | `deleteWhere(table, predicate)` | 述語に一致する行を削除し、削除した行数を返す。スカラーカラムのテーブルと、JSON テーブルの型付きカラムを対象にする |
 | `onDropped` | 行を保存できずに捨てたときに呼ばれる関数を設定する |
 | `onCommitError` | 自動コミットや自動保守に失敗したときに呼ばれる関数を設定する。次の周期で再試行する |
@@ -86,7 +86,7 @@ await snapshot.close();
 | `tables()` | カタログに登録されているテーブルの名前を返す |
 | `snapshotVersions(table)` | カタログに保持している、指定したテーブルのバージョンを古い順に返す |
 | `snapshot(version?)` | 現在のカタログが参照するセグメントとカタログレコードを返す。DuckDB-Wasm などに渡す Iceberg の情報が必要な場合に使う。バージョンを指定すると、保持しているその時点のスナップショットを返す。詳細は「スナップショット」を参照 |
-| `snapshotAt(timestampMs)` | 指定した時刻以前の最新のスナップショットを返す。指定した時刻より後に作られたテーブルは結果に含めない。保持しているどの版よりも前の時刻を指定すると `SnapshotAtNotFoundError` になる |
+| `snapshotAt(timestampMs)` | 指定した時刻以前の最新のスナップショットを返す。指定した時刻より後に作られたテーブルは結果に含めない。登録しているどのテーブルにも該当する版がない場合だけ `SnapshotAtNotFoundError` になる |
 | `withSnapshot(operation)` | スナップショットを開いてコールバックへ渡し、終了時に必ず閉じる。DuckDB-Wasm 連携で `close()` の呼び忘れを避ける場合に使う |
 | `close()` | ストアを閉じる。残っているデータを Iceberg として公開してから閉じる。最後の公開に失敗した場合は、未公開のデータを消さないよう GC を行わない。最後のタブは排他の解放を待つ |
 | `Store.destroy(directory, catalogName?)` | OPFS のディレクトリと IndexedDB のカタログを削除する静的メソッド。開いているストアがあるとリジェクトする |
