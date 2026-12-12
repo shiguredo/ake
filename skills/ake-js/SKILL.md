@@ -41,7 +41,7 @@ description: "時雨堂のブラウザ向けストレージエンジン Ake の�
 | 項目 | 内容 |
 | --- | --- |
 | パッケージ名 | `@shiguredo/ake` |
-| バージョン | 2026.1.0-canary.5 |
+| バージョン | 2026.1.0-canary.6 |
 | ライセンス | Apache-2.0 |
 | 対象のブラウザ | Google Chrome 最新版、Apple Safari 27 以降 |
 | 使うブラウザの機能 | Origin Private File System (OPFS)、File System API、Storage API、IndexedDB、SharedWorker、Web Locks API |

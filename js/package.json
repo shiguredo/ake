@@ -1,6 +1,6 @@
 {
   "name": "@shiguredo/ake",
-  "version": "2026.1.0-canary.5",
+  "version": "2026.1.0-canary.6",
   "description": "Apache Iceberg Storage Engine for Browsers using OPFS and IndexedDB",
   "keywords": [
     "iceberg",
