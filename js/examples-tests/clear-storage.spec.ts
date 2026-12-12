@@ -232,6 +232,10 @@ test("収集中のタブがあるときに別のタブから削除すると、�
     const initialSql = await page.locator("textarea").inputValue();
     assert.ok(initialSql.includes("iceberg_scan("), "初期表示の SQL に iceberg_scan がない");
 
+    // まとめる対象がないときは、何もしないことを知らせる
+    await page.getByRole("button", { name: "今すぐまとめる" }).click();
+    await page.getByText("まとめる対象がありません", { exact: true }).waitFor();
+
     test.skip(!(await loopbackAvailable(collector)), "ICE の候補を収集できない環境がある");
 
     // 確定済みのセグメントと、確定していない行の両方がある状態で削除する
@@ -246,6 +250,24 @@ test("収集中のタブがあるときに別のタブから削除すると、�
         return version !== undefined && version !== versionBeforeCommit;
       },
     );
+
+    // 確定済みのセグメントが複数あれば、今すぐまとめられる
+    await waitUntil(
+      "セグメントが 2 つ以上になること",
+      () => readTab(collector),
+      (state) => state.segmentPaths.length >= 2,
+    );
+    const compactTarget = await readTab(collector);
+    const beforeCompact = compactTarget.segmentPaths.length;
+    await collector.getByRole("button", { name: "今すぐまとめる" }).click();
+    await collector.getByText("ファイルをまとめました", { exact: true }).waitFor();
+    await waitUntil(
+      "まとめた後にファイルが減ること",
+      () => readTab(collector),
+      (state) => state.segmentPaths.length < beforeCompact,
+    );
+    const afterCompact = await readTab(collector);
+    assert.deepEqual(afterCompact.errors, [], "まとめた後に失敗が表示されている");
     // 画面に出す SQL は、目印ではなく実際の iceberg_scan の呼び出しになっている
     const shownSql = await waitUntil(
       "集計の SQL に iceberg_scan が出ること",

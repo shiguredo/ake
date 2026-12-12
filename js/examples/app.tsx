@@ -12,6 +12,7 @@ import {
   activeQuery,
   appendedRows,
   busy,
+  notice,
   clearStorage,
   collecting,
   commit,
@@ -252,6 +253,7 @@ function Segments(): JSX.Element {
           のストアのディレクトリを削除し、空の状態から始め直します。保存形式が変わって開けない場合も、ここから削除できます。ほかのタブも収集を止めて開き直します。
         </span>
       </div>
+      {notice.value !== "" && <p class="mt-2 text-sm text-slate-600">{notice.value}</p>}
     </Section>
   );
 }

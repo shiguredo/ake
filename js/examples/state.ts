@@ -189,6 +189,9 @@ export const storeStatus = signal<"opening" | "ready" | "clearing" | "failed">("
 /** 直近の失敗の内容。失敗していなければ空文字列 */
 export const errorMessage = signal("");
 
+/** 操作の結果のうち、失敗ではない知らせ */
+export const notice = signal("");
+
 /** 統計情報を収集しているかどうか */
 export const collecting = signal(false);
 
@@ -303,6 +306,7 @@ async function run(operation: () => Promise<void>): Promise<void> {
   runningOperations += 1;
   busy.value = true;
   errorMessage.value = "";
+  notice.value = "";
   try {
     await operation();
   } catch (error) {
@@ -795,7 +799,19 @@ export function commit(): Promise<void> {
 export function compact(): Promise<void> {
   return run(() =>
     serializeStoreOperation(async () => {
-      await store?.compact();
+      // 押した時点までの行もまとめる対象に含めるため、先に公開する
+      await store?.commit();
+      await refreshSegments();
+      await refreshOpfsEntries();
+      await waitForAutoQuery();
+      if (segments.value.length <= 1) {
+        notice.value = "まとめる対象がありません";
+        await queryCommitted(activeQuery.value);
+        return;
+      }
+      const result = await store?.compact();
+      notice.value =
+        (result?.compacted ?? 0) > 0 ? "ファイルをまとめました" : "まとめる対象がありません";
       await refreshSegments();
       await refreshOpfsEntries();
       await waitForAutoQuery();
