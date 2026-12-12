@@ -574,6 +574,43 @@ impl Column {
         let validity = self.validity.as_ref().map_or(0, Vec::len);
         self.values.estimated_bytes().saturating_add(validity)
     }
+
+    /// 指定した位置の行だけを集めたカラムを作る。
+    ///
+    /// `rows` の要素は、このカラムの行数未満でなければならない。値は複写して新しいカラムを
+    /// 作る。identity transform のパーティションへ、行を値ごとに振り分けるために使う。
+    pub(crate) fn select_rows(&self, rows: &[usize]) -> Self {
+        let values = match &self.values {
+            Values::Boolean(values) => {
+                Values::Boolean(rows.iter().map(|row| values[*row]).collect())
+            }
+            Values::Int32(values) => Values::Int32(rows.iter().map(|row| values[*row]).collect()),
+            Values::Int64(values) => Values::Int64(rows.iter().map(|row| values[*row]).collect()),
+            Values::Float32(values) => {
+                Values::Float32(rows.iter().map(|row| values[*row]).collect())
+            }
+            Values::Float64(values) => {
+                Values::Float64(rows.iter().map(|row| values[*row]).collect())
+            }
+            Values::Binary(values) => {
+                Values::Binary(rows.iter().map(|row| values[*row].clone()).collect())
+            }
+            Values::String(values) => {
+                Values::String(rows.iter().map(|row| values[*row].clone()).collect())
+            }
+            Values::Variant(values) => {
+                Values::Variant(rows.iter().map(|row| values[*row].clone()).collect())
+            }
+            Values::Timestamp(values) => {
+                Values::Timestamp(rows.iter().map(|row| values[*row]).collect())
+            }
+        };
+        let validity = self
+            .validity
+            .as_ref()
+            .map(|validity| rows.iter().map(|row| validity[*row]).collect());
+        Self { values, validity }
+    }
 }
 
 /// 行数の揃ったカラムの集まり。
@@ -618,5 +655,19 @@ impl ColumnBatch {
     /// 呼び出し側で値を複写せずにエンコーダーへ移すために使う。
     pub(crate) fn into_columns(self) -> Vec<Column> {
         self.columns
+    }
+
+    /// 指定した位置の行だけを集めたバッチを作る。
+    ///
+    /// `rows` の要素は、このバッチの行数未満でなければならない。
+    pub(crate) fn select_rows(&self, rows: &[usize]) -> Self {
+        Self {
+            columns: self
+                .columns
+                .iter()
+                .map(|column| column.select_rows(rows))
+                .collect(),
+            num_rows: rows.len(),
+        }
     }
 }

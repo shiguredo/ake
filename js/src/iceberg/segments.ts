@@ -11,7 +11,8 @@ export function isSamePartition(left: SegmentInfo, right: SegmentInfo): boolean 
   return (
     left.table === right.table &&
     left.partitionMs === right.partitionMs &&
-    left.partitionStartMs === right.partitionStartMs
+    left.partitionStartMs === right.partitionStartMs &&
+    left.partitionIdentity === right.partitionIdentity
   );
 }
 
@@ -34,7 +35,11 @@ export function isInputOf(output: SegmentInfo, input: SegmentInfo): boolean {
  * 連番はテーブルとパーティションの組で数えるため、通常は [`isSamePartition`] を使う。
  */
 export function hasSamePartitionRange(left: SegmentInfo, right: SegmentInfo): boolean {
-  return left.partitionMs === right.partitionMs && left.partitionStartMs === right.partitionStartMs;
+  return (
+    left.partitionMs === right.partitionMs &&
+    left.partitionStartMs === right.partitionStartMs &&
+    left.partitionIdentity === right.partitionIdentity
+  );
 }
 
 /**

@@ -7,9 +7,10 @@
 //! スキーマの内容が変わると schema ID も変わる。仕様はバージョン付きだが、将来変更される
 //! 可能性はある。
 //!
-//! パーティションは受け付けた時刻の開始位置を持つ `_ake_partition_start` の時間 transform
-//! (`hour` または `day`) である。ユーザーのカラムの後ろに、パーティション用のカラムを
-//! 1 つ足す。
+//! パーティションは、受け付けた時刻の開始位置を持つ `_ake_partition_start` の時間 transform
+//! (`year`、`month`、`hour`、`day`) か、ユーザーの Int64 カラムの identity transform である。
+//! ユーザーのカラムの後ろに、パーティション用のカラムを 1 つ足す。identity transform でも
+//! このカラムは残す。データファイルの形をパーティションの種類によらず同じにするためである。
 
 use alloc::format;
 use alloc::string::{String, ToString};
@@ -32,8 +33,9 @@ pub(crate) const PARTITION_COLUMN_ID: i32 = 1_000_000;
 
 /// パーティションの transform。
 ///
-/// Ake は受け付けた時刻の開始位置をパーティションのソースにし、Iceberg の標準の時間
-/// transform だけを使う。任意幅のパーティションは Iceberg の仕様で表せないため使わない。
+/// Ake は受け付けた時刻の開始位置をパーティションのソースにする時間 transform と、
+/// ユーザーの Int64 カラムの値をそのまま使う identity transform を使う。
+/// 任意幅のパーティションは Iceberg の仕様で表せないため使わない。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PartitionTransform {
     /// 1970 年からの年数。
@@ -44,6 +46,8 @@ pub enum PartitionTransform {
     Hour,
     /// 1 日ごとのパーティション。
     Day,
+    /// ソースの値をそのまま使うパーティション。
+    Identity,
 }
 
 impl PartitionTransform {
@@ -54,6 +58,7 @@ impl PartitionTransform {
             Self::Month => "month",
             Self::Hour => "hour",
             Self::Day => "day",
+            Self::Identity => "identity",
         }
     }
 
@@ -64,14 +69,22 @@ impl PartitionTransform {
             "month" => Some(Self::Month),
             "hour" => Some(Self::Hour),
             "day" => Some(Self::Day),
+            "identity" => Some(Self::Identity),
             _ => None,
         }
     }
 
+    /// identity transform かどうかを返す。
+    pub fn is_identity(self) -> bool {
+        matches!(self, Self::Identity)
+    }
+
     /// パーティションの開始時刻 (エポックミリ秒) から、Iceberg の partition 値を返す。
-    pub fn value(self, partition_start_ms: i64) -> i64 {
+    ///
+    /// identity transform は時刻を使わないため `None` を返す。
+    pub fn time_value(self, partition_start_ms: i64) -> Option<i64> {
         let day = partition_start_ms.div_euclid(86_400_000);
-        match self {
+        Some(match self {
             Self::Hour => partition_start_ms.div_euclid(3_600_000),
             Self::Day => day,
             Self::Month => {
@@ -79,7 +92,48 @@ impl PartitionTransform {
                 (year - 1970) * 12 + (month - 1)
             }
             Self::Year => civil_year_month(day).0 - 1970,
+            Self::Identity => return None,
+        })
+    }
+}
+
+/// Iceberg の partition spec の、Ake が使う 1 フィールド分。
+///
+/// ソースはユーザーのカラムの field ID か、時間 transform の合成 timestamp カラムの
+/// field ID である。パーティションのフィールド名は、identity transform ではソースの
+/// カラム名、時間 transform では合成カラムの名前を使う。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PartitionSpec {
+    /// ソースの field ID。
+    pub source_id: i32,
+    /// 変換。
+    pub transform: PartitionTransform,
+    /// partition spec に書くフィールド名。
+    pub name: String,
+}
+
+impl PartitionSpec {
+    /// 受け付けた時刻の開始位置を使う時間 transform の spec を作る。
+    pub fn time(transform: PartitionTransform) -> Self {
+        Self {
+            source_id: PARTITION_COLUMN_ID,
+            transform,
+            name: PARTITION_COLUMN_NAME.to_string(),
         }
+    }
+
+    /// ユーザーのカラムの Int64 値を使う identity transform の spec を作る。
+    pub fn identity(source_id: i32, name: &str) -> Self {
+        Self {
+            source_id,
+            transform: PartitionTransform::Identity,
+            name: name.to_string(),
+        }
+    }
+
+    /// identity transform の spec かどうかを返す。
+    pub fn is_identity(&self) -> bool {
+        self.transform.is_identity()
     }
 }
 
@@ -194,15 +248,15 @@ pub(crate) fn schema_json(fields: &[Field]) -> String {
     .to_string()
 }
 
-/// manifest のヘッダーに書く、partition spec の fields 配列を作る。
-pub(crate) fn partition_fields_json(transform: PartitionTransform) -> String {
+/// manifest と metadata.json に書く、partition spec の fields 配列を作る。
+pub(crate) fn partition_fields_json(partition: &PartitionSpec) -> String {
     nojson::json(|f| {
         f.array(|a| {
             a.element(nojson::object(|o| {
-                o.member("source-id", PARTITION_COLUMN_ID)?;
+                o.member("source-id", partition.source_id)?;
                 o.member("field-id", PARTITION_FIELD_ID)?;
-                o.member("name", PARTITION_COLUMN_NAME)?;
-                o.member("transform", transform.as_str())
+                o.member("name", partition.name.as_str())?;
+                o.member("transform", partition.transform.as_str())
             }))
         })
     })
@@ -313,8 +367,8 @@ fn text_error(error: impl core::fmt::Display) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        PARTITION_COLUMN_ID, PARTITION_COLUMN_NAME, PartitionTransform, name_mapping_json,
-        parse_fields, partition_fields_json, schema_id, schema_json,
+        PARTITION_COLUMN_ID, PARTITION_COLUMN_NAME, PartitionSpec, PartitionTransform,
+        name_mapping_json, parse_fields, partition_fields_json, schema_id, schema_json,
     };
     use crate::parquet::schema::{DataType, Field};
     use alloc::format;
@@ -356,53 +410,66 @@ mod tests {
     #[test]
     fn partition_fields_use_standard_transform() {
         assert_eq!(
-            partition_fields_json(PartitionTransform::Hour),
+            partition_fields_json(&PartitionSpec::time(PartitionTransform::Hour)),
             format!(
                 "[{{\"source-id\":{PARTITION_COLUMN_ID},\"field-id\":1000,\"name\":\"_ake_partition_start\",\"transform\":\"hour\"}}]"
             )
         );
         assert_eq!(
-            partition_fields_json(PartitionTransform::Day),
+            partition_fields_json(&PartitionSpec::time(PartitionTransform::Day)),
             format!(
                 "[{{\"source-id\":{PARTITION_COLUMN_ID},\"field-id\":1000,\"name\":\"_ake_partition_start\",\"transform\":\"day\"}}]"
             )
         );
         assert_eq!(
-            partition_fields_json(PartitionTransform::Month),
+            partition_fields_json(&PartitionSpec::time(PartitionTransform::Month)),
             format!(
                 "[{{\"source-id\":{PARTITION_COLUMN_ID},\"field-id\":1000,\"name\":\"_ake_partition_start\",\"transform\":\"month\"}}]"
             )
         );
         assert_eq!(
-            partition_fields_json(PartitionTransform::Year),
+            partition_fields_json(&PartitionSpec::time(PartitionTransform::Year)),
             format!(
                 "[{{\"source-id\":{PARTITION_COLUMN_ID},\"field-id\":1000,\"name\":\"_ake_partition_start\",\"transform\":\"year\"}}]"
             )
         );
     }
 
+    /// identity transform の partition spec は、ソースのカラムの field ID と名前を使う。
+    #[test]
+    fn identity_partition_fields_use_the_source_column() {
+        assert_eq!(
+            partition_fields_json(&PartitionSpec::identity(2, "kind")),
+            "[{\"source-id\":2,\"field-id\":1000,\"name\":\"kind\",\"transform\":\"identity\"}]"
+        );
+        assert!(PartitionSpec::identity(2, "kind").is_identity());
+        assert!(!PartitionSpec::time(PartitionTransform::Day).is_identity());
+    }
+
     /// 時間 transform の partition 値は、Iceberg の仕様どおりの単位になる。
     #[test]
     fn partition_values_follow_iceberg_time_transforms() {
         // 1970-01-01T00:00:00Z
-        assert_eq!(PartitionTransform::Hour.value(0), 0);
-        assert_eq!(PartitionTransform::Day.value(0), 0);
-        assert_eq!(PartitionTransform::Month.value(0), 0);
-        assert_eq!(PartitionTransform::Year.value(0), 0);
+        assert_eq!(PartitionTransform::Hour.time_value(0), Some(0));
+        assert_eq!(PartitionTransform::Day.time_value(0), Some(0));
+        assert_eq!(PartitionTransform::Month.time_value(0), Some(0));
+        assert_eq!(PartitionTransform::Year.time_value(0), Some(0));
         // 1970-02-01T00:00:00Z (31 日)
         let february = 31 * 86_400_000;
-        assert_eq!(PartitionTransform::Hour.value(february), 744);
-        assert_eq!(PartitionTransform::Day.value(february), 31);
-        assert_eq!(PartitionTransform::Month.value(february), 1);
+        assert_eq!(PartitionTransform::Hour.time_value(february), Some(744));
+        assert_eq!(PartitionTransform::Day.time_value(february), Some(31));
+        assert_eq!(PartitionTransform::Month.time_value(february), Some(1));
         // 1971-01-01T00:00:00Z (365 日)
         let year_1971 = 365 * 86_400_000;
-        assert_eq!(PartitionTransform::Year.value(year_1971), 1);
-        assert_eq!(PartitionTransform::Month.value(year_1971), 12);
+        assert_eq!(PartitionTransform::Year.time_value(year_1971), Some(1));
+        assert_eq!(PartitionTransform::Month.time_value(year_1971), Some(12));
         // 2000-03-01T00:00:00Z。うるう年の 2 月を挟んでも月がずれない
         let march_2000 = 11_017 * 86_400_000;
-        assert_eq!(PartitionTransform::Day.value(march_2000), 11_017);
-        assert_eq!(PartitionTransform::Year.value(march_2000), 30);
-        assert_eq!(PartitionTransform::Month.value(march_2000), 362);
+        assert_eq!(PartitionTransform::Day.time_value(march_2000), Some(11_017));
+        assert_eq!(PartitionTransform::Year.time_value(march_2000), Some(30));
+        assert_eq!(PartitionTransform::Month.time_value(march_2000), Some(362));
+        // identity transform は時刻を使わない
+        assert_eq!(PartitionTransform::Identity.time_value(0), None);
     }
 
     /// 名前の対応表は、全カラムの field ID と名前を並べる。

@@ -41,11 +41,24 @@ impl Engine {
     }
 
     /// 確定済みのセグメントのパーティションの開始時刻 (エポックミリ秒) を返す。
+    ///
+    /// identity transform のパーティションでは開始時刻がないため 0 を返す。identity の
+    /// 値は [`Engine::segment_partition_identity_value`] で読む。
     /// 添字が範囲外の場合は 0 を返す。
     #[wasm_bindgen(js_name = segmentPartitionStartMs)]
     pub fn segment_partition_start_ms(&self, index: usize) -> f64 {
         self.segment(index)
-            .map_or(0.0, |segment| segment.partition_start_ms as f64)
+            .and_then(|segment| segment.partition_start_ms())
+            .map_or(0.0, |partition_start_ms| partition_start_ms as f64)
+    }
+
+    /// 確定済みのセグメントの identity transform のパーティションの値を返す。
+    ///
+    /// 時間 transform のパーティション、および添字が範囲外の場合は `undefined` を返す。
+    #[wasm_bindgen(js_name = segmentPartitionIdentityValue)]
+    pub fn segment_partition_identity_value(&self, index: usize) -> Option<i64> {
+        self.segment(index)
+            .and_then(|segment| segment.partition_identity_value())
     }
 
     /// 確定済みのセグメントの、パーティションの中での連番を返す。

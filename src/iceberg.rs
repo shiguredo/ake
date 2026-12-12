@@ -8,13 +8,17 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use crate::parquet::schema::Field;
+use crate::partition::PartitionKey;
 use crate::partition_path::parse_segment_path;
 
 pub mod manifest;
 pub mod metadata;
 pub mod schema;
 
-use manifest::{ColumnStatistics, FileStatus, ManifestDataFile, ManifestList, ManifestListEntry};
+use manifest::{
+    ColumnStatistics, FileStatus, ManifestDataFile, ManifestList, ManifestListEntry,
+    PartitionBounds, PartitionValue,
+};
 use metadata::{MetadataInput, MetadataLogEntry, SnapshotHistoryEntry};
 
 /// 新しいスナップショットの操作。
@@ -161,7 +165,7 @@ pub struct PreviousManifestEntry<'a> {
     pub deleted_rows: i64,
     pub min_sequence_number: i64,
     pub first_row_id: Option<i64>,
-    pub partition_bounds: Option<(i64, i64)>,
+    pub partition_bounds: Option<PartitionBounds>,
 }
 
 /// 生成した manifest list の、所有するエントリー。次の版へ引き継ぐために返す。
@@ -180,7 +184,7 @@ pub struct ManifestListEntryOwned {
     pub deleted_rows: i64,
     pub min_sequence_number: i64,
     pub first_row_id: Option<i64>,
-    pub partition_bounds: Option<(i64, i64)>,
+    pub partition_bounds: Option<PartitionBounds>,
 }
 
 /// Iceberg v3 のスナップショットを生成するための入力。
@@ -204,8 +208,8 @@ pub struct SnapshotInput<'a> {
     pub fields: &'a [Field],
     /// このスナップショットの操作。
     pub operation: Operation,
-    /// パーティションの transform。
-    pub partition: schema::PartitionTransform,
+    /// パーティションの spec。ソースの field ID と transform を持つ。
+    pub partition: schema::PartitionSpec,
     /// 新しく行 ID を割り当てる範囲の開始位置。
     pub next_row_id: i64,
     /// ファイルの一覧。削除したもの以外は、新しい版でこの順を維持する。
@@ -299,12 +303,20 @@ pub fn build_snapshot(input: &SnapshotInput<'_>) -> Result<SnapshotArtifacts, St
                 file.relative_path
             ));
         }
-        let partition_start_ms = parse_segment_path(file.relative_path)
+        let parsed = parse_segment_path(file.relative_path)
             .filter(|parsed| !parsed.incomplete && parsed.table == input.table)
-            .and_then(|parsed| i64::try_from(parsed.partition_start_ms).ok())
             .ok_or_else(|| format!("invalid iceberg segment path: path={}", file.relative_path))?;
-        let partition_value = input.partition.value(partition_start_ms);
-        if i32::try_from(partition_value).is_err() {
+        let partition_value =
+            data_partition_value(&input.partition, parsed.partition).ok_or_else(|| {
+                format!(
+                    "iceberg partition key does not match the partition spec: path={}",
+                    file.relative_path
+                )
+            })?;
+        // 時間 transform の値は、Iceberg の manifest で int として書く
+        if let PartitionValue::Time(value) = partition_value
+            && i32::try_from(value).is_err()
+        {
             return Err(format!(
                 "iceberg partition value exceeds the int range: path={}",
                 file.relative_path
@@ -415,11 +427,11 @@ pub fn build_snapshot(input: &SnapshotInput<'_>) -> Result<SnapshotArtifacts, St
             }
         }
     }
-    let partition_fields = schema::partition_fields_json(input.partition);
+    let partition_fields = schema::partition_fields_json(&input.partition);
     let name_mapping = schema::name_mapping_json(input.fields);
     let manifest = manifest::write_manifest(
         &schema,
-        &partition_fields,
+        &input.partition,
         "data",
         &manifest_files,
         schema_id,
@@ -430,15 +442,22 @@ pub fn build_snapshot(input: &SnapshotInput<'_>) -> Result<SnapshotArtifacts, St
     let mut entry_existing = FileTotals::default();
     let mut entry_deleted = FileTotals::default();
     let mut entry_min_sequence_number = input.version;
-    let mut entry_partition_bounds: Option<(i64, i64)> = None;
+    let mut entry_partition_bounds: Option<(PartitionValue, PartitionValue)> = None;
     for file in &manifest_files {
         entry_min_sequence_number = entry_min_sequence_number.min(file.data_sequence_number);
         entry_partition_bounds = Some(match entry_partition_bounds {
             None => (file.partition_value, file.partition_value),
-            Some((minimum, maximum)) => (
-                minimum.min(file.partition_value),
-                maximum.max(file.partition_value),
-            ),
+            Some((minimum, maximum)) => {
+                let mixed = || {
+                    format!(
+                        "iceberg manifest mixes partition value types: path={}",
+                        file.path
+                    )
+                };
+                let minimum = minimum.minimum(file.partition_value).ok_or_else(mixed)?;
+                let maximum = maximum.maximum(file.partition_value).ok_or_else(mixed)?;
+                (minimum, maximum)
+            }
         });
         let totals = match file.status {
             FileStatus::Added => &mut entry_added,
@@ -491,7 +510,11 @@ pub fn build_snapshot(input: &SnapshotInput<'_>) -> Result<SnapshotArtifacts, St
         deleted_rows: entry_deleted.rows,
         min_sequence_number: entry_min_sequence_number,
         first_row_id: (entry_added.files > 0).then_some(input.next_row_id),
-        partition_bounds: entry_partition_bounds,
+        partition_bounds: entry_partition_bounds.map(|(minimum, maximum)| PartitionBounds {
+            minimum: minimum.get(),
+            maximum: maximum.get(),
+            identity: minimum.is_identity(),
+        }),
     });
     let mut delete_manifest_path: Option<String> = None;
     let mut delete_manifest_bytes = Vec::new();
@@ -504,10 +527,11 @@ pub fn build_snapshot(input: &SnapshotInput<'_>) -> Result<SnapshotArtifacts, St
         )
     };
     if !input.delete_files.is_empty() {
-        let mut delete_partition_bounds: Option<(i64, i64)> = None;
+        let mut delete_partition_bounds: Option<(PartitionValue, PartitionValue)> = None;
         let mut manifest_files = Vec::with_capacity(input.delete_files.len());
         let mut paths = Vec::with_capacity(input.delete_files.len());
         let mut referenced = Vec::with_capacity(input.delete_files.len());
+        let mut partition_values = Vec::with_capacity(input.delete_files.len());
         // 仕様は、1 つのデータファイルにつき削除ベクターを 1 つだけ許す。
         // 複数あると、読み手によって適用する位置が変わる
         let mut seen_referenced = BTreeSet::new();
@@ -534,13 +558,22 @@ pub fn build_snapshot(input: &SnapshotInput<'_>) -> Result<SnapshotArtifacts, St
             let full_referenced = format!("{}/{}", input.store_path, file.referenced_data_file);
             paths.push(full_path);
             referenced.push(full_referenced);
+            let partition_value = delete_partition_value(input, file)?;
             delete_partition_bounds = Some(match delete_partition_bounds {
-                None => (file.partition_start_ms, file.partition_start_ms),
-                Some((minimum, maximum)) => (
-                    minimum.min(file.partition_start_ms),
-                    maximum.max(file.partition_start_ms),
-                ),
+                None => (partition_value, partition_value),
+                Some((minimum, maximum)) => {
+                    let mixed = || {
+                        format!(
+                            "iceberg delete manifest mixes partition value types: path={}",
+                            file.relative_path
+                        )
+                    };
+                    let minimum = minimum.minimum(partition_value).ok_or_else(mixed)?;
+                    let maximum = maximum.maximum(partition_value).ok_or_else(mixed)?;
+                    (minimum, maximum)
+                }
             });
+            partition_values.push(partition_value);
         }
         let mut added_delete_files = 0;
         let mut existing_delete_files = 0;
@@ -584,7 +617,7 @@ pub fn build_snapshot(input: &SnapshotInput<'_>) -> Result<SnapshotArtifacts, St
                 path: &paths[index],
                 size_in_bytes: file.size_in_bytes,
                 record_count: file.cardinality,
-                partition_value: input.partition.value(file.partition_start_ms),
+                partition_value: partition_values[index],
                 statistics: None,
                 split_offsets: None,
                 explicit_first_row_id: false,
@@ -597,7 +630,7 @@ pub fn build_snapshot(input: &SnapshotInput<'_>) -> Result<SnapshotArtifacts, St
         }
         let bytes = manifest::write_manifest(
             &schema,
-            &schema::partition_fields_json(input.partition),
+            &input.partition,
             "deletes",
             &manifest_files,
             schema_id,
@@ -619,7 +652,11 @@ pub fn build_snapshot(input: &SnapshotInput<'_>) -> Result<SnapshotArtifacts, St
             // 引き継いだ削除ベクターは、追加時点の sequence number を持つ
             min_sequence_number: delete_min_sequence_number,
             first_row_id: None,
-            partition_bounds: delete_partition_bounds,
+            partition_bounds: delete_partition_bounds.map(|(minimum, maximum)| PartitionBounds {
+                minimum: minimum.get(),
+                maximum: maximum.get(),
+                identity: minimum.is_identity(),
+            }),
         });
         delete_manifest_path = Some(delete_manifest_storage.clone());
         delete_manifest_bytes = bytes;
@@ -678,7 +715,7 @@ pub fn build_snapshot(input: &SnapshotInput<'_>) -> Result<SnapshotArtifacts, St
             properties: input.properties,
         },
         &schema,
-        &schema::partition_fields_json(input.partition),
+        &partition_fields,
         &name_mapping,
     );
     Ok(SnapshotArtifacts {
@@ -716,6 +753,61 @@ fn validate_input(input: &SnapshotInput<'_>) -> Result<(), String> {
         return Err(String::from("invalid iceberg snapshot input"));
     }
     Ok(())
+}
+
+/// パーティションキーから、manifest に書くパーティション値を求める。
+///
+/// transform とキーの種類が合わない場合は `None` を返す。identity transform のキーだけが
+/// `long` の値になり、時間 transform のキーは `int` の値になる。
+fn data_partition_value(
+    partition: &schema::PartitionSpec,
+    key: PartitionKey,
+) -> Option<PartitionValue> {
+    match (partition.transform, key) {
+        (schema::PartitionTransform::Identity, PartitionKey::Identity(value)) => {
+            Some(PartitionValue::Identity(value))
+        }
+        (transform, PartitionKey::TimeWindow(partition_start_ms)) if !transform.is_identity() => {
+            let partition_start_ms = i64::try_from(partition_start_ms).ok()?;
+            transform
+                .time_value(partition_start_ms)
+                .map(PartitionValue::Time)
+        }
+        _ => None,
+    }
+}
+
+/// 削除ベクターが属するパーティションの値を求める。
+///
+/// 削除ベクターは、参照するデータファイルと同じパーティションに属する。参照先のパスから
+/// パーティションキーを復元できる場合は、それを transform に通す。パスから復元できない
+/// 古い記録だけ、記録してあるパーティションの開始時刻を時間 transform に通す。
+fn delete_partition_value(
+    input: &SnapshotInput<'_>,
+    file: &DeleteFileInput<'_>,
+) -> Result<PartitionValue, String> {
+    let relative = file
+        .referenced_data_file
+        .strip_prefix(input.store_path)
+        .and_then(|path| path.strip_prefix('/'))
+        .unwrap_or(file.referenced_data_file);
+    if let Some(parsed) = parse_segment_path(relative)
+        && let Some(value) = data_partition_value(&input.partition, parsed.partition)
+    {
+        return Ok(value);
+    }
+    if !input.partition.is_identity()
+        && let Some(value) = input
+            .partition
+            .transform
+            .time_value(file.partition_start_ms)
+    {
+        return Ok(PartitionValue::Time(value));
+    }
+    Err(format!(
+        "cannot determine the partition of the iceberg deletion vector: path={}",
+        file.relative_path
+    ))
 }
 
 /// 生きているファイルの行 ID を割り当て、次に使える行 ID を返す。
@@ -834,7 +926,9 @@ mod tests {
             timestamp_ms: 1_700_000_000_000,
             fields: &fields(),
             operation: Operation::Append,
-            partition: crate::iceberg::schema::PartitionTransform::Hour,
+            partition: crate::iceberg::schema::PartitionSpec::time(
+                crate::iceberg::schema::PartitionTransform::Hour,
+            ),
             next_row_id: 0,
             files: &files,
             replaced: super::FileTotals::default(),
@@ -951,7 +1045,9 @@ mod tests {
             timestamp_ms: 1_700_000_000_001,
             fields: &fields(),
             operation: Operation::Delete,
-            partition: crate::iceberg::schema::PartitionTransform::Hour,
+            partition: crate::iceberg::schema::PartitionSpec::time(
+                crate::iceberg::schema::PartitionTransform::Hour,
+            ),
             next_row_id: 5,
             files: &files,
             replaced: super::FileTotals::default(),
@@ -1026,7 +1122,9 @@ mod tests {
             timestamp_ms: 1_700_000_000_001,
             fields: &fields(),
             operation: Operation::Delete,
-            partition: crate::iceberg::schema::PartitionTransform::Hour,
+            partition: crate::iceberg::schema::PartitionSpec::time(
+                crate::iceberg::schema::PartitionTransform::Hour,
+            ),
             next_row_id: 2,
             files: &files,
             replaced: super::FileTotals::default(),
@@ -1059,7 +1157,9 @@ mod tests {
             timestamp_ms: 1_700_000_000_000,
             fields: &fields(),
             operation: Operation::Append,
-            partition: crate::iceberg::schema::PartitionTransform::Hour,
+            partition: crate::iceberg::schema::PartitionSpec::time(
+                crate::iceberg::schema::PartitionTransform::Hour,
+            ),
             next_row_id: 0,
             files: &files,
             replaced: super::FileTotals::default(),
@@ -1101,7 +1201,9 @@ mod tests {
             timestamp_ms: 1_700_000_000_000,
             fields: &fields(),
             operation: Operation::Append,
-            partition: crate::iceberg::schema::PartitionTransform::Hour,
+            partition: crate::iceberg::schema::PartitionSpec::time(
+                crate::iceberg::schema::PartitionTransform::Hour,
+            ),
             next_row_id: 0,
             files: &files,
             replaced: super::FileTotals::default(),
@@ -1141,7 +1243,9 @@ mod tests {
             timestamp_ms: 1_700_000_000_001,
             fields: &fields(),
             operation: Operation::Append,
-            partition: crate::iceberg::schema::PartitionTransform::Hour,
+            partition: crate::iceberg::schema::PartitionSpec::time(
+                crate::iceberg::schema::PartitionTransform::Hour,
+            ),
             next_row_id: 2,
             files: &files,
             replaced: super::FileTotals::default(),
@@ -1184,7 +1288,9 @@ mod tests {
             timestamp_ms: 1_700_000_000_001,
             fields: &fields(),
             operation: Operation::Replace,
-            partition: crate::iceberg::schema::PartitionTransform::Hour,
+            partition: crate::iceberg::schema::PartitionSpec::time(
+                crate::iceberg::schema::PartitionTransform::Hour,
+            ),
             next_row_id: 2,
             files: &files,
             replaced: super::FileTotals {
@@ -1250,7 +1356,9 @@ mod tests {
             timestamp_ms: 1_700_000_000_001,
             fields: &fields(),
             operation: Operation::Replace,
-            partition: crate::iceberg::schema::PartitionTransform::Hour,
+            partition: crate::iceberg::schema::PartitionSpec::time(
+                crate::iceberg::schema::PartitionTransform::Hour,
+            ),
             next_row_id: 2,
             files: &files,
             replaced: super::FileTotals {
@@ -1329,7 +1437,9 @@ mod tests {
             timestamp_ms: 1_700_000_000_001,
             fields: &fields(),
             operation: Operation::Delete,
-            partition: crate::iceberg::schema::PartitionTransform::Hour,
+            partition: crate::iceberg::schema::PartitionSpec::time(
+                crate::iceberg::schema::PartitionTransform::Hour,
+            ),
             next_row_id: 3,
             files: &files,
             replaced: super::FileTotals::default(),
@@ -1415,7 +1525,9 @@ mod lineage_rewrite_tests {
             timestamp_ms: 1_700_000_000_002,
             fields: &fields(),
             operation: Operation::Replace,
-            partition: crate::iceberg::schema::PartitionTransform::Hour,
+            partition: crate::iceberg::schema::PartitionSpec::time(
+                crate::iceberg::schema::PartitionTransform::Hour,
+            ),
             next_row_id: 2,
             files: &files,
             replaced: FileTotals {
@@ -1468,11 +1580,31 @@ mod deletion_snapshot_tests {
         DeleteFileInput, FileOrigin, Operation, SnapshotFile, SnapshotInput, build_snapshot,
     };
     use crate::parquet::schema::{DataType, Field};
+    use alloc::string::String;
     use alloc::vec;
     use alloc::vec::Vec;
 
     fn fields() -> Vec<Field> {
         vec![Field::new("id", DataType::Int64)]
+    }
+
+    /// テストで使うファイル。
+    fn file(
+        relative_path: &str,
+        record_count: i64,
+        origin: Option<FileOrigin>,
+        deleted: bool,
+    ) -> SnapshotFile<'_> {
+        SnapshotFile {
+            relative_path,
+            size_in_bytes: record_count * 10,
+            record_count,
+            origin,
+            deleted,
+            statistics: None,
+            split_offsets: None,
+            rewritten: false,
+        }
     }
 
     /// 削除ベクターだけの delete スナップショットを組み立てられる。
@@ -1514,7 +1646,9 @@ mod deletion_snapshot_tests {
             timestamp_ms: 1_700_000_000_002,
             fields: &fields(),
             operation: Operation::Delete,
-            partition: crate::iceberg::schema::PartitionTransform::Hour,
+            partition: crate::iceberg::schema::PartitionSpec::time(
+                crate::iceberg::schema::PartitionTransform::Hour,
+            ),
             next_row_id: 2,
             files: &files,
             replaced: super::FileTotals::default(),
@@ -1533,5 +1667,141 @@ mod deletion_snapshot_tests {
             )
         );
         assert!(!artifacts.delete_manifest.is_empty());
+    }
+
+    /// identity transform のスナップショットは、partition spec と long の境界を持つ。
+    #[test]
+    fn build_snapshot_writes_an_identity_partition_spec() {
+        let sync = [[0x33_u8; 16]; 2];
+        let fields = [
+            Field::new("id", DataType::Int32),
+            Field::new("kind", DataType::Int64),
+        ];
+        let files = [
+            file(
+                "tables/events/p/i64_ffffffffffffffff/000000.parquet",
+                2,
+                None,
+                false,
+            ),
+            file(
+                "tables/events/p/i64_0000000000000002/000000.parquet",
+                3,
+                None,
+                false,
+            ),
+        ];
+        let artifacts = build_snapshot(&SnapshotInput {
+            store_path: "opfs://ake",
+            table: "events",
+            table_uuid: "00000000-0000-4000-8000-000000000000",
+            snapshot_id: 100,
+            parent_snapshot_id: None,
+            version: 1,
+            timestamp_ms: 1_700_000_000_000,
+            fields: &fields,
+            operation: Operation::Append,
+            partition: crate::iceberg::schema::PartitionSpec::identity(2, "kind"),
+            next_row_id: 0,
+            files: &files,
+            replaced: super::FileTotals::default(),
+            delete_files: &[],
+            history: &[],
+            metadata_log: &[],
+            previous_manifests: &[],
+            properties: &[],
+            sync_markers: sync,
+        })
+        .expect("identity transform のスナップショットを作れる");
+
+        // metadata.json の partition spec は、ソースの field ID と identity transform になる
+        let json = ::nojson::RawJson::parse(
+            core::str::from_utf8(&artifacts.metadata).expect("UTF-8 である"),
+        )
+        .expect("metadata は JSON である");
+        let partition_specs: Vec<::nojson::RawJsonValue<'_, '_>> = json
+            .value()
+            .to_member("partition-specs")
+            .expect("partition-specs がある")
+            .required()
+            .expect("partition-specs は必須である")
+            .try_into()
+            .expect("配列である");
+        let partition_fields: Vec<::nojson::RawJsonValue<'_, '_>> = partition_specs[0]
+            .to_member("fields")
+            .expect("fields がある")
+            .required()
+            .expect("fields は必須である")
+            .try_into()
+            .expect("配列である");
+        let source_id: i64 = partition_fields[0]
+            .to_member("source-id")
+            .expect("source-id がある")
+            .required()
+            .expect("source-id は必須である")
+            .try_into()
+            .expect("整数である");
+        let transform: String = partition_fields[0]
+            .to_member("transform")
+            .expect("transform がある")
+            .required()
+            .expect("transform は必須である")
+            .try_into()
+            .expect("文字列である");
+        let name: String = partition_fields[0]
+            .to_member("name")
+            .expect("name がある")
+            .required()
+            .expect("name は必須である")
+            .try_into()
+            .expect("文字列である");
+        assert_eq!(
+            (source_id, transform.as_str(), name.as_str()),
+            (2, "identity", "kind")
+        );
+
+        // manifest list の境界は、identity transform の 8 バイトの long になる
+        let bounds = artifacts.manifest_entries[0]
+            .partition_bounds
+            .expect("パーティションの境界がある");
+        assert_eq!(bounds.minimum, -1);
+        assert_eq!(bounds.maximum, 2);
+        assert!(bounds.identity, "8 バイトの long の境界ではない");
+    }
+
+    /// パーティションの種類が spec と違うファイルは拒否する。
+    #[test]
+    fn build_snapshot_rejects_a_partition_key_that_does_not_match_the_spec() {
+        let sync = [[0x33_u8; 16]; 2];
+        let files = [file("tables/events/p/0/000000.parquet", 1, None, false)];
+        let error = build_snapshot(&SnapshotInput {
+            store_path: "opfs://ake",
+            table: "events",
+            table_uuid: "00000000-0000-4000-8000-000000000000",
+            snapshot_id: 100,
+            parent_snapshot_id: None,
+            version: 1,
+            timestamp_ms: 1_700_000_000_000,
+            fields: &[
+                Field::new("id", DataType::Int32),
+                Field::new("kind", DataType::Int64),
+            ],
+            operation: Operation::Append,
+            partition: crate::iceberg::schema::PartitionSpec::identity(2, "kind"),
+            next_row_id: 0,
+            files: &files,
+            replaced: super::FileTotals::default(),
+            delete_files: &[],
+            history: &[],
+            metadata_log: &[],
+            previous_manifests: &[],
+            properties: &[],
+            sync_markers: sync,
+        })
+        .expect_err("時間のパーティションは identity transform では使えない");
+        assert!(
+            error.starts_with("iceberg partition key does not match the partition spec"),
+            "実際のエラー: {error}"
+        );
     }
 }

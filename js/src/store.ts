@@ -20,7 +20,13 @@ import {
   transferablesOf,
   validateName,
 } from "./schema.ts";
-import type { ColumnData, ColumnDefaults, FieldDefinition, Schema } from "./schema.ts";
+import type {
+  ColumnData,
+  ColumnDefaults,
+  FieldDefinition,
+  PartitionDefinition,
+  Schema,
+} from "./schema.ts";
 import { OpfsStorage } from "./storage/opfs.ts";
 import {
   acquireReadLock,
@@ -191,6 +197,8 @@ export interface SegmentInfo {
   readonly partitionMs: number;
   /** セグメントが属するパーティションの開始時刻 (エポックミリ秒) */
   readonly partitionStartMs: number;
+  /** identity transform のパーティションの値。時間 transform では undefined */
+  readonly partitionIdentity?: bigint;
   /** パーティションの中でのセグメントの連番 */
   readonly sequence: bigint;
   /** まとめた範囲の最後の連番 */
@@ -520,14 +528,23 @@ export class Store {
   async table<const TableSchema extends Schema>(
     name: string,
     schema: TableSchema,
-    options: { readonly defaults?: ColumnDefaults } = {},
+    options: {
+      readonly defaults?: ColumnDefaults;
+      /** パーティションの指定。省略した場合は受け付けた時刻の 1 時間ごとになる */
+      readonly partition?: PartitionDefinition;
+    } = {},
   ): Promise<Table<TableSchema>> {
     this.#ensureOpen();
     validateName("table name", name);
     const fields = fieldsOf(schema);
     const defaults = defaultsOf(fields, options.defaults);
     ensureRewritableDefaults(fields, defaults);
-    const request = { type: "createTable", name, fields } as const;
+    const request = {
+      type: "createTable",
+      name,
+      fields,
+      ...(options.partition === undefined ? {} : { partition: options.partition }),
+    } as const;
     const definition = tableDefinitionOf(request);
     const existing = this.#tables.get(name);
     if (existing !== undefined) {
@@ -872,8 +889,13 @@ export class Store {
         }
       };
       const segments: SegmentInfo[] = value.segments.map((segment) => {
+        // identity transform のパーティションは、開始時刻ではなく値で区別する
+        const partition =
+          segment.partitionIdentity === undefined
+            ? String(segment.partitionStartMs)
+            : `i64_${segment.partitionIdentity.toString()}`;
         const info: SegmentInfo = {
-          id: `${segment.table}/${segment.partitionStartMs}/${segment.sequence}-${segment.lastSequence}`,
+          id: `${segment.table}/${partition}/${segment.sequence}-${segment.lastSequence}`,
           path: segment.path,
           table: segment.table,
           partitionMs: segment.partitionMs,
@@ -883,6 +905,9 @@ export class Store {
           bytes: segment.bytes,
           rows: segment.rows,
         };
+        if (segment.partitionIdentity !== undefined) {
+          Object.assign(info, { partitionIdentity: segment.partitionIdentity });
+        }
         paths.set(info, segment.path);
         return info;
       });

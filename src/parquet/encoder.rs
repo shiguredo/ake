@@ -235,6 +235,20 @@ impl ParquetEncoder {
         Ok(fields.len() - 1)
     }
 
+    /// バッチを、パーティションの開始時刻の列を付けて追加できるかだけを確かめる。
+    ///
+    /// エンコーダーの状態は変化させない。分割したバッチをまとめて検証してから追加する
+    /// ために使う。
+    pub(crate) fn validate_append_with_partition_start(
+        &self,
+        batch: &ColumnBatch,
+    ) -> Result<(), Error> {
+        let expected_columns = self.partition_batch_columns()?;
+        let extra_bytes = batch.num_rows().saturating_mul(8);
+        self.validate_batch_columns(batch, expected_columns, extra_bytes)
+            .map(|_| ())
+    }
+
     /// パーティションの開始時刻の列を、未確定のローグループの末尾へ追加する。
     fn append_partition_column(&mut self, partition_start_ms: u64, rows: usize) {
         if let Some(buffered) = self.row_group.last_mut() {

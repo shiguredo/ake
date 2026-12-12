@@ -3,7 +3,7 @@
 // エンジン (Wasm) 自身は I/O を行わない。このファイルがエンジンとストレージをつなぐ。
 
 import type { JsonColumnDefinition } from "./json_types.ts";
-import type { FieldDefinition } from "./schema.ts";
+import type { FieldDefinition, PartitionDefinition } from "./schema.ts";
 import type { StorageBackend } from "./storage/backend.ts";
 import { AkeEngine } from "./wasm.ts";
 import type {
@@ -174,9 +174,13 @@ export class EngineRunner {
   }
 
   /** テーブルを作る */
-  createTable(name: string, fields: readonly FieldDefinition[]): void {
+  createTable(
+    name: string,
+    fields: readonly FieldDefinition[],
+    partition?: PartitionDefinition,
+  ): void {
     this.#ensureUsable();
-    this.#tables.set(name, this.#engine.createTable(name, fields));
+    this.#tables.set(name, this.#engine.createTable(name, fields, partition));
   }
 
   /** テーブルのスキーマを、末尾へのカラム追加で広げる */

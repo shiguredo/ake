@@ -7,9 +7,12 @@ use std::string::{String, ToString};
 use std::vec::Vec;
 
 use ake::error::Error;
+use ake::iceberg::schema::PartitionTransform;
 use ake::id::TableId;
 use ake::parquet::column::{Column, ColumnBatch, DefaultValue};
 use ake::parquet::schema::{DataType, Field, Schema};
+use ake::partition::PartitionSpec;
+use nojson::RawJson;
 use wasm_bindgen::JsError;
 use wasm_bindgen::prelude::wasm_bindgen;
 
@@ -93,13 +96,22 @@ impl Engine {
 
     /// 組み立てたスキーマでテーブルを作り、その ID を返す。
     ///
+    /// `partition` は `{"column": "<カラム名>", "transform": "identity"}` または
+    /// `{"transform": "hour"}` の形の JSON である。省略した場合は、受け付けた時刻の
+    /// 1 時間ごとのパーティションになる。identity transform のカラムは Int64 で、
+    /// NULL を許容しないユーザーのカラムでなければならない。
+    ///
     /// 成功しても失敗しても、組み立て中のスキーマは空になる。
     #[wasm_bindgen(js_name = createTable)]
-    pub fn create_table(&mut self, name: &str) -> Result<u32, JsError> {
+    pub fn create_table(&mut self, name: &str, partition: Option<String>) -> Result<u32, JsError> {
         let fields = core::mem::take(&mut self.fields);
         let schema = Schema::new(fields).map_err(js_error)?;
+        let partition = match partition {
+            Some(text) => parse_partition_spec(schema.fields(), &text).map_err(js_error)?,
+            None => PartitionSpec::time(PartitionTransform::Hour),
+        };
         self.engine
-            .create_table(name, schema)
+            .create_table_with_partition(name, schema, partition)
             .map(TableId::get)
             .map_err(js_error)
     }
@@ -259,4 +271,42 @@ pub(crate) fn for_each_value(
         return Err(mismatch());
     }
     Ok(())
+}
+
+/// パーティションの指定を JSON から読み取る。
+///
+/// 時間 transform のソースは、受け付けた時刻から作る合成カラムだけである。identity
+/// transform のソースは、スキーマにあるユーザーのカラムの名前で指定する。
+fn parse_partition_spec(fields: &[Field], text: &str) -> Result<PartitionSpec, String> {
+    let json = RawJson::parse(text).map_err(|error| error.to_string())?;
+    let value = json.value();
+    let transform: String = value
+        .to_member("transform")
+        .map_err(|error| error.to_string())?
+        .required()
+        .and_then(String::try_from)
+        .map_err(|error| error.to_string())?;
+    let transform = PartitionTransform::from_name(&transform)
+        .ok_or_else(|| format!("unsupported iceberg partition transform: transform={transform}"))?;
+    let column: Option<String> = value
+        .to_member("column")
+        .map_err(|error| error.to_string())?
+        .optional()
+        .map(String::try_from)
+        .transpose()
+        .map_err(|error| error.to_string())?;
+    match (transform.is_identity(), column) {
+        (true, Some(column)) => {
+            let index = fields
+                .iter()
+                .position(|field| field.name() == column)
+                .ok_or_else(|| format!("unknown partition column: column={column}"))?;
+            Ok(PartitionSpec::identity(index))
+        }
+        (true, None) => Err(String::from("identity partition requires a source column")),
+        (false, Some(_)) => Err(String::from(
+            "a time transform must not have a source column",
+        )),
+        (false, None) => Ok(PartitionSpec::time(transform)),
+    }
 }

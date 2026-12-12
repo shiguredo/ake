@@ -3,7 +3,7 @@
 
 import { jsonColumnsOf } from "../json.ts";
 import type { JsonSchema } from "../json_types.ts";
-import type { ValueType } from "../schema.ts";
+import type { PartitionDefinition, ValueType } from "../schema.ts";
 import { callInitializedWasm } from "../wasm.ts";
 import { icebergSchemaMatches, icebergSnapshot } from "../wasm/ake_wasm.js";
 import { ensurePackagedWasm } from "../wasm_loader.ts";
@@ -83,8 +83,8 @@ export interface EncodeIcebergOptions {
   readonly table: string;
   readonly version: number;
   readonly operation: "append" | "replace" | "delete";
-  /** パーティションの transform */
-  readonly partition?: "hour" | "day" | "month" | "year";
+  /** パーティションの指定。省略した場合は受け付けた時刻の 1 時間ごとになる */
+  readonly partition?: PartitionDefinition;
   readonly files: readonly FileForEncoding[];
   readonly deletedFiles?: readonly FileForEncoding[];
   readonly deleteFiles?: readonly DeleteFileForEncoding[];
@@ -169,7 +169,7 @@ export async function encodeIcebergSnapshot(
     timestampMs: Date.now(),
     snapshotId,
     operation: options.operation,
-    partition: options.partition ?? "hour",
+    partition: options.partition ?? { transform: "hour" },
     files: [...options.files, ...(options.deletedFiles ?? [])],
     deleteFiles: options.deleteFiles,
     // 前の版の manifest list のエントリーを、そのまま次の版へ引き継ぐ

@@ -106,7 +106,7 @@ fn partition_paths_are_used() {
     assert_eq!(segments.len(), 1);
     assert_eq!(segments[0].path, "tables/retention/p/0/000000.parquet");
     assert_eq!(segments[0].partition_ms, 1_000);
-    assert_eq!(segments[0].partition_start_ms, 0);
+    assert_eq!(segments[0].partition_start_ms(), Some(0));
 }
 
 /// ロジカルウォールは、起動した実時刻に単調時計の経過を加えた値である。
@@ -237,7 +237,7 @@ fn retention_drops_only_fully_expired_partitions() {
     assert!(storage.files.keys().any(|path| path.contains("/p/1000/")));
     assert_eq!(engine.segments().len(), 1);
     assert_eq!(engine.segments()[0].partition_ms, 1_000);
-    assert_eq!(engine.segments()[0].partition_start_ms, 1_000);
+    assert_eq!(engine.segments()[0].partition_start_ms(), Some(1_000));
 }
 
 #[test]
@@ -411,7 +411,7 @@ fn future_files_are_kept_and_sequence_continues_on_arrival() {
         1,
         "未来のファイルが保持されていない"
     );
-    assert_eq!(engine.segments()[0].partition_start_ms, 5_000);
+    assert_eq!(engine.segments()[0].partition_start_ms(), Some(5_000));
     assert!(storage.files.contains_key(future));
 
     // 先に現在のパーティションでテーブルを書いて公開しておく
@@ -804,7 +804,7 @@ fn expiry_aborts_compaction_of_the_expired_partition() {
         engine
             .segments()
             .iter()
-            .any(|segment| segment.partition_start_ms == 2_000),
+            .any(|segment| segment.partition_start_ms() == Some(2_000)),
         "新しいパーティションに書き込めていない"
     );
 }

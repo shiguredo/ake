@@ -447,7 +447,9 @@ impl World {
                                 segment.path.clone(),
                                 PublishedSegment {
                                     table,
-                                    partition_start_ms: segment.partition_start_ms,
+                                    partition_start_ms: segment
+                                        .partition_start_ms()
+                                        .expect("時間 transform のセグメントである"),
                                     sequence: segment.sequence,
                                     last_sequence: segment.last_sequence,
                                     rows,
@@ -475,7 +477,7 @@ impl World {
                         rows += published.rows;
                         assert_eq!(input.table, segment.table);
                         assert_eq!(input.partition_ms, segment.partition_ms);
-                        assert_eq!(input.partition_start_ms, segment.partition_start_ms);
+                        assert_eq!(input.partition, segment.partition);
                     }
                     assert_eq!(segment.num_rows, Some(rows), "まとめた前後で行数が違う");
                     // 範囲は、置き換えたセグメントの連番の範囲の和とちょうど一致する
@@ -493,7 +495,9 @@ impl World {
                                 segment.path.clone(),
                                 PublishedSegment {
                                     table: table_index(&segment.table),
-                                    partition_start_ms: segment.partition_start_ms,
+                                    partition_start_ms: segment
+                                        .partition_start_ms()
+                                        .expect("時間 transform のセグメントである"),
                                     sequence: segment.sequence,
                                     last_sequence: segment.last_sequence,
                                     rows,
@@ -1294,7 +1298,10 @@ fn prop_recovery_deletes_only_strictly_contained_segments() -> noprop::TestResul
         // 一覧の内容は、名前から読み取れる内容と一致する
         for (segment, range) in kept.iter().zip(&kept_ranges) {
             assert_eq!(segment.table, range.table);
-            assert_eq!(segment.partition_start_ms, range.partition_start_ms);
+            assert_eq!(
+                segment.partition.time_window(),
+                Some(range.partition_start_ms)
+            );
             assert_eq!(
                 (segment.sequence, segment.last_sequence),
                 (range.first, range.last)

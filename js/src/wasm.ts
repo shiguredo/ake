@@ -6,7 +6,7 @@
 import type { JsonColumnDefinition, JsonValueType } from "./json_types.ts";
 import { DEFAULT_PARTITION_MS, normalizeRetention } from "./retention.ts";
 import type { RetentionOptions } from "./retention.ts";
-import type { ColumnData, FieldDefinition, ValueType } from "./schema.ts";
+import type { ColumnData, FieldDefinition, PartitionDefinition, ValueType } from "./schema.ts";
 import init, {
   ActionKind,
   AppendOutcome,
@@ -207,8 +207,10 @@ export interface SegmentInfo {
   readonly table: string;
   /** パーティションの幅 (ミリ秒) */
   readonly partitionMs: number;
-  /** パーティションの開始時刻 (エポックミリ秒) */
+  /** パーティションの開始時刻 (エポックミリ秒)。identity transform では 0 になる */
   readonly partitionStartMs: number;
+  /** identity transform のパーティションの値。時間 transform では undefined */
+  readonly partitionIdentity?: bigint;
   /** パーティションの中でのセグメントの連番。まとめたセグメントでは、まとめた範囲の最初の連番 */
   readonly sequence: bigint;
   /** まとめた範囲の最後の連番。まとめたセグメントでなければ sequence と同じである */
@@ -439,14 +441,21 @@ export class AkeEngine {
   }
 
   /** テーブルを作り、その ID を返す */
-  createTable(name: string, fields: readonly FieldDefinition[]): number {
+  createTable(
+    name: string,
+    fields: readonly FieldDefinition[],
+    partition?: PartitionDefinition,
+  ): number {
     return call(() => {
       const engine = this.#engine;
       engine.schemaClear();
       for (const field of fields) {
         engine.schemaAdd(field.name, COLUMN_TYPES[field.type], field.nullable);
       }
-      return engine.createTable(name);
+      return engine.createTable(
+        name,
+        partition === undefined ? undefined : JSON.stringify(partition),
+      );
     });
   }
 
@@ -750,11 +759,13 @@ export class AkeEngine {
       const segments: SegmentInfo[] = [];
       const count = engine.segmentCount();
       for (let index = 0; index < count; index += 1) {
+        const partitionIdentity = engine.segmentPartitionIdentityValue(index);
         segments.push({
           path: engine.segmentPath(index),
           table: engine.segmentTable(index),
           partitionMs: engine.segmentPartitionMs(index),
           partitionStartMs: engine.segmentPartitionStartMs(index),
+          ...(partitionIdentity === undefined ? {} : { partitionIdentity }),
           sequence: engine.segmentSequence(index),
           lastSequence: engine.segmentLastSequence(index),
           bytes: engine.segmentBytes(index),

@@ -6,7 +6,13 @@
 import { jsonColumnsOf, jsonShreddedKeysOf } from "../json.ts";
 import type { JsonSchema } from "../json.ts";
 import { fieldsOf } from "../schema.ts";
-import type { ColumnDefaults, FieldDefinition, Schema, ValueType } from "../schema.ts";
+import type {
+  PartitionDefinition,
+  ColumnDefaults,
+  FieldDefinition,
+  Schema,
+  ValueType,
+} from "../schema.ts";
 import type { SegmentInfo } from "../store.ts";
 import type { CatalogRecord } from "./catalog.ts";
 
@@ -16,12 +22,12 @@ export type RegisteredTable =
       readonly kind: "scalar";
       readonly schema: Schema;
       readonly defaults: ColumnDefaults;
-      readonly partition: "hour" | "day" | "month" | "year";
+      readonly partition: PartitionDefinition;
     }
   | {
       readonly kind: "json";
       readonly schema: JsonSchema;
-      readonly partition: "hour" | "day" | "month" | "year";
+      readonly partition: PartitionDefinition;
     };
 
 /**
@@ -99,6 +105,93 @@ const ICEBERG_VALUE_TYPES: Readonly<Record<string, ValueType>> = {
 
 /** パーティション用のカラムの名前 */
 const PARTITION_COLUMN_NAME = "_ake_partition_start";
+
+/** 時間 transform のパーティションのソースになる、合成 timestamp カラムの field ID */
+export const PARTITION_COLUMN_ID = 1_000_000;
+
+/** metadata.json の partition spec の、Ake が書く 1 フィールド分 */
+export interface MetadataPartitionSpec {
+  /** ソースの field ID */
+  readonly sourceId: number;
+  /** パーティションのフィールド名 */
+  readonly name: string;
+  /** transform の名前 */
+  readonly transform: string;
+}
+
+/**
+ * metadata.json の partition spec を読む
+ *
+ * Ake は partition spec を 1 フィールドだけ書く。読めない場合と、フィールドが 1 つでない
+ * 場合は undefined を返す。
+ */
+export function partitionSpecOfMetadata(
+  metadataBytes: Uint8Array,
+): MetadataPartitionSpec | undefined {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(new TextDecoder().decode(metadataBytes));
+  } catch {
+    return undefined;
+  }
+  if (typeof parsed !== "object" || parsed === null) {
+    return undefined;
+  }
+  const specs: unknown = Reflect.get(parsed, "partition-specs");
+  const defaultSpecId: unknown = Reflect.get(parsed, "default-spec-id");
+  if (!Array.isArray(specs) || typeof defaultSpecId !== "number") {
+    return undefined;
+  }
+  const spec: unknown = specs.find(
+    (candidate) =>
+      typeof candidate === "object" &&
+      candidate !== null &&
+      Reflect.get(candidate, "spec-id") === defaultSpecId,
+  );
+  if (typeof spec !== "object" || spec === null) {
+    return undefined;
+  }
+  const fields: unknown = Reflect.get(spec, "fields");
+  if (!Array.isArray(fields) || fields.length !== 1) {
+    return undefined;
+  }
+  const field: unknown = fields[0];
+  if (typeof field !== "object" || field === null) {
+    return undefined;
+  }
+  const sourceId: unknown = Reflect.get(field, "source-id");
+  const name: unknown = Reflect.get(field, "name");
+  const transform: unknown = Reflect.get(field, "transform");
+  if (typeof sourceId !== "number" || typeof name !== "string" || typeof transform !== "string") {
+    return undefined;
+  }
+  return { sourceId, name, transform };
+}
+
+/**
+ * 登録しようとしているパーティションの指定を、metadata.json と比べる形にする
+ *
+ * identity transform のソースは、ユーザーのカラムの field ID (1 始まり) とカラム名になる。
+ * 時間 transform のソースは、Ake の合成 timestamp カラムである。
+ */
+export function expectedPartitionSpec(
+  partition: PartitionDefinition,
+  fields: readonly FieldDefinition[],
+): MetadataPartitionSpec {
+  if (partition.transform !== "identity") {
+    return {
+      sourceId: PARTITION_COLUMN_ID,
+      name: PARTITION_COLUMN_NAME,
+      transform: partition.transform,
+    };
+  }
+  const index = fields.findIndex((field) => field.name === partition.column);
+  return {
+    sourceId: index + 1,
+    name: partition.column ?? "",
+    transform: partition.transform,
+  };
+}
 
 /** metadata.json のスキーマから、ユーザーのカラム定義を読む */
 export function userFieldsOfMetadata(metadataBytes: Uint8Array): FieldDefinition[] | undefined {

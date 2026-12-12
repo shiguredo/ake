@@ -2,7 +2,7 @@
 
 import type { JsonColumnDefinition } from "./json_types.ts";
 import type { RetentionOptions } from "./retention.ts";
-import type { FieldDefinition } from "./schema.ts";
+import type { FieldDefinition, PartitionDefinition } from "./schema.ts";
 import type {
   CompactionResult,
   EngineOptions,
@@ -12,7 +12,7 @@ import type {
 } from "./wasm.ts";
 
 /** タブと共有ワーカーで照合する版。メッセージの互換性を壊す変更では値を上げる */
-export const WORKER_PROTOCOL_VERSION = 7;
+export const WORKER_PROTOCOL_VERSION = 8;
 
 /** メンテナンスで使う時計の値 */
 export interface MaintenanceClock {
@@ -74,6 +74,13 @@ export interface CreateTableRequest {
   readonly id: number;
   readonly name: string;
   readonly fields: readonly FieldDefinition[];
+  /**
+   * パーティションの指定。省略した場合は受け付けた時刻の 1 時間ごとのパーティションになる
+   *
+   * identity transform のソースは Int64 のカラムに限る。指定はテーブルの定義の一部であり、
+   * 同じ名前で違う指定のテーブルは登録できない。
+   */
+  readonly partition?: PartitionDefinition;
 }
 
 /**
@@ -107,7 +114,13 @@ export function tableDefinitionOf(
   request: Omit<CreateTableRequest, "id"> | Omit<CreateJsonTableRequest, "id">,
 ): string {
   return request.type === "createTable"
-    ? JSON.stringify({ type: request.type, fields: request.fields })
+    ? JSON.stringify({
+        type: request.type,
+        fields: request.fields,
+        // 省略は既定の時間 transform を明示したのと同じ扱いにする。Iceberg のストアと
+        // 生のストアが同じテーブルを登録しても、定義が食い違わないようにするためである
+        partition: request.partition ?? { transform: "hour" },
+      })
     : JSON.stringify({
         type: request.type,
         columns: request.columns,

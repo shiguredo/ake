@@ -4,6 +4,7 @@
 //! テストでは、操作を 1 つずつ取り出して結果を個別に通知する。
 
 mod compaction;
+mod identity;
 mod partition;
 mod retention;
 mod schema;
@@ -296,7 +297,7 @@ fn commit_publishes_segment_step_by_step() {
     assert_eq!(segment.path, published);
     assert_eq!(segment.table, "clock");
     assert_eq!(segment.partition_ms, 3_600_000);
-    assert_eq!(segment.partition_start_ms, 0);
+    assert_eq!(segment.partition_start_ms(), Some(0));
     assert_eq!(segment.sequence, 0);
     assert_eq!(segment.num_rows, Some(10));
     assert_eq!(sealed[1], Notification::CommitCompleted { commit });

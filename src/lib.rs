@@ -62,7 +62,11 @@
 //! tables/<テーブル名>/p/<epoch_ms>/000000.parquet
 //! tables/<テーブル名>/p/<epoch_ms>/000001.parquet.tmp
 //! tables/<テーブル名>/p/<epoch_ms>/000002-000005.parquet
+//! tables/<テーブル名>/p/i64_<16 桁 16 進>/000000.parquet
 //! ```
+//!
+//! identity transform のパーティションは、Int64 の値を two's complement の 16 桁 16 進数で
+//! 表す。負の値もこの表現で一意に戻せる。
 //!
 //! パスは不透明な保存形式であり、パーティションの幅はパスに含めない。幅は設定
 //! (`partition_ms`) から取る。
@@ -101,6 +105,7 @@ pub mod id;
 pub mod json;
 pub mod notification;
 pub mod parquet;
+pub mod partition;
 mod partition_path;
 #[doc(hidden)]
 pub mod puffin;

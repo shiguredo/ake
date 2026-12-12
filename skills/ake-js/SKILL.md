@@ -143,7 +143,7 @@ import type {
 | `Store.open(options)` | Iceberg のストアを開く。`autoCommitIntervalMs`、`autoCompactMinSegments`、`snapshotRetentionCount`、`partitionMs`、`retention` を指定できる。`catalogName` は通常は変更しない。`Promise<Store>` を返す |
 | `Store.destroy(directory, catalogName?)` | OPFS のディレクトリと IndexedDB のカタログを削除する。開いているストアがあるとリジェクトする |
 | `Store.storageStatus()` | ストレージが永続化されているかどうかと、容量の見積もりを返す。ストアを開いていなくても呼べる |
-| `store.table(name, schema, options?)` | 型付きのカラムを持つテーブルを取得する。初めての名前なら作り、登録が成功してから解決する。カタログのスキーマの末尾にカラムを追加できる。NULL を許容しないカラムには `options.defaults` で既定値を渡す。追加したカラムは、既存の行では既定値、既定値がなければ NULL になる。`options.partition` には `"hour"`、`"day"`、`"month"`、`"year"` を指定できる (既定は `"hour"`) |
+| `store.table(name, schema, options?)` | 型付きのカラムを持つテーブルを取得する。初めての名前なら作り、登録が成功してから解決する。カタログのスキーマの末尾にカラムを追加できる。NULL を許容しないカラムには `options.defaults` で既定値を渡す。追加したカラムは、既存の行では既定値、既定値がなければ NULL になる。`options.partition` には `"hour"`、`"day"`、`"month"`、`"year"`、または `{ column, transform: "identity" }` を指定できる (既定は `"hour"`)。identity transform の `column` は Int64 で NULL を許容しないカラムに限る。保持期間つきのストアでは identity transform を使えない。再オープン時に partition spec が食い違うと `PartitionSpecMismatchError` になる |
 | `store.jsonTable(name, schema)` | JSON のテキストを行として取り込むテーブルを取得する。登録が成功してから解決する |
 | `store.commit()` | それまでに追加した行を公開する。`autoCommitIntervalMs` の期限が来る前でも公開できる。`snapshot()` を開いたまま呼ぶと `SnapshotOpenError` でリジェクトする |
 | `store.compact()` | 登録しているテーブルの小さなファイルをまとめ、カタログを新しいスナップショットに切り替える。Deletion Vectors があるテーブルも、削除位置を出力へ引き継いでまとめる。行リネージを持たない古いカタログのテーブルは対象から外す。1 回でまとめられる範囲を 1 つ書き換えるため、残っていれば繰り返し呼ぶ。未公開のセグメントがあると `UnpublishedSegmentsError`、`snapshot()` を開いたまま呼ぶと `SnapshotOpenError` でリジェクトする |
@@ -174,7 +174,7 @@ import type {
 - テーブルの作成に失敗した場合、`table()` と `jsonTable()` が返した Promise がリジェクトする
 - `snapshot()` が返す `CatalogSnapshot` は、`segments` (カタログが参照するファイルの一覧) と、`records` (テーブル名ごとのカタログレコード)、`getFile(segment)` (`File` を返す)、`getDeleteFile(deleteFile)` (削除ベクターの Puffin の `File` を返す)、`close()` を持つ
 - スナップショットは、取得したときに開いていたストアに属する。`getFile()` には、その一覧で得たセグメントをそのまま渡す。返された `File` は固定されないため、コンパクションやスナップショットの期限切れで読めなくなったときは一覧を取り直す
-- `SegmentInfo` の `id` は同じストアを開いている間の識別子である。ストアを作り直すと再利用されることがある。`partitionMs` はパーティションの幅 (ミリ秒)、`partitionStartMs` はパーティションの開始時刻をエポックミリ秒で表す。`sequence`、`lastSequence`、`bytes`、`rows` は `bigint` である。過去の起動で書き込んだファイルの `rows` は `undefined` になる
+- `SegmentInfo` の `id` は同じストアを開いている間の識別子である。ストアを作り直すと再利用されることがある。`partitionMs` はパーティションの幅 (ミリ秒)、`partitionStartMs` はパーティションの開始時刻をエポックミリ秒で表す (identity transform では 0)。identity transform では `partitionIdentity` (`bigint`) がパーティションの値になる。`sequence`、`lastSequence`、`bytes`、`rows` は `bigint` である。過去の起動で書き込んだファイルの `rows` は `undefined` になる
 - `CompactionResult` は、`compacted` (書き直してできたファイルの数) と `replaced` (置き換えた元のファイルの数) を持つ
 - `StorageStatus` は、`persisted`、`usageBytes`、`quotaBytes` を持つ。値はオリジン全体のものである。容量は、ブラウザが返さない場合に `undefined` になる
 

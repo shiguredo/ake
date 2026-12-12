@@ -48,3 +48,11 @@ export class SchemaMismatchError extends Error {
     this.name = "SchemaMismatchError";
   }
 }
+
+/** カタログに保存している partition spec と、登録しようとしている指定が違う */
+export class PartitionSpecMismatchError extends Error {
+  constructor(table: string) {
+    super(`partition spec does not match the catalog: table=${table}`);
+    this.name = "PartitionSpecMismatchError";
+  }
+}

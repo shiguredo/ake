@@ -645,7 +645,9 @@ mod tests {
             Field::nullable("label", DataType::String),
         ]);
         let partition = crate::iceberg::schema::partition_fields_json(
-            crate::iceberg::schema::PartitionTransform::Hour,
+            &crate::iceberg::schema::PartitionSpec::time(
+                crate::iceberg::schema::PartitionTransform::Hour,
+            ),
         );
         let mapping = crate::iceberg::schema::name_mapping_json(&[
             Field::new("id", DataType::Int64),
@@ -706,7 +708,9 @@ mod tests {
             &input(&[], &[]),
             &crate::iceberg::schema::schema_json(&fields),
             &crate::iceberg::schema::partition_fields_json(
-                crate::iceberg::schema::PartitionTransform::Hour,
+                &crate::iceberg::schema::PartitionSpec::time(
+                    crate::iceberg::schema::PartitionTransform::Hour,
+                ),
             ),
             &mapping,
         );
@@ -782,7 +786,9 @@ mod tests {
             &metadata_input,
             &crate::iceberg::schema::schema_json(&fields),
             &crate::iceberg::schema::partition_fields_json(
-                crate::iceberg::schema::PartitionTransform::Hour,
+                &crate::iceberg::schema::PartitionSpec::time(
+                    crate::iceberg::schema::PartitionTransform::Hour,
+                ),
             ),
             &crate::iceberg::schema::name_mapping_json(&fields),
         );
@@ -831,7 +837,9 @@ mod tests {
             &input,
             &crate::iceberg::schema::schema_json(&fields),
             &crate::iceberg::schema::partition_fields_json(
-                crate::iceberg::schema::PartitionTransform::Hour,
+                &crate::iceberg::schema::PartitionSpec::time(
+                    crate::iceberg::schema::PartitionTransform::Hour,
+                ),
             ),
             &crate::iceberg::schema::name_mapping_json(&fields),
         );
@@ -891,7 +899,9 @@ mod tests {
             &input(&[], &[]),
             &crate::iceberg::schema::schema_json(&fields),
             &crate::iceberg::schema::partition_fields_json(
-                crate::iceberg::schema::PartitionTransform::Hour,
+                &crate::iceberg::schema::PartitionSpec::time(
+                    crate::iceberg::schema::PartitionTransform::Hour,
+                ),
             ),
             &crate::iceberg::schema::name_mapping_json(&fields),
         );

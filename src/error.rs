@@ -110,6 +110,49 @@ pub enum Error {
         /// 追記先に指定したパーティションの開始時刻 (エポックミリ秒)。
         partition_start_ms: u64,
     },
+    /// パーティションの指定が正しくない。
+    InvalidPartitionSpec {
+        /// 正しくないと判断した理由。
+        reason: &'static str,
+    },
+    /// identity transform のソースに指定したカラムの位置が、スキーマの範囲を超えている。
+    UnknownPartitionSource {
+        /// 指定されたカラムの位置 (0 始まり)。
+        index: usize,
+    },
+    /// identity transform のソースに指定したカラムが Int64 ではない。
+    ///
+    /// 最初に実装した identity transform は Int64 のカラムだけを扱う。
+    PartitionSourceNotInt64 {
+        /// ソースに指定したカラムの名前。
+        name: String,
+    },
+    /// identity transform のソースに指定したカラムが NULL を許容している。
+    ///
+    /// NULL の行をどのパーティションへ入れるかを決められないため受け付けない。
+    PartitionSourceNullable {
+        /// ソースに指定したカラムの名前。
+        name: String,
+    },
+    /// identity transform のパーティションを、保持期間つきのストアで作ろうとした。
+    ///
+    /// identity transform のパーティションは受け付けた時刻を持たないため、期限切れにできない。
+    IdentityPartitionWithRetention {
+        /// 作ろうとしたテーブルの名前。
+        name: String,
+    },
+    /// identity transform のテーブルに、追記先の時間パーティションを明示した。
+    ///
+    /// identity transform の追記先は行の値から決まるため、外から指定できない。
+    ExplicitPartitionNotSupported {
+        /// 追記しようとしたテーブルの ID。
+        table: TableId,
+    },
+    /// 復旧で見つけたセグメントのパーティションの種類が、テーブルの spec と違う。
+    PartitionKindMismatch {
+        /// 種類が合わなかったテーブルの名前。
+        name: String,
+    },
     /// 依頼していない、または既に結果を受け取った I/O 操作の結果を通知された。
     UnknownOperation {
         /// 通知された操作の ID。
@@ -258,6 +301,32 @@ impl core::fmt::Display for Error {
                 f,
                 "partition is being dropped: table={}, partition_start_ms={partition_start_ms}",
                 table.get()
+            ),
+            Error::InvalidPartitionSpec { reason } => {
+                write!(f, "invalid partition spec: reason={reason}")
+            }
+            Error::UnknownPartitionSource { index } => {
+                write!(f, "partition source column is out of range: index={index}")
+            }
+            Error::PartitionSourceNotInt64 { name } => {
+                write!(f, "partition source column must be int64: name={name:?}")
+            }
+            Error::PartitionSourceNullable { name } => write!(
+                f,
+                "partition source column must not be nullable: name={name:?}"
+            ),
+            Error::IdentityPartitionWithRetention { name } => write!(
+                f,
+                "identity partition cannot be combined with retention: name={name:?}"
+            ),
+            Error::ExplicitPartitionNotSupported { table } => write!(
+                f,
+                "explicit partition is not supported for an identity partition table: table={}",
+                table.get()
+            ),
+            Error::PartitionKindMismatch { name } => write!(
+                f,
+                "partition kind of the recovered segments does not match the table spec: name={name:?}"
             ),
             Error::UnknownOperation { operation } => {
                 write!(f, "unknown operation: id={}", operation.get())

@@ -32,6 +32,7 @@ use crate::parquet::encoder::ParquetEncoder;
 use crate::parquet::error::Error as ParquetError;
 use crate::parquet::reader::ParquetReader;
 use crate::parquet::schema::{DataType, Field, Schema};
+use crate::partition::PartitionKey;
 use crate::partition_path;
 use crate::row_lineage;
 use crate::segment::SegmentInfo;
@@ -290,11 +291,8 @@ impl Engine {
         let Some(first) = inputs.first() else {
             return Ok(false);
         };
-        let partition_start_ms = first.partition_start_ms;
-        if inputs
-            .iter()
-            .any(|segment| segment.partition_start_ms != partition_start_ms)
-        {
+        let partition = first.partition;
+        if inputs.iter().any(|segment| segment.partition != partition) {
             return Ok(false);
         }
         // 入力を 1 つだけ書き直す場合は、出力に新しい連番を割り当てる。
@@ -303,9 +301,7 @@ impl Engine {
             let maximum = self
                 .sealed
                 .iter()
-                .filter(|segment| {
-                    segment.table == name && segment.partition_start_ms == partition_start_ms
-                })
+                .filter(|segment| segment.table == name && segment.partition == partition)
                 .map(|segment| segment.last_sequence)
                 .max()
                 .unwrap_or(first.last_sequence);
@@ -314,7 +310,7 @@ impl Engine {
                 .ok_or(Error::SequenceExhausted { table })?;
             // 書き直したセグメントにも連番を割り当てたため、次に開くセグメントの連番を
             // 出力より後ろへ進める。パーティションとテーブルごとに記録する
-            self.reserve_sequence_for_table(&name, partition_start_ms, sequence);
+            self.reserve_sequence_for_table(&name, partition, sequence);
             Some(sequence)
         } else {
             None
@@ -406,10 +402,10 @@ impl Engine {
         }
     }
 
-    /// 一覧または選択除外が変わったパーティションの開始時刻を、次の探索対象にする。
-    pub(super) fn revisit_compaction_partition(&mut self, partition_start_ms: u64) {
+    /// 一覧または選択除外が変わったパーティションのキーを、次の探索対象にする。
+    pub(super) fn revisit_compaction_partition(&mut self, partition: PartitionKey) {
         if let Some(pending) = &mut self.automatic_compaction_pending {
-            pending.insert(partition_start_ms);
+            pending.insert(partition);
         }
     }
 
@@ -429,14 +425,12 @@ impl Engine {
         let generation = self.next_compaction;
         self.next_compaction += 1;
         let incomplete_path = match output_sequence {
-            Some(sequence) => partition_path::incomplete_segment_path(
-                &first.table,
-                first.partition_start_ms,
-                sequence,
-            ),
+            Some(sequence) => {
+                partition_path::incomplete_segment_path(&first.table, first.partition, sequence)
+            }
             None => partition_path::incomplete_compacted_segment_path(
                 &first.table,
-                first.partition_start_ms,
+                first.partition,
                 first.sequence,
                 inputs
                     .last()
@@ -487,7 +481,7 @@ impl Engine {
         &mut self,
         min_segments: usize,
         automatic: bool,
-        pending: Option<&BTreeSet<u64>>,
+        pending: Option<&BTreeSet<PartitionKey>>,
         tables: Option<&BTreeSet<String>>,
     ) -> Option<Vec<SegmentInfo>> {
         let target = self.config.segment_max_bytes;
@@ -495,7 +489,7 @@ impl Engine {
         let mut candidates: Vec<&SegmentInfo> = if let Some(pending) = pending {
             self.sealed
                 .iter()
-                .filter(|segment| pending.contains(&segment.partition_start_ms))
+                .filter(|segment| pending.contains(&segment.partition))
                 .collect()
         } else {
             self.sealed.iter().collect()
@@ -504,8 +498,8 @@ impl Engine {
             candidates.retain(|segment| tables.contains(&segment.table));
         }
         candidates.sort_by(|left, right| {
-            (&left.table, left.partition_start_ms, left.sequence)
-                .cmp(&(&right.table, right.partition_start_ms, right.sequence))
+            (&left.table, left.partition, left.sequence)
+                .cmp(&(&right.table, right.partition, right.sequence))
                 .then_with(|| right.last_sequence.cmp(&left.last_sequence))
         });
         // 同じ範囲を包含するセグメントのうち、最も広いものだけを候補に残す。連番の昇順に
@@ -517,9 +511,7 @@ impl Engine {
                 widest = Some(segment);
                 continue;
             };
-            if cover.table != segment.table
-                || cover.partition_start_ms != segment.partition_start_ms
-            {
+            if cover.table != segment.table || cover.partition != segment.partition {
                 widest = Some(segment);
                 continue;
             }
@@ -549,7 +541,7 @@ impl Engine {
             while let Some(next) = candidates.get(end).copied() {
                 let previous = candidates[end - 1];
                 let adjacent = next.table == previous.table
-                    && next.partition_start_ms == previous.partition_start_ms
+                    && next.partition == previous.partition
                     && previous.last_sequence.checked_add(1) == Some(next.sequence);
                 let Some(merged) = total.checked_add(next.num_bytes) else {
                     break;
@@ -587,7 +579,11 @@ impl Engine {
         let Some(max_age_ms) = self.config.retention.max_age_ms_for(&segment.table) else {
             return false;
         };
-        if segment.partition_start_ms.saturating_add(max_age_ms) > self.logical_wall_ms {
+        // identity transform のパーティションは期限切れにならない
+        let Some(partition_start_ms) = segment.partition.time_window() else {
+            return false;
+        };
+        if partition_start_ms.saturating_add(max_age_ms) > self.logical_wall_ms {
             return false;
         }
         let elapsed_ms = self
@@ -672,7 +668,7 @@ impl Engine {
                     Rejection::Fatal => {}
                 }
                 if skipped.is_some() {
-                    self.revisit_compaction_partition(compaction.inputs[0].partition_start_ms);
+                    self.revisit_compaction_partition(compaction.inputs[0].partition);
                 }
                 if !matches!(rejection, Rejection::Fatal | Rejection::Partial) && enough {
                     compaction.inputs.truncate(compaction.consumed);
@@ -935,7 +931,7 @@ impl Engine {
             path: compacted_path(&compaction),
             table: compaction.table.clone(),
             partition_ms: first.partition_ms,
-            partition_start_ms: first.partition_start_ms,
+            partition: first.partition,
             sequence,
             last_sequence,
             num_bytes: compaction.bytes,
@@ -959,7 +955,7 @@ impl Engine {
         }
         self.sealed
             .insert(position.min(self.sealed.len()), segment.clone());
-        self.revisit_compaction_partition(segment.partition_start_ms);
+        self.revisit_compaction_partition(segment.partition);
 
         // 書き直したセグメントは公開済みであり、元のセグメントの行をすべて含んでいる。
         // rewrite の場合は、Iceberg のカタログを更新するまで元のセグメントを残す。
@@ -1052,11 +1048,11 @@ fn compacted_path(compaction: &Compaction) -> String {
         .expect("never fails: a compaction has at least two inputs");
     match compaction.output_sequence {
         Some(sequence) => {
-            partition_path::segment_path(&compaction.table, first.partition_start_ms, sequence)
+            partition_path::segment_path(&compaction.table, first.partition, sequence)
         }
         None => partition_path::compacted_segment_path(
             &compaction.table,
-            first.partition_start_ms,
+            first.partition,
             first.sequence,
             compaction
                 .inputs

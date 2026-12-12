@@ -96,6 +96,22 @@ export interface FieldDefinition {
   readonly nullable: boolean;
 }
 
+/**
+ * パーティションの transform の名前
+ *
+ * Ake が扱うのは、受け付けた時刻の時間 transform と、ユーザーの Int64 カラムの値を使う
+ * identity transform である。
+ */
+export type PartitionTransform = "hour" | "day" | "month" | "year" | "identity";
+
+/** テーブルのパーティションの指定 */
+export interface PartitionDefinition {
+  /** identity transform のソースのカラム名。時間 transform では省略する */
+  readonly column?: string;
+  /** 適用する transform */
+  readonly transform: PartitionTransform;
+}
+
 /** ワーカーへ送るカラム 1 つ分の値の並び。真偽値は 1 値 1 バイト (0 または 1) で表す */
 type ColumnValues =
   | { readonly type: "boolean"; readonly values: Uint8Array }

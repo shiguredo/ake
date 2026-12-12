@@ -15,6 +15,16 @@ function numbersOf(value: unknown): number[] {
     : [];
 }
 
+/** 値がオブジェクトの配列なら、オブジェクトだけを取り出す */
+function recordsOf(value: unknown): Record<string, unknown>[] {
+  return Array.isArray(value)
+    ? value.filter(
+        (entry): entry is Record<string, unknown> =>
+          typeof entry === "object" && entry !== null && !Array.isArray(entry),
+      )
+    : [];
+}
+
 /** シナリオの結果から、指定した名前のものを取り出す */
 function scenarioOf(results: readonly ScenarioResult[], name: string): ScenarioResult {
   const result = results.find((candidate) => candidate.name === name);
@@ -567,6 +577,50 @@ test("Iceberg の仮想 FS 読み取りを一通り検証する", async ({ page,
   // パーティション用のカラムの field ID は、カラムの追加で変わらないよう固定である
   assert.deepEqual(format.details["fieldIds"], [1, 2, 3, 1_000_000]);
   assert.deepEqual(format.details["fieldNames"], ["id", "value", "name", "_ake_partition_start"]);
+
+  const identity = scenarioOf(results, "identity_partition");
+  assertSucceeded(identity);
+  // Int64 の値ごとにデータファイルを作り、負の値も two's complement のパスになる
+  assert.equal(identity.details["dataFiles"], 3);
+  const identityPaths = identity.details["paths"];
+  assert.ok(Array.isArray(identityPaths));
+  for (const path of identityPaths) {
+    assert.match(
+      String(path),
+      /^tables\/identity_events\/p\/i64_[0-9a-f]{16}\/000000\.parquet$/u,
+      `identity transform のパスではない: path=${String(path)}`,
+    );
+  }
+  // metadata.json の partition spec は、ソースのカラムと identity transform になる
+  assert.deepEqual(identity.details["spec"], {
+    fields: 1,
+    name: "kind",
+    transform: "identity",
+    sourceId: 2,
+    fieldId: 1000,
+  });
+  // DuckDB が kind ごとに正しい行数を返す
+  assert.deepEqual(identity.details["duckKinds"], [
+    ["-1", 1],
+    ["1", 2],
+    ["2", 1],
+  ]);
+  assert.equal(identity.details["duckCount"], 4);
+  // iceberg_partition_stats() も identity transform として読める
+  assert.equal(identity.details["partitionStatsError"], "");
+  const partitionStats = recordsOf(identity.details["partitionStats"]);
+  assert.equal(partitionStats.length, 1);
+  const [stat] = partitionStats;
+  assert.equal(stat?.["transform"], "identity");
+  assert.equal(stat?.["name"], "kind");
+  // ソースのカラムも identity transform の元になった kind になる
+  assert.match(String(stat?.["source"]), /kind/u);
+  // 開き直しても同じ指定なら使え、変えた指定は拒否する
+  assert.equal(identity.details["reopenedCount"], 4);
+  assert.equal(identity.details["mismatchError"], "PartitionSpecMismatchError");
+  // identity transform と保持期間は併用できず、開くときもテーブルを作るときも拒否する
+  assert.match(String(identity.details["retentionOpenError"]), /identity/u);
+  assert.match(String(identity.details["retentionTableError"]), /identity/u);
 });
 
 test("2 つのタブから同じ Iceberg テーブルを読める", async ({ page }) => {

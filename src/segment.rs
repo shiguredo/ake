@@ -2,6 +2,8 @@
 
 use alloc::string::String;
 
+use crate::partition::PartitionKey;
+
 /// 確定済みのセグメント (完全な Parquet ファイル) 1 つ分の情報。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SegmentInfo {
@@ -10,9 +12,16 @@ pub struct SegmentInfo {
     /// セグメントが属するテーブルの名前。
     pub table: String,
     /// パーティションの幅 (ミリ秒)。
+    ///
+    /// identity transform のパーティションでは時間の幅に意味がないが、既存の呼び出し側と
+    /// カタログの形を保つため、ストアの設定の幅をそのまま持つ。
     pub partition_ms: u64,
-    /// パーティションの開始時刻 (エポックミリ秒)。
-    pub partition_start_ms: u64,
+    /// セグメントが属するパーティションのキー。
+    ///
+    /// 時間 transform ではパーティションの開始時刻、identity transform では Int64 の
+    /// カラムの値である。区別しないと、時間のパーティションと identity のパーティションを
+    /// 取り違えて、リテンションやコンパクションの対象を誤る。
+    pub partition: PartitionKey,
     /// パーティションの中でのセグメントの連番。
     ///
     /// 複数のセグメントをまとめたセグメントでは、まとめた範囲の最初の連番である。
@@ -28,4 +37,20 @@ pub struct SegmentInfo {
     /// 起動前に書き込まれたセグメントでは、ファイルを読まない限り分からないため
     /// `None` になる。
     pub num_rows: Option<u64>,
+}
+
+impl SegmentInfo {
+    /// 時間 transform のパーティションの開始時刻を返す。
+    ///
+    /// identity transform のパーティションでは `None` を返す。
+    pub fn partition_start_ms(&self) -> Option<u64> {
+        self.partition.time_window()
+    }
+
+    /// identity transform のパーティションの値を返す。
+    ///
+    /// 時間 transform のパーティションでは `None` を返す。
+    pub fn partition_identity_value(&self) -> Option<i64> {
+        self.partition.identity_value()
+    }
 }

@@ -30,9 +30,10 @@ import type {
   WorkerRequest,
   WorkerResponse,
 } from "./messages.ts";
+import { isSamePartitionDefinition } from "./partition.ts";
 import { DEFAULT_PARTITION_MS } from "./retention.ts";
 import type { RetentionOptions } from "./retention.ts";
-import type { FieldDefinition } from "./schema.ts";
+import type { FieldDefinition, PartitionDefinition } from "./schema.ts";
 import { parseSealedSegmentPath } from "./segment_path.ts";
 import { OpfsStorage } from "./storage/opfs.ts";
 import { messageOf, nameOf } from "./strings.ts";
@@ -44,6 +45,8 @@ interface TableRegistration {
   readonly definition: string;
   /** スカラーカラムのテーブルの場合は、そのカラム定義 */
   readonly fields?: readonly FieldDefinition[];
+  /** スカラーカラムのテーブルの場合の、パーティションの指定 */
+  readonly partition?: PartitionDefinition;
 }
 
 /** 開いているストアの状態 */
@@ -386,6 +389,9 @@ function createTable(
   request: CreateTableRequest | CreateJsonTableRequest,
 ): void {
   const definition = tableDefinitionOf(request);
+  // 省略は既定の時間 transform を明示したのと同じ扱いにする
+  const partition =
+    request.type === "createTable" ? (request.partition ?? { transform: "hour" }) : undefined;
   const existing = current.tables.get(request.name);
   if (existing !== undefined) {
     if (existing.definition === definition) {
@@ -395,17 +401,26 @@ function createTable(
     if (
       request.type === "createTable" &&
       existing.fields !== undefined &&
+      isSamePartitionDefinition(existing.partition, partition) &&
       fieldsExtend(existing.fields, request.fields)
     ) {
       current.runner.alterTable(request.name, request.fields);
-      current.tables.set(request.name, { definition, fields: request.fields });
+      current.tables.set(request.name, {
+        definition,
+        fields: request.fields,
+        ...(partition === undefined ? {} : { partition }),
+      });
       return;
     }
     throw tableDefinitionConflict(request.name);
   }
   if (request.type === "createTable") {
-    current.runner.createTable(request.name, request.fields);
-    current.tables.set(request.name, { definition, fields: request.fields });
+    current.runner.createTable(request.name, request.fields, partition);
+    current.tables.set(request.name, {
+      definition,
+      fields: request.fields,
+      ...(partition === undefined ? {} : { partition }),
+    });
   } else {
     current.runner.createJsonTable(
       request.name,

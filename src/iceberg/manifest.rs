@@ -4,8 +4,9 @@
 //! Apache Avro Specification 1.12.0。スキーマは Iceberg v3 の manifest で使うフィールドのうち、
 //! Ake が必要とするものを並べる。仕様はバージョン付きだが、将来変更される可能性はある。
 //!
-//! パーティションは `_ake_partition_start` の identity transform で表す。データファイル
-//! 1 つにつき 1 つのパーティション値を持つ。
+//! パーティションは transform ごとに 1 つの値で表す。データファイル 1 つにつき 1 つの
+//! パーティション値を持つ。時間 transform の値は Avro の `int`、identity transform の値は
+//! Avro の `long` で書き、manifest list の境界はそれぞれ 4 バイト、8 バイトにする。
 //!
 //! この実装では、次の制限を置いている。
 //!
@@ -16,10 +17,12 @@
 //! - 削除ベクターがある場合は、削除 manifest を 1 つ書き、manifest list に並べる
 
 use alloc::collections::BTreeMap;
-use alloc::string::ToString;
+use alloc::format;
+use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
 use crate::avro::{AvroBuffer, ObjectContainerFile, write_object_container_file};
+use crate::iceberg::schema::{PartitionSpec, partition_fields_json};
 
 /// manifest list の Avro スキーマ。
 ///
@@ -57,6 +60,67 @@ impl FileStatus {
     }
 }
 
+/// manifest に書く、データファイル 1 つ分のパーティション値。
+///
+/// 時間 transform は `int`、identity transform は `long` で書く。マニフェストの Avro
+/// スキーマも transform に合わせて切り替えるため、値の型を取り違えないよう列挙子で区別する。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PartitionValue {
+    /// 時間 transform の値。Avro では `int`、境界は 4 バイトで書く。
+    Time(i64),
+    /// identity transform の Int64 値。Avro では `long`、境界は 8 バイトで書く。
+    Identity(i64),
+}
+
+impl PartitionValue {
+    /// 値を返す。
+    pub(crate) fn get(self) -> i64 {
+        match self {
+            Self::Time(value) | Self::Identity(value) => value,
+        }
+    }
+
+    /// identity transform の値かどうかを返す。
+    pub(crate) fn is_identity(self) -> bool {
+        matches!(self, Self::Identity(_))
+    }
+
+    /// 2 つの値の小さい方を返す。型が違う場合は `None` を返す。
+    pub(crate) fn minimum(self, other: Self) -> Option<Self> {
+        if self.is_identity() != other.is_identity() {
+            return None;
+        }
+        Some(if other.get() < self.get() {
+            other
+        } else {
+            self
+        })
+    }
+
+    /// 2 つの値の大きい方を返す。型が違う場合は `None` を返す。
+    pub(crate) fn maximum(self, other: Self) -> Option<Self> {
+        if self.is_identity() != other.is_identity() {
+            return None;
+        }
+        Some(if other.get() > self.get() {
+            other
+        } else {
+            self
+        })
+    }
+}
+
+/// manifest list に書く、パーティション値の範囲。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PartitionBounds {
+    /// 範囲の最小値。
+    pub minimum: i64,
+    /// 範囲の最大値。
+    pub maximum: i64,
+    /// identity transform の値かどうか。真の場合は 8 バイト、偽の場合は 4 バイトで書く。
+    pub identity: bool,
+}
+
 /// データファイル 1 つ分の、カラムの統計情報。キーは Iceberg の field ID である。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ColumnStatistics {
@@ -90,7 +154,7 @@ pub(crate) struct ManifestDataFile<'a> {
     /// ファイルの行数。
     pub(crate) record_count: i64,
     /// このファイルの Iceberg の partition 値。transform の結果である。
-    pub(crate) partition_value: i64,
+    pub(crate) partition_value: PartitionValue,
     /// カラムの統計情報。求められない場合は `None`。
     pub(crate) statistics: Option<&'a ColumnStatistics>,
     /// Parquet の行グループの開始オフセット。読み手の分割に使う。
@@ -141,8 +205,8 @@ pub(crate) struct ManifestListEntry<'a> {
     pub(crate) min_sequence_number: i64,
     /// manifest の先頭の row ID。割り当てない場合は `None`。
     pub(crate) first_row_id: Option<i64>,
-    /// 含まれるファイルのパーティション開始時刻の最小値と最大値。
-    pub(crate) partition_bounds: Option<(i64, i64)>,
+    /// 含まれるファイルのパーティション値の最小値と最大値。
+    pub(crate) partition_bounds: Option<PartitionBounds>,
 }
 
 /// manifest list 全体の情報。
@@ -220,7 +284,7 @@ fn write_statistics_maps(buffer: &mut AvroBuffer, statistics: Option<&ColumnStat
 }
 
 /// manifest のエントリ 1 つを書く。
-fn write_manifest_entry(file: &ManifestDataFile<'_>) -> Vec<u8> {
+fn write_manifest_entry(file: &ManifestDataFile<'_>, identity_partition: bool) -> Vec<u8> {
     let mut buffer = AvroBuffer::default();
 
     // status: 1 は追加されたファイル、0 は以前からあるファイル、2 は削除されたファイルを表す
@@ -246,8 +310,13 @@ fn write_manifest_entry(file: &ManifestDataFile<'_>) -> Vec<u8> {
     buffer.write_int(file.content);
     buffer.write_string(file.path);
     buffer.write_string(file.file_format);
-    // partition: 時間 transform の partition 値を 1 つ書く
-    buffer.write_int(i32::try_from(file.partition_value).unwrap_or(0));
+    // partition: transform ごとに 1 つの値を書く。時間 transform は int、identity transform は
+    // long である。Avro スキーマも同じ型で切り替えている
+    if identity_partition {
+        buffer.write_long(file.partition_value.get());
+    } else {
+        buffer.write_int(i32::try_from(file.partition_value.get()).unwrap_or(0));
+    }
     buffer.write_long(file.record_count);
     buffer.write_long(file.size_in_bytes);
     // 108: column_sizes、109: value_counts、110: null_value_counts、137: nan_value_counts、
@@ -310,28 +379,55 @@ fn write_manifest_entry(file: &ManifestDataFile<'_>) -> Vec<u8> {
     buffer.into_vec()
 }
 
+/// identity transform 用の manifest の Avro スキーマを返す。
+///
+/// 固定のスキーマの partition フィールドを、ソースのカラム名と `long` に差し替える。
+/// 名前は JSON の文字列として正しく引用符を外す必要があるため、nojson で組み立てる。
+fn manifest_entry_schema(partition: &PartitionSpec) -> String {
+    if !partition.is_identity() {
+        return MANIFEST_ENTRY_SCHEMA.to_string();
+    }
+    const PARTITION_FIELD: &str = r#"{"name":"_ake_partition_start","type":"int","field-id":1000}"#;
+    let name = nojson::json(|f| f.string(partition.name.as_str())).to_string();
+    let replacement = format!(r#"{{"name":{name},"type":"long","field-id":1000}}"#);
+    let schema = MANIFEST_ENTRY_SCHEMA.replacen(PARTITION_FIELD, &replacement, 1);
+    debug_assert_ne!(
+        schema, MANIFEST_ENTRY_SCHEMA,
+        "never happens: the fixed schema has the partition field of the time transform"
+    );
+    schema
+}
+
 /// manifest を組み立てる。
 ///
-/// `partition_fields` は partition spec の `fields` 配列だけを JSON にしたものである。
+/// `partition` は partition spec である。`partition-spec` の fields 配列と、partition
+/// フィールドの Avro の型 (時間 transform は `int`、identity transform は `long`) を
+/// ここから決める。
 /// 根拠: Apache Iceberg Table Spec の "Manifests" 節。manifest のヘッダーの
 /// `partition-spec` には spec ID を持たない fields 配列を書き、`partition-spec-id` に
 /// 別途 spec の ID を書く。
 pub(crate) fn write_manifest(
     schema: &str,
-    partition_fields: &str,
+    partition: &PartitionSpec,
     content: &str,
     files: &[ManifestDataFile<'_>],
     schema_id: i32,
     sync: &[u8; 16],
 ) -> Vec<u8> {
-    let records: Vec<Vec<u8>> = files.iter().map(write_manifest_entry).collect();
+    let partition_fields = partition_fields_json(partition);
+    let partition_identity = partition.is_identity();
+    let records: Vec<Vec<u8>> = files
+        .iter()
+        .map(|file| write_manifest_entry(file, partition_identity))
+        .collect();
+    let avro_schema = manifest_entry_schema(partition);
     write_object_container_file(&ObjectContainerFile {
-        schema: MANIFEST_ENTRY_SCHEMA,
+        schema: &avro_schema,
         metadata: &[
             ("schema", schema),
             // この manifest を書いたスキーマの ID
             ("schema-id", &schema_id.to_string()),
-            ("partition-spec", partition_fields),
+            ("partition-spec", &partition_fields),
             ("partition-spec-id", "0"),
             // Ake は Iceberg v3 のテーブルだけを書く
             ("format-version", "3"),
@@ -369,17 +465,29 @@ pub(crate) fn write_manifest_list(input: &ManifestList<'_>, sync: &[u8; 16]) -> 
             buffer.write_long(manifest.deleted_rows);
             // 507: partitions。identity partition が 1 つだけなので、その範囲を要約する
             match manifest.partition_bounds {
-                Some((minimum, maximum)) => {
+                Some(bounds) => {
                     buffer.write_long(1);
                     buffer.write_array_start(1);
                     buffer.write_boolean(false);
                     buffer.write_null();
                     buffer.write_long(1);
-                    buffer.write_long(4);
-                    buffer.write_bytes(&i32::try_from(minimum).unwrap_or(0).to_le_bytes());
+                    if bounds.identity {
+                        buffer.write_long(8);
+                        buffer.write_bytes(&bounds.minimum.to_le_bytes());
+                    } else {
+                        buffer.write_long(4);
+                        buffer
+                            .write_bytes(&i32::try_from(bounds.minimum).unwrap_or(0).to_le_bytes());
+                    }
                     buffer.write_long(1);
-                    buffer.write_long(4);
-                    buffer.write_bytes(&i32::try_from(maximum).unwrap_or(0).to_le_bytes());
+                    if bounds.identity {
+                        buffer.write_long(8);
+                        buffer.write_bytes(&bounds.maximum.to_le_bytes());
+                    } else {
+                        buffer.write_long(4);
+                        buffer
+                            .write_bytes(&i32::try_from(bounds.maximum).unwrap_or(0).to_le_bytes());
+                    }
                     buffer.write_array_end();
                 }
                 None => buffer.write_null(),
@@ -415,8 +523,10 @@ pub(crate) fn write_manifest_list(input: &ManifestList<'_>, sync: &[u8; 16]) -> 
 mod tests {
     use super::{
         ColumnStatistics, FileStatus, MANIFEST_ENTRY_SCHEMA, MANIFEST_LIST_SCHEMA,
-        ManifestDataFile, ManifestList, ManifestListEntry, write_manifest, write_manifest_list,
+        ManifestDataFile, ManifestList, ManifestListEntry, PartitionBounds, PartitionValue,
+        write_manifest, write_manifest_list,
     };
+    use crate::iceberg::schema::{PartitionSpec, PartitionTransform, partition_fields_json};
     use alloc::collections::BTreeMap;
     use alloc::string::String;
     use alloc::vec;
@@ -425,8 +535,15 @@ mod tests {
     /// テストで使う manifest のスキーマ (Iceberg のテーブルスキーマ)。
     const EMPTY_SCHEMA: &str = r#"{"type":"struct","schema-id":0,"fields":[]}"#;
 
-    /// テストで使う partition spec の fields 配列。
-    const PARTITION_FIELDS: &str = r#"[{"source-id":1000000,"field-id":1000,"name":"_ake_partition_start","transform":"hour"}]"#;
+    /// テストで使う、時間 transform の partition spec。
+    fn partition_spec() -> PartitionSpec {
+        PartitionSpec::time(PartitionTransform::Hour)
+    }
+
+    /// テストで使う、identity transform の partition spec。
+    fn identity_spec() -> PartitionSpec {
+        PartitionSpec::identity(2, "kind")
+    }
 
     /// テストで使う同期マーカー。
     const SYNC: [u8; 16] = [0x11; 16];
@@ -447,7 +564,7 @@ mod tests {
             path: FILE_PATH,
             size_in_bytes: 1024,
             record_count: 3,
-            partition_value: 0,
+            partition_value: PartitionValue::Time(0),
             statistics: None,
             split_offsets: None,
             explicit_first_row_id: false,
@@ -617,7 +734,12 @@ mod tests {
 
     /// manifest を 1 つ組み立てる。
     fn manifest_of(files: &[ManifestDataFile<'_>]) -> Vec<u8> {
-        write_manifest(EMPTY_SCHEMA, PARTITION_FIELDS, "data", files, 0, &SYNC)
+        write_manifest(EMPTY_SCHEMA, &partition_spec(), "data", files, 0, &SYNC)
+    }
+
+    /// identity transform の manifest を 1 つ組み立てる。
+    fn identity_manifest_of(files: &[ManifestDataFile<'_>]) -> Vec<u8> {
+        write_manifest(EMPTY_SCHEMA, &identity_spec(), "data", files, 0, &SYNC)
     }
 
     /// manifest のエントリー 1 つを読む。
@@ -645,7 +767,9 @@ mod tests {
     }
 
     /// manifest のエントリーを 1 つ読み、カーソルを次へ進める。
-    fn read_entry(cursor: &mut Cursor<'_>) -> Entry {
+    ///
+    /// `identity_partition` は partition フィールドが `long` かどうかである。
+    fn read_entry(cursor: &mut Cursor<'_>, identity_partition: bool) -> Entry {
         let status = cursor.int();
         let snapshot_id = cursor.union_long();
         let data_sequence_number = cursor.union_long();
@@ -657,7 +781,11 @@ mod tests {
         let content = cursor.int();
         let path = cursor.string();
         let file_format = cursor.string();
-        let partition_value = i64::from(cursor.int());
+        let partition_value = if identity_partition {
+            cursor.long()
+        } else {
+            i64::from(cursor.int())
+        };
         let record_count = cursor.long();
         let size_in_bytes = cursor.long();
         let column_sizes = cursor.long_map();
@@ -730,12 +858,12 @@ mod tests {
     }
 
     /// manifest のバイト列から、エントリーをすべて読む。
-    fn read_entries(bytes: &[u8]) -> Vec<Entry> {
+    fn read_entries(bytes: &[u8], identity_partition: bool) -> Vec<Entry> {
         let container = read_container(bytes);
         let mut cursor = Cursor::new(&container.block);
         let mut entries = Vec::new();
         for _ in 0..container.record_count {
-            entries.push(read_entry(&mut cursor));
+            entries.push(read_entry(&mut cursor, identity_partition));
         }
         assert!(cursor.done(), "manifest の読み残しがある");
         entries
@@ -761,7 +889,7 @@ mod tests {
     }
 
     /// manifest list のバイト列から、レコードをすべて読む。
-    fn read_manifest_files(bytes: &[u8]) -> Vec<ManifestFile> {
+    fn read_manifest_files(bytes: &[u8], identity_partition: bool) -> Vec<ManifestFile> {
         let container = read_container(bytes);
         let mut cursor = Cursor::new(&container.block);
         let mut files = Vec::new();
@@ -788,15 +916,21 @@ mod tests {
                 let contains_null = cursor.raw(1)[0];
                 assert_eq!(contains_null, 0, "contains_null は false である");
                 cursor.null(); // contains_nan
-                let mut bounds = [0_i32; 2];
+                let mut bounds = [0_i64; 2];
                 for bound in &mut bounds {
                     assert_eq!(cursor.long(), 1, "bound は非 null である");
                     let length = usize::try_from(cursor.long()).expect("長さが負でない");
-                    assert_eq!(length, 4, "int の bound は 4 バイトである");
-                    let bytes: [u8; 4] = cursor.raw(length).try_into().expect("4 バイトである");
-                    *bound = i32::from_le_bytes(bytes);
+                    if identity_partition {
+                        assert_eq!(length, 8, "long の bound は 8 バイトである");
+                        let bytes: [u8; 8] = cursor.raw(length).try_into().expect("8 バイトである");
+                        *bound = i64::from_le_bytes(bytes);
+                    } else {
+                        assert_eq!(length, 4, "int の bound は 4 バイトである");
+                        let bytes: [u8; 4] = cursor.raw(length).try_into().expect("4 バイトである");
+                        *bound = i64::from(i32::from_le_bytes(bytes));
+                    }
                 }
-                partition_bounds = Some((i64::from(bounds[0]), i64::from(bounds[1])));
+                partition_bounds = Some((bounds[0], bounds[1]));
                 assert_eq!(cursor.long(), 0, "配列の終端が無い");
             } else {
                 assert_eq!(partitions, 0, "partitions の union の要素番号が違う");
@@ -856,11 +990,14 @@ mod tests {
     fn manifest_writes_added_existing_and_deleted_status_codes() {
         // 根拠: Apache Iceberg Table Spec の "Manifests" 節。0 が EXISTING、1 が ADDED、
         // 2 が DELETED である
-        let entries = read_entries(&manifest_of(&[
-            data_file(FileStatus::Added),
-            data_file(FileStatus::Existing),
-            data_file(FileStatus::Deleted),
-        ]));
+        let entries = read_entries(
+            &manifest_of(&[
+                data_file(FileStatus::Added),
+                data_file(FileStatus::Existing),
+                data_file(FileStatus::Deleted),
+            ]),
+            false,
+        );
         assert_eq!(
             entries.iter().map(|entry| entry.status).collect::<Vec<_>>(),
             vec![1, 0, 2],
@@ -888,7 +1025,10 @@ mod tests {
         assert_eq!(text("partition-spec-id"), "0");
         assert_eq!(text("schema"), EMPTY_SCHEMA);
         // partition-spec には spec ID を持たない fields 配列を書く
-        assert_eq!(text("partition-spec"), PARTITION_FIELDS);
+        assert_eq!(
+            text("partition-spec"),
+            partition_fields_json(&partition_spec())
+        );
         assert_eq!(text("avro.codec"), "null");
         assert_eq!(text("avro.schema"), MANIFEST_ENTRY_SCHEMA);
         assert_eq!(container.sync, SYNC.to_vec(), "渡した同期マーカーを使う");
@@ -913,11 +1053,10 @@ mod tests {
         let mut deleted = data_file(FileStatus::Deleted);
         deleted.first_row_id = Some(11);
         deleted.snapshot_id = 42;
-        let entries = read_entries(&manifest_of(&[
-            data_file(FileStatus::Added),
-            existing,
-            deleted,
-        ]));
+        let entries = read_entries(
+            &manifest_of(&[data_file(FileStatus::Added), existing, deleted]),
+            false,
+        );
 
         // 追加されたファイルの row ID は manifest の first_row_id から継承する
         assert_eq!(entries[0].first_row_id, None);
@@ -933,7 +1072,7 @@ mod tests {
     #[test]
     fn first_row_id_is_null_when_the_allocation_is_unknown() {
         // 行 ID を持たない古い記録のファイルは、manifest の first_row_id からの継承に任せる
-        let entries = read_entries(&manifest_of(&[data_file(FileStatus::Existing)]));
+        let entries = read_entries(&manifest_of(&[data_file(FileStatus::Existing)]), false);
         assert_eq!(entries[0].first_row_id, None);
     }
 
@@ -946,11 +1085,10 @@ mod tests {
         let mut deleted = data_file(FileStatus::Deleted);
         deleted.first_row_id = Some(11);
         deleted.snapshot_id = 42;
-        let entries = read_entries(&manifest_of(&[
-            data_file(FileStatus::Added),
-            existing,
-            deleted,
-        ]));
+        let entries = read_entries(
+            &manifest_of(&[data_file(FileStatus::Added), existing, deleted]),
+            false,
+        );
         assert_eq!(entries[0].file_sequence_number, None);
         assert_eq!(entries[1].file_sequence_number, Some(2));
         assert_eq!(entries[2].file_sequence_number, Some(2));
@@ -965,8 +1103,8 @@ mod tests {
         let mut file = data_file(FileStatus::Deleted);
         file.record_count = 9;
         file.size_in_bytes = 2048;
-        file.partition_value = 1;
-        let entries = read_entries(&manifest_of(&[file]));
+        file.partition_value = PartitionValue::Time(1);
+        let entries = read_entries(&manifest_of(&[file]), false);
         assert_eq!(entries[0].content, 0, "content の 0 はデータファイルである");
         assert_eq!(entries[0].path, FILE_PATH);
         assert_eq!(entries[0].file_format, "PARQUET");
@@ -987,7 +1125,7 @@ mod tests {
         };
         let mut file = data_file(FileStatus::Deleted);
         file.statistics = Some(&statistics);
-        let entries = read_entries(&manifest_of(&[file]));
+        let entries = read_entries(&manifest_of(&[file]), false);
         assert_eq!(entries[0].column_sizes, BTreeMap::from([(1, 10)]));
         assert_eq!(entries[0].value_counts, BTreeMap::from([(1, 9)]));
         assert_eq!(entries[0].null_value_counts, BTreeMap::from([(1, 2)]));
@@ -1001,7 +1139,7 @@ mod tests {
         let statistics = ColumnStatistics::default();
         let mut file = data_file(FileStatus::Added);
         file.statistics = Some(&statistics);
-        let entries = read_entries(&manifest_of(&[file]));
+        let entries = read_entries(&manifest_of(&[file]), false);
         assert!(entries[0].column_sizes.is_empty());
         assert!(entries[0].value_counts.is_empty());
         assert!(entries[0].null_value_counts.is_empty());
@@ -1017,7 +1155,7 @@ mod tests {
         let container = read_container(&bytes);
         assert_eq!(container.record_count, 0, "レコード数は 0 である");
         assert!(container.block.is_empty(), "ブロックのバイト数は 0 である");
-        assert!(read_entries(&bytes).is_empty());
+        assert!(read_entries(&bytes, false).is_empty());
         // 末尾の同期マーカーはブロックのあとに必ず付く
         assert_eq!(
             &bytes[bytes.len() - 16..],
@@ -1028,7 +1166,7 @@ mod tests {
 
     #[test]
     fn manifest_list_writes_deleted_counts_and_null_first_row_id() {
-        let files = read_manifest_files(&write_manifest_list(&manifest_list(), &SYNC_LIST));
+        let files = read_manifest_files(&write_manifest_list(&manifest_list(), &SYNC_LIST), false);
         assert_eq!(files.len(), 1);
         let file = &files[0];
         assert_eq!(
@@ -1063,7 +1201,7 @@ mod tests {
         entry.deleted_rows = 0;
         entry.min_sequence_number = 5;
         entry.first_row_id = Some(100);
-        let files = read_manifest_files(&write_manifest_list(&input, &SYNC_LIST));
+        let files = read_manifest_files(&write_manifest_list(&input, &SYNC_LIST), false);
         assert_eq!(files[0].first_row_id, Some(100));
     }
 
@@ -1101,8 +1239,12 @@ mod tests {
         // "Scan Planning" 節。identity partition の値の範囲を書くと、読み手が
         // manifest を丸ごと読まずに済む
         let mut input = manifest_list();
-        input.manifests[0].partition_bounds = Some((1_000, 9_000));
-        let files = read_manifest_files(&write_manifest_list(&input, &[0x33; 16]));
+        input.manifests[0].partition_bounds = Some(PartitionBounds {
+            minimum: 1_000,
+            maximum: 9_000,
+            identity: false,
+        });
+        let files = read_manifest_files(&write_manifest_list(&input, &[0x33; 16]), false);
         assert_eq!(files[0].partition_bounds, Some((1_000, 9_000)));
     }
 
@@ -1126,7 +1268,7 @@ mod tests {
             first_row_id: None,
             partition_bounds: None,
         });
-        let files = read_manifest_files(&write_manifest_list(&input, &SYNC_LIST));
+        let files = read_manifest_files(&write_manifest_list(&input, &SYNC_LIST), false);
         assert_eq!(files.len(), 2);
         assert_eq!(files[0].content, 0);
         assert_eq!(files[1].content, 1);
@@ -1147,8 +1289,15 @@ mod tests {
         file.referenced_data_file = Some("opfs://ake/data.parquet");
         file.content_offset = Some(4);
         file.content_size_in_bytes = Some(50);
-        let bytes = write_manifest(EMPTY_SCHEMA, PARTITION_FIELDS, "deletes", &[file], 0, &SYNC);
-        let entries = read_entries(&bytes);
+        let bytes = write_manifest(
+            EMPTY_SCHEMA,
+            &partition_spec(),
+            "deletes",
+            &[file],
+            0,
+            &SYNC,
+        );
+        let entries = read_entries(&bytes, false);
         assert_eq!(entries[0].content, 1);
         assert_eq!(entries[0].file_format, "puffin");
         assert_eq!(
@@ -1193,7 +1342,7 @@ mod tests {
         const OFFSETS: [i64; 2] = [4, 2_048];
         let mut file = data_file(FileStatus::Existing);
         file.split_offsets = Some(&OFFSETS);
-        let entries = read_entries(&manifest_of(&[file]));
+        let entries = read_entries(&manifest_of(&[file]), false);
         assert_eq!(entries[0].split_offsets, Some(vec![4, 2_048]));
     }
 
@@ -1203,8 +1352,67 @@ mod tests {
         let mut file = data_file(FileStatus::Added);
         file.first_row_id = Some(0);
         file.explicit_first_row_id = true;
-        let entries = read_entries(&manifest_of(&[file]));
+        let entries = read_entries(&manifest_of(&[file]), false);
         assert_eq!(entries[0].first_row_id, Some(0));
         assert_eq!(entries[0].status, 1);
+    }
+
+    /// identity transform の manifest は、partition 値を long で書く。
+    #[test]
+    fn identity_manifest_writes_the_partition_value_as_long() {
+        let mut file = data_file(FileStatus::Added);
+        file.partition_value = PartitionValue::Identity(-1);
+        let bytes = identity_manifest_of(&[file]);
+        let entries = read_entries(&bytes, true);
+        assert_eq!(entries[0].partition_value, -1);
+
+        // Avro スキーマの partition フィールドは long であり、ソースのカラム名を持つ
+        let container = read_container(&bytes);
+        let avro_schema = String::from_utf8(
+            container
+                .metadata
+                .get("avro.schema")
+                .expect("avro.schema がある")
+                .clone(),
+        )
+        .expect("UTF-8 である");
+        assert!(
+            avro_schema.contains(r#""name":"kind","type":"long","field-id":1000"#),
+            "partition が long ではない: {avro_schema}"
+        );
+        assert!(
+            !avro_schema.contains(r#""name":"_ake_partition_start","type":"int""#),
+            "時間 transform の partition が残っている: {avro_schema}"
+        );
+        // manifest の partition spec も、ソースの field ID と identity transform になる
+        let partition_spec = String::from_utf8(
+            container
+                .metadata
+                .get("partition-spec")
+                .expect("partition-spec がある")
+                .clone(),
+        )
+        .expect("UTF-8 である");
+        assert_eq!(
+            partition_spec,
+            r#"[{"source-id":2,"field-id":1000,"name":"kind","transform":"identity"}]"#
+        );
+    }
+
+    /// identity transform の manifest list は、境界を 8 バイトで書く。
+    #[test]
+    fn manifest_list_writes_identity_bounds_as_eight_bytes() {
+        let mut input = manifest_list();
+        input.manifests[0].partition_bounds = Some(PartitionBounds {
+            minimum: -1,
+            maximum: 9_007_199_254_740_993,
+            identity: true,
+        });
+        let files = read_manifest_files(&write_manifest_list(&input, &[0x33; 16]), true);
+        assert_eq!(
+            files[0].partition_bounds,
+            Some((-1, 9_007_199_254_740_993)),
+            "8 バイトの long の境界を読み戻せる"
+        );
     }
 }

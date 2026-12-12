@@ -5,7 +5,7 @@ import { readParquetFooter } from "../api/parquet.ts";
 import type { ParquetFooter } from "../api/parquet.ts";
 import type { JsonSchema } from "../json_types.ts";
 import { fieldsOf } from "../schema.ts";
-import type { Schema } from "../schema.ts";
+import type { PartitionDefinition, Schema } from "../schema.ts";
 import type { SegmentInfo, Snapshot } from "../store.ts";
 import { fromCatalogStatistics, toCatalogStatistics } from "./catalog.ts";
 import type {
@@ -52,8 +52,8 @@ interface BuildOptions {
   readonly deletedFiles?: readonly IcebergCatalogDataFile[];
   /** このスナップショットで追加する削除ベクター */
   readonly deleteFiles?: readonly CatalogDeleteFile[];
-  /** パーティションの transform。省略した場合は hour にする */
-  readonly partition?: "hour" | "day" | "month" | "year";
+  /** パーティションの指定。省略した場合は受け付けた時刻の 1 時間ごとになる */
+  readonly partition?: PartitionDefinition;
 }
 
 /** スカラーカラムのテーブルの metadata を組み立てるときに渡す内容 */
@@ -452,7 +452,7 @@ export async function buildDeleteSnapshot(
   record: CatalogRecord,
   removedPaths: ReadonlySet<string>,
   retained: readonly CatalogRecord[] = [],
-  partition: "hour" | "day" | "month" | "year" = "hour",
+  partition?: PartitionDefinition,
 ): Promise<CatalogRecord> {
   const remaining = record.dataFiles.filter((file) => !removedPaths.has(file.relativePath));
   if (removedPaths.size === 0 || record.dataFiles.length - remaining.length !== removedPaths.size) {
@@ -481,7 +481,7 @@ export async function buildDeleteSnapshot(
       previous: record,
       version,
       operation: "delete",
-      partition,
+      ...(partition === undefined ? {} : { partition }),
       ...(deleteFiles.length === 0
         ? {}
         : {

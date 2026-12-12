@@ -1,19 +1,33 @@
-//! 時間パーティションを持つセグメントのパスの組み立てと解釈を行う。
+//! パーティションを持つセグメントのパスの組み立てと解釈を行う。
 //!
-//! ストアは `<root>/tables/<table>/p/<partition_start_ms>/` にセグメントを置く。
-//! パスは不透明な保存形式であり、パーティションの幅はパスに含めない。幅はストアの設定
-//! (`partition_ms`) から取る。Iceberg の読み手は manifest を使うため、パスの形には依存しない。
+//! ストアは `<root>/tables/<table>/p/<partition>/` にセグメントを置く。
+//! `<partition>` はパーティションキーを表す不透明な名前であり、時間 transform では
+//! 開始時刻の 10 進表記 (`3600000`)、identity transform では `i64_` に続く Int64 の
+//! two's complement の 16 桁 16 進表記 (`i64_ffffffffffffffff`) である。
+//! パスは不透明な保存形式であり、時間 transform のパーティションの幅はパスに含めない。
+//! 幅はストアの設定 (`partition_ms`) から取る。Iceberg の読み手は manifest を使うため、
+//! パスの形には依存しない。
 use alloc::format;
 use alloc::string::String;
 use alloc::string::ToString;
+
+use crate::partition::PartitionKey;
 
 /// すべてのテーブルを置くディレクトリの名前。
 const TABLES_DIRECTORY: &str = "tables";
 
 /// パーティションのディレクトリをまとめるディレクトリの名前。
 ///
-/// パーティションの開始時刻だけを持つ不透明な名前であり、Hive 形式 (`key=value`) ではない。
+/// パーティションキーだけを持つ不透明な名前であり、Hive 形式 (`key=value`) ではない。
 const PARTITION_DIRECTORY: &str = "p";
+
+/// identity transform のパーティションのディレクトリ名の接頭辞。
+const IDENTITY_PREFIX: &str = "i64_";
+
+/// identity transform のパーティションのディレクトリ名に使う 16 進表記の桁数。
+///
+/// Int64 を two's complement で表すため、常に 16 桁である。
+const IDENTITY_DIGITS: usize = 16;
 
 /// 確定済みのセグメントの拡張子。
 const SEGMENT_EXTENSION: &str = ".parquet";
@@ -29,8 +43,8 @@ const MAX_NAME_LEN: usize = 64;
 pub(crate) struct ParsedSegmentPath<'a> {
     /// テーブル名。
     pub(crate) table: &'a str,
-    /// パーティションの開始時刻 (エポックミリ秒)。
-    pub(crate) partition_start_ms: u64,
+    /// パーティションキー。
+    pub(crate) partition: PartitionKey,
     /// パーティションの中での連番。まとめたセグメントでは、範囲の最初の連番。
     pub(crate) sequence: u64,
     /// まとめた範囲の最後の連番。まとめていなければ `sequence` と同じである。
@@ -72,9 +86,43 @@ fn parse_canonical_number(digits: &str) -> Option<u64> {
     Some(value)
 }
 
+/// identity transform のパーティションのディレクトリ名を、Int64 の値として解釈する。
+///
+/// 常に 16 桁の小文字 16 進数であり、書き出した名前と一致する場合だけ受け付ける。
+/// 先頭に 0 を付けた別の表現や大文字を受け付けると、同じパーティションのディレクトリが
+/// 2 つできてしまうためである。
+fn parse_identity_value(component: &str) -> Option<i64> {
+    let digits = component.strip_prefix(IDENTITY_PREFIX)?;
+    if digits.len() != IDENTITY_DIGITS
+        || !digits
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    {
+        return None;
+    }
+    let value = u64::from_str_radix(digits, 16).ok()?;
+    let value = value as i64;
+    // 正規の表現だけを受け付ける
+    if PartitionKey::Identity(value).directory_name() != component {
+        return None;
+    }
+    Some(value)
+}
+
+/// パーティションのディレクトリ名を、パーティションキーとして解釈する。
+fn parse_partition_key(component: &str) -> Option<PartitionKey> {
+    if let Some(value) = parse_identity_value(component) {
+        return Some(PartitionKey::Identity(value));
+    }
+    parse_canonical_number(component).map(PartitionKey::TimeWindow)
+}
+
 /// パーティションのディレクトリのパスを返す。
-pub(crate) fn partition_directory(table: &str, partition_start_ms: u64) -> String {
-    format!("{TABLES_DIRECTORY}/{table}/{PARTITION_DIRECTORY}/{partition_start_ms}")
+pub(crate) fn partition_directory(table: &str, partition: PartitionKey) -> String {
+    format!(
+        "{TABLES_DIRECTORY}/{table}/{PARTITION_DIRECTORY}/{}",
+        partition.directory_name()
+    )
 }
 
 /// セグメントのファイル名を組み立てる。
@@ -89,10 +137,10 @@ fn segment_file_name(first_sequence: u64, last_sequence: u64, incomplete: bool) 
 }
 
 /// 確定済みセグメントのパスを返す。
-pub(crate) fn segment_path(table: &str, partition_start_ms: u64, sequence: u64) -> String {
+pub(crate) fn segment_path(table: &str, partition: PartitionKey, sequence: u64) -> String {
     format!(
         "{}/{}",
-        partition_directory(table, partition_start_ms),
+        partition_directory(table, partition),
         segment_file_name(sequence, sequence, false)
     )
 }
@@ -100,12 +148,12 @@ pub(crate) fn segment_path(table: &str, partition_start_ms: u64, sequence: u64) 
 /// 書き込み中のセグメントのパスを返す。
 pub(crate) fn incomplete_segment_path(
     table: &str,
-    partition_start_ms: u64,
+    partition: PartitionKey,
     sequence: u64,
 ) -> String {
     format!(
         "{}/{}",
-        partition_directory(table, partition_start_ms),
+        partition_directory(table, partition),
         segment_file_name(sequence, sequence, true)
     )
 }
@@ -115,7 +163,7 @@ pub(crate) fn incomplete_segment_path(
 /// `first` は `last` より小さくなければならない。
 pub(crate) fn compacted_segment_path(
     table: &str,
-    partition_start_ms: u64,
+    partition: PartitionKey,
     first: u64,
     last: u64,
 ) -> String {
@@ -125,7 +173,7 @@ pub(crate) fn compacted_segment_path(
     );
     format!(
         "{}/{}",
-        partition_directory(table, partition_start_ms),
+        partition_directory(table, partition),
         segment_file_name(first, last, false)
     )
 }
@@ -133,13 +181,13 @@ pub(crate) fn compacted_segment_path(
 /// まとめたセグメントの、書き込み中のパスを返す。
 pub(crate) fn incomplete_compacted_segment_path(
     table: &str,
-    partition_start_ms: u64,
+    partition: PartitionKey,
     first: u64,
     last: u64,
 ) -> String {
     format!(
         "{}/{}",
-        partition_directory(table, partition_start_ms),
+        partition_directory(table, partition),
         segment_file_name(first, last, true)
     )
 }
@@ -147,7 +195,7 @@ pub(crate) fn incomplete_compacted_segment_path(
 /// 旧 4 要素レイアウトのセグメントのパスかどうかを返す。
 ///
 /// 旧レイアウトは `tables/<table>/<旧レイアウトのディレクトリ>/<segment>` にセグメントを置いていた。
-/// 新しいレイアウトのパスは `tables/<table>/p/<partition_start_ms>/<segment>` の 5 要素である
+/// 新しいレイアウトのパスは `tables/<table>/p/<partition>/<segment>` の 5 要素である
 /// ため、ここには一致しない。
 pub(crate) fn is_legacy_path(path: &str) -> bool {
     let mut parts = path.split('/');
@@ -187,27 +235,20 @@ fn parse_segment_file(file: &str) -> Option<(u64, u64, bool)> {
     }
 }
 
-/// パスを時間パーティションのセグメントのパスとして解釈する。
+/// パスをパーティションを持つセグメントのパスとして解釈する。
 ///
-/// この形式に合わないパスには `None` を返す。パーティションの幅はパスから読み取らない。
+/// この形式に合わないパスには `None` を返す。時間 transform のパーティションの幅は
+/// パスから読み取らない。
 pub(crate) fn parse_segment_path(path: &str) -> Option<ParsedSegmentPath<'_>> {
     let mut parts = path.split('/');
-    let (
-        Some(root),
-        Some(table),
-        Some(partition_directory),
-        Some(partition_start_ms),
-        Some(file),
-        None,
-    ) = (
+    let (Some(root), Some(table), Some(partition_directory), Some(partition), Some(file), None) = (
         parts.next(),
         parts.next(),
         parts.next(),
         parts.next(),
         parts.next(),
         parts.next(),
-    )
-    else {
+    ) else {
         return None;
     };
     if root != TABLES_DIRECTORY
@@ -216,11 +257,11 @@ pub(crate) fn parse_segment_path(path: &str) -> Option<ParsedSegmentPath<'_>> {
     {
         return None;
     }
-    let partition_start_ms = parse_canonical_number(partition_start_ms)?;
+    let partition = parse_partition_key(partition)?;
     let (sequence, last_sequence, incomplete) = parse_segment_file(file)?;
     Some(ParsedSegmentPath {
         table,
-        partition_start_ms,
+        partition,
         sequence,
         last_sequence,
         incomplete,
@@ -229,19 +270,25 @@ pub(crate) fn parse_segment_path(path: &str) -> Option<ParsedSegmentPath<'_>> {
 
 #[cfg(test)]
 mod tests {
+    use alloc::format;
+
     use super::{
         compacted_segment_path, incomplete_compacted_segment_path, incomplete_segment_path,
         is_legacy_path, parse_segment_path, partition_directory, segment_path,
     };
+    use crate::partition::PartitionKey;
 
     #[test]
     fn segment_path_round_trip() {
-        let path = segment_path("rtc_stats", 0, 3);
+        let path = segment_path("rtc_stats", PartitionKey::TimeWindow(0), 3);
         assert_eq!(path, "tables/rtc_stats/p/0/000003.parquet");
-        assert_eq!(partition_directory("rtc_stats", 0), "tables/rtc_stats/p/0");
+        assert_eq!(
+            partition_directory("rtc_stats", PartitionKey::TimeWindow(0)),
+            "tables/rtc_stats/p/0"
+        );
         let parsed = parse_segment_path(&path).expect("セグメントとして解釈できる");
         assert_eq!(parsed.table, "rtc_stats");
-        assert_eq!(parsed.partition_start_ms, 0);
+        assert_eq!(parsed.partition, PartitionKey::TimeWindow(0));
         assert_eq!(parsed.sequence, 3);
         assert_eq!(parsed.last_sequence, 3);
         assert!(!parsed.incomplete);
@@ -249,22 +296,47 @@ mod tests {
 
     #[test]
     fn range_and_incomplete_paths_round_trip() {
-        let path = incomplete_compacted_segment_path("rtc_stats", 2_000, 3, 5);
+        let partition = PartitionKey::TimeWindow(2_000);
+        let path = incomplete_compacted_segment_path("rtc_stats", partition, 3, 5);
         assert_eq!(path, "tables/rtc_stats/p/2000/000003-000005.parquet.tmp");
         let parsed = parse_segment_path(&path).expect("セグメントとして解釈できる");
-        assert_eq!(parsed.partition_start_ms, 2_000);
+        assert_eq!(parsed.partition, partition);
         assert_eq!(parsed.sequence, 3);
         assert_eq!(parsed.last_sequence, 5);
         assert!(parsed.incomplete);
 
         assert_eq!(
-            compacted_segment_path("rtc_stats", 2_000, 3, 5),
+            compacted_segment_path("rtc_stats", partition, 3, 5),
             "tables/rtc_stats/p/2000/000003-000005.parquet"
         );
         assert_eq!(
-            incomplete_segment_path("rtc_stats", 2_000, 7),
+            incomplete_segment_path("rtc_stats", partition, 7),
             "tables/rtc_stats/p/2000/000007.parquet.tmp"
         );
+    }
+
+    /// identity transform のパーティションは、負の値も含めてパスと値が往復する。
+    #[test]
+    fn identity_paths_round_trip() {
+        for (value, component) in [
+            (0_i64, "i64_0000000000000000"),
+            (1, "i64_0000000000000001"),
+            (-1, "i64_ffffffffffffffff"),
+            (i64::MIN, "i64_8000000000000000"),
+            (i64::MAX, "i64_7fffffffffffffff"),
+        ] {
+            let partition = PartitionKey::Identity(value);
+            assert_eq!(
+                partition_directory("events", partition),
+                format!("tables/events/p/{component}")
+            );
+            let path = segment_path("events", partition, 2);
+            assert_eq!(path, format!("tables/events/p/{component}/000002.parquet"));
+            let parsed = parse_segment_path(&path).expect("セグメントとして解釈できる");
+            assert_eq!(parsed.partition, partition);
+            assert_eq!(parsed.sequence, 2);
+            assert!(!parsed.incomplete);
+        }
     }
 
     #[test]
@@ -275,6 +347,9 @@ mod tests {
         ));
         // 新しい 5 要素のレイアウトは旧レイアウトと取り違えない
         assert!(!is_legacy_path("tables/rtc_stats/p/0/000000.parquet"));
+        assert!(!is_legacy_path(
+            "tables/rtc_stats/p/i64_0000000000000000/000000.parquet"
+        ));
         assert!(!is_legacy_path("tables/rtc_stats/notes.txt"));
     }
 
@@ -296,6 +371,17 @@ mod tests {
         // 先頭に 0 を付けたパーティションのディレクトリは、削除先を一意にできないため拒否する
         assert!(parse_segment_path("tables/rtc_stats/p/03600000/000000.parquet").is_none());
         assert!(parse_segment_path("tables/rtc_stats/p/000/000000.parquet").is_none());
+        // identity のディレクトリ名は、16 桁の小文字 16 進数だけを受け付ける
+        assert!(parse_segment_path("tables/rtc_stats/p/i64_0/000000.parquet").is_none());
+        assert!(
+            parse_segment_path("tables/rtc_stats/p/i64_000000000000000A/000000.parquet").is_none()
+        );
+        assert!(
+            parse_segment_path("tables/rtc_stats/p/i64_00000000000000000/000000.parquet").is_none()
+        );
+        assert!(
+            parse_segment_path("tables/rtc_stats/p/i64_fffffffffffffff/000000.parquet").is_none()
+        );
         assert!(parse_segment_path("tables/rtc_stats/p/0/000000.parquet/extra").is_none());
         assert!(parse_segment_path("tables/rtc_stats/q/0/000000.parquet").is_none());
     }

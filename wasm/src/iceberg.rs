@@ -3,9 +3,9 @@
 use std::collections::BTreeMap;
 use std::mem;
 
-use ake::iceberg::manifest::ColumnStatistics;
+use ake::iceberg::manifest::{ColumnStatistics, PartitionBounds};
 use ake::iceberg::metadata::{MetadataLogEntry, SnapshotHistoryEntry, read_history, read_previous};
-use ake::iceberg::schema::PartitionTransform;
+use ake::iceberg::schema::{PartitionSpec, PartitionTransform};
 use ake::iceberg::{
     DeleteFileInput, FileOrigin, FileTotals, Operation, PreviousManifestEntry, SnapshotArtifacts,
     SnapshotFile, SnapshotInput, build_snapshot,
@@ -100,9 +100,12 @@ impl IcebergArtifacts {
                     if let Some(first_row_id) = entry.first_row_id {
                         o.member("firstRowId", first_row_id.to_string())?;
                     }
-                    if let Some((minimum, maximum)) = entry.partition_bounds {
-                        o.member("partitionStartMs", minimum.to_string())?;
-                        o.member("partitionEndMs", maximum.to_string())?;
+                    if let Some(bounds) = entry.partition_bounds {
+                        o.member("partitionStartMs", bounds.minimum.to_string())?;
+                        o.member("partitionEndMs", bounds.maximum.to_string())?;
+                        if bounds.identity {
+                            o.member("partitionIdentity", true)?;
+                        }
                     }
                     Ok(())
                 }))?;
@@ -307,7 +310,7 @@ struct PreviousManifestInput {
     deleted_rows: i64,
     min_sequence_number: i64,
     first_row_id: Option<i64>,
-    partition_bounds: Option<(i64, i64)>,
+    partition_bounds: Option<PartitionBounds>,
 }
 
 impl PreviousManifestInput {
@@ -330,7 +333,13 @@ impl PreviousManifestInput {
                 optional_long(input, "partitionStartMs")?,
                 optional_long(input, "partitionEndMs")?,
             ) {
-                (Some(minimum), Some(maximum)) => Some((minimum, maximum)),
+                (Some(minimum), Some(maximum)) => Some(PartitionBounds {
+                    minimum,
+                    maximum,
+                    identity: optional(input, "partitionIdentity")
+                        .map_err(text_error)?
+                        .unwrap_or(false),
+                }),
                 _ => None,
             },
         })
@@ -499,9 +508,14 @@ fn encode_snapshot(request: &str, sync: &[u8]) -> Result<SnapshotArtifacts, Stri
             ));
         }
     };
-    let partition: String = get(input, "partition").map_err(text_error)?;
-    let partition = PartitionTransform::from_name(&partition)
-        .ok_or_else(|| format!("unsupported iceberg partition transform: partition={partition}"))?;
+    let partition_json = member(input, "partition").map_err(text_error)?;
+    let partition_transform: String = get(partition_json, "transform").map_err(text_error)?;
+    let partition_transform =
+        PartitionTransform::from_name(&partition_transform).ok_or_else(|| {
+            format!("unsupported iceberg partition transform: partition={partition_transform}")
+        })?;
+    let partition_column: Option<String> =
+        optional(partition_json, "column").map_err(text_error)?;
     let version: i64 = get(input, "version").map_err(text_error)?;
     let mut timestamp_ms: i64 = get(input, "timestampMs").map_err(text_error)?;
     let previous = optional::<String>(input, "previousMetadata")
@@ -544,6 +558,7 @@ fn encode_snapshot(request: &str, sync: &[u8]) -> Result<SnapshotArtifacts, Stri
             None,
         )
     };
+    let partition = partition_spec_of(&fields, partition_transform, partition_column.as_deref())?;
     let files: Vec<FileInput> = get::<Vec<JsonValue<'_, '_>>>(input, "files")
         .map_err(text_error)?
         .into_iter()
@@ -665,4 +680,42 @@ fn fields_extend(previous: &[Field], next: &[Field]) -> bool {
                 && old.data_type() == new.data_type()
                 && old.is_nullable() == new.is_nullable()
         })
+}
+
+/// パーティションの指定を、Iceberg の partition spec にする。
+///
+/// identity transform のソースは Int64 で NULL を許容しないユーザーのカラムでなければ
+/// ならない。時間 transform のソースは受け付けた時刻から作る合成カラムだけである。
+fn partition_spec_of(
+    fields: &[Field],
+    transform: PartitionTransform,
+    column: Option<&str>,
+) -> Result<PartitionSpec, String> {
+    match (transform.is_identity(), column) {
+        (true, Some(column)) => {
+            let index = fields
+                .iter()
+                .position(|field| field.name() == column)
+                .ok_or_else(|| format!("unknown partition column: column={column}"))?;
+            let field = &fields[index];
+            if field.data_type() != DataType::Int64 {
+                return Err(format!(
+                    "partition source column must be int64: column={column}"
+                ));
+            }
+            if field.is_nullable() {
+                return Err(format!(
+                    "partition source column must not be nullable: column={column}"
+                ));
+            }
+            let source_id =
+                i32::try_from(index + 1).map_err(|_| String::from("too many partition columns"))?;
+            Ok(PartitionSpec::identity(source_id, column))
+        }
+        (true, None) => Err(String::from("identity partition requires a source column")),
+        (false, Some(_)) => Err(String::from(
+            "a time transform must not have a source column",
+        )),
+        (false, None) => Ok(PartitionSpec::time(transform)),
+    }
 }
