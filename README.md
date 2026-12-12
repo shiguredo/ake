@@ -180,7 +180,7 @@ const result = await store.compact();
 console.log(result.compacted, result.replaced);
 ```
 
-## DuckDB-Wasm から読む
+## DuckDB-Wasm の Iceberg 拡張を利用する
 
 保存したデータは、[DuckDB-Wasm](https://duckdb.org/docs/stable/clients/wasm/overview) の [Iceberg 拡張](https://duckdb.org/docs/stable/core_extensions/iceberg/overview) で読めます。Iceberg のメタデータとマニフェストをバッファとして、Parquet のデータファイルをファイルとして DuckDB-Wasm の仮想ファイルシステムに登録し、Iceberg のテーブルとして問い合わせます。
 

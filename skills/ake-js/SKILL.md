@@ -385,7 +385,7 @@ console.log(result.compacted, result.replaced);
 
 `buildIcebergTable` などの `options.snapshot` には、`Store.snapshot()` が返すスナップショットを渡せる。`IcebergCatalog` や `openCatalog` は内部実装である。
 
-## DuckDB-Wasm から読む
+## DuckDB-Wasm の Iceberg 拡張を利用する
 
 保存したデータは、Iceberg のテーブルとして DuckDB-Wasm で読めます。Iceberg のメタデータと manifest はバッファとして、Parquet のデータファイルはファイルとして登録し、Iceberg の拡張で問い合わせます。
 
