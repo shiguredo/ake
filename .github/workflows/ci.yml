@@ -41,6 +41,11 @@ on:
 permissions:
   contents: read
 
+# 同じブランチの古い実行を打ち切る。push と PR はブランチ名でまとめる
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.head.repo.full_name || github.repository }}-${{ github.head_ref || github.ref_name }}
+  cancel-in-progress: true
+
 jobs:
   prek:
     runs-on: ubuntu-26.04
