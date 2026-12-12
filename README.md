@@ -260,7 +260,7 @@ try {
 
 <https://shiguredo.github.io/ake/> で、サンプルをブラウザから試せます。
 
-WebRTC の統計情報を Ake で保存し、[DuckDB-Wasm](https://duckdb.org/docs/stable/clients/wasm/overview) で集計します。データはブラウザの外へ送りません。
+WebRTC の統計情報を Ake で保存し、[DuckDB-Wasm](https://duckdb.org/docs/stable/clients/wasm/overview) の Iceberg 拡張で集計します。データはブラウザの外へ送りません。
 
 ソースコードは [js/examples/](js/examples) にあります。
 
