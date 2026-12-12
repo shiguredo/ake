@@ -1563,6 +1563,142 @@ async function largeRandomScenario(): Promise<Record<string, unknown>> {
  * 削除後に追記しても削除ベクターが引き継がれることと、コンパクション後も
  * 出力の行位置へ削除が引き継がれることを確認する。
  */
+/**
+ * 削除ベクターを持つテーブルを再起動し、そのままコンパクションできるかを確かめる
+ *
+ * 再起動の復旧で読み込んだセグメントは行数を持たない。行数を 0 として扱うと、
+ * 削除位置がずれてコンパクションが失敗する。Footer から行数を読む経路を確かめる。
+ */
+async function deletionRestartCompactionScenario(): Promise<Record<string, unknown>> {
+  const directory = newDirectory("dv-restart-compact");
+  const catalogName = catalogNameOf(directory);
+  const options = { directory, catalogName, autoCommitIntervalMs: 0 };
+  const store = await IcebergStore.open(options);
+  let deleted: number;
+  try {
+    const table = await store.table(BASIC_TABLE, BASIC_SCHEMA);
+    // セグメントを分けて作る。コンパクションの対象になる
+    for (let index = 1; index <= 5; index += 1) {
+      table.append({ id: index, value: index, name: `row${index}` });
+      await store.commit();
+    }
+    deleted = await store.deleteWhere(
+      BASIC_TABLE,
+      (row) => Number(row["id"]) === 2 || Number(row["id"]) === 4,
+    );
+    await store.commit();
+  } finally {
+    await store.close();
+  }
+
+  const reopened = await IcebergStore.open(options);
+  try {
+    // 開き直したストアでは、テーブルを登録してからコンパクションする
+    await reopened.table(BASIC_TABLE, BASIC_SCHEMA);
+    const compacted = await reopened.compact();
+    const ids = idsOf(await reopened.read(BASIC_TABLE));
+    const streamedIds: number[] = [];
+    for await (const row of reopened.readStream(BASIC_TABLE)) {
+      streamedIds.push(Number(row["id"]));
+    }
+
+    const snapshot = await reopened.snapshot();
+    let duckCount: number;
+    let deleteFiles: number;
+    try {
+      const record = snapshot.records.get(BASIC_TABLE);
+      if (record === undefined) {
+        throw new Error("catalog record is missing");
+      }
+      deleteFiles = record.deleteFiles?.length ?? 0;
+      const built = await buildIcebergTable({
+        directory,
+        table: BASIC_TABLE,
+        schema: BASIC_SCHEMA,
+        snapshot,
+        version: record.version,
+      });
+      const duckDeleteFiles = [];
+      for (const file of record.deleteFiles ?? []) {
+        duckDeleteFiles.push({
+          path: file.puffinPath,
+          file: await snapshot.getDeleteFile(file),
+        });
+      }
+      const rows = await queryRecord(
+        record,
+        built.dataFiles.map((file) => file.file),
+        "count(*) AS count, sum(value) AS total",
+        duckDeleteFiles,
+      );
+      duckCount = readNumber(rows[0], "count");
+    } finally {
+      await snapshot.close();
+    }
+
+    return {
+      deleted,
+      compacted,
+      ids,
+      streamedIds,
+      deleteFiles,
+      duckCount,
+    };
+  } finally {
+    await reopened.close();
+    try {
+      await Store.destroy(directory);
+    } catch {
+      // 後始末の失敗は、シナリオの結果を変えない
+    }
+  }
+}
+
+/**
+ * カラム追加のコミット前に、追加前のファイルを読めるかを確かめる
+ *
+ * 登録済みのスキーマで読むと、まだ書き直していないファイルに無いカラムを要求して
+ * 失敗する。読み取りはカタログに保存しているスキーマを使う必要がある。
+ */
+async function pendingSchemaReadScenario(): Promise<Record<string, unknown>> {
+  const directory = newDirectory("pending-schema");
+  const store = await IcebergStore.open({ directory, autoCommitIntervalMs: 0 });
+  try {
+    const table = await store.table(BASIC_TABLE, BASIC_SCHEMA);
+    table.append({ id: 1, value: 1.5, name: "one" });
+    table.append({ id: 2, value: 2.5, name: "two" });
+    await store.commit();
+
+    // コミットせずにカラムを追加する。既存ファイルはまだ古いスキーマである
+    await store.table(BASIC_TABLE, { ...BASIC_SCHEMA, label: "string?" });
+    const beforeCommit = await store.read(BASIC_TABLE);
+    const streamedIds: number[] = [];
+    for await (const row of store.readStream(BASIC_TABLE)) {
+      streamedIds.push(Number(row["id"]));
+    }
+    // 述語の走査も、追加前のファイルにあるカラムだけで行える
+    const deleted = await store.deleteWhere(BASIC_TABLE, (row) => Number(row["id"]) === 1);
+
+    await store.commit();
+    const afterCommit = await store.read(BASIC_TABLE);
+    return {
+      beforeCount: beforeCommit.length,
+      beforeIds: beforeCommit.map((row) => Number(row["id"])),
+      beforeLabel: beforeCommit[0]?.["label"],
+      streamedIds,
+      deleted,
+      afterIds: afterCommit.map((row) => Number(row["id"])),
+    };
+  } finally {
+    await store.close();
+    try {
+      await Store.destroy(directory);
+    } catch {
+      // 後始末の失敗は、シナリオの結果を変えない
+    }
+  }
+}
+
 async function deletionVectorScenario(): Promise<Record<string, unknown>> {
   const directory = newDirectory("deletion-vector");
   const catalogName = catalogNameOf(directory);
@@ -1840,6 +1976,62 @@ async function schemaEvolutionScenario(): Promise<Record<string, unknown>> {
 }
 
 /** 追記だけのコミットで manifest が増えるかを確かめるシナリオ */
+/**
+ * Shredding の構成を変えて開き直すと、拒否されるかを確かめる
+ *
+ * 構成が変わると、既存ファイルの `typed_value` の持ち方が新しく書くファイルと食い違う。
+ * metadata.json に記録した構成と照合する。
+ */
+async function jsonShreddedRestartScenario(): Promise<Record<string, unknown>> {
+  const directory = newDirectory("json-shred-restart");
+  const columns = {
+    event_time: { key: "time", type: "timestampRfc3339" },
+    status: { key: "status", type: "int64?" },
+    path: { key: "path", type: "string?" },
+  } as const;
+  const options = { directory, autoCommitIntervalMs: 0 };
+  const store = await IcebergStore.open(options);
+  try {
+    const table = await store.jsonTable(JSON_TABLE, {
+      columns,
+      payload: "payload",
+      shredded: ["status"],
+    });
+    table.appendJson('{"time":"2026-12-01T00:00:00Z","status":200,"path":"/a"}');
+    await store.commit();
+  } finally {
+    await store.close();
+  }
+
+  const reopened = await IcebergStore.open(options);
+  let mismatch = "";
+  try {
+    try {
+      await reopened.jsonTable(JSON_TABLE, {
+        columns,
+        payload: "payload",
+        shredded: ["path"],
+      });
+    } catch (error) {
+      mismatch = error instanceof Error ? error.name : String(error);
+    }
+    // 同じ構成なら開ける
+    await reopened.jsonTable(JSON_TABLE, {
+      columns,
+      payload: "payload",
+      shredded: ["status"],
+    });
+    return { mismatch };
+  } finally {
+    await reopened.close();
+    try {
+      await Store.destroy(directory);
+    } catch {
+      // 後始末の失敗は、シナリオの結果を変えない
+    }
+  }
+}
+
 async function manifestAppendScenario(): Promise<Record<string, unknown>> {
   const directory = newDirectory("manifest-append");
   const store = await IcebergStore.open({ directory, autoCommitIntervalMs: 0 });
@@ -3556,6 +3748,8 @@ const SCENARIOS: readonly {
   { name: "maintenance_without_auto_commit", run: maintenanceWithoutAutoCommitScenario },
   { name: "old_lineage_compaction", run: oldLineageCompactionScenario },
   { name: "deletion_vector", run: deletionVectorScenario },
+  { name: "deletion_restart_compaction", run: deletionRestartCompactionScenario },
+  { name: "pending_schema_read", run: pendingSchemaReadScenario },
   { name: "schema_evolution", run: schemaEvolutionScenario },
   { name: "catalog_auto_compaction", run: catalogAutoCompactionScenario },
   { name: "auto_commit", run: autoCommitScenario },
@@ -3569,6 +3763,7 @@ const SCENARIOS: readonly {
   { name: "json_variant", run: jsonVariantScenario },
   { name: "json_read", run: jsonReadScenario },
   { name: "json_shredded", run: jsonShreddedScenario },
+  { name: "json_shredded_restart", run: jsonShreddedRestartScenario },
   { name: "manifest_append", run: manifestAppendScenario },
   { name: "deletion_gc", run: deletionGcScenario },
   { name: "virtual_fs_precedence", run: virtualFsPrecedenceScenario },

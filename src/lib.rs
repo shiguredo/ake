@@ -92,6 +92,7 @@ pub mod config;
 pub mod engine;
 pub mod error;
 pub mod event;
+#[doc(hidden)]
 pub mod iceberg;
 pub mod id;
 pub mod json;

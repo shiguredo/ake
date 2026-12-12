@@ -1336,6 +1336,17 @@ mod tests {
             text.contains("\"added-position-deletes\":\"2\""),
             "追加した削除行数が summary に無い: {text}"
         );
+        // 引き継いだ削除ベクターの sequence number が 1 なので、削除 manifest の
+        // min_sequence_number は新しい版の 2 ではなく 1 になる
+        let delete_manifest = artifacts
+            .manifest_entries
+            .iter()
+            .find(|entry| entry.content == 1)
+            .expect("削除 manifest がある");
+        assert_eq!(
+            delete_manifest.min_sequence_number, 1,
+            "削除 manifest の min_sequence_number が実値と違う"
+        );
     }
 }
 

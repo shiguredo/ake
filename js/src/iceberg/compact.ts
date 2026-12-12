@@ -9,7 +9,7 @@ import type { CatalogDeleteFile, CatalogRecord } from "./catalog.ts";
 import { writeDeletionVectors } from "./delete.ts";
 import { readRecordCountOf } from "./export.ts";
 import { readDeletionPositions } from "./positions.ts";
-import { isInputOf } from "./segments.ts";
+import { isInputOf, isSamePartition } from "./segments.ts";
 
 /** コンパクション後の削除ベクターを作る入力 */
 export interface CompactionDeleteInput {
@@ -29,8 +29,14 @@ export interface CompactionDeleteInput {
 
 /** 出力の行範囲に含まれる入力を、連番の昇順で返す */
 function inputsOf(output: SegmentInfo, replaced: readonly SegmentInfo[]): SegmentInfo[] {
+  const inRange = replaced.filter((input) => isInputOf(output, input));
+  if (inRange.length > 0) {
+    return inRange.toSorted((left, right) => (left.sequence < right.sequence ? -1 : 1));
+  }
+  // スキーマを変える書き直しでは、入力が 1 つのときに出力へ新しい連番を割り当てる。
+  // 連番の範囲では対応できないため、同じパーティションの入力を対応させる
   return replaced
-    .filter((input) => isInputOf(output, input))
+    .filter((input) => isSamePartition(output, input))
     .toSorted((left, right) => (left.sequence < right.sequence ? -1 : 1));
 }
 

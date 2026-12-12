@@ -303,6 +303,28 @@ test("Iceberg の仮想 FS 読み取りを一通り検証する", async ({ page,
   });
   assert.deepEqual(deletionVector.details["readAfterCompact"], [1, 3, 5, 6]);
 
+  const deletionRestart = scenarioOf(results, "deletion_restart_compaction");
+  assertSucceeded(deletionRestart);
+  // 再起動の復旧で行数を持たないセグメントでも、Footer から行数を読んでコンパクションできる
+  assert.equal(deletionRestart.details["deleted"], 2);
+  assert.deepEqual(deletionRestart.details["compacted"], { compacted: 1, replaced: 5 });
+  assert.deepEqual(deletionRestart.details["ids"], [1, 3, 5]);
+  assert.deepEqual(deletionRestart.details["streamedIds"], [1, 3, 5]);
+  // 削除ベクターも出力へ引き継がれ、DuckDB でも削除済みの行は見えない
+  assert.equal(deletionRestart.details["deleteFiles"], 1);
+  assert.equal(deletionRestart.details["duckCount"], 3);
+
+  const pendingSchema = scenarioOf(results, "pending_schema_read");
+  assertSucceeded(pendingSchema);
+  // カラム追加のコミット前でも、カタログのスキーマで読み取りと削除ができる
+  assert.equal(pendingSchema.details["beforeCount"], 2);
+  assert.deepEqual(pendingSchema.details["beforeIds"], [1, 2]);
+  assert.equal(pendingSchema.details["beforeLabel"], undefined);
+  assert.deepEqual(pendingSchema.details["streamedIds"], [1, 2]);
+  assert.equal(pendingSchema.details["deleted"], 1);
+  // コミット後は、追加したカラムを持つ行だけが残る
+  assert.deepEqual(pendingSchema.details["afterIds"], [2]);
+
   const autoCompaction = scenarioOf(results, "catalog_auto_compaction");
   assertSucceeded(autoCompaction);
   // 自動コンパクションが失敗していない
@@ -465,6 +487,11 @@ test("Iceberg の仮想 FS 読み取りを一通り検証する", async ({ page,
   // 削除ベクターを適用した readStream は、削除した行を返さない
   assert.equal(jsonRead.details["deleted"], 1);
   assert.equal(jsonRead.details["streamCountAfterDelete"], 2);
+
+  const jsonShreddedRestart = scenarioOf(results, "json_shredded_restart");
+  assertSucceeded(jsonShreddedRestart);
+  // Shredding の構成を変えて開き直すと拒否し、同じ構成なら開ける
+  assert.equal(jsonShreddedRestart.details["mismatch"], "SchemaMismatchError");
 
   const manifestAppend = scenarioOf(results, "manifest_append");
   assertSucceeded(manifestAppend);

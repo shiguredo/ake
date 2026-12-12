@@ -459,7 +459,11 @@ fn encode_snapshot(request: &str, sync: &[u8]) -> Result<SnapshotArtifacts, Stri
     let properties_json = RawJson::parse(&properties_text).map_err(text_error)?;
     let mut properties: Vec<(String, String)> = Vec::new();
     for (name, value) in properties_json.value().to_object().map_err(text_error)? {
-        properties.push((name.to_string(), value.to_string()));
+        // キーと値は、どちらも引用符を外した文字列として読む
+        properties.push((
+            name.as_string_str().map_err(text_error)?.to_string(),
+            value.as_string_str().map_err(text_error)?.to_string(),
+        ));
     }
     let property_pairs: Vec<(&str, &str)> = properties
         .iter()

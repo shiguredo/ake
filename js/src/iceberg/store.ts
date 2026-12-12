@@ -212,6 +212,32 @@ function isCompactionInProgress(error: unknown): boolean {
   return error instanceof Error && error.message.includes("compaction is in progress");
 }
 
+/**
+ * 公開できなかった書き換えの出力を、確定済みの一覧から外して削除待ちに載せる
+ *
+ * 一覧から外すだけでは、再起動の復旧で完全なファイルとして拾い直され、次のコミットで
+ * 追記ファイルとして公開されて行が二重になる。別のタブがコンパクション中で一覧を
+ * 外せない場合も、削除待ちには載せて次の保守で回収できるようにする。
+ */
+async function retireFailedRewriteOutputs(
+  catalog: IcebergCatalog,
+  store: Store,
+  paths: readonly string[],
+): Promise<void> {
+  if (paths.length === 0) {
+    return;
+  }
+  try {
+    await store.removeSealed(paths);
+  } catch (error) {
+    // 一覧を外せなくても、公開は失敗しているため削除待ちには載せる
+    if (!isCompactionInProgress(error)) {
+      throw error;
+    }
+  }
+  await catalog.publishMaintenance([], new Map(), new Set(paths));
+}
+
 /** カタログが参照するファイルだけを見せるストア */
 export class IcebergStore {
   readonly #store: Store;
@@ -793,10 +819,7 @@ export class IcebergStore {
       } finally {
         await interrupted.close();
       }
-      if (outputPaths.length > 0) {
-        await this.#store.removeSealed(outputPaths);
-        await this.#catalog.publishMaintenance([], new Map(), new Set(outputPaths));
-      }
+      await retireFailedRewriteOutputs(this.#catalog, this.#store, outputPaths);
       await before.close();
       throw error;
     }
@@ -1117,10 +1140,7 @@ export class IcebergStore {
       // カタログを公開できなかったため、rewrite の出力を一覧から外して元の状態に戻す。
       // 一覧から外すだけでは再起動の復旧で拾い直されるため、削除待ちにも載せる
       const outputPaths = outputs.map((segment) => segment.path);
-      if (outputPaths.length > 0) {
-        await this.#store.removeSealed(outputPaths);
-        await this.#catalog.publishMaintenance([], new Map(), new Set(outputPaths));
-      }
+      await retireFailedRewriteOutputs(this.#catalog, this.#store, outputPaths);
       throw error;
     }
   }
@@ -1368,10 +1388,7 @@ export class IcebergStore {
         // 一覧から外すだけでは、再起動の復旧で完全なファイルとして拾い直され、
         // 次のコミットで追記ファイルとして公開されて行が二重になる
         const outputPaths = (schemaRewrite?.outputs ?? []).map((segment) => segment.path);
-        if (outputPaths.length > 0) {
-          await this.#store.removeSealed(outputPaths);
-          await this.#catalog.publishMaintenance([], new Map(), new Set(outputPaths));
-        }
+        await retireFailedRewriteOutputs(this.#catalog, this.#store, outputPaths);
         throw error;
       } finally {
         await snapshot.close();
