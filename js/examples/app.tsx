@@ -31,6 +31,9 @@ import {
   startCollecting,
   stopCollecting,
   storeStatus,
+  compositePartitionRows,
+  compositePartitionRunning,
+  runCompositePartitionDemoOnce,
   runStringIdentityDemoOnce,
   stringIdentityRows,
   stringIdentityRunning,
@@ -492,6 +495,63 @@ function StringIdentityDemo(): JSX.Element {
 }
 
 /**
+ * 複数フィールドのパーティションのデモを行う区画
+ *
+ * 時間 transform と String の identity transform を組み合わせ、複合キーごとにデータ
+ * ファイルが分かれ、保存パスが型付きのコンポーネントを `.` で結合した名前になることを
+ * 見せる。保持期間と複数フィールドのパーティションは併用できないため、このデモも本体とは
+ * 別の、保持期間を設定しないストアを使う。
+ */
+function CompositePartitionDemo(): JSX.Element {
+  const rows = compositePartitionRows.value;
+  return (
+    <Section title="7. 複数フィールドのパーティション">
+      <p class="mb-3 text-sm text-slate-600">
+        受け付けた時刻の時間 transform と、文字列のカラムの identity transform
+        を組み合わせたデモです。行ごとに両方のフィールドのキーを並べた複合キーで
+        パーティションを決め、保存パスは型付きのコンポーネントを `.` で結合した名前になります。時間
+        transform のコンポーネントには `t` の接頭辞が付き、String の identity transform
+        のコンポーネントは <code class="font-mono text-xs">s_&lt;URL-safe base64&gt;</code>{" "}
+        になります。 保持期間を設定したストアでは複数フィールドのパーティションを使えないため、
+        このデモも本体とは別の、保持期間を設定しないストアを使います。
+      </p>
+      <Button
+        label="デモを実行する"
+        variant="secondary"
+        onClick={() => {
+          void runCompositePartitionDemoOnce();
+        }}
+      />
+      {compositePartitionRunning.value && (
+        <span class="ml-3 text-xs text-slate-500">デモを実行しています。</span>
+      )}
+      {rows !== undefined && (
+        <div class="mt-3 overflow-auto rounded border border-slate-200">
+          <table class="w-full text-sm">
+            <thead>
+              <tr class="text-left text-xs text-slate-500">
+                <th class="px-3 py-2 font-normal">パーティション</th>
+                <th class="px-3 py-2 font-normal">行数</th>
+                <th class="px-3 py-2 font-normal">データファイル</th>
+              </tr>
+            </thead>
+            <tbody>
+              {rows.map((row) => (
+                <tr class="border-t border-slate-100">
+                  <td class="px-3 py-1 font-mono text-xs">{row.partition}</td>
+                  <td class="px-3 py-1 tabular-nums">{row.rows}</td>
+                  <td class="px-3 py-1 font-mono text-xs">{row.path}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+    </Section>
+  );
+}
+
+/**
  * NULL を含む値 transform のデモを行う区画
  *
  * ソースのカラムが NULL の行は transform を適用せず、`p/null` の 1 つのパーティションへ
@@ -587,6 +647,7 @@ export function App(): JSX.Element {
       <Query />
       <StringIdentityDemo />
       <NullPartitionDemo />
+      <CompositePartitionDemo />
     </main>
   );
 }

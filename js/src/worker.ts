@@ -46,7 +46,7 @@ interface TableRegistration {
   /** スカラーカラムのテーブルの場合は、そのカラム定義 */
   readonly fields?: readonly FieldDefinition[];
   /** スカラーカラムのテーブルの場合の、パーティションの指定 */
-  readonly partition?: PartitionDefinition;
+  readonly partition?: readonly PartitionDefinition[];
 }
 
 /** 開いているストアの状態 */
@@ -391,7 +391,7 @@ function createTable(
   const definition = tableDefinitionOf(request);
   // 省略は既定の時間 transform を明示したのと同じ扱いにする
   const partition =
-    request.type === "createTable" ? (request.partition ?? { transform: "hour" }) : undefined;
+    request.type === "createTable" ? (request.partition ?? [{ transform: "hour" }]) : undefined;
   const existing = current.tables.get(request.name);
   if (existing !== undefined) {
     if (existing.definition === definition) {
@@ -401,7 +401,7 @@ function createTable(
     if (
       request.type === "createTable" &&
       existing.fields !== undefined &&
-      isSamePartitionDefinition(existing.partition, partition) &&
+      isSamePartitionDefinition(existing.partition ?? [{ transform: "hour" }], partition ?? []) &&
       fieldsExtend(existing.fields, request.fields)
     ) {
       current.runner.alterTable(request.name, request.fields);

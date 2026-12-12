@@ -14,7 +14,7 @@ use alloc::vec::Vec;
 
 use nojson::{JsonParseError, JsonValueKind, RawJson, RawJsonValue};
 
-use super::schema::parse_fields;
+use super::schema::{PARTITION_FIELD_ID, parse_fields};
 use super::{DeleteFileTotals, FileTotals};
 use crate::parquet::schema::Field;
 
@@ -195,6 +195,16 @@ pub(crate) fn write_metadata(
     let schema = RawJson::parse(schema_json).expect("never fails: generated schema JSON");
     let partition_fields =
         RawJson::parse(partition_fields_json).expect("never fails: generated partition JSON");
+    // 最後の partition field ID は、フィールドの数から決める。field ID は 1000 から連番である
+    let partition_field_count = partition_fields
+        .value()
+        .to_array()
+        .expect("never fails: generated partition fields are an array")
+        .count();
+    let last_partition_id = i64::from(PARTITION_FIELD_ID)
+        + i64::try_from(partition_field_count)
+            .expect("never fails: a partition spec has few fields")
+        - 1;
     let summary = current_summary(input);
     let history = input.history;
     let metadata_log = input.metadata_log;
@@ -233,7 +243,7 @@ pub(crate) fn write_metadata(
                 }),
             )?;
             o.member("default-spec-id", 0)?;
-            o.member("last-partition-id", 1000)?;
+            o.member("last-partition-id", last_partition_id)?;
             o.member(
                 "properties",
                 nojson::object(|p| {

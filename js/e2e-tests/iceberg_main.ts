@@ -1135,6 +1135,12 @@ interface PartitionSpecSummary {
   readonly sourceId: unknown;
   /** パーティション自体の field ID */
   readonly fieldId: unknown;
+  /** すべてのフィールドの名前。並び順は partition spec の並び順である */
+  readonly names: readonly string[];
+  /** すべてのフィールドの変換の種類 */
+  readonly transforms: readonly string[];
+  /** すべてのフィールドの field ID */
+  readonly fieldIds: readonly number[];
 }
 
 /** metadata.json の partition spec を読み取る */
@@ -1145,12 +1151,18 @@ function parsePartitionSpec(metadata: unknown): PartitionSpecSummary {
     transform: unknown;
     sourceId: unknown;
     fieldId: unknown;
+    names: readonly string[];
+    transforms: readonly string[];
+    fieldIds: readonly number[];
   } = {
     fields: -1,
     name: "",
     transform: "",
     sourceId: "",
     fieldId: -1,
+    names: [],
+    transforms: [],
+    fieldIds: [],
   };
   if (typeof metadata !== "object" || metadata === null) {
     return summary;
@@ -1168,6 +1180,9 @@ function parsePartitionSpec(metadata: unknown): PartitionSpecSummary {
     return summary;
   }
   summary.fields = fields.length;
+  summary.names = fields.map((field) => String(Reflect.get(field, "name")));
+  summary.transforms = fields.map((field) => String(Reflect.get(field, "transform")));
+  summary.fieldIds = fields.map((field) => Number(Reflect.get(field, "field-id")));
   const firstField: unknown = Reflect.get(fields, 0);
   if (typeof firstField !== "object" || firstField === null) {
     return summary;
@@ -4429,6 +4444,130 @@ async function observeNullValueTable(
 }
 
 /**
+ * 複数フィールドのパーティションを、DuckDB から読めることを確かめるシナリオ
+ *
+ * 時間 transform と String の identity transform の複合キーで行を書き、保存パスが型付きの
+ * コンポーネントを `.` で結合した名前になることを確かめる。DuckDB が manifest の partition
+ * のタプルを 2 フィールドとして読み、`kind` ごとの行数を数えられること、
+ * `iceberg_partition_stats()` がフィールドごとの transform を返すことを確かめる。
+ * metadata.json の partition spec、開き直したときの照合も確かめる。
+ */
+async function compositePartitionScenario(): Promise<Record<string, unknown>> {
+  const directory = newDirectory("composite");
+  const tableName = "composite_events";
+  const schema = { id: "int32", kind: "string" } as const;
+  const partition = [{ transform: "hour" }, { column: "kind", transform: "identity" }] as const;
+
+  let dataFiles = 0;
+  let paths: string[] = [];
+  let specSummary: unknown;
+  let duckKinds: unknown;
+  let duckCount = 0;
+  let partitionStats: unknown = [];
+  let partitionStatsError = "";
+
+  const store = await IcebergStore.open({
+    directory,
+    autoCommitIntervalMs: 0,
+    autoCompactMinSegments: 0,
+    snapshotRetentionCount: 3,
+  });
+  try {
+    const table = await store.table(tableName, schema, { partition });
+    table.append({ id: 1, kind: "a" });
+    table.append({ id: 2, kind: "b" });
+    table.append({ id: 3, kind: "a" });
+    await store.commit();
+
+    const snapshot = await store.snapshot();
+    try {
+      const record = snapshot.records.get(tableName);
+      if (record === undefined) {
+        throw new Error("カタログにテーブルのレコードがない");
+      }
+      dataFiles = record.dataFiles.length;
+      paths = record.dataFiles.map((file) => file.relativePath).toSorted();
+      const metadata: unknown = JSON.parse(new TextDecoder().decode(record.metadataBytes));
+      specSummary = parsePartitionSpec(metadata);
+
+      const duckdb = new DuckDbIceberg();
+      await duckdb.open();
+      try {
+        await duckdb.register(record, await filesOfRecord(snapshot, tableName, record));
+        const rows = await duckdb.query(
+          `SELECT kind, count(*) AS count FROM iceberg_scan('${record.tablePath}', version = '${record.version}') GROUP BY kind`,
+        );
+        const counts = rows.map(
+          (row) => [textOf(readValue(row, "kind")), readNumber(row, "count")] as const,
+        );
+        duckKinds = counts.toSorted((left, right) => ((left[0] ?? "") < (right[0] ?? "") ? -1 : 1));
+        duckCount = counts.reduce((total, pair) => total + (pair[1] ?? 0), 0);
+
+        // iceberg_partition_stats() が、フィールドごとの transform を返すことを確かめる
+        try {
+          const statsRows = await duckdb.query(
+            `SELECT partition_field_name, partition_field_transform, partition_source_columns, lower_bound, upper_bound FROM iceberg_partition_stats('${record.tablePath}')`,
+          );
+          partitionStats = statsRows.map((row) => ({
+            name: textOf(readValue(row, "partition_field_name")),
+            transform: textOf(readValue(row, "partition_field_transform")),
+            source: textOf(readValue(row, "partition_source_columns")),
+            lower: textOf(readValue(row, "lower_bound")),
+            upper: textOf(readValue(row, "upper_bound")),
+          }));
+        } catch (error) {
+          partitionStatsError = errorMessage(error);
+        }
+      } finally {
+        await duckdb.close();
+      }
+    } finally {
+      await snapshot.close();
+    }
+  } finally {
+    await store.close();
+  }
+
+  // 同じ directory を開き直し、同じパーティションの指定なら使える。変えたら拒否する
+  let reopenedCount = 0;
+  let mismatchError = "";
+  const reopened = await IcebergStore.open({
+    directory,
+    autoCommitIntervalMs: 0,
+    autoCompactMinSegments: 0,
+  });
+  try {
+    await reopened.table(tableName, schema, { partition });
+    const reopenedRows = await reopened.read(tableName);
+    reopenedCount = reopenedRows.length;
+    try {
+      await reopened.table(tableName, schema);
+      mismatchError = "none";
+    } catch (error) {
+      mismatchError =
+        error instanceof PartitionSpecMismatchError
+          ? "PartitionSpecMismatchError"
+          : errorMessage(error);
+    }
+  } finally {
+    await reopened.close();
+    await IcebergStore.destroy(directory);
+  }
+
+  return {
+    dataFiles,
+    paths,
+    spec: specSummary,
+    duckKinds,
+    duckCount,
+    partitionStats,
+    partitionStatsError,
+    reopenedCount,
+    mismatchError,
+  };
+}
+
+/**
  * NULL を含む値 transform のパーティションを、DuckDB から読めることを確かめるシナリオ
  *
  * identity / bucket / truncate のソースに NULL の行を混ぜ、NULL の行だけのパーティションが
@@ -4590,6 +4729,7 @@ const SCENARIOS: readonly {
   { name: "identity_partition", run: identityPartitionScenario },
   { name: "string_identity_partition", run: stringIdentityPartitionScenario },
   { name: "value_transforms", run: valueTransformsScenario },
+  { name: "composite_partition", run: compositePartitionScenario },
   { name: "null_partition", run: nullPartitionScenario },
   { name: "large_events", run: largeEventsScenario },
   { name: "large_random", run: largeRandomScenario },

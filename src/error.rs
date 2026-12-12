@@ -151,6 +151,14 @@ pub enum Error {
         /// 作ろうとしたパーティションの transform の名前。
         transform: String,
     },
+    /// 複数フィールドのパーティションを、保持期間つきのストアで作ろうとした。
+    ///
+    /// 期限はパーティションの開始時刻だけで決まるため、複数フィールドの spec には
+    /// リテンションを適用できない。
+    CompositePartitionWithRetention {
+        /// 作ろうとしたテーブルの名前。
+        name: String,
+    },
     /// 値 transform のテーブルに、追記先の時間パーティションを明示した。
     ///
     /// 値 transform の追記先は行の値から決まるため、外から指定できない。
@@ -332,6 +340,10 @@ impl core::fmt::Display for Error {
             Error::ValuePartitionWithRetention { name, transform } => write!(
                 f,
                 "value partition cannot be combined with retention: name={name:?}, transform={transform}"
+            ),
+            Error::CompositePartitionWithRetention { name } => write!(
+                f,
+                "composite partition cannot be combined with retention: name={name:?}"
             ),
             Error::ExplicitPartitionNotSupported { table } => write!(
                 f,

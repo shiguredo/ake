@@ -2,30 +2,45 @@
 //!
 //! Ake は Iceberg の transform のうち、受け付けた時刻を使う時間 transform と、
 //! ユーザーのカラムを使う値 transform (`identity`、`bucket[N]`、`truncate[W]`、`void`) を
-//! 扱う。両者はパーティションの意味がまったく違うため、[`PartitionKey`] で区別する。
+//! 扱う。両者はパーティションの意味がまったく違うため、[`PartitionComponent`] で区別する。
 //! 時間 transform のキーはパーティションの開始時刻であり、値 transform のキーは
 //! transform を適用した結果である。
+//!
+//! パーティションは 1 つ以上のフィールドからなる。各フィールドはソース (受け付けた時刻、
+//! またはユーザーのカラム) と transform を持ち、行ごとにフィールドの数だけキーを作り、
+//! それらを並べた複合キー ([`PartitionKey`]) でパーティションを識別する。
 //!
 //! 値 transform のソースは、identity transform では Int64 か String のカラムであり、
 //! bucket / truncate / void では Int64 のカラムである。String の identity transform の
 //! キーは、値そのものではなく値の UTF-8 バイト列を URL-safe base64 で表したものである。
 //! 値 transform のソースのカラムは NULL を許容し、NULL の行は transform を適用せずに
-//! 1 つの NULL パーティション ([`PartitionKey::Null`]) へ送る。
+//! そのフィールドを NULL のコンポーネント ([`PartitionComponent::Null`]) にする。複合キーの
+//! うち 1 つのフィールドが NULL でも、ほかのフィールドはそのまま計算する。
 
 use alloc::format;
 use alloc::string::String;
+use alloc::vec::Vec;
 
 use crate::iceberg::schema::PartitionTransform;
 
-/// パーティションを識別するキー。
+/// 複合キーのコンポーネントを区切る文字。
 ///
-/// 同じテーブルの中では、どれか 1 つの種類だけを使う。並び順は、時間 transform のキーが
-/// 先、値 transform のキーが後である。
+/// どのコンポーネントの表現にも現れない文字を使うため、保存パスのディレクトリ名から
+/// コンポーネントを一意に切り分けられる。
+pub(crate) const COMPONENT_SEPARATOR: char = '.';
+
+/// 複合キーの、時間 transform のコンポーネントの接頭辞。
 ///
-/// String の identity transform のキーは値の文字列を所有するため、この列挙子は `Copy`
-/// ではない。パーティションキーを何度も使う箇所では、必要なときだけ複写する。
+/// 単一フィールドのときは既存の保存パスとの互換性のため接頭辞を付けないが、複数
+/// フィールドのときはコンポーネントの種類を明示する。
+pub(crate) const TIME_COMPONENT_PREFIX: &str = "t";
+
+/// パーティションキーの 1 つのコンポーネント。
+///
+/// 複合キーの中では、フィールドの並び順のままこの値が並ぶ。String の identity transform の
+/// コンポーネントは値の文字列を所有するため、この列挙子は `Copy` ではない。
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum PartitionKey {
+pub enum PartitionComponent {
     /// 時間 transform のパーティションの開始時刻 (エポックミリ秒)。
     TimeWindow(u64),
     /// identity transform の Int64 値。
@@ -41,38 +56,28 @@ pub enum PartitionKey {
     /// 値 transform のソースのカラムが NULL である行のキー。
     ///
     /// NULL には transform を適用できないため、値 transform の結果のパーティションとは
-    /// 別の 1 つのパーティションへ送る。void transform の [`PartitionKey::Void`] とは
+    /// 別の 1 つのパーティションへ送る。void transform の [`PartitionComponent::Void`] とは
     /// 意味が違う (void は NULL でない行も含めたすべての行を 1 つにまとめる)。
     Null,
 }
 
-impl PartitionKey {
+impl PartitionComponent {
     /// 時間 transform の開始時刻を返す。時間 transform ではないキーでは `None` を返す。
     pub fn time_window(&self) -> Option<u64> {
         match self {
             Self::TimeWindow(partition_start_ms) => Some(*partition_start_ms),
-            Self::Identity(_)
-            | Self::StringIdentity(_)
-            | Self::Bucket(_)
-            | Self::Truncated(_)
-            | Self::Void
-            | Self::Null => None,
+            _ => None,
         }
     }
 
     /// identity transform の Int64 値を返す。
     ///
     /// Int64 の identity transform ではないキーでは `None` を返す。String の identity
-    /// transform の値は [`PartitionKey::string_identity_value`] で取り出す。
+    /// transform の値は [`PartitionComponent::string_identity_value`] で取り出す。
     pub fn identity_value(&self) -> Option<i64> {
         match self {
             Self::Identity(value) => Some(*value),
-            Self::TimeWindow(_)
-            | Self::StringIdentity(_)
-            | Self::Bucket(_)
-            | Self::Truncated(_)
-            | Self::Void
-            | Self::Null => None,
+            _ => None,
         }
     }
 
@@ -82,12 +87,7 @@ impl PartitionKey {
     pub fn string_identity_value(&self) -> Option<&str> {
         match self {
             Self::StringIdentity(value) => Some(value),
-            Self::TimeWindow(_)
-            | Self::Identity(_)
-            | Self::Bucket(_)
-            | Self::Truncated(_)
-            | Self::Void
-            | Self::Null => None,
+            _ => None,
         }
     }
 
@@ -95,12 +95,7 @@ impl PartitionKey {
     pub fn bucket_value(&self) -> Option<u32> {
         match self {
             Self::Bucket(value) => Some(*value),
-            Self::TimeWindow(_)
-            | Self::Identity(_)
-            | Self::StringIdentity(_)
-            | Self::Truncated(_)
-            | Self::Void
-            | Self::Null => None,
+            _ => None,
         }
     }
 
@@ -108,12 +103,7 @@ impl PartitionKey {
     pub fn truncated_value(&self) -> Option<i64> {
         match self {
             Self::Truncated(value) => Some(*value),
-            Self::TimeWindow(_)
-            | Self::Identity(_)
-            | Self::StringIdentity(_)
-            | Self::Bucket(_)
-            | Self::Void
-            | Self::Null => None,
+            _ => None,
         }
     }
 
@@ -144,7 +134,11 @@ impl PartitionKey {
         matches!(self, Self::TimeWindow(_))
     }
 
-    /// 保存パスに使う、パーティションのディレクトリ名を返す。
+    /// 保存パスに使う、コンポーネントの名前を返す。
+    ///
+    /// `typed_time` が真の場合、時間 transform のコンポーネントに接頭辞 `t` を付ける。
+    /// 複合キーではコンポーネントの種類を明示し、単一フィールドでは既存の保存パスとの
+    /// 互換性のために付けない。
     ///
     /// 時間 transform では開始時刻の 10 進表記、identity transform では
     /// `i64_` に続く Int64 の two's complement の 16 桁 16 進表記、String の identity
@@ -152,9 +146,15 @@ impl PartitionKey {
     /// ある。bucket transform は `bucket_` に続く 10 進表記、truncate transform は
     /// `trunc_` に続く 16 桁 16 進表記、void transform は `void`、NULL パーティションは
     /// `null` である。どの表現も文字列から元の値へ一意に戻せる。
-    pub(crate) fn directory_name(&self) -> String {
+    pub(crate) fn directory_name(&self, typed_time: bool) -> String {
         match self {
-            Self::TimeWindow(partition_start_ms) => format!("{partition_start_ms}"),
+            Self::TimeWindow(partition_start_ms) => {
+                if typed_time {
+                    format!("{TIME_COMPONENT_PREFIX}{partition_start_ms}")
+                } else {
+                    format!("{partition_start_ms}")
+                }
+            }
             Self::Identity(value) => format!("i64_{:016x}", *value as u64),
             // 空文字列も `s_` という一意な名前になり、値の文字列を含まないため
             // ファイル名に使えない文字 (NUL や `/`) を含む値も表現できる
@@ -166,6 +166,209 @@ impl PartitionKey {
             Self::Void => String::from("void"),
             Self::Null => String::from("null"),
         }
+    }
+}
+
+/// パーティションを識別するキー。
+///
+/// 1 つ以上のコンポーネントからなる。フィールドが 1 つだけの spec ではコンポーネントも
+/// 1 つであり、保存パスも従来と同じ表現になる。
+///
+/// String の identity transform のコンポーネントは値の文字列を所有するため、この構造体は
+/// `Copy` ではない。パーティションキーを何度も使う箇所では、必要なときだけ複写する。
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct PartitionKey {
+    /// フィールドの並び順のまま並ぶコンポーネント。空にはならない。
+    components: Vec<PartitionComponent>,
+}
+
+impl PartitionKey {
+    /// コンポーネントの並びから複合キーを作る。
+    ///
+    /// コンポーネントは 1 つ以上でなければならない。
+    pub fn new(components: Vec<PartitionComponent>) -> Self {
+        debug_assert!(
+            !components.is_empty(),
+            "never happens: a partition key has at least one component"
+        );
+        Self { components }
+    }
+
+    /// コンポーネント 1 つだけの複合キーを作る。
+    pub fn single(component: PartitionComponent) -> Self {
+        Self::new(alloc::vec![component])
+    }
+
+    /// 時間 transform の開始時刻から、コンポーネント 1 つだけの複合キーを作る。
+    ///
+    /// 単一フィールドの時間 transform で使う。既存の保存パスとの互換性のために用意する。
+    pub fn time(partition_start_ms: u64) -> Self {
+        Self::single(PartitionComponent::TimeWindow(partition_start_ms))
+    }
+
+    /// identity transform の Int64 値から、コンポーネント 1 つだけの複合キーを作る。
+    pub fn identity(value: i64) -> Self {
+        Self::single(PartitionComponent::Identity(value))
+    }
+
+    /// identity transform の String 値から、コンポーネント 1 つだけの複合キーを作る。
+    pub fn string_identity(value: String) -> Self {
+        Self::single(PartitionComponent::StringIdentity(value))
+    }
+
+    /// bucket transform の値から、コンポーネント 1 つだけの複合キーを作る。
+    pub fn bucket(value: u32) -> Self {
+        Self::single(PartitionComponent::Bucket(value))
+    }
+
+    /// truncate transform の値から、コンポーネント 1 つだけの複合キーを作る。
+    pub fn truncated(value: i64) -> Self {
+        Self::single(PartitionComponent::Truncated(value))
+    }
+
+    /// void transform のコンポーネント 1 つだけの複合キーを作る。
+    pub fn void() -> Self {
+        Self::single(PartitionComponent::Void)
+    }
+
+    /// NULL パーティションのコンポーネント 1 つだけの複合キーを作る。
+    pub fn null() -> Self {
+        Self::single(PartitionComponent::Null)
+    }
+
+    /// コンポーネントの並びを返す。
+    pub fn components(&self) -> &[PartitionComponent] {
+        &self.components
+    }
+
+    /// コンポーネントの数を返す。
+    pub fn len(&self) -> usize {
+        self.components.len()
+    }
+
+    /// コンポーネントが無いかどうかを返す。
+    ///
+    /// パーティションキーは 1 つ以上のコンポーネントからなるため、常に `false` である。
+    /// 複合キーの型として空を許さないことを、呼び出し側に示すために用意する。
+    pub fn is_empty(&self) -> bool {
+        self.components.is_empty()
+    }
+
+    /// 単一フィールドの複合キーかどうかを返す。
+    pub fn is_single(&self) -> bool {
+        self.components.len() == 1
+    }
+
+    /// 単一フィールドの時間 transform のキーである場合に、パーティションの開始時刻を返す。
+    ///
+    /// 複合キーでは、時間 transform のフィールドがあっても `None` を返す。リテンションは
+    /// 単一の時間フィールドのパーティションにだけ適用するため、複合キーを時刻だけで
+    /// 扱ってはならない。
+    pub fn time_window(&self) -> Option<u64> {
+        match self.components.as_slice() {
+            [PartitionComponent::TimeWindow(partition_start_ms)] => Some(*partition_start_ms),
+            _ => None,
+        }
+    }
+
+    /// キーに時間 transform のコンポーネントが 1 つだけある場合に、その開始時刻を返す。
+    ///
+    /// 複合キーでも、時間 transform のフィールドが 1 つだけあれば値を返す。アクティブ
+    /// パーティションの切り替えとセグメントのローテーションで使う。リテンションの判定には
+    /// 使わない (複合キーのパーティションは期限切れにしない)。
+    pub fn time_component(&self) -> Option<u64> {
+        let mut found = None;
+        for component in &self.components {
+            if let PartitionComponent::TimeWindow(partition_start_ms) = component {
+                if found.is_some() {
+                    // 時間 transform のフィールドは spec で 1 つまでに制限している
+                    return None;
+                }
+                found = Some(*partition_start_ms);
+            }
+        }
+        found
+    }
+
+    /// identity transform の Int64 値を返す。単一フィールドのキーではない場合は `None`。
+    pub fn identity_value(&self) -> Option<i64> {
+        match self.components.as_slice() {
+            [PartitionComponent::Identity(value)] => Some(*value),
+            _ => None,
+        }
+    }
+
+    /// identity transform の String 値を返す。単一フィールドのキーではない場合は `None`。
+    pub fn string_identity_value(&self) -> Option<&str> {
+        match self.components.as_slice() {
+            [PartitionComponent::StringIdentity(value)] => Some(value),
+            _ => None,
+        }
+    }
+
+    /// bucket transform の値を返す。単一フィールドのキーではない場合は `None`。
+    pub fn bucket_value(&self) -> Option<u32> {
+        match self.components.as_slice() {
+            [PartitionComponent::Bucket(value)] => Some(*value),
+            _ => None,
+        }
+    }
+
+    /// truncate transform の値を返す。単一フィールドのキーではない場合は `None`。
+    pub fn truncated_value(&self) -> Option<i64> {
+        match self.components.as_slice() {
+            [PartitionComponent::Truncated(value)] => Some(*value),
+            _ => None,
+        }
+    }
+
+    /// identity transform のコンポーネントを含むかどうかを返す。
+    pub fn is_identity(&self) -> bool {
+        self.components.iter().any(PartitionComponent::is_identity)
+    }
+
+    /// String の identity transform のコンポーネントを含むかどうかを返す。
+    pub fn is_string_identity(&self) -> bool {
+        self.components
+            .iter()
+            .any(PartitionComponent::is_string_identity)
+    }
+
+    /// void transform のコンポーネントを含むかどうかを返す。
+    pub fn is_void(&self) -> bool {
+        self.components.iter().any(PartitionComponent::is_void)
+    }
+
+    /// 値 transform のソースが NULL であるコンポーネントを含むかどうかを返す。
+    pub fn is_null(&self) -> bool {
+        self.components.iter().any(PartitionComponent::is_null)
+    }
+
+    /// 時間 transform のコンポーネントを含むかどうかを返す。
+    pub fn is_time_window(&self) -> bool {
+        self.components
+            .iter()
+            .any(PartitionComponent::is_time_window)
+    }
+
+    /// 保存パスに使う、パーティションのディレクトリ名を返す。
+    ///
+    /// 単一フィールドの spec では、コンポーネント 1 つの名前をそのまま使う (従来の保存
+    /// パスと同じ表現になる)。複数フィールドの spec では、各コンポーネントの名前を
+    /// [`COMPONENT_SEPARATOR`] で結合する。時間 transform のコンポーネントには `t` の
+    /// 接頭辞を付け、コンポーネントの種類を明示する。
+    pub(crate) fn directory_name(&self) -> String {
+        if let [component] = self.components.as_slice() {
+            return component.directory_name(false);
+        }
+        let mut name = String::new();
+        for (index, component) in self.components.iter().enumerate() {
+            if index > 0 {
+                name.push(COMPONENT_SEPARATOR);
+            }
+            name.push_str(&component.directory_name(true));
+        }
+        name
     }
 }
 
@@ -258,58 +461,31 @@ pub enum PartitionSource {
     UserColumn(usize),
 }
 
-/// テーブルごとの、行をパーティションへ振り分ける方法。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PartitionSpec {
+/// パーティションのフィールド 1 つ分。
+///
+/// ソースと transform の組であり、行からこのフィールドのコンポーネントを計算する。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PartitionField {
+    /// パーティションの値のソース。
     source: PartitionSource,
+    /// Iceberg の transform。
     transform: PartitionTransform,
 }
 
-impl PartitionSpec {
-    /// 受け付けた時刻の時間 transform で分ける spec を作る。
+impl PartitionField {
+    /// ソースと transform から、パーティションのフィールドを作る。
+    pub fn new(source: PartitionSource, transform: PartitionTransform) -> Self {
+        Self { source, transform }
+    }
+
+    /// 受け付けた時刻の時間 transform のフィールドを作る。
     pub fn time(transform: PartitionTransform) -> Self {
-        Self {
-            source: PartitionSource::ReceivedTime,
-            transform,
-        }
+        Self::new(PartitionSource::ReceivedTime, transform)
     }
 
-    /// ユーザーのカラムの値を使う値 transform の spec を作る。
-    ///
-    /// ソースのカラムの型は、テーブルを作るときにスキーマと突き合わせて検証する。
+    /// ユーザーのカラムの値を使う値 transform のフィールドを作る。
     pub fn user_column(column_index: usize, transform: PartitionTransform) -> Self {
-        Self {
-            source: PartitionSource::UserColumn(column_index),
-            transform,
-        }
-    }
-
-    /// ユーザーのカラムの値で分ける identity transform の spec を作る。
-    ///
-    /// ソースのカラムは Int64 か String である。Int64 の値は
-    /// [`PartitionKey::Identity`]、String の値は [`PartitionKey::StringIdentity`]、NULL の
-    /// 行は [`PartitionKey::Null`] になる。
-    pub fn identity(column_index: usize) -> Self {
-        Self::user_column(column_index, PartitionTransform::Identity)
-    }
-
-    /// ユーザーのカラムの Int64 値を N 個の bucket に分ける spec を作る。
-    ///
-    /// NULL の行は bucket を計算せずに [`PartitionKey::Null`] へ送る。
-    pub fn bucket(column_index: usize, buckets: u32) -> Self {
-        Self::user_column(column_index, PartitionTransform::Bucket(buckets))
-    }
-
-    /// ユーザーのカラムの Int64 値を幅 W で切り捨てる spec を作る。
-    ///
-    /// NULL の行は切り捨てずに [`PartitionKey::Null`] へ送る。
-    pub fn truncate(column_index: usize, width: u32) -> Self {
-        Self::user_column(column_index, PartitionTransform::Truncate(width))
-    }
-
-    /// ユーザーのカラムの Int64 値をすべて 1 つのパーティションへ送る spec を作る。
-    pub fn void(column_index: usize) -> Self {
-        Self::user_column(column_index, PartitionTransform::Void)
+        Self::new(PartitionSource::UserColumn(column_index), transform)
     }
 
     /// パーティションの値のソースを返す。
@@ -322,22 +498,17 @@ impl PartitionSpec {
         self.transform
     }
 
-    /// identity transform で分ける spec かどうかを返す。
-    pub fn is_identity(&self) -> bool {
-        self.transform.is_identity()
-    }
-
-    /// ユーザーのカラムを使う値 transform で分ける spec かどうかを返す。
-    pub fn uses_user_column(&self) -> bool {
-        self.source != PartitionSource::ReceivedTime
-    }
-
-    /// 受け付けた時刻を使う時間 transform で分ける spec かどうかを返す。
+    /// 受け付けた時刻を使う時間 transform のフィールドかどうかを返す。
     pub fn is_time(&self) -> bool {
         self.source == PartitionSource::ReceivedTime
     }
 
-    /// identity transform のソースのカラムの位置を返す。時間 transform では `None` を返す。
+    /// ユーザーのカラムを使う値 transform のフィールドかどうかを返す。
+    pub fn uses_user_column(&self) -> bool {
+        !self.is_time()
+    }
+
+    /// ソースのカラムの位置を返す。時間 transform では `None` を返す。
     pub fn source_column(&self) -> Option<usize> {
         match self.source {
             PartitionSource::ReceivedTime => None,
@@ -346,49 +517,178 @@ impl PartitionSpec {
     }
 }
 
+/// テーブルごとの、行をパーティションへ振り分ける方法。
+///
+/// 1 つ以上のフィールドからなる。既存の単一フィールドの指定は、1 フィールドの spec として
+/// 扱う。フィールドの並び順は、複合キーのコンポーネントの並び順であり、パーティションの
+/// フィールドの並び順でもある。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PartitionSpec {
+    /// パーティションのフィールド。空にはならない。
+    fields: Vec<PartitionField>,
+}
+
+impl PartitionSpec {
+    /// フィールドの並びから spec を作る。
+    pub fn new(fields: Vec<PartitionField>) -> Self {
+        debug_assert!(
+            !fields.is_empty(),
+            "never happens: a partition spec has at least one field"
+        );
+        Self { fields }
+    }
+
+    /// 受け付けた時刻の時間 transform 1 つで分ける spec を作る。
+    pub fn time(transform: PartitionTransform) -> Self {
+        Self::new(alloc::vec![PartitionField::time(transform)])
+    }
+
+    /// ユーザーのカラムの値を使う値 transform 1 つで分ける spec を作る。
+    ///
+    /// ソースのカラムの型は、テーブルを作るときにスキーマと突き合わせて検証する。
+    pub fn user_column(column_index: usize, transform: PartitionTransform) -> Self {
+        Self::new(alloc::vec![PartitionField::user_column(
+            column_index,
+            transform,
+        )])
+    }
+
+    /// ユーザーのカラムの値で分ける identity transform の spec を作る。
+    ///
+    /// ソースのカラムは Int64 か String である。Int64 の値は
+    /// [`PartitionComponent::Identity`]、String の値は
+    /// [`PartitionComponent::StringIdentity`]、NULL の行は
+    /// [`PartitionComponent::Null`] になる。
+    pub fn identity(column_index: usize) -> Self {
+        Self::user_column(column_index, PartitionTransform::Identity)
+    }
+
+    /// ユーザーのカラムの Int64 値を N 個の bucket に分ける spec を作る。
+    ///
+    /// NULL の行は bucket を計算せずに [`PartitionComponent::Null`] へ送る。
+    pub fn bucket(column_index: usize, buckets: u32) -> Self {
+        Self::user_column(column_index, PartitionTransform::Bucket(buckets))
+    }
+
+    /// ユーザーのカラムの Int64 値を幅 W で切り捨てる spec を作る。
+    ///
+    /// NULL の行は切り捨てずに [`PartitionComponent::Null`] へ送る。
+    pub fn truncate(column_index: usize, width: u32) -> Self {
+        Self::user_column(column_index, PartitionTransform::Truncate(width))
+    }
+
+    /// ユーザーのカラムの Int64 値をすべて 1 つのパーティションへ送る spec を作る。
+    pub fn void(column_index: usize) -> Self {
+        Self::user_column(column_index, PartitionTransform::Void)
+    }
+
+    /// パーティションのフィールドの並びを返す。
+    pub fn fields(&self) -> &[PartitionField] {
+        &self.fields
+    }
+
+    /// 単一フィールドの spec かどうかを返す。
+    pub fn is_single_field(&self) -> bool {
+        self.fields.len() == 1
+    }
+
+    /// すべてのフィールドが受け付けた時刻だけを使う spec かどうかを返す。
+    pub fn is_time(&self) -> bool {
+        self.fields.iter().all(PartitionField::is_time)
+    }
+
+    /// ユーザーのカラムを使うフィールドを含む spec かどうかを返す。
+    pub fn uses_user_column(&self) -> bool {
+        self.fields.iter().any(PartitionField::uses_user_column)
+    }
+
+    /// すべてのフィールドが identity transform の spec かどうかを返す。
+    pub fn is_identity(&self) -> bool {
+        self.fields
+            .iter()
+            .all(|field| field.transform().is_identity())
+    }
+
+    /// 時間 transform のフィールドの数を返す。
+    pub fn time_field_count(&self) -> usize {
+        self.fields.iter().filter(|field| field.is_time()).count()
+    }
+
+    /// 単一フィールドの spec の transform を返す。複数フィールドでは `None` を返す。
+    pub fn transform(&self) -> Option<PartitionTransform> {
+        match self.fields.as_slice() {
+            [field] => Some(field.transform()),
+            _ => None,
+        }
+    }
+
+    /// 単一フィールドの spec のソースを返す。複数フィールドでは `None` を返す。
+    pub fn source(&self) -> Option<PartitionSource> {
+        match self.fields.as_slice() {
+            [field] => Some(field.source()),
+            _ => None,
+        }
+    }
+
+    /// 単一フィールドの spec の、ユーザーのカラムの位置を返す。
+    ///
+    /// 時間 transform のフィールドと、複数フィールドの spec では `None` を返す。
+    pub fn source_column(&self) -> Option<usize> {
+        match self.fields.as_slice() {
+            [field] => field.source_column(),
+            _ => None,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use alloc::string::String;
+    use alloc::vec;
 
-    use super::{PartitionKey, PartitionSpec, bucket_value, murmur3_x86_32, truncate_value};
+    use super::{
+        PartitionComponent, PartitionField, PartitionKey, PartitionSource, PartitionSpec,
+        bucket_value, murmur3_x86_32, truncate_value,
+    };
     use crate::iceberg::schema::PartitionTransform;
 
     /// 時間 transform のキーは 10 進数の開始時刻になる。
     #[test]
     fn time_window_key_uses_the_decimal_start() {
-        let key = PartitionKey::TimeWindow(3_600_000);
+        let key = PartitionKey::time(3_600_000);
         assert_eq!(key.directory_name(), "3600000");
         assert_eq!(key.time_window(), Some(3_600_000));
         assert_eq!(key.identity_value(), None);
         assert!(!key.is_identity());
+        assert!(key.is_single());
     }
 
     /// identity transform のキーは、負の値も含めて 16 桁の 16 進数になる。
     #[test]
     fn identity_key_uses_the_twos_complement_hex() {
         assert_eq!(
-            PartitionKey::Identity(0).directory_name(),
+            PartitionKey::identity(0).directory_name(),
             "i64_0000000000000000"
         );
         assert_eq!(
-            PartitionKey::Identity(1).directory_name(),
+            PartitionKey::identity(1).directory_name(),
             "i64_0000000000000001"
         );
         assert_eq!(
-            PartitionKey::Identity(-1).directory_name(),
+            PartitionKey::identity(-1).directory_name(),
             "i64_ffffffffffffffff"
         );
         assert_eq!(
-            PartitionKey::Identity(i64::MIN).directory_name(),
+            PartitionKey::identity(i64::MIN).directory_name(),
             "i64_8000000000000000"
         );
         assert_eq!(
-            PartitionKey::Identity(i64::MAX).directory_name(),
+            PartitionKey::identity(i64::MAX).directory_name(),
             "i64_7fffffffffffffff"
         );
-        assert_eq!(PartitionKey::Identity(-1).identity_value(), Some(-1));
-        assert_eq!(PartitionKey::Identity(-1).time_window(), None);
-        assert!(PartitionKey::Identity(-1).is_identity());
+        assert_eq!(PartitionKey::identity(-1).identity_value(), Some(-1));
+        assert_eq!(PartitionKey::identity(-1).time_window(), None);
+        assert!(PartitionKey::identity(-1).is_identity());
     }
 
     /// spec はソースと transform の組で、identity かどうかを取り違えない。
@@ -396,72 +696,100 @@ mod tests {
     fn partition_spec_distinguishes_time_and_identity() {
         let time = PartitionSpec::time(PartitionTransform::Day);
         assert!(!time.is_identity());
-        assert_eq!(time.transform(), PartitionTransform::Day);
+        assert_eq!(time.transform(), Some(PartitionTransform::Day));
         assert_eq!(time.source_column(), None);
+        assert!(time.is_time());
+        assert!(time.is_single_field());
 
         let identity = PartitionSpec::identity(2);
         assert!(identity.is_identity());
-        assert_eq!(identity.transform(), PartitionTransform::Identity);
+        assert_eq!(identity.transform(), Some(PartitionTransform::Identity));
         assert_eq!(identity.source_column(), Some(2));
+        assert!(!identity.is_time());
+        assert!(identity.uses_user_column());
+    }
+
+    /// 複数フィールドの spec は、フィールドの並びをそのまま保つ。
+    #[test]
+    fn partition_spec_holds_multiple_fields() {
+        let spec = PartitionSpec::new(vec![
+            PartitionField::time(PartitionTransform::Hour),
+            PartitionField::user_column(1, PartitionTransform::Identity),
+        ]);
+        assert_eq!(spec.fields().len(), 2);
+        assert!(!spec.is_single_field());
+        // 単一フィールド前提の問い合わせは、複数フィールドでは答えない
+        assert_eq!(spec.transform(), None);
+        assert_eq!(spec.source(), None);
+        assert_eq!(spec.source_column(), None);
+        // 時間 transform のフィールドを含むが、spec 全体は時間だけではない
+        assert!(!spec.is_time());
+        assert_eq!(spec.time_field_count(), 1);
+        assert!(spec.uses_user_column());
+        assert!(!spec.is_identity());
+        assert_eq!(
+            spec.fields()[1],
+            PartitionField::new(PartitionSource::UserColumn(1), PartitionTransform::Identity)
+        );
     }
 
     /// 値 transform のキーは、それぞれ衝突しないディレクトリ名になる。
     #[test]
     fn value_keys_use_distinct_directory_names() {
-        assert_eq!(PartitionKey::Bucket(0).directory_name(), "bucket_0");
-        assert_eq!(PartitionKey::Bucket(15).directory_name(), "bucket_15");
+        assert_eq!(PartitionKey::bucket(0).directory_name(), "bucket_0");
+        assert_eq!(PartitionKey::bucket(15).directory_name(), "bucket_15");
         assert_eq!(
-            PartitionKey::Bucket(u32::MAX).directory_name(),
+            PartitionKey::bucket(u32::MAX).directory_name(),
             "bucket_4294967295"
         );
         assert_eq!(
-            PartitionKey::Truncated(0).directory_name(),
+            PartitionKey::truncated(0).directory_name(),
             "trunc_0000000000000000"
         );
         assert_eq!(
-            PartitionKey::Truncated(-10).directory_name(),
+            PartitionKey::truncated(-10).directory_name(),
             "trunc_fffffffffffffff6"
         );
         assert_eq!(
-            PartitionKey::Truncated(i64::MIN).directory_name(),
+            PartitionKey::truncated(i64::MIN).directory_name(),
             "trunc_8000000000000000"
         );
-        assert_eq!(PartitionKey::Void.directory_name(), "void");
+        assert_eq!(PartitionKey::void().directory_name(), "void");
 
-        assert_eq!(PartitionKey::Bucket(3).bucket_value(), Some(3));
-        assert_eq!(PartitionKey::Bucket(3).identity_value(), None);
-        assert_eq!(PartitionKey::Truncated(-10).truncated_value(), Some(-10));
-        assert_eq!(PartitionKey::Truncated(-10).time_window(), None);
-        assert!(PartitionKey::Void.is_void());
-        assert!(!PartitionKey::Void.is_identity());
+        assert_eq!(PartitionKey::bucket(3).bucket_value(), Some(3));
+        assert_eq!(PartitionKey::bucket(3).identity_value(), None);
+        assert_eq!(PartitionKey::truncated(-10).truncated_value(), Some(-10));
+        assert_eq!(PartitionKey::truncated(-10).time_window(), None);
+        assert!(PartitionKey::void().is_void());
+        assert!(!PartitionKey::void().is_identity());
     }
 
     /// NULL パーティションのキーは void transform のキーと取り違えず、ほかのキーとも衝突しない。
     #[test]
     fn null_key_is_distinct_from_the_void_key() {
         // パスの名前は `null` であり、void transform の `void` とは別のディレクトリになる
-        assert_eq!(PartitionKey::Null.directory_name(), "null");
-        assert!(PartitionKey::Null.is_null());
-        assert!(!PartitionKey::Null.is_void());
-        assert!(!PartitionKey::Null.is_identity());
-        assert!(!PartitionKey::Null.is_time_window());
-        assert_eq!(PartitionKey::Null.time_window(), None);
-        assert_eq!(PartitionKey::Null.identity_value(), None);
-        assert_eq!(PartitionKey::Null.string_identity_value(), None);
-        assert_eq!(PartitionKey::Null.bucket_value(), None);
-        assert_eq!(PartitionKey::Null.truncated_value(), None);
-        assert!(!PartitionKey::Void.is_null());
-        assert_ne!(PartitionKey::Null, PartitionKey::Void);
+        assert_eq!(PartitionKey::null().directory_name(), "null");
+        assert!(PartitionKey::null().is_null());
+        assert!(!PartitionKey::null().is_void());
+        assert!(!PartitionKey::null().is_identity());
+        assert!(!PartitionKey::null().is_time_window());
+        assert_eq!(PartitionKey::null().time_window(), None);
+        assert_eq!(PartitionKey::null().identity_value(), None);
+        assert_eq!(PartitionKey::null().string_identity_value(), None);
+        assert_eq!(PartitionKey::null().bucket_value(), None);
+        assert_eq!(PartitionKey::null().truncated_value(), None);
+        assert!(!PartitionKey::void().is_null());
+        assert_ne!(PartitionKey::null(), PartitionKey::void());
         // 値 transform のキーの中でも、NULL はどの値とも一致しない
         for key in [
-            PartitionKey::Identity(0),
-            PartitionKey::StringIdentity(String::from("null")),
-            PartitionKey::Bucket(0),
-            PartitionKey::Truncated(0),
-            PartitionKey::TimeWindow(0),
+            PartitionKey::identity(0),
+            PartitionKey::string_identity(String::from("null")),
+            PartitionKey::bucket(0),
+            PartitionKey::truncated(0),
+            PartitionKey::time(0),
         ] {
             assert_ne!(
-                PartitionKey::Null,
+                PartitionKey::null(),
                 key,
                 "NULL パーティションと衝突した: key={key:?}"
             );
@@ -473,27 +801,27 @@ mod tests {
     fn string_identity_key_uses_the_url_safe_base64() {
         // 空文字列も `s_` という一意な名前になり、値そのものはパスに現れない
         assert_eq!(
-            PartitionKey::StringIdentity(String::new()).directory_name(),
+            PartitionKey::string_identity(String::new()).directory_name(),
             "s_"
         );
         // ASCII は base64 の標準的な例と同じ並びになる
         assert_eq!(
-            PartitionKey::StringIdentity(String::from("abc")).directory_name(),
+            PartitionKey::string_identity(String::from("abc")).directory_name(),
             "s_YWJj"
         );
         // 値に `/` を含んでも、保存パスの区切りにはならない
         assert_eq!(
-            PartitionKey::StringIdentity(String::from("a/b")).directory_name(),
+            PartitionKey::string_identity(String::from("a/b")).directory_name(),
             "s_YS9i"
         );
         // Unicode も UTF-8 のバイト列として表現する
         assert_eq!(
-            PartitionKey::StringIdentity(String::from("あ")).directory_name(),
+            PartitionKey::string_identity(String::from("あ")).directory_name(),
             "s_44GC"
         );
         // 0xf0 台のバイト列を含む値も、パディングなしの 3 文字になる
         assert_eq!(
-            PartitionKey::StringIdentity(String::from("😀")).directory_name(),
+            PartitionKey::string_identity(String::from("😀")).directory_name(),
             "s_8J-YgA"
         );
     }
@@ -501,18 +829,67 @@ mod tests {
     /// String の identity transform のキーは、ほかのキーと取り違えない。
     #[test]
     fn string_identity_key_is_distinguishable() {
-        let key = PartitionKey::StringIdentity(String::from("1"));
+        let key = PartitionKey::string_identity(String::from("1"));
         assert!(key.is_identity());
         assert!(key.is_string_identity());
         assert_eq!(key.string_identity_value(), Some("1"));
         // Int64 の identity transform とは別のキーであり、値も取り違えない
         assert_eq!(key.identity_value(), None);
-        assert_eq!(PartitionKey::Identity(1).string_identity_value(), None);
-        assert_ne!(key, PartitionKey::Identity(1));
+        assert_eq!(PartitionKey::identity(1).string_identity_value(), None);
+        assert_ne!(key, PartitionKey::identity(1));
         assert_eq!(key.time_window(), None);
         assert_eq!(key.bucket_value(), None);
         assert_eq!(key.truncated_value(), None);
         assert!(!key.is_void());
+    }
+
+    /// 複合キーのディレクトリ名は、型付きのコンポーネントを `.` で結合した名前になる。
+    #[test]
+    fn composite_keys_join_typed_components() {
+        let key = PartitionKey::new(vec![
+            PartitionComponent::TimeWindow(3_600_000),
+            PartitionComponent::StringIdentity(String::from("abc")),
+        ]);
+        // 時間 transform のコンポーネントには、複合キーでは `t` の接頭辞を付ける
+        assert_eq!(key.directory_name(), "t3600000.s_YWJj");
+        // 単一フィールドとの互換性のため、複合キーの問い合わせは答えない
+        assert_eq!(key.time_window(), None);
+        assert_eq!(key.string_identity_value(), None);
+        // 時間 transform のフィールドは 1 つだけなので、開始時刻は取り出せる
+        assert_eq!(key.time_component(), Some(3_600_000));
+        assert!(key.is_time_window());
+        assert!(key.is_identity());
+
+        let key = PartitionKey::new(vec![
+            PartitionComponent::Identity(1),
+            PartitionComponent::Null,
+        ]);
+        assert_eq!(key.directory_name(), "i64_0000000000000001.null");
+        assert_eq!(key.time_component(), None);
+        assert!(key.is_null());
+        assert!(!key.is_single());
+        assert_eq!(key.len(), 2);
+        assert_eq!(
+            key.components(),
+            &[PartitionComponent::Identity(1), PartitionComponent::Null]
+        );
+    }
+
+    /// 複合キーは、コンポーネントの並びが違えば別のキーになる。
+    #[test]
+    fn composite_keys_are_ordered_by_their_components() {
+        let left = PartitionKey::new(vec![
+            PartitionComponent::Bucket(1),
+            PartitionComponent::Identity(2),
+        ]);
+        let right = PartitionKey::new(vec![
+            PartitionComponent::Identity(2),
+            PartitionComponent::Bucket(1),
+        ]);
+        assert_ne!(left, right);
+        // 名前もコンポーネントの並びのとおりになる
+        assert_eq!(left.directory_name(), "bucket_1.i64_0000000000000002");
+        assert_eq!(right.directory_name(), "i64_0000000000000002.bucket_1");
     }
 
     /// bucket は仕様の例と同じ Murmur3 x86 32 bit のハッシュを使う。
@@ -576,13 +953,16 @@ mod tests {
     fn partition_spec_builds_value_transforms() {
         assert_eq!(
             PartitionSpec::bucket(0, 16).transform(),
-            PartitionTransform::Bucket(16)
+            Some(PartitionTransform::Bucket(16))
         );
         assert_eq!(
             PartitionSpec::truncate(0, 8).transform(),
-            PartitionTransform::Truncate(8)
+            Some(PartitionTransform::Truncate(8))
         );
-        assert_eq!(PartitionSpec::void(0).transform(), PartitionTransform::Void);
+        assert_eq!(
+            PartitionSpec::void(0).transform(),
+            Some(PartitionTransform::Void)
+        );
         assert!(PartitionSpec::bucket(0, 16).uses_user_column());
         assert!(PartitionSpec::truncate(0, 8).uses_user_column());
         assert!(PartitionSpec::void(0).uses_user_column());

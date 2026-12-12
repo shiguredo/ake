@@ -92,22 +92,22 @@ fn append_routes_rows_by_the_string_value() {
         vec![
             (
                 "tables/events/p/s_/000000.parquet".to_string(),
-                PartitionKey::StringIdentity(String::new()),
+                PartitionKey::string_identity(String::new()),
                 0
             ),
             (
                 "tables/events/p/s_44GC/000000.parquet".to_string(),
-                PartitionKey::StringIdentity(String::from("あ")),
+                PartitionKey::string_identity(String::from("あ")),
                 0
             ),
             (
                 "tables/events/p/s_8J-YgA/000000.parquet".to_string(),
-                PartitionKey::StringIdentity(String::from("😀")),
+                PartitionKey::string_identity(String::from("😀")),
                 0
             ),
             (
                 "tables/events/p/s_YWJj/000000.parquet".to_string(),
-                PartitionKey::StringIdentity(String::from("abc")),
+                PartitionKey::string_identity(String::from("abc")),
                 0
             ),
         ],
@@ -163,7 +163,7 @@ fn append_to_the_same_value_reuses_the_open_segment() {
     let segments = engine.segments();
     let key = segments
         .iter()
-        .find(|segment| segment.partition == PartitionKey::StringIdentity(String::from("key")))
+        .find(|segment| segment.partition == PartitionKey::string_identity(String::from("key")))
         .expect("key のセグメントがある");
     assert_eq!(key.num_rows, Some(2), "同じ値の行は同じセグメントに入る");
     assert_eq!(key.partition_string_identity_value(), Some("key"));
@@ -220,8 +220,8 @@ fn recovery_restores_string_identity_sequences_and_values() {
         .map(|segment| segment.partition.clone())
         .collect();
     assert!(
-        recovered_values.contains(&PartitionKey::StringIdentity(String::from("")))
-            && recovered_values.contains(&PartitionKey::StringIdentity(String::from("あ"))),
+        recovered_values.contains(&PartitionKey::string_identity(String::from("")))
+            && recovered_values.contains(&PartitionKey::string_identity(String::from("あ"))),
         "復旧で String の identity の値が戻っていない: {recovered_values:?}"
     );
 
@@ -238,12 +238,12 @@ fn recovery_restores_string_identity_sequences_and_values() {
         vec![
             (
                 "tables/events/p/s_/000001.parquet".to_string(),
-                PartitionKey::StringIdentity(String::new()),
+                PartitionKey::string_identity(String::new()),
                 1
             ),
             (
                 "tables/events/p/s_44GC/000001.parquet".to_string(),
-                PartitionKey::StringIdentity(String::from("あ")),
+                PartitionKey::string_identity(String::from("あ")),
                 1
             ),
         ],
@@ -306,7 +306,7 @@ fn long_string_value_uses_one_partition() {
     // 保存パスには値そのものが現れず、パスから元の値を戻せる
     assert_eq!(
         sealed[0].1,
-        PartitionKey::StringIdentity(long),
+        PartitionKey::string_identity(long),
         "長い文字列がパスの往復で失われた"
     );
 }
@@ -392,7 +392,7 @@ fn compaction_keeps_the_string_identity_partition() {
     assert_eq!(compacted.1, 2, "2 つのセグメントをまとめる");
     assert_eq!(
         compacted.0.partition,
-        PartitionKey::StringIdentity(String::from("abc"))
+        PartitionKey::string_identity(String::from("abc"))
     );
     assert_eq!(compacted.0.num_rows, Some(4));
     assert_eq!(

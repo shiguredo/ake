@@ -52,6 +52,18 @@ impl Engine {
             .map_or(0.0, |partition_start_ms| partition_start_ms as f64)
     }
 
+    /// 確定済みのセグメントが、単一フィールドの時間 transform のパーティションに属するかを
+    /// 返す。
+    ///
+    /// 複数フィールドのパーティションは、時間 transform を含んでいても `false` を返す。
+    /// リテンションは単一の時間フィールドのパーティションにだけ適用するためである。
+    /// 添字が範囲外の場合は `false` を返す。
+    #[wasm_bindgen(js_name = segmentPartitionIsTime)]
+    pub fn segment_partition_is_time(&self, index: usize) -> bool {
+        self.segment(index)
+            .is_some_and(|segment| segment.partition.time_window().is_some())
+    }
+
     /// 確定済みのセグメントの、Int64 の identity transform のパーティションの値を返す。
     ///
     /// 時間 transform と String の identity transform のパーティション、および添字が

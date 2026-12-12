@@ -206,7 +206,11 @@ const count = await store.withSnapshot(async (snapshot) => {
 
 ### テーブル
 
-`table()` の第 3 引数の `partition` には `"hour"`、`"day"`、`"month"`、`"year"` を指定する。省略すると `"hour"` になる。値 transform を使う場合は `{ column: "kind", transform: "identity" }`、`{ column: "kind", transform: "bucket[16]" }`、`{ column: "kind", transform: "truncate[8]" }`、`{ column: "kind", transform: "void" }` を指定する。`column` はスキーマにあるカラムで、NULL を許容していてもよい。`identity` は Int64 と String のカラムを使え、`bucket[N]`、`truncate[W]`、`void` は Int64 のカラムだけを使える。NULL の行は transform を適用せず、`tables/<テーブル名>/p/null/` の 1 つのパーティションへ入る (`void` は NULL の行も含めたすべての行を 1 つのパーティションへ入れる)。`bucket[N]` の N と `truncate[W]` の W は 1 以上 `2147483647` 以下の整数である。時間 transform に `column` は指定できない。再オープン時に metadata.json の partition spec と食い違う指定をすると `PartitionSpecMismatchError` になる。保持期間を設定したストアでは値 transform のテーブルを作れない。`jsonTable()` は時間 transform の指定だけを受け付ける。
+`table()` の第 3 引数の `partition` には `"hour"`、`"day"`、`"month"`、`"year"` を指定する。省略すると `"hour"` になる。値 transform を使う場合は `{ column: "kind", transform: "identity" }`、`{ column: "kind", transform: "bucket[16]" }`、`{ column: "kind", transform: "truncate[8]" }`、`{ column: "kind", transform: "void" }` を指定する。`column` はスキーマにあるカラムで、NULL を許容していてもよい。`identity` は Int64 と String のカラムを使え、`bucket[N]`、`truncate[W]`、`void` は Int64 のカラムだけを使える。NULL の行は transform を適用せず、そのフィールドを `null` のコンポーネントにする (`void` は NULL の行も含めたすべての行を 1 つのコンポーネントにする)。`bucket[N]` の N と `truncate[W]` の W は 1 以上 `2147483647` 以下の整数である。時間 transform に `column` は指定できない。
+
+`partition` には指定の配列も渡せる。配列の場合は、並び順のまま複数フィールドのパーティションになり、行ごとに全フィールドのキーを並べた複合キーでパーティションが決まる。例えば `[{ transform: "hour" }, { column: "kind", transform: "identity" }]` を指定すると、受け付けた時刻のパーティションと `kind` の値の組ごとにデータファイルが分かれる。時間 transform のフィールドは 1 つまでで、同じソースと同じ transform の組を 2 回は指定できない。保存パスは、各コンポーネントを型付きで表した名前を `.` で結合したものになる (`tables/<テーブル名>/p/t3600000.s_YWJj/`)。
+
+再オープン時に metadata.json の partition spec と食い違う指定をすると `PartitionSpecMismatchError` になる。保持期間を設定したストアでは値 transform のテーブルと複数フィールドのパーティションのテーブルを作れない (保持期間を適用できるのは、単一の時間 transform のフィールドだけの spec である)。`jsonTable()` は時間 transform の指定だけを受け付ける。
 
 `table()` が返す `Table` は次のものを持つ。
 

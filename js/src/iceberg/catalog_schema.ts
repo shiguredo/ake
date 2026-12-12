@@ -5,10 +5,11 @@
 
 import { jsonColumnsOf, jsonShreddedKeysOf } from "../json.ts";
 import type { JsonSchema } from "../json.ts";
-import { isTimeTransform, partitionFieldName } from "../partition.ts";
+import { isTimeTransform, normalizePartition, partitionFieldNames } from "../partition.ts";
 import { fieldsOf } from "../schema.ts";
 import type {
   PartitionDefinition,
+  PartitionSpec,
   ColumnDefaults,
   FieldDefinition,
   Schema,
@@ -23,12 +24,12 @@ export type RegisteredTable =
       readonly kind: "scalar";
       readonly schema: Schema;
       readonly defaults: ColumnDefaults;
-      readonly partition: PartitionDefinition;
+      readonly partition: readonly PartitionDefinition[];
     }
   | {
       readonly kind: "json";
       readonly schema: JsonSchema;
-      readonly partition: PartitionDefinition;
+      readonly partition: readonly PartitionDefinition[];
     };
 
 /**
@@ -111,7 +112,7 @@ const PARTITION_COLUMN_NAME = "_ake_partition_start";
 export const PARTITION_COLUMN_ID = 1_000_000;
 
 /** metadata.json の partition spec の、Ake が書く 1 フィールド分 */
-export interface MetadataPartitionSpec {
+export interface MetadataPartitionField {
   /** ソースの field ID */
   readonly sourceId: number;
   /** パーティションのフィールド名 */
@@ -120,11 +121,13 @@ export interface MetadataPartitionSpec {
   readonly transform: string;
 }
 
+/** metadata.json の partition spec。フィールドの並び順を持つ */
+export type MetadataPartitionSpec = readonly MetadataPartitionField[];
+
 /**
  * metadata.json の partition spec を読む
  *
- * Ake は partition spec を 1 フィールドだけ書く。読めない場合と、フィールドが 1 つでない
- * 場合は undefined を返す。
+ * 読めない場合と、フィールドが 1 つも無い場合は undefined を返す。
  */
 export function partitionSpecOfMetadata(
   metadataBytes: Uint8Array,
@@ -153,20 +156,23 @@ export function partitionSpecOfMetadata(
     return undefined;
   }
   const fields: unknown = Reflect.get(spec, "fields");
-  if (!Array.isArray(fields) || fields.length !== 1) {
+  if (!Array.isArray(fields) || fields.length === 0) {
     return undefined;
   }
-  const field: unknown = fields[0];
-  if (typeof field !== "object" || field === null) {
-    return undefined;
+  const result: MetadataPartitionField[] = [];
+  for (const field of fields) {
+    if (typeof field !== "object" || field === null) {
+      return undefined;
+    }
+    const sourceId: unknown = Reflect.get(field, "source-id");
+    const name: unknown = Reflect.get(field, "name");
+    const transform: unknown = Reflect.get(field, "transform");
+    if (typeof sourceId !== "number" || typeof name !== "string" || typeof transform !== "string") {
+      return undefined;
+    }
+    result.push({ sourceId, name, transform });
   }
-  const sourceId: unknown = Reflect.get(field, "source-id");
-  const name: unknown = Reflect.get(field, "name");
-  const transform: unknown = Reflect.get(field, "transform");
-  if (typeof sourceId !== "number" || typeof name !== "string" || typeof transform !== "string") {
-    return undefined;
-  }
-  return { sourceId, name, transform };
+  return result;
 }
 
 /**
@@ -176,22 +182,26 @@ export function partitionSpecOfMetadata(
  * 時間 transform のソースは、Ake の合成 timestamp カラムである。
  */
 export function expectedPartitionSpec(
-  partition: PartitionDefinition,
+  partition: PartitionSpec,
   fields: readonly FieldDefinition[],
 ): MetadataPartitionSpec {
-  if (isTimeTransform(partition.transform)) {
+  const normalized = normalizePartition(partition);
+  const names = partitionFieldNames(normalized);
+  return normalized.map((field, index) => {
+    if (isTimeTransform(field.transform)) {
+      return {
+        sourceId: PARTITION_COLUMN_ID,
+        name: PARTITION_COLUMN_NAME,
+        transform: field.transform,
+      };
+    }
+    const sourceIndex = fields.findIndex((candidate) => candidate.name === field.column);
     return {
-      sourceId: PARTITION_COLUMN_ID,
-      name: PARTITION_COLUMN_NAME,
-      transform: partition.transform,
+      sourceId: sourceIndex + 1,
+      name: names[index] ?? "",
+      transform: field.transform,
     };
-  }
-  const index = fields.findIndex((field) => field.name === partition.column);
-  return {
-    sourceId: index + 1,
-    name: partitionFieldName(partition),
-    transform: partition.transform,
-  };
+  });
 }
 
 /** metadata.json のスキーマから、ユーザーのカラム定義を読む */

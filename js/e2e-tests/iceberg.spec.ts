@@ -608,6 +608,9 @@ test("Iceberg の仮想 FS 読み取りを一通り検証する", async ({ page,
     transform: "identity",
     sourceId: 2,
     fieldId: 1000,
+    names: ["kind"],
+    transforms: ["identity"],
+    fieldIds: [1000],
   });
   // DuckDB が kind ごとに正しい行数を返す
   assert.deepEqual(identity.details["duckKinds"], [
@@ -656,6 +659,9 @@ test("Iceberg の仮想 FS 読み取りを一通り検証する", async ({ page,
     transform: "identity",
     sourceId: 2,
     fieldId: 1000,
+    names: ["kind"],
+    transforms: ["identity"],
+    fieldIds: [1000],
   });
   // DuckDB が string の kind ごとに正しい行数を返す
   assert.deepEqual(stringIdentity.details["duckKinds"], [
@@ -729,6 +735,9 @@ test("Iceberg の仮想 FS 読み取りを一通り検証する", async ({ page,
     transform: "bucket[16]",
     sourceId: 2,
     fieldId: 1000,
+    names: ["kind_bucket"],
+    transforms: ["bucket[16]"],
+    fieldIds: [1000],
   });
   assert.deepEqual(valueSpecs["truncate_events"], {
     fields: 1,
@@ -736,6 +745,9 @@ test("Iceberg の仮想 FS 読み取りを一通り検証する", async ({ page,
     transform: "truncate[10]",
     sourceId: 2,
     fieldId: 1000,
+    names: ["kind_trunc"],
+    transforms: ["truncate[10]"],
+    fieldIds: [1000],
   });
   assert.deepEqual(valueSpecs["void_events"], {
     fields: 1,
@@ -743,6 +755,9 @@ test("Iceberg の仮想 FS 読み取りを一通り検証する", async ({ page,
     transform: "void",
     sourceId: 2,
     fieldId: 1000,
+    names: ["kind_void"],
+    transforms: ["void"],
+    fieldIds: [1000],
   });
 
   // DuckDB が transform ごとに正しい行数を返す
@@ -810,6 +825,47 @@ test("Iceberg の仮想 FS 読み取りを一通り検証する", async ({ page,
   for (const message of retentionErrors) {
     assert.match(String(message), /value partition/u);
   }
+
+  const composite = scenarioOf(results, "composite_partition");
+  assertSucceeded(composite);
+  // 時間 transform と String の identity transform の複合キーで、値ごとにファイルを作る
+  assert.equal(composite.details["dataFiles"], 2);
+  const compositePaths = composite.details["paths"];
+  assert.ok(Array.isArray(compositePaths));
+  for (const path of compositePaths) {
+    assert.match(
+      String(path),
+      /^tables\/composite_events\/p\/t[0-9]+\.s_[A-Za-z0-9_-]*\/000000\.parquet$/u,
+      `複数フィールドのパーティションのパスではない: path=${String(path)}`,
+    );
+  }
+  // metadata.json の partition spec は、時間 transform と identity transform の 2 フィールドに
+  // なり、field ID は 1000 から連番で振られる
+  const compositeSpec = composite.details["spec"];
+  if (!isRecord(compositeSpec)) {
+    assert.fail("composite_partition の spec が対応表ではない");
+  }
+  assert.equal(compositeSpec["fields"], 2);
+  assert.deepEqual(compositeSpec["names"], ["_ake_partition_start", "kind"]);
+  assert.deepEqual(compositeSpec["transforms"], ["hour", "identity"]);
+  assert.deepEqual(compositeSpec["fieldIds"], [1000, 1001]);
+  // DuckDB が複数フィールドのテーブルを読み、kind ごとの行数を返す
+  assert.deepEqual(composite.details["duckKinds"], [
+    ["a", 2],
+    ["b", 1],
+  ]);
+  assert.equal(composite.details["duckCount"], 3);
+  // iceberg_partition_stats() が、フィールドごとの transform を返す
+  assert.equal(composite.details["partitionStatsError"], "");
+  const compositeStats = recordsOf(composite.details["partitionStats"]);
+  assert.equal(compositeStats.length, 2);
+  assert.equal(compositeStats[0]?.["transform"], "hour");
+  assert.equal(compositeStats[1]?.["transform"], "identity");
+  assert.equal(compositeStats[1]?.["name"], "kind");
+  assert.match(String(compositeStats[1]?.["source"]), /kind/u);
+  // 開き直しても同じ指定なら使え、変えた指定は拒否する
+  assert.equal(composite.details["reopenedCount"], 3);
+  assert.equal(composite.details["mismatchError"], "PartitionSpecMismatchError");
 
   const nullPartition = scenarioOf(results, "null_partition");
   assertSucceeded(nullPartition);

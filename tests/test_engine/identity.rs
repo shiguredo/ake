@@ -90,17 +90,17 @@ fn append_routes_rows_by_the_identity_value() {
         vec![
             (
                 "tables/events/p/i64_0000000000000002/000000.parquet".to_string(),
-                PartitionKey::Identity(2),
+                PartitionKey::identity(2),
                 0
             ),
             (
                 "tables/events/p/i64_0000000000000005/000000.parquet".to_string(),
-                PartitionKey::Identity(5),
+                PartitionKey::identity(5),
                 0
             ),
             (
                 "tables/events/p/i64_ffffffffffffffff/000000.parquet".to_string(),
-                PartitionKey::Identity(-1),
+                PartitionKey::identity(-1),
                 0
             ),
         ],
@@ -146,7 +146,7 @@ fn append_to_the_same_value_reuses_the_open_segment() {
     let segments = engine.segments();
     let one = segments
         .iter()
-        .find(|segment| segment.partition == PartitionKey::Identity(1))
+        .find(|segment| segment.partition == PartitionKey::identity(1))
         .expect("値 1 のセグメントがある");
     assert_eq!(one.num_rows, Some(2), "同じ値の行は同じセグメントに入る");
     assert_eq!(one.partition_identity_value(), Some(1));
@@ -202,8 +202,8 @@ fn recovery_restores_identity_sequences_and_values() {
         .map(|segment| segment.partition.clone())
         .collect();
     assert!(
-        recovered_values.contains(&PartitionKey::Identity(-7))
-            && recovered_values.contains(&PartitionKey::Identity(3)),
+        recovered_values.contains(&PartitionKey::identity(-7))
+            && recovered_values.contains(&PartitionKey::identity(3)),
         "復旧で identity の値が戻っていない: {recovered_values:?}"
     );
 
@@ -220,12 +220,12 @@ fn recovery_restores_identity_sequences_and_values() {
         vec![
             (
                 "tables/events/p/i64_0000000000000003/000001.parquet".to_string(),
-                PartitionKey::Identity(3),
+                PartitionKey::identity(3),
                 1
             ),
             (
                 "tables/events/p/i64_fffffffffffffff9/000001.parquet".to_string(),
-                PartitionKey::Identity(-7),
+                PartitionKey::identity(-7),
                 1
             ),
         ],
@@ -365,12 +365,12 @@ fn null_source_value_goes_to_the_null_partition() {
         vec![
             (
                 "tables/events/p/i64_0000000000000001/000000.parquet".to_string(),
-                PartitionKey::Identity(1),
+                PartitionKey::identity(1),
                 0
             ),
             (
                 "tables/events/p/null/000000.parquet".to_string(),
-                PartitionKey::Null,
+                PartitionKey::null(),
                 0
             ),
         ],
@@ -421,7 +421,7 @@ fn compaction_keeps_the_identity_partition() {
         })
         .expect("コンパクションが完了する");
     assert_eq!(compacted.1, 2, "2 つのセグメントをまとめる");
-    assert_eq!(compacted.0.partition, PartitionKey::Identity(4));
+    assert_eq!(compacted.0.partition, PartitionKey::identity(4));
     assert_eq!(compacted.0.num_rows, Some(4));
     assert_eq!(
         compacted.0.path,

@@ -11,8 +11,8 @@ use ake::iceberg::schema::PartitionTransform;
 use ake::id::TableId;
 use ake::parquet::column::{Column, ColumnBatch, DefaultValue};
 use ake::parquet::schema::{DataType, Field, Schema};
-use ake::partition::PartitionSpec;
-use nojson::RawJson;
+use ake::partition::{PartitionField, PartitionSpec};
+use nojson::{RawJson, RawJsonValue};
 use wasm_bindgen::JsError;
 use wasm_bindgen::prelude::wasm_bindgen;
 
@@ -97,11 +97,10 @@ impl Engine {
     /// 組み立てたスキーマでテーブルを作り、その ID を返す。
     ///
     /// `partition` は `{"column": "<カラム名>", "transform": "identity"}` や
-    /// `{"column": "<カラム名>", "transform": "bucket[16]"}` など、
-    /// `{"transform": "hour"}` の形の JSON である。省略した場合は、受け付けた時刻の
-    /// 1 時間ごとのパーティションになる。値 transform (`identity`、`bucket[N]`、
-    /// `truncate[W]`、`void`) のカラムは Int64 で、NULL を許容しないユーザーのカラムで
-    /// なければならない。
+    /// `{"transform": "hour"}` の形の JSON、またはその配列である。配列の場合は、並び順のまま
+    /// 複数フィールドのパーティションになる。省略した場合は、受け付けた時刻の 1 時間ごとの
+    /// パーティションになる。値 transform (`identity`、`bucket[N]`、`truncate[W]`、`void`) の
+    /// カラムは Int64 でなければならない (identity transform だけは String も受け付ける)。
     ///
     /// 成功しても失敗しても、組み立て中のスキーマは空になる。
     #[wasm_bindgen(js_name = createTable)]
@@ -277,12 +276,33 @@ pub(crate) fn for_each_value(
 
 /// パーティションの指定を JSON から読み取る。
 ///
-/// 時間 transform のソースは、受け付けた時刻から作る合成カラムだけである。値 transform
-/// (`identity`、`bucket[N]`、`truncate[W]`、`void`) のソースは、スキーマにあるユーザーの
-/// カラムの名前で指定する。
+/// JSON は 1 つの指定か、指定の配列である。配列の場合は、並び順のまま複数フィールドの
+/// パーティションになる。時間 transform のソースは、受け付けた時刻から作る合成カラムだけ
+/// である。値 transform (`identity`、`bucket[N]`、`truncate[W]`、`void`) のソースは、
+/// スキーマにあるユーザーのカラムの名前で指定する。
 fn parse_partition_spec(fields: &[Field], text: &str) -> Result<PartitionSpec, String> {
     let json = RawJson::parse(text).map_err(|error| error.to_string())?;
     let value = json.value();
+    // 配列か 1 つの指定かで、フィールドの並びを作り分ける
+    let entries: Vec<RawJsonValue<'_, '_>> = match value.to_array() {
+        Ok(array) => array.collect(),
+        Err(_) => vec![value],
+    };
+    if entries.is_empty() {
+        return Err(String::from("a partition spec requires at least one field"));
+    }
+    let mut partition_fields = Vec::with_capacity(entries.len());
+    for entry in entries {
+        partition_fields.push(parse_partition_field(fields, entry)?);
+    }
+    Ok(PartitionSpec::new(partition_fields))
+}
+
+/// パーティションの指定 1 つを、ソースと transform のフィールドにする。
+fn parse_partition_field(
+    fields: &[Field],
+    value: RawJsonValue<'_, '_>,
+) -> Result<PartitionField, String> {
     let transform: String = value
         .to_member("transform")
         .map_err(|error| error.to_string())?
@@ -304,7 +324,7 @@ fn parse_partition_spec(fields: &[Field], text: &str) -> Result<PartitionSpec, S
                 .iter()
                 .position(|field| field.name() == column)
                 .ok_or_else(|| format!("unknown partition column: column={column}"))?;
-            Ok(PartitionSpec::user_column(index, transform))
+            Ok(PartitionField::user_column(index, transform))
         }
         (true, None) => Err(format!(
             "value transform requires a source column: transform={}",
@@ -313,6 +333,6 @@ fn parse_partition_spec(fields: &[Field], text: &str) -> Result<PartitionSpec, S
         (false, Some(_)) => Err(String::from(
             "a time transform must not have a source column",
         )),
-        (false, None) => Ok(PartitionSpec::time(transform)),
+        (false, None) => Ok(PartitionField::time(transform)),
     }
 }

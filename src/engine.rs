@@ -15,7 +15,7 @@ use crate::event::{Event, FileEntry};
 use crate::iceberg::schema::PartitionTransform;
 use crate::id::{CommitId, OperationId, TableId};
 use crate::notification::{Notification, RecoveryFailure};
-use crate::partition::{PartitionKey, PartitionSource, PartitionSpec};
+use crate::partition::{PartitionComponent, PartitionKey, PartitionSource, PartitionSpec};
 use crate::partition_path;
 use crate::segment::SegmentInfo;
 
@@ -206,115 +206,110 @@ fn validate_retention(config: &EngineConfig) -> Result<(), Error> {
 ///
 /// 値 transform のソースはユーザーのカラムでなければならない。identity transform は Int64
 /// か String のカラムを受け付け、bucket / truncate / void は Int64 のカラムだけを受け付ける。
-/// NULL を許容するカラムも受け付け、NULL の行は NULL パーティションへ送る。時間 transform
-/// のソースは受け付けた時刻から作る合成カラムだけである。
+/// NULL を許容するカラムも受け付け、NULL の行はそのフィールドを NULL のコンポーネントに
+/// する。時間 transform のソースは受け付けた時刻から作る合成カラムだけである。
+///
+/// フィールドは 1 つ以上 [`partition_path::MAX_PARTITION_FIELDS`] 以下であり、受け付けた時刻を
+/// 使う時間 transform のフィールドは 1 つまでである。同じソースと transform の組を 2 回
+/// 指定すると、パーティションのフィールド名が重複するため拒否する。
 fn validate_partition_spec(schema: &Schema, partition: &PartitionSpec) -> Result<(), Error> {
-    // transform のパラメータは、直接 spec を組み立てた場合にも検証する。0 を受け付けると
-    // 追記のたびに 0 で割ることになり、上限を超えると Iceberg の int に収まらない
-    match partition.transform() {
-        PartitionTransform::Bucket(0) => {
-            return Err(Error::InvalidPartitionSpec {
-                reason: "the bucket count must be positive",
-            });
-        }
-        PartitionTransform::Bucket(buckets)
-            if buckets > crate::iceberg::schema::MAX_TRANSFORM_PARAMETER =>
-        {
-            return Err(Error::InvalidPartitionSpec {
-                reason: "the bucket count exceeds the maximum",
-            });
-        }
-        PartitionTransform::Truncate(0) => {
-            return Err(Error::InvalidPartitionSpec {
-                reason: "the truncate width must be positive",
-            });
-        }
-        PartitionTransform::Truncate(width)
-            if width > crate::iceberg::schema::MAX_TRANSFORM_PARAMETER =>
-        {
-            return Err(Error::InvalidPartitionSpec {
-                reason: "the truncate width exceeds the maximum",
-            });
-        }
-        _ => {}
+    let fields = partition.fields();
+    if fields.is_empty() {
+        return Err(Error::InvalidPartitionSpec {
+            reason: "a partition spec requires at least one field",
+        });
     }
-    match (partition.source(), partition.transform()) {
-        (PartitionSource::ReceivedTime, transform) if transform.is_identity() => {
-            Err(Error::InvalidPartitionSpec {
-                reason: "the identity transform requires a user column",
-            })
+    if fields.len() > partition_path::MAX_PARTITION_FIELDS {
+        return Err(Error::InvalidPartitionSpec {
+            reason: "the partition spec has too many fields",
+        });
+    }
+    if partition.time_field_count() > 1 {
+        return Err(Error::InvalidPartitionSpec {
+            reason: "a partition spec allows at most one received-time field",
+        });
+    }
+    // 同じソースと同じ transform の組は、パーティションのフィールド名が重複する
+    for (index, field) in fields.iter().enumerate() {
+        if fields[..index].contains(field) {
+            return Err(Error::InvalidPartitionSpec {
+                reason: "the partition spec has a duplicate field",
+            });
         }
-        (PartitionSource::ReceivedTime, transform) if !transform.is_time() => {
-            Err(Error::InvalidPartitionSpec {
-                reason: "a value transform requires a user column",
-            })
-        }
-        (PartitionSource::ReceivedTime, _) => Ok(()),
-        (PartitionSource::UserColumn(_), transform) if !transform.is_user_column() => {
-            Err(Error::InvalidPartitionSpec {
-                reason: "a user column source requires a value transform",
-            })
-        }
-        (PartitionSource::UserColumn(index), _) => {
-            let Some(field) = schema.fields().get(index) else {
-                return Err(Error::UnknownPartitionSource { index });
-            };
-            // identity transform だけが String のカラムをソースにできる。ほかの値 transform は
-            // 値から数値を計算するため Int64 のカラムだけを受け付ける
-            let supported = if partition.transform().is_identity() {
-                matches!(field.data_type(), DataType::Int64 | DataType::String)
-            } else {
-                field.data_type() == DataType::Int64
-            };
-            if !supported {
-                return Err(if partition.transform().is_identity() {
-                    Error::PartitionSourceNotIdentityType {
-                        name: field.name().to_string(),
-                    }
-                } else {
-                    Error::PartitionSourceNotInt64 {
-                        name: field.name().to_string(),
-                    }
+    }
+    for field in fields {
+        // transform のパラメータは、直接 spec を組み立てた場合にも検証する。0 を受け付けると
+        // 追記のたびに 0 で割ることになり、上限を超えると Iceberg の int に収まらない
+        match field.transform() {
+            PartitionTransform::Bucket(0) => {
+                return Err(Error::InvalidPartitionSpec {
+                    reason: "the bucket count must be positive",
                 });
             }
-            Ok(())
+            PartitionTransform::Bucket(buckets)
+                if buckets > crate::iceberg::schema::MAX_TRANSFORM_PARAMETER =>
+            {
+                return Err(Error::InvalidPartitionSpec {
+                    reason: "the bucket count exceeds the maximum",
+                });
+            }
+            PartitionTransform::Truncate(0) => {
+                return Err(Error::InvalidPartitionSpec {
+                    reason: "the truncate width must be positive",
+                });
+            }
+            PartitionTransform::Truncate(width)
+                if width > crate::iceberg::schema::MAX_TRANSFORM_PARAMETER =>
+            {
+                return Err(Error::InvalidPartitionSpec {
+                    reason: "the truncate width exceeds the maximum",
+                });
+            }
+            _ => {}
+        }
+        match (field.source(), field.transform()) {
+            (PartitionSource::ReceivedTime, transform) if transform.is_identity() => {
+                return Err(Error::InvalidPartitionSpec {
+                    reason: "the identity transform requires a user column",
+                });
+            }
+            (PartitionSource::ReceivedTime, transform) if !transform.is_time() => {
+                return Err(Error::InvalidPartitionSpec {
+                    reason: "a value transform requires a user column",
+                });
+            }
+            (PartitionSource::ReceivedTime, _) => {}
+            (PartitionSource::UserColumn(_), transform) if !transform.is_user_column() => {
+                return Err(Error::InvalidPartitionSpec {
+                    reason: "a user column source requires a value transform",
+                });
+            }
+            (PartitionSource::UserColumn(index), _) => {
+                let Some(source) = schema.fields().get(index) else {
+                    return Err(Error::UnknownPartitionSource { index });
+                };
+                // identity transform だけが String のカラムをソースにできる。ほかの値 transform は
+                // 値から数値を計算するため Int64 のカラムだけを受け付ける
+                let supported = if field.transform().is_identity() {
+                    matches!(source.data_type(), DataType::Int64 | DataType::String)
+                } else {
+                    source.data_type() == DataType::Int64
+                };
+                if !supported {
+                    return Err(if field.transform().is_identity() {
+                        Error::PartitionSourceNotIdentityType {
+                            name: source.name().to_string(),
+                        }
+                    } else {
+                        Error::PartitionSourceNotInt64 {
+                            name: source.name().to_string(),
+                        }
+                    });
+                }
+            }
         }
     }
-}
-
-/// パーティションキーが、transform が作る種類と合っているかを返す。
-///
-/// 復旧で見つけたセグメントのパーティションの種類が、テーブルの spec と食い違ったまま
-/// 書き込むと、リテンションやコンパクションの対象を誤るため確かめる。identity transform
-/// では、Int64 のキーと String のキーをソースのカラムの型で区別する。
-fn partition_key_matches_transform(
-    key: &PartitionKey,
-    partition: &PartitionSpec,
-    schema: &Schema,
-) -> bool {
-    match (key, partition.transform()) {
-        (PartitionKey::TimeWindow(_), transform) => transform.is_time(),
-        (PartitionKey::Identity(_), PartitionTransform::Identity) => {
-            partition_source_type(partition, schema) == Some(DataType::Int64)
-        }
-        (PartitionKey::StringIdentity(_), PartitionTransform::Identity) => {
-            partition_source_type(partition, schema) == Some(DataType::String)
-        }
-        (PartitionKey::Bucket(_), PartitionTransform::Bucket(_)) => true,
-        (PartitionKey::Truncated(_), PartitionTransform::Truncate(_)) => true,
-        (PartitionKey::Void, PartitionTransform::Void) => true,
-        // NULL パーティションは、NULL を取り得る値 transform のキーである
-        (PartitionKey::Null, PartitionTransform::Identity)
-        | (PartitionKey::Null, PartitionTransform::Bucket(_))
-        | (PartitionKey::Null, PartitionTransform::Truncate(_)) => true,
-        _ => false,
-    }
-}
-
-/// 値 transform のソースのカラムの型を返す。時間 transform では `None` を返す。
-fn partition_source_type(partition: &PartitionSpec, schema: &Schema) -> Option<DataType> {
-    let index = partition.source_column()?;
-    schema.fields().get(index).map(Field::data_type)
+    Ok(())
 }
 
 /// Sans I/O なストレージエンジン。
@@ -454,17 +449,17 @@ struct PartitionGroup {
     batch: ColumnBatch,
 }
 
-/// Int64 の値に transform を適用し、追記先のパーティションキーにする。
-fn partition_key_of_value(transform: PartitionTransform, value: i64) -> PartitionKey {
+/// Int64 の値に transform を適用し、パーティションキーのコンポーネントにする。
+fn partition_component_of_value(transform: PartitionTransform, value: i64) -> PartitionComponent {
     match transform {
-        PartitionTransform::Identity => PartitionKey::Identity(value),
+        PartitionTransform::Identity => PartitionComponent::Identity(value),
         PartitionTransform::Bucket(buckets) => {
-            PartitionKey::Bucket(crate::partition::bucket_value(value, buckets))
+            PartitionComponent::Bucket(crate::partition::bucket_value(value, buckets))
         }
         PartitionTransform::Truncate(width) => {
-            PartitionKey::Truncated(crate::partition::truncate_value(value, width))
+            PartitionComponent::Truncated(crate::partition::truncate_value(value, width))
         }
-        PartitionTransform::Void => PartitionKey::Void,
+        PartitionTransform::Void => PartitionComponent::Void,
         PartitionTransform::Year
         | PartitionTransform::Month
         | PartitionTransform::Hour
@@ -474,84 +469,43 @@ fn partition_key_of_value(transform: PartitionTransform, value: i64) -> Partitio
     }
 }
 
-/// バッチを、値 transform の結果ごとに分割する。
+/// バッチを、複合キーごとに分割する。
 ///
-/// 並び順はパーティションキーの昇順であり、どのパーティションでも元の行の順序を保つ。
+/// 並び順は複合キーの昇順であり、どのパーティションでも元の行の順序を保つ。
+/// `spec` の各フィールドについて、時間 transform ならば `partition_start_ms` を、
+/// 値 transform ならばソースのカラムの値からコンポーネントを計算する。複合キーの
+/// コンポーネントはフィールドの並び順に並ぶ。
+///
 /// ソースのカラムがテーブルのスキーマの型と違う場合は、エンコーダーと同じエラーで拒否する。
-/// ソースのカラムが NULL の行は transform を適用せず、[`PartitionKey::Null`] の 1 つの
-/// パーティションへ送る。void transform だけは NULL でない行と同じパーティションへ送る。
-/// `source_type` はテーブルのスキーマにあるソースのカラムの型であり、identity transform では
-/// Int64 か String、それ以外の値 transform では Int64 である。
+/// ソースのカラムが NULL の行は transform を適用せず、そのフィールドを
+/// [`PartitionComponent::Null`] にする。void transform だけは NULL の行も含めたすべての行を
+/// 同じコンポーネントへ送る。
 fn partition_groups(
     batch: &ColumnBatch,
-    transform: PartitionTransform,
-    source_index: usize,
-    source_type: DataType,
-    expected_columns: usize,
+    spec: &PartitionSpec,
+    schema: &Schema,
+    partition_start_ms: u64,
 ) -> Result<Vec<PartitionGroup>, Error> {
-    let Some(source) = batch.columns().get(source_index) else {
-        return Err(Error::Parquet {
-            error: crate::parquet::error::Error::ColumnCountMismatch {
-                expected: expected_columns,
-                actual: batch.columns().len(),
-            },
-        });
-    };
-    if source.data_type() != source_type {
-        return Err(Error::Parquet {
-            error: crate::parquet::error::Error::ColumnTypeMismatch {
-                index: source_index,
-                expected: source_type,
-                actual: source.data_type(),
-            },
-        });
-    }
-    // NULL を NULL パーティションへ分けるのは、値 transform の中で void 以外のときだけである。
-    // void transform は値によらずすべての行を 1 つのパーティションへ送る
-    let routes_nulls = !matches!(transform, PartitionTransform::Void);
-    let validity = source.validity();
-    // パーティションキーごとに行の位置を集める。行は元の順序のまま残す
-    let mut rows_by_partition: BTreeMap<PartitionKey, Vec<usize>> = BTreeMap::new();
-    let mut null_rows: Vec<usize> = Vec::new();
-    match source.values() {
-        crate::parquet::column::Values::Int64(values) => {
-            for (row, value) in values.iter().enumerate() {
-                if routes_nulls && !is_valid_row(validity, row) {
-                    null_rows.push(row);
-                    continue;
-                }
-                rows_by_partition
-                    .entry(partition_key_of_value(transform, *value))
-                    .or_default()
-                    .push(row);
-            }
-        }
-        crate::parquet::column::Values::String(values) => {
-            // String のカラムをソースにできるのは identity transform だけである。テーブルの
-            // 作成時に検証しているため、ここには来ない
-            if !transform.is_identity() {
-                return Err(Error::Parquet {
-                    error: crate::parquet::error::Error::ColumnTypeMismatch {
-                        index: source_index,
-                        expected: DataType::Int64,
-                        actual: source.data_type(),
-                    },
-                });
-            }
-            // 値ごとに行の位置を集める。値の複写は 1 パーティションにつき 1 回にする
-            let mut rows_by_value: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
-            for (row, value) in values.iter().enumerate() {
-                if routes_nulls && !is_valid_row(validity, row) {
-                    null_rows.push(row);
-                    continue;
-                }
-                rows_by_value.entry(value.as_str()).or_default().push(row);
-            }
-            for (value, rows) in rows_by_value {
-                rows_by_partition.insert(PartitionKey::StringIdentity(value.to_string()), rows);
-            }
-        }
-        _ => {
+    let expected_columns = schema.fields().len();
+    // ソースのカラムの数と型を先に確かめる。行ごとに確かめると、行の数だけ同じ判定を繰り返す
+    for field in spec.fields() {
+        let Some(source_index) = field.source_column() else {
+            continue;
+        };
+        let Some(source) = batch.columns().get(source_index) else {
+            return Err(Error::Parquet {
+                error: crate::parquet::error::Error::ColumnCountMismatch {
+                    expected: expected_columns,
+                    actual: batch.columns().len(),
+                },
+            });
+        };
+        let source_type = schema
+            .fields()
+            .get(source_index)
+            .expect("never fails: the partition source is a column of the table schema")
+            .data_type();
+        if source.data_type() != source_type {
             return Err(Error::Parquet {
                 error: crate::parquet::error::Error::ColumnTypeMismatch {
                     index: source_index,
@@ -561,8 +515,45 @@ fn partition_groups(
             });
         }
     }
-    if !null_rows.is_empty() {
-        rows_by_partition.insert(PartitionKey::Null, null_rows);
+    // 複合キーごとに行の位置を集める。行は元の順序のまま残す
+    let mut rows_by_partition: BTreeMap<PartitionKey, Vec<usize>> = BTreeMap::new();
+    for row in 0..batch.num_rows() {
+        let mut components = Vec::with_capacity(spec.fields().len());
+        for field in spec.fields() {
+            // 時間 transform のフィールドは、行の値によらず同じ開始時刻になる
+            if field.is_time() {
+                components.push(PartitionComponent::TimeWindow(partition_start_ms));
+                continue;
+            }
+            let source_index = field
+                .source_column()
+                .expect("never fails: a value transform has a source column");
+            let source = batch
+                .columns()
+                .get(source_index)
+                .expect("never fails: the source column was checked above");
+            // NULL の行を NULL のコンポーネントへ分けるのは、void 以外の値 transform だけである。
+            // void transform は値によらずすべての行を 1 つのコンポーネントへ送る
+            if !is_valid_row(source.validity(), row) {
+                components.push(if matches!(field.transform(), PartitionTransform::Void) {
+                    PartitionComponent::Void
+                } else {
+                    PartitionComponent::Null
+                });
+                continue;
+            }
+            components.push(partition_component_of_row(
+                field.transform(),
+                source_index,
+                source,
+                schema.fields()[source_index].data_type(),
+                row,
+            )?);
+        }
+        rows_by_partition
+            .entry(PartitionKey::new(components))
+            .or_default()
+            .push(row);
     }
     let mut groups = Vec::with_capacity(rows_by_partition.len());
     for (partition, rows) in rows_by_partition {
@@ -570,6 +561,44 @@ fn partition_groups(
         groups.push(PartitionGroup { partition, batch });
     }
     Ok(groups)
+}
+
+/// 1 行分の値を、パーティションキーのコンポーネントにする。
+///
+/// String のカラムをソースにできるのは identity transform だけである。テーブルの作成時に
+/// 検証しているが、直接 spec を組み立てた場合にもエンコーダーと同じエラーで拒否する。
+fn partition_component_of_row(
+    transform: PartitionTransform,
+    source_index: usize,
+    source: &crate::parquet::column::Column,
+    source_type: DataType,
+    row: usize,
+) -> Result<PartitionComponent, Error> {
+    match source.values() {
+        crate::parquet::column::Values::Int64(values) => {
+            Ok(partition_component_of_value(transform, values[row]))
+        }
+        crate::parquet::column::Values::String(values) => {
+            // String のカラムをソースにできるのは identity transform だけである
+            if !transform.is_identity() {
+                return Err(Error::Parquet {
+                    error: crate::parquet::error::Error::ColumnTypeMismatch {
+                        index: source_index,
+                        expected: DataType::Int64,
+                        actual: source.data_type(),
+                    },
+                });
+            }
+            Ok(PartitionComponent::StringIdentity(values[row].clone()))
+        }
+        _ => Err(Error::Parquet {
+            error: crate::parquet::error::Error::ColumnTypeMismatch {
+                index: source_index,
+                expected: source_type,
+                actual: source.data_type(),
+            },
+        }),
+    }
 }
 
 /// 行の値が NULL でないかどうかを返す。
@@ -681,9 +710,11 @@ impl Engine {
     /// 指定したパーティションの決め方でテーブルを作る。
     ///
     /// 保持期間は、[`EngineConfig::retention`] のテーブルごとの設定、またはストア全体の
-    /// 設定を使う。テーブルの作成時に保持期間を指定することはできない。値 transform
-    /// (`identity`、`bucket[N]`、`truncate[W]`、`void`) のパーティションは受け付けた時刻を
-    /// 持たないため、保持期間が適用されるテーブルとして作ることはできない。
+    /// 設定を使う。テーブルの作成時に保持期間を指定することはできない。保持期間を適用
+    /// できるのは、受け付けた時刻の時間 transform 1 フィールドだけの spec である。値
+    /// transform (`identity`、`bucket[N]`、`truncate[W]`、`void`) を含む spec と複数
+    /// フィールドの spec は、パーティションの開始時刻だけで期限を決められないため、
+    /// 保持期間が適用されるテーブルとして作ることはできない。
     ///
     /// 以下の場合はエラーを返す。
     ///
@@ -696,6 +727,8 @@ impl Engine {
     ///   [`Error::PartitionSourceNotIdentityType`])
     /// - 値 transform のパーティションに保持期間を適用しようとした
     ///   ([`Error::IdentityPartitionWithRetention`]、[`Error::ValuePartitionWithRetention`])
+    /// - 複数フィールドのパーティションに保持期間を適用しようとした
+    ///   ([`Error::CompositePartitionWithRetention`])
     /// - 復旧で見つけた同じテーブルのセグメントのパーティションの種類が、spec と違う
     ///   ([`Error::PartitionKindMismatch`])
     pub fn create_table_with_partition(
@@ -716,21 +749,31 @@ impl Engine {
         // 食い違ったまま書き込むと、リテンションやコンパクションの対象を誤る
         if self.sealed.iter().any(|segment| {
             segment.table == name
-                && !partition_key_matches_transform(&segment.partition, &partition, &schema)
+                && !partition_path::partition_matches_spec(&segment.partition, &partition, &schema)
         }) {
             return Err(Error::PartitionKindMismatch {
                 name: name.to_string(),
             });
         }
-        if !partition.transform().is_time() && self.retention_applies_to(name) {
-            return Err(if partition.transform().is_identity() {
+        // リテンションを適用できるのは、受け付けた時刻の時間 transform 1 フィールドだけの
+        // spec である。値 transform を含む spec と複数フィールドの spec は、パーティションの
+        // 開始時刻だけでは期限を決められないため受け付けない
+        if !partition.is_time() && self.retention_applies_to(name) {
+            return Err(if !partition.is_single_field() {
+                Error::CompositePartitionWithRetention {
+                    name: name.to_string(),
+                }
+            } else if partition.is_identity() {
                 Error::IdentityPartitionWithRetention {
                     name: name.to_string(),
                 }
             } else {
                 Error::ValuePartitionWithRetention {
                     name: name.to_string(),
-                    transform: partition.transform().name(),
+                    transform: partition
+                        .transform()
+                        .map(PartitionTransform::name)
+                        .unwrap_or_default(),
                 }
             });
         }
@@ -854,9 +897,11 @@ impl Engine {
     /// [`Engine::append`] と違い、追記先をロジカルウォールから決めず、アクティブ
     /// パーティションも切り替えない。指定したパーティションのセグメントが開いていれば
     /// そこへ追加し、開いていなければ新しいセグメントを開いて追加する。同じテーブルでも、
-    /// パーティションごとにセグメントを同時に開いたままにできる。行の値から追記先の
-    /// パーティションが決まる identity / bucket / truncate のパーティションを実装するための
-    /// 土台である。
+    /// パーティションごとにセグメントを同時に開いたままにできる。
+    ///
+    /// 追記先を明示できるのは、受け付けた時刻の時間 transform 1 フィールドだけの spec の
+    /// テーブルだけである。値 transform のフィールドと複数フィールドの spec では、追記先が
+    /// 行の値から決まるため、[`Error::ExplicitPartitionNotSupported`] を返す。
     ///
     /// 単調時計は進めない。行グループの経過時間は、最後に受け付けた単調時計の値から数える。
     ///
@@ -905,10 +950,10 @@ impl Engine {
                 limit: self.config.max_pending_io_bytes,
             });
         }
-        if self.tables[index].partition.uses_user_column() {
-            return self.append_user_column(index, table, input, target);
+        if self.tables[index].partition.is_time() {
+            return self.append_time(index, table, input, target);
         }
-        self.append_time(index, table, input, target)
+        self.append_composite(index, table, input, target)
     }
 
     /// 時間 transform のパーティションへ、バッチを追加する。
@@ -965,7 +1010,7 @@ impl Engine {
                 (partition_start_ms, self.monotonic_ms, false)
             }
         };
-        let partition = PartitionKey::TimeWindow(partition_start_ms);
+        let partition = PartitionKey::time(partition_start_ms);
         let row_group_target_bytes = self.config.row_group_target_bytes;
         let num_rows = input.num_rows();
 
@@ -1055,19 +1100,22 @@ impl Engine {
         Ok(())
     }
 
-    /// 値 transform のパーティションへ、バッチを追加する。
+    /// 複数フィールドのパーティションへ、バッチを追加する。
     ///
-    /// ソースのカラムの値に transform を適用し、結果ごとにバッチを分割して、結果ごとの
-    /// セグメントへ追加する。identity transform では Int64 の値と String の値のどちらも
-    /// パーティションのキーになり、String では値ごとに `p/s_<base64url>/` のセグメントへ
-    /// 分かれる。ソースのカラムが NULL の行は 1 つの `p/null/` のセグメントへまとめる
-    /// (void transform だけは NULL でない行と同じ `p/void/` へ送る)。結果ごとにセグメントを
-    /// 開いたままにするため、アクティブパーティションのローテーションは使わない。セグメントの
-    /// ローテーションは、サイズとコミットだけで行う。
+    /// 行ごとに、各フィールドの transform の結果を並べた複合キーを計算し、複合キーごとに
+    /// バッチを分割して、複合キーごとのセグメントへ追加する。時間 transform のフィールドが
+    /// あれば、そのコンポーネントはロジカルウォールから決まる。identity transform では Int64 の
+    /// 値と String の値のどちらもコンポーネントになり、String では値ごとに
+    /// `p/.../s_<base64url>` のセグメントへ分かれる。値 transform のソースのカラムが NULL の
+    /// 行は、そのフィールドを `null` のコンポーネントにする (void transform だけは NULL の行も
+    /// 同じコンポーネントへ送る)。複合キーごとにセグメントを開いたままにするため、アクティブ
+    /// パーティションのローテーションでは確定しない。時間 transform のフィールドがある場合は、
+    /// アクティブパーティションが切り替わった時点で、前の時間コンポーネントを持つセグメントを
+    /// 確定へ進める。セグメントのローテーションは、サイズとコミットでも行う。
     ///
     /// 状態を変える前に、分割したすべてのバッチを検証する。1 つでも検証に失敗した場合は、
     /// 時計もセグメントも変えない。
-    fn append_user_column(
+    fn append_composite(
         &mut self,
         index: usize,
         table: TableId,
@@ -1085,27 +1133,25 @@ impl Engine {
                 now_ms: monotonic_ms,
             });
         }
-        let transform = self.tables[index].partition.transform();
-        let source_index = self.tables[index]
-            .partition
-            .source_column()
-            .expect("never fails: a value transform partition has a source column");
-        let source_type = self.tables[index].schema.fields()[source_index].data_type();
-        let schema = storage_schema(&self.tables[index].schema);
-        let groups = partition_groups(
-            input.batch(),
-            transform,
-            source_index,
-            source_type,
-            self.tables[index].schema.fields().len(),
-        )?;
-
         // 追記後のロジカルウォールから、合成の開始時刻を決める。値 transform の
-        // パーティションは時刻で分けないが、データファイルの合成カラムには受け付けた時刻を書く
+        // フィールドだけの spec は時刻で分けないが、データファイルの合成カラムには受け付けた
+        // 時刻を書く。時間 transform のフィールドがある場合は、この時刻がそのコンポーネントに
+        // なる
         let elapsed_ms = monotonic_ms - self.monotonic_ms;
         let next_logical_wall_ms = self.logical_wall_ms.saturating_add(elapsed_ms);
         let received_partition_start_ms =
             active_partition_start(next_logical_wall_ms, self.config.partition_ms);
+        // 時間 transform のフィールドがある場合、アクティブパーティションが切り替わると
+        // 前の時間コンポーネントを持つセグメントを確定へ進める
+        let rotates = self.tables[index].partition.time_field_count() == 1
+            && received_partition_start_ms > self.active_partition_start_ms;
+        let schema = storage_schema(&self.tables[index].schema);
+        let groups = partition_groups(
+            input.batch(),
+            &self.tables[index].partition,
+            &self.tables[index].schema,
+            received_partition_start_ms,
+        )?;
         let row_group_target_bytes = self.config.row_group_target_bytes;
 
         // 行のないバッチはセグメントを開かないが、スキーマの検証だけは同じように行う
@@ -1167,6 +1213,9 @@ impl Engine {
 
         // ここから先は、検証で失敗しない
         self.record_monotonic(monotonic_ms);
+        if rotates {
+            self.roll_partitions(received_partition_start_ms);
+        }
         for (group, sequence) in groups.into_iter().zip(sequences) {
             let rows = group.batch.num_rows();
             match sequence {
@@ -1444,9 +1493,11 @@ impl Engine {
 
     /// ロジカルウォールが進んだ先のパーティションへ切り替える。
     ///
-    /// アクティブパーティションのセグメントだけを確定へ進めてから、アクティブ
-    /// パーティションを変える。ほかのパーティションのセグメントは開いたまま残す。
-    /// 次に開くセグメントの連番は、パーティションとテーブルごとに記録してある。
+    /// 前のアクティブパーティションの時間コンポーネントを持つセグメントだけを確定へ進めて
+    /// から、アクティブパーティションを変える。複数フィールドの spec でも、時間 transform の
+    /// コンポーネントが前の開始時刻であるセグメントを対象にする。ほかのパーティションの
+    /// セグメントは開いたまま残す。次に開くセグメントの連番は、パーティションとテーブルごとに
+    /// 記録してある。
     ///
     /// `next_active_partition_start_ms` が現在のアクティブパーティション以下なら何もしない。
     fn roll_partitions(&mut self, next_active_partition_start_ms: u64) {
@@ -1455,11 +1506,16 @@ impl Engine {
         }
         let active_partition_start_ms = self.active_partition_start_ms;
         for index in 0..self.tables.len() {
-            let key = self.tables[index]
+            // 借りたままにすると、確定へ進める間にテーブルの状態を変えられない
+            let sealed: Vec<SegmentKey> = self.tables[index]
                 .open
-                .get(&PartitionKey::TimeWindow(active_partition_start_ms))
-                .cloned();
-            if let Some(key) = key {
+                .iter()
+                .filter(|(partition, _)| {
+                    partition.time_component() == Some(active_partition_start_ms)
+                })
+                .map(|(_, key)| key.clone())
+                .collect();
+            for key in sealed {
                 self.seal_segment(key);
             }
         }
@@ -1620,7 +1676,7 @@ impl Engine {
             let segment_age_ms = now_ms.saturating_sub(segment.opened_at_ms);
             let row_group_age_ms = now_ms.saturating_sub(*row_group_started_at_ms);
 
-            if key.partition == PartitionKey::TimeWindow(active_partition_start_ms)
+            if key.partition.time_component() == Some(active_partition_start_ms)
                 && segment_age_ms >= self.config.segment_interval_ms
             {
                 self.seal_segment(key);
@@ -1719,7 +1775,7 @@ impl Engine {
         for ((partition_start_ms, table), drop) in expired {
             // 連番の記録は、パーティションをドロップしたら参照しないため取り除く
             if let Some(sequences) = self.next_sequences.get_mut(&table) {
-                sequences.remove(&PartitionKey::TimeWindow(partition_start_ms));
+                sequences.remove(&PartitionKey::time(partition_start_ms));
             }
             self.pending_drops.push_back(drop);
         }
@@ -1752,7 +1808,7 @@ impl Engine {
         };
         let path = partition_path::partition_directory(
             &drop.table,
-            &PartitionKey::TimeWindow(drop.partition_start_ms),
+            &PartitionKey::time(drop.partition_start_ms),
         );
         let operation = self.new_operation(OperationKind::DeleteDirectory, 0);
         self.in_flight_drop = Some((operation.get(), drop));

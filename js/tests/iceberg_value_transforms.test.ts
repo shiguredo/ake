@@ -133,6 +133,8 @@ function snapshotOf(storage: MemoryStorage, written: ReturnType<EngineRunner["se
       table: segment.table,
       partitionMs: segment.partitionMs,
       partitionStartMs: segment.partitionStartMs,
+      partitionIsTime: segment.partitionIsTime,
+      partitionName: segment.path.split("/").at(-2) ?? "",
       sequence: segment.sequence,
       lastSequence: segment.lastSequence,
       bytes: segment.bytes,
@@ -223,11 +225,13 @@ test("bucket transform は値ごとのパスでセグメントを書き、partit
 
     // metadata.json の partition spec は、ソースの field ID と bucket[16] になる
     const spec = partitionSpecOfMetadata(record.metadataBytes);
-    assert.deepEqual(spec, {
-      sourceId: 1,
-      name: "kind_bucket",
-      transform: "bucket[16]",
-    });
+    assert.deepEqual(spec, [
+      {
+        sourceId: 1,
+        name: "kind_bucket",
+        transform: "bucket[16]",
+      },
+    ]);
     assert.deepEqual(expectedPartitionSpec(partition, FIELDS), spec);
   } finally {
     await runner.close();
@@ -274,11 +278,13 @@ test("truncate transform は負の値を切り捨てたパスでセグメント�
     });
     const record = toIcebergCatalogRecord(built);
     const spec = partitionSpecOfMetadata(record.metadataBytes);
-    assert.deepEqual(spec, {
-      sourceId: 1,
-      name: "kind_trunc",
-      transform: "truncate[10]",
-    });
+    assert.deepEqual(spec, [
+      {
+        sourceId: 1,
+        name: "kind_trunc",
+        transform: "truncate[10]",
+      },
+    ]);
     assert.deepEqual(expectedPartitionSpec(partition, FIELDS), spec);
   } finally {
     await runner.close();
@@ -315,11 +321,13 @@ test("void transform はすべての行を 1 つのパーティションへ書�
     });
     const record = toIcebergCatalogRecord(built);
     const spec = partitionSpecOfMetadata(record.metadataBytes);
-    assert.deepEqual(spec, {
-      sourceId: 1,
-      name: "kind_void",
-      transform: "void",
-    });
+    assert.deepEqual(spec, [
+      {
+        sourceId: 1,
+        name: "kind_void",
+        transform: "void",
+      },
+    ]);
     assert.deepEqual(expectedPartitionSpec(partition, FIELDS), spec);
   } finally {
     await runner.close();
@@ -365,18 +373,15 @@ test("値 transform のパーティションを、負の値も含めてパスか
 });
 
 test("値 transform の指定は、正の整数のパラメータと Int64 のカラムに限る", () => {
-  assert.deepEqual(normalizePartition({ column: "kind", transform: "bucket[16]" }), {
-    column: "kind",
-    transform: "bucket[16]",
-  });
-  assert.deepEqual(normalizePartition({ column: "kind", transform: "truncate[8]" }), {
-    column: "kind",
-    transform: "truncate[8]",
-  });
-  assert.deepEqual(normalizePartition({ column: "kind", transform: "void" }), {
-    column: "kind",
-    transform: "void",
-  });
+  assert.deepEqual(normalizePartition({ column: "kind", transform: "bucket[16]" }), [
+    { column: "kind", transform: "bucket[16]" },
+  ]);
+  assert.deepEqual(normalizePartition({ column: "kind", transform: "truncate[8]" }), [
+    { column: "kind", transform: "truncate[8]" },
+  ]);
+  assert.deepEqual(normalizePartition({ column: "kind", transform: "void" }), [
+    { column: "kind", transform: "void" },
+  ]);
   assert.equal(partitionFieldName({ column: "kind", transform: "identity" }), "kind");
   assert.equal(partitionFieldName({ column: "kind", transform: "bucket[16]" }), "kind_bucket");
   assert.equal(partitionFieldName({ column: "kind", transform: "truncate[8]" }), "kind_trunc");

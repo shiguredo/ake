@@ -104,6 +104,8 @@ function snapshotOf(storage: MemoryStorage, written: ReturnType<EngineRunner["se
       table: segment.table,
       partitionMs: segment.partitionMs,
       partitionStartMs: segment.partitionStartMs,
+      partitionIsTime: segment.partitionIsTime,
+      partitionName: segment.path.split("/").at(-2) ?? "",
       sequence: segment.sequence,
       lastSequence: segment.lastSequence,
       bytes: segment.bytes,
@@ -179,7 +181,7 @@ test("identity transform は値ごとのパスと連番でセグメントを書�
 
     // metadata.json の partition spec は、ソースの field ID (kind は先頭なので 1) と identity
     const spec = partitionSpecOfMetadata(record.metadataBytes);
-    assert.deepEqual(spec, { sourceId: 1, name: "kind", transform: "identity" });
+    assert.deepEqual(spec, [{ sourceId: 1, name: "kind", transform: "identity" }]);
     assert.deepEqual(expectedPartitionSpec(PARTITION, FIELDS), spec);
   } finally {
     await runner.close();
@@ -236,9 +238,9 @@ test("identity transform のパーティションを、負の値も含めてパ�
 });
 
 test("パーティションの指定は、identity のソースを Int64 のカラムに限る", () => {
-  assert.deepEqual(normalizePartition(), { transform: "hour" });
-  assert.deepEqual(normalizePartition("day"), { transform: "day" });
-  assert.deepEqual(normalizePartition(PARTITION), PARTITION);
+  assert.deepEqual(normalizePartition(), [{ transform: "hour" }]);
+  assert.deepEqual(normalizePartition("day"), [{ transform: "day" }]);
+  assert.deepEqual(normalizePartition(PARTITION), [PARTITION]);
   // 時間 transform にカラムは指定できない
   assert.throws(() => {
     validatePartition({ column: "kind", transform: "day" }, FIELDS);

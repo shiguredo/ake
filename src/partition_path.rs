@@ -9,14 +9,20 @@
 //! (`bucket_3`)、truncate transform は `trunc_` に続く 16 桁の 16 進表記
 //! (`trunc_fffffffffffffff6`)、void transform は `void`、値 transform のソースが NULL で
 //! ある行のパーティションは `null` である。
+//!
+//! 複数フィールドの spec では、各フィールドのコンポーネントの名前を `.` で結合する。
+//! 時間 transform のコンポーネントには `t` の接頭辞を付け、コンポーネントの種類を
+//! 明示する (`t3600000.s_YWJj`、`i64_0000000000000001.null`)。どのコンポーネントの表現も
+//! `.` を含まないため、名前からコンポーネントを一意に切り分けられる。
+//!
 //! パスは不透明な保存形式であり、時間 transform のパーティションの幅はパスに含めない。
 //! 幅はストアの設定 (`partition_ms`) から取る。Iceberg の読み手は manifest を使うため、
 //! パスの形には依存しない。
 use alloc::format;
-use alloc::string::String;
-use alloc::string::ToString;
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
 
-use crate::partition::PartitionKey;
+use crate::partition::{COMPONENT_SEPARATOR, PartitionComponent, PartitionKey, PartitionSpec};
 
 /// すべてのテーブルを置くディレクトリの名前。
 const TABLES_DIRECTORY: &str = "tables";
@@ -59,6 +65,11 @@ const INCOMPLETE_SUFFIX: &str = ".tmp";
 
 /// テーブル名として使える最大の長さ (バイト)。
 const MAX_NAME_LEN: usize = 64;
+
+/// パーティションのフィールドの最大の数。
+///
+/// 保存パスから解釈するコンポーネントの数を制限し、異常に長い名前を弾く。
+pub(crate) const MAX_PARTITION_FIELDS: usize = 32;
 
 /// セグメントのパスを解釈した結果。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -125,7 +136,7 @@ fn parse_identity_value(component: &str) -> Option<i64> {
     let value = u64::from_str_radix(digits, 16).ok()?;
     let value = value as i64;
     // 正規の表現だけを受け付ける
-    if PartitionKey::Identity(value).directory_name() != component {
+    if PartitionComponent::Identity(value).directory_name(false) != component {
         return None;
     }
     Some(value)
@@ -147,7 +158,7 @@ fn parse_truncated_value(component: &str) -> Option<i64> {
     let value = u64::from_str_radix(digits, 16).ok()?;
     let value = value as i64;
     // 正規の表現だけを受け付ける
-    if PartitionKey::Truncated(value).directory_name() != component {
+    if PartitionComponent::Truncated(value).directory_name(false) != component {
         return None;
     }
     Some(value)
@@ -164,7 +175,7 @@ fn parse_string_identity_value(component: &str) -> Option<String> {
     // 復号したバイト列が UTF-8 でなければ、元の String の値にならない
     let value = core::str::from_utf8(&bytes).ok()?;
     // 書き出した名前と一致する場合だけ受け付ける。空文字列も受け付ける
-    if PartitionKey::StringIdentity(value.to_string()).directory_name() != component {
+    if PartitionComponent::StringIdentity(value.to_string()).directory_name(false) != component {
         return None;
     }
     Some(value.to_string())
@@ -184,27 +195,66 @@ fn parse_bucket_value(component: &str) -> Option<u32> {
     digits.parse().ok()
 }
 
+/// パーティションのコンポーネントの名前を、1 つのコンポーネントとして解釈する。
+///
+/// `typed_time` は、時間 transform のコンポーネントに `t` の接頭辞が付いているかどうかで
+/// ある。複合キーでは付いており、単一フィールドでは付いていない。解釈した結果を書き出した
+/// 名前と一致させ、正規の表現だけを受け付ける。
+fn parse_component(component: &str, typed_time: bool) -> Option<PartitionComponent> {
+    let parsed = if component == VOID_COMPONENT {
+        PartitionComponent::Void
+    } else if component == NULL_COMPONENT {
+        PartitionComponent::Null
+    } else if let Some(value) = parse_bucket_value(component) {
+        PartitionComponent::Bucket(value)
+    } else if let Some(value) = parse_truncated_value(component) {
+        PartitionComponent::Truncated(value)
+    } else if let Some(value) = parse_identity_value(component) {
+        PartitionComponent::Identity(value)
+    } else if let Some(value) = parse_string_identity_value(component) {
+        PartitionComponent::StringIdentity(value)
+    } else if typed_time {
+        let value = parse_canonical_number(component.strip_prefix('t')?)?;
+        PartitionComponent::TimeWindow(value)
+    } else {
+        // 単一フィールドでは、時間 transform のコンポーネントに接頭辞を付けない。
+        // `t` で始まる名前を受け付けると、同じ値の別の表現が 2 つできてしまう
+        if component.starts_with('t') {
+            return None;
+        }
+        PartitionComponent::TimeWindow(parse_canonical_number(component)?)
+    };
+    // 書き出した名前と一致する場合だけ受け付ける
+    if parsed.directory_name(typed_time) != component {
+        return None;
+    }
+    Some(parsed)
+}
+
 /// パーティションのディレクトリ名を、パーティションキーとして解釈する。
-fn parse_partition_key(component: &str) -> Option<PartitionKey> {
-    if component == VOID_COMPONENT {
-        return Some(PartitionKey::Void);
+///
+/// 複合キーは型付きのコンポーネントを `.` で結合した名前であり、単一フィールドのキーは
+/// 接頭辞の無い時間 transform のコンポーネントを含み得る。`.` を含む名前と含まない名前で
+/// 解釈を分け、どちらの表現も一意に戻せるようにする。
+fn parse_partition_key(name: &str) -> Option<PartitionKey> {
+    if name.contains(COMPONENT_SEPARATOR) {
+        let mut components = Vec::new();
+        for component in name.split(COMPONENT_SEPARATOR) {
+            // 空のコンポーネントを含む名前は、書き出した名前と一致しない
+            if component.is_empty() || components.len() >= MAX_PARTITION_FIELDS {
+                return None;
+            }
+            components.push(parse_component(component, true)?);
+        }
+        // 区切りを含む以上、コンポーネントは 2 つ以上ある
+        debug_assert!(
+            components.len() >= 2,
+            "never happens: the name has a separator"
+        );
+        Some(PartitionKey::new(components))
+    } else {
+        Some(PartitionKey::single(parse_component(name, false)?))
     }
-    if component == NULL_COMPONENT {
-        return Some(PartitionKey::Null);
-    }
-    if let Some(value) = parse_bucket_value(component) {
-        return Some(PartitionKey::Bucket(value));
-    }
-    if let Some(value) = parse_truncated_value(component) {
-        return Some(PartitionKey::Truncated(value));
-    }
-    if let Some(value) = parse_identity_value(component) {
-        return Some(PartitionKey::Identity(value));
-    }
-    if let Some(value) = parse_string_identity_value(component) {
-        return Some(PartitionKey::StringIdentity(value));
-    }
-    parse_canonical_number(component).map(PartitionKey::TimeWindow)
 }
 
 /// パーティションのディレクトリのパスを返す。
@@ -358,29 +408,92 @@ pub(crate) fn parse_segment_path(path: &str) -> Option<ParsedSegmentPath<'_>> {
     })
 }
 
+/// 復旧で見つけたパーティションキーが、テーブルの spec と矛盾しないかどうかを返す。
+///
+/// コンポーネントの数を spec のフィールドの数と比べ、コンポーネントの種類を各フィールドの
+/// transform と比べる。食い違ったまま書き込むと、コンパクションの対象を誤ったり、
+/// パーティションの値を読み違えたりするため、復旧の時点で確かめる。
+///
+/// ソースのカラムの型は `schema` から取る。identity transform の Int64 と String は、
+/// この型で区別する。
+pub(crate) fn partition_matches_spec(
+    partition: &PartitionKey,
+    spec: &PartitionSpec,
+    schema: &crate::parquet::schema::Schema,
+) -> bool {
+    let components = partition.components();
+    if components.len() != spec.fields().len() {
+        return false;
+    }
+    components
+        .iter()
+        .zip(spec.fields())
+        .all(|(component, field)| match (component, field.transform()) {
+            (_, transform) if transform.is_time() => {
+                matches!(component, PartitionComponent::TimeWindow(_))
+            }
+            (PartitionComponent::Identity(_), transform) if transform.is_identity() => {
+                source_type(schema, field) == Some(crate::parquet::schema::DataType::Int64)
+            }
+            (PartitionComponent::StringIdentity(_), transform) if transform.is_identity() => {
+                source_type(schema, field) == Some(crate::parquet::schema::DataType::String)
+            }
+            (
+                PartitionComponent::Bucket(_),
+                crate::iceberg::schema::PartitionTransform::Bucket(_),
+            ) => true,
+            (
+                PartitionComponent::Truncated(_),
+                crate::iceberg::schema::PartitionTransform::Truncate(_),
+            ) => true,
+            (PartitionComponent::Void, crate::iceberg::schema::PartitionTransform::Void) => true,
+            // NULL のコンポーネントは、NULL を取り得る値 transform のキーである
+            (PartitionComponent::Null, transform) => matches!(
+                transform,
+                crate::iceberg::schema::PartitionTransform::Identity
+                    | crate::iceberg::schema::PartitionTransform::Bucket(_)
+                    | crate::iceberg::schema::PartitionTransform::Truncate(_)
+            ),
+            _ => false,
+        })
+}
+
+/// パーティションのフィールドのソースのカラムの型を返す。時間 transform では `None` を返す。
+fn source_type(
+    schema: &crate::parquet::schema::Schema,
+    field: &crate::partition::PartitionField,
+) -> Option<crate::parquet::schema::DataType> {
+    let index = field.source_column()?;
+    schema.fields().get(index).map(|field| field.data_type())
+}
+
 #[cfg(test)]
 mod tests {
     use alloc::format;
     use alloc::string::String;
     use alloc::string::ToString;
+    use alloc::vec;
 
     use super::{
-        compacted_segment_path, incomplete_compacted_segment_path, incomplete_segment_path,
-        is_legacy_path, parse_segment_path, partition_directory, segment_path,
+        MAX_PARTITION_FIELDS, compacted_segment_path, incomplete_compacted_segment_path,
+        incomplete_segment_path, is_legacy_path, parse_segment_path, partition_directory,
+        partition_matches_spec, segment_path,
     };
-    use crate::partition::PartitionKey;
+    use crate::iceberg::schema::PartitionTransform;
+    use crate::parquet::schema::DataType;
+    use crate::partition::{PartitionComponent, PartitionField, PartitionKey, PartitionSpec};
 
     #[test]
     fn segment_path_round_trip() {
-        let path = segment_path("rtc_stats", &PartitionKey::TimeWindow(0), 3);
+        let path = segment_path("rtc_stats", &PartitionKey::time(0), 3);
         assert_eq!(path, "tables/rtc_stats/p/0/000003.parquet");
         assert_eq!(
-            partition_directory("rtc_stats", &PartitionKey::TimeWindow(0)),
+            partition_directory("rtc_stats", &PartitionKey::time(0)),
             "tables/rtc_stats/p/0"
         );
         let parsed = parse_segment_path(&path).expect("セグメントとして解釈できる");
         assert_eq!(parsed.table, "rtc_stats");
-        assert_eq!(parsed.partition, PartitionKey::TimeWindow(0));
+        assert_eq!(parsed.partition, PartitionKey::time(0));
         assert_eq!(parsed.sequence, 3);
         assert_eq!(parsed.last_sequence, 3);
         assert!(!parsed.incomplete);
@@ -388,7 +501,7 @@ mod tests {
 
     #[test]
     fn range_and_incomplete_paths_round_trip() {
-        let partition = PartitionKey::TimeWindow(2_000);
+        let partition = PartitionKey::time(2_000);
         let path = incomplete_compacted_segment_path("rtc_stats", &partition, 3, 5);
         assert_eq!(path, "tables/rtc_stats/p/2000/000003-000005.parquet.tmp");
         let parsed = parse_segment_path(&path).expect("セグメントとして解釈できる");
@@ -417,7 +530,7 @@ mod tests {
             (i64::MIN, "i64_8000000000000000"),
             (i64::MAX, "i64_7fffffffffffffff"),
         ] {
-            let partition = PartitionKey::Identity(value);
+            let partition = PartitionKey::identity(value);
             assert_eq!(
                 partition_directory("events", &partition),
                 format!("tables/events/p/{component}")
@@ -435,15 +548,15 @@ mod tests {
     #[test]
     fn value_partition_paths_round_trip() {
         for (partition, component) in [
-            (PartitionKey::Bucket(0), "bucket_0"),
-            (PartitionKey::Bucket(3), "bucket_3"),
-            (PartitionKey::Bucket(u32::MAX), "bucket_4294967295"),
-            (PartitionKey::Truncated(0), "trunc_0000000000000000"),
-            (PartitionKey::Truncated(-10), "trunc_fffffffffffffff6"),
-            (PartitionKey::Truncated(i64::MIN), "trunc_8000000000000000"),
-            (PartitionKey::Truncated(i64::MAX), "trunc_7fffffffffffffff"),
-            (PartitionKey::Void, "void"),
-            (PartitionKey::Null, "null"),
+            (PartitionKey::bucket(0), "bucket_0"),
+            (PartitionKey::bucket(3), "bucket_3"),
+            (PartitionKey::bucket(u32::MAX), "bucket_4294967295"),
+            (PartitionKey::truncated(0), "trunc_0000000000000000"),
+            (PartitionKey::truncated(-10), "trunc_fffffffffffffff6"),
+            (PartitionKey::truncated(i64::MIN), "trunc_8000000000000000"),
+            (PartitionKey::truncated(i64::MAX), "trunc_7fffffffffffffff"),
+            (PartitionKey::void(), "void"),
+            (PartitionKey::null(), "null"),
         ] {
             assert_eq!(
                 partition_directory("events", &partition),
@@ -476,7 +589,7 @@ mod tests {
                 "s_eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eA",
             ),
         ] {
-            let partition = PartitionKey::StringIdentity(value.to_string());
+            let partition = PartitionKey::string_identity(value.to_string());
             assert_eq!(
                 partition_directory("events", &partition),
                 format!("tables/events/p/{component}")
@@ -516,8 +629,162 @@ mod tests {
             parse_segment_path("tables/events/p/s_/000000.parquet").expect("空文字列として読める");
         assert_eq!(
             parsed.partition,
-            PartitionKey::StringIdentity(String::new())
+            PartitionKey::string_identity(String::new())
         );
+    }
+
+    /// 複数フィールドのパーティションは、型付きのコンポーネントの並びとして往復する。
+    #[test]
+    fn composite_paths_round_trip() {
+        for (partition, component) in [
+            (
+                PartitionKey::new(vec![
+                    PartitionComponent::TimeWindow(3_600_000),
+                    PartitionComponent::StringIdentity(String::from("abc")),
+                ]),
+                "t3600000.s_YWJj",
+            ),
+            (
+                PartitionKey::new(vec![
+                    PartitionComponent::Identity(1),
+                    PartitionComponent::Null,
+                ]),
+                "i64_0000000000000001.null",
+            ),
+            (
+                PartitionKey::new(vec![
+                    PartitionComponent::TimeWindow(0),
+                    PartitionComponent::Bucket(3),
+                ]),
+                "t0.bucket_3",
+            ),
+            (
+                PartitionKey::new(vec![
+                    PartitionComponent::Truncated(-10),
+                    PartitionComponent::Void,
+                ]),
+                "trunc_fffffffffffffff6.void",
+            ),
+            (
+                PartitionKey::new(vec![
+                    PartitionComponent::StringIdentity(String::new()),
+                    PartitionComponent::StringIdentity(String::from("あ")),
+                ]),
+                "s_.s_44GC",
+            ),
+        ] {
+            assert_eq!(
+                partition_directory("events", &partition),
+                format!("tables/events/p/{component}")
+            );
+            let path = segment_path("events", &partition, 6);
+            assert_eq!(path, format!("tables/events/p/{component}/000006.parquet"));
+            let parsed = parse_segment_path(&path).expect("セグメントとして解釈できる");
+            assert_eq!(parsed.partition, partition);
+            assert_eq!(parsed.table, "events");
+            assert_eq!(parsed.sequence, 6);
+        }
+    }
+
+    /// 複合パーティションの、不正なコンポーネントの組み合わせを拒否する。
+    #[test]
+    fn invalid_composite_components_are_rejected() {
+        for component in [
+            // 先頭と末尾の区切りは、空のコンポーネントになる
+            ".t0",
+            "t0.",
+            "t0..bucket_1",
+            // 複合キーの時間 transform のコンポーネントには、接頭辞が必要である
+            "0.bucket_1",
+            // 単一フィールドの時間 transform の接頭辞は付けない
+            "t0",
+            // 大文字を受け付けない
+            "T0.bucket_1",
+            // bucket の値は先頭に 0 を付けない
+            "t0.bucket_01",
+            // 未知のコンポーネント
+            "t0.unknown",
+            // 区切りだけの名前
+            ".",
+            // コンポーネントの数が上限を超える
+            "t0.t0.t0.t0.t0.t0.t0.t0.t0.t0.t0.t0.t0.t0.t0.t0.t0.t0.t0.t0.t0.t0.t0.t0.t0.t0.t0.t0.t0.t0.t0.t0.t0",
+        ] {
+            let path = format!("tables/events/p/{component}/000000.parquet");
+            assert!(
+                parse_segment_path(&path).is_none(),
+                "不正な名前を受け入れた: component={component}"
+            );
+        }
+        // 上限ちょうどの数は受け付ける
+        let components = vec!["t0"; MAX_PARTITION_FIELDS].join(".");
+        assert!(
+            parse_segment_path(&format!("tables/events/p/{components}/000000.parquet")).is_some(),
+            "上限ちょうどのコンポーネント数を拒否した"
+        );
+    }
+
+    /// 復旧で見つけたパーティションのコンポーネントは、spec のフィールドと突き合わせる。
+    #[test]
+    fn recovery_checks_the_components_against_the_spec() {
+        let spec = PartitionSpec::new(vec![
+            PartitionField::time(PartitionTransform::Hour),
+            PartitionField::user_column(1, PartitionTransform::Identity),
+        ]);
+        let schema = crate::parquet::schema::Schema::new(vec![
+            crate::parquet::schema::Field::new("id", DataType::Int64),
+            crate::parquet::schema::Field::new("kind", DataType::String),
+        ])
+        .expect("テストのスキーマは正しい");
+        // String の identity transform のフィールドには、String のコンポーネントが対応する
+        assert!(partition_matches_spec(
+            &PartitionKey::new(vec![
+                PartitionComponent::TimeWindow(0),
+                PartitionComponent::StringIdentity(String::from("abc")),
+            ]),
+            &spec,
+            &schema
+        ));
+        // NULL のコンポーネントは、どの値 transform のフィールドにも対応する
+        assert!(partition_matches_spec(
+            &PartitionKey::new(vec![
+                PartitionComponent::TimeWindow(0),
+                PartitionComponent::Null,
+            ]),
+            &spec,
+            &schema
+        ));
+        // コンポーネントの数が違えば拒否する
+        assert!(!partition_matches_spec(
+            &PartitionKey::time(0),
+            &spec,
+            &schema
+        ));
+        // コンポーネントの種類がフィールドの transform と違えば拒否する
+        assert!(!partition_matches_spec(
+            &PartitionKey::new(vec![
+                PartitionComponent::Identity(1),
+                PartitionComponent::StringIdentity(String::from("abc")),
+            ]),
+            &spec,
+            &schema
+        ));
+        // Int64 のidentity transform のフィールドに String のコンポーネントは対応しない
+        let int_spec = PartitionSpec::new(vec![
+            PartitionField::time(PartitionTransform::Hour),
+            PartitionField::user_column(1, PartitionTransform::Identity),
+        ]);
+        assert!(!partition_matches_spec(
+            &PartitionKey::new(vec![
+                PartitionComponent::TimeWindow(0),
+                PartitionComponent::StringIdentity(String::from("abc")),
+            ]),
+            &int_spec,
+            &crate::parquet::schema::Schema::new(vec![
+                crate::parquet::schema::Field::new("id", DataType::Int64),
+                crate::parquet::schema::Field::new("kind", DataType::Int64),
+            ])
+            .expect("テストのスキーマは正しい")
+        ));
     }
 
     #[test]
@@ -587,9 +854,9 @@ mod tests {
         // NULL パーティションは `null` であり、void とは別のパーティションとして読む
         let null = parse_segment_path("tables/rtc_stats/p/null/000000.parquet")
             .expect("NULL パーティションとして読める");
-        assert_eq!(null.partition, PartitionKey::Null);
+        assert_eq!(null.partition, PartitionKey::null());
         // 時間 transform の開始時刻として `null` を読むことはない
-        assert_ne!(null.partition, PartitionKey::TimeWindow(0));
+        assert_ne!(null.partition, PartitionKey::time(0));
         assert!(parse_segment_path("tables/rtc_stats/p/Null/000000.parquet").is_none());
         assert!(parse_segment_path("tables/rtc_stats/p/null_/000000.parquet").is_none());
         assert!(parse_segment_path("tables/rtc_stats/p/0/000000.parquet/extra").is_none());

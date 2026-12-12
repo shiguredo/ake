@@ -142,6 +142,8 @@ function snapshotOf(storage: MemoryStorage, written: ReturnType<EngineRunner["se
       table: segment.table,
       partitionMs: segment.partitionMs,
       partitionStartMs: segment.partitionStartMs,
+      partitionIsTime: segment.partitionIsTime,
+      partitionName: segment.path.split("/").at(-2) ?? "",
       sequence: segment.sequence,
       lastSequence: segment.lastSequence,
       bytes: segment.bytes,
@@ -389,7 +391,7 @@ test("NULL パーティションを含むテーブルのメタデータを組み
     );
     // partition spec は、ソースのカラムと identity transform になる
     const spec = partitionSpecOfMetadata(record.metadataBytes);
-    assert.deepEqual(spec, { sourceId: 1, name: "kind", transform: "identity" });
+    assert.deepEqual(spec, [{ sourceId: 1, name: "kind", transform: "identity" }]);
     assert.deepEqual(expectedPartitionSpec(partition, FIELDS), spec);
   } finally {
     await runner.close();

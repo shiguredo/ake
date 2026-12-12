@@ -7,12 +7,13 @@
 //! スキーマの内容が変わると schema ID も変わる。仕様はバージョン付きだが、将来変更される
 //! 可能性はある。
 //!
-//! パーティションは、受け付けた時刻の開始位置を持つ `_ake_partition_start` の時間 transform
-//! (`year`、`month`、`hour`、`day`) か、ユーザーのカラムを使う値 transform (`identity`、
-//! `bucket[N]`、`truncate[W]`、`void`) である。identity transform のソースは Int64 か
-//! String のカラムであり、ほかの値 transform のソースは Int64 のカラムである。ユーザーの
-//! カラムの後ろに、パーティション用のカラムを 1 つ足す。値 transform でもこのカラムは残す。
-//! データファイルの形をパーティションの種類によらず同じにするためである。
+//! パーティションのフィールドは、受け付けた時刻の開始位置を持つ `_ake_partition_start` の
+//! 時間 transform (`year`、`month`、`hour`、`day`) か、ユーザーのカラムを使う値 transform
+//! (`identity`、`bucket[N]`、`truncate[W]`、`void`) である。1 つ以上のフィールドを並べた
+//! partition spec を作り、フィールドの field ID は 1000 から連番で振る。identity transform の
+//! ソースは Int64 か String のカラムであり、ほかの値 transform のソースは Int64 のカラムで
+//! ある。ユーザーのカラムの後ろに、パーティション用のカラムを 1 つ足す。値 transform でも
+//! このカラムは残す。データファイルの形をパーティションの種類によらず同じにするためである。
 
 use alloc::format;
 use alloc::string::{String, ToString};
@@ -207,7 +208,7 @@ fn parse_transform_parameter(parameter: &str) -> Option<u32> {
 /// field ID である。パーティションのフィールド名は、identity transform ではソースの
 /// カラム名、時間 transform では合成カラムの名前を使う。
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PartitionSpec {
+pub struct PartitionField {
     /// ソースの field ID。
     pub source_id: i32,
     /// 変換。
@@ -222,8 +223,8 @@ pub struct PartitionSpec {
     pub value_kind: PartitionValueKind,
 }
 
-impl PartitionSpec {
-    /// 受け付けた時刻の開始位置を使う時間 transform の spec を作る。
+impl PartitionField {
+    /// 受け付けた時刻の開始位置を使う時間 transform のフィールドを作る。
     pub fn time(transform: PartitionTransform) -> Self {
         Self {
             source_id: PARTITION_COLUMN_ID,
@@ -233,7 +234,7 @@ impl PartitionSpec {
         }
     }
 
-    /// ユーザーのカラムの値を使う値 transform の spec を作る。
+    /// ユーザーのカラムの値を使う値 transform のフィールドを作る。
     ///
     /// `column` はソースのカラム名であり、partition spec に書くフィールド名は transform に
     /// 合わせて決める。`source_type` はソースのカラムの型であり、identity transform の
@@ -253,7 +254,7 @@ impl PartitionSpec {
         }
     }
 
-    /// ユーザーのカラムの Int64 値を使う identity transform の spec を作る。
+    /// ユーザーのカラムの Int64 値を使う identity transform のフィールドを作る。
     pub fn identity(source_id: i32, column: &str) -> Self {
         Self::user_column(
             source_id,
@@ -263,7 +264,7 @@ impl PartitionSpec {
         )
     }
 
-    /// ユーザーのカラムの String 値を使う identity transform の spec を作る。
+    /// ユーザーのカラムの String 値を使う identity transform のフィールドを作る。
     pub fn string_identity(source_id: i32, column: &str) -> Self {
         Self::user_column(
             source_id,
@@ -273,7 +274,7 @@ impl PartitionSpec {
         )
     }
 
-    /// ユーザーのカラムの Int64 値を使う bucket transform の spec を作る。
+    /// ユーザーのカラムの Int64 値を使う bucket transform のフィールドを作る。
     pub fn bucket(source_id: i32, column: &str, buckets: u32) -> Self {
         Self::user_column(
             source_id,
@@ -283,7 +284,7 @@ impl PartitionSpec {
         )
     }
 
-    /// ユーザーのカラムの Int64 値を使う truncate transform の spec を作る。
+    /// ユーザーのカラムの Int64 値を使う truncate transform のフィールドを作る。
     pub fn truncate(source_id: i32, column: &str, width: u32) -> Self {
         Self::user_column(
             source_id,
@@ -293,17 +294,17 @@ impl PartitionSpec {
         )
     }
 
-    /// ユーザーのカラムの Int64 値を使う void transform の spec を作る。
+    /// ユーザーのカラムの Int64 値を使う void transform のフィールドを作る。
     pub fn void(source_id: i32, column: &str) -> Self {
         Self::user_column(source_id, column, PartitionTransform::Void, DataType::Int64)
     }
 
-    /// identity transform の spec かどうかを返す。
+    /// identity transform のフィールドかどうかを返す。
     pub fn is_identity(&self) -> bool {
         self.transform.is_identity()
     }
 
-    /// ユーザーのカラムを使う値 transform の spec かどうかを返す。
+    /// ユーザーのカラムを使う値 transform のフィールドかどうかを返す。
     pub fn uses_user_column(&self) -> bool {
         self.transform.is_user_column()
     }
@@ -338,6 +339,180 @@ impl PartitionSpec {
                 | PartitionTransform::Truncate(_)
         )
     }
+}
+
+/// Iceberg の partition spec。
+///
+/// 1 つ以上のフィールドからなる。フィールドの並び順が、manifest の partition タプルの並び順と
+/// manifest list の要約の並び順である。単一フィールドの指定は、1 フィールドの spec として
+/// 扱う。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PartitionSpec {
+    /// パーティションのフィールド。空にはならない。
+    fields: Vec<PartitionField>,
+}
+
+impl PartitionSpec {
+    /// フィールドの並びから spec を作る。
+    ///
+    /// パーティションのフィールド名は、partition spec の中で一意にする。identity transform は
+    /// ソースのカラム名、ほかの値 transform はカラム名に transform を表す接尾辞を付けた名前、
+    /// 時間 transform は合成カラムの名前になる。名前が重複する場合は、transform の名前を
+    /// さらに付けて区別する。
+    pub fn new(fields: Vec<PartitionField>) -> Self {
+        debug_assert!(
+            !fields.is_empty(),
+            "never happens: a partition spec has at least one field"
+        );
+        let mut used = alloc::collections::BTreeSet::new();
+        let fields = fields
+            .into_iter()
+            .map(|mut field| {
+                field.name = unique_field_name(&field.name, field.transform, &mut used);
+                field
+            })
+            .collect();
+        Self { fields }
+    }
+
+    /// 受け付けた時刻の開始位置を使う時間 transform 1 つで分ける spec を作る。
+    pub fn time(transform: PartitionTransform) -> Self {
+        Self::new(alloc::vec![PartitionField::time(transform)])
+    }
+
+    /// ユーザーのカラムの値を使う値 transform 1 つで分ける spec を作る。
+    pub fn user_column(
+        source_id: i32,
+        column: &str,
+        transform: PartitionTransform,
+        source_type: DataType,
+    ) -> Self {
+        Self::new(alloc::vec![PartitionField::user_column(
+            source_id,
+            column,
+            transform,
+            source_type,
+        )])
+    }
+
+    /// ユーザーのカラムの Int64 値を使う identity transform の spec を作る。
+    pub fn identity(source_id: i32, column: &str) -> Self {
+        Self::new(alloc::vec![PartitionField::identity(source_id, column)])
+    }
+
+    /// ユーザーのカラムの String 値を使う identity transform の spec を作る。
+    pub fn string_identity(source_id: i32, column: &str) -> Self {
+        Self::new(alloc::vec![PartitionField::string_identity(
+            source_id, column,
+        )])
+    }
+
+    /// ユーザーのカラムの Int64 値を使う bucket transform の spec を作る。
+    pub fn bucket(source_id: i32, column: &str, buckets: u32) -> Self {
+        Self::new(alloc::vec![PartitionField::bucket(
+            source_id, column, buckets,
+        )])
+    }
+
+    /// ユーザーのカラムの Int64 値を使う truncate transform の spec を作る。
+    pub fn truncate(source_id: i32, column: &str, width: u32) -> Self {
+        Self::new(alloc::vec![PartitionField::truncate(
+            source_id, column, width,
+        )])
+    }
+
+    /// ユーザーのカラムの Int64 値を使う void transform の spec を作る。
+    pub fn void(source_id: i32, column: &str) -> Self {
+        Self::new(alloc::vec![PartitionField::void(source_id, column)])
+    }
+
+    /// パーティションのフィールドの並びを返す。
+    pub fn fields(&self) -> &[PartitionField] {
+        &self.fields
+    }
+
+    /// 単一フィールドの spec かどうかを返す。
+    pub fn is_single_field(&self) -> bool {
+        self.fields.len() == 1
+    }
+
+    /// 単一フィールドの spec のフィールドを返す。複数フィールドでは `None` を返す。
+    pub fn single(&self) -> Option<&PartitionField> {
+        match self.fields.as_slice() {
+            [field] => Some(field),
+            _ => None,
+        }
+    }
+
+    /// すべてのフィールドが identity transform の spec かどうかを返す。
+    pub fn is_identity(&self) -> bool {
+        self.fields.iter().all(PartitionField::is_identity)
+    }
+
+    /// ユーザーのカラムを使うフィールドを含む spec かどうかを返す。
+    pub fn uses_user_column(&self) -> bool {
+        self.fields.iter().any(PartitionField::uses_user_column)
+    }
+
+    /// 単一フィールドの spec の、パーティションのフィールドの Iceberg のデータ型を返す。
+    ///
+    /// 複数フィールドの spec では、フィールドごとに型が違い得るため、この関数ではなく
+    /// [`PartitionSpec::fields`] の各フィールドの [`PartitionField::value_kind`] を使う。
+    pub fn value_kind(&self) -> PartitionValueKind {
+        self.fields[0].value_kind
+    }
+
+    /// 単一フィールドの spec の、パーティションのフィールドが NULL を取り得るかどうかを返す。
+    pub fn partition_field_is_nullable(&self) -> bool {
+        self.fields[0].partition_field_is_nullable()
+    }
+
+    /// 単一フィールドの spec の、値 transform の結果として NULL を持ち得るかどうかを返す。
+    pub fn has_null_partition(&self) -> bool {
+        self.fields[0].has_null_partition()
+    }
+}
+
+/// partition spec の中で一意な、パーティションのフィールド名を返す。
+///
+/// 名前が重複する場合は transform の名前を付け、それでも重複する場合はフィールドの位置を
+/// 付ける。Avro のフィールド名に使える文字だけになるように、transform の名前からは
+/// 角括弧を外す。
+fn unique_field_name(
+    base: &str,
+    transform: PartitionTransform,
+    used: &mut alloc::collections::BTreeSet<String>,
+) -> String {
+    if used.insert(base.to_string()) {
+        return base.to_string();
+    }
+    let suffixed = format!("{base}_{}", transform_suffix(transform));
+    if used.insert(suffixed.clone()) {
+        return suffixed;
+    }
+    let mut index = 2;
+    loop {
+        let candidate = format!("{base}_{index}");
+        if used.insert(candidate.clone()) {
+            return candidate;
+        }
+        index += 1;
+    }
+}
+
+/// transform の名前を、Avro のフィールド名に使える形にしたものを返す。
+///
+/// `bucket[16]` は `bucket_16` になる。
+fn transform_suffix(transform: PartitionTransform) -> String {
+    let mut suffix = String::new();
+    for character in transform.name().chars() {
+        match character {
+            '[' => suffix.push('_'),
+            ']' => {}
+            other => suffix.push(other),
+        }
+    }
+    suffix
 }
 
 /// ソースのカラムの型から、パーティションのフィールドの Iceberg のデータ型を決める。
@@ -473,15 +648,26 @@ pub(crate) fn schema_json(fields: &[Field]) -> String {
 }
 
 /// manifest と metadata.json に書く、partition spec の fields 配列を作る。
+///
+/// field ID は [`PARTITION_FIELD_ID`] から始まる連番である。フィールドの並び順は spec の
+/// 並び順と同じであり、manifest の partition タプルの並び順と一致する。
 pub(crate) fn partition_fields_json(partition: &PartitionSpec) -> String {
     nojson::json(|f| {
         f.array(|a| {
-            a.element(nojson::object(|o| {
-                o.member("source-id", partition.source_id)?;
-                o.member("field-id", PARTITION_FIELD_ID)?;
-                o.member("name", partition.name.as_str())?;
-                o.member("transform", partition.transform.name())
-            }))
+            for (index, field) in partition.fields().iter().enumerate() {
+                a.element(nojson::object(|o| {
+                    o.member("source-id", field.source_id)?;
+                    o.member(
+                        "field-id",
+                        PARTITION_FIELD_ID
+                            + i32::try_from(index)
+                                .expect("never fails: a partition spec has few fields"),
+                    )?;
+                    o.member("name", field.name.as_str())?;
+                    o.member("transform", field.transform.name())
+                }))?;
+            }
+            Ok(())
         })
     })
     .to_string()
@@ -741,7 +927,7 @@ mod tests {
             assert!(
                 spec.partition_field_is_nullable(),
                 "値 transform のパーティションのフィールドが NULL を取り得ない: transform={}",
-                spec.transform.name()
+                spec.fields()[0].transform.name()
             );
         }
         // void transform はすべての行を 1 つのパーティションへ送るため、NULL のパーティションを
@@ -756,7 +942,7 @@ mod tests {
             assert!(
                 spec.has_null_partition(),
                 "NULL の行を受けるパーティションを持つ transform ではない: transform={}",
-                spec.transform.name()
+                spec.fields()[0].transform.name()
             );
         }
     }

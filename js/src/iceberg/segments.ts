@@ -12,12 +12,9 @@ export function isSamePartition(left: SegmentInfo, right: SegmentInfo): boolean 
     left.table === right.table &&
     left.partitionMs === right.partitionMs &&
     left.partitionStartMs === right.partitionStartMs &&
-    left.partitionIdentity === right.partitionIdentity &&
-    left.partitionStringIdentity === right.partitionStringIdentity &&
-    left.partitionBucket === right.partitionBucket &&
-    left.partitionTruncated === right.partitionTruncated &&
-    left.partitionVoid === right.partitionVoid &&
-    left.partitionNull === right.partitionNull
+    // 複数フィールドのパーティションは、コンポーネントの型ごとの値では区別できない。
+    // 保存パスのパーティションのディレクトリ名で比べる
+    left.partitionName === right.partitionName
   );
 }
 
@@ -43,12 +40,9 @@ export function hasSamePartitionRange(left: SegmentInfo, right: SegmentInfo): bo
   return (
     left.partitionMs === right.partitionMs &&
     left.partitionStartMs === right.partitionStartMs &&
-    left.partitionIdentity === right.partitionIdentity &&
-    left.partitionStringIdentity === right.partitionStringIdentity &&
-    left.partitionBucket === right.partitionBucket &&
-    left.partitionTruncated === right.partitionTruncated &&
-    left.partitionVoid === right.partitionVoid &&
-    left.partitionNull === right.partitionNull
+    // 複数フィールドのパーティションは、コンポーネントの型ごとの値では区別できない。
+    // 保存パスのパーティションのディレクトリ名で比べる
+    left.partitionName === right.partitionName
   );
 }
 

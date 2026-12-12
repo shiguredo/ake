@@ -104,6 +104,8 @@ export async function buildTwoPartitionRecord(nextRowId = 0n): Promise<CatalogRe
       table: segment.table,
       partitionMs: segment.partitionMs,
       partitionStartMs: segment.partitionStartMs,
+      partitionIsTime: segment.partitionIsTime,
+      partitionName: segment.path.split("/").at(-2) ?? "",
       sequence: segment.sequence,
       lastSequence: segment.lastSequence,
       bytes: segment.bytes,

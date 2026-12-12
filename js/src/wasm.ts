@@ -4,9 +4,10 @@
 // 列挙型を参照し、このファイルでは定義し直さない。
 
 import type { JsonColumnDefinition, JsonValueType } from "./json_types.ts";
+import { normalizePartition } from "./partition.ts";
 import { DEFAULT_PARTITION_MS, normalizeRetention } from "./retention.ts";
 import type { RetentionOptions } from "./retention.ts";
-import type { ColumnData, FieldDefinition, PartitionDefinition, ValueType } from "./schema.ts";
+import type { ColumnData, FieldDefinition, PartitionSpec, ValueType } from "./schema.ts";
 import init, {
   ActionKind,
   AppendOutcome,
@@ -209,6 +210,10 @@ export interface SegmentInfo {
   readonly partitionMs: number;
   /** パーティションの開始時刻 (エポックミリ秒)。時間 transform ではない場合は 0 になる */
   readonly partitionStartMs: number;
+  /** 単一フィールドの時間 transform のパーティションかどうか */
+  readonly partitionIsTime: boolean;
+  /** パーティションのディレクトリ名。型付きのコンポーネントを `.` で結合した名前である */
+  readonly partitionName: string;
   /** Int64 の identity transform のパーティションの値。identity transform では無い場合 undefined */
   readonly partitionIdentity?: bigint;
   /** String の identity transform のパーティションの値。String の identity では無い場合 undefined */
@@ -451,11 +456,7 @@ export class AkeEngine {
   }
 
   /** テーブルを作り、その ID を返す */
-  createTable(
-    name: string,
-    fields: readonly FieldDefinition[],
-    partition?: PartitionDefinition,
-  ): number {
+  createTable(name: string, fields: readonly FieldDefinition[], partition?: PartitionSpec): number {
     return call(() => {
       const engine = this.#engine;
       engine.schemaClear();
@@ -464,7 +465,7 @@ export class AkeEngine {
       }
       return engine.createTable(
         name,
-        partition === undefined ? undefined : JSON.stringify(partition),
+        partition === undefined ? undefined : JSON.stringify(normalizePartition(partition)),
       );
     });
   }
@@ -775,11 +776,17 @@ export class AkeEngine {
         const partitionTruncated = engine.segmentPartitionTruncatedValue(index);
         const partitionVoid = engine.segmentPartitionIsVoid(index);
         const partitionNull = engine.segmentPartitionIsNull(index);
+        const path = engine.segmentPath(index);
+        // パーティションのディレクトリ名は、パスの末尾から 1 つ前の要素である。値を文字列に
+        // 戻すと型を取り違えやすいため、保存パスの表現をそのまま識別に使う
+        const partitionName = path.split("/").at(-2) ?? "";
         segments.push({
-          path: engine.segmentPath(index),
+          path,
           table: engine.segmentTable(index),
           partitionMs: engine.segmentPartitionMs(index),
           partitionStartMs: engine.segmentPartitionStartMs(index),
+          partitionIsTime: engine.segmentPartitionIsTime(index),
+          partitionName,
           ...(partitionIdentity === undefined ? {} : { partitionIdentity }),
           ...(partitionStringIdentity === undefined ? {} : { partitionStringIdentity }),
           ...(partitionBucket === undefined ? {} : { partitionBucket }),

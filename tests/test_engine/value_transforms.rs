@@ -86,19 +86,19 @@ fn append_routes_rows_by_the_bucket_value() {
         vec![
             (
                 "tables/events/p/bucket_0/000000.parquet".to_string(),
-                PartitionKey::Bucket(0)
+                PartitionKey::bucket(0)
             ),
             (
                 "tables/events/p/bucket_12/000000.parquet".to_string(),
-                PartitionKey::Bucket(12)
+                PartitionKey::bucket(12)
             ),
             (
                 "tables/events/p/bucket_3/000000.parquet".to_string(),
-                PartitionKey::Bucket(3)
+                PartitionKey::bucket(3)
             ),
             (
                 "tables/events/p/bucket_8/000000.parquet".to_string(),
-                PartitionKey::Bucket(8)
+                PartitionKey::bucket(8)
             ),
         ],
         "bucket ごとに別のパーティションのセグメントができ、連番はパーティションごとに 0 から始まる"
@@ -137,19 +137,19 @@ fn append_routes_rows_by_the_truncated_value() {
         vec![
             (
                 "tables/events/p/trunc_0000000000000000/000000.parquet".to_string(),
-                PartitionKey::Truncated(0)
+                PartitionKey::truncated(0)
             ),
             (
                 "tables/events/p/trunc_000000000000000a/000000.parquet".to_string(),
-                PartitionKey::Truncated(10)
+                PartitionKey::truncated(10)
             ),
             (
                 "tables/events/p/trunc_ffffffffffffffec/000000.parquet".to_string(),
-                PartitionKey::Truncated(-20)
+                PartitionKey::truncated(-20)
             ),
             (
                 "tables/events/p/trunc_fffffffffffffff6/000000.parquet".to_string(),
-                PartitionKey::Truncated(-10)
+                PartitionKey::truncated(-10)
             ),
         ],
         "truncate した値ごとに、衝突しないパスのセグメントができる"
@@ -188,7 +188,7 @@ fn append_sends_every_row_to_the_void_partition() {
         sealed_segments(&notifications(&mut engine)),
         vec![(
             "tables/events/p/void/000000.parquet".to_string(),
-            PartitionKey::Void
+            PartitionKey::void()
         )],
         "void transform は 1 つのパーティションにだけ書く"
     );

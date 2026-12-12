@@ -121,6 +121,18 @@ export interface PartitionDefinition {
   readonly transform: PartitionTransform;
 }
 
+/** パーティションのフィールド 1 つ分の指定。transform の名前だけでもよい */
+export type PartitionInput = PartitionTransform | PartitionDefinition;
+
+/**
+ * テーブルのパーティションの指定
+ *
+ * 1 つのフィールドの指定か、フィールドの指定の配列である。配列の場合は、並び順のまま
+ * 複数フィールドのパーティションになり、行ごとに全フィールドのキーを並べた複合キーで
+ * パーティションが決まる。時間 transform のフィールドは 1 つまでである。
+ */
+export type PartitionSpec = PartitionInput | readonly PartitionInput[];
+
 /** ワーカーへ送るカラム 1 つ分の値の並び。真偽値は 1 値 1 バイト (0 または 1) で表す */
 type ColumnValues =
   | { readonly type: "boolean"; readonly values: Uint8Array }

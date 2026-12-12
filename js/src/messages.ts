@@ -77,11 +77,11 @@ export interface CreateTableRequest {
   /**
    * パーティションの指定。省略した場合は受け付けた時刻の 1 時間ごとのパーティションになる
    *
-   * 値 transform (`identity`、`bucket[N]`、`truncate[W]`、`void`) のソースは Int64 の
-   * カラムに限る。指定はテーブルの定義の一部であり、同じ名前で違う指定のテーブルは
-   * 登録できない。
+   * 1 つ以上のフィールドの指定である。値 transform (`identity`、`bucket[N]`、
+   * `truncate[W]`、`void`) のソースはユーザーのカラムに限る。指定はテーブルの定義の一部で
+   * あり、同じ名前で違う指定のテーブルは登録できない。
    */
-  readonly partition?: PartitionDefinition;
+  readonly partition?: readonly PartitionDefinition[];
 }
 
 /**
@@ -120,7 +120,7 @@ export function tableDefinitionOf(
         fields: request.fields,
         // 省略は既定の時間 transform を明示したのと同じ扱いにする。Iceberg のストアと
         // 生のストアが同じテーブルを登録しても、定義が食い違わないようにするためである
-        partition: request.partition ?? { transform: "hour" },
+        partition: request.partition ?? [{ transform: "hour" }],
       })
     : JSON.stringify({
         type: request.type,

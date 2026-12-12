@@ -5,20 +5,38 @@
 // 時間 transform のソースは Ake が付ける合成の timestamp カラムだけである。値 transform の
 // ソースはユーザーのカラムであり、identity transform は Int64 と String、bucket / truncate /
 // void は Int64 だけを受け付ける。ソースのカラムは NULL を許容でき、NULL の行は transform を
-// 適用せずに 1 つの NULL パーティション (`p/null`) へ送る。
+// 適用せずにそのフィールドを NULL のコンポーネント (`null`) にする。
+//
+// パーティションは 1 つ以上のフィールドからなる。指定は 1 つだけでも、配列でもよい。
+// 配列の場合は、並び順のまま複数フィールドのパーティションになる。時間 transform の
+// フィールドは 1 つまでである。
 //
 // 根拠: Apache Iceberg Table Spec の "Partition Transforms" 節。bucket の N と truncate の W
 // は 32 bit の符号付き整数として扱う。仕様はバージョン付きだが、将来変更される可能性がある。
 
-import type { FieldDefinition, PartitionDefinition, PartitionTransform } from "./schema.ts";
+import type {
+  FieldDefinition,
+  PartitionDefinition,
+  PartitionInput,
+  PartitionSpec,
+  PartitionTransform,
+} from "./schema.ts";
 
-export type { PartitionDefinition, PartitionTransform } from "./schema.ts";
+export type {
+  PartitionDefinition,
+  PartitionInput,
+  PartitionSpec,
+  PartitionTransform,
+} from "./schema.ts";
 
 /** 時間 transform の名前 */
 const TIME_TRANSFORMS: readonly PartitionTransform[] = ["hour", "day", "month", "year"];
 
 /** transform のパラメータ (N と W) の上限 */
 const MAX_TRANSFORM_PARAMETER = 2_147_483_647;
+
+/** パーティションのフィールドの最大の数。Rust 側の `MAX_PARTITION_FIELDS` と同じ値である */
+const MAX_PARTITION_FIELDS = 32;
 
 /** transform の名前から、パラメータを取り出すための正規表現 */
 const TRANSFORM_PARAMETER_PATTERN = /^(?<transform>bucket|truncate)\[(?<parameter>[^[\]]+)\]$/u;
@@ -33,14 +51,30 @@ export function isTimeTransformName(transform: string): boolean {
   return TIME_TRANSFORMS.some((candidate) => candidate === transform);
 }
 
-/** パーティションの指定を正規化する。文字列は transform の省略形として扱う */
-export function normalizePartition(
-  partition?: PartitionTransform | PartitionDefinition,
-): PartitionDefinition {
+/**
+ * パーティションの指定を正規化する
+ *
+ * 省略した場合は受け付けた時刻の 1 時間ごとのパーティションになる。文字列は transform の
+ * 省略形として扱う。配列の場合は、並び順のまま複数フィールドの指定になる。
+ */
+export function normalizePartition(partition?: PartitionSpec): readonly PartitionDefinition[] {
   if (partition === undefined) {
-    return { transform: "hour" };
+    return [{ transform: "hour" }];
   }
-  const definition = typeof partition === "string" ? { transform: partition } : partition;
+  const inputs: readonly PartitionInput[] =
+    typeof partition === "string" || !Array.isArray(partition) ? [partition] : partition;
+  if (inputs.length === 0) {
+    throw new RangeError("a partition spec requires at least one field");
+  }
+  if (inputs.length > MAX_PARTITION_FIELDS) {
+    throw new RangeError(`a partition spec has too many fields: count=${inputs.length}`);
+  }
+  return inputs.map((input) => normalizePartitionField(input));
+}
+
+/** パーティションの指定 1 つを正規化する */
+function normalizePartitionField(input: PartitionInput): PartitionDefinition {
+  const definition = typeof input === "string" ? { transform: input } : input;
   if (!isPartitionTransform(definition.transform)) {
     throw new RangeError(`unknown partition transform: transform=${String(definition.transform)}`);
   }
@@ -90,10 +124,41 @@ function isTransformParameter(parameter: string | undefined): boolean {
  *
  * 値 transform のソースはユーザーのカラムでなければならない。identity transform は Int64 か
  * String のカラムを受け付け、bucket / truncate / void は Int64 のカラムだけを受け付ける。
- * NULL を許容するカラムも受け付ける (NULL の行は NULL パーティションへ送る)。時間 transform
- * のソースは Ake が付ける合成カラムだけであるため、カラムを指定できない。
+ * NULL を許容するカラムも受け付ける (NULL の行は NULL のコンポーネントへ送る)。時間 transform
+ * のソースは Ake が付ける合成カラムだけであるため、カラムを指定できない。時間 transform の
+ * フィールドは 1 つまでであり、同じソースと transform の組を 2 回指定できない。
  */
 export function validatePartition(
+  partition: PartitionSpec,
+  fields: readonly FieldDefinition[],
+): void {
+  // 単一の指定でも配列でも受け付ける
+  const normalized = normalizePartition(partition);
+  if (normalized.length === 0) {
+    throw new RangeError("a partition spec requires at least one field");
+  }
+  if (normalized.length > MAX_PARTITION_FIELDS) {
+    throw new RangeError(`a partition spec has too many fields: count=${normalized.length}`);
+  }
+  const timeFields = normalized.filter((field) => isTimeTransform(field.transform));
+  if (timeFields.length > 1) {
+    throw new RangeError("a partition spec allows at most one time transform");
+  }
+  const seen = new Set<string>();
+  for (const field of normalized) {
+    const key = `${field.transform}\u0000${field.column ?? ""}`;
+    if (seen.has(key)) {
+      throw new RangeError(
+        `a partition spec has a duplicate field: transform=${field.transform}, column=${field.column ?? ""}`,
+      );
+    }
+    seen.add(key);
+    validatePartitionField(field, fields);
+  }
+}
+
+/** パーティションの指定 1 つを、スキーマと突き合わせて検証する */
+function validatePartitionField(
   partition: PartitionDefinition,
   fields: readonly FieldDefinition[],
 ): void {
@@ -128,6 +193,12 @@ export function validatePartition(
   }
 }
 
+/** 単一の時間 transform のフィールドだけの指定かどうかを返す */
+export function isSingleTimePartition(partition: PartitionSpec): boolean {
+  const normalized = normalizePartition(partition);
+  return normalized.length === 1 && isTimeTransform(normalized[0]?.transform ?? "identity");
+}
+
 /**
  * partition spec に書くパーティションのフィールド名を返す
  *
@@ -156,10 +227,49 @@ export function partitionFieldName(partition: PartitionDefinition): string {
   return column;
 }
 
+/**
+ * partition spec に書く、パーティションのフィールド名の並びを返す
+ *
+ * 名前は partition spec の中で一意にする。重複した場合は transform の名前を付け、それでも
+ * 重複する場合はフィールドの位置を付ける。Rust 側の `PartitionSpec::new` と同じ規則である。
+ */
+export function partitionFieldNames(partition: readonly PartitionDefinition[]): readonly string[] {
+  const used = new Set<string>();
+  const names: string[] = [];
+  for (const field of partition) {
+    const base = partitionFieldName(field);
+    let name = base;
+    if (used.has(name)) {
+      name = `${base}_${transformSuffix(field.transform)}`;
+      if (used.has(name)) {
+        let index = 2;
+        while (used.has(`${base}_${index}`)) {
+          index += 1;
+        }
+        name = `${base}_${index}`;
+      }
+    }
+    used.add(name);
+    names.push(name);
+  }
+  return names;
+}
+
+/** transform の名前を、Avro のフィールド名に使える形にしたものを返す */
+function transformSuffix(transform: PartitionTransform): string {
+  return transform.replace("[", "_").replace("]", "");
+}
+
 /** 2 つのパーティションの指定が同じかどうかを返す */
 export function isSamePartitionDefinition(
-  left: PartitionDefinition | undefined,
-  right: PartitionDefinition | undefined,
+  left: readonly PartitionDefinition[],
+  right: readonly PartitionDefinition[],
 ): boolean {
-  return left?.transform === right?.transform && left?.column === right?.column;
+  return (
+    left.length === right.length &&
+    left.every(
+      (field, index) =>
+        field.transform === right[index]?.transform && field.column === right[index]?.column,
+    )
+  );
 }

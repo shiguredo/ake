@@ -1,3 +1,4 @@
+// oxlint-disable import/max-dependencies
 // ストアの公開 API を定義する。SharedWorker につなぎ、メッセージで操作を依頼する。
 
 import { JsonTable, jsonColumnsOf, jsonShreddedKeysOf } from "./json.ts";
@@ -9,6 +10,7 @@ import {
   tableDefinitionOf,
 } from "./messages.ts";
 import type { MaintenanceClock, ResultValue, WorkerRequest, WorkerResponse } from "./messages.ts";
+import { normalizePartition } from "./partition.ts";
 import { readStorageStatus, requestPersistence } from "./persistence.ts";
 import type { StorageStatus } from "./persistence.ts";
 import { DEFAULT_PARTITION_MS, normalizeRetention } from "./retention.ts";
@@ -24,7 +26,7 @@ import type {
   ColumnData,
   ColumnDefaults,
   FieldDefinition,
-  PartitionDefinition,
+  PartitionSpec,
   Schema,
 } from "./schema.ts";
 import { OpfsStorage } from "./storage/opfs.ts";
@@ -58,43 +60,17 @@ function encodeStringColumn(column: ColumnData & { readonly type: "string" }): E
 /**
  * ワーカーから受け取ったセグメントの、パーティションを識別する名前を返す
  *
- * 時間 transform は開始時刻、値 transform は保存パスと同じ表現を使う。同じストアを開いて
- * いる間、セグメントの ID がパーティションをまたいで重複しないようにするためである。
+ * 保存パスのパーティションのディレクトリ名をそのまま使う。時間 transform は開始時刻、
+ * 値 transform は transform の結果の表現であり、複数フィールドではそれらを `.` で結合した
+ * 名前である。値そのものを ID に使わないため、`/` などを含む値でも衝突しない。
  */
 function segmentPartitionKey(segment: WorkerSegmentInfo): string {
-  if (segment.partitionIdentity !== undefined) {
-    return `i64_${segment.partitionIdentity.toString()}`;
-  }
-  if (segment.partitionStringIdentity !== undefined) {
-    // 値そのものは `/` など ID に使えない文字を含み得るため、保存パスのパーティションの
-    // ディレクトリ名 (`s_<URL-safe base64>`) を使う。この名前は値ごとに一意である
-    return segment.path.split("/").at(-2) ?? segment.partitionStringIdentity;
-  }
-  if (segment.partitionBucket !== undefined) {
-    return `bucket_${segment.partitionBucket}`;
-  }
-  if (segment.partitionTruncated !== undefined) {
-    return `trunc_${BigInt.asUintN(64, segment.partitionTruncated).toString(16).padStart(16, "0")}`;
-  }
-  if (segment.partitionVoid === true) {
-    return "void";
-  }
-  if (segment.partitionNull === true) {
-    return "null";
-  }
-  return String(segment.partitionStartMs);
+  return segment.partitionName;
 }
 
-/** セグメントが時間 transform のパーティションに属するかを返す */
+/** セグメントが単一フィールドの時間 transform のパーティションに属するかを返す */
 export function isTimePartitionSegment(segment: SegmentInfo): boolean {
-  return (
-    segment.partitionIdentity === undefined &&
-    segment.partitionStringIdentity === undefined &&
-    segment.partitionBucket === undefined &&
-    segment.partitionTruncated === undefined &&
-    segment.partitionVoid === undefined &&
-    segment.partitionNull === undefined
-  );
+  return segment.partitionIsTime;
 }
 
 /** worker へ送るカラムの、所有権ごと渡せるバッファを集める */
@@ -240,6 +216,10 @@ export interface SegmentInfo {
   readonly partitionMs: number;
   /** セグメントが属するパーティションの開始時刻 (エポックミリ秒)。時間 transform ではない場合は 0 */
   readonly partitionStartMs: number;
+  /** 単一フィールドの時間 transform のパーティションに属するかどうか */
+  readonly partitionIsTime: boolean;
+  /** パーティションのディレクトリ名。複数フィールドでは `.` で結合した名前である */
+  readonly partitionName: string;
   /** Int64 の identity transform のパーティションの値。identity transform では無い場合 undefined */
   readonly partitionIdentity?: bigint;
   /** String の identity transform のパーティションの値。String の identity では無い場合 undefined */
@@ -584,7 +564,7 @@ export class Store {
     options: {
       readonly defaults?: ColumnDefaults;
       /** パーティションの指定。省略した場合は受け付けた時刻の 1 時間ごとになる */
-      readonly partition?: PartitionDefinition;
+      readonly partition?: PartitionSpec;
     } = {},
   ): Promise<Table<TableSchema>> {
     this.#ensureOpen();
@@ -596,7 +576,9 @@ export class Store {
       type: "createTable",
       name,
       fields,
-      ...(options.partition === undefined ? {} : { partition: options.partition }),
+      ...(options.partition === undefined
+        ? {}
+        : { partition: normalizePartition(options.partition) }),
     } as const;
     const definition = tableDefinitionOf(request);
     const existing = this.#tables.get(name);
@@ -950,6 +932,8 @@ export class Store {
           table: segment.table,
           partitionMs: segment.partitionMs,
           partitionStartMs: segment.partitionStartMs,
+          partitionIsTime: segment.partitionIsTime,
+          partitionName: segment.partitionName,
           sequence: segment.sequence,
           lastSequence: segment.lastSequence,
           bytes: segment.bytes,

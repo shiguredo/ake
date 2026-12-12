@@ -20,7 +20,7 @@ import type { JsonSchema, JsonTable } from "../json.ts";
 import { acquireReadLock, acquireWriteLock, catalogLockName } from "../lock.ts";
 import { fieldsExtend } from "../messages.ts";
 import {
-  isTimeTransform,
+  isSingleTimePartition,
   isTimeTransformName,
   normalizePartition,
   validatePartition,
@@ -31,7 +31,7 @@ import type {
   ColumnDefaults,
   FieldDefinition,
   PartitionDefinition,
-  PartitionTransform,
+  PartitionSpec,
   Schema,
 } from "../schema.ts";
 import { parseSealedSegmentPath } from "../segment_path.ts";
@@ -424,16 +424,17 @@ export class IcebergStore {
        * 値 transform のソースには、Int64 で NULL を許容しないカラムを指定する。
        * 時間 transform (`hour` など) ではカラムを指定しない。
        */
-      readonly partition?: PartitionTransform | PartitionDefinition;
+      readonly partition?: PartitionSpec;
     } = {},
   ) {
     const fields = fieldsOf(schema);
     // 不正な指定は、カタログやストレージに触れる前に拒否する
     const partition = normalizePartition(options.partition);
     validatePartition(partition, fields);
-    if (!isTimeTransform(partition.transform) && this.#retention !== undefined) {
+    // 保持期間を適用できるのは、単一の時間 transform のフィールドだけの spec である
+    if (!isSingleTimePartition(partition) && this.#retention !== undefined) {
       throw new RangeError(
-        `value partition cannot be combined with retention: transform=${partition.transform}`,
+        `value partition cannot be combined with retention: partition=${JSON.stringify(partition)}`,
       );
     }
     const defaults = defaultsOf(fields, options.defaults);
@@ -459,12 +460,12 @@ export class IcebergStore {
   async jsonTable(
     name: string,
     schema: JsonSchema,
-    options: { readonly partition?: PartitionTransform | PartitionDefinition } = {},
+    options: { readonly partition?: PartitionSpec } = {},
   ): Promise<JsonTable> {
     const partition = normalizePartition(options.partition);
-    if (!isTimeTransform(partition.transform)) {
+    if (!isSingleTimePartition(partition)) {
       throw new RangeError(
-        `value partition is not supported for json tables: transform=${partition.transform}`,
+        `value partition is not supported for json tables: partition=${JSON.stringify(partition)}`,
       );
     }
     await this.#ensureSchemaMatches(name, fieldsForJson(schema));
@@ -787,7 +788,7 @@ export class IcebergStore {
    */
   async #ensurePartitionMatches(
     name: string,
-    partition: PartitionDefinition,
+    partition: readonly PartitionDefinition[],
     fields: readonly FieldDefinition[],
   ): Promise<void> {
     const record = await this.#catalog.load(name);
@@ -796,11 +797,16 @@ export class IcebergStore {
     }
     const recorded = partitionSpecOfMetadata(record.metadataBytes);
     const expected = expectedPartitionSpec(partition, fields);
+    // フィールドの数と並び順も spec の一部である
     if (
       recorded === undefined ||
-      recorded.sourceId !== expected.sourceId ||
-      recorded.name !== expected.name ||
-      recorded.transform !== expected.transform
+      recorded.length !== expected.length ||
+      recorded.some(
+        (field, index) =>
+          field.sourceId !== expected[index]?.sourceId ||
+          field.name !== expected[index]?.name ||
+          field.transform !== expected[index]?.transform,
+      )
     ) {
       throw new PartitionSpecMismatchError(name);
     }
@@ -1055,7 +1061,8 @@ export class IcebergStore {
       if (
         deadline !== undefined &&
         current !== undefined &&
-        (partitionSpec === undefined || isTimeTransformName(partitionSpec.transform))
+        (partitionSpec === undefined ||
+          (partitionSpec.length === 1 && isTimeTransformName(partitionSpec[0]?.transform ?? "")))
       ) {
         // カタログにパーティションの情報があれば、パスを読み直さずに期限を判定する
         const expired = (file: {
@@ -1091,7 +1098,7 @@ export class IcebergStore {
               current,
               removed,
               retained,
-              this.#tables.get(current.table)?.partition ?? { transform: "hour" },
+              this.#tables.get(current.table)?.partition ?? [{ transform: "hour" }],
             ),
           );
         }
@@ -1929,7 +1936,7 @@ export class IcebergStore {
           fields: buildFields,
           operation: "delete",
           deleteFiles,
-          partition: this.#tables.get(tableName)?.partition ?? { transform: "hour" },
+          partition: this.#tables.get(tableName)?.partition ?? [{ transform: "hour" }],
         });
         await this.#publishAndExpire([toIcebergCatalogRecord(built)]);
         return scan.newlyDeleted;
@@ -2003,15 +2010,11 @@ export class IcebergStore {
               (output) =>
                 output.table === input.table &&
                 // 書き換えの入出力は同じパーティションにある。別のパーティションの
-                // セグメントを置き換え済みと誤認しないよう、パーティションも比べる
+                // セグメントを置き換え済みと誤認しないよう、パーティションのディレクトリ名も
+                // 比べる。複数フィールドのパーティションでも一意な名前である
                 output.partitionMs === input.partitionMs &&
                 output.partitionStartMs === input.partitionStartMs &&
-                output.partitionIdentity === input.partitionIdentity &&
-                output.partitionStringIdentity === input.partitionStringIdentity &&
-                output.partitionBucket === input.partitionBucket &&
-                output.partitionTruncated === input.partitionTruncated &&
-                output.partitionVoid === input.partitionVoid &&
-                output.partitionNull === input.partitionNull &&
+                output.partitionName === input.partitionName &&
                 input.sequence >= output.sequence &&
                 input.lastSequence <= output.lastSequence,
             ),
@@ -2156,9 +2159,14 @@ async function ensureRetentionCompatible(
     const record = await catalog.load(table);
     const partitionSpec =
       record === undefined ? undefined : partitionSpecOfMetadata(record.metadataBytes);
-    if (partitionSpec !== undefined && !isTimeTransformName(partitionSpec.transform)) {
+    // 複数フィールドの spec と値 transform の spec には、保持期間を適用できない
+    if (
+      partitionSpec !== undefined &&
+      (partitionSpec.length !== 1 ||
+        !isTimeTransformName(partitionSpec[0]?.transform ?? "identity"))
+    ) {
       throw new RangeError(
-        `retention cannot be combined with a value partition: table=${table}, transform=${partitionSpec.transform}`,
+        `retention cannot be combined with a value partition: table=${table}, partition=${JSON.stringify(partitionSpec)}`,
       );
     }
   }

@@ -6,6 +6,8 @@ import { signal } from "@preact/signals";
 import type { JsonSchema, JsonTable, SegmentInfo } from "@shiguredo/ake";
 import { Store } from "@shiguredo/ake";
 
+import { runCompositePartitionDemo } from "./composite_partition.ts";
+import type { CompositePartitionRow } from "./composite_partition.ts";
 import { ICEBERG_SCAN, forgetFiles, runQuery } from "./duckdb.ts";
 import type { QueryResult } from "./duckdb.ts";
 import { runNullPartitionDemo } from "./null_partition.ts";
@@ -233,6 +235,16 @@ export const nullPartitionRows = signal<readonly NullPartitionRow[] | undefined>
 
 /** NULL を含む値 transform のデモを実行しているかどうか */
 export const nullPartitionRunning = signal(false);
+
+/**
+ * 複数フィールドのパーティションのデモの結果
+ *
+ * まだ実行していなければ undefined である。
+ */
+export const compositePartitionRows = signal<readonly CompositePartitionRow[] | undefined>();
+
+/** 複数フィールドのパーティションのデモを実行しているかどうか */
+export const compositePartitionRunning = signal(false);
 
 /** OPFS のストアのディレクトリの中の 1 件 */
 interface OpfsEntry {
@@ -620,6 +632,28 @@ export async function runStringIdentityDemoOnce(): Promise<void> {
     errorMessage.value = messageOf(error);
   } finally {
     stringIdentityRunning.value = false;
+  }
+}
+
+/**
+ * 複数フィールドのパーティションのデモを実行する
+ *
+ * 保持期間を設定したストアでは複数フィールドのパーティションを使えないため、このデモは
+ * 本体とは別の、保持期間を設定しないストアを使う。結果は複合キーごとのパスと行数である。
+ */
+export async function runCompositePartitionDemoOnce(): Promise<void> {
+  if (compositePartitionRunning.value) {
+    return;
+  }
+  compositePartitionRunning.value = true;
+  errorMessage.value = "";
+  notice.value = "";
+  try {
+    compositePartitionRows.value = await runCompositePartitionDemo();
+  } catch (error) {
+    errorMessage.value = messageOf(error);
+  } finally {
+    compositePartitionRunning.value = false;
   }
 }
 

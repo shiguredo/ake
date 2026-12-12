@@ -156,15 +156,15 @@ fn identity_routes_null_rows_to_the_null_partition() {
         vec![
             (
                 "tables/events/p/i64_0000000000000002/000000.parquet".to_string(),
-                PartitionKey::Identity(2)
+                PartitionKey::identity(2)
             ),
             (
                 "tables/events/p/i64_ffffffffffffffff/000000.parquet".to_string(),
-                PartitionKey::Identity(-1)
+                PartitionKey::identity(-1)
             ),
             (
                 "tables/events/p/null/000000.parquet".to_string(),
-                PartitionKey::Null
+                PartitionKey::null()
             ),
         ],
         "NULL の行が NULL 以外のパーティションに混ざった"
@@ -204,7 +204,7 @@ fn null_only_batch_opens_the_null_partition() {
         sealed_segments(&notifications(&mut engine)),
         vec![(
             "tables/events/p/null/000000.parquet".to_string(),
-            PartitionKey::Null
+            PartitionKey::null()
         )],
         "NULL だけのバッチで NULL パーティション以外のセグメントができた"
     );
@@ -242,15 +242,15 @@ fn string_identity_routes_null_rows_to_the_null_partition() {
         vec![
             (
                 "tables/events/p/null/000000.parquet".to_string(),
-                PartitionKey::Null
+                PartitionKey::null()
             ),
             (
                 "tables/events/p/s_/000000.parquet".to_string(),
-                PartitionKey::StringIdentity(String::new())
+                PartitionKey::string_identity(String::new())
             ),
             (
                 "tables/events/p/s_YWJj/000000.parquet".to_string(),
-                PartitionKey::StringIdentity(String::from("abc"))
+                PartitionKey::string_identity(String::from("abc"))
             ),
         ],
         "NULL の行が String のパーティションに混ざった"
@@ -309,13 +309,13 @@ fn bucket_and_truncate_route_null_rows_to_the_null_partition() {
         assert!(
             sealed
                 .iter()
-                .any(|(path, key)| path == value_path && *key != PartitionKey::Null),
+                .any(|(path, key)| path == value_path && *key != PartitionKey::null()),
             "transform の結果のパーティションが無い: table={name}, sealed={sealed:?}"
         );
         assert!(
             sealed.iter().any(|(path, key)| {
                 *path == format!("tables/{name}/p/null/000000.parquet")
-                    && *key == PartitionKey::Null
+                    && *key == PartitionKey::null()
             }),
             "NULL パーティションが無い: table={name}, sealed={sealed:?}"
         );
@@ -347,7 +347,7 @@ fn void_keeps_null_rows_in_the_void_partition() {
         sealed_segments(&notifications(&mut engine)),
         vec![(
             "tables/events/p/void/000000.parquet".to_string(),
-            PartitionKey::Void
+            PartitionKey::void()
         )],
         "void transform が NULL パーティションを作った"
     );
@@ -392,7 +392,7 @@ fn recovery_continues_the_null_partition_sequence() {
         .map(|segment| segment.partition.clone())
         .collect();
     assert!(
-        partitions.contains(&PartitionKey::Null),
+        partitions.contains(&PartitionKey::null()),
         "復旧で NULL パーティションが戻っていない: {partitions:?}"
     );
     let table = create_table(
@@ -456,7 +456,7 @@ fn compaction_merges_the_null_partition() {
         compacted.1, 2,
         "NULL パーティションの 2 つのセグメントをまとめる"
     );
-    assert_eq!(compacted.0.partition, PartitionKey::Null);
+    assert_eq!(compacted.0.partition, PartitionKey::null());
     assert_eq!(compacted.0.num_rows, Some(4));
     assert_eq!(
         compacted.0.path,
@@ -485,7 +485,7 @@ fn null_partition_is_not_a_time_partition() {
     engine.commit().expect("コミットできる");
     storage.run(&mut engine);
     let segment = &engine.segments()[0];
-    assert_eq!(segment.partition, PartitionKey::Null);
+    assert_eq!(segment.partition, PartitionKey::null());
     assert_eq!(segment.partition_start_ms(), None);
     assert!(segment.partition_is_null());
     assert!(!segment.partition_is_void());
