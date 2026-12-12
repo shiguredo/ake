@@ -364,7 +364,7 @@ test("値 transform のパーティションを、負の値も含めてパスか
   }
 });
 
-test("値 transform の指定は、正の整数のパラメータと Int64 で NULL を許容しないカラムに限る", () => {
+test("値 transform の指定は、正の整数のパラメータと Int64 のカラムに限る", () => {
   assert.deepEqual(normalizePartition({ column: "kind", transform: "bucket[16]" }), {
     column: "kind",
     transform: "bucket[16]",
@@ -403,7 +403,8 @@ test("値 transform の指定は、正の整数のパラメータと Int64 で N
     );
   }
 
-  // 値 transform にはソースのカラムが必要であり、Int64 で NULL を許容しない
+  // 値 transform にはソースのカラムが必要であり、Int64 でなければならない。
+  // NULL を許容するカラムは受け付ける (NULL の行は NULL パーティションへ送る)
   for (const transform of ["identity", "bucket[16]", "truncate[8]", "void"] as const) {
     assert.throws(
       () => {
@@ -428,15 +429,9 @@ test("値 transform の指定は、正の整数のパラメータと Int64 で N
       /must be int64/u,
       `Int64 ではないカラムを受け入れた: transform=${transform}`,
     );
-    assert.throws(
-      () => {
-        validatePartition({ column: "kind", transform }, [
-          { name: "kind", type: "int64", nullable: true },
-        ]);
-      },
-      /must not be nullable/u,
-      `NULL を許容するカラムを受け入れた: transform=${transform}`,
-    );
+    validatePartition({ column: "kind", transform }, [
+      { name: "kind", type: "int64", nullable: true },
+    ]);
     validatePartition({ column: "kind", transform }, FIELDS);
   }
 });

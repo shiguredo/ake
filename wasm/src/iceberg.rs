@@ -122,6 +122,8 @@ impl IcebergArtifacts {
                         }
                         o.member("partitionKind", partition_value_kind_name(bounds.kind()))?;
                     }
+                    // NULL のパーティションを含むかどうか。境界が無くても真になり得る
+                    o.member("partitionContainsNull", entry.contains_null)?;
                     Ok(())
                 }))?;
             }
@@ -302,6 +304,22 @@ fn parse_partition_bounds(input: JsonValue<'_, '_>) -> Result<Option<PartitionBo
     }
 }
 
+/// manifest list のパーティションの要約から、NULL のパーティションを含むかどうかを読む。
+///
+/// 以前の版の Ake はこの項目を書いていなかった。その場合でも、void transform の要約は
+/// NULL のパーティションであるため、ここで補う。
+fn parse_partition_contains_null(input: JsonValue<'_, '_>) -> Result<bool, String> {
+    if let Some(contains_null) =
+        optional::<bool>(input, "partitionContainsNull").map_err(text_error)?
+    {
+        return Ok(contains_null);
+    }
+    Ok(optional::<String>(input, "partitionKind")
+        .map_err(text_error)?
+        .as_deref()
+        == Some("void"))
+}
+
 /// manifest list に書く、パーティション値の型の名前を返す。
 fn partition_value_kind_name(kind: PartitionValueKind) -> &'static str {
     match kind {
@@ -380,6 +398,7 @@ struct PreviousManifestInput {
     min_sequence_number: i64,
     first_row_id: Option<i64>,
     partition_bounds: Option<PartitionBounds>,
+    contains_null: bool,
 }
 
 impl PreviousManifestInput {
@@ -399,6 +418,7 @@ impl PreviousManifestInput {
             min_sequence_number: long(input, "minSequenceNumber")?,
             first_row_id: optional_long(input, "firstRowId")?,
             partition_bounds: parse_partition_bounds(input)?,
+            contains_null: parse_partition_contains_null(input)?,
         })
     }
 
@@ -418,6 +438,7 @@ impl PreviousManifestInput {
             min_sequence_number: self.min_sequence_number,
             first_row_id: self.first_row_id,
             partition_bounds: self.partition_bounds.clone(),
+            contains_null: self.contains_null,
         }
     }
 }
@@ -741,9 +762,10 @@ fn fields_extend(previous: &[Field], next: &[Field]) -> bool {
 
 /// パーティションの指定を、Iceberg の partition spec にする。
 ///
-/// 値 transform のソースは NULL を許容しないユーザーのカラムでなければならない。identity
-/// transform は Int64 か String のカラムを受け付け、bucket / truncate / void は Int64 の
-/// カラムだけを受け付ける。時間 transform のソースは受け付けた時刻から作る合成カラムだけである。
+/// 値 transform のソースはユーザーのカラムでなければならない。identity transform は Int64 か
+/// String のカラムを受け付け、bucket / truncate / void は Int64 のカラムだけを受け付ける。
+/// NULL を許容するカラムも受け付ける (NULL の行は NULL パーティションへ送る)。時間 transform
+/// のソースは受け付けた時刻から作る合成カラムだけである。
 fn partition_spec_of(
     fields: &[Field],
     transform: PartitionTransform,
@@ -770,11 +792,6 @@ fn partition_spec_of(
                 } else {
                     format!("partition source column must be int64: column={column}")
                 });
-            }
-            if field.is_nullable() {
-                return Err(format!(
-                    "partition source column must not be nullable: column={column}"
-                ));
             }
             let source_id =
                 i32::try_from(index + 1).map_err(|_| String::from("too many partition columns"))?;

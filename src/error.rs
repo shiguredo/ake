@@ -134,13 +134,6 @@ pub enum Error {
         /// ソースに指定したカラムの名前。
         name: String,
     },
-    /// 値 transform のソースに指定したカラムが NULL を許容している。
-    ///
-    /// NULL の行をどのパーティションへ入れるかを決められないため受け付けない。
-    PartitionSourceNullable {
-        /// ソースに指定したカラムの名前。
-        name: String,
-    },
     /// identity transform のパーティションを、保持期間つきのストアで作ろうとした。
     ///
     /// identity transform のパーティションは受け付けた時刻を持たないため、期限切れにできない。
@@ -331,10 +324,6 @@ impl core::fmt::Display for Error {
             Error::PartitionSourceNotIdentityType { name } => write!(
                 f,
                 "partition source column must be int64 or string for the identity transform: name={name:?}"
-            ),
-            Error::PartitionSourceNullable { name } => write!(
-                f,
-                "partition source column must not be nullable: name={name:?}"
             ),
             Error::IdentityPartitionWithRetention { name } => write!(
                 f,

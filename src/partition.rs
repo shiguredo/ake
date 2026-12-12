@@ -9,6 +9,8 @@
 //! 値 transform のソースは、identity transform では Int64 か String のカラムであり、
 //! bucket / truncate / void では Int64 のカラムである。String の identity transform の
 //! キーは、値そのものではなく値の UTF-8 バイト列を URL-safe base64 で表したものである。
+//! 値 transform のソースのカラムは NULL を許容し、NULL の行は transform を適用せずに
+//! 1 つの NULL パーティション ([`PartitionKey::Null`]) へ送る。
 
 use alloc::format;
 use alloc::string::String;
@@ -36,6 +38,12 @@ pub enum PartitionKey {
     Truncated(i64),
     /// void transform のキー。すべての行が 1 つのパーティションに入る。
     Void,
+    /// 値 transform のソースのカラムが NULL である行のキー。
+    ///
+    /// NULL には transform を適用できないため、値 transform の結果のパーティションとは
+    /// 別の 1 つのパーティションへ送る。void transform の [`PartitionKey::Void`] とは
+    /// 意味が違う (void は NULL でない行も含めたすべての行を 1 つにまとめる)。
+    Null,
 }
 
 impl PartitionKey {
@@ -47,7 +55,8 @@ impl PartitionKey {
             | Self::StringIdentity(_)
             | Self::Bucket(_)
             | Self::Truncated(_)
-            | Self::Void => None,
+            | Self::Void
+            | Self::Null => None,
         }
     }
 
@@ -62,7 +71,8 @@ impl PartitionKey {
             | Self::StringIdentity(_)
             | Self::Bucket(_)
             | Self::Truncated(_)
-            | Self::Void => None,
+            | Self::Void
+            | Self::Null => None,
         }
     }
 
@@ -76,7 +86,8 @@ impl PartitionKey {
             | Self::Identity(_)
             | Self::Bucket(_)
             | Self::Truncated(_)
-            | Self::Void => None,
+            | Self::Void
+            | Self::Null => None,
         }
     }
 
@@ -88,7 +99,8 @@ impl PartitionKey {
             | Self::Identity(_)
             | Self::StringIdentity(_)
             | Self::Truncated(_)
-            | Self::Void => None,
+            | Self::Void
+            | Self::Null => None,
         }
     }
 
@@ -100,7 +112,8 @@ impl PartitionKey {
             | Self::Identity(_)
             | Self::StringIdentity(_)
             | Self::Bucket(_)
-            | Self::Void => None,
+            | Self::Void
+            | Self::Null => None,
         }
     }
 
@@ -121,6 +134,11 @@ impl PartitionKey {
         matches!(self, Self::Void)
     }
 
+    /// 値 transform のソースが NULL である行のキーかどうかを返す。
+    pub fn is_null(&self) -> bool {
+        matches!(self, Self::Null)
+    }
+
     /// 時間 transform のキーかどうかを返す。
     pub fn is_time_window(&self) -> bool {
         matches!(self, Self::TimeWindow(_))
@@ -132,8 +150,8 @@ impl PartitionKey {
     /// `i64_` に続く Int64 の two's complement の 16 桁 16 進表記、String の identity
     /// transform では `s_` に続く UTF-8 バイト列の URL-safe base64 (パディングなし) で
     /// ある。bucket transform は `bucket_` に続く 10 進表記、truncate transform は
-    /// `trunc_` に続く 16 桁 16 進表記、void transform は `void` である。どの表現も
-    /// 文字列から元の値へ一意に戻せる。
+    /// `trunc_` に続く 16 桁 16 進表記、void transform は `void`、NULL パーティションは
+    /// `null` である。どの表現も文字列から元の値へ一意に戻せる。
     pub(crate) fn directory_name(&self) -> String {
         match self {
             Self::TimeWindow(partition_start_ms) => format!("{partition_start_ms}"),
@@ -146,6 +164,7 @@ impl PartitionKey {
             Self::Bucket(value) => format!("bucket_{value}"),
             Self::Truncated(value) => format!("trunc_{:016x}", *value as u64),
             Self::Void => String::from("void"),
+            Self::Null => String::from("null"),
         }
     }
 }
@@ -267,18 +286,23 @@ impl PartitionSpec {
 
     /// ユーザーのカラムの値で分ける identity transform の spec を作る。
     ///
-    /// ソースのカラムは Int64 か String であり、NULL を許容しない。Int64 の値は
-    /// [`PartitionKey::Identity`]、String の値は [`PartitionKey::StringIdentity`] になる。
+    /// ソースのカラムは Int64 か String である。Int64 の値は
+    /// [`PartitionKey::Identity`]、String の値は [`PartitionKey::StringIdentity`]、NULL の
+    /// 行は [`PartitionKey::Null`] になる。
     pub fn identity(column_index: usize) -> Self {
         Self::user_column(column_index, PartitionTransform::Identity)
     }
 
     /// ユーザーのカラムの Int64 値を N 個の bucket に分ける spec を作る。
+    ///
+    /// NULL の行は bucket を計算せずに [`PartitionKey::Null`] へ送る。
     pub fn bucket(column_index: usize, buckets: u32) -> Self {
         Self::user_column(column_index, PartitionTransform::Bucket(buckets))
     }
 
     /// ユーザーのカラムの Int64 値を幅 W で切り捨てる spec を作る。
+    ///
+    /// NULL の行は切り捨てずに [`PartitionKey::Null`] へ送る。
     pub fn truncate(column_index: usize, width: u32) -> Self {
         Self::user_column(column_index, PartitionTransform::Truncate(width))
     }
@@ -410,6 +434,38 @@ mod tests {
         assert_eq!(PartitionKey::Truncated(-10).time_window(), None);
         assert!(PartitionKey::Void.is_void());
         assert!(!PartitionKey::Void.is_identity());
+    }
+
+    /// NULL パーティションのキーは void transform のキーと取り違えず、ほかのキーとも衝突しない。
+    #[test]
+    fn null_key_is_distinct_from_the_void_key() {
+        // パスの名前は `null` であり、void transform の `void` とは別のディレクトリになる
+        assert_eq!(PartitionKey::Null.directory_name(), "null");
+        assert!(PartitionKey::Null.is_null());
+        assert!(!PartitionKey::Null.is_void());
+        assert!(!PartitionKey::Null.is_identity());
+        assert!(!PartitionKey::Null.is_time_window());
+        assert_eq!(PartitionKey::Null.time_window(), None);
+        assert_eq!(PartitionKey::Null.identity_value(), None);
+        assert_eq!(PartitionKey::Null.string_identity_value(), None);
+        assert_eq!(PartitionKey::Null.bucket_value(), None);
+        assert_eq!(PartitionKey::Null.truncated_value(), None);
+        assert!(!PartitionKey::Void.is_null());
+        assert_ne!(PartitionKey::Null, PartitionKey::Void);
+        // 値 transform のキーの中でも、NULL はどの値とも一致しない
+        for key in [
+            PartitionKey::Identity(0),
+            PartitionKey::StringIdentity(String::from("null")),
+            PartitionKey::Bucket(0),
+            PartitionKey::Truncated(0),
+            PartitionKey::TimeWindow(0),
+        ] {
+            assert_ne!(
+                PartitionKey::Null,
+                key,
+                "NULL パーティションと衝突した: key={key:?}"
+            );
+        }
     }
 
     /// String の identity transform のキーは、値の UTF-8 バイト列の URL-safe base64 になる。

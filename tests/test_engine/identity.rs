@@ -261,9 +261,9 @@ fn identity_partition_cannot_be_combined_with_retention() {
     );
 }
 
-/// ソースに使えるのは、Int64 か String で NULL を許容しないユーザーのカラムだけである。
+/// ソースに使えるのは、Int64 か String のユーザーのカラムだけである。
 #[test]
-fn identity_source_must_be_a_non_nullable_int64_or_string_column() {
+fn identity_source_must_be_an_int64_or_string_column() {
     let (mut engine, _storage) = ready_engine(EngineConfig::new());
     // identity transform が扱えるのは Int64 と String だけである
     let float_schema = Schema::new(vec![Field::new("kind", DataType::Float64)]).expect("正しい");
@@ -282,13 +282,14 @@ fn identity_source_must_be_a_non_nullable_int64_or_string_column() {
         })
     );
 
+    // NULL を許容するカラムもソースにできる。NULL の行は NULL パーティションへ入る。
+    // ここまでの作成はどれも失敗しているため、最初のテーブルの ID になる
     let nullable_schema =
         Schema::new(vec![Field::nullable("kind", DataType::Int64)]).expect("正しい");
     assert_eq!(
         engine.create_table_with_partition("nullable", nullable_schema, PartitionSpec::identity(0)),
-        Err(Error::PartitionSourceNullable {
-            name: String::from("kind"),
-        })
+        Ok(TableId::new(0)),
+        "NULL を許容するカラムをソースにできなかった"
     );
 
     assert_eq!(
@@ -330,31 +331,64 @@ fn recovery_rejects_a_table_whose_partition_kind_changed() {
     );
 }
 
-/// NULL を許容しないソースに NULL の行を追加すると、状態を変えずに拒否する。
+/// NULL を許容するソースの NULL の行は、NULL パーティションへ送る。
 #[test]
-fn null_source_value_is_rejected_without_changing_state() {
+fn null_source_value_goes_to_the_null_partition() {
     let (mut engine, mut storage) = ready_engine(EngineConfig::new());
-    let table = create_identity_table(&mut engine);
+    let table = engine
+        .create_table_with_partition(
+            "events",
+            Schema::new(vec![
+                Field::nullable("kind", DataType::Int64),
+                Field::new("value", DataType::Int64),
+            ])
+            .expect("スキーマは正しい"),
+            PartitionSpec::identity(0),
+        )
+        .expect("NULL を許容するソースで identity transform のテーブルを作れる");
+    // 2 行目が NULL である。NULL の行は transform を適用せず、値のパーティションに入れない
     let batch = ColumnBatch::new(vec![
-        Column::int64(vec![1, 2])
+        Column::int64(vec![1, 0])
             .with_validity(vec![true, false])
             .expect("有効フラグは正しい"),
         Column::int64(vec![10, 20]),
     ])
     .expect("バッチは正しい");
-    assert_eq!(
-        engine.append(table, &batch, 0),
-        Err(Error::Parquet {
-            error: ake::parquet::error::Error::UnexpectedNull { index: 0 },
-        })
-    );
-    // 拒否した追加は、セグメントも時計も変えない
-    assert!(engine.segments().is_empty());
-    let commit = engine.commit().expect("コミットできる");
+    engine.append(table, &batch, 0).expect("追加できる");
+    engine.commit().expect("コミットできる");
     storage.run(&mut engine);
+
+    let mut sealed = sealed_segments(&notifications(&mut engine));
+    sealed.sort();
     assert_eq!(
-        notifications(&mut engine),
-        vec![Notification::CommitCompleted { commit }]
+        sealed,
+        vec![
+            (
+                "tables/events/p/i64_0000000000000001/000000.parquet".to_string(),
+                PartitionKey::Identity(1),
+                0
+            ),
+            (
+                "tables/events/p/null/000000.parquet".to_string(),
+                PartitionKey::Null,
+                0
+            ),
+        ],
+        "NULL の行が NULL パーティション以外へ入った"
+    );
+
+    // NULL パーティションのファイルには、NULL の行だけが入る
+    let bytes = storage
+        .files
+        .get("tables/events/p/null/000000.parquet")
+        .expect("NULL パーティションのファイルがある");
+    assert_eq!(rows_of(bytes), (vec![0], vec![20]));
+    let reader = ParquetReader::new(bytes).expect("セグメントを読める");
+    let recovered = reader.read_row_group(0, 1024).expect("行を読める");
+    assert_eq!(
+        recovered.columns()[0].validity(),
+        Some(&[false][..]),
+        "NULL の行の有効フラグが失われた"
     );
 }
 

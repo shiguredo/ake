@@ -5,6 +5,7 @@
 
 mod compaction;
 mod identity;
+mod null_partition;
 mod partition;
 mod retention;
 mod schema;

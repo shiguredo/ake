@@ -275,7 +275,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 `RecoveryFailure` は `ListFailed`、`LegacyLayout { path }`、`UnalignedPartition { path, start_ms }` を持つ。
 
-`SegmentInfo` は、`path`、`table`、`partition_ms`、`partition`、`sequence`、`last_sequence`、`num_bytes`、`num_rows` を持つ。`partition` は時間 transform の開始時刻か、値 transform (`identity`、`bucket[N]`、`truncate[W]`、`void`) の結果であり、`partition_start_ms()`、`partition_identity_value()`、`partition_string_identity_value()`、`partition_bucket_value()`、`partition_truncated_value()`、`partition_is_void()` で取り出す。まとめたセグメントでは、`sequence` が範囲の最初の連番、`last_sequence` が最後の連番になる。起動時に見つけた過去のセグメントの `num_rows` は `None` である。
+`SegmentInfo` は、`path`、`table`、`partition_ms`、`partition`、`sequence`、`last_sequence`、`num_bytes`、`num_rows` を持つ。`partition` は時間 transform の開始時刻か、値 transform (`identity`、`bucket[N]`、`truncate[W]`、`void`) の結果であり、`partition_start_ms()`、`partition_identity_value()`、`partition_string_identity_value()`、`partition_bucket_value()`、`partition_truncated_value()`、`partition_is_void()`、`partition_is_null()` で取り出す。`partition_is_null()` は、値 transform のソースのカラムが NULL である行のパーティションであることを表す。まとめたセグメントでは、`sequence` が範囲の最初の連番、`last_sequence` が最後の連番になる。起動時に見つけた過去のセグメントの `num_rows` は `None` である。
 
 `PartitionDropped` と `PartitionDropFailed` の `table` は `String`、`SegmentFailed` の `table` は `TableId` である。`expiry_candidate_bytes`、`PartitionDropped.bytes`、`PartitionDropFailed.bytes` は、合計が `u64` の上限を超えると飽和する。`CompactionFailed.skipped` は `Option<String>` である。
 
@@ -566,7 +566,7 @@ tables/<テーブル名>/p/<epoch_ms>/000001.parquet.tmp     書き込み中の�
 tables/<テーブル名>/p/<epoch_ms>/000002-000005.parquet  連番 2 から 5 のセグメントをまとめたもの
 ```
 
-- パスは不透明な保存形式であり、パーティションの幅は含まれない。幅は設定の `partition_ms` から取る。Int64 の identity transform のパーティションは `tables/<table>/p/i64_<16 桁 16 進>/`、String の identity transform は `tables/<table>/p/s_<URL-safe base64>/`、bucket transform は `tables/<table>/p/bucket_<値>/`、truncate transform は `tables/<table>/p/trunc_<16 桁 16 進>/`、void transform は `tables/<table>/p/void/` になる
+- パスは不透明な保存形式であり、パーティションの幅は含まれない。幅は設定の `partition_ms` から取る。Int64 の identity transform のパーティションは `tables/<table>/p/i64_<16 桁 16 進>/`、String の identity transform は `tables/<table>/p/s_<URL-safe base64>/`、bucket transform は `tables/<table>/p/bucket_<値>/`、truncate transform は `tables/<table>/p/trunc_<16 桁 16 進>/`、void transform は `tables/<table>/p/void/`、値 transform のソースのカラムが NULL である行は `tables/<table>/p/null/` になる
 - セグメントは `.tmp` で終わる名前で書き込み、Footer まで書き終えて同期した後に、`.parquet` へ名前を変更する
   - `.parquet` で終わるファイルは、常に完全な Parquet ファイルである
 - 同期は書き込みの成功を、名前の変更は同期の成功を確認してから依頼する

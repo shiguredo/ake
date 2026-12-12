@@ -204,9 +204,10 @@ fn validate_retention(config: &EngineConfig) -> Result<(), Error> {
 
 /// テーブルのパーティションの指定を、スキーマと突き合わせて検証する。
 ///
-/// 値 transform のソースは NULL を許容しないユーザーのカラムでなければならない。identity
-/// transform は Int64 か String のカラムを受け付け、bucket / truncate / void は Int64 の
-/// カラムだけを受け付ける。時間 transform のソースは受け付けた時刻から作る合成カラムだけである。
+/// 値 transform のソースはユーザーのカラムでなければならない。identity transform は Int64
+/// か String のカラムを受け付け、bucket / truncate / void は Int64 のカラムだけを受け付ける。
+/// NULL を許容するカラムも受け付け、NULL の行は NULL パーティションへ送る。時間 transform
+/// のソースは受け付けた時刻から作る合成カラムだけである。
 fn validate_partition_spec(schema: &Schema, partition: &PartitionSpec) -> Result<(), Error> {
     // transform のパラメータは、直接 spec を組み立てた場合にも検証する。0 を受け付けると
     // 追記のたびに 0 で割ることになり、上限を超えると Iceberg の int に収まらない
@@ -276,11 +277,6 @@ fn validate_partition_spec(schema: &Schema, partition: &PartitionSpec) -> Result
                     }
                 });
             }
-            if field.is_nullable() {
-                return Err(Error::PartitionSourceNullable {
-                    name: field.name().to_string(),
-                });
-            }
             Ok(())
         }
     }
@@ -307,6 +303,10 @@ fn partition_key_matches_transform(
         (PartitionKey::Bucket(_), PartitionTransform::Bucket(_)) => true,
         (PartitionKey::Truncated(_), PartitionTransform::Truncate(_)) => true,
         (PartitionKey::Void, PartitionTransform::Void) => true,
+        // NULL パーティションは、NULL を取り得る値 transform のキーである
+        (PartitionKey::Null, PartitionTransform::Identity)
+        | (PartitionKey::Null, PartitionTransform::Bucket(_))
+        | (PartitionKey::Null, PartitionTransform::Truncate(_)) => true,
         _ => false,
     }
 }
@@ -477,9 +477,11 @@ fn partition_key_of_value(transform: PartitionTransform, value: i64) -> Partitio
 /// バッチを、値 transform の結果ごとに分割する。
 ///
 /// 並び順はパーティションキーの昇順であり、どのパーティションでも元の行の順序を保つ。
-/// ソースのカラムがテーブルのスキーマの型と違う場合と、NULL を含む場合は、エンコーダーと
-/// 同じエラーで拒否する。`source_type` はテーブルのスキーマにあるソースのカラムの型であり、
-/// identity transform では Int64 か String、それ以外の値 transform では Int64 である。
+/// ソースのカラムがテーブルのスキーマの型と違う場合は、エンコーダーと同じエラーで拒否する。
+/// ソースのカラムが NULL の行は transform を適用せず、[`PartitionKey::Null`] の 1 つの
+/// パーティションへ送る。void transform だけは NULL でない行と同じパーティションへ送る。
+/// `source_type` はテーブルのスキーマにあるソースのカラムの型であり、identity transform では
+/// Int64 か String、それ以外の値 transform では Int64 である。
 fn partition_groups(
     batch: &ColumnBatch,
     transform: PartitionTransform,
@@ -504,18 +506,20 @@ fn partition_groups(
             },
         });
     }
-    if source.null_count() > 0 {
-        return Err(Error::Parquet {
-            error: crate::parquet::error::Error::UnexpectedNull {
-                index: source_index,
-            },
-        });
-    }
+    // NULL を NULL パーティションへ分けるのは、値 transform の中で void 以外のときだけである。
+    // void transform は値によらずすべての行を 1 つのパーティションへ送る
+    let routes_nulls = !matches!(transform, PartitionTransform::Void);
+    let validity = source.validity();
     // パーティションキーごとに行の位置を集める。行は元の順序のまま残す
     let mut rows_by_partition: BTreeMap<PartitionKey, Vec<usize>> = BTreeMap::new();
+    let mut null_rows: Vec<usize> = Vec::new();
     match source.values() {
         crate::parquet::column::Values::Int64(values) => {
             for (row, value) in values.iter().enumerate() {
+                if routes_nulls && !is_valid_row(validity, row) {
+                    null_rows.push(row);
+                    continue;
+                }
                 rows_by_partition
                     .entry(partition_key_of_value(transform, *value))
                     .or_default()
@@ -537,6 +541,10 @@ fn partition_groups(
             // 値ごとに行の位置を集める。値の複写は 1 パーティションにつき 1 回にする
             let mut rows_by_value: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
             for (row, value) in values.iter().enumerate() {
+                if routes_nulls && !is_valid_row(validity, row) {
+                    null_rows.push(row);
+                    continue;
+                }
                 rows_by_value.entry(value.as_str()).or_default().push(row);
             }
             for (value, rows) in rows_by_value {
@@ -553,12 +561,22 @@ fn partition_groups(
             });
         }
     }
+    if !null_rows.is_empty() {
+        rows_by_partition.insert(PartitionKey::Null, null_rows);
+    }
     let mut groups = Vec::with_capacity(rows_by_partition.len());
     for (partition, rows) in rows_by_partition {
         let batch = batch.select_rows(&rows);
         groups.push(PartitionGroup { partition, batch });
     }
     Ok(groups)
+}
+
+/// 行の値が NULL でないかどうかを返す。
+///
+/// 列に NULL が 1 つも無ければ、有効フラグの並び自体が無い。
+fn is_valid_row(validity: Option<&[bool]>, row: usize) -> bool {
+    validity.is_none_or(|validity| validity[row])
 }
 
 impl Engine {
@@ -675,7 +693,7 @@ impl Engine {
     /// - 予約されたカラム名がある ([`Error::ReservedColumnName`])
     /// - パーティションの指定が正しくない ([`Error::InvalidPartitionSpec`]、
     ///   [`Error::UnknownPartitionSource`]、[`Error::PartitionSourceNotInt64`]、
-    ///   [`Error::PartitionSourceNotIdentityType`]、[`Error::PartitionSourceNullable`])
+    ///   [`Error::PartitionSourceNotIdentityType`])
     /// - 値 transform のパーティションに保持期間を適用しようとした
     ///   ([`Error::IdentityPartitionWithRetention`]、[`Error::ValuePartitionWithRetention`])
     /// - 復旧で見つけた同じテーブルのセグメントのパーティションの種類が、spec と違う
@@ -1042,8 +1060,10 @@ impl Engine {
     /// ソースのカラムの値に transform を適用し、結果ごとにバッチを分割して、結果ごとの
     /// セグメントへ追加する。identity transform では Int64 の値と String の値のどちらも
     /// パーティションのキーになり、String では値ごとに `p/s_<base64url>/` のセグメントへ
-    /// 分かれる。結果ごとにセグメントを開いたままにするため、アクティブパーティションの
-    /// ローテーションは使わない。セグメントのローテーションは、サイズとコミットだけで行う。
+    /// 分かれる。ソースのカラムが NULL の行は 1 つの `p/null/` のセグメントへまとめる
+    /// (void transform だけは NULL でない行と同じ `p/void/` へ送る)。結果ごとにセグメントを
+    /// 開いたままにするため、アクティブパーティションのローテーションは使わない。セグメントの
+    /// ローテーションは、サイズとコミットだけで行う。
     ///
     /// 状態を変える前に、分割したすべてのバッチを検証する。1 つでも検証に失敗した場合は、
     /// 時計もセグメントも変えない。

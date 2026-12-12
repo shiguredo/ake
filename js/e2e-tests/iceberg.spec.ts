@@ -810,6 +810,114 @@ test("Iceberg の仮想 FS 読み取りを一通り検証する", async ({ page,
   for (const message of retentionErrors) {
     assert.match(String(message), /value partition/u);
   }
+
+  const nullPartition = scenarioOf(results, "null_partition");
+  assertSucceeded(nullPartition);
+  // transform の結果のパーティションごとと、NULL パーティションにデータファイルができる
+  assert.deepEqual(nullPartition.details["dataFiles"], {
+    null_identity_events: 3,
+    null_bucket_events: 2,
+    null_truncate_events: 2,
+    null_string_events: 3,
+  });
+
+  const nullPaths = nullPartition.details["paths"];
+  if (!isRecord(nullPaths)) {
+    assert.fail("null_partition の paths が対応表ではない");
+  }
+  // NULL の行だけのデータファイルは、`p/null` のパスになる
+  for (const [table, pattern, fileCount] of [
+    [
+      "null_identity_events",
+      /^tables\/null_identity_events\/p\/(?<partition>i64_[0-9a-f]{16}|null)\/000000\.parquet$/u,
+      3,
+    ],
+    [
+      "null_bucket_events",
+      /^tables\/null_bucket_events\/p\/(?<partition>bucket_[0-9]+|null)\/000000\.parquet$/u,
+      2,
+    ],
+    [
+      "null_truncate_events",
+      /^tables\/null_truncate_events\/p\/(?<partition>trunc_[0-9a-f]{16}|null)\/000000\.parquet$/u,
+      2,
+    ],
+    [
+      "null_string_events",
+      /^tables\/null_string_events\/p\/(?<partition>s_[A-Za-z0-9_-]*|null)\/000000\.parquet$/u,
+      3,
+    ],
+  ] as const) {
+    const tablePaths: unknown = nullPaths[table];
+    if (!isStringArray(tablePaths)) {
+      assert.fail(`${table} の paths が文字列の配列ではない`);
+    }
+    assert.equal(tablePaths.length, fileCount, `データファイルの数が違う: table=${table}`);
+    for (const tablePath of tablePaths) {
+      assert.match(tablePath, pattern, `NULL を含む値 transform のパスではない: path=${tablePath}`);
+    }
+    assert.ok(
+      tablePaths.some((tablePath) => tablePath.includes("/p/null/")),
+      `NULL パーティションのデータファイルが無い: table=${table}`,
+    );
+  }
+
+  // DuckDB は、NULL の行を kind が NULL のまとまりとして数える
+  const nullKinds = nullPartition.details["duckKinds"];
+  if (!isRecord(nullKinds)) {
+    assert.fail("null_partition の duckKinds が対応表ではない");
+  }
+  assert.deepEqual(nullKinds["null_identity_events"], [
+    ["-2", 1],
+    ["1", 2],
+    ["null", 2],
+  ]);
+  assert.deepEqual(nullKinds["null_bucket_events"], [
+    ["34", 2],
+    ["null", 2],
+  ]);
+  assert.deepEqual(nullKinds["null_truncate_events"], [
+    ["-1", 2],
+    ["null", 2],
+  ]);
+  assert.deepEqual(nullKinds["null_string_events"], [
+    ["", 1],
+    ["a", 1],
+    ["null", 2],
+  ]);
+  assert.deepEqual(nullPartition.details["duckCounts"], {
+    null_identity_events: 5,
+    null_bucket_events: 4,
+    null_truncate_events: 4,
+    null_string_events: 4,
+  });
+
+  // NULL を含む manifest でも、partition spec の統計を読める
+  const nullStatsErrors = nullPartition.details["partitionStatsErrors"];
+  if (!isRecord(nullStatsErrors)) {
+    assert.fail("null_partition の partitionStatsErrors が対応表ではない");
+  }
+  const nullStats = nullPartition.details["partitionStats"];
+  if (!isRecord(nullStats)) {
+    assert.fail("null_partition の partitionStats が対応表ではない");
+  }
+  for (const [table, name, transform] of [
+    ["null_identity_events", "kind", "identity"],
+    ["null_bucket_events", "kind_bucket", "bucket[16]"],
+    ["null_truncate_events", "kind_trunc", "truncate[10]"],
+    ["null_string_events", "kind", "identity"],
+  ] as const) {
+    assert.equal(nullStatsErrors[table], "", `統計の取得に失敗した: table=${table}`);
+    const stats = recordsOf(nullStats[table]);
+    assert.equal(stats.length, 1, `統計の行数が違う: table=${table}`);
+    const [valueStat] = stats;
+    assert.equal(valueStat?.["transform"], transform);
+    assert.equal(valueStat?.["name"], name);
+    assert.match(String(valueStat?.["source"]), /kind/u);
+  }
+
+  // 開き直しても、NULL の行も含めてすべての行を読める
+  assert.equal(nullPartition.details["reopenedCount"], 17);
 });
 
 test("2 つのタブから同じ Iceberg テーブルを読める", async ({ page }) => {

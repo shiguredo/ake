@@ -8,6 +8,8 @@ import { Store } from "@shiguredo/ake";
 
 import { ICEBERG_SCAN, forgetFiles, runQuery } from "./duckdb.ts";
 import type { QueryResult } from "./duckdb.ts";
+import { runNullPartitionDemo } from "./null_partition.ts";
+import type { NullPartitionRow } from "./null_partition.ts";
 import { runStringIdentityDemo } from "./string_identity.ts";
 import type { StringIdentityRow } from "./string_identity.ts";
 import { startLoopback } from "./webrtc.ts";
@@ -221,6 +223,16 @@ export const stringIdentityRows = signal<readonly StringIdentityRow[] | undefine
 
 /** String の identity transform のデモを実行しているかどうか */
 export const stringIdentityRunning = signal(false);
+
+/**
+ * NULL を含む値 transform のデモの結果
+ *
+ * まだ実行していなければ undefined である。
+ */
+export const nullPartitionRows = signal<readonly NullPartitionRow[] | undefined>();
+
+/** NULL を含む値 transform のデモを実行しているかどうか */
+export const nullPartitionRunning = signal(false);
 
 /** OPFS のストアのディレクトリの中の 1 件 */
 interface OpfsEntry {
@@ -608,6 +620,29 @@ export async function runStringIdentityDemoOnce(): Promise<void> {
     errorMessage.value = messageOf(error);
   } finally {
     stringIdentityRunning.value = false;
+  }
+}
+
+/**
+ * NULL を含む値 transform のデモを実行する
+ *
+ * 保持期間を設定したストアでは値 transform のテーブルを作れないため、このデモは本体とは
+ * 別の、保持期間を設定しないストアを使う。結果は transform の結果ごとのパスと行数であり、
+ * NULL の行だけのパーティションには `p/null` が付く。
+ */
+export async function runNullPartitionDemoOnce(): Promise<void> {
+  if (nullPartitionRunning.value) {
+    return;
+  }
+  nullPartitionRunning.value = true;
+  errorMessage.value = "";
+  notice.value = "";
+  try {
+    nullPartitionRows.value = await runNullPartitionDemo();
+  } catch (error) {
+    errorMessage.value = messageOf(error);
+  } finally {
+    nullPartitionRunning.value = false;
   }
 }
 

@@ -20,7 +20,8 @@ pub struct SegmentInfo {
     ///
     /// 時間 transform ではパーティションの開始時刻、identity transform では Int64 か
     /// String のカラムの値である。区別しないと、時間のパーティションと identity の
-    /// パーティションを取り違えて、リテンションやコンパクションの対象を誤る。
+    /// パーティションを取り違えて、リテンションやコンパクションの対象を誤る。値 transform
+    /// のソースが NULL の行は、値 transform の結果とは別の NULL パーティションに入る。
     pub partition: PartitionKey,
     /// パーティションの中でのセグメントの連番。
     ///
@@ -78,5 +79,12 @@ impl SegmentInfo {
     /// void transform のパーティションかどうかを返す。
     pub fn partition_is_void(&self) -> bool {
         self.partition.is_void()
+    }
+
+    /// 値 transform のソースが NULL である行のパーティションかどうかを返す。
+    ///
+    /// void transform のパーティションでは `false` を返す。
+    pub fn partition_is_null(&self) -> bool {
+        self.partition.is_null()
     }
 }

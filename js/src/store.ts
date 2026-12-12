@@ -79,6 +79,9 @@ function segmentPartitionKey(segment: WorkerSegmentInfo): string {
   if (segment.partitionVoid === true) {
     return "void";
   }
+  if (segment.partitionNull === true) {
+    return "null";
+  }
   return String(segment.partitionStartMs);
 }
 
@@ -89,7 +92,8 @@ export function isTimePartitionSegment(segment: SegmentInfo): boolean {
     segment.partitionStringIdentity === undefined &&
     segment.partitionBucket === undefined &&
     segment.partitionTruncated === undefined &&
-    segment.partitionVoid === undefined
+    segment.partitionVoid === undefined &&
+    segment.partitionNull === undefined
   );
 }
 
@@ -246,6 +250,8 @@ export interface SegmentInfo {
   readonly partitionTruncated?: bigint;
   /** void transform のパーティションであれば true */
   readonly partitionVoid?: boolean;
+  /** 値 transform のソースが NULL である行のパーティションであれば true */
+  readonly partitionNull?: boolean;
   /** パーティションの中でのセグメントの連番 */
   readonly sequence: bigint;
   /** まとめた範囲の最後の連番 */
@@ -963,6 +969,9 @@ export class Store {
         }
         if (segment.partitionVoid !== undefined) {
           Object.assign(info, { partitionVoid: segment.partitionVoid });
+        }
+        if (segment.partitionNull !== undefined) {
+          Object.assign(info, { partitionNull: segment.partitionNull });
         }
         paths.set(info, segment.path);
         return info;

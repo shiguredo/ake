@@ -34,6 +34,9 @@ import {
   runStringIdentityDemoOnce,
   stringIdentityRows,
   stringIdentityRunning,
+  nullPartitionRows,
+  nullPartitionRunning,
+  runNullPartitionDemoOnce,
 } from "./state.ts";
 
 const KIBIBYTE = 1024;
@@ -488,6 +491,63 @@ function StringIdentityDemo(): JSX.Element {
   );
 }
 
+/**
+ * NULL を含む値 transform のデモを行う区画
+ *
+ * ソースのカラムが NULL の行は transform を適用せず、`p/null` の 1 つのパーティションへ
+ * まとめることを、transform ごとの保存パスと行数で見せる。保持期間と値 transform の
+ * パーティションは併用できないため、このデモも本体とは別の、保持期間を設定しないストアを使う。
+ */
+function NullPartitionDemo(): JSX.Element {
+  const rows = nullPartitionRows.value;
+  return (
+    <Section title="6. NULL を含む値 transform">
+      <p class="mb-3 text-sm text-slate-600">
+        値 transform のソースのカラムが NULL の行を、NULL の 1
+        つのパーティションへまとめるデモです。NULL には transform を適用できないため、NULL の行は
+        `p/null` のデータファイルへ入ります。行の値は transform の結果のパーティションへ入り、NULL
+        の行はそちらには混ざりません。このデモも本体とは別の、保持期間を設定しないストアを使います。
+      </p>
+      <Button
+        label="デモを実行する"
+        variant="secondary"
+        onClick={() => {
+          void runNullPartitionDemoOnce();
+        }}
+      />
+      {nullPartitionRunning.value && (
+        <span class="ml-3 text-xs text-slate-500">デモを実行しています。</span>
+      )}
+      {rows !== undefined && (
+        <div class="mt-3 overflow-auto rounded border border-slate-200">
+          <table class="w-full text-sm">
+            <thead>
+              <tr class="text-left text-xs text-slate-500">
+                <th class="px-3 py-2 font-normal">テーブル</th>
+                <th class="px-3 py-2 font-normal">transform</th>
+                <th class="px-3 py-2 font-normal">データファイル</th>
+                <th class="px-3 py-2 font-normal">行数</th>
+                <th class="px-3 py-2 font-normal">NULL の行</th>
+              </tr>
+            </thead>
+            <tbody>
+              {rows.map((row) => (
+                <tr class="border-t border-slate-100">
+                  <td class="px-3 py-1 font-mono text-xs">{row.table}</td>
+                  <td class="px-3 py-1 font-mono text-xs">{row.transform}</td>
+                  <td class="px-3 py-1 font-mono text-xs">{row.path}</td>
+                  <td class="px-3 py-1 tabular-nums">{row.rows}</td>
+                  <td class="px-3 py-1">{row.nullPartition ? "はい" : "いいえ"}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+    </Section>
+  );
+}
+
 /** ストアの状態と、直近の失敗の内容 */
 function Status(): JSX.Element {
   const labels = {
@@ -526,6 +586,7 @@ export function App(): JSX.Element {
       <OpfsTree />
       <Query />
       <StringIdentityDemo />
+      <NullPartitionDemo />
     </main>
   );
 }

@@ -235,7 +235,7 @@ test("identity transform のパーティションを、負の値も含めてパ�
   }
 });
 
-test("パーティションの指定は、identity のソースを Int64 の NULL を許容しないカラムに限る", () => {
+test("パーティションの指定は、identity のソースを Int64 のカラムに限る", () => {
   assert.deepEqual(normalizePartition(), { transform: "hour" });
   assert.deepEqual(normalizePartition("day"), { transform: "day" });
   assert.deepEqual(normalizePartition(PARTITION), PARTITION);
@@ -254,11 +254,10 @@ test("パーティションの指定は、identity のソースを Int64 の NUL
       { name: "kind", type: "int32", nullable: false },
     ]);
   }, /must be int64/u);
-  assert.throws(() => {
-    validatePartition({ column: "kind", transform: "identity" }, [
-      { name: "kind", type: "int64", nullable: true },
-    ]);
-  }, /must not be nullable/u);
+  // NULL を許容する Int64 のカラムもソースにできる。NULL の行は NULL パーティションへ入る
+  validatePartition({ column: "kind", transform: "identity" }, [
+    { name: "kind", type: "int64", nullable: true },
+  ]);
   // 正しい指定は受け付ける
   validatePartition(PARTITION, FIELDS);
 });

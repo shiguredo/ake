@@ -311,9 +311,9 @@ fn long_string_value_uses_one_partition() {
     );
 }
 
-/// NULL を許容しないソースに NULL の行を追加すると、状態を変えずに拒否する。
+/// NULL を許容しないソースのカラムに NULL の行を追加すると、状態を変えずに拒否する。
 #[test]
-fn null_source_value_is_rejected_without_changing_state() {
+fn null_source_value_in_a_non_nullable_column_is_rejected() {
     let (mut engine, _storage) = ready_engine(EngineConfig::new());
     let table = create_string_identity_table(&mut engine);
     let batch = ColumnBatch::new(vec![

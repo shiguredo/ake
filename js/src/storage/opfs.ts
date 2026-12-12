@@ -437,14 +437,16 @@ export class OpfsStorage implements StorageBackend {
       const { directories } = splitPath(path);
       const name = directories.pop();
       // パーティションのディレクトリは `tables/<table>/p/<パーティション>` である。
-      // 時間 transform の名前は先頭に 0 を付けない数字、identity / truncate transform の
-      // 名前は接頭辞に続く 16 桁の 16 進数、bucket transform は `bucket_` に続く 10 進数、
-      // void transform は `void` だけであり、それ以外は掃除しない
+      // 時間 transform の名前は先頭に 0 を付けない数字、Int64 の identity transform と
+      // truncate transform の名前は接頭辞に続く 16 桁の 16 進数、String の identity
+      // transform は `s_` に続く URL-safe base64、bucket transform は `bucket_` に続く
+      // 10 進数、void transform は `void`、値 transform のソースが NULL である行は `null`
+      // だけであり、それ以外は掃除しない
       if (
         directories.length !== 3 ||
         directories[2] !== "p" ||
         name === undefined ||
-        !/^(?:(?:0|[1-9][0-9]*)|i64_[0-9a-f]{16}|bucket_(?:0|[1-9][0-9]*)|trunc_[0-9a-f]{16}|void)$/u.test(
+        !/^(?:(?:0|[1-9][0-9]*)|i64_[0-9a-f]{16}|s_[A-Za-z0-9_-]*|bucket_(?:0|[1-9][0-9]*)|trunc_[0-9a-f]{16}|void|null)$/u.test(
           name,
         )
       ) {

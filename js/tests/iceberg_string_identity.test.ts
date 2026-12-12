@@ -247,7 +247,7 @@ test("String の identity transform のパーティションを、空文字列�
   }
 });
 
-test("パーティションの指定は、identity のソースに String (非 NULL) も使える", () => {
+test("パーティションの指定は、identity のソースに String も使える", () => {
   assert.deepEqual(normalizePartition(), { transform: "hour" });
   assert.deepEqual(normalizePartition("day"), { transform: "day" });
   assert.deepEqual(normalizePartition(PARTITION), PARTITION);
@@ -255,10 +255,8 @@ test("パーティションの指定は、identity のソースに String (非 N
   // String の identity transform は受け付ける
   validatePartition(PARTITION, FIELDS);
 
-  // NULL を許容する String のカラムは受け付けない
-  assert.throws(() => {
-    validatePartition(PARTITION, [{ name: "kind", type: "string", nullable: true }]);
-  }, /must not be nullable/u);
+  // NULL を許容する String のカラムもソースにできる
+  validatePartition(PARTITION, [{ name: "kind", type: "string", nullable: true }]);
   // identity transform で扱えない型は受け付けない
   assert.throws(() => {
     validatePartition(PARTITION, [{ name: "kind", type: "binary", nullable: false }]);

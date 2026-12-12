@@ -2011,6 +2011,7 @@ export class IcebergStore {
                 output.partitionBucket === input.partitionBucket &&
                 output.partitionTruncated === input.partitionTruncated &&
                 output.partitionVoid === input.partitionVoid &&
+                output.partitionNull === input.partitionNull &&
                 input.sequence >= output.sequence &&
                 input.lastSequence <= output.lastSequence,
             ),

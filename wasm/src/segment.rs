@@ -104,6 +104,18 @@ impl Engine {
             .map(|_| true)
     }
 
+    /// 確定済みのセグメントが、値 transform のソースが NULL である行のパーティションに
+    /// 属するかを返す。
+    ///
+    /// NULL のパーティションではないパーティション、および添字が範囲外の場合は
+    /// `undefined` を返す。void transform のパーティションは NULL ではない。
+    #[wasm_bindgen(js_name = segmentPartitionIsNull)]
+    pub fn segment_partition_is_null(&self, index: usize) -> Option<bool> {
+        self.segment(index)
+            .filter(|segment| segment.partition_is_null())
+            .map(|_| true)
+    }
+
     /// 確定済みのセグメントの、パーティションの中での連番を返す。
     /// 添字が範囲外の場合は 0 を返す。
     #[wasm_bindgen(js_name = segmentSequence)]

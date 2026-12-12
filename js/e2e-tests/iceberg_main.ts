@@ -4368,6 +4368,181 @@ async function valueTransformsScenario(): Promise<Record<string, unknown>> {
   };
 }
 
+/**
+ * NULL を含む値 transform のシナリオで扱うテーブルの定義
+ *
+ * ソースのカラムは NULL を許容する。`kinds` の undefined は、その行を NULL として
+ * 追加することを表す。
+ */
+interface NullValueTableDefinition {
+  readonly table: string;
+  readonly schema: Schema;
+  readonly partition: PartitionDefinition;
+  readonly kinds: readonly (bigint | string | undefined)[];
+}
+
+/** NULL を含む値 transform のテーブル 1 つを DuckDB で読み、カタログと突き合わせる */
+async function observeNullValueTable(
+  snapshot: CatalogSnapshot,
+  duckdb: DuckDbIceberg,
+  definition: NullValueTableDefinition,
+  observed: ValueTableObserved,
+): Promise<void> {
+  const record = snapshot.records.get(definition.table);
+  if (record === undefined) {
+    throw new Error(`カタログにテーブルのレコードがない: table=${definition.table}`);
+  }
+  observed.dataFiles[definition.table] = record.dataFiles.length;
+  observed.paths[definition.table] = record.dataFiles.map((file) => file.relativePath).toSorted();
+  const metadata: unknown = JSON.parse(new TextDecoder().decode(record.metadataBytes));
+  observed.specs[definition.table] = parsePartitionSpec(metadata);
+
+  await duckdb.register(record, await filesOfRecord(snapshot, definition.table, record));
+  // NULL の行は、DuckDB では kind が NULL のまとまりになる
+  const rows = await duckdb.query(
+    `SELECT kind, count(*) AS count FROM iceberg_scan('${record.tablePath}', version = '${record.version}') GROUP BY kind`,
+  );
+  const counts = rows.map(
+    (row) => [textOf(readValue(row, "kind")) ?? "null", readNumber(row, "count")] as const,
+  );
+  observed.duckKinds[definition.table] = counts
+    .map(([kind, count]) => [kind, count] as const)
+    .toSorted((left, right) => left[0].localeCompare(right[0]));
+  observed.duckCounts[definition.table] = counts.reduce((total, [, count]) => total + count, 0);
+
+  // iceberg_partition_stats() が、NULL を含む manifest でも失敗しないことを確かめる
+  observed.partitionStatsErrors[definition.table] = "";
+  try {
+    const statsRows = await duckdb.query(
+      `SELECT partition_field_name, partition_field_transform, partition_source_columns, lower_bound, upper_bound FROM iceberg_partition_stats('${record.tablePath}')`,
+    );
+    observed.partitionStats[definition.table] = statsRows.map((row) => ({
+      name: textOf(readValue(row, "partition_field_name")),
+      transform: textOf(readValue(row, "partition_field_transform")),
+      source: textOf(readValue(row, "partition_source_columns")),
+      lower: textOf(readValue(row, "lower_bound")),
+      upper: textOf(readValue(row, "upper_bound")),
+    }));
+  } catch (error) {
+    observed.partitionStatsErrors[definition.table] = errorMessage(error);
+  }
+}
+
+/**
+ * NULL を含む値 transform のパーティションを、DuckDB から読めることを確かめるシナリオ
+ *
+ * identity / bucket / truncate のソースに NULL の行を混ぜ、NULL の行だけのパーティションが
+ * `p/null` のデータファイルになり、DuckDB が manifest の null の partition 値を読めることを
+ * 確かめる。String の identity transform も含める。行数は NULL の行も含めて数えられる。
+ */
+async function nullPartitionScenario(): Promise<Record<string, unknown>> {
+  const directory = newDirectory("null-partition");
+  const definitions: readonly NullValueTableDefinition[] = [
+    {
+      table: "null_identity_events",
+      schema: { id: "int32", kind: "int64?" },
+      partition: { column: "kind", transform: "identity" },
+      kinds: [1n, undefined, -2n, 1n, undefined],
+    },
+    {
+      table: "null_bucket_events",
+      schema: { id: "int32", kind: "int64?" },
+      partition: { column: "kind", transform: "bucket[16]" },
+      // 34 の bucket は 3 である
+      kinds: [34n, undefined, 34n, undefined],
+    },
+    {
+      table: "null_truncate_events",
+      schema: { id: "int32", kind: "int64?" },
+      partition: { column: "kind", transform: "truncate[10]" },
+      // -1 は幅 10 で小さい側へ切り捨てられて -10 になる
+      kinds: [-1n, undefined, -1n, undefined],
+    },
+    {
+      table: "null_string_events",
+      schema: { id: "int32", kind: "string?" },
+      partition: { column: "kind", transform: "identity" },
+      // 空文字列は NULL ではないため、`s_` のパーティションに入る
+      kinds: ["a", undefined, "", undefined],
+    },
+  ];
+
+  const observed: ValueTableObserved = {
+    dataFiles: {},
+    paths: {},
+    specs: {},
+    duckKinds: {},
+    duckCounts: {},
+    partitionStats: {},
+    partitionStatsErrors: {},
+  };
+
+  const store = await IcebergStore.open({
+    directory,
+    autoCommitIntervalMs: 0,
+    autoCompactMinSegments: 0,
+    snapshotRetentionCount: 3,
+  });
+  try {
+    for (const definition of definitions) {
+      const table = await store.table(definition.table, definition.schema, {
+        partition: definition.partition,
+      });
+      definition.kinds.forEach((kind, index) => {
+        // NULL の行は、ソースのカラムの値を省略して追加する
+        if (kind === undefined) {
+          table.append({ id: index + 1 });
+        } else {
+          table.append({ id: index + 1, kind });
+        }
+      });
+    }
+    await store.commit();
+
+    const snapshot = await store.snapshot();
+    try {
+      const duckdb = new DuckDbIceberg();
+      await duckdb.open();
+      try {
+        for (const definition of definitions) {
+          await observeNullValueTable(snapshot, duckdb, definition, observed);
+        }
+      } finally {
+        await duckdb.close();
+      }
+    } finally {
+      await snapshot.close();
+    }
+  } finally {
+    await store.close();
+  }
+
+  // 同じ directory を開き直し、NULL を含む値 transform のテーブルをそのまま読める
+  let reopenedCount = 0;
+  const reopened = await IcebergStore.open({
+    directory,
+    autoCommitIntervalMs: 0,
+    autoCompactMinSegments: 0,
+  });
+  try {
+    for (const definition of definitions) {
+      await reopened.table(definition.table, definition.schema, {
+        partition: definition.partition,
+      });
+      const rows = await reopened.read(definition.table);
+      reopenedCount += rows.length;
+    }
+  } finally {
+    await reopened.close();
+    await IcebergStore.destroy(directory);
+  }
+
+  return {
+    ...observed,
+    reopenedCount,
+  };
+}
+
 /** シナリオの一覧 */
 const SCENARIOS: readonly {
   readonly name: string;
@@ -4415,6 +4590,7 @@ const SCENARIOS: readonly {
   { name: "identity_partition", run: identityPartitionScenario },
   { name: "string_identity_partition", run: stringIdentityPartitionScenario },
   { name: "value_transforms", run: valueTransformsScenario },
+  { name: "null_partition", run: nullPartitionScenario },
   { name: "large_events", run: largeEventsScenario },
   { name: "large_random", run: largeRandomScenario },
 ];

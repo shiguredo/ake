@@ -42,7 +42,8 @@ pub const MAX_TRANSFORM_PARAMETER: u32 = i32::MAX as u32;
 /// パーティションのフィールドの、Iceberg のデータ型。
 ///
 /// manifest の partition フィールドの Avro の型と、manifest list の partition summary の
-/// 境界のバイト数を、この型で決める。
+/// 境界のバイト数を、この型で決める。値 transform のパーティションのフィールドは、NULL の
+/// パーティションを表せるように nullable な union にする。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PartitionValueKind {
     /// Avro の `int`。時間 transform と bucket transform が使う。
@@ -216,7 +217,8 @@ pub struct PartitionSpec {
     /// パーティションのフィールドの Iceberg のデータ型。
     ///
     /// identity transform は、ソースのカラムの型 (Int64 は `long`、String は `string`) に
-    /// なる。ほかの transform は transform だけで決まる。
+    /// なる。ほかの transform は transform だけで決まる。値 transform のソースのカラムが
+    /// NULL の行は、この型の値ではなく null を持つ。
     pub value_kind: PartitionValueKind,
 }
 
@@ -309,6 +311,32 @@ impl PartitionSpec {
     /// パーティションのフィールドの Iceberg のデータ型を返す。
     pub fn value_kind(&self) -> PartitionValueKind {
         self.value_kind
+    }
+
+    /// パーティションのフィールドが NULL を取り得るかどうかを返す。
+    ///
+    /// 値 transform のソースのカラムは NULL を許容するため、パーティションのフィールドを
+    /// `["null", ...]` の union にする。時間 transform のソースは Ake が受け付けた時刻から
+    /// 作る合成カラムであり、NULL にならないため union にしない。
+    ///
+    /// 根拠: Apache Iceberg Table Spec の "Manifests" 節。partition の tuple のフィールドは
+    /// optional であり、NULL のパーティションは null として書く。仕様はバージョン付きだが、
+    /// 将来変更される可能性がある。
+    pub fn partition_field_is_nullable(&self) -> bool {
+        self.transform.is_user_column()
+    }
+
+    /// 値 transform の結果として NULL のパーティションを持ち得るかどうかを返す。
+    ///
+    /// void transform はすべての行を 1 つのパーティションへ送るため、transform の結果として
+    /// NULL のパーティションを持つのは identity / bucket / truncate だけである。
+    pub fn has_null_partition(&self) -> bool {
+        matches!(
+            self.transform,
+            PartitionTransform::Identity
+                | PartitionTransform::Bucket(_)
+                | PartitionTransform::Truncate(_)
+        )
     }
 }
 
@@ -695,6 +723,42 @@ mod tests {
         assert!(PartitionSpec::truncate(2, "kind", 8).uses_user_column());
         assert!(PartitionSpec::void(2, "kind").uses_user_column());
         assert!(!PartitionSpec::void(2, "kind").is_identity());
+    }
+
+    /// 値 transform のパーティションのフィールドだけが NULL を取り得る。
+    #[test]
+    fn only_value_partition_fields_accept_null() {
+        // 時間 transform のソースは Ake が作る合成カラムであり、NULL にならない
+        assert!(!PartitionSpec::time(PartitionTransform::Hour).partition_field_is_nullable());
+        assert!(!PartitionSpec::time(PartitionTransform::Hour).has_null_partition());
+        for spec in [
+            PartitionSpec::identity(2, "kind"),
+            PartitionSpec::string_identity(2, "kind"),
+            PartitionSpec::bucket(2, "kind", 16),
+            PartitionSpec::truncate(2, "kind", 8),
+            PartitionSpec::void(2, "kind"),
+        ] {
+            assert!(
+                spec.partition_field_is_nullable(),
+                "値 transform のパーティションのフィールドが NULL を取り得ない: transform={}",
+                spec.transform.name()
+            );
+        }
+        // void transform はすべての行を 1 つのパーティションへ送るため、NULL のパーティションを
+        // transform の結果としては持たない
+        assert!(!PartitionSpec::void(2, "kind").has_null_partition());
+        for spec in [
+            PartitionSpec::identity(2, "kind"),
+            PartitionSpec::string_identity(2, "kind"),
+            PartitionSpec::bucket(2, "kind", 16),
+            PartitionSpec::truncate(2, "kind", 8),
+        ] {
+            assert!(
+                spec.has_null_partition(),
+                "NULL の行を受けるパーティションを持つ transform ではない: transform={}",
+                spec.transform.name()
+            );
+        }
     }
 
     /// transform の名前は、パラメータを含めて往復し、正しくない名前は受け付けない。

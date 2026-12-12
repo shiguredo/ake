@@ -8,11 +8,11 @@ import { decodeBase64Url } from "./base64url.ts";
  * 付けない 10 進数)、Int64 の identity transform は `i64_` に続く Int64 の two's
  * complement の 16 桁 16 進数、String の identity transform は `s_` に続く UTF-8 の
  * URL-safe base64 (パディングなし)、bucket transform は `bucket_` に続く 10 進数、
- * truncate transform は `trunc_` に続く 16 桁 16 進数、void transform は `void` である。
- * ファイル名の連番は最低 6 桁にそろえる。
+ * truncate transform は `trunc_` に続く 16 桁 16 進数、void transform は `void`、値 transform
+ * のソースが NULL である行は `null` である。ファイル名の連番は最低 6 桁にそろえる。
  */
 const SEALED_SEGMENT_PATTERN =
-  /^tables\/(?<table>[A-Za-z0-9_-]{1,64})\/p\/(?:(?<start>0|[1-9][0-9]{0,19})|i64_(?<identity>[0-9a-f]{16})|s_(?<stringIdentity>[A-Za-z0-9_-]*)|bucket_(?<bucket>0|[1-9][0-9]{0,9})|trunc_(?<truncated>[0-9a-f]{16})|(?<void>void))\/(?<first>[0-9]{6,20})(?:-(?<last>[0-9]{6,20}))?\.parquet$/u;
+  /^tables\/(?<table>[A-Za-z0-9_-]{1,64})\/p\/(?:(?<start>0|[1-9][0-9]{0,19})|i64_(?<identity>[0-9a-f]{16})|s_(?<stringIdentity>[A-Za-z0-9_-]*)|bucket_(?<bucket>0|[1-9][0-9]{0,9})|trunc_(?<truncated>[0-9a-f]{16})|(?<void>void)|(?<null>null))\/(?<first>[0-9]{6,20})(?:-(?<last>[0-9]{6,20}))?\.parquet$/u;
 
 /** パスに入る数値の上限 */
 const MAX_U64 = 18_446_744_073_709_551_615n;
@@ -38,6 +38,8 @@ interface SegmentPartition {
   readonly partitionTruncated?: bigint;
   /** void transform のパーティションかどうか */
   readonly partitionVoid?: boolean;
+  /** 値 transform のソースが NULL である行のパーティションかどうか */
+  readonly partitionNull?: boolean;
 }
 
 /** 確定済みセグメントとして正しい相対パスであれば、そのパーティションを返す */
@@ -56,6 +58,7 @@ export function parseSealedSegmentPath(path: string): SegmentPartition | undefin
     bucket,
     truncated,
     void: voidPartition,
+    null: nullPartition,
     first,
     last,
   } = groups;
@@ -106,6 +109,9 @@ export function parseSealedSegmentPath(path: string): SegmentPartition | undefin
   }
   if (voidPartition !== undefined) {
     return { table, partitionVoid: true };
+  }
+  if (nullPartition !== undefined) {
+    return { table, partitionNull: true };
   }
   if (start === undefined) {
     return;

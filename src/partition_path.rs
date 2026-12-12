@@ -7,7 +7,8 @@
 //! transform では `s_` に続く UTF-8 バイト列の URL-safe base64 (パディングなし)
 //! (`s_44GC`、空文字列は `s_`) である。bucket transform は `bucket_` に続く 10 進表記
 //! (`bucket_3`)、truncate transform は `trunc_` に続く 16 桁の 16 進表記
-//! (`trunc_fffffffffffffff6`)、void transform は `void` である。
+//! (`trunc_fffffffffffffff6`)、void transform は `void`、値 transform のソースが NULL で
+//! ある行のパーティションは `null` である。
 //! パスは不透明な保存形式であり、時間 transform のパーティションの幅はパスに含めない。
 //! 幅はストアの設定 (`partition_ms`) から取る。Iceberg の読み手は manifest を使うため、
 //! パスの形には依存しない。
@@ -44,6 +45,11 @@ const TRUNCATE_PREFIX: &str = "trunc_";
 
 /// void transform のパーティションのディレクトリ名。
 const VOID_COMPONENT: &str = "void";
+
+/// 値 transform のソースが NULL である行のパーティションのディレクトリ名。
+///
+/// void transform の `void` とは別の名前であり、両方を取り違えない。
+const NULL_COMPONENT: &str = "null";
 
 /// 確定済みのセグメントの拡張子。
 const SEGMENT_EXTENSION: &str = ".parquet";
@@ -182,6 +188,9 @@ fn parse_bucket_value(component: &str) -> Option<u32> {
 fn parse_partition_key(component: &str) -> Option<PartitionKey> {
     if component == VOID_COMPONENT {
         return Some(PartitionKey::Void);
+    }
+    if component == NULL_COMPONENT {
+        return Some(PartitionKey::Null);
     }
     if let Some(value) = parse_bucket_value(component) {
         return Some(PartitionKey::Bucket(value));
@@ -434,6 +443,7 @@ mod tests {
             (PartitionKey::Truncated(i64::MIN), "trunc_8000000000000000"),
             (PartitionKey::Truncated(i64::MAX), "trunc_7fffffffffffffff"),
             (PartitionKey::Void, "void"),
+            (PartitionKey::Null, "null"),
         ] {
             assert_eq!(
                 partition_directory("events", &partition),
@@ -574,6 +584,14 @@ mod tests {
         assert!(parse_segment_path("tables/rtc_stats/p/void/000000.parquet").is_some());
         assert!(parse_segment_path("tables/rtc_stats/p/Void/000000.parquet").is_none());
         assert!(parse_segment_path("tables/rtc_stats/p/void_/000000.parquet").is_none());
+        // NULL パーティションは `null` であり、void とは別のパーティションとして読む
+        let null = parse_segment_path("tables/rtc_stats/p/null/000000.parquet")
+            .expect("NULL パーティションとして読める");
+        assert_eq!(null.partition, PartitionKey::Null);
+        // 時間 transform の開始時刻として `null` を読むことはない
+        assert_ne!(null.partition, PartitionKey::TimeWindow(0));
+        assert!(parse_segment_path("tables/rtc_stats/p/Null/000000.parquet").is_none());
+        assert!(parse_segment_path("tables/rtc_stats/p/null_/000000.parquet").is_none());
         assert!(parse_segment_path("tables/rtc_stats/p/0/000000.parquet/extra").is_none());
         assert!(parse_segment_path("tables/rtc_stats/q/0/000000.parquet").is_none());
     }

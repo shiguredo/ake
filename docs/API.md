@@ -198,7 +198,7 @@ const count = await store.withSnapshot(async (snapshot) => {
 | `SchemaMismatchError` | カタログに保存しているスキーマと違うスキーマで、同じテーブルを登録しようとした |
 | `UnsupportedFormatError` | カタログに保存している metadata.json の format version が 3 ではない |
 
-`segments` の各要素 `SegmentInfo` は、`id`、`path`、`table`、`partitionMs`、`partitionStartMs`、`sequence`、`lastSequence`、`bytes`、`rows` を持つ。値 transform のパーティションでは `partitionStartMs` が 0 になり、transform に応じて `partitionIdentity` (`bigint`)、`partitionBucket` (`number`)、`partitionTruncated` (`bigint`)、`partitionVoid` (`true`) のどれか 1 つを持つ。`rows` は行数が分からない場合に `undefined` になる。
+`segments` の各要素 `SegmentInfo` は、`id`、`path`、`table`、`partitionMs`、`partitionStartMs`、`sequence`、`lastSequence`、`bytes`、`rows` を持つ。値 transform のパーティションでは `partitionStartMs` が 0 になり、transform に応じて `partitionIdentity` (`bigint`)、`partitionStringIdentity` (`string`)、`partitionBucket` (`number`)、`partitionTruncated` (`bigint`)、`partitionVoid` (`true`)、`partitionNull` (`true`) のどれか 1 つを持つ。`partitionNull` は、値 transform のソースのカラムが NULL である行のパーティションである。`rows` は行数が分からない場合に `undefined` になる。
 
 スナップショットは、取得したときに開いていたストアに属する。`getFile(segment)` には、その一覧で得た `SegmentInfo` をそのまま渡す。元のストアやスナップショットを閉じ始めたら取得できない。スナップショットを閉じた後は GC でファイルが削除されることがあるため、ファイルを読み終えるまでスナップショットを開いておく。
 
@@ -206,7 +206,7 @@ const count = await store.withSnapshot(async (snapshot) => {
 
 ### テーブル
 
-`table()` の第 3 引数の `partition` には `"hour"`、`"day"`、`"month"`、`"year"` を指定する。省略すると `"hour"` になる。値 transform を使う場合は `{ column: "kind", transform: "identity" }`、`{ column: "kind", transform: "bucket[16]" }`、`{ column: "kind", transform: "truncate[8]" }`、`{ column: "kind", transform: "void" }` を指定する。`column` はスキーマにある NULL を許容しないカラムでなければならない。`identity` は Int64 と String のカラムを使え、`bucket[N]`、`truncate[W]`、`void` は Int64 のカラムだけを使える。`bucket[N]` の N と `truncate[W]` の W は 1 以上 `2147483647` 以下の整数である。時間 transform に `column` は指定できない。再オープン時に metadata.json の partition spec と食い違う指定をすると `PartitionSpecMismatchError` になる。保持期間を設定したストアでは値 transform のテーブルを作れない。`jsonTable()` は時間 transform の指定だけを受け付ける。
+`table()` の第 3 引数の `partition` には `"hour"`、`"day"`、`"month"`、`"year"` を指定する。省略すると `"hour"` になる。値 transform を使う場合は `{ column: "kind", transform: "identity" }`、`{ column: "kind", transform: "bucket[16]" }`、`{ column: "kind", transform: "truncate[8]" }`、`{ column: "kind", transform: "void" }` を指定する。`column` はスキーマにあるカラムで、NULL を許容していてもよい。`identity` は Int64 と String のカラムを使え、`bucket[N]`、`truncate[W]`、`void` は Int64 のカラムだけを使える。NULL の行は transform を適用せず、`tables/<テーブル名>/p/null/` の 1 つのパーティションへ入る (`void` は NULL の行も含めたすべての行を 1 つのパーティションへ入れる)。`bucket[N]` の N と `truncate[W]` の W は 1 以上 `2147483647` 以下の整数である。時間 transform に `column` は指定できない。再オープン時に metadata.json の partition spec と食い違う指定をすると `PartitionSpecMismatchError` になる。保持期間を設定したストアでは値 transform のテーブルを作れない。`jsonTable()` は時間 transform の指定だけを受け付ける。
 
 `table()` が返す `Table` は次のものを持つ。
 
