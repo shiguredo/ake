@@ -711,6 +711,39 @@ fn split_recovered_files(
     (kept, superseded)
 }
 
+/// 削除に失敗した期限切れパーティションを、エンジンが再試行するまでの待ちティック数の上限。
+///
+/// エンジンは削除に失敗するたびに、再試行までのティック数を倍にする (最大 64 ティック)。
+/// 再試行待ちのパーティションがある間は、ティックしても新しい I/O が依頼されない。
+const EXPIRED_DELETION_MAX_RETRY_TICKS: usize = 64;
+
+/// 期限切れパーティションの物理的なドロップを、最後まで進める。
+///
+/// 時刻は進めないため、これ以上に新しい期限切れは生まれない。I/O はすべて成功させるため、
+/// 削除待ちのパーティションは、再試行の間隔が過ぎた後にすべてドロップされる。
+///
+/// 依頼が来ないティックが 1 回だけでも、削除に失敗したパーティションが再試行を待っている
+/// ことがある。再試行の間隔は最大 64 ティックであるため、それを超えて依頼が来なければ、
+/// 削除待ちのパーティションは残っていないと判断できる。
+fn flush_expired_drops(world: &mut World) -> noprop::TestResult {
+    let mut idle_ticks = 0;
+    for _ in 0..8192 {
+        world.tick()?;
+        world.drain_notifications();
+        if world.step(false, false)? {
+            // 削除を依頼したか、まだ結果を待っている操作がある
+            idle_ticks = 0;
+            world.drain_notifications();
+            continue;
+        }
+        idle_ticks += 1;
+        if idle_ticks > EXPIRED_DELETION_MAX_RETRY_TICKS {
+            return Ok(());
+        }
+    }
+    Err("期限切れパーティションのドロップが終わらない".into())
+}
+
 /// 追加した行は、公開されたセグメントに含まれるか、リテンションでドロップされるか、
 /// 失われたことが通知されるかのいずれかになる。
 ///
@@ -733,6 +766,8 @@ fn split_recovered_files(
 /// - ドロップは、保持期間を過ぎたパーティションにある公開済みのセグメントだけを対象に
 ///   まとめて行い、通知のセグメント数は試験側が覚えている数と一致する。保持期間内の
 ///   パーティションはドロップされない
+/// - 削除に失敗して再試行を待っているパーティションも、再試行の間隔が過ぎた後に
+///   ドロップされ、一覧からもストレージからも消える
 /// - 最後には、確定済みのセグメントの一覧が、ストレージにあるファイルと一致する
 fn run_every_appended_row_is_published_or_reported_lost(seed: u64) -> noprop::TestResult {
     let mut runner = noprop::Runner::new(seed);
@@ -842,20 +877,7 @@ fn run_every_appended_row_is_published_or_reported_lost(seed: u64) -> noprop::Te
             }
             world.drain_notifications();
         }
-        // 期限切れで削除待ちになっているパーティションのドロップを最後まで進める。時刻は
-        // 進めないため、これ以上に新しい期限切れは生まれない。すべての削除を成功させるので、
-        // ここでドロップできるパーティションは、すべてストレージから消える
-        let mut flushed = false;
-        for _ in 0..8192 {
-            world.tick()?;
-            world.drain_notifications();
-            if !world.step(false, false)? {
-                flushed = true;
-                break;
-            }
-            world.drain_notifications();
-        }
-        assert!(flushed, "期限切れパーティションのドロップが終わらない");
+        flush_expired_drops(&mut world)?;
         // 完了待ちのバイト数が戻らないと、いずれ行の追加が拒否され続けるようになる
         assert_eq!(
             world.engine.pending_io_bytes(),
@@ -1039,6 +1061,18 @@ fn regression_recovery_count_on_fixed_seed() -> noprop::TestResult {
     run_every_appended_row_is_published_or_reported_lost(0x18f02f76a1994dcd)
 }
 
+/// シード 0x0000000000000379 で見つかった、削除の再試行待ちを見落とす不具合を固定して確かめる。
+///
+/// このシードの 4 ケース目 (添字 3) で、期限切れパーティションの削除が 2 回失敗した。
+/// エンジンは 2 回目の失敗の後、再試行まで 2 ティック空ける。修正前の PBT は、最終確認で
+/// 依頼が来ないティックが 1 回あるとドロップが終わったとみなしており、再試行待ちの
+/// パーティションをストレージに残したまま「一覧とストレージのファイルが一致しない」で
+/// 失敗した。環境変数に依存せず、同じシードで常に同じケースを通す。
+#[test]
+fn regression_expired_drop_retry_on_fixed_seed() -> noprop::TestResult {
+    run_every_appended_row_is_published_or_reported_lost(0x379)
+}
+
 /// 書き直したセグメントの名前の変更を依頼した後に、保持期間の期限切れでコンパクションが
 /// 中止されると、置き換えたセグメントと、確定済みの名前で公開された書き直したファイルの
 /// 両方がストレージに残る。この状態で異常終了しても、起動時の復旧は範囲の広い書き直した
@@ -1159,6 +1193,87 @@ fn recovery_keeps_compacted_segment_published_after_cancellation() -> noprop::Te
         ids,
         (0..7).collect::<Vec<i64>>(),
         "書き直したファイルに、置き換えたセグメントの行が残っていない"
+    );
+    Ok(())
+}
+
+/// 期限切れパーティションの削除に失敗すると、エンジンは間隔を空けて再試行する。
+/// 再試行待ちの間は新しい I/O を依頼しないため、依頼が来ないティックが 1 回続いただけで
+/// 削除が終わったとみなしてはならない。
+///
+/// シード 0x379 の 4 ケース目 (添字 3) で、2 回失敗した削除がこの状態になった。
+/// 環境変数に依存せず、同じ状態を直接作って確かめる。
+#[test]
+fn expired_partition_drop_is_retried_until_deleted() -> noprop::TestResult {
+    let mut config = EngineConfig::new();
+    config.partition_ms = 250;
+    config.retention.max_age_ms = Some(250);
+    config.initial_monotonic_ms = 0;
+    config.initial_wall_ms = 0;
+    let mut world = World::new(&config)?;
+    // 公開済みのセグメントを 1 つ作る
+    world.append(0, 3)?;
+    world.commit()?;
+    while world.step(false, false)? {}
+    world.drain_notifications();
+    assert_eq!(
+        world.accounting[0].sealed, 3,
+        "準備の段階で行が公開されていない"
+    );
+    let path = world.engine.segments()[0].path.clone();
+
+    // パーティションを期限切れにすると、ディレクトリの削除が依頼される
+    world.now_ms = 1_000;
+    world.tick()?;
+    world.drain_notifications();
+    assert!(
+        !world
+            .engine
+            .segments()
+            .iter()
+            .any(|segment| segment.path == path),
+        "期限切れのパーティションが一覧から外れていない"
+    );
+
+    // 削除を 2 回失敗させる。再試行の間隔は 1 ティック、2 ティックと伸びる
+    for attempt in 1..=2 {
+        assert!(
+            world.step(true, false)?,
+            "削除の依頼が出ていない: {attempt} 回目"
+        );
+        world.drain_notifications();
+        if attempt == 1 {
+            // 1 回目の失敗の後は、次のティックで再試行が依頼される
+            world.tick()?;
+            world.drain_notifications();
+        }
+    }
+    // 2 回目の失敗の後は、再試行まで 2 ティック待つ。1 ティック進めても、まだ依頼は出ない
+    world.tick()?;
+    world.drain_notifications();
+    assert!(
+        !world.step(false, false)?,
+        "再試行待ちの間は新しい I/O が依頼されない"
+    );
+
+    // 再試行の間隔が過ぎるまでティックを続けると、削除が完了する
+    flush_expired_drops(&mut world)?;
+    assert!(
+        world.storage.files.is_empty(),
+        "削除待ちのファイルがストレージに残っている"
+    );
+    assert_eq!(
+        world.accounting[0].sealed, 0,
+        "ドロップした行が公開のまま数えられている"
+    );
+    assert_eq!(world.accounting[0].dropped, 3, "ドロップした行数が違う");
+    assert_eq!(
+        world.dropped_partitions, 1,
+        "ドロップしたパーティションの数が違う"
+    );
+    assert!(
+        world.engine.segments().is_empty(),
+        "一覧に期限切れのセグメントが残っている"
     );
     Ok(())
 }
