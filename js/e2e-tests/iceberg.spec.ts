@@ -25,6 +25,16 @@ function recordsOf(value: unknown): Record<string, unknown>[] {
     : [];
 }
 
+/** 値がオブジェクトなら、キーで引ける対応表として扱う */
+function isRecord(value: unknown): value is Readonly<Record<string, unknown>> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/** 値が文字列の配列なら、その配列として扱う */
+function isStringArray(value: unknown): value is readonly string[] {
+  return Array.isArray(value) && value.every((entry): entry is string => typeof entry === "string");
+}
+
 /** シナリオの結果から、指定した名前のものを取り出す */
 function scenarioOf(results: readonly ScenarioResult[], name: string): ScenarioResult {
   const result = results.find((candidate) => candidate.name === name);
@@ -621,6 +631,136 @@ test("Iceberg の仮想 FS 読み取りを一通り検証する", async ({ page,
   // identity transform と保持期間は併用できず、開くときもテーブルを作るときも拒否する
   assert.match(String(identity.details["retentionOpenError"]), /identity/u);
   assert.match(String(identity.details["retentionTableError"]), /identity/u);
+
+  const valueTransforms = scenarioOf(results, "value_transforms");
+  assertSucceeded(valueTransforms);
+  const valueFileCounts = valueTransforms.details["dataFiles"];
+  assert.deepEqual(valueFileCounts, {
+    bucket_events: 4,
+    truncate_events: 4,
+    void_events: 1,
+  });
+
+  const valuePaths = valueTransforms.details["paths"];
+  if (!isRecord(valuePaths)) {
+    assert.fail("value_transforms の paths が対応表ではない");
+  }
+  const bucketPaths = valuePaths["bucket_events"];
+  if (!isStringArray(bucketPaths)) {
+    assert.fail("bucket_events の paths が文字列の配列ではない");
+  }
+  for (const path of bucketPaths) {
+    assert.match(
+      path,
+      /^tables\/bucket_events\/p\/bucket_[0-9]+\/000000\.parquet$/u,
+      `bucket transform のパスではない: path=${path}`,
+    );
+  }
+  const truncatePaths = valuePaths["truncate_events"];
+  if (!isStringArray(truncatePaths)) {
+    assert.fail("truncate_events の paths が文字列の配列ではない");
+  }
+  for (const path of truncatePaths) {
+    assert.match(
+      path,
+      /^tables\/truncate_events\/p\/trunc_[0-9a-f]{16}\/000000\.parquet$/u,
+      `truncate transform のパスではない: path=${path}`,
+    );
+  }
+  assert.deepEqual(valuePaths["void_events"], ["tables/void_events/p/void/000000.parquet"]);
+
+  // metadata.json の partition spec は、ソースのカラムと transform の名前になる
+  const valueSpecs = valueTransforms.details["specs"];
+  if (!isRecord(valueSpecs)) {
+    assert.fail("value_transforms の specs が対応表ではない");
+  }
+  assert.deepEqual(valueSpecs["bucket_events"], {
+    fields: 1,
+    name: "kind_bucket",
+    transform: "bucket[16]",
+    sourceId: 2,
+    fieldId: 1000,
+  });
+  assert.deepEqual(valueSpecs["truncate_events"], {
+    fields: 1,
+    name: "kind_trunc",
+    transform: "truncate[10]",
+    sourceId: 2,
+    fieldId: 1000,
+  });
+  assert.deepEqual(valueSpecs["void_events"], {
+    fields: 1,
+    name: "kind_void",
+    transform: "void",
+    sourceId: 2,
+    fieldId: 1000,
+  });
+
+  // DuckDB が transform ごとに正しい行数を返す
+  const valueKinds = valueTransforms.details["duckKinds"];
+  if (!isRecord(valueKinds)) {
+    assert.fail("value_transforms の duckKinds が対応表ではない");
+  }
+  assert.deepEqual(valueKinds["bucket_events"], [
+    ["-1", 1],
+    ["0", 1],
+    ["34", 2],
+    ["100", 1],
+  ]);
+  assert.deepEqual(valueKinds["truncate_events"], [
+    ["-11", 1],
+    ["-10", 1],
+    ["-1", 1],
+    ["1", 1],
+    ["10", 1],
+  ]);
+  assert.deepEqual(valueKinds["void_events"], [
+    ["-5", 1],
+    ["0", 1],
+    ["7", 1],
+  ]);
+  assert.deepEqual(valueTransforms.details["duckCounts"], {
+    bucket_events: 5,
+    truncate_events: 5,
+    void_events: 3,
+  });
+
+  // iceberg_partition_stats() も transform とソースのカラムを返す
+  const valueStatsErrors = valueTransforms.details["partitionStatsErrors"];
+  if (!isRecord(valueStatsErrors)) {
+    assert.fail("value_transforms の partitionStatsErrors が対応表ではない");
+  }
+  for (const table of ["bucket_events", "truncate_events", "void_events"]) {
+    assert.equal(valueStatsErrors[table], "", `統計の取得に失敗した: table=${table}`);
+  }
+  const valueStats = valueTransforms.details["partitionStats"];
+  if (!isRecord(valueStats)) {
+    assert.fail("value_transforms の partitionStats が対応表ではない");
+  }
+  for (const [table, name, transform] of [
+    ["bucket_events", "kind_bucket", "bucket[16]"],
+    ["truncate_events", "kind_trunc", "truncate[10]"],
+    ["void_events", "kind_void", "void"],
+  ] as const) {
+    const stats = recordsOf(valueStats[table]);
+    assert.equal(stats.length, 1, `統計の行数が違う: table=${table}`);
+    const [valueStat] = stats;
+    assert.equal(valueStat?.["transform"], transform);
+    assert.equal(valueStat?.["name"], name);
+    assert.match(String(valueStat?.["source"]), /kind/u);
+  }
+
+  // 開き直しても同じ指定なら使え、変えた指定は拒否する
+  assert.equal(valueTransforms.details["reopenedCount"], 13);
+  assert.equal(valueTransforms.details["mismatchError"], "PartitionSpecMismatchError");
+  // 値 transform と保持期間は併用できず、開くときもテーブルを作るときも拒否する
+  assert.match(String(valueTransforms.details["retentionOpenError"]), /value partition/u);
+  const { retentionErrors } = valueTransforms.details;
+  assert.ok(Array.isArray(retentionErrors));
+  assert.equal(retentionErrors.length, 3);
+  for (const message of retentionErrors) {
+    assert.match(String(message), /value partition/u);
+  }
 });
 
 test("2 つのタブから同じ Iceberg テーブルを読める", async ({ page }) => {

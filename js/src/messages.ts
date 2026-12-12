@@ -77,8 +77,9 @@ export interface CreateTableRequest {
   /**
    * パーティションの指定。省略した場合は受け付けた時刻の 1 時間ごとのパーティションになる
    *
-   * identity transform のソースは Int64 のカラムに限る。指定はテーブルの定義の一部であり、
-   * 同じ名前で違う指定のテーブルは登録できない。
+   * 値 transform (`identity`、`bucket[N]`、`truncate[W]`、`void`) のソースは Int64 の
+   * カラムに限る。指定はテーブルの定義の一部であり、同じ名前で違う指定のテーブルは
+   * 登録できない。
    */
   readonly partition?: PartitionDefinition;
 }

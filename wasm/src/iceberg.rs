@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::mem;
 
-use ake::iceberg::manifest::{ColumnStatistics, PartitionBounds};
+use ake::iceberg::manifest::{ColumnStatistics, PartitionBounds, PartitionValueKind};
 use ake::iceberg::metadata::{MetadataLogEntry, SnapshotHistoryEntry, read_history, read_previous};
 use ake::iceberg::schema::{PartitionSpec, PartitionTransform};
 use ake::iceberg::{
@@ -101,11 +101,9 @@ impl IcebergArtifacts {
                         o.member("firstRowId", first_row_id.to_string())?;
                     }
                     if let Some(bounds) = entry.partition_bounds {
-                        o.member("partitionStartMs", bounds.minimum.to_string())?;
-                        o.member("partitionEndMs", bounds.maximum.to_string())?;
-                        if bounds.identity {
-                            o.member("partitionIdentity", true)?;
-                        }
+                        o.member("partitionMinimum", bounds.minimum.to_string())?;
+                        o.member("partitionMaximum", bounds.maximum.to_string())?;
+                        o.member("partitionKind", partition_value_kind_name(bounds.kind))?;
                     }
                     Ok(())
                 }))?;
@@ -243,6 +241,66 @@ fn optional_long(object: JsonValue<'_, '_>, key: &str) -> Result<Option<i64>, St
         .transpose()
 }
 
+/// manifest list のパーティションの要約を読む。
+///
+/// 以前の版の Ake は `partitionStartMs` と `partitionEndMs` と `partitionIdentity` で書き、
+/// 値の型を long かどうかだけで区別していた。その形も読めるようにしておく。
+fn parse_partition_bounds(input: JsonValue<'_, '_>) -> Result<Option<PartitionBounds>, String> {
+    if let Some(kind) = optional::<String>(input, "partitionKind").map_err(text_error)? {
+        let kind = match kind.as_str() {
+            "int" => PartitionValueKind::Int,
+            "long" => PartitionValueKind::Long,
+            "void" => {
+                // void transform は境界を持たない
+                return Ok(Some(PartitionBounds {
+                    minimum: 0,
+                    maximum: 0,
+                    kind: PartitionValueKind::Void,
+                }));
+            }
+            _ => {
+                return Err(format!(
+                    "unsupported iceberg partition value kind: kind={kind}"
+                ));
+            }
+        };
+        let minimum = long(input, "partitionMinimum")?;
+        let maximum = long(input, "partitionMaximum")?;
+        return Ok(Some(PartitionBounds {
+            minimum,
+            maximum,
+            kind,
+        }));
+    }
+    match (
+        optional_long(input, "partitionStartMs")?,
+        optional_long(input, "partitionEndMs")?,
+    ) {
+        (Some(minimum), Some(maximum)) => Ok(Some(PartitionBounds {
+            minimum,
+            maximum,
+            kind: if optional::<bool>(input, "partitionIdentity")
+                .map_err(text_error)?
+                .unwrap_or(false)
+            {
+                PartitionValueKind::Long
+            } else {
+                PartitionValueKind::Int
+            },
+        })),
+        _ => Ok(None),
+    }
+}
+
+/// manifest list に書く、パーティション値の型の名前を返す。
+fn partition_value_kind_name(kind: PartitionValueKind) -> &'static str {
+    match kind {
+        PartitionValueKind::Int => "int",
+        PartitionValueKind::Long => "long",
+        PartitionValueKind::Void => "void",
+    }
+}
+
 fn hex_bytes(value: &str) -> Result<Vec<u8>, String> {
     if !value.len().is_multiple_of(2) {
         return Err(String::from(
@@ -329,19 +387,7 @@ impl PreviousManifestInput {
             deleted_rows: long(input, "deletedRows")?,
             min_sequence_number: long(input, "minSequenceNumber")?,
             first_row_id: optional_long(input, "firstRowId")?,
-            partition_bounds: match (
-                optional_long(input, "partitionStartMs")?,
-                optional_long(input, "partitionEndMs")?,
-            ) {
-                (Some(minimum), Some(maximum)) => Some(PartitionBounds {
-                    minimum,
-                    maximum,
-                    identity: optional(input, "partitionIdentity")
-                        .map_err(text_error)?
-                        .unwrap_or(false),
-                }),
-                _ => None,
-            },
+            partition_bounds: parse_partition_bounds(input)?,
         })
     }
 
@@ -684,14 +730,15 @@ fn fields_extend(previous: &[Field], next: &[Field]) -> bool {
 
 /// パーティションの指定を、Iceberg の partition spec にする。
 ///
-/// identity transform のソースは Int64 で NULL を許容しないユーザーのカラムでなければ
-/// ならない。時間 transform のソースは受け付けた時刻から作る合成カラムだけである。
+/// 値 transform (`identity`、`bucket[N]`、`truncate[W]`、`void`) のソースは Int64 で NULL を
+/// 許容しないユーザーのカラムでなければならない。時間 transform のソースは受け付けた時刻から
+/// 作る合成カラムだけである。
 fn partition_spec_of(
     fields: &[Field],
     transform: PartitionTransform,
     column: Option<&str>,
 ) -> Result<PartitionSpec, String> {
-    match (transform.is_identity(), column) {
+    match (transform.is_user_column(), column) {
         (true, Some(column)) => {
             let index = fields
                 .iter()
@@ -710,9 +757,12 @@ fn partition_spec_of(
             }
             let source_id =
                 i32::try_from(index + 1).map_err(|_| String::from("too many partition columns"))?;
-            Ok(PartitionSpec::identity(source_id, column))
+            Ok(PartitionSpec::user_column(source_id, column, transform))
         }
-        (true, None) => Err(String::from("identity partition requires a source column")),
+        (true, None) => Err(format!(
+            "value transform requires a source column: transform={}",
+            transform.name()
+        )),
         (false, Some(_)) => Err(String::from(
             "a time transform must not have a source column",
         )),

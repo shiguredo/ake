@@ -99,14 +99,23 @@ export interface FieldDefinition {
 /**
  * パーティションの transform の名前
  *
- * Ake が扱うのは、受け付けた時刻の時間 transform と、ユーザーの Int64 カラムの値を使う
- * identity transform である。
+ * Ake が扱うのは、受け付けた時刻の時間 transform (`hour`、`day`、`month`、`year`) と、
+ * ユーザーの Int64 カラムの値を使う値 transform (`identity`、`bucket[N]`、`truncate[W]`、
+ * `void`) である。N と W は正の整数で、10 進表記のまま名前に含める。
  */
-export type PartitionTransform = "hour" | "day" | "month" | "year" | "identity";
+export type PartitionTransform =
+  | "hour"
+  | "day"
+  | "month"
+  | "year"
+  | "identity"
+  | "void"
+  | `bucket[${number}]`
+  | `truncate[${number}]`;
 
 /** テーブルのパーティションの指定 */
 export interface PartitionDefinition {
-  /** identity transform のソースのカラム名。時間 transform では省略する */
+  /** 値 transform のソースのカラム名。時間 transform では省略する */
   readonly column?: string;
   /** 適用する transform */
   readonly transform: PartitionTransform;

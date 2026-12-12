@@ -5,8 +5,10 @@
 //! Ake が必要とするものを並べる。仕様はバージョン付きだが、将来変更される可能性はある。
 //!
 //! パーティションは transform ごとに 1 つの値で表す。データファイル 1 つにつき 1 つの
-//! パーティション値を持つ。時間 transform の値は Avro の `int`、identity transform の値は
-//! Avro の `long` で書き、manifest list の境界はそれぞれ 4 バイト、8 バイトにする。
+//! パーティション値を持つ。時間 transform と bucket transform の値は Avro の `int`、
+//! identity transform と truncate transform の値は Avro の `long` で書き、manifest list の
+//! 境界はそれぞれ 4 バイト、8 バイトにする。void transform の値は常に null であり、
+//! 境界を書かずに `contains_null` だけを真にする。
 //!
 //! この実装では、次の制限を置いている。
 //!
@@ -22,7 +24,7 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
 use crate::avro::{AvroBuffer, ObjectContainerFile, write_object_container_file};
-use crate::iceberg::schema::{PartitionSpec, partition_fields_json};
+use crate::iceberg::schema::{PartitionSpec, PartitionTransform, partition_fields_json};
 
 /// manifest list の Avro スキーマ。
 ///
@@ -60,52 +62,74 @@ impl FileStatus {
     }
 }
 
+/// manifest に書くパーティション値の型。
+///
+/// Avro のスキーマと manifest list の境界のバイト数を、この型で決める。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PartitionValueKind {
+    /// Avro の `int`。時間 transform と bucket transform が使う。
+    Int,
+    /// Avro の `long`。identity transform と truncate transform が使う。
+    Long,
+    /// Avro の `["null", "long"]`。void transform が使う。
+    Void,
+}
+
 /// manifest に書く、データファイル 1 つ分のパーティション値。
 ///
-/// 時間 transform は `int`、identity transform は `long` で書く。マニフェストの Avro
-/// スキーマも transform に合わせて切り替えるため、値の型を取り違えないよう列挙子で区別する。
+/// マニフェストの Avro スキーマも transform に合わせて切り替えるため、値の型を取り違えない
+/// よう列挙子で区別する。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PartitionValue {
-    /// 時間 transform の値。Avro では `int`、境界は 4 バイトで書く。
-    Time(i64),
-    /// identity transform の Int64 値。Avro では `long`、境界は 8 バイトで書く。
-    Identity(i64),
+    /// Avro の `int` で書く値。
+    Int(i64),
+    /// Avro の `long` で書く値。
+    Long(i64),
+    /// void transform の値。常に null である。
+    Void,
 }
 
 impl PartitionValue {
-    /// 値を返す。
-    pub(crate) fn get(self) -> i64 {
+    /// 値を返す。void transform の値は null のため `None` を返す。
+    pub(crate) fn get(self) -> Option<i64> {
         match self {
-            Self::Time(value) | Self::Identity(value) => value,
+            Self::Int(value) | Self::Long(value) => Some(value),
+            Self::Void => None,
         }
     }
 
-    /// identity transform の値かどうかを返す。
-    pub(crate) fn is_identity(self) -> bool {
-        matches!(self, Self::Identity(_))
+    /// 値の型を返す。
+    pub(crate) fn kind(self) -> PartitionValueKind {
+        match self {
+            Self::Int(_) => PartitionValueKind::Int,
+            Self::Long(_) => PartitionValueKind::Long,
+            Self::Void => PartitionValueKind::Void,
+        }
     }
 
     /// 2 つの値の小さい方を返す。型が違う場合は `None` を返す。
     pub(crate) fn minimum(self, other: Self) -> Option<Self> {
-        if self.is_identity() != other.is_identity() {
+        if self.kind() != other.kind() {
             return None;
         }
-        Some(if other.get() < self.get() {
-            other
-        } else {
-            self
+        Some(match (self, other) {
+            (Self::Int(left), Self::Int(right)) => Self::Int(left.min(right)),
+            (Self::Long(left), Self::Long(right)) => Self::Long(left.min(right)),
+            (Self::Void, Self::Void) => Self::Void,
+            _ => return None,
         })
     }
 
     /// 2 つの値の大きい方を返す。型が違う場合は `None` を返す。
     pub(crate) fn maximum(self, other: Self) -> Option<Self> {
-        if self.is_identity() != other.is_identity() {
+        if self.kind() != other.kind() {
             return None;
         }
-        Some(if other.get() > self.get() {
-            other
-        } else {
-            self
+        Some(match (self, other) {
+            (Self::Int(left), Self::Int(right)) => Self::Int(left.max(right)),
+            (Self::Long(left), Self::Long(right)) => Self::Long(left.max(right)),
+            (Self::Void, Self::Void) => Self::Void,
+            _ => return None,
         })
     }
 }
@@ -113,12 +137,26 @@ impl PartitionValue {
 /// manifest list に書く、パーティション値の範囲。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PartitionBounds {
-    /// 範囲の最小値。
+    /// 範囲の最小値。void transform では使わない。
     pub minimum: i64,
-    /// 範囲の最大値。
+    /// 範囲の最大値。void transform では使わない。
     pub maximum: i64,
-    /// identity transform の値かどうか。真の場合は 8 バイト、偽の場合は 4 バイトで書く。
-    pub identity: bool,
+    /// 値の型。`Int` は 4 バイト、`Long` は 8 バイト、`Void` は境界を書かない。
+    pub kind: PartitionValueKind,
+}
+
+impl PartitionBounds {
+    /// パーティション値の最小値と最大値から、manifest list に書く範囲を作る。
+    pub(crate) fn new(minimum: PartitionValue, maximum: PartitionValue) -> Option<Self> {
+        if minimum.kind() != maximum.kind() {
+            return None;
+        }
+        Some(Self {
+            minimum: minimum.get().unwrap_or(0),
+            maximum: maximum.get().unwrap_or(0),
+            kind: minimum.kind(),
+        })
+    }
 }
 
 /// データファイル 1 つ分の、カラムの統計情報。キーは Iceberg の field ID である。
@@ -284,7 +322,12 @@ fn write_statistics_maps(buffer: &mut AvroBuffer, statistics: Option<&ColumnStat
 }
 
 /// manifest のエントリ 1 つを書く。
-fn write_manifest_entry(file: &ManifestDataFile<'_>, identity_partition: bool) -> Vec<u8> {
+fn write_manifest_entry(file: &ManifestDataFile<'_>, kind: PartitionValueKind) -> Vec<u8> {
+    debug_assert_eq!(
+        file.partition_value.kind(),
+        kind,
+        "never happens: the partition value matches the transform's type"
+    );
     let mut buffer = AvroBuffer::default();
 
     // status: 1 は追加されたファイル、0 は以前からあるファイル、2 は削除されたファイルを表す
@@ -310,12 +353,18 @@ fn write_manifest_entry(file: &ManifestDataFile<'_>, identity_partition: bool) -
     buffer.write_int(file.content);
     buffer.write_string(file.path);
     buffer.write_string(file.file_format);
-    // partition: transform ごとに 1 つの値を書く。時間 transform は int、identity transform は
-    // long である。Avro スキーマも同じ型で切り替えている
-    if identity_partition {
-        buffer.write_long(file.partition_value.get());
-    } else {
-        buffer.write_int(i32::try_from(file.partition_value.get()).unwrap_or(0));
+    // partition: transform ごとに 1 つの値を書く。Avro スキーマも同じ型で切り替えている
+    match kind {
+        PartitionValueKind::Int => {
+            let value = file.partition_value.get().unwrap_or(0);
+            buffer.write_int(i32::try_from(value).unwrap_or(0));
+        }
+        PartitionValueKind::Long => {
+            let value = file.partition_value.get().unwrap_or(0);
+            buffer.write_long(value);
+        }
+        // void transform は常に null を返す。union の先頭が null である
+        PartitionValueKind::Void => buffer.write_null(),
     }
     buffer.write_long(file.record_count);
     buffer.write_long(file.size_in_bytes);
@@ -379,23 +428,46 @@ fn write_manifest_entry(file: &ManifestDataFile<'_>, identity_partition: bool) -
     buffer.into_vec()
 }
 
-/// identity transform 用の manifest の Avro スキーマを返す。
+/// manifest の Avro スキーマを、transform のパーティション値の型に合わせて返す。
 ///
-/// 固定のスキーマの partition フィールドを、ソースのカラム名と `long` に差し替える。
-/// 名前は JSON の文字列として正しく引用符を外す必要があるため、nojson で組み立てる。
+/// 固定のスキーマの partition フィールドを、partition spec のフィールド名と、transform の
+/// 値の型に差し替える。void transform は `["null", "long"]` にする。名前は JSON の文字列と
+/// して正しく引用符を外す必要があるため、nojson で組み立てる。
 fn manifest_entry_schema(partition: &PartitionSpec) -> String {
-    if !partition.is_identity() {
-        return MANIFEST_ENTRY_SCHEMA.to_string();
-    }
     const PARTITION_FIELD: &str = r#"{"name":"_ake_partition_start","type":"int","field-id":1000}"#;
     let name = nojson::json(|f| f.string(partition.name.as_str())).to_string();
-    let replacement = format!(r#"{{"name":{name},"type":"long","field-id":1000}}"#);
-    let schema = MANIFEST_ENTRY_SCHEMA.replacen(PARTITION_FIELD, &replacement, 1);
-    debug_assert_ne!(
-        schema, MANIFEST_ENTRY_SCHEMA,
+    let replacement = match partition_value_kind(partition.transform) {
+        PartitionValueKind::Int => format!(r#"{{"name":{name},"type":"int","field-id":1000}}"#),
+        PartitionValueKind::Long => format!(r#"{{"name":{name},"type":"long","field-id":1000}}"#),
+        PartitionValueKind::Void => {
+            format!(r#"{{"name":{name},"type":["null","long"],"default":null,"field-id":1000}}"#)
+        }
+    };
+    debug_assert!(
+        MANIFEST_ENTRY_SCHEMA.contains(PARTITION_FIELD),
         "never happens: the fixed schema has the partition field of the time transform"
     );
+    let schema = MANIFEST_ENTRY_SCHEMA.replacen(PARTITION_FIELD, &replacement, 1);
+    // 時間 transform では、名前も型も固定のスキーマと同じになる
+    debug_assert_eq!(
+        schema == MANIFEST_ENTRY_SCHEMA,
+        partition.transform.is_time(),
+        "never happens: only a time transform keeps the fixed partition field"
+    );
     schema
+}
+
+/// transform が manifest に書くパーティション値の型を返す。
+fn partition_value_kind(transform: PartitionTransform) -> PartitionValueKind {
+    match transform {
+        PartitionTransform::Year
+        | PartitionTransform::Month
+        | PartitionTransform::Hour
+        | PartitionTransform::Day
+        | PartitionTransform::Bucket(_) => PartitionValueKind::Int,
+        PartitionTransform::Identity | PartitionTransform::Truncate(_) => PartitionValueKind::Long,
+        PartitionTransform::Void => PartitionValueKind::Void,
+    }
 }
 
 /// manifest を組み立てる。
@@ -415,10 +487,10 @@ pub(crate) fn write_manifest(
     sync: &[u8; 16],
 ) -> Vec<u8> {
     let partition_fields = partition_fields_json(partition);
-    let partition_identity = partition.is_identity();
+    let partition_kind = partition_value_kind(partition.transform);
     let records: Vec<Vec<u8>> = files
         .iter()
-        .map(|file| write_manifest_entry(file, partition_identity))
+        .map(|file| write_manifest_entry(file, partition_kind))
         .collect();
     let avro_schema = manifest_entry_schema(partition);
     write_object_container_file(&ObjectContainerFile {
@@ -463,30 +535,40 @@ pub(crate) fn write_manifest_list(input: &ManifestList<'_>, sync: &[u8; 16]) -> 
             buffer.write_long(manifest.added_rows);
             buffer.write_long(manifest.existing_rows);
             buffer.write_long(manifest.deleted_rows);
-            // 507: partitions。identity partition が 1 つだけなので、その範囲を要約する
+            // 507: partitions。パーティションが 1 つだけなので、その範囲を要約する
             match manifest.partition_bounds {
                 Some(bounds) => {
                     buffer.write_long(1);
                     buffer.write_array_start(1);
-                    buffer.write_boolean(false);
+                    // void transform の値は常に null である
+                    buffer.write_boolean(bounds.kind == PartitionValueKind::Void);
                     buffer.write_null();
-                    buffer.write_long(1);
-                    if bounds.identity {
-                        buffer.write_long(8);
-                        buffer.write_bytes(&bounds.minimum.to_le_bytes());
-                    } else {
-                        buffer.write_long(4);
-                        buffer
-                            .write_bytes(&i32::try_from(bounds.minimum).unwrap_or(0).to_le_bytes());
-                    }
-                    buffer.write_long(1);
-                    if bounds.identity {
-                        buffer.write_long(8);
-                        buffer.write_bytes(&bounds.maximum.to_le_bytes());
-                    } else {
-                        buffer.write_long(4);
-                        buffer
-                            .write_bytes(&i32::try_from(bounds.maximum).unwrap_or(0).to_le_bytes());
+                    match bounds.kind {
+                        PartitionValueKind::Int => {
+                            buffer.write_long(1);
+                            buffer.write_long(4);
+                            buffer.write_bytes(
+                                &i32::try_from(bounds.minimum).unwrap_or(0).to_le_bytes(),
+                            );
+                            buffer.write_long(1);
+                            buffer.write_long(4);
+                            buffer.write_bytes(
+                                &i32::try_from(bounds.maximum).unwrap_or(0).to_le_bytes(),
+                            );
+                        }
+                        PartitionValueKind::Long => {
+                            buffer.write_long(1);
+                            buffer.write_long(8);
+                            buffer.write_bytes(&bounds.minimum.to_le_bytes());
+                            buffer.write_long(1);
+                            buffer.write_long(8);
+                            buffer.write_bytes(&bounds.maximum.to_le_bytes());
+                        }
+                        PartitionValueKind::Void => {
+                            // 境界は書かない
+                            buffer.write_null();
+                            buffer.write_null();
+                        }
                     }
                     buffer.write_array_end();
                 }
@@ -524,7 +606,7 @@ mod tests {
     use super::{
         ColumnStatistics, FileStatus, MANIFEST_ENTRY_SCHEMA, MANIFEST_LIST_SCHEMA,
         ManifestDataFile, ManifestList, ManifestListEntry, PartitionBounds, PartitionValue,
-        write_manifest, write_manifest_list,
+        PartitionValueKind, write_manifest, write_manifest_list,
     };
     use crate::iceberg::schema::{PartitionSpec, PartitionTransform, partition_fields_json};
     use alloc::collections::BTreeMap;
@@ -564,7 +646,7 @@ mod tests {
             path: FILE_PATH,
             size_in_bytes: 1024,
             record_count: 3,
-            partition_value: PartitionValue::Time(0),
+            partition_value: PartitionValue::Int(0),
             statistics: None,
             split_offsets: None,
             explicit_first_row_id: false,
@@ -751,7 +833,7 @@ mod tests {
         content: i32,
         path: String,
         file_format: String,
-        partition_value: i64,
+        partition_value: Option<i64>,
         record_count: i64,
         size_in_bytes: i64,
         column_sizes: BTreeMap<i32, i64>,
@@ -768,8 +850,8 @@ mod tests {
 
     /// manifest のエントリーを 1 つ読み、カーソルを次へ進める。
     ///
-    /// `identity_partition` は partition フィールドが `long` かどうかである。
-    fn read_entry(cursor: &mut Cursor<'_>, identity_partition: bool) -> Entry {
+    /// `kind` は partition フィールドの Avro の型である。
+    fn read_entry_of_kind(cursor: &mut Cursor<'_>, kind: PartitionValueKind) -> Entry {
         let status = cursor.int();
         let snapshot_id = cursor.union_long();
         let data_sequence_number = cursor.union_long();
@@ -781,10 +863,14 @@ mod tests {
         let content = cursor.int();
         let path = cursor.string();
         let file_format = cursor.string();
-        let partition_value = if identity_partition {
-            cursor.long()
-        } else {
-            i64::from(cursor.int())
+        let partition_value = match kind {
+            PartitionValueKind::Int => Some(i64::from(cursor.int())),
+            PartitionValueKind::Long => Some(cursor.long()),
+            // void transform の値は常に null である
+            PartitionValueKind::Void => {
+                cursor.null();
+                None
+            }
         };
         let record_count = cursor.long();
         let size_in_bytes = cursor.long();
@@ -858,12 +944,24 @@ mod tests {
     }
 
     /// manifest のバイト列から、エントリーをすべて読む。
-    fn read_entries(bytes: &[u8], identity_partition: bool) -> Vec<Entry> {
+    fn read_entries(bytes: &[u8], long_partition: bool) -> Vec<Entry> {
+        read_entries_of_kind(
+            bytes,
+            if long_partition {
+                PartitionValueKind::Long
+            } else {
+                PartitionValueKind::Int
+            },
+        )
+    }
+
+    /// manifest のバイト列から、パーティション値の型を指定してエントリーをすべて読む。
+    fn read_entries_of_kind(bytes: &[u8], kind: PartitionValueKind) -> Vec<Entry> {
         let container = read_container(bytes);
         let mut cursor = Cursor::new(&container.block);
         let mut entries = Vec::new();
         for _ in 0..container.record_count {
-            entries.push(read_entry(&mut cursor, identity_partition));
+            entries.push(read_entry_of_kind(&mut cursor, kind));
         }
         assert!(cursor.done(), "manifest の読み残しがある");
         entries
@@ -886,10 +984,24 @@ mod tests {
         deleted_rows: i64,
         first_row_id: Option<i64>,
         partition_bounds: Option<(i64, i64)>,
+        /// void transform のパーティションを含むかどうか。
+        partition_contains_null: bool,
     }
 
     /// manifest list のバイト列から、レコードをすべて読む。
-    fn read_manifest_files(bytes: &[u8], identity_partition: bool) -> Vec<ManifestFile> {
+    fn read_manifest_files(bytes: &[u8], long_partition: bool) -> Vec<ManifestFile> {
+        read_manifest_files_of_kind(
+            bytes,
+            if long_partition {
+                PartitionValueKind::Long
+            } else {
+                PartitionValueKind::Int
+            },
+        )
+    }
+
+    /// manifest list のバイト列から、パーティション値の型を指定してレコードをすべて読む。
+    fn read_manifest_files_of_kind(bytes: &[u8], kind: PartitionValueKind) -> Vec<ManifestFile> {
         let container = read_container(bytes);
         let mut cursor = Cursor::new(&container.block);
         let mut files = Vec::new();
@@ -909,25 +1021,39 @@ mod tests {
             let deleted_rows = cursor.long();
             // 507: partitions。null か、要素 1 つの配列である
             let mut partition_bounds = None;
+            let mut partition_contains_null = false;
             let partitions = cursor.long();
             if partitions == 1 {
                 let count = cursor.long();
                 assert_eq!(count, 1, "partition 要約の要素数が違う");
                 let contains_null = cursor.raw(1)[0];
-                assert_eq!(contains_null, 0, "contains_null は false である");
+                partition_contains_null = contains_null != 0;
                 cursor.null(); // contains_nan
                 let mut bounds = [0_i64; 2];
-                for bound in &mut bounds {
-                    assert_eq!(cursor.long(), 1, "bound は非 null である");
-                    let length = usize::try_from(cursor.long()).expect("長さが負でない");
-                    if identity_partition {
-                        assert_eq!(length, 8, "long の bound は 8 バイトである");
-                        let bytes: [u8; 8] = cursor.raw(length).try_into().expect("8 バイトである");
-                        *bound = i64::from_le_bytes(bytes);
-                    } else {
-                        assert_eq!(length, 4, "int の bound は 4 バイトである");
-                        let bytes: [u8; 4] = cursor.raw(length).try_into().expect("4 バイトである");
-                        *bound = i64::from(i32::from_le_bytes(bytes));
+                match kind {
+                    PartitionValueKind::Int | PartitionValueKind::Long => {
+                        assert_eq!(contains_null, 0, "contains_null は false である");
+                        for bound in &mut bounds {
+                            assert_eq!(cursor.long(), 1, "bound は非 null である");
+                            let length = usize::try_from(cursor.long()).expect("長さが負でない");
+                            if kind == PartitionValueKind::Long {
+                                assert_eq!(length, 8, "long の bound は 8 バイトである");
+                                let bytes: [u8; 8] =
+                                    cursor.raw(length).try_into().expect("8 バイトである");
+                                *bound = i64::from_le_bytes(bytes);
+                            } else {
+                                assert_eq!(length, 4, "int の bound は 4 バイトである");
+                                let bytes: [u8; 4] =
+                                    cursor.raw(length).try_into().expect("4 バイトである");
+                                *bound = i64::from(i32::from_le_bytes(bytes));
+                            }
+                        }
+                    }
+                    PartitionValueKind::Void => {
+                        assert_eq!(contains_null, 1, "contains_null は true である");
+                        // void transform の境界は書かない
+                        cursor.null();
+                        cursor.null();
                     }
                 }
                 partition_bounds = Some((bounds[0], bounds[1]));
@@ -956,6 +1082,7 @@ mod tests {
                 deleted_rows,
                 first_row_id,
                 partition_bounds,
+                partition_contains_null,
             });
         }
         assert!(cursor.done(), "manifest list の読み残しがある");
@@ -1103,12 +1230,12 @@ mod tests {
         let mut file = data_file(FileStatus::Deleted);
         file.record_count = 9;
         file.size_in_bytes = 2048;
-        file.partition_value = PartitionValue::Time(1);
+        file.partition_value = PartitionValue::Int(1);
         let entries = read_entries(&manifest_of(&[file]), false);
         assert_eq!(entries[0].content, 0, "content の 0 はデータファイルである");
         assert_eq!(entries[0].path, FILE_PATH);
         assert_eq!(entries[0].file_format, "PARQUET");
-        assert_eq!(entries[0].partition_value, 1);
+        assert_eq!(entries[0].partition_value, Some(1));
         assert_eq!(entries[0].record_count, 9);
         assert_eq!(entries[0].size_in_bytes, 2048);
     }
@@ -1242,7 +1369,7 @@ mod tests {
         input.manifests[0].partition_bounds = Some(PartitionBounds {
             minimum: 1_000,
             maximum: 9_000,
-            identity: false,
+            kind: PartitionValueKind::Int,
         });
         let files = read_manifest_files(&write_manifest_list(&input, &[0x33; 16]), false);
         assert_eq!(files[0].partition_bounds, Some((1_000, 9_000)));
@@ -1361,10 +1488,10 @@ mod tests {
     #[test]
     fn identity_manifest_writes_the_partition_value_as_long() {
         let mut file = data_file(FileStatus::Added);
-        file.partition_value = PartitionValue::Identity(-1);
+        file.partition_value = PartitionValue::Long(-1);
         let bytes = identity_manifest_of(&[file]);
         let entries = read_entries(&bytes, true);
-        assert_eq!(entries[0].partition_value, -1);
+        assert_eq!(entries[0].partition_value, Some(-1));
 
         // Avro スキーマの partition フィールドは long であり、ソースのカラム名を持つ
         let container = read_container(&bytes);
@@ -1406,13 +1533,142 @@ mod tests {
         input.manifests[0].partition_bounds = Some(PartitionBounds {
             minimum: -1,
             maximum: 9_007_199_254_740_993,
-            identity: true,
+            kind: PartitionValueKind::Long,
         });
         let files = read_manifest_files(&write_manifest_list(&input, &[0x33; 16]), true);
         assert_eq!(
             files[0].partition_bounds,
             Some((-1, 9_007_199_254_740_993)),
             "8 バイトの long の境界を読み戻せる"
+        );
+    }
+
+    /// bucket transform の manifest は、partition 値を int で書く。
+    #[test]
+    fn bucket_manifest_writes_the_partition_value_as_int() {
+        let mut file = data_file(FileStatus::Added);
+        file.partition_value = PartitionValue::Int(3);
+        let bytes = write_manifest(
+            EMPTY_SCHEMA,
+            &PartitionSpec::bucket(2, "kind", 16),
+            "data",
+            &[file],
+            0,
+            &SYNC,
+        );
+        let entries = read_entries(&bytes, false);
+        assert_eq!(entries[0].partition_value, Some(3));
+
+        let container = read_container(&bytes);
+        let avro_schema = String::from_utf8(
+            container
+                .metadata
+                .get("avro.schema")
+                .expect("avro.schema がある")
+                .clone(),
+        )
+        .expect("UTF-8 である");
+        assert!(
+            avro_schema.contains(r#""name":"kind_bucket","type":"int","field-id":1000"#),
+            "partition が int ではない: {avro_schema}"
+        );
+        let partition_spec = String::from_utf8(
+            container
+                .metadata
+                .get("partition-spec")
+                .expect("partition-spec がある")
+                .clone(),
+        )
+        .expect("UTF-8 である");
+        assert_eq!(
+            partition_spec,
+            r#"[{"source-id":2,"field-id":1000,"name":"kind_bucket","transform":"bucket[16]"}]"#
+        );
+    }
+
+    /// truncate transform の manifest は、partition 値を long で書く。
+    #[test]
+    fn truncate_manifest_writes_the_partition_value_as_long() {
+        let mut file = data_file(FileStatus::Added);
+        file.partition_value = PartitionValue::Long(-20);
+        let bytes = write_manifest(
+            EMPTY_SCHEMA,
+            &PartitionSpec::truncate(2, "kind", 10),
+            "data",
+            &[file],
+            0,
+            &SYNC,
+        );
+        let entries = read_entries(&bytes, true);
+        assert_eq!(entries[0].partition_value, Some(-20));
+
+        let container = read_container(&bytes);
+        let avro_schema = String::from_utf8(
+            container
+                .metadata
+                .get("avro.schema")
+                .expect("avro.schema がある")
+                .clone(),
+        )
+        .expect("UTF-8 である");
+        assert!(
+            avro_schema.contains(r#""name":"kind_trunc","type":"long","field-id":1000"#),
+            "partition が long ではない: {avro_schema}"
+        );
+    }
+
+    /// void transform の manifest は、partition 値を union [null, long] の null で書く。
+    #[test]
+    fn void_manifest_writes_a_null_partition_value() {
+        let mut file = data_file(FileStatus::Added);
+        file.partition_value = PartitionValue::Void;
+        let bytes = write_manifest(
+            EMPTY_SCHEMA,
+            &PartitionSpec::void(2, "kind"),
+            "data",
+            &[file],
+            0,
+            &SYNC,
+        );
+        let entries = read_entries_of_kind(&bytes, PartitionValueKind::Void);
+        assert_eq!(entries[0].partition_value, None);
+
+        let container = read_container(&bytes);
+        let avro_schema = String::from_utf8(
+            container
+                .metadata
+                .get("avro.schema")
+                .expect("avro.schema がある")
+                .clone(),
+        )
+        .expect("UTF-8 である");
+        assert!(
+            avro_schema.contains(r#""name":"kind_void","type":["null","long"],"default":null"#),
+            "partition が union [null, long] ではない: {avro_schema}"
+        );
+    }
+
+    /// void transform の manifest list は、contains_null だけを真にして境界を書かない。
+    #[test]
+    fn manifest_list_writes_null_partition_summary_for_void() {
+        let mut input = manifest_list();
+        input.manifests[0].partition_bounds = Some(PartitionBounds {
+            minimum: 0,
+            maximum: 0,
+            kind: PartitionValueKind::Void,
+        });
+        let files = read_manifest_files_of_kind(
+            &write_manifest_list(&input, &[0x33; 16]),
+            PartitionValueKind::Void,
+        );
+        assert!(
+            files[0].partition_contains_null,
+            "contains_null が真ではない"
+        );
+        assert_eq!(
+            files[0].partition_bounds,
+            Some((0, 0)),
+            "void transform の境界は読まない"
         );
     }
 }

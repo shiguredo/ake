@@ -96,10 +96,12 @@ impl Engine {
 
     /// 組み立てたスキーマでテーブルを作り、その ID を返す。
     ///
-    /// `partition` は `{"column": "<カラム名>", "transform": "identity"}` または
+    /// `partition` は `{"column": "<カラム名>", "transform": "identity"}` や
+    /// `{"column": "<カラム名>", "transform": "bucket[16]"}` など、
     /// `{"transform": "hour"}` の形の JSON である。省略した場合は、受け付けた時刻の
-    /// 1 時間ごとのパーティションになる。identity transform のカラムは Int64 で、
-    /// NULL を許容しないユーザーのカラムでなければならない。
+    /// 1 時間ごとのパーティションになる。値 transform (`identity`、`bucket[N]`、
+    /// `truncate[W]`、`void`) のカラムは Int64 で、NULL を許容しないユーザーのカラムで
+    /// なければならない。
     ///
     /// 成功しても失敗しても、組み立て中のスキーマは空になる。
     #[wasm_bindgen(js_name = createTable)]
@@ -275,8 +277,9 @@ pub(crate) fn for_each_value(
 
 /// パーティションの指定を JSON から読み取る。
 ///
-/// 時間 transform のソースは、受け付けた時刻から作る合成カラムだけである。identity
-/// transform のソースは、スキーマにあるユーザーのカラムの名前で指定する。
+/// 時間 transform のソースは、受け付けた時刻から作る合成カラムだけである。値 transform
+/// (`identity`、`bucket[N]`、`truncate[W]`、`void`) のソースは、スキーマにあるユーザーの
+/// カラムの名前で指定する。
 fn parse_partition_spec(fields: &[Field], text: &str) -> Result<PartitionSpec, String> {
     let json = RawJson::parse(text).map_err(|error| error.to_string())?;
     let value = json.value();
@@ -295,15 +298,18 @@ fn parse_partition_spec(fields: &[Field], text: &str) -> Result<PartitionSpec, S
         .map(String::try_from)
         .transpose()
         .map_err(|error| error.to_string())?;
-    match (transform.is_identity(), column) {
+    match (transform.is_user_column(), column) {
         (true, Some(column)) => {
             let index = fields
                 .iter()
                 .position(|field| field.name() == column)
                 .ok_or_else(|| format!("unknown partition column: column={column}"))?;
-            Ok(PartitionSpec::identity(index))
+            Ok(PartitionSpec::user_column(index, transform))
         }
-        (true, None) => Err(String::from("identity partition requires a source column")),
+        (true, None) => Err(format!(
+            "value transform requires a source column: transform={}",
+            transform.name()
+        )),
         (false, Some(_)) => Err(String::from(
             "a time transform must not have a source column",
         )),

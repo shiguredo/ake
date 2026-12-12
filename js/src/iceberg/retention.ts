@@ -44,7 +44,7 @@ export function expiryCutoffOf(
 export function partitionEndOf(path: string, partitionMs: number): bigint | undefined {
   const partition = parseSealedSegmentPath(path);
   // 期限の判定に使えないパスは、対象外にする。カタログの壊れた 1 件で保守を止めない
-  // identity transform のパーティションは受け付けた時刻を持たないため、期限切れにしない
+  // 値 transform のパーティションは受け付けた時刻を持たないため、期限切れにしない
   return partition?.partitionStartMs === undefined
     ? undefined
     : partition.partitionStartMs + BigInt(partitionMs);

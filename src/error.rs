@@ -115,19 +115,19 @@ pub enum Error {
         /// 正しくないと判断した理由。
         reason: &'static str,
     },
-    /// identity transform のソースに指定したカラムの位置が、スキーマの範囲を超えている。
+    /// 値 transform のソースに指定したカラムの位置が、スキーマの範囲を超えている。
     UnknownPartitionSource {
         /// 指定されたカラムの位置 (0 始まり)。
         index: usize,
     },
-    /// identity transform のソースに指定したカラムが Int64 ではない。
+    /// 値 transform のソースに指定したカラムが Int64 ではない。
     ///
-    /// 最初に実装した identity transform は Int64 のカラムだけを扱う。
+    /// Ake の値 transform は Int64 のカラムだけを扱う。
     PartitionSourceNotInt64 {
         /// ソースに指定したカラムの名前。
         name: String,
     },
-    /// identity transform のソースに指定したカラムが NULL を許容している。
+    /// 値 transform のソースに指定したカラムが NULL を許容している。
     ///
     /// NULL の行をどのパーティションへ入れるかを決められないため受け付けない。
     PartitionSourceNullable {
@@ -141,9 +141,19 @@ pub enum Error {
         /// 作ろうとしたテーブルの名前。
         name: String,
     },
-    /// identity transform のテーブルに、追記先の時間パーティションを明示した。
+    /// identity 以外の値 transform のパーティションを、保持期間つきのストアで作ろうとした。
     ///
-    /// identity transform の追記先は行の値から決まるため、外から指定できない。
+    /// bucket / truncate / void のパーティションは受け付けた時刻を持たないため、
+    /// 期限切れにできない。
+    ValuePartitionWithRetention {
+        /// 作ろうとしたテーブルの名前。
+        name: String,
+        /// 作ろうとしたパーティションの transform の名前。
+        transform: String,
+    },
+    /// 値 transform のテーブルに、追記先の時間パーティションを明示した。
+    ///
+    /// 値 transform の追記先は行の値から決まるため、外から指定できない。
     ExplicitPartitionNotSupported {
         /// 追記しようとしたテーブルの ID。
         table: TableId,
@@ -319,9 +329,13 @@ impl core::fmt::Display for Error {
                 f,
                 "identity partition cannot be combined with retention: name={name:?}"
             ),
+            Error::ValuePartitionWithRetention { name, transform } => write!(
+                f,
+                "value partition cannot be combined with retention: name={name:?}, transform={transform}"
+            ),
             Error::ExplicitPartitionNotSupported { table } => write!(
                 f,
-                "explicit partition is not supported for an identity partition table: table={}",
+                "explicit partition is not supported for a value transform partition table: table={}",
                 table.get()
             ),
             Error::PartitionKindMismatch { name } => write!(

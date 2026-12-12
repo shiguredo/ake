@@ -53,4 +53,23 @@ impl SegmentInfo {
     pub fn partition_identity_value(&self) -> Option<i64> {
         self.partition.identity_value()
     }
+
+    /// bucket transform のパーティションの値を返す。
+    ///
+    /// bucket transform ではないパーティションでは `None` を返す。
+    pub fn partition_bucket_value(&self) -> Option<u32> {
+        self.partition.bucket_value()
+    }
+
+    /// truncate transform のパーティションの値を返す。
+    ///
+    /// truncate transform ではないパーティションでは `None` を返す。
+    pub fn partition_truncated_value(&self) -> Option<i64> {
+        self.partition.truncated_value()
+    }
+
+    /// void transform のパーティションかどうかを返す。
+    pub fn partition_is_void(&self) -> bool {
+        self.partition.is_void()
+    }
 }

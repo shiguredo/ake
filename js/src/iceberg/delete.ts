@@ -122,7 +122,7 @@ export async function writeDeletionVectors(input: {
     if (parsed === undefined) {
       throw new Error(`invalid deletion vector data file: path=${relativePath}`);
     }
-    // identity transform のパーティションは開始時刻を持たないため、0 として記録する。
+    // 値 transform のパーティションは開始時刻を持たないため、0 として記録する。
     // 削除 manifest のパーティションの値は、参照するデータファイルのパスから求める
     const { partitionStartMs } = parsed;
     if (partitionStartMs !== undefined && partitionStartMs > BigInt(Number.MAX_SAFE_INTEGER)) {

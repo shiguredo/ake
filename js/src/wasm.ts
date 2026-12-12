@@ -207,10 +207,16 @@ export interface SegmentInfo {
   readonly table: string;
   /** パーティションの幅 (ミリ秒) */
   readonly partitionMs: number;
-  /** パーティションの開始時刻 (エポックミリ秒)。identity transform では 0 になる */
+  /** パーティションの開始時刻 (エポックミリ秒)。時間 transform ではない場合は 0 になる */
   readonly partitionStartMs: number;
-  /** identity transform のパーティションの値。時間 transform では undefined */
+  /** identity transform のパーティションの値。identity transform では無い場合 undefined */
   readonly partitionIdentity?: bigint;
+  /** bucket transform のパーティションの値。bucket transform では無い場合 undefined */
+  readonly partitionBucket?: number;
+  /** truncate transform のパーティションの値。truncate transform では無い場合 undefined */
+  readonly partitionTruncated?: bigint;
+  /** void transform のパーティションであれば true */
+  readonly partitionVoid?: boolean;
   /** パーティションの中でのセグメントの連番。まとめたセグメントでは、まとめた範囲の最初の連番 */
   readonly sequence: bigint;
   /** まとめた範囲の最後の連番。まとめたセグメントでなければ sequence と同じである */
@@ -760,12 +766,18 @@ export class AkeEngine {
       const count = engine.segmentCount();
       for (let index = 0; index < count; index += 1) {
         const partitionIdentity = engine.segmentPartitionIdentityValue(index);
+        const partitionBucket = engine.segmentPartitionBucketValue(index);
+        const partitionTruncated = engine.segmentPartitionTruncatedValue(index);
+        const partitionVoid = engine.segmentPartitionIsVoid(index);
         segments.push({
           path: engine.segmentPath(index),
           table: engine.segmentTable(index),
           partitionMs: engine.segmentPartitionMs(index),
           partitionStartMs: engine.segmentPartitionStartMs(index),
           ...(partitionIdentity === undefined ? {} : { partitionIdentity }),
+          ...(partitionBucket === undefined ? {} : { partitionBucket }),
+          ...(partitionTruncated === undefined ? {} : { partitionTruncated }),
+          ...(partitionVoid === undefined ? {} : { partitionVoid }),
           sequence: engine.segmentSequence(index),
           lastSequence: engine.segmentLastSequence(index),
           bytes: engine.segmentBytes(index),

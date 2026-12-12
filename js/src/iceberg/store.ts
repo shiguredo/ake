@@ -19,7 +19,12 @@ import { jsonColumnsOf, jsonShreddedKeysOf } from "../json.ts";
 import type { JsonSchema, JsonTable } from "../json.ts";
 import { acquireReadLock, acquireWriteLock, catalogLockName } from "../lock.ts";
 import { fieldsExtend } from "../messages.ts";
-import { normalizePartition, validatePartition } from "../partition.ts";
+import {
+  isTimeTransform,
+  isTimeTransformName,
+  normalizePartition,
+  validatePartition,
+} from "../partition.ts";
 import { DEFAULT_PARTITION_MS } from "../retention.ts";
 import { defaultsOf, fieldsOf } from "../schema.ts";
 import type {
@@ -30,7 +35,7 @@ import type {
   Schema,
 } from "../schema.ts";
 import { parseSealedSegmentPath } from "../segment_path.ts";
-import { Store, openConfiguredStore } from "../store.ts";
+import { Store, isTimePartitionSegment, openConfiguredStore } from "../store.ts";
 import type { DroppedRows, SegmentInfo, Snapshot, StorageFailure, StoreOptions } from "../store.ts";
 import type { CompactionResult, StartupExpiryCandidates } from "../wasm.ts";
 import { IcebergCatalog, lastUpdatedMsOf, toIcebergCatalogRecord } from "./catalog.ts";
@@ -360,7 +365,7 @@ export class IcebergStore {
       catalog = await IcebergCatalog.open(catalogName);
       await catalog.bindDirectory(options.directory);
       // 保持期間は受け付けた時刻で区切ったパーティションにだけ使える。既存のカタログに
-      // identity transform のテーブルがある場合は、開く前に拒否する
+      // 値 transform のテーブルがある場合は、開く前に拒否する
       await ensureRetentionCompatible(catalog, retention);
       await gcOrphanFiles(options.directory, catalog, catalogName);
       // エンジン自身の自動コンパクションは行わない。カタログを更新しない書き換えは、
@@ -416,7 +421,7 @@ export class IcebergStore {
       /**
        * パーティションの指定。省略した場合は受け付けた時刻の 1 時間ごとになる
        *
-       * identity transform のソースには、Int64 で NULL を許容しないカラムを指定する。
+       * 値 transform のソースには、Int64 で NULL を許容しないカラムを指定する。
        * 時間 transform (`hour` など) ではカラムを指定しない。
        */
       readonly partition?: PartitionTransform | PartitionDefinition;
@@ -426,9 +431,9 @@ export class IcebergStore {
     // 不正な指定は、カタログやストレージに触れる前に拒否する
     const partition = normalizePartition(options.partition);
     validatePartition(partition, fields);
-    if (partition.transform === "identity" && this.#retention !== undefined) {
+    if (!isTimeTransform(partition.transform) && this.#retention !== undefined) {
       throw new RangeError(
-        "identity partition cannot be combined with retention: the partition has no time",
+        `value partition cannot be combined with retention: transform=${partition.transform}`,
       );
     }
     const defaults = defaultsOf(fields, options.defaults);
@@ -457,8 +462,10 @@ export class IcebergStore {
     options: { readonly partition?: PartitionTransform | PartitionDefinition } = {},
   ): Promise<JsonTable> {
     const partition = normalizePartition(options.partition);
-    if (partition.transform === "identity") {
-      throw new RangeError("identity partition is not supported for json tables");
+    if (!isTimeTransform(partition.transform)) {
+      throw new RangeError(
+        `value partition is not supported for json tables: transform=${partition.transform}`,
+      );
     }
     await this.#ensureSchemaMatches(name, fieldsForJson(schema));
     await this.#ensureShreddingMatches(name, schema);
@@ -814,7 +821,7 @@ export class IcebergStore {
     // 書き直しはパーティション単位で行う。エンジンの 1 回の書き直しは 1 パーティションだけを扱う
     const partitions = new Map<string, string[]>();
     for (const file of record.dataFiles) {
-      // パーティションのディレクトリまでをキーにする。identity transform のパーティションは
+      // パーティションのディレクトリまでをキーにする。値 transform のパーティションは
       // 開始時刻を持たないため、時刻の組では区別できない
       const separator = file.relativePath.lastIndexOf("/");
       const key = file.relativePath.slice(0, separator);
@@ -1024,9 +1031,9 @@ export class IcebergStore {
     try {
       for (const segment of snapshot.segments) {
         const deadline = expiryCutoffOf(retention, segment.table, clock);
-        // identity transform のパーティションは受け付けた時刻を持たないため期限切れにしない
+        // 値 transform のパーティションは受け付けた時刻を持たないため期限切れにしない
         if (
-          segment.partitionIdentity === undefined &&
+          isTimePartitionSegment(segment) &&
           deadline !== undefined &&
           BigInt(segment.partitionStartMs) + BigInt(segment.partitionMs) <= deadline
         ) {
@@ -1042,11 +1049,13 @@ export class IcebergStore {
     for (const table of await this.#catalog.listTables()) {
       const deadline = expiryCutoffOf(retention, table, clock);
       const current = deadline === undefined ? undefined : await this.#catalog.load(table);
-      // identity transform のテーブルは期限切れにしない
+      // 値 transform のテーブルは期限切れにしない
+      const partitionSpec =
+        current === undefined ? undefined : partitionSpecOfMetadata(current.metadataBytes);
       if (
         deadline !== undefined &&
         current !== undefined &&
-        partitionSpecOfMetadata(current.metadataBytes)?.transform !== "identity"
+        (partitionSpec === undefined || isTimeTransformName(partitionSpec.transform))
       ) {
         // カタログにパーティションの情報があれば、パスを読み直さずに期限を判定する
         const expired = (file: {
@@ -1997,6 +2006,10 @@ export class IcebergStore {
                 // セグメントを置き換え済みと誤認しないよう、パーティションも比べる
                 output.partitionMs === input.partitionMs &&
                 output.partitionStartMs === input.partitionStartMs &&
+                output.partitionIdentity === input.partitionIdentity &&
+                output.partitionBucket === input.partitionBucket &&
+                output.partitionTruncated === input.partitionTruncated &&
+                output.partitionVoid === input.partitionVoid &&
                 input.sequence >= output.sequence &&
                 input.lastSequence <= output.lastSequence,
             ),
@@ -2125,9 +2138,9 @@ function rewrittenFilesOf(
 }
 
 /**
- * 保持期間と identity transform のパーティションを併用していないことを確かめる
+ * 保持期間と値 transform のパーティションを併用していないことを確かめる
  *
- * identity transform のパーティションは受け付けた時刻を持たないため、期限切れにできない。
+ * 値 transform のパーティションは受け付けた時刻を持たないため、期限切れにできない。
  * カタログにそのようなテーブルがある場合は、データを失わないよう開く前に拒否する。
  */
 async function ensureRetentionCompatible(
@@ -2139,12 +2152,11 @@ async function ensureRetentionCompatible(
   }
   for (const table of await catalog.listTables()) {
     const record = await catalog.load(table);
-    if (
-      record !== undefined &&
-      partitionSpecOfMetadata(record.metadataBytes)?.transform === "identity"
-    ) {
+    const partitionSpec =
+      record === undefined ? undefined : partitionSpecOfMetadata(record.metadataBytes);
+    if (partitionSpec !== undefined && !isTimeTransformName(partitionSpec.transform)) {
       throw new RangeError(
-        `retention cannot be combined with an identity partition: table=${table}`,
+        `retention cannot be combined with a value partition: table=${table}, transform=${partitionSpec.transform}`,
       );
     }
   }

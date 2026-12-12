@@ -41,6 +41,7 @@ import type {
   CompactionResult,
   Compression,
   EncodedStringColumn,
+  SegmentInfo as WorkerSegmentInfo,
   StartupExpiryCandidates,
   WireColumnData,
 } from "./wasm.ts";
@@ -52,6 +53,38 @@ function encodeStringColumn(column: ColumnData & { readonly type: "string" }): E
     return { type: "encoded-string", data, lengths };
   }
   return { type: "encoded-string", data, lengths, validity: column.validity };
+}
+
+/**
+ * ワーカーから受け取ったセグメントの、パーティションを識別する名前を返す
+ *
+ * 時間 transform は開始時刻、値 transform は保存パスと同じ表現を使う。同じストアを開いて
+ * いる間、セグメントの ID がパーティションをまたいで重複しないようにするためである。
+ */
+function segmentPartitionKey(segment: WorkerSegmentInfo): string {
+  if (segment.partitionIdentity !== undefined) {
+    return `i64_${segment.partitionIdentity.toString()}`;
+  }
+  if (segment.partitionBucket !== undefined) {
+    return `bucket_${segment.partitionBucket}`;
+  }
+  if (segment.partitionTruncated !== undefined) {
+    return `trunc_${BigInt.asUintN(64, segment.partitionTruncated).toString(16).padStart(16, "0")}`;
+  }
+  if (segment.partitionVoid === true) {
+    return "void";
+  }
+  return String(segment.partitionStartMs);
+}
+
+/** セグメントが時間 transform のパーティションに属するかを返す */
+export function isTimePartitionSegment(segment: SegmentInfo): boolean {
+  return (
+    segment.partitionIdentity === undefined &&
+    segment.partitionBucket === undefined &&
+    segment.partitionTruncated === undefined &&
+    segment.partitionVoid === undefined
+  );
 }
 
 /** worker へ送るカラムの、所有権ごと渡せるバッファを集める */
@@ -195,10 +228,16 @@ export interface SegmentInfo {
   readonly table: string;
   /** セグメントが属するパーティションの幅 (ミリ秒) */
   readonly partitionMs: number;
-  /** セグメントが属するパーティションの開始時刻 (エポックミリ秒) */
+  /** セグメントが属するパーティションの開始時刻 (エポックミリ秒)。時間 transform ではない場合は 0 */
   readonly partitionStartMs: number;
-  /** identity transform のパーティションの値。時間 transform では undefined */
+  /** identity transform のパーティションの値。identity transform では無い場合 undefined */
   readonly partitionIdentity?: bigint;
+  /** bucket transform のパーティションの値。bucket transform では無い場合 undefined */
+  readonly partitionBucket?: number;
+  /** truncate transform のパーティションの値。truncate transform では無い場合 undefined */
+  readonly partitionTruncated?: bigint;
+  /** void transform のパーティションであれば true */
+  readonly partitionVoid?: boolean;
   /** パーティションの中でのセグメントの連番 */
   readonly sequence: bigint;
   /** まとめた範囲の最後の連番 */
@@ -889,11 +928,8 @@ export class Store {
         }
       };
       const segments: SegmentInfo[] = value.segments.map((segment) => {
-        // identity transform のパーティションは、開始時刻ではなく値で区別する
-        const partition =
-          segment.partitionIdentity === undefined
-            ? String(segment.partitionStartMs)
-            : `i64_${segment.partitionIdentity.toString()}`;
+        // 値 transform のパーティションは、開始時刻ではなく transform の結果で区別する
+        const partition = segmentPartitionKey(segment);
         const info: SegmentInfo = {
           id: `${segment.table}/${partition}/${segment.sequence}-${segment.lastSequence}`,
           path: segment.path,
@@ -907,6 +943,15 @@ export class Store {
         };
         if (segment.partitionIdentity !== undefined) {
           Object.assign(info, { partitionIdentity: segment.partitionIdentity });
+        }
+        if (segment.partitionBucket !== undefined) {
+          Object.assign(info, { partitionBucket: segment.partitionBucket });
+        }
+        if (segment.partitionTruncated !== undefined) {
+          Object.assign(info, { partitionTruncated: segment.partitionTruncated });
+        }
+        if (segment.partitionVoid !== undefined) {
+          Object.assign(info, { partitionVoid: segment.partitionVoid });
         }
         paths.set(info, segment.path);
         return info;

@@ -5,6 +5,7 @@
 
 import { jsonColumnsOf, jsonShreddedKeysOf } from "../json.ts";
 import type { JsonSchema } from "../json.ts";
+import { isTimeTransform, partitionFieldName } from "../partition.ts";
 import { fieldsOf } from "../schema.ts";
 import type {
   PartitionDefinition,
@@ -171,14 +172,14 @@ export function partitionSpecOfMetadata(
 /**
  * 登録しようとしているパーティションの指定を、metadata.json と比べる形にする
  *
- * identity transform のソースは、ユーザーのカラムの field ID (1 始まり) とカラム名になる。
+ * 値 transform のソースは、ユーザーのカラムの field ID (1 始まり) とカラム名になる。
  * 時間 transform のソースは、Ake の合成 timestamp カラムである。
  */
 export function expectedPartitionSpec(
   partition: PartitionDefinition,
   fields: readonly FieldDefinition[],
 ): MetadataPartitionSpec {
-  if (partition.transform !== "identity") {
+  if (isTimeTransform(partition.transform)) {
     return {
       sourceId: PARTITION_COLUMN_ID,
       name: PARTITION_COLUMN_NAME,
@@ -188,7 +189,7 @@ export function expectedPartitionSpec(
   const index = fields.findIndex((field) => field.name === partition.column);
   return {
     sourceId: index + 1,
-    name: partition.column ?? "",
+    name: partitionFieldName(partition),
     transform: partition.transform,
   };
 }

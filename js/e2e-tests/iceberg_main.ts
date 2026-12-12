@@ -9,7 +9,13 @@
 // - 読み取り中は Web Locks の共有ロックで守り、コンパクションは排他ロックを取る
 // - 2 つのタブから同じテーブルを同時に読める
 
-import type { CompactionResult, JsonSchema, Schema, Table } from "@shiguredo/ake";
+import type {
+  CompactionResult,
+  JsonSchema,
+  PartitionDefinition,
+  Schema,
+  Table,
+} from "@shiguredo/ake";
 import {
   PartitionSpecMismatchError,
   SchemaMismatchError,
@@ -4006,6 +4012,222 @@ async function identityPartitionScenario(): Promise<Record<string, unknown>> {
   };
 }
 
+/** 値 transform のシナリオで扱うテーブルの定義 */
+interface ValueTableDefinition {
+  readonly table: string;
+  readonly partition: PartitionDefinition;
+  readonly kinds: readonly bigint[];
+}
+
+/** 値 transform のシナリオで集める DuckDB とカタログの観測結果 */
+interface ValueTableObserved {
+  readonly dataFiles: Record<string, number>;
+  readonly paths: Record<string, string[]>;
+  readonly specs: Record<string, unknown>;
+  readonly duckKinds: Record<string, unknown>;
+  readonly duckCounts: Record<string, number>;
+  readonly partitionStats: Record<string, unknown>;
+  readonly partitionStatsErrors: Record<string, string>;
+}
+
+/** 値 transform のテーブル 1 つを DuckDB で読み、カタログと突き合わせる */
+async function observeValueTable(
+  snapshot: CatalogSnapshot,
+  duckdb: DuckDbIceberg,
+  definition: ValueTableDefinition,
+  observed: ValueTableObserved,
+): Promise<void> {
+  const record = snapshot.records.get(definition.table);
+  if (record === undefined) {
+    throw new Error(`カタログにテーブルのレコードがない: table=${definition.table}`);
+  }
+  observed.dataFiles[definition.table] = record.dataFiles.length;
+  observed.paths[definition.table] = record.dataFiles.map((file) => file.relativePath).toSorted();
+  const metadata: unknown = JSON.parse(new TextDecoder().decode(record.metadataBytes));
+  observed.specs[definition.table] = parsePartitionSpec(metadata);
+
+  await duckdb.register(record, await filesOfRecord(snapshot, definition.table, record));
+  const rows = await duckdb.query(
+    `SELECT kind, count(*) AS count FROM iceberg_scan('${record.tablePath}', version = '${record.version}') GROUP BY kind`,
+  );
+  const counts = rows.map(
+    (row) => [readIntegerString(row, "kind"), readNumber(row, "count")] as const,
+  );
+  observed.duckKinds[definition.table] = counts
+    .map(([kind, count]) => [kind, count] as const)
+    .toSorted((left, right) => (BigInt(left[0]) < BigInt(right[0]) ? -1 : 1));
+  observed.duckCounts[definition.table] = counts.reduce((total, [, count]) => total + count, 0);
+
+  // iceberg_partition_stats() が、transform とソースのカラムを返すことを確かめる
+  observed.partitionStatsErrors[definition.table] = "";
+  try {
+    const statsRows = await duckdb.query(
+      `SELECT partition_field_name, partition_field_transform, partition_source_columns, lower_bound, upper_bound FROM iceberg_partition_stats('${record.tablePath}')`,
+    );
+    observed.partitionStats[definition.table] = statsRows.map((row) => ({
+      name: textOf(readValue(row, "partition_field_name")),
+      transform: textOf(readValue(row, "partition_field_transform")),
+      source: textOf(readValue(row, "partition_source_columns")),
+      lower: textOf(readValue(row, "lower_bound")),
+      upper: textOf(readValue(row, "upper_bound")),
+    }));
+  } catch (error) {
+    observed.partitionStatsErrors[definition.table] = errorMessage(error);
+  }
+}
+
+/**
+ * bucket / truncate / void transform のパーティションを、DuckDB から読めることを確かめる
+ * シナリオ
+ *
+ * Int64 のカラムに transform を適用した結果ごとにデータファイルを作り、DuckDB が
+ * manifest の partition 値を int / long / null として読み、行数を数えられることを確かめる。
+ * metadata.json の partition spec、開き直したときの照合、保持期間との併用の拒否も確かめる。
+ */
+async function valueTransformsScenario(): Promise<Record<string, unknown>> {
+  const directory = newDirectory("value-transforms");
+  const schema = { id: "int32", kind: "int64" } as const;
+  const definitions = [
+    {
+      table: "bucket_events",
+      partition: { column: "kind", transform: "bucket[16]" },
+      kinds: [34n, 0n, 34n, -1n, 100n],
+    },
+    {
+      table: "truncate_events",
+      partition: { column: "kind", transform: "truncate[10]" },
+      kinds: [1n, -1n, 10n, -10n, -11n],
+    },
+    {
+      table: "void_events",
+      partition: { column: "kind", transform: "void" },
+      kinds: [-5n, 0n, 7n],
+    },
+  ] as const;
+
+  const observed: ValueTableObserved = {
+    dataFiles: {},
+    paths: {},
+    specs: {},
+    duckKinds: {},
+    duckCounts: {},
+    partitionStats: {},
+    partitionStatsErrors: {},
+  };
+
+  const store = await IcebergStore.open({
+    directory,
+    autoCommitIntervalMs: 0,
+    autoCompactMinSegments: 0,
+    snapshotRetentionCount: 3,
+  });
+  try {
+    for (const definition of definitions) {
+      const table = await store.table(definition.table, schema, {
+        partition: definition.partition,
+      });
+      definition.kinds.forEach((kind, index) => {
+        table.append({ id: index + 1, kind });
+      });
+    }
+    await store.commit();
+
+    const snapshot = await store.snapshot();
+    try {
+      const duckdb = new DuckDbIceberg();
+      await duckdb.open();
+      try {
+        for (const definition of definitions) {
+          await observeValueTable(snapshot, duckdb, definition, observed);
+        }
+      } finally {
+        await duckdb.close();
+      }
+    } finally {
+      await snapshot.close();
+    }
+  } finally {
+    await store.close();
+  }
+
+  // 同じ directory を開き直し、同じパーティションの指定なら使える。変えたら拒否する
+  let reopenedCount = 0;
+  let mismatchError = "";
+  const reopened = await IcebergStore.open({
+    directory,
+    autoCommitIntervalMs: 0,
+    autoCompactMinSegments: 0,
+  });
+  try {
+    for (const definition of definitions) {
+      await reopened.table(definition.table, schema, {
+        partition: definition.partition,
+      });
+      const rows = await reopened.read(definition.table);
+      reopenedCount += rows.length;
+    }
+    try {
+      await reopened.table("bucket_events", schema, {
+        partition: { column: "kind", transform: "bucket[8]" },
+      });
+      mismatchError = "none";
+    } catch (error) {
+      mismatchError =
+        error instanceof PartitionSpecMismatchError
+          ? "PartitionSpecMismatchError"
+          : errorMessage(error);
+    }
+  } finally {
+    await reopened.close();
+  }
+
+  // 値 transform のテーブルがあるカタログは、保持期間つきでは開けない
+  let retentionOpenError = "";
+  try {
+    const withRetention = await IcebergStore.open({
+      directory,
+      retention: { maxAgeMs: 3_600_000 },
+      autoCommitIntervalMs: 0,
+    });
+    await withRetention.close();
+    retentionOpenError = "none";
+  } catch (error) {
+    retentionOpenError = errorMessage(error);
+  }
+
+  // 保持期間つきのストアでも、値 transform のテーブルは作れない
+  const retentionDirectory = newDirectory("value-retention");
+  const retentionErrors: string[] = [];
+  const retentionStore = await IcebergStore.open({
+    directory: retentionDirectory,
+    retention: { maxAgeMs: 3_600_000 },
+    autoCommitIntervalMs: 0,
+    autoCompactMinSegments: 0,
+  });
+  try {
+    for (const definition of definitions) {
+      try {
+        await retentionStore.table(definition.table, schema, { partition: definition.partition });
+        retentionErrors.push("none");
+      } catch (error) {
+        retentionErrors.push(errorMessage(error));
+      }
+    }
+  } finally {
+    await retentionStore.close();
+    await IcebergStore.destroy(retentionDirectory);
+    await IcebergStore.destroy(directory);
+  }
+
+  return {
+    ...observed,
+    reopenedCount,
+    mismatchError,
+    retentionOpenError,
+    retentionErrors,
+  };
+}
+
 /** シナリオの一覧 */
 const SCENARIOS: readonly {
   readonly name: string;
@@ -4051,6 +4273,7 @@ const SCENARIOS: readonly {
   { name: "virtual_fs_precedence", run: virtualFsPrecedenceScenario },
   { name: "format_gaps", run: formatGapsScenario },
   { name: "identity_partition", run: identityPartitionScenario },
+  { name: "value_transforms", run: valueTransformsScenario },
   { name: "large_events", run: largeEventsScenario },
   { name: "large_random", run: largeRandomScenario },
 ];

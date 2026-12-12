@@ -17,7 +17,7 @@
 - Iceberg の可視性やカタログを壊し得る低レベル API (Store、エンジン、OPFS、カタログ) は公開せず、内部専用にする
 - 公開したセグメントだけを snapshot に出す
 - スナップショットの読み取り中は、コンパクションと GC の削除を待たせる
-- Iceberg v3 のみに対応する。field ID、identity partition、VARIANT に対応する
+- Iceberg v3 のみに対応する。field ID、identity / bucket / truncate / void partition、VARIANT に対応する
 
 ## 追記専用
 

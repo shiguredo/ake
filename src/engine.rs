@@ -12,6 +12,7 @@ use crate::action::Action;
 use crate::config::EngineConfig;
 use crate::error::Error;
 use crate::event::{Event, FileEntry};
+use crate::iceberg::schema::PartitionTransform;
 use crate::id::{CommitId, OperationId, TableId};
 use crate::notification::{Notification, RecoveryFailure};
 use crate::partition::{PartitionKey, PartitionSource, PartitionSpec};
@@ -203,19 +204,54 @@ fn validate_retention(config: &EngineConfig) -> Result<(), Error> {
 
 /// テーブルのパーティションの指定を、スキーマと突き合わせて検証する。
 ///
-/// identity transform のソースは Int64 で NULL を許容しないユーザーのカラムでなければ
-/// ならない。時間 transform のソースは受け付けた時刻から作る合成カラムだけである。
+/// 値 transform (`identity`、`bucket[N]`、`truncate[W]`、`void`) のソースは Int64 で NULL を
+/// 許容しないユーザーのカラムでなければならない。時間 transform のソースは受け付けた時刻から
+/// 作る合成カラムだけである。
 fn validate_partition_spec(schema: &Schema, partition: &PartitionSpec) -> Result<(), Error> {
+    // transform のパラメータは、直接 spec を組み立てた場合にも検証する。0 を受け付けると
+    // 追記のたびに 0 で割ることになり、上限を超えると Iceberg の int に収まらない
+    match partition.transform() {
+        PartitionTransform::Bucket(0) => {
+            return Err(Error::InvalidPartitionSpec {
+                reason: "the bucket count must be positive",
+            });
+        }
+        PartitionTransform::Bucket(buckets)
+            if buckets > crate::iceberg::schema::MAX_TRANSFORM_PARAMETER =>
+        {
+            return Err(Error::InvalidPartitionSpec {
+                reason: "the bucket count exceeds the maximum",
+            });
+        }
+        PartitionTransform::Truncate(0) => {
+            return Err(Error::InvalidPartitionSpec {
+                reason: "the truncate width must be positive",
+            });
+        }
+        PartitionTransform::Truncate(width)
+            if width > crate::iceberg::schema::MAX_TRANSFORM_PARAMETER =>
+        {
+            return Err(Error::InvalidPartitionSpec {
+                reason: "the truncate width exceeds the maximum",
+            });
+        }
+        _ => {}
+    }
     match (partition.source(), partition.transform()) {
         (PartitionSource::ReceivedTime, transform) if transform.is_identity() => {
             Err(Error::InvalidPartitionSpec {
                 reason: "the identity transform requires a user column",
             })
         }
-        (PartitionSource::ReceivedTime, _) => Ok(()),
-        (PartitionSource::UserColumn(_), transform) if !transform.is_identity() => {
+        (PartitionSource::ReceivedTime, transform) if !transform.is_time() => {
             Err(Error::InvalidPartitionSpec {
-                reason: "a user column source requires the identity transform",
+                reason: "a value transform requires a user column",
+            })
+        }
+        (PartitionSource::ReceivedTime, _) => Ok(()),
+        (PartitionSource::UserColumn(_), transform) if !transform.is_user_column() => {
+            Err(Error::InvalidPartitionSpec {
+                reason: "a user column source requires a value transform",
             })
         }
         (PartitionSource::UserColumn(index), _) => {
@@ -234,6 +270,21 @@ fn validate_partition_spec(schema: &Schema, partition: &PartitionSpec) -> Result
             }
             Ok(())
         }
+    }
+}
+
+/// パーティションキーが、transform が作る種類と合っているかを返す。
+///
+/// 復旧で見つけたセグメントのパーティションの種類が、テーブルの spec と食い違ったまま
+/// 書き込むと、リテンションやコンパクションの対象を誤るため確かめる。
+fn partition_key_matches_transform(key: PartitionKey, transform: PartitionTransform) -> bool {
+    match (key, transform) {
+        (PartitionKey::TimeWindow(_), transform) => transform.is_time(),
+        (PartitionKey::Identity(_), PartitionTransform::Identity) => true,
+        (PartitionKey::Bucket(_), PartitionTransform::Bucket(_)) => true,
+        (PartitionKey::Truncated(_), PartitionTransform::Truncate(_)) => true,
+        (PartitionKey::Void, PartitionTransform::Void) => true,
+        _ => false,
     }
 }
 
@@ -364,23 +415,45 @@ enum AppendTarget {
     },
 }
 
-/// identity transform の 1 つの値へ追加する、バッチの一部。
-struct IdentityGroup {
+/// 値 transform の 1 つのキーへ追加する、バッチの一部。
+struct PartitionGroup {
     /// 追加先のパーティションキー。
     partition: PartitionKey,
     /// そのパーティションへ追加する行だけを集めたバッチ。
     batch: ColumnBatch,
 }
 
-/// バッチを、identity transform のソースの値ごとに分割する。
+/// Int64 の値に transform を適用し、追記先のパーティションキーにする。
+fn partition_key_of_value(transform: PartitionTransform, value: i64) -> PartitionKey {
+    match transform {
+        PartitionTransform::Identity => PartitionKey::Identity(value),
+        PartitionTransform::Bucket(buckets) => {
+            PartitionKey::Bucket(crate::partition::bucket_value(value, buckets))
+        }
+        PartitionTransform::Truncate(width) => {
+            PartitionKey::Truncated(crate::partition::truncate_value(value, width))
+        }
+        PartitionTransform::Void => PartitionKey::Void,
+        PartitionTransform::Year
+        | PartitionTransform::Month
+        | PartitionTransform::Hour
+        | PartitionTransform::Day => {
+            unreachable!("never happens: a time transform never uses a user column as its source")
+        }
+    }
+}
+
+/// バッチを、値 transform の結果ごとに分割する。
 ///
-/// 並び順は値の昇順であり、どのパーティションでも元の行の順序を保つ。ソースのカラムが
-/// Int64 でない場合と、NULL を含む場合は、エンコーダーと同じエラーで拒否する。
-fn identity_groups(
+/// 並び順はパーティションキーの昇順であり、どのパーティションでも元の行の順序を保つ。
+/// ソースのカラムが Int64 でない場合と、NULL を含む場合は、エンコーダーと同じエラーで
+/// 拒否する。
+fn partition_groups(
     batch: &ColumnBatch,
+    transform: PartitionTransform,
     source_index: usize,
     expected_columns: usize,
-) -> Result<Vec<IdentityGroup>, Error> {
+) -> Result<Vec<PartitionGroup>, Error> {
     let Some(source) = batch.columns().get(source_index) else {
         return Err(Error::Parquet {
             error: crate::parquet::error::Error::ColumnCountMismatch {
@@ -405,18 +478,18 @@ fn identity_groups(
             },
         });
     }
-    // 値ごとに行の位置を集める。行は元の順序のまま残す
-    let mut rows_by_value: BTreeMap<i64, Vec<usize>> = BTreeMap::new();
+    // パーティションキーごとに行の位置を集める。行は元の順序のまま残す
+    let mut rows_by_partition: BTreeMap<PartitionKey, Vec<usize>> = BTreeMap::new();
     for (row, value) in values.iter().enumerate() {
-        rows_by_value.entry(*value).or_default().push(row);
+        rows_by_partition
+            .entry(partition_key_of_value(transform, *value))
+            .or_default()
+            .push(row);
     }
-    let mut groups = Vec::with_capacity(rows_by_value.len());
-    for (value, rows) in rows_by_value {
+    let mut groups = Vec::with_capacity(rows_by_partition.len());
+    for (partition, rows) in rows_by_partition {
         let batch = batch.select_rows(&rows);
-        groups.push(IdentityGroup {
-            partition: PartitionKey::Identity(value),
-            batch,
-        });
+        groups.push(PartitionGroup { partition, batch });
     }
     Ok(groups)
 }
@@ -523,9 +596,9 @@ impl Engine {
     /// 指定したパーティションの決め方でテーブルを作る。
     ///
     /// 保持期間は、[`EngineConfig::retention`] のテーブルごとの設定、またはストア全体の
-    /// 設定を使う。テーブルの作成時に保持期間を指定することはできない。identity transform
-    /// のパーティションは受け付けた時刻を持たないため、保持期間が適用されるテーブルとして
-    /// 作ることはできない。
+    /// 設定を使う。テーブルの作成時に保持期間を指定することはできない。値 transform
+    /// (`identity`、`bucket[N]`、`truncate[W]`、`void`) のパーティションは受け付けた時刻を
+    /// 持たないため、保持期間が適用されるテーブルとして作ることはできない。
     ///
     /// 以下の場合はエラーを返す。
     ///
@@ -536,8 +609,8 @@ impl Engine {
     /// - パーティションの指定が正しくない ([`Error::InvalidPartitionSpec`]、
     ///   [`Error::UnknownPartitionSource`]、[`Error::PartitionSourceNotInt64`]、
     ///   [`Error::PartitionSourceNullable`])
-    /// - identity transform のパーティションに保持期間を適用しようとした
-    ///   ([`Error::IdentityPartitionWithRetention`])
+    /// - 値 transform のパーティションに保持期間を適用しようとした
+    ///   ([`Error::IdentityPartitionWithRetention`]、[`Error::ValuePartitionWithRetention`])
     /// - 復旧で見つけた同じテーブルのセグメントのパーティションの種類が、spec と違う
     ///   ([`Error::PartitionKindMismatch`])
     pub fn create_table_with_partition(
@@ -557,15 +630,23 @@ impl Engine {
         // 復旧で見つけたセグメントのパーティションの種類が、spec と食い違う場合は受け付けない。
         // 食い違ったまま書き込むと、リテンションやコンパクションの対象を誤る
         if self.sealed.iter().any(|segment| {
-            segment.table == name && segment.partition.is_identity() != partition.is_identity()
+            segment.table == name
+                && !partition_key_matches_transform(segment.partition, partition.transform())
         }) {
             return Err(Error::PartitionKindMismatch {
                 name: name.to_string(),
             });
         }
-        if partition.is_identity() && self.retention_applies_to(name) {
-            return Err(Error::IdentityPartitionWithRetention {
-                name: name.to_string(),
+        if !partition.transform().is_time() && self.retention_applies_to(name) {
+            return Err(if partition.transform().is_identity() {
+                Error::IdentityPartitionWithRetention {
+                    name: name.to_string(),
+                }
+            } else {
+                Error::ValuePartitionWithRetention {
+                    name: name.to_string(),
+                    transform: partition.transform().name(),
+                }
             });
         }
         if self.tables.iter().any(|table| table.name == name) {
@@ -739,8 +820,8 @@ impl Engine {
                 limit: self.config.max_pending_io_bytes,
             });
         }
-        if self.tables[index].partition.is_identity() {
-            return self.append_identity(index, table, input, target);
+        if self.tables[index].partition.uses_user_column() {
+            return self.append_user_column(index, table, input, target);
         }
         self.append_time(index, table, input, target)
     }
@@ -887,15 +968,16 @@ impl Engine {
         Ok(())
     }
 
-    /// identity transform のパーティションへ、バッチを追加する。
+    /// 値 transform のパーティションへ、バッチを追加する。
     ///
-    /// ソースのカラムの Int64 値ごとにバッチを分割し、値ごとのセグメントへ追加する。
-    /// 値ごとにセグメントを開いたままにするため、アクティブパーティションのローテーションは
-    /// 使わない。セグメントのローテーションは、サイズとコミットだけで行う。
+    /// ソースのカラムの Int64 値に transform を適用し、結果ごとにバッチを分割して、
+    /// 結果ごとのセグメントへ追加する。結果ごとにセグメントを開いたままにするため、
+    /// アクティブパーティションのローテーションは使わない。セグメントのローテーションは、
+    /// サイズとコミットだけで行う。
     ///
     /// 状態を変える前に、分割したすべてのバッチを検証する。1 つでも検証に失敗した場合は、
     /// 時計もセグメントも変えない。
-    fn append_identity(
+    fn append_user_column(
         &mut self,
         index: usize,
         table: TableId,
@@ -903,7 +985,7 @@ impl Engine {
         target: AppendTarget,
     ) -> Result<(), Error> {
         let AppendTarget::Active { monotonic_ms } = target else {
-            // identity transform の追記先は行の値から決まるため、外から指定できない
+            // 値 transform の追記先は行の値から決まるため、外から指定できない
             return Err(Error::ExplicitPartitionNotSupported { table });
         };
         // 単調時計の後退は、時計を進める前に拒否する。状態は変化させない
@@ -913,18 +995,20 @@ impl Engine {
                 now_ms: monotonic_ms,
             });
         }
+        let transform = self.tables[index].partition.transform();
         let source_index = self.tables[index]
             .partition
             .source_column()
-            .expect("never fails: an identity partition has a source column");
+            .expect("never fails: a value transform partition has a source column");
         let schema = storage_schema(&self.tables[index].schema);
-        let groups = identity_groups(
+        let groups = partition_groups(
             input.batch(),
+            transform,
             source_index,
             self.tables[index].schema.fields().len(),
         )?;
 
-        // 追記後のロジカルウォールから、合成の開始時刻を決める。identity transform の
+        // 追記後のロジカルウォールから、合成の開始時刻を決める。値 transform の
         // パーティションは時刻で分けないが、データファイルの合成カラムには受け付けた時刻を書く
         let elapsed_ms = monotonic_ms - self.monotonic_ms;
         let next_logical_wall_ms = self.logical_wall_ms.saturating_add(elapsed_ms);

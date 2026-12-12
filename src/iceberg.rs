@@ -17,7 +17,7 @@ pub mod schema;
 
 use manifest::{
     ColumnStatistics, FileStatus, ManifestDataFile, ManifestList, ManifestListEntry,
-    PartitionBounds, PartitionValue,
+    PartitionBounds, PartitionValue, PartitionValueKind,
 };
 use metadata::{MetadataInput, MetadataLogEntry, SnapshotHistoryEntry};
 
@@ -313,9 +313,11 @@ pub fn build_snapshot(input: &SnapshotInput<'_>) -> Result<SnapshotArtifacts, St
                     file.relative_path
                 )
             })?;
-        // 時間 transform の値は、Iceberg の manifest で int として書く
-        if let PartitionValue::Time(value) = partition_value
-            && i32::try_from(value).is_err()
+        // int で書く transform の値は、i32 の範囲に収まらなければならない
+        if partition_value.kind() == PartitionValueKind::Int
+            && partition_value
+                .get()
+                .is_some_and(|value| i32::try_from(value).is_err())
         {
             return Err(format!(
                 "iceberg partition value exceeds the int range: path={}",
@@ -510,11 +512,8 @@ pub fn build_snapshot(input: &SnapshotInput<'_>) -> Result<SnapshotArtifacts, St
         deleted_rows: entry_deleted.rows,
         min_sequence_number: entry_min_sequence_number,
         first_row_id: (entry_added.files > 0).then_some(input.next_row_id),
-        partition_bounds: entry_partition_bounds.map(|(minimum, maximum)| PartitionBounds {
-            minimum: minimum.get(),
-            maximum: maximum.get(),
-            identity: minimum.is_identity(),
-        }),
+        partition_bounds: entry_partition_bounds
+            .and_then(|(minimum, maximum)| PartitionBounds::new(minimum, maximum)),
     });
     let mut delete_manifest_path: Option<String> = None;
     let mut delete_manifest_bytes = Vec::new();
@@ -652,11 +651,8 @@ pub fn build_snapshot(input: &SnapshotInput<'_>) -> Result<SnapshotArtifacts, St
             // 引き継いだ削除ベクターは、追加時点の sequence number を持つ
             min_sequence_number: delete_min_sequence_number,
             first_row_id: None,
-            partition_bounds: delete_partition_bounds.map(|(minimum, maximum)| PartitionBounds {
-                minimum: minimum.get(),
-                maximum: maximum.get(),
-                identity: minimum.is_identity(),
-            }),
+            partition_bounds: delete_partition_bounds
+                .and_then(|(minimum, maximum)| PartitionBounds::new(minimum, maximum)),
         });
         delete_manifest_path = Some(delete_manifest_storage.clone());
         delete_manifest_bytes = bytes;
@@ -757,21 +753,31 @@ fn validate_input(input: &SnapshotInput<'_>) -> Result<(), String> {
 
 /// パーティションキーから、manifest に書くパーティション値を求める。
 ///
-/// transform とキーの種類が合わない場合は `None` を返す。identity transform のキーだけが
-/// `long` の値になり、時間 transform のキーは `int` の値になる。
+/// transform とキーの種類が合わない場合は `None` を返す。時間 transform と bucket transform は
+/// `int`、identity transform と truncate transform は `long`、void transform は null になる。
 fn data_partition_value(
     partition: &schema::PartitionSpec,
     key: PartitionKey,
 ) -> Option<PartitionValue> {
     match (partition.transform, key) {
         (schema::PartitionTransform::Identity, PartitionKey::Identity(value)) => {
-            Some(PartitionValue::Identity(value))
+            Some(PartitionValue::Long(value))
         }
-        (transform, PartitionKey::TimeWindow(partition_start_ms)) if !transform.is_identity() => {
+        (schema::PartitionTransform::Bucket(buckets), PartitionKey::Bucket(value)) => {
+            // パスに書かれた値が、spec の bucket の数に収まっていることを確かめる
+            (value < buckets).then_some(PartitionValue::Int(i64::from(value)))
+        }
+        (schema::PartitionTransform::Truncate(_), PartitionKey::Truncated(value)) => {
+            // 切り捨てた値は、Int64 の範囲の端では 2 の補数で折り返すため、幅との関係を
+            // パスだけからは確かめられない。パスは復旧で作ったものだけを受け付ける
+            Some(PartitionValue::Long(value))
+        }
+        (schema::PartitionTransform::Void, PartitionKey::Void) => Some(PartitionValue::Void),
+        (transform, PartitionKey::TimeWindow(partition_start_ms)) if transform.is_time() => {
             let partition_start_ms = i64::try_from(partition_start_ms).ok()?;
             transform
                 .time_value(partition_start_ms)
-                .map(PartitionValue::Time)
+                .map(PartitionValue::Int)
         }
         _ => None,
     }
@@ -796,13 +802,13 @@ fn delete_partition_value(
     {
         return Ok(value);
     }
-    if !input.partition.is_identity()
+    if input.partition.transform.is_time()
         && let Some(value) = input
             .partition
             .transform
             .time_value(file.partition_start_ms)
     {
-        return Ok(PartitionValue::Time(value));
+        return Ok(PartitionValue::Int(value));
     }
     Err(format!(
         "cannot determine the partition of the iceberg deletion vector: path={}",
@@ -1766,7 +1772,11 @@ mod deletion_snapshot_tests {
             .expect("パーティションの境界がある");
         assert_eq!(bounds.minimum, -1);
         assert_eq!(bounds.maximum, 2);
-        assert!(bounds.identity, "8 バイトの long の境界ではない");
+        assert_eq!(
+            bounds.kind,
+            crate::iceberg::manifest::PartitionValueKind::Long,
+            "8 バイトの long の境界ではない"
+        );
     }
 
     /// パーティションの種類が spec と違うファイルは拒否する。
@@ -1803,5 +1813,198 @@ mod deletion_snapshot_tests {
             error.starts_with("iceberg partition key does not match the partition spec"),
             "実際のエラー: {error}"
         );
+    }
+
+    /// bucket transform のスナップショットは、int の partition spec と 4 バイトの境界を持つ。
+    #[test]
+    fn build_snapshot_writes_a_bucket_partition_spec() {
+        let sync = [[0x33_u8; 16]; 2];
+        let fields = [
+            Field::new("id", DataType::Int32),
+            Field::new("kind", DataType::Int64),
+        ];
+        let files = [
+            file("tables/events/p/bucket_3/000000.parquet", 2, None, false),
+            file("tables/events/p/bucket_9/000000.parquet", 3, None, false),
+        ];
+        let artifacts = build_snapshot(&SnapshotInput {
+            store_path: "opfs://ake",
+            table: "events",
+            table_uuid: "00000000-0000-4000-8000-000000000000",
+            snapshot_id: 100,
+            parent_snapshot_id: None,
+            version: 1,
+            timestamp_ms: 1_700_000_000_000,
+            fields: &fields,
+            operation: Operation::Append,
+            partition: crate::iceberg::schema::PartitionSpec::bucket(2, "kind", 16),
+            next_row_id: 0,
+            files: &files,
+            replaced: super::FileTotals::default(),
+            delete_files: &[],
+            history: &[],
+            metadata_log: &[],
+            previous_manifests: &[],
+            properties: &[],
+            sync_markers: sync,
+        })
+        .expect("bucket transform のスナップショットを作れる");
+
+        let bounds = artifacts.manifest_entries[0]
+            .partition_bounds
+            .expect("パーティションの境界がある");
+        assert_eq!((bounds.minimum, bounds.maximum), (3, 9));
+        assert_eq!(
+            bounds.kind,
+            crate::iceberg::manifest::PartitionValueKind::Int,
+            "4 バイトの int の境界ではない"
+        );
+        assert_partition_transform(&artifacts.metadata, (2, "bucket[16]", "kind_bucket"));
+    }
+
+    /// truncate transform のスナップショットは、long の partition spec と 8 バイトの境界を持つ。
+    #[test]
+    fn build_snapshot_writes_a_truncate_partition_spec() {
+        let sync = [[0x33_u8; 16]; 2];
+        let fields = [
+            Field::new("id", DataType::Int32),
+            Field::new("kind", DataType::Int64),
+        ];
+        let files = [
+            file(
+                "tables/events/p/trunc_fffffffffffffff6/000000.parquet",
+                2,
+                None,
+                false,
+            ),
+            file(
+                "tables/events/p/trunc_0000000000000000/000000.parquet",
+                3,
+                None,
+                false,
+            ),
+        ];
+        let artifacts = build_snapshot(&SnapshotInput {
+            store_path: "opfs://ake",
+            table: "events",
+            table_uuid: "00000000-0000-4000-8000-000000000000",
+            snapshot_id: 100,
+            parent_snapshot_id: None,
+            version: 1,
+            timestamp_ms: 1_700_000_000_000,
+            fields: &fields,
+            operation: Operation::Append,
+            partition: crate::iceberg::schema::PartitionSpec::truncate(2, "kind", 10),
+            next_row_id: 0,
+            files: &files,
+            replaced: super::FileTotals::default(),
+            delete_files: &[],
+            history: &[],
+            metadata_log: &[],
+            previous_manifests: &[],
+            properties: &[],
+            sync_markers: sync,
+        })
+        .expect("truncate transform のスナップショットを作れる");
+
+        let bounds = artifacts.manifest_entries[0]
+            .partition_bounds
+            .expect("パーティションの境界がある");
+        assert_eq!((bounds.minimum, bounds.maximum), (-10, 0));
+        assert_eq!(
+            bounds.kind,
+            crate::iceberg::manifest::PartitionValueKind::Long,
+            "8 バイトの long の境界ではない"
+        );
+        assert_partition_transform(&artifacts.metadata, (2, "truncate[10]", "kind_trunc"));
+    }
+
+    /// void transform のスナップショットは、境界を持たず contains_null を真にする。
+    #[test]
+    fn build_snapshot_writes_a_void_partition_spec() {
+        let sync = [[0x33_u8; 16]; 2];
+        let fields = [
+            Field::new("id", DataType::Int32),
+            Field::new("kind", DataType::Int64),
+        ];
+        let files = [
+            file("tables/events/p/void/000000.parquet", 2, None, false),
+            file("tables/events/p/void/000001.parquet", 3, None, false),
+        ];
+        let artifacts = build_snapshot(&SnapshotInput {
+            store_path: "opfs://ake",
+            table: "events",
+            table_uuid: "00000000-0000-4000-8000-000000000000",
+            snapshot_id: 100,
+            parent_snapshot_id: None,
+            version: 1,
+            timestamp_ms: 1_700_000_000_000,
+            fields: &fields,
+            operation: Operation::Append,
+            partition: crate::iceberg::schema::PartitionSpec::void(2, "kind"),
+            next_row_id: 0,
+            files: &files,
+            replaced: super::FileTotals::default(),
+            delete_files: &[],
+            history: &[],
+            metadata_log: &[],
+            previous_manifests: &[],
+            properties: &[],
+            sync_markers: sync,
+        })
+        .expect("void transform のスナップショットを作れる");
+
+        let bounds = artifacts.manifest_entries[0]
+            .partition_bounds
+            .expect("パーティションの要約がある");
+        assert_eq!(
+            bounds.kind,
+            crate::iceberg::manifest::PartitionValueKind::Void,
+            "null の要約ではない"
+        );
+        assert_partition_transform(&artifacts.metadata, (2, "void", "kind_void"));
+    }
+
+    /// metadata.json の partition spec を読み、ソースの field ID・transform・名前を確かめる。
+    fn assert_partition_transform(metadata: &[u8], expected: (i64, &str, &str)) {
+        let json = ::nojson::RawJson::parse(core::str::from_utf8(metadata).expect("UTF-8 である"))
+            .expect("metadata は JSON である");
+        let partition_specs: Vec<::nojson::RawJsonValue<'_, '_>> = json
+            .value()
+            .to_member("partition-specs")
+            .expect("partition-specs がある")
+            .required()
+            .expect("partition-specs は必須である")
+            .try_into()
+            .expect("配列である");
+        let partition_fields: Vec<::nojson::RawJsonValue<'_, '_>> = partition_specs[0]
+            .to_member("fields")
+            .expect("fields がある")
+            .required()
+            .expect("fields は必須である")
+            .try_into()
+            .expect("配列である");
+        let source_id: i64 = partition_fields[0]
+            .to_member("source-id")
+            .expect("source-id がある")
+            .required()
+            .expect("source-id は必須である")
+            .try_into()
+            .expect("整数である");
+        let transform: String = partition_fields[0]
+            .to_member("transform")
+            .expect("transform がある")
+            .required()
+            .expect("transform は必須である")
+            .try_into()
+            .expect("文字列である");
+        let name: String = partition_fields[0]
+            .to_member("name")
+            .expect("name がある")
+            .required()
+            .expect("name は必須である")
+            .try_into()
+            .expect("文字列である");
+        assert_eq!((source_id, transform.as_str(), name.as_str()), expected);
     }
 }

@@ -8,6 +8,7 @@ mod identity;
 mod partition;
 mod retention;
 mod schema;
+mod value_transforms;
 
 #[path = "../helpers/memory_storage.rs"]
 mod memory_storage;
