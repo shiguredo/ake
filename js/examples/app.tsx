@@ -160,24 +160,23 @@ function Collector(): JSX.Element {
   );
 }
 
-/** 確定済みのセグメント 1 つ分の行 */
-function SegmentRow(props: { readonly segment: SegmentInfo }): JSX.Element {
-  const { segment } = props;
+/** 確定済みのデータファイル 1 つ分の行 */
+function DataFileRow(props: { readonly dataFile: SegmentInfo }): JSX.Element {
+  const { dataFile } = props;
   return (
     <tr class="border-t border-slate-100">
-      <td class="truncate py-1 pr-3 font-mono text-xs" title={segment.id}>
-        {segment.table} / {segment.sequence.toString()}
-        {segment.lastSequence === segment.sequence ? "" : `-${segment.lastSequence.toString()}`}
+      <td class="truncate py-1 pr-3 font-mono text-xs" title={dataFile.path}>
+        {dataFile.path.split("/").at(-1)}
       </td>
       <td class="py-1 pr-3 text-right tabular-nums">
-        {segment.rows === undefined ? "不明" : segment.rows.toLocaleString()}
+        {dataFile.rows === undefined ? "不明" : dataFile.rows.toLocaleString()}
       </td>
-      <td class="py-1 pr-3 text-right tabular-nums">{formatBytes(segment.bytes)}</td>
+      <td class="py-1 pr-3 text-right tabular-nums">{formatBytes(dataFile.bytes)}</td>
       <td class="py-1 text-right">
         <Button
           label="ダウンロード"
           onClick={() => {
-            void download(segment);
+            void download(dataFile);
           }}
         />
       </td>
@@ -197,13 +196,14 @@ function confirmAndClear(): void {
   }
 }
 
-/** 確定済みのセグメントの一覧 */
-function Segments(): JSX.Element {
+/** 確定済みのデータファイルの一覧 */
+function DataFiles(): JSX.Element {
   return (
     <Section title="2. 保存された Iceberg のデータファイル">
       <p class="mb-3 text-sm text-slate-600">
         Iceberg のデータファイルは OPFS に保存されます。Iceberg のメタデータとカタログは IndexedDB
         にあります。ダウンロードしたデータファイルは、Parquet として手元の DuckDB でも読めます。
+        表の 1 行が、1 つの Iceberg のデータファイルです。
       </p>
       <p class="mb-3 text-sm text-slate-600">
         小さなデータファイルが {COMPACTION_MIN_SEGMENTS} 個たまると、自動で 1
@@ -231,8 +231,8 @@ function Segments(): JSX.Element {
             </tr>
           </thead>
           <tbody>
-            {segments.value.map((segment) => (
-              <SegmentRow key={segment.id} segment={segment} />
+            {segments.value.map((dataFile) => (
+              <DataFileRow key={dataFile.id} dataFile={dataFile} />
             ))}
           </tbody>
         </table>
@@ -423,7 +423,7 @@ export function App(): JSX.Element {
       </header>
       <Status />
       <Collector />
-      <Segments />
+      <DataFiles />
       <OpfsTree />
       <Query />
     </main>
