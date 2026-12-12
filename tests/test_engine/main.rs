@@ -4,6 +4,7 @@
 //! テストでは、操作を 1 つずつ取り出して結果を個別に通知する。
 
 mod compaction;
+mod partition;
 mod retention;
 mod schema;
 

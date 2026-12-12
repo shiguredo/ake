@@ -312,11 +312,9 @@ impl Engine {
             let sequence = maximum
                 .checked_add(1)
                 .ok_or(Error::SequenceExhausted { table })?;
-            // アクティブパーティションでは、次に開くセグメントの連番を出力より後ろへ進める
-            if partition_start_ms == self.active_partition_start_ms {
-                let table = &mut self.tables[index];
-                table.next_sequence = sequence.checked_add(1);
-            }
+            // 書き直したセグメントにも連番を割り当てたため、次に開くセグメントの連番を
+            // 出力より後ろへ進める。パーティションとテーブルごとに記録する
+            self.reserve_sequence_for_table(&name, partition_start_ms, sequence);
             Some(sequence)
         } else {
             None

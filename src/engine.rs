@@ -36,13 +36,12 @@ enum State {
 struct Table {
     name: String,
     schema: Schema,
-    /// 行の追加を受け付けているセグメント。
+    /// 行の追加を受け付けているセグメント。キーはパーティションの開始時刻である。
     ///
-    /// パーティションの開始時刻も含めて覚えておく。パーティションを切り替えた後に古い
-    /// セグメントの結果が届いても、新しいパーティションのセグメントと取り違えないためである。
-    open: Option<SegmentKey>,
-    /// 次に開くセグメントの連番。使い切った場合は `None` である。
-    next_sequence: Option<u64>,
+    /// パーティションをまたいで複数のセグメントを同時に開いたままにする。パーティションの
+    /// 開始時刻も含めて覚えておくのは、パーティションを切り替えた後に古いセグメントの結果が
+    /// 届いても、新しいパーティションのセグメントと取り違えないためである。
+    open: BTreeMap<u64, SegmentKey>,
 }
 
 /// 進行中のセグメントを識別するキー。
@@ -250,9 +249,13 @@ pub struct Engine {
     compaction_skips: BTreeSet<String>,
     /// スキーマが合わず、隣り合っていてもまとめられないセグメントの組。
     compaction_pair_skips: BTreeSet<(String, String)>,
-    /// 起動時に見つけた、パーティションとテーブルごとの使用済みの連番の次の値。
-    /// 使用済みの連番が上限に達していて続きがない場合は `None` である。
-    recovered_next_sequences: BTreeMap<(u64, String), Option<u64>>,
+    /// パーティションとテーブルごとの、次に開くセグメントの連番。
+    ///
+    /// 起動時に見つけたセグメント (書きかけで削除するものを含む) の続きから始まる。
+    /// テーブル名で引くのは、復旧ではテーブルの ID がまだ分からないためである。
+    /// 使い切った場合は `None` である。期限切れでパーティションをドロップしたら、
+    /// そのパーティションの項目は取り除く。
+    next_sequences: BTreeMap<(u64, String), Option<u64>>,
     /// 削除待ちの期限切れパーティション。古い順に並ぶ。
     pending_drops: VecDeque<PendingDrop>,
     /// 削除を依頼中の期限切れパーティション。同時に 1 つだけ持つ。
@@ -296,6 +299,22 @@ impl BatchInput<'_> {
         }
         .map_err(|error| Error::Parquet { error })
     }
+}
+
+/// 行を追加する先のパーティションを決める方法。
+enum AppendTarget {
+    /// ロジカルウォールから決まる、アクティブパーティションへ追加する。
+    Active {
+        /// 追加の時刻 (単調時計、ミリ秒)。
+        monotonic_ms: u64,
+    },
+    /// 呼び出し側が指定したパーティションへ追加する。
+    ///
+    /// ロジカルウォールは進めず、アクティブパーティションも切り替えない。
+    Partition {
+        /// 追記先のパーティションの開始時刻 (エポックミリ秒)。
+        partition_start_ms: u64,
+    },
 }
 
 impl Engine {
@@ -368,7 +387,7 @@ impl Engine {
             next_compaction: 0,
             compaction_skips: BTreeSet::new(),
             compaction_pair_skips: BTreeSet::new(),
-            recovered_next_sequences: BTreeMap::new(),
+            next_sequences: BTreeMap::new(),
             pending_drops: VecDeque::new(),
             in_flight_drop: None,
             recovery_keeps_superseded_segments,
@@ -404,18 +423,10 @@ impl Engine {
         }
         let id = u32::try_from(self.tables.len())
             .expect("never fails: the number of tables held in memory fits in u32");
-        // 同じパーティションとテーブルで書かれたセグメントが残っている場合は、その続きの連番から始める
-        let partition_start_ms = self.active_partition_start_ms;
-        let next_sequence = self
-            .recovered_next_sequences
-            .get(&(partition_start_ms, name.to_string()))
-            .copied()
-            .unwrap_or(Some(0));
         self.tables.push(Table {
             name: name.to_string(),
             schema,
-            open: None,
-            next_sequence,
+            open: BTreeMap::new(),
         });
         Ok(TableId::new(id))
     }
@@ -454,8 +465,10 @@ impl Engine {
         if self.tables[index].schema == schema {
             return Ok(());
         }
-        // 開いているセグメントは古いスキーマで書いているため、先に確定へ進める
-        if let Some(key) = self.tables[index].open {
+        // 開いているセグメントは古いスキーマで書いているため、すべて先に確定へ進める。
+        // パーティションごとに開いているセグメントがあり得る
+        let open: Vec<SegmentKey> = self.tables[index].open.values().copied().collect();
+        for key in open {
             self.seal_segment(key);
         }
         self.tables[index].schema = schema;
@@ -493,7 +506,11 @@ impl Engine {
         batch: &ColumnBatch,
         monotonic_ms: u64,
     ) -> Result<(), Error> {
-        self.append_batch(table, BatchInput::Borrowed(batch), monotonic_ms)
+        self.append_batch(
+            table,
+            BatchInput::Borrowed(batch),
+            AppendTarget::Active { monotonic_ms },
+        )
     }
 
     /// テーブルに行を追加する。バッチの所有権を受け取る。
@@ -506,16 +523,58 @@ impl Engine {
         batch: ColumnBatch,
         monotonic_ms: u64,
     ) -> Result<(), Error> {
-        self.append_batch(table, BatchInput::Owned(batch), monotonic_ms)
+        self.append_batch(
+            table,
+            BatchInput::Owned(batch),
+            AppendTarget::Active { monotonic_ms },
+        )
     }
 
-    /// バッチをテーブルに追加する。[`Engine::append`] と [`Engine::append_owned`] の
-    /// 共通処理である。
+    /// 指定したパーティションへ行を追加する。
+    ///
+    /// [`Engine::append`] と違い、追記先をロジカルウォールから決めず、アクティブ
+    /// パーティションも切り替えない。指定したパーティションのセグメントが開いていれば
+    /// そこへ追加し、開いていなければ新しいセグメントを開いて追加する。同じテーブルでも、
+    /// パーティションごとにセグメントを同時に開いたままにできる。行の値から追記先の
+    /// パーティションが決まる identity / bucket / truncate のパーティションを実装するための
+    /// 土台である。
+    ///
+    /// 単調時計は進めない。行グループの経過時間は、最後に受け付けた単調時計の値から数える。
+    ///
+    /// セグメントは最初の行を取り込むときに開く。行のないバッチはセグメントを開かない。
+    ///
+    /// エラーを返した場合、エンジンの状態は変化しない。
+    ///
+    /// 以下の場合はエラーを返す。
+    ///
+    /// - 起動時の復旧が完了していない ([`Error::NotReady`])
+    /// - 存在しないテーブルを指定した ([`Error::UnknownTable`])
+    /// - 完了していない書き込みが上限を超えている ([`Error::Backpressure`])
+    /// - `partition_start_ms` がパーティションの幅に整列していない
+    ///   ([`Error::UnalignedPartition`])
+    /// - 新しいセグメントを開く必要があるが、連番を使い切っている
+    ///   ([`Error::SequenceExhausted`])
+    /// - バッチがテーブルのスキーマに合わない ([`Error::Parquet`])
+    pub fn append_to_partition(
+        &mut self,
+        table: TableId,
+        partition_start_ms: u64,
+        batch: &ColumnBatch,
+    ) -> Result<(), Error> {
+        self.append_batch(
+            table,
+            BatchInput::Borrowed(batch),
+            AppendTarget::Partition { partition_start_ms },
+        )
+    }
+
+    /// バッチをテーブルに追加する。[`Engine::append`]、[`Engine::append_owned`]、
+    /// [`Engine::append_to_partition`] の共通処理である。
     fn append_batch(
         &mut self,
         table: TableId,
         input: BatchInput<'_>,
-        monotonic_ms: u64,
+        target: AppendTarget,
     ) -> Result<(), Error> {
         self.ensure_ready()?;
         let Some(index) = self.table_index(table) else {
@@ -527,29 +586,60 @@ impl Engine {
                 limit: self.config.max_pending_io_bytes,
             });
         }
-        // 単調時計の後退は、時計を進める前に拒否する。状態は変化させない
-        if monotonic_ms < self.monotonic_ms {
-            return Err(Error::MonotonicTimeWentBackwards {
-                last_ms: self.monotonic_ms,
-                now_ms: monotonic_ms,
-            });
-        }
 
-        // この追加でパーティションを切り替える必要があるかを、時計を進める前に決める
-        let elapsed_ms = monotonic_ms - self.monotonic_ms;
-        let next_logical_wall_ms = self.logical_wall_ms.saturating_add(elapsed_ms);
-        let next_active_partition_start_ms =
-            active_partition_start(next_logical_wall_ms, self.config.partition_ms);
-        let rotates = next_active_partition_start_ms > self.active_partition_start_ms;
+        // 追記先のパーティションと、追加の時刻を決める。どちらも、状態を変える前に決める
+        let (partition_start_ms, monotonic_ms, rotates) = match target {
+            AppendTarget::Active { monotonic_ms } => {
+                // 単調時計の後退は、時計を進める前に拒否する。状態は変化させない
+                if monotonic_ms < self.monotonic_ms {
+                    return Err(Error::MonotonicTimeWentBackwards {
+                        last_ms: self.monotonic_ms,
+                        now_ms: monotonic_ms,
+                    });
+                }
+                // この追加でパーティションを切り替える必要があるかを、時計を進める前に決める。
+                // 切り替えない場合、ロジカルウォールから決まるパーティションは現在の
+                // アクティブパーティションと等しい
+                let elapsed_ms = monotonic_ms - self.monotonic_ms;
+                let next_logical_wall_ms = self.logical_wall_ms.saturating_add(elapsed_ms);
+                let next_active_partition_start_ms =
+                    active_partition_start(next_logical_wall_ms, self.config.partition_ms);
+                (
+                    next_active_partition_start_ms,
+                    monotonic_ms,
+                    next_active_partition_start_ms > self.active_partition_start_ms,
+                )
+            }
+            AppendTarget::Partition { partition_start_ms } => {
+                // 復旧は、幅に整列したパーティションのパスだけを受け付ける。整列していない
+                // パーティションへ書くと、次に起動したときに復旧に失敗する
+                let partition_ms = self.config.partition_ms;
+                if partition_start_ms % partition_ms != 0 {
+                    return Err(Error::UnalignedPartition {
+                        partition_start_ms,
+                        partition_ms,
+                    });
+                }
+                // 削除が進行中のパーティションのディレクトリへ書くと、削除と競合して
+                // 追加した行が失われる。削除が完了するまでは受け付けない
+                if self.is_being_dropped(&self.tables[index].name, partition_start_ms) {
+                    return Err(Error::PartitionBeingDropped {
+                        table,
+                        partition_start_ms,
+                    });
+                }
+                // 明示されたパーティションへは、ロジカルウォールを進めず、アクティブ
+                // パーティションも切り替えずに追加する
+                (partition_start_ms, self.monotonic_ms, false)
+            }
+        };
         let row_group_target_bytes = self.config.row_group_target_bytes;
         let num_rows = input.num_rows();
 
-        if !rotates && self.tables[index].open.is_some() {
-            // いまのパーティションのセグメントへ追加する。エンコーダーは検証に失敗しても
-            // 状態を変えないため、その場合は時計も進めずに返す
-            let key = self.tables[index]
-                .open
-                .expect("never fails: the open segment was just checked");
+        // 追加先のパーティションで、すでにセグメントを開いていれば、そこへ追加する。
+        // エンコーダーは検証に失敗しても状態を変えないため、その場合は時計もローテーションも
+        // 状態も変えない
+        if let Some(key) = self.tables[index].open.get(&partition_start_ms).copied() {
             let segment = self
                 .segments
                 .get_mut(&key)
@@ -572,34 +662,20 @@ impl Engine {
             let reached_target =
                 encoder.buffered_rows() > 0 && encoder.buffered_bytes() >= row_group_target_bytes;
             self.record_monotonic(monotonic_ms);
+            if rotates {
+                self.roll_partitions(partition_start_ms);
+            }
             if reached_target {
                 self.flush_row_group(key);
             }
             return Ok(());
         }
 
-        // 新しいセグメントを開く。パーティションを切り替える場合は、このテーブルが新しい
-        // パーティションで使う連番を先に確かめ、バッチも先に検証する。ここで失敗すれば、
-        // 時計もローテーションも状態も変えない。行のないバッチはセグメントを開かないが、
-        // スキーマの検証だけは同じように行う
-        let next_sequence = if rotates {
-            self.recovered_next_sequences
-                .get(&(
-                    next_active_partition_start_ms,
-                    self.tables[index].name.clone(),
-                ))
-                .copied()
-                .unwrap_or(Some(0))
-        } else {
-            self.tables[index].next_sequence
-        };
-        let Some(sequence) = next_sequence else {
+        // 新しいセグメントを開く。このパーティションで使う連番を先に確かめ、バッチも先に
+        // 検証する。ここで失敗すれば、時計もローテーションも状態も変えない。行のない
+        // バッチはセグメントを開かないが、スキーマの検証だけは同じように行う
+        let Some(sequence) = self.next_sequence(index, partition_start_ms) else {
             return Err(Error::SequenceExhausted { table });
-        };
-        let partition_start_ms = if rotates {
-            next_active_partition_start_ms
-        } else {
-            self.active_partition_start_ms
         };
         let mut encoder = ParquetEncoder::new(
             storage_schema(&self.tables[index].schema),
@@ -611,20 +687,19 @@ impl Engine {
         // ここから先は、検証で失敗しない
         self.record_monotonic(monotonic_ms);
         if rotates {
-            self.roll_partitions(next_active_partition_start_ms);
+            self.roll_partitions(partition_start_ms);
         }
         if num_rows == 0 {
             return Ok(());
         }
 
-        let entry = &mut self.tables[index];
-        entry.next_sequence = sequence.checked_add(1);
+        self.advance_sequence(index, partition_start_ms, sequence);
         let key = SegmentKey {
             table,
-            partition_start_ms: self.active_partition_start_ms,
+            partition_start_ms,
             sequence,
         };
-        entry.open = Some(key);
+        self.tables[index].open.insert(partition_start_ms, key);
         self.segments.insert(
             key,
             Segment {
@@ -645,6 +720,38 @@ impl Engine {
         Ok(())
     }
 
+    /// 指定したテーブルの指定したパーティションで、次に開くセグメントの連番を返す。
+    ///
+    /// 復旧で見つけたセグメントの続き、またはこの起動で開いたセグメントの続きから始まる。
+    /// 連番を使い切っている場合は `None` を返す。
+    fn next_sequence(&self, index: usize, partition_start_ms: u64) -> Option<u64> {
+        self.next_sequences
+            .get(&(partition_start_ms, self.tables[index].name.clone()))
+            .copied()
+            .unwrap_or(Some(0))
+    }
+
+    /// セグメントを開いたことを、パーティションとテーブルごとの連番の記録へ反映する。
+    fn advance_sequence(&mut self, index: usize, partition_start_ms: u64, sequence: u64) {
+        let table = self.tables[index].name.clone();
+        self.next_sequences
+            .insert((partition_start_ms, table), sequence.checked_add(1));
+    }
+
+    /// 確定済みのセグメントに割り当てた連番を、次に開くセグメントの連番の記録へ反映する。
+    ///
+    /// 復旧で見つけた、書きかけで削除したセグメントの連番の方が先に進んでいる場合は、
+    /// その記録を巻き戻さない。連番の記録が `None` (使い切った) の場合も変えない。
+    fn reserve_sequence_for_table(&mut self, table: &str, partition_start_ms: u64, sequence: u64) {
+        let key = (partition_start_ms, table.to_string());
+        let current = self.next_sequences.get(&key).copied().unwrap_or(Some(0));
+        let next = match (current, sequence.checked_add(1)) {
+            (Some(current), Some(next)) => Some(current.max(next)),
+            _ => None,
+        };
+        self.next_sequences.insert(key, next);
+    }
+
     /// これまでに追加した行をすべて確定済みのセグメントとして公開するよう依頼する。
     ///
     /// 開いているセグメントをすべて確定へ進め、その公開が終わった時点で
@@ -660,8 +767,11 @@ impl Engine {
         let id = CommitId::new(self.next_commit);
         self.next_commit += 1;
 
+        // 開いているセグメントがすべてパーティションごとにあり得るため、すべて確定へ進める。
+        // 確定したセグメントはコミットの完了を待つ対象になる
         for index in 0..self.tables.len() {
-            if let Some(key) = self.tables[index].open {
+            let open: Vec<SegmentKey> = self.tables[index].open.values().copied().collect();
+            for key in open {
                 self.seal_segment(key);
             }
         }
@@ -792,34 +902,26 @@ impl Engine {
 
     /// ロジカルウォールが進んだ先のパーティションへ切り替える。
     ///
-    /// 開いているセグメントをすべて確定へ進めてから、アクティブパーティションを変える。
-    /// 新しいパーティションの連番は、復旧したセグメントがあればその続きから始める。
+    /// アクティブパーティションのセグメントだけを確定へ進めてから、アクティブ
+    /// パーティションを変える。ほかのパーティションのセグメントは開いたまま残す。
+    /// 次に開くセグメントの連番は、パーティションとテーブルごとに記録してある。
     ///
     /// `next_active_partition_start_ms` が現在のアクティブパーティション以下なら何もしない。
     fn roll_partitions(&mut self, next_active_partition_start_ms: u64) {
         if next_active_partition_start_ms <= self.active_partition_start_ms {
             return;
         }
+        let active_partition_start_ms = self.active_partition_start_ms;
         for index in 0..self.tables.len() {
-            if let Some(key) = self.tables[index].open {
+            let key = self.tables[index]
+                .open
+                .get(&active_partition_start_ms)
+                .copied();
+            if let Some(key) = key {
                 self.seal_segment(key);
             }
         }
         self.active_partition_start_ms = next_active_partition_start_ms;
-        // 取り込み先は戻らないため、通り過ぎたパーティションの復旧連番は参照しない
-        while self.recovered_next_sequences.first_key_value().is_some_and(
-            |((partition_start_ms, _), _)| *partition_start_ms < next_active_partition_start_ms,
-        ) {
-            self.recovered_next_sequences.pop_first();
-        }
-        for table in &mut self.tables {
-            table.open = None;
-            table.next_sequence = self
-                .recovered_next_sequences
-                .get(&(next_active_partition_start_ms, table.name.clone()))
-                .copied()
-                .unwrap_or(Some(0));
-        }
     }
 
     /// 開いているセグメントのバッファをローグループとして書き出すよう依頼する。
@@ -858,8 +960,10 @@ impl Engine {
         let index = self
             .table_index(key.table)
             .expect("never fails: a segment always belongs to an existing table");
-        if self.tables[index].open == Some(key) {
-            self.tables[index].open = None;
+        // 同じパーティションで新しいセグメントを開き直している場合に、そのセグメントを
+        // 閉じてしまわないよう、開いているセグメントのキー全体を比べる
+        if self.tables[index].open.get(&key.partition_start_ms) == Some(&key) {
+            self.tables[index].open.remove(&key.partition_start_ms);
         }
 
         let segment = self
@@ -943,13 +1047,23 @@ impl Engine {
     }
 
     /// 経過時間によるローグループの書き出しと、セグメントのローテーションを行う。
+    ///
+    /// ローグループの書き出しは、開いているすべてのパーティションのセグメントに対して行う。
+    /// セグメントのローテーションは、アクティブパーティションのセグメントだけに対して行う。
+    /// ほかのパーティションのセグメントは、そのパーティションがアクティブになるまで、
+    /// コミットかサイズによる確定を待って開いたまま残す。
     fn handle_tick_intervals(&mut self) {
         let now_ms = self.monotonic_ms;
+        let active_partition_start_ms = self.active_partition_start_ms;
+        // 開いているセグメントを先に集める。ローテーションや書き出しでテーブルの状態が
+        // 変わるため、借りたままにはしない
+        let open: Vec<SegmentKey> = self
+            .tables
+            .iter()
+            .flat_map(|table| table.open.values().copied())
+            .collect();
 
-        for index in 0..self.tables.len() {
-            let Some(key) = self.tables[index].open else {
-                continue;
-            };
+        for key in open {
             let segment = self
                 .segments
                 .get(&key)
@@ -964,7 +1078,9 @@ impl Engine {
             let segment_age_ms = now_ms.saturating_sub(segment.opened_at_ms);
             let row_group_age_ms = now_ms.saturating_sub(*row_group_started_at_ms);
 
-            if segment_age_ms >= self.config.segment_interval_ms {
+            if key.partition_start_ms == active_partition_start_ms
+                && segment_age_ms >= self.config.segment_interval_ms
+            {
                 self.seal_segment(key);
             } else if encoder.buffered_rows() > 0
                 && row_group_age_ms >= self.config.row_group_interval_ms
@@ -1050,8 +1166,10 @@ impl Engine {
             self.expire_compaction();
         }
         // 削除待ちの末尾に積む。失敗したものも同じように末尾へ戻すため、特定のパーティションが
-        // 後続を追い越し続けることはない
-        for (_, drop) in expired {
+        // 後続を追い越し続けることはない。連番の記録は、パーティションをドロップしたら
+        // 参照しないため取り除く
+        for ((partition_start_ms, table), drop) in expired {
+            self.next_sequences.remove(&(partition_start_ms, table));
             self.pending_drops.push_back(drop);
         }
     }
@@ -1097,6 +1215,20 @@ impl Engine {
             .keys()
             .map(|key| (key.partition_start_ms, self.table_of(*key).name.clone()))
             .collect()
+    }
+
+    /// 指定したパーティションのディレクトリ削除が、待ち行列にあるか依頼中であるかを返す。
+    ///
+    /// 削除が終わる前に同じディレクトリへ追記すると、追記したファイルごと削除され得る。
+    fn is_being_dropped(&self, table: &str, partition_start_ms: u64) -> bool {
+        let matches = |drop: &PendingDrop| {
+            drop.table == table && drop.partition_start_ms == partition_start_ms
+        };
+        self.pending_drops.iter().any(matches)
+            || self
+                .in_flight_drop
+                .as_ref()
+                .is_some_and(|(_, drop)| matches(drop))
     }
 
     /// ファイルの列挙以外の I/O 操作の結果を処理する。
@@ -1279,10 +1411,10 @@ impl Engine {
         let index = self
             .table_index(key.table)
             .expect("never fails: a segment always belongs to an existing table");
-        // 同じ連番でもパーティションが違うセグメントの失敗で、新しいパーティションの
-        // 開いているセグメントを閉じてしまわないよう、キー全体を比べる
-        if self.tables[index].open == Some(key) {
-            self.tables[index].open = None;
+        // 開いているセグメントを閉じる。同じパーティションの別のセグメントを閉じて
+        // しまわないよう、キー全体を比べる
+        if self.tables[index].open.get(&key.partition_start_ms) == Some(&key) {
+            self.tables[index].open.remove(&key.partition_start_ms);
         }
 
         if segment.created {
@@ -1373,16 +1505,17 @@ impl Engine {
             }
 
             let table = parsed.table.to_string();
-            // 追記先はロジカルウォールから決める。そこへ到達するまでは未来の連番を使わない
-            if partition_start_ms >= self.active_partition_start_ms {
-                let next = next_sequences
-                    .entry((partition_start_ms, table.clone()))
-                    .or_insert(Some(0));
-                *next = match (*next, last_sequence.checked_add(1)) {
-                    (Some(current), Some(candidate)) => Some(current.max(candidate)),
-                    _ => None,
-                };
-            }
+            // 連番は、パーティションとテーブルごとに管理する。明示したパーティションへも
+            // 追記できるため、いまのアクティブパーティションより前のパーティションの
+            // 連番も覚えておく。書きかけで削除するセグメントの連番も使用済みとして扱い、
+            // 公開済みのファイルを上書きしないようにする
+            let next = next_sequences
+                .entry((partition_start_ms, table.clone()))
+                .or_insert(Some(0));
+            *next = match (*next, last_sequence.checked_add(1)) {
+                (Some(current), Some(candidate)) => Some(current.max(candidate)),
+                _ => None,
+            };
             if incomplete {
                 incomplete_paths.push(entry.path);
             } else {
@@ -1404,7 +1537,7 @@ impl Engine {
             let operation = self.new_operation(OperationKind::Cleanup, 0);
             self.actions.push_back(Action::Delete { operation, path });
         }
-        self.recovered_next_sequences = next_sequences;
+        self.next_sequences = next_sequences;
         self.sealed = complete_segments;
         // 置き換え済みのセグメントを残す場合でも、列挙の結果に同じパスが 2 回現れた場合は
         // 1 つだけを残す

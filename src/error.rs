@@ -90,6 +90,26 @@ pub enum Error {
         /// 連番を使い切ったテーブルの ID。
         table: TableId,
     },
+    /// 追記先に指定したパーティションの開始時刻が、パーティションの幅に整列していない。
+    ///
+    /// 復旧は整列したパーティションのパスだけを受け付けるため、このようなパーティションへ
+    /// 書くと、次に起動したときに復旧に失敗する。追加しようとしたバッチは取り込まれていない。
+    UnalignedPartition {
+        /// 追記先に指定したパーティションの開始時刻 (エポックミリ秒)。
+        partition_start_ms: u64,
+        /// 設定されたパーティションの幅 (ミリ秒)。
+        partition_ms: u64,
+    },
+    /// 期限切れで削除待ちの、または削除を依頼中のパーティションへ行を追加しようとした。
+    ///
+    /// パーティションのディレクトリの削除と競合すると、追加した行が失われる。削除が
+    /// 完了するのを待ってから追加すること。追加しようとしたバッチは取り込まれていない。
+    PartitionBeingDropped {
+        /// 追記先に指定したテーブルの ID。
+        table: TableId,
+        /// 追記先に指定したパーティションの開始時刻 (エポックミリ秒)。
+        partition_start_ms: u64,
+    },
     /// 依頼していない、または既に結果を受け取った I/O 操作の結果を通知された。
     UnknownOperation {
         /// 通知された操作の ID。
@@ -224,6 +244,21 @@ impl core::fmt::Display for Error {
             Error::SequenceExhausted { table } => {
                 write!(f, "segment sequence exhausted: table={}", table.get())
             }
+            Error::UnalignedPartition {
+                partition_start_ms,
+                partition_ms,
+            } => write!(
+                f,
+                "partition start is not aligned to the partition width: partition_start_ms={partition_start_ms}, partition_ms={partition_ms}"
+            ),
+            Error::PartitionBeingDropped {
+                table,
+                partition_start_ms,
+            } => write!(
+                f,
+                "partition is being dropped: table={}, partition_start_ms={partition_start_ms}",
+                table.get()
+            ),
             Error::UnknownOperation { operation } => {
                 write!(f, "unknown operation: id={}", operation.get())
             }
