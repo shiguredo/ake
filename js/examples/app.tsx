@@ -141,7 +141,7 @@ function Collector(): JSX.Element {
       <div class="grid grid-cols-2 gap-2 sm:grid-cols-4">
         <Counter label="追加した行" value={appendedRows.value.toLocaleString()} />
         <Counter label="捨てた行" value={droppedRows.value.toLocaleString()} />
-        <Counter label="確定済みのセグメント" value={segments.value.length.toLocaleString()} />
+        <Counter label="確定済みのデータファイル" value={segments.value.length.toLocaleString()} />
         <Counter label="保存したサイズ" value={formatBytes(totalBytes)} />
       </div>
       {/* 件数が変わっても下の区画が動かないよう、高さを固定して中をスクロールさせる */}
@@ -200,14 +200,14 @@ function confirmAndClear(): void {
 /** 確定済みのセグメントの一覧 */
 function Segments(): JSX.Element {
   return (
-    <Section title="2. 保存された Iceberg のファイル">
+    <Section title="2. 保存された Iceberg のデータファイル">
       <p class="mb-3 text-sm text-slate-600">
         Iceberg のデータファイルは OPFS に保存されます。Iceberg のメタデータとカタログは IndexedDB
-        にあります。ダウンロードしたデータファイルは、手元の DuckDB でもそのまま読めます。
+        にあります。ダウンロードしたデータファイルは、Parquet として手元の DuckDB でも読めます。
       </p>
       <p class="mb-3 text-sm text-slate-600">
-        小さなファイルが {COMPACTION_MIN_SEGMENTS} 個たまると、自動で 1
-        つのファイルへまとめて書き直します。行は失われず、内容も変わりません。
+        小さなデータファイルが {COMPACTION_MIN_SEGMENTS} 個たまると、自動で 1
+        つのデータファイルへまとめて書き直します。行は失われず、内容も変わりません。
       </p>
       <p class="mb-3 text-sm text-slate-600">
         テーブルごとに最新のスナップショットを最大 {SNAPSHOT_RETENTION_COUNT} 件保持します。
@@ -222,7 +222,7 @@ function Segments(): JSX.Element {
         <table class="w-full table-fixed text-sm">
           <thead class="sticky top-0 bg-white">
             <tr class="text-left text-xs text-slate-500">
-              <th class="py-2 pr-3 font-normal">セグメント</th>
+              <th class="py-2 pr-3 font-normal">データファイル</th>
               <th class="w-20 py-2 pr-3 text-right font-normal">行数</th>
               <th class="w-24 py-2 pr-3 text-right font-normal">サイズ</th>
               <th class="w-32 py-2">
@@ -237,7 +237,7 @@ function Segments(): JSX.Element {
           </tbody>
         </table>
         {segments.value.length === 0 && (
-          <p class="py-2 text-sm text-slate-500">確定済みのセグメントは、まだありません。</p>
+          <p class="py-2 text-sm text-slate-500">確定済みのデータファイルは、まだありません。</p>
         )}
       </div>
       <div class="mt-3 flex items-center gap-3">
@@ -263,13 +263,14 @@ function pathDepth(path: string): number {
   return path.split("/").length - 1;
 }
 
-/** OPFS に保存されているファイルの構造 */
+/** OPFS に保存されているデータファイルの構造 */
 function OpfsTree(): JSX.Element {
   return (
-    <Section title="3. OPFS のファイル構造">
+    <Section title="3. OPFS のデータファイル構造">
       <p class="mb-3 text-sm text-slate-600">
-        保存されたファイルが、OPFS
-        の中でどのように置かれているかを表示します。パーティションの値が、ディレクトリの名前になっています。
+        Iceberg のデータファイルが、OPFS
+        の中でどのように置かれているかを表示します。パーティションの値が、ディレクトリの名前になっています。metadata.json
+        と manifest は IndexedDB にあり、OPFS には出ません。
       </p>
       <p class="mb-3 text-sm text-slate-600">
         <code class="font-mono">key=value</code> のディレクトリは、Iceberg
@@ -306,8 +307,9 @@ function Query(): JSX.Element {
   return (
     <Section title="4. DuckDB-Wasm で集計する">
       <p class="mb-3 text-sm text-slate-600">
-        保存した Iceberg のテーブルを、<code class="font-mono">iceberg_scan</code>{" "}
-        で読みます。共通の項目は型付きのカラムに、統計情報の全体は{" "}
+        <code class="font-mono">iceberg_scan</code> は、IndexedDB の metadata.json と manifest
+        を読み、OPFS のデータファイルを Iceberg
+        のテーブルとして読みます。共通の項目は型付きのカラムに、統計情報の全体は{" "}
         <code class="font-mono">payload</code> (VARIANT) に入っています。
       </p>
       <p class="mb-3 text-sm text-slate-600">
