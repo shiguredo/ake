@@ -95,17 +95,31 @@ export class DuckDbIceberg {
       );
       this.#registered.push(dataFile.path);
     }
+
+    // version-hint.text は、指す先の metadata と manifest を登録した後に最後に登録する
+    await database.registerFileBuffer(
+      record.versionHintPath,
+      new TextEncoder().encode(record.versionHint),
+    );
+    this.#registered.push(record.versionHintPath);
   }
 
   /** Iceberg のテーブルに対して、集計などの問い合わせを行う */
-  async scan(tablePath: string, version: number, select: string): Promise<readonly unknown[]> {
+  async scan(
+    tablePath: string,
+    version: number | undefined,
+    select: string,
+  ): Promise<readonly unknown[]> {
     const connection = this.#connection;
     if (connection === undefined) {
       throw new Error("duckdb is not open");
     }
-    const result = await connection.query(
-      `SELECT ${select} FROM iceberg_scan('${tablePath}', version = '${version}')`,
-    );
+    // 版を省略すると version-hint.text が使われる
+    const scan =
+      version === undefined
+        ? `iceberg_scan('${tablePath}')`
+        : `iceberg_scan('${tablePath}', version = '${version}')`;
+    const result = await connection.query(`SELECT ${select} FROM ${scan}`);
     const rows: readonly unknown[] = result.toArray();
     return rows;
   }

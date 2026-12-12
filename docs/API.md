@@ -147,7 +147,9 @@ for await (const row of store.readStream("events", {
 
 比較は `eq`、`lt`、`lte`、`gt`、`gte` である。値の型はカラムの型に合わせる。`int64` には `bigint` を渡す。NULL は比較に一致しないため、NULL の判定には `isNull` と `notNull` を使う。`not` は統計による絞り込みを行わない。
 
-`snapshot().records` は、テーブル名ごとの現在の `CatalogRecord` を返す。`version`、`metadataPath`、`manifestListPath`、`manifestPath`、`metadataBytes`、`manifestListBytes`、`manifestBytes`、`manifestsJson`、`manifestBytesByPath`、`dataFiles`、必要なら `deleteManifestPath`、`deleteManifestBytes`、`deleteFiles` を持つ。`manifestsJson` は manifest list のエントリーを JSON にしたもので、`manifestBytesByPath` は manifest list が参照する manifest のパスごとの内容である。DuckDB などへ渡す場合は、`manifestBytesByPath` のすべての manifest を仮想 FS に登録する。`dataFiles` の各要素は、`path`、`relativePath`、`sizeInBytes`、`recordCount`、`firstRowId`、`partitionStartMs`、`partitionMs`、`statistics`、`splitOffsets`、`addedSnapshotId`、`dataSequenceNumber` を持つ。`firstRowId` 以降の項目は、古い記録にはない場合がある。`statistics` はカラムの統計、`splitOffsets` は Parquet の行グループの開始オフセット、`addedSnapshotId` と `dataSequenceNumber` はそのファイルが追加されたスナップショットの ID と sequence number である。
+`snapshot().records` は、テーブル名ごとの現在の `CatalogRecord` を返す。`version`、`metadataPath`、`manifestListPath`、`manifestPath`、`versionHintPath`、`versionHint`、`metadataBytes`、`manifestListBytes`、`manifestBytes`、`manifestsJson`、`manifestBytesByPath`、`dataFiles`、必要なら `deleteManifestPath`、`deleteManifestBytes`、`deleteFiles` を持つ。`manifestsJson` は manifest list のエントリーを JSON にしたもので、`manifestBytesByPath` は manifest list が参照する manifest のパスごとの内容である。DuckDB などへ渡す場合は、`manifestBytesByPath` のすべての manifest と `versionHintPath` を仮想 FS に登録する。`dataFiles` の各要素は、`path`、`relativePath`、`sizeInBytes`、`recordCount`、`firstRowId`、`partitionStartMs`、`partitionMs`、`statistics`、`splitOffsets`、`addedSnapshotId`、`dataSequenceNumber` を持つ。`firstRowId` 以降の項目は、古い記録にはない場合がある。`statistics` はカラムの統計、`splitOffsets` は Parquet の行グループの開始オフセット、`addedSnapshotId` と `dataSequenceNumber` はそのファイルが追加されたスナップショットの ID と sequence number である。
+
+`versionHintPath` と `versionHint` は、DuckDB などカタログに繋げない読み手が `version` を指定せずに最新版を読むためのポインタである。内容は版番号だけで、改行を含めない。Iceberg の仕様ではなく、DuckDB が採用している慣習である。`versionHintPath` は、指す先の metadata と manifest を登録した後に最後に登録する。
 
 `deleteFiles` の各要素は、`puffinPath`、`puffinRelativePath`、`puffinSizeInBytes`、`referencedDataFile`、`contentOffset`、`contentSizeInBytes`、`cardinality`、`partitionStartMs`、`addedSnapshotId`、`dataSequenceNumber` を持つ。`puffinPath` は DuckDB などの仮想ファイルシステムへ登録するときの名前である。
 
@@ -276,7 +278,7 @@ for (const row of rows) {
 
 - `buildIcebergTable(options)`: スナップショットから metadata.json と manifest を組み立てる
 - `buildIcebergJsonTable(options)`: JSON テーブル版
-- `exportIceberg`、`writeIcebergTable`: 組み立てたメタデータを OPFS に書き出す
+- `exportIceberg`、`writeIcebergTable`: 組み立てたメタデータを OPFS に書き出す。`exportIceberg` が返す `files` は version-hint.text も含む
 
 `options.snapshot` には、`Store.snapshot()` が返すスナップショットを渡せる。`IcebergCatalog`、`openCatalog`、`toIcebergCatalogRecord` は内部実装である。
 

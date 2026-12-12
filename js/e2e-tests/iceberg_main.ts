@@ -23,6 +23,7 @@ import type { IcebergTableData } from "@shiguredo/ake/api";
 import { openCatalog, toIcebergCatalogRecord } from "../src/iceberg/catalog.ts";
 import type { CatalogRecord } from "../src/iceberg/catalog.ts";
 import { IcebergStore } from "../src/iceberg/store.ts";
+import type { CatalogSnapshot } from "../src/iceberg/store.ts";
 import { fieldsOf } from "../src/schema.ts";
 import { Store, openConfiguredStore } from "../src/store.ts";
 import { DuckDbIceberg } from "./iceberg/duckdb.ts";
@@ -3733,12 +3734,110 @@ async function outcomeOf(operation: () => Promise<unknown>): Promise<AsyncOutcom
   }
 }
 
+/** カタログレコードのデータファイルを、スナップショットのセグメントから File にする */
+async function filesOfRecord(
+  snapshot: CatalogSnapshot,
+  table: string,
+  record: CatalogRecord,
+): Promise<readonly File[]> {
+  const segments = new Map(
+    snapshot.segments
+      .filter((segment) => segment.table === table)
+      .map((segment) => [segment.path, segment]),
+  );
+  const files: File[] = [];
+  for (const dataFile of record.dataFiles) {
+    const segment = segments.get(dataFile.relativePath);
+    if (segment === undefined) {
+      throw new Error(`data file is missing: path=${dataFile.relativePath}`);
+    }
+    files.push(await snapshot.getFile(segment));
+  }
+  return files;
+}
+
+/**
+ * version-hint.text で、版を指定せずに最新版を読めることを確かめるシナリオ
+ *
+ * 1 回目のコミットの後に hint を登録して版なしで読み、2 回目のコミットの後に
+ * hint を差し替える。同じ DuckDB の接続で、同じ SQL が新しい版を読むことを確かめる。
+ */
+async function versionHintScenario(): Promise<Record<string, unknown>> {
+  const directory = newDirectory("version-hint");
+  const store = await PublicStore.open({
+    directory,
+    autoCommitIntervalMs: 0,
+    autoCompactMinSegments: 0,
+    snapshotRetentionCount: 3,
+  });
+  const duckdb = new DuckDbIceberg();
+  try {
+    const table = await store.table(BASIC_TABLE, BASIC_SCHEMA);
+    table.append({ id: 1, value: 1.5, name: "alpha" });
+    table.append({ id: 2, value: 2.5, name: "beta" });
+    await store.commit();
+
+    const first = await store.snapshot();
+    let firstCount: number;
+    let firstVersion: number;
+    let firstHintPath: string;
+    try {
+      const record = first.records.get(BASIC_TABLE);
+      if (record === undefined) {
+        throw new Error("catalog record is missing");
+      }
+      await duckdb.open();
+      await duckdb.register(record, await filesOfRecord(first, BASIC_TABLE, record));
+      const rows = await duckdb.scan(record.tablePath, undefined, "count(*) AS count");
+      firstCount = readNumber(rows[0], "count");
+      firstVersion = record.version;
+      firstHintPath = record.versionHintPath;
+    } finally {
+      await first.close();
+    }
+
+    table.append({ id: 3, value: 4, name: "gamma" });
+    await store.commit();
+
+    const second = await store.snapshot();
+    let secondCount: number;
+    let secondVersion: number;
+    let hint: string;
+    try {
+      const record = second.records.get(BASIC_TABLE);
+      if (record === undefined) {
+        throw new Error("catalog record is missing");
+      }
+      await duckdb.register(record, await filesOfRecord(second, BASIC_TABLE, record));
+      const rows = await duckdb.scan(record.tablePath, undefined, "count(*) AS count");
+      secondCount = readNumber(rows[0], "count");
+      secondVersion = record.version;
+      hint = record.versionHint;
+    } finally {
+      await second.close();
+    }
+
+    return {
+      firstCount,
+      firstVersion,
+      firstHintPath,
+      secondCount,
+      secondVersion,
+      hint,
+    };
+  } finally {
+    await duckdb.close();
+    await store.close();
+  }
+}
+
 /** シナリオの一覧 */
 const SCENARIOS: readonly {
   readonly name: string;
   readonly run: () => Promise<Record<string, unknown>>;
 }[] = [
   { name: "basic", run: basicScenario },
+  { name: "version_hint", run: versionHintScenario },
   { name: "snapshot_time_travel", run: snapshotTimeTravelScenario },
   { name: "snapshot_at", run: snapshotAtScenario },
   { name: "restart_time_travel", run: restartTimeTravelScenario },

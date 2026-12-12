@@ -102,6 +102,10 @@ export interface EncodedIcebergSnapshot {
   readonly metadataPath: string;
   readonly manifestListPath: string;
   readonly manifestPath: string;
+  /** カタログを持たない読み手が最新版を解決するための hint の場所 */
+  readonly versionHintPath: string;
+  /** hint の内容。版番号だけで、改行を含めない */
+  readonly versionHint: string;
   readonly metadataBytes: Uint8Array;
   readonly manifestListBytes: Uint8Array;
   readonly manifestBytes: Uint8Array;
@@ -205,6 +209,8 @@ export async function encodeIcebergSnapshot(
         metadataPath,
         manifestListPath,
         manifestPath,
+        versionHintPath: artifacts.versionHintPath(),
+        versionHint: artifacts.versionHint(),
         metadataBytes: artifacts.takeMetadata(),
         manifestListBytes: artifacts.takeManifestList(),
         manifestBytes: artifacts.takeManifest(),

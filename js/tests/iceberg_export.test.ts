@@ -205,3 +205,16 @@ test("delete の版は、metadata と manifest と manifest list のパスをテ
   );
   assert.equal(currentSummaryOf(readMetadata(result.metadataBytes))["operation"], "delete");
 });
+
+test("カタログレコードは、版を指定せずに読むための version-hint を持つ", async () => {
+  const record = await buildTwoPartitionRecord();
+  // hint は、指す先の metadata と同じテーブルの下にあり、内容は版番号だけである
+  assert.equal(record.versionHintPath, `${record.tablePath}/metadata/version-hint.text`);
+  assert.equal(record.versionHint, String(record.version));
+
+  // delete スナップショットでも、新しい版を指す hint を引き継ぐ
+  const removed = at(dataFilesOf(record), 0);
+  const result = await buildDeleteSnapshot(record, new Set([removed.relativePath]));
+  assert.equal(result.versionHintPath, `${result.tablePath}/metadata/version-hint.text`);
+  assert.equal(result.versionHint, String(result.version));
+});

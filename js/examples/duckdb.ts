@@ -116,7 +116,7 @@ async function registerSnapshot(
   snapshot: CatalogSnapshot,
   table: string,
   database: AsyncDuckDB,
-): Promise<{ readonly tablePath: string; readonly version: number; readonly paths: Set<string> }> {
+): Promise<{ readonly tablePath: string; readonly paths: Set<string> }> {
   const record = snapshot.records.get(table);
   if (record === undefined) {
     throw new Error(`table is not registered: table=${table}`);
@@ -185,7 +185,15 @@ async function registerSnapshot(
     }
   }
 
-  return { tablePath: record.tablePath, version: record.version, paths };
+  // version-hint.text は版が上がるたびに内容が変わるため、登録済みでも毎回登録し直す
+  await database.registerFileBuffer(
+    record.versionHintPath,
+    new TextEncoder().encode(record.versionHint),
+  );
+  paths.add(record.versionHintPath);
+  registered.add(record.versionHintPath);
+
+  return { tablePath: record.tablePath, paths };
 }
 
 /**
@@ -214,7 +222,7 @@ export async function runQuery(
   }
   duckdb ??= startDuckdb();
   const { database, connection } = await duckdb;
-  const { tablePath, version, paths } = await registerSnapshot(snapshot, table, database);
+  const { tablePath, paths } = await registerSnapshot(snapshot, table, database);
 
   // コンパクションやリテンションで参照されなくなったファイルは、登録を取り消す
   for (const path of registered) {
@@ -224,17 +232,18 @@ export async function runQuery(
     }
   }
 
-  const scan = `iceberg_scan(${quote(tablePath)}, version = ${quote(String(version))})`;
+  // version-hint.text を登録しているため、版を指定しなくても最新版が読まれる
+  const scan = `iceberg_scan(${quote(tablePath)})`;
   // 開始時刻は Iceberg のパーティション列をそのまま使う。
   // パーティションの幅は Iceberg のメタデータにないため、ストアの設定を列として足す
   const source = `(SELECT *, ${String(partitionMs)} AS partition_ms FROM ${scan}) AS ake_scan`;
   await connection.query(`CREATE OR REPLACE VIEW ${view} AS SELECT * FROM ${source}`);
 
   // 画面の SQL は前回のスナップショットの版を持つことがある。版は実行時に
-  // 現在のスナップショットへ結び直す。時間をさかのぼる場合は snapshot(version) を使う
+  // 現在のスナップショットへ結び直す。版を持たない SQL はそのまま最新版を読む
   const quotedTablePath = escapeRegExp(quote(tablePath));
   const tableScan = new RegExp(
-    `\\{\\{iceberg_scan\\}\\}|\\(SELECT \\*, \\d+ AS partition_ms FROM iceberg_scan\\(${quotedTablePath}, version = '[^']*'\\)\\) AS ake_scan|iceberg_scan\\(${quotedTablePath}, version = '[^']*'\\)`,
+    `\\{\\{iceberg_scan\\}\\}|\\(SELECT \\*, \\d+ AS partition_ms FROM iceberg_scan\\(${quotedTablePath}(?:, version = '[^']*')?\\)\\) AS ake_scan|iceberg_scan\\(${quotedTablePath}(?:, version = '[^']*')?\\)`,
     "gu",
   );
   const expandedSql = sql.replaceAll(tableScan, source);

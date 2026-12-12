@@ -68,8 +68,8 @@ const TABLE = "rtc_stats";
 /** SQL の中でテーブルを参照する名前 */
 export const VIEW = "stats";
 
-/** データがない間に画面へ出す iceberg_scan の例。実際の版に置き換えて実行する */
-const EXAMPLE_SOURCE = `(SELECT *, ${PARTITION_MS} AS partition_ms FROM iceberg_scan('opfs://${DIRECTORY}/tables/${TABLE}', version = '1')) AS ake_scan`;
+/** データがない間に画面へ出す iceberg_scan の例 */
+const EXAMPLE_SOURCE = `(SELECT *, ${PARTITION_MS} AS partition_ms FROM iceberg_scan('opfs://${DIRECTORY}/tables/${TABLE}')) AS ake_scan`;
 
 /** プリセットの目印を、画面表示用の iceberg_scan に置き換える */
 function displaySql(sql: string): string {

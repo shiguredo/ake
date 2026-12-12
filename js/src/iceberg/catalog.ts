@@ -195,6 +195,10 @@ export interface CatalogRecord {
   readonly manifestListPath: string;
   /** manifest の場所 */
   readonly manifestPath: string;
+  /** version-hint.text の場所 */
+  readonly versionHintPath: string;
+  /** version-hint.text の内容。版番号だけで、改行を含めない */
+  readonly versionHint: string;
   /** metadata.json の内容 */
   readonly metadataBytes: Uint8Array;
   /** manifest list の内容 */
@@ -268,6 +272,8 @@ export function toIcebergCatalogRecord(table: IcebergTableData): CatalogRecord {
     metadataPath: table.metadataPath,
     manifestListPath: table.manifestListPath,
     manifestPath: table.manifestPath,
+    versionHintPath: table.versionHintPath,
+    versionHint: table.versionHint,
     metadataBytes: table.metadataBytes,
     manifestListBytes: table.manifestListBytes,
     manifestBytes: table.manifestBytes,
@@ -417,6 +423,25 @@ function isCatalogRecord(value: unknown): value is CatalogRecord {
     metadataBytes instanceof Uint8Array &&
     Array.isArray(dataFiles)
   );
+}
+
+/**
+ * 古い記録に version-hint が無い場合、version と tablePath から補う
+ *
+ * hint を記録に持たせるようにする前のバージョンで保存したレコードは、この 2 つを
+ * 持っていない。読み込みの境界で補い、呼び出し側は常に同じ形で扱えるようにする。
+ */
+export function withVersionHint(record: CatalogRecord): CatalogRecord {
+  const hintPath: unknown = Reflect.get(record, "versionHintPath");
+  const hint: unknown = Reflect.get(record, "versionHint");
+  if (typeof hintPath === "string" && typeof hint === "string") {
+    return record;
+  }
+  return {
+    ...record,
+    versionHintPath: `${record.tablePath}/metadata/version-hint.text`,
+    versionHint: String(record.version),
+  };
 }
 
 /** IndexedDB を使うカタログ */
@@ -620,7 +645,7 @@ export class IcebergCatalog {
     if (!isCatalogRecord(record)) {
       throw new Error("indexeddb record is not an iceberg catalog record");
     }
-    return record;
+    return withVersionHint(record);
   }
 
   /** カタログにあるテーブルの名前をすべて返す */
@@ -652,7 +677,7 @@ export class IcebergCatalog {
     if (!isCatalogRecord(record)) {
       throw new Error("indexeddb record is not an iceberg catalog record");
     }
-    return record;
+    return withVersionHint(record);
   }
 
   /** テーブルのすべてのバージョンのスナップショットを、バージョンの昇順で返す */
@@ -670,7 +695,7 @@ export class IcebergCatalog {
       if (!isCatalogRecord(record)) {
         throw new Error("indexeddb record is not an iceberg catalog record");
       }
-      versions.push(record);
+      versions.push(withVersionHint(record));
     }
     return versions.toSorted((left, right) => left.version - right.version);
   }

@@ -108,6 +108,10 @@ export interface IcebergTableData {
   readonly manifestListPath: string;
   /** manifest の場所 */
   readonly manifestPath: string;
+  /** version-hint.text の場所 */
+  readonly versionHintPath: string;
+  /** version-hint.text の内容。版番号だけで、改行を含めない */
+  readonly versionHint: string;
   /** metadata.json の内容 */
   readonly metadataBytes: Uint8Array;
   /** manifest list の内容 */
@@ -141,8 +145,9 @@ export interface IcebergExport {
   /**
    * DuckDB-Wasm に登録するファイルの一覧
    *
-   * Iceberg の metadata、manifest list、manifest、データファイルの順に並ぶ。
-   * version-hint.text は含めない。バージョンを明示して読むため、登録する必要がない。
+   * Iceberg の metadata、manifest list、manifest、データファイル、version-hint.text の
+   * 順に並ぶ。version-hint.text を最後に登録することで、指す先の metadata が揃ってから
+   * 最新版が公開される。
    */
   readonly files: readonly string[];
 }
@@ -671,8 +676,8 @@ export async function writeIcebergTable(
   );
   await writeIcebergFile(
     storeDirectory,
-    `${directory}/version-hint.text`,
-    new TextEncoder().encode(`${table.version}`),
+    `${directory}/${fileNameOf(table.versionHintPath)}`,
+    new TextEncoder().encode(table.versionHint),
   );
 }
 
@@ -690,6 +695,7 @@ export async function exportIceberg(options: BuildIcebergOptions): Promise<Icebe
       ...(table.deleteManifestPath === undefined ? [] : [table.deleteManifestPath]),
       ...(table.deleteFiles ?? []).map((file) => `opfs://${file.puffinRelativePath}`),
       ...table.dataFiles.map((file) => file.path),
+      table.versionHintPath,
     ],
   };
 }

@@ -5,7 +5,12 @@
 
 import { assert, test } from "vite-plus/test";
 
-import { fromCatalogStatistics, toCatalogStatistics } from "../src/iceberg/catalog.ts";
+import {
+  fromCatalogStatistics,
+  toCatalogStatistics,
+  withVersionHint,
+} from "../src/iceberg/catalog.ts";
+import type { CatalogRecord } from "../src/iceberg/catalog.ts";
 
 test("統計情報を保存する形に変換して戻せる", () => {
   const statistics = {
@@ -52,4 +57,29 @@ test("統計情報が空でも、空の map に戻せる", () => {
   assert.equal(restored.nullValueCounts.size, 0);
   assert.equal(restored.lowerBounds.size, 0);
   assert.equal(restored.upperBounds.size, 0);
+});
+
+test("version-hint を持たない古いレコードは、version から hint を補う", () => {
+  // hint を記録に持たせる前のレコードを再現する
+  // eslint-disable-next-line typescript/no-unsafe-type-assertion -- 古い記録の形を再現するため
+  const old = {
+    table: "events",
+    version: 3,
+    tablePath: "opfs://ake/tables/events",
+  } as unknown as CatalogRecord;
+  const restored = withVersionHint(old);
+  assert.equal(restored.versionHintPath, "opfs://ake/tables/events/metadata/version-hint.text");
+  assert.equal(restored.versionHint, "3");
+});
+
+test("version-hint を持つレコードは、そのまま返す", () => {
+  // eslint-disable-next-line typescript/no-unsafe-type-assertion -- 検証に必要な項目だけを持つ記録を渡すため
+  const record = {
+    table: "events",
+    version: 3,
+    tablePath: "opfs://ake/tables/events",
+    versionHintPath: "opfs://ake/tables/events/metadata/version-hint.text",
+    versionHint: "3",
+  } as unknown as CatalogRecord;
+  assert.equal(withVersionHint(record), record);
 });

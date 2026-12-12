@@ -238,6 +238,13 @@ pub struct SnapshotArtifacts {
     pub manifest_list_path: String,
     /// manifest の場所。
     pub manifest_path: String,
+    /// version-hint.text の場所。
+    ///
+    /// これは Iceberg の仕様ではなく、カタログを持たない読み手 (DuckDB など) が
+    /// 最新版を解決するための慣習である。内容は版番号だけであり、改行を含めない。
+    pub version_hint_path: String,
+    /// version-hint.text の内容。
+    pub version_hint: String,
     /// metadata.json の UTF-8 バイト列。
     pub metadata: Vec<u8>,
     /// manifest list の Avro バイト列。
@@ -270,6 +277,8 @@ pub fn build_snapshot(input: &SnapshotInput<'_>) -> Result<SnapshotArtifacts, St
         "{table_path}/metadata/snap-{}-{}-{}.avro",
         input.snapshot_id, input.version, input.table_uuid
     );
+    // カタログを持たない読み手が、版を指定せずに最新版を読むためのポインタである
+    let version_hint_path = format!("{table_path}/metadata/version-hint.text");
 
     let (assigned, next_row_id) = assign_row_ids(input)?;
     let mut added = FileTotals::default();
@@ -668,6 +677,8 @@ pub fn build_snapshot(input: &SnapshotInput<'_>) -> Result<SnapshotArtifacts, St
         metadata_path,
         manifest_list_path,
         manifest_path,
+        version_hint_path,
+        version_hint: format!("{}", input.version),
         metadata,
         manifest_list,
         manifest,
@@ -840,6 +851,13 @@ mod tests {
         assert_eq!(artifacts.origins[0].first_row_id, Some(0));
         assert_eq!(artifacts.origins[1].first_row_id, Some(2));
         assert_eq!(artifacts.origins[0].snapshot_id, 100);
+        // 版を指定しない読み手のために、最新版を指す hint の場所と内容を持つ。
+        // 内容は版番号だけで、改行を含めない
+        assert_eq!(
+            artifacts.version_hint_path,
+            "opfs://ake/tables/events/metadata/version-hint.text"
+        );
+        assert_eq!(artifacts.version_hint, "1");
         let json = ::nojson::RawJson::parse(
             core::str::from_utf8(&artifacts.metadata).expect("UTF-8 である"),
         )

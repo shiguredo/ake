@@ -242,11 +242,17 @@ try {
     );
   }
 
+  // version-hint.text は、指す先の metadata を登録した後に最後に登録する
+  await database.registerFileBuffer(
+    record.versionHintPath,
+    new TextEncoder().encode(record.versionHint),
+  );
+
   const connection = await database.connect();
   await connection.query("LOAD iceberg");
   const result = await connection.query(
     `SELECT kind, count(*) AS rows
-     FROM iceberg_scan('${record.tablePath}', version = '${record.version}')
+     FROM iceberg_scan('${record.tablePath}')
      GROUP BY kind`,
   );
   console.log(result.toArray());
@@ -255,6 +261,8 @@ try {
   await snapshot.close();
 }
 ```
+
+`version-hint.text` は Iceberg の仕様ではなく、DuckDB がカタログなしで読むための慣習です。Ake は最新版を指すこのファイルをカタログレコードに含めるため、`version` を指定せずに読めます。過去の版を読む場合は `iceberg_scan()` に `version` を明示してください。
 
 ## サンプル
 

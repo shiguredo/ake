@@ -379,7 +379,7 @@ console.log(result.compacted, result.replaced);
 公開しているのは、Iceberg の可視性を変えない API だけである。
 
 - `readParquetFooter`、`readParquetColumns`、`readParquetVariants`、`numRows`: ストアを開かずに、確定済みの Parquet を読む
-- `buildIcebergTable`、`buildIcebergJsonTable`、`exportIceberg`、`writeIcebergTable`: スナップショットから Iceberg のメタデータを組み立て、書き出す
+- `buildIcebergTable`、`buildIcebergJsonTable`、`exportIceberg`、`writeIcebergTable`: スナップショットから Iceberg のメタデータを組み立て、書き出す。`exportIceberg` の `files` は version-hint.text も含む
 - `wasmUrl`、`loadWasm`、`initWasm`: Wasm の読み込み。Node.js など `fetch` が `file://` を読めない環境で使う
 
 低レベル `Store`、エンジン、OPFS、IndexedDB のカタログを直接操作する API は公開していない。これらは Store の可視性、リテンション、コンパクションの前提を壊し得るためである。通常の読み書きは `@shiguredo/ake` の `Store` を使う。
@@ -443,11 +443,17 @@ try {
     );
   }
 
+  // version-hint.text は、指す先の metadata を登録した後に最後に登録する
+  await database.registerFileBuffer(
+    record.versionHintPath,
+    new TextEncoder().encode(record.versionHint),
+  );
+
   const connection = await database.connect();
   await connection.query("LOAD iceberg");
   const result = await connection.query(
     `SELECT kind, count(*) AS rows
-     FROM iceberg_scan('${record.tablePath}', version = '${record.version}')
+     FROM iceberg_scan('${record.tablePath}')
      GROUP BY kind`,
   );
   console.log(result.toArray());
@@ -456,6 +462,10 @@ try {
   await snapshot.close();
 }
 ```
+
+`version-hint.text` は Iceberg の仕様ではなく、HadoopCatalog の慣習を DuckDB がカタログなしの読み取りで受け入れているものである。Ake はカタログに繋げない読み手のために、このファイルをカタログレコードに含める。中身は版番号だけで、改行を含めない。DuckDB は内容をトリムせずに使うためである。
+
+hint を登録しておけば、`iceberg_scan()` に `version` を指定しなくても最新版が読まれる。版を明示した場合は hint より優先される。過去の版を読む場合は `iceberg_scan('${record.tablePath}', version = '${record.version}')` を使う。古い版の hint を登録すると、最新版を指すポインタが過去に戻るため、時間旅行では hint を登録し直さない。
 
 Iceberg のメタデータにはテーブルのスキーマが含まれるため、データファイルごとのスキーマの違いは意識しません。
 

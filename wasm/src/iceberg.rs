@@ -32,6 +32,23 @@ impl IcebergArtifacts {
         ]
     }
 
+    /// version-hint.text の場所を返す。
+    ///
+    /// これは Iceberg の仕様ではなく、カタログを持たない読み手 (DuckDB など) が
+    /// 最新版を解決するための慣習である。
+    #[wasm_bindgen(js_name = versionHintPath)]
+    pub fn version_hint_path(&self) -> String {
+        self.0.version_hint_path.clone()
+    }
+
+    /// version-hint.text の内容を返す。
+    ///
+    /// 内容は版番号だけで、改行を含めない。
+    #[wasm_bindgen(js_name = versionHint)]
+    pub fn version_hint(&self) -> String {
+        self.0.version_hint.clone()
+    }
+
     /// metadata.json の内容を取り出す。
     #[wasm_bindgen(js_name = takeMetadata)]
     pub fn take_metadata(&mut self) -> Vec<u8> {

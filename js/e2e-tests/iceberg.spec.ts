@@ -58,6 +58,16 @@ test("Iceberg の仮想 FS 読み取りを一通り検証する", async ({ page,
   assert.equal(basic.details["metadataMatches"], true);
   assert.equal(basic.details["manifestMatches"], true);
 
+  const versionHint = scenarioOf(results, "version_hint");
+  assertSucceeded(versionHint);
+  // hint を登録すれば版を指定せずに最新版が読める。commit の後は同じ接続で新しい版が読める
+  assert.equal(versionHint.details["firstCount"], 2);
+  assert.equal(versionHint.details["secondCount"], 3);
+  assert.equal(versionHint.details["firstVersion"], 1);
+  assert.equal(versionHint.details["secondVersion"], 2);
+  assert.equal(versionHint.details["hint"], "2");
+  assert.match(String(versionHint.details["firstHintPath"]), /\/metadata\/version-hint\.text$/u);
+
   const segments = scenarioOf(results, "multi_segment");
   assertSucceeded(segments);
   assert.equal(segments.details["count"], 6);
