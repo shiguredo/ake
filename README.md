@@ -44,12 +44,11 @@ Ake (#CC543A) は、ブラウザで動作する [Apache Iceberg](https://iceberg
   - [Deletion Vectors](https://iceberg.apache.org/spec/#deletion-vectors): データファイルを書き換えずに消せる
   - [Manifests](https://iceberg.apache.org/spec/#manifests): 不要なファイルを読み飛ばせる
 - Apache Parquet
-  - 変換せずに DuckDB で読める
+  - 変換せずに DuckDB-Wasm で読める
   - 小さく圧縮できる
   - 少ないメモリで大量に書ける
-- DuckDB / DuckDB-Wasm
+- DuckDB-Wasm
   - [Iceberg 拡張](https://duckdb.org/docs/stable/core_extensions/iceberg/overview) でそのまま読める
-  - ブラウザでもネイティブでも読める
 - JSON の取り込み
   - 形を決めずに JSON を保存できる
   - 指定したキーは型付きのカラムになる
