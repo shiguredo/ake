@@ -32,8 +32,6 @@ const store = await Store.open({
 
 Iceberg のスナップショットの期限切れだけでは、最新の版に含まれる行は消えない。`retention` はデータを最新の版から外した上で、Iceberg のメンテナンスと同じく参照のなくなったファイルを回収する。詳しくは [Apache Iceberg のメンテナンス](https://iceberg.apache.org/docs/latest/maintenance/) を参照する。
 
-以降の節では、Rust のリテンションと、Iceberg カタログとの関係を説明する。
-
 ## 2. 用語
 
 - パーティション: 一定の時間幅に受け付けた行をまとめる単位
