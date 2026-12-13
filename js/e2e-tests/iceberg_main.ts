@@ -29,10 +29,10 @@ import type { IcebergTableData } from "@shiguredo/ake/api";
 
 import { openCatalog, toIcebergCatalogRecord } from "../src/iceberg/catalog.ts";
 import type { CatalogRecord } from "../src/iceberg/catalog.ts";
-import { IcebergStore } from "../src/iceberg/store.ts";
+import { IcebergStore, openIcebergStoreInternal } from "../src/iceberg/store.ts";
 import type { CatalogSnapshot } from "../src/iceberg/store.ts";
 import { fieldsOf } from "../src/schema.ts";
-import { Store, openConfiguredStore } from "../src/store.ts";
+import { Store, openConfiguredStore, storeInternalOperations } from "../src/store.ts";
 import { DuckDbIceberg } from "./iceberg/duckdb.ts";
 import { gcOrphans, listOpfsFiles, readOpfsFile, writeOpfsFile } from "./iceberg/opfs.ts";
 
@@ -2989,19 +2989,19 @@ async function schemaMismatchScenario(): Promise<Record<string, unknown>> {
  */
 async function crossPartitionScenario(): Promise<Record<string, unknown>> {
   const directory = newDirectory("cross-partition");
-  const partitionMs = 1000;
+  // テーブルの時間 transform は hour であり、ウィンドウの幅は 1 時間である
+  const hourMs = 3_600_000;
   const store = await IcebergStore.open({
     directory,
     autoCommitIntervalMs: 0,
     autoCompactMinSegments: 0,
-    partitionMs,
   });
   try {
     const table = await store.table(BASIC_TABLE, BASIC_SCHEMA);
     table.append({ id: 1, value: 1, name: "row1" });
     await store.commit();
-    // パーティションの幅を 1 秒にしているため、2 秒以上待てば次のパーティションへ移る
-    await sleep(partitionMs * 2 + 100);
+    // 時計を 2 時間進めると、次のウィンドウへ移る
+    await storeInternalOperations(store).advanceClock(2 * hourMs);
     table.append({ id: 2, value: 2, name: "row2" });
     await store.commit();
 
@@ -3402,17 +3402,26 @@ async function waitForVersionExpiry(store: PublicStore, version: number): Promis
 /** 行を追記しなくても、保守周期で期限切れの Parquet を実際に回収する */
 async function dataRetentionScenario(): Promise<Record<string, unknown>> {
   const directory = newDirectory("data-retention");
-  const maxAgeMs = 2000;
+  // テーブルの時間 transform は hour であり、保持期間はそのウィンドウの幅以上にする
+  const hourMs = 3_600_000;
+  const maxAgeMs = hourMs;
   const options = {
     directory,
-    partitionMs: 250,
     retention: { tableMaxAgeMs: { [BASIC_TABLE]: maxAgeMs } },
     snapshotRetentionCount: 5,
     autoCommitIntervalMs: 50,
     autoCompactMinSegments: 0,
   };
-  // 保持を有効にする前に書いたデータを使い、再起動時の猶予も実際の時計で確かめる。
-  const seed = await PublicStore.open({ ...options, retention: false, autoCommitIntervalMs: 0 });
+  // 保持を有効にする前に書いたデータを使い、再起動時の猶予も確かめる。起動した実時刻を
+  // 3 時間ずらして書き、期限切れのパーティションを作る
+  const seed = await openIcebergStoreInternal(
+    {
+      ...options,
+      retention: false,
+      autoCommitIntervalMs: 0,
+    },
+    { initialWallOffsetMs: -3 * hourMs },
+  );
   try {
     const expired = await seed.table(BASIC_TABLE, BASIC_SCHEMA);
     const retained = await seed.table(METRICS_TABLE, METRICS_SCHEMA);
@@ -3421,22 +3430,21 @@ async function dataRetentionScenario(): Promise<Record<string, unknown>> {
   } finally {
     await seed.close();
   }
-  await sleep(maxAgeMs + options.partitionMs);
   const store = await PublicStore.open(options);
   try {
     await store.table(BASIC_TABLE, BASIC_SCHEMA);
     await store.table(METRICS_TABLE, METRICS_SCHEMA);
+    // 起動後の猶予 (保持期間と同じ長さの単調時計の経過) を、テスト用の時計で満たす
+    await storeInternalOperations(store).advanceClock(hourMs);
 
-    const raw = await openConfiguredStore(
-      { directory, partitionMs: options.partitionMs },
-      RAW_STORE_OPTIONS,
-    );
+    const raw = await openConfiguredStore({ directory }, RAW_STORE_OPTIONS);
     let before: Awaited<ReturnType<typeof captureRetentionSnapshot>>;
     let keptByFileLease: boolean;
     try {
       // 低レベルの読み取りはカタログ更新を妨げず、物理削除だけを待たせる。raw.close() で解放する。
       await raw.snapshot();
-      before = await captureRetentionSnapshot(store, directory, maxAgeMs + options.partitionMs);
+      // 保守の周期を待つだけでよい。期限切れの判定は、進めた時計の上で済んでいる
+      before = await captureRetentionSnapshot(store, directory, 500);
       await waitForVersionExpiry(store, before.version);
       // 別のコミットでも、まだ物理的に存在するファイルを公開し直さない。
       await store.commit();
@@ -3953,7 +3961,8 @@ async function identityPartitionScenario(): Promise<Record<string, unknown>> {
     await store.close();
   }
 
-  // 既存の identity transform のテーブルがあるカタログは、保持期間つきでは開けない
+  // 既存の identity transform のテーブルがあるカタログも、保持期間つきで開ける。値
+  // transform だけのパーティションは時間では期限切れにならない
   let retentionOpenError = "";
   try {
     const withRetention = await IcebergStore.open({
@@ -3967,7 +3976,7 @@ async function identityPartitionScenario(): Promise<Record<string, unknown>> {
     retentionOpenError = errorMessage(error);
   }
 
-  // 保持期間つきのストアでも、identity transform のテーブルは作れない
+  // 保持期間つきのストアでも、identity transform のテーブルは作れる
   const retentionDirectory = newDirectory("identity-retention");
   let retentionTableError = "";
   const retentionStore = await IcebergStore.open({
@@ -4113,7 +4122,7 @@ async function stringIdentityPartitionScenario(): Promise<Record<string, unknown
     await store.close();
   }
 
-  // 既存の String の identity transform のテーブルがあるカタログは、保持期間つきでは開けない
+  // 既存の String の identity transform のテーブルがあるカタログも、保持期間つきで開ける
   let retentionOpenError = "";
   try {
     const withRetention = await IcebergStore.open({
@@ -4350,7 +4359,7 @@ async function valueTransformsScenario(): Promise<Record<string, unknown>> {
     retentionOpenError = errorMessage(error);
   }
 
-  // 保持期間つきのストアでも、値 transform のテーブルは作れない
+  // 保持期間つきのストアでも、値 transform のテーブルは作れる
   const retentionDirectory = newDirectory("value-retention");
   const retentionErrors: string[] = [];
   const retentionStore = await IcebergStore.open({

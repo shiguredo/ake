@@ -152,7 +152,6 @@ const engineCaseArbitrary: fc.Arbitrary<EngineCase> = fc
 /** エンジンの設定を作る */
 function optionsOf(engineCase: EngineCase): EngineOptions {
   return {
-    partitionMs: 3_600_000,
     // 実時刻の起点を固定し、テストが渡す単調時計は 0 から始める
     initialClock: { wallMs: 0, monotonicMs: 0 },
     rowGroupTargetBytes: engineCase.rowGroupTargetBytes,

@@ -26,6 +26,12 @@ mod compaction;
 /// テーブルの名前。
 const TABLE_NAMES: [&str; 2] = ["alpha", "beta"];
 
+/// テーブルの時間 transform (hour) のウィンドウの幅 (ミリ秒)。
+///
+/// パーティションの幅はテーブルの partition spec から決まるため、この試験は hour の
+/// ウィンドウでパーティションを切り替え、保持期間もこの幅を単位に決める。
+const HOUR_MS: u64 = 3_600_000;
+
 /// 操作の重み (追加・時刻の経過・コミット・I/O の成功・I/O の失敗・コンパクション・
 /// 異常終了と再起動)。
 ///
@@ -167,9 +173,10 @@ impl World {
             .ok_or_else(|| format!("保持期間のないテーブルの削除が依頼された: {directory}"))?;
         assert!(
             // 起動からの経過とロジカルウォールは、エンジンではなく、この試験が進めた
-            // 単調時計と、この試験が渡した起動時の実時刻から計算する
+            // 単調時計と、この試験が渡した起動時の実時刻から計算する。パーティションの
+            // 終了は、hour transform のウィンドウの終わりである
             self.now_ms - self.boot_monotonic_ms >= max_age_ms
-                && segment.partition_start_ms + self.config.partition_ms
+                && segment.partition_start_ms + HOUR_MS
                     <= (self.boot_wall_ms + (self.now_ms - self.boot_monotonic_ms))
                         .saturating_sub(max_age_ms),
             "保持期間を過ぎていないか、起動からの経過が足りないパーティションの削除が依頼された: {directory}"
@@ -476,7 +483,6 @@ impl World {
                             .expect("置き換えたセグメントは、公開を見届けたものである");
                         rows += published.rows;
                         assert_eq!(input.table, segment.table);
-                        assert_eq!(input.partition_ms, segment.partition_ms);
                         assert_eq!(input.partition, segment.partition);
                     }
                     assert_eq!(segment.num_rows, Some(rows), "まとめた前後で行数が違う");
@@ -795,17 +801,15 @@ fn run_every_appended_row_is_published_or_reported_lost(seed: u64) -> noprop::Te
         config.max_pending_io_bytes = noprop::sample_choice(ctx, &[64, 1 << 30]);
         // 自動のコンパクションを使わない設定と、時刻の通知で始まる設定の両方を試す
         config.compaction_min_segments = noprop::sample_choice(ctx, &[0, 0, 2, 3]);
-        // パーティションの幅を切り替える。狭い幅は期限切れが現れやすく、広い幅は
-        // 1 ケースの中でパーティションが切り替わらない
-        config.partition_ms = noprop::sample_choice(ctx, &[250, 1_000, 3_600_000]);
         // 起動した実時刻と単調時計の起点を独立に選ぶ。ロジカルウォールが単調時計そのもの
         // ではなく、起動した実時刻に進みを足した値であることを確かめられるようにする
         config.initial_wall_ms = noprop::sample_choice(ctx, &[0, 1_000_000]);
         config.initial_monotonic_ms = noprop::sample_choice(ctx, &[0, 7_000]);
         // リテンションの設定は、無効・ストア全体・テーブルごと・その両方を混ぜる。
         // テーブルごとの設定は、ストア全体の設定以下にする
-        let store_max_age_ms = config.partition_ms * noprop::sample_choice(ctx, &[1, 2, 4]);
-        let table_max_age_ms = config.partition_ms * noprop::sample_choice(ctx, &[1, 2]);
+        // 保持期間は、テーブルの時間 transform のウィンドウの幅以上でなければならない
+        let store_max_age_ms = HOUR_MS * noprop::sample_choice(ctx, &[1, 2, 4]);
+        let table_max_age_ms = HOUR_MS * noprop::sample_choice(ctx, &[1, 2]);
         config.retention.max_age_ms = noprop::sample_bool(ctx).then_some(store_max_age_ms);
         if noprop::sample_bool(ctx) {
             config.retention.table_max_age_ms.insert(
@@ -829,7 +833,11 @@ fn run_every_appended_row_is_published_or_reported_lost(seed: u64) -> noprop::Te
                     world.append(table, rows)?;
                 }
                 1 => {
-                    world.now_ms += noprop::sample_u64_in(ctx, 0..=600);
+                    // 小さな進みと、時間 transform のウィンドウを越える進みを混ぜる。
+                    // ウィンドウを越えないと、パーティションの切り替えも保持期間による
+                    // ドロップも起こらない
+                    world.now_ms +=
+                        noprop::sample_choice(ctx, &[0u64, 1, 600, HOUR_MS, 2 * HOUR_MS]);
                     world.tick()?;
                 }
                 2 => world.commit()?,
@@ -1083,8 +1091,7 @@ fn regression_expired_drop_retry_on_fixed_seed() -> noprop::TestResult {
 #[test]
 fn recovery_keeps_compacted_segment_published_after_cancellation() -> noprop::TestResult {
     let mut config = EngineConfig::new();
-    config.partition_ms = 1_000;
-    config.retention.max_age_ms = Some(1_000);
+    config.retention.max_age_ms = Some(HOUR_MS);
     config.initial_monotonic_ms = 0;
     config.initial_wall_ms = 0;
     let mut world = World::new(&config)?;
@@ -1117,7 +1124,7 @@ fn recovery_keeps_compacted_segment_published_after_cancellation() -> noprop::Te
     let pending_rename = pending_rename.expect("コンパクションの名前の変更が依頼されていない");
 
     // 名前の変更の結果を返す前に、パーティションを期限切れにしてコンパクションを中止する
-    world.now_ms = 2_000;
+    world.now_ms = 2 * HOUR_MS;
     world.tick()?;
     assert_eq!(
         world.engine.poll_notification(),
@@ -1206,8 +1213,7 @@ fn recovery_keeps_compacted_segment_published_after_cancellation() -> noprop::Te
 #[test]
 fn expired_partition_drop_is_retried_until_deleted() -> noprop::TestResult {
     let mut config = EngineConfig::new();
-    config.partition_ms = 250;
-    config.retention.max_age_ms = Some(250);
+    config.retention.max_age_ms = Some(HOUR_MS);
     config.initial_monotonic_ms = 0;
     config.initial_wall_ms = 0;
     let mut world = World::new(&config)?;
@@ -1223,7 +1229,7 @@ fn expired_partition_drop_is_retried_until_deleted() -> noprop::TestResult {
     let path = world.engine.segments()[0].path.clone();
 
     // パーティションを期限切れにすると、ディレクトリの削除が依頼される
-    world.now_ms = 1_000;
+    world.now_ms = 2 * HOUR_MS;
     world.tick()?;
     world.drain_notifications();
     assert!(
@@ -1373,9 +1379,6 @@ fn prop_recovery_deletes_only_strictly_contained_segments() -> noprop::TestResul
             Some(Notification::Ready {
                 deleted_incomplete_segments: 0,
                 deleted_superseded_segments: deleted.len(),
-                expiry_candidate_partitions: 0,
-                expiry_candidate_segments: 0,
-                expiry_candidate_bytes: 0,
             })
         );
 
@@ -1414,7 +1417,7 @@ fn prop_recovery_deletes_only_strictly_contained_segments() -> noprop::TestResul
         for (segment, range) in kept.iter().zip(&kept_ranges) {
             assert_eq!(segment.table, range.table);
             assert_eq!(
-                segment.partition.time_window(),
+                segment.partition.time_start_ms(),
                 Some(range.partition_start_ms)
             );
             assert_eq!(

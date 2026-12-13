@@ -50,6 +50,8 @@ export interface EngineListener {
   readonly onPartitionDropped?: (dropped: {
     readonly table: string;
     readonly partitionStartMs: number;
+    /** パーティションの終了時刻 (次のウィンドウの開始時刻)。単位はエポックミリ秒 */
+    readonly partitionEndMs: number;
     readonly segments: number;
     readonly bytes: bigint;
   }) => void;
@@ -57,6 +59,8 @@ export interface EngineListener {
   readonly onPartitionDropFailed?: (failed: {
     readonly table: string;
     readonly partitionStartMs: number;
+    /** パーティションの終了時刻 (次のウィンドウの開始時刻)。単位はエポックミリ秒 */
+    readonly partitionEndMs: number;
     readonly segments: number;
     readonly bytes: bigint;
   }) => void;
@@ -77,7 +81,12 @@ export interface EngineStartResult {
   readonly runner: EngineRunner;
   /** 起動時に削除を依頼した、不完全なセグメントの数 */
   readonly deletedIncompleteSegments: number;
-  /** 起動時刻では期限を過ぎているが、起動後の猶予中は残すデータの概要 */
+  /**
+   * 起動時刻では期限を過ぎているが、起動後の猶予中は残すデータの概要
+   *
+   * パーティションの終了時刻はテーブルの partition spec から決まるため、起動した時点では
+   * まだ数えられていない。テーブルを登録するたびに増える。
+   */
   readonly startupExpiryCandidates: StartupExpiryCandidates;
 }
 
@@ -161,7 +170,7 @@ export class EngineRunner {
       return {
         runner,
         deletedIncompleteSegments: recovery.deletedIncompleteSegments,
-        startupExpiryCandidates: recovery.startupExpiryCandidates,
+        startupExpiryCandidates: runner.startupExpiryCandidates(),
       };
     } catch (error) {
       try {
@@ -171,6 +180,11 @@ export class EngineRunner {
       }
       throw error;
     }
+  }
+
+  /** 起動した実時刻の上で期限切れに見えるパーティションの概要を返す */
+  startupExpiryCandidates(): StartupExpiryCandidates {
+    return this.#engine.startupExpiryCandidates();
   }
 
   /** テーブルを作る */

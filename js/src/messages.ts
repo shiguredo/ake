@@ -12,7 +12,7 @@ import type {
 } from "./wasm.ts";
 
 /** タブと共有ワーカーで照合する版。メッセージの互換性を壊す変更では値を上げる */
-export const WORKER_PROTOCOL_VERSION = 9;
+export const WORKER_PROTOCOL_VERSION = 10;
 
 /** メンテナンスで使う時計の値 */
 export interface MaintenanceClock {
@@ -56,6 +56,12 @@ export interface OpenRequest {
   readonly keepSupersededSegments: boolean;
   /** エンジンへ時刻を通知する間隔 (ミリ秒) */
   readonly tickIntervalMs: number;
+  /**
+   * テスト用に、起動した実時刻をずらすミリ秒
+   *
+   * 0 の場合は実時刻を使う。E2E テストで、過去に書いたデータを作るためにだけ使う。
+   */
+  readonly initialWallOffsetMs: number;
   readonly options: Omit<EngineOptions, "initialClock" | "retention">;
   /** 省略は既存の設定を継承する。false はリテンションなしを明示する */
   readonly retention: RetentionOptions | false | undefined;
@@ -287,6 +293,19 @@ export interface GetFileRequest {
   readonly path: string;
 }
 
+/**
+ * テスト用に時計を進める依頼
+ *
+ * 公開 API には出さない。E2E テストで、実時間を待たずにパーティションの切り替えと
+ * 保持期間によるドロップを確かめるためにだけ使う。
+ */
+export interface AdvanceClockRequest {
+  readonly type: "advanceClock";
+  readonly id: number;
+  /** 進めるミリ秒 */
+  readonly ms: number;
+}
+
 /** ストアを閉じる依頼 */
 export interface CloseRequest {
   readonly type: "close";
@@ -312,6 +331,7 @@ export type WorkerRequest =
   | DeleteFilesRequest
   | SnapshotRequest
   | GetFileRequest
+  | AdvanceClockRequest
   | CloseRequest;
 
 /** 依頼が成功したときに返す値 */
@@ -330,7 +350,15 @@ export type ResultValue =
   | { readonly kind: "maintenanceClock"; readonly clock: MaintenanceClock }
   | { readonly kind: "reclaimed"; readonly paths: readonly string[] }
   | { readonly kind: "alteredPartition"; readonly specId: number }
-  | { readonly kind: "done" };
+  | {
+      readonly kind: "done";
+      /**
+       * 起動した実時刻の上で期限切れに見えるパーティションの概要
+       *
+       * テーブルの登録では、登録したテーブルの分を足した値を返す。
+       */
+      readonly startupExpiryCandidates?: StartupExpiryCandidates;
+    };
 
 /** 依頼の成功を知らせる応答 */
 export interface ResultResponse {

@@ -89,48 +89,6 @@ impl Engine {
         }
     }
 
-    /// 起動時刻では期限を過ぎているが、起動後の保持期間が経過するまで残すパーティション数を返す。
-    ///
-    /// それ以外の通知では 0 を返す。
-    #[wasm_bindgen(js_name = notificationExpiryCandidatePartitions)]
-    pub fn notification_expiry_candidate_partitions(&self) -> usize {
-        match &self.notification {
-            Some(Notification::Ready {
-                expiry_candidate_partitions,
-                ..
-            }) => *expiry_candidate_partitions,
-            _ => 0,
-        }
-    }
-
-    /// 起動時刻では期限を過ぎているが、起動後の保持期間が経過するまで残すセグメント数を返す。
-    ///
-    /// それ以外の通知では 0 を返す。
-    #[wasm_bindgen(js_name = notificationExpiryCandidateSegments)]
-    pub fn notification_expiry_candidate_segments(&self) -> usize {
-        match &self.notification {
-            Some(Notification::Ready {
-                expiry_candidate_segments,
-                ..
-            }) => *expiry_candidate_segments,
-            _ => 0,
-        }
-    }
-
-    /// 起動時刻では期限を過ぎているが、起動後の保持期間が経過するまで残すセグメントの合計バイト数を返す。
-    ///
-    /// それ以外の通知では 0 を返す。
-    #[wasm_bindgen(js_name = notificationExpiryCandidateBytes)]
-    pub fn notification_expiry_candidate_bytes(&self) -> u64 {
-        match &self.notification {
-            Some(Notification::Ready {
-                expiry_candidate_bytes,
-                ..
-            }) => *expiry_candidate_bytes,
-            _ => 0,
-        }
-    }
-
     /// 取り出したセグメントの破棄の、セグメントが属するテーブルの ID を返す。
     ///
     /// それ以外の通知では 0 を返す。
@@ -233,6 +191,25 @@ impl Engine {
                     partition_start_ms, ..
                 },
             ) => *partition_start_ms as f64,
+            _ => 0.0,
+        }
+    }
+
+    /// 取り出したパーティションの削除の、終了時刻 (次のウィンドウの開始時刻、エポック
+    /// ミリ秒) を返す。
+    ///
+    /// それ以外の通知では 0 を返す。
+    #[wasm_bindgen(js_name = notificationPartitionEndMs)]
+    pub fn notification_partition_end_ms(&self) -> f64 {
+        match &self.notification {
+            Some(
+                Notification::PartitionDropped {
+                    partition_end_ms, ..
+                }
+                | Notification::PartitionDropFailed {
+                    partition_end_ms, ..
+                },
+            ) => *partition_end_ms as f64,
             _ => 0.0,
         }
     }

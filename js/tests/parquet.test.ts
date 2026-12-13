@@ -74,7 +74,6 @@ function sampleColumns(): ColumnData[] {
 /** テスト用のエンジンの設定を作る */
 function options(): EngineOptions {
   return {
-    partitionMs: 3_600_000,
     initialClock: { wallMs: 0, monotonicMs: 0 },
     rowGroupTargetBytes: 256 * 1024,
     rowGroupIntervalMs: 5000,

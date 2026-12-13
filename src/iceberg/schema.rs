@@ -40,6 +40,12 @@ pub(crate) const PARTITION_COLUMN_ID: i32 = 1_000_000;
 /// `int` に収まらなくなるため受け付けない。
 pub const MAX_TRANSFORM_PARAMETER: u32 = i32::MAX as u32;
 
+/// 1 時間のミリ秒。hour transform のウィンドウの幅である。
+pub(crate) const HOUR_MS: u64 = 3_600_000;
+
+/// 1 日のミリ秒。day transform のウィンドウの幅である。
+pub(crate) const DAY_MS: u64 = 86_400_000;
+
 /// パーティションのフィールドの、Iceberg のデータ型。
 ///
 /// manifest の partition フィールドの Avro の型と、manifest list の partition summary の
@@ -131,6 +137,67 @@ impl PartitionTransform {
     /// ユーザーのカラムを使う値 transform かどうかを返す。
     pub fn is_user_column(self) -> bool {
         matches!(self, Self::Identity | Self::Bucket(_) | Self::Void)
+    }
+
+    /// 時間 transform のウィンドウの開始時刻 (エポックミリ秒) を返す。
+    ///
+    /// hour は 1 時間、day は 1 日、month は暦の 1 か月 (UTC) の開始時刻になる。月の長さは
+    /// 28 日から 31 日まで変わるため、ウィンドウの幅を掛けるのではなく暦から求める。
+    /// 時間 transform ではない場合は `None` を返す。
+    ///
+    /// Ake の内部のパーティションキーは、この開始時刻を持つ。Iceberg の partition 値は、
+    /// この開始時刻を [`PartitionTransform::time_value`] に通した値と一致する。
+    pub fn time_window_start(self, wall_ms: u64) -> Option<u64> {
+        match self {
+            Self::Hour => Some(wall_ms - wall_ms % HOUR_MS),
+            Self::Day => Some(wall_ms - wall_ms % DAY_MS),
+            Self::Month => {
+                let days = i64::try_from(wall_ms / DAY_MS).ok()?;
+                let (year, month) = civil_year_month(days);
+                let first_day = civil_days(year, month, 1);
+                u64::try_from(first_day).ok()?.checked_mul(DAY_MS)
+            }
+            Self::Identity | Self::Bucket(_) | Self::Void => None,
+        }
+    }
+
+    /// 時間 transform のウィンドウの終了時刻 (次のウィンドウの開始時刻) を返す。
+    ///
+    /// 保持期間は、ウィンドウの終了から保持期間以上が過ぎたパーティションを丸ごと落とす。
+    /// `start_ms` は [`PartitionTransform::time_window_start`] が返す値でなければならない。
+    /// 時間 transform ではない場合と、開始時刻が u64 に収まらない場合は `None` を返す。
+    pub fn time_window_end(self, start_ms: u64) -> Option<u64> {
+        match self {
+            Self::Hour => Some(start_ms.saturating_add(HOUR_MS)),
+            Self::Day => Some(start_ms.saturating_add(DAY_MS)),
+            Self::Month => {
+                let days = i64::try_from(start_ms / DAY_MS).ok()?;
+                let (year, month) = civil_year_month(days);
+                let (next_year, next_month) = if month == 12 {
+                    (year + 1, 1)
+                } else {
+                    (year, month + 1)
+                };
+                let next_day = civil_days(next_year, next_month, 1);
+                u64::try_from(next_day).ok()?.checked_mul(DAY_MS)
+            }
+            Self::Identity | Self::Bucket(_) | Self::Void => None,
+        }
+    }
+
+    /// 時間 transform のウィンドウの最小の長さ (ミリ秒) を返す。
+    ///
+    /// 保持期間がパーティションの幅より短いと、アクティブなパーティションを除いた直後に
+    /// 削除されるデータが生まれる。月の長さは 28 日から 31 日まで変わるため、最小の 28 日を
+    /// 単位として扱う。時間 transform ではない場合は `None` を返す。
+    pub fn minimum_window_ms(self) -> Option<u64> {
+        match self {
+            Self::Hour => Some(HOUR_MS),
+            Self::Day => Some(DAY_MS),
+            // 2 月は 28 日である
+            Self::Month => Some(28 * DAY_MS),
+            Self::Identity | Self::Bucket(_) | Self::Void => None,
+        }
     }
 
     /// パーティションの開始時刻 (エポックミリ秒) から、Iceberg の partition 値を返す。
@@ -521,6 +588,20 @@ fn civil_year_month(days: i64) -> (i64, i64) {
         year_of_era
     };
     (year, month)
+}
+
+/// 暦の年・月・日から、1970-01-01 からの日数を返す。
+///
+/// [`civil_year_month`] の逆の計算であり、Howard Hinnant の days_from_civil と同じ計算で、
+/// 1970 年より前の日付も扱う。
+fn civil_days(year: i64, month: i64, day: i64) -> i64 {
+    let year = if month <= 2 { year - 1 } else { year };
+    let era = if year >= 0 { year } else { year - 399 } / 400;
+    let year_of_era = year - era * 400;
+    let month_prime = if month > 2 { month - 3 } else { month + 9 };
+    let day_of_year = (153 * month_prime + 2) / 5 + day - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    era * 146_097 + day_of_era - 719_468
 }
 
 /// Iceberg のデータ型の名前を返す。

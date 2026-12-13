@@ -951,9 +951,6 @@ fn rewrite_remove_sealed_and_restart_keep_rows() {
             deleted_incomplete_segments: 0,
             // 一覧から外した入力も、ファイルとしては残っているため片付ける
             deleted_superseded_segments: 3,
-            expiry_candidate_partitions: 0,
-            expiry_candidate_segments: 0,
-            expiry_candidate_bytes: 0,
         }]
     );
     assert_eq!(sealed_paths(&restarted), [merged]);

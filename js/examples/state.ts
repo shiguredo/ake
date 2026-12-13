@@ -27,8 +27,6 @@ const DIRECTORY = "ake-example";
  *
  * 公開 API の既定値は 1 時間である。サンプルでは時間区間ごとの集計を試しやすいように 1 分にする。
  */
-const PARTITION_MS = 60_000;
-
 /**
  * このサンプルのタブが、ストアを開いている間だけ共有モードで保持するロックの名前
  *
@@ -741,7 +739,6 @@ async function openStoreNow(): Promise<void> {
     storeStatus.value = "opening";
     opened = await Store.open({
       directory: DIRECTORY,
-      partitionMs: PARTITION_MS,
       snapshotRetentionCount: SNAPSHOT_RETENTION_COUNT,
       retention: { maxAgeMs: RETENTION_MINUTES * 60_000 },
     });

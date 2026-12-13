@@ -142,7 +142,7 @@ fn altering_the_partition_spec_seals_old_segments() {
     assert!(
         partitions
             .iter()
-            .any(|(id, key)| { *id == 0 && key.spec_id() == 0 && key.time_window() == Some(0) })
+            .any(|(id, key)| { *id == 0 && key.spec_id() == 0 && key.time_start_ms() == Some(0) })
     );
     assert!(partitions.iter().any(|(id, key)| *id == 1
         && key.spec_id() == 1
@@ -209,9 +209,6 @@ fn recovery_restores_the_spec_history_and_continues_sequences_per_spec() {
     assert!(notifications(&mut restored).contains(&Notification::Ready {
         deleted_incomplete_segments: 0,
         deleted_superseded_segments: 0,
-        expiry_candidate_partitions: 0,
-        expiry_candidate_segments: 0,
-        expiry_candidate_bytes: 0,
     }));
     let table = restored
         .create_table_with_partitions(

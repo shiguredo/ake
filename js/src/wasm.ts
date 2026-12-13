@@ -5,7 +5,7 @@
 
 import type { JsonColumnDefinition, JsonValueType } from "./json_types.ts";
 import { normalizePartition } from "./partition.ts";
-import { DEFAULT_PARTITION_MS, normalizeRetention } from "./retention.ts";
+import { normalizeRetention } from "./retention.ts";
 import type { RetentionOptions } from "./retention.ts";
 import type {
   ColumnData,
@@ -79,8 +79,6 @@ export type WireColumnData = ColumnData | EncodedStringColumn;
 
 /** エンジンの動作設定 */
 export interface EngineOptions {
-  /** パーティションの幅 (ミリ秒) */
-  readonly partitionMs?: number;
   /** 起動時に同時に取得した実時刻と単調時刻。省略時は現在の値を使う */
   readonly initialClock?: { readonly wallMs: number; readonly monotonicMs: number };
   /** ストアやテーブルごとの保持期間。省略するとドロップしない */
@@ -153,8 +151,6 @@ export type Notification =
       readonly deletedIncompleteSegments: number;
       /** 削除を依頼した、まとめたセグメントに置き換え済みのセグメントの数 */
       readonly deletedSupersededSegments: number;
-      /** 起動時刻では期限を過ぎているが、起動後の猶予中は残すデータの概要 */
-      readonly startupExpiryCandidates: StartupExpiryCandidates;
     }
   | { readonly kind: "recoveryFailed"; readonly reason: string }
   | {
@@ -195,6 +191,8 @@ export type Notification =
       readonly kind: "partitionDropped";
       readonly table: string;
       readonly partitionStartMs: number;
+      /** パーティションの終了時刻 (次のウィンドウの開始時刻)。単位はエポックミリ秒 */
+      readonly partitionEndMs: number;
       readonly segments: number;
       readonly bytes: bigint;
     }
@@ -202,6 +200,8 @@ export type Notification =
       readonly kind: "partitionDropFailed";
       readonly table: string;
       readonly partitionStartMs: number;
+      /** パーティションの終了時刻 (次のウィンドウの開始時刻)。単位はエポックミリ秒 */
+      readonly partitionEndMs: number;
       readonly segments: number;
       readonly bytes: bigint;
     };
@@ -212,11 +212,14 @@ export interface SegmentInfo {
   readonly path: string;
   /** セグメントが属するテーブルの名前 */
   readonly table: string;
-  /** パーティションの幅 (ミリ秒) */
-  readonly partitionMs: number;
-  /** パーティションの開始時刻 (エポックミリ秒)。時間 transform ではない場合は 0 になる */
+  /**
+   * 時間 transform のウィンドウの開始時刻 (エポックミリ秒)
+   *
+   * 時間 transform のフィールドを持たないパーティションでは 0 になる。パーティションの幅は
+   * テーブルの partition spec の時間 transform から決まるため、ここには持たない。
+   */
   readonly partitionStartMs: number;
-  /** 単一フィールドの時間 transform のパーティションかどうか */
+  /** 時間 transform のコンポーネントを持つパーティションかどうか */
   readonly partitionIsTime: boolean;
   /** パーティションのディレクトリ名。型付きのコンポーネントを `.` で結合した名前である */
   readonly partitionName: string;
@@ -412,8 +415,7 @@ export class AkeEngine {
     options: EngineOptions,
     onPanic: (message: string) => void,
   ): Promise<AkeEngine> {
-    const partitionMs = options.partitionMs ?? DEFAULT_PARTITION_MS;
-    const retention = normalizeRetention(options.retention, partitionMs);
+    const retention = normalizeRetention(options.retention);
     const tables = Object.entries(retention?.tableMaxAgeMs ?? {});
     await instantiate(wasm);
     // High Resolution Time Level 3 §2.1 の単調時計を実時刻と同じ実行環境で取得する。
@@ -430,7 +432,6 @@ export class AkeEngine {
           options.compactionMinSegments,
           COMPRESSION_CODECS[options.compression],
           options.statistics,
-          partitionMs,
           clock.wallMs,
           clock.monotonicMs,
           tables.map(([name]) => name),
@@ -726,11 +727,6 @@ export class AkeEngine {
             kind: "ready",
             deletedIncompleteSegments: engine.notificationDeletedSegments(),
             deletedSupersededSegments: engine.notificationSupersededSegments(),
-            startupExpiryCandidates: {
-              partitions: engine.notificationExpiryCandidatePartitions(),
-              segments: engine.notificationExpiryCandidateSegments(),
-              bytes: engine.notificationExpiryCandidateBytes(),
-            },
           };
         }
         case NotificationKind.RecoveryFailed: {
@@ -779,6 +775,7 @@ export class AkeEngine {
             kind: "partitionDropped",
             table: engine.notificationPartitionTable(),
             partitionStartMs: engine.notificationPartitionStartMs(),
+            partitionEndMs: engine.notificationPartitionEndMs(),
             segments: engine.notificationPartitionSegments(),
             bytes: engine.notificationPartitionBytes(),
           };
@@ -788,6 +785,7 @@ export class AkeEngine {
             kind: "partitionDropFailed",
             table: engine.notificationPartitionTable(),
             partitionStartMs: engine.notificationPartitionStartMs(),
+            partitionEndMs: engine.notificationPartitionEndMs(),
             segments: engine.notificationPartitionSegments(),
             bytes: engine.notificationPartitionBytes(),
           };
@@ -815,7 +813,6 @@ export class AkeEngine {
         segments.push({
           path,
           table: engine.segmentTable(index),
-          partitionMs: engine.segmentPartitionMs(index),
           partitionStartMs: engine.segmentPartitionStartMs(index),
           partitionIsTime: engine.segmentPartitionIsTime(index),
           partitionName,
@@ -898,6 +895,23 @@ export class AkeEngine {
   /** 完了していない書き込みの合計バイト数を返す */
   pendingIoBytes(): number {
     return call(() => this.#engine.pendingIoBytes());
+  }
+
+  /**
+   * 起動した実時刻の上で期限切れに見えるパーティションの概要を返す
+   *
+   * パーティションの終了時刻はテーブルの partition spec の時間 transform から決まるため、
+   * テーブルを登録した分だけを数える。
+   */
+  startupExpiryCandidates(): StartupExpiryCandidates {
+    return call(() => {
+      const engine = this.#engine;
+      return {
+        partitions: engine.startupExpiryCandidatePartitions(),
+        segments: engine.startupExpiryCandidateSegments(),
+        bytes: engine.startupExpiryCandidateBytes(),
+      };
+    });
   }
 
   /** 組み立て中のバッチにカラムを 1 つ追加する */

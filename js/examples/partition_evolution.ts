@@ -17,8 +17,6 @@ const DEMO_DIRECTORY = "ake-example-partition-evolution";
 const DEMO_TABLE = "evolved_events";
 
 /** デモ用のパーティションの幅 (ミリ秒) */
-const DEMO_PARTITION_MS = 60_000;
-
 /** デモの結果の 1 行 */
 export interface PartitionEvolutionRow {
   /** パーティションのディレクトリ名 */
@@ -51,7 +49,6 @@ export async function runPartitionEvolutionDemo(): Promise<readonly PartitionEvo
   await removeDemoDirectory();
   const store = await Store.open({
     directory: DEMO_DIRECTORY,
-    partitionMs: DEMO_PARTITION_MS,
     autoCommitIntervalMs: 0,
     autoCompactMinSegments: 0,
   });

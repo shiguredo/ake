@@ -14,21 +14,15 @@ pub enum Error {
         /// 拒否した名前。
         name: String,
     },
-    /// パーティションの幅が 0 である。
-    InvalidPartitionMs,
-    /// パーティションの幅が、標準の時間 transform の単位に合わない。
-    InvalidPartitionWidth {
-        /// 設定されたパーティションの幅 (ミリ秒)。
-        partition_ms: u64,
-        /// 単位の幅 (ミリ秒)。
-        unit_ms: u64,
-    },
-    /// 保持期間がパーティションの幅より短い。
-    RetentionShorterThanPartition {
+    /// 保持期間が、テーブルの時間 transform のウィンドウの幅より短い。
+    ///
+    /// 時間 transform のウィンドウの幅は変換ごとに違い、月は 28 日から 31 日まで変わる。
+    /// そのため、ストア全体の設定だけでは検証できず、テーブルの作成と復旧のときに検証する。
+    RetentionShorterThanPartitionUnit {
         /// 設定された保持期間 (ミリ秒)。
         max_age_ms: u64,
-        /// パーティションの幅 (ミリ秒)。
-        partition_ms: u64,
+        /// ウィンドウの最小の幅 (ミリ秒)。
+        unit_ms: u64,
     },
     /// テーブルごとの保持期間が、ストア全体の保持期間より長い。
     TableRetentionExceedsStore {
@@ -90,15 +84,17 @@ pub enum Error {
         /// 連番を使い切ったテーブルの ID。
         table: TableId,
     },
-    /// 追記先に指定したパーティションの開始時刻が、パーティションの幅に整列していない。
+    /// 追記先に指定したパーティションの開始時刻が、時間 transform のウィンドウの開始時刻に
+    /// 一致しない。
     ///
-    /// 復旧は整列したパーティションのパスだけを受け付けるため、このようなパーティションへ
-    /// 書くと、次に起動したときに復旧に失敗する。追加しようとしたバッチは取り込まれていない。
+    /// 復旧は spec の時間 transform のウィンドウに整列したパーティションのパスだけを受け付け
+    /// るため、このようなパーティションへ書くと、次に起動したときに復旧に失敗する。追加
+    /// しようとしたバッチは取り込まれていない。
     UnalignedPartition {
         /// 追記先に指定したパーティションの開始時刻 (エポックミリ秒)。
         partition_start_ms: u64,
-        /// 設定されたパーティションの幅 (ミリ秒)。
-        partition_ms: u64,
+        /// テーブルの時間 transform の名前。
+        transform: String,
     },
     /// 期限切れで削除待ちの、または削除を依頼中のパーティションへ行を追加しようとした。
     ///
@@ -132,30 +128,6 @@ pub enum Error {
     /// identity transform は Int64 か String のカラムだけを扱う。
     PartitionSourceNotIdentityType {
         /// ソースに指定したカラムの名前。
-        name: String,
-    },
-    /// identity transform のパーティションを、保持期間つきのストアで作ろうとした。
-    ///
-    /// identity transform のパーティションは受け付けた時刻を持たないため、期限切れにできない。
-    IdentityPartitionWithRetention {
-        /// 作ろうとしたテーブルの名前。
-        name: String,
-    },
-    /// identity 以外の値 transform のパーティションを、保持期間つきのストアで作ろうとした。
-    ///
-    /// bucket / void のパーティションは受け付けた時刻を持たないため、期限切れにできない。
-    ValuePartitionWithRetention {
-        /// 作ろうとしたテーブルの名前。
-        name: String,
-        /// 作ろうとしたパーティションの transform の名前。
-        transform: String,
-    },
-    /// 複数フィールドのパーティションを、保持期間つきのストアで作ろうとした。
-    ///
-    /// 期限はパーティションの開始時刻だけで決まるため、複数フィールドの spec には
-    /// リテンションを適用できない。
-    CompositePartitionWithRetention {
-        /// 作ろうとしたテーブルの名前。
         name: String,
     },
     /// 値 transform のテーブルに、追記先の時間パーティションを明示した。
@@ -256,22 +228,12 @@ impl core::fmt::Display for Error {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             Error::InvalidName { name } => write!(f, "invalid name: name={name:?}"),
-            Error::InvalidPartitionMs => {
-                write!(f, "partition_ms must be greater than zero")
-            }
-            Error::InvalidPartitionWidth {
-                partition_ms,
+            Error::RetentionShorterThanPartitionUnit {
+                max_age_ms,
                 unit_ms,
             } => write!(
                 f,
-                "partition_ms must divide the partition unit: partition_ms={partition_ms}, unit_ms={unit_ms}"
-            ),
-            Error::RetentionShorterThanPartition {
-                max_age_ms,
-                partition_ms,
-            } => write!(
-                f,
-                "retention max_age_ms must be greater than or equal to partition_ms: max_age_ms={max_age_ms}, partition_ms={partition_ms}"
+                "retention max_age_ms must be greater than or equal to the partition unit: max_age_ms={max_age_ms}, unit_ms={unit_ms}"
             ),
             Error::TableRetentionExceedsStore {
                 max_age_ms,
@@ -306,10 +268,10 @@ impl core::fmt::Display for Error {
             }
             Error::UnalignedPartition {
                 partition_start_ms,
-                partition_ms,
+                transform,
             } => write!(
                 f,
-                "partition start is not aligned to the partition width: partition_start_ms={partition_start_ms}, partition_ms={partition_ms}"
+                "partition start is not aligned to the time transform window: partition_start_ms={partition_start_ms}, transform={transform}"
             ),
             Error::PartitionBeingDropped {
                 table,
@@ -331,18 +293,6 @@ impl core::fmt::Display for Error {
             Error::PartitionSourceNotIdentityType { name } => write!(
                 f,
                 "partition source column must be int64 or string for the identity transform: name={name:?}"
-            ),
-            Error::IdentityPartitionWithRetention { name } => write!(
-                f,
-                "identity partition cannot be combined with retention: name={name:?}"
-            ),
-            Error::ValuePartitionWithRetention { name, transform } => write!(
-                f,
-                "value partition cannot be combined with retention: name={name:?}, transform={transform}"
-            ),
-            Error::CompositePartitionWithRetention { name } => write!(
-                f,
-                "composite partition cannot be combined with retention: name={name:?}"
             ),
             Error::ExplicitPartitionNotSupported { table } => write!(
                 f,

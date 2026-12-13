@@ -19,7 +19,7 @@ import {
 } from "./partition.ts";
 import { readStorageStatus, requestPersistence } from "./persistence.ts";
 import type { StorageStatus } from "./persistence.ts";
-import { DEFAULT_PARTITION_MS, normalizeRetention } from "./retention.ts";
+import { normalizeRetention } from "./retention.ts";
 import type { RetentionOptions } from "./retention.ts";
 import {
   defaultsOf,
@@ -75,7 +75,7 @@ function segmentPartitionKey(segment: WorkerSegmentInfo): string {
   return segment.partitionName;
 }
 
-/** セグメントが単一フィールドの時間 transform のパーティションに属するかを返す */
+/** セグメントが時間 transform のコンポーネントを持つパーティションに属するかを返す */
 export function isTimePartitionSegment(segment: SegmentInfo): boolean {
   return segment.partitionIsTime;
 }
@@ -139,20 +139,12 @@ export interface StoreOptions {
   /** OPFS の直下に作る、ストアのディレクトリの名前 */
   readonly directory: string;
   /**
-   * パーティションの幅 (ミリ秒)
-   *
-   * 既定値は 3,600,000 (1 時間) である。パスには幅が入らないため、復旧では保存済みの
-   * パーティションの開始時刻がこの幅の倍数であることを確かめる。既存のデータの区切りと
-   * 食い違う幅を指定するとリテンションの単位が変わるため、ストアを作った後に変えないこと。
-   * 同じストアを開くタブは、すべて同じ値を指定する。
-   */
-  readonly partitionMs?: number;
-  /**
    * ストア全体とテーブルごとの保持期間
    *
-   * 保持期間は `partitionMs` 以上で指定する。省略して開くと、すでに起動したストアの
-   * 設定を引き継ぐ。新しく起動する場合はドロップしない。`false` はリテンションなしを
-   * 明示する。
+   * 保持期間は、テーブルの時間 transform のウィンドウの幅以上でなければならない。時間の
+   * 単位はテーブルごとに違うため、この検証はテーブルの登録と復旧のときにエンジンが行う。
+   * 省略して開くと、すでに起動したストアの設定を引き継ぐ。新しく起動する場合はドロップ
+   * しない。`false` はリテンションなしを明示する。
    */
   readonly retention?: RetentionOptions | false;
 }
@@ -183,6 +175,13 @@ export interface StoreInternalOptions {
    */
   readonly keepSupersededSegments?: boolean;
   /**
+   * テスト専用: エンジンを起動する実時刻をずらすミリ秒
+   *
+   * 過去に書いたデータを作るために、E2E テストだけが使う。ストアを起動するときにだけ
+   * 効く。配布エントリには含めない。
+   */
+  readonly initialWallOffsetMs?: number;
+  /**
    * Iceberg の設定を表す文字列
    *
    * カタログの名前、保持するスナップショットの数、正規化した保持期間を JSON にしたもので
@@ -211,6 +210,46 @@ export function openConfiguredStore(
   return openStoreWithOptions(options, internal);
 }
 
+/** テスト専用の内部操作 */
+export interface StoreInternalOperations {
+  /**
+   * ストアの時計を進める
+   *
+   * 実時間を待たずに、パーティションの切り替えと保持期間によるドロップを進める。配布
+   * エントリには含めない。
+   */
+  readonly advanceClock: (ms: number) => Promise<void>;
+}
+
+/** ストアごとのテスト専用の内部操作。Iceberg のストアも登録する */
+const internalOperationsOf = new WeakMap<object, StoreInternalOperations>();
+
+/**
+ * テスト専用の内部操作を返す
+ *
+ * 配布エントリには含めない。E2E テストで、実時間を待たずに時間を進めるためにだけ使う。
+ */
+export function storeInternalOperations(store: object): StoreInternalOperations {
+  const operations = internalOperationsOf.get(store);
+  if (operations === undefined) {
+    throw new Error("store has no internal operations");
+  }
+  return operations;
+}
+
+/**
+ * テスト専用の内部操作を登録する
+ *
+ * 配布エントリには含めない。Iceberg のストアのように、別のストアを包むクラスが、包んだ
+ * ストアの内部操作をそのまま使えるようにするためにだけ使う。
+ */
+export function registerStoreInternalOperations(
+  store: object,
+  operations: StoreInternalOperations,
+): void {
+  internalOperationsOf.set(store, operations);
+}
+
 /** 確定済みのセグメント */
 export interface SegmentInfo {
   /** 同じストアを開いている間、セグメントを識別する ID */
@@ -219,11 +258,13 @@ export interface SegmentInfo {
   readonly path: string;
   /** セグメントが属するテーブルの名前 */
   readonly table: string;
-  /** セグメントが属するパーティションの幅 (ミリ秒) */
-  readonly partitionMs: number;
-  /** セグメントが属するパーティションの開始時刻 (エポックミリ秒)。時間 transform ではない場合は 0 */
+  /**
+   * セグメントが属するパーティションの、時間 transform のウィンドウの開始時刻 (エポックミリ秒)
+   *
+   * 時間 transform のフィールドを持たないパーティションでは 0 になる。
+   */
   readonly partitionStartMs: number;
-  /** 単一フィールドの時間 transform のパーティションに属するかどうか */
+  /** 時間 transform のコンポーネントを持つパーティションに属するかどうか */
   readonly partitionIsTime: boolean;
   /** パーティションのディレクトリ名。複数フィールドでは `.` で結合した名前である */
   readonly partitionName: string;
@@ -435,7 +476,7 @@ export class Store {
 
   /** ストアを検証し、ワーカーとの接続を開始する */
   static async #open(options: StoreOptions, internal: StoreInternalOptions): Promise<Store> {
-    const { directory, partitionMs: requestedPartitionMs, retention: requestedRetention } = options;
+    const { directory, retention: requestedRetention } = options;
     validateName("directory", directory);
     // 旧版の設定は、黙って無視せずに移行先を案内する。無視すると、指定したつもりの
     // 設定が効かないまま書き込みが続くためである
@@ -462,8 +503,7 @@ export class Store {
         throw new TypeError(`unknown store option: name=${key}, ${migrationOf(key)}`);
       }
     }
-    const partitionMs = requestedPartitionMs ?? DEFAULT_PARTITION_MS;
-    const retention = normalizeRetention(requestedRetention, partitionMs);
+    const retention = normalizeRetention(requestedRetention);
     if (internal.persist ?? true) {
       await requestPersistence();
     }
@@ -486,6 +526,7 @@ export class Store {
         // ワーカーは自分のスクリプトの場所しか知らないため、絶対 URL にして渡す
         wasmUrl: new URL(wasmUrl, import.meta.url).href,
         tickIntervalMs: internal.tickIntervalMs ?? SECOND_MS,
+        initialWallOffsetMs: internal.initialWallOffsetMs ?? 0,
         clientLock,
         retention: requestedRetention === undefined ? undefined : (retention ?? false),
         options: {
@@ -497,13 +538,22 @@ export class Store {
           compactionMinSegments: internal.compactionMinSegments ?? 12,
           compression: internal.compression ?? "zstd",
           statistics: internal.statistics ?? true,
-          partitionMs,
         },
       });
       if (opened?.kind !== "opened" || opened.protocolVersion !== WORKER_PROTOCOL_VERSION) {
         throw new Error("incompatible store worker: reload the application with matching assets");
       }
-      store.#startupExpiryCandidates = Object.freeze(opened.startupExpiryCandidates);
+      const openedStore = store;
+      openedStore.#startupExpiryCandidates = Object.freeze(opened.startupExpiryCandidates);
+      internalOperationsOf.set(openedStore, {
+        advanceClock: async (ms) => {
+          const value = await openedStore.#request({ type: "advanceClock", ms });
+          if (value.kind !== "done") {
+            throw new Error(`unexpected response: expected done, actual=${value.kind}`);
+          }
+          openedStore.#ensureOpen();
+        },
+      });
       if (opened.retention !== undefined) {
         if (opened.retention.tableMaxAgeMs !== undefined) {
           Object.freeze(opened.retention.tableMaxAgeMs);
@@ -546,7 +596,12 @@ export class Store {
     return this.#droppedRows;
   }
 
-  /** このエンジンの起動時に期限切れに見えたデータの概要。起動後のドロップでは更新しない */
+  /**
+   * このエンジンの起動時に期限切れに見えたデータの概要
+   *
+   * パーティションの終了時刻はテーブルの partition spec から決まるため、テーブルを登録する
+   * たびに、そのテーブルの分が加わる。起動後のドロップでは更新しない。
+   */
   get startupExpiryCandidates(): StartupExpiryCandidates {
     return this.#startupExpiryCandidates;
   }
@@ -787,6 +842,10 @@ export class Store {
     if (result.kind !== "done") {
       throw new Error(`unexpected response: expected done, actual=${result.kind}`);
     }
+    if (result.startupExpiryCandidates !== undefined) {
+      // テーブルの spec が分かったため、期限切れに見えるパーティションの概要を更新する
+      this.#startupExpiryCandidates = Object.freeze(result.startupExpiryCandidates);
+    }
     this.#ensureOpen();
   }
 
@@ -1010,7 +1069,6 @@ export class Store {
           id: `${segment.table}/${partition}/${segment.sequence}-${segment.lastSequence}`,
           path: segment.path,
           table: segment.table,
-          partitionMs: segment.partitionMs,
           partitionStartMs: segment.partitionStartMs,
           partitionIsTime: segment.partitionIsTime,
           partitionName: segment.partitionName,

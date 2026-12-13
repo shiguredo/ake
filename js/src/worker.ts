@@ -17,6 +17,7 @@ import {
   tableDefinitionOf,
 } from "./messages.ts";
 import type {
+  AdvanceClockRequest,
   AlterPartitionRequest,
   AppendJsonRequest,
   DeleteFilesRequest,
@@ -32,7 +33,6 @@ import type {
   WorkerResponse,
 } from "./messages.ts";
 import { isSamePartitionDefinition } from "./partition.ts";
-import { DEFAULT_PARTITION_MS } from "./retention.ts";
 import type { RetentionOptions } from "./retention.ts";
 import type { FieldDefinition, PartitionDefinition } from "./schema.ts";
 import { parseSealedSegmentPath } from "./segment_path.ts";
@@ -84,6 +84,12 @@ interface OpenStore {
   icebergCatalogName: string | undefined;
   /** エンジンを起動したときの実時刻と単調時計。メンテナンスも同じ起点を使う */
   readonly clock: { readonly wallMs: number; readonly monotonicMs: number };
+  /**
+   * テスト用に進めた、単調時計のずれ (ミリ秒)
+   *
+   * 0 の場合は実時間の単調時計を使う。E2E テストだけが進める。
+   */
+  readonly clockOffset: { ms: number };
   /** エンジンへ時刻を通知するタイマーの ID */
   readonly timer: ReturnType<typeof setInterval>;
   /** ポートごとの、完了の応答を待つコミット */
@@ -154,7 +160,6 @@ async function start(
     }
   }
   const clients = new Map<MessagePort, Set<Promise<void>>>();
-  const partitionMs = options.partitionMs ?? DEFAULT_PARTITION_MS;
   // ファイルの削除は、スナップショットの読み取りロックと排他にする。読み取り中に
   // OPFS のファイルが消えて、登録済みの File が読めなくなるのを防ぐ
   const snapshotLock = snapshotLockName(request.directory);
@@ -164,8 +169,10 @@ async function start(
   // 後から接続するタブでも、ここで設定した値と一致させる。
   // 実時刻と単調時計は、同じ時点で一度だけ取得する。保守で期限切れを判定するときも、
   // エンジンがデータへ付ける時刻と同じ起点を使う
-  const wallMs = Date.now();
+  const wallMs = Date.now() + request.initialWallOffsetMs;
   const monotonicMs = Math.floor(performance.now());
+  // テスト用に時計を進めるための、単調時計のずれ
+  const clockOffset = { ms: 0 };
   const engineOptions: EngineOptions = {
     ...options,
     initialClock: { wallMs, monotonicMs },
@@ -199,7 +206,7 @@ async function start(
             table: dropped.table,
             segments: dropped.segments,
             bytes: dropped.bytes,
-            droppedBeforeMs: dropped.partitionStartMs + partitionMs,
+            droppedBeforeMs: dropped.partitionEndMs,
           });
         }
       },
@@ -210,17 +217,17 @@ async function start(
             table: failed.table,
             segments: failed.segments,
             bytes: failed.bytes,
-            droppedBeforeMs: failed.partitionStartMs + partitionMs,
+            droppedBeforeMs: failed.partitionEndMs,
           });
         }
       },
     },
     deleteGuard,
   );
-  // エンジンの起動時と同じワーカーにある単調時計を使う
+  // エンジンの起動時と同じワーカーにある単調時計を使う。テスト用のずれを加える
   const timer = setInterval(() => {
     try {
-      runner.tick(performance.now());
+      runner.tick(performance.now() + clockOffset.ms);
     } catch (error) {
       clearInterval(timer);
       // 継続できないときは、開いているタブの操作に失敗理由を返す
@@ -240,6 +247,7 @@ async function start(
     icebergSettings: request.icebergSettings,
     icebergCatalogName: request.icebergCatalogName,
     clock: { wallMs, monotonicMs },
+    clockOffset,
     timer,
     clients,
     tables: new Map(),
@@ -336,6 +344,25 @@ function watchClient(port: MessagePort, clientLock: string): void {
   };
   // タブがいなくなるまで完了しないため、完了は待たない。失敗は watch の中で処理している
   void watch();
+}
+
+/**
+ * テスト用に時計を進める
+ *
+ * エンジンの単調時計を進め、パーティションの切り替えと保持期間によるドロップを進める。
+ * 公開 API には出さず、E2E テストからだけ使う。
+ */
+async function advanceClock(
+  current: OpenStore,
+  request: AdvanceClockRequest,
+): Promise<ResultValue> {
+  if (!Number.isSafeInteger(request.ms) || request.ms < 0) {
+    throw new RangeError(`invalid clock advance: expected a non-negative safe integer`);
+  }
+  current.clockOffset.ms += request.ms;
+  current.runner.tick(performance.now() + current.clockOffset.ms);
+  await current.runner.pump();
+  return { kind: "done" };
 }
 
 /** ストアを開く。エンジンが起動済みであれば、それを共有する */
@@ -490,7 +517,11 @@ function alterPartition(current: OpenStore, request: AlterPartitionRequest): num
 function append(port: MessagePort, request: AppendRequest): void {
   try {
     const current = openStore(port);
-    const status = current.runner.append(request.table, request.columns, performance.now());
+    const status = current.runner.append(
+      request.table,
+      request.columns,
+      performance.now() + current.clockOffset.ms,
+    );
     if (status === "backpressure") {
       respond(port, {
         type: "dropped",
@@ -522,7 +553,7 @@ function appendJson(port: MessagePort, request: AppendJsonRequest): void {
       request.table,
       request.data,
       request.lengths,
-      performance.now(),
+      performance.now() + current.clockOffset.ms,
     );
     for (const rejected of result.rejected) {
       respond(port, { type: "dropped", table: request.table, rows: 1, reason: rejected.reason });
@@ -577,7 +608,7 @@ function handle(
   port: MessagePort,
   request: Extract<
     WorkerRequest,
-    { type: "open" | "createTable" | "createJsonTable" | "snapshot" }
+    { type: "open" | "createTable" | "createJsonTable" | "snapshot" | "advanceClock" }
   >,
 ): ResultValue | Promise<ResultValue> {
   switch (request.type) {
@@ -586,11 +617,19 @@ function handle(
     }
     case "createTable":
     case "createJsonTable": {
-      createTable(openStore(port), request);
-      return { kind: "done" };
+      const current = openStore(port);
+      createTable(current, request);
+      // 期限切れに見えるパーティションの概要は、テーブルの spec が分かってから数える
+      return {
+        kind: "done",
+        startupExpiryCandidates: current.runner.startupExpiryCandidates(),
+      };
     }
     case "snapshot": {
       return { kind: "snapshot", segments: openStore(port).runner.segments() };
+    }
+    case "advanceClock": {
+      return advanceClock(openStore(port), request);
     }
   }
 }
@@ -710,8 +749,9 @@ async function deleteFiles(port: MessagePort, request: DeleteFilesRequest): Prom
 function maintenanceClock(current: OpenStore): MaintenanceClock {
   return {
     wallMs: current.clock.wallMs,
-    // エンジンへ渡す単調時計の値はミリ秒未満を切り捨てるため、経過も同じ丸めで求める
-    elapsedMs: Math.floor(performance.now()) - current.clock.monotonicMs,
+    // エンジンへ渡す単調時計の値はミリ秒未満を切り捨てるため、経過も同じ丸めで求める。
+    // テスト用に時計を進めた分も含める
+    elapsedMs: Math.floor(performance.now()) + current.clockOffset.ms - current.clock.monotonicMs,
   };
 }
 
@@ -861,7 +901,8 @@ async function dispatch(port: MessagePort, request: WorkerRequest): Promise<void
       case "open":
       case "createTable":
       case "createJsonTable":
-      case "snapshot": {
+      case "snapshot":
+      case "advanceClock": {
         await reply(port, request.id, () => handle(port, request));
         break;
       }

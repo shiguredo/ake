@@ -16,8 +16,6 @@ const DEMO_DIRECTORY = "ake-example-string-identity";
 const DEMO_TABLE = "events";
 
 /** デモ用のパーティションの幅 (ミリ秒)。値 transform では幅を使わない */
-const DEMO_PARTITION_MS = 60_000;
-
 /**
  * デモで追加する値
  *
@@ -56,7 +54,6 @@ export async function runStringIdentityDemo(): Promise<readonly StringIdentityRo
   await removeDemoDirectory();
   const store = await Store.open({
     directory: DEMO_DIRECTORY,
-    partitionMs: DEMO_PARTITION_MS,
     autoCommitIntervalMs: 0,
     autoCompactMinSegments: 0,
   });

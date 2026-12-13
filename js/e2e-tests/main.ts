@@ -17,6 +17,7 @@ import type {
   Table,
 } from "@shiguredo/ake";
 
+import { storeInternalOperations } from "../src/store.ts";
 import type {
   AkeTestApi,
   HeldSnapshotRead,
@@ -121,13 +122,6 @@ let droppedRows = 0;
 
 /** 期限切れで削除したパーティションの一覧 */
 let retentionDrops: RetentionDropSummary[] = [];
-
-/** 起動時に期限切れに見えるが、猶予中で残っているデータの概要 */
-let startupExpiryCandidatesState: StartupExpiryCandidatesSummary = {
-  partitions: 0,
-  segments: 0,
-  bytes: "0",
-};
 
 /** 低レベル API のエンジン */
 let lowLevelRunner: EngineRunner | undefined;
@@ -322,7 +316,6 @@ function quote(text: string): string {
 function summarize(segment: SegmentInfo): SegmentSummary {
   return {
     table: segment.table,
-    partitionMs: segment.partitionMs.toString(),
     partitionStartMs: segment.partitionStartMs.toString(),
     sequence: segment.sequence.toString(),
     bytes: segment.bytes.toString(),
@@ -545,7 +538,6 @@ async function openLowLevel(options: LowLevelOptions): Promise<void> {
     compactionMinSegments: 12,
     compression: "zstd",
     statistics: true,
-    partitionMs: options.partitionMs,
     // exactOptionalPropertyTypes のため、指定がある場合だけ渡す
     ...(options.initialClock === undefined ? {} : { initialClock: options.initialClock }),
     ...(options.retention === undefined ? {} : { retention: options.retention }),
@@ -630,7 +622,6 @@ function snapshotLowLevel(): readonly LowLevelSegment[] {
     .map((segment) => ({
       path: segment.path,
       table: segment.table,
-      partitionMs: segment.partitionMs.toString(),
       partitionStartMs: segment.partitionStartMs.toString(),
       sequence: segment.sequence.toString(),
       bytes: segment.bytes.toString(),
@@ -675,11 +666,6 @@ const api: AkeTestApi = {
     }
     retentionDrops = [];
     const opened = await openConfiguredStore(options);
-    startupExpiryCandidatesState = {
-      partitions: opened.startupExpiryCandidates.partitions,
-      segments: opened.startupExpiryCandidates.segments,
-      bytes: opened.startupExpiryCandidates.bytes.toString(),
-    };
     opened.onDropped = (dropped: DroppedRows): void => {
       droppedRows += dropped.rows;
       droppedReasons.push(dropped.reason);
@@ -870,7 +856,18 @@ const api: AkeTestApi = {
   },
 
   startupExpiryCandidates(): StartupExpiryCandidatesSummary {
-    return startupExpiryCandidatesState;
+    // 期限切れに見えるパーティションの概要は、テーブルの登録で増えるため、呼ばれた時点の
+    // ストアの値を使う
+    const candidates = requireStore().startupExpiryCandidates;
+    return {
+      partitions: candidates.partitions,
+      segments: candidates.segments,
+      bytes: candidates.bytes.toString(),
+    };
+  },
+
+  async advanceClock(ms: number): Promise<void> {
+    await storeInternalOperations(requireStore()).advanceClock(ms);
   },
 
   async queryParquetFiles(options: QueryParquetFilesOptions): Promise<QueryRow[]> {

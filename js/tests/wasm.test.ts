@@ -12,7 +12,6 @@ import type { EngineOptions } from "../src/wasm.ts";
 
 /** テストで使うエンジンの設定。時間やサイズによる書き出しが起きないよう、十分に大きくする */
 const OPTIONS: EngineOptions = {
-  partitionMs: 3_600_000,
   initialClock: { wallMs: 0, monotonicMs: 0 },
   rowGroupTargetBytes: 1024 * 1024,
   rowGroupIntervalMs: 60_000,
@@ -58,7 +57,12 @@ test("書き込み中のファイルの作成の失敗は、セグメントの�
     kind: "ready",
     deletedIncompleteSegments: 0,
     deletedSupersededSegments: 0,
-    startupExpiryCandidates: { partitions: 0, segments: 0, bytes: 0n },
+  });
+  // 期限切れに見えるパーティションの概要は、テーブルを登録した分だけを数える
+  assert.deepEqual(engine.startupExpiryCandidates(), {
+    partitions: 0,
+    segments: 0,
+    bytes: 0n,
   });
 
   const table = engine.createTable("audio", [{ name: "level", type: "int32", nullable: false }]);

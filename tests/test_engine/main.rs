@@ -18,7 +18,7 @@ mod value_transforms;
 mod memory_storage;
 
 use ake::action::Action;
-use ake::config::{EngineConfig, Retention};
+use ake::config::EngineConfig;
 use ake::engine::Engine;
 use ake::error::Error;
 use ake::event::{Event, FileEntry};
@@ -49,9 +49,6 @@ fn ready_engine(config: EngineConfig) -> (Engine, MemoryStorage) {
         Some(Notification::Ready {
             deleted_incomplete_segments: 0,
             deleted_superseded_segments: 0,
-            expiry_candidate_partitions: 0,
-            expiry_candidate_segments: 0,
-            expiry_candidate_bytes: 0,
         })
     );
     (engine, storage)
@@ -101,9 +98,6 @@ fn engine_is_not_ready_until_recovery_completes() {
         vec![Notification::Ready {
             deleted_incomplete_segments: 0,
             deleted_superseded_segments: 0,
-            expiry_candidate_partitions: 0,
-            expiry_candidate_segments: 0,
-            expiry_candidate_bytes: 0,
         }]
     );
     engine
@@ -148,9 +142,6 @@ fn list_result_must_carry_entries() {
         vec![Notification::Ready {
             deleted_incomplete_segments: 0,
             deleted_superseded_segments: 0,
-            expiry_candidate_partitions: 0,
-            expiry_candidate_segments: 0,
-            expiry_candidate_bytes: 0,
         }]
     );
 }
@@ -301,7 +292,6 @@ fn commit_publishes_segment_step_by_step() {
     };
     assert_eq!(segment.path, published);
     assert_eq!(segment.table, "clock");
-    assert_eq!(segment.partition_ms, 3_600_000);
     assert_eq!(segment.partition_start_ms(), Some(0));
     assert_eq!(segment.sequence, 0);
     assert_eq!(segment.num_rows, Some(10));
@@ -412,7 +402,6 @@ fn segment_failure_before_commit_fails_next_commit() {
 #[test]
 fn old_partition_failure_does_not_stall_a_new_partition_commit() {
     let mut config = EngineConfig::new();
-    config.partition_ms = 1_000;
     config.initial_wall_ms = 0;
     let (mut engine, mut storage) = ready_engine(config);
     let table = engine.create_table("clock", schema()).expect("作成できる");
@@ -427,9 +416,11 @@ fn old_partition_failure_does_not_stall_a_new_partition_commit() {
 
     // パーティションを切り替え、同じ連番 0 のセグメントを新しいパーティションで開く
     engine
-        .handle_event(Event::Tick { now_ms: 1_000 })
+        .handle_event(Event::Tick { now_ms: 3_600_000 })
         .expect("ティックを受け付けられる");
-    engine.append(table, &batch(2), 1_000).expect("追加できる");
+    engine
+        .append(table, &batch(2), 3_600_000)
+        .expect("追加できる");
 
     // 古いパーティションの書き込みを失敗させる
     engine
@@ -468,7 +459,7 @@ fn old_partition_failure_does_not_stall_a_new_partition_commit() {
     assert!(
         storage
             .files
-            .contains_key("tables/clock/p/1000/000000.parquet"),
+            .contains_key("tables/clock/p/3600000/000000.parquet"),
         "新しいパーティションのセグメントが公開されていない"
     );
 }
@@ -510,9 +501,6 @@ fn recovery_deletes_incomplete_segments_and_continues_numbering() {
         vec![Notification::Ready {
             deleted_incomplete_segments: 2,
             deleted_superseded_segments: 0,
-            expiry_candidate_partitions: 0,
-            expiry_candidate_segments: 0,
-            expiry_candidate_bytes: 0,
         }]
     );
     // 旧レイアウトではないが、形式に合わないファイルには触れない
@@ -761,9 +749,6 @@ fn exhausted_sequence_rejects_append_without_overwriting() {
         vec![Notification::Ready {
             deleted_incomplete_segments: 0,
             deleted_superseded_segments: 0,
-            expiry_candidate_partitions: 0,
-            expiry_candidate_segments: 0,
-            expiry_candidate_bytes: 0,
         }]
     );
 
@@ -848,9 +833,6 @@ fn recovery_deletes_segments_superseded_by_a_compacted_segment() {
         vec![Notification::Ready {
             deleted_incomplete_segments: 1,
             deleted_superseded_segments: 4,
-            expiry_candidate_partitions: 0,
-            expiry_candidate_segments: 0,
-            expiry_candidate_bytes: 0,
         }]
     );
     assert_eq!(
@@ -935,9 +917,6 @@ fn recovery_keeps_superseded_segments_when_configured() {
             deleted_incomplete_segments: 0,
             // 置き換え済みでも削除しない
             deleted_superseded_segments: 0,
-            expiry_candidate_partitions: 0,
-            expiry_candidate_segments: 0,
-            expiry_candidate_bytes: 0,
         }]
     );
     // 削除を依頼しないため、入力のファイルも残る
@@ -1000,9 +979,6 @@ fn run_append_scenario(owned: bool) -> (Vec<Action>, Vec<Notification>) {
         vec![Notification::Ready {
             deleted_incomplete_segments: 0,
             deleted_superseded_segments: 0,
-            expiry_candidate_partitions: 0,
-            expiry_candidate_segments: 0,
-            expiry_candidate_bytes: 0,
         }],
         "復旧が完了していない"
     );
@@ -1055,32 +1031,6 @@ fn append_owned_matches_append_in_actions_and_notifications() {
             .iter()
             .any(|action| matches!(action, Action::Rename { .. })),
         "セグメントが公開されていない"
-    );
-}
-
-#[test]
-fn zero_partition_ms_is_rejected() {
-    let mut config = EngineConfig::new();
-    config.partition_ms = 0;
-    let error = Engine::new(config).expect_err("0 幅の partition_ms は拒否する");
-    assert_eq!(error, Error::InvalidPartitionMs);
-}
-
-#[test]
-fn retention_shorter_than_partition_is_rejected() {
-    let mut config = EngineConfig::new();
-    let partition_ms = config.partition_ms;
-    config.retention = Retention {
-        max_age_ms: Some(partition_ms - 1),
-        ..Retention::default()
-    };
-    let error = Engine::new(config).expect_err("パーティションの幅より短い保持期間は拒否する");
-    assert_eq!(
-        error,
-        Error::RetentionShorterThanPartition {
-            max_age_ms: partition_ms - 1,
-            partition_ms,
-        }
     );
 }
 

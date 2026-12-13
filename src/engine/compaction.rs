@@ -32,7 +32,7 @@ use crate::parquet::encoder::ParquetEncoder;
 use crate::parquet::error::Error as ParquetError;
 use crate::parquet::reader::ParquetReader;
 use crate::parquet::schema::{DataType, Field, Schema};
-use crate::partition::PartitionKey;
+use crate::partition::{PartitionKey, PartitionSpec};
 use crate::partition_path;
 use crate::row_lineage;
 use crate::segment::SegmentInfo;
@@ -579,8 +579,23 @@ impl Engine {
         let Some(max_age_ms) = self.config.retention.max_age_ms_for(&segment.table) else {
             return false;
         };
-        // identity transform のパーティションは期限切れにならない
-        let Some(partition_start_ms) = segment.partition.time_window() else {
+        // 値 transform だけのパーティションは期限切れにならない
+        let Some(partition_start_ms) = segment.partition.time_start_ms() else {
+            return false;
+        };
+        // パーティションの幅は spec の時間 transform から決まる。spec が分からない場合は、
+        // 削除が近いとは判断せずに対象から外さない
+        let Some(table) = self.tables.iter().find(|table| table.name == segment.table) else {
+            return false;
+        };
+        let Some(transform) = table
+            .partitions
+            .get(segment.partition.spec_id())
+            .and_then(PartitionSpec::time_transform)
+        else {
+            return false;
+        };
+        let Some(partition_end_ms) = transform.time_window_end(partition_start_ms) else {
             return false;
         };
         if partition_start_ms.saturating_add(max_age_ms) > self.logical_wall_ms {
@@ -590,7 +605,9 @@ impl Engine {
             .monotonic_ms
             .saturating_sub(self.config.initial_monotonic_ms);
         let grace_remaining_ms = max_age_ms.saturating_sub(elapsed_ms);
-        grace_remaining_ms <= self.config.partition_ms
+        // 猶予が、パーティション 1 つ分の幅以内に終わるなら、まもなく削除される
+        let window_ms = partition_end_ms.saturating_sub(partition_start_ms);
+        grace_remaining_ms <= window_ms
     }
 
     /// 次の元のセグメントの読み込みを依頼する。
@@ -930,7 +947,6 @@ impl Engine {
         let segment = SegmentInfo {
             path: compacted_path(&compaction),
             table: compaction.table.clone(),
-            partition_ms: first.partition_ms,
             partition: first.partition.clone(),
             sequence,
             last_sequence,

@@ -20,7 +20,8 @@
 //! 始まらないため、接頭辞の有無で spec ID を一意に切り分けられる。
 //!
 //! パスは不透明な保存形式であり、時間 transform のパーティションの幅はパスに含めない。
-//! 幅はストアの設定 (`partition_ms`) から取る。Iceberg の読み手は manifest を使うため、
+//! 幅はテーブルの partition spec の時間 transform から取る。時間 transform の開始時刻は、
+//! そのウィンドウの開始時刻でなければならない。Iceberg の読み手は manifest を使うため、
 //! パスの形には依存しない。
 use alloc::format;
 use alloc::string::{String, ToString};
@@ -421,7 +422,8 @@ pub(crate) fn parse_segment_path(path: &str) -> Option<ParsedSegmentPath<'_>> {
 /// 復旧で見つけたパーティションキーが、テーブルの spec と矛盾しないかどうかを返す。
 ///
 /// コンポーネントの数を spec のフィールドの数と比べ、コンポーネントの種類を各フィールドの
-/// transform と比べる。食い違ったまま書き込むと、コンパクションの対象を誤ったり、
+/// transform と比べる。時間 transform のコンポーネントは、そのウィンドウの開始時刻に整列して
+/// いなければならない。食い違ったまま書き込むと、コンパクションの対象を誤ったり、
 /// パーティションの値を読み違えたりするため、復旧の時点で確かめる。
 ///
 /// ソースのカラムの型は `schema` から取る。identity transform の Int64 と String は、
@@ -439,9 +441,12 @@ pub(crate) fn partition_matches_spec(
         .iter()
         .zip(spec.fields())
         .all(|(component, field)| match (component, field.transform()) {
-            (_, transform) if transform.is_time() => {
-                matches!(component, PartitionComponent::TimeWindow(_))
+            (PartitionComponent::TimeWindow(start_ms), transform) if transform.is_time() => {
+                // 開始時刻は、その transform のウィンドウの開始時刻と一致しなければならない。
+                // 幅の違う spec のパスを受け入れると、保持期間の判定を誤る
+                transform.time_window_start(*start_ms) == Some(*start_ms)
             }
+            (_, transform) if transform.is_time() => false,
             (PartitionComponent::Identity(_), transform) if transform.is_identity() => {
                 source_type(schema, field) == Some(crate::parquet::schema::DataType::Int64)
             }
@@ -760,7 +765,7 @@ mod tests {
         let parsed = parse_segment_path(&path).expect("セグメントとして解釈できる");
         assert_eq!(parsed.partition, key);
         assert_eq!(parsed.partition.spec_id(), 1);
-        assert_eq!(parsed.partition.time_window(), Some(3_600_000));
+        assert_eq!(parsed.partition.time_start_ms(), Some(3_600_000));
 
         // 複合キーでも spec ID が付く
         let composite = PartitionKey::in_spec(

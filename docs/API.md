@@ -53,7 +53,6 @@ await snapshot.close();
 | `autoCompactMinSegments` | `number` | 自動コンパクションを始めるセグメント数の下限。0 以下で無効。既定は 12 |
 | `snapshotRetentionCount` | `number` | 現在の版を含め、テーブルごとに保持するスナップショット数の上限。正の安全な整数。既定は 2。`retention` の期限切れデータを含む過去版は、この数に達する前でも外す |
 | `retention` | `RetentionOptions \| false` | リテンションの設定。パーティションを残す期間。`maxAgeMs` は全体、`tableMaxAgeMs` はテーブルごとの設定。既定は無効 |
-| `partitionMs` | `number` | 内部のパーティションの幅 (ミリ秒)。正の安全な整数で、`3_600_000` 以下かつ `3_600_000` を割り切る値。既定は `3_600_000` (1 時間)。Iceberg の partition は `hour` transform なので、幅は 1 時間以内の区間になる。既存のストアと違う幅では開けない。同じストアを開くタブは、すべて同じ値を指定する |
 
 `retention` はデータの寿命、`snapshotRetentionCount` は Iceberg の版の保持数である。通常の利用で変更するのは `retention` だけでよい。
 
@@ -61,7 +60,7 @@ await snapshot.close();
 
 パーティションの幅は、ストアを開くときに確定する。幅はパスに含まれないが、復旧では保存済みのパーティションの開始時刻が幅の倍数であることを確かめる。既存のデータの区切りと食い違う幅を指定するとリテンションの単位が変わるため、開いた後に変えないこと。
 
-同じストアを開いているタブがある場合、エンジンの設定は最初に開いたタブのものを使う。`partitionMs`、`retention`、`snapshotRetentionCount` は、すべてのタブで同じ設定にする。変更するには、すべてのタブでストアを閉じてから開き直す。
+同じストアを開いているタブがある場合、エンジンの設定は最初に開いたタブのものを使う。`retention`、`snapshotRetentionCount` は、すべてのタブで同じ設定にする。変更するには、すべてのタブでストアを閉じてから開き直す。
 
 アプリの更新後、別の版のワーカーがストアを開いている間は、新しい版から同じストアを開けない。古いタブをすべて閉じるか更新し、排他が解放されてから開き直す。
 
@@ -147,7 +146,7 @@ for await (const row of store.readStream("events", {
 
 比較は `eq`、`lt`、`lte`、`gt`、`gte` である。値の型はカラムの型に合わせる。`int64` には `bigint` を渡す。NULL は比較に一致しないため、NULL の判定には `isNull` と `notNull` を使う。`not` は統計による絞り込みを行わない。
 
-`snapshot().records` は、テーブル名ごとの現在の `CatalogRecord` を返す。`version`、`metadataPath`、`manifestListPath`、`manifestPath`、`versionHintPath`、`versionHint`、`metadataBytes`、`manifestListBytes`、`manifestBytes`、`manifestsJson`、`manifestBytesByPath`、`dataFiles`、必要なら `deleteManifestPath`、`deleteManifestBytes`、`deleteFiles` を持つ。`manifestsJson` は manifest list のエントリーを JSON にしたもので、`manifestBytesByPath` は manifest list が参照する manifest のパスごとの内容である。partition spec の履歴があるテーブルでは、manifest が spec ごとに分かれるため、`manifestBytesByPath` にすべての spec の manifest が入る。DuckDB などへ渡す場合は、`manifestBytesByPath` のすべての manifest と `versionHintPath` を仮想 FS に登録する。`dataFiles` の各要素は、`path`、`relativePath`、`sizeInBytes`、`recordCount`、`firstRowId`、`partitionStartMs`、`partitionMs`、`statistics`、`splitOffsets`、`addedSnapshotId`、`dataSequenceNumber` を持つ。`firstRowId` 以降の項目は、古い記録にはない場合がある。`statistics` はカラムの統計、`splitOffsets` は Parquet の行グループの開始オフセット、`addedSnapshotId` と `dataSequenceNumber` はそのファイルが追加されたスナップショットの ID と sequence number である。
+`snapshot().records` は、テーブル名ごとの現在の `CatalogRecord` を返す。`version`、`metadataPath`、`manifestListPath`、`manifestPath`、`versionHintPath`、`versionHint`、`metadataBytes`、`manifestListBytes`、`manifestBytes`、`manifestsJson`、`manifestBytesByPath`、`dataFiles`、必要なら `deleteManifestPath`、`deleteManifestBytes`、`deleteFiles` を持つ。`manifestsJson` は manifest list のエントリーを JSON にしたもので、`manifestBytesByPath` は manifest list が参照する manifest のパスごとの内容である。partition spec の履歴があるテーブルでは、manifest が spec ごとに分かれるため、`manifestBytesByPath` にすべての spec の manifest が入る。DuckDB などへ渡す場合は、`manifestBytesByPath` のすべての manifest と `versionHintPath` を仮想 FS に登録する。`dataFiles` の各要素は、`path`、`relativePath`、`sizeInBytes`、`recordCount`、`firstRowId`、`partitionStartMs`、`statistics`、`splitOffsets`、`addedSnapshotId`、`dataSequenceNumber` を持つ。`firstRowId` 以降の項目は、古い記録にはない場合がある。`statistics` はカラムの統計、`splitOffsets` は Parquet の行グループの開始オフセット、`addedSnapshotId` と `dataSequenceNumber` はそのファイルが追加されたスナップショットの ID と sequence number である。
 
 `versionHintPath` と `versionHint` は、DuckDB などカタログに繋げない読み手が `version` を指定せずに最新版を読むためのポインタである。内容は版番号だけで、改行を含めない。Iceberg の仕様ではなく、DuckDB が採用している慣習である。`versionHintPath` は、指す先の metadata と manifest を登録した後に最後に登録する。
 
@@ -198,7 +197,7 @@ const count = await store.withSnapshot(async (snapshot) => {
 | `SchemaMismatchError` | カタログに保存しているスキーマと違うスキーマで、同じテーブルを登録しようとした |
 | `UnsupportedFormatError` | カタログに保存している metadata.json の format version が 3 ではない |
 
-`segments` の各要素 `SegmentInfo` は、`id`、`path`、`table`、`partitionMs`、`partitionStartMs`、`partitionIsTime`、`partitionName`、`partitionSpecId`、`sequence`、`lastSequence`、`bytes`、`rows` を持つ。`partitionName` は保存パスのパーティションのディレクトリ名であり、spec 1 以降は `v<specId>_` の接頭辞を含む。`partitionSpecId` はセグメントが使った partition spec の ID である。値 transform のパーティションでは `partitionStartMs` が 0 になり、transform に応じて `partitionIdentity` (`bigint`)、`partitionStringIdentity` (`string`)、`partitionBucket` (`number`)、`partitionVoid` (`true`)、`partitionNull` (`true`) のどれか 1 つを持つ。`partitionNull` は、値 transform のソースのカラムが NULL である行のパーティションである。`rows` は行数が分からない場合に `undefined` になる。
+`segments` の各要素 `SegmentInfo` は、`id`、`path`、`table`、`partitionStartMs`、`partitionIsTime`、`partitionName`、`partitionSpecId`、`sequence`、`lastSequence`、`bytes`、`rows` を持つ。`partitionIsTime` は時間 transform のコンポーネントを持つパーティションかどうかであり、`partitionStartMs` はそのウィンドウの開始時刻である。`partitionName` は保存パスのパーティションのディレクトリ名であり、spec 1 以降は `v<specId>_` の接頭辞を含む。`partitionSpecId` はセグメントが使った partition spec の ID である。値 transform のパーティションでは `partitionStartMs` が 0 になり、transform に応じて `partitionIdentity` (`bigint`)、`partitionStringIdentity` (`string`)、`partitionBucket` (`number`)、`partitionVoid` (`true`)、`partitionNull` (`true`) のどれか 1 つを持つ。`partitionNull` は、値 transform のソースのカラムが NULL である行のパーティションである。`rows` は行数が分からない場合に `undefined` になる。
 
 スナップショットは、取得したときに開いていたストアに属する。`getFile(segment)` には、その一覧で得た `SegmentInfo` をそのまま渡す。元のストアやスナップショットを閉じ始めたら取得できない。スナップショットを閉じた後は GC でファイルが削除されることがあるため、ファイルを読み終えるまでスナップショットを開いておく。
 

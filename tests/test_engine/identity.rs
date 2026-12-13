@@ -244,21 +244,40 @@ fn append_to_partition_is_rejected_for_identity_tables() {
     );
 }
 
-/// 保持期間つきのストアでは、identity transform のテーブルを作れない。
+/// 値 transform だけのパーティションは、保持期間を設定しても時間では期限切れにならない。
+///
+/// 値 transform のパーティションは受け付けた時刻を持たないため、時間の経過で丸ごと落とす
+/// 単位にならない。保持期間つきのストアでもテーブルは作れる。
 #[test]
-fn identity_partition_cannot_be_combined_with_retention() {
+fn identity_partition_does_not_expire_by_time() {
     let mut config = EngineConfig::new();
     config.retention = Retention {
         max_age_ms: Some(3_600_000),
         table_max_age_ms: std::collections::BTreeMap::new(),
     };
-    let (mut engine, _storage) = ready_engine(config);
-    assert_eq!(
-        engine.create_table_with_partition("events", schema(), PartitionSpec::identity(0)),
-        Err(Error::IdentityPartitionWithRetention {
-            name: String::from("events"),
+    let (mut engine, mut storage) = ready_engine(config);
+    let table = engine
+        .create_table_with_partition("events", schema(), PartitionSpec::identity(0))
+        .expect("値 transform のテーブルは保持期間つきでも作れる");
+    engine.append(table, &batch(&[1]), 0).expect("追加できる");
+    engine.commit().expect("コミットできる");
+    storage.run(&mut engine);
+    notifications(&mut engine);
+
+    // 時間を大きく進めても、値 transform だけのパーティションは落ちない
+    engine
+        .handle_event(ake::event::Event::Tick {
+            now_ms: 100 * 3_600_000,
         })
+        .expect("ティックを受け付ける");
+    storage.run(&mut engine);
+    assert!(
+        !notifications(&mut engine)
+            .iter()
+            .any(|notification| matches!(notification, Notification::PartitionDropped { .. })),
+        "値 transform だけのパーティションが時間で期限切れになった"
     );
+    assert_eq!(engine.segments().len(), 1, "セグメントが落ちている");
 }
 
 /// ソースに使えるのは、Int64 か String のユーザーのカラムだけである。
@@ -456,15 +475,17 @@ fn identity_partitions_are_never_expired() {
     let mut engine = Engine::new(config).expect("設定は正しい");
     storage.run(&mut engine);
     let ready = notifications(&mut engine);
-    let Some(Notification::Ready {
-        expiry_candidate_partitions,
-        ..
-    }) = ready.first()
-    else {
-        panic!("復旧が完了していない: {ready:?}");
-    };
+    assert!(
+        matches!(ready.first(), Some(Notification::Ready { .. })),
+        "復旧が完了していない: {ready:?}"
+    );
+    // 期限切れの候補は、テーブルの spec が分かってから数える
+    engine
+        .create_table_with_partition("events", schema(), PartitionSpec::identity(0))
+        .expect("値 transform のテーブルは保持期間つきでも作れる");
     assert_eq!(
-        *expiry_candidate_partitions, 0,
+        engine.startup_expiry_candidates().partitions,
+        0,
         "identity transform のパーティションが期限切れの候補になった"
     );
     // ティックが進んでも、identity transform のパーティションはドロップしない

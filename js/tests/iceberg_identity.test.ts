@@ -38,7 +38,6 @@ const PARTITION = { column: "kind", transform: "identity" } as const;
 /** エンジンの設定を作る。実時刻の起点は 0 に固定する */
 function options(): Parameters<typeof EngineRunner.start>[2] {
   return {
-    partitionMs: 3_600_000,
     initialClock: { wallMs: 0, monotonicMs: 0 },
     rowGroupTargetBytes: 256 * 1024,
     rowGroupIntervalMs: 5000,
@@ -102,7 +101,6 @@ function snapshotOf(storage: MemoryStorage, written: ReturnType<EngineRunner["se
       id: `${segment.table}/${segment.partitionIdentity ?? segment.partitionStartMs}/${segment.sequence}-${segment.lastSequence}`,
       path: segment.path,
       table: segment.table,
-      partitionMs: segment.partitionMs,
       partitionStartMs: segment.partitionStartMs,
       partitionIsTime: segment.partitionIsTime,
       partitionName: segment.path.split("/").at(-2) ?? "",

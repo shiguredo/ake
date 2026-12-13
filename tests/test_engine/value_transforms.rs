@@ -7,6 +7,7 @@
 use ake::config::{EngineConfig, Retention};
 use ake::engine::Engine;
 use ake::error::Error;
+use ake::event::Event;
 use ake::id::TableId;
 use ake::notification::Notification;
 use ake::parquet::column::{Column, ColumnBatch, Values};
@@ -162,31 +163,56 @@ fn explicit_partition_is_rejected_for_value_transforms() {
     }
 }
 
-/// 値 transform のパーティションは、保持期間つきのストアでは作れない。
+/// 値 transform だけのパーティションは、保持期間つきのストアでも作れて、時間では期限切れに
+/// ならない。
 #[test]
-fn value_transforms_are_rejected_with_retention() {
+fn value_transforms_do_not_expire_by_time() {
     let mut config = EngineConfig::new();
     config.retention = Retention {
         max_age_ms: Some(3_600_000),
         table_max_age_ms: Default::default(),
     };
-    for (name, partition, transform) in [
-        ("bucket", PartitionSpec::bucket(0, 16), "bucket[16]"),
-        ("void", PartitionSpec::void(0), "void"),
+    for (name, partition) in [
+        ("bucket", PartitionSpec::bucket(0, 16)),
+        ("void", PartitionSpec::void(0)),
     ] {
-        let (mut engine, _storage) = ready_engine(config.clone());
+        let (mut engine, mut storage) = ready_engine(config.clone());
         let schema = Schema::new(vec![
             Field::new("kind", DataType::Int64),
             Field::new("value", DataType::Int64),
         ])
         .expect("スキーマは正しい");
+        let table = engine
+            .create_table_with_partition(name, schema, partition)
+            .unwrap_or_else(|error| {
+                panic!(
+                    "値 transform のテーブルを保持期間つきで作れない: table={name}, error={error}"
+                )
+            });
+        let batch = ColumnBatch::new(vec![Column::int64(vec![1]), Column::int64(vec![10])])
+            .expect("バッチは正しい");
+        engine.append(table, &batch, 0).expect("追加できる");
+        engine.commit().expect("コミットできる");
+        storage.run(&mut engine);
+        notifications(&mut engine);
+
+        // 時間を大きく進めても、値 transform だけのパーティションは落ちない
+        engine
+            .handle_event(Event::Tick {
+                now_ms: 100 * 3_600_000,
+            })
+            .expect("ティックを受け付ける");
+        storage.run(&mut engine);
+        assert!(
+            !notifications(&mut engine)
+                .iter()
+                .any(|notification| matches!(notification, Notification::PartitionDropped { .. })),
+            "値 transform だけのパーティションが時間で期限切れになった: table={name}"
+        );
         assert_eq!(
-            engine.create_table_with_partition(name, schema, partition),
-            Err(Error::ValuePartitionWithRetention {
-                name: name.to_string(),
-                transform: transform.to_string(),
-            }),
-            "保持期間つきで値 transform のテーブルを作れてしまった: table={name}"
+            engine.segments().len(),
+            1,
+            "セグメントが落ちている: table={name}"
         );
     }
 }

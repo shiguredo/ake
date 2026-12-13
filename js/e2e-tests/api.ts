@@ -27,6 +27,8 @@ export interface StoreTestOptions extends StoreOptions {
   readonly tickIntervalMs?: number;
   readonly batchRows?: number;
   readonly batchIntervalMs?: number;
+  /** 起動した実時刻をずらすミリ秒。過去に書いたデータを作るためにだけ使う */
+  readonly initialWallOffsetMs?: number;
 }
 
 /** 低レベル API でエンジンへ注入する時計の起点 */
@@ -40,7 +42,6 @@ export interface LowLevelClock {
 /** 低レベル API でストアを開くときの設定 */
 export interface LowLevelOptions {
   readonly directory: string;
-  readonly partitionMs: number;
   /** 時計の起点。省略した場合はワーカーと同じく実時刻から始まる */
   readonly initialClock?: LowLevelClock;
   /** ストア全体とテーブルごとのリテンション。省略した場合はドロップしない */
@@ -60,7 +61,6 @@ export interface LowLevelOptions {
 export interface LowLevelSegment {
   readonly path: string;
   readonly table: string;
-  readonly partitionMs: string;
   readonly partitionStartMs: string;
   readonly sequence: string;
   readonly bytes: string;
@@ -84,7 +84,6 @@ export interface OpfsFile {
 /** 確定済みのセグメント 1 つ分の情報 (bigint は 10 進の文字列にする) */
 export interface SegmentSummary {
   readonly table: string;
-  readonly partitionMs: string;
   readonly partitionStartMs: string;
   readonly sequence: string;
   readonly bytes: string;
@@ -173,6 +172,13 @@ export interface AkeTestApi {
   readonly openStoreError: (options: StoreTestOptions) => Promise<string>;
   /** ストアを閉じる */
   readonly closeStore: () => Promise<void>;
+  /**
+   * テスト用にストアの時計を進める
+   *
+   * 実時間を待たずに、時間 transform のパーティションの切り替えと、保持期間による
+   * ドロップを進める。公開 API ではなく、E2E テストのためだけの入口である。
+   */
+  readonly advanceClock: (ms: number) => Promise<void>;
   /** ストアのディレクトリと、その中のすべてのファイルを削除する */
   readonly destroyStore: (directory: string) => Promise<void>;
   /** ストレージが永続化されているかどうかと、容量の見積もりを取得する */

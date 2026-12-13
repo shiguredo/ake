@@ -631,9 +631,10 @@ test("Iceberg の仮想 FS 読み取りを一通り検証する", async ({ page,
   // 開き直しても同じ指定なら使え、変えた指定は拒否する
   assert.equal(identity.details["reopenedCount"], 4);
   assert.equal(identity.details["mismatchError"], "PartitionSpecMismatchError");
-  // identity transform と保持期間は併用できず、開くときもテーブルを作るときも拒否する
-  assert.match(String(identity.details["retentionOpenError"]), /identity/u);
-  assert.match(String(identity.details["retentionTableError"]), /identity/u);
+  // 値 transform だけのパーティションは時間では期限切れにならないため、保持期間つきの
+  // カタログでも開け、テーブルも作れる
+  assert.equal(identity.details["retentionOpenError"], "none");
+  assert.equal(identity.details["retentionTableError"], "none");
 
   const stringIdentity = scenarioOf(results, "string_identity_partition");
   assertSucceeded(stringIdentity);
@@ -684,8 +685,8 @@ test("Iceberg の仮想 FS 読み取りを一通り検証する", async ({ page,
   // 開き直しても同じ指定なら使え、変えた指定は拒否する
   assert.equal(stringIdentity.details["reopenedCount"], 4);
   assert.equal(stringIdentity.details["mismatchError"], "PartitionSpecMismatchError");
-  // String の identity transform と保持期間も併用できない
-  assert.match(String(stringIdentity.details["retentionOpenError"]), /identity/u);
+  // String の identity transform のパーティションも、時間では期限切れにならない
+  assert.equal(stringIdentity.details["retentionOpenError"], "none");
 
   const valueTransforms = scenarioOf(results, "value_transforms");
   assertSucceeded(valueTransforms);
@@ -814,13 +815,14 @@ test("Iceberg の仮想 FS 読み取りを一通り検証する", async ({ page,
   // 開き直しても同じ指定なら使え、変えた指定は拒否する
   assert.equal(valueTransforms.details["reopenedCount"], 11);
   assert.equal(valueTransforms.details["mismatchError"], "PartitionSpecMismatchError");
-  // 値 transform と保持期間は併用できず、開くときもテーブルを作るときも拒否する
-  assert.match(String(valueTransforms.details["retentionOpenError"]), /value partition/u);
+  // 値 transform だけのパーティションは時間では期限切れにならないため、保持期間つきの
+  // カタログでも開けるし、値 transform のテーブルも作れる
+  assert.equal(valueTransforms.details["retentionOpenError"], "none");
   const { retentionErrors } = valueTransforms.details;
   assert.ok(Array.isArray(retentionErrors));
   assert.equal(retentionErrors.length, 3);
   for (const message of retentionErrors) {
-    assert.match(String(message), /value partition/u);
+    assert.equal(String(message), "none");
   }
 
   const composite = scenarioOf(results, "composite_partition");

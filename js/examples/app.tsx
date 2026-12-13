@@ -47,6 +47,9 @@ import {
 
 const KIBIBYTE = 1024;
 
+/** デモのテーブルの時間 transform (hour) のウィンドウの幅 (ミリ秒) */
+const HOUR_MS = 3_600_000;
+
 /** セグメントを自動で確定する間隔 (秒) */
 const SEGMENT_INTERVAL_SECONDS = SEGMENT_INTERVAL_MS / 1000;
 
@@ -189,16 +192,22 @@ interface PartitionGroup {
   readonly files: readonly SegmentInfo[];
 }
 
-/** データファイルをパーティションごとにまとめる */
+/**
+ * データファイルをパーティションごとにまとめる
+ *
+ * このデモのテーブルは、受け付けた時刻の 1 時間ごとのパーティションを使う。パーティション
+ * の幅はテーブルの partition spec の時間 transform から決まるため、ここでは 1 時間として
+ * 表示する。
+ */
 function partitionGroupsOf(files: readonly SegmentInfo[]): readonly PartitionGroup[] {
   const groups = new Map<string, { startMs: number; widthMs: number; files: SegmentInfo[] }>();
   for (const file of files) {
-    const key = `${file.partitionMs}:${file.partitionStartMs}`;
+    const key = `${file.partitionStartMs}`;
     const group = groups.get(key);
     if (group === undefined) {
       groups.set(key, {
         startMs: file.partitionStartMs,
-        widthMs: file.partitionMs,
+        widthMs: HOUR_MS,
         files: [file],
       });
     } else {

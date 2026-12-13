@@ -1,18 +1,31 @@
 // Iceberg のカタログに対するリテンションの判定。
+//
+// パーティションの幅は、テーブルの partition spec の時間 transform から決まる。時間 transform
+// のパーティションの終了時刻は「次のウィンドウの開始時刻」であり、パーティションはこの終了
+// 時刻から保持期間以上が過ぎたときに丸ごと落とす。値 transform だけのパーティションは受け付けた
+// 時刻を持たないため、時間では期限切れにしない。
 
 import type { MaintenanceClock } from "../messages.ts";
-import { DEFAULT_PARTITION_MS, normalizeRetention } from "../retention.ts";
+import { isTimeTransformName } from "../partition.ts";
+import type { PartitionHistory } from "../partition.ts";
+import { normalizeRetention } from "../retention.ts";
 import type { RetentionOptions } from "../retention.ts";
+import type { PartitionDefinition } from "../schema.ts";
 import { parseSealedSegmentPath } from "../segment_path.ts";
 
 export type { RetentionOptions } from "../retention.ts";
 
+/** 1 時間のミリ秒。hour transform のウィンドウの幅である */
+const HOUR_MS = 3_600_000;
+
+/** 1 日のミリ秒。day transform のウィンドウの幅である */
+const DAY_MS = 86_400_000;
+
 /** カタログやストレージを開く前にオプションを検証する */
 export function normalizeIcebergRetention(
   retention: RetentionOptions | false | undefined,
-  partitionMs: number | undefined,
 ): RetentionOptions | undefined {
-  return normalizeRetention(retention, partitionMs ?? DEFAULT_PARTITION_MS);
+  return normalizeRetention(retention);
 }
 
 /** 対象テーブルの保持期間を返す。オブジェクトの継承プロパティは設定として扱わない */
@@ -37,15 +50,80 @@ export function expiryCutoffOf(
 }
 
 /**
- * Ake の相対パスから、受け付け時刻で区切ったパーティションの終了時刻を得る
+ * partition spec に時間 transform のフィールドが 1 つだけある場合に、その transform を返す
  *
- * パスにはパーティションの幅が入っていないため、ストアの設定の幅を使う。
+ * 値 transform だけの spec と、時間 transform のフィールドを持たない spec では undefined を
+ * 返す。複数フィールドの spec でも、時間 transform のフィールドが 1 つだけあれば返す。
  */
-export function partitionEndOf(path: string, partitionMs: number): bigint | undefined {
-  const partition = parseSealedSegmentPath(path);
+export function timeTransformOf(spec: readonly PartitionDefinition[]): string | undefined {
+  const timeFields = spec.filter((field) => isTimeTransformName(field.transform));
+  return timeFields.length === 1 ? timeFields[0]?.transform : undefined;
+}
+
+/**
+ * 時間 transform のウィンドウの終了時刻 (次のウィンドウの開始時刻) を返す
+ *
+ * 月の長さは 28 日から 31 日まで変わるため、ウィンドウの幅を足すのではなく、UTC の暦から
+ * 翌月の 1 日を求める。
+ */
+export function timeWindowEndOf(transform: string, startMs: bigint): bigint | undefined {
+  switch (transform) {
+    case "hour": {
+      return startMs + BigInt(HOUR_MS);
+    }
+    case "day": {
+      return startMs + BigInt(DAY_MS);
+    }
+    case "month": {
+      const start = new Date(Number(startMs));
+      if (Number.isNaN(start.getTime())) {
+        return undefined;
+      }
+      return BigInt(Date.UTC(start.getUTCFullYear(), start.getUTCMonth() + 1, 1));
+    }
+    default: {
+      return undefined;
+    }
+  }
+}
+
+/** partition spec とウィンドウの開始時刻から、時間 transform のウィンドウの終了時刻を返す */
+export function specPartitionEndOf(
+  spec: readonly PartitionDefinition[],
+  startMs: bigint,
+): bigint | undefined {
+  const transform = timeTransformOf(spec);
+  return transform === undefined ? undefined : timeWindowEndOf(transform, startMs);
+}
+
+/**
+ * カタログのデータファイルの、時間 transform のパーティションの終了時刻を返す
+ *
+ * パスから spec ID を復元し、spec の時間 transform から終了時刻を決める。パーティションの
+ * 開始時刻は、カタログに記録した値を使う。記録がない古いデータファイルは、パスの名前から
+ * 復元する。値 transform だけの spec と、パーティションの開始時刻を復元できないファイルでは
+ * undefined を返す。
+ */
+export function partitionEndOf(
+  file: { readonly relativePath: string; readonly partitionStartMs?: number },
+  specOf: (specId: number) => readonly PartitionDefinition[] | undefined,
+): bigint | undefined {
   // 期限の判定に使えないパスは、対象外にする。カタログの壊れた 1 件で保守を止めない
-  // 値 transform のパーティションは受け付けた時刻を持たないため、期限切れにしない
-  return partition?.partitionStartMs === undefined
-    ? undefined
-    : partition.partitionStartMs + BigInt(partitionMs);
+  const partition = parseSealedSegmentPath(file.relativePath);
+  const spec = specOf(partition?.specId ?? 0);
+  if (spec === undefined) {
+    return;
+  }
+  const startMs =
+    file.partitionStartMs === undefined
+      ? partition?.partitionStartMs
+      : BigInt(file.partitionStartMs);
+  return startMs === undefined ? undefined : specPartitionEndOf(spec, startMs);
+}
+
+/** partition spec の履歴から、spec ID の spec を引く関数を作る */
+export function specLookupOf(
+  history: PartitionHistory | undefined,
+): (specId: number) => readonly PartitionDefinition[] | undefined {
+  return (specId) => history?.specs[specId];
 }

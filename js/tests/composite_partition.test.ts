@@ -36,7 +36,6 @@ const PARTITION = [{ transform: "hour" }, { column: "kind", transform: "identity
 /** エンジンの設定を作る。実時刻の起点は 0 に固定する */
 function options(): Parameters<typeof EngineRunner.start>[2] {
   return {
-    partitionMs: 3_600_000,
     initialClock: { wallMs: 0, monotonicMs: 0 },
     rowGroupTargetBytes: 256 * 1024,
     rowGroupIntervalMs: 5000,
@@ -123,7 +122,6 @@ function snapshotOf(storage: MemoryStorage, written: ReturnType<EngineRunner["se
     id: `${segment.table}/${segment.partitionName}/${segment.sequence}-${segment.lastSequence}`,
     path: segment.path,
     table: segment.table,
-    partitionMs: segment.partitionMs,
     partitionStartMs: segment.partitionStartMs,
     partitionIsTime: segment.partitionIsTime,
     partitionName: segment.partitionName,
@@ -158,9 +156,8 @@ test("複合キーは型付きのコンポーネントを `.` で結合したパ
       "複合キーの保存パスになっていない",
     );
     for (const segment of written) {
-      // 複合キーは時間 transform 1 つだけのパーティションではないため、リテンションの
-      // 対象にはならない
-      assert.isFalse(segment.partitionIsTime);
+      // 時間 transform のコンポーネントを持つため、保持期間の対象になる
+      assert.isTrue(segment.partitionIsTime);
       // パーティションのディレクトリ名は、型付きのコンポーネントの結合である
       assert.match(segment.partitionName, /^t[0-9]+\.s_[A-Za-z0-9_-]*$/u);
       assert.equal(segment.partitionStartMs, 0);

@@ -3,8 +3,13 @@
 //! Ake は Iceberg の transform のうち、受け付けた時刻を使う時間 transform と、
 //! ユーザーのカラムを使う値 transform (`identity`、`bucket[N]`、`void`) を
 //! 扱う。両者はパーティションの意味がまったく違うため、[`PartitionComponent`] で区別する。
-//! 時間 transform のキーはパーティションの開始時刻であり、値 transform のキーは
-//! transform を適用した結果である。
+//! 時間 transform のキーは、Iceberg の partition 値に対応するウィンドウの開始時刻である
+//! (hour は 1 時間の開始、day は日の開始、month は月の開始。すべて UTC)。値 transform の
+//! キーは transform を適用した結果である。
+//!
+//! 保持期間は、時間 transform のコンポーネントを 1 つ持つパーティションを丸ごと落とす。
+//! 値 transform のフィールドだけのパーティションは、受け付けた時刻を持たないため、
+//! 時間では期限切れにしない。
 //!
 //! パーティションは 1 つ以上のフィールドからなる。各フィールドはソース (受け付けた時刻、
 //! またはユーザーのカラム) と transform を持ち、行ごとにフィールドの数だけキーを作り、
@@ -66,8 +71,10 @@ pub enum PartitionComponent {
 }
 
 impl PartitionComponent {
-    /// 時間 transform の開始時刻を返す。時間 transform ではないキーでは `None` を返す。
-    pub fn time_window(&self) -> Option<u64> {
+    /// 時間 transform のウィンドウの開始時刻を返す。
+    ///
+    /// 時間 transform ではないキーでは `None` を返す。
+    pub fn time_start_ms(&self) -> Option<u64> {
         match self {
             Self::TimeWindow(partition_start_ms) => Some(*partition_start_ms),
             _ => None,
@@ -287,24 +294,14 @@ impl PartitionKey {
         self.components.len() == 1
     }
 
-    /// 単一フィールドの時間 transform のキーである場合に、パーティションの開始時刻を返す。
+    /// キーに時間 transform のコンポーネントが 1 つだけある場合に、そのウィンドウの開始時刻を
+    /// 返す。
     ///
-    /// 複合キーでは、時間 transform のフィールドがあっても `None` を返す。リテンションは
-    /// 単一の時間フィールドのパーティションにだけ適用するため、複合キーを時刻だけで
-    /// 扱ってはならない。
-    pub fn time_window(&self) -> Option<u64> {
-        match self.components.as_slice() {
-            [PartitionComponent::TimeWindow(partition_start_ms)] => Some(*partition_start_ms),
-            _ => None,
-        }
-    }
-
-    /// キーに時間 transform のコンポーネントが 1 つだけある場合に、その開始時刻を返す。
-    ///
-    /// 複合キーでも、時間 transform のフィールドが 1 つだけあれば値を返す。アクティブ
-    /// パーティションの切り替えとセグメントのローテーションで使う。リテンションの判定には
-    /// 使わない (複合キーのパーティションは期限切れにしない)。
-    pub fn time_component(&self) -> Option<u64> {
+    /// 単一フィールドのキーでも複合キーでも、時間 transform のフィールドが 1 つだけあれば値を
+    /// 返す。パーティションの切り替え、保持期間の判定、コンパクションの対象の決定は、すべて
+    /// この値と spec の時間 transform を使う。時間 transform のフィールドは spec で 1 つまでに
+    /// 制限しているため、複数あるキーはパスとして不正であり `None` を返す。
+    pub fn time_start_ms(&self) -> Option<u64> {
         let mut found = None;
         for component in &self.components {
             if let PartitionComponent::TimeWindow(partition_start_ms) = component {
@@ -704,6 +701,18 @@ impl PartitionSpec {
         self.fields.iter().filter(|field| field.is_time()).count()
     }
 
+    /// 時間 transform のフィールドの transform を返す。時間 transform のフィールドが無ければ
+    /// `None` を返す。
+    ///
+    /// 時間 transform のフィールドは spec で 1 つまでに制限しているため、返す値は
+    /// パーティションのウィンドウの幅を決める唯一の transform である。
+    pub fn time_transform(&self) -> Option<PartitionTransform> {
+        self.fields
+            .iter()
+            .find(|field| field.is_time())
+            .map(PartitionField::transform)
+    }
+
     /// 単一フィールドの spec の transform を返す。複数フィールドでは `None` を返す。
     pub fn transform(&self) -> Option<PartitionTransform> {
         match self.fields.as_slice() {
@@ -748,7 +757,7 @@ mod tests {
     fn time_window_key_uses_the_decimal_start() {
         let key = PartitionKey::time(3_600_000);
         assert_eq!(key.directory_name(), "3600000");
-        assert_eq!(key.time_window(), Some(3_600_000));
+        assert_eq!(key.time_start_ms(), Some(3_600_000));
         assert_eq!(key.identity_value(), None);
         assert!(!key.is_identity());
         assert!(key.is_single());
@@ -778,7 +787,7 @@ mod tests {
             "i64_7fffffffffffffff"
         );
         assert_eq!(PartitionKey::identity(-1).identity_value(), Some(-1));
-        assert_eq!(PartitionKey::identity(-1).time_window(), None);
+        assert_eq!(PartitionKey::identity(-1).time_start_ms(), None);
         assert!(PartitionKey::identity(-1).is_identity());
     }
 
@@ -850,7 +859,7 @@ mod tests {
         assert!(!PartitionKey::null().is_void());
         assert!(!PartitionKey::null().is_identity());
         assert!(!PartitionKey::null().is_time_window());
-        assert_eq!(PartitionKey::null().time_window(), None);
+        assert_eq!(PartitionKey::null().time_start_ms(), None);
         assert_eq!(PartitionKey::null().identity_value(), None);
         assert_eq!(PartitionKey::null().string_identity_value(), None);
         assert_eq!(PartitionKey::null().bucket_value(), None);
@@ -912,7 +921,7 @@ mod tests {
         assert_eq!(key.identity_value(), None);
         assert_eq!(PartitionKey::identity(1).string_identity_value(), None);
         assert_ne!(key, PartitionKey::identity(1));
-        assert_eq!(key.time_window(), None);
+        assert_eq!(key.time_start_ms(), None);
         assert_eq!(key.bucket_value(), None);
         assert!(!key.is_void());
     }
@@ -926,11 +935,11 @@ mod tests {
         ]);
         // 時間 transform のコンポーネントには、複合キーでは `t` の接頭辞を付ける
         assert_eq!(key.directory_name(), "t3600000.s_YWJj");
-        // 単一フィールドとの互換性のため、複合キーの問い合わせは答えない
-        assert_eq!(key.time_window(), None);
+        // 単一フィールド向けの問い合わせは答えない
         assert_eq!(key.string_identity_value(), None);
-        // 時間 transform のフィールドは 1 つだけなので、開始時刻は取り出せる
-        assert_eq!(key.time_component(), Some(3_600_000));
+        // 時間 transform のフィールドが 1 つあるため、ウィンドウの開始時刻は取り出せる。
+        // 保持期間は、複数フィールドのパーティションでもこの時刻で判定する
+        assert_eq!(key.time_start_ms(), Some(3_600_000));
         assert!(key.is_time_window());
         assert!(key.is_identity());
 
@@ -939,7 +948,7 @@ mod tests {
             PartitionComponent::Null,
         ]);
         assert_eq!(key.directory_name(), "i64_0000000000000001.null");
-        assert_eq!(key.time_component(), None);
+        assert_eq!(key.time_start_ms(), None);
         assert!(key.is_null());
         assert!(!key.is_single());
         assert_eq!(key.len(), 2);

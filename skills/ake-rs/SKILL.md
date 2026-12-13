@@ -261,7 +261,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 | Notification | 内容 |
 | --- | --- |
-| `Ready { deleted_incomplete_segments, deleted_superseded_segments, expiry_candidate_partitions, expiry_candidate_segments, expiry_candidate_bytes }` | 起動時の復旧が完了した。削除を依頼した、不完全なセグメントと置き換え済みのセグメントの数、起動した時点で期限切れに見えるが猶予のため残しているデータの概要を持つ |
+| `Ready { deleted_incomplete_segments, deleted_superseded_segments }` | 起動時の復旧が完了した。削除を依頼した、不完全なセグメントと置き換え済みのセグメントの数を持つ |
 | `PartitionDropped { table, partition_start_ms, segments, bytes }` | 期限切れのパーティションをドロップした |
 | `PartitionDropFailed { table, partition_start_ms, segments, bytes }` | ドロップに失敗した。次の `Event::Tick` 以降に再試行する |
 | `RecoveryFailed { reason }` | 起動時の復旧に失敗した。`reason` は `RecoveryFailure` である。このエンジンは利用できない |
@@ -273,11 +273,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 | `CompactionFailed { skipped }` | 読み書きの失敗やスキーマ不一致によりコンパクションを中止した。元のセグメントは変わらない |
 | `CompactionCancelledByRetention` | 入力が期限切れになり、コンパクションを中止した。物理的なドロップの結果は別に通知する |
 
-`RecoveryFailure` は `ListFailed`、`LegacyLayout { path }`、`UnalignedPartition { path, start_ms }` を持つ。
+`RecoveryFailure` は `ListFailed` と `LegacyLayout { path }` を持つ。時間 transform のウィンドウへの整列は、テーブルの作成時に `PartitionKindMismatch` として検証する。
 
-`SegmentInfo` は、`path`、`table`、`partition_ms`、`partition`、`sequence`、`last_sequence`、`num_bytes`、`num_rows` を持つ。`partition` は時間 transform の開始時刻か、値 transform (`identity`、`bucket[N]`、`void`) の結果であり、`partition_start_ms()`、`partition_identity_value()`、`partition_string_identity_value()`、`partition_bucket_value()`、`partition_is_void()`、`partition_is_null()` で取り出す。`partition_is_null()` は、値 transform のソースのカラムが NULL である行のパーティションであることを表す。まとめたセグメントでは、`sequence` が範囲の最初の連番、`last_sequence` が最後の連番になる。起動時に見つけた過去のセグメントの `num_rows` は `None` である。
+`SegmentInfo` は、`path`、`table`、`partition`、`sequence`、`last_sequence`、`num_bytes`、`num_rows` を持つ。`partition` は時間 transform の開始時刻か、値 transform (`identity`、`bucket[N]`、`void`) の結果であり、`partition_start_ms()`、`partition_identity_value()`、`partition_string_identity_value()`、`partition_bucket_value()`、`partition_is_void()`、`partition_is_null()` で取り出す。`partition_is_null()` は、値 transform のソースのカラムが NULL である行のパーティションであることを表す。まとめたセグメントでは、`sequence` が範囲の最初の連番、`last_sequence` が最後の連番になる。起動時に見つけた過去のセグメントの `num_rows` は `None` である。
 
-`PartitionDropped` と `PartitionDropFailed` の `table` は `String`、`SegmentFailed` の `table` は `TableId` である。`expiry_candidate_bytes`、`PartitionDropped.bytes`、`PartitionDropFailed.bytes` は、合計が `u64` の上限を超えると飽和する。`CompactionFailed.skipped` は `Option<String>` である。
+`PartitionDropped` と `PartitionDropFailed` の `table` は `String`、`SegmentFailed` の `table` は `TableId` である。`PartitionDropped.bytes` と `PartitionDropFailed.bytes` は、合計が `u64` の上限を超えると飽和する。起動した実時刻の上で期限切れに見えるパーティションの概要は、`Engine::startup_expiry_candidates` で取得する。`CompactionFailed.skipped` は `Option<String>` である。
 
 ## 設定
 
@@ -285,7 +285,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 | フィールド | 既定値 | 内容 |
 | --- | --- | --- |
-| `partition_ms` | 3,600,000 | パーティションの幅 (ミリ秒)。0 はエラーになる |
 | `initial_wall_ms` | 0 | 起動時の実時刻 (エポックミリ秒)。ロジカルウォールの起点になる。0 も有効な値である |
 | `initial_monotonic_ms` | 0 | 起動したときの単調時計の値 (ミリ秒)。`Event::Tick` と `append` に渡す値の起点になる |
 | `retention` | 空 | 保持期間。`Retention { max_age_ms, table_max_age_ms }` を持ち、既定ではストア全体でもテーブルごとでもドロップしない |
@@ -316,7 +315,6 @@ use ake::config::{EngineConfig, Retention};
 use ake::engine::Engine;
 
 let mut config = EngineConfig::new();
-config.partition_ms = 3_600_000;
 // 起動した時点の実時刻と単調時計の値
 config.initial_wall_ms = now_wall_ms;
 config.initial_monotonic_ms = now_monotonic_ms;
@@ -342,7 +340,7 @@ let mut engine = Engine::new(config)?;
 - 起動時
   - 復旧したデータが実時刻の上で期限切れに見えても、起動した直後には物理的なドロップを行わない。起動からそのテーブルの保持期間と同じだけ単調時計が進むまで残す
   - 猶予の間も、対象のセグメントは確定済みの一覧に残る。猶予が過ぎると、通常の期限切れの判定と同じ条件でドロップする
-  - 起動した時点で期限切れに見えるものの、猶予のため残しているデータの概要は、`Notification::Ready` の `expiry_candidate_partitions`、`expiry_candidate_segments`、`expiry_candidate_bytes` で返す。ドロップが完了した件数ではない
+  - 起動した時点で期限切れに見えるものの、猶予のため残しているデータの概要は、テーブルを登録した後に `Engine::startup_expiry_candidates` で返す。ドロップが完了した件数ではない
   - 復旧に失敗した場合は `Notification::RecoveryFailed` を通知し、そのエンジンは利用できない
 - 自動のコンパクションは、まもなくドロップされるパーティションを対象にしない。書き直しても、すぐに削除されるためである
 - `commit()` の完了は、依頼した時点までの行が一度は確定済みのセグメントとして公開されたことを示す。公開後にドロップされても、コミットの結果は変わらない
@@ -566,13 +564,13 @@ tables/<テーブル名>/p/<epoch_ms>/000001.parquet.tmp     書き込み中の�
 tables/<テーブル名>/p/<epoch_ms>/000002-000005.parquet  連番 2 から 5 のセグメントをまとめたもの
 ```
 
-- パスは不透明な保存形式であり、パーティションの幅は含まれない。幅は設定の `partition_ms` から取る。Int64 の identity transform のパーティションは `tables/<table>/p/i64_<16 桁 16 進>/`、String の identity transform は `tables/<table>/p/s_<URL-safe base64>/`、bucket transform は `tables/<table>/p/bucket_<値>/`、void transform は `tables/<table>/p/void/`、値 transform のソースのカラムが NULL である行は `tables/<table>/p/null/` になる
+- パスは不透明な保存形式であり、パーティションの幅は含まれない。幅はテーブルの partition spec の時間 transform から取る。Int64 の identity transform のパーティションは `tables/<table>/p/i64_<16 桁 16 進>/`、String の identity transform は `tables/<table>/p/s_<URL-safe base64>/`、bucket transform は `tables/<table>/p/bucket_<値>/`、void transform は `tables/<table>/p/void/`、値 transform のソースのカラムが NULL である行は `tables/<table>/p/null/` になる
 - セグメントは `.tmp` で終わる名前で書き込み、Footer まで書き終えて同期した後に、`.parquet` へ名前を変更する
   - `.parquet` で終わるファイルは、常に完全な Parquet ファイルである
 - 同期は書き込みの成功を、名前の変更は同期の成功を確認してから依頼する
 - 起動時に見つけた `.tmp` のファイルは、異常終了で残った不完全なセグメントとして、削除を依頼する
 - 連番はテーブルとパーティションごとに決まる。同じパーティションでは続きから使い、新しいパーティションでは 0 から始める
-- 復旧は、ファイルを列挙できなかった場合、旧 4 要素レイアウトのセグメントを見つけた場合、開始時刻が設定の幅の倍数でない場合に失敗する
+- 復旧は、ファイルを列挙できなかった場合と、旧 4 要素レイアウトのセグメントを見つけた場合に失敗する。時間 transform のウィンドウへの整列は、テーブルの作成時に検証する
 - 未来の開始時刻を持つパーティションのセグメントがあっても、起動した実時刻から決めたパーティションがアクティブになる。ファイルの存在によってアクティブパーティションを先へ進めない。時計がその開始時刻に達したら、復旧した連番の続きから書く
 - 起動時に期限切れに見えたセグメントも、猶予中は確定済みの一覧に含まれる。ドロップの対象になると、物理的な削除より先に一覧から外れる
 

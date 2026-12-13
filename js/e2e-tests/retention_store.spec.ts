@@ -9,11 +9,11 @@ import type { QueryRow } from "./api.ts";
 import { storeDirectory } from "./directory.ts";
 import { test } from "./fixtures.ts";
 
-/** 保持期間 (ミリ秒) */
-const MAX_AGE_MS = 500;
+/** テーブルの時間 transform (hour) のウィンドウの幅 (ミリ秒) */
+const HOUR_MS = 3_600_000;
 
-/** テストで使う短いパーティション幅 (ミリ秒) */
-const PARTITION_MS = 500;
+/** 保持期間 (ミリ秒)。テーブルの時間単位と同じ値にする */
+const MAX_AGE_MS = HOUR_MS;
 
 /** 条件が満たされるのを待つ時間の上限 (ミリ秒) */
 const WAIT_TIMEOUT_MS = 15_000;
@@ -53,20 +53,25 @@ interface StoreOptionsArguments {
     | false
     | { maxAgeMs?: number; tableMaxAgeMs?: Readonly<Record<string, number>> };
   readonly tickIntervalMs?: number;
+  /** 起動した実時刻をずらすミリ秒。過去に書いたデータを作るためにだけ使う */
+  readonly initialWallOffsetMs?: number;
 }
 
-/** テストページの openStore に渡す設定を作る */
-function withPartition(
-  options: StoreOptionsArguments,
-): StoreOptionsArguments & { readonly partitionMs: number } {
-  return { ...options, partitionMs: PARTITION_MS };
+/**
+ * テストページの openStore に渡す設定を作る
+ *
+ * パーティションの幅はテーブルの partition spec の時間 transform から決まるため、
+ * ここでは指定しない。
+ */
+function storeOptions(options: StoreOptionsArguments): StoreOptionsArguments {
+  return options;
 }
 
 test("Store のリテンションで期限切れデータがドロップされる", async ({ page }) => {
   const directory = storeDirectory("store-retention");
   await openPage(page);
   await page.evaluate((options) => window.akeTest.openStore(options), {
-    ...withPartition({ directory, retention: { maxAgeMs: MAX_AGE_MS } }),
+    ...storeOptions({ directory, retention: { maxAgeMs: MAX_AGE_MS } }),
   });
   await page.evaluate(async (table) => {
     await window.akeTest.appendSampleRows(table, 0, 10, false);
@@ -75,11 +80,6 @@ test("Store のリテンションで期限切れデータがドロップされ�
 
   const segments = await page.evaluate(() => window.akeTest.snapshot());
   assert.equal(segments.length, 1, "確定済みのセグメントが 1 つではない");
-  assert.equal(
-    segments[0]?.partitionMs,
-    String(PARTITION_MS),
-    "スナップショットのパーティション幅が、公開 API で指定した値と違う",
-  );
   const initialFiles = await page.evaluate((name) => window.akeTest.listOpfs(name), directory);
   const initialPath = initialFiles.find((file) => file.path.endsWith(".parquet"))?.path ?? "";
   assert.match(
@@ -88,6 +88,8 @@ test("Store のリテンションで期限切れデータがドロップされ�
     `新しい形式のパスではない: path=${initialPath}`,
   );
 
+  // 実時間を待たず、テスト用の時計を 2 時間進めて期限切れにする
+  await page.evaluate((ms) => window.akeTest.advanceClock(ms), 2 * HOUR_MS);
   const result = await waitUntil(
     "期限切れパーティションの削除",
     async () => {
@@ -108,7 +110,7 @@ test("Store のリテンションで期限切れデータがドロップされ�
   const partitionStartMs = Number(/\/p\/(?<start>\d+)\//u.exec(initialPath)?.groups?.["start"]);
   assert.equal(
     removed?.droppedBeforeMs,
-    partitionStartMs + PARTITION_MS,
+    partitionStartMs + HOUR_MS,
     "droppedBeforeMs がパーティションの終了時刻と違う",
   );
 
@@ -121,9 +123,11 @@ test("起動時は期限切れに見えるデータを候補として返し、�
   const directory = storeDirectory("store-retention-startup");
   await openPage(page);
   await page.evaluate((options) => window.akeTest.openStore(options), {
-    ...withPartition({
+    ...storeOptions({
       directory,
-      retention: { maxAgeMs: MAX_AGE_MS },
+      retention: false as const,
+      // 起動した実時刻を 3 時間ずらし、期限切れのパーティションを作る
+      initialWallOffsetMs: -3 * HOUR_MS,
       // 起動中にドロップが始まらないよう、ティックの間隔を長くする
       tickIntervalMs: 60_000,
     }),
@@ -134,15 +138,19 @@ test("起動時は期限切れに見えるデータを候補として返し、�
   await page.evaluate(() => window.akeTest.commit());
   await page.evaluate(() => window.akeTest.closeStore());
 
-  // 保持期間を十分に過ぎるまで待ってから開き直す。この時点では、データは期限切れに
-  // 見えるが、起動したばかりで実際の経過時間が足りないため、まだ残っている
-  await sleep(MAX_AGE_MS * 3);
+  // 保持期間を有効にして開き直す。過去に書いたデータは期限切れに見えるが、起動した
+  // ばかりで実際の経過時間が足りないため、まだ残っている
   await page.evaluate((options) => window.akeTest.openStore(options), {
-    ...withPartition({
+    ...storeOptions({
       directory,
       retention: { maxAgeMs: MAX_AGE_MS },
       tickIntervalMs: 60_000,
     }),
+  });
+  // 期限切れに見えるパーティションの概要は、テーブルの spec が分かってから数える。
+  // 行を追加せずにテーブルだけを登録する
+  await page.evaluate(async () => {
+    await window.akeTest.appendSampleRows("samples", 0, 0, false);
   });
   const candidates = await page.evaluate(() => window.akeTest.startupExpiryCandidates());
   assert.equal(candidates.partitions, 1, "起動時の期限切れ候補のパーティション数が違う");
@@ -152,10 +160,15 @@ test("起動時は期限切れに見えるデータを候補として返し、�
   assert.deepEqual(await page.evaluate(() => window.akeTest.retentionDrops()), []);
   await page.evaluate(() => window.akeTest.closeStore());
 
-  // 起動後に実際の age ぶんの単調時計が進むと、候補はドロップされる
+  // 起動後に実際の age ぶんの単調時計が進むと、候補はドロップされる。ドロップには
+  // テーブルの spec が要るため、行を追加せずにテーブルを登録しておく
   await page.evaluate((options) => window.akeTest.openStore(options), {
-    ...withPartition({ directory, retention: { maxAgeMs: MAX_AGE_MS } }),
+    ...storeOptions({ directory, retention: { maxAgeMs: MAX_AGE_MS } }),
   });
+  await page.evaluate(async () => {
+    await window.akeTest.appendSampleRows("samples", 0, 0, false);
+  });
+  await page.evaluate((ms) => window.akeTest.advanceClock(ms), MAX_AGE_MS);
   const drops = await waitUntil(
     "起動後の猶予が過ぎたことによる期限切れドロップ",
     () => page.evaluate(() => window.akeTest.retentionDrops()),
@@ -165,23 +178,28 @@ test("起動時は期限切れに見えるデータを候補として返し、�
   await page.evaluate(() => window.akeTest.closeStore());
 });
 
-test("保持期間が短すぎる設定ではストアを開けない", async ({ page }) => {
+test("保持期間がテーブルの時間単位より短い場合は、テーブルの登録で拒否される", async ({ page }) => {
   await openPage(page);
   const directory = storeDirectory("store-retention-invalid");
+  await page.evaluate((options) => window.akeTest.openStore(options), {
+    directory,
+    retention: { maxAgeMs: 100 },
+  });
+  // ストアの起動だけでは時間単位が分からないため、テーブルの登録で拒否する
   await assert.rejects(
-    page.evaluate((options) => window.akeTest.openStore(options), {
-      directory,
-      retention: { maxAgeMs: 100 },
+    page.evaluate(async () => {
+      await window.akeTest.appendSampleRows("samples", 0, 1, false);
     }),
-    /invalid retention maxAgeMs/u,
+    /partition unit/u,
   );
+  await page.evaluate(() => window.akeTest.closeStore());
 });
 
 test("実エンジンが書いたパーティションを DuckDB-Wasm で読める", async ({ page }) => {
   const directory = storeDirectory("store-retention-duckdb");
   await openPage(page);
   await page.evaluate((options) => window.akeTest.openStore(options), {
-    ...withPartition({
+    ...storeOptions({
       directory,
       // このテストでは期限切れを起こさず、DuckDB での読み取りだけを確かめる
       retention: { maxAgeMs: 86_400_000 },
@@ -195,7 +213,7 @@ test("実エンジンが書いたパーティションを DuckDB-Wasm で読め�
   await page.evaluate(() => window.akeTest.commit());
 
   // パーティションの境界をまたいでから、2 つ目のパーティションへ追加する
-  await sleep(700);
+  await page.evaluate((ms) => window.akeTest.advanceClock(ms), HOUR_MS);
   await page.evaluate(async (table) => {
     await window.akeTest.appendSampleRows(table, 10, 10, false);
   }, "samples");
@@ -230,7 +248,7 @@ test("実エンジンが書いたパーティションを DuckDB-Wasm で読め�
     for (const row of rows) {
       const start = Number(row["partition_start_ms"]);
       assert.equal(
-        start % PARTITION_MS,
+        start % HOUR_MS,
         0,
         `partition_start_ms が整列していない: ${label}, value=${String(start)}`,
       );
@@ -261,14 +279,14 @@ test("リテンションの maxAge は開き直すたびに変えられる", asy
   const directory = storeDirectory("store-retention-max-age");
   await openPage(page);
   await page.evaluate((options) => window.akeTest.openStore(options), {
-    ...withPartition({ directory, retention: { maxAgeMs: 1000 } }),
+    ...storeOptions({ directory, retention: { maxAgeMs: HOUR_MS } }),
   });
-  assert.equal(await page.evaluate(() => window.akeTest.retentionMaxAgeMs()), 1000);
+  assert.equal(await page.evaluate(() => window.akeTest.retentionMaxAgeMs()), HOUR_MS);
   await page.evaluate(() => window.akeTest.closeStore());
   await page.evaluate((options) => window.akeTest.openStore(options), {
-    ...withPartition({ directory, retention: { maxAgeMs: 2000 } }),
+    ...storeOptions({ directory, retention: { maxAgeMs: 2 * HOUR_MS } }),
   });
-  assert.equal(await page.evaluate(() => window.akeTest.retentionMaxAgeMs()), 2000);
+  assert.equal(await page.evaluate(() => window.akeTest.retentionMaxAgeMs()), 2 * HOUR_MS);
   await page.evaluate(() => window.akeTest.closeStore());
 });
 
@@ -280,7 +298,7 @@ test("複数タブで共有しているストアでもリテンションのド�
   const second = await context.newPage();
   await openPage(page);
   await page.evaluate((options) => window.akeTest.openStore(options), {
-    ...withPartition({ directory, retention: { maxAgeMs: MAX_AGE_MS } }),
+    ...storeOptions({ directory, retention: { maxAgeMs: MAX_AGE_MS } }),
   });
   await page.evaluate(async () => {
     await window.akeTest.appendSampleRows("samples", 0, 10, false);
@@ -289,9 +307,10 @@ test("複数タブで共有しているストアでもリテンションのド�
   await openPage(second);
   await second.evaluate(
     (options) => window.akeTest.openStore(options),
-    withPartition({ directory }),
+    storeOptions({ directory }),
   );
   await page.evaluate(() => window.akeTest.commit());
+  await page.evaluate((ms) => window.akeTest.advanceClock(ms), 2 * HOUR_MS);
 
   const removals = await waitUntil(
     "2 つのタブでの期限切れドロップ",
@@ -315,7 +334,7 @@ test("9 テーブルが期限切れになっても、すべてドロップされ
   await openPage(page);
   await page.evaluate((options) => window.akeTest.openStore(options), {
     // 1 ティックで処理できる数より多くても、ティックを短くして余裕を持たせる
-    ...withPartition({ directory, retention: { maxAgeMs: MAX_AGE_MS }, tickIntervalMs: 100 }),
+    ...storeOptions({ directory, retention: { maxAgeMs: MAX_AGE_MS }, tickIntervalMs: 100 }),
   });
   await page.evaluate(async () => {
     for (let index = 0; index < 9; index += 1) {
@@ -323,6 +342,7 @@ test("9 テーブルが期限切れになっても、すべてドロップされ
     }
   });
   await page.evaluate(() => window.akeTest.commit());
+  await page.evaluate((ms) => window.akeTest.advanceClock(ms), 2 * HOUR_MS);
   const removals = await waitUntil(
     "9 テーブルの期限切れドロップ",
     () => page.evaluate(() => window.akeTest.retentionDrops()),
@@ -337,9 +357,9 @@ test("ストア全体の設定が無い場合、テーブルごとの設定だ�
   await openPage(page);
   // ストア全体の保持期間は指定せず、テーブルごとの設定だけでドロップする
   await page.evaluate((options) => window.akeTest.openStore(options), {
-    ...withPartition({
+    ...storeOptions({
       directory,
-      retention: { tableMaxAgeMs: { short: PARTITION_MS } },
+      retention: { tableMaxAgeMs: { short: HOUR_MS } },
     }),
   });
   await page.evaluate(async () => {
@@ -347,6 +367,7 @@ test("ストア全体の設定が無い場合、テーブルごとの設定だ�
     await window.akeTest.appendSampleRows("long", 0, 1, false);
   });
   await page.evaluate(() => window.akeTest.commit());
+  await page.evaluate((ms) => window.akeTest.advanceClock(ms), 2 * HOUR_MS);
   const drops = await waitUntil(
     "テーブルごとの期限切れドロップ",
     () => page.evaluate(() => window.akeTest.retentionDrops()),
@@ -386,13 +407,13 @@ test("2 つ目のタブが違うストアのリテンションを明示すると
   const directory = storeDirectory("store-ret-tab-conflict");
   await openPage(page);
   await page.evaluate((options) => window.akeTest.openStore(options), {
-    ...withPartition({ directory, retention: { maxAgeMs: 500 } }),
+    ...storeOptions({ directory, retention: { maxAgeMs: HOUR_MS } }),
   });
   const second = await context.newPage();
   await openPage(second);
   const error = await second.evaluate(
     (options) => window.akeTest.openStoreError(options),
-    withPartition({ directory, retention: { maxAgeMs: 1000 } }),
+    storeOptions({ directory, retention: { maxAgeMs: 2 * HOUR_MS } }),
   );
   assert.ok(
     error.startsWith("StoreRetentionConflictError|true|"),
@@ -403,25 +424,25 @@ test("2 つ目のタブが違うストアのリテンションを明示すると
     `違うストアのリテンションが拒否されていない: ${error}`,
   );
   // 1 つ目のタブは、起動したときの実効値を保っている
-  assert.equal(await page.evaluate(() => window.akeTest.retentionMaxAgeMs()), 500);
+  assert.equal(await page.evaluate(() => window.akeTest.retentionMaxAgeMs()), HOUR_MS);
   await page.evaluate(() => window.akeTest.closeStore());
 });
 
-test("2 つ目のタブが違うパーティション幅を明示すると拒否される", async ({ page, context }) => {
+test("2 つ目のタブが違うローテーションの間隔を明示すると拒否される", async ({ page, context }) => {
   const directory = storeDirectory("ret-width");
   await openPage(page);
   await page.evaluate((options) => window.akeTest.openStore(options), {
-    ...withPartition({ directory, retention: { maxAgeMs: MAX_AGE_MS } }),
+    ...storeOptions({ directory, retention: { maxAgeMs: MAX_AGE_MS } }),
   });
   const second = await context.newPage();
   await openPage(second);
   const error = await second.evaluate((options) => window.akeTest.openStoreError(options), {
     directory,
-    partitionMs: PARTITION_MS * 2,
+    segmentIntervalMs: 60_000,
   });
   assert.ok(
-    error.includes("different options") && error.includes("partitionMs"),
-    `パーティション幅の不一致が拒否されていない: ${error}`,
+    error.includes("different options") && error.includes("segmentIntervalMs"),
+    `ローテーションの間隔の不一致が拒否されていない: ${error}`,
   );
   // 1 つ目のタブは、起動したときの設定を保っている
   assert.equal(await page.evaluate(() => window.akeTest.retentionMaxAgeMs()), MAX_AGE_MS);
@@ -473,14 +494,13 @@ test("低レベル API の時計注入だけでリテンションを確認でき
   await openPage(page);
   await page.evaluate((options) => window.akeTest.openLowLevel(options), {
     directory,
-    partitionMs: 1000,
     initialClock: { wallMs: 0, monotonicMs: 0 },
-    retention: { maxAgeMs: 1000 },
+    retention: { maxAgeMs: HOUR_MS },
   });
   await page.evaluate(() => window.akeTest.appendLowLevelRows(1));
   await page.evaluate(() => window.akeTest.commitLowLevel());
-  // 実時間を待たず、時計を 2000 ms まで進めるだけでドロップされる
-  await page.evaluate(() => window.akeTest.tickLowLevel(2000));
+  // 実時間を待たず、時計を 2 時間まで進めるだけでドロップされる
+  await page.evaluate((ms) => window.akeTest.tickLowLevel(ms), 2 * HOUR_MS);
   const drops = await page.evaluate(() => window.akeTest.dropsLowLevel());
   assert.ok(
     drops.some((dropped) => dropped.table === "low"),
@@ -496,14 +516,13 @@ test("低レベル API のドロップに失敗すると通知され、次のテ
   await openPage(page);
   await page.evaluate((options) => window.akeTest.openLowLevel(options), {
     directory,
-    partitionMs: 1000,
     initialClock: { wallMs: 0, monotonicMs: 0 },
-    retention: { maxAgeMs: 1000 },
+    retention: { maxAgeMs: HOUR_MS },
     failDeleteDirectory: true,
   });
   await page.evaluate(() => window.akeTest.appendLowLevelRows(1));
   await page.evaluate(() => window.akeTest.commitLowLevel());
-  await page.evaluate(() => window.akeTest.tickLowLevel(2000));
+  await page.evaluate((ms) => window.akeTest.tickLowLevel(ms), 2 * HOUR_MS);
   const failures = await page.evaluate(() => window.akeTest.failuresLowLevel());
   assert.ok(
     failures.some((failed) => failed.table === "low"),
@@ -513,7 +532,7 @@ test("低レベル API のドロップに失敗すると通知され、次のテ
   await page.evaluate(() => {
     window.akeTest.setLowLevelFailDeleteDirectory(false);
   });
-  await page.evaluate(() => window.akeTest.tickLowLevel(3000));
+  await page.evaluate((ms) => window.akeTest.tickLowLevel(ms), 2 * HOUR_MS + 100);
   const drops = await page.evaluate(() => window.akeTest.dropsLowLevel());
   assert.ok(
     drops.some((dropped) => dropped.table === "low"),
@@ -527,9 +546,8 @@ test("低レベル API の同期失敗はセグメントの失敗として通知
   await openPage(page);
   await page.evaluate((options) => window.akeTest.openLowLevel(options), {
     directory,
-    partitionMs: 1000,
     initialClock: { wallMs: 0, monotonicMs: 0 },
-    retention: { maxAgeMs: 1000 },
+    retention: { maxAgeMs: HOUR_MS },
     failSync: true,
   });
   await page.evaluate(() => window.akeTest.appendLowLevelRows(1));
@@ -552,9 +570,8 @@ test("低レベル API の名前変更失敗はセグメントの失敗として
   await openPage(page);
   await page.evaluate((options) => window.akeTest.openLowLevel(options), {
     directory,
-    partitionMs: 1000,
     initialClock: { wallMs: 0, monotonicMs: 0 },
-    retention: { maxAgeMs: 1000 },
+    retention: { maxAgeMs: HOUR_MS },
     failRename: true,
   });
   await page.evaluate(() => window.akeTest.appendLowLevelRows(1));
@@ -577,9 +594,9 @@ test("JSON テーブルにもテーブルごとのリテンションを指定で
   await openPage(page);
   // ストア全体のリテンションは指定せず、テーブルごとの設定だけでドロップする
   await page.evaluate((options) => window.akeTest.openStore(options), {
-    ...withPartition({
+    ...storeOptions({
       directory,
-      retention: { tableMaxAgeMs: { events: PARTITION_MS } },
+      retention: { tableMaxAgeMs: { events: HOUR_MS } },
     }),
   });
   await page.evaluate(async () => {
@@ -588,6 +605,7 @@ test("JSON テーブルにもテーブルごとのリテンションを指定で
     ]);
   });
   await page.evaluate(() => window.akeTest.commit());
+  await page.evaluate((ms) => window.akeTest.advanceClock(ms), 2 * HOUR_MS);
   const drops = await waitUntil(
     "JSON テーブルの期限切れドロップ",
     () => page.evaluate(() => window.akeTest.retentionDrops()),

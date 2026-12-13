@@ -5,12 +5,17 @@ import { assert, test } from "vite-plus/test";
 import { expiryCutoffOf, partitionEndOf } from "../src/iceberg/retention.ts";
 import { parseSealedSegmentPath } from "../src/segment_path.ts";
 
-/** テストで使うパーティションの幅 (ミリ秒) */
-const PARTITION_MS = 500;
+/** テストで使うテーブルの partition spec (受け付けた時刻の 1 時間ごと) */
+const HOUR_SPEC = [{ transform: "hour" } as const];
+
+/** spec ID から spec を引く。spec 0 だけを持つテーブルである */
+function specOf(specId: number): readonly { readonly transform: "hour" }[] | undefined {
+  return specId === 0 ? HOUR_SPEC : undefined;
+}
 
 /** パーティションの終了時刻を取得し、取得できなければテストを失敗させる */
 function requiredPartitionEnd(path: string): bigint {
-  const end = partitionEndOf(path, PARTITION_MS);
+  const end = partitionEndOf({ relativePath: path }, specOf);
   if (end === undefined) {
     assert.fail(`パーティションの終了時刻を取得できない: path=${path}`);
   }
@@ -29,13 +34,27 @@ test("パーティションの終了時刻と起動後の猶予の両方で期�
   );
 
   // 稼働中に書いた行の期限は、パーティションの終了時刻から保持期間だけ経過した時点である。
-  // パスには幅が入っていないため、幅はストアの設定から取る。
+  // パスには幅が入っていないため、幅はテーブルの partition spec の時間 transform から取る
   const boundary = requiredPartitionEnd("tables/debug/p/10000/000000.parquet");
-  assert.equal(boundary, 10_500n);
-  assert.equal(expiryCutoffOf(retention, "debug", { wallMs, elapsedMs: 1499 }), boundary - 1n);
-  assert.equal(expiryCutoffOf(retention, "debug", { wallMs, elapsedMs: 1500 }), boundary);
+  assert.equal(boundary, 3_610_000n);
+  assert.equal(
+    expiryCutoffOf(retention, "debug", { wallMs: Number(boundary) - 1, elapsedMs: 1000 }),
+    boundary - 1n,
+  );
+  assert.equal(
+    expiryCutoffOf(retention, "debug", { wallMs: Number(boundary), elapsedMs: 1000 }),
+    boundary,
+  );
   // 期限の判定に使えないパスは例外にせず、対象外にする
-  assert.isUndefined(partitionEndOf("tables/debug/not-a-segment.parquet", PARTITION_MS));
+  assert.isUndefined(
+    partitionEndOf({ relativePath: "tables/debug/not-a-segment.parquet" }, specOf),
+  );
+  // 時間 transform のフィールドを持たない spec では、終了時刻を決めない
+  assert.isUndefined(
+    partitionEndOf({ relativePath: "tables/debug/p/10000/000000.parquet" }, () => [
+      { column: "label", transform: "identity" },
+    ]),
+  );
 });
 
 test("物理削除は有効な確定済みセグメントのパスに限定する", () => {

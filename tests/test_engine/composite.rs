@@ -5,6 +5,7 @@
 //! 名前になり、復旧でコンポーネントの数と種類を厳密に確かめる。連番・ローテーション・
 //! コンパクション・リテンションの拒否も複合キーに合わせて確かめる。
 
+use ake::action::Action;
 use ake::config::{EngineConfig, Retention};
 use ake::engine::Engine;
 use ake::error::Error;
@@ -545,27 +546,98 @@ fn compaction_merges_segments_of_the_same_composite_key() {
     assert_eq!(rows, 4, "まとめた後に行が失われている");
 }
 
-/// 複数フィールドの spec には、保持期間を適用できない。
+/// 複数フィールドの spec でも、時間 transform のフィールドを持つパーティションは、
+/// Iceberg のパーティション単位で丸ごと期限切れになる。
+///
+/// 時間 + 値の spec では、値ごとにパーティションが分かれていても、期限は時間 transform の
+/// ウィンドウの終了から決まる。ウィンドウの終了を過ぎていないパーティションは残す。
 #[test]
-fn retention_rejects_a_composite_partition() {
+fn retention_drops_composite_partitions_by_the_time_window() {
+    // 既定のテーブルの時間 transform (hour) のウィンドウの幅 (ミリ秒)
+    const HOUR_MS: u64 = 3_600_000;
+
     let mut config = EngineConfig::new();
     config.retention = Retention {
-        max_age_ms: Some(3_600_000),
+        max_age_ms: Some(HOUR_MS),
         table_max_age_ms: Default::default(),
     };
-    let (mut engine, _storage) = ready_engine(config);
-    let error = engine
+    let (mut engine, mut storage) = ready_engine(config);
+    let table = engine
         .create_table_with_partition(
             "events",
             time_and_string_schema(),
             time_and_string_identity(),
         )
-        .expect_err("複数フィールドの spec に保持期間は適用できない");
+        .expect("複数フィールドの spec にも保持期間を適用できる");
+
+    // ウィンドウ 0 のパーティションに、2 つの値の行を公開する
+    engine
+        .append(table, &time_and_string_batch(&["a", "b"]), 0)
+        .expect("追加できる");
+    engine.commit().expect("コミットできる");
+    storage.run(&mut engine);
+    notifications(&mut engine);
+    assert_eq!(engine.segments().len(), 2, "値ごとにセグメントができない");
+
+    // 次のウィンドウへ進め、さらに保持期間を過ぎるまで単調時計を進める。削除はティック
+    // ごとに 1 件ずつ依頼されるため、2 つのパーティションの分だけ進める
+    let mut dropped: Vec<u64> = Vec::new();
+    for index in 0..2 {
+        let now_ms = 2 * HOUR_MS + index;
+        engine
+            .handle_event(Event::Tick { now_ms })
+            .expect("ティックを受け付ける");
+        let action = engine.poll_action().expect("削除が依頼される");
+        assert!(
+            matches!(action, Action::DeleteDirectory { .. }),
+            "削除以外の操作が依頼された: {action:?}"
+        );
+        let event = storage.execute(action);
+        engine
+            .handle_event(event)
+            .expect("削除の結果を受け付けられる");
+        dropped.extend(
+            notifications(&mut engine)
+                .into_iter()
+                .filter_map(|notification| match notification {
+                    Notification::PartitionDropped {
+                        table,
+                        partition_start_ms,
+                        partition_end_ms,
+                        segments,
+                        ..
+                    } => {
+                        assert_eq!(table, "events");
+                        assert_eq!(segments, 1, "1 つのパーティションに 1 つのセグメント");
+                        assert_eq!(
+                            partition_end_ms, HOUR_MS,
+                            "終了時刻がウィンドウの終わりと違う"
+                        );
+                        Some(partition_start_ms)
+                    }
+                    _ => None,
+                }),
+        );
+    }
+    // 値ごとに分かれた 2 つのパーティションが、どちらも丸ごと落ちる
     assert_eq!(
-        error,
-        Error::CompositePartitionWithRetention {
-            name: String::from("events"),
-        }
+        dropped.len(),
+        2,
+        "時間コンポーネントのパーティションが落ちていない"
+    );
+    assert!(
+        dropped
+            .iter()
+            .all(|partition_start_ms| *partition_start_ms == 0),
+        "落としたパーティションの開始時刻が違う: {dropped:?}"
+    );
+    assert!(
+        engine.segments().is_empty(),
+        "期限切れのセグメントが残っている"
+    );
+    assert!(
+        !storage.files.keys().any(|path| path.contains("/p/")),
+        "期限切れのファイルが残っている"
     );
 }
 

@@ -11,18 +11,15 @@ pub struct SegmentInfo {
     pub path: String,
     /// セグメントが属するテーブルの名前。
     pub table: String,
-    /// パーティションの幅 (ミリ秒)。
-    ///
-    /// identity transform のパーティションでは時間の幅に意味がないが、既存の呼び出し側と
-    /// カタログの形を保つため、ストアの設定の幅をそのまま持つ。
-    pub partition_ms: u64,
     /// セグメントが属するパーティションのキー。
     ///
-    /// 時間 transform ではパーティションの開始時刻、identity transform では Int64 か
+    /// 時間 transform ではウィンドウの開始時刻、identity transform では Int64 か
     /// String のカラムの値である。複数フィールドの spec では、フィールドの並び順に
     /// コンポーネントを並べた複合キーになる。区別しないと、時間のパーティションと identity
     /// のパーティションを取り違えて、リテンションやコンパクションの対象を誤る。値 transform
     /// のソースが NULL の行は、そのフィールドを NULL のコンポーネントにする。
+    ///
+    /// パーティションの幅は spec の時間 transform から決まるため、この情報には持たない。
     pub partition: PartitionKey,
     /// パーティションの中でのセグメントの連番。
     ///
@@ -42,11 +39,12 @@ pub struct SegmentInfo {
 }
 
 impl SegmentInfo {
-    /// 時間 transform のパーティションの開始時刻を返す。
+    /// 時間 transform のウィンドウの開始時刻を返す。
     ///
-    /// identity transform のパーティションでは `None` を返す。
+    /// 複数フィールドの spec でも、時間 transform のフィールドがあれば値を返す。
+    /// 時間 transform のフィールドが無いパーティションでは `None` を返す。
     pub fn partition_start_ms(&self) -> Option<u64> {
-        self.partition.time_window()
+        self.partition.time_start_ms()
     }
 
     /// identity transform の Int64 のパーティションの値を返す。

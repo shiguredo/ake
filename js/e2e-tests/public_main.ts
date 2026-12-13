@@ -38,7 +38,6 @@ export interface PublicAkeTestApi {
   /** Store を開く */
   readonly openStore: (options: {
     readonly directory: string;
-    readonly partitionMs?: number;
     readonly autoCommitIntervalMs?: number;
   }) => Promise<void>;
   /** 行を追加する */

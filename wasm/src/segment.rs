@@ -32,14 +32,6 @@ impl Engine {
             .map_or_else(String::new, |segment| segment.table.clone())
     }
 
-    /// 確定済みのセグメントのパーティションの幅 (ミリ秒) を返す。
-    /// 添字が範囲外の場合は 0 を返す。
-    #[wasm_bindgen(js_name = segmentPartitionMs)]
-    pub fn segment_partition_ms(&self, index: usize) -> f64 {
-        self.segment(index)
-            .map_or(0.0, |segment| segment.partition_ms as f64)
-    }
-
     /// 確定済みのセグメントのパーティションの開始時刻 (エポックミリ秒) を返す。
     ///
     /// 時間 transform ではないパーティションでは開始時刻がないため 0 を返す。値 transform の
@@ -62,16 +54,15 @@ impl Engine {
             .map_or(0, |segment| segment.partition.spec_id())
     }
 
-    /// 確定済みのセグメントが、単一フィールドの時間 transform のパーティションに属するかを
+    /// 確定済みのセグメントが、時間 transform のコンポーネントを持つパーティションに属するかを
     /// 返す。
     ///
-    /// 複数フィールドのパーティションは、時間 transform を含んでいても `false` を返す。
-    /// リテンションは単一の時間フィールドのパーティションにだけ適用するためである。
-    /// 添字が範囲外の場合は `false` を返す。
+    /// 複数フィールドのパーティションでも、時間 transform のフィールドがあれば `true` を返す。
+    /// 値 transform だけのパーティションと、添字が範囲外の場合は `false` を返す。
     #[wasm_bindgen(js_name = segmentPartitionIsTime)]
     pub fn segment_partition_is_time(&self, index: usize) -> bool {
         self.segment(index)
-            .is_some_and(|segment| segment.partition.time_window().is_some())
+            .is_some_and(|segment| segment.partition.time_start_ms().is_some())
     }
 
     /// 確定済みのセグメントの、Int64 の identity transform のパーティションの値を返す。

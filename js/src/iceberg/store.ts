@@ -23,14 +23,11 @@ import {
   currentPartitionOf,
   isSamePartitionDefinition,
   isSingleTimePartition,
-  isSingleTimePartitionDefinition,
-  isTimeTransformName,
   normalizePartition,
   partitionHistoryOf,
   validatePartition,
 } from "../partition.ts";
 import type { PartitionHistory } from "../partition.ts";
-import { DEFAULT_PARTITION_MS } from "../retention.ts";
 import { defaultsOf, fieldsOf } from "../schema.ts";
 import type {
   ColumnDefaults,
@@ -40,7 +37,13 @@ import type {
   Schema,
 } from "../schema.ts";
 import { parseSealedSegmentPath } from "../segment_path.ts";
-import { Store, isTimePartitionSegment, openConfiguredStore } from "../store.ts";
+import {
+  Store,
+  isTimePartitionSegment,
+  openConfiguredStore,
+  registerStoreInternalOperations,
+  storeInternalOperations,
+} from "../store.ts";
 import type { DroppedRows, SegmentInfo, Snapshot, StorageFailure, StoreOptions } from "../store.ts";
 import type { CompactionResult, StartupExpiryCandidates } from "../wasm.ts";
 import { IcebergCatalog, lastUpdatedMsOf, toIcebergCatalogRecord } from "./catalog.ts";
@@ -50,7 +53,6 @@ import {
   deletedFilesOf,
   expectedPartitionSpec,
   partitionHistoryOfMetadata,
-  partitionSpecOfMetadata,
   partitionSpecsOfMetadata,
   shreddingPropertiesOf,
   shreddedColumnsOf,
@@ -91,6 +93,7 @@ import {
   normalizeIcebergRetention,
   partitionEndOf,
   retentionAgeOf,
+  specPartitionEndOf,
 } from "./retention.ts";
 import type { RetentionOptions } from "./retention.ts";
 import { hasSamePartitionRange, isInputOf, rangesOverlap } from "./segments.ts";
@@ -129,6 +132,22 @@ export interface IcebergStoreOptions extends StoreOptions {
    * 参照する古いスナップショットは、容量を回収するため、この数に達する前でも外す。
    */
   readonly snapshotRetentionCount?: number;
+}
+
+/**
+ * IcebergStore の内部経路だけで使う設定
+ *
+ * 公開 API には出さない。E2E テストが、過去に書いたデータを作るためにだけ使う。
+ * 配布エントリには含めない。
+ */
+export interface IcebergStoreInternalOptions {
+  /**
+   * テスト専用: エンジンを起動する実時刻をずらすミリ秒
+   *
+   * 過去に書いたデータを作るために、E2E テストだけが使う。ストアを起動するときにだけ
+   * 効く。
+   */
+  readonly initialWallOffsetMs?: number;
 }
 
 /** metadata.json の partition spec の 2 つが、フィールドの並びまで同じかどうかを返す */
@@ -282,8 +301,31 @@ async function retireFailedRewriteOutputs(
   await catalog.publishMaintenance([], new Map(), new Set(paths));
 }
 
+/** 非公開の生成処理を、モジュール内の試験用入口から呼ぶ */
+let openIcebergStoreWithOptions: (
+  options: IcebergStoreOptions,
+  internal: IcebergStoreInternalOptions,
+) => Promise<IcebergStore>;
+
+/**
+ * 内部経路だけで使う IcebergStore の生成
+ *
+ * 公開 API には出さない。E2E テストが、公開の設定にない値を渡すためにだけ使う。
+ * 配布エントリには含めない。
+ */
+export function openIcebergStoreInternal(
+  options: IcebergStoreOptions,
+  internal: IcebergStoreInternalOptions = {},
+): Promise<IcebergStore> {
+  return openIcebergStoreWithOptions(options, internal);
+}
+
 /** カタログが参照するファイルだけを見せるストア */
 export class IcebergStore {
+  static {
+    openIcebergStoreWithOptions = (options, internal) => IcebergStore.#open(options, internal);
+  }
+
   readonly #store: Store;
   readonly #catalog: IcebergCatalog;
   readonly #directory: string;
@@ -293,8 +335,6 @@ export class IcebergStore {
   readonly #autoCompactMinSegments: number;
   /** 保持する Iceberg のスナップショット数 */
   readonly #snapshotRetentionCount: number;
-  /** パーティションの幅 (ミリ秒)。パスに含まれないため、期限の判定にはこの値を使う */
-  readonly #partitionMs: number;
   readonly #retention: RetentionOptions | undefined;
   /** 期限切れに見えるが、エンジンの起動時はまだ削除しないデータ */
   readonly startupExpiryCandidates: StartupExpiryCandidates;
@@ -343,7 +383,6 @@ export class IcebergStore {
     autoCommitIntervalMs: number,
     autoCompactMinSegments: number,
     snapshotRetentionCount: number,
-    partitionMs: number,
     retention: RetentionOptions | undefined,
     startupExpiryCandidates: StartupExpiryCandidates,
   ) {
@@ -355,7 +394,6 @@ export class IcebergStore {
     this.#autoCommitIntervalMs = autoCommitIntervalMs;
     this.#autoCompactMinSegments = autoCompactMinSegments;
     this.#snapshotRetentionCount = snapshotRetentionCount;
-    this.#partitionMs = partitionMs;
     this.#retention = retention;
     this.startupExpiryCandidates = Object.freeze(startupExpiryCandidates);
   }
@@ -366,9 +404,22 @@ export class IcebergStore {
    * エンジンを起動する前に、カタログが参照していない Parquet を回収する。前回の
    * 公開に失敗したデータが対象である。開いた後は、一定間隔で自動的にカタログを更新する。
    */
-  static async open(options: IcebergStoreOptions): Promise<IcebergStore> {
-    const partitionMs = options.partitionMs ?? DEFAULT_PARTITION_MS;
-    const retention = normalizeIcebergRetention(options.retention, options.partitionMs);
+  static open(options: IcebergStoreOptions): Promise<IcebergStore> {
+    // 公開の入口からは内部設定を渡さない
+    return openIcebergStoreInternal(options);
+  }
+
+  /**
+   * ストアとカタログを開く本体
+   *
+   * private なコンストラクタを呼べるように、実装はクラスの中に置く。内部設定は
+   * openIcebergStoreInternal からだけ渡ってくる。
+   */
+  static async #open(
+    options: IcebergStoreOptions,
+    internal: IcebergStoreInternalOptions,
+  ): Promise<IcebergStore> {
+    const retention = normalizeIcebergRetention(options.retention);
     const snapshotRetentionCount = options.snapshotRetentionCount ?? 2;
     if (!Number.isSafeInteger(snapshotRetentionCount) || snapshotRetentionCount < 1) {
       throw new RangeError("snapshotRetentionCount must be a positive safe integer");
@@ -394,9 +445,6 @@ export class IcebergStore {
     try {
       catalog = await IcebergCatalog.open(catalogName);
       await catalog.bindDirectory(options.directory);
-      // 保持期間は受け付けた時刻で区切ったパーティションにだけ使える。既存のカタログに
-      // 値 transform のテーブルがある場合は、開く前に拒否する
-      await ensureRetentionCompatible(catalog, retention);
       await gcOrphanFiles(options.directory, catalog, catalogName);
       // エンジン自身の自動コンパクションは行わない。カタログを更新しない書き換えは、
       // カタログが参照するファイルを消すためである。Iceberg のカタログは、自動コミットの
@@ -411,6 +459,9 @@ export class IcebergStore {
           keepSupersededSegments: true,
           icebergCatalogName: catalogName,
           icebergSettings: JSON.stringify([catalogName, snapshotRetentionCount, retention]),
+          ...(internal.initialWallOffsetMs === undefined
+            ? {}
+            : { initialWallOffsetMs: internal.initialWallOffsetMs }),
         },
       );
       const icebergStore = new IcebergStore(
@@ -421,10 +472,15 @@ export class IcebergStore {
         options.autoCommitIntervalMs ?? DEFAULT_MAINTENANCE_INTERVAL_MS,
         options.autoCompactMinSegments ?? 12,
         snapshotRetentionCount,
-        partitionMs,
         retention,
-        await startupExpiryCandidatesOf(catalog, store, retention, partitionMs),
+        await startupExpiryCandidatesOf(catalog, store, retention),
       );
+      // テスト専用の時計の操作を、包んでいるストアのものとして使えるようにする。配布
+      // エントリには含めない
+      const runningStore = store;
+      registerStoreInternalOperations(icebergStore, {
+        advanceClock: (ms) => storeInternalOperations(runningStore).advanceClock(ms),
+      });
       // すでに参照を外したファイルだけを起動時に回収する。保持数の変更は次の公開と同時に適用する。
       await icebergStore.#reclaimFiles();
       icebergStore.#startAutoCommit();
@@ -461,12 +517,6 @@ export class IcebergStore {
     // 不正な指定は、カタログやストレージに触れる前に拒否する
     const partition = normalizePartition(options.partition);
     validatePartition(partition, fields);
-    // 保持期間を適用できるのは、単一の時間 transform のフィールドだけの spec である
-    if (!isSingleTimePartition(partition) && this.#retention !== undefined) {
-      throw new RangeError(
-        `value partition cannot be combined with retention: partition=${JSON.stringify(partition)}`,
-      );
-    }
     const defaults = defaultsOf(fields, options.defaults);
     const change = await this.#schemaChangeOf(name, fields, defaults);
     if (change === "mismatch") {
@@ -529,7 +579,7 @@ export class IcebergStore {
    * カタログの metadata.json は、次の commit で新しい spec の履歴に更新する。変更だけを
    * 行った場合は、データファイルが変わらなくても新しい版を公開する。
    *
-   * 値 transform のパーティションを含む spec は、保持期間を設定したストアでは使えない。
+   * 値 transform だけのパーティションは、時間では期限切れにならない。
    * JSON テーブルではパーティションを変更できない。
    */
   async alterPartition(name: string, partition: PartitionSpec): Promise<number> {
@@ -540,12 +590,6 @@ export class IcebergStore {
     const current = normalizePartition(partition);
     // JSON テーブルのパーティションは時間 transform だけであるため、カラムの型は要らない
     validatePartition(current, registered.kind === "scalar" ? fieldsOf(registered.schema) : []);
-    // 保持期間を適用できるのは、単一の時間 transform のフィールドだけの spec である
-    if (!isSingleTimePartitionDefinition(current) && this.#retention !== undefined) {
-      throw new RangeError(
-        `value partition cannot be combined with retention: partition=${JSON.stringify(current)}`,
-      );
-    }
     if (registered.kind !== "scalar") {
       throw new RangeError(`json tables do not support partition evolution: table=${name}`);
     }
@@ -1147,17 +1191,37 @@ export class IcebergStore {
     ) {
       return;
     }
+    // パーティションの終了時刻は、テーブルの partition spec の時間 transform から決まる。
+    // カタログの現在の版から spec の履歴を読み、テーブルごとに引けるようにする
+    const currents = new Map<string, CatalogRecord | undefined>();
+    const histories = new Map<string, PartitionHistory | undefined>();
+    for (const table of await this.#catalog.listTables()) {
+      const current = await this.#catalog.load(table);
+      currents.set(table, current);
+      histories.set(
+        table,
+        this.#tables.get(table)?.partitions ??
+          (current === undefined ? undefined : partitionHistoryOfMetadata(current.metadataBytes)),
+      );
+    }
+    const specOf = (table: string, specId: number): readonly PartitionDefinition[] | undefined =>
+      histories.get(table)?.specs[specId];
+
     const snapshot = await this.#store.snapshotWithoutLease();
     const expiredSegments = new Set<string>();
     try {
       for (const segment of snapshot.segments) {
-        const deadline = expiryCutoffOf(retention, segment.table, clock);
-        // 値 transform のパーティションは受け付けた時刻を持たないため期限切れにしない
-        if (
-          isTimePartitionSegment(segment) &&
-          deadline !== undefined &&
-          BigInt(segment.partitionStartMs) + BigInt(segment.partitionMs) <= deadline
-        ) {
+        // 値 transform だけのパーティションは受け付けた時刻を持たないため期限切れにしない
+        const deadline = isTimePartitionSegment(segment)
+          ? expiryCutoffOf(retention, segment.table, clock)
+          : undefined;
+        const spec =
+          deadline === undefined ? undefined : specOf(segment.table, segment.partitionSpecId);
+        const end =
+          spec === undefined
+            ? undefined
+            : specPartitionEndOf(spec, BigInt(segment.partitionStartMs));
+        if (deadline !== undefined && end !== undefined && end <= deadline) {
           expiredSegments.add(segment.path);
         }
       }
@@ -1167,67 +1231,81 @@ export class IcebergStore {
 
     const records: CatalogRecord[] = [];
     const expiredByAge = new Map<string, ReadonlySet<number>>();
-    for (const table of await this.#catalog.listTables()) {
+    for (const [table, current] of currents) {
       const deadline = expiryCutoffOf(retention, table, clock);
-      const current = deadline === undefined ? undefined : await this.#catalog.load(table);
-      // 値 transform のテーブルは期限切れにしない
-      const partitionSpec =
-        current === undefined ? undefined : partitionSpecOfMetadata(current.metadataBytes);
-      if (
-        deadline !== undefined &&
-        current !== undefined &&
-        (partitionSpec === undefined ||
-          (partitionSpec.length === 1 && isTimeTransformName(partitionSpec[0]?.transform ?? "")))
-      ) {
-        // カタログにパーティションの情報があれば、パスを読み直さずに期限を判定する
-        const expired = (file: {
-          readonly relativePath: string;
-          readonly partitionStartMs?: number;
-          readonly partitionMs?: number;
-        }): boolean => {
-          if (file.partitionStartMs !== undefined && file.partitionMs !== undefined) {
-            return BigInt(file.partitionStartMs) + BigInt(file.partitionMs) <= deadline;
-          }
-          const end = partitionEndOf(file.relativePath, this.#partitionMs);
-          // 期限切れの判定に使えないパスは、対象から外して保守を止めない
-          return end !== undefined && end <= deadline;
-        };
-        const versions = await this.#catalog.listVersions(table);
-        // 書き直しでパスが変わった過去版も、同じ期限切れパーティションを参照していれば外す。
-        // 現行版から期限切れファイルが消えている場合でも、過去版だけを外せるようにする。
-        const irrelevant = new Set(
-          versions
-            .filter((record) => record.dataFiles.some(expired))
-            .map((record) => record.version),
+      if (current !== undefined && deadline !== undefined) {
+        const result = await this.#expireTableFiles(
+          table,
+          current,
+          deadline,
+          (specId) => specOf(table, specId),
+          histories.get(table),
         );
-        if (irrelevant.size > 0) {
-          expiredByAge.set(table, irrelevant);
-        }
-        const removed = new Set(current.dataFiles.filter(expired).map((file) => file.relativePath));
-        if (removed.size > 0) {
-          const retained = this.#previousVersions(
-            versions.filter((record) => !irrelevant.has(record.version)),
-          );
-          // spec の履歴も渡し、削除後の metadata でも古い spec のデータを読めるようにする
-          const history =
-            this.#tables.get(current.table)?.partitions ??
-            partitionHistoryOfMetadata(current.metadataBytes);
-          records.push(
-            await buildDeleteSnapshot(
-              current,
-              removed,
-              retained,
-              history === undefined ? undefined : currentPartitionOf(history),
-              history?.specs,
-              history?.currentSpecId,
-            ),
-          );
+        if (result !== undefined) {
+          if (result.expiredVersions.size > 0) {
+            expiredByAge.set(table, result.expiredVersions);
+          }
+          if (result.record !== undefined) {
+            records.push(result.record);
+          }
         }
       }
     }
     if (records.length > 0 || expiredByAge.size > 0 || expiredSegments.size > 0) {
       await this.#publishAndExpire(records, expiredByAge, expiredSegments);
     }
+  }
+
+  /**
+   * テーブルのカタログの版から、期限切れのデータファイルを外した新しい版を組み立てる
+   *
+   * 期限切れのデータファイルが 1 つも無い場合でも、期限切れのパーティションを参照する過去版が
+   * あれば、その版を返す。データファイルの期限は、spec の時間 transform とカタログに記録した
+   * パーティションの開始時刻から決める。
+   */
+  async #expireTableFiles(
+    table: string,
+    current: CatalogRecord,
+    deadline: bigint,
+    specOf: (specId: number) => readonly PartitionDefinition[] | undefined,
+    history: PartitionHistory | undefined,
+  ): Promise<
+    | {
+        readonly record: CatalogRecord | undefined;
+        readonly expiredVersions: ReadonlySet<number>;
+      }
+    | undefined
+  > {
+    const expired = (file: {
+      readonly relativePath: string;
+      readonly partitionStartMs?: number;
+    }): boolean => {
+      const end = partitionEndOf(file, specOf);
+      return end !== undefined && end <= deadline;
+    };
+    const versions = await this.#catalog.listVersions(table);
+    // 書き直しでパスが変わった過去版も、同じ期限切れパーティションを参照していれば外す。
+    // 現行版から期限切れファイルが消えている場合でも、過去版だけを外せるようにする
+    const expiredVersions = new Set(
+      versions.filter((record) => record.dataFiles.some(expired)).map((record) => record.version),
+    );
+    const removed = new Set(current.dataFiles.filter(expired).map((file) => file.relativePath));
+    if (removed.size === 0) {
+      return expiredVersions.size === 0 ? undefined : { record: undefined, expiredVersions };
+    }
+    const retained = this.#previousVersions(
+      versions.filter((record) => !expiredVersions.has(record.version)),
+    );
+    // spec の履歴も渡し、削除後の metadata でも古い spec のデータを読めるようにする
+    const record = await buildDeleteSnapshot(
+      current,
+      removed,
+      retained,
+      history === undefined ? undefined : currentPartitionOf(history),
+      history?.specs,
+      history?.currentSpecId,
+    );
+    return { record, expiredVersions };
   }
 
   /** 次の版を作った後も保持する過去版 */
@@ -2144,7 +2222,6 @@ export class IcebergStore {
                 // 書き換えの入出力は同じパーティションにある。別のパーティションの
                 // セグメントを置き換え済みと誤認しないよう、パーティションのディレクトリ名も
                 // 比べる。複数フィールドのパーティションでも一意な名前である
-                output.partitionMs === input.partitionMs &&
                 output.partitionStartMs === input.partitionStartMs &&
                 output.partitionName === input.partitionName &&
                 input.sequence >= output.sequence &&
@@ -2222,7 +2299,6 @@ function lineageOf(
     if (
       file.firstRowId === undefined ||
       file.dataSequenceNumber === undefined ||
-      file.partitionMs === undefined ||
       file.partitionStartMs === undefined
     ) {
       throw new Error(`cannot rewrite a table without lineage or partition: table=${table}`);
@@ -2274,44 +2350,11 @@ function rewrittenFilesOf(
   return rewrittenFiles;
 }
 
-/**
- * 保持期間と値 transform のパーティションを併用していないことを確かめる
- *
- * 値 transform のパーティションは受け付けた時刻を持たないため、期限切れにできない。
- * カタログにそのようなテーブルがある場合は、データを失わないよう開く前に拒否する。
- */
-async function ensureRetentionCompatible(
-  catalog: IcebergCatalog,
-  retention: RetentionOptions | undefined,
-): Promise<void> {
-  if (retention === undefined) {
-    return;
-  }
-  for (const table of await catalog.listTables()) {
-    const record = await catalog.load(table);
-    const partitionSpecs =
-      record === undefined ? undefined : partitionSpecsOfMetadata(record.metadataBytes);
-    // 履歴のどの spec も、複数フィールドや値 transform を含んではならない。過去の spec が
-    // 時刻で区切っていないと、そのデータの期限を決められない
-    for (const partitionSpec of partitionSpecs ?? []) {
-      if (
-        partitionSpec.length !== 1 ||
-        !isTimeTransformName(partitionSpec[0]?.transform ?? "identity")
-      ) {
-        throw new RangeError(
-          `retention cannot be combined with a value partition: table=${table}, partition=${JSON.stringify(partitionSpec)}`,
-        );
-      }
-    }
-  }
-}
-
 /** ワーカーの起動時点で期限切れに見えた、現在のスナップショットのデータを集計する */
 async function startupExpiryCandidatesOf(
   catalog: IcebergCatalog,
   store: Store,
   retention: RetentionOptions | undefined,
-  partitionMs: number,
 ): Promise<StartupExpiryCandidates> {
   if (retention === undefined) {
     return { partitions: 0, segments: 0, bytes: 0n };
@@ -2325,9 +2368,12 @@ async function startupExpiryCandidatesOf(
     const age = retentionAgeOf(retention, table);
     const record = age === undefined ? undefined : await catalog.load(table);
     if (record !== undefined && age !== undefined) {
+      // パーティションの終了時刻は、カタログに記録した spec の履歴から決める
+      const history = partitionHistoryOfMetadata(record.metadataBytes);
+      const specOf = (specId: number) => history?.specs[specId];
       const deadline = bootWall - BigInt(age);
       for (const file of record.dataFiles) {
-        const end = partitionEndOf(file.relativePath, partitionMs);
+        const end = partitionEndOf(file, specOf);
         if (end !== undefined && end <= deadline) {
           partitions.add(file.relativePath.slice(0, file.relativePath.lastIndexOf("/")));
           segments += 1;

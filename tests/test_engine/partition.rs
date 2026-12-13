@@ -197,9 +197,6 @@ fn recovery_continues_sequences_per_partition() {
         vec![Notification::Ready {
             deleted_incomplete_segments: 0,
             deleted_superseded_segments: 0,
-            expiry_candidate_partitions: 0,
-            expiry_candidate_segments: 0,
-            expiry_candidate_bytes: 0,
         }]
     );
     let table = engine.create_table("clock", schema()).expect("作成できる");
@@ -234,12 +231,11 @@ fn recovery_continues_sequences_per_partition() {
     );
 }
 
-/// パーティションの幅に整列していない開始時刻への追加は拒否され、復旧を壊すファイルを
-/// 書かない。
+/// 時間 transform のウィンドウの開始時刻に整列していない追加は拒否され、復旧を壊す
+/// ファイルを書かない。
 #[test]
 fn unaligned_partition_is_rejected() {
     let config = EngineConfig::new();
-    let partition_ms = config.partition_ms;
     let (mut engine, mut storage) = ready_engine(config);
     let table = engine.create_table("clock", schema()).expect("作成できる");
 
@@ -247,7 +243,7 @@ fn unaligned_partition_is_rejected() {
         engine.append_to_partition(table, 1_500, &batch(1)),
         Err(Error::UnalignedPartition {
             partition_start_ms: 1_500,
-            partition_ms,
+            transform: String::from("hour"),
         }),
         "整列していないパーティションへの追加が拒否されていない"
     );
@@ -269,9 +265,8 @@ fn unaligned_partition_is_rejected() {
 #[test]
 fn append_to_partition_rejects_a_partition_being_dropped() {
     let mut config = EngineConfig::new();
-    config.partition_ms = 1_000;
     config.retention = Retention {
-        max_age_ms: Some(2_000),
+        max_age_ms: Some(3_600_000),
         ..Retention::default()
     };
     let (mut engine, mut storage) = ready_engine(config);
@@ -285,10 +280,12 @@ fn append_to_partition_rejects_a_partition_being_dropped() {
     storage.run(&mut engine);
     notifications(&mut engine);
 
-    // ロジカルウォールを進めると、アクティブパーティションは 3000 へ移り、パーティション 0 は
-    // 期限切れになって削除待ちになる。削除の依頼はまだ実行していない
+    // ロジカルウォールを進めると、アクティブパーティションは次のウィンドウへ移り、
+    // パーティション 0 は期限切れになって削除待ちになる。削除の依頼はまだ実行していない
     engine
-        .handle_event(Event::Tick { now_ms: 3_000 })
+        .handle_event(Event::Tick {
+            now_ms: 2 * 3_600_000,
+        })
         .expect("ティックを受け付けられる");
     assert!(
         matches!(engine.poll_action(), Some(Action::DeleteDirectory { .. })),

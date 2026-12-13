@@ -721,11 +721,11 @@ test("コンパクションは、OPFS のセグメントを 1 つにまとめ、
 
 test("古い Snapshot は、削除して作り直したストアの新しいファイルを返さない", async ({ page }) => {
   const directory = storeDirectory("observations");
-  // 実行中にパーティションの境界をまたがないよう、幅を実行時間よりはるかに長くする。
-  // 新旧のファイルのパスが実際に同じになったことは、書き込みの後に実測して確かめる
-  const partitionMs = 3_600_000;
+  // パーティションの幅はテーブルの時間 transform (hour) から決まるため、実行中に境界を
+  // またぐことは通常ない。新旧のファイルのパスが実際に同じになったことは、書き込みの後に
+  // 実測して確かめる
   await openPage(page);
-  await page.evaluate((options) => window.akeTest.openStore(options), { directory, partitionMs });
+  await page.evaluate((options) => window.akeTest.openStore(options), { directory });
   await page.evaluate(async () => {
     await window.akeTest.appendSampleRows("samples", 0, 10, false);
   });
@@ -740,7 +740,7 @@ test("古い Snapshot は、削除して作り直したストアの新しいフ�
   await page.evaluate((name) => window.akeTest.destroyStore(name), directory);
 
   // 同じパーティションと連番で新しいファイルを作る
-  await page.evaluate((options) => window.akeTest.openStore(options), { directory, partitionMs });
+  await page.evaluate((options) => window.akeTest.openStore(options), { directory });
   await page.evaluate(async () => {
     await window.akeTest.appendSampleRows("samples", 0, 10, false);
   });

@@ -2,8 +2,12 @@
 
 import { validateName } from "./schema.ts";
 
-/** パーティション幅の既定値。単位はミリ秒 */
-export const DEFAULT_PARTITION_MS = 3_600_000;
+/** 保持期間として正しい、正の安全な整数かどうかを確かめる */
+function validateAge(age: number, location: string): void {
+  if (!Number.isSafeInteger(age) || age < 1) {
+    throw new RangeError(`invalid ${location}: expected a positive safe integer, actual=${age}`);
+  }
+}
 
 /** ストアを起動する時点で指定する保持期間 */
 export interface RetentionOptions {
@@ -13,16 +17,16 @@ export interface RetentionOptions {
   readonly tableMaxAgeMs?: Readonly<Record<string, number>>;
 }
 
-/** 保持期間を検証し、指定順序に依存しない設定を返す */
+/**
+ * 保持期間を検証し、指定順序に依存しない設定を返す
+ *
+ * 保持期間がテーブルの時間 transform のウィンドウの幅以上であることは、テーブルの時間単位が
+ * 分かるテーブルの登録と復旧のときに、エンジンが検証する。ストア全体の設定だけでは、時間の
+ * 単位を決められないためである。
+ */
 export function normalizeRetention(
   retention: RetentionOptions | false | undefined,
-  partitionMs: number,
 ): RetentionOptions | undefined {
-  if (!Number.isSafeInteger(partitionMs) || partitionMs <= 0) {
-    throw new RangeError(
-      `invalid partitionMs: expected a positive safe integer, actual=${partitionMs}`,
-    );
-  }
   if (retention === undefined || retention === false) {
     return;
   }
@@ -32,13 +36,6 @@ export function normalizeRetention(
   for (const key of Object.keys(retention)) {
     if (key !== "maxAgeMs" && key !== "tableMaxAgeMs") {
       throw new TypeError(`unknown retention option: name=${key}`);
-    }
-  }
-  function validateAge(age: number, location: string): void {
-    if (!Number.isSafeInteger(age) || age < partitionMs) {
-      throw new RangeError(
-        `invalid ${location}: expected a safe integer of at least ${partitionMs}, actual=${age}`,
-      );
     }
   }
   const { maxAgeMs, tableMaxAgeMs } = retention;
