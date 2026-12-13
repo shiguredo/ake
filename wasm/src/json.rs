@@ -6,14 +6,16 @@
 use std::string::{String, ToString};
 
 use ake::error::Error;
+use ake::iceberg::schema::PartitionTransform;
 use ake::id::TableId;
 use ake::json::{JsonColumn, JsonMapping, JsonType, TimestampFormat};
+use ake::partition::PartitionSpec;
 use wasm_bindgen::JsError;
 use wasm_bindgen::prelude::wasm_bindgen;
 
 use crate::engine::{Engine, js_error, to_milliseconds};
 use crate::kind::{AppendOutcome, JsonColumnType};
-use crate::table::for_each_value;
+use crate::table::{for_each_value, parse_partition_spec};
 
 #[wasm_bindgen]
 impl Engine {
@@ -73,15 +75,29 @@ impl Engine {
     /// テーブルのカラムは、型付きのカラムが追加した順に並び、最後に VARIANT のカラムが並ぶ。
     /// VARIANT のカラムの名前は `payload` で指定する。
     ///
+    /// `partition` は `{"transform": "hour"}` の形の JSON であり、省略した場合は受け付けた
+    /// 時刻の 1 時間ごとのパーティションになる。JSON テーブルでは値 transform を使えない
+    /// (VARIANT のカラムはパーティションのソースにできない)。
+    ///
     /// 成功しても失敗しても、組み立て中の対応は空になる。
     #[wasm_bindgen(js_name = createJsonTable)]
-    pub fn create_json_table(&mut self, name: &str, payload: String) -> Result<u32, JsError> {
+    pub fn create_json_table(
+        &mut self,
+        name: &str,
+        payload: String,
+        partition: Option<String>,
+    ) -> Result<u32, JsError> {
         let columns = core::mem::take(&mut self.json_columns);
         let shredded = core::mem::take(&mut self.json_shredding);
         let mapping = JsonMapping::with_shredding(columns, payload, shredded).map_err(js_error)?;
+        let schema = mapping.schema().clone();
+        let partition = match partition {
+            Some(text) => parse_partition_spec(schema.fields(), &text).map_err(js_error)?,
+            None => PartitionSpec::time(PartitionTransform::Hour),
+        };
         let table = self
             .engine
-            .create_table(name, mapping.schema().clone())
+            .create_table_with_partition(name, schema, partition)
             .map_err(js_error)?;
         self.json_tables.insert(table.get(), mapping);
         Ok(table.get())

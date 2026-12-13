@@ -7,9 +7,12 @@ use std::string::{String, ToString};
 use std::vec::Vec;
 
 use ake::error::Error;
+use ake::iceberg::schema::PartitionTransform;
 use ake::id::TableId;
 use ake::parquet::column::{Column, ColumnBatch, DefaultValue};
 use ake::parquet::schema::{DataType, Field, Schema};
+use ake::partition::{PartitionField, PartitionSpec, PartitionSpecs};
+use nojson::{RawJson, RawJsonValue};
 use wasm_bindgen::JsError;
 use wasm_bindgen::prelude::wasm_bindgen;
 
@@ -93,15 +96,85 @@ impl Engine {
 
     /// 組み立てたスキーマでテーブルを作り、その ID を返す。
     ///
+    /// `partition` は `{"column": "<カラム名>", "transform": "identity"}` や
+    /// `{"transform": "hour"}` の形の JSON、またはその配列である。配列の場合は、並び順のまま
+    /// 複数フィールドのパーティションになる。省略した場合は、受け付けた時刻の 1 時間ごとの
+    /// パーティションになる。値 transform (`identity`、`bucket[N]`、`void`) の
+    /// カラムは Int64 でなければならない (identity transform だけは String も受け付ける)。
+    ///
     /// 成功しても失敗しても、組み立て中のスキーマは空になる。
     #[wasm_bindgen(js_name = createTable)]
-    pub fn create_table(&mut self, name: &str) -> Result<u32, JsError> {
+    pub fn create_table(&mut self, name: &str, partition: Option<String>) -> Result<u32, JsError> {
         let fields = core::mem::take(&mut self.fields);
         let schema = Schema::new(fields).map_err(js_error)?;
+        let partition = match partition {
+            Some(text) => parse_partition_spec(schema.fields(), &text).map_err(js_error)?,
+            None => PartitionSpec::time(PartitionTransform::Hour),
+        };
         self.engine
-            .create_table(name, schema)
+            .create_table_with_partition(name, schema, partition)
             .map(TableId::get)
             .map_err(js_error)
+    }
+
+    /// 組み立てたスキーマで、partition spec の履歴を持つテーブルを作り、その ID を返す。
+    ///
+    /// `partition_specs` は spec ID の昇順に並ぶ spec の指定の配列である。各 spec は、
+    /// 1 つ以上のフィールドの指定を並べた配列である。`default_spec_id` は、新しい書き込みに
+    /// 使う spec の ID であり、履歴の添字である。既存のストアを開き直すときに、カタログに
+    /// 記録した履歴を渡す。
+    ///
+    /// 成功しても失敗しても、組み立て中のスキーマは空になる。
+    #[wasm_bindgen(js_name = createTableWithHistory)]
+    pub fn create_table_with_history(
+        &mut self,
+        name: &str,
+        partition_specs: &str,
+        default_spec_id: u32,
+    ) -> Result<u32, JsError> {
+        let fields = core::mem::take(&mut self.fields);
+        let schema = Schema::new(fields).map_err(js_error)?;
+        let specs =
+            parse_partition_spec_history(schema.fields(), partition_specs).map_err(js_error)?;
+        let partitions = PartitionSpecs::new(specs, default_spec_id)
+            .ok_or_else(|| JsError::new("invalid partition spec history"))?;
+        self.engine
+            .create_table_with_partitions(name, schema, partitions)
+            .map(TableId::get)
+            .map_err(js_error)
+    }
+
+    /// テーブルの partition spec を変更し、履歴に同じ spec が無ければ末尾へ追加し、
+    /// あればその spec へ切り替えて、現在の spec の ID を返す。
+    ///
+    /// `partition` は `{"column": "<カラム名>", "transform": "identity"}` や
+    /// `{"transform": "hour"}` の形の JSON、またはその配列である。開いているセグメントは
+    /// 確定し、以降の行の追加は新しい spec で書く。
+    #[wasm_bindgen(js_name = alterPartition)]
+    pub fn alter_partition(&mut self, table: u32, partition: &str) -> Result<u32, JsError> {
+        let fields = self
+            .engine
+            .table_schema(TableId::new(table))
+            .map_err(js_error)?
+            .fields()
+            .to_vec();
+        let partition = parse_partition_spec(&fields, partition).map_err(js_error)?;
+        self.engine
+            .alter_partition(TableId::new(table), partition)
+            .map_err(js_error)
+    }
+
+    /// テーブルの partition spec の履歴と、現在の spec ID を JSON で返す。
+    ///
+    /// `{"specs": [[{"column": "<カラム名>", "transform": "identity"}], [{"transform": "hour"}]], "currentSpecId": 1}`
+    /// の形である。値 transform のフィールドは `column` を持ち、時間 transform のフィールドは
+    /// 持たない。カタログを更新する側が、spec を変更する前にエンジンの履歴と照合するために使う。
+    #[wasm_bindgen(js_name = partitionSpecs)]
+    pub fn partition_specs(&self, table: u32) -> Result<String, JsError> {
+        let table_id = TableId::new(table);
+        let schema = self.engine.table_schema(table_id).map_err(js_error)?;
+        let partitions = self.engine.partition_specs(table_id).map_err(js_error)?;
+        Ok(partition_specs_json(schema.fields(), partitions))
     }
 
     /// 組み立てたスキーマで、テーブルのスキーマを末尾に広げる。
@@ -259,4 +332,138 @@ pub(crate) fn for_each_value(
         return Err(mismatch());
     }
     Ok(())
+}
+
+/// パーティションの指定を JSON から読み取る。
+///
+/// JSON は 1 つの指定か、指定の配列である。配列の場合は、並び順のまま複数フィールドの
+/// パーティションになる。時間 transform のソースは、受け付けた時刻から作る合成カラムだけ
+/// である。値 transform (`identity`、`bucket[N]`、`void`) のソースは、
+/// スキーマにあるユーザーのカラムの名前で指定する。
+pub(crate) fn parse_partition_spec(fields: &[Field], text: &str) -> Result<PartitionSpec, String> {
+    let json = RawJson::parse(text).map_err(|error| error.to_string())?;
+    let value = json.value();
+    // 配列か 1 つの指定かで、フィールドの並びを作り分ける
+    let entries: Vec<RawJsonValue<'_, '_>> = match value.to_array() {
+        Ok(array) => array.collect(),
+        Err(_) => vec![value],
+    };
+    if entries.is_empty() {
+        return Err(String::from("a partition spec requires at least one field"));
+    }
+    let mut partition_fields = Vec::with_capacity(entries.len());
+    for entry in entries {
+        partition_fields.push(parse_partition_field(fields, entry)?);
+    }
+    Ok(PartitionSpec::new(partition_fields))
+}
+
+/// partition spec の履歴と現在の spec ID を、[`parse_partition_spec_history`] が読む形の
+/// JSON にする。
+///
+/// 値 transform のフィールドはソースのカラム名を `column` に書き、時間 transform の
+/// フィールドは `column` を書かない。spec の並びは spec ID の昇順であり、添字が spec ID に
+/// なる。
+fn partition_specs_json(fields: &[Field], partitions: &PartitionSpecs) -> String {
+    nojson::json(|f| {
+        f.object(|o| {
+            o.member(
+                "specs",
+                nojson::array(|a| {
+                    for spec in partitions.specs() {
+                        a.element(nojson::array(|a| {
+                            for field in spec.fields() {
+                                a.element(nojson::object(|o| {
+                                    if let Some(index) = field.source_column() {
+                                        o.member("column", fields[index].name())?;
+                                    }
+                                    o.member("transform", field.transform().name())
+                                }))?;
+                            }
+                            Ok(())
+                        }))?;
+                    }
+                    Ok(())
+                }),
+            )?;
+            o.member("currentSpecId", partitions.current_spec_id())
+        })
+    })
+    .to_string()
+}
+
+/// partition spec の履歴を JSON から読み取る。
+///
+/// 最上位は spec の配列であり、各 spec はフィールドの指定を並べた配列である。spec ID は
+/// 配列の添字になる。
+fn parse_partition_spec_history(
+    fields: &[Field],
+    text: &str,
+) -> Result<Vec<PartitionSpec>, String> {
+    let json = RawJson::parse(text).map_err(|error| error.to_string())?;
+    let specs: Vec<RawJsonValue<'_, '_>> = json
+        .value()
+        .to_array()
+        .map_err(|error| error.to_string())?
+        .collect();
+    if specs.is_empty() {
+        return Err(String::from(
+            "a partition spec history requires at least one spec",
+        ));
+    }
+    let mut result = Vec::with_capacity(specs.len());
+    for spec in specs {
+        let entries: Vec<RawJsonValue<'_, '_>> = spec
+            .to_array()
+            .map_err(|_| String::from("a partition spec must be an array of fields"))?
+            .collect();
+        if entries.is_empty() {
+            return Err(String::from("a partition spec requires at least one field"));
+        }
+        let mut partition_fields = Vec::with_capacity(entries.len());
+        for entry in entries {
+            partition_fields.push(parse_partition_field(fields, entry)?);
+        }
+        result.push(PartitionSpec::new(partition_fields));
+    }
+    Ok(result)
+}
+
+/// パーティションの指定 1 つを、ソースと transform のフィールドにする。
+fn parse_partition_field(
+    fields: &[Field],
+    value: RawJsonValue<'_, '_>,
+) -> Result<PartitionField, String> {
+    let transform: String = value
+        .to_member("transform")
+        .map_err(|error| error.to_string())?
+        .required()
+        .and_then(String::try_from)
+        .map_err(|error| error.to_string())?;
+    let transform = PartitionTransform::from_name(&transform)
+        .ok_or_else(|| format!("unsupported iceberg partition transform: transform={transform}"))?;
+    let column: Option<String> = value
+        .to_member("column")
+        .map_err(|error| error.to_string())?
+        .optional()
+        .map(String::try_from)
+        .transpose()
+        .map_err(|error| error.to_string())?;
+    match (transform.is_user_column(), column) {
+        (true, Some(column)) => {
+            let index = fields
+                .iter()
+                .position(|field| field.name() == column)
+                .ok_or_else(|| format!("unknown partition column: column={column}"))?;
+            Ok(PartitionField::user_column(index, transform))
+        }
+        (true, None) => Err(format!(
+            "value transform requires a source column: transform={}",
+            transform.name()
+        )),
+        (false, Some(_)) => Err(String::from(
+            "a time transform must not have a source column",
+        )),
+        (false, None) => Ok(PartitionField::time(transform)),
+    }
 }

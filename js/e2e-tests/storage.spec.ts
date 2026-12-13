@@ -248,7 +248,7 @@ test("NULL を含む行を保存し、DuckDB-Wasm で NULL の位置と値を読
   assert.deepEqual(
     metadata.map((row) => [row["name"], row["nulls"]]),
     [
-      ["_ake_partition_start_ms", "0"],
+      ["_ake_partition_start", "0"],
       ["count", nullCount((row) => row.count)],
       ["flag", nullCount((row) => row.flag)],
       ["label", nullCount((row) => row.label)],
@@ -525,8 +525,7 @@ test("起動済みのエンジンと違う設定では開けず、違う定義�
     }
   }, TABLE);
   assert.ok(
-    conflict.includes("table is already open with a different definition") &&
-      conflict.includes(`name=${TABLE}`),
+    conflict.includes("schema does not match the engine") && conflict.includes(`table=${TABLE}`),
     `違う定義がその場で拒否されていない: ${conflict}`,
   );
   // 拒否された呼び出しは、行をテーブルへ送らないため、捨てた行として数えない
@@ -590,10 +589,7 @@ test("タブが閉じると切り離され、開いているタブがなくな�
   const segments = await second.evaluate(() => window.akeTest.snapshot());
   assert.equal(segments.length, 1);
   const newPaths = await listPaths(second, directory);
-  assert.match(
-    newPaths[0] ?? "",
-    /^tables\/samples\/partition_ms=\d+\/partition_start_ms=\d+\/000000\.parquet$/u,
-  );
+  assert.match(newPaths[0] ?? "", /^tables\/samples\/p\/\d+\/000000\.parquet$/u);
   await second.evaluate(() => window.akeTest.closeStore());
 });
 
@@ -724,11 +720,11 @@ test("コンパクションは、OPFS のセグメントを 1 つにまとめ、
 
 test("古い Snapshot は、削除して作り直したストアの新しいファイルを返さない", async ({ page }) => {
   const directory = storeDirectory("observations");
-  // 実行中にパーティションの境界をまたがないよう、幅を実行時間よりはるかに長くする。
-  // 新旧のファイルのパスが実際に同じになったことは、書き込みの後に実測して確かめる
-  const partitionMs = 2 ** 42;
+  // パーティションの幅はテーブルの時間 transform (hour) から決まるため、実行中に境界を
+  // またぐことは通常ない。新旧のファイルのパスが実際に同じになったことは、書き込みの後に
+  // 実測して確かめる
   await openPage(page);
-  await page.evaluate((options) => window.akeTest.openStore(options), { directory, partitionMs });
+  await page.evaluate((options) => window.akeTest.openStore(options), { directory });
   await page.evaluate(async () => {
     await window.akeTest.appendSampleRows("samples", 0, 10, false);
   });
@@ -743,7 +739,7 @@ test("古い Snapshot は、削除して作り直したストアの新しいフ�
   await page.evaluate((name) => window.akeTest.destroyStore(name), directory);
 
   // 同じパーティションと連番で新しいファイルを作る
-  await page.evaluate((options) => window.akeTest.openStore(options), { directory, partitionMs });
+  await page.evaluate((options) => window.akeTest.openStore(options), { directory });
   await page.evaluate(async () => {
     await window.akeTest.appendSampleRows("samples", 0, 10, false);
   });
@@ -806,4 +802,44 @@ test("Store.destroy は不正なディレクトリ名を拒否する", async ({ 
     page.evaluate(() => window.akeTest.destroyStore("")),
     /invalid directory/u,
   );
+});
+
+test("appendBatch で Object.prototype と同名のカラムを省略しても、NULL と既定値になる", async ({
+  page,
+}) => {
+  // toString、constructor、__proto__ と同名のカラムを持つテーブルに、そのカラムをすべて
+  // 省略したバッチを渡す。バッチのオブジェクトは Object.prototype を継承しているため、
+  // 自身のプロパティだけを見なければ、継承した関数や Object.prototype を値と取り違えて
+  // 追加が失敗する。省略したカラムは、NULL を許容するものは NULL に、既定値を持つものは
+  // 既定値になる
+  const directory = storeDirectory("prototype-batch");
+  await openPage(page);
+  await page.evaluate((options) => window.akeTest.openStore(options), { directory });
+  await page.evaluate((table) => window.akeTest.appendPrototypeBatchRows(table), "prototype_batch");
+  await page.evaluate(() => window.akeTest.commit());
+  assert.equal(await page.evaluate(() => window.akeTest.droppedRows()), 0);
+
+  // Object.prototype と同名の列は、DuckDB の行オブジェクトのプロパティと取り違えないよう、
+  // 別の名前で受け取る。__proto__ は代入でプロトタイプを変更するキーでもある
+  const rows = await page.evaluate(
+    (table) =>
+      window.akeTest.query(
+        table,
+        `SELECT id, "toString" AS string_value, "constructor" AS constructor_value,
+                "__proto__" AS proto FROM t ORDER BY id`,
+      ),
+    "prototype_batch",
+  );
+  // DuckDB は NULL を null として返す
+  // oxlint-disable unicorn/no-null -- NULL が null として返ることを確かめる
+  assert.deepEqual(
+    rows,
+    [
+      { id: 1, string_value: null, constructor_value: "fallback", proto: null },
+      { id: 2, string_value: null, constructor_value: "fallback", proto: null },
+    ],
+    `省略したカラムが NULL または既定値になっていない: ${JSON.stringify(rows)}`,
+  );
+  // oxlint-enable unicorn/no-null
+  await page.evaluate(() => window.akeTest.closeStore());
 });

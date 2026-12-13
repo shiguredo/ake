@@ -32,6 +32,7 @@ use crate::parquet::encoder::ParquetEncoder;
 use crate::parquet::error::Error as ParquetError;
 use crate::parquet::reader::ParquetReader;
 use crate::parquet::schema::{DataType, Field, Schema};
+use crate::partition::{PartitionKey, PartitionSpec};
 use crate::partition_path;
 use crate::row_lineage;
 use crate::segment::SegmentInfo;
@@ -153,7 +154,7 @@ impl Engine {
             return Ok(false);
         }
         // 手動では下限と対象の条件が異なるため、自動の探索結果を使わない。
-        let Some(inputs) = self.select_compaction(MIN_SEGMENTS, false, None, None) else {
+        let Some(inputs) = self.select_compaction(MIN_SEGMENTS, false, None, None, None) else {
             return Ok(false);
         };
         self.start_compaction(inputs, false, None, None, None, BTreeMap::new());
@@ -175,7 +176,7 @@ impl Engine {
         if self.compaction.is_some() {
             return Ok(false);
         }
-        let Some(inputs) = self.select_compaction(MIN_SEGMENTS, false, None, None) else {
+        let Some(inputs) = self.select_compaction(MIN_SEGMENTS, false, None, None, None) else {
             return Ok(false);
         };
         self.start_compaction(inputs, true, None, None, None, BTreeMap::new());
@@ -193,7 +194,8 @@ impl Engine {
         if self.compaction.is_some() {
             return Ok(false);
         }
-        let Some(inputs) = self.select_compaction(MIN_SEGMENTS, false, None, Some(tables)) else {
+        let Some(inputs) = self.select_compaction(MIN_SEGMENTS, false, None, Some(tables), None)
+        else {
             return Ok(false);
         };
         self.start_compaction(inputs, true, None, None, None, BTreeMap::new());
@@ -205,6 +207,11 @@ impl Engine {
     /// `lineage` は入力パスごとの、先頭行 ID とデータの sequence number である。
     /// 出力には `_row_id` と `_last_updated_sequence_number` を実体カラムとして書き、
     /// 入力にすでにカラムがある場合は、その値をそのまま引き継ぐ。
+    ///
+    /// 候補にするのは、`lineage` に含まれるセグメントだけである。行 ID を引き継ぐ来歴が
+    /// 分からないセグメントを書き直さないためである。呼び出し側は、書き直してよい
+    /// セグメントすべての来歴を渡すこと。Iceberg のカタログを更新する側は、現在の版が
+    /// 参照するファイルだけを渡すことで、過去の版だけが参照するファイルを候補にしない。
     pub fn rewrite_tables_with_lineage(
         &mut self,
         tables: &BTreeSet<String>,
@@ -214,7 +221,9 @@ impl Engine {
         if self.compaction.is_some() {
             return Ok(false);
         }
-        let Some(inputs) = self.select_compaction(MIN_SEGMENTS, false, None, Some(tables)) else {
+        let Some(inputs) =
+            self.select_compaction(MIN_SEGMENTS, false, None, Some(tables), Some(lineage))
+        else {
             return Ok(false);
         };
         self.start_compaction(
@@ -233,6 +242,11 @@ impl Engine {
     /// スキーマは末尾へのカラム追加でなければならない。追加したカラムは NULL で埋める。
     /// 元のセグメントは、カタログが新しいスナップショットを公開するまで一覧に残す。
     ///
+    /// `lineage` を渡した場合は、入力を書き直すときに先頭の行 ID とデータ sequence number を
+    /// 引き継ぐ。省略した場合は行リネージを引き継がず、出力には行リネージのカラムを書かない。
+    /// まだカタログへ公開していないセグメントは、行 ID を持たないため省略する。その場合の
+    /// 行 ID は、metadata.json を組み立てるときに新しいファイルとして割り当てる。
+    ///
     /// 書き直しを始めた場合は `true` を返す。対象のセグメントがない場合と、すでに
     /// コンパクションが進行中の場合は、何もせずに `false` を返す。
     pub fn rewrite_segments_with_schema(
@@ -240,7 +254,7 @@ impl Engine {
         table: TableId,
         paths: &[String],
         schema: Schema,
-        lineage: BTreeMap<String, (i64, i64)>,
+        lineage: Option<BTreeMap<String, (i64, i64)>>,
         defaults: BTreeMap<String, DefaultValue>,
     ) -> Result<bool, Error> {
         self.ensure_ready()?;
@@ -290,11 +304,8 @@ impl Engine {
         let Some(first) = inputs.first() else {
             return Ok(false);
         };
-        let partition_start_ms = first.partition_start_ms;
-        if inputs
-            .iter()
-            .any(|segment| segment.partition_start_ms != partition_start_ms)
-        {
+        let partition = &first.partition;
+        if inputs.iter().any(|segment| &segment.partition != partition) {
             return Ok(false);
         }
         // 入力を 1 つだけ書き直す場合は、出力に新しい連番を割り当てる。
@@ -303,20 +314,16 @@ impl Engine {
             let maximum = self
                 .sealed
                 .iter()
-                .filter(|segment| {
-                    segment.table == name && segment.partition_start_ms == partition_start_ms
-                })
+                .filter(|segment| segment.table == name && &segment.partition == partition)
                 .map(|segment| segment.last_sequence)
                 .max()
                 .unwrap_or(first.last_sequence);
             let sequence = maximum
                 .checked_add(1)
                 .ok_or(Error::SequenceExhausted { table })?;
-            // アクティブパーティションでは、次に開くセグメントの連番を出力より後ろへ進める
-            if partition_start_ms == self.active_partition_start_ms {
-                let table = &mut self.tables[index];
-                table.next_sequence = sequence.checked_add(1);
-            }
+            // 書き直したセグメントにも連番を割り当てたため、次に開くセグメントの連番を
+            // 出力より後ろへ進める。パーティションとテーブルごとに記録する
+            self.reserve_sequence_for_table(&name, partition, sequence);
             Some(sequence)
         } else {
             None
@@ -327,7 +334,7 @@ impl Engine {
         self.start_compaction(
             inputs,
             true,
-            Some(lineage),
+            lineage,
             Some(target),
             output_sequence,
             defaults,
@@ -395,9 +402,13 @@ impl Engine {
         if pending.as_ref().is_some_and(BTreeSet::is_empty) {
             return;
         }
-        if let Some(inputs) =
-            self.select_compaction(min_segments.max(MIN_SEGMENTS), true, pending.as_ref(), None)
-        {
+        if let Some(inputs) = self.select_compaction(
+            min_segments.max(MIN_SEGMENTS),
+            true,
+            pending.as_ref(),
+            None,
+            None,
+        ) {
             // I/O 失敗後の再試行や、選ばれなかった候補の探索に備え、集合は空にしない。
             self.start_compaction(inputs, false, None, None, None, BTreeMap::new());
         } else {
@@ -408,10 +419,10 @@ impl Engine {
         }
     }
 
-    /// 一覧または選択除外が変わったパーティションの開始時刻を、次の探索対象にする。
-    pub(super) fn revisit_compaction_partition(&mut self, partition_start_ms: u64) {
+    /// 一覧または選択除外が変わったパーティションのキーを、次の探索対象にする。
+    pub(super) fn revisit_compaction_partition(&mut self, partition: PartitionKey) {
         if let Some(pending) = &mut self.automatic_compaction_pending {
-            pending.insert(partition_start_ms);
+            pending.insert(partition);
         }
     }
 
@@ -431,16 +442,12 @@ impl Engine {
         let generation = self.next_compaction;
         self.next_compaction += 1;
         let incomplete_path = match output_sequence {
-            Some(sequence) => partition_path::incomplete_segment_path(
-                &first.table,
-                first.partition_ms,
-                first.partition_start_ms,
-                sequence,
-            ),
+            Some(sequence) => {
+                partition_path::incomplete_segment_path(&first.table, &first.partition, sequence)
+            }
             None => partition_path::incomplete_compacted_segment_path(
                 &first.table,
-                first.partition_ms,
-                first.partition_start_ms,
+                &first.partition,
                 first.sequence,
                 inputs
                     .last()
@@ -485,21 +492,28 @@ impl Engine {
     /// 一覧に残すため、古いカタログの版だけが参照する入力が残る。これを書き直すと、同じ
     /// 範囲の出力を作り直すことになるためである。
     ///
+    /// `lineage` を渡した場合は、`lineage` に含まれるセグメントだけを候補にする。Iceberg の
+    /// カタログの現在の版が持たない古いセグメントは、行 ID を引き継ぐ来歴が無いため
+    /// 書き直せない。
+    ///
     /// まとめるたびに大きさがおよそ倍になるため、同じ行を書き直す回数は、全体の大きさの
     /// 対数程度で済む。
     fn select_compaction(
         &mut self,
         min_segments: usize,
         automatic: bool,
-        pending: Option<&BTreeSet<u64>>,
+        pending: Option<&BTreeSet<PartitionKey>>,
         tables: Option<&BTreeSet<String>>,
+        lineage: Option<&BTreeMap<String, (i64, i64)>>,
     ) -> Option<Vec<SegmentInfo>> {
+        // 置き換え済みの入力を候補に戻さないよう、一覧から外れた出力の対応を先に捨てる
+        self.prune_replaced_inputs();
         let target = self.config.segment_max_bytes;
         // 絞る単位はパーティション全体である。途中のファイルだけを外すと並びの判定が変わる。
         let mut candidates: Vec<&SegmentInfo> = if let Some(pending) = pending {
             self.sealed
                 .iter()
-                .filter(|segment| pending.contains(&segment.partition_start_ms))
+                .filter(|segment| pending.contains(&segment.partition))
                 .collect()
         } else {
             self.sealed.iter().collect()
@@ -507,9 +521,21 @@ impl Engine {
         if let Some(tables) = tables {
             candidates.retain(|segment| tables.contains(&segment.table));
         }
+        // rewrite で一覧に残した入力は、行がすべて出力に含まれている。カタログの過去の版
+        // だけが参照する入力には行リネージが無いため、書き直すとコンパクションが中断する
+        if !self.replaced_inputs.is_empty() {
+            candidates.retain(|segment| !self.replaced_inputs.contains_key(&segment.path));
+        }
+        // 来歴を渡された場合は、来歴に含まれるセグメントだけを候補にする。書き直しを
+        // 始めてから来歴が無いと分かると、そのセグメントを外すまでコンパクションを
+        // 繰り返せない。開き直したストアでも、カタログの現在の版が参照する入力だけを
+        // 対象にする
+        if let Some(lineage) = lineage {
+            candidates.retain(|segment| lineage.contains_key(&segment.path));
+        }
         candidates.sort_by(|left, right| {
-            (&left.table, left.partition_start_ms, left.sequence)
-                .cmp(&(&right.table, right.partition_start_ms, right.sequence))
+            (&left.table, &left.partition, left.sequence)
+                .cmp(&(&right.table, &right.partition, right.sequence))
                 .then_with(|| right.last_sequence.cmp(&left.last_sequence))
         });
         // 同じ範囲を包含するセグメントのうち、最も広いものだけを候補に残す。連番の昇順に
@@ -521,9 +547,7 @@ impl Engine {
                 widest = Some(segment);
                 continue;
             };
-            if cover.table != segment.table
-                || cover.partition_start_ms != segment.partition_start_ms
-            {
+            if cover.table != segment.table || cover.partition != segment.partition {
                 widest = Some(segment);
                 continue;
             }
@@ -553,7 +577,7 @@ impl Engine {
             while let Some(next) = candidates.get(end).copied() {
                 let previous = candidates[end - 1];
                 let adjacent = next.table == previous.table
-                    && next.partition_start_ms == previous.partition_start_ms
+                    && next.partition == previous.partition
                     && previous.last_sequence.checked_add(1) == Some(next.sequence);
                 let Some(merged) = total.checked_add(next.num_bytes) else {
                     break;
@@ -581,6 +605,25 @@ impl Engine {
         None
     }
 
+    /// 一覧から外れた入出力の対応を、置き換え済み入力の記録から捨てる。
+    ///
+    /// rewrite の出力が公開に失敗して退役した場合は、入力の行を引き継ぐセグメントが
+    /// 一覧から消える。その入力を候補に戻さないと、カタログが参照している入力を
+    /// 永久にまとめられなくなる。
+    fn prune_replaced_inputs(&mut self) {
+        if self.replaced_inputs.is_empty() {
+            return;
+        }
+        let sealed: BTreeSet<&str> = self
+            .sealed
+            .iter()
+            .map(|segment| segment.path.as_str())
+            .collect();
+        self.replaced_inputs.retain(|input, output| {
+            sealed.contains(input.as_str()) && sealed.contains(output.as_str())
+        });
+    }
+
     /// 自動のコンパクションの対象から外すほど、まもなく削除されるパーティションかどうか。
     ///
     /// 保持期間を過ぎたパーティションでも、再起動した直後の猶予が長く残っている間は、まだ
@@ -591,14 +634,35 @@ impl Engine {
         let Some(max_age_ms) = self.config.retention.max_age_ms_for(&segment.table) else {
             return false;
         };
-        if segment.partition_start_ms.saturating_add(max_age_ms) > self.logical_wall_ms {
+        // 値 transform だけのパーティションは期限切れにならない
+        let Some(partition_start_ms) = segment.partition.time_start_ms() else {
+            return false;
+        };
+        // パーティションの幅は spec の時間 transform から決まる。spec が分からない場合は、
+        // 削除が近いとは判断せずに対象から外さない
+        let Some(table) = self.tables.iter().find(|table| table.name == segment.table) else {
+            return false;
+        };
+        let Some(transform) = table
+            .partitions
+            .get(segment.partition.spec_id())
+            .and_then(PartitionSpec::time_transform)
+        else {
+            return false;
+        };
+        let Some(partition_end_ms) = transform.time_window_end(partition_start_ms) else {
+            return false;
+        };
+        if partition_start_ms.saturating_add(max_age_ms) > self.logical_wall_ms {
             return false;
         }
         let elapsed_ms = self
             .monotonic_ms
             .saturating_sub(self.config.initial_monotonic_ms);
         let grace_remaining_ms = max_age_ms.saturating_sub(elapsed_ms);
-        grace_remaining_ms <= self.config.partition_ms
+        // 猶予が、パーティション 1 つ分の幅以内に終わるなら、まもなく削除される
+        let window_ms = partition_end_ms.saturating_sub(partition_start_ms);
+        grace_remaining_ms <= window_ms
     }
 
     /// 次の元のセグメントの読み込みを依頼する。
@@ -622,7 +686,7 @@ impl Engine {
         operation: OperationId,
         bytes: &[u8],
     ) -> Result<(), Error> {
-        let Some(entry) = self.operations.get(&operation.get()).copied() else {
+        let Some(entry) = self.operations.get(&operation.get()).cloned() else {
             return Err(Error::UnknownOperation { operation });
         };
         let OperationKind::CompactionRead(generation) = entry.kind else {
@@ -676,7 +740,7 @@ impl Engine {
                     Rejection::Fatal => {}
                 }
                 if skipped.is_some() {
-                    self.revisit_compaction_partition(compaction.inputs[0].partition_start_ms);
+                    self.revisit_compaction_partition(compaction.inputs[0].partition.clone());
                 }
                 if !matches!(rejection, Rejection::Fatal | Rejection::Partial) && enough {
                     compaction.inputs.truncate(compaction.consumed);
@@ -826,7 +890,7 @@ impl Engine {
         if !compaction.created {
             compaction.created = true;
             compaction.pending_writes += 1;
-            let operation = self.new_operation(kind, 0);
+            let operation = self.new_operation(kind.clone(), 0);
             self.actions.push_back(Action::Create {
                 operation,
                 path: compaction.incomplete_path.clone(),
@@ -891,7 +955,7 @@ impl Engine {
                 if compaction.pending_writes == 0 {
                     // Footer まで書き込めたことを確認できたので、同期へ進む
                     compaction.phase = Phase::Syncing;
-                    let operation = self.new_operation(kind, 0);
+                    let operation = self.new_operation(kind.clone(), 0);
                     self.actions.push_back(Action::Sync {
                         operation,
                         path: compaction.incomplete_path.clone(),
@@ -901,7 +965,7 @@ impl Engine {
             Phase::Syncing => {
                 // 同期できたことを確認できたので、確定済みの名前へ変えて公開する
                 compaction.phase = Phase::Renaming;
-                let operation = self.new_operation(kind, 0);
+                let operation = self.new_operation(kind.clone(), 0);
                 self.actions.push_back(Action::Rename {
                     operation,
                     from: compaction.incomplete_path.clone(),
@@ -938,8 +1002,7 @@ impl Engine {
         let segment = SegmentInfo {
             path: compacted_path(&compaction),
             table: compaction.table.clone(),
-            partition_ms: first.partition_ms,
-            partition_start_ms: first.partition_start_ms,
+            partition: first.partition.clone(),
             sequence,
             last_sequence,
             num_bytes: compaction.bytes,
@@ -963,7 +1026,35 @@ impl Engine {
         }
         self.sealed
             .insert(position.min(self.sealed.len()), segment.clone());
-        self.revisit_compaction_partition(segment.partition_start_ms);
+        // 置き換え済み入力の対応を、新しい出力へ付け替える。
+        //
+        // rewrite の出力を、retain しない通常のコンパクションが入力として消費すると、
+        // その出力は一覧から外れる。対応を古い出力へ向けたままにすると
+        // prune_replaced_inputs が対応ごと捨て、行をすべて含む出力へ
+        // 置き換え済みの入力が再び候補に戻る。その入力を書き直すと、出力に含まれている
+        // 行をもう一度書き出すことになり、行が重複したりコンパクションが中断したりする
+        let consumed: BTreeSet<&str> = compaction
+            .inputs
+            .iter()
+            .map(|input| input.path.as_str())
+            .collect();
+        for output in self.replaced_inputs.values_mut() {
+            if consumed.contains(output.as_str()) {
+                *output = segment.path.clone();
+            }
+        }
+        // 入力を一覧に残した場合は、その入力が出力に置き換わったことを記録する。以後の
+        // コンパクションは、行をすべて含む出力だけを候補にする。入力には行リネージが
+        // 無いため、書き直そうとするとコンパクションが中断する
+        if compaction.retain_inputs {
+            for input in &compaction.inputs {
+                if input.path != segment.path {
+                    self.replaced_inputs
+                        .insert(input.path.clone(), segment.path.clone());
+                }
+            }
+        }
+        self.revisit_compaction_partition(segment.partition.clone());
 
         // 書き直したセグメントは公開済みであり、元のセグメントの行をすべて含んでいる。
         // rewrite の場合は、Iceberg のカタログを更新するまで元のセグメントを残す。
@@ -1055,16 +1146,12 @@ fn compacted_path(compaction: &Compaction) -> String {
         .first()
         .expect("never fails: a compaction has at least two inputs");
     match compaction.output_sequence {
-        Some(sequence) => partition_path::segment_path(
-            &compaction.table,
-            first.partition_ms,
-            first.partition_start_ms,
-            sequence,
-        ),
+        Some(sequence) => {
+            partition_path::segment_path(&compaction.table, &first.partition, sequence)
+        }
         None => partition_path::compacted_segment_path(
             &compaction.table,
-            first.partition_ms,
-            first.partition_start_ms,
+            &first.partition,
             first.sequence,
             compaction
                 .inputs

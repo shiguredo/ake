@@ -11,12 +11,14 @@ import duckdbWasmUrl from "@duckdb/duckdb-wasm/dist/duckdb-eh.wasm?url";
 import type {
   DroppedRows,
   JsonSchema,
+  Schema,
   SegmentInfo,
   Snapshot,
   StorageStatus,
   Table,
 } from "@shiguredo/ake";
 
+import { storeInternalOperations } from "../src/store.ts";
 import type {
   AkeTestApi,
   HeldSnapshotRead,
@@ -26,7 +28,7 @@ import type {
   LowLevelSegmentFailure,
   LowLevelSegment,
   OpfsFile,
-  QueryHiveOptions,
+  QueryParquetFilesOptions,
   QueryRow,
   QueryValue,
   RetentionDropSummary,
@@ -121,13 +123,6 @@ let droppedRows = 0;
 
 /** 期限切れで削除したパーティションの一覧 */
 let retentionDrops: RetentionDropSummary[] = [];
-
-/** 起動時に期限切れに見えるが、猶予中で残っているデータの概要 */
-let startupExpiryCandidatesState: StartupExpiryCandidatesSummary = {
-  partitions: 0,
-  segments: 0,
-  bytes: "0",
-};
 
 /** 低レベル API のエンジン */
 let lowLevelRunner: EngineRunner | undefined;
@@ -322,7 +317,6 @@ function quote(text: string): string {
 function summarize(segment: SegmentInfo): SegmentSummary {
   return {
     table: segment.table,
-    partitionMs: segment.partitionMs.toString(),
     partitionStartMs: segment.partitionStartMs.toString(),
     sequence: segment.sequence.toString(),
     bytes: segment.bytes.toString(),
@@ -545,7 +539,6 @@ async function openLowLevel(options: LowLevelOptions): Promise<void> {
     compactionMinSegments: 12,
     compression: "zstd",
     statistics: true,
-    partitionMs: options.partitionMs,
     // exactOptionalPropertyTypes のため、指定がある場合だけ渡す
     ...(options.initialClock === undefined ? {} : { initialClock: options.initialClock }),
     ...(options.retention === undefined ? {} : { retention: options.retention }),
@@ -616,11 +609,13 @@ async function tickLowLevel(monotonicMs: number): Promise<void> {
 }
 
 /** 低レベル API でコンパクションする */
-function compactLowLevel(): Promise<{
+async function compactLowLevel(): Promise<{
   readonly compacted: number;
   readonly replaced: number;
 }> {
-  return requireLowLevel().compact();
+  // 出力のパスは環境で変わるため、テストの比較用に数だけを返す
+  const { compacted, replaced } = await requireLowLevel().compact();
+  return { compacted, replaced };
 }
 
 /** 低レベル API のセグメント一覧を返す */
@@ -630,7 +625,6 @@ function snapshotLowLevel(): readonly LowLevelSegment[] {
     .map((segment) => ({
       path: segment.path,
       table: segment.table,
-      partitionMs: segment.partitionMs.toString(),
       partitionStartMs: segment.partitionStartMs.toString(),
       sequence: segment.sequence.toString(),
       bytes: segment.bytes.toString(),
@@ -675,11 +669,6 @@ const api: AkeTestApi = {
     }
     retentionDrops = [];
     const opened = await openConfiguredStore(options);
-    startupExpiryCandidatesState = {
-      partitions: opened.startupExpiryCandidates.partitions,
-      segments: opened.startupExpiryCandidates.segments,
-      bytes: opened.startupExpiryCandidates.bytes.toString(),
-    };
     opened.onDropped = (dropped: DroppedRows): void => {
       droppedRows += dropped.rows;
       droppedReasons.push(dropped.reason);
@@ -791,6 +780,24 @@ const api: AkeTestApi = {
     });
   },
 
+  async appendPrototypeBatchRows(tableName: string): Promise<void> {
+    // スキーマを Schema として扱い、値を省略したバッチを渡せるようにする。カラム名が
+    // Object.prototype と同名でも、省略したカラムを NULL または既定値にする
+    const schema = {
+      id: "int32",
+      toString: "string?",
+      constructor: "string",
+      ["__proto__"]: "string?",
+    } as const satisfies Schema;
+    const table = await requireStore().table<Schema>(tableName, schema, {
+      // constructor と同名のカラムにも、自身のプロパティとして既定値を渡す
+      defaults: { constructor: "fallback" },
+    });
+    // toString と __proto__ は NULL を許容するカラムであり、プロパティごと省略して NULL に
+    // する。constructor は NULL を許容しないカラムであり、省略して既定値にする
+    table.appendBatch({ id: Int32Array.of(1, 2) });
+  },
+
   async appendJsonTexts(tableName: string, texts: readonly string[]): Promise<void> {
     const table = await requireStore().jsonTable(tableName, JSON_SCHEMA);
     for (const text of texts) {
@@ -802,8 +809,10 @@ const api: AkeTestApi = {
     await requireStore().commit();
   },
 
-  compact(): Promise<{ readonly compacted: number; readonly replaced: number }> {
-    return requireStore().compact();
+  async compact(): Promise<{ readonly compacted: number; readonly replaced: number }> {
+    // 出力のパスは環境で変わるため、テストの比較用に数だけを返す
+    const { compacted, replaced } = await requireStore().compact();
+    return { compacted, replaced };
   },
 
   async snapshot(): Promise<SegmentSummary[]> {
@@ -870,10 +879,21 @@ const api: AkeTestApi = {
   },
 
   startupExpiryCandidates(): StartupExpiryCandidatesSummary {
-    return startupExpiryCandidatesState;
+    // 期限切れに見えるパーティションの概要は、テーブルの登録で増えるため、呼ばれた時点の
+    // ストアの値を使う
+    const candidates = requireStore().startupExpiryCandidates;
+    return {
+      partitions: candidates.partitions,
+      segments: candidates.segments,
+      bytes: candidates.bytes.toString(),
+    };
   },
 
-  async queryHive(options: QueryHiveOptions): Promise<QueryRow[]> {
+  async advanceClock(ms: number): Promise<void> {
+    await storeInternalOperations(requireStore()).advanceClock(ms);
+  },
+
+  async queryParquetFiles(options: QueryParquetFilesOptions): Promise<QueryRow[]> {
     const { database, connection } = await connectDuckdb();
     const files = await listDirectoryFiles(options.directory);
     const prefix = `tables/${options.table}/`;
@@ -886,7 +906,7 @@ const api: AkeTestApi = {
       );
     }
     registeredFiles += 1;
-    const root = `hive-${registeredFiles}`;
+    const root = `stored-${registeredFiles}`;
     const names: string[] = [];
     for (const file of tableFiles) {
       const opened = await opfsFile(options.directory, file.path);
@@ -899,7 +919,7 @@ const api: AkeTestApi = {
         ? quote(`${root}/tables/${options.table}/**/*.parquet`)
         : `[${names.map((name) => quote(name)).join(", ")}]`;
     await connection.query(
-      `CREATE OR REPLACE VIEW t AS SELECT * FROM read_parquet(${source}, hive_partitioning = true, union_by_name = true)`,
+      `CREATE OR REPLACE VIEW t AS SELECT * FROM read_parquet(${source}, union_by_name = true)`,
     );
     const result = await connection.query(options.sql);
     const columnNames = result.schema.fields.map((field) => field.name);

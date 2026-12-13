@@ -14,14 +14,15 @@ pub enum Error {
         /// 拒否した名前。
         name: String,
     },
-    /// パーティションの幅が 0 である。
-    InvalidPartitionMs,
-    /// 保持期間がパーティションの幅より短い。
-    RetentionShorterThanPartition {
+    /// 保持期間が、テーブルの時間 transform のウィンドウの幅より短い。
+    ///
+    /// 時間 transform のウィンドウの幅は変換ごとに違い、月は 28 日から 31 日まで変わる。
+    /// そのため、ストア全体の設定だけでは検証できず、テーブルの作成と復旧のときに検証する。
+    RetentionShorterThanPartitionUnit {
         /// 設定された保持期間 (ミリ秒)。
         max_age_ms: u64,
-        /// パーティションの幅 (ミリ秒)。
-        partition_ms: u64,
+        /// ウィンドウの最小の幅 (ミリ秒)。
+        unit_ms: u64,
     },
     /// テーブルごとの保持期間が、ストア全体の保持期間より長い。
     TableRetentionExceedsStore {
@@ -82,6 +83,64 @@ pub enum Error {
     SequenceExhausted {
         /// 連番を使い切ったテーブルの ID。
         table: TableId,
+    },
+    /// 追記先に指定したパーティションの開始時刻が、時間 transform のウィンドウの開始時刻に
+    /// 一致しない。
+    ///
+    /// 復旧は spec の時間 transform のウィンドウに整列したパーティションのパスだけを受け付け
+    /// るため、このようなパーティションへ書くと、次に起動したときに復旧に失敗する。追加
+    /// しようとしたバッチは取り込まれていない。
+    UnalignedPartition {
+        /// 追記先に指定したパーティションの開始時刻 (エポックミリ秒)。
+        partition_start_ms: u64,
+        /// テーブルの時間 transform の名前。
+        transform: String,
+    },
+    /// 期限切れで削除待ちの、または削除を依頼中のパーティションへ行を追加しようとした。
+    ///
+    /// パーティションのディレクトリの削除と競合すると、追加した行が失われる。削除が
+    /// 完了するのを待ってから追加すること。追加しようとしたバッチは取り込まれていない。
+    PartitionBeingDropped {
+        /// 追記先に指定したテーブルの ID。
+        table: TableId,
+        /// 追記先に指定したパーティションの開始時刻 (エポックミリ秒)。
+        partition_start_ms: u64,
+    },
+    /// パーティションの指定が正しくない。
+    InvalidPartitionSpec {
+        /// 正しくないと判断した理由。
+        reason: &'static str,
+    },
+    /// 値 transform のソースに指定したカラムの位置が、スキーマの範囲を超えている。
+    UnknownPartitionSource {
+        /// 指定されたカラムの位置 (0 始まり)。
+        index: usize,
+    },
+    /// 値 transform のソースに指定したカラムが Int64 ではない。
+    ///
+    /// 値 transform のうち bucket / void は Int64 のカラムだけを扱う。
+    PartitionSourceNotInt64 {
+        /// ソースに指定したカラムの名前。
+        name: String,
+    },
+    /// identity transform のソースに指定したカラムが Int64 でも String でもない。
+    ///
+    /// identity transform は Int64 か String のカラムだけを扱う。
+    PartitionSourceNotIdentityType {
+        /// ソースに指定したカラムの名前。
+        name: String,
+    },
+    /// 値 transform のテーブルに、追記先の時間パーティションを明示した。
+    ///
+    /// 値 transform の追記先は行の値から決まるため、外から指定できない。
+    ExplicitPartitionNotSupported {
+        /// 追記しようとしたテーブルの ID。
+        table: TableId,
+    },
+    /// 復旧で見つけたセグメントのパーティションの種類が、テーブルの spec と違う。
+    PartitionKindMismatch {
+        /// 種類が合わなかったテーブルの名前。
+        name: String,
     },
     /// 依頼していない、または既に結果を受け取った I/O 操作の結果を通知された。
     UnknownOperation {
@@ -169,15 +228,12 @@ impl core::fmt::Display for Error {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             Error::InvalidName { name } => write!(f, "invalid name: name={name:?}"),
-            Error::InvalidPartitionMs => {
-                write!(f, "partition_ms must be greater than zero")
-            }
-            Error::RetentionShorterThanPartition {
+            Error::RetentionShorterThanPartitionUnit {
                 max_age_ms,
-                partition_ms,
+                unit_ms,
             } => write!(
                 f,
-                "retention max_age_ms must be greater than or equal to partition_ms: max_age_ms={max_age_ms}, partition_ms={partition_ms}"
+                "retention max_age_ms must be greater than or equal to the partition unit: max_age_ms={max_age_ms}, unit_ms={unit_ms}"
             ),
             Error::TableRetentionExceedsStore {
                 max_age_ms,
@@ -210,6 +266,43 @@ impl core::fmt::Display for Error {
             Error::SequenceExhausted { table } => {
                 write!(f, "segment sequence exhausted: table={}", table.get())
             }
+            Error::UnalignedPartition {
+                partition_start_ms,
+                transform,
+            } => write!(
+                f,
+                "partition start is not aligned to the time transform window: partition_start_ms={partition_start_ms}, transform={transform}"
+            ),
+            Error::PartitionBeingDropped {
+                table,
+                partition_start_ms,
+            } => write!(
+                f,
+                "partition is being dropped: table={}, partition_start_ms={partition_start_ms}",
+                table.get()
+            ),
+            Error::InvalidPartitionSpec { reason } => {
+                write!(f, "invalid partition spec: reason={reason}")
+            }
+            Error::UnknownPartitionSource { index } => {
+                write!(f, "partition source column is out of range: index={index}")
+            }
+            Error::PartitionSourceNotInt64 { name } => {
+                write!(f, "partition source column must be int64: name={name:?}")
+            }
+            Error::PartitionSourceNotIdentityType { name } => write!(
+                f,
+                "partition source column must be int64 or string for the identity transform: name={name:?}"
+            ),
+            Error::ExplicitPartitionNotSupported { table } => write!(
+                f,
+                "explicit partition is not supported for a value transform partition table: table={}",
+                table.get()
+            ),
+            Error::PartitionKindMismatch { name } => write!(
+                f,
+                "partition kind of the recovered segments does not match the table spec: name={name:?}"
+            ),
             Error::UnknownOperation { operation } => {
                 write!(f, "unknown operation: id={}", operation.get())
             }

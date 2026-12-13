@@ -3,8 +3,11 @@
 use std::collections::BTreeMap;
 use std::mem;
 
-use ake::iceberg::manifest::ColumnStatistics;
+use ake::iceberg::manifest::{
+    ColumnStatistics, PartitionBounds, PartitionFieldSummary, PartitionValueKind,
+};
 use ake::iceberg::metadata::{MetadataLogEntry, SnapshotHistoryEntry, read_history, read_previous};
+use ake::iceberg::schema::{PartitionField, PartitionLayout, PartitionTransform};
 use ake::iceberg::{
     DeleteFileInput, FileOrigin, FileTotals, Operation, PreviousManifestEntry, SnapshotArtifacts,
     SnapshotFile, SnapshotInput, build_snapshot,
@@ -67,6 +70,48 @@ impl IcebergArtifacts {
         mem::take(&mut self.0.manifest)
     }
 
+    /// 新しく書いたデータ manifest のパスを、spec ID の昇順に返す。
+    #[wasm_bindgen(js_name = writtenManifestPaths)]
+    pub fn written_manifest_paths(&self) -> Vec<String> {
+        self.0
+            .manifests
+            .iter()
+            .map(|(path, _)| path.clone())
+            .collect()
+    }
+
+    /// 指定した添字の、新しく書いたデータ manifest の内容を取り出す。
+    ///
+    /// 添字が範囲外の場合は空のバイト列を返す。
+    #[wasm_bindgen(js_name = takeWrittenManifest)]
+    pub fn take_written_manifest(&mut self, index: usize) -> Vec<u8> {
+        self.0
+            .manifests
+            .get_mut(index)
+            .map_or_else(Vec::new, |(_, bytes)| mem::take(bytes))
+    }
+
+    /// 新しく書いた削除 manifest のパスを、spec ID の昇順に返す。
+    #[wasm_bindgen(js_name = writtenDeleteManifestPaths)]
+    pub fn written_delete_manifest_paths(&self) -> Vec<String> {
+        self.0
+            .delete_manifests
+            .iter()
+            .map(|(path, _)| path.clone())
+            .collect()
+    }
+
+    /// 指定した添字の、新しく書いた削除 manifest の内容を取り出す。
+    ///
+    /// 添字が範囲外の場合は空のバイト列を返す。
+    #[wasm_bindgen(js_name = takeWrittenDeleteManifest)]
+    pub fn take_written_delete_manifest(&mut self, index: usize) -> Vec<u8> {
+        self.0
+            .delete_manifests
+            .get_mut(index)
+            .map_or_else(Vec::new, |(_, bytes)| mem::take(bytes))
+    }
+
     /// manifest list が参照する manifest のパスを、並び順に返す。
     #[wasm_bindgen(js_name = manifestPaths)]
     pub fn manifest_paths(&self) -> Vec<String> {
@@ -85,6 +130,7 @@ impl IcebergArtifacts {
             for entry in &self.0.manifest_entries {
                 a.element(nojson::object(|o| {
                     o.member("content", entry.content)?;
+                    o.member("partitionSpecId", entry.partition_spec_id)?;
                     o.member("manifestPath", entry.manifest_path.as_str())?;
                     o.member("manifestLength", entry.manifest_length.to_string())?;
                     o.member("sequenceNumber", entry.sequence_number.to_string())?;
@@ -99,10 +145,62 @@ impl IcebergArtifacts {
                     if let Some(first_row_id) = entry.first_row_id {
                         o.member("firstRowId", first_row_id.to_string())?;
                     }
-                    if let Some((minimum, maximum)) = entry.partition_bounds {
-                        o.member("partitionStartMs", minimum.to_string())?;
-                        o.member("partitionEndMs", maximum.to_string())?;
-                    }
+                    // パーティションのフィールドごとの要約。フィールドの並び順は
+                    // partition spec の並び順と同じである
+                    o.member(
+                        "partitionSummaries",
+                        nojson::array(|a| {
+                            for summary in &entry.partition_summaries {
+                                a.element(nojson::object(|o| {
+                                    o.member("containsNull", summary.contains_null())?;
+                                    if let Some(bounds) = summary.bounds() {
+                                        match bounds.kind() {
+                                            // string の境界は、UTF-8 の文字列としてそのまま返す
+                                            PartitionValueKind::String => {
+                                                o.member("kind", "string")?;
+                                                o.member(
+                                                    "minimum",
+                                                    bounds.minimum_string().unwrap_or_default(),
+                                                )?;
+                                                o.member(
+                                                    "maximum",
+                                                    bounds.maximum_string().unwrap_or_default(),
+                                                )?;
+                                            }
+                                            PartitionValueKind::Int => {
+                                                o.member("kind", "int")?;
+                                                o.member(
+                                                    "minimum",
+                                                    bounds.minimum_i64().unwrap_or(0).to_string(),
+                                                )?;
+                                                o.member(
+                                                    "maximum",
+                                                    bounds.maximum_i64().unwrap_or(0).to_string(),
+                                                )?;
+                                            }
+                                            PartitionValueKind::Long => {
+                                                o.member("kind", "long")?;
+                                                o.member(
+                                                    "minimum",
+                                                    bounds.minimum_i64().unwrap_or(0).to_string(),
+                                                )?;
+                                                o.member(
+                                                    "maximum",
+                                                    bounds.maximum_i64().unwrap_or(0).to_string(),
+                                                )?;
+                                            }
+                                            // void transform は境界を持たない
+                                            PartitionValueKind::Void => {
+                                                o.member("kind", "void")?;
+                                            }
+                                        }
+                                    }
+                                    Ok(())
+                                }))?;
+                            }
+                            Ok(())
+                        }),
+                    )?;
                     Ok(())
                 }))?;
             }
@@ -239,6 +337,122 @@ fn optional_long(object: JsonValue<'_, '_>, key: &str) -> Result<Option<i64>, St
         .transpose()
 }
 
+/// manifest list のパーティションの要約を読む。
+///
+/// 以前の版の Ake は `partitionStartMs` と `partitionEndMs` と `partitionIdentity` で書き、
+/// 値の型を long かどうかだけで区別していた。その形も読めるようにしておく。
+fn parse_partition_bounds(input: JsonValue<'_, '_>) -> Result<Option<PartitionBounds>, String> {
+    if let Some(kind) = optional::<String>(input, "partitionKind").map_err(text_error)? {
+        return match kind.as_str() {
+            "int" => Ok(Some(PartitionBounds::int(
+                long(input, "partitionMinimum")?,
+                long(input, "partitionMaximum")?,
+            ))),
+            "long" => Ok(Some(PartitionBounds::long(
+                long(input, "partitionMinimum")?,
+                long(input, "partitionMaximum")?,
+            ))),
+            "string" => Ok(Some(PartitionBounds::string(
+                get(input, "partitionMinimum").map_err(text_error)?,
+                get(input, "partitionMaximum").map_err(text_error)?,
+            ))),
+            // void transform は境界を持たない
+            "void" => Ok(Some(PartitionBounds::void())),
+            _ => Err(format!(
+                "unsupported iceberg partition value kind: kind={kind}"
+            )),
+        };
+    }
+    match (
+        optional_long(input, "partitionStartMs")?,
+        optional_long(input, "partitionEndMs")?,
+    ) {
+        (Some(minimum), Some(maximum)) => Ok(Some(
+            if optional::<bool>(input, "partitionIdentity")
+                .map_err(text_error)?
+                .unwrap_or(false)
+            {
+                PartitionBounds::long(minimum, maximum)
+            } else {
+                PartitionBounds::int(minimum, maximum)
+            },
+        )),
+        _ => Ok(None),
+    }
+}
+
+/// manifest list のパーティションの要約の並びを読む。
+///
+/// 新しい形式は `partitionSummaries` の配列であり、フィールドの数だけ要約が並ぶ。配列が
+/// 無い場合は、1 フィールドの spec を書いた旧形式の項目から 1 つの要約を作る。
+fn parse_partition_summaries(
+    input: JsonValue<'_, '_>,
+) -> Result<Vec<PartitionFieldSummary>, String> {
+    if let Some(summaries) =
+        optional::<Vec<JsonValue<'_, '_>>>(input, "partitionSummaries").map_err(text_error)?
+    {
+        let mut result = Vec::with_capacity(summaries.len());
+        for summary in summaries {
+            let contains_null = optional::<bool>(summary, "containsNull")
+                .map_err(text_error)?
+                .unwrap_or(false);
+            let bounds = match optional::<String>(summary, "kind").map_err(text_error)? {
+                Some(kind) => Some(parse_partition_bounds_of_kind(summary, &kind)?),
+                None => None,
+            };
+            result.push(PartitionFieldSummary::new(contains_null, bounds));
+        }
+        return Ok(result);
+    }
+    // 旧形式は、パーティションが 1 つだけの manifest list の項目である
+    Ok(vec![PartitionFieldSummary::new(
+        parse_partition_contains_null(input)?,
+        parse_partition_bounds(input)?,
+    )])
+}
+
+/// パーティション値の型の名前と、その最小値・最大値から、境界を作る。
+fn parse_partition_bounds_of_kind(
+    input: JsonValue<'_, '_>,
+    kind: &str,
+) -> Result<PartitionBounds, String> {
+    match kind {
+        "int" => Ok(PartitionBounds::int(
+            long(input, "minimum")?,
+            long(input, "maximum")?,
+        )),
+        "long" => Ok(PartitionBounds::long(
+            long(input, "minimum")?,
+            long(input, "maximum")?,
+        )),
+        "string" => Ok(PartitionBounds::string(
+            get(input, "minimum").map_err(text_error)?,
+            get(input, "maximum").map_err(text_error)?,
+        )),
+        // void transform は境界を持たない
+        "void" => Ok(PartitionBounds::void()),
+        _ => Err(format!(
+            "unsupported iceberg partition value kind: kind={kind}"
+        )),
+    }
+}
+
+/// manifest list のパーティションの要約から、NULL のパーティションを含むかどうかを読む。
+///
+/// 以前の版の Ake はこの項目を書いていなかった。その場合でも、void transform の要約は
+/// NULL のパーティションであるため、ここで補う。
+fn parse_partition_contains_null(input: JsonValue<'_, '_>) -> Result<bool, String> {
+    if let Some(contains_null) =
+        optional::<bool>(input, "partitionContainsNull").map_err(text_error)?
+    {
+        return Ok(contains_null);
+    }
+    Ok(optional::<String>(input, "partitionKind")
+        .map_err(text_error)?
+        .as_deref()
+        == Some("void"))
+}
+
 fn hex_bytes(value: &str) -> Result<Vec<u8>, String> {
     if !value.len().is_multiple_of(2) {
         return Err(String::from(
@@ -294,6 +508,7 @@ fn parse_statistics(input: JsonValue<'_, '_>) -> Result<ColumnStatistics, String
 #[derive(Debug)]
 struct PreviousManifestInput {
     content: i32,
+    partition_spec_id: i32,
     manifest_path: String,
     manifest_length: i64,
     sequence_number: i64,
@@ -306,13 +521,19 @@ struct PreviousManifestInput {
     deleted_rows: i64,
     min_sequence_number: i64,
     first_row_id: Option<i64>,
-    partition_bounds: Option<(i64, i64)>,
+    /// パーティションのフィールドごとの要約。partition spec のフィールドの並び順に並ぶ。
+    partition_summaries: Vec<PartitionFieldSummary>,
 }
 
 impl PreviousManifestInput {
     fn parse(input: JsonValue<'_, '_>) -> Result<Self, String> {
         Ok(Self {
             content: get(input, "content").map_err(text_error)?,
+            // partition spec の履歴を持つ前の版は partitionSpecId を書いていない。
+            // その場合は spec 0 の manifest として引き継ぐ
+            partition_spec_id: optional(input, "partitionSpecId")
+                .map_err(text_error)?
+                .unwrap_or(0),
             manifest_path: get(input, "manifestPath").map_err(text_error)?,
             manifest_length: long(input, "manifestLength")?,
             sequence_number: long(input, "sequenceNumber")?,
@@ -325,19 +546,14 @@ impl PreviousManifestInput {
             deleted_rows: long(input, "deletedRows")?,
             min_sequence_number: long(input, "minSequenceNumber")?,
             first_row_id: optional_long(input, "firstRowId")?,
-            partition_bounds: match (
-                optional_long(input, "partitionStartMs")?,
-                optional_long(input, "partitionEndMs")?,
-            ) {
-                (Some(minimum), Some(maximum)) => Some((minimum, maximum)),
-                _ => None,
-            },
+            partition_summaries: parse_partition_summaries(input)?,
         })
     }
 
     fn as_entry(&self) -> PreviousManifestEntry<'_> {
         PreviousManifestEntry {
             content: self.content,
+            partition_spec_id: self.partition_spec_id,
             manifest_path: &self.manifest_path,
             manifest_length: self.manifest_length,
             sequence_number: self.sequence_number,
@@ -350,7 +566,7 @@ impl PreviousManifestInput {
             deleted_rows: self.deleted_rows,
             min_sequence_number: self.min_sequence_number,
             first_row_id: self.first_row_id,
-            partition_bounds: self.partition_bounds,
+            partition_summaries: self.partition_summaries.clone(),
         }
     }
 }
@@ -498,6 +714,50 @@ fn encode_snapshot(request: &str, sync: &[u8]) -> Result<SnapshotArtifacts, Stri
             ));
         }
     };
+    // partition spec の履歴を読む。`partitionSpecs` は spec ID の昇順に並ぶ
+    // `{"specId", "fields"}` の配列である。省略した場合は、`partition` を spec 0 だけの
+    // 履歴として扱う
+    let mut partition_definitions: Vec<Vec<(PartitionTransform, Option<String>)>> = Vec::new();
+    if let Some(history) = input
+        .to_member("partitionSpecs")
+        .map_err(text_error)?
+        .optional()
+    {
+        for (index, entry) in history.to_array().map_err(text_error)?.enumerate() {
+            let spec_id: i32 = get(entry, "specId").map_err(text_error)?;
+            let expected = i32::try_from(index).map_err(text_error)?;
+            if spec_id != expected {
+                return Err(format!(
+                    "iceberg partition spec ids must be sequential: expected={expected}, actual={spec_id}"
+                ));
+            }
+            let fields = entry
+                .to_member("fields")
+                .map_err(text_error)?
+                .required()
+                .map_err(text_error)?;
+            partition_definitions.push(parse_partition_definitions(fields)?);
+        }
+        if partition_definitions.is_empty() {
+            return Err(String::from(
+                "iceberg partition spec history requires at least one spec",
+            ));
+        }
+    } else {
+        partition_definitions.push(parse_partition_definitions(
+            member(input, "partition").map_err(text_error)?,
+        )?);
+    }
+    let default_spec_id: i32 = optional(input, "defaultSpecId")
+        .map_err(text_error)?
+        .unwrap_or(0);
+    if default_spec_id < 0
+        || usize::try_from(default_spec_id).map_or(true, |id| id >= partition_definitions.len())
+    {
+        return Err(format!(
+            "iceberg default partition spec id is out of range: id={default_spec_id}"
+        ));
+    }
     let version: i64 = get(input, "version").map_err(text_error)?;
     let mut timestamp_ms: i64 = get(input, "timestampMs").map_err(text_error)?;
     let previous = optional::<String>(input, "previousMetadata")
@@ -540,6 +800,17 @@ fn encode_snapshot(request: &str, sync: &[u8]) -> Result<SnapshotArtifacts, Stri
             None,
         )
     };
+    // パーティションのソースのカラムは、スキーマと突き合わせて検証する
+    let mut partitions = Vec::with_capacity(partition_definitions.len());
+    for definitions in &partition_definitions {
+        let mut partition_fields = Vec::with_capacity(definitions.len());
+        for (transform, column) in definitions {
+            partition_fields.push(partition_field_of(&fields, *transform, column.as_deref())?);
+        }
+        // 同一 spec 内の (source-id, transform) の重複と、時間 transform の数を、
+        // metadata.json を組み立てる前に拒否する
+        partitions.push(PartitionLayout::try_new(partition_fields).map_err(text_error)?);
+    }
     let files: Vec<FileInput> = get::<Vec<JsonValue<'_, '_>>>(input, "files")
         .map_err(text_error)?
         .into_iter()
@@ -640,6 +911,8 @@ fn encode_snapshot(request: &str, sync: &[u8]) -> Result<SnapshotArtifacts, Stri
         timestamp_ms,
         fields: &fields,
         operation,
+        partitions: &partitions,
+        default_spec_id,
         next_row_id,
         files: &files,
         replaced,
@@ -660,4 +933,82 @@ fn fields_extend(previous: &[Field], next: &[Field]) -> bool {
                 && old.data_type() == new.data_type()
                 && old.is_nullable() == new.is_nullable()
         })
+}
+
+/// 1 つの partition spec の指定を、transform とソースのカラムの並びにする。
+///
+/// 指定は 1 つだけでも、配列でもよい。配列の場合は並び順のまま複数フィールドの spec に
+/// なる。値 transform のソースのカラムは、スキーマと突き合わせて検証する。
+fn parse_partition_definitions(
+    input: JsonValue<'_, '_>,
+) -> Result<Vec<(PartitionTransform, Option<String>)>, String> {
+    let entries: Vec<JsonValue<'_, '_>> = match input.to_array() {
+        Ok(array) => array.collect(),
+        Err(_) => vec![input],
+    };
+    let mut definitions = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let transform: String = get(entry, "transform").map_err(text_error)?;
+        let transform = PartitionTransform::from_name(&transform).ok_or_else(|| {
+            format!("unsupported iceberg partition transform: partition={transform}")
+        })?;
+        let column: Option<String> = optional(entry, "column").map_err(text_error)?;
+        definitions.push((transform, column));
+    }
+    if definitions.is_empty() {
+        return Err(String::from("a partition spec requires at least one field"));
+    }
+    Ok(definitions)
+}
+
+/// パーティションの指定 1 つを、Iceberg の partition spec のフィールドにする。
+///
+/// 値 transform のソースはユーザーのカラムでなければならない。identity transform は Int64 か
+/// String のカラムを受け付け、bucket / void は Int64 のカラムだけを受け付ける。
+/// NULL を許容するカラムも受け付ける (NULL の行は NULL パーティションへ送る)。時間 transform
+/// のソースは受け付けた時刻から作る合成カラムだけである。
+fn partition_field_of(
+    fields: &[Field],
+    transform: PartitionTransform,
+    column: Option<&str>,
+) -> Result<PartitionField, String> {
+    match (transform.is_user_column(), column) {
+        (true, Some(column)) => {
+            let index = fields
+                .iter()
+                .position(|field| field.name() == column)
+                .ok_or_else(|| format!("unknown partition column: column={column}"))?;
+            let field = &fields[index];
+            // identity transform だけが String のカラムをソースにできる
+            let supported = if transform.is_identity() {
+                matches!(field.data_type(), DataType::Int64 | DataType::String)
+            } else {
+                field.data_type() == DataType::Int64
+            };
+            if !supported {
+                return Err(if transform.is_identity() {
+                    format!(
+                        "partition source column must be int64 or string for the identity transform: column={column}"
+                    )
+                } else {
+                    format!("partition source column must be int64: column={column}")
+                });
+            }
+            let source_id =
+                i32::try_from(index + 1).map_err(|_| String::from("too many partition columns"))?;
+            Ok(PartitionField::user_column(
+                source_id,
+                transform,
+                field.data_type(),
+            ))
+        }
+        (true, None) => Err(format!(
+            "value transform requires a source column: transform={}",
+            transform.name()
+        )),
+        (false, Some(_)) => Err(String::from(
+            "a time transform must not have a source column",
+        )),
+        (false, None) => Ok(PartitionField::time(transform)),
+    }
 }

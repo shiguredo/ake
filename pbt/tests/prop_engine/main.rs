@@ -26,6 +26,12 @@ mod compaction;
 /// テーブルの名前。
 const TABLE_NAMES: [&str; 2] = ["alpha", "beta"];
 
+/// テーブルの時間 transform (hour) のウィンドウの幅 (ミリ秒)。
+///
+/// パーティションの幅はテーブルの partition spec から決まるため、この試験は hour の
+/// ウィンドウでパーティションを切り替え、保持期間もこの幅を単位に決める。
+const HOUR_MS: u64 = 3_600_000;
+
 /// 操作の重み (追加・時刻の経過・コミット・I/O の成功・I/O の失敗・コンパクション・
 /// 異常終了と再起動)。
 ///
@@ -167,9 +173,10 @@ impl World {
             .ok_or_else(|| format!("保持期間のないテーブルの削除が依頼された: {directory}"))?;
         assert!(
             // 起動からの経過とロジカルウォールは、エンジンではなく、この試験が進めた
-            // 単調時計と、この試験が渡した起動時の実時刻から計算する
+            // 単調時計と、この試験が渡した起動時の実時刻から計算する。パーティションの
+            // 終了は、hour transform のウィンドウの終わりである
             self.now_ms - self.boot_monotonic_ms >= max_age_ms
-                && segment.partition_start_ms + self.config.partition_ms
+                && segment.partition_start_ms + HOUR_MS
                     <= (self.boot_wall_ms + (self.now_ms - self.boot_monotonic_ms))
                         .saturating_sub(max_age_ms),
             "保持期間を過ぎていないか、起動からの経過が足りないパーティションの削除が依頼された: {directory}"
@@ -447,7 +454,9 @@ impl World {
                                 segment.path.clone(),
                                 PublishedSegment {
                                     table,
-                                    partition_start_ms: segment.partition_start_ms,
+                                    partition_start_ms: segment
+                                        .partition_start_ms()
+                                        .expect("時間 transform のセグメントである"),
                                     sequence: segment.sequence,
                                     last_sequence: segment.last_sequence,
                                     rows,
@@ -474,8 +483,7 @@ impl World {
                             .expect("置き換えたセグメントは、公開を見届けたものである");
                         rows += published.rows;
                         assert_eq!(input.table, segment.table);
-                        assert_eq!(input.partition_ms, segment.partition_ms);
-                        assert_eq!(input.partition_start_ms, segment.partition_start_ms);
+                        assert_eq!(input.partition, segment.partition);
                     }
                     assert_eq!(segment.num_rows, Some(rows), "まとめた前後で行数が違う");
                     // 範囲は、置き換えたセグメントの連番の範囲の和とちょうど一致する
@@ -493,7 +501,9 @@ impl World {
                                 segment.path.clone(),
                                 PublishedSegment {
                                     table: table_index(&segment.table),
-                                    partition_start_ms: segment.partition_start_ms,
+                                    partition_start_ms: segment
+                                        .partition_start_ms()
+                                        .expect("時間 transform のセグメントである"),
                                     sequence: segment.sequence,
                                     last_sequence: segment.last_sequence,
                                     rows,
@@ -553,10 +563,7 @@ impl World {
                     ..
                 } => {
                     let index = table_index(&table);
-                    let prefix = format!(
-                        "tables/{table}/partition_ms={}/partition_start_ms={partition_start_ms}/",
-                        self.config.partition_ms
-                    );
+                    let prefix = format!("tables/{table}/p/{partition_start_ms}/");
                     // ドロップはパーティション単位で、そこにあった公開済みのセグメントだけを
                     // 対象にする。ドロップした行は、I/O の失敗で失われた行とは別に数える
                     let dropped: Vec<(String, PublishedSegment)> = self
@@ -652,21 +659,20 @@ impl RecoveredRange {
 
 /// 確定済みのセグメントのパスから、テーブル名・パーティションの開始時刻・連番の範囲を読み取る。
 ///
-/// パスの形は `tables/<table>/partition_ms=<ms>/partition_start_ms=<ms>/<最初>[-<最後>].parquet`
-/// である。パーティションの幅は、復旧で置き換え済みかどうかの判定に使わないため読み取らない。
+/// パスの形は `tables/<table>/p/<epoch_ms>/<最初>[-<最後>].parquet` である。
+/// パーティションの幅はパスに含まれず、復旧で置き換え済みかどうかの判定にも使わない。
 /// 連番は、エンジンが付ける 0 埋めの名前も、0 埋めのない名前も受け付ける。
 fn parse_recovered_range(path: &str) -> Result<RecoveredRange, String> {
     let parts: Vec<&str> = path.split('/').collect();
-    let [tables, table, partition_ms, partition_start_ms, file] = parts.as_slice() else {
+    let [tables, table, partition_directory, partition_start_ms, file] = parts.as_slice() else {
         return Err(format!("復旧するファイルのパスを解釈できない: {path}"));
     };
-    if *tables != "tables" || !partition_ms.starts_with("partition_ms=") {
+    if *tables != "tables" || *partition_directory != "p" {
         return Err(format!("復旧するファイルのパスを解釈できない: {path}"));
     }
     let partition_start_ms = partition_start_ms
-        .strip_prefix("partition_start_ms=")
-        .and_then(|digits| digits.parse::<u64>().ok())
-        .ok_or_else(|| format!("パーティションの開始時刻を読み取れない: {path}"))?;
+        .parse::<u64>()
+        .map_err(|_| format!("パーティションの開始時刻を読み取れない: {path}"))?;
     let name = file
         .strip_suffix(".parquet")
         .ok_or_else(|| format!("確定済みのセグメントの名前ではない: {path}"))?;
@@ -711,6 +717,39 @@ fn split_recovered_files(
     (kept, superseded)
 }
 
+/// 削除に失敗した期限切れパーティションを、エンジンが再試行するまでの待ちティック数の上限。
+///
+/// エンジンは削除に失敗するたびに、再試行までのティック数を倍にする (最大 64 ティック)。
+/// 再試行待ちのパーティションがある間は、ティックしても新しい I/O が依頼されない。
+const EXPIRED_DELETION_MAX_RETRY_TICKS: usize = 64;
+
+/// 期限切れパーティションの物理的なドロップを、最後まで進める。
+///
+/// 時刻は進めないため、これ以上に新しい期限切れは生まれない。I/O はすべて成功させるため、
+/// 削除待ちのパーティションは、再試行の間隔が過ぎた後にすべてドロップされる。
+///
+/// 依頼が来ないティックが 1 回だけでも、削除に失敗したパーティションが再試行を待っている
+/// ことがある。再試行の間隔は最大 64 ティックであるため、それを超えて依頼が来なければ、
+/// 削除待ちのパーティションは残っていないと判断できる。
+fn flush_expired_drops(world: &mut World) -> noprop::TestResult {
+    let mut idle_ticks = 0;
+    for _ in 0..8192 {
+        world.tick()?;
+        world.drain_notifications();
+        if world.step(false, false)? {
+            // 削除を依頼したか、まだ結果を待っている操作がある
+            idle_ticks = 0;
+            world.drain_notifications();
+            continue;
+        }
+        idle_ticks += 1;
+        if idle_ticks > EXPIRED_DELETION_MAX_RETRY_TICKS {
+            return Ok(());
+        }
+    }
+    Err("期限切れパーティションのドロップが終わらない".into())
+}
+
 /// 追加した行は、公開されたセグメントに含まれるか、リテンションでドロップされるか、
 /// 失われたことが通知されるかのいずれかになる。
 ///
@@ -733,6 +772,8 @@ fn split_recovered_files(
 /// - ドロップは、保持期間を過ぎたパーティションにある公開済みのセグメントだけを対象に
 ///   まとめて行い、通知のセグメント数は試験側が覚えている数と一致する。保持期間内の
 ///   パーティションはドロップされない
+/// - 削除に失敗して再試行を待っているパーティションも、再試行の間隔が過ぎた後に
+///   ドロップされ、一覧からもストレージからも消える
 /// - 最後には、確定済みのセグメントの一覧が、ストレージにあるファイルと一致する
 fn run_every_appended_row_is_published_or_reported_lost(seed: u64) -> noprop::TestResult {
     let mut runner = noprop::Runner::new(seed);
@@ -760,17 +801,15 @@ fn run_every_appended_row_is_published_or_reported_lost(seed: u64) -> noprop::Te
         config.max_pending_io_bytes = noprop::sample_choice(ctx, &[64, 1 << 30]);
         // 自動のコンパクションを使わない設定と、時刻の通知で始まる設定の両方を試す
         config.compaction_min_segments = noprop::sample_choice(ctx, &[0, 0, 2, 3]);
-        // パーティションの幅を切り替える。狭い幅は期限切れが現れやすく、広い幅は
-        // 1 ケースの中でパーティションが切り替わらない
-        config.partition_ms = noprop::sample_choice(ctx, &[250, 1_000, 3_600_000]);
         // 起動した実時刻と単調時計の起点を独立に選ぶ。ロジカルウォールが単調時計そのもの
         // ではなく、起動した実時刻に進みを足した値であることを確かめられるようにする
         config.initial_wall_ms = noprop::sample_choice(ctx, &[0, 1_000_000]);
         config.initial_monotonic_ms = noprop::sample_choice(ctx, &[0, 7_000]);
         // リテンションの設定は、無効・ストア全体・テーブルごと・その両方を混ぜる。
         // テーブルごとの設定は、ストア全体の設定以下にする
-        let store_max_age_ms = config.partition_ms * noprop::sample_choice(ctx, &[1, 2, 4]);
-        let table_max_age_ms = config.partition_ms * noprop::sample_choice(ctx, &[1, 2]);
+        // 保持期間は、テーブルの時間 transform のウィンドウの幅以上でなければならない
+        let store_max_age_ms = HOUR_MS * noprop::sample_choice(ctx, &[1, 2, 4]);
+        let table_max_age_ms = HOUR_MS * noprop::sample_choice(ctx, &[1, 2]);
         config.retention.max_age_ms = noprop::sample_bool(ctx).then_some(store_max_age_ms);
         if noprop::sample_bool(ctx) {
             config.retention.table_max_age_ms.insert(
@@ -794,7 +833,11 @@ fn run_every_appended_row_is_published_or_reported_lost(seed: u64) -> noprop::Te
                     world.append(table, rows)?;
                 }
                 1 => {
-                    world.now_ms += noprop::sample_u64_in(ctx, 0..=600);
+                    // 小さな進みと、時間 transform のウィンドウを越える進みを混ぜる。
+                    // ウィンドウを越えないと、パーティションの切り替えも保持期間による
+                    // ドロップも起こらない
+                    world.now_ms +=
+                        noprop::sample_choice(ctx, &[0u64, 1, 600, HOUR_MS, 2 * HOUR_MS]);
                     world.tick()?;
                 }
                 2 => world.commit()?,
@@ -842,20 +885,7 @@ fn run_every_appended_row_is_published_or_reported_lost(seed: u64) -> noprop::Te
             }
             world.drain_notifications();
         }
-        // 期限切れで削除待ちになっているパーティションのドロップを最後まで進める。時刻は
-        // 進めないため、これ以上に新しい期限切れは生まれない。すべての削除を成功させるので、
-        // ここでドロップできるパーティションは、すべてストレージから消える
-        let mut flushed = false;
-        for _ in 0..8192 {
-            world.tick()?;
-            world.drain_notifications();
-            if !world.step(false, false)? {
-                flushed = true;
-                break;
-            }
-            world.drain_notifications();
-        }
-        assert!(flushed, "期限切れパーティションのドロップが終わらない");
+        flush_expired_drops(&mut world)?;
         // 完了待ちのバイト数が戻らないと、いずれ行の追加が拒否され続けるようになる
         assert_eq!(
             world.engine.pending_io_bytes(),
@@ -1039,6 +1069,18 @@ fn regression_recovery_count_on_fixed_seed() -> noprop::TestResult {
     run_every_appended_row_is_published_or_reported_lost(0x18f02f76a1994dcd)
 }
 
+/// シード 0x0000000000000379 で見つかった、削除の再試行待ちを見落とす不具合を固定して確かめる。
+///
+/// このシードの 4 ケース目 (添字 3) で、期限切れパーティションの削除が 2 回失敗した。
+/// エンジンは 2 回目の失敗の後、再試行まで 2 ティック空ける。修正前の PBT は、最終確認で
+/// 依頼が来ないティックが 1 回あるとドロップが終わったとみなしており、再試行待ちの
+/// パーティションをストレージに残したまま「一覧とストレージのファイルが一致しない」で
+/// 失敗した。環境変数に依存せず、同じシードで常に同じケースを通す。
+#[test]
+fn regression_expired_drop_retry_on_fixed_seed() -> noprop::TestResult {
+    run_every_appended_row_is_published_or_reported_lost(0x379)
+}
+
 /// 書き直したセグメントの名前の変更を依頼した後に、保持期間の期限切れでコンパクションが
 /// 中止されると、置き換えたセグメントと、確定済みの名前で公開された書き直したファイルの
 /// 両方がストレージに残る。この状態で異常終了しても、起動時の復旧は範囲の広い書き直した
@@ -1049,8 +1091,7 @@ fn regression_recovery_count_on_fixed_seed() -> noprop::TestResult {
 #[test]
 fn recovery_keeps_compacted_segment_published_after_cancellation() -> noprop::TestResult {
     let mut config = EngineConfig::new();
-    config.partition_ms = 1_000;
-    config.retention.max_age_ms = Some(1_000);
+    config.retention.max_age_ms = Some(HOUR_MS);
     config.initial_monotonic_ms = 0;
     config.initial_wall_ms = 0;
     let mut world = World::new(&config)?;
@@ -1066,7 +1107,7 @@ fn recovery_keeps_compacted_segment_published_after_cancellation() -> noprop::Te
         2,
         "コンパクションの対象がない"
     );
-    let output = "tables/beta/partition_ms=1000/partition_start_ms=0/000000-000001.parquet";
+    let output = "tables/beta/p/0/000000-000001.parquet";
 
     // コンパクションを、確定済みの名前への変更を依頼するところまで進める。名前の変更は
     // 依頼だけを受けて、まだ実行しない
@@ -1083,7 +1124,7 @@ fn recovery_keeps_compacted_segment_published_after_cancellation() -> noprop::Te
     let pending_rename = pending_rename.expect("コンパクションの名前の変更が依頼されていない");
 
     // 名前の変更の結果を返す前に、パーティションを期限切れにしてコンパクションを中止する
-    world.now_ms = 2_000;
+    world.now_ms = 2 * HOUR_MS;
     world.tick()?;
     assert_eq!(
         world.engine.poll_notification(),
@@ -1163,6 +1204,86 @@ fn recovery_keeps_compacted_segment_published_after_cancellation() -> noprop::Te
     Ok(())
 }
 
+/// 期限切れパーティションの削除に失敗すると、エンジンは間隔を空けて再試行する。
+/// 再試行待ちの間は新しい I/O を依頼しないため、依頼が来ないティックが 1 回続いただけで
+/// 削除が終わったとみなしてはならない。
+///
+/// シード 0x379 の 4 ケース目 (添字 3) で、2 回失敗した削除がこの状態になった。
+/// 環境変数に依存せず、同じ状態を直接作って確かめる。
+#[test]
+fn expired_partition_drop_is_retried_until_deleted() -> noprop::TestResult {
+    let mut config = EngineConfig::new();
+    config.retention.max_age_ms = Some(HOUR_MS);
+    config.initial_monotonic_ms = 0;
+    config.initial_wall_ms = 0;
+    let mut world = World::new(&config)?;
+    // 公開済みのセグメントを 1 つ作る
+    world.append(0, 3)?;
+    world.commit()?;
+    while world.step(false, false)? {}
+    world.drain_notifications();
+    assert_eq!(
+        world.accounting[0].sealed, 3,
+        "準備の段階で行が公開されていない"
+    );
+    let path = world.engine.segments()[0].path.clone();
+
+    // パーティションを期限切れにすると、ディレクトリの削除が依頼される
+    world.now_ms = 2 * HOUR_MS;
+    world.tick()?;
+    world.drain_notifications();
+    assert!(
+        !world
+            .engine
+            .segments()
+            .iter()
+            .any(|segment| segment.path == path),
+        "期限切れのパーティションが一覧から外れていない"
+    );
+
+    // 削除を 2 回失敗させる。再試行の間隔は 1 ティック、2 ティックと伸びる
+    for attempt in 1..=2 {
+        assert!(
+            world.step(true, false)?,
+            "削除の依頼が出ていない: {attempt} 回目"
+        );
+        world.drain_notifications();
+        if attempt == 1 {
+            // 1 回目の失敗の後は、次のティックで再試行が依頼される
+            world.tick()?;
+            world.drain_notifications();
+        }
+    }
+    // 2 回目の失敗の後は、再試行まで 2 ティック待つ。1 ティック進めても、まだ依頼は出ない
+    world.tick()?;
+    world.drain_notifications();
+    assert!(
+        !world.step(false, false)?,
+        "再試行待ちの間は新しい I/O が依頼されない"
+    );
+
+    // 再試行の間隔が過ぎるまでティックを続けると、削除が完了する
+    flush_expired_drops(&mut world)?;
+    assert!(
+        world.storage.files.is_empty(),
+        "削除待ちのファイルがストレージに残っている"
+    );
+    assert_eq!(
+        world.accounting[0].sealed, 0,
+        "ドロップした行が公開のまま数えられている"
+    );
+    assert_eq!(world.accounting[0].dropped, 3, "ドロップした行数が違う");
+    assert_eq!(
+        world.dropped_partitions, 1,
+        "ドロップしたパーティションの数が違う"
+    );
+    assert!(
+        world.engine.segments().is_empty(),
+        "一覧に期限切れのセグメントが残っている"
+    );
+    Ok(())
+}
+
 /// 列挙の結果に含めるファイルの、名前から読み取れる内容。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 struct ListedRange {
@@ -1232,9 +1353,7 @@ fn prop_recovery_deletes_only_strictly_contained_segments() -> noprop::TestResul
             };
             listed.push((
                 range,
-                format!(
-                    "tables/{table}/partition_ms=3600000/partition_start_ms={partition_start_ms}/{name}.parquet"
-                ),
+                format!("tables/{table}/p/{partition_start_ms}/{name}.parquet"),
             ));
         }
         let entries = listed
@@ -1260,9 +1379,6 @@ fn prop_recovery_deletes_only_strictly_contained_segments() -> noprop::TestResul
             Some(Notification::Ready {
                 deleted_incomplete_segments: 0,
                 deleted_superseded_segments: deleted.len(),
-                expiry_candidate_partitions: 0,
-                expiry_candidate_segments: 0,
-                expiry_candidate_bytes: 0,
             })
         );
 
@@ -1300,7 +1416,10 @@ fn prop_recovery_deletes_only_strictly_contained_segments() -> noprop::TestResul
         // 一覧の内容は、名前から読み取れる内容と一致する
         for (segment, range) in kept.iter().zip(&kept_ranges) {
             assert_eq!(segment.table, range.table);
-            assert_eq!(segment.partition_start_ms, range.partition_start_ms);
+            assert_eq!(
+                segment.partition.time_start_ms(),
+                Some(range.partition_start_ms)
+            );
             assert_eq!(
                 (segment.sequence, segment.last_sequence),
                 (range.first, range.last)

@@ -27,6 +27,8 @@ export interface StoreTestOptions extends StoreOptions {
   readonly tickIntervalMs?: number;
   readonly batchRows?: number;
   readonly batchIntervalMs?: number;
+  /** 起動した実時刻をずらすミリ秒。過去に書いたデータを作るためにだけ使う */
+  readonly initialWallOffsetMs?: number;
 }
 
 /** 低レベル API でエンジンへ注入する時計の起点 */
@@ -40,7 +42,6 @@ export interface LowLevelClock {
 /** 低レベル API でストアを開くときの設定 */
 export interface LowLevelOptions {
   readonly directory: string;
-  readonly partitionMs: number;
   /** 時計の起点。省略した場合はワーカーと同じく実時刻から始まる */
   readonly initialClock?: LowLevelClock;
   /** ストア全体とテーブルごとのリテンション。省略した場合はドロップしない */
@@ -60,7 +61,6 @@ export interface LowLevelOptions {
 export interface LowLevelSegment {
   readonly path: string;
   readonly table: string;
-  readonly partitionMs: string;
   readonly partitionStartMs: string;
   readonly sequence: string;
   readonly bytes: string;
@@ -84,7 +84,6 @@ export interface OpfsFile {
 /** 確定済みのセグメント 1 つ分の情報 (bigint は 10 進の文字列にする) */
 export interface SegmentSummary {
   readonly table: string;
-  readonly partitionMs: string;
   readonly partitionStartMs: string;
   readonly sequence: string;
   readonly bytes: string;
@@ -110,8 +109,8 @@ export interface StartupExpiryCandidatesSummary {
   readonly bytes: string;
 }
 
-/** Hive 形式のディレクトリを DuckDB-Wasm で読むときの設定 */
-export interface QueryHiveOptions {
+/** ストアのディレクトリにある Parquet を DuckDB-Wasm で読むときの設定 */
+export interface QueryParquetFilesOptions {
   /** 読むストアのディレクトリ */
   readonly directory: string;
   /** 読むテーブルの名前 */
@@ -173,6 +172,13 @@ export interface AkeTestApi {
   readonly openStoreError: (options: StoreTestOptions) => Promise<string>;
   /** ストアを閉じる */
   readonly closeStore: () => Promise<void>;
+  /**
+   * テスト用にストアの時計を進める
+   *
+   * 実時間を待たずに、時間 transform のパーティションの切り替えと、保持期間による
+   * ドロップを進める。公開 API ではなく、E2E テストのためだけの入口である。
+   */
+  readonly advanceClock: (ms: number) => Promise<void>;
   /** ストアのディレクトリと、その中のすべてのファイルを削除する */
   readonly destroyStore: (directory: string) => Promise<void>;
   /** ストレージが永続化されているかどうかと、容量の見積もりを取得する */
@@ -213,6 +219,14 @@ export interface AkeTestApi {
     payloadSize: number,
   ) => Promise<void>;
   /**
+   * Object.prototype と同名のカラムを 3 つ持ち、うち 1 つに既定値を持つテーブルへ、
+   * そのカラムをすべて省略したバッチを追加する
+   *
+   * NULL を許容するカラムは NULL に、既定値を持つカラムは既定値になる。省略したカラムを
+   * 継承したプロパティと取り違えないことを確かめるために使う。
+   */
+  readonly appendPrototypeBatchRows: (table: string) => Promise<void>;
+  /**
    * JSON のテキストを行として取り込むテーブルに、テキストを 1 件ずつ追加する
    *
    * テーブルは、キー `time` (RFC 3339 の文字列) を `event_time` に、キー `ts` (ミリ秒の数値) を
@@ -246,11 +260,11 @@ export interface AkeTestApi {
   /** 起動時に期限切れに見えるが、猶予中で残っているデータの概要を返す */
   readonly startupExpiryCandidates: () => StartupExpiryCandidatesSummary;
   /**
-   * Hive 形式の時間パーティションを DuckDB-Wasm で読み、SQL を実行する
+   * ストアのディレクトリにある Parquet を DuckDB-Wasm で読み、SQL を実行する
    *
    * SQL の中では、テーブルの全 Parquet ファイルを `t` という名前のビューとして参照できる。
    */
-  readonly queryHive: (options: QueryHiveOptions) => Promise<QueryRow[]>;
+  readonly queryParquetFiles: (options: QueryParquetFilesOptions) => Promise<QueryRow[]>;
   /**
    * テーブルの確定済みのセグメントを DuckDB-Wasm に登録し、SQL を実行する
    *

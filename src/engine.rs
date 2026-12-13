@@ -12,8 +12,12 @@ use crate::action::Action;
 use crate::config::EngineConfig;
 use crate::error::Error;
 use crate::event::{Event, FileEntry};
+use crate::iceberg::schema::PartitionTransform;
 use crate::id::{CommitId, OperationId, TableId};
-use crate::notification::{Notification, RecoveryFailure};
+use crate::notification::{Notification, RecoveryFailure, StartupExpiryCandidates};
+use crate::partition::{
+    PartitionComponent, PartitionKey, PartitionSource, PartitionSpec, PartitionSpecs,
+};
 use crate::partition_path;
 use crate::segment::SegmentInfo;
 
@@ -36,21 +40,32 @@ enum State {
 struct Table {
     name: String,
     schema: Schema,
-    /// 行の追加を受け付けているセグメント。
+    /// テーブルのパーティション spec の履歴と、現在の spec ID。
     ///
-    /// パーティションの開始時刻も含めて覚えておく。パーティションを切り替えた後に古い
-    /// セグメントの結果が届いても、新しいパーティションのセグメントと取り違えないためである。
-    open: Option<SegmentKey>,
-    /// 次に開くセグメントの連番。使い切った場合は `None` である。
-    next_sequence: Option<u64>,
+    /// 古いデータファイルは作成時の spec ID のまま読む。行の追加には現在の spec を使う。
+    /// spec を変えると、以降の追記は新しい spec になり、既存のセグメントは作成時の spec を
+    /// 持ち続ける。
+    partitions: PartitionSpecs,
+    /// 行の追加を受け付けているセグメント。キーはパーティションキーである。
+    ///
+    /// パーティションをまたいで複数のセグメントを同時に開いたままにする。パーティションの
+    /// キーも含めて覚えておくのは、パーティションを切り替えた後に古いセグメントの結果が
+    /// 届いても、新しいパーティションのセグメントと取り違えないためである。
+    open: BTreeMap<PartitionKey, SegmentKey>,
+    /// 現在の spec の時間 transform の、アクティブなウィンドウの開始時刻 (エポックミリ秒)。
+    ///
+    /// 時間 transform のウィンドウはテーブルごとに違うため、テーブルが持つ。現在の spec に
+    /// 時間 transform のフィールドが無い場合 (値 transform だけの spec) は `None` であり、
+    /// 時間では切り替えない。
+    active_time_start_ms: Option<u64>,
 }
 
 /// 進行中のセグメントを識別するキー。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct SegmentKey {
     table: TableId,
-    /// パーティションの開始時刻 (エポックミリ秒)。
-    partition_start_ms: u64,
+    /// パーティションキー。
+    partition: PartitionKey,
     sequence: u64,
 }
 
@@ -89,7 +104,7 @@ struct Segment {
 }
 
 /// 完了を待っている I/O 操作の種類。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum OperationKind {
     /// 起動時のファイル列挙。
     List,
@@ -107,7 +122,7 @@ enum OperationKind {
 }
 
 /// 完了を待っている I/O 操作 1 つ分の情報。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct Operation {
     kind: OperationKind,
     /// 書き込みの場合のバイト数。それ以外は 0 である。
@@ -129,8 +144,14 @@ struct PendingCommit {
 struct PendingDrop {
     /// テーブル名。
     table: String,
-    /// パーティションの開始時刻 (エポックミリ秒)。
-    partition_start_ms: u64,
+    /// 削除するパーティションのキー。
+    ///
+    /// spec ID を含むため、spec を変えたテーブルでも、削除するディレクトリを一意にできる。
+    partition: PartitionKey,
+    /// パーティションの終了時刻 (次のウィンドウの開始時刻、エポックミリ秒)。
+    ///
+    /// 通知で知らせる、ドロップしたパーティションの範囲に使う。
+    partition_end_ms: u64,
     /// 削除するセグメントの数。
     segments: usize,
     /// 削除するセグメントの合計バイト数。
@@ -142,7 +163,7 @@ struct PendingDrop {
 }
 
 /// パーティションの開始時刻を持つ、データファイルの末尾のカラム名
-pub const PARTITION_START_COLUMN: &str = "_ake_partition_start_ms";
+pub const PARTITION_START_COLUMN: &str = "_ake_partition_start";
 
 /// ユーザーのスキーマに、データファイルへ書くパーティションのカラムを加える
 ///
@@ -151,40 +172,22 @@ pub const PARTITION_START_COLUMN: &str = "_ake_partition_start_ms";
 fn storage_schema(schema: &Schema) -> Schema {
     let mut fields = schema.fields().to_vec();
     fields.push(
-        Field::nullable(PARTITION_START_COLUMN, DataType::Int64)
+        Field::nullable(PARTITION_START_COLUMN, DataType::Timestamp)
             .with_field_id(crate::iceberg::schema::PARTITION_COLUMN_ID),
     );
     Schema::new(fields).expect("never fails: the partition column is reserved")
 }
 
-/// パーティションの開始時刻を、幅に整列した値として返す。
-fn active_partition_start(wall_ms: u64, partition_ms: u64) -> u64 {
-    wall_ms - (wall_ms % partition_ms)
-}
-
 /// 保持期間の設定を起動時に検証する。
 ///
-/// 保持期間はパーティションの幅以上でなければならず、ストア全体の設定がある場合は、
-/// テーブルごとの設定はそれを超えてはならない。
+/// ストア全体の設定がある場合は、テーブルごとの設定はそれを超えてはならない。保持期間が
+/// テーブルの時間 transform の幅以上であることは、テーブルの時間単位が分かるテーブルの作成と
+/// 復旧のときに検証する。
 fn validate_retention(config: &EngineConfig) -> Result<(), Error> {
-    if let Some(max_age_ms) = config.retention.max_age_ms
-        && max_age_ms < config.partition_ms
-    {
-        return Err(Error::RetentionShorterThanPartition {
-            max_age_ms,
-            partition_ms: config.partition_ms,
-        });
-    }
     for (name, max_age_ms) in &config.retention.table_max_age_ms {
         if !partition_path::is_valid_name(name) {
             return Err(Error::InvalidName {
                 name: name.to_string(),
-            });
-        }
-        if *max_age_ms < config.partition_ms {
-            return Err(Error::RetentionShorterThanPartition {
-                max_age_ms: *max_age_ms,
-                partition_ms: config.partition_ms,
             });
         }
         if let Some(store_max_age_ms) = config.retention.max_age_ms
@@ -197,6 +200,117 @@ fn validate_retention(config: &EngineConfig) -> Result<(), Error> {
         }
     }
     Ok(())
+}
+
+/// テーブルのパーティションの指定を、スキーマと突き合わせて検証する。
+///
+/// 値 transform のソースはユーザーのカラムでなければならない。identity transform は Int64
+/// か String のカラムを受け付け、bucket / void は Int64 のカラムだけを受け付ける。
+/// NULL を許容するカラムも受け付け、NULL の行はそのフィールドを NULL のコンポーネントに
+/// する。時間 transform のソースは受け付けた時刻から作る合成カラムだけである。
+///
+/// フィールドは 1 つ以上 [`partition_path::MAX_PARTITION_FIELDS`] 以下であり、受け付けた時刻を
+/// 使う時間 transform のフィールドは 1 つまでである。同じソースと transform の組を 2 回
+/// 指定すると、パーティションのフィールド名が重複するため拒否する。
+fn validate_partition_spec(schema: &Schema, partition: &PartitionSpec) -> Result<(), Error> {
+    let fields = partition.fields();
+    if fields.is_empty() {
+        return Err(Error::InvalidPartitionSpec {
+            reason: "a partition spec requires at least one field",
+        });
+    }
+    if fields.len() > partition_path::MAX_PARTITION_FIELDS {
+        return Err(Error::InvalidPartitionSpec {
+            reason: "the partition spec has too many fields",
+        });
+    }
+    if partition.time_field_count() > 1 {
+        return Err(Error::InvalidPartitionSpec {
+            reason: "a partition spec allows at most one received-time field",
+        });
+    }
+    // 同じソースと同じ transform の組は、パーティションのフィールド名が重複する
+    for (index, field) in fields.iter().enumerate() {
+        if fields[..index].contains(field) {
+            return Err(Error::InvalidPartitionSpec {
+                reason: "the partition spec has a duplicate field",
+            });
+        }
+    }
+    for field in fields {
+        // transform のパラメータは、直接 spec を組み立てた場合にも検証する。0 を受け付けると
+        // 追記のたびに 0 で割ることになり、上限を超えると Iceberg の int に収まらない
+        match field.transform() {
+            PartitionTransform::Bucket(0) => {
+                return Err(Error::InvalidPartitionSpec {
+                    reason: "the bucket count must be positive",
+                });
+            }
+            PartitionTransform::Bucket(buckets)
+                if buckets > crate::iceberg::schema::MAX_TRANSFORM_PARAMETER =>
+            {
+                return Err(Error::InvalidPartitionSpec {
+                    reason: "the bucket count exceeds the maximum",
+                });
+            }
+            _ => {}
+        }
+        match (field.source(), field.transform()) {
+            (PartitionSource::ReceivedTime, transform) if transform.is_identity() => {
+                return Err(Error::InvalidPartitionSpec {
+                    reason: "the identity transform requires a user column",
+                });
+            }
+            (PartitionSource::ReceivedTime, transform) if !transform.is_time() => {
+                return Err(Error::InvalidPartitionSpec {
+                    reason: "a value transform requires a user column",
+                });
+            }
+            (PartitionSource::ReceivedTime, _) => {}
+            (PartitionSource::UserColumn(_), transform) if !transform.is_user_column() => {
+                return Err(Error::InvalidPartitionSpec {
+                    reason: "a user column source requires a value transform",
+                });
+            }
+            (PartitionSource::UserColumn(index), _) => {
+                let Some(source) = schema.fields().get(index) else {
+                    return Err(Error::UnknownPartitionSource { index });
+                };
+                // identity transform だけが String のカラムをソースにできる。ほかの値 transform は
+                // 値から数値を計算するため Int64 のカラムだけを受け付ける
+                let supported = if field.transform().is_identity() {
+                    matches!(source.data_type(), DataType::Int64 | DataType::String)
+                } else {
+                    source.data_type() == DataType::Int64
+                };
+                if !supported {
+                    return Err(if field.transform().is_identity() {
+                        Error::PartitionSourceNotIdentityType {
+                            name: source.name().to_string(),
+                        }
+                    } else {
+                        Error::PartitionSourceNotInt64 {
+                            name: source.name().to_string(),
+                        }
+                    });
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// 時間 transform のウィンドウの開始時刻を、ロジカルウォールから計算する。
+///
+/// 時間 transform ではない場合と、ロジカルウォールがウィンドウの開始時刻に変換できない
+/// 場合 (`i64` に収まらない) は `None` を返す。
+fn time_window_start(transform: PartitionTransform, wall_ms: u64) -> Option<u64> {
+    transform.time_window_start(wall_ms)
+}
+
+/// パーティションのウィンドウの開始時刻が、spec の時間 transform に整列しているかを返す。
+fn is_aligned_to_time_window(transform: PartitionTransform, start_ms: u64) -> bool {
+    transform.time_window_start(start_ms) == Some(start_ms)
 }
 
 /// Sans I/O なストレージエンジン。
@@ -214,9 +328,9 @@ pub struct Engine {
     /// 最後に受け付けた単調時計の値 (ミリ秒)。
     monotonic_ms: u64,
     /// 巻き戻らないロジカルウォール (エポックミリ秒)。
+    ///
+    /// 時間 transform のウィンドウは、この値からテーブルごとに計算する。
     logical_wall_ms: u64,
-    /// 現在のアクティブパーティションの開始時刻 (エポックミリ秒)。
-    active_partition_start_ms: u64,
     /// テーブルの一覧。添字が [`TableId`] の値である。
     tables: Vec<Table>,
     /// 進行中 (行を受け付けている、または公開へ進めている) のセグメント。
@@ -237,11 +351,16 @@ pub struct Engine {
     notifications: VecDeque<Notification>,
     /// 確定済みのセグメントの一覧。
     sealed: Vec<SegmentInfo>,
-    /// 自動コンパクションに候補があり得るパーティションの開始時刻。`None` なら全件を調べる。
+    /// 起動した実時刻の上で期限切れに見えるパーティションの概要。
     ///
-    /// 一度候補が見つからなければ、以降は選択に関わる変更があった開始時刻だけを調べる。
-    /// 同じ開始時刻のテーブルはまとめ、探索対象を絞る際のテーブル名の複写や比較を避ける。
-    automatic_compaction_pending: Option<BTreeSet<u64>>,
+    /// パーティションの終了時刻はテーブルの spec の時間 transform から決まるため、テーブルを
+    /// 登録するたびに、そのテーブルのセグメントを数えて足す。
+    startup_expiry_candidates: StartupExpiryCandidates,
+    /// 自動コンパクションに候補があり得るパーティションのキー。`None` なら全件を調べる。
+    ///
+    /// 一度候補が見つからなければ、以降は選択に関わる変更があったキーだけを調べる。
+    /// 同じキーのテーブルはまとめ、探索対象を絞る際のテーブル名の複写や比較を避ける。
+    automatic_compaction_pending: Option<BTreeSet<PartitionKey>>,
     /// 進行中のコンパクション。同時に進めるのは 1 つだけである。
     compaction: Option<Compaction>,
     /// 次に始めるコンパクションの通し番号。
@@ -250,9 +369,21 @@ pub struct Engine {
     compaction_skips: BTreeSet<String>,
     /// スキーマが合わず、隣り合っていてもまとめられないセグメントの組。
     compaction_pair_skips: BTreeSet<(String, String)>,
-    /// 起動時に見つけた、パーティションとテーブルごとの使用済みの連番の次の値。
-    /// 使用済みの連番が上限に達していて続きがない場合は `None` である。
-    recovered_next_sequences: BTreeMap<(u64, String), Option<u64>>,
+    /// rewrite で一覧に残した入力のパスから、その入力に置き換わった出力のパスへの対応。
+    ///
+    /// rewrite は、Iceberg のカタログの過去の版が参照するファイルを読めるように、元の
+    /// セグメントを一覧に残す。入力の行はすべて出力に含まれており、入力には行リネージが
+    /// 無いため、コンパクションの候補から外す。出力が一覧から外れたら、この対応も捨てる。
+    replaced_inputs: BTreeMap<String, String>,
+    /// パーティションとテーブルごとの、次に開くセグメントの連番。
+    ///
+    /// 起動時に見つけたセグメント (書きかけで削除するものを含む) の続きから始まる。
+    /// テーブル名で引くのは、復旧ではテーブルの ID がまだ分からないためである。テーブル
+    /// ごとに分けているのは、パーティションキーが String の値を所有するため、テーブル名を
+    /// 複写せずにパーティションだけで引けるようにするためである。
+    /// 使い切った場合は `None` である。期限切れでパーティションをドロップしたら、
+    /// そのパーティションの項目は取り除く。
+    next_sequences: BTreeMap<String, BTreeMap<PartitionKey, Option<u64>>>,
     /// 削除待ちの期限切れパーティション。古い順に並ぶ。
     pending_drops: VecDeque<PendingDrop>,
     /// 削除を依頼中の期限切れパーティション。同時に 1 つだけ持つ。
@@ -282,6 +413,14 @@ impl BatchInput<'_> {
         }
     }
 
+    /// 借用しているバッチを返す。
+    fn batch(&self) -> &ColumnBatch {
+        match self {
+            BatchInput::Borrowed(batch) => batch,
+            BatchInput::Owned(batch) => batch,
+        }
+    }
+
     /// 未確定のローグループに、パーティションの開始時刻のカラムを付けて追加する。
     ///
     /// 所有しているバッチは値を複写せずに移すため、呼び出しごとに所有権を消費する。
@@ -298,6 +437,184 @@ impl BatchInput<'_> {
     }
 }
 
+/// 行を追加する先のパーティションを決める方法。
+enum AppendTarget {
+    /// ロジカルウォールから決まる、アクティブパーティションへ追加する。
+    Active {
+        /// 追加の時刻 (単調時計、ミリ秒)。
+        monotonic_ms: u64,
+    },
+    /// 呼び出し側が指定したパーティションへ追加する。
+    ///
+    /// ロジカルウォールは進めず、アクティブパーティションも切り替えない。
+    Partition {
+        /// 追記先のパーティションの開始時刻 (エポックミリ秒)。
+        partition_start_ms: u64,
+    },
+}
+
+/// 値 transform の 1 つのキーへ追加する、バッチの一部。
+struct PartitionGroup {
+    /// 追加先のパーティションキー。
+    partition: PartitionKey,
+    /// そのパーティションへ追加する行だけを集めたバッチ。
+    batch: ColumnBatch,
+}
+
+/// Int64 の値に transform を適用し、パーティションキーのコンポーネントにする。
+fn partition_component_of_value(transform: PartitionTransform, value: i64) -> PartitionComponent {
+    match transform {
+        PartitionTransform::Identity => PartitionComponent::Identity(value),
+        PartitionTransform::Bucket(buckets) => {
+            PartitionComponent::Bucket(crate::partition::bucket_value(value, buckets))
+        }
+        PartitionTransform::Void => PartitionComponent::Void,
+        PartitionTransform::Month | PartitionTransform::Hour | PartitionTransform::Day => {
+            unreachable!("never happens: a time transform never uses a user column as its source")
+        }
+    }
+}
+
+/// バッチを、複合キーごとに分割する。
+///
+/// 並び順は複合キーの昇順であり、どのパーティションでも元の行の順序を保つ。
+/// `spec` の各フィールドについて、時間 transform ならば `partition_start_ms` を、
+/// 値 transform ならばソースのカラムの値からコンポーネントを計算する。複合キーの
+/// コンポーネントはフィールドの並び順に並ぶ。
+///
+/// ソースのカラムがテーブルのスキーマの型と違う場合は、エンコーダーと同じエラーで拒否する。
+/// ソースのカラムが NULL の行は transform を適用せず、そのフィールドを
+/// [`PartitionComponent::Null`] にする。void transform だけは NULL の行も含めたすべての行を
+/// 同じコンポーネントへ送る。
+fn partition_groups(
+    batch: &ColumnBatch,
+    spec: &PartitionSpec,
+    schema: &Schema,
+    partition_start_ms: u64,
+    spec_id: u32,
+) -> Result<Vec<PartitionGroup>, Error> {
+    let expected_columns = schema.fields().len();
+    // ソースのカラムの数と型を先に確かめる。行ごとに確かめると、行の数だけ同じ判定を繰り返す
+    for field in spec.fields() {
+        let Some(source_index) = field.source_column() else {
+            continue;
+        };
+        let Some(source) = batch.columns().get(source_index) else {
+            return Err(Error::Parquet {
+                error: crate::parquet::error::Error::ColumnCountMismatch {
+                    expected: expected_columns,
+                    actual: batch.columns().len(),
+                },
+            });
+        };
+        let source_type = schema
+            .fields()
+            .get(source_index)
+            .expect("never fails: the partition source is a column of the table schema")
+            .data_type();
+        if source.data_type() != source_type {
+            return Err(Error::Parquet {
+                error: crate::parquet::error::Error::ColumnTypeMismatch {
+                    index: source_index,
+                    expected: source_type,
+                    actual: source.data_type(),
+                },
+            });
+        }
+    }
+    // 複合キーごとに行の位置を集める。行は元の順序のまま残す
+    let mut rows_by_partition: BTreeMap<PartitionKey, Vec<usize>> = BTreeMap::new();
+    for row in 0..batch.num_rows() {
+        let mut components = Vec::with_capacity(spec.fields().len());
+        for field in spec.fields() {
+            // 時間 transform のフィールドは、行の値によらず同じ開始時刻になる
+            if field.is_time() {
+                components.push(PartitionComponent::TimeWindow(partition_start_ms));
+                continue;
+            }
+            let source_index = field
+                .source_column()
+                .expect("never fails: a value transform has a source column");
+            let source = batch
+                .columns()
+                .get(source_index)
+                .expect("never fails: the source column was checked above");
+            // NULL の行を NULL のコンポーネントへ分けるのは、void 以外の値 transform だけである。
+            // void transform は値によらずすべての行を 1 つのコンポーネントへ送る
+            if !is_valid_row(source.validity(), row) {
+                components.push(if matches!(field.transform(), PartitionTransform::Void) {
+                    PartitionComponent::Void
+                } else {
+                    PartitionComponent::Null
+                });
+                continue;
+            }
+            components.push(partition_component_of_row(
+                field.transform(),
+                source_index,
+                source,
+                schema.fields()[source_index].data_type(),
+                row,
+            )?);
+        }
+        rows_by_partition
+            .entry(PartitionKey::in_spec(spec_id, components))
+            .or_default()
+            .push(row);
+    }
+    let mut groups = Vec::with_capacity(rows_by_partition.len());
+    for (partition, rows) in rows_by_partition {
+        let batch = batch.select_rows(&rows);
+        groups.push(PartitionGroup { partition, batch });
+    }
+    Ok(groups)
+}
+
+/// 1 行分の値を、パーティションキーのコンポーネントにする。
+///
+/// String のカラムをソースにできるのは identity transform だけである。テーブルの作成時に
+/// 検証しているが、直接 spec を組み立てた場合にもエンコーダーと同じエラーで拒否する。
+fn partition_component_of_row(
+    transform: PartitionTransform,
+    source_index: usize,
+    source: &crate::parquet::column::Column,
+    source_type: DataType,
+    row: usize,
+) -> Result<PartitionComponent, Error> {
+    match source.values() {
+        crate::parquet::column::Values::Int64(values) => {
+            Ok(partition_component_of_value(transform, values[row]))
+        }
+        crate::parquet::column::Values::String(values) => {
+            // String のカラムをソースにできるのは identity transform だけである
+            if !transform.is_identity() {
+                return Err(Error::Parquet {
+                    error: crate::parquet::error::Error::ColumnTypeMismatch {
+                        index: source_index,
+                        expected: DataType::Int64,
+                        actual: source.data_type(),
+                    },
+                });
+            }
+            Ok(PartitionComponent::StringIdentity(values[row].clone()))
+        }
+        _ => Err(Error::Parquet {
+            error: crate::parquet::error::Error::ColumnTypeMismatch {
+                index: source_index,
+                expected: source_type,
+                actual: source.data_type(),
+            },
+        }),
+    }
+}
+
+/// 行の値が NULL でないかどうかを返す。
+///
+/// 列に NULL が 1 つも無ければ、有効フラグの並び自体が無い。
+fn is_valid_row(validity: Option<&[bool]>, row: usize) -> bool {
+    validity.is_none_or(|validity| validity[row])
+}
+
 impl Engine {
     /// 設定からエンジンを作る。
     ///
@@ -305,11 +622,12 @@ impl Engine {
     ///
     /// 次の場合はエラーを返す。
     ///
-    /// - `partition_ms` が 0 である ([`Error::InvalidPartitionMs`])
-    /// - 保持期間が `partition_ms` より短い ([`Error::RetentionShorterThanPartition`])
     /// - テーブルごとの保持期間が、ストア全体の保持期間より長い
     ///   ([`Error::TableRetentionExceedsStore`])
     /// - 保持期間を設定したテーブル名が、テーブル名として使えない ([`Error::InvalidName`])
+    ///
+    /// 保持期間がテーブルの時間 transform のウィンドウの幅以上であることは、テーブルの
+    /// 時間単位が分かるテーブルの作成と復旧のときに検証する。
     pub fn new(config: EngineConfig) -> Result<Self, Error> {
         Self::new_with_recovery_policy(config, false)
     }
@@ -330,20 +648,14 @@ impl Engine {
         config: EngineConfig,
         recovery_keeps_superseded_segments: bool,
     ) -> Result<Self, Error> {
-        if config.partition_ms == 0 {
-            return Err(Error::InvalidPartitionMs);
-        }
         validate_retention(&config)?;
         let logical_wall_ms = config.initial_wall_ms;
         let monotonic_ms = config.initial_monotonic_ms;
-        let active_partition_start_ms =
-            active_partition_start(logical_wall_ms, config.partition_ms);
         let mut engine = Self {
             config,
             state: State::Recovering,
             monotonic_ms,
             logical_wall_ms,
-            active_partition_start_ms,
             tables: Vec::new(),
             segments: BTreeMap::new(),
             operations: BTreeMap::new(),
@@ -355,12 +667,14 @@ impl Engine {
             actions: VecDeque::new(),
             notifications: VecDeque::new(),
             sealed: Vec::new(),
+            startup_expiry_candidates: StartupExpiryCandidates::default(),
             automatic_compaction_pending: None,
             compaction: None,
             next_compaction: 0,
             compaction_skips: BTreeSet::new(),
             compaction_pair_skips: BTreeSet::new(),
-            recovered_next_sequences: BTreeMap::new(),
+            replaced_inputs: BTreeMap::new(),
+            next_sequences: BTreeMap::new(),
             pending_drops: VecDeque::new(),
             in_flight_drop: None,
             recovery_keeps_superseded_segments,
@@ -370,18 +684,70 @@ impl Engine {
         Ok(engine)
     }
 
-    /// テーブルを作る。
+    /// 時間 transform のパーティションでテーブルを作る。
     ///
-    /// 保持期間は、[`EngineConfig::retention`] のテーブルごとの設定、またはストア全体の
-    /// 設定を使う。テーブルの作成時に保持期間を指定することはできない。
+    /// 受け付けた時刻の 1 時間ごとのパーティションになる。それ以外のパーティションを
+    /// 使う場合は [`Engine::create_table_with_partition`] を使う。
     ///
     /// 以下の場合はエラーを返す。
     ///
     /// - 起動時の復旧が完了していない ([`Error::NotReady`])
     /// - テーブル名として使えない名前である ([`Error::InvalidName`])
     /// - 同じ名前のテーブルが既にある ([`Error::DuplicateTable`])
-    /// - 保持期間の Hive パーティション列として予約されたカラム名がある ([`Error::ReservedColumnName`])
+    /// - 予約されたカラム名がある ([`Error::ReservedColumnName`])
     pub fn create_table(&mut self, name: &str, schema: Schema) -> Result<TableId, Error> {
+        self.create_table_with_partition(
+            name,
+            schema,
+            PartitionSpec::time(crate::iceberg::schema::PartitionTransform::Hour),
+        )
+    }
+
+    /// 指定したパーティションの決め方でテーブルを作る。
+    ///
+    /// 保持期間は、[`EngineConfig::retention`] のテーブルごとの設定、またはストア全体の
+    /// 設定を使う。テーブルの作成時に保持期間を指定することはできない。時間 transform の
+    /// コンポーネントを持つパーティションは丸ごと期限切れになり、値 transform だけの
+    /// パーティションは時間では期限切れにならない。複数フィールドの spec でも、時間
+    /// transform のフィールドがあれば保持期間を適用できる。保持期間は、テーブルの時間
+    /// transform のウィンドウの幅以上でなければならない。
+    ///
+    /// 以下の場合はエラーを返す。
+    ///
+    /// - 起動時の復旧が完了していない ([`Error::NotReady`])
+    /// - テーブル名として使えない名前である ([`Error::InvalidName`])
+    /// - 同じ名前のテーブルが既にある ([`Error::DuplicateTable`])
+    /// - 予約されたカラム名がある ([`Error::ReservedColumnName`])
+    /// - パーティションの指定が正しくない ([`Error::InvalidPartitionSpec`]、
+    ///   [`Error::UnknownPartitionSource`]、[`Error::PartitionSourceNotInt64`]、
+    ///   [`Error::PartitionSourceNotIdentityType`])
+    /// - 保持期間が、テーブルの時間 transform のウィンドウの幅より短い
+    ///   ([`Error::RetentionShorterThanPartitionUnit`])
+    /// - 復旧で見つけた同じテーブルのセグメントのパーティションの種類が spec と違う、または
+    ///   時間 transform のウィンドウに整列していない ([`Error::PartitionKindMismatch`])
+    pub fn create_table_with_partition(
+        &mut self,
+        name: &str,
+        schema: Schema,
+        partition: PartitionSpec,
+    ) -> Result<TableId, Error> {
+        self.create_table_with_partitions(name, schema, PartitionSpecs::single(partition))
+    }
+
+    /// 指定した partition spec の履歴でテーブルを作る。
+    ///
+    /// spec の履歴は spec ID の昇順であり、現在の spec ID は履歴の添字である。既存の
+    /// ストアを開き直すときは、カタログに記録した履歴を渡す。復旧で見つけたセグメントは、
+    /// パスに書かれた spec ID と履歴を照合する。
+    ///
+    /// それ以外の条件は [`Engine::create_table_with_partition`] と同じである。履歴のどの
+    /// spec もスキーマと整合し、保持期間を適用できる必要がある。
+    pub fn create_table_with_partitions(
+        &mut self,
+        name: &str,
+        schema: Schema,
+        partitions: PartitionSpecs,
+    ) -> Result<TableId, Error> {
         self.ensure_ready()?;
         if !partition_path::is_valid_name(name) {
             return Err(Error::InvalidName {
@@ -389,6 +755,44 @@ impl Engine {
             });
         }
         ensure_no_reserved_columns(&schema)?;
+        // 履歴のどの spec も、スキーマと整合しなければならない。過去の spec も、その spec で
+        // 書かれたデータファイルを読むために使う
+        for partition in partitions.specs() {
+            validate_partition_spec(&schema, partition)?;
+        }
+        // 保持期間は、テーブルの時間 transform のウィンドウの幅以上でなければならない。時間
+        // 単位はテーブルごとに違うため、ストア全体の設定だけでは検証できない
+        if let Some(max_age_ms) = self.config.retention.max_age_ms_for(name) {
+            for partition in partitions.specs() {
+                let Some(unit_ms) = partition
+                    .time_transform()
+                    .and_then(PartitionTransform::minimum_window_ms)
+                else {
+                    continue;
+                };
+                if max_age_ms < unit_ms {
+                    return Err(Error::RetentionShorterThanPartitionUnit {
+                        max_age_ms,
+                        unit_ms,
+                    });
+                }
+            }
+        }
+        // 復旧で見つけたセグメントのパーティションの種類が spec と食い違う場合、および時間
+        // transform のウィンドウに整列していない場合は受け付けない。食い違ったまま書き込むと、
+        // リテンションやコンパクションの対象を誤る
+        if self.sealed.iter().any(|segment| {
+            segment.table == name
+                && !partition_path::partition_matches_specs(
+                    &segment.partition,
+                    &partitions,
+                    &schema,
+                )
+        }) {
+            return Err(Error::PartitionKindMismatch {
+                name: name.to_string(),
+            });
+        }
         if self.tables.iter().any(|table| table.name == name) {
             return Err(Error::DuplicateTable {
                 name: name.to_string(),
@@ -396,20 +800,82 @@ impl Engine {
         }
         let id = u32::try_from(self.tables.len())
             .expect("never fails: the number of tables held in memory fits in u32");
-        // 同じパーティションとテーブルで書かれたセグメントが残っている場合は、その続きの連番から始める
-        let partition_start_ms = self.active_partition_start_ms;
-        let next_sequence = self
-            .recovered_next_sequences
-            .get(&(partition_start_ms, name.to_string()))
-            .copied()
-            .unwrap_or(Some(0));
+        // アクティブな時間パーティションは、テーブルごとに現在の spec とロジカルウォールから
+        // 決める。値 transform だけの spec は時間で切り替えない
+        let active_time_start_ms = partitions
+            .current()
+            .time_transform()
+            .and_then(|transform| time_window_start(transform, self.logical_wall_ms));
         self.tables.push(Table {
             name: name.to_string(),
             schema,
-            open: None,
-            next_sequence,
+            partitions,
+            open: BTreeMap::new(),
+            active_time_start_ms,
         });
+        let index = usize::try_from(id)
+            .expect("never fails: the number of tables held in memory fits in usize");
+        self.add_startup_expiry_candidates(index);
         Ok(TableId::new(id))
+    }
+
+    /// 起動した実時刻の上で期限切れに見えるパーティションを、概要へ足す。
+    ///
+    /// パーティションの終了時刻は spec の時間 transform から決まるため、テーブルを登録した
+    /// ときに、そのテーブルの確定済みのセグメントを数える。起動時には物理的なドロップを
+    /// 行わず、残している対象の概要だけを知らせる。
+    fn add_startup_expiry_candidates(&mut self, index: usize) {
+        let boot_wall_ms = self.config.initial_wall_ms;
+        let name = self.tables[index].name.clone();
+        let Some(max_age_ms) = self.config.retention.max_age_ms_for(&name) else {
+            return;
+        };
+        let cutoff = boot_wall_ms.saturating_sub(max_age_ms);
+        let current_spec_id = self.tables[index].partitions.current_spec_id();
+        // 現在の spec のアクティブなウィンドウは、追記先であるため候補にしない
+        let active_time_start_ms = self.tables[index]
+            .partitions
+            .current()
+            .time_transform()
+            .and_then(|transform| time_window_start(transform, boot_wall_ms));
+        let mut partitions: BTreeSet<PartitionKey> = BTreeSet::new();
+        let mut segments = 0usize;
+        let mut bytes = 0u64;
+        for segment in &self.sealed {
+            if segment.table != name {
+                continue;
+            }
+            let Some(spec) = self.tables[index]
+                .partitions
+                .get(segment.partition.spec_id())
+            else {
+                continue;
+            };
+            let Some(transform) = spec.time_transform() else {
+                continue;
+            };
+            let Some(start_ms) = segment.partition.time_start_ms() else {
+                continue;
+            };
+            if segment.partition.spec_id() == current_spec_id
+                && active_time_start_ms == Some(start_ms)
+            {
+                continue;
+            }
+            let Some(end_ms) = transform.time_window_end(start_ms) else {
+                continue;
+            };
+            if end_ms > cutoff {
+                continue;
+            }
+            partitions.insert(segment.partition.clone());
+            segments += 1;
+            bytes = bytes.saturating_add(segment.num_bytes);
+        }
+        self.startup_expiry_candidates.partitions += partitions.len();
+        self.startup_expiry_candidates.segments += segments;
+        self.startup_expiry_candidates.bytes =
+            self.startup_expiry_candidates.bytes.saturating_add(bytes);
     }
 
     /// テーブルのスキーマを、末尾へのカラム追加だけで広げる。
@@ -446,12 +912,85 @@ impl Engine {
         if self.tables[index].schema == schema {
             return Ok(());
         }
-        // 開いているセグメントは古いスキーマで書いているため、先に確定へ進める
-        if let Some(key) = self.tables[index].open {
+        // 開いているセグメントは古いスキーマで書いているため、すべて先に確定へ進める。
+        // パーティションごとに開いているセグメントがあり得る
+        let open: Vec<SegmentKey> = self.tables[index].open.values().cloned().collect();
+        for key in open {
             self.seal_segment(key);
         }
         self.tables[index].schema = schema;
         Ok(())
+    }
+
+    /// テーブルの partition spec を変更する。
+    ///
+    /// 新しい spec を履歴の末尾へ追加し、現在の spec にする。開いているセグメントはすべて
+    /// 先に確定へ進めるため、以降の行の追加は新しい spec で書かれる。既存のデータファイルは
+    /// 作成時の spec ID のまま残り、変更後も古い spec のデータとして読める。
+    ///
+    /// 追加した spec ID を返す。現在の spec と同じ指定を渡した場合と、履歴に同じ spec が
+    /// 既にある場合は、何も追加せずにその spec ID を現在の spec にして返す。後者は、
+    /// パーティションの指定を元に戻したときに、同じ spec を履歴へ重複して追加しないためで
+    /// ある。Iceberg の仕様では、partition spec の履歴に同じ layout を重複して持たせるより、
+    /// `default-spec-id` を既存の spec へ戻す。
+    ///
+    /// 次の場合はエラーを返す。
+    ///
+    /// - 起動時の復旧が完了していない ([`Error::NotReady`])
+    /// - 存在しないテーブルを指定した ([`Error::UnknownTable`])
+    /// - パーティションの指定が正しくない ([`Error::InvalidPartitionSpec`] など)
+    /// - 保持期間が、新しい spec の時間 transform のウィンドウの幅より短い
+    ///   ([`Error::RetentionShorterThanPartitionUnit`])
+    pub fn alter_partition(
+        &mut self,
+        table: TableId,
+        partition: PartitionSpec,
+    ) -> Result<u32, Error> {
+        self.ensure_ready()?;
+        let index = self
+            .table_index(table)
+            .ok_or(Error::UnknownTable { table })?;
+        validate_partition_spec(&self.tables[index].schema, &partition)?;
+        // 保持期間を適用するテーブルでは、新しい spec の時間単位でも保持期間を検証する
+        if let Some(max_age_ms) = self
+            .config
+            .retention
+            .max_age_ms_for(&self.tables[index].name)
+            && let Some(unit_ms) = partition
+                .time_transform()
+                .and_then(PartitionTransform::minimum_window_ms)
+            && max_age_ms < unit_ms
+        {
+            return Err(Error::RetentionShorterThanPartitionUnit {
+                max_age_ms,
+                unit_ms,
+            });
+        }
+        if self.tables[index].partitions.current() == &partition {
+            return Ok(self.tables[index].partitions.current_spec_id());
+        }
+        // 開いているセグメントは古い spec で書いているため、すべて先に確定へ進める。
+        // パーティションごとに開いているセグメントがあり得る
+        let open: Vec<SegmentKey> = self.tables[index].open.values().cloned().collect();
+        for key in open {
+            self.seal_segment(key);
+        }
+        // 履歴に同じ spec があれば、追加せずに現在の spec を切り替える
+        let spec_id = match self.tables[index].partitions.find(&partition) {
+            Some(spec_id) => {
+                self.tables[index].partitions.set_current(spec_id);
+                spec_id
+            }
+            None => self.tables[index].partitions.push(partition),
+        };
+        // 新しい spec の時間 transform で、アクティブなウィンドウを決め直す。値 transform だけの
+        // spec は時間で切り替えない
+        self.tables[index].active_time_start_ms = self.tables[index]
+            .partitions
+            .current()
+            .time_transform()
+            .and_then(|transform| time_window_start(transform, self.logical_wall_ms));
+        Ok(spec_id)
     }
 
     /// テーブルに行を追加する。
@@ -485,7 +1024,11 @@ impl Engine {
         batch: &ColumnBatch,
         monotonic_ms: u64,
     ) -> Result<(), Error> {
-        self.append_batch(table, BatchInput::Borrowed(batch), monotonic_ms)
+        self.append_batch(
+            table,
+            BatchInput::Borrowed(batch),
+            AppendTarget::Active { monotonic_ms },
+        )
     }
 
     /// テーブルに行を追加する。バッチの所有権を受け取る。
@@ -498,16 +1041,60 @@ impl Engine {
         batch: ColumnBatch,
         monotonic_ms: u64,
     ) -> Result<(), Error> {
-        self.append_batch(table, BatchInput::Owned(batch), monotonic_ms)
+        self.append_batch(
+            table,
+            BatchInput::Owned(batch),
+            AppendTarget::Active { monotonic_ms },
+        )
     }
 
-    /// バッチをテーブルに追加する。[`Engine::append`] と [`Engine::append_owned`] の
-    /// 共通処理である。
+    /// 指定したパーティションへ行を追加する。
+    ///
+    /// [`Engine::append`] と違い、追記先をロジカルウォールから決めず、アクティブ
+    /// パーティションも切り替えない。指定したパーティションのセグメントが開いていれば
+    /// そこへ追加し、開いていなければ新しいセグメントを開いて追加する。同じテーブルでも、
+    /// パーティションごとにセグメントを同時に開いたままにできる。
+    ///
+    /// 追記先を明示できるのは、受け付けた時刻の時間 transform 1 フィールドだけの spec の
+    /// テーブルだけである。値 transform のフィールドと複数フィールドの spec では、追記先が
+    /// 行の値から決まるため、[`Error::ExplicitPartitionNotSupported`] を返す。
+    ///
+    /// 単調時計は進めない。行グループの経過時間は、最後に受け付けた単調時計の値から数える。
+    ///
+    /// セグメントは最初の行を取り込むときに開く。行のないバッチはセグメントを開かない。
+    ///
+    /// エラーを返した場合、エンジンの状態は変化しない。
+    ///
+    /// 以下の場合はエラーを返す。
+    ///
+    /// - 起動時の復旧が完了していない ([`Error::NotReady`])
+    /// - 存在しないテーブルを指定した ([`Error::UnknownTable`])
+    /// - 完了していない書き込みが上限を超えている ([`Error::Backpressure`])
+    /// - `partition_start_ms` がパーティションの幅に整列していない
+    ///   ([`Error::UnalignedPartition`])
+    /// - 新しいセグメントを開く必要があるが、連番を使い切っている
+    ///   ([`Error::SequenceExhausted`])
+    /// - バッチがテーブルのスキーマに合わない ([`Error::Parquet`])
+    pub fn append_to_partition(
+        &mut self,
+        table: TableId,
+        partition_start_ms: u64,
+        batch: &ColumnBatch,
+    ) -> Result<(), Error> {
+        self.append_batch(
+            table,
+            BatchInput::Borrowed(batch),
+            AppendTarget::Partition { partition_start_ms },
+        )
+    }
+
+    /// バッチをテーブルに追加する。[`Engine::append`]、[`Engine::append_owned`]、
+    /// [`Engine::append_to_partition`] の共通処理である。
     fn append_batch(
         &mut self,
         table: TableId,
         input: BatchInput<'_>,
-        monotonic_ms: u64,
+        target: AppendTarget,
     ) -> Result<(), Error> {
         self.ensure_ready()?;
         let Some(index) = self.table_index(table) else {
@@ -519,29 +1106,84 @@ impl Engine {
                 limit: self.config.max_pending_io_bytes,
             });
         }
-        // 単調時計の後退は、時計を進める前に拒否する。状態は変化させない
-        if monotonic_ms < self.monotonic_ms {
-            return Err(Error::MonotonicTimeWentBackwards {
-                last_ms: self.monotonic_ms,
-                now_ms: monotonic_ms,
-            });
+        if self.tables[index].partitions.current().is_time() {
+            return self.append_time(index, table, input, target);
         }
+        self.append_composite(index, table, input, target)
+    }
 
-        // この追加でパーティションを切り替える必要があるかを、時計を進める前に決める
-        let elapsed_ms = monotonic_ms - self.monotonic_ms;
-        let next_logical_wall_ms = self.logical_wall_ms.saturating_add(elapsed_ms);
-        let next_active_partition_start_ms =
-            active_partition_start(next_logical_wall_ms, self.config.partition_ms);
-        let rotates = next_active_partition_start_ms > self.active_partition_start_ms;
+    /// 時間 transform のパーティションへ、バッチを追加する。
+    fn append_time(
+        &mut self,
+        index: usize,
+        table: TableId,
+        input: BatchInput<'_>,
+        target: AppendTarget,
+    ) -> Result<(), Error> {
+        // 追記には現在の spec を使う。spec を変えた後に残っている古い spec のセグメントとは
+        // パスも連番も分かれる
+        let spec_id = self.tables[index].partitions.current_spec_id();
+        let transform = self.tables[index]
+            .partitions
+            .current()
+            .time_transform()
+            .expect("never fails: a time transform spec has a time transform");
+        // 追記先のパーティションと、追加の時刻を決める。どちらも、状態を変える前に決める
+        let (partition_start_ms, monotonic_ms, rotates) = match target {
+            AppendTarget::Active { monotonic_ms } => {
+                // 単調時計の後退は、時計を進める前に拒否する。状態は変化させない
+                if monotonic_ms < self.monotonic_ms {
+                    return Err(Error::MonotonicTimeWentBackwards {
+                        last_ms: self.monotonic_ms,
+                        now_ms: monotonic_ms,
+                    });
+                }
+                // この追加でパーティションを切り替える必要があるかを、時計を進める前に決める。
+                // 切り替えない場合、ロジカルウォールから決まるパーティションは現在の
+                // アクティブパーティションと等しい
+                let elapsed_ms = monotonic_ms - self.monotonic_ms;
+                let next_logical_wall_ms = self.logical_wall_ms.saturating_add(elapsed_ms);
+                let next_partition_start_ms = time_window_start(transform, next_logical_wall_ms)
+                    .expect("never fails: the logical wall fits in the time transform window");
+                let rotates = self.tables[index]
+                    .active_time_start_ms
+                    .is_none_or(|active| next_partition_start_ms > active);
+                (next_partition_start_ms, monotonic_ms, rotates)
+            }
+            AppendTarget::Partition { partition_start_ms } => {
+                // 復旧は、spec の時間 transform のウィンドウに整列したパーティションのパスだけを
+                // 受け付ける。整列していないパーティションへ書くと、次に起動したときに復旧に
+                // 失敗する
+                if !is_aligned_to_time_window(transform, partition_start_ms) {
+                    return Err(Error::UnalignedPartition {
+                        partition_start_ms,
+                        transform: transform.name(),
+                    });
+                }
+                // 削除が進行中のパーティションのディレクトリへ書くと、削除と競合して
+                // 追加した行が失われる。削除が完了するまでは受け付けない
+                if self.is_being_dropped(
+                    &self.tables[index].name,
+                    &PartitionKey::time_in_spec(spec_id, partition_start_ms),
+                ) {
+                    return Err(Error::PartitionBeingDropped {
+                        table,
+                        partition_start_ms,
+                    });
+                }
+                // 明示されたパーティションへは、ロジカルウォールを進めず、アクティブ
+                // パーティションも切り替えずに追加する
+                (partition_start_ms, self.monotonic_ms, false)
+            }
+        };
+        let partition = PartitionKey::time_in_spec(spec_id, partition_start_ms);
         let row_group_target_bytes = self.config.row_group_target_bytes;
         let num_rows = input.num_rows();
 
-        if !rotates && self.tables[index].open.is_some() {
-            // いまのパーティションのセグメントへ追加する。エンコーダーは検証に失敗しても
-            // 状態を変えないため、その場合は時計も進めずに返す
-            let key = self.tables[index]
-                .open
-                .expect("never fails: the open segment was just checked");
+        // 追加先のパーティションで、すでにセグメントを開いていれば、そこへ追加する。
+        // エンコーダーは検証に失敗しても状態を変えないため、その場合は時計もローテーションも
+        // 状態も変えない
+        if let Some(key) = self.tables[index].open.get(&partition).cloned() {
             let segment = self
                 .segments
                 .get_mut(&key)
@@ -554,7 +1196,7 @@ impl Engine {
                 unreachable!("never happens: a table's open segment is always in the open phase");
             };
             let was_empty = encoder.buffered_rows() == 0;
-            input.append_to(encoder, key.partition_start_ms)?;
+            input.append_to(encoder, partition_start_ms)?;
             if was_empty {
                 *row_group_started_at_ms = monotonic_ms;
             }
@@ -564,34 +1206,20 @@ impl Engine {
             let reached_target =
                 encoder.buffered_rows() > 0 && encoder.buffered_bytes() >= row_group_target_bytes;
             self.record_monotonic(monotonic_ms);
+            if rotates {
+                self.roll_time_partitions();
+            }
             if reached_target {
-                self.flush_row_group(key);
+                self.flush_row_group(&key);
             }
             return Ok(());
         }
 
-        // 新しいセグメントを開く。パーティションを切り替える場合は、このテーブルが新しい
-        // パーティションで使う連番を先に確かめ、バッチも先に検証する。ここで失敗すれば、
-        // 時計もローテーションも状態も変えない。行のないバッチはセグメントを開かないが、
-        // スキーマの検証だけは同じように行う
-        let next_sequence = if rotates {
-            self.recovered_next_sequences
-                .get(&(
-                    next_active_partition_start_ms,
-                    self.tables[index].name.clone(),
-                ))
-                .copied()
-                .unwrap_or(Some(0))
-        } else {
-            self.tables[index].next_sequence
-        };
-        let Some(sequence) = next_sequence else {
+        // 新しいセグメントを開く。このパーティションで使う連番を先に確かめ、バッチも先に
+        // 検証する。ここで失敗すれば、時計もローテーションも状態も変えない。行のない
+        // バッチはセグメントを開かないが、スキーマの検証だけは同じように行う
+        let Some(sequence) = self.next_sequence(index, &partition) else {
             return Err(Error::SequenceExhausted { table });
-        };
-        let partition_start_ms = if rotates {
-            next_active_partition_start_ms
-        } else {
-            self.active_partition_start_ms
         };
         let mut encoder = ParquetEncoder::new(
             storage_schema(&self.tables[index].schema),
@@ -603,22 +1231,23 @@ impl Engine {
         // ここから先は、検証で失敗しない
         self.record_monotonic(monotonic_ms);
         if rotates {
-            self.roll_partitions(next_active_partition_start_ms);
+            self.roll_time_partitions();
         }
         if num_rows == 0 {
             return Ok(());
         }
 
-        let entry = &mut self.tables[index];
-        entry.next_sequence = sequence.checked_add(1);
+        self.advance_sequence(index, &partition, sequence);
         let key = SegmentKey {
             table,
-            partition_start_ms: self.active_partition_start_ms,
+            partition,
             sequence,
         };
-        entry.open = Some(key);
+        self.tables[index]
+            .open
+            .insert(key.partition.clone(), key.clone());
         self.segments.insert(
-            key,
+            key.clone(),
             Segment {
                 phase: Phase::Open {
                     encoder,
@@ -632,9 +1261,252 @@ impl Engine {
             },
         );
         if reached_target {
-            self.flush_row_group(key);
+            self.flush_row_group(&key);
         }
         Ok(())
+    }
+
+    /// 複数フィールドのパーティションへ、バッチを追加する。
+    ///
+    /// 行ごとに、各フィールドの transform の結果を並べた複合キーを計算し、複合キーごとに
+    /// バッチを分割して、複合キーごとのセグメントへ追加する。時間 transform のフィールドが
+    /// あれば、そのコンポーネントはロジカルウォールから決まる。identity transform では Int64 の
+    /// 値と String の値のどちらもコンポーネントになり、String では値ごとに
+    /// `p/.../s_<base64url>` のセグメントへ分かれる。値 transform のソースのカラムが NULL の
+    /// 行は、そのフィールドを `null` のコンポーネントにする (void transform だけは NULL の行も
+    /// 同じコンポーネントへ送る)。複合キーごとにセグメントを開いたままにするため、アクティブ
+    /// パーティションのローテーションでは確定しない。時間 transform のフィールドがある場合は、
+    /// アクティブパーティションが切り替わった時点で、前の時間コンポーネントを持つセグメントを
+    /// 確定へ進める。セグメントのローテーションは、サイズとコミットでも行う。
+    ///
+    /// 状態を変える前に、分割したすべてのバッチを検証する。1 つでも検証に失敗した場合は、
+    /// 時計もセグメントも変えない。
+    fn append_composite(
+        &mut self,
+        index: usize,
+        table: TableId,
+        input: BatchInput<'_>,
+        target: AppendTarget,
+    ) -> Result<(), Error> {
+        let AppendTarget::Active { monotonic_ms } = target else {
+            // 値 transform の追記先は行の値から決まるため、外から指定できない
+            return Err(Error::ExplicitPartitionNotSupported { table });
+        };
+        // 単調時計の後退は、時計を進める前に拒否する。状態は変化させない
+        if monotonic_ms < self.monotonic_ms {
+            return Err(Error::MonotonicTimeWentBackwards {
+                last_ms: self.monotonic_ms,
+                now_ms: monotonic_ms,
+            });
+        }
+        // 追記後のロジカルウォールから、時間 transform のウィンドウの開始時刻を決める。
+        // 値 transform のフィールドだけの spec は時刻で分けないが、データファイルの合成
+        // カラムには受け付けた時刻を書く
+        let elapsed_ms = monotonic_ms - self.monotonic_ms;
+        let next_logical_wall_ms = self.logical_wall_ms.saturating_add(elapsed_ms);
+        let time_start_ms = self.tables[index]
+            .partitions
+            .current()
+            .time_transform()
+            .and_then(|transform| time_window_start(transform, next_logical_wall_ms));
+        let received_partition_start_ms = time_start_ms.unwrap_or(next_logical_wall_ms);
+        // 時間 transform のフィールドがある場合、アクティブなウィンドウが切り替わると
+        // 前の時間コンポーネントを持つセグメントを確定へ進める
+        let spec_id = self.tables[index].partitions.current_spec_id();
+        let rotates = time_start_ms.is_some_and(|start_ms| {
+            self.tables[index]
+                .active_time_start_ms
+                .is_none_or(|active| start_ms > active)
+        });
+        let schema = storage_schema(&self.tables[index].schema);
+        let groups = partition_groups(
+            input.batch(),
+            self.tables[index].partitions.current(),
+            &self.tables[index].schema,
+            received_partition_start_ms,
+            spec_id,
+        )?;
+        let row_group_target_bytes = self.config.row_group_target_bytes;
+
+        // 行のないバッチはセグメントを開かないが、スキーマの検証だけは同じように行う
+        if groups.is_empty() {
+            let encoder = ParquetEncoder::new(schema, self.config.encoder);
+            encoder
+                .validate_append_with_partition_start(input.batch())
+                .map_err(|error| Error::Parquet { error })?;
+            self.record_monotonic(monotonic_ms);
+            return Ok(());
+        }
+
+        // 追記先と、新しいセグメントを開く場合の連番をすべて決める
+        let mut sequences = Vec::with_capacity(groups.len());
+        for group in &groups {
+            if self.tables[index].open.contains_key(&group.partition) {
+                sequences.push(None);
+            } else {
+                let sequence = self
+                    .next_sequence(index, &group.partition)
+                    .ok_or(Error::SequenceExhausted { table })?;
+                sequences.push(Some(sequence));
+            }
+        }
+
+        // すべての分割したバッチを検証する。エンコーダーは検証に失敗しても状態を変えない
+        for (group, sequence) in groups.iter().zip(&sequences) {
+            match sequence {
+                Some(_) => {
+                    let encoder = ParquetEncoder::new(
+                        storage_schema(&self.tables[index].schema),
+                        self.config.encoder,
+                    );
+                    encoder
+                        .validate_append_with_partition_start(&group.batch)
+                        .map_err(|error| Error::Parquet { error })?;
+                }
+                None => {
+                    let key = self.tables[index]
+                        .open
+                        .get(&group.partition)
+                        .cloned()
+                        .expect("never fails: the target is open");
+                    let segment = self
+                        .segments
+                        .get(&key)
+                        .expect("never fails: a table's open segment is always tracked");
+                    let Phase::Open { encoder, .. } = &segment.phase else {
+                        unreachable!(
+                            "never happens: a table's open segment is always in the open phase"
+                        );
+                    };
+                    encoder
+                        .validate_append_with_partition_start(&group.batch)
+                        .map_err(|error| Error::Parquet { error })?;
+                }
+            }
+        }
+
+        // ここから先は、検証で失敗しない
+        self.record_monotonic(monotonic_ms);
+        if rotates {
+            self.roll_time_partitions();
+        }
+        for (group, sequence) in groups.into_iter().zip(sequences) {
+            let rows = group.batch.num_rows();
+            match sequence {
+                Some(sequence) => {
+                    self.advance_sequence(index, &group.partition, sequence);
+                    let mut encoder = ParquetEncoder::new(
+                        storage_schema(&self.tables[index].schema),
+                        self.config.encoder,
+                    );
+                    encoder
+                        .append_batch_owned_with_partition_start(
+                            group.batch,
+                            received_partition_start_ms,
+                        )
+                        .expect("never fails: the batch was validated");
+                    let reached_target =
+                        rows > 0 && encoder.buffered_bytes() >= row_group_target_bytes;
+                    let key = SegmentKey {
+                        table,
+                        partition: group.partition.clone(),
+                        sequence,
+                    };
+                    self.tables[index]
+                        .open
+                        .insert(group.partition.clone(), key.clone());
+                    self.segments.insert(
+                        key.clone(),
+                        Segment {
+                            phase: Phase::Open {
+                                encoder,
+                                row_group_started_at_ms: monotonic_ms,
+                            },
+                            created: false,
+                            pending_writes: 0,
+                            opened_at_ms: monotonic_ms,
+                            rows: rows as u64,
+                            bytes: 0,
+                        },
+                    );
+                    if reached_target {
+                        self.flush_row_group(&key);
+                    }
+                }
+                None => {
+                    let key = self.tables[index]
+                        .open
+                        .get(&group.partition)
+                        .cloned()
+                        .expect("never fails: the target is open");
+                    let segment = self
+                        .segments
+                        .get_mut(&key)
+                        .expect("never fails: a table's open segment is always tracked");
+                    let Phase::Open {
+                        encoder,
+                        row_group_started_at_ms,
+                    } = &mut segment.phase
+                    else {
+                        unreachable!(
+                            "never happens: a table's open segment is always in the open phase"
+                        );
+                    };
+                    let was_empty = encoder.buffered_rows() == 0;
+                    encoder
+                        .append_batch_owned_with_partition_start(
+                            group.batch,
+                            received_partition_start_ms,
+                        )
+                        .expect("never fails: the batch was validated");
+                    if was_empty {
+                        *row_group_started_at_ms = monotonic_ms;
+                    }
+                    segment.rows += rows as u64;
+                    let reached_target = encoder.buffered_rows() > 0
+                        && encoder.buffered_bytes() >= row_group_target_bytes;
+                    if reached_target {
+                        self.flush_row_group(&key);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// 指定したテーブルの指定したパーティションで、次に開くセグメントの連番を返す。
+    ///
+    /// 復旧で見つけたセグメントの続き、またはこの起動で開いたセグメントの続きから始まる。
+    /// 連番を使い切っている場合は `None` を返す。
+    fn next_sequence(&self, index: usize, partition: &PartitionKey) -> Option<u64> {
+        self.next_sequences
+            .get(&self.tables[index].name)
+            .and_then(|sequences| sequences.get(partition))
+            .copied()
+            .unwrap_or(Some(0))
+    }
+
+    /// セグメントを開いたことを、パーティションとテーブルごとの連番の記録へ反映する。
+    fn advance_sequence(&mut self, index: usize, partition: &PartitionKey, sequence: u64) {
+        let table = self.tables[index].name.clone();
+        self.next_sequences
+            .entry(table)
+            .or_default()
+            .insert(partition.clone(), sequence.checked_add(1));
+    }
+
+    /// 確定済みのセグメントに割り当てた連番を、次に開くセグメントの連番の記録へ反映する。
+    ///
+    /// 復旧で見つけた、書きかけで削除したセグメントの連番の方が先に進んでいる場合は、
+    /// その記録を巻き戻さない。連番の記録が `None` (使い切った) の場合も変えない。
+    fn reserve_sequence_for_table(&mut self, table: &str, partition: &PartitionKey, sequence: u64) {
+        let sequences = self.next_sequences.entry(table.to_string()).or_default();
+        let current = sequences.get(partition).copied().unwrap_or(Some(0));
+        let next = match (current, sequence.checked_add(1)) {
+            (Some(current), Some(next)) => Some(current.max(next)),
+            _ => None,
+        };
+        sequences.insert(partition.clone(), next);
     }
 
     /// これまでに追加した行をすべて確定済みのセグメントとして公開するよう依頼する。
@@ -652,8 +1524,11 @@ impl Engine {
         let id = CommitId::new(self.next_commit);
         self.next_commit += 1;
 
+        // 開いているセグメントがすべてパーティションごとにあり得るため、すべて確定へ進める。
+        // 確定したセグメントはコミットの完了を待つ対象になる
         for index in 0..self.tables.len() {
-            if let Some(key) = self.tables[index].open {
+            let open: Vec<SegmentKey> = self.tables[index].open.values().cloned().collect();
+            for key in open {
                 self.seal_segment(key);
             }
         }
@@ -668,7 +1543,7 @@ impl Engine {
 
         // 開いていたセグメントは確定へ進めたため、残っている進行中のセグメントは
         // すべて公開待ちである
-        let waiting: BTreeSet<SegmentKey> = self.segments.keys().copied().collect();
+        let waiting: BTreeSet<SegmentKey> = self.segments.keys().cloned().collect();
         if waiting.is_empty() {
             self.notifications
                 .push_back(Notification::CommitCompleted { commit: id });
@@ -723,6 +1598,15 @@ impl Engine {
         &self.sealed
     }
 
+    /// 起動した実時刻の上で期限切れに見えるパーティションの概要を返す。
+    ///
+    /// パーティションの終了時刻は、テーブルの spec の時間 transform から決まる。spec は
+    /// テーブルを登録したときに分かるため、この概要は登録したテーブルの分だけを数える。
+    /// 物理的なドロップは行わず、残している対象の概要だけを知らせる。
+    pub fn startup_expiry_candidates(&self) -> StartupExpiryCandidates {
+        self.startup_expiry_candidates
+    }
+
     /// 完了していない書き込みの合計バイト数を返す。
     ///
     /// まだ [`Engine::poll_action`] で取り出されていない書き込みも含む。
@@ -738,6 +1622,33 @@ impl Engine {
         }
     }
 
+    /// テーブルのスキーマを返す。
+    ///
+    /// partition spec の指定を、カラムの名前から解決するために使う。
+    ///
+    /// 存在しないテーブルを指定した場合は [`Error::UnknownTable`] を返す。
+    pub fn table_schema(&self, table: TableId) -> Result<&Schema, Error> {
+        let index = self
+            .table_index(table)
+            .ok_or(Error::UnknownTable { table })?;
+        Ok(&self.tables[index].schema)
+    }
+
+    /// テーブルの partition spec の履歴と、現在の spec ID を返す。
+    ///
+    /// カタログを更新する側が、エンジンへ spec を変更させる前に、記録している履歴と
+    /// エンジンの履歴が食い違っていないか確かめるために使う。食い違ったまま変更すると、
+    /// 誰も公開しない spec がエンジンに残る。
+    ///
+    /// 存在しないテーブルを指定した場合は [`Error::UnknownTable`] を返す。
+    pub fn partition_specs(&self, table: TableId) -> Result<&PartitionSpecs, Error> {
+        self.ensure_ready()?;
+        let index = self
+            .table_index(table)
+            .ok_or(Error::UnknownTable { table })?;
+        Ok(&self.tables[index].partitions)
+    }
+
     /// テーブルの ID を一覧の添字にする。存在しないテーブルの場合は `None` を返す。
     fn table_index(&self, table: TableId) -> Option<usize> {
         let index = usize::try_from(table.get()).ok()?;
@@ -745,7 +1656,7 @@ impl Engine {
     }
 
     /// 進行中のセグメントが属するテーブルを返す。
-    fn table_of(&self, key: SegmentKey) -> &Table {
+    fn table_of(&self, key: &SegmentKey) -> &Table {
         let index = self
             .table_index(key.table)
             .expect("never fails: a segment always belongs to an existing table");
@@ -753,11 +1664,10 @@ impl Engine {
     }
 
     /// 進行中のセグメントの、書き込み中のファイルのパスを返す。
-    fn incomplete_path(&self, key: SegmentKey) -> String {
+    fn incomplete_path(&self, key: &SegmentKey) -> String {
         partition_path::incomplete_segment_path(
             &self.table_of(key).name,
-            self.config.partition_ms,
-            key.partition_start_ms,
+            &key.partition,
             key.sequence,
         )
     }
@@ -783,35 +1693,48 @@ impl Engine {
         self.logical_wall_ms = self.logical_wall_ms.saturating_add(elapsed_ms);
     }
 
-    /// ロジカルウォールが進んだ先のパーティションへ切り替える。
+    /// ロジカルウォールが進んだ先の、時間 transform のウィンドウへ切り替える。
     ///
-    /// 開いているセグメントをすべて確定へ進めてから、アクティブパーティションを変える。
-    /// 新しいパーティションの連番は、復旧したセグメントがあればその続きから始める。
+    /// 時間 transform のウィンドウはテーブルごとに違うため、現在の spec とロジカルウォールから
+    /// テーブルごとに計算する。値を変える前に、前のウィンドウの時間コンポーネントを持つ
+    /// セグメントを確定へ進める。複数フィールドの spec でも、時間 transform のコンポーネントを
+    /// 持つセグメントを対象にする。値 transform だけの spec のテーブルは時間で切り替えない。
+    /// 次に開くセグメントの連番は、パーティションとテーブルごとに記録してある。
     ///
-    /// `next_active_partition_start_ms` が現在のアクティブパーティション以下なら何もしない。
-    fn roll_partitions(&mut self, next_active_partition_start_ms: u64) {
-        if next_active_partition_start_ms <= self.active_partition_start_ms {
-            return;
-        }
+    /// ウィンドウが変わっていなければ何もしない。
+    fn roll_time_partitions(&mut self) {
         for index in 0..self.tables.len() {
-            if let Some(key) = self.tables[index].open {
+            let Some(transform) = self.tables[index].partitions.current().time_transform() else {
+                continue;
+            };
+            let Some(next) = time_window_start(transform, self.logical_wall_ms) else {
+                continue;
+            };
+            if self.tables[index]
+                .active_time_start_ms
+                .is_some_and(|active| next <= active)
+            {
+                continue;
+            }
+            // ローテーションの対象は、現在の spec のセグメントだけである。古い spec の
+            // セグメントは spec の変更時に確定しているため、ここには残っていない
+            let spec_id = self.tables[index].partitions.current_spec_id();
+            // 借りたままにすると、確定へ進める間にテーブルの状態を変えられない
+            let sealed: Vec<SegmentKey> = self.tables[index]
+                .open
+                .iter()
+                .filter(|(partition, _)| {
+                    partition.spec_id() == spec_id
+                        && partition
+                            .time_start_ms()
+                            .is_some_and(|start_ms| start_ms < next)
+                })
+                .map(|(_, key)| key.clone())
+                .collect();
+            for key in sealed {
                 self.seal_segment(key);
             }
-        }
-        self.active_partition_start_ms = next_active_partition_start_ms;
-        // 取り込み先は戻らないため、通り過ぎたパーティションの復旧連番は参照しない
-        while self.recovered_next_sequences.first_key_value().is_some_and(
-            |((partition_start_ms, _), _)| *partition_start_ms < next_active_partition_start_ms,
-        ) {
-            self.recovered_next_sequences.pop_first();
-        }
-        for table in &mut self.tables {
-            table.open = None;
-            table.next_sequence = self
-                .recovered_next_sequences
-                .get(&(next_active_partition_start_ms, table.name.clone()))
-                .copied()
-                .unwrap_or(Some(0));
+            self.tables[index].active_time_start_ms = Some(next);
         }
     }
 
@@ -821,11 +1744,11 @@ impl Engine {
     ///
     /// `key` は、行の追加を受け付けており、バッファに行があるセグメントのものでなければ
     /// ならない。
-    fn flush_row_group(&mut self, key: SegmentKey) {
+    fn flush_row_group(&mut self, key: &SegmentKey) {
         let segment_max_bytes = self.config.segment_max_bytes;
         let segment = self
             .segments
-            .get_mut(&key)
+            .get_mut(key)
             .expect("never fails: a table's open segment is always tracked");
         let Phase::Open { encoder, .. } = &mut segment.phase else {
             unreachable!("never happens: a table's open segment is always in the open phase");
@@ -838,7 +1761,7 @@ impl Engine {
         let full = encoder.bytes_written() >= segment_max_bytes;
         self.request_write(key, offset, bytes);
         if full {
-            self.seal_segment(key);
+            self.seal_segment(key.clone());
         }
     }
 
@@ -851,8 +1774,10 @@ impl Engine {
         let index = self
             .table_index(key.table)
             .expect("never fails: a segment always belongs to an existing table");
-        if self.tables[index].open == Some(key) {
-            self.tables[index].open = None;
+        // 同じパーティションで新しいセグメントを開き直している場合に、そのセグメントを
+        // 閉じてしまわないよう、開いているセグメントのキー全体を比べる
+        if self.tables[index].open.get(&key.partition) == Some(&key) {
+            self.tables[index].open.remove(&key.partition);
         }
 
         let segment = self
@@ -873,7 +1798,7 @@ impl Engine {
         segment.bytes = encoder.bytes_written();
         let offset = encoder.bytes_drained();
         let bytes = encoder.drain();
-        self.request_write(key, offset, bytes);
+        self.request_write(&key, offset, bytes);
     }
 
     /// セグメントのファイルへの書き込みを依頼する。
@@ -881,7 +1806,7 @@ impl Engine {
     /// そのセグメントで最初の書き込みの場合は、先にファイルの作成を依頼する。
     ///
     /// `key` は進行中のセグメントのものでなければならず、`bytes` は空であってはならない。
-    fn request_write(&mut self, key: SegmentKey, offset: u64, bytes: Vec<u8>) {
+    fn request_write(&mut self, key: &SegmentKey, offset: u64, bytes: Vec<u8>) {
         debug_assert!(
             !bytes.is_empty(),
             "never happens: a row group and a footer are never empty"
@@ -889,20 +1814,20 @@ impl Engine {
         let path = self.incomplete_path(key);
         let segment = self
             .segments
-            .get_mut(&key)
+            .get_mut(key)
             .expect("never fails: writes are requested only for tracked segments");
         let create = !segment.created;
         segment.created = true;
         segment.pending_writes += if create { 2 } else { 1 };
 
         if create {
-            let operation = self.new_operation(OperationKind::Segment(key), 0);
+            let operation = self.new_operation(OperationKind::Segment(key.clone()), 0);
             self.actions.push_back(Action::Create {
                 operation,
                 path: path.clone(),
             });
         }
-        let operation = self.new_operation(OperationKind::Segment(key), bytes.len());
+        let operation = self.new_operation(OperationKind::Segment(key.clone()), bytes.len());
         self.pending_io_bytes += bytes.len() as u64;
         self.actions.push_back(Action::Write {
             operation,
@@ -925,9 +1850,7 @@ impl Engine {
             });
         }
         self.record_monotonic(now_ms);
-        let next_active_partition_start_ms =
-            active_partition_start(self.logical_wall_ms, self.config.partition_ms);
-        self.roll_partitions(next_active_partition_start_ms);
+        self.roll_time_partitions();
         self.handle_tick_intervals();
         self.expire_partitions();
         self.start_expired_deletion();
@@ -936,13 +1859,21 @@ impl Engine {
     }
 
     /// 経過時間によるローグループの書き出しと、セグメントのローテーションを行う。
+    ///
+    /// どちらも開いているすべてのセグメントに対して行う。パーティションの切り替えは、
+    /// 時間 transform のウィンドウが変わったときに [`Engine::roll_time_partitions`] が行う
+    /// ため、ここではパーティションを見ない。
     fn handle_tick_intervals(&mut self) {
         let now_ms = self.monotonic_ms;
+        // 開いているセグメントを先に集める。ローテーションや書き出しでテーブルの状態が
+        // 変わるため、借りたままにはしない
+        let open: Vec<SegmentKey> = self
+            .tables
+            .iter()
+            .flat_map(|table| table.open.values().cloned())
+            .collect();
 
-        for index in 0..self.tables.len() {
-            let Some(key) = self.tables[index].open else {
-                continue;
-            };
+        for key in open {
             let segment = self
                 .segments
                 .get(&key)
@@ -962,7 +1893,7 @@ impl Engine {
             } else if encoder.buffered_rows() > 0
                 && row_group_age_ms >= self.config.row_group_interval_ms
             {
-                self.flush_row_group(key);
+                self.flush_row_group(&key);
             }
         }
     }
@@ -988,13 +1919,13 @@ impl Engine {
             return;
         }
 
-        let partition_ms = self.config.partition_ms;
         let logical_wall_ms = self.logical_wall_ms;
-        let active_partition_start_ms = self.active_partition_start_ms;
         // 進行中のセグメントがあるパーティションは、そのセグメントが終わるまで削除しない。
         // `.tmp` を消すと、公開の途中の同期が失敗するためである
         let busy = self.busy_partitions();
-        let mut expired: BTreeMap<(u64, String), PendingDrop> = BTreeMap::new();
+        // 期限切れは spec ID を含むパーティションのキーでまとめる。spec を変えたテーブルでも、
+        // 削除するディレクトリが一意になる
+        let mut expired: BTreeMap<(PartitionKey, String), PendingDrop> = BTreeMap::new();
         self.sealed.retain(|segment| {
             let Some(max_age_ms) = self.config.retention.max_age_ms_for(&segment.table) else {
                 return true;
@@ -1003,16 +1934,40 @@ impl Engine {
                 return true;
             }
             let cutoff = logical_wall_ms.saturating_sub(max_age_ms);
-            let partition_start_ms = segment.partition_start_ms;
-            if partition_start_ms != active_partition_start_ms
-                && partition_start_ms.saturating_add(partition_ms) <= cutoff
-                && !busy.contains(&(partition_start_ms, segment.table.clone()))
+            // 時間 transform のコンポーネントを持つパーティションだけを期限切れにする。値
+            // transform だけのパーティションは受け付けた時刻を持たないため、ストアの設定で
+            // 保持期間が指定されていても対象外になる
+            let Some(partition_start_ms) = segment.partition.time_start_ms() else {
+                return true;
+            };
+            // 期限は spec の時間 transform から決まる。テーブルを登録していない (spec が
+            // 分からない) 場合は、期限を決められないため残す
+            let Some(table) = self.tables.iter().find(|table| table.name == segment.table) else {
+                return true;
+            };
+            let Some(spec) = table.partitions.get(segment.partition.spec_id()) else {
+                return true;
+            };
+            let Some(transform) = spec.time_transform() else {
+                return true;
+            };
+            let Some(partition_end_ms) = transform.time_window_end(partition_start_ms) else {
+                return true;
+            };
+            // 現在の spec のアクティブなウィンドウは、追記先であるため削除しない。古い spec の
+            // パーティションは、同じ開始時刻でも別のディレクトリである
+            let is_active = table.partitions.current_spec_id() == segment.partition.spec_id()
+                && table.active_time_start_ms == Some(partition_start_ms);
+            if !is_active
+                && partition_end_ms <= cutoff
+                && !busy.contains(&(segment.partition.clone(), segment.table.clone()))
             {
                 let entry = expired
-                    .entry((partition_start_ms, segment.table.clone()))
+                    .entry((segment.partition.clone(), segment.table.clone()))
                     .or_insert_with(|| PendingDrop {
                         table: segment.table.clone(),
-                        partition_start_ms,
+                        partition: segment.partition.clone(),
+                        partition_end_ms,
                         segments: 0,
                         bytes: 0,
                         attempts: 0,
@@ -1037,14 +1992,19 @@ impl Engine {
             compaction
                 .inputs()
                 .iter()
-                .any(|input| expired.contains_key(&(input.partition_start_ms, input.table.clone())))
+                .any(|input| expired.contains_key(&(input.partition.clone(), input.table.clone())))
         });
         if compaction_expired {
             self.expire_compaction();
         }
         // 削除待ちの末尾に積む。失敗したものも同じように末尾へ戻すため、特定のパーティションが
-        // 後続を追い越し続けることはない
-        for (_, drop) in expired {
+        // 後続を追い越し続けることはない。連番の記録は、パーティションをドロップしたら
+        // 参照しないため取り除く
+        for ((partition, table), drop) in expired {
+            // 連番の記録は、パーティションをドロップしたら参照しないため取り除く
+            if let Some(sequences) = self.next_sequences.get_mut(&table) {
+                sequences.remove(&partition);
+            }
             self.pending_drops.push_back(drop);
         }
     }
@@ -1074,31 +2034,44 @@ impl Engine {
         let Some(drop) = self.pending_drops.remove(index) else {
             return;
         };
-        let path = partition_path::partition_directory(
-            &drop.table,
-            self.config.partition_ms,
-            drop.partition_start_ms,
-        );
+        let path = partition_path::partition_directory(&drop.table, &drop.partition);
         let operation = self.new_operation(OperationKind::DeleteDirectory, 0);
         self.in_flight_drop = Some((operation.get(), drop));
         self.actions
             .push_back(Action::DeleteDirectory { operation, path });
     }
 
-    /// 進行中のセグメントがあるパーティションの (開始時刻, テーブル名) を返す。
+    /// 進行中のセグメントがあるパーティションの (パーティションキー, テーブル名) を返す。
     ///
     /// 進行中のセグメントがあるパーティションを削除すると、その `.tmp` を消してしまい、
     /// 公開の途中で同期に失敗する。削除は、進行中のセグメントがなくなるまで待つ。
-    fn busy_partitions(&self) -> BTreeSet<(u64, String)> {
+    fn busy_partitions(&self) -> BTreeSet<(PartitionKey, String)> {
         self.segments
             .keys()
-            .map(|key| (key.partition_start_ms, self.table_of(*key).name.clone()))
+            .filter_map(|key| {
+                // 時間 transform のコンポーネントを持つパーティションだけが期限切れの対象に
+                // なる。値 transform だけのパーティションは数えない
+                key.partition.time_start_ms()?;
+                Some((key.partition.clone(), self.table_of(key).name.clone()))
+            })
             .collect()
+    }
+
+    /// 指定したパーティションのディレクトリ削除が、待ち行列にあるか依頼中であるかを返す。
+    ///
+    /// 削除が終わる前に同じディレクトリへ追記すると、追記したファイルごと削除され得る。
+    fn is_being_dropped(&self, table: &str, partition: &PartitionKey) -> bool {
+        let matches = |drop: &PendingDrop| drop.table == table && drop.partition == *partition;
+        self.pending_drops.iter().any(matches)
+            || self
+                .in_flight_drop
+                .as_ref()
+                .is_some_and(|(_, drop)| matches(drop))
     }
 
     /// ファイルの列挙以外の I/O 操作の結果を処理する。
     fn handle_io_result(&mut self, operation: OperationId, succeeded: bool) -> Result<(), Error> {
-        let Some(entry) = self.operations.get(&operation.get()).copied() else {
+        let Some(entry) = self.operations.get(&operation.get()).cloned() else {
             return Err(Error::UnknownOperation { operation });
         };
         match entry.kind {
@@ -1124,11 +2097,16 @@ impl Engine {
                     operation.get(),
                     "never happens: only one directory deletion is in flight"
                 );
+                // 通知には、パーティションのウィンドウの開始時刻と終了時刻を載せる。期限切れの
+                // 対象になるのは、時間 transform のコンポーネントを持つパーティションだけである
+                let partition_start_ms = drop.partition.time_start_ms().unwrap_or_default();
+                let partition_end_ms = drop.partition_end_ms;
                 if succeeded {
                     self.notifications
                         .push_back(Notification::PartitionDropped {
                             table: drop.table,
-                            partition_start_ms: drop.partition_start_ms,
+                            partition_start_ms,
+                            partition_end_ms,
                             segments: drop.segments,
                             bytes: drop.bytes,
                         });
@@ -1137,7 +2115,8 @@ impl Engine {
                     self.notifications
                         .push_back(Notification::PartitionDropFailed {
                             table: drop.table.clone(),
-                            partition_start_ms: drop.partition_start_ms,
+                            partition_start_ms,
+                            partition_end_ms,
                             segments: drop.segments,
                             bytes: drop.bytes,
                         });
@@ -1197,23 +2176,18 @@ impl Engine {
                 if segment.pending_writes == 0 {
                     // Footer まで書き込めたことを確認できたので、同期へ進む
                     segment.phase = Phase::Syncing;
-                    let path = self.incomplete_path(key);
-                    let operation = self.new_operation(OperationKind::Segment(key), 0);
+                    let path = self.incomplete_path(&key);
+                    let operation = self.new_operation(OperationKind::Segment(key.clone()), 0);
                     self.actions.push_back(Action::Sync { operation, path });
                 }
             }
             Phase::Syncing => {
                 // 同期できたことを確認できたので、確定済みの名前へ変えて公開する
                 segment.phase = Phase::Renaming;
-                let table = self.table_of(key);
-                let from = self.incomplete_path(key);
-                let to = partition_path::segment_path(
-                    &table.name,
-                    self.config.partition_ms,
-                    key.partition_start_ms,
-                    key.sequence,
-                );
-                let operation = self.new_operation(OperationKind::Segment(key), 0);
+                let table = self.table_of(&key);
+                let from = self.incomplete_path(&key);
+                let to = partition_path::segment_path(&table.name, &key.partition, key.sequence);
+                let operation = self.new_operation(OperationKind::Segment(key.clone()), 0);
                 self.actions.push_back(Action::Rename {
                     operation,
                     from,
@@ -1234,23 +2208,17 @@ impl Engine {
             .segments
             .remove(&key)
             .expect("never fails: only a tracked segment finishes its publication");
-        let table = self.table_of(key);
+        let table = self.table_of(&key);
         let info = SegmentInfo {
-            path: partition_path::segment_path(
-                &table.name,
-                self.config.partition_ms,
-                key.partition_start_ms,
-                key.sequence,
-            ),
+            path: partition_path::segment_path(&table.name, &key.partition, key.sequence),
             table: table.name.clone(),
-            partition_ms: self.config.partition_ms,
-            partition_start_ms: key.partition_start_ms,
+            partition: key.partition.clone(),
             sequence: key.sequence,
             last_sequence: key.sequence,
             num_bytes: segment.bytes,
             num_rows: Some(segment.rows),
         };
-        self.revisit_compaction_partition(info.partition_start_ms);
+        self.revisit_compaction_partition(info.partition.clone());
         self.sealed.push(info.clone());
         self.notifications
             .push_back(Notification::SegmentSealed { segment: info });
@@ -1277,7 +2245,7 @@ impl Engine {
     /// 書き込み位置が不明になった可能性があるため再試行はせず、追加済みの行を諦める。
     /// 作成済みのファイルの削除を依頼し、このセグメントを待っていたコミットを失敗させる。
     fn fail_segment(&mut self, key: SegmentKey) {
-        let path = self.incomplete_path(key);
+        let path = self.incomplete_path(&key);
         let Some(segment) = self.segments.remove(&key) else {
             // 同じセグメントに対する別の操作の失敗で、既に破棄済みである
             return;
@@ -1285,10 +2253,10 @@ impl Engine {
         let index = self
             .table_index(key.table)
             .expect("never fails: a segment always belongs to an existing table");
-        // 同じ連番でもパーティションが違うセグメントの失敗で、新しいパーティションの
-        // 開いているセグメントを閉じてしまわないよう、キー全体を比べる
-        if self.tables[index].open == Some(key) {
-            self.tables[index].open = None;
+        // 開いているセグメントを閉じる。同じパーティションの別のセグメントを閉じて
+        // しまわないよう、キー全体を比べる
+        if self.tables[index].open.get(&key.partition) == Some(&key) {
+            self.tables[index].open.remove(&key.partition);
         }
 
         if segment.created {
@@ -1332,7 +2300,7 @@ impl Engine {
         operation: OperationId,
         entries: Vec<FileEntry>,
     ) -> Result<(), Error> {
-        let Some(entry) = self.operations.get(&operation.get()).copied() else {
+        let Some(entry) = self.operations.get(&operation.get()).cloned() else {
             return Err(Error::UnknownOperation { operation });
         };
         if entry.kind != OperationKind::List {
@@ -1340,7 +2308,7 @@ impl Engine {
         }
         self.operations.remove(&operation.get());
 
-        self.recover_hive(entries)
+        self.recover_segments(entries)
     }
 
     /// 起動時の復旧。
@@ -1349,11 +2317,11 @@ impl Engine {
     /// パーティションも、ここでは物理的にドロップしない。対象の数だけを
     /// [`Notification::Ready`] で知らせ、実際のドロップは、そのエンジンが保持期間と
     /// 同じだけ単調時計を進めた後の [`Event::Tick`] で行う。
-    fn recover_hive(&mut self, entries: Vec<FileEntry>) -> Result<(), Error> {
-        let partition_ms = self.config.partition_ms;
+    fn recover_segments(&mut self, entries: Vec<FileEntry>) -> Result<(), Error> {
         let mut complete_segments = Vec::new();
         let mut incomplete_paths = Vec::new();
-        let mut next_sequences: BTreeMap<(u64, String), Option<u64>> = BTreeMap::new();
+        let mut next_sequences: BTreeMap<String, BTreeMap<PartitionKey, Option<u64>>> =
+            BTreeMap::new();
 
         // すべてのパスを調べ終えるまでは、一覧に公開したりストレージの操作を依頼したりしない
         for entry in entries {
@@ -1364,47 +2332,36 @@ impl Engine {
                 }
                 continue;
             };
-            let parsed_partition_ms = parsed.partition_ms;
-            let partition_start_ms = parsed.partition_start_ms;
+            let partition = parsed.partition;
             let sequence = parsed.sequence;
             let last_sequence = parsed.last_sequence;
             let incomplete = parsed.incomplete;
 
-            if parsed_partition_ms != partition_ms {
-                self.fail_recovery(RecoveryFailure::PartitionWidth {
-                    path: entry.path,
-                    expected_ms: partition_ms,
-                    actual_ms: parsed_partition_ms,
-                });
-                return Ok(());
-            }
-            if partition_start_ms % partition_ms != 0 {
-                self.fail_recovery(RecoveryFailure::UnalignedPartition {
-                    path: entry.path,
-                    start_ms: partition_start_ms,
-                });
-                return Ok(());
-            }
+            // パスからは spec ID とパーティションの開始時刻だけが読み取れる。時間
+            // transform のウィンドウに整列しているかは、テーブルの spec が分かる
+            // `create_table_with_partitions` で検証する
 
             let table = parsed.table.to_string();
-            // 追記先はロジカルウォールから決める。そこへ到達するまでは未来の連番を使わない
-            if partition_start_ms >= self.active_partition_start_ms {
-                let next = next_sequences
-                    .entry((partition_start_ms, table.clone()))
-                    .or_insert(Some(0));
-                *next = match (*next, last_sequence.checked_add(1)) {
-                    (Some(current), Some(candidate)) => Some(current.max(candidate)),
-                    _ => None,
-                };
-            }
+            // 連番は、パーティションとテーブルごとに管理する。明示したパーティションへも
+            // 追記できるため、いまのアクティブパーティションより前のパーティションの
+            // 連番も覚えておく。書きかけで削除するセグメントの連番も使用済みとして扱い、
+            // 公開済みのファイルを上書きしないようにする
+            let next = next_sequences
+                .entry(table.clone())
+                .or_default()
+                .entry(partition.clone())
+                .or_insert(Some(0));
+            *next = match (*next, last_sequence.checked_add(1)) {
+                (Some(current), Some(candidate)) => Some(current.max(candidate)),
+                _ => None,
+            };
             if incomplete {
                 incomplete_paths.push(entry.path);
             } else {
                 complete_segments.push(SegmentInfo {
                     path: entry.path,
                     table,
-                    partition_ms,
-                    partition_start_ms,
+                    partition,
                     sequence,
                     last_sequence,
                     num_bytes: entry.size,
@@ -1418,7 +2375,7 @@ impl Engine {
             let operation = self.new_operation(OperationKind::Cleanup, 0);
             self.actions.push_back(Action::Delete { operation, path });
         }
-        self.recovered_next_sequences = next_sequences;
+        self.next_sequences = next_sequences;
         self.sealed = complete_segments;
         // 置き換え済みのセグメントを残す場合でも、列挙の結果に同じパスが 2 回現れた場合は
         // 1 つだけを残す
@@ -1431,48 +2388,16 @@ impl Engine {
         self.sealed
             .sort_by(|left, right| left.path.cmp(&right.path));
 
-        // 期限切れに見える復旧データは、確定済みの一覧から外さずに集計だけする。
-        // 置き換え済みのセグメントを除いた一覧から数えるため、利用者が見る一覧と一致する
-        let (expiry_candidate_partitions, expiry_candidate_segments, expiry_candidate_bytes) =
-            self.expiry_candidates();
+        // 期限切れに見える復旧データは、確定済みの一覧から外さずに集計だけする。パーティション
+        // の終了時刻はテーブルの spec の時間 transform から決まるため、集計はテーブルを登録した
+        // とき (`create_table_with_partitions`) に行う
 
         self.state = State::Ready;
         self.notifications.push_back(Notification::Ready {
             deleted_incomplete_segments,
             deleted_superseded_segments,
-            expiry_candidate_partitions,
-            expiry_candidate_segments,
-            expiry_candidate_bytes,
         });
         Ok(())
-    }
-
-    /// 起動した実時刻の上で、すでに期限切れに見えるパーティションの数を集計する。
-    ///
-    /// 物理的なドロップは行わず、[`Notification::Ready`] で知らせるためだけに使う。
-    /// アクティブパーティションは含めない。
-    fn expiry_candidates(&self) -> (usize, usize, u64) {
-        let partition_ms = self.config.partition_ms;
-        // 起動した実時刻だけを基準にする。単調時計の経過や再起動の猶予は考えない
-        let boot_wall_ms = self.config.initial_wall_ms;
-        let mut partitions: BTreeSet<(u64, String)> = BTreeSet::new();
-        let mut segments = 0usize;
-        let mut bytes = 0u64;
-        for segment in &self.sealed {
-            let Some(max_age_ms) = self.config.retention.max_age_ms_for(&segment.table) else {
-                continue;
-            };
-            if segment.partition_start_ms == self.active_partition_start_ms {
-                continue;
-            }
-            let cutoff = boot_wall_ms.saturating_sub(max_age_ms);
-            if segment.partition_start_ms.saturating_add(partition_ms) <= cutoff {
-                partitions.insert((segment.partition_start_ms, segment.table.clone()));
-                segments += 1;
-                bytes = bytes.saturating_add(segment.num_bytes);
-            }
-        }
-        (partitions.len(), segments, bytes)
     }
 
     /// 復旧に失敗した状態にする。
@@ -1499,8 +2424,8 @@ impl Engine {
         // テーブルとパーティションごとに、範囲の始まりの昇順、同じ始まりなら範囲の広い順に並べる。
         // こう並べると、あるセグメントを含むセグメントは、必ずそれより前に現れる
         self.sealed.sort_by(|left, right| {
-            (&left.table, left.partition_start_ms, left.sequence)
-                .cmp(&(&right.table, right.partition_start_ms, right.sequence))
+            (&left.table, &left.partition, left.sequence)
+                .cmp(&(&right.table, &right.partition, right.sequence))
                 .then(right.last_sequence.cmp(&left.last_sequence))
         });
 
@@ -1511,8 +2436,7 @@ impl Engine {
         let mut cover: Option<(u64, u64)> = None;
         for segment in core::mem::take(&mut self.sealed) {
             let same_partition = kept.last().is_some_and(|previous| {
-                previous.table == segment.table
-                    && previous.partition_start_ms == segment.partition_start_ms
+                previous.table == segment.table && previous.partition == segment.partition
             });
             if !same_partition {
                 cover = None;
@@ -1551,7 +2475,11 @@ impl Engine {
     }
 }
 
-/// 保持期間の Hive パーティション列として予約するカラム名かどうかを返す。
+/// 予約するカラム名かどうかを返す。
+///
+/// `partition_ms` と `partition_start_ms` は、以前の Hive 形式のパスを DuckDB の
+/// `hive_partitioning` で読むときにカラムとして現れる。古いストアのファイルを読んでも
+/// ユーザーのカラムと衝突しないよう、引き続き予約する。
 fn is_reserved_column_name(name: &str) -> bool {
     name.eq_ignore_ascii_case("partition_ms")
         || name.eq_ignore_ascii_case("partition_start_ms")
@@ -1580,8 +2508,6 @@ impl core::fmt::Debug for Engine {
         f.debug_struct("Engine")
             .field("state", &self.state)
             .field("monotonic_ms", &self.monotonic_ms)
-            .field("active_partition_start_ms", &self.active_partition_start_ms)
-            .field("partition_ms", &self.config.partition_ms)
             .field("logical_wall_ms", &self.logical_wall_ms)
             .field("tables", &self.tables.len())
             .field("active_segments", &self.segments.len())

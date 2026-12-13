@@ -27,8 +27,8 @@ export const DIRECTORY = "ake";
 /** テストで使うテーブルの名前 */
 export const TABLE = "events";
 
-/** パーティションの幅 (ミリ秒) */
-export const PARTITION_MS = 3_600_000;
+/** テーブルの時間 transform (hour) のウィンドウの幅 (ミリ秒) */
+export const HOUR_MS = 3_600_000;
 
 /** テストで使う 2 つのパーティションの行数 */
 export const PARTITION_ROWS: readonly number[] = [2, 3];
@@ -36,7 +36,6 @@ export const PARTITION_ROWS: readonly number[] = [2, 3];
 /** エンジンの設定を作る。実時刻の起点は 0 に固定する */
 function options(): EngineOptions {
   return {
-    partitionMs: PARTITION_MS,
     initialClock: { wallMs: 0, monotonicMs: 0 },
     rowGroupTargetBytes: 256 * 1024,
     rowGroupIntervalMs: 5000,
@@ -86,7 +85,7 @@ export async function buildTwoPartitionRecord(nextRowId = 0n): Promise<CatalogRe
     assert.equal(runner.append(TABLE, columnsOf(first), 0), "ok");
     await runner.commit();
     const second = Array.from({ length: secondRows }, (_, index) => firstRows + index + 1);
-    assert.equal(runner.append(TABLE, columnsOf(second), PARTITION_MS), "ok");
+    assert.equal(runner.append(TABLE, columnsOf(second), HOUR_MS), "ok");
     await runner.commit();
     // 一覧はエンジンを閉じる前に取る。閉じた後はセグメントを取得できない
     written = runner.segments().filter((segment) => segment.table === TABLE);
@@ -102,8 +101,10 @@ export async function buildTwoPartitionRecord(nextRowId = 0n): Promise<CatalogRe
       id: `${segment.table}/${segment.partitionStartMs}/${segment.sequence}-${segment.lastSequence}`,
       path: segment.path,
       table: segment.table,
-      partitionMs: segment.partitionMs,
       partitionStartMs: segment.partitionStartMs,
+      partitionIsTime: segment.partitionIsTime,
+      partitionName: segment.path.split("/").at(-2) ?? "",
+      partitionSpecId: segment.partitionSpecId,
       sequence: segment.sequence,
       lastSequence: segment.lastSequence,
       bytes: segment.bytes,

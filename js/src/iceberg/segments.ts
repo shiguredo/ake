@@ -10,8 +10,10 @@ import type { SegmentInfo } from "../store.ts";
 export function isSamePartition(left: SegmentInfo, right: SegmentInfo): boolean {
   return (
     left.table === right.table &&
-    left.partitionMs === right.partitionMs &&
-    left.partitionStartMs === right.partitionStartMs
+    left.partitionStartMs === right.partitionStartMs &&
+    // 複数フィールドのパーティションは、コンポーネントの型ごとの値では区別できない。
+    // 保存パスのパーティションのディレクトリ名で比べる
+    left.partitionName === right.partitionName
   );
 }
 
@@ -34,7 +36,12 @@ export function isInputOf(output: SegmentInfo, input: SegmentInfo): boolean {
  * 連番はテーブルとパーティションの組で数えるため、通常は [`isSamePartition`] を使う。
  */
 export function hasSamePartitionRange(left: SegmentInfo, right: SegmentInfo): boolean {
-  return left.partitionMs === right.partitionMs && left.partitionStartMs === right.partitionStartMs;
+  return (
+    left.partitionStartMs === right.partitionStartMs &&
+    // 複数フィールドのパーティションは、コンポーネントの型ごとの値では区別できない。
+    // 保存パスのパーティションのディレクトリ名で比べる
+    left.partitionName === right.partitionName
+  );
 }
 
 /**

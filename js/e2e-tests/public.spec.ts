@@ -20,10 +20,7 @@ test("公開 API で行を保存し、Iceberg と Parquet として読み取れ�
   const directory = storeDirectory("public-api");
   await openPage(page);
 
-  await page.evaluate((options) => window.publicAkeTest.openStore(options), {
-    directory,
-    partitionMs: 60_000,
-  });
+  await page.evaluate((options) => window.publicAkeTest.openStore(options), { directory });
   await page.evaluate(() => window.publicAkeTest.appendRows(0, 1));
   await page.evaluate(() => window.publicAkeTest.commit());
   await page.evaluate(() => window.publicAkeTest.appendRows(1, 2));
@@ -67,10 +64,7 @@ test("公開 API で行を保存し、Iceberg と Parquet として読み取れ�
 
   // 開き直しても、公開されている行は残る
   await page.evaluate(() => window.publicAkeTest.close());
-  await page.evaluate((options) => window.publicAkeTest.openStore(options), {
-    directory,
-    partitionMs: 60_000,
-  });
+  await page.evaluate((options) => window.publicAkeTest.openStore(options), { directory });
   const reopened = await page.evaluate(() => window.publicAkeTest.segments());
   assert.equal(reopened.length, 1, JSON.stringify(reopened));
   // エンジンの復旧直後は SegmentInfo.rows が未確定のため、Parquet の Footer で行数を確かめる
@@ -84,10 +78,7 @@ test("公開 API で削除した行を読み取りから除外する", async ({ 
   const directory = storeDirectory("public-delete");
   await openPage(page);
 
-  await page.evaluate((options) => window.publicAkeTest.openStore(options), {
-    directory,
-    partitionMs: 60_000,
-  });
+  await page.evaluate((options) => window.publicAkeTest.openStore(options), { directory });
   await page.evaluate(() => window.publicAkeTest.appendRows(1, 5));
   await page.evaluate(() => window.publicAkeTest.commit());
 
@@ -97,10 +88,7 @@ test("公開 API で削除した行を読み取りから除外する", async ({ 
 
   // 開き直しても、カタログの削除ベクターが読み取りに適用される
   await page.evaluate(() => window.publicAkeTest.close());
-  await page.evaluate((options) => window.publicAkeTest.openStore(options), {
-    directory,
-    partitionMs: 60_000,
-  });
+  await page.evaluate((options) => window.publicAkeTest.openStore(options), { directory });
   assert.deepEqual(await page.evaluate(() => window.publicAkeTest.readIds()), [1, 3, 5]);
   await page.evaluate(() => window.publicAkeTest.close());
   await page.evaluate((name) => window.publicAkeTest.destroy(name), directory);

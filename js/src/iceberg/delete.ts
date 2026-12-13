@@ -122,7 +122,10 @@ export async function writeDeletionVectors(input: {
     if (parsed === undefined) {
       throw new Error(`invalid deletion vector data file: path=${relativePath}`);
     }
-    if (parsed.partitionStartMs > BigInt(Number.MAX_SAFE_INTEGER)) {
+    // 値 transform のパーティションは開始時刻を持たないため、0 として記録する。
+    // 削除 manifest のパーティションの値は、参照するデータファイルのパスから求める
+    const { partitionStartMs } = parsed;
+    if (partitionStartMs !== undefined && partitionStartMs > BigInt(Number.MAX_SAFE_INTEGER)) {
       throw new Error(`deletion vector partition is too large: path=${relativePath}`);
     }
     const positions = input.affected.get(relativePath);
@@ -137,7 +140,7 @@ export async function writeDeletionVectors(input: {
       contentOffset: String(blob.offset),
       contentSizeInBytes: String(blob.length),
       cardinality: String(blob.cardinality),
-      partitionStartMs: Number(parsed.partitionStartMs),
+      partitionStartMs: partitionStartMs === undefined ? 0 : Number(partitionStartMs),
       addedSnapshotId: input.version,
       dataSequenceNumber: input.version,
       newlyAdded: true,

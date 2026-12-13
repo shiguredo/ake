@@ -205,7 +205,6 @@ export async function runQuery(
   snapshot: CatalogSnapshot,
   table: string,
   view: string,
-  partitionMs: number,
   sql: string,
 ): Promise<QueryResult | undefined> {
   const record = snapshot.records.get(table);
@@ -234,10 +233,8 @@ export async function runQuery(
 
   // version-hint.text を登録しているため、版を指定しなくても最新版が読まれる
   const scan = `iceberg_scan(${quote(tablePath)})`;
-  // 開始時刻は Iceberg のパーティション列をそのまま使う。
-  // パーティションの幅は Iceberg のメタデータにないため、ストアの設定を列として足す
-  const source = `(SELECT *, ${String(partitionMs)} AS partition_ms FROM ${scan}) AS ake_scan`;
-  await connection.query(`CREATE OR REPLACE VIEW ${view} AS SELECT * FROM ${source}`);
+  // パーティションの開始時刻は Iceberg のパーティション列としてそのまま読める
+  await connection.query(`CREATE OR REPLACE VIEW ${view} AS SELECT * FROM ${scan}`);
 
   // 画面の SQL は前回のスナップショットの版を持つことがある。版は実行時に
   // 現在のスナップショットへ結び直す。版を持たない SQL はそのまま最新版を読む
@@ -246,7 +243,7 @@ export async function runQuery(
     `\\{\\{iceberg_scan\\}\\}|\\(SELECT \\*, \\d+ AS partition_ms FROM iceberg_scan\\(${quotedTablePath}(?:, version = '[^']*')?\\)\\) AS ake_scan|iceberg_scan\\(${quotedTablePath}(?:, version = '[^']*')?\\)`,
     "gu",
   );
-  const expandedSql = sql.replaceAll(tableScan, source);
+  const expandedSql = sql.replaceAll(tableScan, scan);
   const result = await connection.query(expandedSql);
   const columns = result.schema.fields.map((field) => field.name);
   // 行と値の型は SQL によって実行時に決まるため、unknown として受け取って変換する

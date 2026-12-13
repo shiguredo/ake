@@ -74,7 +74,6 @@ function sampleColumns(): ColumnData[] {
 /** テスト用のエンジンの設定を作る */
 function options(): EngineOptions {
   return {
-    partitionMs: 3_600_000,
     initialClock: { wallMs: 0, monotonicMs: 0 },
     rowGroupTargetBytes: 256 * 1024,
     rowGroupIntervalMs: 5000,
@@ -140,7 +139,7 @@ async function buildJsonFile(): Promise<Uint8Array<ArrayBuffer>> {
     },
   });
   try {
-    runner.createJsonTable("events", columns, "payload", []);
+    runner.createJsonTable("events", columns, "payload", [], [{ transform: "hour" }]);
     runner.appendJson("events", ['{"at":"2026-01-02T03:04:05Z","value":1}'], 0);
     await runner.commit();
   } finally {
@@ -201,7 +200,7 @@ test("Footer から行数とカラムの定義を読める", async () => {
       ["ratio32", "float32", false],
       ["ratio64", "float64", false],
       // エンジンが書くパーティションのカラムは、ユーザーのカラムの後ろに入る
-      ["_ake_partition_start_ms", "int64", true],
+      ["_ake_partition_start", "timestamp", true],
     ],
   );
   assert.equal(await numRows(file), 3);
@@ -395,7 +394,7 @@ test("VARIANT のカラムは明示しない限り読まない", async () => {
     [
       ["recorded_at", "timestamp"],
       ["payload", "variant"],
-      ["_ake_partition_start_ms", "int64"],
+      ["_ake_partition_start", "timestamp"],
     ],
   );
 

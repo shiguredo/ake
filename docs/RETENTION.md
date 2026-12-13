@@ -22,7 +22,7 @@ const store = await Store.open({
 });
 ```
 
-- 保持期間は行の時刻カラムではなく、受け付けたパーティションの終了時刻から数える。既定のパーティション幅は 1 時間である
+- 保持期間は行の時刻カラムではなく、受け付けたパーティションの終了時刻から数える。時間 transform を省略したテーブルは、受け付けた時刻の 1 時間ごと (`hour`) になる
 - `retention` を省略するか `false` を渡すと、経過時間ではデータを削除しない。設定は保存しない。同じストアを同時に開くタブでは同じ設定を渡す
 - パーティションの期限が来ると、Ake はそのデータファイルを参照しない Iceberg の削除スナップショットを公開する。古いスナップショットも、期限切れのパーティションを参照していれば `snapshotRetentionCount` にかかわらず期限切れになる。全データが期限切れになっても、テーブルは空の状態で残る
 - 版の切り替えとファイルの削除待ちを IndexedDB にまとめて記録する。読み取り中のファイルは削除せず、参照されなくなった Parquet だけを OPFS から削除する。コンパクションで置き換えたファイルも、過去版の参照がなくなった後に同じ方法で回収する
@@ -42,26 +42,27 @@ Iceberg のスナップショットの期限切れだけでは、最新の版に
 
 ## 3. 保存形式
 
-パーティションは、パーティションの幅と開始時刻をディレクトリ名に持つ [Apache Hive 形式](https://hive.apache.org/) で保存する。
+パーティションは、開始時刻をディレクトリ名に持つ不透明なパスに保存する。パスは Ake の内部の保存形式であり、Iceberg の読み手は manifest を使うため、パスの形に依存しない。
 
 ```text
-tables/<table>/partition_ms=<ms>/partition_start_ms=<epoch_ms>/<segment>.parquet
+tables/<table>/p/<epoch_ms>/<segment>.parquet
 ```
 
-`partition_ms` はパーティションの幅、`partition_start_ms` はパーティションの開始時刻である。`partition_start_ms` は `partition_ms` の倍数になる。リテンションを指定していないストアでも、パーティションは常にこの形式で作る。
+`<epoch_ms>` はパーティションのウィンドウの開始時刻 (エポックミリ秒) であり、Iceberg の時間 transform `hour` の partition 値 (1970-01-01 からの時間数) を求める元になる。時間 transform が `hour` なら 1 時間の開始、`day` なら日の開始、`month` なら月の開始 (すべて UTC) になる。パーティションの幅はパスに含めない。リテンションを指定していないストアでも、パーティションは常にこの形式で作る。
 
-パーティションの幅を変えると、パスに埋め込まれた幅と設定が一致しなくなるため、既存のストアは開けなくなる。復旧は、ファイルを列挙できなかった場合、旧レイアウトのセグメントを見つけた場合、幅が設定と違う場合、開始時刻が幅の倍数でない場合に失敗する。復旧に失敗したエンジンは利用できない。
+復旧は、ファイルを列挙できなかった場合と、旧レイアウトのセグメントを見つけた場合に失敗する。旧レイアウトは 4 要素 (`tables/<table>/partition_start_ms=<ms>/<segment>`) と、旧 Hive 形式の 5 要素 (`tables/<table>/partition_ms=<ms>/partition_start_ms=<ms>/<segment>`) のどちらも対象であり、移行は行わない。時間 transform のウィンドウへの整列は、パスからは spec ID と開始時刻だけが分かるため、テーブルの spec が分かるテーブルの作成時に検証する。整列していないパーティションは `PartitionKindMismatch` として拒否する。
 
-パスは Hive 形式であるため、DuckDB の `hive_partitioning` でも `key=value` をカラムとして読める。Iceberg の読み取りでは、パーティションの開始時刻が `_ake_partition_start_ms` として現れる。`partition_ms` と `partition_start_ms` は、Hive 形式の読み取りのために予約した名前であり、テーブルのカラム名には使えない。
+パスは不透明であるため、DuckDB の `hive_partitioning` でパーティションの値をカラムとして読むことはできない。パーティションの開始時刻は、データファイルの `_ake_partition_start` カラムから読む。Iceberg の読み取りでも、パーティションの開始時刻がデータの `_ake_partition_start` (timestamp) として現れ、partition spec の時間 transform はテーブルで指定したもの (`hour`、`day`、`month`) になる。partition spec のフィールド名は field ID から作る `_ake_partition_<field-id>` であり、データのカラム名とは別である。`partition_ms` と `partition_start_ms` は、以前の Hive 形式のパスを `hive_partitioning` で読むときに現れる名前であるため、テーブルのカラム名には引き続き使えない。
 
 ## 4. 設定
 
-保持期間は、ストアを開くときに確定する。開いた後に変えることはできず、次に開くときに指定し直す。設定は保存しない。パーティションの幅も、ストアを開くときに確定する。
+保持期間は、ストアを開くときに確定する。開いた後に変えることはできず、次に開くときに指定し直す。設定は保存しない。パーティションの幅は、テーブルの partition spec の時間 transform から決まる。
 
-- パーティションの幅は `partitionMs` で指定する。省略すると 1 時間になる。幅は保存形式 (Apache Hive 形式のパス) に入るため、ストアを作った後に変えることはできず、既存のストアと違う幅では開けない。同じストアを開くタブは、すべて同じ値を指定する
+- 時間 transform のコンポーネントを持つパーティションを丸ごと落とす。値 transform だけのパーティションは受け付けた時刻を持たないため、期限切れにしない。値 transform だけのテーブルと保持期間は併用でき、そのテーブルは時間ではドロップしない
+- 複数フィールドの spec でも、時間 transform のフィールドがあれば保持期間を適用できる。時間 + 値のパーティションは、時間 transform のウィンドウの終了で期限を決める
 - ストア全体の保持期間は `maxAgeMs` で指定する。省略すると、ストア全体としてはドロップしない
 - テーブルごとの保持期間は `tableMaxAgeMs` で指定する。ここにないテーブルは、ストア全体の保持期間を使う
-- 保持期間は、どちらもパーティションの幅以上でなければならない
+- 保持期間は、テーブルの時間 transform のウィンドウの幅以上でなければならない。幅は変換ごとに違い (`hour` は 1 時間、`day` は 1 日、`month` は最小 28 日)、テーブルごとに異なるため、テーブルの作成と復旧のときに検証する
 - ストア全体の保持期間がある場合、テーブルごとの保持期間はそれ以下でなければならない
 - ストア全体の保持期間がない場合、上限はない。テーブルごとの保持期間を指定したテーブルだけをドロップする
 
@@ -91,7 +92,7 @@ Rust でも、保持期間はエンジンの起動時に確定する。テーブ
 
 起動後に実時刻が変わっても、ロジカルウォールには反映しない。単調時計の値は起動時や前に受け付けた値を下回ってはならない。下回る値は拒否し、状態は変えない。行を受け付ける時刻も同じ時計で測り、次のパーティションに達していれば、追記先をその場で切り替える。
 
-期限切れの条件は、パーティションの終了時刻に保持期間を加えた値がロジカルウォール以下であることである。パーティションの終了時刻は `partition_start_ms + partition_ms` になる。ただし、次の 2 つのパーティションは除く。
+期限切れの条件は、パーティションの終了時刻に保持期間を加えた値がロジカルウォール以下であることである。パーティションの終了時刻は、時間 transform のウィンドウの終了 (次のウィンドウの開始) になる。ただし、次の 2 つのパーティションは除く。
 
 - アクティブパーティション
 - 書き込みや同期が終わっていないセグメントがあるパーティション
@@ -104,7 +105,7 @@ Rust でも、保持期間はエンジンの起動時に確定する。テーブ
 
 この猶予の間、期限切れに見えるパーティションは確定済みの一覧に残り、読み取りの対象にもなる。猶予の経過とパーティションの期限の両方を満たすと、ドロップの対象になる。保持期間に達する前に再起動を繰り返すと、復旧したデータのドロップは遅れる。稼働中に追加した行では、パーティションの期限が来る時点で猶予も過ぎているため、追加の待ち時間にはならない。
 
-起動した時点で期限切れに見えたデータの概要は、JavaScript では `startupExpiryCandidates`、Rust では `Notification::Ready` の `expiry_candidate_*` で知らせる。起動時点の集計であり、ドロップの完了件数でも、現在残っている件数でもない。同じエンジンを共有するタブは同じ値を受け取る。
+起動した時点で期限切れに見えたデータの概要は、JavaScript では `startupExpiryCandidates`、Rust では `Engine::startup_expiry_candidates` で知らせる。パーティションの終了時刻はテーブルの spec の時間 transform から決まるため、この概要はテーブルを登録したときに、そのテーブルの分を足す。起動時点の集計であり、ドロップの完了件数でも、現在残っている件数でもない。同じエンジンを共有するタブは同じ値を受け取る。
 
 未来の開始時刻を持つパーティションのセグメントがストアにあっても、起動した実時刻から決めたパーティションがアクティブになる。ファイルの存在によってアクティブパーティションを先へ進めることはない。時計がその開始時刻に達したら、復旧した連番の続きから書く。
 
@@ -128,9 +129,9 @@ Rust でも、保持期間はエンジンの起動時に確定する。テーブ
 
 | 名前 | 内容 |
 | --- | --- |
-| `PartitionDropped` | 期限切れのパーティションをドロップした。`table`、`partition_start_ms`、`segments`、`bytes` を持つ |
-| `PartitionDropFailed` | ドロップに失敗した。失敗したパーティションは待ち行列の末尾へ戻り、次のティック以降に再試行する |
-| `startupExpiryCandidates` / `Ready` | 起動した時点で期限切れに見えるが、猶予のため残しているデータの概要。高レベル API では `store.startupExpiryCandidates`、Rust では `Notification::Ready` の `expiry_candidate_partitions`、`expiry_candidate_segments`、`expiry_candidate_bytes` で受け取る |
+| `PartitionDropped` | 期限切れのパーティションをドロップした。`table`、`partition_start_ms`、`partition_end_ms`、`segments`、`bytes` を持つ |
+| `PartitionDropFailed` | ドロップに失敗した。`table`、`partition_start_ms`、`partition_end_ms`、`segments`、`bytes` を持ち、失敗したパーティションは待ち行列の末尾へ戻り、次のティック以降に再試行する |
+| `startupExpiryCandidates` / `startup_expiry_candidates` | 起動した時点で期限切れに見えるが、猶予のため残しているデータの概要。高レベル API では `store.startupExpiryCandidates`、Rust では `Engine::startup_expiry_candidates` で受け取る。テーブルを登録した分を数える |
 
 コミットはリテンションとは別である。`commit()` の完了は、依頼した時点までの行が一度は確定済みのセグメントとして公開されたことを示す。公開の後にリテンションでドロップされても、コミットの結果は変わらない。
 
@@ -149,7 +150,6 @@ use ake::event::Event;
 use ake::notification::Notification;
 
 let mut config = EngineConfig::new();
-config.partition_ms = 3_600_000;
 // 起動した時点の実時刻と単調時計の値
 config.initial_wall_ms = now_wall_ms;
 config.initial_monotonic_ms = now_monotonic_ms;
@@ -159,19 +159,13 @@ config.retention = Retention {
 };
 
 let mut engine = Engine::new(config)?;
-// Action::List と Event::Listed を処理して起動時の復旧を終えた後、
-// Notification::Ready で期限切れ候補の概要を受け取れる
-if let Some(Notification::Ready {
-    expiry_candidate_partitions,
-    expiry_candidate_segments,
-    expiry_candidate_bytes,
-    ..
-}) = engine.poll_notification()
-{
-    println!(
-        "{expiry_candidate_partitions} partitions, {expiry_candidate_segments} segments, {expiry_candidate_bytes} bytes"
-    );
-}
+// Action::List と Event::Listed を処理して起動時の復旧を終えた後、テーブルを登録すると、
+// 起動した実時刻の上で期限切れに見えるパーティションの概要を取得できる
+let candidates = engine.startup_expiry_candidates();
+println!(
+    "{} partitions, {} segments, {} bytes",
+    candidates.partitions, candidates.segments, candidates.bytes
+);
 
 // table と batch は作成済みとする。行を追加するときも、同じ単調時計の値を渡す
 engine.append(table, &batch, now_monotonic_ms)?;
@@ -180,8 +174,9 @@ engine.handle_event(Event::Tick {
 })?;
 ```
 
-- 起動時に、保持期間がパーティションの幅未満なら `RetentionShorterThanPartition`、テーブルごとの期間がストア全体の期間を超えていれば `TableRetentionExceedsStore`、保持期間を指定したテーブル名が不正なら `InvalidName` を返す
-- `SegmentInfo` は `path`、`table`、`partition_ms`、`partition_start_ms`、`sequence`、`last_sequence`、`num_bytes`、`num_rows` を持つ
+- 起動時に、テーブルごとの期間がストア全体の期間を超えていれば `TableRetentionExceedsStore`、保持期間を指定したテーブル名が不正なら `InvalidName` を返す
+- 保持期間がテーブルの時間 transform のウィンドウの幅未満なら、テーブルの作成と復旧のときに `RetentionShorterThanPartitionUnit` を返す
+- `SegmentInfo` は `path`、`table`、`partition`、`sequence`、`last_sequence`、`num_bytes`、`num_rows` を持つ。ウィンドウの開始時刻は `partition_start_ms()` で取り出す
 - ドロップの通知は `Notification::PartitionDropped` と `Notification::PartitionDropFailed` である
 
 ## 9. Iceberg カタログとの関係
@@ -190,7 +185,7 @@ engine.handle_event(Event::Tick {
 
 - 期限切れの判定は `Store` が行い、期限切れのパーティションを除いた delete スナップショットをその場で公開する
   - 次のコミットを待たない
-  - 判定にはカタログに保存した `partitionStartMs` と `partitionMs` を使う。値がない古い記録だけ、パスから読み直す
+  - 判定にはカタログに保存した `partitionStartMs` と、テーブルの spec の時間 transform を使う。開始時刻がない古い記録だけ、パスから開始時刻を読む
 - 期限切れのパーティションを参照する過去のバージョンも、保持数にかかわらずカタログから外す
 - 公開、コンパクション、リテンションのたびに、カタログのすべての保持バージョンが参照するファイルを求める
   - どのバージョンからも参照されなくなった Parquet と Puffin は、削除待ちとして記録する

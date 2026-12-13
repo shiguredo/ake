@@ -41,10 +41,63 @@ export class SnapshotAtNotFoundError extends Error {
   }
 }
 
-/** カタログに保存しているスキーマと、登録しようとしているスキーマが違う */
+/**
+ * カタログに保存しているスキーマ、または共有しているエンジンの既存の登録のスキーマと、
+ * 登録しようとしているスキーマが違う
+ *
+ * 末尾へのカラム追加でない変更と、NULL を許容しない追加カラムに既定値が無い場合を
+ * 含む。同じ名前を別の種別のテーブルとして登録しようとした場合と、partition spec
+ * だけが違う場合は、それぞれ別のエラーになる。
+ */
 export class SchemaMismatchError extends Error {
   constructor(table: string) {
-    super(`schema does not match the catalog: table=${table}`);
+    super(`schema does not match the existing table: table=${table}`);
     this.name = "SchemaMismatchError";
+  }
+}
+
+/**
+ * カタログに保存している partition spec、または共有しているエンジンの既存の登録の
+ * partition spec と、登録しようとしている指定が違う
+ */
+export class PartitionSpecMismatchError extends Error {
+  constructor(table: string) {
+    super(`partition spec does not match the existing table: table=${table}`);
+    this.name = "PartitionSpecMismatchError";
+  }
+}
+
+/**
+ * 同じ名前のテーブルを、スカラーカラムのテーブルと JSON テーブルの別の種別で
+ * 登録しようとした
+ *
+ * このタブの登録、カタログの metadata.json から判定した種別、共有しているエンジンの
+ * 登録のどれかが別の種別であれば返す。スキーマや partition spec の不一致より先に判定し、
+ * それらのエラーとは区別する。エンジンとカタログの登録は変更しない。
+ */
+export class TableKindMismatchError extends Error {
+  constructor(table: string) {
+    super(`table kind does not match the existing table: table=${table}`);
+    this.name = "TableKindMismatchError";
+  }
+}
+
+/** 保持期間が、テーブルの partition spec の時間 transform のウィンドウの幅より短い */
+export class RetentionShorterThanPartitionUnitError extends Error {
+  /** テーブルの名前 */
+  readonly table: string;
+  /** テーブルの保持期間 (ミリ秒) */
+  readonly maxAgeMs: number;
+  /** 時間 transform のウィンドウの幅 (ミリ秒) */
+  readonly unitMs: number;
+
+  constructor(table: string, maxAgeMs: number, unitMs: number) {
+    super(
+      `retention is shorter than the partition unit: table=${table}, maxAgeMs=${maxAgeMs}, unitMs=${unitMs}`,
+    );
+    this.name = "RetentionShorterThanPartitionUnitError";
+    this.table = table;
+    this.maxAgeMs = maxAgeMs;
+    this.unitMs = unitMs;
   }
 }

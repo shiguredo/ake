@@ -4,9 +4,18 @@
 // 列挙型を参照し、このファイルでは定義し直さない。
 
 import type { JsonColumnDefinition, JsonValueType } from "./json_types.ts";
-import { DEFAULT_PARTITION_MS, normalizeRetention } from "./retention.ts";
+import { normalizePartition, partitionTransformOf } from "./partition.ts";
+import type { PartitionHistory } from "./partition.ts";
+import { normalizeRetention } from "./retention.ts";
 import type { RetentionOptions } from "./retention.ts";
-import type { ColumnData, FieldDefinition, ValueType } from "./schema.ts";
+import { hasDefaultValue } from "./schema.ts";
+import type {
+  ColumnData,
+  FieldDefinition,
+  PartitionDefinition,
+  PartitionSpec,
+  ValueType,
+} from "./schema.ts";
 import init, {
   ActionKind,
   AppendOutcome,
@@ -72,8 +81,6 @@ export type WireColumnData = ColumnData | EncodedStringColumn;
 
 /** エンジンの動作設定 */
 export interface EngineOptions {
-  /** パーティションの幅 (ミリ秒) */
-  readonly partitionMs?: number;
   /** 起動時に同時に取得した実時刻と単調時刻。省略時は現在の値を使う */
   readonly initialClock?: { readonly wallMs: number; readonly monotonicMs: number };
   /** ストアやテーブルごとの保持期間。省略するとドロップしない */
@@ -146,8 +153,6 @@ export type Notification =
       readonly deletedIncompleteSegments: number;
       /** 削除を依頼した、まとめたセグメントに置き換え済みのセグメントの数 */
       readonly deletedSupersededSegments: number;
-      /** 起動時刻では期限を過ぎているが、起動後の猶予中は残すデータの概要 */
-      readonly startupExpiryCandidates: StartupExpiryCandidates;
     }
   | { readonly kind: "recoveryFailed"; readonly reason: string }
   | {
@@ -188,6 +193,8 @@ export type Notification =
       readonly kind: "partitionDropped";
       readonly table: string;
       readonly partitionStartMs: number;
+      /** パーティションの終了時刻 (次のウィンドウの開始時刻)。単位はエポックミリ秒 */
+      readonly partitionEndMs: number;
       readonly segments: number;
       readonly bytes: bigint;
     }
@@ -195,6 +202,8 @@ export type Notification =
       readonly kind: "partitionDropFailed";
       readonly table: string;
       readonly partitionStartMs: number;
+      /** パーティションの終了時刻 (次のウィンドウの開始時刻)。単位はエポックミリ秒 */
+      readonly partitionEndMs: number;
       readonly segments: number;
       readonly bytes: bigint;
     };
@@ -205,10 +214,29 @@ export interface SegmentInfo {
   readonly path: string;
   /** セグメントが属するテーブルの名前 */
   readonly table: string;
-  /** パーティションの幅 (ミリ秒) */
-  readonly partitionMs: number;
-  /** パーティションの開始時刻 (エポックミリ秒) */
+  /**
+   * 時間 transform のウィンドウの開始時刻 (エポックミリ秒)
+   *
+   * 時間 transform のフィールドを持たないパーティションでは 0 になる。パーティションの幅は
+   * テーブルの partition spec の時間 transform から決まるため、ここには持たない。
+   */
   readonly partitionStartMs: number;
+  /** 時間 transform のコンポーネントを持つパーティションかどうか */
+  readonly partitionIsTime: boolean;
+  /** パーティションのディレクトリ名。型付きのコンポーネントを `.` で結合した名前である */
+  readonly partitionName: string;
+  /** パーティションが使う partition spec の ID。spec 0 は 0 である */
+  readonly partitionSpecId: number;
+  /** Int64 の identity transform のパーティションの値。identity transform では無い場合 undefined */
+  readonly partitionIdentity?: bigint;
+  /** String の identity transform のパーティションの値。String の identity では無い場合 undefined */
+  readonly partitionStringIdentity?: string;
+  /** bucket transform のパーティションの値。bucket transform では無い場合 undefined */
+  readonly partitionBucket?: number;
+  /** void transform のパーティションであれば true */
+  readonly partitionVoid?: boolean;
+  /** 値 transform のソースが NULL である行のパーティションであれば true */
+  readonly partitionNull?: boolean;
   /** パーティションの中でのセグメントの連番。まとめたセグメントでは、まとめた範囲の最初の連番 */
   readonly sequence: bigint;
   /** まとめた範囲の最後の連番。まとめたセグメントでなければ sequence と同じである */
@@ -244,6 +272,13 @@ export interface CompactionResult {
   readonly compacted: number;
   /** 置き換えた元のセグメントの数 */
   readonly replaced: number;
+  /**
+   * 書き直してできたセグメントのパス
+   *
+   * 書き直さなかった場合は undefined になる。`compact()` は繰り返し書き直すため、
+   * 最後に書き直したセグメントのパスになる。
+   */
+  readonly path?: string;
 }
 
 /** JSON のテキストの追加の結果 */
@@ -358,6 +393,65 @@ function call<Result>(body: () => Result): Result {
 }
 
 /**
+ * Wasm が返した partition spec の履歴と現在の spec ID を読み取る
+ *
+ * `{"specs": [[{"column": "kind", "transform": "identity"}], [{"transform": "hour"}]], "currentSpecId": 1}`
+ * の形を読む。値 transform のフィールドは `column` を持ち、時間 transform のフィールドは
+ * 持たない。読めない場合は失敗させる。
+ */
+function parsePartitionHistory(text: string): PartitionHistory {
+  const parsed: unknown = JSON.parse(text);
+  if (typeof parsed !== "object" || parsed === null) {
+    throw new Error("invalid partition spec history: not an object");
+  }
+  const specsValue: unknown = Reflect.get(parsed, "specs");
+  const currentSpecId: unknown = Reflect.get(parsed, "currentSpecId");
+  if (!Array.isArray(specsValue)) {
+    throw new TypeError("invalid partition spec history: specs is not an array");
+  }
+  const specs: (readonly PartitionDefinition[])[] = [];
+  for (const specValue of specsValue) {
+    if (!Array.isArray(specValue) || specValue.length === 0) {
+      throw new Error("invalid partition spec history: a spec has no fields");
+    }
+    const definitions: PartitionDefinition[] = [];
+    for (const fieldValue of specValue) {
+      if (typeof fieldValue !== "object" || fieldValue === null) {
+        throw new Error("invalid partition spec history: a field is not an object");
+      }
+      const transform: unknown = Reflect.get(fieldValue, "transform");
+      const column: unknown = Reflect.get(fieldValue, "column");
+      if (typeof transform !== "string") {
+        throw new TypeError("invalid partition spec history: a transform is not a string");
+      }
+      const normalizedTransform = partitionTransformOf(transform);
+      if (normalizedTransform === undefined) {
+        throw new Error(`invalid partition spec history: transform=${JSON.stringify(transform)}`);
+      }
+      if (column === undefined) {
+        definitions.push({ transform: normalizedTransform });
+      } else if (typeof column === "string") {
+        definitions.push({ column, transform: normalizedTransform });
+      } else {
+        throw new Error("invalid partition spec history: a column is not a string");
+      }
+    }
+    // ここで検証するのは transform の名前だけである。時間 transform とカラムの組み合わせは、
+    // この履歴を使う側が validatePartition で検証する
+    specs.push(normalizePartition(definitions));
+  }
+  if (
+    typeof currentSpecId !== "number" ||
+    !Number.isSafeInteger(currentSpecId) ||
+    currentSpecId < 0 ||
+    currentSpecId >= specs.length
+  ) {
+    throw new Error("invalid partition spec history: currentSpecId is out of range");
+  }
+  return { specs, currentSpecId };
+}
+
+/**
  * ake-wasm のエンジン 1 つを包むクラス
  *
  * ここでは I/O を行わない。エンジンが依頼する操作を取り出し、結果を通知するだけである。
@@ -389,8 +483,7 @@ export class AkeEngine {
     options: EngineOptions,
     onPanic: (message: string) => void,
   ): Promise<AkeEngine> {
-    const partitionMs = options.partitionMs ?? DEFAULT_PARTITION_MS;
-    const retention = normalizeRetention(options.retention, partitionMs);
+    const retention = normalizeRetention(options.retention);
     const tables = Object.entries(retention?.tableMaxAgeMs ?? {});
     await instantiate(wasm);
     // High Resolution Time Level 3 §2.1 の単調時計を実時刻と同じ実行環境で取得する。
@@ -407,7 +500,6 @@ export class AkeEngine {
           options.compactionMinSegments,
           COMPRESSION_CODECS[options.compression],
           options.statistics,
-          partitionMs,
           clock.wallMs,
           clock.monotonicMs,
           tables.map(([name]) => name),
@@ -439,15 +531,50 @@ export class AkeEngine {
   }
 
   /** テーブルを作り、その ID を返す */
-  createTable(name: string, fields: readonly FieldDefinition[]): number {
+  createTable(name: string, fields: readonly FieldDefinition[], partition?: PartitionSpec): number {
     return call(() => {
       const engine = this.#engine;
       engine.schemaClear();
       for (const field of fields) {
         engine.schemaAdd(field.name, COLUMN_TYPES[field.type], field.nullable);
       }
-      return engine.createTable(name);
+      return engine.createTable(
+        name,
+        partition === undefined ? undefined : JSON.stringify(normalizePartition(partition)),
+      );
     });
+  }
+
+  /**
+   * partition spec の履歴を持つテーブルを作り、その ID を返す
+   *
+   * `partitions` は spec ID の昇順に並ぶ spec の指定である。既存のストアを開き直すときに、
+   * カタログに記録した履歴を渡す。`defaultSpecId` は新しい書き込みに使う spec の ID である。
+   */
+  createTableWithHistory(
+    name: string,
+    fields: readonly FieldDefinition[],
+    partitions: readonly (readonly PartitionDefinition[])[],
+    defaultSpecId: number,
+  ): number {
+    return call(() => {
+      const engine = this.#engine;
+      engine.schemaClear();
+      for (const field of fields) {
+        engine.schemaAdd(field.name, COLUMN_TYPES[field.type], field.nullable);
+      }
+      return engine.createTableWithHistory(name, JSON.stringify(partitions), defaultSpecId);
+    });
+  }
+
+  /** テーブルの partition spec を変更し、履歴に同じ spec が無ければ末尾へ追加し、あればその spec へ切り替えて、現在の spec の ID を返す */
+  alterPartition(table: number, partition: readonly PartitionDefinition[]): number {
+    return call(() => this.#engine.alterPartition(table, JSON.stringify(partition)));
+  }
+
+  /** テーブルの partition spec の履歴と、現在の spec ID を返す */
+  partitionSpecs(table: number): PartitionHistory {
+    return call(() => parsePartitionHistory(this.#engine.partitionSpecs(table)));
   }
 
   /** テーブルのスキーマを、末尾へのカラム追加で広げる */
@@ -500,6 +627,7 @@ export class AkeEngine {
     columns: readonly JsonColumnDefinition[],
     payload: string,
     shredded: readonly string[],
+    partition: readonly PartitionDefinition[],
   ): number {
     return call(() => {
       const engine = this.#engine;
@@ -515,7 +643,7 @@ export class AkeEngine {
       for (const key of shredded) {
         engine.jsonShreddingAdd(key);
       }
-      return engine.createJsonTable(name, payload);
+      return engine.createJsonTable(name, payload, JSON.stringify(partition));
     });
   }
 
@@ -673,11 +801,6 @@ export class AkeEngine {
             kind: "ready",
             deletedIncompleteSegments: engine.notificationDeletedSegments(),
             deletedSupersededSegments: engine.notificationSupersededSegments(),
-            startupExpiryCandidates: {
-              partitions: engine.notificationExpiryCandidatePartitions(),
-              segments: engine.notificationExpiryCandidateSegments(),
-              bytes: engine.notificationExpiryCandidateBytes(),
-            },
           };
         }
         case NotificationKind.RecoveryFailed: {
@@ -726,6 +849,7 @@ export class AkeEngine {
             kind: "partitionDropped",
             table: engine.notificationPartitionTable(),
             partitionStartMs: engine.notificationPartitionStartMs(),
+            partitionEndMs: engine.notificationPartitionEndMs(),
             segments: engine.notificationPartitionSegments(),
             bytes: engine.notificationPartitionBytes(),
           };
@@ -735,6 +859,7 @@ export class AkeEngine {
             kind: "partitionDropFailed",
             table: engine.notificationPartitionTable(),
             partitionStartMs: engine.notificationPartitionStartMs(),
+            partitionEndMs: engine.notificationPartitionEndMs(),
             segments: engine.notificationPartitionSegments(),
             bytes: engine.notificationPartitionBytes(),
           };
@@ -750,11 +875,27 @@ export class AkeEngine {
       const segments: SegmentInfo[] = [];
       const count = engine.segmentCount();
       for (let index = 0; index < count; index += 1) {
+        const partitionIdentity = engine.segmentPartitionIdentityValue(index);
+        const partitionStringIdentity = engine.segmentPartitionStringIdentityValue(index);
+        const partitionBucket = engine.segmentPartitionBucketValue(index);
+        const partitionVoid = engine.segmentPartitionIsVoid(index);
+        const partitionNull = engine.segmentPartitionIsNull(index);
+        const path = engine.segmentPath(index);
+        // パーティションのディレクトリ名は、パスの末尾から 1 つ前の要素である。値を文字列に
+        // 戻すと型を取り違えやすいため、保存パスの表現をそのまま識別に使う
+        const partitionName = path.split("/").at(-2) ?? "";
         segments.push({
-          path: engine.segmentPath(index),
+          path,
           table: engine.segmentTable(index),
-          partitionMs: engine.segmentPartitionMs(index),
           partitionStartMs: engine.segmentPartitionStartMs(index),
+          partitionIsTime: engine.segmentPartitionIsTime(index),
+          partitionName,
+          partitionSpecId: engine.segmentPartitionSpecId(index),
+          ...(partitionIdentity === undefined ? {} : { partitionIdentity }),
+          ...(partitionStringIdentity === undefined ? {} : { partitionStringIdentity }),
+          ...(partitionBucket === undefined ? {} : { partitionBucket }),
+          ...(partitionVoid === undefined ? {} : { partitionVoid }),
+          ...(partitionNull === undefined ? {} : { partitionNull }),
           sequence: engine.segmentSequence(index),
           lastSequence: engine.segmentLastSequence(index),
           bytes: engine.segmentBytes(index),
@@ -788,25 +929,33 @@ export class AkeEngine {
     );
   }
 
-  /** 指定したセグメントを、指定したスキーマで書き直す */
+  /**
+   * 指定したセグメントを、指定したスキーマで書き直す
+   *
+   * `lineage` を省略した場合は行リネージを引き継がず、出力に行 ID のカラムを書かない。
+   */
   rewriteSegments(
     table: number,
     paths: readonly string[],
     fields: readonly FieldDefinition[],
     defaults: Readonly<Record<string, string>>,
-    lineage: Readonly<Record<string, readonly [string, string]>>,
+    lineage: Readonly<Record<string, readonly [string, string]>> | undefined,
   ): boolean {
     return call(() => {
       const engine = this.#engine;
       engine.schemaClear();
       for (const field of fields) {
         engine.schemaAdd(field.name, COLUMN_TYPES[field.type], field.nullable);
-        const value = defaults[field.name];
+        const value = hasDefaultValue(defaults, field.name) ? defaults[field.name] : undefined;
         if (value !== undefined) {
           engine.schemaSetDefault(field.name, COLUMN_TYPES[field.type], value);
         }
       }
-      return engine.rewriteSegments(table, [...paths], JSON.stringify(lineage));
+      return engine.rewriteSegments(
+        table,
+        [...paths],
+        lineage === undefined ? undefined : JSON.stringify(lineage),
+      );
     });
   }
 
@@ -828,6 +977,23 @@ export class AkeEngine {
   /** 完了していない書き込みの合計バイト数を返す */
   pendingIoBytes(): number {
     return call(() => this.#engine.pendingIoBytes());
+  }
+
+  /**
+   * 起動した実時刻の上で期限切れに見えるパーティションの概要を返す
+   *
+   * パーティションの終了時刻はテーブルの partition spec の時間 transform から決まるため、
+   * テーブルを登録した分だけを数える。
+   */
+  startupExpiryCandidates(): StartupExpiryCandidates {
+    return call(() => {
+      const engine = this.#engine;
+      return {
+        partitions: engine.startupExpiryCandidatePartitions(),
+        segments: engine.startupExpiryCandidateSegments(),
+        bytes: engine.startupExpiryCandidateBytes(),
+      };
+    });
   }
 
   /** 組み立て中のバッチにカラムを 1 つ追加する */

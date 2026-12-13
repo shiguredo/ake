@@ -221,7 +221,8 @@ fn prop_automatic_compaction_revisits_updated_partitions() -> noprop::TestResult
                 for _ in 0..config.compaction_min_segments {
                     publish(&mut world, table)?;
                 }
-                world.now_ms += config.partition_ms;
+                // hour transform のウィンドウを越えて、パーティションを切り替える
+                world.now_ms += 3_600_000;
             }
         } else {
             // 同じ開始時刻に並行して追加したときは、どちらかが下限に達するまで I/O を始めない。

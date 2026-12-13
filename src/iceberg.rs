@@ -8,13 +8,17 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use crate::parquet::schema::Field;
+use crate::partition::{PartitionComponent, PartitionKey};
 use crate::partition_path::parse_segment_path;
 
 pub mod manifest;
 pub mod metadata;
 pub mod schema;
 
-use manifest::{ColumnStatistics, FileStatus, ManifestDataFile, ManifestList, ManifestListEntry};
+use manifest::{
+    ColumnStatistics, FileStatus, ManifestDataFile, ManifestList, ManifestListEntry,
+    PartitionBounds, PartitionFieldSummary, PartitionValue, PartitionValueKind,
+};
 use metadata::{MetadataInput, MetadataLogEntry, SnapshotHistoryEntry};
 
 /// 新しいスナップショットの操作。
@@ -149,6 +153,8 @@ impl DeleteFileTotals {
 #[derive(Debug, Clone)]
 pub struct PreviousManifestEntry<'a> {
     pub content: i32,
+    /// この manifest が使う partition spec の ID。
+    pub partition_spec_id: i32,
     pub manifest_path: &'a str,
     pub manifest_length: i64,
     pub sequence_number: i64,
@@ -161,13 +167,18 @@ pub struct PreviousManifestEntry<'a> {
     pub deleted_rows: i64,
     pub min_sequence_number: i64,
     pub first_row_id: Option<i64>,
-    pub partition_bounds: Option<(i64, i64)>,
+    /// 含まれるファイルの、パーティションのフィールドごとの要約。
+    ///
+    /// partition spec のフィールドと同じ並び順であり、同じ数だけ並ぶ。
+    pub partition_summaries: Vec<PartitionFieldSummary>,
 }
 
 /// 生成した manifest list の、所有するエントリー。次の版へ引き継ぐために返す。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ManifestListEntryOwned {
     pub content: i32,
+    /// この manifest が使う partition spec の ID。
+    pub partition_spec_id: i32,
     pub manifest_path: String,
     pub manifest_length: i64,
     pub sequence_number: i64,
@@ -180,7 +191,10 @@ pub struct ManifestListEntryOwned {
     pub deleted_rows: i64,
     pub min_sequence_number: i64,
     pub first_row_id: Option<i64>,
-    pub partition_bounds: Option<(i64, i64)>,
+    /// 含まれるファイルの、パーティションのフィールドごとの要約。
+    ///
+    /// partition spec のフィールドと同じ並び順であり、同じ数だけ並ぶ。
+    pub partition_summaries: Vec<PartitionFieldSummary>,
 }
 
 /// Iceberg v3 のスナップショットを生成するための入力。
@@ -204,6 +218,12 @@ pub struct SnapshotInput<'a> {
     pub fields: &'a [Field],
     /// このスナップショットの操作。
     pub operation: Operation,
+    /// パーティション spec の履歴。spec ID は添字であり、0 から連番である。
+    ///
+    /// 古いデータファイルは、パスに書かれた spec ID の spec で読む。
+    pub partitions: &'a [schema::PartitionLayout],
+    /// 新しい書き込みに使う spec の ID。metadata.json の `default-spec-id` になる。
+    pub default_spec_id: i32,
     /// 新しく行 ID を割り当てる範囲の開始位置。
     pub next_row_id: i64,
     /// ファイルの一覧。削除したもの以外は、新しい版でこの順を維持する。
@@ -251,10 +271,16 @@ pub struct SnapshotArtifacts {
     pub manifest_list: Vec<u8>,
     /// manifest の Avro バイト列。
     pub manifest: Vec<u8>,
+    /// 新しく書いたデータ manifest の (パス, バイト列)。spec ID の昇順に並ぶ。
+    ///
+    /// spec を変えたテーブルでは、manifest を spec ごとに分けるため複数になる。
+    pub manifests: Vec<(String, Vec<u8>)>,
     /// 削除 manifest の場所。削除ベクターが無い場合は `None`。
     pub delete_manifest_path: Option<String>,
     /// 削除 manifest の Avro バイト列。削除ベクターが無い場合は空である。
     pub delete_manifest: Vec<u8>,
+    /// 新しく書いた削除 manifest の (パス, バイト列)。spec ID の昇順に並ぶ。
+    pub delete_manifests: Vec<(String, Vec<u8>)>,
     /// 生きている入力ファイルの来歴。削除したファイルを除き、入力の順と同じである。
     pub origins: Vec<FileOrigin>,
     /// この版の manifest list のエントリー。次の版へ引き継ぐ。
@@ -267,18 +293,27 @@ pub struct SnapshotArtifacts {
 /// のオーバーフロー、操作とファイルの状態の不一致はエラーにする。
 pub fn build_snapshot(input: &SnapshotInput<'_>) -> Result<SnapshotArtifacts, String> {
     validate_input(input)?;
+    // partition spec の履歴は、フィールド数、時間 transform の数、同一 spec 内の
+    // (source-id, transform) の重複を、metadata.json を組み立てる前に確かめる
+    schema::validate_partition_layouts(input.partitions)?;
     let table_path = format!("{}/tables/{}", input.store_path, input.table);
     let metadata_path = format!("{table_path}/metadata/v{}.metadata.json", input.version);
-    let manifest_path = format!(
-        "{table_path}/metadata/{}-m0-{}.avro",
-        input.table_uuid, input.snapshot_id
-    );
     let manifest_list_path = format!(
         "{table_path}/metadata/snap-{}-{}-{}.avro",
         input.snapshot_id, input.version, input.table_uuid
     );
     // カタログを持たない読み手が、版を指定せずに最新版を読むためのポインタである
     let version_hint_path = format!("{table_path}/metadata/version-hint.text");
+
+    // partition field ID はテーブル全体で一意でなければならず、同じフィールド (source-id と
+    // transform の組) には履歴を通して同じ ID を使う
+    let partition_field_ids = schema::partition_field_ids(input.partitions);
+    let default_spec_id = usize::try_from(input.default_spec_id)
+        .map_err(|_| String::from("invalid iceberg default partition spec id"))?;
+    input
+        .partitions
+        .get(default_spec_id)
+        .ok_or("iceberg default partition spec id is out of range")?;
 
     let (assigned, next_row_id) = assign_row_ids(input)?;
     let mut added = FileTotals::default();
@@ -288,8 +323,9 @@ pub fn build_snapshot(input: &SnapshotInput<'_>) -> Result<SnapshotArtifacts, St
     let mut delete_total = DeleteFileTotals::default();
     let mut delete_added = DeleteFileTotals::default();
     let mut seen_paths = BTreeSet::new();
-    let mut partitions = Vec::new();
+    let mut partition_values = Vec::new();
     let mut paths = Vec::new();
+    let mut spec_ids = Vec::new();
     for file in input.files {
         if !seen_paths.insert(file.relative_path) {
             return Err(format!(
@@ -297,18 +333,56 @@ pub fn build_snapshot(input: &SnapshotInput<'_>) -> Result<SnapshotArtifacts, St
                 file.relative_path
             ));
         }
-        let partition = parse_segment_path(file.relative_path)
+        let parsed = parse_segment_path(file.relative_path)
             .filter(|parsed| !parsed.incomplete && parsed.table == input.table)
-            .and_then(|parsed| i64::try_from(parsed.partition_start_ms).ok())
             .ok_or_else(|| format!("invalid iceberg segment path: path={}", file.relative_path))?;
-        partitions.push(partition);
+        // パスに書かれた spec ID から、そのファイルが使った spec を決める。履歴に無い
+        // spec ID のファイルは、どのパーティションの値で書くか決められない
+        let spec_id = usize::try_from(parsed.partition.spec_id())
+            .map_err(|_| String::from("iceberg partition spec id is too large"))?;
+        let spec = input.partitions.get(spec_id).ok_or_else(|| {
+            format!(
+                "iceberg partition spec id is not in the history: path={}",
+                file.relative_path
+            )
+        })?;
+        let values = data_partition_values(spec, &parsed.partition).ok_or_else(|| {
+            format!(
+                "iceberg partition key does not match the partition spec: path={}",
+                file.relative_path
+            )
+        })?;
+        // int で書く transform の値は、i32 の範囲に収まらなければならない
+        for value in &values {
+            if let DataPartitionValue::Value(value) = value
+                && value.kind() == PartitionValueKind::Int
+                && value
+                    .get()
+                    .is_some_and(|value| i32::try_from(value).is_err())
+            {
+                return Err(format!(
+                    "iceberg partition value exceeds the int range: path={}",
+                    file.relative_path
+                ));
+            }
+        }
+        partition_values.push(values);
         paths.push(format!("{}/{}", input.store_path, file.relative_path));
+        spec_ids.push(spec_id);
     }
 
-    let mut manifest_files = Vec::new();
+    // spec ID ごとに manifest を分ける。spec が変わっていると、partition タプルの形も
+    // partition spec の ID も異なるため、1 つの manifest に混ぜられない
+    let mut manifest_files: Vec<Vec<ManifestDataFile<'_>>> =
+        input.partitions.iter().map(|_| Vec::new()).collect();
     let mut origins = Vec::new();
-    for (((file, origin), partition_start_ms), path) in
-        input.files.iter().zip(assigned).zip(partitions).zip(&paths)
+    for ((((file, origin), values), path), &spec_id) in input
+        .files
+        .iter()
+        .zip(assigned)
+        .zip(partition_values)
+        .zip(&paths)
+        .zip(&spec_ids)
     {
         let status = if file.deleted {
             FileStatus::Deleted
@@ -342,7 +416,7 @@ pub fn build_snapshot(input: &SnapshotInput<'_>) -> Result<SnapshotArtifacts, St
         // 追記だけのスナップショットは、追加したファイルだけを manifest に書く。
         // ファイルを置き換える・削除するスナップショットは、すべてのファイルを書き直す
         if input.operation != Operation::Append || status != FileStatus::Existing {
-            manifest_files.push(ManifestDataFile {
+            manifest_files[spec_id].push(ManifestDataFile {
                 status,
                 snapshot_id: if file.deleted || file.rewritten {
                     input.snapshot_id
@@ -358,10 +432,18 @@ pub fn build_snapshot(input: &SnapshotInput<'_>) -> Result<SnapshotArtifacts, St
                 path,
                 size_in_bytes: file.size_in_bytes,
                 record_count: file.record_count,
-                partition_start_ms,
+                partition_values: values
+                    .into_iter()
+                    .map(|value| match value {
+                        DataPartitionValue::Null => None,
+                        DataPartitionValue::Value(value) => Some(value),
+                    })
+                    .collect(),
                 statistics: file.statistics,
                 split_offsets: file.split_offsets,
-                explicit_first_row_id: file.rewritten,
+                // manifest を spec ごとに分けると、追加したファイルの行 ID が manifest の
+                // 中で連続しなくなる。継承に頼らず、ファイルごとに先頭の行 ID を明示する
+                explicit_first_row_id: status == FileStatus::Added,
                 content: 0,
                 file_format: "PARQUET",
                 referenced_data_file: None,
@@ -406,49 +488,101 @@ pub fn build_snapshot(input: &SnapshotInput<'_>) -> Result<SnapshotArtifacts, St
             }
         }
     }
-    let partition_fields = schema::partition_fields_json();
+    let partition_specs = schema::partition_specs_json(input.partitions);
+    let last_partition_id = partition_field_ids
+        .last()
+        .ok_or("iceberg partition spec history is empty")?;
     let name_mapping = schema::name_mapping_json(input.fields);
-    let manifest = manifest::write_manifest(
-        &schema,
-        &partition_fields,
-        "data",
-        &manifest_files,
-        schema_id,
-        &input.sync_markers[0],
-    );
-    // 新しい manifest に載るファイル (追加したものと削除したもの) を集計する
-    let mut entry_added = FileTotals::default();
-    let mut entry_existing = FileTotals::default();
-    let mut entry_deleted = FileTotals::default();
-    let mut entry_min_sequence_number = input.version;
-    let mut entry_partition_bounds: Option<(i64, i64)> = None;
-    for file in &manifest_files {
-        entry_min_sequence_number = entry_min_sequence_number.min(file.data_sequence_number);
-        entry_partition_bounds = Some(match entry_partition_bounds {
-            None => (file.partition_start_ms, file.partition_start_ms),
-            Some((minimum, maximum)) => (
-                minimum.min(file.partition_start_ms),
-                maximum.max(file.partition_start_ms),
-            ),
-        });
-        let totals = match file.status {
-            FileStatus::Added => &mut entry_added,
-            FileStatus::Existing => &mut entry_existing,
-            FileStatus::Deleted => &mut entry_deleted,
-        };
-        totals
-            .add_manifest(file)
-            .ok_or("iceberg file totals exceed their integer range")?;
+
+    // 新しい manifest を spec ごとに書く。データファイルが 1 つも無い場合でも、最新の版が
+    // 参照する manifest を 1 つは持つように、現在の spec の空の manifest を書く
+    let mut written_spec_ids: Vec<usize> = (0..input.partitions.len())
+        .filter(|spec_id| !manifest_files[*spec_id].is_empty())
+        .collect();
+    if written_spec_ids.is_empty() {
+        written_spec_ids.push(default_spec_id);
     }
-    // 前の版のデータ manifest は、そのまま manifest list に引き継ぐ。
-    // 削除 manifest は毎回すべての削除ベクターで書き直すため、引き継がない
+    // manifest のパスを先に決める。manifest list のエントリーは、このパスを借りる
+    let manifest_paths: Vec<String> = written_spec_ids
+        .iter()
+        .map(|spec_id| {
+            format!(
+                "{table_path}/metadata/{}-m{spec_id}-{}.avro",
+                input.table_uuid, input.snapshot_id
+            )
+        })
+        .collect();
+    let mut new_manifest_entries: Vec<ManifestListEntry<'_>> = Vec::new();
+    let mut manifests: Vec<(String, Vec<u8>)> = Vec::new();
+    for (&spec_id, manifest_path) in written_spec_ids.iter().zip(&manifest_paths) {
+        let files = &manifest_files[spec_id];
+        let bytes = manifest::write_manifest(
+            &schema,
+            manifest::PartitionSpecHeader {
+                spec: &input.partitions[spec_id],
+                spec_id: i32::try_from(spec_id)
+                    .map_err(|_| String::from("iceberg spec id is too large"))?,
+                field_ids: partition_field_ids.of(spec_id),
+            },
+            "data",
+            files,
+            schema_id,
+            &input.sync_markers[0],
+        )?;
+        // この manifest に載るファイル (追加したものと削除したもの) を集計する
+        let mut entry_added = FileTotals::default();
+        let mut entry_existing = FileTotals::default();
+        let mut entry_deleted = FileTotals::default();
+        let mut entry_min_sequence_number = input.version;
+        let mut entry_summaries = PartitionSummaries::new(input.partitions[spec_id].fields().len());
+        for file in files {
+            entry_min_sequence_number = entry_min_sequence_number.min(file.data_sequence_number);
+            entry_summaries.add(&file.partition_values, file.path)?;
+            let totals = match file.status {
+                FileStatus::Added => &mut entry_added,
+                FileStatus::Existing => &mut entry_existing,
+                FileStatus::Deleted => &mut entry_deleted,
+            };
+            totals
+                .add_manifest(file)
+                .ok_or("iceberg file totals exceed their integer range")?;
+        }
+        let first_row_id = files
+            .iter()
+            .filter(|file| file.status == FileStatus::Added)
+            .filter_map(|file| file.first_row_id)
+            .min();
+        new_manifest_entries.push(ManifestListEntry {
+            content: 0,
+            partition_spec_id: i32::try_from(spec_id)
+                .map_err(|_| String::from("iceberg spec id is too large"))?,
+            manifest_path,
+            manifest_length: i64::try_from(bytes.len())
+                .map_err(|_| "iceberg manifest is too large")?,
+            sequence_number: input.version,
+            added_snapshot_id: input.snapshot_id,
+            added_data_files: entry_added.files,
+            existing_data_files: entry_existing.files,
+            deleted_data_files: entry_deleted.files,
+            added_rows: entry_added.rows,
+            existing_rows: entry_existing.rows,
+            deleted_rows: entry_deleted.rows,
+            min_sequence_number: entry_min_sequence_number,
+            first_row_id,
+            partition_summaries: entry_summaries.into_summaries(),
+        });
+        manifests.push((manifest_path.clone(), bytes));
+    }
     let mut manifest_entries: Vec<ManifestListEntry<'_>> = if input.operation == Operation::Append {
+        // 前の版のデータ manifest は、spec ごとにそのまま manifest list に引き継ぐ。
+        // 削除 manifest は毎回すべての削除ベクターで書き直すため、引き継がない
         input
             .previous_manifests
             .iter()
             .filter(|entry| entry.content == 0)
             .map(|entry| ManifestListEntry {
                 content: entry.content,
+                partition_spec_id: entry.partition_spec_id,
                 manifest_path: entry.manifest_path,
                 manifest_length: entry.manifest_length,
                 sequence_number: entry.sequence_number,
@@ -461,48 +595,44 @@ pub fn build_snapshot(input: &SnapshotInput<'_>) -> Result<SnapshotArtifacts, St
                 deleted_rows: entry.deleted_rows,
                 min_sequence_number: entry.min_sequence_number,
                 first_row_id: entry.first_row_id,
-                partition_bounds: entry.partition_bounds,
+                partition_summaries: entry.partition_summaries.clone(),
             })
             .collect()
     } else {
         Vec::new()
     };
-    manifest_entries.push(ManifestListEntry {
-        content: 0,
-        manifest_path: &manifest_path,
-        manifest_length: i64::try_from(manifest.len())
-            .map_err(|_| "iceberg manifest is too large")?,
-        sequence_number: input.version,
-        added_snapshot_id: input.snapshot_id,
-        added_data_files: entry_added.files,
-        existing_data_files: entry_existing.files,
-        deleted_data_files: entry_deleted.files,
-        added_rows: entry_added.rows,
-        existing_rows: entry_existing.rows,
-        deleted_rows: entry_deleted.rows,
-        min_sequence_number: entry_min_sequence_number,
-        first_row_id: (entry_added.files > 0).then_some(input.next_row_id),
-        partition_bounds: entry_partition_bounds,
-    });
-    let mut delete_manifest_path: Option<String> = None;
-    let mut delete_manifest_bytes = Vec::new();
-    let delete_manifest_storage = if input.delete_files.is_empty() {
-        String::new()
-    } else {
-        format!(
-            "{table_path}/metadata/{}-d0-{}.avro",
-            input.table_uuid, input.snapshot_id
-        )
-    };
+    manifest_entries.extend(new_manifest_entries);
+
+    // 削除ベクターも、参照するデータファイルの spec ごとに manifest を分ける。
+    //
+    // manifest list のエントリーは manifest のパスを借りるため、パスとパーティションの
+    // 文字列は manifest list を書き終えるまで保持する
+    let mut delete_manifests: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut delete_files_by_spec: Vec<Vec<ManifestDataFile<'_>>> =
+        input.partitions.iter().map(|_| Vec::new()).collect();
+    // 削除 manifest のパスは、manifest list を書き終えるまで保持する
+    let delete_paths: Vec<Option<String>>;
     if !input.delete_files.is_empty() {
-        let mut delete_partition_bounds: Option<(i64, i64)> = None;
-        let mut manifest_files = Vec::with_capacity(input.delete_files.len());
-        let mut paths = Vec::with_capacity(input.delete_files.len());
-        let mut referenced = Vec::with_capacity(input.delete_files.len());
+        let delete_full_paths: Vec<String> = input
+            .delete_files
+            .iter()
+            .map(|file| format!("{}/{}", input.store_path, file.relative_path))
+            .collect();
+        let delete_full_referenced: Vec<String> = input
+            .delete_files
+            .iter()
+            .map(|file| format!("{}/{}", input.store_path, file.referenced_data_file))
+            .collect();
         // 仕様は、1 つのデータファイルにつき削除ベクターを 1 つだけ許す。
         // 複数あると、読み手によって適用する位置が変わる
         let mut seen_referenced = BTreeSet::new();
-        for file in input.delete_files {
+        // spec ごとの (追加した削除ファイル数, 既存の削除ファイル数, 追加した削除行数,
+        // 既存の削除行数, 最小の sequence number) を集計する
+        let mut delete_rows_by_spec: Vec<(i32, i32, i64, i64, i64)> = alloc::vec![
+            (0, 0, 0, 0, input.version);
+            input.partitions.len()
+        ];
+        for (index, file) in input.delete_files.iter().enumerate() {
             // 1 つの Puffin に複数のデータファイルの削除ベクターを入れられるため、
             // Puffin のパスではなく、参照するデータファイルの重複を見る
             if !seen_referenced.insert(file.referenced_data_file) {
@@ -521,33 +651,25 @@ pub fn build_snapshot(input: &SnapshotInput<'_>) -> Result<SnapshotArtifacts, St
                     file.relative_path
                 ));
             }
-            let full_path = format!("{}/{}", input.store_path, file.relative_path);
-            let full_referenced = format!("{}/{}", input.store_path, file.referenced_data_file);
-            paths.push(full_path);
-            referenced.push(full_referenced);
-            delete_partition_bounds = Some(match delete_partition_bounds {
-                None => (file.partition_start_ms, file.partition_start_ms),
-                Some((minimum, maximum)) => (
-                    minimum.min(file.partition_start_ms),
-                    maximum.max(file.partition_start_ms),
-                ),
-            });
-        }
-        let mut added_delete_files = 0;
-        let mut existing_delete_files = 0;
-        let mut delete_min_sequence_number = input.version;
-        let mut added_delete_rows = 0_i64;
-        let mut existing_delete_rows = 0_i64;
-        for (index, file) in input.delete_files.iter().enumerate() {
+            let (spec_id, partition_value) = delete_partition_values(input, file)?;
+            // 削除ベクターも、参照するデータファイルのパーティションの値をそのまま持つ
+            let converted: Vec<Option<PartitionValue>> = partition_value
+                .iter()
+                .map(|value| match value {
+                    DataPartitionValue::Null => None,
+                    DataPartitionValue::Value(value) => Some(value.clone()),
+                })
+                .collect();
             delete_total
                 .add(file)
                 .ok_or("iceberg delete file totals overflow")?;
             let (status, snapshot_id, data_sequence_number) = match file.origin {
                 Some(origin) => {
-                    existing_delete_files += 1;
-                    delete_min_sequence_number =
-                        delete_min_sequence_number.min(origin.sequence_number);
-                    existing_delete_rows = existing_delete_rows
+                    delete_rows_by_spec[spec_id].1 += 1;
+                    delete_rows_by_spec[spec_id].4 =
+                        delete_rows_by_spec[spec_id].4.min(origin.sequence_number);
+                    delete_rows_by_spec[spec_id].3 = delete_rows_by_spec[spec_id]
+                        .3
                         .checked_add(file.cardinality)
                         .ok_or("iceberg delete rows exceed i64")?;
                     (
@@ -557,8 +679,9 @@ pub fn build_snapshot(input: &SnapshotInput<'_>) -> Result<SnapshotArtifacts, St
                     )
                 }
                 None => {
-                    added_delete_files += 1;
-                    added_delete_rows = added_delete_rows
+                    delete_rows_by_spec[spec_id].0 += 1;
+                    delete_rows_by_spec[spec_id].2 = delete_rows_by_spec[spec_id]
+                        .2
                         .checked_add(file.cardinality)
                         .ok_or("iceberg delete rows exceed i64")?;
                     delete_added
@@ -567,58 +690,98 @@ pub fn build_snapshot(input: &SnapshotInput<'_>) -> Result<SnapshotArtifacts, St
                     (FileStatus::Added, input.snapshot_id, input.version)
                 }
             };
-            manifest_files.push(ManifestDataFile {
+            delete_files_by_spec[spec_id].push(ManifestDataFile {
                 status,
                 snapshot_id,
                 data_sequence_number,
                 first_row_id: None,
-                path: &paths[index],
+                path: &delete_full_paths[index],
                 size_in_bytes: file.size_in_bytes,
                 record_count: file.cardinality,
-                partition_start_ms: file.partition_start_ms,
+                partition_values: converted,
                 statistics: None,
                 split_offsets: None,
                 explicit_first_row_id: false,
                 content: 1,
                 file_format: "puffin",
-                referenced_data_file: Some(&referenced[index]),
+                referenced_data_file: Some(&delete_full_referenced[index]),
                 content_offset: Some(file.content_offset),
                 content_size_in_bytes: Some(file.content_size_in_bytes),
             });
         }
-        let bytes = manifest::write_manifest(
-            &schema,
-            &partition_fields,
-            "deletes",
-            &manifest_files,
-            schema_id,
-            &input.sync_markers[0],
-        );
-        manifest_entries.push(ManifestListEntry {
-            content: 1,
-            manifest_path: &delete_manifest_storage,
-            manifest_length: i64::try_from(bytes.len())
-                .map_err(|_| "iceberg delete manifest is too large")?,
-            sequence_number: input.version,
-            added_snapshot_id: input.snapshot_id,
-            added_data_files: added_delete_files,
-            existing_data_files: existing_delete_files,
-            deleted_data_files: 0,
-            added_rows: added_delete_rows,
-            existing_rows: existing_delete_rows,
-            deleted_rows: 0,
-            // 引き継いだ削除ベクターは、追加時点の sequence number を持つ
-            min_sequence_number: delete_min_sequence_number,
-            first_row_id: None,
-            partition_bounds: delete_partition_bounds,
-        });
-        delete_manifest_path = Some(delete_manifest_storage.clone());
-        delete_manifest_bytes = bytes;
+        // 削除ベクターがある spec にだけ manifest のパスを割り当てる。パスは spec ID の添字で
+        // 引けるようにして、先頭の spec に削除ベクターが無く後続の spec にある場合も、spec と
+        // パスを取り違えないようにする
+        delete_paths = delete_files_by_spec
+            .iter()
+            .enumerate()
+            .map(|(spec_id, files)| {
+                (!files.is_empty()).then(|| {
+                    format!(
+                        "{table_path}/metadata/{}-d{spec_id}-{}.avro",
+                        input.table_uuid, input.snapshot_id
+                    )
+                })
+            })
+            .collect();
+        let mut delete_entries: Vec<ManifestListEntry<'_>> = Vec::new();
+        for (spec_id, files) in delete_files_by_spec.iter().enumerate() {
+            if files.is_empty() {
+                continue;
+            }
+            let path = delete_paths[spec_id]
+                .as_deref()
+                .expect("never fails: every non-empty spec has a manifest path");
+            let mut delete_summaries =
+                PartitionSummaries::new(input.partitions[spec_id].fields().len());
+            for file in files {
+                delete_summaries.add(&file.partition_values, file.path)?;
+            }
+            let bytes = manifest::write_manifest(
+                &schema,
+                manifest::PartitionSpecHeader {
+                    spec: &input.partitions[spec_id],
+                    spec_id: i32::try_from(spec_id)
+                        .map_err(|_| String::from("iceberg spec id is too large"))?,
+                    field_ids: partition_field_ids.of(spec_id),
+                },
+                "deletes",
+                files,
+                schema_id,
+                &input.sync_markers[0],
+            )?;
+            let (added_files, existing_files, added_rows, existing_rows, min_sequence_number) =
+                delete_rows_by_spec[spec_id];
+            delete_entries.push(ManifestListEntry {
+                content: 1,
+                partition_spec_id: i32::try_from(spec_id)
+                    .map_err(|_| String::from("iceberg spec id is too large"))?,
+                manifest_path: path,
+                manifest_length: i64::try_from(bytes.len())
+                    .map_err(|_| "iceberg delete manifest is too large")?,
+                sequence_number: input.version,
+                added_snapshot_id: input.snapshot_id,
+                added_data_files: added_files,
+                existing_data_files: existing_files,
+                deleted_data_files: 0,
+                added_rows,
+                existing_rows,
+                deleted_rows: 0,
+                // 引き継いだ削除ベクターは、追加時点の sequence number を持つ
+                min_sequence_number,
+                first_row_id: None,
+                partition_summaries: delete_summaries.into_summaries(),
+            });
+            delete_manifests.push((String::from(path), bytes));
+        }
+        manifest_entries.extend(delete_entries);
     }
+
     let manifest_entry_records: Vec<ManifestListEntryOwned> = manifest_entries
         .iter()
         .map(|entry| ManifestListEntryOwned {
             content: entry.content,
+            partition_spec_id: entry.partition_spec_id,
             manifest_path: String::from(entry.manifest_path),
             manifest_length: entry.manifest_length,
             sequence_number: entry.sequence_number,
@@ -631,7 +794,7 @@ pub fn build_snapshot(input: &SnapshotInput<'_>) -> Result<SnapshotArtifacts, St
             deleted_rows: entry.deleted_rows,
             min_sequence_number: entry.min_sequence_number,
             first_row_id: entry.first_row_id,
-            partition_bounds: entry.partition_bounds,
+            partition_summaries: entry.partition_summaries.clone(),
         })
         .collect();
     let manifest_list = manifest::write_manifest_list(
@@ -658,6 +821,8 @@ pub fn build_snapshot(input: &SnapshotInput<'_>) -> Result<SnapshotArtifacts, St
             schema_id,
             operation: input.operation.as_str(),
             history_schemas: &history_schemas,
+            default_spec_id: input.default_spec_id,
+            last_partition_id,
             added,
             // 置き換えでも、実際に外したファイルの集計を summary に書く
             deleted,
@@ -669,9 +834,17 @@ pub fn build_snapshot(input: &SnapshotInput<'_>) -> Result<SnapshotArtifacts, St
             properties: input.properties,
         },
         &schema,
-        &partition_fields,
+        &partition_specs,
         &name_mapping,
     );
+    let (manifest_path, manifest) = manifests
+        .first()
+        .cloned()
+        .expect("never fails: at least one manifest is written");
+    let (delete_manifest_path, delete_manifest) = match delete_manifests.first() {
+        Some((path, bytes)) => (Some(path.clone()), bytes.clone()),
+        None => (None, Vec::new()),
+    };
     Ok(SnapshotArtifacts {
         table_path,
         metadata_path,
@@ -682,8 +855,10 @@ pub fn build_snapshot(input: &SnapshotInput<'_>) -> Result<SnapshotArtifacts, St
         metadata,
         manifest_list,
         manifest,
+        manifests,
         delete_manifest_path,
-        delete_manifest: delete_manifest_bytes,
+        delete_manifest,
+        delete_manifests,
         origins,
         manifest_entries: manifest_entry_records,
     })
@@ -707,6 +882,203 @@ fn validate_input(input: &SnapshotInput<'_>) -> Result<(), String> {
         return Err(String::from("invalid iceberg snapshot input"));
     }
     Ok(())
+}
+
+/// パスから求めた、データファイルのパーティションの値。
+///
+/// manifest の partition フィールドは、transform の結果の値のほかに、値 transform のソースが
+/// NULL である行のパーティションを null として表せる。この 2 つを `Option<PartitionValue>` の
+/// `None` だけで表すと、値の型と NULL の区別が読み取りにくくなるため、列挙子で区別する。
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum DataPartitionValue {
+    /// 値 transform のソースが NULL である行のパーティション。manifest には null を書く。
+    Null,
+    /// transform の結果のパーティションの値。
+    Value(PartitionValue),
+}
+
+/// manifest list に書く、パーティションのフィールドごとの要約を集計する。
+///
+/// フィールドごとに、NULL のパーティションを含むかどうかと、NULL でない値の範囲を持つ。
+/// フィールドの数は partition spec のフィールドの数と同じである。
+#[derive(Debug)]
+struct PartitionSummaries {
+    /// フィールドごとの、NULL のパーティションを含むかどうか。
+    contains_null: Vec<bool>,
+    /// フィールドごとの、値の最小値と最大値。
+    bounds: Vec<Option<(PartitionValue, PartitionValue)>>,
+}
+
+impl PartitionSummaries {
+    /// フィールドの数から、空の要約を作る。
+    fn new(field_count: usize) -> Self {
+        Self {
+            contains_null: alloc::vec![false; field_count],
+            bounds: alloc::vec![None; field_count],
+        }
+    }
+
+    /// 1 ファイル分のパーティション値を加える。
+    ///
+    /// NULL と void transform の値は、境界ではなく `contains_null` で表す。
+    fn add(&mut self, values: &[Option<PartitionValue>], path: &str) -> Result<(), String> {
+        debug_assert_eq!(
+            values.len(),
+            self.bounds.len(),
+            "never happens: the partition values match the partition spec"
+        );
+        for (index, value) in values.iter().enumerate() {
+            match value {
+                None => self.contains_null[index] = true,
+                Some(value) => {
+                    // void transform の値は常に NULL であるため、contains_null を真にする
+                    if *value == PartitionValue::Void {
+                        self.contains_null[index] = true;
+                    }
+                    let bounds = &mut self.bounds[index];
+                    *bounds = Some(match bounds.take() {
+                        None => (value.clone(), value.clone()),
+                        Some((minimum, maximum)) => {
+                            let mixed = || {
+                                format!("iceberg manifest mixes partition value types: path={path}")
+                            };
+                            let minimum = minimum.minimum(value.clone()).ok_or_else(mixed)?;
+                            let maximum = maximum.maximum(value.clone()).ok_or_else(mixed)?;
+                            (minimum, maximum)
+                        }
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// フィールドごとの要約にする。
+    fn into_summaries(self) -> Vec<PartitionFieldSummary> {
+        self.bounds
+            .into_iter()
+            .zip(self.contains_null)
+            .map(|(bounds, contains_null)| {
+                PartitionFieldSummary::new(
+                    contains_null,
+                    bounds.and_then(|(minimum, maximum)| PartitionBounds::new(minimum, maximum)),
+                )
+            })
+            .collect()
+    }
+}
+
+/// パーティションキーから、manifest に書くパーティション値を求める。
+///
+/// 戻り値は partition spec のフィールドの並び順であり、フィールドの数と同じ数だけ並ぶ。
+/// transform とキーの種類が合わない場合と、コンポーネントの数がフィールドの数と違う場合は
+/// `None` を返す。時間 transform と bucket transform は `int`、Int64 の identity transform は
+/// `long`、String の identity transform は `string`、void transform は null になる。
+fn data_partition_values(
+    partition: &schema::PartitionLayout,
+    key: &PartitionKey,
+) -> Option<Vec<DataPartitionValue>> {
+    let components = key.components();
+    if components.len() != partition.fields().len() {
+        return None;
+    }
+    components
+        .iter()
+        .zip(partition.fields())
+        .map(|(component, field)| data_partition_value(field, component))
+        .collect()
+}
+
+/// パーティションのフィールド 1 つ分の、manifest に書く値を求める。
+fn data_partition_value(
+    field: &schema::PartitionField,
+    component: &PartitionComponent,
+) -> Option<DataPartitionValue> {
+    // NULL の行は transform を適用しないため、NULL パーティションを取り得る transform だけが
+    // このコンポーネントを持つ。void transform のコンポーネントは常に Void であり、NULL には
+    // ならない
+    if component.is_null() {
+        return field
+            .has_null_partition()
+            .then_some(DataPartitionValue::Null);
+    }
+    let value = match (field.transform, component) {
+        (schema::PartitionTransform::Identity, PartitionComponent::Identity(value)) => {
+            PartitionValue::Long(*value)
+        }
+        (schema::PartitionTransform::Identity, PartitionComponent::StringIdentity(value)) => {
+            PartitionValue::Str(value.clone())
+        }
+        (schema::PartitionTransform::Bucket(buckets), PartitionComponent::Bucket(value)) => {
+            // パスに書かれた値が、spec の bucket の数に収まっていることを確かめる
+            if *value >= buckets {
+                return None;
+            }
+            PartitionValue::Int(i64::from(*value))
+        }
+        (schema::PartitionTransform::Void, PartitionComponent::Void) => PartitionValue::Void,
+        (transform, PartitionComponent::TimeWindow(partition_start_ms)) if transform.is_time() => {
+            let partition_start_ms = i64::try_from(*partition_start_ms).ok()?;
+            PartitionValue::Int(transform.time_value(partition_start_ms)?)
+        }
+        _ => return None,
+    };
+    // パスから作った値の型が partition spec の型と合わなければ拒否する。Int64 の identity
+    // transform のテーブルに String のパスが混ざるなど、パーティションの種類を変えた
+    // ストアを、型を取り違えたまま公開しないためである
+    (value.kind() == field.value_kind()).then_some(DataPartitionValue::Value(value))
+}
+
+/// 削除ベクターが属するパーティションの値を求める。
+///
+/// 削除ベクターは、参照するデータファイルと同じパーティションに属する。参照先のパスから
+/// パーティションキーを復元できる場合は、それを transform に通す。パスから復元できない
+/// 古い記録だけ、記録してあるパーティションの開始時刻を時間 transform に通す。
+/// 参照先が NULL のパーティションにある場合、戻り値は [`DataPartitionValue::Null`] である。
+fn delete_partition_values(
+    input: &SnapshotInput<'_>,
+    file: &DeleteFileInput<'_>,
+) -> Result<(usize, Vec<DataPartitionValue>), String> {
+    let relative = file
+        .referenced_data_file
+        .strip_prefix(input.store_path)
+        .and_then(|path| path.strip_prefix('/'))
+        .unwrap_or(file.referenced_data_file);
+    // 参照するデータファイルのパスから、そのファイルが使った spec ID とパーティションの値を
+    // 復元する。削除ベクターは、参照するデータファイルと同じ spec の manifest に載せる
+    if let Some(parsed) = parse_segment_path(relative) {
+        let spec_id = usize::try_from(parsed.partition.spec_id()).map_err(|_| {
+            format!(
+                "cannot determine the partition of the iceberg deletion vector: path={}",
+                file.relative_path
+            )
+        })?;
+        if let Some(spec) = input.partitions.get(spec_id)
+            && let Some(values) = data_partition_values(spec, &parsed.partition)
+        {
+            return Ok((spec_id, values));
+        }
+    }
+    // パスから復元できない古い記録は、現在の spec が時間 transform 1 フィールドのときだけ、
+    // 記録してある開始時刻から値を求められる
+    let default_spec_id = usize::try_from(input.default_spec_id)
+        .map_err(|_| String::from("invalid iceberg default partition spec id"))?;
+    if let Some(field) = input
+        .partitions
+        .get(default_spec_id)
+        .and_then(|spec| spec.single())
+        && field.transform.is_time()
+        && let Some(value) = field.transform.time_value(file.partition_start_ms)
+    {
+        return Ok((
+            default_spec_id,
+            alloc::vec![DataPartitionValue::Value(PartitionValue::Int(value))],
+        ));
+    }
+    Err(format!(
+        "cannot determine the partition of the iceberg deletion vector: path={}",
+        file.relative_path
+    ))
 }
 
 /// 生きているファイルの行 ID を割り当て、次に使える行 ID を返す。
@@ -780,6 +1152,24 @@ mod tests {
     use alloc::vec;
     use alloc::vec::Vec;
 
+    /// 単一フィールドの manifest list の要約から、値の範囲を取り出す。
+    pub(super) fn first_bounds(
+        entry: &crate::iceberg::ManifestListEntryOwned,
+    ) -> Option<&crate::iceberg::manifest::PartitionBounds> {
+        entry
+            .partition_summaries
+            .first()
+            .and_then(crate::iceberg::manifest::PartitionFieldSummary::bounds)
+    }
+
+    /// 単一フィールドの manifest list の要約が、NULL のパーティションを含むかどうかを返す。
+    pub(super) fn first_contains_null(entry: &crate::iceberg::ManifestListEntryOwned) -> bool {
+        entry
+            .partition_summaries
+            .first()
+            .is_some_and(crate::iceberg::manifest::PartitionFieldSummary::contains_null)
+    }
+
     /// テストで使うスキーマ。
     fn fields() -> Vec<Field> {
         vec![
@@ -812,18 +1202,8 @@ mod tests {
     fn build_snapshot_assigns_row_ids_to_added_files() {
         let sync = [[0x33_u8; 16]; 2];
         let files = [
-            file(
-                "tables/events/partition_ms=3600000/partition_start_ms=0/000000.parquet",
-                2,
-                None,
-                false,
-            ),
-            file(
-                "tables/events/partition_ms=3600000/partition_start_ms=0/000001.parquet",
-                3,
-                None,
-                false,
-            ),
+            file("tables/events/p/0/000000.parquet", 2, None, false),
+            file("tables/events/p/0/000001.parquet", 3, None, false),
         ];
         let artifacts = build_snapshot(&SnapshotInput {
             store_path: "opfs://ake",
@@ -835,6 +1215,10 @@ mod tests {
             timestamp_ms: 1_700_000_000_000,
             fields: &fields(),
             operation: Operation::Append,
+            partitions: &[crate::iceberg::schema::PartitionLayout::time(
+                crate::iceberg::schema::PartitionTransform::Hour,
+            )],
+            default_spec_id: 0,
             next_row_id: 0,
             files: &files,
             replaced: super::FileTotals::default(),
@@ -930,8 +1314,8 @@ mod tests {
     #[test]
     fn build_snapshot_delete_keeps_live_lineage_and_counts_deleted_files() {
         let sync = [[0x33_u8; 16]; 2];
-        let live = "tables/events/partition_ms=3600000/partition_start_ms=0/000000.parquet";
-        let removed = "tables/events/partition_ms=3600000/partition_start_ms=0/000001.parquet";
+        let live = "tables/events/p/0/000000.parquet";
+        let removed = "tables/events/p/0/000001.parquet";
         let origin = FileOrigin {
             snapshot_id: 100,
             sequence_number: 1,
@@ -951,6 +1335,10 @@ mod tests {
             timestamp_ms: 1_700_000_000_001,
             fields: &fields(),
             operation: Operation::Delete,
+            partitions: &[crate::iceberg::schema::PartitionLayout::time(
+                crate::iceberg::schema::PartitionTransform::Hour,
+            )],
+            default_spec_id: 0,
             next_row_id: 5,
             files: &files,
             replaced: super::FileTotals::default(),
@@ -1010,7 +1398,7 @@ mod tests {
             first_row_id: Some(0),
         };
         let files = [file(
-            "tables/events/partition_ms=3600000/partition_start_ms=0/000000.parquet",
+            "tables/events/p/0/000000.parquet",
             2,
             Some(origin),
             false,
@@ -1025,6 +1413,10 @@ mod tests {
             timestamp_ms: 1_700_000_000_001,
             fields: &fields(),
             operation: Operation::Delete,
+            partitions: &[crate::iceberg::schema::PartitionLayout::time(
+                crate::iceberg::schema::PartitionTransform::Hour,
+            )],
+            default_spec_id: 0,
             next_row_id: 2,
             files: &files,
             replaced: super::FileTotals::default(),
@@ -1057,6 +1449,10 @@ mod tests {
             timestamp_ms: 1_700_000_000_000,
             fields: &fields(),
             operation: Operation::Append,
+            partitions: &[crate::iceberg::schema::PartitionLayout::time(
+                crate::iceberg::schema::PartitionTransform::Hour,
+            )],
+            default_spec_id: 0,
             next_row_id: 0,
             files: &files,
             replaced: super::FileTotals::default(),
@@ -1079,7 +1475,7 @@ mod tests {
     fn build_snapshot_allows_files_without_statistics() {
         let sync = [[0x33_u8; 16]; 2];
         let files = [SnapshotFile {
-            relative_path: "tables/events/partition_ms=3600000/partition_start_ms=0/000000.parquet",
+            relative_path: "tables/events/p/0/000000.parquet",
             size_in_bytes: 10,
             record_count: 1,
             origin: None,
@@ -1098,6 +1494,10 @@ mod tests {
             timestamp_ms: 1_700_000_000_000,
             fields: &fields(),
             operation: Operation::Append,
+            partitions: &[crate::iceberg::schema::PartitionLayout::time(
+                crate::iceberg::schema::PartitionTransform::Hour,
+            )],
+            default_spec_id: 0,
             next_row_id: 0,
             files: &files,
             replaced: super::FileTotals::default(),
@@ -1122,7 +1522,7 @@ mod tests {
             first_row_id: Some(0),
         };
         let files = [file(
-            "tables/events/partition_ms=3600000/partition_start_ms=0/000000.parquet",
+            "tables/events/p/0/000000.parquet",
             2,
             Some(origin),
             true,
@@ -1137,6 +1537,10 @@ mod tests {
             timestamp_ms: 1_700_000_000_001,
             fields: &fields(),
             operation: Operation::Append,
+            partitions: &[crate::iceberg::schema::PartitionLayout::time(
+                crate::iceberg::schema::PartitionTransform::Hour,
+            )],
+            default_spec_id: 0,
             next_row_id: 2,
             files: &files,
             replaced: super::FileTotals::default(),
@@ -1158,9 +1562,8 @@ mod tests {
     #[test]
     fn build_snapshot_replace_writes_deleted_entries_and_keeps_outputs() {
         let sync = [[0x33_u8; 16]; 2];
-        let removed_path = "tables/events/partition_ms=3600000/partition_start_ms=0/000000.parquet";
-        let output_path =
-            "tables/events/partition_ms=3600000/partition_start_ms=0/000000-000001.parquet";
+        let removed_path = "tables/events/p/0/000000.parquet";
+        let output_path = "tables/events/p/0/000000-000001.parquet";
         let origin = FileOrigin {
             snapshot_id: 100,
             sequence_number: 1,
@@ -1180,6 +1583,10 @@ mod tests {
             timestamp_ms: 1_700_000_000_001,
             fields: &fields(),
             operation: Operation::Replace,
+            partitions: &[crate::iceberg::schema::PartitionLayout::time(
+                crate::iceberg::schema::PartitionTransform::Hour,
+            )],
+            default_spec_id: 0,
             next_row_id: 2,
             files: &files,
             replaced: super::FileTotals {
@@ -1214,9 +1621,8 @@ mod tests {
     #[test]
     fn build_snapshot_replace_accepts_delete_files() {
         let sync = [[0x33_u8; 16]; 2];
-        let removed_path = "tables/events/partition_ms=3600000/partition_start_ms=0/000000.parquet";
-        let output_path =
-            "tables/events/partition_ms=3600000/partition_start_ms=0/000000-000001.parquet";
+        let removed_path = "tables/events/p/0/000000.parquet";
+        let output_path = "tables/events/p/0/000000-000001.parquet";
         let origin = FileOrigin {
             snapshot_id: 100,
             sequence_number: 1,
@@ -1246,6 +1652,10 @@ mod tests {
             timestamp_ms: 1_700_000_000_001,
             fields: &fields(),
             operation: Operation::Replace,
+            partitions: &[crate::iceberg::schema::PartitionLayout::time(
+                crate::iceberg::schema::PartitionTransform::Hour,
+            )],
+            default_spec_id: 0,
             next_row_id: 2,
             files: &files,
             replaced: super::FileTotals {
@@ -1275,10 +1685,10 @@ mod tests {
     #[test]
     fn build_snapshot_delete_summary_counts_position_deletes() {
         let sync = [[0x33_u8; 16]; 2];
-        let live = "tables/events/partition_ms=3600000/partition_start_ms=0/000000.parquet";
+        let live = "tables/events/p/0/000000.parquet";
         // 仕様は 1 つのデータファイルにつき削除ベクターを 1 つだけ許すため、
         // 引き継ぐ削除ベクターは別のデータファイルを参照する
-        let other = "tables/events/partition_ms=3600000/partition_start_ms=0/000001.parquet";
+        let other = "tables/events/p/0/000001.parquet";
         let origin = FileOrigin {
             snapshot_id: 100,
             sequence_number: 1,
@@ -1324,6 +1734,10 @@ mod tests {
             timestamp_ms: 1_700_000_000_001,
             fields: &fields(),
             operation: Operation::Delete,
+            partitions: &[crate::iceberg::schema::PartitionLayout::time(
+                crate::iceberg::schema::PartitionTransform::Hour,
+            )],
+            default_spec_id: 0,
             next_row_id: 3,
             files: &files,
             replaced: super::FileTotals::default(),
@@ -1384,7 +1798,7 @@ mod lineage_rewrite_tests {
     #[test]
     fn rewritten_file_keeps_next_row_id_and_added_rows() {
         let sync = [[0x44_u8; 16]; 2];
-        let path = "tables/events/partition_ms=3600000/partition_start_ms=0/000000-000001.parquet";
+        let path = "tables/events/p/0/000000-000001.parquet";
         let files = [SnapshotFile {
             relative_path: path,
             size_in_bytes: 20,
@@ -1409,6 +1823,10 @@ mod lineage_rewrite_tests {
             timestamp_ms: 1_700_000_000_002,
             fields: &fields(),
             operation: Operation::Replace,
+            partitions: &[crate::iceberg::schema::PartitionLayout::time(
+                crate::iceberg::schema::PartitionTransform::Hour,
+            )],
+            default_spec_id: 0,
             next_row_id: 2,
             files: &files,
             replaced: FileTotals {
@@ -1457,10 +1875,14 @@ mod lineage_rewrite_tests {
 }
 #[cfg(test)]
 mod deletion_snapshot_tests {
+    use super::tests::{first_bounds, first_contains_null};
     use super::{
-        DeleteFileInput, FileOrigin, Operation, SnapshotFile, SnapshotInput, build_snapshot,
+        DeleteFileInput, FileOrigin, Operation, SnapshotArtifacts, SnapshotFile, SnapshotInput,
+        build_snapshot,
     };
+    use crate::iceberg::manifest::PartitionValueKind;
     use crate::parquet::schema::{DataType, Field};
+    use alloc::string::String;
     use alloc::vec;
     use alloc::vec::Vec;
 
@@ -1468,11 +1890,30 @@ mod deletion_snapshot_tests {
         vec![Field::new("id", DataType::Int64)]
     }
 
+    /// テストで使うファイル。
+    fn file(
+        relative_path: &str,
+        record_count: i64,
+        origin: Option<FileOrigin>,
+        deleted: bool,
+    ) -> SnapshotFile<'_> {
+        SnapshotFile {
+            relative_path,
+            size_in_bytes: record_count * 10,
+            record_count,
+            origin,
+            deleted,
+            statistics: None,
+            split_offsets: None,
+            rewritten: false,
+        }
+    }
+
     /// 削除ベクターだけの delete スナップショットを組み立てられる。
     #[test]
     fn delete_snapshot_writes_delete_manifest() {
         let sync = [[0x66_u8; 16]; 2];
-        let data_file = "tables/events/partition_ms=3600000/partition_start_ms=0/000000.parquet";
+        let data_file = "tables/events/p/0/000000.parquet";
         let files = [SnapshotFile {
             relative_path: data_file,
             size_in_bytes: 20,
@@ -1507,6 +1948,10 @@ mod deletion_snapshot_tests {
             timestamp_ms: 1_700_000_000_002,
             fields: &fields(),
             operation: Operation::Delete,
+            partitions: &[crate::iceberg::schema::PartitionLayout::time(
+                crate::iceberg::schema::PartitionTransform::Hour,
+            )],
+            default_spec_id: 0,
             next_row_id: 2,
             files: &files,
             replaced: super::FileTotals::default(),
@@ -1525,5 +1970,1245 @@ mod deletion_snapshot_tests {
             )
         );
         assert!(!artifacts.delete_manifest.is_empty());
+    }
+
+    /// identity transform のスナップショットは、partition spec と long の境界を持つ。
+    #[test]
+    fn build_snapshot_writes_an_identity_partition_spec() {
+        let sync = [[0x33_u8; 16]; 2];
+        let fields = [
+            Field::new("id", DataType::Int32),
+            Field::new("kind", DataType::Int64),
+        ];
+        let files = [
+            file(
+                "tables/events/p/i64_ffffffffffffffff/000000.parquet",
+                2,
+                None,
+                false,
+            ),
+            file(
+                "tables/events/p/i64_0000000000000002/000000.parquet",
+                3,
+                None,
+                false,
+            ),
+        ];
+        let artifacts = build_snapshot(&SnapshotInput {
+            store_path: "opfs://ake",
+            table: "events",
+            table_uuid: "00000000-0000-4000-8000-000000000000",
+            snapshot_id: 100,
+            parent_snapshot_id: None,
+            version: 1,
+            timestamp_ms: 1_700_000_000_000,
+            fields: &fields,
+            operation: Operation::Append,
+            partitions: &[crate::iceberg::schema::PartitionLayout::identity(2)],
+            default_spec_id: 0,
+            next_row_id: 0,
+            files: &files,
+            replaced: super::FileTotals::default(),
+            delete_files: &[],
+            history: &[],
+            metadata_log: &[],
+            previous_manifests: &[],
+            properties: &[],
+            sync_markers: sync,
+        })
+        .expect("identity transform のスナップショットを作れる");
+
+        // metadata.json の partition spec は、ソースの field ID と identity transform になる
+        let json = ::nojson::RawJson::parse(
+            core::str::from_utf8(&artifacts.metadata).expect("UTF-8 である"),
+        )
+        .expect("metadata は JSON である");
+        let partition_specs: Vec<::nojson::RawJsonValue<'_, '_>> = json
+            .value()
+            .to_member("partition-specs")
+            .expect("partition-specs がある")
+            .required()
+            .expect("partition-specs は必須である")
+            .try_into()
+            .expect("配列である");
+        let partition_fields: Vec<::nojson::RawJsonValue<'_, '_>> = partition_specs[0]
+            .to_member("fields")
+            .expect("fields がある")
+            .required()
+            .expect("fields は必須である")
+            .try_into()
+            .expect("配列である");
+        let source_id: i64 = partition_fields[0]
+            .to_member("source-id")
+            .expect("source-id がある")
+            .required()
+            .expect("source-id は必須である")
+            .try_into()
+            .expect("整数である");
+        let transform: String = partition_fields[0]
+            .to_member("transform")
+            .expect("transform がある")
+            .required()
+            .expect("transform は必須である")
+            .try_into()
+            .expect("文字列である");
+        let name: String = partition_fields[0]
+            .to_member("name")
+            .expect("name がある")
+            .required()
+            .expect("name は必須である")
+            .try_into()
+            .expect("文字列である");
+        assert_eq!(
+            (source_id, transform.as_str(), name.as_str()),
+            (2, "identity", "_ake_partition_1000")
+        );
+
+        // manifest list の境界は、identity transform の 8 バイトの long になる
+        let bounds = first_bounds(&artifacts.manifest_entries[0])
+            .cloned()
+            .expect("パーティションの境界がある");
+        assert_eq!(bounds.minimum_i64(), Some(-1));
+        assert_eq!(bounds.maximum_i64(), Some(2));
+        assert_eq!(
+            bounds.kind(),
+            crate::iceberg::manifest::PartitionValueKind::Long,
+            "8 バイトの long の境界ではない"
+        );
+    }
+
+    /// 複数フィールドの spec のスナップショットは、フィールドごとの partition spec・値・
+    /// 要約を持つ。
+    #[test]
+    fn build_snapshot_writes_a_composite_partition_spec() {
+        let sync = [[0x33_u8; 16]; 2];
+        let fields = [
+            Field::new("id", DataType::Int32),
+            Field::new("kind", DataType::String),
+        ];
+        // 時間 transform のコンポーネントと、String の identity transform のコンポーネントを
+        // `.` で結合した保存パスである
+        let files = [
+            file("tables/events/p/t0.s_YQ/000000.parquet", 2, None, false),
+            file(
+                "tables/events/p/t3600000.s_YQ/000000.parquet",
+                3,
+                None,
+                false,
+            ),
+            file("tables/events/p/t0.s_Yg/000000.parquet", 1, None, false),
+        ];
+        let partition = crate::iceberg::schema::PartitionLayout::new(vec![
+            crate::iceberg::schema::PartitionField::time(
+                crate::iceberg::schema::PartitionTransform::Hour,
+            ),
+            crate::iceberg::schema::PartitionField::string_identity(2),
+        ]);
+        let artifacts = build_snapshot(&SnapshotInput {
+            store_path: "opfs://ake",
+            table: "events",
+            table_uuid: "00000000-0000-4000-8000-000000000000",
+            snapshot_id: 300,
+            parent_snapshot_id: None,
+            version: 1,
+            timestamp_ms: 1_700_000_000_000,
+            fields: &fields,
+            operation: Operation::Append,
+            partitions: &[partition],
+            default_spec_id: 0,
+            next_row_id: 0,
+            files: &files,
+            replaced: super::FileTotals::default(),
+            delete_files: &[],
+            history: &[],
+            metadata_log: &[],
+            previous_manifests: &[],
+            properties: &[],
+            sync_markers: sync,
+        })
+        .expect("複数フィールドのスナップショットを作れる");
+
+        // metadata.json の partition spec は、2 つのフィールドを field-id 1000 から並べる
+        let json =
+            ::nojson::RawJson::parse(core::str::from_utf8(&artifacts.metadata).expect("UTF-8"))
+                .expect("metadata.json は JSON である");
+        let partition_specs: Vec<::nojson::RawJsonValue<'_, '_>> = json
+            .value()
+            .to_member("partition-specs")
+            .expect("partition-specs がある")
+            .required()
+            .expect("partition-specs は必須である")
+            .try_into()
+            .expect("配列である");
+        let spec_fields: Vec<::nojson::RawJsonValue<'_, '_>> = partition_specs[0]
+            .to_member("fields")
+            .expect("fields がある")
+            .required()
+            .expect("fields は必須である")
+            .try_into()
+            .expect("配列である");
+        assert_eq!(
+            spec_fields.len(),
+            2,
+            "partition spec が 2 フィールドではない"
+        );
+        let names: Vec<String> = spec_fields
+            .iter()
+            .map(|field| {
+                field
+                    .to_member("name")
+                    .expect("name がある")
+                    .required()
+                    .expect("name は必須である")
+                    .try_into()
+                    .expect("文字列である")
+            })
+            .collect();
+        assert_eq!(
+            names,
+            vec![
+                String::from("_ake_partition_1000"),
+                String::from("_ake_partition_1001")
+            ]
+        );
+        let field_ids: Vec<i64> = spec_fields
+            .iter()
+            .map(|field| {
+                field
+                    .to_member("field-id")
+                    .expect("field-id がある")
+                    .required()
+                    .expect("field-id は必須である")
+                    .try_into()
+                    .expect("数値である")
+            })
+            .collect();
+        assert_eq!(field_ids, vec![1000, 1001]);
+        // 最後の partition field ID は、フィールドの数から決まる
+        let last_partition_id: i64 = json
+            .value()
+            .to_member("last-partition-id")
+            .expect("last-partition-id がある")
+            .required()
+            .expect("last-partition-id は必須である")
+            .try_into()
+            .expect("数値である");
+        assert_eq!(last_partition_id, 1001);
+
+        // manifest list の要約は、フィールドの並び順に 2 つ並ぶ
+        let entry = &artifacts.manifest_entries[0];
+        assert_eq!(entry.partition_summaries.len(), 2);
+        let time_bounds = entry.partition_summaries[0]
+            .bounds()
+            .expect("時間 transform の境界がある");
+        // 時間 transform の値は、開始時刻を hour にしたものである
+        assert_eq!(
+            (time_bounds.minimum_i64(), time_bounds.maximum_i64()),
+            (Some(0), Some(1))
+        );
+        let kind_bounds = entry.partition_summaries[1]
+            .bounds()
+            .expect("identity transform の境界がある");
+        assert_eq!(kind_bounds.minimum_string(), Some("a"));
+        assert_eq!(kind_bounds.maximum_string(), Some("b"));
+        assert!(!entry.partition_summaries[0].contains_null());
+        assert!(!entry.partition_summaries[1].contains_null());
+
+        // manifest の partition のタプルは、2 つのフィールドを持つ record になる
+        const TIME_FIELD: &[u8] = br#""name":"_ake_partition_1000","type":"int","field-id":1000"#;
+        const KIND_FIELD: &[u8] =
+            br#""name":"_ake_partition_1001","type":["null","string"],"default":null,"field-id":1001"#;
+        for field in [TIME_FIELD, KIND_FIELD] {
+            assert!(
+                artifacts
+                    .manifest
+                    .windows(field.len())
+                    .any(|window| window == field),
+                "manifest の partition のフィールドが違う"
+            );
+        }
+    }
+
+    /// String の identity transform のスナップショットは、string の値と境界を持つ。
+    #[test]
+    fn build_snapshot_writes_a_string_identity_partition_spec() {
+        let sync = [[0x33_u8; 16]; 2];
+        let fields = [
+            Field::new("id", DataType::Int32),
+            Field::new("kind", DataType::String),
+        ];
+        // 空文字列と Unicode の値を含む。境界は UTF-8 のバイト列の順で決まる
+        let files = [
+            file("tables/events/p/s_44GC/000000.parquet", 2, None, false),
+            file("tables/events/p/s_/000000.parquet", 1, None, false),
+            file("tables/events/p/s_YWJj/000000.parquet", 3, None, false),
+        ];
+        let artifacts = build_snapshot(&SnapshotInput {
+            store_path: "opfs://ake",
+            table: "events",
+            table_uuid: "00000000-0000-4000-8000-000000000000",
+            snapshot_id: 100,
+            parent_snapshot_id: None,
+            version: 1,
+            timestamp_ms: 1_700_000_000_000,
+            fields: &fields,
+            operation: Operation::Append,
+            partitions: &[crate::iceberg::schema::PartitionLayout::string_identity(2)],
+            default_spec_id: 0,
+            next_row_id: 0,
+            files: &files,
+            replaced: super::FileTotals::default(),
+            delete_files: &[],
+            history: &[],
+            metadata_log: &[],
+            previous_manifests: &[],
+            properties: &[],
+            sync_markers: sync,
+        })
+        .expect("String の identity transform のスナップショットを作れる");
+
+        assert_partition_transform(&artifacts.metadata, (2, "identity", "_ake_partition_1000"));
+
+        // manifest の partition フィールドの Avro の型は string になる。manifest は Avro の
+        // バイナリを含むため、ヘッダーのスキーマのバイト列を探して確かめる
+        const PARTITION_FIELD: &[u8] =
+            br#""name":"_ake_partition_1000","type":["null","string"],"default":null,"field-id":1000"#;
+        assert!(
+            artifacts
+                .manifest
+                .windows(PARTITION_FIELD.len())
+                .any(|window| window == PARTITION_FIELD),
+            "manifest の partition が string ではない"
+        );
+
+        // manifest list の境界は、UTF-8 のバイト列になる。最小値は空文字列である
+        let bounds = first_bounds(&artifacts.manifest_entries[0])
+            .cloned()
+            .expect("パーティションの境界がある");
+        assert_eq!(bounds.kind(), PartitionValueKind::String);
+        assert_eq!(bounds.minimum_string(), Some(""));
+        assert_eq!(bounds.maximum_string(), Some("あ"));
+        assert_eq!(bounds.minimum_i64(), None);
+        assert_eq!(bounds.maximum_i64(), None);
+    }
+
+    /// partition spec の型とパスの型が違うファイルは拒否する。
+    #[test]
+    fn build_snapshot_rejects_a_partition_value_type_that_does_not_match_the_spec() {
+        let sync = [[0x33_u8; 16]; 2];
+        let fields = [
+            Field::new("id", DataType::Int32),
+            Field::new("kind", DataType::String),
+        ];
+        // String の identity transform のテーブルに、Int64 の identity transform のパスを
+        // 混ぜると、manifest の partition の型と値が食い違う
+        let files = [file(
+            "tables/events/p/i64_0000000000000001/000000.parquet",
+            1,
+            None,
+            false,
+        )];
+        let error = build_snapshot(&SnapshotInput {
+            store_path: "opfs://ake",
+            table: "events",
+            table_uuid: "00000000-0000-4000-8000-000000000000",
+            snapshot_id: 100,
+            parent_snapshot_id: None,
+            version: 1,
+            timestamp_ms: 1_700_000_000_000,
+            fields: &fields,
+            operation: Operation::Append,
+            partitions: &[crate::iceberg::schema::PartitionLayout::string_identity(2)],
+            default_spec_id: 0,
+            next_row_id: 0,
+            files: &files,
+            replaced: super::FileTotals::default(),
+            delete_files: &[],
+            history: &[],
+            metadata_log: &[],
+            previous_manifests: &[],
+            properties: &[],
+            sync_markers: sync,
+        })
+        .expect_err("型の違うパスを受け付けた");
+        assert!(
+            error.contains("does not match the partition spec"),
+            "予期しないエラー: {error}"
+        );
+    }
+
+    /// パーティションの種類が spec と違うファイルは拒否する。
+    #[test]
+    fn build_snapshot_rejects_a_partition_key_that_does_not_match_the_spec() {
+        let sync = [[0x33_u8; 16]; 2];
+        let files = [file("tables/events/p/0/000000.parquet", 1, None, false)];
+        let error = build_snapshot(&SnapshotInput {
+            store_path: "opfs://ake",
+            table: "events",
+            table_uuid: "00000000-0000-4000-8000-000000000000",
+            snapshot_id: 100,
+            parent_snapshot_id: None,
+            version: 1,
+            timestamp_ms: 1_700_000_000_000,
+            fields: &[
+                Field::new("id", DataType::Int32),
+                Field::new("kind", DataType::Int64),
+            ],
+            operation: Operation::Append,
+            partitions: &[crate::iceberg::schema::PartitionLayout::identity(2)],
+            default_spec_id: 0,
+            next_row_id: 0,
+            files: &files,
+            replaced: super::FileTotals::default(),
+            delete_files: &[],
+            history: &[],
+            metadata_log: &[],
+            previous_manifests: &[],
+            properties: &[],
+            sync_markers: sync,
+        })
+        .expect_err("時間のパーティションは identity transform では使えない");
+        assert!(
+            error.starts_with("iceberg partition key does not match the partition spec"),
+            "実際のエラー: {error}"
+        );
+    }
+
+    /// bucket transform のスナップショットは、int の partition spec と 4 バイトの境界を持つ。
+    #[test]
+    fn build_snapshot_writes_a_bucket_partition_spec() {
+        let sync = [[0x33_u8; 16]; 2];
+        let fields = [
+            Field::new("id", DataType::Int32),
+            Field::new("kind", DataType::Int64),
+        ];
+        let files = [
+            file("tables/events/p/bucket_3/000000.parquet", 2, None, false),
+            file("tables/events/p/bucket_9/000000.parquet", 3, None, false),
+        ];
+        let artifacts = build_snapshot(&SnapshotInput {
+            store_path: "opfs://ake",
+            table: "events",
+            table_uuid: "00000000-0000-4000-8000-000000000000",
+            snapshot_id: 100,
+            parent_snapshot_id: None,
+            version: 1,
+            timestamp_ms: 1_700_000_000_000,
+            fields: &fields,
+            operation: Operation::Append,
+            partitions: &[crate::iceberg::schema::PartitionLayout::bucket(2, 16)],
+            default_spec_id: 0,
+            next_row_id: 0,
+            files: &files,
+            replaced: super::FileTotals::default(),
+            delete_files: &[],
+            history: &[],
+            metadata_log: &[],
+            previous_manifests: &[],
+            properties: &[],
+            sync_markers: sync,
+        })
+        .expect("bucket transform のスナップショットを作れる");
+
+        let bounds = first_bounds(&artifacts.manifest_entries[0])
+            .cloned()
+            .expect("パーティションの境界がある");
+        assert_eq!(
+            (bounds.minimum_i64(), bounds.maximum_i64()),
+            (Some(3), Some(9))
+        );
+        assert_eq!(
+            bounds.kind(),
+            crate::iceberg::manifest::PartitionValueKind::Int,
+            "4 バイトの int の境界ではない"
+        );
+        assert_partition_transform(
+            &artifacts.metadata,
+            (2, "bucket[16]", "_ake_partition_1000"),
+        );
+    }
+
+    /// void transform のスナップショットは、境界を持たず contains_null を真にする。
+    #[test]
+    fn build_snapshot_writes_a_void_partition_spec() {
+        let sync = [[0x33_u8; 16]; 2];
+        let fields = [
+            Field::new("id", DataType::Int32),
+            Field::new("kind", DataType::Int64),
+        ];
+        let files = [
+            file("tables/events/p/void/000000.parquet", 2, None, false),
+            file("tables/events/p/void/000001.parquet", 3, None, false),
+        ];
+        let artifacts = build_snapshot(&SnapshotInput {
+            store_path: "opfs://ake",
+            table: "events",
+            table_uuid: "00000000-0000-4000-8000-000000000000",
+            snapshot_id: 100,
+            parent_snapshot_id: None,
+            version: 1,
+            timestamp_ms: 1_700_000_000_000,
+            fields: &fields,
+            operation: Operation::Append,
+            partitions: &[crate::iceberg::schema::PartitionLayout::void(2)],
+            default_spec_id: 0,
+            next_row_id: 0,
+            files: &files,
+            replaced: super::FileTotals::default(),
+            delete_files: &[],
+            history: &[],
+            metadata_log: &[],
+            previous_manifests: &[],
+            properties: &[],
+            sync_markers: sync,
+        })
+        .expect("void transform のスナップショットを作れる");
+
+        let bounds = first_bounds(&artifacts.manifest_entries[0])
+            .cloned()
+            .expect("パーティションの要約がある");
+        assert_eq!(
+            bounds.kind(),
+            crate::iceberg::manifest::PartitionValueKind::Void,
+            "null の要約ではない"
+        );
+        assert_partition_transform(&artifacts.metadata, (2, "void", "_ake_partition_1000"));
+    }
+
+    /// NULL のパーティションを含むスナップショットは、contains_null を真にし、境界は
+    /// NULL でないパーティションの値だけで求める。
+    #[test]
+    fn build_snapshot_writes_a_null_partition_summary() {
+        let sync = [[0x33_u8; 16]; 2];
+        let fields = [
+            Field::new("id", DataType::Int32),
+            Field::nullable("kind", DataType::Int64),
+        ];
+        let files = [
+            file(
+                "tables/events/p/i64_ffffffffffffffff/000000.parquet",
+                2,
+                None,
+                false,
+            ),
+            file("tables/events/p/null/000000.parquet", 3, None, false),
+            file(
+                "tables/events/p/i64_0000000000000005/000000.parquet",
+                1,
+                None,
+                false,
+            ),
+        ];
+        let artifacts = build_snapshot(&SnapshotInput {
+            store_path: "opfs://ake",
+            table: "events",
+            table_uuid: "00000000-0000-4000-8000-000000000000",
+            snapshot_id: 100,
+            parent_snapshot_id: None,
+            version: 1,
+            timestamp_ms: 1_700_000_000_000,
+            fields: &fields,
+            operation: Operation::Append,
+            partitions: &[crate::iceberg::schema::PartitionLayout::identity(2)],
+            default_spec_id: 0,
+            next_row_id: 0,
+            files: &files,
+            replaced: super::FileTotals::default(),
+            delete_files: &[],
+            history: &[],
+            metadata_log: &[],
+            previous_manifests: &[],
+            properties: &[],
+            sync_markers: sync,
+        })
+        .expect("NULL のパーティションを含むスナップショットを作れる");
+
+        // NULL のパーティションがあるため contains_null は真であり、境界は NULL でない
+        // パーティションの値 (-1 と 5) だけで求める
+        let entry = &artifacts.manifest_entries[0];
+        assert!(first_contains_null(entry), "contains_null が真ではない");
+        let bounds = first_bounds(entry)
+            .cloned()
+            .expect("パーティションの境界がある");
+        assert_eq!(
+            (bounds.minimum_i64(), bounds.maximum_i64()),
+            (Some(-1), Some(5))
+        );
+        assert_eq!(
+            bounds.kind(),
+            crate::iceberg::manifest::PartitionValueKind::Long
+        );
+        // 全行が入るため、追加した行数は NULL のパーティションの行も含む
+        assert_eq!(entry.added_rows, 6);
+        assert_partition_transform(&artifacts.metadata, (2, "identity", "_ake_partition_1000"));
+    }
+
+    /// NULL のパーティションしか無いスナップショットは、境界を持たず contains_null を真にする。
+    #[test]
+    fn build_snapshot_writes_only_null_partitions() {
+        let sync = [[0x33_u8; 16]; 2];
+        let fields = [
+            Field::new("id", DataType::Int32),
+            Field::nullable("kind", DataType::Int64),
+        ];
+        let files = [
+            file("tables/events/p/null/000000.parquet", 2, None, false),
+            file("tables/events/p/null/000001.parquet", 3, None, false),
+        ];
+        let artifacts = build_snapshot(&SnapshotInput {
+            store_path: "opfs://ake",
+            table: "events",
+            table_uuid: "00000000-0000-4000-8000-000000000000",
+            snapshot_id: 100,
+            parent_snapshot_id: None,
+            version: 1,
+            timestamp_ms: 1_700_000_000_000,
+            fields: &fields,
+            operation: Operation::Append,
+            partitions: &[crate::iceberg::schema::PartitionLayout::bucket(2, 16)],
+            default_spec_id: 0,
+            next_row_id: 0,
+            files: &files,
+            replaced: super::FileTotals::default(),
+            delete_files: &[],
+            history: &[],
+            metadata_log: &[],
+            previous_manifests: &[],
+            properties: &[],
+            sync_markers: sync,
+        })
+        .expect("NULL のパーティションだけのスナップショットを作れる");
+
+        let entry = &artifacts.manifest_entries[0];
+        assert!(first_contains_null(entry), "contains_null が真ではない");
+        assert_eq!(
+            first_bounds(entry),
+            None,
+            "NULL のパーティションしか無いのに境界がある"
+        );
+        assert_eq!(entry.added_rows, 5);
+    }
+
+    /// NULL のパーティションが無ければ、contains_null を偽にする。
+    #[test]
+    fn build_snapshot_without_null_partitions_clears_contains_null() {
+        let sync = [[0x33_u8; 16]; 2];
+        let fields = [
+            Field::new("id", DataType::Int32),
+            Field::nullable("kind", DataType::Int64),
+        ];
+        let files = [file(
+            "tables/events/p/i64_0000000000000001/000000.parquet",
+            2,
+            None,
+            false,
+        )];
+        let artifacts = build_snapshot(&SnapshotInput {
+            store_path: "opfs://ake",
+            table: "events",
+            table_uuid: "00000000-0000-4000-8000-000000000000",
+            snapshot_id: 100,
+            parent_snapshot_id: None,
+            version: 1,
+            timestamp_ms: 1_700_000_000_000,
+            fields: &fields,
+            operation: Operation::Append,
+            partitions: &[crate::iceberg::schema::PartitionLayout::identity(2)],
+            default_spec_id: 0,
+            next_row_id: 0,
+            files: &files,
+            replaced: super::FileTotals::default(),
+            delete_files: &[],
+            history: &[],
+            metadata_log: &[],
+            previous_manifests: &[],
+            properties: &[],
+            sync_markers: sync,
+        })
+        .expect("NULL のパーティションを含まないスナップショットを作れる");
+
+        let entry = &artifacts.manifest_entries[0];
+        assert!(
+            !first_contains_null(entry),
+            "contains_null が真になっている"
+        );
+        assert_eq!(
+            first_bounds(entry).map(|bounds| (bounds.minimum_i64(), bounds.maximum_i64())),
+            Some((Some(1), Some(1)))
+        );
+    }
+
+    /// partition spec の履歴を持つスナップショットは、spec ごとに manifest を分けて書き、
+    /// 古い spec のデータファイルをその spec の partition 値のまま公開する。
+    #[test]
+    fn build_snapshot_writes_the_partition_spec_history_and_a_manifest_per_spec() {
+        let sync = [[0x33_u8; 16]; 2];
+        let fields = [
+            Field::new("id", DataType::Int32),
+            Field::new("label", DataType::String),
+        ];
+        // spec 0 は時間 transform、spec 1 は label の identity transform である
+        let hourly = crate::iceberg::schema::PartitionLayout::time(
+            crate::iceberg::schema::PartitionTransform::Hour,
+        );
+        let by_label = crate::iceberg::schema::PartitionLayout::string_identity(2);
+        let files = [
+            // 旧 spec のデータファイルは、接頭辞の無いパスに残る
+            file("tables/events/p/0/000000.parquet", 2, None, false),
+            // 新 spec のデータファイルは `v1_` の接頭辞を持つ
+            file("tables/events/p/v1_s_YQ/000000.parquet", 3, None, false),
+        ];
+        let artifacts = build_snapshot(&SnapshotInput {
+            store_path: "opfs://ake",
+            table: "events",
+            table_uuid: "00000000-0000-4000-8000-000000000000",
+            snapshot_id: 100,
+            parent_snapshot_id: None,
+            version: 1,
+            timestamp_ms: 1_700_000_000_000,
+            fields: &fields,
+            operation: Operation::Append,
+            partitions: &[hourly, by_label],
+            default_spec_id: 1,
+            next_row_id: 0,
+            files: &files,
+            replaced: super::FileTotals::default(),
+            delete_files: &[],
+            history: &[],
+            metadata_log: &[],
+            previous_manifests: &[],
+            properties: &[],
+            sync_markers: sync,
+        })
+        .expect("spec の履歴を持つスナップショットを作れる");
+
+        // metadata.json の partition-specs は履歴全体であり、spec ID と field ID が
+        // spec ごとにずれない
+        let json =
+            ::nojson::RawJson::parse(core::str::from_utf8(&artifacts.metadata).expect("UTF-8"))
+                .expect("metadata は JSON である");
+        let specs: Vec<::nojson::RawJsonValue<'_, '_>> = json
+            .value()
+            .to_member("partition-specs")
+            .expect("partition-specs がある")
+            .required()
+            .expect("partition-specs は必須である")
+            .try_into()
+            .expect("配列である");
+        assert_eq!(specs.len(), 2, "partition spec の履歴が 2 つではない");
+        let spec_ids: Vec<i64> = specs
+            .iter()
+            .map(|spec| {
+                spec.to_member("spec-id")
+                    .expect("spec-id がある")
+                    .required()
+                    .expect("spec-id は必須である")
+                    .try_into()
+                    .expect("整数である")
+            })
+            .collect();
+        assert_eq!(spec_ids, vec![0, 1]);
+        let field_ids: Vec<Vec<i64>> = specs
+            .iter()
+            .map(|spec| {
+                let fields: Vec<::nojson::RawJsonValue<'_, '_>> = spec
+                    .to_member("fields")
+                    .expect("fields がある")
+                    .required()
+                    .expect("fields は必須である")
+                    .try_into()
+                    .expect("配列である");
+                fields
+                    .iter()
+                    .map(|field| {
+                        field
+                            .to_member("field-id")
+                            .expect("field-id がある")
+                            .required()
+                            .expect("field-id は必須である")
+                            .try_into()
+                            .expect("整数である")
+                    })
+                    .collect()
+            })
+            .collect();
+        assert_eq!(field_ids, vec![vec![1000], vec![1001]]);
+        let default_spec_id: i64 = json
+            .value()
+            .to_member("default-spec-id")
+            .expect("default-spec-id がある")
+            .required()
+            .expect("default-spec-id は必須である")
+            .try_into()
+            .expect("整数である");
+        assert_eq!(default_spec_id, 1);
+        let last_partition_id: i64 = json
+            .value()
+            .to_member("last-partition-id")
+            .expect("last-partition-id がある")
+            .required()
+            .expect("last-partition-id は必須である")
+            .try_into()
+            .expect("整数である");
+        assert_eq!(last_partition_id, 1001);
+
+        // 新しく書いた manifest は spec ごとに 1 つずつである
+        assert_eq!(artifacts.manifests.len(), 2);
+        assert!(artifacts.manifests[0].0.ends_with("-m0-100.avro"));
+        assert!(artifacts.manifests[1].0.ends_with("-m1-100.avro"));
+        // manifest list のエントリーは、それぞれの spec ID と要約を持つ
+        let data_entries: Vec<_> = artifacts
+            .manifest_entries
+            .iter()
+            .filter(|entry| entry.content == 0)
+            .collect();
+        assert_eq!(data_entries.len(), 2);
+        assert_eq!(data_entries[0].partition_spec_id, 0);
+        assert_eq!(data_entries[1].partition_spec_id, 1);
+        // 旧 spec の partition 値は時間 transform の int、新 spec は identity の string
+        assert_eq!(
+            data_entries[0].partition_summaries[0]
+                .bounds()
+                .map(|bounds| (bounds.minimum_i64(), bounds.maximum_i64())),
+            Some((Some(0), Some(0)))
+        );
+        assert_eq!(
+            data_entries[1].partition_summaries[0]
+                .bounds()
+                .and_then(|bounds| bounds.minimum_string().map(String::from)),
+            Some(String::from("a"))
+        );
+        // manifest のヘッダーにも、それぞれの spec ID と field ID が書かれる
+        assert!(
+            artifacts.manifests[0]
+                .1
+                .windows(br#""field-id":1000"#.len())
+                .any(|window| window == br#""field-id":1000"#),
+            "旧 spec の manifest の field ID が違う"
+        );
+        assert!(
+            artifacts.manifests[1]
+                .1
+                .windows(br#""field-id":1001"#.len())
+                .any(|window| window == br#""field-id":1001"#),
+            "新 spec の manifest の field ID が違う"
+        );
+        // 削除 manifest が無い場合、単数形の削除 manifest は空である
+        assert!(artifacts.delete_manifest_path.is_none());
+        assert!(artifacts.delete_manifests.is_empty());
+    }
+
+    /// 履歴の中で同じ spec に戻った場合も、partition field ID と名前を再利用する。
+    ///
+    /// 根拠: Apache Iceberg Table Spec の "Partitioning" 節。partition field ID はテーブル
+    /// 全体で一意であり、同じ partition field (source-id と transform の組) には履歴を通して
+    /// 同じ ID を使う。仕様はバージョン付きだが、将来変更される可能性がある。
+    #[test]
+    fn build_snapshot_reuses_partition_field_ids_across_the_history() {
+        let sync = [[0x33_u8; 16]; 2];
+        let fields = [
+            Field::new("id", DataType::Int32),
+            Field::new("label", DataType::String),
+        ];
+        let hourly = crate::iceberg::schema::PartitionLayout::time(
+            crate::iceberg::schema::PartitionTransform::Hour,
+        );
+        let by_label = crate::iceberg::schema::PartitionLayout::string_identity(2);
+        // spec 0 (hourly) → spec 1 (by_label) → spec 2 (hourly) と戻した履歴
+        let files = [
+            file("tables/events/p/0/000000.parquet", 2, None, false),
+            file("tables/events/p/v1_s_YQ/000000.parquet", 3, None, false),
+            file("tables/events/p/v2_3600000/000000.parquet", 1, None, false),
+        ];
+        let artifacts = build_snapshot(&SnapshotInput {
+            store_path: "opfs://ake",
+            table: "events",
+            table_uuid: "00000000-0000-4000-8000-000000000000",
+            snapshot_id: 100,
+            parent_snapshot_id: None,
+            version: 1,
+            timestamp_ms: 1_700_000_000_000,
+            fields: &fields,
+            operation: Operation::Append,
+            partitions: &[hourly.clone(), by_label, hourly],
+            default_spec_id: 2,
+            next_row_id: 0,
+            files: &files,
+            replaced: super::FileTotals::default(),
+            delete_files: &[],
+            history: &[],
+            metadata_log: &[],
+            previous_manifests: &[],
+            properties: &[],
+            sync_markers: sync,
+        })
+        .expect("spec の履歴を持つスナップショットを作れる");
+
+        let json =
+            ::nojson::RawJson::parse(core::str::from_utf8(&artifacts.metadata).expect("UTF-8"))
+                .expect("metadata は JSON である");
+        let specs: Vec<::nojson::RawJsonValue<'_, '_>> = json
+            .value()
+            .to_member("partition-specs")
+            .expect("partition-specs がある")
+            .required()
+            .expect("partition-specs は必須である")
+            .try_into()
+            .expect("配列である");
+        assert_eq!(specs.len(), 3, "partition spec の履歴が 3 つではない");
+        // spec 0 と spec 2 は同じ layout であり、field ID も名前も同じになる
+        for spec_id in [0, 2] {
+            let spec_fields: Vec<::nojson::RawJsonValue<'_, '_>> = specs[spec_id]
+                .to_member("fields")
+                .expect("fields がある")
+                .required()
+                .expect("fields は必須である")
+                .try_into()
+                .expect("配列である");
+            let field = spec_fields[0];
+            let field_id: i64 = field
+                .to_member("field-id")
+                .expect("field-id がある")
+                .required()
+                .expect("field-id は必須である")
+                .try_into()
+                .expect("整数である");
+            let name: String = field
+                .to_member("name")
+                .expect("name がある")
+                .required()
+                .expect("name は必須である")
+                .try_into()
+                .expect("文字列である");
+            assert_eq!(
+                (field_id, name.as_str()),
+                (1000, "_ake_partition_1000"),
+                "同じ spec の field ID と名前を再利用していない: spec_id={spec_id}"
+            );
+        }
+        // last-partition-id は、履歴のすべてのフィールドの最大の ID である
+        let last_partition_id: i64 = json
+            .value()
+            .to_member("last-partition-id")
+            .expect("last-partition-id がある")
+            .required()
+            .expect("last-partition-id は必須である")
+            .try_into()
+            .expect("整数である");
+        assert_eq!(last_partition_id, 1001);
+        // spec 2 の manifest も、再利用した field ID で書く
+        assert!(
+            artifacts.manifests[2]
+                .1
+                .windows(br#""name":"_ake_partition_1000""#.len())
+                .any(|window| window == br#""name":"_ake_partition_1000""#),
+            "spec 2 の manifest のパーティションの名前が違う"
+        );
+    }
+
+    /// 先頭の spec に削除ベクターが無く、後続の spec にある場合も、その spec の削除 manifest
+    /// を書く。
+    ///
+    /// 削除 manifest のパスを非空の spec だけで詰めると、spec ID とパスがずれ、先頭の spec の
+    /// manifest を後続の spec の削除ベクターで上書きしてしまう。削除ベクターは manifest list
+    /// から失われ、削除した行が読み手に現れる。
+    #[test]
+    fn build_snapshot_keeps_delete_vectors_of_a_later_spec() {
+        let sync = [[0x33_u8; 16]; 2];
+        let fields = [
+            Field::new("id", DataType::Int32),
+            Field::new("label", DataType::String),
+        ];
+        let hourly = crate::iceberg::schema::PartitionLayout::time(
+            crate::iceberg::schema::PartitionTransform::Hour,
+        );
+        let by_label = crate::iceberg::schema::PartitionLayout::string_identity(2);
+        // spec 0 にはデータファイルも削除ベクターも無い。spec 1 にだけ削除ベクターがある
+        let origin = Some(FileOrigin {
+            snapshot_id: 1,
+            sequence_number: 1,
+            first_row_id: Some(0),
+        });
+        let files = [file(
+            "tables/events/p/v1_s_YQ/000000.parquet",
+            2,
+            origin,
+            false,
+        )];
+        let delete_files = [DeleteFileInput {
+            relative_path: "tables/events/delete-1.puffin",
+            size_in_bytes: 100,
+            referenced_data_file: "tables/events/p/v1_s_YQ/000000.parquet",
+            content_offset: 0,
+            content_size_in_bytes: 30,
+            cardinality: 1,
+            partition_start_ms: 0,
+            origin,
+        }];
+        let artifacts = build_snapshot(&SnapshotInput {
+            store_path: "opfs://ake",
+            table: "events",
+            table_uuid: "00000000-0000-4000-8000-000000000000",
+            snapshot_id: 100,
+            parent_snapshot_id: None,
+            version: 2,
+            timestamp_ms: 1_700_000_000_000,
+            fields: &fields,
+            operation: Operation::Delete,
+            partitions: &[hourly, by_label],
+            default_spec_id: 1,
+            next_row_id: 2,
+            files: &files,
+            replaced: super::FileTotals::default(),
+            delete_files: &delete_files,
+            history: &[],
+            metadata_log: &[],
+            previous_manifests: &[],
+            properties: &[],
+            sync_markers: sync,
+        })
+        .expect("削除ベクターを持つスナップショットを作れる");
+
+        // 削除 manifest は 1 つだけで、spec 1 の ID とパスを持つ
+        assert_eq!(artifacts.delete_manifests.len(), 1);
+        let delete_entries: Vec<_> = artifacts
+            .manifest_entries
+            .iter()
+            .filter(|entry| entry.content == 1)
+            .collect();
+        assert_eq!(delete_entries.len(), 1, "削除 manifest の数が違う");
+        assert_eq!(delete_entries[0].partition_spec_id, 1);
+        assert!(
+            delete_entries[0].manifest_path.ends_with("-d1-100.avro"),
+            "削除 manifest のパスが spec 1 ではない: path={}",
+            delete_entries[0].manifest_path
+        );
+        assert_eq!(delete_entries[0].existing_data_files, 1);
+        assert_eq!(delete_entries[0].existing_rows, 1);
+    }
+
+    /// 削除 manifest も spec ごとに分け、参照するデータファイルの spec ID を引き継ぐ。
+    #[test]
+    fn build_snapshot_writes_a_delete_manifest_per_spec() {
+        let sync = [[0x33_u8; 16]; 2];
+        let fields = [
+            Field::new("id", DataType::Int32),
+            Field::new("label", DataType::String),
+        ];
+        let hourly = crate::iceberg::schema::PartitionLayout::time(
+            crate::iceberg::schema::PartitionTransform::Hour,
+        );
+        let by_label = crate::iceberg::schema::PartitionLayout::string_identity(2);
+        let origin = Some(FileOrigin {
+            snapshot_id: 1,
+            sequence_number: 1,
+            first_row_id: Some(0),
+        });
+        let files = [
+            file("tables/events/p/0/000000.parquet", 2, origin, false),
+            file("tables/events/p/v1_s_YQ/000000.parquet", 2, origin, false),
+        ];
+        let delete_files = [
+            DeleteFileInput {
+                relative_path: "tables/events/delete-0.puffin",
+                size_in_bytes: 100,
+                referenced_data_file: "tables/events/p/0/000000.parquet",
+                content_offset: 0,
+                content_size_in_bytes: 50,
+                cardinality: 1,
+                partition_start_ms: 0,
+                origin: Some(FileOrigin {
+                    snapshot_id: 1,
+                    sequence_number: 1,
+                    first_row_id: None,
+                }),
+            },
+            DeleteFileInput {
+                relative_path: "tables/events/delete-1.puffin",
+                size_in_bytes: 100,
+                referenced_data_file: "tables/events/p/v1_s_YQ/000000.parquet",
+                content_offset: 0,
+                content_size_in_bytes: 30,
+                cardinality: 1,
+                partition_start_ms: 0,
+                origin: Some(FileOrigin {
+                    snapshot_id: 1,
+                    sequence_number: 1,
+                    first_row_id: None,
+                }),
+            },
+        ];
+        let artifacts = build_snapshot(&SnapshotInput {
+            store_path: "opfs://ake",
+            table: "events",
+            table_uuid: "00000000-0000-4000-8000-000000000000",
+            snapshot_id: 200,
+            parent_snapshot_id: Some(1),
+            version: 2,
+            timestamp_ms: 1_700_000_001_000,
+            fields: &fields,
+            operation: Operation::Delete,
+            partitions: &[hourly, by_label],
+            default_spec_id: 1,
+            next_row_id: 0,
+            files: &files,
+            replaced: super::FileTotals::default(),
+            delete_files: &delete_files,
+            history: &[],
+            metadata_log: &[],
+            previous_manifests: &[],
+            properties: &[],
+            sync_markers: sync,
+        })
+        .expect("削除ベクターを持つスナップショットを作れる");
+
+        // 削除 manifest は、参照するデータファイルの spec ごとに 1 つずつ書く
+        assert_eq!(artifacts.delete_manifests.len(), 2);
+        assert!(artifacts.delete_manifests[0].0.ends_with("-d0-200.avro"));
+        assert!(artifacts.delete_manifests[1].0.ends_with("-d1-200.avro"));
+        let delete_entries: Vec<_> = artifacts
+            .manifest_entries
+            .iter()
+            .filter(|entry| entry.content == 1)
+            .collect();
+        assert_eq!(delete_entries.len(), 2);
+        assert_eq!(delete_entries[0].partition_spec_id, 0);
+        assert_eq!(delete_entries[1].partition_spec_id, 1);
+        // 単数形の削除 manifest は、最初に書いた spec 0 のものである
+        assert_eq!(
+            artifacts.delete_manifest_path.as_deref(),
+            Some(artifacts.delete_manifests[0].0.as_str())
+        );
+        // データ manifest も spec ごとに 1 つずつ書く
+        assert_eq!(artifacts.manifests.len(), 2);
+    }
+
+    /// metadata.json の partition spec を読み、ソースの field ID・transform・名前を確かめる。
+    fn assert_partition_transform(metadata: &[u8], expected: (i64, &str, &str)) {
+        let json = ::nojson::RawJson::parse(core::str::from_utf8(metadata).expect("UTF-8 である"))
+            .expect("metadata は JSON である");
+        let partition_specs: Vec<::nojson::RawJsonValue<'_, '_>> = json
+            .value()
+            .to_member("partition-specs")
+            .expect("partition-specs がある")
+            .required()
+            .expect("partition-specs は必須である")
+            .try_into()
+            .expect("配列である");
+        let partition_fields: Vec<::nojson::RawJsonValue<'_, '_>> = partition_specs[0]
+            .to_member("fields")
+            .expect("fields がある")
+            .required()
+            .expect("fields は必須である")
+            .try_into()
+            .expect("配列である");
+        let source_id: i64 = partition_fields[0]
+            .to_member("source-id")
+            .expect("source-id がある")
+            .required()
+            .expect("source-id は必須である")
+            .try_into()
+            .expect("整数である");
+        let transform: String = partition_fields[0]
+            .to_member("transform")
+            .expect("transform がある")
+            .required()
+            .expect("transform は必須である")
+            .try_into()
+            .expect("文字列である");
+        let name: String = partition_fields[0]
+            .to_member("name")
+            .expect("name がある")
+            .required()
+            .expect("name は必須である")
+            .try_into()
+            .expect("文字列である");
+        assert_eq!((source_id, transform.as_str(), name.as_str()), expected);
+    }
+
+    /// 空のファイル一覧と、指定した partition spec の履歴で、最初のスナップショットを
+    /// 組み立てようとする。入力の検証だけを確かめるために使う。
+    fn build_with_partitions(
+        partitions: &[crate::iceberg::schema::PartitionLayout],
+    ) -> Result<SnapshotArtifacts, String> {
+        build_snapshot(&SnapshotInput {
+            store_path: "opfs://ake",
+            table: "events",
+            table_uuid: "00000000-0000-4000-8000-000000000000",
+            snapshot_id: 100,
+            parent_snapshot_id: None,
+            version: 1,
+            timestamp_ms: 1_700_000_000_000,
+            fields: &fields(),
+            operation: Operation::Append,
+            partitions,
+            default_spec_id: 0,
+            next_row_id: 0,
+            files: &[],
+            replaced: super::FileTotals::default(),
+            delete_files: &[],
+            history: &[],
+            metadata_log: &[],
+            previous_manifests: &[],
+            properties: &[],
+            sync_markers: [[0x33_u8; 16]; 2],
+        })
+    }
+
+    /// 同じ (source-id, transform) を 2 回持つ spec は、field ID と Avro のフィールド名が
+    /// 重複した仕様違反の metadata になるため拒否する。
+    ///
+    /// 根拠: Apache Iceberg Table Spec の "Partitioning" 節。partition field ID は
+    /// テーブル全体で一意であり、同じ partition field (source-id と transform の組) には
+    /// 同じ ID を使う。同じ spec 内で同じ組を 2 回書くと、1 つの spec の中で ID が重複する。
+    #[test]
+    fn build_snapshot_rejects_a_duplicate_partition_field() {
+        let layout = crate::iceberg::schema::PartitionLayout::new(vec![
+            crate::iceberg::schema::PartitionField::identity(2),
+            crate::iceberg::schema::PartitionField::identity(2),
+        ]);
+        let error = build_with_partitions(&[layout]).expect_err("重複したフィールドは拒否する");
+        assert!(
+            error.contains("duplicate"),
+            "重複として拒否されていない: error={error}"
+        );
+    }
+
+    /// 時間 transform を 2 つ持つ spec は、リテンションの判定単位を決められないため拒否する。
+    #[test]
+    fn build_snapshot_rejects_two_time_transforms() {
+        let layout = crate::iceberg::schema::PartitionLayout::new(vec![
+            crate::iceberg::schema::PartitionField::time(
+                crate::iceberg::schema::PartitionTransform::Hour,
+            ),
+            crate::iceberg::schema::PartitionField::time(
+                crate::iceberg::schema::PartitionTransform::Day,
+            ),
+        ]);
+        let error = build_with_partitions(&[layout]).expect_err("時間 transform 2 つは拒否する");
+        assert!(
+            error.contains("at most one time transform"),
+            "時間 transform の数として拒否されていない: error={error}"
+        );
+    }
+
+    /// フィールドが多すぎる spec は、パーティションのパスと metadata を表現できないため拒否する。
+    #[test]
+    fn build_snapshot_rejects_too_many_partition_fields() {
+        let count = crate::partition_path::MAX_PARTITION_FIELDS + 1;
+        let fields = (0..count)
+            .map(|index| {
+                crate::iceberg::schema::PartitionField::identity(
+                    i32::try_from(index + 1).expect("テストのフィールド数は i32 に収まる"),
+                )
+            })
+            .collect();
+        let layout = crate::iceberg::schema::PartitionLayout::new(fields);
+        let error =
+            build_with_partitions(&[layout]).expect_err("フィールドが多すぎる spec は拒否する");
+        assert!(
+            error.contains("too many fields"),
+            "フィールド数として拒否されていない: error={error}"
+        );
     }
 }

@@ -9,25 +9,46 @@
 // - 読み取り中は Web Locks の共有ロックで守り、コンパクションは排他ロックを取る
 // - 2 つのタブから同じテーブルを同時に読める
 
-import type { CompactionResult, JsonSchema, Schema, Table } from "@shiguredo/ake";
+import type {
+  CompactionResult,
+  JsonSchema,
+  PartitionDefinition,
+  PartitionSpec,
+  Schema,
+  Table,
+} from "@shiguredo/ake";
 import {
+  PartitionSpecMismatchError,
   SchemaMismatchError,
   SnapshotAtNotFoundError,
   SnapshotOpenError,
   SnapshotVersionNotFoundError,
   Store as PublicStore,
+  TableKindMismatchError,
 } from "@shiguredo/ake";
 import { buildIcebergJsonTable, buildIcebergTable, writeIcebergTable } from "@shiguredo/ake/api";
 import type { IcebergTableData } from "@shiguredo/ake/api";
 
 import { openCatalog, toIcebergCatalogRecord } from "../src/iceberg/catalog.ts";
 import type { CatalogRecord } from "../src/iceberg/catalog.ts";
-import { IcebergStore } from "../src/iceberg/store.ts";
+import { partitionSpecsOfMetadata, userFieldsOfMetadata } from "../src/iceberg/catalog_schema.ts";
+import { IcebergStore, openIcebergStoreInternal } from "../src/iceberg/store.ts";
 import type { CatalogSnapshot } from "../src/iceberg/store.ts";
 import { fieldsOf } from "../src/schema.ts";
-import { Store, openConfiguredStore } from "../src/store.ts";
+import {
+  Store,
+  isStoreTableKindMismatchError,
+  openConfiguredStore,
+  storeInternalOperations,
+} from "../src/store.ts";
 import { DuckDbIceberg } from "./iceberg/duckdb.ts";
-import { gcOrphans, listOpfsFiles, readOpfsFile, writeOpfsFile } from "./iceberg/opfs.ts";
+import {
+  deleteOpfsFile,
+  gcOrphans,
+  listOpfsFiles,
+  readOpfsFile,
+  writeOpfsFile,
+} from "./iceberg/opfs.ts";
 
 /** 実験のシナリオ 1 つ分の結果 */
 export interface ScenarioResult {
@@ -57,9 +78,133 @@ const JSON_SCHEMA = {
   payload: "payload",
 } as const satisfies JsonSchema;
 
+/**
+ * 共有しているエンジンの JSON テーブルの登録とスキーマが違う定義
+ *
+ * 型付きカラムの型を変え、カラム定義の不一致を作る。partition spec は JSON_SCHEMA と
+ * 同じ hour であり、不一致の原因がスキーマだけであることを分かるようにしてある。
+ */
+const JSON_MISMATCH_SCHEMA = {
+  columns: {
+    ...JSON_SCHEMA.columns,
+    status: { key: "status", type: "string?" },
+  },
+  payload: JSON_SCHEMA.payload,
+} as const satisfies JsonSchema;
+
+/**
+ * 共有しているエンジンの JSON テーブルの登録と、payload のカラム名だけが違う定義
+ *
+ * スキーマの照合は payload のカラム名も含む。payload だけを変えた登録も、partition spec
+ * ではなくスキーマの不一致として拒否されることを確かめる。
+ */
+const JSON_PAYLOAD_MISMATCH_SCHEMA = {
+  columns: JSON_SCHEMA.columns,
+  payload: "body",
+} as const satisfies JsonSchema;
+
+/**
+ * 共有しているエンジンの JSON テーブルの登録と、Shredding するキーだけが違う定義
+ *
+ * status は NULL を許容する int64 であるため、Shredding に指定できる。Shredding の構成も
+ * スキーマの照合に含まれるため、構成だけを変えた登録もスキーマの不一致として拒否される。
+ */
+const JSON_SHREDDED_MISMATCH_SCHEMA = {
+  columns: JSON_SCHEMA.columns,
+  payload: JSON_SCHEMA.payload,
+  shredded: ["status"],
+} as const satisfies JsonSchema;
+
 /** 基本のテーブルのスキーマ */
 const BASIC_SCHEMA = {
   id: "int32",
+  value: "float64",
+  name: "string",
+} as const;
+
+/** __proto__ と同名のカラムを持つテーブルの名前 */
+const PROTOTYPE_TABLE = "prototype_events";
+
+/**
+ * Object.prototype と同名のカラムを持つスキーマ
+ *
+ * `__proto__` はオブジェクトリテラルの通常のキーでは自身のプロパティにならないため、
+ * 計算したキーで指定する。`toString` と `constructor` は代入で自身のプロパティになるが、
+ * 行の組み立てが通常のオブジェクトのままであることを確かめるために加えてある。
+ */
+const PROTOTYPE_COLUMN_SCHEMA = {
+  id: "int32",
+  ["__proto__"]: "string",
+  toString: "string?",
+  constructor: "string?",
+} as const;
+
+/** PROTOTYPE_COLUMN_SCHEMA の行。__proto__ も計算したキーで指定する */
+const PROTOTYPE_COLUMN_ROWS = [
+  { id: 1, ["__proto__"]: "first", toString: "t1", constructor: "c1" },
+  { id: 2, ["__proto__"]: "second", toString: "t2", constructor: "c2" },
+] as const;
+
+/** 種別の衝突を確かめる、先にスカラーカラムのテーブルとして登録する名前 */
+const KIND_MISMATCH_SCALAR_TABLE = "kind_mismatch_scalar";
+
+/** 種別の衝突を確かめる、先に JSON テーブルとして登録する名前 */
+const KIND_MISMATCH_JSON_TABLE = "kind_mismatch_json";
+
+/** 末尾へカラムを追加したスキーマ。別のタブがカラムを追加した状況を作るために使う */
+const EXTENDED_SCHEMA = {
+  ...BASIC_SCHEMA,
+  note: "string?",
+} as const;
+
+/**
+ * NULL を許容しないカラムを追加したスキーマ
+ *
+ * 追加したカラムは、それ以前の行を既定値で埋めなければならない。複数タブの初回登録と、
+ * 初回 commit 前の再登録で、既定値が失われないことを確かめるために使う。
+ */
+const REQUIRED_EXTENDED_SCHEMA = {
+  ...BASIC_SCHEMA,
+  note: "string",
+  level: "int32",
+} as const;
+
+/** REQUIRED_EXTENDED_SCHEMA で追加したカラムの既定値 */
+const REQUIRED_EXTENDED_DEFAULTS = { note: "backfilled", level: 42 } as const;
+
+/**
+ * Object.prototype と同名の必須カラムを追加したスキーマ
+ *
+ * 既定値の有無を継承したプロパティで判定すると、`toString` では
+ * `Object.prototype.toString` が既定値として見えてしまい、既定値が無いのに登録が通る。
+ * ワーカーと高レベル API が自身のプロパティだけを見ることを確かめるために使う。
+ */
+const PROTOTYPE_EXTENDED_SCHEMA = {
+  ...BASIC_SCHEMA,
+  toString: "string",
+} as const;
+
+/** PROTOTYPE_EXTENDED_SCHEMA で追加したカラムの正しい既定値 */
+const PROTOTYPE_EXTENDED_DEFAULTS = { toString: "backfilled" } as const;
+
+/**
+ * Object.prototype と同名の、NULL を許容するカラムを追加したスキーマ
+ *
+ * NULL を許容するため既定値は要らない。commit 時の書き直しで wasm へ既定値を渡す経路が、
+ * 継承した Object.prototype.toString を既定値と取り違えないことを確かめるために使う。
+ */
+const PROTOTYPE_NULLABLE_SCHEMA = {
+  ...BASIC_SCHEMA,
+  toString: "string?",
+} as const;
+
+/**
+ * 共有しているエンジンの登録と末尾への追加でない関係にあるスキーマ
+ *
+ * 初回の登録で互換でないスキーマを渡した場合の契約を確かめるために使う。
+ */
+const INCOMPATIBLE_SCHEMA = {
+  id: "int64",
   value: "float64",
   name: "string",
 } as const;
@@ -156,6 +301,33 @@ function catalogNameOf(directory: string): string {
   return `ake-iceberg-${directory}`;
 }
 
+/**
+ * カタログのレコードの metadata.json から、現在の spec ID と spec の履歴の数を読む
+ *
+ * commit が公開した default-spec-id と、エンジンが新しい行の書き込みに使っている spec が
+ * 一致するかを確かめるために使う。
+ */
+function partitionMetadataStateOf(record: CatalogRecord): {
+  readonly defaultSpecId: number | undefined;
+  readonly specCount: number;
+} {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(new TextDecoder().decode(record.metadataBytes));
+  } catch {
+    parsed = undefined;
+  }
+  const value: unknown =
+    typeof parsed === "object" && parsed !== null
+      ? Reflect.get(parsed, "default-spec-id")
+      : undefined;
+  const specs = partitionSpecsOfMetadata(record.metadataBytes);
+  return {
+    defaultSpecId: typeof value === "number" ? value : undefined,
+    specCount: specs === undefined ? -1 : specs.length,
+  };
+}
+
 /** Arrow の行から、指定したカラムの値を読む */
 function readValue(row: unknown, column: string): unknown {
   if (typeof row !== "object" || row === null) {
@@ -181,6 +353,46 @@ function idsOf(rows: readonly Readonly<Record<string, unknown>>[]): number[] {
   return rows.map((row) => Number(row["id"])).toSorted((left, right) => left - right);
 }
 
+/**
+ * 読み取った行から、ID と、スキーマの拡張で追加した 2 つのカラムを ID の昇順で取り出す
+ *
+ * スキーマを広げた後の行が、追加したカラムの既定値で埋まっているかを確かめるために使う。
+ * 行の順序はカタログのデータファイルの順序で決まるため、ID で並べ直す。
+ */
+function summarizedRowsOf(
+  rows: readonly Readonly<Record<string, unknown>>[],
+): readonly { readonly id: number; readonly note: string; readonly level: number }[] {
+  return rows
+    .map((row) => ({
+      id: Number(row["id"]),
+      note: String(row["note"]),
+      level: Number(row["level"]),
+    }))
+    .toSorted((left, right) => left.id - right.id);
+}
+
+/**
+ * 読み取った行から、ID と Object.prototype と同名のカラムを ID の昇順で取り出す
+ *
+ * `toString` と同名のカラムが、継承したプロパティではなく保存した値として読めるかを
+ * 確かめるために使う。
+ */
+function prototypeSummarizedRowsOf(
+  rows: readonly Readonly<Record<string, unknown>>[],
+): readonly { readonly id: number; readonly toString: string }[] {
+  return rows
+    .map((row) => {
+      // 継承した Object.prototype.toString を読まないよう、自身のプロパティだけを見る
+      const value = Object.hasOwn(row, "toString") ? row["toString"] : undefined;
+      return {
+        id: Number(row["id"]),
+        // NULL の行は、空文字列の値と区別できるよう "<null>" にする
+        toString: typeof value === "string" ? value : "<null>",
+      };
+    })
+    .toSorted((left, right) => left.id - right.id);
+}
+
 /** Arrow の行から、整数のカラムを文字列として読む */
 function readIntegerString(row: unknown, column: string): string {
   const value = readValue(row, column);
@@ -196,12 +408,40 @@ function readIntegerString(row: unknown, column: string): string {
   throw new Error(`unexpected integer value: column=${column}, value=${String(value)}`);
 }
 
+/** 値を、JSON にできる文字列にする。null と undefined は undefined にする */
+function textOf(value: unknown): string | undefined {
+  if (value === null || value === undefined) {
+    return;
+  }
+  if (typeof value === "string") {
+    return value;
+  }
+  if (typeof value === "number" || typeof value === "bigint") {
+    return String(value);
+  }
+  return JSON.stringify(value);
+}
+
 /** エラーを短い文字列にする */
 function errorMessage(error: unknown): string {
   if (error instanceof Error) {
     return error.message;
   }
   return String(error);
+}
+
+/** エラーの名前を返す。名前を持たない場合は種類を表す文字列を返す */
+function errorNameOf(error: unknown): string {
+  return error instanceof Error ? error.name : typeof error;
+}
+
+/** オブジェクトから、キーで値を unknown として読む */
+function propertyOf(value: unknown, key: string): unknown {
+  if (typeof value !== "object" || value === null) {
+    return undefined;
+  }
+  const property: unknown = Reflect.get(value, key);
+  return property;
 }
 
 /** ストアを閉じて、ディレクトリを削除する */
@@ -1114,6 +1354,12 @@ interface PartitionSpecSummary {
   readonly sourceId: unknown;
   /** パーティション自体の field ID */
   readonly fieldId: unknown;
+  /** すべてのフィールドの名前。並び順は partition spec の並び順である */
+  readonly names: readonly string[];
+  /** すべてのフィールドの変換の種類 */
+  readonly transforms: readonly string[];
+  /** すべてのフィールドの field ID */
+  readonly fieldIds: readonly number[];
 }
 
 /** metadata.json の partition spec を読み取る */
@@ -1124,12 +1370,18 @@ function parsePartitionSpec(metadata: unknown): PartitionSpecSummary {
     transform: unknown;
     sourceId: unknown;
     fieldId: unknown;
+    names: readonly string[];
+    transforms: readonly string[];
+    fieldIds: readonly number[];
   } = {
     fields: -1,
     name: "",
     transform: "",
     sourceId: "",
     fieldId: -1,
+    names: [],
+    transforms: [],
+    fieldIds: [],
   };
   if (typeof metadata !== "object" || metadata === null) {
     return summary;
@@ -1147,6 +1399,9 @@ function parsePartitionSpec(metadata: unknown): PartitionSpecSummary {
     return summary;
   }
   summary.fields = fields.length;
+  summary.names = fields.map((field) => String(Reflect.get(field, "name")));
+  summary.transforms = fields.map((field) => String(Reflect.get(field, "transform")));
+  summary.fieldIds = fields.map((field) => Number(Reflect.get(field, "field-id")));
   const firstField: unknown = Reflect.get(fields, 0);
   if (typeof firstField !== "object" || firstField === null) {
     return summary;
@@ -1234,7 +1489,7 @@ async function formatGapsScenario(): Promise<Record<string, unknown>> {
       let partitionQueryError = "";
       try {
         const partitionRows = await duckdb.query(
-          `SELECT _ake_partition_start_ms AS partition_start_ms, count(*) AS count
+          `SELECT epoch_ms(_ake_partition_start) AS partition_start_ms, count(*) AS count
            FROM iceberg_scan('${record.tablePath}', version = '${record.version}')
            GROUP BY 1`,
         );
@@ -1561,18 +1816,6 @@ async function largeRandomScenario(): Promise<Record<string, unknown>> {
 }
 
 /**
- * IcebergStore のコンパクションがカタログと整合するかを確かめるシナリオ
- *
- * 公開済みのセグメントだけをコンパクションし、終わった後にカタログを新しい
- * セグメントへ切り替える。未公開のセグメントがある間はコンパクションを拒否する。
- */
-/**
- * 述語で行を削除し、DuckDB の Iceberg 拡張が削除ベクターを適用するかを確かめる。
- *
- * 削除後に追記しても削除ベクターが引き継がれることと、コンパクション後も
- * 出力の行位置へ削除が引き継がれることを確認する。
- */
-/**
  * 削除ベクターを持つテーブルを再起動し、そのままコンパクションできるかを確かめる
  *
  * 再起動の復旧で読み込んだセグメントは行数を持たない。行数を 0 として扱うと、
@@ -1647,7 +1890,8 @@ async function deletionRestartCompactionScenario(): Promise<Record<string, unkno
 
     return {
       deleted,
-      compacted,
+      // 出力のパスは環境で変わるため、数だけを結果に含める
+      compacted: { compacted: compacted.compacted, replaced: compacted.replaced },
       ids,
       streamedIds,
       deleteFiles,
@@ -1708,6 +1952,12 @@ async function pendingSchemaReadScenario(): Promise<Record<string, unknown>> {
   }
 }
 
+/**
+ * 述語で行を削除し、DuckDB の Iceberg 拡張が削除ベクターを適用するかを確かめる。
+ *
+ * 削除後に追記しても削除ベクターが引き継がれることと、コンパクション後も
+ * 出力の行位置へ削除が引き継がれることを確認する。
+ */
 async function deletionVectorScenario(): Promise<Record<string, unknown>> {
   const directory = newDirectory("deletion-vector");
   const catalogName = catalogNameOf(directory);
@@ -1848,7 +2098,8 @@ async function deletionVectorScenario(): Promise<Record<string, unknown>> {
       afterAppend,
       readAfterAppend,
       streamedIds,
-      compacted,
+      // 出力のパスは環境で変わるため、数だけを結果に含める
+      compacted: { compacted: compacted.compacted, replaced: compacted.replaced },
       afterCompact,
       readAfterCompact,
       readAfterReopen,
@@ -2345,6 +2596,12 @@ async function deletionGcScenario(): Promise<Record<string, unknown>> {
   }
 }
 
+/**
+ * IcebergStore のコンパクションがカタログと整合するかを確かめるシナリオ
+ *
+ * 公開済みのセグメントだけをコンパクションし、終わった後にカタログを新しい
+ * セグメントへ切り替える。未公開のセグメントがある間はコンパクションを拒否する。
+ */
 async function catalogCompactionScenario(): Promise<Record<string, unknown>> {
   const directory = newDirectory("catalog-compaction");
   const catalogName = catalogNameOf(directory);
@@ -2561,7 +2818,7 @@ async function oldLineageCompactionScenario(): Promise<Record<string, unknown>> 
     }
     const compacted = await store.compact();
     return {
-      compacted,
+      compacted: { compacted: compacted.compacted, replaced: compacted.replaced },
       ids: idsOf(await store.read(BASIC_TABLE)),
     };
   } finally {
@@ -2953,19 +3210,19 @@ async function schemaMismatchScenario(): Promise<Record<string, unknown>> {
  */
 async function crossPartitionScenario(): Promise<Record<string, unknown>> {
   const directory = newDirectory("cross-partition");
-  const partitionMs = 1000;
+  // テーブルの時間 transform は hour であり、ウィンドウの幅は 1 時間である
+  const hourMs = 3_600_000;
   const store = await IcebergStore.open({
     directory,
     autoCommitIntervalMs: 0,
     autoCompactMinSegments: 0,
-    partitionMs,
   });
   try {
     const table = await store.table(BASIC_TABLE, BASIC_SCHEMA);
     table.append({ id: 1, value: 1, name: "row1" });
     await store.commit();
-    // パーティションの幅を 1 秒にしているため、2 秒以上待てば次のパーティションへ移る
-    await sleep(partitionMs * 2 + 100);
+    // 時計を 2 時間進めると、次のウィンドウへ移る
+    await storeInternalOperations(store).advanceClock(2 * hourMs);
     table.append({ id: 2, value: 2, name: "row2" });
     await store.commit();
 
@@ -3366,17 +3623,26 @@ async function waitForVersionExpiry(store: PublicStore, version: number): Promis
 /** 行を追記しなくても、保守周期で期限切れの Parquet を実際に回収する */
 async function dataRetentionScenario(): Promise<Record<string, unknown>> {
   const directory = newDirectory("data-retention");
-  const maxAgeMs = 2000;
+  // テーブルの時間 transform は hour であり、保持期間はそのウィンドウの幅以上にする
+  const hourMs = 3_600_000;
+  const maxAgeMs = hourMs;
   const options = {
     directory,
-    partitionMs: 250,
     retention: { tableMaxAgeMs: { [BASIC_TABLE]: maxAgeMs } },
     snapshotRetentionCount: 5,
     autoCommitIntervalMs: 50,
     autoCompactMinSegments: 0,
   };
-  // 保持を有効にする前に書いたデータを使い、再起動時の猶予も実際の時計で確かめる。
-  const seed = await PublicStore.open({ ...options, retention: false, autoCommitIntervalMs: 0 });
+  // 保持を有効にする前に書いたデータを使い、再起動時の猶予も確かめる。起動した実時刻を
+  // 3 時間ずらして書き、期限切れのパーティションを作る
+  const seed = await openIcebergStoreInternal(
+    {
+      ...options,
+      retention: false,
+      autoCommitIntervalMs: 0,
+    },
+    { initialWallOffsetMs: -3 * hourMs },
+  );
   try {
     const expired = await seed.table(BASIC_TABLE, BASIC_SCHEMA);
     const retained = await seed.table(METRICS_TABLE, METRICS_SCHEMA);
@@ -3385,22 +3651,21 @@ async function dataRetentionScenario(): Promise<Record<string, unknown>> {
   } finally {
     await seed.close();
   }
-  await sleep(maxAgeMs + options.partitionMs);
   const store = await PublicStore.open(options);
   try {
     await store.table(BASIC_TABLE, BASIC_SCHEMA);
     await store.table(METRICS_TABLE, METRICS_SCHEMA);
+    // 起動後の猶予 (保持期間と同じ長さの単調時計の経過) を、テスト用の時計で満たす
+    await storeInternalOperations(store).advanceClock(hourMs);
 
-    const raw = await openConfiguredStore(
-      { directory, partitionMs: options.partitionMs },
-      RAW_STORE_OPTIONS,
-    );
+    const raw = await openConfiguredStore({ directory }, RAW_STORE_OPTIONS);
     let before: Awaited<ReturnType<typeof captureRetentionSnapshot>>;
     let keptByFileLease: boolean;
     try {
       // 低レベルの読み取りはカタログ更新を妨げず、物理削除だけを待たせる。raw.close() で解放する。
       await raw.snapshot();
-      before = await captureRetentionSnapshot(store, directory, maxAgeMs + options.partitionMs);
+      // 保守の周期を待つだけでよい。期限切れの判定は、進めた時計の上で済んでいる
+      before = await captureRetentionSnapshot(store, directory, 500);
       await waitForVersionExpiry(store, before.version);
       // 別のコミットでも、まだ物理的に存在するファイルを公開し直さない。
       await store.commit();
@@ -3831,6 +4096,1617 @@ async function versionHintScenario(): Promise<Record<string, unknown>> {
   }
 }
 
+/**
+ * identity transform のパーティションを、DuckDB から読めることを確かめるシナリオ
+ *
+ * Int64 のカラムの値ごとにデータファイルを作り、DuckDB が manifest の partition 値を
+ * long として読み、`kind` ごとの行数を数えられることを確かめる。metadata.json の
+ * partition spec、開き直したときの照合も確かめる。
+ */
+async function identityPartitionScenario(): Promise<Record<string, unknown>> {
+  const directory = newDirectory("identity");
+  const tableName = "identity_events";
+  const schema = { id: "int32", kind: "int64" } as const;
+  const partition = { column: "kind", transform: "identity" } as const;
+
+  let dataFiles = 0;
+  let paths: string[] = [];
+  let specSummary: unknown;
+  let duckKinds: unknown;
+  let duckCount = 0;
+  let partitionStats: unknown = [];
+  let partitionStatsError = "";
+
+  const store = await IcebergStore.open({
+    directory,
+    autoCommitIntervalMs: 0,
+    autoCompactMinSegments: 0,
+    snapshotRetentionCount: 3,
+  });
+  try {
+    const table = await store.table(tableName, schema, { partition });
+    table.append({ id: 1, kind: 1n });
+    table.append({ id: 2, kind: 2n });
+    table.append({ id: 3, kind: -1n });
+    table.append({ id: 4, kind: 1n });
+    await store.commit();
+
+    const snapshot = await store.snapshot();
+    try {
+      const record = snapshot.records.get(tableName);
+      if (record === undefined) {
+        throw new Error("カタログにテーブルのレコードがない");
+      }
+      dataFiles = record.dataFiles.length;
+      paths = record.dataFiles.map((file) => file.relativePath).toSorted();
+      const metadata: unknown = JSON.parse(new TextDecoder().decode(record.metadataBytes));
+      specSummary = parsePartitionSpec(metadata);
+
+      const duckdb = new DuckDbIceberg();
+      await duckdb.open();
+      try {
+        await duckdb.register(record, await filesOfRecord(snapshot, tableName, record));
+        const rows = await duckdb.query(
+          `SELECT kind, count(*) AS count FROM iceberg_scan('${record.tablePath}', version = '${record.version}') GROUP BY kind`,
+        );
+        const counts = rows.map(
+          (row) => [readIntegerString(row, "kind"), readNumber(row, "count")] as const,
+        );
+        duckKinds = counts
+          .map(([kind, count]) => [kind, count] as const)
+          .toSorted((left, right) => (BigInt(left[0]) < BigInt(right[0]) ? -1 : 1));
+        duckCount = counts.reduce((total, [, count]) => total + count, 0);
+
+        // iceberg_partition_stats() が、transform とソースのカラムを返すことを確かめる
+        try {
+          const statsRows = await duckdb.query(
+            `SELECT partition_field_name, partition_field_transform, partition_source_columns, lower_bound, upper_bound FROM iceberg_partition_stats('${record.tablePath}')`,
+          );
+          partitionStats = statsRows.map((row) => ({
+            name: textOf(readValue(row, "partition_field_name")),
+            transform: textOf(readValue(row, "partition_field_transform")),
+            source: textOf(readValue(row, "partition_source_columns")),
+            lower: textOf(readValue(row, "lower_bound")),
+            upper: textOf(readValue(row, "upper_bound")),
+          }));
+        } catch (error) {
+          partitionStatsError = errorMessage(error);
+        }
+      } finally {
+        await duckdb.close();
+      }
+    } finally {
+      await snapshot.close();
+    }
+  } finally {
+    await store.close();
+  }
+
+  // 既存の identity transform のテーブルがあるカタログも、保持期間つきで開ける。値
+  // transform だけのパーティションは時間では期限切れにならない
+  let retentionOpenError = "";
+  try {
+    const withRetention = await IcebergStore.open({
+      directory,
+      retention: { maxAgeMs: 3_600_000 },
+      autoCommitIntervalMs: 0,
+    });
+    await withRetention.close();
+    retentionOpenError = "none";
+  } catch (error) {
+    retentionOpenError = errorMessage(error);
+  }
+
+  // 保持期間つきのストアでも、identity transform のテーブルは作れる
+  const retentionDirectory = newDirectory("identity-retention");
+  let retentionTableError = "";
+  const retentionStore = await IcebergStore.open({
+    directory: retentionDirectory,
+    retention: { maxAgeMs: 3_600_000 },
+    autoCommitIntervalMs: 0,
+    autoCompactMinSegments: 0,
+  });
+  try {
+    await retentionStore.table(tableName, schema, { partition });
+    retentionTableError = "none";
+  } catch (error) {
+    retentionTableError = errorMessage(error);
+  } finally {
+    await retentionStore.close();
+    await IcebergStore.destroy(retentionDirectory);
+  }
+
+  // 同じ directory を開き直し、同じパーティションの指定なら使える。変えたら拒否する
+  let reopenedCount = 0;
+  let mismatchError = "";
+  const reopened = await IcebergStore.open({
+    directory,
+    autoCommitIntervalMs: 0,
+    autoCompactMinSegments: 0,
+  });
+  try {
+    await reopened.table(tableName, schema, { partition });
+    const reopenedRows = await reopened.read(tableName);
+    reopenedCount = reopenedRows.length;
+    try {
+      await reopened.table(tableName, schema);
+      mismatchError = "none";
+    } catch (error) {
+      mismatchError =
+        error instanceof PartitionSpecMismatchError
+          ? "PartitionSpecMismatchError"
+          : errorMessage(error);
+    }
+  } finally {
+    await reopened.close();
+    await IcebergStore.destroy(directory);
+  }
+
+  return {
+    dataFiles,
+    paths,
+    spec: specSummary,
+    duckKinds,
+    duckCount,
+    partitionStats,
+    partitionStatsError,
+    reopenedCount,
+    mismatchError,
+    retentionOpenError,
+    retentionTableError,
+  };
+}
+
+/**
+ * String の identity transform のパーティションを、DuckDB から読めることを確かめるシナリオ
+ *
+ * String のカラムの値ごとにデータファイルを作り、DuckDB が manifest の partition 値を
+ * string として読み、`kind` ごとの行数を数えられることを確かめる。空文字列と Unicode の
+ * 値も含める。metadata.json の partition spec、開き直したときの照合も確かめる。
+ */
+async function stringIdentityPartitionScenario(): Promise<Record<string, unknown>> {
+  const directory = newDirectory("string-identity");
+  const tableName = "string_identity_events";
+  const schema = { id: "int32", kind: "string" } as const;
+  const partition = { column: "kind", transform: "identity" } as const;
+
+  let dataFiles = 0;
+  let paths: string[] = [];
+  let specSummary: unknown;
+  let duckKinds: unknown;
+  let duckCount = 0;
+  let partitionStats: unknown = [];
+  let partitionStatsError = "";
+
+  const store = await IcebergStore.open({
+    directory,
+    autoCommitIntervalMs: 0,
+    autoCompactMinSegments: 0,
+    snapshotRetentionCount: 3,
+  });
+  try {
+    const table = await store.table(tableName, schema, { partition });
+    table.append({ id: 1, kind: "abc" });
+    table.append({ id: 2, kind: "" });
+    table.append({ id: 3, kind: "あ" });
+    table.append({ id: 4, kind: "abc" });
+    await store.commit();
+
+    const snapshot = await store.snapshot();
+    try {
+      const record = snapshot.records.get(tableName);
+      if (record === undefined) {
+        throw new Error("カタログにテーブルのレコードがない");
+      }
+      dataFiles = record.dataFiles.length;
+      paths = record.dataFiles.map((file) => file.relativePath).toSorted();
+      const metadata: unknown = JSON.parse(new TextDecoder().decode(record.metadataBytes));
+      specSummary = parsePartitionSpec(metadata);
+
+      const duckdb = new DuckDbIceberg();
+      await duckdb.open();
+      try {
+        await duckdb.register(record, await filesOfRecord(snapshot, tableName, record));
+        const rows = await duckdb.query(
+          `SELECT kind, count(*) AS count FROM iceberg_scan('${record.tablePath}', version = '${record.version}') GROUP BY kind`,
+        );
+        const counts = rows.map(
+          (row) => [textOf(readValue(row, "kind")), readNumber(row, "count")] as const,
+        );
+        duckKinds = counts
+          .map(([kind, count]) => [kind, count] as const)
+          .toSorted((left, right) => String(left[0]).localeCompare(String(right[0])));
+        duckCount = counts.reduce((total, [, count]) => total + count, 0);
+
+        // iceberg_partition_stats() が、transform とソースのカラムを返すことを確かめる
+        try {
+          const statsRows = await duckdb.query(
+            `SELECT partition_field_name, partition_field_transform, partition_source_columns, lower_bound, upper_bound FROM iceberg_partition_stats('${record.tablePath}')`,
+          );
+          partitionStats = statsRows.map((row) => ({
+            name: textOf(readValue(row, "partition_field_name")),
+            transform: textOf(readValue(row, "partition_field_transform")),
+            source: textOf(readValue(row, "partition_source_columns")),
+            lower: textOf(readValue(row, "lower_bound")),
+            upper: textOf(readValue(row, "upper_bound")),
+          }));
+        } catch (error) {
+          partitionStatsError = errorMessage(error);
+        }
+      } finally {
+        await duckdb.close();
+      }
+    } finally {
+      await snapshot.close();
+    }
+  } finally {
+    await store.close();
+  }
+
+  // 既存の String の identity transform のテーブルがあるカタログも、保持期間つきで開ける
+  let retentionOpenError = "";
+  try {
+    const withRetention = await IcebergStore.open({
+      directory,
+      retention: { maxAgeMs: 3_600_000 },
+      autoCommitIntervalMs: 0,
+    });
+    await withRetention.close();
+    retentionOpenError = "none";
+  } catch (error) {
+    retentionOpenError = errorMessage(error);
+  }
+
+  // 同じ directory を開き直し、同じパーティションの指定なら使える。変えたら拒否する
+  let reopenedCount = 0;
+  let mismatchError = "";
+  const reopened = await IcebergStore.open({
+    directory,
+    autoCommitIntervalMs: 0,
+    autoCompactMinSegments: 0,
+  });
+  try {
+    await reopened.table(tableName, schema, { partition });
+    const reopenedRows = await reopened.read(tableName);
+    reopenedCount = reopenedRows.length;
+    try {
+      await reopened.table(tableName, schema);
+      mismatchError = "none";
+    } catch (error) {
+      mismatchError =
+        error instanceof PartitionSpecMismatchError
+          ? "PartitionSpecMismatchError"
+          : errorMessage(error);
+    }
+  } finally {
+    await reopened.close();
+    await IcebergStore.destroy(directory);
+  }
+
+  return {
+    dataFiles,
+    paths,
+    spec: specSummary,
+    duckKinds,
+    duckCount,
+    partitionStats,
+    partitionStatsError,
+    reopenedCount,
+    mismatchError,
+    retentionOpenError,
+  };
+}
+
+/** 値 transform のシナリオで扱うテーブルの定義 */
+interface ValueTableDefinition {
+  readonly table: string;
+  readonly partition: PartitionDefinition;
+  readonly kinds: readonly bigint[];
+}
+
+/** 値 transform のシナリオで集める DuckDB とカタログの観測結果 */
+interface ValueTableObserved {
+  readonly dataFiles: Record<string, number>;
+  readonly paths: Record<string, string[]>;
+  readonly specs: Record<string, unknown>;
+  readonly duckKinds: Record<string, unknown>;
+  readonly duckCounts: Record<string, number>;
+  readonly partitionStats: Record<string, unknown>;
+  readonly partitionStatsErrors: Record<string, string>;
+}
+
+/** 値 transform のテーブル 1 つを DuckDB で読み、カタログと突き合わせる */
+async function observeValueTable(
+  snapshot: CatalogSnapshot,
+  duckdb: DuckDbIceberg,
+  definition: ValueTableDefinition,
+  observed: ValueTableObserved,
+): Promise<void> {
+  const record = snapshot.records.get(definition.table);
+  if (record === undefined) {
+    throw new Error(`カタログにテーブルのレコードがない: table=${definition.table}`);
+  }
+  observed.dataFiles[definition.table] = record.dataFiles.length;
+  observed.paths[definition.table] = record.dataFiles.map((file) => file.relativePath).toSorted();
+  const metadata: unknown = JSON.parse(new TextDecoder().decode(record.metadataBytes));
+  observed.specs[definition.table] = parsePartitionSpec(metadata);
+
+  await duckdb.register(record, await filesOfRecord(snapshot, definition.table, record));
+  const rows = await duckdb.query(
+    `SELECT kind, count(*) AS count FROM iceberg_scan('${record.tablePath}', version = '${record.version}') GROUP BY kind`,
+  );
+  const counts = rows.map(
+    (row) => [readIntegerString(row, "kind"), readNumber(row, "count")] as const,
+  );
+  observed.duckKinds[definition.table] = counts
+    .map(([kind, count]) => [kind, count] as const)
+    .toSorted((left, right) => (BigInt(left[0]) < BigInt(right[0]) ? -1 : 1));
+  observed.duckCounts[definition.table] = counts.reduce((total, [, count]) => total + count, 0);
+
+  // iceberg_partition_stats() が、transform とソースのカラムを返すことを確かめる
+  observed.partitionStatsErrors[definition.table] = "";
+  try {
+    const statsRows = await duckdb.query(
+      `SELECT partition_field_name, partition_field_transform, partition_source_columns, lower_bound, upper_bound FROM iceberg_partition_stats('${record.tablePath}')`,
+    );
+    observed.partitionStats[definition.table] = statsRows.map((row) => ({
+      name: textOf(readValue(row, "partition_field_name")),
+      transform: textOf(readValue(row, "partition_field_transform")),
+      source: textOf(readValue(row, "partition_source_columns")),
+      lower: textOf(readValue(row, "lower_bound")),
+      upper: textOf(readValue(row, "upper_bound")),
+    }));
+  } catch (error) {
+    observed.partitionStatsErrors[definition.table] = errorMessage(error);
+  }
+}
+
+/**
+ * Int64 の identity / bucket / void transform のパーティションを、DuckDB から読めることを
+ * 確かめるシナリオ
+ *
+ * Int64 のカラムに transform を適用した結果ごとにデータファイルを作り、DuckDB が
+ * manifest の partition 値を int / long / null として読み、行数を数えられることを確かめる。
+ * metadata.json の partition spec、開き直したときの照合、保持期間との併用の拒否も確かめる。
+ */
+async function valueTransformsScenario(): Promise<Record<string, unknown>> {
+  const directory = newDirectory("value-transforms");
+  const schema = { id: "int32", kind: "int64" } as const;
+  const definitions = [
+    {
+      table: "bucket_events",
+      partition: { column: "kind", transform: "bucket[16]" },
+      kinds: [34n, 0n, 34n, -1n, 100n],
+    },
+    {
+      table: "identity_events",
+      partition: { column: "kind", transform: "identity" },
+      kinds: [1n, -1n, 1n],
+    },
+    {
+      table: "void_events",
+      partition: { column: "kind", transform: "void" },
+      kinds: [-5n, 0n, 7n],
+    },
+  ] as const;
+
+  const observed: ValueTableObserved = {
+    dataFiles: {},
+    paths: {},
+    specs: {},
+    duckKinds: {},
+    duckCounts: {},
+    partitionStats: {},
+    partitionStatsErrors: {},
+  };
+
+  const store = await IcebergStore.open({
+    directory,
+    autoCommitIntervalMs: 0,
+    autoCompactMinSegments: 0,
+    snapshotRetentionCount: 3,
+  });
+  try {
+    for (const definition of definitions) {
+      const table = await store.table(definition.table, schema, {
+        partition: definition.partition,
+      });
+      definition.kinds.forEach((kind, index) => {
+        table.append({ id: index + 1, kind });
+      });
+    }
+    await store.commit();
+
+    const snapshot = await store.snapshot();
+    try {
+      const duckdb = new DuckDbIceberg();
+      await duckdb.open();
+      try {
+        for (const definition of definitions) {
+          await observeValueTable(snapshot, duckdb, definition, observed);
+        }
+      } finally {
+        await duckdb.close();
+      }
+    } finally {
+      await snapshot.close();
+    }
+  } finally {
+    await store.close();
+  }
+
+  // 同じ directory を開き直し、同じパーティションの指定なら使える。変えたら拒否する
+  let reopenedCount = 0;
+  let mismatchError = "";
+  const reopened = await IcebergStore.open({
+    directory,
+    autoCommitIntervalMs: 0,
+    autoCompactMinSegments: 0,
+  });
+  try {
+    for (const definition of definitions) {
+      await reopened.table(definition.table, schema, {
+        partition: definition.partition,
+      });
+      const rows = await reopened.read(definition.table);
+      reopenedCount += rows.length;
+    }
+    try {
+      await reopened.table("bucket_events", schema, {
+        partition: { column: "kind", transform: "bucket[8]" },
+      });
+      mismatchError = "none";
+    } catch (error) {
+      mismatchError =
+        error instanceof PartitionSpecMismatchError
+          ? "PartitionSpecMismatchError"
+          : errorMessage(error);
+    }
+  } finally {
+    await reopened.close();
+  }
+
+  // 値 transform のテーブルがあるカタログは、保持期間つきでは開けない
+  let retentionOpenError = "";
+  try {
+    const withRetention = await IcebergStore.open({
+      directory,
+      retention: { maxAgeMs: 3_600_000 },
+      autoCommitIntervalMs: 0,
+    });
+    await withRetention.close();
+    retentionOpenError = "none";
+  } catch (error) {
+    retentionOpenError = errorMessage(error);
+  }
+
+  // 保持期間つきのストアでも、値 transform のテーブルは作れる
+  const retentionDirectory = newDirectory("value-retention");
+  const retentionErrors: string[] = [];
+  const retentionStore = await IcebergStore.open({
+    directory: retentionDirectory,
+    retention: { maxAgeMs: 3_600_000 },
+    autoCommitIntervalMs: 0,
+    autoCompactMinSegments: 0,
+  });
+  try {
+    for (const definition of definitions) {
+      try {
+        await retentionStore.table(definition.table, schema, { partition: definition.partition });
+        retentionErrors.push("none");
+      } catch (error) {
+        retentionErrors.push(errorMessage(error));
+      }
+    }
+  } finally {
+    await retentionStore.close();
+    await IcebergStore.destroy(retentionDirectory);
+    await IcebergStore.destroy(directory);
+  }
+
+  return {
+    ...observed,
+    reopenedCount,
+    mismatchError,
+    retentionOpenError,
+    retentionErrors,
+  };
+}
+
+/**
+ * NULL を含む値 transform のシナリオで扱うテーブルの定義
+ *
+ * ソースのカラムは NULL を許容する。`kinds` の undefined は、その行を NULL として
+ * 追加することを表す。
+ */
+interface NullValueTableDefinition {
+  readonly table: string;
+  readonly schema: Schema;
+  readonly partition: PartitionDefinition;
+  readonly kinds: readonly (bigint | string | undefined)[];
+}
+
+/** NULL を含む値 transform のテーブル 1 つを DuckDB で読み、カタログと突き合わせる */
+async function observeNullValueTable(
+  snapshot: CatalogSnapshot,
+  duckdb: DuckDbIceberg,
+  definition: NullValueTableDefinition,
+  observed: ValueTableObserved,
+): Promise<void> {
+  const record = snapshot.records.get(definition.table);
+  if (record === undefined) {
+    throw new Error(`カタログにテーブルのレコードがない: table=${definition.table}`);
+  }
+  observed.dataFiles[definition.table] = record.dataFiles.length;
+  observed.paths[definition.table] = record.dataFiles.map((file) => file.relativePath).toSorted();
+  const metadata: unknown = JSON.parse(new TextDecoder().decode(record.metadataBytes));
+  observed.specs[definition.table] = parsePartitionSpec(metadata);
+
+  await duckdb.register(record, await filesOfRecord(snapshot, definition.table, record));
+  // NULL の行は、DuckDB では kind が NULL のまとまりになる
+  const rows = await duckdb.query(
+    `SELECT kind, count(*) AS count FROM iceberg_scan('${record.tablePath}', version = '${record.version}') GROUP BY kind`,
+  );
+  const counts = rows.map(
+    (row) => [textOf(readValue(row, "kind")) ?? "null", readNumber(row, "count")] as const,
+  );
+  observed.duckKinds[definition.table] = counts
+    .map(([kind, count]) => [kind, count] as const)
+    .toSorted((left, right) => left[0].localeCompare(right[0]));
+  observed.duckCounts[definition.table] = counts.reduce((total, [, count]) => total + count, 0);
+
+  // iceberg_partition_stats() が、NULL を含む manifest でも失敗しないことを確かめる
+  observed.partitionStatsErrors[definition.table] = "";
+  try {
+    const statsRows = await duckdb.query(
+      `SELECT partition_field_name, partition_field_transform, partition_source_columns, lower_bound, upper_bound FROM iceberg_partition_stats('${record.tablePath}')`,
+    );
+    observed.partitionStats[definition.table] = statsRows.map((row) => ({
+      name: textOf(readValue(row, "partition_field_name")),
+      transform: textOf(readValue(row, "partition_field_transform")),
+      source: textOf(readValue(row, "partition_source_columns")),
+      lower: textOf(readValue(row, "lower_bound")),
+      upper: textOf(readValue(row, "upper_bound")),
+    }));
+  } catch (error) {
+    observed.partitionStatsErrors[definition.table] = errorMessage(error);
+  }
+}
+
+/**
+ * 複数フィールドのパーティションを、DuckDB から読めることを確かめるシナリオ
+ *
+ * 時間 transform と String の identity transform の複合キーで行を書き、保存パスが型付きの
+ * コンポーネントを `.` で結合した名前になることを確かめる。DuckDB が manifest の partition
+ * のタプルを 2 フィールドとして読み、`kind` ごとの行数を数えられること、
+ * `iceberg_partition_stats()` がフィールドごとの transform を返すことを確かめる。
+ * metadata.json の partition spec、開き直したときの照合も確かめる。
+ */
+async function compositePartitionScenario(): Promise<Record<string, unknown>> {
+  const directory = newDirectory("composite");
+  const tableName = "composite_events";
+  const schema = { id: "int32", kind: "string" } as const;
+  const partition = [{ transform: "hour" }, { column: "kind", transform: "identity" }] as const;
+
+  let dataFiles = 0;
+  let paths: string[] = [];
+  let specSummary: unknown;
+  let duckKinds: unknown;
+  let duckCount = 0;
+  let partitionStats: unknown = [];
+  let partitionStatsError = "";
+
+  const store = await IcebergStore.open({
+    directory,
+    autoCommitIntervalMs: 0,
+    autoCompactMinSegments: 0,
+    snapshotRetentionCount: 3,
+  });
+  try {
+    const table = await store.table(tableName, schema, { partition });
+    table.append({ id: 1, kind: "a" });
+    table.append({ id: 2, kind: "b" });
+    table.append({ id: 3, kind: "a" });
+    await store.commit();
+
+    const snapshot = await store.snapshot();
+    try {
+      const record = snapshot.records.get(tableName);
+      if (record === undefined) {
+        throw new Error("カタログにテーブルのレコードがない");
+      }
+      dataFiles = record.dataFiles.length;
+      paths = record.dataFiles.map((file) => file.relativePath).toSorted();
+      const metadata: unknown = JSON.parse(new TextDecoder().decode(record.metadataBytes));
+      specSummary = parsePartitionSpec(metadata);
+
+      const duckdb = new DuckDbIceberg();
+      await duckdb.open();
+      try {
+        await duckdb.register(record, await filesOfRecord(snapshot, tableName, record));
+        const rows = await duckdb.query(
+          `SELECT kind, count(*) AS count FROM iceberg_scan('${record.tablePath}', version = '${record.version}') GROUP BY kind`,
+        );
+        const counts = rows.map(
+          (row) => [textOf(readValue(row, "kind")), readNumber(row, "count")] as const,
+        );
+        duckKinds = counts.toSorted((left, right) => ((left[0] ?? "") < (right[0] ?? "") ? -1 : 1));
+        duckCount = counts.reduce((total, pair) => total + (pair[1] ?? 0), 0);
+
+        // iceberg_partition_stats() が、フィールドごとの transform を返すことを確かめる
+        try {
+          const statsRows = await duckdb.query(
+            `SELECT partition_field_name, partition_field_transform, partition_source_columns, lower_bound, upper_bound FROM iceberg_partition_stats('${record.tablePath}')`,
+          );
+          partitionStats = statsRows.map((row) => ({
+            name: textOf(readValue(row, "partition_field_name")),
+            transform: textOf(readValue(row, "partition_field_transform")),
+            source: textOf(readValue(row, "partition_source_columns")),
+            lower: textOf(readValue(row, "lower_bound")),
+            upper: textOf(readValue(row, "upper_bound")),
+          }));
+        } catch (error) {
+          partitionStatsError = errorMessage(error);
+        }
+      } finally {
+        await duckdb.close();
+      }
+    } finally {
+      await snapshot.close();
+    }
+  } finally {
+    await store.close();
+  }
+
+  // 同じ directory を開き直し、同じパーティションの指定なら使える。変えたら拒否する
+  let reopenedCount = 0;
+  let mismatchError = "";
+  const reopened = await IcebergStore.open({
+    directory,
+    autoCommitIntervalMs: 0,
+    autoCompactMinSegments: 0,
+  });
+  try {
+    await reopened.table(tableName, schema, { partition });
+    const reopenedRows = await reopened.read(tableName);
+    reopenedCount = reopenedRows.length;
+    try {
+      await reopened.table(tableName, schema);
+      mismatchError = "none";
+    } catch (error) {
+      mismatchError =
+        error instanceof PartitionSpecMismatchError
+          ? "PartitionSpecMismatchError"
+          : errorMessage(error);
+    }
+  } finally {
+    await reopened.close();
+    await IcebergStore.destroy(directory);
+  }
+
+  return {
+    dataFiles,
+    paths,
+    spec: specSummary,
+    duckKinds,
+    duckCount,
+    partitionStats,
+    partitionStatsError,
+    reopenedCount,
+    mismatchError,
+  };
+}
+
+/**
+ * NULL を含む値 transform のパーティションを、DuckDB から読めることを確かめるシナリオ
+ *
+ * identity / bucket のソースに NULL の行を混ぜ、NULL の行だけのパーティションが `p/null` の
+ * データファイルになり、DuckDB が manifest の null の partition 値を読めることを確かめる。
+ * String の identity transform も含める。行数は NULL の行も含めて数えられる。
+ */
+async function nullPartitionScenario(): Promise<Record<string, unknown>> {
+  const directory = newDirectory("null-partition");
+  const definitions: readonly NullValueTableDefinition[] = [
+    {
+      table: "null_identity_events",
+      schema: { id: "int32", kind: "int64?" },
+      partition: { column: "kind", transform: "identity" },
+      kinds: [1n, undefined, -2n, 1n, undefined],
+    },
+    {
+      table: "null_bucket_events",
+      schema: { id: "int32", kind: "int64?" },
+      partition: { column: "kind", transform: "bucket[16]" },
+      // 34 の bucket は 3 である
+      kinds: [34n, undefined, 34n, undefined],
+    },
+    {
+      table: "null_string_events",
+      schema: { id: "int32", kind: "string?" },
+      partition: { column: "kind", transform: "identity" },
+      // 空文字列は NULL ではないため、`s_` のパーティションに入る
+      kinds: ["a", undefined, "", undefined],
+    },
+  ];
+
+  const observed: ValueTableObserved = {
+    dataFiles: {},
+    paths: {},
+    specs: {},
+    duckKinds: {},
+    duckCounts: {},
+    partitionStats: {},
+    partitionStatsErrors: {},
+  };
+
+  const store = await IcebergStore.open({
+    directory,
+    autoCommitIntervalMs: 0,
+    autoCompactMinSegments: 0,
+    snapshotRetentionCount: 3,
+  });
+  try {
+    for (const definition of definitions) {
+      const table = await store.table(definition.table, definition.schema, {
+        partition: definition.partition,
+      });
+      definition.kinds.forEach((kind, index) => {
+        // NULL の行は、ソースのカラムの値を省略して追加する
+        if (kind === undefined) {
+          table.append({ id: index + 1 });
+        } else {
+          table.append({ id: index + 1, kind });
+        }
+      });
+    }
+    await store.commit();
+
+    const snapshot = await store.snapshot();
+    try {
+      const duckdb = new DuckDbIceberg();
+      await duckdb.open();
+      try {
+        for (const definition of definitions) {
+          await observeNullValueTable(snapshot, duckdb, definition, observed);
+        }
+      } finally {
+        await duckdb.close();
+      }
+    } finally {
+      await snapshot.close();
+    }
+  } finally {
+    await store.close();
+  }
+
+  // 同じ directory を開き直し、NULL を含む値 transform のテーブルをそのまま読める
+  let reopenedCount = 0;
+  const reopened = await IcebergStore.open({
+    directory,
+    autoCommitIntervalMs: 0,
+    autoCompactMinSegments: 0,
+  });
+  try {
+    for (const definition of definitions) {
+      await reopened.table(definition.table, definition.schema, {
+        partition: definition.partition,
+      });
+      const rows = await reopened.read(definition.table);
+      reopenedCount += rows.length;
+    }
+  } finally {
+    await reopened.close();
+    await IcebergStore.destroy(directory);
+  }
+
+  return {
+    ...observed,
+    reopenedCount,
+  };
+}
+
+/**
+ * 実行中に partition spec を変えても、古い spec と新しい spec の行を両方読めることを確かめる
+ *
+ * 受け付けた時刻の 1 時間ごとの spec で書いた行と、kind の identity transform に変えた後の
+ * 行を同じテーブルに入れる。metadata.json には spec の履歴が残り、manifest は spec ごとに
+ * 分かれる。DuckDB は両方の spec のデータファイルを 1 つのテーブルとして読む。
+ */
+async function partitionEvolutionScenario(): Promise<Record<string, unknown>> {
+  const directory = newDirectory("partition-evolution");
+  const tableName = "evolved_events";
+  const schema = { id: "int32", kind: "string" } as const;
+
+  let dataFiles = 0;
+  let paths: readonly string[] = [];
+  let specCount = -1;
+  let defaultSpecId = -1;
+  let specTransforms: readonly string[] = [];
+  let manifestSpecIds: readonly number[] = [];
+  let duckCount = 0;
+  let duckTotal = 0;
+  let duckIds = 0;
+  let metadataOnlyDefaultSpecId = -1;
+  let metadataOnlyDataFiles = 0;
+  let metadataOnlyDuckCount = 0;
+
+  const store = await IcebergStore.open({
+    directory,
+    autoCommitIntervalMs: 0,
+    autoCompactMinSegments: 0,
+    snapshotRetentionCount: 3,
+  });
+  try {
+    const table = await store.table(tableName, schema, { partition: { transform: "hour" } });
+    table.append({ id: 1, kind: "a" });
+    table.append({ id: 2, kind: "b" });
+    await store.commit();
+
+    // 同じテーブルの spec を identity に変える。開いていたセグメントは確定し、以降の行は
+    // 新しい spec で書かれる
+    const specId = await store.alterPartition(tableName, { column: "kind", transform: "identity" });
+    if (specId !== 1) {
+      throw new Error(`partition spec id is not 1: specId=${specId}`);
+    }
+
+    // 行を追加せずにコミットしても、metadata.json の spec の履歴だけを新しい版として公開する
+    await store.commit();
+    const metadataOnly = await store.snapshot();
+    try {
+      const record = metadataOnly.records.get(tableName);
+      if (record === undefined) {
+        throw new Error("カタログにテーブルのレコードがない");
+      }
+      metadataOnlyDataFiles = record.dataFiles.length;
+      const metadata = JSON.parse(new TextDecoder().decode(record.metadataBytes)) as unknown;
+      if (typeof metadata === "object" && metadata !== null) {
+        const defaultId: unknown = Reflect.get(metadata, "default-spec-id");
+        metadataOnlyDefaultSpecId = typeof defaultId === "number" ? defaultId : -1;
+      }
+      const duckdb = new DuckDbIceberg();
+      await duckdb.open();
+      try {
+        await duckdb.register(record, await filesOfRecord(metadataOnly, tableName, record));
+        const rows = await duckdb.query(
+          `SELECT count(*) AS count FROM iceberg_scan('${record.tablePath}', version = '${record.version}')`,
+        );
+        metadataOnlyDuckCount = readNumber(rows[0], "count");
+      } finally {
+        await duckdb.close();
+      }
+    } finally {
+      await metadataOnly.close();
+    }
+
+    table.append({ id: 3, kind: "a" });
+    table.append({ id: 4, kind: "c" });
+    await store.commit();
+
+    const snapshot = await store.snapshot();
+    try {
+      const record = snapshot.records.get(tableName);
+      if (record === undefined) {
+        throw new Error("カタログにテーブルのレコードがない");
+      }
+      dataFiles = record.dataFiles.length;
+      paths = record.dataFiles.map((file) => file.relativePath).toSorted();
+
+      // metadata.json の partition-specs は履歴全体であり、default-spec-id が現在の spec
+      const metadata: unknown = JSON.parse(new TextDecoder().decode(record.metadataBytes));
+      if (typeof metadata === "object" && metadata !== null) {
+        const specs: unknown = Reflect.get(metadata, "partition-specs");
+        if (Array.isArray(specs)) {
+          specCount = specs.length;
+          specTransforms = specs.flatMap((spec) => {
+            if (typeof spec !== "object" || spec === null) {
+              return [];
+            }
+            const fields: unknown = Reflect.get(spec, "fields");
+            return Array.isArray(fields)
+              ? fields.map((field) =>
+                  typeof field === "object" && field !== null
+                    ? String(Reflect.get(field, "transform"))
+                    : "",
+                )
+              : [];
+          });
+        }
+        const defaultId: unknown = Reflect.get(metadata, "default-spec-id");
+        defaultSpecId = typeof defaultId === "number" ? defaultId : -1;
+      }
+      // manifest list のエントリーは、spec ID ごとに分かれている
+      const manifests: unknown = JSON.parse(record.manifestsJson ?? "[]");
+      if (Array.isArray(manifests)) {
+        manifestSpecIds = manifests
+          .map((entry): unknown =>
+            typeof entry === "object" && entry !== null
+              ? Reflect.get(entry, "partitionSpecId")
+              : undefined,
+          )
+          .filter((value): value is number => typeof value === "number")
+          .toSorted((left, right) => left - right);
+      }
+
+      const duckdb = new DuckDbIceberg();
+      await duckdb.open();
+      try {
+        await duckdb.register(record, await filesOfRecord(snapshot, tableName, record));
+        const rows = await duckdb.query(
+          `SELECT count(*) AS count, count(DISTINCT id) AS ids, CAST(sum(id) AS BIGINT) AS total FROM iceberg_scan('${record.tablePath}', version = '${record.version}')`,
+        );
+        const [row] = rows;
+        duckCount = readNumber(row, "count");
+        duckIds = readNumber(row, "ids");
+        duckTotal = Number(readIntegerString(row, "total"));
+      } finally {
+        await duckdb.close();
+      }
+    } finally {
+      await snapshot.close();
+    }
+  } finally {
+    await store.close();
+  }
+
+  // 同じディレクトリを開き直しても、履歴を復元して現在の spec で登録できる
+  let reopenedCount = 0;
+  let mismatchError = "";
+  const reopened = await IcebergStore.open({
+    directory,
+    autoCommitIntervalMs: 0,
+    autoCompactMinSegments: 0,
+  });
+  try {
+    await reopened.table(tableName, schema, {
+      partition: { column: "kind", transform: "identity" },
+    });
+    const reopenedRows = await reopened.read(tableName);
+    reopenedCount = reopenedRows.length;
+    try {
+      // 現在の spec と違う指定での登録は拒否する。変更は alterPartition でだけ行える
+      await reopened.table(tableName, schema, { partition: { transform: "hour" } });
+      mismatchError = "none";
+    } catch (error) {
+      mismatchError =
+        error instanceof PartitionSpecMismatchError
+          ? "PartitionSpecMismatchError"
+          : errorMessage(error);
+    }
+  } finally {
+    await reopened.close();
+    await IcebergStore.destroy(directory);
+  }
+
+  return {
+    dataFiles,
+    paths,
+    specCount,
+    defaultSpecId,
+    specTransforms,
+    manifestSpecIds,
+    duckCount,
+    duckIds,
+    duckTotal,
+    metadataOnlyDefaultSpecId,
+    metadataOnlyDataFiles,
+    metadataOnlyDuckCount,
+    reopenedCount,
+    mismatchError,
+  };
+}
+
+/**
+ * データファイルが 0 件のままスキーマを広げても、commit できることを確かめる
+ *
+ * 置き換えるファイルが 0 件でも、operation を replace にしなければ、Iceberg のスキーマと
+ * 前の版の metadata が食い違って commit が永久に失敗する。0 件のデータファイルを持つ版は、
+ * 保持期間でデータをすべて期限切れにすると作れる。
+ */
+async function emptySchemaEvolutionScenario(): Promise<Record<string, unknown>> {
+  const directory = newDirectory("empty-schema");
+  const hourMs = 3_600_000;
+  // 3 時間前のデータを作り、保持期間つきで開き直して期限切れにする
+  const seed = await openIcebergStoreInternal(
+    { directory, autoCommitIntervalMs: 0, autoCompactMinSegments: 0 },
+    { initialWallOffsetMs: -3 * hourMs },
+  );
+  try {
+    const table = await seed.table(BASIC_TABLE, BASIC_SCHEMA);
+    table.append({ id: 1, value: 1, name: "old" });
+  } finally {
+    await seed.close();
+  }
+  const store = await IcebergStore.open({
+    directory,
+    retention: { tableMaxAgeMs: { [BASIC_TABLE]: hourMs } },
+    autoCommitIntervalMs: 0,
+    autoCompactMinSegments: 0,
+    snapshotRetentionCount: 5,
+  });
+  try {
+    await store.table(BASIC_TABLE, BASIC_SCHEMA);
+    // 起動後の猶予を過ぎさせ、コミットで期限切れのデータを最新の版から外す
+    await storeInternalOperations(store).advanceClock(hourMs);
+    await store.commit();
+    const initialVersion = await currentVersionOf(store, BASIC_TABLE);
+    const beforeRowsOfTable = await store.read(BASIC_TABLE);
+    const beforeRows = beforeRowsOfTable.length;
+
+    // データファイルが 0 件のまま、NULL を許容するカラムを末尾に足して公開する
+    await store.table(BASIC_TABLE, { ...BASIC_SCHEMA, region: "string?" });
+    const commitError = await errorOfOperation(() => store.commit());
+    const extendedVersion = await currentVersionOf(store, BASIC_TABLE);
+
+    // 広げたスキーマのまま行を追加でき、読める
+    const table = await store.table(BASIC_TABLE, { ...BASIC_SCHEMA, region: "string?" });
+    table.append({ id: 2, value: 2, name: "one", region: "tyo" });
+    table.append({ id: 3, value: 3, name: "two", region: "osa" });
+    await store.commit();
+    const rows = await store.read(BASIC_TABLE);
+    const finalVersion = await currentVersionOf(store, BASIC_TABLE);
+    const snapshot = await store.snapshot();
+    let schemaCount = -1;
+    let dataFiles = -1;
+    try {
+      const record = snapshot.records.get(BASIC_TABLE);
+      if (record !== undefined) {
+        const { schemaCount: recordedSchemaCount } = schemasOfMetadata(record.metadataBytes);
+        schemaCount = recordedSchemaCount;
+        dataFiles = record.dataFiles.length;
+      }
+    } finally {
+      await snapshot.close();
+    }
+    return {
+      initialVersion,
+      beforeRows,
+      commitError,
+      extendedVersion,
+      count: rows.length,
+      regions: rows.map((row) => String(row["region"])).toSorted(),
+      finalVersion,
+      extendedAfterInitial: extendedVersion - initialVersion,
+      finalAfterExtended: finalVersion - extendedVersion,
+      schemaCount,
+      dataFiles,
+    };
+  } finally {
+    await store.close();
+    await IcebergStore.destroy(directory);
+  }
+}
+
+/**
+ * 未公開のセグメントがあるテーブルでスキーマを広げても、古いスキーマのファイルを
+ * 公開せずに読めることを確かめる
+ *
+ * データファイルが 0 件の版に追記しただけでは、セグメントは確定済みだが、まだカタログには
+ * 公開されていない。その状態でスキーマを広げると、確定済みのセグメントは旧スキーマの
+ * Parquet のまま残る。commit の前に新しいスキーマで書き直さないと、新しいスキーマの
+ * metadata.json に旧スキーマのファイルが載り、read() がカラムを見つけられずに失敗する。
+ */
+async function unpublishedSchemaEvolutionScenario(): Promise<Record<string, unknown>> {
+  const directory = newDirectory("unpublished-schema");
+  const hourMs = 3_600_000;
+  // 3 時間前のデータを作り、保持期間つきで開き直して、データファイルが 0 件の版を作る
+  const seed = await openIcebergStoreInternal(
+    { directory, autoCommitIntervalMs: 0, autoCompactMinSegments: 0 },
+    { initialWallOffsetMs: -3 * hourMs },
+  );
+  try {
+    const table = await seed.table(BASIC_TABLE, BASIC_SCHEMA);
+    table.append({ id: 1, value: 1, name: "old" });
+  } finally {
+    await seed.close();
+  }
+  const store = await IcebergStore.open({
+    directory,
+    retention: { tableMaxAgeMs: { [BASIC_TABLE]: hourMs } },
+    autoCommitIntervalMs: 0,
+    autoCompactMinSegments: 0,
+    snapshotRetentionCount: 5,
+  });
+  try {
+    await store.table(BASIC_TABLE, BASIC_SCHEMA);
+    // 起動後の猶予を過ぎさせ、コミットで期限切れのデータを最新の版から外す
+    await storeInternalOperations(store).advanceClock(hourMs);
+    await store.commit();
+    const emptyVersion = await currentVersionOf(store, BASIC_TABLE);
+    const emptyRowsOfTable = await store.read(BASIC_TABLE);
+    const emptyRows = emptyRowsOfTable.length;
+
+    // commit せずに追記し、行をワーカーへ送る。スキーマを広げると、開いているセグメントが
+    // 旧スキーマのまま確定する
+    const table = await store.table(BASIC_TABLE, BASIC_SCHEMA);
+    table.append({ id: 2, value: 2, name: "one" });
+    table.append({ id: 3, value: 3, name: "two" });
+    table.flush();
+    await store.table(BASIC_TABLE, EXTENDED_SCHEMA);
+    const commitError = await errorOfOperation(() => store.commit());
+    const extendedVersion = await currentVersionOf(store, BASIC_TABLE);
+
+    // 書き直したファイルは新しいスキーマを持ち、Ake からも DuckDB からも読める
+    const rows = await store.read(BASIC_TABLE);
+    const ids = [...new Set(rows.map((row) => Number(row["id"])))].toSorted(
+      (left, right) => left - right,
+    );
+    let duckCount = -1;
+    let dataFiles = -1;
+    let schemaCount = -1;
+    const snapshot = await store.snapshot();
+    try {
+      const record = snapshot.records.get(BASIC_TABLE);
+      if (record === undefined) {
+        throw new Error("catalog record is missing");
+      }
+      dataFiles = record.dataFiles.length;
+      const { schemaCount: recordedSchemaCount } = schemasOfMetadata(record.metadataBytes);
+      schemaCount = recordedSchemaCount;
+      const built = await buildIcebergTable({
+        directory,
+        table: BASIC_TABLE,
+        schema: EXTENDED_SCHEMA,
+        snapshot,
+        version: record.version,
+      });
+      const [row] = await queryRecord(
+        record,
+        built.dataFiles.map((file) => file.file),
+        "count(*) AS count",
+      );
+      duckCount = readNumber(row, "count");
+    } finally {
+      await snapshot.close();
+    }
+    return {
+      emptyVersion,
+      emptyRows,
+      commitError,
+      extendedAfterEmpty: extendedVersion - emptyVersion,
+      count: rows.length,
+      ids,
+      notes: rows.map((row) => row["note"]),
+      dataFiles,
+      schemaCount,
+      duckCount,
+    };
+  } finally {
+    await store.close();
+    await IcebergStore.destroy(directory);
+  }
+}
+
+/**
+ * JSON テーブルのパーティションを、エンジンと metadata の両方へ渡すことを確かめる
+ *
+ * 省略時は hour であり、day を指定した場合はエンジンも day のウィンドウで書き、
+ * metadata.json の partition spec も day になる。
+ */
+async function jsonPartitionScenario(): Promise<Record<string, unknown>> {
+  const directory = newDirectory("json-partition");
+  let valuePartitionError = "";
+  let mismatchError = "";
+  let reopenedCount = 0;
+  const store = await IcebergStore.open({
+    directory,
+    autoCommitIntervalMs: 0,
+    autoCompactMinSegments: 0,
+  });
+  let transform = "";
+  let partitionStartMs: number | undefined;
+  let dayAligned = false;
+  try {
+    const table = await store.jsonTable(JSON_TABLE, JSON_SCHEMA, { partition: "day" });
+    table.appendJson('{"time":"2026-12-01T00:00:00Z","status":200,"path":"/a"}');
+    table.appendJson('{"time":"2026-12-01T00:00:01Z","status":201,"path":"/b"}');
+    await store.commit();
+
+    const snapshot = await store.snapshot();
+    try {
+      const record = snapshot.records.get(JSON_TABLE);
+      if (record === undefined) {
+        throw new Error("JSON テーブルのカタログレコードが無い");
+      }
+      const specs = partitionSpecsOfMetadata(record.metadataBytes);
+      transform = specs?.[0]?.[0]?.transform ?? "";
+      const segment = snapshot.segments.find((entry) => entry.table === JSON_TABLE);
+      partitionStartMs = segment?.partitionStartMs;
+      dayAligned = partitionStartMs !== undefined && partitionStartMs % 86_400_000 === 0;
+    } finally {
+      await snapshot.close();
+    }
+    // 値 transform は JSON テーブルでは受け付けない
+    try {
+      await store.jsonTable("json_value_events", JSON_SCHEMA, {
+        partition: { column: "status", transform: "identity" },
+      });
+      valuePartitionError = "none";
+    } catch (error) {
+      valuePartitionError = errorMessage(error);
+    }
+  } finally {
+    await store.close();
+  }
+  // 同じ day の指定なら開き直せる。hour へ変えた指定は拒否する
+  const reopened = await IcebergStore.open({
+    directory,
+    autoCommitIntervalMs: 0,
+    autoCompactMinSegments: 0,
+  });
+  try {
+    await reopened.jsonTable(JSON_TABLE, JSON_SCHEMA, { partition: "day" });
+    const reopenedRows = await reopened.read(JSON_TABLE);
+    reopenedCount = reopenedRows.length;
+    try {
+      await reopened.jsonTable(JSON_TABLE, JSON_SCHEMA, { partition: "hour" });
+      mismatchError = "none";
+    } catch (error) {
+      mismatchError =
+        error instanceof PartitionSpecMismatchError
+          ? "PartitionSpecMismatchError"
+          : errorMessage(error);
+    }
+  } finally {
+    await reopened.close();
+    await IcebergStore.destroy(directory);
+  }
+  return {
+    transform,
+    partitionStartMs,
+    dayAligned,
+    valuePartitionError,
+    reopenedCount,
+    mismatchError,
+  };
+}
+
+/**
+ * commit する前に、同じタブで JSON テーブルのスキーマと partition spec を変えると、
+ * partition spec の不一致より先にスキーマの不一致になることを確かめる
+ *
+ * このタブの低レベル Store の登録は、スキーマと partition spec を合わせた定義で照合する。
+ * 修正前は、スキーマだけを変えると汎用の Error になり、partition spec も変えると
+ * PartitionSpecMismatchError が先に返っていた。いまはどちらも SchemaMismatchError にし、
+ * 拒否の後も正しい定義で登録し直せば commit と read ができることを確かめる。
+ * payload のカラム名と Shredding の構成だけを変えた登録も、スキーマの不一致にする。
+ */
+async function jsonRegistrationMismatchScenario(): Promise<Record<string, unknown>> {
+  const directory = newDirectory("json-mismatch");
+  const store = await IcebergStore.open({
+    directory,
+    autoCommitIntervalMs: 0,
+    autoCompactMinSegments: 0,
+  });
+  let schemaMismatch = "";
+  let schemaAndPartitionMismatch = "";
+  let payloadMismatch = "";
+  let shreddedMismatch = "";
+  let count = 0;
+  try {
+    // commit せずに JSON テーブルを登録し、行を 1 つ追加する
+    const table = await store.jsonTable(JSON_TABLE, JSON_SCHEMA, { partition: "hour" });
+    table.appendJson('{"time":"2026-12-01T00:00:00Z","status":200,"path":"/a"}');
+    // スキーマだけを変えた登録は、partition spec が同じでもスキーマの不一致にする
+    try {
+      await store.jsonTable(JSON_TABLE, JSON_MISMATCH_SCHEMA, { partition: "hour" });
+      schemaMismatch = "none";
+    } catch (error) {
+      schemaMismatch = registrationErrorNameOf(error);
+    }
+    // スキーマと partition spec を同時に変えた登録も、partition spec の不一致より先に
+    // スキーマの不一致にする
+    try {
+      await store.jsonTable(JSON_TABLE, JSON_MISMATCH_SCHEMA, { partition: "day" });
+      schemaAndPartitionMismatch = "none";
+    } catch (error) {
+      schemaAndPartitionMismatch = registrationErrorNameOf(error);
+    }
+    // payload のカラム名だけを変えた登録も、スキーマの不一致にする
+    try {
+      await store.jsonTable(JSON_TABLE, JSON_PAYLOAD_MISMATCH_SCHEMA, { partition: "hour" });
+      payloadMismatch = "none";
+    } catch (error) {
+      payloadMismatch = registrationErrorNameOf(error);
+    }
+    // Shredding するキーだけを変えた登録も、スキーマの不一致にする
+    try {
+      await store.jsonTable(JSON_TABLE, JSON_SHREDDED_MISMATCH_SCHEMA, { partition: "hour" });
+      shreddedMismatch = "none";
+    } catch (error) {
+      shreddedMismatch = registrationErrorNameOf(error);
+    }
+    // 拒否の後も、正しいスキーマと partition spec で登録し直して追記できる
+    const retried = await store.jsonTable(JSON_TABLE, JSON_SCHEMA, { partition: "hour" });
+    retried.appendJson('{"time":"2026-12-01T00:00:01Z","status":201,"path":"/b"}');
+    await store.commit();
+    const rows = await store.read(JSON_TABLE);
+    count = rows.length;
+  } finally {
+    await store.close();
+    await IcebergStore.destroy(directory);
+  }
+  return { schemaMismatch, schemaAndPartitionMismatch, payloadMismatch, shreddedMismatch, count };
+}
+
+/**
+ * __proto__ と同名のカラムを持つテーブルに書き込み、行を読み戻せることを確かめる
+ *
+ * 行は通常のオブジェクトとして組み立てる。`__proto__` への代入は Object.prototype の
+ * セッターに吸収され、自身のプロパティにならないため、そのカラムの値が読めなくなる。
+ * 読み戻した行が `__proto__` を自身のプロパティとして持ち、スプレッド、Object.keys、
+ * JSON 化が今までどおり使えることを確かめる。
+ */
+async function prototypeColumnScenario(): Promise<Record<string, unknown>> {
+  const directory = newDirectory("prototype-column");
+  const store = await IcebergStore.open({
+    directory,
+    autoCommitIntervalMs: 0,
+    autoCompactMinSegments: 0,
+  });
+  try {
+    const table = await store.table(PROTOTYPE_TABLE, PROTOTYPE_COLUMN_SCHEMA);
+    for (const row of PROTOTYPE_COLUMN_ROWS) {
+      table.append(row);
+    }
+    await store.commit();
+    const rows = await store.read(PROTOTYPE_TABLE);
+    return {
+      count: rows.length,
+      // 行の組み立てが、プロトタイプを差し替えたオブジェクトになっていない
+      normalPrototype: rows.every((row) => Object.getPrototypeOf(row) === Object.prototype),
+      // __proto__ が自身のプロパティとして読める
+      ownProtos: rows.map((row) => Object.hasOwn(row, "__proto__")),
+      protoValues: rows.map((row) => row["__proto__"]),
+      // 既存の利用者 (プロパティの列挙、スプレッド、JSON 化) がそのまま使える
+      keys: rows.map((row) => Object.keys(row)),
+      spreadProtos: rows.map((row) => ({ ...row })["__proto__"]),
+      // JSON 化でカラムが失われないことを確かめる。JSON の往復は、値の型を unknown で
+      // 受け取ってから読む
+      // oxlint-disable-next-line unicorn/prefer-structured-clone -- JSON 化の往復を確かめる
+      jsonProtos: rows.map((row) => propertyOf(JSON.parse(JSON.stringify(row)), "__proto__")),
+      stringValues: rows.map((row) => row["toString"]),
+      constructorValues: rows.map((row) => row["constructor"]),
+    };
+  } finally {
+    await store.close();
+    await IcebergStore.destroy(directory);
+  }
+}
+
+/**
+ * 同じ名前をスカラーカラムのテーブルと JSON テーブルで登録しようとしたときに、
+ * 高レベル API が TableKindMismatchError を返し、エンジンの登録を変えないことを確かめる
+ *
+ * スカラーカラムのテーブルを先に登録した場合と、JSON テーブルを先に登録した場合の両方を
+ * 確かめる。拒否の後も元の種別のまま commit と read ができることで、エンジンの登録が
+ * 変わっていないことを確かめる。
+ */
+async function tableKindMismatchScenario(): Promise<Record<string, unknown>> {
+  const directory = newDirectory("kind-mismatch");
+  const store = await IcebergStore.open({
+    directory,
+    autoCommitIntervalMs: 0,
+    autoCompactMinSegments: 0,
+  });
+  let scalarThenJson = "";
+  let jsonThenScalar = "";
+  let scalarCount = 0;
+  let jsonCount = 0;
+  try {
+    // スカラーカラムのテーブルを登録し、同じ名前を JSON テーブルとして登録しようとする
+    const scalar = await store.table(KIND_MISMATCH_SCALAR_TABLE, BASIC_SCHEMA);
+    scalar.append({ id: 1, value: 1, name: "scalar" });
+    try {
+      await store.jsonTable(KIND_MISMATCH_SCALAR_TABLE, JSON_SCHEMA);
+      scalarThenJson = "none";
+    } catch (error) {
+      scalarThenJson = registrationErrorNameOf(error);
+    }
+    // 逆向きも確かめる。JSON テーブルを登録し、同じ名前をスカラーカラムのテーブルとして
+    // 登録しようとする
+    const json = await store.jsonTable(KIND_MISMATCH_JSON_TABLE, JSON_SCHEMA);
+    json.appendJson('{"time":"2026-12-01T00:00:00Z","status":200}');
+    try {
+      await store.table(KIND_MISMATCH_JSON_TABLE, BASIC_SCHEMA);
+      jsonThenScalar = "none";
+    } catch (error) {
+      jsonThenScalar = registrationErrorNameOf(error);
+    }
+    // 拒否の後も、元の種別のまま commit と read ができる
+    await store.commit();
+    const scalarRows = await store.read(KIND_MISMATCH_SCALAR_TABLE);
+    const jsonRows = await store.read(KIND_MISMATCH_JSON_TABLE);
+    scalarCount = scalarRows.length;
+    jsonCount = jsonRows.length;
+  } finally {
+    await store.close();
+    await IcebergStore.destroy(directory);
+  }
+  return { scalarThenJson, jsonThenScalar, scalarCount, jsonCount };
+}
+
+/**
+ * commit 済みのテーブルと別の種別で登録しようとすると、カタログの metadata.json の
+ * 種別との比較で TableKindMismatchError になることを確かめる
+ *
+ * エンジンは最後のタブを閉じると破棄される。開き直した直後は、カタログにだけ
+ * スカラーカラムのテーブルと JSON テーブルがあり、共有しているエンジンにもこのタブの
+ * 登録にも種別が無い。この状態の種別は metadata.json からしか分からないため、
+ * スキーマの照合より先に種別の不一致を返さなければならない。両方向について、拒否の後も
+ * 元の種別で登録し直して commit 済みの行を読めることと、カタログの版が増えていない
+ * ことを確かめる。
+ */
+async function committedTableKindMismatchScenario(): Promise<Record<string, unknown>> {
+  const directory = newDirectory("committed-kind");
+  const options = {
+    directory,
+    autoCommitIntervalMs: 0,
+    autoCompactMinSegments: 0,
+  } as const;
+  // スカラーカラムのテーブルと JSON テーブルを commit してから、エンジンを破棄する
+  const store = await IcebergStore.open(options);
+  try {
+    const scalar = await store.table(KIND_MISMATCH_SCALAR_TABLE, BASIC_SCHEMA);
+    scalar.append({ id: 1, value: 1, name: "scalar" });
+    const json = await store.jsonTable(KIND_MISMATCH_JSON_TABLE, JSON_SCHEMA);
+    json.appendJson('{"time":"2026-12-01T00:00:00Z","status":200}');
+    await store.commit();
+  } finally {
+    await store.close();
+  }
+
+  // 開き直した直後は、エンジンにもこのタブの登録にも種別が無い
+  const reopened = await IcebergStore.open(options);
+  let scalarThenJson = "";
+  let jsonThenScalar = "";
+  let scalarVersionsBefore = 0;
+  let scalarVersionsAfter = 0;
+  let jsonVersionsBefore = 0;
+  let jsonVersionsAfter = 0;
+  let scalarCount = 0;
+  let jsonCount = 0;
+  try {
+    const scalarVersions = await reopened.snapshotVersions(KIND_MISMATCH_SCALAR_TABLE);
+    const jsonVersions = await reopened.snapshotVersions(KIND_MISMATCH_JSON_TABLE);
+    scalarVersionsBefore = scalarVersions.length;
+    jsonVersionsBefore = jsonVersions.length;
+    // スカラーカラムのテーブルとして commit 済みの名前を、JSON テーブルとして登録する
+    try {
+      await reopened.jsonTable(KIND_MISMATCH_SCALAR_TABLE, JSON_SCHEMA);
+      scalarThenJson = "none";
+    } catch (error) {
+      scalarThenJson = registrationErrorNameOf(error);
+    }
+    // JSON テーブルとして commit 済みの名前を、スカラーカラムのテーブルとして登録する
+    try {
+      await reopened.table(KIND_MISMATCH_JSON_TABLE, BASIC_SCHEMA);
+      jsonThenScalar = "none";
+    } catch (error) {
+      jsonThenScalar = registrationErrorNameOf(error);
+    }
+    // 拒否の後も元の種別で登録でき、commit 済みの行を読める
+    await reopened.table(KIND_MISMATCH_SCALAR_TABLE, BASIC_SCHEMA);
+    await reopened.jsonTable(KIND_MISMATCH_JSON_TABLE, JSON_SCHEMA);
+    const scalarRows = await reopened.read(KIND_MISMATCH_SCALAR_TABLE);
+    const jsonRows = await reopened.read(KIND_MISMATCH_JSON_TABLE);
+    scalarCount = scalarRows.length;
+    jsonCount = jsonRows.length;
+    // 拒否と登録し直しで、カタログの版は増えない
+    const scalarVersionsAfterRegistration = await reopened.snapshotVersions(
+      KIND_MISMATCH_SCALAR_TABLE,
+    );
+    const jsonVersionsAfterRegistration = await reopened.snapshotVersions(KIND_MISMATCH_JSON_TABLE);
+    scalarVersionsAfter = scalarVersionsAfterRegistration.length;
+    jsonVersionsAfter = jsonVersionsAfterRegistration.length;
+  } finally {
+    await reopened.close();
+    await IcebergStore.destroy(directory);
+  }
+  return {
+    scalarThenJson,
+    jsonThenScalar,
+    scalarCount,
+    jsonCount,
+    scalarVersionsBefore,
+    scalarVersionsAfter,
+    jsonVersionsBefore,
+    jsonVersionsAfter,
+  };
+}
+
+/**
+ * 低レベル Store が、同じタブで同じ名前を別の種別で登録しようとしたことを、
+ * StoreTableKindMismatchError として返すことを確かめる
+ *
+ * 高レベル API の TableKindMismatchError は、このエラーを変換したものである。拒否の後も
+ * 同じ種別の登録と commit ができることで、エンジンの登録が変わっていないことを確かめる。
+ */
+async function storeTableKindMismatchScenario(): Promise<Record<string, unknown>> {
+  const directory = newDirectory("kind-mismatch-store");
+  const store = await Store.open({ directory });
+  let errorName = "";
+  let typed = false;
+  let committed = false;
+  try {
+    await store.table(KIND_MISMATCH_SCALAR_TABLE, BASIC_SCHEMA);
+    try {
+      await store.jsonTable(KIND_MISMATCH_SCALAR_TABLE, JSON_SCHEMA);
+      errorName = "none";
+    } catch (error) {
+      errorName = errorNameOf(error);
+      typed = isStoreTableKindMismatchError(error);
+    }
+    // エンジンの登録が変わっていないことを、同じ種別の登録と commit で確かめる
+    const table = await store.table(KIND_MISMATCH_SCALAR_TABLE, BASIC_SCHEMA);
+    table.append({ id: 1, value: 1, name: "scalar" });
+    await store.commit();
+    committed = true;
+  } finally {
+    await closeStore(store, directory);
+  }
+  return { errorName, typed, committed };
+}
+
+/**
+ * 保持期間がパーティションの時間単位より短いテーブルを、公開 API が拒否することを確かめる
+ *
+ * IcebergStore はエンジンを retention: false で起動するため、この比較はストアが行う。
+ */
+async function retentionPartitionUnitScenario(): Promise<Record<string, unknown>> {
+  const shortDirectory = newDirectory("retention-short");
+  const errors: Record<string, string> = {};
+  const shortStore = await IcebergStore.open({
+    directory: shortDirectory,
+    retention: { maxAgeMs: 10 * 60_000 },
+    autoCommitIntervalMs: 0,
+    autoCompactMinSegments: 0,
+  });
+  try {
+    // 既定の hour は 1 時間であるため、10 分の保持期間では短すぎる
+    errors["default"] = await errorOfOperation(() => shortStore.table(BASIC_TABLE, BASIC_SCHEMA));
+    errors["hour"] = await errorOfOperation(() =>
+      shortStore.table(METRICS_TABLE, METRICS_SCHEMA, { partition: "hour" }),
+    );
+    errors["day"] = await errorOfOperation(() =>
+      shortStore.table("day_events", BASIC_SCHEMA, { partition: "day" }),
+    );
+    errors["json"] = await errorOfOperation(() => shortStore.jsonTable(JSON_TABLE, JSON_SCHEMA));
+  } finally {
+    await shortStore.close();
+    await IcebergStore.destroy(shortDirectory);
+  }
+
+  // 保持期間が時間単位と同じなら、hour のテーブルも JSON テーブルも作れる
+  const boundaryDirectory = newDirectory("retention-boundary");
+  let boundaryError = "";
+  let alterError = "";
+  const boundaryStore = await IcebergStore.open({
+    directory: boundaryDirectory,
+    retention: { maxAgeMs: 3_600_000 },
+    autoCommitIntervalMs: 0,
+    autoCompactMinSegments: 0,
+  });
+  try {
+    boundaryError = await errorOfOperation(() => boundaryStore.table(BASIC_TABLE, BASIC_SCHEMA));
+    // パーティションを day へ変える操作も、保持期間の検証を通す
+    alterError = await errorOfOperation(() => boundaryStore.alterPartition(BASIC_TABLE, "day"));
+  } finally {
+    await boundaryStore.close();
+    await IcebergStore.destroy(boundaryDirectory);
+  }
+  return { errors, boundaryError, alterError };
+}
+
+/** 処理を実行し、失敗した場合はエラーメッセージを返す。成功した場合は空文字列 */
+async function errorOfOperation(operation: () => Promise<unknown>): Promise<string> {
+  try {
+    await operation();
+    return "";
+  } catch (error) {
+    return errorMessage(error);
+  }
+}
+
 /** シナリオの一覧 */
 const SCENARIOS: readonly {
   readonly name: string;
@@ -3875,6 +5751,21 @@ const SCENARIOS: readonly {
   { name: "deletion_gc", run: deletionGcScenario },
   { name: "virtual_fs_precedence", run: virtualFsPrecedenceScenario },
   { name: "format_gaps", run: formatGapsScenario },
+  { name: "identity_partition", run: identityPartitionScenario },
+  { name: "string_identity_partition", run: stringIdentityPartitionScenario },
+  { name: "value_transforms", run: valueTransformsScenario },
+  { name: "composite_partition", run: compositePartitionScenario },
+  { name: "null_partition", run: nullPartitionScenario },
+  { name: "partition_evolution", run: partitionEvolutionScenario },
+  { name: "empty_schema_evolution", run: emptySchemaEvolutionScenario },
+  { name: "unpublished_schema_evolution", run: unpublishedSchemaEvolutionScenario },
+  { name: "json_partition", run: jsonPartitionScenario },
+  { name: "json_registration_mismatch", run: jsonRegistrationMismatchScenario },
+  { name: "prototype_column", run: prototypeColumnScenario },
+  { name: "table_kind_mismatch", run: tableKindMismatchScenario },
+  { name: "committed_table_kind_mismatch", run: committedTableKindMismatchScenario },
+  { name: "store_table_kind_mismatch", run: storeTableKindMismatchScenario },
+  { name: "retention_partition_unit", run: retentionPartitionUnitScenario },
   { name: "large_events", run: largeEventsScenario },
   { name: "large_random", run: largeRandomScenario },
 ];
@@ -3905,7 +5796,7 @@ async function runAll(options: RunAllOptions = {}): Promise<readonly ScenarioRes
       console.log(`シナリオ完了: ${scenario.name}`);
     } catch (error) {
       // eslint-disable-next-line no-console
-      console.log(`シナリオ失敗: ${scenario.name}`);
+      console.log(`シナリオ失敗: ${scenario.name}: ${errorMessage(error)}`);
       results.push({
         name: scenario.name,
         ok: false,
@@ -4032,6 +5923,1632 @@ async function closeShared(): Promise<void> {
   await state.store.close();
 }
 
+/** 2 つのタブで共有する Iceberg ストアの状態 */
+interface SharedIcebergState {
+  readonly directory: string;
+  readonly catalogName: string;
+  readonly store: IcebergStore;
+  /** 共有のテーブル。spec を変えた後に登録し直すと置き換わる */
+  table: Table<typeof BASIC_SCHEMA>;
+  /** カラムを追加したスキーマで登録し直したテーブル */
+  extendedTable?: Table<typeof EXTENDED_SCHEMA>;
+  count: number;
+}
+
+/** 2 つのタブで共有する Iceberg ストア */
+let sharedIceberg: SharedIcebergState | undefined;
+
+/**
+ * 共有の Iceberg ストアを開く
+ *
+ * タブごとに IcebergStore を開くが、エンジンは同じディレクトリを開いているタブで共有される。
+ */
+async function openIcebergShared(directory: string): Promise<void> {
+  if (sharedIceberg !== undefined) {
+    throw new Error("shared iceberg experiment is already open");
+  }
+  const catalogName = catalogNameOf(directory);
+  // ウィンドウの先頭に合わせ、2 つのタブが同じ時間パーティションへ書けるようにする
+  const store = await openIcebergStoreInternal(
+    {
+      directory,
+      catalogName,
+      autoCommitIntervalMs: 0,
+      autoCompactMinSegments: 0,
+      snapshotRetentionCount: 5,
+    },
+    { initialWallOffsetMs: -(Date.now() % 3_600_000) },
+  );
+  const table = await store.table(BASIC_TABLE, BASIC_SCHEMA);
+  sharedIceberg = { directory, catalogName, store, table, count: 0 };
+}
+
+/** 共有の Iceberg ストアに行を 1 つ追加する */
+function appendIcebergShared(): void {
+  if (sharedIceberg === undefined) {
+    throw new Error("shared iceberg experiment is not open");
+  }
+  const state = sharedIceberg;
+  state.count += 1;
+  state.table.append({ id: state.count, value: state.count, name: "shared" });
+  // 行をワーカーへすぐに送る。別のタブがスキーマを広げると、このタブの開いている
+  // セグメントがその時点のスキーマで確定するため、追記を確実にエンジンへ届けておく
+  state.table.flush();
+}
+
+/**
+ * 共有の Iceberg ストアのテーブルを、指定した現在の spec で登録し直す
+ *
+ * 別のタブが spec を変えて公開した後、このタブの低レベル Store の登録が古いままだと、
+ * 同じ定義で table() を呼び直したときに tableDefinitionConflict になる。履歴を取り込んだ
+ * 後に登録し直せることを確かめるために使う。
+ */
+async function registerIcebergShared(partition: PartitionSpec): Promise<void> {
+  if (sharedIceberg === undefined) {
+    throw new Error("shared iceberg experiment is not open");
+  }
+  const state = sharedIceberg;
+  state.table = await state.store.table(BASIC_TABLE, BASIC_SCHEMA, { partition });
+}
+
+/** 共有の Iceberg ストアをコミットし、テーブルの新しい版を返す */
+async function commitIcebergShared(): Promise<number> {
+  if (sharedIceberg === undefined) {
+    throw new Error("shared iceberg experiment is not open");
+  }
+  await sharedIceberg.store.commit();
+  return currentVersionOf(sharedIceberg.store, BASIC_TABLE);
+}
+
+/** 共有の Iceberg ストアの partition spec を変え、新しい spec ID を返す */
+function alterIcebergShared(partition: PartitionSpec): Promise<number> {
+  if (sharedIceberg === undefined) {
+    throw new Error("shared iceberg experiment is not open");
+  }
+  return sharedIceberg.store.alterPartition(BASIC_TABLE, partition);
+}
+
+/** 共有の Iceberg ストアから読める行数を返す */
+async function readIcebergShared(): Promise<number> {
+  if (sharedIceberg === undefined) {
+    throw new Error("shared iceberg experiment is not open");
+  }
+  const rows = await sharedIceberg.store.read(BASIC_TABLE);
+  return rows.length;
+}
+
+/**
+ * 共有の Iceberg ストアのテーブルのスキーマを、末尾へカラムを追加して広げる
+ *
+ * 別のタブがカラムを追加し、そのカラムで spec を公開した状況を作るために使う。
+ * スキーマの変更は、次の commit で既存のファイルを書き直して公開する。
+ */
+async function extendIcebergSharedSchema(): Promise<void> {
+  if (sharedIceberg === undefined) {
+    throw new Error("shared iceberg experiment is not open");
+  }
+  await sharedIceberg.store.table(BASIC_TABLE, EXTENDED_SCHEMA);
+}
+
+/**
+ * 共有の Iceberg ストアのテーブルを、カラムを追加したスキーマで登録し直す
+ *
+ * 別のタブが広げたスキーマを commit で取り込んだ後に、同じスキーマで `table()` を
+ * 呼び直せることと、返された `Table` を使う必要があることを確かめるために使う。
+ */
+async function registerExtendedIcebergShared(): Promise<void> {
+  if (sharedIceberg === undefined) {
+    throw new Error("shared iceberg experiment is not open");
+  }
+  const state = sharedIceberg;
+  state.extendedTable = await state.store.table(BASIC_TABLE, EXTENDED_SCHEMA);
+}
+
+/** 登録し直した共有のテーブルへ、追加したカラムを含む行を 1 つ追加する */
+function appendExtendedIcebergShared(): void {
+  const state = sharedIceberg;
+  if (state?.extendedTable === undefined) {
+    throw new Error("shared extended iceberg table is not registered");
+  }
+  state.count += 1;
+  // ほかのタブが追加した行と ID が重ならないようにする
+  state.extendedTable.append({
+    id: 1000 + state.count,
+    value: state.count,
+    name: "extended",
+    note: "adopted",
+  });
+}
+
+/** 共有の Iceberg ストアの行の、追加したカラムの値を返す。値が無ければ空文字列 */
+async function readIcebergSharedNotes(): Promise<string[]> {
+  if (sharedIceberg === undefined) {
+    throw new Error("shared iceberg experiment is not open");
+  }
+  const rows = await sharedIceberg.store.read(BASIC_TABLE);
+  return rows.map((row) => {
+    const { note } = row;
+    return typeof note === "string" ? note : "";
+  });
+}
+
+/** 共有の Iceberg ストアの行の要約と、捨てた行数を返す */
+async function readIcebergSharedSummary(): Promise<{
+  readonly rows: ReturnType<typeof summarizedRowsOf>;
+  readonly droppedRows: number;
+}> {
+  if (sharedIceberg === undefined) {
+    throw new Error("shared iceberg experiment is not open");
+  }
+  const rows = summarizedRowsOf(await sharedIceberg.store.read(BASIC_TABLE));
+  return { rows, droppedRows: sharedIceberg.store.droppedRows };
+}
+
+/** 共有の Iceberg ストアの行の、Object.prototype と同名のカラムの値を返す */
+async function readIcebergSharedPrototype(): Promise<{
+  readonly rows: ReturnType<typeof prototypeSummarizedRowsOf>;
+  readonly droppedRows: number;
+}> {
+  if (sharedIceberg === undefined) {
+    throw new Error("shared iceberg experiment is not open");
+  }
+  const rows = prototypeSummarizedRowsOf(await sharedIceberg.store.read(BASIC_TABLE));
+  return { rows, droppedRows: sharedIceberg.store.droppedRows };
+}
+
+/** テーブルを登録せずに開いた共有の Iceberg ストア */
+interface UnregisteredIcebergState {
+  readonly store: IcebergStore;
+  /** NULL を許容しないカラムを追加したスキーマで初回登録した Table。登録するまでは undefined */
+  table?: Table<typeof REQUIRED_EXTENDED_SCHEMA>;
+  /** Object.prototype と同名の必須カラムを追加したスキーマで初回登録した Table。登録するまでは undefined */
+  prototypeTable?: Table<typeof PROTOTYPE_EXTENDED_SCHEMA>;
+  /** Object.prototype と同名の NULL を許容するカラムを追加したスキーマで初回登録した Table */
+  prototypeNullableTable?: Table<typeof PROTOTYPE_NULLABLE_SCHEMA>;
+}
+
+let unregisteredIceberg: UnregisteredIcebergState | undefined;
+
+/**
+ * テーブルを登録せずに共有の Iceberg ストアを開く
+ *
+ * 別のタブだけがテーブルを登録している状態を作るために使う。このタブの低レベル Store に
+ * は登録が無く、カタログにもレコードが無い。その状態から拡張したスキーマで table() を
+ * 初めて呼ぶと、ワーカーは共有しているエンジンの既存の登録を広げ、旧スキーマの未公開
+ * セグメントを確定させる。そのセグメントを commit 時に書き直せるかを確かめる。
+ */
+async function openIcebergUnregistered(directory: string): Promise<void> {
+  if (unregisteredIceberg !== undefined) {
+    throw new Error("unregistered iceberg experiment is already open");
+  }
+  const catalogName = catalogNameOf(directory);
+  // カタログなどの設定をもう一方のタブとそろえる。エンジンはもう一方のタブが起動して
+  // いるため、起動時の時計のずらし幅は実際には使われない
+  const store = await openIcebergStoreInternal(
+    {
+      directory,
+      catalogName,
+      autoCommitIntervalMs: 0,
+      autoCompactMinSegments: 0,
+      snapshotRetentionCount: 5,
+    },
+    { initialWallOffsetMs: -(Date.now() % 3_600_000) },
+  );
+  unregisteredIceberg = { store };
+}
+
+/**
+ * テーブルを登録したことのないタブで、NULL を許容しないカラムを追加したスキーマの
+ * table() を初めて呼ぶ
+ *
+ * この table() を呼ぶ時点では、このタブの低レベル Store の登録もカタログのレコードも無い。
+ * それでも、もう一方のタブが旧スキーマで確定させた未公開のセグメントを、commit 時に
+ * 新しいスキーマで書き直さなければならない。
+ */
+async function registerExtendedIcebergUnregistered(): Promise<void> {
+  if (unregisteredIceberg === undefined) {
+    throw new Error("unregistered iceberg experiment is not open");
+  }
+  unregisteredIceberg.table = await unregisteredIceberg.store.table(
+    BASIC_TABLE,
+    REQUIRED_EXTENDED_SCHEMA,
+    { defaults: REQUIRED_EXTENDED_DEFAULTS },
+  );
+}
+
+/** テーブルの登録が拒否された理由を、呼び出し側が判別できるエラー名で返す */
+function registrationErrorNameOf(error: unknown): string {
+  if (error instanceof SchemaMismatchError) {
+    return "SchemaMismatchError";
+  }
+  if (error instanceof PartitionSpecMismatchError) {
+    return "PartitionSpecMismatchError";
+  }
+  if (error instanceof TableKindMismatchError) {
+    return "TableKindMismatchError";
+  }
+  return `unknown: ${String(error)}`;
+}
+
+/**
+ * テーブルを登録したことのないタブで、NULL を許容しないカラムを追加したスキーマの
+ * table() を既定値なしで呼び、拒否された理由を返す
+ *
+ * このタブの低レベル Store の登録もカタログのレコードも無いため、スキーマの比較だけでは
+ * 共有しているエンジンの既存の登録を広げると分からない。ワーカーが alterTable の前に
+ * 既定値の不足を見つけ、エンジンを変更しないことを確かめる。
+ */
+async function registerExtendedIcebergUnregisteredWithoutDefaults(): Promise<string> {
+  if (unregisteredIceberg === undefined) {
+    throw new Error("unregistered iceberg experiment is not open");
+  }
+  try {
+    await unregisteredIceberg.store.table(BASIC_TABLE, REQUIRED_EXTENDED_SCHEMA);
+  } catch (error) {
+    return registrationErrorNameOf(error);
+  }
+  return "none";
+}
+
+/**
+ * テーブルを登録したことのないタブで、NULL を許容しないカラムを追加したスキーマと、
+ * 共有しているエンジンと違う partition spec を同時に渡し、拒否された理由を返す
+ *
+ * スキーマの不一致と partition spec の不一致が同時にある場合は、スキーマの不一致を先に
+ * 判定する。追加カラムの既定値の不足もスキーマの不一致であり、partition spec の不一致
+ * より先に返ることを確かめる。
+ */
+async function registerExtendedDayPartitionIcebergUnregisteredWithoutDefaults(): Promise<string> {
+  if (unregisteredIceberg === undefined) {
+    throw new Error("unregistered iceberg experiment is not open");
+  }
+  try {
+    await unregisteredIceberg.store.table(BASIC_TABLE, REQUIRED_EXTENDED_SCHEMA, {
+      partition: "day",
+    });
+  } catch (error) {
+    return registrationErrorNameOf(error);
+  }
+  return "none";
+}
+
+/**
+ * テーブルを登録したことのないタブで、旧スキーマの table() を呼び、結果を返す
+ *
+ * 既定値の不足で初回の拡張登録を拒否した後も、共有しているエンジンのスキーマが旧スキーマの
+ * ままであることを確かめる。エンジンのスキーマが広がっていれば、旧スキーマの登録は定義の
+ * 衝突になり、table() は失敗する。
+ */
+async function registerBasicIcebergUnregistered(): Promise<string> {
+  if (unregisteredIceberg === undefined) {
+    throw new Error("unregistered iceberg experiment is not open");
+  }
+  try {
+    await unregisteredIceberg.store.table(BASIC_TABLE, BASIC_SCHEMA);
+  } catch (error) {
+    return `rejected: ${String(error)}`;
+  }
+  return "registered";
+}
+
+/**
+ * テーブルを登録したことのないタブで、末尾への追加になっていないスキーマの table() を
+ * 呼び、拒否された理由を返す
+ *
+ * 共有しているエンジンの既存の登録を、末尾へのカラム追加でないスキーマで置き換えようと
+ * しても、エンジンを変更せずに SchemaMismatchError になることを確かめる。
+ */
+async function registerIncompatibleIcebergUnregistered(): Promise<string> {
+  if (unregisteredIceberg === undefined) {
+    throw new Error("unregistered iceberg experiment is not open");
+  }
+  try {
+    await unregisteredIceberg.store.table(BASIC_TABLE, INCOMPATIBLE_SCHEMA);
+  } catch (error) {
+    return registrationErrorNameOf(error);
+  }
+  return "none";
+}
+
+/**
+ * テーブルを登録したことのないタブで、共有しているエンジンの登録と違う partition spec の
+ * table() を呼び、拒否された理由を返す
+ *
+ * スキーマの不一致とは区別され、PartitionSpecMismatchError になることを確かめる。
+ */
+async function registerDayPartitionIcebergUnregistered(): Promise<string> {
+  if (unregisteredIceberg === undefined) {
+    throw new Error("unregistered iceberg experiment is not open");
+  }
+  try {
+    await unregisteredIceberg.store.table(BASIC_TABLE, BASIC_SCHEMA, { partition: "day" });
+  } catch (error) {
+    return registrationErrorNameOf(error);
+  }
+  return "none";
+}
+
+/**
+ * テーブルを登録したことのないタブで、末尾への追加でないスキーマと違う partition spec を
+ * 同時に渡し、拒否された理由を返す
+ *
+ * スキーマの不一致と partition spec の不一致が同時にある場合は、スキーマの不一致を先に
+ * 判定する。エンジンを変更せずに SchemaMismatchError になることを確かめる。
+ */
+async function registerIncompatibleDayPartitionIcebergUnregistered(): Promise<string> {
+  if (unregisteredIceberg === undefined) {
+    throw new Error("unregistered iceberg experiment is not open");
+  }
+  try {
+    await unregisteredIceberg.store.table(BASIC_TABLE, INCOMPATIBLE_SCHEMA, {
+      partition: "day",
+    });
+  } catch (error) {
+    return registrationErrorNameOf(error);
+  }
+  return "none";
+}
+
+/**
+ * テーブルを登録したことのないタブで、Object.prototype と同名の必須カラムを追加した
+ * スキーマの table() を既定値なしで呼び、拒否された理由を返す
+ *
+ * 既定値の有無を継承したプロパティで判定すると、`toString` では
+ * `Object.prototype.toString` が既定値として見えてしまい、登録が通る。ワーカーが自身の
+ * プロパティだけを見て、エンジンを変更せずに拒否することを確かめる。
+ */
+async function registerPrototypeExtendedIcebergUnregisteredWithoutDefaults(): Promise<string> {
+  if (unregisteredIceberg === undefined) {
+    throw new Error("unregistered iceberg experiment is not open");
+  }
+  try {
+    await unregisteredIceberg.store.table(BASIC_TABLE, PROTOTYPE_EXTENDED_SCHEMA);
+  } catch (error) {
+    return registrationErrorNameOf(error);
+  }
+  return "none";
+}
+
+/**
+ * テーブルを登録したことのないタブで、Object.prototype と同名の必須カラムを追加した
+ * スキーマの table() を既定値付きで呼ぶ
+ */
+async function registerPrototypeExtendedIcebergUnregistered(): Promise<void> {
+  if (unregisteredIceberg === undefined) {
+    throw new Error("unregistered iceberg experiment is not open");
+  }
+  unregisteredIceberg.prototypeTable = await unregisteredIceberg.store.table(
+    BASIC_TABLE,
+    PROTOTYPE_EXTENDED_SCHEMA,
+    { defaults: PROTOTYPE_EXTENDED_DEFAULTS },
+  );
+}
+
+/**
+ * テーブルを登録したことのないタブで、Object.prototype と同名の NULL を許容するカラムを
+ * 追加したスキーマの table() を呼ぶ
+ *
+ * NULL を許容するため既定値は要らない。共有しているエンジンのスキーマを広げた後の
+ * commit で、未公開のセグメントを新しいスキーマで書き直すときに、既定値の無いカラムへ
+ * 継承した Object.prototype.toString を渡さないことを確かめる。
+ */
+async function registerPrototypeNullableIcebergUnregistered(): Promise<void> {
+  if (unregisteredIceberg === undefined) {
+    throw new Error("unregistered iceberg experiment is not open");
+  }
+  unregisteredIceberg.prototypeNullableTable = await unregisteredIceberg.store.table(
+    BASIC_TABLE,
+    PROTOTYPE_NULLABLE_SCHEMA,
+  );
+}
+
+/** NULL を許容する toString カラムに値を入れた行を 1 つ追加する */
+function appendPrototypeNullableIcebergUnregistered(): void {
+  const table = unregisteredIceberg?.prototypeNullableTable;
+  if (table === undefined) {
+    throw new Error("prototype nullable iceberg table is not registered");
+  }
+  table.append({ id: 2, value: 2, name: "initial", toString: "explicit" });
+}
+
+/** 初回登録した共有のテーブルへ、Object.prototype と同名のカラムを含む行を 1 つ追加する */
+function appendPrototypeExtendedIcebergUnregistered(): void {
+  const table = unregisteredIceberg?.prototypeTable;
+  if (table === undefined) {
+    throw new Error("prototype extended iceberg table is not registered");
+  }
+  table.append({ id: 2, value: 2, name: "initial", toString: "explicit" });
+}
+
+/** 初回登録した共有のストアから、Object.prototype と同名のカラムを含む行の要約を返す */
+async function readPrototypeIcebergUnregistered(): Promise<{
+  readonly rows: ReturnType<typeof prototypeSummarizedRowsOf>;
+  readonly droppedRows: number;
+}> {
+  if (unregisteredIceberg === undefined) {
+    throw new Error("unregistered iceberg experiment is not open");
+  }
+  const rows = prototypeSummarizedRowsOf(await unregisteredIceberg.store.read(BASIC_TABLE));
+  return { rows, droppedRows: unregisteredIceberg.store.droppedRows };
+}
+
+/** 初回登録した共有のテーブルへ、追加したカラムを含む行を 1 つ追加する */
+function appendExtendedIcebergUnregistered(): void {
+  const table = unregisteredIceberg?.table;
+  if (table === undefined) {
+    throw new Error("unregistered iceberg table is not registered");
+  }
+  table.append({ id: 2, value: 2, name: "initial", note: "explicit", level: 7 });
+}
+
+/** 初回登録した共有のストアを commit し、テーブルの新しい版を返す */
+async function commitIcebergUnregistered(): Promise<number> {
+  if (unregisteredIceberg === undefined) {
+    throw new Error("unregistered iceberg experiment is not open");
+  }
+  await unregisteredIceberg.store.commit();
+  return currentVersionOf(unregisteredIceberg.store, BASIC_TABLE);
+}
+
+/** 初回登録した共有のストアから読んだ行の要約と、捨てた行数を返す */
+async function readIcebergUnregistered(): Promise<{
+  readonly rows: ReturnType<typeof summarizedRowsOf>;
+  readonly droppedRows: number;
+}> {
+  if (unregisteredIceberg === undefined) {
+    throw new Error("unregistered iceberg experiment is not open");
+  }
+  const rows = summarizedRowsOf(await unregisteredIceberg.store.read(BASIC_TABLE));
+  return { rows, droppedRows: unregisteredIceberg.store.droppedRows };
+}
+
+/** 初回登録した共有のストアを閉じる */
+async function closeIcebergUnregistered(): Promise<void> {
+  const state = unregisteredIceberg;
+  if (state === undefined) {
+    return;
+  }
+  unregisteredIceberg = undefined;
+  await state.store.close();
+}
+
+/**
+ * テーブルを登録したことのないタブで、共有しているエンジンと違うスキーマの JSON
+ * テーブルを登録しようとし、拒否された理由を返す
+ *
+ * このタブの低レベル Store の登録もカタログのレコードも無いため、共有しているエンジンに
+ * だけ JSON テーブルの登録がある。ワーカーがエンジンを変更せずに拒否し、高レベル API が
+ * その拒否を SchemaMismatchError として伝えることを確かめる。
+ */
+async function registerJsonMismatchIcebergUnregistered(): Promise<string> {
+  if (unregisteredIceberg === undefined) {
+    throw new Error("unregistered iceberg experiment is not open");
+  }
+  try {
+    await unregisteredIceberg.store.jsonTable(JSON_TABLE, JSON_MISMATCH_SCHEMA);
+  } catch (error) {
+    return registrationErrorNameOf(error);
+  }
+  return "none";
+}
+
+/**
+ * テーブルを登録したことのないタブで、共有しているエンジンと同じスキーマの JSON
+ * テーブルを登録し、結果を返す
+ *
+ * 違うスキーマの登録を拒否した後も、エンジンの登録が同じスキーマのまま残っていることを
+ * 確かめる。
+ */
+async function registerJsonIcebergUnregistered(): Promise<string> {
+  if (unregisteredIceberg === undefined) {
+    throw new Error("unregistered iceberg experiment is not open");
+  }
+  try {
+    await unregisteredIceberg.store.jsonTable(JSON_TABLE, JSON_SCHEMA);
+  } catch (error) {
+    return `rejected: ${String(error)}`;
+  }
+  return "registered";
+}
+
+/**
+ * テーブルを登録したことのないタブで、共有しているエンジンに JSON テーブルとして
+ * 登録されている名前を、スカラーカラムのテーブルとして登録しようとし、拒否された理由を返す
+ *
+ * このタブの低レベル Store の登録もカタログのレコードも無いため、ワーカーがエンジンの
+ * 登録の種別と比べる。高レベル API は、拒否を TableKindMismatchError として伝える。
+ */
+async function registerScalarJsonTableIcebergUnregistered(): Promise<string> {
+  if (unregisteredIceberg === undefined) {
+    throw new Error("unregistered iceberg experiment is not open");
+  }
+  try {
+    await unregisteredIceberg.store.table(JSON_TABLE, BASIC_SCHEMA);
+  } catch (error) {
+    return registrationErrorNameOf(error);
+  }
+  return "registered";
+}
+
+/**
+ * テーブルを登録したことのないタブで、共有しているエンジンにスカラーカラムのテーブル
+ * として登録されている名前を、JSON テーブルとして登録しようとし、拒否された理由を返す
+ */
+async function registerJsonBasicTableIcebergUnregistered(): Promise<string> {
+  if (unregisteredIceberg === undefined) {
+    throw new Error("unregistered iceberg experiment is not open");
+  }
+  try {
+    await unregisteredIceberg.store.jsonTable(BASIC_TABLE, JSON_SCHEMA);
+  } catch (error) {
+    return registrationErrorNameOf(error);
+  }
+  return "registered";
+}
+
+/** 初回登録した共有の JSON テーブルへ、JSON のテキストを 1 件追加する */
+async function appendJsonIcebergUnregistered(text: string): Promise<void> {
+  if (unregisteredIceberg === undefined) {
+    throw new Error("unregistered iceberg experiment is not open");
+  }
+  const table = await unregisteredIceberg.store.jsonTable(JSON_TABLE, JSON_SCHEMA);
+  table.appendJson(text);
+}
+
+/** 初回登録した共有の JSON テーブルを commit し、テーブルの新しい版を返す */
+async function commitJsonIcebergUnregistered(): Promise<number> {
+  if (unregisteredIceberg === undefined) {
+    throw new Error("unregistered iceberg experiment is not open");
+  }
+  await unregisteredIceberg.store.commit();
+  return currentVersionOf(unregisteredIceberg.store, JSON_TABLE);
+}
+
+/** 初回登録した共有の JSON テーブルから読んだ行を返す */
+function readJsonIcebergUnregistered(): Promise<readonly Readonly<Record<string, unknown>>[]> {
+  if (unregisteredIceberg === undefined) {
+    throw new Error("unregistered iceberg experiment is not open");
+  }
+  return unregisteredIceberg.store.read(JSON_TABLE);
+}
+
+/** 共有の Iceberg ストアで、指定した id 以下の行を削除する */
+function deleteIcebergShared(maxId: number): Promise<number> {
+  if (sharedIceberg === undefined) {
+    throw new Error("shared iceberg experiment is not open");
+  }
+  return sharedIceberg.store.deleteWhere(BASIC_TABLE, (row) => Number(row["id"]) <= maxId);
+}
+
+/** 共有の Iceberg ストアでコンパクションを 1 回実行する */
+function compactIcebergShared(): Promise<CompactionResult> {
+  if (sharedIceberg === undefined) {
+    throw new Error("shared iceberg experiment is not open");
+  }
+  return sharedIceberg.store.compact();
+}
+
+/**
+ * 共有の Iceberg ストアのカタログから、spec の状態とデータファイルのパスを読む
+ *
+ * 別のタブが公開した spec が、このタブの commit に取り込まれたかを確かめるために使う。
+ */
+async function icebergSpecState(): Promise<Record<string, unknown>> {
+  if (sharedIceberg === undefined) {
+    throw new Error("shared iceberg experiment is not open");
+  }
+  const catalog = await openCatalog(sharedIceberg.catalogName);
+  try {
+    const record = await catalog.load(BASIC_TABLE);
+    if (record === undefined) {
+      throw new Error("catalog record is missing");
+    }
+    return {
+      ...partitionMetadataStateOf(record),
+      dataPaths: record.dataFiles.map((file) => file.relativePath),
+    };
+  } finally {
+    catalog.close();
+  }
+}
+
+/** 共有の Iceberg ストアを閉じる */
+async function closeIcebergShared(): Promise<void> {
+  const state = sharedIceberg;
+  if (state === undefined) {
+    return;
+  }
+  sharedIceberg = undefined;
+  await state.store.close();
+}
+
+/** 2 つのタブで共有する、JSON テーブルを登録した Iceberg ストアの状態 */
+interface JsonSharedIcebergState {
+  readonly store: IcebergStore;
+}
+
+let jsonSharedIceberg: JsonSharedIcebergState | undefined;
+
+/**
+ * JSON テーブルを登録した共有の Iceberg ストアを開く
+ *
+ * 別のタブが、カタログのレコードを作らずにエンジンへ JSON テーブルを登録した状態を作る。
+ * そのエンジンへ、違うスキーマの JSON テーブルを登録しようとしたときの契約を確かめる。
+ */
+async function openIcebergJsonShared(directory: string): Promise<void> {
+  if (jsonSharedIceberg !== undefined) {
+    throw new Error("json iceberg experiment is already open");
+  }
+  const catalogName = catalogNameOf(directory);
+  const store = await openIcebergStoreInternal(
+    {
+      directory,
+      catalogName,
+      autoCommitIntervalMs: 0,
+      autoCompactMinSegments: 0,
+      snapshotRetentionCount: 5,
+    },
+    { initialWallOffsetMs: -(Date.now() % 3_600_000) },
+  );
+  // 登録だけを行い、commit しない。カタログにはレコードが無く、共有しているエンジンに
+  // だけ登録がある状態にする
+  await store.jsonTable(JSON_TABLE, JSON_SCHEMA);
+  jsonSharedIceberg = { store };
+}
+
+/** 共有の JSON テーブルから読んだ行を返す */
+function readJsonIcebergShared(): Promise<readonly Readonly<Record<string, unknown>>[]> {
+  if (jsonSharedIceberg === undefined) {
+    throw new Error("json iceberg experiment is not open");
+  }
+  return jsonSharedIceberg.store.read(JSON_TABLE);
+}
+
+/** 共有の JSON テーブルを登録した Iceberg ストアを閉じる */
+async function closeIcebergJsonShared(): Promise<void> {
+  const state = jsonSharedIceberg;
+  if (state === undefined) {
+    return;
+  }
+  jsonSharedIceberg = undefined;
+  await state.store.close();
+}
+
+/**
+ * A→B→A と spec を戻したときに、現在の spec の変更が commit で公開されるかを確かめる
+ *
+ * 履歴の長さが同じまま現在の spec だけが戻るため、カタログの現在の spec を優先すると、
+ * メモリ上の現在の spec が commit で公開されず、metadata.json の default-spec-id と、
+ * エンジンが新しい行に使う spec が食い違う。
+ */
+async function partitionSwitchRoundTrip(directory: string): Promise<Record<string, unknown>> {
+  const catalogName = catalogNameOf(directory);
+  const tableName = "switch_events";
+  const options = {
+    directory,
+    catalogName,
+    autoCommitIntervalMs: 0,
+    autoCompactMinSegments: 0,
+  } as const;
+  const store = await IcebergStore.open(options);
+  let published: Record<string, unknown>;
+  try {
+    const table = await store.table(tableName, BASIC_SCHEMA);
+    table.append({ id: 1, value: 1, name: "a" });
+    await store.commit();
+    // A (hour) → B (identity) へ変えて公開し、履歴の長さを 2 にする
+    await store.alterPartition(tableName, { column: "name", transform: "identity" });
+    table.append({ id: 2, value: 2, name: "b" });
+    await store.commit();
+    // B → A へ戻す。履歴の長さは変わらず、現在の spec だけが変わる
+    const specId = await store.alterPartition(tableName, { transform: "hour" });
+    table.append({ id: 3, value: 3, name: "c" });
+    await store.commit();
+    const catalog = await openCatalog(catalogName);
+    try {
+      const record = await catalog.load(tableName);
+      if (record === undefined) {
+        throw new Error("catalog record is missing");
+      }
+      published = {
+        returnedSpecId: specId,
+        ...partitionMetadataStateOf(record),
+        dataPaths: record.dataFiles.map((file) => file.relativePath),
+      };
+    } finally {
+      catalog.close();
+    }
+  } finally {
+    await store.close();
+  }
+
+  // 開き直しても、公開した現在の spec のまま読める
+  const reopened = await IcebergStore.open(options);
+  try {
+    await reopened.table(tableName, BASIC_SCHEMA);
+    const rows = await reopened.read(tableName);
+    const snapshot = await reopened.snapshot();
+    try {
+      const record = snapshot.records.get(tableName);
+      if (record === undefined) {
+        throw new Error("catalog record is missing");
+      }
+      return {
+        ...published,
+        reopened: partitionMetadataStateOf(record),
+        count: rows.length,
+      };
+    } finally {
+      await snapshot.close();
+    }
+  } finally {
+    await reopened.close();
+    await IcebergStore.destroy(directory, catalogName);
+  }
+}
+
+/**
+ * 複数パーティションのうち 1 つだけを書き換えたときに、コンパクションが公開できるかを
+ * 確かめる
+ *
+ * カタログの新しい版には、書き換えた出力と、書き換えていない before のセグメントが
+ * 混ざる。before と after の両方のセグメントを取得できるようにしないと、書き換えて
+ * いないセグメントを公開するときに unknown segment で失敗する。
+ */
+async function multiPartitionCompact(directory: string): Promise<Record<string, unknown>> {
+  const hourMs = 3_600_000;
+  const tableName = "compact_events";
+  // ウィンドウの先頭に合わせ、時間パーティションがテストの途中で切り替わらないようにする
+  const store = await openIcebergStoreInternal(
+    {
+      directory,
+      catalogName: catalogNameOf(directory),
+      autoCommitIntervalMs: 0,
+      autoCompactMinSegments: 0,
+    },
+    { initialWallOffsetMs: -(Date.now() % hourMs) },
+  );
+  try {
+    const table = await store.table(tableName, BASIC_SCHEMA);
+    // 1 つ目の時間パーティションに、commit を挟んで 2 つのセグメントを作る
+    table.append({ id: 1, value: 1, name: "a" });
+    await store.commit();
+    table.append({ id: 2, value: 2, name: "b" });
+    await store.commit();
+    // 時計を 1 時間進め、2 つ目の時間パーティションに 1 つのセグメントを作る
+    await storeInternalOperations(store).advanceClock(hourMs);
+    table.append({ id: 3, value: 3, name: "c" });
+    await store.commit();
+
+    const before = await store.snapshot();
+    let beforeSegments: number;
+    let beforePartitions: number;
+    try {
+      const segments = before.segments.filter((segment) => segment.table === tableName);
+      beforeSegments = segments.length;
+      beforePartitions = new Set(segments.map((segment) => segment.partitionStartMs)).size;
+    } finally {
+      await before.close();
+    }
+    const result = await store.compact();
+    const rows = await store.read(tableName);
+    const snapshot = await store.snapshot();
+    try {
+      const record = snapshot.records.get(tableName);
+      return {
+        beforeSegments,
+        beforePartitions,
+        compacted: result.compacted,
+        replaced: result.replaced,
+        count: rows.length,
+        dataFiles: record?.dataFiles.length ?? -1,
+      };
+    } finally {
+      await snapshot.close();
+    }
+  } finally {
+    await store.close();
+    await IcebergStore.destroy(directory, catalogNameOf(directory));
+  }
+}
+
+/**
+ * 0 ファイルのテーブルでスキーマを広げ、コンパクションを挟んでも、次の commit が
+ * スキーマの変更を公開できるかを確かめる
+ *
+ * 0 ファイルのテーブルは、コンパクションでは公開する版を作らない。そこでスキーマの
+ * 変更を完了してしまうと、次の commit が古いスキーマの metadata.json に対して新しい
+ * スキーマを append しようとして、恒久的に失敗する。
+ */
+async function schemaExtensionAfterCompact(directory: string): Promise<Record<string, unknown>> {
+  const hourMs = 3_600_000;
+  const catalogName = catalogNameOf(directory);
+  const tableName = "schema_after_compact";
+  const store = await openIcebergStoreInternal(
+    {
+      directory,
+      catalogName,
+      autoCommitIntervalMs: 0,
+      autoCompactMinSegments: 0,
+      retention: { maxAgeMs: hourMs },
+    },
+    { initialWallOffsetMs: -(Date.now() % hourMs) },
+  );
+  try {
+    const table = await store.table(tableName, BASIC_SCHEMA);
+    table.append({ id: 1, value: 1, name: "a" });
+    await store.commit();
+    // 実時間を待たず、期限切れにしてデータファイルを 0 にする
+    await storeInternalOperations(store).advanceClock(2 * hourMs);
+    await store.commit();
+    const expired = await store.snapshot();
+    let filesAfterExpiry: number;
+    try {
+      filesAfterExpiry = expired.records.get(tableName)?.dataFiles.length ?? -1;
+    } finally {
+      await expired.close();
+    }
+    // 0 ファイルのテーブルのスキーマを広げる。まだ公開しない
+    const extended = await store.table(tableName, { ...BASIC_SCHEMA, note: "string?" });
+    // 公開する版を作らないコンパクションで、スキーマの変更を完了してはならない
+    const compacted = await store.compact();
+    extended.append({ id: 2, value: 2, name: "b", note: "x" });
+    let commitError = "none";
+    try {
+      await store.commit();
+    } catch (error) {
+      commitError = errorMessage(error);
+    }
+    const rows = await store.read(tableName);
+    const snapshot = await store.snapshot();
+    try {
+      const record = snapshot.records.get(tableName);
+      if (record === undefined) {
+        throw new Error("catalog record is missing");
+      }
+      return {
+        filesAfterExpiry,
+        compacted: compacted.compacted,
+        commitError,
+        count: rows.length,
+        ...partitionMetadataStateOf(record),
+        userFields: userFieldsOfMetadata(record.metadataBytes)?.map((field) => field.name) ?? [],
+      };
+    } finally {
+      await snapshot.close();
+    }
+  } finally {
+    await store.close();
+    await IcebergStore.destroy(directory, catalogName);
+  }
+}
+
+/**
+ * スキーマを広げた commit の直後にコンパクションする
+ *
+ * commit の書き換えは、カタログの過去の版が参照するファイルを読めるように、元のセグメントを
+ * エンジンの確定済みの一覧に残す。その入力をコンパクションの候補に残すと、行リネージを
+ * 持たない入力を書き直そうとして、コンパクションが中断する。
+ */
+async function schemaExtensionThenCompaction(directory: string): Promise<Record<string, unknown>> {
+  const catalogName = catalogNameOf(directory);
+  const tableName = "schema_compact_events";
+  const store = await IcebergStore.open({
+    directory,
+    catalogName,
+    autoCommitIntervalMs: 0,
+    autoCompactMinSegments: 0,
+    snapshotRetentionCount: 5,
+  });
+  try {
+    const table = await store.table(tableName, BASIC_SCHEMA);
+    table.append({ id: 1, value: 1, name: "a" });
+    await store.commit();
+    // カラムを足して commit する。既存のファイルは新しいスキーマで書き直して公開する
+    const extended = await store.table(tableName, EXTENDED_SCHEMA);
+    extended.append({ id: 2, value: 2, name: "b", note: "x" });
+    let commitError = "none";
+    try {
+      await store.commit();
+    } catch (error) {
+      commitError = errorMessage(error);
+    }
+    // 書き換えの入力を候補に残したままコンパクションすると、中断して reject する
+    let compactError = "none";
+    let compacted = -1;
+    let replaced = -1;
+    try {
+      const result = await store.compact();
+      ({ compacted, replaced } = result);
+    } catch (error) {
+      compactError = errorMessage(error);
+    }
+    let readError = "none";
+    let count = -1;
+    try {
+      const rows = await store.read(tableName);
+      count = rows.length;
+    } catch (error) {
+      readError = errorMessage(error);
+    }
+    const snapshot = await store.snapshot();
+    try {
+      const record = snapshot.records.get(tableName);
+      if (record === undefined) {
+        throw new Error("catalog record is missing");
+      }
+      return {
+        commitError,
+        compactError,
+        compacted,
+        replaced,
+        readError,
+        count,
+        ...partitionMetadataStateOf(record),
+        dataFiles: record.dataFiles.length,
+      };
+    } finally {
+      await snapshot.close();
+    }
+  } finally {
+    await store.close();
+    await IcebergStore.destroy(directory, catalogName);
+  }
+}
+
+/**
+ * コンパクションの公開に失敗しても、先に公開したスキーマの書き換えの出力を削除しない
+ *
+ * カタログの記録を壊すと、コンパクションの版を組み立てる途中で失敗する。スキーマを広げた
+ * テーブルの書き換えはコンパクションの前に公開済みである。その出力まで退役させると、現行の
+ * metadata.json が参照する Parquet が確定済みの一覧から外れ、行が読めなくなる。
+ */
+async function compactionPublishFailure(directory: string): Promise<Record<string, unknown>> {
+  const catalogName = catalogNameOf(directory);
+  const tableName = "failure_events";
+  const otherTable = "failure_other_events";
+  const store = await IcebergStore.open({
+    directory,
+    catalogName,
+    autoCommitIntervalMs: 0,
+    autoCompactMinSegments: 0,
+    snapshotRetentionCount: 5,
+  });
+  // カタログの記録を壊すために、ストアとは別の接続を使う
+  const catalog = await openCatalog(catalogName);
+  let otherRecord: CatalogRecord | undefined;
+  try {
+    const table = await store.table(tableName, BASIC_SCHEMA);
+    table.append({ id: 1, value: 1, name: "a" });
+    await store.commit();
+    // 同じ時間パーティションに、コンパクションの対象になるセグメントを 2 つ作る
+    const other = await store.table(otherTable, BASIC_SCHEMA);
+    other.append({ id: 1, value: 1, name: "x" });
+    await store.commit();
+    other.append({ id: 2, value: 2, name: "y" });
+    await store.commit();
+    // まだ公開しないスキーマの変更を積む。コンパクションが先に書き換えを公開する
+    await store.table(tableName, EXTENDED_SCHEMA);
+    // 別のテーブルのカタログの記録を壊し、コンパクションの公開だけを失敗させる
+    otherRecord = await catalog.load(otherTable);
+    if (otherRecord === undefined) {
+      throw new Error("catalog record is missing");
+    }
+    await catalog.publishMaintenance(
+      [{ ...otherRecord, manifestsJson: "{not a manifest list" }],
+      new Map(),
+      new Set(),
+    );
+    let compactError = "none";
+    try {
+      await store.compact();
+    } catch (error) {
+      compactError = errorMessage(error);
+    }
+    // スキーマを広げたテーブルの行は、公開済みの書き換えの出力から読めなければならない
+    let readError = "none";
+    let count = -1;
+    try {
+      const rows = await store.read(tableName);
+      count = rows.length;
+    } catch (error) {
+      readError = errorMessage(error);
+    }
+    const snapshot = await store.snapshot();
+    let currentPaths: string[] = [];
+    try {
+      const record = snapshot.records.get(tableName);
+      if (record === undefined) {
+        throw new Error("catalog record is missing");
+      }
+      currentPaths = record.dataFiles.map((file) => file.relativePath);
+    } finally {
+      await snapshot.close();
+    }
+    // 現行の metadata.json が参照する Parquet を、削除待ちに載せていない
+    const retired = new Set(await catalog.retiredFiles());
+    const retiredCurrentFiles = currentPaths.filter((path) => retired.has(path));
+    // 壊した記録を戻し、どちらのテーブルも読み続けられることを確かめる
+    await catalog.publishMaintenance([otherRecord], new Map(), new Set());
+    await store.commit();
+    const restoredRows = await store.read(tableName);
+    const restoredOtherRows = await store.read(otherTable);
+    return {
+      compactError,
+      readError,
+      count,
+      currentPaths,
+      retiredCurrentFiles,
+      afterRestoreCount: restoredRows.length,
+      afterRestoreOtherCount: restoredOtherRows.length,
+    };
+  } finally {
+    catalog.close();
+    await store.close();
+    await IcebergStore.destroy(directory, catalogName);
+  }
+}
+
+/**
+ * スキーマを広げた commit の後にストアを開き直し、コンパクションできるかを確かめる
+ *
+ * 開き直すと、エンジンは保存されているファイルから入力と出力の両方を一覧へ戻す。
+ * カタログの現在の版が持つ来歴だけで書き直すと、来歴の無い入力を候補にしてしまい、
+ * 開き直すたびにコンパクションが中断する。
+ */
+async function schemaExtensionReopenCompaction(
+  directory: string,
+): Promise<Record<string, unknown>> {
+  const catalogName = catalogNameOf(directory);
+  const tableName = "reopen_compact_events";
+  const options = {
+    directory,
+    catalogName,
+    autoCommitIntervalMs: 0,
+    autoCompactMinSegments: 0,
+    snapshotRetentionCount: 5,
+  } as const;
+  const store = await IcebergStore.open(options);
+  try {
+    const table = await store.table(tableName, BASIC_SCHEMA);
+    table.append({ id: 1, value: 1, name: "a" });
+    await store.commit();
+    const extended = await store.table(tableName, EXTENDED_SCHEMA);
+    extended.append({ id: 2, value: 2, name: "b", note: "x" });
+    await store.commit();
+  } finally {
+    await store.close();
+  }
+  const reopened = await IcebergStore.open(options);
+  try {
+    await reopened.table(tableName, EXTENDED_SCHEMA);
+    let firstError = "none";
+    let first = -1;
+    try {
+      const result = await reopened.compact();
+      first = result.compacted;
+    } catch (error) {
+      firstError = errorMessage(error);
+    }
+    let secondError = "none";
+    let second = -1;
+    try {
+      const result = await reopened.compact();
+      second = result.compacted;
+    } catch (error) {
+      secondError = errorMessage(error);
+    }
+    const rows = await reopened.read(tableName);
+    return { firstError, first, secondError, second, count: rows.length };
+  } finally {
+    await reopened.close();
+    await IcebergStore.destroy(directory, catalogName);
+  }
+}
+
+/**
+ * 別のタブの spec やスキーマを取り込んでも、未送信の行を黙って失わないことを確かめる
+ *
+ * 低レベル Store の `synchronizeTable` は、カタログから取り込んだ定義をワーカーへ
+ * 依頼せずに、このタブの登録だけを合わせ直す。spec の履歴だけが伸びた場合は Table を
+ * 作り直さず、スキーマが広がった場合は作り直す前に旧 Table の未送信の行を flush する。
+ *
+ * 2 つの Store は同じディレクトリを開き、SharedWorker のエンジンを共有する。行の
+ * 自動送信がテストの途中で走らないよう、送信の間隔を長くしておく。
+ */
+async function registrationSyncScenario(directory: string): Promise<Record<string, unknown>> {
+  const internal = {
+    compactionMinSegments: 0,
+    batchIntervalMs: 60_000,
+  } as const;
+  const first = await openConfiguredStore({ directory }, internal);
+  const second = await openConfiguredStore({ directory }, internal);
+  const hour = [{ transform: "hour" }] as const;
+  const identity = [{ column: "name", transform: "identity" }] as const;
+  try {
+    // 1. spec の履歴だけが伸びた場合
+    const table = await first.table(BASIC_TABLE, BASIC_SCHEMA, {
+      partitions: [hour],
+      defaultSpecId: 0,
+    });
+    table.append({ id: 1, value: 1, name: "published" });
+    await first.commit();
+    const synced = await second.table(BASIC_TABLE, BASIC_SCHEMA, {
+      partitions: [hour],
+      defaultSpecId: 0,
+    });
+    // commit も flush もせずに、行をメインスレッドへ溜める
+    synced.append({ id: 2, value: 2, name: "buffered" });
+    // 別のタブが spec の履歴だけを増やして公開した状態にする。現在の spec は hour のまま
+    second.synchronizeTable(BASIC_TABLE, fieldsOf(BASIC_SCHEMA), [hour, identity], 0);
+    // 履歴を取り込んだ後に登録し直しても、Table は作り直されない
+    const reregistered = await second.table(BASIC_TABLE, BASIC_SCHEMA, {
+      partitions: [hour, identity],
+      defaultSpecId: 0,
+    });
+    const reusedTable = reregistered === synced;
+    await second.commit();
+    const snapshot = await second.snapshot();
+    let publishedRows = 0;
+    try {
+      for (const segment of snapshot.segments) {
+        if (segment.table === BASIC_TABLE) {
+          publishedRows += Number(segment.rows ?? 0n);
+        }
+      }
+    } finally {
+      await snapshot.close();
+    }
+
+    // 2. スキーマが広がった場合
+    const evolving = await second.table("evolving", BASIC_SCHEMA, {
+      partitions: [hour],
+      defaultSpecId: 0,
+    });
+    // flush せずに、旧スキーマの行を 1 つ溜める
+    evolving.append({ id: 3, value: 3, name: "old" });
+    // 別のタブが末尾へカラムを追加した。共有しているエンジンのスキーマも広がる
+    await first.table("evolving", EXTENDED_SCHEMA, {
+      partitions: [hour],
+      defaultSpecId: 0,
+    });
+    second.synchronizeTable("evolving", fieldsOf(EXTENDED_SCHEMA), [hour], 0);
+    const extended = await second.table("evolving", EXTENDED_SCHEMA, {
+      partitions: [hour],
+      defaultSpecId: 0,
+    });
+    // 置き換えた Table は新しいスキーマで作り直されている
+    const replacedTable = extended !== evolving;
+    // 旧 Table の行は置き換える前に送られ、新しいスキーマと食い違うため捨てられる
+    await second.commit();
+    const { droppedRows } = second;
+    return { reusedTable, publishedRows, replacedTable, droppedRows };
+  } finally {
+    await second.close();
+    await first.close();
+  }
+}
+
+/**
+ * 未送信の行を残したままスキーマを広げても、行を既定値で埋めて保持することを確かめる
+ *
+ * `table()` は末尾へのカラム追加のために、ワーカーのエンジンのスキーマを先に広げる。
+ * 旧スキーマの行をメインスレッドに溜めたままスキーマを広げると、その行を後から送っても
+ * カラム数が合わずに捨てられる。docs/API.md のとおりカラム追加前の行は既定値で埋める
+ * ため、スキーマを広げる前に旧スキーマのセグメントとして確定させる必要がある。
+ *
+ * 行の自動送信がテストの途中で走らないよう、送信の間隔を長くしておく。呼び出し側が
+ * 明示的に flush してからスキーマを広げる経路も、同じ結果になることを同時に確かめる。
+ */
+async function schemaExtensionBeforeFlushScenario(
+  directory: string,
+): Promise<Record<string, unknown>> {
+  const tableName = "buffered_events";
+  const flushedName = "flushed_events";
+  // 追加するカラムは、既存の行を既定値で埋められることを確かめるため NULL を許容しない
+  const extendedSchema = { ...BASIC_SCHEMA, note: "string", level: "int32" } as const;
+  const defaults = { note: "backfilled", level: 42 } as const;
+  const catalogName = catalogNameOf(directory);
+  const store = await openIcebergStoreInternal(
+    {
+      directory,
+      catalogName,
+      autoCommitIntervalMs: 0,
+      autoCompactMinSegments: 0,
+      snapshotRetentionCount: 5,
+    },
+    // 既定の送信の間隔は 250 ミリ秒であり、スキーマを広げるまでの間に自動で送られる
+    // ことがある。未送信のままスキーマを広げる経路を確かめるため、長くする
+    { batchIntervalMs: 60_000 },
+  );
+  try {
+    // 1. 未送信の行を残したままスキーマを広げる
+    const table = await store.table(tableName, BASIC_SCHEMA);
+    table.append({ id: 1, value: 1, name: "published" });
+    await store.commit();
+    // commit も flush もせずに、旧スキーマの行をメインスレッドへ溜める
+    table.append({ id: 2, value: 2, name: "buffered" });
+    // スキーマを広げる。この行はまだワーカーへ送られていない
+    const extended = await store.table(tableName, extendedSchema, { defaults });
+    extended.append({ id: 3, value: 3, name: "appended", note: "explicit", level: 7 });
+    await store.commit();
+    const bufferedRows = summarizedRowsOf(await store.read(tableName));
+    const bufferedDropped = store.droppedRows;
+
+    // 2. 呼び出し側が先に flush してからスキーマを広げる経路
+    const flushed = await store.table(flushedName, BASIC_SCHEMA);
+    flushed.append({ id: 10, value: 10, name: "published" });
+    await store.commit();
+    flushed.append({ id: 11, value: 11, name: "flushed" });
+    flushed.flush();
+    const flushedExtended = await store.table(flushedName, extendedSchema, { defaults });
+    flushedExtended.append({ id: 12, value: 12, name: "appended", note: "explicit", level: 7 });
+    await store.commit();
+    const flushedRows = summarizedRowsOf(await store.read(flushedName));
+    const flushedDropped = store.droppedRows - bufferedDropped;
+
+    return { bufferedRows, bufferedDropped, flushedRows, flushedDropped };
+  } finally {
+    await store.close();
+    await IcebergStore.destroy(directory, catalogName).catch(() => {});
+  }
+}
+
+/**
+ * 初回 commit の前にスキーマを広げても、拡張前の行を既定値で埋めて保持することを確かめる
+ *
+ * カタログにレコードが無い (一度も commit していない) テーブルでも、`table()` は
+ * スキーマを広げる前に旧スキーマのセグメントを確定させる。commit 時にそのセグメントを
+ * 書き直さないと、旧スキーマの Parquet が新しい metadata.json に載り、`read()` が
+ * 追加したカラムを見つけられずに失敗する。
+ *
+ * 既存の `schemaExtensionBeforeFlushScenario` は初回の commit を挟むため、この経路を
+ * 通らない。初回 commit の前だけを確かめる。
+ */
+async function schemaExtensionBeforeFirstCommitScenario(
+  directory: string,
+): Promise<Record<string, unknown>> {
+  const catalogName = catalogNameOf(directory);
+  // 追加するカラムは、既存の行を既定値で埋められることを確かめるため NULL を許容しない
+  const extendedSchema = { ...BASIC_SCHEMA, note: "string", level: "int32" } as const;
+  const defaults = { note: "backfilled", level: 42 } as const;
+  const store = await IcebergStore.open({
+    directory,
+    catalogName,
+    autoCommitIntervalMs: 0,
+    autoCompactMinSegments: 0,
+    snapshotRetentionCount: 5,
+  });
+  try {
+    // 一度も commit しないまま、旧スキーマの行を確定させる
+    const table = await store.table(BASIC_TABLE, BASIC_SCHEMA);
+    table.append({ id: 1, value: 1, name: "before" });
+    // table() はスキーマを広げる前に、旧スキーマのセグメントを確定させる
+    const extended = await store.table(BASIC_TABLE, extendedSchema, { defaults });
+    extended.append({ id: 2, value: 2, name: "after", note: "explicit", level: 7 });
+    await store.commit();
+    const rows = summarizedRowsOf(await store.read(BASIC_TABLE));
+    const { droppedRows } = store;
+    const snapshot = await store.snapshot();
+    try {
+      const record = snapshot.records.get(BASIC_TABLE);
+      if (record === undefined) {
+        throw new Error("catalog record is missing");
+      }
+      return {
+        rows,
+        droppedRows,
+        // 公開した metadata.json のスキーマが、追加したカラムまで含んでいることを確かめる
+        userFields: userFieldsOfMetadata(record.metadataBytes)?.map((field) => field.name) ?? [],
+        dataFiles: record.dataFiles.length,
+      };
+    } finally {
+      await snapshot.close();
+    }
+  } finally {
+    await store.close();
+    await IcebergStore.destroy(directory, catalogName).catch(() => {});
+  }
+}
+
+/**
+ * 初回 commit の前に 2 回スキーマを広げ、2 回目の登録で既定値を省略しても保持することを
+ * 確かめる
+ *
+ * 未公開のスキーマ変更がある間に同じテーブルを登録し直すと、登録の既定値が空になる。
+ * そのまま commit すると、未公開セグメントの書き直しで NULL を許容しない追加カラムを
+ * 埋められず、UnexpectedNull で失敗し続ける。以前に指定した既定値を引き継ぎ、2 回目の
+ * 登録に含まれない既定値も保持しなければならない。
+ */
+async function schemaExtensionRepeatedBeforeFirstCommitScenario(
+  directory: string,
+): Promise<Record<string, unknown>> {
+  const catalogName = catalogNameOf(directory);
+  // 1 回目の拡張で追加するカラムだけを持つスキーマ
+  const noteSchema = { ...BASIC_SCHEMA, note: "string" } as const;
+  const store = await IcebergStore.open({
+    directory,
+    catalogName,
+    autoCommitIntervalMs: 0,
+    autoCompactMinSegments: 0,
+    snapshotRetentionCount: 5,
+  });
+  try {
+    // 一度も commit しないまま、基本スキーマの行を確定させる
+    const table = await store.table(BASIC_TABLE, BASIC_SCHEMA);
+    table.append({ id: 1, value: 1, name: "before" });
+    // 1 回目の拡張。note の既定値だけを指定する
+    const noted = await store.table(BASIC_TABLE, noteSchema, {
+      defaults: { note: "backfilled" },
+    });
+    noted.append({ id: 2, value: 2, name: "noted", note: "first" });
+    // 2 回目の拡張。level の既定値だけを指定し、1 回目に指定した note の既定値を含めない
+    const leveled = await store.table(BASIC_TABLE, REQUIRED_EXTENDED_SCHEMA, {
+      defaults: { level: 42 },
+    });
+    leveled.append({ id: 3, value: 3, name: "leveled", note: "explicit", level: 7 });
+    // 同じスキーマを既定値なしで登録し直しても、必要な既定値を保持しなければならない
+    await store.table(BASIC_TABLE, REQUIRED_EXTENDED_SCHEMA);
+    await store.commit();
+    const rows = summarizedRowsOf(await store.read(BASIC_TABLE));
+    const { droppedRows } = store;
+    const snapshot = await store.snapshot();
+    try {
+      const record = snapshot.records.get(BASIC_TABLE);
+      if (record === undefined) {
+        throw new Error("catalog record is missing");
+      }
+      return {
+        rows,
+        droppedRows,
+        // 公開した metadata.json のスキーマが、2 回の拡張をすべて含んでいることを確かめる
+        userFields: userFieldsOfMetadata(record.metadataBytes)?.map((field) => field.name) ?? [],
+        dataFiles: record.dataFiles.length,
+      };
+    } finally {
+      await snapshot.close();
+    }
+  } finally {
+    await store.close();
+    await IcebergStore.destroy(directory, catalogName).catch(() => {});
+  }
+}
+
+/**
+ * スキーマの書き換えに失敗しても、書き換えの間に別のタブが確定させたセグメントを
+ * 退役させないことを確かめる
+ *
+ * 書き換えの catch が before の後に現れたセグメントをすべて退役させると、書き換えの
+ * 最中に別のタブが確定させたセグメントまで一覧から外れ、その行が公開できなくなる。
+ */
+async function schemaRewriteFailureScenario(directory: string): Promise<Record<string, unknown>> {
+  const catalogName = catalogNameOf(directory);
+  const tableName = "rewrite_events";
+  const otherTable = "rewrite_other_events";
+  // 最初のパーティションを大きなファイルにし、最後に消すのは小さなパーティションにする。
+  // 書き換えの途中で別のタブが確定させたセグメントを失わないことを確かめるため、
+  // 書き換えるパーティションは十分に多くする。行数は既定のタイムアウトに余裕を
+  // 持たせるために抑えてある
+  const largeRows = 200_000;
+  // 最後のパーティションは消す対象である。消すまでに書き換えが終わらないよう、
+  // 書き換えるパーティションを十分に用意する
+  const tailPartitions = 150;
+  const tailRows = 1000;
+  const store = await IcebergStore.open({
+    directory,
+    catalogName,
+    autoCommitIntervalMs: 0,
+    autoCompactMinSegments: 0,
+    snapshotRetentionCount: 5,
+  });
+  const catalog = await openCatalog(catalogName);
+  const other = await openConfiguredStore(
+    { directory },
+    { compactionMinSegments: 0, keepSupersededSegments: true, batchIntervalMs: 60_000 },
+  );
+  try {
+    const table = await store.table(tableName, BASIC_SCHEMA, {
+      partition: { column: "name", transform: "identity" },
+    });
+    const ids = new Int32Array(largeRows);
+    const values = new Float64Array(largeRows);
+    const names: string[] = [];
+    for (let index = 0; index < largeRows; index += 1) {
+      ids[index] = index;
+      values[index] = index;
+      names.push("large");
+    }
+    table.appendBatch({ id: ids, value: values, name: names });
+    for (let index = 0; index < tailPartitions; index += 1) {
+      const tailIds = new Int32Array(tailRows);
+      const tailValues = new Float64Array(tailRows);
+      const tailNames: string[] = [];
+      for (let row = 0; row < tailRows; row += 1) {
+        tailIds[row] = row;
+        tailValues[row] = row;
+        tailNames.push(`tail-${index}`);
+      }
+      table.appendBatch({ id: tailIds, value: tailValues, name: tailNames });
+    }
+    await store.commit();
+
+    // 失敗した書き換えが作った出力を、失敗の後に特定できるように、書き換えの前の
+    // ファイルを控えておく。データファイルはテーブルのディレクトリの下だけに増える
+    const filesOfTable = async (): Promise<ReadonlySet<string>> => {
+      const files = await listOpfsFiles(directory);
+      return new Set(
+        files.map((file) => file.path).filter((path) => path.startsWith(`tables/${tableName}/`)),
+      );
+    };
+    const beforeRewriteFiles = await filesOfTable();
+    // 書き換えが始まったことを確かめるために、書き換えの前のセグメントも控えておく
+    const beforeRewriteSegments = new Set<string>();
+    {
+      const beforeSnapshot = await other.snapshot();
+      try {
+        for (const segment of beforeSnapshot.segments) {
+          if (segment.table === tableName) {
+            beforeRewriteSegments.add(segment.path);
+          }
+        }
+      } finally {
+        await beforeSnapshot.close();
+      }
+    }
+
+    // 別のタブが確定させるセグメントを置くテーブルも、このストアに登録しておく。
+    // 失敗したときの退役は、登録しているテーブルのセグメントだけを対象にするためである
+    await store.table(otherTable, BASIC_SCHEMA);
+    const otherRaw = await other.table(otherTable, BASIC_SCHEMA, {
+      partitions: [hourPartition()],
+      defaultSpecId: 0,
+    });
+
+    const record = await catalog.load(tableName);
+    if (record === undefined) {
+      throw new Error("catalog record is missing");
+    }
+    const lastFile = record.dataFiles.at(-1)?.relativePath;
+    if (lastFile === undefined) {
+      throw new Error("catalog record has no data file");
+    }
+
+    // スキーマを広げる。次の commit がカタログのデータファイルをすべて書き換える
+    await store.table(tableName, EXTENDED_SCHEMA, {
+      partition: { column: "name", transform: "identity" },
+    });
+    const startedAt = performance.now();
+    const rewriting = store.commit();
+
+    // 書き換えは、対象の一覧を取ってから始まる。最初の出力が確定済みの一覧に現れた
+    // 時点で、その一覧は取れている。実時間を待つのではなく、この出力を待つことで、
+    // 書き換えの速さによらずに、別のタブの行を書き換えの途中で確定させられる
+    const waitForRewriteOutput = async (): Promise<void> => {
+      for (let attempt = 0; attempt < 5000; attempt += 1) {
+        const listing = await other.snapshot();
+        try {
+          const output = listing.segments.find(
+            (segment) => segment.table === tableName && !beforeRewriteSegments.has(segment.path),
+          );
+          if (output !== undefined) {
+            return;
+          }
+        } finally {
+          await listing.close();
+        }
+        await sleep(2);
+      }
+      throw new Error("the schema rewrite did not produce an output in time");
+    };
+    await waitForRewriteOutput();
+    otherRaw.append({ id: 1, value: 1, name: "other" });
+    const otherCommit = other.commit();
+    // 行の書き込みが終わり、セグメントが確定済みの一覧に入るまで待つ。書き換えは
+    // パーティションごとに進むため、先にセグメントが確定したことを確かめてから、
+    // 最後のパーティションのファイルを消す
+    let sealedSegments = 0;
+    for (let attempt = 0; attempt < 1500 && sealedSegments === 0; attempt += 1) {
+      const sealedSnapshot = await other.snapshot();
+      try {
+        sealedSegments = sealedSnapshot.segments.filter(
+          (segment) => segment.table === otherTable,
+        ).length;
+      } finally {
+        await sealedSnapshot.close();
+      }
+      if (sealedSegments === 0) {
+        await sleep(2);
+      }
+    }
+    const sealedAtMs = performance.now() - startedAt;
+    // 最後に書き換えるパーティションのファイルを消し、書き換えを失敗させる
+    await deleteOpfsFile(directory, lastFile);
+    const deletedAtMs = performance.now() - startedAt;
+
+    const commitError = await errorOfOperation(() => rewriting);
+    const commitMs = performance.now() - startedAt;
+    await otherCommit;
+    const otherSnapshot = await other.snapshot();
+    let otherSegments = 0;
+    let otherSegmentPaths: readonly string[] = [];
+    let tableSegmentPaths: readonly string[] = [];
+    try {
+      const segments = otherSnapshot.segments.filter((segment) => segment.table === otherTable);
+      otherSegments = segments.length;
+      otherSegmentPaths = segments.map((segment) => segment.path);
+      tableSegmentPaths = otherSnapshot.segments
+        .filter((segment) => segment.table === tableName)
+        .map((segment) => segment.path);
+    } finally {
+      await otherSnapshot.close();
+    }
+    // セグメントのファイルも OPFS に残っている
+    const files = await listOpfsFiles(directory);
+    const remainingFiles = new Set(files.map((file) => file.path));
+    const otherFilesExist = otherSegmentPaths.every((path) => remainingFiles.has(path));
+    // 失敗した書き換えが、失敗するまでに作った出力を特定する。書き換えの前に無かった
+    // ファイルが、この書き換えの出力である
+    const rewriteOutputs = [...remainingFiles].filter(
+      (path) => path.startsWith(`tables/${tableName}/`) && !beforeRewriteFiles.has(path),
+    );
+    // 退役した出力は、確定済みの一覧から外れて削除待ちに載る。物理的な削除は、次の
+    // 保守の周期で行う
+    const retiredFiles = new Set(await catalog.retiredFiles());
+    const retiredOutputs = rewriteOutputs.filter((path) => retiredFiles.has(path));
+    const sealedOutputs = rewriteOutputs.filter((path) => tableSegmentPaths.includes(path));
+
+    // ストアを閉じてから、確定させたセグメントの行が別のストアから公開できることを確かめる。
+    // 同じタブでは、同じカタログのストアを同時に 2 つ開けない
+    await store.close().catch(() => {});
+    let otherRows = -1;
+    let publishError = "none";
+    const reader = await IcebergStore.open({
+      directory,
+      catalogName,
+      autoCommitIntervalMs: 0,
+      autoCompactMinSegments: 0,
+      snapshotRetentionCount: 5,
+    });
+    try {
+      await reader.table(otherTable, BASIC_SCHEMA);
+      publishError = await errorOfOperation(() => reader.commit());
+      const publishedRows = await reader.read(otherTable);
+      otherRows = publishedRows.length;
+    } finally {
+      await reader.close();
+    }
+    // 削除待ちに載った出力は、次にストアを開いたときの保守で物理的に削除される
+    const reclaimedFiles = await listOpfsFiles(directory);
+    const afterReclaimFiles = new Set(reclaimedFiles.map((file) => file.path));
+    const remainingOutputs = rewriteOutputs.filter((path) => afterReclaimFiles.has(path));
+    return {
+      commitError,
+      sealedAtMs,
+      sealedSegments,
+      deletedAtMs,
+      commitMs,
+      otherSegments,
+      otherFilesExist,
+      otherRows,
+      publishError,
+      rewriteOutputs: rewriteOutputs.length,
+      retiredOutputs: retiredOutputs.length,
+      sealedOutputs: sealedOutputs.length,
+      remainingOutputs: remainingOutputs.length,
+    };
+  } finally {
+    catalog.close();
+    await other.close();
+    await store.close().catch(() => {});
+    await IcebergStore.destroy(directory, catalogName);
+  }
+}
+
+/** テストで使う hour の partition spec を作る */
+function hourPartition(): readonly PartitionDefinition[] {
+  return [{ transform: "hour" }];
+}
+
 declare global {
   interface Window {
     icebergExperiment: {
@@ -4042,6 +7559,75 @@ declare global {
       publishShared: () => Promise<Record<string, unknown>>;
       queryShared: () => Promise<Record<string, unknown>>;
       closeShared: () => Promise<void>;
+      openIcebergShared: (directory: string) => Promise<void>;
+      appendIcebergShared: () => void;
+      commitIcebergShared: () => Promise<number>;
+      alterIcebergShared: (partition: PartitionSpec) => Promise<number>;
+      registerIcebergShared: (partition: PartitionSpec) => Promise<void>;
+      readIcebergShared: () => Promise<number>;
+      extendIcebergSharedSchema: () => Promise<void>;
+      registerExtendedIcebergShared: () => Promise<void>;
+      appendExtendedIcebergShared: () => void;
+      readIcebergSharedNotes: () => Promise<string[]>;
+      readIcebergSharedSummary: () => Promise<{
+        readonly rows: ReturnType<typeof summarizedRowsOf>;
+        readonly droppedRows: number;
+      }>;
+      readIcebergSharedPrototype: () => Promise<{
+        readonly rows: ReturnType<typeof prototypeSummarizedRowsOf>;
+        readonly droppedRows: number;
+      }>;
+      openIcebergUnregistered: (directory: string) => Promise<void>;
+      registerExtendedIcebergUnregisteredWithoutDefaults: () => Promise<string>;
+      registerExtendedDayPartitionIcebergUnregisteredWithoutDefaults: () => Promise<string>;
+      registerBasicIcebergUnregistered: () => Promise<string>;
+      registerIncompatibleIcebergUnregistered: () => Promise<string>;
+      registerIncompatibleDayPartitionIcebergUnregistered: () => Promise<string>;
+      registerDayPartitionIcebergUnregistered: () => Promise<string>;
+      registerPrototypeExtendedIcebergUnregisteredWithoutDefaults: () => Promise<string>;
+      registerPrototypeExtendedIcebergUnregistered: () => Promise<void>;
+      registerPrototypeNullableIcebergUnregistered: () => Promise<void>;
+      appendPrototypeNullableIcebergUnregistered: () => void;
+      appendPrototypeExtendedIcebergUnregistered: () => void;
+      readPrototypeIcebergUnregistered: () => Promise<{
+        readonly rows: ReturnType<typeof prototypeSummarizedRowsOf>;
+        readonly droppedRows: number;
+      }>;
+      registerExtendedIcebergUnregistered: () => Promise<void>;
+      appendExtendedIcebergUnregistered: () => void;
+      commitIcebergUnregistered: () => Promise<number>;
+      readIcebergUnregistered: () => Promise<{
+        readonly rows: ReturnType<typeof summarizedRowsOf>;
+        readonly droppedRows: number;
+      }>;
+      closeIcebergUnregistered: () => Promise<void>;
+      openIcebergJsonShared: (directory: string) => Promise<void>;
+      readJsonIcebergShared: () => Promise<readonly Readonly<Record<string, unknown>>[]>;
+      closeIcebergJsonShared: () => Promise<void>;
+      registerJsonMismatchIcebergUnregistered: () => Promise<string>;
+      registerJsonIcebergUnregistered: () => Promise<string>;
+      registerScalarJsonTableIcebergUnregistered: () => Promise<string>;
+      registerJsonBasicTableIcebergUnregistered: () => Promise<string>;
+      appendJsonIcebergUnregistered: (text: string) => Promise<void>;
+      commitJsonIcebergUnregistered: () => Promise<number>;
+      readJsonIcebergUnregistered: () => Promise<readonly Readonly<Record<string, unknown>>[]>;
+      deleteIcebergShared: (maxId: number) => Promise<number>;
+      compactIcebergShared: () => Promise<CompactionResult>;
+      icebergSpecState: () => Promise<Record<string, unknown>>;
+      closeIcebergShared: () => Promise<void>;
+      partitionSwitchRoundTrip: (directory: string) => Promise<Record<string, unknown>>;
+      multiPartitionCompact: (directory: string) => Promise<Record<string, unknown>>;
+      schemaExtensionAfterCompact: (directory: string) => Promise<Record<string, unknown>>;
+      schemaExtensionThenCompaction: (directory: string) => Promise<Record<string, unknown>>;
+      compactionPublishFailure: (directory: string) => Promise<Record<string, unknown>>;
+      schemaExtensionReopenCompaction: (directory: string) => Promise<Record<string, unknown>>;
+      registrationSync: (directory: string) => Promise<Record<string, unknown>>;
+      schemaExtensionBeforeFlush: (directory: string) => Promise<Record<string, unknown>>;
+      schemaExtensionBeforeFirstCommit: (directory: string) => Promise<Record<string, unknown>>;
+      schemaExtensionRepeatedBeforeFirstCommit: (
+        directory: string,
+      ) => Promise<Record<string, unknown>>;
+      schemaRewriteFailure: (directory: string) => Promise<Record<string, unknown>>;
     };
   }
 }
@@ -4054,6 +7640,61 @@ window.icebergExperiment = {
   publishShared,
   queryShared,
   closeShared,
+  openIcebergShared,
+  appendIcebergShared,
+  commitIcebergShared,
+  alterIcebergShared,
+  registerIcebergShared,
+  readIcebergShared,
+  extendIcebergSharedSchema,
+  registerExtendedIcebergShared,
+  appendExtendedIcebergShared,
+  readIcebergSharedNotes,
+  readIcebergSharedSummary,
+  readIcebergSharedPrototype,
+  openIcebergUnregistered,
+  registerExtendedIcebergUnregisteredWithoutDefaults,
+  registerExtendedDayPartitionIcebergUnregisteredWithoutDefaults,
+  registerBasicIcebergUnregistered,
+  registerIncompatibleIcebergUnregistered,
+  registerIncompatibleDayPartitionIcebergUnregistered,
+  registerDayPartitionIcebergUnregistered,
+  registerPrototypeExtendedIcebergUnregisteredWithoutDefaults,
+  registerPrototypeExtendedIcebergUnregistered,
+  registerPrototypeNullableIcebergUnregistered,
+  appendPrototypeNullableIcebergUnregistered,
+  appendPrototypeExtendedIcebergUnregistered,
+  readPrototypeIcebergUnregistered,
+  registerExtendedIcebergUnregistered,
+  appendExtendedIcebergUnregistered,
+  commitIcebergUnregistered,
+  readIcebergUnregistered,
+  closeIcebergUnregistered,
+  openIcebergJsonShared,
+  readJsonIcebergShared,
+  closeIcebergJsonShared,
+  registerJsonMismatchIcebergUnregistered,
+  registerJsonIcebergUnregistered,
+  registerScalarJsonTableIcebergUnregistered,
+  registerJsonBasicTableIcebergUnregistered,
+  appendJsonIcebergUnregistered,
+  commitJsonIcebergUnregistered,
+  readJsonIcebergUnregistered,
+  deleteIcebergShared,
+  compactIcebergShared,
+  icebergSpecState,
+  closeIcebergShared,
+  partitionSwitchRoundTrip,
+  multiPartitionCompact,
+  schemaExtensionAfterCompact,
+  schemaExtensionThenCompaction,
+  compactionPublishFailure,
+  schemaExtensionReopenCompaction,
+  registrationSync: registrationSyncScenario,
+  schemaExtensionBeforeFlush: schemaExtensionBeforeFlushScenario,
+  schemaExtensionBeforeFirstCommit: schemaExtensionBeforeFirstCommitScenario,
+  schemaExtensionRepeatedBeforeFirstCommit: schemaExtensionRepeatedBeforeFirstCommitScenario,
+  schemaRewriteFailure: schemaRewriteFailureScenario,
 };
 
 /** 値がオブジェクトかどうかを返す */

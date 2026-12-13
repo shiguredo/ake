@@ -25,6 +25,7 @@
 
 import { acquireLock, UNAVAILABLE } from "../lock.ts";
 import { validateName } from "../schema.ts";
+import { isPartitionDirectoryName } from "../segment_path.ts";
 import type { FileEntry } from "../wasm.ts";
 import type { StorageBackend } from "./backend.ts";
 
@@ -436,10 +437,14 @@ export class OpfsStorage implements StorageBackend {
     return this.#enqueue(async () => {
       const { directories } = splitPath(path);
       const name = directories.pop();
+      // パーティションのディレクトリは `tables/<table>/p/<パーティション>` である。
+      // 名前はパーティションキーの表現であり、spec 1 以降は `v<specId>_` の接頭辞が付く。
+      // パーティションのディレクトリとして解釈できない名前は掃除しない
       if (
         directories.length !== 3 ||
+        directories[2] !== "p" ||
         name === undefined ||
-        !name.startsWith("partition_start_ms=")
+        !isPartitionDirectoryName(name)
       ) {
         return;
       }

@@ -103,6 +103,10 @@ pub(crate) struct MetadataInput<'a> {
     pub(crate) operation: &'static str,
     /// 保持するスナップショットが使ったスキーマの JSON。古い順に並べる。
     pub(crate) history_schemas: &'a [String],
+    /// 新しい書き込みに使う spec の ID。`default-spec-id` に書く。
+    pub(crate) default_spec_id: i32,
+    /// 履歴のすべてのパーティションのフィールドの、最大の field ID。
+    pub(crate) last_partition_id: i32,
     /// このスナップショットで追加したファイルの集計。
     pub(crate) added: FileTotals,
     /// このスナップショットで外したファイルの集計。
@@ -188,13 +192,13 @@ fn current_summary(input: &MetadataInput<'_>) -> BTreeMap<String, String> {
 pub(crate) fn write_metadata(
     input: &MetadataInput<'_>,
     schema_json: &str,
-    partition_fields_json: &str,
+    partition_specs_json: &str,
     name_mapping_json: &str,
 ) -> Vec<u8> {
     // 生成済みの JSON を、そのまま値として埋め込む
     let schema = RawJson::parse(schema_json).expect("never fails: generated schema JSON");
-    let partition_fields =
-        RawJson::parse(partition_fields_json).expect("never fails: generated partition JSON");
+    let partition_specs =
+        RawJson::parse(partition_specs_json).expect("never fails: generated partition specs JSON");
     let summary = current_summary(input);
     let history = input.history;
     let metadata_log = input.metadata_log;
@@ -223,17 +227,11 @@ pub(crate) fn write_metadata(
                 }),
             )?;
             o.member("current-schema-id", input.schema_id)?;
-            o.member(
-                "partition-specs",
-                nojson::array(|a| {
-                    a.element(nojson::object(|s| {
-                        s.member("spec-id", 0)?;
-                        s.member("fields", &partition_fields)
-                    }))
-                }),
-            )?;
-            o.member("default-spec-id", 0)?;
-            o.member("last-partition-id", 1000)?;
+            // partition spec の履歴を、spec ID の昇順にそのまま書く。古い spec も残すため、
+            // 既存のデータファイルを、作成時の spec の意味のまま読める
+            o.member("partition-specs", &partition_specs)?;
+            o.member("default-spec-id", input.default_spec_id)?;
+            o.member("last-partition-id", input.last_partition_id)?;
             o.member(
                 "properties",
                 nojson::object(|p| {
@@ -594,6 +592,8 @@ mod tests {
             schema_id: 0,
             operation: "append",
             history_schemas: &[],
+            default_spec_id: 0,
+            last_partition_id: 1000,
             added: FileTotals {
                 files: 1,
                 rows: 2,
@@ -644,7 +644,11 @@ mod tests {
             Field::new("id", DataType::Int64),
             Field::nullable("label", DataType::String),
         ]);
-        let partition = crate::iceberg::schema::partition_fields_json();
+        let partition = crate::iceberg::schema::partition_specs_json(&[
+            crate::iceberg::schema::PartitionLayout::time(
+                crate::iceberg::schema::PartitionTransform::Hour,
+            ),
+        ]);
         let mapping = crate::iceberg::schema::name_mapping_json(&[
             Field::new("id", DataType::Int64),
             Field::nullable("label", DataType::String),
@@ -692,6 +696,96 @@ mod tests {
         assert_eq!(operation, "append");
     }
 
+    /// 書き出した metadata は、partition spec の履歴と現在の spec ID を持つ。
+    #[test]
+    fn write_metadata_writes_the_partition_spec_history() {
+        let fields = [
+            Field::new("id", DataType::Int64),
+            Field::nullable("label", DataType::String),
+        ];
+        let partition_specs = crate::iceberg::schema::partition_specs_json(&[
+            crate::iceberg::schema::PartitionLayout::time(
+                crate::iceberg::schema::PartitionTransform::Hour,
+            ),
+            crate::iceberg::schema::PartitionLayout::string_identity(2),
+        ]);
+        let mut metadata_input = input(&[], &[]);
+        metadata_input.default_spec_id = 1;
+        metadata_input.last_partition_id = 1001;
+        let bytes = write_metadata(
+            &metadata_input,
+            &crate::iceberg::schema::schema_json(&fields),
+            &partition_specs,
+            &crate::iceberg::schema::name_mapping_json(&fields),
+        );
+        let json = RawJson::parse(core::str::from_utf8(&bytes).expect("UTF-8 である"))
+            .expect("JSON として読める");
+        let specs: Vec<RawJsonValue<'_, '_>> = json
+            .value()
+            .to_member("partition-specs")
+            .expect("partition-specs がある")
+            .required()
+            .expect("partition-specs は必須である")
+            .try_into()
+            .expect("配列である");
+        assert_eq!(specs.len(), 2, "spec の履歴が 2 つではない");
+        let spec_ids: Vec<i64> = specs
+            .iter()
+            .map(|spec| {
+                spec.to_member("spec-id")
+                    .expect("spec-id がある")
+                    .required()
+                    .expect("spec-id は必須である")
+                    .try_into()
+                    .expect("整数である")
+            })
+            .collect();
+        assert_eq!(spec_ids, vec![0, 1]);
+        let field_ids: Vec<Vec<i64>> = specs
+            .iter()
+            .map(|spec| {
+                let fields: Vec<RawJsonValue<'_, '_>> = spec
+                    .to_member("fields")
+                    .expect("fields がある")
+                    .required()
+                    .expect("fields は必須である")
+                    .try_into()
+                    .expect("配列である");
+                fields
+                    .iter()
+                    .map(|field| {
+                        field
+                            .to_member("field-id")
+                            .expect("field-id がある")
+                            .required()
+                            .expect("field-id は必須である")
+                            .try_into()
+                            .expect("整数である")
+                    })
+                    .collect()
+            })
+            .collect();
+        assert_eq!(field_ids, vec![vec![1000], vec![1001]]);
+        let default_spec_id: i64 = json
+            .value()
+            .to_member("default-spec-id")
+            .expect("default-spec-id がある")
+            .required()
+            .expect("default-spec-id は必須である")
+            .try_into()
+            .expect("整数である");
+        assert_eq!(default_spec_id, 1, "現在の spec ID が違う");
+        let last_partition_id: i64 = json
+            .value()
+            .to_member("last-partition-id")
+            .expect("last-partition-id がある")
+            .required()
+            .expect("last-partition-id は必須である")
+            .try_into()
+            .expect("整数である");
+        assert_eq!(last_partition_id, 1001, "最後の partition field ID が違う");
+    }
+
     /// 書き出した metadata は、読み手が必須とするトップレベルの項目を持つ。
     #[test]
     fn write_metadata_has_required_top_level_fields() {
@@ -703,7 +797,11 @@ mod tests {
         let bytes = write_metadata(
             &input(&[], &[]),
             &crate::iceberg::schema::schema_json(&fields),
-            &crate::iceberg::schema::partition_fields_json(),
+            &crate::iceberg::schema::partition_specs_json(&[
+                crate::iceberg::schema::PartitionLayout::time(
+                    crate::iceberg::schema::PartitionTransform::Hour,
+                ),
+            ]),
             &mapping,
         );
         let text = core::str::from_utf8(&bytes).expect("UTF-8 である");
@@ -777,7 +875,11 @@ mod tests {
         let bytes = write_metadata(
             &metadata_input,
             &crate::iceberg::schema::schema_json(&fields),
-            &crate::iceberg::schema::partition_fields_json(),
+            &crate::iceberg::schema::partition_specs_json(&[
+                crate::iceberg::schema::PartitionLayout::time(
+                    crate::iceberg::schema::PartitionTransform::Hour,
+                ),
+            ]),
             &crate::iceberg::schema::name_mapping_json(&fields),
         );
         let text = core::str::from_utf8(&bytes).expect("UTF-8 である");
@@ -824,7 +926,11 @@ mod tests {
         let bytes = write_metadata(
             &input,
             &crate::iceberg::schema::schema_json(&fields),
-            &crate::iceberg::schema::partition_fields_json(),
+            &crate::iceberg::schema::partition_specs_json(&[
+                crate::iceberg::schema::PartitionLayout::time(
+                    crate::iceberg::schema::PartitionTransform::Hour,
+                ),
+            ]),
             &crate::iceberg::schema::name_mapping_json(&fields),
         );
         let text = core::str::from_utf8(&bytes).expect("UTF-8 である");
@@ -839,7 +945,7 @@ mod tests {
     /// 履歴の row ID が null や欠落でも 0 として読み、summary は文字列だけを残す。
     #[test]
     fn read_history_tolerates_missing_row_ids_and_non_string_summary_values() {
-        let text = r#"{"format-version":3,"last-updated-ms":5,"schemas":[{"type":"struct","schema-id":0,"fields":[{"id":1,"name":"id","required":true,"type":"long"},{"id":1000000,"name":"_ake_partition_start_ms","required":false,"type":"long"}]}],"snapshots":[{"sequence-number":2,"snapshot-id":10,"timestamp-ms":3,"first-row-id":null,"added-rows":null,"manifest-list":"opfs://ake/x.avro","summary":{"operation":"append","ignored":7,"missing":null},"schema-id":0}]}"#;
+        let text = r#"{"format-version":3,"last-updated-ms":5,"schemas":[{"type":"struct","schema-id":0,"fields":[{"id":1,"name":"id","required":true,"type":"long"},{"id":1000000,"name":"_ake_partition_start","required":false,"type":"timestamptz"}]}],"snapshots":[{"sequence-number":2,"snapshot-id":10,"timestamp-ms":3,"first-row-id":null,"added-rows":null,"manifest-list":"opfs://ake/x.avro","summary":{"operation":"append","ignored":7,"missing":null},"schema-id":0}]}"#;
         let (snapshot, metadata_log) =
             read_history(text, "opfs://ake/x.avro", "opfs://ake/v1.metadata.json")
                 .expect("欠落した値があっても読める");
@@ -882,7 +988,11 @@ mod tests {
         let bytes = write_metadata(
             &input(&[], &[]),
             &crate::iceberg::schema::schema_json(&fields),
-            &crate::iceberg::schema::partition_fields_json(),
+            &crate::iceberg::schema::partition_specs_json(&[
+                crate::iceberg::schema::PartitionLayout::time(
+                    crate::iceberg::schema::PartitionTransform::Hour,
+                ),
+            ]),
             &crate::iceberg::schema::name_mapping_json(&fields),
         );
         let text = core::str::from_utf8(&bytes).expect("UTF-8 である");

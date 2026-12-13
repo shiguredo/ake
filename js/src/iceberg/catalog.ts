@@ -24,8 +24,6 @@ export interface IcebergCatalogDataFile {
   readonly firstRowId?: string;
   /** パーティションの開始時刻 (エポックミリ秒)。古い記録にはない */
   readonly partitionStartMs?: number;
-  /** パーティションの幅 (ミリ秒)。古い記録にはない */
-  readonly partitionMs?: number;
   /** カラムの統計情報。古い記録にはない */
   readonly statistics?: CatalogColumnStatistics;
   /** Parquet の行グループの開始オフセット。古い記録にはない */
@@ -245,10 +243,16 @@ export function lastUpdatedMsOf(record: CatalogRecord): number {
 
 /** 次の版へ引き継ぐ、manifest のパスごとの内容を集める */
 function manifestBytesOf(table: IcebergTableData): Readonly<Record<string, Uint8Array>> {
-  const candidates: Record<string, Uint8Array> = {
-    ...table.previousManifestBytes,
-    [table.manifestPath]: table.manifestBytes,
-  };
+  const candidates: Record<string, Uint8Array> = { ...table.previousManifestBytes };
+  // spec を変えたテーブルでは、データ manifest も削除 manifest も spec ごとに分かれる
+  for (const manifest of table.manifests) {
+    candidates[manifest.path] = manifest.bytes;
+  }
+  for (const manifest of table.deleteManifests) {
+    candidates[manifest.path] = manifest.bytes;
+  }
+  // 古い呼び出し側が単数形の manifest だけを渡した場合にも対応する
+  candidates[table.manifestPath] = table.manifestBytes;
   if (table.deleteManifestPath !== undefined && table.deleteManifestBytes !== undefined) {
     candidates[table.deleteManifestPath] = table.deleteManifestBytes;
   }
@@ -297,7 +301,6 @@ export function toIcebergCatalogRecord(table: IcebergTableData): CatalogRecord {
       recordCount: file.recordCount.toString(),
       firstRowId: file.firstRowId.toString(),
       partitionStartMs: file.partitionStartMs,
-      partitionMs: file.partitionMs,
       ...(file.statistics === undefined
         ? {}
         : { statistics: toCatalogStatistics(file.statistics) }),

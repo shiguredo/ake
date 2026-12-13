@@ -32,20 +32,91 @@ impl Engine {
             .map_or_else(String::new, |segment| segment.table.clone())
     }
 
-    /// 確定済みのセグメントのパーティションの幅 (ミリ秒) を返す。
-    /// 添字が範囲外の場合は 0 を返す。
-    #[wasm_bindgen(js_name = segmentPartitionMs)]
-    pub fn segment_partition_ms(&self, index: usize) -> f64 {
-        self.segment(index)
-            .map_or(0.0, |segment| segment.partition_ms as f64)
-    }
-
     /// 確定済みのセグメントのパーティションの開始時刻 (エポックミリ秒) を返す。
+    ///
+    /// 時間 transform ではないパーティションでは開始時刻がないため 0 を返す。値 transform の
+    /// 値は [`Engine::segment_partition_identity_value`] などの専用の関数で読む。
     /// 添字が範囲外の場合は 0 を返す。
     #[wasm_bindgen(js_name = segmentPartitionStartMs)]
     pub fn segment_partition_start_ms(&self, index: usize) -> f64 {
         self.segment(index)
-            .map_or(0.0, |segment| segment.partition_start_ms as f64)
+            .and_then(|segment| segment.partition_start_ms())
+            .map_or(0.0, |partition_start_ms| partition_start_ms as f64)
+    }
+
+    /// 確定済みのセグメントが属する partition spec の ID を返す。
+    ///
+    /// パスに `v<specId>_` の接頭辞が付く spec では 1 以上になる。spec 0 のセグメントは 0 を
+    /// 返す。添字が範囲外の場合は 0 を返す。
+    #[wasm_bindgen(js_name = segmentPartitionSpecId)]
+    pub fn segment_partition_spec_id(&self, index: usize) -> u32 {
+        self.segment(index)
+            .map_or(0, |segment| segment.partition.spec_id())
+    }
+
+    /// 確定済みのセグメントが、時間 transform のコンポーネントを持つパーティションに属するかを
+    /// 返す。
+    ///
+    /// 複数フィールドのパーティションでも、時間 transform のフィールドがあれば `true` を返す。
+    /// 値 transform だけのパーティションと、添字が範囲外の場合は `false` を返す。
+    #[wasm_bindgen(js_name = segmentPartitionIsTime)]
+    pub fn segment_partition_is_time(&self, index: usize) -> bool {
+        self.segment(index)
+            .is_some_and(|segment| segment.partition.time_start_ms().is_some())
+    }
+
+    /// 確定済みのセグメントの、Int64 の identity transform のパーティションの値を返す。
+    ///
+    /// 時間 transform と String の identity transform のパーティション、および添字が
+    /// 範囲外の場合は `undefined` を返す。
+    #[wasm_bindgen(js_name = segmentPartitionIdentityValue)]
+    pub fn segment_partition_identity_value(&self, index: usize) -> Option<i64> {
+        self.segment(index)
+            .and_then(|segment| segment.partition_identity_value())
+    }
+
+    /// 確定済みのセグメントの、String の identity transform のパーティションの値を返す。
+    ///
+    /// String の identity transform ではないパーティション、および添字が範囲外の場合は
+    /// `undefined` を返す。
+    #[wasm_bindgen(js_name = segmentPartitionStringIdentityValue)]
+    pub fn segment_partition_string_identity_value(&self, index: usize) -> Option<String> {
+        self.segment(index)
+            .and_then(|segment| segment.partition_string_identity_value())
+            .map(String::from)
+    }
+
+    /// 確定済みのセグメントの bucket transform のパーティションの値を返す。
+    ///
+    /// bucket transform ではないパーティション、および添字が範囲外の場合は `undefined` を
+    /// 返す。
+    #[wasm_bindgen(js_name = segmentPartitionBucketValue)]
+    pub fn segment_partition_bucket_value(&self, index: usize) -> Option<u32> {
+        self.segment(index)
+            .and_then(|segment| segment.partition_bucket_value())
+    }
+
+    /// 確定済みのセグメントが void transform のパーティションに属するかを返す。
+    ///
+    /// void transform ではないパーティション、および添字が範囲外の場合は `undefined` を
+    /// 返す。
+    #[wasm_bindgen(js_name = segmentPartitionIsVoid)]
+    pub fn segment_partition_is_void(&self, index: usize) -> Option<bool> {
+        self.segment(index)
+            .filter(|segment| segment.partition_is_void())
+            .map(|_| true)
+    }
+
+    /// 確定済みのセグメントが、値 transform のソースが NULL である行のパーティションに
+    /// 属するかを返す。
+    ///
+    /// NULL のパーティションではないパーティション、および添字が範囲外の場合は
+    /// `undefined` を返す。void transform のパーティションは NULL ではない。
+    #[wasm_bindgen(js_name = segmentPartitionIsNull)]
+    pub fn segment_partition_is_null(&self, index: usize) -> Option<bool> {
+        self.segment(index)
+            .filter(|segment| segment.partition_is_null())
+            .map(|_| true)
     }
 
     /// 確定済みのセグメントの、パーティションの中での連番を返す。

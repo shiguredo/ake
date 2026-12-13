@@ -5,7 +5,7 @@ import { readParquetFooter } from "../api/parquet.ts";
 import type { ParquetFooter } from "../api/parquet.ts";
 import type { JsonSchema } from "../json_types.ts";
 import { fieldsOf } from "../schema.ts";
-import type { Schema } from "../schema.ts";
+import type { PartitionSpec, Schema } from "../schema.ts";
 import type { SegmentInfo, Snapshot } from "../store.ts";
 import { fromCatalogStatistics, toCatalogStatistics } from "./catalog.ts";
 import type {
@@ -52,6 +52,16 @@ interface BuildOptions {
   readonly deletedFiles?: readonly IcebergCatalogDataFile[];
   /** このスナップショットで追加する削除ベクター */
   readonly deleteFiles?: readonly CatalogDeleteFile[];
+  /** パーティションの指定。省略した場合は受け付けた時刻の 1 時間ごとになる */
+  readonly partition?: PartitionSpec;
+  /**
+   * partition spec の履歴。spec ID の昇順に並ぶ
+   *
+   * 省略した場合は `partition` を spec 0 だけの履歴として扱う。
+   */
+  readonly partitions?: readonly PartitionSpec[];
+  /** 新しい書き込みに使う spec の ID。省略した場合は履歴の最後の spec を使う */
+  readonly defaultSpecId?: number;
 }
 
 /** スカラーカラムのテーブルの metadata を組み立てるときに渡す内容 */
@@ -80,8 +90,6 @@ export interface IcebergDataFile {
   readonly firstRowId: bigint;
   /** パーティションの開始時刻 (エポックミリ秒) */
   readonly partitionStartMs: number;
-  /** パーティションの幅 (ミリ秒) */
-  readonly partitionMs: number;
   /** DuckDB-Wasm に登録する File。OPFS から取得したスナップショットである */
   readonly file: File;
   /** カラムの統計情報。求められない場合は `undefined` */
@@ -118,6 +126,8 @@ export interface IcebergTableData {
   readonly manifestListBytes: Uint8Array;
   /** manifest の内容 */
   readonly manifestBytes: Uint8Array;
+  /** 新しく書いたデータ manifest のパスと内容。spec ID の昇順に並ぶ */
+  readonly manifests: readonly { readonly path: string; readonly bytes: Uint8Array }[];
   /** manifest list のエントリー。JSON のテキスト */
   readonly manifestEntriesJson: string;
   /** manifest list が参照する manifest のパス */
@@ -130,6 +140,8 @@ export interface IcebergTableData {
   readonly deleteManifestPath?: string;
   /** 削除 manifest の内容。削除ベクターが無い場合はない */
   readonly deleteManifestBytes?: Uint8Array;
+  /** 新しく書いた削除 manifest のパスと内容。無い場合は空である */
+  readonly deleteManifests: readonly { readonly path: string; readonly bytes: Uint8Array }[];
   /** このスナップショットの削除ベクター */
   readonly deleteFiles?: readonly CatalogDeleteFile[];
   /** データファイルの一覧。連番の昇順に並ぶ */
@@ -407,6 +419,8 @@ export async function buildIcebergFromFields(
           }),
       version,
       operation: options.operation ?? "append",
+      ...(options.partitions === undefined ? {} : { partitions: options.partitions }),
+      ...(options.defaultSpecId === undefined ? {} : { defaultSpecId: options.defaultSpecId }),
       ...(options.deleted === undefined ? {} : { replaced: options.deleted }),
     });
   const dataFiles: IcebergDataFile[] = entries.map(
@@ -419,7 +433,6 @@ export async function buildIcebergFromFields(
         recordCount,
         firstRowId: origin.firstRowId,
         partitionStartMs: segment.partitionStartMs,
-        partitionMs: segment.partitionMs,
         file,
         statistics,
         splitOffsets,
@@ -450,6 +463,9 @@ export async function buildDeleteSnapshot(
   record: CatalogRecord,
   removedPaths: ReadonlySet<string>,
   retained: readonly CatalogRecord[] = [],
+  partition?: PartitionSpec,
+  partitions?: readonly PartitionSpec[],
+  defaultSpecId?: number,
 ): Promise<CatalogRecord> {
   const remaining = record.dataFiles.filter((file) => !removedPaths.has(file.relativePath));
   if (removedPaths.size === 0 || record.dataFiles.length - remaining.length !== removedPaths.size) {
@@ -478,6 +494,9 @@ export async function buildDeleteSnapshot(
       previous: record,
       version,
       operation: "delete",
+      ...(partition === undefined ? {} : { partition }),
+      ...(partitions === undefined ? {} : { partitions }),
+      ...(defaultSpecId === undefined ? {} : { defaultSpecId }),
       ...(deleteFiles.length === 0
         ? {}
         : {
@@ -505,13 +524,21 @@ export async function buildDeleteSnapshot(
   const dataFiles = remaining.map((file, index) =>
     liveCatalogFileOf(file, originOf(fileOrigins, index)),
   );
-  // 削除のスナップショットは manifest を書き直すため、新しい manifest だけを参照する
-  const manifestBytesByPath: Record<string, Uint8Array> = {
-    [artifacts.manifestPath]: artifacts.manifestBytes,
-    ...(deleteManifestPath === undefined || deleteManifestBytes === undefined
-      ? {}
-      : { [deleteManifestPath]: deleteManifestBytes }),
-  };
+  // 削除のスナップショットは manifest を書き直すため、新しい manifest だけを参照する。
+  // spec を変えたテーブルでは、spec ごとに manifest が分かれる
+  const manifestBytesByPath: Record<string, Uint8Array> = {};
+  for (const manifest of artifacts.manifests) {
+    manifestBytesByPath[manifest.path] = manifest.bytes;
+  }
+  for (const manifest of artifacts.deleteManifests) {
+    manifestBytesByPath[manifest.path] = manifest.bytes;
+  }
+  if (artifacts.manifestPath !== undefined && artifacts.manifestBytes !== undefined) {
+    manifestBytesByPath[artifacts.manifestPath] = artifacts.manifestBytes;
+  }
+  if (deleteManifestPath !== undefined && deleteManifestBytes !== undefined) {
+    manifestBytesByPath[deleteManifestPath] = deleteManifestBytes;
+  }
   return {
     ...artifacts,
     table: record.table,
@@ -551,7 +578,6 @@ function liveCatalogFileOf(
     recordCount: file.recordCount,
     firstRowId: origin.firstRowId.toString(),
     ...(file.partitionStartMs === undefined ? {} : { partitionStartMs: file.partitionStartMs }),
-    ...(file.partitionMs === undefined ? {} : { partitionMs: file.partitionMs }),
     ...(file.statistics === undefined ? {} : { statistics: file.statistics }),
     ...(file.splitOffsets === undefined ? {} : { splitOffsets: file.splitOffsets }),
     addedSnapshotId: origin.addedSnapshotId,
@@ -652,21 +678,24 @@ export async function writeIcebergTable(
     throw new Error(`invalid table path: path=${JSON.stringify(table.tablePath)}`);
   }
   const directory = `tables/${tableName}/metadata`;
-  await writeIcebergFile(
-    storeDirectory,
-    `${directory}/${fileNameOf(table.manifestPath)}`,
-    table.manifestBytes,
-  );
+  // spec を変えたテーブルでは、manifest が spec ごとに分かれる。すべて書き出す
+  for (const manifest of table.manifests) {
+    await writeIcebergFile(
+      storeDirectory,
+      `${directory}/${fileNameOf(manifest.path)}`,
+      manifest.bytes,
+    );
+  }
   await writeIcebergFile(
     storeDirectory,
     `${directory}/${fileNameOf(table.manifestListPath)}`,
     table.manifestListBytes,
   );
-  if (table.deleteManifestPath !== undefined && table.deleteManifestBytes !== undefined) {
+  for (const manifest of table.deleteManifests) {
     await writeIcebergFile(
       storeDirectory,
-      `${directory}/${fileNameOf(table.deleteManifestPath)}`,
-      table.deleteManifestBytes,
+      `${directory}/${fileNameOf(manifest.path)}`,
+      manifest.bytes,
     );
   }
   await writeIcebergFile(
@@ -691,8 +720,8 @@ export async function exportIceberg(options: BuildIcebergOptions): Promise<Icebe
     files: [
       table.metadataPath,
       table.manifestListPath,
-      table.manifestPath,
-      ...(table.deleteManifestPath === undefined ? [] : [table.deleteManifestPath]),
+      ...table.manifests.map((manifest) => manifest.path),
+      ...table.deleteManifests.map((manifest) => manifest.path),
       ...(table.deleteFiles ?? []).map((file) => `opfs://${file.puffinRelativePath}`),
       ...table.dataFiles.map((file) => file.path),
       table.versionHintPath,

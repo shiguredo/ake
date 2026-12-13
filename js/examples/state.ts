@@ -6,20 +6,23 @@ import { signal } from "@preact/signals";
 import type { JsonSchema, JsonTable, SegmentInfo } from "@shiguredo/ake";
 import { Store } from "@shiguredo/ake";
 
+import { runCompositePartitionDemo } from "./composite_partition.ts";
+import type { CompositePartitionRow } from "./composite_partition.ts";
 import { ICEBERG_SCAN, forgetFiles, runQuery } from "./duckdb.ts";
 import type { QueryResult } from "./duckdb.ts";
+import { NO_SHOWN_ERROR, clearedShownErrorOf, shownErrorOf } from "./error_display.ts";
+import type { ErrorSource, ShownError } from "./error_display.ts";
+import { runNullPartitionDemo } from "./null_partition.ts";
+import type { NullPartitionRow } from "./null_partition.ts";
+import { runPartitionEvolutionDemo } from "./partition_evolution.ts";
+import type { PartitionEvolutionRow } from "./partition_evolution.ts";
+import { runStringIdentityDemo } from "./string_identity.ts";
+import type { StringIdentityRow } from "./string_identity.ts";
 import { startLoopback } from "./webrtc.ts";
 import type { Loopback } from "./webrtc.ts";
 
 /** OPFS の直下に作る、ストアのディレクトリの名前。examples-tests のスペックも同じ値を使う */
 const DIRECTORY = "ake-example";
-
-/**
- * パーティションの幅 (ミリ秒)
- *
- * 公開 API の既定値は 1 時間である。サンプルでは時間区間ごとの集計を試しやすいように 1 分にする。
- */
-const PARTITION_MS = 60_000;
 
 /**
  * このサンプルのタブが、ストアを開いている間だけ共有モードで保持するロックの名前
@@ -69,7 +72,7 @@ const TABLE = "rtc_stats";
 export const VIEW = "stats";
 
 /** データがない間に画面へ出す iceberg_scan の例 */
-const EXAMPLE_SOURCE = `(SELECT *, ${PARTITION_MS} AS partition_ms FROM iceberg_scan('opfs://${DIRECTORY}/tables/${TABLE}')) AS ake_scan`;
+const EXAMPLE_SOURCE = `iceberg_scan('opfs://${DIRECTORY}/tables/${TABLE}')`;
 
 /** プリセットの目印を、画面表示用の iceberg_scan に置き換える */
 function displaySql(sql: string): string {
@@ -98,8 +101,8 @@ export const COMPACTION_MIN_SEGMENTS = 12;
 /** テーブルごとに保持する最新のスナップショット数。画面の説明にも使う */
 export const SNAPSHOT_RETENTION_COUNT = 2;
 
-/** ログを保存する期間 (分)。パーティションの終了から数える */
-export const RETENTION_MINUTES = 10;
+/** ログを保存する期間 (分)。パーティション (1 時間) の終了から数える */
+export const RETENTION_MINUTES = 60;
 
 /** 確定済みのセグメントの一覧を読み直す間隔 (ミリ秒) */
 const REFRESH_INTERVAL_MS = 1000;
@@ -148,11 +151,11 @@ ORDER BY rows DESC`,
   },
   {
     label: "パーティションごとの行数",
-    sql: `SELECT CAST(epoch_ms(_ake_partition_start_ms) AS VARCHAR) AS partition_start_utc,
-       _ake_partition_start_ms AS partition_start_ms, partition_ms, count(*) AS rows
+    sql: `SELECT CAST(_ake_partition_start AS VARCHAR) AS partition_start_utc,
+       epoch_ms(_ake_partition_start) AS partition_start_ms, count(*) AS rows
 FROM ${ICEBERG_SCAN}
-GROUP BY _ake_partition_start_ms, partition_ms
-ORDER BY _ake_partition_start_ms DESC`,
+GROUP BY _ake_partition_start
+ORDER BY _ake_partition_start DESC`,
   },
   {
     label: "Data Channel の送信量",
@@ -209,6 +212,46 @@ export const droppedReasons = signal<readonly string[]>([]);
 
 /** 確定済みのセグメントの一覧 */
 export const segments = signal<readonly SegmentInfo[]>([]);
+
+/**
+ * String の identity transform のデモの結果
+ *
+ * まだ実行していなければ undefined である。
+ */
+export const stringIdentityRows = signal<readonly StringIdentityRow[] | undefined>();
+
+/** String の identity transform のデモを実行しているかどうか */
+export const stringIdentityRunning = signal(false);
+
+/**
+ * NULL を含む値 transform のデモの結果
+ *
+ * まだ実行していなければ undefined である。
+ */
+export const nullPartitionRows = signal<readonly NullPartitionRow[] | undefined>();
+
+/** NULL を含む値 transform のデモを実行しているかどうか */
+export const nullPartitionRunning = signal(false);
+
+/**
+ * 複数フィールドのパーティションのデモの結果
+ *
+ * まだ実行していなければ undefined である。
+ */
+export const compositePartitionRows = signal<readonly CompositePartitionRow[] | undefined>();
+
+/** 複数フィールドのパーティションのデモを実行しているかどうか */
+export const compositePartitionRunning = signal(false);
+
+/**
+ * partition spec の変更のデモの結果
+ *
+ * まだ実行していなければ undefined である。
+ */
+export const partitionEvolutionRows = signal<readonly PartitionEvolutionRow[] | undefined>();
+
+/** partition spec の変更のデモを実行しているかどうか */
+export const partitionEvolutionRunning = signal(false);
 
 /** OPFS のストアのディレクトリの中の 1 件 */
 interface OpfsEntry {
@@ -291,6 +334,32 @@ function messageOf(error: unknown): string {
   return errorOf(error).message;
 }
 
+/** 画面に出している失敗と、その発生源 */
+let shownError: ShownError = NO_SHOWN_ERROR;
+
+/** 失敗を画面の状態へ反映し、その発生源を記録する */
+function showError(source: ErrorSource, error: unknown): void {
+  shownError = shownErrorOf(source, messageOf(error));
+  errorMessage.value = shownError.message;
+}
+
+/**
+ * 指定した発生源の失敗を表示していれば消す
+ *
+ * 別の発生源の失敗は消さない。利用者の操作の失敗を、自動のクエリや統計情報の収集の
+ * 成功で消さないためである。
+ */
+function clearShownError(source: ErrorSource): void {
+  shownError = clearedShownErrorOf(shownError, source);
+  errorMessage.value = shownError.message;
+}
+
+/** 発生源によらず、表示している失敗を消す */
+function resetShownError(): void {
+  shownError = NO_SHOWN_ERROR;
+  errorMessage.value = "";
+}
+
 /** 処理の完了を待つ。失敗した場合は、その例外を Error にして返す */
 async function captureError(operation: Promise<void>): Promise<Error | undefined> {
   try {
@@ -305,12 +374,12 @@ async function captureError(operation: Promise<void>): Promise<Error | undefined
 async function run(operation: () => Promise<void>): Promise<void> {
   runningOperations += 1;
   busy.value = true;
-  errorMessage.value = "";
+  resetShownError();
   notice.value = "";
   try {
     await operation();
   } catch (error) {
-    errorMessage.value = messageOf(error);
+    showError("operation", error);
   } finally {
     // 操作が重なった場合は、すべて終わるまでボタンを押せないままにする
     runningOperations -= 1;
@@ -422,7 +491,7 @@ async function queryCommitted(sql: string): Promise<void> {
   }
   const snapshot = await store.snapshot();
   try {
-    const result = await runQuery(snapshot, TABLE, VIEW, PARTITION_MS, sql);
+    const result = await runQuery(snapshot, TABLE, VIEW, sql);
     queryResult.value = result;
     if (result !== undefined) {
       activeQuery.value = result.sql;
@@ -441,10 +510,11 @@ async function queryCommitted(sql: string): Promise<void> {
 async function rerunActiveQuery(): Promise<void> {
   try {
     await queryCommitted(activeQuery.value);
-    // 削除の途中などで一度失敗しても、次のクエリが成功したら失敗の表示を消す
-    errorMessage.value = "";
+    // 削除の途中などで一度失敗しても、次のクエリが成功したら失敗の表示を消す。
+    // 利用者の操作が設定した失敗は、自動のクエリの成功で消さない
+    clearShownError("autoQuery");
   } catch (error) {
-    errorMessage.value = messageOf(error);
+    showError("autoQuery", error);
   } finally {
     autoQuery = undefined;
   }
@@ -457,9 +527,17 @@ async function waitForAutoQuery(): Promise<void> {
   }
 }
 
-/** 定期更新を 1 回始める。すでに実行中なら何もしない */
+/**
+ * 定期更新を 1 回始める。すでに実行中なら何もしない
+ *
+ * ボタンの操作の途中は始めない。定期更新は確定済みの一覧を読むためにスナップショットを
+ * 開く。そのスナップショットが開いている間に commit や compact がカタログの書き込み
+ * ロックを取ろうとすると、同じタブが保持している読み取りロックを待たずに
+ * SnapshotOpenError で拒否されるためである。操作の途中に始まらないようにし、操作の側は
+ * 始めに waitForRefresh() で実行中の定期更新を待つ。
+ */
 function startRefresh(): void {
-  if (refreshOperation !== undefined) {
+  if (refreshOperation !== undefined || busy.value) {
     return;
   }
   refreshOperation = (async (): Promise<void> => {
@@ -523,8 +601,11 @@ async function collect(): Promise<void> {
         }
       }
     }
+    // 前の周期の失敗は、この周期で取得できた時点で解消している
+    clearShownError("collect");
   } catch (error) {
-    errorMessage.value = messageOf(error);
+    // 取得できなかったことを自動のクエリの失敗と取り違えないよう、発生源を記録する
+    showError("collect", error);
   }
 }
 
@@ -577,10 +658,102 @@ function releaseHeldOpenLock(): void {
   releaseOpenLock = undefined;
 }
 
+/**
+ * String の identity transform のデモを実行する
+ *
+ * このデモは本体のデータと混ぜないよう、別の、保持期間を設定しないストアを使う。値
+ * transform だけのパーティションは時間では期限切れにならない。結果は値ごとのパスと行数で
+ * ある。
+ */
+export async function runStringIdentityDemoOnce(): Promise<void> {
+  if (stringIdentityRunning.value) {
+    return;
+  }
+  stringIdentityRunning.value = true;
+  resetShownError();
+  notice.value = "";
+  try {
+    stringIdentityRows.value = await runStringIdentityDemo();
+  } catch (error) {
+    showError("operation", error);
+  } finally {
+    stringIdentityRunning.value = false;
+  }
+}
+
+/**
+ * 複数フィールドのパーティションのデモを実行する
+ *
+ * 時間 transform と値 transform の複合は保持期間と併用できるが、このデモは本体のデータと
+ * 混ぜないよう、別の、保持期間を設定しないストアを使う。結果は複合キーごとのパスと行数で
+ * ある。
+ */
+export async function runCompositePartitionDemoOnce(): Promise<void> {
+  if (compositePartitionRunning.value) {
+    return;
+  }
+  compositePartitionRunning.value = true;
+  resetShownError();
+  notice.value = "";
+  try {
+    compositePartitionRows.value = await runCompositePartitionDemo();
+  } catch (error) {
+    showError("operation", error);
+  } finally {
+    compositePartitionRunning.value = false;
+  }
+}
+
+/**
+ * partition spec の変更のデモを実行する
+ *
+ * 古い spec のデータファイルと新しい spec のデータファイルが、1 つのテーブルに残ることを
+ * 見せる。時間 transform と値 transform の複合は保持期間と併用できるが、このデモは本体の
+ * データと混ぜないよう、別の、保持期間を設定しないストアを使う。
+ */
+export async function runPartitionEvolutionDemoOnce(): Promise<void> {
+  if (partitionEvolutionRunning.value) {
+    return;
+  }
+  partitionEvolutionRunning.value = true;
+  resetShownError();
+  notice.value = "";
+  try {
+    partitionEvolutionRows.value = await runPartitionEvolutionDemo();
+  } catch (error) {
+    showError("operation", error);
+  } finally {
+    partitionEvolutionRunning.value = false;
+  }
+}
+
+/**
+ * NULL を含む値 transform のデモを実行する
+ *
+ * このデモは本体のデータと混ぜないよう、別の、保持期間を設定しないストアを使う。値
+ * transform だけのパーティションは時間では期限切れにならない。結果は transform の結果ごとの
+ * パスと行数であり、NULL の行だけのパーティションには `p/null` が付く。
+ */
+export async function runNullPartitionDemoOnce(): Promise<void> {
+  if (nullPartitionRunning.value) {
+    return;
+  }
+  nullPartitionRunning.value = true;
+  resetShownError();
+  notice.value = "";
+  try {
+    nullPartitionRows.value = await runNullPartitionDemo();
+  } catch (error) {
+    showError("operation", error);
+  } finally {
+    nullPartitionRunning.value = false;
+  }
+}
+
 /** ストアを開く */
 export function openStore(): Promise<void> {
   return serializeStoreOperation(async () => {
-    errorMessage.value = "";
+    resetShownError();
     // 開けなかった理由は openStoreNow が画面の状態へ反映する
     await openStoreNow();
   });
@@ -603,7 +776,6 @@ async function openStoreNow(): Promise<void> {
     storeStatus.value = "opening";
     opened = await Store.open({
       directory: DIRECTORY,
-      partitionMs: PARTITION_MS,
       snapshotRetentionCount: SNAPSHOT_RETENTION_COUNT,
       retention: { maxAgeMs: RETENTION_MINUTES * 60_000 },
     });
@@ -621,7 +793,7 @@ async function openStoreNow(): Promise<void> {
     storeStatus.value = "ready";
   } catch (error) {
     storeStatus.value = "failed";
-    errorMessage.value = messageOf(error);
+    showError("operation", error);
     if (opened !== undefined) {
       try {
         // ロックを解放する前に閉じる。開いたまま解放すると、エンジンが動いている間に
@@ -780,6 +952,10 @@ export function stopCollecting(): void {
 export function commit(): Promise<void> {
   return run(() =>
     serializeStoreOperation(async () => {
+      // 定期更新と自動のクエリが開いているスナップショットを閉じてから、
+      // カタログの書き込みロックを取る
+      await waitForRefresh();
+      await waitForAutoQuery();
       await store?.commit();
       await refreshSegments();
       await refreshOpfsEntries();
@@ -799,6 +975,10 @@ export function commit(): Promise<void> {
 export function compact(): Promise<void> {
   return run(() =>
     serializeStoreOperation(async () => {
+      // 定期更新と自動のクエリが開いているスナップショットを閉じてから、
+      // カタログの書き込みロックを取る
+      await waitForRefresh();
+      await waitForAutoQuery();
       // 押した時点までの行もまとめる対象に含めるため、先に公開する
       await store?.commit();
       await refreshSegments();
@@ -829,6 +1009,10 @@ export function compact(): Promise<void> {
 export function executeQuery(): Promise<void> {
   return run(() =>
     serializeStoreOperation(async () => {
+      // 定期更新と自動のクエリが開いているスナップショットを閉じてから、
+      // カタログの書き込みロックを取る
+      await waitForRefresh();
+      await waitForAutoQuery();
       await store?.commit();
       await refreshSegments();
       await refreshOpfsEntries();

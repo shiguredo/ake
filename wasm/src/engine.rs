@@ -118,7 +118,8 @@ impl Engine {
     ///
     /// 数値の設定は JavaScript の number (f64) で受け取る。サイズと個数の設定は、範囲外の
     /// 値を表現できる範囲へ丸める。負の値と NaN は 0 になる。実時刻と単調時計の値は
-    /// 0 以上 2^53 - 1 以下とする。パーティションの幅と保持期間には、この範囲内の正の整数を使う。
+    /// 0 以上 2^53 - 1 以下とする。保持期間には、この範囲内の正の整数を使う。パーティション
+    /// の幅はテーブルの partition spec の時間 transform から決まるため、ここでは指定しない。
     ///
     /// - `row_group_target_bytes`: ローグループを出力する目安のサイズ (バイト)
     /// - `row_group_interval_ms`: ローグループを出力する間隔 (ミリ秒)
@@ -129,7 +130,6 @@ impl Engine {
     ///   0 の場合は自動では始めない
     /// - `compression`: ページの圧縮方式
     /// - `statistics`: ローグループ単位のカラム統計情報を生成するかどうか
-    /// - `partition_ms`: パーティションの幅を表す正の整数。単位はミリ秒
     /// - `initial_wall_ms`: 起動時の実時刻。単位はエポックミリ秒
     /// - `initial_monotonic_ms`: 実時刻と同じ時点の単調時刻。単位はミリ秒
     /// - `retention_table_names` / `retention_table_ages`: テーブル名と保持期間の対応
@@ -152,7 +152,6 @@ impl Engine {
         compaction_min_segments: f64,
         compression: CompressionCodec,
         statistics: bool,
-        partition_ms: f64,
         initial_wall_ms: f64,
         initial_monotonic_ms: f64,
         retention_table_names: Vec<String>,
@@ -168,7 +167,6 @@ impl Engine {
         config.segment_interval_ms = segment_interval_ms as u64;
         config.max_pending_io_bytes = max_pending_io_bytes as u64;
         config.compaction_min_segments = compaction_min_segments as usize;
-        config.partition_ms = positive_milliseconds(partition_ms, "partitionMs")?;
         config.initial_wall_ms = to_milliseconds(initial_wall_ms, "initialClock.wallMs")?;
         config.initial_monotonic_ms =
             to_milliseconds(initial_monotonic_ms, "initialClock.monotonicMs")?;
@@ -350,17 +348,20 @@ impl Engine {
     ///
     /// スキーマは末尾へのカラム追加でなければならない。追加したカラムは NULL で埋める。
     /// 元のセグメントは、カタログが新しいスナップショットを公開するまで一覧に残す。
+    ///
+    /// `lineage` を省略した場合は行リネージを引き継がず、出力には行リネージのカラムを
+    /// 書かない。まだカタログへ公開していないセグメントを書き直すときに使う。
     #[wasm_bindgen(js_name = rewriteSegments)]
     pub fn rewrite_segments(
         &mut self,
         table: u32,
         paths: Vec<String>,
-        lineage: String,
+        lineage: Option<String>,
     ) -> Result<bool, JsError> {
         let fields = core::mem::take(&mut self.fields);
         let defaults = core::mem::take(&mut self.defaults);
         let schema = ake::parquet::schema::Schema::new(fields).map_err(js_error)?;
-        let lineage = parse_lineage(&lineage)?;
+        let lineage = lineage.as_deref().map(parse_lineage).transpose()?;
         self.engine
             .rewrite_segments_with_schema(TableId::new(table), &paths, schema, lineage, defaults)
             .map_err(js_error)
@@ -379,6 +380,27 @@ impl Engine {
     /// I/O は行わず、削除の Action を出力する。
     pub fn finalize(&mut self, paths: Vec<String>) -> Result<usize, JsError> {
         self.engine.finalize(&paths).map_err(js_error)
+    }
+
+    /// 起動した実時刻の上で期限切れに見えるパーティションの数を返す。
+    ///
+    /// パーティションの終了時刻はテーブルの partition spec から決まるため、テーブルを登録した
+    /// 分だけを数える。
+    #[wasm_bindgen(js_name = startupExpiryCandidatePartitions)]
+    pub fn startup_expiry_candidate_partitions(&self) -> usize {
+        self.engine.startup_expiry_candidates().partitions
+    }
+
+    /// 起動した実時刻の上で期限切れに見えるパーティションの、セグメントの数を返す。
+    #[wasm_bindgen(js_name = startupExpiryCandidateSegments)]
+    pub fn startup_expiry_candidate_segments(&self) -> usize {
+        self.engine.startup_expiry_candidates().segments
+    }
+
+    /// 起動した実時刻の上で期限切れに見えるパーティションの、セグメントの合計バイト数を返す。
+    #[wasm_bindgen(js_name = startupExpiryCandidateBytes)]
+    pub fn startup_expiry_candidate_bytes(&self) -> u64 {
+        self.engine.startup_expiry_candidates().bytes
     }
 
     /// 完了していない書き込みの合計バイト数を返す。

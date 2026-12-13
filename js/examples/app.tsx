@@ -31,9 +31,24 @@ import {
   startCollecting,
   stopCollecting,
   storeStatus,
+  compositePartitionRows,
+  compositePartitionRunning,
+  runCompositePartitionDemoOnce,
+  partitionEvolutionRows,
+  partitionEvolutionRunning,
+  runPartitionEvolutionDemoOnce,
+  runStringIdentityDemoOnce,
+  stringIdentityRows,
+  stringIdentityRunning,
+  nullPartitionRows,
+  nullPartitionRunning,
+  runNullPartitionDemoOnce,
 } from "./state.ts";
 
 const KIBIBYTE = 1024;
+
+/** デモのテーブルの時間 transform (hour) のウィンドウの幅 (ミリ秒) */
+const HOUR_MS = 3_600_000;
 
 /** セグメントを自動で確定する間隔 (秒) */
 const SEGMENT_INTERVAL_SECONDS = SEGMENT_INTERVAL_MS / 1000;
@@ -177,16 +192,22 @@ interface PartitionGroup {
   readonly files: readonly SegmentInfo[];
 }
 
-/** データファイルをパーティションごとにまとめる */
+/**
+ * データファイルをパーティションごとにまとめる
+ *
+ * このデモのテーブルは、受け付けた時刻の 1 時間ごとのパーティションを使う。パーティション
+ * の幅はテーブルの partition spec の時間 transform から決まるため、ここでは 1 時間として
+ * 表示する。
+ */
 function partitionGroupsOf(files: readonly SegmentInfo[]): readonly PartitionGroup[] {
   const groups = new Map<string, { startMs: number; widthMs: number; files: SegmentInfo[] }>();
   for (const file of files) {
-    const key = `${file.partitionMs}:${file.partitionStartMs}`;
+    const key = `${file.partitionStartMs}`;
     const group = groups.get(key);
     if (group === undefined) {
       groups.set(key, {
         startMs: file.partitionStartMs,
-        widthMs: file.partitionMs,
+        widthMs: HOUR_MS,
         files: [file],
       });
     } else {
@@ -245,7 +266,7 @@ function DataFiles(): JSX.Element {
       <p class="mb-3 text-sm text-slate-600">
         Iceberg のデータファイルは OPFS に保存されます。Iceberg のメタデータとカタログは IndexedDB
         にあります。ダウンロードしたデータファイルは、Parquet として手元の DuckDB でも読めます。 1
-        分ごとのパーティションごとに、データファイルの数と行数を表示します。
+        時間ごとのパーティションごとに、データファイルの数と行数を表示します。
       </p>
       <p class="mb-3 text-sm text-slate-600">
         小さなデータファイルが {COMPACTION_MIN_SEGMENTS} 個たまると、自動で 1
@@ -253,7 +274,7 @@ function DataFiles(): JSX.Element {
       </p>
       <p class="mb-3 text-sm text-slate-600">
         テーブルごとに最新のスナップショットを最大 {SNAPSHOT_RETENTION_COUNT} 件保持します。
-        ログをまとめた 1 分間の区間が終わってから {RETENTION_MINUTES}
+        ログをまとめた 1 時間の区間が終わってから {RETENTION_MINUTES}
         分を過ぎると、その区間のデータと、それを参照する過去の版を削除します。
         読み取りが終われば、ストアを開いたままファイルの容量が空きます。
         開き直したときは、時計のずれに備えて保存済みのデータに猶予を置きます。
@@ -356,9 +377,8 @@ function Query(): JSX.Element {
         <code class="font-mono">payload</code> (VARIANT) に入っています。
       </p>
       <p class="mb-3 text-sm text-slate-600">
-        Iceberg のパーティション列 <code class="font-mono">_ake_partition_start_ms</code>{" "}
-        に開始時刻が入ります。<code class="font-mono">partition_ms</code>{" "}
-        には、ストアの設定からパーティションの幅を入れています。
+        Iceberg のパーティションは <code class="font-mono">hour</code> transform で、
+        <code class="font-mono">_ake_partition_start</code> に開始時刻が入ります。
       </p>
       <p class="mb-3 text-sm text-slate-600">
         ファイルが確定されるたびに、自動で実行し直します。「今すぐ実行する」は、その時点までの行を
@@ -432,6 +452,234 @@ function Query(): JSX.Element {
   );
 }
 
+/**
+ * String の identity transform のデモを行う区画
+ *
+ * 値ごとにデータファイルが分かれ、保存パスが `p/s_<URL-safe base64>/` になることを見せる。
+ * 本体のデータと混ぜないよう、このデモは別の、保持期間を設定しないストアを使う。値
+ * transform だけのパーティションは時間では期限切れにならない。
+ */
+function StringIdentityDemo(): JSX.Element {
+  const rows = stringIdentityRows.value;
+  return (
+    <Section title="5. String の identity transform">
+      <p class="mb-3 text-sm text-slate-600">
+        文字列のカラムの値ごとにデータファイルを分ける identity transform
+        のデモです。値そのものではなく、UTF-8 のバイト列を URL-safe base64
+        にした名前のディレクトリへ保存するため、Unicode や空文字列も一意に扱えます。
+        本体のデータと混ぜないよう、このデモは別の、保持期間を設定しないストアを使います。 値
+        transform だけのパーティションは時間では期限切れになりません。
+      </p>
+      <Button
+        label="デモを実行する"
+        variant="secondary"
+        onClick={() => {
+          void runStringIdentityDemoOnce();
+        }}
+      />
+      {stringIdentityRunning.value && (
+        <span class="ml-3 text-xs text-slate-500">デモを実行しています。</span>
+      )}
+      {rows !== undefined && (
+        <div class="mt-3 overflow-auto rounded border border-slate-200">
+          <table class="w-full text-sm">
+            <thead>
+              <tr class="text-left text-xs text-slate-500">
+                <th class="px-3 py-2 font-normal">値</th>
+                <th class="px-3 py-2 font-normal">行数</th>
+                <th class="px-3 py-2 font-normal">データファイル</th>
+              </tr>
+            </thead>
+            <tbody>
+              {rows.map((row) => (
+                <tr class="border-t border-slate-100">
+                  <td class="px-3 py-1 font-mono text-xs">{JSON.stringify(row.value)}</td>
+                  <td class="px-3 py-1 tabular-nums">{row.rows}</td>
+                  <td class="px-3 py-1 font-mono text-xs">{row.path}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+    </Section>
+  );
+}
+
+/**
+ * 複数フィールドのパーティションのデモを行う区画
+ *
+ * 時間 transform と String の identity transform を組み合わせ、複合キーごとにデータ
+ * ファイルが分かれ、保存パスが型付きのコンポーネントを `.` で結合した名前になることを
+ * 見せる。時間 transform と値 transform の複合は保持期間と併用できるが、本体のデータと
+ * 混ぜないよう、このデモも別の、保持期間を設定しないストアを使う。
+ */
+function CompositePartitionDemo(): JSX.Element {
+  const rows = compositePartitionRows.value;
+  return (
+    <Section title="7. 複数フィールドのパーティション">
+      <p class="mb-3 text-sm text-slate-600">
+        受け付けた時刻の時間 transform と、文字列のカラムの identity transform
+        を組み合わせたデモです。行ごとに両方のフィールドのキーを並べた複合キーで
+        パーティションを決め、保存パスは型付きのコンポーネントを `.` で結合した名前になります。時間
+        transform のコンポーネントには `t` の接頭辞が付き、String の identity transform
+        のコンポーネントは <code class="font-mono text-xs">s_&lt;URL-safe base64&gt;</code>{" "}
+        になります。時間 transform と値 transform
+        の複合は保持期間と併用できますが、本体のデータと混ぜないよう、このデモも別の、
+        保持期間を設定しないストアを使います。
+      </p>
+      <Button
+        label="デモを実行する"
+        variant="secondary"
+        onClick={() => {
+          void runCompositePartitionDemoOnce();
+        }}
+      />
+      {compositePartitionRunning.value && (
+        <span class="ml-3 text-xs text-slate-500">デモを実行しています。</span>
+      )}
+      {rows !== undefined && (
+        <div class="mt-3 overflow-auto rounded border border-slate-200">
+          <table class="w-full text-sm">
+            <thead>
+              <tr class="text-left text-xs text-slate-500">
+                <th class="px-3 py-2 font-normal">パーティション</th>
+                <th class="px-3 py-2 font-normal">行数</th>
+                <th class="px-3 py-2 font-normal">データファイル</th>
+              </tr>
+            </thead>
+            <tbody>
+              {rows.map((row) => (
+                <tr class="border-t border-slate-100">
+                  <td class="px-3 py-1 font-mono text-xs">{row.partition}</td>
+                  <td class="px-3 py-1 tabular-nums">{row.rows}</td>
+                  <td class="px-3 py-1 font-mono text-xs">{row.path}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+    </Section>
+  );
+}
+
+/**
+ * partition spec の変更のデモを行う区画
+ *
+ * 最初は時間 transform の spec で行を書き、そのあと spec を kind の identity transform に
+ * 変える。古いデータファイルは spec 0 のまま、新しいデータファイルは `v1_` の接頭辞を持つ
+ * パスに書かれ、両方が 1 つのテーブルに残ることを見せる。
+ */
+function PartitionEvolutionDemo(): JSX.Element {
+  const rows = partitionEvolutionRows.value;
+  return (
+    <Section title="8. パーティションの変更">
+      <p class="mb-3 text-sm text-slate-600">
+        実行中に partition spec を変えるデモです。最初は時間 transform で行を書き、そのあと
+        保存済みのテーブルの spec を <code class="font-mono text-xs">kind</code> の identity
+        transform に変えて続きの行を書きます。古いデータファイルは作成時の spec ID のまま残り、
+        新しいデータファイルは <code class="font-mono text-xs">p/v1_&lt;キー&gt;</code>{" "}
+        のパスに書かれます。時間 transform と値 transform
+        の複合は保持期間と併用できますが、本体のデータと混ぜないよう、このデモも別の、
+        保持期間を設定しないストアを使います。
+      </p>
+      <Button
+        label="デモを実行する"
+        variant="secondary"
+        onClick={() => {
+          void runPartitionEvolutionDemoOnce();
+        }}
+      />
+      {partitionEvolutionRunning.value && (
+        <span class="ml-3 text-xs text-slate-500">デモを実行しています。</span>
+      )}
+      {rows !== undefined && (
+        <div class="mt-3 overflow-auto rounded border border-slate-200">
+          <table class="w-full text-sm">
+            <thead>
+              <tr class="text-left text-xs text-slate-500">
+                <th class="px-3 py-2 font-normal">パーティション</th>
+                <th class="px-3 py-2 font-normal">spec ID</th>
+                <th class="px-3 py-2 font-normal">行数</th>
+                <th class="px-3 py-2 font-normal">データファイル</th>
+              </tr>
+            </thead>
+            <tbody>
+              {rows.map((row) => (
+                <tr class="border-t border-slate-100">
+                  <td class="px-3 py-1 font-mono text-xs">{row.partition}</td>
+                  <td class="px-3 py-1 tabular-nums">{row.specId}</td>
+                  <td class="px-3 py-1 tabular-nums">{row.rows}</td>
+                  <td class="px-3 py-1 font-mono text-xs">{row.path}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+    </Section>
+  );
+}
+
+/**
+ * NULL を含む値 transform のデモを行う区画
+ *
+ * ソースのカラムが NULL の行は transform を適用せず、`p/null` の 1 つのパーティションへ
+ * まとめることを、transform ごとの保存パスと行数で見せる。本体のデータと混ぜないよう、
+ * このデモも別の、保持期間を設定しないストアを使う。値 transform だけのパーティションは時間
+ * では期限切れにならない。
+ */
+function NullPartitionDemo(): JSX.Element {
+  const rows = nullPartitionRows.value;
+  return (
+    <Section title="6. NULL を含む値 transform">
+      <p class="mb-3 text-sm text-slate-600">
+        値 transform のソースのカラムが NULL の行を、NULL の 1
+        つのパーティションへまとめるデモです。NULL には transform を適用できないため、NULL の行は
+        `p/null` のデータファイルへ入ります。行の値は transform の結果のパーティションへ入り、NULL
+        の行はそちらには混ざりません。このデモも、本体とは別の、保持期間を設定しないストアを使います。
+      </p>
+      <Button
+        label="デモを実行する"
+        variant="secondary"
+        onClick={() => {
+          void runNullPartitionDemoOnce();
+        }}
+      />
+      {nullPartitionRunning.value && (
+        <span class="ml-3 text-xs text-slate-500">デモを実行しています。</span>
+      )}
+      {rows !== undefined && (
+        <div class="mt-3 overflow-auto rounded border border-slate-200">
+          <table class="w-full text-sm">
+            <thead>
+              <tr class="text-left text-xs text-slate-500">
+                <th class="px-3 py-2 font-normal">テーブル</th>
+                <th class="px-3 py-2 font-normal">transform</th>
+                <th class="px-3 py-2 font-normal">データファイル</th>
+                <th class="px-3 py-2 font-normal">行数</th>
+                <th class="px-3 py-2 font-normal">NULL の行</th>
+              </tr>
+            </thead>
+            <tbody>
+              {rows.map((row) => (
+                <tr class="border-t border-slate-100">
+                  <td class="px-3 py-1 font-mono text-xs">{row.table}</td>
+                  <td class="px-3 py-1 font-mono text-xs">{row.transform}</td>
+                  <td class="px-3 py-1 font-mono text-xs">{row.path}</td>
+                  <td class="px-3 py-1 tabular-nums">{row.rows}</td>
+                  <td class="px-3 py-1">{row.nullPartition ? "はい" : "いいえ"}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+    </Section>
+  );
+}
+
 /** ストアの状態と、直近の失敗の内容 */
 function Status(): JSX.Element {
   const labels = {
@@ -469,6 +717,10 @@ export function App(): JSX.Element {
       <DataFiles />
       <OpfsTree />
       <Query />
+      <StringIdentityDemo />
+      <NullPartitionDemo />
+      <CompositePartitionDemo />
+      <PartitionEvolutionDemo />
     </main>
   );
 }

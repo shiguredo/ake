@@ -16,22 +16,6 @@ pub enum RecoveryFailure {
         /// 見つけたセグメントのパス。
         path: String,
     },
-    /// パーティションの幅が、設定とファイルの名前で違う。
-    PartitionWidth {
-        /// 見つけたセグメントのパス。
-        path: String,
-        /// 設定の幅 (ミリ秒)。
-        expected_ms: u64,
-        /// ファイルの名前の幅 (ミリ秒)。
-        actual_ms: u64,
-    },
-    /// パーティションの開始時刻が、幅の倍数でない。
-    UnalignedPartition {
-        /// 見つけたセグメントのパス。
-        path: String,
-        /// ファイルの名前の開始時刻 (エポックミリ秒)。
-        start_ms: u64,
-    },
 }
 
 impl core::fmt::Display for RecoveryFailure {
@@ -41,20 +25,25 @@ impl core::fmt::Display for RecoveryFailure {
             RecoveryFailure::LegacyLayout { path } => {
                 write!(formatter, "legacy layout: path={path}")
             }
-            RecoveryFailure::PartitionWidth {
-                path,
-                expected_ms,
-                actual_ms,
-            } => write!(
-                formatter,
-                "partition width mismatch: path={path}, expected={expected_ms}, actual={actual_ms}"
-            ),
-            RecoveryFailure::UnalignedPartition { path, start_ms } => write!(
-                formatter,
-                "partition start is not aligned: path={path}, start_ms={start_ms}"
-            ),
         }
     }
+}
+
+/// 起動した実時刻の上で、すでに期限切れに見えるパーティションの概要。
+///
+/// パーティションの終了時刻は、テーブルの partition spec の時間 transform から決まる。
+/// spec はテーブルを登録したときに分かるため、この概要は
+/// [`crate::engine::Engine::create_table_with_partitions`] を呼ぶたびに集計する。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct StartupExpiryCandidates {
+    /// 期限切れに見えるパーティションの数。
+    pub partitions: usize,
+    /// 期限切れに見えるパーティションに含まれていたセグメントの数。
+    pub segments: usize,
+    /// 期限切れに見えるパーティションに含まれていたセグメントの合計バイト数。
+    ///
+    /// 合計が `u64` の上限を超える場合は、`u64` の上限で飽和する。
+    pub bytes: u64,
 }
 
 /// エンジンからアプリケーションへ知らせる出来事。
@@ -63,6 +52,10 @@ impl core::fmt::Display for RecoveryFailure {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Notification {
     /// 起動時の復旧が完了し、テーブルの作成や行の追加ができるようになった。
+    ///
+    /// 起動した実時刻の上で期限切れに見えるパーティションの概要は、テーブルの partition
+    /// spec が分からないと決められない。テーブルを登録したときに
+    /// [`crate::engine::Engine::startup_expiry_candidates`] で集計した値を読むこと。
     Ready {
         /// 削除を依頼した、不完全なセグメントの数。
         deleted_incomplete_segments: usize,
@@ -71,18 +64,6 @@ pub enum Notification {
         /// セグメントをまとめて書き直した後、元のセグメントを削除し終える前に終了した場合に、
         /// 元のセグメントが残る。その行はまとめたセグメントに含まれているため、削除する。
         deleted_superseded_segments: usize,
-        /// 起動した実時刻の上で、すでに期限切れに見えるパーティションの数。
-        ///
-        /// 起動時に物理的なドロップは行わない。対象のセグメントは確定済みの一覧に残り、
-        /// そのエンジンが保持期間と同じだけ単調時計を進めた後の
-        /// [`crate::event::Event::Tick`] でドロップされる。
-        expiry_candidate_partitions: usize,
-        /// 期限切れに見えるパーティションに含まれていたセグメントの数。
-        expiry_candidate_segments: usize,
-        /// 期限切れに見えるパーティションに含まれていたセグメントの合計バイト数。
-        ///
-        /// 合計が `u64` の上限を超える場合は、`u64` の上限で飽和する。
-        expiry_candidate_bytes: u64,
     },
     /// 期限切れのパーティションをドロップした。
     ///
@@ -92,6 +73,8 @@ pub enum Notification {
         table: String,
         /// パーティションの開始時刻 (エポックミリ秒)。
         partition_start_ms: u64,
+        /// パーティションの終了時刻 (次のウィンドウの開始時刻、エポックミリ秒)。
+        partition_end_ms: u64,
         /// ドロップしたセグメントの数。
         segments: usize,
         /// ドロップしたセグメントの合計バイト数。
@@ -109,6 +92,8 @@ pub enum Notification {
         table: String,
         /// パーティションの開始時刻 (エポックミリ秒)。
         partition_start_ms: u64,
+        /// パーティションの終了時刻 (次のウィンドウの開始時刻、エポックミリ秒)。
+        partition_end_ms: u64,
         /// ドロップしようとしたセグメントの数。
         segments: usize,
         /// ドロップしようとしたセグメントの合計バイト数。

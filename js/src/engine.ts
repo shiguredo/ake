@@ -3,7 +3,8 @@
 // エンジン (Wasm) 自身は I/O を行わない。このファイルがエンジンとストレージをつなぐ。
 
 import type { JsonColumnDefinition } from "./json_types.ts";
-import type { FieldDefinition } from "./schema.ts";
+import type { PartitionHistory } from "./partition.ts";
+import type { FieldDefinition, PartitionDefinition, PartitionSpec } from "./schema.ts";
 import type { StorageBackend } from "./storage/backend.ts";
 import { AkeEngine } from "./wasm.ts";
 import type {
@@ -50,6 +51,8 @@ export interface EngineListener {
   readonly onPartitionDropped?: (dropped: {
     readonly table: string;
     readonly partitionStartMs: number;
+    /** パーティションの終了時刻 (次のウィンドウの開始時刻)。単位はエポックミリ秒 */
+    readonly partitionEndMs: number;
     readonly segments: number;
     readonly bytes: bigint;
   }) => void;
@@ -57,6 +60,8 @@ export interface EngineListener {
   readonly onPartitionDropFailed?: (failed: {
     readonly table: string;
     readonly partitionStartMs: number;
+    /** パーティションの終了時刻 (次のウィンドウの開始時刻)。単位はエポックミリ秒 */
+    readonly partitionEndMs: number;
     readonly segments: number;
     readonly bytes: bigint;
   }) => void;
@@ -77,7 +82,12 @@ export interface EngineStartResult {
   readonly runner: EngineRunner;
   /** 起動時に削除を依頼した、不完全なセグメントの数 */
   readonly deletedIncompleteSegments: number;
-  /** 起動時刻では期限を過ぎているが、起動後の猶予中は残すデータの概要 */
+  /**
+   * 起動時刻では期限を過ぎているが、起動後の猶予中は残すデータの概要
+   *
+   * パーティションの終了時刻はテーブルの partition spec から決まるため、起動した時点では
+   * まだ数えられていない。テーブルを登録するたびに増える。
+   */
   readonly startupExpiryCandidates: StartupExpiryCandidates;
 }
 
@@ -161,7 +171,7 @@ export class EngineRunner {
       return {
         runner,
         deletedIncompleteSegments: recovery.deletedIncompleteSegments,
-        startupExpiryCandidates: recovery.startupExpiryCandidates,
+        startupExpiryCandidates: runner.startupExpiryCandidates(),
       };
     } catch (error) {
       try {
@@ -173,10 +183,59 @@ export class EngineRunner {
     }
   }
 
+  /** 起動した実時刻の上で期限切れに見えるパーティションの概要を返す */
+  startupExpiryCandidates(): StartupExpiryCandidates {
+    return this.#engine.startupExpiryCandidates();
+  }
+
   /** テーブルを作る */
-  createTable(name: string, fields: readonly FieldDefinition[]): void {
+  createTable(name: string, fields: readonly FieldDefinition[], partition?: PartitionSpec): void {
     this.#ensureUsable();
-    this.#tables.set(name, this.#engine.createTable(name, fields));
+    this.#tables.set(name, this.#engine.createTable(name, fields, partition));
+  }
+
+  /** partition spec の履歴を持つテーブルを作る */
+  createTableWithHistory(
+    name: string,
+    fields: readonly FieldDefinition[],
+    partitions: readonly (readonly PartitionDefinition[])[],
+    defaultSpecId: number,
+  ): void {
+    this.#ensureUsable();
+    this.#tables.set(
+      name,
+      this.#engine.createTableWithHistory(name, fields, partitions, defaultSpecId),
+    );
+  }
+
+  /**
+   * テーブルの partition spec を変更し、履歴に同じ spec が無ければ末尾へ追加し、あれば
+   * その spec へ切り替えて、現在の spec の ID を返す
+   */
+  alterPartition(name: string, partition: readonly PartitionDefinition[]): number {
+    this.#ensureUsable();
+    const tableId = this.#tables.get(name);
+    if (tableId === undefined) {
+      throw new RangeError(`unknown table: name=${name}`);
+    }
+    const specId = this.#engine.alterPartition(tableId, partition);
+    this.#schedule();
+    return specId;
+  }
+
+  /**
+   * テーブルの partition spec の履歴と、現在の spec ID を返す
+   *
+   * エンジンはタブ間で共有されるため、カタログを更新する側は、spec を変更する前に
+   * この履歴と、自分が記録している履歴を照合する。
+   */
+  partitionSpecs(name: string): PartitionHistory {
+    this.#ensureUsable();
+    const tableId = this.#tables.get(name);
+    if (tableId === undefined) {
+      throw new RangeError(`unknown table: name=${name}`);
+    }
+    return this.#engine.partitionSpecs(tableId);
   }
 
   /** テーブルのスキーマを、末尾へのカラム追加で広げる */
@@ -212,9 +271,13 @@ export class EngineRunner {
     columns: readonly JsonColumnDefinition[],
     payload: string,
     shredded: readonly string[],
+    partition: readonly PartitionDefinition[],
   ): void {
     this.#ensureUsable();
-    this.#tables.set(name, this.#engine.createJsonTable(name, columns, payload, shredded));
+    this.#tables.set(
+      name,
+      this.#engine.createJsonTable(name, columns, payload, shredded, partition),
+    );
   }
 
   /**
@@ -333,13 +396,16 @@ export class EngineRunner {
    *
    * スキーマは末尾へのカラム追加でなければならない。追加したカラムは NULL で埋める。
    * 元のセグメントは、カタログを新しいスナップショットへ切り替えた後に finalize で削除する。
+   *
+   * `lineage` を省略した場合は行リネージを引き継がない。まだカタログへ公開していない
+   * セグメントは行 ID を持たないため、書き直すときは省略する。
    */
   async rewriteSegments(
     table: string,
     paths: readonly string[],
     fields: readonly FieldDefinition[],
     defaults: Readonly<Record<string, string>>,
-    lineage: Readonly<Record<string, readonly [string, string]>>,
+    lineage: Readonly<Record<string, readonly [string, string]>> | undefined,
   ): Promise<CompactionResult> {
     this.#ensureUsable();
     const tableId = this.#tables.get(table);
@@ -364,7 +430,7 @@ export class EngineRunner {
     paths: readonly string[],
     fields: readonly FieldDefinition[],
     defaults: Readonly<Record<string, string>>,
-    lineage: Readonly<Record<string, readonly [string, string]>>,
+    lineage: Readonly<Record<string, readonly [string, string]>> | undefined,
   ): Promise<CompactionResult> {
     this.#ensureUsable();
     if (
@@ -379,7 +445,7 @@ export class EngineRunner {
     const outcome = await promise;
     this.#ensureUsable();
     if (outcome.kind === "compactionCompleted") {
-      return { compacted: 1, replaced: outcome.replaced };
+      return { compacted: 1, replaced: outcome.replaced, path: outcome.path };
     }
     if (outcome.kind === "compactionFailed" && outcome.skipped === undefined) {
       throw new Error("compaction aborted: the input could not be compacted");
@@ -402,7 +468,7 @@ export class EngineRunner {
     const outcome = await promise;
     this.#ensureUsable();
     if (outcome.kind === "compactionCompleted") {
-      return { compacted: 1, replaced: outcome.replaced };
+      return { compacted: 1, replaced: outcome.replaced, path: outcome.path };
     }
     if (outcome.kind === "compactionFailed" && outcome.skipped === undefined) {
       throw new Error("compaction aborted: the input could not be compacted");
@@ -414,18 +480,21 @@ export class EngineRunner {
   async #compact(): Promise<CompactionResult> {
     let compacted = 0;
     let replaced = 0;
+    let path: string | undefined;
     for (;;) {
       this.#ensureUsable();
       if (!this.#engine.isCompacting() && !this.#engine.compact()) {
-        return { compacted, replaced };
+        return { compacted, replaced, ...(path === undefined ? {} : { path }) };
       }
       const { promise, resolve, reject } = Promise.withResolvers<CompactionOutcome>();
       this.#compactionWaiter = { resolve, reject };
       this.#schedule();
       const outcome = await promise;
       if (outcome.kind === "compactionCompleted") {
+        const { replaced: replacedSegments, path: outputPath } = outcome;
         compacted += 1;
-        replaced += outcome.replaced;
+        replaced += replacedSegments;
+        path = outputPath;
       } else if (outcome.kind === "compactionFailed" && outcome.skipped === undefined) {
         throw new Error("compaction aborted: the input could not be compacted");
       }

@@ -1,3 +1,4 @@
+// oxlint-disable import/max-dependencies
 // ストアの公開 API を定義する。SharedWorker につなぎ、メッセージで操作を依頼する。
 
 import { JsonTable, jsonColumnsOf, jsonShreddedKeysOf } from "./json.ts";
@@ -5,22 +6,40 @@ import type { JsonSchema } from "./json.ts";
 import {
   WORKER_PROTOCOL_VERSION,
   fieldsExtend,
+  missingDefaultsOf,
   tableDefinitionConflict,
   tableDefinitionOf,
 } from "./messages.ts";
 import type { MaintenanceClock, ResultValue, WorkerRequest, WorkerResponse } from "./messages.ts";
+import {
+  currentPartitionOf,
+  normalizePartition,
+  normalizePartitionHistory,
+  partitionHistoryOf,
+  validatePartition,
+} from "./partition.ts";
+import type { PartitionHistory } from "./partition.ts";
 import { readStorageStatus, requestPersistence } from "./persistence.ts";
 import type { StorageStatus } from "./persistence.ts";
-import { DEFAULT_PARTITION_MS, normalizeRetention } from "./retention.ts";
+import { normalizeRetention } from "./retention.ts";
 import type { RetentionOptions } from "./retention.ts";
 import {
   defaultsOf,
   ensureRewritableDefaults,
   fieldsOf,
+  hasDefaultValue,
   transferablesOf,
   validateName,
+  wireDefaultsOf,
 } from "./schema.ts";
-import type { ColumnData, ColumnDefaults, FieldDefinition, Schema } from "./schema.ts";
+import type {
+  ColumnData,
+  ColumnDefaults,
+  FieldDefinition,
+  PartitionDefinition,
+  PartitionSpec,
+  Schema,
+} from "./schema.ts";
 import { OpfsStorage } from "./storage/opfs.ts";
 import {
   acquireReadLock,
@@ -35,6 +54,7 @@ import type {
   CompactionResult,
   Compression,
   EncodedStringColumn,
+  SegmentInfo as WorkerSegmentInfo,
   StartupExpiryCandidates,
   WireColumnData,
 } from "./wasm.ts";
@@ -46,6 +66,22 @@ function encodeStringColumn(column: ColumnData & { readonly type: "string" }): E
     return { type: "encoded-string", data, lengths };
   }
   return { type: "encoded-string", data, lengths, validity: column.validity };
+}
+
+/**
+ * ワーカーから受け取ったセグメントの、パーティションを識別する名前を返す
+ *
+ * 保存パスのパーティションのディレクトリ名をそのまま使う。時間 transform は開始時刻、
+ * 値 transform は transform の結果の表現であり、複数フィールドではそれらを `.` で結合した
+ * 名前である。値そのものを ID に使わないため、`/` などを含む値でも衝突しない。
+ */
+function segmentPartitionKey(segment: WorkerSegmentInfo): string {
+  return segment.partitionName;
+}
+
+/** セグメントが時間 transform のコンポーネントを持つパーティションに属するかを返す */
+export function isTimePartitionSegment(segment: SegmentInfo): boolean {
+  return segment.partitionIsTime;
 }
 
 /** worker へ送るカラムの、所有権ごと渡せるバッファを集める */
@@ -85,41 +121,92 @@ export function isStoreRetentionConflictError(error: unknown): boolean {
   return error instanceof Error && error.name === RETENTION_CONFLICT_ERROR_NAME;
 }
 
-/** 既定値を、ワーカーへ送る文字列にする */
-function wireDefaultsOf(
-  fields: readonly FieldDefinition[],
-  defaults: ColumnDefaults,
-): Record<string, string> {
-  const values: Record<string, string> = {};
-  for (const field of fields) {
-    const value = defaults[field.name];
-    if (value !== undefined) {
-      if (field.type === "binary") {
-        throw new RangeError(`binary default is not supported: column=${field.name}`);
-      }
-      values[field.name] = String(value);
-    }
-  }
-  return values;
+/** 共有しているエンジンの登録を広げられないことを示すエラー名 */
+const SCHEMA_MISMATCH_ERROR_NAME = "StoreSchemaMismatchError";
+
+/**
+ * 共有しているエンジンの既存の登録を、送ったスキーマで広げられないことを示すエラーを作る
+ *
+ * ワーカーは、共有しているエンジンの既存の登録と同じテーブル種別で、末尾へのカラム追加
+ * 以外の違いがある場合と、末尾へのカラム追加で NULL を許容しないカラムに既定値が無い
+ * 場合に、エンジンを変更せずにこのコードで拒否する。高レベル API は、これをカタログとの
+ * スキーマの不一致と同じエラーに変換する。
+ */
+function schemaMismatchError(message: string): Error {
+  const error = new Error(message);
+  error.name = SCHEMA_MISMATCH_ERROR_NAME;
+  return error;
+}
+
+/**
+ * エラーが、共有しているエンジンの登録を広げられなかったことを表すかどうかを返す
+ */
+export function isStoreSchemaMismatchError(error: unknown): boolean {
+  return error instanceof Error && error.name === SCHEMA_MISMATCH_ERROR_NAME;
+}
+
+/** 共有しているエンジンの partition spec と登録しようとしている指定が違うことを示すエラー名 */
+const PARTITION_SPEC_MISMATCH_ERROR_NAME = "StorePartitionSpecMismatchError";
+
+/**
+ * 共有しているエンジンの既存の登録と、送った partition spec が違うことを示すエラーを作る
+ *
+ * ワーカーは、同じテーブル種別で partition spec だけが違う場合に、エンジンを変更せずに
+ * このコードで拒否する。高レベル API は、これをカタログとの partition spec の不一致と
+ * 同じエラーに変換する。
+ */
+function partitionSpecMismatchError(message: string): Error {
+  const error = new Error(message);
+  error.name = PARTITION_SPEC_MISMATCH_ERROR_NAME;
+  return error;
+}
+
+/**
+ * エラーが、共有しているエンジンの partition spec と違うことを表すかどうかを返す
+ */
+export function isStorePartitionSpecMismatchError(error: unknown): boolean {
+  return error instanceof Error && error.name === PARTITION_SPEC_MISMATCH_ERROR_NAME;
+}
+
+/** 同じ名前を、別の種別のテーブルとして登録しようとしたことを示すエラー名 */
+const TABLE_KIND_MISMATCH_ERROR_NAME = "StoreTableKindMismatchError";
+
+/**
+ * 同じ名前を、スカラーカラムのテーブルと JSON テーブルの別の種別で登録しようとした
+ * ことを示すエラーを作る
+ *
+ * このタブがすでに取得しているテーブルと種別が違う場合と、共有しているエンジンに別の
+ * 種別の登録がある場合に使う。高レベル API は、カタログの metadata.json から判定した
+ * 種別との不一致も、これを変換した同じエラーにする。
+ */
+function tableKindMismatchError(name: string): Error {
+  return storeTableKindMismatchError(`table kind does not match the existing table: name=${name}`);
+}
+
+/** 種別の不一致を示すエラーを、ワーカーが返したメッセージから作る */
+function storeTableKindMismatchError(message: string): Error {
+  const error = new Error(message);
+  error.name = TABLE_KIND_MISMATCH_ERROR_NAME;
+  return error;
+}
+
+/**
+ * エラーが、同じ名前を別の種別のテーブルとして登録しようとしたことを表すかどうかを返す
+ */
+export function isStoreTableKindMismatchError(error: unknown): boolean {
+  return error instanceof Error && error.name === TABLE_KIND_MISMATCH_ERROR_NAME;
 }
 
 export interface StoreOptions {
   /** OPFS の直下に作る、ストアのディレクトリの名前 */
   readonly directory: string;
   /**
-   * パーティションの幅 (ミリ秒)
-   *
-   * 既定値は 3,600,000 (1 時間) である。幅は保存形式 (Hive のパス) に入るため、
-   * ストアを作った後に変えることはできない。既存のストアと違う幅では開けない。
-   * 同じストアを開くタブは、すべて同じ値を指定する。
-   */
-  readonly partitionMs?: number;
-  /**
    * ストア全体とテーブルごとの保持期間
    *
-   * 保持期間は `partitionMs` 以上で指定する。省略して開くと、すでに起動したストアの
-   * 設定を引き継ぐ。新しく起動する場合はドロップしない。`false` はリテンションなしを
-   * 明示する。
+   * 保持期間は、テーブルの時間 transform のウィンドウの幅以上でなければならない。時間の
+   * 単位はテーブルごとに違うため、この検証はテーブルの登録と復旧のときにエンジンが行う。
+   * 省略して開くと、すでに起動したストアの設定を引き継ぐ。新しく起動する場合はドロップ
+   * しない。`false` はリテンションなしを明示する。
    */
   readonly retention?: RetentionOptions | false;
 }
@@ -150,6 +237,13 @@ export interface StoreInternalOptions {
    */
   readonly keepSupersededSegments?: boolean;
   /**
+   * テスト専用: エンジンを起動する実時刻をずらすミリ秒
+   *
+   * 過去に書いたデータを作るために、E2E テストだけが使う。ストアを起動するときにだけ
+   * 効く。配布エントリには含めない。
+   */
+  readonly initialWallOffsetMs?: number;
+  /**
    * Iceberg の設定を表す文字列
    *
    * カタログの名前、保持するスナップショットの数、正規化した保持期間を JSON にしたもので
@@ -178,6 +272,46 @@ export function openConfiguredStore(
   return openStoreWithOptions(options, internal);
 }
 
+/** テスト専用の内部操作 */
+export interface StoreInternalOperations {
+  /**
+   * ストアの時計を進める
+   *
+   * 実時間を待たずに、パーティションの切り替えと保持期間によるドロップを進める。配布
+   * エントリには含めない。
+   */
+  readonly advanceClock: (ms: number) => Promise<void>;
+}
+
+/** ストアごとのテスト専用の内部操作。Iceberg のストアも登録する */
+const internalOperationsOf = new WeakMap<object, StoreInternalOperations>();
+
+/**
+ * テスト専用の内部操作を返す
+ *
+ * 配布エントリには含めない。E2E テストで、実時間を待たずに時間を進めるためにだけ使う。
+ */
+export function storeInternalOperations(store: object): StoreInternalOperations {
+  const operations = internalOperationsOf.get(store);
+  if (operations === undefined) {
+    throw new Error("store has no internal operations");
+  }
+  return operations;
+}
+
+/**
+ * テスト専用の内部操作を登録する
+ *
+ * 配布エントリには含めない。Iceberg のストアのように、別のストアを包むクラスが、包んだ
+ * ストアの内部操作をそのまま使えるようにするためにだけ使う。
+ */
+export function registerStoreInternalOperations(
+  store: object,
+  operations: StoreInternalOperations,
+): void {
+  internalOperationsOf.set(store, operations);
+}
+
 /** 確定済みのセグメント */
 export interface SegmentInfo {
   /** 同じストアを開いている間、セグメントを識別する ID */
@@ -186,10 +320,28 @@ export interface SegmentInfo {
   readonly path: string;
   /** セグメントが属するテーブルの名前 */
   readonly table: string;
-  /** セグメントが属するパーティションの幅 (ミリ秒) */
-  readonly partitionMs: number;
-  /** セグメントが属するパーティションの開始時刻 (エポックミリ秒) */
+  /**
+   * セグメントが属するパーティションの、時間 transform のウィンドウの開始時刻 (エポックミリ秒)
+   *
+   * 時間 transform のフィールドを持たないパーティションでは 0 になる。
+   */
   readonly partitionStartMs: number;
+  /** 時間 transform のコンポーネントを持つパーティションに属するかどうか */
+  readonly partitionIsTime: boolean;
+  /** パーティションのディレクトリ名。複数フィールドでは `.` で結合した名前である */
+  readonly partitionName: string;
+  /** パーティションが使う partition spec の ID。spec 0 は 0 である */
+  readonly partitionSpecId: number;
+  /** Int64 の identity transform のパーティションの値。identity transform では無い場合 undefined */
+  readonly partitionIdentity?: bigint;
+  /** String の identity transform のパーティションの値。String の identity では無い場合 undefined */
+  readonly partitionStringIdentity?: string;
+  /** bucket transform のパーティションの値。bucket transform では無い場合 undefined */
+  readonly partitionBucket?: number;
+  /** void transform のパーティションであれば true */
+  readonly partitionVoid?: boolean;
+  /** 値 transform のソースが NULL である行のパーティションであれば true */
+  readonly partitionNull?: boolean;
   /** パーティションの中でのセグメントの連番 */
   readonly sequence: bigint;
   /** まとめた範囲の最後の連番 */
@@ -283,10 +435,38 @@ function migrationOf(key: string): string {
   if (key === "retentionMaxAgeMs") {
     return "use the retention option: retention.maxAgeMs";
   }
+  if (key === "partitionMs") {
+    return "use the per-table partition option: partition";
+  }
   if (key === "session") {
     return "the session option was removed";
   }
   return "use @shiguredo/ake/api";
+}
+
+/**
+ * カラム定義の並びが同じかどうかを返す
+ *
+ * `tableDefinitionOf` はカラム定義と現在の partition spec をまとめた文字列を返すため、
+ * 定義が変わった理由がスキーマの変更なのか partition spec の変更なのかは分からない。
+ * `Table` を作り直す必要があるのはスキーマが変わった場合だけである。
+ */
+function isSameFieldDefinitions(
+  left: readonly FieldDefinition[],
+  right: readonly FieldDefinition[],
+): boolean {
+  return (
+    left.length === right.length &&
+    left.every((field, index) => {
+      const other = right[index];
+      return (
+        other !== undefined &&
+        field.name === other.name &&
+        field.type === other.type &&
+        field.nullable === other.nullable
+      );
+    })
+  );
 }
 
 /** ワーカーの登録に成功したテーブルと、その定義 */
@@ -296,9 +476,27 @@ type RegisteredTable =
       readonly definition: string;
       /** 登録しているスキーマのカラム定義 */
       readonly fields: readonly FieldDefinition[];
+      /** 現在の partition spec の指定 */
+      readonly partition?: readonly PartitionDefinition[];
       readonly table: Table<Schema>;
     }
   | { readonly type: "jsonTable"; readonly definition: string; readonly table: JsonTable };
+
+/** `Store.table()` で受け付ける、テーブルの登録の指定 */
+export interface TableRegistrationOptions {
+  readonly defaults?: ColumnDefaults;
+  /** パーティションの指定。省略した場合は受け付けた時刻の 1 時間ごとになる */
+  readonly partition?: PartitionSpec;
+  /**
+   * partition spec の履歴。spec ID の昇順に並ぶ
+   *
+   * 省略した場合は `partition` を spec 0 だけの履歴として扱う。Iceberg のカタログに
+   * 記録した履歴を、ストアを開き直すときに渡す。
+   */
+  readonly partitions?: readonly PartitionSpec[];
+  /** 新しい書き込みに使う spec の ID。省略した場合は履歴の最後の spec を使う */
+  readonly defaultSpecId?: number;
+}
 
 /**
  * ストア
@@ -319,6 +517,8 @@ export class Store {
   readonly #batchRows: { rows: number };
   readonly #batchRowsFixed: boolean;
   readonly #tables = new Map<string, RegisteredTable>();
+  /** カタログから取り込んだ定義に合わせ直したが、Table が古い定義のままのテーブル */
+  readonly #staleTables = new Set<string>();
   readonly #pending = new Map<number, PendingRequest>();
   readonly #flushTimer: ReturnType<typeof setInterval>;
   #nextRequestId = 0;
@@ -384,7 +584,7 @@ export class Store {
 
   /** ストアを検証し、ワーカーとの接続を開始する */
   static async #open(options: StoreOptions, internal: StoreInternalOptions): Promise<Store> {
-    const { directory, partitionMs: requestedPartitionMs, retention: requestedRetention } = options;
+    const { directory, retention: requestedRetention } = options;
     validateName("directory", directory);
     // 旧版の設定は、黙って無視せずに移行先を案内する。無視すると、指定したつもりの
     // 設定が効かないまま書き込みが続くためである
@@ -393,6 +593,7 @@ export class Store {
       "initialWallMs",
       "maxWallJumpMs",
       "retentionMaxAgeMs",
+      "partitionMs",
       "persist",
       "session",
       "compression",
@@ -411,8 +612,7 @@ export class Store {
         throw new TypeError(`unknown store option: name=${key}, ${migrationOf(key)}`);
       }
     }
-    const partitionMs = requestedPartitionMs ?? DEFAULT_PARTITION_MS;
-    const retention = normalizeRetention(requestedRetention, partitionMs);
+    const retention = normalizeRetention(requestedRetention);
     if (internal.persist ?? true) {
       await requestPersistence();
     }
@@ -435,6 +635,7 @@ export class Store {
         // ワーカーは自分のスクリプトの場所しか知らないため、絶対 URL にして渡す
         wasmUrl: new URL(wasmUrl, import.meta.url).href,
         tickIntervalMs: internal.tickIntervalMs ?? SECOND_MS,
+        initialWallOffsetMs: internal.initialWallOffsetMs ?? 0,
         clientLock,
         retention: requestedRetention === undefined ? undefined : (retention ?? false),
         options: {
@@ -446,13 +647,22 @@ export class Store {
           compactionMinSegments: internal.compactionMinSegments ?? 12,
           compression: internal.compression ?? "zstd",
           statistics: internal.statistics ?? true,
-          partitionMs,
         },
       });
       if (opened?.kind !== "opened" || opened.protocolVersion !== WORKER_PROTOCOL_VERSION) {
         throw new Error("incompatible store worker: reload the application with matching assets");
       }
-      store.#startupExpiryCandidates = Object.freeze(opened.startupExpiryCandidates);
+      const openedStore = store;
+      openedStore.#startupExpiryCandidates = Object.freeze(opened.startupExpiryCandidates);
+      internalOperationsOf.set(openedStore, {
+        advanceClock: async (ms) => {
+          const value = await openedStore.#request({ type: "advanceClock", ms });
+          if (value.kind !== "done") {
+            throw new Error(`unexpected response: expected done, actual=${value.kind}`);
+          }
+          openedStore.#ensureOpen();
+        },
+      });
       if (opened.retention !== undefined) {
         if (opened.retention.tableMaxAgeMs !== undefined) {
           Object.freeze(opened.retention.tableMaxAgeMs);
@@ -495,7 +705,12 @@ export class Store {
     return this.#droppedRows;
   }
 
-  /** このエンジンの起動時に期限切れに見えたデータの概要。起動後のドロップでは更新しない */
+  /**
+   * このエンジンの起動時に期限切れに見えたデータの概要
+   *
+   * パーティションの終了時刻はテーブルの partition spec から決まるため、テーブルを登録する
+   * たびに、そのテーブルの分が加わる。起動後のドロップでは更新しない。
+   */
   get startupExpiryCandidates(): StartupExpiryCandidates {
     return this.#startupExpiryCandidates;
   }
@@ -519,36 +734,106 @@ export class Store {
   async table<const TableSchema extends Schema>(
     name: string,
     schema: TableSchema,
-    options: { readonly defaults?: ColumnDefaults } = {},
+    options: TableRegistrationOptions = {},
   ): Promise<Table<TableSchema>> {
+    const registered = await this.tableWithRegistration(name, schema, options);
+    return registered.table;
+  }
+
+  /**
+   * テーブルを取得し、共有しているエンジンの既存の登録を広げたかどうかを返す
+   *
+   * `table()` と同じ登録を行う。このタブの登録もカタログのレコードも無い初回の登録でも、
+   * 別のタブが同じテーブルを旧スキーマで登録していれば、ワーカーはエンジンのスキーマを
+   * 広げ、旧スキーマの未公開セグメントを確定させる。高レベル API は、そのセグメントを
+   * commit 時に新しいスキーマで書き直すために、この結果を使う。
+   *
+   * @internal 高レベル API の実装でだけ使う
+   */
+  async tableWithRegistration<const TableSchema extends Schema>(
+    name: string,
+    schema: TableSchema,
+    options: TableRegistrationOptions = {},
+  ): Promise<{ readonly table: Table<TableSchema>; readonly extended: boolean }> {
     this.#ensureOpen();
     validateName("table name", name);
     const fields = fieldsOf(schema);
     const defaults = defaultsOf(fields, options.defaults);
     ensureRewritableDefaults(fields, defaults);
-    const request = { type: "createTable", name, fields } as const;
+    // 履歴が指定された場合は、現在の spec を履歴から決める。指定が無ければ、現在の
+    // パーティションの指定を spec 1 つだけの履歴として扱う
+    const history =
+      options.partitions === undefined
+        ? partitionHistoryOf(options.partition)
+        : normalizePartitionHistory(options.partitions, options.defaultSpecId);
+    const currentPartition = currentPartitionOf(history);
+    const request = {
+      type: "createTable",
+      name,
+      fields,
+      defaults: wireDefaultsOf(fields, defaults),
+      partition: currentPartition,
+      ...(options.partitions === undefined
+        ? {}
+        : { partitions: history.specs, defaultSpecId: history.currentSpecId }),
+    } as const;
     const definition = tableDefinitionOf(request);
     const existing = this.#tables.get(name);
     if (existing !== undefined) {
+      // 同じ名前を別の種別のテーブルとして取得しようとしている場合は、定義の衝突とは
+      // 区別して、呼び出し側が判別できるエラーにする
       if (existing.type !== "table") {
-        throw tableDefinitionConflict(name);
+        throw tableKindMismatchError(name);
       }
       if (existing.definition === definition) {
-        return existing.table;
+        if (!this.#staleTables.delete(name)) {
+          return { table: existing.table, extended: false };
+        }
+        // カタログから取り込んだスキーマや spec に合わせ直したテーブルは、Table だけが
+        // 古い定義のままである。呼び出し側が渡した既定値で作り直す
+        const refreshed = new Table<TableSchema>(
+          name,
+          fields,
+          defaults,
+          () => this.#batchRows.rows,
+          (...arguments_) => {
+            this.#append(...arguments_);
+          },
+          () => {
+            this.#ensureOpen();
+          },
+        );
+        this.#replaceTable(name, {
+          type: "table",
+          definition,
+          fields,
+          partition: currentPartition,
+          table: refreshed,
+        });
+        this.#updateBatchRows();
+        return { table: refreshed, extended: false };
       }
       // 末尾へのカラム追加は、ワーカーがエンジンのスキーマを広げる
       if (!fieldsExtend(existing.fields, fields)) {
         throw tableDefinitionConflict(name);
       }
-      // 既存の行を埋める必要があるため、NULL を許容しないカラムには既定値が要る
-      for (const field of fields.slice(existing.fields.length)) {
-        if (!field.nullable && defaults[field.name] === undefined) {
-          throw new RangeError(
-            `default value is required for a non-nullable added column: column=${field.name}`,
-          );
-        }
+      // 既存の行を埋める必要があるため、NULL を許容しない追加カラムには既定値が要る
+      const missing = missingDefaultsOf(existing.fields, fields, (column) =>
+        hasDefaultValue(defaults, column),
+      );
+      if (missing.length > 0) {
+        throw new RangeError(
+          `default value is required for a non-nullable added column: table=${name}, columns=${missing.join(",")}`,
+        );
       }
-      await this.#registerTable(request);
+      // スキーマを広げる前に、旧スキーマの未送信の行をワーカーへ送る。ワーカーは
+      // 登録の依頼を受けた時点でエンジンのスキーマを広げるため、この後に旧スキーマの
+      // 行を送るとカラム数が合わずに拒否され、onDropped で捨てられる。docs/API.md の
+      // とおりカラム追加前の行は既定値で埋めるため、先に確定したセグメントにしてから
+      // スキーマを広げる。既定値の補完は、その後の commit の #rewriteUnpublishedSegments
+      // (高レベル API) が行う
+      existing.table.flush();
+      const { extended } = await this.#registerTable(request);
       const table = new Table<TableSchema>(
         name,
         fields,
@@ -561,15 +846,22 @@ export class Store {
           this.#ensureOpen();
         },
       );
-      this.#tables.set(name, { type: "table", definition, fields, table });
+      this.#replaceTable(name, {
+        type: "table",
+        definition,
+        fields,
+        partition: currentPartition,
+        table,
+      });
+      this.#staleTables.delete(name);
       this.#updateBatchRows();
-      return table;
+      return { table, extended };
     }
-    await this.#registerTable(request);
+    const { extended } = await this.#registerTable(request);
     // 同じ定義で同時に登録を求めた呼び出しが先に解決した場合は、同じバッファを使う
     const registered = this.#tables.get(name);
     if (registered?.type === "table" && registered.definition === definition) {
-      return registered.table;
+      return { table: registered.table, extended };
     }
     const table = new Table<TableSchema>(
       name,
@@ -583,9 +875,156 @@ export class Store {
         this.#ensureOpen();
       },
     );
-    this.#tables.set(name, { type: "table", definition, fields, table });
+    this.#replaceTable(name, {
+      type: "table",
+      definition,
+      fields,
+      partition: currentPartition,
+      table,
+    });
+    this.#staleTables.delete(name);
     this.#updateBatchRows();
-    return table;
+    return { table, extended };
+  }
+
+  /**
+   * テーブルの登録を、カタログから取り込んだスキーマと partition spec の履歴に合わせ直す
+   *
+   * エンジンはタブ間で共有される。別のタブがスキーマや spec を変えて公開すると、エンジンと
+   * ワーカーの登録は新しいが、このタブの登録は古い。古い定義のままにすると、同じ定義で
+   * `table()` を呼び直したときに `tableDefinitionConflict` になる。エンジンとワーカーの
+   * 登録はすでに新しいため、ワーカーへは依頼せず、このタブの登録だけを合わせ直す。
+   *
+   * spec の履歴だけが伸びて現在の spec が変わらない場合、テーブルの定義
+   * ([`tableDefinitionOf`]) も変わらないため、登録も `Table` もそのままにする。`Table` を
+   * 作り直すと、メインスレッドに溜まっていた未送信の行が `#flushTables` の対象から外れ、
+   * 黙って失われる。
+   *
+   * スキーマが広がった場合は、呼び出し側が渡す既定値で `Table` を作り直す必要がある。
+   * ここでは古い `Table` を残し、次の `table()` で作り直す対象として記録する。古い
+   * `Table` の未送信の行は、置き換える前に flush する。新しいスキーマと食い違う行は
+   * ワーカーが拒否し、`onDropped` で通知される。
+   *
+   * @internal 高レベル API の実装でだけ使う
+   */
+  synchronizeTable(
+    name: string,
+    fields: readonly FieldDefinition[],
+    partitions: readonly (readonly PartitionDefinition[])[],
+    defaultSpecId: number,
+  ): void {
+    this.#ensureOpen();
+    const existing = this.#tables.get(name);
+    if (existing === undefined || existing.type !== "table") {
+      return;
+    }
+    const partition = partitions[defaultSpecId];
+    if (partition === undefined) {
+      throw new RangeError(
+        `invalid partition spec id: table=${name}, specId=${defaultSpecId}, history=${partitions.length}`,
+      );
+    }
+    const definition = tableDefinitionOf({
+      type: "createTable",
+      name,
+      fields,
+      partition,
+      partitions,
+      defaultSpecId,
+    });
+    // spec の履歴だけが伸びて現在の spec が変わらない場合、定義も Table も変わらない。
+    // 登録を置き換える必要はない
+    if (definition === existing.definition) {
+      return;
+    }
+    this.#tables.set(name, {
+      type: "table",
+      definition,
+      fields,
+      partition,
+      table: existing.table,
+    });
+    // 定義が変わった理由が spec の変更だけなら、Table はそのまま使える。Table は
+    // partition spec を持たず、ワーカーの現在の spec を使うためである
+    if (!isSameFieldDefinitions(existing.fields, fields)) {
+      this.#staleTables.add(name);
+    }
+  }
+
+  /** テーブルの登録を置き換える。置き換える Table に溜まっている行は、先にワーカーへ送る */
+  #replaceTable(
+    name: string,
+    registered: Extract<RegisteredTable, { readonly type: "table" }>,
+  ): void {
+    const existing = this.#tables.get(name);
+    if (existing?.type === "table" && existing.table !== registered.table) {
+      // 置き換えた Table は `#flushTables` の対象から外れるため、未送信の行をここで送る。
+      // このタブがスキーマを広げる経路では、スキーマを広げる前に flush 済みである。
+      // 別のタブが広げたスキーマを取り込んだ経路では、エンジンのスキーマが先に広がって
+      // いるため、旧スキーマの行をワーカーが拒否し、onDropped で通知する。黙って失うより、
+      // 捨てたことを利用者へ知らせる
+      existing.table.flush();
+    }
+    this.#tables.set(name, registered);
+  }
+
+  /**
+   * テーブルの partition spec を変更する
+   *
+   * 履歴に同じ spec が無ければ末尾へ追加し、あればその spec へ切り替えて、現在の
+   * spec の ID を返す。以降の行の追加は現在の spec で行う。開いているセグメントは
+   * 先に確定する。既存のデータファイルは、作成時の spec のまま読める。
+   *
+   * 存在しないテーブルを指定した場合と、パーティションの指定が正しくない場合は例外を
+   * 投げる。
+   */
+  async alterPartition(name: string, partition: PartitionSpec): Promise<number> {
+    this.#ensureOpen();
+    const existing = this.#tables.get(name);
+    if (existing === undefined || existing.type !== "table") {
+      throw new RangeError(`unknown table: name=${name}`);
+    }
+    const current = normalizePartition(partition);
+    validatePartition(current, existing.fields);
+    const value = await this.#request({
+      type: "alterPartition",
+      name,
+      partition: current,
+    });
+    if (value.kind !== "alteredPartition") {
+      throw new Error(`unexpected response: expected alteredPartition, actual=${value.kind}`);
+    }
+    this.#ensureOpen();
+    this.#tables.set(name, {
+      type: "table",
+      definition: tableDefinitionOf({
+        type: "createTable",
+        name,
+        fields: existing.fields,
+        partition: current,
+      }),
+      fields: existing.fields,
+      partition: current,
+      table: existing.table,
+    });
+    return value.specId;
+  }
+
+  /**
+   * テーブルの partition spec の履歴と、現在の spec ID を返す
+   *
+   * エンジンはタブ間で共有されるため、カタログを更新する側は、spec を変更する前に
+   * エンジンの履歴と、自分が記録している履歴を照合する。
+   *
+   * @internal 高レベル API の実装でだけ使う
+   */
+  async partitionSpecs(name: string): Promise<PartitionHistory> {
+    this.#ensureOpen();
+    const value = await this.#request({ type: "partitionSpecs", name });
+    if (value.kind !== "partitionSpecs") {
+      throw new Error(`unexpected response: expected partitionSpecs, actual=${value.kind}`);
+    }
+    return { specs: value.specs, currentSpecId: value.currentSpecId };
   }
 
   /**
@@ -593,33 +1032,37 @@ export class Store {
    *
    * JSON のテキスト 1 件が 1 行になる。テキストの全体が VARIANT のカラムに入り、
    * `schema.columns` で指定したキーの値が、型付きのカラムにも入る。
+   * `options.partition` には時間 transform だけを指定でき、省略した場合は `hour` になる。
    *
    * テーブルの登録が成功してから解決する。同じエンジンですでに登録されている場合は、
    * カラムの順序とテーブルの種別を含めて定義が一致するときだけ取得できる。
    */
-  async jsonTable(name: string, schema: JsonSchema): Promise<JsonTable> {
+  async jsonTable(
+    name: string,
+    schema: JsonSchema,
+    options: { readonly partition?: PartitionSpec } = {},
+  ): Promise<JsonTable> {
     this.#ensureOpen();
     validateName("table name", name);
     const columns = jsonColumnsOf(schema);
     const shredded = jsonShreddedKeysOf(schema, columns);
+    const partition = normalizePartition(options.partition);
     const request = {
       type: "createJsonTable",
       name,
       columns,
       payload: schema.payload,
       shredded,
+      partition,
     } as const;
     const definition = tableDefinitionOf(request);
-    const existing = this.#registeredTable(name, definition);
+    const existing = this.#registeredTable(name, definition, "jsonTable");
     if (existing !== undefined) {
-      if (existing.type !== "jsonTable") {
-        throw tableDefinitionConflict(name);
-      }
       return existing.table;
     }
     await this.#registerTable(request);
-    const registered = this.#registeredTable(name, definition);
-    if (registered?.type === "jsonTable") {
+    const registered = this.#registeredTable(name, definition, "jsonTable");
+    if (registered !== undefined) {
       return registered.table;
     }
     const table = new JsonTable(
@@ -637,10 +1080,35 @@ export class Store {
     return table;
   }
 
-  /** すでに取得したテーブルでも、異なる定義で使わせない */
-  #registeredTable(name: string, definition: string): RegisteredTable | undefined {
+  /**
+   * すでに取得したテーブルでも、別の種別や異なる定義で使わせない
+   *
+   * 種別が違う場合は、スキーマや partition spec の不一致とは区別できるエラーにする。
+   * 種別ごとに戻り値の型を絞り込み、呼び出し側が種別を確かめ直さなくて済むようにする。
+   */
+  #registeredTable(
+    name: string,
+    definition: string,
+    kind: "table",
+  ): Extract<RegisteredTable, { readonly type: "table" }> | undefined;
+  #registeredTable(
+    name: string,
+    definition: string,
+    kind: "jsonTable",
+  ): Extract<RegisteredTable, { readonly type: "jsonTable" }> | undefined;
+  #registeredTable(
+    name: string,
+    definition: string,
+    kind: RegisteredTable["type"],
+  ): RegisteredTable | undefined {
     const existing = this.#tables.get(name);
-    if (existing !== undefined && existing.definition !== definition) {
+    if (existing === undefined) {
+      return undefined;
+    }
+    if (existing.type !== kind) {
+      throw tableKindMismatchError(name);
+    }
+    if (existing.definition !== definition) {
       throw tableDefinitionConflict(name);
     }
     return existing;
@@ -649,12 +1117,18 @@ export class Store {
   /** ワーカーの登録が成功し、ストアもまだ有効なことを確認する */
   async #registerTable(
     request: Extract<RequestBody, { type: "createTable" | "createJsonTable" }>,
-  ): Promise<void> {
+  ): Promise<{ readonly extended: boolean }> {
     const result = await this.#request(request);
     if (result.kind !== "done") {
       throw new Error(`unexpected response: expected done, actual=${result.kind}`);
     }
+    if (result.startupExpiryCandidates !== undefined) {
+      // テーブルの spec が分かったため、期限切れに見えるパーティションの概要を更新する
+      this.#startupExpiryCandidates = Object.freeze(result.startupExpiryCandidates);
+    }
     this.#ensureOpen();
+    // 共有しているエンジンの既存の登録を広げたかどうかは、テーブルの登録の応答でだけ返る
+    return { extended: result.extended === true };
   }
 
   /**
@@ -697,6 +1171,10 @@ export class Store {
    *
    * 出力を確定済みの一覧へ追加し、元のセグメントも一覧に残す。Iceberg のカタログを
    * 切り替えた後で finalize を呼び、元のセグメントを削除する。
+   *
+   * `lineage` を渡した場合は、渡した来歴を持つセグメントだけを候補にする。行 ID を
+   * 引き継ぐ来歴が分からないセグメントは書き直さない。呼び出し側は、書き直してよい
+   * セグメントすべての来歴を渡すこと。
    */
   async rewrite(
     tables?: readonly string[],
@@ -719,13 +1197,16 @@ export class Store {
    *
    * スキーマは末尾へのカラム追加でなければならない。元のセグメントは、カタログを
    * 新しいスナップショットへ切り替えた後に finalize で削除する。
+   *
+   * `lineage` を省略した場合は行リネージを引き継がない。まだカタログへ公開していない
+   * セグメントは行 ID を持たないため、書き直すときは省略する。
    */
   async rewriteSegments(
     table: string,
     paths: readonly string[],
     fields: readonly FieldDefinition[],
     defaults: ColumnDefaults,
-    lineage: Readonly<Record<string, readonly [string, string]>>,
+    lineage?: Readonly<Record<string, readonly [string, string]>>,
   ): Promise<CompactionResult> {
     this.#ensureOpen();
     const value = await this.#request({
@@ -734,7 +1215,7 @@ export class Store {
       paths,
       fields,
       defaults: wireDefaultsOf(fields, defaults),
-      lineage,
+      ...(lineage === undefined ? {} : { lineage }),
     });
     if (value.kind !== "compacted") {
       throw new Error(`unexpected response: expected compacted, actual=${value.kind}`);
@@ -871,17 +1352,36 @@ export class Store {
         }
       };
       const segments: SegmentInfo[] = value.segments.map((segment) => {
+        // 値 transform のパーティションは、開始時刻ではなく transform の結果で区別する
+        const partition = segmentPartitionKey(segment);
         const info: SegmentInfo = {
-          id: `${segment.table}/${segment.partitionStartMs}/${segment.sequence}-${segment.lastSequence}`,
+          id: `${segment.table}/${partition}/${segment.sequence}-${segment.lastSequence}`,
           path: segment.path,
           table: segment.table,
-          partitionMs: segment.partitionMs,
           partitionStartMs: segment.partitionStartMs,
+          partitionIsTime: segment.partitionIsTime,
+          partitionName: segment.partitionName,
+          partitionSpecId: segment.partitionSpecId,
           sequence: segment.sequence,
           lastSequence: segment.lastSequence,
           bytes: segment.bytes,
           rows: segment.rows,
         };
+        if (segment.partitionIdentity !== undefined) {
+          Object.assign(info, { partitionIdentity: segment.partitionIdentity });
+        }
+        if (segment.partitionStringIdentity !== undefined) {
+          Object.assign(info, { partitionStringIdentity: segment.partitionStringIdentity });
+        }
+        if (segment.partitionBucket !== undefined) {
+          Object.assign(info, { partitionBucket: segment.partitionBucket });
+        }
+        if (segment.partitionVoid !== undefined) {
+          Object.assign(info, { partitionVoid: segment.partitionVoid });
+        }
+        if (segment.partitionNull !== undefined) {
+          Object.assign(info, { partitionNull: segment.partitionNull });
+        }
         paths.set(info, segment.path);
         return info;
       });
@@ -1085,12 +1585,16 @@ export class Store {
     this.#pending.delete(response.id);
     if (response.type === "result") {
       pending.resolve(response.value);
+    } else if (response.code === "retentionConflict") {
+      pending.reject(retentionConflictError(response.message));
+    } else if (response.code === "schemaMismatch") {
+      pending.reject(schemaMismatchError(response.message));
+    } else if (response.code === "partitionSpecMismatch") {
+      pending.reject(partitionSpecMismatchError(response.message));
+    } else if (response.code === "tableKindMismatch") {
+      pending.reject(storeTableKindMismatchError(response.message));
     } else {
-      pending.reject(
-        response.code === "retentionConflict"
-          ? retentionConflictError(response.message)
-          : new Error(response.message),
-      );
+      pending.reject(new Error(response.message));
     }
   }
 

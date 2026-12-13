@@ -96,6 +96,41 @@ export interface FieldDefinition {
   readonly nullable: boolean;
 }
 
+/**
+ * パーティションの transform の名前
+ *
+ * Ake が扱うのは、受け付けた時刻の時間 transform (`hour`、`day`、`month`) と、
+ * ユーザーの Int64 カラムの値を使う値 transform (`identity`、`bucket[N]`、`void`) である。
+ * N は正の整数で、10 進表記のまま名前に含める。
+ */
+export type PartitionTransform =
+  | "hour"
+  | "day"
+  | "month"
+  | "identity"
+  | "void"
+  | `bucket[${number}]`;
+
+/** テーブルのパーティションの指定 */
+export interface PartitionDefinition {
+  /** 値 transform のソースのカラム名。時間 transform では省略する */
+  readonly column?: string;
+  /** 適用する transform */
+  readonly transform: PartitionTransform;
+}
+
+/** パーティションのフィールド 1 つ分の指定。transform の名前だけでもよい */
+export type PartitionInput = PartitionTransform | PartitionDefinition;
+
+/**
+ * テーブルのパーティションの指定
+ *
+ * 1 つのフィールドの指定か、フィールドの指定の配列である。配列の場合は、並び順のまま
+ * 複数フィールドのパーティションになり、行ごとに全フィールドのキーを並べた複合キーで
+ * パーティションが決まる。時間 transform のフィールドは 1 つまでである。
+ */
+export type PartitionSpec = PartitionInput | readonly PartitionInput[];
+
 /** ワーカーへ送るカラム 1 つ分の値の並び。真偽値は 1 値 1 バイト (0 または 1) で表す */
 type ColumnValues =
   | { readonly type: "boolean"; readonly values: Uint8Array }
@@ -120,7 +155,50 @@ export type Validated = boolean | number | bigint | string | Uint8Array | undefi
 /** テーブル名・ディレクトリ名として使える名前の形式 */
 const NAME_PATTERN = /^[A-Za-z0-9_-]{1,64}$/u;
 
-/** カラムの既定値を検証し、カラム名ごとの対応にする */
+/**
+ * プロトタイプを持たない、既定値の対応を作る
+ *
+ * `__proto__`、`toString`、`constructor` と同名のカラムを既定値として持てるようにする。
+ * 通常のオブジェクトでは `__proto__` への代入がプロトタイプの変更として扱われ、
+ * `toString` などの継承したプロパティが既定値として見えてしまう。
+ */
+export function defaultsRecord<Value = Validated>(): Record<string, Value> {
+  // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- Object.create(null) は any を返す
+  return Object.create(null) as Record<string, Value>;
+}
+
+/**
+ * 既定値の対応に、指定したカラムの既定値があるかどうかを返す
+ *
+ * 既定値の対応はプロトタイプを持たないオブジェクトで作るが、ワーカーを経由した値や
+ * 呼び出し側が渡した値は、プロトタイプを持つ通常のオブジェクトであることがある。
+ * `toString` や `constructor` などの継承したプロパティを既定値と取り違えないよう、
+ * 自身のプロパティだけを見る。
+ */
+export function hasDefaultValue(defaults: ColumnDefaults, name: string): boolean {
+  return Object.hasOwn(defaults, name) && defaults[name] !== undefined;
+}
+
+/**
+ * 既定値の対応を 1 つにまとめる
+ *
+ * `override` の値が `base` の値より優先する。`base` と `override` のどちらも、
+ * すべてのカラム名を自身のプロパティとして持つ必要はない。
+ */
+export function mergeDefaults(
+  base: ColumnDefaults,
+  override: ColumnDefaults,
+): Record<string, Validated> {
+  const values = defaultsRecord();
+  for (const source of [base, override]) {
+    for (const [name, value] of Object.entries(source)) {
+      // プロトタイプを持たないため、`__proto__` と同名のカラムも自身のプロパティになる
+      values[name] = value;
+    }
+  }
+  return values;
+}
+
 /**
  * 書き直しのときに Wasm へ渡せない既定値を、登録の時点で拒否する
  *
@@ -132,17 +210,18 @@ export function ensureRewritableDefaults(
   defaults: ColumnDefaults,
 ): void {
   for (const field of fields) {
-    if (defaults[field.name] !== undefined && field.type === "binary") {
+    if (hasDefaultValue(defaults, field.name) && field.type === "binary") {
       throw new RangeError(`binary default is not supported: column=${field.name}`);
     }
   }
 }
 
+/** カラムの既定値を検証し、カラム名ごとの対応にする */
 export function defaultsOf(
   fields: readonly FieldDefinition[],
-  defaults: ColumnDefaults | undefined,
+  defaults?: ColumnDefaults,
 ): Record<string, Validated> {
-  const values: Record<string, Validated> = {};
+  const values = defaultsRecord();
   for (const [name, value] of Object.entries(defaults ?? {})) {
     const field = fields.find((candidate) => candidate.name === name);
     if (field === undefined) {
@@ -150,7 +229,31 @@ export function defaultsOf(
     }
     const validated = validateDefault(field, value);
     if (validated !== undefined) {
+      // プロトタイプを持たないため、`__proto__` と同名のカラムも自身のプロパティになる
       values[name] = validated;
+    }
+  }
+  return values;
+}
+
+/**
+ * 既定値を、ワーカーへ送る文字列の対応にする
+ *
+ * カラム名をキーにした通常のオブジェクトを返さないのは、`toString` などの継承した
+ * プロパティが既定値として見えないようにするためである。
+ */
+export function wireDefaultsOf(
+  fields: readonly FieldDefinition[],
+  defaults: ColumnDefaults,
+): Record<string, string> {
+  const values = defaultsRecord<string>();
+  for (const field of fields) {
+    const value = hasDefaultValue(defaults, field.name) ? defaults[field.name] : undefined;
+    if (value !== undefined) {
+      if (field.type === "binary") {
+        throw new RangeError(`binary default is not supported: column=${field.name}`);
+      }
+      values[field.name] = String(value);
     }
   }
   return values;
@@ -171,14 +274,16 @@ export function validateDefault(field: FieldDefinition, value: unknown): Validat
  * Ake が予約しているカラム名
  *
  * Ake は保存したデータの一部を内部の情報から復元するため、同名のカラムがあると
- * ユーザーの値と衝突する。SQL の識別子は大文字小文字を区別しないため、小文字に
- * 正規化して比較する。
+ * ユーザーの値と衝突する。`partition_ms` と `partition_start_ms` は、以前の Hive 形式の
+ * パスを DuckDB の hive_partitioning で読むときにカラムとして現れる。古いストアの
+ * ファイルを読んでもユーザーのカラムと衝突しないよう、引き続き予約する。
+ * SQL の識別子は大文字小文字を区別しないため、小文字に正規化して比較する。
  */
 export const RESERVED_COLUMN_NAMES: ReadonlySet<string> = new Set([
   "partition_ms",
   "partition_start_ms",
-  // Iceberg の identity partition を表す列として、メタデータに必ず追加する
-  "_ake_partition_start_ms",
+  // Iceberg の時間 transform を表す列として、メタデータに必ず追加する
+  "_ake_partition_start",
 ]);
 
 /** NULL を許容するカラムのデータ型の末尾に付ける記号 */
@@ -667,9 +772,24 @@ function columnFromValues(field: FieldDefinition, values: unknown): ColumnData {
 }
 
 /**
+ * バッチが、指定したカラムの値を自身のプロパティとして持つかどうかを返す
+ *
+ * `toString`、`constructor`、`__proto__` と同名のカラムを省略した場合、通常の
+ * オブジェクトでは `Object.prototype` の継承したプロパティが見えてしまう。
+ * `undefined` は、従来どおり値を省略したのと同じ扱いにする。
+ */
+function batchHasField(batch: Readonly<Record<string, unknown>>, name: string): boolean {
+  return Object.hasOwn(batch, name) && batch[name] !== undefined;
+}
+
+/**
  * バッチを検証し、カラム単位のデータにする
  *
  * 行数が揃っていない場合や、値の並びがスキーマに合わない場合は例外を投げる。
+ *
+ * カラムを省略したかどうかは、バッチが自身のプロパティとして持つかどうかで判定する。
+ * `toString` などの継承したプロパティを値と取り違えたり、`undefined` を明示した値を
+ * 値ありとして扱ったりしない。
  */
 export function columnsFromBatch(
   fields: readonly FieldDefinition[],
@@ -679,7 +799,7 @@ export function columnsFromBatch(
   // 行数は、値が渡されたカラムの長さから決める
   let rowCount = 0;
   for (const field of fields) {
-    const values = batch[field.name];
+    const values = batchHasField(batch, field.name) ? batch[field.name] : undefined;
     if (typeof values === "object" && values !== null) {
       const length: unknown = Reflect.get(values, "length");
       if (typeof length === "number") {
@@ -689,7 +809,7 @@ export function columnsFromBatch(
     }
   }
   const columns = fields.map((field) => {
-    const values = batch[field.name];
+    const values = batchHasField(batch, field.name) ? batch[field.name] : undefined;
     if (values !== undefined) {
       return columnFromValues(field, values);
     }

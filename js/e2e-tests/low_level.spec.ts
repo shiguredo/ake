@@ -1,4 +1,4 @@
-// 低レベル API で Hive 形式のパーティション、コンパクション、期限切れドロップを制御する。
+// 低レベル API でパーティション、コンパクション、期限切れドロップを制御する。
 
 import assert from "node:assert/strict";
 import { setTimeout as sleep } from "node:timers/promises";
@@ -39,23 +39,22 @@ async function waitUntil<Value>(
   }
 }
 
-test("低レベル API で Hive パス、コンパクション、期限切れドロップを制御できる", async ({
-  page,
-}) => {
+test("低レベル API でパス、コンパクション、期限切れドロップを制御できる", async ({ page }) => {
   const directory = storeDirectory("low-level");
   await openPage(page);
+  // テーブルの時間 transform は hour であるため、保持期間も 1 時間にする
+  const hourMs = 3_600_000;
   await page.evaluate((options) => window.akeTest.openLowLevel(options), {
     directory,
-    partitionMs: 500,
     initialClock: { wallMs: 0, monotonicMs: 0 },
-    retention: { maxAgeMs: 500 },
+    retention: { maxAgeMs: hourMs },
   });
 
   await page.evaluate(() => window.akeTest.appendLowLevelRows(2));
   await page.evaluate(() => window.akeTest.commitLowLevel());
   const first = await page.evaluate(() => window.akeTest.snapshotLowLevel());
   assert.equal(first.length, 1);
-  assert.equal(first[0]?.path, "tables/low/partition_ms=500/partition_start_ms=0/000000.parquet");
+  assert.equal(first[0]?.path, "tables/low/p/0/000000.parquet");
   assert.equal(first[0]?.partitionStartMs, "0");
   assert.equal(first[0]?.rows, "2");
 
@@ -69,14 +68,11 @@ test("低レベル API で Hive パス、コンパクション、期限切れド
   });
   const merged = await page.evaluate(() => window.akeTest.snapshotLowLevel());
   assert.equal(merged.length, 1);
-  assert.equal(
-    merged[0]?.path,
-    "tables/low/partition_ms=500/partition_start_ms=0/000000-000001.parquet",
-  );
+  assert.equal(merged[0]?.path, "tables/low/p/0/000000-000001.parquet");
   assert.equal(merged[0]?.rows, "4");
 
   const initialPath = merged[0]?.path ?? "";
-  await page.evaluate(() => window.akeTest.tickLowLevel(2000));
+  await page.evaluate((ms) => window.akeTest.tickLowLevel(ms), 2 * hourMs);
   const result = await waitUntil(
     "低レベル API の期限切れドロップ",
     async () => {

@@ -1,8 +1,9 @@
 // ストアを開いたタブと、SharedWorker の間でやり取りするメッセージを定義する。
 
-import type { JsonColumnDefinition } from "./json_types.ts";
+import { jsonColumnsOf, jsonShreddedKeysOf } from "./json.ts";
+import type { JsonColumnDefinition, JsonSchema } from "./json_types.ts";
 import type { RetentionOptions } from "./retention.ts";
-import type { FieldDefinition } from "./schema.ts";
+import type { FieldDefinition, PartitionDefinition } from "./schema.ts";
 import type {
   CompactionResult,
   EngineOptions,
@@ -11,8 +12,13 @@ import type {
   WireColumnData,
 } from "./wasm.ts";
 
-/** タブと共有ワーカーで照合する版。メッセージの互換性を壊す変更では値を上げる */
-export const WORKER_PROTOCOL_VERSION = 7;
+/**
+ * タブと共有ワーカーで照合する版
+ *
+ * メッセージの互換性を壊す変更では値を上げる。ワーカーの名前にも含めるため、値が
+ * 違えば別のワーカーになり、古い版のワーカーと新しい版のタブが接続することはない。
+ */
+export const WORKER_PROTOCOL_VERSION = 16;
 
 /** メンテナンスで使う時計の値 */
 export interface MaintenanceClock {
@@ -56,6 +62,12 @@ export interface OpenRequest {
   readonly keepSupersededSegments: boolean;
   /** エンジンへ時刻を通知する間隔 (ミリ秒) */
   readonly tickIntervalMs: number;
+  /**
+   * テスト用に、起動した実時刻をずらすミリ秒
+   *
+   * 0 の場合は実時刻を使う。E2E テストで、過去に書いたデータを作るためにだけ使う。
+   */
+  readonly initialWallOffsetMs: number;
   readonly options: Omit<EngineOptions, "initialClock" | "retention">;
   /** 省略は既存の設定を継承する。false はリテンションなしを明示する */
   readonly retention: RetentionOptions | false | undefined;
@@ -74,6 +86,50 @@ export interface CreateTableRequest {
   readonly id: number;
   readonly name: string;
   readonly fields: readonly FieldDefinition[];
+  /**
+   * 末尾へ追加するカラムの既定値。カラム名から、ワーカーへ送る文字列への対応である
+   *
+   * 共有しているエンジンに、このタブがまだ登録していないテーブルがある場合、ワーカーは
+   * 既存の登録のスキーマを末尾へのカラム追加で広げる。そのとき、NULL を許容しない追加
+   * カラムには、既存の行を埋める既定値が要る。ワーカーは `alterTable` の前に、この対応に
+   * 値があるかを確かめる。カラムの型に合わせた値への変換は、登録を依頼する側が済ませて
+   * おく。`toString` などの継承したプロパティを既定値と取り違えないよう、ワーカーは自身の
+   * プロパティだけを見る。
+   */
+  readonly defaults?: Readonly<Record<string, string>>;
+  /**
+   * パーティションの指定。省略した場合は受け付けた時刻の 1 時間ごとのパーティションになる
+   *
+   * 1 つ以上のフィールドの指定である。値 transform (`identity`、`bucket[N]`、`void`) の
+   * ソースはユーザーのカラムに限る。指定はテーブルの定義の一部で
+   * あり、同じ名前で違う指定のテーブルは登録できない。
+   */
+  readonly partition?: readonly PartitionDefinition[];
+  /**
+   * partition spec の履歴。spec ID の昇順に並び、添字が spec ID である
+   *
+   * 省略した場合は `partition` を spec 0 だけの履歴として扱う。既存のストアを開き直す
+   * ときに、カタログに記録した履歴を渡す。
+   */
+  readonly partitions?: readonly (readonly PartitionDefinition[])[];
+  /** 新しい書き込みに使う spec の ID。省略した場合は履歴の最後の spec を使う */
+  readonly defaultSpecId?: number;
+}
+
+/** テーブルの partition spec を変更する依頼 */
+export interface AlterPartitionRequest {
+  readonly type: "alterPartition";
+  readonly id: number;
+  readonly name: string;
+  /** 新しい spec のパーティションの指定 */
+  readonly partition: readonly PartitionDefinition[];
+}
+
+/** テーブルの partition spec の履歴を得る依頼 */
+export interface PartitionSpecsRequest {
+  readonly type: "partitionSpecs";
+  readonly id: number;
+  readonly name: string;
 }
 
 /**
@@ -100,20 +156,86 @@ export interface CreateJsonTableRequest {
   readonly payload: string;
   /** VARIANT のカラムで Shredding する JSON のキー */
   readonly shredded: readonly string[];
+  /** パーティションの指定。時間 transform だけを使う。省略した場合は hour になる */
+  readonly partition?: readonly PartitionDefinition[];
 }
 
-/** テーブル種別とスキーマの照合に使う文字列表現。カラムの順序も定義の一部である */
+/**
+ * JSON テーブルのスキーマを、照合に使う形にする
+ *
+ * 型付きのカラムの並び、payload のカラム名、Shredding するキーの並びを含める。
+ * ワーカーが受け取る `createJsonTable` の依頼と、高レベル API が持つ `JsonSchema` の
+ * どちらからも同じ形を作れるよう、1 つの実装にまとめる。キーの順序も、照合に使う
+ * 文字列表現を等しくするために固定する。
+ */
+function jsonSchemaDefinitionPartsOf(
+  columns: readonly JsonColumnDefinition[],
+  payload: string,
+  shredded: readonly string[],
+): Readonly<Record<string, unknown>> {
+  // 種別も含める。ワーカーの createTable の依頼と、高レベル API の JsonSchema から
+  // 組み立てた定義が、同じ文字列表現になるようにするためである
+  return { type: "createJsonTable", columns, payload, shredded };
+}
+
+/** JSON テーブルのスキーマを、照合に使う文字列表現にする */
+function jsonSchemaDefinitionOfColumns(
+  columns: readonly JsonColumnDefinition[],
+  payload: string,
+  shredded: readonly string[],
+): string {
+  return JSON.stringify(jsonSchemaDefinitionPartsOf(columns, payload, shredded));
+}
+
+/**
+ * JsonSchema から、JSON テーブルのスキーマの照合に使う文字列表現にする
+ *
+ * 高レベル API が持つスキーマと、ワーカーが受け取る `createJsonTable` の依頼が、
+ * 同じ文字列表現になるようにする。partition spec は含めない。
+ */
+export function jsonTableSchemaDefinitionOf(schema: JsonSchema): string {
+  const columns = jsonColumnsOf(schema);
+  return jsonSchemaDefinitionOfColumns(
+    columns,
+    schema.payload,
+    jsonShreddedKeysOf(schema, columns),
+  );
+}
+
+/**
+ * テーブル種別とスキーマの照合に使う値。カラムの順序も定義の一部である
+ *
+ * partition spec は含めない。スキーマの不一致と partition spec の不一致を区別して
+ * 判定するために使う。
+ */
+function tableSchemaDefinitionPartsOf(
+  request: Omit<CreateTableRequest, "id"> | Omit<CreateJsonTableRequest, "id">,
+): Readonly<Record<string, unknown>> {
+  return request.type === "createTable"
+    ? {
+        type: request.type,
+        fields: request.fields,
+      }
+    : jsonSchemaDefinitionPartsOf(request.columns, request.payload, request.shredded);
+}
+
+/** テーブル種別とスキーマの照合に使う文字列表現。partition spec は含めない */
+export function tableSchemaDefinitionOf(
+  request: Omit<CreateTableRequest, "id"> | Omit<CreateJsonTableRequest, "id">,
+): string {
+  return JSON.stringify(tableSchemaDefinitionPartsOf(request));
+}
+
+/** テーブル種別とスキーマ、partition spec の照合に使う文字列表現 */
 export function tableDefinitionOf(
   request: Omit<CreateTableRequest, "id"> | Omit<CreateJsonTableRequest, "id">,
 ): string {
-  return request.type === "createTable"
-    ? JSON.stringify({ type: request.type, fields: request.fields })
-    : JSON.stringify({
-        type: request.type,
-        columns: request.columns,
-        payload: request.payload,
-        shredded: request.shredded,
-      });
+  return JSON.stringify({
+    ...tableSchemaDefinitionPartsOf(request),
+    // 省略は既定の時間 transform を明示したのと同じ扱いにする。Iceberg のストアと
+    // 生のストアが同じテーブルを登録しても、定義が食い違わないようにするためである
+    partition: request.partition ?? [{ transform: "hour" }],
+  });
 }
 
 /**
@@ -137,6 +259,28 @@ export function fieldsExtend(
       );
     })
   );
+}
+
+/**
+ * 末尾へ追加するカラムのうち、既定値の無いものの名前を返す
+ *
+ * `current` から `next` へ末尾へのカラム追加で広げるとき、NULL を許容しないカラムには
+ * 既存の行を埋める既定値が要る。`current` の長さより後ろのカラムだけを対象にする。
+ * 既定値があるかどうかは呼び出し側が決める。低レベル API は値そのものを、ワーカーは
+ * メッセージに載った文字列を持つためである。
+ */
+export function missingDefaultsOf(
+  current: readonly FieldDefinition[],
+  next: readonly FieldDefinition[],
+  hasDefault: (name: string) => boolean,
+): string[] {
+  const missing: string[] = [];
+  for (const field of next.slice(current.length)) {
+    if (!field.nullable && !hasDefault(field.name)) {
+      missing.push(field.name);
+    }
+  }
+  return missing;
 }
 
 /** 同名のテーブルが異なる定義で登録されている */
@@ -198,7 +342,13 @@ export interface RewriteSegmentsRequest {
   readonly fields: readonly FieldDefinition[];
   /** 追加したカラムの既定値。値は文字列にしたものである */
   readonly defaults: Readonly<Record<string, string>>;
-  readonly lineage: Readonly<Record<string, readonly [string, string]>>;
+  /**
+   * 入力パスごとの、先頭行 ID とデータ sequence number。64 bit は文字列
+   *
+   * 省略した場合は行リネージを引き継がない。まだカタログへ公開していないセグメントは
+   * 行 ID を持たないため、書き直すときは省略する。
+   */
+  readonly lineage?: Readonly<Record<string, readonly [string, string]>>;
 }
 
 /** 指定したセグメントを確定済みの一覧から外す依頼 */
@@ -255,6 +405,19 @@ export interface GetFileRequest {
   readonly path: string;
 }
 
+/**
+ * テスト用に時計を進める依頼
+ *
+ * 公開 API には出さない。E2E テストで、実時間を待たずにパーティションの切り替えと
+ * 保持期間によるドロップを確かめるためにだけ使う。
+ */
+export interface AdvanceClockRequest {
+  readonly type: "advanceClock";
+  readonly id: number;
+  /** 進めるミリ秒 */
+  readonly ms: number;
+}
+
 /** ストアを閉じる依頼 */
 export interface CloseRequest {
   readonly type: "close";
@@ -265,6 +428,8 @@ export interface CloseRequest {
 export type WorkerRequest =
   | OpenRequest
   | CreateTableRequest
+  | AlterPartitionRequest
+  | PartitionSpecsRequest
   | AppendRequest
   | CreateJsonTableRequest
   | AppendJsonRequest
@@ -279,6 +444,7 @@ export type WorkerRequest =
   | DeleteFilesRequest
   | SnapshotRequest
   | GetFileRequest
+  | AdvanceClockRequest
   | CloseRequest;
 
 /** 依頼が成功したときに返す値 */
@@ -296,7 +462,30 @@ export type ResultValue =
   | { readonly kind: "removedSealed"; readonly removed: number }
   | { readonly kind: "maintenanceClock"; readonly clock: MaintenanceClock }
   | { readonly kind: "reclaimed"; readonly paths: readonly string[] }
-  | { readonly kind: "done" };
+  | { readonly kind: "alteredPartition"; readonly specId: number }
+  | {
+      readonly kind: "partitionSpecs";
+      readonly specs: readonly (readonly PartitionDefinition[])[];
+      readonly currentSpecId: number;
+    }
+  | {
+      readonly kind: "done";
+      /**
+       * 起動した実時刻の上で期限切れに見えるパーティションの概要
+       *
+       * テーブルの登録では、登録したテーブルの分を足した値を返す。
+       */
+      readonly startupExpiryCandidates?: StartupExpiryCandidates;
+      /**
+       * 共有しているエンジンの既存の登録を、末尾へのカラム追加で広げたかどうか
+       *
+       * テーブルの登録の応答でだけ返す。このタブの登録もカタログのレコードも無い
+       * 初回の登録でも、別のタブが同じテーブルを旧スキーマで登録していれば、ワーカーは
+       * エンジンのスキーマを広げ、旧スキーマの未公開セグメントを確定させる。高レベル API
+       * は、そのセグメントを commit 時に新しいスキーマで書き直すためにこれを使う。
+       */
+      readonly extended?: boolean;
+    };
 
 /** 依頼の成功を知らせる応答 */
 export interface ResultResponse {
@@ -310,7 +499,11 @@ export interface ErrorResponse {
   readonly type: "error";
   readonly id: number;
   readonly message: string;
-  readonly code?: "retentionConflict";
+  readonly code?:
+    | "retentionConflict"
+    | "schemaMismatch"
+    | "partitionSpecMismatch"
+    | "tableKindMismatch";
 }
 
 /** 行を保存できずに捨てたことを知らせる通知 */

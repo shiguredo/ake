@@ -8,15 +8,21 @@
 // SharedWorker interface"。同じオリジンの、スクリプトの URL と名前が同じ SharedWorker は、
 // 1 つのワーカーを共有する。Living Standard であり、将来変更される可能性がある。
 
+// 拒否の理由をタブへ伝えるため、エラーの種類ごとにクラスを持つ
+// oxlint-disable max-classes-per-file
+
 import { EngineRunner } from "./engine.ts";
 import { snapshotLockName } from "./lock.ts";
 import {
   WORKER_PROTOCOL_VERSION,
   fieldsExtend,
-  tableDefinitionConflict,
+  missingDefaultsOf,
   tableDefinitionOf,
+  tableSchemaDefinitionOf,
 } from "./messages.ts";
 import type {
+  AdvanceClockRequest,
+  AlterPartitionRequest,
   AppendJsonRequest,
   DeleteFilesRequest,
   AppendRequest,
@@ -25,26 +31,47 @@ import type {
   GetFileRequest,
   MaintenanceClock,
   OpenRequest,
+  PartitionSpecsRequest,
   ReclaimFilesRequest,
   ResultValue,
   WorkerRequest,
   WorkerResponse,
 } from "./messages.ts";
-import { DEFAULT_PARTITION_MS } from "./retention.ts";
+import { isSamePartitionDefinition } from "./partition.ts";
 import type { RetentionOptions } from "./retention.ts";
-import type { FieldDefinition } from "./schema.ts";
+import { hasDefaultValue } from "./schema.ts";
+import type { FieldDefinition, PartitionDefinition } from "./schema.ts";
 import { parseSealedSegmentPath } from "./segment_path.ts";
 import { OpfsStorage } from "./storage/opfs.ts";
 import { messageOf, nameOf } from "./strings.ts";
 import type { EngineOptions, StartupExpiryCandidates } from "./wasm.ts";
 
-/** ワーカーが登録したテーブルの定義 */
-interface TableRegistration {
+/** ワーカーが登録した、スカラーカラムのテーブルの定義 */
+interface ScalarTableRegistration {
+  readonly type: "createTable";
   /** テーブル種別とスキーマの照合に使う文字列表現 */
   readonly definition: string;
-  /** スカラーカラムのテーブルの場合は、そのカラム定義 */
-  readonly fields?: readonly FieldDefinition[];
+  /** テーブル種別とスキーマだけの照合に使う文字列表現。partition spec を含まない */
+  readonly schemaDefinition: string;
+  /** カラム定義 */
+  readonly fields: readonly FieldDefinition[];
+  /** パーティションの指定 (現在の spec) */
+  readonly partition?: readonly PartitionDefinition[];
 }
+
+/** ワーカーが登録した、JSON テーブルの定義 */
+interface JsonTableRegistration {
+  readonly type: "createJsonTable";
+  /** テーブル種別とスキーマの照合に使う文字列表現 */
+  readonly definition: string;
+  /** テーブル種別とスキーマだけの照合に使う文字列表現。partition spec を含まない */
+  readonly schemaDefinition: string;
+  /** パーティションの指定 (現在の spec) */
+  readonly partition?: readonly PartitionDefinition[];
+}
+
+/** ワーカーが登録したテーブルの定義 */
+type TableRegistration = ScalarTableRegistration | JsonTableRegistration;
 
 /** 開いているストアの状態 */
 interface OpenStore {
@@ -76,6 +103,12 @@ interface OpenStore {
   icebergCatalogName: string | undefined;
   /** エンジンを起動したときの実時刻と単調時計。メンテナンスも同じ起点を使う */
   readonly clock: { readonly wallMs: number; readonly monotonicMs: number };
+  /**
+   * テスト用に進めた、単調時計のずれ (ミリ秒)
+   *
+   * 0 の場合は実時間の単調時計を使う。E2E テストだけが進める。
+   */
+  readonly clockOffset: { ms: number };
   /** エンジンへ時刻を通知するタイマーの ID */
   readonly timer: ReturnType<typeof setInterval>;
   /** ポートごとの、完了の応答を待つコミット */
@@ -89,6 +122,35 @@ interface OpenStore {
 /** 起動済みのエンジンと異なるリテンションが明示された */
 class RetentionConflictError extends Error {
   override name = "RetentionConflictError";
+}
+
+/**
+ * 共有しているエンジンの既存の登録を、受け取ったスキーマで広げられない
+ *
+ * 同じテーブル種別で、末尾へのカラム追加になっていない場合と、末尾へのカラム追加で
+ * NULL を許容しないカラムに既定値が無い場合に投げる。エンジンは変更しない。
+ */
+class SchemaMismatchRequestError extends Error {
+  override name = "SchemaMismatchRequestError";
+}
+
+/**
+ * 共有しているエンジンの既存の登録と、受け取った partition spec が違う
+ *
+ * スキーマの不一致とは区別する。エンジンは変更しない。
+ */
+class PartitionSpecMismatchRequestError extends Error {
+  override name = "PartitionSpecMismatchRequestError";
+}
+
+/**
+ * 共有しているエンジンに、同じ名前の別の種別のテーブルが登録されている
+ *
+ * スカラーカラムのテーブルと JSON テーブルは、同じ名前で共存できない。スキーマや
+ * partition spec の不一致とは区別できるよう、専用のエラーにする。エンジンは変更しない。
+ */
+class TableKindMismatchRequestError extends Error {
+  override name = "TableKindMismatchRequestError";
 }
 
 /** 開いているストア。開いているタブがない間は undefined */
@@ -146,7 +208,6 @@ async function start(
     }
   }
   const clients = new Map<MessagePort, Set<Promise<void>>>();
-  const partitionMs = options.partitionMs ?? DEFAULT_PARTITION_MS;
   // ファイルの削除は、スナップショットの読み取りロックと排他にする。読み取り中に
   // OPFS のファイルが消えて、登録済みの File が読めなくなるのを防ぐ
   const snapshotLock = snapshotLockName(request.directory);
@@ -156,8 +217,10 @@ async function start(
   // 後から接続するタブでも、ここで設定した値と一致させる。
   // 実時刻と単調時計は、同じ時点で一度だけ取得する。保守で期限切れを判定するときも、
   // エンジンがデータへ付ける時刻と同じ起点を使う
-  const wallMs = Date.now();
+  const wallMs = Date.now() + request.initialWallOffsetMs;
   const monotonicMs = Math.floor(performance.now());
+  // テスト用に時計を進めるための、単調時計のずれ
+  const clockOffset = { ms: 0 };
   const engineOptions: EngineOptions = {
     ...options,
     initialClock: { wallMs, monotonicMs },
@@ -191,7 +254,7 @@ async function start(
             table: dropped.table,
             segments: dropped.segments,
             bytes: dropped.bytes,
-            droppedBeforeMs: dropped.partitionStartMs + partitionMs,
+            droppedBeforeMs: dropped.partitionEndMs,
           });
         }
       },
@@ -202,17 +265,17 @@ async function start(
             table: failed.table,
             segments: failed.segments,
             bytes: failed.bytes,
-            droppedBeforeMs: failed.partitionStartMs + partitionMs,
+            droppedBeforeMs: failed.partitionEndMs,
           });
         }
       },
     },
     deleteGuard,
   );
-  // エンジンの起動時と同じワーカーにある単調時計を使う
+  // エンジンの起動時と同じワーカーにある単調時計を使う。テスト用のずれを加える
   const timer = setInterval(() => {
     try {
-      runner.tick(performance.now());
+      runner.tick(performance.now() + clockOffset.ms);
     } catch (error) {
       clearInterval(timer);
       // 継続できないときは、開いているタブの操作に失敗理由を返す
@@ -232,6 +295,7 @@ async function start(
     icebergSettings: request.icebergSettings,
     icebergCatalogName: request.icebergCatalogName,
     clock: { wallMs, monotonicMs },
+    clockOffset,
     timer,
     clients,
     tables: new Map(),
@@ -330,6 +394,25 @@ function watchClient(port: MessagePort, clientLock: string): void {
   void watch();
 }
 
+/**
+ * テスト用に時計を進める
+ *
+ * エンジンの単調時計を進め、パーティションの切り替えと保持期間によるドロップを進める。
+ * 公開 API には出さず、E2E テストからだけ使う。
+ */
+async function advanceClock(
+  current: OpenStore,
+  request: AdvanceClockRequest,
+): Promise<ResultValue> {
+  if (!Number.isSafeInteger(request.ms) || request.ms < 0) {
+    throw new RangeError(`invalid clock advance: expected a non-negative safe integer`);
+  }
+  current.clockOffset.ms += request.ms;
+  current.runner.tick(performance.now() + current.clockOffset.ms);
+  await current.runner.pump();
+  return { kind: "done" };
+}
+
 /** ストアを開く。エンジンが起動済みであれば、それを共有する */
 async function open(port: MessagePort, request: OpenRequest): Promise<ResultValue> {
   if (request.protocolVersion !== WORKER_PROTOCOL_VERSION) {
@@ -376,52 +459,229 @@ function openStore(port: MessagePort): OpenStore {
   return store;
 }
 
+/** パーティションを省略したときの、既定の時間 transform */
+const DEFAULT_PARTITION: readonly PartitionDefinition[] = [{ transform: "hour" }];
+
+/**
+ * 登録済みのスカラーカラムのテーブルと、登録しようとしている partition spec が
+ * 同じであることを確かめる
+ *
+ * スキーマの不一致とは区別できるよう、専用のエラーにする。スキーマの不一致と partition
+ * spec の不一致が同時にある場合は、呼び出し側がスキーマの不一致を先に判定する。この
+ * 関数は、スキーマの不一致が無いことを確かめた後で呼ばれる。スキーマが同じで定義だけが
+ * 違う場合も、この関数で partition spec の不一致として拒否する。
+ *
+ * JSON テーブルは partition spec を変更できず、登録し直すときも spec が同じであること
+ * だけを確かめるため、この関数は使わない。
+ */
+function ensureSamePartition(
+  existing: ScalarTableRegistration,
+  partition: readonly PartitionDefinition[],
+  name: string,
+): void {
+  if (!isSamePartitionDefinition(existing.partition ?? DEFAULT_PARTITION, partition)) {
+    throw partitionSpecMismatch(name);
+  }
+}
+
+/** 登録済みのテーブルと、受け取った partition spec が違うことを伝えるエラーを作る */
+function partitionSpecMismatch(name: string): PartitionSpecMismatchRequestError {
+  return new PartitionSpecMismatchRequestError(
+    `partition spec does not match the engine: table=${name}`,
+  );
+}
+
+/** 登録済みのテーブルと、受け取ったスキーマが違うことを伝えるエラーを作る */
+function schemaMismatch(name: string, missing: readonly string[] = []): SchemaMismatchRequestError {
+  // 既定値が足りない場合は、どのカラムかをエラーのメッセージに含める
+  const detail = missing.length === 0 ? "" : `, missingDefaults=${JSON.stringify(missing)}`;
+  return new SchemaMismatchRequestError(`schema does not match the engine: table=${name}${detail}`);
+}
+
+/** 共有しているエンジンに、同じ名前の別の種別のテーブルが登録されていることを伝える */
+function tableKindMismatch(name: string): TableKindMismatchRequestError {
+  return new TableKindMismatchRequestError(`table kind does not match the engine: table=${name}`);
+}
+
 /**
  * テーブルを作る。同じ定義で作成済みであれば、何もしない
  *
- * 複数のタブが同じテーブルを使うためである。違う定義で作成済みの場合は例外を投げる。
+ * 複数のタブが同じテーブルを使うためである。違う定義で作成済みの場合は、テーブル種別の
+ * 衝突、partition spec の不一致、スキーマの不一致を区別して拒否する。末尾へのカラム
+ * 追加でエンジンのスキーマを広げた場合は、その事実を真として返す。エンジンは旧スキーマの
+ * 開いているセグメントを確定させるため、高レベル API は commit 時にそのセグメントを
+ * 新しいスキーマで書き直す必要がある。
+ *
+ * スキーマの不一致と partition spec の不一致が同時にある場合は、スキーマの不一致を先に
+ * 返す。スキーマはテーブルの同一性を決める基本の定義であり、カタログとの照合もスキーマを
+ * 先に行うため、エンジンの登録との照合でも順序をそろえる。どちらの不一致でも、エンジンは
+ * 変更しない。
  */
 function createTable(
   current: OpenStore,
   request: CreateTableRequest | CreateJsonTableRequest,
-): void {
+): boolean {
   const definition = tableDefinitionOf(request);
+  const schemaDefinition = tableSchemaDefinitionOf(request);
+  // 省略は既定の時間 transform を明示したのと同じ扱いにする
+  const partition = request.partition ?? DEFAULT_PARTITION;
   const existing = current.tables.get(request.name);
   if (existing !== undefined) {
     if (existing.definition === definition) {
-      return;
+      return false;
     }
-    // 末尾へのカラム追加は、エンジンのスキーマを広げる。既存のデータは NULL で埋める
-    if (
-      request.type === "createTable" &&
-      existing.fields !== undefined &&
-      fieldsExtend(existing.fields, request.fields)
-    ) {
-      current.runner.alterTable(request.name, request.fields);
-      current.tables.set(request.name, { definition, fields: request.fields });
-      return;
+    // スキーマが同じか、末尾へのカラム追加であることを先に確かめる。スキーマの
+    // 不一致は partition spec の不一致より先に返す
+    const schemaChanged = existing.schemaDefinition !== schemaDefinition;
+    switch (request.type) {
+      case "createTable": {
+        // 同じ名前を別の種別のテーブルとして登録しようとしている場合は区別する
+        if (existing.type !== "createTable") {
+          throw tableKindMismatch(request.name);
+        }
+        if (schemaChanged) {
+          // 末尾へのカラム追加でないスキーマは、エンジンを変更せずに拒否する
+          if (!fieldsExtend(existing.fields, request.fields)) {
+            throw schemaMismatch(request.name);
+          }
+          // 追加するカラムは、それ以前の行を既定値で埋めなければならない。partition
+          // spec の不一致より先に、共有しているエンジンを広げる前に確かめ、足りなければ
+          // エンジンを変更せずに拒否する。このタブが低レベル API で登録済みの場合は同じ
+          // 検証を通っているが、別のタブが登録したエンジンを初回登録で広げる場合も
+          // ここで確かめる
+          const missing = missingDefaultsOf(
+            existing.fields,
+            request.fields,
+            (column) => request.defaults !== undefined && hasDefaultValue(request.defaults, column),
+          );
+          if (missing.length > 0) {
+            throw schemaMismatch(request.name, missing);
+          }
+        }
+        // スキーマの不一致が無いので、partition spec を照合する。スキーマが同じ場合は、
+        // 定義が違う以上 partition spec が違うため、ここで必ず拒否される
+        ensureSamePartition(existing, partition, request.name);
+        // ここへ来るのは、末尾へのカラム追加で partition spec が同じ場合だけである
+        current.runner.alterTable(request.name, request.fields);
+        current.tables.set(request.name, {
+          type: "createTable",
+          definition,
+          schemaDefinition,
+          fields: request.fields,
+          partition,
+        });
+        return true;
+      }
+      case "createJsonTable": {
+        // 同じ名前を別の種別のテーブルとして登録しようとしている場合は区別する
+        if (existing.type !== "createJsonTable") {
+          throw tableKindMismatch(request.name);
+        }
+        // JSON テーブルはスキーマを広げられない。カラム定義か Shredding の構成が違えば
+        // スキーマの不一致であり、partition spec の不一致より先に判定する
+        if (schemaChanged) {
+          throw schemaMismatch(request.name);
+        }
+        // スキーマが同じで定義が違う場合は partition spec だけが違う。定義が同じ場合は
+        // 冒頭で返しているため、ここでは必ず partition spec の不一致になる
+        throw partitionSpecMismatch(request.name);
+      }
     }
-    throw tableDefinitionConflict(request.name);
   }
   if (request.type === "createTable") {
-    current.runner.createTable(request.name, request.fields);
-    current.tables.set(request.name, { definition, fields: request.fields });
+    // カタログに記録した spec の履歴があれば、それを使ってエンジンのテーブルを作る。
+    // 省略した場合は、現在の spec だけの履歴になる
+    const { partitions } = request;
+    if (partitions === undefined) {
+      current.runner.createTable(request.name, request.fields, partition);
+    } else {
+      const defaultSpecId = request.defaultSpecId ?? partitions.length - 1;
+      current.runner.createTableWithHistory(
+        request.name,
+        request.fields,
+        partitions,
+        defaultSpecId,
+      );
+    }
+    current.tables.set(request.name, {
+      type: "createTable",
+      definition,
+      schemaDefinition,
+      fields: request.fields,
+      partition,
+    });
   } else {
     current.runner.createJsonTable(
       request.name,
       request.columns,
       request.payload,
       request.shredded,
+      partition,
     );
-    current.tables.set(request.name, { definition });
+    current.tables.set(request.name, {
+      type: "createJsonTable",
+      definition,
+      schemaDefinition,
+      ...(request.partition === undefined ? {} : { partition }),
+    });
   }
+  return false;
+}
+
+/**
+ * テーブルの partition spec を変更する
+ *
+ * エンジンは開いているセグメントを確定し、以降の追加を新しい spec で書く。同じワーカーを
+ * 共有するタブのために、登録している現在の spec も新しいものへ置き換える。
+ */
+function alterPartition(current: OpenStore, request: AlterPartitionRequest): number {
+  const existing = current.tables.get(request.name);
+  if (existing === undefined) {
+    throw new RangeError(`unknown table: name=${request.name}`);
+  }
+  const specId = current.runner.alterPartition(request.name, request.partition);
+  if (existing.type === "createTable") {
+    // 現在の spec が変わったため、テーブルの定義も作り直す。spec の履歴はエンジンが持つ
+    // ため、ここでは現在の spec だけを記録する。履歴をここでも積むと、履歴に同じ spec が
+    // ある場合の切り替えと、まだ公開していない変更の扱いが二重になる
+    current.tables.set(request.name, {
+      type: "createTable",
+      definition: tableDefinitionOf({
+        type: "createTable",
+        name: request.name,
+        fields: existing.fields,
+        partition: request.partition,
+      }),
+      schemaDefinition: existing.schemaDefinition,
+      fields: existing.fields,
+      partition: request.partition,
+    });
+  }
+  return specId;
+}
+
+/**
+ * テーブルの partition spec の履歴と、現在の spec ID を返す
+ *
+ * エンジンはタブ間で共有されるため、別のタブが spec を変更すると、このタブが持つ履歴は
+ * 古くなる。カタログを更新する側が、エンジンを変更する前に照合するために使う。
+ */
+function partitionSpecs(
+  current: OpenStore,
+  request: PartitionSpecsRequest,
+): { readonly specs: readonly (readonly PartitionDefinition[])[]; readonly currentSpecId: number } {
+  return current.runner.partitionSpecs(request.name);
 }
 
 /** 行を追加する。追加できなかった場合は、捨てた行数をタブへ知らせる */
 function append(port: MessagePort, request: AppendRequest): void {
   try {
     const current = openStore(port);
-    const status = current.runner.append(request.table, request.columns, performance.now());
+    const status = current.runner.append(
+      request.table,
+      request.columns,
+      performance.now() + current.clockOffset.ms,
+    );
     if (status === "backpressure") {
       respond(port, {
         type: "dropped",
@@ -453,7 +713,7 @@ function appendJson(port: MessagePort, request: AppendJsonRequest): void {
       request.table,
       request.data,
       request.lengths,
-      performance.now(),
+      performance.now() + current.clockOffset.ms,
     );
     for (const rejected of result.rejected) {
       respond(port, { type: "dropped", table: request.table, rows: 1, reason: rejected.reason });
@@ -508,7 +768,7 @@ function handle(
   port: MessagePort,
   request: Extract<
     WorkerRequest,
-    { type: "open" | "createTable" | "createJsonTable" | "snapshot" }
+    { type: "open" | "createTable" | "createJsonTable" | "snapshot" | "advanceClock" }
   >,
 ): ResultValue | Promise<ResultValue> {
   switch (request.type) {
@@ -517,11 +777,20 @@ function handle(
     }
     case "createTable":
     case "createJsonTable": {
-      createTable(openStore(port), request);
-      return { kind: "done" };
+      const current = openStore(port);
+      const extended = createTable(current, request);
+      // 期限切れに見えるパーティションの概要は、テーブルの spec が分かってから数える
+      return {
+        kind: "done",
+        extended,
+        startupExpiryCandidates: current.runner.startupExpiryCandidates(),
+      };
     }
     case "snapshot": {
       return { kind: "snapshot", segments: openStore(port).runner.segments() };
+    }
+    case "advanceClock": {
+      return advanceClock(openStore(port), request);
     }
   }
 }
@@ -641,8 +910,9 @@ async function deleteFiles(port: MessagePort, request: DeleteFilesRequest): Prom
 function maintenanceClock(current: OpenStore): MaintenanceClock {
   return {
     wallMs: current.clock.wallMs,
-    // エンジンへ渡す単調時計の値はミリ秒未満を切り捨てるため、経過も同じ丸めで求める
-    elapsedMs: Math.floor(performance.now()) - current.clock.monotonicMs,
+    // エンジンへ渡す単調時計の値はミリ秒未満を切り捨てるため、経過も同じ丸めで求める。
+    // テスト用に時計を進めた分も含める
+    elapsedMs: Math.floor(performance.now()) + current.clockOffset.ms - current.clock.monotonicMs,
   };
 }
 
@@ -651,6 +921,12 @@ function respondError(port: MessagePort, id: number, error: unknown): void {
   const message = messageOf(error);
   if (error instanceof RetentionConflictError) {
     respond(port, { type: "error", id, message, code: "retentionConflict" });
+  } else if (error instanceof SchemaMismatchRequestError) {
+    respond(port, { type: "error", id, message, code: "schemaMismatch" });
+  } else if (error instanceof PartitionSpecMismatchRequestError) {
+    respond(port, { type: "error", id, message, code: "partitionSpecMismatch" });
+  } else if (error instanceof TableKindMismatchRequestError) {
+    respond(port, { type: "error", id, message, code: "tableKindMismatch" });
   } else {
     respond(port, { type: "error", id, message });
   }
@@ -749,6 +1025,20 @@ async function dispatch(port: MessagePort, request: WorkerRequest): Promise<void
         }));
         break;
       }
+      case "alterPartition": {
+        void reply(port, request.id, () => ({
+          kind: "alteredPartition",
+          specId: alterPartition(openStore(port), request),
+        }));
+        break;
+      }
+      case "partitionSpecs": {
+        void reply(port, request.id, () => ({
+          kind: "partitionSpecs",
+          ...partitionSpecs(openStore(port), request),
+        }));
+        break;
+      }
       case "finalize": {
         void reply(port, request.id, async () => ({
           kind: "finalized",
@@ -785,7 +1075,8 @@ async function dispatch(port: MessagePort, request: WorkerRequest): Promise<void
       case "open":
       case "createTable":
       case "createJsonTable":
-      case "snapshot": {
+      case "snapshot":
+      case "advanceClock": {
         await reply(port, request.id, () => handle(port, request));
         break;
       }

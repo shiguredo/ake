@@ -53,8 +53,7 @@ async function roundTrip(positions: readonly bigint[]): Promise<bigint[]> {
   await ensureTestWasm();
   const puffin = await buildPuffinDeletionVectors([
     {
-      referencedDataFile:
-        "opfs://ake/tables/events/partition_ms=1/partition_start_ms=0/000000.parquet",
+      referencedDataFile: "opfs://ake/tables/events/p/0/000000.parquet",
       positions,
     },
   ]);
@@ -89,8 +88,7 @@ test("複数の 16 bit コンテナにまたがる削除位置を読み戻せる
 test("壊れた削除ベクターは拒否する", async () => {
   const puffin = await buildPuffinDeletionVectors([
     {
-      referencedDataFile:
-        "opfs://ake/tables/events/partition_ms=1/partition_start_ms=0/000000.parquet",
+      referencedDataFile: "opfs://ake/tables/events/p/0/000000.parquet",
       positions: [1n, 2n],
     },
   ]);
@@ -108,8 +106,7 @@ test("ビットマップが壊れた削除ベクターは CRC-32 の不一致で
   await ensureTestWasm();
   const puffin = await buildPuffinDeletionVectors([
     {
-      referencedDataFile:
-        "opfs://ake/tables/events/partition_ms=1/partition_start_ms=0/000000.parquet",
+      referencedDataFile: "opfs://ake/tables/events/p/0/000000.parquet",
       positions: [1n, 2n, 3n],
     },
   ]);

@@ -71,7 +71,6 @@ enum Operation {
 /// fuzz 入力。
 #[derive(Debug, Arbitrary)]
 struct FuzzInput {
-    partition_ms: u16,
     retention_max_age_ms: u16,
     row_group_target_bytes: u16,
     row_group_interval_ms: u16,
@@ -103,7 +102,6 @@ fn entries(files: Vec<(String, u32)>) -> Vec<FileEntry> {
 
 fuzz_target!(|input: FuzzInput| {
     let mut config = EngineConfig::new();
-    config.partition_ms = u64::from(input.partition_ms);
     if input.retention_max_age_ms > 0 {
         config.retention = Retention {
             max_age_ms: Some(u64::from(input.retention_max_age_ms)),

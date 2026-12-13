@@ -71,7 +71,7 @@ test("Ake が予約しているカラム名と同じ名前のカラムは拒否�
     "partition_ms",
     "partition_start_ms",
     "PARTITION_START_MS",
-    "_ake_partition_start_ms",
+    "_ake_partition_start",
   ]) {
     const schema: Schema = { [name]: "int64" };
     assert.throws(

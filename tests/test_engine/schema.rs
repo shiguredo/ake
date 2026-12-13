@@ -1,6 +1,6 @@
 //! テーブルのスキーマを、末尾へのカラム追加で広げられるかを検証する。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use ake::config::EngineConfig;
 use ake::engine::Engine;
@@ -109,14 +109,11 @@ fn alter_table_seals_the_open_segment_and_writes_the_new_columns() {
     assert_eq!(
         schemas,
         vec![
-            vec![
-                String::from("value"),
-                String::from("_ake_partition_start_ms")
-            ],
+            vec![String::from("value"), String::from("_ake_partition_start")],
             vec![
                 String::from("value"),
                 String::from("label"),
-                String::from("_ake_partition_start_ms")
+                String::from("_ake_partition_start")
             ],
         ]
     );
@@ -145,7 +142,7 @@ fn rewrite_segments_with_schema_fills_added_columns_with_null() {
                 table,
                 &paths,
                 extended_schema(),
-                lineage,
+                Some(lineage),
                 BTreeMap::new(),
             )
             .expect("書き直せる"),
@@ -177,10 +174,172 @@ fn rewrite_segments_with_schema_fills_added_columns_with_null() {
     // 追加したカラムと、パーティション用のカラムが書かれている
     assert!(names.contains(&"label"), "追加したカラムがない: {names:?}");
     assert!(
-        names.contains(&"_ake_partition_start_ms"),
+        names.contains(&"_ake_partition_start"),
         "パーティション用のカラムがない: {names:?}"
     );
     assert_eq!(rewritten.num_row_groups(), 1);
+}
+
+/// 行リネージを渡さない書き換えは、行 ID のカラムを書かない。
+///
+/// まだ Iceberg のカタログへ公開していないセグメントは、行 ID を持たない。その
+/// セグメントをスキーマを広げて書き直すときは、来歴を引き継がず、行 ID を metadata.json
+/// の組み立てで新しく割り当てる。ここでは、出力のスキーマに予約カラムが入らないことを
+/// 確かめる。
+#[test]
+fn rewrite_segments_without_lineage_does_not_write_row_ids() {
+    let (mut engine, mut storage) = ready_engine(EngineConfig::new());
+    let table = engine.create_table("clock", schema()).expect("作成できる");
+    engine.append(table, &batch(2), 0).expect("追加できる");
+    engine.commit().expect("確定できる");
+    storage.run(&mut engine);
+
+    let input = engine.segments()[0].clone();
+    assert!(
+        engine
+            .rewrite_segments_with_schema(
+                table,
+                core::slice::from_ref(&input.path),
+                extended_schema(),
+                None,
+                BTreeMap::new(),
+            )
+            .expect("書き直せる"),
+        "書き直しが始まっていない"
+    );
+    storage.run(&mut engine);
+    notifications(&mut engine);
+
+    let rewritten = storage
+        .files
+        .iter()
+        .filter(|(candidate, _)| candidate.ends_with(".parquet") && *candidate != &input.path)
+        .map(|(_, bytes)| ParquetReader::new(bytes).expect("読める"))
+        .next()
+        .expect("書き直したファイルがある");
+    let names: Vec<&str> = rewritten
+        .schema()
+        .fields()
+        .iter()
+        .map(|field| field.name())
+        .collect();
+    // 追加したカラムと、パーティション用のカラムは書く
+    assert!(names.contains(&"label"), "追加したカラムがない: {names:?}");
+    assert!(
+        names.contains(&"_ake_partition_start"),
+        "パーティション用のカラムがない: {names:?}"
+    );
+    // 来歴を渡していないため、行 ID のカラムは書かない。行 ID は metadata.json の
+    // 組み立てで、新しいファイルとして割り当てる
+    assert!(
+        !names.contains(&"_row_id") && !names.contains(&"_last_updated_sequence_number"),
+        "行リネージのカラムを書いている: {names:?}"
+    );
+}
+
+/// スキーマを広げる書き換えで一覧に残した入力を、コンパクションの候補にしない。
+///
+/// 入力を一覧に残すのは、Iceberg のカタログの過去の版が参照するファイルを読めるように
+/// するためであり、行はすべて出力に含まれている。入力には行リネージが無いため、
+/// 書き直そうとするとコンパクションが中断する。
+#[test]
+fn rewrite_inputs_are_not_compaction_candidates() {
+    let (mut engine, mut storage) = ready_engine(EngineConfig::new());
+    let table = engine.create_table("clock", schema()).expect("作成できる");
+    seal_one(&mut engine, &mut storage, table, 2);
+    let input = engine.segments()[0].clone();
+    assert!(
+        engine
+            .rewrite_segments_with_schema(
+                table,
+                core::slice::from_ref(&input.path),
+                extended_schema(),
+                Some(BTreeMap::from([(input.path.clone(), (0_i64, 1_i64))])),
+                BTreeMap::new(),
+            )
+            .expect("書き直せる"),
+        "書き直しが始まっていない"
+    );
+    storage.run(&mut engine);
+    notifications(&mut engine);
+    // 書き換えの入力と出力が、確定済みの一覧に残っている
+    assert_eq!(engine.segments().len(), 2, "入力と出力が一覧に残っていない");
+    let output = engine
+        .segments()
+        .iter()
+        .find(|segment| segment.path != input.path)
+        .expect("出力がある")
+        .clone();
+    // カタログの現在の版が持つ来歴だけで書き直そうとしても、置き換え済みの入力は選ばれない。
+    // 選ばれると、行リネージを持たない入力の読み込みでコンパクションが中断する
+    let lineage = BTreeMap::from([(output.path.clone(), (0_i64, 1_i64))]);
+    let tables = BTreeSet::from([String::from("clock")]);
+    assert_eq!(
+        engine.rewrite_tables_with_lineage(&tables, &lineage),
+        Ok(false),
+        "置き換え済みの入力がコンパクションの候補になっている"
+    );
+    // 手動のコンパクションでも、置き換え済みの入力は候補にしない
+    assert_eq!(
+        engine.compact(),
+        Ok(false),
+        "置き換え済みの入力がコンパクションの候補になっている"
+    );
+}
+
+/// 開き直したストアでも、スキーマを広げた書き換えの入力を候補にしない。
+///
+/// エンジンは書き換えの入力と出力を、Iceberg のカタログの過去の版を読むために一覧へ
+/// 戻す。入力の行は出力にすべて含まれており、入力には来歴が無い。カタログの現在の版が
+/// 持つ来歴だけを渡したときに、入力まで候補にすると、開き直すたびにコンパクションが
+/// 中断する。
+#[test]
+fn recovered_rewrite_inputs_are_not_compaction_candidates() {
+    let (mut engine, mut storage) = ready_engine(EngineConfig::new());
+    let table = engine.create_table("clock", schema()).expect("作成できる");
+    seal_one(&mut engine, &mut storage, table, 2);
+    let input = engine.segments()[0].clone();
+    assert!(
+        engine
+            .rewrite_segments_with_schema(
+                table,
+                core::slice::from_ref(&input.path),
+                extended_schema(),
+                Some(BTreeMap::from([(input.path.clone(), (0_i64, 1_i64))])),
+                BTreeMap::new(),
+            )
+            .expect("書き直せる"),
+        "書き直しが始まっていない"
+    );
+    storage.run(&mut engine);
+    notifications(&mut engine);
+    let output = engine
+        .segments()
+        .iter()
+        .find(|segment| segment.path != input.path)
+        .expect("出力がある")
+        .clone();
+    // エンジンを捨て、保存されているセグメントから開き直す。入力と出力が一覧に戻る
+    drop(engine);
+    let mut recovered = Engine::new(EngineConfig::new()).expect("設定は正しい");
+    storage.run(&mut recovered);
+    notifications(&mut recovered);
+    recovered
+        .create_table("clock", extended_schema())
+        .expect("作成できる");
+    assert_eq!(
+        recovered.segments().len(),
+        2,
+        "入力と出力が一覧に戻っていない"
+    );
+    // カタログの現在の版が持つ来歴だけを渡す。入力には来歴が無いため候補にしない
+    let lineage = BTreeMap::from([(output.path.clone(), (0_i64, 1_i64))]);
+    let tables = BTreeSet::from([String::from("clock")]);
+    assert_eq!(
+        recovered.rewrite_tables_with_lineage(&tables, &lineage),
+        Ok(false),
+        "開き直した後で、置き換え済みの入力がコンパクションの候補になっている"
+    );
 }
 
 /// 予約カラム名は、テーブルの作成でもカラム追加でも拒否する。
@@ -193,8 +352,8 @@ fn reserved_column_names_are_rejected_on_alter() {
     let table = engine.create_table("clock", schema()).expect("作成できる");
 
     for name in [
-        "_ake_partition_start_ms",
-        "_AKE_PARTITION_START_MS",
+        "_ake_partition_start",
+        "_AKE_PARTITION_START",
         "_row_id",
         "_last_updated_sequence_number",
     ] {
@@ -217,7 +376,7 @@ fn reserved_column_names_are_rejected_on_alter() {
 #[test]
 fn reserved_column_names_are_rejected_on_create() {
     let (mut engine, _storage) = ready_engine(EngineConfig::new());
-    for name in ["_ake_partition_start_ms", "_row_id"] {
+    for name in ["_ake_partition_start", "_row_id"] {
         let reserved = Schema::new(vec![
             Field::new("value", DataType::Int64),
             Field::nullable(name, DataType::Int64),
@@ -258,7 +417,7 @@ fn rewrite_with_schema_fills_defaults() {
             table,
             &[inputs[0].path.clone()],
             extended,
-            lineage,
+            Some(lineage),
             defaults,
         ),
         Ok(true)
@@ -304,7 +463,7 @@ fn rewrite_with_mismatched_default_leaves_null() {
             table,
             &[inputs[0].path.clone()],
             extended,
-            lineage,
+            Some(lineage),
             defaults,
         ),
         Ok(true)
