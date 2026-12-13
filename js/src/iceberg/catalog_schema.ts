@@ -24,6 +24,9 @@ import type {
 import type { SegmentInfo } from "../store.ts";
 import type { CatalogRecord } from "./catalog.ts";
 
+/** Iceberg のテーブルの種別 */
+export type TableKind = "scalar" | "json";
+
 /** IcebergStore で登録したテーブルの種別 */
 export type RegisteredTable =
   | {
@@ -369,23 +372,8 @@ export function schemaFieldNamesOfMetadata(
   if (parsed === undefined) {
     return undefined;
   }
-  const schemasValue: unknown = Reflect.get(parsed, "schemas");
-  const currentIdValue: unknown = Reflect.get(parsed, "current-schema-id");
-  if (!Array.isArray(schemasValue)) {
-    return undefined;
-  }
-  const currentId = typeof currentIdValue === "number" ? currentIdValue : 0;
-  const current: unknown = schemasValue.find(
-    (candidate) =>
-      typeof candidate === "object" &&
-      candidate !== null &&
-      Reflect.get(candidate, "schema-id") === currentId,
-  );
-  if (typeof current !== "object" || current === null) {
-    return undefined;
-  }
-  const rawFields: unknown = Reflect.get(current, "fields");
-  if (!Array.isArray(rawFields)) {
+  const rawFields = currentSchemaFieldsOfMetadata(parsed);
+  if (rawFields === undefined) {
     return undefined;
   }
   const names: string[] = [];
@@ -407,32 +395,12 @@ export function schemaFieldNamesOfMetadata(
 
 /** metadata.json のスキーマから、ユーザーのカラム定義を読む */
 export function userFieldsOfMetadata(metadataBytes: Uint8Array): FieldDefinition[] | undefined {
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(new TextDecoder().decode(metadataBytes));
-  } catch {
+  const parsed = parseMetadataObject(metadataBytes);
+  if (parsed === undefined) {
     return undefined;
   }
-  if (typeof parsed !== "object" || parsed === null) {
-    return undefined;
-  }
-  const schemasValue: unknown = Reflect.get(parsed, "schemas");
-  const currentIdValue: unknown = Reflect.get(parsed, "current-schema-id");
-  if (!Array.isArray(schemasValue)) {
-    return undefined;
-  }
-  const currentId = typeof currentIdValue === "number" ? currentIdValue : 0;
-  const current: unknown = schemasValue.find(
-    (candidate) =>
-      typeof candidate === "object" &&
-      candidate !== null &&
-      Reflect.get(candidate, "schema-id") === currentId,
-  );
-  if (typeof current !== "object" || current === null) {
-    return undefined;
-  }
-  const rawFields: unknown = Reflect.get(current, "fields");
-  if (!Array.isArray(rawFields)) {
+  const rawFields = currentSchemaFieldsOfMetadata(parsed);
+  if (rawFields === undefined) {
     return undefined;
   }
   const fields: FieldDefinition[] = [];
@@ -457,4 +425,57 @@ export function userFieldsOfMetadata(metadataBytes: Uint8Array): FieldDefinition
     }
   }
   return fields;
+}
+
+/** metadata.json の現在のスキーマの fields を、生の JSON のまま読む */
+function currentSchemaFieldsOfMetadata(parsed: object): readonly unknown[] | undefined {
+  const schemasValue: unknown = Reflect.get(parsed, "schemas");
+  const currentIdValue: unknown = Reflect.get(parsed, "current-schema-id");
+  if (!Array.isArray(schemasValue)) {
+    return undefined;
+  }
+  const currentId = typeof currentIdValue === "number" ? currentIdValue : 0;
+  const current: unknown = schemasValue.find(
+    (candidate) =>
+      typeof candidate === "object" &&
+      candidate !== null &&
+      Reflect.get(candidate, "schema-id") === currentId,
+  );
+  if (typeof current !== "object" || current === null) {
+    return undefined;
+  }
+  const rawFields: unknown = Reflect.get(current, "fields");
+  return Array.isArray(rawFields) ? rawFields : undefined;
+}
+
+/**
+ * metadata.json から、テーブルの種別を判定する
+ *
+ * JSON テーブルは、JSON の全体を入れる payload を VARIANT のカラムとして持ち、その型は
+ * metadata.json に `variant` として現れる。Ake のスカラーカラムのテーブルは VARIANT を
+ * 持てないため、現在のスキーマに `variant` のカラムがあれば JSON テーブルと判定できる。
+ * Shredding の構成は properties に記録するが、Shredding しない JSON テーブルでは記録が
+ * 無いため、判定には使わない。
+ *
+ * metadata.json を読めない場合は undefined を返す。呼び出し側は、種別を判定できない
+ * 場合に従来のスキーマの照合へ進む。
+ */
+export function tableKindOfMetadata(metadataBytes: Uint8Array): TableKind | undefined {
+  const parsed = parseMetadataObject(metadataBytes);
+  if (parsed === undefined) {
+    return undefined;
+  }
+  const rawFields = currentSchemaFieldsOfMetadata(parsed);
+  if (rawFields === undefined) {
+    return undefined;
+  }
+  for (const raw of rawFields) {
+    if (typeof raw !== "object" || raw === null) {
+      return undefined;
+    }
+    if (Reflect.get(raw, "type") === "variant") {
+      return "json";
+    }
+  }
+  return "scalar";
 }

@@ -1008,6 +1008,17 @@ test("Iceberg の仮想 FS 読み取りを一通り検証する", async ({ page,
     ["first", "second"],
     `JSON 化で __proto__ が失われている: ${JSON.stringify(prototypeColumn.details)}`,
   );
+  // Object.prototype のメソッドと同名のカラムも、自身のプロパティとして値を読める
+  assert.deepEqual(
+    prototypeColumn.details["stringValues"],
+    ["t1", "t2"],
+    `toString の値が読めていない: ${JSON.stringify(prototypeColumn.details)}`,
+  );
+  assert.deepEqual(
+    prototypeColumn.details["constructorValues"],
+    ["c1", "c2"],
+    `constructor の値が読めていない: ${JSON.stringify(prototypeColumn.details)}`,
+  );
 
   // 同じ名前を別の種別で登録しようとすると、型付きのエラーになり、エンジンは変わらない
   const tableKind = scenarioOf(results, "table_kind_mismatch");
@@ -1031,6 +1042,42 @@ test("Iceberg の仮想 FS 読み取りを一通り検証する", async ({ page,
     tableKind.details["jsonCount"],
     1,
     `種別の衝突を拒否した後に、JSON テーブルを読めない: ${JSON.stringify(tableKind.details)}`,
+  );
+
+  // commit 済みのテーブルを、エンジンに登録の無いタブから別の種別で登録しようとしても、
+  // カタログの metadata.json から判定した種別の不一致として拒否する
+  const committedTableKind = scenarioOf(results, "committed_table_kind_mismatch");
+  assertSucceeded(committedTableKind);
+  assert.equal(
+    committedTableKind.details["scalarThenJson"],
+    "TableKindMismatchError",
+    `commit 済みのスカラーカラムのテーブルを JSON テーブルとして登録できてしまう: ${JSON.stringify(committedTableKind.details)}`,
+  );
+  assert.equal(
+    committedTableKind.details["jsonThenScalar"],
+    "TableKindMismatchError",
+    `commit 済みの JSON テーブルをスカラーカラムのテーブルとして登録できてしまう: ${JSON.stringify(committedTableKind.details)}`,
+  );
+  assert.equal(
+    committedTableKind.details["scalarCount"],
+    1,
+    `拒否の後に、元の種別で登録してスカラーカラムのテーブルを読めない: ${JSON.stringify(committedTableKind.details)}`,
+  );
+  assert.equal(
+    committedTableKind.details["jsonCount"],
+    1,
+    `拒否の後に、元の種別で登録して JSON テーブルを読めない: ${JSON.stringify(committedTableKind.details)}`,
+  );
+  // 拒否と登録し直しの間で、カタログの版が増えていない
+  assert.equal(
+    committedTableKind.details["scalarVersionsAfter"],
+    committedTableKind.details["scalarVersionsBefore"],
+    `種別の衝突を拒否したときに、スカラーカラムのテーブルのカタログが変更されている: ${JSON.stringify(committedTableKind.details)}`,
+  );
+  assert.equal(
+    committedTableKind.details["jsonVersionsAfter"],
+    committedTableKind.details["jsonVersionsBefore"],
+    `種別の衝突を拒否したときに、JSON テーブルのカタログが変更されている: ${JSON.stringify(committedTableKind.details)}`,
   );
 
   // 低レベル Store でも、同じタブの種別の衝突は型付きのエラーになる

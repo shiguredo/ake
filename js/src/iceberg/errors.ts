@@ -71,8 +71,9 @@ export class PartitionSpecMismatchError extends Error {
  * 同じ名前のテーブルを、スカラーカラムのテーブルと JSON テーブルの別の種別で
  * 登録しようとした
  *
- * このタブの登録と、共有しているエンジンの登録のどちらで見つかった場合も、同じエラーに
- * する。スキーマや partition spec の不一致とは区別する。
+ * このタブの登録、カタログの metadata.json から判定した種別、共有しているエンジンの
+ * 登録のどれかが別の種別であれば返す。スキーマや partition spec の不一致より先に判定し、
+ * それらのエラーとは区別する。エンジンとカタログの登録は変更しない。
  */
 export class TableKindMismatchError extends Error {
   constructor(table: string) {

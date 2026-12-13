@@ -176,8 +176,8 @@ const TABLE_KIND_MISMATCH_ERROR_NAME = "StoreTableKindMismatchError";
  * ことを示すエラーを作る
  *
  * このタブがすでに取得しているテーブルと種別が違う場合と、共有しているエンジンに別の
- * 種別の登録がある場合に使う。高レベル API は、これをカタログやエンジンの登録との
- * 種別の不一致として同じエラーに変換する。
+ * 種別の登録がある場合に使う。高レベル API は、カタログの metadata.json から判定した
+ * 種別との不一致も、これを変換した同じエラーにする。
  */
 function tableKindMismatchError(name: string): Error {
   return storeTableKindMismatchError(`table kind does not match the existing table: name=${name}`);
@@ -1057,12 +1057,12 @@ export class Store {
     } as const;
     const definition = tableDefinitionOf(request);
     const existing = this.#registeredTable(name, definition, "jsonTable");
-    if (existing?.type === "jsonTable") {
+    if (existing !== undefined) {
       return existing.table;
     }
     await this.#registerTable(request);
     const registered = this.#registeredTable(name, definition, "jsonTable");
-    if (registered?.type === "jsonTable") {
+    if (registered !== undefined) {
       return registered.table;
     }
     const table = new JsonTable(
@@ -1084,7 +1084,18 @@ export class Store {
    * すでに取得したテーブルでも、別の種別や異なる定義で使わせない
    *
    * 種別が違う場合は、スキーマや partition spec の不一致とは区別できるエラーにする。
+   * 種別ごとに戻り値の型を絞り込み、呼び出し側が種別を確かめ直さなくて済むようにする。
    */
+  #registeredTable(
+    name: string,
+    definition: string,
+    kind: "table",
+  ): Extract<RegisteredTable, { readonly type: "table" }> | undefined;
+  #registeredTable(
+    name: string,
+    definition: string,
+    kind: "jsonTable",
+  ): Extract<RegisteredTable, { readonly type: "jsonTable" }> | undefined;
   #registeredTable(
     name: string,
     definition: string,

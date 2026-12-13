@@ -5526,6 +5526,95 @@ async function tableKindMismatchScenario(): Promise<Record<string, unknown>> {
 }
 
 /**
+ * commit 済みのテーブルと別の種別で登録しようとすると、カタログの metadata.json の
+ * 種別との比較で TableKindMismatchError になることを確かめる
+ *
+ * エンジンは最後のタブを閉じると破棄される。開き直した直後は、カタログにだけ
+ * スカラーカラムのテーブルと JSON テーブルがあり、共有しているエンジンにもこのタブの
+ * 登録にも種別が無い。この状態の種別は metadata.json からしか分からないため、
+ * スキーマの照合より先に種別の不一致を返さなければならない。両方向について、拒否の後も
+ * 元の種別で登録し直して commit 済みの行を読めることと、カタログの版が増えていない
+ * ことを確かめる。
+ */
+async function committedTableKindMismatchScenario(): Promise<Record<string, unknown>> {
+  const directory = newDirectory("committed-kind");
+  const options = {
+    directory,
+    autoCommitIntervalMs: 0,
+    autoCompactMinSegments: 0,
+  } as const;
+  // スカラーカラムのテーブルと JSON テーブルを commit してから、エンジンを破棄する
+  const store = await IcebergStore.open(options);
+  try {
+    const scalar = await store.table(KIND_MISMATCH_SCALAR_TABLE, BASIC_SCHEMA);
+    scalar.append({ id: 1, value: 1, name: "scalar" });
+    const json = await store.jsonTable(KIND_MISMATCH_JSON_TABLE, JSON_SCHEMA);
+    json.appendJson('{"time":"2026-12-01T00:00:00Z","status":200}');
+    await store.commit();
+  } finally {
+    await store.close();
+  }
+
+  // 開き直した直後は、エンジンにもこのタブの登録にも種別が無い
+  const reopened = await IcebergStore.open(options);
+  let scalarThenJson = "";
+  let jsonThenScalar = "";
+  let scalarVersionsBefore = 0;
+  let scalarVersionsAfter = 0;
+  let jsonVersionsBefore = 0;
+  let jsonVersionsAfter = 0;
+  let scalarCount = 0;
+  let jsonCount = 0;
+  try {
+    const scalarVersions = await reopened.snapshotVersions(KIND_MISMATCH_SCALAR_TABLE);
+    const jsonVersions = await reopened.snapshotVersions(KIND_MISMATCH_JSON_TABLE);
+    scalarVersionsBefore = scalarVersions.length;
+    jsonVersionsBefore = jsonVersions.length;
+    // スカラーカラムのテーブルとして commit 済みの名前を、JSON テーブルとして登録する
+    try {
+      await reopened.jsonTable(KIND_MISMATCH_SCALAR_TABLE, JSON_SCHEMA);
+      scalarThenJson = "none";
+    } catch (error) {
+      scalarThenJson = registrationErrorNameOf(error);
+    }
+    // JSON テーブルとして commit 済みの名前を、スカラーカラムのテーブルとして登録する
+    try {
+      await reopened.table(KIND_MISMATCH_JSON_TABLE, BASIC_SCHEMA);
+      jsonThenScalar = "none";
+    } catch (error) {
+      jsonThenScalar = registrationErrorNameOf(error);
+    }
+    // 拒否の後も元の種別で登録でき、commit 済みの行を読める
+    await reopened.table(KIND_MISMATCH_SCALAR_TABLE, BASIC_SCHEMA);
+    await reopened.jsonTable(KIND_MISMATCH_JSON_TABLE, JSON_SCHEMA);
+    const scalarRows = await reopened.read(KIND_MISMATCH_SCALAR_TABLE);
+    const jsonRows = await reopened.read(KIND_MISMATCH_JSON_TABLE);
+    scalarCount = scalarRows.length;
+    jsonCount = jsonRows.length;
+    // 拒否と登録し直しで、カタログの版は増えない
+    const scalarVersionsAfterRegistration = await reopened.snapshotVersions(
+      KIND_MISMATCH_SCALAR_TABLE,
+    );
+    const jsonVersionsAfterRegistration = await reopened.snapshotVersions(KIND_MISMATCH_JSON_TABLE);
+    scalarVersionsAfter = scalarVersionsAfterRegistration.length;
+    jsonVersionsAfter = jsonVersionsAfterRegistration.length;
+  } finally {
+    await reopened.close();
+    await IcebergStore.destroy(directory);
+  }
+  return {
+    scalarThenJson,
+    jsonThenScalar,
+    scalarCount,
+    jsonCount,
+    scalarVersionsBefore,
+    scalarVersionsAfter,
+    jsonVersionsBefore,
+    jsonVersionsAfter,
+  };
+}
+
+/**
  * 低レベル Store が、同じタブで同じ名前を別の種別で登録しようとしたことを、
  * StoreTableKindMismatchError として返すことを確かめる
  *
@@ -5674,6 +5763,7 @@ const SCENARIOS: readonly {
   { name: "json_registration_mismatch", run: jsonRegistrationMismatchScenario },
   { name: "prototype_column", run: prototypeColumnScenario },
   { name: "table_kind_mismatch", run: tableKindMismatchScenario },
+  { name: "committed_table_kind_mismatch", run: committedTableKindMismatchScenario },
   { name: "store_table_kind_mismatch", run: storeTableKindMismatchScenario },
   { name: "retention_partition_unit", run: retentionPartitionUnitScenario },
   { name: "large_events", run: largeEventsScenario },

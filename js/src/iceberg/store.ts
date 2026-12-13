@@ -63,9 +63,10 @@ import {
   partitionSpecsOfMetadata,
   shreddingPropertiesOf,
   shreddedColumnsOf,
+  tableKindOfMetadata,
   userFieldsOfMetadata,
 } from "./catalog_schema.ts";
-import type { RegisteredTable } from "./catalog_schema.ts";
+import type { RegisteredTable, TableKind } from "./catalog_schema.ts";
 import { buildCompactionDeletionVectors } from "./compact.ts";
 import { scanForDeletions, writeDeletionVectors } from "./delete.ts";
 import {
@@ -654,6 +655,11 @@ export class IcebergStore {
   /**
    * テーブルを登録する。スキーマは commit 時のメタデータの組み立てに使う
    *
+   * 同じ名前を JSON テーブルとして登録済みの場合は、スキーマの照合より先に
+   * [`TableKindMismatchError`] にする。このタブの登録、カタログの metadata.json から
+   * 判定した種別、共有しているエンジンの登録のどれかが別の種別であれば拒否する。
+   * エンジンとカタログの登録は変更しない。
+   *
    * 未公開のスキーマ変更がある間は、前の登録で指定した既定値を引き継ぐ。既定値を省略して
    * 登録し直しても、commit 時に未公開のセグメントを新しいスキーマで書き直すための既定値は
    * 失われない。
@@ -684,13 +690,15 @@ export class IcebergStore {
     // 埋められなくなる
     const defaults = this.#defaultsWithPendingChange(name, defaultsOf(fields, options.defaults));
     // 同じ名前を別の種別のテーブルとして登録しようとしている場合は、カタログとの
-    // スキーマの照合より先に、種別の不一致として拒否する。このタブの登録が別の種別で
-    // あることは、カタログのスキーマを比べなくても分かる
+    // スキーマの照合より先に、種別の不一致として拒否する。このタブの登録とカタログの
+    // metadata.json のどちらが別の種別でも、スキーマを比べる前に分かる
     const registered = this.#tables.get(name);
     if (registered !== undefined && registered.kind !== "scalar") {
       throw new TableKindMismatchError(name);
     }
-    const change = await this.#schemaChangeOf(name, fields, defaults);
+    const record = await this.#catalog.load(name);
+    this.#ensureCatalogKind(name, record, "scalar");
+    const change = await this.#schemaChangeOf(registered, record, fields, defaults);
     if (change === "mismatch") {
       throw new SchemaMismatchError(name);
     }
@@ -731,6 +739,11 @@ export class IcebergStore {
   /**
    * JSON テーブルを登録する。VARIANT は Iceberg v3 の variant として書き出す
    *
+   * 同じ名前をスカラーカラムのテーブルとして登録済みの場合は、スキーマの照合より先に
+   * [`TableKindMismatchError`] にする。このタブの登録、カタログの metadata.json から
+   * 判定した種別、共有しているエンジンの登録のどれかが別の種別であれば拒否する。
+   * エンジンとカタログの登録は変更しない。
+   *
    * `partition` には時間 transform だけを指定できる。省略した場合は既定の `hour` になる。
    * 値 transform は、VARIANT の payload や型付きのカラムをパーティションのソースに
    * できないため受け付けない。
@@ -745,8 +758,8 @@ export class IcebergStore {
     options: { readonly partition?: PartitionSpec } = {},
   ): Promise<JsonTable> {
     // 同じ名前を別の種別のテーブルとして登録しようとしている場合は、カタログとの
-    // スキーマの照合より先に、種別の不一致として拒否する。このタブの登録が別の種別で
-    // あることは、カタログのスキーマを比べなくても分かる
+    // スキーマの照合より先に、種別の不一致として拒否する。このタブの登録とカタログの
+    // metadata.json のどちらが別の種別でも、スキーマを比べる前に分かる
     const registered = this.#tables.get(name);
     if (registered !== undefined && registered.kind !== "json") {
       throw new TableKindMismatchError(name);
@@ -757,8 +770,10 @@ export class IcebergStore {
         `value partition is not supported for json tables: partition=${JSON.stringify(partition)}`,
       );
     }
-    await this.#ensureSchemaMatches(name, fieldsForJson(schema));
-    await this.#ensureShreddingMatches(name, schema);
+    const record = await this.#catalog.load(name);
+    this.#ensureCatalogKind(name, record, "json");
+    await this.#ensureSchemaMatches(name, record, fieldsForJson(schema));
+    this.#ensureShreddingMatches(name, record, schema);
     // このタブが commit せずに登録している JSON テーブルとスキーマが違う場合は、
     // partition spec の不一致より先にスキーマの不一致として返す。低レベル Store の
     // 登録はスキーマと partition spec を合わせた定義で照合するため、先に partition
@@ -1149,6 +1164,23 @@ export class IcebergStore {
   }
 
   /**
+   * カタログの metadata.json から判定した種別が、登録しようとしている種別と
+   * 違う場合に [`TableKindMismatchError`] にする
+   *
+   * レコードが無い場合と、metadata.json から種別を判定できない場合は何もしない。
+   * 種別を判定できない場合も、従来どおりスキーマの照合で不一致を検出する。
+   */
+  #ensureCatalogKind(name: string, record: CatalogRecord | undefined, kind: TableKind): void {
+    if (record === undefined) {
+      return;
+    }
+    const catalogKind = tableKindOfMetadata(record.metadataBytes);
+    if (catalogKind !== undefined && catalogKind !== kind) {
+      throw new TableKindMismatchError(name);
+    }
+  }
+
+  /**
    * カタログとこのタブの登録に対して、登録しようとしているスキーマがどう違うかを返す
    *
    * 同じなら `same`、末尾へのカラムの追加なら `extend`、それ以外の変更は `mismatch`
@@ -1161,15 +1193,11 @@ export class IcebergStore {
    * 見つけられなくなる。
    */
   async #schemaChangeOf(
-    name: string,
+    registered: Extract<RegisteredTable, { readonly kind: "scalar" }> | undefined,
+    record: CatalogRecord | undefined,
     fields: readonly FieldDefinition[],
     defaults: ColumnDefaults,
   ): Promise<"same" | "extend" | "mismatch"> {
-    const registered = this.#tables.get(name);
-    // JSON テーブルと同じ名前で、スカラーカラムのテーブルは登録できない
-    if (registered !== undefined && registered.kind !== "scalar") {
-      return "mismatch";
-    }
     // このタブの登録は、カタログのレコードより新しいことがある (このタブがまだ公開して
     // いないカラム追加を持っている場合)。登録済みのスキーマを狭める要求や、型を変える
     // 要求は、カタログの状態にかかわらずここで拒否する
@@ -1180,7 +1208,6 @@ export class IcebergStore {
     if (registeredChange === "mismatch") {
       return "mismatch";
     }
-    const record = await this.#catalog.load(name);
     if (record === undefined) {
       // 一度も commit していないテーブルは、このタブの登録だけが現在のスキーマである
       return registeredChange;
@@ -1235,9 +1262,9 @@ export class IcebergStore {
    */
   async #ensureSchemaMatches(
     name: string,
+    record: CatalogRecord | undefined,
     fields: readonly IcebergFieldDefinition[],
   ): Promise<void> {
-    const record = await this.#catalog.load(name);
     if (record === undefined) {
       return;
     }
@@ -1251,8 +1278,11 @@ export class IcebergStore {
    *
    * 構成が変わると、既存ファイルの `typed_value` の持ち方が新しく書くファイルと食い違う。
    */
-  async #ensureShreddingMatches(name: string, schema: JsonSchema): Promise<void> {
-    const record = await this.#catalog.load(name);
+  #ensureShreddingMatches(
+    name: string,
+    record: CatalogRecord | undefined,
+    schema: JsonSchema,
+  ): void {
     if (record === undefined) {
       return;
     }
