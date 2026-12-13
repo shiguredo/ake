@@ -1427,6 +1427,117 @@ test("別のタブがスキーマを広げて公開しても、こちらの未�
   }
 });
 
+test("別のタブの spec の履歴を取り込んでも、未送信の行を失わない", async ({ page }) => {
+  // 低レベル Store の登録を履歴に合わせ直すとき、Table を作り直すとメインスレッドに
+  // 溜まっていた未送信の行が送信対象から外れて黙って失われる。spec の履歴だけが伸びた
+  // 場合は Table を作り直さず、スキーマが広がった場合は作り直す前に flush する
+  const directory = `iceberg-registration-sync-${crypto.randomUUID()}`;
+  await page.goto("/iceberg.html");
+  await page.waitForFunction(() => typeof window.icebergExperiment === "object");
+  const result = await page.evaluate(
+    (name) => window.icebergExperiment.registrationSync(name),
+    directory,
+  );
+  // 現在の spec が変わらない履歴の取り込みでは、Table をそのまま使い続ける
+  assert.equal(result["reusedTable"], true, "spec の履歴だけの取り込みで Table を作り直している");
+  // 未送信だった行も、公開した行と合わせて 2 行になる
+  assert.equal(result["publishedRows"], 2, "未送信の行が失われている");
+  // スキーマの取り込みでは Table を作り直す
+  assert.equal(result["replacedTable"], true, "スキーマの取り込みで Table を作り直していない");
+  // 旧スキーマの行は、置き換える前の flush で捨てられたことを通知する
+  assert.equal(result["droppedRows"], 1, "旧スキーマの行を捨てたことを通知していない");
+});
+
+test("別のタブのスキーマを取り込んだ commit の後に、登録し直した Table へ追記できる", async ({
+  page,
+}) => {
+  // カタログのスキーマを取り込んだだけの commit は、新しい版を作らずに成功しなければ
+  // ならない。その後に table() で登録し直し、返された Table を使えば、追加したカラムを
+  // 含む行を追記して公開できる
+  const directory = `iceberg-schema-adoption-${crypto.randomUUID()}`;
+  await page.goto("/iceberg.html");
+  await page.waitForFunction(() => typeof window.icebergExperiment === "object");
+
+  const second = await page.context().newPage();
+  try {
+    await second.goto("/iceberg.html");
+    await second.waitForFunction(() => typeof window.icebergExperiment === "object");
+    await page.evaluate((name) => window.icebergExperiment.openIcebergShared(name), directory);
+    await second.evaluate((name) => window.icebergExperiment.openIcebergShared(name), directory);
+
+    // 1 つ目のタブが最初の版を公開し、その後にカラムを追加して公開する
+    await page.evaluate(() => {
+      window.icebergExperiment.appendIcebergShared();
+    });
+    assert.equal(await page.evaluate(() => window.icebergExperiment.commitIcebergShared()), 1);
+    await page.evaluate(() => window.icebergExperiment.extendIcebergSharedSchema());
+    assert.equal(await page.evaluate(() => window.icebergExperiment.commitIcebergShared()), 2);
+
+    // 2 つ目のタブは、カタログのスキーマを取り込むだけで新しい版を作らない
+    assert.equal(await second.evaluate(() => window.icebergExperiment.commitIcebergShared()), 2);
+    // 取り込んだスキーマで登録し直し、返された Table へ追記して公開する
+    await second.evaluate(() => window.icebergExperiment.registerExtendedIcebergShared());
+    await second.evaluate(() => {
+      window.icebergExperiment.appendExtendedIcebergShared();
+    });
+    assert.equal(await second.evaluate(() => window.icebergExperiment.commitIcebergShared()), 3);
+    assert.equal(await second.evaluate(() => window.icebergExperiment.readIcebergShared()), 2);
+    // 先に公開した行には追加したカラムの値がなく、後から追記した行にだけ値がある
+    assert.deepEqual(
+      await second.evaluate(() => window.icebergExperiment.readIcebergSharedNotes()),
+      ["", "adopted"],
+    );
+  } finally {
+    await second.evaluate(() => window.icebergExperiment.closeIcebergShared()).catch(() => {});
+    await page.evaluate(() => window.icebergExperiment.closeIcebergShared()).catch(() => {});
+    await second.close();
+  }
+});
+
+test("スキーマの書き換えに失敗しても、書き換え中に別のタブが確定させたセグメントを失わない", async ({
+  page,
+}) => {
+  // 書き換えの catch が before の後に現れたセグメントをすべて退役させると、書き換えの
+  // 最中に別のタブが確定させたセグメントまで一覧から外れ、公開待ちの行が失われる
+  const directory = `iceberg-rewrite-failure-${crypto.randomUUID()}`;
+  await page.goto("/iceberg.html");
+  await page.waitForFunction(() => typeof window.icebergExperiment === "object");
+  const result = await page.evaluate(
+    (name) => window.icebergExperiment.schemaRewriteFailure(name),
+    directory,
+  );
+  assert.ok(
+    String(result["commitError"]).length > 0,
+    `書き換えが失敗していない: シナリオの前提が崩れている: ${JSON.stringify(result)}`,
+  );
+  // ファイルを消す前に、別のタブの行が確定して一覧に入っている
+  assert.equal(
+    result["sealedSegments"],
+    1,
+    `書き換えの前に行を確定できていない: ${JSON.stringify(result)}`,
+  );
+  // 確定、ファイルの削除、書き換えの失敗の順に起きている
+  assert.ok(
+    Number(result["sealedAtMs"]) < Number(result["deletedAtMs"]),
+    `確定より前にファイルを消している: ${JSON.stringify(result)}`,
+  );
+  assert.ok(
+    Number(result["deletedAtMs"]) < Number(result["commitMs"]),
+    `ファイルを消す前に書き換えが終わっている: ${JSON.stringify(result)}`,
+  );
+  // 書き換えの間に確定させたセグメントが、失敗した後も一覧に残っている
+  assert.equal(
+    result["otherSegments"],
+    1,
+    "書き換えの失敗で、別のタブが確定させたセグメントまで退役させている",
+  );
+  // セグメントのファイルも OPFS に残っている
+  assert.equal(result["otherFilesExist"], true, "確定させたセグメントのファイルが削除されている");
+  // そのセグメントを、別のストアから公開して読める
+  assert.equal(result["publishError"], "", "確定させたセグメントを公開できない");
+  assert.equal(result["otherRows"], 1, "確定させたセグメントの行が失われている");
+});
+
 test("別のタブが spec を変えて公開した後も、同じタブでテーブルを登録し直せる", async ({ page }) => {
   // 履歴を取り込んでも低レベル Store のテーブル登録が古いままだと、同じ定義で table() を
   // 呼び直したときに tableDefinitionConflict か PartitionSpecMismatchError になる

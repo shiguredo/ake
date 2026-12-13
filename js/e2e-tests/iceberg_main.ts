@@ -36,7 +36,13 @@ import type { CatalogSnapshot } from "../src/iceberg/store.ts";
 import { fieldsOf } from "../src/schema.ts";
 import { Store, openConfiguredStore, storeInternalOperations } from "../src/store.ts";
 import { DuckDbIceberg } from "./iceberg/duckdb.ts";
-import { gcOrphans, listOpfsFiles, readOpfsFile, writeOpfsFile } from "./iceberg/opfs.ts";
+import {
+  deleteOpfsFile,
+  gcOrphans,
+  listOpfsFiles,
+  readOpfsFile,
+  writeOpfsFile,
+} from "./iceberg/opfs.ts";
 
 /** 実験のシナリオ 1 つ分の結果 */
 export interface ScenarioResult {
@@ -5454,6 +5460,8 @@ interface SharedIcebergState {
   readonly store: IcebergStore;
   /** 共有のテーブル。spec を変えた後に登録し直すと置き換わる */
   table: Table<typeof BASIC_SCHEMA>;
+  /** カラムを追加したスキーマで登録し直したテーブル */
+  extendedTable?: Table<typeof EXTENDED_SCHEMA>;
   count: number;
 }
 
@@ -5550,6 +5558,48 @@ async function extendIcebergSharedSchema(): Promise<void> {
     throw new Error("shared iceberg experiment is not open");
   }
   await sharedIceberg.store.table(BASIC_TABLE, EXTENDED_SCHEMA);
+}
+
+/**
+ * 共有の Iceberg ストアのテーブルを、カラムを追加したスキーマで登録し直す
+ *
+ * 別のタブが広げたスキーマを commit で取り込んだ後に、同じスキーマで `table()` を
+ * 呼び直せることと、返された `Table` を使う必要があることを確かめるために使う。
+ */
+async function registerExtendedIcebergShared(): Promise<void> {
+  if (sharedIceberg === undefined) {
+    throw new Error("shared iceberg experiment is not open");
+  }
+  const state = sharedIceberg;
+  state.extendedTable = await state.store.table(BASIC_TABLE, EXTENDED_SCHEMA);
+}
+
+/** 登録し直した共有のテーブルへ、追加したカラムを含む行を 1 つ追加する */
+function appendExtendedIcebergShared(): void {
+  const state = sharedIceberg;
+  if (state?.extendedTable === undefined) {
+    throw new Error("shared extended iceberg table is not registered");
+  }
+  state.count += 1;
+  // ほかのタブが追加した行と ID が重ならないようにする
+  state.extendedTable.append({
+    id: 1000 + state.count,
+    value: state.count,
+    name: "extended",
+    note: "adopted",
+  });
+}
+
+/** 共有の Iceberg ストアの行の、追加したカラムの値を返す。値が無ければ空文字列 */
+async function readIcebergSharedNotes(): Promise<string[]> {
+  if (sharedIceberg === undefined) {
+    throw new Error("shared iceberg experiment is not open");
+  }
+  const rows = await sharedIceberg.store.read(BASIC_TABLE);
+  return rows.map((row) => {
+    const { note } = row;
+    return typeof note === "string" ? note : "";
+  });
 }
 
 /** 共有の Iceberg ストアで、指定した id 以下の行を削除する */
@@ -6034,6 +6084,258 @@ async function schemaExtensionReopenCompaction(
   }
 }
 
+/**
+ * 別のタブの spec やスキーマを取り込んでも、未送信の行を黙って失わないことを確かめる
+ *
+ * 低レベル Store の `synchronizeTable` は、カタログから取り込んだ定義をワーカーへ
+ * 依頼せずに、このタブの登録だけを合わせ直す。spec の履歴だけが伸びた場合は Table を
+ * 作り直さず、スキーマが広がった場合は作り直す前に旧 Table の未送信の行を flush する。
+ *
+ * 2 つの Store は同じディレクトリを開き、SharedWorker のエンジンを共有する。行の
+ * 自動送信がテストの途中で走らないよう、送信の間隔を長くしておく。
+ */
+async function registrationSyncScenario(directory: string): Promise<Record<string, unknown>> {
+  const internal = {
+    compactionMinSegments: 0,
+    batchIntervalMs: 60_000,
+  } as const;
+  const first = await openConfiguredStore({ directory }, internal);
+  const second = await openConfiguredStore({ directory }, internal);
+  const hour = [{ transform: "hour" }] as const;
+  const identity = [{ column: "name", transform: "identity" }] as const;
+  try {
+    // 1. spec の履歴だけが伸びた場合
+    const table = await first.table(BASIC_TABLE, BASIC_SCHEMA, {
+      partitions: [hour],
+      defaultSpecId: 0,
+    });
+    table.append({ id: 1, value: 1, name: "published" });
+    await first.commit();
+    const synced = await second.table(BASIC_TABLE, BASIC_SCHEMA, {
+      partitions: [hour],
+      defaultSpecId: 0,
+    });
+    // commit も flush もせずに、行をメインスレッドへ溜める
+    synced.append({ id: 2, value: 2, name: "buffered" });
+    // 別のタブが spec の履歴だけを増やして公開した状態にする。現在の spec は hour のまま
+    second.synchronizeTable(BASIC_TABLE, fieldsOf(BASIC_SCHEMA), [hour, identity], 0);
+    // 履歴を取り込んだ後に登録し直しても、Table は作り直されない
+    const reregistered = await second.table(BASIC_TABLE, BASIC_SCHEMA, {
+      partitions: [hour, identity],
+      defaultSpecId: 0,
+    });
+    const reusedTable = reregistered === synced;
+    await second.commit();
+    const snapshot = await second.snapshot();
+    let publishedRows = 0;
+    try {
+      for (const segment of snapshot.segments) {
+        if (segment.table === BASIC_TABLE) {
+          publishedRows += Number(segment.rows ?? 0n);
+        }
+      }
+    } finally {
+      await snapshot.close();
+    }
+
+    // 2. スキーマが広がった場合
+    const evolving = await second.table("evolving", BASIC_SCHEMA, {
+      partitions: [hour],
+      defaultSpecId: 0,
+    });
+    // flush せずに、旧スキーマの行を 1 つ溜める
+    evolving.append({ id: 3, value: 3, name: "old" });
+    // 別のタブが末尾へカラムを追加した。共有しているエンジンのスキーマも広がる
+    await first.table("evolving", EXTENDED_SCHEMA, {
+      partitions: [hour],
+      defaultSpecId: 0,
+    });
+    second.synchronizeTable("evolving", fieldsOf(EXTENDED_SCHEMA), [hour], 0);
+    const extended = await second.table("evolving", EXTENDED_SCHEMA, {
+      partitions: [hour],
+      defaultSpecId: 0,
+    });
+    // 置き換えた Table は新しいスキーマで作り直されている
+    const replacedTable = extended !== evolving;
+    // 旧 Table の行は置き換える前に送られ、新しいスキーマと食い違うため捨てられる
+    await second.commit();
+    const { droppedRows } = second;
+    return { reusedTable, publishedRows, replacedTable, droppedRows };
+  } finally {
+    await second.close();
+    await first.close();
+  }
+}
+
+/**
+ * スキーマの書き換えに失敗しても、書き換えの間に別のタブが確定させたセグメントを
+ * 退役させないことを確かめる
+ *
+ * 書き換えの catch が before の後に現れたセグメントをすべて退役させると、書き換えの
+ * 最中に別のタブが確定させたセグメントまで一覧から外れ、その行が公開できなくなる。
+ */
+async function schemaRewriteFailureScenario(directory: string): Promise<Record<string, unknown>> {
+  const catalogName = catalogNameOf(directory);
+  const tableName = "rewrite_events";
+  const otherTable = "rewrite_other_events";
+  // 書き換えの前に一覧を取った後まで、別のタブが行動できるだけの時間を作る。
+  // 最初のパーティションを大きなファイルにし、最後に消すのは小さなパーティションにする
+  const largeRows = 1_000_000;
+  // 大きなパーティションの書き換えが終わった後に、別のタブのセグメントが確定する時間と、
+  // 最後のパーティションに届くまでの時間を作る。最後のパーティションは消す対象である
+  const tailPartitions = 100;
+  const tailRows = 1000;
+  const store = await IcebergStore.open({
+    directory,
+    catalogName,
+    autoCommitIntervalMs: 0,
+    autoCompactMinSegments: 0,
+    snapshotRetentionCount: 5,
+  });
+  const catalog = await openCatalog(catalogName);
+  const other = await openConfiguredStore(
+    { directory },
+    { compactionMinSegments: 0, keepSupersededSegments: true, batchIntervalMs: 60_000 },
+  );
+  try {
+    const table = await store.table(tableName, BASIC_SCHEMA, {
+      partition: { column: "name", transform: "identity" },
+    });
+    const ids = new Int32Array(largeRows);
+    const values = new Float64Array(largeRows);
+    const names: string[] = [];
+    for (let index = 0; index < largeRows; index += 1) {
+      ids[index] = index;
+      values[index] = index;
+      names.push("large");
+    }
+    table.appendBatch({ id: ids, value: values, name: names });
+    for (let index = 0; index < tailPartitions; index += 1) {
+      const tailIds = new Int32Array(tailRows);
+      const tailValues = new Float64Array(tailRows);
+      const tailNames: string[] = [];
+      for (let row = 0; row < tailRows; row += 1) {
+        tailIds[row] = row;
+        tailValues[row] = row;
+        tailNames.push(`tail-${index}`);
+      }
+      table.appendBatch({ id: tailIds, value: tailValues, name: tailNames });
+    }
+    await store.commit();
+
+    // 別のタブが確定させるセグメントを置くテーブルも、このストアに登録しておく。
+    // 失敗したときの退役は、登録しているテーブルのセグメントだけを対象にするためである
+    await store.table(otherTable, BASIC_SCHEMA);
+    const otherRaw = await other.table(otherTable, BASIC_SCHEMA, {
+      partitions: [hourPartition()],
+      defaultSpecId: 0,
+    });
+
+    const record = await catalog.load(tableName);
+    if (record === undefined) {
+      throw new Error("catalog record is missing");
+    }
+    const lastFile = record.dataFiles.at(-1)?.relativePath;
+    if (lastFile === undefined) {
+      throw new Error("catalog record has no data file");
+    }
+
+    // スキーマを広げる。次の commit がカタログのデータファイルをすべて書き換える
+    await store.table(tableName, EXTENDED_SCHEMA, {
+      partition: { column: "name", transform: "identity" },
+    });
+    const startedAt = performance.now();
+    const rewriting = store.commit();
+
+    // 書き換えが before の一覧を取った後に、別のタブの行を確定させる
+    await sleep(100);
+    otherRaw.append({ id: 1, value: 1, name: "other" });
+    const otherCommit = other.commit();
+    // 行の書き込みが終わり、セグメントが確定済みの一覧に入るまで待つ。書き換えは
+    // 大きなパーティションの書き込みが終わるまでこのセグメントを書けないため、先に
+    // セグメントが確定したことを確かめてから、最後のパーティションのファイルを消す
+    let sealedSegments = 0;
+    for (let attempt = 0; attempt < 300 && sealedSegments === 0; attempt += 1) {
+      const sealedSnapshot = await other.snapshot();
+      try {
+        sealedSegments = sealedSnapshot.segments.filter(
+          (segment) => segment.table === otherTable,
+        ).length;
+      } finally {
+        await sealedSnapshot.close();
+      }
+      if (sealedSegments === 0) {
+        await sleep(10);
+      }
+    }
+    const sealedAtMs = performance.now() - startedAt;
+    await sleep(20);
+    // 最後に書き換えるパーティションのファイルを消し、書き換えを失敗させる
+    await deleteOpfsFile(directory, lastFile);
+    const deletedAtMs = performance.now() - startedAt;
+
+    const commitError = await errorOfOperation(() => rewriting);
+    const commitMs = performance.now() - startedAt;
+    await otherCommit;
+    const otherSnapshot = await other.snapshot();
+    let otherSegments = 0;
+    let otherSegmentPaths: readonly string[] = [];
+    try {
+      const segments = otherSnapshot.segments.filter((segment) => segment.table === otherTable);
+      otherSegments = segments.length;
+      otherSegmentPaths = segments.map((segment) => segment.path);
+    } finally {
+      await otherSnapshot.close();
+    }
+    // セグメントのファイルも OPFS に残っている
+    const files = await listOpfsFiles(directory);
+    const remainingFiles = new Set(files.map((file) => file.path));
+    const otherFilesExist = otherSegmentPaths.every((path) => remainingFiles.has(path));
+
+    // ストアを閉じてから、確定させたセグメントの行が別のストアから公開できることを確かめる。
+    // 同じタブでは、同じカタログのストアを同時に 2 つ開けない
+    await store.close().catch(() => {});
+    let otherRows = -1;
+    let publishError = "none";
+    const reader = await IcebergStore.open({
+      directory,
+      catalogName,
+      autoCommitIntervalMs: 0,
+      autoCompactMinSegments: 0,
+      snapshotRetentionCount: 5,
+    });
+    try {
+      await reader.table(otherTable, BASIC_SCHEMA);
+      publishError = await errorOfOperation(() => reader.commit());
+      const publishedRows = await reader.read(otherTable);
+      otherRows = publishedRows.length;
+    } finally {
+      await reader.close();
+    }
+    return {
+      commitError,
+      sealedAtMs,
+      sealedSegments,
+      deletedAtMs,
+      commitMs,
+      otherSegments,
+      otherFilesExist,
+      otherRows,
+      publishError,
+    };
+  } finally {
+    catalog.close();
+    await other.close();
+    await store.close().catch(() => {});
+    await IcebergStore.destroy(directory, catalogName);
+  }
+}
+
+/** テストで使う hour の partition spec を作る */
+function hourPartition(): readonly PartitionDefinition[] {
+  return [{ transform: "hour" }];
+}
+
 declare global {
   interface Window {
     icebergExperiment: {
@@ -6051,6 +6353,9 @@ declare global {
       registerIcebergShared: (partition: PartitionSpec) => Promise<void>;
       readIcebergShared: () => Promise<number>;
       extendIcebergSharedSchema: () => Promise<void>;
+      registerExtendedIcebergShared: () => Promise<void>;
+      appendExtendedIcebergShared: () => void;
+      readIcebergSharedNotes: () => Promise<string[]>;
       deleteIcebergShared: (maxId: number) => Promise<number>;
       compactIcebergShared: () => Promise<CompactionResult>;
       icebergSpecState: () => Promise<Record<string, unknown>>;
@@ -6061,6 +6366,8 @@ declare global {
       schemaExtensionThenCompaction: (directory: string) => Promise<Record<string, unknown>>;
       compactionPublishFailure: (directory: string) => Promise<Record<string, unknown>>;
       schemaExtensionReopenCompaction: (directory: string) => Promise<Record<string, unknown>>;
+      registrationSync: (directory: string) => Promise<Record<string, unknown>>;
+      schemaRewriteFailure: (directory: string) => Promise<Record<string, unknown>>;
     };
   }
 }
@@ -6080,6 +6387,9 @@ window.icebergExperiment = {
   registerIcebergShared,
   readIcebergShared,
   extendIcebergSharedSchema,
+  registerExtendedIcebergShared,
+  appendExtendedIcebergShared,
+  readIcebergSharedNotes,
   deleteIcebergShared,
   compactIcebergShared,
   icebergSpecState,
@@ -6090,6 +6400,8 @@ window.icebergExperiment = {
   schemaExtensionThenCompaction,
   compactionPublishFailure,
   schemaExtensionReopenCompaction,
+  registrationSync: registrationSyncScenario,
+  schemaRewriteFailure: schemaRewriteFailureScenario,
 };
 
 /** 値がオブジェクトかどうかを返す */

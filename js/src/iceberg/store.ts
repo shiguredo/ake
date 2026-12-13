@@ -1427,6 +1427,11 @@ export class IcebergStore {
   async #rewriteSchemas(): Promise<SchemaRewriteResult> {
     const before = await this.#store.snapshotWithoutLease();
     let after: Snapshot | undefined;
+    // 書き直しに成功した出力のパスである。失敗したときに退役させる対象は、このパスだけで
+    // よい。before の後に現れたセグメントをすべて対象にすると、書き直しの間に別のタブが
+    // 確定させたセグメントまで一覧から外し、その行を失う
+    const catalogOutputPaths = new Set<string>();
+    const unpublishedOutputPaths = new Set<string>();
     try {
       const previousRecords = await this.#loadRecords();
       const retainedPaths = await this.#retainedPathsOf();
@@ -1439,7 +1444,6 @@ export class IcebergStore {
       // カタログのデータファイルを書き直すのは、このタブがスキーマを広げた場合だけである。
       // 別のタブが広げたスキーマを取り込んだだけなら、そのタブが書き直し済みである
       const rewrittenPaths = new Set<string>();
-      const catalogOutputPaths = new Set<string>();
       for (const table of this.#pendingSchemaChanges) {
         const record = previousRecords.get(table);
         const registered = this.#tables.get(table);
@@ -1457,7 +1461,6 @@ export class IcebergStore {
       // 未公開のセグメントは、このタブが書いたものかどうかによらず書き直す。別のタブが
       // 古いスキーマで書いたまま、このタブがスキーマを広げて公開する場合もある
       const rewrittenUnpublishedPaths = new Set<string>();
-      const unpublishedOutputPaths = new Set<string>();
       const pending = new Set([...this.#pendingSchemaChanges, ...this.#pendingSchemaAdoptions]);
       for (const table of pending) {
         const registered = this.#tables.get(table);
@@ -1500,22 +1503,13 @@ export class IcebergStore {
       };
     } catch (error) {
       await after?.close();
-      // 途中まで書き直した出力は、公開しないまま確定済みの一覧に残る。再起動の復旧で
-      // 拾い直されないよう、一覧から外して削除待ちに載せる
-      const interrupted = await this.#store.snapshotWithoutLease();
-      let outputPaths: string[];
-      try {
-        outputPaths = interrupted.segments
-          .filter(
-            (segment) =>
-              !before.segments.some((previous) => previous.id === segment.id) &&
-              this.#tables.has(segment.table),
-          )
-          .map((segment) => segment.path);
-      } finally {
-        await interrupted.close();
-      }
-      await retireFailedRewriteOutputs(this.#catalog, this.#store, outputPaths);
+      // 書き換えた出力は、公開しないまま確定済みの一覧に残る。再起動の復旧で拾い直されない
+      // よう、一覧から外して削除待ちに載せる。書き直しの途中で失敗した場合は、成功した
+      // 分の出力だけが残る
+      await retireFailedRewriteOutputs(this.#catalog, this.#store, [
+        ...catalogOutputPaths,
+        ...unpublishedOutputPaths,
+      ]);
       await before.close();
       throw error;
     }
@@ -1547,12 +1541,16 @@ export class IcebergStore {
       ];
       let published: readonly string[];
       try {
+        // 置き換えた未公開セグメントは、公開と同じカタログのトランザクションで削除待ちに
+        // 登録する。公開だけ済んで一覧から外す前に落ちても、次の保守で回収され、どの版も
+        // 参照しないファイルとして再び公開されることはない
         published = await this.#publishCompaction(
           rewrite.previousRecords,
           combinedGetFile(rewrite.before, rewrite.after),
           catalogSegments,
           rewrite.outputs,
           rewrite.replaced,
+          new Set(rewrite.replacedUnpublished.map((segment) => segment.path)),
         );
       } catch (error) {
         // 公開できなかった未公開セグメントの書き直しの出力も、一覧から外して削除待ちに載せる
@@ -1563,8 +1561,9 @@ export class IcebergStore {
         );
         throw error;
       }
-      // 公開したため、置き換えた未公開セグメントは不要になる。一覧から外して削除する。
-      // 残すと、どの版も参照していないセグメントとして、次の commit で再び公開される
+      // 削除待ちに登録済みの置き換え済みセグメントを、エンジンの一覧からすぐに外す。
+      // 残すと、このタブの次の公開で、どの版も参照していないセグメントとして再び
+      // 公開されてしまう
       await this.#finalizeSupersededSegments(
         rewrite.replacedUnpublished.map((segment) => segment.path),
       );
@@ -1577,6 +1576,9 @@ export class IcebergStore {
 
   /**
    * 公開したファイルに置き換えた未公開のセグメントを、エンジンの一覧から外して削除する
+   *
+   * 削除待ちへの登録は、公開と同じカタログのトランザクションで済んでいる。ここでは
+   * 一覧から外して削除を依頼し、パスを控え続けるのを止める。
    *
    * 一覧から外せたことを確かめるまで、パスを控えておく。外せないまま次の公開へ進むと、
    * どのカタログの版も参照していないセグメントとして再び公開され、行が二重になる。
@@ -1901,6 +1903,7 @@ export class IcebergStore {
     catalogSegments: readonly SegmentInfo[],
     outputs: readonly SegmentInfo[],
     replaced: readonly SegmentInfo[],
+    retiredPaths: ReadonlySet<string> = new Set(),
   ): Promise<readonly string[]> {
     const publishedTables: string[] = [];
     try {
@@ -1957,8 +1960,10 @@ export class IcebergStore {
           publishedTables.push(table);
         }
       }
-      if (publishedRecords.length > 0) {
-        await this.#publishAndExpire(publishedRecords);
+      if (publishedRecords.length > 0 || retiredPaths.size > 0) {
+        // 置き換えた未公開セグメントは、新しい版の公開と同じトランザクションで
+        // 削除待ちに登録する
+        await this.#publishAndExpire(publishedRecords, new Map(), retiredPaths);
       }
       return publishedTables;
     } catch (error) {
@@ -2239,11 +2244,15 @@ export class IcebergStore {
             );
           }
         }
-        if (records.length > 0) {
-          await this.#publishAndExpire(records);
+        if (records.length > 0 || supersededPaths.size > 0) {
+          // 置き換えた未公開セグメントは、新しい版の公開と同じトランザクションで
+          // 削除待ちに登録する。公開だけ済んで一覧から外す前に落ちても、次の保守で
+          // 回収され、どの版も参照しないファイルとして再び公開されることはない
+          await this.#publishAndExpire(records, new Map(), supersededPaths);
         }
-        // 公開したため、書き直して置き換えた未公開のセグメントは一覧から外す。残すと、
-        // どの版も参照していないセグメントとして次の commit で再び公開される
+        // 公開したため、書き直して置き換えた未公開のセグメントは一覧から外す。削除待ちへの
+        // 登録は公開と同じトランザクションで済んでいる。一覧に残すと、このタブの次の
+        // commit で、どの版も参照していないセグメントとして再び公開される
         supersededInputPaths = (schemaRewrite?.replacedUnpublished ?? []).map(
           (segment) => segment.path,
         );
@@ -2265,7 +2274,7 @@ export class IcebergStore {
         await snapshot.close();
       }
       // 公開した後に、置き換えた未公開セグメントを一覧から外す。失敗しても、控えたパスは
-      // 次の公開で対象から外し続ける
+      // 次の公開で対象から外し続ける。削除待ちには登録済みである
       await this.#finalizeSupersededSegments(supersededInputPaths);
       await this.#reclaimFiles();
     } finally {

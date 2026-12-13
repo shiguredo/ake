@@ -383,6 +383,31 @@ function migrationOf(key: string): string {
   return "use @shiguredo/ake/api";
 }
 
+/**
+ * カラム定義の並びが同じかどうかを返す
+ *
+ * `tableDefinitionOf` はカラム定義と現在の partition spec をまとめた文字列を返すため、
+ * 定義が変わった理由がスキーマの変更なのか partition spec の変更なのかは分からない。
+ * `Table` を作り直す必要があるのはスキーマが変わった場合だけである。
+ */
+function isSameFieldDefinitions(
+  left: readonly FieldDefinition[],
+  right: readonly FieldDefinition[],
+): boolean {
+  return (
+    left.length === right.length &&
+    left.every((field, index) => {
+      const other = right[index];
+      return (
+        other !== undefined &&
+        field.name === other.name &&
+        field.type === other.type &&
+        field.nullable === other.nullable
+      );
+    })
+  );
+}
+
 /** ワーカーの登録に成功したテーブルと、その定義 */
 type RegisteredTable =
   | {
@@ -692,7 +717,7 @@ export class Store {
             this.#ensureOpen();
           },
         );
-        this.#tables.set(name, {
+        this.#replaceTable(name, {
           type: "table",
           definition,
           fields,
@@ -727,7 +752,7 @@ export class Store {
           this.#ensureOpen();
         },
       );
-      this.#tables.set(name, {
+      this.#replaceTable(name, {
         type: "table",
         definition,
         fields,
@@ -756,7 +781,7 @@ export class Store {
         this.#ensureOpen();
       },
     );
-    this.#tables.set(name, {
+    this.#replaceTable(name, {
       type: "table",
       definition,
       fields,
@@ -773,11 +798,18 @@ export class Store {
    *
    * エンジンはタブ間で共有される。別のタブがスキーマや spec を変えて公開すると、エンジンと
    * ワーカーの登録は新しいが、このタブの登録は古い。古い定義のままにすると、同じ定義で
-   * `table()` を呼び直したときに `tableDefinitionConflict` になる。エンジンの履歴は
-   * 変わっていないため、ワーカーへは依頼せず、このタブの登録だけを置き換える。
+   * `table()` を呼び直したときに `tableDefinitionConflict` になる。エンジンとワーカーの
+   * 登録はすでに新しいため、ワーカーへは依頼せず、このタブの登録だけを合わせ直す。
    *
-   * `Table` は呼び出し側が渡す既定値で作り直す必要があるため、ここでは古い `Table` を
-   * 残し、次の `table()` で作り直す対象として記録する。
+   * spec の履歴だけが伸びて現在の spec が変わらない場合、テーブルの定義
+   * ([`tableDefinitionOf`]) も変わらないため、登録も `Table` もそのままにする。`Table` を
+   * 作り直すと、メインスレッドに溜まっていた未送信の行が `#flushTables` の対象から外れ、
+   * 黙って失われる。
+   *
+   * スキーマが広がった場合は、呼び出し側が渡す既定値で `Table` を作り直す必要がある。
+   * ここでは古い `Table` を残し、次の `table()` で作り直す対象として記録する。古い
+   * `Table` の未送信の行は、置き換える前に flush する。新しいスキーマと食い違う行は
+   * ワーカーが拒否し、`onDropped` で通知される。
    *
    * @internal 高レベル API の実装でだけ使う
    */
@@ -798,21 +830,46 @@ export class Store {
         `invalid partition spec id: table=${name}, specId=${defaultSpecId}, history=${partitions.length}`,
       );
     }
+    const definition = tableDefinitionOf({
+      type: "createTable",
+      name,
+      fields,
+      partition,
+      partitions,
+      defaultSpecId,
+    });
+    // spec の履歴だけが伸びて現在の spec が変わらない場合、定義も Table も変わらない。
+    // 登録を置き換える必要はない
+    if (definition === existing.definition) {
+      return;
+    }
     this.#tables.set(name, {
       type: "table",
-      definition: tableDefinitionOf({
-        type: "createTable",
-        name,
-        fields,
-        partition,
-        partitions,
-        defaultSpecId,
-      }),
+      definition,
       fields,
       partition,
       table: existing.table,
     });
-    this.#staleTables.add(name);
+    // 定義が変わった理由が spec の変更だけなら、Table はそのまま使える。Table は
+    // partition spec を持たず、ワーカーの現在の spec を使うためである
+    if (!isSameFieldDefinitions(existing.fields, fields)) {
+      this.#staleTables.add(name);
+    }
+  }
+
+  /** テーブルの登録を置き換える。置き換える Table に溜まっている行は、先にワーカーへ送る */
+  #replaceTable(
+    name: string,
+    registered: Extract<RegisteredTable, { readonly type: "table" }>,
+  ): void {
+    const existing = this.#tables.get(name);
+    if (existing?.type === "table" && existing.table !== registered.table) {
+      // 置き換えた Table は `#flushTables` の対象から外れるため、未送信の行をここで送る。
+      // スキーマが広がっている場合は、古いスキーマの行をワーカーが拒否し、onDropped で
+      // 通知する。黙って失うより、捨てたことを利用者へ知らせる
+      existing.table.flush();
+    }
+    this.#tables.set(name, registered);
   }
 
   /**
