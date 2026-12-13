@@ -214,6 +214,22 @@ function isSameFieldDefinitions(
 }
 
 /**
+ * JSON テーブルのスキーマを、スキーマの照合に使う文字列表現にする
+ *
+ * ワーカーが受け取る `createJsonTable` の依頼と同じ形にする。型付きのカラムの並び、
+ * payload のカラム名、Shredding するキーの並びを含める。partition spec は含めない。
+ * スキーマの不一致と partition spec の不一致を区別して判定するために使う。
+ */
+function jsonSchemaDefinitionOf(schema: JsonSchema): string {
+  const columns = jsonColumnsOf(schema);
+  return JSON.stringify({
+    columns,
+    payload: schema.payload,
+    shredded: jsonShreddedKeysOf(schema, columns),
+  });
+}
+
+/**
  * 現在のカラム定義に対して、登録しようとしているスキーマがどう違うかを返す
  *
  * 同じなら `same`、末尾へのカラムの追加なら `extend`、それ以外の変更は `mismatch`
@@ -740,6 +756,19 @@ export class IcebergStore {
     }
     await this.#ensureSchemaMatches(name, fieldsForJson(schema));
     await this.#ensureShreddingMatches(name, schema);
+    // このタブが commit せずに登録している JSON テーブルとスキーマが違う場合は、
+    // partition spec の不一致より先にスキーマの不一致として返す。低レベル Store の
+    // 登録はスキーマと partition spec を合わせた定義で照合するため、先に partition
+    // spec を比べると、スキーマの変更が汎用の Error や PartitionSpecMismatchError に
+    // なってしまう
+    const registered = this.#tables.get(name);
+    if (
+      registered !== undefined &&
+      (registered.kind !== "json" ||
+        jsonSchemaDefinitionOf(registered.schema) !== jsonSchemaDefinitionOf(schema))
+    ) {
+      throw new SchemaMismatchError(name);
+    }
     // JSON テーブルのパーティションは時間 transform だけであり、カラムを使わないため、
     // spec の検証にフィールドの型は要らない
     const partitions = await this.#partitionHistoryFor(name, partition, []);

@@ -457,8 +457,9 @@ const DEFAULT_PARTITION: readonly PartitionDefinition[] = [{ transform: "hour" }
  * 登録済みのテーブルと、登録しようとしている partition spec が同じであることを確かめる
  *
  * スキーマの不一致とは区別できるよう、専用のエラーにする。スキーマの不一致と partition
- * spec の不一致が同時にある場合は、呼び出し側がスキーマの不一致を先に判定するため、
- * この関数はスキーマが同じ場合にだけ呼ばれる。
+ * spec の不一致が同時にある場合は、呼び出し側がスキーマの不一致を先に判定する。この
+ * 関数は、スキーマの不一致が無いことを確かめた後で呼ばれる。スキーマが同じで定義だけが
+ * 違う場合も、この関数で partition spec の不一致として拒否する。
  */
 function ensureSamePartition(
   existing: TableRegistration,
@@ -466,10 +467,22 @@ function ensureSamePartition(
   name: string,
 ): void {
   if (!isSamePartitionDefinition(existing.partition ?? DEFAULT_PARTITION, partition)) {
-    throw new PartitionSpecMismatchRequestError(
-      `partition spec does not match the engine: table=${name}`,
-    );
+    throw partitionSpecMismatch(name);
   }
+}
+
+/** 登録済みのテーブルと、受け取った partition spec が違うことを伝えるエラーを作る */
+function partitionSpecMismatch(name: string): PartitionSpecMismatchRequestError {
+  return new PartitionSpecMismatchRequestError(
+    `partition spec does not match the engine: table=${name}`,
+  );
+}
+
+/** 登録済みのテーブルと、受け取ったスキーマが違うことを伝えるエラーを作る */
+function schemaMismatch(name: string, missing: readonly string[] = []): SchemaMismatchRequestError {
+  // 既定値が足りない場合は、どのカラムかをエラーのメッセージに含める
+  const detail = missing.length === 0 ? "" : `, missingDefaults=${JSON.stringify(missing)}`;
+  return new SchemaMismatchRequestError(`schema does not match the engine: table=${name}${detail}`);
 }
 
 /**
@@ -499,40 +512,38 @@ function createTable(
     if (existing.definition === definition) {
       return false;
     }
+    // スキーマが同じか、末尾へのカラム追加であることを先に確かめる。スキーマの
+    // 不一致は partition spec の不一致より先に返す
+    const schemaChanged = existing.schemaDefinition !== schemaDefinition;
     switch (request.type) {
       case "createTable": {
         // 同じ名前を別の種別のテーブルとして登録しようとしている場合は区別する
         if (existing.type !== "createTable") {
           throw tableDefinitionConflict(request.name);
         }
-        // スキーマが同じか、末尾へのカラム追加であることを先に確かめる。partition spec
-        // の不一致より先に判定し、両方が違う場合はスキーマの不一致として返す
-        const extendsFields = existing.schemaDefinition !== schemaDefinition;
-        if (extendsFields && !fieldsExtend(existing.fields, request.fields)) {
-          throw new SchemaMismatchRequestError(
-            `schema does not match the engine: table=${request.name}`,
+        if (schemaChanged) {
+          // 末尾へのカラム追加でないスキーマは、エンジンを変更せずに拒否する
+          if (!fieldsExtend(existing.fields, request.fields)) {
+            throw schemaMismatch(request.name);
+          }
+          // 追加するカラムは、それ以前の行を既定値で埋めなければならない。partition
+          // spec の不一致より先に、共有しているエンジンを広げる前に確かめ、足りなければ
+          // エンジンを変更せずに拒否する。このタブが低レベル API で登録済みの場合は同じ
+          // 検証を通っているが、別のタブが登録したエンジンを初回登録で広げる場合も
+          // ここで確かめる
+          const missing = missingDefaultsOf(
+            existing.fields,
+            request.fields,
+            (column) => request.defaults !== undefined && hasDefaultValue(request.defaults, column),
           );
+          if (missing.length > 0) {
+            throw schemaMismatch(request.name, missing);
+          }
         }
+        // スキーマの不一致が無いので、partition spec を照合する。スキーマが同じ場合は、
+        // 定義が違う以上 partition spec が違うため、ここで必ず拒否される
         ensureSamePartition(existing, partition, request.name);
-        // スキーマが同じ場合は partition spec の違いを先に返しており、定義が同じ場合も
-        // 冒頭で返しているため、ここへは到達しない
-        if (!extendsFields) {
-          throw tableDefinitionConflict(request.name);
-        }
-        // 追加するカラムは、それ以前の行を既定値で埋めなければならない。共有している
-        // エンジンを広げる前に確かめ、足りなければエンジンを変更せずに拒否する。この
-        // タブが低レベル API で登録済みの場合は同じ検証を通っているが、別のタブが登録
-        // したエンジンを初回登録で広げる場合もここで確かめる
-        const missing = missingDefaultsOf(
-          existing.fields,
-          request.fields,
-          (column) => request.defaults !== undefined && hasDefaultValue(request.defaults, column),
-        );
-        if (missing.length > 0) {
-          throw new SchemaMismatchRequestError(
-            `schema does not match the engine: table=${request.name}, missingDefaults=${JSON.stringify(missing)}`,
-          );
-        }
+        // ここへ来るのは、末尾へのカラム追加で partition spec が同じ場合だけである
         current.runner.alterTable(request.name, request.fields);
         current.tables.set(request.name, {
           type: "createTable",
@@ -550,15 +561,12 @@ function createTable(
         }
         // JSON テーブルはスキーマを広げられない。カラム定義か Shredding の構成が違えば
         // スキーマの不一致であり、partition spec の不一致より先に判定する
-        if (existing.schemaDefinition !== schemaDefinition) {
-          throw new SchemaMismatchRequestError(
-            `schema does not match the engine: table=${request.name}`,
-          );
+        if (schemaChanged) {
+          throw schemaMismatch(request.name);
         }
-        // スキーマが同じで定義が違う場合は、partition spec が違う
-        ensureSamePartition(existing, partition, request.name);
-        // 定義が同じ場合は先に返しているため、ここへは到達しない
-        throw tableDefinitionConflict(request.name);
+        // スキーマが同じで定義が違う場合は partition spec だけが違う。定義が同じ場合は
+        // 冒頭で返しているため、ここでは必ず partition spec の不一致になる
+        throw partitionSpecMismatch(request.name);
       }
     }
   }

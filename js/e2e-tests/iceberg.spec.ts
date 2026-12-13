@@ -940,6 +940,26 @@ test("Iceberg の仮想 FS 読み取りを一通り検証する", async ({ page,
   assert.equal(jsonPartition.details["reopenedCount"], 2);
   assert.equal(jsonPartition.details["mismatchError"], "PartitionSpecMismatchError");
 
+  // commit 前の JSON テーブルのスキーマ変更も、partition spec の不一致より先に
+  // スキーマの不一致として返す
+  const jsonRegistrationMismatch = scenarioOf(results, "json_registration_mismatch");
+  assertSucceeded(jsonRegistrationMismatch);
+  assert.equal(
+    jsonRegistrationMismatch.details["schemaMismatch"],
+    "SchemaMismatchError",
+    `commit 前の JSON スキーマの変更が SchemaMismatchError になっていない: ${JSON.stringify(jsonRegistrationMismatch.details)}`,
+  );
+  assert.equal(
+    jsonRegistrationMismatch.details["schemaAndPartitionMismatch"],
+    "SchemaMismatchError",
+    `スキーマと partition spec を同時に変えたときに、スキーマの不一致が優先されていない: ${JSON.stringify(jsonRegistrationMismatch.details)}`,
+  );
+  assert.equal(
+    jsonRegistrationMismatch.details["count"],
+    2,
+    `拒否の後に正しい登録で commit と read ができていない: ${JSON.stringify(jsonRegistrationMismatch.details)}`,
+  );
+
   // 保持期間が時間 transform の幅より短いテーブルは、公開 API が拒否する
   const retentionUnit = scenarioOf(results, "retention_partition_unit");
   assertSucceeded(retentionUnit);
@@ -1676,6 +1696,16 @@ test("タブをまたいだ初回登録で既定値のない必須カラムを�
       "SchemaMismatchError",
       "既定値のない初回の拡張登録が SchemaMismatchError になっていない",
     );
+    // partition spec も同時に違う場合も、既定値の不足を partition spec の不一致より先に
+    // 返す。partition spec を先に比べると、スキーマを変更していないかのように見え、
+    // SchemaMismatchError ではなく PartitionSpecMismatchError になってしまう
+    assert.equal(
+      await second.evaluate(() =>
+        window.icebergExperiment.registerExtendedDayPartitionIcebergUnregisteredWithoutDefaults(),
+      ),
+      "SchemaMismatchError",
+      "既定値のない初回の拡張登録で、partition spec の不一致がスキーマの不一致より先に返っている",
+    );
     // 共有しているエンジンのスキーマが旧スキーマのままであることを、旧スキーマの登録が
     // 成功することで確かめる。エンジンのスキーマが広がっていれば定義の衝突で失敗する
     assert.equal(
@@ -1942,7 +1972,7 @@ test("タブをまたいだ初回登録で互換でないスキーマや partiti
       "SchemaMismatchError",
       "スキーマと partition spec が同時に違う場合に、スキーマの不一致が優先されていない",
     );
-    // どちらの拒否でもエンジンを変更していないことを、旧スキーマの登録が成功することで
+    // どの拒否でもエンジンを変更していないことを、旧スキーマの登録が成功することで
     // 確かめる。エンジンのスキーマか spec が変わっていれば、定義の衝突で失敗する
     assert.equal(
       await second.evaluate(() => window.icebergExperiment.registerBasicIcebergUnregistered()),

@@ -5289,6 +5289,57 @@ async function jsonPartitionScenario(): Promise<Record<string, unknown>> {
 }
 
 /**
+ * commit する前に、同じタブで JSON テーブルのスキーマと partition spec を変えると、
+ * partition spec の不一致より先にスキーマの不一致になることを確かめる
+ *
+ * このタブの低レベル Store の登録は、スキーマと partition spec を合わせた定義で照合する。
+ * スキーマだけを変えると汎用の Error になり、partition spec も変えると
+ * PartitionSpecMismatchError が先に返る。どちらも SchemaMismatchError にし、拒否の後も
+ * 正しい定義で登録し直せば commit と read ができることを確かめる。
+ */
+async function jsonRegistrationMismatchScenario(): Promise<Record<string, unknown>> {
+  const directory = newDirectory("json-mismatch");
+  const store = await IcebergStore.open({
+    directory,
+    autoCommitIntervalMs: 0,
+    autoCompactMinSegments: 0,
+  });
+  let schemaMismatch = "";
+  let schemaAndPartitionMismatch = "";
+  let count = 0;
+  try {
+    // commit せずに JSON テーブルを登録し、行を 1 つ追加する
+    const table = await store.jsonTable(JSON_TABLE, JSON_SCHEMA, { partition: "hour" });
+    table.appendJson('{"time":"2026-12-01T00:00:00Z","status":200,"path":"/a"}');
+    // スキーマだけを変えた登録は、partition spec が同じでもスキーマの不一致にする
+    try {
+      await store.jsonTable(JSON_TABLE, JSON_MISMATCH_SCHEMA, { partition: "hour" });
+      schemaMismatch = "none";
+    } catch (error) {
+      schemaMismatch = registrationErrorNameOf(error);
+    }
+    // スキーマと partition spec を同時に変えた登録も、partition spec の不一致より先に
+    // スキーマの不一致にする
+    try {
+      await store.jsonTable(JSON_TABLE, JSON_MISMATCH_SCHEMA, { partition: "day" });
+      schemaAndPartitionMismatch = "none";
+    } catch (error) {
+      schemaAndPartitionMismatch = registrationErrorNameOf(error);
+    }
+    // 拒否の後も、正しいスキーマと partition spec で登録し直して追記できる
+    const retried = await store.jsonTable(JSON_TABLE, JSON_SCHEMA, { partition: "hour" });
+    retried.appendJson('{"time":"2026-12-01T00:00:01Z","status":201,"path":"/b"}');
+    await store.commit();
+    const rows = await store.read(JSON_TABLE);
+    count = rows.length;
+  } finally {
+    await store.close();
+    await IcebergStore.destroy(directory);
+  }
+  return { schemaMismatch, schemaAndPartitionMismatch, count };
+}
+
+/**
  * 保持期間がパーティションの時間単位より短いテーブルを、公開 API が拒否することを確かめる
  *
  * IcebergStore はエンジンを retention: false で起動するため、この比較はストアが行う。
@@ -5401,6 +5452,7 @@ const SCENARIOS: readonly {
   { name: "empty_schema_evolution", run: emptySchemaEvolutionScenario },
   { name: "unpublished_schema_evolution", run: unpublishedSchemaEvolutionScenario },
   { name: "json_partition", run: jsonPartitionScenario },
+  { name: "json_registration_mismatch", run: jsonRegistrationMismatchScenario },
   { name: "retention_partition_unit", run: retentionPartitionUnitScenario },
   { name: "large_events", run: largeEventsScenario },
   { name: "large_random", run: largeRandomScenario },
@@ -5824,6 +5876,28 @@ async function registerExtendedIcebergUnregisteredWithoutDefaults(): Promise<str
 }
 
 /**
+ * テーブルを登録したことのないタブで、NULL を許容しないカラムを追加したスキーマと、
+ * 共有しているエンジンと違う partition spec を同時に渡し、拒否された理由を返す
+ *
+ * スキーマの不一致と partition spec の不一致が同時にある場合は、スキーマの不一致を先に
+ * 判定する。追加カラムの既定値の不足もスキーマの不一致であり、partition spec の不一致
+ * より先に返ることを確かめる。
+ */
+async function registerExtendedDayPartitionIcebergUnregisteredWithoutDefaults(): Promise<string> {
+  if (unregisteredIceberg === undefined) {
+    throw new Error("unregistered iceberg experiment is not open");
+  }
+  try {
+    await unregisteredIceberg.store.table(BASIC_TABLE, REQUIRED_EXTENDED_SCHEMA, {
+      partition: "day",
+    });
+  } catch (error) {
+    return registrationErrorNameOf(error);
+  }
+  return "none";
+}
+
+/**
  * テーブルを登録したことのないタブで、旧スキーマの table() を呼び、結果を返す
  *
  * 既定値の不足で初回の拡張登録を拒否した後も、共有しているエンジンのスキーマが旧スキーマの
@@ -6170,24 +6244,6 @@ async function openIcebergJsonShared(directory: string): Promise<void> {
   // だけ登録がある状態にする
   await store.jsonTable(JSON_TABLE, JSON_SCHEMA);
   jsonSharedIceberg = { store };
-}
-
-/** 共有の JSON テーブルへ、JSON のテキストを 1 件追加する */
-async function appendJsonIcebergShared(text: string): Promise<void> {
-  if (jsonSharedIceberg === undefined) {
-    throw new Error("json iceberg experiment is not open");
-  }
-  const table = await jsonSharedIceberg.store.jsonTable(JSON_TABLE, JSON_SCHEMA);
-  table.appendJson(text);
-}
-
-/** 共有の JSON テーブルを commit し、テーブルの新しい版を返す */
-async function commitJsonIcebergShared(): Promise<number> {
-  if (jsonSharedIceberg === undefined) {
-    throw new Error("json iceberg experiment is not open");
-  }
-  await jsonSharedIceberg.store.commit();
-  return currentVersionOf(jsonSharedIceberg.store, JSON_TABLE);
 }
 
 /** 共有の JSON テーブルから読んだ行を返す */
@@ -7173,6 +7229,7 @@ declare global {
       }>;
       openIcebergUnregistered: (directory: string) => Promise<void>;
       registerExtendedIcebergUnregisteredWithoutDefaults: () => Promise<string>;
+      registerExtendedDayPartitionIcebergUnregisteredWithoutDefaults: () => Promise<string>;
       registerBasicIcebergUnregistered: () => Promise<string>;
       registerIncompatibleIcebergUnregistered: () => Promise<string>;
       registerIncompatibleDayPartitionIcebergUnregistered: () => Promise<string>;
@@ -7195,8 +7252,6 @@ declare global {
       }>;
       closeIcebergUnregistered: () => Promise<void>;
       openIcebergJsonShared: (directory: string) => Promise<void>;
-      appendJsonIcebergShared: (text: string) => Promise<void>;
-      commitJsonIcebergShared: () => Promise<number>;
       readJsonIcebergShared: () => Promise<readonly Readonly<Record<string, unknown>>[]>;
       closeIcebergJsonShared: () => Promise<void>;
       registerJsonMismatchIcebergUnregistered: () => Promise<string>;
@@ -7247,6 +7302,7 @@ window.icebergExperiment = {
   readIcebergSharedPrototype,
   openIcebergUnregistered,
   registerExtendedIcebergUnregisteredWithoutDefaults,
+  registerExtendedDayPartitionIcebergUnregisteredWithoutDefaults,
   registerBasicIcebergUnregistered,
   registerIncompatibleIcebergUnregistered,
   registerIncompatibleDayPartitionIcebergUnregistered,
@@ -7263,8 +7319,6 @@ window.icebergExperiment = {
   readIcebergUnregistered,
   closeIcebergUnregistered,
   openIcebergJsonShared,
-  appendJsonIcebergShared,
-  commitJsonIcebergShared,
   readJsonIcebergShared,
   closeIcebergJsonShared,
   registerJsonMismatchIcebergUnregistered,
