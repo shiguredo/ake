@@ -13,6 +13,7 @@ import type {
   CompactionResult,
   JsonSchema,
   PartitionDefinition,
+  PartitionSpec,
   Schema,
   Table,
 } from "@shiguredo/ake";
@@ -29,6 +30,7 @@ import type { IcebergTableData } from "@shiguredo/ake/api";
 
 import { openCatalog, toIcebergCatalogRecord } from "../src/iceberg/catalog.ts";
 import type { CatalogRecord } from "../src/iceberg/catalog.ts";
+import { partitionSpecsOfMetadata, userFieldsOfMetadata } from "../src/iceberg/catalog_schema.ts";
 import { IcebergStore, openIcebergStoreInternal } from "../src/iceberg/store.ts";
 import type { CatalogSnapshot } from "../src/iceberg/store.ts";
 import { fieldsOf } from "../src/schema.ts";
@@ -69,6 +71,12 @@ const BASIC_SCHEMA = {
   id: "int32",
   value: "float64",
   name: "string",
+} as const;
+
+/** 末尾へカラムを追加したスキーマ。別のタブがカラムを追加した状況を作るために使う */
+const EXTENDED_SCHEMA = {
+  ...BASIC_SCHEMA,
+  note: "string?",
 } as const;
 
 /** 全データ型のテーブルの名前 */
@@ -161,6 +169,33 @@ function newDirectory(prefix: string): string {
 /** ストアのディレクトリに対応するカタログの名前を作る */
 function catalogNameOf(directory: string): string {
   return `ake-iceberg-${directory}`;
+}
+
+/**
+ * カタログのレコードの metadata.json から、現在の spec ID と spec の履歴の数を読む
+ *
+ * commit が公開した default-spec-id と、エンジンが新しい行の書き込みに使っている spec が
+ * 一致するかを確かめるために使う。
+ */
+function partitionMetadataStateOf(record: CatalogRecord): {
+  readonly defaultSpecId: number | undefined;
+  readonly specCount: number;
+} {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(new TextDecoder().decode(record.metadataBytes));
+  } catch {
+    parsed = undefined;
+  }
+  const value: unknown =
+    typeof parsed === "object" && parsed !== null
+      ? Reflect.get(parsed, "default-spec-id")
+      : undefined;
+  const specs = partitionSpecsOfMetadata(record.metadataBytes);
+  return {
+    defaultSpecId: typeof value === "number" ? value : undefined,
+    specCount: specs === undefined ? -1 : specs.length,
+  };
 }
 
 /** Arrow の行から、指定したカラムの値を読む */
@@ -4874,6 +4909,231 @@ async function partitionEvolutionScenario(): Promise<Record<string, unknown>> {
   };
 }
 
+/**
+ * データファイルが 0 件のままスキーマを広げても、commit できることを確かめる
+ *
+ * 置き換えるファイルが 0 件でも、operation を replace にしなければ、Iceberg のスキーマと
+ * 前の版の metadata が食い違って commit が永久に失敗する。0 件のデータファイルを持つ版は、
+ * 保持期間でデータをすべて期限切れにすると作れる。
+ */
+async function emptySchemaEvolutionScenario(): Promise<Record<string, unknown>> {
+  const directory = newDirectory("empty-schema");
+  const hourMs = 3_600_000;
+  // 3 時間前のデータを作り、保持期間つきで開き直して期限切れにする
+  const seed = await openIcebergStoreInternal(
+    { directory, autoCommitIntervalMs: 0, autoCompactMinSegments: 0 },
+    { initialWallOffsetMs: -3 * hourMs },
+  );
+  try {
+    const table = await seed.table(BASIC_TABLE, BASIC_SCHEMA);
+    table.append({ id: 1, value: 1, name: "old" });
+  } finally {
+    await seed.close();
+  }
+  const store = await IcebergStore.open({
+    directory,
+    retention: { tableMaxAgeMs: { [BASIC_TABLE]: hourMs } },
+    autoCommitIntervalMs: 0,
+    autoCompactMinSegments: 0,
+    snapshotRetentionCount: 5,
+  });
+  try {
+    await store.table(BASIC_TABLE, BASIC_SCHEMA);
+    // 起動後の猶予を過ぎさせ、コミットで期限切れのデータを最新の版から外す
+    await storeInternalOperations(store).advanceClock(hourMs);
+    await store.commit();
+    const initialVersion = await currentVersionOf(store, BASIC_TABLE);
+    const beforeRowsOfTable = await store.read(BASIC_TABLE);
+    const beforeRows = beforeRowsOfTable.length;
+
+    // データファイルが 0 件のまま、NULL を許容するカラムを末尾に足して公開する
+    await store.table(BASIC_TABLE, { ...BASIC_SCHEMA, region: "string?" });
+    const commitError = await errorOfOperation(() => store.commit());
+    const extendedVersion = await currentVersionOf(store, BASIC_TABLE);
+
+    // 広げたスキーマのまま行を追加でき、読める
+    const table = await store.table(BASIC_TABLE, { ...BASIC_SCHEMA, region: "string?" });
+    table.append({ id: 2, value: 2, name: "one", region: "tyo" });
+    table.append({ id: 3, value: 3, name: "two", region: "osa" });
+    await store.commit();
+    const rows = await store.read(BASIC_TABLE);
+    const finalVersion = await currentVersionOf(store, BASIC_TABLE);
+    const snapshot = await store.snapshot();
+    let schemaCount = -1;
+    let dataFiles = -1;
+    try {
+      const record = snapshot.records.get(BASIC_TABLE);
+      if (record !== undefined) {
+        const { schemaCount: recordedSchemaCount } = schemasOfMetadata(record.metadataBytes);
+        schemaCount = recordedSchemaCount;
+        dataFiles = record.dataFiles.length;
+      }
+    } finally {
+      await snapshot.close();
+    }
+    return {
+      initialVersion,
+      beforeRows,
+      commitError,
+      extendedVersion,
+      count: rows.length,
+      regions: rows.map((row) => String(row["region"])).toSorted(),
+      finalVersion,
+      extendedAfterInitial: extendedVersion - initialVersion,
+      finalAfterExtended: finalVersion - extendedVersion,
+      schemaCount,
+      dataFiles,
+    };
+  } finally {
+    await store.close();
+    await IcebergStore.destroy(directory);
+  }
+}
+
+/**
+ * JSON テーブルのパーティションを、エンジンと metadata の両方へ渡すことを確かめる
+ *
+ * 省略時は hour であり、day を指定した場合はエンジンも day のウィンドウで書き、
+ * metadata.json の partition spec も day になる。
+ */
+async function jsonPartitionScenario(): Promise<Record<string, unknown>> {
+  const directory = newDirectory("json-partition");
+  let valuePartitionError = "";
+  let mismatchError = "";
+  let reopenedCount = 0;
+  const store = await IcebergStore.open({
+    directory,
+    autoCommitIntervalMs: 0,
+    autoCompactMinSegments: 0,
+  });
+  let transform = "";
+  let partitionStartMs: number | undefined;
+  let dayAligned = false;
+  try {
+    const table = await store.jsonTable(JSON_TABLE, JSON_SCHEMA, { partition: "day" });
+    table.appendJson('{"time":"2026-12-01T00:00:00Z","status":200,"path":"/a"}');
+    table.appendJson('{"time":"2026-12-01T00:00:01Z","status":201,"path":"/b"}');
+    await store.commit();
+
+    const snapshot = await store.snapshot();
+    try {
+      const record = snapshot.records.get(JSON_TABLE);
+      if (record === undefined) {
+        throw new Error("JSON テーブルのカタログレコードが無い");
+      }
+      const specs = partitionSpecsOfMetadata(record.metadataBytes);
+      transform = specs?.[0]?.[0]?.transform ?? "";
+      const segment = snapshot.segments.find((entry) => entry.table === JSON_TABLE);
+      partitionStartMs = segment?.partitionStartMs;
+      dayAligned = partitionStartMs !== undefined && partitionStartMs % 86_400_000 === 0;
+    } finally {
+      await snapshot.close();
+    }
+    // 値 transform は JSON テーブルでは受け付けない
+    try {
+      await store.jsonTable("json_value_events", JSON_SCHEMA, {
+        partition: { column: "status", transform: "identity" },
+      });
+      valuePartitionError = "none";
+    } catch (error) {
+      valuePartitionError = errorMessage(error);
+    }
+  } finally {
+    await store.close();
+  }
+  // 同じ day の指定なら開き直せる。hour へ変えた指定は拒否する
+  const reopened = await IcebergStore.open({
+    directory,
+    autoCommitIntervalMs: 0,
+    autoCompactMinSegments: 0,
+  });
+  try {
+    await reopened.jsonTable(JSON_TABLE, JSON_SCHEMA, { partition: "day" });
+    const reopenedRows = await reopened.read(JSON_TABLE);
+    reopenedCount = reopenedRows.length;
+    try {
+      await reopened.jsonTable(JSON_TABLE, JSON_SCHEMA, { partition: "hour" });
+      mismatchError = "none";
+    } catch (error) {
+      mismatchError =
+        error instanceof PartitionSpecMismatchError
+          ? "PartitionSpecMismatchError"
+          : errorMessage(error);
+    }
+  } finally {
+    await reopened.close();
+    await IcebergStore.destroy(directory);
+  }
+  return {
+    transform,
+    partitionStartMs,
+    dayAligned,
+    valuePartitionError,
+    reopenedCount,
+    mismatchError,
+  };
+}
+
+/**
+ * 保持期間がパーティションの時間単位より短いテーブルを、公開 API が拒否することを確かめる
+ *
+ * IcebergStore はエンジンを retention: false で起動するため、この比較はストアが行う。
+ */
+async function retentionPartitionUnitScenario(): Promise<Record<string, unknown>> {
+  const shortDirectory = newDirectory("retention-short");
+  const errors: Record<string, string> = {};
+  const shortStore = await IcebergStore.open({
+    directory: shortDirectory,
+    retention: { maxAgeMs: 10 * 60_000 },
+    autoCommitIntervalMs: 0,
+    autoCompactMinSegments: 0,
+  });
+  try {
+    // 既定の hour は 1 時間であるため、10 分の保持期間では短すぎる
+    errors["default"] = await errorOfOperation(() => shortStore.table(BASIC_TABLE, BASIC_SCHEMA));
+    errors["hour"] = await errorOfOperation(() =>
+      shortStore.table(METRICS_TABLE, METRICS_SCHEMA, { partition: "hour" }),
+    );
+    errors["day"] = await errorOfOperation(() =>
+      shortStore.table("day_events", BASIC_SCHEMA, { partition: "day" }),
+    );
+    errors["json"] = await errorOfOperation(() => shortStore.jsonTable(JSON_TABLE, JSON_SCHEMA));
+  } finally {
+    await shortStore.close();
+    await IcebergStore.destroy(shortDirectory);
+  }
+
+  // 保持期間が時間単位と同じなら、hour のテーブルも JSON テーブルも作れる
+  const boundaryDirectory = newDirectory("retention-boundary");
+  let boundaryError = "";
+  let alterError = "";
+  const boundaryStore = await IcebergStore.open({
+    directory: boundaryDirectory,
+    retention: { maxAgeMs: 3_600_000 },
+    autoCommitIntervalMs: 0,
+    autoCompactMinSegments: 0,
+  });
+  try {
+    boundaryError = await errorOfOperation(() => boundaryStore.table(BASIC_TABLE, BASIC_SCHEMA));
+    // パーティションを day へ変える操作も、保持期間の検証を通す
+    alterError = await errorOfOperation(() => boundaryStore.alterPartition(BASIC_TABLE, "day"));
+  } finally {
+    await boundaryStore.close();
+    await IcebergStore.destroy(boundaryDirectory);
+  }
+  return { errors, boundaryError, alterError };
+}
+
+/** 処理を実行し、失敗した場合はエラーメッセージを返す。成功した場合は空文字列 */
+async function errorOfOperation(operation: () => Promise<unknown>): Promise<string> {
+  try {
+    await operation();
+    return "";
+  } catch (error) {
+    return errorMessage(error);
+  }
+}
+
 /** シナリオの一覧 */
 const SCENARIOS: readonly {
   readonly name: string;
@@ -4924,6 +5184,9 @@ const SCENARIOS: readonly {
   { name: "composite_partition", run: compositePartitionScenario },
   { name: "null_partition", run: nullPartitionScenario },
   { name: "partition_evolution", run: partitionEvolutionScenario },
+  { name: "empty_schema_evolution", run: emptySchemaEvolutionScenario },
+  { name: "json_partition", run: jsonPartitionScenario },
+  { name: "retention_partition_unit", run: retentionPartitionUnitScenario },
   { name: "large_events", run: largeEventsScenario },
   { name: "large_random", run: largeRandomScenario },
 ];
@@ -5081,6 +5344,574 @@ async function closeShared(): Promise<void> {
   await state.store.close();
 }
 
+/** 2 つのタブで共有する Iceberg ストアの状態 */
+interface SharedIcebergState {
+  readonly directory: string;
+  readonly catalogName: string;
+  readonly store: IcebergStore;
+  readonly table: Table<typeof BASIC_SCHEMA>;
+  count: number;
+}
+
+/** 2 つのタブで共有する Iceberg ストア */
+let sharedIceberg: SharedIcebergState | undefined;
+
+/**
+ * 共有の Iceberg ストアを開く
+ *
+ * タブごとに IcebergStore を開くが、エンジンは同じディレクトリを開いているタブで共有される。
+ */
+async function openIcebergShared(directory: string): Promise<void> {
+  if (sharedIceberg !== undefined) {
+    throw new Error("shared iceberg experiment is already open");
+  }
+  const catalogName = catalogNameOf(directory);
+  // ウィンドウの先頭に合わせ、2 つのタブが同じ時間パーティションへ書けるようにする
+  const store = await openIcebergStoreInternal(
+    {
+      directory,
+      catalogName,
+      autoCommitIntervalMs: 0,
+      autoCompactMinSegments: 0,
+      snapshotRetentionCount: 5,
+    },
+    { initialWallOffsetMs: -(Date.now() % 3_600_000) },
+  );
+  const table = await store.table(BASIC_TABLE, BASIC_SCHEMA);
+  sharedIceberg = { directory, catalogName, store, table, count: 0 };
+}
+
+/** 共有の Iceberg ストアに行を 1 つ追加する */
+function appendIcebergShared(): void {
+  if (sharedIceberg === undefined) {
+    throw new Error("shared iceberg experiment is not open");
+  }
+  const state = sharedIceberg;
+  state.count += 1;
+  state.table.append({ id: state.count, value: state.count, name: "shared" });
+}
+
+/** 共有の Iceberg ストアをコミットし、テーブルの新しい版を返す */
+async function commitIcebergShared(): Promise<number> {
+  if (sharedIceberg === undefined) {
+    throw new Error("shared iceberg experiment is not open");
+  }
+  await sharedIceberg.store.commit();
+  return currentVersionOf(sharedIceberg.store, BASIC_TABLE);
+}
+
+/** 共有の Iceberg ストアの partition spec を変え、新しい spec ID を返す */
+function alterIcebergShared(partition: PartitionSpec): Promise<number> {
+  if (sharedIceberg === undefined) {
+    throw new Error("shared iceberg experiment is not open");
+  }
+  return sharedIceberg.store.alterPartition(BASIC_TABLE, partition);
+}
+
+/** 共有の Iceberg ストアから読める行数を返す */
+async function readIcebergShared(): Promise<number> {
+  if (sharedIceberg === undefined) {
+    throw new Error("shared iceberg experiment is not open");
+  }
+  const rows = await sharedIceberg.store.read(BASIC_TABLE);
+  return rows.length;
+}
+
+/**
+ * 共有の Iceberg ストアのテーブルのスキーマを、末尾へカラムを追加して広げる
+ *
+ * 別のタブがカラムを追加し、そのカラムで spec を公開した状況を作るために使う。
+ * スキーマの変更は、次の commit で既存のファイルを書き直して公開する。
+ */
+async function extendIcebergSharedSchema(): Promise<void> {
+  if (sharedIceberg === undefined) {
+    throw new Error("shared iceberg experiment is not open");
+  }
+  await sharedIceberg.store.table(BASIC_TABLE, EXTENDED_SCHEMA);
+}
+
+/** 共有の Iceberg ストアで、指定した id 以下の行を削除する */
+function deleteIcebergShared(maxId: number): Promise<number> {
+  if (sharedIceberg === undefined) {
+    throw new Error("shared iceberg experiment is not open");
+  }
+  return sharedIceberg.store.deleteWhere(BASIC_TABLE, (row) => Number(row["id"]) <= maxId);
+}
+
+/** 共有の Iceberg ストアでコンパクションを 1 回実行する */
+function compactIcebergShared(): Promise<CompactionResult> {
+  if (sharedIceberg === undefined) {
+    throw new Error("shared iceberg experiment is not open");
+  }
+  return sharedIceberg.store.compact();
+}
+
+/**
+ * 共有の Iceberg ストアのカタログから、spec の状態とデータファイルのパスを読む
+ *
+ * 別のタブが公開した spec が、このタブの commit に取り込まれたかを確かめるために使う。
+ */
+async function icebergSpecState(): Promise<Record<string, unknown>> {
+  if (sharedIceberg === undefined) {
+    throw new Error("shared iceberg experiment is not open");
+  }
+  const catalog = await openCatalog(sharedIceberg.catalogName);
+  try {
+    const record = await catalog.load(BASIC_TABLE);
+    if (record === undefined) {
+      throw new Error("catalog record is missing");
+    }
+    return {
+      ...partitionMetadataStateOf(record),
+      dataPaths: record.dataFiles.map((file) => file.relativePath),
+    };
+  } finally {
+    catalog.close();
+  }
+}
+
+/** 共有の Iceberg ストアを閉じる */
+async function closeIcebergShared(): Promise<void> {
+  const state = sharedIceberg;
+  if (state === undefined) {
+    return;
+  }
+  sharedIceberg = undefined;
+  await state.store.close();
+}
+
+/**
+ * A→B→A と spec を戻したときに、現在の spec の変更が commit で公開されるかを確かめる
+ *
+ * 履歴の長さが同じまま現在の spec だけが戻るため、カタログの現在の spec を優先すると、
+ * メモリ上の現在の spec が commit で公開されず、metadata.json の default-spec-id と、
+ * エンジンが新しい行に使う spec が食い違う。
+ */
+async function partitionSwitchRoundTrip(directory: string): Promise<Record<string, unknown>> {
+  const catalogName = catalogNameOf(directory);
+  const tableName = "switch_events";
+  const options = {
+    directory,
+    catalogName,
+    autoCommitIntervalMs: 0,
+    autoCompactMinSegments: 0,
+  } as const;
+  const store = await IcebergStore.open(options);
+  let published: Record<string, unknown>;
+  try {
+    const table = await store.table(tableName, BASIC_SCHEMA);
+    table.append({ id: 1, value: 1, name: "a" });
+    await store.commit();
+    // A (hour) → B (identity) へ変えて公開し、履歴の長さを 2 にする
+    await store.alterPartition(tableName, { column: "name", transform: "identity" });
+    table.append({ id: 2, value: 2, name: "b" });
+    await store.commit();
+    // B → A へ戻す。履歴の長さは変わらず、現在の spec だけが変わる
+    const specId = await store.alterPartition(tableName, { transform: "hour" });
+    table.append({ id: 3, value: 3, name: "c" });
+    await store.commit();
+    const catalog = await openCatalog(catalogName);
+    try {
+      const record = await catalog.load(tableName);
+      if (record === undefined) {
+        throw new Error("catalog record is missing");
+      }
+      published = {
+        returnedSpecId: specId,
+        ...partitionMetadataStateOf(record),
+        dataPaths: record.dataFiles.map((file) => file.relativePath),
+      };
+    } finally {
+      catalog.close();
+    }
+  } finally {
+    await store.close();
+  }
+
+  // 開き直しても、公開した現在の spec のまま読める
+  const reopened = await IcebergStore.open(options);
+  try {
+    await reopened.table(tableName, BASIC_SCHEMA);
+    const rows = await reopened.read(tableName);
+    const snapshot = await reopened.snapshot();
+    try {
+      const record = snapshot.records.get(tableName);
+      if (record === undefined) {
+        throw new Error("catalog record is missing");
+      }
+      return {
+        ...published,
+        reopened: partitionMetadataStateOf(record),
+        count: rows.length,
+      };
+    } finally {
+      await snapshot.close();
+    }
+  } finally {
+    await reopened.close();
+    await IcebergStore.destroy(directory, catalogName);
+  }
+}
+
+/**
+ * 複数パーティションのうち 1 つだけを書き換えたときに、コンパクションが公開できるかを
+ * 確かめる
+ *
+ * カタログの新しい版には、書き換えた出力と、書き換えていない before のセグメントが
+ * 混ざる。before と after の両方のセグメントを取得できるようにしないと、書き換えて
+ * いないセグメントを公開するときに unknown segment で失敗する。
+ */
+async function multiPartitionCompact(directory: string): Promise<Record<string, unknown>> {
+  const hourMs = 3_600_000;
+  const tableName = "compact_events";
+  // ウィンドウの先頭に合わせ、時間パーティションがテストの途中で切り替わらないようにする
+  const store = await openIcebergStoreInternal(
+    {
+      directory,
+      catalogName: catalogNameOf(directory),
+      autoCommitIntervalMs: 0,
+      autoCompactMinSegments: 0,
+    },
+    { initialWallOffsetMs: -(Date.now() % hourMs) },
+  );
+  try {
+    const table = await store.table(tableName, BASIC_SCHEMA);
+    // 1 つ目の時間パーティションに、commit を挟んで 2 つのセグメントを作る
+    table.append({ id: 1, value: 1, name: "a" });
+    await store.commit();
+    table.append({ id: 2, value: 2, name: "b" });
+    await store.commit();
+    // 時計を 1 時間進め、2 つ目の時間パーティションに 1 つのセグメントを作る
+    await storeInternalOperations(store).advanceClock(hourMs);
+    table.append({ id: 3, value: 3, name: "c" });
+    await store.commit();
+
+    const before = await store.snapshot();
+    let beforeSegments: number;
+    let beforePartitions: number;
+    try {
+      const segments = before.segments.filter((segment) => segment.table === tableName);
+      beforeSegments = segments.length;
+      beforePartitions = new Set(segments.map((segment) => segment.partitionStartMs)).size;
+    } finally {
+      await before.close();
+    }
+    const result = await store.compact();
+    const rows = await store.read(tableName);
+    const snapshot = await store.snapshot();
+    try {
+      const record = snapshot.records.get(tableName);
+      return {
+        beforeSegments,
+        beforePartitions,
+        compacted: result.compacted,
+        replaced: result.replaced,
+        count: rows.length,
+        dataFiles: record?.dataFiles.length ?? -1,
+      };
+    } finally {
+      await snapshot.close();
+    }
+  } finally {
+    await store.close();
+    await IcebergStore.destroy(directory, catalogNameOf(directory));
+  }
+}
+
+/**
+ * 0 ファイルのテーブルでスキーマを広げ、コンパクションを挟んでも、次の commit が
+ * スキーマの変更を公開できるかを確かめる
+ *
+ * 0 ファイルのテーブルは、コンパクションでは公開する版を作らない。そこでスキーマの
+ * 変更を完了してしまうと、次の commit が古いスキーマの metadata.json に対して新しい
+ * スキーマを append しようとして、恒久的に失敗する。
+ */
+async function schemaExtensionAfterCompact(directory: string): Promise<Record<string, unknown>> {
+  const hourMs = 3_600_000;
+  const catalogName = catalogNameOf(directory);
+  const tableName = "schema_after_compact";
+  const store = await openIcebergStoreInternal(
+    {
+      directory,
+      catalogName,
+      autoCommitIntervalMs: 0,
+      autoCompactMinSegments: 0,
+      retention: { maxAgeMs: hourMs },
+    },
+    { initialWallOffsetMs: -(Date.now() % hourMs) },
+  );
+  try {
+    const table = await store.table(tableName, BASIC_SCHEMA);
+    table.append({ id: 1, value: 1, name: "a" });
+    await store.commit();
+    // 実時間を待たず、期限切れにしてデータファイルを 0 にする
+    await storeInternalOperations(store).advanceClock(2 * hourMs);
+    await store.commit();
+    const expired = await store.snapshot();
+    let filesAfterExpiry: number;
+    try {
+      filesAfterExpiry = expired.records.get(tableName)?.dataFiles.length ?? -1;
+    } finally {
+      await expired.close();
+    }
+    // 0 ファイルのテーブルのスキーマを広げる。まだ公開しない
+    const extended = await store.table(tableName, { ...BASIC_SCHEMA, note: "string?" });
+    // 公開する版を作らないコンパクションで、スキーマの変更を完了してはならない
+    const compacted = await store.compact();
+    extended.append({ id: 2, value: 2, name: "b", note: "x" });
+    let commitError = "none";
+    try {
+      await store.commit();
+    } catch (error) {
+      commitError = errorMessage(error);
+    }
+    const rows = await store.read(tableName);
+    const snapshot = await store.snapshot();
+    try {
+      const record = snapshot.records.get(tableName);
+      if (record === undefined) {
+        throw new Error("catalog record is missing");
+      }
+      return {
+        filesAfterExpiry,
+        compacted: compacted.compacted,
+        commitError,
+        count: rows.length,
+        ...partitionMetadataStateOf(record),
+        userFields: userFieldsOfMetadata(record.metadataBytes)?.map((field) => field.name) ?? [],
+      };
+    } finally {
+      await snapshot.close();
+    }
+  } finally {
+    await store.close();
+    await IcebergStore.destroy(directory, catalogName);
+  }
+}
+
+/**
+ * スキーマを広げた commit の直後にコンパクションする
+ *
+ * commit の書き換えは、カタログの過去の版が参照するファイルを読めるように、元のセグメントを
+ * エンジンの確定済みの一覧に残す。その入力をコンパクションの候補に残すと、行リネージを
+ * 持たない入力を書き直そうとして、コンパクションが中断する。
+ */
+async function schemaExtensionThenCompaction(directory: string): Promise<Record<string, unknown>> {
+  const catalogName = catalogNameOf(directory);
+  const tableName = "schema_compact_events";
+  const store = await IcebergStore.open({
+    directory,
+    catalogName,
+    autoCommitIntervalMs: 0,
+    autoCompactMinSegments: 0,
+    snapshotRetentionCount: 5,
+  });
+  try {
+    const table = await store.table(tableName, BASIC_SCHEMA);
+    table.append({ id: 1, value: 1, name: "a" });
+    await store.commit();
+    // カラムを足して commit する。既存のファイルは新しいスキーマで書き直して公開する
+    const extended = await store.table(tableName, EXTENDED_SCHEMA);
+    extended.append({ id: 2, value: 2, name: "b", note: "x" });
+    let commitError = "none";
+    try {
+      await store.commit();
+    } catch (error) {
+      commitError = errorMessage(error);
+    }
+    // 書き換えの入力を候補に残したままコンパクションすると、中断して reject する
+    let compactError = "none";
+    let compacted = -1;
+    let replaced = -1;
+    try {
+      const result = await store.compact();
+      ({ compacted, replaced } = result);
+    } catch (error) {
+      compactError = errorMessage(error);
+    }
+    let readError = "none";
+    let count = -1;
+    try {
+      const rows = await store.read(tableName);
+      count = rows.length;
+    } catch (error) {
+      readError = errorMessage(error);
+    }
+    const snapshot = await store.snapshot();
+    try {
+      const record = snapshot.records.get(tableName);
+      if (record === undefined) {
+        throw new Error("catalog record is missing");
+      }
+      return {
+        commitError,
+        compactError,
+        compacted,
+        replaced,
+        readError,
+        count,
+        ...partitionMetadataStateOf(record),
+        dataFiles: record.dataFiles.length,
+      };
+    } finally {
+      await snapshot.close();
+    }
+  } finally {
+    await store.close();
+    await IcebergStore.destroy(directory, catalogName);
+  }
+}
+
+/**
+ * コンパクションの公開に失敗しても、先に公開したスキーマの書き換えの出力を削除しない
+ *
+ * カタログの記録を壊すと、コンパクションの版を組み立てる途中で失敗する。スキーマを広げた
+ * テーブルの書き換えはコンパクションの前に公開済みである。その出力まで退役させると、現行の
+ * metadata.json が参照する Parquet が確定済みの一覧から外れ、行が読めなくなる。
+ */
+async function compactionPublishFailure(directory: string): Promise<Record<string, unknown>> {
+  const catalogName = catalogNameOf(directory);
+  const tableName = "failure_events";
+  const otherTable = "failure_other_events";
+  const store = await IcebergStore.open({
+    directory,
+    catalogName,
+    autoCommitIntervalMs: 0,
+    autoCompactMinSegments: 0,
+    snapshotRetentionCount: 5,
+  });
+  // カタログの記録を壊すために、ストアとは別の接続を使う
+  const catalog = await openCatalog(catalogName);
+  let otherRecord: CatalogRecord | undefined;
+  try {
+    const table = await store.table(tableName, BASIC_SCHEMA);
+    table.append({ id: 1, value: 1, name: "a" });
+    await store.commit();
+    // 同じ時間パーティションに、コンパクションの対象になるセグメントを 2 つ作る
+    const other = await store.table(otherTable, BASIC_SCHEMA);
+    other.append({ id: 1, value: 1, name: "x" });
+    await store.commit();
+    other.append({ id: 2, value: 2, name: "y" });
+    await store.commit();
+    // まだ公開しないスキーマの変更を積む。コンパクションが先に書き換えを公開する
+    await store.table(tableName, EXTENDED_SCHEMA);
+    // 別のテーブルのカタログの記録を壊し、コンパクションの公開だけを失敗させる
+    otherRecord = await catalog.load(otherTable);
+    if (otherRecord === undefined) {
+      throw new Error("catalog record is missing");
+    }
+    await catalog.publishMaintenance(
+      [{ ...otherRecord, manifestsJson: "{not a manifest list" }],
+      new Map(),
+      new Set(),
+    );
+    let compactError = "none";
+    try {
+      await store.compact();
+    } catch (error) {
+      compactError = errorMessage(error);
+    }
+    // スキーマを広げたテーブルの行は、公開済みの書き換えの出力から読めなければならない
+    let readError = "none";
+    let count = -1;
+    try {
+      const rows = await store.read(tableName);
+      count = rows.length;
+    } catch (error) {
+      readError = errorMessage(error);
+    }
+    const snapshot = await store.snapshot();
+    let currentPaths: string[] = [];
+    try {
+      const record = snapshot.records.get(tableName);
+      if (record === undefined) {
+        throw new Error("catalog record is missing");
+      }
+      currentPaths = record.dataFiles.map((file) => file.relativePath);
+    } finally {
+      await snapshot.close();
+    }
+    // 現行の metadata.json が参照する Parquet を、削除待ちに載せていない
+    const retired = new Set(await catalog.retiredFiles());
+    const retiredCurrentFiles = currentPaths.filter((path) => retired.has(path));
+    // 壊した記録を戻し、どちらのテーブルも読み続けられることを確かめる
+    await catalog.publishMaintenance([otherRecord], new Map(), new Set());
+    await store.commit();
+    const restoredRows = await store.read(tableName);
+    const restoredOtherRows = await store.read(otherTable);
+    return {
+      compactError,
+      readError,
+      count,
+      currentPaths,
+      retiredCurrentFiles,
+      afterRestoreCount: restoredRows.length,
+      afterRestoreOtherCount: restoredOtherRows.length,
+    };
+  } finally {
+    catalog.close();
+    await store.close();
+    await IcebergStore.destroy(directory, catalogName);
+  }
+}
+
+/**
+ * スキーマを広げた commit の後にストアを開き直し、コンパクションできるかを確かめる
+ *
+ * 開き直すと、エンジンは保存されているファイルから入力と出力の両方を一覧へ戻す。
+ * カタログの現在の版が持つ来歴だけで書き直すと、来歴の無い入力を候補にしてしまい、
+ * 開き直すたびにコンパクションが中断する。
+ */
+async function schemaExtensionReopenCompaction(
+  directory: string,
+): Promise<Record<string, unknown>> {
+  const catalogName = catalogNameOf(directory);
+  const tableName = "reopen_compact_events";
+  const options = {
+    directory,
+    catalogName,
+    autoCommitIntervalMs: 0,
+    autoCompactMinSegments: 0,
+    snapshotRetentionCount: 5,
+  } as const;
+  const store = await IcebergStore.open(options);
+  try {
+    const table = await store.table(tableName, BASIC_SCHEMA);
+    table.append({ id: 1, value: 1, name: "a" });
+    await store.commit();
+    const extended = await store.table(tableName, EXTENDED_SCHEMA);
+    extended.append({ id: 2, value: 2, name: "b", note: "x" });
+    await store.commit();
+  } finally {
+    await store.close();
+  }
+  const reopened = await IcebergStore.open(options);
+  try {
+    await reopened.table(tableName, EXTENDED_SCHEMA);
+    let firstError = "none";
+    let first = -1;
+    try {
+      const result = await reopened.compact();
+      first = result.compacted;
+    } catch (error) {
+      firstError = errorMessage(error);
+    }
+    let secondError = "none";
+    let second = -1;
+    try {
+      const result = await reopened.compact();
+      second = result.compacted;
+    } catch (error) {
+      secondError = errorMessage(error);
+    }
+    const rows = await reopened.read(tableName);
+    return { firstError, first, secondError, second, count: rows.length };
+  } finally {
+    await reopened.close();
+    await IcebergStore.destroy(directory, catalogName);
+  }
+}
+
 declare global {
   interface Window {
     icebergExperiment: {
@@ -5091,6 +5922,22 @@ declare global {
       publishShared: () => Promise<Record<string, unknown>>;
       queryShared: () => Promise<Record<string, unknown>>;
       closeShared: () => Promise<void>;
+      openIcebergShared: (directory: string) => Promise<void>;
+      appendIcebergShared: () => void;
+      commitIcebergShared: () => Promise<number>;
+      alterIcebergShared: (partition: PartitionSpec) => Promise<number>;
+      readIcebergShared: () => Promise<number>;
+      extendIcebergSharedSchema: () => Promise<void>;
+      deleteIcebergShared: (maxId: number) => Promise<number>;
+      compactIcebergShared: () => Promise<CompactionResult>;
+      icebergSpecState: () => Promise<Record<string, unknown>>;
+      closeIcebergShared: () => Promise<void>;
+      partitionSwitchRoundTrip: (directory: string) => Promise<Record<string, unknown>>;
+      multiPartitionCompact: (directory: string) => Promise<Record<string, unknown>>;
+      schemaExtensionAfterCompact: (directory: string) => Promise<Record<string, unknown>>;
+      schemaExtensionThenCompaction: (directory: string) => Promise<Record<string, unknown>>;
+      compactionPublishFailure: (directory: string) => Promise<Record<string, unknown>>;
+      schemaExtensionReopenCompaction: (directory: string) => Promise<Record<string, unknown>>;
     };
   }
 }
@@ -5103,6 +5950,22 @@ window.icebergExperiment = {
   publishShared,
   queryShared,
   closeShared,
+  openIcebergShared,
+  appendIcebergShared,
+  commitIcebergShared,
+  alterIcebergShared,
+  readIcebergShared,
+  extendIcebergSharedSchema,
+  deleteIcebergShared,
+  compactIcebergShared,
+  icebergSpecState,
+  closeIcebergShared,
+  partitionSwitchRoundTrip,
+  multiPartitionCompact,
+  schemaExtensionAfterCompact,
+  schemaExtensionThenCompaction,
+  compactionPublishFailure,
+  schemaExtensionReopenCompaction,
 };
 
 /** 値がオブジェクトかどうかを返す */

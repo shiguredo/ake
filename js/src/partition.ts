@@ -270,62 +270,19 @@ export function normalizePartitionHistory(
   };
 }
 
+/** partition spec に書く、パーティションのフィールド名の接頭辞 */
+const PARTITION_FIELD_NAME_PREFIX = "_ake_partition_";
+
 /**
  * partition spec に書くパーティションのフィールド名を返す
  *
- * identity transform はソースのカラム名をそのまま使い、ほかの値 transform はカラム名に
- * transform を表す接尾辞を付ける。Rust 側の `PartitionTransform::partition_field_name` と
- * 同じ規則である。
+ * 名前は field ID だけで決まり、`_ake_partition_<field-id>` になる。Avro の識別子規則
+ * (`[A-Za-z_][A-Za-z0-9_]*`) を満たさないユーザーのカラム名 (非 ASCII やハイフンを含む名前)
+ * を manifest に書かないためである。field ID はテーブル全体で一意なので、名前も一意になる。
+ * Rust 側の `partition_field_name` と同じ規則である。
  */
-export function partitionFieldName(partition: PartitionDefinition): string {
-  const { column } = partition;
-  if (column === undefined) {
-    return "";
-  }
-  if (partition.transform === "identity") {
-    return column;
-  }
-  if (partition.transform === "void") {
-    return `${column}_void`;
-  }
-  const match = TRANSFORM_PARAMETER_PATTERN.exec(partition.transform);
-  if (match?.groups?.["transform"] === "bucket") {
-    return `${column}_bucket`;
-  }
-  return column;
-}
-
-/**
- * partition spec に書く、パーティションのフィールド名の並びを返す
- *
- * 名前は partition spec の中で一意にする。重複した場合は transform の名前を付け、それでも
- * 重複する場合はフィールドの位置を付ける。Rust 側の `PartitionSpec::new` と同じ規則である。
- */
-export function partitionFieldNames(partition: readonly PartitionDefinition[]): readonly string[] {
-  const used = new Set<string>();
-  const names: string[] = [];
-  for (const field of partition) {
-    const base = partitionFieldName(field);
-    let name = base;
-    if (used.has(name)) {
-      name = `${base}_${transformSuffix(field.transform)}`;
-      if (used.has(name)) {
-        let index = 2;
-        while (used.has(`${base}_${index}`)) {
-          index += 1;
-        }
-        name = `${base}_${index}`;
-      }
-    }
-    used.add(name);
-    names.push(name);
-  }
-  return names;
-}
-
-/** transform の名前を、Avro のフィールド名に使える形にしたものを返す */
-function transformSuffix(transform: PartitionTransform): string {
-  return transform.replace("[", "_").replace("]", "");
+export function partitionFieldName(fieldId: number): string {
+  return `${PARTITION_FIELD_NAME_PREFIX}${fieldId}`;
 }
 
 /** 2 つのパーティションの指定が同じかどうかを返す */

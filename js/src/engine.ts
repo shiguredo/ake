@@ -3,6 +3,7 @@
 // エンジン (Wasm) 自身は I/O を行わない。このファイルがエンジンとストレージをつなぐ。
 
 import type { JsonColumnDefinition } from "./json_types.ts";
+import type { PartitionHistory } from "./partition.ts";
 import type { FieldDefinition, PartitionDefinition, PartitionSpec } from "./schema.ts";
 import type { StorageBackend } from "./storage/backend.ts";
 import { AkeEngine } from "./wasm.ts";
@@ -207,7 +208,10 @@ export class EngineRunner {
     );
   }
 
-  /** テーブルの partition spec を変更し、新しい spec ID を返す */
+  /**
+   * テーブルの partition spec を変更し、履歴に同じ spec が無ければ末尾へ追加し、あれば
+   * その spec へ切り替えて、現在の spec の ID を返す
+   */
   alterPartition(name: string, partition: readonly PartitionDefinition[]): number {
     this.#ensureUsable();
     const tableId = this.#tables.get(name);
@@ -217,6 +221,21 @@ export class EngineRunner {
     const specId = this.#engine.alterPartition(tableId, partition);
     this.#schedule();
     return specId;
+  }
+
+  /**
+   * テーブルの partition spec の履歴と、現在の spec ID を返す
+   *
+   * エンジンはタブ間で共有されるため、カタログを更新する側は、spec を変更する前に
+   * この履歴と、自分が記録している履歴を照合する。
+   */
+  partitionSpecs(name: string): PartitionHistory {
+    this.#ensureUsable();
+    const tableId = this.#tables.get(name);
+    if (tableId === undefined) {
+      throw new RangeError(`unknown table: name=${name}`);
+    }
+    return this.#engine.partitionSpecs(tableId);
   }
 
   /** テーブルのスキーマを、末尾へのカラム追加で広げる */
@@ -252,9 +271,13 @@ export class EngineRunner {
     columns: readonly JsonColumnDefinition[],
     payload: string,
     shredded: readonly string[],
+    partition: readonly PartitionDefinition[],
   ): void {
     this.#ensureUsable();
-    this.#tables.set(name, this.#engine.createJsonTable(name, columns, payload, shredded));
+    this.#tables.set(
+      name,
+      this.#engine.createJsonTable(name, columns, payload, shredded, partition),
+    );
   }
 
   /**

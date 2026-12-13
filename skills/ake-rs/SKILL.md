@@ -212,14 +212,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 | --- | --- |
 | `new(config) -> Result<Engine, Error>` | エンジンを作る。設定が不正な場合はエラーを返す |
 | `new_keeping_superseded_segments(config) -> Result<Engine, Error>` | 起動時の復旧で、置き換え済みのセグメントを削除せずに残すエンジンを作る。過去のスナップショットが参照するファイルを、復旧の時点では削除できない呼び出し側が使う |
-| `create_table(name, schema) -> Result<TableId, Error>` | テーブルを作る。保持期間は `EngineConfig::retention` で指定する |
+| `create_table(name, schema) -> Result<TableId, Error>` | テーブルを作る。パーティションは `hour` の 1 つだけになる。保持期間は `EngineConfig::retention` で指定する |
+| `create_table_with_partition(name, schema, partition) -> Result<TableId, Error>` | 1 つの partition spec を持つテーブルを作る |
+| `create_table_with_partitions(name, schema, partitions) -> Result<TableId, Error>` | partition spec の履歴を持つテーブルを作る。既存のストアを開き直すときに、カタログに記録した履歴を渡す。復旧で見つけたセグメントの spec ID と履歴を照合する |
+| `alter_table(table, schema) -> Result<(), Error>` | テーブルのスキーマを、末尾へのカラム追加で広げる。開いているセグメントは先に確定する |
+| `alter_partition(table, partition) -> Result<u32, Error>` | partition spec を履歴の末尾へ追加し、現在の spec にして、その ID を返す。履歴に同じ spec があれば追加せずに切り替える。開いているセグメントは先に確定する |
 | `append(table, &batch, monotonic_ms) -> Result<(), Error>` | 単調時計の値を添えて行を追加する。エラーを返した場合、バッチは取り込まれていない |
+| `append_to_partition(table, partition_start_ms, &batch) -> Result<(), Error>` | 追記先の時間パーティションを明示して行を追加する。値 transform だけの spec のテーブルでは使えない |
 | `append_owned(table, batch, monotonic_ms) -> Result<(), Error>` | バッチの所有権を受け取って行を追加する。意味とエラーは `append` と同じだが、エラーを返したときはバッチを失う |
 | `commit() -> Result<CommitId, Error>` | それまでに追加した行の確定を依頼する |
 | `compact() -> Result<bool, Error>` | コンパクションを始める。進行中のコンパクションがある場合と、まとめられるセグメントがない場合は `false` を返す。復旧が完了していない場合は `Error::NotReady` を返す |
 | `rewrite() -> Result<bool, Error>` | 小さなセグメントをまとめて書き直すが、元のセグメントは削除しない。カタログを新しいスナップショットへ切り替えるまで、元のスナップショットを読める状態に保つ |
 | `rewrite_tables(tables) -> Result<bool, Error>` | 指定したテーブルのセグメントだけを書き直す。それ以外は `rewrite` と同じである |
 | `rewrite_tables_with_lineage(tables, lineage) -> Result<bool, Error>` | 行リネージを保ちながら、指定したテーブルのセグメントを書き直す |
+| `rewrite_segments_with_schema(table, paths, schema, lineage, defaults) -> Result<bool, Error>` | 指定したセグメントを、末尾へカラムを追加したスキーマで書き直す。追加したカラムは NULL で埋める。元のセグメントは公開まで一覧に残す |
 | `remove_sealed(paths) -> Result<usize, Error>` | 指定したパスを確定済みの一覧から外す。ファイルは削除しない |
 | `finalize(paths) -> Result<usize, Error>` | `rewrite` で残した元のセグメントを、一覧から外して削除を依頼する |
 | `is_compacting() -> bool` | コンパクションが進行中かどうかを返す |
@@ -227,6 +233,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 | `poll_action() -> Option<Action>` | 実行すべき I/O 操作を 1 つ取り出す |
 | `poll_notification() -> Option<Notification>` | 通知を 1 つ取り出す |
 | `segments() -> &[SegmentInfo]` | 確定済みのセグメントの一覧を返す |
+| `table_schema(table) -> Result<&Schema, Error>` | テーブルのスキーマを返す。partition spec のソースのカラム名を解決するために使う |
+| `partition_specs(table) -> Result<&PartitionSpecs, Error>` | テーブルの partition spec の履歴と、現在の spec ID を返す。エンジンを共有する利用者が、spec を変更する前に、記録している履歴と照合するために使う |
+| `startup_expiry_candidates() -> StartupExpiryCandidates` | 起動した実時刻の上で期限切れに見えるパーティションの概要を返す。テーブルを登録した分を数える |
 | `pending_io_bytes() -> u64` | 完了していない書き込みのバイト数を返す |
 
 ### Action
@@ -262,8 +271,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 | Notification | 内容 |
 | --- | --- |
 | `Ready { deleted_incomplete_segments, deleted_superseded_segments }` | 起動時の復旧が完了した。削除を依頼した、不完全なセグメントと置き換え済みのセグメントの数を持つ |
-| `PartitionDropped { table, partition_start_ms, segments, bytes }` | 期限切れのパーティションをドロップした |
-| `PartitionDropFailed { table, partition_start_ms, segments, bytes }` | ドロップに失敗した。次の `Event::Tick` 以降に再試行する |
+| `PartitionDropped { table, partition_start_ms, partition_end_ms, segments, bytes }` | 期限切れのパーティションをドロップした。`partition_end_ms` は次のウィンドウの開始時刻である |
+| `PartitionDropFailed { table, partition_start_ms, partition_end_ms, segments, bytes }` | ドロップに失敗した。次の `Event::Tick` 以降に再試行する |
 | `RecoveryFailed { reason }` | 起動時の復旧に失敗した。`reason` は `RecoveryFailure` である。このエンジンは利用できない |
 | `SegmentSealed { segment }` | セグメントを確定済みとして公開した |
 | `SegmentFailed { table, path, lost_rows }` | I/O の失敗によりセグメントを破棄した。このセグメントに追加した行は、すべて失われる |
@@ -328,7 +337,7 @@ let mut engine = Engine::new(config)?;
 - ストア全体の保持期間は `max_age_ms` で指定する。`None` の場合は、ストア全体としてはドロップしない
 - テーブルごとの保持期間は `table_max_age_ms` で指定する。ここにないテーブルは、ストア全体の保持期間を使う
 - テーブルごとの保持期間は、パーティションの幅以上であり、ストア全体の保持期間がある場合はそれ以下でなければならない。ストア全体の設定がない場合は上限がない
-- 起動時に、保持期間がパーティションの幅未満なら `RetentionShorterThanPartition`、テーブルごとの期間がストア全体の期間を超えていれば `TableRetentionExceedsStore`、保持期間を指定したテーブル名が不正なら `InvalidName` を返す
+- 起動時に、テーブルごとの期間がストア全体の期間を超えていれば `TableRetentionExceedsStore`、保持期間を指定したテーブル名が不正なら `InvalidName` を返す。保持期間がテーブルの時間 transform の幅未満なら、テーブルの作成と復旧のときに `RetentionShorterThanPartitionUnit` を返す
 - 設定は保存しない。エンジンを作るたびに指定する
 - 判定
   - ロジカルウォールは、起動時の実時刻に、起動後に単調時計が進んだ分を加えた値である。起動後に実時刻が変わっても反映しない
@@ -597,17 +606,25 @@ tables/<テーブル名>/p/<epoch_ms>/000002-000005.parquet  連番 2 から 5 �
 | `ake::error::Error` | 内容 |
 | --- | --- |
 | `InvalidName` | テーブル名として使えない名前である |
-| `InvalidPartitionMs` | パーティションの幅として使えない値である |
-| `RetentionShorterThanPartition` | リテンションの期間がパーティションの幅より短い |
+| `RetentionShorterThanPartitionUnit` | 保持期間が、テーブルの時間 transform のウィンドウの幅より短い |
 | `TableRetentionExceedsStore` | テーブルごとのリテンションが、ストア全体のリテンションより長い |
 | `ReservedColumnName` | 予約されたカラム名を使っている |
 | `DuplicateTable` | 同じ名前のテーブルが既にある |
 | `UnknownTable` | 存在しないテーブルを指定した |
+| `SchemaChangeNotAppendOnly` | 既存のカラムを変更・削除するスキーマ変更である |
 | `NotReady` | 起動時の復旧が完了していない、または復旧に失敗している |
 | `CompactionInProgress` | コンパクションが進行中のため、セグメントを一覧から外せない。完了を待ってから、もう一度呼ぶ |
 | `MonotonicTimeWentBackwards` | 単調時計が、前に受け付けた値より小さかった。状態は変化しない |
 | `Backpressure` | 完了していない書き込みが上限を超えているため、行を追加できない |
 | `SequenceExhausted` | セグメントの連番を使い切ったため、新しいセグメントを開けない |
+| `UnalignedPartition` | 追記先に指定したパーティションの開始時刻が、時間 transform のウィンドウに整列していない |
+| `PartitionBeingDropped` | 期限切れで削除待ちのパーティションへ行を追加しようとした |
+| `InvalidPartitionSpec` | パーティションの指定が正しくない |
+| `UnknownPartitionSource` | 値 transform のソースのカラムの位置がスキーマの範囲を超えている |
+| `PartitionSourceNotInt64` | bucket / void のソースのカラムが Int64 ではない |
+| `PartitionSourceNotIdentityType` | identity transform のソースのカラムが Int64 でも String でもない |
+| `ExplicitPartitionNotSupported` | 値 transform のテーブルに、追記先の時間パーティションを明示した |
+| `PartitionKindMismatch` | 復旧で見つけたセグメントのパーティションの種類が、テーブルの spec と違う |
 | `UnknownOperation` | 依頼していない、または既に結果を受け取った I/O 操作の結果を通知された |
 | `UnexpectedEvent` | I/O 操作の種類に合わない形式で結果を通知された |
 | `InvalidJson` | JSON として解釈できない |
@@ -617,6 +634,7 @@ tables/<テーブル名>/p/<epoch_ms>/000002-000005.parquet  連番 2 から 5 �
 | `JsonValueMissing` | NULL を許容しないカラムへ写す値が、JSON にない、または `null` である |
 | `JsonTypeMismatch` | JSON の値の種類が、写す先のカラムのデータ型に合わない |
 | `InvalidJsonTimestamp` | JSON の値を時刻として解釈できない |
+| `InvalidJsonShredding` | JSON の Shredding の指定が正しくない |
 | `Parquet` | セグメントのエンコード、JSON からのスキーマ構築、Variant のエンコードに失敗した |
 
 `ake::parquet::error::Error` は次の variant を持つ。

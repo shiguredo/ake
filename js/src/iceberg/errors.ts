@@ -56,3 +56,23 @@ export class PartitionSpecMismatchError extends Error {
     this.name = "PartitionSpecMismatchError";
   }
 }
+
+/** 保持期間が、テーブルの partition spec の時間 transform のウィンドウの幅より短い */
+export class RetentionShorterThanPartitionUnitError extends Error {
+  /** テーブルの名前 */
+  readonly table: string;
+  /** テーブルの保持期間 (ミリ秒) */
+  readonly maxAgeMs: number;
+  /** 時間 transform のウィンドウの幅 (ミリ秒) */
+  readonly unitMs: number;
+
+  constructor(table: string, maxAgeMs: number, unitMs: number) {
+    super(
+      `retention is shorter than the partition unit: table=${table}, maxAgeMs=${maxAgeMs}, unitMs=${unitMs}`,
+    );
+    this.name = "RetentionShorterThanPartitionUnitError";
+    this.table = table;
+    this.maxAgeMs = maxAgeMs;
+    this.unitMs = unitMs;
+  }
+}

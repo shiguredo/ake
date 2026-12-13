@@ -181,6 +181,55 @@ fn altering_to_the_current_spec_does_nothing() {
     );
 }
 
+/// 元の spec に戻すときは、履歴へ同じ spec を追加せず、現在の spec だけを切り替える。
+#[test]
+fn altering_back_to_an_existing_spec_switches_the_current_spec() {
+    let (mut engine, mut storage) = ready_engine(EngineConfig::new());
+    let table = engine
+        .create_table_with_partition("events", schema(), hourly())
+        .expect("テーブルを作れる");
+    // spec 0 (hourly) → spec 1 (by_label) → spec 0 (hourly) と変える
+    engine
+        .append(table, &batch(&["first"]), 0)
+        .expect("追加できる");
+    assert_eq!(
+        engine
+            .alter_partition(table, by_label())
+            .expect("spec を変えられる"),
+        1
+    );
+    engine
+        .append(table, &batch(&["a"]), 1_000)
+        .expect("追加できる");
+    let spec_id = engine
+        .alter_partition(table, hourly())
+        .expect("元の spec へ戻せる");
+    assert_eq!(spec_id, 0, "履歴にある spec を追加してしまった");
+    // 旧 spec の開いていたセグメントは確定し、以降の追加は spec 0 のパスへ書く
+    storage.run(&mut engine);
+    notifications(&mut engine);
+    engine
+        .append(table, &batch(&["second"]), 2_000)
+        .expect("追加できる");
+    let commit = engine.commit().expect("コミットできる");
+    storage.run(&mut engine);
+    let published = notifications(&mut engine);
+    assert!(published.contains(&Notification::CommitCompleted { commit }));
+    assert_eq!(
+        sealed_paths(&published),
+        vec!["tables/events/p/0/000001.parquet".to_string()],
+        "元の spec のパスへ書き戻していない: spec_id={spec_id}"
+    );
+    // 履歴は 2 つのままであり、spec 0 のパスが使われている
+    assert!(
+        engine
+            .segments()
+            .iter()
+            .all(|segment| segment.partition.spec_id() != 2),
+        "spec 2 のパスを作ってしまった"
+    );
+}
+
 /// 再起動しても、spec の履歴と作成時の spec ID をパスから復元できる。
 #[test]
 fn recovery_restores_the_spec_history_and_continues_sequences_per_spec() {

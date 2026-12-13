@@ -179,8 +179,52 @@ test("String の identity transform は値ごとのパスと連番でセグメ�
 
     // metadata.json の partition spec は、ソースの field ID (kind は先頭なので 1) と identity
     const spec = partitionSpecOfMetadata(record.metadataBytes);
-    assert.deepEqual(spec, [{ sourceId: 1, name: "kind", transform: "identity" }]);
+    assert.deepEqual(spec, [
+      { sourceId: 1, fieldId: 1000, name: "_ake_partition_1000", transform: "identity" },
+    ]);
     assert.deepEqual(expectedPartitionSpec(PARTITION, FIELDS), spec);
+  } finally {
+    await runner.close();
+  }
+});
+
+test("Avro の識別子規則を満たさないカラム名でも、partition spec の名前は Avro 安全になる", async () => {
+  // 非 ASCII とハイフンを含むカラム名を identity transform のソースにする。partition spec に
+  // 書く名前は field ID から作る `_ake_partition_<field-id>` であり、カラム名は使わない
+  const fields: readonly FieldDefinition[] = [
+    { name: "あ-a", type: "string", nullable: false },
+    { name: "value", type: "int64", nullable: false },
+  ];
+  const partition = { column: "あ-a", transform: "identity" } as const;
+  const storage = new MemoryStorage();
+  const { runner } = await EngineRunner.start(await loadWasm(), storage, options(), {
+    onSegmentFailed: (path) => {
+      assert.fail(`セグメントが破棄された: ${path}`);
+    },
+  });
+  try {
+    runner.createTable(TABLE, fields, partition);
+    assert.equal(runner.append(TABLE, columnsOf(["x"]), 0), "ok");
+    await runner.commit();
+    const written = runner.segments().filter((segment) => segment.table === TABLE);
+    const built = await buildIcebergTable({
+      directory: DIRECTORY,
+      table: TABLE,
+      snapshot: snapshotOf(storage, written),
+      version: 1,
+      schema: { "あ-a": "string", value: "int64" },
+      partition,
+    });
+    const spec = partitionSpecOfMetadata(toIcebergCatalogRecord(built).metadataBytes);
+    assert.deepEqual(spec, [
+      { sourceId: 1, fieldId: 1000, name: "_ake_partition_1000", transform: "identity" },
+    ]);
+    // manifest に書く名前として Avro の識別子規則を満たす
+    assert.ok(spec !== undefined, "partition spec を読めない");
+    const names = spec.map((field) => field.name);
+    for (const name of names) {
+      assert.match(name, /^[A-Za-z_][A-Za-z0-9_]*$/u);
+    }
   } finally {
     await runner.close();
   }

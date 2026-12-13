@@ -7,10 +7,18 @@ Ake は、テーブルの partition spec を実行中に変更できる。Iceber
 ## spec の履歴
 
 - テーブルは partition spec の履歴を持ち、spec ID は 0 から始まる連番である
-- `alterPartition()` で新しい spec を履歴の末尾へ追加し、現在の spec ID を更新する。既存の spec と ID は変えない
+- `alterPartition()` で新しい spec を履歴の末尾へ追加し、現在の spec ID を更新する。履歴に同じフィールドの並びの spec が既にある場合は、追加せずに `default-spec-id` をその spec へ切り替える。既存の spec と ID は変えない
 - 既存のストアは spec 0 だけの履歴として扱う
 - エンジンとカタログの両方が履歴を持つ。再オープン時は metadata.json の履歴をエンジンへ渡し、復旧で見つけたセグメントの spec ID と照合する
 - 履歴に無い spec ID のセグメントがある場合は、テーブルの登録を拒否する
+
+## 複数のタブ
+
+- 同じストアを開いたタブは、SharedWorker の 1 つのエンジンを共有する。タブは、登録したテーブルの spec の履歴をメモリにも持つ
+- commit、`deleteWhere()`、`compact()`、リテンションの公開の前に、カタログの最新の metadata.json から履歴を読み直す。別のタブが公開した spec を、古い履歴のまま metadata.json に書かないためである
+- 読み直した履歴とメモリの履歴は、共通の先頭部分が一致しなければならない。どちらかが長い場合は長いほうを使う。同じ長さの場合は、このタブがまだ公開していない変更があればメモリ上の現在の spec を、無ければカタログの現在の spec を優先する。A→B→A のように履歴の長さを変えずに現在の spec だけを戻した変更も、commit で `default-spec-id` に反映する
+- `alterPartition()` は、エンジンを変更する前に、エンジンの履歴とメモリの履歴を照合する。別のタブが spec を変更してまだ公開していない場合は、エンジンを変更せずに `PartitionSpecMismatchError` にする。孤立した spec をエンジンに残すと、以後のどのタブの commit も、セグメントのパスの spec ID を metadata.json の履歴で説明できずに失敗するためである
+- 別のタブがカラムを追加して公開した後は、カタログの現在のスキーマで履歴を検証し、必要ならメモリのスキーマもカタログに合わせる。古いスキーマで検証すると、追加したカラムで作られた spec を恒久的に拒否してしまう
 
 ## 保存パス
 
@@ -26,7 +34,8 @@ spec ID をパーティションのディレクトリ名に含める。
 
 - `partition-specs` に履歴全体を spec ID の昇順で書く
 - `default-spec-id` に現在の spec ID を書く
-- `last-partition-id` には履歴のすべてのパーティションのフィールドの最大の field ID を書く。partition field ID はテーブル全体で一意であり、spec ID の昇順にフィールドの数だけ進める
+- `last-partition-id` には履歴のすべてのパーティションのフィールドの最大の field ID を書く。partition field ID はテーブル全体で一意であり、同じソースと transform のフィールドは履歴で先に使った ID を再利用し、新しいフィールドだけ最後の ID の次から採番する
+- partition spec のフィールド名は、ユーザーのカラム名ではなく field ID から作る `_ake_partition_<field-id>` である。Avro の識別子規則を満たさないカラム名 (非 ASCII やハイフンを含む名前) を manifest に書かないためである
 - 行を追加しない変更でも、次の commit で metadata.json を新しい spec の履歴に更新する
 
 ## manifest
@@ -40,4 +49,4 @@ spec ID をパーティションのディレクトリ名に含める。
 
 ## 保持期間
 
-保持期間を適用できるのは、履歴のすべての spec が受け付けた時刻の時間 transform 1 フィールドだけのときである。過去の spec が値 transform を含む場合、そのデータの期限をパーティションの開始時刻だけでは決められないため、変更も再オープンも拒否する。
+保持期間は、時間 transform のフィールドを持つ spec に適用する。時間 transform と値 transform の複合フィールドの spec でも、時間 transform のウィンドウの終了で期限を決められるため、保持期間と併用できる。値 transform だけの spec は受け付けた時刻を持たないため、時間では期限切れにならない。保持期間が、履歴のどの spec の時間 transform のウィンドウの幅よりも短い場合は、変更も再オープンも拒否する。

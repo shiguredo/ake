@@ -180,7 +180,9 @@ test("identity transform は値ごとのパスと連番でセグメントを書�
 
     // metadata.json の partition spec は、ソースの field ID (kind は先頭なので 1) と identity
     const spec = partitionSpecOfMetadata(record.metadataBytes);
-    assert.deepEqual(spec, [{ sourceId: 1, name: "kind", transform: "identity" }]);
+    assert.deepEqual(spec, [
+      { sourceId: 1, fieldId: 1000, name: "_ake_partition_1000", transform: "identity" },
+    ]);
     assert.deepEqual(expectedPartitionSpec(PARTITION, FIELDS), spec);
   } finally {
     await runner.close();

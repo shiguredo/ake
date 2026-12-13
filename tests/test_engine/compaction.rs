@@ -789,7 +789,10 @@ fn rewrite_preserves_existing_row_lineage_columns() {
         .expect("追記したセグメントがある")
         .path
         .clone();
+    // 来歴を渡した場合は、渡したセグメントだけが候補になる。実体カラムを持つ出力にも
+    // 来歴を渡し、追記したセグメントと一緒に書き直せるようにする
     let mut lineage = BTreeMap::new();
+    lineage.insert(first_output.clone(), (0, 2));
     lineage.insert(appended, (6, 4));
     assert_eq!(
         engine.rewrite_tables_with_lineage(&tables, &lineage),
@@ -986,4 +989,147 @@ fn rewrite_does_not_select_superseded_inputs() {
         .map(String::from)
         .collect();
     assert_eq!(after, before);
+}
+
+/// rewrite の出力を通常のコンパクションが消費しても、置き換え済みの入力を候補に戻さない。
+///
+/// 通常のコンパクションは入力としたセグメントを一覧から外す。rewrite の出力を入力にした
+/// 場合は、古い出力へ向けた対応をそのまま捨てると、行をすべて含む新しい出力があるのに
+/// 入力が再び候補へ戻る。その入力を書き直すと、出力に含まれている行をもう一度書き出して
+/// しまい、同じ行が二重になる。
+///
+/// 書き換えの出力は、範囲の名前ではなく次の連番を持つため、連番の範囲による候補の絞り込み
+/// では入力が隠れない。置き換え済み入力の対応だけが、入力の復帰を防いでいる。
+#[test]
+fn compacting_a_rewrite_output_keeps_its_inputs_out_of_candidates() {
+    let (mut engine, mut storage, table) = engine_with_three_segments_and_table();
+    let inputs = engine.segments().to_vec();
+    // 先頭のセグメントだけを書き換える。出力の連番は、このパーティションで使った最大の
+    // 連番の次になる
+    assert!(
+        engine
+            .rewrite_segments_with_schema(
+                table,
+                core::slice::from_ref(&inputs[0].path),
+                schema(),
+                BTreeMap::from([(inputs[0].path.clone(), (0_i64, 1_i64))]),
+                BTreeMap::new(),
+            )
+            .expect("書き直せる"),
+        "書き直しが始まっていない"
+    );
+    storage.run(&mut engine);
+    notifications(&mut engine);
+    let rewritten = "tables/clock/p/0/000003.parquet";
+    assert_eq!(
+        sealed_paths(&engine),
+        [
+            rewritten,
+            inputs[0].path.as_str(),
+            inputs[1].path.as_str(),
+            inputs[2].path.as_str(),
+        ],
+        "書き換えの入力と出力が一覧に残っていない"
+    );
+    // まとめた後は一覧から外れるため、完了通知と比べる前に出力の情報を控える
+    let rewritten_info = engine.segments()[0].clone();
+
+    // 1 回目のコンパクションは、書き換えの出力と残りの入力を、連番の順にまとめる。
+    // 行をすべて含む出力に置き換え済みの入力は、候補から外れている
+    assert_eq!(engine.compact(), Ok(true));
+    storage.run(&mut engine);
+    let completed = notifications(&mut engine);
+    assert_eq!(completed.len(), 1, "コンパクションの完了が 1 回ではない");
+    let Notification::CompactionCompleted { segment, replaced } = &completed[0] else {
+        panic!("コンパクションの完了通知ではない: {completed:?}");
+    };
+    assert_eq!(segment.path, "tables/clock/p/0/000001-000003.parquet");
+    assert_eq!(
+        replaced,
+        &[inputs[1].clone(), inputs[2].clone(), rewritten_info],
+        "書き換えの出力と残りの入力がまとめられていない"
+    );
+    // 出力には、書き換えの入力を含むすべての行が 1 回ずつ入っている
+    assert_eq!(
+        read_values(&storage, &segment.path),
+        [0, 1, 0, 1, 2, 0],
+        "まとめた出力の行が重複しているか、欠けている"
+    );
+    // 置き換え済みの入力は、公開後に入力のファイルを退役させるまで一覧に残る
+    assert_eq!(
+        sealed_paths(&engine),
+        [inputs[0].path.as_str(), segment.path.as_str()]
+    );
+
+    // 2 回目のコンパクションは、書き換えの入力を候補にしない。置き換え済みの入力を選ぶと、
+    // 出力に含まれている行をもう一度書き出すことになる
+    assert_eq!(
+        engine.compact(),
+        Ok(false),
+        "置き換え済みの入力がコンパクションの候補に戻っている"
+    );
+}
+
+/// rewrite の出力が一覧から外れたら、置き換え済みの入力を候補へ戻す。
+///
+/// rewrite は入力を一覧に残すため、通常のコンパクションは置き換え済みの入力を選ばない。
+/// 出力が公開に失敗して退役した場合は、入力の行を引き継ぐセグメントが一覧から消える。
+/// そのまま入力を候補に戻さないと、カタログが参照している入力を永久にまとめられない。
+/// 対応を捨てる prune_replaced_inputs の経路を固定する。
+#[test]
+fn removing_a_rewrite_output_restores_its_inputs_as_candidates() {
+    let (mut engine, mut storage, table) = engine_with_three_segments_and_table();
+    let inputs = engine.segments().to_vec();
+    let rewritten = "tables/clock/p/0/000003.parquet";
+    assert!(
+        engine
+            .rewrite_segments_with_schema(
+                table,
+                core::slice::from_ref(&inputs[0].path),
+                schema(),
+                BTreeMap::from([(inputs[0].path.clone(), (0_i64, 1_i64))]),
+                BTreeMap::new(),
+            )
+            .expect("書き直せる"),
+        "書き直しが始まっていない"
+    );
+    storage.run(&mut engine);
+    notifications(&mut engine);
+
+    // 出力の公開に失敗したとして、一覧から外す。ファイルは呼び出し側が片付ける
+    assert_eq!(engine.remove_sealed(&[String::from(rewritten)]), Ok(1));
+    assert_eq!(
+        sealed_paths(&engine),
+        [
+            inputs[0].path.as_str(),
+            inputs[1].path.as_str(),
+            inputs[2].path.as_str(),
+        ],
+        "退役させた出力以外のセグメントが一覧から消えている"
+    );
+
+    // 出力を退役させたため、置き換え済みの入力を候補へ戻す。対応を捨てないままだと、
+    // 開始するコンパクションに入力が含まれない
+    assert_eq!(
+        engine.compact(),
+        Ok(true),
+        "退役させた入力が候補に戻っていない"
+    );
+    storage.run(&mut engine);
+    let completed = notifications(&mut engine);
+    assert_eq!(completed.len(), 1, "コンパクションの完了が 1 回ではない");
+    let Notification::CompactionCompleted { segment, replaced } = &completed[0] else {
+        panic!("コンパクションの完了通知ではない: {completed:?}");
+    };
+    assert_eq!(segment.path, "tables/clock/p/0/000000-000002.parquet");
+    // 退役させた出力が置き換えていた入力を、まとめる入力に戻している
+    assert!(
+        replaced.contains(&inputs[0]),
+        "退役させた入力が候補に戻っていない: replaced={replaced:?}"
+    );
+    assert_eq!(replaced, &inputs, "退役させた入力をまとめられていない");
+    // 行は、元のセグメントの順に、すべて 1 回ずつ入っている
+    assert_eq!(read_values(&storage, &segment.path), [0, 0, 1, 0, 1, 2]);
+    // まとめた後は、元の入力を候補にしない
+    assert_eq!(engine.compact(), Ok(false));
 }

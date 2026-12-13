@@ -17,6 +17,7 @@ import {
   partitionHistoryOf,
   validatePartition,
 } from "./partition.ts";
+import type { PartitionHistory } from "./partition.ts";
 import { readStorageStatus, requestPersistence } from "./persistence.ts";
 import type { StorageStatus } from "./persistence.ts";
 import { normalizeRetention } from "./retention.ts";
@@ -373,6 +374,9 @@ function migrationOf(key: string): string {
   if (key === "retentionMaxAgeMs") {
     return "use the retention option: retention.maxAgeMs";
   }
+  if (key === "partitionMs") {
+    return "use the per-table partition option: partition";
+  }
   if (key === "session") {
     return "the session option was removed";
   }
@@ -485,6 +489,7 @@ export class Store {
       "initialWallMs",
       "maxWallJumpMs",
       "retentionMaxAgeMs",
+      "partitionMs",
       "persist",
       "session",
       "compression",
@@ -737,9 +742,9 @@ export class Store {
   /**
    * テーブルの partition spec を変更する
    *
-   * 新しい spec を履歴の末尾へ追加し、以降の行の追加を新しい spec で行う。開いている
-   * セグメントは先に確定する。既存のデータファイルは、作成時の spec のまま読める。
-   * 追加した spec ID を返す。
+   * 履歴に同じ spec が無ければ末尾へ追加し、あればその spec へ切り替えて、現在の
+   * spec の ID を返す。以降の行の追加は現在の spec で行う。開いているセグメントは
+   * 先に確定する。既存のデータファイルは、作成時の spec のまま読める。
    *
    * 存在しないテーブルを指定した場合と、パーティションの指定が正しくない場合は例外を
    * 投げる。
@@ -777,25 +782,49 @@ export class Store {
   }
 
   /**
+   * テーブルの partition spec の履歴と、現在の spec ID を返す
+   *
+   * エンジンはタブ間で共有されるため、カタログを更新する側は、spec を変更する前に
+   * エンジンの履歴と、自分が記録している履歴を照合する。
+   *
+   * @internal 高レベル API の実装でだけ使う
+   */
+  async partitionSpecs(name: string): Promise<PartitionHistory> {
+    this.#ensureOpen();
+    const value = await this.#request({ type: "partitionSpecs", name });
+    if (value.kind !== "partitionSpecs") {
+      throw new Error(`unexpected response: expected partitionSpecs, actual=${value.kind}`);
+    }
+    return { specs: value.specs, currentSpecId: value.currentSpecId };
+  }
+
+  /**
    * JSON のテキストを行として取り込むテーブルを取得する
    *
    * JSON のテキスト 1 件が 1 行になる。テキストの全体が VARIANT のカラムに入り、
    * `schema.columns` で指定したキーの値が、型付きのカラムにも入る。
+   * `options.partition` には時間 transform だけを指定でき、省略した場合は `hour` になる。
    *
    * テーブルの登録が成功してから解決する。同じエンジンですでに登録されている場合は、
    * カラムの順序とテーブルの種別を含めて定義が一致するときだけ取得できる。
    */
-  async jsonTable(name: string, schema: JsonSchema): Promise<JsonTable> {
+  async jsonTable(
+    name: string,
+    schema: JsonSchema,
+    options: { readonly partition?: PartitionSpec } = {},
+  ): Promise<JsonTable> {
     this.#ensureOpen();
     validateName("table name", name);
     const columns = jsonColumnsOf(schema);
     const shredded = jsonShreddedKeysOf(schema, columns);
+    const partition = normalizePartition(options.partition);
     const request = {
       type: "createJsonTable",
       name,
       columns,
       payload: schema.payload,
       shredded,
+      partition,
     } as const;
     const definition = tableDefinitionOf(request);
     const existing = this.#registeredTable(name, definition);
@@ -889,6 +918,10 @@ export class Store {
    *
    * 出力を確定済みの一覧へ追加し、元のセグメントも一覧に残す。Iceberg のカタログを
    * 切り替えた後で finalize を呼び、元のセグメントを削除する。
+   *
+   * `lineage` を渡した場合は、渡した来歴を持つセグメントだけを候補にする。行 ID を
+   * 引き継ぐ来歴が分からないセグメントは書き直さない。呼び出し側は、書き直してよい
+   * セグメントすべての来歴を渡すこと。
    */
   async rewrite(
     tables?: readonly string[],

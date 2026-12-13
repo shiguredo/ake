@@ -154,7 +154,7 @@ impl Engine {
             return Ok(false);
         }
         // 手動では下限と対象の条件が異なるため、自動の探索結果を使わない。
-        let Some(inputs) = self.select_compaction(MIN_SEGMENTS, false, None, None) else {
+        let Some(inputs) = self.select_compaction(MIN_SEGMENTS, false, None, None, None) else {
             return Ok(false);
         };
         self.start_compaction(inputs, false, None, None, None, BTreeMap::new());
@@ -176,7 +176,7 @@ impl Engine {
         if self.compaction.is_some() {
             return Ok(false);
         }
-        let Some(inputs) = self.select_compaction(MIN_SEGMENTS, false, None, None) else {
+        let Some(inputs) = self.select_compaction(MIN_SEGMENTS, false, None, None, None) else {
             return Ok(false);
         };
         self.start_compaction(inputs, true, None, None, None, BTreeMap::new());
@@ -194,7 +194,8 @@ impl Engine {
         if self.compaction.is_some() {
             return Ok(false);
         }
-        let Some(inputs) = self.select_compaction(MIN_SEGMENTS, false, None, Some(tables)) else {
+        let Some(inputs) = self.select_compaction(MIN_SEGMENTS, false, None, Some(tables), None)
+        else {
             return Ok(false);
         };
         self.start_compaction(inputs, true, None, None, None, BTreeMap::new());
@@ -206,6 +207,11 @@ impl Engine {
     /// `lineage` は入力パスごとの、先頭行 ID とデータの sequence number である。
     /// 出力には `_row_id` と `_last_updated_sequence_number` を実体カラムとして書き、
     /// 入力にすでにカラムがある場合は、その値をそのまま引き継ぐ。
+    ///
+    /// 候補にするのは、`lineage` に含まれるセグメントだけである。行 ID を引き継ぐ来歴が
+    /// 分からないセグメントを書き直さないためである。呼び出し側は、書き直してよい
+    /// セグメントすべての来歴を渡すこと。Iceberg のカタログを更新する側は、現在の版が
+    /// 参照するファイルだけを渡すことで、過去の版だけが参照するファイルを候補にしない。
     pub fn rewrite_tables_with_lineage(
         &mut self,
         tables: &BTreeSet<String>,
@@ -215,7 +221,9 @@ impl Engine {
         if self.compaction.is_some() {
             return Ok(false);
         }
-        let Some(inputs) = self.select_compaction(MIN_SEGMENTS, false, None, Some(tables)) else {
+        let Some(inputs) =
+            self.select_compaction(MIN_SEGMENTS, false, None, Some(tables), Some(lineage))
+        else {
             return Ok(false);
         };
         self.start_compaction(
@@ -389,9 +397,13 @@ impl Engine {
         if pending.as_ref().is_some_and(BTreeSet::is_empty) {
             return;
         }
-        if let Some(inputs) =
-            self.select_compaction(min_segments.max(MIN_SEGMENTS), true, pending.as_ref(), None)
-        {
+        if let Some(inputs) = self.select_compaction(
+            min_segments.max(MIN_SEGMENTS),
+            true,
+            pending.as_ref(),
+            None,
+            None,
+        ) {
             // I/O 失敗後の再試行や、選ばれなかった候補の探索に備え、集合は空にしない。
             self.start_compaction(inputs, false, None, None, None, BTreeMap::new());
         } else {
@@ -475,6 +487,10 @@ impl Engine {
     /// 一覧に残すため、古いカタログの版だけが参照する入力が残る。これを書き直すと、同じ
     /// 範囲の出力を作り直すことになるためである。
     ///
+    /// `lineage` を渡した場合は、`lineage` に含まれるセグメントだけを候補にする。Iceberg の
+    /// カタログの現在の版が持たない古いセグメントは、行 ID を引き継ぐ来歴が無いため
+    /// 書き直せない。
+    ///
     /// まとめるたびに大きさがおよそ倍になるため、同じ行を書き直す回数は、全体の大きさの
     /// 対数程度で済む。
     fn select_compaction(
@@ -483,7 +499,10 @@ impl Engine {
         automatic: bool,
         pending: Option<&BTreeSet<PartitionKey>>,
         tables: Option<&BTreeSet<String>>,
+        lineage: Option<&BTreeMap<String, (i64, i64)>>,
     ) -> Option<Vec<SegmentInfo>> {
+        // 置き換え済みの入力を候補に戻さないよう、一覧から外れた出力の対応を先に捨てる
+        self.prune_replaced_inputs();
         let target = self.config.segment_max_bytes;
         // 絞る単位はパーティション全体である。途中のファイルだけを外すと並びの判定が変わる。
         let mut candidates: Vec<&SegmentInfo> = if let Some(pending) = pending {
@@ -496,6 +515,18 @@ impl Engine {
         };
         if let Some(tables) = tables {
             candidates.retain(|segment| tables.contains(&segment.table));
+        }
+        // rewrite で一覧に残した入力は、行がすべて出力に含まれている。カタログの過去の版
+        // だけが参照する入力には行リネージが無いため、書き直すとコンパクションが中断する
+        if !self.replaced_inputs.is_empty() {
+            candidates.retain(|segment| !self.replaced_inputs.contains_key(&segment.path));
+        }
+        // 来歴を渡された場合は、来歴に含まれるセグメントだけを候補にする。書き直しを
+        // 始めてから来歴が無いと分かると、そのセグメントを外すまでコンパクションを
+        // 繰り返せない。開き直したストアでも、カタログの現在の版が参照する入力だけを
+        // 対象にする
+        if let Some(lineage) = lineage {
+            candidates.retain(|segment| lineage.contains_key(&segment.path));
         }
         candidates.sort_by(|left, right| {
             (&left.table, &left.partition, left.sequence)
@@ -567,6 +598,25 @@ impl Engine {
             start += 1;
         }
         None
+    }
+
+    /// 一覧から外れた入出力の対応を、置き換え済み入力の記録から捨てる。
+    ///
+    /// rewrite の出力が公開に失敗して退役した場合は、入力の行を引き継ぐセグメントが
+    /// 一覧から消える。その入力を候補に戻さないと、カタログが参照している入力を
+    /// 永久にまとめられなくなる。
+    fn prune_replaced_inputs(&mut self) {
+        if self.replaced_inputs.is_empty() {
+            return;
+        }
+        let sealed: BTreeSet<&str> = self
+            .sealed
+            .iter()
+            .map(|segment| segment.path.as_str())
+            .collect();
+        self.replaced_inputs.retain(|input, output| {
+            sealed.contains(input.as_str()) && sealed.contains(output.as_str())
+        });
     }
 
     /// 自動のコンパクションの対象から外すほど、まもなく削除されるパーティションかどうか。
@@ -971,6 +1021,34 @@ impl Engine {
         }
         self.sealed
             .insert(position.min(self.sealed.len()), segment.clone());
+        // 置き換え済み入力の対応を、新しい出力へ付け替える。
+        //
+        // rewrite の出力を、retain しない通常のコンパクションが入力として消費すると、
+        // その出力は一覧から外れる。対応を古い出力へ向けたままにすると
+        // prune_replaced_inputs が対応ごと捨て、行をすべて含む出力へ
+        // 置き換え済みの入力が再び候補に戻る。その入力を書き直すと、出力に含まれている
+        // 行をもう一度書き出すことになり、行が重複したりコンパクションが中断したりする
+        let consumed: BTreeSet<&str> = compaction
+            .inputs
+            .iter()
+            .map(|input| input.path.as_str())
+            .collect();
+        for output in self.replaced_inputs.values_mut() {
+            if consumed.contains(output.as_str()) {
+                *output = segment.path.clone();
+            }
+        }
+        // 入力を一覧に残した場合は、その入力が出力に置き換わったことを記録する。以後の
+        // コンパクションは、行をすべて含む出力だけを候補にする。入力には行リネージが
+        // 無いため、書き直そうとするとコンパクションが中断する
+        if compaction.retain_inputs {
+            for input in &compaction.inputs {
+                if input.path != segment.path {
+                    self.replaced_inputs
+                        .insert(input.path.clone(), segment.path.clone());
+                }
+            }
+        }
         self.revisit_compaction_partition(segment.partition.clone());
 
         // 書き直したセグメントは公開済みであり、元のセグメントの行をすべて含んでいる。

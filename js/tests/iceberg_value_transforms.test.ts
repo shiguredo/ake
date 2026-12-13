@@ -16,7 +16,7 @@ import { EngineRunner } from "../src/engine.ts";
 import { toIcebergCatalogRecord } from "../src/iceberg/catalog.ts";
 import { expectedPartitionSpec, partitionSpecOfMetadata } from "../src/iceberg/catalog_schema.ts";
 import { buildIcebergTable } from "../src/iceberg/export.ts";
-import { normalizePartition, partitionFieldName, validatePartition } from "../src/partition.ts";
+import { normalizePartition, validatePartition } from "../src/partition.ts";
 import type { FieldDefinition, PartitionDefinition } from "../src/schema.ts";
 import { parseSealedSegmentPath } from "../src/segment_path.ts";
 import { MemoryStorage } from "../src/storage/memory.ts";
@@ -220,7 +220,8 @@ test("bucket transform は値ごとのパスでセグメントを書き、partit
     assert.deepEqual(spec, [
       {
         sourceId: 1,
-        name: "kind_bucket",
+        fieldId: 1000,
+        name: "_ake_partition_1000",
         transform: "bucket[16]",
       },
     ]);
@@ -263,7 +264,8 @@ test("void transform はすべての行を 1 つのパーティションへ書�
     assert.deepEqual(spec, [
       {
         sourceId: 1,
-        name: "kind_void",
+        fieldId: 1000,
+        name: "_ake_partition_1000",
         transform: "void",
       },
     ]);
@@ -310,10 +312,6 @@ test("値 transform の指定は、正の整数のパラメータと Int64 の�
   assert.deepEqual(normalizePartition({ column: "kind", transform: "void" }), [
     { column: "kind", transform: "void" },
   ]);
-  assert.equal(partitionFieldName({ column: "kind", transform: "identity" }), "kind");
-  assert.equal(partitionFieldName({ column: "kind", transform: "bucket[16]" }), "kind_bucket");
-  assert.equal(partitionFieldName({ column: "kind", transform: "void" }), "kind_void");
-
   // パラメータは 1 以上で、先頭に 0 を付けない 10 進数だけを受け付ける
   for (const transform of [
     "bucket[0]",

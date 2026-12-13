@@ -8,7 +8,7 @@ import type { JsonSchema } from "../json.ts";
 import {
   isTimeTransform,
   normalizePartition,
-  partitionFieldNames,
+  partitionFieldName,
   partitionTransformOf,
 } from "../partition.ts";
 import type { PartitionHistory } from "../partition.ts";
@@ -119,11 +119,16 @@ const PARTITION_COLUMN_NAME = "_ake_partition_start";
 /** 時間 transform のパーティションのソースになる、合成 timestamp カラムの field ID */
 export const PARTITION_COLUMN_ID = 1_000_000;
 
+/** パーティションのフィールドの、最初の field ID。Rust 側の `PARTITION_FIELD_ID` と同じ値 */
+const PARTITION_FIELD_ID = 1000;
+
 /** metadata.json の partition spec の、Ake が書く 1 フィールド分 */
 export interface MetadataPartitionField {
   /** ソースの field ID */
   readonly sourceId: number;
-  /** パーティションのフィールド名 */
+  /** パーティションのフィールドの field ID。履歴全体で共有する */
+  readonly fieldId: number;
+  /** パーティションのフィールド名。field ID から作る */
   readonly name: string;
   /** transform の名前 */
   readonly transform: string;
@@ -226,12 +231,20 @@ function partitionFieldsOfSpec(spec: object): MetadataPartitionSpec | undefined 
       return undefined;
     }
     const sourceId: unknown = Reflect.get(field, "source-id");
+    const fieldId: unknown = Reflect.get(field, "field-id");
     const name: unknown = Reflect.get(field, "name");
     const transform: unknown = Reflect.get(field, "transform");
-    if (typeof sourceId !== "number" || typeof name !== "string" || typeof transform !== "string") {
+    if (
+      typeof sourceId !== "number" ||
+      typeof fieldId !== "number" ||
+      !Number.isSafeInteger(fieldId) ||
+      typeof name !== "string" ||
+      typeof transform !== "string"
+    ) {
       return undefined;
     }
-    result.push({ sourceId, name, transform });
+    // field ID と名前は履歴全体で共有するため、どちらも読めなければ spec を特定できない
+    result.push({ sourceId, fieldId, name, transform });
   }
   return result;
 }
@@ -291,32 +304,57 @@ export function partitionHistoryOfMetadata(
 }
 
 /**
- * 登録しようとしているパーティションの指定を、metadata.json と比べる形にする
+ * 登録しようとしているパーティションの指定の履歴を、metadata.json と比べる形にする
  *
- * 値 transform のソースは、ユーザーのカラムの field ID (1 始まり) とカラム名になる。
- * 時間 transform のソースは、Ake の合成 timestamp カラムである。
+ * 値 transform のソースは、ユーザーのカラムの field ID (1 始まり) になる。時間 transform の
+ * ソースは、Ake の合成 timestamp カラムである。partition field ID は履歴全体で共有し、同じ
+ * ソースと transform のフィールドには既存の ID を再利用し、新しいフィールドだけ最後の ID の
+ * 次から採番する。名前は field ID から作る。Rust 側の `partition_field_ids` と
+ * `partition_field_name` と同じ規則である。
+ *
+ * 根拠: Apache Iceberg Table Spec の "Partitioning" 節。partition field ID はテーブル全体で
+ * 一意であり、同じ partition field (source-id と transform の組) には同じ ID を使う。仕様は
+ * バージョン付きだが、将来変更される可能性がある。
+ */
+export function expectedPartitionSpecs(
+  specs: readonly (readonly PartitionDefinition[])[],
+  fields: readonly FieldDefinition[],
+): readonly MetadataPartitionSpec[] {
+  const assigned = new Map<string, number>();
+  let next = PARTITION_FIELD_ID;
+  return specs.map((spec) =>
+    normalizePartition(spec).map((field) => {
+      const sourceId = isTimeTransform(field.transform)
+        ? PARTITION_COLUMN_ID
+        : fields.findIndex((candidate) => candidate.name === field.column) + 1;
+      // 同じソースと transform の組には、履歴で先に割り当てた ID を再利用する
+      const key = `${sourceId}\u0000${field.transform}`;
+      let fieldId = assigned.get(key);
+      if (fieldId === undefined) {
+        fieldId = next;
+        next += 1;
+        assigned.set(key, fieldId);
+      }
+      return {
+        sourceId,
+        fieldId,
+        name: partitionFieldName(fieldId),
+        transform: field.transform,
+      };
+    }),
+  );
+}
+
+/**
+ * 1 つのパーティションの指定を、metadata.json と比べる形にする
+ *
+ * 履歴の先頭の spec として扱う。履歴全体を比べる場合は [`expectedPartitionSpecs`] を使う。
  */
 export function expectedPartitionSpec(
   partition: PartitionSpec,
   fields: readonly FieldDefinition[],
 ): MetadataPartitionSpec {
-  const normalized = normalizePartition(partition);
-  const names = partitionFieldNames(normalized);
-  return normalized.map((field, index) => {
-    if (isTimeTransform(field.transform)) {
-      return {
-        sourceId: PARTITION_COLUMN_ID,
-        name: PARTITION_COLUMN_NAME,
-        transform: field.transform,
-      };
-    }
-    const sourceIndex = fields.findIndex((candidate) => candidate.name === field.column);
-    return {
-      sourceId: sourceIndex + 1,
-      name: names[index] ?? "",
-      transform: field.transform,
-    };
-  });
+  return expectedPartitionSpecs([normalizePartition(partition)], fields)[0] ?? [];
 }
 
 /**

@@ -12,7 +12,7 @@ import type {
 } from "./wasm.ts";
 
 /** タブと共有ワーカーで照合する版。メッセージの互換性を壊す変更では値を上げる */
-export const WORKER_PROTOCOL_VERSION = 10;
+export const WORKER_PROTOCOL_VERSION = 11;
 
 /** メンテナンスで使う時計の値 */
 export interface MaintenanceClock {
@@ -108,6 +108,13 @@ export interface AlterPartitionRequest {
   readonly partition: readonly PartitionDefinition[];
 }
 
+/** テーブルの partition spec の履歴を得る依頼 */
+export interface PartitionSpecsRequest {
+  readonly type: "partitionSpecs";
+  readonly id: number;
+  readonly name: string;
+}
+
 /**
  * 行を追加する依頼
  *
@@ -132,6 +139,8 @@ export interface CreateJsonTableRequest {
   readonly payload: string;
   /** VARIANT のカラムで Shredding する JSON のキー */
   readonly shredded: readonly string[];
+  /** パーティションの指定。時間 transform だけを使う。省略した場合は hour になる */
+  readonly partition?: readonly PartitionDefinition[];
 }
 
 /** テーブル種別とスキーマの照合に使う文字列表現。カラムの順序も定義の一部である */
@@ -151,6 +160,8 @@ export function tableDefinitionOf(
         columns: request.columns,
         payload: request.payload,
         shredded: request.shredded,
+        // 省略は既定の時間 transform を明示したのと同じ扱いにする
+        partition: request.partition ?? [{ transform: "hour" }],
       });
 }
 
@@ -317,6 +328,7 @@ export type WorkerRequest =
   | OpenRequest
   | CreateTableRequest
   | AlterPartitionRequest
+  | PartitionSpecsRequest
   | AppendRequest
   | CreateJsonTableRequest
   | AppendJsonRequest
@@ -350,6 +362,11 @@ export type ResultValue =
   | { readonly kind: "maintenanceClock"; readonly clock: MaintenanceClock }
   | { readonly kind: "reclaimed"; readonly paths: readonly string[] }
   | { readonly kind: "alteredPartition"; readonly specId: number }
+  | {
+      readonly kind: "partitionSpecs";
+      readonly specs: readonly (readonly PartitionDefinition[])[];
+      readonly currentSpecId: number;
+    }
   | {
       readonly kind: "done";
       /**

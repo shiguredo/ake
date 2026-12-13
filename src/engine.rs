@@ -369,6 +369,12 @@ pub struct Engine {
     compaction_skips: BTreeSet<String>,
     /// スキーマが合わず、隣り合っていてもまとめられないセグメントの組。
     compaction_pair_skips: BTreeSet<(String, String)>,
+    /// rewrite で一覧に残した入力のパスから、その入力に置き換わった出力のパスへの対応。
+    ///
+    /// rewrite は、Iceberg のカタログの過去の版が参照するファイルを読めるように、元の
+    /// セグメントを一覧に残す。入力の行はすべて出力に含まれており、入力には行リネージが
+    /// 無いため、コンパクションの候補から外す。出力が一覧から外れたら、この対応も捨てる。
+    replaced_inputs: BTreeMap<String, String>,
     /// パーティションとテーブルごとの、次に開くセグメントの連番。
     ///
     /// 起動時に見つけたセグメント (書きかけで削除するものを含む) の続きから始まる。
@@ -667,6 +673,7 @@ impl Engine {
             next_compaction: 0,
             compaction_skips: BTreeSet::new(),
             compaction_pair_skips: BTreeSet::new(),
+            replaced_inputs: BTreeMap::new(),
             next_sequences: BTreeMap::new(),
             pending_drops: VecDeque::new(),
             in_flight_drop: None,
@@ -921,8 +928,11 @@ impl Engine {
     /// 先に確定へ進めるため、以降の行の追加は新しい spec で書かれる。既存のデータファイルは
     /// 作成時の spec ID のまま残り、変更後も古い spec のデータとして読める。
     ///
-    /// 追加した spec ID を返す。現在の spec と同じ指定を渡した場合は、何もせずに現在の
-    /// spec ID を返す。
+    /// 追加した spec ID を返す。現在の spec と同じ指定を渡した場合と、履歴に同じ spec が
+    /// 既にある場合は、何も追加せずにその spec ID を現在の spec にして返す。後者は、
+    /// パーティションの指定を元に戻したときに、同じ spec を履歴へ重複して追加しないためで
+    /// ある。Iceberg の仕様では、partition spec の履歴に同じ layout を重複して持たせるより、
+    /// `default-spec-id` を既存の spec へ戻す。
     ///
     /// 次の場合はエラーを返す。
     ///
@@ -965,7 +975,14 @@ impl Engine {
         for key in open {
             self.seal_segment(key);
         }
-        let spec_id = self.tables[index].partitions.push(partition);
+        // 履歴に同じ spec があれば、追加せずに現在の spec を切り替える
+        let spec_id = match self.tables[index].partitions.find(&partition) {
+            Some(spec_id) => {
+                self.tables[index].partitions.set_current(spec_id);
+                spec_id
+            }
+            None => self.tables[index].partitions.push(partition),
+        };
         // 新しい spec の時間 transform で、アクティブなウィンドウを決め直す。値 transform だけの
         // spec は時間で切り替えない
         self.tables[index].active_time_start_ms = self.tables[index]
@@ -1615,6 +1632,21 @@ impl Engine {
             .table_index(table)
             .ok_or(Error::UnknownTable { table })?;
         Ok(&self.tables[index].schema)
+    }
+
+    /// テーブルの partition spec の履歴と、現在の spec ID を返す。
+    ///
+    /// カタログを更新する側が、エンジンへ spec を変更させる前に、記録している履歴と
+    /// エンジンの履歴が食い違っていないか確かめるために使う。食い違ったまま変更すると、
+    /// 誰も公開しない spec がエンジンに残る。
+    ///
+    /// 存在しないテーブルを指定した場合は [`Error::UnknownTable`] を返す。
+    pub fn partition_specs(&self, table: TableId) -> Result<&PartitionSpecs, Error> {
+        self.ensure_ready()?;
+        let index = self
+            .table_index(table)
+            .ok_or(Error::UnknownTable { table })?;
+        Ok(&self.tables[index].partitions)
     }
 
     /// テーブルの ID を一覧の添字にする。存在しないテーブルの場合は `None` を返す。

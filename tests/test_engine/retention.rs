@@ -533,6 +533,15 @@ fn legacy_layout_fails_recovery() {
     );
 }
 
+/// 旧 Hive 形式の 5 要素のパスも、黙って無視せずに復旧を失敗させる。
+#[test]
+fn legacy_hive_layout_with_two_directories_fails_recovery() {
+    recovery_fails_with(
+        "tables/retention/partition_ms=3600000/partition_start_ms=0/000000.parquet",
+        EngineConfig::new(),
+    );
+}
+
 #[test]
 fn compaction_does_not_cross_partitions() {
     let (mut engine, mut storage) = ready(config(HOUR_MS, 0));

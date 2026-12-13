@@ -2,7 +2,7 @@
 
 import { assert, test } from "vite-plus/test";
 
-import { expiryCutoffOf, partitionEndOf } from "../src/iceberg/retention.ts";
+import { expiryCutoffOf, minimumWindowMsOf, partitionEndOf } from "../src/iceberg/retention.ts";
 import { parseSealedSegmentPath } from "../src/segment_path.ts";
 
 /** テストで使うテーブルの partition spec (受け付けた時刻の 1 時間ごと) */
@@ -76,4 +76,18 @@ test("物理削除は有効な確定済みセグメントのパスに限定す�
       `不正なパスを受け入れた: ${JSON.stringify(invalid)}`,
     );
   }
+});
+
+test("時間 transform のウィンドウの最小幅は、保持期間の検証に使う単位になる", () => {
+  // hour は 1 時間、day は 1 日、month は最小の 28 日である。Rust 側の
+  // `PartitionTransform::minimum_window_ms` と同じ値を使う
+  assert.equal(minimumWindowMsOf("hour"), 3_600_000);
+  assert.equal(minimumWindowMsOf("day"), 86_400_000);
+  assert.equal(minimumWindowMsOf("month"), 28 * 86_400_000);
+  // 時間 transform でない場合と、分からない変換は単位を持たない
+  assert.isUndefined(minimumWindowMsOf("identity"));
+  assert.isUndefined(minimumWindowMsOf("bucket[16]"));
+  // 時間 transform のフィールドが無い spec も単位を持たない
+  const noTimeTransform: string | undefined = undefined;
+  assert.isUndefined(minimumWindowMsOf(noTimeTransform));
 });

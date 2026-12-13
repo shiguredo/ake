@@ -274,7 +274,7 @@ function DataFiles(): JSX.Element {
       </p>
       <p class="mb-3 text-sm text-slate-600">
         テーブルごとに最新のスナップショットを最大 {SNAPSHOT_RETENTION_COUNT} 件保持します。
-        ログをまとめた 1 分間の区間が終わってから {RETENTION_MINUTES}
+        ログをまとめた 1 時間の区間が終わってから {RETENTION_MINUTES}
         分を過ぎると、その区間のデータと、それを参照する過去の版を削除します。
         読み取りが終われば、ストアを開いたままファイルの容量が空きます。
         開き直したときは、時計のずれに備えて保存済みのデータに猶予を置きます。
@@ -456,8 +456,8 @@ function Query(): JSX.Element {
  * String の identity transform のデモを行う区画
  *
  * 値ごとにデータファイルが分かれ、保存パスが `p/s_<URL-safe base64>/` になることを見せる。
- * 保持期間と値 transform のパーティションは併用できないため、このデモは本体とは別の、
- * 保持期間を設定しないストアを使う。
+ * 本体のデータと混ぜないよう、このデモは別の、保持期間を設定しないストアを使う。値
+ * transform だけのパーティションは時間では期限切れにならない。
  */
 function StringIdentityDemo(): JSX.Element {
   const rows = stringIdentityRows.value;
@@ -467,8 +467,8 @@ function StringIdentityDemo(): JSX.Element {
         文字列のカラムの値ごとにデータファイルを分ける identity transform
         のデモです。値そのものではなく、UTF-8 のバイト列を URL-safe base64
         にした名前のディレクトリへ保存するため、Unicode や空文字列も一意に扱えます。
-        保持期間を設定したストアでは値 transform
-        のパーティションを使えないため、このデモは本体とは別の、保持期間を設定しないストアを使います。
+        本体のデータと混ぜないよう、このデモは別の、保持期間を設定しないストアを使います。 値
+        transform だけのパーティションは時間では期限切れになりません。
       </p>
       <Button
         label="デモを実行する"
@@ -511,8 +511,8 @@ function StringIdentityDemo(): JSX.Element {
  *
  * 時間 transform と String の identity transform を組み合わせ、複合キーごとにデータ
  * ファイルが分かれ、保存パスが型付きのコンポーネントを `.` で結合した名前になることを
- * 見せる。保持期間と複数フィールドのパーティションは併用できないため、このデモも本体とは
- * 別の、保持期間を設定しないストアを使う。
+ * 見せる。時間 transform と値 transform の複合は保持期間と併用できるが、本体のデータと
+ * 混ぜないよう、このデモも別の、保持期間を設定しないストアを使う。
  */
 function CompositePartitionDemo(): JSX.Element {
   const rows = compositePartitionRows.value;
@@ -524,8 +524,9 @@ function CompositePartitionDemo(): JSX.Element {
         パーティションを決め、保存パスは型付きのコンポーネントを `.` で結合した名前になります。時間
         transform のコンポーネントには `t` の接頭辞が付き、String の identity transform
         のコンポーネントは <code class="font-mono text-xs">s_&lt;URL-safe base64&gt;</code>{" "}
-        になります。 保持期間を設定したストアでは複数フィールドのパーティションを使えないため、
-        このデモも本体とは別の、保持期間を設定しないストアを使います。
+        になります。時間 transform と値 transform
+        の複合は保持期間と併用できますが、本体のデータと混ぜないよう、このデモも別の、
+        保持期間を設定しないストアを使います。
       </p>
       <Button
         label="デモを実行する"
@@ -579,8 +580,9 @@ function PartitionEvolutionDemo(): JSX.Element {
         保存済みのテーブルの spec を <code class="font-mono text-xs">kind</code> の identity
         transform に変えて続きの行を書きます。古いデータファイルは作成時の spec ID のまま残り、
         新しいデータファイルは <code class="font-mono text-xs">p/v1_&lt;キー&gt;</code>{" "}
-        のパスに書かれます。保持期間を 設定したストアでは値 transform の spec
-        を使えないため、このデモも本体とは別の、 保持期間を設定しないストアを使います。
+        のパスに書かれます。時間 transform と値 transform
+        の複合は保持期間と併用できますが、本体のデータと混ぜないよう、このデモも別の、
+        保持期間を設定しないストアを使います。
       </p>
       <Button
         label="デモを実行する"
@@ -624,8 +626,9 @@ function PartitionEvolutionDemo(): JSX.Element {
  * NULL を含む値 transform のデモを行う区画
  *
  * ソースのカラムが NULL の行は transform を適用せず、`p/null` の 1 つのパーティションへ
- * まとめることを、transform ごとの保存パスと行数で見せる。保持期間と値 transform の
- * パーティションは併用できないため、このデモも本体とは別の、保持期間を設定しないストアを使う。
+ * まとめることを、transform ごとの保存パスと行数で見せる。本体のデータと混ぜないよう、
+ * このデモも別の、保持期間を設定しないストアを使う。値 transform だけのパーティションは時間
+ * では期限切れにならない。
  */
 function NullPartitionDemo(): JSX.Element {
   const rows = nullPartitionRows.value;
@@ -635,7 +638,7 @@ function NullPartitionDemo(): JSX.Element {
         値 transform のソースのカラムが NULL の行を、NULL の 1
         つのパーティションへまとめるデモです。NULL には transform を適用できないため、NULL の行は
         `p/null` のデータファイルへ入ります。行の値は transform の結果のパーティションへ入り、NULL
-        の行はそちらには混ざりません。このデモも本体とは別の、保持期間を設定しないストアを使います。
+        の行はそちらには混ざりません。このデモも、本体とは別の、保持期間を設定しないストアを使います。
       </p>
       <Button
         label="デモを実行する"

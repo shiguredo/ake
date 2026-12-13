@@ -7,7 +7,7 @@ use ake::iceberg::manifest::{
     ColumnStatistics, PartitionBounds, PartitionFieldSummary, PartitionValueKind,
 };
 use ake::iceberg::metadata::{MetadataLogEntry, SnapshotHistoryEntry, read_history, read_previous};
-use ake::iceberg::schema::{PartitionField, PartitionSpec, PartitionTransform};
+use ake::iceberg::schema::{PartitionField, PartitionLayout, PartitionTransform};
 use ake::iceberg::{
     DeleteFileInput, FileOrigin, FileTotals, Operation, PreviousManifestEntry, SnapshotArtifacts,
     SnapshotFile, SnapshotInput, build_snapshot,
@@ -807,7 +807,9 @@ fn encode_snapshot(request: &str, sync: &[u8]) -> Result<SnapshotArtifacts, Stri
         for (transform, column) in definitions {
             partition_fields.push(partition_field_of(&fields, *transform, column.as_deref())?);
         }
-        partitions.push(PartitionSpec::new(partition_fields));
+        // 同一 spec 内の (source-id, transform) の重複と、時間 transform の数を、
+        // metadata.json を組み立てる前に拒否する
+        partitions.push(PartitionLayout::try_new(partition_fields).map_err(text_error)?);
     }
     let files: Vec<FileInput> = get::<Vec<JsonValue<'_, '_>>>(input, "files")
         .map_err(text_error)?
@@ -996,7 +998,6 @@ fn partition_field_of(
                 i32::try_from(index + 1).map_err(|_| String::from("too many partition columns"))?;
             Ok(PartitionField::user_column(
                 source_id,
-                column,
                 transform,
                 field.data_type(),
             ))

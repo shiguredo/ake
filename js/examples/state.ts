@@ -104,8 +104,8 @@ export const COMPACTION_MIN_SEGMENTS = 12;
 /** テーブルごとに保持する最新のスナップショット数。画面の説明にも使う */
 export const SNAPSHOT_RETENTION_COUNT = 2;
 
-/** ログを保存する期間 (分)。パーティションの終了から数える */
-export const RETENTION_MINUTES = 10;
+/** ログを保存する期間 (分)。パーティション (1 時間) の終了から数える */
+export const RETENTION_MINUTES = 60;
 
 /** 確定済みのセグメントの一覧を読み直す間隔 (ミリ秒) */
 const REFRESH_INTERVAL_MS = 1000;
@@ -154,7 +154,7 @@ ORDER BY rows DESC`,
   },
   {
     label: "パーティションごとの行数",
-    sql: `SELECT CAST(epoch_ms(_ake_partition_start) AS VARCHAR) AS partition_start_utc,
+    sql: `SELECT CAST(_ake_partition_start AS VARCHAR) AS partition_start_utc,
        epoch_ms(_ake_partition_start) AS partition_start_ms, count(*) AS rows
 FROM ${ICEBERG_SCAN}
 GROUP BY _ake_partition_start
@@ -626,8 +626,9 @@ function releaseHeldOpenLock(): void {
 /**
  * String の identity transform のデモを実行する
  *
- * 保持期間を設定したストアでは値 transform のテーブルを作れないため、このデモは本体とは
- * 別の、保持期間を設定しないストアを使う。結果は値ごとのパスと行数である。
+ * このデモは本体のデータと混ぜないよう、別の、保持期間を設定しないストアを使う。値
+ * transform だけのパーティションは時間では期限切れにならない。結果は値ごとのパスと行数で
+ * ある。
  */
 export async function runStringIdentityDemoOnce(): Promise<void> {
   if (stringIdentityRunning.value) {
@@ -648,8 +649,9 @@ export async function runStringIdentityDemoOnce(): Promise<void> {
 /**
  * 複数フィールドのパーティションのデモを実行する
  *
- * 保持期間を設定したストアでは複数フィールドのパーティションを使えないため、このデモは
- * 本体とは別の、保持期間を設定しないストアを使う。結果は複合キーごとのパスと行数である。
+ * 時間 transform と値 transform の複合は保持期間と併用できるが、このデモは本体のデータと
+ * 混ぜないよう、別の、保持期間を設定しないストアを使う。結果は複合キーごとのパスと行数で
+ * ある。
  */
 export async function runCompositePartitionDemoOnce(): Promise<void> {
   if (compositePartitionRunning.value) {
@@ -671,8 +673,8 @@ export async function runCompositePartitionDemoOnce(): Promise<void> {
  * partition spec の変更のデモを実行する
  *
  * 古い spec のデータファイルと新しい spec のデータファイルが、1 つのテーブルに残ることを
- * 見せる。保持期間を設定したストアでは値 transform の spec を使えないため、このデモは
- * 本体とは別の、保持期間を設定しないストアを使う。
+ * 見せる。時間 transform と値 transform の複合は保持期間と併用できるが、このデモは本体の
+ * データと混ぜないよう、別の、保持期間を設定しないストアを使う。
  */
 export async function runPartitionEvolutionDemoOnce(): Promise<void> {
   if (partitionEvolutionRunning.value) {
@@ -693,9 +695,9 @@ export async function runPartitionEvolutionDemoOnce(): Promise<void> {
 /**
  * NULL を含む値 transform のデモを実行する
  *
- * 保持期間を設定したストアでは値 transform のテーブルを作れないため、このデモは本体とは
- * 別の、保持期間を設定しないストアを使う。結果は transform の結果ごとのパスと行数であり、
- * NULL の行だけのパーティションには `p/null` が付く。
+ * このデモは本体のデータと混ぜないよう、別の、保持期間を設定しないストアを使う。値
+ * transform だけのパーティションは時間では期限切れにならない。結果は transform の結果ごとの
+ * パスと行数であり、NULL の行だけのパーティションには `p/null` が付く。
  */
 export async function runNullPartitionDemoOnce(): Promise<void> {
   if (nullPartitionRunning.value) {

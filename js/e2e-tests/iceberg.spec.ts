@@ -571,7 +571,7 @@ test("Iceberg の仮想 FS 読み取りを一通り検証する", async ({ page,
   const format = scenarioOf(results, "format_gaps");
   assertSucceeded(format);
   assert.equal(format.details["partitionFields"], 1);
-  assert.equal(format.details["partitionFieldName"], "_ake_partition_start");
+  assert.equal(format.details["partitionFieldName"], "_ake_partition_1000");
   assert.equal(format.details["partitionTransform"], "hour");
   assert.equal(format.details["partitionSourceId"], 1_000_000);
   assert.equal(format.details["partitionFieldId"], 1000);
@@ -604,11 +604,11 @@ test("Iceberg の仮想 FS 読み取りを一通り検証する", async ({ page,
   // metadata.json の partition spec は、ソースのカラムと identity transform になる
   assert.deepEqual(identity.details["spec"], {
     fields: 1,
-    name: "kind",
+    name: "_ake_partition_1000",
     transform: "identity",
     sourceId: 2,
     fieldId: 1000,
-    names: ["kind"],
+    names: ["_ake_partition_1000"],
     transforms: ["identity"],
     fieldIds: [1000],
   });
@@ -625,7 +625,7 @@ test("Iceberg の仮想 FS 読み取りを一通り検証する", async ({ page,
   assert.equal(partitionStats.length, 1);
   const [stat] = partitionStats;
   assert.equal(stat?.["transform"], "identity");
-  assert.equal(stat?.["name"], "kind");
+  assert.equal(stat?.["name"], "_ake_partition_1000");
   // ソースのカラムも identity transform の元になった kind になる
   assert.match(String(stat?.["source"]), /kind/u);
   // 開き直しても同じ指定なら使え、変えた指定は拒否する
@@ -656,11 +656,11 @@ test("Iceberg の仮想 FS 読み取りを一通り検証する", async ({ page,
   // metadata.json の partition spec は、ソースのカラムと identity transform になる
   assert.deepEqual(stringIdentity.details["spec"], {
     fields: 1,
-    name: "kind",
+    name: "_ake_partition_1000",
     transform: "identity",
     sourceId: 2,
     fieldId: 1000,
-    names: ["kind"],
+    names: ["_ake_partition_1000"],
     transforms: ["identity"],
     fieldIds: [1000],
   });
@@ -677,7 +677,7 @@ test("Iceberg の仮想 FS 読み取りを一通り検証する", async ({ page,
   assert.equal(stringPartitionStats.length, 1);
   const [stringStat] = stringPartitionStats;
   assert.equal(stringStat?.["transform"], "identity");
-  assert.equal(stringStat?.["name"], "kind");
+  assert.equal(stringStat?.["name"], "_ake_partition_1000");
   assert.match(String(stringStat?.["source"]), /kind/u);
   // 境界は UTF-8 のバイト列であり、空文字列から あ までを覆う
   assert.equal(String(stringStat?.["lower"]), "");
@@ -732,31 +732,31 @@ test("Iceberg の仮想 FS 読み取りを一通り検証する", async ({ page,
   }
   assert.deepEqual(valueSpecs["bucket_events"], {
     fields: 1,
-    name: "kind_bucket",
+    name: "_ake_partition_1000",
     transform: "bucket[16]",
     sourceId: 2,
     fieldId: 1000,
-    names: ["kind_bucket"],
+    names: ["_ake_partition_1000"],
     transforms: ["bucket[16]"],
     fieldIds: [1000],
   });
   assert.deepEqual(valueSpecs["identity_events"], {
     fields: 1,
-    name: "kind",
+    name: "_ake_partition_1000",
     transform: "identity",
     sourceId: 2,
     fieldId: 1000,
-    names: ["kind"],
+    names: ["_ake_partition_1000"],
     transforms: ["identity"],
     fieldIds: [1000],
   });
   assert.deepEqual(valueSpecs["void_events"], {
     fields: 1,
-    name: "kind_void",
+    name: "_ake_partition_1000",
     transform: "void",
     sourceId: 2,
     fieldId: 1000,
-    names: ["kind_void"],
+    names: ["_ake_partition_1000"],
     transforms: ["void"],
     fieldIds: [1000],
   });
@@ -800,9 +800,9 @@ test("Iceberg の仮想 FS 読み取りを一通り検証する", async ({ page,
     assert.fail("value_transforms の partitionStats が対応表ではない");
   }
   for (const [table, name, transform] of [
-    ["bucket_events", "kind_bucket", "bucket[16]"],
-    ["identity_events", "kind", "identity"],
-    ["void_events", "kind_void", "void"],
+    ["bucket_events", "_ake_partition_1000", "bucket[16]"],
+    ["identity_events", "_ake_partition_1000", "identity"],
+    ["void_events", "_ake_partition_1000", "void"],
   ] as const) {
     const stats = recordsOf(valueStats[table]);
     assert.equal(stats.length, 1, `統計の行数が違う: table=${table}`);
@@ -845,7 +845,7 @@ test("Iceberg の仮想 FS 読み取りを一通り検証する", async ({ page,
     assert.fail("composite_partition の spec が対応表ではない");
   }
   assert.equal(compositeSpec["fields"], 2);
-  assert.deepEqual(compositeSpec["names"], ["_ake_partition_start", "kind"]);
+  assert.deepEqual(compositeSpec["names"], ["_ake_partition_1000", "_ake_partition_1001"]);
   assert.deepEqual(compositeSpec["transforms"], ["hour", "identity"]);
   assert.deepEqual(compositeSpec["fieldIds"], [1000, 1001]);
   // DuckDB が複数フィールドのテーブルを読み、kind ごとの行数を返す
@@ -860,7 +860,7 @@ test("Iceberg の仮想 FS 読み取りを一通り検証する", async ({ page,
   assert.equal(compositeStats.length, 2);
   assert.equal(compositeStats[0]?.["transform"], "hour");
   assert.equal(compositeStats[1]?.["transform"], "identity");
-  assert.equal(compositeStats[1]?.["name"], "kind");
+  assert.equal(compositeStats[1]?.["name"], "_ake_partition_1001");
   assert.match(String(compositeStats[1]?.["source"]), /kind/u);
   // 開き直しても同じ指定なら使え、変えた指定は拒否する
   assert.equal(composite.details["reopenedCount"], 3);
@@ -896,6 +896,52 @@ test("Iceberg の仮想 FS 読み取りを一通り検証する", async ({ page,
   assert.ok(
     pathTexts.some((path) => !path.includes("/p/v1_")),
     "古い spec のデータファイルがない",
+  );
+
+  // データファイルが 0 件のままスキーマを広げても、commit できる
+  const emptySchema = scenarioOf(results, "empty_schema_evolution");
+  assertSucceeded(emptySchema);
+  assert.equal(emptySchema.details["commitError"], "");
+  // 保持期間でデータを外した版は、データファイルが 0 件である
+  assert.equal(emptySchema.details["beforeRows"], 0);
+  assert.equal(emptySchema.details["extendedAfterInitial"], 1);
+  assert.equal(emptySchema.details["count"], 2);
+  assert.deepEqual(emptySchema.details["regions"], ["osa", "tyo"]);
+  assert.equal(emptySchema.details["finalAfterExtended"], 1);
+  // 2 行は同じ時間パーティションに入るため、データファイルは 1 つになる
+  assert.equal(emptySchema.details["dataFiles"], 1);
+  assert.ok(Number(emptySchema.details["schemaCount"]) >= 2, "スキーマの履歴が増えていない");
+
+  // JSON テーブルのパーティションも、エンジンと metadata の両方へ day で渡る
+  const jsonPartition = scenarioOf(results, "json_partition");
+  assertSucceeded(jsonPartition);
+  assert.equal(jsonPartition.details["transform"], "day");
+  assert.equal(jsonPartition.details["dayAligned"], true);
+  assert.match(
+    String(jsonPartition.details["valuePartitionError"]),
+    /json tables|value partition/u,
+  );
+  assert.equal(jsonPartition.details["reopenedCount"], 2);
+  assert.equal(jsonPartition.details["mismatchError"], "PartitionSpecMismatchError");
+
+  // 保持期間が時間 transform の幅より短いテーブルは、公開 API が拒否する
+  const retentionUnit = scenarioOf(results, "retention_partition_unit");
+  assertSucceeded(retentionUnit);
+  const unitErrors = retentionUnit.details["errors"];
+  if (!isRecord(unitErrors)) {
+    assert.fail("retention_partition_unit の errors が対応表ではない");
+  }
+  for (const key of ["default", "hour", "day", "json"]) {
+    assert.match(
+      String(unitErrors[key]),
+      /retention is shorter than the partition unit/u,
+      `保持期間の検証が効いていない: key=${key}, error=${String(unitErrors[key])}`,
+    );
+  }
+  assert.equal(retentionUnit.details["boundaryError"], "");
+  assert.match(
+    String(retentionUnit.details["alterError"]),
+    /retention is shorter than the partition unit/u,
   );
 
   const nullPartition = scenarioOf(results, "null_partition");
@@ -978,9 +1024,9 @@ test("Iceberg の仮想 FS 読み取りを一通り検証する", async ({ page,
     assert.fail("null_partition の partitionStats が対応表ではない");
   }
   for (const [table, name, transform] of [
-    ["null_identity_events", "kind", "identity"],
-    ["null_bucket_events", "kind_bucket", "bucket[16]"],
-    ["null_string_events", "kind", "identity"],
+    ["null_identity_events", "_ake_partition_1000", "identity"],
+    ["null_bucket_events", "_ake_partition_1000", "bucket[16]"],
+    ["null_string_events", "_ake_partition_1000", "identity"],
   ] as const) {
     assert.equal(nullStatsErrors[table], "", `統計の取得に失敗した: table=${table}`);
     const stats = recordsOf(nullStats[table]);
@@ -1026,4 +1072,539 @@ test("2 つのタブから同じ Iceberg テーブルを読める", async ({ pag
     await page.evaluate(() => window.icebergExperiment.closeShared()).catch(() => {});
     await second.close();
   }
+});
+
+test("別のタブが partition spec を変えても、こちらの commit は失敗しない", async ({ page }) => {
+  // 同じディレクトリを 2 つのタブで開く。エンジンは共有されるが、登録している spec の履歴は
+  // タブごとにメモリへ持つため、commit の前にカタログから読み直さないと、古い履歴のまま
+  // 新しい spec のパスを説明できず、commit が永久に失敗する
+  const directory = `iceberg-shared-partition-${crypto.randomUUID()}`;
+  await page.goto("/iceberg.html");
+  await page.waitForFunction(() => typeof window.icebergExperiment === "object");
+
+  const second = await page.context().newPage();
+  try {
+    await second.goto("/iceberg.html");
+    await second.waitForFunction(() => typeof window.icebergExperiment === "object");
+    // 1 つ目のタブが先にテーブルを作り、公開する
+    await page.evaluate((name) => window.icebergExperiment.openIcebergShared(name), directory);
+    await page.evaluate(() => {
+      window.icebergExperiment.appendIcebergShared();
+    });
+    assert.equal(await page.evaluate(() => window.icebergExperiment.commitIcebergShared()), 1);
+    // 2 つ目のタブは、公開済みのテーブルを hour の spec として登録する
+    await second.evaluate((name) => window.icebergExperiment.openIcebergShared(name), directory);
+
+    // 1 つ目のタブが spec を identity へ変えて公開する
+    assert.equal(
+      await page.evaluate(() =>
+        window.icebergExperiment.alterIcebergShared({ column: "name", transform: "identity" }),
+      ),
+      1,
+    );
+    await page.evaluate(() => {
+      window.icebergExperiment.appendIcebergShared();
+    });
+    assert.equal(await page.evaluate(() => window.icebergExperiment.commitIcebergShared()), 2);
+
+    // 2 つ目のタブは、古い spec の履歴しか持っていないが、カタログから読み直して commit できる
+    await second.evaluate(() => {
+      window.icebergExperiment.appendIcebergShared();
+    });
+    const secondVersion = await second.evaluate(() =>
+      window.icebergExperiment.commitIcebergShared(),
+    );
+    assert.equal(secondVersion, 3);
+    // 古い spec と新しい spec の行が、どちらのタブからも読める
+    assert.equal(await second.evaluate(() => window.icebergExperiment.readIcebergShared()), 3);
+    assert.equal(await page.evaluate(() => window.icebergExperiment.readIcebergShared()), 3);
+
+    // 1 つ目のタブも、さらに追加して公開できる
+    await page.evaluate(() => {
+      window.icebergExperiment.appendIcebergShared();
+    });
+    assert.equal(await page.evaluate(() => window.icebergExperiment.commitIcebergShared()), 4);
+    assert.equal(await page.evaluate(() => window.icebergExperiment.readIcebergShared()), 4);
+  } finally {
+    await second.evaluate(() => window.icebergExperiment.closeIcebergShared()).catch(() => {});
+    await page.evaluate(() => window.icebergExperiment.closeIcebergShared()).catch(() => {});
+    await second.close();
+  }
+});
+
+test("spec を A→B→A と戻した commit が現在の spec を公開し、開き直しても一致する", async ({
+  page,
+}) => {
+  // 履歴の長さが同じまま現在の spec だけが戻る場合、カタログの現在の spec を優先すると、
+  // メモリ上の現在の spec が commit で公開されず、metadata.json の default-spec-id と、
+  // エンジンが新しい行に使う spec が食い違う
+  const directory = `iceberg-switch-${crypto.randomUUID()}`;
+  await page.goto("/iceberg.html");
+  await page.waitForFunction(() => typeof window.icebergExperiment === "object");
+  const result = await page.evaluate(
+    (name) => window.icebergExperiment.partitionSwitchRoundTrip(name),
+    directory,
+  );
+  // B から A へ戻した現在の spec (0) が、commit で公開される
+  assert.equal(result["returnedSpecId"], 0);
+  assert.equal(result["defaultSpecId"], 0);
+  assert.equal(result["specCount"], 2);
+  // 開き直しても default-spec-id は A のままで、すべての行を読める
+  const { reopened } = result;
+  if (!isRecord(reopened)) {
+    assert.fail("開き直したカタログの状態が対応表ではない");
+  }
+  assert.equal(reopened["defaultSpecId"], 0);
+  assert.equal(reopened["specCount"], 2);
+  assert.equal(result["count"], 3);
+});
+
+test("2 つのタブが spec を変えても、公開しない孤立した spec を残さない", async ({ page }) => {
+  const directory = `iceberg-orphan-spec-${crypto.randomUUID()}`;
+  await page.goto("/iceberg.html");
+  await page.waitForFunction(() => typeof window.icebergExperiment === "object");
+
+  const second = await page.context().newPage();
+  try {
+    await second.goto("/iceberg.html");
+    await second.waitForFunction(() => typeof window.icebergExperiment === "object");
+    // 両方のタブが、同じ履歴 (hour) でテーブルを登録する
+    await page.evaluate((name) => window.icebergExperiment.openIcebergShared(name), directory);
+    await second.evaluate((name) => window.icebergExperiment.openIcebergShared(name), directory);
+
+    // 1 つ目のタブがデータを公開する
+    await page.evaluate(() => {
+      window.icebergExperiment.appendIcebergShared();
+    });
+    assert.equal(await page.evaluate(() => window.icebergExperiment.commitIcebergShared()), 1);
+
+    // 1 つ目のタブが spec を変えるが、まだ公開しない
+    assert.equal(
+      await page.evaluate(() =>
+        window.icebergExperiment.alterIcebergShared({ column: "name", transform: "identity" }),
+      ),
+      1,
+    );
+
+    // 2 つ目のタブは古い履歴しか持たない。ここでエンジンを変更すると、このタブが公開しない
+    // spec がエンジンに残り、以後のどのタブの commit も失敗する
+    const rejection = await second.evaluate(async () => {
+      try {
+        await window.icebergExperiment.alterIcebergShared({ transform: "day" });
+        return "none";
+      } catch (error) {
+        return error instanceof Error ? error.name : String(error);
+      }
+    });
+    assert.equal(rejection, "PartitionSpecMismatchError");
+
+    // 1 つ目のタブは、失敗した要求の影響を受けずに公開できる
+    await page.evaluate(() => {
+      window.icebergExperiment.appendIcebergShared();
+    });
+    assert.equal(await page.evaluate(() => window.icebergExperiment.commitIcebergShared()), 2);
+
+    // 2 つ目のタブも、公開された履歴を取り込めば、もう一度 spec を変えられる
+    assert.equal(
+      await second.evaluate(() =>
+        window.icebergExperiment.alterIcebergShared({ transform: "day" }),
+      ),
+      2,
+    );
+    await second.evaluate(() => {
+      window.icebergExperiment.appendIcebergShared();
+    });
+    assert.equal(await second.evaluate(() => window.icebergExperiment.commitIcebergShared()), 3);
+
+    // 古い spec と新しい spec の行が、どちらのタブからも読める
+    assert.equal(await page.evaluate(() => window.icebergExperiment.readIcebergShared()), 3);
+    assert.equal(await second.evaluate(() => window.icebergExperiment.readIcebergShared()), 3);
+    const state = await second.evaluate(() => window.icebergExperiment.icebergSpecState());
+    assert.equal(state["defaultSpecId"], 2);
+    assert.equal(state["specCount"], 3);
+  } finally {
+    await second.evaluate(() => window.icebergExperiment.closeIcebergShared()).catch(() => {});
+    await page.evaluate(() => window.icebergExperiment.closeIcebergShared()).catch(() => {});
+    await second.close();
+  }
+});
+
+test("別のタブが spec を公開した後も、deleteWhere と compact が古い履歴で失敗しない", async ({
+  page,
+}) => {
+  const directory = `iceberg-shared-refresh-${crypto.randomUUID()}`;
+  await page.goto("/iceberg.html");
+  await page.waitForFunction(() => typeof window.icebergExperiment === "object");
+
+  const second = await page.context().newPage();
+  try {
+    await second.goto("/iceberg.html");
+    await second.waitForFunction(() => typeof window.icebergExperiment === "object");
+    await page.evaluate((name) => window.icebergExperiment.openIcebergShared(name), directory);
+    await second.evaluate((name) => window.icebergExperiment.openIcebergShared(name), directory);
+
+    // 1 つ目のタブが、同じ時間パーティションに 2 つのセグメントを公開する
+    await page.evaluate(() => {
+      window.icebergExperiment.appendIcebergShared();
+    });
+    assert.equal(await page.evaluate(() => window.icebergExperiment.commitIcebergShared()), 1);
+    await page.evaluate(() => {
+      window.icebergExperiment.appendIcebergShared();
+    });
+    assert.equal(await page.evaluate(() => window.icebergExperiment.commitIcebergShared()), 2);
+
+    // 1 つ目のタブが spec を identity へ変え、1 つのセグメントを公開する
+    assert.equal(
+      await page.evaluate(() =>
+        window.icebergExperiment.alterIcebergShared({ column: "name", transform: "identity" }),
+      ),
+      1,
+    );
+    await page.evaluate(() => {
+      window.icebergExperiment.appendIcebergShared();
+    });
+    assert.equal(await page.evaluate(() => window.icebergExperiment.commitIcebergShared()), 3);
+
+    // 2 つ目のタブは古い履歴しか持たないが、deleteWhere は公開の前に履歴を読み直す
+    assert.equal(await second.evaluate(() => window.icebergExperiment.deleteIcebergShared(1)), 1);
+    const afterDelete = await second.evaluate(() => window.icebergExperiment.icebergSpecState());
+    assert.equal(afterDelete["defaultSpecId"], 1);
+    assert.equal(afterDelete["specCount"], 2);
+
+    // 1 つ目のタブが、さらに別の spec を公開する
+    assert.equal(
+      await page.evaluate(() => window.icebergExperiment.alterIcebergShared({ transform: "day" })),
+      2,
+    );
+    await page.evaluate(() => {
+      window.icebergExperiment.appendIcebergShared();
+    });
+    assert.equal(await page.evaluate(() => window.icebergExperiment.commitIcebergShared()), 5);
+    await page.evaluate(() => {
+      window.icebergExperiment.appendIcebergShared();
+    });
+    assert.equal(await page.evaluate(() => window.icebergExperiment.commitIcebergShared()), 6);
+
+    // 2 つ目のタブは、古い履歴のままだと新しい spec のファイルを説明できない。公開の前に
+    // 履歴を読み直すため、コンパクションは成功する
+    const compacted = await second.evaluate(() => window.icebergExperiment.compactIcebergShared());
+    assert.ok(
+      compacted.compacted >= 1,
+      `コンパクションが行われていない: ${JSON.stringify(compacted)}`,
+    );
+    const state = await second.evaluate(() => window.icebergExperiment.icebergSpecState());
+    assert.equal(state["defaultSpecId"], 2);
+    assert.equal(state["specCount"], 3);
+    // 削除した 1 行を除いて、すべての行をどちらのタブからも読める
+    assert.equal(await page.evaluate(() => window.icebergExperiment.readIcebergShared()), 4);
+    assert.equal(await second.evaluate(() => window.icebergExperiment.readIcebergShared()), 4);
+  } finally {
+    await second.evaluate(() => window.icebergExperiment.closeIcebergShared()).catch(() => {});
+    await page.evaluate(() => window.icebergExperiment.closeIcebergShared()).catch(() => {});
+    await second.close();
+  }
+});
+
+test("別のタブがカラム追加後にそのカラムで spec を公開しても、こちらの commit は失敗しない", async ({
+  page,
+}) => {
+  const directory = `iceberg-schema-evolve-${crypto.randomUUID()}`;
+  await page.goto("/iceberg.html");
+  await page.waitForFunction(() => typeof window.icebergExperiment === "object");
+
+  const second = await page.context().newPage();
+  try {
+    await second.goto("/iceberg.html");
+    await second.waitForFunction(() => typeof window.icebergExperiment === "object");
+    await page.evaluate((name) => window.icebergExperiment.openIcebergShared(name), directory);
+    await second.evaluate((name) => window.icebergExperiment.openIcebergShared(name), directory);
+
+    // 1 つ目のタブが最初の版を公開する
+    await page.evaluate(() => {
+      window.icebergExperiment.appendIcebergShared();
+    });
+    assert.equal(await page.evaluate(() => window.icebergExperiment.commitIcebergShared()), 1);
+
+    // 1 つ目のタブが末尾へカラムを追加し、そのカラムで spec を公開する
+    await page.evaluate(() => window.icebergExperiment.extendIcebergSharedSchema());
+    assert.equal(
+      await page.evaluate(() =>
+        window.icebergExperiment.alterIcebergShared({ column: "note", transform: "identity" }),
+      ),
+      1,
+    );
+    assert.equal(await page.evaluate(() => window.icebergExperiment.commitIcebergShared()), 2);
+
+    // 2 つ目のタブは古いスキーマのままである。commit の前にカタログの現在のスキーマを
+    // 取り込まないと、追加したカラムで作られた spec を恒久的に拒否してしまう
+    assert.equal(await second.evaluate(() => window.icebergExperiment.commitIcebergShared()), 2);
+    assert.equal(await second.evaluate(() => window.icebergExperiment.readIcebergShared()), 1);
+
+    // 2 つ目のタブも、取り込んだスキーマのまま spec を戻して公開できる
+    assert.equal(
+      await second.evaluate(() =>
+        window.icebergExperiment.alterIcebergShared({ transform: "hour" }),
+      ),
+      0,
+    );
+    assert.equal(await second.evaluate(() => window.icebergExperiment.commitIcebergShared()), 3);
+    const state = await second.evaluate(() => window.icebergExperiment.icebergSpecState());
+    assert.equal(state["defaultSpecId"], 0);
+    assert.equal(state["specCount"], 2);
+    assert.equal(await second.evaluate(() => window.icebergExperiment.readIcebergShared()), 1);
+  } finally {
+    await second.evaluate(() => window.icebergExperiment.closeIcebergShared()).catch(() => {});
+    await page.evaluate(() => window.icebergExperiment.closeIcebergShared()).catch(() => {});
+    await second.close();
+  }
+});
+
+test("複数パーティションのコンパクションが、書き換えていないファイルも公開できる", async ({
+  page,
+}) => {
+  const directory = `iceberg-compact-${crypto.randomUUID()}`;
+  await page.goto("/iceberg.html");
+  await page.waitForFunction(() => typeof window.icebergExperiment === "object");
+  const result = await page.evaluate(
+    (name) => window.icebergExperiment.multiPartitionCompact(name),
+    directory,
+  );
+  // 3 つのセグメントを 2 つのパーティションに置き、片方の 2 つだけを書き換える
+  assert.equal(result["beforeSegments"], 3);
+  assert.equal(result["beforePartitions"], 2);
+  assert.equal(result["compacted"], 1);
+  assert.equal(result["replaced"], 2);
+  assert.equal(result["count"], 3);
+  assert.equal(result["dataFiles"], 2);
+});
+
+test("0 ファイルのテーブルのスキーマ拡張は、コンパクションの後も commit できる", async ({
+  page,
+}) => {
+  const directory = `iceberg-schema-${crypto.randomUUID()}`;
+  await page.goto("/iceberg.html");
+  await page.waitForFunction(() => typeof window.icebergExperiment === "object");
+  const result = await page.evaluate(
+    (name) => window.icebergExperiment.schemaExtensionAfterCompact(name),
+    directory,
+  );
+  // リテンションでデータファイルが 0 になったテーブルのスキーマを広げる
+  assert.equal(result["filesAfterExpiry"], 0);
+  assert.equal(result["compacted"], 0);
+  // コンパクションが公開する版を作らなかったため、スキーマの変更は次の commit で公開する
+  assert.equal(result["commitError"], "none");
+  assert.equal(result["count"], 1);
+  assert.deepEqual(result["userFields"], ["id", "value", "name", "note"]);
+  assert.equal(result["specCount"], 1);
+});
+
+test("スキーマ拡張の commit 直後のコンパクションが、置き換え済みの入力で中断しない", async ({
+  page,
+}) => {
+  // スキーマを広げるための書き換えは、過去の版が参照するファイルを読めるように、元の
+  // セグメントをエンジンの確定済みの一覧に残す。その入力をコンパクションの候補に残すと、
+  // 行リネージを持たない入力を書き直そうとして、コンパクションが中断する
+  const directory = `iceberg-schema-compact-${crypto.randomUUID()}`;
+  await page.goto("/iceberg.html");
+  await page.waitForFunction(() => typeof window.icebergExperiment === "object");
+  const result = await page.evaluate(
+    (name) => window.icebergExperiment.schemaExtensionThenCompaction(name),
+    directory,
+  );
+  assert.equal(result["commitError"], "none", "スキーマの拡張を公開できていない");
+  // 置き換え済みの入力を候補から外し、書き換えの出力と追記したセグメントをまとめられる
+  assert.equal(result["compactError"], "none", "コンパクションが中断した");
+  assert.equal(result["compacted"], 1);
+  assert.equal(result["replaced"], 2);
+  assert.equal(result["readError"], "none", "コンパクション後の行を読めない");
+  assert.equal(result["count"], 2);
+  assert.equal(result["dataFiles"], 1);
+});
+
+test("コンパクションの公開に失敗しても、公開済みのスキーマの書き換えの出力を削除しない", async ({
+  page,
+}) => {
+  // コンパクションの前に公開したスキーマの書き換えの出力まで退役させると、現行の
+  // metadata.json が参照する Parquet が確定済みの一覧から外れ、行が読めなくなる
+  const directory = `iceberg-publish-failure-${crypto.randomUUID()}`;
+  await page.goto("/iceberg.html");
+  await page.waitForFunction(() => typeof window.icebergExperiment === "object");
+  const result = await page.evaluate(
+    (name) => window.icebergExperiment.compactionPublishFailure(name),
+    directory,
+  );
+  assert.notEqual(result["compactError"], "none", "コンパクションの公開が失敗していない");
+  assert.equal(result["readError"], "none", "公開済みの書き換えの出力が読めなくなっている");
+  assert.equal(result["count"], 1);
+  // 現行の metadata.json が参照する Parquet を、削除待ちに載せていない
+  assert.deepEqual(result["retiredCurrentFiles"], [], "公開済みの出力を退役させている");
+  // 壊した記録を戻した後も、どちらのテーブルの行も読める
+  assert.equal(result["afterRestoreCount"], 1);
+  assert.equal(result["afterRestoreOtherCount"], 2);
+});
+
+test("別のタブが公開しないまま spec を A→B→A と戻したら、こちらの変更を拒否する", async ({
+  page,
+}) => {
+  // 履歴の長さと定義が同じでも、エンジンの現在の spec だけが変わっている場合がある。
+  // それを見落とすと、このタブが公開する default-spec-id と、エンジンが新しい行に使う
+  // spec が食い違う
+  const directory = `iceberg-switch-conflict-${crypto.randomUUID()}`;
+  await page.goto("/iceberg.html");
+  await page.waitForFunction(() => typeof window.icebergExperiment === "object");
+
+  const second = await page.context().newPage();
+  try {
+    await second.goto("/iceberg.html");
+    await second.waitForFunction(() => typeof window.icebergExperiment === "object");
+    // 両方のタブが、同じ履歴 (hour) でテーブルを登録する
+    await page.evaluate((name) => window.icebergExperiment.openIcebergShared(name), directory);
+    await second.evaluate((name) => window.icebergExperiment.openIcebergShared(name), directory);
+
+    // 1 つ目のタブが spec A (hour) で公開し、次に B (identity) へ変えて公開する
+    await page.evaluate(() => {
+      window.icebergExperiment.appendIcebergShared();
+    });
+    assert.equal(await page.evaluate(() => window.icebergExperiment.commitIcebergShared()), 1);
+    assert.equal(
+      await page.evaluate(() =>
+        window.icebergExperiment.alterIcebergShared({ column: "name", transform: "identity" }),
+      ),
+      1,
+    );
+    await page.evaluate(() => {
+      window.icebergExperiment.appendIcebergShared();
+    });
+    assert.equal(await page.evaluate(() => window.icebergExperiment.commitIcebergShared()), 2);
+
+    // 2 つ目のタブが、公開された履歴を取り込んでから、まだ公開しないまま A へ戻す。
+    // 履歴の長さは 2 のままで、エンジンが新しい行に使う spec だけが A になる
+    assert.equal(await second.evaluate(() => window.icebergExperiment.commitIcebergShared()), 2);
+    assert.equal(
+      await second.evaluate(() =>
+        window.icebergExperiment.alterIcebergShared({ transform: "hour" }),
+      ),
+      0,
+    );
+
+    // 1 つ目のタブの現在の spec は B だが、エンジンの現在の spec は A になっている
+    const rejection = await page.evaluate(async () => {
+      try {
+        await window.icebergExperiment.alterIcebergShared({
+          column: "name",
+          transform: "identity",
+        });
+        return "none";
+      } catch (error) {
+        return error instanceof Error ? error.name : String(error);
+      }
+    });
+    assert.equal(rejection, "PartitionSpecMismatchError", "未公開の spec の切り替えを上書きした");
+
+    // 2 つ目のタブが A を公開すると、どちらのタブも新しい現在の spec に揃う
+    await second.evaluate(() => {
+      window.icebergExperiment.appendIcebergShared();
+    });
+    assert.equal(await second.evaluate(() => window.icebergExperiment.commitIcebergShared()), 3);
+    const secondState = await second.evaluate(() => window.icebergExperiment.icebergSpecState());
+    assert.equal(secondState["defaultSpecId"], 0);
+    // 1 つ目のタブも、公開された現在の spec を取り込んでから commit できる
+    await page.evaluate(() => {
+      window.icebergExperiment.appendIcebergShared();
+    });
+    assert.equal(await page.evaluate(() => window.icebergExperiment.commitIcebergShared()), 4);
+    const state = await page.evaluate(() => window.icebergExperiment.icebergSpecState());
+    assert.equal(state["defaultSpecId"], 0);
+    assert.equal(state["specCount"], 2);
+    // どちらのタブからも、すべての行を読める
+    assert.equal(await page.evaluate(() => window.icebergExperiment.readIcebergShared()), 4);
+    assert.equal(await second.evaluate(() => window.icebergExperiment.readIcebergShared()), 4);
+  } finally {
+    await second.evaluate(() => window.icebergExperiment.closeIcebergShared()).catch(() => {});
+    await page.evaluate(() => window.icebergExperiment.closeIcebergShared()).catch(() => {});
+    await second.close();
+  }
+});
+
+test("deleteWhere の公開で spec の変更を完了し、別のタブの default-spec-id を巻き戻さない", async ({
+  page,
+}) => {
+  // spec の変更は commit だけでなく、deleteWhere の公開でも完了する。変更を残したままに
+  // すると、以後の読み直しでこのタブの古い現在の spec を優先し、別のタブが公開した
+  // 新しい spec を巻き戻す
+  const directory = `iceberg-delete-spec-${crypto.randomUUID()}`;
+  await page.goto("/iceberg.html");
+  await page.waitForFunction(() => typeof window.icebergExperiment === "object");
+
+  const second = await page.context().newPage();
+  try {
+    await second.goto("/iceberg.html");
+    await second.waitForFunction(() => typeof window.icebergExperiment === "object");
+    await page.evaluate((name) => window.icebergExperiment.openIcebergShared(name), directory);
+    await second.evaluate((name) => window.icebergExperiment.openIcebergShared(name), directory);
+
+    // 1 つ目のタブが、spec A (hour) で行を公開する
+    await page.evaluate(() => {
+      window.icebergExperiment.appendIcebergShared();
+    });
+    assert.equal(await page.evaluate(() => window.icebergExperiment.commitIcebergShared()), 1);
+    // spec を B (identity) へ変え、commit せずに deleteWhere で公開する
+    assert.equal(
+      await page.evaluate(() =>
+        window.icebergExperiment.alterIcebergShared({ column: "name", transform: "identity" }),
+      ),
+      1,
+    );
+    assert.equal(await page.evaluate(() => window.icebergExperiment.deleteIcebergShared(1)), 1);
+    const afterDelete = await page.evaluate(() => window.icebergExperiment.icebergSpecState());
+    assert.equal(afterDelete["defaultSpecId"], 1, "deleteWhere が spec の変更を公開していない");
+
+    // 2 つ目のタブが履歴を取り込み、さらに別の spec C (day) を公開する
+    assert.equal(await second.evaluate(() => window.icebergExperiment.commitIcebergShared()), 2);
+    assert.equal(
+      await second.evaluate(() =>
+        window.icebergExperiment.alterIcebergShared({ transform: "day" }),
+      ),
+      2,
+    );
+    await second.evaluate(() => {
+      window.icebergExperiment.appendIcebergShared();
+    });
+    assert.equal(await second.evaluate(() => window.icebergExperiment.commitIcebergShared()), 3);
+
+    // 1 つ目のタブは、deleteWhere で完了した spec の変更を残していないため、公開された
+    // 新しい現在の spec を取り込んで commit する。追記は、別のタブの commit をまたいで
+    // 未 flush のまま残らないよう、この commit の直前に置く。250 ms の自動 flush が
+    // 別のタブの commit の前に届くと、このタブの追記がその版で公開され、版番号がずれる
+    await page.evaluate(() => {
+      window.icebergExperiment.appendIcebergShared();
+    });
+    assert.equal(await page.evaluate(() => window.icebergExperiment.commitIcebergShared()), 4);
+    const state = await page.evaluate(() => window.icebergExperiment.icebergSpecState());
+    assert.equal(state["defaultSpecId"], 2, "default-spec-id が古い spec に巻き戻っている");
+    assert.equal(state["specCount"], 3);
+    // 削除した 1 行を除いて、どちらのタブからもすべての行を読める
+    assert.equal(await page.evaluate(() => window.icebergExperiment.readIcebergShared()), 2);
+    assert.equal(await second.evaluate(() => window.icebergExperiment.readIcebergShared()), 2);
+  } finally {
+    await second.evaluate(() => window.icebergExperiment.closeIcebergShared()).catch(() => {});
+    await page.evaluate(() => window.icebergExperiment.closeIcebergShared()).catch(() => {});
+    await second.close();
+  }
+});
+
+test("スキーマ拡張の後に開き直したストアでも、コンパクションが中断しない", async ({ page }) => {
+  // 開き直すと、エンジンは書き換えの入力と出力の両方を一覧へ戻す。カタログの現在の版が
+  // 持つ来歴だけで書き直すと、来歴の無い入力を候補にしてしまい、コンパクションが中断する
+  const directory = `iceberg-schema-reopen-${crypto.randomUUID()}`;
+  await page.goto("/iceberg.html");
+  await page.waitForFunction(() => typeof window.icebergExperiment === "object");
+  const result = await page.evaluate(
+    (name) => window.icebergExperiment.schemaExtensionReopenCompaction(name),
+    directory,
+  );
+  assert.equal(result["firstError"], "none", "開き直した後のコンパクションが中断した");
+  assert.equal(result["first"], 1);
+  assert.equal(result["secondError"], "none");
+  assert.equal(result["count"], 2);
 });

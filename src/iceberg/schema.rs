@@ -10,10 +10,17 @@
 //! パーティションのフィールドは、受け付けた時刻の開始位置を持つ `_ake_partition_start` の
 //! 時間 transform (`month`、`hour`、`day`) か、ユーザーのカラムを使う値 transform
 //! (`identity`、`bucket[N]`、`void`) である。1 つ以上のフィールドを並べた
-//! partition spec を作り、フィールドの field ID は 1000 から連番で振る。identity transform の
+//! partition spec を作り、フィールドの field ID は 1000 から振る。identity transform の
 //! ソースは Int64 か String のカラムであり、ほかの値 transform のソースは Int64 のカラムで
 //! ある。ユーザーのカラムの後ろに、パーティション用のカラムを 1 つ足す。値 transform でも
 //! このカラムは残す。データファイルの形をパーティションの種類によらず同じにするためである。
+//!
+//! partition spec のフィールド名は、ユーザーのカラム名ではなく field ID から作る
+//! (`_ake_partition_<field-id>`)。Avro の識別子規則 (`[A-Za-z_][A-Za-z0-9_]*`) を満たさない
+//! カラム名 (非 ASCII やハイフンを含む名前) を、そのまま manifest に書かないためである。
+//! field ID は spec の履歴全体で共有し、同じソースと transform のフィールドは既存の ID を
+//! 再利用する。Iceberg の仕様では、テーブル全体で partition field ID を一意にし、同じ
+//! フィールドには同じ ID を使う。
 
 use alloc::format;
 use alloc::string::{String, ToString};
@@ -215,19 +222,6 @@ impl PartitionTransform {
             Self::Identity | Self::Bucket(_) | Self::Void => return None,
         })
     }
-
-    /// partition spec に書くフィールド名を返す。
-    ///
-    /// 時間 transform は合成カラムの名前、値 transform はソースのカラム名に transform を
-    /// 表す接尾辞を付けた名前になる。時間 transform では `column` を使わない。
-    pub fn partition_field_name(self, column: &str) -> String {
-        match self {
-            Self::Identity => String::from(column),
-            Self::Bucket(_) => format!("{column}_bucket"),
-            Self::Void => format!("{column}_void"),
-            Self::Month | Self::Hour | Self::Day => String::from(PARTITION_COLUMN_NAME),
-        }
-    }
 }
 
 /// `name[parameter]` の形から、角括弧の中身を取り出す。
@@ -255,16 +249,14 @@ fn parse_transform_parameter(parameter: &str) -> Option<u32> {
 /// Iceberg の partition spec の、Ake が使う 1 フィールド分。
 ///
 /// ソースはユーザーのカラムの field ID か、時間 transform の合成 timestamp カラムの
-/// field ID である。パーティションのフィールド名は、identity transform ではソースの
-/// カラム名、時間 transform では合成カラムの名前を使う。
+/// field ID である。パーティションのフィールド名は field ID から決めるため、この構造体は
+/// 名前を持たない。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PartitionField {
     /// ソースの field ID。
     pub source_id: i32,
     /// 変換。
     pub transform: PartitionTransform,
-    /// partition spec に書くフィールド名。
-    pub name: String,
     /// パーティションのフィールドの Iceberg のデータ型。
     ///
     /// identity transform は、ソースのカラムの型 (Int64 は `long`、String は `string`) に
@@ -279,64 +271,49 @@ impl PartitionField {
         Self {
             source_id: PARTITION_COLUMN_ID,
             transform,
-            name: PARTITION_COLUMN_NAME.to_string(),
             value_kind: PartitionValueKind::Int,
         }
     }
 
     /// ユーザーのカラムの値を使う値 transform のフィールドを作る。
     ///
-    /// `column` はソースのカラム名であり、partition spec に書くフィールド名は transform に
-    /// 合わせて決める。`source_type` はソースのカラムの型であり、identity transform の
-    /// パーティションの型を決める。identity transform では Int64 か String、ほかの値
-    /// transform では Int64 でなければならない。
+    /// `source_type` はソースのカラムの型であり、identity transform のパーティションの型を
+    /// 決める。identity transform では Int64 か String、ほかの値 transform では Int64 で
+    /// なければならない。
     pub fn user_column(
         source_id: i32,
-        column: &str,
         transform: PartitionTransform,
         source_type: DataType,
     ) -> Self {
         Self {
             source_id,
             transform,
-            name: transform.partition_field_name(column),
             value_kind: value_kind_of(transform, source_type),
         }
     }
 
     /// ユーザーのカラムの Int64 値を使う identity transform のフィールドを作る。
-    pub fn identity(source_id: i32, column: &str) -> Self {
-        Self::user_column(
-            source_id,
-            column,
-            PartitionTransform::Identity,
-            DataType::Int64,
-        )
+    pub fn identity(source_id: i32) -> Self {
+        Self::user_column(source_id, PartitionTransform::Identity, DataType::Int64)
     }
 
     /// ユーザーのカラムの String 値を使う identity transform のフィールドを作る。
-    pub fn string_identity(source_id: i32, column: &str) -> Self {
-        Self::user_column(
-            source_id,
-            column,
-            PartitionTransform::Identity,
-            DataType::String,
-        )
+    pub fn string_identity(source_id: i32) -> Self {
+        Self::user_column(source_id, PartitionTransform::Identity, DataType::String)
     }
 
     /// ユーザーのカラムの Int64 値を使う bucket transform のフィールドを作る。
-    pub fn bucket(source_id: i32, column: &str, buckets: u32) -> Self {
+    pub fn bucket(source_id: i32, buckets: u32) -> Self {
         Self::user_column(
             source_id,
-            column,
             PartitionTransform::Bucket(buckets),
             DataType::Int64,
         )
     }
 
     /// ユーザーのカラムの Int64 値を使う void transform のフィールドを作る。
-    pub fn void(source_id: i32, column: &str) -> Self {
-        Self::user_column(source_id, column, PartitionTransform::Void, DataType::Int64)
+    pub fn void(source_id: i32) -> Self {
+        Self::user_column(source_id, PartitionTransform::Void, DataType::Int64)
     }
 
     /// identity transform のフィールドかどうかを返す。
@@ -383,34 +360,39 @@ impl PartitionField {
 ///
 /// 1 つ以上のフィールドからなる。フィールドの並び順が、manifest の partition タプルの並び順と
 /// manifest list の要約の並び順である。単一フィールドの指定は、1 フィールドの spec として
-/// 扱う。
+/// 扱う。パーティションのフィールド名と field ID は spec 単体では決まらず、履歴全体で共有する
+/// ため、`partition_field_ids` が決める。
+///
+/// エンジンが行の振り分けに使う [`crate::partition::PartitionSpec`] とは別の型である。
+/// こちらは Iceberg のメタデータに書く layout であり、ソースのカラムの型から partition 値の
+/// 型まで決める。
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PartitionSpec {
+pub struct PartitionLayout {
     /// パーティションのフィールド。空にはならない。
     fields: Vec<PartitionField>,
 }
 
-impl PartitionSpec {
+impl PartitionLayout {
     /// フィールドの並びから spec を作る。
-    ///
-    /// パーティションのフィールド名は、partition spec の中で一意にする。identity transform は
-    /// ソースのカラム名、ほかの値 transform はカラム名に transform を表す接尾辞を付けた名前、
-    /// 時間 transform は合成カラムの名前になる。名前が重複する場合は、transform の名前を
-    /// さらに付けて区別する。
     pub fn new(fields: Vec<PartitionField>) -> Self {
         debug_assert!(
             !fields.is_empty(),
             "never happens: a partition spec has at least one field"
         );
-        let mut used = alloc::collections::BTreeSet::new();
-        let fields = fields
-            .into_iter()
-            .map(|mut field| {
-                field.name = unique_field_name(&field.name, field.transform, &mut used);
-                field
-            })
-            .collect();
         Self { fields }
+    }
+
+    /// フィールドの並びを検証してから spec を作る。
+    ///
+    /// フィールドは 1 つ以上 [`crate::partition_path::MAX_PARTITION_FIELDS`] 以下であり、
+    /// 受け付けた時刻を使う時間 transform のフィールドは 1 つまでである。同じソースと
+    /// transform の組を 2 回書くと、partition field ID と Avro のフィールド名が重複した
+    /// 仕様違反の metadata になるため拒否する。
+    pub fn try_new(fields: Vec<PartitionField>) -> Result<Self, String> {
+        // 空の並びも検証で拒否するため、`new` の debug_assert を通さずに組み立てる
+        let layout = Self { fields };
+        validate_partition_layout(&layout)?;
+        Ok(layout)
     }
 
     /// 受け付けた時刻の開始位置を使う時間 transform 1 つで分ける spec を作る。
@@ -421,40 +403,34 @@ impl PartitionSpec {
     /// ユーザーのカラムの値を使う値 transform 1 つで分ける spec を作る。
     pub fn user_column(
         source_id: i32,
-        column: &str,
         transform: PartitionTransform,
         source_type: DataType,
     ) -> Self {
         Self::new(alloc::vec![PartitionField::user_column(
             source_id,
-            column,
             transform,
             source_type,
         )])
     }
 
     /// ユーザーのカラムの Int64 値を使う identity transform の spec を作る。
-    pub fn identity(source_id: i32, column: &str) -> Self {
-        Self::new(alloc::vec![PartitionField::identity(source_id, column)])
+    pub fn identity(source_id: i32) -> Self {
+        Self::new(alloc::vec![PartitionField::identity(source_id)])
     }
 
     /// ユーザーのカラムの String 値を使う identity transform の spec を作る。
-    pub fn string_identity(source_id: i32, column: &str) -> Self {
-        Self::new(alloc::vec![PartitionField::string_identity(
-            source_id, column,
-        )])
+    pub fn string_identity(source_id: i32) -> Self {
+        Self::new(alloc::vec![PartitionField::string_identity(source_id)])
     }
 
     /// ユーザーのカラムの Int64 値を使う bucket transform の spec を作る。
-    pub fn bucket(source_id: i32, column: &str, buckets: u32) -> Self {
-        Self::new(alloc::vec![PartitionField::bucket(
-            source_id, column, buckets,
-        )])
+    pub fn bucket(source_id: i32, buckets: u32) -> Self {
+        Self::new(alloc::vec![PartitionField::bucket(source_id, buckets)])
     }
 
     /// ユーザーのカラムの Int64 値を使う void transform の spec を作る。
-    pub fn void(source_id: i32, column: &str) -> Self {
-        Self::new(alloc::vec![PartitionField::void(source_id, column)])
+    pub fn void(source_id: i32) -> Self {
+        Self::new(alloc::vec![PartitionField::void(source_id)])
     }
 
     /// パーティションのフィールドの並びを返す。
@@ -488,7 +464,7 @@ impl PartitionSpec {
     /// 単一フィールドの spec の、パーティションのフィールドの Iceberg のデータ型を返す。
     ///
     /// 複数フィールドの spec では、フィールドごとに型が違い得るため、この関数ではなく
-    /// [`PartitionSpec::fields`] の各フィールドの [`PartitionField::value_kind`] を使う。
+    /// [`PartitionLayout::fields`] の各フィールドの [`PartitionField::value_kind`] を使う。
     pub fn value_kind(&self) -> PartitionValueKind {
         self.fields[0].value_kind
     }
@@ -504,46 +480,131 @@ impl PartitionSpec {
     }
 }
 
-/// partition spec の中で一意な、パーティションのフィールド名を返す。
+/// partition spec 1 つ分のフィールドが、Iceberg の metadata.json に書ける形か確かめる。
 ///
-/// 名前が重複する場合は transform の名前を付け、それでも重複する場合はフィールドの位置を
-/// 付ける。Avro のフィールド名に使える文字だけになるように、transform の名前からは
-/// 角括弧を外す。
-fn unique_field_name(
-    base: &str,
-    transform: PartitionTransform,
-    used: &mut alloc::collections::BTreeSet<String>,
-) -> String {
-    if used.insert(base.to_string()) {
-        return base.to_string();
+/// 同じソースと transform の組を 2 回書くと、履歴全体で共有する partition field ID が
+/// 重複し、Avro のフィールド名も重複する。時間 transform を 2 つ以上書くと、リテンションが
+/// どのウィンドウで期限切れを判定するか決められない。どちらも metadata の仕様違反になるため、
+/// 公開 API から組み立てる前に拒否する。
+fn validate_partition_layout(partition: &PartitionLayout) -> Result<(), String> {
+    let fields = partition.fields();
+    if fields.is_empty() {
+        return Err(String::from(
+            "an iceberg partition spec requires at least one field",
+        ));
     }
-    let suffixed = format!("{base}_{}", transform_suffix(transform));
-    if used.insert(suffixed.clone()) {
-        return suffixed;
+    if fields.len() > crate::partition_path::MAX_PARTITION_FIELDS {
+        return Err(format!(
+            "an iceberg partition spec has too many fields: fields={}",
+            fields.len()
+        ));
     }
-    let mut index = 2;
-    loop {
-        let candidate = format!("{base}_{index}");
-        if used.insert(candidate.clone()) {
-            return candidate;
+    if fields
+        .iter()
+        .filter(|field| !field.uses_user_column())
+        .count()
+        > 1
+    {
+        return Err(String::from(
+            "an iceberg partition spec allows at most one time transform",
+        ));
+    }
+    for (index, field) in fields.iter().enumerate() {
+        if fields[..index].iter().any(|previous| {
+            previous.source_id == field.source_id && previous.transform == field.transform
+        }) {
+            return Err(format!(
+                "an iceberg partition spec has a duplicate field: source-id={}, transform={}",
+                field.source_id,
+                field.transform.name()
+            ));
         }
-        index += 1;
     }
+    Ok(())
 }
 
-/// transform の名前を、Avro のフィールド名に使える形にしたものを返す。
-///
-/// `bucket[16]` は `bucket_16` になる。
-fn transform_suffix(transform: PartitionTransform) -> String {
-    let mut suffix = String::new();
-    for character in transform.name().chars() {
-        match character {
-            '[' => suffix.push('_'),
-            ']' => {}
-            other => suffix.push(other),
-        }
+/// partition spec の履歴が、Iceberg の metadata.json に書ける形か確かめる。
+pub(crate) fn validate_partition_layouts(partitions: &[PartitionLayout]) -> Result<(), String> {
+    if partitions.is_empty() {
+        return Err(String::from(
+            "an iceberg partition spec history requires at least one spec",
+        ));
     }
-    suffix
+    for partition in partitions {
+        validate_partition_layout(partition)?;
+    }
+    Ok(())
+}
+
+/// partition spec に書く、パーティションのフィールド名の接頭辞。
+const PARTITION_FIELD_NAME_PREFIX: &str = "_ake_partition_";
+
+/// field ID から、partition spec に書くパーティションのフィールド名を作る。
+///
+/// 名前は `_ake_partition_<field-id>` であり、Avro の識別子規則
+/// (`[A-Za-z_][A-Za-z0-9_]*`) を満たす。field ID はテーブル全体で一意であるため、名前も
+/// 一意になる。ユーザーのカラム名 (非 ASCII やハイフンを含み得る) を Avro の名前として
+/// 書かないため、この形にする。
+pub(crate) fn partition_field_name(field_id: i32) -> String {
+    format!("{PARTITION_FIELD_NAME_PREFIX}{field_id}")
+}
+
+/// spec の履歴の、各 spec のパーティションの field ID を返す。
+///
+/// Iceberg の仕様では、partition field ID はテーブル全体で一意であり、同じフィールド
+/// (source-id と transform の組) には同じ ID を使う。履歴を spec ID の昇順にたどり、
+/// 既に現れた組にはその ID を再利用し、新しい組だけ [`PARTITION_FIELD_ID`] から順に
+/// 採番する。`last-partition-id` は、割り当てた ID の最大値である。
+pub(crate) fn partition_field_ids(specs: &[PartitionLayout]) -> PartitionFieldIds {
+    let mut assigned: alloc::collections::BTreeMap<(i32, String), i32> =
+        alloc::collections::BTreeMap::new();
+    let mut next = PARTITION_FIELD_ID;
+    let mut per_spec = Vec::new();
+    for spec in specs {
+        let mut field_ids = Vec::new();
+        for field in spec.fields() {
+            let key = (field.source_id, field.transform.name());
+            let field_id = match assigned.get(&key) {
+                Some(field_id) => *field_id,
+                None => {
+                    let field_id = next;
+                    next = next
+                        .checked_add(1)
+                        .expect("never fails: partition field ids fit in i32");
+                    assigned.insert(key, field_id);
+                    field_id
+                }
+            };
+            field_ids.push(field_id);
+        }
+        per_spec.push(field_ids);
+    }
+    PartitionFieldIds { per_spec }
+}
+
+/// spec の履歴の、spec ごとの partition field ID。
+pub(crate) struct PartitionFieldIds {
+    /// spec ID の昇順に並ぶ、spec ごとの field ID。
+    per_spec: Vec<Vec<i32>>,
+}
+
+impl PartitionFieldIds {
+    /// 指定した spec の field ID を返す。
+    pub(crate) fn of(&self, spec_id: usize) -> &[i32] {
+        self.per_spec
+            .get(spec_id)
+            .expect("never fails: the spec id is an index of the history")
+    }
+
+    /// spec ID の昇順に並ぶ、spec ごとの field ID を返す。
+    pub(crate) fn per_spec(&self) -> &[Vec<i32>] {
+        &self.per_spec
+    }
+
+    /// 履歴のすべてのフィールドの、最大の field ID を返す。履歴が空なら `None`。
+    pub(crate) fn last(&self) -> Option<i32> {
+        self.per_spec.iter().flatten().max().copied()
+    }
 }
 
 /// ソースのカラムの型から、パーティションのフィールドの Iceberg のデータ型を決める。
@@ -692,35 +753,25 @@ pub(crate) fn schema_json(fields: &[Field]) -> String {
 
 /// manifest と metadata.json に書く、partition spec の fields 配列を作る。
 ///
-/// field ID は [`PARTITION_FIELD_ID`] から始まる連番である。フィールドの並び順は spec の
-/// 並び順と同じであり、manifest の partition タプルの並び順と一致する。
-#[cfg(test)]
-pub(crate) fn partition_fields_json(partition: &PartitionSpec) -> String {
-    partition_fields_json_with_offset(partition, PARTITION_FIELD_ID)
-}
-
-/// 先頭の field ID を指定して、partition spec の fields 配列を作る。
-///
-/// partition spec を変えたテーブルでは、履歴の spec ごとにフィールドの field ID が重ならない
-/// ようにする。Iceberg の partition field ID はテーブル全体で一意であり、`last-partition-id`
-/// は履歴のすべてのフィールドの最大の ID である。Ake は spec ID の昇順に、それぞれの spec の
-/// フィールドの数だけ ID を進める。
-pub(crate) fn partition_fields_json_with_offset(
-    partition: &PartitionSpec,
-    first_field_id: i32,
+/// `field_ids` は spec のフィールドの並びと同じ順の field ID である。フィールド名は field ID
+/// から決める。フィールドの並び順は spec の並び順と同じであり、manifest の partition タプルの
+/// 並び順と一致する。
+pub(crate) fn partition_fields_json_with_ids(
+    partition: &PartitionLayout,
+    field_ids: &[i32],
 ) -> String {
+    debug_assert_eq!(
+        partition.fields().len(),
+        field_ids.len(),
+        "never happens: every partition field has a field id"
+    );
     nojson::json(|f| {
         f.array(|a| {
-            for (index, field) in partition.fields().iter().enumerate() {
+            for (field, field_id) in partition.fields().iter().zip(field_ids) {
                 a.element(nojson::object(|o| {
                     o.member("source-id", field.source_id)?;
-                    o.member(
-                        "field-id",
-                        first_field_id
-                            + i32::try_from(index)
-                                .expect("never fails: a partition spec has few fields"),
-                    )?;
-                    o.member("name", field.name.as_str())?;
+                    o.member("field-id", *field_id)?;
+                    o.member("name", partition_field_name(*field_id))?;
                     o.member("transform", field.transform.name())
                 }))?;
             }
@@ -730,45 +781,25 @@ pub(crate) fn partition_fields_json_with_offset(
     .to_string()
 }
 
-/// spec の履歴の、各 spec の先頭の partition field ID を返す。
-///
-/// spec ID の昇順に、前の spec までのフィールドの数だけ ID を進める。
-pub(crate) fn first_partition_field_ids(specs: &[PartitionSpec]) -> Vec<i32> {
-    let mut next = PARTITION_FIELD_ID;
-    let mut ids = Vec::with_capacity(specs.len());
-    for spec in specs {
-        ids.push(next);
-        next += i32::try_from(spec.fields().len())
-            .expect("never fails: a partition spec has few fields");
-    }
-    ids
-}
-
-/// spec の履歴の、最後の partition field ID を返す。
-///
-/// 履歴が空の場合は `None` を返す。
-pub(crate) fn last_partition_field_id(specs: &[PartitionSpec]) -> Option<i32> {
-    let total: i32 = specs
-        .iter()
-        .map(|spec| {
-            i32::try_from(spec.fields().len())
-                .expect("never fails: a partition spec has few fields")
-        })
-        .sum();
-    (total > 0).then_some(PARTITION_FIELD_ID + total - 1)
+/// テスト用に、spec 1 つ分の fields 配列を、履歴の先頭の spec として作る。
+#[cfg(test)]
+pub(crate) fn partition_fields_json(partition: &PartitionLayout) -> String {
+    let field_ids = partition_field_ids(core::slice::from_ref(partition));
+    partition_fields_json_with_ids(partition, field_ids.of(0))
 }
 
 /// metadata.json に書く、partition spec の履歴を返す。
 ///
 /// spec ID は履歴の添字である。それぞれの spec の fields は、テーブル全体で一意な
 /// partition field ID を持つ。
-pub(crate) fn partition_specs_json(specs: &[PartitionSpec]) -> String {
-    let first_field_ids = first_partition_field_ids(specs);
+pub(crate) fn partition_specs_json(specs: &[PartitionLayout]) -> String {
+    let field_ids = partition_field_ids(specs);
     nojson::json(|f| {
         f.array(|a| {
-            for (spec_id, (spec, first_field_id)) in specs.iter().zip(&first_field_ids).enumerate()
+            for (spec_id, (spec, spec_field_ids)) in
+                specs.iter().zip(field_ids.per_spec()).enumerate()
             {
-                let fields = partition_fields_json_with_offset(spec, *first_field_id);
+                let fields = partition_fields_json_with_ids(spec, spec_field_ids);
                 let fields = nojson::RawJson::parse(&fields)
                     .expect("never fails: generated partition fields JSON");
                 a.element(nojson::object(|o| {
@@ -889,9 +920,9 @@ fn text_error(error: impl core::fmt::Display) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        MAX_TRANSFORM_PARAMETER, PARTITION_COLUMN_ID, PARTITION_COLUMN_NAME, PartitionSpec,
-        PartitionTransform, PartitionValueKind, name_mapping_json, parse_fields,
-        partition_fields_json, schema_id, schema_json,
+        MAX_TRANSFORM_PARAMETER, PARTITION_COLUMN_ID, PARTITION_COLUMN_NAME, PartitionField,
+        PartitionLayout, PartitionTransform, PartitionValueKind, name_mapping_json, parse_fields,
+        partition_field_ids, partition_field_name, partition_fields_json, schema_id, schema_json,
     };
     use crate::parquet::schema::{DataType, Field};
     use alloc::format;
@@ -933,92 +964,150 @@ mod tests {
     #[test]
     fn partition_fields_use_standard_transform() {
         assert_eq!(
-            partition_fields_json(&PartitionSpec::time(PartitionTransform::Hour)),
+            partition_fields_json(&PartitionLayout::time(PartitionTransform::Hour)),
             format!(
-                "[{{\"source-id\":{PARTITION_COLUMN_ID},\"field-id\":1000,\"name\":\"_ake_partition_start\",\"transform\":\"hour\"}}]"
+                "[{{\"source-id\":{PARTITION_COLUMN_ID},\"field-id\":1000,\"name\":\"_ake_partition_1000\",\"transform\":\"hour\"}}]"
             )
         );
         assert_eq!(
-            partition_fields_json(&PartitionSpec::time(PartitionTransform::Day)),
+            partition_fields_json(&PartitionLayout::time(PartitionTransform::Day)),
             format!(
-                "[{{\"source-id\":{PARTITION_COLUMN_ID},\"field-id\":1000,\"name\":\"_ake_partition_start\",\"transform\":\"day\"}}]"
+                "[{{\"source-id\":{PARTITION_COLUMN_ID},\"field-id\":1000,\"name\":\"_ake_partition_1000\",\"transform\":\"day\"}}]"
             )
         );
         assert_eq!(
-            partition_fields_json(&PartitionSpec::time(PartitionTransform::Month)),
+            partition_fields_json(&PartitionLayout::time(PartitionTransform::Month)),
             format!(
-                "[{{\"source-id\":{PARTITION_COLUMN_ID},\"field-id\":1000,\"name\":\"_ake_partition_start\",\"transform\":\"month\"}}]"
+                "[{{\"source-id\":{PARTITION_COLUMN_ID},\"field-id\":1000,\"name\":\"_ake_partition_1000\",\"transform\":\"month\"}}]"
             )
         );
     }
 
-    /// identity transform の partition spec は、ソースのカラムの field ID と名前を使う。
+    /// 履歴の中で同じフィールドには同じ field ID を再利用し、新しいフィールドだけ採番する。
+    ///
+    /// 根拠: Apache Iceberg Table Spec の "Partitioning" 節。partition field ID はテーブル
+    /// 全体で一意であり、同じ partition field (source-id と transform の組) には同じ ID を
+    /// 使う。仕様はバージョン付きだが、将来変更される可能性がある。
     #[test]
-    fn identity_partition_fields_use_the_source_column() {
+    fn partition_field_ids_are_reused_across_the_history() {
+        let hourly = PartitionLayout::time(PartitionTransform::Hour);
+        let hourly_with_kind = PartitionLayout::new(vec![
+            PartitionField::time(PartitionTransform::Hour),
+            PartitionField::identity(2),
+        ]);
+        // 時間 transform だけに戻した spec は、spec 0 のフィールドと同じ ID を使う
+        let hourly_again = PartitionLayout::time(PartitionTransform::Hour);
+        let specs = [hourly, hourly_with_kind.clone(), hourly_again];
+        let field_ids = partition_field_ids(&specs);
         assert_eq!(
-            partition_fields_json(&PartitionSpec::identity(2, "kind")),
-            "[{\"source-id\":2,\"field-id\":1000,\"name\":\"kind\",\"transform\":\"identity\"}]"
+            field_ids.per_spec(),
+            &[vec![1000], vec![1000, 1001], vec![1000]],
+            "同じフィールドの field ID を再利用していない"
         );
-        assert!(PartitionSpec::identity(2, "kind").is_identity());
-        assert!(!PartitionSpec::time(PartitionTransform::Day).is_identity());
+        assert_eq!(field_ids.last(), Some(1001), "last-partition-id が違う");
+
+        // 履歴に現れない新しいフィールドは、最後の ID の次から採番する
+        let with_label = PartitionLayout::new(vec![
+            PartitionField::time(PartitionTransform::Day),
+            PartitionField::string_identity(3),
+            PartitionField::identity(1),
+        ]);
+        let field_ids = partition_field_ids(&[hourly_with_kind, with_label]);
+        assert_eq!(
+            field_ids.per_spec(),
+            &[vec![1000, 1001], vec![1002, 1003, 1004]]
+        );
+    }
+
+    /// パーティションのフィールド名は Avro の識別子規則を満たし、field ID から決まる。
+    ///
+    /// ユーザーのカラム名をそのまま使うと、非 ASCII やハイフンを含む名前が Avro の
+    /// フィールド名として不正になる。名前は field ID だけで決める。
+    #[test]
+    fn partition_field_names_are_avro_safe() {
+        for field_id in [1000, 1001, 123_456, i32::MAX] {
+            let name = partition_field_name(field_id);
+            assert_eq!(name, format!("_ake_partition_{field_id}"));
+            let mut characters = name.chars();
+            let first = characters.next().expect("名前は空でない");
+            assert!(
+                first == '_' || first.is_ascii_alphabetic(),
+                "Avro の識別子の先頭として不正: name={name}"
+            );
+            assert!(
+                characters.all(|character| character == '_' || character.is_ascii_alphanumeric()),
+                "Avro の識別子として不正: name={name}"
+            );
+        }
+    }
+
+    /// identity transform の partition spec は、ソースのカラムの field ID と、field ID から作った名前を使う。
+    #[test]
+    fn identity_partition_fields_use_the_source_column_field_id() {
+        assert_eq!(
+            partition_fields_json(&PartitionLayout::identity(2)),
+            "[{\"source-id\":2,\"field-id\":1000,\"name\":\"_ake_partition_1000\",\"transform\":\"identity\"}]"
+        );
+        assert!(PartitionLayout::identity(2).is_identity());
+        assert!(!PartitionLayout::time(PartitionTransform::Day).is_identity());
     }
 
     /// String の identity transform の spec は、パーティションの型が string になる。
     #[test]
     fn string_identity_partition_uses_the_string_value_kind() {
-        let spec = PartitionSpec::string_identity(2, "kind");
+        let spec = PartitionLayout::string_identity(2);
         assert_eq!(
             partition_fields_json(&spec),
-            "[{\"source-id\":2,\"field-id\":1000,\"name\":\"kind\",\"transform\":\"identity\"}]"
+            "[{\"source-id\":2,\"field-id\":1000,\"name\":\"_ake_partition_1000\",\"transform\":\"identity\"}]"
         );
         assert_eq!(spec.value_kind(), PartitionValueKind::String);
         // Int64 の identity transform は long のままである
         assert_eq!(
-            PartitionSpec::identity(2, "kind").value_kind(),
+            PartitionLayout::identity(2).value_kind(),
             PartitionValueKind::Long
         );
         // ほかの transform の型も変えない
         assert_eq!(
-            PartitionSpec::time(PartitionTransform::Hour).value_kind(),
+            PartitionLayout::time(PartitionTransform::Hour).value_kind(),
             PartitionValueKind::Int
         );
         assert_eq!(
-            PartitionSpec::bucket(2, "kind", 16).value_kind(),
+            PartitionLayout::bucket(2, 16).value_kind(),
             PartitionValueKind::Int
         );
         assert_eq!(
-            PartitionSpec::void(2, "kind").value_kind(),
+            PartitionLayout::void(2).value_kind(),
             PartitionValueKind::Void
         );
     }
 
-    /// bucket / void の partition spec は、transform の名前とソースを使う。
+    /// bucket / void の partition spec は、transform とソースを使い、名前は field ID から作る。
     #[test]
-    fn value_partition_fields_use_the_transform_name() {
+    fn value_partition_fields_use_the_transform() {
         assert_eq!(
-            partition_fields_json(&PartitionSpec::bucket(2, "kind", 16)),
-            "[{\"source-id\":2,\"field-id\":1000,\"name\":\"kind_bucket\",\"transform\":\"bucket[16]\"}]"
+            partition_fields_json(&PartitionLayout::bucket(2, 16)),
+            "[{\"source-id\":2,\"field-id\":1000,\"name\":\"_ake_partition_1000\",\"transform\":\"bucket[16]\"}]"
         );
         assert_eq!(
-            partition_fields_json(&PartitionSpec::void(2, "kind")),
-            "[{\"source-id\":2,\"field-id\":1000,\"name\":\"kind_void\",\"transform\":\"void\"}]"
+            partition_fields_json(&PartitionLayout::void(2)),
+            "[{\"source-id\":2,\"field-id\":1000,\"name\":\"_ake_partition_1000\",\"transform\":\"void\"}]"
         );
-        assert!(PartitionSpec::bucket(2, "kind", 16).uses_user_column());
-        assert!(PartitionSpec::void(2, "kind").uses_user_column());
-        assert!(!PartitionSpec::void(2, "kind").is_identity());
+        assert!(PartitionLayout::bucket(2, 16).uses_user_column());
+        assert!(PartitionLayout::void(2).uses_user_column());
+        assert!(!PartitionLayout::void(2).is_identity());
     }
 
     /// 値 transform のパーティションのフィールドだけが NULL を取り得る。
     #[test]
     fn only_value_partition_fields_accept_null() {
         // 時間 transform のソースは Ake が作る合成カラムであり、NULL にならない
-        assert!(!PartitionSpec::time(PartitionTransform::Hour).partition_field_is_nullable());
-        assert!(!PartitionSpec::time(PartitionTransform::Hour).has_null_partition());
+        assert!(!PartitionLayout::time(PartitionTransform::Hour).partition_field_is_nullable());
+        assert!(!PartitionLayout::time(PartitionTransform::Hour).has_null_partition());
         for spec in [
-            PartitionSpec::identity(2, "kind"),
-            PartitionSpec::string_identity(2, "kind"),
-            PartitionSpec::bucket(2, "kind", 16),
-            PartitionSpec::void(2, "kind"),
+            PartitionLayout::identity(2),
+            PartitionLayout::string_identity(2),
+            PartitionLayout::bucket(2, 16),
+            PartitionLayout::void(2),
         ] {
             assert!(
                 spec.partition_field_is_nullable(),
@@ -1028,11 +1117,11 @@ mod tests {
         }
         // void transform はすべての行を 1 つのパーティションへ送るため、NULL のパーティションを
         // transform の結果としては持たない
-        assert!(!PartitionSpec::void(2, "kind").has_null_partition());
+        assert!(!PartitionLayout::void(2).has_null_partition());
         for spec in [
-            PartitionSpec::identity(2, "kind"),
-            PartitionSpec::string_identity(2, "kind"),
-            PartitionSpec::bucket(2, "kind", 16),
+            PartitionLayout::identity(2),
+            PartitionLayout::string_identity(2),
+            PartitionLayout::bucket(2, 16),
         ] {
             assert!(
                 spec.has_null_partition(),
@@ -1173,6 +1262,44 @@ mod tests {
         assert!(
             error.contains("the partition column has an unexpected field id"),
             "実際のエラー: {error}"
+        );
+    }
+
+    /// 同じ (source-id, transform) の組を 2 回持つ spec は構築できない。
+    #[test]
+    fn try_new_rejects_a_duplicate_partition_field() {
+        let error = PartitionLayout::try_new(vec![
+            PartitionField::identity(2),
+            PartitionField::identity(2),
+        ])
+        .expect_err("重複したフィールドは拒否する");
+        assert!(
+            error.contains("duplicate field"),
+            "重複として拒否されていない: error={error}"
+        );
+    }
+
+    /// 時間 transform を 2 つ持つ spec は構築できない。
+    #[test]
+    fn try_new_rejects_two_time_transforms() {
+        let error = PartitionLayout::try_new(vec![
+            PartitionField::time(PartitionTransform::Hour),
+            PartitionField::time(PartitionTransform::Day),
+        ])
+        .expect_err("時間 transform 2 つは拒否する");
+        assert!(
+            error.contains("at most one time transform"),
+            "時間 transform の数として拒否されていない: error={error}"
+        );
+    }
+
+    /// フィールドが 1 つも無い spec は構築できない。
+    #[test]
+    fn try_new_rejects_an_empty_partition_spec() {
+        let error = PartitionLayout::try_new(Vec::new()).expect_err("空の spec は拒否する");
+        assert!(
+            error.contains("at least one field"),
+            "空として拒否されていない: error={error}"
         );
     }
 }

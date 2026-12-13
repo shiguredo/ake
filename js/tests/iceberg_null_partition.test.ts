@@ -383,7 +383,9 @@ test("NULL パーティションを含むテーブルのメタデータを組み
     );
     // partition spec は、ソースのカラムと identity transform になる
     const spec = partitionSpecOfMetadata(record.metadataBytes);
-    assert.deepEqual(spec, [{ sourceId: 1, name: "kind", transform: "identity" }]);
+    assert.deepEqual(spec, [
+      { sourceId: 1, fieldId: 1000, name: "_ake_partition_1000", transform: "identity" },
+    ]);
     assert.deepEqual(expectedPartitionSpec(partition, FIELDS), spec);
   } finally {
     await runner.close();

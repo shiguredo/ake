@@ -65,3 +65,16 @@ test("旧版の設定は、黙って無視せずに拒否する", async () => {
     `エラーメッセージが違う: ${error.message}`,
   );
 });
+
+test("削除した partitionMs は、テーブルごとの partition を案内して拒否する", async () => {
+  // partitionMs はパーティションの幅として使われていたが、今はテーブルの partition spec で
+  // 指定する。黙って無視すると、指定したつもりの幅が効かないまま書き込みが続く
+  const options = { directory: "ake", ...({ partitionMs: 60_000 } as const) };
+  const error = await openFailure(options);
+  assert.ok(error instanceof TypeError, `TypeError ではない: ${String(error)}`);
+  assert.ok(
+    error.message.includes("unknown store option: name=partitionMs"),
+    `エラーメッセージが違う: ${error.message}`,
+  );
+  assert.ok(error.message.includes("partition"), `移行先が案内されていない: ${error.message}`);
+});

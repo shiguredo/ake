@@ -22,7 +22,7 @@ const store = await Store.open({
 });
 ```
 
-- 保持期間は行の時刻カラムではなく、受け付けたパーティションの終了時刻から数える。既定のパーティション幅は 1 時間である
+- 保持期間は行の時刻カラムではなく、受け付けたパーティションの終了時刻から数える。時間 transform を省略したテーブルは、受け付けた時刻の 1 時間ごと (`hour`) になる
 - `retention` を省略するか `false` を渡すと、経過時間ではデータを削除しない。設定は保存しない。同じストアを同時に開くタブでは同じ設定を渡す
 - パーティションの期限が来ると、Ake はそのデータファイルを参照しない Iceberg の削除スナップショットを公開する。古いスナップショットも、期限切れのパーティションを参照していれば `snapshotRetentionCount` にかかわらず期限切れになる。全データが期限切れになっても、テーブルは空の状態で残る
 - 版の切り替えとファイルの削除待ちを IndexedDB にまとめて記録する。読み取り中のファイルは削除せず、参照されなくなった Parquet だけを OPFS から削除する。コンパクションで置き換えたファイルも、過去版の参照がなくなった後に同じ方法で回収する
@@ -48,11 +48,11 @@ Iceberg のスナップショットの期限切れだけでは、最新の版に
 tables/<table>/p/<epoch_ms>/<segment>.parquet
 ```
 
-`<epoch_ms>` はパーティションのウィンドウの開始時刻 (エポックミリ秒) であり、Iceberg の partition 値と一致する。時間 transform が `hour` なら 1 時間の開始、`day` なら日の開始、`month` なら月の開始 (すべて UTC) になる。パーティションの幅はパスに含めない。リテンションを指定していないストアでも、パーティションは常にこの形式で作る。
+`<epoch_ms>` はパーティションのウィンドウの開始時刻 (エポックミリ秒) であり、Iceberg の時間 transform `hour` の partition 値 (1970-01-01 からの時間数) を求める元になる。時間 transform が `hour` なら 1 時間の開始、`day` なら日の開始、`month` なら月の開始 (すべて UTC) になる。パーティションの幅はパスに含めない。リテンションを指定していないストアでも、パーティションは常にこの形式で作る。
 
-復旧は、ファイルを列挙できなかった場合と、旧 4 要素レイアウトのセグメントを見つけた場合に失敗する。時間 transform のウィンドウへの整列は、パスからは spec ID と開始時刻だけが分かるため、テーブルの spec が分かるテーブルの作成時に検証する。整列していないパーティションは `PartitionKindMismatch` として拒否する。
+復旧は、ファイルを列挙できなかった場合と、旧レイアウトのセグメントを見つけた場合に失敗する。旧レイアウトは 4 要素 (`tables/<table>/partition_start_ms=<ms>/<segment>`) と、旧 Hive 形式の 5 要素 (`tables/<table>/partition_ms=<ms>/partition_start_ms=<ms>/<segment>`) のどちらも対象であり、移行は行わない。時間 transform のウィンドウへの整列は、パスからは spec ID と開始時刻だけが分かるため、テーブルの spec が分かるテーブルの作成時に検証する。整列していないパーティションは `PartitionKindMismatch` として拒否する。
 
-パスは不透明であるため、DuckDB の `hive_partitioning` でパーティションの値をカラムとして読むことはできない。パーティションの開始時刻は、データファイルの `_ake_partition_start` カラムから読む。Iceberg の読み取りでも、パーティションの開始時刻が `_ake_partition_start` (timestamp) として現れ、partition spec は `hour` transform になる。`partition_ms` と `partition_start_ms` は、以前の Hive 形式のパスを `hive_partitioning` で読むときに現れる名前であるため、テーブルのカラム名には引き続き使えない。
+パスは不透明であるため、DuckDB の `hive_partitioning` でパーティションの値をカラムとして読むことはできない。パーティションの開始時刻は、データファイルの `_ake_partition_start` カラムから読む。Iceberg の読み取りでも、パーティションの開始時刻がデータの `_ake_partition_start` (timestamp) として現れ、partition spec の時間 transform はテーブルで指定したもの (`hour`、`day`、`month`) になる。partition spec のフィールド名は field ID から作る `_ake_partition_<field-id>` であり、データのカラム名とは別である。`partition_ms` と `partition_start_ms` は、以前の Hive 形式のパスを `hive_partitioning` で読むときに現れる名前であるため、テーブルのカラム名には引き続き使えない。
 
 ## 4. 設定
 
@@ -129,8 +129,8 @@ Rust でも、保持期間はエンジンの起動時に確定する。テーブ
 
 | 名前 | 内容 |
 | --- | --- |
-| `PartitionDropped` | 期限切れのパーティションをドロップした。`table`、`partition_start_ms`、`segments`、`bytes` を持つ |
-| `PartitionDropFailed` | ドロップに失敗した。失敗したパーティションは待ち行列の末尾へ戻り、次のティック以降に再試行する |
+| `PartitionDropped` | 期限切れのパーティションをドロップした。`table`、`partition_start_ms`、`partition_end_ms`、`segments`、`bytes` を持つ |
+| `PartitionDropFailed` | ドロップに失敗した。`table`、`partition_start_ms`、`partition_end_ms`、`segments`、`bytes` を持ち、失敗したパーティションは待ち行列の末尾へ戻り、次のティック以降に再試行する |
 | `startupExpiryCandidates` / `startup_expiry_candidates` | 起動した時点で期限切れに見えるが、猶予のため残しているデータの概要。高レベル API では `store.startupExpiryCandidates`、Rust では `Engine::startup_expiry_candidates` で受け取る。テーブルを登録した分を数える |
 
 コミットはリテンションとは別である。`commit()` の完了は、依頼した時点までの行が一度は確定済みのセグメントとして公開されたことを示す。公開の後にリテンションでドロップされても、コミットの結果は変わらない。

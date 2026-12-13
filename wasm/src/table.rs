@@ -144,7 +144,8 @@ impl Engine {
             .map_err(js_error)
     }
 
-    /// テーブルの partition spec を変更し、新しい spec ID を返す。
+    /// テーブルの partition spec を変更し、履歴に同じ spec が無ければ末尾へ追加し、
+    /// あればその spec へ切り替えて、現在の spec の ID を返す。
     ///
     /// `partition` は `{"column": "<カラム名>", "transform": "identity"}` や
     /// `{"transform": "hour"}` の形の JSON、またはその配列である。開いているセグメントは
@@ -161,6 +162,19 @@ impl Engine {
         self.engine
             .alter_partition(TableId::new(table), partition)
             .map_err(js_error)
+    }
+
+    /// テーブルの partition spec の履歴と、現在の spec ID を JSON で返す。
+    ///
+    /// `{"specs": [[{"column": "<カラム名>", "transform": "identity"}], [{"transform": "hour"}]], "currentSpecId": 1}`
+    /// の形である。値 transform のフィールドは `column` を持ち、時間 transform のフィールドは
+    /// 持たない。カタログを更新する側が、spec を変更する前にエンジンの履歴と照合するために使う。
+    #[wasm_bindgen(js_name = partitionSpecs)]
+    pub fn partition_specs(&self, table: u32) -> Result<String, JsError> {
+        let table_id = TableId::new(table);
+        let schema = self.engine.table_schema(table_id).map_err(js_error)?;
+        let partitions = self.engine.partition_specs(table_id).map_err(js_error)?;
+        Ok(partition_specs_json(schema.fields(), partitions))
     }
 
     /// 組み立てたスキーマで、テーブルのスキーマを末尾に広げる。
@@ -326,7 +340,7 @@ pub(crate) fn for_each_value(
 /// パーティションになる。時間 transform のソースは、受け付けた時刻から作る合成カラムだけ
 /// である。値 transform (`identity`、`bucket[N]`、`void`) のソースは、
 /// スキーマにあるユーザーのカラムの名前で指定する。
-fn parse_partition_spec(fields: &[Field], text: &str) -> Result<PartitionSpec, String> {
+pub(crate) fn parse_partition_spec(fields: &[Field], text: &str) -> Result<PartitionSpec, String> {
     let json = RawJson::parse(text).map_err(|error| error.to_string())?;
     let value = json.value();
     // 配列か 1 つの指定かで、フィールドの並びを作り分ける
@@ -342,6 +356,40 @@ fn parse_partition_spec(fields: &[Field], text: &str) -> Result<PartitionSpec, S
         partition_fields.push(parse_partition_field(fields, entry)?);
     }
     Ok(PartitionSpec::new(partition_fields))
+}
+
+/// partition spec の履歴と現在の spec ID を、[`parse_partition_spec_history`] が読む形の
+/// JSON にする。
+///
+/// 値 transform のフィールドはソースのカラム名を `column` に書き、時間 transform の
+/// フィールドは `column` を書かない。spec の並びは spec ID の昇順であり、添字が spec ID に
+/// なる。
+fn partition_specs_json(fields: &[Field], partitions: &PartitionSpecs) -> String {
+    nojson::json(|f| {
+        f.object(|o| {
+            o.member(
+                "specs",
+                nojson::array(|a| {
+                    for spec in partitions.specs() {
+                        a.element(nojson::array(|a| {
+                            for field in spec.fields() {
+                                a.element(nojson::object(|o| {
+                                    if let Some(index) = field.source_column() {
+                                        o.member("column", fields[index].name())?;
+                                    }
+                                    o.member("transform", field.transform().name())
+                                }))?;
+                            }
+                            Ok(())
+                        }))?;
+                    }
+                    Ok(())
+                }),
+            )?;
+            o.member("currentSpecId", partitions.current_spec_id())
+        })
+    })
+    .to_string()
 }
 
 /// partition spec の履歴を JSON から読み取る。

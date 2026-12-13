@@ -27,6 +27,7 @@ import type {
   GetFileRequest,
   MaintenanceClock,
   OpenRequest,
+  PartitionSpecsRequest,
   ReclaimFilesRequest,
   ResultValue,
   WorkerRequest,
@@ -422,8 +423,7 @@ function createTable(
 ): void {
   const definition = tableDefinitionOf(request);
   // 省略は既定の時間 transform を明示したのと同じ扱いにする
-  const partition =
-    request.type === "createTable" ? (request.partition ?? [{ transform: "hour" }]) : undefined;
+  const partition = request.partition ?? [{ transform: "hour" }];
   const existing = current.tables.get(request.name);
   if (existing !== undefined) {
     if (existing.definition === definition) {
@@ -474,8 +474,12 @@ function createTable(
       request.columns,
       request.payload,
       request.shredded,
+      partition,
     );
-    current.tables.set(request.name, { definition });
+    current.tables.set(request.name, {
+      definition,
+      ...(request.partition === undefined ? {} : { partition }),
+    });
   }
 }
 
@@ -511,6 +515,19 @@ function alterPartition(current: OpenStore, request: AlterPartitionRequest): num
     });
   }
   return specId;
+}
+
+/**
+ * テーブルの partition spec の履歴と、現在の spec ID を返す
+ *
+ * エンジンはタブ間で共有されるため、別のタブが spec を変更すると、このタブが持つ履歴は
+ * 古くなる。カタログを更新する側が、エンジンを変更する前に照合するために使う。
+ */
+function partitionSpecs(
+  current: OpenStore,
+  request: PartitionSpecsRequest,
+): { readonly specs: readonly (readonly PartitionDefinition[])[]; readonly currentSpecId: number } {
+  return current.runner.partitionSpecs(request.name);
 }
 
 /** 行を追加する。追加できなかった場合は、捨てた行数をタブへ知らせる */
@@ -862,6 +879,13 @@ async function dispatch(port: MessagePort, request: WorkerRequest): Promise<void
         void reply(port, request.id, () => ({
           kind: "alteredPartition",
           specId: alterPartition(openStore(port), request),
+        }));
+        break;
+      }
+      case "partitionSpecs": {
+        void reply(port, request.id, () => ({
+          kind: "partitionSpecs",
+          ...partitionSpecs(openStore(port), request),
         }));
         break;
       }

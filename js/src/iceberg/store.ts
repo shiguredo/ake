@@ -31,6 +31,7 @@ import type { PartitionHistory } from "../partition.ts";
 import { defaultsOf, fieldsOf } from "../schema.ts";
 import type {
   ColumnDefaults,
+  ColumnType,
   FieldDefinition,
   PartitionDefinition,
   PartitionSpec,
@@ -51,7 +52,7 @@ import type { CatalogDeleteFile, CatalogRecord } from "./catalog.ts";
 import {
   catalogFieldsOf,
   deletedFilesOf,
-  expectedPartitionSpec,
+  expectedPartitionSpecs,
   partitionHistoryOfMetadata,
   partitionSpecsOfMetadata,
   shreddingPropertiesOf,
@@ -63,6 +64,7 @@ import { buildCompactionDeletionVectors } from "./compact.ts";
 import { scanForDeletions, writeDeletionVectors } from "./delete.ts";
 import {
   PartitionSpecMismatchError,
+  RetentionShorterThanPartitionUnitError,
   SchemaMismatchError,
   SnapshotAtNotFoundError,
   SnapshotOpenError,
@@ -90,10 +92,12 @@ import {
 } from "./read.ts";
 import {
   expiryCutoffOf,
+  minimumWindowMsOf,
   normalizeIcebergRetention,
   partitionEndOf,
   retentionAgeOf,
   specPartitionEndOf,
+  timeTransformOf,
 } from "./retention.ts";
 import type { RetentionOptions } from "./retention.ts";
 import { hasSamePartitionRange, isInputOf, rangesOverlap } from "./segments.ts";
@@ -152,23 +156,82 @@ export interface IcebergStoreInternalOptions {
 
 /** metadata.json の partition spec の 2 つが、フィールドの並びまで同じかどうかを返す */
 function isSameMetadataPartitionSpec(
-  left: readonly { readonly sourceId: number; readonly name: string; readonly transform: string }[],
+  left: readonly {
+    readonly sourceId: number;
+    readonly fieldId: number;
+    readonly name: string;
+    readonly transform: string;
+  }[],
   right: readonly {
     readonly sourceId: number;
+    readonly fieldId: number;
     readonly name: string;
     readonly transform: string;
   }[],
 ): boolean {
-  // フィールドの数と並び順も spec の一部である
+  // フィールドの数と並び順も spec の一部である。field ID と名前の対応が変わると、
+  // 古いデータファイルのパーティションを誤って読む
   return (
     left.length === right.length &&
     left.every(
       (field, index) =>
         field.sourceId === right[index]?.sourceId &&
+        field.fieldId === right[index]?.fieldId &&
         field.name === right[index]?.name &&
         field.transform === right[index]?.transform,
     )
   );
+}
+
+/** 2 つのカラム定義の並びが、名前・型・NULL の許容まで同じかどうかを返す */
+function isSameFieldDefinitions(
+  left: readonly FieldDefinition[],
+  right: readonly FieldDefinition[],
+): boolean {
+  return (
+    left.length === right.length &&
+    left.every(
+      (field, index) =>
+        field.name === right[index]?.name &&
+        field.type === right[index]?.type &&
+        field.nullable === right[index]?.nullable,
+    )
+  );
+}
+
+/** カラム定義の並びから、テーブルのスキーマを組み立てる */
+function schemaOfFieldDefinitions(fields: readonly FieldDefinition[]): Schema {
+  const schema: Record<string, ColumnType> = {};
+  for (const field of fields) {
+    schema[field.name] = field.nullable ? `${field.type}?` : field.type;
+  }
+  return schema;
+}
+
+/**
+ * before と after の両方のセグメントを取得できる関数を作る
+ *
+ * 一覧の getFile は、その一覧から得たセグメントのオブジェクトだけを受け付ける。カタログの
+ * 新しい版には before のセグメントと after のセグメントが混ざるため、セグメントの ID から
+ * 元の一覧を引き直して渡す。
+ */
+function combinedGetFile(
+  before: Snapshot,
+  after: Snapshot,
+): (segment: SegmentInfo) => Promise<File> {
+  const afterById = new Map(after.segments.map((segment) => [segment.id, segment]));
+  const beforeById = new Map(before.segments.map((segment) => [segment.id, segment]));
+  return (segment: SegmentInfo): Promise<File> => {
+    const fromAfter = afterById.get(segment.id);
+    if (fromAfter !== undefined) {
+      return after.getFile(fromAfter);
+    }
+    const fromBefore = beforeById.get(segment.id);
+    if (fromBefore !== undefined) {
+      return before.getFile(fromBefore);
+    }
+    throw new Error(`unknown segment: id=${JSON.stringify(segment.id)}`);
+  };
 }
 
 /** ディレクトリから既定のカタログ名を作る */
@@ -507,8 +570,11 @@ export class IcebergStore {
       /**
        * パーティションの指定。省略した場合は受け付けた時刻の 1 時間ごとになる
        *
-       * 値 transform のソースには、Int64 で NULL を許容しないカラムを指定する。
-       * 時間 transform (`hour` など) ではカラムを指定しない。
+       * 時間 transform (`hour`、`day`、`month`) ではカラムを指定しない。値 transform の
+       * ソースにはユーザーのカラムを指定する。identity transform は Int64 と String を
+       * 受け付け、bucket / void は Int64 だけを受け付ける。ソースのカラムは NULL を
+       * 許容してよく、NULL の行は NULL のパーティションへ入る (void はすべての行を
+       * 1 つのパーティションへ送る)。
        */
       readonly partition?: PartitionSpec;
     } = {},
@@ -525,6 +591,9 @@ export class IcebergStore {
     // カタログに履歴があれば、それをエンジンへ渡して、古い spec のデータファイルも
     // 作成時の spec のまま読めるようにする
     const partitions = await this.#partitionHistoryFor(name, partition, fields);
+    // エンジンは保持期間なしで起動しているため、保持期間と時間 transform の幅の比較は
+    // ここで行う。履歴のどの spec も、時間 transform のウィンドウの幅以上でなければならない
+    this.#ensureRetentionCovers(name, partitions.specs);
     const table = await this.#store.table(name, schema, {
       defaults,
       partition,
@@ -543,7 +612,13 @@ export class IcebergStore {
     return table;
   }
 
-  /** JSON テーブルを登録する。VARIANT は Iceberg v3 の variant として書き出す */
+  /**
+   * JSON テーブルを登録する。VARIANT は Iceberg v3 の variant として書き出す
+   *
+   * `partition` には時間 transform だけを指定できる。省略した場合は既定の `hour` になる。
+   * 値 transform は、VARIANT の payload や型付きのカラムをパーティションのソースに
+   * できないため受け付けない。
+   */
   async jsonTable(
     name: string,
     schema: JsonSchema,
@@ -560,11 +635,14 @@ export class IcebergStore {
     // JSON テーブルのパーティションは時間 transform だけであり、カラムを使わないため、
     // spec の検証にフィールドの型は要らない
     const partitions = await this.#partitionHistoryFor(name, partition, []);
-    // JSON テーブルのエンジンは、受け付けた時刻の 1 時間ごとの spec だけを作る
+    // JSON テーブルのエンジンは 1 つの spec で作るため、カタログの履歴も 1 つでなければ
+    // ならない。2 つ以上あると、古い spec のパスをエンジンが復旧できない
     if (partitions.specs.length !== 1) {
       throw new PartitionSpecMismatchError(name);
     }
-    const table = await this.#store.jsonTable(name, schema);
+    // 履歴のどの spec も時間 transform だけであり、保持期間を適用できる必要がある
+    this.#ensureRetentionCovers(name, partitions.specs);
+    const table = await this.#store.jsonTable(name, schema, { partition });
     this.#tables.set(name, { kind: "json", schema, partitions });
     return table;
   }
@@ -572,45 +650,136 @@ export class IcebergStore {
   /**
    * テーブルの partition spec を変更する
    *
-   * 新しい spec を履歴の末尾へ追加し、以降の行の追加を新しい spec で行う。開いている
-   * セグメントは先に確定する。既存のデータファイルは作成時の spec ID のまま読めるため、
-   * 変更後のスナップショットでも古い spec の行を読める。追加した spec ID を返す。
+   * 履歴に同じ spec が無ければ末尾へ追加し、あればその spec へ切り替えて、現在の
+   * spec の ID を返す。以降の行の追加は現在の spec で行う。開いているセグメントは先に
+   * 確定する。既存のデータファイルは作成時の spec ID のまま読めるため、変更後の
+   * スナップショットでも古い spec の行を読める。
    *
    * カタログの metadata.json は、次の commit で新しい spec の履歴に更新する。変更だけを
    * 行った場合は、データファイルが変わらなくても新しい版を公開する。
+   *
+   * エンジンはタブ間で共有される。別のタブが spec を変更してまだ公開していない場合、
+   * このメソッドはエンジンを変更せずに [`PartitionSpecMismatchError`] にする。変更を
+   * 重ねると、このタブが公開しない spec がエンジンに残り、以後の commit が spec ID と
+   * パスの食い違いで失敗するためである。
+   *
+   * このストアの `snapshot()` を開いたまま呼ぶと、書き込みロックを待たずに
+   * [`SnapshotOpenError`] になる。スナップショットを閉じてから呼ぶこと。
    *
    * 値 transform だけのパーティションは、時間では期限切れにならない。
    * JSON テーブルではパーティションを変更できない。
    */
   async alterPartition(name: string, partition: PartitionSpec): Promise<number> {
-    const registered = this.#tables.get(name);
-    if (registered === undefined) {
+    const initial = this.#tables.get(name);
+    if (initial === undefined) {
       throw new RangeError(`unknown table: name=${name}`);
     }
     const current = normalizePartition(partition);
-    // JSON テーブルのパーティションは時間 transform だけであるため、カラムの型は要らない
-    validatePartition(current, registered.kind === "scalar" ? fieldsOf(registered.schema) : []);
-    if (registered.kind !== "scalar") {
+    if (initial.kind !== "scalar") {
+      // JSON テーブルのパーティションは時間 transform だけであるため、カラムの型は要らない
+      validatePartition(current, []);
       throw new RangeError(`json tables do not support partition evolution: table=${name}`);
     }
-    // 現在の spec と同じ指定なら、エンジンも何もしない。履歴は増えない
-    const specId = await this.#store.alterPartition(name, current);
-    const specs = [...registered.partitions.specs];
-    // エンジンが履歴の末尾へ追加した場合だけ、履歴を伸ばしてカタログの更新を予約する
-    const appended = specId >= specs.length;
-    if (appended) {
-      specs.push(current);
-    }
-    this.#tables.set(name, {
-      kind: "scalar",
-      schema: registered.schema,
-      defaults: registered.defaults,
-      partitions: { specs, currentSpecId: specId },
+    // エンジンはタブ間で共有される。履歴の読み直しからエンジンの変更までを書き込みロックの
+    // 下で行い、別のタブの変更が間に挟まらないようにする。照合の後でエンジンが変わると、
+    // 孤立した spec を残す経路ができるためである
+    const release = await this.#withCatalogLockStep(() => {
+      if (hasOpenCatalogReadLock(this.#catalogLock)) {
+        throw new SnapshotOpenError("alter partition");
+      }
+      return acquireWriteLock(this.#catalogLock);
     });
-    if (appended) {
-      this.#pendingPartitionChanges.add(name);
+    try {
+      // 別のタブが公開した spec 履歴と、カタログの現在のスキーマを、変更の前に読み直す。
+      // 古い履歴のままエンジンへ渡すと spec ID がずれ、古いスキーマで検証すると、別のタブが
+      // カラムを追加した後にそのカラムで作った spec を恒久的に拒否してしまう
+      await this.#refreshPartitionHistory(name);
+      const registered = this.#tables.get(name);
+      if (registered === undefined || registered.kind !== "scalar") {
+        throw new PartitionSpecMismatchError(name);
+      }
+      validatePartition(current, fieldsOf(registered.schema));
+      // 新しい spec の時間 transform でも、保持期間の幅を検証する
+      this.#ensureRetentionCovers(name, [current]);
+      // 変更の前に履歴を照合し、別のタブがまだ公開していない spec がある場合は、
+      // エンジンを変更せずに失敗させる
+      await this.#ensureEnginePartitionHistory(name, registered.partitions);
+      const previousSpecId = registered.partitions.currentSpecId;
+      // 直前の照合で、エンジンの履歴はこのストアの履歴と一致している。現在の spec が
+      // 同じ指定ならエンジンは現在の spec ID をそのまま返し、履歴に同じ spec があれば
+      // その spec へ切り替え、どちらでもなければ末尾へ追加する。返る ID はここで決まる
+      const currentSpec = registered.partitions.specs[registered.partitions.currentSpecId];
+      const existingSpecId = registered.partitions.specs.findIndex((spec) =>
+        isSamePartitionDefinition(spec, current),
+      );
+      // どちらでもなければ、末尾へ追加した spec の ID が返る
+      let expectedSpecId = registered.partitions.specs.length;
+      if (currentSpec !== undefined && isSamePartitionDefinition(currentSpec, current)) {
+        // 現在の spec と同じ指定なら、エンジンは履歴を増やさずに現在の spec ID を返す
+        expectedSpecId = registered.partitions.currentSpecId;
+      } else if (existingSpecId !== -1) {
+        // 履歴にある spec と同じ指定なら、その spec へ切り替えて ID を返す
+        expectedSpecId = existingSpecId;
+      }
+      const specId = await this.#store.alterPartition(name, current);
+      if (specId !== expectedSpecId) {
+        // 事前に決めた ID と食い違うのは、照合の後でエンジンの履歴が変わった場合だけである。
+        // エンジンを変更した後の照合を通常の拒否として扱うと、エンジンへだけ残った spec を
+        // 片付けられない。カタログと食い違ったまま公開しないよう、公開の対象にしない
+        throw new Error(
+          `engine changed the partition spec history unexpectedly: table=${name} specId=${specId} expected=${expectedSpecId}`,
+        );
+      }
+      const specs = [...registered.partitions.specs];
+      // 履歴に同じ spec が無かった場合だけ、追加された spec で履歴を伸ばす
+      if (expectedSpecId === specs.length) {
+        specs.push(current);
+      }
+      this.#tables.set(name, {
+        kind: "scalar",
+        schema: registered.schema,
+        defaults: registered.defaults,
+        partitions: { specs, currentSpecId: specId },
+      });
+      // 現在の spec が変わったら、データファイルが変わらなくても metadata.json を更新する
+      if (specId !== previousSpecId) {
+        this.#pendingPartitionChanges.add(name);
+      }
+      return specId;
+    } finally {
+      await release();
     }
-    return specId;
+  }
+
+  /**
+   * 共有しているエンジンの partition spec の履歴が、カタログから読み直した履歴と
+   * 一致することを、エンジンを変更する前に確かめる
+   *
+   * エンジンはタブ間で共有される。別のタブが spec を変更してまだ公開していない場合、
+   * エンジンの履歴はこのタブが記録している履歴より長い。その状態でこのタブが変更を
+   * 重ねると、エンジンへ追加した spec がこのタブからは公開されず、孤立した spec が
+   * 残る。以後はどのタブの commit も、セグメントのパスの spec ID を metadata.json の
+   * 履歴で説明できずに失敗する。変更の前に拒否し、孤立した spec を残さない。
+   *
+   * 履歴の長さと定義だけでなく、現在の spec ID も比べる。別のタブが、まだ公開して
+   * いないまま履歴にある spec へ切り替えている場合 (A→B→A)、履歴の長さは変わらない。
+   * それを見落とすと、このタブは現在の spec を変えたつもりでエンジンに残った別の spec の
+   * まま commit し、metadata.json の default-spec-id が新しい行の spec と食い違う。
+   */
+  async #ensureEnginePartitionHistory(name: string, expected: PartitionHistory): Promise<void> {
+    const engine = await this.#store.partitionSpecs(name);
+    if (engine.specs.length !== expected.specs.length) {
+      throw new PartitionSpecMismatchError(name);
+    }
+    if (engine.currentSpecId !== expected.currentSpecId) {
+      throw new PartitionSpecMismatchError(name);
+    }
+    for (const [index, actual] of engine.specs.entries()) {
+      const wanted = expected.specs[index];
+      if (wanted === undefined || !isSamePartitionDefinition(actual, wanted)) {
+        throw new PartitionSpecMismatchError(name);
+      }
+    }
   }
 
   /**
@@ -919,6 +1088,44 @@ export class IcebergStore {
   }
 
   /**
+   * カタログの metadata.json の partition spec の履歴を、指定したカラム定義と突き合わせて読む
+   *
+   * 履歴のすべての spec がカラム定義と整合し、記録した field ID と名前が、履歴全体で
+   * 組み立て直した spec と一致することを確かめる。一致しないと、field ID と名前の対応が
+   * 変わって古いデータファイルを誤って読むため、[`PartitionSpecMismatchError`] にする。
+   */
+  #catalogPartitionHistoryOf(
+    name: string,
+    record: CatalogRecord,
+    fields: readonly FieldDefinition[],
+  ): PartitionHistory {
+    const history = partitionHistoryOfMetadata(record.metadataBytes);
+    if (history === undefined) {
+      throw new PartitionSpecMismatchError(name);
+    }
+    try {
+      for (const spec of history.specs) {
+        validatePartition(spec, fields);
+      }
+    } catch {
+      throw new PartitionSpecMismatchError(name);
+    }
+    const recorded = partitionSpecsOfMetadata(record.metadataBytes);
+    if (recorded === undefined || recorded.length !== history.specs.length) {
+      throw new PartitionSpecMismatchError(name);
+    }
+    // field ID は履歴全体で共有するため、spec 1 つずつではなく履歴全体で組み立て直す
+    const expected = expectedPartitionSpecs(history.specs, fields);
+    for (const [index, actual] of recorded.entries()) {
+      const expectedSpec = expected[index];
+      if (expectedSpec === undefined || !isSameMetadataPartitionSpec(actual, expectedSpec)) {
+        throw new PartitionSpecMismatchError(name);
+      }
+    }
+    return history;
+  }
+
+  /**
    * テーブルの partition spec の履歴を決める
    *
    * 登録済みのテーブルは、このストアが保持している履歴を使う。まだ登録していない場合は
@@ -943,32 +1150,132 @@ export class IcebergStore {
     if (record === undefined) {
       return partitionHistoryOf(partition);
     }
-    const history = partitionHistoryOfMetadata(record.metadataBytes);
-    if (history === undefined) {
-      throw new PartitionSpecMismatchError(name);
-    }
+    const history = this.#catalogPartitionHistoryOf(name, record, fields);
     // 現在の spec が一致することを確かめる
     if (!isSamePartitionDefinition(currentPartitionOf(history), partition)) {
       throw new PartitionSpecMismatchError(name);
     }
-    // 履歴のすべての spec が、登録するスキーマと整合することを確かめる
-    for (const spec of history.specs) {
-      validatePartition(spec, fields);
+    return history;
+  }
+
+  /**
+   * 登録しているすべてのテーブルの spec 履歴を、カタログの最新の metadata から読み直す
+   *
+   * 同じストアを別のタブが開き、partition spec を変更して公開している場合、このタブの
+   * メモリ上の履歴は古い。古い履歴のまま commit すると、新しい spec のパスを説明できず、
+   * commit が恒久的に失敗する。公開の直前にカタログと突き合わせる。
+   */
+  async #refreshPartitionHistories(): Promise<void> {
+    // 履歴の更新は既存のキーの値だけを置き換えるため、反復中に Map の形は変わらない
+    for (const table of this.#tables.keys()) {
+      await this.#refreshPartitionHistory(table);
     }
-    // 記録した spec のフィールド名も、組み立て直した spec と一致しなければならない。
-    // 一致しないと、field ID と名前の対応が変わって古いデータを誤って読む
-    const recorded = partitionSpecsOfMetadata(record.metadataBytes);
-    if (recorded === undefined) {
-      throw new PartitionSpecMismatchError(name);
+  }
+
+  /**
+   * テーブル 1 つ分の spec 履歴を、カタログの最新の metadata から読み直す
+   *
+   * メモリ上の履歴とカタログの履歴は、先頭から一致しなければならない。どちらかが長い場合は、
+   * 長いほうを使う。カタログが長ければ別のタブが公開した spec であり、メモリが長ければこの
+   * タブがまだ公開していない変更である。同じ長さの場合、このタブにまだ公開していない spec の
+   * 変更があればメモリ上の現在の spec を、無ければカタログの現在の spec を優先する。先頭が
+   * 食い違う場合と、カタログの spec を組み立て直した結果が記録と違う場合は、
+   * [`PartitionSpecMismatchError`] にする。
+   */
+  async #refreshPartitionHistory(name: string): Promise<void> {
+    const registered = this.#tables.get(name);
+    if (registered === undefined) {
+      return;
     }
-    for (const [index, spec] of history.specs.entries()) {
-      const expected = expectedPartitionSpec(spec, fields);
-      const actual = recorded[index];
-      if (actual === undefined || !isSameMetadataPartitionSpec(actual, expected)) {
+    const record = await this.#catalog.load(name);
+    if (record === undefined) {
+      return;
+    }
+    // カタログの metadata.json の現在のスキーマを、spec の検証に使うカラム定義として選ぶ。
+    // 別のタブがカラムを追加して公開している場合、このタブが登録しているスキーマは古い。
+    // 古いスキーマで検証すると、追加したカラムで作られた spec を恒久的に拒否してしまう。
+    // JSON テーブルの spec は時間 transform だけであり、ソースのカラムを持たない
+    let fields: readonly FieldDefinition[];
+    let adoptedSchema: Schema | undefined;
+    if (registered.kind === "scalar") {
+      const memoryFields = fieldsOf(registered.schema);
+      const catalogFields = userFieldsOfMetadata(record.metadataBytes);
+      if (catalogFields === undefined || isSameFieldDefinitions(memoryFields, catalogFields)) {
+        fields = memoryFields;
+      } else if (fieldsExtend(memoryFields, catalogFields)) {
+        // 別のタブがカラムを追加して公開している。カタログの現在のスキーマに合わせる
+        fields = catalogFields;
+        adoptedSchema = schemaOfFieldDefinitions(catalogFields);
+      } else if (fieldsExtend(catalogFields, memoryFields)) {
+        // このタブが、まだ公開していないカラム追加を持っている
+        fields = memoryFields;
+      } else {
+        throw new PartitionSpecMismatchError(name);
+      }
+    } else {
+      fields = [];
+    }
+    const catalogHistory = this.#catalogPartitionHistoryOf(name, record, fields);
+    // このストアが持つ履歴とカタログの履歴は、共通の先頭部分が一致しなければならない
+    const memory = registered.partitions;
+    const common = Math.min(memory.specs.length, catalogHistory.specs.length);
+    for (let index = 0; index < common; index += 1) {
+      const left = memory.specs[index];
+      const right = catalogHistory.specs[index];
+      if (left === undefined || right === undefined || !isSamePartitionDefinition(left, right)) {
         throw new PartitionSpecMismatchError(name);
       }
     }
-    return history;
+    // 履歴の長いほうを使う。同じ長さの場合は、このタブがまだ公開していない変更があれば
+    // メモリ上の現在の spec を優先する。カタログの現在の spec を優先すると、A→B→A の
+    // ように現在の spec だけを戻した変更が commit で公開されず、エンジンの現在の spec と
+    // metadata.json の default-spec-id が食い違う
+    const pending = this.#pendingPartitionChanges.has(name);
+    const specs =
+      catalogHistory.specs.length > memory.specs.length ? catalogHistory.specs : memory.specs;
+    const currentSpecId =
+      pending || memory.specs.length > catalogHistory.specs.length
+        ? memory.currentSpecId
+        : catalogHistory.currentSpecId;
+    if (
+      specs !== memory.specs ||
+      currentSpecId !== memory.currentSpecId ||
+      adoptedSchema !== undefined
+    ) {
+      if (registered.kind === "scalar" && adoptedSchema !== undefined) {
+        this.#tables.set(name, {
+          kind: "scalar",
+          schema: adoptedSchema,
+          defaults: registered.defaults,
+          partitions: { specs, currentSpecId },
+        });
+      } else {
+        this.#tables.set(name, { ...registered, partitions: { specs, currentSpecId } });
+      }
+    }
+  }
+
+  /**
+   * テーブルの保持期間が、spec の時間 transform のウィンドウの幅以上であることを確かめる
+   *
+   * エンジンは保持期間なしで起動しているため、この比較はこのストアが行う。時間 transform の
+   * フィールドを持たない spec は、時間では期限切れにならないため対象外である。
+   */
+  #ensureRetentionCovers(name: string, specs: readonly (readonly PartitionDefinition[])[]): void {
+    const retention = this.#retention;
+    if (retention === undefined) {
+      return;
+    }
+    const age = retentionAgeOf(retention, name);
+    if (age === undefined) {
+      return;
+    }
+    for (const spec of specs) {
+      const unitMs = minimumWindowMsOf(timeTransformOf(spec));
+      if (unitMs !== undefined && age < unitMs) {
+        throw new RetentionShorterThanPartitionUnitError(name, age, unitMs);
+      }
+    }
   }
 
   /** テーブル 1 つ分の既存ファイルを、新しいスキーマで書き直す */
@@ -1084,7 +1391,7 @@ export class IcebergStore {
    * 現在のスナップショットのファイルがすべて新しいスキーマになるよう、すべてのパーティションを
    * 書き直す。元のファイルは、過去の版が参照しなくなるまで残す。
    */
-  async #rewriteSchemasAndPublish(): Promise<void> {
+  async #rewriteSchemasAndPublish(): Promise<readonly string[]> {
     const rewrite = await this.#rewriteSchemas();
     try {
       const currentPaths = new Set<string>();
@@ -1100,9 +1407,9 @@ export class IcebergStore {
         ),
         ...rewrite.outputs,
       ];
-      await this.#publishCompaction(
+      return await this.#publishCompaction(
         rewrite.previousRecords,
-        rewrite.after,
+        combinedGetFile(rewrite.before, rewrite.after),
         catalogSegments,
         rewrite.outputs,
         rewrite.replaced,
@@ -1113,7 +1420,13 @@ export class IcebergStore {
     }
   }
 
-  /** カタログの書き込みロックの下で、新しい版、期限切れの版、削除待ちを原子的に更新する */
+  /**
+   * カタログの書き込みロックの下で、新しい版、期限切れの版、削除待ちを原子的に更新する
+   *
+   * `records` は、このストアが持つ spec の履歴で組み立てたものだけを渡す。公開できた
+   * テーブルは、まだ公開していなかった spec の変更もこの版に書かれているため、変更を
+   * 完了したものとして扱う。
+   */
   async #publishAndExpire(
     records: readonly CatalogRecord[],
     expiredByAge: ReadonlyMap<string, ReadonlySet<number>> = new Map(),
@@ -1174,6 +1487,12 @@ export class IcebergStore {
     }
     if (records.length > 0 || expiredVersions.size > 0 || candidates.size > 0) {
       await this.#catalog.publishMaintenance(records, expiredVersions, candidates);
+    }
+    // 公開した版には、このストアの spec の履歴 (まだ公開していない変更を含む) を書いた。
+    // 変更を残したままにすると、以後の読み直しでこのタブの古い現在の spec を優先し、
+    // 別のタブが公開した新しい spec を巻き戻してしまう
+    for (const record of records) {
+      this.#pendingPartitionChanges.delete(record.table);
     }
   }
 
@@ -1353,6 +1672,9 @@ export class IcebergStore {
       return acquireWriteLock(this.#catalogLock);
     });
     try {
+      // 期限切れの判定に使う spec の履歴を、公開の前に読み直す。別のタブが spec を
+      // 公開していると、古い履歴ではパーティションの終了時刻を決められない
+      await this.#refreshPartitionHistories();
       await this.#expireData();
       await this.#reclaimFiles();
     } finally {
@@ -1399,11 +1721,12 @@ export class IcebergStore {
   /** コンパクション後のカタログを公開する。失敗した場合は rewrite の出力を一覧から外す */
   async #publishCompaction(
     previousRecords: ReadonlyMap<string, CatalogRecord>,
-    after: Snapshot,
+    getFile: (segment: SegmentInfo) => Promise<File>,
     catalogSegments: readonly SegmentInfo[],
     outputs: readonly SegmentInfo[],
     replaced: readonly SegmentInfo[],
-  ): Promise<void> {
+  ): Promise<readonly string[]> {
+    const publishedTables: string[] = [];
     try {
       const publishedRecords: CatalogRecord[] = [];
       for (const [table, registered] of this.#tables) {
@@ -1418,7 +1741,7 @@ export class IcebergStore {
           const version = (previous?.version ?? 0) + 1;
           const tableSnapshot: Snapshot = {
             segments,
-            getFile: after.getFile,
+            getFile,
             close: () => Promise.resolve(),
           };
           const replacedOfTable = replaced.filter((segment) => segment.table === table);
@@ -1441,11 +1764,13 @@ export class IcebergStore {
               deleteFiles,
             ),
           );
+          publishedTables.push(table);
         }
       }
       if (publishedRecords.length > 0) {
         await this.#publishAndExpire(publishedRecords);
       }
+      return publishedTables;
     } catch (error) {
       // カタログを公開できなかったため、rewrite の出力を一覧から外して元の状態に戻す。
       // 一覧から外すだけでは再起動の復旧で拾い直されるため、削除待ちにも載せる
@@ -1477,8 +1802,12 @@ export class IcebergStore {
     previous: CatalogRecord | undefined,
     replaced: readonly SegmentInfo[],
     outputs: readonly SegmentInfo[],
+    schemaChanged: boolean,
   ): Promise<CatalogRecord> {
-    if (replaced.length === 0) {
+    // スキーマを広げた commit は、置き換えるファイルが 0 件でも operation を replace に
+    // する。append のままだと、カタログのスキーマと食い違うため、Iceberg のスナップショットを
+    // 組み立てられない (データファイルが 1 つも無いテーブルでは置き換えも 0 件になる)
+    if (replaced.length === 0 && !schemaChanged) {
       return this.#buildRecord(table, registered, snapshot, version);
     }
     const { rewrittenFiles, deleteFiles } = await this.#replacedArtifacts(
@@ -1585,6 +1914,9 @@ export class IcebergStore {
       return acquireWriteLock(this.#catalogLock);
     });
     try {
+      // 別のタブが公開した partition spec を、公開の前に取り込む。古い履歴のままだと、
+      // 新しい spec のパスを説明できず、このタブの commit が永久に失敗する
+      await this.#refreshPartitionHistories();
       // 新しい書き込みが容量不足でも、先に不要なファイルの回収を試す。
       await this.#expireData();
       await this.#reclaimFiles();
@@ -1693,6 +2025,7 @@ export class IcebergStore {
                 previous,
                 replacedByTable.get(table) ?? [],
                 outputsByTable.get(table) ?? [],
+                schemaChanged,
               ),
             );
           }
@@ -1892,6 +2225,9 @@ export class IcebergStore {
       return acquireWriteLock(this.#catalogLock);
     });
     try {
+      // コンパクションはカタログのファイル一覧と spec の履歴を突き合わせて組み立てる。
+      // 書き込みロックの下で、別のタブが公開した履歴を先に取り込む
+      await this.#refreshPartitionHistories();
       if (maintainBefore) {
         await this.#expireData();
         await this.#reclaimFiles();
@@ -2075,9 +2411,6 @@ export class IcebergStore {
     if (registered === undefined) {
       throw new Error(`table is not registered: table=${tableName}`);
     }
-    // JSON テーブルは、型付きのカラムだけを述語に渡す。VARIANT の payload は読まない
-    const buildFields =
-      registered.kind === "scalar" ? fieldsOf(registered.schema) : fieldsForJson(registered.schema);
     const release = await this.#withCatalogLockStep(() => {
       if (hasOpenCatalogReadLock(this.#catalogLock)) {
         throw new SnapshotOpenError("deleteWhere");
@@ -2085,6 +2418,13 @@ export class IcebergStore {
       return acquireWriteLock(this.#catalogLock);
     });
     try {
+      // 別のタブが公開した spec とスキーマを、削除ベクターの組み立ての前に取り込む。
+      // 古い履歴のまま組み立てると、古い spec のデータファイルを説明できずに失敗する
+      await this.#refreshPartitionHistories();
+      const current = this.#tables.get(tableName);
+      if (current === undefined) {
+        throw new Error(`table is not registered: table=${tableName}`);
+      }
       const record = await this.#catalog.load(tableName);
       if (record === undefined) {
         return 0;
@@ -2099,9 +2439,9 @@ export class IcebergStore {
         // 走査するカラムもカタログのスキーマから決める。登録済みのスキーマは、
         // コミット前のカラム追加を反映しており、まだ書き直していないファイルに無い
         const scanFields =
-          registered.kind === "scalar"
-            ? catalogFieldsOf(record, registered.schema)
-            : jsonColumnsOf(registered.schema);
+          current.kind === "scalar"
+            ? catalogFieldsOf(record, current.schema)
+            : jsonColumnsOf(current.schema);
         const scan = await scanForDeletions({
           segments: tableSegments,
           getFile: inner.getFile,
@@ -2141,12 +2481,14 @@ export class IcebergStore {
           version: record.version + 1,
           previous: record,
           retained,
-          fields: buildFields,
+          // JSON テーブルは、型付きのカラムだけを述語に渡す。VARIANT の payload は読まない
+          fields:
+            current.kind === "scalar" ? fieldsOf(current.schema) : fieldsForJson(current.schema),
           operation: "delete",
           deleteFiles,
-          partition: currentPartitionOf(registered.partitions),
-          partitions: registered.partitions.specs,
-          defaultSpecId: registered.partitions.currentSpecId,
+          partition: currentPartitionOf(current.partitions),
+          partitions: current.partitions.specs,
+          defaultSpecId: current.partitions.currentSpecId,
         });
         await this.#publishAndExpire([toIcebergCatalogRecord(built)]);
         return scan.newlyDeleted;
@@ -2160,13 +2502,21 @@ export class IcebergStore {
 
   /** カタログを排他している間に、読み取り用のファイルを残したまま 1 組を書き直す */
   async #compactUnderCatalogLock(): Promise<CompactionResult> {
+    // スキーマを広げたテーブルは、カタログを公開する前に既存のファイルを書き直す
+    if (this.#pendingSchemaChanges.size > 0) {
+      const published = await this.#rewriteSchemasAndPublish();
+      // 公開できたテーブルだけ、スキーマの変更を完了する。データファイルが 1 つも無い
+      // テーブルは、書き直すファイルが無いため、この経路では公開されない。ここで
+      // 消してしまうと、次の commit が古いスキーマのまま組み立てられて失敗する
+      for (const table of published) {
+        this.#pendingSchemaChanges.delete(table);
+      }
+    }
+    // コンパクションの前後を比べる一覧は、スキーマの書き換えを公開した後に取る。先に公開した
+    // 書き換えの出力を before に含めないと、コンパクションの公開に失敗したときに、公開済みの
+    // 出力まで退役させてしまい、現行の metadata.json が参照する Parquet を消す
     const before = await this.#store.snapshot();
     try {
-      // スキーマを広げたテーブルは、カタログを公開する前に既存のファイルを書き直す
-      if (this.#pendingSchemaChanges.size > 0) {
-        await this.#rewriteSchemasAndPublish();
-        this.#pendingSchemaChanges.clear();
-      }
       const previousRecords = await this.#loadRecords();
       const retainedPaths = await this.#retainedPathsOf();
       const currentPaths = new Set<string>();
@@ -2237,7 +2587,13 @@ export class IcebergStore {
           ...outputs,
         ];
 
-        await this.#publishCompaction(previousRecords, after, catalogSegments, outputs, replaced);
+        await this.#publishCompaction(
+          previousRecords,
+          combinedGetFile(before, after),
+          catalogSegments,
+          outputs,
+          replaced,
+        );
       } finally {
         await after.close();
       }

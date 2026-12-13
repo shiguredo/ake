@@ -31,7 +31,9 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
 use crate::avro::{AvroBuffer, ObjectContainerFile, write_object_container_file};
-use crate::iceberg::schema::{PartitionSpec, partition_fields_json_with_offset};
+use crate::iceberg::schema::{
+    PartitionLayout, partition_field_name, partition_fields_json_with_ids,
+};
 
 /// manifest list の Avro スキーマ。
 ///
@@ -41,7 +43,7 @@ const MANIFEST_LIST_SCHEMA: &str = include_str!("../../avro/manifest-list.avsc")
 /// manifest の Avro スキーマ。
 ///
 /// Iceberg v3 の manifest_entry のフィールドを、field ID 付きで並べている。
-/// パーティションは `_ake_partition_start` の identity partition を表す。
+/// パーティションは `_ake_partition_<field-id>` の identity partition を表す。
 const MANIFEST_ENTRY_SCHEMA: &str = include_str!("../../avro/manifest-entry.avsc");
 
 /// manifest のエントリーの status の値。
@@ -414,16 +416,20 @@ fn write_bytes_map(buffer: &mut AvroBuffer, entries: Option<&BTreeMap<i32, Vec<u
 /// 値 transform のパーティションのフィールドは `["null", ...]` の union である。Avro の
 /// union は、選んだ枝の添字を先に書く。NULL のパーティションは 0 であり、値は 1 である。
 /// 時間 transform のフィールドは union ではないため、添字を書かない。
+///
+/// int で書く transform の値が i32 の範囲に収まらない場合は、値を丸めずにエラーにする。
+/// 丸めた値を書くと、別のパーティションの値として読まれてしまうためである。データファイル
+/// と削除したファイルのどちらでも同じ扱いにする。
 fn write_partition_value(
     buffer: &mut AvroBuffer,
     kind: PartitionValueKind,
     nullable: bool,
     value: Option<&PartitionValue>,
-) {
+) -> Result<(), String> {
     // void transform のパーティションの値は常に null である
     if kind == PartitionValueKind::Void || value.is_none() {
         buffer.write_null();
-        return;
+        return Ok(());
     }
     if nullable {
         buffer.write_long(1);
@@ -431,14 +437,31 @@ fn write_partition_value(
     let value = value.expect("never happens: null is returned above");
     match kind {
         PartitionValueKind::Int => {
-            buffer.write_int(i32::try_from(value.get().unwrap_or(0)).unwrap_or(0));
+            let raw = value
+                .get()
+                .ok_or_else(|| String::from("iceberg partition value is missing an int value"))?;
+            let written = i32::try_from(raw).map_err(|_| {
+                format!("iceberg partition value exceeds the int range: value={raw}")
+            })?;
+            buffer.write_int(written);
         }
-        PartitionValueKind::Long => buffer.write_long(value.get().unwrap_or(0)),
-        PartitionValueKind::String => buffer.write_string(value.string().unwrap_or_default()),
+        PartitionValueKind::Long => {
+            let raw = value
+                .get()
+                .ok_or_else(|| String::from("iceberg partition value is missing a long value"))?;
+            buffer.write_long(raw);
+        }
+        PartitionValueKind::String => {
+            let raw = value
+                .string()
+                .ok_or_else(|| String::from("iceberg partition value is missing a string value"))?;
+            buffer.write_string(raw);
+        }
         PartitionValueKind::Void => {
             unreachable!("never happens: void is returned above")
         }
     }
+    Ok(())
 }
 
 /// manifest の partition フィールドに、フィールドの並び順どおりに値を書く。
@@ -447,9 +470,9 @@ fn write_partition_value(
 /// ならない。
 fn write_partition_fields(
     buffer: &mut AvroBuffer,
-    partition: &PartitionSpec,
+    partition: &PartitionLayout,
     values: &[Option<PartitionValue>],
-) {
+) -> Result<(), String> {
     debug_assert_eq!(
         partition.fields().len(),
         values.len(),
@@ -461,8 +484,9 @@ fn write_partition_fields(
             field.value_kind(),
             field.partition_field_is_nullable(),
             value.as_ref(),
-        );
+        )?;
     }
+    Ok(())
 }
 
 /// 統計情報の map を書く。統計情報が無ければすべて null になる。
@@ -495,7 +519,10 @@ fn write_statistics_maps(buffer: &mut AvroBuffer, statistics: Option<&ColumnStat
 ///
 /// `kind` はパーティションのフィールドの Iceberg のデータ型であり、`nullable` はその
 /// フィールドが NULL を取り得るかどうかである。
-fn write_manifest_entry(file: &ManifestDataFile<'_>, partition: &PartitionSpec) -> Vec<u8> {
+fn write_manifest_entry(
+    file: &ManifestDataFile<'_>,
+    partition: &PartitionLayout,
+) -> Result<Vec<u8>, String> {
     debug_assert!(
         file.partition_values.len() == partition.fields().len(),
         "never happens: the partition values match the partition spec"
@@ -538,7 +565,7 @@ fn write_manifest_entry(file: &ManifestDataFile<'_>, partition: &PartitionSpec) 
     buffer.write_string(file.path);
     buffer.write_string(file.file_format);
     // partition: transform ごとに 1 つの値を書く。Avro スキーマも同じ型で切り替えている
-    write_partition_fields(&mut buffer, partition, &file.partition_values);
+    write_partition_fields(&mut buffer, partition, &file.partition_values)?;
     buffer.write_long(file.record_count);
     buffer.write_long(file.size_in_bytes);
     // 108: column_sizes、109: value_counts、110: null_value_counts、137: nan_value_counts、
@@ -598,25 +625,31 @@ fn write_manifest_entry(file: &ManifestDataFile<'_>, partition: &PartitionSpec) 
         None => buffer.write_null(),
     }
 
-    buffer.into_vec()
+    Ok(buffer.into_vec())
 }
 
 /// manifest の Avro スキーマを、partition spec のフィールドに合わせて返す。
 ///
 /// 固定のスキーマの partition のレコードのフィールドを、partition spec のフィールド名・
-/// フィールド ID・transform の値の型に差し替える。値 transform は NULL のパーティションを
-/// 表せるように `["null", ...]` の union にする。名前は JSON の文字列として正しく引用符を
-/// 外す必要があるため、nojson で組み立てる。
-fn manifest_entry_schema(partition: &PartitionSpec, first_partition_field_id: i32) -> String {
+/// フィールド ID・transform の値の型に差し替える。名前は Avro の識別子規則を満たす
+/// `_ake_partition_<field-id>` であり、ユーザーのカラム名は使わない。値 transform は NULL の
+/// パーティションを表せるように `["null", ...]` の union にする。名前は JSON の文字列として
+/// 正しく引用符を外す必要があるため、nojson で組み立てる。
+fn manifest_entry_schema(partition: &PartitionLayout, field_ids: &[i32]) -> String {
+    debug_assert_eq!(
+        partition.fields().len(),
+        field_ids.len(),
+        "never happens: every partition field has a field id"
+    );
     // 固定のスキーマにある、時間 transform 1 つの partition のタプル
     const PARTITION_TUPLE: &str =
         r#"[{"name":"_ake_partition_start","type":"int","field-id":1000}]"#;
     let mut fields = String::from("[");
-    for (index, field) in partition.fields().iter().enumerate() {
+    for (index, (field, field_id)) in partition.fields().iter().zip(field_ids).enumerate() {
         if index > 0 {
             fields.push(',');
         }
-        let name = nojson::json(|f| f.string(field.name.as_str())).to_string();
+        let name = nojson::json(|f| f.string(partition_field_name(*field_id))).to_string();
         // NULL のパーティションを書けるよう、値 transform のフィールドは union にする
         let avro_type = match field.value_kind() {
             PartitionValueKind::Int => "int",
@@ -625,8 +658,6 @@ fn manifest_entry_schema(partition: &PartitionSpec, first_partition_field_id: i3
             // void transform は値を持たない
             PartitionValueKind::Void => "long",
         };
-        let field_id = first_partition_field_id
-            + i32::try_from(index).expect("never fails: a partition spec has few fields");
         if field.partition_field_is_nullable() {
             fields.push_str(&format!(
                 r#"{{"name":{name},"type":["null","{avro_type}"],"default":null,"field-id":{field_id}}}"#
@@ -638,7 +669,9 @@ fn manifest_entry_schema(partition: &PartitionSpec, first_partition_field_id: i3
         }
     }
     fields.push(']');
-    debug_assert!(
+    // 固定スキーマの置換に失敗すると、partition を持たない不正な manifest を書いてしまう。
+    // release でも気づけるよう、debug_assert ではなく assert で確かめる
+    assert!(
         MANIFEST_ENTRY_SCHEMA.contains(PARTITION_TUPLE),
         "never happens: the fixed schema has the partition tuple of the time transform"
     );
@@ -649,14 +682,14 @@ fn manifest_entry_schema(partition: &PartitionSpec, first_partition_field_id: i3
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct PartitionSpecHeader<'a> {
     /// manifest が使う partition spec。
-    pub(crate) spec: &'a PartitionSpec,
+    pub(crate) spec: &'a PartitionLayout,
     /// この spec の履歴での ID。
     pub(crate) spec_id: i32,
-    /// この spec の最初のパーティションのフィールドの field ID。
+    /// この spec のパーティションのフィールドの field ID。フィールドの並び順と同じである。
     ///
-    /// field ID はテーブル全体で一意でなければならないため、履歴の前の spec のフィールドの
-    /// 数だけ進めた値を使う。
-    pub(crate) first_field_id: i32,
+    /// field ID はテーブル全体で一意でなければならない。履歴に同じフィールドが現れていれば
+    /// その ID を再利用するため、spec の中で連番とは限らない。
+    pub(crate) field_ids: &'a [i32],
 }
 
 /// manifest を組み立てる。
@@ -664,12 +697,15 @@ pub(crate) struct PartitionSpecHeader<'a> {
 /// `partition` は partition spec である。`partition-spec` の fields 配列と、partition
 /// フィールドの Avro の型 (時間 transform は `int`、Int64 の identity transform は `long`、
 /// String の identity transform は `string`) をここから決める。
-/// `partition_spec_id` は spec の履歴での ID、`first_partition_field_id` はこの spec の
-/// 最初のパーティションのフィールドの field ID である。field ID はテーブル全体で一意で
-/// なければならないため、履歴の前の spec のフィールドの数だけ進めた値を使う。
+/// `partition_spec_id` は spec の履歴での ID、`field_ids` はこの spec のパーティションの
+/// フィールドの field ID である。field ID はテーブル全体で一意でなければならないため、
+/// 履歴に同じフィールドが現れていれば、その ID を再利用する。
 /// 根拠: Apache Iceberg Table Spec の "Manifests" 節。manifest のヘッダーの
 /// `partition-spec` には spec ID を持たない fields 配列を書き、`partition-spec-id` に
 /// 別途 spec の ID を書く。
+///
+/// パーティションの値が transform の型に収まらない場合 (int で書く値が i32 の範囲を
+/// 超える場合) は、値を丸めずにエラーにする。
 pub(crate) fn write_manifest(
     schema: &str,
     header: PartitionSpecHeader<'_>,
@@ -677,15 +713,15 @@ pub(crate) fn write_manifest(
     files: &[ManifestDataFile<'_>],
     schema_id: i32,
     sync: &[u8; 16],
-) -> Vec<u8> {
+) -> Result<Vec<u8>, String> {
     let partition = header.spec;
-    let partition_fields = partition_fields_json_with_offset(partition, header.first_field_id);
-    let records: Vec<Vec<u8>> = files
-        .iter()
-        .map(|file| write_manifest_entry(file, partition))
-        .collect();
-    let avro_schema = manifest_entry_schema(partition, header.first_field_id);
-    write_object_container_file(&ObjectContainerFile {
+    let partition_fields = partition_fields_json_with_ids(partition, header.field_ids);
+    let mut records: Vec<Vec<u8>> = Vec::with_capacity(files.len());
+    for file in files {
+        records.push(write_manifest_entry(file, partition)?);
+    }
+    let avro_schema = manifest_entry_schema(partition, header.field_ids);
+    Ok(write_object_container_file(&ObjectContainerFile {
         schema: &avro_schema,
         metadata: &[
             ("schema", schema),
@@ -699,7 +735,7 @@ pub(crate) fn write_manifest(
         ],
         records: &records,
         sync,
-    })
+    }))
 }
 
 /// union `[null, bytes]` の bytes として、境界のバイト列を書く。
@@ -837,11 +873,12 @@ mod tests {
     use super::{
         ColumnStatistics, FileStatus, MANIFEST_ENTRY_SCHEMA, MANIFEST_LIST_SCHEMA,
         ManifestDataFile, ManifestList, ManifestListEntry, PartitionBounds, PartitionFieldSummary,
-        PartitionSpecHeader, PartitionValue, PartitionValueKind, write_manifest,
-        write_manifest_list,
+        PartitionSpecHeader, PartitionValue, PartitionValueKind, manifest_entry_schema,
+        write_manifest, write_manifest_list, write_partition_value,
     };
+    use crate::avro::AvroBuffer;
     use crate::iceberg::schema::{
-        PartitionSpec, PartitionTransform, partition_fields_json, partition_fields_json_with_offset,
+        PartitionLayout, PartitionTransform, partition_fields_json, partition_fields_json_with_ids,
     };
     use alloc::collections::BTreeMap;
     use alloc::string::String;
@@ -852,13 +889,13 @@ mod tests {
     const EMPTY_SCHEMA: &str = r#"{"type":"struct","schema-id":0,"fields":[]}"#;
 
     /// テストで使う、時間 transform の partition spec。
-    fn partition_spec() -> PartitionSpec {
-        PartitionSpec::time(PartitionTransform::Hour)
+    fn partition_spec() -> PartitionLayout {
+        PartitionLayout::time(PartitionTransform::Hour)
     }
 
     /// テストで使う、identity transform の partition spec。
-    fn identity_spec() -> PartitionSpec {
-        PartitionSpec::identity(2, "kind")
+    fn identity_spec() -> PartitionLayout {
+        PartitionLayout::identity(2)
     }
 
     /// テストで使う同期マーカー。
@@ -1055,13 +1092,14 @@ mod tests {
             PartitionSpecHeader {
                 spec: &partition_spec(),
                 spec_id: 0,
-                first_field_id: 1000,
+                field_ids: &[1000],
             },
             "data",
             files,
             0,
             &SYNC,
         )
+        .expect("manifest を組み立てられる")
     }
 
     /// identity transform の manifest を 1 つ組み立てる。
@@ -1071,13 +1109,14 @@ mod tests {
             PartitionSpecHeader {
                 spec: &identity_spec(),
                 spec_id: 0,
-                first_field_id: 1000,
+                field_ids: &[1000],
             },
             "data",
             files,
             0,
             &SYNC,
         )
+        .expect("manifest を組み立てられる")
     }
 
     /// manifest のエントリー 1 つを読む。
@@ -1456,21 +1495,22 @@ mod tests {
         );
     }
 
-    /// manifest のヘッダーは、渡された spec ID と partition field ID の開始位置を書く。
+    /// manifest のヘッダーは、渡された spec ID と partition field ID を書く。
     #[test]
-    fn manifest_header_uses_the_given_partition_spec_id_and_field_offset() {
+    fn manifest_header_uses_the_given_partition_spec_id_and_field_ids() {
         let bytes = write_manifest(
             EMPTY_SCHEMA,
             PartitionSpecHeader {
                 spec: &partition_spec(),
                 spec_id: 1,
-                first_field_id: 1005,
+                field_ids: &[1005],
             },
             "data",
             &[data_file(FileStatus::Added)],
             0,
             &SYNC,
-        );
+        )
+        .expect("manifest を組み立てられる");
         let container = read_container(&bytes);
         let text = |key: &str| {
             String::from_utf8(
@@ -1486,10 +1526,9 @@ mod tests {
         assert_eq!(text("partition-spec-id"), "1");
         assert_eq!(
             text("partition-spec"),
-            partition_fields_json_with_offset(&partition_spec(), 1005)
+            partition_fields_json_with_ids(&partition_spec(), &[1005])
         );
-        // Avro スキーマの partition のフィールド ID も、履歴の前の spec のフィールドの数だけ
-        // 進めた値になる
+        // Avro スキーマの partition のフィールド ID も、渡された field ID になる
         assert!(
             text("avro.schema").contains(r#""field-id":1005"#),
             "partition field の field ID がずれている"
@@ -1521,7 +1560,11 @@ mod tests {
             partition_fields_json(&partition_spec())
         );
         assert_eq!(text("avro.codec"), "null");
-        assert_eq!(text("avro.schema"), MANIFEST_ENTRY_SCHEMA);
+        // 固定スキーマの partition のタプルだけを、spec に合わせたフィールドに差し替える
+        assert_eq!(
+            text("avro.schema"),
+            manifest_entry_schema(&partition_spec(), &[1000])
+        );
         assert_eq!(container.sync, SYNC.to_vec(), "渡した同期マーカーを使う");
     }
 
@@ -1788,13 +1831,14 @@ mod tests {
             PartitionSpecHeader {
                 spec: &partition_spec(),
                 spec_id: 0,
-                first_field_id: 1000,
+                field_ids: &[1000],
             },
             "deletes",
             &[file],
             0,
             &SYNC,
-        );
+        )
+        .expect("manifest を組み立てられる");
         let entries = read_entries(&bytes, false);
         assert_eq!(entries[0].content, 1);
         assert_eq!(entries[0].file_format, "puffin");
@@ -1876,11 +1920,11 @@ mod tests {
         .expect("UTF-8 である");
         assert!(
             avro_schema
-                .contains(r#""name":"kind","type":["null","long"],"default":null,"field-id":1000"#),
+                .contains(r#""name":"_ake_partition_1000","type":["null","long"],"default":null,"field-id":1000"#),
             "partition が long ではない: {avro_schema}"
         );
         assert!(
-            !avro_schema.contains(r#""name":"_ake_partition_start","type":"int""#),
+            !avro_schema.contains(r#""name":"_ake_partition_1000","type":"int""#),
             "時間 transform の partition が残っている: {avro_schema}"
         );
         // manifest の partition spec も、ソースの field ID と identity transform になる
@@ -1894,7 +1938,7 @@ mod tests {
         .expect("UTF-8 である");
         assert_eq!(
             partition_spec,
-            r#"[{"source-id":2,"field-id":1000,"name":"kind","transform":"identity"}]"#
+            r#"[{"source-id":2,"field-id":1000,"name":"_ake_partition_1000","transform":"identity"}]"#
         );
     }
 
@@ -1923,15 +1967,16 @@ mod tests {
         let bytes = write_manifest(
             EMPTY_SCHEMA,
             PartitionSpecHeader {
-                spec: &PartitionSpec::string_identity(2, "kind"),
+                spec: &PartitionLayout::string_identity(2),
                 spec_id: 0,
-                first_field_id: 1000,
+                field_ids: &[1000],
             },
             "data",
             &[file],
             0,
             &SYNC,
-        );
+        )
+        .expect("manifest を組み立てられる");
         let entries = read_entries_of_kind(&bytes, PartitionValueKind::String, true);
         assert_eq!(
             entries[0].partition_string_value.as_deref(),
@@ -1952,7 +1997,7 @@ mod tests {
         // Avro の partition フィールドは string であり、ソースのカラム名を持つ
         assert!(
             avro_schema.contains(
-                r#""name":"kind","type":["null","string"],"default":null,"field-id":1000"#
+                r#""name":"_ake_partition_1000","type":["null","string"],"default":null,"field-id":1000"#
             ),
             "partition が string ではない: {avro_schema}"
         );
@@ -1967,7 +2012,7 @@ mod tests {
         .expect("UTF-8 である");
         assert_eq!(
             partition_spec,
-            r#"[{"source-id":2,"field-id":1000,"name":"kind","transform":"identity"}]"#
+            r#"[{"source-id":2,"field-id":1000,"name":"_ake_partition_1000","transform":"identity"}]"#
         );
     }
 
@@ -2023,15 +2068,16 @@ mod tests {
         let bytes = write_manifest(
             EMPTY_SCHEMA,
             PartitionSpecHeader {
-                spec: &PartitionSpec::bucket(2, "kind", 16),
+                spec: &PartitionLayout::bucket(2, 16),
                 spec_id: 0,
-                first_field_id: 1000,
+                field_ids: &[1000],
             },
             "data",
             &[file],
             0,
             &SYNC,
-        );
+        )
+        .expect("manifest を組み立てられる");
         let entries = read_entries_of_kind(&bytes, PartitionValueKind::Int, true);
         assert_eq!(entries[0].partition_value, Some(3));
 
@@ -2046,7 +2092,7 @@ mod tests {
         .expect("UTF-8 である");
         assert!(
             avro_schema.contains(
-                r#""name":"kind_bucket","type":["null","int"],"default":null,"field-id":1000"#
+                r#""name":"_ake_partition_1000","type":["null","int"],"default":null,"field-id":1000"#
             ),
             "partition が int ではない: {avro_schema}"
         );
@@ -2060,7 +2106,78 @@ mod tests {
         .expect("UTF-8 である");
         assert_eq!(
             partition_spec,
-            r#"[{"source-id":2,"field-id":1000,"name":"kind_bucket","transform":"bucket[16]"}]"#
+            r#"[{"source-id":2,"field-id":1000,"name":"_ake_partition_1000","transform":"bucket[16]"}]"#
+        );
+    }
+
+    /// int の範囲を超えた partition 値は、丸めずにエラーにする。
+    ///
+    /// 削除したファイルの partition 値も同じ扱いである。丸めて書くと、別のパーティションの
+    /// 値として読まれてしまう。
+    #[test]
+    fn manifest_rejects_an_out_of_range_int_partition_value() {
+        // 削除したファイルでも、int で書く transform の値は同じ検査を受ける
+        let mut file = data_file(FileStatus::Deleted);
+        file.partition_values = alloc::vec![Some(PartitionValue::Int(i64::from(i32::MAX) + 1))];
+        let error = write_manifest(
+            EMPTY_SCHEMA,
+            PartitionSpecHeader {
+                spec: &partition_spec(),
+                spec_id: 0,
+                field_ids: &[1000],
+            },
+            "data",
+            &[file],
+            0,
+            &SYNC,
+        )
+        .expect_err("int の範囲を超えた partition 値を書いてしまう");
+        assert!(
+            error.contains("exceeds the int range"),
+            "エラーメッセージが違う: {error}"
+        );
+    }
+
+    /// long で書く transform の partition 値が欠けている場合は、0 で埋めずにエラーにする。
+    ///
+    /// 0 で埋めて書くと、値を持たないファイルが別のパーティションの値として読まれてしまう。
+    /// int で書く transform と同じ扱いにする。spec と値の型が合うことは書き込みの入口で
+    /// 確かめているため、この防衛経路は partition 値の書き込みを直接呼んで確かめる。
+    #[test]
+    fn manifest_rejects_a_missing_long_partition_value() {
+        let mut buffer = AvroBuffer::default();
+        // long で書くフィールドに、long の値を持たない void の値を渡す
+        let error = write_partition_value(
+            &mut buffer,
+            PartitionValueKind::Long,
+            true,
+            Some(&PartitionValue::Void),
+        )
+        .expect_err("long の partition 値が欠けているのに書いてしまう");
+        assert!(
+            error.contains("missing a long value"),
+            "エラーメッセージが違う: {error}"
+        );
+    }
+
+    /// string で書く transform の partition 値が欠けている場合は、空文字で埋めずにエラーにする。
+    ///
+    /// 空文字で埋めて書くと、値を持たないファイルが空文字のパーティションとして読まれて
+    /// しまう。int や long で書く transform と同じ扱いにする。
+    #[test]
+    fn manifest_rejects_a_missing_string_partition_value() {
+        let mut buffer = AvroBuffer::default();
+        // string で書くフィールドに、string の値を持たない void の値を渡す
+        let error = write_partition_value(
+            &mut buffer,
+            PartitionValueKind::String,
+            true,
+            Some(&PartitionValue::Void),
+        )
+        .expect_err("string の partition 値が欠けているのに書いてしまう");
+        assert!(
+            error.contains("missing a string value"),
+            "エラーメッセージが違う: {error}"
         );
     }
 
@@ -2072,15 +2189,16 @@ mod tests {
         let bytes = write_manifest(
             EMPTY_SCHEMA,
             PartitionSpecHeader {
-                spec: &PartitionSpec::void(2, "kind"),
+                spec: &PartitionLayout::void(2),
                 spec_id: 0,
-                first_field_id: 1000,
+                field_ids: &[1000],
             },
             "data",
             &[file],
             0,
             &SYNC,
-        );
+        )
+        .expect("manifest を組み立てられる");
         let entries = read_entries_of_kind(&bytes, PartitionValueKind::Void, true);
         assert_eq!(entries[0].partition_value, None);
 
@@ -2094,7 +2212,8 @@ mod tests {
         )
         .expect("UTF-8 である");
         assert!(
-            avro_schema.contains(r#""name":"kind_void","type":["null","long"],"default":null"#),
+            avro_schema
+                .contains(r#""name":"_ake_partition_1000","type":["null","long"],"default":null"#),
             "partition が union [null, long] ではない: {avro_schema}"
         );
     }
@@ -2145,7 +2264,8 @@ mod tests {
         )
         .expect("UTF-8 である");
         assert!(
-            avro_schema.contains(r#""name":"kind","type":["null","long"],"default":null"#),
+            avro_schema
+                .contains(r#""name":"_ake_partition_1000","type":["null","long"],"default":null"#),
             "partition が union [null, long] ではない: {avro_schema}"
         );
     }
@@ -2174,9 +2294,9 @@ mod tests {
     #[test]
     fn manifest_writes_a_composite_partition_tuple() {
         // 時間 transform と Int64 の identity transform を組み合わせた spec
-        let spec = PartitionSpec::new(alloc::vec![
+        let spec = PartitionLayout::new(alloc::vec![
             crate::iceberg::schema::PartitionField::time(PartitionTransform::Hour),
-            crate::iceberg::schema::PartitionField::identity(2, "kind"),
+            crate::iceberg::schema::PartitionField::identity(2),
         ]);
         let mut file = data_file(FileStatus::Added);
         file.partition_values =
@@ -2186,13 +2306,14 @@ mod tests {
             PartitionSpecHeader {
                 spec: &spec,
                 spec_id: 0,
-                first_field_id: 1000,
+                field_ids: &[1000, 1001],
             },
             "data",
             &[file],
             0,
             &SYNC,
-        );
+        )
+        .expect("manifest を組み立てられる");
 
         // partition-spec の fields は、2 つのフィールドを field-id 1000 から連番で並べる
         let container = read_container(&bytes);
@@ -2206,7 +2327,7 @@ mod tests {
         .expect("UTF-8 である");
         assert_eq!(
             partition_spec,
-            r#"[{"source-id":1000000,"field-id":1000,"name":"_ake_partition_start","transform":"hour"},{"source-id":2,"field-id":1001,"name":"kind","transform":"identity"}]"#
+            r#"[{"source-id":1000000,"field-id":1000,"name":"_ake_partition_1000","transform":"hour"},{"source-id":2,"field-id":1001,"name":"_ake_partition_1001","transform":"identity"}]"#
         );
         // Avro スキーマの partition は、2 つのフィールドを持つ record になる。時間 transform の
         // フィールドは int、Int64 の identity transform のフィールドは union [null, long] である
@@ -2219,12 +2340,12 @@ mod tests {
         )
         .expect("UTF-8 である");
         assert!(
-            avro_schema.contains(r#""name":"_ake_partition_start","type":"int","field-id":1000"#),
+            avro_schema.contains(r#""name":"_ake_partition_1000","type":"int","field-id":1000"#),
             "時間 transform のフィールドが int ではない: {avro_schema}"
         );
         assert!(
             avro_schema
-                .contains(r#""name":"kind","type":["null","long"],"default":null,"field-id":1001"#),
+                .contains(r#""name":"_ake_partition_1001","type":["null","long"],"default":null,"field-id":1001"#),
             "identity transform のフィールドが union [null, long] ではない: {avro_schema}"
         );
         // partition のタプルは、フィールドの並び順に値が並ぶ。時間 transform のフィールドは

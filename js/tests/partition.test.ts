@@ -6,11 +6,13 @@
 
 import { assert, test } from "vite-plus/test";
 
+import { expectedPartitionSpecs } from "../src/iceberg/catalog_schema.ts";
+import type { PartitionInput, PartitionSpec } from "../src/index.ts";
 import {
   isSamePartitionDefinition,
   isSingleTimePartition,
   normalizePartition,
-  partitionFieldNames,
+  partitionFieldName,
   validatePartition,
 } from "../src/partition.ts";
 import type { FieldDefinition } from "../src/schema.ts";
@@ -63,23 +65,43 @@ test("パーティションの指定は、単一でも配列でも受け付け�
   }, /must be int64/u);
 });
 
-test("パーティションのフィールド名は、spec の中で一意にする", () => {
-  // 単一フィールドでは、ソースのカラム名に transform の接尾辞を付けた名前になる
-  assert.deepEqual(partitionFieldNames([{ column: "kind", transform: "identity" }]), ["kind"]);
-  assert.deepEqual(partitionFieldNames([{ column: "kind", transform: "bucket[16]" }]), [
-    "kind_bucket",
-  ]);
-  // 時間 transform のフィールド名は空文字列になる。名前は metadata.json で
-  // `_ake_partition_start` に置き換わる
-  assert.deepEqual(partitionFieldNames([{ transform: "hour" }]), [""]);
-  // 名前が重複した場合は、transform の名前を付けて区別する
-  assert.deepEqual(
-    partitionFieldNames([
-      { column: "kind", transform: "bucket[16]" },
-      { column: "kind", transform: "bucket[8]" },
-    ]),
-    ["kind_bucket", "kind_bucket_bucket_8"],
+test("パーティションのフィールド名は field ID から作り、Avro の識別子規則を満たす", () => {
+  // 名前はユーザーのカラム名ではなく field ID だけで決まる
+  assert.equal(partitionFieldName(1000), "_ake_partition_1000");
+  assert.equal(partitionFieldName(1001), "_ake_partition_1001");
+
+  // 非 ASCII やハイフンを含むカラム名でも、manifest に書く名前は Avro の識別子規則を満たす
+  const fields: readonly FieldDefinition[] = [
+    { name: "あ-a", type: "string", nullable: false },
+    { name: "id", type: "int64", nullable: false },
+  ];
+  const specs = expectedPartitionSpecs(
+    [
+      [{ column: "あ-a", transform: "identity" }],
+      [
+        { column: "あ-a", transform: "identity" },
+        { column: "id", transform: "bucket[16]" },
+      ],
+    ],
+    fields,
   );
+  assert.deepEqual(specs[0], [
+    { sourceId: 1, fieldId: 1000, name: "_ake_partition_1000", transform: "identity" },
+  ]);
+  // 同じソースと transform の組は、履歴を通して同じ field ID と名前を再利用する
+  assert.deepEqual(specs[1], [
+    { sourceId: 1, fieldId: 1000, name: "_ake_partition_1000", transform: "identity" },
+    { sourceId: 2, fieldId: 1001, name: "_ake_partition_1001", transform: "bucket[16]" },
+  ]);
+  for (const spec of specs) {
+    for (const field of spec) {
+      assert.match(
+        field.name,
+        /^[A-Za-z_][A-Za-z0-9_]*$/u,
+        `Avro の識別子として不正な名前になった: name=${field.name}`,
+      );
+    }
+  }
 });
 
 test("単一の時間 transform の spec だけが、リテンションを適用できる", () => {
@@ -99,4 +121,12 @@ test("パーティションの指定の比較は、フィールドの並び順�
   // 並び順が違えば別の spec である
   assert.isFalse(isSamePartitionDefinition(left, right));
   assert.isFalse(isSamePartitionDefinition([{ transform: "hour" }], []));
+});
+
+test("公開エントリから、パーティションの指定の型を利用できる", () => {
+  // 公開 API の型エクスポートに PartitionSpec と PartitionInput が含まれていることを、
+  // 実際に型を付けて確かめる
+  const input: PartitionInput = { column: "kind", transform: "identity" };
+  const spec: PartitionSpec = [input, "hour"];
+  assert.deepEqual(normalizePartition(spec), [input, { transform: "hour" }]);
 });

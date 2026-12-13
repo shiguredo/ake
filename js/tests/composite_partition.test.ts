@@ -184,10 +184,11 @@ test("複合キーは型付きのコンポーネントを `.` で結合したパ
     assert.deepEqual(spec, [
       {
         sourceId: 1_000_000,
-        name: "_ake_partition_start",
+        fieldId: 1000,
+        name: "_ake_partition_1000",
         transform: "hour",
       },
-      { sourceId: 2, name: "kind", transform: "identity" },
+      { sourceId: 2, fieldId: 1001, name: "_ake_partition_1001", transform: "identity" },
     ]);
     assert.deepEqual(expectedPartitionSpec(PARTITION, FIELDS), spec);
 

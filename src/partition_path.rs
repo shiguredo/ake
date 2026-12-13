@@ -343,23 +343,32 @@ pub(crate) fn incomplete_compacted_segment_path(
     )
 }
 
-/// 旧 4 要素レイアウトのセグメントのパスかどうかを返す。
+/// 旧レイアウトのセグメントのパスかどうかを返す。
 ///
-/// 旧レイアウトは `tables/<table>/<旧レイアウトのディレクトリ>/<segment>` にセグメントを置いていた。
-/// 新しいレイアウトのパスは `tables/<table>/p/<partition>/<segment>` の 5 要素である
-/// ため、ここには一致しない。
+/// 旧レイアウトは次の 2 つの形であり、どちらも `tables/<table>` の直下にパーティションの
+/// ディレクトリを置いていた。新しいレイアウトのパスは
+/// `tables/<table>/p/<partition>/<segment>` の 5 要素であるため、ここには一致しない。
+///
+/// - `tables/<table>/partition_start_ms=<ms>/<segment>` (4 要素)
+/// - `tables/<table>/partition_ms=<ms>/partition_start_ms=<ms>/<segment>` (5 要素)
+///
+/// 移行は行わない。見つけた場合は復旧を失敗させ、黙ってデータを無視しない。
 pub(crate) fn is_legacy_path(path: &str) -> bool {
-    let mut parts = path.split('/');
-    let (Some(root), Some(table), Some(_legacy_component), Some(file), None) = (
-        parts.next(),
-        parts.next(),
-        parts.next(),
-        parts.next(),
-        parts.next(),
-    ) else {
-        return false;
+    let parts: Vec<&str> = path.split('/').collect();
+    let (root, table, file) = match parts.as_slice() {
+        [root, table, _component, file] => (root, table, file),
+        [root, table, partition_ms, partition_start_ms, file] => {
+            // 5 要素の旧レイアウトは、旧 Hive 形式の 2 つのディレクトリを順に持つ
+            if !partition_ms.starts_with("partition_ms=")
+                || !partition_start_ms.starts_with("partition_start_ms=")
+            {
+                return false;
+            }
+            (root, table, file)
+        }
+        _ => return false,
     };
-    root == TABLES_DIRECTORY && is_valid_name(table) && parse_segment_file(file).is_some()
+    *root == TABLES_DIRECTORY && is_valid_name(table) && parse_segment_file(file).is_some()
 }
 
 /// セグメントのファイル名を解釈する。
@@ -443,8 +452,20 @@ pub(crate) fn partition_matches_spec(
         .all(|(component, field)| match (component, field.transform()) {
             (PartitionComponent::TimeWindow(start_ms), transform) if transform.is_time() => {
                 // 開始時刻は、その transform のウィンドウの開始時刻と一致しなければならない。
-                // 幅の違う spec のパスを受け入れると、保持期間の判定を誤る
-                transform.time_window_start(*start_ms) == Some(*start_ms)
+                // 幅の違う spec のパスを受け入れると、保持期間の判定を誤る。Iceberg の
+                // manifest に書けるのは i64 の開始時刻と i32 の transform 値だけであるため、
+                // その範囲に収まることも確かめる
+                if *start_ms > i64::MAX as u64 {
+                    return false;
+                }
+                if transform.time_window_start(*start_ms) != Some(*start_ms) {
+                    return false;
+                }
+                let start_ms =
+                    i64::try_from(*start_ms).expect("never fails: the start is at most i64::MAX");
+                transform
+                    .time_value(start_ms)
+                    .is_some_and(|value| i32::try_from(value).is_ok())
             }
             (_, transform) if transform.is_time() => false,
             (PartitionComponent::Identity(_), transform) if transform.is_identity() => {
@@ -454,9 +475,9 @@ pub(crate) fn partition_matches_spec(
                 source_type(schema, field) == Some(crate::parquet::schema::DataType::String)
             }
             (
-                PartitionComponent::Bucket(_),
-                crate::iceberg::schema::PartitionTransform::Bucket(_),
-            ) => true,
+                PartitionComponent::Bucket(value),
+                crate::iceberg::schema::PartitionTransform::Bucket(buckets),
+            ) => *value < buckets,
             (PartitionComponent::Void, crate::iceberg::schema::PartitionTransform::Void) => true,
             // NULL のコンポーネントは、NULL を取り得る値 transform のキーである
             (PartitionComponent::Null, transform) => matches!(
@@ -918,7 +939,7 @@ mod tests {
             &spec,
             &schema
         ));
-        // Int64 のidentity transform のフィールドに String のコンポーネントは対応しない
+        // Int64 の identity transform のフィールドに String のコンポーネントは対応しない
         let int_spec = PartitionSpec::new(vec![
             PartitionField::time(PartitionTransform::Hour),
             PartitionField::user_column(1, PartitionTransform::Identity),
@@ -937,16 +958,78 @@ mod tests {
         ));
     }
 
+    /// 復旧では、Iceberg に公開できない partition 値のパスを受け入れない。
+    ///
+    /// bucket の値は spec の N 未満でなければならず、時間 transform の開始時刻は i64 に、
+    /// transform の値は i32 に収まらなければならない。これらを確かめないと、commit のたびに
+    /// 失敗するパスを確定済みの一覧へ残してしまう。
+    #[test]
+    fn recovery_rejects_partition_values_that_cannot_be_published() {
+        let schema = crate::parquet::schema::Schema::new(vec![crate::parquet::schema::Field::new(
+            "id",
+            DataType::Int64,
+        )])
+        .expect("テストのスキーマは正しい");
+
+        // bucket の値は、spec の N 未満でなければならない
+        let bucket_spec = PartitionSpec::bucket(0, 16);
+        assert!(partition_matches_spec(
+            &PartitionKey::bucket(15),
+            &bucket_spec,
+            &schema
+        ));
+        assert!(
+            !partition_matches_spec(&PartitionKey::bucket(16), &bucket_spec, &schema),
+            "bucket の範囲外の値を受け入れた"
+        );
+
+        // 時間 transform の開始時刻は i64 に収まらなければならない
+        let hour_spec = PartitionSpec::time(PartitionTransform::Hour);
+        let over_i64 = (i64::MAX as u64 / 3_600_000 + 1) * 3_600_000;
+        assert!(over_i64 > i64::MAX as u64);
+        assert!(
+            !partition_matches_spec(&PartitionKey::time(over_i64), &hour_spec, &schema),
+            "i64 に収まらない開始時刻を受け入れた"
+        );
+
+        // transform の値が i32 に収まることも確かめる
+        let over_i32 = (u64::try_from(i32::MAX).expect("i32::MAX は正の値") + 1) * 3_600_000;
+        assert!(over_i32 < i64::MAX as u64);
+        assert!(
+            !partition_matches_spec(&PartitionKey::time(over_i32), &hour_spec, &schema),
+            "i32 に収まらない transform 値を受け入れた"
+        );
+        // 境界の値は受け付ける
+        let max_i32 = u64::try_from(i32::MAX).expect("i32::MAX は正の値") * 3_600_000;
+        assert!(partition_matches_spec(
+            &PartitionKey::time(max_i32),
+            &hour_spec,
+            &schema
+        ));
+    }
+
     #[test]
     fn legacy_layout_is_detected() {
         assert!(is_legacy_path("tables/rtc_stats/legacy/000000.parquet"));
         assert!(is_legacy_path(
             "tables/rtc_stats/partition_start_ms=0/000000.parquet.tmp"
         ));
+        // 旧 Hive 形式の 5 要素のパスも、黙って無視せずに旧レイアウトとして検出する
+        assert!(is_legacy_path(
+            "tables/rtc_stats/partition_ms=3600000/partition_start_ms=0/000000.parquet"
+        ));
+        assert!(is_legacy_path(
+            "tables/rtc_stats/partition_ms=1000/partition_start_ms=2000/000003-000005.parquet.tmp"
+        ));
         // 新しい 5 要素のレイアウトは旧レイアウトと取り違えない
         assert!(!is_legacy_path("tables/rtc_stats/p/0/000000.parquet"));
         assert!(!is_legacy_path(
             "tables/rtc_stats/p/i64_0000000000000000/000000.parquet"
+        ));
+        // 旧 Hive 形式のディレクトリ名ではない 5 要素のパスは、旧レイアウトではない
+        assert!(!is_legacy_path("tables/rtc_stats/a/b/000000.parquet"));
+        assert!(!is_legacy_path(
+            "tables/rtc_stats/partition_start_ms=0/partition_ms=0/000000.parquet"
         ));
         assert!(!is_legacy_path("tables/rtc_stats/notes.txt"));
     }

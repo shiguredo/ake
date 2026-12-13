@@ -10,7 +10,7 @@ import { assert, test } from "vite-plus/test";
 import { EngineRunner } from "../src/engine.ts";
 import { toIcebergCatalogRecord } from "../src/iceberg/catalog.ts";
 import {
-  expectedPartitionSpec,
+  expectedPartitionSpecs,
   partitionHistoryOfMetadata,
   partitionSpecsOfMetadata,
 } from "../src/iceberg/catalog_schema.ts";
@@ -263,7 +263,7 @@ test("spec の履歴ごとに manifest を分け、古い spec の行も公開�
     // 現在の spec の manifest spec は metadata.json の履歴の 2 番目と一致する
     const specs = partitionSpecsOfMetadata(record.metadataBytes);
     assert.ok(specs !== undefined);
-    assert.deepEqual(specs[1], expectedPartitionSpec(BY_KIND, FIELDS));
+    assert.deepEqual(specs[1], expectedPartitionSpecs([HOURLY, BY_KIND], FIELDS)[1]);
   } finally {
     await runner.close();
   }
@@ -295,4 +295,56 @@ test("spec の履歴は spec ID の昇順を保ち、現在の spec だけを書
   assert.throws(() => {
     normalizePartitionHistory([{ transform: "hour" }], 1);
   }, /out of range/u);
+});
+
+test("公開 builder は同一 spec 内で重複した partition フィールドを拒否する", async () => {
+  // 行を書いていない実エンジンのスナップショットを使う。重複の検証はデータファイルを
+  // 読む前に、metadata.json を組み立てる段階で行うため、ファイルは 1 つも要らない
+  const storage = new MemoryStorage();
+  const { runner } = await EngineRunner.start(await loadWasm(), storage, options(), {
+    onSegmentFailed: (path) => {
+      assert.fail(`セグメントが破棄された: ${path}`);
+    },
+  });
+  try {
+    runner.createTable(TABLE, FIELDS, HOURLY);
+    const snapshot = snapshotOf(storage, runner.segments());
+    // 同じソースと transform の組を 2 回書くと、partition field ID と Avro のフィールド名が
+    // 重複した仕様違反の metadata になる
+    const duplicate = normalizePartition([
+      { column: "kind", transform: "identity" },
+      { column: "kind", transform: "identity" },
+    ]);
+    const rejection = await buildIcebergTable({
+      directory: DIRECTORY,
+      table: TABLE,
+      snapshot,
+      version: 1,
+      schema: { id: "int32", kind: "string" },
+      partitions: [duplicate],
+      defaultSpecId: 0,
+    }).catch((error: unknown) => error);
+    assert.ok(rejection instanceof Error, `例外ではない: ${String(rejection)}`);
+    assert.match(rejection.message, /duplicate/u, "重複として拒否されていない");
+
+    // 時間 transform を 2 つ持つ spec は、リテンションの判定単位を決められない
+    const twoTimeTransforms = normalizePartition([{ transform: "hour" }, { transform: "day" }]);
+    const timeRejection = await buildIcebergTable({
+      directory: DIRECTORY,
+      table: TABLE,
+      snapshot,
+      version: 1,
+      schema: { id: "int32", kind: "string" },
+      partitions: [twoTimeTransforms],
+      defaultSpecId: 0,
+    }).catch((error: unknown) => error);
+    assert.ok(timeRejection instanceof Error, `例外ではない: ${String(timeRejection)}`);
+    assert.match(
+      timeRejection.message,
+      /at most one time transform/u,
+      "時間 transform の数として拒否されていない",
+    );
+  } finally {
+    await runner.close();
+  }
 });

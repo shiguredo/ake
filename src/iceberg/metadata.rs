@@ -645,7 +645,7 @@ mod tests {
             Field::nullable("label", DataType::String),
         ]);
         let partition = crate::iceberg::schema::partition_specs_json(&[
-            crate::iceberg::schema::PartitionSpec::time(
+            crate::iceberg::schema::PartitionLayout::time(
                 crate::iceberg::schema::PartitionTransform::Hour,
             ),
         ]);
@@ -704,10 +704,10 @@ mod tests {
             Field::nullable("label", DataType::String),
         ];
         let partition_specs = crate::iceberg::schema::partition_specs_json(&[
-            crate::iceberg::schema::PartitionSpec::time(
+            crate::iceberg::schema::PartitionLayout::time(
                 crate::iceberg::schema::PartitionTransform::Hour,
             ),
-            crate::iceberg::schema::PartitionSpec::string_identity(2, "label"),
+            crate::iceberg::schema::PartitionLayout::string_identity(2),
         ]);
         let mut metadata_input = input(&[], &[]);
         metadata_input.default_spec_id = 1;
@@ -798,7 +798,7 @@ mod tests {
             &input(&[], &[]),
             &crate::iceberg::schema::schema_json(&fields),
             &crate::iceberg::schema::partition_specs_json(&[
-                crate::iceberg::schema::PartitionSpec::time(
+                crate::iceberg::schema::PartitionLayout::time(
                     crate::iceberg::schema::PartitionTransform::Hour,
                 ),
             ]),
@@ -876,7 +876,7 @@ mod tests {
             &metadata_input,
             &crate::iceberg::schema::schema_json(&fields),
             &crate::iceberg::schema::partition_specs_json(&[
-                crate::iceberg::schema::PartitionSpec::time(
+                crate::iceberg::schema::PartitionLayout::time(
                     crate::iceberg::schema::PartitionTransform::Hour,
                 ),
             ]),
@@ -927,7 +927,7 @@ mod tests {
             &input,
             &crate::iceberg::schema::schema_json(&fields),
             &crate::iceberg::schema::partition_specs_json(&[
-                crate::iceberg::schema::PartitionSpec::time(
+                crate::iceberg::schema::PartitionLayout::time(
                     crate::iceberg::schema::PartitionTransform::Hour,
                 ),
             ]),
@@ -989,7 +989,7 @@ mod tests {
             &input(&[], &[]),
             &crate::iceberg::schema::schema_json(&fields),
             &crate::iceberg::schema::partition_specs_json(&[
-                crate::iceberg::schema::PartitionSpec::time(
+                crate::iceberg::schema::PartitionLayout::time(
                     crate::iceberg::schema::PartitionTransform::Hour,
                 ),
             ]),

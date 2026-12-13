@@ -474,6 +474,28 @@ impl PartitionSpecs {
         self.current_spec_id = spec_id;
         spec_id
     }
+
+    /// 履歴の中から、指定した spec と同じフィールドの並びの spec の ID を返す。
+    ///
+    /// パーティションの指定を変えて元の指定に戻した場合に、同じ spec を履歴へ重複して
+    /// 追加しないために使う。見つからない場合は `None` を返す。
+    pub fn find(&self, partition: &PartitionSpec) -> Option<u32> {
+        self.specs
+            .iter()
+            .position(|candidate| candidate == partition)
+            .and_then(|index| u32::try_from(index).ok())
+    }
+
+    /// 現在の spec を、履歴の既存の spec へ切り替える。
+    ///
+    /// 指定した spec ID が履歴の範囲外の場合は `false` を返し、現在の spec は変えない。
+    pub fn set_current(&mut self, spec_id: u32) -> bool {
+        if self.get(spec_id).is_none() {
+            return false;
+        }
+        self.current_spec_id = spec_id;
+        true
+    }
 }
 
 /// Murmur3 x86 32 bit のハッシュを計算する。
@@ -1038,6 +1060,30 @@ mod tests {
         // 履歴が空の場合と、現在の spec ID が範囲外の場合は作れない
         assert!(PartitionSpecs::new(Vec::new(), 0).is_none());
         assert!(PartitionSpecs::new(vec![hourly], 1).is_none());
+    }
+
+    /// 履歴にある spec へは、追加せずに現在の spec を切り替えられる。
+    #[test]
+    fn partition_specs_switch_to_an_existing_spec() {
+        let hourly = PartitionSpec::time(PartitionTransform::Hour);
+        let by_kind = PartitionSpec::identity(1);
+        let mut specs =
+            PartitionSpecs::new(vec![hourly.clone(), by_kind.clone()], 1).expect("履歴は正しい");
+        // 履歴の同じ spec は、位置から spec ID を引ける
+        assert_eq!(specs.find(&hourly), Some(0));
+        assert_eq!(specs.find(&by_kind), Some(1));
+        assert_eq!(specs.find(&PartitionSpec::bucket(1, 16)), None);
+        // 切り替えても履歴は増えない。範囲外の ID は受け付けない
+        assert!(specs.set_current(0));
+        assert_eq!(specs.current_spec_id(), 0);
+        assert_eq!(specs.current(), &hourly);
+        assert_eq!(specs.len(), 2);
+        assert!(!specs.set_current(2));
+        assert_eq!(
+            specs.current_spec_id(),
+            0,
+            "範囲外の ID で現在の spec が変わった"
+        );
     }
 
     /// bucket は仕様の例と同じ Murmur3 x86 32 bit のハッシュを使う。

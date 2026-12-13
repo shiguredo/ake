@@ -4,7 +4,8 @@
 // 列挙型を参照し、このファイルでは定義し直さない。
 
 import type { JsonColumnDefinition, JsonValueType } from "./json_types.ts";
-import { normalizePartition } from "./partition.ts";
+import { normalizePartition, partitionTransformOf } from "./partition.ts";
+import type { PartitionHistory } from "./partition.ts";
 import { normalizeRetention } from "./retention.ts";
 import type { RetentionOptions } from "./retention.ts";
 import type {
@@ -384,6 +385,65 @@ function call<Result>(body: () => Result): Result {
 }
 
 /**
+ * Wasm が返した partition spec の履歴と現在の spec ID を読み取る
+ *
+ * `{"specs": [[{"column": "kind", "transform": "identity"}], [{"transform": "hour"}]], "currentSpecId": 1}`
+ * の形を読む。値 transform のフィールドは `column` を持ち、時間 transform のフィールドは
+ * 持たない。読めない場合は失敗させる。
+ */
+function parsePartitionHistory(text: string): PartitionHistory {
+  const parsed: unknown = JSON.parse(text);
+  if (typeof parsed !== "object" || parsed === null) {
+    throw new Error("invalid partition spec history: not an object");
+  }
+  const specsValue: unknown = Reflect.get(parsed, "specs");
+  const currentSpecId: unknown = Reflect.get(parsed, "currentSpecId");
+  if (!Array.isArray(specsValue)) {
+    throw new TypeError("invalid partition spec history: specs is not an array");
+  }
+  const specs: (readonly PartitionDefinition[])[] = [];
+  for (const specValue of specsValue) {
+    if (!Array.isArray(specValue) || specValue.length === 0) {
+      throw new Error("invalid partition spec history: a spec has no fields");
+    }
+    const definitions: PartitionDefinition[] = [];
+    for (const fieldValue of specValue) {
+      if (typeof fieldValue !== "object" || fieldValue === null) {
+        throw new Error("invalid partition spec history: a field is not an object");
+      }
+      const transform: unknown = Reflect.get(fieldValue, "transform");
+      const column: unknown = Reflect.get(fieldValue, "column");
+      if (typeof transform !== "string") {
+        throw new TypeError("invalid partition spec history: a transform is not a string");
+      }
+      const normalizedTransform = partitionTransformOf(transform);
+      if (normalizedTransform === undefined) {
+        throw new Error(`invalid partition spec history: transform=${JSON.stringify(transform)}`);
+      }
+      if (column === undefined) {
+        definitions.push({ transform: normalizedTransform });
+      } else if (typeof column === "string") {
+        definitions.push({ column, transform: normalizedTransform });
+      } else {
+        throw new Error("invalid partition spec history: a column is not a string");
+      }
+    }
+    // ここで検証するのは transform の名前だけである。時間 transform とカラムの組み合わせは、
+    // この履歴を使う側が validatePartition で検証する
+    specs.push(normalizePartition(definitions));
+  }
+  if (
+    typeof currentSpecId !== "number" ||
+    !Number.isSafeInteger(currentSpecId) ||
+    currentSpecId < 0 ||
+    currentSpecId >= specs.length
+  ) {
+    throw new Error("invalid partition spec history: currentSpecId is out of range");
+  }
+  return { specs, currentSpecId };
+}
+
+/**
  * ake-wasm のエンジン 1 つを包むクラス
  *
  * ここでは I/O を行わない。エンジンが依頼する操作を取り出し、結果を通知するだけである。
@@ -499,9 +559,14 @@ export class AkeEngine {
     });
   }
 
-  /** テーブルの partition spec を変更し、新しい spec ID を返す */
+  /** テーブルの partition spec を変更し、履歴に同じ spec が無ければ末尾へ追加し、あればその spec へ切り替えて、現在の spec の ID を返す */
   alterPartition(table: number, partition: readonly PartitionDefinition[]): number {
     return call(() => this.#engine.alterPartition(table, JSON.stringify(partition)));
+  }
+
+  /** テーブルの partition spec の履歴と、現在の spec ID を返す */
+  partitionSpecs(table: number): PartitionHistory {
+    return call(() => parsePartitionHistory(this.#engine.partitionSpecs(table)));
   }
 
   /** テーブルのスキーマを、末尾へのカラム追加で広げる */
@@ -554,6 +619,7 @@ export class AkeEngine {
     columns: readonly JsonColumnDefinition[],
     payload: string,
     shredded: readonly string[],
+    partition: readonly PartitionDefinition[],
   ): number {
     return call(() => {
       const engine = this.#engine;
@@ -569,7 +635,7 @@ export class AkeEngine {
       for (const key of shredded) {
         engine.jsonShreddingAdd(key);
       }
-      return engine.createJsonTable(name, payload);
+      return engine.createJsonTable(name, payload, JSON.stringify(partition));
     });
   }
 

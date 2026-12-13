@@ -139,7 +139,7 @@ async function buildJsonFile(): Promise<Uint8Array<ArrayBuffer>> {
     },
   });
   try {
-    runner.createJsonTable("events", columns, "payload", []);
+    runner.createJsonTable("events", columns, "payload", [], [{ transform: "hour" }]);
     runner.appendJson("events", ['{"at":"2026-01-02T03:04:05Z","value":1}'], 0);
     await runner.commit();
   } finally {

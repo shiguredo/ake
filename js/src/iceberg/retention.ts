@@ -7,7 +7,6 @@
 
 import type { MaintenanceClock } from "../messages.ts";
 import { isTimeTransformName } from "../partition.ts";
-import type { PartitionHistory } from "../partition.ts";
 import { normalizeRetention } from "../retention.ts";
 import type { RetentionOptions } from "../retention.ts";
 import type { PartitionDefinition } from "../schema.ts";
@@ -20,6 +19,9 @@ const HOUR_MS = 3_600_000;
 
 /** 1 日のミリ秒。day transform のウィンドウの幅である */
 const DAY_MS = 86_400_000;
+
+/** 月 transform の最小のウィンドウの幅。2 月の 28 日である */
+const MINIMUM_MONTH_MS = 28 * DAY_MS;
 
 /** カタログやストレージを開く前にオプションを検証する */
 export function normalizeIcebergRetention(
@@ -58,6 +60,26 @@ export function expiryCutoffOf(
 export function timeTransformOf(spec: readonly PartitionDefinition[]): string | undefined {
   const timeFields = spec.filter((field) => isTimeTransformName(field.transform));
   return timeFields.length === 1 ? timeFields[0]?.transform : undefined;
+}
+
+/**
+ * 時間 transform のウィンドウの最小の幅 (ミリ秒) を返す
+ *
+ * 保持期間はこの幅以上でなければならない。月の長さは 28 日から 31 日まで変わるため、最小の
+ * 28 日を単位として扱う。時間 transform でない場合と、変換が分からない場合は undefined を
+ * 返す。Rust 側の `PartitionTransform::minimum_window_ms` と同じ値である。
+ */
+export function minimumWindowMsOf(transform: string | undefined): number | undefined {
+  if (transform === "hour") {
+    return HOUR_MS;
+  }
+  if (transform === "day") {
+    return DAY_MS;
+  }
+  if (transform === "month") {
+    return MINIMUM_MONTH_MS;
+  }
+  return undefined;
 }
 
 /**
@@ -119,11 +141,4 @@ export function partitionEndOf(
       ? partition?.partitionStartMs
       : BigInt(file.partitionStartMs);
   return startMs === undefined ? undefined : specPartitionEndOf(spec, startMs);
-}
-
-/** partition spec の履歴から、spec ID の spec を引く関数を作る */
-export function specLookupOf(
-  history: PartitionHistory | undefined,
-): (specId: number) => readonly PartitionDefinition[] | undefined {
-  return (specId) => history?.specs[specId];
 }
