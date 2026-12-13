@@ -739,6 +739,13 @@ export class Store {
           );
         }
       }
+      // スキーマを広げる前に、旧スキーマの未送信の行をワーカーへ送る。ワーカーは
+      // 登録の依頼を受けた時点でエンジンのスキーマを広げるため、この後に旧スキーマの
+      // 行を送るとカラム数が合わずに拒否され、onDropped で捨てられる。docs/API.md の
+      // とおりカラム追加前の行は既定値で埋めるため、先に確定したセグメントにしてから
+      // スキーマを広げる。既定値の補完は、その後の commit の #rewriteUnpublishedSegments
+      // (高レベル API) が行う
+      existing.table.flush();
       await this.#registerTable(request);
       const table = new Table<TableSchema>(
         name,
@@ -865,8 +872,10 @@ export class Store {
     const existing = this.#tables.get(name);
     if (existing?.type === "table" && existing.table !== registered.table) {
       // 置き換えた Table は `#flushTables` の対象から外れるため、未送信の行をここで送る。
-      // スキーマが広がっている場合は、古いスキーマの行をワーカーが拒否し、onDropped で
-      // 通知する。黙って失うより、捨てたことを利用者へ知らせる
+      // このタブがスキーマを広げる経路では、スキーマを広げる前に flush 済みである。
+      // 別のタブが広げたスキーマを取り込んだ経路では、エンジンのスキーマが先に広がって
+      // いるため、旧スキーマの行をワーカーが拒否し、onDropped で通知する。黙って失うより、
+      // 捨てたことを利用者へ知らせる
       existing.table.flush();
     }
     this.#tables.set(name, registered);

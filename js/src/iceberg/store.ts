@@ -155,6 +155,13 @@ export interface IcebergStoreInternalOptions {
    * 効く。
    */
   readonly initialWallOffsetMs?: number;
+  /**
+   * テスト専用: メインスレッドに溜めた行をワーカーへ送る間隔のミリ秒
+   *
+   * 行が未送信のままスキーマを広げる経路を、実時間に依存せずに確かめるために E2E
+   * テストだけが使う。省略した場合は、低レベル Store の既定値になる。
+   */
+  readonly batchIntervalMs?: number;
 }
 
 /** metadata.json の partition spec の 2 つが、フィールドの並びまで同じかどうかを返す */
@@ -552,6 +559,9 @@ export class IcebergStore {
           keepSupersededSegments: true,
           icebergCatalogName: catalogName,
           icebergSettings: JSON.stringify([catalogName, snapshotRetentionCount, retention]),
+          ...(internal.batchIntervalMs === undefined
+            ? {}
+            : { batchIntervalMs: internal.batchIntervalMs }),
           ...(internal.initialWallOffsetMs === undefined
             ? {}
             : { initialWallOffsetMs: internal.initialWallOffsetMs }),

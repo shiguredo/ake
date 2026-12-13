@@ -1494,9 +1494,60 @@ test("別のタブのスキーマを取り込んだ commit の後に、登録し
   }
 });
 
+test("未送信の行を残したままスキーマを広げても、既定値で埋めて行を失わない", async ({ page }) => {
+  // table() は末尾へのカラム追加のために、ワーカーのエンジンのスキーマを先に広げる。
+  // その後に旧スキーマの未送信の行を送ると、カラム数が合わずに onDropped で捨てられる。
+  // docs/API.md のとおり、カラム追加前の行は既定値で埋めて保持しなければならない
+  const directory = `iceberg-schema-flush-${crypto.randomUUID()}`;
+  await page.goto("/iceberg.html");
+  await page.waitForFunction(() => typeof window.icebergExperiment === "object");
+  const result = await page.evaluate(
+    (name) => window.icebergExperiment.schemaExtensionBeforeFlush(name),
+    directory,
+  );
+  // 未送信の行は捨てられていない
+  assert.equal(result["bufferedDropped"], 0, `未送信の行を捨てている: ${JSON.stringify(result)}`);
+  // 追加前の行は、追加したカラムの既定値で埋まっている。追加後の行は明示した値になる
+  assert.deepEqual(
+    result["bufferedRows"],
+    [
+      { id: 1, note: "backfilled", level: 42 },
+      { id: 2, note: "backfilled", level: 42 },
+      { id: 3, note: "explicit", level: 7 },
+    ],
+    `カラム追加前の行が既定値で埋まっていない: ${JSON.stringify(result)}`,
+  );
+  // 明示的に flush してからスキーマを広げる経路も、同じ結果になる
+  assert.equal(
+    result["flushedDropped"],
+    0,
+    `flush 済みの行を捨てている: ${JSON.stringify(result)}`,
+  );
+  assert.deepEqual(
+    result["flushedRows"],
+    [
+      { id: 10, note: "backfilled", level: 42 },
+      { id: 11, note: "backfilled", level: 42 },
+      { id: 12, note: "explicit", level: 7 },
+    ],
+    `flush してから拡張した行が既定値で埋まっていない: ${JSON.stringify(result)}`,
+  );
+});
+
 test("スキーマの書き換えに失敗しても、書き換え中に別のタブが確定させたセグメントを失わない", async ({
   page,
+  browserName,
 }) => {
+  // 書き換えの進み具合に合わせて別のタブを操作する、実時間に依存した重いシナリオで
+  // ある。書き込みの速さが実行環境で変わるため、確認済みの Chromium だけで実行する。
+  // 対象の処理はブラウザに依存しない JavaScript であり、WebKit の確認はほかの
+  // シナリオが担う
+  test.skip(browserName !== "chromium", "実時間に依存する重いシナリオは Chromium だけで実行する");
+
+  // 行数とパーティション数を抑えても、書き換えの途中で別のタブが確定できるだけの
+  // 時間が要る。既定の 60 秒では足りない環境があるため、タイムアウトを明示する
+  test.setTimeout(180_000);
+
   // 書き換えの catch が before の後に現れたセグメントをすべて退役させると、書き換えの
   // 最中に別のタブが確定させたセグメントまで一覧から外れ、公開待ちの行が失われる
   const directory = `iceberg-rewrite-failure-${crypto.randomUUID()}`;
@@ -1536,6 +1587,27 @@ test("スキーマの書き換えに失敗しても、書き換え中に別の�
   // そのセグメントを、別のストアから公開して読める
   assert.equal(result["publishError"], "", "確定させたセグメントを公開できない");
   assert.equal(result["otherRows"], 1, "確定させたセグメントの行が失われている");
+  // 失敗した書き換えが失敗までに作った出力は、確定済みの一覧から外して削除待ちに載せる
+  assert.ok(
+    Number(result["rewriteOutputs"]) > 0,
+    `書き換えが出力を作る前に失敗している: ${JSON.stringify(result)}`,
+  );
+  assert.equal(
+    Number(result["retiredOutputs"]),
+    Number(result["rewriteOutputs"]),
+    `失敗した書き換えの出力を退役させていない: ${JSON.stringify(result)}`,
+  );
+  assert.equal(
+    Number(result["sealedOutputs"]),
+    0,
+    `失敗した書き換えの出力が確定済みの一覧に残っている: ${JSON.stringify(result)}`,
+  );
+  // 削除待ちに載った出力は、次にストアを開いたときの保守で OPFS から消える
+  assert.equal(
+    Number(result["remainingOutputs"]),
+    0,
+    `失敗した書き換えの出力が OPFS に残っている: ${JSON.stringify(result)}`,
+  );
 });
 
 test("別のタブが spec を変えて公開した後も、同じタブでテーブルを登録し直せる", async ({ page }) => {

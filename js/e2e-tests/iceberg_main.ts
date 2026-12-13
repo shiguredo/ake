@@ -229,6 +229,24 @@ function idsOf(rows: readonly Readonly<Record<string, unknown>>[]): number[] {
   return rows.map((row) => Number(row["id"])).toSorted((left, right) => left - right);
 }
 
+/**
+ * 読み取った行から、ID と、スキーマの拡張で追加した 2 つのカラムを ID の昇順で取り出す
+ *
+ * スキーマを広げた後の行が、追加したカラムの既定値で埋まっているかを確かめるために使う。
+ * 行の順序はカタログのデータファイルの順序で決まるため、ID で並べ直す。
+ */
+function summarizedRowsOf(
+  rows: readonly Readonly<Record<string, unknown>>[],
+): readonly { readonly id: number; readonly note: string; readonly level: number }[] {
+  return rows
+    .map((row) => ({
+      id: Number(row["id"]),
+      note: String(row["note"]),
+      level: Number(row["level"]),
+    }))
+    .toSorted((left, right) => left.id - right.id);
+}
+
 /** Arrow の行から、整数のカラムを文字列として読む */
 function readIntegerString(row: unknown, column: string): string {
   const value = readValue(row, column);
@@ -6168,6 +6186,71 @@ async function registrationSyncScenario(directory: string): Promise<Record<strin
 }
 
 /**
+ * 未送信の行を残したままスキーマを広げても、行を既定値で埋めて保持することを確かめる
+ *
+ * `table()` は末尾へのカラム追加のために、ワーカーのエンジンのスキーマを先に広げる。
+ * 旧スキーマの行をメインスレッドに溜めたままスキーマを広げると、その行を後から送っても
+ * カラム数が合わずに捨てられる。docs/API.md のとおりカラム追加前の行は既定値で埋める
+ * ため、スキーマを広げる前に旧スキーマのセグメントとして確定させる必要がある。
+ *
+ * 行の自動送信がテストの途中で走らないよう、送信の間隔を長くしておく。呼び出し側が
+ * 明示的に flush してからスキーマを広げる経路も、同じ結果になることを同時に確かめる。
+ */
+async function schemaExtensionBeforeFlushScenario(
+  directory: string,
+): Promise<Record<string, unknown>> {
+  const tableName = "buffered_events";
+  const flushedName = "flushed_events";
+  // 追加するカラムは、既存の行を既定値で埋められることを確かめるため NULL を許容しない
+  const extendedSchema = { ...BASIC_SCHEMA, note: "string", level: "int32" } as const;
+  const defaults = { note: "backfilled", level: 42 } as const;
+  const catalogName = catalogNameOf(directory);
+  const store = await openIcebergStoreInternal(
+    {
+      directory,
+      catalogName,
+      autoCommitIntervalMs: 0,
+      autoCompactMinSegments: 0,
+      snapshotRetentionCount: 5,
+    },
+    // 既定の送信の間隔は 250 ミリ秒であり、スキーマを広げるまでの間に自動で送られる
+    // ことがある。未送信のままスキーマを広げる経路を確かめるため、長くする
+    { batchIntervalMs: 60_000 },
+  );
+  try {
+    // 1. 未送信の行を残したままスキーマを広げる
+    const table = await store.table(tableName, BASIC_SCHEMA);
+    table.append({ id: 1, value: 1, name: "published" });
+    await store.commit();
+    // commit も flush もせずに、旧スキーマの行をメインスレッドへ溜める
+    table.append({ id: 2, value: 2, name: "buffered" });
+    // スキーマを広げる。この行はまだワーカーへ送られていない
+    const extended = await store.table(tableName, extendedSchema, { defaults });
+    extended.append({ id: 3, value: 3, name: "appended", note: "explicit", level: 7 });
+    await store.commit();
+    const bufferedRows = summarizedRowsOf(await store.read(tableName));
+    const bufferedDropped = store.droppedRows;
+
+    // 2. 呼び出し側が先に flush してからスキーマを広げる経路
+    const flushed = await store.table(flushedName, BASIC_SCHEMA);
+    flushed.append({ id: 10, value: 10, name: "published" });
+    await store.commit();
+    flushed.append({ id: 11, value: 11, name: "flushed" });
+    flushed.flush();
+    const flushedExtended = await store.table(flushedName, extendedSchema, { defaults });
+    flushedExtended.append({ id: 12, value: 12, name: "appended", note: "explicit", level: 7 });
+    await store.commit();
+    const flushedRows = summarizedRowsOf(await store.read(flushedName));
+    const flushedDropped = store.droppedRows - bufferedDropped;
+
+    return { bufferedRows, bufferedDropped, flushedRows, flushedDropped };
+  } finally {
+    await store.close();
+    await IcebergStore.destroy(directory, catalogName).catch(() => {});
+  }
+}
+
+/**
  * スキーマの書き換えに失敗しても、書き換えの間に別のタブが確定させたセグメントを
  * 退役させないことを確かめる
  *
@@ -6178,12 +6261,14 @@ async function schemaRewriteFailureScenario(directory: string): Promise<Record<s
   const catalogName = catalogNameOf(directory);
   const tableName = "rewrite_events";
   const otherTable = "rewrite_other_events";
-  // 書き換えの前に一覧を取った後まで、別のタブが行動できるだけの時間を作る。
-  // 最初のパーティションを大きなファイルにし、最後に消すのは小さなパーティションにする
-  const largeRows = 1_000_000;
-  // 大きなパーティションの書き換えが終わった後に、別のタブのセグメントが確定する時間と、
-  // 最後のパーティションに届くまでの時間を作る。最後のパーティションは消す対象である
-  const tailPartitions = 100;
+  // 最初のパーティションを大きなファイルにし、最後に消すのは小さなパーティションにする。
+  // 書き換えの途中で別のタブが確定させたセグメントを失わないことを確かめるため、
+  // 書き換えるパーティションは十分に多くする。行数は既定のタイムアウトに余裕を
+  // 持たせるために抑えてある
+  const largeRows = 200_000;
+  // 最後のパーティションは消す対象である。消すまでに書き換えが終わらないよう、
+  // 書き換えるパーティションを十分に用意する
+  const tailPartitions = 150;
   const tailRows = 1000;
   const store = await IcebergStore.open({
     directory,
@@ -6223,6 +6308,30 @@ async function schemaRewriteFailureScenario(directory: string): Promise<Record<s
     }
     await store.commit();
 
+    // 失敗した書き換えが作った出力を、失敗の後に特定できるように、書き換えの前の
+    // ファイルを控えておく。データファイルはテーブルのディレクトリの下だけに増える
+    const filesOfTable = async (): Promise<ReadonlySet<string>> => {
+      const files = await listOpfsFiles(directory);
+      return new Set(
+        files.map((file) => file.path).filter((path) => path.startsWith(`tables/${tableName}/`)),
+      );
+    };
+    const beforeRewriteFiles = await filesOfTable();
+    // 書き換えが始まったことを確かめるために、書き換えの前のセグメントも控えておく
+    const beforeRewriteSegments = new Set<string>();
+    {
+      const beforeSnapshot = await other.snapshot();
+      try {
+        for (const segment of beforeSnapshot.segments) {
+          if (segment.table === tableName) {
+            beforeRewriteSegments.add(segment.path);
+          }
+        }
+      } finally {
+        await beforeSnapshot.close();
+      }
+    }
+
     // 別のタブが確定させるセグメントを置くテーブルも、このストアに登録しておく。
     // 失敗したときの退役は、登録しているテーブルのセグメントだけを対象にするためである
     await store.table(otherTable, BASIC_SCHEMA);
@@ -6247,15 +6356,34 @@ async function schemaRewriteFailureScenario(directory: string): Promise<Record<s
     const startedAt = performance.now();
     const rewriting = store.commit();
 
-    // 書き換えが before の一覧を取った後に、別のタブの行を確定させる
-    await sleep(100);
+    // 書き換えは、対象の一覧を取ってから始まる。最初の出力が確定済みの一覧に現れた
+    // 時点で、その一覧は取れている。実時間を待つのではなく、この出力を待つことで、
+    // 書き換えの速さによらずに、別のタブの行を書き換えの途中で確定させられる
+    const waitForRewriteOutput = async (): Promise<void> => {
+      for (let attempt = 0; attempt < 5000; attempt += 1) {
+        const listing = await other.snapshot();
+        try {
+          const output = listing.segments.find(
+            (segment) => segment.table === tableName && !beforeRewriteSegments.has(segment.path),
+          );
+          if (output !== undefined) {
+            return;
+          }
+        } finally {
+          await listing.close();
+        }
+        await sleep(2);
+      }
+      throw new Error("the schema rewrite did not produce an output in time");
+    };
+    await waitForRewriteOutput();
     otherRaw.append({ id: 1, value: 1, name: "other" });
     const otherCommit = other.commit();
     // 行の書き込みが終わり、セグメントが確定済みの一覧に入るまで待つ。書き換えは
-    // 大きなパーティションの書き込みが終わるまでこのセグメントを書けないため、先に
-    // セグメントが確定したことを確かめてから、最後のパーティションのファイルを消す
+    // パーティションごとに進むため、先にセグメントが確定したことを確かめてから、
+    // 最後のパーティションのファイルを消す
     let sealedSegments = 0;
-    for (let attempt = 0; attempt < 300 && sealedSegments === 0; attempt += 1) {
+    for (let attempt = 0; attempt < 1500 && sealedSegments === 0; attempt += 1) {
       const sealedSnapshot = await other.snapshot();
       try {
         sealedSegments = sealedSnapshot.segments.filter(
@@ -6265,11 +6393,10 @@ async function schemaRewriteFailureScenario(directory: string): Promise<Record<s
         await sealedSnapshot.close();
       }
       if (sealedSegments === 0) {
-        await sleep(10);
+        await sleep(2);
       }
     }
     const sealedAtMs = performance.now() - startedAt;
-    await sleep(20);
     // 最後に書き換えるパーティションのファイルを消し、書き換えを失敗させる
     await deleteOpfsFile(directory, lastFile);
     const deletedAtMs = performance.now() - startedAt;
@@ -6280,10 +6407,14 @@ async function schemaRewriteFailureScenario(directory: string): Promise<Record<s
     const otherSnapshot = await other.snapshot();
     let otherSegments = 0;
     let otherSegmentPaths: readonly string[] = [];
+    let tableSegmentPaths: readonly string[] = [];
     try {
       const segments = otherSnapshot.segments.filter((segment) => segment.table === otherTable);
       otherSegments = segments.length;
       otherSegmentPaths = segments.map((segment) => segment.path);
+      tableSegmentPaths = otherSnapshot.segments
+        .filter((segment) => segment.table === tableName)
+        .map((segment) => segment.path);
     } finally {
       await otherSnapshot.close();
     }
@@ -6291,6 +6422,16 @@ async function schemaRewriteFailureScenario(directory: string): Promise<Record<s
     const files = await listOpfsFiles(directory);
     const remainingFiles = new Set(files.map((file) => file.path));
     const otherFilesExist = otherSegmentPaths.every((path) => remainingFiles.has(path));
+    // 失敗した書き換えが、失敗するまでに作った出力を特定する。書き換えの前に無かった
+    // ファイルが、この書き換えの出力である
+    const rewriteOutputs = [...remainingFiles].filter(
+      (path) => path.startsWith(`tables/${tableName}/`) && !beforeRewriteFiles.has(path),
+    );
+    // 退役した出力は、確定済みの一覧から外れて削除待ちに載る。物理的な削除は、次の
+    // 保守の周期で行う
+    const retiredFiles = new Set(await catalog.retiredFiles());
+    const retiredOutputs = rewriteOutputs.filter((path) => retiredFiles.has(path));
+    const sealedOutputs = rewriteOutputs.filter((path) => tableSegmentPaths.includes(path));
 
     // ストアを閉じてから、確定させたセグメントの行が別のストアから公開できることを確かめる。
     // 同じタブでは、同じカタログのストアを同時に 2 つ開けない
@@ -6312,6 +6453,10 @@ async function schemaRewriteFailureScenario(directory: string): Promise<Record<s
     } finally {
       await reader.close();
     }
+    // 削除待ちに載った出力は、次にストアを開いたときの保守で物理的に削除される
+    const reclaimedFiles = await listOpfsFiles(directory);
+    const afterReclaimFiles = new Set(reclaimedFiles.map((file) => file.path));
+    const remainingOutputs = rewriteOutputs.filter((path) => afterReclaimFiles.has(path));
     return {
       commitError,
       sealedAtMs,
@@ -6322,6 +6467,10 @@ async function schemaRewriteFailureScenario(directory: string): Promise<Record<s
       otherFilesExist,
       otherRows,
       publishError,
+      rewriteOutputs: rewriteOutputs.length,
+      retiredOutputs: retiredOutputs.length,
+      sealedOutputs: sealedOutputs.length,
+      remainingOutputs: remainingOutputs.length,
     };
   } finally {
     catalog.close();
@@ -6367,6 +6516,7 @@ declare global {
       compactionPublishFailure: (directory: string) => Promise<Record<string, unknown>>;
       schemaExtensionReopenCompaction: (directory: string) => Promise<Record<string, unknown>>;
       registrationSync: (directory: string) => Promise<Record<string, unknown>>;
+      schemaExtensionBeforeFlush: (directory: string) => Promise<Record<string, unknown>>;
       schemaRewriteFailure: (directory: string) => Promise<Record<string, unknown>>;
     };
   }
@@ -6401,6 +6551,7 @@ window.icebergExperiment = {
   compactionPublishFailure,
   schemaExtensionReopenCompaction,
   registrationSync: registrationSyncScenario,
+  schemaExtensionBeforeFlush: schemaExtensionBeforeFlushScenario,
   schemaRewriteFailure: schemaRewriteFailureScenario,
 };
 
