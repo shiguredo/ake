@@ -6251,6 +6251,63 @@ async function schemaExtensionBeforeFlushScenario(
 }
 
 /**
+ * 初回 commit の前にスキーマを広げても、拡張前の行を既定値で埋めて保持することを確かめる
+ *
+ * カタログにレコードが無い (一度も commit していない) テーブルでも、`table()` は
+ * スキーマを広げる前に旧スキーマのセグメントを確定させる。commit 時にそのセグメントを
+ * 書き直さないと、旧スキーマの Parquet が新しい metadata.json に載り、`read()` が
+ * 追加したカラムを見つけられずに失敗する。
+ *
+ * 既存の `schemaExtensionBeforeFlushScenario` は初回の commit を挟むため、この経路を
+ * 通らない。初回 commit の前だけを確かめる。
+ */
+async function schemaExtensionBeforeFirstCommitScenario(
+  directory: string,
+): Promise<Record<string, unknown>> {
+  const catalogName = catalogNameOf(directory);
+  // 追加するカラムは、既存の行を既定値で埋められることを確かめるため NULL を許容しない
+  const extendedSchema = { ...BASIC_SCHEMA, note: "string", level: "int32" } as const;
+  const defaults = { note: "backfilled", level: 42 } as const;
+  const store = await IcebergStore.open({
+    directory,
+    catalogName,
+    autoCommitIntervalMs: 0,
+    autoCompactMinSegments: 0,
+    snapshotRetentionCount: 5,
+  });
+  try {
+    // 一度も commit しないまま、旧スキーマの行を確定させる
+    const table = await store.table(BASIC_TABLE, BASIC_SCHEMA);
+    table.append({ id: 1, value: 1, name: "before" });
+    // table() はスキーマを広げる前に、旧スキーマのセグメントを確定させる
+    const extended = await store.table(BASIC_TABLE, extendedSchema, { defaults });
+    extended.append({ id: 2, value: 2, name: "after", note: "explicit", level: 7 });
+    await store.commit();
+    const rows = summarizedRowsOf(await store.read(BASIC_TABLE));
+    const { droppedRows } = store;
+    const snapshot = await store.snapshot();
+    try {
+      const record = snapshot.records.get(BASIC_TABLE);
+      if (record === undefined) {
+        throw new Error("catalog record is missing");
+      }
+      return {
+        rows,
+        droppedRows,
+        // 公開した metadata.json のスキーマが、追加したカラムまで含んでいることを確かめる
+        userFields: userFieldsOfMetadata(record.metadataBytes)?.map((field) => field.name) ?? [],
+        dataFiles: record.dataFiles.length,
+      };
+    } finally {
+      await snapshot.close();
+    }
+  } finally {
+    await store.close();
+    await IcebergStore.destroy(directory, catalogName).catch(() => {});
+  }
+}
+
+/**
  * スキーマの書き換えに失敗しても、書き換えの間に別のタブが確定させたセグメントを
  * 退役させないことを確かめる
  *
@@ -6517,6 +6574,7 @@ declare global {
       schemaExtensionReopenCompaction: (directory: string) => Promise<Record<string, unknown>>;
       registrationSync: (directory: string) => Promise<Record<string, unknown>>;
       schemaExtensionBeforeFlush: (directory: string) => Promise<Record<string, unknown>>;
+      schemaExtensionBeforeFirstCommit: (directory: string) => Promise<Record<string, unknown>>;
       schemaRewriteFailure: (directory: string) => Promise<Record<string, unknown>>;
     };
   }
@@ -6552,6 +6610,7 @@ window.icebergExperiment = {
   schemaExtensionReopenCompaction,
   registrationSync: registrationSyncScenario,
   schemaExtensionBeforeFlush: schemaExtensionBeforeFlushScenario,
+  schemaExtensionBeforeFirstCommit: schemaExtensionBeforeFirstCommitScenario,
   schemaRewriteFailure: schemaRewriteFailureScenario,
 };
 

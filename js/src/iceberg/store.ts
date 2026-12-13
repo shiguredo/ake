@@ -159,7 +159,9 @@ export interface IcebergStoreInternalOptions {
    * テスト専用: メインスレッドに溜めた行をワーカーへ送る間隔のミリ秒
    *
    * 行が未送信のままスキーマを広げる経路を、実時間に依存せずに確かめるために E2E
-   * テストだけが使う。省略した場合は、低レベル Store の既定値になる。
+   * テストだけが使う。間隔を既定より長くすると、スキーマを広げるまでの間に、まだ
+   * ワーカーへ送っていない行を残すタイミングを作れる。省略した場合は、低レベル
+   * Store の既定値になる。
    */
   readonly batchIntervalMs?: number;
 }
@@ -207,6 +209,31 @@ function isSameFieldDefinitions(
         field.nullable === right[index]?.nullable,
     )
   );
+}
+
+/**
+ * 現在のカラム定義に対して、登録しようとしているスキーマがどう違うかを返す
+ *
+ * 同じなら `same`、末尾へのカラムの追加なら `extend`、それ以外の変更は `mismatch`
+ * である。追加するカラムが NULL を許容しない場合は、既存の行を埋める既定値が要る。
+ */
+function schemaChangeAgainst(
+  current: readonly FieldDefinition[],
+  fields: readonly FieldDefinition[],
+  defaults: ColumnDefaults,
+): "same" | "extend" | "mismatch" {
+  if (isSameFieldDefinitions(current, fields)) {
+    return "same";
+  }
+  if (!fieldsExtend(current, fields)) {
+    return "mismatch";
+  }
+  for (const field of fields.slice(current.length)) {
+    if (!field.nullable && defaults[field.name] === undefined) {
+      return "mismatch";
+    }
+  }
+  return "extend";
 }
 
 /** カラム定義の並びから、テーブルのスキーマを組み立てる */
@@ -1051,20 +1078,45 @@ export class IcebergStore {
   }
 
   /**
-   * カタログに保存しているスキーマに対して、登録しようとしているスキーマがどう違うかを返す
+   * カタログとこのタブの登録に対して、登録しようとしているスキーマがどう違うかを返す
    *
-   * 同じなら `same`、末尾への NULL を許容するカラムの追加なら `extend`、
-   * それ以外の変更は `mismatch` である。
+   * 同じなら `same`、末尾へのカラムの追加なら `extend`、それ以外の変更は `mismatch`
+   * である。
+   *
+   * カタログにレコードが無い (一度も commit していない) テーブルでも、このタブが
+   * 登録しているスキーマから広げる場合は `extend` にする。`table()` はスキーマを
+   * 広げる前に旧スキーマのセグメントを確定させるため、`extend` にしないと、旧スキーマの
+   * データファイルが新しい metadata.json に載り、`read()` が追加したカラムを
+   * 見つけられなくなる。
    */
   async #schemaChangeOf(
     name: string,
     fields: readonly FieldDefinition[],
     defaults: ColumnDefaults,
   ): Promise<"same" | "extend" | "mismatch"> {
+    const registered = this.#tables.get(name);
+    // JSON テーブルと同じ名前で、スカラーカラムのテーブルは登録できない
+    if (registered !== undefined && registered.kind !== "scalar") {
+      return "mismatch";
+    }
+    // このタブの登録は、カタログのレコードより新しいことがある (このタブがまだ公開して
+    // いないカラム追加を持っている場合)。登録済みのスキーマを狭める要求や、型を変える
+    // 要求は、カタログの状態にかかわらずここで拒否する
+    const registeredChange =
+      registered === undefined
+        ? "same"
+        : schemaChangeAgainst(fieldsOf(registered.schema), fields, defaults);
+    if (registeredChange === "mismatch") {
+      return "mismatch";
+    }
     const record = await this.#catalog.load(name);
     if (record === undefined) {
-      return "same";
+      // 一度も commit していないテーブルは、このタブの登録だけが現在のスキーマである
+      return registeredChange;
     }
+    // カタログのスキーマと一致すれば、このタブの登録が古くてもファイルの書き直しは
+    // 要らない。別のタブが広げたスキーマを、このタブが同じ定義で登録し直した場合が
+    // これに当たる
     if (await matchesIcebergSchema(record, fields)) {
       return "same";
     }

@@ -1534,6 +1534,39 @@ test("未送信の行を残したままスキーマを広げても、既定値�
   );
 });
 
+test("初回 commit の前にスキーマを広げても、拡張前の行を既定値で埋めて保持する", async ({
+  page,
+}) => {
+  // カタログにレコードが無い (一度も commit していない) テーブルでも、table() は
+  // スキーマを広げる前に旧スキーマのセグメントを確定させる。commit 時にそのセグメントを
+  // 書き直さないと、旧スキーマの Parquet が新しい metadata.json に載り、read() が
+  // 追加したカラムを見つけられずに unknownColumn で失敗する
+  const directory = `iceberg-schema-first-commit-${crypto.randomUUID()}`;
+  await page.goto("/iceberg.html");
+  await page.waitForFunction(() => typeof window.icebergExperiment === "object");
+  const result = await page.evaluate(
+    (name) => window.icebergExperiment.schemaExtensionBeforeFirstCommit(name),
+    directory,
+  );
+  // スキーマを広げる前の行も、広げた後の行も捨てられていない
+  assert.equal(result["droppedRows"], 0, `行を捨てている: ${JSON.stringify(result)}`);
+  // 拡張前の行は、追加したカラムの既定値で埋まっている。拡張後の行は明示した値になる
+  assert.deepEqual(
+    result["rows"],
+    [
+      { id: 1, note: "backfilled", level: 42 },
+      { id: 2, note: "explicit", level: 7 },
+    ],
+    `拡張前の行が既定値で埋まっていない: ${JSON.stringify(result)}`,
+  );
+  // 公開した metadata.json のスキーマも、追加したカラムまで含んでいる
+  assert.deepEqual(
+    result["userFields"],
+    ["id", "value", "name", "note", "level"],
+    `公開したスキーマが拡張されていない: ${JSON.stringify(result)}`,
+  );
+});
+
 test("スキーマの書き換えに失敗しても、書き換え中に別のタブが確定させたセグメントを失わない", async ({
   page,
   browserName,
