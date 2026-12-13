@@ -17,7 +17,7 @@ import type {
  * メッセージの互換性を壊す変更では値を上げる。ワーカーの名前にも含めるため、値が
  * 違えば別のワーカーになり、古い版のワーカーと新しい版のタブが接続することはない。
  */
-export const WORKER_PROTOCOL_VERSION = 14;
+export const WORKER_PROTOCOL_VERSION = 15;
 
 /** メンテナンスで使う時計の値 */
 export interface MaintenanceClock {
@@ -159,26 +159,45 @@ export interface CreateJsonTableRequest {
   readonly partition?: readonly PartitionDefinition[];
 }
 
-/** テーブル種別とスキーマの照合に使う文字列表現。カラムの順序も定義の一部である */
-export function tableDefinitionOf(
+/**
+ * テーブル種別とスキーマの照合に使う値。カラムの順序も定義の一部である
+ *
+ * partition spec は含めない。スキーマの不一致と partition spec の不一致を区別して
+ * 判定するために使う。
+ */
+function tableSchemaDefinitionPartsOf(
   request: Omit<CreateTableRequest, "id"> | Omit<CreateJsonTableRequest, "id">,
-): string {
+): Readonly<Record<string, unknown>> {
   return request.type === "createTable"
-    ? JSON.stringify({
+    ? {
         type: request.type,
         fields: request.fields,
-        // 省略は既定の時間 transform を明示したのと同じ扱いにする。Iceberg のストアと
-        // 生のストアが同じテーブルを登録しても、定義が食い違わないようにするためである
-        partition: request.partition ?? [{ transform: "hour" }],
-      })
-    : JSON.stringify({
+      }
+    : {
         type: request.type,
         columns: request.columns,
         payload: request.payload,
         shredded: request.shredded,
-        // 省略は既定の時間 transform を明示したのと同じ扱いにする
-        partition: request.partition ?? [{ transform: "hour" }],
-      });
+      };
+}
+
+/** テーブル種別とスキーマの照合に使う文字列表現。partition spec は含めない */
+export function tableSchemaDefinitionOf(
+  request: Omit<CreateTableRequest, "id"> | Omit<CreateJsonTableRequest, "id">,
+): string {
+  return JSON.stringify(tableSchemaDefinitionPartsOf(request));
+}
+
+/** テーブル種別とスキーマ、partition spec の照合に使う文字列表現 */
+export function tableDefinitionOf(
+  request: Omit<CreateTableRequest, "id"> | Omit<CreateJsonTableRequest, "id">,
+): string {
+  return JSON.stringify({
+    ...tableSchemaDefinitionPartsOf(request),
+    // 省略は既定の時間 transform を明示したのと同じ扱いにする。Iceberg のストアと
+    // 生のストアが同じテーブルを登録しても、定義が食い違わないようにするためである
+    partition: request.partition ?? [{ transform: "hour" }],
+  });
 }
 
 /**

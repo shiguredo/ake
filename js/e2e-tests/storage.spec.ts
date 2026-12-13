@@ -803,3 +803,43 @@ test("Store.destroy は不正なディレクトリ名を拒否する", async ({ 
     /invalid directory/u,
   );
 });
+
+test("appendBatch で Object.prototype と同名のカラムを省略しても、NULL と既定値になる", async ({
+  page,
+}) => {
+  // toString、constructor、__proto__ と同名のカラムを持つテーブルに、そのカラムをすべて
+  // 省略したバッチを渡す。バッチのオブジェクトは Object.prototype を継承しているため、
+  // 自身のプロパティだけを見なければ、継承した関数や Object.prototype を値と取り違えて
+  // 追加が失敗する。省略したカラムは、NULL を許容するものは NULL に、既定値を持つものは
+  // 既定値になる
+  const directory = storeDirectory("prototype-batch");
+  await openPage(page);
+  await page.evaluate((options) => window.akeTest.openStore(options), { directory });
+  await page.evaluate((table) => window.akeTest.appendPrototypeBatchRows(table), "prototype_batch");
+  await page.evaluate(() => window.akeTest.commit());
+  assert.equal(await page.evaluate(() => window.akeTest.droppedRows()), 0);
+
+  // Object.prototype と同名の列は、DuckDB の行オブジェクトのプロパティと取り違えないよう、
+  // 別の名前で受け取る。__proto__ は代入でプロトタイプを変更するキーでもある
+  const rows = await page.evaluate(
+    (table) =>
+      window.akeTest.query(
+        table,
+        `SELECT id, "toString" AS string_value, "constructor" AS constructor_value,
+                "__proto__" AS proto FROM t ORDER BY id`,
+      ),
+    "prototype_batch",
+  );
+  // DuckDB は NULL を null として返す
+  // oxlint-disable unicorn/no-null -- NULL が null として返ることを確かめる
+  assert.deepEqual(
+    rows,
+    [
+      { id: 1, string_value: null, constructor_value: "fallback", proto: null },
+      { id: 2, string_value: null, constructor_value: "fallback", proto: null },
+    ],
+    `省略したカラムが NULL または既定値になっていない: ${JSON.stringify(rows)}`,
+  );
+  // oxlint-enable unicorn/no-null
+  await page.evaluate(() => window.akeTest.closeStore());
+});

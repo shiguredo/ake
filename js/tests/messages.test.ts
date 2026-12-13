@@ -10,7 +10,6 @@ import { assert, test } from "vite-plus/test";
 
 import { missingDefaultsOf } from "../src/messages.ts";
 import {
-  defaultsRecord,
   defaultsOf,
   ensureRewritableDefaults,
   hasDefaultValue,
@@ -136,13 +135,14 @@ test("Object.prototype と同名のカラムの既定値を、再登録で引き
 
 test("Object.prototype と同名の binary カラムに既定値が無ければ、登録を拒否しない", () => {
   // defaults[field.name] で判定すると、toString では継承した関数が見つかり、既定値が
-  // あるように見えてしまう。自身のプロパティだけを見て、拒否しないことを確かめる
+  // あるように見えてしまう。通常のオブジェクトを渡しても、自身のプロパティだけを見て
+  // 拒否しないことを確かめる
   const fields: readonly FieldDefinition[] = PROTOTYPE_NAMES.map((name) => ({
     name,
     type: "binary" as const,
     nullable: false,
   }));
-  const defaults = defaultsRecord();
+  const defaults: ColumnDefaults = {};
   // 例外が起きればテストが失敗する。継承した toString を既定値と取り違えていれば、
   // binary の既定値として拒否されてしまう
   ensureRewritableDefaults(fields, defaults);
@@ -150,5 +150,24 @@ test("Object.prototype と同名の binary カラムに既定値が無ければ�
     hasDefaultValue(defaults, "toString"),
     false,
     "継承したプロパティを既定値として見ている",
+  );
+});
+
+test("通常のオブジェクトを既定値の対応として渡しても、Object.prototype の継承値を既定値と見なさない", () => {
+  // ワーカーを経由した既定値の対応や、呼び出し側が渡した既定値の対応は、プロトタイプを
+  // 持つ通常のオブジェクトであることがある。toString、constructor、__proto__ は
+  // 継承したプロパティを持つため、自身のプロパティだけを見なければ既定値があるように
+  // 見えてしまう
+  const defaults: ColumnDefaults = {};
+  for (const name of PROTOTYPE_NAMES) {
+    assert.equal(hasDefaultValue(defaults, name), false, `継承した ${name} を既定値と見ている`);
+  }
+  // 自身のプロパティとして持てば、値が undefined でなければ既定値として見る
+  assert.equal(hasDefaultValue({ toString: "t" }, "toString"), true, "自身の既定値を見ていない");
+  // 自身のプロパティでも undefined は、値を省略したのと同じ扱いにする
+  assert.equal(
+    hasDefaultValue({ toString: undefined }, "toString"),
+    false,
+    "undefined を既定値として見ている",
   );
 });

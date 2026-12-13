@@ -63,6 +63,8 @@ interface TabState {
   readonly noDroppedRows: boolean;
   /** 画面に表示されている失敗の内容 */
   readonly errors: readonly string[];
+  /** 最後の操作の結果として表示されている知らせ。表示していなければ空文字列 */
+  readonly notice: string;
 }
 
 /** タブの画面から状態を読み取る */
@@ -71,6 +73,8 @@ async function readTab(tab: Page): Promise<TabState> {
     .getByText("追加した行", { exact: true })
     .locator("xpath=following-sibling::div[1]")
     .textContent();
+  // まとめる操作の結果は、対象がない場合も含めて画面の下に表示される
+  const notice = tab.getByText(/ファイルをまとめました|まとめる対象がありません/u);
   return {
     ready: await tab.getByText(READY, { exact: true }).isVisible(),
     idle: await tab.getByRole("button", { name: "すべて削除する" }).isEnabled(),
@@ -86,6 +90,7 @@ async function readTab(tab: Page): Promise<TabState> {
     appendedRows: Number((appendedText ?? "").replaceAll(/\D/gu, "")),
     noDroppedRows: await tab.getByText(NO_DROPPED_ROWS, { exact: true }).isVisible(),
     errors: await tab.locator("p.fixed").allTextContents(),
+    notice: (await notice.count()) > 0 ? ((await notice.first().textContent()) ?? "") : "",
   };
 }
 
@@ -228,7 +233,12 @@ test("収集中のタブがあるときに別のタブから削除すると、�
 
     // まとめる対象がないときは、何もしないことを知らせる
     await page.getByRole("button", { name: "今すぐまとめる" }).click();
-    await page.getByText("まとめる対象がありません", { exact: true }).waitFor();
+    const emptyCompact = await waitUntil(
+      "まとめる対象がないことの知らせが表示されること",
+      () => readTab(page),
+      (state) => state.notice.includes("まとめる対象がありません") || state.errors.length > 0,
+    );
+    assert.deepEqual(emptyCompact.errors, [], "対象がないときのまとめる操作で失敗している");
 
     test.skip(!(await loopbackAvailable(collector)), "ICE の候補を収集できない環境がある");
 
@@ -248,11 +258,13 @@ test("収集中のタブがあるときに別のタブから削除すると、�
     const beforeCompact = compactTarget.segmentPaths.length;
     await collector.getByRole("button", { name: "今すぐまとめる" }).click();
     // パーティションが分かれていると、まとめる対象がないこともある
-    const compactNotice = await collector
-      .getByText(/ファイルをまとめました|まとめる対象がありません/u)
-      .first()
-      .textContent();
-    if (compactNotice?.includes("ファイルをまとめました") === true) {
+    const compacted = await waitUntil(
+      "まとめた結果が表示されること",
+      () => readTab(collector),
+      (state) => state.notice !== "" || state.errors.length > 0,
+    );
+    assert.deepEqual(compacted.errors, [], "まとめた後に失敗が表示されている");
+    if (compacted.notice.includes("ファイルをまとめました")) {
       await waitUntil(
         "まとめた後にファイルが減ること",
         () => readTab(collector),

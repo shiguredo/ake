@@ -19,6 +19,7 @@ import {
   missingDefaultsOf,
   tableDefinitionConflict,
   tableDefinitionOf,
+  tableSchemaDefinitionOf,
 } from "./messages.ts";
 import type {
   AdvanceClockRequest,
@@ -51,6 +52,8 @@ interface ScalarTableRegistration {
   readonly type: "createTable";
   /** テーブル種別とスキーマの照合に使う文字列表現 */
   readonly definition: string;
+  /** テーブル種別とスキーマだけの照合に使う文字列表現。partition spec を含まない */
+  readonly schemaDefinition: string;
   /** カラム定義 */
   readonly fields: readonly FieldDefinition[];
   /** パーティションの指定 (現在の spec) */
@@ -62,6 +65,8 @@ interface JsonTableRegistration {
   readonly type: "createJsonTable";
   /** テーブル種別とスキーマの照合に使う文字列表現 */
   readonly definition: string;
+  /** テーブル種別とスキーマだけの照合に使う文字列表現。partition spec を含まない */
+  readonly schemaDefinition: string;
   /** パーティションの指定 (現在の spec) */
   readonly partition?: readonly PartitionDefinition[];
 }
@@ -451,7 +456,9 @@ const DEFAULT_PARTITION: readonly PartitionDefinition[] = [{ transform: "hour" }
 /**
  * 登録済みのテーブルと、登録しようとしている partition spec が同じであることを確かめる
  *
- * スキーマの不一致とは区別できるよう、専用のエラーにする。
+ * スキーマの不一致とは区別できるよう、専用のエラーにする。スキーマの不一致と partition
+ * spec の不一致が同時にある場合は、呼び出し側がスキーマの不一致を先に判定するため、
+ * この関数はスキーマが同じ場合にだけ呼ばれる。
  */
 function ensureSamePartition(
   existing: TableRegistration,
@@ -473,12 +480,18 @@ function ensureSamePartition(
  * 追加でエンジンのスキーマを広げた場合は、その事実を真として返す。エンジンは旧スキーマの
  * 開いているセグメントを確定させるため、高レベル API は commit 時にそのセグメントを
  * 新しいスキーマで書き直す必要がある。
+ *
+ * スキーマの不一致と partition spec の不一致が同時にある場合は、スキーマの不一致を先に
+ * 返す。スキーマはテーブルの同一性を決める基本の定義であり、カタログとの照合もスキーマを
+ * 先に行うため、エンジンの登録との照合でも順序をそろえる。どちらの不一致でも、エンジンは
+ * 変更しない。
  */
 function createTable(
   current: OpenStore,
   request: CreateTableRequest | CreateJsonTableRequest,
 ): boolean {
   const definition = tableDefinitionOf(request);
+  const schemaDefinition = tableSchemaDefinitionOf(request);
   // 省略は既定の時間 transform を明示したのと同じ扱いにする
   const partition = request.partition ?? DEFAULT_PARTITION;
   const existing = current.tables.get(request.name);
@@ -492,12 +505,19 @@ function createTable(
         if (existing.type !== "createTable") {
           throw tableDefinitionConflict(request.name);
         }
-        ensureSamePartition(existing, partition, request.name);
-        // 末尾へのカラム追加だけが、エンジンのスキーマを広げられる
-        if (!fieldsExtend(existing.fields, request.fields)) {
+        // スキーマが同じか、末尾へのカラム追加であることを先に確かめる。partition spec
+        // の不一致より先に判定し、両方が違う場合はスキーマの不一致として返す
+        const extendsFields = existing.schemaDefinition !== schemaDefinition;
+        if (extendsFields && !fieldsExtend(existing.fields, request.fields)) {
           throw new SchemaMismatchRequestError(
             `schema does not match the engine: table=${request.name}`,
           );
+        }
+        ensureSamePartition(existing, partition, request.name);
+        // スキーマが同じ場合は partition spec の違いを先に返しており、定義が同じ場合も
+        // 冒頭で返しているため、ここへは到達しない
+        if (!extendsFields) {
+          throw tableDefinitionConflict(request.name);
         }
         // 追加するカラムは、それ以前の行を既定値で埋めなければならない。共有している
         // エンジンを広げる前に確かめ、足りなければエンジンを変更せずに拒否する。この
@@ -517,6 +537,7 @@ function createTable(
         current.tables.set(request.name, {
           type: "createTable",
           definition,
+          schemaDefinition,
           fields: request.fields,
           partition,
         });
@@ -527,11 +548,17 @@ function createTable(
         if (existing.type !== "createJsonTable") {
           throw tableDefinitionConflict(request.name);
         }
+        // JSON テーブルはスキーマを広げられない。カラム定義か Shredding の構成が違えば
+        // スキーマの不一致であり、partition spec の不一致より先に判定する
+        if (existing.schemaDefinition !== schemaDefinition) {
+          throw new SchemaMismatchRequestError(
+            `schema does not match the engine: table=${request.name}`,
+          );
+        }
+        // スキーマが同じで定義が違う場合は、partition spec が違う
         ensureSamePartition(existing, partition, request.name);
-        // JSON テーブル同士の定義の違いは、カラム定義か Shredding の構成の違いである
-        throw new SchemaMismatchRequestError(
-          `schema does not match the engine: table=${request.name}`,
-        );
+        // 定義が同じ場合は先に返しているため、ここへは到達しない
+        throw tableDefinitionConflict(request.name);
       }
     }
   }
@@ -553,6 +580,7 @@ function createTable(
     current.tables.set(request.name, {
       type: "createTable",
       definition,
+      schemaDefinition,
       fields: request.fields,
       partition,
     });
@@ -567,6 +595,7 @@ function createTable(
     current.tables.set(request.name, {
       type: "createJsonTable",
       definition,
+      schemaDefinition,
       ...(request.partition === undefined ? {} : { partition }),
     });
   }
@@ -597,6 +626,7 @@ function alterPartition(current: OpenStore, request: AlterPartitionRequest): num
         fields: existing.fields,
         partition: request.partition,
       }),
+      schemaDefinition: existing.schemaDefinition,
       fields: existing.fields,
       partition: request.partition,
     });

@@ -772,9 +772,24 @@ function columnFromValues(field: FieldDefinition, values: unknown): ColumnData {
 }
 
 /**
+ * バッチが、指定したカラムの値を自身のプロパティとして持つかどうかを返す
+ *
+ * `toString`、`constructor`、`__proto__` と同名のカラムを省略した場合、通常の
+ * オブジェクトでは `Object.prototype` の継承したプロパティが見えてしまう。
+ * `undefined` は、従来どおり値を省略したのと同じ扱いにする。
+ */
+function batchHasField(batch: Readonly<Record<string, unknown>>, name: string): boolean {
+  return Object.hasOwn(batch, name) && batch[name] !== undefined;
+}
+
+/**
  * バッチを検証し、カラム単位のデータにする
  *
  * 行数が揃っていない場合や、値の並びがスキーマに合わない場合は例外を投げる。
+ *
+ * カラムを省略したかどうかは、バッチが自身のプロパティとして持つかどうかで判定する。
+ * `toString` などの継承したプロパティを値と取り違えたり、`undefined` を明示した値を
+ * 値ありとして扱ったりしない。
  */
 export function columnsFromBatch(
   fields: readonly FieldDefinition[],
@@ -784,7 +799,7 @@ export function columnsFromBatch(
   // 行数は、値が渡されたカラムの長さから決める
   let rowCount = 0;
   for (const field of fields) {
-    const values = batch[field.name];
+    const values = batchHasField(batch, field.name) ? batch[field.name] : undefined;
     if (typeof values === "object" && values !== null) {
       const length: unknown = Reflect.get(values, "length");
       if (typeof length === "number") {
@@ -794,7 +809,7 @@ export function columnsFromBatch(
     }
   }
   const columns = fields.map((field) => {
-    const values = batch[field.name];
+    const values = batchHasField(batch, field.name) ? batch[field.name] : undefined;
     if (values !== undefined) {
       return columnFromValues(field, values);
     }

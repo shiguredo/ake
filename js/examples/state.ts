@@ -301,6 +301,8 @@ let refreshTimer: ReturnType<typeof setInterval> | undefined;
 
 /** 自動で実行している途中のクエリ。実行していない間は undefined */
 let autoQuery: Promise<void> | undefined;
+/** 自動のクエリが最後に表示した失敗の内容。利用者の操作の失敗と区別するために持つ */
+let autoQueryError: string | undefined;
 /** 実行中の定期更新。実行していない間は undefined */
 let refreshOperation: Promise<void> | undefined;
 
@@ -347,6 +349,9 @@ async function run(operation: () => Promise<void>): Promise<void> {
   runningOperations += 1;
   busy.value = true;
   errorMessage.value = "";
+  // 利用者の操作の失敗を、後から自動のクエリの成功で消さないよう、表示を消した時点で
+  // 自動のクエリの失敗の記録も捨てる
+  autoQueryError = undefined;
   notice.value = "";
   try {
     await operation();
@@ -482,10 +487,15 @@ async function queryCommitted(sql: string): Promise<void> {
 async function rerunActiveQuery(): Promise<void> {
   try {
     await queryCommitted(activeQuery.value);
-    // 削除の途中などで一度失敗しても、次のクエリが成功したら失敗の表示を消す
-    errorMessage.value = "";
+    // 削除の途中などで一度失敗しても、次のクエリが成功したら失敗の表示を消す。
+    // 利用者の操作が設定した失敗は、自動のクエリの成功で消さない
+    if (errorMessage.value !== "" && errorMessage.value === autoQueryError) {
+      errorMessage.value = "";
+    }
+    autoQueryError = undefined;
   } catch (error) {
-    errorMessage.value = messageOf(error);
+    autoQueryError = messageOf(error);
+    errorMessage.value = autoQueryError;
   } finally {
     autoQuery = undefined;
   }
@@ -498,9 +508,17 @@ async function waitForAutoQuery(): Promise<void> {
   }
 }
 
-/** 定期更新を 1 回始める。すでに実行中なら何もしない */
+/**
+ * 定期更新を 1 回始める。すでに実行中なら何もしない
+ *
+ * ボタンの操作の途中は始めない。定期更新は確定済みの一覧を読むためにスナップショットを
+ * 開く。そのスナップショットが開いている間に commit や compact がカタログの書き込み
+ * ロックを取ろうとすると、同じタブが保持している読み取りロックを待たずに
+ * SnapshotOpenError で拒否されるためである。操作の途中に始まらないようにし、操作の側は
+ * 始めに waitForRefresh() で実行中の定期更新を待つ。
+ */
 function startRefresh(): void {
-  if (refreshOperation !== undefined) {
+  if (refreshOperation !== undefined || busy.value) {
     return;
   }
   refreshOperation = (async (): Promise<void> => {
@@ -912,6 +930,10 @@ export function stopCollecting(): void {
 export function commit(): Promise<void> {
   return run(() =>
     serializeStoreOperation(async () => {
+      // 定期更新と自動のクエリが開いているスナップショットを閉じてから、
+      // カタログの書き込みロックを取る
+      await waitForRefresh();
+      await waitForAutoQuery();
       await store?.commit();
       await refreshSegments();
       await refreshOpfsEntries();
@@ -931,6 +953,10 @@ export function commit(): Promise<void> {
 export function compact(): Promise<void> {
   return run(() =>
     serializeStoreOperation(async () => {
+      // 定期更新と自動のクエリが開いているスナップショットを閉じてから、
+      // カタログの書き込みロックを取る
+      await waitForRefresh();
+      await waitForAutoQuery();
       // 押した時点までの行もまとめる対象に含めるため、先に公開する
       await store?.commit();
       await refreshSegments();
@@ -961,6 +987,10 @@ export function compact(): Promise<void> {
 export function executeQuery(): Promise<void> {
   return run(() =>
     serializeStoreOperation(async () => {
+      // 定期更新と自動のクエリが開いているスナップショットを閉じてから、
+      // カタログの書き込みロックを取る
+      await waitForRefresh();
+      await waitForAutoQuery();
       await store?.commit();
       await refreshSegments();
       await refreshOpfsEntries();

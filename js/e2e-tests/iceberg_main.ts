@@ -72,6 +72,20 @@ const JSON_SCHEMA = {
   payload: "payload",
 } as const satisfies JsonSchema;
 
+/**
+ * 共有しているエンジンの JSON テーブルの登録とスキーマが違う定義
+ *
+ * 型付きカラムの型を変え、カラム定義の不一致を作る。partition spec は JSON_SCHEMA と
+ * 同じ hour であり、不一致の原因がスキーマだけであることを分かるようにしてある。
+ */
+const JSON_MISMATCH_SCHEMA = {
+  columns: {
+    ...JSON_SCHEMA.columns,
+    status: { key: "status", type: "string?" },
+  },
+  payload: JSON_SCHEMA.payload,
+} as const satisfies JsonSchema;
+
 /** 基本のテーブルのスキーマ */
 const BASIC_SCHEMA = {
   id: "int32",
@@ -5866,6 +5880,27 @@ async function registerDayPartitionIcebergUnregistered(): Promise<string> {
 }
 
 /**
+ * テーブルを登録したことのないタブで、末尾への追加でないスキーマと違う partition spec を
+ * 同時に渡し、拒否された理由を返す
+ *
+ * スキーマの不一致と partition spec の不一致が同時にある場合は、スキーマの不一致を先に
+ * 判定する。エンジンを変更せずに SchemaMismatchError になることを確かめる。
+ */
+async function registerIncompatibleDayPartitionIcebergUnregistered(): Promise<string> {
+  if (unregisteredIceberg === undefined) {
+    throw new Error("unregistered iceberg experiment is not open");
+  }
+  try {
+    await unregisteredIceberg.store.table(BASIC_TABLE, INCOMPATIBLE_SCHEMA, {
+      partition: "day",
+    });
+  } catch (error) {
+    return registrationErrorNameOf(error);
+  }
+  return "none";
+}
+
+/**
  * テーブルを登録したことのないタブで、Object.prototype と同名の必須カラムを追加した
  * スキーマの table() を既定値なしで呼び、拒否された理由を返す
  *
@@ -5988,6 +6023,71 @@ async function closeIcebergUnregistered(): Promise<void> {
   await state.store.close();
 }
 
+/**
+ * テーブルを登録したことのないタブで、共有しているエンジンと違うスキーマの JSON
+ * テーブルを登録しようとし、拒否された理由を返す
+ *
+ * このタブの低レベル Store の登録もカタログのレコードも無いため、共有しているエンジンに
+ * だけ JSON テーブルの登録がある。ワーカーがエンジンを変更せずに拒否し、高レベル API が
+ * その拒否を SchemaMismatchError として伝えることを確かめる。
+ */
+async function registerJsonMismatchIcebergUnregistered(): Promise<string> {
+  if (unregisteredIceberg === undefined) {
+    throw new Error("unregistered iceberg experiment is not open");
+  }
+  try {
+    await unregisteredIceberg.store.jsonTable(JSON_TABLE, JSON_MISMATCH_SCHEMA);
+  } catch (error) {
+    return registrationErrorNameOf(error);
+  }
+  return "none";
+}
+
+/**
+ * テーブルを登録したことのないタブで、共有しているエンジンと同じスキーマの JSON
+ * テーブルを登録し、結果を返す
+ *
+ * 違うスキーマの登録を拒否した後も、エンジンの登録が同じスキーマのまま残っていることを
+ * 確かめる。
+ */
+async function registerJsonIcebergUnregistered(): Promise<string> {
+  if (unregisteredIceberg === undefined) {
+    throw new Error("unregistered iceberg experiment is not open");
+  }
+  try {
+    await unregisteredIceberg.store.jsonTable(JSON_TABLE, JSON_SCHEMA);
+  } catch (error) {
+    return `rejected: ${String(error)}`;
+  }
+  return "registered";
+}
+
+/** 初回登録した共有の JSON テーブルへ、JSON のテキストを 1 件追加する */
+async function appendJsonIcebergUnregistered(text: string): Promise<void> {
+  if (unregisteredIceberg === undefined) {
+    throw new Error("unregistered iceberg experiment is not open");
+  }
+  const table = await unregisteredIceberg.store.jsonTable(JSON_TABLE, JSON_SCHEMA);
+  table.appendJson(text);
+}
+
+/** 初回登録した共有の JSON テーブルを commit し、テーブルの新しい版を返す */
+async function commitJsonIcebergUnregistered(): Promise<number> {
+  if (unregisteredIceberg === undefined) {
+    throw new Error("unregistered iceberg experiment is not open");
+  }
+  await unregisteredIceberg.store.commit();
+  return currentVersionOf(unregisteredIceberg.store, JSON_TABLE);
+}
+
+/** 初回登録した共有の JSON テーブルから読んだ行を返す */
+function readJsonIcebergUnregistered(): Promise<readonly Readonly<Record<string, unknown>>[]> {
+  if (unregisteredIceberg === undefined) {
+    throw new Error("unregistered iceberg experiment is not open");
+  }
+  return unregisteredIceberg.store.read(JSON_TABLE);
+}
+
 /** 共有の Iceberg ストアで、指定した id 以下の行を削除する */
 function deleteIcebergShared(maxId: number): Promise<number> {
   if (sharedIceberg === undefined) {
@@ -6035,6 +6135,76 @@ async function closeIcebergShared(): Promise<void> {
     return;
   }
   sharedIceberg = undefined;
+  await state.store.close();
+}
+
+/** 2 つのタブで共有する、JSON テーブルを登録した Iceberg ストアの状態 */
+interface JsonSharedIcebergState {
+  readonly store: IcebergStore;
+}
+
+let jsonSharedIceberg: JsonSharedIcebergState | undefined;
+
+/**
+ * JSON テーブルを登録した共有の Iceberg ストアを開く
+ *
+ * 別のタブが、カタログのレコードを作らずにエンジンへ JSON テーブルを登録した状態を作る。
+ * そのエンジンへ、違うスキーマの JSON テーブルを登録しようとしたときの契約を確かめる。
+ */
+async function openIcebergJsonShared(directory: string): Promise<void> {
+  if (jsonSharedIceberg !== undefined) {
+    throw new Error("json iceberg experiment is already open");
+  }
+  const catalogName = catalogNameOf(directory);
+  const store = await openIcebergStoreInternal(
+    {
+      directory,
+      catalogName,
+      autoCommitIntervalMs: 0,
+      autoCompactMinSegments: 0,
+      snapshotRetentionCount: 5,
+    },
+    { initialWallOffsetMs: -(Date.now() % 3_600_000) },
+  );
+  // 登録だけを行い、commit しない。カタログにはレコードが無く、共有しているエンジンに
+  // だけ登録がある状態にする
+  await store.jsonTable(JSON_TABLE, JSON_SCHEMA);
+  jsonSharedIceberg = { store };
+}
+
+/** 共有の JSON テーブルへ、JSON のテキストを 1 件追加する */
+async function appendJsonIcebergShared(text: string): Promise<void> {
+  if (jsonSharedIceberg === undefined) {
+    throw new Error("json iceberg experiment is not open");
+  }
+  const table = await jsonSharedIceberg.store.jsonTable(JSON_TABLE, JSON_SCHEMA);
+  table.appendJson(text);
+}
+
+/** 共有の JSON テーブルを commit し、テーブルの新しい版を返す */
+async function commitJsonIcebergShared(): Promise<number> {
+  if (jsonSharedIceberg === undefined) {
+    throw new Error("json iceberg experiment is not open");
+  }
+  await jsonSharedIceberg.store.commit();
+  return currentVersionOf(jsonSharedIceberg.store, JSON_TABLE);
+}
+
+/** 共有の JSON テーブルから読んだ行を返す */
+function readJsonIcebergShared(): Promise<readonly Readonly<Record<string, unknown>>[]> {
+  if (jsonSharedIceberg === undefined) {
+    throw new Error("json iceberg experiment is not open");
+  }
+  return jsonSharedIceberg.store.read(JSON_TABLE);
+}
+
+/** 共有の JSON テーブルを登録した Iceberg ストアを閉じる */
+async function closeIcebergJsonShared(): Promise<void> {
+  const state = jsonSharedIceberg;
+  if (state === undefined) {
+    return;
+  }
+  jsonSharedIceberg = undefined;
   await state.store.close();
 }
 
@@ -7005,6 +7175,7 @@ declare global {
       registerExtendedIcebergUnregisteredWithoutDefaults: () => Promise<string>;
       registerBasicIcebergUnregistered: () => Promise<string>;
       registerIncompatibleIcebergUnregistered: () => Promise<string>;
+      registerIncompatibleDayPartitionIcebergUnregistered: () => Promise<string>;
       registerDayPartitionIcebergUnregistered: () => Promise<string>;
       registerPrototypeExtendedIcebergUnregisteredWithoutDefaults: () => Promise<string>;
       registerPrototypeExtendedIcebergUnregistered: () => Promise<void>;
@@ -7023,6 +7194,16 @@ declare global {
         readonly droppedRows: number;
       }>;
       closeIcebergUnregistered: () => Promise<void>;
+      openIcebergJsonShared: (directory: string) => Promise<void>;
+      appendJsonIcebergShared: (text: string) => Promise<void>;
+      commitJsonIcebergShared: () => Promise<number>;
+      readJsonIcebergShared: () => Promise<readonly Readonly<Record<string, unknown>>[]>;
+      closeIcebergJsonShared: () => Promise<void>;
+      registerJsonMismatchIcebergUnregistered: () => Promise<string>;
+      registerJsonIcebergUnregistered: () => Promise<string>;
+      appendJsonIcebergUnregistered: (text: string) => Promise<void>;
+      commitJsonIcebergUnregistered: () => Promise<number>;
+      readJsonIcebergUnregistered: () => Promise<readonly Readonly<Record<string, unknown>>[]>;
       deleteIcebergShared: (maxId: number) => Promise<number>;
       compactIcebergShared: () => Promise<CompactionResult>;
       icebergSpecState: () => Promise<Record<string, unknown>>;
@@ -7068,6 +7249,7 @@ window.icebergExperiment = {
   registerExtendedIcebergUnregisteredWithoutDefaults,
   registerBasicIcebergUnregistered,
   registerIncompatibleIcebergUnregistered,
+  registerIncompatibleDayPartitionIcebergUnregistered,
   registerDayPartitionIcebergUnregistered,
   registerPrototypeExtendedIcebergUnregisteredWithoutDefaults,
   registerPrototypeExtendedIcebergUnregistered,
@@ -7080,6 +7262,16 @@ window.icebergExperiment = {
   commitIcebergUnregistered,
   readIcebergUnregistered,
   closeIcebergUnregistered,
+  openIcebergJsonShared,
+  appendJsonIcebergShared,
+  commitJsonIcebergShared,
+  readJsonIcebergShared,
+  closeIcebergJsonShared,
+  registerJsonMismatchIcebergUnregistered,
+  registerJsonIcebergUnregistered,
+  appendJsonIcebergUnregistered,
+  commitJsonIcebergUnregistered,
+  readJsonIcebergUnregistered,
   deleteIcebergShared,
   compactIcebergShared,
   icebergSpecState,

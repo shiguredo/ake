@@ -1934,6 +1934,14 @@ test("タブをまたいだ初回登録で互換でないスキーマや partiti
       "PartitionSpecMismatchError",
       "初回の登録の partition spec の不一致が PartitionSpecMismatchError になっていない",
     );
+    // スキーマと partition spec が同時に違う場合は、スキーマの不一致を先に返す
+    assert.equal(
+      await second.evaluate(() =>
+        window.icebergExperiment.registerIncompatibleDayPartitionIcebergUnregistered(),
+      ),
+      "SchemaMismatchError",
+      "スキーマと partition spec が同時に違う場合に、スキーマの不一致が優先されていない",
+    );
     // どちらの拒否でもエンジンを変更していないことを、旧スキーマの登録が成功することで
     // 確かめる。エンジンのスキーマか spec が変わっていれば、定義の衝突で失敗する
     assert.equal(
@@ -1957,6 +1965,72 @@ test("タブをまたいだ初回登録で互換でないスキーマや partiti
       .evaluate(() => window.icebergExperiment.closeIcebergUnregistered())
       .catch(() => {});
     await page.evaluate(() => window.icebergExperiment.closeIcebergShared()).catch(() => {});
+    await second.close();
+  }
+});
+
+test("タブをまたいだ初回登録で JSON テーブルのスキーマが違うと、エンジンを変更せずに SchemaMismatchError になる", async ({
+  page,
+}) => {
+  // タブ A が JSON テーブルを登録し、commit しない間、タブ B が同じ名前の JSON テーブルを
+  // 違うスキーマで登録しようとする。タブ B の低レベル Store の登録もカタログのレコードも
+  // 無いため、違いは共有しているエンジンの登録との比較でだけ分かる。partition spec は
+  // 同じ hour であり、不一致の原因はスキーマだけである。エンジンを変更せずに
+  // SchemaMismatchError になり、同じスキーマなら登録できることを確かめる
+  const directory = `iceberg-multitab-json-${crypto.randomUUID()}`;
+  await page.goto("/iceberg.html");
+  await page.waitForFunction(() => typeof window.icebergExperiment === "object");
+  const second = await page.context().newPage();
+  try {
+    await second.goto("/iceberg.html");
+    await second.waitForFunction(() => typeof window.icebergExperiment === "object");
+    await page.evaluate((name) => window.icebergExperiment.openIcebergJsonShared(name), directory);
+    await second.evaluate(
+      (name) => window.icebergExperiment.openIcebergUnregistered(name),
+      directory,
+    );
+    assert.equal(
+      await second.evaluate(() =>
+        window.icebergExperiment.registerJsonMismatchIcebergUnregistered(),
+      ),
+      "SchemaMismatchError",
+      "JSON テーブルのエンジン登録の不一致が SchemaMismatchError になっていない",
+    );
+    // 拒否の後もエンジンの登録が同じスキーマのままであることを、同じスキーマの登録が
+    // 成功することで確かめる
+    assert.equal(
+      await second.evaluate(() => window.icebergExperiment.registerJsonIcebergUnregistered()),
+      "registered",
+      "拒否の後に、共有しているエンジンの JSON テーブルの登録が変わっている",
+    );
+    // 登録した JSON テーブルへ行を追加して公開し、両方のタブから読めることを確かめる
+    await second.evaluate(() =>
+      window.icebergExperiment.appendJsonIcebergUnregistered(
+        '{"time":"2026-12-01T00:00:00Z","ts":1796083200000,"status":200}',
+      ),
+    );
+    assert.equal(
+      await second.evaluate(() => window.icebergExperiment.commitJsonIcebergUnregistered()),
+      1,
+      "JSON テーブルの登録を commit できていない",
+    );
+    const expected = { time: "2026-12-01T00:00:00Z", ts: 1_796_083_200_000, status: 200 };
+    assert.deepEqual(
+      await second.evaluate(() => window.icebergExperiment.readJsonIcebergUnregistered()),
+      [expected],
+      "初回登録したタブから、公開した JSON の行を読めない",
+    );
+    // 先に登録したタブからも、公開した版の行を読める
+    assert.deepEqual(
+      await page.evaluate(() => window.icebergExperiment.readJsonIcebergShared()),
+      [expected],
+      "先に登録したタブから、公開した JSON の行を読めない",
+    );
+  } finally {
+    await second
+      .evaluate(() => window.icebergExperiment.closeIcebergUnregistered())
+      .catch(() => {});
+    await page.evaluate(() => window.icebergExperiment.closeIcebergJsonShared()).catch(() => {});
     await second.close();
   }
 });

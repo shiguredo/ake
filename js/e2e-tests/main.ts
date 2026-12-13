@@ -11,6 +11,7 @@ import duckdbWasmUrl from "@duckdb/duckdb-wasm/dist/duckdb-eh.wasm?url";
 import type {
   DroppedRows,
   JsonSchema,
+  Schema,
   SegmentInfo,
   Snapshot,
   StorageStatus,
@@ -777,6 +778,24 @@ const api: AkeTestApi = {
       sequence: BigInt64Array.from(rows, (row) => row.sequence),
       payload: rows.map((row) => row.payload),
     });
+  },
+
+  async appendPrototypeBatchRows(tableName: string): Promise<void> {
+    // スキーマを Schema として扱い、値を省略したバッチを渡せるようにする。カラム名が
+    // Object.prototype と同名でも、省略したカラムを NULL または既定値にする
+    const schema = {
+      id: "int32",
+      toString: "string?",
+      constructor: "string",
+      ["__proto__"]: "string?",
+    } as const satisfies Schema;
+    const table = await requireStore().table<Schema>(tableName, schema, {
+      // constructor と同名のカラムにも、自身のプロパティとして既定値を渡す
+      defaults: { constructor: "fallback" },
+    });
+    // toString と __proto__ は NULL を許容するカラムであり、プロパティごと省略して NULL に
+    // する。constructor は NULL を許容しないカラムであり、省略して既定値にする
+    table.appendBatch({ id: Int32Array.of(1, 2) });
   },
 
   async appendJsonTexts(tableName: string, texts: readonly string[]): Promise<void> {

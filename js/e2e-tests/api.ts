@@ -219,6 +219,14 @@ export interface AkeTestApi {
     payloadSize: number,
   ) => Promise<void>;
   /**
+   * Object.prototype と同名のカラムを 3 つ持ち、うち 1 つに既定値を持つテーブルへ、
+   * そのカラムをすべて省略したバッチを追加する
+   *
+   * NULL を許容するカラムは NULL に、既定値を持つカラムは既定値になる。省略したカラムを
+   * 継承したプロパティと取り違えないことを確かめるために使う。
+   */
+  readonly appendPrototypeBatchRows: (table: string) => Promise<void>;
+  /**
    * JSON のテキストを行として取り込むテーブルに、テキストを 1 件ずつ追加する
    *
    * テーブルは、キー `time` (RFC 3339 の文字列) を `event_time` に、キー `ts` (ミリ秒の数値) を

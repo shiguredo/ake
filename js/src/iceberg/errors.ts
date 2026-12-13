@@ -62,7 +62,7 @@ export class SchemaMismatchError extends Error {
  */
 export class PartitionSpecMismatchError extends Error {
   constructor(table: string) {
-    super(`partition spec does not match the catalog: table=${table}`);
+    super(`partition spec does not match the existing table: table=${table}`);
     this.name = "PartitionSpecMismatchError";
   }
 }
