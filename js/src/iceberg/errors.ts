@@ -67,6 +67,20 @@ export class PartitionSpecMismatchError extends Error {
   }
 }
 
+/**
+ * 同じ名前のテーブルを、スカラーカラムのテーブルと JSON テーブルの別の種別で
+ * 登録しようとした
+ *
+ * このタブの登録と、共有しているエンジンの登録のどちらで見つかった場合も、同じエラーに
+ * する。スキーマや partition spec の不一致とは区別する。
+ */
+export class TableKindMismatchError extends Error {
+  constructor(table: string) {
+    super(`table kind does not match the existing table: table=${table}`);
+    this.name = "TableKindMismatchError";
+  }
+}
+
 /** 保持期間が、テーブルの partition spec の時間 transform のウィンドウの幅より短い */
 export class RetentionShorterThanPartitionUnitError extends Error {
   /** テーブルの名前 */

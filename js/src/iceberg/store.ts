@@ -21,7 +21,7 @@
 import { jsonColumnsOf, jsonShreddedKeysOf } from "../json.ts";
 import type { JsonSchema, JsonTable } from "../json.ts";
 import { acquireReadLock, acquireWriteLock, catalogLockName } from "../lock.ts";
-import { fieldsExtend, missingDefaultsOf } from "../messages.ts";
+import { fieldsExtend, jsonTableSchemaDefinitionOf, missingDefaultsOf } from "../messages.ts";
 import {
   currentPartitionOf,
   isSamePartitionDefinition,
@@ -45,6 +45,7 @@ import {
   Store,
   isStorePartitionSpecMismatchError,
   isStoreSchemaMismatchError,
+  isStoreTableKindMismatchError,
   isTimePartitionSegment,
   openConfiguredStore,
   registerStoreInternalOperations,
@@ -74,6 +75,7 @@ import {
   SnapshotAtNotFoundError,
   SnapshotOpenError,
   SnapshotVersionNotFoundError,
+  TableKindMismatchError,
   UnpublishedSegmentsError,
 } from "./errors.ts";
 import {
@@ -214,22 +216,6 @@ function isSameFieldDefinitions(
 }
 
 /**
- * JSON テーブルのスキーマを、スキーマの照合に使う文字列表現にする
- *
- * ワーカーが受け取る `createJsonTable` の依頼と同じ形にする。型付きのカラムの並び、
- * payload のカラム名、Shredding するキーの並びを含める。partition spec は含めない。
- * スキーマの不一致と partition spec の不一致を区別して判定するために使う。
- */
-function jsonSchemaDefinitionOf(schema: JsonSchema): string {
-  const columns = jsonColumnsOf(schema);
-  return JSON.stringify({
-    columns,
-    payload: schema.payload,
-    shredded: jsonShreddedKeysOf(schema, columns),
-  });
-}
-
-/**
  * 現在のカラム定義に対して、登録しようとしているスキーマがどう違うかを返す
  *
  * 同じなら `same`、末尾へのカラムの追加なら `extend`、それ以外の変更は `mismatch`
@@ -257,8 +243,8 @@ function schemaChangeAgainst(
  * 低レベル Store が共有しているエンジンの登録と合わないとして返したエラーを、
  * 高レベル API のエラーに変換する
  *
- * スキーマの不一致と partition spec の不一致は、呼び出し側が判別できるよう別のクラスに
- * する。それ以外のエラーはそのまま伝える。
+ * スキーマの不一致、partition spec の不一致、テーブル種別の不一致は、呼び出し側が
+ * 判別できるようそれぞれ別のクラスにする。それ以外のエラーはそのまま伝える。
  */
 function registrationErrorOf(name: string, error: unknown): never {
   if (isStoreSchemaMismatchError(error)) {
@@ -266,6 +252,9 @@ function registrationErrorOf(name: string, error: unknown): never {
   }
   if (isStorePartitionSpecMismatchError(error)) {
     throw new PartitionSpecMismatchError(name);
+  }
+  if (isStoreTableKindMismatchError(error)) {
+    throw new TableKindMismatchError(name);
   }
   throw error;
 }
@@ -694,6 +683,13 @@ export class IcebergStore {
     // 登録し直すと、commit 時の未公開セグメントの書き直しで NULL を許容しないカラムを
     // 埋められなくなる
     const defaults = this.#defaultsWithPendingChange(name, defaultsOf(fields, options.defaults));
+    // 同じ名前を別の種別のテーブルとして登録しようとしている場合は、カタログとの
+    // スキーマの照合より先に、種別の不一致として拒否する。このタブの登録が別の種別で
+    // あることは、カタログのスキーマを比べなくても分かる
+    const registered = this.#tables.get(name);
+    if (registered !== undefined && registered.kind !== "scalar") {
+      throw new TableKindMismatchError(name);
+    }
     const change = await this.#schemaChangeOf(name, fields, defaults);
     if (change === "mismatch") {
       throw new SchemaMismatchError(name);
@@ -748,6 +744,13 @@ export class IcebergStore {
     schema: JsonSchema,
     options: { readonly partition?: PartitionSpec } = {},
   ): Promise<JsonTable> {
+    // 同じ名前を別の種別のテーブルとして登録しようとしている場合は、カタログとの
+    // スキーマの照合より先に、種別の不一致として拒否する。このタブの登録が別の種別で
+    // あることは、カタログのスキーマを比べなくても分かる
+    const registered = this.#tables.get(name);
+    if (registered !== undefined && registered.kind !== "json") {
+      throw new TableKindMismatchError(name);
+    }
     const partition = normalizePartition(options.partition);
     if (!isSingleTimePartition(partition)) {
       throw new RangeError(
@@ -761,11 +764,9 @@ export class IcebergStore {
     // 登録はスキーマと partition spec を合わせた定義で照合するため、先に partition
     // spec を比べると、スキーマの変更が汎用の Error や PartitionSpecMismatchError に
     // なってしまう
-    const registered = this.#tables.get(name);
     if (
       registered !== undefined &&
-      (registered.kind !== "json" ||
-        jsonSchemaDefinitionOf(registered.schema) !== jsonSchemaDefinitionOf(schema))
+      jsonTableSchemaDefinitionOf(registered.schema) !== jsonTableSchemaDefinitionOf(schema)
     ) {
       throw new SchemaMismatchError(name);
     }

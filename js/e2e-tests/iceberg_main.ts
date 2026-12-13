@@ -24,6 +24,7 @@ import {
   SnapshotOpenError,
   SnapshotVersionNotFoundError,
   Store as PublicStore,
+  TableKindMismatchError,
 } from "@shiguredo/ake";
 import { buildIcebergJsonTable, buildIcebergTable, writeIcebergTable } from "@shiguredo/ake/api";
 import type { IcebergTableData } from "@shiguredo/ake/api";
@@ -34,7 +35,12 @@ import { partitionSpecsOfMetadata, userFieldsOfMetadata } from "../src/iceberg/c
 import { IcebergStore, openIcebergStoreInternal } from "../src/iceberg/store.ts";
 import type { CatalogSnapshot } from "../src/iceberg/store.ts";
 import { fieldsOf } from "../src/schema.ts";
-import { Store, openConfiguredStore, storeInternalOperations } from "../src/store.ts";
+import {
+  Store,
+  isStoreTableKindMismatchError,
+  openConfiguredStore,
+  storeInternalOperations,
+} from "../src/store.ts";
 import { DuckDbIceberg } from "./iceberg/duckdb.ts";
 import {
   deleteOpfsFile,
@@ -86,12 +92,64 @@ const JSON_MISMATCH_SCHEMA = {
   payload: JSON_SCHEMA.payload,
 } as const satisfies JsonSchema;
 
+/**
+ * 共有しているエンジンの JSON テーブルの登録と、payload のカラム名だけが違う定義
+ *
+ * スキーマの照合は payload のカラム名も含む。payload だけを変えた登録も、partition spec
+ * ではなくスキーマの不一致として拒否されることを確かめる。
+ */
+const JSON_PAYLOAD_MISMATCH_SCHEMA = {
+  columns: JSON_SCHEMA.columns,
+  payload: "body",
+} as const satisfies JsonSchema;
+
+/**
+ * 共有しているエンジンの JSON テーブルの登録と、Shredding するキーだけが違う定義
+ *
+ * status は NULL を許容する int64 であるため、Shredding に指定できる。Shredding の構成も
+ * スキーマの照合に含まれるため、構成だけを変えた登録もスキーマの不一致として拒否される。
+ */
+const JSON_SHREDDED_MISMATCH_SCHEMA = {
+  columns: JSON_SCHEMA.columns,
+  payload: JSON_SCHEMA.payload,
+  shredded: ["status"],
+} as const satisfies JsonSchema;
+
 /** 基本のテーブルのスキーマ */
 const BASIC_SCHEMA = {
   id: "int32",
   value: "float64",
   name: "string",
 } as const;
+
+/** __proto__ と同名のカラムを持つテーブルの名前 */
+const PROTOTYPE_TABLE = "prototype_events";
+
+/**
+ * Object.prototype と同名のカラムを持つスキーマ
+ *
+ * `__proto__` はオブジェクトリテラルの通常のキーでは自身のプロパティにならないため、
+ * 計算したキーで指定する。`toString` と `constructor` は代入で自身のプロパティになるが、
+ * 行の組み立てが通常のオブジェクトのままであることを確かめるために加えてある。
+ */
+const PROTOTYPE_COLUMN_SCHEMA = {
+  id: "int32",
+  ["__proto__"]: "string",
+  toString: "string?",
+  constructor: "string?",
+} as const;
+
+/** PROTOTYPE_COLUMN_SCHEMA の行。__proto__ も計算したキーで指定する */
+const PROTOTYPE_COLUMN_ROWS = [
+  { id: 1, ["__proto__"]: "first", toString: "t1", constructor: "c1" },
+  { id: 2, ["__proto__"]: "second", toString: "t2", constructor: "c2" },
+] as const;
+
+/** 種別の衝突を確かめる、先にスカラーカラムのテーブルとして登録する名前 */
+const KIND_MISMATCH_SCALAR_TABLE = "kind_mismatch_scalar";
+
+/** 種別の衝突を確かめる、先に JSON テーブルとして登録する名前 */
+const KIND_MISMATCH_JSON_TABLE = "kind_mismatch_json";
 
 /** 末尾へカラムを追加したスキーマ。別のタブがカラムを追加した状況を作るために使う */
 const EXTENDED_SCHEMA = {
@@ -370,6 +428,20 @@ function errorMessage(error: unknown): string {
     return error.message;
   }
   return String(error);
+}
+
+/** エラーの名前を返す。名前を持たない場合は種類を表す文字列を返す */
+function errorNameOf(error: unknown): string {
+  return error instanceof Error ? error.name : typeof error;
+}
+
+/** オブジェクトから、キーで値を unknown として読む */
+function propertyOf(value: unknown, key: string): unknown {
+  if (typeof value !== "object" || value === null) {
+    return undefined;
+  }
+  const property: unknown = Reflect.get(value, key);
+  return property;
 }
 
 /** ストアを閉じて、ディレクトリを削除する */
@@ -5293,9 +5365,10 @@ async function jsonPartitionScenario(): Promise<Record<string, unknown>> {
  * partition spec の不一致より先にスキーマの不一致になることを確かめる
  *
  * このタブの低レベル Store の登録は、スキーマと partition spec を合わせた定義で照合する。
- * スキーマだけを変えると汎用の Error になり、partition spec も変えると
- * PartitionSpecMismatchError が先に返る。どちらも SchemaMismatchError にし、拒否の後も
- * 正しい定義で登録し直せば commit と read ができることを確かめる。
+ * 修正前は、スキーマだけを変えると汎用の Error になり、partition spec も変えると
+ * PartitionSpecMismatchError が先に返っていた。いまはどちらも SchemaMismatchError にし、
+ * 拒否の後も正しい定義で登録し直せば commit と read ができることを確かめる。
+ * payload のカラム名と Shredding の構成だけを変えた登録も、スキーマの不一致にする。
  */
 async function jsonRegistrationMismatchScenario(): Promise<Record<string, unknown>> {
   const directory = newDirectory("json-mismatch");
@@ -5306,6 +5379,8 @@ async function jsonRegistrationMismatchScenario(): Promise<Record<string, unknow
   });
   let schemaMismatch = "";
   let schemaAndPartitionMismatch = "";
+  let payloadMismatch = "";
+  let shreddedMismatch = "";
   let count = 0;
   try {
     // commit せずに JSON テーブルを登録し、行を 1 つ追加する
@@ -5326,6 +5401,20 @@ async function jsonRegistrationMismatchScenario(): Promise<Record<string, unknow
     } catch (error) {
       schemaAndPartitionMismatch = registrationErrorNameOf(error);
     }
+    // payload のカラム名だけを変えた登録も、スキーマの不一致にする
+    try {
+      await store.jsonTable(JSON_TABLE, JSON_PAYLOAD_MISMATCH_SCHEMA, { partition: "hour" });
+      payloadMismatch = "none";
+    } catch (error) {
+      payloadMismatch = registrationErrorNameOf(error);
+    }
+    // Shredding するキーだけを変えた登録も、スキーマの不一致にする
+    try {
+      await store.jsonTable(JSON_TABLE, JSON_SHREDDED_MISMATCH_SCHEMA, { partition: "hour" });
+      shreddedMismatch = "none";
+    } catch (error) {
+      shreddedMismatch = registrationErrorNameOf(error);
+    }
     // 拒否の後も、正しいスキーマと partition spec で登録し直して追記できる
     const retried = await store.jsonTable(JSON_TABLE, JSON_SCHEMA, { partition: "hour" });
     retried.appendJson('{"time":"2026-12-01T00:00:01Z","status":201,"path":"/b"}');
@@ -5336,7 +5425,137 @@ async function jsonRegistrationMismatchScenario(): Promise<Record<string, unknow
     await store.close();
     await IcebergStore.destroy(directory);
   }
-  return { schemaMismatch, schemaAndPartitionMismatch, count };
+  return { schemaMismatch, schemaAndPartitionMismatch, payloadMismatch, shreddedMismatch, count };
+}
+
+/**
+ * __proto__ と同名のカラムを持つテーブルに書き込み、行を読み戻せることを確かめる
+ *
+ * 行は通常のオブジェクトとして組み立てる。`__proto__` への代入は Object.prototype の
+ * セッターに吸収され、自身のプロパティにならないため、そのカラムの値が読めなくなる。
+ * 読み戻した行が `__proto__` を自身のプロパティとして持ち、スプレッド、Object.keys、
+ * JSON 化が今までどおり使えることを確かめる。
+ */
+async function prototypeColumnScenario(): Promise<Record<string, unknown>> {
+  const directory = newDirectory("prototype-column");
+  const store = await IcebergStore.open({
+    directory,
+    autoCommitIntervalMs: 0,
+    autoCompactMinSegments: 0,
+  });
+  try {
+    const table = await store.table(PROTOTYPE_TABLE, PROTOTYPE_COLUMN_SCHEMA);
+    for (const row of PROTOTYPE_COLUMN_ROWS) {
+      table.append(row);
+    }
+    await store.commit();
+    const rows = await store.read(PROTOTYPE_TABLE);
+    return {
+      count: rows.length,
+      // 行の組み立てが、プロトタイプを差し替えたオブジェクトになっていない
+      normalPrototype: rows.every((row) => Object.getPrototypeOf(row) === Object.prototype),
+      // __proto__ が自身のプロパティとして読める
+      ownProtos: rows.map((row) => Object.hasOwn(row, "__proto__")),
+      protoValues: rows.map((row) => row["__proto__"]),
+      // 既存の利用者 (プロパティの列挙、スプレッド、JSON 化) がそのまま使える
+      keys: rows.map((row) => Object.keys(row)),
+      spreadProtos: rows.map((row) => ({ ...row })["__proto__"]),
+      // JSON 化でカラムが失われないことを確かめる。JSON の往復は、値の型を unknown で
+      // 受け取ってから読む
+      // oxlint-disable-next-line unicorn/prefer-structured-clone -- JSON 化の往復を確かめる
+      jsonProtos: rows.map((row) => propertyOf(JSON.parse(JSON.stringify(row)), "__proto__")),
+      stringValues: rows.map((row) => row["toString"]),
+      constructorValues: rows.map((row) => row["constructor"]),
+    };
+  } finally {
+    await store.close();
+    await IcebergStore.destroy(directory);
+  }
+}
+
+/**
+ * 同じ名前をスカラーカラムのテーブルと JSON テーブルで登録しようとしたときに、
+ * 高レベル API が TableKindMismatchError を返し、エンジンの登録を変えないことを確かめる
+ *
+ * スカラーカラムのテーブルを先に登録した場合と、JSON テーブルを先に登録した場合の両方を
+ * 確かめる。拒否の後も元の種別のまま commit と read ができることで、エンジンの登録が
+ * 変わっていないことを確かめる。
+ */
+async function tableKindMismatchScenario(): Promise<Record<string, unknown>> {
+  const directory = newDirectory("kind-mismatch");
+  const store = await IcebergStore.open({
+    directory,
+    autoCommitIntervalMs: 0,
+    autoCompactMinSegments: 0,
+  });
+  let scalarThenJson = "";
+  let jsonThenScalar = "";
+  let scalarCount = 0;
+  let jsonCount = 0;
+  try {
+    // スカラーカラムのテーブルを登録し、同じ名前を JSON テーブルとして登録しようとする
+    const scalar = await store.table(KIND_MISMATCH_SCALAR_TABLE, BASIC_SCHEMA);
+    scalar.append({ id: 1, value: 1, name: "scalar" });
+    try {
+      await store.jsonTable(KIND_MISMATCH_SCALAR_TABLE, JSON_SCHEMA);
+      scalarThenJson = "none";
+    } catch (error) {
+      scalarThenJson = registrationErrorNameOf(error);
+    }
+    // 逆向きも確かめる。JSON テーブルを登録し、同じ名前をスカラーカラムのテーブルとして
+    // 登録しようとする
+    const json = await store.jsonTable(KIND_MISMATCH_JSON_TABLE, JSON_SCHEMA);
+    json.appendJson('{"time":"2026-12-01T00:00:00Z","status":200}');
+    try {
+      await store.table(KIND_MISMATCH_JSON_TABLE, BASIC_SCHEMA);
+      jsonThenScalar = "none";
+    } catch (error) {
+      jsonThenScalar = registrationErrorNameOf(error);
+    }
+    // 拒否の後も、元の種別のまま commit と read ができる
+    await store.commit();
+    const scalarRows = await store.read(KIND_MISMATCH_SCALAR_TABLE);
+    const jsonRows = await store.read(KIND_MISMATCH_JSON_TABLE);
+    scalarCount = scalarRows.length;
+    jsonCount = jsonRows.length;
+  } finally {
+    await store.close();
+    await IcebergStore.destroy(directory);
+  }
+  return { scalarThenJson, jsonThenScalar, scalarCount, jsonCount };
+}
+
+/**
+ * 低レベル Store が、同じタブで同じ名前を別の種別で登録しようとしたことを、
+ * StoreTableKindMismatchError として返すことを確かめる
+ *
+ * 高レベル API の TableKindMismatchError は、このエラーを変換したものである。拒否の後も
+ * 同じ種別の登録と commit ができることで、エンジンの登録が変わっていないことを確かめる。
+ */
+async function storeTableKindMismatchScenario(): Promise<Record<string, unknown>> {
+  const directory = newDirectory("kind-mismatch-store");
+  const store = await Store.open({ directory });
+  let errorName = "";
+  let typed = false;
+  let committed = false;
+  try {
+    await store.table(KIND_MISMATCH_SCALAR_TABLE, BASIC_SCHEMA);
+    try {
+      await store.jsonTable(KIND_MISMATCH_SCALAR_TABLE, JSON_SCHEMA);
+      errorName = "none";
+    } catch (error) {
+      errorName = errorNameOf(error);
+      typed = isStoreTableKindMismatchError(error);
+    }
+    // エンジンの登録が変わっていないことを、同じ種別の登録と commit で確かめる
+    const table = await store.table(KIND_MISMATCH_SCALAR_TABLE, BASIC_SCHEMA);
+    table.append({ id: 1, value: 1, name: "scalar" });
+    await store.commit();
+    committed = true;
+  } finally {
+    await closeStore(store, directory);
+  }
+  return { errorName, typed, committed };
 }
 
 /**
@@ -5453,6 +5672,9 @@ const SCENARIOS: readonly {
   { name: "unpublished_schema_evolution", run: unpublishedSchemaEvolutionScenario },
   { name: "json_partition", run: jsonPartitionScenario },
   { name: "json_registration_mismatch", run: jsonRegistrationMismatchScenario },
+  { name: "prototype_column", run: prototypeColumnScenario },
+  { name: "table_kind_mismatch", run: tableKindMismatchScenario },
+  { name: "store_table_kind_mismatch", run: storeTableKindMismatchScenario },
   { name: "retention_partition_unit", run: retentionPartitionUnitScenario },
   { name: "large_events", run: largeEventsScenario },
   { name: "large_random", run: largeRandomScenario },
@@ -5852,6 +6074,9 @@ function registrationErrorNameOf(error: unknown): string {
   if (error instanceof PartitionSpecMismatchError) {
     return "PartitionSpecMismatchError";
   }
+  if (error instanceof TableKindMismatchError) {
+    return "TableKindMismatchError";
+  }
   return `unknown: ${String(error)}`;
 }
 
@@ -6132,6 +6357,41 @@ async function registerJsonIcebergUnregistered(): Promise<string> {
     await unregisteredIceberg.store.jsonTable(JSON_TABLE, JSON_SCHEMA);
   } catch (error) {
     return `rejected: ${String(error)}`;
+  }
+  return "registered";
+}
+
+/**
+ * テーブルを登録したことのないタブで、共有しているエンジンに JSON テーブルとして
+ * 登録されている名前を、スカラーカラムのテーブルとして登録しようとし、拒否された理由を返す
+ *
+ * このタブの低レベル Store の登録もカタログのレコードも無いため、ワーカーがエンジンの
+ * 登録の種別と比べる。高レベル API は、拒否を TableKindMismatchError として伝える。
+ */
+async function registerScalarJsonTableIcebergUnregistered(): Promise<string> {
+  if (unregisteredIceberg === undefined) {
+    throw new Error("unregistered iceberg experiment is not open");
+  }
+  try {
+    await unregisteredIceberg.store.table(JSON_TABLE, BASIC_SCHEMA);
+  } catch (error) {
+    return registrationErrorNameOf(error);
+  }
+  return "registered";
+}
+
+/**
+ * テーブルを登録したことのないタブで、共有しているエンジンにスカラーカラムのテーブル
+ * として登録されている名前を、JSON テーブルとして登録しようとし、拒否された理由を返す
+ */
+async function registerJsonBasicTableIcebergUnregistered(): Promise<string> {
+  if (unregisteredIceberg === undefined) {
+    throw new Error("unregistered iceberg experiment is not open");
+  }
+  try {
+    await unregisteredIceberg.store.jsonTable(BASIC_TABLE, JSON_SCHEMA);
+  } catch (error) {
+    return registrationErrorNameOf(error);
   }
   return "registered";
 }
@@ -7256,6 +7516,8 @@ declare global {
       closeIcebergJsonShared: () => Promise<void>;
       registerJsonMismatchIcebergUnregistered: () => Promise<string>;
       registerJsonIcebergUnregistered: () => Promise<string>;
+      registerScalarJsonTableIcebergUnregistered: () => Promise<string>;
+      registerJsonBasicTableIcebergUnregistered: () => Promise<string>;
       appendJsonIcebergUnregistered: (text: string) => Promise<void>;
       commitJsonIcebergUnregistered: () => Promise<number>;
       readJsonIcebergUnregistered: () => Promise<readonly Readonly<Record<string, unknown>>[]>;
@@ -7323,6 +7585,8 @@ window.icebergExperiment = {
   closeIcebergJsonShared,
   registerJsonMismatchIcebergUnregistered,
   registerJsonIcebergUnregistered,
+  registerScalarJsonTableIcebergUnregistered,
+  registerJsonBasicTableIcebergUnregistered,
   appendJsonIcebergUnregistered,
   commitJsonIcebergUnregistered,
   readJsonIcebergUnregistered,

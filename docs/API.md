@@ -203,8 +203,11 @@ const count = await store.withSnapshot(async (snapshot) => {
 | `SnapshotAtNotFoundError` | 指定した時刻以前のスナップショットをカタログに保持していない |
 | `SchemaMismatchError` | カタログに保存しているスキーマ、または共有しているエンジンの既存の登録のスキーマと違うスキーマで、同じテーブルを登録しようとした。NULL を許容しない追加カラムに既定値が無い場合を含む |
 | `PartitionSpecMismatchError` | カタログに保存している partition spec の履歴、または共有しているエンジンの既存の登録の partition spec と、登録しようとしている指定が違う。別のタブが公開した履歴と整合しない場合も含む |
+| `TableKindMismatchError` | 同じ名前のテーブルを、スカラーカラムのテーブルと JSON テーブルの別の種別で登録しようとした。このタブが登録済みの場合と、共有しているエンジンに別の種別の登録がある場合のどちらも含む |
 | `RetentionShorterThanPartitionUnitError` | 保持期間が、テーブルの partition spec の時間 transform のウィンドウの幅より短い |
 | `UnsupportedFormatError` | カタログに保存している metadata.json の format version が 3 ではない |
+
+同じ名前を別の種別で登録しようとした場合は、スキーマの不一致や partition spec の不一致より先に `TableKindMismatchError` になる。エンジンの登録は変更しない。
 
 `segments` の各要素 `SegmentInfo` は、`id`、`path`、`table`、`partitionStartMs`、`partitionIsTime`、`partitionName`、`partitionSpecId`、`sequence`、`lastSequence`、`bytes`、`rows` を持つ。`partitionIsTime` は時間 transform のコンポーネントを持つパーティションかどうかであり、`partitionStartMs` はそのウィンドウの開始時刻である。`partitionName` は保存パスのパーティションのディレクトリ名であり、spec 1 以降は `v<specId>_` の接頭辞を含む。`partitionSpecId` はセグメントが使った partition spec の ID である。値 transform のパーティションでは `partitionStartMs` が 0 になり、transform に応じて `partitionIdentity` (`bigint`)、`partitionStringIdentity` (`string`)、`partitionBucket` (`number`)、`partitionVoid` (`true`)、`partitionNull` (`true`) のどれか 1 つを持つ。`partitionNull` は、値 transform のソースのカラムが NULL である行のパーティションである。`rows` は行数が分からない場合に `undefined` になる。
 

@@ -8,7 +8,13 @@
 
 import { assert, test } from "vite-plus/test";
 
-import { missingDefaultsOf } from "../src/messages.ts";
+import { jsonColumnsOf, jsonShreddedKeysOf } from "../src/json.ts";
+import type { JsonSchema } from "../src/json.ts";
+import {
+  jsonTableSchemaDefinitionOf,
+  missingDefaultsOf,
+  tableSchemaDefinitionOf,
+} from "../src/messages.ts";
 import {
   defaultsOf,
   ensureRewritableDefaults,
@@ -169,5 +175,34 @@ test("通常のオブジェクトを既定値の対応として渡しても、Ob
     hasDefaultValue({ toString: undefined }, "toString"),
     false,
     "undefined を既定値として見ている",
+  );
+});
+
+test("JSON テーブルのスキーマの定義が、ワーカーと高レベル API で一致する", () => {
+  // ワーカーは createJsonTable の依頼から、高レベル API は JsonSchema から、それぞれ
+  // スキーマの照合に使う文字列表現を作る。2 つの実装が食い違うと、同じスキーマでも
+  // 登録のたびに不一致として拒否される。共通の定義から作っていることを確かめる
+  const schema: JsonSchema = {
+    columns: {
+      sampled_at: { key: "timestamp", type: "timestampUnixMilliseconds" },
+      status: { key: "status", type: "int64?" },
+    },
+    payload: "payload",
+    shredded: ["status"],
+  };
+  const columns = jsonColumnsOf(schema);
+  const shredded = jsonShreddedKeysOf(schema, columns);
+  const workerDefinition = tableSchemaDefinitionOf({
+    type: "createJsonTable",
+    name: "json_logs",
+    columns,
+    payload: schema.payload,
+    shredded,
+  });
+  const highLevelDefinition = jsonTableSchemaDefinitionOf(schema);
+  assert.equal(
+    highLevelDefinition,
+    workerDefinition,
+    `JSON テーブルのスキーマの定義が一致しない: highLevel=${highLevelDefinition}, worker=${workerDefinition}`,
   );
 });

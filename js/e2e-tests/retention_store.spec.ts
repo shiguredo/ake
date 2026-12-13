@@ -396,8 +396,7 @@ test("テーブルと JSON テーブルの種別が違う定義は、その場�
     }
   });
   assert.ok(
-    error.includes("table is already open with a different definition") &&
-      error.includes("name=events"),
+    error.includes("table kind does not match the existing table") && error.includes("name=events"),
     `種別の不一致がその場で拒否されていない: ${error}`,
   );
   await page.evaluate(() => window.akeTest.closeStore());

@@ -17,7 +17,6 @@ import {
   WORKER_PROTOCOL_VERSION,
   fieldsExtend,
   missingDefaultsOf,
-  tableDefinitionConflict,
   tableDefinitionOf,
   tableSchemaDefinitionOf,
 } from "./messages.ts";
@@ -142,6 +141,16 @@ class SchemaMismatchRequestError extends Error {
  */
 class PartitionSpecMismatchRequestError extends Error {
   override name = "PartitionSpecMismatchRequestError";
+}
+
+/**
+ * 共有しているエンジンに、同じ名前の別の種別のテーブルが登録されている
+ *
+ * スカラーカラムのテーブルと JSON テーブルは、同じ名前で共存できない。スキーマや
+ * partition spec の不一致とは区別できるよう、専用のエラーにする。エンジンは変更しない。
+ */
+class TableKindMismatchRequestError extends Error {
+  override name = "TableKindMismatchRequestError";
 }
 
 /** 開いているストア。開いているタブがない間は undefined */
@@ -454,15 +463,19 @@ function openStore(port: MessagePort): OpenStore {
 const DEFAULT_PARTITION: readonly PartitionDefinition[] = [{ transform: "hour" }];
 
 /**
- * 登録済みのテーブルと、登録しようとしている partition spec が同じであることを確かめる
+ * 登録済みのスカラーカラムのテーブルと、登録しようとしている partition spec が
+ * 同じであることを確かめる
  *
  * スキーマの不一致とは区別できるよう、専用のエラーにする。スキーマの不一致と partition
  * spec の不一致が同時にある場合は、呼び出し側がスキーマの不一致を先に判定する。この
  * 関数は、スキーマの不一致が無いことを確かめた後で呼ばれる。スキーマが同じで定義だけが
  * 違う場合も、この関数で partition spec の不一致として拒否する。
+ *
+ * JSON テーブルは partition spec を変更できず、登録し直すときも spec が同じであること
+ * だけを確かめるため、この関数は使わない。
  */
 function ensureSamePartition(
-  existing: TableRegistration,
+  existing: ScalarTableRegistration,
   partition: readonly PartitionDefinition[],
   name: string,
 ): void {
@@ -483,6 +496,11 @@ function schemaMismatch(name: string, missing: readonly string[] = []): SchemaMi
   // 既定値が足りない場合は、どのカラムかをエラーのメッセージに含める
   const detail = missing.length === 0 ? "" : `, missingDefaults=${JSON.stringify(missing)}`;
   return new SchemaMismatchRequestError(`schema does not match the engine: table=${name}${detail}`);
+}
+
+/** 共有しているエンジンに、同じ名前の別の種別のテーブルが登録されていることを伝える */
+function tableKindMismatch(name: string): TableKindMismatchRequestError {
+  return new TableKindMismatchRequestError(`table kind does not match the engine: table=${name}`);
 }
 
 /**
@@ -519,7 +537,7 @@ function createTable(
       case "createTable": {
         // 同じ名前を別の種別のテーブルとして登録しようとしている場合は区別する
         if (existing.type !== "createTable") {
-          throw tableDefinitionConflict(request.name);
+          throw tableKindMismatch(request.name);
         }
         if (schemaChanged) {
           // 末尾へのカラム追加でないスキーマは、エンジンを変更せずに拒否する
@@ -557,7 +575,7 @@ function createTable(
       case "createJsonTable": {
         // 同じ名前を別の種別のテーブルとして登録しようとしている場合は区別する
         if (existing.type !== "createJsonTable") {
-          throw tableDefinitionConflict(request.name);
+          throw tableKindMismatch(request.name);
         }
         // JSON テーブルはスキーマを広げられない。カラム定義か Shredding の構成が違えば
         // スキーマの不一致であり、partition spec の不一致より先に判定する
@@ -907,6 +925,8 @@ function respondError(port: MessagePort, id: number, error: unknown): void {
     respond(port, { type: "error", id, message, code: "schemaMismatch" });
   } else if (error instanceof PartitionSpecMismatchRequestError) {
     respond(port, { type: "error", id, message, code: "partitionSpecMismatch" });
+  } else if (error instanceof TableKindMismatchRequestError) {
+    respond(port, { type: "error", id, message, code: "tableKindMismatch" });
   } else {
     respond(port, { type: "error", id, message });
   }

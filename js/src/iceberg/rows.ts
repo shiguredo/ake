@@ -42,7 +42,21 @@ export function rowAt(
 ): Record<string, unknown> {
   const row: Record<string, unknown> = {};
   for (const field of fields) {
-    row[field.name] = columnValueAt(columns.get(field.name), position);
+    const value = columnValueAt(columns.get(field.name), position);
+    // `__proto__` への代入は Object.prototype のセッターに吸収され、自身のプロパティに
+    // ならない。同じ名前のカラムも読めるよう、その名前だけ自身のデータプロパティとして
+    // 定義する。プロトタイプは通常のオブジェクトのまま残すため、スプレッド、
+    // Object.keys、JSON 化は今までどおり使える
+    if (field.name === "__proto__") {
+      Object.defineProperty(row, field.name, {
+        value,
+        writable: true,
+        enumerable: true,
+        configurable: true,
+      });
+    } else {
+      row[field.name] = value;
+    }
   }
   return row;
 }

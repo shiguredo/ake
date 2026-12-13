@@ -1,6 +1,7 @@
 // ストアを開いたタブと、SharedWorker の間でやり取りするメッセージを定義する。
 
-import type { JsonColumnDefinition } from "./json_types.ts";
+import { jsonColumnsOf, jsonShreddedKeysOf } from "./json.ts";
+import type { JsonColumnDefinition, JsonSchema } from "./json_types.ts";
 import type { RetentionOptions } from "./retention.ts";
 import type { FieldDefinition, PartitionDefinition } from "./schema.ts";
 import type {
@@ -17,7 +18,7 @@ import type {
  * メッセージの互換性を壊す変更では値を上げる。ワーカーの名前にも含めるため、値が
  * 違えば別のワーカーになり、古い版のワーカーと新しい版のタブが接続することはない。
  */
-export const WORKER_PROTOCOL_VERSION = 15;
+export const WORKER_PROTOCOL_VERSION = 16;
 
 /** メンテナンスで使う時計の値 */
 export interface MaintenanceClock {
@@ -160,6 +161,48 @@ export interface CreateJsonTableRequest {
 }
 
 /**
+ * JSON テーブルのスキーマを、照合に使う形にする
+ *
+ * 型付きのカラムの並び、payload のカラム名、Shredding するキーの並びを含める。
+ * ワーカーが受け取る `createJsonTable` の依頼と、高レベル API が持つ `JsonSchema` の
+ * どちらからも同じ形を作れるよう、1 つの実装にまとめる。キーの順序も、照合に使う
+ * 文字列表現を等しくするために固定する。
+ */
+function jsonSchemaDefinitionPartsOf(
+  columns: readonly JsonColumnDefinition[],
+  payload: string,
+  shredded: readonly string[],
+): Readonly<Record<string, unknown>> {
+  // 種別も含める。ワーカーの createTable の依頼と、高レベル API の JsonSchema から
+  // 組み立てた定義が、同じ文字列表現になるようにするためである
+  return { type: "createJsonTable", columns, payload, shredded };
+}
+
+/** JSON テーブルのスキーマを、照合に使う文字列表現にする */
+function jsonSchemaDefinitionOfColumns(
+  columns: readonly JsonColumnDefinition[],
+  payload: string,
+  shredded: readonly string[],
+): string {
+  return JSON.stringify(jsonSchemaDefinitionPartsOf(columns, payload, shredded));
+}
+
+/**
+ * JsonSchema から、JSON テーブルのスキーマの照合に使う文字列表現にする
+ *
+ * 高レベル API が持つスキーマと、ワーカーが受け取る `createJsonTable` の依頼が、
+ * 同じ文字列表現になるようにする。partition spec は含めない。
+ */
+export function jsonTableSchemaDefinitionOf(schema: JsonSchema): string {
+  const columns = jsonColumnsOf(schema);
+  return jsonSchemaDefinitionOfColumns(
+    columns,
+    schema.payload,
+    jsonShreddedKeysOf(schema, columns),
+  );
+}
+
+/**
  * テーブル種別とスキーマの照合に使う値。カラムの順序も定義の一部である
  *
  * partition spec は含めない。スキーマの不一致と partition spec の不一致を区別して
@@ -173,12 +216,7 @@ function tableSchemaDefinitionPartsOf(
         type: request.type,
         fields: request.fields,
       }
-    : {
-        type: request.type,
-        columns: request.columns,
-        payload: request.payload,
-        shredded: request.shredded,
-      };
+    : jsonSchemaDefinitionPartsOf(request.columns, request.payload, request.shredded);
 }
 
 /** テーブル種別とスキーマの照合に使う文字列表現。partition spec は含めない */
@@ -461,7 +499,11 @@ export interface ErrorResponse {
   readonly type: "error";
   readonly id: number;
   readonly message: string;
-  readonly code?: "retentionConflict" | "schemaMismatch" | "partitionSpecMismatch";
+  readonly code?:
+    | "retentionConflict"
+    | "schemaMismatch"
+    | "partitionSpecMismatch"
+    | "tableKindMismatch";
 }
 
 /** 行を保存できずに捨てたことを知らせる通知 */

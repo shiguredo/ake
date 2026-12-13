@@ -13,6 +13,7 @@ export {
   SnapshotAtNotFoundError,
   SnapshotOpenError,
   SnapshotVersionNotFoundError,
+  TableKindMismatchError,
   UnpublishedSegmentsError,
 } from "./iceberg/errors.ts";
 export { UnsupportedFormatError } from "./iceberg/encode.ts";

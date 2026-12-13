@@ -10,6 +10,8 @@ import { runCompositePartitionDemo } from "./composite_partition.ts";
 import type { CompositePartitionRow } from "./composite_partition.ts";
 import { ICEBERG_SCAN, forgetFiles, runQuery } from "./duckdb.ts";
 import type { QueryResult } from "./duckdb.ts";
+import { NO_SHOWN_ERROR, clearedShownErrorOf, shownErrorOf } from "./error_display.ts";
+import type { ErrorSource, ShownError } from "./error_display.ts";
 import { runNullPartitionDemo } from "./null_partition.ts";
 import type { NullPartitionRow } from "./null_partition.ts";
 import { runPartitionEvolutionDemo } from "./partition_evolution.ts";
@@ -301,8 +303,6 @@ let refreshTimer: ReturnType<typeof setInterval> | undefined;
 
 /** 自動で実行している途中のクエリ。実行していない間は undefined */
 let autoQuery: Promise<void> | undefined;
-/** 自動のクエリが最後に表示した失敗の内容。利用者の操作の失敗と区別するために持つ */
-let autoQueryError: string | undefined;
 /** 実行中の定期更新。実行していない間は undefined */
 let refreshOperation: Promise<void> | undefined;
 
@@ -334,6 +334,32 @@ function messageOf(error: unknown): string {
   return errorOf(error).message;
 }
 
+/** 画面に出している失敗と、その発生源 */
+let shownError: ShownError = NO_SHOWN_ERROR;
+
+/** 失敗を画面の状態へ反映し、その発生源を記録する */
+function showError(source: ErrorSource, error: unknown): void {
+  shownError = shownErrorOf(source, messageOf(error));
+  errorMessage.value = shownError.message;
+}
+
+/**
+ * 指定した発生源の失敗を表示していれば消す
+ *
+ * 別の発生源の失敗は消さない。利用者の操作の失敗を、自動のクエリや統計情報の収集の
+ * 成功で消さないためである。
+ */
+function clearShownError(source: ErrorSource): void {
+  shownError = clearedShownErrorOf(shownError, source);
+  errorMessage.value = shownError.message;
+}
+
+/** 発生源によらず、表示している失敗を消す */
+function resetShownError(): void {
+  shownError = NO_SHOWN_ERROR;
+  errorMessage.value = "";
+}
+
 /** 処理の完了を待つ。失敗した場合は、その例外を Error にして返す */
 async function captureError(operation: Promise<void>): Promise<Error | undefined> {
   try {
@@ -348,15 +374,12 @@ async function captureError(operation: Promise<void>): Promise<Error | undefined
 async function run(operation: () => Promise<void>): Promise<void> {
   runningOperations += 1;
   busy.value = true;
-  errorMessage.value = "";
-  // 利用者の操作の失敗を、後から自動のクエリの成功で消さないよう、表示を消した時点で
-  // 自動のクエリの失敗の記録も捨てる
-  autoQueryError = undefined;
+  resetShownError();
   notice.value = "";
   try {
     await operation();
   } catch (error) {
-    errorMessage.value = messageOf(error);
+    showError("operation", error);
   } finally {
     // 操作が重なった場合は、すべて終わるまでボタンを押せないままにする
     runningOperations -= 1;
@@ -489,13 +512,9 @@ async function rerunActiveQuery(): Promise<void> {
     await queryCommitted(activeQuery.value);
     // 削除の途中などで一度失敗しても、次のクエリが成功したら失敗の表示を消す。
     // 利用者の操作が設定した失敗は、自動のクエリの成功で消さない
-    if (errorMessage.value !== "" && errorMessage.value === autoQueryError) {
-      errorMessage.value = "";
-    }
-    autoQueryError = undefined;
+    clearShownError("autoQuery");
   } catch (error) {
-    autoQueryError = messageOf(error);
-    errorMessage.value = autoQueryError;
+    showError("autoQuery", error);
   } finally {
     autoQuery = undefined;
   }
@@ -582,8 +601,11 @@ async function collect(): Promise<void> {
         }
       }
     }
+    // 前の周期の失敗は、この周期で取得できた時点で解消している
+    clearShownError("collect");
   } catch (error) {
-    errorMessage.value = messageOf(error);
+    // 取得できなかったことを自動のクエリの失敗と取り違えないよう、発生源を記録する
+    showError("collect", error);
   }
 }
 
@@ -648,12 +670,12 @@ export async function runStringIdentityDemoOnce(): Promise<void> {
     return;
   }
   stringIdentityRunning.value = true;
-  errorMessage.value = "";
+  resetShownError();
   notice.value = "";
   try {
     stringIdentityRows.value = await runStringIdentityDemo();
   } catch (error) {
-    errorMessage.value = messageOf(error);
+    showError("operation", error);
   } finally {
     stringIdentityRunning.value = false;
   }
@@ -671,12 +693,12 @@ export async function runCompositePartitionDemoOnce(): Promise<void> {
     return;
   }
   compositePartitionRunning.value = true;
-  errorMessage.value = "";
+  resetShownError();
   notice.value = "";
   try {
     compositePartitionRows.value = await runCompositePartitionDemo();
   } catch (error) {
-    errorMessage.value = messageOf(error);
+    showError("operation", error);
   } finally {
     compositePartitionRunning.value = false;
   }
@@ -694,12 +716,12 @@ export async function runPartitionEvolutionDemoOnce(): Promise<void> {
     return;
   }
   partitionEvolutionRunning.value = true;
-  errorMessage.value = "";
+  resetShownError();
   notice.value = "";
   try {
     partitionEvolutionRows.value = await runPartitionEvolutionDemo();
   } catch (error) {
-    errorMessage.value = messageOf(error);
+    showError("operation", error);
   } finally {
     partitionEvolutionRunning.value = false;
   }
@@ -717,12 +739,12 @@ export async function runNullPartitionDemoOnce(): Promise<void> {
     return;
   }
   nullPartitionRunning.value = true;
-  errorMessage.value = "";
+  resetShownError();
   notice.value = "";
   try {
     nullPartitionRows.value = await runNullPartitionDemo();
   } catch (error) {
-    errorMessage.value = messageOf(error);
+    showError("operation", error);
   } finally {
     nullPartitionRunning.value = false;
   }
@@ -731,7 +753,7 @@ export async function runNullPartitionDemoOnce(): Promise<void> {
 /** ストアを開く */
 export function openStore(): Promise<void> {
   return serializeStoreOperation(async () => {
-    errorMessage.value = "";
+    resetShownError();
     // 開けなかった理由は openStoreNow が画面の状態へ反映する
     await openStoreNow();
   });
@@ -771,7 +793,7 @@ async function openStoreNow(): Promise<void> {
     storeStatus.value = "ready";
   } catch (error) {
     storeStatus.value = "failed";
-    errorMessage.value = messageOf(error);
+    showError("operation", error);
     if (opened !== undefined) {
       try {
         // ロックを解放する前に閉じる。開いたまま解放すると、エンジンが動いている間に

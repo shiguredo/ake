@@ -168,6 +168,35 @@ export function isStorePartitionSpecMismatchError(error: unknown): boolean {
   return error instanceof Error && error.name === PARTITION_SPEC_MISMATCH_ERROR_NAME;
 }
 
+/** 同じ名前を、別の種別のテーブルとして登録しようとしたことを示すエラー名 */
+const TABLE_KIND_MISMATCH_ERROR_NAME = "StoreTableKindMismatchError";
+
+/**
+ * 同じ名前を、スカラーカラムのテーブルと JSON テーブルの別の種別で登録しようとした
+ * ことを示すエラーを作る
+ *
+ * このタブがすでに取得しているテーブルと種別が違う場合と、共有しているエンジンに別の
+ * 種別の登録がある場合に使う。高レベル API は、これをカタログやエンジンの登録との
+ * 種別の不一致として同じエラーに変換する。
+ */
+function tableKindMismatchError(name: string): Error {
+  return storeTableKindMismatchError(`table kind does not match the existing table: name=${name}`);
+}
+
+/** 種別の不一致を示すエラーを、ワーカーが返したメッセージから作る */
+function storeTableKindMismatchError(message: string): Error {
+  const error = new Error(message);
+  error.name = TABLE_KIND_MISMATCH_ERROR_NAME;
+  return error;
+}
+
+/**
+ * エラーが、同じ名前を別の種別のテーブルとして登録しようとしたことを表すかどうかを返す
+ */
+export function isStoreTableKindMismatchError(error: unknown): boolean {
+  return error instanceof Error && error.name === TABLE_KIND_MISMATCH_ERROR_NAME;
+}
+
 export interface StoreOptions {
   /** OPFS の直下に作る、ストアのディレクトリの名前 */
   readonly directory: string;
@@ -751,8 +780,10 @@ export class Store {
     const definition = tableDefinitionOf(request);
     const existing = this.#tables.get(name);
     if (existing !== undefined) {
+      // 同じ名前を別の種別のテーブルとして取得しようとしている場合は、定義の衝突とは
+      // 区別して、呼び出し側が判別できるエラーにする
       if (existing.type !== "table") {
-        throw tableDefinitionConflict(name);
+        throw tableKindMismatchError(name);
       }
       if (existing.definition === definition) {
         if (!this.#staleTables.delete(name)) {
@@ -1025,15 +1056,12 @@ export class Store {
       partition,
     } as const;
     const definition = tableDefinitionOf(request);
-    const existing = this.#registeredTable(name, definition);
-    if (existing !== undefined) {
-      if (existing.type !== "jsonTable") {
-        throw tableDefinitionConflict(name);
-      }
+    const existing = this.#registeredTable(name, definition, "jsonTable");
+    if (existing?.type === "jsonTable") {
       return existing.table;
     }
     await this.#registerTable(request);
-    const registered = this.#registeredTable(name, definition);
+    const registered = this.#registeredTable(name, definition, "jsonTable");
     if (registered?.type === "jsonTable") {
       return registered.table;
     }
@@ -1052,10 +1080,24 @@ export class Store {
     return table;
   }
 
-  /** すでに取得したテーブルでも、異なる定義で使わせない */
-  #registeredTable(name: string, definition: string): RegisteredTable | undefined {
+  /**
+   * すでに取得したテーブルでも、別の種別や異なる定義で使わせない
+   *
+   * 種別が違う場合は、スキーマや partition spec の不一致とは区別できるエラーにする。
+   */
+  #registeredTable(
+    name: string,
+    definition: string,
+    kind: RegisteredTable["type"],
+  ): RegisteredTable | undefined {
     const existing = this.#tables.get(name);
-    if (existing !== undefined && existing.definition !== definition) {
+    if (existing === undefined) {
+      return undefined;
+    }
+    if (existing.type !== kind) {
+      throw tableKindMismatchError(name);
+    }
+    if (existing.definition !== definition) {
       throw tableDefinitionConflict(name);
     }
     return existing;
@@ -1538,6 +1580,8 @@ export class Store {
       pending.reject(schemaMismatchError(response.message));
     } else if (response.code === "partitionSpecMismatch") {
       pending.reject(partitionSpecMismatchError(response.message));
+    } else if (response.code === "tableKindMismatch") {
+      pending.reject(storeTableKindMismatchError(response.message));
     } else {
       pending.reject(new Error(response.message));
     }

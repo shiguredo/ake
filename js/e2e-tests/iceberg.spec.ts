@@ -955,9 +955,101 @@ test("Iceberg の仮想 FS 読み取りを一通り検証する", async ({ page,
     `スキーマと partition spec を同時に変えたときに、スキーマの不一致が優先されていない: ${JSON.stringify(jsonRegistrationMismatch.details)}`,
   );
   assert.equal(
+    jsonRegistrationMismatch.details["payloadMismatch"],
+    "SchemaMismatchError",
+    `commit 前の JSON テーブルの payload の変更が SchemaMismatchError になっていない: ${JSON.stringify(jsonRegistrationMismatch.details)}`,
+  );
+  assert.equal(
+    jsonRegistrationMismatch.details["shreddedMismatch"],
+    "SchemaMismatchError",
+    `commit 前の JSON テーブルの Shredding の変更が SchemaMismatchError になっていない: ${JSON.stringify(jsonRegistrationMismatch.details)}`,
+  );
+  assert.equal(
     jsonRegistrationMismatch.details["count"],
     2,
     `拒否の後に正しい登録で commit と read ができていない: ${JSON.stringify(jsonRegistrationMismatch.details)}`,
+  );
+
+  // __proto__ と同名のカラムも、行の組み立てで自身のプロパティになる
+  const prototypeColumn = scenarioOf(results, "prototype_column");
+  assertSucceeded(prototypeColumn);
+  assert.equal(prototypeColumn.details["count"], 2);
+  assert.equal(
+    prototypeColumn.details["normalPrototype"],
+    true,
+    `行のプロトタイプが差し替えられている: ${JSON.stringify(prototypeColumn.details)}`,
+  );
+  assert.deepEqual(
+    prototypeColumn.details["ownProtos"],
+    [true, true],
+    `__proto__ が自身のプロパティになっていない: ${JSON.stringify(prototypeColumn.details)}`,
+  );
+  assert.deepEqual(
+    prototypeColumn.details["protoValues"],
+    ["first", "second"],
+    `__proto__ の値が読めていない: ${JSON.stringify(prototypeColumn.details)}`,
+  );
+  // スプレッド、Object.keys、JSON 化でも、__proto__ のカラムは失われない
+  assert.deepEqual(
+    prototypeColumn.details["keys"],
+    [
+      ["id", "__proto__", "toString", "constructor"],
+      ["id", "__proto__", "toString", "constructor"],
+    ],
+    `Object.keys に __proto__ が出ていない: ${JSON.stringify(prototypeColumn.details)}`,
+  );
+  assert.deepEqual(
+    prototypeColumn.details["spreadProtos"],
+    ["first", "second"],
+    `スプレッドで __proto__ が失われている: ${JSON.stringify(prototypeColumn.details)}`,
+  );
+  assert.deepEqual(
+    prototypeColumn.details["jsonProtos"],
+    ["first", "second"],
+    `JSON 化で __proto__ が失われている: ${JSON.stringify(prototypeColumn.details)}`,
+  );
+
+  // 同じ名前を別の種別で登録しようとすると、型付きのエラーになり、エンジンは変わらない
+  const tableKind = scenarioOf(results, "table_kind_mismatch");
+  assertSucceeded(tableKind);
+  assert.equal(
+    tableKind.details["scalarThenJson"],
+    "TableKindMismatchError",
+    `スカラーから JSON への登録が TableKindMismatchError になっていない: ${JSON.stringify(tableKind.details)}`,
+  );
+  assert.equal(
+    tableKind.details["jsonThenScalar"],
+    "TableKindMismatchError",
+    `JSON からスカラーへの登録が TableKindMismatchError になっていない: ${JSON.stringify(tableKind.details)}`,
+  );
+  assert.equal(
+    tableKind.details["scalarCount"],
+    1,
+    `種別の衝突を拒否した後に、スカラーカラムのテーブルを読めない: ${JSON.stringify(tableKind.details)}`,
+  );
+  assert.equal(
+    tableKind.details["jsonCount"],
+    1,
+    `種別の衝突を拒否した後に、JSON テーブルを読めない: ${JSON.stringify(tableKind.details)}`,
+  );
+
+  // 低レベル Store でも、同じタブの種別の衝突は型付きのエラーになる
+  const storeTableKind = scenarioOf(results, "store_table_kind_mismatch");
+  assertSucceeded(storeTableKind);
+  assert.equal(
+    storeTableKind.details["errorName"],
+    "StoreTableKindMismatchError",
+    `低レベル Store の種別の衝突が StoreTableKindMismatchError になっていない: ${JSON.stringify(storeTableKind.details)}`,
+  );
+  assert.equal(
+    storeTableKind.details["typed"],
+    true,
+    `低レベル Store の種別の衝突を判別できない: ${JSON.stringify(storeTableKind.details)}`,
+  );
+  assert.equal(
+    storeTableKind.details["committed"],
+    true,
+    `種別の衝突を拒否した後に、同じ種別で commit できていない: ${JSON.stringify(storeTableKind.details)}`,
   );
 
   // 保持期間が時間 transform の幅より短いテーブルは、公開 API が拒否する
@@ -2061,6 +2153,118 @@ test("タブをまたいだ初回登録で JSON テーブルのスキーマが�
       .evaluate(() => window.icebergExperiment.closeIcebergUnregistered())
       .catch(() => {});
     await page.evaluate(() => window.icebergExperiment.closeIcebergJsonShared()).catch(() => {});
+    await second.close();
+  }
+});
+
+test("タブをまたいで同じ名前を JSON とスカラーで登録すると、エンジンを変更せずに TableKindMismatchError になる", async ({
+  page,
+}) => {
+  // タブ A が JSON テーブルを登録し、commit しない間、タブ B が同じ名前をスカラーカラムの
+  // テーブルとして登録しようとする。タブ B の低レベル Store の登録もカタログのレコードも
+  // 無いため、種別の違いは共有しているエンジンの登録との比較でだけ分かる。ワーカーが種別の
+  // 衝突を返し、高レベル API が TableKindMismatchError にすることを確かめる
+  const directory = `iceberg-kind-json-${crypto.randomUUID()}`;
+  await page.goto("/iceberg.html");
+  await page.waitForFunction(() => typeof window.icebergExperiment === "object");
+  const second = await page.context().newPage();
+  try {
+    await second.goto("/iceberg.html");
+    await second.waitForFunction(() => typeof window.icebergExperiment === "object");
+    await page.evaluate((name) => window.icebergExperiment.openIcebergJsonShared(name), directory);
+    await second.evaluate(
+      (name) => window.icebergExperiment.openIcebergUnregistered(name),
+      directory,
+    );
+    assert.equal(
+      await second.evaluate(() =>
+        window.icebergExperiment.registerScalarJsonTableIcebergUnregistered(),
+      ),
+      "TableKindMismatchError",
+      "エンジンに JSON テーブルとして登録されている名前のスカラー登録が TableKindMismatchError になっていない",
+    );
+    // 拒否の後もエンジンの登録が JSON テーブルのままであることを、同じスキーマの登録が
+    // 成功することで確かめる
+    assert.equal(
+      await second.evaluate(() => window.icebergExperiment.registerJsonIcebergUnregistered()),
+      "registered",
+      "種別の衝突を拒否した後に、共有しているエンジンの JSON テーブルの登録が変わっている",
+    );
+    // 登録し直した JSON テーブルへ行を追加して公開し、読めることを確かめる
+    await second.evaluate(() =>
+      window.icebergExperiment.appendJsonIcebergUnregistered(
+        '{"time":"2026-12-01T00:00:00Z","ts":1796083200000,"status":200}',
+      ),
+    );
+    assert.equal(
+      await second.evaluate(() => window.icebergExperiment.commitJsonIcebergUnregistered()),
+      1,
+      "種別の衝突を拒否した後に、JSON テーブルを commit できていない",
+    );
+    assert.deepEqual(
+      await second.evaluate(() => window.icebergExperiment.readJsonIcebergUnregistered()),
+      [{ time: "2026-12-01T00:00:00Z", ts: 1_796_083_200_000, status: 200 }],
+      "種別の衝突を拒否した後に、公開した JSON の行を読めない",
+    );
+  } finally {
+    await second
+      .evaluate(() => window.icebergExperiment.closeIcebergUnregistered())
+      .catch(() => {});
+    await page.evaluate(() => window.icebergExperiment.closeIcebergJsonShared()).catch(() => {});
+    await second.close();
+  }
+});
+
+test("タブをまたいで同じ名前をスカラーと JSON で登録すると、エンジンを変更せずに TableKindMismatchError になる", async ({
+  page,
+}) => {
+  // タブ A がスカラーカラムのテーブルを登録し、commit しない間、タブ B が同じ名前を
+  // JSON テーブルとして登録しようとする。逆向きの登録でも、種別の衝突を同じ型付きの
+  // エラーとして伝え、エンジンの登録を変更しないことを確かめる
+  const directory = `iceberg-kind-scalar-${crypto.randomUUID()}`;
+  await page.goto("/iceberg.html");
+  await page.waitForFunction(() => typeof window.icebergExperiment === "object");
+  const second = await page.context().newPage();
+  try {
+    await second.goto("/iceberg.html");
+    await second.waitForFunction(() => typeof window.icebergExperiment === "object");
+    await page.evaluate((name) => window.icebergExperiment.openIcebergShared(name), directory);
+    await page.evaluate(() => {
+      window.icebergExperiment.appendIcebergShared();
+    });
+    await second.evaluate(
+      (name) => window.icebergExperiment.openIcebergUnregistered(name),
+      directory,
+    );
+    assert.equal(
+      await second.evaluate(() =>
+        window.icebergExperiment.registerJsonBasicTableIcebergUnregistered(),
+      ),
+      "TableKindMismatchError",
+      "エンジンにスカラーカラムのテーブルとして登録されている名前の JSON 登録が TableKindMismatchError になっていない",
+    );
+    // 拒否の後もエンジンの登録がスカラーカラムのテーブルのままであることを、同じスキーマの
+    // 登録が成功し、タブ A が追加した行を commit して読めることで確かめる
+    assert.equal(
+      await second.evaluate(() => window.icebergExperiment.registerBasicIcebergUnregistered()),
+      "registered",
+      "種別の衝突を拒否した後に、共有しているエンジンのスカラーカラムの登録が変わっている",
+    );
+    assert.equal(
+      await second.evaluate(() => window.icebergExperiment.commitIcebergUnregistered()),
+      1,
+      "種別の衝突を拒否した後に、スカラーカラムのテーブルを commit できていない",
+    );
+    assert.equal(
+      await page.evaluate(() => window.icebergExperiment.readIcebergShared()),
+      1,
+      "種別の衝突を拒否した後に、先に登録したタブから行を読めない",
+    );
+  } finally {
+    await second
+      .evaluate(() => window.icebergExperiment.closeIcebergUnregistered())
+      .catch(() => {});
+    await page.evaluate(() => window.icebergExperiment.closeIcebergShared()).catch(() => {});
     await second.close();
   }
 });
