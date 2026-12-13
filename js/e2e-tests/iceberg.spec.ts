@@ -912,6 +912,22 @@ test("Iceberg の仮想 FS 読み取りを一通り検証する", async ({ page,
   assert.equal(emptySchema.details["dataFiles"], 1);
   assert.ok(Number(emptySchema.details["schemaCount"]) >= 2, "スキーマの履歴が増えていない");
 
+  // データファイルが 0 件の版に、commit せずに追記してからスキーマを広げても、旧スキーマの
+  // ファイルを新しいスキーマの metadata.json に載せない
+  const unpublishedSchema = scenarioOf(results, "unpublished_schema_evolution");
+  assertSucceeded(unpublishedSchema);
+  assert.equal(unpublishedSchema.details["commitError"], "");
+  assert.equal(unpublishedSchema.details["emptyRows"], 0);
+  // スキーマの変更と追記は、1 つの版にまとまる
+  assert.equal(unpublishedSchema.details["extendedAfterEmpty"], 1);
+  assert.equal(unpublishedSchema.details["count"], 2);
+  assert.deepEqual(unpublishedSchema.details["ids"], [2, 3]);
+  assert.equal(unpublishedSchema.details["dataFiles"], 1);
+  // 新しく追加したカラムは、書き直した行では NULL になる
+  assert.deepEqual(unpublishedSchema.details["notes"], [undefined, undefined]);
+  assert.equal(unpublishedSchema.details["duckCount"], 2);
+  assert.ok(Number(unpublishedSchema.details["schemaCount"]) >= 2, "スキーマの履歴が増えていない");
+
   // JSON テーブルのパーティションも、エンジンと metadata の両方へ day で渡る
   const jsonPartition = scenarioOf(results, "json_partition");
   assertSucceeded(jsonPartition);
@@ -1352,6 +1368,118 @@ test("別のタブがカラム追加後にそのカラムで spec を公開し�
     assert.equal(state["defaultSpecId"], 0);
     assert.equal(state["specCount"], 2);
     assert.equal(await second.evaluate(() => window.icebergExperiment.readIcebergShared()), 1);
+  } finally {
+    await second.evaluate(() => window.icebergExperiment.closeIcebergShared()).catch(() => {});
+    await page.evaluate(() => window.icebergExperiment.closeIcebergShared()).catch(() => {});
+    await second.close();
+  }
+});
+
+test("別のタブがスキーマを広げて公開しても、こちらの未公開セグメントを旧スキーマで公開しない", async ({
+  page,
+}) => {
+  // 2 つ目のタブが旧スキーマで書いたセグメントは、まだカタログへ公開されていない。
+  // 1 つ目のタブがスキーマを広げて公開するとき、そのセグメントも新しいスキーマで
+  // 書き直さないと、旧スキーマの Parquet が新しいスキーマの metadata.json に載り、
+  // Ake の read() がカラムを見つけられずに失敗する
+  const directory = `iceberg-unpublished-schema-${crypto.randomUUID()}`;
+  await page.goto("/iceberg.html");
+  await page.waitForFunction(() => typeof window.icebergExperiment === "object");
+
+  const second = await page.context().newPage();
+  try {
+    await second.goto("/iceberg.html");
+    await second.waitForFunction(() => typeof window.icebergExperiment === "object");
+    // 1 つ目のタブが最初の版を公開する
+    await page.evaluate((name) => window.icebergExperiment.openIcebergShared(name), directory);
+    await page.evaluate(() => {
+      window.icebergExperiment.appendIcebergShared();
+    });
+    assert.equal(await page.evaluate(() => window.icebergExperiment.commitIcebergShared()), 1);
+
+    // 2 つ目のタブは旧スキーマのまま、commit せずに追記する。追記はすぐにワーカーへ送る
+    await second.evaluate((name) => window.icebergExperiment.openIcebergShared(name), directory);
+    await second.evaluate(() => {
+      window.icebergExperiment.appendIcebergShared();
+    });
+    // カタログの行数はまだ 1 行である。追記した行は公開されていない
+    assert.equal(await second.evaluate(() => window.icebergExperiment.readIcebergShared()), 1);
+
+    // 1 つ目のタブがカラムを追加して公開する。2 つ目のタブの未公開セグメントも、
+    // この commit で新しいスキーマに書き直して公開する
+    await page.evaluate(() => window.icebergExperiment.extendIcebergSharedSchema());
+    assert.equal(await page.evaluate(() => window.icebergExperiment.commitIcebergShared()), 2);
+
+    // 2 つ目のタブは、取り込んだスキーマで新しい版を作らずに commit できる
+    assert.equal(await second.evaluate(() => window.icebergExperiment.commitIcebergShared()), 2);
+    // 追加したカラムを含めて、どちらのタブからもすべての行を読める
+    assert.equal(await second.evaluate(() => window.icebergExperiment.readIcebergShared()), 2);
+    assert.equal(await page.evaluate(() => window.icebergExperiment.readIcebergShared()), 2);
+    const state = await second.evaluate(() => window.icebergExperiment.icebergSpecState());
+    const { dataPaths } = state;
+    assert.ok(Array.isArray(dataPaths), "dataPaths が配列ではない");
+    // 書き直したファイルと、カラム追加で書き直したファイルの 2 つになる
+    assert.equal(dataPaths.length, 2);
+  } finally {
+    await second.evaluate(() => window.icebergExperiment.closeIcebergShared()).catch(() => {});
+    await page.evaluate(() => window.icebergExperiment.closeIcebergShared()).catch(() => {});
+    await second.close();
+  }
+});
+
+test("別のタブが spec を変えて公開した後も、同じタブでテーブルを登録し直せる", async ({ page }) => {
+  // 履歴を取り込んでも低レベル Store のテーブル登録が古いままだと、同じ定義で table() を
+  // 呼び直したときに tableDefinitionConflict か PartitionSpecMismatchError になる
+  const directory = `iceberg-spec-reregister-${crypto.randomUUID()}`;
+  await page.goto("/iceberg.html");
+  await page.waitForFunction(() => typeof window.icebergExperiment === "object");
+
+  const second = await page.context().newPage();
+  try {
+    await second.goto("/iceberg.html");
+    await second.waitForFunction(() => typeof window.icebergExperiment === "object");
+    await page.evaluate((name) => window.icebergExperiment.openIcebergShared(name), directory);
+    await second.evaluate((name) => window.icebergExperiment.openIcebergShared(name), directory);
+
+    // 1 つ目のタブが最初の版を公開する
+    await page.evaluate(() => {
+      window.icebergExperiment.appendIcebergShared();
+    });
+    assert.equal(await page.evaluate(() => window.icebergExperiment.commitIcebergShared()), 1);
+    // 1 つ目のタブが spec を identity へ変えて公開する
+    assert.equal(
+      await page.evaluate(() =>
+        window.icebergExperiment.alterIcebergShared({ column: "name", transform: "identity" }),
+      ),
+      1,
+    );
+    await page.evaluate(() => {
+      window.icebergExperiment.appendIcebergShared();
+    });
+    assert.equal(await page.evaluate(() => window.icebergExperiment.commitIcebergShared()), 2);
+
+    // 2 つ目のタブは、commit でカタログの履歴を取り込む
+    assert.equal(await second.evaluate(() => window.icebergExperiment.commitIcebergShared()), 2);
+    // 取り込んだ履歴の現在の spec で、同じタブのテーブルを登録し直せる
+    const registrationError = await second.evaluate(async () => {
+      try {
+        await window.icebergExperiment.registerIcebergShared({
+          column: "name",
+          transform: "identity",
+        });
+        return "";
+      } catch (error) {
+        return error instanceof Error ? error.name : String(error);
+      }
+    });
+    assert.equal(registrationError, "");
+    // 登録し直した後も追記して公開でき、両方のタブから読める
+    await second.evaluate(() => {
+      window.icebergExperiment.appendIcebergShared();
+    });
+    assert.equal(await second.evaluate(() => window.icebergExperiment.commitIcebergShared()), 3);
+    assert.equal(await second.evaluate(() => window.icebergExperiment.readIcebergShared()), 3);
+    assert.equal(await page.evaluate(() => window.icebergExperiment.readIcebergShared()), 3);
   } finally {
     await second.evaluate(() => window.icebergExperiment.closeIcebergShared()).catch(() => {});
     await page.evaluate(() => window.icebergExperiment.closeIcebergShared()).catch(() => {});

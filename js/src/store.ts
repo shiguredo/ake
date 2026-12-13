@@ -415,6 +415,8 @@ export class Store {
   readonly #batchRows: { rows: number };
   readonly #batchRowsFixed: boolean;
   readonly #tables = new Map<string, RegisteredTable>();
+  /** カタログから取り込んだ定義に合わせ直したが、Table が古い定義のままのテーブル */
+  readonly #staleTables = new Set<string>();
   readonly #pending = new Map<number, PendingRequest>();
   readonly #flushTimer: ReturnType<typeof setInterval>;
   #nextRequestId = 0;
@@ -673,7 +675,32 @@ export class Store {
         throw tableDefinitionConflict(name);
       }
       if (existing.definition === definition) {
-        return existing.table;
+        if (!this.#staleTables.delete(name)) {
+          return existing.table;
+        }
+        // カタログから取り込んだスキーマや spec に合わせ直したテーブルは、Table だけが
+        // 古い定義のままである。呼び出し側が渡した既定値で作り直す
+        const refreshed = new Table<TableSchema>(
+          name,
+          fields,
+          defaults,
+          () => this.#batchRows.rows,
+          (...arguments_) => {
+            this.#append(...arguments_);
+          },
+          () => {
+            this.#ensureOpen();
+          },
+        );
+        this.#tables.set(name, {
+          type: "table",
+          definition,
+          fields,
+          partition: currentPartition,
+          table: refreshed,
+        });
+        this.#updateBatchRows();
+        return refreshed;
       }
       // 末尾へのカラム追加は、ワーカーがエンジンのスキーマを広げる
       if (!fieldsExtend(existing.fields, fields)) {
@@ -707,6 +734,7 @@ export class Store {
         partition: currentPartition,
         table,
       });
+      this.#staleTables.delete(name);
       this.#updateBatchRows();
       return table;
     }
@@ -735,8 +763,56 @@ export class Store {
       partition: currentPartition,
       table,
     });
+    this.#staleTables.delete(name);
     this.#updateBatchRows();
     return table;
+  }
+
+  /**
+   * テーブルの登録を、カタログから取り込んだスキーマと partition spec の履歴に合わせ直す
+   *
+   * エンジンはタブ間で共有される。別のタブがスキーマや spec を変えて公開すると、エンジンと
+   * ワーカーの登録は新しいが、このタブの登録は古い。古い定義のままにすると、同じ定義で
+   * `table()` を呼び直したときに `tableDefinitionConflict` になる。エンジンの履歴は
+   * 変わっていないため、ワーカーへは依頼せず、このタブの登録だけを置き換える。
+   *
+   * `Table` は呼び出し側が渡す既定値で作り直す必要があるため、ここでは古い `Table` を
+   * 残し、次の `table()` で作り直す対象として記録する。
+   *
+   * @internal 高レベル API の実装でだけ使う
+   */
+  synchronizeTable(
+    name: string,
+    fields: readonly FieldDefinition[],
+    partitions: readonly (readonly PartitionDefinition[])[],
+    defaultSpecId: number,
+  ): void {
+    this.#ensureOpen();
+    const existing = this.#tables.get(name);
+    if (existing === undefined || existing.type !== "table") {
+      return;
+    }
+    const partition = partitions[defaultSpecId];
+    if (partition === undefined) {
+      throw new RangeError(
+        `invalid partition spec id: table=${name}, specId=${defaultSpecId}, history=${partitions.length}`,
+      );
+    }
+    this.#tables.set(name, {
+      type: "table",
+      definition: tableDefinitionOf({
+        type: "createTable",
+        name,
+        fields,
+        partition,
+        partitions,
+        defaultSpecId,
+      }),
+      fields,
+      partition,
+      table: existing.table,
+    });
+    this.#staleTables.add(name);
   }
 
   /**
@@ -944,13 +1020,16 @@ export class Store {
    *
    * スキーマは末尾へのカラム追加でなければならない。元のセグメントは、カタログを
    * 新しいスナップショットへ切り替えた後に finalize で削除する。
+   *
+   * `lineage` を省略した場合は行リネージを引き継がない。まだカタログへ公開していない
+   * セグメントは行 ID を持たないため、書き直すときは省略する。
    */
   async rewriteSegments(
     table: string,
     paths: readonly string[],
     fields: readonly FieldDefinition[],
     defaults: ColumnDefaults,
-    lineage: Readonly<Record<string, readonly [string, string]>>,
+    lineage?: Readonly<Record<string, readonly [string, string]>>,
   ): Promise<CompactionResult> {
     this.#ensureOpen();
     const value = await this.#request({
@@ -959,7 +1038,7 @@ export class Store {
       paths,
       fields,
       defaults: wireDefaultsOf(fields, defaults),
-      lineage,
+      ...(lineage === undefined ? {} : { lineage }),
     });
     if (value.kind !== "compacted") {
       throw new Error(`unexpected response: expected compacted, actual=${value.kind}`);

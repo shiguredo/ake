@@ -396,13 +396,16 @@ export class EngineRunner {
    *
    * スキーマは末尾へのカラム追加でなければならない。追加したカラムは NULL で埋める。
    * 元のセグメントは、カタログを新しいスナップショットへ切り替えた後に finalize で削除する。
+   *
+   * `lineage` を省略した場合は行リネージを引き継がない。まだカタログへ公開していない
+   * セグメントは行 ID を持たないため、書き直すときは省略する。
    */
   async rewriteSegments(
     table: string,
     paths: readonly string[],
     fields: readonly FieldDefinition[],
     defaults: Readonly<Record<string, string>>,
-    lineage: Readonly<Record<string, readonly [string, string]>>,
+    lineage: Readonly<Record<string, readonly [string, string]>> | undefined,
   ): Promise<CompactionResult> {
     this.#ensureUsable();
     const tableId = this.#tables.get(table);
@@ -427,7 +430,7 @@ export class EngineRunner {
     paths: readonly string[],
     fields: readonly FieldDefinition[],
     defaults: Readonly<Record<string, string>>,
-    lineage: Readonly<Record<string, readonly [string, string]>>,
+    lineage: Readonly<Record<string, readonly [string, string]>> | undefined,
   ): Promise<CompactionResult> {
     this.#ensureUsable();
     if (
@@ -442,7 +445,7 @@ export class EngineRunner {
     const outcome = await promise;
     this.#ensureUsable();
     if (outcome.kind === "compactionCompleted") {
-      return { compacted: 1, replaced: outcome.replaced };
+      return { compacted: 1, replaced: outcome.replaced, path: outcome.path };
     }
     if (outcome.kind === "compactionFailed" && outcome.skipped === undefined) {
       throw new Error("compaction aborted: the input could not be compacted");
@@ -465,7 +468,7 @@ export class EngineRunner {
     const outcome = await promise;
     this.#ensureUsable();
     if (outcome.kind === "compactionCompleted") {
-      return { compacted: 1, replaced: outcome.replaced };
+      return { compacted: 1, replaced: outcome.replaced, path: outcome.path };
     }
     if (outcome.kind === "compactionFailed" && outcome.skipped === undefined) {
       throw new Error("compaction aborted: the input could not be compacted");
@@ -477,18 +480,21 @@ export class EngineRunner {
   async #compact(): Promise<CompactionResult> {
     let compacted = 0;
     let replaced = 0;
+    let path: string | undefined;
     for (;;) {
       this.#ensureUsable();
       if (!this.#engine.isCompacting() && !this.#engine.compact()) {
-        return { compacted, replaced };
+        return { compacted, replaced, ...(path === undefined ? {} : { path }) };
       }
       const { promise, resolve, reject } = Promise.withResolvers<CompactionOutcome>();
       this.#compactionWaiter = { resolve, reject };
       this.#schedule();
       const outcome = await promise;
       if (outcome.kind === "compactionCompleted") {
+        const { replaced: replacedSegments, path: outputPath } = outcome;
         compacted += 1;
-        replaced += outcome.replaced;
+        replaced += replacedSegments;
+        path = outputPath;
       } else if (outcome.kind === "compactionFailed" && outcome.skipped === undefined) {
         throw new Error("compaction aborted: the input could not be compacted");
       }

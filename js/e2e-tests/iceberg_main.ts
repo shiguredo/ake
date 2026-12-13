@@ -1632,18 +1632,6 @@ async function largeRandomScenario(): Promise<Record<string, unknown>> {
 }
 
 /**
- * IcebergStore のコンパクションがカタログと整合するかを確かめるシナリオ
- *
- * 公開済みのセグメントだけをコンパクションし、終わった後にカタログを新しい
- * セグメントへ切り替える。未公開のセグメントがある間はコンパクションを拒否する。
- */
-/**
- * 述語で行を削除し、DuckDB の Iceberg 拡張が削除ベクターを適用するかを確かめる。
- *
- * 削除後に追記しても削除ベクターが引き継がれることと、コンパクション後も
- * 出力の行位置へ削除が引き継がれることを確認する。
- */
-/**
  * 削除ベクターを持つテーブルを再起動し、そのままコンパクションできるかを確かめる
  *
  * 再起動の復旧で読み込んだセグメントは行数を持たない。行数を 0 として扱うと、
@@ -1718,7 +1706,8 @@ async function deletionRestartCompactionScenario(): Promise<Record<string, unkno
 
     return {
       deleted,
-      compacted,
+      // 出力のパスは環境で変わるため、数だけを結果に含める
+      compacted: { compacted: compacted.compacted, replaced: compacted.replaced },
       ids,
       streamedIds,
       deleteFiles,
@@ -1779,6 +1768,12 @@ async function pendingSchemaReadScenario(): Promise<Record<string, unknown>> {
   }
 }
 
+/**
+ * 述語で行を削除し、DuckDB の Iceberg 拡張が削除ベクターを適用するかを確かめる。
+ *
+ * 削除後に追記しても削除ベクターが引き継がれることと、コンパクション後も
+ * 出力の行位置へ削除が引き継がれることを確認する。
+ */
 async function deletionVectorScenario(): Promise<Record<string, unknown>> {
   const directory = newDirectory("deletion-vector");
   const catalogName = catalogNameOf(directory);
@@ -1919,7 +1914,8 @@ async function deletionVectorScenario(): Promise<Record<string, unknown>> {
       afterAppend,
       readAfterAppend,
       streamedIds,
-      compacted,
+      // 出力のパスは環境で変わるため、数だけを結果に含める
+      compacted: { compacted: compacted.compacted, replaced: compacted.replaced },
       afterCompact,
       readAfterCompact,
       readAfterReopen,
@@ -2416,6 +2412,12 @@ async function deletionGcScenario(): Promise<Record<string, unknown>> {
   }
 }
 
+/**
+ * IcebergStore のコンパクションがカタログと整合するかを確かめるシナリオ
+ *
+ * 公開済みのセグメントだけをコンパクションし、終わった後にカタログを新しい
+ * セグメントへ切り替える。未公開のセグメントがある間はコンパクションを拒否する。
+ */
 async function catalogCompactionScenario(): Promise<Record<string, unknown>> {
   const directory = newDirectory("catalog-compaction");
   const catalogName = catalogNameOf(directory);
@@ -2632,7 +2634,7 @@ async function oldLineageCompactionScenario(): Promise<Record<string, unknown>> 
     }
     const compacted = await store.compact();
     return {
-      compacted,
+      compacted: { compacted: compacted.compacted, replaced: compacted.replaced },
       ids: idsOf(await store.read(BASIC_TABLE)),
     };
   } finally {
@@ -4991,6 +4993,106 @@ async function emptySchemaEvolutionScenario(): Promise<Record<string, unknown>> 
 }
 
 /**
+ * 未公開のセグメントがあるテーブルでスキーマを広げても、古いスキーマのファイルを
+ * 公開せずに読めることを確かめる
+ *
+ * データファイルが 0 件の版に追記しただけでは、セグメントは確定済みだが、まだカタログには
+ * 公開されていない。その状態でスキーマを広げると、確定済みのセグメントは旧スキーマの
+ * Parquet のまま残る。commit の前に新しいスキーマで書き直さないと、新しいスキーマの
+ * metadata.json に旧スキーマのファイルが載り、read() がカラムを見つけられずに失敗する。
+ */
+async function unpublishedSchemaEvolutionScenario(): Promise<Record<string, unknown>> {
+  const directory = newDirectory("unpublished-schema");
+  const hourMs = 3_600_000;
+  // 3 時間前のデータを作り、保持期間つきで開き直して、データファイルが 0 件の版を作る
+  const seed = await openIcebergStoreInternal(
+    { directory, autoCommitIntervalMs: 0, autoCompactMinSegments: 0 },
+    { initialWallOffsetMs: -3 * hourMs },
+  );
+  try {
+    const table = await seed.table(BASIC_TABLE, BASIC_SCHEMA);
+    table.append({ id: 1, value: 1, name: "old" });
+  } finally {
+    await seed.close();
+  }
+  const store = await IcebergStore.open({
+    directory,
+    retention: { tableMaxAgeMs: { [BASIC_TABLE]: hourMs } },
+    autoCommitIntervalMs: 0,
+    autoCompactMinSegments: 0,
+    snapshotRetentionCount: 5,
+  });
+  try {
+    await store.table(BASIC_TABLE, BASIC_SCHEMA);
+    // 起動後の猶予を過ぎさせ、コミットで期限切れのデータを最新の版から外す
+    await storeInternalOperations(store).advanceClock(hourMs);
+    await store.commit();
+    const emptyVersion = await currentVersionOf(store, BASIC_TABLE);
+    const emptyRowsOfTable = await store.read(BASIC_TABLE);
+    const emptyRows = emptyRowsOfTable.length;
+
+    // commit せずに追記し、行をワーカーへ送る。スキーマを広げると、開いているセグメントが
+    // 旧スキーマのまま確定する
+    const table = await store.table(BASIC_TABLE, BASIC_SCHEMA);
+    table.append({ id: 2, value: 2, name: "one" });
+    table.append({ id: 3, value: 3, name: "two" });
+    table.flush();
+    await store.table(BASIC_TABLE, EXTENDED_SCHEMA);
+    const commitError = await errorOfOperation(() => store.commit());
+    const extendedVersion = await currentVersionOf(store, BASIC_TABLE);
+
+    // 書き直したファイルは新しいスキーマを持ち、Ake からも DuckDB からも読める
+    const rows = await store.read(BASIC_TABLE);
+    const ids = [...new Set(rows.map((row) => Number(row["id"])))].toSorted(
+      (left, right) => left - right,
+    );
+    let duckCount = -1;
+    let dataFiles = -1;
+    let schemaCount = -1;
+    const snapshot = await store.snapshot();
+    try {
+      const record = snapshot.records.get(BASIC_TABLE);
+      if (record === undefined) {
+        throw new Error("catalog record is missing");
+      }
+      dataFiles = record.dataFiles.length;
+      const { schemaCount: recordedSchemaCount } = schemasOfMetadata(record.metadataBytes);
+      schemaCount = recordedSchemaCount;
+      const built = await buildIcebergTable({
+        directory,
+        table: BASIC_TABLE,
+        schema: EXTENDED_SCHEMA,
+        snapshot,
+        version: record.version,
+      });
+      const [row] = await queryRecord(
+        record,
+        built.dataFiles.map((file) => file.file),
+        "count(*) AS count",
+      );
+      duckCount = readNumber(row, "count");
+    } finally {
+      await snapshot.close();
+    }
+    return {
+      emptyVersion,
+      emptyRows,
+      commitError,
+      extendedAfterEmpty: extendedVersion - emptyVersion,
+      count: rows.length,
+      ids,
+      notes: rows.map((row) => row["note"]),
+      dataFiles,
+      schemaCount,
+      duckCount,
+    };
+  } finally {
+    await store.close();
+    await IcebergStore.destroy(directory);
+  }
+}
+
+/**
  * JSON テーブルのパーティションを、エンジンと metadata の両方へ渡すことを確かめる
  *
  * 省略時は hour であり、day を指定した場合はエンジンも day のウィンドウで書き、
@@ -5185,6 +5287,7 @@ const SCENARIOS: readonly {
   { name: "null_partition", run: nullPartitionScenario },
   { name: "partition_evolution", run: partitionEvolutionScenario },
   { name: "empty_schema_evolution", run: emptySchemaEvolutionScenario },
+  { name: "unpublished_schema_evolution", run: unpublishedSchemaEvolutionScenario },
   { name: "json_partition", run: jsonPartitionScenario },
   { name: "retention_partition_unit", run: retentionPartitionUnitScenario },
   { name: "large_events", run: largeEventsScenario },
@@ -5349,7 +5452,8 @@ interface SharedIcebergState {
   readonly directory: string;
   readonly catalogName: string;
   readonly store: IcebergStore;
-  readonly table: Table<typeof BASIC_SCHEMA>;
+  /** 共有のテーブル。spec を変えた後に登録し直すと置き換わる */
+  table: Table<typeof BASIC_SCHEMA>;
   count: number;
 }
 
@@ -5389,6 +5493,24 @@ function appendIcebergShared(): void {
   const state = sharedIceberg;
   state.count += 1;
   state.table.append({ id: state.count, value: state.count, name: "shared" });
+  // 行をワーカーへすぐに送る。別のタブがスキーマを広げると、このタブの開いている
+  // セグメントがその時点のスキーマで確定するため、追記を確実にエンジンへ届けておく
+  state.table.flush();
+}
+
+/**
+ * 共有の Iceberg ストアのテーブルを、指定した現在の spec で登録し直す
+ *
+ * 別のタブが spec を変えて公開した後、このタブの低レベル Store の登録が古いままだと、
+ * 同じ定義で table() を呼び直したときに tableDefinitionConflict になる。履歴を取り込んだ
+ * 後に登録し直せることを確かめるために使う。
+ */
+async function registerIcebergShared(partition: PartitionSpec): Promise<void> {
+  if (sharedIceberg === undefined) {
+    throw new Error("shared iceberg experiment is not open");
+  }
+  const state = sharedIceberg;
+  state.table = await state.store.table(BASIC_TABLE, BASIC_SCHEMA, { partition });
 }
 
 /** 共有の Iceberg ストアをコミットし、テーブルの新しい版を返す */
@@ -5926,6 +6048,7 @@ declare global {
       appendIcebergShared: () => void;
       commitIcebergShared: () => Promise<number>;
       alterIcebergShared: (partition: PartitionSpec) => Promise<number>;
+      registerIcebergShared: (partition: PartitionSpec) => Promise<void>;
       readIcebergShared: () => Promise<number>;
       extendIcebergSharedSchema: () => Promise<void>;
       deleteIcebergShared: (maxId: number) => Promise<number>;
@@ -5954,6 +6077,7 @@ window.icebergExperiment = {
   appendIcebergShared,
   commitIcebergShared,
   alterIcebergShared,
+  registerIcebergShared,
   readIcebergShared,
   extendIcebergSharedSchema,
   deleteIcebergShared,

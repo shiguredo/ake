@@ -608,11 +608,13 @@ async function tickLowLevel(monotonicMs: number): Promise<void> {
 }
 
 /** 低レベル API でコンパクションする */
-function compactLowLevel(): Promise<{
+async function compactLowLevel(): Promise<{
   readonly compacted: number;
   readonly replaced: number;
 }> {
-  return requireLowLevel().compact();
+  // 出力のパスは環境で変わるため、テストの比較用に数だけを返す
+  const { compacted, replaced } = await requireLowLevel().compact();
+  return { compacted, replaced };
 }
 
 /** 低レベル API のセグメント一覧を返す */
@@ -788,8 +790,10 @@ const api: AkeTestApi = {
     await requireStore().commit();
   },
 
-  compact(): Promise<{ readonly compacted: number; readonly replaced: number }> {
-    return requireStore().compact();
+  async compact(): Promise<{ readonly compacted: number; readonly replaced: number }> {
+    // 出力のパスは環境で変わるため、テストの比較用に数だけを返す
+    const { compacted, replaced } = await requireStore().compact();
+    return { compacted, replaced };
   },
 
   async snapshot(): Promise<SegmentSummary[]> {

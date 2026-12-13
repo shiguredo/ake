@@ -348,17 +348,20 @@ impl Engine {
     ///
     /// スキーマは末尾へのカラム追加でなければならない。追加したカラムは NULL で埋める。
     /// 元のセグメントは、カタログが新しいスナップショットを公開するまで一覧に残す。
+    ///
+    /// `lineage` を省略した場合は行リネージを引き継がず、出力には行リネージのカラムを
+    /// 書かない。まだカタログへ公開していないセグメントを書き直すときに使う。
     #[wasm_bindgen(js_name = rewriteSegments)]
     pub fn rewrite_segments(
         &mut self,
         table: u32,
         paths: Vec<String>,
-        lineage: String,
+        lineage: Option<String>,
     ) -> Result<bool, JsError> {
         let fields = core::mem::take(&mut self.fields);
         let defaults = core::mem::take(&mut self.defaults);
         let schema = ake::parquet::schema::Schema::new(fields).map_err(js_error)?;
-        let lineage = parse_lineage(&lineage)?;
+        let lineage = lineage.as_deref().map(parse_lineage).transpose()?;
         self.engine
             .rewrite_segments_with_schema(TableId::new(table), &paths, schema, lineage, defaults)
             .map_err(js_error)

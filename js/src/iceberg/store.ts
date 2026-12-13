@@ -9,6 +9,9 @@
 // - カタログを更新できなかった場合、そのデータは次に公開するまで snapshot に出てこない
 // - コンパクションは、カタログが参照しているファイルだけで行い、終わった後に
 //   カタログを新しいセグメントへ切り替える
+// - スキーマを広げて公開するときは、まだ公開していないセグメントも新しいスキーマで
+//   書き直してから公開する。古いスキーマの Parquet を新しいスキーマの metadata.json に
+//   載せると、読み取りがカラムを見つけられずに失敗するためである
 //
 // すべての書き込みをこのクラス経由で行うこと。
 
@@ -383,6 +386,24 @@ export function openIcebergStoreInternal(
   return openIcebergStoreWithOptions(options, internal);
 }
 
+/** スキーマを広げる書き直し 1 回分の結果 */
+interface SchemaRewriteResult {
+  /** 書き直す前のカタログのレコード */
+  readonly previousRecords: ReadonlyMap<string, CatalogRecord>;
+  /** 書き直す前の確定済みの一覧 */
+  readonly before: Snapshot;
+  /** 書き直した後の確定済みの一覧 */
+  readonly after: Snapshot;
+  /** カタログのデータファイルを書き直した出力。置き換えたファイルの来歴を引き継ぐ */
+  readonly outputs: readonly SegmentInfo[];
+  /** カタログのデータファイルのうち、書き直して置き換えたもの */
+  readonly replaced: readonly SegmentInfo[];
+  /** 未公開のセグメントを書き直した出力。新しいファイルとして公開する */
+  readonly unpublishedOutputs: readonly SegmentInfo[];
+  /** 未公開のセグメントのうち、書き直して置き換えたもの */
+  readonly replacedUnpublished: readonly SegmentInfo[];
+}
+
 /** カタログが参照するファイルだけを見せるストア */
 export class IcebergStore {
   static {
@@ -409,8 +430,17 @@ export class IcebergStore {
   readonly #tables = new Map<string, RegisteredTable>();
   /** スキーマを広げたが、まだカタログを新しいスキーマにしていないテーブル */
   readonly #pendingSchemaChanges = new Set<string>();
+  /** 別のタブが公開したスキーマを取り込んだが、未公開セグメントをまだ書き直していないテーブル */
+  readonly #pendingSchemaAdoptions = new Set<string>();
   /** partition spec を変えたが、まだカタログを新しい spec にしていないテーブル */
   readonly #pendingPartitionChanges = new Set<string>();
+  /**
+   * 公開したファイルに置き換えたが、まだエンジンの一覧から外せていない未公開セグメントのパス
+   *
+   * 一覧に残したままにすると、どの版も参照していないファイルとして次の commit で再び
+   * 公開され、行が二重になる。一覧から外せるまで、公開の対象から外し続ける。
+   */
+  readonly #supersededSegmentPaths = new Set<string>();
   /** 閉じていない snapshot が保持しているカタログの読み取りロックの解放関数 */
   readonly #snapshotReleases = new Set<() => Promise<void>>();
   /** 自動コミットのタイマー */
@@ -618,6 +648,10 @@ export class IcebergStore {
    * `partition` には時間 transform だけを指定できる。省略した場合は既定の `hour` になる。
    * 値 transform は、VARIANT の payload や型付きのカラムをパーティションのソースに
    * できないため受け付けない。
+   *
+   * 保持期間を指定したストアでは、`partition` の時間 transform のウィンドウの幅が
+   * 保持期間以上でなければならない。時間単位が分かるのはテーブルの登録時であるため、
+   * 短い場合はここで [`RetentionShorterThanPartitionUnitError`] にする。
    */
   async jsonTable(
     name: string,
@@ -676,8 +710,9 @@ export class IcebergStore {
     }
     const current = normalizePartition(partition);
     if (initial.kind !== "scalar") {
-      // JSON テーブルのパーティションは時間 transform だけであるため、カラムの型は要らない
-      validatePartition(current, []);
+      // JSON テーブルのパーティションは変更できない。指定の内容を検証するより先に、
+      // 変更できないことを伝える。値 transform を渡すと、カラムの型が無いことによる
+      // 別のエラーになってしまうためである
       throw new RangeError(`json tables do not support partition evolution: table=${name}`);
     }
     // エンジンはタブ間で共有される。履歴の読み直しからエンジンの変更までを書き込みロックの
@@ -705,41 +740,33 @@ export class IcebergStore {
       // エンジンを変更せずに失敗させる
       await this.#ensureEnginePartitionHistory(name, registered.partitions);
       const previousSpecId = registered.partitions.currentSpecId;
-      // 直前の照合で、エンジンの履歴はこのストアの履歴と一致している。現在の spec が
-      // 同じ指定ならエンジンは現在の spec ID をそのまま返し、履歴に同じ spec があれば
-      // その spec へ切り替え、どちらでもなければ末尾へ追加する。返る ID はここで決まる
-      const currentSpec = registered.partitions.specs[registered.partitions.currentSpecId];
-      const existingSpecId = registered.partitions.specs.findIndex((spec) =>
-        isSamePartitionDefinition(spec, current),
-      );
-      // どちらでもなければ、末尾へ追加した spec の ID が返る
-      let expectedSpecId = registered.partitions.specs.length;
-      if (currentSpec !== undefined && isSamePartitionDefinition(currentSpec, current)) {
-        // 現在の spec と同じ指定なら、エンジンは履歴を増やさずに現在の spec ID を返す
-        expectedSpecId = registered.partitions.currentSpecId;
-      } else if (existingSpecId !== -1) {
-        // 履歴にある spec と同じ指定なら、その spec へ切り替えて ID を返す
-        expectedSpecId = existingSpecId;
-      }
       const specId = await this.#store.alterPartition(name, current);
-      if (specId !== expectedSpecId) {
-        // 事前に決めた ID と食い違うのは、照合の後でエンジンの履歴が変わった場合だけである。
-        // エンジンを変更した後の照合を通常の拒否として扱うと、エンジンへだけ残った spec を
-        // 片付けられない。カタログと食い違ったまま公開しないよう、公開の対象にしない
+      // エンジンが実際に使っている spec の履歴を取得する。ID の決め方 (現在の spec を
+      // そのまま返す、履歴の spec へ切り替える、末尾へ追加する) はエンジンが持つため、
+      // ここで同じ規則を書き直さず、返ってきた履歴をこのストアの履歴として採用する
+      const history = await this.#store.partitionSpecs(name);
+      const previousSpecs = registered.partitions.specs;
+      const appended = history.specs.length === previousSpecs.length + 1;
+      const unexpected =
+        history.currentSpecId !== specId ||
+        history.specs.length > previousSpecs.length + 1 ||
+        !previousSpecs.every((spec, index) =>
+          isSamePartitionDefinition(spec, history.specs[index] ?? []),
+        ) ||
+        (appended && !isSamePartitionDefinition(history.specs.at(-1) ?? [], current));
+      if (unexpected) {
+        // 照合の後でエンジンの履歴が変わった場合だけである。エンジンを変更した後の
+        // 照合を通常の拒否として扱うと、エンジンへだけ残った spec を片付けられない。
+        // カタログと食い違ったまま公開しないよう、公開の対象にしない
         throw new Error(
-          `engine changed the partition spec history unexpectedly: table=${name} specId=${specId} expected=${expectedSpecId}`,
+          `engine changed the partition spec history unexpectedly: table=${name} specId=${specId} specs=${JSON.stringify(history.specs)}`,
         );
-      }
-      const specs = [...registered.partitions.specs];
-      // 履歴に同じ spec が無かった場合だけ、追加された spec で履歴を伸ばす
-      if (expectedSpecId === specs.length) {
-        specs.push(current);
       }
       this.#tables.set(name, {
         kind: "scalar",
         schema: registered.schema,
         defaults: registered.defaults,
-        partitions: { specs, currentSpecId: specId },
+        partitions: history,
       });
       // 現在の spec が変わったら、データファイルが変わらなくても metadata.json を更新する
       if (specId !== previousSpecId) {
@@ -1249,8 +1276,17 @@ export class IcebergStore {
           defaults: registered.defaults,
           partitions: { specs, currentSpecId },
         });
+        // 別のタブが広げたスキーマを取り込んだ。このタブが古いスキーマで書いた未公開の
+        // セグメントは、公開する前に新しいスキーマで書き直す必要がある
+        this.#pendingSchemaAdoptions.add(name);
       } else {
         this.#tables.set(name, { ...registered, partitions: { specs, currentSpecId } });
+      }
+      // 低レベル Store の登録も、取り込んだスキーマと spec の履歴に合わせる。古い定義の
+      // ままにすると、同じ定義で table() を呼び直したときに tableDefinitionConflict に
+      // なるか、古いスキーマのテーブルへ追記してしまう
+      if (registered.kind === "scalar") {
+        this.#store.synchronizeTable(name, fields, specs, currentSpecId);
       }
     }
   }
@@ -1278,13 +1314,14 @@ export class IcebergStore {
     }
   }
 
-  /** テーブル 1 つ分の既存ファイルを、新しいスキーマで書き直す */
+  /** テーブル 1 つ分のカタログのデータファイルを、新しいスキーマで書き直す */
   async #rewriteTableSchema(
     table: string,
     record: CatalogRecord,
     schema: Schema,
     defaults: ColumnDefaults,
     rewrittenPaths: Set<string>,
+    outputPaths: Set<string>,
   ): Promise<void> {
     if (record.dataFiles.length === 0) {
       return;
@@ -1309,9 +1346,10 @@ export class IcebergStore {
         defaults,
         lineage,
       );
-      if (result.compacted === 0) {
+      if (result.compacted === 0 || result.path === undefined) {
         throw new Error(`cannot rewrite a table for a schema change: table=${table}`);
       }
+      outputPaths.add(result.path);
       for (const path of paths) {
         rewrittenPaths.add(path);
       }
@@ -1319,28 +1357,89 @@ export class IcebergStore {
   }
 
   /**
-   * スキーマを広げたテーブルの既存ファイルを、新しいスキーマで書き直す
+   * テーブル 1 つ分の未公開のセグメントを、新しいスキーマで書き直す
+   *
+   * カタログのどの版も参照していないセグメントは、どのタブが書いたものでも、スキーマを
+   * 広げて公開する前に新しいスキーマで書き直す。そのまま公開すると、古いスキーマの Parquet
+   * が新しいスキーマの metadata.json に載り、`read()` がカラムを見つけられずに失敗する。
+   *
+   * 未公開のセグメントは行リネージを持たない。書き直すときは来歴を渡さず、出力の行 ID は
+   * metadata.json の組み立てで新しいファイルとして割り当てる。
+   *
+   * カタログの現在の版に含まれるファイルと連番が重なるセグメントは、公開に失敗した書き換えの
+   * 出力である。書き直すと行が二重になるため対象外にし、公開の直前に行う整理に任せる。
+   */
+  async #rewriteUnpublishedSegments(
+    table: string,
+    snapshot: Snapshot,
+    retainedPaths: ReadonlySet<string>,
+    currentDataPaths: ReadonlySet<string>,
+    schema: Schema,
+    defaults: ColumnDefaults,
+    rewrittenPaths: Set<string>,
+    outputPaths: Set<string>,
+  ): Promise<void> {
+    const currentSegments = snapshot.segments.filter(
+      (segment) => segment.table === table && currentDataPaths.has(segment.path),
+    );
+    // 書き直しはパーティション単位で行う。エンジンの 1 回の書き直しは 1 パーティションだけを扱う
+    const partitions = new Map<string, string[]>();
+    for (const segment of snapshot.segments) {
+      const unpublished =
+        segment.table === table &&
+        !retainedPaths.has(segment.path) &&
+        !this.#supersededSegmentPaths.has(segment.path) &&
+        !currentSegments.some((current) => rangesOverlap(current, segment));
+      if (unpublished) {
+        // パーティションのディレクトリまでをキーにする。値 transform のパーティションは
+        // 開始時刻を持たないため、時刻の組では区別できない
+        const separator = segment.path.lastIndexOf("/");
+        const key = segment.path.slice(0, separator);
+        const paths = partitions.get(key) ?? [];
+        paths.push(segment.path);
+        partitions.set(key, paths);
+      }
+    }
+    for (const paths of partitions.values()) {
+      const result = await this.#store.rewriteSegments(table, paths, fieldsOf(schema), defaults);
+      if (result.compacted === 0 || result.path === undefined) {
+        // データを壊さないよう、公開せずに失敗させる。呼び出し側が拡張したスキーマと
+        // 既定値を渡して登録し直せば、次の commit で書き直せる
+        throw new Error(
+          `cannot rewrite an unpublished segment for a schema change: table=${table}, paths=${JSON.stringify(paths)}; register the table with the extended schema and its defaults before committing`,
+        );
+      }
+      outputPaths.add(result.path);
+      for (const path of paths) {
+        rewrittenPaths.add(path);
+      }
+    }
+  }
+
+  /**
+   * スキーマを広げたテーブルのファイルを、新しいスキーマで書き直す
+   *
+   * カタログのデータファイルは、このタブがスキーマを広げたときに限り書き直す。未公開の
+   * セグメントは、このタブが書いたものかどうかによらず、すべて新しいスキーマで書き直す。
    *
    * 公開はしない。呼び出し側が、返したスナップショットを閉じる。
    */
-  async #rewriteSchemas(): Promise<{
-    readonly previousRecords: ReadonlyMap<string, CatalogRecord>;
-    readonly before: Snapshot;
-    readonly after: Snapshot;
-    readonly outputs: readonly SegmentInfo[];
-    readonly replaced: readonly SegmentInfo[];
-  }> {
+  async #rewriteSchemas(): Promise<SchemaRewriteResult> {
     const before = await this.#store.snapshotWithoutLease();
     let after: Snapshot | undefined;
     try {
       const previousRecords = await this.#loadRecords();
-      const currentPaths = new Set<string>();
+      const retainedPaths = await this.#retainedPathsOf();
+      const currentDataPaths = new Set<string>();
       for (const record of previousRecords.values()) {
-        for (const path of pathsOf(record)) {
-          currentPaths.add(path);
+        for (const path of dataPathsOf(record)) {
+          currentDataPaths.add(path);
         }
       }
+      // カタログのデータファイルを書き直すのは、このタブがスキーマを広げた場合だけである。
+      // 別のタブが広げたスキーマを取り込んだだけなら、そのタブが書き直し済みである
       const rewrittenPaths = new Set<string>();
+      const catalogOutputPaths = new Set<string>();
       for (const table of this.#pendingSchemaChanges) {
         const record = previousRecords.get(table);
         const registered = this.#tables.get(table);
@@ -1351,17 +1450,54 @@ export class IcebergStore {
             registered.schema,
             registered.defaults,
             rewrittenPaths,
+            catalogOutputPaths,
+          );
+        }
+      }
+      // 未公開のセグメントは、このタブが書いたものかどうかによらず書き直す。別のタブが
+      // 古いスキーマで書いたまま、このタブがスキーマを広げて公開する場合もある
+      const rewrittenUnpublishedPaths = new Set<string>();
+      const unpublishedOutputPaths = new Set<string>();
+      const pending = new Set([...this.#pendingSchemaChanges, ...this.#pendingSchemaAdoptions]);
+      for (const table of pending) {
+        const registered = this.#tables.get(table);
+        if (registered?.kind === "scalar") {
+          await this.#rewriteUnpublishedSegments(
+            table,
+            before,
+            retainedPaths,
+            currentDataPaths,
+            registered.schema,
+            registered.defaults,
+            rewrittenUnpublishedPaths,
+            unpublishedOutputPaths,
           );
         }
       }
       after = await this.#store.snapshotWithoutLease();
-      const beforeIds = new Set(before.segments.map((segment) => segment.id));
-      const outputs = after.segments.filter((segment) => !beforeIds.has(segment.id));
+      // カタログのファイルの書き直しの出力と、未公開セグメントの書き直しの出力を分ける。
+      // 前者だけが、置き換えたファイルの行リネージを引き継ぐ。書き直しのたびに返る
+      // 出力のパスで分けるため、ほかのタブが確定させたセグメントと混ざらない
+      const outputs = after.segments.filter((segment) => catalogOutputPaths.has(segment.path));
+      const unpublishedOutputs = after.segments.filter((segment) =>
+        unpublishedOutputPaths.has(segment.path),
+      );
       // スキーマの書き直しでは、入力をそのまま指定しているため、パスで置き換えを求める
       const replaced = before.segments.filter(
-        (input) => currentPaths.has(input.path) && rewrittenPaths.has(input.path),
+        (input) => currentDataPaths.has(input.path) && rewrittenPaths.has(input.path),
       );
-      return { previousRecords, before, after, outputs, replaced };
+      const replacedUnpublished = before.segments.filter((input) =>
+        rewrittenUnpublishedPaths.has(input.path),
+      );
+      return {
+        previousRecords,
+        before,
+        after,
+        outputs,
+        replaced,
+        unpublishedOutputs,
+        replacedUnpublished,
+      };
     } catch (error) {
       await after?.close();
       // 途中まで書き直した出力は、公開しないまま確定済みの一覧に残る。再起動の復旧で
@@ -1388,8 +1524,9 @@ export class IcebergStore {
   /**
    * スキーマを広げたテーブルの既存ファイルを、新しいスキーマで書き直して公開する
    *
-   * 現在のスナップショットのファイルがすべて新しいスキーマになるよう、すべてのパーティションを
-   * 書き直す。元のファイルは、過去の版が参照しなくなるまで残す。
+   * 現在のスナップショットのファイルがすべて新しいスキーマになるよう、カタログのデータ
+   * ファイルと未公開のセグメントをすべて書き直す。元のカタログのファイルは、過去の版が
+   * 参照しなくなるまで残す。
    */
   async #rewriteSchemasAndPublish(): Promise<readonly string[]> {
     const rewrite = await this.#rewriteSchemas();
@@ -1406,17 +1543,56 @@ export class IcebergStore {
           (segment) => currentPaths.has(segment.path) && !replacedIds.has(segment.id),
         ),
         ...rewrite.outputs,
+        ...rewrite.unpublishedOutputs,
       ];
-      return await this.#publishCompaction(
-        rewrite.previousRecords,
-        combinedGetFile(rewrite.before, rewrite.after),
-        catalogSegments,
-        rewrite.outputs,
-        rewrite.replaced,
+      let published: readonly string[];
+      try {
+        published = await this.#publishCompaction(
+          rewrite.previousRecords,
+          combinedGetFile(rewrite.before, rewrite.after),
+          catalogSegments,
+          rewrite.outputs,
+          rewrite.replaced,
+        );
+      } catch (error) {
+        // 公開できなかった未公開セグメントの書き直しの出力も、一覧から外して削除待ちに載せる
+        await retireFailedRewriteOutputs(
+          this.#catalog,
+          this.#store,
+          rewrite.unpublishedOutputs.map((segment) => segment.path),
+        );
+        throw error;
+      }
+      // 公開したため、置き換えた未公開セグメントは不要になる。一覧から外して削除する。
+      // 残すと、どの版も参照していないセグメントとして、次の commit で再び公開される
+      await this.#finalizeSupersededSegments(
+        rewrite.replacedUnpublished.map((segment) => segment.path),
       );
+      return published;
     } finally {
       await rewrite.after.close();
       await rewrite.before.close();
+    }
+  }
+
+  /**
+   * 公開したファイルに置き換えた未公開のセグメントを、エンジンの一覧から外して削除する
+   *
+   * 一覧から外せたことを確かめるまで、パスを控えておく。外せないまま次の公開へ進むと、
+   * どのカタログの版も参照していないセグメントとして再び公開され、行が二重になる。
+   */
+  async #finalizeSupersededSegments(paths: readonly string[]): Promise<void> {
+    for (const path of paths) {
+      this.#supersededSegmentPaths.add(path);
+    }
+    if (this.#supersededSegmentPaths.size === 0) {
+      return;
+    }
+    const pending = [...this.#supersededSegmentPaths];
+    // finalize は一覧から外して削除を依頼する。失敗した場合は、次に公開するときに再試行する
+    await this.#store.finalize(pending);
+    for (const path of pending) {
+      this.#supersededSegmentPaths.delete(path);
     }
   }
 
@@ -1746,20 +1922,34 @@ export class IcebergStore {
           };
           const replacedOfTable = replaced.filter((segment) => segment.table === table);
           const outputsOfTable = outputs.filter((segment) => segment.table === table);
-          const { rewrittenFiles, deleteFiles } = await this.#replacedArtifacts(
-            table,
-            previous,
-            version,
-            outputsOfTable,
-            replacedOfTable,
-          );
+          // カタログのデータファイルを置き換えていない場合は、書き直した出力を新しい
+          // ファイルとして公開する。行 ID を引き継ぐ入力がないため、来歴も削除ベクターも
+          // 作り直さない。既存の削除ベクターは #buildRecord が前の版から引き継ぐ
+          let rewrittenFiles:
+            | ReadonlyMap<
+                string,
+                { readonly firstRowId: bigint; readonly dataSequenceNumber: number }
+              >
+            | undefined;
+          let deleteFiles: readonly CatalogDeleteFile[] | undefined;
+          let replacedInputs: readonly SegmentInfo[] | undefined;
+          if (replacedOfTable.length > 0) {
+            ({ rewrittenFiles, deleteFiles } = await this.#replacedArtifacts(
+              table,
+              previous,
+              version,
+              outputsOfTable,
+              replacedOfTable,
+            ));
+            replacedInputs = replacedOfTable;
+          }
           publishedRecords.push(
             await this.#buildRecord(
               table,
               registered,
               tableSnapshot,
               version,
-              replacedOfTable,
+              replacedInputs,
               rewrittenFiles,
               deleteFiles,
             ),
@@ -1928,7 +2118,9 @@ export class IcebergStore {
       }
       // スキーマを広げたテーブルは、既存のファイルを書き直し、通常のコミットと同じ 1 つの版にまとめる
       const schemaRewrite =
-        this.#pendingSchemaChanges.size > 0 ? await this.#rewriteSchemas() : undefined;
+        this.#pendingSchemaChanges.size > 0 || this.#pendingSchemaAdoptions.size > 0
+          ? await this.#rewriteSchemas()
+          : undefined;
       let previousRecords: ReadonlyMap<string, CatalogRecord>;
       if (schemaRewrite === undefined) {
         previousRecords = await this.#loadRecords();
@@ -1938,7 +2130,13 @@ export class IcebergStore {
         await after.close();
         previousRecords = records;
       }
+      // 書き直して置き換えたファイルは、この版のデータファイルに含めない。カタログの
+      // データファイルとして置き換えたものは DELETED として別に渡し、未公開のセグメントは
+      // 公開しないまま一覧から外す
       const replacedPaths = new Set((schemaRewrite?.replaced ?? []).map((segment) => segment.path));
+      const supersededPaths = new Set(
+        (schemaRewrite?.replacedUnpublished ?? []).map((segment) => segment.path),
+      );
       const outputsByTable = new Map<string, SegmentInfo[]>();
       for (const segment of schemaRewrite?.outputs ?? []) {
         const outputs = outputsByTable.get(segment.table) ?? [];
@@ -1953,6 +2151,8 @@ export class IcebergStore {
       }
       const retainedPaths = await this.#retainedPathsOf();
       const snapshot = await this.#store.snapshot();
+      // 公開した後に一覧から外す、置き換え済みの未公開セグメントのパス
+      let supersededInputPaths: readonly string[] = [];
       try {
         // どのバージョンにもないセグメントのうち、現在のカタログのセグメントと連番が重なるものは、
         // カタログ公開前に落ちた rewrite の出力である。現在のスナップショットを二重に公開しないよう、
@@ -1966,11 +2166,15 @@ export class IcebergStore {
         // このコミットのスキーマの書き換えで作った出力は、これから公開する正規のファイルである。
         // 過去に落ちた書き換えの出力だけを、カタログのセグメントと重なるものとして整理する
         const rewriteOutputPaths = new Set(
-          (schemaRewrite?.outputs ?? []).map((segment) => segment.path),
+          [...(schemaRewrite?.outputs ?? []), ...(schemaRewrite?.unpublishedOutputs ?? [])].map(
+            (segment) => segment.path,
+          ),
         );
         const covered = uncoveredSegments.filter(
           (segment) =>
             !rewriteOutputPaths.has(segment.path) &&
+            !supersededPaths.has(segment.path) &&
+            !this.#supersededSegmentPaths.has(segment.path) &&
             currentSegments.some((current) => rangesOverlap(current, segment)),
         );
         const coveredIds = new Set(covered.map((segment) => segment.id));
@@ -1991,7 +2195,12 @@ export class IcebergStore {
             }
             const { path } = segment;
             // スキーマの書き換えで置き換えた入力は、DELETED のエントリーとして別に渡す
-            if (replacedPaths.has(path)) {
+            // か、未公開のセグメントとして公開せずに一覧から外す
+            if (
+              replacedPaths.has(path) ||
+              supersededPaths.has(path) ||
+              this.#supersededSegmentPaths.has(path)
+            ) {
               return false;
             }
             if (previousPaths.has(path)) {
@@ -2033,19 +2242,31 @@ export class IcebergStore {
         if (records.length > 0) {
           await this.#publishAndExpire(records);
         }
+        // 公開したため、書き直して置き換えた未公開のセグメントは一覧から外す。残すと、
+        // どの版も参照していないセグメントとして次の commit で再び公開される
+        supersededInputPaths = (schemaRewrite?.replacedUnpublished ?? []).map(
+          (segment) => segment.path,
+        );
         // 公開できたため、スキーマの書き換えと spec の変更を完了する
         this.#pendingSchemaChanges.clear();
+        this.#pendingSchemaAdoptions.clear();
         this.#pendingPartitionChanges.clear();
       } catch (error) {
         // 公開できなかった書き換えの出力は、確定済みの一覧から外したうえで削除待ちに載せる。
         // 一覧から外すだけでは、再起動の復旧で完全なファイルとして拾い直され、
         // 次のコミットで追記ファイルとして公開されて行が二重になる
-        const outputPaths = (schemaRewrite?.outputs ?? []).map((segment) => segment.path);
+        const outputPaths = [
+          ...(schemaRewrite?.outputs ?? []),
+          ...(schemaRewrite?.unpublishedOutputs ?? []),
+        ].map((segment) => segment.path);
         await retireFailedRewriteOutputs(this.#catalog, this.#store, outputPaths);
         throw error;
       } finally {
         await snapshot.close();
       }
+      // 公開した後に、置き換えた未公開セグメントを一覧から外す。失敗しても、控えたパスは
+      // 次の公開で対象から外し続ける
+      await this.#finalizeSupersededSegments(supersededInputPaths);
       await this.#reclaimFiles();
     } finally {
       await release();
@@ -2502,8 +2723,9 @@ export class IcebergStore {
 
   /** カタログを排他している間に、読み取り用のファイルを残したまま 1 組を書き直す */
   async #compactUnderCatalogLock(): Promise<CompactionResult> {
-    // スキーマを広げたテーブルは、カタログを公開する前に既存のファイルを書き直す
-    if (this.#pendingSchemaChanges.size > 0) {
+    // スキーマを広げたテーブルと、別のタブのスキーマを取り込んだテーブルは、カタログを
+    // 公開する前に、古いスキーマのファイルを書き直す
+    if (this.#pendingSchemaChanges.size > 0 || this.#pendingSchemaAdoptions.size > 0) {
       const published = await this.#rewriteSchemasAndPublish();
       // 公開できたテーブルだけ、スキーマの変更を完了する。データファイルが 1 つも無い
       // テーブルは、書き直すファイルが無いため、この経路では公開されない。ここで
@@ -2511,6 +2733,8 @@ export class IcebergStore {
       for (const table of published) {
         this.#pendingSchemaChanges.delete(table);
       }
+      // 取り込んだスキーマの未公開セグメントは、公開の有無にかかわらず書き直しが済んでいる
+      this.#pendingSchemaAdoptions.clear();
     }
     // コンパクションの前後を比べる一覧は、スキーマの書き換えを公開した後に取る。先に公開した
     // 書き換えの出力を before に含めないと、コンパクションの公開に失敗したときに、公開済みの
@@ -2526,7 +2750,10 @@ export class IcebergStore {
         }
       }
       const unpublished = before.segments.some(
-        (segment) => this.#tables.has(segment.table) && !retainedPaths.has(segment.path),
+        (segment) =>
+          this.#tables.has(segment.table) &&
+          !retainedPaths.has(segment.path) &&
+          !this.#supersededSegmentPaths.has(segment.path),
       );
       if (unpublished) {
         throw new UnpublishedSegmentsError();

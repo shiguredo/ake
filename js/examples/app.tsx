@@ -266,7 +266,7 @@ function DataFiles(): JSX.Element {
       <p class="mb-3 text-sm text-slate-600">
         Iceberg のデータファイルは OPFS に保存されます。Iceberg のメタデータとカタログは IndexedDB
         にあります。ダウンロードしたデータファイルは、Parquet として手元の DuckDB でも読めます。 1
-        分ごとのパーティションごとに、データファイルの数と行数を表示します。
+        時間ごとのパーティションごとに、データファイルの数と行数を表示します。
       </p>
       <p class="mb-3 text-sm text-slate-600">
         小さなデータファイルが {COMPACTION_MIN_SEGMENTS} 個たまると、自動で 1

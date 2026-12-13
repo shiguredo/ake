@@ -247,7 +247,13 @@ export interface RewriteSegmentsRequest {
   readonly fields: readonly FieldDefinition[];
   /** 追加したカラムの既定値。値は文字列にしたものである */
   readonly defaults: Readonly<Record<string, string>>;
-  readonly lineage: Readonly<Record<string, readonly [string, string]>>;
+  /**
+   * 入力パスごとの、先頭行 ID とデータ sequence number。64 bit は文字列
+   *
+   * 省略した場合は行リネージを引き継がない。まだカタログへ公開していないセグメントは
+   * 行 ID を持たないため、書き直すときは省略する。
+   */
+  readonly lineage?: Readonly<Record<string, readonly [string, string]>>;
 }
 
 /** 指定したセグメントを確定済みの一覧から外す依頼 */

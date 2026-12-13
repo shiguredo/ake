@@ -1012,7 +1012,7 @@ fn compacting_a_rewrite_output_keeps_its_inputs_out_of_candidates() {
                 table,
                 core::slice::from_ref(&inputs[0].path),
                 schema(),
-                BTreeMap::from([(inputs[0].path.clone(), (0_i64, 1_i64))]),
+                Some(BTreeMap::from([(inputs[0].path.clone(), (0_i64, 1_i64))])),
                 BTreeMap::new(),
             )
             .expect("書き直せる"),
@@ -1087,7 +1087,7 @@ fn removing_a_rewrite_output_restores_its_inputs_as_candidates() {
                 table,
                 core::slice::from_ref(&inputs[0].path),
                 schema(),
-                BTreeMap::from([(inputs[0].path.clone(), (0_i64, 1_i64))]),
+                Some(BTreeMap::from([(inputs[0].path.clone(), (0_i64, 1_i64))])),
                 BTreeMap::new(),
             )
             .expect("書き直せる"),

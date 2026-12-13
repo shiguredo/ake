@@ -242,6 +242,11 @@ impl Engine {
     /// スキーマは末尾へのカラム追加でなければならない。追加したカラムは NULL で埋める。
     /// 元のセグメントは、カタログが新しいスナップショットを公開するまで一覧に残す。
     ///
+    /// `lineage` を渡した場合は、入力を書き直すときに先頭の行 ID とデータ sequence number を
+    /// 引き継ぐ。省略した場合は行リネージを引き継がず、出力には行リネージのカラムを書かない。
+    /// まだカタログへ公開していないセグメントは、行 ID を持たないため省略する。その場合の
+    /// 行 ID は、metadata.json を組み立てるときに新しいファイルとして割り当てる。
+    ///
     /// 書き直しを始めた場合は `true` を返す。対象のセグメントがない場合と、すでに
     /// コンパクションが進行中の場合は、何もせずに `false` を返す。
     pub fn rewrite_segments_with_schema(
@@ -249,7 +254,7 @@ impl Engine {
         table: TableId,
         paths: &[String],
         schema: Schema,
-        lineage: BTreeMap<String, (i64, i64)>,
+        lineage: Option<BTreeMap<String, (i64, i64)>>,
         defaults: BTreeMap<String, DefaultValue>,
     ) -> Result<bool, Error> {
         self.ensure_ready()?;
@@ -329,7 +334,7 @@ impl Engine {
         self.start_compaction(
             inputs,
             true,
-            Some(lineage),
+            lineage,
             Some(target),
             output_sequence,
             defaults,

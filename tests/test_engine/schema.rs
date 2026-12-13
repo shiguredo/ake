@@ -142,7 +142,7 @@ fn rewrite_segments_with_schema_fills_added_columns_with_null() {
                 table,
                 &paths,
                 extended_schema(),
-                lineage,
+                Some(lineage),
                 BTreeMap::new(),
             )
             .expect("書き直せる"),
@@ -180,6 +180,63 @@ fn rewrite_segments_with_schema_fills_added_columns_with_null() {
     assert_eq!(rewritten.num_row_groups(), 1);
 }
 
+/// 行リネージを渡さない書き換えは、行 ID のカラムを書かない。
+///
+/// まだ Iceberg のカタログへ公開していないセグメントは、行 ID を持たない。その
+/// セグメントをスキーマを広げて書き直すときは、来歴を引き継がず、行 ID を metadata.json
+/// の組み立てで新しく割り当てる。ここでは、出力のスキーマに予約カラムが入らないことを
+/// 確かめる。
+#[test]
+fn rewrite_segments_without_lineage_does_not_write_row_ids() {
+    let (mut engine, mut storage) = ready_engine(EngineConfig::new());
+    let table = engine.create_table("clock", schema()).expect("作成できる");
+    engine.append(table, &batch(2), 0).expect("追加できる");
+    engine.commit().expect("確定できる");
+    storage.run(&mut engine);
+
+    let input = engine.segments()[0].clone();
+    assert!(
+        engine
+            .rewrite_segments_with_schema(
+                table,
+                core::slice::from_ref(&input.path),
+                extended_schema(),
+                None,
+                BTreeMap::new(),
+            )
+            .expect("書き直せる"),
+        "書き直しが始まっていない"
+    );
+    storage.run(&mut engine);
+    notifications(&mut engine);
+
+    let rewritten = storage
+        .files
+        .iter()
+        .filter(|(candidate, _)| candidate.ends_with(".parquet") && *candidate != &input.path)
+        .map(|(_, bytes)| ParquetReader::new(bytes).expect("読める"))
+        .next()
+        .expect("書き直したファイルがある");
+    let names: Vec<&str> = rewritten
+        .schema()
+        .fields()
+        .iter()
+        .map(|field| field.name())
+        .collect();
+    // 追加したカラムと、パーティション用のカラムは書く
+    assert!(names.contains(&"label"), "追加したカラムがない: {names:?}");
+    assert!(
+        names.contains(&"_ake_partition_start"),
+        "パーティション用のカラムがない: {names:?}"
+    );
+    // 来歴を渡していないため、行 ID のカラムは書かない。行 ID は metadata.json の
+    // 組み立てで、新しいファイルとして割り当てる
+    assert!(
+        !names.contains(&"_row_id") && !names.contains(&"_last_updated_sequence_number"),
+        "行リネージのカラムを書いている: {names:?}"
+    );
+}
+
 /// スキーマを広げる書き換えで一覧に残した入力を、コンパクションの候補にしない。
 ///
 /// 入力を一覧に残すのは、Iceberg のカタログの過去の版が参照するファイルを読めるように
@@ -197,7 +254,7 @@ fn rewrite_inputs_are_not_compaction_candidates() {
                 table,
                 core::slice::from_ref(&input.path),
                 extended_schema(),
-                BTreeMap::from([(input.path.clone(), (0_i64, 1_i64))]),
+                Some(BTreeMap::from([(input.path.clone(), (0_i64, 1_i64))])),
                 BTreeMap::new(),
             )
             .expect("書き直せる"),
@@ -248,7 +305,7 @@ fn recovered_rewrite_inputs_are_not_compaction_candidates() {
                 table,
                 core::slice::from_ref(&input.path),
                 extended_schema(),
-                BTreeMap::from([(input.path.clone(), (0_i64, 1_i64))]),
+                Some(BTreeMap::from([(input.path.clone(), (0_i64, 1_i64))])),
                 BTreeMap::new(),
             )
             .expect("書き直せる"),
@@ -360,7 +417,7 @@ fn rewrite_with_schema_fills_defaults() {
             table,
             &[inputs[0].path.clone()],
             extended,
-            lineage,
+            Some(lineage),
             defaults,
         ),
         Ok(true)
@@ -406,7 +463,7 @@ fn rewrite_with_mismatched_default_leaves_null() {
             table,
             &[inputs[0].path.clone()],
             extended,
-            lineage,
+            Some(lineage),
             defaults,
         ),
         Ok(true)

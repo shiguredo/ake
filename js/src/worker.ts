@@ -49,10 +49,6 @@ interface TableRegistration {
   readonly fields?: readonly FieldDefinition[];
   /** スカラーカラムのテーブルの場合の、パーティションの指定 (現在の spec) */
   readonly partition?: readonly PartitionDefinition[];
-  /** スカラーカラムのテーブルの場合の、partition spec の履歴 */
-  readonly partitions?: readonly (readonly PartitionDefinition[])[];
-  /** 新しい書き込みに使う spec の ID */
-  readonly defaultSpecId?: number;
 }
 
 /** 開いているストアの状態 */
@@ -465,8 +461,6 @@ function createTable(
       definition,
       fields: request.fields,
       ...(partition === undefined ? {} : { partition }),
-      ...(partitions === undefined ? {} : { partitions }),
-      ...(request.defaultSpecId === undefined ? {} : { defaultSpecId: request.defaultSpecId }),
     });
   } else {
     current.runner.createJsonTable(
@@ -496,11 +490,9 @@ function alterPartition(current: OpenStore, request: AlterPartitionRequest): num
   }
   const specId = current.runner.alterPartition(request.name, request.partition);
   if (existing.fields !== undefined) {
-    // 現在の spec が変わったため、テーブルの定義も作り直す。履歴は末尾へ追加する
-    const partitions = [
-      ...(existing.partitions ?? [existing.partition ?? [{ transform: "hour" }]]),
-      request.partition,
-    ];
+    // 現在の spec が変わったため、テーブルの定義も作り直す。spec の履歴はエンジンが持つ
+    // ため、ここでは現在の spec だけを記録する。履歴をここでも積むと、履歴に同じ spec が
+    // ある場合の切り替えと、まだ公開していない変更の扱いが二重になる
     current.tables.set(request.name, {
       definition: tableDefinitionOf({
         type: "createTable",
@@ -510,8 +502,6 @@ function alterPartition(current: OpenStore, request: AlterPartitionRequest): num
       }),
       fields: existing.fields,
       partition: request.partition,
-      partitions,
-      defaultSpecId: specId,
     });
   }
   return specId;

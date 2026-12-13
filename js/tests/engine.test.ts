@@ -458,7 +458,11 @@ test("コンパクションは、隣り合うセグメントを 1 つにまと�
   }
   assert.equal(storage.files.size, 3);
 
-  assert.deepEqual(await runner.compact(), { compacted: 1, replaced: 3 });
+  assert.deepEqual(await runner.compact(), {
+    compacted: 1,
+    replaced: 3,
+    path: "tables/audio/p/0/000000-000002.parquet",
+  });
   // 置き換えた元のセグメントの削除は、完了の後に実行される
   await runner.pump();
   const merged = "tables/audio/p/0/000000-000002.parquet";
@@ -512,7 +516,11 @@ test("コンパクションの入力が期限切れになっても、残った�
   // 最初のパーティションは期限切れになるが、次のパーティションには保持期間が残っている
   const compacting = runner.compact();
   runner.tick(2 * hourMs);
-  assert.deepEqual(await compacting, { compacted: 1, replaced: 2 });
+  assert.deepEqual(await compacting, {
+    compacted: 1,
+    replaced: 2,
+    path: "tables/audio/p/3600000/000000-000001.parquet",
+  });
   await runner.pump();
   const kept = "tables/audio/p/3600000/000000-000001.parquet";
   assert.deepEqual(
@@ -588,7 +596,11 @@ test("設定した数のセグメントがたまると、時刻の通知でコ�
 
   runner.tick(1);
   // 進行中のコンパクションの終了を待つ。新しく始めるものはない
-  assert.deepEqual(await runner.compact(), { compacted: 1, replaced: 2 });
+  assert.deepEqual(await runner.compact(), {
+    compacted: 1,
+    replaced: 2,
+    path: "tables/audio/p/0/000000-000001.parquet",
+  });
   await runner.pump();
   assert.deepEqual([...storage.files.keys()], ["tables/audio/p/0/000000-000001.parquet"]);
   await runner.close();

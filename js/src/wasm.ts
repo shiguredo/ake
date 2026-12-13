@@ -271,6 +271,13 @@ export interface CompactionResult {
   readonly compacted: number;
   /** 置き換えた元のセグメントの数 */
   readonly replaced: number;
+  /**
+   * 書き直してできたセグメントのパス
+   *
+   * 書き直さなかった場合は undefined になる。`compact()` は繰り返し書き直すため、
+   * 最後に書き直したセグメントのパスになる。
+   */
+  readonly path?: string;
 }
 
 /** JSON のテキストの追加の結果 */
@@ -921,13 +928,17 @@ export class AkeEngine {
     );
   }
 
-  /** 指定したセグメントを、指定したスキーマで書き直す */
+  /**
+   * 指定したセグメントを、指定したスキーマで書き直す
+   *
+   * `lineage` を省略した場合は行リネージを引き継がず、出力に行 ID のカラムを書かない。
+   */
   rewriteSegments(
     table: number,
     paths: readonly string[],
     fields: readonly FieldDefinition[],
     defaults: Readonly<Record<string, string>>,
-    lineage: Readonly<Record<string, readonly [string, string]>>,
+    lineage: Readonly<Record<string, readonly [string, string]>> | undefined,
   ): boolean {
     return call(() => {
       const engine = this.#engine;
@@ -939,7 +950,11 @@ export class AkeEngine {
           engine.schemaSetDefault(field.name, COLUMN_TYPES[field.type], value);
         }
       }
-      return engine.rewriteSegments(table, [...paths], JSON.stringify(lineage));
+      return engine.rewriteSegments(
+        table,
+        [...paths],
+        lineage === undefined ? undefined : JSON.stringify(lineage),
+      );
     });
   }
 

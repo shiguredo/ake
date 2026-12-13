@@ -218,14 +218,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 | `alter_table(table, schema) -> Result<(), Error>` | テーブルのスキーマを、末尾へのカラム追加で広げる。開いているセグメントは先に確定する |
 | `alter_partition(table, partition) -> Result<u32, Error>` | partition spec を履歴の末尾へ追加し、現在の spec にして、その ID を返す。履歴に同じ spec があれば追加せずに切り替える。開いているセグメントは先に確定する |
 | `append(table, &batch, monotonic_ms) -> Result<(), Error>` | 単調時計の値を添えて行を追加する。エラーを返した場合、バッチは取り込まれていない |
-| `append_to_partition(table, partition_start_ms, &batch) -> Result<(), Error>` | 追記先の時間パーティションを明示して行を追加する。値 transform だけの spec のテーブルでは使えない |
+| `append_to_partition(table, partition_start_ms, &batch) -> Result<(), Error>` | 追記先の時間パーティションを明示して行を追加する。受け付けた時刻の時間 transform 1 フィールドだけの spec のテーブルでだけ使える。値 transform のフィールドを持つ spec と複数フィールドの spec では、追記先が行の値から決まるため `ExplicitPartitionNotSupported` になる。`partition_start_ms` は時間 transform のウィンドウに整列していなければ `UnalignedPartition` になる |
 | `append_owned(table, batch, monotonic_ms) -> Result<(), Error>` | バッチの所有権を受け取って行を追加する。意味とエラーは `append` と同じだが、エラーを返したときはバッチを失う |
 | `commit() -> Result<CommitId, Error>` | それまでに追加した行の確定を依頼する |
 | `compact() -> Result<bool, Error>` | コンパクションを始める。進行中のコンパクションがある場合と、まとめられるセグメントがない場合は `false` を返す。復旧が完了していない場合は `Error::NotReady` を返す |
 | `rewrite() -> Result<bool, Error>` | 小さなセグメントをまとめて書き直すが、元のセグメントは削除しない。カタログを新しいスナップショットへ切り替えるまで、元のスナップショットを読める状態に保つ |
 | `rewrite_tables(tables) -> Result<bool, Error>` | 指定したテーブルのセグメントだけを書き直す。それ以外は `rewrite` と同じである |
 | `rewrite_tables_with_lineage(tables, lineage) -> Result<bool, Error>` | 行リネージを保ちながら、指定したテーブルのセグメントを書き直す |
-| `rewrite_segments_with_schema(table, paths, schema, lineage, defaults) -> Result<bool, Error>` | 指定したセグメントを、末尾へカラムを追加したスキーマで書き直す。追加したカラムは NULL で埋める。元のセグメントは公開まで一覧に残す |
+| `rewrite_segments_with_schema(table, paths, schema, lineage, defaults) -> Result<bool, Error>` | 指定したセグメントを、末尾へカラムを追加したスキーマで書き直す。追加したカラムは NULL で埋める。元のセグメントは公開まで一覧に残す。`lineage` は `Option<BTreeMap<String, (i64, i64)>>` であり、`Some` なら行 ID とデータ sequence number を引き継ぎ、`None` なら行リネージのカラムを書かない。まだカタログへ公開していないセグメントは行 ID を持たないため `None` を渡す |
 | `remove_sealed(paths) -> Result<usize, Error>` | 指定したパスを確定済みの一覧から外す。ファイルは削除しない |
 | `finalize(paths) -> Result<usize, Error>` | `rewrite` で残した元のセグメントを、一覧から外して削除を依頼する |
 | `is_compacting() -> bool` | コンパクションが進行中かどうかを返す |

@@ -181,7 +181,7 @@ import type {
 - `snapshot()` が返す `CatalogSnapshot` は、`segments` (カタログが参照するファイルの一覧) と、`records` (テーブル名ごとのカタログレコード)、`getFile(segment)` (`File` を返す)、`getDeleteFile(deleteFile)` (削除ベクターの Puffin の `File` を返す)、`close()` を持つ
 - スナップショットは、取得したときに開いていたストアに属する。`getFile()` には、その一覧で得たセグメントをそのまま渡す。返された `File` は固定されないため、コンパクションやスナップショットの期限切れで読めなくなったときは一覧を取り直す
 - `SegmentInfo` の `id` は同じストアを開いている間の識別子である。ストアを作り直すと再利用されることがある。`partitionStartMs` は時間 transform のウィンドウの開始時刻をエポックミリ秒で表す (値 transform だけのパーティションでは 0)。`partitionIsTime` は時間 transform のコンポーネントを持つパーティションかどうかである。`partitionName` は保存パスのパーティションのディレクトリ名であり、spec 1 以降は `v<specId>_` の接頭辞を含む。`partitionSpecId` はセグメントが使った partition spec の ID である。値 transform では transform に応じて `partitionIdentity` (`bigint`)、`partitionStringIdentity` (`string`)、`partitionBucket` (`number`)、`partitionVoid` (`true`)、`partitionNull` (`true`) のどれか 1 つがパーティションの値になる。`partitionNull` は、値 transform のソースのカラムが NULL である行のパーティションである。`sequence`、`lastSequence`、`bytes`、`rows` は `bigint` である。過去の起動で書き込んだファイルの `rows` は `undefined` になる
-- `CompactionResult` は、`compacted` (書き直してできたファイルの数) と `replaced` (置き換えた元のファイルの数) を持つ
+- `CompactionResult` は、`compacted` (書き直してできたファイルの数)、`replaced` (置き換えた元のファイルの数)、`path` (書き直してできたファイルのパス。書き直さなかった場合は `undefined`) を持つ
 - `StorageStatus` は、`persisted`、`usageBytes`、`quotaBytes` を持つ。値はオリジン全体のものである。容量は、ブラウザが返さない場合に `undefined` になる
 
 ## 設定
@@ -197,9 +197,9 @@ import type {
 | `snapshotRetentionCount` | `2` | テーブルごとに保持する最新のスナップショット数。1 以上の安全な整数を指定する。それ以外は `RangeError` になる |
 | `retention` | 無効 | 受け付けたパーティションの終了時刻から数えるリテンション。`maxAgeMs` は全体、`tableMaxAgeMs` はテーブルごとの設定 |
 
-パーティションの幅は、テーブルの partition spec の時間 transform から決まります。`hour` は 1 時間、`day` は 1 日、`month` は暦の 1 か月 (すべて UTC) です。Iceberg の partition 値は、このウィンドウの開始時刻と一致します。パーティションの切り替えは時間 transform のウィンドウで行い、セグメントのローテーションは `EngineConfig` の `segment_interval_ms` と `segment_max_bytes` で行います。
+パーティションの幅は、テーブルの partition spec の時間 transform から決まります。`hour` は 1 時間、`day` は 1 日、`month` は暦の 1 か月 (すべて UTC) です。Iceberg の metadata.json に書く partition 値は transform の結果 (1970-01-01 からの時間数、日数、月数) であり、ウィンドウの開始時刻ではありません。公開 API の `partitionStartMs` は、このウィンドウの開始時刻をエポックミリ秒で表します。パーティションの切り替えは時間 transform のウィンドウで行い、セグメントのローテーションは `EngineConfig` の `segment_interval_ms` と `segment_max_bytes` で行います。
 
-保持期間は、時間 transform のコンポーネントを持つパーティションを丸ごと落とします。複数フィールドで時間 + 値の spec でも適用でき、値だけの spec は時間では期限切れになりません。保持期間は、テーブルの時間 transform のウィンドウの幅以上でなければなりません。`Store` は、エンジンのリテンションを無効にして起動するため、この検証は `store.table()`、`store.jsonTable()`、`store.alterPartition()` の登録前と変更前に、公開 API が行います。短い場合は `RetentionShorterThanPartitionUnitError` になります。`startupExpiryCandidates` は、テーブルを登録した分だけを数えます。
+保持期間は、時間 transform のコンポーネントを持つパーティションを丸ごと落とします。複数フィールドで時間 + 値の spec でも適用でき、値だけの spec は時間では期限切れになりません。保持期間は、テーブルの時間 transform のウィンドウの幅以上でなければなりません。エンジンはリテンションを渡されたときにこの検証を行いますが、公開 API の `Store` はエンジンのリテンションを無効にして起動するため、`store.table()`、`store.jsonTable()`、`store.alterPartition()` の登録前と変更前に `Store` 自身が検証します。短い場合は `RetentionShorterThanPartitionUnitError` になります。`startupExpiryCandidates` は、テーブルを登録した分だけを数えます。
 
 ディレクトリとテーブルの名前には、1 バイト以上 64 バイト以下の ASCII 英数字、`_`、`-` だけを使えます。
 
@@ -226,7 +226,7 @@ const store = await Store.open({
 - `snapshotAt(timestampMs)` は、指定した時刻以前の最新のスナップショットを返す。指定した時刻より後に作られたテーブルと、その時刻以前の版を保持していないテーブルは結果に含まれない。登録しているどのテーブルにも該当する版がない場合だけ `SnapshotAtNotFoundError` になる
 - `retention` を指定すると、期限切れのパーティションを最新の版から外す。そのパーティションを参照する過去版も、保持数にかかわらず外す
 - `retention` を指定しない限り、リテンションは無効であり、期間による削除は行わない
-- 期限の判定には、カタログに保存したパーティションの開始時刻と幅を使う。パスを読み直さない
+- 期限の判定には、カタログに保存したパーティションの開始時刻と、パスから復元した spec ID を使う。開始時刻を記録していない古いファイルだけ、パスから開始時刻も復元する。パーティションの幅は、その spec の時間 transform から決める
 - 他の版から参照されなくなった Parquet は、読み取りが終わった後に OPFS から削除する。追記やストアの閉鎖は不要
 - 同じストアを同時に開くタブには、同じ `retention` と `snapshotRetentionCount` を指定する。`snapshot()` を直接開いた場合は読み終わったら `close()` を呼ぶ。閉じ忘れを避けるには `withSnapshot()` を使う
 

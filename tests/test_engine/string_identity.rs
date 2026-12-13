@@ -427,8 +427,8 @@ fn compaction_keeps_the_string_identity_partition() {
 /// 復旧では、String の identity transform のパーティションを期限切れにしない。
 #[test]
 fn string_identity_partitions_are_never_expired() {
-    // 保持期間を設定したストアは String の identity のテーブルを作れないため、
-    // 保持期間なしで書いたストレージを、保持期間つきの設定で開き直して確かめる
+    // 保持期間を設定する前に書いたストレージを、保持期間つきの設定で開き直す。値 transform
+    // だけのパーティションは受け付けた時刻を持たないため、期限切れの候補にならない
     let (mut engine, mut storage) = ready_engine(EngineConfig::new());
     let table = create_string_identity_table(&mut engine);
     engine.append(table, &batch(&["a"]), 0).expect("追加できる");
