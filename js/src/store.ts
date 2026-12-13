@@ -421,6 +421,22 @@ type RegisteredTable =
     }
   | { readonly type: "jsonTable"; readonly definition: string; readonly table: JsonTable };
 
+/** `Store.table()` で受け付ける、テーブルの登録の指定 */
+export interface TableRegistrationOptions {
+  readonly defaults?: ColumnDefaults;
+  /** パーティションの指定。省略した場合は受け付けた時刻の 1 時間ごとになる */
+  readonly partition?: PartitionSpec;
+  /**
+   * partition spec の履歴。spec ID の昇順に並ぶ
+   *
+   * 省略した場合は `partition` を spec 0 だけの履歴として扱う。Iceberg のカタログに
+   * 記録した履歴を、ストアを開き直すときに渡す。
+   */
+  readonly partitions?: readonly PartitionSpec[];
+  /** 新しい書き込みに使う spec の ID。省略した場合は履歴の最後の spec を使う */
+  readonly defaultSpecId?: number;
+}
+
 /**
  * ストア
  *
@@ -657,21 +673,27 @@ export class Store {
   async table<const TableSchema extends Schema>(
     name: string,
     schema: TableSchema,
-    options: {
-      readonly defaults?: ColumnDefaults;
-      /** パーティションの指定。省略した場合は受け付けた時刻の 1 時間ごとになる */
-      readonly partition?: PartitionSpec;
-      /**
-       * partition spec の履歴。spec ID の昇順に並ぶ
-       *
-       * 省略した場合は `partition` を spec 0 だけの履歴として扱う。Iceberg のカタログに
-       * 記録した履歴を、ストアを開き直すときに渡す。
-       */
-      readonly partitions?: readonly PartitionSpec[];
-      /** 新しい書き込みに使う spec の ID。省略した場合は履歴の最後の spec を使う */
-      readonly defaultSpecId?: number;
-    } = {},
+    options: TableRegistrationOptions = {},
   ): Promise<Table<TableSchema>> {
+    const registered = await this.tableWithRegistration(name, schema, options);
+    return registered.table;
+  }
+
+  /**
+   * テーブルを取得し、共有しているエンジンの既存の登録を広げたかどうかを返す
+   *
+   * `table()` と同じ登録を行う。このタブの登録もカタログのレコードも無い初回の登録でも、
+   * 別のタブが同じテーブルを旧スキーマで登録していれば、ワーカーはエンジンのスキーマを
+   * 広げ、旧スキーマの未公開セグメントを確定させる。高レベル API は、そのセグメントを
+   * commit 時に新しいスキーマで書き直すために、この結果を使う。
+   *
+   * @internal 高レベル API の実装でだけ使う
+   */
+  async tableWithRegistration<const TableSchema extends Schema>(
+    name: string,
+    schema: TableSchema,
+    options: TableRegistrationOptions = {},
+  ): Promise<{ readonly table: Table<TableSchema>; readonly extended: boolean }> {
     this.#ensureOpen();
     validateName("table name", name);
     const fields = fieldsOf(schema);
@@ -701,7 +723,7 @@ export class Store {
       }
       if (existing.definition === definition) {
         if (!this.#staleTables.delete(name)) {
-          return existing.table;
+          return { table: existing.table, extended: false };
         }
         // カタログから取り込んだスキーマや spec に合わせ直したテーブルは、Table だけが
         // 古い定義のままである。呼び出し側が渡した既定値で作り直す
@@ -725,7 +747,7 @@ export class Store {
           table: refreshed,
         });
         this.#updateBatchRows();
-        return refreshed;
+        return { table: refreshed, extended: false };
       }
       // 末尾へのカラム追加は、ワーカーがエンジンのスキーマを広げる
       if (!fieldsExtend(existing.fields, fields)) {
@@ -746,7 +768,7 @@ export class Store {
       // スキーマを広げる。既定値の補完は、その後の commit の #rewriteUnpublishedSegments
       // (高レベル API) が行う
       existing.table.flush();
-      await this.#registerTable(request);
+      const { extended } = await this.#registerTable(request);
       const table = new Table<TableSchema>(
         name,
         fields,
@@ -768,13 +790,13 @@ export class Store {
       });
       this.#staleTables.delete(name);
       this.#updateBatchRows();
-      return table;
+      return { table, extended };
     }
-    await this.#registerTable(request);
+    const { extended } = await this.#registerTable(request);
     // 同じ定義で同時に登録を求めた呼び出しが先に解決した場合は、同じバッファを使う
     const registered = this.#tables.get(name);
     if (registered?.type === "table" && registered.definition === definition) {
-      return registered.table;
+      return { table: registered.table, extended };
     }
     const table = new Table<TableSchema>(
       name,
@@ -797,7 +819,7 @@ export class Store {
     });
     this.#staleTables.delete(name);
     this.#updateBatchRows();
-    return table;
+    return { table, extended };
   }
 
   /**
@@ -1008,7 +1030,7 @@ export class Store {
   /** ワーカーの登録が成功し、ストアもまだ有効なことを確認する */
   async #registerTable(
     request: Extract<RequestBody, { type: "createTable" | "createJsonTable" }>,
-  ): Promise<void> {
+  ): Promise<{ readonly extended: boolean }> {
     const result = await this.#request(request);
     if (result.kind !== "done") {
       throw new Error(`unexpected response: expected done, actual=${result.kind}`);
@@ -1018,6 +1040,8 @@ export class Store {
       this.#startupExpiryCandidates = Object.freeze(result.startupExpiryCandidates);
     }
     this.#ensureOpen();
+    // 共有しているエンジンの既存の登録を広げたかどうかは、テーブルの登録の応答でだけ返る
+    return { extended: result.extended === true };
   }
 
   /**

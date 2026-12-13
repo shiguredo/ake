@@ -17,7 +17,7 @@ import type {
  * メッセージの互換性を壊す変更では値を上げる。ワーカーの名前にも含めるため、値が
  * 違えば別のワーカーになり、古い版のワーカーと新しい版のタブが接続することはない。
  */
-export const WORKER_PROTOCOL_VERSION = 12;
+export const WORKER_PROTOCOL_VERSION = 13;
 
 /** メンテナンスで使う時計の値 */
 export interface MaintenanceClock {
@@ -386,6 +386,15 @@ export type ResultValue =
        * テーブルの登録では、登録したテーブルの分を足した値を返す。
        */
       readonly startupExpiryCandidates?: StartupExpiryCandidates;
+      /**
+       * 共有しているエンジンの既存の登録を、末尾へのカラム追加で広げたかどうか
+       *
+       * テーブルの登録の応答でだけ返す。このタブの登録もカタログのレコードも無い
+       * 初回の登録でも、別のタブが同じテーブルを旧スキーマで登録していれば、ワーカーは
+       * エンジンのスキーマを広げ、旧スキーマの未公開セグメントを確定させる。高レベル API
+       * は、そのセグメントを commit 時に新しいスキーマで書き直すためにこれを使う。
+       */
+      readonly extended?: boolean;
     };
 
 /** 依頼の成功を知らせる応答 */

@@ -1567,6 +1567,115 @@ test("初回 commit の前にスキーマを広げても、拡張前の行を既
   );
 });
 
+test("タブをまたいだ初回登録でスキーマを広げても、別のタブの未公開の行を既定値で埋めて保持する", async ({
+  page,
+}) => {
+  // タブ A が旧スキーマで行を追加して flush だけし、commit しない間、タブ B が登録なしで
+  // 拡張スキーマの table() を初めて呼んで commit する。タブ B の低レベル Store の登録も
+  // カタログのレコードも無いため、スキーマの比較だけでは自分がエンジンのスキーマを広げたと
+  // 分からない。ワーカーの応答で検出し、未公開セグメントを新しいスキーマで書き直さないと、
+  // 旧スキーマの Parquet が新しい metadata.json に載り、read() が unknownColumn で失敗する
+  const directory = `iceberg-multitab-schema-${crypto.randomUUID()}`;
+  await page.goto("/iceberg.html");
+  await page.waitForFunction(() => typeof window.icebergExperiment === "object");
+  const second = await page.context().newPage();
+  try {
+    await second.goto("/iceberg.html");
+    await second.waitForFunction(() => typeof window.icebergExperiment === "object");
+    // タブ A は旧スキーマでテーブルを登録し、行を追加して flush する。commit はしない
+    await page.evaluate((name) => window.icebergExperiment.openIcebergShared(name), directory);
+    await page.evaluate(() => {
+      window.icebergExperiment.appendIcebergShared();
+    });
+    // タブ B はテーブルを登録せずにストアを開き、拡張スキーマで table() を初めて呼ぶ
+    await second.evaluate(
+      (name) => window.icebergExperiment.openIcebergUnregistered(name),
+      directory,
+    );
+    await second.evaluate(() => window.icebergExperiment.registerExtendedIcebergUnregistered());
+    await second.evaluate(() => {
+      window.icebergExperiment.appendExtendedIcebergUnregistered();
+    });
+    assert.equal(
+      await second.evaluate(() => window.icebergExperiment.commitIcebergUnregistered()),
+      1,
+    );
+    const secondRead = await second.evaluate(() =>
+      window.icebergExperiment.readIcebergUnregistered(),
+    );
+    // タブ A の旧スキーマの行も、追加したカラムの既定値で埋まっている
+    assert.deepEqual(
+      secondRead.rows,
+      [
+        { id: 1, note: "backfilled", level: 42 },
+        { id: 2, note: "explicit", level: 7 },
+      ],
+      `公開した版の行が既定値で埋まっていない: ${JSON.stringify(secondRead)}`,
+    );
+    assert.equal(
+      secondRead.droppedRows,
+      0,
+      `初回登録したタブが行を捨てている: ${JSON.stringify(secondRead)}`,
+    );
+    // 旧スキーマのままのタブ A からも、公開した版のすべての行を読める
+    const firstRead = await page.evaluate(() =>
+      window.icebergExperiment.readIcebergSharedSummary(),
+    );
+    assert.deepEqual(
+      firstRead.rows,
+      [
+        { id: 1, note: "backfilled", level: 42 },
+        { id: 2, note: "explicit", level: 7 },
+      ],
+      `先に登録したタブから公開した行を読めない: ${JSON.stringify(firstRead)}`,
+    );
+    assert.equal(
+      firstRead.droppedRows,
+      0,
+      `先に登録したタブが行を捨てている: ${JSON.stringify(firstRead)}`,
+    );
+  } finally {
+    await second
+      .evaluate(() => window.icebergExperiment.closeIcebergUnregistered())
+      .catch(() => {});
+    await page.evaluate(() => window.icebergExperiment.closeIcebergShared()).catch(() => {});
+    await second.close();
+  }
+});
+
+test("初回 commit の前に 2 回スキーマを広げ、既定値を省略して再登録しても保持する", async ({
+  page,
+}) => {
+  // 未公開のスキーマ変更がある間に同じテーブルを登録し直すと、登録の既定値が空になる。
+  // そのまま commit すると、未公開セグメントの書き直しで NULL を許容しない追加カラムを
+  // 埋められず、UnexpectedNull で失敗し続ける。2 回目の登録に含まれない既定値も
+  // 保持し、commit と read が成功しなければならない
+  const directory = `iceberg-repeat-schema-${crypto.randomUUID()}`;
+  await page.goto("/iceberg.html");
+  await page.waitForFunction(() => typeof window.icebergExperiment === "object");
+  const result = await page.evaluate(
+    (name) => window.icebergExperiment.schemaExtensionRepeatedBeforeFirstCommit(name),
+    directory,
+  );
+  // スキーマを広げる前の行も、1 回目と 2 回目の拡張で追加したカラムの既定値で埋まっている
+  assert.equal(result["droppedRows"], 0, `行を捨てている: ${JSON.stringify(result)}`);
+  assert.deepEqual(
+    result["rows"],
+    [
+      { id: 1, note: "backfilled", level: 42 },
+      { id: 2, note: "first", level: 42 },
+      { id: 3, note: "explicit", level: 7 },
+    ],
+    `拡張前の行が既定値で埋まっていない: ${JSON.stringify(result)}`,
+  );
+  // 公開した metadata.json のスキーマも、2 回の拡張をすべて含んでいる
+  assert.deepEqual(
+    result["userFields"],
+    ["id", "value", "name", "note", "level"],
+    `公開したスキーマが拡張されていない: ${JSON.stringify(result)}`,
+  );
+});
+
 test("スキーマの書き換えに失敗しても、書き換え中に別のタブが確定させたセグメントを失わない", async ({
   page,
   browserName,

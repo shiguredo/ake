@@ -85,6 +85,21 @@ const EXTENDED_SCHEMA = {
   note: "string?",
 } as const;
 
+/**
+ * NULL を許容しないカラムを追加したスキーマ
+ *
+ * 追加したカラムは、それ以前の行を既定値で埋めなければならない。複数タブの初回登録と、
+ * 初回 commit 前の再登録で、既定値が失われないことを確かめるために使う。
+ */
+const REQUIRED_EXTENDED_SCHEMA = {
+  ...BASIC_SCHEMA,
+  note: "string",
+  level: "int32",
+} as const;
+
+/** REQUIRED_EXTENDED_SCHEMA で追加したカラムの既定値 */
+const REQUIRED_EXTENDED_DEFAULTS = { note: "backfilled", level: 42 } as const;
+
 /** 全データ型のテーブルの名前 */
 const TYPES_TABLE = "types";
 
@@ -5620,6 +5635,114 @@ async function readIcebergSharedNotes(): Promise<string[]> {
   });
 }
 
+/** 共有の Iceberg ストアの行の要約と、捨てた行数を返す */
+async function readIcebergSharedSummary(): Promise<{
+  readonly rows: ReturnType<typeof summarizedRowsOf>;
+  readonly droppedRows: number;
+}> {
+  if (sharedIceberg === undefined) {
+    throw new Error("shared iceberg experiment is not open");
+  }
+  const rows = summarizedRowsOf(await sharedIceberg.store.read(BASIC_TABLE));
+  return { rows, droppedRows: sharedIceberg.store.droppedRows };
+}
+
+/** テーブルを登録せずに開いた共有の Iceberg ストア */
+interface UnregisteredIcebergState {
+  readonly store: IcebergStore;
+  /** NULL を許容しないカラムを追加したスキーマで初回登録した Table。登録するまでは undefined */
+  table?: Table<typeof REQUIRED_EXTENDED_SCHEMA>;
+}
+
+let unregisteredIceberg: UnregisteredIcebergState | undefined;
+
+/**
+ * テーブルを登録せずに共有の Iceberg ストアを開く
+ *
+ * 別のタブだけがテーブルを登録している状態を作るために使う。このタブの低レベル Store に
+ * は登録が無く、カタログにもレコードが無い。その状態から拡張したスキーマで table() を
+ * 初めて呼ぶと、ワーカーは共有しているエンジンの既存の登録を広げ、旧スキーマの未公開
+ * セグメントを確定させる。そのセグメントを commit 時に書き直せるかを確かめる。
+ */
+async function openIcebergUnregistered(directory: string): Promise<void> {
+  if (unregisteredIceberg !== undefined) {
+    throw new Error("unregistered iceberg experiment is already open");
+  }
+  const catalogName = catalogNameOf(directory);
+  // カタログなどの設定をもう一方のタブとそろえる。エンジンはもう一方のタブが起動して
+  // いるため、起動時の時計のずらし幅は実際には使われない
+  const store = await openIcebergStoreInternal(
+    {
+      directory,
+      catalogName,
+      autoCommitIntervalMs: 0,
+      autoCompactMinSegments: 0,
+      snapshotRetentionCount: 5,
+    },
+    { initialWallOffsetMs: -(Date.now() % 3_600_000) },
+  );
+  unregisteredIceberg = { store };
+}
+
+/**
+ * テーブルを登録したことのないタブで、NULL を許容しないカラムを追加したスキーマの
+ * table() を初めて呼ぶ
+ *
+ * この table() を呼ぶ時点では、このタブの低レベル Store の登録もカタログのレコードも無い。
+ * それでも、もう一方のタブが旧スキーマで確定させた未公開のセグメントを、commit 時に
+ * 新しいスキーマで書き直さなければならない。
+ */
+async function registerExtendedIcebergUnregistered(): Promise<void> {
+  if (unregisteredIceberg === undefined) {
+    throw new Error("unregistered iceberg experiment is not open");
+  }
+  unregisteredIceberg.table = await unregisteredIceberg.store.table(
+    BASIC_TABLE,
+    REQUIRED_EXTENDED_SCHEMA,
+    { defaults: REQUIRED_EXTENDED_DEFAULTS },
+  );
+}
+
+/** 初回登録した共有のテーブルへ、追加したカラムを含む行を 1 つ追加する */
+function appendExtendedIcebergUnregistered(): void {
+  const table = unregisteredIceberg?.table;
+  if (table === undefined) {
+    throw new Error("unregistered iceberg table is not registered");
+  }
+  table.append({ id: 2, value: 2, name: "initial", note: "explicit", level: 7 });
+}
+
+/** 初回登録した共有のストアを commit し、テーブルの新しい版を返す */
+async function commitIcebergUnregistered(): Promise<number> {
+  if (unregisteredIceberg === undefined) {
+    throw new Error("unregistered iceberg experiment is not open");
+  }
+  await unregisteredIceberg.store.commit();
+  return currentVersionOf(unregisteredIceberg.store, BASIC_TABLE);
+}
+
+/** 初回登録した共有のストアから読んだ行の要約と、捨てた行数を返す */
+async function readIcebergUnregistered(): Promise<{
+  readonly rows: ReturnType<typeof summarizedRowsOf>;
+  readonly droppedRows: number;
+}> {
+  if (unregisteredIceberg === undefined) {
+    throw new Error("unregistered iceberg experiment is not open");
+  }
+  const rows = summarizedRowsOf(await unregisteredIceberg.store.read(BASIC_TABLE));
+  return { rows, droppedRows: unregisteredIceberg.store.droppedRows };
+}
+
+/** 初回登録した共有のストアを閉じる */
+async function closeIcebergUnregistered(): Promise<void> {
+  const state = unregisteredIceberg;
+  if (state === undefined) {
+    return;
+  }
+  unregisteredIceberg = undefined;
+  await state.store.close();
+}
+
 /** 共有の Iceberg ストアで、指定した id 以下の行を削除する */
 function deleteIcebergShared(maxId: number): Promise<number> {
   if (sharedIceberg === undefined) {
@@ -6308,6 +6431,69 @@ async function schemaExtensionBeforeFirstCommitScenario(
 }
 
 /**
+ * 初回 commit の前に 2 回スキーマを広げ、2 回目の登録で既定値を省略しても保持することを
+ * 確かめる
+ *
+ * 未公開のスキーマ変更がある間に同じテーブルを登録し直すと、登録の既定値が空になる。
+ * そのまま commit すると、未公開セグメントの書き直しで NULL を許容しない追加カラムを
+ * 埋められず、UnexpectedNull で失敗し続ける。以前に指定した既定値を引き継ぎ、2 回目の
+ * 登録に含まれない既定値も保持しなければならない。
+ */
+async function schemaExtensionRepeatedBeforeFirstCommitScenario(
+  directory: string,
+): Promise<Record<string, unknown>> {
+  const catalogName = catalogNameOf(directory);
+  // 1 回目の拡張で追加するカラムだけを持つスキーマ
+  const noteSchema = { ...BASIC_SCHEMA, note: "string" } as const;
+  const store = await IcebergStore.open({
+    directory,
+    catalogName,
+    autoCommitIntervalMs: 0,
+    autoCompactMinSegments: 0,
+    snapshotRetentionCount: 5,
+  });
+  try {
+    // 一度も commit しないまま、基本スキーマの行を確定させる
+    const table = await store.table(BASIC_TABLE, BASIC_SCHEMA);
+    table.append({ id: 1, value: 1, name: "before" });
+    // 1 回目の拡張。note の既定値だけを指定する
+    const noted = await store.table(BASIC_TABLE, noteSchema, {
+      defaults: { note: "backfilled" },
+    });
+    noted.append({ id: 2, value: 2, name: "noted", note: "first" });
+    // 2 回目の拡張。level の既定値だけを指定し、1 回目に指定した note の既定値を含めない
+    const leveled = await store.table(BASIC_TABLE, REQUIRED_EXTENDED_SCHEMA, {
+      defaults: { level: 42 },
+    });
+    leveled.append({ id: 3, value: 3, name: "leveled", note: "explicit", level: 7 });
+    // 同じスキーマを既定値なしで登録し直しても、必要な既定値を保持しなければならない
+    await store.table(BASIC_TABLE, REQUIRED_EXTENDED_SCHEMA);
+    await store.commit();
+    const rows = summarizedRowsOf(await store.read(BASIC_TABLE));
+    const { droppedRows } = store;
+    const snapshot = await store.snapshot();
+    try {
+      const record = snapshot.records.get(BASIC_TABLE);
+      if (record === undefined) {
+        throw new Error("catalog record is missing");
+      }
+      return {
+        rows,
+        droppedRows,
+        // 公開した metadata.json のスキーマが、2 回の拡張をすべて含んでいることを確かめる
+        userFields: userFieldsOfMetadata(record.metadataBytes)?.map((field) => field.name) ?? [],
+        dataFiles: record.dataFiles.length,
+      };
+    } finally {
+      await snapshot.close();
+    }
+  } finally {
+    await store.close();
+    await IcebergStore.destroy(directory, catalogName).catch(() => {});
+  }
+}
+
+/**
  * スキーマの書き換えに失敗しても、書き換えの間に別のタブが確定させたセグメントを
  * 退役させないことを確かめる
  *
@@ -6562,6 +6748,19 @@ declare global {
       registerExtendedIcebergShared: () => Promise<void>;
       appendExtendedIcebergShared: () => void;
       readIcebergSharedNotes: () => Promise<string[]>;
+      readIcebergSharedSummary: () => Promise<{
+        readonly rows: ReturnType<typeof summarizedRowsOf>;
+        readonly droppedRows: number;
+      }>;
+      openIcebergUnregistered: (directory: string) => Promise<void>;
+      registerExtendedIcebergUnregistered: () => Promise<void>;
+      appendExtendedIcebergUnregistered: () => void;
+      commitIcebergUnregistered: () => Promise<number>;
+      readIcebergUnregistered: () => Promise<{
+        readonly rows: ReturnType<typeof summarizedRowsOf>;
+        readonly droppedRows: number;
+      }>;
+      closeIcebergUnregistered: () => Promise<void>;
       deleteIcebergShared: (maxId: number) => Promise<number>;
       compactIcebergShared: () => Promise<CompactionResult>;
       icebergSpecState: () => Promise<Record<string, unknown>>;
@@ -6575,6 +6774,9 @@ declare global {
       registrationSync: (directory: string) => Promise<Record<string, unknown>>;
       schemaExtensionBeforeFlush: (directory: string) => Promise<Record<string, unknown>>;
       schemaExtensionBeforeFirstCommit: (directory: string) => Promise<Record<string, unknown>>;
+      schemaExtensionRepeatedBeforeFirstCommit: (
+        directory: string,
+      ) => Promise<Record<string, unknown>>;
       schemaRewriteFailure: (directory: string) => Promise<Record<string, unknown>>;
     };
   }
@@ -6598,6 +6800,13 @@ window.icebergExperiment = {
   registerExtendedIcebergShared,
   appendExtendedIcebergShared,
   readIcebergSharedNotes,
+  readIcebergSharedSummary,
+  openIcebergUnregistered,
+  registerExtendedIcebergUnregistered,
+  appendExtendedIcebergUnregistered,
+  commitIcebergUnregistered,
+  readIcebergUnregistered,
+  closeIcebergUnregistered,
   deleteIcebergShared,
   compactIcebergShared,
   icebergSpecState,
@@ -6611,6 +6820,7 @@ window.icebergExperiment = {
   registrationSync: registrationSyncScenario,
   schemaExtensionBeforeFlush: schemaExtensionBeforeFlushScenario,
   schemaExtensionBeforeFirstCommit: schemaExtensionBeforeFirstCommitScenario,
+  schemaExtensionRepeatedBeforeFirstCommit: schemaExtensionRepeatedBeforeFirstCommitScenario,
   schemaRewriteFailure: schemaRewriteFailureScenario,
 };
 

@@ -628,7 +628,13 @@ export class IcebergStore {
     }
   }
 
-  /** テーブルを登録する。スキーマは commit 時のメタデータの組み立てに使う */
+  /**
+   * テーブルを登録する。スキーマは commit 時のメタデータの組み立てに使う
+   *
+   * 未公開のスキーマ変更がある間は、前の登録で指定した既定値を引き継ぐ。既定値を省略して
+   * 登録し直しても、commit 時に未公開のセグメントを新しいスキーマで書き直すための既定値は
+   * 失われない。
+   */
   async table<SchemaType extends Schema>(
     name: string,
     schema: SchemaType,
@@ -650,7 +656,10 @@ export class IcebergStore {
     // 不正な指定は、カタログやストレージに触れる前に拒否する
     const partition = normalizePartition(options.partition);
     validatePartition(partition, fields);
-    const defaults = defaultsOf(fields, options.defaults);
+    // 未公開のスキーマ変更がある間は、前に登録した既定値を引き継ぐ。省略した既定値で
+    // 登録し直すと、commit 時の未公開セグメントの書き直しで NULL を許容しないカラムを
+    // 埋められなくなる
+    const defaults = this.#defaultsWithPendingChange(name, defaultsOf(fields, options.defaults));
     const change = await this.#schemaChangeOf(name, fields, defaults);
     if (change === "mismatch") {
       throw new SchemaMismatchError(name);
@@ -661,7 +670,7 @@ export class IcebergStore {
     // エンジンは保持期間なしで起動しているため、保持期間と時間 transform の幅の比較は
     // ここで行う。履歴のどの spec も、時間 transform のウィンドウの幅以上でなければならない
     this.#ensureRetentionCovers(name, partitions.specs);
-    const table = await this.#store.table(name, schema, {
+    const registration = await this.#store.tableWithRegistration(name, schema, {
       defaults,
       partition,
       partitions: partitions.specs,
@@ -673,10 +682,13 @@ export class IcebergStore {
       defaults,
       partitions,
     });
-    if (change === "extend") {
+    // 共有しているエンジンの既存の登録を広げた場合も、未公開のセグメントを新しい
+    // スキーマで書き直す必要がある。このタブの登録もカタログのレコードも無い初回の
+    // 登録では、#schemaChangeOf は "same" を返すため、ワーカーの応答で補う
+    if (change === "extend" || registration.extended) {
       this.#pendingSchemaChanges.add(name);
     }
-    return table;
+    return registration.table;
   }
 
   /**
@@ -1120,17 +1132,38 @@ export class IcebergStore {
     if (await matchesIcebergSchema(record, fields)) {
       return "same";
     }
+    // ここに来る時点では、カタログのスキーマとは一致していない。カタログのスキーマからの
+    // 末尾への追加だけを、既定値の有無も含めて同じ判定に任せる
     const current = userFieldsOfMetadata(record.metadataBytes);
-    if (current === undefined || !fieldsExtend(current, fields)) {
+    if (current === undefined) {
       return "mismatch";
     }
-    // 既存の行を埋める必要があるため、NULL を許容しないカラムには既定値が要る
-    for (const field of fields.slice(current.length)) {
-      if (!field.nullable && defaults[field.name] === undefined) {
-        return "mismatch";
-      }
+    const catalogChange = schemaChangeAgainst(current, fields, defaults);
+    // カタログのカラム定義と同じなのに一致しない場合は、field ID などの定義が食い違って
+    // いる。書き直しても読めないファイルになるため受け付けない
+    return catalogChange === "same" ? "mismatch" : catalogChange;
+  }
+
+  /**
+   * 未公開のスキーマ変更がある間は、前に登録した既定値を引き継ぐ
+   *
+   * 同じスキーマで既定値を省略して登録し直すと、このタブの登録の既定値が空になり、
+   * commit 時に未公開のセグメントを新しいスキーマで書き直すとき、NULL を許容しない
+   * 追加カラムを埋められずに `UnexpectedNull` で失敗し続ける。書き直しが済むまでは、
+   * 前に登録した既定値で補う。
+   *
+   * 今回の登録で明示した既定値を優先する。以前の既定値は、新しい既定値が無いカラムだけを
+   * 埋める。
+   */
+  #defaultsWithPendingChange(name: string, defaults: ColumnDefaults): ColumnDefaults {
+    if (!this.#pendingSchemaChanges.has(name) && !this.#pendingSchemaAdoptions.has(name)) {
+      return defaults;
     }
-    return "extend";
+    const registered = this.#tables.get(name);
+    if (registered === undefined || registered.kind !== "scalar") {
+      return defaults;
+    }
+    return { ...registered.defaults, ...defaults };
   }
 
   /**

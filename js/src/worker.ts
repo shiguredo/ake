@@ -412,18 +412,21 @@ function openStore(port: MessagePort): OpenStore {
  * テーブルを作る。同じ定義で作成済みであれば、何もしない
  *
  * 複数のタブが同じテーブルを使うためである。違う定義で作成済みの場合は例外を投げる。
+ * 末尾へのカラム追加でエンジンのスキーマを広げた場合は、その事実を真として返す。
+ * エンジンは旧スキーマの開いているセグメントを確定させるため、高レベル API は commit
+ * 時にそのセグメントを新しいスキーマで書き直す必要がある。
  */
 function createTable(
   current: OpenStore,
   request: CreateTableRequest | CreateJsonTableRequest,
-): void {
+): boolean {
   const definition = tableDefinitionOf(request);
   // 省略は既定の時間 transform を明示したのと同じ扱いにする
   const partition = request.partition ?? [{ transform: "hour" }];
   const existing = current.tables.get(request.name);
   if (existing !== undefined) {
     if (existing.definition === definition) {
-      return;
+      return false;
     }
     // 末尾へのカラム追加は、エンジンのスキーマを広げる。既存のデータは NULL で埋める
     if (
@@ -438,7 +441,7 @@ function createTable(
         fields: request.fields,
         ...(partition === undefined ? {} : { partition }),
       });
-      return;
+      return true;
     }
     throw tableDefinitionConflict(request.name);
   }
@@ -475,6 +478,7 @@ function createTable(
       ...(request.partition === undefined ? {} : { partition }),
     });
   }
+  return false;
 }
 
 /**
@@ -625,10 +629,11 @@ function handle(
     case "createTable":
     case "createJsonTable": {
       const current = openStore(port);
-      createTable(current, request);
+      const extended = createTable(current, request);
       // 期限切れに見えるパーティションの概要は、テーブルの spec が分かってから数える
       return {
         kind: "done",
+        extended,
         startupExpiryCandidates: current.runner.startupExpiryCandidates(),
       };
     }
