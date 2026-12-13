@@ -43,6 +43,7 @@ import type {
 import { parseSealedSegmentPath } from "../segment_path.ts";
 import {
   Store,
+  isStoreSchemaMismatchError,
   isTimePartitionSegment,
   openConfiguredStore,
   registerStoreInternalOperations,
@@ -670,12 +671,23 @@ export class IcebergStore {
     // エンジンは保持期間なしで起動しているため、保持期間と時間 transform の幅の比較は
     // ここで行う。履歴のどの spec も、時間 transform のウィンドウの幅以上でなければならない
     this.#ensureRetentionCovers(name, partitions.specs);
-    const registration = await this.#store.tableWithRegistration(name, schema, {
-      defaults,
-      partition,
-      partitions: partitions.specs,
-      defaultSpecId: partitions.currentSpecId,
-    });
+    // 共有しているエンジンの既存の登録を、NULL を許容しないカラムを含む末尾への追加で
+    // 広げるときに既定値が足りなければ、ワーカーはエンジンを変更せずに拒否する。この
+    // タブの登録もカタログのレコードも無い初回の登録でも起きるため、カタログのスキーマ
+    // との不一致と同じ SchemaMismatchError として伝える
+    const registration = await this.#store
+      .tableWithRegistration(name, schema, {
+        defaults,
+        partition,
+        partitions: partitions.specs,
+        defaultSpecId: partitions.currentSpecId,
+      })
+      .catch((error: unknown): never => {
+        if (isStoreSchemaMismatchError(error)) {
+          throw new SchemaMismatchError(name);
+        }
+        throw error;
+      });
     this.#tables.set(name, {
       kind: "scalar",
       schema,

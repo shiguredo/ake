@@ -5703,6 +5703,47 @@ async function registerExtendedIcebergUnregistered(): Promise<void> {
   );
 }
 
+/**
+ * テーブルを登録したことのないタブで、NULL を許容しないカラムを追加したスキーマの
+ * table() を既定値なしで呼び、拒否された理由を返す
+ *
+ * このタブの低レベル Store の登録もカタログのレコードも無いため、スキーマの比較だけでは
+ * 共有しているエンジンの既存の登録を広げると分からない。ワーカーが alterTable の前に
+ * 既定値の不足を見つけ、エンジンを変更しないことを確かめる。
+ */
+async function registerExtendedIcebergUnregisteredWithoutDefaults(): Promise<string> {
+  if (unregisteredIceberg === undefined) {
+    throw new Error("unregistered iceberg experiment is not open");
+  }
+  try {
+    await unregisteredIceberg.store.table(BASIC_TABLE, REQUIRED_EXTENDED_SCHEMA);
+  } catch (error) {
+    return error instanceof SchemaMismatchError
+      ? "SchemaMismatchError"
+      : `unknown: ${String(error)}`;
+  }
+  return "none";
+}
+
+/**
+ * テーブルを登録したことのないタブで、旧スキーマの table() を呼び、結果を返す
+ *
+ * 既定値の不足で初回の拡張登録を拒否した後も、共有しているエンジンのスキーマが旧スキーマの
+ * ままであることを確かめる。エンジンのスキーマが広がっていれば、旧スキーマの登録は定義の
+ * 衝突になり、table() は失敗する。
+ */
+async function registerBasicIcebergUnregistered(): Promise<string> {
+  if (unregisteredIceberg === undefined) {
+    throw new Error("unregistered iceberg experiment is not open");
+  }
+  try {
+    await unregisteredIceberg.store.table(BASIC_TABLE, BASIC_SCHEMA);
+  } catch (error) {
+    return `rejected: ${String(error)}`;
+  }
+  return "registered";
+}
+
 /** 初回登録した共有のテーブルへ、追加したカラムを含む行を 1 つ追加する */
 function appendExtendedIcebergUnregistered(): void {
   const table = unregisteredIceberg?.table;
@@ -6753,6 +6794,8 @@ declare global {
         readonly droppedRows: number;
       }>;
       openIcebergUnregistered: (directory: string) => Promise<void>;
+      registerExtendedIcebergUnregisteredWithoutDefaults: () => Promise<string>;
+      registerBasicIcebergUnregistered: () => Promise<string>;
       registerExtendedIcebergUnregistered: () => Promise<void>;
       appendExtendedIcebergUnregistered: () => void;
       commitIcebergUnregistered: () => Promise<number>;
@@ -6802,6 +6845,8 @@ window.icebergExperiment = {
   readIcebergSharedNotes,
   readIcebergSharedSummary,
   openIcebergUnregistered,
+  registerExtendedIcebergUnregisteredWithoutDefaults,
+  registerBasicIcebergUnregistered,
   registerExtendedIcebergUnregistered,
   appendExtendedIcebergUnregistered,
   commitIcebergUnregistered,

@@ -41,10 +41,13 @@ export class SnapshotAtNotFoundError extends Error {
   }
 }
 
-/** カタログに保存しているスキーマと、登録しようとしているスキーマが違う */
+/**
+ * カタログに保存しているスキーマ、または共有しているエンジンの既存の登録のスキーマと、
+ * 登録しようとしているスキーマが違う
+ */
 export class SchemaMismatchError extends Error {
   constructor(table: string) {
-    super(`schema does not match the catalog: table=${table}`);
+    super(`schema does not match the existing table: table=${table}`);
     this.name = "SchemaMismatchError";
   }
 }

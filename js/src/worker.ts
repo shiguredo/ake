@@ -8,11 +8,15 @@
 // SharedWorker interface"。同じオリジンの、スクリプトの URL と名前が同じ SharedWorker は、
 // 1 つのワーカーを共有する。Living Standard であり、将来変更される可能性がある。
 
+// 拒否の理由をタブへ伝えるため、エラーの種類ごとにクラスを持つ
+// oxlint-disable max-classes-per-file
+
 import { EngineRunner } from "./engine.ts";
 import { snapshotLockName } from "./lock.ts";
 import {
   WORKER_PROTOCOL_VERSION,
   fieldsExtend,
+  missingDefaultsOf,
   tableDefinitionConflict,
   tableDefinitionOf,
 } from "./messages.ts";
@@ -100,6 +104,16 @@ interface OpenStore {
 /** 起動済みのエンジンと異なるリテンションが明示された */
 class RetentionConflictError extends Error {
   override name = "RetentionConflictError";
+}
+
+/**
+ * 共有しているエンジンの既存の登録を、受け取ったスキーマで広げられない
+ *
+ * 末尾へのカラム追加で NULL を許容しないカラムに既定値が無い場合に投げる。エンジンは
+ * 変更しない。
+ */
+class SchemaMismatchRequestError extends Error {
+  override name = "SchemaMismatchRequestError";
 }
 
 /** 開いているストア。開いているタブがない間は undefined */
@@ -435,6 +449,20 @@ function createTable(
       isSamePartitionDefinition(existing.partition ?? [{ transform: "hour" }], partition ?? []) &&
       fieldsExtend(existing.fields, request.fields)
     ) {
+      // 追加するカラムは、それ以前の行を既定値で埋めなければならない。共有している
+      // エンジンを広げる前に確かめ、足りなければエンジンを変更せずに拒否する。この
+      // タブが低レベル API で登録済みの場合は同じ検証を通っているが、別のタブが登録
+      // したエンジンを初回登録で広げる場合もここで確かめる
+      const missing = missingDefaultsOf(
+        existing.fields,
+        request.fields,
+        (column) => request.defaults?.[column] !== undefined,
+      );
+      if (missing.length > 0) {
+        throw new SchemaMismatchRequestError(
+          `schema does not match the engine: table=${request.name}, missingDefaults=${JSON.stringify(missing)}`,
+        );
+      }
       current.runner.alterTable(request.name, request.fields);
       current.tables.set(request.name, {
         definition,
@@ -772,6 +800,8 @@ function respondError(port: MessagePort, id: number, error: unknown): void {
   const message = messageOf(error);
   if (error instanceof RetentionConflictError) {
     respond(port, { type: "error", id, message, code: "retentionConflict" });
+  } else if (error instanceof SchemaMismatchRequestError) {
+    respond(port, { type: "error", id, message, code: "schemaMismatch" });
   } else {
     respond(port, { type: "error", id, message });
   }

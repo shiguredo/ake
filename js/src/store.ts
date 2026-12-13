@@ -6,6 +6,7 @@ import type { JsonSchema } from "./json.ts";
 import {
   WORKER_PROTOCOL_VERSION,
   fieldsExtend,
+  missingDefaultsOf,
   tableDefinitionConflict,
   tableDefinitionOf,
 } from "./messages.ts";
@@ -116,6 +117,29 @@ function retentionConflictError(message: string): Error {
  */
 export function isStoreRetentionConflictError(error: unknown): boolean {
   return error instanceof Error && error.name === RETENTION_CONFLICT_ERROR_NAME;
+}
+
+/** 共有しているエンジンの登録を広げられないことを示すエラー名 */
+const SCHEMA_MISMATCH_ERROR_NAME = "StoreSchemaMismatchError";
+
+/**
+ * 共有しているエンジンの既存の登録を、送ったスキーマで広げられないことを示すエラーを作る
+ *
+ * ワーカーは、末尾へのカラム追加で NULL を許容しないカラムに既定値が無ければ、エンジンを
+ * 変更せずにこのコードで拒否する。高レベル API は、これをカタログとのスキーマの不一致と
+ * 同じエラーに変換する。
+ */
+function schemaMismatchError(message: string): Error {
+  const error = new Error(message);
+  error.name = SCHEMA_MISMATCH_ERROR_NAME;
+  return error;
+}
+
+/**
+ * エラーが、共有しているエンジンの登録を広げられなかったことを表すかどうかを返す
+ */
+export function isStoreSchemaMismatchError(error: unknown): boolean {
+  return error instanceof Error && error.name === SCHEMA_MISMATCH_ERROR_NAME;
 }
 
 /** 既定値を、ワーカーへ送る文字列にする */
@@ -710,6 +734,7 @@ export class Store {
       type: "createTable",
       name,
       fields,
+      defaults: wireDefaultsOf(fields, defaults),
       partition: currentPartition,
       ...(options.partitions === undefined
         ? {}
@@ -753,13 +778,16 @@ export class Store {
       if (!fieldsExtend(existing.fields, fields)) {
         throw tableDefinitionConflict(name);
       }
-      // 既存の行を埋める必要があるため、NULL を許容しないカラムには既定値が要る
-      for (const field of fields.slice(existing.fields.length)) {
-        if (!field.nullable && defaults[field.name] === undefined) {
-          throw new RangeError(
-            `default value is required for a non-nullable added column: column=${field.name}`,
-          );
-        }
+      // 既存の行を埋める必要があるため、NULL を許容しない追加カラムには既定値が要る
+      const missing = missingDefaultsOf(
+        existing.fields,
+        fields,
+        (column) => defaults[column] !== undefined,
+      );
+      if (missing.length > 0) {
+        throw new RangeError(
+          `default value is required for a non-nullable added column: table=${name}, columns=${missing.join(",")}`,
+        );
       }
       // スキーマを広げる前に、旧スキーマの未送信の行をワーカーへ送る。ワーカーは
       // 登録の依頼を受けた時点でエンジンのスキーマを広げるため、この後に旧スキーマの
@@ -1498,12 +1526,12 @@ export class Store {
     this.#pending.delete(response.id);
     if (response.type === "result") {
       pending.resolve(response.value);
+    } else if (response.code === "retentionConflict") {
+      pending.reject(retentionConflictError(response.message));
+    } else if (response.code === "schemaMismatch") {
+      pending.reject(schemaMismatchError(response.message));
     } else {
-      pending.reject(
-        response.code === "retentionConflict"
-          ? retentionConflictError(response.message)
-          : new Error(response.message),
-      );
+      pending.reject(new Error(response.message));
     }
   }
 

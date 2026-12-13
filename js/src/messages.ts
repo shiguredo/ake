@@ -17,7 +17,7 @@ import type {
  * メッセージの互換性を壊す変更では値を上げる。ワーカーの名前にも含めるため、値が
  * 違えば別のワーカーになり、古い版のワーカーと新しい版のタブが接続することはない。
  */
-export const WORKER_PROTOCOL_VERSION = 13;
+export const WORKER_PROTOCOL_VERSION = 14;
 
 /** メンテナンスで使う時計の値 */
 export interface MaintenanceClock {
@@ -85,6 +85,16 @@ export interface CreateTableRequest {
   readonly id: number;
   readonly name: string;
   readonly fields: readonly FieldDefinition[];
+  /**
+   * 末尾へ追加するカラムの既定値。カラム名から、ワーカーへ送る文字列への対応である
+   *
+   * 共有しているエンジンに、このタブがまだ登録していないテーブルがある場合、ワーカーは
+   * 既存の登録のスキーマを末尾へのカラム追加で広げる。そのとき、NULL を許容しない追加
+   * カラムには、既存の行を埋める既定値が要る。ワーカーは `alterTable` の前に、この対応に
+   * 値があるかを確かめる。カラムの型に合わせた値への変換は、登録を依頼する側が済ませて
+   * おく。
+   */
+  readonly defaults?: Readonly<Record<string, string>>;
   /**
    * パーティションの指定。省略した場合は受け付けた時刻の 1 時間ごとのパーティションになる
    *
@@ -191,6 +201,28 @@ export function fieldsExtend(
       );
     })
   );
+}
+
+/**
+ * 末尾へ追加するカラムのうち、既定値の無いものの名前を返す
+ *
+ * `current` から `next` へ末尾へのカラム追加で広げるとき、NULL を許容しないカラムには
+ * 既存の行を埋める既定値が要る。`current` の長さより後ろのカラムだけを対象にする。
+ * 既定値があるかどうかは呼び出し側が決める。低レベル API は値そのものを、ワーカーは
+ * メッセージに載った文字列を持つためである。
+ */
+export function missingDefaultsOf(
+  current: readonly FieldDefinition[],
+  next: readonly FieldDefinition[],
+  hasDefault: (name: string) => boolean,
+): string[] {
+  const missing: string[] = [];
+  for (const field of next.slice(current.length)) {
+    if (!field.nullable && !hasDefault(field.name)) {
+      missing.push(field.name);
+    }
+  }
+  return missing;
 }
 
 /** 同名のテーブルが異なる定義で登録されている */
@@ -409,7 +441,7 @@ export interface ErrorResponse {
   readonly type: "error";
   readonly id: number;
   readonly message: string;
-  readonly code?: "retentionConflict";
+  readonly code?: "retentionConflict" | "schemaMismatch";
 }
 
 /** 行を保存できずに捨てたことを知らせる通知 */
