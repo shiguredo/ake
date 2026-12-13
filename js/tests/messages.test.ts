@@ -2,11 +2,22 @@
 //
 // 共有しているエンジンの既存の登録を広げるとき、ワーカーは NULL を許容しない追加カラムに
 // 既定値があるかを `alterTable` の前に確かめる。低レベル API も同じ判定を使う。
+//
+// 既定値の有無は、必ず自身のプロパティで判定する。`toString` などの継承したプロパティを
+// 既定値と取り違えると、既定値が無いのに登録を通してしまう。
 
 import { assert, test } from "vite-plus/test";
 
 import { missingDefaultsOf } from "../src/messages.ts";
-import type { FieldDefinition } from "../src/schema.ts";
+import {
+  defaultsRecord,
+  defaultsOf,
+  ensureRewritableDefaults,
+  hasDefaultValue,
+  mergeDefaults,
+  wireDefaultsOf,
+} from "../src/schema.ts";
+import type { ColumnDefaults, FieldDefinition } from "../src/schema.ts";
 
 /** 登録済みのカラム */
 const CURRENT: readonly FieldDefinition[] = [
@@ -20,6 +31,31 @@ const ADDED: readonly FieldDefinition[] = [
   { name: "level", type: "int32", nullable: true },
 ];
 
+/** Object.prototype と同名になるカラムの名前 */
+const PROTOTYPE_NAMES = ["toString", "constructor", "__proto__"] as const;
+
+/** Object.prototype と同名のカラムを追加する前のスキーマ */
+const PROTOTYPE_CURRENT: readonly FieldDefinition[] = [
+  { name: "id", type: "int32", nullable: false },
+];
+
+/** Object.prototype と同名のカラムだけを追加するスキーマ */
+const PROTOTYPE_ADDED: readonly FieldDefinition[] = PROTOTYPE_NAMES.map((name) => ({
+  name,
+  type: "string" as const,
+  nullable: false,
+}));
+
+/** Object.prototype と同名のカラムを追加したスキーマ */
+const PROTOTYPE_EXTENDED: readonly FieldDefinition[] = [...PROTOTYPE_CURRENT, ...PROTOTYPE_ADDED];
+
+/** Object.prototype と同名のカラムに明示した既定値 */
+const PROTOTYPE_DEFAULTS: ColumnDefaults = {
+  toString: "t",
+  constructor: "c",
+  ["__proto__"]: "p",
+};
+
 test("NULL を許容しない追加カラムに既定値が無ければ、その名前を返す", () => {
   // 既定値を持たない note だけを不足として返し、NULL を許容する level は返さない
   const missing = missingDefaultsOf(CURRENT, [...CURRENT, ...ADDED], () => false);
@@ -27,7 +63,7 @@ test("NULL を許容しない追加カラムに既定値が無ければ、その
 });
 
 test("NULL を許容しない追加カラムに既定値があれば、不足として返さない", () => {
-  // 追加する 2 つのカラムの両方に既定値があるため、不足は無い
+  // NULL を許容しない note に既定値があり、NULL を許容する level は既定値を必要としない
   const missing = missingDefaultsOf(CURRENT, [...CURRENT, ...ADDED], (name) => name === "note");
   assert.deepEqual(missing, [], `不足の判定が違う: ${JSON.stringify(missing)}`);
 });
@@ -41,4 +77,78 @@ test("登録済みのカラムに既定値が無くても、追加カラムで�
 test("追加カラムが無ければ、常に不足として返さない", () => {
   const missing = missingDefaultsOf([], [], () => false);
   assert.deepEqual(missing, [], `不足の判定が違う: ${JSON.stringify(missing)}`);
+});
+
+test("Object.prototype と同名の追加カラムも、既定値が無ければ不足として返す", () => {
+  // 既定値の対応が通常のオブジェクトだと、toString などが継承されて既定値があるように
+  // 見えてしまう。自身のプロパティだけを見ることで、不足を見逃さない
+  const defaults = defaultsOf(PROTOTYPE_EXTENDED);
+  const missing = missingDefaultsOf(PROTOTYPE_CURRENT, PROTOTYPE_EXTENDED, (name) =>
+    hasDefaultValue(defaults, name),
+  );
+  assert.deepEqual(
+    missing,
+    [...PROTOTYPE_NAMES],
+    `継承したプロパティを既定値と取り違えている: ${JSON.stringify(missing)}`,
+  );
+});
+
+test("Object.prototype と同名の追加カラムに明示的な既定値があれば、不足として返さない", () => {
+  // __proto__ への代入は通常のオブジェクトでは無視されるため、既定値の対応は
+  // プロトタイプを持たないオブジェクトで作る。3 つとも自身のプロパティとして残る
+  const defaults = defaultsOf(PROTOTYPE_EXTENDED, PROTOTYPE_DEFAULTS);
+  assert.isNull(Object.getPrototypeOf(defaults), "既定値の対応にプロトタイプが設定されている");
+  for (const name of PROTOTYPE_NAMES) {
+    assert.ok(Object.hasOwn(defaults, name), `既定値が自身のプロパティになっていない: ${name}`);
+  }
+  const missing = missingDefaultsOf(PROTOTYPE_CURRENT, PROTOTYPE_EXTENDED, (name) =>
+    hasDefaultValue(defaults, name),
+  );
+  assert.deepEqual(missing, [], `明示した既定値を不足として返している: ${JSON.stringify(missing)}`);
+});
+
+test("Object.prototype と同名のカラムの既定値も、ワーカーへ送る文字列になる", () => {
+  // ワーカーへ送る対応も、プロトタイプを持たないオブジェクトにして継承値の混入を防ぐ
+  const wire = wireDefaultsOf(
+    PROTOTYPE_EXTENDED,
+    defaultsOf(PROTOTYPE_EXTENDED, PROTOTYPE_DEFAULTS),
+  );
+  assert.isNull(
+    Object.getPrototypeOf(wire),
+    "ワーカーへ送る既定値の対応にプロトタイプが設定されている",
+  );
+  assert.equal(wire["toString"], "t", `toString の既定値が違う: ${JSON.stringify(wire)}`);
+  assert.equal(wire["constructor"], "c", `constructor の既定値が違う: ${JSON.stringify(wire)}`);
+  assert.equal(wire["__proto__"], "p", `__proto__ の既定値が違う: ${JSON.stringify(wire)}`);
+});
+
+test("Object.prototype と同名のカラムの既定値を、再登録で引き継げる", () => {
+  // 未公開のスキーマ変更がある間は、前に登録した既定値を引き継ぐ。__proto__ と同名の
+  // カラムの既定値も、プロトタイプを持たない対応にまとめることで失わない
+  const merged = mergeDefaults({ note: "previous" }, { ["__proto__"]: "p" });
+  assert.equal(merged["__proto__"], "p", "__proto__ と同名のカラムの既定値が失われている");
+  assert.equal(merged["note"], "previous", "以前の既定値が失われている");
+  assert.isNull(
+    Object.getPrototypeOf(merged),
+    "引き継いだ既定値の対応にプロトタイプが設定されている",
+  );
+});
+
+test("Object.prototype と同名の binary カラムに既定値が無ければ、登録を拒否しない", () => {
+  // defaults[field.name] で判定すると、toString では継承した関数が見つかり、既定値が
+  // あるように見えてしまう。自身のプロパティだけを見て、拒否しないことを確かめる
+  const fields: readonly FieldDefinition[] = PROTOTYPE_NAMES.map((name) => ({
+    name,
+    type: "binary" as const,
+    nullable: false,
+  }));
+  const defaults = defaultsRecord();
+  // 例外が起きればテストが失敗する。継承した toString を既定値と取り違えていれば、
+  // binary の既定値として拒否されてしまう
+  ensureRewritableDefaults(fields, defaults);
+  assert.equal(
+    hasDefaultValue(defaults, "toString"),
+    false,
+    "継承したプロパティを既定値として見ている",
+  );
 });

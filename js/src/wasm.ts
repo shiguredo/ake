@@ -8,6 +8,7 @@ import { normalizePartition, partitionTransformOf } from "./partition.ts";
 import type { PartitionHistory } from "./partition.ts";
 import { normalizeRetention } from "./retention.ts";
 import type { RetentionOptions } from "./retention.ts";
+import { hasDefaultValue } from "./schema.ts";
 import type {
   ColumnData,
   FieldDefinition,
@@ -945,7 +946,7 @@ export class AkeEngine {
       engine.schemaClear();
       for (const field of fields) {
         engine.schemaAdd(field.name, COLUMN_TYPES[field.type], field.nullable);
-        const value = defaults[field.name];
+        const value = hasDefaultValue(defaults, field.name) ? defaults[field.name] : undefined;
         if (value !== undefined) {
           engine.schemaSetDefault(field.name, COLUMN_TYPES[field.type], value);
         }

@@ -1732,6 +1732,235 @@ test("タブをまたいだ初回登録で既定値のない必須カラムを�
   }
 });
 
+test("タブをまたいだ初回登録で Object.prototype と同名の必須カラムを追加すると、既定値が無ければ SchemaMismatchError になる", async ({
+  page,
+}) => {
+  // タブ A が旧スキーマで行を追加して flush だけし、commit しない間、タブ B が登録なしで
+  // toString を追加したスキーマの table() を既定値なしで初めて呼ぶ。既定値の有無を
+  // 継承したプロパティで判定すると、Object.prototype.toString が既定値として見えてしまい、
+  // 既定値が無いのにワーカーが alterTable してしまう。自身のプロパティだけを見て、
+  // エンジンを変更せずに拒否することを確かめる
+  const directory = `iceberg-multitab-prototype-${crypto.randomUUID()}`;
+  await page.goto("/iceberg.html");
+  await page.waitForFunction(() => typeof window.icebergExperiment === "object");
+  const second = await page.context().newPage();
+  try {
+    await second.goto("/iceberg.html");
+    await second.waitForFunction(() => typeof window.icebergExperiment === "object");
+    // タブ A は旧スキーマでテーブルを登録し、行を追加して flush する。commit はしない
+    await page.evaluate((name) => window.icebergExperiment.openIcebergShared(name), directory);
+    await page.evaluate(() => {
+      window.icebergExperiment.appendIcebergShared();
+    });
+    // タブ B はテーブルを登録せずにストアを開き、toString を追加したスキーマで table() を
+    // 既定値なしで初めて呼ぶ。既定値が無いため、登録は拒否される
+    await second.evaluate(
+      (name) => window.icebergExperiment.openIcebergUnregistered(name),
+      directory,
+    );
+    assert.equal(
+      await second.evaluate(() =>
+        window.icebergExperiment.registerPrototypeExtendedIcebergUnregisteredWithoutDefaults(),
+      ),
+      "SchemaMismatchError",
+      "prototype と同名の既定値のない初回の拡張登録が SchemaMismatchError になっていない",
+    );
+    // 共有しているエンジンのスキーマが旧スキーマのままであることを、旧スキーマの登録が
+    // 成功することで確かめる。エンジンのスキーマが広がっていれば定義の衝突で失敗する
+    assert.equal(
+      await second.evaluate(() => window.icebergExperiment.registerBasicIcebergUnregistered()),
+      "registered",
+      "既定値のない登録を拒否した後に、共有しているエンジンのスキーマが変わっている",
+    );
+    // 既定値を明示すれば登録でき、旧スキーマの行はその値で埋まる
+    await second.evaluate(() =>
+      window.icebergExperiment.registerPrototypeExtendedIcebergUnregistered(),
+    );
+    await second.evaluate(() => {
+      window.icebergExperiment.appendPrototypeExtendedIcebergUnregistered();
+    });
+    assert.equal(
+      await second.evaluate(() => window.icebergExperiment.commitIcebergUnregistered()),
+      1,
+      "既定値付きの拡張登録を commit できていない",
+    );
+    const secondRead = await second.evaluate(() =>
+      window.icebergExperiment.readPrototypeIcebergUnregistered(),
+    );
+    // タブ A の旧スキーマの行も、toString の既定値で埋まっている
+    assert.deepEqual(
+      secondRead.rows,
+      [
+        { id: 1, toString: "backfilled" },
+        { id: 2, toString: "explicit" },
+      ],
+      `prototype と同名のカラムが正しい値で読めない: ${JSON.stringify(secondRead)}`,
+    );
+    assert.equal(
+      secondRead.droppedRows,
+      0,
+      `初回登録したタブが行を捨てている: ${JSON.stringify(secondRead)}`,
+    );
+    // 旧スキーマのままのタブ A からも、公開した版のすべての行を読める
+    const firstRead = await page.evaluate(() =>
+      window.icebergExperiment.readIcebergSharedPrototype(),
+    );
+    assert.deepEqual(
+      firstRead.rows,
+      [
+        { id: 1, toString: "backfilled" },
+        { id: 2, toString: "explicit" },
+      ],
+      `先に登録したタブから公開した行を読めない: ${JSON.stringify(firstRead)}`,
+    );
+  } finally {
+    await second
+      .evaluate(() => window.icebergExperiment.closeIcebergUnregistered())
+      .catch(() => {});
+    await page.evaluate(() => window.icebergExperiment.closeIcebergShared()).catch(() => {});
+    await second.close();
+  }
+});
+
+test("タブをまたいだ初回登録で Object.prototype と同名の NULL を許容するカラムを追加しても、既定値を継承したプロパティと取り違えない", async ({
+  page,
+}) => {
+  // タブ A が旧スキーマで行を追加して flush だけし、commit しない間、タブ B が登録なしで
+  // toString を NULL を許容するカラムとして追加したスキーマの table() を初めて呼ぶ。
+  // 既定値は要らないが、commit 時の書き直しで wasm へ既定値を渡す経路が継承した
+  // Object.prototype.toString を既定値と取り違えると、旧スキーマの行が関数の文字列表現で
+  // 埋まってしまう。NULL のまま書き直せることを確かめる
+  const directory = `iceberg-multitab-proto-null-${crypto.randomUUID()}`;
+  await page.goto("/iceberg.html");
+  await page.waitForFunction(() => typeof window.icebergExperiment === "object");
+  const second = await page.context().newPage();
+  try {
+    await second.goto("/iceberg.html");
+    await second.waitForFunction(() => typeof window.icebergExperiment === "object");
+    await page.evaluate((name) => window.icebergExperiment.openIcebergShared(name), directory);
+    await page.evaluate(() => {
+      window.icebergExperiment.appendIcebergShared();
+    });
+    await second.evaluate(
+      (name) => window.icebergExperiment.openIcebergUnregistered(name),
+      directory,
+    );
+    // NULL を許容するカラムは既定値が要らないため、初回の拡張登録は成功する
+    await second.evaluate(() =>
+      window.icebergExperiment.registerPrototypeNullableIcebergUnregistered(),
+    );
+    await second.evaluate(() => {
+      window.icebergExperiment.appendPrototypeNullableIcebergUnregistered();
+    });
+    assert.equal(
+      await second.evaluate(() => window.icebergExperiment.commitIcebergUnregistered()),
+      1,
+      "NULL を許容するカラムを追加した登録を commit できていない",
+    );
+    const secondRead = await second.evaluate(() =>
+      window.icebergExperiment.readPrototypeIcebergUnregistered(),
+    );
+    // 旧スキーマの行の toString は NULL のままであり、旧スキーマの行を関数の文字列表現で
+    // 埋めていない。新しい行は明示した値を持つ
+    assert.deepEqual(
+      secondRead.rows,
+      [
+        { id: 1, toString: "<null>" },
+        { id: 2, toString: "explicit" },
+      ],
+      `継承したプロパティを既定値として書き込んでいる: ${JSON.stringify(secondRead)}`,
+    );
+    assert.equal(
+      secondRead.droppedRows,
+      0,
+      `初回登録したタブが行を捨てている: ${JSON.stringify(secondRead)}`,
+    );
+    // 旧スキーマのままのタブ A からも、同じ行を読める
+    const firstRead = await page.evaluate(() =>
+      window.icebergExperiment.readIcebergSharedPrototype(),
+    );
+    assert.deepEqual(
+      firstRead.rows,
+      [
+        { id: 1, toString: "<null>" },
+        { id: 2, toString: "explicit" },
+      ],
+      `先に登録したタブから公開した行を読めない: ${JSON.stringify(firstRead)}`,
+    );
+  } finally {
+    await second
+      .evaluate(() => window.icebergExperiment.closeIcebergUnregistered())
+      .catch(() => {});
+    await page.evaluate(() => window.icebergExperiment.closeIcebergShared()).catch(() => {});
+    await second.close();
+  }
+});
+
+test("タブをまたいだ初回登録で互換でないスキーマや partition を渡すと、エンジンを変更せずに拒否する", async ({
+  page,
+}) => {
+  // タブ A が旧スキーマで行を追加して flush だけし、commit しない間、タブ B が登録なしで
+  // 末尾への追加になっていないスキーマや、違う partition spec の table() を初めて呼ぶ。
+  // どちらも共有しているエンジンの登録と合わないが、スキーマの不一致と partition spec の
+  // 不一致は、呼び出し側が判別できるよう別のエラーにする
+  const directory = `iceberg-multitab-incompat-${crypto.randomUUID()}`;
+  await page.goto("/iceberg.html");
+  await page.waitForFunction(() => typeof window.icebergExperiment === "object");
+  const second = await page.context().newPage();
+  try {
+    await second.goto("/iceberg.html");
+    await second.waitForFunction(() => typeof window.icebergExperiment === "object");
+    await page.evaluate((name) => window.icebergExperiment.openIcebergShared(name), directory);
+    await page.evaluate(() => {
+      window.icebergExperiment.appendIcebergShared();
+    });
+    await second.evaluate(
+      (name) => window.icebergExperiment.openIcebergUnregistered(name),
+      directory,
+    );
+    // 型を変えたスキーマは、末尾へのカラム追加ではないため SchemaMismatchError になる
+    assert.equal(
+      await second.evaluate(() =>
+        window.icebergExperiment.registerIncompatibleIcebergUnregistered(),
+      ),
+      "SchemaMismatchError",
+      "互換でない初回の登録が SchemaMismatchError になっていない",
+    );
+    // partition spec だけが違う場合は、スキーマの不一致とは区別する
+    assert.equal(
+      await second.evaluate(() =>
+        window.icebergExperiment.registerDayPartitionIcebergUnregistered(),
+      ),
+      "PartitionSpecMismatchError",
+      "初回の登録の partition spec の不一致が PartitionSpecMismatchError になっていない",
+    );
+    // どちらの拒否でもエンジンを変更していないことを、旧スキーマの登録が成功することで
+    // 確かめる。エンジンのスキーマか spec が変わっていれば、定義の衝突で失敗する
+    assert.equal(
+      await second.evaluate(() => window.icebergExperiment.registerBasicIcebergUnregistered()),
+      "registered",
+      "拒否した後に、共有しているエンジンの登録が変わっている",
+    );
+    // 旧スキーマの登録から commit でき、タブ A の旧スキーマの行も読める
+    assert.equal(
+      await second.evaluate(() => window.icebergExperiment.commitIcebergUnregistered()),
+      1,
+      "拒否の後に旧スキーマの登録を commit できていない",
+    );
+    assert.equal(
+      await page.evaluate(() => window.icebergExperiment.readIcebergShared()),
+      1,
+      "拒否の後に、先に登録したタブから行を読めない",
+    );
+  } finally {
+    await second
+      .evaluate(() => window.icebergExperiment.closeIcebergUnregistered())
+      .catch(() => {});
+    await page.evaluate(() => window.icebergExperiment.closeIcebergShared()).catch(() => {});
+    await second.close();
+  }
+});
+
 test("初回 commit の前に 2 回スキーマを広げ、既定値を省略して再登録しても保持する", async ({
   page,
 }) => {

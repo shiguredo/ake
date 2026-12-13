@@ -27,8 +27,10 @@ import {
   defaultsOf,
   ensureRewritableDefaults,
   fieldsOf,
+  hasDefaultValue,
   transferablesOf,
   validateName,
+  wireDefaultsOf,
 } from "./schema.ts";
 import type {
   ColumnData,
@@ -125,9 +127,10 @@ const SCHEMA_MISMATCH_ERROR_NAME = "StoreSchemaMismatchError";
 /**
  * 共有しているエンジンの既存の登録を、送ったスキーマで広げられないことを示すエラーを作る
  *
- * ワーカーは、末尾へのカラム追加で NULL を許容しないカラムに既定値が無ければ、エンジンを
- * 変更せずにこのコードで拒否する。高レベル API は、これをカタログとのスキーマの不一致と
- * 同じエラーに変換する。
+ * ワーカーは、共有しているエンジンの既存の登録と同じテーブル種別で、末尾へのカラム追加
+ * 以外の違いがある場合と、末尾へのカラム追加で NULL を許容しないカラムに既定値が無い
+ * 場合に、エンジンを変更せずにこのコードで拒否する。高レベル API は、これをカタログとの
+ * スキーマの不一致と同じエラーに変換する。
  */
 function schemaMismatchError(message: string): Error {
   const error = new Error(message);
@@ -142,22 +145,27 @@ export function isStoreSchemaMismatchError(error: unknown): boolean {
   return error instanceof Error && error.name === SCHEMA_MISMATCH_ERROR_NAME;
 }
 
-/** 既定値を、ワーカーへ送る文字列にする */
-function wireDefaultsOf(
-  fields: readonly FieldDefinition[],
-  defaults: ColumnDefaults,
-): Record<string, string> {
-  const values: Record<string, string> = {};
-  for (const field of fields) {
-    const value = defaults[field.name];
-    if (value !== undefined) {
-      if (field.type === "binary") {
-        throw new RangeError(`binary default is not supported: column=${field.name}`);
-      }
-      values[field.name] = String(value);
-    }
-  }
-  return values;
+/** 共有しているエンジンの partition spec と登録しようとしている指定が違うことを示すエラー名 */
+const PARTITION_SPEC_MISMATCH_ERROR_NAME = "StorePartitionSpecMismatchError";
+
+/**
+ * 共有しているエンジンの既存の登録と、送った partition spec が違うことを示すエラーを作る
+ *
+ * ワーカーは、同じテーブル種別で partition spec だけが違う場合に、エンジンを変更せずに
+ * このコードで拒否する。高レベル API は、これをカタログとの partition spec の不一致と
+ * 同じエラーに変換する。
+ */
+function partitionSpecMismatchError(message: string): Error {
+  const error = new Error(message);
+  error.name = PARTITION_SPEC_MISMATCH_ERROR_NAME;
+  return error;
+}
+
+/**
+ * エラーが、共有しているエンジンの partition spec と違うことを表すかどうかを返す
+ */
+export function isStorePartitionSpecMismatchError(error: unknown): boolean {
+  return error instanceof Error && error.name === PARTITION_SPEC_MISMATCH_ERROR_NAME;
 }
 
 export interface StoreOptions {
@@ -779,10 +787,8 @@ export class Store {
         throw tableDefinitionConflict(name);
       }
       // 既存の行を埋める必要があるため、NULL を許容しない追加カラムには既定値が要る
-      const missing = missingDefaultsOf(
-        existing.fields,
-        fields,
-        (column) => defaults[column] !== undefined,
+      const missing = missingDefaultsOf(existing.fields, fields, (column) =>
+        hasDefaultValue(defaults, column),
       );
       if (missing.length > 0) {
         throw new RangeError(
@@ -1530,6 +1536,8 @@ export class Store {
       pending.reject(retentionConflictError(response.message));
     } else if (response.code === "schemaMismatch") {
       pending.reject(schemaMismatchError(response.message));
+    } else if (response.code === "partitionSpecMismatch") {
+      pending.reject(partitionSpecMismatchError(response.message));
     } else {
       pending.reject(new Error(response.message));
     }

@@ -100,6 +100,43 @@ const REQUIRED_EXTENDED_SCHEMA = {
 /** REQUIRED_EXTENDED_SCHEMA で追加したカラムの既定値 */
 const REQUIRED_EXTENDED_DEFAULTS = { note: "backfilled", level: 42 } as const;
 
+/**
+ * Object.prototype と同名の必須カラムを追加したスキーマ
+ *
+ * 既定値の有無を継承したプロパティで判定すると、`toString` では
+ * `Object.prototype.toString` が既定値として見えてしまい、既定値が無いのに登録が通る。
+ * ワーカーと高レベル API が自身のプロパティだけを見ることを確かめるために使う。
+ */
+const PROTOTYPE_EXTENDED_SCHEMA = {
+  ...BASIC_SCHEMA,
+  toString: "string",
+} as const;
+
+/** PROTOTYPE_EXTENDED_SCHEMA で追加したカラムの正しい既定値 */
+const PROTOTYPE_EXTENDED_DEFAULTS = { toString: "backfilled" } as const;
+
+/**
+ * Object.prototype と同名の、NULL を許容するカラムを追加したスキーマ
+ *
+ * NULL を許容するため既定値は要らない。commit 時の書き直しで wasm へ既定値を渡す経路が、
+ * 継承した Object.prototype.toString を既定値と取り違えないことを確かめるために使う。
+ */
+const PROTOTYPE_NULLABLE_SCHEMA = {
+  ...BASIC_SCHEMA,
+  toString: "string?",
+} as const;
+
+/**
+ * 共有しているエンジンの登録と末尾への追加でない関係にあるスキーマ
+ *
+ * 初回の登録で互換でないスキーマを渡した場合の契約を確かめるために使う。
+ */
+const INCOMPATIBLE_SCHEMA = {
+  id: "int64",
+  value: "float64",
+  name: "string",
+} as const;
+
 /** 全データ型のテーブルの名前 */
 const TYPES_TABLE = "types";
 
@@ -259,6 +296,28 @@ function summarizedRowsOf(
       note: String(row["note"]),
       level: Number(row["level"]),
     }))
+    .toSorted((left, right) => left.id - right.id);
+}
+
+/**
+ * 読み取った行から、ID と Object.prototype と同名のカラムを ID の昇順で取り出す
+ *
+ * `toString` と同名のカラムが、継承したプロパティではなく保存した値として読めるかを
+ * 確かめるために使う。
+ */
+function prototypeSummarizedRowsOf(
+  rows: readonly Readonly<Record<string, unknown>>[],
+): readonly { readonly id: number; readonly toString: string }[] {
+  return rows
+    .map((row) => {
+      // 継承した Object.prototype.toString を読まないよう、自身のプロパティだけを見る
+      const value = Object.hasOwn(row, "toString") ? row["toString"] : undefined;
+      return {
+        id: Number(row["id"]),
+        // NULL の行は、空文字列の値と区別できるよう "<null>" にする
+        toString: typeof value === "string" ? value : "<null>",
+      };
+    })
     .toSorted((left, right) => left.id - right.id);
 }
 
@@ -5647,11 +5706,27 @@ async function readIcebergSharedSummary(): Promise<{
   return { rows, droppedRows: sharedIceberg.store.droppedRows };
 }
 
+/** 共有の Iceberg ストアの行の、Object.prototype と同名のカラムの値を返す */
+async function readIcebergSharedPrototype(): Promise<{
+  readonly rows: ReturnType<typeof prototypeSummarizedRowsOf>;
+  readonly droppedRows: number;
+}> {
+  if (sharedIceberg === undefined) {
+    throw new Error("shared iceberg experiment is not open");
+  }
+  const rows = prototypeSummarizedRowsOf(await sharedIceberg.store.read(BASIC_TABLE));
+  return { rows, droppedRows: sharedIceberg.store.droppedRows };
+}
+
 /** テーブルを登録せずに開いた共有の Iceberg ストア */
 interface UnregisteredIcebergState {
   readonly store: IcebergStore;
   /** NULL を許容しないカラムを追加したスキーマで初回登録した Table。登録するまでは undefined */
   table?: Table<typeof REQUIRED_EXTENDED_SCHEMA>;
+  /** Object.prototype と同名の必須カラムを追加したスキーマで初回登録した Table。登録するまでは undefined */
+  prototypeTable?: Table<typeof PROTOTYPE_EXTENDED_SCHEMA>;
+  /** Object.prototype と同名の NULL を許容するカラムを追加したスキーマで初回登録した Table */
+  prototypeNullableTable?: Table<typeof PROTOTYPE_NULLABLE_SCHEMA>;
 }
 
 let unregisteredIceberg: UnregisteredIcebergState | undefined;
@@ -5703,6 +5778,17 @@ async function registerExtendedIcebergUnregistered(): Promise<void> {
   );
 }
 
+/** テーブルの登録が拒否された理由を、呼び出し側が判別できるエラー名で返す */
+function registrationErrorNameOf(error: unknown): string {
+  if (error instanceof SchemaMismatchError) {
+    return "SchemaMismatchError";
+  }
+  if (error instanceof PartitionSpecMismatchError) {
+    return "PartitionSpecMismatchError";
+  }
+  return `unknown: ${String(error)}`;
+}
+
 /**
  * テーブルを登録したことのないタブで、NULL を許容しないカラムを追加したスキーマの
  * table() を既定値なしで呼び、拒否された理由を返す
@@ -5718,9 +5804,7 @@ async function registerExtendedIcebergUnregisteredWithoutDefaults(): Promise<str
   try {
     await unregisteredIceberg.store.table(BASIC_TABLE, REQUIRED_EXTENDED_SCHEMA);
   } catch (error) {
-    return error instanceof SchemaMismatchError
-      ? "SchemaMismatchError"
-      : `unknown: ${String(error)}`;
+    return registrationErrorNameOf(error);
   }
   return "none";
 }
@@ -5742,6 +5826,126 @@ async function registerBasicIcebergUnregistered(): Promise<string> {
     return `rejected: ${String(error)}`;
   }
   return "registered";
+}
+
+/**
+ * テーブルを登録したことのないタブで、末尾への追加になっていないスキーマの table() を
+ * 呼び、拒否された理由を返す
+ *
+ * 共有しているエンジンの既存の登録を、末尾へのカラム追加でないスキーマで置き換えようと
+ * しても、エンジンを変更せずに SchemaMismatchError になることを確かめる。
+ */
+async function registerIncompatibleIcebergUnregistered(): Promise<string> {
+  if (unregisteredIceberg === undefined) {
+    throw new Error("unregistered iceberg experiment is not open");
+  }
+  try {
+    await unregisteredIceberg.store.table(BASIC_TABLE, INCOMPATIBLE_SCHEMA);
+  } catch (error) {
+    return registrationErrorNameOf(error);
+  }
+  return "none";
+}
+
+/**
+ * テーブルを登録したことのないタブで、共有しているエンジンの登録と違う partition spec の
+ * table() を呼び、拒否された理由を返す
+ *
+ * スキーマの不一致とは区別され、PartitionSpecMismatchError になることを確かめる。
+ */
+async function registerDayPartitionIcebergUnregistered(): Promise<string> {
+  if (unregisteredIceberg === undefined) {
+    throw new Error("unregistered iceberg experiment is not open");
+  }
+  try {
+    await unregisteredIceberg.store.table(BASIC_TABLE, BASIC_SCHEMA, { partition: "day" });
+  } catch (error) {
+    return registrationErrorNameOf(error);
+  }
+  return "none";
+}
+
+/**
+ * テーブルを登録したことのないタブで、Object.prototype と同名の必須カラムを追加した
+ * スキーマの table() を既定値なしで呼び、拒否された理由を返す
+ *
+ * 既定値の有無を継承したプロパティで判定すると、`toString` では
+ * `Object.prototype.toString` が既定値として見えてしまい、登録が通る。ワーカーが自身の
+ * プロパティだけを見て、エンジンを変更せずに拒否することを確かめる。
+ */
+async function registerPrototypeExtendedIcebergUnregisteredWithoutDefaults(): Promise<string> {
+  if (unregisteredIceberg === undefined) {
+    throw new Error("unregistered iceberg experiment is not open");
+  }
+  try {
+    await unregisteredIceberg.store.table(BASIC_TABLE, PROTOTYPE_EXTENDED_SCHEMA);
+  } catch (error) {
+    return registrationErrorNameOf(error);
+  }
+  return "none";
+}
+
+/**
+ * テーブルを登録したことのないタブで、Object.prototype と同名の必須カラムを追加した
+ * スキーマの table() を既定値付きで呼ぶ
+ */
+async function registerPrototypeExtendedIcebergUnregistered(): Promise<void> {
+  if (unregisteredIceberg === undefined) {
+    throw new Error("unregistered iceberg experiment is not open");
+  }
+  unregisteredIceberg.prototypeTable = await unregisteredIceberg.store.table(
+    BASIC_TABLE,
+    PROTOTYPE_EXTENDED_SCHEMA,
+    { defaults: PROTOTYPE_EXTENDED_DEFAULTS },
+  );
+}
+
+/**
+ * テーブルを登録したことのないタブで、Object.prototype と同名の NULL を許容するカラムを
+ * 追加したスキーマの table() を呼ぶ
+ *
+ * NULL を許容するため既定値は要らない。共有しているエンジンのスキーマを広げた後の
+ * commit で、未公開のセグメントを新しいスキーマで書き直すときに、既定値の無いカラムへ
+ * 継承した Object.prototype.toString を渡さないことを確かめる。
+ */
+async function registerPrototypeNullableIcebergUnregistered(): Promise<void> {
+  if (unregisteredIceberg === undefined) {
+    throw new Error("unregistered iceberg experiment is not open");
+  }
+  unregisteredIceberg.prototypeNullableTable = await unregisteredIceberg.store.table(
+    BASIC_TABLE,
+    PROTOTYPE_NULLABLE_SCHEMA,
+  );
+}
+
+/** NULL を許容する toString カラムに値を入れた行を 1 つ追加する */
+function appendPrototypeNullableIcebergUnregistered(): void {
+  const table = unregisteredIceberg?.prototypeNullableTable;
+  if (table === undefined) {
+    throw new Error("prototype nullable iceberg table is not registered");
+  }
+  table.append({ id: 2, value: 2, name: "initial", toString: "explicit" });
+}
+
+/** 初回登録した共有のテーブルへ、Object.prototype と同名のカラムを含む行を 1 つ追加する */
+function appendPrototypeExtendedIcebergUnregistered(): void {
+  const table = unregisteredIceberg?.prototypeTable;
+  if (table === undefined) {
+    throw new Error("prototype extended iceberg table is not registered");
+  }
+  table.append({ id: 2, value: 2, name: "initial", toString: "explicit" });
+}
+
+/** 初回登録した共有のストアから、Object.prototype と同名のカラムを含む行の要約を返す */
+async function readPrototypeIcebergUnregistered(): Promise<{
+  readonly rows: ReturnType<typeof prototypeSummarizedRowsOf>;
+  readonly droppedRows: number;
+}> {
+  if (unregisteredIceberg === undefined) {
+    throw new Error("unregistered iceberg experiment is not open");
+  }
+  const rows = prototypeSummarizedRowsOf(await unregisteredIceberg.store.read(BASIC_TABLE));
+  return { rows, droppedRows: unregisteredIceberg.store.droppedRows };
 }
 
 /** 初回登録した共有のテーブルへ、追加したカラムを含む行を 1 つ追加する */
@@ -6793,9 +6997,24 @@ declare global {
         readonly rows: ReturnType<typeof summarizedRowsOf>;
         readonly droppedRows: number;
       }>;
+      readIcebergSharedPrototype: () => Promise<{
+        readonly rows: ReturnType<typeof prototypeSummarizedRowsOf>;
+        readonly droppedRows: number;
+      }>;
       openIcebergUnregistered: (directory: string) => Promise<void>;
       registerExtendedIcebergUnregisteredWithoutDefaults: () => Promise<string>;
       registerBasicIcebergUnregistered: () => Promise<string>;
+      registerIncompatibleIcebergUnregistered: () => Promise<string>;
+      registerDayPartitionIcebergUnregistered: () => Promise<string>;
+      registerPrototypeExtendedIcebergUnregisteredWithoutDefaults: () => Promise<string>;
+      registerPrototypeExtendedIcebergUnregistered: () => Promise<void>;
+      registerPrototypeNullableIcebergUnregistered: () => Promise<void>;
+      appendPrototypeNullableIcebergUnregistered: () => void;
+      appendPrototypeExtendedIcebergUnregistered: () => void;
+      readPrototypeIcebergUnregistered: () => Promise<{
+        readonly rows: ReturnType<typeof prototypeSummarizedRowsOf>;
+        readonly droppedRows: number;
+      }>;
       registerExtendedIcebergUnregistered: () => Promise<void>;
       appendExtendedIcebergUnregistered: () => void;
       commitIcebergUnregistered: () => Promise<number>;
@@ -6844,9 +7063,18 @@ window.icebergExperiment = {
   appendExtendedIcebergShared,
   readIcebergSharedNotes,
   readIcebergSharedSummary,
+  readIcebergSharedPrototype,
   openIcebergUnregistered,
   registerExtendedIcebergUnregisteredWithoutDefaults,
   registerBasicIcebergUnregistered,
+  registerIncompatibleIcebergUnregistered,
+  registerDayPartitionIcebergUnregistered,
+  registerPrototypeExtendedIcebergUnregisteredWithoutDefaults,
+  registerPrototypeExtendedIcebergUnregistered,
+  registerPrototypeNullableIcebergUnregistered,
+  appendPrototypeNullableIcebergUnregistered,
+  appendPrototypeExtendedIcebergUnregistered,
+  readPrototypeIcebergUnregistered,
   registerExtendedIcebergUnregistered,
   appendExtendedIcebergUnregistered,
   commitIcebergUnregistered,

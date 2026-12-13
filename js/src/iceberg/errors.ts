@@ -44,6 +44,10 @@ export class SnapshotAtNotFoundError extends Error {
 /**
  * カタログに保存しているスキーマ、または共有しているエンジンの既存の登録のスキーマと、
  * 登録しようとしているスキーマが違う
+ *
+ * 末尾へのカラム追加でない変更と、NULL を許容しない追加カラムに既定値が無い場合を
+ * 含む。同じ名前を別の種別のテーブルとして登録しようとした場合と、partition spec
+ * だけが違う場合は、それぞれ別のエラーになる。
  */
 export class SchemaMismatchError extends Error {
   constructor(table: string) {
@@ -52,7 +56,10 @@ export class SchemaMismatchError extends Error {
   }
 }
 
-/** カタログに保存している partition spec と、登録しようとしている指定が違う */
+/**
+ * カタログに保存している partition spec、または共有しているエンジンの既存の登録の
+ * partition spec と、登録しようとしている指定が違う
+ */
 export class PartitionSpecMismatchError extends Error {
   constructor(table: string) {
     super(`partition spec does not match the catalog: table=${table}`);

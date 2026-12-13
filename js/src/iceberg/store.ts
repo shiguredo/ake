@@ -21,7 +21,7 @@
 import { jsonColumnsOf, jsonShreddedKeysOf } from "../json.ts";
 import type { JsonSchema, JsonTable } from "../json.ts";
 import { acquireReadLock, acquireWriteLock, catalogLockName } from "../lock.ts";
-import { fieldsExtend } from "../messages.ts";
+import { fieldsExtend, missingDefaultsOf } from "../messages.ts";
 import {
   currentPartitionOf,
   isSamePartitionDefinition,
@@ -31,7 +31,7 @@ import {
   validatePartition,
 } from "../partition.ts";
 import type { PartitionHistory } from "../partition.ts";
-import { defaultsOf, fieldsOf } from "../schema.ts";
+import { defaultsOf, fieldsOf, hasDefaultValue, mergeDefaults } from "../schema.ts";
 import type {
   ColumnDefaults,
   ColumnType,
@@ -43,6 +43,7 @@ import type {
 import { parseSealedSegmentPath } from "../segment_path.ts";
 import {
   Store,
+  isStorePartitionSpecMismatchError,
   isStoreSchemaMismatchError,
   isTimePartitionSegment,
   openConfiguredStore,
@@ -229,12 +230,28 @@ function schemaChangeAgainst(
   if (!fieldsExtend(current, fields)) {
     return "mismatch";
   }
-  for (const field of fields.slice(current.length)) {
-    if (!field.nullable && defaults[field.name] === undefined) {
-      return "mismatch";
-    }
+  // 追加するカラムに既定値が必要かどうかの判定は、ワーカーや低レベル API と同じ
+  // `missingDefaultsOf` に任せ、既定値の有無の判定を 1 箇所にまとめる
+  return missingDefaultsOf(current, fields, (name) => hasDefaultValue(defaults, name)).length === 0
+    ? "extend"
+    : "mismatch";
+}
+
+/**
+ * 低レベル Store が共有しているエンジンの登録と合わないとして返したエラーを、
+ * 高レベル API のエラーに変換する
+ *
+ * スキーマの不一致と partition spec の不一致は、呼び出し側が判別できるよう別のクラスに
+ * する。それ以外のエラーはそのまま伝える。
+ */
+function registrationErrorOf(name: string, error: unknown): never {
+  if (isStoreSchemaMismatchError(error)) {
+    throw new SchemaMismatchError(name);
   }
-  return "extend";
+  if (isStorePartitionSpecMismatchError(error)) {
+    throw new PartitionSpecMismatchError(name);
+  }
+  throw error;
 }
 
 /** カラム定義の並びから、テーブルのスキーマを組み立てる */
@@ -671,10 +688,11 @@ export class IcebergStore {
     // エンジンは保持期間なしで起動しているため、保持期間と時間 transform の幅の比較は
     // ここで行う。履歴のどの spec も、時間 transform のウィンドウの幅以上でなければならない
     this.#ensureRetentionCovers(name, partitions.specs);
-    // 共有しているエンジンの既存の登録を、NULL を許容しないカラムを含む末尾への追加で
-    // 広げるときに既定値が足りなければ、ワーカーはエンジンを変更せずに拒否する。この
-    // タブの登録もカタログのレコードも無い初回の登録でも起きるため、カタログのスキーマ
-    // との不一致と同じ SchemaMismatchError として伝える
+    // 共有しているエンジンの既存の登録とスキーマが合わない場合、ワーカーはエンジンを
+    // 変更せずに拒否する。末尾への追加でない場合と、NULL を許容しない追加カラムに既定値が
+    // 無い場合である。このタブの登録もカタログのレコードも無い初回の登録でも起きるため、
+    // カタログのスキーマとの不一致と同じ SchemaMismatchError として伝える。partition spec
+    // だけが違う場合は、カタログとの不一致と同じ PartitionSpecMismatchError として伝える
     const registration = await this.#store
       .tableWithRegistration(name, schema, {
         defaults,
@@ -682,12 +700,7 @@ export class IcebergStore {
         partitions: partitions.specs,
         defaultSpecId: partitions.currentSpecId,
       })
-      .catch((error: unknown): never => {
-        if (isStoreSchemaMismatchError(error)) {
-          throw new SchemaMismatchError(name);
-        }
-        throw error;
-      });
+      .catch((error: unknown) => registrationErrorOf(name, error));
     this.#tables.set(name, {
       kind: "scalar",
       schema,
@@ -737,7 +750,11 @@ export class IcebergStore {
     }
     // 履歴のどの spec も時間 transform だけであり、保持期間を適用できる必要がある
     this.#ensureRetentionCovers(name, partitions.specs);
-    const table = await this.#store.jsonTable(name, schema, { partition });
+    // 共有しているエンジンの既存の登録と JSON テーブルの定義が合わない場合も、
+    // スキーマの不一致として伝える
+    const table = await this.#store
+      .jsonTable(name, schema, { partition })
+      .catch((error: unknown) => registrationErrorOf(name, error));
     this.#tables.set(name, { kind: "json", schema, partitions });
     return table;
   }
@@ -1175,7 +1192,9 @@ export class IcebergStore {
     if (registered === undefined || registered.kind !== "scalar") {
       return defaults;
     }
-    return { ...registered.defaults, ...defaults };
+    // プロトタイプと同名のカラムの既定値も失わないよう、プロトタイプを持たない対応に
+    // まとめる
+    return mergeDefaults(registered.defaults, defaults);
   }
 
   /**

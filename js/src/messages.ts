@@ -92,7 +92,8 @@ export interface CreateTableRequest {
    * 既存の登録のスキーマを末尾へのカラム追加で広げる。そのとき、NULL を許容しない追加
    * カラムには、既存の行を埋める既定値が要る。ワーカーは `alterTable` の前に、この対応に
    * 値があるかを確かめる。カラムの型に合わせた値への変換は、登録を依頼する側が済ませて
-   * おく。
+   * おく。`toString` などの継承したプロパティを既定値と取り違えないよう、ワーカーは自身の
+   * プロパティだけを見る。
    */
   readonly defaults?: Readonly<Record<string, string>>;
   /**
@@ -441,7 +442,7 @@ export interface ErrorResponse {
   readonly type: "error";
   readonly id: number;
   readonly message: string;
-  readonly code?: "retentionConflict" | "schemaMismatch";
+  readonly code?: "retentionConflict" | "schemaMismatch" | "partitionSpecMismatch";
 }
 
 /** 行を保存できずに捨てたことを知らせる通知 */

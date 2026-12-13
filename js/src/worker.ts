@@ -39,21 +39,35 @@ import type {
 } from "./messages.ts";
 import { isSamePartitionDefinition } from "./partition.ts";
 import type { RetentionOptions } from "./retention.ts";
+import { hasDefaultValue } from "./schema.ts";
 import type { FieldDefinition, PartitionDefinition } from "./schema.ts";
 import { parseSealedSegmentPath } from "./segment_path.ts";
 import { OpfsStorage } from "./storage/opfs.ts";
 import { messageOf, nameOf } from "./strings.ts";
 import type { EngineOptions, StartupExpiryCandidates } from "./wasm.ts";
 
-/** ワーカーが登録したテーブルの定義 */
-interface TableRegistration {
+/** ワーカーが登録した、スカラーカラムのテーブルの定義 */
+interface ScalarTableRegistration {
+  readonly type: "createTable";
   /** テーブル種別とスキーマの照合に使う文字列表現 */
   readonly definition: string;
-  /** スカラーカラムのテーブルの場合は、そのカラム定義 */
-  readonly fields?: readonly FieldDefinition[];
-  /** スカラーカラムのテーブルの場合の、パーティションの指定 (現在の spec) */
+  /** カラム定義 */
+  readonly fields: readonly FieldDefinition[];
+  /** パーティションの指定 (現在の spec) */
   readonly partition?: readonly PartitionDefinition[];
 }
+
+/** ワーカーが登録した、JSON テーブルの定義 */
+interface JsonTableRegistration {
+  readonly type: "createJsonTable";
+  /** テーブル種別とスキーマの照合に使う文字列表現 */
+  readonly definition: string;
+  /** パーティションの指定 (現在の spec) */
+  readonly partition?: readonly PartitionDefinition[];
+}
+
+/** ワーカーが登録したテーブルの定義 */
+type TableRegistration = ScalarTableRegistration | JsonTableRegistration;
 
 /** 開いているストアの状態 */
 interface OpenStore {
@@ -109,11 +123,20 @@ class RetentionConflictError extends Error {
 /**
  * 共有しているエンジンの既存の登録を、受け取ったスキーマで広げられない
  *
- * 末尾へのカラム追加で NULL を許容しないカラムに既定値が無い場合に投げる。エンジンは
- * 変更しない。
+ * 同じテーブル種別で、末尾へのカラム追加になっていない場合と、末尾へのカラム追加で
+ * NULL を許容しないカラムに既定値が無い場合に投げる。エンジンは変更しない。
  */
 class SchemaMismatchRequestError extends Error {
   override name = "SchemaMismatchRequestError";
+}
+
+/**
+ * 共有しているエンジンの既存の登録と、受け取った partition spec が違う
+ *
+ * スキーマの不一致とは区別する。エンジンは変更しない。
+ */
+class PartitionSpecMismatchRequestError extends Error {
+  override name = "PartitionSpecMismatchRequestError";
 }
 
 /** 開いているストア。開いているタブがない間は undefined */
@@ -422,13 +445,34 @@ function openStore(port: MessagePort): OpenStore {
   return store;
 }
 
+/** パーティションを省略したときの、既定の時間 transform */
+const DEFAULT_PARTITION: readonly PartitionDefinition[] = [{ transform: "hour" }];
+
+/**
+ * 登録済みのテーブルと、登録しようとしている partition spec が同じであることを確かめる
+ *
+ * スキーマの不一致とは区別できるよう、専用のエラーにする。
+ */
+function ensureSamePartition(
+  existing: TableRegistration,
+  partition: readonly PartitionDefinition[],
+  name: string,
+): void {
+  if (!isSamePartitionDefinition(existing.partition ?? DEFAULT_PARTITION, partition)) {
+    throw new PartitionSpecMismatchRequestError(
+      `partition spec does not match the engine: table=${name}`,
+    );
+  }
+}
+
 /**
  * テーブルを作る。同じ定義で作成済みであれば、何もしない
  *
- * 複数のタブが同じテーブルを使うためである。違う定義で作成済みの場合は例外を投げる。
- * 末尾へのカラム追加でエンジンのスキーマを広げた場合は、その事実を真として返す。
- * エンジンは旧スキーマの開いているセグメントを確定させるため、高レベル API は commit
- * 時にそのセグメントを新しいスキーマで書き直す必要がある。
+ * 複数のタブが同じテーブルを使うためである。違う定義で作成済みの場合は、テーブル種別の
+ * 衝突、partition spec の不一致、スキーマの不一致を区別して拒否する。末尾へのカラム
+ * 追加でエンジンのスキーマを広げた場合は、その事実を真として返す。エンジンは旧スキーマの
+ * 開いているセグメントを確定させるため、高レベル API は commit 時にそのセグメントを
+ * 新しいスキーマで書き直す必要がある。
  */
 function createTable(
   current: OpenStore,
@@ -436,42 +480,60 @@ function createTable(
 ): boolean {
   const definition = tableDefinitionOf(request);
   // 省略は既定の時間 transform を明示したのと同じ扱いにする
-  const partition = request.partition ?? [{ transform: "hour" }];
+  const partition = request.partition ?? DEFAULT_PARTITION;
   const existing = current.tables.get(request.name);
   if (existing !== undefined) {
     if (existing.definition === definition) {
       return false;
     }
-    // 末尾へのカラム追加は、エンジンのスキーマを広げる。既存のデータは NULL で埋める
-    if (
-      request.type === "createTable" &&
-      existing.fields !== undefined &&
-      isSamePartitionDefinition(existing.partition ?? [{ transform: "hour" }], partition ?? []) &&
-      fieldsExtend(existing.fields, request.fields)
-    ) {
-      // 追加するカラムは、それ以前の行を既定値で埋めなければならない。共有している
-      // エンジンを広げる前に確かめ、足りなければエンジンを変更せずに拒否する。この
-      // タブが低レベル API で登録済みの場合は同じ検証を通っているが、別のタブが登録
-      // したエンジンを初回登録で広げる場合もここで確かめる
-      const missing = missingDefaultsOf(
-        existing.fields,
-        request.fields,
-        (column) => request.defaults?.[column] !== undefined,
-      );
-      if (missing.length > 0) {
+    switch (request.type) {
+      case "createTable": {
+        // 同じ名前を別の種別のテーブルとして登録しようとしている場合は区別する
+        if (existing.type !== "createTable") {
+          throw tableDefinitionConflict(request.name);
+        }
+        ensureSamePartition(existing, partition, request.name);
+        // 末尾へのカラム追加だけが、エンジンのスキーマを広げられる
+        if (!fieldsExtend(existing.fields, request.fields)) {
+          throw new SchemaMismatchRequestError(
+            `schema does not match the engine: table=${request.name}`,
+          );
+        }
+        // 追加するカラムは、それ以前の行を既定値で埋めなければならない。共有している
+        // エンジンを広げる前に確かめ、足りなければエンジンを変更せずに拒否する。この
+        // タブが低レベル API で登録済みの場合は同じ検証を通っているが、別のタブが登録
+        // したエンジンを初回登録で広げる場合もここで確かめる
+        const missing = missingDefaultsOf(
+          existing.fields,
+          request.fields,
+          (column) => request.defaults !== undefined && hasDefaultValue(request.defaults, column),
+        );
+        if (missing.length > 0) {
+          throw new SchemaMismatchRequestError(
+            `schema does not match the engine: table=${request.name}, missingDefaults=${JSON.stringify(missing)}`,
+          );
+        }
+        current.runner.alterTable(request.name, request.fields);
+        current.tables.set(request.name, {
+          type: "createTable",
+          definition,
+          fields: request.fields,
+          partition,
+        });
+        return true;
+      }
+      case "createJsonTable": {
+        // 同じ名前を別の種別のテーブルとして登録しようとしている場合は区別する
+        if (existing.type !== "createJsonTable") {
+          throw tableDefinitionConflict(request.name);
+        }
+        ensureSamePartition(existing, partition, request.name);
+        // JSON テーブル同士の定義の違いは、カラム定義か Shredding の構成の違いである
         throw new SchemaMismatchRequestError(
-          `schema does not match the engine: table=${request.name}, missingDefaults=${JSON.stringify(missing)}`,
+          `schema does not match the engine: table=${request.name}`,
         );
       }
-      current.runner.alterTable(request.name, request.fields);
-      current.tables.set(request.name, {
-        definition,
-        fields: request.fields,
-        ...(partition === undefined ? {} : { partition }),
-      });
-      return true;
     }
-    throw tableDefinitionConflict(request.name);
   }
   if (request.type === "createTable") {
     // カタログに記録した spec の履歴があれば、それを使ってエンジンのテーブルを作る。
@@ -489,9 +551,10 @@ function createTable(
       );
     }
     current.tables.set(request.name, {
+      type: "createTable",
       definition,
       fields: request.fields,
-      ...(partition === undefined ? {} : { partition }),
+      partition,
     });
   } else {
     current.runner.createJsonTable(
@@ -502,6 +565,7 @@ function createTable(
       partition,
     );
     current.tables.set(request.name, {
+      type: "createJsonTable",
       definition,
       ...(request.partition === undefined ? {} : { partition }),
     });
@@ -521,11 +585,12 @@ function alterPartition(current: OpenStore, request: AlterPartitionRequest): num
     throw new RangeError(`unknown table: name=${request.name}`);
   }
   const specId = current.runner.alterPartition(request.name, request.partition);
-  if (existing.fields !== undefined) {
+  if (existing.type === "createTable") {
     // 現在の spec が変わったため、テーブルの定義も作り直す。spec の履歴はエンジンが持つ
     // ため、ここでは現在の spec だけを記録する。履歴をここでも積むと、履歴に同じ spec が
     // ある場合の切り替えと、まだ公開していない変更の扱いが二重になる
     current.tables.set(request.name, {
+      type: "createTable",
       definition: tableDefinitionOf({
         type: "createTable",
         name: request.name,
@@ -802,6 +867,8 @@ function respondError(port: MessagePort, id: number, error: unknown): void {
     respond(port, { type: "error", id, message, code: "retentionConflict" });
   } else if (error instanceof SchemaMismatchRequestError) {
     respond(port, { type: "error", id, message, code: "schemaMismatch" });
+  } else if (error instanceof PartitionSpecMismatchRequestError) {
+    respond(port, { type: "error", id, message, code: "partitionSpecMismatch" });
   } else {
     respond(port, { type: "error", id, message });
   }

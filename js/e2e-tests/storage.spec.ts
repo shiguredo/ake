@@ -525,8 +525,7 @@ test("起動済みのエンジンと違う設定では開けず、違う定義�
     }
   }, TABLE);
   assert.ok(
-    conflict.includes("table is already open with a different definition") &&
-      conflict.includes(`name=${TABLE}`),
+    conflict.includes("schema does not match the engine") && conflict.includes(`table=${TABLE}`),
     `違う定義がその場で拒否されていない: ${conflict}`,
   );
   // 拒否された呼び出しは、行をテーブルへ送らないため、捨てた行として数えない

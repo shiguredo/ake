@@ -83,7 +83,7 @@ const stats = await store.table(
 - 末尾への追加であれば、エンジンのスキーマを広げ、次のコミットで新しいスキーマの metadata を公開する
 - それ以外の変更は `SchemaMismatchError` にする
 - 既定値のない必須カラムの追加は `SchemaMismatchError` にする
-- このタブの登録もカタログのレコードも無い初回の登録でも、別のタブが旧スキーマで登録している共有エンジンのスキーマを広げる場合は、ワーカーが `alterTable` の前に既定値の不足を確かめ、エンジンを変更せずに `SchemaMismatchError` にする
+- このタブの登録もカタログのレコードも無い初回の登録でも、別のタブが旧スキーマで登録している共有エンジンのスキーマを広げる場合は、ワーカーが `alterTable` の前に既定値の不足を確かめ、エンジンを変更せずに `SchemaMismatchError` にする。末尾への追加でないスキーマも、エンジンを変更せずに `SchemaMismatchError` にする。partition spec だけが違う場合は、スキーマの不一致とは区別して `PartitionSpecMismatchError` にする
 
 ## 未対応
 

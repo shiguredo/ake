@@ -155,7 +155,50 @@ export type Validated = boolean | number | bigint | string | Uint8Array | undefi
 /** テーブル名・ディレクトリ名として使える名前の形式 */
 const NAME_PATTERN = /^[A-Za-z0-9_-]{1,64}$/u;
 
-/** カラムの既定値を検証し、カラム名ごとの対応にする */
+/**
+ * プロトタイプを持たない、既定値の対応を作る
+ *
+ * `__proto__`、`toString`、`constructor` と同名のカラムを既定値として持てるようにする。
+ * 通常のオブジェクトでは `__proto__` への代入がプロトタイプの変更として扱われ、
+ * `toString` などの継承したプロパティが既定値として見えてしまう。
+ */
+export function defaultsRecord<Value = Validated>(): Record<string, Value> {
+  // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- Object.create(null) は any を返す
+  return Object.create(null) as Record<string, Value>;
+}
+
+/**
+ * 既定値の対応に、指定したカラムの既定値があるかどうかを返す
+ *
+ * 既定値の対応はプロトタイプを持たないオブジェクトで作るが、ワーカーを経由した値や
+ * 呼び出し側が渡した値は、プロトタイプを持つ通常のオブジェクトであることがある。
+ * `toString` や `constructor` などの継承したプロパティを既定値と取り違えないよう、
+ * 自身のプロパティだけを見る。
+ */
+export function hasDefaultValue(defaults: ColumnDefaults, name: string): boolean {
+  return Object.hasOwn(defaults, name) && defaults[name] !== undefined;
+}
+
+/**
+ * 既定値の対応を 1 つにまとめる
+ *
+ * `override` の値が `base` の値より優先する。`base` と `override` のどちらも、
+ * すべてのカラム名を自身のプロパティとして持つ必要はない。
+ */
+export function mergeDefaults(
+  base: ColumnDefaults,
+  override: ColumnDefaults,
+): Record<string, Validated> {
+  const values = defaultsRecord();
+  for (const source of [base, override]) {
+    for (const [name, value] of Object.entries(source)) {
+      // プロトタイプを持たないため、`__proto__` と同名のカラムも自身のプロパティになる
+      values[name] = value;
+    }
+  }
+  return values;
+}
+
 /**
  * 書き直しのときに Wasm へ渡せない既定値を、登録の時点で拒否する
  *
@@ -167,17 +210,18 @@ export function ensureRewritableDefaults(
   defaults: ColumnDefaults,
 ): void {
   for (const field of fields) {
-    if (defaults[field.name] !== undefined && field.type === "binary") {
+    if (hasDefaultValue(defaults, field.name) && field.type === "binary") {
       throw new RangeError(`binary default is not supported: column=${field.name}`);
     }
   }
 }
 
+/** カラムの既定値を検証し、カラム名ごとの対応にする */
 export function defaultsOf(
   fields: readonly FieldDefinition[],
-  defaults: ColumnDefaults | undefined,
+  defaults?: ColumnDefaults,
 ): Record<string, Validated> {
-  const values: Record<string, Validated> = {};
+  const values = defaultsRecord();
   for (const [name, value] of Object.entries(defaults ?? {})) {
     const field = fields.find((candidate) => candidate.name === name);
     if (field === undefined) {
@@ -185,7 +229,31 @@ export function defaultsOf(
     }
     const validated = validateDefault(field, value);
     if (validated !== undefined) {
+      // プロトタイプを持たないため、`__proto__` と同名のカラムも自身のプロパティになる
       values[name] = validated;
+    }
+  }
+  return values;
+}
+
+/**
+ * 既定値を、ワーカーへ送る文字列の対応にする
+ *
+ * カラム名をキーにした通常のオブジェクトを返さないのは、`toString` などの継承した
+ * プロパティが既定値として見えないようにするためである。
+ */
+export function wireDefaultsOf(
+  fields: readonly FieldDefinition[],
+  defaults: ColumnDefaults,
+): Record<string, string> {
+  const values = defaultsRecord<string>();
+  for (const field of fields) {
+    const value = hasDefaultValue(defaults, field.name) ? defaults[field.name] : undefined;
+    if (value !== undefined) {
+      if (field.type === "binary") {
+        throw new RangeError(`binary default is not supported: column=${field.name}`);
+      }
+      values[field.name] = String(value);
     }
   }
   return values;
