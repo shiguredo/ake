@@ -9,8 +9,9 @@ import type { JSX } from "preact";
 import {
   DIRECTORY,
   aggregateWithoutKey,
-  downloadDecryptedParquet,
-  downloadEncryptedParquet,
+  decryptedDownloadName,
+  downloadDecryptedFile,
+  downloadEncryptedFile,
   encryptedDownloadName,
   openEventStore,
   runAggregate,
@@ -91,8 +92,8 @@ type Action =
   | "backup"
   | "unlock"
   | "read"
-  | "downloadEncrypted"
-  | "downloadDecrypted"
+  | "downloadEncryptedFile"
+  | "downloadDecryptedFile"
   | "reset";
 
 /**
@@ -146,7 +147,7 @@ async function refreshStored(): Promise<void> {
  * 別のタブで登録、書き込み、初期化のいずれかを実行中なら、順番待ちせずに戻る。
  * Web Locks API §2.4、§3.2 の ifAvailable を使う。草案のため、将来変更される可能性がある。
  */
-async function run(action: Action): Promise<void> {
+async function run(action: Action, path?: string): Promise<void> {
   if (running.value) {
     return;
   }
@@ -163,7 +164,7 @@ async function run(action: Action): Promise<void> {
     }
   }
   running.value = true;
-  if (action !== "downloadEncrypted" && action !== "downloadDecrypted") {
+  if (action !== "downloadEncryptedFile" && action !== "downloadDecryptedFile") {
     result.value = undefined;
   }
   showStatus("登録情報を確認しています…");
@@ -244,15 +245,15 @@ async function run(action: Action): Promise<void> {
         );
         return;
       }
-      if (action === "downloadEncrypted") {
+      if (action === "downloadEncryptedFile") {
+        if (path === undefined) {
+          return;
+        }
         // 暗号文はそのまま保存されているため、鍵を使わずにダウンロードできる
-        showStatus("暗号化された Parquet をダウンロードしています…");
-        const count = await downloadEncryptedParquet();
-        showStatus(
-          count === 0
-            ? "ダウンロードする Parquet がありません。先に鍵を取得して収集してください。"
-            : `${count} ファイルを、暗号化されたままダウンロードしました。`,
-        );
+        const name = encryptedDownloadName(path);
+        showStatus(`「${name}」をダウンロードしています…`);
+        await downloadEncryptedFile(path);
+        showStatus(`「${name}」をダウンロードしました。`);
         return;
       }
       if (action === "read" && !unlocked.value) {
@@ -273,21 +274,21 @@ async function run(action: Action): Promise<void> {
       failure = useBackup.value
         ? "復号に失敗しました。予備のパスキーと登録情報を確認してください。"
         : "本人確認に失敗しました。登録したパスキーを使用してください。";
-      if (action === "downloadDecrypted") {
+      if (action === "downloadDecryptedFile") {
+        if (path === undefined) {
+          return;
+        }
+        const name = decryptedDownloadName(path);
         await withKey(useBackup.value ? "backup" : "passkey", selected, async (key) => {
-          showStatus("復号した Parquet をダウンロードしています…");
-          const count = await downloadDecryptedParquet(key);
-          showStatus(
-            count === 0
-              ? "ダウンロードする Parquet がありません。先に統計情報を収集してください。"
-              : `${count} ファイルを、復号した状態でダウンロードしました。`,
-          );
+          showStatus(`「${name}」をダウンロードしています…`);
+          await downloadDecryptedFile(key, path);
+          showStatus(`「${name}」をダウンロードしました。`);
         });
         return;
       }
       if (action === "unlock") {
         await withKey(useBackup.value ? "backup" : "passkey", selected, async (key) => {
-          showStatus("鍵を取得し、保存済みのデータと同じ鍵かを確かめています…");
+          showStatus("鍵を取得し、保存済みのデータを開いて確かめています…");
           // 保存済みのデータと違う鍵ではストアを開けない。開いて閉じるだけで確かめられる。
           const store = await openEventStore(key);
           await store.close();
@@ -371,19 +372,32 @@ async function startCollect(): Promise<void> {
           stopped.resolve();
         };
         let collection: Collection | undefined;
+        // 自動で確定されたファイルが増えるので、収集の間も一覧を読み直す
+        const filesTimer = setInterval(() => {
+          void (async () => {
+            try {
+              stored.value = await storedFiles();
+            } catch {
+              // 次の周期で読み直す
+            }
+          })();
+        }, 1000);
         try {
-          collection = await startCollection(
-            key,
-            (rows) => {
+          collection = await startCollection(key, {
+            onRows: (rows) => {
               collectedRows.value = rows;
             },
-            (message) => {
+            onError: (message) => {
               showError(message);
             },
-          );
+            onCommitted: (rows) => {
+              storedRows.value = rows;
+            },
+          });
           collecting.value = true;
           await stopped.promise;
         } finally {
+          clearInterval(filesTimer);
           collecting.value = false;
           stopCollection = undefined;
           await collection?.stop();
@@ -524,8 +538,7 @@ function EncryptionApp(): JSX.Element {
       <section class="rounded-lg border border-slate-200 bg-white p-4 shadow-sm">
         <h2 class="font-semibold">1. パスキーを登録</h2>
         <p class="my-2 text-sm text-slate-600">
-          PRF 対応のブラウザと認証器が必要です。資格情報 ID とソルトをこのブラウザに保存します。32
-          バイトの暗号鍵は平文では保存しません。
+          PRF 対応のブラウザと認証器が必要です。資格情報 ID とソルトだけをこのブラウザに保存します。
         </p>
         {registered ? (
           <p class="text-sm font-medium">
@@ -545,8 +558,8 @@ function EncryptionApp(): JSX.Element {
       <section class="rounded-lg border border-slate-200 bg-white p-4 shadow-sm">
         <h2 class="font-semibold">2. パスキーを使って鍵を取得</h2>
         <p class="my-2 text-sm text-slate-600">
-          「鍵を取得する」を押すと、パスキーで本人確認して 32
-          バイトの鍵を取り出し、保存済みのデータと同じ鍵かを確かめます。取得した鍵は画面のメモリに保持し、ページを閉じるか「鍵を破棄する」まで使い回します。
+          「鍵を取得する」を押すと、パスキーの秘密鍵に結びついた PRF の出力を 32
+          バイトの鍵として取り出します。鍵でストアを開いて確かめ、ページを閉じるか「鍵を破棄する」まで保持します。
         </p>
         {unlocked.value ? (
           <div class="flex flex-wrap items-center gap-x-4 gap-y-2 text-sm">
@@ -576,8 +589,7 @@ function EncryptionApp(): JSX.Element {
       <section class="rounded-lg border border-slate-200 bg-white p-4 shadow-sm">
         <h2 class="font-semibold">3. WebRTC の統計情報を収集する</h2>
         <p class="my-2 text-sm text-slate-600">
-          「収集を始める」を押すと、取得した鍵で暗号化したストアを開きます。ループバック接続の
-          WebRTC を作り、毎秒取得した統計情報を 1 統計 1 行として追記し続けます。
+          取得した鍵で暗号化したストアへ、ループバック接続の WebRTC の統計情報を毎秒追記します。
         </p>
         <div class="flex flex-wrap gap-2">
           <button
@@ -604,7 +616,7 @@ function EncryptionApp(): JSX.Element {
       <section class="rounded-lg border border-slate-200 bg-white p-4 shadow-sm">
         <h2 class="font-semibold">4. 保存済みのデータ</h2>
         <p class="my-2 text-sm text-slate-600">
-          いま保存されているテーブルの内容です。下の一覧にあるファイルがダウンロードの対象になります。
+          保存済みのファイルの一覧です。各行のボタンでダウンロードできます。
         </p>
         <p class="text-sm">
           テーブル <code class="font-mono">rtc_stats</code> / ファイル {stored.value.length} 個 /
@@ -624,6 +636,9 @@ function EncryptionApp(): JSX.Element {
                 <th scope="col" class="w-28 py-1 px-2 text-right font-normal">
                   サイズ
                 </th>
+                <th scope="col" class="w-44 py-1 px-2 text-right font-normal">
+                  ダウンロード
+                </th>
               </tr>
             </thead>
             <tbody>
@@ -635,6 +650,24 @@ function EncryptionApp(): JSX.Element {
                   <td class="px-2 py-1 text-right text-xs tabular-nums">
                     {file.bytes.toLocaleString("ja-JP")} バイト
                   </td>
+                  <td class="py-1 px-2 text-right text-xs whitespace-nowrap">
+                    <button
+                      type="button"
+                      class="rounded border border-ake-700 px-2 py-1 text-ake-800 hover:bg-ake-50 disabled:opacity-50"
+                      disabled={busy}
+                      onClick={() => void run("downloadEncryptedFile", file.path)}
+                    >
+                      暗号化されたまま
+                    </button>{" "}
+                    <button
+                      type="button"
+                      class="rounded border border-ake-700 px-2 py-1 text-ake-800 hover:bg-ake-50 disabled:opacity-50"
+                      disabled={busy || !unlocked.value}
+                      onClick={() => void run("downloadDecryptedFile", file.path)}
+                    >
+                      復号して
+                    </button>
+                  </td>
                 </tr>
               ))}
             </tbody>
@@ -643,37 +676,15 @@ function EncryptionApp(): JSX.Element {
             <p class="p-2 text-sm text-slate-500">まだデータがありません。</p>
           )}
         </div>
-        <h3 class="mt-4 text-sm font-semibold">Parquet をダウンロードする</h3>
         <p class="my-2 text-sm text-slate-600">
-          保存したままの暗号化された Parquet と、Ake が復号した Parquet
-          をダウンロードできます。暗号化された Parquet は鍵がなくてもダウンロードでき、復号した
-          Parquet のダウンロードには鍵が必要です。
+          「暗号化されたまま」は鍵が無くてもダウンロードできます。「復号して」には鍵が必要です。
         </p>
-        <div class="flex flex-wrap gap-2">
-          <button
-            type="button"
-            class="rounded border border-ake-700 px-4 py-2 text-sm font-medium text-ake-800 hover:bg-ake-50 disabled:opacity-50"
-            disabled={busy}
-            onClick={() => void run("downloadEncrypted")}
-          >
-            暗号化された Parquet をダウンロード
-          </button>
-          <button
-            type="button"
-            class="rounded border border-ake-700 px-4 py-2 text-sm font-medium text-ake-800 hover:bg-ake-50 disabled:opacity-50"
-            disabled={busy || !unlocked.value}
-            onClick={() => void run("downloadDecrypted")}
-          >
-            復号した Parquet をダウンロード
-          </button>
-        </div>
       </section>
       <section class="rounded-lg border border-slate-200 bg-white p-4 shadow-sm">
         <h2 class="font-semibold">5. 集計する</h2>
         <p class="my-2 text-sm text-slate-600">
-          保存済みのデータを、Ake で復号した結果と DuckDB-Wasm の Iceberg 拡張 (
-          <code>iceberg_scan</code> と <code>read_parquet</code>) の 3
-          通りで集計し、種類ごとの行数が一致することを確かめます。鍵を取得していない状態でも押せて、その場合は鍵が無いために失敗します。
+          Ake と DuckDB-Wasm の Iceberg 拡張 (<code>iceberg_scan</code> / <code>read_parquet</code>)
+          の 3 通りで、種類ごとの行数を比べます。鍵が無いと失敗します。
         </p>
         <button type="button" class={primary} disabled={busy} onClick={() => void run("read")}>
           保存済みのデータを集計
@@ -685,7 +696,7 @@ function EncryptionApp(): JSX.Element {
         {registered ? (
           <>
             <p class="my-2 text-slate-600">
-              紛失に備え、別の認証器に予備を登録できます。予備のパスキーで暗号化したデータ鍵をこのブラウザに保存します。使えるパスキーや登録情報がなくなると復号できません。
+              別の認証器に予備のパスキーを登録できます。使えるパスキーが無くなると復号できません。
             </p>
             <div class="flex flex-wrap items-center gap-x-4 gap-y-2">
               {backup.value === undefined ? (
@@ -741,8 +752,8 @@ function EncryptionApp(): JSX.Element {
       <section class="rounded-lg border border-slate-200 bg-white p-4 text-sm shadow-sm">
         <h2 class="font-semibold">ブラウザに残るデータ</h2>
         <p class="mt-2 text-slate-600">
-          OPFS に保存する Parquet の全カラムと Footer を Web Crypto API で暗号化します。Iceberg
-          のメタデータは平文です。集計時には DuckDB の拡張をネットワークから取得します。
+          Parquet の全カラムと Footer を暗号化して OPFS に保存します。Iceberg
+          のメタデータは平文です。
         </p>
       </section>
     </main>

@@ -233,20 +233,30 @@ export interface Collection {
   readonly stop: () => Promise<void>;
 }
 
+/** 収集の間に呼ばれる処理 */
+export interface CollectionCallbacks {
+  /** この収集で追加した行数 */
+  readonly onRows: (rows: number) => void;
+  /** 失敗の内容 */
+  readonly onError: (message: string) => void;
+  /** 自動で確定された、保存済みの行数 */
+  readonly onCommitted: (rows: number) => void;
+}
+
 /**
  * WebRTC の統計情報を、暗号化したストアへ追記し始める
  *
  * 取得は 1 秒ごとに行い、1 つの統計情報を 1 行として追加する。返した Collection の
- * stop を呼ぶまで、ストアは開いたままになる。
+ * stop を呼ぶまで、ストアは開いたままになる。自動で確定された行数も 1 秒ごとに知らせる。
  */
 export async function startCollection(
   key: Uint8Array,
-  onRows: (rows: number) => void,
-  onError: (message: string) => void,
+  callbacks: CollectionCallbacks,
 ): Promise<Collection> {
   const store = await openEventStore(key);
   let loopback: Loopback | undefined;
   let timer: ReturnType<typeof setInterval> | undefined;
+  let committedTimer: ReturnType<typeof setInterval> | undefined;
   let table: Awaited<ReturnType<Store["openJsonTable"]>> | undefined;
   let rows = 0;
   let busy = false;
@@ -260,11 +270,25 @@ export async function startCollection(
         table.appendJson(row);
         rows += 1;
       }
-      onRows(rows);
+      callbacks.onRows(rows);
     } catch (error) {
-      onError(`統計情報を追加できませんでした: ${messageOf(error)}`);
+      callbacks.onError(`統計情報を追加できませんでした: ${messageOf(error)}`);
     } finally {
       busy = false;
+    }
+  };
+  /** カタログから、いま確定されている行数を読む */
+  const reportCommitted = async (): Promise<void> => {
+    const snapshot = await store.snapshot();
+    try {
+      const record = snapshot.records.get(STATS_TABLE);
+      callbacks.onCommitted(
+        record === undefined
+          ? 0
+          : record.dataFiles.reduce((sum, file) => sum + Number(file.recordCount), 0),
+      );
+    } finally {
+      await snapshot.close();
     }
   };
   try {
@@ -274,8 +298,18 @@ export async function startCollection(
     timer = setInterval(() => {
       void collect();
     }, COLLECT_INTERVAL_MS);
+    committedTimer = setInterval(() => {
+      void (async () => {
+        try {
+          await reportCommitted();
+        } catch {
+          // 次の周期で読み直す
+        }
+      })();
+    }, COLLECT_INTERVAL_MS);
   } catch (error) {
     clearInterval(timer);
+    clearInterval(committedTimer);
     loopback?.stop();
     await store.close();
     throw error;
@@ -283,6 +317,7 @@ export async function startCollection(
   return {
     stop: async () => {
       clearInterval(timer);
+      clearInterval(committedTimer);
       loopback?.stop();
       await store.commit();
       await store.close();
@@ -370,58 +405,46 @@ function clickDownload(file: File, name: string): void {
   URL.revokeObjectURL(url);
 }
 
-/**
- * 暗号化されたままの Parquet を、鍵を使わずに OPFS から探してダウンロードする
- *
- * 保存先のファイルは暗号文のままなので、鍵もストアを開く操作も要らない。
- * ダウンロードしたファイル数を返す。
- */
-export async function downloadEncryptedParquet(): Promise<number> {
-  const origin = await navigator.storage.getDirectory();
-  let directory: FileSystemDirectoryHandle;
-  try {
-    directory = await origin.getDirectoryHandle(DIRECTORY);
-  } catch {
-    // まだ保存先のディレクトリが無い
-    return 0;
-  }
-  const files: [string, File][] = [];
-  const collect = async (
-    handle: FileSystemDirectoryHandle,
-    segments: readonly string[],
-  ): Promise<void> => {
-    for await (const [name, entry] of handle.entries()) {
-      if (entry.kind === "directory") {
-        await collect(entry, [...segments, name]);
-      } else if (name.endsWith(".parquet")) {
-        files.push([encryptedDownloadName([...segments, name].join("/")), await entry.getFile()]);
-      }
-    }
-  };
-  await collect(directory, []);
-  for (const [name, file] of files) {
-    clickDownload(file, name);
-  }
-  return files.length;
+/** 一覧から復号してダウンロードしたときのファイル名 */
+export function decryptedDownloadName(path: string): string {
+  return `decrypted-${path.replaceAll("/", "-")}`;
 }
 
 /**
- * 復号した Parquet をダウンロードする
+ * 暗号化されたままの Parquet を 1 つ、鍵を使わずに OPFS から読み出してダウンロードする
+ *
+ * 保存先のファイルは暗号文のままなので、鍵もストアを開く操作も要らない。
+ */
+export async function downloadEncryptedFile(path: string): Promise<void> {
+  const origin = await navigator.storage.getDirectory();
+  let directory = await origin.getDirectoryHandle(DIRECTORY);
+  const segments = path.split("/");
+  for (const segment of segments.slice(0, -1)) {
+    directory = await directory.getDirectoryHandle(segment);
+  }
+  const name = segments.at(-1) ?? "";
+  const handle = await directory.getFileHandle(name);
+  const file = await handle.getFile();
+  clickDownload(file, encryptedDownloadName(path));
+}
+
+/**
+ * 復号した Parquet を 1 つダウンロードする
  *
  * decrypt: true で開いたスナップショットの getFile は復号したファイルを返す。
- * ダウンロードしたファイル数を返す。
  */
-export async function downloadDecryptedParquet(key: Uint8Array): Promise<number> {
+export async function downloadDecryptedFile(key: Uint8Array, path: string): Promise<void> {
   const store = await openEventStore(key);
   try {
     await store.openJsonTable(STATS_TABLE, STATS_SCHEMA);
     const snapshot = await store.snapshot({ decrypt: true });
     try {
-      for (const segment of snapshot.segments) {
-        const file = await snapshot.getFile(segment);
-        clickDownload(file, `decrypted-${segment.id.replaceAll("/", "-")}.parquet`);
+      const segment = snapshot.segments.find((item) => item.path === path);
+      if (segment === undefined) {
+        throw new Error(`missing segment: path=${path}`);
       }
-      return snapshot.segments.length;
+      const file = await snapshot.getFile(segment);
+      clickDownload(file, decryptedDownloadName(path));
     } finally {
       await snapshot.close();
     }
