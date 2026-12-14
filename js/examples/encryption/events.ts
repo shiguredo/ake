@@ -80,16 +80,16 @@ async function compareReads(
     const { tablePath } = await registerSnapshot(snapshot, TABLE, duckdb);
     // 鍵を SQL に埋め込むとエラーに含まれ得る。複製をワーカーのメモリ上にだけ置き、
     // DuckDB の中で Base64 に変換して登録する。仮想ファイルは OPFS には書かれない。
-    const copy = new Uint8Array(key);
+    // registerFileBuffer は渡した配列の所有権を受け取り、元の配列を切り離す。
+    // 鍵のバイト列は DuckDB の仮想 FS の中だけに置かれ、OPFS には書かれない。
+    await database.registerFileBuffer("demo.key", new Uint8Array(key));
     try {
-      await database.registerFileBuffer("demo.key", copy);
       await connection.query(
         "SET VARIABLE demo_key = (SELECT to_base64(content) FROM read_blob('demo.key'))",
       );
       await connection.query("PRAGMA add_parquet_key('demo', getvariable('demo_key'))");
       await connection.query("RESET VARIABLE demo_key");
     } finally {
-      copy.fill(0);
       await database.dropFile("demo.key");
     }
 
