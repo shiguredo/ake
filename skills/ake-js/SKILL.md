@@ -1,11 +1,11 @@
 ---
 name: ake-js
-description: "時雨堂のブラウザ向けストレージエンジン Ake のブラウザ向けライブラリ @shiguredo/ake の機能 / API リファレンス。ブラウザの Origin Private File System (OPFS) へ Apache Parquet のファイルとしてデータを保存する。Store / Table / JsonTable の使い方、設定、データ型、JSON の取り込み、コミットと失敗の通知、複数のタブからの利用、リテンションとファイルの回収、行の削除、コンパクション、DuckDB-Wasm からの読み出し、Parquet の対応範囲に関する質問時に使用。"
+description: "時雨堂のブラウザ向けストレージエンジン Ake の TypeScript ライブラリ @shiguredo/ake の機能 / API リファレンス。Store / Table / JsonTable の使い方、設定、データ型、JSON の取り込み、パーティション、コミットと失敗の通知、複数のタブからの利用、リテンションとファイルの回収、行の読み取りと削除、コンパクション、DuckDB-Wasm からの読み出し、Parquet の対応範囲に関する質問時に使用。"
 ---
 
 # ake-js
 
-ブラウザで動作するストレージエンジン Ake の、ブラウザ向けの TypeScript ライブラリ。データを Apache Parquet のファイルとして、Origin Private File System (OPFS) へ保存する。
+ブラウザ向けストレージエンジン Ake の TypeScript ライブラリ。Apache Parquet のデータファイルを Origin Private File System (OPFS) に、Apache Iceberg のメタデータとカタログを IndexedDB に保存する。
 
 ## 特徴
 
@@ -14,7 +14,7 @@ description: "時雨堂のブラウザ向けストレージエンジン Ake の�
   - 圧縮と書き込みは SharedWorker の中で行い、メインスレッドの処理を妨げない
   - 同じストアを複数のタブから開ける。すべてのタブが、1 つのエンジンを共有する
 - Apache Iceberg
-  - Iceberg v3 のテーブルとして保存する。field ID と `hour` transform のパーティションを持つ
+  - Iceberg v3 のテーブルとして保存する。書き込みを受け付けた時刻やカラムの値でパーティションを分けられる
   - 一定間隔で自動的にスナップショットを公開する
   - 公開したデータだけをスナップショットに出す
   - スナップショットの読み取り中は、コンパクションと GC の削除を待たせる
@@ -36,7 +36,7 @@ description: "時雨堂のブラウザ向けストレージエンジン Ake の�
 - 不完全なファイルを公開しない
   - Footer まで書き込んで同期した後に、確定済みの名前へ変更する
 
-検索や集計の機能は持たない。列の読み出しは `@shiguredo/ake/api` で行える。保存したファイルは、DuckDB-Wasm、DuckDB、DuckLake で読むことを想定している。
+行の読み取りと絞り込みには `store.read()` または `store.readStream()` を使う。SQL による集計には DuckDB-Wasm などを使う。Parquet の列を直接読むには `@shiguredo/ake/api` を使う。
 
 ## バージョン情報
 
@@ -110,7 +110,7 @@ events.appendJson('{"time":"2026-12-01T09:00:00Z","message":"hello"}');
 
 ## API
 
-公開しているのは、`Store`、`Table`、`JsonTable` の 3 つのクラスと、呼び出し側が判別できるエラー、型である。
+`@shiguredo/ake` は `Store`、`Table`、`JsonTable` と、エラー、判定関数、型を公開している。
 ストアを開かずに確定済みの Parquet を読む API も、低レベル API である `@shiguredo/ake/api` から公開している。
 
 ```typescript
@@ -119,19 +119,24 @@ import {
   Table,
   JsonTable,
   PartitionSpecMismatchError,
+  RetentionShorterThanPartitionUnitError,
   SchemaMismatchError,
   SnapshotOpenError,
+  TableKindMismatchError,
   UnsupportedFormatError,
   UnpublishedSegmentsError,
+  isStoreRetentionConflictError,
 } from "@shiguredo/ake";
 import type {
   BatchOf,
   CatalogDeleteFile,
   CatalogRecord,
+  CatalogSnapshot,
   ColumnType,
+  CompactionOptions,
   CompactionResult,
   DroppedRows,
-  CatalogSnapshot,
+  FilterScalar,
   JsonColumn,
   JsonColumnType,
   JsonSchema,
@@ -139,12 +144,17 @@ import type {
   PartitionInput,
   PartitionSpec,
   PartitionTransform,
+  ReadFilter,
+  RetentionOptions,
   RowOf,
   Schema,
   SegmentInfo,
   Snapshot,
+  StartupExpiryCandidates,
+  StorageFailure,
   StorageStatus,
   StoreOptions,
+  UnsupportedOptions,
 } from "@shiguredo/ake";
 ```
 
@@ -152,60 +162,95 @@ import type {
 | --- | --- |
 | `Store.open(options)` | ストアを開く。必須なのは保存先のディレクトリ名だけ。必要に応じてリテンションとコンパクションを設定する |
 | `store.retention` | 既定値を補ったデータの保持設定 |
+| `store.startupExpiryCandidates` | ワーカーの起動時刻を基準に、最新のスナップショットで期限切れに見えるデータを集計した結果。パーティション数 `partitions`、ファイル数 `segments`、合計バイト数 `bytes` (`bigint`) を持つ |
 | `store.compaction` | 既定値を補ったコンパクションの設定 |
 | `store.unsupportedOptions` | サポート対象外の内部設定。通常は変更しない |
 | `Store.destroy(directory, catalogName?)` | OPFS のディレクトリと IndexedDB のカタログを削除する。開いているストアがあるとリジェクトする |
 | `Store.storageStatus()` | ストレージが永続化されているかどうかと、容量の見積もりを返す。ストアを開いていなくても呼べる |
-| `store.openTable(name, schema, options?)` | 型付きのカラムを持つテーブルを開く。登録が成功してから解決する。既存のスキーマの末尾にカラムを追加できる。NULL を許容しないカラムには `options.defaults` で既定値を渡す。追加したカラムは、既存の行では既定値、既定値がなければ NULL になる。末尾への追加でないスキーマの変更は `SchemaMismatchError` になる。このタブの登録もカタログのレコードも無い初回の登録で、別のタブが登録している共有エンジンのスキーマを広げる場合も、NULL を許容しない追加カラムには既定値が必要であり、不足していると `SchemaMismatchError` になる。partition spec だけが違う場合は `PartitionSpecMismatchError` になる。`options.partition` には `"hour"`、`"day"`、`"month"`、または `{ column, transform }` を指定できる (既定は `"hour"`)。`transform` には `"identity"`、`"bucket[N]"`、`"void"` を指定する。`column` は NULL を許容するカラムでもよく、NULL の行は `p/null` のパーティションへ入る。`identity` は Int64 と String を使え、`bucket[N]`、`void` は Int64 を使う。N は 1 以上 `2147483647` 以下の整数である。保持期間は、時間 transform のフィールドを持つ spec に適用される。時間 + 値の複合フィールドの spec でも保持期間を併用でき、値 transform だけの spec は時間では期限切れにならない。保持期間がテーブルの時間 transform の幅より短い場合は拒否する。再オープン時に partition spec が食い違うと `PartitionSpecMismatchError` になる |
-| `store.openJsonTable(name, schema, options?)` | JSON のテキストを行として取り込むテーブルを開く。登録が成功してから解決する。`options.partition` には時間 transform (`"hour"`、`"day"`、`"month"`) だけを指定でき、省略すると `"hour"` になる。カタログまたは共有しているエンジンの既存の登録のスキーマと違う場合は `SchemaMismatchError` になる |
-| `store.alterPartition(name, partition)` | テーブルの partition spec を変更し、新しい spec の ID を返す。指定が履歴の既存の spec と同じ場合は、履歴を増やさずにその spec へ切り替える。開いているセグメントは先に確定する。カタログの書き込みロックの下で、履歴の読み直し・エンジンの履歴との照合・変更を行う。別のタブが spec を変更してまだ公開していない場合は `PartitionSpecMismatchError` になる。`snapshot()` を開いたまま呼ぶと `SnapshotOpenError` になる。JSON テーブルでは使えない |
-| `store.commit()` | 自動コミットを待たずに、それまでに追加した行を公開する。`snapshot()` を開いたまま呼ぶと `SnapshotOpenError` でリジェクトする |
-| `store.compact()` | 登録しているテーブルの小さなファイルをまとめ、カタログを新しいスナップショットに切り替える。Deletion Vectors があるテーブルも、削除位置を出力へ引き継いでまとめる。行リネージを持たない古いカタログのテーブルは対象から外す。1 回でまとめられる範囲を 1 つ書き換えるため、残っていれば繰り返し呼ぶ。未公開のセグメントがあると `UnpublishedSegmentsError`、`snapshot()` を開いたまま呼ぶと `SnapshotOpenError` でリジェクトする |
+| `store.openTable(name, schema, options?)` | スカラーカラムのテーブルを開く。`options` でパーティション (`partition`)、保持期間 (`retention`)、追加カラムの既定値 (`defaults`) を指定できる |
+| `store.openJsonTable(name, schema, options?)` | JSON のテキストを行として取り込むテーブルを開く。`options` で時間単位のパーティション (`partition`) と保持期間 (`retention`) を指定できる |
+| `store.alterPartition(name, partition)` | スカラーカラムのテーブルで、以後の追記に使う partition spec を変更し、その ID を返す |
+| `store.commit()` | 自動コミットを待たずに、それまでに追加した行を公開する。期限切れの判定とファイルの回収も行う |
+| `store.compact()` | 登録したテーブルの小さなファイルをまとめ、カタログを新しいスナップショットに切り替える。結果は `CompactionResult` で返す |
 | `store.tables()` | カタログに登録されているテーブルの名前を返す |
 | `store.snapshot()` | 最新のスナップショットを取得する。`segments`、`records`、`getFile(segment)`、`getDeleteFile(deleteFile)`、`close()` を持つ。DuckDB-Wasm へ渡す場合など、Iceberg の構造を扱うときだけ使う |
 | `store.withSnapshot(operation)` | スナップショットを開いてコールバックへ渡し、終了時に必ず閉じる。コールバックが例外を投げても閉じる。`close()` の呼び忘れを避けたいときに使う |
-| `store.read(table, options?)` | 現在のカタログが参照する行を返す。スカラーカラムのテーブルではユーザーが定義したカラムの行を、JSON テーブルでは payload の JSON を返す。`options.where` でフィルタを渡すと、統計から一致する行がないと分かるファイルを読まない。JSON テーブルでは `where` は使えない。Deletion Vectors の位置の行は除く。通常の読み取りにはこれを使う |
-| `store.readStream(table, options?)` | 現在のカタログが参照する行を、1 ファイルずつ返す非同期の反復子を返す。`options.where` は `read` と同じである。すべての行をメモリに載せない。JSON テーブルでも `read()` と同じ payload を返す。JSON テーブルでは `where` を受け付けない |
+| `store.read(table, options?)` | 公開済みの行から削除済みの行を除き、配列で返す。スカラーカラムのテーブルでは `options.where` で絞り込める |
+| `store.readStream(table, options?)` | `read()` と同じ条件で 1 ファイルずつ読み込む。戻り値の `AsyncIterable` から 1 行ずつ取得できる |
 | `store.deleteWhere(table, predicate)` | 述語に一致する行を削除し、削除した行数を返す。スカラーカラムのテーブルと、JSON テーブルの型付きカラムを対象にする |
-| `store.onDropped` | 行を保存できずに捨てたときに呼ばれる関数を設定する |
+| `store.onDropped` | 行を保存できずに捨てたときに `DroppedRows` (`table`、`rows`、`reason`) を受け取る関数を設定する |
 | `store.onCommitError` | 自動コミットや自動コンパクションなどのバックグラウンド処理に失敗したときに呼ばれる関数を設定する。次の周期で再試行する |
-| `store.onStorageError` | ストレージの I/O に失敗したときに呼ばれる関数を設定する。容量不足は `name` が `QuotaExceededError` になる |
+| `store.lastCommitError` | 直近のバックグラウンド処理の失敗を表す `Error`。通知を設定しなくても確認でき、次にバックグラウンド処理が成功すると `undefined` に戻る |
+| `store.onStorageError` | I/O に失敗したときに `StorageFailure` (`name`、`message`、`path`) を受け取る関数を設定する。容量不足では `name` が `QuotaExceededError` になる |
 | `store.droppedRows` | 保存できずに捨てた行の数を返す |
 | `store.close()` | ストアを閉じる。最後のタブは排他の解放を待つ。保存されていないデータは閉じる前に公開する |
-| `SnapshotOpenError` / `UnpublishedSegmentsError` / `SchemaMismatchError` / `PartitionSpecMismatchError` / `RetentionShorterThanPartitionUnitError` / `UnsupportedFormatError` | 呼び出し側が判別できるエラーである。`instanceof` で判定する。`UnsupportedFormatError` は、カタログの metadata.json が v3 ではないことを表す。`RetentionShorterThanPartitionUnitError` は、保持期間がテーブルの時間 transform の幅より短いことを表し、`table`、`maxAgeMs`、`unitMs` を持つ。`SchemaMismatchError` は、カタログまたは共有しているエンジンの既存の登録と、登録しようとしているスキーマが違うことを表し、末尾への追加でない場合と、NULL を許容しない追加カラムの既定値が無い場合を含む。`PartitionSpecMismatchError` は、カタログまたは共有しているエンジンの既存の登録の partition spec と、登録しようとしている指定が違うことを表す |
+| `isStoreRetentionConflictError(error)` | 共有エンジンが保持設定の競合を通知したエラーかどうかを判定する。ストアの設定不一致全般を判定する関数ではない |
 | `table.append(row)` | 行を 1 つ追加する |
 | `table.appendBatch(batch)` | カラム単位の値の並びとして、複数の行をまとめて追加する |
 | `table.flush()` | メインスレッドに溜まっている行を、すぐにワーカーへ送る |
 | `jsonTable.appendJson(text)` | JSON のテキスト 1 件を、1 行として追加する |
 | `jsonTable.flush()` | メインスレッドに溜まっているテキストを、すぐにワーカーへ送る |
 
+### テーブルの登録と追記
+
+- `openTable()` と `openJsonTable()` は、指定したテーブルがなければ作成する。登録が成功すると Promise が解決する。失敗した場合は、次のエラーを `instanceof` で判別できる
+  - `TableKindMismatchError`: 同じ名前をスカラーカラムのテーブルと JSON テーブルの両方に使おうとした。スキーマや partition spec の照合より先に判定する
+  - `SchemaMismatchError`: カタログまたは共有エンジンに登録済みのスキーマと互換性がない
+  - `PartitionSpecMismatchError`: 指定したパーティションの分け方が現在の partition spec と一致しない
+  - `RetentionShorterThanPartitionUnitError`: 保持期間が時間 transform の単位より短い。`table`、`maxAgeMs`、`unitMs` を持つ
+  - `UnsupportedFormatError`: カタログの Iceberg メタデータが v3 ではない
 - `append()`、`appendBatch()`、`appendJson()` は、応答を待たない
 - 引数の検証は呼び出し時に同期的に行う。スキーマに合わない行、INT32 の範囲外の値、INT64 への number、NULL を許容しないカラムの欠落は例外になり、行は追加されない。`appendJson()` に文字列以外を渡した場合も例外になる
 - ワーカーへ送った後に保存できなかった行は `store.onDropped` で知らされる。捨てた理由には、完了していない書き込みが上限を超えたこと、I/O の失敗でセグメントを破棄したこと、JSON をテキストから行にできなかったことがある
-- 同じエンジンで登録済みの名前は、カラムの順序と種別を含めて定義が一致するか、既存のスキーマへの末尾の追加であるときだけ取得できる。NULL を許容しない追加カラムには既定値が必要である。元のストアを閉じ始めた後は、取得済みのテーブルにも追記できない
+- ストアを閉じ始めた後は、取得済みのテーブルにも追記できない
+- `openTable()` では既存のスキーマの末尾にカラムを追加できる。既存の行には `options.defaults` で指定した既定値が入り、省略すると NULL になる。NULL を許容しない追加カラムには既定値が必要である。JSON テーブルのスキーマは変更できない
 - 未公開のスキーマ変更がある間に同じテーブルを `openTable()` で登録し直すと、以前に指定した既定値を引き継ぐ。2 回目の登録で既定値を省略しても、commit 時の書き直しに必要な既定値は失われない
 - 別のタブが spec やスキーマを公開した後に履歴を取り込むと、`openTable()` の登録はカタログの定義に合わせ直る
-  - spec の履歴だけが伸びて現在の spec が変わらない場合は、`Table` をそのまま使い続けられる。`openTable()` を呼び直す必要はない
-  - 現在の spec も変わった場合も、`Table` をそのまま使い続けられる。`Table` は spec を保持せず、エンジンの現在の spec で追記するためである。呼び直す場合は、現在の spec の partition を渡して `openTable()` を呼び直し、返された `Table` を使う
+  - spec だけの変更なら `Table` はそのまま使える。エンジンが現在の spec で追記する。`openTable()` を呼び直す場合は、現在の spec を `partition` に指定する
   - スキーマを広げた後に古い `Table` へ追記した行は、追加したカラムの値が無いためワーカーが拒否し、`store.onDropped` で通知する。別のタブが広げたスキーマを取り込んだときに、古い `Table` に溜まっていた未送信の行も、置き換えるときに送られて捨てられることがある
   - このタブが `openTable()` でスキーマを広げる場合、呼び出す前に古い `Table` へ溜めていた行は、追加したカラムを既定値で埋めて保持する
-  - このタブの登録もカタログのレコードも無い初回の登録でも、別のタブが同じテーブルを旧スキーマで登録していれば、`openTable()` は共有しているエンジンのスキーマを広げる。そのとき確定する旧スキーマの未公開セグメントも、commit 時に新しいスキーマで書き直す。NULL を許容しない追加カラムに既定値が無ければ、エンジンのスキーマを変えずに `SchemaMismatchError` になる。末尾へのカラム追加でないスキーマも `SchemaMismatchError` になり、partition spec だけが違う場合は `PartitionSpecMismatchError` になる
-- `openTable()` と `openJsonTable()` は非同期でテーブルを開く。指定した名前のテーブルがなければ作成する。失敗した場合は、返された Promise がリジェクトする
+  - カタログへの初回の公開前でも、別のタブが登録したテーブルにカラムを追加できる。この場合も NULL を許容しない追加カラムには既定値が必要である。未公開のセグメントはコミット時に新しいスキーマで書き直す
+
+### スナップショット
+
 - `snapshot()` が返す `CatalogSnapshot` は、`segments` (カタログが参照するファイルの一覧) と、`records` (テーブル名ごとのカタログレコード)、`getFile(segment)` (`File` を返す)、`getDeleteFile(deleteFile)` (削除ベクターの Puffin の `File` を返す)、`close()` を持つ
-- スナップショットは、取得したときに開いていたストアに属する。`getFile()` には、その一覧で得たセグメントをそのまま渡す。返された `File` は固定されないため、コンパクションやスナップショットの期限切れで読めなくなったときは一覧を取り直す
-- `SegmentInfo` の `id` は同じストアを開いている間の識別子である。ストアを作り直すと再利用されることがある。`partitionStartMs` は時間 transform のウィンドウの開始時刻をエポックミリ秒で表す (値 transform だけのパーティションでは 0)。`partitionIsTime` は時間 transform のコンポーネントを持つパーティションかどうかである。`partitionName` は保存パスのパーティションのディレクトリ名であり、spec 1 以降は `v<specId>_` の接頭辞を含む。`partitionSpecId` はセグメントが使った partition spec の ID である。値 transform では transform に応じて `partitionIdentity` (`bigint`)、`partitionStringIdentity` (`string`)、`partitionBucket` (`number`)、`partitionVoid` (`true`)、`partitionNull` (`true`) のどれか 1 つがパーティションの値になる。`partitionNull` は、値 transform のソースのカラムが NULL である行のパーティションである。`sequence`、`lastSequence`、`bytes`、`rows` は `bigint` である。過去の起動で書き込んだファイルの `rows` は `undefined` になる
-- `CompactionResult` は、`compacted` (書き直してできたファイルの数)、`replaced` (置き換えた元のファイルの数)、`path` (書き直してできたファイルのパス。書き直さなかった場合は `undefined`) を持つ
-- `StorageStatus` は、`persisted`、`usageBytes`、`quotaBytes` を持つ。値はオリジン全体のものである。容量は、ブラウザが返さない場合に `undefined` になる
+- `getFile()` には同じスナップショットの `segments` の要素をそのまま渡す。ファイルを使い終えてから `await snapshot.close()` で閉じるか、`store.withSnapshot()` を使う。閉じた後はファイルが回収されることがある
+- スナップショットを開いたまま同じストアで `commit()`、`compact()`、`deleteWhere()`、`alterPartition()` を呼ぶと `SnapshotOpenError` になる。`openTable()` と `openJsonTable()` で `retention` を指定した場合も同様である。バックグラウンド処理は次の周期に回す
+- `SegmentInfo` の `id` は同じストアを開いている間の識別子である。`path` はストアからの相対パスである。`sequence`、`lastSequence`、`bytes`、`rows` は `bigint` であり、行数が分からないときの `rows` は `undefined` になる
+- `partitionSpecId` はセグメントが使った partition spec の ID、`partitionName` はパーティションのディレクトリ名である。複数フィールドでは各要素を `.` で結合し、spec 1 以降は `v<specId>_` の接頭辞が付く
+- `partitionIsTime` は時間 transform を含むかどうかを表す。`partitionStartMs` は区間の開始時刻 (エポックミリ秒) で、時間 transform がなければ 0 になる
+- 単一の値 transform では `partitionIdentity` (`bigint`)、`partitionStringIdentity` (`string`)、`partitionBucket` (`number`)、`partitionVoid` (`true`)、`partitionNull` (`true`) のいずれかで値を確認できる
 
 ## 名前の制約
 
 ディレクトリとテーブルの名前には、1 バイト以上 64 バイト以下の ASCII 英数字、`_`、`-` だけを使えます。
 
-カラム名には `partition_ms`、`partition_start_ms`、`_ake_partition_start` を使えません (大文字小文字を区別しない)。`partition_ms` と `partition_start_ms` は、以前の Hive 形式のパスを DuckDB の `hive_partitioning` で読むときに現れる名前であるため、予約されています。データファイルには、ユーザーのカラムの後ろに `_ake_partition_start` (timestamp) のカラムが入ります。
+カラム名には空文字列と、予約名の `partition_ms`、`partition_start_ms`、`_ake_partition_start` を使えません (大文字小文字を区別しない)。`partition_ms` と `partition_start_ms` は、以前の Hive 形式のパスを DuckDB の `hive_partitioning` で読むときに現れる名前です。データファイルには、ユーザーのカラムの後ろに `_ake_partition_start` (timestamp) のカラムが入ります。
+
+## パーティション
+
+`openTable()` の `options.partition` には、単一のフィールドか、1 個以上 32 個以下のフィールドの配列を指定します。配列の順序も partition spec の一部です。省略すると `"hour"` になります。
+
+```typescript
+// 受け付けた日と、セッション ID から求めた 16 通りのバケットで分ける
+const logs = await store.openTable(
+  "session_logs",
+  { session_id: "int64", message: "string" },
+  { partition: ["day", { column: "session_id", transform: "bucket[16]" }] },
+);
+logs.append({ session_id: 42n, message: "connected" });
+```
+
+- 時間 transform は `"hour"`、`"day"`、`"month"` のいずれか 1 個まで。行の時刻ではなく、書き込みを受け付けた時刻 (UTC) を使うため、`column` は指定しない
+- 値 transform は `{ column, transform }` で指定する。`"identity"` は `int64` と `string`、`"bucket[N]"` と `"void"` は `int64` に使える。`N` は先頭に 0 を付けない 1 以上 2147483647 以下の整数である
+- 同じ `column` と `transform` の組は重複できない。カラムの値が NULL の場合、そのフィールドだけが NULL になり、ほかのフィールドでは通常どおり分ける
+- `openJsonTable()` では時間 transform を 1 個だけ指定できる。値 transform と `alterPartition()` は使えない
+
+`store.alterPartition(name, partition)` は書き込み中のセグメントを確定してから、新しい分け方に切り替えます。過去のファイルは書き換えず、作成時の spec で読めます。過去と同じ spec を指定すると元の ID を再利用します。変更履歴は次のコミットで公開します。別のタブに未公開の変更がある場合は `PartitionSpecMismatchError` になります。
 
 ## リテンション
 
-データの保持期間は既定で 30 日です。期限を過ぎたデータは自動で削除します。
+データの保持期間は既定で 30 日です。`retention.maxAgeMs` はミリ秒単位の正の安全な整数で指定します。`false` や `0` で無効にはできません。データの保持期間にかかわらず、スナップショットはテーブルごとに最新の 1 件だけを残します。
 
 次の例では、デバッグ用のログを 1 日、ほかのデータを 7 日保持します。
 
@@ -224,14 +269,21 @@ await store.openTable(
 );
 ```
 
-テーブルごとの保持期間はカタログに保存されます。ストア全体の保持期間は保存されないため、次回も 7 日にするには再指定が必要です。
+ストア全体の保持期間は保存されないため、次回も 7 日にするには `Store.open()` で再指定します。テーブルごとの保持期間はカタログに保存され、再起動後にまだ開いていないテーブルにも適用されます。
+
+| `openTable()` / `openJsonTable()` の指定 | テーブルの保持期間 |
+| --- | --- |
+| `retention` を省略 | 保存済みの期間を維持する。個別指定がなければストア全体の期間を使う |
+| `retention: { maxAgeMs: ... }` | 指定した期間を保存する |
+| `retention: {}` | 個別指定を解除し、ストア全体の期間に戻す |
+
+`Store.open()` で `retention.maxAgeMs` を明示した場合だけ、その期間が上限になります。省略すれば 30 日を超える期間もテーブルごとに指定できます。保存済みの期間が新しい上限を超えると、`Store.open()` は `RangeError` で失敗します。上限を省略して開き直し、該当するテーブルの期間を短くするか、個別指定を解除してから上限を設定してください。
 
 保持期間は、書き込みを受け付けた区間 (パーティション) の終わりから数えます。既定では 1 時間ごとに区切るため、10:15 と 10:55 の書き込みはどちらも 11:00 から数えます。
 
-- 通常のテーブルと JSON テーブルのどちらも、開くときに `retention: { maxAgeMs: ... }` で期間を変更し、`retention: {}` でストア全体の期間に戻す
-- 保持期間はミリ秒で指定する。ストア全体の期間を明示した場合だけ、その期間が上限になる。保存済みの期間が上限を超えるとストアを開けない
-- 保持期間の下限は、時間単位では 1 時間、日単位では 1 日、月単位では 28 日。値だけで分けたパーティションは期限切れにならない
-- 読み取りが終わるまで、読み取りに必要なファイルは削除しない。起動時に復旧したデータには、保持期間と同じ長さの猶予を設ける
+- 保持期間の下限は `"hour"` では 1 時間、`"day"` では 1 日、`"month"` では 28 日。テーブルを開くときは過去の spec も含めて検証する
+- 時間と値を組み合わせたパーティションにも保持期間が適用される。値だけで分けたパーティションは期限切れにならない
+- 起動時点で期限切れに見えるデータは `store.startupExpiryCandidates` で確認できる。ワーカーの起動後、テーブルの保持期間と同じ時間が経過するまでは期限切れとして削除しない。読み取り中のファイルも読み取りが終わるまで削除しない
 
 ## コンパクション
 
@@ -259,29 +311,54 @@ const store = await Store.open({
 });
 ```
 
-手動では 2 個からまとめられます。対象のテーブルを開き、読み取り中のスナップショットを閉じてから、追加した行を保存します。
+手動では `automatic` や `minFileCount` にかかわらず 2 個からまとめられます。対象のテーブルを開き、読み取り中のスナップショットを閉じてから、追加した行を公開します。未公開のセグメントが残っていると `UnpublishedSegmentsError` になります。
 
 ```typescript
 await store.commit();
-await store.compact();
+const { compacted, replaced, path } = await store.compact();
 ```
 
-- 目標サイズは自動と手動で共通。1 MiB 以上 128 MiB 以下の値をバイトで指定する。追記時のファイルサイズの上限にもなる
-- 一度にまとめるのは、スキーマとパーティションの分け方が同じで、合計サイズが目標サイズ以下の連番のファイル 1 組。対象が残っていれば繰り返す
-- 行の内容は変わらず、削除した行も復活しない。元のファイルは、どのスナップショットからも参照されなくなり、読み取りが終わってから削除する
+- `automatic` の既定値は `true`。`minFileCount` は 2 以上 4294967295 以下の整数で指定する。ストア全体のファイル数ではなく、同じパーティション内で一度にまとめられる組ごとに判定する
+- `targetFileSizeBytes` は自動と手動で共通。1 MiB 以上 128 MiB 以下の値をバイト単位の整数で指定する。追記時のファイルサイズの上限にもなる
+- 一度にまとめるのは、同じパーティション内でスキーマが同じ、合計サイズが目標サイズ以下の連番のファイル 1 組。行 ID を復元できない古いカタログのテーブルは対象から外す
+- `CompactionResult` の `compacted` は出力ファイル数、`replaced` は置き換えたファイル数、`path` は出力先を表す。ほかの組もまとめたい場合は `compacted` が 0 になるまで繰り返す。書き換えがなければ `path` は `undefined` になる
+- 削除した行の位置は出力へ引き継ぐ。元のファイルは、どのスナップショットからも参照されなくなり、読み取りが終わってから削除する
+
+## 行の読み取り
+
+このストアで開いたテーブルの公開済みの行を読みます。直前に追記した行も含める場合は、先に `await store.commit()` を呼びます。
+
+```typescript
+// クイックスタートの rtc_stats を開いた状態で、受信パケット数で絞り込む
+const rows = await store.read("rtc_stats", {
+  where: { column: "packets_received", op: "gte", value: 1000n },
+});
+
+// 行数が多い場合は、全行を配列にせず 1 行ずつ処理する
+for await (const row of store.readStream("rtc_stats", {
+  where: { column: "jitter", op: "notNull" },
+})) {
+  console.log(row["kind"], row["jitter"]);
+}
+```
+
+- スカラーカラムのテーブルでは、カタログに公開済みのユーザー定義カラムを返す。`where` に `ReadFilter` を渡すと、統計から一致する行がないと分かるファイルは読まない
+  - 比較には `eq`、`lt`、`lte`、`gt`、`gte` を使う。`value` はカラムの型に合わせる。`int64` には `bigint` を渡す
+  - NULL の判定には `isNull`、`notNull` を使い、`value` は指定しない。条件は `{ and: [...] }`、`{ or: [...] }`、`{ not: ... }` で組み合わせられる
+- JSON テーブルでは、型付きカラムではなく、payload を `JSON.parse()` したオブジェクトを返す。JavaScript の安全な整数の範囲を超える値は読み取り時に丸められることがある。`where` を指定すると `RangeError` になる
+- `readStream()` は反復中にスナップショットを保持し、`for await` を抜けると閉じる。ループ内で同じストアの `commit()` や `deleteWhere()` を呼ばない
 
 ## 行の削除
 
 `store.deleteWhere(table, predicate)` は、述語に一致する行を削除し、削除した行数を返します。述語には、スカラーカラムのテーブルではユーザーが定義したカラム、JSON テーブルでは型付きのカラムだけを渡します。
 
 ```typescript
-const deleted = await store.deleteWhere("rtc_stats", (row) => row.kind === "audio");
+const deleted = await store.deleteWhere("rtc_stats", (row) => row["kind"] === "audio");
 ```
 
 - 削除は行の位置を Puffin の Deletion Vectors に記録する。データファイルは書き換えない
-- 削除した行は `read()` と、DuckDB-Wasm などの削除 manifest を解釈する読み取り経路で除外される
+- `read()`、`readStream()`、削除 manifest を解釈する Iceberg の読み取りでは削除した行を除外する。`snapshot.getFile()` で取得した Parquet を直接読むと、削除済みの行も含まれる
 - 現在のカタログが参照するデータファイルを読む。1 ファイルあたり 100 万行、128 MiB を超えるファイルは対象にできない
-- JSON テーブルも `read()` と `readStream()` で読める。payload の JSON の値を返す。`where` は受け付けない
 
 ## データ型
 
@@ -346,7 +423,8 @@ JSON のテキスト 1 件が 1 行になります。型付きのカラムへ写
 
 ## コミットと失敗の通知
 
-- 追加した行はいったんメモリに保持し、およそ 5 秒ごとに自動で保存する。すぐに読み取りたい場合は、手動でコミットして完了を待つ
+- 追加した行はいったんメモリに保持し、およそ 5 秒ごとに自動で保存する。すぐに読み取りたい場合は、`flush()` でワーカーへ送るだけでなく、`await store.commit()` で公開を待つ
+  - 自動コミット、期限切れ判定、ファイル回収、自動コンパクションの周期は共通。`unsupportedOptions.backgroundTaskIntervalMs` の既定値は 5000 ミリ秒で、1 以上 2147483647 以下の整数を受け付ける。変更はサポート対象外である
 - コミットが成功すると、対象の行が一度は Parquet ファイルとして公開されたことが分かる
   - I/O の失敗で行が失われた場合はコミットに失敗する
   - カタログへの公開に失敗したデータは、同じセッションの次のコミットで再試行する。ストアを閉じたときや再起動したときに削除されることがある
@@ -354,10 +432,10 @@ JSON のテキスト 1 件が 1 行になります。型付きのカラムへ写
   - 完了していない書き込みが上限を超えた場合
   - I/O の失敗でセグメントを破棄した場合
   - JSON のテキストを行にできなかった場合。同じときに追加した他のテキストは保存される
-- 同じディレクトリを複数のタブから開くと、すべてのタブが 1 つのエンジンを共有する
+- 同じタブで同じストアを二重に開くことはできない。複数のタブから同じディレクトリを開くと、すべてのタブが 1 つのエンジンを共有する
   - 共有するのは、同じスクリプト版のタブどうしだけである。アプリを更新した直後など、別の版のワーカーがストアを開いている間は、新しい版からは開けない
   - コミットの対象は、ワーカーがその時点までに受け取った行。ほかのタブからまだ送信されていない行は含まない
-  - 最初に開いたタブと設定が違うと、同じストアを開けない
+  - `retention`、`compaction`、`unsupportedOptions` の設定をすべてのタブでそろえる。ストアの保持期間を省略した場合と 30 日を明示した場合は、上限の扱いが異なるため共有できない。設定を変えるときは、すべてのタブでストアを閉じてから開き直す
   - 同じ名前のテーブルに互換性のない定義を指定すると、登録に失敗する
   - I/O の失敗でセグメントを破棄した場合は、開いているすべてのタブに通知する
   - 開いているタブがなくなると、エンジンは止まる
@@ -378,12 +456,10 @@ JSON のテキスト 1 件が 1 行になります。型付きのカラムへ写
   - 永続化されていないストレージは、容量が足りなくなると、ブラウザがオリジンのデータごと消すことがある
   - `Store.open()` は、ブラウザにストレージの永続化を要求する。認めるかどうかはブラウザが決める
     - 許可のダイアログを表示するブラウザもある。`Store.open()` は、その答えを待たない
-  - 永続化されているかどうかと、容量の見積もりは、`Store.storageStatus()` で取得できる
+  - `Store.storageStatus()` はオリジン全体の永続化の有無 (`persisted`)、使用量 (`usageBytes`)、容量の上限 (`quotaBytes`) を返す。ブラウザが容量の見積もりを返さない場合は `undefined` になる
 - スキーマ
   - 登録したスキーマは Iceberg のメタデータとして保存する。ストアを開くたびに、`openTable()` か `openJsonTable()` で登録する
-  - カタログまたは共有しているエンジンの既存の登録のスキーマと違うスキーマで登録すると、`SchemaMismatchError` でリジェクトする。partition spec だけが違う場合は `PartitionSpecMismatchError` でリジェクトする
-    - Iceberg のスキーマは field ID でカラムを識別するため、違うスキーマを受け入れると、過去のデータを誤って読む
-  - 同じエンジンの実行中に、カタログのスキーマの末尾へカラムを追加できる。カラムの型の変更・削除・並べ替えはできない
+  - Iceberg は field ID でカラムを識別する。既存のカラムの型の変更、削除、並べ替えはできない。スカラーカラムのテーブルでは末尾への追加だけができる
 
 ## 低レベル API (`@shiguredo/ake/api`)
 
@@ -395,7 +471,7 @@ JSON のテキスト 1 件が 1 行になります。型付きのカラムへ写
 
 低レベル `Store`、エンジン、OPFS、IndexedDB のカタログを直接操作する API は公開していない。これらは Store の可視性、リテンション、コンパクションの前提を壊し得るためである。通常の読み書きは `@shiguredo/ake` の `Store` を使う。
 
-`buildIcebergTable` などの `options.snapshot` には、`Store.snapshot()` が返すスナップショットを渡せる。`IcebergCatalog` や `openCatalog` は内部実装である。
+`buildIcebergTable` などの `options.snapshot` には `store.snapshot()` の戻り値を渡せる。複数の spec がある場合は `partitions` に ID 順の履歴を、`defaultSpecId` に現在の ID を指定する。`defaultSpecId` を省略すると履歴の最後の spec が使われる。削除ベクターの情報は `deleteFiles` で渡す。`IcebergCatalog` や `openCatalog` は内部実装である。
 
 ## DuckDB-Wasm の Iceberg 拡張を利用する
 
@@ -418,8 +494,9 @@ try {
     record.manifestListPath,
     new Uint8Array(record.manifestListBytes),
   );
-  // manifest list が参照する manifest を、すべて登録する
-  for (const [path, bytes] of Object.entries(record.manifestBytesByPath ?? {})) {
+  // 追記や spec の変更で分かれた manifest と削除 manifest をすべて登録する
+  const manifests = record.manifestBytesByPath ?? { [record.manifestPath]: record.manifestBytes };
+  for (const [path, bytes] of Object.entries(manifests)) {
     await database.registerFileBuffer(path, new Uint8Array(bytes));
   }
 
@@ -461,14 +538,17 @@ try {
   );
 
   const connection = await database.connect();
-  await connection.query("LOAD iceberg");
-  const result = await connection.query(
-    `SELECT kind, count(*) AS rows
-     FROM iceberg_scan('${record.tablePath}')
-     GROUP BY kind`,
-  );
-  console.log(result.toArray());
-  await connection.close();
+  try {
+    await connection.query("LOAD iceberg");
+    const result = await connection.query(
+      `SELECT kind, count(*) AS rows
+       FROM iceberg_scan('${record.tablePath}')
+       GROUP BY kind`,
+    );
+    console.log(result.toArray());
+  } finally {
+    await connection.close();
+  }
 } finally {
   await snapshot.close();
 }
@@ -482,7 +562,7 @@ Iceberg のメタデータにはテーブルのスキーマが含まれるため
 
 スナップショットは取得した時点の一覧です。コンパクションやリテンションの後は、最新の一覧を取り直してください。
 
-## ake 自身で列を読む
+## Ake 自身で列を読む
 
 ストアを開かずに、確定済みの Parquet から必要な列だけを読みたい場合は、`@shiguredo/ake/api` の Parquet 読み取り API を使います。
 
@@ -508,11 +588,11 @@ Node.js 24 以上では配布物の `wasmUrl` が `file://` になり `fetch` �
 - `readParquetFooter(source)` は Footer だけを読む。`Blob` の場合は末尾の Footer と先頭の Magic Bytes だけを読む
   - `columns` の各要素は `statistics` を持ち、`compressedBytes`、`numValues`、`nullCount`、`minValue`、`maxValue` を読める。`minValue` と `maxValue` は Parquet の PLAIN エンコードのバイト列である
 - `numRows(source)` は行数だけを返す
-- `readParquetColumns(source, options)` は指定した列だけを返す。`columns` を省略するとすべての列を読むが、VARIANT のカラムがある場合は `unsupportedColumn` になる
+- `readParquetColumns(source, options)` は指定した列だけを返す。`columns` を省略するとすべての列を読むが、VARIANT のカラムがある場合は `unsupportedColumn` になる。混在する場合は VARIANT 以外の列名を `columns` に指定する
 - `readParquetVariants(source, options)` は VARIANT のカラムを、行ごとの JSON のテキストとして返す
-- `values` は型ごとの配列である。`timestamp` は UTC マイクロ秒の `BigInt64Array`、`boolean` は 0/1 の `Uint8Array`
-- `maxRows` は行グループの境界で打ち切る。`truncated` で打ち切りを判別できる
-- 読めるのは ake が書いた形の Parquet だけである。VARIANT は Footer には現れるが、列としては読めない
+- `values` は型ごとの配列である。`timestamp` は UTC マイクロ秒の `BigInt64Array`、`boolean` は 0/1 の `Uint8Array`。`timestampToDate(microseconds)` はマイクロ秒をミリ秒に切り捨てて `Date` に変換する
+- 列の読み取りの既定の上限は `maxRows` が 100 万行、`maxBytes` が 128 MiB、`maxDecodedBytes` が 256 MiB、`maxPageBytes` と `maxFooterBytes` がそれぞれ 16 MiB。`maxRows` は行グループの境界で打ち切る。`truncated` で打ち切りを判別できる
+- 読み取りの対象は Ake が書いた形式の Parquet である
 - エラーは `ParquetReadError` の `kind` と `isUnsupportedParquetError` などのヘルパで判別できる
 
 ## Parquet の対応範囲
