@@ -280,7 +280,9 @@ export class OpfsStorage implements StorageBackend {
     const directory = this.#root.name;
     if (this.#encryption !== undefined) {
       if (bindingRequired && this.#encryption.binding === undefined) {
-        throw new StoreEncryptionError("store encryption binding is missing");
+        throw new StoreEncryptionError(
+          `store encryption binding is missing: directory=${directory}`,
+        );
       }
       await verifyEncryptionBinding(directory, key, this.#encryption.binding);
       return;
@@ -301,7 +303,7 @@ export class OpfsStorage implements StorageBackend {
       await verifyEncryptionBinding(directory, key, binding);
     } else if (bindingRequired) {
       // 検証値だけが失われた場合も、平文ストアや新規ストアとみなしてはならない。
-      throw new StoreEncryptionError("store encryption binding is missing");
+      throw new StoreEncryptionError(`store encryption binding is missing: directory=${directory}`);
     } else if (key !== undefined) {
       // 暗号化を有効にする初回だけ、既存のセグメントとの混在を防ぐために列挙する。
       const entries: FileEntry[] = [];
@@ -309,7 +311,7 @@ export class OpfsStorage implements StorageBackend {
       const existing = entries.find(({ path }) => path.endsWith(".parquet"));
       if (existing !== undefined) {
         throw new StoreEncryptionError(
-          `cannot enable encryption on a store with existing segments: path=${existing.path}`,
+          `cannot enable encryption on a store with existing segments: directory=${directory}, path=${existing.path}`,
         );
       }
       binding = await createEncryptionBinding(directory, key);
@@ -363,7 +365,7 @@ export class OpfsStorage implements StorageBackend {
         throw new Error("store iceberg catalog binding is missing");
       }
       if (mode === "plain" && key !== undefined) {
-        throw new StoreEncryptionError("store is not encrypted");
+        throw new StoreEncryptionError(`store is not encrypted: catalog=${catalogName}`);
       }
       // 暗号化済みなら既存の検証値を必須とする。平文なら検証値がないことも確かめる。
       await this.#bindEncryption(key, mode === "encrypted");

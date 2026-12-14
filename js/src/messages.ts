@@ -59,7 +59,7 @@ export interface OpenRequest {
    *
    * JSON 化する設定とは分けて、構造化複製で渡す。ワーカー側で取り出せない鍵に変換する。
    * WebKit は CryptoKey を SharedWorker へ複製できないため、鍵そのものではなく
-   * 元のバイト列を渡し、ワーカーが受け取った後に消す。
+   * バイト列の写しを渡し、ワーカーが受け取った後に消す。
    */
   readonly encryption: Uint8Array | undefined;
   /**

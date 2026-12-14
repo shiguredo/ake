@@ -39,25 +39,27 @@ export async function verifyEncryptionBinding(
 ): Promise<void> {
   if (binding === undefined) {
     if (key !== undefined) {
-      throw new StoreEncryptionError("store is already open without encryption");
+      throw new StoreEncryptionError(
+        `store is already open without encryption: directory=${directory}`,
+      );
     }
     return;
   }
   if (key === undefined) {
-    throw new StoreEncryptionError("store encryption key is required");
+    throw new StoreEncryptionError(`store encryption key is required: directory=${directory}`);
   }
   validateEncryptionKey(key);
   if (binding.size !== AES_GCM_OVERHEAD + 1) {
-    throw new StoreEncryptionError(BINDING_ERROR);
+    throw new StoreEncryptionError(`${BINDING_ERROR}: directory=${directory}`);
   }
   const bytes = new Uint8Array(await binding.arrayBuffer());
   let decrypted: Uint8Array;
   try {
     decrypted = await decrypt(key, bindingAad(directory), bytes);
   } catch (error) {
-    throw new StoreEncryptionError(BINDING_ERROR, { cause: error });
+    throw new StoreEncryptionError(`${BINDING_ERROR}: directory=${directory}`, { cause: error });
   }
   if (decrypted[0] !== VERSION) {
-    throw new StoreEncryptionError(BINDING_ERROR);
+    throw new StoreEncryptionError(`${BINDING_ERROR}: directory=${directory}`);
   }
 }

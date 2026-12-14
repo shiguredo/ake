@@ -1254,7 +1254,8 @@ export class IcebergStore {
    * 全テーブルの公開済みの最新版を、新しいディレクトリへ暗号化して複製する。
    *
    * 全タブでストアを閉じてから実行する。移行元は変更も削除もしない。
-   * 途中で失敗した場合は、呼び出し側が `Store.destroy()` で移行先を破棄してからやり直す。
+   * 途中で失敗した場合は、別の未使用の名前でやり直す。破棄してよいのは、この呼び出しが
+   * 新しく作った移行先だけであり、既存の移行先を無条件に破棄してはならない。
    */
   static async copyEncrypted(
     source: { readonly directory: string; readonly encryption?: Uint8Array },
@@ -2742,6 +2743,12 @@ export class IcebergStore {
       throw new TypeError(`snapshot expects at most one argument, actual=${arguments.length}`);
     }
     validateOptions("Store.snapshot", options, ["decrypt"]);
+    // 型検査を通さずに真偽値以外を渡した場合も、黙って暗号文を返さない
+    if (options.decrypt !== undefined && typeof options.decrypt !== "boolean") {
+      throw new TypeError(
+        `Store.snapshot.decrypt must be a boolean: actual=${typeof options.decrypt}`,
+      );
+    }
     const snapshot = await this.#openSnapshot(undefined, options.decrypt === true);
     return snapshot;
   }
