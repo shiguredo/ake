@@ -51,7 +51,7 @@ await store.close();
 
 ### Parquet の暗号化
 
-試験的な機能である。`encryption` を指定すると、Ake は Web Crypto API を使い、Parquet の全カラムと Footer を同じ鍵で暗号化して OPFS に保存する。形式は Parquet Modular Encryption の `AES_GCM_V1` (暗号化した Footer 、識別子 `PARE`) である。Iceberg のメタデータを含むテーブル全体の暗号化ではない。
+試験的な機能である。`encryption` を指定すると、Ake は Web Crypto API を使い、Parquet の全カラムと Footer を同じ鍵で暗号化して OPFS に保存する。形式は Parquet Modular Encryption の `AES_GCM_V1` (暗号化した Footer、識別子 `PARE`) である。Iceberg のメタデータを含むテーブル全体の暗号化ではない。
 
 ファイルの形式、守る範囲と守らない範囲、追加認証データの構成は [暗号化仕様](ENCRYPTION.md) にまとめている。
 
@@ -540,7 +540,7 @@ NULL を許容するカラムは `validity` を持つ。0 が NULL である。N
 
 VARIANT のカラムを読み出す。`columns` に VARIANT のカラム名を 1 つ以上指定する。戻り値は `{ numRows, columns, truncated }` である。`columns` の各要素は `{ name, type: "variant", values }` を持ち、`values` は行ごとの JSON のテキストである。`maxRows` などの上限と `signal` は `readParquetColumns` と同じである。
 
-VARIANT のカラムは `readParquetColumns` では列として読めない。 Footer には `variant` として現れる。VARIANT を含めないよう `columns` を明示するか、`readParquetVariants` を使う。`readParquetVariants` は VARIANT を JSON のテキストとして返す。
+VARIANT のカラムは `readParquetColumns` では列として読めない。Footer には `variant` として現れる。VARIANT を含めないよう `columns` を明示するか、`readParquetVariants` を使う。`readParquetVariants` は VARIANT を JSON のテキストとして返す。
 
 #### エラー
 
@@ -555,7 +555,7 @@ VARIANT のカラムは `readParquetColumns` では列として読めない。 F
 
 #### 読み取りの前提
 
-確定済みの `.parquet` は、 Footer まで書いてから rename して公開される。そのため、確定済みのファイルを読むだけならロックは不要である。ただし、ストアを開かずに読み取る場合は、読み取り中にコンパクションやリテンションでファイルが削除されることがある。読み取りに失敗した場合は、一覧を取り直してから再試行する。`.tmp` は読まないこと。コミット済みのファイルだけを読むことは、呼び出し側の責務である。
+確定済みの `.parquet` は、Footer まで書いてから rename して公開される。そのため、確定済みのファイルを読むだけならロックは不要である。ただし、ストアを開かずに読み取る場合は、読み取り中にコンパクションやリテンションでファイルが削除されることがある。読み取りに失敗した場合は、一覧を取り直してから再試行する。`.tmp` は読まないこと。コミット済みのファイルだけを読むことは、呼び出し側の責務である。
 
 #### `timestampToDate(microseconds)`
 

@@ -125,7 +125,7 @@ import { hasSamePartitionRange, isInputOf, rangesOverlap } from "./segments.ts";
  */
 export interface IcebergStoreOptions extends Omit<StoreOptions, "retention"> {
   /**
-   * Parquet の全列と Footer に使う AES-GCM 鍵 (32 バイト)。試験的な機能。
+   * Parquet の全カラムと Footer に使う AES-GCM 鍵 (32 バイト)。試験的な機能。
    *
    * 鍵は保存しない。安全な乱数で作り、開くたびに同じ鍵を渡す。既存の平文の Parquet に
    * 暗号化を後付けすることはできない。テーブル名、スキーマ、パーティション値、削除ベクター
@@ -3113,10 +3113,11 @@ export class IcebergStore {
         return 0;
       }
       const inner = await this.#store.snapshot(true);
-      // 公開用の組み立ては暗号文の一覧で行う。走査で復号したファイルを、公開が終わるまで
-      // 保持しないためである。行数はカタログの記録から決まる。
-      const listing = await this.#store.snapshot();
+      let listing: Snapshot | undefined;
       try {
+        // 公開用の組み立ては暗号文の一覧で行う。走査で復号したファイルを、公開が終わるまで
+        // 保持しないためである。行数はカタログの記録から決まる。
+        listing = await this.#store.snapshot();
         // エンジンの一覧には、過去版だけを参照するコンパクションの入力や未公開のファイルも
         // 含まれる。delete では現在の版のファイルだけを走査し、そのまま次の版に引き継ぐ。
         const currentPaths = dataPathsOf(record);
@@ -3156,8 +3157,10 @@ export class IcebergStore {
           }
         }
 
+        // getFile は、その一覧を通して得たセグメントだけを受け付ける
+        const listingSegments = listing.segments.filter(({ path }) => currentPaths.has(path));
         const tableSnapshot: Snapshot = {
-          segments: tableSegments,
+          segments: listingSegments,
           getFile: listing.getFile,
           close: () => Promise.resolve(),
         };
@@ -3182,8 +3185,11 @@ export class IcebergStore {
         await this.#publishAndExpire([{ record: toIcebergCatalogRecord(built), ...snapshots }]);
         return scan.newlyDeleted;
       } finally {
-        await listing.close();
-        await inner.close();
+        try {
+          await listing?.close();
+        } finally {
+          await inner.close();
+        }
       }
     } finally {
       await release();
