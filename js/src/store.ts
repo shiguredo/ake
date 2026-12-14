@@ -217,7 +217,8 @@ export interface StoreOptions {
  * 公開 API には出さない。E2E テストで公開 API にない設定を使うためにだけ使う。
  */
 export interface StoreInternalOptions {
-  readonly encryption?: CryptoKey;
+  /** 32 バイトの鍵。ワーカーが取り出せない鍵に変換する */
+  readonly encryption?: Uint8Array;
   readonly persist?: boolean;
   readonly compression?: Compression;
   readonly statistics?: boolean;

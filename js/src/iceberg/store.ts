@@ -818,7 +818,8 @@ export class IcebergStore {
           keepSupersededSegments: true,
           segmentMaxBytes: compaction.targetFileSizeBytes,
           icebergCatalogName: catalogName,
-          ...(encryption === undefined ? {} : { encryption }),
+          // ワーカーは鍵を自分で取り込む。WebKit は CryptoKey を共有ワーカーへ複製できない
+          ...(options.encryption === undefined ? {} : { encryption: options.encryption }),
           icebergSettings: JSON.stringify({
             catalogName,
             retention,
