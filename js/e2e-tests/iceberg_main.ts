@@ -2041,6 +2041,85 @@ async function encryptedMaintenance() {
   }
 }
 
+/** 移行元のストアを 1 つ作って閉じる。カタログ名も返す */
+async function prepareCopySource(name: string) {
+  const source = {
+    directory: newDirectory(name),
+    encryption: crypto.getRandomValues(new Uint8Array(32)),
+  };
+  const destination = {
+    directory: newDirectory(`${name}-dst`),
+    encryption: crypto.getRandomValues(new Uint8Array(32)),
+  };
+  const store = await openTestStore({
+    ...source,
+    autoCommit: false,
+    compaction: { automatic: false },
+  });
+  try {
+    const table = await store.openTable(BASIC_TABLE, BASIC_SCHEMA);
+    table.append({ id: 1, value: 1, name: "row1" });
+    await store.commit();
+  } finally {
+    await store.close();
+  }
+  return { source, destination, catalogName: `ake-${source.directory}` };
+}
+
+/** カタログを削除し、指定した版で作り直す。0 なら作らない */
+function replaceCatalog(catalogName: string, version: number): Promise<void> {
+  const deleted = Promise.withResolvers<void>();
+  const remove = indexedDB.deleteDatabase(catalogName);
+  remove.addEventListener("success", () => {
+    deleted.resolve();
+  });
+  remove.addEventListener("error", () => {
+    deleted.reject(remove.error ?? new Error("indexedDB delete failed"));
+  });
+  return deleted.promise.then(() => {
+    if (version === 0) {
+      return;
+    }
+    const created = Promise.withResolvers<void>();
+    const request = indexedDB.open(catalogName, version);
+    request.addEventListener("success", () => {
+      request.result.close();
+      created.resolve();
+    });
+    request.addEventListener("error", () => {
+      created.reject(request.error ?? new Error("indexedDB open failed"));
+    });
+    return created.promise;
+  });
+}
+
+/** 移行元のカタログが無い場合と、古い版で作られていた場合に、理由の分かるエラーで止まるかを確かめる */
+async function encryptedCopyCatalogErrors() {
+  const missing = await prepareCopySource("copy-missing");
+  try {
+    await replaceCatalog(missing.catalogName, 0);
+    const missingError = await errorOfOperation(() =>
+      IcebergStore.copyEncrypted(missing.source, missing.destination),
+    );
+    const older = await prepareCopySource("copy-old");
+    try {
+      await replaceCatalog(older.catalogName, 3);
+      const olderError = await errorOfOperation(() =>
+        IcebergStore.copyEncrypted(older.source, older.destination),
+      );
+      return { missingError, olderError };
+    } finally {
+      older.source.encryption.fill(0);
+      older.destination.encryption.fill(0);
+      await IcebergStore.destroy(older.source.directory);
+    }
+  } finally {
+    missing.source.encryption.fill(0);
+    missing.destination.encryption.fill(0);
+    await IcebergStore.destroy(missing.source.directory);
+  }
+}
+
 /** 使用中の移行元と既存の移行先を保護し、移行の中断後は破棄してからやり直せるかを確かめる */
 async function encryptedCopyFailure() {
   const source = {
@@ -8265,6 +8344,7 @@ declare global {
       partitionSwitchRoundTrip: (directory: string) => Promise<Record<string, unknown>>;
       multiPartitionCompact: (directory: string) => Promise<Record<string, unknown>>;
       encryptedMaintenance: typeof encryptedMaintenance;
+      encryptedCopyCatalogErrors: typeof encryptedCopyCatalogErrors;
       encryptedCopyFailure: typeof encryptedCopyFailure;
       schemaExtensionAfterCompact: (directory: string) => Promise<Record<string, unknown>>;
       schemaExtensionThenCompaction: (directory: string) => Promise<Record<string, unknown>>;
@@ -8336,6 +8416,7 @@ window.icebergExperiment = {
   partitionSwitchRoundTrip,
   multiPartitionCompact,
   encryptedMaintenance,
+  encryptedCopyCatalogErrors,
   encryptedCopyFailure,
   schemaExtensionAfterCompact,
   schemaExtensionThenCompaction,

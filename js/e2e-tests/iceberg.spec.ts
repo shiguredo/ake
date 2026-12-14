@@ -2595,6 +2595,13 @@ test("鍵の移行は使用中の移行元と既存の移行先を拒否し、�
   assert.deepEqual(result.retried, [1, 2, 3, 4]);
 });
 
+test("移行元のカタログが無い場合と古い版の場合は、理由の分かるエラーで止まる", async ({ page }) => {
+  await page.goto("/iceberg.html");
+  const result = await page.evaluate(() => window.icebergExperiment.encryptedCopyCatalogErrors());
+  assert.match(result.missingError, /iceberg catalog is missing/u);
+  assert.match(result.olderError, /created by an older Ake version: .*expected=4, actual=3/u);
+});
+
 test("0 ファイルのテーブルのスキーマ拡張は、コンパクションの後も commit できる", async ({
   page,
 }) => {
