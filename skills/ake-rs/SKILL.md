@@ -1,6 +1,6 @@
 ---
 name: ake-rs
-description: "時雨堂の Sans I/O / no_std な追記専用ストレージエンジン ake (Rust クレート) の機能 / API リファレンス。追加された行を Apache Parquet のセグメントとして書き出す Engine の動かし方 (Action / Event / Notification)、EngineConfig、スキーマとカラムのバッチ、JSON の取り込み、コミット、リテンション、コンパクション、ParquetReader、ファイルの配置、エラーに関する質問時に使用。"
+description: "時雨堂の Sans I/O / no_std な追記専用ストレージエンジン ake (Rust クレート) の機能 / API リファレンス。追加された行を Apache Parquet のセグメントとして書き出す Engine の動かし方 (Action / Event / Notification)、EngineConfig、スキーマとカラムのバッチ、パーティション、JSON の取り込み、コミット、リテンション、コンパクション、Iceberg v3、ParquetReader、ファイルの配置、エラーに関する質問時に使用。"
 ---
 
 # ake-rs
@@ -33,7 +33,7 @@ Sans I/O / no_std な、追記専用のストレージエンジン。テーブ�
 - 不完全なファイルを公開しない
   - Footer まで書き込んで同期した後に、確定済みの名前へ変更する
 
-検索や集計の機能は持たない。保存したファイルは、DuckDB、DuckDB-Wasm、DuckLake で読むことを想定している。
+エンジンは検索や集計を行わない。個々の Parquet ファイルは DuckDB などで読める。Iceberg の削除やスナップショットを反映して読む場合は、DuckDB-Wasm の Iceberg 拡張などを使う。
 
 ## バージョン情報
 
@@ -67,6 +67,7 @@ use ake::parquet::schema::{DataType, Field, Schema};
 | `action` | `Action`。エンジンが依頼する I/O 操作 |
 | `event` | `Event` と `FileEntry`。外部からエンジンへ通知する出来事 |
 | `notification` | `Notification`。エンジンから利用者への通知 |
+| `partition` | `PartitionSpec`、`PartitionSpecs`、`PartitionKey`。パーティションの定義、履歴、キー |
 | `segment` | `SegmentInfo`。確定済みのセグメントの情報 |
 | `id` | `TableId`、`OperationId`、`CommitId` |
 | `error` | `Error`。エンジンと JSON の変換が返すエラー |
@@ -79,6 +80,8 @@ use ake::parquet::schema::{DataType, Field, Schema};
 | `parquet::reader` | `ParquetReader`。ake が書いた Parquet ファイルの読み出し |
 | `parquet::variant` | `Variant` (値の木) と、VARIANT のカラムへ渡すバイト列への `encode`、Shredding する `encode_shredded` |
 | `parquet::error` | Parquet のエンコードと読み出しが返すエラー |
+
+`iceberg` と `puffin` は `#[doc(hidden)]` の公開モジュールである。`Engine` が確定するのは Parquet のセグメントであり、Iceberg のスナップショットの公開やカタログの管理は呼び出し側が行う。
 
 ## クイックスタート
 
@@ -194,6 +197,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
+`examples/native_store.rs` には、エンジンと `std::fs` による I/O を専用スレッドで動かす例がある (`cargo run --example native_store`)。
+
 ## エンジンの動かし方
 
 1. `Engine::new(config)` でエンジンを作る
@@ -205,14 +210,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 - エンジンは時計を持たない。時刻の経過は `Event::Tick { now_ms }` で通知する。エンジンは通知された単調時計だけをもとに、ローグループの出力、セグメントのローテーション、パーティションの切り替え、リテンションの判定、自動のコンパクションを判断する
 - 単調時計は、起動時の `initial_monotonic_ms` 以上で、前に受け付けた値以上でなければならない。小さくすると `Error::MonotonicTimeWentBackwards` になり、状態は変化しない
 - 行を追加するときにも単調時計を渡す。値がパーティションの境界を越えていれば、その場でパーティションを切り替え、追加する行を新しいパーティションへ入れる
-- 起動直後は、実時刻の上で期限切れに見える復旧データをドロップしない。起動から保持期間と同じだけ単調時計が進むまでは残し、対象の概要を `Notification::Ready` で知らせる
+- 起動直後は、実時刻の上で期限切れに見える復旧データをドロップしない。対象の概要は `Notification::Ready` を受け取り、テーブルを登録した後に `engine.startup_expiry_candidates()` で取得する
 - 1 つのストアに書き込めるエンジンは 1 つだけである。排他は呼び出し側が行う
 
 | `Engine` のメソッド | 内容 |
 | --- | --- |
 | `new(config) -> Result<Engine, Error>` | エンジンを作る。設定が不正な場合はエラーを返す |
 | `new_keeping_superseded_segments(config) -> Result<Engine, Error>` | 起動時の復旧で、置き換え済みのセグメントを削除せずに残すエンジンを作る。過去のスナップショットが参照するファイルを、復旧の時点では削除できない呼び出し側が使う |
-| `create_table(name, schema) -> Result<TableId, Error>` | テーブルを作る。パーティションは `hour` の 1 つだけになる。保持期間は `EngineConfig::retention` で指定する |
+| `create_table(name, schema) -> Result<TableId, Error>` | 行を受け付けた時刻に基づき、UTC の 1 時間ごとにパーティションを分けるテーブルを作る |
 | `create_table_with_partition(name, schema, partition) -> Result<TableId, Error>` | 1 つの partition spec を持つテーブルを作る |
 | `create_table_with_partitions(name, schema, partitions) -> Result<TableId, Error>` | partition spec の履歴を持つテーブルを作る。既存のストアを開き直すときに、カタログに記録した履歴を渡す。復旧で見つけたセグメントの spec ID と履歴を照合する |
 | `alter_table(table, schema) -> Result<(), Error>` | テーブルのスキーマを、末尾へのカラム追加で広げる。開いているセグメントは先に確定する |
@@ -224,8 +229,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 | `compact() -> Result<bool, Error>` | コンパクションを始める。進行中のコンパクションがある場合と、まとめられるセグメントがない場合は `false` を返す。復旧が完了していない場合は `Error::NotReady` を返す |
 | `rewrite() -> Result<bool, Error>` | 小さなセグメントをまとめて書き直すが、元のセグメントは削除しない。カタログを新しいスナップショットへ切り替えるまで、元のスナップショットを読める状態に保つ |
 | `rewrite_tables(tables) -> Result<bool, Error>` | 指定したテーブルのセグメントだけを書き直す。それ以外は `rewrite` と同じである |
-| `rewrite_tables_with_lineage(tables, lineage) -> Result<bool, Error>` | 行リネージを保ちながら、指定したテーブルのセグメントを書き直す |
-| `rewrite_segments_with_schema(table, paths, schema, lineage, defaults) -> Result<bool, Error>` | 指定したセグメントを、末尾へカラムを追加したスキーマで書き直す。追加したカラムは NULL で埋める。元のセグメントは公開まで一覧に残す。`lineage` は `Option<BTreeMap<String, (i64, i64)>>` であり、`Some` なら行 ID とデータ sequence number を引き継ぎ、`None` なら行リネージのカラムを書かない。まだカタログへ公開していないセグメントは行 ID を持たないため `None` を渡す |
+| `rewrite_tables_with_lineage(tables, lineage) -> Result<bool, Error>` | 行リネージを保ちながら、指定したテーブルのセグメントを 2 つ以上まとめて書き直す |
+| `rewrite_tables_with_lineage_and_min_segments(tables, lineage, min_segments) -> Result<bool, Error>` | 行リネージを保つ書き直しで、まとめるセグメント数の下限を指定する。0 と 1 は 2 として扱う |
+| `rewrite_segments_with_schema(table, paths, schema, lineage, defaults) -> Result<bool, Error>` | 指定したセグメントを、末尾へカラムを追加したスキーマで書き直す。入力にないカラムは `defaults` に名前と型の合う既定値があればその値で、なければ NULL で埋める。後者で NULL を許容しない場合は失敗する。`lineage` は `Option<BTreeMap<String, (i64, i64)>>` であり、`Some` なら行 ID とデータ sequence number を引き継ぎ、`None` なら行リネージのカラムを書かない。まだカタログへ公開していないセグメントは行 ID を持たないため `None` を渡す |
 | `remove_sealed(paths) -> Result<usize, Error>` | 指定したパスを確定済みの一覧から外す。ファイルは削除しない |
 | `finalize(paths) -> Result<usize, Error>` | `rewrite` で残した元のセグメントを、一覧から外して削除を依頼する |
 | `is_compacting() -> bool` | コンパクションが進行中かどうかを返す |
@@ -235,7 +241,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 | `segments() -> &[SegmentInfo]` | 確定済みのセグメントの一覧を返す |
 | `table_schema(table) -> Result<&Schema, Error>` | テーブルのスキーマを返す。partition spec のソースのカラム名を解決するために使う |
 | `partition_specs(table) -> Result<&PartitionSpecs, Error>` | テーブルの partition spec の履歴と、現在の spec ID を返す。エンジンを共有する利用者が、spec を変更する前に、記録している履歴と照合するために使う |
-| `startup_expiry_candidates() -> StartupExpiryCandidates` | 起動した実時刻の上で期限切れに見えるパーティションの概要を返す。テーブルを登録した分を数える |
+| `startup_expiry_candidates() -> StartupExpiryCandidates` | 登録済みのテーブルについて、起動時の実時刻で期限切れに見えるパーティション数 (`partitions`)、セグメント数 (`segments`)、合計バイト数 (`bytes`) を返す |
 | `pending_io_bytes() -> u64` | 完了していない書き込みのバイト数を返す |
 
 ### Action
@@ -284,9 +290,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 `RecoveryFailure` は `ListFailed` と `LegacyLayout { path }` を持つ。時間 transform のウィンドウへの整列は、テーブルの作成時に `PartitionKindMismatch` として検証する。
 
-`SegmentInfo` は、`path`、`table`、`partition`、`sequence`、`last_sequence`、`num_bytes`、`num_rows` を持つ。`partition` は時間 transform の開始時刻か、値 transform (`identity`、`bucket[N]`、`void`) の結果であり、`partition_start_ms()`、`partition_identity_value()`、`partition_string_identity_value()`、`partition_bucket_value()`、`partition_is_void()`、`partition_is_null()` で取り出す。`partition_is_null()` は、値 transform のソースのカラムが NULL である行のパーティションであることを表す。まとめたセグメントでは、`sequence` が範囲の最初の連番、`last_sequence` が最後の連番になる。起動時に見つけた過去のセグメントの `num_rows` は `None` である。
+`SegmentInfo` は、`path`、`table`、`partition`、`sequence`、`last_sequence`、`num_bytes`、`num_rows` を持つ。まとめたセグメントでは、`sequence` が範囲の最初の連番、`last_sequence` が最後の連番になる。起動時に見つけた過去のセグメントの `num_rows` は `None` である。
 
-`PartitionDropped` と `PartitionDropFailed` の `table` は `String`、`SegmentFailed` の `table` は `TableId` である。`PartitionDropped.bytes` と `PartitionDropFailed.bytes` は、合計が `u64` の上限を超えると飽和する。起動した実時刻の上で期限切れに見えるパーティションの概要は、`Engine::startup_expiry_candidates` で取得する。`CompactionFailed.skipped` は `Option<String>` である。
+`partition` は `PartitionKey` であり、`spec_id()` で spec ID を、`components()` で各フィールドに対応する `PartitionComponent` の並びを取得する。`SegmentInfo` の `partition_start_ms()`、`partition_is_void()`、`partition_is_null()` は複合キーでも使える。`partition_identity_value()`、`partition_string_identity_value()`、`partition_bucket_value()` は単一フィールドのキーから値を取り出す。
+
+`PartitionDropped` と `PartitionDropFailed` の `table` は `String`、`SegmentFailed` の `table` は `TableId` である。`PartitionDropped.bytes` と `PartitionDropFailed.bytes` は、合計が `u64` の上限を超えると飽和する。`CompactionFailed.skipped` は `Option<String>` である。
 
 ## 設定
 
@@ -308,14 +316,36 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 | `encoder.max_row_group_bytes` | 1 GiB | 未確定のローグループとしてバッファリングできる概算サイズの上限 |
 
 - テーブル名には、1 バイト以上 64 バイト以下の ASCII 英数字、`_`、`-` だけを使える
-- カラム名には `partition_ms` と `partition_start_ms` を使えない (大文字小文字を区別しない)。以前の Hive 形式のパスを DuckDB の `hive_partitioning` で読むときに現れる名前であるため、予約されている
+- カラム名には、以前の Hive 形式で使った `partition_ms`、`partition_start_ms`、保存時の合成カラム `_ake_partition_start`、行リネージの `_row_id`、`_last_updated_sequence_number` を使えない (ASCII の大文字と小文字を区別しない)
 - 確定していないセグメントの行は、異常終了で失われる。`segment_interval_ms` を短くすると失われる行は減るが、小さなセグメントが増える。増えたセグメントは、コンパクションでまとめる
+
+## パーティション
+
+`create_table_with_partition` では、`ake::partition::PartitionSpec` で行の分け方を指定する。カラムの位置は 0 から数える。
+
+- `PartitionSpec::time(transform)` は、行を受け付けた時刻を UTC の時間、日、月で区切る。`ake::iceberg::schema::PartitionTransform` の `Hour`、`Day`、`Month` を使う
+- `PartitionSpec::identity(index)` は `Int64` または `String` の値ごとに分ける。`PartitionSpec::bucket(index, n)` は `Int64` の値を `n` 個のバケットに分ける。`n` は 1 以上 `i32::MAX` 以下である。どちらも NULL は別に分ける
+- `PartitionSpec::void(index)` は `Int64` の値によらず、NULL も含めて 1 つにまとめる
+- 複数の条件を組み合わせるときは、`PartitionSpec::new` に 1 個以上 32 個以下のフィールドを渡す。時間 transform は 1 個までで、同じソースと transform の組は重複できない
+
+```rust
+use ake::iceberg::schema::PartitionTransform;
+use ake::partition::{PartitionField, PartitionSpec};
+
+// 受け付けた日と、先頭のカラムの値で分ける
+let partition = PartitionSpec::new(vec![
+    PartitionField::time(PartitionTransform::Day),
+    PartitionField::user_column(0, PartitionTransform::Identity),
+]);
+```
+
+`alter_partition` で分け方を変えても、既存のセグメントは書き直さない。呼び出し側が `partition_specs(table)` の履歴と現在の spec ID を保存し、ストアを開き直すときに `create_table_with_partitions` で復元する。
 
 ## リテンション
 
 指定した期間を過ぎたパーティションを、まとめてドロップする。行単位の削除はしない。
 
-保持期間は、エンジンを作るときに `EngineConfig::retention` で確定する。開いた後に変えることはできない。テーブルを作るときに保持期間を指定することはできない。
+Rust の `Engine` は既定では無期限に保持する。保持期間は、エンジンを作るときに `EngineConfig::retention` で確定する。開いた後に変えることはできない。テーブルを作るときに保持期間を指定することはできない。
 
 ```rust
 use std::collections::BTreeMap;
@@ -336,10 +366,11 @@ let mut engine = Engine::new(config)?;
 
 - ストア全体の保持期間は `max_age_ms` で指定する。`None` の場合は、ストア全体としてはドロップしない
 - テーブルごとの保持期間は `table_max_age_ms` で指定する。ここにないテーブルは、ストア全体の保持期間を使う
-- テーブルごとの保持期間は、パーティションの幅以上であり、ストア全体の保持期間がある場合はそれ以下でなければならない。ストア全体の設定がない場合は上限がない
-- 起動時に、テーブルごとの期間がストア全体の期間を超えていれば `TableRetentionExceedsStore`、保持期間を指定したテーブル名が不正なら `InvalidName` を返す。保持期間がテーブルの時間 transform の幅未満なら、テーブルの作成と復旧のときに `RetentionShorterThanPartitionUnit` を返す
+- 起動時に、テーブルごとの期間がストア全体の期間を超えていれば `TableRetentionExceedsStore`、保持期間を指定したテーブル名が不正なら `InvalidName` を返す。ストア全体の設定がない場合は上限がない
+- 適用する保持期間の下限は `Hour` で 1 時間、`Day` で 1 日、`Month` で 28 日である。テーブルの作成と復旧では履歴中のすべての spec を、`alter_partition` では変更先の spec を調べ、下限を満たさない場合は `RetentionShorterThanPartitionUnit` を返す
 - 設定は保存しない。エンジンを作るたびに指定する
 - 判定
+  - 時間 transform を含むパーティションが対象になる。複合キーでも時間の要素で判定する。値 transform だけのパーティションは期限切れにならない
   - ロジカルウォールは、起動時の実時刻に、起動後に単調時計が進んだ分を加えた値である。起動後に実時刻が変わっても反映しない
   - ロジカルウォールがパーティションの終了時刻から保持期間以上進み、起動後も同じ期間だけ単調時計が進んだときに期限切れになる
   - アクティブパーティションはドロップしない。書き込みや同期が終わっていないセグメントがあるパーティションも、セグメントが確定するまで待つ
@@ -401,6 +432,7 @@ engine.append(table, &batch.finish(), now_monotonic_ms)?;
 
 - `JsonColumn::new(name, key, json_type)` は NULL を許容しないカラム、`JsonColumn::nullable(...)` は NULL を許容するカラムである
 - テーブルのカラムは、型付きのカラムが指定した順に並び、最後に VARIANT のカラムが並ぶ
+- `JsonMapping::with_shredding(columns, payload, shredded)` は、`shredded` に指定した JSON のキーの値を VARIANT 内の `typed_value` にも書く。`columns` で宣言した時刻以外のキーを `Vec<String>` で渡す。未宣言のキー、時刻のキー、重複したキーを指定すると `InvalidJsonShredding` になる
 
 | `JsonType` | カラムのデータ型 | 受け付ける JSON の値 |
 | --- | --- | --- |
@@ -456,27 +488,29 @@ engine.append(table, &batch.finish(), now_monotonic_ms)?;
 短い間隔でローテーションやコミットをすると、小さなセグメントがたくさんできる。コンパクションは、それらを 1 つのセグメントへ書き直す。行は失われず、内容も変わらない。ただしリテンションが有効な場合、期限切れのパーティションはドロップされ得る。
 
 - 始め方
-  - `Event::Tick` のときに、まとめられるセグメントが `compaction_min_segments` 以上あれば、自動で始まる
-  - `engine.compact()` で、好きなときに始められる。設定に関係なく呼べる
+  - 自動のコンパクションは、`Event::Tick` のときに対象のセグメント数が `compaction_min_segments` (既定は 12) に達していれば始まる。0 で自動実行を無効にできる
+  - 手動の `engine.compact()` は、`compaction_min_segments` に関係なく 2 つからまとめる
 - まとめる対象
   - 同じテーブルの同じパーティションにあり、連番が隣り合う、確定済みのセグメント
-  - `segment_max_bytes` より小さく、まとめた後の合計が `segment_max_bytes` 以下になるもの
+  - `segment_max_bytes` より小さく、入力の合計サイズが `segment_max_bytes` 以下になるもの
   - スキーマが同じもの。過去のパーティションのセグメントも対象になる
 - まとめ方
-  - 元のセグメントを読み (`Action::Read`)、行を 1 つのセグメントへ書き直す。ローグループと圧縮もまとまる
+  - `Action::Read` で元のファイルを 1 つずつ読み、ローグループごとに行を取り出して 1 つのセグメントへ書き直す
   - 書き直したセグメントは、まとめた連番の範囲を名前に持つ (`000002-000005.parquet`)
   - 書き直したセグメントを公開した後に、元のセグメントの削除を依頼する
-- 読み込み方
-  - 元のセグメントは 1 ローグループずつ読み、書き直し先へ追加する。途中で失敗した場合は、公開前の出力を破棄するため、行が一部だけ公開されることはない
+- 入力を読めない場合
+  - 読めないセグメントや異なるスキーマに出会うまでに、2 つ以上のセグメントを書き直し終えていれば、その分だけをまとめる。1 つのセグメントの途中で書き直しに失敗した場合は、公開前の出力を破棄する
 - 途中で終了した場合
   - 公開する前に終了した場合は、元のセグメントがそのまま残る
   - 公開した後、元のセグメントを削除し終える前に終了した場合は、次の起動で削除を依頼する。範囲つきの名前から、置き換え済みであることが分かる
   - どの時点で終了しても、コンパクション自体では行は失われない (リテンションが有効な場合、期限切れのパーティションはドロップされ得る)
 - Iceberg のカタログと組み合わせる場合
-  - `rewrite` は元のセグメントを一覧に残す。カタログを新しいスナップショットへ切り替えた後に `finalize` で削除する
-  - `new_keeping_superseded_segments` は、復旧の時点で置き換え済みのセグメントを削除しない
+  - カタログが参照しているファイルを削除しないよう、`EngineConfig` の `retention` は空のままにし、`compaction_min_segments` を 0 にする。復旧時に置き換え済みのセグメントを削除しないよう、`new_keeping_superseded_segments` を使う
+  - `compact` ではなく、元のセグメントを一覧に残す `rewrite_tables_with_lineage` か `rewrite_tables_with_lineage_and_min_segments` を使う。`tables: &BTreeSet<String>` にテーブル名を、`lineage: &BTreeMap<String, (i64, i64)>` に現行版の入力パスと (先頭行 ID, データ sequence number) の対応を渡す
+  - `lineage` にあるパスだけを候補にし、`_row_id` と `_last_updated_sequence_number` を出力へ引き継ぐ。すでにこれらのカラムがある場合はその値を使う
+  - 新しいスナップショットを公開しても、保持中の過去の版や読み取り中の処理が元のファイルを参照している間は削除しない。呼び出し側で参照がなくなるのを待ち、`finalize` で削除を依頼する。呼び出し側でファイルを回収する場合は `remove_sealed` で一覧からだけ外す。どちらもコンパクション中は `Error::CompactionInProgress` を返す
 - 自動のコンパクション
-  - 他より極端に大きなセグメントは、対象から外す。大きくなったセグメントを、小さなセグメントが少したまるたびに丸ごと書き直さないためである
+  - 最大のセグメントのサイズが残りの合計以下になる組を選ぶ。小さなセグメントが少したまるたびに、大きなセグメントを丸ごと書き直さないためである
   - まもなくドロップされるパーティションは、対象から外す。書き直しても、すぐに削除されるためである
 - 読めるファイル
   - ake が書いた形のファイルだけを読む。それ以外の形のファイルは、対象から外す (`Notification::CompactionFailed` の `skipped`)
@@ -487,8 +521,9 @@ engine.append(table, &batch.finish(), now_monotonic_ms)?;
 
 - `format-version` は 3 を書く
 - 追記だけのスナップショットは、`previous_manifests` で渡したデータ用 manifest を引き継ぎ、新しいデータ用 manifest を足す
-- 書き直しと削除のスナップショットは、データ用と削除用の manifest を作り直す
-- 履歴のスナップショットにも `parent-snapshot-id` を書く
+- 書き直しと削除では、データ用 manifest を作り直す。削除用 manifest は追記時も含めて毎回作り直すため、`SnapshotInput` の `delete_files` には、前の版から引き継ぐものも含めて有効な Deletion Vectors をすべて渡す
+- `SnapshotArtifacts` の `manifests` と `delete_manifests` には、spec ID ごとに作った manifest のパスとバイト列が入る
+- 履歴は古い順に渡す。履歴のスナップショットにも `parent-snapshot-id` を書く。`snapshot-log` には、現行版から親を切れ目なくたどれる範囲だけを載せる。途中の親が失効した場合、それより古い版は `snapshots` に残っていれば版番号で参照できるが、時刻を指定した読み取りの対象にはならない
 - 行リネージの `first-row-id` と `next-row-id` を書く
 - スナップショットの summary に、データファイルと Deletion Vectors の集計を書く
 - 組み立てたバイト列をどこへ保存するかは、呼び出し側が決める
@@ -497,10 +532,9 @@ engine.append(table, &batch.finish(), now_monotonic_ms)?;
 
 `puffin::write_deletion_vector` は、行の位置から Deletion Vectors の Blob を組み立てる。`puffin::write_puffin` は、Blob を Puffin ファイルにまとめる。
 
-- 位置は 64 bit で受け付ける。重複を除いて昇順に並べる
-- 4096 個以下は配列コンテナ、それより多ければビットセットコンテナを使う
-- 空の位置や、64 bit の符号なし整数として表現できない位置では `None` を返す
-- Footer には、Blob のオフセットと長さ、参照するデータファイル、cardinality を書く
+- データファイル内の行の位置を `&[u64]` で渡す。空の場合や `i64::MAX` を超える位置がある場合は `None` を返す
+- 重複を除いて昇順に並べる。コンテナごとに、位置が 4096 個以下なら配列、それより多ければビットセットを使う
+- Footer には、Blob のオフセットと長さ、`PuffinBlob` の `properties` で渡した参照先のデータファイルや cardinality を書く
 
 ## 保存したファイルを読む
 
@@ -534,7 +568,7 @@ println!("rows: {}", footer.num_rows());
 
 // 指定したカラムだけを読む
 let batch = reader.read_columns(
-    &["kind", "timestamp_ms"],
+    &["timestamp_ms", "rtt_ms"],
     &ReadLimits::new(1_000_000, 256 * 1024 * 1024, 16 * 1024 * 1024),
 )?;
 for column in &batch.columns {
@@ -565,7 +599,7 @@ for column in &batch.columns {
 
 ## ファイルの配置
 
-パスはストアのルートからの相対パスである。
+パスはストアのルートからの相対パスである。次は spec ID が 0 で、時間 transform だけの例である。
 
 ```text
 tables/<テーブル名>/p/<epoch_ms>/000000.parquet         確定済みのセグメント
@@ -573,25 +607,27 @@ tables/<テーブル名>/p/<epoch_ms>/000001.parquet.tmp     書き込み中の�
 tables/<テーブル名>/p/<epoch_ms>/000002-000005.parquet  連番 2 から 5 のセグメントをまとめたもの
 ```
 
-- パスは不透明な保存形式であり、パーティションの幅は含まれない。幅はテーブルの partition spec の時間 transform から取る。Int64 の identity transform のパーティションは `tables/<table>/p/i64_<16 桁 16 進>/`、String の identity transform は `tables/<table>/p/s_<URL-safe base64>/`、bucket transform は `tables/<table>/p/bucket_<値>/`、void transform は `tables/<table>/p/void/`、値 transform のソースのカラムが NULL である行は `tables/<table>/p/null/` になる
+- パスにパーティションの幅は含まれない。幅は spec の時間 transform から取る
+- 値 transform では `<epoch_ms>` の部分が `Int64` の identity なら `i64_<16 桁の 16 進数>`、`String` の identity なら `s_<URL-safe base64>`、bucket なら `bucket_<値>`、void なら `void` になる。identity と bucket のソースが NULL の場合は `null` になる
+- 複合キーは各要素を `.` で区切り、時間の要素に `t` を付ける。spec ID が 1 以上なら、キー全体の先頭に `v<specId>_` を付ける (例: `v1_t3600000.i64_0000000000000001`)
 - セグメントは `.tmp` で終わる名前で書き込み、Footer まで書き終えて同期した後に、`.parquet` へ名前を変更する
   - `.parquet` で終わるファイルは、常に完全な Parquet ファイルである
 - 同期は書き込みの成功を、名前の変更は同期の成功を確認してから依頼する
 - 起動時に見つけた `.tmp` のファイルは、異常終了で残った不完全なセグメントとして、削除を依頼する
 - 連番はテーブルとパーティションごとに決まる。同じパーティションでは続きから使い、新しいパーティションでは 0 から始める
-- 復旧は、ファイルを列挙できなかった場合と、旧 4 要素レイアウトのセグメントを見つけた場合に失敗する。時間 transform のウィンドウへの整列は、テーブルの作成時に検証する
+- 復旧は、ファイルを列挙できなかった場合や、旧 4 要素形式または旧 Hive 形式の 5 要素のパスを持つセグメントを見つけた場合に失敗する。時間 transform のウィンドウへの整列は、テーブルの作成時に検証する
 - 未来の開始時刻を持つパーティションのセグメントがあっても、起動した実時刻から決めたパーティションがアクティブになる。ファイルの存在によってアクティブパーティションを先へ進めない。時計がその開始時刻に達したら、復旧した連番の続きから書く
 - 起動時に期限切れに見えたセグメントも、猶予中は確定済みの一覧に含まれる。ドロップの対象になると、物理的な削除より先に一覧から外れる
 
 ## Parquet の対応範囲
 
 - 対応しているもの
-  - フラットなスキーマ。VARIANT のカラムだけは、`metadata` と `value` を持つグループとして書く
+  - フラットなスキーマ。VARIANT のカラムだけは、`metadata` と `value` を持つグループとして書く。Shredding を指定すると `typed_value` も書く
   - カラムごとの NULL の許容 (OPTIONAL / REQUIRED)
   - PLAIN エンコーディング
   - VARIANT の `metadata` の辞書エンコーディング。同じキーを持つ行が続くと、キーの一覧は 1 回だけ書かれる
   - Zstandard によるページの圧縮 (圧縮レベルは 1 種類)、または圧縮なし
-  - ローグループ単位のカラム統計情報 (NULL の個数と Min / Max)。Min / Max は、値のある行がない、浮動小数点数の値がすべて NaN、可変長の値が 64 バイトを超える、VARIANT のいずれかの場合に記録しない
+  - ローグループ単位のカラム統計情報 (NULL の個数と Min / Max)。Min / Max は、値のある行がない、浮動小数点数の値がすべて NaN、可変長の値が 64 バイトを超える場合に記録しない。VARIANT の `metadata` と `value` には記録しないが、Shredding した `typed_value` には記録できる
 - 対応していないもの
   - VARIANT 以外のネストした型
   - STRING、TIMESTAMP、VARIANT 以外の論理型 (DATE や DECIMAL など)
@@ -606,7 +642,7 @@ tables/<テーブル名>/p/<epoch_ms>/000002-000005.parquet  連番 2 から 5 �
 | `ake::error::Error` | 内容 |
 | --- | --- |
 | `InvalidName` | テーブル名として使えない名前である |
-| `RetentionShorterThanPartitionUnit` | 保持期間が、テーブルの時間 transform のウィンドウの幅より短い |
+| `RetentionShorterThanPartitionUnit` | 保持期間が、テーブルの時間 transform に応じた下限より短い |
 | `TableRetentionExceedsStore` | テーブルごとのリテンションが、ストア全体のリテンションより長い |
 | `ReservedColumnName` | 予約されたカラム名を使っている |
 | `DuplicateTable` | 同じ名前のテーブルが既にある |
@@ -624,7 +660,7 @@ tables/<テーブル名>/p/<epoch_ms>/000002-000005.parquet  連番 2 から 5 �
 | `PartitionSourceNotInt64` | bucket / void のソースのカラムが Int64 ではない |
 | `PartitionSourceNotIdentityType` | identity transform のソースのカラムが Int64 でも String でもない |
 | `ExplicitPartitionNotSupported` | 値 transform のテーブルに、追記先の時間パーティションを明示した |
-| `PartitionKindMismatch` | 復旧で見つけたセグメントのパーティションの種類が、テーブルの spec と違う |
+| `PartitionKindMismatch` | 復旧で見つけたセグメントの spec ID が履歴にない、またはキーの種類や時間の境界が spec と合わない |
 | `UnknownOperation` | 依頼していない、または既に結果を受け取った I/O 操作の結果を通知された |
 | `UnexpectedEvent` | I/O 操作の種類に合わない形式で結果を通知された |
 | `InvalidJson` | JSON として解釈できない |
@@ -650,12 +686,15 @@ tables/<テーブル名>/p/<epoch_ms>/000002-000005.parquet  連番 2 から 5 �
 | `ColumnTypeMismatch` | バッチのカラムのデータ型がスキーマと一致しない |
 | `UnexpectedNull` | NULL を許容しないカラムに NULL の行が含まれている |
 | `RowGroupTooLarge` | 未確定の row group が上限サイズを超える |
+| `RowIdOverflow` | 行 ID が `i64` の範囲を超える |
 | `FooterTooLarge` | Footer のメタデータが表現できるサイズを超えている |
 | `Finished` | `finish()` 済みのエンコーダーに対して操作した |
 | `DuplicateVariantKey` | Variant のオブジェクトに同じキーが 2 つ以上ある |
 | `VariantTooDeep` | Variant の入れ子が深すぎる |
 | `VariantDecimalOutOfRange` | Variant の 10 進数が表現できる範囲を超えている |
 | `VariantTooLarge` | Variant をエンコードした結果が表現できる大きさを超える |
+| `InvalidVariantShredding` | Variant の Shredding の定義が正しくない |
+| `VariantShreddingMismatch` | Variant の値とスキーマの Shredding の定義が一致しない |
 | `InvalidFile` | 読もうとしたバイト列が Parquet ファイルとして正しくない |
 | `UnsupportedFile` | 読もうとしたファイルが対応していない形である |
 | `TooManyRows` | 読もうとした row group の行数が上限を超えている |
