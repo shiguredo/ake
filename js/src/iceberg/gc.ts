@@ -124,6 +124,13 @@ export async function destroyIcebergStorage(directory: string, catalogName: stri
       if (lock === null) {
         throw new Error(`iceberg catalog is in use: name=${catalogName}`);
       }
+      // カタログが無い場合は、ディレクトリだけを消す。ここでカタログを作ると、
+      // 消し損ねたときに空のカタログがその名前を占有してしまう
+      const databases = await indexedDB.databases();
+      if (!databases.some((database) => database.name === catalogName)) {
+        await OpfsStorage.destroy(directory, catalogName);
+        return;
+      }
       const catalog = await IcebergCatalog.open(catalogName);
       try {
         await catalog.bindDirectory(directory, "destroy");

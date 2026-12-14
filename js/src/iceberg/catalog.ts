@@ -595,7 +595,9 @@ export class IcebergCatalog {
       "success",
       () => {
         actual = request.result;
-        if (actual === undefined) {
+        // 破棄では記録を書かない。カタログ名を取り違えた場合に、別のディレクトリを
+        // このカタログへ結び付けてしまうためである
+        if (actual === undefined && mode === "open") {
           configuration.put(directory, key);
         }
       },

@@ -2046,6 +2046,29 @@ async function encryptedMaintenance() {
   }
 }
 
+/** 別のカタログ名を指定した破棄が、その名前のカタログを作らず、データも消さないことを確かめる */
+async function destroyWithUnknownCatalog() {
+  const directory = newDirectory("destroy-unknown");
+  const store = await openTestStore({
+    directory,
+    autoCommit: false,
+    compaction: { automatic: false },
+  });
+  try {
+    const table = await store.openTable(BASIC_TABLE, BASIC_SCHEMA);
+    table.append({ id: 1, value: 1, name: "row1" });
+    await store.commit();
+  } finally {
+    await store.close();
+  }
+  const another = `ake-${directory}-another`;
+  const error = await errorOfOperation(() => IcebergStore.destroy(directory, another));
+  const created = await catalogVersionOf(another);
+  const dataKept = await directoryExists(directory);
+  await IcebergStore.destroy(directory);
+  return { error, created, dataKept };
+}
+
 /** 移行元のストアを 1 つ作って閉じる。カタログ名も返す */
 async function prepareCopySource(name: string) {
   const source = {
@@ -8414,6 +8437,7 @@ declare global {
       partitionSwitchRoundTrip: (directory: string) => Promise<Record<string, unknown>>;
       multiPartitionCompact: (directory: string) => Promise<Record<string, unknown>>;
       encryptedMaintenance: typeof encryptedMaintenance;
+      destroyWithUnknownCatalog: typeof destroyWithUnknownCatalog;
       encryptedCopyCatalogErrors: typeof encryptedCopyCatalogErrors;
       encryptedCopyFailure: typeof encryptedCopyFailure;
       schemaExtensionAfterCompact: (directory: string) => Promise<Record<string, unknown>>;
@@ -8486,6 +8510,7 @@ window.icebergExperiment = {
   partitionSwitchRoundTrip,
   multiPartitionCompact,
   encryptedMaintenance,
+  destroyWithUnknownCatalog,
   encryptedCopyCatalogErrors,
   encryptedCopyFailure,
   schemaExtensionAfterCompact,
