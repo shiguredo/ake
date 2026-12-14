@@ -355,14 +355,14 @@ function EncryptionApp(): JSX.Element {
   return (
     <main class="mx-auto flex max-w-3xl flex-col gap-4 p-4">
       <header>
-        <a class="text-sm text-sky-700 underline" href="../">
-          WebRTC のサンプルに戻る
-        </a>
-        <h1 class="mt-3 text-2xl font-bold">Ake で暗号化のサンプル</h1>
+        <h1 class="text-2xl font-bold">Ake で暗号化のサンプル</h1>
         <p class="mt-1 text-sm text-slate-600">
-          WebAuthn の PRF 拡張で鍵を取得し、Ake で暗号化した Parquet を DuckDB-Wasm の Iceberg
-          拡張で集計します。
+          WebAuthn の PRF 拡張で鍵を取得し、Ake で暗号化したストアへ WebRTC
+          の統計情報を追記して、DuckDB-Wasm の Iceberg 拡張で集計します。
         </p>
+        <a class="mt-2 inline-block text-sm text-sky-700 underline" href="../">
+          Ake と DuckDB-Wasm Iceberg 拡張のサンプルに戻る
+        </a>
       </header>
       <section class="rounded-lg border border-slate-200 bg-white p-4 shadow-sm">
         <h2 class="font-semibold">1. パスキーを登録</h2>
