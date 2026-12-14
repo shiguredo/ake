@@ -17,22 +17,15 @@ export interface QueryResult {
 /** SQL の中で iceberg_scan の呼び出しに置き換える目印 */
 export const ICEBERG_SCAN = "{{iceberg_scan}}";
 
-/** DuckDB-Wasm のデータベースと接続 */
+/** 登録済みのパスはワーカーごとに管理する。別のワーカーに登録したファイルは参照できない。 */
 interface Duckdb {
   readonly database: AsyncDuckDB;
   readonly connection: AsyncDuckDBConnection;
+  readonly registered: Set<string>;
 }
 
 /** DuckDB-Wasm のデータベースと接続。最初に使うときに初期化する */
 let duckdb: Promise<Duckdb> | undefined;
-
-/**
- * DuckDB-Wasm に登録済みのパス
- *
- * Iceberg の metadata、manifest、データファイル、削除ベクターは、一度登録すると内容が
- * 変わらない。同じパスを登録し直さないために覚えておく。
- */
-const registered = new Set<string>();
 
 /** バイト列を複製する */
 function copyBytes(bytes: Uint8Array): Uint8Array {
@@ -42,13 +35,18 @@ function copyBytes(bytes: Uint8Array): Uint8Array {
 }
 
 /** DuckDB-Wasm を初期化し、Iceberg 拡張を読み込む */
-async function startDuckdb(): Promise<Duckdb> {
+export async function startDuckdb(): Promise<Duckdb> {
   const worker = new Worker(duckdbWorkerUrl);
   const database = new AsyncDuckDB(new VoidLogger(), worker);
-  await database.instantiate(duckdbWasmUrl);
-  const connection = await database.connect();
-  await connection.query("LOAD iceberg");
-  return { database, connection };
+  try {
+    await database.instantiate(duckdbWasmUrl);
+    const connection = await database.connect();
+    await connection.query("LOAD iceberg");
+    return { database, connection, registered: new Set() };
+  } catch (error) {
+    await database.terminate();
+    throw error;
+  }
 }
 
 /** 正規表現のメタ文字をエスケープする */
@@ -57,7 +55,7 @@ function escapeRegExp(text: string): string {
 }
 
 /** SQL の文字列リテラルにする */
-function quote(text: string): string {
+export function quote(text: string): string {
   return `'${text.replaceAll("'", "''")}'`;
 }
 
@@ -97,13 +95,19 @@ export async function forgetFiles(): Promise<void> {
   const current = duckdb;
   // 初期化に失敗していた場合に、閉じるたびにその失敗を繰り返さないよう先に消す
   duckdb = undefined;
-  registered.clear();
   if (current === undefined) {
     return;
   }
-  const { connection, database } = await current;
-  await connection.close();
-  await database.terminate();
+  await stopDuckdb(await current);
+}
+
+/** 接続を閉じられなくても、鍵やファイルを登録したワーカーを残さない */
+export async function stopDuckdb({ connection, database }: Duckdb): Promise<void> {
+  try {
+    await connection.close();
+  } finally {
+    await database.terminate();
+  }
 }
 
 /**
@@ -112,10 +116,10 @@ export async function forgetFiles(): Promise<void> {
  * metadata と manifest はバッファとして、データファイルと削除ベクターは File として登録する。
  * 登録したパスの集合を返すため、参照しなくなったファイルを見分けられる。
  */
-async function registerSnapshot(
+export async function registerSnapshot(
   snapshot: CatalogSnapshot,
   table: string,
-  database: AsyncDuckDB,
+  { database, registered }: Duckdb,
 ): Promise<{ readonly tablePath: string; readonly paths: Set<string> }> {
   const record = snapshot.records.get(table);
   if (record === undefined) {
@@ -211,7 +215,7 @@ export async function runQuery(
   if (record === undefined || record.dataFiles.length === 0) {
     // リテンションなどでテーブルが空になった場合は、登録を解除する
     if (duckdb !== undefined) {
-      const { database } = await duckdb;
+      const { database, registered } = await duckdb;
       for (const path of registered) {
         await database.dropFile(path);
       }
@@ -220,8 +224,9 @@ export async function runQuery(
     return undefined;
   }
   duckdb ??= startDuckdb();
-  const { database, connection } = await duckdb;
-  const { tablePath, paths } = await registerSnapshot(snapshot, table, database);
+  const current = await duckdb;
+  const { database, connection, registered } = current;
+  const { tablePath, paths } = await registerSnapshot(snapshot, table, current);
 
   // コンパクションやリテンションで参照されなくなったファイルは、登録を取り消す
   for (const path of registered) {

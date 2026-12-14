@@ -18,7 +18,7 @@ import type {
  * メッセージの互換性を壊す変更では値を上げる。ワーカーの名前にも含めるため、値が
  * 違えば別のワーカーになり、古い版のワーカーと新しい版のタブが接続することはない。
  */
-export const WORKER_PROTOCOL_VERSION = 17;
+export const WORKER_PROTOCOL_VERSION = 19;
 
 /** メンテナンスで使う時計の値 */
 export interface MaintenanceClock {
@@ -54,6 +54,14 @@ export interface OpenRequest {
    * カタログに属するディレクトリは開けない。
    */
   readonly icebergCatalogName: string | undefined;
+  /**
+   * 32 バイトの鍵
+   *
+   * JSON 化する設定とは分けて、構造化複製で渡す。ワーカー側で取り出せない鍵に変換する。
+   * WebKit は CryptoKey を SharedWorker へ複製できないため、鍵そのものではなく
+   * バイト列の写しを渡し、ワーカーが受け取った後に消す。
+   */
+  readonly encryption: Uint8Array | undefined;
   /**
    * 起動時の復旧で、置き換え済みのセグメントを削除せずに一覧へ残すかどうか
    *
@@ -405,6 +413,7 @@ export interface GetFileRequest {
   readonly type: "getFile";
   readonly id: number;
   readonly path: string;
+  readonly decrypt: boolean;
 }
 
 /**
@@ -505,7 +514,8 @@ export interface ErrorResponse {
     | "retentionConflict"
     | "schemaMismatch"
     | "partitionSpecMismatch"
-    | "tableKindMismatch";
+    | "tableKindMismatch"
+    | "encryption";
 }
 
 /** 行を保存できずに捨てたことを知らせる通知 */

@@ -85,6 +85,8 @@ export default defineConfig({
       // テストごとに永続コンテキストを起動する
       name: "examples-webkit",
       testDir: "examples-tests",
+      // WebAuthn の CTAP2 認証器を操作する CDP は Chromium 専用である
+      testIgnore: "**/encryption.spec.ts",
       use: {
         ...devices["Desktop Safari"],
         baseURL: examplesBaseURL,

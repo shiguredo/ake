@@ -18,6 +18,7 @@
 // カタログ、削除、読み取り、保持を 1 か所で調停するため、依存が多くなる
 // oxlint-disable import/max-dependencies
 
+import { importEncryptionKey } from "../encryption/aes_gcm.ts";
 import { jsonColumnsOf, jsonShreddedKeysOf } from "../json.ts";
 import type { JsonSchema, JsonTable } from "../json.ts";
 import { acquireReadLock, acquireWriteLock, catalogLockName } from "../lock.ts";
@@ -31,7 +32,7 @@ import {
   validatePartition,
 } from "../partition.ts";
 import type { PartitionHistory } from "../partition.ts";
-import { defaultsOf, fieldsOf, hasDefaultValue, mergeDefaults } from "../schema.ts";
+import { defaultsOf, fieldsOf, hasDefaultValue, mergeDefaults, validateName } from "../schema.ts";
 import type {
   ColumnDefaults,
   ColumnType,
@@ -85,11 +86,13 @@ import {
   fieldsForJson,
   matchesIcebergSchema,
   readIcebergFile,
+  registerEncryptedSnapshot,
 } from "./export.ts";
 import type { IcebergFieldDefinition } from "./export.ts";
 import { validateFilter } from "./filter.ts";
 import type { ReadFilter } from "./filter.ts";
 import { destroyIcebergStorage, gcOrphanFiles } from "./gc.ts";
+import { copyEncryptedStore } from "./migration.ts";
 import { isDeletionVectorPath } from "./paths.ts";
 import { readDeletionPositions } from "./positions.ts";
 import {
@@ -121,6 +124,14 @@ import { hasSamePartitionRange, isInputOf, rangesOverlap } from "./segments.ts";
  * `compaction` は、自動実行の有無、ファイル数の下限、目標サイズを決める。
  */
 export interface IcebergStoreOptions extends Omit<StoreOptions, "retention"> {
+  /**
+   * Parquet の全カラムと Footer に使う AES-GCM 鍵 (32 バイト)。試験的な機能。
+   *
+   * 鍵は保存しない。安全な乱数で作り、開くたびに同じ鍵を渡す。既存の平文の Parquet に
+   * 暗号化を後付けすることはできない。テーブル名、スキーマ、パーティション値、削除ベクター
+   * などは暗号化しない。
+   */
+  readonly encryption?: Uint8Array;
   /**
    * データの保持期間
    *
@@ -642,6 +653,7 @@ export class IcebergStore {
   readonly #catalog: IcebergCatalog;
   readonly #directory: string;
   readonly #catalogName: string;
+  readonly #encryption: CryptoKey | undefined;
   readonly #catalogLock: string;
   readonly #unsupportedOptions: Required<UnsupportedOptions>;
   readonly #compaction: Required<CompactionOptions>;
@@ -708,6 +720,7 @@ export class IcebergStore {
     catalog: IcebergCatalog,
     directory: string,
     catalogName: string,
+    encryption: CryptoKey | undefined,
     unsupportedOptions: Required<UnsupportedOptions>,
     compaction: Required<CompactionOptions>,
     snapshotRetention: Required<SnapshotRetentionOptions> | false,
@@ -718,6 +731,7 @@ export class IcebergStore {
     this.#catalog = catalog;
     this.#directory = directory;
     this.#catalogName = catalogName;
+    this.#encryption = encryption;
     this.#catalogLock = catalogLockName(catalogName);
     this.#unsupportedOptions = unsupportedOptions;
     this.#compaction = compaction;
@@ -748,10 +762,13 @@ export class IcebergStore {
   ): Promise<IcebergStore> {
     validateOptions("Store.open", options, [
       "directory",
+      "encryption",
       "retention",
       "compaction",
       "unsupportedOptions",
     ]);
+    const encryption =
+      options.encryption === undefined ? undefined : await importEncryptionKey(options.encryption);
     const retention = normalizeIcebergRetention(options.retention);
     const compaction = normalizeCompaction(options.compaction);
     const unsupportedOptions = normalizeUnsupportedOptions(options.unsupportedOptions);
@@ -788,7 +805,7 @@ export class IcebergStore {
       for (const [table, age] of tableAges) {
         tableMaxAgeMsOf(retention, table, age);
       }
-      await gcOrphanFiles(options.directory, catalog, catalogName);
+      await gcOrphanFiles(options.directory, catalog, catalogName, encryption);
       // エンジン自身の自動コンパクションは行わない。カタログを更新しない書き換えは、
       // カタログが参照するファイルを消すためである。Iceberg のカタログは、自動コミットの
       // 周期で呼ぶ #maybeCompact が更新する
@@ -802,6 +819,8 @@ export class IcebergStore {
           keepSupersededSegments: true,
           segmentMaxBytes: compaction.targetFileSizeBytes,
           icebergCatalogName: catalogName,
+          // ワーカーは鍵を自分で取り込む。WebKit は CryptoKey を共有ワーカーへ複製できない
+          ...(options.encryption === undefined ? {} : { encryption: options.encryption }),
           icebergSettings: JSON.stringify({
             catalogName,
             retention,
@@ -822,6 +841,7 @@ export class IcebergStore {
         catalog,
         options.directory,
         catalogName,
+        encryption,
         unsupportedOptions,
         compaction,
         snapshotRetention,
@@ -1230,9 +1250,39 @@ export class IcebergStore {
     return Store.storageStatus();
   }
 
+  /**
+   * 全テーブルの公開済みの最新版を、新しいディレクトリへ暗号化して複製する。
+   *
+   * 全タブでストアを閉じてから実行する。移行元は変更も削除もしない。
+   * 途中で失敗した場合は、別の未使用の名前でやり直す。破棄してよいのは、この呼び出しが
+   * 新しく作った移行先だけであり、既存の移行先を無条件に破棄してはならない。
+   */
+  static async copyEncrypted(
+    source: { readonly directory: string; readonly encryption?: Uint8Array },
+    destination: { readonly directory: string; readonly encryption: Uint8Array },
+  ): Promise<void> {
+    validateOptions("Store.copyEncrypted.source", source, ["directory", "encryption"]);
+    validateOptions("Store.copyEncrypted.destination", destination, ["directory", "encryption"]);
+    const from = source.directory;
+    const to = destination.directory;
+    validateName("directory", from);
+    validateName("directory", to);
+    if (from === to) {
+      throw new RangeError("source and destination directories must differ");
+    }
+    const [key, previousKey] = await Promise.all([
+      importEncryptionKey(destination.encryption),
+      source.encryption === undefined ? undefined : importEncryptionKey(source.encryption),
+    ]);
+    await copyEncryptedStore(
+      { directory: from, catalogName: defaultCatalogName(from), key: previousKey },
+      { directory: to, catalogName: defaultCatalogName(to), key },
+    );
+  }
+
   /** ストアとカタログを破棄する */
-  static destroy(directory: string, catalogName?: string): Promise<void> {
-    return destroyIcebergStorage(directory, catalogName ?? defaultCatalogName(directory));
+  static destroy(directory: string): Promise<void> {
+    return destroyIcebergStorage(directory, defaultCatalogName(directory));
   }
 
   /** 前の周期が終わっていない場合やスナップショットを読んでいる間は、次の周期に回す */
@@ -2279,6 +2329,7 @@ export class IcebergStore {
         (file) => !replacedPaths.has(file.referencedDataFile),
       );
       const rewritten = await buildCompactionDeletionVectors({
+        encryption: this.#encryption,
         directory: this.#directory,
         table,
         version,
@@ -2452,6 +2503,7 @@ export class IcebergStore {
     const record = toIcebergCatalogRecord(
       await buildIcebergFromFields({
         directory: this.#directory,
+        encryption: this.#encryption,
         table,
         snapshot,
         version,
@@ -2681,19 +2733,28 @@ export class IcebergStore {
    *
    * カタログに記録がないテーブルは含まれない。返した一覧を閉じるまで、カタログの
    * 読み取りロックと、基になるストアの読み取りロックを保持する。
+   *
+   * `getFile()` は保存したままのファイルを返す。`decrypt: true` を指定すると、暗号化
+   * ストアでは復号した通常の Parquet を返す。`segment.bytes` は常に保存時の長さである。
    */
-  snapshot(): Promise<CatalogSnapshot> {
-    // 型検査を通さずに版を指定した場合も、別の版を返さない
-    if (arguments.length > 0) {
-      return Promise.reject(
-        new TypeError(`snapshot expects no arguments, actual=${arguments.length}`),
+  async snapshot(options: { readonly decrypt?: boolean } = {}): Promise<CatalogSnapshot> {
+    // 型検査を通さずに版を指定した場合も、黙って最新版を返さない。
+    if (arguments.length > 1) {
+      throw new TypeError(`snapshot expects at most one argument, actual=${arguments.length}`);
+    }
+    validateOptions("Store.snapshot", options, ["decrypt"]);
+    // 型検査を通さずに真偽値以外を渡した場合も、黙って暗号文を返さない
+    if (options.decrypt !== undefined && typeof options.decrypt !== "boolean") {
+      throw new TypeError(
+        `Store.snapshot.decrypt must be a boolean: actual=${typeof options.decrypt}`,
       );
     }
-    return this.#openSnapshot();
+    const snapshot = await this.#openSnapshot(undefined, options.decrypt === true);
+    return snapshot;
   }
 
   /** スナップショットを開く。Iceberg の構造を扱う内部の入口 */
-  #openSnapshot(version?: number): Promise<CatalogSnapshot> {
+  #openSnapshot(version?: number, decrypt = false): Promise<CatalogSnapshot> {
     return this.#openSnapshotWith(async () => {
       const records = await this.#loadRecords(version);
       // 登録しているテーブルが 1 つもない場合は、版が存在するかを判断できない
@@ -2701,7 +2762,7 @@ export class IcebergStore {
         throw new SnapshotVersionNotFoundError(version);
       }
       return records;
-    });
+    }, decrypt);
   }
 
   /** 指定した時刻以前の最新のスナップショットを開く */
@@ -2720,12 +2781,13 @@ export class IcebergStore {
         throw new SnapshotAtNotFoundError(timestampMs);
       }
       return records;
-    });
+    }, false);
   }
 
   /** レコードを解決してスナップショットを開く */
   async #openSnapshotWith(
     resolveRecords: () => Promise<Map<string, CatalogRecord>>,
+    decrypt: boolean,
   ): Promise<CatalogSnapshot> {
     if (this.#closed) {
       throw new Error("store is closed");
@@ -2735,7 +2797,7 @@ export class IcebergStore {
     );
     let inner: Snapshot;
     try {
-      inner = await this.#store.snapshot();
+      inner = await this.#store.snapshot(decrypt);
     } catch (error) {
       await release();
       throw error;
@@ -2764,7 +2826,7 @@ export class IcebergStore {
         }
       };
       this.#snapshotReleases.add(close);
-      return {
+      const snapshot: CatalogSnapshot = {
         segments,
         getFile: inner.getFile,
         getDeleteFile: async (file: CatalogDeleteFile): Promise<File> => {
@@ -2786,6 +2848,10 @@ export class IcebergStore {
         close,
         records,
       };
+      if (this.#encryption !== undefined) {
+        registerEncryptedSnapshot(snapshot, decrypt);
+      }
+      return snapshot;
     } catch (error) {
       try {
         await inner.close();
@@ -2804,8 +2870,9 @@ export class IcebergStore {
    */
   async withSnapshot<Result>(
     operation: (snapshot: CatalogSnapshot) => Result | Promise<Result>,
+    options?: { readonly decrypt?: boolean },
   ): Promise<Result> {
-    const snapshot = await this.#openSnapshot();
+    const snapshot = await this.snapshot(options);
     try {
       const result = await operation(snapshot);
       return result;
@@ -2883,45 +2950,51 @@ export class IcebergStore {
       if (options.where !== undefined) {
         throw new RangeError("where is not supported for json tables");
       }
-      const rows = await this.withSnapshot((snapshot) => {
+      const rows = await this.withSnapshot(
+        (snapshot) => {
+          const record = snapshot.records.get(tableName);
+          if (record === undefined) {
+            return [];
+          }
+          return readJsonTableRows({
+            directory: this.#directory,
+            table: tableName,
+            segments: snapshot.segments,
+            getFile: snapshot.getFile,
+            dataFiles: record.dataFiles,
+            deleteFiles: record.deleteFiles ?? [],
+            payload: registered.schema.payload,
+          });
+        },
+        { decrypt: true },
+      );
+      return rows;
+    }
+    const rows = await this.withSnapshot(
+      (snapshot) => {
         const record = snapshot.records.get(tableName);
         if (record === undefined) {
           return [];
         }
-        return readJsonTableRows({
+        // カタログのスキーマで読む。登録済みのスキーマは、コミット前のカラム追加を
+        // 反映しているため、まだ書き直していないファイルには無いカラムを含む
+        const fields = catalogFieldsOf(record, registered.schema);
+        if (options.where !== undefined) {
+          validateFilter(fields, options.where);
+        }
+        return readTableRows({
           directory: this.#directory,
           table: tableName,
           segments: snapshot.segments,
           getFile: snapshot.getFile,
           dataFiles: record.dataFiles,
           deleteFiles: record.deleteFiles ?? [],
-          payload: registered.schema.payload,
+          fields,
+          where: options.where,
         });
-      });
-      return rows;
-    }
-    const rows = await this.withSnapshot((snapshot) => {
-      const record = snapshot.records.get(tableName);
-      if (record === undefined) {
-        return [];
-      }
-      // カタログのスキーマで読む。登録済みのスキーマは、コミット前のカラム追加を
-      // 反映しているため、まだ書き直していないファイルには無いカラムを含む
-      const fields = catalogFieldsOf(record, registered.schema);
-      if (options.where !== undefined) {
-        validateFilter(fields, options.where);
-      }
-      return readTableRows({
-        directory: this.#directory,
-        table: tableName,
-        segments: snapshot.segments,
-        getFile: snapshot.getFile,
-        dataFiles: record.dataFiles,
-        deleteFiles: record.deleteFiles ?? [],
-        fields,
-        where: options.where,
-      });
-    });
+      },
+      { decrypt: true },
+    );
     return rows;
   }
 
@@ -2955,7 +3028,7 @@ export class IcebergStore {
     schema: Schema,
     where: ReadFilter | undefined,
   ): AsyncGenerator<Readonly<Record<string, unknown>>> {
-    const snapshot = await this.snapshot();
+    const snapshot = await this.snapshot({ decrypt: true });
     try {
       const record = snapshot.records.get(tableName);
       if (record === undefined) {
@@ -2990,7 +3063,7 @@ export class IcebergStore {
     if (where !== undefined) {
       throw new RangeError("where is not supported for json tables");
     }
-    const snapshot = await this.snapshot();
+    const snapshot = await this.snapshot({ decrypt: true });
     try {
       const record = snapshot.records.get(tableName);
       if (record === undefined) {
@@ -3046,9 +3119,15 @@ export class IcebergStore {
       if (record === undefined) {
         return 0;
       }
-      const inner = await this.#store.snapshot();
+      const inner = await this.#store.snapshot(true);
+      let listing: Snapshot | undefined;
       try {
-        // エンジンの一覧には、過去版だけが参照するコンパクションの入力や未公開のファイルも
+        // 公開用の組み立ては暗号文の一覧で行う。走査で復号したファイルを、公開が終わるまで
+        // 保持しないためである。行数はカタログの記録から決まる。
+        // 共有ロックを 2 本取ると、待ち行列に排他の要求が入った時点で後から取れなくなるため、
+        // この一覧はリースを取らない
+        listing = await this.#store.snapshotWithoutLease();
+        // エンジンの一覧には、過去版だけを参照するコンパクションの入力や未公開のファイルも
         // 含まれる。delete では現在の版のファイルだけを走査し、そのまま次の版に引き継ぐ。
         const currentPaths = dataPathsOf(record);
         const tableSegments = inner.segments.filter((segment) => currentPaths.has(segment.path));
@@ -3087,14 +3166,27 @@ export class IcebergStore {
           }
         }
 
+        // getFile は、その一覧を通して得たセグメントだけを受け付ける
+        const listingSegments = listing.segments.filter(({ path }) => currentPaths.has(path));
+        // 2 つの一覧が食い違うと、新しい版からファイルが抜け落ちるため、パスの集合で確かめる
+        const scanPaths = new Set(tableSegments.map(({ path }) => path));
+        if (
+          listingSegments.length !== scanPaths.size ||
+          listingSegments.some(({ path }) => !scanPaths.has(path))
+        ) {
+          throw new Error(
+            `snapshot segments changed during delete: paths=${scanPaths.size}, listed=${listingSegments.length}`,
+          );
+        }
         const tableSnapshot: Snapshot = {
-          segments: tableSegments,
-          getFile: inner.getFile,
+          segments: listingSegments,
+          getFile: listing.getFile,
           close: () => Promise.resolve(),
         };
         const snapshots = this.#previousVersions(await this.#catalog.listVersions(tableName));
         const built = await buildIcebergFromFields({
           directory: this.#directory,
+          encryption: this.#encryption,
           table: tableName,
           snapshot: tableSnapshot,
           version: record.version + 1,
@@ -3112,7 +3204,11 @@ export class IcebergStore {
         await this.#publishAndExpire([{ record: toIcebergCatalogRecord(built), ...snapshots }]);
         return scan.newlyDeleted;
       } finally {
-        await inner.close();
+        try {
+          await listing?.close();
+        } finally {
+          await inner.close();
+        }
       }
     } finally {
       await release();
@@ -3258,7 +3354,12 @@ export class IcebergStore {
         if (committed) {
           await navigator.locks.request(this.#catalogLock, { ifAvailable: true }, async (lock) => {
             if (lock !== null) {
-              await gcOrphanFiles(this.#directory, this.#catalog, this.#catalogName);
+              await gcOrphanFiles(
+                this.#directory,
+                this.#catalog,
+                this.#catalogName,
+                this.#encryption,
+              );
             }
           });
         }

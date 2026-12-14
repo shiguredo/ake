@@ -62,14 +62,20 @@ function columnsOf(ids: readonly number[]) {
   ];
 }
 
-/** 2 つのパーティションに 1 ファイルずつ書いた、実際のカタログレコードを作る */
-export async function buildTwoPartitionRecord(nextRowId = 0n): Promise<CatalogRecord> {
-  const storage = new MemoryStorage();
+/** カタログの組み立てに使うエンジンを起動する。同じストレージを渡せば、確定済みのセグメントを復旧する */
+export async function startTestEngine(storage: MemoryStorage): Promise<EngineRunner> {
   const { runner } = await EngineRunner.start(await loadWasm(), storage, options(), {
     onSegmentFailed: (path) => {
       assert.fail(`セグメントが破棄された: ${path}`);
     },
   });
+  return runner;
+}
+
+/** 2 つのパーティションに 1 ファイルずつ書いた、実際のカタログレコードを作る */
+export async function buildTwoPartitionRecord(nextRowId = 0n): Promise<CatalogRecord> {
+  const storage = new MemoryStorage();
+  const runner = await startTestEngine(storage);
   let written: readonly WasmSegmentInfo[];
   try {
     runner.createTable(TABLE, [
@@ -94,6 +100,19 @@ export async function buildTwoPartitionRecord(nextRowId = 0n): Promise<CatalogRe
   }
   assert.equal(written.length, 2, "2 つのパーティションに 1 ファイルずつできる");
 
+  const built = await buildIcebergTable({
+    directory: DIRECTORY,
+    table: TABLE,
+    schema: SCHEMA,
+    snapshot: snapshotOf(written, storage),
+    version: 1,
+    nextRowId,
+  });
+  return toIcebergCatalogRecord(built);
+}
+
+/** エンジンが確定したファイルだけを読めるメモリ上のスナップショットを作る */
+export function snapshotOf(written: readonly WasmSegmentInfo[], storage: MemoryStorage): Snapshot {
   // ストアの snapshot() が返す形に合わせる。ID の作り方は src/store.ts と同じである
   const paths = new Map<SegmentInfo, string>();
   const segments: SegmentInfo[] = written.map((segment) => {
@@ -113,7 +132,7 @@ export async function buildTwoPartitionRecord(nextRowId = 0n): Promise<CatalogRe
     paths.set(info, segment.path);
     return info;
   });
-  const snapshot: Snapshot = {
+  return {
     segments,
     getFile: (segment) => {
       const path = paths.get(segment);
@@ -123,17 +142,11 @@ export async function buildTwoPartitionRecord(nextRowId = 0n): Promise<CatalogRe
       }
       return Promise.resolve(new File([new Uint8Array(bytes)], path));
     },
-    close: () => Promise.resolve(),
+    close: () => {
+      paths.clear();
+      return Promise.resolve();
+    },
   };
-  const built = await buildIcebergTable({
-    directory: DIRECTORY,
-    table: TABLE,
-    schema: SCHEMA,
-    snapshot,
-    version: 1,
-    nextRowId,
-  });
-  return toIcebergCatalogRecord(built);
 }
 
 /** カタログレコードのデータファイルを、相対パスの昇順で返す */

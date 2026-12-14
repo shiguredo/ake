@@ -411,6 +411,9 @@ function openDatabase(request: IDBOpenDBRequest, name: string): Promise<IDBDatab
   return promise;
 }
 
+/** カタログの保存形式の版。オブジェクトストアの構成を変えたら上げる */
+export const CATALOG_VERSION = 4;
+
 /** IndexedDB から読んだ値が、カタログのレコードかどうかを判定する */
 function isCatalogRecord(value: unknown): value is CatalogRecord {
   if (typeof value !== "object" || value === null) {
@@ -488,11 +491,21 @@ export class IcebergCatalog {
    *
    * はじめて開くときは、テーブルを保存するオブジェクトストアを作る。
    */
-  static async open(name: string): Promise<IcebergCatalog> {
-    const request = indexedDB.open(name, 4);
+  static async open(name: string, mode?: "existing" | "new"): Promise<IcebergCatalog> {
+    const request = indexedDB.open(name, CATALOG_VERSION);
+    let created = false;
+    // 更新前の版。0 は新規作成、つまりカタログが無いことを表す。中断の理由を区別するために残す
+    let previousVersion = 0;
     request.addEventListener(
       "upgradeneeded",
-      () => {
+      (event) => {
+        // 移行元が消失していても空のカタログを作らない。旧版の更新も通常の open に任せる。
+        created = event.oldVersion === 0;
+        previousVersion = event.oldVersion;
+        if (mode === "existing" || (mode === "new" && !created)) {
+          request.transaction?.abort();
+          return;
+        }
         const database = request.result;
         if (!database.objectStoreNames.contains("tables")) {
           database.createObjectStore("tables", { keyPath: "table" });
@@ -516,7 +529,40 @@ export class IcebergCatalog {
       },
       { once: true },
     );
-    const database = await openDatabase(request, name);
+    const database = await openDatabase(request, name).catch(async (error: unknown) => {
+      // より新しい版のカタログは、どの入口でも開けない。実際の版は、開き直さずに一覧から読む
+      if (error instanceof DOMException && error.name === "VersionError") {
+        const databases = await indexedDB.databases();
+        const actual = databases.find((entry) => entry.name === name)?.version;
+        throw new Error(
+          `iceberg catalog was created by a newer Ake version: name=${name}, expected=${CATALOG_VERSION}, actual=${actual ?? "unknown"}; open the store with that Ake version`,
+          { cause: error },
+        );
+      }
+      if (mode !== "existing") {
+        throw error;
+      }
+      // 移行元を開けなかった理由を分けて伝える。旧版と不在では、利用者が行うことが違う
+      if (error instanceof DOMException && error.name === "AbortError" && previousVersion > 0) {
+        // 移行元を開くときは自分で中断するため、ここに来る中断は旧版によるものである
+        throw new Error(
+          `iceberg catalog was created by an older Ake version: name=${name}, expected=${CATALOG_VERSION}, actual=${previousVersion}; open the store once with this Ake version`,
+          { cause: error },
+        );
+      }
+      if (error instanceof DOMException && error.name === "AbortError") {
+        // 更新前の版が 0 の中断は、カタログが無いことを表す
+        throw new Error(
+          `iceberg catalog is missing: name=${name}, expected=an existing catalog, actual=missing`,
+          { cause: error },
+        );
+      }
+      throw error;
+    });
+    if (mode === "new" && !created) {
+      database.close();
+      throw new Error(`iceberg catalog already exists: name=${name}`);
+    }
     // ほかのタブがデータベースを更新しようとしたら、この接続を閉じて邪魔をしない。
     // 閉じた後の操作は失敗するため、呼び出し側は開き直す
     database.addEventListener("versionchange", () => {
@@ -525,8 +571,8 @@ export class IcebergCatalog {
     return new IcebergCatalog(database);
   }
 
-  /** カタログを 1 つの OPFS ディレクトリに結び付ける */
-  async bindDirectory(directory: string): Promise<void> {
+  /** カタログを 1 つの OPFS ディレクトリに結び付ける。中断した移行先は破棄だけを許す */
+  async bindDirectory(directory: string, mode: "open" | "destroy" = "open"): Promise<void> {
     // 以前のカタログを引き継ぐ場合も、別ディレクトリのデータを誤って使わない。
     for (const table of await this.listTables()) {
       const record = await this.load(table);
@@ -549,18 +595,79 @@ export class IcebergCatalog {
       "success",
       () => {
         actual = request.result;
-        if (actual === undefined) {
+        // 破棄では記録を書かない。カタログ名を取り違えた場合に、別のディレクトリを
+        // このカタログへ結び付けてしまうためである
+        if (actual === undefined && mode === "open") {
           configuration.put(directory, key);
         }
       },
       { once: true },
     );
     await done;
+    if (actual === `copying:${directory}`) {
+      if (mode === "destroy") {
+        return;
+      }
+      throw new Error(`incomplete encrypted copy: directory=${directory}`);
+    }
     if (actual !== undefined && actual !== directory) {
       throw new Error(
         `iceberg catalog belongs to a different directory: expected=${directory}, actual=${JSON.stringify(actual)}`,
       );
     }
+  }
+
+  /** 移行元の確認では、空のカタログであっても新しく設定を書き込まない */
+  async verifyComplete(directory: string): Promise<void> {
+    const transaction = this.#database.transaction("configuration", "readonly");
+    const configuration = transaction.objectStore("configuration");
+    const [actual] = await Promise.all([
+      requestResult<unknown>(configuration.get("directory")),
+      transactionDone(transaction),
+    ]);
+    if (actual === `copying:${directory}`) {
+      throw new Error(`incomplete encrypted copy: directory=${directory}`);
+    }
+    if (actual !== directory) {
+      throw new Error(
+        `iceberg catalog directory mismatch: expected=${directory}, actual=${JSON.stringify(actual)}`,
+      );
+    }
+  }
+
+  /** 最初のファイルを書く前に、移行先と中断を検出するための印を保存する */
+  async beginCopy(directory: string): Promise<void> {
+    const transaction = this.#database.transaction("configuration", "readwrite", {
+      durability: "strict",
+    });
+    const configuration = transaction.objectStore("configuration");
+    // 「:」はディレクトリ名に使えない。旧版のストアにも別のディレクトリとして拒否させる。
+    configuration.add(`copying:${directory}`, "directory");
+    await transactionDone(transaction);
+  }
+
+  /** 全テーブルと個別の保持期間を一括公開し、同じトランザクションで中断検出用の印を外す */
+  async finishCopy(
+    directory: string,
+    records: readonly CatalogRecord[],
+    ages: ReadonlyMap<string, number>,
+  ): Promise<void> {
+    const stored = records.map((record) => toStoredRecord(record));
+    const transaction = this.#database.transaction(
+      ["tables", "snapshots", "configuration"],
+      "readwrite",
+      { durability: "strict" },
+    );
+    const configuration = transaction.objectStore("configuration");
+    const tables = transaction.objectStore("tables");
+    const snapshots = transaction.objectStore("snapshots");
+    for (const record of stored) {
+      tables.add(record);
+      snapshots.add(record);
+    }
+    configuration.add(ages, "tableRetention");
+    configuration.put(directory, "directory");
+    await transactionDone(transaction);
   }
 
   /** まだ一度も公開していないテーブルも含め、個別に指定した保持期間を読む */

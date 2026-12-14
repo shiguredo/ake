@@ -34,6 +34,10 @@ Ake (#CC543A) は、ブラウザで動作する [Apache Iceberg](https://iceberg
 - 削除
   - データファイルを書き換えずに行を消せる
   - 削除した行は読み取りに出てこない
+- [Parquet の暗号化](docs/API.md#parquet-の暗号化) (試験的な機能)
+  - 全カラムと Footer を暗号化できる。Iceberg のメタデータと削除ベクターは平文で保存する
+  - 元のストアを残したまま、平文からの移行や鍵の更新ができる
+  - 形式と守る範囲は [暗号化仕様](docs/ENCRYPTION.md) にまとめている
 - Apache Iceberg
   - [Version 3](https://iceberg.apache.org/spec/#version-3-extended-types-and-capabilities): Iceberg 対応ツールでそのまま読める
   - [Semi-structured Types](https://iceberg.apache.org/spec/#semi-structured-types): スキーマを変えずに JSON を保存できる
@@ -207,6 +211,8 @@ await store.compact();
 
 保存したデータは、[DuckDB-Wasm](https://duckdb.org/docs/stable/clients/wasm/overview) の [Iceberg 拡張](https://duckdb.org/docs/stable/core_extensions/iceberg/overview) で読めます。
 
+以下は暗号化していないストアの例です。暗号化した Parquet をそのまま渡す場合は、[DuckDB への鍵の登録](docs/API.md#暗号化した-parquet-を-duckdb-で読む) も必要です。
+
 <details>
 <summary>音声と映像に分けて行数を集計する例</summary>
 
@@ -299,6 +305,8 @@ try {
 [ブラウザでサンプルを試す](https://shiguredo.github.io/ake/) / [動かし方とソースコード](js/examples)
 
 WebRTC の統計情報を Ake で保存し、DuckDB-Wasm で集計します。データはブラウザの外へ送りません。
+
+[暗号化のサンプル](js/examples/README.md#parquet-の暗号化) では、パスキーで鍵を取得してイベントを保存し、Ake と DuckDB-Wasm の集計結果を比べられます。予備のパスキーを登録して、元のパスキーを失った場合の復旧も試せます。
 
 ## ライセンス
 

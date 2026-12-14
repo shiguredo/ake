@@ -12,6 +12,15 @@ import { defineConfig } from "vite-plus";
 export default defineConfig({
   // JSX は、tsconfig.json の jsx と jsxImportSource の指定に従って Preact 向けに変換される
   plugins: [tailwindcss()],
+  build: {
+    // 暗号化のページは WebRTC のサンプルとは別のエントリーポイントを使う
+    rolldownOptions: {
+      input: {
+        index: resolve(import.meta.dirname, "index.html"),
+        encryption: resolve(import.meta.dirname, "encryption/index.html"),
+      },
+    },
+  },
   server: {
     // 既に使われているポートへ黙って切り替わらないようにする
     strictPort: true,

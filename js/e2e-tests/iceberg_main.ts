@@ -9,6 +9,9 @@
 // - 読み取り中は Web Locks の共有ロックで守り、コンパクションは排他ロックを取る
 // - 2 つのタブから同じテーブルを同時に読める
 
+// 複数のシナリオを 1 つのページで動かすため、依存が多くなる
+// oxlint-disable import/max-dependencies
+
 import type {
   CompactionResult,
   JsonSchema,
@@ -24,13 +27,24 @@ import {
   Store as PublicStore,
   TableKindMismatchError,
 } from "@shiguredo/ake";
-import { buildIcebergJsonTable, buildIcebergTable, writeIcebergTable } from "@shiguredo/ake/api";
+import {
+  buildIcebergJsonTable,
+  buildIcebergTable,
+  readParquetFooter,
+  writeIcebergTable,
+} from "@shiguredo/ake/api";
 import type { IcebergTableData } from "@shiguredo/ake/api";
 
-import { lastUpdatedMsOf, openCatalog, toIcebergCatalogRecord } from "../src/iceberg/catalog.ts";
+import {
+  CATALOG_VERSION,
+  lastUpdatedMsOf,
+  openCatalog,
+  toIcebergCatalogRecord,
+} from "../src/iceberg/catalog.ts";
 import type { CatalogRecord, IcebergCatalog } from "../src/iceberg/catalog.ts";
 import { partitionSpecsOfMetadata, userFieldsOfMetadata } from "../src/iceberg/catalog_schema.ts";
 import { buildDeleteSnapshot } from "../src/iceberg/export.ts";
+import { destroyIcebergStorage } from "../src/iceberg/gc.ts";
 import {
   IcebergStore,
   SnapshotAtNotFoundError,
@@ -1935,6 +1949,406 @@ async function deletionRestartCompactionScenario(): Promise<Record<string, unkno
     } catch {
       // 後始末の失敗は、シナリオの結果を変えない
     }
+  }
+}
+
+/** 暗号化したテーブルの保存形式と、後で回収を確かめるファイルのパスを取得する */
+async function encryptedTableFiles(snapshot: CatalogSnapshot) {
+  const record = snapshot.records.get(BASIC_TABLE);
+  if (record === undefined) {
+    throw new Error("catalog record is missing");
+  }
+  const files = await filesOfIcebergCatalogRecord(snapshot, record);
+  const headers = await Promise.all(files.map((file) => file.slice(0, 4).text()));
+  // カタログのサイズは復号後ではなく、暗号化して OPFS に保存したファイルの長さである。
+  const sizesMatch = files.every(
+    (file, index) => record.dataFiles[index]?.sizeInBytes === String(file.size),
+  );
+  const vectors = record.deleteFiles ?? [];
+  return {
+    headers,
+    sizesMatch,
+    vectorCount: vectors.length,
+    paths: [
+      ...record.dataFiles.map((file) => file.relativePath),
+      ...vectors.map((file) => file.puffinRelativePath),
+    ],
+  };
+}
+
+/** 暗号化したファイルを書き直し、復旧後も削除位置とパーティションの保持期限が保たれるかを確かめる */
+async function encryptedMaintenance() {
+  const directory = newDirectory("encrypted-maint");
+  const hourMs = 3_600_000;
+  const encryption = crypto.getRandomValues(new Uint8Array(32));
+  const options = {
+    directory,
+    encryption,
+    autoCommit: false,
+    compaction: { automatic: false },
+    retention: { maxAgeMs: hourMs },
+    // 同じパーティションに入れる 2 回の書き込みが正時をまたがないよう、時計を正時に合わせる。
+    initialWallOffsetMs: -(Date.now() % hourMs),
+  };
+  // 3 時間前のパーティションに書き込み、統合後に現在の時計で開き直す。
+  const oldOptions = { ...options, initialWallOffsetMs: options.initialWallOffsetMs - 3 * hourMs };
+  let store: IcebergStore | undefined;
+  try {
+    store = await openTestStore(oldOptions);
+    const table = await store.openTable(BASIC_TABLE, BASIC_SCHEMA);
+    table.append({ id: 1, value: 1, name: "one" });
+    table.append({ id: 2, value: 2, name: "two" });
+    await store.commit();
+
+    // 追加したカラムを既定値で埋めて既存のファイルを書き直し、新旧のファイルから 1 行ずつ削除する。
+    const extended = await store.openTable(BASIC_TABLE, REQUIRED_EXTENDED_SCHEMA, {
+      defaults: REQUIRED_EXTENDED_DEFAULTS,
+    });
+    extended.append({ id: 3, value: 3, name: "three", note: "removed", level: 3 });
+    extended.append({ id: 4, value: 4, name: "four", note: "kept", level: 4 });
+    await store.commit();
+    const deleted = await store.deleteWhere(
+      BASIC_TABLE,
+      (row) => Number(row["id"]) === 2 || Number(row["id"]) === 3,
+    );
+    const inputs = await store.withSnapshot(encryptedTableFiles);
+    await store.close();
+
+    // 復旧したセグメントを統合すると、削除位置を出力の行位置に合わせて移す必要がある。
+    store = await openTestStore(oldOptions);
+    await store.openTable(BASIC_TABLE, REQUIRED_EXTENDED_SCHEMA);
+    const { compacted, replaced } = await store.compact();
+    await store.close();
+
+    // 統合したパーティションは起動時に期限切れに見えるが、猶予が過ぎるまでは読み取れる。
+    store = await openTestStore(options);
+    const current = await store.openTable(BASIC_TABLE, REQUIRED_EXTENDED_SCHEMA);
+    const output = await store.withSnapshot(encryptedTableFiles);
+    const recovered = summarizedRowsOf(await store.read(BASIC_TABLE));
+    const inputsRemoved = await waitForInputsDeleted(directory, inputs.paths);
+    current.append({ id: 5, value: 5, name: "five", note: "new", level: 5 });
+    await store.commit();
+    await storeInternalOperations(store).advanceClock(hourMs);
+    await store.commit();
+    return {
+      deleted,
+      compacted,
+      replaced,
+      recovered,
+      headers: [inputs.headers, output.headers],
+      sizesMatch: inputs.sizesMatch && output.sizesMatch,
+      vectorCounts: [inputs.vectorCount, output.vectorCount],
+      inputsRemoved,
+      expiryCandidates: store.startupExpiryCandidates.segments,
+      expiredRemoved: await waitForInputsDeleted(directory, output.paths),
+      remaining: idsOf(await store.read(BASIC_TABLE)),
+    };
+  } finally {
+    encryption.fill(0);
+    await store?.close();
+    await IcebergStore.destroy(directory);
+  }
+}
+
+/**
+ * 別のカタログ名を指定した破棄が、その名前のカタログを作らず、記録も書かず、
+ * データも消さないことを確かめる
+ */
+async function destroyWithUnknownCatalog() {
+  const directory = newDirectory("destroy-unknown");
+  const another = `ake-${directory}-another`;
+  const store = await openTestStore({
+    directory,
+    autoCommit: false,
+    compaction: { automatic: false },
+  });
+  try {
+    const table = await store.openTable(BASIC_TABLE, BASIC_SCHEMA);
+    table.append({ id: 1, value: 1, name: "row1" });
+    await store.commit();
+  } finally {
+    await store.close();
+  }
+  try {
+    // 存在しない名前で破棄しようとしても、カタログは作られない
+    const missingError = await errorOfOperation(() => destroyIcebergStorage(directory, another));
+    const created = await catalogVersionOf(another);
+    // 自分のデータは残り、開き直して読める
+    const reopened = await openTestStore({
+      directory,
+      autoCommit: false,
+      compaction: { automatic: false },
+    });
+    let ids: number[];
+    try {
+      await reopened.openTable(BASIC_TABLE, BASIC_SCHEMA);
+      ids = idsOf(await reopened.read(BASIC_TABLE));
+    } finally {
+      await reopened.close();
+    }
+    // 別の名前のカタログが既にある場合も、そのカタログにこのディレクトリの記録を書かない
+    const other = await openCatalog(another);
+    other.close();
+    const existingError = await errorOfOperation(() => destroyIcebergStorage(directory, another));
+    const check = await openCatalog(another);
+    let bound = true;
+    try {
+      await check.verifyComplete(directory);
+    } catch {
+      bound = false;
+    } finally {
+      check.close();
+    }
+    return { missingError, created, ids, existingError, bound };
+  } finally {
+    // 退行して別名のカタログが作られた場合も、テストの後始末で残さない
+    await replaceCatalog(another, 0);
+    await IcebergStore.destroy(directory);
+  }
+}
+
+/** 移行元のストアを 1 つ作って閉じる。カタログ名も返す */
+async function prepareCopySource(name: string) {
+  const source = {
+    directory: newDirectory(name),
+    encryption: crypto.getRandomValues(new Uint8Array(32)),
+  };
+  const destination = {
+    directory: newDirectory(`${name}-dst`),
+    encryption: crypto.getRandomValues(new Uint8Array(32)),
+  };
+  const store = await openTestStore({
+    ...source,
+    autoCommit: false,
+    compaction: { automatic: false },
+  });
+  try {
+    const table = await store.openTable(BASIC_TABLE, BASIC_SCHEMA);
+    table.append({ id: 1, value: 1, name: "row1" });
+    await store.commit();
+  } finally {
+    await store.close();
+  }
+  return { source, destination, catalogName: `ake-${source.directory}` };
+}
+
+/** ディレクトリがあるかを返す */
+async function directoryExists(name: string): Promise<boolean> {
+  const root = await navigator.storage.getDirectory();
+  try {
+    await root.getDirectoryHandle(name, { create: false });
+    return true;
+  } catch (error) {
+    // 無い場合だけ false にする。確認できなかった場合は、確かめられていないことを表す
+    if (error instanceof DOMException && error.name === "NotFoundError") {
+      return false;
+    }
+    throw error;
+  }
+}
+
+/** OPFS のディレクトリを消す。無い場合は何もしない */
+async function removeDirectory(name: string): Promise<void> {
+  const root = await navigator.storage.getDirectory();
+  try {
+    await root.removeEntry(name, { recursive: true });
+  } catch (error) {
+    if (!(error instanceof DOMException && error.name === "NotFoundError")) {
+      throw error;
+    }
+  }
+}
+
+/** カタログの版を返す。無ければ undefined */
+async function catalogVersionOf(name: string): Promise<number | undefined> {
+  const databases = await indexedDB.databases();
+  return databases.find((database) => database.name === name)?.version;
+}
+
+/** カタログを削除し、指定した版で作り直す。0 なら作らない */
+function replaceCatalog(catalogName: string, version: number): Promise<void> {
+  const deleted = Promise.withResolvers<void>();
+  const remove = indexedDB.deleteDatabase(catalogName);
+  remove.addEventListener("success", () => {
+    deleted.resolve();
+  });
+  remove.addEventListener("error", () => {
+    deleted.reject(remove.error ?? new Error("indexedDB delete failed"));
+  });
+  return deleted.promise.then(() => {
+    if (version === 0) {
+      return;
+    }
+    const created = Promise.withResolvers<void>();
+    const request = indexedDB.open(catalogName, version);
+    request.addEventListener("success", () => {
+      request.result.close();
+      created.resolve();
+    });
+    request.addEventListener("error", () => {
+      created.reject(request.error ?? new Error("indexedDB open failed"));
+    });
+    return created.promise;
+  });
+}
+
+/**
+ * 移行元のカタログが無い場合と、古い版・新しい版で作られていた場合に、理由の分かるエラーで止まり、
+ * 移行先を作らず、移行元の版も変えないことを確かめる
+ */
+async function encryptedCopyCatalogErrors() {
+  const cases = [
+    { key: "missing", name: "copy-missing", version: 0 },
+    { key: "older", name: "copy-old", version: CATALOG_VERSION - 1 },
+    { key: "newer", name: "copy-new", version: CATALOG_VERSION + 1 },
+  ] as const;
+  const observed = new Map<
+    string,
+    { error: string; created: boolean; catalog: number | undefined; version: number | undefined }
+  >();
+  for (const item of cases) {
+    const prepared = await prepareCopySource(item.name);
+    try {
+      await replaceCatalog(prepared.catalogName, item.version);
+      const error = await errorOfOperation(() =>
+        IcebergStore.copyEncrypted(prepared.source, prepared.destination),
+      );
+      observed.set(item.key, {
+        error,
+        created: await directoryExists(prepared.destination.directory),
+        catalog: await catalogVersionOf(`ake-${prepared.destination.directory}`),
+        version: await catalogVersionOf(prepared.catalogName),
+      });
+    } finally {
+      prepared.source.encryption.fill(0);
+      prepared.destination.encryption.fill(0);
+      // カタログの版は場合によって異なるため、版に依存しない方法で消す
+      await replaceCatalog(prepared.catalogName, 0);
+      await removeDirectory(prepared.source.directory);
+      await removeDirectory(prepared.destination.directory);
+    }
+  }
+  /** 確認した結果を取り出す。取り出せない場合はテストの前提が崩れている */
+  const resultOf = (key: string) => {
+    const value = observed.get(key);
+    if (value === undefined) {
+      throw new Error(`catalog error case is missing: key=${key}`);
+    }
+    return value;
+  };
+  const missing = resultOf("missing");
+  const older = resultOf("older");
+  const newer = resultOf("newer");
+  return {
+    missingError: missing.error,
+    olderError: older.error,
+    newerError: newer.error,
+    // どの場合も、移行先にはディレクトリもカタログも作られない
+    destinationCreated: missing.created || older.created || newer.created,
+    destinationCatalog: missing.catalog ?? older.catalog ?? newer.catalog,
+    // 中断した更新で、移行元のカタログの版は上がらない
+    olderVersion: older.version,
+  };
+}
+
+/** 使用中の移行元と既存の移行先を保護し、移行の中断後は破棄してからやり直せるかを確かめる */
+async function encryptedCopyFailure() {
+  const source = {
+    directory: newDirectory("copy-source"),
+    encryption: crypto.getRandomValues(new Uint8Array(32)),
+  };
+  const destination = {
+    directory: newDirectory("copy-destination"),
+    encryption: crypto.getRandomValues(new Uint8Array(32)),
+  };
+  const copy = () => IcebergStore.copyEncrypted(source, destination);
+  const readDestination = async () => {
+    const store = await IcebergStore.open(destination);
+    try {
+      await store.openTable(BASIC_TABLE, BASIC_SCHEMA);
+      return idsOf(await store.read(BASIC_TABLE));
+    } finally {
+      await store.close();
+    }
+  };
+  let store: IcebergStore | undefined;
+  try {
+    store = await openTestStore({ ...source, autoCommit: false, compaction: { automatic: false } });
+    const table = await store.openTable(BASIC_TABLE, BASIC_SCHEMA);
+    for (const id of [1, 2]) {
+      table.append({ id, value: id, name: `row${id}` });
+      await store.commit();
+    }
+    // 1 つのファイルに複数のローグループを含むセグメントも移行できることを確かめる。
+    // 目標サイズ (既定は 256 KiB) を超える行を先にワーカーへ送ると、エンジンはその行を
+    // 1 つ目のローグループとして書き出す。続く行が 2 つ目のローグループになる。
+    table.append({ id: 3, value: 3, name: "x".repeat(300 * 1024) });
+    table.flush();
+    table.append({ id: 4, value: 4, name: "row4" });
+    await store.commit();
+    const files = await store.withSnapshot(({ records }) => records.get(BASIC_TABLE)?.dataFiles);
+    const second = files?.[1];
+    const third = files?.[2];
+    if (files?.length !== 3 || second === undefined || third === undefined) {
+      throw new Error(`expected 3 source files, got ${files?.length ?? 0}`);
+    }
+    // 3 つ目のファイルが、実際に複数のローグループを持つことを確かめる
+    const rowGroups = await store.withSnapshot(
+      async ({ segments, getFile }) => {
+        const segment = segments.find(({ path }) => path === third.relativePath);
+        if (segment === undefined) {
+          throw new Error(`source segment is missing: path=${third.relativePath}`);
+        }
+        const footer = await readParquetFooter(await getFile(segment));
+        return footer.rowGroupOffsets.length;
+      },
+      { decrypt: true },
+    );
+    const inUseError = await errorOfOperation(copy);
+    await store.close();
+
+    // 移行先に別の行を保存して閉じる。鍵が一致しても既存のストアは上書きできない。
+    store = await IcebergStore.open(destination);
+    const existing = await store.openTable(BASIC_TABLE, BASIC_SCHEMA);
+    existing.append({ id: 99, value: 99, name: "existing" });
+    await store.commit();
+    await store.close();
+    const overwriteError = await errorOfOperation(copy);
+    const preserved = await readDestination();
+    await IcebergStore.destroy(destination.directory);
+
+    // 長さと末尾の 8 バイトを保ったまま、2 番目の Parquet の Footer の認証タグを壊す。
+    const file = await readOpfsFile(source.directory, second.relativePath);
+    const original = new Uint8Array(await file.arrayBuffer());
+    const damaged = new Uint8Array(original);
+    const view = new DataView(damaged.buffer);
+    const offset = view.byteLength - 9;
+    view.setUint8(offset, view.getUint8(offset) ^ 1);
+    await writeOpfsFile(source.directory, second.relativePath, damaged);
+    // Web Crypto の認証エラーはブラウザによってメッセージが空になる。
+    let rejected = false;
+    try {
+      await copy();
+    } catch {
+      rejected = true;
+    }
+    const incompleteError = await errorOfOperation(async () => {
+      const incomplete = await IcebergStore.open(destination);
+      await incomplete.close();
+    });
+
+    // 部分的な移行先を破棄し、元の暗号文を戻せば、同じディレクトリへ移行し直せる。
+    await IcebergStore.destroy(destination.directory);
+    await writeOpfsFile(source.directory, second.relativePath, original);
+    await copy();
+    const retried = await readDestination();
+    return { inUseError, overwriteError, preserved, rejected, incompleteError, rowGroups, retried };
+  } finally {
+    source.encryption.fill(0);
+    destination.encryption.fill(0);
+    await store?.close();
+    await IcebergStore.destroy(source.directory);
+    await IcebergStore.destroy(destination.directory);
   }
 }
 
@@ -4036,7 +4450,7 @@ async function retentionHistoryScenario(historyOnly: boolean): Promise<Record<st
   } finally {
     catalog.close();
     await store.close();
-    await IcebergStore.destroy(directory, catalogName);
+    await destroyIcebergStorage(directory, catalogName);
   }
 }
 
@@ -7126,7 +7540,7 @@ async function partitionSwitchRoundTrip(directory: string): Promise<Record<strin
     }
   } finally {
     await reopened.close();
-    await IcebergStore.destroy(directory, catalogName);
+    await destroyIcebergStorage(directory, catalogName);
   }
 }
 
@@ -7189,7 +7603,7 @@ async function multiPartitionCompact(directory: string): Promise<Record<string, 
     }
   } finally {
     await store.close();
-    await IcebergStore.destroy(directory, catalogNameOf(directory));
+    await destroyIcebergStorage(directory, catalogNameOf(directory));
   }
 }
 
@@ -7258,7 +7672,7 @@ async function schemaExtensionAfterCompact(directory: string): Promise<Record<st
     }
   } finally {
     await store.close();
-    await IcebergStore.destroy(directory, catalogName);
+    await destroyIcebergStorage(directory, catalogName);
   }
 }
 
@@ -7331,7 +7745,7 @@ async function schemaExtensionThenCompaction(directory: string): Promise<Record<
     }
   } finally {
     await store.close();
-    await IcebergStore.destroy(directory, catalogName);
+    await destroyIcebergStorage(directory, catalogName);
   }
 }
 
@@ -7424,7 +7838,7 @@ async function compactionPublishFailure(directory: string): Promise<Record<strin
   } finally {
     catalog.close();
     await store.close();
-    await IcebergStore.destroy(directory, catalogName);
+    await destroyIcebergStorage(directory, catalogName);
   }
 }
 
@@ -7481,7 +7895,7 @@ async function schemaExtensionReopenCompaction(
     return { firstError, first, secondError, second, count: rows.length };
   } finally {
     await reopened.close();
-    await IcebergStore.destroy(directory, catalogName);
+    await destroyIcebergStorage(directory, catalogName);
   }
 }
 
@@ -7627,7 +8041,7 @@ async function schemaExtensionBeforeFlushScenario(
     return { bufferedRows, bufferedDropped, flushedRows, flushedDropped };
   } finally {
     await store.close();
-    await IcebergStore.destroy(directory, catalogName).catch(() => {});
+    await destroyIcebergStorage(directory, catalogName).catch(() => {});
   }
 }
 
@@ -7684,7 +8098,7 @@ async function schemaExtensionBeforeFirstCommitScenario(
     }
   } finally {
     await store.close();
-    await IcebergStore.destroy(directory, catalogName).catch(() => {});
+    await destroyIcebergStorage(directory, catalogName).catch(() => {});
   }
 }
 
@@ -7747,7 +8161,7 @@ async function schemaExtensionRepeatedBeforeFirstCommitScenario(
     }
   } finally {
     await store.close();
-    await IcebergStore.destroy(directory, catalogName).catch(() => {});
+    await destroyIcebergStorage(directory, catalogName).catch(() => {});
   }
 }
 
@@ -7983,7 +8397,7 @@ async function schemaRewriteFailureScenario(directory: string): Promise<Record<s
     catalog.close();
     await other.close();
     await store.close().catch(() => {});
-    await IcebergStore.destroy(directory, catalogName);
+    await destroyIcebergStorage(directory, catalogName);
   }
 }
 
@@ -8060,6 +8474,10 @@ declare global {
       closeIcebergShared: () => Promise<void>;
       partitionSwitchRoundTrip: (directory: string) => Promise<Record<string, unknown>>;
       multiPartitionCompact: (directory: string) => Promise<Record<string, unknown>>;
+      encryptedMaintenance: typeof encryptedMaintenance;
+      destroyWithUnknownCatalog: typeof destroyWithUnknownCatalog;
+      encryptedCopyCatalogErrors: typeof encryptedCopyCatalogErrors;
+      encryptedCopyFailure: typeof encryptedCopyFailure;
       schemaExtensionAfterCompact: (directory: string) => Promise<Record<string, unknown>>;
       schemaExtensionThenCompaction: (directory: string) => Promise<Record<string, unknown>>;
       compactionPublishFailure: (directory: string) => Promise<Record<string, unknown>>;
@@ -8129,6 +8547,10 @@ window.icebergExperiment = {
   closeIcebergShared,
   partitionSwitchRoundTrip,
   multiPartitionCompact,
+  encryptedMaintenance,
+  destroyWithUnknownCatalog,
+  encryptedCopyCatalogErrors,
+  encryptedCopyFailure,
   schemaExtensionAfterCompact,
   schemaExtensionThenCompaction,
   compactionPublishFailure,

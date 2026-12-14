@@ -1,0 +1,406 @@
+// 独立したサンプルページ。鍵は操作ごとに取得する。画面の状態には保持しない。
+
+import { signal } from "@preact/signals";
+import { Store } from "@shiguredo/ake";
+import { render } from "preact";
+import type { JSX } from "preact";
+
+import { DIRECTORY, DURATIONS_MS, openEventStore, runEvents } from "./events.ts";
+import type { Results, Totals } from "./events.ts";
+import {
+  BACKUP_NAME,
+  PASSKEY_NAME,
+  PrfUnavailableError,
+  registerBackup,
+  registerPasskey,
+  requestPasskeyDeletion,
+  withBackup,
+  withPasskey,
+} from "./passkey.ts";
+
+const REGISTRATION = `${DIRECTORY}:passkey`;
+const BACKUP = `${DIRECTORY}:backup`;
+const MANUAL_REMOVAL = `パスキーの管理画面で「${location.hostname}」を検索し、このサンプルで作成した「${PASSKEY_NAME}」や「${BACKUP_NAME}」が残っていれば削除してください。`;
+const REMOVE_BACKUP = `パスキーの管理画面で「${location.hostname}」を検索し、今回作成した「${BACKUP_NAME}」が残っていれば削除してください。元のパスキーは削除しないでください。`;
+const running = signal(false);
+const registration = signal<string | undefined>();
+const backup = signal<string | undefined>();
+const useBackup = signal(false);
+const result = signal<Results | undefined>();
+const status = signal("");
+const supported =
+  globalThis.isSecureContext &&
+  typeof PublicKeyCredential !== "undefined" &&
+  typeof SharedWorker !== "undefined" &&
+  typeof navigator.credentials?.create === "function" &&
+  typeof navigator.credentials?.get === "function" &&
+  typeof navigator.storage?.getDirectory === "function" &&
+  navigator.locks !== undefined &&
+  typeof Uint8Array.prototype.toBase64 === "function" &&
+  typeof Uint8Array.fromBase64 === "function";
+
+/** 他のタブで初期化した場合、以前の集計結果を表示し続けない。 */
+function refreshRegistration(): void {
+  result.value = undefined;
+  try {
+    registration.value = localStorage.getItem(REGISTRATION) ?? undefined;
+    backup.value = localStorage.getItem(BACKUP) ?? undefined;
+    useBackup.value = registration.value === undefined && backup.value !== undefined;
+    status.value =
+      registration.value === undefined && backup.value === undefined
+        ? "まず、このサンプル専用のパスキーを登録してください。"
+        : "パスキーは登録済みです。追記または集計のたびに本人確認を行います。";
+  } catch {
+    status.value = "ブラウザのサイトデータへのアクセスを許可してください。";
+  }
+}
+
+type Action = "register" | "backup" | "append" | "read" | "reset";
+
+/**
+ * 別のタブで登録、書き込み、初期化のいずれかを実行中なら、順番待ちせずに戻る。
+ * Web Locks API §2.4、§3.2 の ifAvailable を使う。草案のため、将来変更される可能性がある。
+ */
+async function run(action: Action): Promise<void> {
+  if (running.value) {
+    return;
+  }
+  const saved = registration.value;
+  const savedBackup = backup.value;
+  const credentials = [saved, savedBackup].filter((value) => value !== undefined);
+  if (action === "reset") {
+    const message =
+      credentials.length === 0
+        ? "この暗号化サンプルの保存データをすべて削除します。元に戻せません。よろしいですか？"
+        : "この暗号化サンプルの全データと登録情報を削除し、予備を含む登録済みのパスキーの削除を依頼します。元に戻せません。よろしいですか？";
+    if (!globalThis.confirm(message)) {
+      return;
+    }
+  }
+  running.value = true;
+  result.value = undefined;
+  status.value = "登録情報を確認しています…";
+  let failure = "登録情報の確認に失敗しました。ブラウザのサイトデータの設定を確認してください。";
+  try {
+    await navigator.locks.request(DIRECTORY, { ifAvailable: true }, async (lock) => {
+      if (lock === null) {
+        status.value = "別のタブで操作中です。操作が終わってからもう一度お試しください。";
+        return;
+      }
+      if (
+        (localStorage.getItem(REGISTRATION) ?? undefined) !== saved ||
+        (localStorage.getItem(BACKUP) ?? undefined) !== savedBackup
+      ) {
+        refreshRegistration();
+        return;
+      }
+      if (action === "reset") {
+        failure = "初期化に失敗しました。別のタブを閉じて再度お試しください。";
+        // データを削除できなかった場合に、復号に必要な登録情報やパスキーを失わないようにする。
+        await Store.destroy(DIRECTORY);
+        if (credentials.length === 0) {
+          status.value = "このサンプルの保存データを削除しました。";
+          return;
+        }
+        localStorage.removeItem(REGISTRATION);
+        localStorage.removeItem(BACKUP);
+        refreshRegistration();
+        const requested = await Promise.all(
+          credentials.map((item) => requestPasskeyDeletion(item)),
+        );
+        status.value = requested.every(Boolean)
+          ? `データと登録情報を削除し、パスキーの削除を依頼しました。${MANUAL_REMOVAL}`
+          : `データと登録情報を削除しました。パスキーの削除は依頼できませんでした。${MANUAL_REMOVAL}`;
+        return;
+      }
+      if (action === "register" || action === "backup") {
+        if (savedBackup !== undefined) {
+          return;
+        }
+        let created: string;
+        if (action === "register" && saved === undefined) {
+          status.value = "パスキーを登録しています…";
+          failure = "パスキーの登録に失敗しました。";
+          created = await registerPasskey();
+        } else if (action === "backup" && saved !== undefined) {
+          status.value = "元のパスキーで本人確認をしてください。";
+          failure = "予備の登録に失敗しました。元のパスキーと登録情報を確認してください。";
+          created = await withPasskey(saved, async (key) => {
+            // 登録情報が破損している場合、保存済みのデータと合わない鍵を予備に登録しない。
+            const store = await openEventStore(key);
+            await store.close();
+            status.value = "予備のパスキーを別の認証器に作成し、予備で本人確認をしてください。";
+            return registerBackup(saved, key);
+          });
+        } else {
+          return;
+        }
+        try {
+          localStorage.setItem(action === "register" ? REGISTRATION : BACKUP, created);
+        } catch {
+          // 登録情報を保存できないと、後からこのパスキーを指定して削除を依頼できない。
+          await requestPasskeyDeletion(created);
+          status.value = `登録情報を保存できませんでした。${action === "backup" ? REMOVE_BACKUP : MANUAL_REMOVAL}`;
+          return;
+        }
+        refreshRegistration();
+        status.value =
+          action === "register"
+            ? "パスキーを登録しました。「3 件を追記して集計」で最初のファイルを作成します。"
+            : "予備を登録しました。「予備のパスキーを使う」を選ぶと、予備で追記や集計ができます。";
+        return;
+      }
+      const selected = useBackup.value ? savedBackup : saved;
+      if (selected === undefined) {
+        return;
+      }
+      status.value = "登録したパスキーで本人確認をしてください。";
+      failure = useBackup.value
+        ? "復号に失敗しました。予備のパスキーと登録情報を確認してください。"
+        : "本人確認に失敗しました。登録したパスキーを使用してください。";
+      const withKey = useBackup.value ? withBackup : withPasskey;
+      result.value = await withKey(selected, (key) => {
+        status.value =
+          action === "append"
+            ? "Web Crypto API で暗号化して保存しています…"
+            : "保存済みのデータを集計しています…";
+        failure =
+          action === "append"
+            ? "追記に失敗しました。再度追記する前に、保存済みのデータを集計してください。"
+            : "集計に失敗しました。パスキーと、Iceberg 拡張を取得できるネットワーク環境を確認してください。";
+        return runEvents(key, action === "append", () => {
+          status.value = "追記しました。DuckDB-Wasm の Iceberg 拡張で集計しています…";
+          failure =
+            "追記は完了しましたが、集計に失敗しました。ネットワーク接続を確認して「保存済みのデータを集計」をお試しください。";
+        });
+      });
+      status.value =
+        result.value === undefined
+          ? "保存済みのデータはありません。「3 件を追記して集計」で追加できます。"
+          : "集計が完了しました。3 通りの結果が一致しました。";
+    });
+  } catch (error) {
+    // 例外に鍵や外部ライブラリの内部情報が含まれても、画面やコンソールへ流さない。
+    if (error instanceof PrfUnavailableError) {
+      const message =
+        "このブラウザまたはパスキーは PRF に対応していません。データは書き込みません。";
+      status.value = action === "register" ? message + MANUAL_REMOVAL : message;
+    } else if (error instanceof DOMException && error.name === "NotAllowedError") {
+      status.value = "操作がキャンセルされたか、パスキーの使用が許可されませんでした。";
+    } else {
+      status.value = failure;
+    }
+    if (action === "backup") {
+      status.value += REMOVE_BACKUP;
+    }
+  } finally {
+    running.value = false;
+  }
+}
+
+function SummaryRow({
+  name,
+  totals,
+}: {
+  readonly name: string;
+  readonly totals: Totals;
+}): JSX.Element {
+  return (
+    <tr class="border-t border-slate-200">
+      <th scope="row" class="py-2 text-left font-mono font-normal">
+        {name}
+      </th>
+      <td>{totals.count} 件</td>
+      <td class="font-semibold">{totals.totalMs} ms</td>
+    </tr>
+  );
+}
+
+function Summary({ data }: { readonly data: Results }): JSX.Element {
+  return (
+    <section class="rounded-lg border border-slate-200 bg-white p-4 shadow-sm">
+      <h2 class="font-semibold">Iceberg テーブルの集計結果</h2>
+      <p class="mt-2 text-sm text-slate-600">
+        メタデータ v{data.version} / 暗号化 Parquet {data.fileCount} ファイル (
+        {data.bytes.toLocaleString("ja-JP")} バイト)
+      </p>
+      <p class="mt-1 text-sm">
+        全ファイルの先頭 4 バイトが <code class="font-bold text-sky-800">PARE</code>{" "}
+        であることを確認しました。
+      </p>
+      <table class="my-4 w-full text-right text-sm tabular-nums">
+        <caption class="sr-only">処理時間の集計</caption>
+        <thead class="text-slate-600">
+          <tr>
+            <th scope="col" class="py-2 text-left">
+              読み取り方法
+            </th>
+            <th scope="col">件数</th>
+            <th scope="col">合計</th>
+          </tr>
+        </thead>
+        <tbody>
+          <SummaryRow name="iceberg_scan" totals={data.iceberg} />
+          <SummaryRow name="read_parquet" totals={data.parquet} />
+          <SummaryRow name="Ake store.read" totals={data.ake} />
+        </tbody>
+      </table>
+      <h3 class="text-sm font-semibold">Iceberg 拡張で実行した SQL</h3>
+      <pre class="mt-2 rounded bg-slate-900 p-3 text-sm whitespace-pre-wrap wrap-anywhere text-slate-50">
+        <code>{data.sql}</code>
+      </pre>
+      <p class="mt-2 text-sm text-slate-600">
+        <code>demo</code> は鍵の名前です。DuckDB-Wasm は Iceberg
+        のメタデータをたどり、暗号化されたファイルを直接復号します。Ake
+        で復号したコピーは渡しません。
+      </p>
+    </section>
+  );
+}
+
+function EncryptionApp(): JSX.Element {
+  const registered = registration.value !== undefined || backup.value !== undefined;
+  const busy = running.value || !supported;
+  const primary =
+    "rounded bg-sky-700 px-4 py-2 text-sm font-medium text-white hover:bg-sky-800 disabled:opacity-50";
+  return (
+    <main class="mx-auto flex max-w-3xl flex-col gap-4 p-4">
+      <header>
+        <a class="text-sm text-sky-700 underline" href="../">
+          WebRTC のサンプルに戻る
+        </a>
+        <h1 class="mt-3 text-2xl font-bold">Parquet の暗号化を試す</h1>
+        <p class="mt-1 text-sm text-slate-600">
+          WebAuthn の PRF 拡張で鍵を取得し、Ake で暗号化した Parquet を DuckDB-Wasm の Iceberg
+          拡張で集計します。
+        </p>
+      </header>
+      <section class="rounded-lg border border-slate-200 bg-white p-4 shadow-sm">
+        <h2 class="font-semibold">1. パスキーを登録</h2>
+        <p class="my-2 text-sm text-slate-600">
+          PRF 対応のブラウザと認証器が必要です。資格情報 ID とソルトをこのブラウザに保存します。32
+          バイトの暗号鍵は操作のたびに取得し、平文では保存しません。
+        </p>
+        {registered ? (
+          <div class="flex flex-wrap items-center gap-x-4 gap-y-2 text-sm">
+            <span class="font-medium">
+              {registration.value === undefined ? BACKUP_NAME : PASSKEY_NAME} を登録済み
+            </span>
+            {backup.value === undefined ? (
+              <button
+                type="button"
+                class="rounded border border-sky-700 px-3 py-2 text-sky-800 disabled:opacity-50"
+                disabled={busy}
+                onClick={() => void run("backup")}
+              >
+                予備を登録
+              </button>
+            ) : (
+              <label class="flex items-center gap-2">
+                <input
+                  type="checkbox"
+                  checked={useBackup.value}
+                  disabled={busy || registration.value === undefined}
+                  onChange={(event) => {
+                    useBackup.value = event.currentTarget.checked;
+                  }}
+                />
+                予備のパスキーを使う
+              </label>
+            )}
+            <button
+              type="button"
+              class="rounded border border-red-300 px-3 py-2 text-red-800 hover:bg-red-50 disabled:opacity-50"
+              disabled={busy}
+              onClick={() => void run("reset")}
+            >
+              パスキーとデータを削除
+            </button>
+          </div>
+        ) : (
+          <button
+            type="button"
+            class={primary}
+            disabled={busy}
+            onClick={() => void run("register")}
+          >
+            パスキーを登録
+          </button>
+        )}
+        <h2 class="mt-5 border-t border-slate-200 pt-4 font-semibold">2. イベントを追記して集計</h2>
+        <p class="my-2 text-sm text-slate-600">
+          1 回の追記で処理時間が {DURATIONS_MS.join(" ms、")} ms の 3
+          件を保存します。受け付けた時刻で 1 時間ごとに区切り、保持期間は既定の 30 日です。
+        </p>
+        <div class="flex flex-wrap gap-2">
+          <button
+            type="button"
+            class={primary}
+            disabled={busy || !registered}
+            onClick={() => void run("append")}
+          >
+            3 件を追記して集計
+          </button>
+          <button
+            type="button"
+            class="rounded border border-sky-700 px-4 py-2 text-sm font-medium text-sky-800 hover:bg-sky-50 disabled:opacity-50"
+            disabled={busy || !registered}
+            onClick={() => void run("read")}
+          >
+            保存済みのデータを集計
+          </button>
+        </div>
+        <output class="mt-4 block rounded bg-sky-50 p-3 text-sm text-sky-950">
+          {status.value}
+        </output>
+      </section>
+      {result.value !== undefined && <Summary data={result.value} />}
+      <section class="rounded-lg border border-slate-200 bg-white p-4 text-sm shadow-sm">
+        <h2 class="font-semibold">ブラウザに残るデータ</h2>
+        <p class="mt-2 text-slate-600">
+          OPFS に保存する Parquet の全カラムと Footer を Web Crypto API で暗号化します。Iceberg
+          のメタデータは平文です。集計時には DuckDB の拡張をネットワークから取得します。
+        </p>
+        {registered ? (
+          <p class="mt-2 text-slate-600">
+            紛失に備え、別の認証器に予備を登録できます。予備のパスキーで暗号化したデータ鍵をこのブラウザに保存します。使えるパスキーや登録情報がなくなると復号できません。「パスキーとデータを削除」で全データと登録情報を削除し、対応するブラウザでは予備を含めパスキーの削除も依頼します。端末での削除はこのページでは確認できません。
+          </p>
+        ) : (
+          <details class="mt-2">
+            <summary class="cursor-pointer text-sky-800">パスキーやデータが残っている場合</summary>
+            <p class="mt-2 text-slate-600">{MANUAL_REMOVAL}</p>
+            <p class="mt-2 text-slate-600">
+              登録情報を失うと、以前のデータは復号できません。データだけが残っている場合はここで削除できます。
+            </p>
+            <button
+              type="button"
+              class="mt-2 py-1 text-red-800 underline disabled:opacity-50"
+              disabled={busy}
+              onClick={() => void run("reset")}
+            >
+              このサンプルの保存データを削除
+            </button>
+          </details>
+        )}
+      </section>
+    </main>
+  );
+}
+
+if (supported) {
+  refreshRegistration();
+  globalThis.addEventListener("storage", (event) => {
+    if (event.key === REGISTRATION || event.key === BACKUP || event.key === null) {
+      refreshRegistration();
+    }
+  });
+} else {
+  status.value =
+    "HTTPS または localhost で、WebAuthn、OPFS、Web Locks、SharedWorker に対応する新しいブラウザを使用してください。";
+}
+
+const root = document.querySelector("#app");
+if (root === null) {
+  throw new Error("root element is missing: selector=#app");
+}
+render(<EncryptionApp />, root);

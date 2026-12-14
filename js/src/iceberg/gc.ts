@@ -44,6 +44,7 @@ export async function gcOrphanFiles(
   directory: string,
   catalog: IcebergCatalog,
   catalogName: string,
+  encryption?: CryptoKey,
 ): Promise<OrphanGcResult | undefined> {
   let storage: OpfsStorage;
   try {
@@ -55,7 +56,7 @@ export async function gcOrphanFiles(
     throw error;
   }
   try {
-    await storage.bindIcebergCatalog(catalogName);
+    await storage.bindIcebergCatalog(catalogName, encryption);
     const tables = await catalog.listTables();
     const entries = await storage.list();
     const retired = await catalog.retiredFiles();
@@ -114,7 +115,12 @@ export async function gcOrphanFiles(
   }
 }
 
-/** カタログと OPFS の対応を照合してから、データをすべて破棄する */
+/**
+ * カタログと OPFS の対応を照合してから、データをすべて破棄する
+ *
+ * カタログが無い場合は作らない。古い版のカタログは開いた時点で更新され、照合に
+ * 失敗した場合は削除せずに残る。
+ */
 export async function destroyIcebergStorage(directory: string, catalogName: string): Promise<void> {
   await navigator.locks.request(
     catalogLockName(catalogName),
@@ -123,9 +129,16 @@ export async function destroyIcebergStorage(directory: string, catalogName: stri
       if (lock === null) {
         throw new Error(`iceberg catalog is in use: name=${catalogName}`);
       }
+      // カタログが無い場合は、ディレクトリだけを消す。ここでカタログを作ると、
+      // ディレクトリの削除に失敗したときに、空のカタログがその名前を占有してしまう
+      const databases = await indexedDB.databases();
+      if (!databases.some((database) => database.name === catalogName)) {
+        await OpfsStorage.destroy(directory, catalogName);
+        return;
+      }
       const catalog = await IcebergCatalog.open(catalogName);
       try {
-        await catalog.bindDirectory(directory);
+        await catalog.bindDirectory(directory, "destroy");
         await OpfsStorage.destroy(directory, catalogName);
       } finally {
         catalog.close();

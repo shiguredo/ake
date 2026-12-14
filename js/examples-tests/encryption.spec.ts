@@ -1,0 +1,255 @@
+// Chromium の CTAP2 認証器で WebAuthn の登録と本人確認を行う。
+// PRF の結果や暗号鍵はテスト側に取り出さず、再読み込み後も同じデータを読めることで確認する。
+
+import assert from "node:assert/strict";
+
+import type { CDPSession, Page } from "@playwright/test";
+
+import { test } from "../e2e-tests/fixtures.ts";
+
+/** テストごとに、ページのコンソールと例外の記録を集める */
+const recordsByPage = new WeakMap<Page, string[]>();
+
+test.beforeEach(({ page }) => {
+  const records: string[] = [];
+  page.on("console", (message) => {
+    records.push(`console.${message.type()}: ${message.text()}`);
+  });
+  page.on("pageerror", (error) => {
+    records.push(`pageerror: ${error.message}`);
+  });
+  recordsByPage.set(page, records);
+});
+
+/**
+ * 失敗したときに、画面の状態とコンソールの記録を CI のログへ残す。
+ * ブラウザだけで起きる問題は、この記録がないと原因を特定できない。
+ */
+test.afterEach(async ({ page }, testInfo) => {
+  if (testInfo.status === testInfo.expectedStatus) {
+    return;
+  }
+  const status = await page
+    .getByRole("status")
+    .textContent()
+    .catch(() => "(取得できません)");
+  process.stdout.write(
+    `--- 画面の状態\n${status}\n--- 記録\n${(recordsByPage.get(page) ?? []).join("\n")}\n`,
+  );
+});
+
+async function installAuthenticator(page: Page, hasPrf: boolean) {
+  const session = await page.context().newCDPSession(page);
+  await session.send("WebAuthn.enable");
+  const { authenticatorId } = await session.send("WebAuthn.addVirtualAuthenticator", {
+    options: {
+      protocol: "ctap2",
+      ctap2Version: "ctap2_1",
+      transport: "internal",
+      hasResidentKey: true,
+      hasUserVerification: true,
+      isUserVerified: true,
+      hasPrf,
+    },
+  });
+  return { session, authenticatorId };
+}
+
+/** 画面からは確認できない認証器側の削除を、秘密鍵を取得せずに検証する。 */
+function waitForDeletion(session: CDPSession): Promise<void> {
+  const { promise, resolve } = Promise.withResolvers<void>();
+  session.once("WebAuthn.credentialDeleted", () => {
+    resolve();
+  });
+  return promise;
+}
+
+/** 表示だけでなく、保存先にある Parquet ファイルの先頭を直接確認する。 */
+function storedHeaders(page: Page): Promise<string[]> {
+  return page.evaluate(async () => {
+    const found: string[] = [];
+    async function collect(directory: FileSystemDirectoryHandle): Promise<void> {
+      for await (const [name, handle] of directory.entries()) {
+        if (handle.kind === "directory") {
+          await collect(handle);
+        } else if (name.endsWith(".parquet")) {
+          // 保存先は受付時刻だけで分ける。void では保持期限が効かず、値で分けると処理時間が漏れる。
+          if (!/^\d+$/u.test(directory.name) || Number(directory.name) % 3_600_000 !== 0) {
+            throw new Error("受付時刻のパーティションではありません");
+          }
+          const file = await handle.getFile();
+          found.push(await file.slice(0, 4).text());
+        }
+      }
+    }
+    const origin = await navigator.storage.getDirectory();
+    for await (const [name, handle] of origin.entries()) {
+      if (name === "ake-example-encryption" && handle.kind === "directory") {
+        await collect(handle);
+      }
+    }
+    return found;
+  });
+}
+
+/** Ake、read_parquet、iceberg_scan はそれぞれ個別に集計する。 */
+async function checkTotals(page: Page, batches: number): Promise<void> {
+  const status = page.getByRole("status");
+  await status.filter({ hasText: /集計が完了|失敗/u }).waitFor();
+  assert.match((await status.textContent()) ?? "", /集計が完了/u);
+  // Iceberg 経由の読み取りでも、ファイルを復号するための鍵名を指定している。
+  const sql = (await page.locator("pre code").textContent()) ?? "";
+  assert.match(sql, /iceberg_scan\(/u);
+  assert.match(sql, /encryption_config = \{footer_key: 'demo'\}/u);
+  const results = page.getByRole("table", { name: "処理時間の集計" });
+  const totals = [`${3 * batches} 件`, `${42 * batches} ms`];
+  assert.deepEqual(await results.getByRole("cell").allTextContents(), [
+    ...totals,
+    ...totals,
+    ...totals,
+  ]);
+  assert.deepEqual(
+    await storedHeaders(page),
+    Array.from({ length: batches }, () => "PARE"),
+  );
+}
+
+test("パスキーで暗号化した Parquet を再読み込み後も Iceberg 拡張で集計し、追記できる", async ({
+  page,
+}) => {
+  const { session } = await installAuthenticator(page, true);
+  await page.goto("/index.html");
+  await page.getByRole("link", { name: "Parquet の暗号化を試す" }).click();
+  await page.waitForURL("**/encryption/");
+  const append = page.getByRole("button", { name: "3 件を追記して集計" });
+  const read = page.getByRole("button", { name: "保存済みのデータを集計" });
+  assert.ok(await append.isDisabled());
+  await page.getByRole("button", { name: "パスキーを登録" }).click();
+  // 登録が終わるまで、ほかの操作は受け付けない。完了の表示を待ってから次へ進む
+  await page.getByRole("status").filter({ hasText: "パスキーを登録しました" }).waitFor();
+  // 追記する前の集計では、空のファイルを作らない。
+  await read.click();
+  await page.getByRole("status").filter({ hasText: "保存済みのデータはありません" }).waitFor();
+  assert.deepEqual(await storedHeaders(page), []);
+  await append.click();
+  await checkTotals(page, 1);
+
+  // 鍵がメモリに残っていない状態から、再度本人確認をして同じストアを開く。
+  await page.reload();
+  await read.click();
+  await checkTotals(page, 1);
+  await append.click();
+  await checkTotals(page, 2);
+
+  // 誤って押しても、確認を取り消せば登録と保存データは残る。
+  const remove = page.getByRole("button", { name: "パスキーとデータを削除" });
+  page.once("dialog", (dialog) => {
+    void dialog.dismiss();
+  });
+  await remove.click();
+  assert.ok(await read.isEnabled());
+  assert.deepEqual(await storedHeaders(page), ["PARE", "PARE"]);
+
+  // 削除通知は端末での処理を保証しない。ここでは通知に従う Chromium の認証器を使う。
+  const deleted = waitForDeletion(session);
+  page.once("dialog", (dialog) => {
+    void dialog.accept();
+  });
+  await remove.click();
+  await page.getByRole("status").filter({ hasText: "パスキーの削除を依頼しました" }).waitFor();
+  await deleted;
+  assert.deepEqual(await storedHeaders(page), []);
+  await page.reload();
+  assert.ok(await read.isDisabled());
+  // 登録情報がなくなった後も、管理画面で探すホスト名と登録名を確認できる。
+  const help = page.locator("details");
+  await help.locator("summary").click();
+  const { hostname } = new URL(page.url());
+  const guidance = help.getByText("Ake Parquet").filter({ hasText: hostname });
+  assert.ok(await guidance.isVisible());
+  await page.getByRole("button", { name: "パスキーを登録" }).click();
+  await remove.waitFor();
+  await page.getByRole("status").filter({ hasText: "パスキーを登録しました" }).waitFor();
+  assert.ok(await read.isEnabled());
+});
+
+test("事前に予備を登録すると、元のパスキーを失っても同じストアを集計して追記できる", async ({
+  page,
+}) => {
+  const { session, authenticatorId } = await installAuthenticator(page, true);
+  await page.goto("/encryption/");
+  await page.getByRole("button", { name: "パスキーを登録" }).click();
+  const append = page.getByRole("button", { name: "3 件を追記して集計" });
+  // 登録が終わるまで、ほかの操作は受け付けない。完了の表示を待ってから次へ進む
+  await page.getByRole("status").filter({ hasText: "パスキーを登録しました" }).waitFor();
+  await append.click();
+  await checkTotals(page, 1);
+  await page.getByRole("button", { name: "予備を登録" }).click();
+  const useBackup = page.getByRole("checkbox", { name: "予備のパスキーを使う" });
+  await useBackup.waitFor();
+  assert.ok(!(await useBackup.isChecked()));
+
+  // 秘密鍵を含む資格情報の一覧は取得せず、登録時の公開 ID だけで元のパスキーを削除する。
+  const credentialId = await page.evaluate(() => {
+    const saved: unknown = JSON.parse(
+      localStorage.getItem("ake-example-encryption:passkey") ?? "null",
+    );
+    if (
+      typeof saved !== "object" ||
+      saved === null ||
+      !("id" in saved) ||
+      typeof saved.id !== "string"
+    ) {
+      throw new Error("元のパスキーの登録情報がありません");
+    }
+    return Uint8Array.fromBase64(saved.id, { alphabet: "base64url" }).toBase64();
+  });
+  await session.send("WebAuthn.removeCredential", { authenticatorId, credentialId });
+  await page.reload();
+  await useBackup.check();
+  await page.getByRole("button", { name: "保存済みのデータを集計" }).click();
+  await checkTotals(page, 1);
+  await append.click();
+  await checkTotals(page, 2);
+
+  // 初期化で予備の登録情報も消し、認証器にも登録解除を通知する。
+  const deleted = waitForDeletion(session);
+  page.once("dialog", (dialog) => {
+    void dialog.accept();
+  });
+  await page.getByRole("button", { name: "パスキーとデータを削除" }).click();
+  await deleted;
+  await page.reload();
+  assert.ok(await useBackup.isHidden());
+  assert.ok(await append.isDisabled());
+  assert.deepEqual(await storedHeaders(page), []);
+});
+
+test("登録情報が壊れていても初期化でき、手動での削除手順が表示される", async ({ page }) => {
+  await page.goto("/encryption/");
+  // 資格情報 ID を読めない場合に、削除を依頼したと誤って表示しない。
+  await page.evaluate(() => {
+    localStorage.setItem("ake-example-encryption:passkey", "{");
+  });
+  await page.reload();
+  page.once("dialog", (dialog) => {
+    void dialog.accept();
+  });
+  await page.getByRole("button", { name: "パスキーとデータを削除" }).click();
+  const status = page.getByRole("status").filter({ hasText: "削除は依頼できませんでした" });
+  await status.waitFor();
+  assert.match((await status.textContent()) ?? "", /パスキーの管理画面/u);
+  await page.reload();
+  assert.ok(await page.getByRole("button", { name: "パスキーを登録" }).isEnabled());
+});
+
+test("PRF 非対応の場合は作成直後のパスキーを削除し、保存を有効にしない", async ({ page }) => {
+  const { session } = await installAuthenticator(page, false);
+  await page.goto("/encryption/");
+  const deleted = waitForDeletion(session);
+  await page.getByRole("button", { name: "パスキーを登録" }).click();
+  await page.getByRole("status").filter({ hasText: "PRF に対応していません" }).waitFor();
+  await deleted;
+  assert.ok(await page.getByRole("button", { name: "3 件を追記して集計" }).isDisabled());
+  assert.deepEqual(await storedHeaders(page), []);
+});

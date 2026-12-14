@@ -4,9 +4,9 @@
 // いないため、ここでは `@shiguredo/ake` の Store と、読み取り専用の
 // Parquet API だけを使う。
 
-import { Store } from "@shiguredo/ake";
+import { Store, StoreEncryptionError } from "@shiguredo/ake";
 import type { SegmentInfo } from "@shiguredo/ake";
-import { readParquetFooter } from "@shiguredo/ake/api";
+import { buildIcebergTable, readParquetFooter } from "@shiguredo/ake/api";
 
 import { SAMPLE_SCHEMA, sampleRow } from "./sample.ts";
 
@@ -37,6 +37,10 @@ export interface PublicFooter {
 export interface PublicAkeTestApi {
   /** Store を開く */
   readonly openStore: (options: Parameters<typeof Store.open>[0]) => Promise<void>;
+  /** 公開済みの全テーブルを新しい鍵で複製する */
+  readonly copyEncrypted: typeof Store.copyEncrypted;
+  /** 低レベル API の結果と保存した暗号文の対応を調べる */
+  readonly checkEncryptedExport: (directory: string) => Promise<boolean>;
   /** 行を追加する */
   readonly appendRows: (start: number, count: number) => Promise<void>;
   /** 追加した行を確定する */
@@ -49,6 +53,8 @@ export interface PublicAkeTestApi {
   readonly scopedSegmentCount: () => Promise<number>;
   /** 公開されているセグメントを返す */
   readonly segments: () => Promise<readonly PublicSegment[]>;
+  /** 復号せずに読み取ったファイルを、セグメントのパスごとに返す */
+  readonly storedFiles: () => Promise<Map<string, Uint8Array>>;
   /** 現在の版の metadata を返す */
   readonly metadata: () => Promise<PublicMetadata>;
   /** 登録しているテーブルをコンパクションする */
@@ -59,6 +65,8 @@ export interface PublicAkeTestApi {
   readonly close: () => Promise<void>;
   /** ディレクトリを破棄する */
   readonly destroy: (directory: string) => Promise<void>;
+  /** 鍵に関する失敗かどうかを判定する */
+  readonly isEncryptionError: (error: unknown) => boolean;
 }
 
 declare global {
@@ -88,6 +96,34 @@ async function segmentsOf(): Promise<readonly SegmentInfo[]> {
 }
 
 const api: PublicAkeTestApi = {
+  copyEncrypted: (source, destination) => Store.copyEncrypted(source, destination),
+
+  async checkEncryptedExport(directory) {
+    const opened = requireStore();
+    const build = (decrypt: boolean) =>
+      opened.withSnapshot(
+        (snapshot) =>
+          buildIcebergTable({ directory, table: TABLE, schema: SAMPLE_SCHEMA, snapshot }),
+        { decrypt },
+      );
+    const { dataFiles } = await build(false);
+    const [file] = dataFiles;
+    if (
+      file === undefined ||
+      file.sizeInBytes !== BigInt(file.file.size) ||
+      file.statistics !== undefined ||
+      file.splitOffsets.length > 0
+    ) {
+      return false;
+    }
+    try {
+      await build(true);
+    } catch (error) {
+      return error instanceof TypeError;
+    }
+    return false;
+  },
+
   async openStore(options): Promise<void> {
     if (store !== undefined) {
       throw new Error("store is already open");
@@ -128,6 +164,18 @@ const api: PublicAkeTestApi = {
       partitionStartMs: String(segment.partitionStartMs),
       rows: String(segment.rows ?? 0n),
     }));
+  },
+
+  storedFiles(): Promise<Map<string, Uint8Array>> {
+    // スナップショットを閉じた後でも比較できるように、File ではなく内容を保持する。
+    return requireStore().withSnapshot(async (snapshot) => {
+      const files = new Map<string, Uint8Array>();
+      for (const segment of snapshot.segments) {
+        const file = await snapshot.getFile(segment);
+        files.set(segment.path, new Uint8Array(await file.arrayBuffer()));
+      }
+      return files;
+    });
   },
 
   async metadata(): Promise<PublicMetadata> {
@@ -203,6 +251,10 @@ const api: PublicAkeTestApi = {
       throw new Error("store is open");
     }
     await Store.destroy(directory);
+  },
+
+  isEncryptionError(error): boolean {
+    return error instanceof StoreEncryptionError;
   },
 };
 

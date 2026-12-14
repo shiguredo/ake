@@ -10,7 +10,11 @@
 
 // 拒否の理由をタブへ伝えるため、エラーの種類ごとにクラスを持つ
 // oxlint-disable max-classes-per-file
+// ストアの起動、エンジン、ストレージ、Iceberg の設定を 1 か所で受け持つため、依存が多くなる
+// oxlint-disable import/max-dependencies
 
+import { importEncryptionKey } from "./encryption/aes_gcm.ts";
+import { StoreEncryptionError } from "./encryption/errors.ts";
 import { EngineRunner } from "./engine.ts";
 import { snapshotLockName } from "./lock.ts";
 import {
@@ -182,6 +186,7 @@ function reportStorageError(
 async function start(
   request: OpenRequest,
   retention: RetentionOptions | undefined,
+  encryption: CryptoKey | undefined,
 ): Promise<OpenStore> {
   const response = await fetch(request.wasmUrl);
   if (!response.ok) {
@@ -194,18 +199,18 @@ async function start(
   // ディレクトリが Iceberg のどのカタログのものかを、ストアの排他を保持している間に確かめる。
   // カタログごとの GC は、この排他を取れなかったときに何もしないため、ここで束縛して
   // おかないと、GC とワーカーの起動の間に別のカタログが同じディレクトリを扱い得る
-  if (request.icebergCatalogName !== undefined) {
+  try {
+    await (request.icebergCatalogName === undefined
+      ? storage.bindEncryption(encryption)
+      : storage.bindIcebergCatalog(request.icebergCatalogName, encryption));
+  } catch (error) {
+    // エンジンを起動する前に失敗した場合は、ストアの排他を解放して、開き直せるようにする
     try {
-      await storage.bindIcebergCatalog(request.icebergCatalogName);
-    } catch (error) {
-      // エンジンを起動する前に失敗した場合は、ストアの排他を解放して、開き直せるようにする
-      try {
-        await storage.close();
-      } catch {
-        // 排他の解放も失敗した場合は、ディレクトリを開けなかった原因を報告する
-      }
-      throw error;
+      await storage.close();
+    } catch {
+      // 排他の解放も失敗した場合は、ディレクトリを開けなかった原因を報告する
     }
+    throw error;
   }
   const clients = new Map<MessagePort, Set<Promise<void>>>();
   // ファイルの削除は、スナップショットの読み取りロックと排他にする。読み取り中に
@@ -362,14 +367,19 @@ function bindIcebergSettings(current: OpenStore, request: OpenRequest): void {
  * ストアの排他は、エンジンが起動している間ずっとこのワーカーが保持しているため、この
  * 検査の間に別のカタログの GC が同じディレクトリを削除することはない。
  *
- * 一度確かめた後は、同じカタログの接続では読み直さない。
+ * 一度確かめた後は、同じカタログの接続では名前を読み直さない。鍵は接続ごとに照合する。
  */
-async function bindIcebergCatalog(current: OpenStore, request: OpenRequest): Promise<void> {
+async function bindIcebergCatalog(
+  current: OpenStore,
+  request: OpenRequest,
+  encryption: CryptoKey | undefined,
+): Promise<void> {
   const catalogName = request.icebergCatalogName;
   if (catalogName === undefined || current.icebergCatalogName === catalogName) {
+    await current.storage.bindEncryption(encryption);
     return;
   }
-  await current.storage.bindIcebergCatalog(catalogName);
+  await current.storage.bindIcebergCatalog(catalogName, encryption);
   current.icebergCatalogName = catalogName;
 }
 
@@ -421,10 +431,20 @@ async function open(port: MessagePort, request: OpenRequest): Promise<ResultValu
   if (store?.clients.has(port) === true) {
     throw new Error("store is already open in this tab");
   }
+  // WebKit は CryptoKey を共有ワーカーへ複製できないため、鍵のバイト列を受け取って
+  // ここで取り出せない鍵に変換する。受け取ったバイト列は、変換した後に消す
+  const bytes = request.encryption;
+  let encryption: CryptoKey | undefined;
+  try {
+    encryption = bytes === undefined ? undefined : await importEncryptionKey(bytes);
+  } finally {
+    // 変換に失敗した場合も、ワーカーに複製された鍵のバイト列を残さない
+    bytes?.fill(0);
+  }
   // 入力はメイン側で正規化済み。false と省略は、合流の可否を判断するまで区別する
   const retention = request.retention === false ? undefined : request.retention;
   if (store === undefined) {
-    store = await start(request, retention);
+    store = await start(request, retention, encryption);
   } else {
     ensureSameOptions(store, request);
     // 受け付けない接続の設定を残さないよう、リテンションの不一致は Iceberg の束縛より先に
@@ -438,7 +458,7 @@ async function open(port: MessagePort, request: OpenRequest): Promise<ResultValu
     }
     // 生の接続として先に起動した場合も、Iceberg の接続が合流する前にディレクトリの
     // 所属を確かめる。確かめられない場合は、この接続を受け付けない
-    await bindIcebergCatalog(store, request);
+    await bindIcebergCatalog(store, request, encryption);
     bindIcebergSettings(store, request);
   }
   store.clients.set(port, new Set());
@@ -787,7 +807,16 @@ function handle(
       };
     }
     case "snapshot": {
-      return { kind: "snapshot", segments: openStore(port).runner.segments() };
+      const current = openStore(port);
+      // この起動中に作ったセグメントは、エンジンが知る平文の長さから保存時の長さに直す。
+      const segments = current.runner.segments();
+      for (const [index, segment] of segments.entries()) {
+        const bytes = current.storage.encryptedSize(segment.path);
+        if (bytes !== undefined) {
+          segments[index] = { ...segment, bytes };
+        }
+      }
+      return { kind: "snapshot", segments };
     }
     case "advanceClock": {
       return advanceClock(openStore(port), request);
@@ -798,7 +827,7 @@ function handle(
 /** ストアを開き直して別の世代から読まないよう、取得の前後で所有者を確認する */
 async function getFile(port: MessagePort, request: GetFileRequest): Promise<ResultValue> {
   const current = openStore(port);
-  const file = await current.storage.getFile(request.path);
+  const file = await current.storage.getFile(request.path, request.decrypt);
   if (openStore(port) !== current) {
     throw new Error("store was closed while opening a segment");
   }
@@ -927,6 +956,8 @@ function respondError(port: MessagePort, id: number, error: unknown): void {
     respond(port, { type: "error", id, message, code: "partitionSpecMismatch" });
   } else if (error instanceof TableKindMismatchRequestError) {
     respond(port, { type: "error", id, message, code: "tableKindMismatch" });
+  } else if (error instanceof StoreEncryptionError) {
+    respond(port, { type: "error", id, message, code: "encryption" });
   } else {
     respond(port, { type: "error", id, message });
   }

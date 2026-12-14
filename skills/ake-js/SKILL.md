@@ -123,6 +123,7 @@ import {
   SchemaMismatchError,
   SnapshotOpenError,
   TableKindMismatchError,
+  StoreEncryptionError,
   UnsupportedFormatError,
   UnpublishedSegmentsError,
   isStoreRetentionConflictError,
@@ -160,12 +161,13 @@ import type {
 
 | API | 内容 |
 | --- | --- |
-| `Store.open(options)` | ストアを開く。必須なのは保存先のディレクトリ名だけ。必要に応じてリテンションとコンパクションを設定する |
+| `Store.open(options)` | ストアを開く。保存先を `directory` で指定する。必要に応じて暗号化、リテンション、コンパクションを設定する |
+| `Store.copyEncrypted(source, destination)` | 平文または暗号化済みのストアの最新版を、新しい鍵で別のストアに複製する |
 | `store.retention` | 既定値を補ったデータの保持設定 |
 | `store.startupExpiryCandidates` | ワーカーの起動時刻を基準に、最新のスナップショットで期限切れに見えるデータを集計した結果。パーティション数 `partitions`、ファイル数 `segments`、合計バイト数 `bytes` (`bigint`) を持つ |
 | `store.compaction` | 既定値を補ったコンパクションの設定 |
 | `store.unsupportedOptions` | サポート対象外の内部設定。通常は変更しない |
-| `Store.destroy(directory, catalogName?)` | OPFS のディレクトリと IndexedDB のカタログを削除する。開いているストアがあるとリジェクトする |
+| `Store.destroy(directory)` | OPFS のディレクトリと IndexedDB のカタログを削除する。開いているストアがあるとリジェクトする。カタログとディレクトリの対応が合わない場合は、何も削除せずに失敗する |
 | `Store.storageStatus()` | ストレージが永続化されているかどうかと、容量の見積もりを返す。ストアを開いていなくても呼べる |
 | `store.openTable(name, schema, options?)` | スカラーカラムのテーブルを開く。`options` でパーティション (`partition`)、保持期間 (`retention`)、追加カラムの既定値 (`defaults`) を指定できる |
 | `store.openJsonTable(name, schema, options?)` | JSON のテキストを行として取り込むテーブルを開く。`options` で時間単位のパーティション (`partition`) と保持期間 (`retention`) を指定できる |
@@ -173,8 +175,8 @@ import type {
 | `store.commit()` | 自動コミットを待たずに、それまでに追加した行を公開する。期限切れの判定とファイルの回収も行う |
 | `store.compact()` | 登録したテーブルの小さなファイルをまとめ、カタログを新しいスナップショットに切り替える。結果は `CompactionResult` で返す |
 | `store.tables()` | カタログに登録されているテーブルの名前を返す |
-| `store.snapshot()` | 最新のスナップショットを取得する。`segments`、`records`、`getFile(segment)`、`getDeleteFile(deleteFile)`、`close()` を持つ。DuckDB-Wasm へ渡す場合など、Iceberg の構造を扱うときだけ使う |
-| `store.withSnapshot(operation)` | スナップショットを開いてコールバックへ渡し、終了時に必ず閉じる。コールバックが例外を投げても閉じる。`close()` の呼び忘れを避けたいときに使う |
+| `store.snapshot(options?)` | 最新のスナップショットを取得する。`segments`、`records`、`getFile(segment)`、`getDeleteFile(deleteFile)`、`close()` を持つ。DuckDB-Wasm へ渡す場合など、Iceberg の構造を扱うときだけ使う |
+| `store.withSnapshot(operation, options?)` | スナップショットを開いてコールバックへ渡し、終了時に必ず閉じる。コールバックが例外を投げても閉じる。`close()` の呼び忘れを避けたいときに使う |
 | `store.read(table, options?)` | 公開済みの行から削除済みの行を除き、配列で返す。スカラーカラムのテーブルでは `options.where` で絞り込める |
 | `store.readStream(table, options?)` | `read()` と同じ条件で 1 ファイルずつ読み込む。戻り値の `AsyncIterable` から 1 行ずつ取得できる |
 | `store.deleteWhere(table, predicate)` | 述語に一致する行を削除し、削除した行数を返す。スカラーカラムのテーブルと、JSON テーブルの型付きカラムを対象にする |
@@ -220,6 +222,16 @@ import type {
 - `partitionSpecId` はセグメントが使った partition spec の ID、`partitionName` はパーティションのディレクトリ名である。複数フィールドでは各要素を `.` で結合し、spec 1 以降は `v<specId>_` の接頭辞が付く
 - `partitionIsTime` は時間 transform を含むかどうかを表す。`partitionStartMs` は区間の開始時刻 (エポックミリ秒) で、時間 transform がなければ 0 になる
 - 単一の値 transform では `partitionIdentity` (`bigint`)、`partitionStringIdentity` (`string`)、`partitionBucket` (`number`)、`partitionVoid` (`true`)、`partitionNull` (`true`) のいずれかで値を確認できる
+
+## Parquet の暗号化 (試験的な機能)
+
+- `Store.open({ directory, encryption: key })` で、全カラムと Footer を AES-256-GCM で暗号化する。`key` は安全な乱数から作った 32 バイトの `Uint8Array` である。Ake は鍵を保存しない。開くたびに同じ鍵を渡す。鍵をログや平文のストレージに残さない。鍵を失う前に、アプリケーションで復旧手段を用意する
+- Iceberg のメタデータと削除ベクターは平文である。テーブル名、スキーマ、パーティション値、行数、ファイルサイズは隠せない。機密情報を `identity` のパーティション値に使わない。カラム統計をカタログに保存しないため、その統計を使って `where` の条件に合わないファイルを読み飛ばすことはできない
+- `read()`、`readStream()`、`deleteWhere()` は自動で復号する。`snapshot()` の `getFile()` は保存した暗号文を返す。`snapshot({ decrypt: true })` または `withSnapshot(operation, { decrypt: true })` では復号した `File` を返すが、`segment.bytes` は暗号文のサイズのままである。どちらでも `getFile()` は削除ベクターを適用しない
+- 鍵の省略、鍵の不一致、検証値の破損、平文の `.parquet` があるストアへの後付けは `StoreEncryptionError` で失敗する
+- 書き込みは、ローグループが届くたびにページを暗号化して保存する。セグメント全体をメモリに保持しない。復号は 1 ファイル単位で行う
+- 平文のストアを暗号化したり、鍵を更新したりするときは、全タブで書き込みを止め、スナップショットを閉じて `commit()` と `close()` の完了を待つ。`await Store.copyEncrypted({ directory: "logs" }, { directory: "logs_v2", encryption: newKey })` で未使用の名前に複製する。移行元も暗号化済みなら第 1 引数にも `encryption: currentKey` を指定する
+- 複製するのは全テーブルの公開済みの最新版である。スキーマ、パーティションの履歴、行 ID、削除位置、テーブルごとの保持期間は引き継ぐが、過去のスナップショットと未公開の変更は複製しない。ストア全体の設定は改めて指定する。元のストアは残る。新しい鍵でデータを確認してから保存先を切り替える。既存の移行先を指定しても失敗するので、失敗時に無条件で `Store.destroy()` を呼ばない。移行元のカタログが古い版の Ake で作られていた場合は失敗するので、`Store.open()` で 1 回開いて更新し (暗号化したストアなら現在の鍵を渡す)、`close()` してから移行し直す
 
 ## 名前の制約
 
@@ -471,9 +483,11 @@ JSON のテキスト 1 件が 1 行になります。型付きのカラムへ写
 
 低レベル `Store`、エンジン、OPFS、IndexedDB のカタログを直接操作する API は公開していない。これらは Store の可視性、リテンション、コンパクションの前提を壊し得るためである。通常の読み書きは `@shiguredo/ake` の `Store` を使う。
 
-`buildIcebergTable` などの `options.snapshot` には `store.snapshot()` の戻り値を渡せる。複数の spec がある場合は `partitions` に ID 順の履歴を、`defaultSpecId` に現在の ID を指定する。`defaultSpecId` を省略すると履歴の最後の spec が使われる。削除ベクターの情報は `deleteFiles` で渡す。`IcebergCatalog` や `openCatalog` は内部実装である。
+`buildIcebergTable` などの `options.snapshot` には `store.snapshot()` の戻り値を渡せる。複数の spec がある場合は `partitions` に ID 順の履歴を、`defaultSpecId` に現在の ID を指定する。`defaultSpecId` を省略すると履歴の最後の spec が使われる。削除ベクターの情報は `deleteFiles` で渡す。暗号化したストアの復号済みスナップショットは `TypeError` になる。一方、`readParquetColumns` などの Parquet 読み取り関数は暗号文を直接読めないので、`decrypt: true` で復号した `File` を渡す。`IcebergCatalog` や `openCatalog` は内部実装である。
 
 ## DuckDB-Wasm の Iceberg 拡張を利用する
+
+以下は平文の例である。暗号化した Parquet をそのまま渡すときは、DuckDB に `PRAGMA add_parquet_key` で鍵を登録し、`iceberg_scan` に `encryption_config = {footer_key: '登録名'}` を渡す。鍵の値を SQL に直接埋め込まない。`count(*)` は鍵がなくても行数を返せる場合があるため、復号の確認にはカラムの値を使う。DuckDB v2.0.1 で `opfs://` を読む場合は、`LOAD iceberg` の後に `SET iceberg_enable_manifest_cache = false` を実行する。
 
 保存したデータは、Iceberg のテーブルとして DuckDB-Wasm で読めます。Iceberg のメタデータと manifest はバッファとして、Parquet のデータファイルはファイルとして登録し、Iceberg の拡張で問い合わせます。
 

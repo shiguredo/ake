@@ -1,6 +1,7 @@
 // oxlint-disable import/max-dependencies
 // ストアの公開 API を定義する。SharedWorker につなぎ、メッセージで操作を依頼する。
 
+import { StoreEncryptionError } from "./encryption/errors.ts";
 import { JsonTable, jsonColumnsOf, jsonShreddedKeysOf } from "./json.ts";
 import type { JsonSchema } from "./json.ts";
 import {
@@ -217,6 +218,8 @@ export interface StoreOptions {
  * 公開 API には出さない。E2E テストで公開 API にない設定を使うためにだけ使う。
  */
 export interface StoreInternalOptions {
+  /** 32 バイトの鍵。ワーカーが取り出せない鍵に変換する */
+  readonly encryption?: Uint8Array;
   readonly persist?: boolean;
   readonly compression?: Compression;
   readonly statistics?: boolean;
@@ -632,6 +635,7 @@ export class Store {
         keepSupersededSegments: internal.keepSupersededSegments ?? false,
         icebergSettings: internal.icebergSettings,
         icebergCatalogName: internal.icebergCatalogName,
+        encryption: internal.encryption,
         // ワーカーは自分のスクリプトの場所しか知らないため、絶対 URL にして渡す
         wasmUrl: new URL(wasmUrl, import.meta.url).href,
         tickIntervalMs: internal.tickIntervalMs ?? SECOND_MS,
@@ -1316,8 +1320,8 @@ export class Store {
   }
 
   /** 確定済みのセグメントの一覧を取得する */
-  snapshot(): Promise<Snapshot> {
-    return this.#snapshot(true);
+  snapshot(decrypt = false): Promise<Snapshot> {
+    return this.#snapshot(true, decrypt);
   }
 
   /**
@@ -1326,11 +1330,11 @@ export class Store {
    * @internal カタログの切り替え中に、既に保持している読み取りリースの範囲で使う
    */
   snapshotWithoutLease(): Promise<Snapshot> {
-    return this.#snapshot(false);
+    return this.#snapshot(false, false);
   }
 
   /** 確定済みのセグメントの一覧を取得する。lease が true の場合は読み取りロックを取る */
-  async #snapshot(lease: boolean): Promise<Snapshot> {
+  async #snapshot(lease: boolean, decrypt: boolean): Promise<Snapshot> {
     this.#ensureOpen();
     // 一覧を取得する前に読み取りロックを取る。取得中にコンパクションがファイルを
     // 削除しないようにするためである
@@ -1396,7 +1400,7 @@ export class Store {
             throw new Error(`unknown segment: id=${JSON.stringify(segment.id)}`);
           }
           // ディレクトリ名を再解決せず、元のストアを所有するワーカーに取得を依頼する
-          const reply = await this.#request({ type: "getFile", path });
+          const reply = await this.#request({ type: "getFile", path, decrypt });
           ensureOpen();
           if (reply.kind !== "file") {
             throw new Error(`unexpected response: expected file, actual=${reply.kind}`);
@@ -1595,6 +1599,8 @@ export class Store {
       pending.reject(partitionSpecMismatchError(response.message));
     } else if (response.code === "tableKindMismatch") {
       pending.reject(storeTableKindMismatchError(response.message));
+    } else if (response.code === "encryption") {
+      pending.reject(new StoreEncryptionError(response.message));
     } else {
       pending.reject(new Error(response.message));
     }

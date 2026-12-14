@@ -13,6 +13,8 @@ import { isInputOf, isSamePartition } from "./segments.ts";
 
 /** コンパクション後の削除ベクターを作る入力 */
 export interface CompactionDeleteInput {
+  /** 復旧したセグメントの Footer を読むための鍵 */
+  readonly encryption?: CryptoKey | undefined;
   /** ストアの OPFS 上のディレクトリ名 */
   readonly directory: string;
   /** テーブルの名前 */
@@ -46,19 +48,26 @@ async function mapDeletedPositions(
   previous: CatalogRecord,
   outputs: readonly SegmentInfo[],
   replaced: readonly SegmentInfo[],
+  encryption?: CryptoKey,
 ): Promise<Map<string, Set<string>>> {
   const deleted = await readDeletionPositions(directory, previous.deleteFiles ?? []);
+  const counts = new Map(
+    previous.dataFiles.map((file) => [file.relativePath, BigInt(file.recordCount)]),
+  );
   const affected = new Map<string, Set<string>>();
   for (const output of outputs) {
     const inputs = inputsOf(output, replaced);
     if (inputs.length === 0) {
       throw new Error(`compaction input is missing: output=${output.path}`);
     }
-    // 復旧で読み込んだセグメントは行数を持たない。0 として足すと位置がずれるため、
-    // Footer から実際の行数を読む
+    // 復旧したセグメントの行数はカタログから取る。記録がないときだけ Footer を読む。
     const inputCounts: bigint[] = [];
     for (const input of inputs) {
-      inputCounts.push(await recordCountOf(directory, input));
+      inputCounts.push(
+        input.rows ??
+          counts.get(input.path) ??
+          (await readRecordCountOf(directory, input, encryption)),
+      );
     }
     const inputRows = inputCounts.reduce((total, rows) => total + rows, 0n);
     if (inputRows !== (output.rows ?? 0n)) {
@@ -86,14 +95,6 @@ async function mapDeletedPositions(
   return affected;
 }
 
-/** セグメントの行数を返す。エンジンが行数を持たない場合は Footer から読む */
-function recordCountOf(directory: string, segment: SegmentInfo): Promise<bigint> | bigint {
-  if (segment.rows !== undefined) {
-    return segment.rows;
-  }
-  return readRecordCountOf(directory, segment);
-}
-
 /** コンパクションで置き換えた入力の削除ベクターを、出力向けに作り直す */
 export async function buildCompactionDeletionVectors(
   input: CompactionDeleteInput,
@@ -106,6 +107,7 @@ export async function buildCompactionDeletionVectors(
     input.previous,
     input.outputs,
     input.replaced,
+    input.encryption,
   );
   if (affected.size === 0) {
     return [];
