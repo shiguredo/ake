@@ -2066,6 +2066,23 @@ async function prepareCopySource(name: string) {
   return { source, destination, catalogName: `ake-${source.directory}` };
 }
 
+/** ディレクトリがあるかを返す */
+async function directoryExists(name: string): Promise<boolean> {
+  try {
+    const root = await navigator.storage.getDirectory();
+    await root.getDirectoryHandle(name, { create: false });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** カタログの版を返す。無ければ undefined */
+async function catalogVersionOf(name: string): Promise<number | undefined> {
+  const databases = await indexedDB.databases();
+  return databases.find((database) => database.name === name)?.version;
+}
+
 /** カタログを削除し、指定した版で作り直す。0 なら作らない */
 function replaceCatalog(catalogName: string, version: number): Promise<void> {
   const deleted = Promise.withResolvers<void>();
@@ -2107,7 +2124,15 @@ async function encryptedCopyCatalogErrors() {
       const olderError = await errorOfOperation(() =>
         IcebergStore.copyEncrypted(older.source, older.destination),
       );
-      return { missingError, olderError };
+      return {
+        missingError,
+        // 移行先には、ディレクトリもカタログも作られていない
+        destinationCreated: await directoryExists(missing.destination.directory),
+        destinationCatalog: await catalogVersionOf(`ake-${missing.destination.directory}`),
+        // 移行元のカタログは、中断した更新で版が上がっていない
+        olderVersion: await catalogVersionOf(older.catalogName),
+        olderError,
+      };
     } finally {
       older.source.encryption.fill(0);
       older.destination.encryption.fill(0);

@@ -2599,7 +2599,12 @@ test("移行元のカタログが無い場合と古い版の場合は、理由�
   await page.goto("/iceberg.html");
   const result = await page.evaluate(() => window.icebergExperiment.encryptedCopyCatalogErrors());
   assert.match(result.missingError, /iceberg catalog is missing/u);
+  // 移行先には、ディレクトリもカタログも作られない
+  assert.equal(result.destinationCreated, false);
+  assert.equal(result.destinationCatalog, undefined);
   assert.match(result.olderError, /created by an older Ake version: .*expected=4, actual=3/u);
+  // 中断した更新で移行元の版は上がらない
+  assert.equal(result.olderVersion, 3);
 });
 
 test("0 ファイルのテーブルのスキーマ拡張は、コンパクションの後も commit できる", async ({
