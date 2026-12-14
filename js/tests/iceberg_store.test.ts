@@ -111,15 +111,11 @@ test("通常は最新版だけを残し、内部では件数と期間で過去�
   }, RangeError);
 });
 
-test("サポート対象外のオプションは個別に既定値を上書きできる", () => {
-  // 1 つの設定だけを変えても、ほかの既定値と有効範囲は変わらない
+test("サポート対象外の設定はバックグラウンド処理の周期だけを含む", () => {
+  assert.deepEqual(normalizeUnsupportedOptions(), { backgroundTaskIntervalMs: 5000 });
+  // ブラウザのタイマーで表せる最大の周期まで指定できる
   assert.deepEqual(normalizeUnsupportedOptions({ backgroundTaskIntervalMs: 2_147_483_647 }), {
     backgroundTaskIntervalMs: 2_147_483_647,
-    autoCompactionMinFileCount: 12,
-  });
-  assert.deepEqual(normalizeUnsupportedOptions({ autoCompactionMinFileCount: 4_294_967_295 }), {
-    backgroundTaskIntervalMs: 5000,
-    autoCompactionMinFileCount: 4_294_967_295,
   });
 });
 
@@ -136,10 +132,10 @@ test("ブラウザのタイマーで表せないバックグラウンド処理�
 });
 
 test("サポート対象外のオプションを含め、設定名の間違いを見逃さない", async () => {
-  // 設定名が誤っているとき、黙って既定の周期や保持期間を使わない
+  // 正しい設定と一緒に渡された場合でも、誤った設定名を見逃さない
   const options = [
-    { unsupportedOptions: { backgroundTaskInterval: 60, autoCompactionMinFileCount: 10 } },
-    { compaction: { automatic: true, autoCompactionMinFileCount: 10 } },
+    { unsupportedOptions: { backgroundTaskIntervalMs: 100, backgroundTaskInterval: 60 } },
+    { compaction: { automatic: true, minFiles: 10 } },
     { retention: { maxAgeMs: 86_400_000, tableMaxAge: { events: 3_600_000 } } },
     { snapshotRetention: { minCount: 1 } },
     { dataExpiration: { maxAgeMs: 86_400_000 } },
@@ -151,15 +147,23 @@ test("サポート対象外のオプションを含め、設定名の間違い�
   }
 });
 
+test("自動コンパクションの下限をサポート対象外の設定に指定できない", async () => {
+  // 古い指定を無視して既定の 12 個で実行しないよう、型と実行時の両方で拒否する
+  const error = await rejectionOf({
+    directory: "ake",
+    // @ts-expect-error ファイル数はコンパクションの設定で指定する
+    unsupportedOptions: { autoCompactionMinFileCount: 8 },
+  });
+  assert.ok(error instanceof TypeError, `TypeError ではない: ${String(error)}`);
+  assert.match(error.message, /unsupportedOptions\.autoCompactionMinFileCount/u);
+});
+
 test("自動コンパクションの下限は 2 以上で、Wasm の u32 で表せる整数に限る", async () => {
   // 0 は無効化を意味しない。1 ファイルだけを書き直すこともない
-  for (const autoCompactionMinFileCount of [0, 1, 2.5, 2 ** 32]) {
-    const error = await rejectionOf({
-      directory: "ake",
-      unsupportedOptions: { autoCompactionMinFileCount },
-    });
+  for (const minFileCount of [0, 1, 2.5, Number.NaN, 2 ** 32]) {
+    const error = await rejectionOf({ directory: "ake", compaction: { minFileCount } });
     assert.ok(error instanceof RangeError, `RangeError ではない: ${String(error)}`);
-    assert.match(error.message, /unsupportedOptions\.autoCompactionMinFileCount/u);
+    assert.match(error.message, /compaction\.minFileCount/u);
   }
 });
 

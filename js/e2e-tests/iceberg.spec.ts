@@ -457,6 +457,16 @@ test("Iceberg の仮想 FS 読み取りを一通り検証する", async ({ page,
   // 既定ではデータを 30 日保持する
   assert.deepEqual(configDefaults.details["defaultExpiration"], { maxAgeMs: 30 * 24 * 3_600_000 });
   assert.deepEqual(configDefaults.details["customExpiration"], { maxAgeMs: 86_400_000 });
+  assert.deepEqual(configDefaults.details["defaultCompaction"], {
+    automatic: true,
+    minFileCount: 12,
+    targetFileSizeBytes: 64 * 1024 * 1024,
+  });
+  assert.deepEqual(configDefaults.details["customCompaction"], {
+    automatic: true,
+    minFileCount: 4_294_967_295,
+    targetFileSizeBytes: 64 * 1024 * 1024,
+  });
 
   const restartReclaim = scenarioOf(results, "restart_pending_reclaim");
   assertSucceeded(restartReclaim);

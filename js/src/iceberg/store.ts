@@ -118,7 +118,7 @@ import { hasSamePartitionRange, isInputOf, rangesOverlap } from "./segments.ts";
  * `retention` は、受け付け時刻で区切ったパーティションの保持期間。期限切れの
  * データを含む版を公開対象から外し、参照がなくなったファイルを稼働中に回収する。
  *
- * `compaction` は、ファイルをまとめる目標サイズと、自動実行の有無を決める。
+ * `compaction` は、自動実行の有無、ファイル数の下限、目標サイズを決める。
  */
 export interface IcebergStoreOptions extends Omit<StoreOptions, "retention"> {
   /**
@@ -130,7 +130,7 @@ export interface IcebergStoreOptions extends Omit<StoreOptions, "retention"> {
    */
   readonly retention?: RetentionOptions;
   /**
-   * 小さなデータファイルの統合。省略すると自動で 64 MiB を目安にまとめる。
+   * 小さなデータファイルの統合。既定では 12 個以上で自動実行し、目標サイズは 64 MiB。
    */
   readonly compaction?: CompactionOptions;
   /**
@@ -154,14 +154,18 @@ interface SnapshotRetentionOptions {
 export interface UnsupportedOptions {
   /** 自動コミット、期限切れ処理、ファイル回収、自動コンパクションの共通周期 (ミリ秒)。既定は 5000。変更はサポート対象外 */
   readonly backgroundTaskIntervalMs?: number;
-  /** 同一パーティションでまとめられるファイル数の下限。既定は 12。変更はサポート対象外。手動の compact() には影響しない */
-  readonly autoCompactionMinFileCount?: number;
 }
 
 /** コンパクションの設定 */
 export interface CompactionOptions {
   /** 自動コンパクションを行うか。既定は true。false にしても手動の compact() は使える */
   readonly automatic?: boolean;
+  /**
+   * 同じパーティションで自動的にまとめるファイル数の下限
+   *
+   * 2 以上 4,294,967,295 以下の整数。既定は 12。手動の compact() は常に 2 個からまとめる。
+   */
+  readonly minFileCount?: number;
   /**
    * コンパクション後のファイルサイズの目安 (バイト)
    *
@@ -384,19 +388,13 @@ export function normalizeSnapshotRetention(
   return { minCount, maxAgeMs };
 }
 
-/** サポート対象外の設定でも、タイマーや Wasm に渡す値の範囲は検証する */
+/** サポート対象外の設定でも、タイマーに渡す値の範囲は検証する */
 export function normalizeUnsupportedOptions(
   options: UnsupportedOptions = {},
 ): Required<UnsupportedOptions> {
-  validateOptions("unsupportedOptions", options, [
-    "backgroundTaskIntervalMs",
-    "autoCompactionMinFileCount",
-  ]);
-  const {
-    backgroundTaskIntervalMs = DEFAULT_BACKGROUND_TASK_INTERVAL_MS,
-    autoCompactionMinFileCount = DEFAULT_AUTO_COMPACTION_MIN_FILE_COUNT,
-  } = options;
-  // setInterval の遅延は符号付き 32 bit、Wasm に渡す個数は符号なし 32 bit である
+  validateOptions("unsupportedOptions", options, ["backgroundTaskIntervalMs"]);
+  const { backgroundTaskIntervalMs = DEFAULT_BACKGROUND_TASK_INTERVAL_MS } = options;
+  // setInterval の遅延は符号付き 32 bit である
   if (
     !Number.isInteger(backgroundTaskIntervalMs) ||
     backgroundTaskIntervalMs < 1 ||
@@ -406,27 +404,29 @@ export function normalizeUnsupportedOptions(
       "unsupportedOptions.backgroundTaskIntervalMs must be an integer between 1 and 2147483647",
     );
   }
-  if (
-    !Number.isInteger(autoCompactionMinFileCount) ||
-    autoCompactionMinFileCount < COMPACTION_MIN_FILE_COUNT ||
-    autoCompactionMinFileCount > 4_294_967_295
-  ) {
-    throw new RangeError(
-      `invalid unsupportedOptions.autoCompactionMinFileCount: expected an integer between ${COMPACTION_MIN_FILE_COUNT} and 4294967295, actual=${autoCompactionMinFileCount}`,
-    );
-  }
-  return {
-    backgroundTaskIntervalMs,
-    autoCompactionMinFileCount,
-  };
+  return { backgroundTaskIntervalMs };
 }
 
-/** 手動と自動で共通の目標サイズと、自動実行の有無を検証する */
+/** 自動実行の条件と、手動と自動で共通の目標サイズを検証する */
 function normalizeCompaction(compaction: CompactionOptions = {}): Required<CompactionOptions> {
-  validateOptions("compaction", compaction, ["automatic", "targetFileSizeBytes"]);
-  const { automatic = true, targetFileSizeBytes = DEFAULT_COMPACTION_TARGET_BYTES } = compaction;
+  validateOptions("compaction", compaction, ["automatic", "minFileCount", "targetFileSizeBytes"]);
+  const {
+    automatic = true,
+    minFileCount = DEFAULT_AUTO_COMPACTION_MIN_FILE_COUNT,
+    targetFileSizeBytes = DEFAULT_COMPACTION_TARGET_BYTES,
+  } = compaction;
   if (typeof automatic !== "boolean") {
     throw new TypeError("compaction.automatic must be a boolean");
+  }
+  // Wasm に渡すファイル数は符号なし 32 bit である
+  if (
+    !Number.isInteger(minFileCount) ||
+    minFileCount < COMPACTION_MIN_FILE_COUNT ||
+    minFileCount > 4_294_967_295
+  ) {
+    throw new RangeError(
+      `invalid compaction.minFileCount: expected an integer between ${COMPACTION_MIN_FILE_COUNT} and 4294967295, actual=${minFileCount}`,
+    );
   }
   if (
     !Number.isSafeInteger(targetFileSizeBytes) ||
@@ -437,7 +437,7 @@ function normalizeCompaction(compaction: CompactionOptions = {}): Required<Compa
       `compaction.targetFileSizeBytes must be between ${MIN_COMPACTION_TARGET_BYTES} and ${MAX_COMPACTION_TARGET_BYTES}`,
     );
   }
-  return { automatic, targetFileSizeBytes };
+  return { automatic, minFileCount, targetFileSizeBytes };
 }
 
 /**
@@ -571,6 +571,7 @@ async function retireFailedRewriteOutputs(
 interface BackgroundTaskSettings extends Required<UnsupportedOptions> {
   readonly autoCommit: boolean;
   readonly autoCompaction: boolean;
+  readonly autoCompactionMinFileCount: number;
 }
 
 /** 非公開の生成処理を、モジュール内の試験用入口から呼ぶ */
@@ -643,6 +644,7 @@ export class IcebergStore {
   readonly #catalogName: string;
   readonly #catalogLock: string;
   readonly #unsupportedOptions: Required<UnsupportedOptions>;
+  readonly #compaction: Required<CompactionOptions>;
   readonly #snapshotRetention: Required<SnapshotRetentionOptions> | false;
   readonly #retention: NormalizedRetentionOptions;
   /** 期限切れに見えるが、エンジンの起動時はまだ削除しないデータ */
@@ -650,6 +652,10 @@ export class IcebergStore {
   /** 既定値を補ったストア全体の保持設定 */
   get retention(): Required<RetentionOptions> {
     return { maxAgeMs: this.#retention.maxAgeMs };
+  }
+  /** 既定値を補ったコンパクションの設定 */
+  get compaction(): Required<CompactionOptions> {
+    return structuredClone(this.#compaction);
   }
   /** 既定値を補ったサポート対象外の設定 */
   get unsupportedOptions(): Required<UnsupportedOptions> {
@@ -703,6 +709,7 @@ export class IcebergStore {
     directory: string,
     catalogName: string,
     unsupportedOptions: Required<UnsupportedOptions>,
+    compaction: Required<CompactionOptions>,
     snapshotRetention: Required<SnapshotRetentionOptions> | false,
     retention: NormalizedRetentionOptions,
     startupExpiryCandidates: StartupExpiryCandidates,
@@ -713,6 +720,7 @@ export class IcebergStore {
     this.#catalogName = catalogName;
     this.#catalogLock = catalogLockName(catalogName);
     this.#unsupportedOptions = unsupportedOptions;
+    this.#compaction = compaction;
     this.#snapshotRetention = snapshotRetention;
     this.#retention = retention;
     this.startupExpiryCandidates = Object.freeze(startupExpiryCandidates);
@@ -750,6 +758,7 @@ export class IcebergStore {
     const snapshotRetention = normalizeSnapshotRetention(internal.snapshotRetention);
     const backgroundTasks: BackgroundTaskSettings = {
       ...unsupportedOptions,
+      autoCompactionMinFileCount: compaction.minFileCount,
       autoCommit: internal.autoCommit ?? true,
       autoCompaction: compaction.automatic,
     };
@@ -814,6 +823,7 @@ export class IcebergStore {
         options.directory,
         catalogName,
         unsupportedOptions,
+        compaction,
         snapshotRetention,
         retention,
         await startupExpiryCandidatesOf(catalog, store, retention.maxAgeMs, tableAges),

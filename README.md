@@ -172,15 +172,14 @@ await store.openTable(
 
 既定では、同じパーティションに小さなファイルが 12 個以上あると、自動で 1 つにまとめます。ファイルの目標サイズは 64 MiB です。
 
-次の例では、自動でまとめるファイル数の下限を 8 個、目標サイズを 32 MiB に変更します。**ファイル数の変更はサポート対象外です。**
+次の例では、自動でまとめるファイル数の下限を 8 個、目標サイズを 32 MiB に変更します。
 
 ```typescript
 import { Store } from "@shiguredo/ake";
 
 const store = await Store.open({
   directory: "ake",
-  compaction: { targetFileSizeBytes: 32 * 1024 * 1024 },
-  unsupportedOptions: { autoCompactionMinFileCount: 8 },
+  compaction: { minFileCount: 8, targetFileSizeBytes: 32 * 1024 * 1024 },
 });
 ```
 

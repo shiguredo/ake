@@ -2793,7 +2793,8 @@ async function maintenanceWithoutAutoCommitScenario(): Promise<Record<string, un
     directory,
     catalogName,
     autoCommit: false,
-    unsupportedOptions: { backgroundTaskIntervalMs: 100, autoCompactionMinFileCount: 3 },
+    compaction: { minFileCount: 3 },
+    unsupportedOptions: { backgroundTaskIntervalMs: 100 },
     // 時間の境界をまたいでファイルが別のパーティションに分かれないようにする
     initialWallOffsetMs: -(Date.now() % 3_600_000),
   });
@@ -3317,8 +3318,8 @@ async function manualCompactionScenario(): Promise<Record<string, unknown>> {
     directory,
     catalogName,
     initialWallOffsetMs: -(Date.now() % 3_600_000),
-    unsupportedOptions: { backgroundTaskIntervalMs: 100, autoCompactionMinFileCount: 2 },
-    compaction: { automatic: false, targetFileSizeBytes: 1024 * 1024 },
+    compaction: { automatic: false, minFileCount: 2, targetFileSizeBytes: 1024 * 1024 },
+    unsupportedOptions: { backgroundTaskIntervalMs: 100 },
   });
   try {
     const table = await store.openTable(BASIC_TABLE, BASIC_SCHEMA);
@@ -4044,8 +4045,10 @@ async function configDefaultsScenario(): Promise<Record<string, unknown>> {
   const defaultDirectory = newDirectory("config-defaults");
   const defaultStore = await PublicStore.open({ directory: defaultDirectory });
   let defaultExpiration: { readonly maxAgeMs: number };
+  let defaultCompaction: typeof defaultStore.compaction;
   try {
     defaultExpiration = defaultStore.retention;
+    defaultCompaction = defaultStore.compaction;
     if ("snapshotRetention" in defaultStore.unsupportedOptions) {
       throw new Error("履歴の保持設定が公開されている");
     }
@@ -4064,16 +4067,20 @@ async function configDefaultsScenario(): Promise<Record<string, unknown>> {
   const customStore = await PublicStore.open({
     directory: customDirectory,
     retention: { maxAgeMs: 86_400_000 },
+    // Wasm に渡せる最大のファイル数を指定しても、ほかの既定値は変わらない
+    compaction: { minFileCount: 4_294_967_295 },
   });
   let customExpiration: unknown;
+  let customCompaction: typeof customStore.compaction;
   try {
     await customStore.openTable(BASIC_TABLE, BASIC_SCHEMA, { retention: { maxAgeMs: 7_200_000 } });
     customExpiration = customStore.retention;
+    customCompaction = customStore.compaction;
   } finally {
     await customStore.close();
     await PublicStore.destroy(customDirectory);
   }
-  return { defaultExpiration, customExpiration };
+  return { defaultExpiration, customExpiration, defaultCompaction, customCompaction };
 }
 
 /** 物理削除が終わらずに閉じても、書き換えたファイルが再公開されないことを確かめる */

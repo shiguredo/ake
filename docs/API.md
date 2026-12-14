@@ -41,7 +41,7 @@ await store.close();
 | --- | --- | --- |
 | `directory` | `string` | なし (必須)。OPFS 直下のディレクトリ名 |
 | [`retention`](#リテンション) | `RetentionOptions` | データの保持期間は 30 日 |
-| [`compaction`](#コンパクション) | `CompactionOptions` | 自動実行、目標サイズは 64 MiB |
+| [`compaction`](#コンパクション) | `CompactionOptions` | 12 個以上で自動実行、目標サイズは 64 MiB |
 | [`unsupportedOptions`](#unsupportedoptions-サポート対象外) | `UnsupportedOptions` | 指定なし |
 
 ストア全体の設定は保存されないため、開くたびに指定する。同じディレクトリを開くタブは 1 つのエンジンを共有するため、内部設定も含めて同じ設定を使う。保持期間の省略と 30 日の明示は上限の扱いが異なるため、同時に使えない。ストア全体の設定を変えるときは、すべてのタブでストアを閉じてから開き直す。
@@ -70,14 +70,15 @@ await store.close();
 | 設定 | 既定値 | 説明 |
 | --- | --- | --- |
 | `automatic` | `true` | `false` で自動実行だけを止める |
+| `minFileCount` | `12` | 自動でまとめるファイル数の下限。2 以上 4,294,967,295 以下の整数。手動の `compact()` には影響しない |
 | `targetFileSizeBytes` | 64 MiB | 自動と手動に共通の目標サイズ。1 MiB 以上 128 MiB 以下の整数をバイトで指定する。追記時のファイルサイズの上限にも使う |
 
-自動実行のまま目標サイズを 32 MiB に変える例を示す。
+次の例では、自動でまとめるファイル数の下限を 8 個、目標サイズを 32 MiB に変更する。
 
 ```typescript
 const store = await Store.open({
   directory: "ake",
-  compaction: { targetFileSizeBytes: 32 * 1024 * 1024 },
+  compaction: { minFileCount: 8, targetFileSizeBytes: 32 * 1024 * 1024 },
 });
 ```
 
@@ -88,7 +89,6 @@ const store = await Store.open({
 | 設定 | 既定値 | 指定できる値と影響 |
 | --- | --- | --- |
 | `backgroundTaskIntervalMs` | `5000` | 1 以上 2,147,483,647 以下の整数 (ミリ秒)。自動コミット、期限切れの判定、ファイル回収、自動コンパクションの共通周期。短くすると処理の負荷が増え、長くすると公開や回収が遅れる |
-| `autoCompactionMinFileCount` | `12` | 2 以上 4,294,967,295 以下の整数。同じパーティションで一度にまとめられるファイル数の下限。小さくすると書き直しが増え、大きくすると小さなファイルが残りやすい。手動の `compact()` には影響しない |
 
 ### `Store`
 
@@ -107,6 +107,7 @@ const store = await Store.open({
 | `onStorageError` | ストレージの I/O に失敗したときに呼ばれる関数を設定する。`name`、`message`、`path` を受け取る。容量不足は `name` が `QuotaExceededError` になる |
 | `droppedRows` | 保存できずに捨てた行の数 |
 | `retention` | 既定値を補ったストア全体の保持設定。テーブルごとの設定は含まない |
+| `compaction` | 既定値を補ったコンパクションの設定 |
 | `unsupportedOptions` | 既定値を補ったサポート対象外の内部設定 |
 | `startupExpiryCandidates` | エンジンの起動時刻では期限切れに見えるが、猶予期間が過ぎるまで残す現行データの概要。`partitions`、`segments`、`bytes` を持つ |
 | `commit()` | 変更のあったテーブルを Iceberg のカタログへ公開する。通常は自動で公開されるため、明示的に公開する場合だけ呼ぶ。このストアの `snapshot()` を開いたまま呼ぶと、待たずに `SnapshotOpenError` でリジェクトする。公開に失敗したデータは同じセッションの次のコミットで再試行されるが、ストアを閉じたときや再起動したときの GC で削除されることがある |
