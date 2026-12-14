@@ -52,11 +52,7 @@ async function removeDemoDirectory(): Promise<void> {
 export async function runStringIdentityDemo(): Promise<readonly StringIdentityRow[]> {
   // 前回のデモが残したディレクトリがあれば、開き直す前に削除する
   await removeDemoDirectory();
-  const store = await Store.open({
-    directory: DEMO_DIRECTORY,
-    autoCommitIntervalMs: 0,
-    autoCompactMinSegments: 0,
-  });
+  const store = await Store.open({ directory: DEMO_DIRECTORY, compaction: { automatic: false } });
   try {
     const table = await store.table(
       DEMO_TABLE,

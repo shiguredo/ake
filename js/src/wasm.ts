@@ -920,11 +920,13 @@ export class AkeEngine {
   rewrite(
     tables?: readonly string[],
     lineage?: Readonly<Record<string, readonly [string, string]>>,
+    minSegments?: number,
   ): boolean {
     return call(() =>
       this.#engine.rewrite(
         tables === undefined ? undefined : [...tables],
         lineage === undefined ? undefined : JSON.stringify(lineage),
+        minSegments,
       ),
     );
   }

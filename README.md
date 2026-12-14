@@ -26,8 +26,8 @@ Ake (#CC543A) は、ブラウザで動作する [Apache Iceberg](https://iceberg
   - 複数のタブで同じデータを共有できる
   - 落ちても中途半端なファイルを残さない
 - リテンション
-  - 古いデータを自動で消せる
-  - 稼働中に消せるので、止めなくてよい
+  - ストア全体とテーブルごとにデータの保持期間を指定できる
+  - ストアを止めずに古いデータを削除し、空き容量を増やせる
 - コンパクション
   - ファイルが増えても読み取りが遅くならない
   - 削除した行があっても読み続けられる
@@ -40,7 +40,7 @@ Ake (#CC543A) は、ブラウザで動作する [Apache Iceberg](https://iceberg
   - [Row Lineage](https://iceberg.apache.org/spec/#row-lineage): 行を一意に追跡できる。コンパクションでも変わらない
   - [Snapshots](https://iceberg.apache.org/spec/#snapshots): 読み取り中に内容が変わらない
   - [Point in Time Reads (Time Travel)](https://iceberg.apache.org/spec/#point-in-time-reads-time-travel): 過去の状態を読める
-  - [Partition Specs](https://iceberg.apache.org/spec/#partition-specs): パーティション単位でリテンションできる
+  - [Partition Specs](https://iceberg.apache.org/spec/#partition-specs): パーティション単位で古いデータを削除できる
   - [Deletion Vectors](https://iceberg.apache.org/spec/#deletion-vectors): データファイルを書き換えずに消せる
   - [Manifests](https://iceberg.apache.org/spec/#manifests): 不要なファイルを読み飛ばせる
 - Apache Parquet
@@ -148,7 +148,7 @@ events.appendJson('{"time":"2026-12-01T09:00:00Z","message":"hello"}');
 
 ### リテンション
 
-ログを一定期間だけ保存する設定をリテンションと呼びます。次の例では、全体で 7 日、デバッグ用のテーブルだけ 1 日保存します。
+`retention` で、ログを保存する期間を指定できます。次の例では、全体を 7 日、デバッグ用のテーブルだけを 1 日に設定します。
 
 ```typescript
 import { Store } from "@shiguredo/ake";
@@ -162,13 +162,15 @@ const store = await Store.open({
 });
 ```
 
-期限は書き込みを受け付けたパーティションの終了時刻から数えます。期限を過ぎたパーティションは、ストアを開いたまま削除します。
+保持期間は、書き込みを受け付けたパーティションの終了時刻から数えます。`retention` を省略すると、経過時間ではデータを削除しません。
+
+期限切れのパーティションを削除すると、そのデータを含む過去のスナップショットも読めなくなります。Ake は読み取りが終わってから不要なファイルを OPFS から削除します。起動直後には削除の猶予があるため、期限と同時に空き容量が増えるとは限りません。詳しくは [リテンション仕様](docs/RETENTION.md) を参照してください。
 
 ### コンパクション
 
-小さなファイルがたまると、自動で 1 つのファイルにまとめます。明示的にまとめることもできます。
+同じパーティションで一度にまとめられるファイルが 12 個以上になると、自動で 1 つのファイルにまとめます。目標サイズは既定で 64 MiB です。元のファイルは、どの版からも参照されなくなり、読み取りが終わってから削除します。
 
-コンパクションは、小さなファイルをまとめて書き直します。置き換えたファイルは、読み取りが終わってから削除します。
+`compaction: { automatic: false }` で自動コンパクションだけを止められます。自動コミットと期限切れの処理は続きます。手動の `compact()` は 2 個からまとめられます。
 
 ```typescript
 // まとめられる範囲を 1 つ書き換える。まだまとめられるファイルがあれば、繰り返し呼ぶ

@@ -29,7 +29,7 @@ export class SnapshotVersionNotFoundError extends Error {
   }
 }
 
-/** 指定した時刻以前のスナップショットが、カタログに残っていない */
+/** 指定した時刻以前のスナップショットが、どの登録テーブルの snapshot-log にも残っていない */
 export class SnapshotAtNotFoundError extends Error {
   /** 指定した時刻 (エポックミリ秒) */
   readonly timestampMs: number;

@@ -459,7 +459,7 @@ export async function buildIcebergFromFields(
 }
 
 /** 現行版からパーティションを除き、Parquet を開かずに公開用の新しい版を作る */
-export async function buildDeleteSnapshot(
+export function buildDeleteSnapshot(
   record: CatalogRecord,
   removedPaths: ReadonlySet<string>,
   retained: readonly CatalogRecord[] = [],
@@ -467,8 +467,51 @@ export async function buildDeleteSnapshot(
   partitions?: readonly PartitionSpec[],
   defaultSpecId?: number,
 ): Promise<CatalogRecord> {
+  return buildMaintenanceSnapshot(
+    record,
+    "delete",
+    removedPaths,
+    retained,
+    partition,
+    partitions,
+    defaultSpecId,
+  );
+}
+
+/** 期限切れのデータが過去版だけに残っている場合、現行版の行を変えずに履歴を更新する */
+export function buildHistorySnapshot(
+  record: CatalogRecord,
+  retained: readonly CatalogRecord[],
+  partition?: PartitionSpec,
+  partitions?: readonly PartitionSpec[],
+  defaultSpecId?: number,
+): Promise<CatalogRecord> {
+  return buildMaintenanceSnapshot(
+    record,
+    "replace",
+    new Set(),
+    retained,
+    partition,
+    partitions,
+    defaultSpecId,
+  );
+}
+
+/** 既存の行 ID とスキーマを引き継ぎ、期限切れ処理後の manifest とメタデータを書き出す */
+async function buildMaintenanceSnapshot(
+  record: CatalogRecord,
+  operation: "delete" | "replace",
+  removedPaths: ReadonlySet<string>,
+  retained: readonly CatalogRecord[],
+  partition?: PartitionSpec,
+  partitions?: readonly PartitionSpec[],
+  defaultSpecId?: number,
+): Promise<CatalogRecord> {
   const remaining = record.dataFiles.filter((file) => !removedPaths.has(file.relativePath));
-  if (removedPaths.size === 0 || record.dataFiles.length - remaining.length !== removedPaths.size) {
+  if (
+    (operation === "delete" && removedPaths.size === 0) ||
+    record.dataFiles.length - remaining.length !== removedPaths.size
+  ) {
     throw new Error(
       `delete snapshot must remove files from the current table: table=${record.table}`,
     );
@@ -493,7 +536,7 @@ export async function buildDeleteSnapshot(
       table: record.table,
       previous: record,
       version,
-      operation: "delete",
+      operation,
       ...(partition === undefined ? {} : { partition }),
       ...(partitions === undefined ? {} : { partitions }),
       ...(defaultSpecId === undefined ? {} : { defaultSpecId }),
@@ -524,7 +567,7 @@ export async function buildDeleteSnapshot(
   const dataFiles = remaining.map((file, index) =>
     liveCatalogFileOf(file, originOf(fileOrigins, index)),
   );
-  // 削除のスナップショットは manifest を書き直すため、新しい manifest だけを参照する。
+  // 期限切れ処理では manifest を書き直すため、新しい manifest だけを参照する。
   // spec を変えたテーブルでは、spec ごとに manifest が分かれる
   const manifestBytesByPath: Record<string, Uint8Array> = {};
   for (const manifest of artifacts.manifests) {

@@ -36,10 +36,7 @@ export interface PublicFooter {
 /** テストページが window に公開する関数 */
 export interface PublicAkeTestApi {
   /** Store を開く */
-  readonly openStore: (options: {
-    readonly directory: string;
-    readonly autoCommitIntervalMs?: number;
-  }) => Promise<void>;
+  readonly openStore: (options: Parameters<typeof Store.open>[0]) => Promise<void>;
   /** 行を追加する */
   readonly appendRows: (start: number, count: number) => Promise<void>;
   /** 追加した行を確定する */

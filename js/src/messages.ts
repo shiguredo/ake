@@ -18,7 +18,7 @@ import type {
  * メッセージの互換性を壊す変更では値を上げる。ワーカーの名前にも含めるため、値が
  * 違えば別のワーカーになり、古い版のワーカーと新しい版のタブが接続することはない。
  */
-export const WORKER_PROTOCOL_VERSION = 16;
+export const WORKER_PROTOCOL_VERSION = 17;
 
 /** メンテナンスで使う時計の値 */
 export interface MaintenanceClock {
@@ -40,8 +40,8 @@ export interface OpenRequest {
   /**
    * Iceberg の設定を表す文字列
    *
-   * カタログの名前、保持するスナップショットの数、正規化した保持期間を JSON にしたもので
-   * ある。同じエンジンを共有する接続は、すべて同じ値を使わなければならない。省略した
+   * カタログ名と、期限、保持、統合、自動処理の実効設定を JSON にしたもの。
+   * 同じエンジンを共有する接続は、すべて同じ値を使わなければならない。省略した
    * 接続は Iceberg を使わない生の接続であり、値の照合には加えない。最初に Iceberg の設定を
    * 持つ接続が来たときに、その値へ束縛する。
    */
@@ -331,6 +331,8 @@ export interface RewriteRequest {
   readonly tables?: readonly string[];
   /** 入力パスごとの、先頭行 ID とデータ sequence number。64 bit は文字列 */
   readonly lineage?: Readonly<Record<string, readonly [string, string]>>;
+  /** 書き直しを始める最小セグメント数。省略した場合はエンジンの既定値 */
+  readonly minSegments?: number;
 }
 
 /** 指定したセグメントを、指定したスキーマで書き直す依頼 */

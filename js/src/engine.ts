@@ -377,12 +377,13 @@ export class EngineRunner {
   async rewrite(
     tables?: readonly string[],
     lineage?: Readonly<Record<string, readonly [string, string]>>,
+    minSegments?: number,
   ): Promise<CompactionResult> {
     this.#ensureUsable();
     if (this.#compacting !== undefined) {
       return this.#compacting;
     }
-    const rewriting = this.#rewrite(tables, lineage);
+    const rewriting = this.#rewrite(tables, lineage, minSegments);
     this.#compacting = rewriting;
     try {
       return await rewriting;
@@ -457,9 +458,10 @@ export class EngineRunner {
   async #rewrite(
     tables?: readonly string[],
     lineage?: Readonly<Record<string, readonly [string, string]>>,
+    minSegments?: number,
   ): Promise<CompactionResult> {
     this.#ensureUsable();
-    if (!this.#engine.isCompacting() && !this.#engine.rewrite(tables, lineage)) {
+    if (!this.#engine.isCompacting() && !this.#engine.rewrite(tables, lineage, minSegments)) {
       return { compacted: 0, replaced: 0 };
     }
     const { promise, resolve, reject } = Promise.withResolvers<CompactionOutcome>();

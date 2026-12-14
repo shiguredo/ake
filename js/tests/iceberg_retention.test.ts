@@ -2,7 +2,14 @@
 
 import { assert, test } from "vite-plus/test";
 
-import { expiryCutoffOf, minimumWindowMsOf, partitionEndOf } from "../src/iceberg/retention.ts";
+import {
+  expiryCutoffOf,
+  minimumWindowMsOf,
+  partitionEndOf,
+  partitionPreviousSnapshots,
+  partitionSnapshotsByData,
+  snapshotAtTime,
+} from "../src/iceberg/retention.ts";
 import { parseSealedSegmentPath } from "../src/segment_path.ts";
 
 /** テストで使うテーブルの partition spec (受け付けた時刻の 1 時間ごと) */
@@ -20,6 +27,11 @@ function requiredPartitionEnd(path: string): bigint {
     assert.fail(`パーティションの終了時刻を取得できない: path=${path}`);
   }
   return end;
+}
+
+/** スナップショットの公開時刻を取り出す */
+function updatedAt(version: { readonly lastUpdatedMs: number }): number {
+  return version.lastUpdatedMs;
 }
 
 test("パーティションの終了時刻と起動後の猶予の両方で期限を判定する", () => {
@@ -90,4 +102,66 @@ test("時間 transform のウィンドウの最小幅は、保持期間の検証
   // 時間 transform のフィールドが無い spec も単位を持たない
   const noTimeTransform: string | undefined = undefined;
   assert.isUndefined(minimumWindowMsOf(noTimeTransform));
+});
+
+test("スナップショットは件数と最大期間の両方で保持する", () => {
+  // 公開から 0、1000、2000、3000 ミリ秒の版がある。新しい版を公開する直前を考える
+  const versions = [0, 1000, 2000, 3000].map((lastUpdatedMs) => ({ lastUpdatedMs }));
+
+  // 最新 2 版を残す設定では、直前の 1 版は件数で残る。最大期間 2500 ミリ秒では、
+  // 2000 と 3000 の版も期間内なので残る
+  assert.deepEqual(partitionPreviousSnapshots(versions, updatedAt, 2, 2500, 4000), {
+    retained: versions.slice(2),
+    expired: versions.slice(0, 2),
+  });
+
+  // 最大期間に 0 を指定した場合は、期間で残さず、件数だけで決める
+  assert.deepEqual(partitionPreviousSnapshots(versions, updatedAt, 2, 0, 4000), {
+    retained: versions.slice(3),
+    expired: versions.slice(0, 3),
+  });
+
+  // 最新 1 版だけを残す設定では、古い版も最大期間内なら残る
+  assert.deepEqual(partitionPreviousSnapshots(versions, updatedAt, 1, 2500, 4000), {
+    retained: versions.slice(2),
+    expired: versions.slice(0, 2),
+  });
+});
+
+test("保持期間の境界にある版はメタデータに残し、同じ公開では回収対象にしない", () => {
+  // 実時計の調整で公開時刻が前後しても、途中の版だけを外し、直前の 1 版は件数で残す
+  const versions = [2000, 1999, 1000].map((lastUpdatedMs) => ({ lastUpdatedMs }));
+  const { retained, expired } = partitionPreviousSnapshots(versions, updatedAt, 2, 2000, 4000);
+  assert.deepEqual(retained, [{ lastUpdatedMs: 2000 }, { lastUpdatedMs: 1000 }]);
+  assert.deepEqual(expired, [{ lastUpdatedMs: 1999 }]);
+});
+
+test("コンパクションの前後でパスが変わっても、期限切れのデータを含む版だけを外す", () => {
+  // 現行版にないファイルも、各版が参照するパーティションで判定する。
+  const fresh = { path: "fresh", end: 2 };
+  const empty = { dataFiles: [] };
+  const before = { dataFiles: [fresh, { path: "input", end: 1 }] };
+  const after = { dataFiles: [{ path: "output", end: 1 }] };
+  const current = { dataFiles: [fresh] };
+  assert.deepEqual(
+    partitionSnapshotsByData(
+      [empty, before, after, current],
+      (file: typeof fresh) => file.end <= 1,
+    ),
+    { retained: [empty, current], expired: [before, after] },
+  );
+});
+
+test("時刻指定は snapshot-log と同じく、最後の欠番より前の版へ遡らない", () => {
+  // v1 は版指定では読めるが、v2 が失効した後は v1 を v2 の代わりに返してはならない。
+  const versions = [
+    { version: 1, time: 1 },
+    { version: 3, time: 3 },
+    { version: 4, time: 4 },
+  ];
+  const at = (time: number) => snapshotAtTime(versions, (record) => record.time, time);
+  assert.equal(at(1), undefined);
+  assert.equal(at(2), undefined);
+  assert.equal(at(3), versions[1]);
+  assert.equal(at(4), versions[2]);
 });

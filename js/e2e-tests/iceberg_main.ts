@@ -29,11 +29,17 @@ import {
 import { buildIcebergJsonTable, buildIcebergTable, writeIcebergTable } from "@shiguredo/ake/api";
 import type { IcebergTableData } from "@shiguredo/ake/api";
 
-import { openCatalog, toIcebergCatalogRecord } from "../src/iceberg/catalog.ts";
-import type { CatalogRecord } from "../src/iceberg/catalog.ts";
+import { lastUpdatedMsOf, openCatalog, toIcebergCatalogRecord } from "../src/iceberg/catalog.ts";
+import type { CatalogRecord, IcebergCatalog } from "../src/iceberg/catalog.ts";
 import { partitionSpecsOfMetadata, userFieldsOfMetadata } from "../src/iceberg/catalog_schema.ts";
+import { buildDeleteSnapshot } from "../src/iceberg/export.ts";
 import { IcebergStore, openIcebergStoreInternal } from "../src/iceberg/store.ts";
-import type { CatalogSnapshot } from "../src/iceberg/store.ts";
+import type {
+  CatalogSnapshot,
+  IcebergStoreInternalOptions,
+  IcebergStoreOptions,
+  SnapshotRetentionOptions,
+} from "../src/iceberg/store.ts";
 import { fieldsOf } from "../src/schema.ts";
 import {
   Store,
@@ -49,6 +55,30 @@ import {
   readOpfsFile,
   writeOpfsFile,
 } from "./iceberg/opfs.ts";
+
+/** E2E テストで、公開設定と内部設定をまとめて渡すための型 */
+type TestStoreOptions = IcebergStoreOptions & IcebergStoreInternalOptions;
+
+/** E2E テストで、公開設定と内部設定を分けて Iceberg Store を開く */
+function openTestStore(options: TestStoreOptions): Promise<IcebergStore> {
+  const {
+    catalogName,
+    autoCommit,
+    snapshotRetentionCount,
+    snapshotMaxAgeMs,
+    batchIntervalMs,
+    initialWallOffsetMs,
+    ...publicOptions
+  } = options;
+  return openIcebergStoreInternal(publicOptions, {
+    ...(catalogName === undefined ? {} : { catalogName }),
+    ...(autoCommit === undefined ? {} : { autoCommit }),
+    ...(snapshotRetentionCount === undefined ? {} : { snapshotRetentionCount }),
+    ...(snapshotMaxAgeMs === undefined ? {} : { snapshotMaxAgeMs }),
+    ...(batchIntervalMs === undefined ? {} : { batchIntervalMs }),
+    ...(initialWallOffsetMs === undefined ? {} : { initialWallOffsetMs }),
+  });
+}
 
 /** 実験のシナリオ 1 つ分の結果 */
 export interface ScenarioResult {
@@ -1567,10 +1597,10 @@ async function crashGcOpenScenario(): Promise<Record<string, unknown>> {
   const beforeOpenFiles = await listOpfsFiles(directory);
   const filesBeforeOpen = beforeOpenFiles.filter((file) => file.path.endsWith(".parquet")).length;
 
-  const icebergStore = await IcebergStore.open({
+  const icebergStore = await openTestStore({
     directory,
     catalogName,
-    autoCommitIntervalMs: 0,
+    autoCommit: false,
   });
   try {
     await icebergStore.table(BASIC_TABLE, BASIC_SCHEMA);
@@ -1624,10 +1654,10 @@ async function crashGcOpenScenario(): Promise<Record<string, unknown>> {
 async function jsonVariantScenario(): Promise<Record<string, unknown>> {
   const directory = newDirectory("json-variant");
   const catalogName = catalogNameOf(directory);
-  const store = await IcebergStore.open({
+  const store = await openTestStore({
     directory,
     catalogName,
-    autoCommitIntervalMs: 0,
+    autoCommit: false,
   });
   try {
     const table = await store.jsonTable(JSON_TABLE, JSON_SCHEMA);
@@ -1710,10 +1740,10 @@ async function jsonVariantScenario(): Promise<Record<string, unknown>> {
 async function largeRandomScenario(): Promise<Record<string, unknown>> {
   const directory = newDirectory("large-random");
   const catalogName = catalogNameOf(directory);
-  const store = await IcebergStore.open({
+  const store = await openTestStore({
     directory,
     catalogName,
-    autoCommitIntervalMs: 0,
+    autoCommit: false,
   });
   try {
     const table = await store.table(RANDOM_TABLE, RANDOM_SCHEMA);
@@ -1824,8 +1854,8 @@ async function largeRandomScenario(): Promise<Record<string, unknown>> {
 async function deletionRestartCompactionScenario(): Promise<Record<string, unknown>> {
   const directory = newDirectory("dv-restart-compact");
   const catalogName = catalogNameOf(directory);
-  const options = { directory, catalogName, autoCommitIntervalMs: 0 };
-  const store = await IcebergStore.open(options);
+  const options = { directory, catalogName, autoCommit: false };
+  const store = await openTestStore(options);
   let deleted: number;
   try {
     const table = await store.table(BASIC_TABLE, BASIC_SCHEMA);
@@ -1843,7 +1873,7 @@ async function deletionRestartCompactionScenario(): Promise<Record<string, unkno
     await store.close();
   }
 
-  const reopened = await IcebergStore.open(options);
+  const reopened = await openTestStore(options);
   try {
     // 開き直したストアでは、テーブルを登録してからコンパクションする
     await reopened.table(BASIC_TABLE, BASIC_SCHEMA);
@@ -1915,7 +1945,7 @@ async function deletionRestartCompactionScenario(): Promise<Record<string, unkno
  */
 async function pendingSchemaReadScenario(): Promise<Record<string, unknown>> {
   const directory = newDirectory("pending-schema");
-  const store = await IcebergStore.open({ directory, autoCommitIntervalMs: 0 });
+  const store = await openTestStore({ directory, autoCommit: false });
   try {
     const table = await store.table(BASIC_TABLE, BASIC_SCHEMA);
     table.append({ id: 1, value: 1.5, name: "one" });
@@ -1961,10 +1991,10 @@ async function pendingSchemaReadScenario(): Promise<Record<string, unknown>> {
 async function deletionVectorScenario(): Promise<Record<string, unknown>> {
   const directory = newDirectory("deletion-vector");
   const catalogName = catalogNameOf(directory);
-  const store = await IcebergStore.open({
+  const store = await openTestStore({
     directory,
     catalogName,
-    autoCommitIntervalMs: 0,
+    autoCommit: false,
   });
   try {
     const table = await store.table(BASIC_TABLE, BASIC_SCHEMA);
@@ -2077,10 +2107,10 @@ async function deletionVectorScenario(): Promise<Record<string, unknown>> {
     const readAfterCompact = idsOf(await store.read(BASIC_TABLE));
     // 削除ベクターがカタログに残っていれば、開き直しても削除済みの行は読めない
     await store.close();
-    const reopened = await IcebergStore.open({
+    const reopened = await openTestStore({
       directory,
       catalogName,
-      autoCommitIntervalMs: 0,
+      autoCommit: false,
     });
     let readAfterReopen: number[];
     try {
@@ -2119,9 +2149,9 @@ async function deletionVectorScenario(): Promise<Record<string, unknown>> {
 /** 末尾にカラムを追加できるかを確かめるシナリオ */
 async function schemaEvolutionScenario(): Promise<Record<string, unknown>> {
   const directory = newDirectory("schema-evolution");
-  const store = await IcebergStore.open({
+  const store = await openTestStore({
     directory,
-    autoCommitIntervalMs: 0,
+    autoCommit: false,
     snapshotRetentionCount: 5,
   });
   try {
@@ -2249,8 +2279,8 @@ async function jsonShreddedRestartScenario(): Promise<Record<string, unknown>> {
     status: { key: "status", type: "int64?" },
     path: { key: "path", type: "string?" },
   } as const;
-  const options = { directory, autoCommitIntervalMs: 0 };
-  const store = await IcebergStore.open(options);
+  const options = { directory, autoCommit: false };
+  const store = await openTestStore(options);
   try {
     const table = await store.jsonTable(JSON_TABLE, {
       columns,
@@ -2263,7 +2293,7 @@ async function jsonShreddedRestartScenario(): Promise<Record<string, unknown>> {
     await store.close();
   }
 
-  const reopened = await IcebergStore.open(options);
+  const reopened = await openTestStore(options);
   let mismatch = "";
   try {
     try {
@@ -2294,7 +2324,7 @@ async function jsonShreddedRestartScenario(): Promise<Record<string, unknown>> {
 
 async function manifestAppendScenario(): Promise<Record<string, unknown>> {
   const directory = newDirectory("manifest-append");
-  const store = await IcebergStore.open({ directory, autoCommitIntervalMs: 0 });
+  const store = await openTestStore({ directory, autoCommit: false });
   try {
     const table = await store.table(BASIC_TABLE, BASIC_SCHEMA);
     for (let index = 1; index <= 3; index += 1) {
@@ -2366,10 +2396,10 @@ async function jsonShreddedScenario(): Promise<Record<string, unknown>> {
     // 時刻のカラムは VARIANT の値として時刻を持たないため、Shredding しない
     shredded: ["status", "path", "ok", "value"],
   } as const satisfies JsonSchema;
-  const store = await IcebergStore.open({
+  const store = await openTestStore({
     directory,
     catalogName,
-    autoCommitIntervalMs: 0,
+    autoCommit: false,
   });
   try {
     const table = await store.jsonTable(JSON_TABLE, schema);
@@ -2463,7 +2493,7 @@ async function jsonShreddedScenario(): Promise<Record<string, unknown>> {
 /** JSON テーブルの payload を読み戻せるかを確かめるシナリオ */
 async function jsonReadScenario(): Promise<Record<string, unknown>> {
   const directory = newDirectory("json-read");
-  const store = await IcebergStore.open({ directory, autoCommitIntervalMs: 0 });
+  const store = await openTestStore({ directory, autoCommit: false });
   try {
     const table = await store.jsonTable(JSON_TABLE, JSON_SCHEMA);
     table.appendJson(
@@ -2535,10 +2565,12 @@ async function jsonReadScenario(): Promise<Record<string, unknown>> {
 /** コンパクションで参照を外した Puffin を回収できるかを確かめる */
 async function deletionGcScenario(): Promise<Record<string, unknown>> {
   const directory = newDirectory("deletion-gc");
-  const store = await IcebergStore.open({
+  const store = await openTestStore({
     directory,
-    autoCommitIntervalMs: 0,
+    autoCommit: false,
     snapshotRetentionCount: 1,
+    // 過去版を件数だけで外し、置き換えたファイルを回収できるようにする
+    snapshotMaxAgeMs: 0,
   });
   try {
     const table = await store.table(BASIC_TABLE, BASIC_SCHEMA);
@@ -2570,10 +2602,12 @@ async function deletionGcScenario(): Promise<Record<string, unknown>> {
     const currentBytes: Uint8Array<ArrayBuffer> = new Uint8Array(await currentFile.arrayBuffer());
     const orphanPath = "tables/events/metadata/orphan.puffin";
     await writeOpfsFile(directory, orphanPath, currentBytes);
-    const reopened = await IcebergStore.open({
+    const reopened = await openTestStore({
       directory,
-      autoCommitIntervalMs: 0,
+      autoCommit: false,
       snapshotRetentionCount: 1,
+      // 過去版を件数だけで外し、置き換えたファイルを回収できるようにする
+      snapshotMaxAgeMs: 0,
     });
     try {
       await reopened.table(BASIC_TABLE, BASIC_SCHEMA);
@@ -2605,10 +2639,10 @@ async function deletionGcScenario(): Promise<Record<string, unknown>> {
 async function catalogCompactionScenario(): Promise<Record<string, unknown>> {
   const directory = newDirectory("catalog-compaction");
   const catalogName = catalogNameOf(directory);
-  const store = await IcebergStore.open({
+  const store = await openTestStore({
     directory,
     catalogName,
-    autoCommitIntervalMs: 0,
+    autoCommit: false,
   });
   let rawStore: Store | undefined;
   try {
@@ -2739,15 +2773,30 @@ async function catalogCompactionScenario(): Promise<Record<string, unknown>> {
   }
 }
 
+/** 自動処理を妨げないよう、スナップショットを開かずにカタログのファイル数を確認する */
+async function waitForDataFileCount(catalog: IcebergCatalog, expected: number): Promise<number> {
+  const deadline = Date.now() + 4000;
+  while (Date.now() < deadline) {
+    const record = await catalog.load(BASIC_TABLE);
+    if (record?.dataFiles.length === expected) {
+      return record.dataFiles.length;
+    }
+    await sleep(50);
+  }
+  throw new Error(`自動処理で ${BASIC_TABLE} のファイル数が ${expected} 件にならなかった`);
+}
+
 /** 自動コミットを無効にしても、自動コンパクションと保守が動くことを確かめる */
 async function maintenanceWithoutAutoCommitScenario(): Promise<Record<string, unknown>> {
   const directory = newDirectory("maintenance");
   const catalogName = catalogNameOf(directory);
-  const store = await IcebergStore.open({
+  const store = await openTestStore({
     directory,
     catalogName,
-    autoCommitIntervalMs: 0,
-    autoCompactMinSegments: 2,
+    autoCommit: false,
+    unsupportedOptions: { backgroundTaskIntervalMs: 100, autoCompactionMinFileCount: 3 },
+    // 時間の境界をまたいでファイルが別のパーティションに分かれないようにする
+    initialWallOffsetMs: -(Date.now() % 3_600_000),
   });
   const errors: string[] = [];
   store.onCommitError = (error) => {
@@ -2755,27 +2804,30 @@ async function maintenanceWithoutAutoCommitScenario(): Promise<Record<string, un
   };
   try {
     const table = await store.table(BASIC_TABLE, BASIC_SCHEMA);
+    const metrics = await store.table(METRICS_TABLE, METRICS_SCHEMA);
     for (let index = 1; index <= 3; index += 1) {
       table.append({ id: index, value: index, name: `row${index}` });
-      await store.commit();
+      // 同じ周期で、一方のテーブルだけが下限を満たすようにする
+      if (index <= 2) {
+        metrics.append({ label: `row${index}`, amount: BigInt(index) });
+      }
+      await commitWhenIdle(store);
     }
     const catalog = await openCatalog(catalogName);
-    let dataFiles = 3;
+    let dataFiles: number;
+    let belowThreshold: number | undefined;
     try {
-      const deadline = Date.now() + 12_000;
-      while (Date.now() < deadline) {
-        const record = await catalog.load(BASIC_TABLE);
-        dataFiles = record?.dataFiles.length ?? 0;
-        if (dataFiles === 1) {
-          break;
-        }
-        await sleep(200);
-      }
+      dataFiles = await waitForDataFileCount(catalog, 1);
+      const below = await catalog.load(METRICS_TABLE);
+      belowThreshold = below?.dataFiles.length;
     } finally {
       catalog.close();
     }
+    const { compacted, replaced } = await compactWhenIdle(store);
     return {
       dataFiles,
+      belowThreshold,
+      manual: { compacted, replaced },
       errors,
       ids: idsOf(await store.read(BASIC_TABLE)),
     };
@@ -2789,10 +2841,10 @@ async function maintenanceWithoutAutoCommitScenario(): Promise<Record<string, un
 async function oldLineageCompactionScenario(): Promise<Record<string, unknown>> {
   const directory = newDirectory("old-lineage");
   const catalogName = catalogNameOf(directory);
-  const store = await IcebergStore.open({
+  const store = await openTestStore({
     directory,
     catalogName,
-    autoCommitIntervalMs: 0,
+    autoCommit: false,
   });
   try {
     const table = await store.table(BASIC_TABLE, BASIC_SCHEMA);
@@ -2830,6 +2882,8 @@ async function oldLineageCompactionScenario(): Promise<Record<string, unknown>> 
 /** IcebergStore と同じ内部設定で raw Store を開くための設定 */
 const RAW_STORE_OPTIONS = {
   compactionMinSegments: 0,
+  // IcebergStore の既定のコンパクション後のファイルサイズに合わせる
+  segmentMaxBytes: 64 * 1024 * 1024,
   // IcebergStore が起動したエンジンと同じ設定にする
   keepSupersededSegments: true,
 } as const;
@@ -2837,16 +2891,17 @@ const RAW_STORE_OPTIONS = {
 /**
  * 既定の設定で自動コンパクションが動き、同じ入力を書き直さないことを確かめるシナリオ
  *
- * セグメントが autoCompactMinSegments 以上になると、自動コミットの周期でコンパクションが
+ * まとめられるファイルが既定の 12 個以上になると、保守周期でコンパクションが
  * 動く。2 回目以降の周期で同じ入力を選び直すと、出力の作成に失敗するか、行が重複する。
  */
 async function catalogAutoCompactionScenario(): Promise<Record<string, unknown>> {
   const directory = newDirectory("auto-compact");
   const catalogName = catalogNameOf(directory);
-  const store = await IcebergStore.open({
+  const store = await openTestStore({
     directory,
     catalogName,
-    autoCommitIntervalMs: 100,
+    initialWallOffsetMs: -(Date.now() % 3_600_000),
+    unsupportedOptions: { backgroundTaskIntervalMs: 100 },
   });
   const commitErrors: string[] = [];
   store.onCommitError = (error) => {
@@ -2959,7 +3014,10 @@ async function catalogAutoCompactionScenario(): Promise<Record<string, unknown>>
  */
 async function autoCommitScenario(): Promise<Record<string, unknown>> {
   const directory = newDirectory("auto-commit");
-  const store = await IcebergStore.open({ directory, autoCommitIntervalMs: 100 });
+  const store = await PublicStore.open({
+    directory,
+    unsupportedOptions: { backgroundTaskIntervalMs: 100 },
+  });
   try {
     const table = await store.table(BASIC_TABLE, BASIC_SCHEMA);
     table.append({ id: 1, value: 1.5, name: "auto" });
@@ -3027,11 +3085,11 @@ async function restartTimeTravelScenario(): Promise<Record<string, unknown>> {
   const options = {
     directory,
     catalogName,
-    autoCommitIntervalMs: 0,
-    autoCompactMinSegments: 0,
+    autoCommit: false,
+    compaction: { automatic: false },
     snapshotRetentionCount: 3,
   };
-  const store = await IcebergStore.open(options);
+  const store = await openTestStore(options);
   let currentVersion: number;
   try {
     const table = await store.table(BASIC_TABLE, BASIC_SCHEMA);
@@ -3061,7 +3119,7 @@ async function restartTimeTravelScenario(): Promise<Record<string, unknown>> {
   }
 
   // 開き直す。復旧で、過去の版が参照するファイルが削除されていてはならない
-  const reopened = await IcebergStore.open(options);
+  const reopened = await openTestStore(options);
   try {
     await reopened.table(BASIC_TABLE, BASIC_SCHEMA);
 
@@ -3113,10 +3171,10 @@ async function restartTimeTravelScenario(): Promise<Record<string, unknown>> {
  */
 async function snapshotCommitConflictScenario(): Promise<Record<string, unknown>> {
   const directory = newDirectory("snapshot-commit");
-  const store = await IcebergStore.open({
+  const store = await openTestStore({
     directory,
-    autoCommitIntervalMs: 0,
-    autoCompactMinSegments: 0,
+    autoCommit: false,
+    compaction: { automatic: false },
   });
   try {
     const table = await store.table(BASIC_TABLE, BASIC_SCHEMA);
@@ -3165,11 +3223,11 @@ async function snapshotCommitConflictScenario(): Promise<Record<string, unknown>
 async function schemaMismatchScenario(): Promise<Record<string, unknown>> {
   const directory = newDirectory("schema-mismatch");
   const catalogName = catalogNameOf(directory);
-  const store = await IcebergStore.open({
+  const store = await openTestStore({
     directory,
     catalogName,
-    autoCommitIntervalMs: 0,
-    autoCompactMinSegments: 0,
+    autoCommit: false,
+    compaction: { automatic: false },
   });
   try {
     const table = await store.table(BASIC_TABLE, BASIC_SCHEMA);
@@ -3179,11 +3237,11 @@ async function schemaMismatchScenario(): Promise<Record<string, unknown>> {
     await store.close();
   }
 
-  const reopened = await IcebergStore.open({
+  const reopened = await openTestStore({
     directory,
     catalogName,
-    autoCommitIntervalMs: 0,
-    autoCompactMinSegments: 0,
+    autoCommit: false,
+    compaction: { automatic: false },
   });
   try {
     // 同じスキーマなら開ける
@@ -3212,10 +3270,10 @@ async function crossPartitionScenario(): Promise<Record<string, unknown>> {
   const directory = newDirectory("cross-partition");
   // テーブルの時間 transform は hour であり、ウィンドウの幅は 1 時間である
   const hourMs = 3_600_000;
-  const store = await IcebergStore.open({
+  const store = await openTestStore({
     directory,
-    autoCommitIntervalMs: 0,
-    autoCompactMinSegments: 0,
+    autoCommit: false,
+    compaction: { automatic: false },
   });
   try {
     const table = await store.table(BASIC_TABLE, BASIC_SCHEMA);
@@ -3251,24 +3309,39 @@ async function crossPartitionScenario(): Promise<Record<string, unknown>> {
 }
 
 /**
- * セグメント数が増えると、自動メンテナンスでコンパクションされるかを確かめるシナリオ
+ * 自動コンパクションを止めても、自動コミットと手動の compact は使える
  */
-async function autoMaintenanceScenario(): Promise<Record<string, unknown>> {
-  const directory = newDirectory("auto-maintenance");
-  const store = await IcebergStore.open({
+async function manualCompactionScenario(): Promise<Record<string, unknown>> {
+  const directory = newDirectory("manual-compaction");
+  const catalogName = catalogNameOf(directory);
+  const store = await openTestStore({
     directory,
-    autoCommitIntervalMs: 0,
-    autoCompactMinSegments: 0,
+    catalogName,
+    initialWallOffsetMs: -(Date.now() % 3_600_000),
+    unsupportedOptions: { backgroundTaskIntervalMs: 100, autoCompactionMinFileCount: 2 },
+    compaction: { automatic: false, targetFileSizeBytes: 1024 * 1024 },
   });
   try {
     const table = await store.table(BASIC_TABLE, BASIC_SCHEMA);
-    for (let index = 1; index <= 13; index += 1) {
+    for (let index = 1; index <= 12; index += 1) {
       table.append({ id: index, value: index, name: `row${index}` });
-      await store.commit();
+      await commitWhenIdle(store);
     }
 
-    // 自動コンパクションのタイマーとは競合させず、明示的に収束させる
-    await store.compact();
+    // 自動コミットを 2 回待つ。1 回目の公開直後に自動統合が走っても見逃さない
+    const catalog = await openCatalog(catalogName);
+    try {
+      for (const id of [13, 14]) {
+        table.append({ id, value: id, name: `row${id}` });
+        await waitForDataFileCount(catalog, id);
+      }
+    } finally {
+      catalog.close();
+    }
+    const manual = await compactWhenIdle(store);
+    if (manual.replaced !== 14) {
+      throw new Error(`手動でまとめたファイル数が違う: ${manual.replaced}`);
+    }
 
     const snapshot = await store.snapshot();
     try {
@@ -3377,10 +3450,10 @@ async function rewriteScenario(): Promise<Record<string, unknown>> {
 async function crashRewriteScenario(): Promise<Record<string, unknown>> {
   const directory = newDirectory("crash-rewrite");
   const catalogName = catalogNameOf(directory);
-  const store = await IcebergStore.open({
+  const store = await openTestStore({
     directory,
     catalogName,
-    autoCommitIntervalMs: 0,
+    autoCommit: false,
   });
   try {
     const table = await store.table(BASIC_TABLE, BASIC_SCHEMA);
@@ -3418,10 +3491,10 @@ async function crashRewriteScenario(): Promise<Record<string, unknown>> {
     }
 
     // カタログは rewrite 前のまま。開き直すと GC が未公開の出力を削除する
-    const reopened = await IcebergStore.open({
+    const reopened = await openTestStore({
       directory,
       catalogName,
-      autoCommitIntervalMs: 0,
+      autoCommit: false,
     });
     try {
       // snapshot の records は登録済みのテーブルだけを含むため、テーブルを登録する
@@ -3471,11 +3544,13 @@ async function crashRewriteScenario(): Promise<Record<string, unknown>> {
 async function snapshotExpiryScenario(): Promise<Record<string, unknown>> {
   const directory = newDirectory("snapshot-expiry");
   const catalogName = catalogNameOf(directory);
-  const store = await IcebergStore.open({
+  const store = await openTestStore({
     directory,
     catalogName,
-    autoCommitIntervalMs: 0,
+    autoCommit: false,
     snapshotRetentionCount: 2,
+    // 件数による期限切れを確かめるため、期間による保持を無効にする
+    snapshotMaxAgeMs: 0,
   });
   let rawStore: Store | undefined;
   try {
@@ -3576,6 +3651,7 @@ async function snapshotExpiryScenario(): Promise<Record<string, unknown>> {
 async function captureRetentionSnapshot(
   store: PublicStore,
   directory: string,
+  maxAgeMs: number,
   waitMs: number,
 ): Promise<{
   oldPath: string;
@@ -3593,6 +3669,8 @@ async function captureRetentionSnapshot(
       throw new Error("期限切れ検証のファイルが公開されていない");
     }
     const files = await listOpfsFiles(directory);
+    // 両方の読み取りを開始してから起動時の猶予を過ぎさせ、保守周期との競合を避ける
+    await storeInternalOperations(store).advanceClock(maxAgeMs);
     await sleep(waitMs);
     const [file] = await filesOfIcebergCatalogRecord(snapshot, record);
     const data = await file?.arrayBuffer();
@@ -3629,19 +3707,18 @@ async function dataRetentionScenario(): Promise<Record<string, unknown>> {
   const options = {
     directory,
     retention: { tableMaxAgeMs: { [BASIC_TABLE]: maxAgeMs } },
-    snapshotRetentionCount: 5,
-    autoCommitIntervalMs: 50,
-    autoCompactMinSegments: 0,
+    // 履歴の保持設定は既定のままでも、期限切れのデータを含む版は外れる
+    unsupportedOptions: { backgroundTaskIntervalMs: 50 },
+    compaction: { automatic: false },
   };
   // 保持を有効にする前に書いたデータを使い、再起動時の猶予も確かめる。起動した実時刻を
   // 3 時間ずらして書き、期限切れのパーティションを作る
   const seed = await openIcebergStoreInternal(
+    { directory, retention: false, compaction: options.compaction },
     {
-      ...options,
-      retention: false,
-      autoCommitIntervalMs: 0,
+      autoCommit: false,
+      initialWallOffsetMs: -3 * hourMs,
     },
-    { initialWallOffsetMs: -3 * hourMs },
   );
   try {
     const expired = await seed.table(BASIC_TABLE, BASIC_SCHEMA);
@@ -3651,21 +3728,17 @@ async function dataRetentionScenario(): Promise<Record<string, unknown>> {
   } finally {
     await seed.close();
   }
-  const store = await PublicStore.open(options);
+  const store = await openTestStore(options);
   try {
     await store.table(BASIC_TABLE, BASIC_SCHEMA);
     await store.table(METRICS_TABLE, METRICS_SCHEMA);
-    // 起動後の猶予 (保持期間と同じ長さの単調時計の経過) を、テスト用の時計で満たす
-    await storeInternalOperations(store).advanceClock(hourMs);
-
     const raw = await openConfiguredStore({ directory }, RAW_STORE_OPTIONS);
     let before: Awaited<ReturnType<typeof captureRetentionSnapshot>>;
     let keptByFileLease: boolean;
     try {
       // 低レベルの読み取りはカタログ更新を妨げず、物理削除だけを待たせる。raw.close() で解放する。
       await raw.snapshot();
-      // 保守の周期を待つだけでよい。期限切れの判定は、進めた時計の上で済んでいる
-      before = await captureRetentionSnapshot(store, directory, 500);
+      before = await captureRetentionSnapshot(store, directory, maxAgeMs, 500);
       await waitForVersionExpiry(store, before.version);
       // 別のコミットでも、まだ物理的に存在するファイルを公開し直さない。
       await store.commit();
@@ -3697,7 +3770,7 @@ async function dataRetentionScenario(): Promise<Record<string, unknown>> {
 
     await store.close();
     // 保持を無効にして開いても、既に削除した行は復活しない。
-    const reopened = await PublicStore.open({ ...options, retention: false });
+    const reopened = await openTestStore({ ...options, retention: false });
     try {
       const table = await reopened.table(BASIC_TABLE, BASIC_SCHEMA);
       table.append({ id: 2, value: 42, name: "new" });
@@ -3735,11 +3808,305 @@ async function dataRetentionScenario(): Promise<Record<string, unknown>> {
   }
 }
 
+/** 全保持版は snapshots に、最後の欠番より後の版だけが snapshot-log に載る */
+async function checkRetentionHistory(store: IcebergStore, logStart: number): Promise<void> {
+  const ids: number[] = [];
+  const logIds: number[] = [];
+  const paths: string[] = [];
+  for (const version of await store.snapshotVersions(BASIC_TABLE)) {
+    const snapshot = await store.snapshot(version);
+    try {
+      const record = snapshot.records.get(BASIC_TABLE);
+      if (record?.version !== version) {
+        throw new Error(`指定した版が開けない: v${version}`);
+      }
+      const metadata: unknown = JSON.parse(new TextDecoder().decode(record.metadataBytes));
+      if (!isRecord(metadata) || typeof metadata["current-snapshot-id"] !== "number") {
+        throw new Error("現在のスナップショット ID がない");
+      }
+      ids.push(metadata["current-snapshot-id"]);
+      if (version >= logStart) {
+        logIds.push(metadata["current-snapshot-id"]);
+      } else if (record.dataFiles.length > 0) {
+        throw new Error("最初に保存した空の版にデータが含まれている");
+      }
+      paths.push(record.metadataPath);
+    } finally {
+      await snapshot.close();
+    }
+  }
+  const snapshot = await store.snapshot();
+  try {
+    const record = snapshot.records.get(BASIC_TABLE);
+    if (record === undefined || record.metadataPath !== paths.at(-1)) {
+      throw new Error("最新の版と現在のテーブルが一致しない");
+    }
+    const metadata: unknown = JSON.parse(new TextDecoder().decode(record.metadataBytes));
+    if (
+      !isRecord(metadata) ||
+      !isRecord(metadata["refs"]) ||
+      !isRecord(metadata["refs"]["main"]) ||
+      metadata["refs"]["main"]["snapshot-id"] !== ids.at(-1)
+    ) {
+      throw new Error("main が現在のスナップショットを指していない");
+    }
+    const check = (key: string, field: string, expected: readonly (number | string)[]): void => {
+      const entries: unknown = metadata[key];
+      if (
+        !Array.isArray(entries) ||
+        entries.length !== expected.length ||
+        entries.some(
+          (entry: unknown, index) => !isRecord(entry) || entry[field] !== expected[index],
+        )
+      ) {
+        throw new Error(`カタログと ${key} が一致しない: ${JSON.stringify(entries)}`);
+      }
+    };
+    check("snapshots", "snapshot-id", ids);
+    check("snapshot-log", "snapshot-id", logIds);
+    check("metadata-log", "metadata-file", paths.slice(0, -1));
+  } finally {
+    await snapshot.close();
+  }
+}
+
+/** 失効版は、版番号と公開時刻のどちらからも新たに開けない */
+async function checkExpiredSnapshots(
+  store: IcebergStore,
+  expired: readonly CatalogRecord[],
+): Promise<void> {
+  for (const record of expired) {
+    try {
+      const snapshot = await store.snapshot(record.version);
+      await snapshot.close();
+      throw new Error(`失効した v${record.version} を開けた`);
+    } catch (error) {
+      if (!(error instanceof SnapshotVersionNotFoundError)) {
+        throw error;
+      }
+    }
+  }
+  const [oldest] = expired;
+  if (oldest === undefined) {
+    throw new Error("失効するはずの版がない");
+  }
+  // 古い空の版を保持した場合でも、その版を欠番の時刻の代わりとして返してはならない。
+  try {
+    const snapshot = await store.snapshotAt(lastUpdatedMsOf(oldest));
+    await snapshot.close();
+    throw new Error("失効した最初の版を公開時刻から開けた");
+  } catch (error) {
+    if (!(error instanceof SnapshotAtNotFoundError)) {
+      throw error;
+    }
+  }
+}
+
+/** 過去版のコンパクション入力と削除ベクターも回収し、新しいパーティションの削除は維持する */
+async function retentionHistoryScenario(historyOnly: boolean): Promise<Record<string, unknown>> {
+  const directory = newDirectory("retention-history");
+  const catalogName = catalogNameOf(directory);
+  const hourMs = 3_600_000;
+  const options = {
+    directory,
+    catalogName,
+    autoCommit: false,
+    compaction: { automatic: false },
+    // 履歴を無期限に保持しても、データの期限が優先される。手動の公開と保守を競合させない。
+    unsupportedOptions: { snapshotRetention: false, backgroundTaskIntervalMs: 2_147_483_647 },
+  } as const;
+  const store = await openTestStore({
+    ...options,
+    retention: { maxAgeMs: hourMs },
+    initialWallOffsetMs: -(Date.now() % hourMs),
+  });
+  const catalog = await openCatalog(catalogName);
+  try {
+    const table = await store.table(BASIC_TABLE, BASIC_SCHEMA);
+    if (historyOnly) {
+      // 先に 1 回すべてを期限切れにして、後から失効する版より前に、残せる空の版を作る。
+      table.append({ id: 0, value: 0, name: "seed" });
+      await store.commit();
+      await storeInternalOperations(store).advanceClock(2 * hourMs);
+      await store.commit();
+    }
+    for (const id of [1, 2]) {
+      table.append({ id, value: id, name: `old${id}` });
+      await store.commit();
+    }
+    await store.deleteWhere(BASIC_TABLE, (row) => Number(row["id"]) === 1);
+    const compacted = await store.compact();
+    const compactedVersions = await catalog.listVersions(BASIC_TABLE);
+    const oldData = new Set(
+      compactedVersions.flatMap((record) => record.dataFiles.map((file) => file.relativePath)),
+    );
+    const oldDeletes = new Set(
+      compactedVersions.flatMap((record) =>
+        (record.deleteFiles ?? []).map((file) => file.puffinRelativePath),
+      ),
+    );
+    const oldPaths = [...oldData, ...oldDeletes];
+    const opfsFiles = await listOpfsFiles(directory);
+    const existing = new Set(opfsFiles.map((file) => file.path));
+    if (!oldPaths.every((path) => existing.has(path))) {
+      throw new Error("過去版が参照するファイルが期限前に消えた");
+    }
+
+    // 次の時間帯にも削除ベクターを作る。古い Puffin だけを回収できなくてはならない。
+    await storeInternalOperations(store).advanceClock(hourMs);
+    for (const id of [3, 4]) {
+      table.append({ id, value: id, name: `new${id}` });
+    }
+    await store.commit();
+    await store.deleteWhere(BASIC_TABLE, (row) => Number(row["id"]) === 3);
+    // deleteWhere は、コンパクションの入力を過去版から現行版に戻してはならない。
+    const beforeExpiry = idsOf(await store.read(BASIC_TABLE));
+    const previous = await catalog.listVersions(BASIC_TABLE);
+    const expired = previous.filter((record) => record.dataFiles.length > 0);
+    const current = previous.at(-1);
+    if (current === undefined) {
+      throw new Error("期限切れの直前に現行版がない");
+    }
+    if (historyOnly) {
+      // 旧実装のように現行版だけから古いデータを除き、全過去版をカタログに残す。
+      const removed = new Set(
+        current.dataFiles.map((file) => file.relativePath).filter((path) => oldData.has(path)),
+      );
+      await catalog.publish(await buildDeleteSnapshot(current, removed, previous));
+    }
+    await storeInternalOperations(store).advanceClock(hourMs);
+    await store.commit();
+    const versions = await store.snapshotVersions(BASIC_TABLE);
+    await store.commit();
+    await checkRetentionHistory(store, current.version + 1);
+    await checkExpiredSnapshots(store, expired);
+    const deleted = await waitForInputsDeleted(directory, oldPaths);
+    const snapshot = await store.snapshot();
+    let total: number;
+    let count: number;
+    try {
+      const record = snapshot.records.get(BASIC_TABLE);
+      if (
+        record === undefined ||
+        record.dataFiles.length !== 1 ||
+        record.deleteFiles?.length !== 1
+      ) {
+        throw new Error("期限切れ後のデータファイルまたは削除ベクターの数が違う");
+      }
+      const files = await filesOfIcebergCatalogRecord(snapshot, record);
+      const deletes = [];
+      for (const file of record.deleteFiles) {
+        deletes.push({ path: file.puffinPath, file: await snapshot.getDeleteFile(file) });
+      }
+      const [row] = await queryRecord(
+        record,
+        files,
+        "count(*) AS count, sum(value) AS total",
+        deletes,
+      );
+      total = readNumber(row, "total");
+      count = readNumber(row, "count");
+    } finally {
+      await snapshot.close();
+    }
+    const repeated = await store.snapshotVersions(BASIC_TABLE);
+    await store.close();
+    const reopened = await openTestStore({ ...options, retention: false });
+    try {
+      const next = await reopened.table(BASIC_TABLE, BASIC_SCHEMA);
+      next.append({ id: 5, value: 5, name: "after-restart" });
+      await reopened.commit();
+      await checkRetentionHistory(reopened, current.version + 1);
+      await checkExpiredSnapshots(reopened, expired);
+      return {
+        compacted: compacted.compacted,
+        oldData: oldData.size,
+        oldDeletes: oldDeletes.size,
+        beforeExpiry,
+        deleted,
+        lastExpired: current.version,
+        versions,
+        repeated,
+        total,
+        count,
+        afterRestart: await reopened.snapshotVersions(BASIC_TABLE),
+        ids: idsOf(await reopened.read(BASIC_TABLE)),
+      };
+    } finally {
+      await reopened.close();
+    }
+  } finally {
+    catalog.close();
+    await store.close();
+    await IcebergStore.destroy(directory, catalogName);
+  }
+}
+
+/** 公開設定の既定値と、指定した値がそのまま見えることを確かめる */
+async function configDefaultsScenario(): Promise<Record<string, unknown>> {
+  const defaultDirectory = newDirectory("config-defaults");
+  const defaultStore = await PublicStore.open({ directory: defaultDirectory });
+  let defaultExpiration: unknown;
+  let defaultSnapshot: SnapshotRetentionOptions | false | undefined;
+  try {
+    defaultExpiration = defaultStore.retention;
+    defaultSnapshot = defaultStore.unsupportedOptions.snapshotRetention;
+  } finally {
+    await defaultStore.close();
+    await PublicStore.destroy(defaultDirectory);
+  }
+  // 省略時はデータを自動で消さず、スナップショットは最新 2 版と最大 5 日を残す
+  if (defaultExpiration !== undefined) {
+    throw new Error(`既定の retention が未設定ではない: ${JSON.stringify(defaultExpiration)}`);
+  }
+  if (
+    defaultSnapshot === false ||
+    defaultSnapshot === undefined ||
+    defaultSnapshot.minCount !== 2 ||
+    defaultSnapshot.maxAgeMs !== 5 * 24 * 3_600_000
+  ) {
+    throw new Error(`既定の snapshotRetention が違う: ${JSON.stringify(defaultSnapshot)}`);
+  }
+
+  const customDirectory = newDirectory("config-custom");
+  const customStore = await PublicStore.open({
+    directory: customDirectory,
+    retention: { maxAgeMs: 86_400_000, tableMaxAgeMs: { events: 7_200_000 } },
+    unsupportedOptions: { snapshotRetention: { minCount: 1, maxAgeMs: 3_600_000 } },
+  });
+  let customExpiration: unknown;
+  let customSnapshot: SnapshotRetentionOptions | false | undefined;
+  try {
+    customExpiration = customStore.retention;
+    customSnapshot = customStore.unsupportedOptions.snapshotRetention;
+  } finally {
+    await customStore.close();
+    await PublicStore.destroy(customDirectory);
+  }
+  if (
+    customSnapshot === false ||
+    customSnapshot === undefined ||
+    customSnapshot.minCount !== 1 ||
+    customSnapshot.maxAgeMs !== 3_600_000
+  ) {
+    throw new Error(
+      `指定した snapshotRetention が反映されていない: ${JSON.stringify(customSnapshot)}`,
+    );
+  }
+  return { defaultSnapshot, customExpiration, customSnapshot };
+}
+
 /** 物理削除が終わらずに閉じても、書き換えたファイルが再公開されないことを確かめる */
 async function restartPendingReclaimScenario(): Promise<Record<string, unknown>> {
   const directory = newDirectory("reclaim-restart");
-  const options = { directory, autoCommitIntervalMs: 0, snapshotRetentionCount: 1 };
-  const store = await PublicStore.open(options);
+  const options = {
+    directory,
+    autoCommit: false,
+    snapshotRetentionCount: 1,
+    // 件数だけで過去版を外し、入力ファイルの回収を確かめる
+    snapshotMaxAgeMs: 0,
+  };
+  const store = await openTestStore(options);
   try {
     const table = await store.table(BASIC_TABLE, BASIC_SCHEMA);
     for (let index = 1; index <= 3; index += 1) {
@@ -3764,7 +4131,7 @@ async function restartPendingReclaimScenario(): Promise<Record<string, unknown>>
       await raw.close();
     }
     const before = await listOpfsFiles(directory);
-    const unexpected = await PublicStore.open({
+    const unexpected = await openTestStore({
       ...options,
       catalogName: `${directory}-wrong`,
     }).catch((error: unknown) => errorMessage(error));
@@ -3772,7 +4139,7 @@ async function restartPendingReclaimScenario(): Promise<Record<string, unknown>>
       await unexpected.close();
       throw new Error("別名のカタログで同じディレクトリを開けてしまった");
     }
-    const reopened = await PublicStore.open(options);
+    const reopened = await openTestStore(options);
     try {
       await reopened.table(BASIC_TABLE, BASIC_SCHEMA);
       await reopened.commit();
@@ -3805,10 +4172,10 @@ async function restartPendingReclaimScenario(): Promise<Record<string, unknown>>
 /** 保持している過去のカタログバージョンを指定して、スナップショットを読むシナリオ */
 async function snapshotTimeTravelScenario(): Promise<Record<string, unknown>> {
   const directory = newDirectory("time-travel");
-  const store = await IcebergStore.open({
+  const store = await openTestStore({
     directory,
-    autoCommitIntervalMs: 0,
-    autoCompactMinSegments: 0,
+    autoCommit: false,
+    compaction: { automatic: false },
     snapshotRetentionCount: 3,
   });
   try {
@@ -3888,10 +4255,10 @@ async function snapshotTimeTravelScenario(): Promise<Record<string, unknown>> {
  */
 async function snapshotAtScenario(): Promise<Record<string, unknown>> {
   const directory = newDirectory("snapshot-at");
-  const store = await IcebergStore.open({
+  const store = await openTestStore({
     directory,
-    autoCommitIntervalMs: 0,
-    autoCompactMinSegments: 0,
+    autoCommit: false,
+    compaction: { automatic: false },
     snapshotRetentionCount: 3,
   });
   try {
@@ -4029,10 +4396,10 @@ async function filesOfRecord(
  */
 async function versionHintScenario(): Promise<Record<string, unknown>> {
   const directory = newDirectory("version-hint");
-  const store = await PublicStore.open({
+  const store = await openTestStore({
     directory,
-    autoCommitIntervalMs: 0,
-    autoCompactMinSegments: 0,
+    autoCommit: false,
+    compaction: { automatic: false },
     snapshotRetentionCount: 3,
   });
   const duckdb = new DuckDbIceberg();
@@ -4117,10 +4484,10 @@ async function identityPartitionScenario(): Promise<Record<string, unknown>> {
   let partitionStats: unknown = [];
   let partitionStatsError = "";
 
-  const store = await IcebergStore.open({
+  const store = await openTestStore({
     directory,
-    autoCommitIntervalMs: 0,
-    autoCompactMinSegments: 0,
+    autoCommit: false,
+    compaction: { automatic: false },
     snapshotRetentionCount: 3,
   });
   try {
@@ -4186,10 +4553,10 @@ async function identityPartitionScenario(): Promise<Record<string, unknown>> {
   // transform だけのパーティションは時間では期限切れにならない
   let retentionOpenError = "";
   try {
-    const withRetention = await IcebergStore.open({
+    const withRetention = await openTestStore({
       directory,
       retention: { maxAgeMs: 3_600_000 },
-      autoCommitIntervalMs: 0,
+      autoCommit: false,
     });
     await withRetention.close();
     retentionOpenError = "none";
@@ -4200,11 +4567,11 @@ async function identityPartitionScenario(): Promise<Record<string, unknown>> {
   // 保持期間つきのストアでも、identity transform のテーブルは作れる
   const retentionDirectory = newDirectory("identity-retention");
   let retentionTableError = "";
-  const retentionStore = await IcebergStore.open({
+  const retentionStore = await openTestStore({
     directory: retentionDirectory,
     retention: { maxAgeMs: 3_600_000 },
-    autoCommitIntervalMs: 0,
-    autoCompactMinSegments: 0,
+    autoCommit: false,
+    compaction: { automatic: false },
   });
   try {
     await retentionStore.table(tableName, schema, { partition });
@@ -4219,10 +4586,10 @@ async function identityPartitionScenario(): Promise<Record<string, unknown>> {
   // 同じ directory を開き直し、同じパーティションの指定なら使える。変えたら拒否する
   let reopenedCount = 0;
   let mismatchError = "";
-  const reopened = await IcebergStore.open({
+  const reopened = await openTestStore({
     directory,
-    autoCommitIntervalMs: 0,
-    autoCompactMinSegments: 0,
+    autoCommit: false,
+    compaction: { automatic: false },
   });
   try {
     await reopened.table(tableName, schema, { partition });
@@ -4278,10 +4645,10 @@ async function stringIdentityPartitionScenario(): Promise<Record<string, unknown
   let partitionStats: unknown = [];
   let partitionStatsError = "";
 
-  const store = await IcebergStore.open({
+  const store = await openTestStore({
     directory,
-    autoCommitIntervalMs: 0,
-    autoCompactMinSegments: 0,
+    autoCommit: false,
+    compaction: { automatic: false },
     snapshotRetentionCount: 3,
   });
   try {
@@ -4346,10 +4713,10 @@ async function stringIdentityPartitionScenario(): Promise<Record<string, unknown
   // 既存の String の identity transform のテーブルがあるカタログも、保持期間つきで開ける
   let retentionOpenError = "";
   try {
-    const withRetention = await IcebergStore.open({
+    const withRetention = await openTestStore({
       directory,
       retention: { maxAgeMs: 3_600_000 },
-      autoCommitIntervalMs: 0,
+      autoCommit: false,
     });
     await withRetention.close();
     retentionOpenError = "none";
@@ -4360,10 +4727,10 @@ async function stringIdentityPartitionScenario(): Promise<Record<string, unknown
   // 同じ directory を開き直し、同じパーティションの指定なら使える。変えたら拒否する
   let reopenedCount = 0;
   let mismatchError = "";
-  const reopened = await IcebergStore.open({
+  const reopened = await openTestStore({
     directory,
-    autoCommitIntervalMs: 0,
-    autoCompactMinSegments: 0,
+    autoCommit: false,
+    compaction: { automatic: false },
   });
   try {
     await reopened.table(tableName, schema, { partition });
@@ -4500,10 +4867,10 @@ async function valueTransformsScenario(): Promise<Record<string, unknown>> {
     partitionStatsErrors: {},
   };
 
-  const store = await IcebergStore.open({
+  const store = await openTestStore({
     directory,
-    autoCommitIntervalMs: 0,
-    autoCompactMinSegments: 0,
+    autoCommit: false,
+    compaction: { automatic: false },
     snapshotRetentionCount: 3,
   });
   try {
@@ -4538,10 +4905,10 @@ async function valueTransformsScenario(): Promise<Record<string, unknown>> {
   // 同じ directory を開き直し、同じパーティションの指定なら使える。変えたら拒否する
   let reopenedCount = 0;
   let mismatchError = "";
-  const reopened = await IcebergStore.open({
+  const reopened = await openTestStore({
     directory,
-    autoCommitIntervalMs: 0,
-    autoCompactMinSegments: 0,
+    autoCommit: false,
+    compaction: { automatic: false },
   });
   try {
     for (const definition of definitions) {
@@ -4569,10 +4936,10 @@ async function valueTransformsScenario(): Promise<Record<string, unknown>> {
   // 値 transform のテーブルがあるカタログは、保持期間つきでは開けない
   let retentionOpenError = "";
   try {
-    const withRetention = await IcebergStore.open({
+    const withRetention = await openTestStore({
       directory,
       retention: { maxAgeMs: 3_600_000 },
-      autoCommitIntervalMs: 0,
+      autoCommit: false,
     });
     await withRetention.close();
     retentionOpenError = "none";
@@ -4583,11 +4950,11 @@ async function valueTransformsScenario(): Promise<Record<string, unknown>> {
   // 保持期間つきのストアでも、値 transform のテーブルは作れる
   const retentionDirectory = newDirectory("value-retention");
   const retentionErrors: string[] = [];
-  const retentionStore = await IcebergStore.open({
+  const retentionStore = await openTestStore({
     directory: retentionDirectory,
     retention: { maxAgeMs: 3_600_000 },
-    autoCommitIntervalMs: 0,
-    autoCompactMinSegments: 0,
+    autoCommit: false,
+    compaction: { automatic: false },
   });
   try {
     for (const definition of definitions) {
@@ -4696,10 +5063,10 @@ async function compositePartitionScenario(): Promise<Record<string, unknown>> {
   let partitionStats: unknown = [];
   let partitionStatsError = "";
 
-  const store = await IcebergStore.open({
+  const store = await openTestStore({
     directory,
-    autoCommitIntervalMs: 0,
-    autoCompactMinSegments: 0,
+    autoCommit: false,
+    compaction: { automatic: false },
     snapshotRetentionCount: 3,
   });
   try {
@@ -4761,10 +5128,10 @@ async function compositePartitionScenario(): Promise<Record<string, unknown>> {
   // 同じ directory を開き直し、同じパーティションの指定なら使える。変えたら拒否する
   let reopenedCount = 0;
   let mismatchError = "";
-  const reopened = await IcebergStore.open({
+  const reopened = await openTestStore({
     directory,
-    autoCommitIntervalMs: 0,
-    autoCompactMinSegments: 0,
+    autoCommit: false,
+    compaction: { automatic: false },
   });
   try {
     await reopened.table(tableName, schema, { partition });
@@ -4839,10 +5206,10 @@ async function nullPartitionScenario(): Promise<Record<string, unknown>> {
     partitionStatsErrors: {},
   };
 
-  const store = await IcebergStore.open({
+  const store = await openTestStore({
     directory,
-    autoCommitIntervalMs: 0,
-    autoCompactMinSegments: 0,
+    autoCommit: false,
+    compaction: { automatic: false },
     snapshotRetentionCount: 3,
   });
   try {
@@ -4881,10 +5248,10 @@ async function nullPartitionScenario(): Promise<Record<string, unknown>> {
 
   // 同じ directory を開き直し、NULL を含む値 transform のテーブルをそのまま読める
   let reopenedCount = 0;
-  const reopened = await IcebergStore.open({
+  const reopened = await openTestStore({
     directory,
-    autoCommitIntervalMs: 0,
-    autoCompactMinSegments: 0,
+    autoCommit: false,
+    compaction: { automatic: false },
   });
   try {
     for (const definition of definitions) {
@@ -4930,10 +5297,10 @@ async function partitionEvolutionScenario(): Promise<Record<string, unknown>> {
   let metadataOnlyDataFiles = 0;
   let metadataOnlyDuckCount = 0;
 
-  const store = await IcebergStore.open({
+  const store = await openTestStore({
     directory,
-    autoCommitIntervalMs: 0,
-    autoCompactMinSegments: 0,
+    autoCommit: false,
+    compaction: { automatic: false },
     snapshotRetentionCount: 3,
   });
   try {
@@ -5051,10 +5418,10 @@ async function partitionEvolutionScenario(): Promise<Record<string, unknown>> {
   // 同じディレクトリを開き直しても、履歴を復元して現在の spec で登録できる
   let reopenedCount = 0;
   let mismatchError = "";
-  const reopened = await IcebergStore.open({
+  const reopened = await openTestStore({
     directory,
-    autoCommitIntervalMs: 0,
-    autoCompactMinSegments: 0,
+    autoCommit: false,
+    compaction: { automatic: false },
   });
   try {
     await reopened.table(tableName, schema, {
@@ -5106,22 +5473,24 @@ async function emptySchemaEvolutionScenario(): Promise<Record<string, unknown>> 
   const directory = newDirectory("empty-schema");
   const hourMs = 3_600_000;
   // 3 時間前のデータを作り、保持期間つきで開き直して期限切れにする
-  const seed = await openIcebergStoreInternal(
-    { directory, autoCommitIntervalMs: 0, autoCompactMinSegments: 0 },
-    { initialWallOffsetMs: -3 * hourMs },
-  );
+  const seed = await openTestStore({
+    directory,
+    autoCommit: false,
+    compaction: { automatic: false },
+    initialWallOffsetMs: -3 * hourMs,
+  });
   try {
     const table = await seed.table(BASIC_TABLE, BASIC_SCHEMA);
     table.append({ id: 1, value: 1, name: "old" });
   } finally {
     await seed.close();
   }
-  const store = await IcebergStore.open({
+  const store = await openTestStore({
     directory,
     retention: { tableMaxAgeMs: { [BASIC_TABLE]: hourMs } },
-    autoCommitIntervalMs: 0,
-    autoCompactMinSegments: 0,
-    snapshotRetentionCount: 5,
+    autoCommit: false,
+    compaction: { automatic: false },
+    unsupportedOptions: { snapshotRetention: false },
   });
   try {
     await store.table(BASIC_TABLE, BASIC_SCHEMA);
@@ -5131,6 +5500,18 @@ async function emptySchemaEvolutionScenario(): Promise<Record<string, unknown>> 
     const initialVersion = await currentVersionOf(store, BASIC_TABLE);
     const beforeRowsOfTable = await store.read(BASIC_TABLE);
     const beforeRows = beforeRowsOfTable.length;
+
+    // 履歴の自動削除を無効にしていても、期限切れのデータを含む版は新たに開けない
+    let previousExpired = false;
+    try {
+      const previous = await store.snapshot(initialVersion - 1);
+      await previous.close();
+    } catch (error) {
+      if (!(error instanceof SnapshotVersionNotFoundError)) {
+        throw error;
+      }
+      previousExpired = true;
+    }
 
     // データファイルが 0 件のまま、NULL を許容するカラムを末尾に足して公開する
     await store.table(BASIC_TABLE, { ...BASIC_SCHEMA, region: "string?" });
@@ -5160,6 +5541,7 @@ async function emptySchemaEvolutionScenario(): Promise<Record<string, unknown>> 
     return {
       initialVersion,
       beforeRows,
+      previousExpired,
       commitError,
       extendedVersion,
       count: rows.length,
@@ -5189,21 +5571,23 @@ async function unpublishedSchemaEvolutionScenario(): Promise<Record<string, unkn
   const directory = newDirectory("unpublished-schema");
   const hourMs = 3_600_000;
   // 3 時間前のデータを作り、保持期間つきで開き直して、データファイルが 0 件の版を作る
-  const seed = await openIcebergStoreInternal(
-    { directory, autoCommitIntervalMs: 0, autoCompactMinSegments: 0 },
-    { initialWallOffsetMs: -3 * hourMs },
-  );
+  const seed = await openTestStore({
+    directory,
+    autoCommit: false,
+    compaction: { automatic: false },
+    initialWallOffsetMs: -3 * hourMs,
+  });
   try {
     const table = await seed.table(BASIC_TABLE, BASIC_SCHEMA);
     table.append({ id: 1, value: 1, name: "old" });
   } finally {
     await seed.close();
   }
-  const store = await IcebergStore.open({
+  const store = await openTestStore({
     directory,
     retention: { tableMaxAgeMs: { [BASIC_TABLE]: hourMs } },
-    autoCommitIntervalMs: 0,
-    autoCompactMinSegments: 0,
+    autoCommit: false,
+    compaction: { automatic: false },
     snapshotRetentionCount: 5,
   });
   try {
@@ -5287,10 +5671,10 @@ async function jsonPartitionScenario(): Promise<Record<string, unknown>> {
   let valuePartitionError = "";
   let mismatchError = "";
   let reopenedCount = 0;
-  const store = await IcebergStore.open({
+  const store = await openTestStore({
     directory,
-    autoCommitIntervalMs: 0,
-    autoCompactMinSegments: 0,
+    autoCommit: false,
+    compaction: { automatic: false },
   });
   let transform = "";
   let partitionStartMs: number | undefined;
@@ -5328,10 +5712,10 @@ async function jsonPartitionScenario(): Promise<Record<string, unknown>> {
     await store.close();
   }
   // 同じ day の指定なら開き直せる。hour へ変えた指定は拒否する
-  const reopened = await IcebergStore.open({
+  const reopened = await openTestStore({
     directory,
-    autoCommitIntervalMs: 0,
-    autoCompactMinSegments: 0,
+    autoCommit: false,
+    compaction: { automatic: false },
   });
   try {
     await reopened.jsonTable(JSON_TABLE, JSON_SCHEMA, { partition: "day" });
@@ -5372,10 +5756,10 @@ async function jsonPartitionScenario(): Promise<Record<string, unknown>> {
  */
 async function jsonRegistrationMismatchScenario(): Promise<Record<string, unknown>> {
   const directory = newDirectory("json-mismatch");
-  const store = await IcebergStore.open({
+  const store = await openTestStore({
     directory,
-    autoCommitIntervalMs: 0,
-    autoCompactMinSegments: 0,
+    autoCommit: false,
+    compaction: { automatic: false },
   });
   let schemaMismatch = "";
   let schemaAndPartitionMismatch = "";
@@ -5438,10 +5822,10 @@ async function jsonRegistrationMismatchScenario(): Promise<Record<string, unknow
  */
 async function prototypeColumnScenario(): Promise<Record<string, unknown>> {
   const directory = newDirectory("prototype-column");
-  const store = await IcebergStore.open({
+  const store = await openTestStore({
     directory,
-    autoCommitIntervalMs: 0,
-    autoCompactMinSegments: 0,
+    autoCommit: false,
+    compaction: { automatic: false },
   });
   try {
     const table = await store.table(PROTOTYPE_TABLE, PROTOTYPE_COLUMN_SCHEMA);
@@ -5483,10 +5867,10 @@ async function prototypeColumnScenario(): Promise<Record<string, unknown>> {
  */
 async function tableKindMismatchScenario(): Promise<Record<string, unknown>> {
   const directory = newDirectory("kind-mismatch");
-  const store = await IcebergStore.open({
+  const store = await openTestStore({
     directory,
-    autoCommitIntervalMs: 0,
-    autoCompactMinSegments: 0,
+    autoCommit: false,
+    compaction: { automatic: false },
   });
   let scalarThenJson = "";
   let jsonThenScalar = "";
@@ -5540,11 +5924,11 @@ async function committedTableKindMismatchScenario(): Promise<Record<string, unkn
   const directory = newDirectory("committed-kind");
   const options = {
     directory,
-    autoCommitIntervalMs: 0,
-    autoCompactMinSegments: 0,
+    autoCommit: false,
+    compaction: { automatic: false },
   } as const;
   // スカラーカラムのテーブルと JSON テーブルを commit してから、エンジンを破棄する
-  const store = await IcebergStore.open(options);
+  const store = await openTestStore(options);
   try {
     const scalar = await store.table(KIND_MISMATCH_SCALAR_TABLE, BASIC_SCHEMA);
     scalar.append({ id: 1, value: 1, name: "scalar" });
@@ -5556,7 +5940,7 @@ async function committedTableKindMismatchScenario(): Promise<Record<string, unkn
   }
 
   // 開き直した直後は、エンジンにもこのタブの登録にも種別が無い
-  const reopened = await IcebergStore.open(options);
+  const reopened = await openTestStore(options);
   let scalarThenJson = "";
   let jsonThenScalar = "";
   let scalarVersionsBefore = 0;
@@ -5655,11 +6039,11 @@ async function storeTableKindMismatchScenario(): Promise<Record<string, unknown>
 async function retentionPartitionUnitScenario(): Promise<Record<string, unknown>> {
   const shortDirectory = newDirectory("retention-short");
   const errors: Record<string, string> = {};
-  const shortStore = await IcebergStore.open({
+  const shortStore = await openTestStore({
     directory: shortDirectory,
     retention: { maxAgeMs: 10 * 60_000 },
-    autoCommitIntervalMs: 0,
-    autoCompactMinSegments: 0,
+    autoCommit: false,
+    compaction: { automatic: false },
   });
   try {
     // 既定の hour は 1 時間であるため、10 分の保持期間では短すぎる
@@ -5680,11 +6064,11 @@ async function retentionPartitionUnitScenario(): Promise<Record<string, unknown>
   const boundaryDirectory = newDirectory("retention-boundary");
   let boundaryError = "";
   let alterError = "";
-  const boundaryStore = await IcebergStore.open({
+  const boundaryStore = await openTestStore({
     directory: boundaryDirectory,
     retention: { maxAgeMs: 3_600_000 },
-    autoCommitIntervalMs: 0,
-    autoCompactMinSegments: 0,
+    autoCommit: false,
+    compaction: { automatic: false },
   });
   try {
     boundaryError = await errorOfOperation(() => boundaryStore.table(BASIC_TABLE, BASIC_SCHEMA));
@@ -5740,8 +6124,11 @@ const SCENARIOS: readonly {
   { name: "crash_rewrite", run: crashRewriteScenario },
   { name: "snapshot_expiry", run: snapshotExpiryScenario },
   { name: "data_retention", run: dataRetentionScenario },
+  { name: "retention_history", run: () => retentionHistoryScenario(false) },
+  { name: "retention_history_only", run: () => retentionHistoryScenario(true) },
+  { name: "config_defaults", run: configDefaultsScenario },
   { name: "restart_pending_reclaim", run: restartPendingReclaimScenario },
-  { name: "auto_maintenance", run: autoMaintenanceScenario },
+  { name: "manual_compaction", run: manualCompactionScenario },
   { name: "crash_gc_open", run: crashGcOpenScenario },
   { name: "json_variant", run: jsonVariantScenario },
   { name: "json_read", run: jsonReadScenario },
@@ -5949,16 +6336,14 @@ async function openIcebergShared(directory: string): Promise<void> {
   }
   const catalogName = catalogNameOf(directory);
   // ウィンドウの先頭に合わせ、2 つのタブが同じ時間パーティションへ書けるようにする
-  const store = await openIcebergStoreInternal(
-    {
-      directory,
-      catalogName,
-      autoCommitIntervalMs: 0,
-      autoCompactMinSegments: 0,
-      snapshotRetentionCount: 5,
-    },
-    { initialWallOffsetMs: -(Date.now() % 3_600_000) },
-  );
+  const store = await openTestStore({
+    directory,
+    catalogName,
+    autoCommit: false,
+    compaction: { automatic: false },
+    snapshotRetentionCount: 5,
+    initialWallOffsetMs: -(Date.now() % 3_600_000),
+  });
   const table = await store.table(BASIC_TABLE, BASIC_SCHEMA);
   sharedIceberg = { directory, catalogName, store, table, count: 0 };
 }
@@ -6124,16 +6509,14 @@ async function openIcebergUnregistered(directory: string): Promise<void> {
   const catalogName = catalogNameOf(directory);
   // カタログなどの設定をもう一方のタブとそろえる。エンジンはもう一方のタブが起動して
   // いるため、起動時の時計のずらし幅は実際には使われない
-  const store = await openIcebergStoreInternal(
-    {
-      directory,
-      catalogName,
-      autoCommitIntervalMs: 0,
-      autoCompactMinSegments: 0,
-      snapshotRetentionCount: 5,
-    },
-    { initialWallOffsetMs: -(Date.now() % 3_600_000) },
-  );
+  const store = await openTestStore({
+    directory,
+    catalogName,
+    autoCommit: false,
+    compaction: { automatic: false },
+    snapshotRetentionCount: 5,
+    initialWallOffsetMs: -(Date.now() % 3_600_000),
+  });
   unregisteredIceberg = { store };
 }
 
@@ -6580,16 +6963,14 @@ async function openIcebergJsonShared(directory: string): Promise<void> {
     throw new Error("json iceberg experiment is already open");
   }
   const catalogName = catalogNameOf(directory);
-  const store = await openIcebergStoreInternal(
-    {
-      directory,
-      catalogName,
-      autoCommitIntervalMs: 0,
-      autoCompactMinSegments: 0,
-      snapshotRetentionCount: 5,
-    },
-    { initialWallOffsetMs: -(Date.now() % 3_600_000) },
-  );
+  const store = await openTestStore({
+    directory,
+    catalogName,
+    autoCommit: false,
+    compaction: { automatic: false },
+    snapshotRetentionCount: 5,
+    initialWallOffsetMs: -(Date.now() % 3_600_000),
+  });
   // 登録だけを行い、commit しない。カタログにはレコードが無く、共有しているエンジンに
   // だけ登録がある状態にする
   await store.jsonTable(JSON_TABLE, JSON_SCHEMA);
@@ -6627,10 +7008,10 @@ async function partitionSwitchRoundTrip(directory: string): Promise<Record<strin
   const options = {
     directory,
     catalogName,
-    autoCommitIntervalMs: 0,
-    autoCompactMinSegments: 0,
+    autoCommit: false,
+    compaction: { automatic: false },
   } as const;
-  const store = await IcebergStore.open(options);
+  const store = await openTestStore(options);
   let published: Record<string, unknown>;
   try {
     const table = await store.table(tableName, BASIC_SCHEMA);
@@ -6663,7 +7044,7 @@ async function partitionSwitchRoundTrip(directory: string): Promise<Record<strin
   }
 
   // 開き直しても、公開した現在の spec のまま読める
-  const reopened = await IcebergStore.open(options);
+  const reopened = await openTestStore(options);
   try {
     await reopened.table(tableName, BASIC_SCHEMA);
     const rows = await reopened.read(tableName);
@@ -6699,15 +7080,13 @@ async function multiPartitionCompact(directory: string): Promise<Record<string, 
   const hourMs = 3_600_000;
   const tableName = "compact_events";
   // ウィンドウの先頭に合わせ、時間パーティションがテストの途中で切り替わらないようにする
-  const store = await openIcebergStoreInternal(
-    {
-      directory,
-      catalogName: catalogNameOf(directory),
-      autoCommitIntervalMs: 0,
-      autoCompactMinSegments: 0,
-    },
-    { initialWallOffsetMs: -(Date.now() % hourMs) },
-  );
+  const store = await openTestStore({
+    directory,
+    catalogName: catalogNameOf(directory),
+    autoCommit: false,
+    compaction: { automatic: false },
+    initialWallOffsetMs: -(Date.now() % hourMs),
+  });
   try {
     const table = await store.table(tableName, BASIC_SCHEMA);
     // 1 つ目の時間パーティションに、commit を挟んで 2 つのセグメントを作る
@@ -6764,16 +7143,14 @@ async function schemaExtensionAfterCompact(directory: string): Promise<Record<st
   const hourMs = 3_600_000;
   const catalogName = catalogNameOf(directory);
   const tableName = "schema_after_compact";
-  const store = await openIcebergStoreInternal(
-    {
-      directory,
-      catalogName,
-      autoCommitIntervalMs: 0,
-      autoCompactMinSegments: 0,
-      retention: { maxAgeMs: hourMs },
-    },
-    { initialWallOffsetMs: -(Date.now() % hourMs) },
-  );
+  const store = await openTestStore({
+    directory,
+    catalogName,
+    autoCommit: false,
+    compaction: { automatic: false },
+    retention: { maxAgeMs: hourMs },
+    initialWallOffsetMs: -(Date.now() % hourMs),
+  });
   try {
     const table = await store.table(tableName, BASIC_SCHEMA);
     table.append({ id: 1, value: 1, name: "a" });
@@ -6833,11 +7210,11 @@ async function schemaExtensionAfterCompact(directory: string): Promise<Record<st
 async function schemaExtensionThenCompaction(directory: string): Promise<Record<string, unknown>> {
   const catalogName = catalogNameOf(directory);
   const tableName = "schema_compact_events";
-  const store = await IcebergStore.open({
+  const store = await openTestStore({
     directory,
     catalogName,
-    autoCommitIntervalMs: 0,
-    autoCompactMinSegments: 0,
+    autoCommit: false,
+    compaction: { automatic: false },
     snapshotRetentionCount: 5,
   });
   try {
@@ -6907,11 +7284,11 @@ async function compactionPublishFailure(directory: string): Promise<Record<strin
   const catalogName = catalogNameOf(directory);
   const tableName = "failure_events";
   const otherTable = "failure_other_events";
-  const store = await IcebergStore.open({
+  const store = await openTestStore({
     directory,
     catalogName,
-    autoCommitIntervalMs: 0,
-    autoCompactMinSegments: 0,
+    autoCommit: false,
+    compaction: { automatic: false },
     snapshotRetentionCount: 5,
   });
   // カタログの記録を壊すために、ストアとは別の接続を使う
@@ -7004,11 +7381,11 @@ async function schemaExtensionReopenCompaction(
   const options = {
     directory,
     catalogName,
-    autoCommitIntervalMs: 0,
-    autoCompactMinSegments: 0,
+    autoCommit: false,
+    compaction: { automatic: false },
     snapshotRetentionCount: 5,
   } as const;
-  const store = await IcebergStore.open(options);
+  const store = await openTestStore(options);
   try {
     const table = await store.table(tableName, BASIC_SCHEMA);
     table.append({ id: 1, value: 1, name: "a" });
@@ -7019,7 +7396,7 @@ async function schemaExtensionReopenCompaction(
   } finally {
     await store.close();
   }
-  const reopened = await IcebergStore.open(options);
+  const reopened = await openTestStore(options);
   try {
     await reopened.table(tableName, EXTENDED_SCHEMA);
     let firstError = "none";
@@ -7149,18 +7526,16 @@ async function schemaExtensionBeforeFlushScenario(
   const extendedSchema = { ...BASIC_SCHEMA, note: "string", level: "int32" } as const;
   const defaults = { note: "backfilled", level: 42 } as const;
   const catalogName = catalogNameOf(directory);
-  const store = await openIcebergStoreInternal(
-    {
-      directory,
-      catalogName,
-      autoCommitIntervalMs: 0,
-      autoCompactMinSegments: 0,
-      snapshotRetentionCount: 5,
-    },
+  const store = await openTestStore({
+    directory,
+    catalogName,
+    autoCommit: false,
+    compaction: { automatic: false },
+    snapshotRetentionCount: 5,
     // 既定の送信の間隔は 250 ミリ秒であり、スキーマを広げるまでの間に自動で送られる
     // ことがある。未送信のままスキーマを広げる経路を確かめるため、長くする
-    { batchIntervalMs: 60_000 },
-  );
+    batchIntervalMs: 60_000,
+  });
   try {
     // 1. 未送信の行を残したままスキーマを広げる
     const table = await store.table(tableName, BASIC_SCHEMA);
@@ -7212,11 +7587,11 @@ async function schemaExtensionBeforeFirstCommitScenario(
   // 追加するカラムは、既存の行を既定値で埋められることを確かめるため NULL を許容しない
   const extendedSchema = { ...BASIC_SCHEMA, note: "string", level: "int32" } as const;
   const defaults = { note: "backfilled", level: 42 } as const;
-  const store = await IcebergStore.open({
+  const store = await openTestStore({
     directory,
     catalogName,
-    autoCommitIntervalMs: 0,
-    autoCompactMinSegments: 0,
+    autoCommit: false,
+    compaction: { automatic: false },
     snapshotRetentionCount: 5,
   });
   try {
@@ -7266,11 +7641,11 @@ async function schemaExtensionRepeatedBeforeFirstCommitScenario(
   const catalogName = catalogNameOf(directory);
   // 1 回目の拡張で追加するカラムだけを持つスキーマ
   const noteSchema = { ...BASIC_SCHEMA, note: "string" } as const;
-  const store = await IcebergStore.open({
+  const store = await openTestStore({
     directory,
     catalogName,
-    autoCommitIntervalMs: 0,
-    autoCompactMinSegments: 0,
+    autoCommit: false,
+    compaction: { automatic: false },
     snapshotRetentionCount: 5,
   });
   try {
@@ -7334,17 +7709,23 @@ async function schemaRewriteFailureScenario(directory: string): Promise<Record<s
   // 書き換えるパーティションを十分に用意する
   const tailPartitions = 150;
   const tailRows = 1000;
-  const store = await IcebergStore.open({
+  const store = await openTestStore({
     directory,
     catalogName,
-    autoCommitIntervalMs: 0,
-    autoCompactMinSegments: 0,
+    autoCommit: false,
+    compaction: { automatic: false },
     snapshotRetentionCount: 5,
   });
   const catalog = await openCatalog(catalogName);
   const other = await openConfiguredStore(
     { directory },
-    { compactionMinSegments: 0, keepSupersededSegments: true, batchIntervalMs: 60_000 },
+    {
+      compactionMinSegments: 0,
+      keepSupersededSegments: true,
+      batchIntervalMs: 60_000,
+      // IcebergStore が起動したエンジンと同じセグメントサイズにする
+      segmentMaxBytes: 64 * 1024 * 1024,
+    },
   );
   try {
     const table = await store.table(tableName, BASIC_SCHEMA, {
@@ -7502,11 +7883,11 @@ async function schemaRewriteFailureScenario(directory: string): Promise<Record<s
     await store.close().catch(() => {});
     let otherRows = -1;
     let publishError = "none";
-    const reader = await IcebergStore.open({
+    const reader = await openTestStore({
       directory,
       catalogName,
-      autoCommitIntervalMs: 0,
-      autoCompactMinSegments: 0,
+      autoCommit: false,
+      compaction: { automatic: false },
       snapshotRetentionCount: 5,
     });
     try {

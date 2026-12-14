@@ -1,6 +1,6 @@
 ---
 name: ake-js
-description: "時雨堂のブラウザ向けストレージエンジン Ake のブラウザ向けライブラリ @shiguredo/ake の機能 / API リファレンス。ブラウザの Origin Private File System (OPFS) へ Apache Parquet のファイルとしてデータを保存する。Store / Table / JsonTable の使い方、設定、データ型、JSON の取り込み、コミットと失敗の通知、複数のタブからの利用、スナップショットの期限切れと GC、行の削除、過去のスナップショットの読み取り、コンパクション、DuckDB-Wasm からの読み出し、Parquet の対応範囲に関する質問時に使用。"
+description: "時雨堂のブラウザ向けストレージエンジン Ake のブラウザ向けライブラリ @shiguredo/ake の機能 / API リファレンス。ブラウザの Origin Private File System (OPFS) へ Apache Parquet のファイルとしてデータを保存する。Store / Table / JsonTable の使い方、設定、データ型、JSON の取り込み、コミットと失敗の通知、複数のタブからの利用、リテンションとファイルの回収、行の削除、過去のスナップショットの読み取り、コンパクション、DuckDB-Wasm からの読み出し、Parquet の対応範囲に関する質問時に使用。"
 ---
 
 # ake-js
@@ -19,7 +19,9 @@ description: "時雨堂のブラウザ向けストレージエンジン Ake の�
   - 公開したデータだけをスナップショットに出す
   - スナップショットの読み取り中は、コンパクションと GC の削除を待たせる
   - 過去のスナップショットを、時刻またはバージョンで読める
-  - 古いカタログバージョンを期限切れにし、参照されなくなったデータを削除する
+- リテンション
+  - データの保持期間をストア全体とテーブルごとに指定できる
+  - 期限切れのパーティションを削除し、そのデータを参照する過去の版も失効させる
 - 削除
   - 条件に一致する行を削除できる。削除した行は読み取りから除外される
   - 削除は Iceberg v3 の Deletion Vectors に記録し、データファイルは書き換えない
@@ -145,24 +147,26 @@ import type {
 
 | API | 内容 |
 | --- | --- |
-| `Store.open(options)` | Iceberg のストアを開く。`autoCommitIntervalMs`、`autoCompactMinSegments`、`snapshotRetentionCount`、`retention` を指定できる。`catalogName` は通常は変更しない。`Promise<Store>` を返す |
+| `Store.open(options)` | Iceberg のストアを開く。`directory` は必須。データの保持期間は `retention`、ファイルの統合は `compaction` で設定する。`Promise<Store>` を返す |
+| `store.retention` | 実際に使うデータの保持設定。無効なら `undefined` |
+| `store.unsupportedOptions` | 既定値を補ったサポート対象外の内部設定。`store.unsupportedOptions.snapshotRetention` は `minCount` と `maxAgeMs` を持つオブジェクト、または `false` |
 | `Store.destroy(directory, catalogName?)` | OPFS のディレクトリと IndexedDB のカタログを削除する。開いているストアがあるとリジェクトする |
 | `Store.storageStatus()` | ストレージが永続化されているかどうかと、容量の見積もりを返す。ストアを開いていなくても呼べる |
 | `store.table(name, schema, options?)` | 型付きのカラムを持つテーブルを取得する。初めての名前なら作り、登録が成功してから解決する。既存のスキーマの末尾にカラムを追加できる。NULL を許容しないカラムには `options.defaults` で既定値を渡す。追加したカラムは、既存の行では既定値、既定値がなければ NULL になる。末尾への追加でないスキーマの変更は `SchemaMismatchError` になる。このタブの登録もカタログのレコードも無い初回の登録で、別のタブが登録している共有エンジンのスキーマを広げる場合も、NULL を許容しない追加カラムには既定値が必要であり、不足していると `SchemaMismatchError` になる。partition spec だけが違う場合は `PartitionSpecMismatchError` になる。`options.partition` には `"hour"`、`"day"`、`"month"`、または `{ column, transform }` を指定できる (既定は `"hour"`)。`transform` には `"identity"`、`"bucket[N]"`、`"void"` を指定する。`column` は NULL を許容するカラムでもよく、NULL の行は `p/null` のパーティションへ入る。`identity` は Int64 と String を使え、`bucket[N]`、`void` は Int64 を使う。N は 1 以上 `2147483647` 以下の整数である。保持期間は、時間 transform のフィールドを持つ spec に適用される。時間 + 値の複合フィールドの spec でも保持期間を併用でき、値 transform だけの spec は時間では期限切れにならない。保持期間がテーブルの時間 transform の幅より短い場合は拒否する。再オープン時に partition spec が食い違うと `PartitionSpecMismatchError` になる |
 | `store.jsonTable(name, schema, options?)` | JSON のテキストを行として取り込むテーブルを取得する。登録が成功してから解決する。`options.partition` には時間 transform (`"hour"`、`"day"`、`"month"`) だけを指定でき、省略すると `"hour"` になる。カタログまたは共有しているエンジンの既存の登録のスキーマと違う場合は `SchemaMismatchError` になる |
 | `store.alterPartition(name, partition)` | テーブルの partition spec を変更し、新しい spec の ID を返す。指定が履歴の既存の spec と同じ場合は、履歴を増やさずにその spec へ切り替える。開いているセグメントは先に確定する。カタログの書き込みロックの下で、履歴の読み直し・エンジンの履歴との照合・変更を行う。別のタブが spec を変更してまだ公開していない場合は `PartitionSpecMismatchError` になる。`snapshot()` を開いたまま呼ぶと `SnapshotOpenError` になる。JSON テーブルでは使えない |
-| `store.commit()` | それまでに追加した行を公開する。`autoCommitIntervalMs` の期限が来る前でも公開できる。`snapshot()` を開いたまま呼ぶと `SnapshotOpenError` でリジェクトする |
+| `store.commit()` | 自動コミットを待たずに、それまでに追加した行を公開する。`snapshot()` を開いたまま呼ぶと `SnapshotOpenError` でリジェクトする |
 | `store.compact()` | 登録しているテーブルの小さなファイルをまとめ、カタログを新しいスナップショットに切り替える。Deletion Vectors があるテーブルも、削除位置を出力へ引き継いでまとめる。行リネージを持たない古いカタログのテーブルは対象から外す。1 回でまとめられる範囲を 1 つ書き換えるため、残っていれば繰り返し呼ぶ。未公開のセグメントがあると `UnpublishedSegmentsError`、`snapshot()` を開いたまま呼ぶと `SnapshotOpenError` でリジェクトする |
 | `store.tables()` | カタログに登録されているテーブルの名前を返す |
 | `store.snapshotVersions(table)` | カタログに保持している、指定したテーブルのバージョンを古い順に返す |
 | `store.snapshot(version?)` | スナップショットを取得する。`version` を指定すると、保持しているそのバージョンのスナップショットを返し、保持していなければ `SnapshotVersionNotFoundError` になる。`segments`、`records`、`getFile(segment)`、`getDeleteFile(deleteFile)`、`close()` を持つ。DuckDB-Wasm へ渡す場合など、Iceberg の構造を扱うときだけ使う |
-| `store.snapshotAt(timestampMs)` | 指定した時刻以前の最新のスナップショットを取得する。指定した時刻より後に作られたテーブルは結果に含まれない。保持しているどの版よりも前の時刻を指定すると `SnapshotAtNotFoundError` になる |
+| `store.snapshotAt(timestampMs)` | 現行版から欠番なくさかのぼれる版のうち、指定した時刻以前の最新のスナップショットを取得する。登録しているどのテーブルにも該当する版がない場合だけ `SnapshotAtNotFoundError` になる |
 | `store.withSnapshot(operation)` | スナップショットを開いてコールバックへ渡し、終了時に必ず閉じる。コールバックが例外を投げても閉じる。`close()` の呼び忘れを避けたいときに使う |
 | `store.read(table, options?)` | 現在のカタログが参照する行を返す。スカラーカラムのテーブルではユーザーが定義したカラムの行を、JSON テーブルでは payload の JSON を返す。`options.where` でフィルタを渡すと、統計から一致する行がないと分かるファイルを読まない。JSON テーブルでは `where` は使えない。Deletion Vectors の位置の行は除く。通常の読み取りにはこれを使う |
 | `store.readStream(table, options?)` | 現在のカタログが参照する行を、1 ファイルずつ返す非同期の反復子を返す。`options.where` は `read` と同じである。すべての行をメモリに載せない。JSON テーブルでも `read()` と同じ payload を返す。JSON テーブルでは `where` を受け付けない |
 | `store.deleteWhere(table, predicate)` | 述語に一致する行を削除し、削除した行数を返す。スカラーカラムのテーブルと、JSON テーブルの型付きカラムを対象にする |
 | `store.onDropped` | 行を保存できずに捨てたときに呼ばれる関数を設定する |
-| `store.onCommitError` | 自動コミットに失敗したときに呼ばれる関数を設定する。失敗したデータは次の周期で再試行する |
+| `store.onCommitError` | 自動コミットや自動コンパクションなどのバックグラウンド処理に失敗したときに呼ばれる関数を設定する。次の周期で再試行する |
 | `store.onStorageError` | ストレージの I/O に失敗したときに呼ばれる関数を設定する。容量不足は `name` が `QuotaExceededError` になる |
 | `store.droppedRows` | 保存できずに捨てた行の数を返す |
 | `store.close()` | ストアを閉じる。最後のタブは排他の解放を待つ。保存されていないデータは閉じる前に公開する |
@@ -198,44 +202,48 @@ import type {
 | 設定 | 既定値 | 内容 |
 | --- | --- | --- |
 | `directory` | なし | OPFS の直下に作る、ストアのディレクトリの名前 |
-| `catalogName` | `ake-<directory>` | IndexedDB に作る Iceberg カタログの名前。通常は変更しない |
-| `autoCommitIntervalMs` | `5000` | 自動コミットの間隔 (ミリ秒)。0 以下で無効 |
-| `autoCompactMinSegments` | `12` | 自動コンパクションを始めるセグメント数。0 以下で無効 |
-| `snapshotRetentionCount` | `2` | テーブルごとに保持する最新のスナップショット数。1 以上の安全な整数を指定する。それ以外は `RangeError` になる |
-| `retention` | 無効 | 受け付けたパーティションの終了時刻から数えるリテンション。`maxAgeMs` は全体、`tableMaxAgeMs` はテーブルごとの設定 |
+| `retention` | 無効 | パーティションの終了時刻から数えるデータの保持期間 (ミリ秒)。`maxAgeMs` は全体、`tableMaxAgeMs` はテーブルごとに指定する。全体を指定した場合はテーブルごとの期間をそれ以下にする |
+| `compaction` | 自動、64 MiB | `automatic` は自動実行の有無。`targetFileSizeBytes` は自動と手動に共通の目標サイズ (1 MiB 以上 128 MiB 以下の整数をバイトで指定)。追記時のファイルサイズの上限にも使う |
+| `unsupportedOptions` | 指定なし | Ake の内部設定の既定値を上書きする。通常は指定しない。変更はサポート対象外で、変更後の動作や性能は保証しない |
+
+`unsupportedOptions` で変更できるのは次の項目です。問題が起きた場合は、まず `unsupportedOptions` を外して再現するか確認してください。
+
+- `snapshotRetention`: 期限切れのデータを参照しない版の保持条件。`minCount` は現行版を含む最小保持数 (1 以上、既定は 2)、`maxAgeMs` は公開からの保持期間 (ミリ秒で指定、1 時間以上、既定は 5 日)。`false` は版数と公開からの経過時間による失効だけを無効にする
+- `backgroundTaskIntervalMs`: 自動コミット、期限切れ処理、ファイル回収、自動コンパクションの共通周期 (既定は 5000 ミリ秒、1 以上 2,147,483,647 以下の整数)。短くすると負荷が増え、長くすると公開や回収が遅れる
+- `autoCompactionMinFileCount`: 同じパーティションで一度にまとめられるファイル数の下限 (既定は 12、2 以上 4,294,967,295 以下の整数)。小さくすると書き直しが増え、大きくすると小さなファイルが残りやすい。手動の `compact()` には影響しない
 
 パーティションの幅は、テーブルの partition spec の時間 transform から決まります。`hour` は 1 時間、`day` は 1 日、`month` は暦の 1 か月 (すべて UTC) です。Iceberg の metadata.json に書く partition 値は transform の結果 (1970-01-01 からの時間数、日数、月数) であり、ウィンドウの開始時刻ではありません。公開 API の `partitionStartMs` は、このウィンドウの開始時刻をエポックミリ秒で表します。パーティションの切り替えは時間 transform のウィンドウで行い、セグメントのローテーションは `EngineConfig` の `segment_interval_ms` と `segment_max_bytes` で行います。
 
-保持期間は、時間 transform のコンポーネントを持つパーティションを丸ごと落とします。複数フィールドで時間 + 値の spec でも適用でき、値だけの spec は時間では期限切れになりません。保持期間は、テーブルの時間 transform のウィンドウの幅以上でなければなりません。エンジンはリテンションを渡されたときにこの検証を行いますが、公開 API の `Store` はエンジンのリテンションを無効にして起動するため、`store.table()`、`store.jsonTable()`、`store.alterPartition()` の登録前と変更前に `Store` 自身が検証します。短い場合は `RetentionShorterThanPartitionUnitError` になります。`startupExpiryCandidates` は、テーブルを登録した分だけを数えます。
+`retention` は時間 transform のあるパーティションを丸ごと削除します。時間と値を組み合わせた spec にも適用できますが、値だけの spec は時間では期限切れになりません。保持期間が時間 transform のウィンドウの最小幅 (`month` では 28 日) より短いと、`store.table()`、`store.jsonTable()`、`store.alterPartition()` が `RetentionShorterThanPartitionUnitError` になります。起動直後は時計のずれによる削除を防ぐため、復旧したデータにテーブルごとの保持期間と同じ長さの猶予を置きます。`store.startupExpiryCandidates` は、起動時点で期限切れに見えた現行版のデータ量を示します。
 
 ディレクトリとテーブルの名前には、1 バイト以上 64 バイト以下の ASCII 英数字、`_`、`-` だけを使えます。
 
 カラム名には `partition_ms`、`partition_start_ms`、`_ake_partition_start` を使えません (大文字小文字を区別しない)。`partition_ms` と `partition_start_ms` は、以前の Hive 形式のパスを DuckDB の `hive_partitioning` で読むときに現れる名前であるため、予約されています。データファイルには、ユーザーのカラムの後ろに `_ake_partition_start` (timestamp) のカラムが入ります。
 
-## スナップショットの保持
+## リテンション
 
-`snapshotRetentionCount` は、テーブルごとに最新のスナップショットを保持する数です。最新のスナップショットに含まれる行を、経過時間で削除する設定ではありません。
+古いデータを削除してストレージの空き容量を増やすには、`retention` を指定します。次の例では、全体を 7 日、`debug_logs` だけを 1 日に設定します。
 
 ```typescript
 import { Store } from "@shiguredo/ake";
 
 const store = await Store.open({
   directory: "ake",
-  // 既定は 2。1 以上で指定する
-  snapshotRetentionCount: 2,
-  // ログを 7 日間保持する。指定しない限り、時間による削除は行わない
-  retention: { maxAgeMs: 7 * 24 * 3_600_000 },
+  retention: {
+    maxAgeMs: 7 * 24 * 3_600_000,
+    tableMaxAgeMs: { debug_logs: 24 * 3_600_000 },
+  },
 });
 ```
 
-- 保持数を超えた古いスナップショットは、そのテーブルの新しい版を公開するときにカタログから外す
-- 期限切れのバージョンは `snapshot(version)` で読めなくなる。保持しているバージョンは `snapshotVersions(table)` で取得できる
-- `snapshotAt(timestampMs)` は、指定した時刻以前の最新のスナップショットを返す。指定した時刻より後に作られたテーブルと、その時刻以前の版を保持していないテーブルは結果に含まれない。登録しているどのテーブルにも該当する版がない場合だけ `SnapshotAtNotFoundError` になる
-- `retention` を指定すると、期限切れのパーティションを最新の版から外す。そのパーティションを参照する過去版も、保持数にかかわらず外す
-- `retention` を指定しない限り、リテンションは無効であり、期間による削除は行わない
+- `retention` を省略するか、`false` または `{}` を指定すると、経過時間ではデータを削除しない
 - 期限の判定には、カタログに保存したパーティションの開始時刻と、パスから復元した spec ID を使う。開始時刻を記録していない古いファイルだけ、パスから開始時刻も復元する。パーティションの幅は、その spec の時間 transform から決める
-- 他の版から参照されなくなった Parquet は、読み取りが終わった後に OPFS から削除する。追記やストアの閉鎖は不要
-- 同じストアを同時に開くタブには、同じ `retention` と `snapshotRetentionCount` を指定する。`snapshot()` を直接開いた場合は読み終わったら `close()` を呼ぶ。閉じ忘れを避けるには `withSnapshot()` を使う
+- 期限切れのパーティションを除いた新しい版を公開すると、そのデータを参照する過去の版も失効する。最小保持数や保持期間を満たす版でも、`unsupportedOptions.snapshotRetention` が `false` でも失効する
+- その他の版は、既定では現行版を含む最新 2 版に加えて、公開から 5 日以内の版も残す。どちらの条件にも当てはまらない版は、そのテーブルの新しい版を公開するときにカタログから外す
+- 保持している版は `snapshotVersions(table)` で取得できる。失効した版は `snapshot(version)` で読めない
+- `snapshotAt(timestampMs)` と Iceberg の `snapshot-log` は、最後の欠番より後の連続した版だけを対象にする。欠番より前の版も、保持していれば `snapshot(version)` で読める
+- どの版からも参照されなくなった Parquet と Puffin は、読み取りが終わった後に OPFS から削除する。追記やストアの閉鎖は不要
+- 同じストアを同時に開くタブでは、`unsupportedOptions` も含め、既定値を補った後の設定を一致させる。`snapshot()` を直接開いた場合は読み終わったら `close()` を呼ぶ。閉じ忘れを避けるには `withSnapshot()` を使う
 
 ## 行の削除
 
@@ -357,20 +365,20 @@ JSON のテキスト 1 件が 1 行になります。型付きのカラムへ写
 
 Ake は、追加したデータを既定でおよそ 5 秒ごとに自動でコミットし、Iceberg の新しいスナップショットとして公開する。タブを閉じる前に確実に保存したい場合は `commit()` の完了を待つ。コンパクションでは、小さなファイルを 1 つにまとめて書き直し、行を変えずにカタログを新しいスナップショットへ切り替える。
 
-- 小さなファイルが 12 個たまるたびに、自動で 1 つにまとめる (`autoCompactMinSegments`)
-- 自動コミットを無効 (`autoCommitIntervalMs` が 0 以下) にしても、リテンション、GC、自動コンパクションは保守周期で動く
-- `store.compact()` で、好きなときにまとめることもできる
-- 古いカタログバージョンは `snapshotRetentionCount` に基づいて期限切れになる
+- 既定では、同じパーティションで一度にまとめられるファイルが 12 個以上になると自動でまとめる
+- `compaction: { automatic: false }` で自動コンパクションだけを止められる。自動コミット、期限切れの判定、ファイル回収は止まらない
+- 手動の `store.compact()` は 2 個からまとめられる。自動実行を止めても `targetFileSizeBytes` を指定できる
+- 元のファイルは、どの版からも参照されなくなり、読み取りが終わってから削除する
 
 ```typescript
-// まとめられるファイルがなくなるまで、まとめて書き直す
+// まとめられる範囲を 1 つ書き直す。まだまとめられるファイルがあれば繰り返し呼ぶ
 const result = await store.compact();
 console.log(result.compacted, result.replaced);
 ```
 
 - まとめる対象
-  - 同じテーブルの同じパーティションにあり、連番が隣り合う、確定済みのセグメント
-  - `segmentMaxBytes` より小さく、まとめた後の合計が `segmentMaxBytes` 以下になるもの
+  - 同じテーブルの同じ partition spec とパーティションに属し、連番が隣り合う、公開済みのセグメント
+  - 入力の合計サイズが `compaction.targetFileSizeBytes` 以下になるもの
   - スキーマが同じもの。過去のパーティションのセグメントも対象になる
 
 - まとめ方
@@ -381,8 +389,6 @@ console.log(result.compacted, result.replaced);
   - 公開する前に終了した場合は、元のセグメントがそのまま残る
   - 公開した後、ファイルを削除する前に終了した場合は、次に開くときの GC で参照されなくなったファイルを削除する
   - どの時点で終了しても、コンパクションでは行は失われない
-- 自動のコンパクション
-  - 他より極端に大きなセグメントは、対象から外す。大きくなったセグメントを、小さなセグメントが少したまるたびに丸ごと書き直さないためである
 - 読めるファイル
   - ake が書いた形のファイルだけを読む。それ以外の形のファイルは、対象から外す
 - 取得済みの一覧

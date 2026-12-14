@@ -11,7 +11,6 @@ import type { PartitionDefinition } from "@shiguredo/ake";
 /** デモ用のストアのディレクトリの名前 */
 const DEMO_DIRECTORY = "ake-example-null-partition";
 
-/** デモ用のパーティションの幅 (ミリ秒)。値 transform では幅を使わない */
 /**
  * デモで作るテーブル
  *
@@ -68,11 +67,7 @@ async function removeDemoDirectory(): Promise<void> {
 export async function runNullPartitionDemo(): Promise<readonly NullPartitionRow[]> {
   // 前回のデモが残したディレクトリがあれば、開き直す前に削除する
   await removeDemoDirectory();
-  const store = await Store.open({
-    directory: DEMO_DIRECTORY,
-    autoCommitIntervalMs: 0,
-    autoCompactMinSegments: 0,
-  });
+  const store = await Store.open({ directory: DEMO_DIRECTORY, compaction: { automatic: false } });
   try {
     for (const definition of DEMO_TABLES) {
       const table = await store.table(

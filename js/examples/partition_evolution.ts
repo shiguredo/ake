@@ -47,11 +47,7 @@ async function removeDemoDirectory(): Promise<void> {
 export async function runPartitionEvolutionDemo(): Promise<readonly PartitionEvolutionRow[]> {
   // 前回のデモが残したディレクトリがあれば、開き直す前に削除する
   await removeDemoDirectory();
-  const store = await Store.open({
-    directory: DEMO_DIRECTORY,
-    autoCommitIntervalMs: 0,
-    autoCompactMinSegments: 0,
-  });
+  const store = await Store.open({ directory: DEMO_DIRECTORY, compaction: { automatic: false } });
   try {
     const table = await store.table(DEMO_TABLE, { id: "int32", kind: "string" });
     // 最初は spec 0 (受け付けた時刻の 1 時間ごと) で書く

@@ -197,6 +197,9 @@ test("Iceberg の仮想 FS 読み取りを一通り検証する", async ({ page,
   const maintenance = scenarioOf(results, "maintenance_without_auto_commit");
   assertSucceeded(maintenance);
   assert.equal(maintenance.details["dataFiles"], 1);
+  // 3 ファイルあるテーブルだけが自動で統合され、2 ファイルのテーブルは手動で統合できる
+  assert.equal(maintenance.details["belowThreshold"], 2);
+  assert.deepEqual(maintenance.details["manual"], { compacted: 1, replaced: 2 });
   assert.deepEqual(maintenance.details["errors"], []);
   assert.deepEqual(maintenance.details["ids"], [1, 2, 3]);
 
@@ -428,6 +431,44 @@ test("Iceberg の仮想 FS 読み取りを一通り検証する", async ({ page,
   assert.equal(retention.details["countAfterRestart"], 1);
   assert.equal(retention.details["totalAfterRestart"], 42);
 
+  for (const name of ["retention_history", "retention_history_only"]) {
+    const history = scenarioOf(results, name);
+    assertSucceeded(history);
+    const { details } = history;
+    assert.equal(details["compacted"], 1);
+    // 統合前の 2 ファイルと統合後の 1 ファイル、それぞれの削除ベクターを回収する。
+    assert.equal(details["oldData"], 3);
+    assert.equal(details["oldDeletes"], 2);
+    assert.deepEqual(details["beforeExpiry"], [2, 4]);
+    assert.equal(details["deleted"], true);
+    const first = Number(details["lastExpired"]) + 1;
+    // 履歴だけを更新する場合、最初の空の版 (v2) と、更新前後の 2 版が残る。
+    const expected = name === "retention_history_only" ? [2, first, first + 1] : [first];
+    assert.deepEqual(details["versions"], expected);
+    assert.deepEqual(details["repeated"], expected);
+    assert.equal(details["count"], 1);
+    assert.equal(details["total"], 4);
+    assert.deepEqual(details["afterRestart"], [...expected, Number(expected.at(-1)) + 1]);
+    assert.deepEqual(details["ids"], [4, 5]);
+  }
+
+  const configDefaults = scenarioOf(results, "config_defaults");
+  assertSucceeded(configDefaults);
+  // 省略時はデータを消さず、スナップショットは最新 2 版と最大 5 日を残す
+  assert.deepEqual(configDefaults.details["defaultSnapshot"], {
+    minCount: 2,
+    maxAgeMs: 5 * 24 * 3_600_000,
+  });
+  // どちらの設定も maxAgeMs を使うが、指定した期間は独立している
+  assert.deepEqual(configDefaults.details["customSnapshot"], {
+    minCount: 1,
+    maxAgeMs: 3_600_000,
+  });
+  assert.deepEqual(configDefaults.details["customExpiration"], {
+    maxAgeMs: 86_400_000,
+    tableMaxAgeMs: { events: 7_200_000 },
+  });
+
   const restartReclaim = scenarioOf(results, "restart_pending_reclaim");
   assertSucceeded(restartReclaim);
   assert.equal(restartReclaim.details["wrongCatalogRejected"], true);
@@ -437,11 +478,11 @@ test("Iceberg の仮想 FS 読み取りを一通り検証する", async ({ page,
   assert.deepEqual(reopenedPaths, expectedPaths);
   assert.deepEqual(remainingPaths, expectedPaths);
 
-  const autoMaintenance = scenarioOf(results, "auto_maintenance");
-  assertSucceeded(autoMaintenance);
-  assert.equal(autoMaintenance.details["segments"], 1);
-  assert.equal(autoMaintenance.details["count"], 13);
-  assert.equal(autoMaintenance.details["total"], 91);
+  const manualCompaction = scenarioOf(results, "manual_compaction");
+  assertSucceeded(manualCompaction);
+  assert.equal(manualCompaction.details["segments"], 1);
+  assert.equal(manualCompaction.details["count"], 14);
+  assert.equal(manualCompaction.details["total"], 105);
 
   const crashGc = scenarioOf(results, "crash_gc_open");
   assertSucceeded(crashGc);
@@ -904,6 +945,8 @@ test("Iceberg の仮想 FS 読み取りを一通り検証する", async ({ page,
   assert.equal(emptySchema.details["commitError"], "");
   // 保持期間でデータを外した版は、データファイルが 0 件である
   assert.equal(emptySchema.details["beforeRows"], 0);
+  // 履歴の自動削除が無効でも、期限切れの行を含む直前の版は開けない
+  assert.equal(emptySchema.details["previousExpired"], true);
   assert.equal(emptySchema.details["extendedAfterInitial"], 1);
   assert.equal(emptySchema.details["count"], 2);
   assert.deepEqual(emptySchema.details["regions"], ["osa", "tyo"]);

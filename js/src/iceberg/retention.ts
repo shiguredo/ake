@@ -7,12 +7,82 @@
 
 import type { MaintenanceClock } from "../messages.ts";
 import { isTimeTransformName } from "../partition.ts";
-import { normalizeRetention } from "../retention.ts";
 import type { RetentionOptions } from "../retention.ts";
 import type { PartitionDefinition } from "../schema.ts";
 import { parseSealedSegmentPath } from "../segment_path.ts";
 
-export type { RetentionOptions } from "../retention.ts";
+/** 新しい版のメタデータとカタログの更新に使う、同じ時点の保持判定 */
+export interface SnapshotHistory<Version> {
+  readonly retained: readonly Version[];
+  readonly expired: readonly Version[];
+}
+
+/** コンパクションで別のパスになった入力も含め、各版が参照するデータの期限を調べる */
+export function partitionSnapshotsByData<
+  File,
+  Version extends { readonly dataFiles: readonly File[] },
+>(versions: readonly Version[], expiredFile: (file: File) => boolean): SnapshotHistory<Version> {
+  const retained: Version[] = [];
+  const expired: Version[] = [];
+  for (const version of versions) {
+    if (version.dataFiles.some(expiredFile)) {
+      expired.push(version);
+    } else {
+      retained.push(version);
+    }
+  }
+  return { retained, expired };
+}
+
+/** 版番号は公開ごとに 1 ずつ増える。欠番より前の版は Iceberg の snapshot-log からも外れる */
+export function snapshotAtTime<Version extends { readonly version: number }>(
+  versions: readonly Version[],
+  lastUpdatedMsOf: (version: Version) => number,
+  timestampMs: number,
+): Version | undefined {
+  let expected = versions.at(-1)?.version;
+  for (let index = versions.length - 1; index >= 0; index--) {
+    const version = versions[index];
+    if (version === undefined || version.version !== expected) {
+      break;
+    }
+    if (lastUpdatedMsOf(version) <= timestampMs) {
+      return version;
+    }
+    expected = version.version - 1;
+  }
+  return undefined;
+}
+
+/**
+ * 次のスナップショットを公開するときに、過去版を保持する版と外す版に分ける
+ *
+ * 最新の `minCount - 1` 版は、公開からの経過時間にかかわらず残す。
+ * `maxAgeMs` 以内の版も残す。最大期間に 0 以下を指定した場合は、期間による保持を
+ * 行わず、件数だけで決める。
+ */
+export function partitionPreviousSnapshots<Version>(
+  versions: readonly Version[],
+  lastUpdatedMsOf: (version: Version) => number,
+  minCount: number,
+  maxAgeMs: number,
+  nowMs: number,
+): SnapshotHistory<Version> {
+  // 新しい版を公開するため、保持数のうち 1 つを新しい版に使う
+  const keepCount = Math.max(0, minCount - 1);
+  const countStart = Math.max(0, versions.length - keepCount);
+  const cutoff = nowMs - maxAgeMs;
+  const retained: Version[] = [];
+  const expired: Version[] = [];
+  for (const [index, version] of versions.entries()) {
+    if (index >= countStart || (maxAgeMs > 0 && lastUpdatedMsOf(version) >= cutoff)) {
+      retained.push(version);
+    } else {
+      expired.push(version);
+    }
+  }
+  return { retained, expired };
+}
 
 /** 1 時間のミリ秒。hour transform のウィンドウの幅である */
 const HOUR_MS = 3_600_000;
@@ -22,13 +92,6 @@ const DAY_MS = 86_400_000;
 
 /** 月 transform の最小のウィンドウの幅。2 月の 28 日である */
 const MINIMUM_MONTH_MS = 28 * DAY_MS;
-
-/** カタログやストレージを開く前にオプションを検証する */
-export function normalizeIcebergRetention(
-  retention: RetentionOptions | false | undefined,
-): RetentionOptions | undefined {
-  return normalizeRetention(retention);
-}
 
 /** 対象テーブルの保持期間を返す。オブジェクトの継承プロパティは設定として扱わない */
 export function retentionAgeOf(retention: RetentionOptions, table: string): number | undefined {

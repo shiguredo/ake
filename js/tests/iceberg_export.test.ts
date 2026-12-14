@@ -13,7 +13,7 @@
 
 import { assert, test } from "vite-plus/test";
 
-import { buildDeleteSnapshot } from "../src/iceberg/export.ts";
+import { buildDeleteSnapshot, buildHistorySnapshot } from "../src/iceberg/export.ts";
 import {
   at,
   buildTwoPartitionRecord,
@@ -163,6 +163,50 @@ test("保持する版の履歴と metadata-log は、カタログの記録から
   ]);
   // 履歴のスナップショットも、元の manifest list を指したまま残る
   assert.equal(snapshotAt(metadata, 0)["manifest-list"], record.manifestListPath);
+});
+
+test("過去版だけを失効させても、現行版のファイルと 64 bit の行 ID を変えない", async () => {
+  const startingRowId = 9_007_199_254_740_993n;
+  const record = await buildTwoPartitionRecord(startingRowId);
+  const first = at(dataFilesOf(record), 0);
+  // 古いデータを現行版からだけ除いた、以前のリテンション処理の結果を作る。
+  const deleted = await buildDeleteSnapshot(record, new Set([first.relativePath]), [record]);
+  const updated = await buildHistorySnapshot(deleted, [deleted]);
+  const previous = readMetadata(deleted.metadataBytes);
+  const metadata = readMetadata(updated.metadataBytes);
+  const ids = [
+    numberOf(previous, "current-snapshot-id"),
+    numberOf(metadata, "current-snapshot-id"),
+  ];
+  assert.equal(updated.version, deleted.version + 1);
+  assert.deepEqual(updated.dataFiles, deleted.dataFiles);
+  assert.deepEqual(metadata["schemas"], previous["schemas"]);
+  assert.equal(currentSummaryOf(metadata)["operation"], "replace");
+  assert.deepEqual(snapshotIdsOf(metadata, "snapshots"), ids);
+  assert.deepEqual(snapshotIdsOf(metadata, "snapshot-log"), ids);
+  assert.deepEqual(metadata["metadata-log"], [
+    { "timestamp-ms": previous["last-updated-ms"], "metadata-file": deleted.metadataPath },
+  ]);
+  // JSON.parse は安全な整数を超えた値を丸めるため、元の行数から求めた値を文字列で比べる。
+  const nextRowId = dataFilesOf(record).reduce(
+    (id, file) => id + BigInt(file.recordCount),
+    startingRowId,
+  );
+  const updatedJson = new TextDecoder().decode(updated.metadataBytes);
+  assert.match(updatedJson, new RegExp(`"next-row-id":\\s*${nextRowId}\\b`, "u"));
+});
+
+test("途中の版が失効したとき、古い版を snapshots に残しても snapshot-log は途切れた後から始める", async () => {
+  const first = await buildTwoPartitionRecord();
+  const second = await buildHistorySnapshot(first, [first]);
+  const third = await buildHistorySnapshot(second, [first, second]);
+  const fourth = await buildHistorySnapshot(third, [first, third]);
+  const metadata = readMetadata(fourth.metadataBytes);
+  const ids = [first, third, fourth].map((record) =>
+    numberOf(readMetadata(record.metadataBytes), "current-snapshot-id"),
+  );
+  assert.deepEqual(snapshotIdsOf(metadata, "snapshots"), ids);
+  assert.deepEqual(snapshotIdsOf(metadata, "snapshot-log"), ids.slice(1));
 });
 
 test("消すファイルが記録に無い場合は、取り違えを隠さずにエラーにする", async () => {

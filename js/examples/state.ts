@@ -98,9 +98,6 @@ export const SEGMENT_INTERVAL_MS = 5000;
  */
 export const COMPACTION_MIN_SEGMENTS = 12;
 
-/** テーブルごとに保持する最新のスナップショット数。画面の説明にも使う */
-export const SNAPSHOT_RETENTION_COUNT = 2;
-
 /** ログを保存する期間 (分)。パーティション (1 時間) の終了から数える */
 export const RETENTION_MINUTES = 60;
 
@@ -776,7 +773,6 @@ async function openStoreNow(): Promise<void> {
     storeStatus.value = "opening";
     opened = await Store.open({
       directory: DIRECTORY,
-      snapshotRetentionCount: SNAPSHOT_RETENTION_COUNT,
       retention: { maxAgeMs: RETENTION_MINUTES * 60_000 },
     });
     opened.onDropped = (dropped): void => {

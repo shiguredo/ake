@@ -8,7 +8,6 @@ import {
   PRESETS,
   RETENTION_MINUTES,
   SEGMENT_INTERVAL_MS,
-  SNAPSHOT_RETENTION_COUNT,
   activeQuery,
   appendedRows,
   busy,
@@ -269,14 +268,14 @@ function DataFiles(): JSX.Element {
         時間ごとのパーティションごとに、データファイルの数と行数を表示します。
       </p>
       <p class="mb-3 text-sm text-slate-600">
-        小さなデータファイルが {COMPACTION_MIN_SEGMENTS} 個たまると、自動で 1
+        同じパーティションにまとめられるデータファイルが {COMPACTION_MIN_SEGMENTS}{" "}
+        個以上たまると、自動で 1
         つのデータファイルへまとめて書き直します。行は失われず、内容も変わりません。
       </p>
       <p class="mb-3 text-sm text-slate-600">
-        テーブルごとに最新のスナップショットを最大 {SNAPSHOT_RETENTION_COUNT} 件保持します。
         ログをまとめた 1 時間の区間が終わってから {RETENTION_MINUTES}
-        分を過ぎると、その区間のデータと、それを参照する過去の版を削除します。
-        読み取りが終われば、ストアを開いたままファイルの容量が空きます。
+        分が過ぎると、その区間のログを最新版から外します。そのログを含む過去版も開けなくなります。
+        どの版も参照しなくなり、読み取りも終わったファイルから削除します。
         開き直したときは、時計のずれに備えて保存済みのデータに猶予を置きます。
       </p>
       {/* ファイルは数秒ごとに増え、まとめると減る。そのたびに下の区画が動かないよう、
