@@ -6,7 +6,13 @@ import { Store } from "@shiguredo/ake";
 import { render } from "preact";
 import type { JSX } from "preact";
 
-import { DIRECTORY, openEventStore, runAggregate, startCollection } from "./events.ts";
+import {
+  DIRECTORY,
+  downloadParquet,
+  openEventStore,
+  runAggregate,
+  startCollection,
+} from "./events.ts";
 import type { Collection, Results } from "./events.ts";
 import {
   BACKUP_NAME,
@@ -60,7 +66,14 @@ function refreshRegistration(): void {
   }
 }
 
-type Action = "register" | "backup" | "unlock" | "read" | "reset";
+type Action =
+  | "register"
+  | "backup"
+  | "unlock"
+  | "read"
+  | "downloadEncrypted"
+  | "downloadDecrypted"
+  | "reset";
 
 /**
  * 本人確認を済ませた鍵で処理する。まだ本人確認をしていなければ、ここでパスキーの
@@ -107,7 +120,9 @@ async function run(action: Action): Promise<void> {
     }
   }
   running.value = true;
-  result.value = undefined;
+  if (action !== "downloadEncrypted" && action !== "downloadDecrypted") {
+    result.value = undefined;
+  }
   status.value = "登録情報を確認しています…";
   let failure = "登録情報の確認に失敗しました。ブラウザのサイトデータの設定を確認してください。";
   try {
@@ -187,6 +202,20 @@ async function run(action: Action): Promise<void> {
       failure = useBackup.value
         ? "復号に失敗しました。予備のパスキーと登録情報を確認してください。"
         : "本人確認に失敗しました。登録したパスキーを使用してください。";
+      if (action === "downloadEncrypted" || action === "downloadDecrypted") {
+        const decrypt = action === "downloadDecrypted";
+        await withKey(useBackup.value ? "backup" : "passkey", selected, async (key) => {
+          status.value = decrypt
+            ? "復号した Parquet をダウンロードしています…"
+            : "暗号化された Parquet をダウンロードしています…";
+          const count = await downloadParquet(key, decrypt);
+          status.value =
+            count === 0
+              ? "ダウンロードする Parquet がありません。先に統計情報を収集してください。"
+              : `${count} ファイルを、${decrypt ? "復号した状態で" : "暗号化されたまま"}ダウンロードしました。`;
+        });
+        return;
+      }
       if (action === "unlock") {
         await withKey(useBackup.value ? "backup" : "passkey", selected, async (key) => {
           status.value = "鍵を取得し、保存済みのデータと同じ鍵かを確かめています…";
@@ -488,6 +517,29 @@ function EncryptionApp(): JSX.Element {
         >
           保存済みのデータを集計
         </button>
+        <h3 class="mt-5 text-sm font-semibold">Parquet をダウンロードする</h3>
+        <p class="my-2 text-sm text-slate-600">
+          保存したままの暗号化された Parquet と、Ake が復号した Parquet
+          をダウンロードできます。どちらも鍵を取得している必要があります。
+        </p>
+        <div class="flex flex-wrap gap-2">
+          <button
+            type="button"
+            class="rounded border border-sky-700 px-4 py-2 text-sm font-medium text-sky-800 hover:bg-sky-50 disabled:opacity-50"
+            disabled={busy || !unlocked.value || collecting.value}
+            onClick={() => void run("downloadEncrypted")}
+          >
+            暗号化された Parquet をダウンロード
+          </button>
+          <button
+            type="button"
+            class="rounded border border-sky-700 px-4 py-2 text-sm font-medium text-sky-800 hover:bg-sky-50 disabled:opacity-50"
+            disabled={busy || !unlocked.value || collecting.value}
+            onClick={() => void run("downloadDecrypted")}
+          >
+            復号した Parquet をダウンロード
+          </button>
+        </div>
       </section>
       {result.value !== undefined && <Summary data={result.value} />}
       <section class="rounded-lg border border-slate-200 bg-white p-4 text-sm shadow-sm">

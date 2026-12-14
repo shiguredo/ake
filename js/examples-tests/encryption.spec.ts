@@ -2,8 +2,9 @@
 // PRF の結果や暗号鍵はテスト側に取り出さず、再読み込み後も同じデータを読めることで確認する。
 
 import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
 
-import type { CDPSession, Page } from "@playwright/test";
+import type { CDPSession, Download, Page } from "@playwright/test";
 
 import { test } from "../e2e-tests/fixtures.ts";
 
@@ -122,6 +123,40 @@ async function checkTotals(page: Page): Promise<number> {
   return total;
 }
 
+/** ボタンからダウンロードした Parquet の先頭 4 バイトを集める */
+async function downloadHeaders(page: Page, buttonName: string): Promise<string[]> {
+  const downloads: Download[] = [];
+  const listener = (download: Download): void => {
+    downloads.push(download);
+  };
+  page.on("download", listener);
+  try {
+    await page.getByRole("button", { name: buttonName }).click();
+    const status = page.getByRole("status").filter({ hasText: "ダウンロードしました" });
+    await status.waitFor();
+    const text = ((await status.textContent()) ?? "").trim();
+    const count = /^(?<count>[0-9]+) ファイルを、/u.exec(text)?.groups?.["count"];
+    const expected = Number(count ?? Number.NaN);
+    // ダウンロードのイベントは、画面の更新より後に届くことがある
+    for (let attempt = 0; attempt < 100 && downloads.length < expected; attempt += 1) {
+      await page.waitForTimeout(50);
+    }
+    assert.equal(downloads.length, expected, "ダウンロードしたファイル数が画面の表示と一致しない");
+    const headers: string[] = [];
+    for (const download of downloads) {
+      const path = await download.path();
+      if (path === null) {
+        throw new Error("ダウンロードしたファイルのパスがありません");
+      }
+      const bytes = await readFile(path);
+      headers.push(bytes.subarray(0, 4).toString("latin1"));
+    }
+    return headers;
+  } finally {
+    page.off("download", listener);
+  }
+}
+
 /** 収集を始め、行が追加されてから止める */
 async function collectStats(page: Page): Promise<void> {
   await page.getByRole("button", { name: "収集を始める" }).click();
@@ -161,6 +196,11 @@ test("パスキーで暗号化したストアに WebRTC の統計情報を収集
   await collectStats(page);
   await read.click();
   const before = await checkTotals(page);
+  // ダウンロードしたファイルは、暗号化されたままなら PARE、復号すると PAR1 で始まる
+  const encrypted = await downloadHeaders(page, "暗号化された Parquet をダウンロード");
+  assert.ok(encrypted.length > 0 && encrypted.every((header) => header === "PARE"));
+  const decrypted = await downloadHeaders(page, "復号した Parquet をダウンロード");
+  assert.ok(decrypted.length > 0 && decrypted.every((header) => header === "PAR1"));
   // 鍵を破棄すると、収集も集計もできなくなる
   await page.getByRole("button", { name: "鍵を破棄する" }).click();
   await page.getByRole("status").filter({ hasText: "鍵を破棄しました" }).waitFor();

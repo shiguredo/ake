@@ -290,6 +290,38 @@ export async function startCollection(
   };
 }
 
+/**
+ * 保存した Parquet をダウンロードする
+ *
+ * decrypt が true なら復号したファイル、false なら暗号化されたままのファイルを保存する。
+ * ダウンロードしたファイル数を返す。
+ */
+export async function downloadParquet(key: Uint8Array, decrypt: boolean): Promise<number> {
+  const store = await openEventStore(key);
+  try {
+    await store.openJsonTable(STATS_TABLE, STATS_SCHEMA);
+    // decrypt: true で開いたスナップショットの getFile は復号したファイルを返す
+    const snapshot = await store.snapshot({ decrypt });
+    try {
+      const prefix = decrypt ? "decrypted" : "encrypted";
+      for (const segment of snapshot.segments) {
+        const file = await snapshot.getFile(segment);
+        const url = URL.createObjectURL(file);
+        const anchor = document.createElement("a");
+        anchor.href = url;
+        anchor.download = `${prefix}-${segment.id.replaceAll("/", "-")}.parquet`;
+        anchor.click();
+        URL.revokeObjectURL(url);
+      }
+      return snapshot.segments.length;
+    } finally {
+      await snapshot.close();
+    }
+  } finally {
+    await store.close();
+  }
+}
+
 /** 保存済みの統計情報を、Ake と DuckDB の 3 通りで集計して比べる */
 export async function runAggregate(key: Uint8Array): Promise<Results | undefined> {
   const store = await openEventStore(key);
