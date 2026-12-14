@@ -125,6 +125,8 @@ test("パスキーで暗号化した Parquet を再読み込み後も Iceberg �
   const read = page.getByRole("button", { name: "保存済みのデータを集計" });
   assert.ok(await append.isDisabled());
   await page.getByRole("button", { name: "パスキーを登録" }).click();
+  // 登録が終わるまで、ほかの操作は受け付けない。完了の表示を待ってから次へ進む
+  await page.getByRole("status").filter({ hasText: "パスキーを登録しました" }).waitFor();
   // 追記する前の集計では、空のファイルを作らない。
   await read.click();
   await page.getByRole("status").filter({ hasText: "保存済みのデータはありません" }).waitFor();
@@ -167,6 +169,7 @@ test("パスキーで暗号化した Parquet を再読み込み後も Iceberg �
   assert.ok(await guidance.isVisible());
   await page.getByRole("button", { name: "パスキーを登録" }).click();
   await remove.waitFor();
+  await page.getByRole("status").filter({ hasText: "パスキーを登録しました" }).waitFor();
   assert.ok(await read.isEnabled());
 });
 
@@ -177,6 +180,8 @@ test("事前に予備を登録すると、元のパスキーを失っても同�
   await page.goto("/encryption/");
   await page.getByRole("button", { name: "パスキーを登録" }).click();
   const append = page.getByRole("button", { name: "3 件を追記して集計" });
+  // 登録が終わるまで、ほかの操作は受け付けない。完了の表示を待ってから次へ進む
+  await page.getByRole("status").filter({ hasText: "パスキーを登録しました" }).waitFor();
   await append.click();
   await checkTotals(page, 1);
   await page.getByRole("button", { name: "予備を登録" }).click();
