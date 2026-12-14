@@ -412,7 +412,7 @@ function openDatabase(request: IDBOpenDBRequest, name: string): Promise<IDBDatab
 }
 
 /** カタログの保存形式の版。オブジェクトストアの構成を変えたら上げる */
-const CATALOG_VERSION = 4;
+export const CATALOG_VERSION = 4;
 
 /** IndexedDB から読んだ値が、カタログのレコードかどうかを判定する */
 function isCatalogRecord(value: unknown): value is CatalogRecord {
@@ -529,28 +529,33 @@ export class IcebergCatalog {
       },
       { once: true },
     );
-    const database = await openDatabase(request, name).catch((error: unknown) => {
-      // 移行元を開けなかった理由を分けて伝える。不在と旧版とより新しい版では、利用者が行うことが違う
+    const database = await openDatabase(request, name).catch(async (error: unknown) => {
+      // より新しい版のカタログは、どの入口でも開けない。実際の版は、開き直さずに一覧から読む
+      if (error instanceof DOMException && error.name === "VersionError") {
+        const databases = await indexedDB.databases();
+        const actual = databases.find((entry) => entry.name === name)?.version;
+        throw new Error(
+          `iceberg catalog was created by a newer Ake version: name=${name}, expected=${CATALOG_VERSION}, actual=${actual ?? "unknown"}; open the store with that Ake version`,
+          { cause: error },
+        );
+      }
       if (mode !== "existing") {
         throw error;
       }
-      if (previousVersion > 0) {
+      // 移行元を開けなかった理由を分けて伝える。旧版と不在では、利用者が行うことが違う
+      if (error instanceof DOMException && error.name === "AbortError" && previousVersion > 0) {
+        // 移行元を開くときは自分で中断するため、ここに来る中断は旧版によるものである
         throw new Error(
           `iceberg catalog was created by an older Ake version: name=${name}, expected=${CATALOG_VERSION}, actual=${previousVersion}; open the store once with this Ake version`,
           { cause: error },
         );
       }
-      if (error instanceof DOMException && error.name === "VersionError") {
-        throw new Error(
-          `iceberg catalog was created by a newer Ake version: name=${name}, expected=${CATALOG_VERSION}; open the store with that Ake version`,
-          { cause: error },
-        );
-      }
       if (error instanceof DOMException && error.name === "AbortError") {
         // 更新前の版が 0 の中断は、カタログが無いことを表す
-        throw new Error(`iceberg catalog is missing: name=${name}, expected=an existing catalog`, {
-          cause: error,
-        });
+        throw new Error(
+          `iceberg catalog is missing: name=${name}, expected=an existing catalog, actual=missing`,
+          { cause: error },
+        );
       }
       throw error;
     });

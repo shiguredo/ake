@@ -324,7 +324,7 @@ export class OpfsStorage implements StorageBackend {
    * 検証値を一時ファイルへ書いてから確定させる
    *
    * 確定名で書きかけが残ると、壊れた検証値は上書きされず、ストアを開けなくなる。
-   * そのため書きかけは確定名で読ませず、失敗したときは一時ファイルも残さない。
+   * そのため書きかけは確定名で読ませず、失敗したときは一時ファイルも残さないようにする。
    */
   async #saveEncryptionBinding(binding: Blob): Promise<void> {
     const handle = await this.#root.getFileHandle(`${ENCRYPTION_FILE}.tmp`, { create: true });

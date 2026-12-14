@@ -2602,7 +2602,8 @@ test("移行元のカタログが無い場合と古い版の場合は、理由�
   // 移行先には、ディレクトリもカタログも作られない
   assert.equal(result.destinationCreated, false);
   assert.equal(result.destinationCatalog, undefined);
-  assert.match(result.olderError, /created by an older Ake version: .*expected=4, actual=3/u);
+  assert.match(result.olderError, /created by an older Ake version: .*actual=\d+/u);
+  assert.match(result.newerError, /created by a newer Ake version/u);
   // 中断した更新で移行元の版は上がらない
   assert.equal(result.olderVersion, 3);
 });

@@ -32,7 +32,12 @@ import {
 } from "@shiguredo/ake/api";
 import type { IcebergTableData } from "@shiguredo/ake/api";
 
-import { lastUpdatedMsOf, openCatalog, toIcebergCatalogRecord } from "../src/iceberg/catalog.ts";
+import {
+  CATALOG_VERSION,
+  lastUpdatedMsOf,
+  openCatalog,
+  toIcebergCatalogRecord,
+} from "../src/iceberg/catalog.ts";
 import type { CatalogRecord, IcebergCatalog } from "../src/iceberg/catalog.ts";
 import { partitionSpecsOfMetadata, userFieldsOfMetadata } from "../src/iceberg/catalog_schema.ts";
 import { buildDeleteSnapshot } from "../src/iceberg/export.ts";
@@ -2068,12 +2073,28 @@ async function prepareCopySource(name: string) {
 
 /** ディレクトリがあるかを返す */
 async function directoryExists(name: string): Promise<boolean> {
+  const root = await navigator.storage.getDirectory();
   try {
-    const root = await navigator.storage.getDirectory();
     await root.getDirectoryHandle(name, { create: false });
     return true;
-  } catch {
-    return false;
+  } catch (error) {
+    // 無い場合だけ false にする。確認できなかった場合は、確かめられていないことを表す
+    if (error instanceof DOMException && error.name === "NotFoundError") {
+      return false;
+    }
+    throw error;
+  }
+}
+
+/** OPFS のディレクトリを消す。無い場合は何もしない */
+async function removeDirectory(name: string): Promise<void> {
+  const root = await navigator.storage.getDirectory();
+  try {
+    await root.removeEntry(name, { recursive: true });
+  } catch (error) {
+    if (!(error instanceof DOMException && error.name === "NotFoundError")) {
+      throw error;
+    }
   }
 }
 
@@ -2110,39 +2131,63 @@ function replaceCatalog(catalogName: string, version: number): Promise<void> {
   });
 }
 
-/** 移行元のカタログが無い場合と、古い版で作られていた場合に、理由の分かるエラーで止まるかを確かめる */
+/**
+ * 移行元のカタログが無い場合と、古い版・新しい版で作られていた場合に、理由の分かるエラーで止まり、
+ * 移行先を作らず、移行元の版も変えないことを確かめる
+ */
 async function encryptedCopyCatalogErrors() {
-  const missing = await prepareCopySource("copy-missing");
-  try {
-    await replaceCatalog(missing.catalogName, 0);
-    const missingError = await errorOfOperation(() =>
-      IcebergStore.copyEncrypted(missing.source, missing.destination),
-    );
-    const older = await prepareCopySource("copy-old");
+  const cases = [
+    { key: "missing", name: "copy-missing", version: 0 },
+    { key: "older", name: "copy-old", version: CATALOG_VERSION - 1 },
+    { key: "newer", name: "copy-new", version: CATALOG_VERSION + 1 },
+  ] as const;
+  const observed = new Map<
+    string,
+    { error: string; created: boolean; catalog: number | undefined; version: number | undefined }
+  >();
+  for (const item of cases) {
+    const prepared = await prepareCopySource(item.name);
     try {
-      await replaceCatalog(older.catalogName, 3);
-      const olderError = await errorOfOperation(() =>
-        IcebergStore.copyEncrypted(older.source, older.destination),
+      await replaceCatalog(prepared.catalogName, item.version);
+      const error = await errorOfOperation(() =>
+        IcebergStore.copyEncrypted(prepared.source, prepared.destination),
       );
-      return {
-        missingError,
-        // 移行先には、ディレクトリもカタログも作られていない
-        destinationCreated: await directoryExists(missing.destination.directory),
-        destinationCatalog: await catalogVersionOf(`ake-${missing.destination.directory}`),
-        // 移行元のカタログは、中断した更新で版が上がっていない
-        olderVersion: await catalogVersionOf(older.catalogName),
-        olderError,
-      };
+      observed.set(item.key, {
+        error,
+        created: await directoryExists(prepared.destination.directory),
+        catalog: await catalogVersionOf(`ake-${prepared.destination.directory}`),
+        version: await catalogVersionOf(prepared.catalogName),
+      });
     } finally {
-      older.source.encryption.fill(0);
-      older.destination.encryption.fill(0);
-      await IcebergStore.destroy(older.source.directory);
+      prepared.source.encryption.fill(0);
+      prepared.destination.encryption.fill(0);
+      // カタログの版は場合によって異なるため、版に依存しない方法で消す
+      await replaceCatalog(prepared.catalogName, 0);
+      await removeDirectory(prepared.source.directory);
+      await removeDirectory(prepared.destination.directory);
     }
-  } finally {
-    missing.source.encryption.fill(0);
-    missing.destination.encryption.fill(0);
-    await IcebergStore.destroy(missing.source.directory);
   }
+  /** 確認した結果を取り出す。取り出せない場合はテストの前提が崩れている */
+  const resultOf = (key: string) => {
+    const value = observed.get(key);
+    if (value === undefined) {
+      throw new Error(`catalog error case is missing: key=${key}`);
+    }
+    return value;
+  };
+  const missing = resultOf("missing");
+  const older = resultOf("older");
+  const newer = resultOf("newer");
+  return {
+    missingError: missing.error,
+    olderError: older.error,
+    newerError: newer.error,
+    // どの場合も、移行先にはディレクトリもカタログも作られない
+    destinationCreated: missing.created || older.created || newer.created,
+    destinationCatalog: missing.catalog ?? older.catalog ?? newer.catalog,
+    // 中断した更新で、移行元のカタログの版は上がらない
+    olderVersion: older.version,
+  };
 }
 
 /** 使用中の移行元と既存の移行先を保護し、移行の中断後は破棄してからやり直せるかを確かめる */
