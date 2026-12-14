@@ -2,7 +2,7 @@
 
 Ake は VARIANT を、`metadata` と `value` の 2 つのバイナリカラムを持つグループとして書く。Shredding は、JSON テーブルのスキーマで `shredded` に指定したトップレベルのスカラーにだけ行う。指定しなければ Shredding しない。
 
-- Shredding するキーは、`jsonTable()` の `shredded` で指定する
+- Shredding するキーは、`openJsonTable()` の `shredded` で指定する
 - JSON テーブルの型付きカラムは、payload から取り出した値を別のカラムに書く。これはテーブル単位の切り出しであり、Parquet の VARIANT の Shredding とは別である
 - Shredding しないファイルは、`metadata` と `value` だけで読み書きできる
 

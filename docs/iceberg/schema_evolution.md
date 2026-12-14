@@ -18,10 +18,10 @@ Ake は既定値を、カラムを追加するときの書き直しで実体の�
 - 既定値は、カラムの型に合う値でなければならない
 - `binary` の既定値は、書き直しで値を埋める経路がないため、テーブルの登録時に拒否する
 
-`store.table()` の第 3 引数で既定値を渡す。
+`store.openTable()` の第 3 引数で既定値を渡す。
 
 ```typescript
-const stats = await store.table(
+const stats = await store.openTable(
   "rtc_stats",
   { timestamp_ms: "float64", kind: "string", region: "string" },
   { defaults: { region: "unknown" } },
@@ -78,7 +78,7 @@ const stats = await store.table(
 
 ## 公開 API
 
-- `store.table(name, schema, options?)` の `options.defaults` で既定値を渡す
+- `store.openTable(name, schema, options?)` の `options.defaults` で既定値を渡す
 - 登録したスキーマが現在のスキーマと同じなら、何もしない
 - 末尾への追加であれば、エンジンのスキーマを広げ、次のコミットで新しいスキーマの metadata を公開する
 - それ以外の変更は `SchemaMismatchError` にする

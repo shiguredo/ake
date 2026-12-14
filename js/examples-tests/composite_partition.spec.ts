@@ -1,6 +1,6 @@
 // サンプルの複数フィールドのパーティションのデモを検証する。
 //
-// デモは本体のストアとは別の、保持期間を設定しないストアを使う。時間 transform と
+// デモは本体とは別のストアを使う。時間 transform と
 // String の identity transform の複合キーごとにデータファイルが分かれ、保存パスが型付きの
 // コンポーネントを `.` で結合した名前になることを、画面に表示された結果から確かめる。
 
@@ -36,7 +36,7 @@ test("複数フィールドのパーティションのデモが、複合キー�
     .waitFor({ state: "visible", timeout: WAIT_TIMEOUT_MS });
 
   const section = page.locator("section", {
-    has: page.getByRole("heading", { name: "7. 複数フィールドのパーティション" }),
+    has: page.getByRole("heading", { name: "7. 時間と文字列の値で分ける" }),
   });
   await section.getByRole("button", { name: "デモを実行する" }).click();
 

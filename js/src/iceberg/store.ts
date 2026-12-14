@@ -31,7 +31,6 @@ import {
   validatePartition,
 } from "../partition.ts";
 import type { PartitionHistory } from "../partition.ts";
-import { normalizeRetention } from "../retention.ts";
 import type { RetentionOptions } from "../retention.ts";
 import { defaultsOf, fieldsOf, hasDefaultValue, mergeDefaults } from "../schema.ts";
 import type {
@@ -104,6 +103,7 @@ import {
 import {
   expiryCutoffOf,
   minimumWindowMsOf,
+  normalizeIcebergRetention,
   partitionEndOf,
   partitionPreviousSnapshots,
   partitionSnapshotsByData,
@@ -112,7 +112,7 @@ import {
   specPartitionEndOf,
   timeTransformOf,
 } from "./retention.ts";
-import type { SnapshotHistory } from "./retention.ts";
+import type { NormalizedRetentionOptions, SnapshotHistory } from "./retention.ts";
 import { hasSamePartitionRange, isInputOf, rangesOverlap } from "./segments.ts";
 
 /**
@@ -129,9 +129,9 @@ export interface IcebergStoreOptions extends Omit<StoreOptions, "retention"> {
    *
    * 時間 transform のパーティションの終了時刻から `maxAgeMs` が経過したデータを、
    * 最新版から外し、そのデータを含む過去版も失効させる。`tableMaxAgeMs` で
-   * テーブルごとに変えられる。省略時と `false` の場合は期限を設けない。
+   * テーブルごとに変えられる。既定は 30 日。
    */
-  readonly retention?: RetentionOptions | false;
+  readonly retention?: RetentionOptions;
   /**
    * 小さなデータファイルの統合。省略すると自動で 64 MiB を目安にまとめる。
    */
@@ -145,18 +145,16 @@ export interface IcebergStoreOptions extends Omit<StoreOptions, "retention"> {
   readonly unsupportedOptions?: UnsupportedOptions;
 }
 
-/** 期限切れデータを含まないスナップショットの保持設定。変更はサポート対象外 */
-export interface SnapshotRetentionOptions {
-  /** 現在の版を含めて常に残すスナップショットの最小数。1 以上。既定は 2 */
+/** 過去版の保持を検証するための内部設定 */
+interface SnapshotRetentionOptions {
+  /** 最新版を含めて残す版の最小数。既定は 1 */
   readonly minCount?: number;
-  /** 公開からこの期間内のスナップショットも残す (ミリ秒)。1 時間以上。既定は 5 日 */
+  /** 公開からこの期間内の版も残す (ミリ秒)。既定の 0 では件数だけで決める */
   readonly maxAgeMs?: number;
 }
 
 /** サポート対象外の内部設定。変更後の動作と性能は保証しない。 */
 export interface UnsupportedOptions {
-  /** 最新 2 版と過去 5 日以内の版を保持する。false でも retention で期限切れになったデータを含む版は失効する */
-  readonly snapshotRetention?: SnapshotRetentionOptions | false;
   /** 自動コミット、期限切れ処理、ファイル回収、自動コンパクションの共通周期 (ミリ秒)。既定は 5000。変更はサポート対象外 */
   readonly backgroundTaskIntervalMs?: number;
   /** 同一パーティションでまとめられるファイル数の下限。既定は 12。変更はサポート対象外。手動の compact() には影響しない */
@@ -186,10 +184,8 @@ export interface IcebergStoreInternalOptions {
   readonly catalogName?: string;
   /** テストで、保守を続けながら自動コミットだけを止めるために使う */
   readonly autoCommit?: boolean;
-  /** テーブルごとに保持する Iceberg スナップショット数 */
-  readonly snapshotRetentionCount?: number;
-  /** スナップショットを保持する最大期間 (ミリ秒)。テスト用 */
-  readonly snapshotMaxAgeMs?: number;
+  /** 省略時は最新版だけを残す。false では期限切れのデータを含む版以外をすべて残す */
+  readonly snapshotRetention?: SnapshotRetentionOptions | false;
   /**
    * テスト専用: エンジンを起動する実時刻をずらすミリ秒
    *
@@ -349,15 +345,6 @@ const MIN_COMPACTION_TARGET_BYTES = MEBIBYTE;
 /** コンパクション後のファイルサイズの上限 (バイト) */
 const MAX_COMPACTION_TARGET_BYTES = 128 * MEBIBYTE;
 
-/** スナップショットの最低保持数 */
-const DEFAULT_SNAPSHOT_MIN_COUNT = 2;
-
-/** スナップショットの最大保持期間 (5 日) */
-const DEFAULT_SNAPSHOT_MAX_AGE_MS = 5 * 24 * 3_600_000;
-
-/** スナップショットの最大保持期間の下限 (1 時間) */
-const MIN_SNAPSHOT_MAX_AGE_MS = 3_600_000;
-
 /** バックグラウンド処理の周期の既定値 (ミリ秒) */
 const DEFAULT_BACKGROUND_TASK_INTERVAL_MS = 5000;
 
@@ -379,51 +366,32 @@ function validateOptions(name: string, options: object, keys: readonly string[])
   }
 }
 
-/** スナップショットの保持設定を検証し、既定値を埋める */
-function normalizeSnapshotRetention(
-  internal: IcebergStoreInternalOptions,
+/** データの保持期間とは別に、通常はテーブルごとに最新版だけを残す */
+export function normalizeSnapshotRetention(
   retention: SnapshotRetentionOptions | false = {},
 ): Required<SnapshotRetentionOptions> | false {
   if (retention === false) {
     return false;
   }
-  validateOptions("unsupportedOptions.snapshotRetention", retention, ["minCount", "maxAgeMs"]);
-  const { minCount = DEFAULT_SNAPSHOT_MIN_COUNT, maxAgeMs = DEFAULT_SNAPSHOT_MAX_AGE_MS } =
-    retention;
+  const { minCount = 1, maxAgeMs = 0 } = retention;
   if (!Number.isSafeInteger(minCount) || minCount < 1) {
     throw new RangeError(
-      `invalid unsupportedOptions.snapshotRetention.minCount: expected a positive safe integer, actual=${minCount}`,
+      `invalid snapshotRetention.minCount: expected a positive safe integer, actual=${minCount}`,
     );
   }
-  if (!Number.isSafeInteger(maxAgeMs) || maxAgeMs < MIN_SNAPSHOT_MAX_AGE_MS) {
+  if (!Number.isSafeInteger(maxAgeMs) || maxAgeMs < 0) {
     throw new RangeError(
-      `invalid unsupportedOptions.snapshotRetention.maxAgeMs: expected a safe integer of at least ${MIN_SNAPSHOT_MAX_AGE_MS}, actual=${maxAgeMs}`,
+      `invalid snapshotRetention.maxAgeMs: expected a non-negative safe integer, actual=${maxAgeMs}`,
     );
   }
-  // テストでは 1 時間待たずに件数だけで保持する経路も検証する。
-  const count = internal.snapshotRetentionCount ?? minCount;
-  const age = internal.snapshotMaxAgeMs ?? maxAgeMs;
-  if (!Number.isSafeInteger(count) || count < 1) {
-    throw new RangeError("snapshotRetentionCount must be a positive safe integer");
-  }
-  if (!Number.isSafeInteger(age) || age < 0) {
-    throw new RangeError("snapshotMaxAgeMs must be a non-negative safe integer");
-  }
-  return { minCount: count, maxAgeMs: age };
-}
-
-/** すべての既定値を補った内部設定 */
-interface NormalizedUnsupportedOptions extends Required<UnsupportedOptions> {
-  readonly snapshotRetention: Required<SnapshotRetentionOptions> | false;
+  return { minCount, maxAgeMs };
 }
 
 /** サポート対象外の設定でも、タイマーや Wasm に渡す値の範囲は検証する */
 export function normalizeUnsupportedOptions(
   options: UnsupportedOptions = {},
-  internal: IcebergStoreInternalOptions = {},
-): NormalizedUnsupportedOptions {
+): Required<UnsupportedOptions> {
   validateOptions("unsupportedOptions", options, [
-    "snapshotRetention",
     "backgroundTaskIntervalMs",
     "autoCompactionMinFileCount",
   ]);
@@ -451,7 +419,6 @@ export function normalizeUnsupportedOptions(
     );
   }
   return {
-    snapshotRetention: normalizeSnapshotRetention(internal, options.snapshotRetention),
     backgroundTaskIntervalMs,
     autoCompactionMinFileCount,
   };
@@ -604,7 +571,7 @@ async function retireFailedRewriteOutputs(
 }
 
 /** バックグラウンド処理で使う、既定値を補った設定 */
-interface BackgroundTaskSettings extends NormalizedUnsupportedOptions {
+interface BackgroundTaskSettings extends Required<UnsupportedOptions> {
   readonly autoCommit: boolean;
   readonly autoCompaction: boolean;
 }
@@ -614,6 +581,22 @@ let openIcebergStoreWithOptions: (
   options: IcebergStoreOptions,
   internal: IcebergStoreInternalOptions,
 ) => Promise<IcebergStore>;
+
+/** 過去版の検証に使う操作。公開ストアには最新版の読み取りだけを置く */
+interface SnapshotHistoryReader {
+  readonly versions: (table: string) => Promise<readonly number[]>;
+  readonly atVersion: (version: number) => Promise<CatalogSnapshot>;
+  readonly atTime: (timestampMs: number) => Promise<CatalogSnapshot>;
+}
+
+let readSnapshotHistory: (store: IcebergStore) => SnapshotHistoryReader;
+
+/** 過去版の読み取りと対応する例外は、この内部モジュールからのみ提供する */
+export function snapshotHistoryOf(store: IcebergStore): SnapshotHistoryReader {
+  return readSnapshotHistory(store);
+}
+
+export { SnapshotAtNotFoundError, SnapshotVersionNotFoundError } from "./errors.ts";
 
 /**
  * 内部経路だけで使う IcebergStore の生成
@@ -650,6 +633,11 @@ interface SchemaRewriteResult {
 export class IcebergStore {
   static {
     openIcebergStoreWithOptions = (options, internal) => IcebergStore.#open(options, internal);
+    readSnapshotHistory = (store) => ({
+      versions: (table) => store.#snapshotVersions(table),
+      atVersion: (version) => store.#openSnapshot(version),
+      atTime: (timestampMs) => store.#openSnapshotAt(timestampMs),
+    });
   }
 
   readonly #store: Store;
@@ -657,17 +645,18 @@ export class IcebergStore {
   readonly #directory: string;
   readonly #catalogName: string;
   readonly #catalogLock: string;
-  readonly #unsupportedOptions: NormalizedUnsupportedOptions;
-  readonly #retention: RetentionOptions | undefined;
+  readonly #unsupportedOptions: Required<UnsupportedOptions>;
+  readonly #snapshotRetention: Required<SnapshotRetentionOptions> | false;
+  readonly #retention: NormalizedRetentionOptions;
   /** 期限切れに見えるが、エンジンの起動時はまだ削除しないデータ */
   readonly startupExpiryCandidates: StartupExpiryCandidates;
-  /** 正規化済みのデータの保持設定。指定していない場合は undefined */
-  get retention(): RetentionOptions | undefined {
+  /** 既定値を補ったデータの保持設定 */
+  get retention(): NormalizedRetentionOptions {
     // 呼び出し側からテーブルごとの設定を書き換えられないようにする
     return structuredClone(this.#retention);
   }
   /** 既定値を補ったサポート対象外の設定 */
-  get unsupportedOptions(): NormalizedUnsupportedOptions {
+  get unsupportedOptions(): Required<UnsupportedOptions> {
     return structuredClone(this.#unsupportedOptions);
   }
   /** このストアで登録したテーブル */
@@ -717,8 +706,9 @@ export class IcebergStore {
     catalog: IcebergCatalog,
     directory: string,
     catalogName: string,
-    unsupportedOptions: NormalizedUnsupportedOptions,
-    retention: RetentionOptions | undefined,
+    unsupportedOptions: Required<UnsupportedOptions>,
+    snapshotRetention: Required<SnapshotRetentionOptions> | false,
+    retention: NormalizedRetentionOptions,
     startupExpiryCandidates: StartupExpiryCandidates,
   ) {
     this.#store = store;
@@ -727,6 +717,7 @@ export class IcebergStore {
     this.#catalogName = catalogName;
     this.#catalogLock = catalogLockName(catalogName);
     this.#unsupportedOptions = unsupportedOptions;
+    this.#snapshotRetention = snapshotRetention;
     this.#retention = retention;
     this.startupExpiryCandidates = Object.freeze(startupExpiryCandidates);
   }
@@ -757,9 +748,10 @@ export class IcebergStore {
       "compaction",
       "unsupportedOptions",
     ]);
-    const retention = normalizeRetention(options.retention);
+    const retention = normalizeIcebergRetention(options.retention);
     const compaction = normalizeCompaction(options.compaction);
-    const unsupportedOptions = normalizeUnsupportedOptions(options.unsupportedOptions, internal);
+    const unsupportedOptions = normalizeUnsupportedOptions(options.unsupportedOptions);
+    const snapshotRetention = normalizeSnapshotRetention(internal.snapshotRetention);
     const backgroundTasks: BackgroundTaskSettings = {
       ...unsupportedOptions,
       autoCommit: internal.autoCommit ?? true,
@@ -803,6 +795,7 @@ export class IcebergStore {
           icebergSettings: JSON.stringify({
             catalogName,
             retention,
+            snapshotRetention,
             targetFileSizeBytes: compaction.targetFileSizeBytes,
             backgroundTasks,
           }),
@@ -820,6 +813,7 @@ export class IcebergStore {
         options.directory,
         catalogName,
         unsupportedOptions,
+        snapshotRetention,
         retention,
         await startupExpiryCandidatesOf(catalog, store, retention),
       );
@@ -847,7 +841,7 @@ export class IcebergStore {
   }
 
   /**
-   * テーブルを登録する。スキーマは commit 時のメタデータの組み立てに使う
+   * テーブルを開く。スキーマは commit 時のメタデータの組み立てに使う
    *
    * 同じ名前を JSON テーブルとして登録済みの場合は、スキーマの照合より先に
    * [`TableKindMismatchError`] にする。このタブの登録、カタログの metadata.json から
@@ -858,7 +852,7 @@ export class IcebergStore {
    * 登録し直しても、commit 時に未公開のセグメントを新しいスキーマで書き直すための既定値は
    * 失われない。
    */
-  async table<SchemaType extends Schema>(
+  async openTable<SchemaType extends Schema>(
     name: string,
     schema: SchemaType,
     options: {
@@ -931,7 +925,7 @@ export class IcebergStore {
   }
 
   /**
-   * JSON テーブルを登録する。VARIANT は Iceberg v3 の variant として書き出す
+   * JSON テーブルを開く。VARIANT は Iceberg v3 の variant として書き出す
    *
    * 同じ名前をスカラーカラムのテーブルとして登録済みの場合は、スキーマの照合より先に
    * [`TableKindMismatchError`] にする。このタブの登録、カタログの metadata.json から
@@ -946,7 +940,7 @@ export class IcebergStore {
    * 保持期間以上でなければならない。時間単位が分かるのはテーブルの登録時であるため、
    * 短い場合はここで [`RetentionShorterThanPartitionUnitError`] にする。
    */
-  async jsonTable(
+  async openJsonTable(
     name: string,
     schema: JsonSchema,
     options: { readonly partition?: PartitionSpec } = {},
@@ -1161,7 +1155,7 @@ export class IcebergStore {
   }
 
   /** カタログに保持している、指定したテーブルのバージョンを古い順に返す */
-  async snapshotVersions(table: string): Promise<readonly number[]> {
+  async #snapshotVersions(table: string): Promise<readonly number[]> {
     const release = await this.#withCatalogLockStep(() =>
       acquireCatalogReadLock(this.#catalogLock),
     );
@@ -1364,7 +1358,7 @@ export class IcebergStore {
    * である。
    *
    * カタログにレコードが無い (一度も commit していない) テーブルでも、このタブが
-   * 登録しているスキーマから広げる場合は `extend` にする。`table()` はスキーマを
+   * 登録しているスキーマから広げる場合は `extend` にする。`openTable()` はスキーマを
    * 広げる前に旧スキーマのセグメントを確定させるため、`extend` にしないと、旧スキーマの
    * データファイルが新しい metadata.json に載り、`read()` が追加したカラムを
    * 見つけられなくなる。
@@ -1646,7 +1640,7 @@ export class IcebergStore {
         this.#tables.set(name, { ...registered, partitions: { specs, currentSpecId } });
       }
       // 低レベル Store の登録も、取り込んだスキーマと spec の履歴に合わせる。古い定義の
-      // ままにすると、同じ定義で table() を呼び直したときに tableDefinitionConflict に
+      // ままにすると、同じ定義で openTable() を呼び直したときに tableDefinitionConflict に
       // なるか、古いスキーマのテーブルへ追記してしまう
       if (registered.kind === "scalar") {
         this.#store.synchronizeTable(name, fields, specs, currentSpecId);
@@ -1662,14 +1656,7 @@ export class IcebergStore {
    * フィールドを持たない spec は、時間では期限切れにならないため対象外である。
    */
   #ensureRetentionCovers(name: string, specs: readonly (readonly PartitionDefinition[])[]): void {
-    const retention = this.#retention;
-    if (retention === undefined) {
-      return;
-    }
-    const age = retentionAgeOf(retention, name);
-    if (age === undefined) {
-      return;
-    }
+    const age = retentionAgeOf(this.#retention, name);
     for (const spec of specs) {
       const unitMs = minimumWindowMsOf(timeTransformOf(spec));
       if (unitMs !== undefined && age < unitMs) {
@@ -2035,13 +2022,10 @@ export class IcebergStore {
   /** 期限切れパーティションを新しい Iceberg スナップショットから外す */
   async #expireData(): Promise<void> {
     const retention = this.#retention;
-    if (retention === undefined) {
-      return;
-    }
     const clock = await this.#store.maintenanceClock();
     // どのテーブルも起動後の猶予を過ぎていなければ、ファイルやカタログを走査しない。
     if (
-      clock.elapsedMs < (retention.maxAgeMs ?? Number.POSITIVE_INFINITY) &&
+      clock.elapsedMs < retention.maxAgeMs &&
       !Object.values(retention.tableMaxAgeMs ?? {}).some((age) => clock.elapsedMs >= age)
     ) {
       return;
@@ -2154,7 +2138,7 @@ export class IcebergStore {
 
   /** 次の版の公開に使う過去版の保持判定 */
   #previousVersions(versions: readonly CatalogRecord[]): SnapshotHistory<CatalogRecord> {
-    const { snapshotRetention } = this.#unsupportedOptions;
+    const snapshotRetention = this.#snapshotRetention;
     if (snapshotRetention === false) {
       return { retained: versions, expired: [] };
     }
@@ -2194,12 +2178,6 @@ export class IcebergStore {
 
   /** 自動コミットを無効にしている場合も、既存データの回収は進める */
   async #runRetention(): Promise<void> {
-    if (this.#retention === undefined) {
-      const pending = await this.#catalog.retiredFiles();
-      if (pending.length === 0) {
-        return;
-      }
-    }
     const release = await this.#withCatalogLockStep(() => {
       if (hasOpenCatalogReadLock(this.#catalogLock)) {
         throw new SnapshotOpenError("expire data");
@@ -2474,11 +2452,9 @@ export class IcebergStore {
       await this.#expireData();
       await this.#reclaimFiles();
       await this.#store.commit();
-      if (this.#retention !== undefined) {
-        // コミットで確定したファイルも、公開前に期限を判定する。
-        await this.#expireData();
-        await this.#reclaimFiles();
-      }
+      // コミットで確定したファイルも、公開前に期限を判定する。
+      await this.#expireData();
+      await this.#reclaimFiles();
       // スキーマを広げたテーブルは、既存のファイルを書き直し、通常のコミットと同じ 1 つの版にまとめる
       const schemaRewrite =
         this.#pendingSchemaChanges.size > 0 || this.#pendingSchemaAdoptions.size > 0
@@ -2641,27 +2617,19 @@ export class IcebergStore {
   }
 
   /**
-   * カタログが参照しているセグメントだけを返す
+   * カタログの最新版が参照しているセグメントだけを返す
    *
    * カタログに記録がないテーブルは含まれない。返した一覧を閉じるまで、カタログの
    * 読み取りロックと、基になるストアの読み取りロックを保持する。
-   *
-   * バージョンを指定した場合は、保持しているそのバージョンのスナップショットを返す。
-   * 期限切れになったバージョンは読めず、[`SnapshotVersionNotFoundError`] になる。
    */
-  snapshot(version?: number): Promise<CatalogSnapshot> {
-    return this.#openSnapshot(version);
-  }
-
-  /**
-   * 指定した時刻以前の最新のスナップショットを返す
-   *
-   * Iceberg の snapshot-log と同じく、最後の欠番より後の連続した版だけが対象になる。
-   * どの登録テーブルにも該当する版がない場合は、[`SnapshotAtNotFoundError`] になる。
-   * 欠番より前の版が残っている場合は `snapshot(version)` で読める。
-   */
-  snapshotAt(timestampMs: number): Promise<CatalogSnapshot> {
-    return this.#openSnapshotAt(timestampMs);
+  snapshot(): Promise<CatalogSnapshot> {
+    // 型検査を通さずに版を指定した場合も、別の版を返さない
+    if (arguments.length > 0) {
+      return Promise.reject(
+        new TypeError(`snapshot expects no arguments, actual=${arguments.length}`),
+      );
+    }
+    return this.#openSnapshot();
   }
 
   /** スナップショットを開く。Iceberg の構造を扱う内部の入口 */
@@ -3307,11 +3275,8 @@ function rewrittenFilesOf(
 async function startupExpiryCandidatesOf(
   catalog: IcebergCatalog,
   store: Store,
-  retention: RetentionOptions | undefined,
+  retention: NormalizedRetentionOptions,
 ): Promise<StartupExpiryCandidates> {
-  if (retention === undefined) {
-    return { partitions: 0, segments: 0, bytes: 0n };
-  }
   const { wallMs } = await store.maintenanceClock();
   const bootWall = BigInt(wallMs);
   const partitions = new Set<string>();
@@ -3319,8 +3284,8 @@ async function startupExpiryCandidatesOf(
   let bytes = 0n;
   for (const table of await catalog.listTables()) {
     const age = retentionAgeOf(retention, table);
-    const record = age === undefined ? undefined : await catalog.load(table);
-    if (record !== undefined && age !== undefined) {
+    const record = await catalog.load(table);
+    if (record !== undefined) {
       // パーティションの終了時刻は、カタログに記録した spec の履歴から決める
       const history = partitionHistoryOfMetadata(record.metadataBytes);
       const specOf = (specId: number) => history?.specs[specId];

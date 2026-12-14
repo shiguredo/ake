@@ -10,9 +10,7 @@ export {
   PartitionSpecMismatchError,
   RetentionShorterThanPartitionUnitError,
   SchemaMismatchError,
-  SnapshotAtNotFoundError,
   SnapshotOpenError,
-  SnapshotVersionNotFoundError,
   TableKindMismatchError,
   UnpublishedSegmentsError,
 } from "./iceberg/errors.ts";
@@ -22,7 +20,6 @@ export type {
   CatalogSnapshot,
   CompactionOptions,
   IcebergStoreOptions as StoreOptions,
-  SnapshotRetentionOptions,
   UnsupportedOptions,
 } from "./iceberg/store.ts";
 export type {

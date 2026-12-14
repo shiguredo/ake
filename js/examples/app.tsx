@@ -4,10 +4,9 @@ import type { SegmentInfo } from "@shiguredo/ake";
 import type { ComponentChildren, JSX } from "preact";
 
 import {
-  COMPACTION_MIN_SEGMENTS,
+  HOUR_MS,
   PRESETS,
-  RETENTION_MINUTES,
-  SEGMENT_INTERVAL_MS,
+  RETENTION_HOURS,
   activeQuery,
   appendedRows,
   busy,
@@ -45,12 +44,6 @@ import {
 } from "./state.ts";
 
 const KIBIBYTE = 1024;
-
-/** デモのテーブルの時間 transform (hour) のウィンドウの幅 (ミリ秒) */
-const HOUR_MS = 3_600_000;
-
-/** セグメントを自動で確定する間隔 (秒) */
-const SEGMENT_INTERVAL_SECONDS = SEGMENT_INTERVAL_MS / 1000;
 
 /** バイト数を、読みやすい単位の文字列にする */
 function formatBytes(bytes: number | bigint): string {
@@ -126,11 +119,9 @@ function Counter(props: { readonly label: string; readonly value: string }): JSX
 function Collector(): JSX.Element {
   const totalBytes = segments.value.reduce((total, segment) => total + segment.bytes, 0n);
   return (
-    <Section title="1. 統計情報を溜める">
+    <Section title="1. 統計情報を収集する">
       <p class="mb-3 text-sm text-slate-600">
-        同じページの中で 2 つの WebRTC の接続をつなぎ、1 秒ごとの getStats() の結果を JSON
-        のまま追加します。追加した行は、{SEGMENT_INTERVAL_SECONDS} 秒ごとに Iceberg
-        のスナップショットとして公開されます。
+        WebRTC の統計情報を 1 秒ごとに収集し、およそ 5 秒ごとに自動で保存します。
       </p>
       <div class="mb-3 flex gap-2">
         {collecting.value ? (
@@ -146,7 +137,7 @@ function Collector(): JSX.Element {
           />
         )}
         <Button
-          label="今すぐコミットする"
+          label="今すぐ保存する"
           onClick={() => {
             void commit();
           }}
@@ -155,7 +146,7 @@ function Collector(): JSX.Element {
       <div class="grid grid-cols-2 gap-2 sm:grid-cols-4">
         <Counter label="追加した行" value={appendedRows.value.toLocaleString()} />
         <Counter label="捨てた行" value={droppedRows.value.toLocaleString()} />
-        <Counter label="確定済みのデータファイル" value={segments.value.length.toLocaleString()} />
+        <Counter label="保存したファイル" value={segments.value.length.toLocaleString()} />
         <Counter label="保存したサイズ" value={formatBytes(totalBytes)} />
       </div>
       {/* 件数が変わっても下の区画が動かないよう、高さを固定して中をスクロールさせる */}
@@ -191,13 +182,7 @@ interface PartitionGroup {
   readonly files: readonly SegmentInfo[];
 }
 
-/**
- * データファイルをパーティションごとにまとめる
- *
- * このデモのテーブルは、受け付けた時刻の 1 時間ごとのパーティションを使う。パーティション
- * の幅はテーブルの partition spec の時間 transform から決まるため、ここでは 1 時間として
- * 表示する。
- */
+/** 統計情報のファイルを、既定の 1 時間ごとのパーティションに分けて表示する */
 function partitionGroupsOf(files: readonly SegmentInfo[]): readonly PartitionGroup[] {
   const groups = new Map<string, { startMs: number; widthMs: number; files: SegmentInfo[] }>();
   for (const file of files) {
@@ -261,22 +246,13 @@ function confirmAndClear(): void {
 /** 確定済みのデータファイルの一覧 */
 function DataFiles(): JSX.Element {
   return (
-    <Section title="2. 保存された Iceberg のデータファイル">
+    <Section title="2. 保存したデータを確認する">
       <p class="mb-3 text-sm text-slate-600">
-        Iceberg のデータファイルは OPFS に保存されます。Iceberg のメタデータとカタログは IndexedDB
-        にあります。ダウンロードしたデータファイルは、Parquet として手元の DuckDB でも読めます。 1
-        時間ごとのパーティションごとに、データファイルの数と行数を表示します。
+        このサンプルでは、統計情報を 1 時間ごとに区切り、区間の終わりから {RETENTION_HOURS}{" "}
+        時間保持します。
       </p>
       <p class="mb-3 text-sm text-slate-600">
-        同じパーティションにまとめられるデータファイルが {COMPACTION_MIN_SEGMENTS}{" "}
-        個以上たまると、自動で 1
-        つのデータファイルへまとめて書き直します。行は失われず、内容も変わりません。
-      </p>
-      <p class="mb-3 text-sm text-slate-600">
-        ログをまとめた 1 時間の区間が終わってから {RETENTION_MINUTES}
-        分が過ぎると、その区間のログを最新版から外します。そのログを含む過去版も開けなくなります。
-        どの版も参照しなくなり、読み取りも終わったファイルから削除します。
-        開き直したときは、時計のずれに備えて保存済みのデータに猶予を置きます。
+        同じパーティションの小さなファイルを自動でまとめます。手動なら 2 個からまとめられます。
       </p>
       {/* ファイルは数秒ごとに増え、まとめると減る。そのたびに下の区画が動かないよう、
           高さを固定して中をスクロールさせる。スクロールバーの分の幅も常に確保する */}
@@ -285,7 +261,7 @@ function DataFiles(): JSX.Element {
           <thead class="sticky top-0 bg-white">
             <tr class="text-left text-xs text-slate-500">
               <th class="py-2 pr-3 font-normal">パーティション (UTC)</th>
-              <th class="w-24 py-2 pr-3 text-right font-normal">データファイル</th>
+              <th class="w-24 py-2 pr-3 text-right font-normal">ファイル数</th>
               <th class="w-20 py-2 pr-3 text-right font-normal">行数</th>
               <th class="w-24 py-2 pr-3 text-right font-normal">サイズ</th>
               <th class="w-32 py-2">
@@ -300,7 +276,7 @@ function DataFiles(): JSX.Element {
           </tbody>
         </table>
         {segments.value.length === 0 && (
-          <p class="py-2 text-sm text-slate-500">確定済みのパーティションは、まだありません。</p>
+          <p class="py-2 text-sm text-slate-500">まだデータがありません。</p>
         )}
       </div>
       <div class="mt-3 flex items-center gap-3">
@@ -312,8 +288,7 @@ function DataFiles(): JSX.Element {
         />
         <Button label="すべて削除する" variant="danger" allowWhenFailed onClick={confirmAndClear} />
         <span class="text-xs text-slate-500">
-          OPFS
-          のストアのディレクトリを削除し、空の状態から始め直します。保存形式が変わって開けない場合も、ここから削除できます。ほかのタブも収集を止めて開き直します。
+          削除すると、ほかのタブでも収集が止まり、空の状態から始め直します。
         </span>
       </div>
       {notice.value !== "" && <p class="mt-2 text-sm text-slate-600">{notice.value}</p>}
@@ -329,15 +304,9 @@ function pathDepth(path: string): number {
 /** OPFS に保存されているデータファイルの構造 */
 function OpfsTree(): JSX.Element {
   return (
-    <Section title="3. OPFS のデータファイル構造">
+    <Section title="3. ファイルの保存先を確認する">
       <p class="mb-3 text-sm text-slate-600">
-        Iceberg のデータファイルが、OPFS
-        の中でどのように置かれているかを表示します。パーティションの値が、ディレクトリの名前になっています。metadata.json
-        と manifest は IndexedDB にあり、OPFS には出ません。
-      </p>
-      <p class="mb-3 text-sm text-slate-600">
-        <code class="font-mono">key=value</code> のディレクトリは、Iceberg
-        のパーティションを表します。パーティションの値は manifest に記録されます。
+        パーティションごとに、ブラウザ内のストレージ (OPFS) にあるファイルを表示します。
       </p>
       {/* ファイルは数秒ごとに増え、まとめると減る。そのたびに下の区画が動かないよう、
           高さを固定して中をスクロールさせる。スクロールバーの分の幅も常に確保する */}
@@ -354,7 +323,7 @@ function OpfsTree(): JSX.Element {
           </div>
         ))}
         {opfsEntries.value.length === 0 && (
-          <p class="py-2 text-slate-500">OPFS には、まだファイルがありません。</p>
+          <p class="py-2 text-slate-500">まだファイルがありません。</p>
         )}
         {opfsTruncated.value && (
           <p class="py-2 text-slate-500">項目が多いため、途中までを表示しています。</p>
@@ -370,18 +339,8 @@ function Query(): JSX.Element {
   return (
     <Section title="4. DuckDB-Wasm で集計する">
       <p class="mb-3 text-sm text-slate-600">
-        <code class="font-mono">iceberg_scan</code> は、IndexedDB の metadata.json と manifest
-        を読み、OPFS のデータファイルを Iceberg
-        のテーブルとして読みます。共通の項目は型付きのカラムに、統計情報の全体は{" "}
-        <code class="font-mono">payload</code> (VARIANT) に入っています。
-      </p>
-      <p class="mb-3 text-sm text-slate-600">
-        Iceberg のパーティションは <code class="font-mono">hour</code> transform で、
-        <code class="font-mono">_ake_partition_start</code> に開始時刻が入ります。
-      </p>
-      <p class="mb-3 text-sm text-slate-600">
-        ファイルが確定されるたびに、自動で実行し直します。「今すぐ実行する」は、その時点までの行を
-        コミットしてから実行します。
+        集計方法を選ぶと、データを保存するたびに結果が更新されます。SQL
+        を編集したら「今すぐ実行する」を押してください。
       </p>
       <div class="mb-2 flex flex-wrap gap-2">
         {PRESETS.map((preset) => (
@@ -423,7 +382,7 @@ function Query(): JSX.Element {
       <div class="mt-3 h-72 overflow-auto rounded border border-slate-200 px-3 [scrollbar-gutter:stable]">
         {result === undefined ? (
           <p class="py-2 text-sm text-slate-500">
-            確定済みのファイルがまだありません。ファイルが確定されると、自動で実行します。
+            データを保存すると、ここに集計結果が表示されます。
           </p>
         ) : (
           <table class="w-full text-sm">
@@ -451,23 +410,13 @@ function Query(): JSX.Element {
   );
 }
 
-/**
- * String の identity transform のデモを行う区画
- *
- * 値ごとにデータファイルが分かれ、保存パスが `p/s_<URL-safe base64>/` になることを見せる。
- * 本体のデータと混ぜないよう、このデモは別の、保持期間を設定しないストアを使う。値
- * transform だけのパーティションは時間では期限切れにならない。
- */
+/** 文字列の値ごとに行数と保存先を表示する */
 function StringIdentityDemo(): JSX.Element {
   const rows = stringIdentityRows.value;
   return (
-    <Section title="5. String の identity transform">
+    <Section title="5. 文字列の値で分ける">
       <p class="mb-3 text-sm text-slate-600">
-        文字列のカラムの値ごとにデータファイルを分ける identity transform
-        のデモです。値そのものではなく、UTF-8 のバイト列を URL-safe base64
-        にした名前のディレクトリへ保存するため、Unicode や空文字列も一意に扱えます。
-        本体のデータと混ぜないよう、このデモは別の、保持期間を設定しないストアを使います。 値
-        transform だけのパーティションは時間では期限切れになりません。
+        同じ文字列を持つ行を 1 つのファイルにまとめます。空文字列や日本語も使えます。
       </p>
       <Button
         label="デモを実行する"
@@ -505,27 +454,13 @@ function StringIdentityDemo(): JSX.Element {
   );
 }
 
-/**
- * 複数フィールドのパーティションのデモを行う区画
- *
- * 時間 transform と String の identity transform を組み合わせ、複合キーごとにデータ
- * ファイルが分かれ、保存パスが型付きのコンポーネントを `.` で結合した名前になることを
- * 見せる。時間 transform と値 transform の複合は保持期間と併用できるが、本体のデータと
- * 混ぜないよう、このデモも別の、保持期間を設定しないストアを使う。
- */
+/** 時間と文字列の組み合わせごとに行数と保存先を表示する */
 function CompositePartitionDemo(): JSX.Element {
   const rows = compositePartitionRows.value;
   return (
-    <Section title="7. 複数フィールドのパーティション">
+    <Section title="7. 時間と文字列の値で分ける">
       <p class="mb-3 text-sm text-slate-600">
-        受け付けた時刻の時間 transform と、文字列のカラムの identity transform
-        を組み合わせたデモです。行ごとに両方のフィールドのキーを並べた複合キーで
-        パーティションを決め、保存パスは型付きのコンポーネントを `.` で結合した名前になります。時間
-        transform のコンポーネントには `t` の接頭辞が付き、String の identity transform
-        のコンポーネントは <code class="font-mono text-xs">s_&lt;URL-safe base64&gt;</code>{" "}
-        になります。時間 transform と値 transform
-        の複合は保持期間と併用できますが、本体のデータと混ぜないよう、このデモも別の、
-        保持期間を設定しないストアを使います。
+        データを 1 時間ごとに区切り、さらに文字列の値ごとにファイルを分けます。
       </p>
       <Button
         label="デモを実行する"
@@ -563,25 +498,13 @@ function CompositePartitionDemo(): JSX.Element {
   );
 }
 
-/**
- * partition spec の変更のデモを行う区画
- *
- * 最初は時間 transform の spec で行を書き、そのあと spec を kind の identity transform に
- * 変える。古いデータファイルは spec 0 のまま、新しいデータファイルは `v1_` の接頭辞を持つ
- * パスに書かれ、両方が 1 つのテーブルに残ることを見せる。
- */
+/** パーティションの変更前と変更後のファイルを並べて表示する */
 function PartitionEvolutionDemo(): JSX.Element {
   const rows = partitionEvolutionRows.value;
   return (
-    <Section title="8. パーティションの変更">
+    <Section title="8. パーティションの分け方を変える">
       <p class="mb-3 text-sm text-slate-600">
-        実行中に partition spec を変えるデモです。最初は時間 transform で行を書き、そのあと
-        保存済みのテーブルの spec を <code class="font-mono text-xs">kind</code> の identity
-        transform に変えて続きの行を書きます。古いデータファイルは作成時の spec ID のまま残り、
-        新しいデータファイルは <code class="font-mono text-xs">p/v1_&lt;キー&gt;</code>{" "}
-        のパスに書かれます。時間 transform と値 transform
-        の複合は保持期間と併用できますが、本体のデータと混ぜないよう、このデモも別の、
-        保持期間を設定しないストアを使います。
+        時間で分ける方法から、文字列の値で分ける方法に切り替えます。変更前のファイルも同じテーブルに残ります。
       </p>
       <Button
         label="デモを実行する"
@@ -599,7 +522,7 @@ function PartitionEvolutionDemo(): JSX.Element {
             <thead>
               <tr class="text-left text-xs text-slate-500">
                 <th class="px-3 py-2 font-normal">パーティション</th>
-                <th class="px-3 py-2 font-normal">spec ID</th>
+                <th class="px-3 py-2 font-normal">設定の ID</th>
                 <th class="px-3 py-2 font-normal">行数</th>
                 <th class="px-3 py-2 font-normal">データファイル</th>
               </tr>
@@ -621,23 +544,13 @@ function PartitionEvolutionDemo(): JSX.Element {
   );
 }
 
-/**
- * NULL を含む値 transform のデモを行う区画
- *
- * ソースのカラムが NULL の行は transform を適用せず、`p/null` の 1 つのパーティションへ
- * まとめることを、transform ごとの保存パスと行数で見せる。本体のデータと混ぜないよう、
- * このデモも別の、保持期間を設定しないストアを使う。値 transform だけのパーティションは時間
- * では期限切れにならない。
- */
+/** 値が NULL の行とそれ以外の行の保存先を並べて表示する */
 function NullPartitionDemo(): JSX.Element {
   const rows = nullPartitionRows.value;
   return (
-    <Section title="6. NULL を含む値 transform">
+    <Section title="6. 値が NULL の行を分ける">
       <p class="mb-3 text-sm text-slate-600">
-        値 transform のソースのカラムが NULL の行を、NULL の 1
-        つのパーティションへまとめるデモです。NULL には transform を適用できないため、NULL の行は
-        `p/null` のデータファイルへ入ります。行の値は transform の結果のパーティションへ入り、NULL
-        の行はそちらには混ざりません。このデモも、本体とは別の、保持期間を設定しないストアを使います。
+        どちらのテーブルでも、値が NULL の行は専用のパーティションにまとめます。
       </p>
       <Button
         label="デモを実行する"
@@ -655,7 +568,7 @@ function NullPartitionDemo(): JSX.Element {
             <thead>
               <tr class="text-left text-xs text-slate-500">
                 <th class="px-3 py-2 font-normal">テーブル</th>
-                <th class="px-3 py-2 font-normal">transform</th>
+                <th class="px-3 py-2 font-normal">分け方</th>
                 <th class="px-3 py-2 font-normal">データファイル</th>
                 <th class="px-3 py-2 font-normal">行数</th>
                 <th class="px-3 py-2 font-normal">NULL の行</th>
@@ -705,10 +618,10 @@ export function App(): JSX.Element {
   return (
     <main class="mx-auto flex max-w-4xl flex-col gap-4 p-4">
       <header>
-        <h1 class="text-2xl font-bold">Ake と DuckDB-Wasm Iceberg 拡張のサンプル</h1>
+        <h1 class="text-2xl font-bold">Ake と DuckDB-Wasm のサンプル</h1>
         <p class="mt-1 text-sm text-slate-600">
-          WebRTC の統計情報をブラウザの中の Iceberg
-          のテーブルに溜め、その場で集計します。データはブラウザの外へ送りません。
+          WebRTC の統計情報を Ake で保存し、DuckDB-Wasm
+          で集計します。データはブラウザの外へ送りません。
         </p>
       </header>
       <Status />

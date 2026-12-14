@@ -454,16 +454,8 @@ test("Iceberg の仮想 FS 読み取りを一通り検証する", async ({ page,
 
   const configDefaults = scenarioOf(results, "config_defaults");
   assertSucceeded(configDefaults);
-  // 省略時はデータを消さず、スナップショットは最新 2 版と最大 5 日を残す
-  assert.deepEqual(configDefaults.details["defaultSnapshot"], {
-    minCount: 2,
-    maxAgeMs: 5 * 24 * 3_600_000,
-  });
-  // どちらの設定も maxAgeMs を使うが、指定した期間は独立している
-  assert.deepEqual(configDefaults.details["customSnapshot"], {
-    minCount: 1,
-    maxAgeMs: 3_600_000,
-  });
+  // 既定ではデータを 30 日保持する
+  assert.deepEqual(configDefaults.details["defaultExpiration"], { maxAgeMs: 30 * 24 * 3_600_000 });
   assert.deepEqual(configDefaults.details["customExpiration"], {
     maxAgeMs: 86_400_000,
     tableMaxAgeMs: { events: 7_200_000 },
@@ -672,8 +664,7 @@ test("Iceberg の仮想 FS 読み取りを一通り検証する", async ({ page,
   // 開き直しても同じ指定なら使え、変えた指定は拒否する
   assert.equal(identity.details["reopenedCount"], 4);
   assert.equal(identity.details["mismatchError"], "PartitionSpecMismatchError");
-  // 値 transform だけのパーティションは時間では期限切れにならないため、保持期間つきの
-  // カタログでも開け、テーブルも作れる
+  // 値だけで分けたパーティションは期限切れにならないため、保持期間を短くしても開き直しや作成ができる
   assert.equal(identity.details["retentionOpenError"], "none");
   assert.equal(identity.details["retentionTableError"], "none");
 
@@ -856,8 +847,7 @@ test("Iceberg の仮想 FS 読み取りを一通り検証する", async ({ page,
   // 開き直しても同じ指定なら使え、変えた指定は拒否する
   assert.equal(valueTransforms.details["reopenedCount"], 11);
   assert.equal(valueTransforms.details["mismatchError"], "PartitionSpecMismatchError");
-  // 値 transform だけのパーティションは時間では期限切れにならないため、保持期間つきの
-  // カタログでも開けるし、値 transform のテーブルも作れる
+  // 値だけで分けたパーティションは期限切れにならないため、保持期間を短くしても開き直しや作成ができる
   assert.equal(valueTransforms.details["retentionOpenError"], "none");
   const { retentionErrors } = valueTransforms.details;
   assert.ok(Array.isArray(retentionErrors));
@@ -1654,7 +1644,7 @@ test("別のタブのスキーマを取り込んだ commit の後に、登録し
   page,
 }) => {
   // カタログのスキーマを取り込んだだけの commit は、新しい版を作らずに成功しなければ
-  // ならない。その後に table() で登録し直し、返された Table を使えば、追加したカラムを
+  // ならない。その後に openTable() で登録し直し、返された Table を使えば、追加したカラムを
   // 含む行を追記して公開できる
   const directory = `iceberg-schema-adoption-${crypto.randomUUID()}`;
   await page.goto("/iceberg.html");
@@ -1697,7 +1687,7 @@ test("別のタブのスキーマを取り込んだ commit の後に、登録し
 });
 
 test("未送信の行を残したままスキーマを広げても、既定値で埋めて行を失わない", async ({ page }) => {
-  // table() は末尾へのカラム追加のために、ワーカーのエンジンのスキーマを先に広げる。
+  // openTable() は末尾へのカラム追加のために、ワーカーのエンジンのスキーマを先に広げる。
   // その後に旧スキーマの未送信の行を送ると、カラム数が合わずに onDropped で捨てられる。
   // docs/API.md のとおり、カラム追加前の行は既定値で埋めて保持しなければならない
   const directory = `iceberg-schema-flush-${crypto.randomUUID()}`;
@@ -1739,7 +1729,7 @@ test("未送信の行を残したままスキーマを広げても、既定値�
 test("初回 commit の前にスキーマを広げても、拡張前の行を既定値で埋めて保持する", async ({
   page,
 }) => {
-  // カタログにレコードが無い (一度も commit していない) テーブルでも、table() は
+  // カタログにレコードが無い (一度も commit していない) テーブルでも、openTable() は
   // スキーマを広げる前に旧スキーマのセグメントを確定させる。commit 時にそのセグメントを
   // 書き直さないと、旧スキーマの Parquet が新しい metadata.json に載り、read() が
   // 追加したカラムを見つけられずに unknownColumn で失敗する
@@ -1773,7 +1763,7 @@ test("タブをまたいだ初回登録でスキーマを広げても、別の�
   page,
 }) => {
   // タブ A が旧スキーマで行を追加して flush だけし、commit しない間、タブ B が登録なしで
-  // 拡張スキーマの table() を初めて呼んで commit する。タブ B の低レベル Store の登録も
+  // 拡張スキーマの openTable() を初めて呼んで commit する。タブ B の低レベル Store の登録も
   // カタログのレコードも無いため、スキーマの比較だけでは自分がエンジンのスキーマを広げたと
   // 分からない。ワーカーの応答で検出し、未公開セグメントを新しいスキーマで書き直さないと、
   // 旧スキーマの Parquet が新しい metadata.json に載り、read() が unknownColumn で失敗する
@@ -1789,7 +1779,7 @@ test("タブをまたいだ初回登録でスキーマを広げても、別の�
     await page.evaluate(() => {
       window.icebergExperiment.appendIcebergShared();
     });
-    // タブ B はテーブルを登録せずにストアを開き、拡張スキーマで table() を初めて呼ぶ
+    // タブ B はテーブルを登録せずにストアを開き、拡張スキーマで openTable() を初めて呼ぶ
     await second.evaluate(
       (name) => window.icebergExperiment.openIcebergUnregistered(name),
       directory,
@@ -1849,7 +1839,7 @@ test("タブをまたいだ初回登録で既定値のない必須カラムを�
   page,
 }) => {
   // タブ A が旧スキーマで行を追加して flush だけし、commit しない間、タブ B が登録なしで
-  // 拡張スキーマの table() を既定値なしで初めて呼ぶ。タブ B の低レベル Store の登録も
+  // 拡張スキーマの openTable() を既定値なしで初めて呼ぶ。タブ B の低レベル Store の登録も
   // カタログのレコードも無いため、スキーマの比較だけでは共有しているエンジンの既存の登録を
   // 広げると分からない。ワーカーが alterTable の前に既定値の不足を見つけないと、エンジンの
   // スキーマだけが広がり、旧スキーマの未公開セグメントを新しいスキーマで埋められなくなる
@@ -1865,7 +1855,7 @@ test("タブをまたいだ初回登録で既定値のない必須カラムを�
     await page.evaluate(() => {
       window.icebergExperiment.appendIcebergShared();
     });
-    // タブ B はテーブルを登録せずにストアを開き、既定値なしの拡張スキーマで table() を
+    // タブ B はテーブルを登録せずにストアを開き、既定値なしの拡張スキーマで openTable() を
     // 初めて呼ぶ。NULL を許容しない追加カラムの既定値が無いため、登録は拒否される
     await second.evaluate(
       (name) => window.icebergExperiment.openIcebergUnregistered(name),
@@ -1948,7 +1938,7 @@ test("タブをまたいだ初回登録で Object.prototype と同名の必須�
   page,
 }) => {
   // タブ A が旧スキーマで行を追加して flush だけし、commit しない間、タブ B が登録なしで
-  // toString を追加したスキーマの table() を既定値なしで初めて呼ぶ。既定値の有無を
+  // toString を追加したスキーマの openTable() を既定値なしで初めて呼ぶ。既定値の有無を
   // 継承したプロパティで判定すると、Object.prototype.toString が既定値として見えてしまい、
   // 既定値が無いのにワーカーが alterTable してしまう。自身のプロパティだけを見て、
   // エンジンを変更せずに拒否することを確かめる
@@ -1964,7 +1954,7 @@ test("タブをまたいだ初回登録で Object.prototype と同名の必須�
     await page.evaluate(() => {
       window.icebergExperiment.appendIcebergShared();
     });
-    // タブ B はテーブルを登録せずにストアを開き、toString を追加したスキーマで table() を
+    // タブ B はテーブルを登録せずにストアを開き、toString を追加したスキーマで openTable() を
     // 既定値なしで初めて呼ぶ。既定値が無いため、登録は拒否される
     await second.evaluate(
       (name) => window.icebergExperiment.openIcebergUnregistered(name),
@@ -2038,7 +2028,7 @@ test("タブをまたいだ初回登録で Object.prototype と同名の NULL �
   page,
 }) => {
   // タブ A が旧スキーマで行を追加して flush だけし、commit しない間、タブ B が登録なしで
-  // toString を NULL を許容するカラムとして追加したスキーマの table() を初めて呼ぶ。
+  // toString を NULL を許容するカラムとして追加したスキーマの openTable() を初めて呼ぶ。
   // 既定値は要らないが、commit 時の書き直しで wasm へ既定値を渡す経路が継承した
   // Object.prototype.toString を既定値と取り違えると、旧スキーマの行が関数の文字列表現で
   // 埋まってしまう。NULL のまま書き直せることを確かめる
@@ -2112,7 +2102,7 @@ test("タブをまたいだ初回登録で互換でないスキーマや partiti
   page,
 }) => {
   // タブ A が旧スキーマで行を追加して flush だけし、commit しない間、タブ B が登録なしで
-  // 末尾への追加になっていないスキーマや、違う partition spec の table() を初めて呼ぶ。
+  // 末尾への追加になっていないスキーマや、違う partition spec の openTable() を初めて呼ぶ。
   // どちらも共有しているエンジンの登録と合わないが、スキーマの不一致と partition spec の
   // 不一致は、呼び出し側が判別できるよう別のエラーにする
   const directory = `iceberg-multitab-incompat-${crypto.randomUUID()}`;
@@ -2469,7 +2459,7 @@ test("スキーマの書き換えに失敗しても、書き換え中に別の�
 });
 
 test("別のタブが spec を変えて公開した後も、同じタブでテーブルを登録し直せる", async ({ page }) => {
-  // 履歴を取り込んでも低レベル Store のテーブル登録が古いままだと、同じ定義で table() を
+  // 履歴を取り込んでも低レベル Store のテーブル登録が古いままだと、同じ定義で openTable() を
   // 呼び直したときに tableDefinitionConflict か PartitionSpecMismatchError になる
   const directory = `iceberg-spec-reregister-${crypto.randomUUID()}`;
   await page.goto("/iceberg.html");

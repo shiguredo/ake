@@ -3,7 +3,8 @@
 ## スナップショットの構成
 
 - 1 つのスナップショットは、1 つの manifest list を持つ
-- [リテンション](../RETENTION.md) で期限切れのパーティションを削除すると、そのデータを参照する過去の版も失効する。最新の metadata.json の `snapshots` には保持するすべての版を含め、`snapshot-log` には最後の欠番より後の連続した版だけを含める。たとえば第 1 版、第 3 版、第 4 版を保持している場合、`snapshot-log` には第 3 版と第 4 版だけを書く
+- 通常は metadata.json の `snapshots` と `snapshot-log` に最新版だけを書く
+- 内部テストで過去の版を保持する場合、`snapshots` には保持するすべての版を含める。[リテンション](../RETENTION.md) で第 2 版が失効し、第 1 版、第 3 版、第 4 版が残った場合、`snapshot-log` には欠番より後の第 3 版と第 4 版だけを書く
 - 追記だけのスナップショットは、追加したファイルだけを新しい manifest に書き、manifest list には前の版までのデータ用 manifest も並べる
 - partition spec の履歴があるテーブルでは、データ manifest も削除 manifest も spec ごとに分ける。詳しくは [パーティションの変更](partition_evolution.md) を参照する
 - ファイルを置き換える・削除するスナップショットは、データ用 manifest をすべてのファイルで書き直し、manifest list もその 1 つだけにする

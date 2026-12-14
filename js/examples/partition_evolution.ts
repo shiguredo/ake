@@ -1,12 +1,4 @@
-// 実行中の partition spec の変更を確かめるデモ。
-//
-// 最初は受け付けた時刻の 1 時間ごとの spec で行を書き、そのあと spec を `kind` の
-// identity transform に変えて、続きの行を書く。古いデータファイルは spec 0 のまま残り、
-// 新しいデータファイルは `p/v1_...` のパスに書かれる。両方をスナップショットから読み、
-// パーティションと spec ID を表示する。
-//
-// 時間 transform と値 transform の複合は保持期間と併用できるが、本体のデータと混ぜない
-// よう、このデモは別の、保持期間を設定しないストアを使う。
+// パーティションの分け方を変えるデモ。変更前と変更後のファイルが同じテーブルに残る。
 
 import { Store } from "@shiguredo/ake";
 
@@ -16,7 +8,6 @@ const DEMO_DIRECTORY = "ake-example-partition-evolution";
 /** デモ用のテーブルの名前 */
 const DEMO_TABLE = "evolved_events";
 
-/** デモ用のパーティションの幅 (ミリ秒) */
 /** デモの結果の 1 行 */
 export interface PartitionEvolutionRow {
   /** パーティションのディレクトリ名 */
@@ -49,7 +40,7 @@ export async function runPartitionEvolutionDemo(): Promise<readonly PartitionEvo
   await removeDemoDirectory();
   const store = await Store.open({ directory: DEMO_DIRECTORY, compaction: { automatic: false } });
   try {
-    const table = await store.table(DEMO_TABLE, { id: "int32", kind: "string" });
+    const table = await store.openTable(DEMO_TABLE, { id: "int32", kind: "string" });
     // 最初は spec 0 (受け付けた時刻の 1 時間ごと) で書く
     table.append({ id: 1, kind: "video" });
     table.append({ id: 2, kind: "audio" });

@@ -1,11 +1,4 @@
-// String の identity transform を確かめるデモ。
-//
-// 本体のストアとは別の、保持期間を設定しないストアを使う。値 transform だけのパーティション
-// は時間では期限切れにならない。値ごとに分かれたデータファイルのパスと行数を返し、
-// 終わったらデモ用のディレクトリを削除する。
-//
-// パーティションのパスは `p/s_<URL-safe base64>/` になり、Unicode と空文字列も一意に
-// 表現できる。パスには値そのものが現れない。
+// 文字列の値で分けるデモ。空文字列と日本語にもそれぞれ別の保存先が割り当てられる。
 
 import { Store } from "@shiguredo/ake";
 
@@ -15,7 +8,6 @@ const DEMO_DIRECTORY = "ake-example-string-identity";
 /** デモ用のテーブルの名前 */
 const DEMO_TABLE = "events";
 
-/** デモ用のパーティションの幅 (ミリ秒)。値 transform では幅を使わない */
 /**
  * デモで追加する値
  *
@@ -54,7 +46,7 @@ export async function runStringIdentityDemo(): Promise<readonly StringIdentityRo
   await removeDemoDirectory();
   const store = await Store.open({ directory: DEMO_DIRECTORY, compaction: { automatic: false } });
   try {
-    const table = await store.table(
+    const table = await store.openTable(
       DEMO_TABLE,
       { id: "int32", kind: "string" },
       { partition: { column: "kind", transform: "identity" } },

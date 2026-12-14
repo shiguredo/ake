@@ -2,7 +2,8 @@
 
 import { assert, test } from "vite-plus/test";
 
-import { normalizeUnsupportedOptions } from "../src/iceberg/store.ts";
+import { expiryCutoffOf, normalizeIcebergRetention } from "../src/iceberg/retention.ts";
+import { normalizeSnapshotRetention, normalizeUnsupportedOptions } from "../src/iceberg/store.ts";
 import { Store } from "../src/index.ts";
 
 /** 設定の検証で拒否されたエラーを取り出す */
@@ -14,6 +15,34 @@ async function rejectionOf(options: Parameters<typeof Store.open>[0]): Promise<u
   }
   return undefined;
 }
+
+test("保持期間を指定しなかったテーブルにも 30 日の期限がある", () => {
+  const dayMs = 86_400_000;
+  const maxAgeMs = 30 * dayMs;
+  // 別のタブで同じ設定と判定できるよう、省略、空の設定、30 日の明示は同じ形になる
+  for (const options of [undefined, {}, { maxAgeMs }]) {
+    assert.deepEqual(normalizeIcebergRetention(options), { maxAgeMs });
+  }
+
+  // 全体の期間を明示しない場合は、特定のテーブルだけ 30 日より長くできる
+  const tableMaxAgeMs = { archive: 60 * dayMs };
+  const retention = normalizeIcebergRetention({ tableMaxAgeMs });
+  assert.deepEqual(retention, { maxAgeMs, tableMaxAgeMs });
+  const clock = { wallMs: 10_000, elapsedMs: maxAgeMs };
+  assert.equal(expiryCutoffOf(retention, "events", clock), 10_000n);
+  assert.isUndefined(expiryCutoffOf(retention, "archive", clock));
+  assert.throws(() => {
+    normalizeIcebergRetention({ maxAgeMs, tableMaxAgeMs });
+  }, RangeError);
+});
+
+test("データの保持期間は無効にできない", async () => {
+  // 型と、型検査を通さない JavaScript からの呼び出しの両方で拒否する
+  // @ts-expect-error 公開ストアの保持設定に false は指定できない
+  const error = await rejectionOf({ directory: "ake", retention: false });
+  assert.ok(error instanceof TypeError, `TypeError ではない: ${String(error)}`);
+  assert.match(error.message, /retention/u);
+});
 
 test("データの有効期限が正の安全な整数でなければ Iceberg のストアを開けない", async () => {
   // 不正な値は、ブラウザのカタログやストレージに触れる前に拒否する。有効期限がテーブルの
@@ -31,48 +60,43 @@ test("データの有効期限が正の安全な整数でなければ Iceberg �
   assert.match(tableRejection.message, /retention\.tableMaxAgeMs\.events/u);
 });
 
-test("スナップショットの保持設定が範囲外なら Iceberg のストアを開けない", async () => {
-  // 保持数は現在の版を含むため 1 以上、保持期間は 1 時間以上に限る
-  const countRejection = await rejectionOf({
+test("公開 API では過去版の保持も読み取りも指定できない", async () => {
+  // 型検査を通さない呼び出しでも、指定を無視して最新版だけを残してはならない
+  const error = await rejectionOf({
     directory: "ake",
-    unsupportedOptions: { snapshotRetention: { minCount: 0 } },
+    // @ts-expect-error 履歴の保持は内部設定であり、サポート対象外の設定にも含めない
+    unsupportedOptions: { snapshotRetention: { minCount: 2 } },
   });
-  assert.ok(countRejection instanceof RangeError, `RangeError ではない: ${String(countRejection)}`);
-  assert.match(countRejection.message, /unsupportedOptions\.snapshotRetention\.minCount/u);
+  assert.ok(error instanceof TypeError, `TypeError ではない: ${String(error)}`);
+  assert.match(error.message, /unsupportedOptions\.snapshotRetention/u);
+  assert.notProperty(Store.prototype, "snapshotVersions");
+  assert.notProperty(Store.prototype, "snapshotAt");
+});
 
-  const ageRejection = await rejectionOf({
-    directory: "ake",
-    unsupportedOptions: { snapshotRetention: { maxAgeMs: 3_600_000 - 1 } },
-  });
-  assert.ok(ageRejection instanceof RangeError, `RangeError ではない: ${String(ageRejection)}`);
-  assert.match(ageRejection.message, /unsupportedOptions\.snapshotRetention\.maxAgeMs/u);
+test("通常は最新版だけを残し、内部では件数と期間で過去版を保持できる", () => {
+  // 保持数には最新版を含む。期間による保持も止めないと、直近の版が残ってしまう
+  assert.deepEqual(normalizeSnapshotRetention(), { minCount: 1, maxAgeMs: 0 });
+  assert.deepEqual(normalizeSnapshotRetention({ minCount: 3 }), { minCount: 3, maxAgeMs: 0 });
+  assert.deepEqual(normalizeSnapshotRetention({ maxAgeMs: 500 }), { minCount: 1, maxAgeMs: 500 });
+  assert.isFalse(normalizeSnapshotRetention(false));
+  assert.throws(() => {
+    normalizeSnapshotRetention({ minCount: 0 });
+  }, RangeError);
+  assert.throws(() => {
+    normalizeSnapshotRetention({ maxAgeMs: -1 });
+  }, RangeError);
 });
 
 test("サポート対象外のオプションは個別に既定値を上書きできる", () => {
   // 1 つの設定だけを変えても、ほかの既定値と有効範囲は変わらない
-  const snapshotRetention = { minCount: 2, maxAgeMs: 5 * 86_400_000 };
   assert.deepEqual(normalizeUnsupportedOptions({ backgroundTaskIntervalMs: 2_147_483_647 }), {
-    snapshotRetention,
     backgroundTaskIntervalMs: 2_147_483_647,
     autoCompactionMinFileCount: 12,
   });
   assert.deepEqual(normalizeUnsupportedOptions({ autoCompactionMinFileCount: 4_294_967_295 }), {
-    snapshotRetention,
     backgroundTaskIntervalMs: 5000,
     autoCompactionMinFileCount: 4_294_967_295,
   });
-  assert.deepEqual(normalizeUnsupportedOptions({ snapshotRetention: false }), {
-    snapshotRetention: false,
-    backgroundTaskIntervalMs: 5000,
-    autoCompactionMinFileCount: 12,
-  });
-  assert.deepEqual(
-    normalizeUnsupportedOptions({ snapshotRetention: { minCount: 3 } }).snapshotRetention,
-    {
-      minCount: 3,
-      maxAgeMs: snapshotRetention.maxAgeMs,
-    },
-  );
 });
 
 test("ブラウザのタイマーで表せないバックグラウンド処理の周期を拒否する", async () => {
@@ -92,7 +116,6 @@ test("サポート対象外のオプションを含め、設定名の間違い�
   const options = [
     { unsupportedOptions: { backgroundTaskInterval: 60, autoCompactionMinFileCount: 10 } },
     { compaction: { automatic: true, autoCompactionMinFileCount: 10 } },
-    { unsupportedOptions: { snapshotRetention: { minCount: 1, maxAge: 3_600_000 } } },
     { retention: { maxAgeMs: 86_400_000, tableMaxAge: { events: 3_600_000 } } },
     { snapshotRetention: { minCount: 1 } },
     { dataExpiration: { maxAgeMs: 86_400_000 } },

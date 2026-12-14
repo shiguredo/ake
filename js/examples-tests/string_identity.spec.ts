@@ -1,6 +1,6 @@
 // サンプルの String の identity transform のデモを検証する。
 //
-// デモは本体のストアとは別の、保持期間を設定しないストアを使う。文字列の値ごとにデータ
+// デモは本体とは別のストアを使う。文字列の値ごとにデータ
 // ファイルが分かれ、保存パスが `p/s_<URL-safe base64>/` になることを、画面に表示された
 // 結果から確かめる。
 
@@ -36,7 +36,7 @@ test("String の identity transform のデモが、値ごとの保存パスと�
     .waitFor({ state: "visible", timeout: WAIT_TIMEOUT_MS });
 
   const section = page.locator("section", {
-    has: page.getByRole("heading", { name: "5. String の identity transform" }),
+    has: page.getByRole("heading", { name: "5. 文字列の値で分ける" }),
   });
   await section.getByRole("button", { name: "デモを実行する" }).click();
 

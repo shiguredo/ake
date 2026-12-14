@@ -1,9 +1,4 @@
-// 値 transform のソースに NULL を含むデモ。
-//
-// 本体のストアとは別の、保持期間を設定しないストアを使う。値 transform だけのパーティション
-// は時間では期限切れにならない。NULL の行は transform を適用せず、`p/null` の 1 つの
-// パーティションへまとめる。transform の結果ごとのパーティションと、NULL のパーティションの
-// パスと行数を返し、終わったらデモ用のディレクトリを削除する。
+// 値が NULL の行を分けるデモ。分け方が違っても、NULL の行は専用のパーティションにまとまる。
 
 import { Store } from "@shiguredo/ake";
 import type { PartitionDefinition } from "@shiguredo/ake";
@@ -70,7 +65,7 @@ export async function runNullPartitionDemo(): Promise<readonly NullPartitionRow[
   const store = await Store.open({ directory: DEMO_DIRECTORY, compaction: { automatic: false } });
   try {
     for (const definition of DEMO_TABLES) {
-      const table = await store.table(
+      const table = await store.openTable(
         definition.table,
         // `?` を付けたカラムは NULL を許容する
         { id: "int32", kind: "int64?" },

@@ -121,10 +121,16 @@ test("スナップショットは件数と最大期間の両方で保持する",
     expired: versions.slice(0, 3),
   });
 
-  // 最新 1 版だけを残す設定では、古い版も最大期間内なら残る
+  // 件数の下限が 1 でも、期間を指定すれば期間内の過去版が残る
   assert.deepEqual(partitionPreviousSnapshots(versions, updatedAt, 1, 2500, 4000), {
     retained: versions.slice(2),
     expired: versions.slice(0, 2),
+  });
+
+  // 最新版だけを残す場合は、時計が戻って過去版の公開時刻が現在以降になっても残さない
+  assert.deepEqual(partitionPreviousSnapshots(versions, updatedAt, 1, 0, 2000), {
+    retained: [],
+    expired: versions,
   });
 });
 

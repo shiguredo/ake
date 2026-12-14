@@ -25,7 +25,7 @@ export interface RetentionOptions {
  * 分かるテーブルの登録と復旧のときに検証する。ストア全体の設定だけでは、時間の単位を
  * 決められないためである。低レベルの `Store` は、リテンションを渡してエンジンを起動する
  * ときにエンジンが検証する。高レベルの Iceberg のストアは、エンジンのリテンションを無効に
- * して起動するため、`table()`、`jsonTable()`、`alterPartition()` の登録前と変更前に
+ * して起動するため、`openTable()`、`openJsonTable()`、`alterPartition()` の登録前と変更前に
  * 自分で検証する。
  */
 export function normalizeRetention(

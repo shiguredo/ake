@@ -20,9 +20,7 @@ import type {
 import {
   PartitionSpecMismatchError,
   SchemaMismatchError,
-  SnapshotAtNotFoundError,
   SnapshotOpenError,
-  SnapshotVersionNotFoundError,
   Store as PublicStore,
   TableKindMismatchError,
 } from "@shiguredo/ake";
@@ -33,12 +31,17 @@ import { lastUpdatedMsOf, openCatalog, toIcebergCatalogRecord } from "../src/ice
 import type { CatalogRecord, IcebergCatalog } from "../src/iceberg/catalog.ts";
 import { partitionSpecsOfMetadata, userFieldsOfMetadata } from "../src/iceberg/catalog_schema.ts";
 import { buildDeleteSnapshot } from "../src/iceberg/export.ts";
-import { IcebergStore, openIcebergStoreInternal } from "../src/iceberg/store.ts";
+import {
+  IcebergStore,
+  SnapshotAtNotFoundError,
+  SnapshotVersionNotFoundError,
+  openIcebergStoreInternal,
+  snapshotHistoryOf,
+} from "../src/iceberg/store.ts";
 import type {
   CatalogSnapshot,
   IcebergStoreInternalOptions,
   IcebergStoreOptions,
-  SnapshotRetentionOptions,
 } from "../src/iceberg/store.ts";
 import { fieldsOf } from "../src/schema.ts";
 import {
@@ -64,8 +67,7 @@ function openTestStore(options: TestStoreOptions): Promise<IcebergStore> {
   const {
     catalogName,
     autoCommit,
-    snapshotRetentionCount,
-    snapshotMaxAgeMs,
+    snapshotRetention,
     batchIntervalMs,
     initialWallOffsetMs,
     ...publicOptions
@@ -73,8 +75,7 @@ function openTestStore(options: TestStoreOptions): Promise<IcebergStore> {
   return openIcebergStoreInternal(publicOptions, {
     ...(catalogName === undefined ? {} : { catalogName }),
     ...(autoCommit === undefined ? {} : { autoCommit }),
-    ...(snapshotRetentionCount === undefined ? {} : { snapshotRetentionCount }),
-    ...(snapshotMaxAgeMs === undefined ? {} : { snapshotMaxAgeMs }),
+    ...(snapshotRetention === undefined ? {} : { snapshotRetention }),
     ...(batchIntervalMs === undefined ? {} : { batchIntervalMs }),
     ...(initialWallOffsetMs === undefined ? {} : { initialWallOffsetMs }),
   });
@@ -1603,7 +1604,7 @@ async function crashGcOpenScenario(): Promise<Record<string, unknown>> {
     autoCommit: false,
   });
   try {
-    await icebergStore.table(BASIC_TABLE, BASIC_SCHEMA);
+    await icebergStore.openTable(BASIC_TABLE, BASIC_SCHEMA);
     const snapshot = await icebergStore.snapshot();
     const segments = snapshot.segments.length;
     const afterOpenFiles = await listOpfsFiles(directory);
@@ -1660,7 +1661,7 @@ async function jsonVariantScenario(): Promise<Record<string, unknown>> {
     autoCommit: false,
   });
   try {
-    const table = await store.jsonTable(JSON_TABLE, JSON_SCHEMA);
+    const table = await store.openJsonTable(JSON_TABLE, JSON_SCHEMA);
     table.appendJson('{"time":"2026-12-01T00:00:00Z","status":200,"path":"/a"}');
     table.appendJson('{"time":"2026-12-01T00:00:01Z","ts":1796083201000,"status":null}');
     await store.commit();
@@ -1746,7 +1747,7 @@ async function largeRandomScenario(): Promise<Record<string, unknown>> {
     autoCommit: false,
   });
   try {
-    const table = await store.table(RANDOM_TABLE, RANDOM_SCHEMA);
+    const table = await store.openTable(RANDOM_TABLE, RANDOM_SCHEMA);
     const ingestStart = performance.now();
     for (let batch = 0; batch < RANDOM_TOTAL_ROWS / RANDOM_ROWS_PER_COMMIT; batch += 1) {
       const ts = new BigInt64Array(RANDOM_ROWS_PER_COMMIT);
@@ -1858,7 +1859,7 @@ async function deletionRestartCompactionScenario(): Promise<Record<string, unkno
   const store = await openTestStore(options);
   let deleted: number;
   try {
-    const table = await store.table(BASIC_TABLE, BASIC_SCHEMA);
+    const table = await store.openTable(BASIC_TABLE, BASIC_SCHEMA);
     // セグメントを分けて作る。コンパクションの対象になる
     for (let index = 1; index <= 5; index += 1) {
       table.append({ id: index, value: index, name: `row${index}` });
@@ -1876,7 +1877,7 @@ async function deletionRestartCompactionScenario(): Promise<Record<string, unkno
   const reopened = await openTestStore(options);
   try {
     // 開き直したストアでは、テーブルを登録してからコンパクションする
-    await reopened.table(BASIC_TABLE, BASIC_SCHEMA);
+    await reopened.openTable(BASIC_TABLE, BASIC_SCHEMA);
     const compacted = await reopened.compact();
     const ids = idsOf(await reopened.read(BASIC_TABLE));
     const streamedIds: number[] = [];
@@ -1947,13 +1948,13 @@ async function pendingSchemaReadScenario(): Promise<Record<string, unknown>> {
   const directory = newDirectory("pending-schema");
   const store = await openTestStore({ directory, autoCommit: false });
   try {
-    const table = await store.table(BASIC_TABLE, BASIC_SCHEMA);
+    const table = await store.openTable(BASIC_TABLE, BASIC_SCHEMA);
     table.append({ id: 1, value: 1.5, name: "one" });
     table.append({ id: 2, value: 2.5, name: "two" });
     await store.commit();
 
     // コミットせずにカラムを追加する。既存ファイルはまだ古いスキーマである
-    await store.table(BASIC_TABLE, { ...BASIC_SCHEMA, label: "string?" });
+    await store.openTable(BASIC_TABLE, { ...BASIC_SCHEMA, label: "string?" });
     const beforeCommit = await store.read(BASIC_TABLE);
     const streamedIds: number[] = [];
     for await (const row of store.readStream(BASIC_TABLE)) {
@@ -1995,9 +1996,11 @@ async function deletionVectorScenario(): Promise<Record<string, unknown>> {
     directory,
     catalogName,
     autoCommit: false,
+    // 追記後も、削除直後の版を時刻で指定して読む
+    snapshotRetention: { minCount: 2 },
   });
   try {
-    const table = await store.table(BASIC_TABLE, BASIC_SCHEMA);
+    const table = await store.openTable(BASIC_TABLE, BASIC_SCHEMA);
     for (let index = 1; index <= 5; index += 1) {
       table.append({ id: index, value: index, name: `row${index}` });
       await store.commit();
@@ -2067,7 +2070,7 @@ async function deletionVectorScenario(): Promise<Record<string, unknown>> {
     }
 
     // 削除の後の時刻を指定すると、その時点の削除ベクター付きの版を DuckDB で読める
-    const oldSnapshot = await store.snapshotAt(timeAfterDelete);
+    const oldSnapshot = await snapshotHistoryOf(store).atTime(timeAfterDelete);
     let oldSnapshotCount: number;
     let oldSnapshotDeleteFiles: number;
     try {
@@ -2114,7 +2117,7 @@ async function deletionVectorScenario(): Promise<Record<string, unknown>> {
     });
     let readAfterReopen: number[];
     try {
-      await reopened.table(BASIC_TABLE, BASIC_SCHEMA);
+      await reopened.openTable(BASIC_TABLE, BASIC_SCHEMA);
       readAfterReopen = idsOf(await reopened.read(BASIC_TABLE));
     } finally {
       await reopened.close();
@@ -2152,17 +2155,17 @@ async function schemaEvolutionScenario(): Promise<Record<string, unknown>> {
   const store = await openTestStore({
     directory,
     autoCommit: false,
-    snapshotRetentionCount: 5,
+    snapshotRetention: { minCount: 5 },
   });
   try {
-    const table = await store.table(BASIC_TABLE, BASIC_SCHEMA);
+    const table = await store.openTable(BASIC_TABLE, BASIC_SCHEMA);
     table.append({ id: 1, value: 1, name: "one" });
     table.append({ id: 2, value: 2, name: "two" });
     await store.commit();
     const initialVersion = await currentVersionOf(store, BASIC_TABLE);
 
     // 末尾に NULL を許容するカラムを足す
-    const extended = await store.table(BASIC_TABLE, { ...BASIC_SCHEMA, region: "string?" });
+    const extended = await store.openTable(BASIC_TABLE, { ...BASIC_SCHEMA, region: "string?" });
     extended.append({ id: 3, value: 3, name: "three", region: "tyo" });
     extended.append({ id: 4, value: 4, name: "four", region: "osa" });
     await store.commit();
@@ -2170,7 +2173,7 @@ async function schemaEvolutionScenario(): Promise<Record<string, unknown>> {
     const regionVersion = await currentVersionOf(store, BASIC_TABLE);
 
     // NULL を許容しないカラムも、既定値があれば追加できる
-    const withLevel = await store.table(
+    const withLevel = await store.openTable(
       BASIC_TABLE,
       { ...BASIC_SCHEMA, region: "string?", level: "int32" },
       { defaults: { level: 7 } },
@@ -2282,7 +2285,7 @@ async function jsonShreddedRestartScenario(): Promise<Record<string, unknown>> {
   const options = { directory, autoCommit: false };
   const store = await openTestStore(options);
   try {
-    const table = await store.jsonTable(JSON_TABLE, {
+    const table = await store.openJsonTable(JSON_TABLE, {
       columns,
       payload: "payload",
       shredded: ["status"],
@@ -2297,7 +2300,7 @@ async function jsonShreddedRestartScenario(): Promise<Record<string, unknown>> {
   let mismatch = "";
   try {
     try {
-      await reopened.jsonTable(JSON_TABLE, {
+      await reopened.openJsonTable(JSON_TABLE, {
         columns,
         payload: "payload",
         shredded: ["path"],
@@ -2306,7 +2309,7 @@ async function jsonShreddedRestartScenario(): Promise<Record<string, unknown>> {
       mismatch = error instanceof Error ? error.name : String(error);
     }
     // 同じ構成なら開ける
-    await reopened.jsonTable(JSON_TABLE, {
+    await reopened.openJsonTable(JSON_TABLE, {
       columns,
       payload: "payload",
       shredded: ["status"],
@@ -2326,7 +2329,7 @@ async function manifestAppendScenario(): Promise<Record<string, unknown>> {
   const directory = newDirectory("manifest-append");
   const store = await openTestStore({ directory, autoCommit: false });
   try {
-    const table = await store.table(BASIC_TABLE, BASIC_SCHEMA);
+    const table = await store.openTable(BASIC_TABLE, BASIC_SCHEMA);
     for (let index = 1; index <= 3; index += 1) {
       table.append({ id: index, value: index, name: `row${index}` });
       await store.commit();
@@ -2402,7 +2405,7 @@ async function jsonShreddedScenario(): Promise<Record<string, unknown>> {
     autoCommit: false,
   });
   try {
-    const table = await store.jsonTable(JSON_TABLE, schema);
+    const table = await store.openJsonTable(JSON_TABLE, schema);
     table.appendJson(
       '{"time":"2026-12-01T00:00:00Z","status":200,"path":"/a","ok":true,"value":1.5,"items":[1,"x",null],"nested":{"ok":false,"n":2}}',
     );
@@ -2495,7 +2498,7 @@ async function jsonReadScenario(): Promise<Record<string, unknown>> {
   const directory = newDirectory("json-read");
   const store = await openTestStore({ directory, autoCommit: false });
   try {
-    const table = await store.jsonTable(JSON_TABLE, JSON_SCHEMA);
+    const table = await store.openJsonTable(JSON_TABLE, JSON_SCHEMA);
     table.appendJson(
       '{"time":"2026-12-01T00:00:00Z","status":200,"path":"/a","ok":true,"value":1.5,"items":[1,"x",null],"nested":{"ok":false,"n":2}}',
     );
@@ -2568,12 +2571,9 @@ async function deletionGcScenario(): Promise<Record<string, unknown>> {
   const store = await openTestStore({
     directory,
     autoCommit: false,
-    snapshotRetentionCount: 1,
-    // 過去版を件数だけで外し、置き換えたファイルを回収できるようにする
-    snapshotMaxAgeMs: 0,
   });
   try {
-    const table = await store.table(BASIC_TABLE, BASIC_SCHEMA);
+    const table = await store.openTable(BASIC_TABLE, BASIC_SCHEMA);
     for (let index = 1; index <= 4; index += 1) {
       table.append({ id: index, value: index, name: `row${index}` });
       await store.commit();
@@ -2605,12 +2605,9 @@ async function deletionGcScenario(): Promise<Record<string, unknown>> {
     const reopened = await openTestStore({
       directory,
       autoCommit: false,
-      snapshotRetentionCount: 1,
-      // 過去版を件数だけで外し、置き換えたファイルを回収できるようにする
-      snapshotMaxAgeMs: 0,
     });
     try {
-      await reopened.table(BASIC_TABLE, BASIC_SCHEMA);
+      await reopened.openTable(BASIC_TABLE, BASIC_SCHEMA);
     } finally {
       await reopened.close();
     }
@@ -2643,10 +2640,12 @@ async function catalogCompactionScenario(): Promise<Record<string, unknown>> {
     directory,
     catalogName,
     autoCommit: false,
+    // コンパクションの直前と直後の版を比較する
+    snapshotRetention: { minCount: 2 },
   });
   let rawStore: Store | undefined;
   try {
-    const table = await store.table(BASIC_TABLE, BASIC_SCHEMA);
+    const table = await store.openTable(BASIC_TABLE, BASIC_SCHEMA);
     for (let index = 1; index <= 3; index += 1) {
       table.append({ id: index, value: index, name: `row${index}` });
       await store.commit();
@@ -2803,8 +2802,8 @@ async function maintenanceWithoutAutoCommitScenario(): Promise<Record<string, un
     errors.push(error.message);
   };
   try {
-    const table = await store.table(BASIC_TABLE, BASIC_SCHEMA);
-    const metrics = await store.table(METRICS_TABLE, METRICS_SCHEMA);
+    const table = await store.openTable(BASIC_TABLE, BASIC_SCHEMA);
+    const metrics = await store.openTable(METRICS_TABLE, METRICS_SCHEMA);
     for (let index = 1; index <= 3; index += 1) {
       table.append({ id: index, value: index, name: `row${index}` });
       // 同じ周期で、一方のテーブルだけが下限を満たすようにする
@@ -2847,7 +2846,7 @@ async function oldLineageCompactionScenario(): Promise<Record<string, unknown>> 
     autoCommit: false,
   });
   try {
-    const table = await store.table(BASIC_TABLE, BASIC_SCHEMA);
+    const table = await store.openTable(BASIC_TABLE, BASIC_SCHEMA);
     for (let index = 1; index <= 2; index += 1) {
       table.append({ id: index, value: index, name: `row${index}` });
       await store.commit();
@@ -2908,7 +2907,7 @@ async function catalogAutoCompactionScenario(): Promise<Record<string, unknown>>
     commitErrors.push(error.message);
   };
   try {
-    const table = await store.table(BASIC_TABLE, BASIC_SCHEMA);
+    const table = await store.openTable(BASIC_TABLE, BASIC_SCHEMA);
     for (let index = 1; index <= 13; index += 1) {
       table.append({ id: index, value: index, name: `row${index}` });
       await commitWhenIdle(store);
@@ -3019,7 +3018,7 @@ async function autoCommitScenario(): Promise<Record<string, unknown>> {
     unsupportedOptions: { backgroundTaskIntervalMs: 100 },
   });
   try {
-    const table = await store.table(BASIC_TABLE, BASIC_SCHEMA);
+    const table = await store.openTable(BASIC_TABLE, BASIC_SCHEMA);
     table.append({ id: 1, value: 1.5, name: "auto" });
     table.append({ id: 2, value: 2.5, name: "commit" });
 
@@ -3087,12 +3086,12 @@ async function restartTimeTravelScenario(): Promise<Record<string, unknown>> {
     catalogName,
     autoCommit: false,
     compaction: { automatic: false },
-    snapshotRetentionCount: 3,
+    snapshotRetention: { minCount: 3 },
   };
   const store = await openTestStore(options);
   let currentVersion: number;
   try {
-    const table = await store.table(BASIC_TABLE, BASIC_SCHEMA);
+    const table = await store.openTable(BASIC_TABLE, BASIC_SCHEMA);
     for (let index = 1; index <= 3; index += 1) {
       table.append({ id: index, value: index, name: `row${index}` });
       await store.commit();
@@ -3121,7 +3120,7 @@ async function restartTimeTravelScenario(): Promise<Record<string, unknown>> {
   // 開き直す。復旧で、過去の版が参照するファイルが削除されていてはならない
   const reopened = await openTestStore(options);
   try {
-    await reopened.table(BASIC_TABLE, BASIC_SCHEMA);
+    await reopened.openTable(BASIC_TABLE, BASIC_SCHEMA);
 
     // 現在のスナップショットは、コンパクションで 1 つになったファイルを参照する
     const current = await reopened.snapshot();
@@ -3141,7 +3140,7 @@ async function restartTimeTravelScenario(): Promise<Record<string, unknown>> {
     }
 
     // 過去の版は、コンパクションの前のファイルを参照する。読めなければ、復旧で消えている
-    const older = await reopened.snapshot(2);
+    const older = await snapshotHistoryOf(reopened).atVersion(2);
     let olderCount: number;
     let olderRows: number;
     try {
@@ -3177,7 +3176,7 @@ async function snapshotCommitConflictScenario(): Promise<Record<string, unknown>
     compaction: { automatic: false },
   });
   try {
-    const table = await store.table(BASIC_TABLE, BASIC_SCHEMA);
+    const table = await store.openTable(BASIC_TABLE, BASIC_SCHEMA);
     table.append({ id: 1, value: 1, name: "row1" });
     await store.commit();
 
@@ -3230,7 +3229,7 @@ async function schemaMismatchScenario(): Promise<Record<string, unknown>> {
     compaction: { automatic: false },
   });
   try {
-    const table = await store.table(BASIC_TABLE, BASIC_SCHEMA);
+    const table = await store.openTable(BASIC_TABLE, BASIC_SCHEMA);
     table.append({ id: 1, value: 1, name: "row1" });
     await store.commit();
   } finally {
@@ -3245,11 +3244,11 @@ async function schemaMismatchScenario(): Promise<Record<string, unknown>> {
   });
   try {
     // 同じスキーマなら開ける
-    await reopened.table(BASIC_TABLE, BASIC_SCHEMA);
+    await reopened.openTable(BASIC_TABLE, BASIC_SCHEMA);
     let mismatchError = "none";
     try {
       // 型を変えたスキーマは拒否される
-      await reopened.table(BASIC_TABLE, { id: "int64", value: "float64", name: "string" });
+      await reopened.openTable(BASIC_TABLE, { id: "int64", value: "float64", name: "string" });
     } catch (error) {
       mismatchError = error instanceof SchemaMismatchError ? "SchemaMismatchError" : "unknown";
     }
@@ -3276,7 +3275,7 @@ async function crossPartitionScenario(): Promise<Record<string, unknown>> {
     compaction: { automatic: false },
   });
   try {
-    const table = await store.table(BASIC_TABLE, BASIC_SCHEMA);
+    const table = await store.openTable(BASIC_TABLE, BASIC_SCHEMA);
     table.append({ id: 1, value: 1, name: "row1" });
     await store.commit();
     // 時計を 2 時間進めると、次のウィンドウへ移る
@@ -3322,7 +3321,7 @@ async function manualCompactionScenario(): Promise<Record<string, unknown>> {
     compaction: { automatic: false, targetFileSizeBytes: 1024 * 1024 },
   });
   try {
-    const table = await store.table(BASIC_TABLE, BASIC_SCHEMA);
+    const table = await store.openTable(BASIC_TABLE, BASIC_SCHEMA);
     for (let index = 1; index <= 12; index += 1) {
       table.append({ id: index, value: index, name: `row${index}` });
       await commitWhenIdle(store);
@@ -3456,7 +3455,7 @@ async function crashRewriteScenario(): Promise<Record<string, unknown>> {
     autoCommit: false,
   });
   try {
-    const table = await store.table(BASIC_TABLE, BASIC_SCHEMA);
+    const table = await store.openTable(BASIC_TABLE, BASIC_SCHEMA);
     for (let index = 1; index <= 3; index += 1) {
       table.append({ id: index, value: index, name: `row${index}` });
       await store.commit();
@@ -3498,7 +3497,7 @@ async function crashRewriteScenario(): Promise<Record<string, unknown>> {
     });
     try {
       // snapshot の records は登録済みのテーブルだけを含むため、テーブルを登録する
-      await reopened.table(BASIC_TABLE, BASIC_SCHEMA);
+      await reopened.openTable(BASIC_TABLE, BASIC_SCHEMA);
       const snapshot = await reopened.snapshot();
       const afterSegments = snapshot.segments.length;
       const record = snapshot.records.get(BASIC_TABLE);
@@ -3548,13 +3547,11 @@ async function snapshotExpiryScenario(): Promise<Record<string, unknown>> {
     directory,
     catalogName,
     autoCommit: false,
-    snapshotRetentionCount: 2,
-    // 件数による期限切れを確かめるため、期間による保持を無効にする
-    snapshotMaxAgeMs: 0,
+    snapshotRetention: { minCount: 2 },
   });
   let rawStore: Store | undefined;
   try {
-    const table = await store.table(BASIC_TABLE, BASIC_SCHEMA);
+    const table = await store.openTable(BASIC_TABLE, BASIC_SCHEMA);
     for (let index = 1; index <= 3; index += 1) {
       table.append({ id: index, value: index, name: `row${index}` });
       await store.commit();
@@ -3689,7 +3686,7 @@ async function captureRetentionSnapshot(
 /** 保守周期で古い版がカタログから外れるまで待つ */
 async function waitForVersionExpiry(store: PublicStore, version: number): Promise<void> {
   for (let attempt = 0; attempt < 30; attempt += 1) {
-    const versions = await store.snapshotVersions(BASIC_TABLE);
+    const versions = await snapshotHistoryOf(store).versions(BASIC_TABLE);
     if (!versions.includes(version)) {
       return;
     }
@@ -3707,22 +3704,23 @@ async function dataRetentionScenario(): Promise<Record<string, unknown>> {
   const options = {
     directory,
     retention: { tableMaxAgeMs: { [BASIC_TABLE]: maxAgeMs } },
-    // 履歴の保持設定は既定のままでも、期限切れのデータを含む版は外れる
+    // 直前の版を残す設定でも、期限切れのデータを含む版は外れる
+    snapshotRetention: { minCount: 2 },
     unsupportedOptions: { backgroundTaskIntervalMs: 50 },
     compaction: { automatic: false },
   };
-  // 保持を有効にする前に書いたデータを使い、再起動時の猶予も確かめる。起動した実時刻を
-  // 3 時間ずらして書き、期限切れのパーティションを作る
+  // 既定の保持期間で 3 時間前のデータを書き、開き直して保持期間を 1 時間に短くしたときの
+  // 猶予を確かめる。期間を変更しなかったテーブルのデータは残る
   const seed = await openIcebergStoreInternal(
-    { directory, retention: false, compaction: options.compaction },
+    { directory, compaction: options.compaction },
     {
       autoCommit: false,
       initialWallOffsetMs: -3 * hourMs,
     },
   );
   try {
-    const expired = await seed.table(BASIC_TABLE, BASIC_SCHEMA);
-    const retained = await seed.table(METRICS_TABLE, METRICS_SCHEMA);
+    const expired = await seed.openTable(BASIC_TABLE, BASIC_SCHEMA);
+    const retained = await seed.openTable(METRICS_TABLE, METRICS_SCHEMA);
     expired.append({ id: 1, value: 10, name: "expired" });
     retained.append({ label: "retained", amount: 20n });
   } finally {
@@ -3730,8 +3728,8 @@ async function dataRetentionScenario(): Promise<Record<string, unknown>> {
   }
   const store = await openTestStore(options);
   try {
-    await store.table(BASIC_TABLE, BASIC_SCHEMA);
-    await store.table(METRICS_TABLE, METRICS_SCHEMA);
+    await store.openTable(BASIC_TABLE, BASIC_SCHEMA);
+    await store.openTable(METRICS_TABLE, METRICS_SCHEMA);
     const raw = await openConfiguredStore({ directory }, RAW_STORE_OPTIONS);
     let before: Awaited<ReturnType<typeof captureRetentionSnapshot>>;
     let keptByFileLease: boolean;
@@ -3766,13 +3764,13 @@ async function dataRetentionScenario(): Promise<Record<string, unknown>> {
     } finally {
       await current.close();
     }
-    const versions = await store.snapshotVersions(BASIC_TABLE);
+    const versions = await snapshotHistoryOf(store).versions(BASIC_TABLE);
 
     await store.close();
-    // 保持を無効にして開いても、既に削除した行は復活しない。
-    const reopened = await openTestStore({ ...options, retention: false });
+    // 保持期間を既定の 30 日に戻しても、既に削除した行は復活しない。
+    const reopened = await openTestStore({ ...options, retention: {} });
     try {
-      const table = await reopened.table(BASIC_TABLE, BASIC_SCHEMA);
+      const table = await reopened.openTable(BASIC_TABLE, BASIC_SCHEMA);
       table.append({ id: 2, value: 42, name: "new" });
       await reopened.commit();
       const afterRestart = await reopened.snapshot();
@@ -3813,8 +3811,8 @@ async function checkRetentionHistory(store: IcebergStore, logStart: number): Pro
   const ids: number[] = [];
   const logIds: number[] = [];
   const paths: string[] = [];
-  for (const version of await store.snapshotVersions(BASIC_TABLE)) {
-    const snapshot = await store.snapshot(version);
+  for (const version of await snapshotHistoryOf(store).versions(BASIC_TABLE)) {
+    const snapshot = await snapshotHistoryOf(store).atVersion(version);
     try {
       const record = snapshot.records.get(BASIC_TABLE);
       if (record?.version !== version) {
@@ -3877,7 +3875,7 @@ async function checkExpiredSnapshots(
 ): Promise<void> {
   for (const record of expired) {
     try {
-      const snapshot = await store.snapshot(record.version);
+      const snapshot = await snapshotHistoryOf(store).atVersion(record.version);
       await snapshot.close();
       throw new Error(`失効した v${record.version} を開けた`);
     } catch (error) {
@@ -3892,7 +3890,7 @@ async function checkExpiredSnapshots(
   }
   // 古い空の版を保持した場合でも、その版を欠番の時刻の代わりとして返してはならない。
   try {
-    const snapshot = await store.snapshotAt(lastUpdatedMsOf(oldest));
+    const snapshot = await snapshotHistoryOf(store).atTime(lastUpdatedMsOf(oldest));
     await snapshot.close();
     throw new Error("失効した最初の版を公開時刻から開けた");
   } catch (error) {
@@ -3913,7 +3911,8 @@ async function retentionHistoryScenario(historyOnly: boolean): Promise<Record<st
     autoCommit: false,
     compaction: { automatic: false },
     // 履歴を無期限に保持しても、データの期限が優先される。手動の公開と保守を競合させない。
-    unsupportedOptions: { snapshotRetention: false, backgroundTaskIntervalMs: 2_147_483_647 },
+    snapshotRetention: false,
+    unsupportedOptions: { backgroundTaskIntervalMs: 2_147_483_647 },
   } as const;
   const store = await openTestStore({
     ...options,
@@ -3922,7 +3921,7 @@ async function retentionHistoryScenario(historyOnly: boolean): Promise<Record<st
   });
   const catalog = await openCatalog(catalogName);
   try {
-    const table = await store.table(BASIC_TABLE, BASIC_SCHEMA);
+    const table = await store.openTable(BASIC_TABLE, BASIC_SCHEMA);
     if (historyOnly) {
       // 先に 1 回すべてを期限切れにして、後から失効する版より前に、残せる空の版を作る。
       table.append({ id: 0, value: 0, name: "seed" });
@@ -3976,7 +3975,7 @@ async function retentionHistoryScenario(historyOnly: boolean): Promise<Record<st
     }
     await storeInternalOperations(store).advanceClock(hourMs);
     await store.commit();
-    const versions = await store.snapshotVersions(BASIC_TABLE);
+    const versions = await snapshotHistoryOf(store).versions(BASIC_TABLE);
     await store.commit();
     await checkRetentionHistory(store, current.version + 1);
     await checkExpiredSnapshots(store, expired);
@@ -4009,11 +4008,11 @@ async function retentionHistoryScenario(historyOnly: boolean): Promise<Record<st
     } finally {
       await snapshot.close();
     }
-    const repeated = await store.snapshotVersions(BASIC_TABLE);
+    const repeated = await snapshotHistoryOf(store).versions(BASIC_TABLE);
     await store.close();
-    const reopened = await openTestStore({ ...options, retention: false });
+    const reopened = await openTestStore(options);
     try {
-      const next = await reopened.table(BASIC_TABLE, BASIC_SCHEMA);
+      const next = await reopened.openTable(BASIC_TABLE, BASIC_SCHEMA);
       next.append({ id: 5, value: 5, name: "after-restart" });
       await reopened.commit();
       await checkRetentionHistory(reopened, current.version + 1);
@@ -4029,7 +4028,7 @@ async function retentionHistoryScenario(historyOnly: boolean): Promise<Record<st
         repeated,
         total,
         count,
-        afterRestart: await reopened.snapshotVersions(BASIC_TABLE),
+        afterRestart: await snapshotHistoryOf(reopened).versions(BASIC_TABLE),
         ids: idsOf(await reopened.read(BASIC_TABLE)),
       };
     } finally {
@@ -4046,54 +4045,36 @@ async function retentionHistoryScenario(historyOnly: boolean): Promise<Record<st
 async function configDefaultsScenario(): Promise<Record<string, unknown>> {
   const defaultDirectory = newDirectory("config-defaults");
   const defaultStore = await PublicStore.open({ directory: defaultDirectory });
-  let defaultExpiration: unknown;
-  let defaultSnapshot: SnapshotRetentionOptions | false | undefined;
+  let defaultExpiration: { readonly maxAgeMs: number };
   try {
     defaultExpiration = defaultStore.retention;
-    defaultSnapshot = defaultStore.unsupportedOptions.snapshotRetention;
+    if ("snapshotRetention" in defaultStore.unsupportedOptions) {
+      throw new Error("履歴の保持設定が公開されている");
+    }
+    // JavaScript から版を指定した場合も、黙って最新版を返してはならない
+    // @ts-expect-error 公開 API では版を指定できない
+    const outcome = await outcomeOf(() => defaultStore.snapshot(1));
+    if (outcome.kind !== "error" || !(outcome.error instanceof TypeError)) {
+      throw new Error("公開 API での版指定が拒否されなかった");
+    }
   } finally {
     await defaultStore.close();
     await PublicStore.destroy(defaultDirectory);
-  }
-  // 省略時はデータを自動で消さず、スナップショットは最新 2 版と最大 5 日を残す
-  if (defaultExpiration !== undefined) {
-    throw new Error(`既定の retention が未設定ではない: ${JSON.stringify(defaultExpiration)}`);
-  }
-  if (
-    defaultSnapshot === false ||
-    defaultSnapshot === undefined ||
-    defaultSnapshot.minCount !== 2 ||
-    defaultSnapshot.maxAgeMs !== 5 * 24 * 3_600_000
-  ) {
-    throw new Error(`既定の snapshotRetention が違う: ${JSON.stringify(defaultSnapshot)}`);
   }
 
   const customDirectory = newDirectory("config-custom");
   const customStore = await PublicStore.open({
     directory: customDirectory,
     retention: { maxAgeMs: 86_400_000, tableMaxAgeMs: { events: 7_200_000 } },
-    unsupportedOptions: { snapshotRetention: { minCount: 1, maxAgeMs: 3_600_000 } },
   });
   let customExpiration: unknown;
-  let customSnapshot: SnapshotRetentionOptions | false | undefined;
   try {
     customExpiration = customStore.retention;
-    customSnapshot = customStore.unsupportedOptions.snapshotRetention;
   } finally {
     await customStore.close();
     await PublicStore.destroy(customDirectory);
   }
-  if (
-    customSnapshot === false ||
-    customSnapshot === undefined ||
-    customSnapshot.minCount !== 1 ||
-    customSnapshot.maxAgeMs !== 3_600_000
-  ) {
-    throw new Error(
-      `指定した snapshotRetention が反映されていない: ${JSON.stringify(customSnapshot)}`,
-    );
-  }
-  return { defaultSnapshot, customExpiration, customSnapshot };
+  return { defaultExpiration, customExpiration };
 }
 
 /** 物理削除が終わらずに閉じても、書き換えたファイルが再公開されないことを確かめる */
@@ -4102,16 +4083,18 @@ async function restartPendingReclaimScenario(): Promise<Record<string, unknown>>
   const options = {
     directory,
     autoCommit: false,
-    snapshotRetentionCount: 1,
-    // 件数だけで過去版を外し、入力ファイルの回収を確かめる
-    snapshotMaxAgeMs: 0,
   };
   const store = await openTestStore(options);
   try {
-    const table = await store.table(BASIC_TABLE, BASIC_SCHEMA);
+    const table = await store.openTable(BASIC_TABLE, BASIC_SCHEMA);
     for (let index = 1; index <= 3; index += 1) {
       table.append({ id: index, value: index, name: "original" });
       await store.commit();
+    }
+    // 同じファイルを参照する追記だけでも、カタログに過去版を残さない
+    const versions = await snapshotHistoryOf(store).versions(BASIC_TABLE);
+    if (versions.length !== 1 || versions[0] !== 3) {
+      throw new Error(`追記後のカタログに最新版だけが残っていない: ${JSON.stringify(versions)}`);
     }
     const raw = await openConfiguredStore({ directory }, RAW_STORE_OPTIONS);
     let expectedPaths: string[];
@@ -4141,7 +4124,7 @@ async function restartPendingReclaimScenario(): Promise<Record<string, unknown>>
     }
     const reopened = await openTestStore(options);
     try {
-      await reopened.table(BASIC_TABLE, BASIC_SCHEMA);
+      await reopened.openTable(BASIC_TABLE, BASIC_SCHEMA);
       await reopened.commit();
       const snapshot = await reopened.snapshot();
       try {
@@ -4176,10 +4159,10 @@ async function snapshotTimeTravelScenario(): Promise<Record<string, unknown>> {
     directory,
     autoCommit: false,
     compaction: { automatic: false },
-    snapshotRetentionCount: 3,
+    snapshotRetention: { minCount: 3 },
   });
   try {
-    const table = await store.table(BASIC_TABLE, BASIC_SCHEMA);
+    const table = await store.openTable(BASIC_TABLE, BASIC_SCHEMA);
     for (let index = 1; index <= 3; index += 1) {
       table.append({ id: index, value: index, name: `row${index}` });
       await store.commit();
@@ -4207,7 +4190,7 @@ async function snapshotTimeTravelScenario(): Promise<Record<string, unknown>> {
     }
 
     // 保持している過去のバージョン
-    const older = await store.snapshot(1);
+    const older = await snapshotHistoryOf(store).atVersion(1);
     let olderCount = 0;
     try {
       const record = older.records.get(BASIC_TABLE);
@@ -4221,10 +4204,10 @@ async function snapshotTimeTravelScenario(): Promise<Record<string, unknown>> {
 
     // カタログの一覧と、保持していない版の指定
     const tables = await store.tables();
-    const versions = await store.snapshotVersions(BASIC_TABLE);
+    const versions = await snapshotHistoryOf(store).versions(BASIC_TABLE);
     let missingVersionError: string;
     try {
-      const missing = await store.snapshot(99);
+      const missing = await snapshotHistoryOf(store).atVersion(99);
       await missing.close();
       missingVersionError = "none";
     } catch (error) {
@@ -4259,10 +4242,10 @@ async function snapshotAtScenario(): Promise<Record<string, unknown>> {
     directory,
     autoCommit: false,
     compaction: { automatic: false },
-    snapshotRetentionCount: 3,
+    snapshotRetention: { minCount: 3 },
   });
   try {
-    const table = await store.table(BASIC_TABLE, BASIC_SCHEMA);
+    const table = await store.openTable(BASIC_TABLE, BASIC_SCHEMA);
 
     // 1 回目のコミットの後に時刻を控え、2 回目のコミットの時刻と区別できるようにする
     table.append({ id: 1, value: 1, name: "row1" });
@@ -4276,7 +4259,7 @@ async function snapshotAtScenario(): Promise<Record<string, unknown>> {
     await sleep(30);
     const secondTime = Date.now();
 
-    const first = await store.snapshotAt(firstTime);
+    const first = await snapshotHistoryOf(store).atTime(firstTime);
     let firstCount: number;
     try {
       const record = first.records.get(BASIC_TABLE);
@@ -4288,7 +4271,7 @@ async function snapshotAtScenario(): Promise<Record<string, unknown>> {
       await first.close();
     }
 
-    const second = await store.snapshotAt(secondTime);
+    const second = await snapshotHistoryOf(store).atTime(secondTime);
     let secondCount: number;
     try {
       const record = second.records.get(BASIC_TABLE);
@@ -4303,7 +4286,7 @@ async function snapshotAtScenario(): Promise<Record<string, unknown>> {
     // 保持しているどのスナップショットよりも前の時刻
     let missingTimeError: string;
     try {
-      const missing = await store.snapshotAt(0);
+      const missing = await snapshotHistoryOf(store).atTime(0);
       await missing.close();
       missingTimeError = "none";
     } catch (error) {
@@ -4314,7 +4297,7 @@ async function snapshotAtScenario(): Promise<Record<string, unknown>> {
     // 不正な時刻は、同期の throw ではなく Promise の reject になる
     const invalidTimeErrors: string[] = [];
     for (const timestampMs of [-1, Number.NaN, Number.POSITIVE_INFINITY, 1.5]) {
-      const outcome = await outcomeOf(() => store.snapshotAt(timestampMs));
+      const outcome = await outcomeOf(() => snapshotHistoryOf(store).atTime(timestampMs));
       if (outcome.kind === "synchronous") {
         invalidTimeErrors.push("synchronous");
       } else if (outcome.kind === "error" && outcome.error instanceof RangeError) {
@@ -4327,10 +4310,10 @@ async function snapshotAtScenario(): Promise<Record<string, unknown>> {
     }
 
     // 指定した時刻より後に作ったテーブルは、その時刻のスナップショットに含まれない
-    const laterTable = await store.table("later_table", BASIC_SCHEMA);
+    const laterTable = await store.openTable("later_table", BASIC_SCHEMA);
     laterTable.append({ id: 1, value: 1, name: "later" });
     await store.commit();
-    const partial = await store.snapshotAt(firstTime);
+    const partial = await snapshotHistoryOf(store).atTime(firstTime);
     let partialTables: string[];
     try {
       partialTables = [...partial.records.keys()].toSorted();
@@ -4400,11 +4383,11 @@ async function versionHintScenario(): Promise<Record<string, unknown>> {
     directory,
     autoCommit: false,
     compaction: { automatic: false },
-    snapshotRetentionCount: 3,
+    snapshotRetention: { minCount: 3 },
   });
   const duckdb = new DuckDbIceberg();
   try {
-    const table = await store.table(BASIC_TABLE, BASIC_SCHEMA);
+    const table = await store.openTable(BASIC_TABLE, BASIC_SCHEMA);
     table.append({ id: 1, value: 1.5, name: "alpha" });
     table.append({ id: 2, value: 2.5, name: "beta" });
     await store.commit();
@@ -4488,10 +4471,10 @@ async function identityPartitionScenario(): Promise<Record<string, unknown>> {
     directory,
     autoCommit: false,
     compaction: { automatic: false },
-    snapshotRetentionCount: 3,
+    snapshotRetention: { minCount: 3 },
   });
   try {
-    const table = await store.table(tableName, schema, { partition });
+    const table = await store.openTable(tableName, schema, { partition });
     table.append({ id: 1, kind: 1n });
     table.append({ id: 2, kind: 2n });
     table.append({ id: 3, kind: -1n });
@@ -4549,8 +4532,7 @@ async function identityPartitionScenario(): Promise<Record<string, unknown>> {
     await store.close();
   }
 
-  // 既存の identity transform のテーブルがあるカタログも、保持期間つきで開ける。値
-  // transform だけのパーティションは時間では期限切れにならない
+  // 値だけで分けたパーティションは期限切れにならないため、保持期間を 1 時間に短くしても開き直せる
   let retentionOpenError = "";
   try {
     const withRetention = await openTestStore({
@@ -4564,7 +4546,7 @@ async function identityPartitionScenario(): Promise<Record<string, unknown>> {
     retentionOpenError = errorMessage(error);
   }
 
-  // 保持期間つきのストアでも、identity transform のテーブルは作れる
+  // 保持期間が 1 時間でも、identity transform のテーブルは作れる
   const retentionDirectory = newDirectory("identity-retention");
   let retentionTableError = "";
   const retentionStore = await openTestStore({
@@ -4574,7 +4556,7 @@ async function identityPartitionScenario(): Promise<Record<string, unknown>> {
     compaction: { automatic: false },
   });
   try {
-    await retentionStore.table(tableName, schema, { partition });
+    await retentionStore.openTable(tableName, schema, { partition });
     retentionTableError = "none";
   } catch (error) {
     retentionTableError = errorMessage(error);
@@ -4592,11 +4574,11 @@ async function identityPartitionScenario(): Promise<Record<string, unknown>> {
     compaction: { automatic: false },
   });
   try {
-    await reopened.table(tableName, schema, { partition });
+    await reopened.openTable(tableName, schema, { partition });
     const reopenedRows = await reopened.read(tableName);
     reopenedCount = reopenedRows.length;
     try {
-      await reopened.table(tableName, schema);
+      await reopened.openTable(tableName, schema);
       mismatchError = "none";
     } catch (error) {
       mismatchError =
@@ -4649,10 +4631,10 @@ async function stringIdentityPartitionScenario(): Promise<Record<string, unknown
     directory,
     autoCommit: false,
     compaction: { automatic: false },
-    snapshotRetentionCount: 3,
+    snapshotRetention: { minCount: 3 },
   });
   try {
-    const table = await store.table(tableName, schema, { partition });
+    const table = await store.openTable(tableName, schema, { partition });
     table.append({ id: 1, kind: "abc" });
     table.append({ id: 2, kind: "" });
     table.append({ id: 3, kind: "あ" });
@@ -4710,7 +4692,7 @@ async function stringIdentityPartitionScenario(): Promise<Record<string, unknown
     await store.close();
   }
 
-  // 既存の String の identity transform のテーブルがあるカタログも、保持期間つきで開ける
+  // String の identity transform のテーブルも、保持期間を 1 時間に短くして開き直せる
   let retentionOpenError = "";
   try {
     const withRetention = await openTestStore({
@@ -4733,11 +4715,11 @@ async function stringIdentityPartitionScenario(): Promise<Record<string, unknown
     compaction: { automatic: false },
   });
   try {
-    await reopened.table(tableName, schema, { partition });
+    await reopened.openTable(tableName, schema, { partition });
     const reopenedRows = await reopened.read(tableName);
     reopenedCount = reopenedRows.length;
     try {
-      await reopened.table(tableName, schema);
+      await reopened.openTable(tableName, schema);
       mismatchError = "none";
     } catch (error) {
       mismatchError =
@@ -4834,7 +4816,7 @@ async function observeValueTable(
  *
  * Int64 のカラムに transform を適用した結果ごとにデータファイルを作り、DuckDB が
  * manifest の partition 値を int / long / null として読み、行数を数えられることを確かめる。
- * metadata.json の partition spec、開き直したときの照合、保持期間との併用の拒否も確かめる。
+ * metadata.json の partition spec、開き直したときの照合、保持期間を短くした場合の動作も確かめる。
  */
 async function valueTransformsScenario(): Promise<Record<string, unknown>> {
   const directory = newDirectory("value-transforms");
@@ -4871,11 +4853,11 @@ async function valueTransformsScenario(): Promise<Record<string, unknown>> {
     directory,
     autoCommit: false,
     compaction: { automatic: false },
-    snapshotRetentionCount: 3,
+    snapshotRetention: { minCount: 3 },
   });
   try {
     for (const definition of definitions) {
-      const table = await store.table(definition.table, schema, {
+      const table = await store.openTable(definition.table, schema, {
         partition: definition.partition,
       });
       definition.kinds.forEach((kind, index) => {
@@ -4912,14 +4894,14 @@ async function valueTransformsScenario(): Promise<Record<string, unknown>> {
   });
   try {
     for (const definition of definitions) {
-      await reopened.table(definition.table, schema, {
+      await reopened.openTable(definition.table, schema, {
         partition: definition.partition,
       });
       const rows = await reopened.read(definition.table);
       reopenedCount += rows.length;
     }
     try {
-      await reopened.table("bucket_events", schema, {
+      await reopened.openTable("bucket_events", schema, {
         partition: { column: "kind", transform: "bucket[8]" },
       });
       mismatchError = "none";
@@ -4933,7 +4915,7 @@ async function valueTransformsScenario(): Promise<Record<string, unknown>> {
     await reopened.close();
   }
 
-  // 値 transform のテーブルがあるカタログは、保持期間つきでは開けない
+  // 値 transform のテーブルも、保持期間を 1 時間に短くして開き直せる
   let retentionOpenError = "";
   try {
     const withRetention = await openTestStore({
@@ -4947,7 +4929,7 @@ async function valueTransformsScenario(): Promise<Record<string, unknown>> {
     retentionOpenError = errorMessage(error);
   }
 
-  // 保持期間つきのストアでも、値 transform のテーブルは作れる
+  // 保持期間が 1 時間でも、値 transform のテーブルは作れる
   const retentionDirectory = newDirectory("value-retention");
   const retentionErrors: string[] = [];
   const retentionStore = await openTestStore({
@@ -4959,7 +4941,9 @@ async function valueTransformsScenario(): Promise<Record<string, unknown>> {
   try {
     for (const definition of definitions) {
       try {
-        await retentionStore.table(definition.table, schema, { partition: definition.partition });
+        await retentionStore.openTable(definition.table, schema, {
+          partition: definition.partition,
+        });
         retentionErrors.push("none");
       } catch (error) {
         retentionErrors.push(errorMessage(error));
@@ -5067,10 +5051,10 @@ async function compositePartitionScenario(): Promise<Record<string, unknown>> {
     directory,
     autoCommit: false,
     compaction: { automatic: false },
-    snapshotRetentionCount: 3,
+    snapshotRetention: { minCount: 3 },
   });
   try {
-    const table = await store.table(tableName, schema, { partition });
+    const table = await store.openTable(tableName, schema, { partition });
     table.append({ id: 1, kind: "a" });
     table.append({ id: 2, kind: "b" });
     table.append({ id: 3, kind: "a" });
@@ -5134,11 +5118,11 @@ async function compositePartitionScenario(): Promise<Record<string, unknown>> {
     compaction: { automatic: false },
   });
   try {
-    await reopened.table(tableName, schema, { partition });
+    await reopened.openTable(tableName, schema, { partition });
     const reopenedRows = await reopened.read(tableName);
     reopenedCount = reopenedRows.length;
     try {
-      await reopened.table(tableName, schema);
+      await reopened.openTable(tableName, schema);
       mismatchError = "none";
     } catch (error) {
       mismatchError =
@@ -5210,11 +5194,11 @@ async function nullPartitionScenario(): Promise<Record<string, unknown>> {
     directory,
     autoCommit: false,
     compaction: { automatic: false },
-    snapshotRetentionCount: 3,
+    snapshotRetention: { minCount: 3 },
   });
   try {
     for (const definition of definitions) {
-      const table = await store.table(definition.table, definition.schema, {
+      const table = await store.openTable(definition.table, definition.schema, {
         partition: definition.partition,
       });
       definition.kinds.forEach((kind, index) => {
@@ -5255,7 +5239,7 @@ async function nullPartitionScenario(): Promise<Record<string, unknown>> {
   });
   try {
     for (const definition of definitions) {
-      await reopened.table(definition.table, definition.schema, {
+      await reopened.openTable(definition.table, definition.schema, {
         partition: definition.partition,
       });
       const rows = await reopened.read(definition.table);
@@ -5301,10 +5285,10 @@ async function partitionEvolutionScenario(): Promise<Record<string, unknown>> {
     directory,
     autoCommit: false,
     compaction: { automatic: false },
-    snapshotRetentionCount: 3,
+    snapshotRetention: { minCount: 3 },
   });
   try {
-    const table = await store.table(tableName, schema, { partition: { transform: "hour" } });
+    const table = await store.openTable(tableName, schema, { partition: { transform: "hour" } });
     table.append({ id: 1, kind: "a" });
     table.append({ id: 2, kind: "b" });
     await store.commit();
@@ -5424,14 +5408,14 @@ async function partitionEvolutionScenario(): Promise<Record<string, unknown>> {
     compaction: { automatic: false },
   });
   try {
-    await reopened.table(tableName, schema, {
+    await reopened.openTable(tableName, schema, {
       partition: { column: "kind", transform: "identity" },
     });
     const reopenedRows = await reopened.read(tableName);
     reopenedCount = reopenedRows.length;
     try {
       // 現在の spec と違う指定での登録は拒否する。変更は alterPartition でだけ行える
-      await reopened.table(tableName, schema, { partition: { transform: "hour" } });
+      await reopened.openTable(tableName, schema, { partition: { transform: "hour" } });
       mismatchError = "none";
     } catch (error) {
       mismatchError =
@@ -5472,7 +5456,7 @@ async function partitionEvolutionScenario(): Promise<Record<string, unknown>> {
 async function emptySchemaEvolutionScenario(): Promise<Record<string, unknown>> {
   const directory = newDirectory("empty-schema");
   const hourMs = 3_600_000;
-  // 3 時間前のデータを作り、保持期間つきで開き直して期限切れにする
+  // 3 時間前のデータを作り、開き直すときに保持期間を 1 時間に短くして期限切れにする
   const seed = await openTestStore({
     directory,
     autoCommit: false,
@@ -5480,7 +5464,7 @@ async function emptySchemaEvolutionScenario(): Promise<Record<string, unknown>> 
     initialWallOffsetMs: -3 * hourMs,
   });
   try {
-    const table = await seed.table(BASIC_TABLE, BASIC_SCHEMA);
+    const table = await seed.openTable(BASIC_TABLE, BASIC_SCHEMA);
     table.append({ id: 1, value: 1, name: "old" });
   } finally {
     await seed.close();
@@ -5490,10 +5474,10 @@ async function emptySchemaEvolutionScenario(): Promise<Record<string, unknown>> 
     retention: { tableMaxAgeMs: { [BASIC_TABLE]: hourMs } },
     autoCommit: false,
     compaction: { automatic: false },
-    unsupportedOptions: { snapshotRetention: false },
+    snapshotRetention: false,
   });
   try {
-    await store.table(BASIC_TABLE, BASIC_SCHEMA);
+    await store.openTable(BASIC_TABLE, BASIC_SCHEMA);
     // 起動後の猶予を過ぎさせ、コミットで期限切れのデータを最新の版から外す
     await storeInternalOperations(store).advanceClock(hourMs);
     await store.commit();
@@ -5504,7 +5488,7 @@ async function emptySchemaEvolutionScenario(): Promise<Record<string, unknown>> 
     // 履歴の自動削除を無効にしていても、期限切れのデータを含む版は新たに開けない
     let previousExpired = false;
     try {
-      const previous = await store.snapshot(initialVersion - 1);
+      const previous = await snapshotHistoryOf(store).atVersion(initialVersion - 1);
       await previous.close();
     } catch (error) {
       if (!(error instanceof SnapshotVersionNotFoundError)) {
@@ -5514,12 +5498,12 @@ async function emptySchemaEvolutionScenario(): Promise<Record<string, unknown>> 
     }
 
     // データファイルが 0 件のまま、NULL を許容するカラムを末尾に足して公開する
-    await store.table(BASIC_TABLE, { ...BASIC_SCHEMA, region: "string?" });
+    await store.openTable(BASIC_TABLE, { ...BASIC_SCHEMA, region: "string?" });
     const commitError = await errorOfOperation(() => store.commit());
     const extendedVersion = await currentVersionOf(store, BASIC_TABLE);
 
     // 広げたスキーマのまま行を追加でき、読める
-    const table = await store.table(BASIC_TABLE, { ...BASIC_SCHEMA, region: "string?" });
+    const table = await store.openTable(BASIC_TABLE, { ...BASIC_SCHEMA, region: "string?" });
     table.append({ id: 2, value: 2, name: "one", region: "tyo" });
     table.append({ id: 3, value: 3, name: "two", region: "osa" });
     await store.commit();
@@ -5570,7 +5554,7 @@ async function emptySchemaEvolutionScenario(): Promise<Record<string, unknown>> 
 async function unpublishedSchemaEvolutionScenario(): Promise<Record<string, unknown>> {
   const directory = newDirectory("unpublished-schema");
   const hourMs = 3_600_000;
-  // 3 時間前のデータを作り、保持期間つきで開き直して、データファイルが 0 件の版を作る
+  // 3 時間前のデータを作り、開き直すときに保持期間を 1 時間に短くして、データファイルが 0 件の版を作る
   const seed = await openTestStore({
     directory,
     autoCommit: false,
@@ -5578,7 +5562,7 @@ async function unpublishedSchemaEvolutionScenario(): Promise<Record<string, unkn
     initialWallOffsetMs: -3 * hourMs,
   });
   try {
-    const table = await seed.table(BASIC_TABLE, BASIC_SCHEMA);
+    const table = await seed.openTable(BASIC_TABLE, BASIC_SCHEMA);
     table.append({ id: 1, value: 1, name: "old" });
   } finally {
     await seed.close();
@@ -5588,10 +5572,10 @@ async function unpublishedSchemaEvolutionScenario(): Promise<Record<string, unkn
     retention: { tableMaxAgeMs: { [BASIC_TABLE]: hourMs } },
     autoCommit: false,
     compaction: { automatic: false },
-    snapshotRetentionCount: 5,
+    snapshotRetention: { minCount: 5 },
   });
   try {
-    await store.table(BASIC_TABLE, BASIC_SCHEMA);
+    await store.openTable(BASIC_TABLE, BASIC_SCHEMA);
     // 起動後の猶予を過ぎさせ、コミットで期限切れのデータを最新の版から外す
     await storeInternalOperations(store).advanceClock(hourMs);
     await store.commit();
@@ -5601,11 +5585,11 @@ async function unpublishedSchemaEvolutionScenario(): Promise<Record<string, unkn
 
     // commit せずに追記し、行をワーカーへ送る。スキーマを広げると、開いているセグメントが
     // 旧スキーマのまま確定する
-    const table = await store.table(BASIC_TABLE, BASIC_SCHEMA);
+    const table = await store.openTable(BASIC_TABLE, BASIC_SCHEMA);
     table.append({ id: 2, value: 2, name: "one" });
     table.append({ id: 3, value: 3, name: "two" });
     table.flush();
-    await store.table(BASIC_TABLE, EXTENDED_SCHEMA);
+    await store.openTable(BASIC_TABLE, EXTENDED_SCHEMA);
     const commitError = await errorOfOperation(() => store.commit());
     const extendedVersion = await currentVersionOf(store, BASIC_TABLE);
 
@@ -5680,7 +5664,7 @@ async function jsonPartitionScenario(): Promise<Record<string, unknown>> {
   let partitionStartMs: number | undefined;
   let dayAligned = false;
   try {
-    const table = await store.jsonTable(JSON_TABLE, JSON_SCHEMA, { partition: "day" });
+    const table = await store.openJsonTable(JSON_TABLE, JSON_SCHEMA, { partition: "day" });
     table.appendJson('{"time":"2026-12-01T00:00:00Z","status":200,"path":"/a"}');
     table.appendJson('{"time":"2026-12-01T00:00:01Z","status":201,"path":"/b"}');
     await store.commit();
@@ -5701,7 +5685,7 @@ async function jsonPartitionScenario(): Promise<Record<string, unknown>> {
     }
     // 値 transform は JSON テーブルでは受け付けない
     try {
-      await store.jsonTable("json_value_events", JSON_SCHEMA, {
+      await store.openJsonTable("json_value_events", JSON_SCHEMA, {
         partition: { column: "status", transform: "identity" },
       });
       valuePartitionError = "none";
@@ -5718,11 +5702,11 @@ async function jsonPartitionScenario(): Promise<Record<string, unknown>> {
     compaction: { automatic: false },
   });
   try {
-    await reopened.jsonTable(JSON_TABLE, JSON_SCHEMA, { partition: "day" });
+    await reopened.openJsonTable(JSON_TABLE, JSON_SCHEMA, { partition: "day" });
     const reopenedRows = await reopened.read(JSON_TABLE);
     reopenedCount = reopenedRows.length;
     try {
-      await reopened.jsonTable(JSON_TABLE, JSON_SCHEMA, { partition: "hour" });
+      await reopened.openJsonTable(JSON_TABLE, JSON_SCHEMA, { partition: "hour" });
       mismatchError = "none";
     } catch (error) {
       mismatchError =
@@ -5768,11 +5752,11 @@ async function jsonRegistrationMismatchScenario(): Promise<Record<string, unknow
   let count = 0;
   try {
     // commit せずに JSON テーブルを登録し、行を 1 つ追加する
-    const table = await store.jsonTable(JSON_TABLE, JSON_SCHEMA, { partition: "hour" });
+    const table = await store.openJsonTable(JSON_TABLE, JSON_SCHEMA, { partition: "hour" });
     table.appendJson('{"time":"2026-12-01T00:00:00Z","status":200,"path":"/a"}');
     // スキーマだけを変えた登録は、partition spec が同じでもスキーマの不一致にする
     try {
-      await store.jsonTable(JSON_TABLE, JSON_MISMATCH_SCHEMA, { partition: "hour" });
+      await store.openJsonTable(JSON_TABLE, JSON_MISMATCH_SCHEMA, { partition: "hour" });
       schemaMismatch = "none";
     } catch (error) {
       schemaMismatch = registrationErrorNameOf(error);
@@ -5780,27 +5764,27 @@ async function jsonRegistrationMismatchScenario(): Promise<Record<string, unknow
     // スキーマと partition spec を同時に変えた登録も、partition spec の不一致より先に
     // スキーマの不一致にする
     try {
-      await store.jsonTable(JSON_TABLE, JSON_MISMATCH_SCHEMA, { partition: "day" });
+      await store.openJsonTable(JSON_TABLE, JSON_MISMATCH_SCHEMA, { partition: "day" });
       schemaAndPartitionMismatch = "none";
     } catch (error) {
       schemaAndPartitionMismatch = registrationErrorNameOf(error);
     }
     // payload のカラム名だけを変えた登録も、スキーマの不一致にする
     try {
-      await store.jsonTable(JSON_TABLE, JSON_PAYLOAD_MISMATCH_SCHEMA, { partition: "hour" });
+      await store.openJsonTable(JSON_TABLE, JSON_PAYLOAD_MISMATCH_SCHEMA, { partition: "hour" });
       payloadMismatch = "none";
     } catch (error) {
       payloadMismatch = registrationErrorNameOf(error);
     }
     // Shredding するキーだけを変えた登録も、スキーマの不一致にする
     try {
-      await store.jsonTable(JSON_TABLE, JSON_SHREDDED_MISMATCH_SCHEMA, { partition: "hour" });
+      await store.openJsonTable(JSON_TABLE, JSON_SHREDDED_MISMATCH_SCHEMA, { partition: "hour" });
       shreddedMismatch = "none";
     } catch (error) {
       shreddedMismatch = registrationErrorNameOf(error);
     }
     // 拒否の後も、正しいスキーマと partition spec で登録し直して追記できる
-    const retried = await store.jsonTable(JSON_TABLE, JSON_SCHEMA, { partition: "hour" });
+    const retried = await store.openJsonTable(JSON_TABLE, JSON_SCHEMA, { partition: "hour" });
     retried.appendJson('{"time":"2026-12-01T00:00:01Z","status":201,"path":"/b"}');
     await store.commit();
     const rows = await store.read(JSON_TABLE);
@@ -5828,7 +5812,7 @@ async function prototypeColumnScenario(): Promise<Record<string, unknown>> {
     compaction: { automatic: false },
   });
   try {
-    const table = await store.table(PROTOTYPE_TABLE, PROTOTYPE_COLUMN_SCHEMA);
+    const table = await store.openTable(PROTOTYPE_TABLE, PROTOTYPE_COLUMN_SCHEMA);
     for (const row of PROTOTYPE_COLUMN_ROWS) {
       table.append(row);
     }
@@ -5878,20 +5862,20 @@ async function tableKindMismatchScenario(): Promise<Record<string, unknown>> {
   let jsonCount = 0;
   try {
     // スカラーカラムのテーブルを登録し、同じ名前を JSON テーブルとして登録しようとする
-    const scalar = await store.table(KIND_MISMATCH_SCALAR_TABLE, BASIC_SCHEMA);
+    const scalar = await store.openTable(KIND_MISMATCH_SCALAR_TABLE, BASIC_SCHEMA);
     scalar.append({ id: 1, value: 1, name: "scalar" });
     try {
-      await store.jsonTable(KIND_MISMATCH_SCALAR_TABLE, JSON_SCHEMA);
+      await store.openJsonTable(KIND_MISMATCH_SCALAR_TABLE, JSON_SCHEMA);
       scalarThenJson = "none";
     } catch (error) {
       scalarThenJson = registrationErrorNameOf(error);
     }
     // 逆向きも確かめる。JSON テーブルを登録し、同じ名前をスカラーカラムのテーブルとして
     // 登録しようとする
-    const json = await store.jsonTable(KIND_MISMATCH_JSON_TABLE, JSON_SCHEMA);
+    const json = await store.openJsonTable(KIND_MISMATCH_JSON_TABLE, JSON_SCHEMA);
     json.appendJson('{"time":"2026-12-01T00:00:00Z","status":200}');
     try {
-      await store.table(KIND_MISMATCH_JSON_TABLE, BASIC_SCHEMA);
+      await store.openTable(KIND_MISMATCH_JSON_TABLE, BASIC_SCHEMA);
       jsonThenScalar = "none";
     } catch (error) {
       jsonThenScalar = registrationErrorNameOf(error);
@@ -5925,14 +5909,16 @@ async function committedTableKindMismatchScenario(): Promise<Record<string, unkn
   const options = {
     directory,
     autoCommit: false,
+    // 誤って版が増えた場合に、登録の前後で保持数の違いを検出できるようにする
+    snapshotRetention: { minCount: 2 },
     compaction: { automatic: false },
   } as const;
   // スカラーカラムのテーブルと JSON テーブルを commit してから、エンジンを破棄する
   const store = await openTestStore(options);
   try {
-    const scalar = await store.table(KIND_MISMATCH_SCALAR_TABLE, BASIC_SCHEMA);
+    const scalar = await store.openTable(KIND_MISMATCH_SCALAR_TABLE, BASIC_SCHEMA);
     scalar.append({ id: 1, value: 1, name: "scalar" });
-    const json = await store.jsonTable(KIND_MISMATCH_JSON_TABLE, JSON_SCHEMA);
+    const json = await store.openJsonTable(KIND_MISMATCH_JSON_TABLE, JSON_SCHEMA);
     json.appendJson('{"time":"2026-12-01T00:00:00Z","status":200}');
     await store.commit();
   } finally {
@@ -5950,36 +5936,37 @@ async function committedTableKindMismatchScenario(): Promise<Record<string, unkn
   let scalarCount = 0;
   let jsonCount = 0;
   try {
-    const scalarVersions = await reopened.snapshotVersions(KIND_MISMATCH_SCALAR_TABLE);
-    const jsonVersions = await reopened.snapshotVersions(KIND_MISMATCH_JSON_TABLE);
+    const scalarVersions = await snapshotHistoryOf(reopened).versions(KIND_MISMATCH_SCALAR_TABLE);
+    const jsonVersions = await snapshotHistoryOf(reopened).versions(KIND_MISMATCH_JSON_TABLE);
     scalarVersionsBefore = scalarVersions.length;
     jsonVersionsBefore = jsonVersions.length;
     // スカラーカラムのテーブルとして commit 済みの名前を、JSON テーブルとして登録する
     try {
-      await reopened.jsonTable(KIND_MISMATCH_SCALAR_TABLE, JSON_SCHEMA);
+      await reopened.openJsonTable(KIND_MISMATCH_SCALAR_TABLE, JSON_SCHEMA);
       scalarThenJson = "none";
     } catch (error) {
       scalarThenJson = registrationErrorNameOf(error);
     }
     // JSON テーブルとして commit 済みの名前を、スカラーカラムのテーブルとして登録する
     try {
-      await reopened.table(KIND_MISMATCH_JSON_TABLE, BASIC_SCHEMA);
+      await reopened.openTable(KIND_MISMATCH_JSON_TABLE, BASIC_SCHEMA);
       jsonThenScalar = "none";
     } catch (error) {
       jsonThenScalar = registrationErrorNameOf(error);
     }
     // 拒否の後も元の種別で登録でき、commit 済みの行を読める
-    await reopened.table(KIND_MISMATCH_SCALAR_TABLE, BASIC_SCHEMA);
-    await reopened.jsonTable(KIND_MISMATCH_JSON_TABLE, JSON_SCHEMA);
+    await reopened.openTable(KIND_MISMATCH_SCALAR_TABLE, BASIC_SCHEMA);
+    await reopened.openJsonTable(KIND_MISMATCH_JSON_TABLE, JSON_SCHEMA);
     const scalarRows = await reopened.read(KIND_MISMATCH_SCALAR_TABLE);
     const jsonRows = await reopened.read(KIND_MISMATCH_JSON_TABLE);
     scalarCount = scalarRows.length;
     jsonCount = jsonRows.length;
     // 拒否と登録し直しで、カタログの版は増えない
-    const scalarVersionsAfterRegistration = await reopened.snapshotVersions(
+    const scalarVersionsAfterRegistration = await snapshotHistoryOf(reopened).versions(
       KIND_MISMATCH_SCALAR_TABLE,
     );
-    const jsonVersionsAfterRegistration = await reopened.snapshotVersions(KIND_MISMATCH_JSON_TABLE);
+    const jsonVersionsAfterRegistration =
+      await snapshotHistoryOf(reopened).versions(KIND_MISMATCH_JSON_TABLE);
     scalarVersionsAfter = scalarVersionsAfterRegistration.length;
     jsonVersionsAfter = jsonVersionsAfterRegistration.length;
   } finally {
@@ -6047,14 +6034,18 @@ async function retentionPartitionUnitScenario(): Promise<Record<string, unknown>
   });
   try {
     // 既定の hour は 1 時間であるため、10 分の保持期間では短すぎる
-    errors["default"] = await errorOfOperation(() => shortStore.table(BASIC_TABLE, BASIC_SCHEMA));
+    errors["default"] = await errorOfOperation(() =>
+      shortStore.openTable(BASIC_TABLE, BASIC_SCHEMA),
+    );
     errors["hour"] = await errorOfOperation(() =>
-      shortStore.table(METRICS_TABLE, METRICS_SCHEMA, { partition: "hour" }),
+      shortStore.openTable(METRICS_TABLE, METRICS_SCHEMA, { partition: "hour" }),
     );
     errors["day"] = await errorOfOperation(() =>
-      shortStore.table("day_events", BASIC_SCHEMA, { partition: "day" }),
+      shortStore.openTable("day_events", BASIC_SCHEMA, { partition: "day" }),
     );
-    errors["json"] = await errorOfOperation(() => shortStore.jsonTable(JSON_TABLE, JSON_SCHEMA));
+    errors["json"] = await errorOfOperation(() =>
+      shortStore.openJsonTable(JSON_TABLE, JSON_SCHEMA),
+    );
   } finally {
     await shortStore.close();
     await IcebergStore.destroy(shortDirectory);
@@ -6071,7 +6062,9 @@ async function retentionPartitionUnitScenario(): Promise<Record<string, unknown>
     compaction: { automatic: false },
   });
   try {
-    boundaryError = await errorOfOperation(() => boundaryStore.table(BASIC_TABLE, BASIC_SCHEMA));
+    boundaryError = await errorOfOperation(() =>
+      boundaryStore.openTable(BASIC_TABLE, BASIC_SCHEMA),
+    );
     // パーティションを day へ変える操作も、保持期間の検証を通す
     alterError = await errorOfOperation(() => boundaryStore.alterPartition(BASIC_TABLE, "day"));
   } finally {
@@ -6341,10 +6334,10 @@ async function openIcebergShared(directory: string): Promise<void> {
     catalogName,
     autoCommit: false,
     compaction: { automatic: false },
-    snapshotRetentionCount: 5,
+    snapshotRetention: { minCount: 5 },
     initialWallOffsetMs: -(Date.now() % 3_600_000),
   });
-  const table = await store.table(BASIC_TABLE, BASIC_SCHEMA);
+  const table = await store.openTable(BASIC_TABLE, BASIC_SCHEMA);
   sharedIceberg = { directory, catalogName, store, table, count: 0 };
 }
 
@@ -6365,7 +6358,7 @@ function appendIcebergShared(): void {
  * 共有の Iceberg ストアのテーブルを、指定した現在の spec で登録し直す
  *
  * 別のタブが spec を変えて公開した後、このタブの低レベル Store の登録が古いままだと、
- * 同じ定義で table() を呼び直したときに tableDefinitionConflict になる。履歴を取り込んだ
+ * 同じ定義で openTable() を呼び直したときに tableDefinitionConflict になる。履歴を取り込んだ
  * 後に登録し直せることを確かめるために使う。
  */
 async function registerIcebergShared(partition: PartitionSpec): Promise<void> {
@@ -6373,7 +6366,7 @@ async function registerIcebergShared(partition: PartitionSpec): Promise<void> {
     throw new Error("shared iceberg experiment is not open");
   }
   const state = sharedIceberg;
-  state.table = await state.store.table(BASIC_TABLE, BASIC_SCHEMA, { partition });
+  state.table = await state.store.openTable(BASIC_TABLE, BASIC_SCHEMA, { partition });
 }
 
 /** 共有の Iceberg ストアをコミットし、テーブルの新しい版を返す */
@@ -6412,13 +6405,13 @@ async function extendIcebergSharedSchema(): Promise<void> {
   if (sharedIceberg === undefined) {
     throw new Error("shared iceberg experiment is not open");
   }
-  await sharedIceberg.store.table(BASIC_TABLE, EXTENDED_SCHEMA);
+  await sharedIceberg.store.openTable(BASIC_TABLE, EXTENDED_SCHEMA);
 }
 
 /**
  * 共有の Iceberg ストアのテーブルを、カラムを追加したスキーマで登録し直す
  *
- * 別のタブが広げたスキーマを commit で取り込んだ後に、同じスキーマで `table()` を
+ * 別のタブが広げたスキーマを commit で取り込んだ後に、同じスキーマで `openTable()` を
  * 呼び直せることと、返された `Table` を使う必要があることを確かめるために使う。
  */
 async function registerExtendedIcebergShared(): Promise<void> {
@@ -6426,7 +6419,7 @@ async function registerExtendedIcebergShared(): Promise<void> {
     throw new Error("shared iceberg experiment is not open");
   }
   const state = sharedIceberg;
-  state.extendedTable = await state.store.table(BASIC_TABLE, EXTENDED_SCHEMA);
+  state.extendedTable = await state.store.openTable(BASIC_TABLE, EXTENDED_SCHEMA);
 }
 
 /** 登録し直した共有のテーブルへ、追加したカラムを含む行を 1 つ追加する */
@@ -6498,7 +6491,7 @@ let unregisteredIceberg: UnregisteredIcebergState | undefined;
  * テーブルを登録せずに共有の Iceberg ストアを開く
  *
  * 別のタブだけがテーブルを登録している状態を作るために使う。このタブの低レベル Store に
- * は登録が無く、カタログにもレコードが無い。その状態から拡張したスキーマで table() を
+ * は登録が無く、カタログにもレコードが無い。その状態から拡張したスキーマで openTable() を
  * 初めて呼ぶと、ワーカーは共有しているエンジンの既存の登録を広げ、旧スキーマの未公開
  * セグメントを確定させる。そのセグメントを commit 時に書き直せるかを確かめる。
  */
@@ -6514,7 +6507,7 @@ async function openIcebergUnregistered(directory: string): Promise<void> {
     catalogName,
     autoCommit: false,
     compaction: { automatic: false },
-    snapshotRetentionCount: 5,
+    snapshotRetention: { minCount: 5 },
     initialWallOffsetMs: -(Date.now() % 3_600_000),
   });
   unregisteredIceberg = { store };
@@ -6522,9 +6515,9 @@ async function openIcebergUnregistered(directory: string): Promise<void> {
 
 /**
  * テーブルを登録したことのないタブで、NULL を許容しないカラムを追加したスキーマの
- * table() を初めて呼ぶ
+ * openTable() を初めて呼ぶ
  *
- * この table() を呼ぶ時点では、このタブの低レベル Store の登録もカタログのレコードも無い。
+ * この openTable() を呼ぶ時点では、このタブの低レベル Store の登録もカタログのレコードも無い。
  * それでも、もう一方のタブが旧スキーマで確定させた未公開のセグメントを、commit 時に
  * 新しいスキーマで書き直さなければならない。
  */
@@ -6532,7 +6525,7 @@ async function registerExtendedIcebergUnregistered(): Promise<void> {
   if (unregisteredIceberg === undefined) {
     throw new Error("unregistered iceberg experiment is not open");
   }
-  unregisteredIceberg.table = await unregisteredIceberg.store.table(
+  unregisteredIceberg.table = await unregisteredIceberg.store.openTable(
     BASIC_TABLE,
     REQUIRED_EXTENDED_SCHEMA,
     { defaults: REQUIRED_EXTENDED_DEFAULTS },
@@ -6555,7 +6548,7 @@ function registrationErrorNameOf(error: unknown): string {
 
 /**
  * テーブルを登録したことのないタブで、NULL を許容しないカラムを追加したスキーマの
- * table() を既定値なしで呼び、拒否された理由を返す
+ * openTable() を既定値なしで呼び、拒否された理由を返す
  *
  * このタブの低レベル Store の登録もカタログのレコードも無いため、スキーマの比較だけでは
  * 共有しているエンジンの既存の登録を広げると分からない。ワーカーが alterTable の前に
@@ -6566,7 +6559,7 @@ async function registerExtendedIcebergUnregisteredWithoutDefaults(): Promise<str
     throw new Error("unregistered iceberg experiment is not open");
   }
   try {
-    await unregisteredIceberg.store.table(BASIC_TABLE, REQUIRED_EXTENDED_SCHEMA);
+    await unregisteredIceberg.store.openTable(BASIC_TABLE, REQUIRED_EXTENDED_SCHEMA);
   } catch (error) {
     return registrationErrorNameOf(error);
   }
@@ -6586,7 +6579,7 @@ async function registerExtendedDayPartitionIcebergUnregisteredWithoutDefaults():
     throw new Error("unregistered iceberg experiment is not open");
   }
   try {
-    await unregisteredIceberg.store.table(BASIC_TABLE, REQUIRED_EXTENDED_SCHEMA, {
+    await unregisteredIceberg.store.openTable(BASIC_TABLE, REQUIRED_EXTENDED_SCHEMA, {
       partition: "day",
     });
   } catch (error) {
@@ -6596,18 +6589,18 @@ async function registerExtendedDayPartitionIcebergUnregisteredWithoutDefaults():
 }
 
 /**
- * テーブルを登録したことのないタブで、旧スキーマの table() を呼び、結果を返す
+ * テーブルを登録したことのないタブで、旧スキーマの openTable() を呼び、結果を返す
  *
  * 既定値の不足で初回の拡張登録を拒否した後も、共有しているエンジンのスキーマが旧スキーマの
  * ままであることを確かめる。エンジンのスキーマが広がっていれば、旧スキーマの登録は定義の
- * 衝突になり、table() は失敗する。
+ * 衝突になり、openTable() は失敗する。
  */
 async function registerBasicIcebergUnregistered(): Promise<string> {
   if (unregisteredIceberg === undefined) {
     throw new Error("unregistered iceberg experiment is not open");
   }
   try {
-    await unregisteredIceberg.store.table(BASIC_TABLE, BASIC_SCHEMA);
+    await unregisteredIceberg.store.openTable(BASIC_TABLE, BASIC_SCHEMA);
   } catch (error) {
     return `rejected: ${String(error)}`;
   }
@@ -6615,7 +6608,7 @@ async function registerBasicIcebergUnregistered(): Promise<string> {
 }
 
 /**
- * テーブルを登録したことのないタブで、末尾への追加になっていないスキーマの table() を
+ * テーブルを登録したことのないタブで、末尾への追加になっていないスキーマの openTable() を
  * 呼び、拒否された理由を返す
  *
  * 共有しているエンジンの既存の登録を、末尾へのカラム追加でないスキーマで置き換えようと
@@ -6626,7 +6619,7 @@ async function registerIncompatibleIcebergUnregistered(): Promise<string> {
     throw new Error("unregistered iceberg experiment is not open");
   }
   try {
-    await unregisteredIceberg.store.table(BASIC_TABLE, INCOMPATIBLE_SCHEMA);
+    await unregisteredIceberg.store.openTable(BASIC_TABLE, INCOMPATIBLE_SCHEMA);
   } catch (error) {
     return registrationErrorNameOf(error);
   }
@@ -6635,7 +6628,7 @@ async function registerIncompatibleIcebergUnregistered(): Promise<string> {
 
 /**
  * テーブルを登録したことのないタブで、共有しているエンジンの登録と違う partition spec の
- * table() を呼び、拒否された理由を返す
+ * openTable() を呼び、拒否された理由を返す
  *
  * スキーマの不一致とは区別され、PartitionSpecMismatchError になることを確かめる。
  */
@@ -6644,7 +6637,7 @@ async function registerDayPartitionIcebergUnregistered(): Promise<string> {
     throw new Error("unregistered iceberg experiment is not open");
   }
   try {
-    await unregisteredIceberg.store.table(BASIC_TABLE, BASIC_SCHEMA, { partition: "day" });
+    await unregisteredIceberg.store.openTable(BASIC_TABLE, BASIC_SCHEMA, { partition: "day" });
   } catch (error) {
     return registrationErrorNameOf(error);
   }
@@ -6663,7 +6656,7 @@ async function registerIncompatibleDayPartitionIcebergUnregistered(): Promise<st
     throw new Error("unregistered iceberg experiment is not open");
   }
   try {
-    await unregisteredIceberg.store.table(BASIC_TABLE, INCOMPATIBLE_SCHEMA, {
+    await unregisteredIceberg.store.openTable(BASIC_TABLE, INCOMPATIBLE_SCHEMA, {
       partition: "day",
     });
   } catch (error) {
@@ -6674,7 +6667,7 @@ async function registerIncompatibleDayPartitionIcebergUnregistered(): Promise<st
 
 /**
  * テーブルを登録したことのないタブで、Object.prototype と同名の必須カラムを追加した
- * スキーマの table() を既定値なしで呼び、拒否された理由を返す
+ * スキーマの openTable() を既定値なしで呼び、拒否された理由を返す
  *
  * 既定値の有無を継承したプロパティで判定すると、`toString` では
  * `Object.prototype.toString` が既定値として見えてしまい、登録が通る。ワーカーが自身の
@@ -6685,7 +6678,7 @@ async function registerPrototypeExtendedIcebergUnregisteredWithoutDefaults(): Pr
     throw new Error("unregistered iceberg experiment is not open");
   }
   try {
-    await unregisteredIceberg.store.table(BASIC_TABLE, PROTOTYPE_EXTENDED_SCHEMA);
+    await unregisteredIceberg.store.openTable(BASIC_TABLE, PROTOTYPE_EXTENDED_SCHEMA);
   } catch (error) {
     return registrationErrorNameOf(error);
   }
@@ -6694,13 +6687,13 @@ async function registerPrototypeExtendedIcebergUnregisteredWithoutDefaults(): Pr
 
 /**
  * テーブルを登録したことのないタブで、Object.prototype と同名の必須カラムを追加した
- * スキーマの table() を既定値付きで呼ぶ
+ * スキーマの openTable() を既定値付きで呼ぶ
  */
 async function registerPrototypeExtendedIcebergUnregistered(): Promise<void> {
   if (unregisteredIceberg === undefined) {
     throw new Error("unregistered iceberg experiment is not open");
   }
-  unregisteredIceberg.prototypeTable = await unregisteredIceberg.store.table(
+  unregisteredIceberg.prototypeTable = await unregisteredIceberg.store.openTable(
     BASIC_TABLE,
     PROTOTYPE_EXTENDED_SCHEMA,
     { defaults: PROTOTYPE_EXTENDED_DEFAULTS },
@@ -6709,7 +6702,7 @@ async function registerPrototypeExtendedIcebergUnregistered(): Promise<void> {
 
 /**
  * テーブルを登録したことのないタブで、Object.prototype と同名の NULL を許容するカラムを
- * 追加したスキーマの table() を呼ぶ
+ * 追加したスキーマの openTable() を呼ぶ
  *
  * NULL を許容するため既定値は要らない。共有しているエンジンのスキーマを広げた後の
  * commit で、未公開のセグメントを新しいスキーマで書き直すときに、既定値の無いカラムへ
@@ -6719,7 +6712,7 @@ async function registerPrototypeNullableIcebergUnregistered(): Promise<void> {
   if (unregisteredIceberg === undefined) {
     throw new Error("unregistered iceberg experiment is not open");
   }
-  unregisteredIceberg.prototypeNullableTable = await unregisteredIceberg.store.table(
+  unregisteredIceberg.prototypeNullableTable = await unregisteredIceberg.store.openTable(
     BASIC_TABLE,
     PROTOTYPE_NULLABLE_SCHEMA,
   );
@@ -6808,7 +6801,7 @@ async function registerJsonMismatchIcebergUnregistered(): Promise<string> {
     throw new Error("unregistered iceberg experiment is not open");
   }
   try {
-    await unregisteredIceberg.store.jsonTable(JSON_TABLE, JSON_MISMATCH_SCHEMA);
+    await unregisteredIceberg.store.openJsonTable(JSON_TABLE, JSON_MISMATCH_SCHEMA);
   } catch (error) {
     return registrationErrorNameOf(error);
   }
@@ -6827,7 +6820,7 @@ async function registerJsonIcebergUnregistered(): Promise<string> {
     throw new Error("unregistered iceberg experiment is not open");
   }
   try {
-    await unregisteredIceberg.store.jsonTable(JSON_TABLE, JSON_SCHEMA);
+    await unregisteredIceberg.store.openJsonTable(JSON_TABLE, JSON_SCHEMA);
   } catch (error) {
     return `rejected: ${String(error)}`;
   }
@@ -6846,7 +6839,7 @@ async function registerScalarJsonTableIcebergUnregistered(): Promise<string> {
     throw new Error("unregistered iceberg experiment is not open");
   }
   try {
-    await unregisteredIceberg.store.table(JSON_TABLE, BASIC_SCHEMA);
+    await unregisteredIceberg.store.openTable(JSON_TABLE, BASIC_SCHEMA);
   } catch (error) {
     return registrationErrorNameOf(error);
   }
@@ -6862,7 +6855,7 @@ async function registerJsonBasicTableIcebergUnregistered(): Promise<string> {
     throw new Error("unregistered iceberg experiment is not open");
   }
   try {
-    await unregisteredIceberg.store.jsonTable(BASIC_TABLE, JSON_SCHEMA);
+    await unregisteredIceberg.store.openJsonTable(BASIC_TABLE, JSON_SCHEMA);
   } catch (error) {
     return registrationErrorNameOf(error);
   }
@@ -6874,7 +6867,7 @@ async function appendJsonIcebergUnregistered(text: string): Promise<void> {
   if (unregisteredIceberg === undefined) {
     throw new Error("unregistered iceberg experiment is not open");
   }
-  const table = await unregisteredIceberg.store.jsonTable(JSON_TABLE, JSON_SCHEMA);
+  const table = await unregisteredIceberg.store.openJsonTable(JSON_TABLE, JSON_SCHEMA);
   table.appendJson(text);
 }
 
@@ -6968,12 +6961,12 @@ async function openIcebergJsonShared(directory: string): Promise<void> {
     catalogName,
     autoCommit: false,
     compaction: { automatic: false },
-    snapshotRetentionCount: 5,
+    snapshotRetention: { minCount: 5 },
     initialWallOffsetMs: -(Date.now() % 3_600_000),
   });
   // 登録だけを行い、commit しない。カタログにはレコードが無く、共有しているエンジンに
   // だけ登録がある状態にする
-  await store.jsonTable(JSON_TABLE, JSON_SCHEMA);
+  await store.openJsonTable(JSON_TABLE, JSON_SCHEMA);
   jsonSharedIceberg = { store };
 }
 
@@ -7014,7 +7007,7 @@ async function partitionSwitchRoundTrip(directory: string): Promise<Record<strin
   const store = await openTestStore(options);
   let published: Record<string, unknown>;
   try {
-    const table = await store.table(tableName, BASIC_SCHEMA);
+    const table = await store.openTable(tableName, BASIC_SCHEMA);
     table.append({ id: 1, value: 1, name: "a" });
     await store.commit();
     // A (hour) → B (identity) へ変えて公開し、履歴の長さを 2 にする
@@ -7046,7 +7039,7 @@ async function partitionSwitchRoundTrip(directory: string): Promise<Record<strin
   // 開き直しても、公開した現在の spec のまま読める
   const reopened = await openTestStore(options);
   try {
-    await reopened.table(tableName, BASIC_SCHEMA);
+    await reopened.openTable(tableName, BASIC_SCHEMA);
     const rows = await reopened.read(tableName);
     const snapshot = await reopened.snapshot();
     try {
@@ -7088,7 +7081,7 @@ async function multiPartitionCompact(directory: string): Promise<Record<string, 
     initialWallOffsetMs: -(Date.now() % hourMs),
   });
   try {
-    const table = await store.table(tableName, BASIC_SCHEMA);
+    const table = await store.openTable(tableName, BASIC_SCHEMA);
     // 1 つ目の時間パーティションに、commit を挟んで 2 つのセグメントを作る
     table.append({ id: 1, value: 1, name: "a" });
     await store.commit();
@@ -7152,7 +7145,7 @@ async function schemaExtensionAfterCompact(directory: string): Promise<Record<st
     initialWallOffsetMs: -(Date.now() % hourMs),
   });
   try {
-    const table = await store.table(tableName, BASIC_SCHEMA);
+    const table = await store.openTable(tableName, BASIC_SCHEMA);
     table.append({ id: 1, value: 1, name: "a" });
     await store.commit();
     // 実時間を待たず、期限切れにしてデータファイルを 0 にする
@@ -7166,7 +7159,7 @@ async function schemaExtensionAfterCompact(directory: string): Promise<Record<st
       await expired.close();
     }
     // 0 ファイルのテーブルのスキーマを広げる。まだ公開しない
-    const extended = await store.table(tableName, { ...BASIC_SCHEMA, note: "string?" });
+    const extended = await store.openTable(tableName, { ...BASIC_SCHEMA, note: "string?" });
     // 公開する版を作らないコンパクションで、スキーマの変更を完了してはならない
     const compacted = await store.compact();
     extended.append({ id: 2, value: 2, name: "b", note: "x" });
@@ -7215,14 +7208,14 @@ async function schemaExtensionThenCompaction(directory: string): Promise<Record<
     catalogName,
     autoCommit: false,
     compaction: { automatic: false },
-    snapshotRetentionCount: 5,
+    snapshotRetention: { minCount: 5 },
   });
   try {
-    const table = await store.table(tableName, BASIC_SCHEMA);
+    const table = await store.openTable(tableName, BASIC_SCHEMA);
     table.append({ id: 1, value: 1, name: "a" });
     await store.commit();
     // カラムを足して commit する。既存のファイルは新しいスキーマで書き直して公開する
-    const extended = await store.table(tableName, EXTENDED_SCHEMA);
+    const extended = await store.openTable(tableName, EXTENDED_SCHEMA);
     extended.append({ id: 2, value: 2, name: "b", note: "x" });
     let commitError = "none";
     try {
@@ -7289,23 +7282,23 @@ async function compactionPublishFailure(directory: string): Promise<Record<strin
     catalogName,
     autoCommit: false,
     compaction: { automatic: false },
-    snapshotRetentionCount: 5,
+    snapshotRetention: { minCount: 5 },
   });
   // カタログの記録を壊すために、ストアとは別の接続を使う
   const catalog = await openCatalog(catalogName);
   let otherRecord: CatalogRecord | undefined;
   try {
-    const table = await store.table(tableName, BASIC_SCHEMA);
+    const table = await store.openTable(tableName, BASIC_SCHEMA);
     table.append({ id: 1, value: 1, name: "a" });
     await store.commit();
     // 同じ時間パーティションに、コンパクションの対象になるセグメントを 2 つ作る
-    const other = await store.table(otherTable, BASIC_SCHEMA);
+    const other = await store.openTable(otherTable, BASIC_SCHEMA);
     other.append({ id: 1, value: 1, name: "x" });
     await store.commit();
     other.append({ id: 2, value: 2, name: "y" });
     await store.commit();
     // まだ公開しないスキーマの変更を積む。コンパクションが先に書き換えを公開する
-    await store.table(tableName, EXTENDED_SCHEMA);
+    await store.openTable(tableName, EXTENDED_SCHEMA);
     // 別のテーブルのカタログの記録を壊し、コンパクションの公開だけを失敗させる
     otherRecord = await catalog.load(otherTable);
     if (otherRecord === undefined) {
@@ -7383,14 +7376,14 @@ async function schemaExtensionReopenCompaction(
     catalogName,
     autoCommit: false,
     compaction: { automatic: false },
-    snapshotRetentionCount: 5,
+    snapshotRetention: { minCount: 5 },
   } as const;
   const store = await openTestStore(options);
   try {
-    const table = await store.table(tableName, BASIC_SCHEMA);
+    const table = await store.openTable(tableName, BASIC_SCHEMA);
     table.append({ id: 1, value: 1, name: "a" });
     await store.commit();
-    const extended = await store.table(tableName, EXTENDED_SCHEMA);
+    const extended = await store.openTable(tableName, EXTENDED_SCHEMA);
     extended.append({ id: 2, value: 2, name: "b", note: "x" });
     await store.commit();
   } finally {
@@ -7398,7 +7391,7 @@ async function schemaExtensionReopenCompaction(
   }
   const reopened = await openTestStore(options);
   try {
-    await reopened.table(tableName, EXTENDED_SCHEMA);
+    await reopened.openTable(tableName, EXTENDED_SCHEMA);
     let firstError = "none";
     let first = -1;
     try {
@@ -7509,7 +7502,7 @@ async function registrationSyncScenario(directory: string): Promise<Record<strin
 /**
  * 未送信の行を残したままスキーマを広げても、行を既定値で埋めて保持することを確かめる
  *
- * `table()` は末尾へのカラム追加のために、ワーカーのエンジンのスキーマを先に広げる。
+ * `openTable()` は末尾へのカラム追加のために、ワーカーのエンジンのスキーマを先に広げる。
  * 旧スキーマの行をメインスレッドに溜めたままスキーマを広げると、その行を後から送っても
  * カラム数が合わずに捨てられる。docs/API.md のとおりカラム追加前の行は既定値で埋める
  * ため、スキーマを広げる前に旧スキーマのセグメントとして確定させる必要がある。
@@ -7531,32 +7524,32 @@ async function schemaExtensionBeforeFlushScenario(
     catalogName,
     autoCommit: false,
     compaction: { automatic: false },
-    snapshotRetentionCount: 5,
+    snapshotRetention: { minCount: 5 },
     // 既定の送信の間隔は 250 ミリ秒であり、スキーマを広げるまでの間に自動で送られる
     // ことがある。未送信のままスキーマを広げる経路を確かめるため、長くする
     batchIntervalMs: 60_000,
   });
   try {
     // 1. 未送信の行を残したままスキーマを広げる
-    const table = await store.table(tableName, BASIC_SCHEMA);
+    const table = await store.openTable(tableName, BASIC_SCHEMA);
     table.append({ id: 1, value: 1, name: "published" });
     await store.commit();
     // commit も flush もせずに、旧スキーマの行をメインスレッドへ溜める
     table.append({ id: 2, value: 2, name: "buffered" });
     // スキーマを広げる。この行はまだワーカーへ送られていない
-    const extended = await store.table(tableName, extendedSchema, { defaults });
+    const extended = await store.openTable(tableName, extendedSchema, { defaults });
     extended.append({ id: 3, value: 3, name: "appended", note: "explicit", level: 7 });
     await store.commit();
     const bufferedRows = summarizedRowsOf(await store.read(tableName));
     const bufferedDropped = store.droppedRows;
 
     // 2. 呼び出し側が先に flush してからスキーマを広げる経路
-    const flushed = await store.table(flushedName, BASIC_SCHEMA);
+    const flushed = await store.openTable(flushedName, BASIC_SCHEMA);
     flushed.append({ id: 10, value: 10, name: "published" });
     await store.commit();
     flushed.append({ id: 11, value: 11, name: "flushed" });
     flushed.flush();
-    const flushedExtended = await store.table(flushedName, extendedSchema, { defaults });
+    const flushedExtended = await store.openTable(flushedName, extendedSchema, { defaults });
     flushedExtended.append({ id: 12, value: 12, name: "appended", note: "explicit", level: 7 });
     await store.commit();
     const flushedRows = summarizedRowsOf(await store.read(flushedName));
@@ -7572,7 +7565,7 @@ async function schemaExtensionBeforeFlushScenario(
 /**
  * 初回 commit の前にスキーマを広げても、拡張前の行を既定値で埋めて保持することを確かめる
  *
- * カタログにレコードが無い (一度も commit していない) テーブルでも、`table()` は
+ * カタログにレコードが無い (一度も commit していない) テーブルでも、`openTable()` は
  * スキーマを広げる前に旧スキーマのセグメントを確定させる。commit 時にそのセグメントを
  * 書き直さないと、旧スキーマの Parquet が新しい metadata.json に載り、`read()` が
  * 追加したカラムを見つけられずに失敗する。
@@ -7592,14 +7585,14 @@ async function schemaExtensionBeforeFirstCommitScenario(
     catalogName,
     autoCommit: false,
     compaction: { automatic: false },
-    snapshotRetentionCount: 5,
+    snapshotRetention: { minCount: 5 },
   });
   try {
     // 一度も commit しないまま、旧スキーマの行を確定させる
-    const table = await store.table(BASIC_TABLE, BASIC_SCHEMA);
+    const table = await store.openTable(BASIC_TABLE, BASIC_SCHEMA);
     table.append({ id: 1, value: 1, name: "before" });
-    // table() はスキーマを広げる前に、旧スキーマのセグメントを確定させる
-    const extended = await store.table(BASIC_TABLE, extendedSchema, { defaults });
+    // openTable() はスキーマを広げる前に、旧スキーマのセグメントを確定させる
+    const extended = await store.openTable(BASIC_TABLE, extendedSchema, { defaults });
     extended.append({ id: 2, value: 2, name: "after", note: "explicit", level: 7 });
     await store.commit();
     const rows = summarizedRowsOf(await store.read(BASIC_TABLE));
@@ -7646,24 +7639,24 @@ async function schemaExtensionRepeatedBeforeFirstCommitScenario(
     catalogName,
     autoCommit: false,
     compaction: { automatic: false },
-    snapshotRetentionCount: 5,
+    snapshotRetention: { minCount: 5 },
   });
   try {
     // 一度も commit しないまま、基本スキーマの行を確定させる
-    const table = await store.table(BASIC_TABLE, BASIC_SCHEMA);
+    const table = await store.openTable(BASIC_TABLE, BASIC_SCHEMA);
     table.append({ id: 1, value: 1, name: "before" });
     // 1 回目の拡張。note の既定値だけを指定する
-    const noted = await store.table(BASIC_TABLE, noteSchema, {
+    const noted = await store.openTable(BASIC_TABLE, noteSchema, {
       defaults: { note: "backfilled" },
     });
     noted.append({ id: 2, value: 2, name: "noted", note: "first" });
     // 2 回目の拡張。level の既定値だけを指定し、1 回目に指定した note の既定値を含めない
-    const leveled = await store.table(BASIC_TABLE, REQUIRED_EXTENDED_SCHEMA, {
+    const leveled = await store.openTable(BASIC_TABLE, REQUIRED_EXTENDED_SCHEMA, {
       defaults: { level: 42 },
     });
     leveled.append({ id: 3, value: 3, name: "leveled", note: "explicit", level: 7 });
     // 同じスキーマを既定値なしで登録し直しても、必要な既定値を保持しなければならない
-    await store.table(BASIC_TABLE, REQUIRED_EXTENDED_SCHEMA);
+    await store.openTable(BASIC_TABLE, REQUIRED_EXTENDED_SCHEMA);
     await store.commit();
     const rows = summarizedRowsOf(await store.read(BASIC_TABLE));
     const { droppedRows } = store;
@@ -7714,7 +7707,7 @@ async function schemaRewriteFailureScenario(directory: string): Promise<Record<s
     catalogName,
     autoCommit: false,
     compaction: { automatic: false },
-    snapshotRetentionCount: 5,
+    snapshotRetention: { minCount: 5 },
   });
   const catalog = await openCatalog(catalogName);
   const other = await openConfiguredStore(
@@ -7728,7 +7721,7 @@ async function schemaRewriteFailureScenario(directory: string): Promise<Record<s
     },
   );
   try {
-    const table = await store.table(tableName, BASIC_SCHEMA, {
+    const table = await store.openTable(tableName, BASIC_SCHEMA, {
       partition: { column: "name", transform: "identity" },
     });
     const ids = new Int32Array(largeRows);
@@ -7779,7 +7772,7 @@ async function schemaRewriteFailureScenario(directory: string): Promise<Record<s
 
     // 別のタブが確定させるセグメントを置くテーブルも、このストアに登録しておく。
     // 失敗したときの退役は、登録しているテーブルのセグメントだけを対象にするためである
-    await store.table(otherTable, BASIC_SCHEMA);
+    await store.openTable(otherTable, BASIC_SCHEMA);
     const otherRaw = await other.table(otherTable, BASIC_SCHEMA, {
       partitions: [hourPartition()],
       defaultSpecId: 0,
@@ -7795,7 +7788,7 @@ async function schemaRewriteFailureScenario(directory: string): Promise<Record<s
     }
 
     // スキーマを広げる。次の commit がカタログのデータファイルをすべて書き換える
-    await store.table(tableName, EXTENDED_SCHEMA, {
+    await store.openTable(tableName, EXTENDED_SCHEMA, {
       partition: { column: "name", transform: "identity" },
     });
     const startedAt = performance.now();
@@ -7888,10 +7881,10 @@ async function schemaRewriteFailureScenario(directory: string): Promise<Record<s
       catalogName,
       autoCommit: false,
       compaction: { automatic: false },
-      snapshotRetentionCount: 5,
+      snapshotRetention: { minCount: 5 },
     });
     try {
-      await reader.table(otherTable, BASIC_SCHEMA);
+      await reader.openTable(otherTable, BASIC_SCHEMA);
       publishError = await errorOfOperation(() => reader.commit());
       const publishedRows = await reader.read(otherTable);
       otherRows = publishedRows.length;

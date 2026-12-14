@@ -1,6 +1,6 @@
 // サンプルの partition spec の変更のデモを検証する。
 //
-// デモは本体のストアとは別の、保持期間を設定しないストアを使う。最初の時間 transform の
+// デモは本体とは別のストアを使う。最初の時間 transform の
 // データファイルは spec 0 のまま残り、spec を変えた後のデータファイルは `p/v1_...` の
 // パスになることを、画面に表示された結果から確かめる。
 
@@ -38,7 +38,7 @@ test("partition spec の変更のデモが、古い spec と新しい spec の�
     .waitFor({ state: "visible", timeout: WAIT_TIMEOUT_MS });
 
   const section = page.locator("section", {
-    has: page.getByRole("heading", { name: "8. パーティションの変更" }),
+    has: page.getByRole("heading", { name: "8. パーティションの分け方を変える" }),
   });
   await section.getByRole("button", { name: "デモを実行する" }).click();
 

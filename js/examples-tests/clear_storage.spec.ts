@@ -193,7 +193,7 @@ async function collectAndCommit(tab: Page): Promise<readonly string[]> {
     () => readTab(tab),
     (state) => state.appendedRows > 0,
   );
-  await tab.getByRole("button", { name: "今すぐコミットする" }).click();
+  await tab.getByRole("button", { name: "今すぐ保存する" }).click();
   const committed = await waitUntil(
     "コミットした行が確定済みのセグメントとして表示されること",
     () => readTab(tab),

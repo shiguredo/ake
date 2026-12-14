@@ -82,24 +82,11 @@ function displaySql(sql: string): string {
 /** getStats() を呼び出す間隔 (ミリ秒) */
 const COLLECT_INTERVAL_MS = 1000;
 
-/**
- * セグメントを自動で確定する間隔 (ミリ秒)
- *
- * ストアは、コミットしなくても、この間隔でセグメントを確定済みのファイルとして公開する。
- * 既定値と同じ 5 秒である。画面の説明にも使う。
- */
-export const SEGMENT_INTERVAL_MS = 5000;
+/** 1 時間あたりのミリ秒数 */
+export const HOUR_MS = 3_600_000;
 
-/**
- * コンパクションを自動で始める、まとめられるセグメントの数
- *
- * 小さなセグメントがこの数だけたまると、ストアが自動で 1 つのセグメントへ書き直す。
- * 既定値と同じ 12 である。画面の説明にも使う。
- */
-export const COMPACTION_MIN_SEGMENTS = 12;
-
-/** ログを保存する期間 (分)。パーティション (1 時間) の終了から数える */
-export const RETENTION_MINUTES = 60;
+/** このサンプルで統計情報を保持する期間 (時間)。各パーティションの終了時刻から数える */
+export const RETENTION_HOURS = 1;
 
 /** 確定済みのセグメントの一覧を読み直す間隔 (ミリ秒) */
 const REFRESH_INTERVAL_MS = 1000;
@@ -658,9 +645,8 @@ function releaseHeldOpenLock(): void {
 /**
  * String の identity transform のデモを実行する
  *
- * このデモは本体のデータと混ぜないよう、別の、保持期間を設定しないストアを使う。値
- * transform だけのパーティションは時間では期限切れにならない。結果は値ごとのパスと行数で
- * ある。
+ * 本体とは別のストアを使い、値ごとのパスと行数を表示する。
+ * 値だけで分けたパーティションは期限切れにならない。
  */
 export async function runStringIdentityDemoOnce(): Promise<void> {
   if (stringIdentityRunning.value) {
@@ -681,9 +667,7 @@ export async function runStringIdentityDemoOnce(): Promise<void> {
 /**
  * 複数フィールドのパーティションのデモを実行する
  *
- * 時間 transform と値 transform の複合は保持期間と併用できるが、このデモは本体のデータと
- * 混ぜないよう、別の、保持期間を設定しないストアを使う。結果は複合キーごとのパスと行数で
- * ある。
+ * 本体とは別のストアを使い、複合キーごとのパスと行数を表示する。
  */
 export async function runCompositePartitionDemoOnce(): Promise<void> {
   if (compositePartitionRunning.value) {
@@ -704,9 +688,7 @@ export async function runCompositePartitionDemoOnce(): Promise<void> {
 /**
  * partition spec の変更のデモを実行する
  *
- * 古い spec のデータファイルと新しい spec のデータファイルが、1 つのテーブルに残ることを
- * 見せる。時間 transform と値 transform の複合は保持期間と併用できるが、このデモは本体の
- * データと混ぜないよう、別の、保持期間を設定しないストアを使う。
+ * 本体とは別のストアを使い、変更前と変更後のデータファイルが 1 つのテーブルに残ることを示す。
  */
 export async function runPartitionEvolutionDemoOnce(): Promise<void> {
   if (partitionEvolutionRunning.value) {
@@ -727,9 +709,8 @@ export async function runPartitionEvolutionDemoOnce(): Promise<void> {
 /**
  * NULL を含む値 transform のデモを実行する
  *
- * このデモは本体のデータと混ぜないよう、別の、保持期間を設定しないストアを使う。値
- * transform だけのパーティションは時間では期限切れにならない。結果は transform の結果ごとの
- * パスと行数であり、NULL の行だけのパーティションには `p/null` が付く。
+ * 本体とは別のストアを使い、値ごとのパスと行数を表示する。
+ * 値だけで分けたパーティションは期限切れにならず、NULL の行だけのパスには `p/null` が付く。
  */
 export async function runNullPartitionDemoOnce(): Promise<void> {
   if (nullPartitionRunning.value) {
@@ -773,7 +754,7 @@ async function openStoreNow(): Promise<void> {
     storeStatus.value = "opening";
     opened = await Store.open({
       directory: DIRECTORY,
-      retention: { maxAgeMs: RETENTION_MINUTES * 60_000 },
+      retention: { maxAgeMs: RETENTION_HOURS * HOUR_MS },
     });
     opened.onDropped = (dropped): void => {
       droppedRows.value += dropped.rows;
@@ -783,7 +764,7 @@ async function openStoreNow(): Promise<void> {
       );
     };
     // テーブルを取得できてから、開いたストアとして扱う
-    const openedTable = await opened.jsonTable(TABLE, SCHEMA);
+    const openedTable = await opened.openJsonTable(TABLE, SCHEMA);
     store = opened;
     table = openedTable;
     storeStatus.value = "ready";
@@ -961,13 +942,7 @@ export function commit(): Promise<void> {
   );
 }
 
-/**
- * 小さなセグメントを、今すぐまとめて書き直す
- *
- * 自動のコンパクションを待たずに、ファイルをまとめたいときに使う。コンパクション自体では
- * 行は失われず、
- * 内容も変わらない。
- */
+/** 自動コンパクションを待たずに、小さなファイルをまとめる */
 export function compact(): Promise<void> {
   return run(() =>
     serializeStoreOperation(async () => {

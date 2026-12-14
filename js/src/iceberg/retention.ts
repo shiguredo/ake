@@ -7,6 +7,7 @@
 
 import type { MaintenanceClock } from "../messages.ts";
 import { isTimeTransformName } from "../partition.ts";
+import { normalizeRetention } from "../retention.ts";
 import type { RetentionOptions } from "../retention.ts";
 import type { PartitionDefinition } from "../schema.ts";
 import { parseSealedSegmentPath } from "../segment_path.ts";
@@ -93,12 +94,31 @@ const DAY_MS = 86_400_000;
 /** 月 transform の最小のウィンドウの幅。2 月の 28 日である */
 const MINIMUM_MONTH_MS = 28 * DAY_MS;
 
+/** データの保持期間の既定値 (30 日) */
+const DEFAULT_DATA_MAX_AGE_MS = 30 * DAY_MS;
+
+/** ストア全体の保持期間を補った設定 */
+export interface NormalizedRetentionOptions extends RetentionOptions {
+  readonly maxAgeMs: number;
+}
+
+/** テーブルごとの上限は全体の期間を明示したときだけ適用するため、検証後に既定値を補う */
+export function normalizeIcebergRetention(
+  retention: RetentionOptions | undefined,
+): NormalizedRetentionOptions {
+  // 低レベルのエンジンと違い、公開ストアではリテンションを無効にできない
+  if (typeof retention === "boolean") {
+    throw new TypeError("invalid retention: expected an object, actual=boolean");
+  }
+  return { maxAgeMs: DEFAULT_DATA_MAX_AGE_MS, ...normalizeRetention(retention) };
+}
+
 /** 対象テーブルの保持期間を返す。オブジェクトの継承プロパティは設定として扱わない */
-export function retentionAgeOf(retention: RetentionOptions, table: string): number | undefined {
+export function retentionAgeOf(retention: RetentionOptions, table: string): number {
   const perTable = retention.tableMaxAgeMs;
-  return perTable !== undefined && Object.hasOwn(perTable, table)
-    ? perTable[table]
-    : retention.maxAgeMs;
+  const age =
+    perTable !== undefined && Object.hasOwn(perTable, table) ? perTable[table] : undefined;
+  return age ?? retention.maxAgeMs ?? DEFAULT_DATA_MAX_AGE_MS;
 }
 
 /** 保持期間の猶予が過ぎたテーブルについて、期限切れとなるパーティションの終了時刻の上限を返す */
@@ -109,7 +129,7 @@ export function expiryCutoffOf(
 ): bigint | undefined {
   const age = retentionAgeOf(retention, table);
   // 実時刻が進んだ状態で再起動してもすぐにデータを失わないよう、テーブルごとに猶予を置く。
-  return age === undefined || clock.elapsedMs < age
+  return clock.elapsedMs < age
     ? undefined
     : BigInt(clock.wallMs) + BigInt(clock.elapsedMs) - BigInt(age);
 }

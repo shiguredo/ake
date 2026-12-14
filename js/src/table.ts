@@ -16,7 +16,7 @@ export type SendColumns = (table: string, rowCount: number, columns: ColumnData[
 /**
  * テーブル
  *
- * `Store.table()` で取得する。追加した行はコミットするまで永続化されない。
+ * `store.openTable()` で取得する。追加した行はコミットするまで永続化されない。
  */
 export class Table<TableSchema extends Schema> {
   /** テーブルの名前 */
@@ -28,7 +28,7 @@ export class Table<TableSchema extends Schema> {
   readonly #batchRows: () => number;
   readonly #ensureOpen: () => void;
 
-  /** @internal `Store.table()` から呼び出す */
+  /** @internal テーブルの登録時に呼び出す */
   constructor(
     name: string,
     fields: readonly FieldDefinition[],
