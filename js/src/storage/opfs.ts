@@ -320,7 +320,7 @@ export class OpfsStorage implements StorageBackend {
     this.#encryption = { key, binding };
   }
 
-  /** 作成途中で中断しても、書きかけの検証値を次の起動で読み込まないようにする */
+  /** 検証値を一時ファイルへ書いてから確定させ、失敗したときは書きかけを残さない */
   async #saveEncryptionBinding(binding: Blob): Promise<void> {
     const handle = await this.#root.getFileHandle(`${ENCRYPTION_FILE}.tmp`, { create: true });
     try {
@@ -332,12 +332,13 @@ export class OpfsStorage implements StorageBackend {
         await stream.write(binding);
         await stream.close();
       } catch (error) {
+        // 書きかけのストリームを捨てる。ファイルは外側で消す
         await stream.abort().catch(() => {});
         throw error;
       }
       await handle.move(this.#root, ENCRYPTION_FILE);
     } catch (error) {
-      // 失敗した書きかけを残さない。検証値が無いストアとして次に開けるようにする
+      // 失敗した書きかけを OPFS に残さない
       await this.#root.removeEntry(`${ENCRYPTION_FILE}.tmp`).catch(() => {});
       throw error;
     }

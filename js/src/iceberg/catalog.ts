@@ -489,13 +489,23 @@ export class IcebergCatalog {
    * はじめて開くときは、テーブルを保存するオブジェクトストアを作る。
    */
   static async open(name: string, mode?: "existing" | "new"): Promise<IcebergCatalog> {
+    // 移行元を開くときは、不在を先に確かめる。不在の名前を開くと空のカタログを作ってしまう
+    if (mode === "existing") {
+      const databases = await indexedDB.databases();
+      if (!databases.some((database) => database.name === name)) {
+        throw new Error(`iceberg catalog is missing: name=${name}; check the directory name`);
+      }
+    }
     const request = indexedDB.open(name, 4);
     let created = false;
+    // 中断した理由を区別するため、更新前の版を覚えておく。0 ならカタログが無い
+    let previousVersion = 0;
     request.addEventListener(
       "upgradeneeded",
       (event) => {
         // 移行元が消失していても空のカタログを作らない。旧版の更新も通常の open に任せる。
         created = event.oldVersion === 0;
+        previousVersion = event.oldVersion;
         if (mode === "existing" || (mode === "new" && !created)) {
           request.transaction?.abort();
           return;
@@ -524,10 +534,19 @@ export class IcebergCatalog {
       { once: true },
     );
     const database = await openDatabase(request, name).catch((error: unknown) => {
-      if (mode === "existing") {
-        // 旧版のカタログは更新を中断する。移行元を現行版で一度開いてから実行する必要がある
+      // 移行元を開けなかった理由を分けて伝える。不在と旧版では、利用者が行うことが違う
+      if (mode !== "existing") {
+        throw error;
+      }
+      if (previousVersion > 0) {
         throw new Error(
-          `iceberg catalog is missing or was created by an older version: name=${name}; open it once with the current version`,
+          `iceberg catalog was created by an older version: name=${name}, actual=${previousVersion}; open it once with the current Ake version`,
+          { cause: error },
+        );
+      }
+      if (error instanceof DOMException && error.name === "VersionError") {
+        throw new Error(
+          `iceberg catalog was created by a newer version: name=${name}; open it with that version`,
           { cause: error },
         );
       }
