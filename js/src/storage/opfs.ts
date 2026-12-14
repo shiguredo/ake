@@ -323,18 +323,24 @@ export class OpfsStorage implements StorageBackend {
   /** 作成途中で中断しても、書きかけの検証値を次の起動で読み込まないようにする */
   async #saveEncryptionBinding(binding: Blob): Promise<void> {
     const handle = await this.#root.getFileHandle(`${ENCRYPTION_FILE}.tmp`, { create: true });
-    if (!isMovable(handle)) {
-      throw new Error("FileSystemFileHandle.move is not supported in this browser");
-    }
-    const stream = await handle.createWritable();
     try {
-      await stream.write(binding);
-      await stream.close();
+      if (!isMovable(handle)) {
+        throw new Error("FileSystemFileHandle.move is not supported in this browser");
+      }
+      const stream = await handle.createWritable();
+      try {
+        await stream.write(binding);
+        await stream.close();
+      } catch (error) {
+        await stream.abort().catch(() => {});
+        throw error;
+      }
+      await handle.move(this.#root, ENCRYPTION_FILE);
     } catch (error) {
-      await stream.abort().catch(() => {});
+      // 失敗した書きかけを残さない。検証値が無いストアとして次に開けるようにする
+      await this.#root.removeEntry(`${ENCRYPTION_FILE}.tmp`).catch(() => {});
       throw error;
     }
-    await handle.move(this.#root, ENCRYPTION_FILE);
   }
 
   /** ディレクトリの排他を保持している間にカタログ名と鍵を照合し、両方の確認後に記録する */

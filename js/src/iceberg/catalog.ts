@@ -523,7 +523,16 @@ export class IcebergCatalog {
       },
       { once: true },
     );
-    const database = await openDatabase(request, name);
+    const database = await openDatabase(request, name).catch((error: unknown) => {
+      if (mode === "existing") {
+        // 旧版のカタログは更新を中断する。移行元を現行版で一度開いてから実行する必要がある
+        throw new Error(
+          `iceberg catalog is missing or was created by an older version: name=${name}; open it once with the current version`,
+          { cause: error },
+        );
+      }
+      throw error;
+    });
     if (mode === "new" && !created) {
       database.close();
       throw new Error(`iceberg catalog already exists: name=${name}`);
