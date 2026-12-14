@@ -7,6 +7,37 @@ import type { CDPSession, Page } from "@playwright/test";
 
 import { test } from "../e2e-tests/fixtures.ts";
 
+/** テストごとに、ページのコンソールと例外の記録を集める */
+const recordsByPage = new WeakMap<Page, string[]>();
+
+test.beforeEach(({ page }) => {
+  const records: string[] = [];
+  page.on("console", (message) => {
+    records.push(`console.${message.type()}: ${message.text()}`);
+  });
+  page.on("pageerror", (error) => {
+    records.push(`pageerror: ${error.message}`);
+  });
+  recordsByPage.set(page, records);
+});
+
+/**
+ * 失敗したときに、画面の状態とコンソールの記録を CI のログへ残す。
+ * ブラウザだけで起きる問題は、この記録がないと原因を特定できない。
+ */
+test.afterEach(async ({ page }, testInfo) => {
+  if (testInfo.status === testInfo.expectedStatus) {
+    return;
+  }
+  const status = await page
+    .getByRole("status")
+    .textContent()
+    .catch(() => "(取得できません)");
+  process.stdout.write(
+    `--- 画面の状態\n${status}\n--- 記録\n${(recordsByPage.get(page) ?? []).join("\n")}\n`,
+  );
+});
+
 async function installAuthenticator(page: Page, hasPrf: boolean) {
   const session = await page.context().newCDPSession(page);
   await session.send("WebAuthn.enable");
