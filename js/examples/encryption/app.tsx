@@ -45,7 +45,13 @@ const unlocked = signal(false);
 const stored = signal<readonly StoredFile[]>([]);
 const storedRows = signal<number | undefined>();
 let stopCollection: (() => void) | undefined;
+/** 操作の結果や失敗を表示する節 */
+type StatusArea = "register" | "unlock" | "collect" | "stored" | "aggregate" | "manage";
+
+/** メッセージを表示する節。最後に操作した節にだけ表示する */
+const statusArea = signal<StatusArea>("register");
 const status = signal("");
+const statusError = signal(false);
 const supported =
   globalThis.isSecureContext &&
   typeof PublicKeyCredential !== "undefined" &&
@@ -57,6 +63,18 @@ const supported =
   typeof Uint8Array.prototype.toBase64 === "function" &&
   typeof Uint8Array.fromBase64 === "function";
 
+/** 操作の結果を、その操作をした節に表示する */
+function showStatus(area: StatusArea, message: string, error = false): void {
+  statusArea.value = area;
+  status.value = message;
+  statusError.value = error;
+}
+
+/** 失敗を、その操作をした節に赤で表示する */
+function showError(area: StatusArea, message: string): void {
+  showStatus(area, message, true);
+}
+
 /** 他のタブで初期化した場合、以前の集計結果を表示し続けない。 */
 function refreshRegistration(): void {
   result.value = undefined;
@@ -64,12 +82,14 @@ function refreshRegistration(): void {
     registration.value = localStorage.getItem(REGISTRATION) ?? undefined;
     backup.value = localStorage.getItem(BACKUP) ?? undefined;
     useBackup.value = registration.value === undefined && backup.value !== undefined;
-    status.value =
+    showStatus(
+      "register",
       registration.value === undefined && backup.value === undefined
         ? "まず、このサンプル専用のパスキーを登録してください。"
-        : "パスキーは登録済みです。収集または集計のたびに本人確認を行います。";
+        : "パスキーは登録済みです。「鍵を取得する」から進めてください。",
+    );
   } catch {
-    status.value = "ブラウザのサイトデータへのアクセスを許可してください。";
+    showError("register", "ブラウザのサイトデータへのアクセスを許可してください。");
   }
 }
 
@@ -87,12 +107,13 @@ type Action =
  * 本人確認を行い、得た鍵をページを閉じるまで使い回す。
  */
 async function withKey<Result>(
+  area: StatusArea,
   kind: "passkey" | "backup",
   credential: string,
   operation: (key: Uint8Array<ArrayBuffer>) => Promise<Result>,
 ): Promise<Result> {
   if (!unlocked.value) {
-    status.value = "登録したパスキーで本人確認をしてください。";
+    showStatus(area, "登録したパスキーで本人確認をしてください。");
   }
   const value = await withUnlockedKey(kind, credential, operation);
   unlocked.value = true;
@@ -109,7 +130,7 @@ function discardKey(): void {
   discardPasskey();
   unlocked.value = false;
   storedRows.value = undefined;
-  status.value = "鍵を破棄しました。次の操作で本人確認を行います。";
+  showStatus("unlock", "鍵を破棄しました。次の操作で本人確認を行います。");
 }
 
 /** 保存先のファイルと、保存済みのテーブルの行数を読み直す */
@@ -121,8 +142,11 @@ async function refreshStored(): Promise<void> {
     return;
   }
   try {
-    storedRows.value = await withKey(useBackup.value ? "backup" : "passkey", selected, (key) =>
-      storedRowsOf(key),
+    storedRows.value = await withKey(
+      "stored",
+      useBackup.value ? "backup" : "passkey",
+      selected,
+      (key) => storedRowsOf(key),
     );
   } catch {
     storedRows.value = undefined;
@@ -137,6 +161,7 @@ async function run(action: Action): Promise<void> {
   if (running.value) {
     return;
   }
+  const area = areaOfAction(action);
   const saved = registration.value;
   const savedBackup = backup.value;
   const credentials = [saved, savedBackup].filter((value) => value !== undefined);
@@ -153,12 +178,12 @@ async function run(action: Action): Promise<void> {
   if (action !== "downloadEncrypted" && action !== "downloadDecrypted") {
     result.value = undefined;
   }
-  status.value = "登録情報を確認しています…";
+  showStatus(area, "登録情報を確認しています…");
   let failure = "登録情報の確認に失敗しました。ブラウザのサイトデータの設定を確認してください。";
   try {
     await navigator.locks.request(DIRECTORY, { ifAvailable: true }, async (lock) => {
       if (lock === null) {
-        status.value = "別のタブで操作中です。操作が終わってからもう一度お試しください。";
+        showStatus(area, "別のタブで操作中です。操作が終わってからもう一度お試しください。");
         return;
       }
       if (
@@ -176,7 +201,7 @@ async function run(action: Action): Promise<void> {
         unlocked.value = false;
         await refreshStored();
         if (credentials.length === 0) {
-          status.value = "このサンプルの保存データを削除しました。";
+          showStatus(area, "このサンプルの保存データを削除しました。");
           return;
         }
         localStorage.removeItem(REGISTRATION);
@@ -185,9 +210,12 @@ async function run(action: Action): Promise<void> {
         const requested = await Promise.all(
           credentials.map((item) => requestPasskeyDeletion(item)),
         );
-        status.value = requested.every(Boolean)
-          ? `データと登録情報を削除し、パスキーの削除を依頼しました。${MANUAL_REMOVAL}`
-          : `データと登録情報を削除しました。パスキーの削除は依頼できませんでした。${MANUAL_REMOVAL}`;
+        showStatus(
+          area,
+          requested.every(Boolean)
+            ? `データと登録情報を削除し、パスキーの削除を依頼しました。${MANUAL_REMOVAL}`
+            : `データと登録情報を削除しました。パスキーの削除は依頼できませんでした。${MANUAL_REMOVAL}`,
+        );
         return;
       }
       if (action === "register" || action === "backup") {
@@ -196,16 +224,16 @@ async function run(action: Action): Promise<void> {
         }
         let created: string;
         if (action === "register" && saved === undefined) {
-          status.value = "パスキーを登録しています…";
+          showStatus(area, "パスキーを登録しています…");
           failure = "パスキーの登録に失敗しました。";
           created = await registerPasskey();
         } else if (action === "backup" && saved !== undefined) {
           failure = "予備の登録に失敗しました。元のパスキーと登録情報を確認してください。";
-          created = await withKey("passkey", saved, async (key) => {
+          created = await withKey(area, "passkey", saved, async (key) => {
             // 登録情報が破損している場合、保存済みのデータと合わない鍵を予備に登録しない。
             const store = await openEventStore(key);
             await store.close();
-            status.value = "予備のパスキーを別の認証器に作成し、予備で本人確認をしてください。";
+            showStatus(area, "予備のパスキーを別の認証器に作成し、予備で本人確認をしてください。");
             return registerBackup(saved, key);
           });
         } else {
@@ -216,34 +244,42 @@ async function run(action: Action): Promise<void> {
         } catch {
           // 登録情報を保存できないと、後からこのパスキーを指定して削除を依頼できない。
           await requestPasskeyDeletion(created);
-          status.value = `登録情報を保存できませんでした。${action === "backup" ? REMOVE_BACKUP : MANUAL_REMOVAL}`;
+          showError(
+            area,
+            `登録情報を保存できませんでした。${action === "backup" ? REMOVE_BACKUP : MANUAL_REMOVAL}`,
+          );
           return;
         }
         refreshRegistration();
-        status.value =
+        showStatus(
+          area,
           action === "register"
             ? "パスキーを登録しました。次は「鍵を取得する」を押してください。"
-            : "予備を登録しました。「予備のパスキーを使う」を選ぶと、予備で収集や集計ができます。";
+            : "予備を登録しました。「予備のパスキーを使う」を選ぶと、予備で収集や集計ができます。",
+        );
         return;
       }
       if (action === "downloadEncrypted") {
         // 暗号文はそのまま保存されているため、鍵を使わずにダウンロードできる
-        status.value = "暗号化された Parquet をダウンロードしています…";
+        showStatus(area, "暗号化された Parquet をダウンロードしています…");
         const count = await downloadEncryptedParquet();
-        status.value =
+        showStatus(
+          area,
           count === 0
             ? "ダウンロードする Parquet がありません。先に鍵を取得して収集してください。"
-            : `${count} ファイルを、暗号化されたままダウンロードしました。`;
+            : `${count} ファイルを、暗号化されたままダウンロードしました。`,
+        );
         return;
       }
       if (action === "read" && !unlocked.value) {
         // 鍵を取得していないときは、鍵なしでストアを開けるか試し、エラーの内容を見せる
-        status.value = "鍵を使わずに集計しようとしています…";
+        showStatus(area, "鍵を使わずに集計しようとしています…");
         const message = await aggregateWithoutKey();
-        status.value =
-          message === undefined
-            ? "保存済みのデータはありません。先に鍵を取得して収集してください。"
-            : `鍵がないため集計できません: ${message}`;
+        if (message === undefined) {
+          showStatus(area, "保存済みのデータはありません。先に鍵を取得して収集してください。");
+        } else {
+          showError(area, `鍵がないため集計できません: ${message}`);
+        }
         return;
       }
       const selected = useBackup.value ? savedBackup : saved;
@@ -254,56 +290,81 @@ async function run(action: Action): Promise<void> {
         ? "復号に失敗しました。予備のパスキーと登録情報を確認してください。"
         : "本人確認に失敗しました。登録したパスキーを使用してください。";
       if (action === "downloadDecrypted") {
-        await withKey(useBackup.value ? "backup" : "passkey", selected, async (key) => {
-          status.value = "復号した Parquet をダウンロードしています…";
+        await withKey(area, useBackup.value ? "backup" : "passkey", selected, async (key) => {
+          showStatus(area, "復号した Parquet をダウンロードしています…");
           const count = await downloadDecryptedParquet(key);
-          status.value =
+          showStatus(
+            area,
             count === 0
               ? "ダウンロードする Parquet がありません。先に統計情報を収集してください。"
-              : `${count} ファイルを、復号した状態でダウンロードしました。`;
+              : `${count} ファイルを、復号した状態でダウンロードしました。`,
+          );
         });
         return;
       }
       if (action === "unlock") {
-        await withKey(useBackup.value ? "backup" : "passkey", selected, async (key) => {
-          status.value = "鍵を取得し、保存済みのデータと同じ鍵かを確かめています…";
+        await withKey(area, useBackup.value ? "backup" : "passkey", selected, async (key) => {
+          showStatus(area, "鍵を取得し、保存済みのデータと同じ鍵かを確かめています…");
           // 保存済みのデータと違う鍵ではストアを開けない。開いて閉じるだけで確かめられる。
           const store = await openEventStore(key);
           await store.close();
         });
-        status.value = "鍵を取得しました。「収集を始める」で暗号化して保存できます。";
+        showStatus(area, "鍵を取得しました。「収集を始める」で暗号化して保存できます。");
         await refreshStored();
         return;
       }
-      result.value = await withKey(useBackup.value ? "backup" : "passkey", selected, (key) => {
-        status.value = "保存済みのデータを集計しています…";
-        failure =
-          "集計に失敗しました。パスキーと、Iceberg 拡張を取得できるネットワーク環境を確認してください。";
-        return runAggregate(key);
-      });
-      status.value =
+      result.value = await withKey(
+        area,
+        useBackup.value ? "backup" : "passkey",
+        selected,
+        (key) => {
+          showStatus(area, "保存済みのデータを集計しています…");
+          failure =
+            "集計に失敗しました。パスキーと、Iceberg 拡張を取得できるネットワーク環境を確認してください。";
+          return runAggregate(key);
+        },
+      );
+      showStatus(
+        area,
         result.value === undefined
           ? "保存済みのデータはありません。「収集を始める」で統計情報を追加できます。"
-          : "集計が完了しました。3 通りの結果が一致しました。";
+          : "集計が完了しました。3 通りの結果が一致しました。",
+      );
       await refreshStored();
     });
   } catch (error) {
     if (error instanceof PrfUnavailableError) {
       const message =
         "このブラウザまたはパスキーは PRF に対応していません。データは書き込みません。";
-      status.value = action === "register" ? message + MANUAL_REMOVAL : message;
+      showError(area, action === "register" ? message + MANUAL_REMOVAL : message);
     } else if (error instanceof DOMException && error.name === "NotAllowedError") {
-      status.value = "操作がキャンセルされたか、パスキーの使用が許可されませんでした。";
+      showError(area, "操作がキャンセルされたか、パスキーの使用が許可されませんでした。");
     } else {
       // 失敗の理由がコンソールにしか出ないと分からないため、例外の内容も画面に出す
-      status.value = `${failure} (${errorTextOf(error)})`;
+      showError(area, `${failure} (${errorTextOf(error)})`);
     }
     if (action === "backup") {
-      status.value += REMOVE_BACKUP;
+      showStatus(area, `${status.value}${REMOVE_BACKUP}`, statusError.value);
     }
   } finally {
     running.value = false;
   }
+}
+
+/** 操作ごとの、メッセージを表示する節 */
+const AREA_OF_ACTION: Readonly<Record<Action, StatusArea>> = {
+  register: "register",
+  unlock: "unlock",
+  read: "aggregate",
+  downloadEncrypted: "stored",
+  downloadDecrypted: "stored",
+  backup: "manage",
+  reset: "manage",
+};
+
+/** 操作ごとの、メッセージを表示する節 */
+function areaOfAction(action: Action): StatusArea {
+  return AREA_OF_ACTION[action];
 }
 
 /** 収集を始める。収集を止めるまで、この操作は終わらない */
@@ -319,12 +380,12 @@ async function startCollect(): Promise<void> {
   running.value = true;
   result.value = undefined;
   collectedRows.value = 0;
-  status.value = "登録情報を確認しています…";
+  showStatus("collect", "登録情報を確認しています…");
   let failure = "統計情報の収集を始められませんでした。";
   try {
     await navigator.locks.request(DIRECTORY, { ifAvailable: true }, async (lock) => {
       if (lock === null) {
-        status.value = "別のタブで操作中です。操作が終わってからもう一度お試しください。";
+        showStatus("collect", "別のタブで操作中です。操作が終わってからもう一度お試しください。");
         return;
       }
       if (
@@ -341,8 +402,8 @@ async function startCollect(): Promise<void> {
       failure = useBackup.value
         ? "復号に失敗しました。予備のパスキーと登録情報を確認してください。"
         : "本人確認に失敗しました。登録したパスキーを使用してください。";
-      await withKey(useBackup.value ? "backup" : "passkey", selected, async (key) => {
-        status.value = "WebRTC の統計情報を収集しています…";
+      await withKey("collect", useBackup.value ? "backup" : "passkey", selected, async (key) => {
+        showStatus("collect", "WebRTC の統計情報を収集しています…");
         const stopped = Promise.withResolvers<void>();
         stopCollection = () => {
           stopped.resolve();
@@ -355,7 +416,7 @@ async function startCollect(): Promise<void> {
               collectedRows.value = rows;
             },
             (message) => {
-              status.value = message;
+              showError("collect", message);
             },
           );
           collecting.value = true;
@@ -365,17 +426,17 @@ async function startCollect(): Promise<void> {
           stopCollection = undefined;
           await collection?.stop();
         }
-        status.value = "収集を止めました。「保存済みのデータを集計」で確かめられます。";
+        showStatus("collect", "収集を止めました。「保存済みのデータを集計」で確かめられます。");
         await refreshStored();
       });
     });
   } catch (error) {
     if (error instanceof PrfUnavailableError) {
-      status.value = "このブラウザまたはパスキーは PRF に対応していません。";
+      showError("collect", "このブラウザまたはパスキーは PRF に対応していません。");
     } else if (error instanceof DOMException && error.name === "NotAllowedError") {
-      status.value = "操作がキャンセルされたか、パスキーの使用が許可されませんでした。";
+      showError("collect", "操作がキャンセルされたか、パスキーの使用が許可されませんでした。");
     } else {
-      status.value = `${failure} (${errorTextOf(error)})`;
+      showError("collect", `${failure} (${errorTextOf(error)})`);
     }
   } finally {
     running.value = false;
@@ -455,6 +516,30 @@ function Summary({ data }: { readonly data: Results }): JSX.Element {
   );
 }
 
+/**
+ * 操作の結果や失敗を、その操作をした節の中に表示する
+ *
+ * 高さを固定して、メッセージが出ても消えても、ほかの部分の位置が動かないようにする。
+ */
+function MessageArea({ area }: { readonly area: StatusArea }): JSX.Element {
+  const shown = statusArea.value === area && status.value !== "";
+  return (
+    <div class="mt-3 h-24 overflow-y-auto">
+      {shown && (
+        <output
+          class={
+            statusError.value
+              ? "block rounded bg-red-50 px-2 py-1 text-sm text-red-900"
+              : "block rounded bg-sky-50 px-2 py-1 text-sm text-sky-950"
+          }
+        >
+          {status.value}
+        </output>
+      )}
+    </div>
+  );
+}
+
 function EncryptionApp(): JSX.Element {
   const registered = registration.value !== undefined || backup.value !== undefined;
   const busy = running.value || !supported;
@@ -473,9 +558,6 @@ function EncryptionApp(): JSX.Element {
           Ake と DuckDB-Wasm Iceberg 拡張のサンプルに戻る
         </a>
       </header>
-      <output class="sticky top-2 z-10 block rounded bg-sky-50 p-3 text-sm text-sky-950 shadow-sm">
-        {status.value}
-      </output>
       <section class="rounded-lg border border-slate-200 bg-white p-4 shadow-sm">
         <h2 class="font-semibold">1. パスキーを登録</h2>
         <p class="my-2 text-sm text-slate-600">
@@ -496,6 +578,7 @@ function EncryptionApp(): JSX.Element {
             パスキーを登録
           </button>
         )}
+        <MessageArea area="register" />
       </section>
       <section class="rounded-lg border border-slate-200 bg-white p-4 shadow-sm">
         <h2 class="font-semibold">2. パスキーを使って鍵を取得</h2>
@@ -527,6 +610,7 @@ function EncryptionApp(): JSX.Element {
             鍵を取得する
           </button>
         )}
+        <MessageArea area="unlock" />
       </section>
       <section class="rounded-lg border border-slate-200 bg-white p-4 shadow-sm">
         <h2 class="font-semibold">3. WebRTC の統計情報を収集する</h2>
@@ -555,6 +639,7 @@ function EncryptionApp(): JSX.Element {
           </button>
         </div>
         <p class="mt-3 text-sm">追加した行: {collectedRows.value.toLocaleString()}</p>
+        <MessageArea area="collect" />
       </section>
       <section class="rounded-lg border border-slate-200 bg-white p-4 shadow-sm">
         <h2 class="font-semibold">4. 保存済みのデータ</h2>
@@ -622,6 +707,7 @@ function EncryptionApp(): JSX.Element {
             復号した Parquet をダウンロード
           </button>
         </div>
+        <MessageArea area="stored" />
       </section>
       <section class="rounded-lg border border-slate-200 bg-white p-4 shadow-sm">
         <h2 class="font-semibold">5. 集計する</h2>
@@ -633,6 +719,7 @@ function EncryptionApp(): JSX.Element {
         <button type="button" class={primary} disabled={busy} onClick={() => void run("read")}>
           保存済みのデータを集計
         </button>
+        <MessageArea area="aggregate" />
       </section>
       {result.value !== undefined && <Summary data={result.value} />}
       <section class="rounded-lg border border-slate-200 bg-white p-4 text-sm shadow-sm">
@@ -692,6 +779,7 @@ function EncryptionApp(): JSX.Element {
             </button>
           </details>
         )}
+        <MessageArea area="manage" />
       </section>
       <section class="rounded-lg border border-slate-200 bg-white p-4 text-sm shadow-sm">
         <h2 class="font-semibold">ブラウザに残るデータ</h2>
@@ -706,7 +794,7 @@ function EncryptionApp(): JSX.Element {
 
 // 画面に出ない失敗をコンソールだけに残さない
 globalThis.addEventListener("unhandledrejection", (event) => {
-  status.value = `予期しないエラーが発生しました。(${errorTextOf(event.reason)})`;
+  showError(statusArea.value, `予期しないエラーが発生しました。(${errorTextOf(event.reason)})`);
 });
 
 if (supported) {
@@ -720,8 +808,10 @@ if (supported) {
     }
   });
 } else {
-  status.value =
-    "HTTPS または localhost で、WebAuthn、OPFS、Web Locks、SharedWorker に対応する新しいブラウザを使用してください。";
+  showError(
+    "register",
+    "HTTPS または localhost で、WebAuthn、OPFS、Web Locks、SharedWorker に対応する新しいブラウザを使用してください。",
+  );
 }
 
 const root = document.querySelector("#app");

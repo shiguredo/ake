@@ -221,11 +221,15 @@ test("パスキーで暗号化したストアに WebRTC の統計情報を収集
   // 暗号化された Parquet は鍵が無くてもダウンロードでき、PARE で始まる
   const encrypted = await downloadHeaders(page, "暗号化された Parquet をダウンロード");
   assert.ok(encrypted.length > 0 && encrypted.every((header) => header === "PARE"));
-  // 鍵が無い状態で集計を押すと、鍵が無いため失敗する
+  // 鍵が無い状態で集計を押すと、集計の節に赤で失敗の内容が出る
   await read.click();
-  await page.getByRole("status").filter({ hasText: "鍵がないため集計できません" }).waitFor();
-  const lockedStatus = (await page.getByRole("status").textContent()) ?? "";
-  assert.match(lockedStatus, /store encryption key is required/u);
+  const aggregateSection = page.locator("section", { hasText: "5. 集計する" });
+  const lockedError = aggregateSection
+    .getByRole("status")
+    .filter({ hasText: "鍵がないため集計できません" });
+  await lockedError.waitFor();
+  assert.match((await lockedError.textContent()) ?? "", /store encryption key is required/u);
+  assert.match((await lockedError.getAttribute("class")) ?? "", /bg-red-50/u);
   // 暗号化された Parquet だけが保存されている
   const headers = await storedHeaders(page);
   assert.ok(headers.length > 0 && headers.every((header) => header === "PARE"));
