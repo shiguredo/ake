@@ -35,28 +35,21 @@ function updatedAt(version: { readonly lastUpdatedMs: number }): number {
 }
 
 test("パーティションの終了時刻と起動後の猶予の両方で期限を判定する", () => {
-  const retention = { maxAgeMs: 2000, tableMaxAgeMs: { debug: 1000 } };
   const wallMs = 10_000;
   // このパーティションは起動時の実時計では期限切れに見えるが、猶予の間は外さない。
-  assert.isUndefined(expiryCutoffOf(retention, "debug", { wallMs, elapsedMs: 999 }));
-  assert.equal(expiryCutoffOf(retention, "debug", { wallMs, elapsedMs: 1000 }), 10_000n);
-  assert.isUndefined(expiryCutoffOf(retention, "events", { wallMs, elapsedMs: 1999 }));
-  assert.isUndefined(
-    expiryCutoffOf({ tableMaxAgeMs: { debug: 1000 } }, "events", { wallMs, elapsedMs: 2000 }),
-  );
+  assert.isUndefined(expiryCutoffOf(1000, { wallMs, elapsedMs: 999 }));
+  assert.equal(expiryCutoffOf(1000, { wallMs, elapsedMs: 1000 }), 10_000n);
+  assert.isUndefined(expiryCutoffOf(2000, { wallMs, elapsedMs: 1999 }));
 
   // 稼働中に書いた行の期限は、パーティションの終了時刻から保持期間だけ経過した時点である。
   // パスには幅が入っていないため、幅はテーブルの partition spec の時間 transform から取る
   const boundary = requiredPartitionEnd("tables/debug/p/10000/000000.parquet");
   assert.equal(boundary, 3_610_000n);
   assert.equal(
-    expiryCutoffOf(retention, "debug", { wallMs: Number(boundary) - 1, elapsedMs: 1000 }),
+    expiryCutoffOf(1000, { wallMs: Number(boundary) - 1, elapsedMs: 1000 }),
     boundary - 1n,
   );
-  assert.equal(
-    expiryCutoffOf(retention, "debug", { wallMs: Number(boundary), elapsedMs: 1000 }),
-    boundary,
-  );
+  assert.equal(expiryCutoffOf(1000, { wallMs: Number(boundary), elapsedMs: 1000 }), boundary);
   // 期限の判定に使えないパスは例外にせず、対象外にする
   assert.isUndefined(
     partitionEndOf({ relativePath: "tables/debug/not-a-segment.parquet" }, specOf),

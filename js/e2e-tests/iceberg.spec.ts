@@ -456,10 +456,7 @@ test("Iceberg の仮想 FS 読み取りを一通り検証する", async ({ page,
   assertSucceeded(configDefaults);
   // 既定ではデータを 30 日保持する
   assert.deepEqual(configDefaults.details["defaultExpiration"], { maxAgeMs: 30 * 24 * 3_600_000 });
-  assert.deepEqual(configDefaults.details["customExpiration"], {
-    maxAgeMs: 86_400_000,
-    tableMaxAgeMs: { events: 7_200_000 },
-  });
+  assert.deepEqual(configDefaults.details["customExpiration"], { maxAgeMs: 86_400_000 });
 
   const restartReclaim = scenarioOf(results, "restart_pending_reclaim");
   assertSucceeded(restartReclaim);
@@ -1139,18 +1136,29 @@ test("Iceberg の仮想 FS 読み取りを一通り検証する", async ({ page,
   if (!isRecord(unitErrors)) {
     assert.fail("retention_partition_unit の errors が対応表ではない");
   }
-  for (const key of ["default", "hour", "day", "json"]) {
+  for (const key of ["default", "hour", "day", "json", "jsonTable"]) {
     assert.match(
       String(unitErrors[key]),
       /retention is shorter than the partition unit/u,
       `保持期間の検証が効いていない: key=${key}, error=${String(unitErrors[key])}`,
     );
   }
+  assert.match(String(unitErrors["limit"]), /at most retention\.maxAgeMs/u);
+  assert.match(String(unitErrors["snapshot"]), /snapshot of this store is open/u);
   assert.equal(retentionUnit.details["boundaryError"], "");
   assert.match(
     String(retentionUnit.details["alterError"]),
     /retention is shorter than the partition unit/u,
   );
+
+  // 解除したテーブルのデータは残り、期間を短くした JSON テーブルだけが期限切れになる
+  const tableRetention = scenarioOf(results, "table_retention");
+  assertSucceeded(tableRetention);
+  assert.match(String(tableRetention.details["schemaError"]), /schema does not match/u);
+  assert.match(String(tableRetention.details["limitError"]), /at most retention\.maxAgeMs/u);
+  assert.equal(tableRetention.details["candidates"], 1);
+  assert.equal(tableRetention.details["events"], 1);
+  assert.equal(tableRetention.details["logs"], 0);
 
   const nullPartition = scenarioOf(results, "null_partition");
   assertSucceeded(nullPartition);

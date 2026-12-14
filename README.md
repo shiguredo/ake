@@ -145,19 +145,24 @@ events.appendJson('{"time":"2026-12-01T09:00:00Z","message":"hello"}');
 
 データの保持期間は既定で 30 日です。期限を過ぎたデータは自動で削除します。
 
-保持期間はテーブルごとに変更できます。次の例では、ストア全体で 7 日、デバッグ用のログだけ 1 日保持します。
+次の例では、デバッグ用のログを 1 日、ほかのデータを 7 日保持します。
 
 ```typescript
 import { Store } from "@shiguredo/ake";
 
 const store = await Store.open({
   directory: "ake",
-  retention: {
-    maxAgeMs: 7 * 24 * 3_600_000,
-    tableMaxAgeMs: { debug_logs: 24 * 3_600_000 },
-  },
+  retention: { maxAgeMs: 7 * 24 * 3_600_000 },
 });
+
+await store.openTable(
+  "debug_logs",
+  { message: "string" },
+  { retention: { maxAgeMs: 24 * 3_600_000 } },
+);
 ```
+
+テーブルごとの保持期間はカタログに保存されます。ストア全体の保持期間は保存されないため、次回も 7 日にするには再指定が必要です。
 
 保持期間は、書き込みを受け付けた区間 (パーティション) の終わりから数えます。既定では 1 時間ごとに区切るため、10:15 と 10:55 の書き込みはどちらも 11:00 から数えます。
 

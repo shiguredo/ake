@@ -563,6 +563,36 @@ export class IcebergCatalog {
     }
   }
 
+  /** まだ一度も公開していないテーブルも含め、個別に指定した保持期間を読む */
+  async loadTableRetention(): Promise<Map<string, number>> {
+    const transaction = this.#database.transaction("configuration", "readonly");
+    const request = transaction.objectStore("configuration").get("tableRetention");
+    const value: unknown = await requestResult(request);
+    await transactionDone(transaction);
+    if (value === undefined) {
+      return new Map();
+    }
+    // 壊れた設定を無視してストア全体の期間に戻すと、データを早く消すおそれがある
+    if (!(value instanceof Map)) {
+      throw new TypeError("invalid table retention in iceberg catalog");
+    }
+    for (const [table, age] of value) {
+      if (typeof table !== "string" || !Number.isSafeInteger(age) || age < 1) {
+        throw new TypeError("invalid table retention in iceberg catalog");
+      }
+    }
+    return value;
+  }
+
+  /** 呼び出し側は読み込みから保存までカタログの書き込みロックを保持する */
+  async saveTableRetention(ages: ReadonlyMap<string, number>): Promise<void> {
+    const transaction = this.#database.transaction("configuration", "readwrite", {
+      durability: "strict",
+    });
+    transaction.objectStore("configuration").put(ages, "tableRetention");
+    await transactionDone(transaction);
+  }
+
   /**
    * テーブルのスナップショットを公開する
    *

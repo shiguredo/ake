@@ -3703,14 +3703,12 @@ async function dataRetentionScenario(): Promise<Record<string, unknown>> {
   const maxAgeMs = hourMs;
   const options = {
     directory,
-    retention: { tableMaxAgeMs: { [BASIC_TABLE]: maxAgeMs } },
     // 直前の版を残す設定でも、期限切れのデータを含む版は外れる
     snapshotRetention: { minCount: 2 },
     unsupportedOptions: { backgroundTaskIntervalMs: 50 },
     compaction: { automatic: false },
   };
-  // 既定の保持期間で 3 時間前のデータを書き、開き直して保持期間を 1 時間に短くしたときの
-  // 猶予を確かめる。期間を変更しなかったテーブルのデータは残る
+  // 3 時間前のデータを書き、再起動後も片方のテーブルだけ 1 時間の猶予で期限切れにする
   const seed = await openIcebergStoreInternal(
     { directory, compaction: options.compaction },
     {
@@ -3719,7 +3717,7 @@ async function dataRetentionScenario(): Promise<Record<string, unknown>> {
     },
   );
   try {
-    const expired = await seed.openTable(BASIC_TABLE, BASIC_SCHEMA);
+    const expired = await seed.openTable(BASIC_TABLE, BASIC_SCHEMA, { retention: { maxAgeMs } });
     const retained = await seed.openTable(METRICS_TABLE, METRICS_SCHEMA);
     expired.append({ id: 1, value: 10, name: "expired" });
     retained.append({ label: "retained", amount: 20n });
@@ -3768,9 +3766,9 @@ async function dataRetentionScenario(): Promise<Record<string, unknown>> {
 
     await store.close();
     // 保持期間を既定の 30 日に戻しても、既に削除した行は復活しない。
-    const reopened = await openTestStore({ ...options, retention: {} });
+    const reopened = await openTestStore(options);
     try {
-      const table = await reopened.openTable(BASIC_TABLE, BASIC_SCHEMA);
+      const table = await reopened.openTable(BASIC_TABLE, BASIC_SCHEMA, { retention: {} });
       table.append({ id: 2, value: 42, name: "new" });
       await reopened.commit();
       const afterRestart = await reopened.snapshot();
@@ -4065,10 +4063,11 @@ async function configDefaultsScenario(): Promise<Record<string, unknown>> {
   const customDirectory = newDirectory("config-custom");
   const customStore = await PublicStore.open({
     directory: customDirectory,
-    retention: { maxAgeMs: 86_400_000, tableMaxAgeMs: { events: 7_200_000 } },
+    retention: { maxAgeMs: 86_400_000 },
   });
   let customExpiration: unknown;
   try {
+    await customStore.openTable(BASIC_TABLE, BASIC_SCHEMA, { retention: { maxAgeMs: 7_200_000 } });
     customExpiration = customStore.retention;
   } finally {
     await customStore.close();
@@ -5471,13 +5470,12 @@ async function emptySchemaEvolutionScenario(): Promise<Record<string, unknown>> 
   }
   const store = await openTestStore({
     directory,
-    retention: { tableMaxAgeMs: { [BASIC_TABLE]: hourMs } },
     autoCommit: false,
     compaction: { automatic: false },
     snapshotRetention: false,
   });
   try {
-    await store.openTable(BASIC_TABLE, BASIC_SCHEMA);
+    await store.openTable(BASIC_TABLE, BASIC_SCHEMA, { retention: { maxAgeMs: hourMs } });
     // 起動後の猶予を過ぎさせ、コミットで期限切れのデータを最新の版から外す
     await storeInternalOperations(store).advanceClock(hourMs);
     await store.commit();
@@ -5569,13 +5567,12 @@ async function unpublishedSchemaEvolutionScenario(): Promise<Record<string, unkn
   }
   const store = await openTestStore({
     directory,
-    retention: { tableMaxAgeMs: { [BASIC_TABLE]: hourMs } },
     autoCommit: false,
     compaction: { automatic: false },
     snapshotRetention: { minCount: 5 },
   });
   try {
-    await store.openTable(BASIC_TABLE, BASIC_SCHEMA);
+    await store.openTable(BASIC_TABLE, BASIC_SCHEMA, { retention: { maxAgeMs: hourMs } });
     // 起動後の猶予を過ぎさせ、コミットで期限切れのデータを最新の版から外す
     await storeInternalOperations(store).advanceClock(hourMs);
     await store.commit();
@@ -6051,27 +6048,91 @@ async function retentionPartitionUnitScenario(): Promise<Record<string, unknown>
     await IcebergStore.destroy(shortDirectory);
   }
 
-  // 保持期間が時間単位と同じなら、hour のテーブルも JSON テーブルも作れる
+  // テーブルの保持期間が時間単位と同じなら登録できる
   const boundaryDirectory = newDirectory("retention-boundary");
   let boundaryError = "";
   let alterError = "";
   const boundaryStore = await openTestStore({
     directory: boundaryDirectory,
-    retention: { maxAgeMs: 3_600_000 },
+    retention: { maxAgeMs: 86_400_000 },
     autoCommit: false,
     compaction: { automatic: false },
   });
   try {
     boundaryError = await errorOfOperation(() =>
-      boundaryStore.openTable(BASIC_TABLE, BASIC_SCHEMA),
+      boundaryStore.openTable(BASIC_TABLE, BASIC_SCHEMA, { retention: { maxAgeMs: 3_600_000 } }),
     );
-    // パーティションを day へ変える操作も、保持期間の検証を通す
+    errors["jsonTable"] = await errorOfOperation(() =>
+      boundaryStore.openJsonTable(JSON_TABLE, JSON_SCHEMA, { retention: { maxAgeMs: 3_599_999 } }),
+    );
+    errors["limit"] = await errorOfOperation(() =>
+      boundaryStore.openTable(BASIC_TABLE, BASIC_SCHEMA, { retention: { maxAgeMs: 86_400_001 } }),
+    );
+    // 上限を超えた再指定が失敗しても、保存済みの 1 時間でパーティションの変更を検証する
     alterError = await errorOfOperation(() => boundaryStore.alterPartition(BASIC_TABLE, "day"));
+    // 読み取り中は保存済みの設定で開けるが、変更では自分のロックを待たずに失敗する
+    await boundaryStore.withSnapshot(async () => {
+      await boundaryStore.openTable(BASIC_TABLE, BASIC_SCHEMA);
+      errors["snapshot"] = await errorOfOperation(() =>
+        boundaryStore.openTable(BASIC_TABLE, BASIC_SCHEMA, { retention: {} }),
+      );
+    });
   } finally {
     await boundaryStore.close();
     await IcebergStore.destroy(boundaryDirectory);
   }
   return { errors, boundaryError, alterError };
+}
+
+/** テーブルを開き直さなくても、保存した保持期間で起動時の候補と期限切れを判定する */
+async function tableRetentionScenario(): Promise<Record<string, unknown>> {
+  const directory = newDirectory("table-retention");
+  const hour = 3_600_000;
+  const options = { directory, autoCommit: false, compaction: { automatic: false } };
+  const seed = await openTestStore({ ...options, initialWallOffsetMs: -4 * hour });
+  let schemaError: string;
+  try {
+    const events = await seed.openTable(BASIC_TABLE, BASIC_SCHEMA, {
+      retention: { maxAgeMs: hour },
+    });
+    const logs = await seed.openJsonTable(JSON_TABLE, JSON_SCHEMA, {
+      retention: { maxAgeMs: 24 * hour },
+    });
+    events.append({ id: 1, value: 10, name: "retained" });
+    logs.appendJson('{"time":"2026-12-01T00:00:00Z","status":200}');
+    await seed.commit();
+    // 追記せずに片方は解除、もう片方は 2 時間に変更する
+    await seed.openTable(BASIC_TABLE, BASIC_SCHEMA, { retention: {} });
+    await seed.openJsonTable(JSON_TABLE, JSON_SCHEMA, { retention: { maxAgeMs: 2 * hour } });
+    // 登録に失敗しても、直前の設定を消さない
+    schemaError = await errorOfOperation(() =>
+      seed.openJsonTable(JSON_TABLE, JSON_MISMATCH_SCHEMA, { retention: {} }),
+    );
+  } finally {
+    await seed.close();
+  }
+  // 保存済みの期間を、新しい上限に合わせて勝手に短縮しない
+  const limitError = await errorOfOperation(async () => {
+    const store = await openTestStore({ ...options, retention: { maxAgeMs: hour } });
+    await store.close();
+  });
+  const reopened = await openTestStore({ ...options, retention: { maxAgeMs: 24 * hour } });
+  try {
+    await storeInternalOperations(reopened).advanceClock(2 * hour);
+    await reopened.commit();
+    await reopened.openTable(BASIC_TABLE, BASIC_SCHEMA);
+    await reopened.openJsonTable(JSON_TABLE, JSON_SCHEMA);
+    return await reopened.withSnapshot(({ records }) => ({
+      schemaError,
+      limitError,
+      candidates: reopened.startupExpiryCandidates.segments,
+      events: records.get(BASIC_TABLE)?.dataFiles.length,
+      logs: records.get(JSON_TABLE)?.dataFiles.length,
+    }));
+  } finally {
+    await reopened.close();
+    await IcebergStore.destroy(directory);
+  }
 }
 
 /** 処理を実行し、失敗した場合はエラーメッセージを返す。成功した場合は空文字列 */
@@ -6146,6 +6207,7 @@ const SCENARIOS: readonly {
   { name: "committed_table_kind_mismatch", run: committedTableKindMismatchScenario },
   { name: "store_table_kind_mismatch", run: storeTableKindMismatchScenario },
   { name: "retention_partition_unit", run: retentionPartitionUnitScenario },
+  { name: "table_retention", run: tableRetentionScenario },
   { name: "large_events", run: largeEventsScenario },
   { name: "large_random", run: largeRandomScenario },
 ];

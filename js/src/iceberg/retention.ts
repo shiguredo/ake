@@ -7,10 +7,9 @@
 
 import type { MaintenanceClock } from "../messages.ts";
 import { isTimeTransformName } from "../partition.ts";
-import { normalizeRetention } from "../retention.ts";
-import type { RetentionOptions } from "../retention.ts";
 import type { PartitionDefinition } from "../schema.ts";
 import { parseSealedSegmentPath } from "../segment_path.ts";
+import { RetentionShorterThanPartitionUnitError } from "./errors.ts";
 
 /** 新しい版のメタデータとカタログの更新に使う、同じ時点の保持判定 */
 export interface SnapshotHistory<Version> {
@@ -97,37 +96,77 @@ const MINIMUM_MONTH_MS = 28 * DAY_MS;
 /** データの保持期間の既定値 (30 日) */
 const DEFAULT_DATA_MAX_AGE_MS = 30 * DAY_MS;
 
-/** ストア全体の保持期間を補った設定 */
-export interface NormalizedRetentionOptions extends RetentionOptions {
+/** ストア全体またはテーブルごとのデータの保持期間 */
+export interface RetentionOptions {
+  /** パーティションの終了時刻からデータを残す期間 (ミリ秒) */
+  readonly maxAgeMs?: number;
+}
+
+/** ストア全体の保持期間。明示した場合だけテーブルごとの上限になる */
+export interface NormalizedRetentionOptions {
   readonly maxAgeMs: number;
+  readonly explicit: boolean;
 }
 
-/** テーブルごとの上限は全体の期間を明示したときだけ適用するため、検証後に既定値を補う */
-export function normalizeIcebergRetention(
-  retention: RetentionOptions | undefined,
-): NormalizedRetentionOptions {
-  // 低レベルのエンジンと違い、公開ストアではリテンションを無効にできない
-  if (typeof retention === "boolean") {
-    throw new TypeError("invalid retention: expected an object, actual=boolean");
+/** 設定名の間違いを、既定値の指定やテーブルの設定の解除とみなさない */
+function maxAgeMsOf(retention: RetentionOptions): number | undefined {
+  if (typeof retention !== "object" || retention === null || Array.isArray(retention)) {
+    throw new TypeError("invalid retention: expected an object");
   }
-  return { maxAgeMs: DEFAULT_DATA_MAX_AGE_MS, ...normalizeRetention(retention) };
+  for (const key of Object.keys(retention)) {
+    if (key !== "maxAgeMs") {
+      throw new TypeError(`unknown option: retention.${key}`);
+    }
+  }
+  const { maxAgeMs } = retention;
+  if (maxAgeMs !== undefined && (!Number.isSafeInteger(maxAgeMs) || maxAgeMs < 1)) {
+    throw new RangeError(
+      `invalid retention.maxAgeMs: expected a positive safe integer, actual=${maxAgeMs}`,
+    );
+  }
+  return maxAgeMs;
 }
 
-/** 対象テーブルの保持期間を返す。オブジェクトの継承プロパティは設定として扱わない */
-export function retentionAgeOf(retention: RetentionOptions, table: string): number {
-  const perTable = retention.tableMaxAgeMs;
-  const age =
-    perTable !== undefined && Object.hasOwn(perTable, table) ? perTable[table] : undefined;
-  return age ?? retention.maxAgeMs ?? DEFAULT_DATA_MAX_AGE_MS;
+/** ストア全体の保持期間を省略した場合は 30 日にする */
+export function normalizeIcebergRetention(
+  retention: RetentionOptions = {},
+): NormalizedRetentionOptions {
+  const maxAgeMs = maxAgeMsOf(retention);
+  return { maxAgeMs: maxAgeMs ?? DEFAULT_DATA_MAX_AGE_MS, explicit: maxAgeMs !== undefined };
+}
+
+/** 省略時は保存済みの期間を維持する。空の設定なら個別指定を解除する */
+export function tableMaxAgeMsOf(
+  store: NormalizedRetentionOptions,
+  table: string,
+  saved: number | undefined,
+  retention?: RetentionOptions,
+): number | undefined {
+  const age = retention === undefined ? saved : maxAgeMsOf(retention);
+  if (store.explicit && age !== undefined && age > store.maxAgeMs) {
+    throw new RangeError(
+      `invalid table retention: expected at most retention.maxAgeMs (${store.maxAgeMs}), table=${table}, actual=${age}`,
+    );
+  }
+  return age;
+}
+
+/** 過去の spec も含め、保持期間が時間 transform のウィンドウの幅以上であることを確かめる */
+export function ensureRetentionCovers(
+  table: string,
+  specs: readonly (readonly PartitionDefinition[])[],
+  age: number,
+): void {
+  for (const spec of specs) {
+    const unitMs = minimumWindowMsOf(timeTransformOf(spec));
+    if (unitMs !== undefined && age < unitMs) {
+      throw new RetentionShorterThanPartitionUnitError(table, age, unitMs);
+    }
+  }
 }
 
 /** 保持期間の猶予が過ぎたテーブルについて、期限切れとなるパーティションの終了時刻の上限を返す */
-export function expiryCutoffOf(
-  retention: RetentionOptions,
-  table: string,
-  clock: MaintenanceClock,
-): bigint | undefined {
-  const age = retentionAgeOf(retention, table);
+export function expiryCutoffOf(age: number, clock: MaintenanceClock): bigint | undefined {
   // 実時刻が進んだ状態で再起動してもすぐにデータを失わないよう、テーブルごとに猶予を置く。
   return clock.elapsedMs < age
     ? undefined

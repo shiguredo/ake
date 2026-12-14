@@ -31,7 +31,6 @@ import {
   validatePartition,
 } from "../partition.ts";
 import type { PartitionHistory } from "../partition.ts";
-import type { RetentionOptions } from "../retention.ts";
 import { defaultsOf, fieldsOf, hasDefaultValue, mergeDefaults } from "../schema.ts";
 import type {
   ColumnDefaults,
@@ -72,7 +71,6 @@ import { buildCompactionDeletionVectors } from "./compact.ts";
 import { scanForDeletions, writeDeletionVectors } from "./delete.ts";
 import {
   PartitionSpecMismatchError,
-  RetentionShorterThanPartitionUnitError,
   SchemaMismatchError,
   SnapshotAtNotFoundError,
   SnapshotOpenError,
@@ -101,18 +99,17 @@ import {
   readTableRows,
 } from "./read.ts";
 import {
+  ensureRetentionCovers,
   expiryCutoffOf,
-  minimumWindowMsOf,
   normalizeIcebergRetention,
   partitionEndOf,
   partitionPreviousSnapshots,
   partitionSnapshotsByData,
-  retentionAgeOf,
   snapshotAtTime,
   specPartitionEndOf,
-  timeTransformOf,
+  tableMaxAgeMsOf,
 } from "./retention.ts";
-import type { NormalizedRetentionOptions, SnapshotHistory } from "./retention.ts";
+import type { NormalizedRetentionOptions, RetentionOptions, SnapshotHistory } from "./retention.ts";
 import { hasSamePartitionRange, isInputOf, rangesOverlap } from "./segments.ts";
 
 /**
@@ -128,8 +125,8 @@ export interface IcebergStoreOptions extends Omit<StoreOptions, "retention"> {
    * データの保持期間
    *
    * 時間 transform のパーティションの終了時刻から `maxAgeMs` が経過したデータを、
-   * 最新版から外し、そのデータを含む過去版も失効させる。`tableMaxAgeMs` で
-   * テーブルごとに変えられる。既定は 30 日。
+   * 最新版から外し、そのデータを含む過去版も失効させる。既定は 30 日。
+   * 明示した場合はテーブルごとの保持期間の上限になる。
    */
   readonly retention?: RetentionOptions;
   /**
@@ -650,10 +647,9 @@ export class IcebergStore {
   readonly #retention: NormalizedRetentionOptions;
   /** 期限切れに見えるが、エンジンの起動時はまだ削除しないデータ */
   readonly startupExpiryCandidates: StartupExpiryCandidates;
-  /** 既定値を補ったデータの保持設定 */
-  get retention(): NormalizedRetentionOptions {
-    // 呼び出し側からテーブルごとの設定を書き換えられないようにする
-    return structuredClone(this.#retention);
+  /** 既定値を補ったストア全体の保持設定 */
+  get retention(): Required<RetentionOptions> {
+    return { maxAgeMs: this.#retention.maxAgeMs };
   }
   /** 既定値を補ったサポート対象外の設定 */
   get unsupportedOptions(): Required<UnsupportedOptions> {
@@ -778,6 +774,11 @@ export class IcebergStore {
     try {
       catalog = await IcebergCatalog.open(catalogName);
       await catalog.bindDirectory(options.directory);
+      // 保存済みの期間を上限に合わせて短縮すると、意図せずデータを消してしまう
+      const tableAges = await catalog.loadTableRetention();
+      for (const [table, age] of tableAges) {
+        tableMaxAgeMsOf(retention, table, age);
+      }
       await gcOrphanFiles(options.directory, catalog, catalogName);
       // エンジン自身の自動コンパクションは行わない。カタログを更新しない書き換えは、
       // カタログが参照するファイルを消すためである。Iceberg のカタログは、自動コミットの
@@ -815,7 +816,7 @@ export class IcebergStore {
         unsupportedOptions,
         snapshotRetention,
         retention,
-        await startupExpiryCandidatesOf(catalog, store, retention),
+        await startupExpiryCandidatesOf(catalog, store, retention.maxAgeMs, tableAges),
       );
       // テスト専用の時計の操作を、包んでいるストアのものとして使えるようにする。配布
       // エントリには含めない
@@ -852,11 +853,13 @@ export class IcebergStore {
    * 登録し直しても、commit 時に未公開のセグメントを新しいスキーマで書き直すための既定値は
    * 失われない。
    */
-  async openTable<SchemaType extends Schema>(
+  openTable<SchemaType extends Schema>(
     name: string,
     schema: SchemaType,
     options: {
       readonly defaults?: ColumnDefaults;
+      /** 保持期間をカタログに保存する。省略で維持し、空の設定でストア全体の期間に戻す */
+      readonly retention?: RetentionOptions;
       /**
        * パーティションの指定。省略した場合は受け付けた時刻の 1 時間ごとになる
        *
@@ -869,14 +872,25 @@ export class IcebergStore {
       readonly partition?: PartitionSpec;
     } = {},
   ) {
+    return this.#withTableRetention(name, options.retention, (age) =>
+      this.#openTable(name, schema, age, options.partition, options.defaults),
+    );
+  }
+
+  async #openTable<SchemaType extends Schema>(
+    name: string,
+    schema: SchemaType,
+    age: number,
+    partitionSpec?: PartitionSpec,
+    columnDefaults?: ColumnDefaults,
+  ) {
     const fields = fieldsOf(schema);
-    // 不正な指定は、カタログやストレージに触れる前に拒否する
-    const partition = normalizePartition(options.partition);
+    const partition = normalizePartition(partitionSpec);
     validatePartition(partition, fields);
     // 未公開のスキーマ変更がある間は、前に登録した既定値を引き継ぐ。省略した既定値で
     // 登録し直すと、commit 時の未公開セグメントの書き直しで NULL を許容しないカラムを
     // 埋められなくなる
-    const defaults = this.#defaultsWithPendingChange(name, defaultsOf(fields, options.defaults));
+    const defaults = this.#defaultsWithPendingChange(name, defaultsOf(fields, columnDefaults));
     // 同じ名前を別の種別のテーブルとして登録しようとしている場合は、カタログとの
     // スキーマの照合より先に、種別の不一致として拒否する。このタブの登録とカタログの
     // metadata.json のどちらが別の種別でも、スキーマを比べる前に分かる
@@ -893,9 +907,7 @@ export class IcebergStore {
     // カタログに履歴があれば、それをエンジンへ渡して、古い spec のデータファイルも
     // 作成時の spec のまま読めるようにする
     const partitions = await this.#partitionHistoryFor(name, partition, fields);
-    // エンジンは保持期間なしで起動しているため、保持期間と時間 transform の幅の比較は
-    // ここで行う。履歴のどの spec も、時間 transform のウィンドウの幅以上でなければならない
-    this.#ensureRetentionCovers(name, partitions.specs);
+    ensureRetentionCovers(name, partitions.specs, age);
     // 共有しているエンジンの既存の登録とスキーマが合わない場合、ワーカーはエンジンを
     // 変更せずに拒否する。末尾への追加でない場合と、NULL を許容しない追加カラムに既定値が
     // 無い場合である。このタブの登録もカタログのレコードも無い初回の登録でも起きるため、
@@ -936,14 +948,27 @@ export class IcebergStore {
    * 値 transform は、VARIANT の payload や型付きのカラムをパーティションのソースに
    * できないため受け付けない。
    *
-   * 保持期間を指定したストアでは、`partition` の時間 transform のウィンドウの幅が
-   * 保持期間以上でなければならない。時間単位が分かるのはテーブルの登録時であるため、
-   * 短い場合はここで [`RetentionShorterThanPartitionUnitError`] にする。
+   * 保持期間がパーティションの時間幅より短い場合は [`RetentionShorterThanPartitionUnitError`] にする。
    */
-  async openJsonTable(
+  openJsonTable(
     name: string,
     schema: JsonSchema,
-    options: { readonly partition?: PartitionSpec } = {},
+    options: {
+      readonly partition?: PartitionSpec;
+      /** 保持期間をカタログに保存する。省略で維持し、空の設定でストア全体の期間に戻す */
+      readonly retention?: RetentionOptions;
+    } = {},
+  ): Promise<JsonTable> {
+    return this.#withTableRetention(name, options.retention, (age) =>
+      this.#openJsonTable(name, schema, age, options.partition),
+    );
+  }
+
+  async #openJsonTable(
+    name: string,
+    schema: JsonSchema,
+    age: number,
+    partitionSpec?: PartitionSpec,
   ): Promise<JsonTable> {
     // 同じ名前を別の種別のテーブルとして登録しようとしている場合は、カタログとの
     // スキーマの照合より先に、種別の不一致として拒否する。このタブの登録とカタログの
@@ -952,7 +977,7 @@ export class IcebergStore {
     if (registered !== undefined && registered.kind !== "json") {
       throw new TableKindMismatchError(name);
     }
-    const partition = normalizePartition(options.partition);
+    const partition = normalizePartition(partitionSpec);
     if (!isSingleTimePartition(partition)) {
       throw new RangeError(
         `value partition is not supported for json tables: partition=${JSON.stringify(partition)}`,
@@ -981,8 +1006,7 @@ export class IcebergStore {
     if (partitions.specs.length !== 1) {
       throw new PartitionSpecMismatchError(name);
     }
-    // 履歴のどの spec も時間 transform だけであり、保持期間を適用できる必要がある
-    this.#ensureRetentionCovers(name, partitions.specs);
+    ensureRetentionCovers(name, partitions.specs, age);
     // 共有しているエンジンの既存の登録と JSON テーブルの定義が合わない場合も、
     // スキーマの不一致として伝える
     const table = await this.#store
@@ -1046,7 +1070,8 @@ export class IcebergStore {
       }
       validatePartition(current, fieldsOf(registered.schema));
       // 新しい spec の時間 transform でも、保持期間の幅を検証する
-      this.#ensureRetentionCovers(name, [current]);
+      const tableAges = await this.#catalog.loadTableRetention();
+      ensureRetentionCovers(name, [current], tableAges.get(name) ?? this.#retention.maxAgeMs);
       // 変更の前に履歴を照合し、別のタブがまだ公開していない spec がある場合は、
       // エンジンを変更せずに失敗させる
       await this.#ensureEnginePartitionHistory(name, registered.partitions);
@@ -1648,20 +1673,46 @@ export class IcebergStore {
     }
   }
 
-  /**
-   * テーブルのデータの保持期間が、spec の時間 transform のウィンドウの幅以上であることを
-   * 確かめる
-   *
-   * エンジンは有効期限なしで起動しているため、この比較はこのストアが行う。時間 transform の
-   * フィールドを持たない spec は、時間では期限切れにならないため対象外である。
-   */
-  #ensureRetentionCovers(name: string, specs: readonly (readonly PartitionDefinition[])[]): void {
-    const age = retentionAgeOf(this.#retention, name);
-    for (const spec of specs) {
-      const unitMs = minimumWindowMsOf(timeTransformOf(spec));
-      if (unitMs !== undefined && age < unitMs) {
-        throw new RetentionShorterThanPartitionUnitError(name, age, unitMs);
+  /** 期限切れの判定やパーティション変更と競合しないように、登録に成功したときだけ期間を保存する */
+  async #withTableRetention<Result>(
+    name: string,
+    retention: RetentionOptions | undefined,
+    open: (age: number) => Promise<Result>,
+  ): Promise<Result> {
+    // 省略時はカタログに書き込まない。スナップショットを開いたままでも利用できる
+    let release: (() => Promise<void>) | undefined;
+    if (retention !== undefined) {
+      release = await this.#withCatalogLockStep(() => {
+        if (hasOpenCatalogReadLock(this.#catalogLock)) {
+          throw new SnapshotOpenError("change table retention");
+        }
+        return acquireWriteLock(this.#catalogLock);
+      });
+    }
+    try {
+      const ages = await this.#catalog.loadTableRetention();
+      const saved = ages.get(name);
+      const age = tableMaxAgeMsOf(this.#retention, name, saved, retention);
+      const effectiveAge = age ?? this.#retention.maxAgeMs;
+      if (age === saved) {
+        return await open(effectiveAge);
       }
+      await this.#refreshPartitionHistory(name);
+      const table = await open(effectiveAge);
+      // 別のタブで変更してまだ公開していない spec も、共有エンジンの履歴には含まれる
+      if (this.#tables.get(name)?.kind === "scalar") {
+        const history = await this.#store.partitionSpecs(name);
+        ensureRetentionCovers(name, history.specs, effectiveAge);
+      }
+      if (age === undefined) {
+        ages.delete(name);
+      } else {
+        ages.set(name, age);
+      }
+      await this.#catalog.saveTableRetention(ages);
+      return table;
+    } finally {
+      await release?.();
     }
   }
 
@@ -2021,13 +2072,12 @@ export class IcebergStore {
 
   /** 期限切れパーティションを新しい Iceberg スナップショットから外す */
   async #expireData(): Promise<void> {
-    const retention = this.#retention;
+    // 別のタブで保存した期間も、まだ開いていないテーブルの期間も反映する
+    const ages = await this.#catalog.loadTableRetention();
+    const { maxAgeMs } = this.#retention;
     const clock = await this.#store.maintenanceClock();
     // どのテーブルも起動後の猶予を過ぎていなければ、ファイルやカタログを走査しない。
-    if (
-      clock.elapsedMs < retention.maxAgeMs &&
-      !Object.values(retention.tableMaxAgeMs ?? {}).some((age) => clock.elapsedMs >= age)
-    ) {
+    if (clock.elapsedMs < maxAgeMs && ![...ages.values()].some((age) => clock.elapsedMs >= age)) {
       return;
     }
     // パーティションの終了時刻は、テーブルの partition spec の時間 transform から決まる。
@@ -2052,7 +2102,7 @@ export class IcebergStore {
       for (const segment of snapshot.segments) {
         // 値 transform だけのパーティションは受け付けた時刻を持たないため期限切れにしない
         const deadline = isTimePartitionSegment(segment)
-          ? expiryCutoffOf(retention, segment.table, clock)
+          ? expiryCutoffOf(ages.get(segment.table) ?? maxAgeMs, clock)
           : undefined;
         const spec =
           deadline === undefined ? undefined : specOf(segment.table, segment.partitionSpecId);
@@ -2070,7 +2120,7 @@ export class IcebergStore {
 
     const publications: CatalogPublication[] = [];
     for (const [table, current] of currents) {
-      const deadline = expiryCutoffOf(retention, table, clock);
+      const deadline = expiryCutoffOf(ages.get(table) ?? maxAgeMs, clock);
       if (current !== undefined && deadline !== undefined) {
         const result = await this.#expireTableFiles(
           table,
@@ -3275,7 +3325,8 @@ function rewrittenFilesOf(
 async function startupExpiryCandidatesOf(
   catalog: IcebergCatalog,
   store: Store,
-  retention: NormalizedRetentionOptions,
+  maxAgeMs: number,
+  tableAges: ReadonlyMap<string, number>,
 ): Promise<StartupExpiryCandidates> {
   const { wallMs } = await store.maintenanceClock();
   const bootWall = BigInt(wallMs);
@@ -3283,7 +3334,7 @@ async function startupExpiryCandidatesOf(
   let segments = 0;
   let bytes = 0n;
   for (const table of await catalog.listTables()) {
-    const age = retentionAgeOf(retention, table);
+    const age = tableAges.get(table) ?? maxAgeMs;
     const record = await catalog.load(table);
     if (record !== undefined) {
       // パーティションの終了時刻は、カタログに記録した spec の履歴から決める

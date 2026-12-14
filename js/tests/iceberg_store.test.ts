@@ -2,7 +2,7 @@
 
 import { assert, test } from "vite-plus/test";
 
-import { expiryCutoffOf, normalizeIcebergRetention } from "../src/iceberg/retention.ts";
+import { normalizeIcebergRetention, tableMaxAgeMsOf } from "../src/iceberg/retention.ts";
 import { normalizeSnapshotRetention, normalizeUnsupportedOptions } from "../src/iceberg/store.ts";
 import { Store } from "../src/index.ts";
 
@@ -16,24 +16,46 @@ async function rejectionOf(options: Parameters<typeof Store.open>[0]): Promise<u
   return undefined;
 }
 
-test("保持期間を指定しなかったテーブルにも 30 日の期限がある", () => {
+test("ストアの既定の保持期間は 30 日で、明示したときだけテーブルの上限になる", () => {
   const dayMs = 86_400_000;
   const maxAgeMs = 30 * dayMs;
-  // 別のタブで同じ設定と判定できるよう、省略、空の設定、30 日の明示は同じ形になる
-  for (const options of [undefined, {}, { maxAgeMs }]) {
-    assert.deepEqual(normalizeIcebergRetention(options), { maxAgeMs });
+  const archive = { maxAgeMs: 60 * dayMs };
+  for (const options of [undefined, {}]) {
+    const store = normalizeIcebergRetention(options);
+    assert.equal(store.maxAgeMs, maxAgeMs);
+    assert.equal(tableMaxAgeMsOf(store, "archive", undefined, archive), archive.maxAgeMs);
   }
-
-  // 全体の期間を明示しない場合は、特定のテーブルだけ 30 日より長くできる
-  const tableMaxAgeMs = { archive: 60 * dayMs };
-  const retention = normalizeIcebergRetention({ tableMaxAgeMs });
-  assert.deepEqual(retention, { maxAgeMs, tableMaxAgeMs });
-  const clock = { wallMs: 10_000, elapsedMs: maxAgeMs };
-  assert.equal(expiryCutoffOf(retention, "events", clock), 10_000n);
-  assert.isUndefined(expiryCutoffOf(retention, "archive", clock));
+  const store = normalizeIcebergRetention({ maxAgeMs });
+  // 新しい指定だけでなく、保存済みの値も上限と照合する
+  assert.equal(tableMaxAgeMsOf(store, "archive", undefined, { maxAgeMs }), maxAgeMs);
   assert.throws(() => {
-    normalizeIcebergRetention({ maxAgeMs, tableMaxAgeMs });
+    tableMaxAgeMsOf(store, "archive", undefined, archive);
   }, RangeError);
+  assert.throws(() => {
+    tableMaxAgeMsOf(store, "archive", archive.maxAgeMs);
+  }, RangeError);
+});
+
+test("テーブルの保持期間は省略で維持し、再指定で更新し、空の設定で解除する", () => {
+  const store = normalizeIcebergRetention();
+  const hour = 3_600_000;
+  assert.equal(tableMaxAgeMsOf(store, "events", hour), hour);
+  assert.equal(tableMaxAgeMsOf(store, "events", hour, { maxAgeMs: 2 * hour }), 2 * hour);
+  assert.isUndefined(tableMaxAgeMsOf(store, "events", hour, {}));
+  // 不正な値を設定の解除とみなさない
+  for (const maxAgeMs of [0, -1, 1.5, Number.NaN, Number.MAX_SAFE_INTEGER + 1]) {
+    assert.throws(() => {
+      tableMaxAgeMsOf(store, "events", hour, { maxAgeMs });
+    }, RangeError);
+  }
+  assert.throws(() => {
+    // @ts-expect-error テーブル単位でも保持を無効にできない
+    tableMaxAgeMsOf(store, "events", hour, false);
+  }, TypeError);
+  assert.throws(() => {
+    // @ts-expect-error 設定名の間違いで保存済みの期間を消さない
+    tableMaxAgeMsOf(store, "events", hour, { maxAge: hour });
+  }, TypeError);
 });
 
 test("データの保持期間は無効にできない", async () => {
@@ -50,14 +72,16 @@ test("データの有効期限が正の安全な整数でなければ Iceberg �
   const rejection = await rejectionOf({ directory: "ake", retention: { maxAgeMs: 0 } });
   assert.ok(rejection instanceof RangeError, `RangeError ではない: ${String(rejection)}`);
   assert.match(rejection.message, /retention\.maxAgeMs/u, "不正な設定名が示されていない");
+});
 
-  // テーブルごとの値も同じく検証する。オブジェクトの継承プロパティは設定として扱わない
-  const tableRejection = await rejectionOf({
+test("ストアを開くときにはテーブルごとの保持期間を指定できない", async () => {
+  const error = await rejectionOf({
     directory: "ake",
-    retention: { tableMaxAgeMs: { events: -1 } },
+    // @ts-expect-error テーブルごとの設定はテーブルを開くときに渡す
+    retention: { tableMaxAgeMs: { events: 3_600_000 } },
   });
-  assert.ok(tableRejection instanceof RangeError, `RangeError ではない: ${String(tableRejection)}`);
-  assert.match(tableRejection.message, /retention\.tableMaxAgeMs\.events/u);
+  assert.ok(error instanceof TypeError, `TypeError ではない: ${String(error)}`);
+  assert.match(error.message, /retention\.tableMaxAgeMs/u);
 });
 
 test("公開 API では過去版の保持も読み取りも指定できない", async () => {
