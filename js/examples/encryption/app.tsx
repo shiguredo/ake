@@ -1,4 +1,5 @@
-// 独立したサンプルページ。鍵は操作ごとに取得する。画面の状態には保持しない。
+// 独立したサンプルページ。鍵は初回だけパスキーで取得し、メモリに保持して使い回す。
+// ページを読み込み直すか、ロックすると破棄する。
 
 import { signal } from "@preact/signals";
 import { Store } from "@shiguredo/ake";
@@ -13,9 +14,9 @@ import {
   PrfUnavailableError,
   registerBackup,
   registerPasskey,
+  lockPasskey,
   requestPasskeyDeletion,
-  withBackup,
-  withPasskey,
+  withUnlockedKey,
 } from "./passkey.ts";
 
 const REGISTRATION = `${DIRECTORY}:passkey`;
@@ -29,6 +30,7 @@ const useBackup = signal(false);
 const result = signal<Results | undefined>();
 const collecting = signal(false);
 const collectedRows = signal(0);
+const unlocked = signal(false);
 let stopCollection: (() => void) | undefined;
 const status = signal("");
 const supported =
@@ -59,6 +61,30 @@ function refreshRegistration(): void {
 }
 
 type Action = "register" | "backup" | "read" | "reset";
+
+/**
+ * 本人確認を済ませた鍵で処理する。まだ本人確認をしていなければ、ここでパスキーの
+ * 本人確認を行い、得た鍵をページを閉じるまで使い回す。
+ */
+async function withKey<Result>(
+  kind: "passkey" | "backup",
+  credential: string,
+  operation: (key: Uint8Array<ArrayBuffer>) => Promise<Result>,
+): Promise<Result> {
+  if (!unlocked.value) {
+    status.value = "登録したパスキーで本人確認をしてください。";
+  }
+  const value = await withUnlockedKey(kind, credential, operation);
+  unlocked.value = true;
+  return value;
+}
+
+/** 本人確認を済ませた鍵を破棄する */
+function lockUnlockedKey(): void {
+  lockPasskey();
+  unlocked.value = false;
+  status.value = "鍵を破棄しました。次の操作で本人確認を行います。";
+}
 
 /**
  * 別のタブで登録、書き込み、初期化のいずれかを実行中なら、順番待ちせずに戻る。
@@ -101,6 +127,8 @@ async function run(action: Action): Promise<void> {
         failure = "初期化に失敗しました。別のタブを閉じて再度お試しください。";
         // データを削除できなかった場合に、復号に必要な登録情報やパスキーを失わないようにする。
         await Store.destroy(DIRECTORY);
+        lockPasskey();
+        unlocked.value = false;
         if (credentials.length === 0) {
           status.value = "このサンプルの保存データを削除しました。";
           return;
@@ -126,9 +154,8 @@ async function run(action: Action): Promise<void> {
           failure = "パスキーの登録に失敗しました。";
           created = await registerPasskey();
         } else if (action === "backup" && saved !== undefined) {
-          status.value = "元のパスキーで本人確認をしてください。";
           failure = "予備の登録に失敗しました。元のパスキーと登録情報を確認してください。";
-          created = await withPasskey(saved, async (key) => {
+          created = await withKey("passkey", saved, async (key) => {
             // 登録情報が破損している場合、保存済みのデータと合わない鍵を予備に登録しない。
             const store = await openEventStore(key);
             await store.close();
@@ -157,12 +184,10 @@ async function run(action: Action): Promise<void> {
       if (selected === undefined) {
         return;
       }
-      status.value = "登録したパスキーで本人確認をしてください。";
       failure = useBackup.value
         ? "復号に失敗しました。予備のパスキーと登録情報を確認してください。"
         : "本人確認に失敗しました。登録したパスキーを使用してください。";
-      const withKey = useBackup.value ? withBackup : withPasskey;
-      result.value = await withKey(selected, (key) => {
+      result.value = await withKey(useBackup.value ? "backup" : "passkey", selected, (key) => {
         status.value = "保存済みのデータを集計しています…";
         failure =
           "集計に失敗しました。パスキーと、Iceberg 拡張を取得できるネットワーク環境を確認してください。";
@@ -224,12 +249,10 @@ async function startCollect(): Promise<void> {
       if (selected === undefined) {
         return;
       }
-      status.value = "登録したパスキーで本人確認をしてください。";
       failure = useBackup.value
         ? "復号に失敗しました。予備のパスキーと登録情報を確認してください。"
         : "本人確認に失敗しました。登録したパスキーを使用してください。";
-      const withKey = useBackup.value ? withBackup : withPasskey;
-      await withKey(selected, async (key) => {
+      await withKey(useBackup.value ? "backup" : "passkey", selected, async (key) => {
         status.value = "WebRTC の統計情報を収集しています…";
         const stopped = Promise.withResolvers<void>();
         stopCollection = () => {
@@ -362,12 +385,33 @@ function EncryptionApp(): JSX.Element {
         <h2 class="font-semibold">1. パスキーを登録</h2>
         <p class="my-2 text-sm text-slate-600">
           PRF 対応のブラウザと認証器が必要です。資格情報 ID とソルトをこのブラウザに保存します。32
-          バイトの暗号鍵は操作のたびに取得し、平文では保存しません。
+          バイトの暗号鍵は平文では保存しません。
         </p>
         {registered ? (
-          <p class="text-sm font-medium">
-            {registration.value === undefined ? BACKUP_NAME : PASSKEY_NAME} を登録済み
-          </p>
+          <div class="flex flex-wrap items-center gap-x-4 gap-y-2 text-sm">
+            <span class="font-medium">
+              {registration.value === undefined ? BACKUP_NAME : PASSKEY_NAME} を登録済み
+            </span>
+            {unlocked.value ? (
+              <>
+                <span class="text-slate-600">
+                  本人確認済み。ページを閉じるか、ロックするまで鍵を保持します。
+                </span>
+                <button
+                  type="button"
+                  class="rounded border border-slate-300 px-3 py-2 disabled:opacity-50"
+                  disabled={busy || collecting.value}
+                  onClick={() => {
+                    lockUnlockedKey();
+                  }}
+                >
+                  ロックする
+                </button>
+              </>
+            ) : (
+              <span class="text-slate-600">最初の操作で本人確認を行います。</span>
+            )}
+          </div>
         ) : (
           <button
             type="button"
@@ -382,8 +426,9 @@ function EncryptionApp(): JSX.Element {
       <section class="rounded-lg border border-slate-200 bg-white p-4 shadow-sm">
         <h2 class="font-semibold">2. WebRTC の統計情報を収集する</h2>
         <p class="my-2 text-sm text-slate-600">
-          「収集を始める」を押すと本人確認を行い、パスキーの鍵で暗号化したストアを開きます。ループバック接続の
-          WebRTC を作り、毎秒取得した統計情報を 1 統計 1 行として追記し続けます。
+          「収集を始める」を押すと、パスキーの鍵で暗号化したストアを開きます。ループバック接続の
+          WebRTC を作り、毎秒取得した統計情報を 1 統計 1 行として追記し続けます。本人確認は最初の 1
+          回だけで、ページを閉じるか、ロックするまで省けます。
         </p>
         <div class="flex flex-wrap gap-2">
           <button
@@ -500,6 +545,8 @@ if (supported) {
   refreshRegistration();
   globalThis.addEventListener("storage", (event) => {
     if (event.key === REGISTRATION || event.key === BACKUP || event.key === null) {
+      lockPasskey();
+      unlocked.value = false;
       refreshRegistration();
     }
   });

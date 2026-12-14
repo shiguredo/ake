@@ -1,7 +1,7 @@
 // サーバーでログインを検証する例ではない。WebAuthn の PRF をローカルの鍵の取得に使う。
 // 登録用の情報と PRF の出力は区別し、後者は平文では保存しない。
 
-import { withRecoveredKey, wrapDataKey } from "./recovery.ts";
+import { recoverDataKey, wrapDataKey } from "./recovery.ts";
 
 /**
  * WebAuthn Level 3 §10 の prf 拡張 (#prf-extension) の出力は 32 バイト。AES-256 の鍵に使う。
@@ -105,11 +105,8 @@ export async function requestPasskeyDeletion(registration: string): Promise<bool
   }
 }
 
-/** 登録したパスキーで本人確認を行い、処理の間だけ PRF の結果を使えるようにする。 */
-export async function withPasskey<Result>(
-  registration: string,
-  operation: (key: Uint8Array<ArrayBuffer>) => Promise<Result>,
-): Promise<Result> {
+/** 登録したパスキーで本人確認を行い、PRF の結果を 32 バイトの鍵として返す */
+async function deriveWithPasskey(registration: string): Promise<Uint8Array<ArrayBuffer>> {
   const saved = parseRegistration(registration);
   const id = Uint8Array.fromBase64(saved.id, { alphabet: "base64url" });
   const first = Uint8Array.fromBase64(saved.salt);
@@ -135,14 +132,67 @@ export async function withPasskey<Result>(
   const key = ArrayBuffer.isView(output)
     ? new Uint8Array(output.buffer, output.byteOffset, output.byteLength)
     : new Uint8Array(output);
+  if (key.length !== KEY_BYTES) {
+    key.fill(0);
+    throw new PrfUnavailableError();
+  }
+  return key;
+}
+
+/** 登録したパスキーで本人確認を行い、処理の間だけ PRF の結果を使えるようにする。 */
+export async function withPasskey<Result>(
+  registration: string,
+  operation: (key: Uint8Array<ArrayBuffer>) => Promise<Result>,
+): Promise<Result> {
+  const key = await deriveWithPasskey(registration);
   try {
-    if (key.length !== KEY_BYTES) {
-      throw new PrfUnavailableError();
-    }
     return await operation(key);
   } finally {
     key.fill(0);
   }
+}
+
+/**
+ * 本人確認を済ませたデータ鍵。ページを読み込み直すか、ロックするまでこの画面の中だけで使う。
+ * 保存先には書かず、ロックするときに 0 で埋める。
+ */
+let unlocked: Uint8Array<ArrayBuffer> | undefined;
+
+/** 本人確認を済ませたデータ鍵を破棄する */
+export function lockPasskey(): void {
+  unlocked?.fill(0);
+  unlocked = undefined;
+}
+
+/**
+ * データ鍵で処理する。まだ本人確認をしていなければパスキーで本人確認し、得た鍵は
+ * ページを読み込み直すか、ロックするまでメモリに残す。2 回目以降は本人確認を省く。
+ */
+export async function withUnlockedKey<Result>(
+  kind: "passkey" | "backup",
+  registration: string,
+  operation: (key: Uint8Array<ArrayBuffer>) => Promise<Result>,
+): Promise<Result> {
+  if (unlocked === undefined) {
+    const derived = await deriveWithPasskey(registration);
+    let dataKey: Uint8Array<ArrayBuffer>;
+    if (kind === "passkey") {
+      dataKey = derived;
+    } else {
+      const { wrappedKey } = parseRegistration(registration);
+      if (wrappedKey === undefined) {
+        derived.fill(0);
+        throw new Error("missing wrapped data key");
+      }
+      try {
+        dataKey = await recoverDataKey(derived, Uint8Array.fromBase64(wrappedKey));
+      } finally {
+        derived.fill(0);
+      }
+    }
+    unlocked = dataKey;
+  }
+  return operation(unlocked);
 }
 
 /** 元のパスキーで本人確認した後に、予備のパスキーでも本人確認してデータ鍵を包む。 */
@@ -160,17 +210,4 @@ export async function registerBackup(
     await requestPasskeyDeletion(created);
     throw error;
   }
-}
-
-/** 予備では PRF の結果を直接ストアに渡さず、元のデータ鍵の復号にだけ使う。 */
-export function withBackup<Result>(
-  registration: string,
-  operation: (key: Uint8Array<ArrayBuffer>) => Promise<Result>,
-): Promise<Result> {
-  const { wrappedKey } = parseRegistration(registration);
-  if (wrappedKey === undefined) {
-    throw new Error("missing wrapped data key");
-  }
-  const sealed = Uint8Array.fromBase64(wrappedKey);
-  return withPasskey(registration, (backup) => withRecoveredKey(backup, sealed, operation));
 }

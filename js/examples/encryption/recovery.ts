@@ -36,12 +36,11 @@ export async function wrapDataKey(
   return sealed;
 }
 
-/** 認証に成功した場合だけ元の鍵を渡し、追記や集計の成否にかかわらず消去する。 */
-export async function withRecoveredKey<Result>(
+/** 予備のパスキーで包まれたデータ鍵を復号して返す。使い終わったら呼び出し側で消す。 */
+export async function recoverDataKey(
   backup: Uint8Array<ArrayBuffer>,
   sealed: Uint8Array<ArrayBuffer>,
-  operation: (key: Uint8Array<ArrayBuffer>) => Promise<Result>,
-): Promise<Result> {
+): Promise<Uint8Array<ArrayBuffer>> {
   if (sealed.length !== IV_BYTES + KEY_BYTES + TAG_BYTES) {
     throw new RangeError("invalid wrapped data key length");
   }
@@ -52,7 +51,16 @@ export async function withRecoveredKey<Result>(
     key,
     sealed.subarray(IV_BYTES),
   );
-  const data = new Uint8Array(decrypted);
+  return new Uint8Array(decrypted);
+}
+
+/** 認証に成功した場合だけ元の鍵を渡し、追記や集計の成否にかかわらず消去する。 */
+export async function withRecoveredKey<Result>(
+  backup: Uint8Array<ArrayBuffer>,
+  sealed: Uint8Array<ArrayBuffer>,
+  operation: (key: Uint8Array<ArrayBuffer>) => Promise<Result>,
+): Promise<Result> {
+  const data = await recoverDataKey(backup, sealed);
   try {
     return await operation(data);
   } finally {
