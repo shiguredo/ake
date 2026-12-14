@@ -9,10 +9,20 @@ import { decryptParquet, encryptParquet, ParquetEncryptor } from "../src/encrypt
 import { MemoryStorage } from "../src/storage/memory.ts";
 import { at, startTestEngine, TABLE } from "./helpers/iceberg_records.ts";
 
+/** 16 進数の文字列をバイト列にする。実行する Node.js の版によって使える API が違うため自前で変換する */
+function hexBytes(hex: string): Uint8Array<ArrayBuffer> {
+  assert.equal(hex.length % 2, 0, "16 進数の桁数が偶数ではない");
+  const bytes = new Uint8Array(hex.length / 2);
+  for (let index = 0; index < bytes.length; index += 1) {
+    bytes[index] = Number.parseInt(hex.slice(index * 2, index * 2 + 2), 16);
+  }
+  return bytes;
+}
+
 // Ake で int64 の列 n に 1 から 4 を追記した、圧縮と統計のない実ファイル。
 // 先頭ページの本体は 32 バイト。暗号化すると 64 バイトになり、ヘッダーのサイズ欄が
 // 1 バイトから 2 バイトに広がる。その分だけ次の列の開始位置も変わる。
-const PARQUET = Uint8Array.fromHex(
+const PARQUET = hexBytes(
   "504152311500154015402c15081500150615060000" +
     "0100000000000000020000000000000003000000000000000400000000000000" +
     "1500154c154c2c15081500150615060000020000000801" +
