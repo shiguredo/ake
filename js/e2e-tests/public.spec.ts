@@ -130,13 +130,12 @@ test("平文からの移行と鍵更新は元のストアを変更せず、削�
       const next = { directory: rotated, encryption: crypto.getRandomValues(new Uint8Array(32)) };
       const source = { directory: plain };
       // page.evaluate の外の関数はブラウザ内から呼べない。
-      const mismatch = /key mismatch/u;
       const keyMismatch = async (operation: Promise<unknown>) => {
         try {
           await operation;
           return false;
         } catch (error) {
-          return error instanceof Error && mismatch.test(error.message);
+          return api.isEncryptionError(error);
         }
       };
       const read = async (options: Parameters<typeof api.openStore>[0]) => {
@@ -157,6 +156,11 @@ test("平文からの移行と鍵更新は元のストアを変更せず、削�
           await api.close();
         }
         await api.copyEncrypted(source, first);
+        // 暗号化したストアは、鍵を省略しても、平文のストアを鍵つきで開いても失敗する
+        const withoutKey = await keyMismatch(api.openStore({ directory: first.directory }));
+        const addedToPlain = await keyMismatch(
+          api.openStore({ directory: plain, encryption: next.encryption }),
+        );
         // 移行元の鍵の照合が終わるまで、移行先を作らない。同じ移行先で再試行できる。
         const wrongSource = await keyMismatch(
           api.copyEncrypted({ ...first, encryption: next.encryption }, next),
@@ -180,6 +184,8 @@ test("平文からの移行と鍵更新は元のストアを変更せず、削�
         // 移行先の追記は、どちらの移行元にも影響しない。
         return {
           ...copied,
+          withoutKey,
+          addedToPlain,
           wrongSource,
           wrongKey,
           plainIds: await read(source),
@@ -196,6 +202,8 @@ test("平文からの移行と鍵更新は元のストアを変更せず、削�
     [storeDirectory("plain"), storeDirectory("encrypted"), storeDirectory("rotated")] as const,
   );
   assert.deepEqual(result, {
+    withoutKey: true,
+    addedToPlain: true,
     wrongSource: true,
     wrongKey: true,
     exported: true,

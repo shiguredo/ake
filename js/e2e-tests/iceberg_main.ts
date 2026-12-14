@@ -2064,10 +2064,17 @@ async function encryptedCopyFailure() {
       table.append({ id, value: id, name: `row${id}` });
       await store.commit();
     }
+    // 1 つのファイルに複数のローグループを含むセグメントも移行できることを確かめる。
+    // 目標サイズ (既定は 256 KiB) を超える行を先にワーカーへ送ると、エンジンはその行を
+    // 1 つ目のローグループとして書き出す。続く行が 2 つ目のローグループになる。
+    table.append({ id: 3, value: 3, name: "x".repeat(300 * 1024) });
+    table.flush();
+    table.append({ id: 4, value: 4, name: "row4" });
+    await store.commit();
     const files = await store.withSnapshot(({ records }) => records.get(BASIC_TABLE)?.dataFiles);
     const second = files?.[1];
-    if (files?.length !== 2 || second === undefined) {
-      throw new Error(`expected 2 source files, got ${files?.length ?? 0}`);
+    if (files?.length !== 3 || second === undefined) {
+      throw new Error(`expected 3 source files, got ${files?.length ?? 0}`);
     }
     const inUseError = await errorOfOperation(copy);
     await store.close();

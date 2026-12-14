@@ -4,7 +4,7 @@
 // いないため、ここでは `@shiguredo/ake` の Store と、読み取り専用の
 // Parquet API だけを使う。
 
-import { Store } from "@shiguredo/ake";
+import { Store, StoreEncryptionError } from "@shiguredo/ake";
 import type { SegmentInfo } from "@shiguredo/ake";
 import { buildIcebergTable, readParquetFooter } from "@shiguredo/ake/api";
 
@@ -65,6 +65,8 @@ export interface PublicAkeTestApi {
   readonly close: () => Promise<void>;
   /** ディレクトリを破棄する */
   readonly destroy: (directory: string) => Promise<void>;
+  /** 鍵に関する失敗かどうかを判定する */
+  readonly isEncryptionError: (error: unknown) => boolean;
 }
 
 declare global {
@@ -249,6 +251,10 @@ const api: PublicAkeTestApi = {
       throw new Error("store is open");
     }
     await Store.destroy(directory);
+  },
+
+  isEncryptionError(error): boolean {
+    return error instanceof StoreEncryptionError;
   },
 };
 

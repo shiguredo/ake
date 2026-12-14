@@ -2590,7 +2590,8 @@ test("鍵の移行は使用中の移行元と既存の移行先を拒否し、�
   // 破損したファイルだけを読み飛ばした不完全なストアを公開してはならない。
   assert.ok(result.rejected, "破損したファイルを含む移行が成功した");
   assert.match(result.incompleteError, /incomplete encrypted copy/u);
-  assert.deepEqual(result.retried, [1, 2]);
+  // 複数のローグループを含むファイルも、移行先で読める
+  assert.deepEqual(result.retried, [1, 2, 3, 4]);
 });
 
 test("0 ファイルのテーブルのスキーマ拡張は、コンパクションの後も commit できる", async ({
