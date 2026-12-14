@@ -51,7 +51,9 @@ await store.close();
 
 ### Parquet の暗号化
 
-試験的な機能である。`encryption` を指定すると、Ake は Web Crypto API を使い、Parquet の全カラムとフッターを同じ鍵で暗号化して OPFS に保存する。形式は Parquet Modular Encryption の `AES_GCM_V1` (暗号化したフッター、識別子 `PARE`) である。Iceberg のメタデータを含むテーブル全体の暗号化ではない。
+試験的な機能である。`encryption` を指定すると、Ake は Web Crypto API を使い、Parquet の全カラムと Footer を同じ鍵で暗号化して OPFS に保存する。形式は Parquet Modular Encryption の `AES_GCM_V1` (暗号化した Footer、識別子 `PARE`) である。Iceberg のメタデータを含むテーブル全体の暗号化ではない。
+
+ファイルの形式、守る範囲と守らない範囲、追加認証データの構成は [暗号化仕様](ENCRYPTION.md) にまとめている。
 
 **鍵を失うと Ake では復旧できない。** アプリケーションで安全な乱数から 32 バイトの鍵を作り、次回も同じ鍵を取得できるようにしてからデータを書き込む。ストアを開くたびに乱数を生成してはならない。パスワードの文字列をそのまま鍵に使わず、鍵をログや平文のストレージに残さない。
 
@@ -73,6 +75,7 @@ Ake は鍵を取り出せない `CryptoKey` に変換し、保存先には鍵そ
 - `read()`、`readStream()`、`deleteWhere()` は自動で復号する。コンパクションやスキーマ変更で書き直した Parquet も暗号化される
 - テーブル名、スキーマ、パーティション値、ファイルのパスとサイズ、行数、削除ベクターは平文で残る。機密情報を名前や `identity` のパーティション値に使わない。同じオリジンで動くコードが復号後のデータを読むことは防げない
 - 平文のカタログと manifest にカラムの統計や行グループの開始位置を記録しない。`where` の結果は変わらないが、統計によるファイルの読み飛ばしはできなくなる
+- 鍵の省略、鍵の不一致、検証値の破損、平文の `.parquet` があるストアへの後付けは `StoreEncryptionError` で失敗する。認証付き暗号では鍵の不一致と暗号文の破損を区別できないため、どちらも同じエラーになる。
 - 書き込みは、エンジンがローグループを書き出すたびにページを暗号化して OPFS へ渡す。セグメント全体も、変換済みのセグメント全体もメモリに保持しない
 - 復号は 1 ファイル単位で行う。`readStream()` でも 1 ファイルを復号するメモリが必要になる。[メモリ使用量の計測](BENCHMARK.md#parquet-の暗号化と復号) を参照する
 
@@ -290,6 +293,7 @@ const count = await store.withSnapshot(async (snapshot) => {
 | `TableKindMismatchError` | 同じ名前のテーブルを、スカラーカラムのテーブルと JSON テーブルの別の種別で登録しようとした。このタブが登録済みの場合、共有しているエンジンに別の種別の登録がある場合、カタログの metadata.json が別の種別のテーブルである場合を含む |
 | `RetentionShorterThanPartitionUnitError` | 保持期間が、テーブルの partition spec の時間 transform のウィンドウの最小幅より短い |
 | `UnsupportedFormatError` | カタログに保存している metadata.json の format version が 3 ではない |
+| `StoreEncryptionError` | 暗号化したストアの鍵が無い、鍵が合わない、検証値が壊れている、または平文の `.parquet` があるストアに暗号化を後付けしようとした |
 
 同じ名前を別の種別で登録しようとした場合は、スキーマの不一致や partition spec の不一致より先に `TableKindMismatchError` になる。種別は、このタブの登録、カタログの metadata.json、共有しているエンジンの登録の順に判定し、どれかが別の種別であればエンジンとカタログの登録を変更しない。JSON テーブルは payload を VARIANT のカラムとして持つため、カタログの metadata.json に `variant` のカラムがあれば JSON テーブルと判定する。
 
@@ -560,4 +564,5 @@ UTC のマイクロ秒を `Date` にする。`Date` はミリ秒までしか表�
 ## 関連ドキュメント
 
 - [Ake リテンション仕様](RETENTION.md)
+- [Ake 暗号化仕様](ENCRYPTION.md)
 - [ベンチマーク](BENCHMARK.md)

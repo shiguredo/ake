@@ -35,8 +35,9 @@ Ake (#CC543A) は、ブラウザで動作する [Apache Iceberg](https://iceberg
   - データファイルを書き換えずに行を消せる
   - 削除した行は読み取りに出てこない
 - [Parquet の暗号化](docs/API.md#parquet-の暗号化) (試験的な機能)
-  - 全カラムとフッターを暗号化できる。Iceberg のメタデータと削除ベクターは平文で保存する
+  - 全カラムと Footer を暗号化できる。Iceberg のメタデータと削除ベクターは平文で保存する
   - 元のストアを残したまま、平文からの移行や鍵の更新ができる
+  - 形式と守る範囲は [暗号化仕様](docs/ENCRYPTION.md) にまとめている
 - Apache Iceberg
   - [Version 3](https://iceberg.apache.org/spec/#version-3-extended-types-and-capabilities): Iceberg 対応ツールでそのまま読める
   - [Semi-structured Types](https://iceberg.apache.org/spec/#semi-structured-types): スキーマを変えずに JSON を保存できる

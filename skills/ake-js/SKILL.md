@@ -123,6 +123,7 @@ import {
   SchemaMismatchError,
   SnapshotOpenError,
   TableKindMismatchError,
+  StoreEncryptionError,
   UnsupportedFormatError,
   UnpublishedSegmentsError,
   isStoreRetentionConflictError,
@@ -224,9 +225,10 @@ import type {
 
 ## Parquet の暗号化 (試験的な機能)
 
-- `Store.open({ directory, encryption: key })` で、全カラムとフッターを AES-256-GCM で暗号化する。`key` は安全な乱数から作った 32 バイトの `Uint8Array` である。Ake は鍵を保存しない。開くたびに同じ鍵を渡す。鍵をログや平文のストレージに残さない。鍵を失う前に、アプリケーションで復旧手段を用意する
+- `Store.open({ directory, encryption: key })` で、全カラムと Footer を AES-256-GCM で暗号化する。`key` は安全な乱数から作った 32 バイトの `Uint8Array` である。Ake は鍵を保存しない。開くたびに同じ鍵を渡す。鍵をログや平文のストレージに残さない。鍵を失う前に、アプリケーションで復旧手段を用意する
 - Iceberg のメタデータと削除ベクターは平文である。テーブル名、スキーマ、パーティション値、行数、ファイルサイズは隠せない。機密情報を `identity` のパーティション値に使わない。カラム統計をカタログに保存しないため、その統計を使って `where` の条件に合わないファイルを読み飛ばすことはできない
 - `read()`、`readStream()`、`deleteWhere()` は自動で復号する。`snapshot()` の `getFile()` は保存した暗号文を返す。`snapshot({ decrypt: true })` または `withSnapshot(operation, { decrypt: true })` では復号した `File` を返すが、`segment.bytes` は暗号文のサイズのままである。どちらでも `getFile()` は削除ベクターを適用しない
+- 鍵の省略、鍵の不一致、検証値の破損、平文の `.parquet` があるストアへの後付けは `StoreEncryptionError` で失敗する
 - 書き込みは、ローグループが届くたびにページを暗号化して保存する。セグメント全体をメモリに保持しない。復号は 1 ファイル単位で行う
 - 平文のストアを暗号化したり、鍵を更新したりするときは、全タブで書き込みを止め、スナップショットを閉じて `commit()` と `close()` の完了を待つ。`await Store.copyEncrypted({ directory: "logs" }, { directory: "logs_v2", encryption: newKey })` で未使用の名前に複製する。移行元も暗号化済みなら第 1 引数にも `encryption: currentKey` を指定する
 - 複製するのは全テーブルの公開済みの最新版である。削除位置とテーブルごとの保持期間は引き継ぐが、過去版と未公開の変更は引き継がない。ストア全体の設定は開くときに指定し直す。元のストアは残る。新しい鍵でデータを確認してから保存先を切り替える。既存の移行先を指定しても失敗するので、失敗時に無条件で `Store.destroy()` を呼ばない

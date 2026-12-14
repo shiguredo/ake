@@ -21,7 +21,7 @@ WebRTC のサンプルで「Parquet の暗号化を試す」を選ぶと、専�
 3. ページを再読み込みし、「保存済みのデータを集計」を押して、同じパスキーで同じ結果を得られることを確認する
 4. もう一度「3 件を追記して集計」を押して、6 件、合計 84 ms になることを確認する
 
-Ake は Web Crypto API で Parquet の全列とフッターを暗号化し、OPFS に保存します。Iceberg のメタデータは平文です。DuckDB-Wasm の `iceberg_scan` と `read_parquet` は、どちらも `encryption_config` に鍵の名前を指定して、暗号化したファイルを直接読み取ります。Ake の `store.read` でも別に復号し、件数と処理時間の合計を照合します。
+Ake は Web Crypto API で Parquet の全カラムと Footer を暗号化し、OPFS に保存します。Iceberg のメタデータは平文です。DuckDB-Wasm の `iceberg_scan` と `read_parquet` は、どちらも `encryption_config` に鍵の名前を指定して、暗号化したファイルを直接読み取ります。Ake の `store.read` でも別に復号し、件数と処理時間の合計を照合します。
 
 このサンプルはパスキーをローカルでの鍵の取得に使います。サーバーでログインを検証するものではありません。ブラウザの `localStorage` に資格情報 ID とソルトを保存します。追記や集計のたびに本人確認を求め、PRF の出力を 32 バイトのデータ鍵として使います。処理が終わるとストアと DuckDB-Wasm を閉じます。鍵を平文で保存することはありません。
 
