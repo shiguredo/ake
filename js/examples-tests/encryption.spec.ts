@@ -181,9 +181,12 @@ test("パスキーで暗号化したストアに WebRTC の統計情報を収集
   await page.getByRole("button", { name: "パスキーを登録" }).click();
   // 登録が終わるまで、ほかの操作は受け付けない。完了の表示を待ってから次へ進む
   await page.getByRole("status").filter({ hasText: "パスキーを登録しました" }).waitFor();
-  // 鍵を取得するまで、収集も集計もできない
+  // 鍵を取得するまで、収集はできない
   assert.ok(await collect.isDisabled());
-  assert.ok(await read.isDisabled());
+  // 鍵を取得する前に集計を押すと、保存済みのデータが無いため失敗する
+  await read.click();
+  await page.getByRole("status").filter({ hasText: "保存済みのデータはありません" }).waitFor();
+  assert.deepEqual(await storedHeaders(page), []);
   await getKey.click();
   await page.getByRole("status").filter({ hasText: "鍵を取得しました" }).waitFor();
   await page.getByText("鍵を取得済み").waitFor();
@@ -196,16 +199,24 @@ test("パスキーで暗号化したストアに WebRTC の統計情報を収集
   await collectStats(page);
   await read.click();
   const before = await checkTotals(page);
-  // ダウンロードしたファイルは、暗号化されたままなら PARE、復号すると PAR1 で始まる
-  const encrypted = await downloadHeaders(page, "暗号化された Parquet をダウンロード");
-  assert.ok(encrypted.length > 0 && encrypted.every((header) => header === "PARE"));
+  // 復号した Parquet のダウンロードは PAR1 で始まる
   const decrypted = await downloadHeaders(page, "復号した Parquet をダウンロード");
   assert.ok(decrypted.length > 0 && decrypted.every((header) => header === "PAR1"));
-  // 鍵を破棄すると、収集も集計もできなくなる
+  // 鍵を破棄すると、収集はできなくなり、復号した Parquet もダウンロードできない
   await page.getByRole("button", { name: "鍵を破棄する" }).click();
   await page.getByRole("status").filter({ hasText: "鍵を破棄しました" }).waitFor();
   assert.ok(await collect.isDisabled());
-  assert.ok(await read.isDisabled());
+  assert.ok(
+    await page.getByRole("button", { name: "復号した Parquet をダウンロード" }).isDisabled(),
+  );
+  // 暗号化された Parquet は鍵が無くてもダウンロードでき、PARE で始まる
+  const encrypted = await downloadHeaders(page, "暗号化された Parquet をダウンロード");
+  assert.ok(encrypted.length > 0 && encrypted.every((header) => header === "PARE"));
+  // 鍵が無い状態で集計を押すと、鍵が無いため失敗する
+  await read.click();
+  await page.getByRole("status").filter({ hasText: "鍵がないため集計できません" }).waitFor();
+  const lockedStatus = (await page.getByRole("status").textContent()) ?? "";
+  assert.match(lockedStatus, /store encryption key is required/u);
   // 暗号化された Parquet だけが保存されている
   const headers = await storedHeaders(page);
   assert.ok(headers.length > 0 && headers.every((header) => header === "PARE"));
@@ -213,7 +224,6 @@ test("パスキーで暗号化したストアに WebRTC の統計情報を収集
   // ページを読み込み直すと鍵は消えるので、もう一度鍵を取得して同じストアを開く。
   await page.reload();
   assert.ok(await collect.isDisabled());
-  assert.ok(await read.isDisabled());
   await getKey.click();
   await page.getByRole("status").filter({ hasText: "鍵を取得しました" }).waitFor();
   await read.click();
@@ -245,7 +255,9 @@ test("パスキーで暗号化したストアに WebRTC の統計情報を収集
   await deleted;
   assert.deepEqual(await storedHeaders(page), []);
   await page.reload();
-  assert.ok(await read.isDisabled());
+  // 登録情報が消えたので、鍵を取得することも収集することもできない
+  assert.ok(await page.getByRole("button", { name: "鍵を取得する" }).isDisabled());
+  assert.ok(await collect.isDisabled());
   // 登録情報がなくなった後も、管理画面で探すホスト名と登録名を確認できる。
   const help = page.locator("details");
   await help.locator("summary").click();
@@ -255,11 +267,11 @@ test("パスキーで暗号化したストアに WebRTC の統計情報を収集
   await page.getByRole("button", { name: "パスキーを登録" }).click();
   await remove.waitFor();
   await page.getByRole("status").filter({ hasText: "パスキーを登録しました" }).waitFor();
-  // 登録し直した後も、鍵を取得するまで集計はできない
-  assert.ok(await read.isDisabled());
+  // 登録し直した後も、鍵を取得するまでは収集できない
+  assert.ok(await collect.isDisabled());
   await page.getByRole("button", { name: "鍵を取得する" }).click();
   await page.getByRole("status").filter({ hasText: "鍵を取得しました" }).waitFor();
-  assert.ok(await read.isEnabled());
+  assert.ok(await collect.isEnabled());
 });
 
 test("事前に予備を登録すると、元のパスキーを失っても同じストアを集計して追記できる", async ({

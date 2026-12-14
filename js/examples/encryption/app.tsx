@@ -8,7 +8,9 @@ import type { JSX } from "preact";
 
 import {
   DIRECTORY,
-  downloadParquet,
+  aggregateWithoutKey,
+  downloadDecryptedParquet,
+  downloadEncryptedParquet,
   openEventStore,
   runAggregate,
   startCollection,
@@ -195,6 +197,26 @@ async function run(action: Action): Promise<void> {
             : "予備を登録しました。「予備のパスキーを使う」を選ぶと、予備で収集や集計ができます。";
         return;
       }
+      if (action === "downloadEncrypted") {
+        // 暗号文はそのまま保存されているため、鍵を使わずにダウンロードできる
+        status.value = "暗号化された Parquet をダウンロードしています…";
+        const count = await downloadEncryptedParquet();
+        status.value =
+          count === 0
+            ? "ダウンロードする Parquet がありません。先に鍵を取得して収集してください。"
+            : `${count} ファイルを、暗号化されたままダウンロードしました。`;
+        return;
+      }
+      if (action === "read" && !unlocked.value) {
+        // 鍵を取得していないときは、鍵なしでストアを開けるか試し、エラーの内容を見せる
+        status.value = "鍵を使わずに集計しようとしています…";
+        const message = await aggregateWithoutKey();
+        status.value =
+          message === undefined
+            ? "保存済みのデータはありません。先に鍵を取得して収集してください。"
+            : `鍵がないため集計できません: ${message}`;
+        return;
+      }
       const selected = useBackup.value ? savedBackup : saved;
       if (selected === undefined) {
         return;
@@ -202,17 +224,14 @@ async function run(action: Action): Promise<void> {
       failure = useBackup.value
         ? "復号に失敗しました。予備のパスキーと登録情報を確認してください。"
         : "本人確認に失敗しました。登録したパスキーを使用してください。";
-      if (action === "downloadEncrypted" || action === "downloadDecrypted") {
-        const decrypt = action === "downloadDecrypted";
+      if (action === "downloadDecrypted") {
         await withKey(useBackup.value ? "backup" : "passkey", selected, async (key) => {
-          status.value = decrypt
-            ? "復号した Parquet をダウンロードしています…"
-            : "暗号化された Parquet をダウンロードしています…";
-          const count = await downloadParquet(key, decrypt);
+          status.value = "復号した Parquet をダウンロードしています…";
+          const count = await downloadDecryptedParquet(key);
           status.value =
             count === 0
               ? "ダウンロードする Parquet がありません。先に統計情報を収集してください。"
-              : `${count} ファイルを、${decrypt ? "復号した状態で" : "暗号化されたまま"}ダウンロードしました。`;
+              : `${count} ファイルを、復号した状態でダウンロードしました。`;
         });
         return;
       }
@@ -507,26 +526,22 @@ function EncryptionApp(): JSX.Element {
         <p class="my-2 text-sm text-slate-600">
           保存済みのデータを、Ake で復号した結果と DuckDB-Wasm の Iceberg 拡張 (
           <code>iceberg_scan</code> と <code>read_parquet</code>) の 3
-          通りで集計し、種類ごとの行数が一致することを確かめます。
+          通りで集計し、種類ごとの行数が一致することを確かめます。鍵を取得していない状態でも押せて、その場合は鍵が無いために失敗します。
         </p>
-        <button
-          type="button"
-          class={primary}
-          disabled={busy || !unlocked.value || collecting.value}
-          onClick={() => void run("read")}
-        >
+        <button type="button" class={primary} disabled={busy} onClick={() => void run("read")}>
           保存済みのデータを集計
         </button>
         <h3 class="mt-5 text-sm font-semibold">Parquet をダウンロードする</h3>
         <p class="my-2 text-sm text-slate-600">
           保存したままの暗号化された Parquet と、Ake が復号した Parquet
-          をダウンロードできます。どちらも鍵を取得している必要があります。
+          をダウンロードできます。暗号化された Parquet は鍵がなくてもダウンロードでき、復号した
+          Parquet のダウンロードには鍵が必要です。
         </p>
         <div class="flex flex-wrap gap-2">
           <button
             type="button"
             class="rounded border border-sky-700 px-4 py-2 text-sm font-medium text-sky-800 hover:bg-sky-50 disabled:opacity-50"
-            disabled={busy || !unlocked.value || collecting.value}
+            disabled={busy}
             onClick={() => void run("downloadEncrypted")}
           >
             暗号化された Parquet をダウンロード
@@ -534,7 +549,7 @@ function EncryptionApp(): JSX.Element {
           <button
             type="button"
             class="rounded border border-sky-700 px-4 py-2 text-sm font-medium text-sky-800 hover:bg-sky-50 disabled:opacity-50"
-            disabled={busy || !unlocked.value || collecting.value}
+            disabled={busy || !unlocked.value}
             onClick={() => void run("downloadDecrypted")}
           >
             復号した Parquet をダウンロード

@@ -290,28 +290,67 @@ export async function startCollection(
   };
 }
 
+/** 作ったリンクから、ファイルを 1 つダウンロードする */
+function clickDownload(file: File, name: string): void {
+  const url = URL.createObjectURL(file);
+  const anchor = document.createElement("a");
+  anchor.href = url;
+  anchor.download = name;
+  anchor.click();
+  URL.revokeObjectURL(url);
+}
+
 /**
- * 保存した Parquet をダウンロードする
+ * 暗号化されたままの Parquet を、鍵を使わずに OPFS から探してダウンロードする
  *
- * decrypt が true なら復号したファイル、false なら暗号化されたままのファイルを保存する。
+ * 保存先のファイルは暗号文のままなので、鍵もストアを開く操作も要らない。
  * ダウンロードしたファイル数を返す。
  */
-export async function downloadParquet(key: Uint8Array, decrypt: boolean): Promise<number> {
+export async function downloadEncryptedParquet(): Promise<number> {
+  const origin = await navigator.storage.getDirectory();
+  let directory: FileSystemDirectoryHandle;
+  try {
+    directory = await origin.getDirectoryHandle(DIRECTORY);
+  } catch {
+    // まだ保存先のディレクトリが無い
+    return 0;
+  }
+  const files: [string, File][] = [];
+  const collect = async (
+    handle: FileSystemDirectoryHandle,
+    segments: readonly string[],
+  ): Promise<void> => {
+    for await (const [name, entry] of handle.entries()) {
+      if (entry.kind === "directory") {
+        await collect(entry, [...segments, name]);
+      } else if (name.endsWith(".parquet")) {
+        const relative = [...segments, name].join("-");
+        files.push([`encrypted-${relative}`, await entry.getFile()]);
+      }
+    }
+  };
+  await collect(directory, []);
+  for (const [name, file] of files) {
+    clickDownload(file, name);
+  }
+  return files.length;
+}
+
+/**
+ * 復号した Parquet をダウンロードする
+ *
+ * decrypt: true で開いたスナップショットの getFile は復号したファイルを返す。
+ * ダウンロードしたファイル数を返す。
+ */
+export async function downloadDecryptedParquet(key: Uint8Array): Promise<number> {
   const store = await openEventStore(key);
   try {
     await store.openJsonTable(STATS_TABLE, STATS_SCHEMA);
-    // decrypt: true で開いたスナップショットの getFile は復号したファイルを返す
-    const snapshot = await store.snapshot({ decrypt });
+    const snapshot = await store.snapshot({ decrypt: true });
     try {
-      const prefix = decrypt ? "decrypted" : "encrypted";
       for (const segment of snapshot.segments) {
         const file = await snapshot.getFile(segment);
-        const url = URL.createObjectURL(file);
-        const anchor = document.createElement("a");
-        anchor.href = url;
-        anchor.download = `${prefix}-${segment.id.replaceAll("/", "-")}.parquet`;
-        anchor.click();
-        URL.revokeObjectURL(url);
+        clickDownload(file, `decrypted-${segment.id.replaceAll("/", "-")}.parquet`);
       }
       return snapshot.segments.length;
     } finally {
@@ -319,6 +358,28 @@ export async function downloadParquet(key: Uint8Array, decrypt: boolean): Promis
     }
   } finally {
     await store.close();
+  }
+}
+
+/**
+ * 鍵を取得せずに集計しようとすると、暗号化されたストアを開けずに失敗することを確かめる
+ *
+ * 保存先のディレクトリが無い場合は、鍵無しで開くと平文のストアを作ってしまうため、
+ * 何もせずに undefined を返す。失敗した場合はそのエラーの内容を返す。
+ */
+export async function aggregateWithoutKey(): Promise<string | undefined> {
+  const origin = await navigator.storage.getDirectory();
+  try {
+    await origin.getDirectoryHandle(DIRECTORY);
+  } catch {
+    return undefined;
+  }
+  try {
+    const store = await Store.open({ directory: DIRECTORY, compaction: { automatic: false } });
+    await store.close();
+    return "鍵がなくてもストアを開けました。";
+  } catch (error) {
+    return error instanceof Error ? error.message : String(error);
   }
 }
 
