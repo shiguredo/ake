@@ -94,6 +94,7 @@ type Action =
   | "read"
   | "downloadEncryptedFile"
   | "downloadDecryptedFile"
+  | "clear"
   | "reset";
 
 /**
@@ -154,6 +155,13 @@ async function run(action: Action, path?: string): Promise<void> {
   const saved = registration.value;
   const savedBackup = backup.value;
   const credentials = [saved, savedBackup].filter((value) => value !== undefined);
+  if (action === "clear") {
+    const message =
+      "保存したデータをすべて削除します。パスキーの登録情報は残るため、続きから収集できます。元に戻せません。よろしいですか？";
+    if (!globalThis.confirm(message)) {
+      return;
+    }
+  }
   if (action === "reset") {
     const message =
       credentials.length === 0
@@ -254,6 +262,13 @@ async function run(action: Action, path?: string): Promise<void> {
         showStatus(`「${name}」をダウンロードしています…`);
         await downloadEncryptedFile(path);
         showStatus(`「${name}」をダウンロードしました。`);
+        return;
+      }
+      if (action === "clear") {
+        // 保存したデータだけを削除する。パスキーの登録情報は残す
+        await Store.destroy(DIRECTORY);
+        await refreshStored();
+        showStatus("保存したデータをすべて削除しました。パスキーの登録情報は残っています。");
         return;
       }
       if (action === "read" && !unlocked.value) {
@@ -473,7 +488,7 @@ function Summary({ data }: { readonly data: Results }): JSX.Element {
         SQL の中の <code>demo</code> は、DuckDB に登録した鍵の名前です
         (鍵そのものではありません)。DuckDB-Wasm は Iceberg のメタデータから Parquet
         ファイルの場所をたどり、その鍵で暗号化されたファイルを自分で復号して読みます。Ake
-        は暗号化されたままのファイルを渡しているだけで、復号には関与していません。
+        は暗号化したままのファイルを渡しているだけで、復号には関与していません。
       </p>
       <h3 class="mt-4 text-sm font-semibold">鍵を登録しない場合</h3>
       <p class="mt-2 text-sm text-slate-600">
@@ -625,7 +640,7 @@ function EncryptionApp(): JSX.Element {
             ? "行数は鍵を取得すると表示されます"
             : `行数 ${storedRows.value.toLocaleString("ja-JP")} 行`}
         </p>
-        <div class="mt-3 max-h-48 overflow-y-auto rounded border border-slate-200">
+        <div class="mt-3 h-56 overflow-y-auto rounded border border-slate-200 [scrollbar-gutter:stable]">
           <table class="w-full table-fixed text-sm">
             <caption class="sr-only">保存済みの Parquet ファイル</caption>
             <thead class="sticky top-0 bg-white text-left text-xs text-slate-500">
@@ -636,7 +651,7 @@ function EncryptionApp(): JSX.Element {
                 <th scope="col" class="w-28 py-1 px-2 text-right font-normal">
                   サイズ
                 </th>
-                <th scope="col" class="w-44 py-1 px-2 text-right font-normal">
+                <th scope="col" class="w-36 py-1 px-2 text-right font-normal">
                   ダウンロード
                 </th>
               </tr>
@@ -650,23 +665,26 @@ function EncryptionApp(): JSX.Element {
                   <td class="px-2 py-1 text-right text-xs tabular-nums">
                     {file.bytes.toLocaleString("ja-JP")} バイト
                   </td>
-                  <td class="py-1 px-2 text-right text-xs whitespace-nowrap">
-                    <button
-                      type="button"
-                      class="rounded border border-ake-700 px-2 py-1 text-ake-800 hover:bg-ake-50 disabled:opacity-50"
-                      disabled={busy}
-                      onClick={() => void run("downloadEncryptedFile", file.path)}
-                    >
-                      暗号化されたまま
-                    </button>{" "}
-                    <button
-                      type="button"
-                      class="rounded border border-ake-700 px-2 py-1 text-ake-800 hover:bg-ake-50 disabled:opacity-50"
-                      disabled={busy || !unlocked.value}
-                      onClick={() => void run("downloadDecryptedFile", file.path)}
-                    >
-                      復号して
-                    </button>
+                  <td class="py-1 px-2">
+                    <span class="sr-only">ダウンロード</span>
+                    <div class="flex flex-col gap-1 text-xs">
+                      <button
+                        type="button"
+                        class="rounded border border-ake-700 px-2 py-1 text-ake-800 hover:bg-ake-50 disabled:opacity-50"
+                        disabled={busy}
+                        onClick={() => void run("downloadEncryptedFile", file.path)}
+                      >
+                        暗号化したまま
+                      </button>
+                      <button
+                        type="button"
+                        class="rounded border border-ake-700 px-2 py-1 text-ake-800 hover:bg-ake-50 disabled:opacity-50"
+                        disabled={busy || !unlocked.value}
+                        onClick={() => void run("downloadDecryptedFile", file.path)}
+                      >
+                        復号した
+                      </button>
+                    </div>
                   </td>
                 </tr>
               ))}
@@ -677,8 +695,21 @@ function EncryptionApp(): JSX.Element {
           )}
         </div>
         <p class="my-2 text-sm text-slate-600">
-          「暗号化されたまま」は鍵が無くてもダウンロードできます。「復号して」には鍵が必要です。
+          「暗号化したまま」は鍵が無くてもダウンロードできます。「復号した」には鍵が必要です。
         </p>
+        <div class="flex flex-wrap items-center gap-3">
+          <button
+            type="button"
+            class="rounded border border-red-300 px-4 py-2 text-sm font-medium text-red-800 hover:bg-red-50 disabled:opacity-50"
+            disabled={busy}
+            onClick={() => void run("clear")}
+          >
+            すべて削除する
+          </button>
+          <span class="text-xs text-slate-500">
+            保存したデータだけを削除します。パスキーの登録情報は残ります。
+          </span>
+        </div>
       </section>
       <section class="rounded-lg border border-slate-200 bg-white p-4 shadow-sm">
         <h2 class="font-semibold">5. 集計する</h2>

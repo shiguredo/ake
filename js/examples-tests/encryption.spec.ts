@@ -197,16 +197,16 @@ test("パスキーで暗号化したストアに WebRTC の統計情報を収集
   await read.click();
   const before = await checkTotals(page);
   // 1 ファイルずつ、復号した Parquet をダウンロードできる (PAR1 で始まる)
-  assert.equal(await downloadFile(page, 1, "復号して"), "PAR1");
+  assert.equal(await downloadFile(page, 1, "復号した"), "PAR1");
   // 鍵を破棄すると、収集はできなくなり、復号した Parquet もダウンロードできない
   await page.getByRole("button", { name: "鍵を破棄する" }).click();
   await page.getByRole("status").filter({ hasText: "鍵を破棄しました" }).waitFor();
   assert.ok(await collect.isDisabled());
   // 鍵を破棄すると、一覧のファイルは残ったまま行数だけ分からなくなる
   await page.getByText("行数は鍵を取得すると表示されます").waitFor();
-  assert.ok(await page.getByRole("button", { name: "復号して" }).first().isDisabled());
+  assert.ok(await page.getByRole("button", { name: "復号した" }).first().isDisabled());
   // 暗号化された Parquet は鍵が無くても 1 ファイルずつダウンロードでき、PARE で始まる
-  assert.equal(await downloadFile(page, 1, "暗号化されたまま"), "PARE");
+  assert.equal(await downloadFile(page, 1, "暗号化したまま"), "PARE");
   // 鍵が無い状態で集計を押すと、赤で失敗の内容が出る
   await read.click();
   const lockedError = page.getByRole("status").filter({ hasText: "鍵がないため集計できません" });
@@ -240,6 +240,26 @@ test("パスキーで暗号化したストアに WebRTC の統計情報を収集
   assert.ok(await read.isEnabled());
   const kept = await storedHeaders(page);
   assert.ok(kept.length > 0);
+
+  // 保存したデータだけを削除できる。パスキーの登録情報は残る
+  const clear = page.getByRole("button", { name: "すべて削除する" });
+  page.once("dialog", (dialog) => {
+    void dialog.dismiss();
+  });
+  await clear.click();
+  const keptAfterCancel = await storedHeaders(page);
+  assert.ok(keptAfterCancel.length > 0);
+  page.once("dialog", (dialog) => {
+    void dialog.accept();
+  });
+  await clear.click();
+  await page
+    .getByRole("status")
+    .filter({ hasText: "保存したデータをすべて削除しました" })
+    .waitFor();
+  assert.deepEqual(await storedHeaders(page), []);
+  // 登録情報と鍵は残っているので、鍵を取得し直さずに収集をやり直せる
+  assert.ok(await collect.isEnabled());
 
   // 削除通知は端末での処理を保証しない。ここでは通知に従う Chromium の認証器を使う。
   const deleted = waitForDeletion(session);
