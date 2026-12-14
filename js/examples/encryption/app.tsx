@@ -60,7 +60,7 @@ function refreshRegistration(): void {
   }
 }
 
-type Action = "register" | "backup" | "read" | "reset";
+type Action = "register" | "backup" | "unlock" | "read" | "reset";
 
 /**
  * 本人確認を済ませた鍵で処理する。まだ本人確認をしていなければ、ここでパスキーの
@@ -176,7 +176,7 @@ async function run(action: Action): Promise<void> {
         refreshRegistration();
         status.value =
           action === "register"
-            ? "パスキーを登録しました。「収集を始める」で暗号化したストアへ統計情報を追加します。"
+            ? "パスキーを登録しました。次は「鍵を取得する」を押してください。"
             : "予備を登録しました。「予備のパスキーを使う」を選ぶと、予備で収集や集計ができます。";
         return;
       }
@@ -187,6 +187,16 @@ async function run(action: Action): Promise<void> {
       failure = useBackup.value
         ? "復号に失敗しました。予備のパスキーと登録情報を確認してください。"
         : "本人確認に失敗しました。登録したパスキーを使用してください。";
+      if (action === "unlock") {
+        await withKey(useBackup.value ? "backup" : "passkey", selected, async (key) => {
+          status.value = "鍵を取得し、保存済みのデータと同じ鍵かを確かめています…";
+          // 保存済みのデータと違う鍵ではストアを開けない。開いて閉じるだけで確かめられる。
+          const store = await openEventStore(key);
+          await store.close();
+        });
+        status.value = "鍵を取得しました。「収集を始める」で暗号化して保存できます。";
+        return;
+      }
       result.value = await withKey(useBackup.value ? "backup" : "passkey", selected, (key) => {
         status.value = "保存済みのデータを集計しています…";
         failure =
@@ -382,6 +392,7 @@ function EncryptionApp(): JSX.Element {
           Ake と DuckDB-Wasm Iceberg 拡張のサンプルに戻る
         </a>
       </header>
+      <output class="block rounded bg-sky-50 p-3 text-sm text-sky-950">{status.value}</output>
       <section class="rounded-lg border border-slate-200 bg-white p-4 shadow-sm">
         <h2 class="font-semibold">1. パスキーを登録</h2>
         <p class="my-2 text-sm text-slate-600">
@@ -389,30 +400,9 @@ function EncryptionApp(): JSX.Element {
           バイトの暗号鍵は平文では保存しません。
         </p>
         {registered ? (
-          <div class="flex flex-wrap items-center gap-x-4 gap-y-2 text-sm">
-            <span class="font-medium">
-              {registration.value === undefined ? BACKUP_NAME : PASSKEY_NAME} を登録済み
-            </span>
-            {unlocked.value ? (
-              <>
-                <span class="text-slate-600">
-                  本人確認済み。ページを閉じるか、鍵を破棄するまで保持します。
-                </span>
-                <button
-                  type="button"
-                  class="rounded border border-slate-300 px-3 py-2 disabled:opacity-50"
-                  disabled={busy || collecting.value}
-                  onClick={() => {
-                    discardKey();
-                  }}
-                >
-                  鍵を破棄する
-                </button>
-              </>
-            ) : (
-              <span class="text-slate-600">最初の操作で本人確認を行います。</span>
-            )}
-          </div>
+          <p class="text-sm font-medium">
+            {registration.value === undefined ? BACKUP_NAME : PASSKEY_NAME} を登録済み
+          </p>
         ) : (
           <button
             type="button"
@@ -425,17 +415,47 @@ function EncryptionApp(): JSX.Element {
         )}
       </section>
       <section class="rounded-lg border border-slate-200 bg-white p-4 shadow-sm">
-        <h2 class="font-semibold">2. WebRTC の統計情報を収集する</h2>
+        <h2 class="font-semibold">2. パスキーを使って鍵を取得</h2>
         <p class="my-2 text-sm text-slate-600">
-          「収集を始める」を押すと、パスキーの鍵で暗号化したストアを開きます。ループバック接続の
-          WebRTC を作り、毎秒取得した統計情報を 1 統計 1 行として追記し続けます。本人確認は最初の 1
-          回だけで、ページを閉じるか、鍵を破棄するまで省けます。
+          「鍵を取得する」を押すと、パスキーで本人確認して 32
+          バイトの鍵を取り出し、保存済みのデータと同じ鍵かを確かめます。取得した鍵は画面のメモリに保持し、ページを閉じるか「鍵を破棄する」まで使い回します。
+        </p>
+        {unlocked.value ? (
+          <div class="flex flex-wrap items-center gap-x-4 gap-y-2 text-sm">
+            <span class="font-medium">鍵を取得済み</span>
+            <button
+              type="button"
+              class="rounded border border-slate-300 px-3 py-2 disabled:opacity-50"
+              disabled={busy || collecting.value}
+              onClick={() => {
+                discardKey();
+              }}
+            >
+              鍵を破棄する
+            </button>
+          </div>
+        ) : (
+          <button
+            type="button"
+            class={primary}
+            disabled={busy || !registered}
+            onClick={() => void run("unlock")}
+          >
+            鍵を取得する
+          </button>
+        )}
+      </section>
+      <section class="rounded-lg border border-slate-200 bg-white p-4 shadow-sm">
+        <h2 class="font-semibold">3. WebRTC の統計情報を収集する</h2>
+        <p class="my-2 text-sm text-slate-600">
+          「収集を始める」を押すと、取得した鍵で暗号化したストアを開きます。ループバック接続の
+          WebRTC を作り、毎秒取得した統計情報を 1 統計 1 行として追記し続けます。
         </p>
         <div class="flex flex-wrap gap-2">
           <button
             type="button"
             class={primary}
-            disabled={busy || !registered || collecting.value}
+            disabled={busy || !unlocked.value || collecting.value}
             onClick={() => void startCollect()}
           >
             収集を始める
@@ -452,21 +472,18 @@ function EncryptionApp(): JSX.Element {
           </button>
         </div>
         <p class="mt-3 text-sm">追加した行: {collectedRows.value.toLocaleString()}</p>
-        <output class="mt-4 block rounded bg-sky-50 p-3 text-sm text-sky-950">
-          {status.value}
-        </output>
       </section>
       <section class="rounded-lg border border-slate-200 bg-white p-4 shadow-sm">
-        <h2 class="font-semibold">3. 集計する</h2>
+        <h2 class="font-semibold">4. 集計する</h2>
         <p class="my-2 text-sm text-slate-600">
           保存済みのデータを、Ake で復号した結果と DuckDB-Wasm の Iceberg 拡張 (
           <code>iceberg_scan</code> と <code>read_parquet</code>) の 3
-          通りで集計し、行数と種類数が一致することを確かめます。
+          通りで集計し、種類ごとの行数が一致することを確かめます。
         </p>
         <button
           type="button"
           class={primary}
-          disabled={busy || !registered || collecting.value}
+          disabled={busy || !unlocked.value || collecting.value}
           onClick={() => void run("read")}
         >
           保存済みのデータを集計

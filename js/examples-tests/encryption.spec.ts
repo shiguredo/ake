@@ -140,29 +140,42 @@ test("パスキーで暗号化したストアに WebRTC の統計情報を収集
   await page.waitForURL("**/encryption/");
   const collect = page.getByRole("button", { name: "収集を始める" });
   const read = page.getByRole("button", { name: "保存済みのデータを集計" });
+  const getKey = page.getByRole("button", { name: "鍵を取得する" });
   assert.ok(await collect.isDisabled());
+  assert.ok(await getKey.isDisabled());
   await page.getByRole("button", { name: "パスキーを登録" }).click();
   // 登録が終わるまで、ほかの操作は受け付けない。完了の表示を待ってから次へ進む
   await page.getByRole("status").filter({ hasText: "パスキーを登録しました" }).waitFor();
+  // 鍵を取得するまで、収集も集計もできない
+  assert.ok(await collect.isDisabled());
+  assert.ok(await read.isDisabled());
+  await getKey.click();
+  await page.getByRole("status").filter({ hasText: "鍵を取得しました" }).waitFor();
+  await page.getByText("鍵を取得済み").waitFor();
+  assert.ok(await collect.isEnabled());
   // 収集する前の集計では、空のファイルを作らない。
   await read.click();
   await page.getByRole("status").filter({ hasText: "保存済みのデータはありません" }).waitFor();
   assert.deepEqual(await storedHeaders(page), []);
 
   await collectStats(page);
-  // 一度本人確認を済ませると、ページを閉じるか鍵を破棄するまで使い回せる
-  await page.getByText("本人確認済み。ページを閉じるか、鍵を破棄するまで保持します。").waitFor();
   await read.click();
   const before = await checkTotals(page);
-  // 鍵を破棄すると、次の操作でまた本人確認を求める
+  // 鍵を破棄すると、収集も集計もできなくなる
   await page.getByRole("button", { name: "鍵を破棄する" }).click();
   await page.getByRole("status").filter({ hasText: "鍵を破棄しました" }).waitFor();
+  assert.ok(await collect.isDisabled());
+  assert.ok(await read.isDisabled());
   // 暗号化された Parquet だけが保存されている
   const headers = await storedHeaders(page);
   assert.ok(headers.length > 0 && headers.every((header) => header === "PARE"));
 
-  // 鍵がメモリに残っていない状態から、再度本人確認をして同じストアを開く。
+  // ページを読み込み直すと鍵は消えるので、もう一度鍵を取得して同じストアを開く。
   await page.reload();
+  assert.ok(await collect.isDisabled());
+  assert.ok(await read.isDisabled());
+  await getKey.click();
+  await page.getByRole("status").filter({ hasText: "鍵を取得しました" }).waitFor();
   await read.click();
   assert.equal(await checkTotals(page), before);
 
@@ -202,6 +215,10 @@ test("パスキーで暗号化したストアに WebRTC の統計情報を収集
   await page.getByRole("button", { name: "パスキーを登録" }).click();
   await remove.waitFor();
   await page.getByRole("status").filter({ hasText: "パスキーを登録しました" }).waitFor();
+  // 登録し直した後も、鍵を取得するまで集計はできない
+  assert.ok(await read.isDisabled());
+  await page.getByRole("button", { name: "鍵を取得する" }).click();
+  await page.getByRole("status").filter({ hasText: "鍵を取得しました" }).waitFor();
   assert.ok(await read.isEnabled());
 });
 
@@ -214,6 +231,8 @@ test("事前に予備を登録すると、元のパスキーを失っても同�
   const collect = page.getByRole("button", { name: "収集を始める" });
   // 登録が終わるまで、ほかの操作は受け付けない。完了の表示を待ってから次へ進む
   await page.getByRole("status").filter({ hasText: "パスキーを登録しました" }).waitFor();
+  await page.getByRole("button", { name: "鍵を取得する" }).click();
+  await page.getByRole("status").filter({ hasText: "鍵を取得しました" }).waitFor();
   await collectStats(page);
   await page.getByRole("button", { name: "保存済みのデータを集計" }).click();
   await checkTotals(page);
@@ -240,6 +259,9 @@ test("事前に予備を登録すると、元のパスキーを失っても同�
   await session.send("WebAuthn.removeCredential", { authenticatorId, credentialId });
   await page.reload();
   await useBackup.check();
+  // 予備のパスキーで鍵を取得してから集計する
+  await page.getByRole("button", { name: "鍵を取得する" }).click();
+  await page.getByRole("status").filter({ hasText: "鍵を取得しました" }).waitFor();
   await page.getByRole("button", { name: "保存済みのデータを集計" }).click();
   await checkTotals(page);
   await collectStats(page);
