@@ -18,7 +18,7 @@ import type {
  * メッセージの互換性を壊す変更では値を上げる。ワーカーの名前にも含めるため、値が
  * 違えば別のワーカーになり、古い版のワーカーと新しい版のタブが接続することはない。
  */
-export const WORKER_PROTOCOL_VERSION = 17;
+export const WORKER_PROTOCOL_VERSION = 18;
 
 /** メンテナンスで使う時計の値 */
 export interface MaintenanceClock {
@@ -54,6 +54,8 @@ export interface OpenRequest {
    * カタログに属するディレクトリは開けない。
    */
   readonly icebergCatalogName: string | undefined;
+  /** JSON 化する設定とは分けて、抽出不能な鍵を構造化複製で渡す */
+  readonly encryption: CryptoKey | undefined;
   /**
    * 起動時の復旧で、置き換え済みのセグメントを削除せずに一覧へ残すかどうか
    *
@@ -405,6 +407,7 @@ export interface GetFileRequest {
   readonly type: "getFile";
   readonly id: number;
   readonly path: string;
+  readonly decrypt: boolean;
 }
 
 /**

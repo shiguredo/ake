@@ -194,18 +194,18 @@ async function start(
   // ディレクトリが Iceberg のどのカタログのものかを、ストアの排他を保持している間に確かめる。
   // カタログごとの GC は、この排他を取れなかったときに何もしないため、ここで束縛して
   // おかないと、GC とワーカーの起動の間に別のカタログが同じディレクトリを扱い得る
-  if (request.icebergCatalogName !== undefined) {
+  try {
+    await (request.icebergCatalogName === undefined
+      ? storage.bindEncryption(request.encryption)
+      : storage.bindIcebergCatalog(request.icebergCatalogName, request.encryption));
+  } catch (error) {
+    // エンジンを起動する前に失敗した場合は、ストアの排他を解放して、開き直せるようにする
     try {
-      await storage.bindIcebergCatalog(request.icebergCatalogName);
-    } catch (error) {
-      // エンジンを起動する前に失敗した場合は、ストアの排他を解放して、開き直せるようにする
-      try {
-        await storage.close();
-      } catch {
-        // 排他の解放も失敗した場合は、ディレクトリを開けなかった原因を報告する
-      }
-      throw error;
+      await storage.close();
+    } catch {
+      // 排他の解放も失敗した場合は、ディレクトリを開けなかった原因を報告する
     }
+    throw error;
   }
   const clients = new Map<MessagePort, Set<Promise<void>>>();
   // ファイルの削除は、スナップショットの読み取りロックと排他にする。読み取り中に
@@ -362,14 +362,15 @@ function bindIcebergSettings(current: OpenStore, request: OpenRequest): void {
  * ストアの排他は、エンジンが起動している間ずっとこのワーカーが保持しているため、この
  * 検査の間に別のカタログの GC が同じディレクトリを削除することはない。
  *
- * 一度確かめた後は、同じカタログの接続では読み直さない。
+ * 一度確かめた後は、同じカタログの接続では名前を読み直さない。鍵は接続ごとに照合する。
  */
 async function bindIcebergCatalog(current: OpenStore, request: OpenRequest): Promise<void> {
   const catalogName = request.icebergCatalogName;
   if (catalogName === undefined || current.icebergCatalogName === catalogName) {
+    await current.storage.bindEncryption(request.encryption);
     return;
   }
-  await current.storage.bindIcebergCatalog(catalogName);
+  await current.storage.bindIcebergCatalog(catalogName, request.encryption);
   current.icebergCatalogName = catalogName;
 }
 
@@ -787,7 +788,16 @@ function handle(
       };
     }
     case "snapshot": {
-      return { kind: "snapshot", segments: openStore(port).runner.segments() };
+      const current = openStore(port);
+      // この起動中に作ったセグメントは、エンジンが知る平文の長さから保存時の長さに直す。
+      const segments = current.runner.segments();
+      for (const [index, segment] of segments.entries()) {
+        const bytes = current.storage.encryptedSize(segment.path);
+        if (bytes !== undefined) {
+          segments[index] = { ...segment, bytes };
+        }
+      }
+      return { kind: "snapshot", segments };
     }
     case "advanceClock": {
       return advanceClock(openStore(port), request);
@@ -798,7 +808,7 @@ function handle(
 /** ストアを開き直して別の世代から読まないよう、取得の前後で所有者を確認する */
 async function getFile(port: MessagePort, request: GetFileRequest): Promise<ResultValue> {
   const current = openStore(port);
-  const file = await current.storage.getFile(request.path);
+  const file = await current.storage.getFile(request.path, request.decrypt);
   if (openStore(port) !== current) {
     throw new Error("store was closed while opening a segment");
   }

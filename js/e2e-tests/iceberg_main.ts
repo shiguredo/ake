@@ -1938,6 +1938,185 @@ async function deletionRestartCompactionScenario(): Promise<Record<string, unkno
   }
 }
 
+/** 暗号化したテーブルの保存形式と、後で回収を確かめるファイルのパスを取得する */
+async function encryptedTableFiles(snapshot: CatalogSnapshot) {
+  const record = snapshot.records.get(BASIC_TABLE);
+  if (record === undefined) {
+    throw new Error("catalog record is missing");
+  }
+  const files = await filesOfIcebergCatalogRecord(snapshot, record);
+  const headers = await Promise.all(files.map((file) => file.slice(0, 4).text()));
+  // カタログのサイズは復号後ではなく、暗号化して OPFS に保存したファイルの長さである。
+  const sizesMatch = files.every(
+    (file, index) => record.dataFiles[index]?.sizeInBytes === String(file.size),
+  );
+  const vectors = record.deleteFiles ?? [];
+  return {
+    headers,
+    sizesMatch,
+    vectorCount: vectors.length,
+    paths: [
+      ...record.dataFiles.map((file) => file.relativePath),
+      ...vectors.map((file) => file.puffinRelativePath),
+    ],
+  };
+}
+
+/** 暗号化したファイルを書き直し、復旧後も削除位置とパーティションの保持期限が保たれるかを確かめる */
+async function encryptedMaintenance() {
+  const directory = newDirectory("encrypted-maint");
+  const hourMs = 3_600_000;
+  const encryption = crypto.getRandomValues(new Uint8Array(32));
+  const options = {
+    directory,
+    encryption,
+    autoCommit: false,
+    compaction: { automatic: false },
+    retention: { maxAgeMs: hourMs },
+    // 同じパーティションに入れる 2 回の書き込みが正時をまたがないよう、時計を正時に合わせる。
+    initialWallOffsetMs: -(Date.now() % hourMs),
+  };
+  // 3 時間前のパーティションに書き込み、統合後に現在の時計で開き直す。
+  const oldOptions = { ...options, initialWallOffsetMs: options.initialWallOffsetMs - 3 * hourMs };
+  let store: IcebergStore | undefined;
+  try {
+    store = await openTestStore(oldOptions);
+    const table = await store.openTable(BASIC_TABLE, BASIC_SCHEMA);
+    table.append({ id: 1, value: 1, name: "one" });
+    table.append({ id: 2, value: 2, name: "two" });
+    await store.commit();
+
+    // 追加したカラムを既定値で埋めて既存のファイルを書き直し、新旧のファイルから 1 行ずつ削除する。
+    const extended = await store.openTable(BASIC_TABLE, REQUIRED_EXTENDED_SCHEMA, {
+      defaults: REQUIRED_EXTENDED_DEFAULTS,
+    });
+    extended.append({ id: 3, value: 3, name: "three", note: "removed", level: 3 });
+    extended.append({ id: 4, value: 4, name: "four", note: "kept", level: 4 });
+    await store.commit();
+    const deleted = await store.deleteWhere(
+      BASIC_TABLE,
+      (row) => Number(row["id"]) === 2 || Number(row["id"]) === 3,
+    );
+    const inputs = await store.withSnapshot(encryptedTableFiles);
+    await store.close();
+
+    // 復旧したセグメントを統合すると、削除位置を出力の行位置に合わせて移す必要がある。
+    store = await openTestStore(oldOptions);
+    await store.openTable(BASIC_TABLE, REQUIRED_EXTENDED_SCHEMA);
+    const { compacted, replaced } = await store.compact();
+    await store.close();
+
+    // 統合したパーティションは起動時に期限切れに見えるが、猶予が過ぎるまでは読み取れる。
+    store = await openTestStore(options);
+    const current = await store.openTable(BASIC_TABLE, REQUIRED_EXTENDED_SCHEMA);
+    const output = await store.withSnapshot(encryptedTableFiles);
+    const recovered = summarizedRowsOf(await store.read(BASIC_TABLE));
+    const inputsRemoved = await waitForInputsDeleted(directory, inputs.paths);
+    current.append({ id: 5, value: 5, name: "five", note: "new", level: 5 });
+    await store.commit();
+    await storeInternalOperations(store).advanceClock(hourMs);
+    await store.commit();
+    return {
+      deleted,
+      compacted,
+      replaced,
+      recovered,
+      headers: [inputs.headers, output.headers],
+      sizesMatch: inputs.sizesMatch && output.sizesMatch,
+      vectorCounts: [inputs.vectorCount, output.vectorCount],
+      inputsRemoved,
+      expiryCandidates: store.startupExpiryCandidates.segments,
+      expiredRemoved: await waitForInputsDeleted(directory, output.paths),
+      remaining: idsOf(await store.read(BASIC_TABLE)),
+    };
+  } finally {
+    encryption.fill(0);
+    await store?.close();
+    await IcebergStore.destroy(directory);
+  }
+}
+
+/** 使用中の移行元と既存の移行先を保護し、移行の中断後は破棄してからやり直せるかを確かめる */
+async function encryptedCopyFailure() {
+  const source = {
+    directory: newDirectory("copy-source"),
+    encryption: crypto.getRandomValues(new Uint8Array(32)),
+  };
+  const destination = {
+    directory: newDirectory("copy-destination"),
+    encryption: crypto.getRandomValues(new Uint8Array(32)),
+  };
+  const copy = () => IcebergStore.copyEncrypted(source, destination);
+  const readDestination = async () => {
+    const store = await IcebergStore.open(destination);
+    try {
+      await store.openTable(BASIC_TABLE, BASIC_SCHEMA);
+      return idsOf(await store.read(BASIC_TABLE));
+    } finally {
+      await store.close();
+    }
+  };
+  let store: IcebergStore | undefined;
+  try {
+    store = await openTestStore({ ...source, autoCommit: false, compaction: { automatic: false } });
+    const table = await store.openTable(BASIC_TABLE, BASIC_SCHEMA);
+    for (const id of [1, 2]) {
+      table.append({ id, value: id, name: `row${id}` });
+      await store.commit();
+    }
+    const files = await store.withSnapshot(({ records }) => records.get(BASIC_TABLE)?.dataFiles);
+    const second = files?.[1];
+    if (files?.length !== 2 || second === undefined) {
+      throw new Error(`expected 2 source files, got ${files?.length ?? 0}`);
+    }
+    const inUseError = await errorOfOperation(copy);
+    await store.close();
+
+    // 移行先に別の行を保存して閉じる。鍵が一致しても既存のストアは上書きできない。
+    store = await IcebergStore.open(destination);
+    const existing = await store.openTable(BASIC_TABLE, BASIC_SCHEMA);
+    existing.append({ id: 99, value: 99, name: "existing" });
+    await store.commit();
+    await store.close();
+    const overwriteError = await errorOfOperation(copy);
+    const preserved = await readDestination();
+    await IcebergStore.destroy(destination.directory);
+
+    // 長さと末尾の 8 バイトを保ったまま、2 番目の Parquet の Footer の認証タグを壊す。
+    const file = await readOpfsFile(source.directory, second.relativePath);
+    const original = new Uint8Array(await file.arrayBuffer());
+    const damaged = new Uint8Array(original);
+    const view = new DataView(damaged.buffer);
+    const offset = view.byteLength - 9;
+    view.setUint8(offset, view.getUint8(offset) ^ 1);
+    await writeOpfsFile(source.directory, second.relativePath, damaged);
+    // Web Crypto の認証エラーはブラウザによってメッセージが空になる。
+    let rejected = false;
+    try {
+      await copy();
+    } catch {
+      rejected = true;
+    }
+    const incompleteError = await errorOfOperation(async () => {
+      const incomplete = await IcebergStore.open(destination);
+      await incomplete.close();
+    });
+
+    // 部分的な移行先を破棄し、元の暗号文を戻せば、同じディレクトリへ移行し直せる。
+    await IcebergStore.destroy(destination.directory);
+    await writeOpfsFile(source.directory, second.relativePath, original);
+    await copy();
+    const retried = await readDestination();
+    return { inUseError, overwriteError, preserved, rejected, incompleteError, retried };
+  } finally {
+    source.encryption.fill(0);
+    destination.encryption.fill(0);
+    await store?.close();
+    await IcebergStore.destroy(source.directory);
+    await IcebergStore.destroy(destination.directory);
+  }
+}
+
 /**
  * カラム追加のコミット前に、追加前のファイルを読めるかを確かめる
  *
@@ -8060,6 +8239,8 @@ declare global {
       closeIcebergShared: () => Promise<void>;
       partitionSwitchRoundTrip: (directory: string) => Promise<Record<string, unknown>>;
       multiPartitionCompact: (directory: string) => Promise<Record<string, unknown>>;
+      encryptedMaintenance: typeof encryptedMaintenance;
+      encryptedCopyFailure: typeof encryptedCopyFailure;
       schemaExtensionAfterCompact: (directory: string) => Promise<Record<string, unknown>>;
       schemaExtensionThenCompaction: (directory: string) => Promise<Record<string, unknown>>;
       compactionPublishFailure: (directory: string) => Promise<Record<string, unknown>>;
@@ -8129,6 +8310,8 @@ window.icebergExperiment = {
   closeIcebergShared,
   partitionSwitchRoundTrip,
   multiPartitionCompact,
+  encryptedMaintenance,
+  encryptedCopyFailure,
   schemaExtensionAfterCompact,
   schemaExtensionThenCompaction,
   compactionPublishFailure,

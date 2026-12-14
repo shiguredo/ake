@@ -7,14 +7,39 @@ import { normalizeSnapshotRetention, normalizeUnsupportedOptions } from "../src/
 import { Store } from "../src/index.ts";
 
 /** 設定の検証で拒否されたエラーを取り出す */
-async function rejectionOf(options: Parameters<typeof Store.open>[0]): Promise<unknown> {
+async function errorOf(operation: Promise<unknown>): Promise<unknown> {
   try {
-    await Store.open(options);
+    await operation;
   } catch (error) {
     return error;
   }
   return undefined;
 }
+
+function rejectionOf(options: Parameters<typeof Store.open>[0]): Promise<unknown> {
+  return errorOf(Store.open(options));
+}
+
+test("同じディレクトリへの移行、鍵の指定漏れ、無効な移行元や移行先は拒否する", async () => {
+  const from = { directory: "original" };
+  const to = { directory: "encrypted", encryption: crypto.getRandomValues(new Uint8Array(32)) };
+  assert.instanceOf(await errorOf(Store.copyEncrypted(to, to)), RangeError);
+  assert.instanceOf(await errorOf(Store.copyEncrypted({ directory: "../" }, to)), RangeError);
+  assert.instanceOf(
+    // @ts-expect-error 暗号化を意図した移行で平文を保存してはならない
+    await errorOf(Store.copyEncrypted(from, { directory: "encrypted" })),
+    TypeError,
+  );
+  const invalid = new Uint8Array(31);
+  assert.instanceOf(
+    await errorOf(Store.copyEncrypted({ ...from, encryption: invalid }, to)),
+    RangeError,
+  );
+  assert.instanceOf(
+    await errorOf(Store.copyEncrypted(from, { ...to, encryption: invalid })),
+    RangeError,
+  );
+});
 
 test("ストアの既定の保持期間は 30 日で、明示したときだけテーブルの上限になる", () => {
   const dayMs = 86_400_000;
@@ -64,6 +89,15 @@ test("データの保持期間は無効にできない", async () => {
   const error = await rejectionOf({ directory: "ake", retention: false });
   assert.ok(error instanceof TypeError, `TypeError ではない: ${String(error)}`);
   assert.match(error.message, /retention/u);
+});
+
+test("暗号鍵が 32 バイトでなければストレージに触れる前に拒否する", async () => {
+  // Web Crypto では有効な AES-128 と AES-192 も、ストアでは受け付けない。
+  for (const length of [0, 16, 24, 31, 33]) {
+    const rejection = await rejectionOf({ directory: "ake", encryption: new Uint8Array(length) });
+    assert.ok(rejection instanceof RangeError, `RangeError ではない: ${String(rejection)}`);
+    assert.match(rejection.message, /encryption/u);
+  }
 });
 
 test("データの有効期限が正の安全な整数でなければ Iceberg のストアを開けない", async () => {

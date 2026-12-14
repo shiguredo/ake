@@ -73,6 +73,139 @@ test("公開 API で行を保存し、Iceberg と Parquet として読み取れ�
   await page.evaluate((name) => window.publicAkeTest.destroy(name), directory);
 });
 
+test("暗号化したストアを開き直して追記しても既存の暗号文は変わらない", async ({ page }) => {
+  const directory = storeDirectory("public-encryption");
+  await openPage(page);
+
+  // 鍵はブラウザ内にだけ置く。ファイルの統合と通常の追記を区別するため、自動統合を止める。
+  const result = await page.evaluate(async (name) => {
+    const api = window.publicAkeTest;
+    const encryption = crypto.getRandomValues(new Uint8Array(32));
+    const options = { directory: name, encryption, compaction: { automatic: false } };
+    async function appendOne(id: number) {
+      await api.openStore(options);
+      try {
+        await api.appendRows(id, 1);
+        await api.commit();
+        return { files: await api.storedFiles(), ids: await api.readIds() };
+      } finally {
+        await api.close();
+      }
+    }
+    try {
+      const before = await appendOne(1);
+      const after = await appendOne(2);
+      // 再暗号化すると IV が変わる。復号結果だけでなく同じパスの全バイトを比較する。
+      const unchanged = [...before.files].every(([path, bytes]) => {
+        const stored = after.files.get(path);
+        return (
+          stored?.length === bytes.length && bytes.every((byte, index) => byte === stored[index])
+        );
+      });
+      const decoder = new TextDecoder();
+      const headers = [...after.files.values()].map((bytes) =>
+        decoder.decode(bytes.subarray(0, 4)),
+      );
+      return { previous: before.files.size, unchanged, headers, ids: [before.ids, after.ids] };
+    } finally {
+      encryption.fill(0);
+      await api.destroy(name);
+    }
+  }, directory);
+  assert.equal(result.previous, 1);
+  assert.ok(result.unchanged, "追記前のファイルが消失したか、暗号文が変更された");
+  assert.deepEqual(result.headers, ["PARE", "PARE"]);
+  assert.deepEqual(result.ids, [[1], [1, 2]]);
+});
+
+test("平文からの移行と鍵更新は元のストアを変更せず、削除位置も引き継ぐ", async ({ page }) => {
+  await openPage(page);
+  const result = await page.evaluate(
+    async ([plain, encrypted, rotated]) => {
+      const api = window.publicAkeTest;
+      const first = {
+        directory: encrypted,
+        encryption: crypto.getRandomValues(new Uint8Array(32)),
+      };
+      const next = { directory: rotated, encryption: crypto.getRandomValues(new Uint8Array(32)) };
+      const source = { directory: plain };
+      // page.evaluate の外の関数はブラウザ内から呼べない。
+      const mismatch = /key mismatch/u;
+      const keyMismatch = async (operation: Promise<unknown>) => {
+        try {
+          await operation;
+          return false;
+        } catch (error) {
+          return error instanceof Error && mismatch.test(error.message);
+        }
+      };
+      const read = async (options: Parameters<typeof api.openStore>[0]) => {
+        await api.openStore(options);
+        try {
+          return await api.readIds();
+        } finally {
+          await api.close();
+        }
+      };
+      try {
+        await api.openStore(source);
+        try {
+          await api.appendRows(1, 4);
+          await api.commit();
+          await api.deleteRows([2, 4]);
+        } finally {
+          await api.close();
+        }
+        await api.copyEncrypted(source, first);
+        // 移行元の鍵の照合が終わるまで、移行先を作らない。同じ移行先で再試行できる。
+        const wrongSource = await keyMismatch(
+          api.copyEncrypted({ ...first, encryption: next.encryption }, next),
+        );
+        await api.copyEncrypted(first, next);
+        const wrongKey = await keyMismatch(read({ ...next, encryption: first.encryption }));
+        await api.openStore({ ...next, compaction: { automatic: false } });
+        let copied;
+        try {
+          const exported = await api.checkEncryptedExport(rotated);
+          await api.appendRows(5, 1);
+          await api.commit();
+          const files = await api.storedFiles();
+          const headers = [...files.values()].map((bytes) =>
+            new TextDecoder().decode(bytes.subarray(0, 4)),
+          );
+          copied = { exported, headers, ids: await api.readIds() };
+        } finally {
+          await api.close();
+        }
+        // 移行先の追記は、どちらの移行元にも影響しない。
+        return {
+          ...copied,
+          wrongSource,
+          wrongKey,
+          plainIds: await read(source),
+          firstIds: await read(first),
+        };
+      } finally {
+        first.encryption.fill(0);
+        next.encryption.fill(0);
+        for (const directory of [plain, encrypted, rotated]) {
+          await api.destroy(directory);
+        }
+      }
+    },
+    [storeDirectory("plain"), storeDirectory("encrypted"), storeDirectory("rotated")] as const,
+  );
+  assert.deepEqual(result, {
+    wrongSource: true,
+    wrongKey: true,
+    exported: true,
+    headers: ["PARE", "PARE"],
+    ids: [1, 3, 5],
+    plainIds: [1, 3],
+    firstIds: [1, 3],
+  });
+});
+
 test("公開 API で削除した行を読み取りから除外する", async ({ page }) => {
   const directory = storeDirectory("public-delete");
   await openPage(page);

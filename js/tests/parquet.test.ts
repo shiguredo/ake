@@ -18,6 +18,7 @@ import {
   readParquetFooter,
   timestampToDate,
 } from "../src/api/index.ts";
+import { decryptParquet, encryptParquet } from "../src/encryption/parquet.ts";
 import { EngineRunner } from "../src/engine.ts";
 import type { JsonColumnDefinition } from "../src/json.ts";
 import type { ColumnData, FieldDefinition } from "../src/schema.ts";
@@ -102,16 +103,26 @@ async function ensureTestWasm(): Promise<void> {
 }
 
 /** エンジンで Parquet ファイルを 1 つ書き、そのバイト列を返す */
-async function buildFile(): Promise<Uint8Array<ArrayBuffer>> {
+async function buildFile(groups = 1, batchesPerGroup = 1): Promise<Uint8Array<ArrayBuffer>> {
   const storage = new MemoryStorage();
-  const { runner } = await EngineRunner.start(await loadWasm(), storage, options(), {
+  const settings = options();
+  const { runner } = await EngineRunner.start(await loadWasm(), storage, settings, {
     onSegmentFailed: (path) => {
       assert.fail(`セグメントが破棄された: ${path}`);
     },
   });
   try {
     runner.createTable("test", FIELDS);
-    assert.equal(runner.append("test", sampleColumns(), 0), "ok");
+    // 同じセグメントの中でローグループを分け、辞書を使えるように文字列を繰り返す。
+    for (let group = 0; group < groups; group += 1) {
+      const time = group * settings.rowGroupIntervalMs;
+      for (let batch = 0; batch < batchesPerGroup; batch += 1) {
+        assert.equal(runner.append("test", sampleColumns(), time), "ok");
+      }
+      if (group + 1 < groups) {
+        runner.tick(time + settings.rowGroupIntervalMs);
+      }
+    }
     await runner.commit();
   } finally {
     await runner.close();
@@ -155,6 +166,51 @@ async function buildJsonFile(): Promise<Uint8Array<ArrayBuffer>> {
   }
   return new Uint8Array(stored);
 }
+
+function generateKey(): Promise<CryptoKey> {
+  return crypto.subtle.generateKey({ name: "AES-GCM", length: 256 }, false, ["encrypt", "decrypt"]);
+}
+
+/** 同じ内容でも毎回違う暗号文になり、復号すると元のファイルに戻る */
+test("Parquet のページ、辞書、統計、VARIANT を含む Footer を暗号化できる", async () => {
+  const key = await generateKey();
+  const multiple = await buildFile(3, 32);
+  const footer = await readParquetFooter(multiple);
+  assert.equal(footer.rowGroupOffsets.length, 3);
+  // OPFS での同期と同様、ローグループごとの入力を連結せずに渡す。
+  // 復号で先頭から書き戻しても、後続の辞書やページを壊さないことを確かめる。
+  const boundaries = [0, ...footer.rowGroupOffsets];
+  const chunks = boundaries.map((start, index) => multiple.subarray(start, boundaries[index + 1]));
+  const file = new File([await encryptParquet(chunks, key)], "multiple.parquet");
+  assert.deepEqual(await decryptParquet(file, key), multiple);
+  // 15 個以上では、Thrift のリストの長さが型と別のバイトに書かれる。
+  for (const plain of [await buildFile(), multiple, await buildFile(15), await buildJsonFile()]) {
+    const encrypted = await encryptParquet(plain, key);
+    assert.equal(new TextDecoder().decode(encrypted.subarray(0, 4)), "PARE");
+    assert.equal(new TextDecoder().decode(encrypted.subarray(-4)), "PARE");
+    assert.notDeepEqual(encrypted, await encryptParquet(plain, key));
+    assert.deepEqual(await decryptParquet(encrypted, key), plain);
+  }
+});
+
+/** Footer だけでなく各ページも認証する。鍵なしの平文に差し替えられても読まない */
+test("誤鍵、平文、切り詰め、ページと Footer の改変を拒否する", async () => {
+  const key = await generateKey();
+  const other = await generateKey();
+  const plain = await buildFile();
+  const file = await encryptParquet(plain, key);
+  assert.isDefined(await captureRejection(() => decryptParquet(file, other)));
+  const firstBody = 8 + new DataView(file.buffer).getUint32(4, true);
+  const corrupt = [plain, file.subarray(1), file.subarray(0, -1)];
+  for (const position of [4, 8, firstBody + 4, file.length - 9, file.length - 8]) {
+    const bytes = file.slice();
+    bytes[position] = new DataView(bytes.buffer).getUint8(position) ^ 1;
+    corrupt.push(bytes);
+  }
+  for (const bytes of corrupt) {
+    assert.isDefined(await captureRejection(() => decryptParquet(bytes, key)));
+  }
+});
 
 /** 非同期の処理が、期待した種類の Parquet のエラーになることを確かめる */
 async function expectParquetError(

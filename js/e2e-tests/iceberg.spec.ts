@@ -2555,6 +2555,44 @@ test("複数パーティションのコンパクションが、書き換えて�
   assert.equal(result["dataFiles"], 2);
 });
 
+test("暗号化したテーブルの統合後も削除位置を保ち、期限切れのファイルだけを回収する", async ({
+  page,
+}) => {
+  await page.goto("/iceberg.html");
+  await page.waitForFunction(() => typeof window.icebergExperiment === "object");
+  const result = await page.evaluate(() => window.icebergExperiment.encryptedMaintenance());
+  // スキーマを広げたときの書き換えと、コンパクションのどちらも平文を保存しない。
+  assert.deepEqual(result.headers, [["PARE", "PARE"], ["PARE"]]);
+  assert.ok(result.sizesMatch, "暗号文のサイズがカタログと一致しない");
+  assert.equal(result.deleted, 2);
+  assert.equal(result.compacted, 1);
+  assert.equal(result.replaced, 2);
+  assert.deepEqual(result.vectorCounts, [2, 1]);
+  assert.deepEqual(result.recovered, [
+    { id: 1, note: "backfilled", level: 42 },
+    { id: 4, note: "kept", level: 4 },
+  ]);
+  assert.ok(result.inputsRemoved, "統合前の Parquet または Puffin が残っている");
+  assert.equal(result.expiryCandidates, 1);
+  assert.ok(result.expiredRemoved, "期限切れの Parquet または Puffin が残っている");
+  assert.deepEqual(result.remaining, [5]);
+});
+
+test("鍵の移行は使用中の移行元と既存の移行先を拒否し、中断した移行先は破棄して再利用できる", async ({
+  page,
+}) => {
+  await page.goto("/iceberg.html");
+  await page.waitForFunction(() => typeof window.icebergExperiment === "object");
+  const result = await page.evaluate(() => window.icebergExperiment.encryptedCopyFailure());
+  assert.match(result.inUseError, /already open|in use/u);
+  assert.notEqual(result.overwriteError, "", "既存の移行先への書き込みを拒否していない");
+  assert.deepEqual(result.preserved, [99]);
+  // 破損したファイルだけを読み飛ばした不完全なストアを公開してはならない。
+  assert.ok(result.rejected, "破損したファイルを含む移行が成功した");
+  assert.match(result.incompleteError, /incomplete encrypted copy/u);
+  assert.deepEqual(result.retried, [1, 2]);
+});
+
 test("0 ファイルのテーブルのスキーマ拡張は、コンパクションの後も commit できる", async ({
   page,
 }) => {

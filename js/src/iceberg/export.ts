@@ -3,6 +3,7 @@
 
 import { readParquetFooter } from "../api/parquet.ts";
 import type { ParquetFooter } from "../api/parquet.ts";
+import { decryptParquet } from "../encryption/parquet.ts";
 import type { JsonSchema } from "../json_types.ts";
 import { fieldsOf } from "../schema.ts";
 import type { PartitionSpec, Schema } from "../schema.ts";
@@ -14,6 +15,7 @@ import type {
   ManifestColumnStatistics,
   CatalogDeleteFile,
 } from "./catalog.ts";
+import { shreddedColumnsOf } from "./catalog_schema.ts";
 import { encodeIcebergSnapshot, fieldsForJson, originOf } from "./encode.ts";
 import type { FileForEncoding, IcebergFieldDefinition, ReplacedFileTotals } from "./encode.ts";
 
@@ -27,7 +29,7 @@ interface BuildOptions {
   readonly directory: string;
   /** テーブルの名前 */
   readonly table: string;
-  /** 組み立ての対象にするスナップショット */
+  /** 組み立ての対象にするスナップショット。暗号化したストアでは復号せずに取得する */
   readonly snapshot: Snapshot;
   /** メタデータのバージョン。省略した場合は 1 にする */
   readonly version?: number;
@@ -270,9 +272,43 @@ function previousFilesOf(record: CatalogRecord): Map<string, DataFileOrigin> {
 
 /** IndexedDB への公開に使う版の情報を加えた組み立てオプション */
 interface BuildFromFieldsOptions extends BuildOptions {
+  readonly encryption?: CryptoKey | undefined;
   readonly fields: readonly IcebergFieldDefinition[];
   readonly previous?: CatalogRecord;
   readonly retained?: readonly CatalogRecord[];
+}
+
+// getFile はスナップショットごとに作られ、返すファイルが復号済みかどうかもこの関数で決まる。
+// スナップショットを展開して渡されても、公開オブジェクトに鍵を持たせずに区別できる。
+const encryptedSnapshots = new WeakMap<
+  Snapshot["getFile"],
+  ReadonlyMap<string, CatalogRecord> | "decrypted"
+>();
+
+/** 暗号化したストアの公開スナップショットを、同じ時点のカタログに結び付ける */
+export function registerEncryptedSnapshot(
+  snapshot: Snapshot & { readonly records: ReadonlyMap<string, CatalogRecord> },
+  decrypt: boolean,
+): void {
+  encryptedSnapshots.set(snapshot.getFile, decrypt ? "decrypted" : snapshot.records);
+}
+
+/** 暗号化した Parquet の行数は、公開後はカタログ、公開前は必要に応じて Footer から取得する */
+type EncryptedSource = { readonly rows: ReadonlyMap<string, bigint> } | { readonly key: CryptoKey };
+
+function encryptedSourceOf(options: BuildFromFieldsOptions): EncryptedSource | undefined {
+  const records = encryptedSnapshots.get(options.snapshot.getFile);
+  if (records === "decrypted") {
+    // OPFS にあるのは暗号文であり、復号済みの File の長さやオフセットでは参照できない。
+    throw new TypeError(
+      "cannot build Iceberg metadata from a decrypted snapshot; use Store.snapshot() without decrypt",
+    );
+  }
+  if (records !== undefined) {
+    const files = records.get(options.table)?.dataFiles;
+    return { rows: new Map(files?.map((file) => [file.relativePath, BigInt(file.recordCount)])) };
+  }
+  return options.encryption === undefined ? undefined : { key: options.encryption };
 }
 
 /** File と、Rust へ渡す確定済みの情報を組み合わせる */
@@ -314,7 +350,10 @@ function lineageFieldsOf(
   };
 }
 
-async function collectFiles(options: BuildFromFieldsOptions): Promise<FileEntry[]> {
+async function collectFiles(
+  options: BuildFromFieldsOptions,
+  encrypted: EncryptedSource | undefined,
+): Promise<FileEntry[]> {
   const segments = options.snapshot.segments
     .filter((segment) => segment.table === options.table)
     .toSorted((left, right) => {
@@ -335,14 +374,28 @@ async function collectFiles(options: BuildFromFieldsOptions): Promise<FileEntry[
     const rewritten = options.rewrittenFiles?.get(segment.path);
     // 既存ファイルはカタログの統計を使い、情報がない場合だけ Footer を読む。
     let footer: ParquetFooter | undefined;
-    let splitOffsets = origin?.splitOffsets;
+    // 暗号化した列の最小値や最大値を平文の manifest とカタログに複製しない。
+    // 復号したファイルのオフセットも、保存したファイルの位置とは異なるため使わない。
+    let splitOffsets = encrypted === undefined ? origin?.splitOffsets : [];
     if (splitOffsets === undefined) {
       footer = await footerOf(options.directory, segment.path, file);
       splitOffsets = footer.rowGroupOffsets.map(String);
     }
     let recordCount: bigint;
     let statistics: ManifestColumnStatistics | undefined;
-    if (origin?.recordCount !== undefined && origin.statistics !== undefined) {
+    if (encrypted !== undefined && "rows" in encrypted) {
+      // 公開スナップショットの全セグメントには、再起動直後でもカタログに行数がある。
+      const rows = encrypted.rows.get(segment.path);
+      if (rows === undefined) {
+        throw new Error(`missing encrypted data file in snapshot catalog: path=${segment.path}`);
+      }
+      recordCount = rows;
+    } else if (encrypted !== undefined) {
+      recordCount =
+        segment.rows ??
+        origin?.recordCount ??
+        (await readRecordCountOf(options.directory, segment, encrypted.key));
+    } else if (origin?.recordCount !== undefined && origin.statistics !== undefined) {
       ({ recordCount, statistics } = origin);
     } else {
       footer ??= await footerOf(options.directory, segment.path, file);
@@ -373,7 +426,8 @@ export async function buildIcebergFromFields(
   options: BuildFromFieldsOptions,
 ): Promise<IcebergTableData> {
   const { deleteFiles: buildDeleteFiles, ...encodeOptions } = options;
-  const entries = await collectFiles(options);
+  const encrypted = encryptedSourceOf(options);
+  const entries = await collectFiles(options, encrypted);
   const version = options.version ?? 1;
   const deletedFiles: FileForEncoding[] = (options.deletedFiles ?? []).flatMap((file) => {
     if (file.addedSnapshotId === undefined || file.dataSequenceNumber === undefined) {
@@ -386,7 +440,9 @@ export async function buildIcebergFromFields(
         sizeInBytes: file.sizeInBytes,
         recordCount: file.recordCount,
         ...(file.firstRowId === undefined ? {} : { firstRowId: file.firstRowId }),
-        ...(file.statistics === undefined ? {} : { statistics: file.statistics }),
+        ...(encrypted !== undefined || file.statistics === undefined
+          ? {}
+          : { statistics: file.statistics }),
         addedSnapshotId: file.addedSnapshotId,
         dataSequenceNumber: file.dataSequenceNumber,
         deleted: true,
@@ -529,12 +585,17 @@ async function buildMaintenanceSnapshot(
   const deleteFiles = (record.deleteFiles ?? []).filter(
     (file) => !removedPaths.has(file.referencedDataFile),
   );
+  // スキーマだけでは JSON の Shredding 構成を復元できない。期限切れ処理や鍵の移行でも引き継ぐ。
+  const shredded = shreddedColumnsOf(record.metadataBytes);
   const { fileOrigins, deleteManifestPath, deleteManifestBytes, ...artifacts } =
     await encodeIcebergSnapshot({
       retained,
       directory,
       table: record.table,
       previous: record,
+      ...(shredded === undefined
+        ? {}
+        : { properties: { "ake.shredded-columns": shredded.join(",") } }),
       version,
       operation,
       ...(partition === undefined ? {} : { partition }),
@@ -591,7 +652,12 @@ async function buildMaintenanceSnapshot(
     manifestBytesByPath,
     ...(deleteManifestPath === undefined ? {} : { deleteManifestPath }),
     ...(deleteManifestBytes === undefined ? {} : { deleteManifestBytes }),
-    ...(deleteFiles.length === 0 ? {} : { deleteFiles }),
+    // 新しい Puffin を書いた場合も、次の公開時には既存の削除ベクターとして扱う。
+    ...(deleteFiles.length === 0
+      ? {}
+      : {
+          deleteFiles: deleteFiles.map(({ newlyAdded: _newlyAdded, ...file }) => file),
+        }),
   };
 }
 
@@ -689,9 +755,11 @@ function fileNameOf(path: string): string {
 export async function readRecordCountOf(
   storeDirectory: string,
   segment: SegmentInfo,
+  encryption?: CryptoKey,
 ): Promise<bigint> {
   const file = await readStoreFile(storeDirectory, segment.path);
-  const footer = await readParquetFooter(file);
+  const source = encryption === undefined ? file : await decryptParquet(file, encryption);
+  const footer = await readParquetFooter(source);
   return BigInt(footer.numRows);
 }
 

@@ -23,17 +23,23 @@
 // 直接依頼されるファイルの取得が交差すると、削除の途中のファイルを読んだり、閉じる途中の
 // ストリームへ書き込んだりするためである。
 
+import { decryptParquet, ParquetEncryptor } from "../encryption/parquet.ts";
 import { acquireLock, UNAVAILABLE } from "../lock.ts";
 import { validateName } from "../schema.ts";
 import { isPartitionDirectoryName } from "../segment_path.ts";
 import type { FileEntry } from "../wasm.ts";
 import type { StorageBackend } from "./backend.ts";
+import { createEncryptionBinding, verifyEncryptionBinding } from "./encryption.ts";
+import type { PendingWrite } from "./encryption.ts";
 
 /** パスの区切り文字 */
 const SEPARATOR = "/";
 
 /** ディレクトリの取り違えを防ぐ、Iceberg カタログ名の記録 */
 const ICEBERG_CATALOG_FILE = "iceberg-catalog";
+
+/** 鍵の照合に使う検証値。将来の版も同じ名前にして、未対応の版を平文と誤認しないようにする */
+const ENCRYPTION_FILE = "ake-encryption";
 
 /** エラーが、対象の不在を表すかどうかを返す */
 function isNotFound(error: unknown): boolean {
@@ -44,23 +50,35 @@ function isNotFound(error: unknown): boolean {
 async function icebergCatalogBinding(
   directory: FileSystemDirectoryHandle,
   catalogName: string,
-): Promise<boolean> {
+): Promise<"plain" | "encrypted" | undefined> {
   try {
     const handle = await directory.getFileHandle(ICEBERG_CATALOG_FILE);
     const binding = await handle.getFile();
     if (binding.size === 0) {
-      return false;
+      return undefined;
     }
     const actual: unknown = JSON.parse(await binding.text());
+    // 平文ストアは従来どおり名前だけを記録する。暗号化を知らない版は、オブジェクトを
+    // 名前の不一致として拒否するため、暗号化ストアに平文を追記することがない。
+    if (
+      typeof actual === "object" &&
+      actual !== null &&
+      "catalogName" in actual &&
+      actual.catalogName === catalogName &&
+      "encryption" in actual &&
+      actual.encryption === "AES_GCM_V1"
+    ) {
+      return "encrypted";
+    }
     if (actual !== catalogName) {
       throw new Error(
         `store belongs to a different iceberg catalog: expected=${JSON.stringify(catalogName)}, actual=${JSON.stringify(actual)}`,
       );
     }
-    return true;
+    return "plain";
   } catch (error) {
     if (isNotFound(error)) {
-      return false;
+      return undefined;
     }
     throw error;
   }
@@ -91,16 +109,19 @@ interface OpenFile {
   pending: PendingWrite[];
   /** `pending` のバイト数の合計 */
   pendingBytes: number;
-}
-
-/** ストリームへ書き込む前の write */
-interface PendingWrite {
-  readonly offset: number;
-  readonly bytes: Uint8Array<ArrayBuffer>;
+  /**
+   * 暗号化しながら書き込むための変換
+   *
+   * 暗号化しない場合は undefined である。暗号化する場合は平文を `pending` に
+   * 溜めず、ページごとに変換して直ちにストリームへ書き出す。
+   */
+  readonly encryptor: ParquetEncryptor | undefined;
+  /** 暗号化してストリームへ書き出したバイト数 */
+  encryptedBytes: number;
 }
 
 /**
- * メモリに保持する write の上限 (バイト)
+ * 暗号化しない場合にメモリに保持する write の上限 (バイト)
  *
  * コミットまでは write をまとめるが、大きなローグループを書くときにメモリを保持し続けない
  * よう、この量を超えたらストリームへ書き出す。ストリームを閉じるまでファイルには
@@ -200,6 +221,12 @@ export class OpfsStorage implements StorageBackend {
   readonly #releaseLock: () => Promise<void>;
   /** 書き込みのために開いているファイル (キーはパス) */
   readonly #openFiles = new Map<string, OpenFile>();
+  /** 最初の接続で確定する。鍵なしで接続済みの状態と、未照合の状態を区別する */
+  #encryption:
+    | { readonly key: CryptoKey | undefined; readonly binding: Blob | undefined }
+    | undefined;
+  /** 今回の起動後に暗号化して同期したファイルの物理サイズ。起動時の既存ファイルは list で分かる */
+  readonly #encryptedSizes = new Map<string, bigint>();
   /** FIFO に積まれた、まだ実行していない操作 */
   readonly #queue: (() => Promise<void>)[] = [];
   /** FIFO の操作を実行中かどうか */
@@ -214,8 +241,11 @@ export class OpfsStorage implements StorageBackend {
     this.#releaseLock = releaseLock;
   }
 
-  /** OPFS の直下にある指定した名前のディレクトリを、ストアのルートとして開く */
-  static async open(directory: string): Promise<OpfsStorage> {
+  /**
+   * OPFS 直下のディレクトリを開く。通常はなければ作り、移行元は既存、移行先は新規に限る。
+   * 存在の確認もディレクトリの作成も、同じストアの排他ロックを保持したまま行う。
+   */
+  static async open(directory: string, mode?: "existing" | "new"): Promise<OpfsStorage> {
     // ロックの名前 (DOMString) と OPFS のディレクトリの名前 (USVString) の食い違いで、
     // 別のストアが同じディレクトリを指さないようにする
     validateDirectory(directory);
@@ -226,7 +256,11 @@ export class OpfsStorage implements StorageBackend {
     }
     try {
       const origin = await navigator.storage.getDirectory();
-      const root = await origin.getDirectoryHandle(directory, { create: true });
+      // 空ディレクトリでも既存の移行先としては使わない。不在が確認できない場合も拒否する。
+      if (mode === "new" && !(await directoryIsMissing(origin, directory))) {
+        throw new Error(`store directory already exists: directory=${directory}`);
+      }
+      const root = await origin.getDirectoryHandle(directory, { create: mode !== "existing" });
       return new OpfsStorage(root, releaseLock);
     } catch (error) {
       // 取得に失敗した場合も、ロックを解放して再試行できるようにする
@@ -235,20 +269,100 @@ export class OpfsStorage implements StorageBackend {
     }
   }
 
-  /** Iceberg のカタログ名を、ディレクトリの排他を保持している間に記録する */
-  bindIcebergCatalog(catalogName: string): Promise<void> {
+  /** ディレクトリの排他を保持している間に、起動時や別タブから渡された鍵を照合する */
+  bindEncryption(key: CryptoKey | undefined): Promise<void> {
+    return this.#enqueue(() => this.#bindEncryption(key));
+  }
+
+  /** FIFO の中でだけ呼ぶ。照合が失敗しても、接続済みのタブが使っている鍵は変えない */
+  async #bindEncryption(key?: CryptoKey, bindingRequired = false): Promise<void> {
+    const directory = this.#root.name;
+    if (this.#encryption !== undefined) {
+      if (bindingRequired && this.#encryption.binding === undefined) {
+        throw new Error("store encryption binding is missing");
+      }
+      await verifyEncryptionBinding(directory, key, this.#encryption.binding);
+      return;
+    }
+
+    let handle: FileSystemFileHandle | undefined;
+    try {
+      handle = await this.#root.getFileHandle(ENCRYPTION_FILE);
+    } catch (error) {
+      // 検証値の読み込みに失敗したストアを、未設定とみなして上書きしてはならない。
+      if (!isNotFound(error)) {
+        throw error;
+      }
+    }
+    let binding: Blob | undefined;
+    if (handle !== undefined) {
+      binding = await handle.getFile();
+      await verifyEncryptionBinding(directory, key, binding);
+    } else if (bindingRequired) {
+      // 検証値だけが失われた場合も、平文ストアや新規ストアとみなしてはならない。
+      throw new Error("store encryption binding is missing");
+    } else if (key !== undefined) {
+      // 暗号化を有効にする初回だけ、既存のセグメントとの混在を防ぐために列挙する。
+      const entries: FileEntry[] = [];
+      await OpfsStorage.#walk(this.#root, "", entries);
+      if (entries.some(({ path }) => path.endsWith(".parquet"))) {
+        throw new Error("cannot enable encryption on a store with existing segments");
+      }
+      binding = await createEncryptionBinding(directory, key);
+      await this.#saveEncryptionBinding(binding);
+    }
+    this.#encryption = { key, binding };
+  }
+
+  /** 作成途中で中断しても、書きかけの検証値を次の起動で読み込まないようにする */
+  async #saveEncryptionBinding(binding: Blob): Promise<void> {
+    const handle = await this.#root.getFileHandle(`${ENCRYPTION_FILE}.tmp`, { create: true });
+    if (!isMovable(handle)) {
+      throw new Error("FileSystemFileHandle.move is not supported in this browser");
+    }
+    const stream = await handle.createWritable();
+    try {
+      await stream.write(binding);
+      await stream.close();
+    } catch (error) {
+      await stream.abort().catch(() => {});
+      throw error;
+    }
+    await handle.move(this.#root, ENCRYPTION_FILE);
+  }
+
+  /** ディレクトリの排他を保持している間にカタログ名と鍵を照合し、両方の確認後に記録する */
+  bindIcebergCatalog(catalogName: string, key?: CryptoKey): Promise<void> {
     return this.#enqueue(async () => {
-      if (!(await icebergCatalogBinding(this.#root, catalogName))) {
+      const mode = await icebergCatalogBinding(this.#root, catalogName);
+      await this.#bindEncryption(key, mode === "encrypted");
+      if (mode === undefined || (mode === "plain" && key !== undefined)) {
+        const binding = key === undefined ? catalogName : { catalogName, encryption: "AES_GCM_V1" };
         const handle = await this.#root.getFileHandle(ICEBERG_CATALOG_FILE, { create: true });
         const stream = await handle.createWritable();
         try {
-          await stream.write(JSON.stringify(catalogName));
+          await stream.write(JSON.stringify(binding));
           await stream.close();
         } catch (error) {
           await stream.abort().catch(() => {});
           throw error;
         }
       }
+    });
+  }
+
+  /** 移行元のカタログ名と鍵を照合する。空のストアでも、記録や検証値を新しく作らない */
+  verifyIcebergCatalog(catalogName: string, key?: CryptoKey): Promise<void> {
+    return this.#enqueue(async () => {
+      const mode = await icebergCatalogBinding(this.#root, catalogName);
+      if (mode === undefined) {
+        throw new Error("store iceberg catalog binding is missing");
+      }
+      if (mode === "plain" && key !== undefined) {
+        throw new Error("store is not encrypted");
+      }
+      // 暗号化済みなら既存の検証値を必須とする。平文なら検証値がないことも確かめる。
+      await this.#bindEncryption(key, mode === "encrypted");
     });
   }
 
@@ -290,6 +404,11 @@ export class OpfsStorage implements StorageBackend {
     return this.#streamWriteCalls;
   }
 
+  /** エンジンが平文のサイズで記録したセグメントだけ、公開時に物理サイズへ補正する */
+  encryptedSize(path: string): bigint | undefined {
+    return this.#encryptedSizes.get(path);
+  }
+
   list(): Promise<FileEntry[]> {
     return this.#enqueue(async () => {
       const entries: FileEntry[] = [];
@@ -300,6 +419,10 @@ export class OpfsStorage implements StorageBackend {
 
   create(path: string): Promise<void> {
     return this.#enqueue(async () => {
+      // ワーカーを介さずに直接使う場合でも、暗号化済みのストアに平文を書かせない。
+      if (this.#encryption === undefined) {
+        await this.#bindEncryption();
+      }
       const { directories, name } = splitPath(path);
       const directory = await this.#directory(directories, true);
       const handle = await directory.getFileHandle(name, { create: true });
@@ -312,12 +435,16 @@ export class OpfsStorage implements StorageBackend {
       this.#openFiles.delete(path);
       // 同じパスのファイルが残っていた場合に備えて、既存の中身は引き継がない
       const stream = await handle.createWritable({ keepExistingData: false });
+      const key = this.#encryption?.key;
       this.#openFiles.set(path, {
         directory,
         handle,
         stream,
         pending: [],
         pendingBytes: 0,
+        // 平文を溜めずに変換するため、ファイルごとに変換の状態を持つ
+        encryptor: key === undefined ? undefined : new ParquetEncryptor(key),
+        encryptedBytes: 0,
       });
     });
   }
@@ -333,10 +460,20 @@ export class OpfsStorage implements StorageBackend {
       if (!(buffer instanceof ArrayBuffer)) {
         throw new TypeError(`bytes must not be backed by a shared buffer: path=${path}`);
       }
-      file.pending.push({
-        offset,
-        bytes: new Uint8Array(buffer, bytes.byteOffset, bytes.byteLength),
-      });
+      const view = new Uint8Array(buffer, bytes.byteOffset, bytes.byteLength);
+      if (file.encryptor !== undefined) {
+        // ページの位置は、書き込みが先頭から連続していることで決まる。エンジンは
+        // ローグループを書き出した順に末尾へ追記するため、常に連続している。
+        if (offset !== file.encryptor.plaintextBytes) {
+          throw new RangeError(
+            `encrypted segment must be written sequentially: path=${path}, expected=${file.encryptor.plaintextBytes}, actual=${offset}`,
+          );
+        }
+        // 平文はストリームの一時領域にも書かず、ページごとに変換してすぐ手放す
+        await this.#writeEncrypted(file, await file.encryptor.push(view));
+        return;
+      }
+      file.pending.push({ offset, bytes: view });
       file.pendingBytes += bytes.byteLength;
       if (file.pendingBytes >= MAX_PENDING_WRITE_BYTES) {
         await this.#flush(file);
@@ -350,14 +487,43 @@ export class OpfsStorage implements StorageBackend {
       if (file?.stream === undefined) {
         throw new Error(`file is not open for writing: path=${path}`);
       }
-      await this.#flush(file);
-      // 書き込んだ内容は、ストリームを閉じたときにファイルへ反映される
       const { stream } = file;
+      let encryptedSize: bigint | undefined;
+      if (file.encryptor === undefined) {
+        await this.#flush(file);
+      } else {
+        // Footer が届いていれば、暗号化したページの位置を Footer に書き戻して末尾を作る
+        const { chunks, size } = await file.encryptor.finish();
+        await this.#writeEncrypted(file, chunks);
+        if (size !== file.encryptedBytes) {
+          throw new Error(
+            `encrypted segment size mismatch: path=${path}, expected=${size}, actual=${file.encryptedBytes}`,
+          );
+        }
+        encryptedSize = BigInt(size);
+      }
+      // 書き込んだ内容は、ストリームを閉じたときにファイルへ反映される
       await stream.close();
       // 閉じ終えてから、同期済みとして扱う。閉じるのに失敗した場合は、未同期のままにして
       // 古い内容を読ませない
       file.stream = undefined;
+      if (encryptedSize !== undefined) {
+        this.#encryptedSizes.set(path, encryptedSize);
+      }
     });
+  }
+
+  /** 暗号化したバイト列を、書き出し済みの位置の続きへ書き込む */
+  async #writeEncrypted(file: OpenFile, chunks: readonly Uint8Array<ArrayBuffer>[]): Promise<void> {
+    const { stream } = file;
+    if (stream === undefined) {
+      throw new Error("file is not open for writing");
+    }
+    for (const chunk of chunks) {
+      this.#streamWriteCalls += 1;
+      await stream.write({ type: "write", position: file.encryptedBytes, data: chunk });
+      file.encryptedBytes += chunk.byteLength;
+    }
   }
 
   rename(from: string, to: string): Promise<void> {
@@ -386,27 +552,44 @@ export class OpfsStorage implements StorageBackend {
       // 移動に成功してから、開いているファイルの一覧から外す。失敗した場合は一覧に残し、
       // 次の rename で再試行できるようにする
       this.#openFiles.delete(from);
+      const size = this.#encryptedSizes.get(from);
+      if (size !== undefined) {
+        this.#encryptedSizes.delete(from);
+        this.#encryptedSizes.set(to, size);
+      }
     });
   }
 
   /**
    * パスが指すファイルを File として返す
    *
-   * File はファイル全体をメモリへ読み込まずに扱えるため、DuckDB-Wasm などへそのまま
-   * 登録できる。確定済みのセグメントに対してだけ呼ばれる。返す File は呼び出した時点の
-   * ファイルの状態を表す。その後にファイルが削除されると、読めなくなることがある。
+   * 既定では暗号文もそのまま返す。復号を求められた場合だけ、暗号化したセグメント全体を
+   * メモリへ読み込み、復号した File を作る。確定済みのセグメントに対してだけ呼ばれる。
+   * OPFS の File は呼び出した時点の状態を表し、ファイルが削除されると読めなくなることがある。
    *
    * 根拠: File System Standard (Living Standard) の 2.3.1 節 "The getFile() method"。
    * Living Standard であり、将来変更される可能性がある。
    */
-  getFile(path: string): Promise<File> {
-    return this.#enqueue(() => this.#fileOf(path));
+  getFile(path: string, decrypt = false): Promise<File> {
+    return this.#enqueue(async () => {
+      const file = await this.#fileOf(path);
+      const key = this.#encryption?.key;
+      if (!decrypt || key === undefined) {
+        return file;
+      }
+      const bytes = await decryptParquet(file, key);
+      return new File([bytes], file.name, { type: file.type, lastModified: file.lastModified });
+    });
   }
 
   read(path: string): Promise<Uint8Array> {
     return this.#enqueue(async () => {
       const file = await this.#fileOf(path);
-      return new Uint8Array(await file.arrayBuffer());
+      // コンパクションなど、エンジンが扱うセグメントは常に平文にする。
+      const key = this.#encryption?.key;
+      return key === undefined
+        ? new Uint8Array(await file.arrayBuffer())
+        : decryptParquet(file, key);
     });
   }
 
@@ -424,11 +607,11 @@ export class OpfsStorage implements StorageBackend {
         await directory.removeEntry(name);
       } catch (error) {
         // 対象が存在しない場合は、削除できたものとして扱う
-        if (isNotFound(error)) {
-          return;
+        if (!isNotFound(error)) {
+          throw error;
         }
-        throw error;
       }
+      this.#encryptedSizes.delete(path);
     });
   }
 
@@ -476,17 +659,23 @@ export class OpfsStorage implements StorageBackend {
           this.#openFiles.delete(openPath);
         }
       }
-      let directory: FileSystemDirectoryHandle;
+      let directory: FileSystemDirectoryHandle | undefined;
       try {
         directory = await this.#directory(directories, false);
       } catch (error) {
         // 親ディレクトリが無ければ、対象のディレクトリも無い
-        if (isNotFound(error)) {
-          return;
+        if (!isNotFound(error)) {
+          throw error;
         }
-        throw error;
       }
-      await removeDirectory(directory, name);
+      if (directory !== undefined) {
+        await removeDirectory(directory, name);
+      }
+      for (const encryptedPath of this.#encryptedSizes.keys()) {
+        if (encryptedPath.startsWith(prefix)) {
+          this.#encryptedSizes.delete(encryptedPath);
+        }
+      }
     });
   }
 
@@ -525,6 +714,8 @@ export class OpfsStorage implements StorageBackend {
           }),
         );
         this.#openFiles.clear();
+        this.#encryption = undefined;
+        this.#encryptedSizes.clear();
         const failure = results.find((result) => result.status === "rejected");
         // Web Locks の request() の Promise が解決するまで待つ。解放が完了する前に
         // 別のワーカーが同じストアを開けないようにするためである

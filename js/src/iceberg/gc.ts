@@ -44,6 +44,7 @@ export async function gcOrphanFiles(
   directory: string,
   catalog: IcebergCatalog,
   catalogName: string,
+  encryption?: CryptoKey,
 ): Promise<OrphanGcResult | undefined> {
   let storage: OpfsStorage;
   try {
@@ -55,7 +56,7 @@ export async function gcOrphanFiles(
     throw error;
   }
   try {
-    await storage.bindIcebergCatalog(catalogName);
+    await storage.bindIcebergCatalog(catalogName, encryption);
     const tables = await catalog.listTables();
     const entries = await storage.list();
     const retired = await catalog.retiredFiles();
@@ -125,7 +126,7 @@ export async function destroyIcebergStorage(directory: string, catalogName: stri
       }
       const catalog = await IcebergCatalog.open(catalogName);
       try {
-        await catalog.bindDirectory(directory);
+        await catalog.bindDirectory(directory, "destroy");
         await OpfsStorage.destroy(directory, catalogName);
       } finally {
         catalog.close();

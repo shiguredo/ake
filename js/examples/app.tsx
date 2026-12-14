@@ -623,6 +623,9 @@ export function App(): JSX.Element {
           WebRTC の統計情報を Ake で保存し、DuckDB-Wasm
           で集計します。データはブラウザの外へ送りません。
         </p>
+        <a class="mt-2 inline-block text-sm text-sky-700 underline" href="./encryption/">
+          Parquet の暗号化を試す
+        </a>
       </header>
       <Status />
       <Collector />

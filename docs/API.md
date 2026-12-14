@@ -40,6 +40,7 @@ await store.close();
 | 設定 | 型 | 既定値 |
 | --- | --- | --- |
 | `directory` | `string` | なし (必須)。OPFS 直下のディレクトリ名 |
+| [`encryption`](#parquet-の暗号化) | `Uint8Array` | 指定なし (平文)。指定する場合は 32 バイトのデータ鍵 |
 | [`retention`](#リテンション) | `RetentionOptions` | データの保持期間は 30 日 |
 | [`compaction`](#コンパクション) | `CompactionOptions` | 12 個以上で自動実行、目標サイズは 64 MiB |
 | [`unsupportedOptions`](#unsupportedoptions-サポート対象外) | `UnsupportedOptions` | 指定なし |
@@ -47,6 +48,68 @@ await store.close();
 ストア全体の設定は保存されないため、開くたびに指定する。同じディレクトリを開くタブは 1 つのエンジンを共有するため、内部設定も含めて同じ設定を使う。保持期間の省略と 30 日の明示は上限の扱いが異なるため、同時に使えない。ストア全体の設定を変えるときは、すべてのタブでストアを閉じてから開き直す。
 
 アプリの更新後、別の版のワーカーがストアを開いている間は、新しい版から同じストアを開けない。古いタブをすべて閉じるか更新し、排他が解放されてから開き直す。
+
+### Parquet の暗号化
+
+試験的な機能である。`encryption` を指定すると、Ake は Web Crypto API を使い、Parquet の全カラムとフッターを同じ鍵で暗号化して OPFS に保存する。形式は Parquet Modular Encryption の `AES_GCM_V1` (暗号化したフッター、識別子 `PARE`) である。Iceberg のメタデータを含むテーブル全体の暗号化ではない。
+
+**鍵を失うと Ake では復旧できない。** アプリケーションで安全な乱数から 32 バイトの鍵を作り、次回も同じ鍵を取得できるようにしてからデータを書き込む。ストアを開くたびに乱数を生成してはならない。パスワードの文字列をそのまま鍵に使わず、鍵をログや平文のストレージに残さない。
+
+```typescript
+import { Store } from "@shiguredo/ake";
+
+// アプリケーションで保管先から取り出した鍵を渡す。呼び出し後はこの配列を使わない。
+async function openEvents(key: Uint8Array) {
+  try {
+    return await Store.open({ directory: "events", encryption: key });
+  } finally {
+    key.fill(0);
+  }
+}
+```
+
+Ake は鍵を取り出せない `CryptoKey` に変換し、保存先には鍵そのものではなく、鍵を照合するための暗号化した検証値を記録する。再度開くときや別のタブで開くときに鍵を省略した場合、違う鍵を指定した場合、検証値が壊れている場合は、ストアを開けない。既存の平文の Parquet に `Store.open()` で暗号化を後付けすることはできない。
+
+- `read()`、`readStream()`、`deleteWhere()` は自動で復号する。コンパクションやスキーマ変更で書き直した Parquet も暗号化される
+- テーブル名、スキーマ、パーティション値、ファイルのパスとサイズ、行数、削除ベクターは平文で残る。機密情報を名前や `identity` のパーティション値に使わない。同じオリジンで動くコードが復号後のデータを読むことは防げない
+- 平文のカタログと manifest にカラムの統計や行グループの開始位置を記録しない。`where` の結果は変わらないが、統計によるファイルの読み飛ばしはできなくなる
+- 書き込みは、エンジンがローグループを書き出すたびにページを暗号化して OPFS へ渡す。セグメント全体も、変換済みのセグメント全体もメモリに保持しない
+- 復号は 1 ファイル単位で行う。`readStream()` でも 1 ファイルを復号するメモリが必要になる。[メモリ使用量の計測](BENCHMARK.md#parquet-の暗号化と復号) を参照する
+
+[暗号化のサンプル](../js/examples/README.md#parquet-の暗号化) では、WebAuthn の PRF 拡張を使って鍵を取得する。元のパスキーを使えるうちに、別のパスキーでデータ鍵を暗号化して復旧に備える。パスキーだけでは、ブラウザから消えたデータや登録情報は復元できない。
+
+#### 平文からの移行と鍵の更新
+
+`Store.copyEncrypted(source, destination)` は全テーブルの公開済みの最新版を、暗号化して別のストアに複製する。戻り値は `Promise<void>` である。**元のストアは成功時も失敗時も削除しない。** 移行元が平文なら、移行後も元の平文が残る。
+
+1. 新しい鍵を保管し、移行先のコピーを保存できるだけの空き容量を確保する。移行先には未使用のディレクトリ名を選ぶ。空のディレクトリや既存のカタログも再利用できない
+2. すべてのタブで書き込みを止め、スナップショットを閉じる。各ストアで `await store.commit()` が成功したことを確認し、`await store.close()` を呼ぶ。移行中はどのタブでもストアを開かない
+3. 次のどちらかを実行する。`source.encryption` は暗号化済みの場合だけ指定する。`destination.encryption` は必須である
+
+```typescript
+// 平文からの移行。newKey は保管済みの新しい鍵。
+await Store.copyEncrypted({ directory: "logs" }, { directory: "logs_v2", encryption: newKey });
+```
+
+```typescript
+// 鍵の更新。現在の鍵と、別に保管した次の鍵が必要。
+await Store.copyEncrypted(
+  { directory: "logs_v2", encryption: currentKey },
+  { directory: "logs_v3", encryption: nextKey },
+);
+```
+
+移行先にはテーブルのスキーマ、パーティションの履歴、行 ID、削除位置、テーブルごとの保持期間を引き継ぐ。過去のスナップショットと未公開の変更は複製しない。ストア全体の保持期間とコンパクション設定は、移行先を開くときに改めて指定する。
+
+成功後は、新しい鍵で移行先を開き、`read()` でデータを確認してから、すべてのタブで保存先と鍵を切り替える。切り替えは自動ではない。移行元を使わなくなったら、必要に応じて `Store.destroy()` で削除する。古い鍵を破棄する前に、復旧に必要なコピーが残っていないか確認する。
+
+失敗した場合は移行元を引き続き使える。全テーブルの複製が終わるまでは公開しない。書き込みの途中で中断した移行先は `incomplete encrypted copy` で開けない。再試行するときは別の未使用の名前を選ぶか、今回の処理が新規に作成した移行先と確認できた場合に限り `Store.destroy()` で破棄する。既存の移行先を指定した場合も失敗するため、例外処理で無条件に削除してはならない。
+
+#### 暗号化した Parquet を DuckDB で読む
+
+`snapshot()` の暗号文をそのまま登録し、DuckDB 側で `PRAGMA add_parquet_key` を使ってデータ鍵に名前を付ける。`iceberg_scan` または `read_parquet` に `encryption_config = {footer_key: 'demo'}` のように登録した名前を渡す。鍵の値を SQL に埋め込まずに登録する例は [暗号化サンプルの集計処理](../js/examples/encryption/events.ts) を参照する。
+
+削除ベクターを反映する場合は `iceberg_scan` を使う。`read_parquet` は削除した行も読み取る。`count(*)` は鍵がなくても manifest の行数だけで答えられる場合があるため、復号の確認にはカラムの値を使う集計を行う。DuckDB v2.0.1 の Iceberg 拡張で `opfs://` を読む場合は、`LOAD iceberg` の後に `SET iceberg_enable_manifest_cache = false` を実行する。
 
 ### リテンション
 
@@ -113,9 +176,10 @@ const store = await Store.open({
 | `commit()` | 変更のあったテーブルを Iceberg のカタログへ公開する。通常は自動で公開されるため、明示的に公開する場合だけ呼ぶ。このストアの `snapshot()` を開いたまま呼ぶと、待たずに `SnapshotOpenError` でリジェクトする。公開に失敗したデータは同じセッションの次のコミットで再試行されるが、ストアを閉じたときや再起動したときの GC で削除されることがある |
 | `compact()` | カタログを切り替えながら、登録しているテーブルの小さなセグメントをまとめる。Deletion Vectors があるテーブルも、削除位置を出力の行位置へ引き継いでコンパクションする。行リネージを持たない古いカタログのテーブルは、行 ID を復元できないため対象から外す。1 回の呼び出しでまとめられる範囲を 1 つ書き換えるため、まとめられるファイルが残っていれば繰り返し呼ぶ。未公開のセグメントがあると `UnpublishedSegmentsError`、`snapshot()` を開いたまま呼ぶと `SnapshotOpenError` でリジェクトする。通常は自動で行われるため、明示的に行う場合だけ呼ぶ |
 | `tables()` | カタログに登録されているテーブルの名前を返す |
-| `snapshot()` | 最新のスナップショットを返す。DuckDB-Wasm などに渡す Iceberg の情報が必要な場合に使う。詳細は「スナップショット」を参照 |
-| `withSnapshot(operation)` | スナップショットを開いてコールバックへ渡し、終了時に必ず閉じる。DuckDB-Wasm 連携で `close()` の呼び忘れを避ける場合に使う |
+| `snapshot(options?)` | 最新のスナップショットを返す。DuckDB-Wasm などに渡す Iceberg の情報が必要な場合に使う。詳細は「スナップショット」を参照 |
+| `withSnapshot(operation, options?)` | スナップショットを開いてコールバックへ渡し、終了時に必ず閉じる。DuckDB-Wasm 連携で `close()` の呼び忘れを避ける場合に使う |
 | `close()` | ストアを閉じる。残っているデータを Iceberg として公開してから閉じる。最後の公開に失敗した場合は、未公開のデータを消さないよう GC を行わない。最後のタブは排他の解放を待つ |
+| `Store.copyEncrypted(source, destination)` | 閉じたストアの最新版を新しい鍵で複製する静的メソッド。[平文からの移行と鍵の更新](#平文からの移行と鍵の更新) を参照 |
 | `Store.destroy(directory, catalogName?)` | OPFS のディレクトリと IndexedDB のカタログを削除する静的メソッド。開いているストアがあるとリジェクトする |
 | `Store.storageStatus()` | ストレージの利用状況を返す静的メソッド |
 
@@ -189,7 +253,7 @@ for await (const row of store.readStream("events", {
 
 ### スナップショット
 
-`snapshot()` は、取得時点で公開されている最新の Iceberg スナップショットを `CatalogSnapshot` として返す。引数を渡すと `TypeError` になる。
+`snapshot(options?)` は、取得時点で公開されている最新の Iceberg スナップショットを `CatalogSnapshot` として返す。指定できるオプションは `decrypt` (`boolean`、既定値 `false`) だけである。版の指定はできない。
 
 `CatalogSnapshot` は `Snapshot` を拡張し、次を持つ。
 
@@ -198,6 +262,8 @@ for await (const row of store.readStream("events", {
 - `getFile(segment)`: セグメントの `File` を返す
 - `getDeleteFile(deleteFile)`: 削除ベクターの Puffin の `File` を返す
 - `close()`: スナップショットを閉じる
+
+`getFile()` は既定で保存時のファイルを返す。暗号化したストアでは `snapshot({ decrypt: true })` または `withSnapshot(operation, { decrypt: true })` とすると、復号した Parquet の `File` を取得できる。`segment.bytes` と `records` は保存時の情報のままであり、復号後の `File.size` とは異なる。どちらの設定でも `getFile()` は削除ベクターを適用しない。
 
 スナップショットを開いている間は、そのストアの `commit()` と `compact()` は `SnapshotOpenError` でリジェクトする。同じタブで自分が保持している読み取りロックを待ち続けないようにするためである。読み終わったら `close()` を呼ぶ。
 
@@ -346,7 +412,7 @@ for (const row of rows) {
 - `buildIcebergJsonTable(options)`: JSON テーブル版
 - `exportIceberg`、`writeIcebergTable`: 組み立てたメタデータを OPFS に書き出す。`exportIceberg` が返す `files` は version-hint.text も含む
 
-`options.snapshot` には、`Store.snapshot()` が返すスナップショットを渡せる。`IcebergCatalog`、`openCatalog`、`toIcebergCatalogRecord` は内部実装である。
+`options.snapshot` には `store.snapshot()` が返すスナップショットをそのまま渡す。暗号化したストアでは両ビルダーとも、暗号文のサイズとカタログの行数を使い、カラム統計と行グループの開始位置を省く。復号後のサイズやオフセットでは保存先を参照できないため、暗号化したストアの `decrypt: true` のスナップショットは `TypeError` で拒否する。`IcebergCatalog`、`openCatalog`、`toIcebergCatalogRecord` は内部実装である。
 
 ### Wasm の読み込み
 
@@ -355,6 +421,8 @@ for (const row of rows) {
 ### Parquet の読み取り
 
 ストアを開かずに、確定済みの Parquet ファイルを読む API である。`File`、`Blob`、`ArrayBuffer`、`Uint8Array` を受け取る。OPFS の排他ロックを取らないため、記録中のタブがあっても読める。
+
+これらの関数は暗号文を直接読めない。暗号化したストアからは、`withSnapshot(operation, { decrypt: true })` で取得した `getFile()` の戻り値を渡す。
 
 読めるのは、ake が書いた形の Parquet ファイルだけである。任意の Parquet ファイルを読む汎用の Reader ではない。対応していない形は `ParquetReadError` の `kind` が `unsupported`、壊れたファイルは `invalid` で拒否する。
 
