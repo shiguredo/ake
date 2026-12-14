@@ -1281,8 +1281,8 @@ export class IcebergStore {
   }
 
   /** ストアとカタログを破棄する */
-  static destroy(directory: string, catalogName?: string): Promise<void> {
-    return destroyIcebergStorage(directory, catalogName ?? defaultCatalogName(directory));
+  static destroy(directory: string): Promise<void> {
+    return destroyIcebergStorage(directory, defaultCatalogName(directory));
   }
 
   /** 前の周期が終わっていない場合やスナップショットを読んでいる間は、次の周期に回す */

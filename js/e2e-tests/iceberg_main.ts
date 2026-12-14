@@ -9,6 +9,9 @@
 // - 読み取り中は Web Locks の共有ロックで守り、コンパクションは排他ロックを取る
 // - 2 つのタブから同じテーブルを同時に読める
 
+// 複数のシナリオを 1 つのページで動かすため、依存が多くなる
+// oxlint-disable import/max-dependencies
+
 import type {
   CompactionResult,
   JsonSchema,
@@ -41,6 +44,7 @@ import {
 import type { CatalogRecord, IcebergCatalog } from "../src/iceberg/catalog.ts";
 import { partitionSpecsOfMetadata, userFieldsOfMetadata } from "../src/iceberg/catalog_schema.ts";
 import { buildDeleteSnapshot } from "../src/iceberg/export.ts";
+import { destroyIcebergStorage } from "../src/iceberg/gc.ts";
 import {
   IcebergStore,
   SnapshotAtNotFoundError,
@@ -2067,7 +2071,7 @@ async function destroyWithUnknownCatalog() {
   }
   try {
     // 存在しない名前で破棄しようとしても、カタログは作られない
-    const missingError = await errorOfOperation(() => IcebergStore.destroy(directory, another));
+    const missingError = await errorOfOperation(() => destroyIcebergStorage(directory, another));
     const created = await catalogVersionOf(another);
     // 自分のデータは残り、開き直して読める
     const reopened = await openTestStore({
@@ -2085,7 +2089,7 @@ async function destroyWithUnknownCatalog() {
     // 別の名前のカタログが既にある場合も、そのカタログにこのディレクトリの記録を書かない
     const other = await openCatalog(another);
     other.close();
-    const existingError = await errorOfOperation(() => IcebergStore.destroy(directory, another));
+    const existingError = await errorOfOperation(() => destroyIcebergStorage(directory, another));
     const check = await openCatalog(another);
     let bound = true;
     try {
@@ -4446,7 +4450,7 @@ async function retentionHistoryScenario(historyOnly: boolean): Promise<Record<st
   } finally {
     catalog.close();
     await store.close();
-    await IcebergStore.destroy(directory, catalogName);
+    await destroyIcebergStorage(directory, catalogName);
   }
 }
 
@@ -7536,7 +7540,7 @@ async function partitionSwitchRoundTrip(directory: string): Promise<Record<strin
     }
   } finally {
     await reopened.close();
-    await IcebergStore.destroy(directory, catalogName);
+    await destroyIcebergStorage(directory, catalogName);
   }
 }
 
@@ -7599,7 +7603,7 @@ async function multiPartitionCompact(directory: string): Promise<Record<string, 
     }
   } finally {
     await store.close();
-    await IcebergStore.destroy(directory, catalogNameOf(directory));
+    await destroyIcebergStorage(directory, catalogNameOf(directory));
   }
 }
 
@@ -7668,7 +7672,7 @@ async function schemaExtensionAfterCompact(directory: string): Promise<Record<st
     }
   } finally {
     await store.close();
-    await IcebergStore.destroy(directory, catalogName);
+    await destroyIcebergStorage(directory, catalogName);
   }
 }
 
@@ -7741,7 +7745,7 @@ async function schemaExtensionThenCompaction(directory: string): Promise<Record<
     }
   } finally {
     await store.close();
-    await IcebergStore.destroy(directory, catalogName);
+    await destroyIcebergStorage(directory, catalogName);
   }
 }
 
@@ -7834,7 +7838,7 @@ async function compactionPublishFailure(directory: string): Promise<Record<strin
   } finally {
     catalog.close();
     await store.close();
-    await IcebergStore.destroy(directory, catalogName);
+    await destroyIcebergStorage(directory, catalogName);
   }
 }
 
@@ -7891,7 +7895,7 @@ async function schemaExtensionReopenCompaction(
     return { firstError, first, secondError, second, count: rows.length };
   } finally {
     await reopened.close();
-    await IcebergStore.destroy(directory, catalogName);
+    await destroyIcebergStorage(directory, catalogName);
   }
 }
 
@@ -8037,7 +8041,7 @@ async function schemaExtensionBeforeFlushScenario(
     return { bufferedRows, bufferedDropped, flushedRows, flushedDropped };
   } finally {
     await store.close();
-    await IcebergStore.destroy(directory, catalogName).catch(() => {});
+    await destroyIcebergStorage(directory, catalogName).catch(() => {});
   }
 }
 
@@ -8094,7 +8098,7 @@ async function schemaExtensionBeforeFirstCommitScenario(
     }
   } finally {
     await store.close();
-    await IcebergStore.destroy(directory, catalogName).catch(() => {});
+    await destroyIcebergStorage(directory, catalogName).catch(() => {});
   }
 }
 
@@ -8157,7 +8161,7 @@ async function schemaExtensionRepeatedBeforeFirstCommitScenario(
     }
   } finally {
     await store.close();
-    await IcebergStore.destroy(directory, catalogName).catch(() => {});
+    await destroyIcebergStorage(directory, catalogName).catch(() => {});
   }
 }
 
@@ -8393,7 +8397,7 @@ async function schemaRewriteFailureScenario(directory: string): Promise<Record<s
     catalog.close();
     await other.close();
     await store.close().catch(() => {});
-    await IcebergStore.destroy(directory, catalogName);
+    await destroyIcebergStorage(directory, catalogName);
   }
 }
 
