@@ -90,6 +90,24 @@ async function stream(
 }
 
 /**
+ * 書き込みの並びを、暗号化せずにそのまま sink へ渡す。
+ *
+ * エンジンは暗号化の有無にかかわらず同じ単位で書き出すため、この時間との差が
+ * 変換そのもののコストになる。暗号文を作らない分、メモリは増えない。
+ */
+function plainStream(
+  writes: readonly Uint8Array<ArrayBuffer>[],
+  sink: (bytes: Uint8Array<ArrayBuffer>) => void,
+): number {
+  let total = 0;
+  for (const write of writes) {
+    total += write.byteLength;
+    sink(write);
+  }
+  return total;
+}
+
+/**
  * 変換直前の GC 後から、常駐メモリと V8 が把握するヒープ外メモリの増加を測る。
  * どちらも 1 ms ごとと終了時の標本であり、ピークの下限である。RSS は領域の再利用にも左右される。
  */
@@ -138,6 +156,11 @@ for (const size of [64, 128]) {
   await measure("encryptParquet", plain.byteLength, async () => {
     await encryptParquet(plain, key);
   });
+  // 平文のまま渡す。暗号化のコストを分離するための基準になる
+  await measure("plain", plain.byteLength, () => {
+    plainStream(writes, () => {});
+    return Promise.resolve();
+  });
   // 書き込みのたびに変換する。暗号文は書き込み先へ渡し、呼び出し側では保持しない
   await measure("stream", plain.byteLength, async () => {
     await stream(writes, key, () => {});
@@ -164,6 +187,11 @@ for (const size of [64, 128]) {
   // 完成したファイルをまとめて変換した場合と同じ大きさになる
   const whole = await encryptParquet(plain, key);
   assert.equal(encrypted.length, whole.length);
+  // 平文と暗号文の大きさを比べる。モジュールごとに 32 バイト増える
+  process.stdout.write(
+    `size inputBytes=${plain.byteLength} encryptedBytes=${encrypted.length} ` +
+      `ratio=${(encrypted.length / plain.byteLength).toFixed(4)}\n`,
+  );
   assert.equal(Buffer.compare(plain, await decryptParquet(encrypted, key)), 0);
   // 復号は従来どおり、暗号文全体を読み込んでから平文を作る
   await measure("decryptParquet", plain.byteLength, async () => {
