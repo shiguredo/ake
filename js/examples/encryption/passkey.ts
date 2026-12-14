@@ -153,20 +153,20 @@ export async function withPasskey<Result>(
 }
 
 /**
- * 本人確認を済ませたデータ鍵。ページを読み込み直すか、ロックするまでこの画面の中だけで使う。
- * 保存先には書かず、ロックするときに 0 で埋める。
+ * 本人確認を済ませたデータ鍵。ページを読み込み直すか、破棄するまでこの画面の中だけで使う。
+ * 保存先には書かず、破棄するときに 0 で埋める。
  */
 let unlocked: Uint8Array<ArrayBuffer> | undefined;
 
 /** 本人確認を済ませたデータ鍵を破棄する */
-export function lockPasskey(): void {
+export function discardPasskey(): void {
   unlocked?.fill(0);
   unlocked = undefined;
 }
 
 /**
  * データ鍵で処理する。まだ本人確認をしていなければパスキーで本人確認し、得た鍵は
- * ページを読み込み直すか、ロックするまでメモリに残す。2 回目以降は本人確認を省く。
+ * ページを読み込み直すか、破棄するまでメモリに残す。2 回目以降は本人確認を省く。
  */
 export async function withUnlockedKey<Result>(
   kind: "passkey" | "backup",

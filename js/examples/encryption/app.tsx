@@ -1,5 +1,5 @@
 // 独立したサンプルページ。鍵は初回だけパスキーで取得し、メモリに保持して使い回す。
-// ページを読み込み直すか、ロックすると破棄する。
+// ページを読み込み直すか、鍵を破棄すると消える。
 
 import { signal } from "@preact/signals";
 import { Store } from "@shiguredo/ake";
@@ -14,7 +14,7 @@ import {
   PrfUnavailableError,
   registerBackup,
   registerPasskey,
-  lockPasskey,
+  discardPasskey,
   requestPasskeyDeletion,
   withUnlockedKey,
 } from "./passkey.ts";
@@ -80,8 +80,8 @@ async function withKey<Result>(
 }
 
 /** 本人確認を済ませた鍵を破棄する */
-function lockUnlockedKey(): void {
-  lockPasskey();
+function discardKey(): void {
+  discardPasskey();
   unlocked.value = false;
   status.value = "鍵を破棄しました。次の操作で本人確認を行います。";
 }
@@ -127,7 +127,7 @@ async function run(action: Action): Promise<void> {
         failure = "初期化に失敗しました。別のタブを閉じて再度お試しください。";
         // データを削除できなかった場合に、復号に必要な登録情報やパスキーを失わないようにする。
         await Store.destroy(DIRECTORY);
-        lockPasskey();
+        discardPasskey();
         unlocked.value = false;
         if (credentials.length === 0) {
           status.value = "このサンプルの保存データを削除しました。";
@@ -343,9 +343,10 @@ function Summary({ data }: { readonly data: Results }): JSX.Element {
         <code>{data.sql}</code>
       </pre>
       <p class="mt-2 text-sm text-slate-600">
-        <code>demo</code> は鍵の名前です。DuckDB-Wasm は Iceberg
-        のメタデータをたどり、暗号化されたファイルを直接復号します。Ake
-        で復号したコピーは渡しません。
+        SQL の中の <code>demo</code> は、DuckDB に登録した鍵の名前です
+        (鍵そのものではありません)。DuckDB-Wasm は Iceberg のメタデータから Parquet
+        ファイルの場所をたどり、その鍵で暗号化されたファイルを自分で復号して読みます。Ake
+        は暗号化されたままのファイルを渡しているだけで、復号には関与していません。
       </p>
       <h3 class="mt-4 text-sm font-semibold">鍵を登録しない場合</h3>
       <p class="mt-2 text-sm text-slate-600">
@@ -395,17 +396,17 @@ function EncryptionApp(): JSX.Element {
             {unlocked.value ? (
               <>
                 <span class="text-slate-600">
-                  本人確認済み。ページを閉じるか、ロックするまで鍵を保持します。
+                  本人確認済み。ページを閉じるか、鍵を破棄するまで保持します。
                 </span>
                 <button
                   type="button"
                   class="rounded border border-slate-300 px-3 py-2 disabled:opacity-50"
                   disabled={busy || collecting.value}
                   onClick={() => {
-                    lockUnlockedKey();
+                    discardKey();
                   }}
                 >
-                  ロックする
+                  鍵を破棄する
                 </button>
               </>
             ) : (
@@ -428,7 +429,7 @@ function EncryptionApp(): JSX.Element {
         <p class="my-2 text-sm text-slate-600">
           「収集を始める」を押すと、パスキーの鍵で暗号化したストアを開きます。ループバック接続の
           WebRTC を作り、毎秒取得した統計情報を 1 統計 1 行として追記し続けます。本人確認は最初の 1
-          回だけで、ページを閉じるか、ロックするまで省けます。
+          回だけで、ページを閉じるか、鍵を破棄するまで省けます。
         </p>
         <div class="flex flex-wrap gap-2">
           <button
@@ -545,7 +546,7 @@ if (supported) {
   refreshRegistration();
   globalThis.addEventListener("storage", (event) => {
     if (event.key === REGISTRATION || event.key === BACKUP || event.key === null) {
-      lockPasskey();
+      discardPasskey();
       unlocked.value = false;
       refreshRegistration();
     }

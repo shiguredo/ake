@@ -150,12 +150,12 @@ test("パスキーで暗号化したストアに WebRTC の統計情報を収集
   assert.deepEqual(await storedHeaders(page), []);
 
   await collectStats(page);
-  // 一度本人確認を済ませると、ページを閉じるまでロックしない限り使い回せる
-  await page.getByText("本人確認済み。ページを閉じるか、ロックするまで鍵を保持します。").waitFor();
+  // 一度本人確認を済ませると、ページを閉じるか鍵を破棄するまで使い回せる
+  await page.getByText("本人確認済み。ページを閉じるか、鍵を破棄するまで保持します。").waitFor();
   await read.click();
   const before = await checkTotals(page);
-  // ロックすると、次の操作でまた本人確認を求める
-  await page.getByRole("button", { name: "ロックする" }).click();
+  // 鍵を破棄すると、次の操作でまた本人確認を求める
+  await page.getByRole("button", { name: "鍵を破棄する" }).click();
   await page.getByRole("status").filter({ hasText: "鍵を破棄しました" }).waitFor();
   // 暗号化された Parquet だけが保存されている
   const headers = await storedHeaders(page);
