@@ -197,6 +197,13 @@ test("パスキーで暗号化したストアに WebRTC の統計情報を収集
   assert.deepEqual(await storedHeaders(page), []);
 
   await collectStats(page);
+  // 保存済みのデータの節に、いまのファイルの一覧と行数が表示される
+  const filesTable = page.getByRole("table", { name: "保存済みの Parquet ファイル" });
+  const listedFiles = (await filesTable.getByRole("row").count()) - 1;
+  const stored = await storedHeaders(page);
+  assert.ok(stored.length > 0);
+  assert.equal(listedFiles, stored.length, "一覧のファイル数が保存先と一致しない");
+  await page.getByText(/行数 [1-9][0-9,]* 行/u).waitFor();
   await read.click();
   const before = await checkTotals(page);
   // 復号した Parquet のダウンロードは PAR1 で始まる
@@ -206,6 +213,8 @@ test("パスキーで暗号化したストアに WebRTC の統計情報を収集
   await page.getByRole("button", { name: "鍵を破棄する" }).click();
   await page.getByRole("status").filter({ hasText: "鍵を破棄しました" }).waitFor();
   assert.ok(await collect.isDisabled());
+  // 鍵を破棄すると、一覧のファイルは残ったまま行数だけ分からなくなる
+  await page.getByText("行数は鍵を取得すると表示されます").waitFor();
   assert.ok(
     await page.getByRole("button", { name: "復号した Parquet をダウンロード" }).isDisabled(),
   );

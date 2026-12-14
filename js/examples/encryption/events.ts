@@ -290,6 +290,76 @@ export async function startCollection(
   };
 }
 
+/** 保存先にある暗号化された Parquet のファイル */
+export interface StoredFile {
+  /** ストアのルートからの相対パス */
+  readonly path: string;
+  readonly bytes: number;
+}
+
+/**
+ * 鍵を使わずに、保存先にある暗号化された Parquet の一覧を返す
+ *
+ * 暗号文のままなので、鍵もストアを開く操作も要らない。
+ */
+export async function storedFiles(): Promise<readonly StoredFile[]> {
+  const origin = await navigator.storage.getDirectory();
+  let directory: FileSystemDirectoryHandle;
+  try {
+    directory = await origin.getDirectoryHandle(DIRECTORY);
+  } catch {
+    // まだ保存先のディレクトリが無い
+    return [];
+  }
+  const files: StoredFile[] = [];
+  const collect = async (
+    handle: FileSystemDirectoryHandle,
+    segments: readonly string[],
+  ): Promise<void> => {
+    for await (const [name, entry] of handle.entries()) {
+      if (entry.kind === "directory") {
+        await collect(entry, [...segments, name]);
+      } else if (name.endsWith(".parquet")) {
+        const file = await entry.getFile();
+        files.push({ path: [...segments, name].join("/"), bytes: file.size });
+      }
+    }
+  };
+  await collect(directory, []);
+  return files.toSorted((left, right) => left.path.localeCompare(right.path));
+}
+
+/**
+ * 保存済みのテーブルの行数を返す
+ *
+ * セグメントのカタログに記録された行数を使い、ファイルは復号しない。
+ * 鍵を取得していない場合は undefined を返す。
+ */
+export async function storedRowsOf(key: Uint8Array): Promise<number> {
+  const store = await openEventStore(key);
+  try {
+    await store.openJsonTable(STATS_TABLE, STATS_SCHEMA);
+    const snapshot = await store.snapshot();
+    try {
+      const record = snapshot.records.get(STATS_TABLE);
+      if (record === undefined) {
+        return 0;
+      }
+      // 暗号化したストアでは、行数はカタログの記録にだけある
+      return record.dataFiles.reduce((sum, file) => sum + Number(file.recordCount), 0);
+    } finally {
+      await snapshot.close();
+    }
+  } finally {
+    await store.close();
+  }
+}
+
+/** 一覧からダウンロードしたときのファイル名 */
+export function encryptedDownloadName(path: string): string {
+  return `encrypted-${path.replaceAll("/", "-")}`;
+}
+
 /** 作ったリンクから、ファイルを 1 つダウンロードする */
 function clickDownload(file: File, name: string): void {
   const url = URL.createObjectURL(file);
@@ -324,8 +394,7 @@ export async function downloadEncryptedParquet(): Promise<number> {
       if (entry.kind === "directory") {
         await collect(entry, [...segments, name]);
       } else if (name.endsWith(".parquet")) {
-        const relative = [...segments, name].join("-");
-        files.push([`encrypted-${relative}`, await entry.getFile()]);
+        files.push([encryptedDownloadName([...segments, name].join("/")), await entry.getFile()]);
       }
     }
   };

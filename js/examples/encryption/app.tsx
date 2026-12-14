@@ -11,11 +11,14 @@ import {
   aggregateWithoutKey,
   downloadDecryptedParquet,
   downloadEncryptedParquet,
+  encryptedDownloadName,
   openEventStore,
   runAggregate,
   startCollection,
+  storedFiles,
+  storedRowsOf,
 } from "./events.ts";
-import type { Collection, Results } from "./events.ts";
+import type { Collection, Results, StoredFile } from "./events.ts";
 import {
   BACKUP_NAME,
   PASSKEY_NAME,
@@ -39,6 +42,8 @@ const result = signal<Results | undefined>();
 const collecting = signal(false);
 const collectedRows = signal(0);
 const unlocked = signal(false);
+const stored = signal<readonly StoredFile[]>([]);
+const storedRows = signal<number | undefined>();
 let stopCollection: (() => void) | undefined;
 const status = signal("");
 const supported =
@@ -94,11 +99,34 @@ async function withKey<Result>(
   return value;
 }
 
+/** 失敗の内容を画面に添える文字列にする */
+function errorTextOf(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
 /** 本人確認を済ませた鍵を破棄する */
 function discardKey(): void {
   discardPasskey();
   unlocked.value = false;
+  storedRows.value = undefined;
   status.value = "鍵を破棄しました。次の操作で本人確認を行います。";
+}
+
+/** 保存先のファイルと、保存済みのテーブルの行数を読み直す */
+async function refreshStored(): Promise<void> {
+  stored.value = await storedFiles();
+  const selected = useBackup.value ? backup.value : registration.value;
+  if (!unlocked.value || selected === undefined) {
+    storedRows.value = undefined;
+    return;
+  }
+  try {
+    storedRows.value = await withKey(useBackup.value ? "backup" : "passkey", selected, (key) =>
+      storedRowsOf(key),
+    );
+  } catch {
+    storedRows.value = undefined;
+  }
 }
 
 /**
@@ -146,6 +174,7 @@ async function run(action: Action): Promise<void> {
         await Store.destroy(DIRECTORY);
         discardPasskey();
         unlocked.value = false;
+        await refreshStored();
         if (credentials.length === 0) {
           status.value = "このサンプルの保存データを削除しました。";
           return;
@@ -243,6 +272,7 @@ async function run(action: Action): Promise<void> {
           await store.close();
         });
         status.value = "鍵を取得しました。「収集を始める」で暗号化して保存できます。";
+        await refreshStored();
         return;
       }
       result.value = await withKey(useBackup.value ? "backup" : "passkey", selected, (key) => {
@@ -255,9 +285,9 @@ async function run(action: Action): Promise<void> {
         result.value === undefined
           ? "保存済みのデータはありません。「収集を始める」で統計情報を追加できます。"
           : "集計が完了しました。3 通りの結果が一致しました。";
+      await refreshStored();
     });
   } catch (error) {
-    // 例外に鍵や外部ライブラリの内部情報が含まれても、画面やコンソールへ流さない。
     if (error instanceof PrfUnavailableError) {
       const message =
         "このブラウザまたはパスキーは PRF に対応していません。データは書き込みません。";
@@ -265,7 +295,8 @@ async function run(action: Action): Promise<void> {
     } else if (error instanceof DOMException && error.name === "NotAllowedError") {
       status.value = "操作がキャンセルされたか、パスキーの使用が許可されませんでした。";
     } else {
-      status.value = failure;
+      // 失敗の理由がコンソールにしか出ないと分からないため、例外の内容も画面に出す
+      status.value = `${failure} (${errorTextOf(error)})`;
     }
     if (action === "backup") {
       status.value += REMOVE_BACKUP;
@@ -335,6 +366,7 @@ async function startCollect(): Promise<void> {
           await collection?.stop();
         }
         status.value = "収集を止めました。「保存済みのデータを集計」で確かめられます。";
+        await refreshStored();
       });
     });
   } catch (error) {
@@ -343,7 +375,7 @@ async function startCollect(): Promise<void> {
     } else if (error instanceof DOMException && error.name === "NotAllowedError") {
       status.value = "操作がキャンセルされたか、パスキーの使用が許可されませんでした。";
     } else {
-      status.value = failure;
+      status.value = `${failure} (${errorTextOf(error)})`;
     }
   } finally {
     running.value = false;
@@ -426,6 +458,7 @@ function Summary({ data }: { readonly data: Results }): JSX.Element {
 function EncryptionApp(): JSX.Element {
   const registered = registration.value !== undefined || backup.value !== undefined;
   const busy = running.value || !supported;
+  const storedBytes = stored.value.reduce((sum, file) => sum + file.bytes, 0);
   const primary =
     "rounded bg-sky-700 px-4 py-2 text-sm font-medium text-white hover:bg-sky-800 disabled:opacity-50";
   return (
@@ -440,7 +473,9 @@ function EncryptionApp(): JSX.Element {
           Ake と DuckDB-Wasm Iceberg 拡張のサンプルに戻る
         </a>
       </header>
-      <output class="block rounded bg-sky-50 p-3 text-sm text-sky-950">{status.value}</output>
+      <output class="sticky top-2 z-10 block rounded bg-sky-50 p-3 text-sm text-sky-950 shadow-sm">
+        {status.value}
+      </output>
       <section class="rounded-lg border border-slate-200 bg-white p-4 shadow-sm">
         <h2 class="font-semibold">1. パスキーを登録</h2>
         <p class="my-2 text-sm text-slate-600">
@@ -522,16 +557,48 @@ function EncryptionApp(): JSX.Element {
         <p class="mt-3 text-sm">追加した行: {collectedRows.value.toLocaleString()}</p>
       </section>
       <section class="rounded-lg border border-slate-200 bg-white p-4 shadow-sm">
-        <h2 class="font-semibold">4. 集計する</h2>
+        <h2 class="font-semibold">4. 保存済みのデータ</h2>
         <p class="my-2 text-sm text-slate-600">
-          保存済みのデータを、Ake で復号した結果と DuckDB-Wasm の Iceberg 拡張 (
-          <code>iceberg_scan</code> と <code>read_parquet</code>) の 3
-          通りで集計し、種類ごとの行数が一致することを確かめます。鍵を取得していない状態でも押せて、その場合は鍵が無いために失敗します。
+          いま保存されているテーブルの内容です。下の一覧にあるファイルがダウンロードの対象になります。
         </p>
-        <button type="button" class={primary} disabled={busy} onClick={() => void run("read")}>
-          保存済みのデータを集計
-        </button>
-        <h3 class="mt-5 text-sm font-semibold">Parquet をダウンロードする</h3>
+        <p class="text-sm">
+          テーブル <code class="font-mono">rtc_stats</code> / ファイル {stored.value.length} 個 /
+          合計 {storedBytes.toLocaleString("ja-JP")} バイト /{" "}
+          {storedRows.value === undefined
+            ? "行数は鍵を取得すると表示されます"
+            : `行数 ${storedRows.value.toLocaleString("ja-JP")} 行`}
+        </p>
+        <div class="mt-3 max-h-48 overflow-y-auto rounded border border-slate-200">
+          <table class="w-full table-fixed text-sm">
+            <caption class="sr-only">保存済みの Parquet ファイル</caption>
+            <thead class="sticky top-0 bg-white text-left text-xs text-slate-500">
+              <tr>
+                <th scope="col" class="py-1 px-2 font-normal">
+                  ファイル
+                </th>
+                <th scope="col" class="w-28 py-1 px-2 text-right font-normal">
+                  サイズ
+                </th>
+              </tr>
+            </thead>
+            <tbody>
+              {stored.value.map((file) => (
+                <tr key={file.path} class="border-t border-slate-100">
+                  <td class="px-2 py-1 font-mono text-xs break-all">
+                    {encryptedDownloadName(file.path)}
+                  </td>
+                  <td class="px-2 py-1 text-right text-xs tabular-nums">
+                    {file.bytes.toLocaleString("ja-JP")} バイト
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+          {stored.value.length === 0 && (
+            <p class="p-2 text-sm text-slate-500">まだデータがありません。</p>
+          )}
+        </div>
+        <h3 class="mt-4 text-sm font-semibold">Parquet をダウンロードする</h3>
         <p class="my-2 text-sm text-slate-600">
           保存したままの暗号化された Parquet と、Ake が復号した Parquet
           をダウンロードできます。暗号化された Parquet は鍵がなくてもダウンロードでき、復号した
@@ -555,6 +622,17 @@ function EncryptionApp(): JSX.Element {
             復号した Parquet をダウンロード
           </button>
         </div>
+      </section>
+      <section class="rounded-lg border border-slate-200 bg-white p-4 shadow-sm">
+        <h2 class="font-semibold">5. 集計する</h2>
+        <p class="my-2 text-sm text-slate-600">
+          保存済みのデータを、Ake で復号した結果と DuckDB-Wasm の Iceberg 拡張 (
+          <code>iceberg_scan</code> と <code>read_parquet</code>) の 3
+          通りで集計し、種類ごとの行数が一致することを確かめます。鍵を取得していない状態でも押せて、その場合は鍵が無いために失敗します。
+        </p>
+        <button type="button" class={primary} disabled={busy} onClick={() => void run("read")}>
+          保存済みのデータを集計
+        </button>
       </section>
       {result.value !== undefined && <Summary data={result.value} />}
       <section class="rounded-lg border border-slate-200 bg-white p-4 text-sm shadow-sm">
@@ -626,8 +704,14 @@ function EncryptionApp(): JSX.Element {
   );
 }
 
+// 画面に出ない失敗をコンソールだけに残さない
+globalThis.addEventListener("unhandledrejection", (event) => {
+  status.value = `予期しないエラーが発生しました。(${errorTextOf(event.reason)})`;
+});
+
 if (supported) {
   refreshRegistration();
+  void refreshStored();
   globalThis.addEventListener("storage", (event) => {
     if (event.key === REGISTRATION || event.key === BACKUP || event.key === null) {
       discardPasskey();
