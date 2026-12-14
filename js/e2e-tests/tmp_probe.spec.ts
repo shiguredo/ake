@@ -7,7 +7,7 @@ test("暗号化したストアを開く手順を 1 つずつ確かめる", async
   page.on("console", (message) => {
     process.stdout.write(`console: ${message.text()}\n`);
   });
-  await page.goto("/public.html");
+  await page.goto("/tmp_probe.html");
   await page.evaluate(async () => {
     /** どこまで進んだかを CI のログに残す */
     const prefix = "probe";
@@ -20,37 +20,18 @@ test("暗号化したストアを開く手順を 1 つずつ確かめる", async
       "encrypt",
       "decrypt",
     ]);
-    log("encrypt");
-    await crypto.subtle.encrypt(
-      { name: "AES-GCM", iv: crypto.getRandomValues(new Uint8Array(12)) },
-      key,
-      new Uint8Array(1),
-    );
-    log("opfs");
-    const root = await navigator.storage.getDirectory();
-    const directory = await root.getDirectoryHandle("probe", { create: true });
-    log("walk");
-    for await (const [name] of directory.entries()) {
-      log(`entry ${name}`);
-    }
-    log("fileHandle");
-    const handle = await directory.getFileHandle("binding.tmp", { create: true });
-    log("createWritable");
-    const stream = await handle.createWritable();
-    log("writeBlob");
-    await stream.write(new Blob([new Uint8Array(17)]));
-    log("close");
-    await stream.close();
-    log("done");
-    const api = window.publicAkeTest;
-    log("plainOpen");
-    await api.openStore({ directory: "probe-plain" });
-    log("plainClose");
-    await api.close();
-    log("encryptedOpen");
-    await api.openStore({ directory: "probe-encrypted", encryption: new Uint8Array(32) });
-    log("encryptedClose");
-    await api.close();
+    log("directOpen");
+    const storage = await window.probeStorage.open("probe-direct");
+    log("directBind");
+    await storage.bindIcebergCatalog("probe-catalog", key);
+    log("directClose");
+    await storage.close();
+    log("directOpenAgain");
+    const again = await window.probeStorage.open("probe-direct");
+    log("directVerify");
+    await again.bindIcebergCatalog("probe-catalog", key);
+    log("directCloseAgain");
+    await again.close();
     log("end");
   });
 });
