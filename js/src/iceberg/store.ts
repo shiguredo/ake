@@ -3113,8 +3113,11 @@ export class IcebergStore {
         return 0;
       }
       const inner = await this.#store.snapshot(true);
+      // 公開用の組み立ては暗号文の一覧で行う。走査で復号したファイルを、公開が終わるまで
+      // 保持しないためである。行数はカタログの記録から決まる。
+      const listing = await this.#store.snapshot();
       try {
-        // エンジンの一覧には、過去版だけが参照するコンパクションの入力や未公開のファイルも
+        // エンジンの一覧には、過去版だけを参照するコンパクションの入力や未公開のファイルも
         // 含まれる。delete では現在の版のファイルだけを走査し、そのまま次の版に引き継ぐ。
         const currentPaths = dataPathsOf(record);
         const tableSegments = inner.segments.filter((segment) => currentPaths.has(segment.path));
@@ -3155,7 +3158,7 @@ export class IcebergStore {
 
         const tableSnapshot: Snapshot = {
           segments: tableSegments,
-          getFile: inner.getFile,
+          getFile: listing.getFile,
           close: () => Promise.resolve(),
         };
         const snapshots = this.#previousVersions(await this.#catalog.listVersions(tableName));
@@ -3179,6 +3182,7 @@ export class IcebergStore {
         await this.#publishAndExpire([{ record: toIcebergCatalogRecord(built), ...snapshots }]);
         return scan.newlyDeleted;
       } finally {
+        await listing.close();
         await inner.close();
       }
     } finally {

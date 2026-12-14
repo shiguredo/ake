@@ -2590,7 +2590,8 @@ test("鍵の移行は使用中の移行元と既存の移行先を拒否し、�
   // 破損したファイルだけを読み飛ばした不完全なストアを公開してはならない。
   assert.ok(result.rejected, "破損したファイルを含む移行が成功した");
   assert.match(result.incompleteError, /incomplete encrypted copy/u);
-  // 複数のローグループを含むファイルも、移行先で読める
+  // 移行元には、実際に複数のローグループを含むファイルがある
+  assert.ok(result.rowGroups >= 2, "移行元のファイルが 1 つのローグループしか持たない");
   assert.deepEqual(result.retried, [1, 2, 3, 4]);
 });
 

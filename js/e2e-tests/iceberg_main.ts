@@ -24,7 +24,12 @@ import {
   Store as PublicStore,
   TableKindMismatchError,
 } from "@shiguredo/ake";
-import { buildIcebergJsonTable, buildIcebergTable, writeIcebergTable } from "@shiguredo/ake/api";
+import {
+  buildIcebergJsonTable,
+  buildIcebergTable,
+  readParquetFooter,
+  writeIcebergTable,
+} from "@shiguredo/ake/api";
 import type { IcebergTableData } from "@shiguredo/ake/api";
 
 import { lastUpdatedMsOf, openCatalog, toIcebergCatalogRecord } from "../src/iceberg/catalog.ts";
@@ -2073,9 +2078,22 @@ async function encryptedCopyFailure() {
     await store.commit();
     const files = await store.withSnapshot(({ records }) => records.get(BASIC_TABLE)?.dataFiles);
     const second = files?.[1];
-    if (files?.length !== 3 || second === undefined) {
+    const third = files?.[2];
+    if (files?.length !== 3 || second === undefined || third === undefined) {
       throw new Error(`expected 3 source files, got ${files?.length ?? 0}`);
     }
+    // 3 つ目のファイルが、実際に複数のローグループを持つことを確かめる
+    const rowGroups = await store.withSnapshot(
+      async ({ segments, getFile }) => {
+        const segment = segments.find(({ path }) => path === third.relativePath);
+        if (segment === undefined) {
+          throw new Error(`source segment is missing: path=${third.relativePath}`);
+        }
+        const footer = await readParquetFooter(await getFile(segment));
+        return footer.rowGroupOffsets.length;
+      },
+      { decrypt: true },
+    );
     const inUseError = await errorOfOperation(copy);
     await store.close();
 
@@ -2114,7 +2132,7 @@ async function encryptedCopyFailure() {
     await writeOpfsFile(source.directory, second.relativePath, original);
     await copy();
     const retried = await readDestination();
-    return { inUseError, overwriteError, preserved, rejected, incompleteError, retried };
+    return { inUseError, overwriteError, preserved, rejected, incompleteError, rowGroups, retried };
   } finally {
     source.encryption.fill(0);
     destination.encryption.fill(0);

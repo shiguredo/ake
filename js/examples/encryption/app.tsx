@@ -358,7 +358,7 @@ function EncryptionApp(): JSX.Element {
       <section class="rounded-lg border border-slate-200 bg-white p-4 text-sm shadow-sm">
         <h2 class="font-semibold">ブラウザに残るデータ</h2>
         <p class="mt-2 text-slate-600">
-          OPFS に保存する Parquet の全列とフッターを Web Crypto API で暗号化します。Iceberg
+          OPFS に保存する Parquet の全カラムと Footer を Web Crypto API で暗号化します。Iceberg
           のメタデータは平文です。集計時には DuckDB の拡張をネットワークから取得します。
         </p>
         {registered ? (
