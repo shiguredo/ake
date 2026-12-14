@@ -279,7 +279,7 @@ pub(crate) fn write_metadata(
             o.member(
                 "snapshot-log",
                 nojson::array(|a| {
-                    for entry in history {
+                    for entry in snapshot_log_history(history, input.parent_snapshot_id) {
                         a.element(nojson::object(|l| {
                             l.member("timestamp-ms", entry.timestamp_ms)?;
                             l.member("snapshot-id", entry.snapshot_id)
@@ -557,11 +557,28 @@ pub fn read_history(
     ))
 }
 
+/// Iceberg の snapshot-log には、現在の版から親を切れ目なくたどれる範囲だけを載せる。
+/// 失効した親より古い版は、版番号での読み取り用に snapshots に残っている場合がある。
+fn snapshot_log_history(
+    history: &[SnapshotHistoryEntry],
+    mut parent: Option<i64>,
+) -> &[SnapshotHistoryEntry] {
+    let mut start = history.len();
+    for entry in history.iter().rev() {
+        if parent != Some(entry.snapshot_id) {
+            break;
+        }
+        start -= 1;
+        parent = entry.parent_snapshot_id;
+    }
+    &history[start..]
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
         MetadataInput, MetadataLogEntry, SnapshotHistoryEntry, read_history, read_previous,
-        write_metadata,
+        snapshot_log_history, write_metadata,
     };
     use crate::iceberg::{DeleteFileTotals, FileTotals};
     use crate::parquet::schema::{DataType, Field};
@@ -694,6 +711,17 @@ mod tests {
             .try_into()
             .expect("文字列である");
         assert_eq!(operation, "append");
+    }
+
+    /// 途中の版が失効しても snapshots には古い版が残るが、時刻指定で参照するログはそこで切れる。
+    #[test]
+    fn snapshot_log_starts_after_expired_parent() {
+        let entries = [history(2), history(4), history(5)];
+        let suffix = snapshot_log_history(&entries, Some(5));
+        assert_eq!(suffix.len(), 2);
+        assert_eq!(suffix[0].snapshot_id, 4);
+        // 直前の版も失効した場合は新しい版だけをログに載せる。
+        assert!(snapshot_log_history(&entries, Some(6)).is_empty());
     }
 
     /// 書き出した metadata は、partition spec の履歴と現在の spec ID を持つ。

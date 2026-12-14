@@ -324,14 +324,25 @@ impl Engine {
         &mut self,
         tables: Option<Vec<String>>,
         lineage: Option<String>,
+        min_segments: Option<u32>,
     ) -> Result<bool, JsError> {
         let lineage = lineage.as_deref().map(parse_lineage).transpose()?;
         let result = match (tables, lineage) {
             (Some(tables), Some(lineage)) => {
                 let tables: BTreeSet<String> = tables.into_iter().collect();
-                self.engine.rewrite_tables_with_lineage(&tables, &lineage)
+                match min_segments {
+                    Some(min_segments) => self.engine.rewrite_tables_with_lineage_and_min_segments(
+                        &tables,
+                        &lineage,
+                        min_segments as usize,
+                    ),
+                    None => self.engine.rewrite_tables_with_lineage(&tables, &lineage),
+                }
             }
             (Some(tables), None) => {
+                if min_segments.is_some() {
+                    return Err(JsError::new("minSegments requires lineage"));
+                }
                 let tables: BTreeSet<String> = tables.into_iter().collect();
                 self.engine.rewrite_tables(&tables)
             }
@@ -339,7 +350,14 @@ impl Engine {
                 // テーブルを限定せずに来歴を使うことはない
                 return Err(JsError::new("lineage requires an explicit table list"));
             }
-            (None, None) => self.engine.rewrite(),
+            (None, None) => {
+                if min_segments.is_some() {
+                    return Err(JsError::new(
+                        "minSegments requires explicit tables and lineage",
+                    ));
+                }
+                self.engine.rewrite()
+            }
         };
         result.map_err(js_error)
     }

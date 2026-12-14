@@ -1,13 +1,4 @@
-// 複数フィールドのパーティションを確かめるデモ。
-//
-// 受け付けた時刻の時間 transform と、文字列のカラムの identity transform を組み合わせた
-// 複合キーで行を分ける。複合は保持期間と併用できるが、本体のストアとは別の、保持期間を
-// 設定しないストアを使う。複合キーごとに
-// 分かれたデータファイルのパスと行数を返し、終わったらデモ用のディレクトリを削除する。
-//
-// 保存パスは型付きのコンポーネントを `.` で結合した名前になる。時間 transform の
-// コンポーネントには `t` の接頭辞が付き、String の identity transform のコンポーネントは
-// `s_<URL-safe base64>` になる。
+// 時間と文字列の値で分けるデモ。1 時間ごとの区間と文字列の組み合わせで保存先が決まる。
 
 import { Store } from "@shiguredo/ake";
 
@@ -17,7 +8,6 @@ const DEMO_DIRECTORY = "ake-example-composite-partition";
 /** デモ用のテーブルの名前 */
 const DEMO_TABLE = "events";
 
-/** デモ用のパーティションの幅 (ミリ秒) */
 /**
  * デモで追加する値
  *
@@ -54,13 +44,9 @@ async function removeDemoDirectory(): Promise<void> {
 export async function runCompositePartitionDemo(): Promise<readonly CompositePartitionRow[]> {
   // 前回のデモが残したディレクトリがあれば、開き直す前に削除する
   await removeDemoDirectory();
-  const store = await Store.open({
-    directory: DEMO_DIRECTORY,
-    autoCommitIntervalMs: 0,
-    autoCompactMinSegments: 0,
-  });
+  const store = await Store.open({ directory: DEMO_DIRECTORY, compaction: { automatic: false } });
   try {
-    const table = await store.table(
+    const table = await store.openTable(
       DEMO_TABLE,
       { id: "int32", kind: "string" },
       {

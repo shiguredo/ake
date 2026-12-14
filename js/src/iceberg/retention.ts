@@ -7,12 +7,82 @@
 
 import type { MaintenanceClock } from "../messages.ts";
 import { isTimeTransformName } from "../partition.ts";
-import { normalizeRetention } from "../retention.ts";
-import type { RetentionOptions } from "../retention.ts";
 import type { PartitionDefinition } from "../schema.ts";
 import { parseSealedSegmentPath } from "../segment_path.ts";
+import { RetentionShorterThanPartitionUnitError } from "./errors.ts";
 
-export type { RetentionOptions } from "../retention.ts";
+/** 新しい版のメタデータとカタログの更新に使う、同じ時点の保持判定 */
+export interface SnapshotHistory<Version> {
+  readonly retained: readonly Version[];
+  readonly expired: readonly Version[];
+}
+
+/** コンパクションで別のパスになった入力も含め、各版が参照するデータの期限を調べる */
+export function partitionSnapshotsByData<
+  File,
+  Version extends { readonly dataFiles: readonly File[] },
+>(versions: readonly Version[], expiredFile: (file: File) => boolean): SnapshotHistory<Version> {
+  const retained: Version[] = [];
+  const expired: Version[] = [];
+  for (const version of versions) {
+    if (version.dataFiles.some(expiredFile)) {
+      expired.push(version);
+    } else {
+      retained.push(version);
+    }
+  }
+  return { retained, expired };
+}
+
+/** 版番号は公開ごとに 1 ずつ増える。欠番より前の版は Iceberg の snapshot-log からも外れる */
+export function snapshotAtTime<Version extends { readonly version: number }>(
+  versions: readonly Version[],
+  lastUpdatedMsOf: (version: Version) => number,
+  timestampMs: number,
+): Version | undefined {
+  let expected = versions.at(-1)?.version;
+  for (let index = versions.length - 1; index >= 0; index--) {
+    const version = versions[index];
+    if (version === undefined || version.version !== expected) {
+      break;
+    }
+    if (lastUpdatedMsOf(version) <= timestampMs) {
+      return version;
+    }
+    expected = version.version - 1;
+  }
+  return undefined;
+}
+
+/**
+ * 次のスナップショットを公開するときに、過去版を保持する版と外す版に分ける
+ *
+ * 最新の `minCount - 1` 版は、公開からの経過時間にかかわらず残す。
+ * `maxAgeMs` 以内の版も残す。最大期間に 0 以下を指定した場合は、期間による保持を
+ * 行わず、件数だけで決める。
+ */
+export function partitionPreviousSnapshots<Version>(
+  versions: readonly Version[],
+  lastUpdatedMsOf: (version: Version) => number,
+  minCount: number,
+  maxAgeMs: number,
+  nowMs: number,
+): SnapshotHistory<Version> {
+  // 新しい版を公開するため、保持数のうち 1 つを新しい版に使う
+  const keepCount = Math.max(0, minCount - 1);
+  const countStart = Math.max(0, versions.length - keepCount);
+  const cutoff = nowMs - maxAgeMs;
+  const retained: Version[] = [];
+  const expired: Version[] = [];
+  for (const [index, version] of versions.entries()) {
+    if (index >= countStart || (maxAgeMs > 0 && lastUpdatedMsOf(version) >= cutoff)) {
+      retained.push(version);
+    } else {
+      expired.push(version);
+    }
+  }
+  return { retained, expired };
+}
 
 /** 1 時間のミリ秒。hour transform のウィンドウの幅である */
 const HOUR_MS = 3_600_000;
@@ -23,30 +93,82 @@ const DAY_MS = 86_400_000;
 /** 月 transform の最小のウィンドウの幅。2 月の 28 日である */
 const MINIMUM_MONTH_MS = 28 * DAY_MS;
 
-/** カタログやストレージを開く前にオプションを検証する */
-export function normalizeIcebergRetention(
-  retention: RetentionOptions | false | undefined,
-): RetentionOptions | undefined {
-  return normalizeRetention(retention);
+/** データの保持期間の既定値 (30 日) */
+const DEFAULT_DATA_MAX_AGE_MS = 30 * DAY_MS;
+
+/** ストア全体またはテーブルごとのデータの保持期間 */
+export interface RetentionOptions {
+  /** パーティションの終了時刻からデータを残す期間 (ミリ秒) */
+  readonly maxAgeMs?: number;
 }
 
-/** 対象テーブルの保持期間を返す。オブジェクトの継承プロパティは設定として扱わない */
-export function retentionAgeOf(retention: RetentionOptions, table: string): number | undefined {
-  const perTable = retention.tableMaxAgeMs;
-  return perTable !== undefined && Object.hasOwn(perTable, table)
-    ? perTable[table]
-    : retention.maxAgeMs;
+/** ストア全体の保持期間。明示した場合だけテーブルごとの上限になる */
+export interface NormalizedRetentionOptions {
+  readonly maxAgeMs: number;
+  readonly explicit: boolean;
+}
+
+/** 設定名の間違いを、既定値の指定やテーブルの設定の解除とみなさない */
+function maxAgeMsOf(retention: RetentionOptions): number | undefined {
+  if (typeof retention !== "object" || retention === null || Array.isArray(retention)) {
+    throw new TypeError("invalid retention: expected an object");
+  }
+  for (const key of Object.keys(retention)) {
+    if (key !== "maxAgeMs") {
+      throw new TypeError(`unknown option: retention.${key}`);
+    }
+  }
+  const { maxAgeMs } = retention;
+  if (maxAgeMs !== undefined && (!Number.isSafeInteger(maxAgeMs) || maxAgeMs < 1)) {
+    throw new RangeError(
+      `invalid retention.maxAgeMs: expected a positive safe integer, actual=${maxAgeMs}`,
+    );
+  }
+  return maxAgeMs;
+}
+
+/** ストア全体の保持期間を省略した場合は 30 日にする */
+export function normalizeIcebergRetention(
+  retention: RetentionOptions = {},
+): NormalizedRetentionOptions {
+  const maxAgeMs = maxAgeMsOf(retention);
+  return { maxAgeMs: maxAgeMs ?? DEFAULT_DATA_MAX_AGE_MS, explicit: maxAgeMs !== undefined };
+}
+
+/** 省略時は保存済みの期間を維持する。空の設定なら個別指定を解除する */
+export function tableMaxAgeMsOf(
+  store: NormalizedRetentionOptions,
+  table: string,
+  saved: number | undefined,
+  retention?: RetentionOptions,
+): number | undefined {
+  const age = retention === undefined ? saved : maxAgeMsOf(retention);
+  if (store.explicit && age !== undefined && age > store.maxAgeMs) {
+    throw new RangeError(
+      `invalid table retention: expected at most retention.maxAgeMs (${store.maxAgeMs}), table=${table}, actual=${age}`,
+    );
+  }
+  return age;
+}
+
+/** 過去の spec も含め、保持期間が時間 transform のウィンドウの幅以上であることを確かめる */
+export function ensureRetentionCovers(
+  table: string,
+  specs: readonly (readonly PartitionDefinition[])[],
+  age: number,
+): void {
+  for (const spec of specs) {
+    const unitMs = minimumWindowMsOf(timeTransformOf(spec));
+    if (unitMs !== undefined && age < unitMs) {
+      throw new RetentionShorterThanPartitionUnitError(table, age, unitMs);
+    }
+  }
 }
 
 /** 保持期間の猶予が過ぎたテーブルについて、期限切れとなるパーティションの終了時刻の上限を返す */
-export function expiryCutoffOf(
-  retention: RetentionOptions,
-  table: string,
-  clock: MaintenanceClock,
-): bigint | undefined {
-  const age = retentionAgeOf(retention, table);
+export function expiryCutoffOf(age: number, clock: MaintenanceClock): bigint | undefined {
   // 実時刻が進んだ状態で再起動してもすぐにデータを失わないよう、テーブルごとに猶予を置く。
-  return age === undefined || clock.elapsedMs < age
+  return clock.elapsedMs < age
     ? undefined
     : BigInt(clock.wallMs) + BigInt(clock.elapsedMs) - BigInt(age);
 }

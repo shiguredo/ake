@@ -768,7 +768,16 @@ fn encode_snapshot(request: &str, sync: &[u8]) -> Result<SnapshotArtifacts, Stri
     let parent_snapshot_id = previous.as_ref().map(|previous| previous.snapshot_id);
     let (fields, table_uuid, next_row_id, fallback) = if let Some(previous) = previous {
         timestamp_ms = timestamp_ms.max(previous.timestamp_ms);
-        let fallback = if operation == Operation::Delete {
+        // データの期限切れと履歴だけの更新は、スキーマを変更せずに manifest を作り直す。
+        // 通常の replace は fields を持つので、従来どおりスキーマの互換性を検証する。
+        let maintenance = operation == Operation::Delete
+            || (operation == Operation::Replace
+                && input
+                    .to_member("fields")
+                    .map_err(text_error)?
+                    .optional()
+                    .is_none());
+        let fallback = if maintenance {
             Some(FileOrigin {
                 snapshot_id: previous.snapshot_id,
                 sequence_number: version.checked_sub(1).ok_or("invalid iceberg version")?,
@@ -777,8 +786,7 @@ fn encode_snapshot(request: &str, sync: &[u8]) -> Result<SnapshotArtifacts, Stri
         } else {
             None
         };
-        // 保持期間の処理では、すでにカタログにあるスキーマを使う。
-        let fields = if operation == Operation::Delete {
+        let fields = if maintenance {
             previous.fields
         } else {
             let fields = parse_fields(member(input, "fields").map_err(text_error)?)?;

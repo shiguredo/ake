@@ -36,10 +36,7 @@ export interface PublicFooter {
 /** テストページが window に公開する関数 */
 export interface PublicAkeTestApi {
   /** Store を開く */
-  readonly openStore: (options: {
-    readonly directory: string;
-    readonly autoCommitIntervalMs?: number;
-  }) => Promise<void>;
+  readonly openStore: (options: Parameters<typeof Store.open>[0]) => Promise<void>;
   /** 行を追加する */
   readonly appendRows: (start: number, count: number) => Promise<void>;
   /** 追加した行を確定する */
@@ -54,10 +51,6 @@ export interface PublicAkeTestApi {
   readonly segments: () => Promise<readonly PublicSegment[]>;
   /** 現在の版の metadata を返す */
   readonly metadata: () => Promise<PublicMetadata>;
-  /** 保持している版の番号を古い順に返す */
-  readonly versions: () => Promise<readonly number[]>;
-  /** 指定した版に含まれる行数を返す */
-  readonly rowsAtVersion: (version: number) => Promise<number>;
   /** 登録しているテーブルをコンパクションする */
   readonly compact: () => Promise<{ readonly compacted: number; readonly replaced: number }>;
   /** 公開されているセグメントの Footer を読む */
@@ -101,11 +94,11 @@ const api: PublicAkeTestApi = {
     }
     store = await Store.open(options);
     // snapshot は登録したテーブルだけを返すため、テストページでも開いた時点で登録する
-    await store.table(TABLE, SAMPLE_SCHEMA);
+    await store.openTable(TABLE, SAMPLE_SCHEMA);
   },
 
   async appendRows(start, count): Promise<void> {
-    const table = await requireStore().table(TABLE, SAMPLE_SCHEMA);
+    const table = await requireStore().openTable(TABLE, SAMPLE_SCHEMA);
     for (let offset = 0; offset < count; offset += 1) {
       table.append(sampleRow(start + offset));
     }
@@ -152,24 +145,28 @@ const api: PublicAkeTestApi = {
       if (typeof formatVersion !== "number") {
         throw new TypeError("format-version is not a number");
       }
+      // 行は引き継ぐが、スナップショットと時刻の履歴には最新版だけが載る
+      const currentId: unknown = Reflect.get(parsed, "current-snapshot-id");
+      for (const key of ["snapshots", "snapshot-log"]) {
+        const entries: unknown = Reflect.get(parsed, key);
+        if (!Array.isArray(entries) || entries.length !== 1) {
+          throw new Error(`${key} に最新版だけが残っていない`);
+        }
+        const entry: unknown = entries[0];
+        if (
+          typeof currentId !== "number" ||
+          typeof entry !== "object" ||
+          entry === null ||
+          Reflect.get(entry, "snapshot-id") !== currentId
+        ) {
+          throw new Error(`${key} が最新版を指していない`);
+        }
+      }
       return {
         version: record.version,
         formatVersion,
         dataFiles: record.dataFiles.length,
       };
-    } finally {
-      await snapshot.close();
-    }
-  },
-
-  versions(): Promise<readonly number[]> {
-    return requireStore().snapshotVersions(TABLE);
-  },
-
-  async rowsAtVersion(version: number): Promise<number> {
-    const snapshot = await requireStore().snapshot(version);
-    try {
-      return snapshot.segments.reduce((total, segment) => total + Number(segment.rows ?? 0n), 0);
     } finally {
       await snapshot.close();
     }

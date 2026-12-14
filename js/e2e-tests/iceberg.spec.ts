@@ -197,6 +197,9 @@ test("Iceberg の仮想 FS 読み取りを一通り検証する", async ({ page,
   const maintenance = scenarioOf(results, "maintenance_without_auto_commit");
   assertSucceeded(maintenance);
   assert.equal(maintenance.details["dataFiles"], 1);
+  // 3 ファイルあるテーブルだけが自動で統合され、2 ファイルのテーブルは手動で統合できる
+  assert.equal(maintenance.details["belowThreshold"], 2);
+  assert.deepEqual(maintenance.details["manual"], { compacted: 1, replaced: 2 });
   assert.deepEqual(maintenance.details["errors"], []);
   assert.deepEqual(maintenance.details["ids"], [1, 2, 3]);
 
@@ -428,6 +431,43 @@ test("Iceberg の仮想 FS 読み取りを一通り検証する", async ({ page,
   assert.equal(retention.details["countAfterRestart"], 1);
   assert.equal(retention.details["totalAfterRestart"], 42);
 
+  for (const name of ["retention_history", "retention_history_only"]) {
+    const history = scenarioOf(results, name);
+    assertSucceeded(history);
+    const { details } = history;
+    assert.equal(details["compacted"], 1);
+    // 統合前の 2 ファイルと統合後の 1 ファイル、それぞれの削除ベクターを回収する。
+    assert.equal(details["oldData"], 3);
+    assert.equal(details["oldDeletes"], 2);
+    assert.deepEqual(details["beforeExpiry"], [2, 4]);
+    assert.equal(details["deleted"], true);
+    const first = Number(details["lastExpired"]) + 1;
+    // 履歴だけを更新する場合、最初の空の版 (v2) と、更新前後の 2 版が残る。
+    const expected = name === "retention_history_only" ? [2, first, first + 1] : [first];
+    assert.deepEqual(details["versions"], expected);
+    assert.deepEqual(details["repeated"], expected);
+    assert.equal(details["count"], 1);
+    assert.equal(details["total"], 4);
+    assert.deepEqual(details["afterRestart"], [...expected, Number(expected.at(-1)) + 1]);
+    assert.deepEqual(details["ids"], [4, 5]);
+  }
+
+  const configDefaults = scenarioOf(results, "config_defaults");
+  assertSucceeded(configDefaults);
+  // 既定ではデータを 30 日保持する
+  assert.deepEqual(configDefaults.details["defaultExpiration"], { maxAgeMs: 30 * 24 * 3_600_000 });
+  assert.deepEqual(configDefaults.details["customExpiration"], { maxAgeMs: 86_400_000 });
+  assert.deepEqual(configDefaults.details["defaultCompaction"], {
+    automatic: true,
+    minFileCount: 12,
+    targetFileSizeBytes: 64 * 1024 * 1024,
+  });
+  assert.deepEqual(configDefaults.details["customCompaction"], {
+    automatic: true,
+    minFileCount: 4_294_967_295,
+    targetFileSizeBytes: 64 * 1024 * 1024,
+  });
+
   const restartReclaim = scenarioOf(results, "restart_pending_reclaim");
   assertSucceeded(restartReclaim);
   assert.equal(restartReclaim.details["wrongCatalogRejected"], true);
@@ -437,11 +477,11 @@ test("Iceberg の仮想 FS 読み取りを一通り検証する", async ({ page,
   assert.deepEqual(reopenedPaths, expectedPaths);
   assert.deepEqual(remainingPaths, expectedPaths);
 
-  const autoMaintenance = scenarioOf(results, "auto_maintenance");
-  assertSucceeded(autoMaintenance);
-  assert.equal(autoMaintenance.details["segments"], 1);
-  assert.equal(autoMaintenance.details["count"], 13);
-  assert.equal(autoMaintenance.details["total"], 91);
+  const manualCompaction = scenarioOf(results, "manual_compaction");
+  assertSucceeded(manualCompaction);
+  assert.equal(manualCompaction.details["segments"], 1);
+  assert.equal(manualCompaction.details["count"], 14);
+  assert.equal(manualCompaction.details["total"], 105);
 
   const crashGc = scenarioOf(results, "crash_gc_open");
   assertSucceeded(crashGc);
@@ -631,8 +671,7 @@ test("Iceberg の仮想 FS 読み取りを一通り検証する", async ({ page,
   // 開き直しても同じ指定なら使え、変えた指定は拒否する
   assert.equal(identity.details["reopenedCount"], 4);
   assert.equal(identity.details["mismatchError"], "PartitionSpecMismatchError");
-  // 値 transform だけのパーティションは時間では期限切れにならないため、保持期間つきの
-  // カタログでも開け、テーブルも作れる
+  // 値だけで分けたパーティションは期限切れにならないため、保持期間を短くしても開き直しや作成ができる
   assert.equal(identity.details["retentionOpenError"], "none");
   assert.equal(identity.details["retentionTableError"], "none");
 
@@ -815,8 +854,7 @@ test("Iceberg の仮想 FS 読み取りを一通り検証する", async ({ page,
   // 開き直しても同じ指定なら使え、変えた指定は拒否する
   assert.equal(valueTransforms.details["reopenedCount"], 11);
   assert.equal(valueTransforms.details["mismatchError"], "PartitionSpecMismatchError");
-  // 値 transform だけのパーティションは時間では期限切れにならないため、保持期間つきの
-  // カタログでも開けるし、値 transform のテーブルも作れる
+  // 値だけで分けたパーティションは期限切れにならないため、保持期間を短くしても開き直しや作成ができる
   assert.equal(valueTransforms.details["retentionOpenError"], "none");
   const { retentionErrors } = valueTransforms.details;
   assert.ok(Array.isArray(retentionErrors));
@@ -904,6 +942,8 @@ test("Iceberg の仮想 FS 読み取りを一通り検証する", async ({ page,
   assert.equal(emptySchema.details["commitError"], "");
   // 保持期間でデータを外した版は、データファイルが 0 件である
   assert.equal(emptySchema.details["beforeRows"], 0);
+  // 履歴の自動削除が無効でも、期限切れの行を含む直前の版は開けない
+  assert.equal(emptySchema.details["previousExpired"], true);
   assert.equal(emptySchema.details["extendedAfterInitial"], 1);
   assert.equal(emptySchema.details["count"], 2);
   assert.deepEqual(emptySchema.details["regions"], ["osa", "tyo"]);
@@ -1106,18 +1146,29 @@ test("Iceberg の仮想 FS 読み取りを一通り検証する", async ({ page,
   if (!isRecord(unitErrors)) {
     assert.fail("retention_partition_unit の errors が対応表ではない");
   }
-  for (const key of ["default", "hour", "day", "json"]) {
+  for (const key of ["default", "hour", "day", "json", "jsonTable"]) {
     assert.match(
       String(unitErrors[key]),
       /retention is shorter than the partition unit/u,
       `保持期間の検証が効いていない: key=${key}, error=${String(unitErrors[key])}`,
     );
   }
+  assert.match(String(unitErrors["limit"]), /at most retention\.maxAgeMs/u);
+  assert.match(String(unitErrors["snapshot"]), /snapshot of this store is open/u);
   assert.equal(retentionUnit.details["boundaryError"], "");
   assert.match(
     String(retentionUnit.details["alterError"]),
     /retention is shorter than the partition unit/u,
   );
+
+  // 解除したテーブルのデータは残り、期間を短くした JSON テーブルだけが期限切れになる
+  const tableRetention = scenarioOf(results, "table_retention");
+  assertSucceeded(tableRetention);
+  assert.match(String(tableRetention.details["schemaError"]), /schema does not match/u);
+  assert.match(String(tableRetention.details["limitError"]), /at most retention\.maxAgeMs/u);
+  assert.equal(tableRetention.details["candidates"], 1);
+  assert.equal(tableRetention.details["events"], 1);
+  assert.equal(tableRetention.details["logs"], 0);
 
   const nullPartition = scenarioOf(results, "null_partition");
   assertSucceeded(nullPartition);
@@ -1611,7 +1662,7 @@ test("別のタブのスキーマを取り込んだ commit の後に、登録し
   page,
 }) => {
   // カタログのスキーマを取り込んだだけの commit は、新しい版を作らずに成功しなければ
-  // ならない。その後に table() で登録し直し、返された Table を使えば、追加したカラムを
+  // ならない。その後に openTable() で登録し直し、返された Table を使えば、追加したカラムを
   // 含む行を追記して公開できる
   const directory = `iceberg-schema-adoption-${crypto.randomUUID()}`;
   await page.goto("/iceberg.html");
@@ -1654,7 +1705,7 @@ test("別のタブのスキーマを取り込んだ commit の後に、登録し
 });
 
 test("未送信の行を残したままスキーマを広げても、既定値で埋めて行を失わない", async ({ page }) => {
-  // table() は末尾へのカラム追加のために、ワーカーのエンジンのスキーマを先に広げる。
+  // openTable() は末尾へのカラム追加のために、ワーカーのエンジンのスキーマを先に広げる。
   // その後に旧スキーマの未送信の行を送ると、カラム数が合わずに onDropped で捨てられる。
   // docs/API.md のとおり、カラム追加前の行は既定値で埋めて保持しなければならない
   const directory = `iceberg-schema-flush-${crypto.randomUUID()}`;
@@ -1696,7 +1747,7 @@ test("未送信の行を残したままスキーマを広げても、既定値�
 test("初回 commit の前にスキーマを広げても、拡張前の行を既定値で埋めて保持する", async ({
   page,
 }) => {
-  // カタログにレコードが無い (一度も commit していない) テーブルでも、table() は
+  // カタログにレコードが無い (一度も commit していない) テーブルでも、openTable() は
   // スキーマを広げる前に旧スキーマのセグメントを確定させる。commit 時にそのセグメントを
   // 書き直さないと、旧スキーマの Parquet が新しい metadata.json に載り、read() が
   // 追加したカラムを見つけられずに unknownColumn で失敗する
@@ -1730,7 +1781,7 @@ test("タブをまたいだ初回登録でスキーマを広げても、別の�
   page,
 }) => {
   // タブ A が旧スキーマで行を追加して flush だけし、commit しない間、タブ B が登録なしで
-  // 拡張スキーマの table() を初めて呼んで commit する。タブ B の低レベル Store の登録も
+  // 拡張スキーマの openTable() を初めて呼んで commit する。タブ B の低レベル Store の登録も
   // カタログのレコードも無いため、スキーマの比較だけでは自分がエンジンのスキーマを広げたと
   // 分からない。ワーカーの応答で検出し、未公開セグメントを新しいスキーマで書き直さないと、
   // 旧スキーマの Parquet が新しい metadata.json に載り、read() が unknownColumn で失敗する
@@ -1746,7 +1797,7 @@ test("タブをまたいだ初回登録でスキーマを広げても、別の�
     await page.evaluate(() => {
       window.icebergExperiment.appendIcebergShared();
     });
-    // タブ B はテーブルを登録せずにストアを開き、拡張スキーマで table() を初めて呼ぶ
+    // タブ B はテーブルを登録せずにストアを開き、拡張スキーマで openTable() を初めて呼ぶ
     await second.evaluate(
       (name) => window.icebergExperiment.openIcebergUnregistered(name),
       directory,
@@ -1806,7 +1857,7 @@ test("タブをまたいだ初回登録で既定値のない必須カラムを�
   page,
 }) => {
   // タブ A が旧スキーマで行を追加して flush だけし、commit しない間、タブ B が登録なしで
-  // 拡張スキーマの table() を既定値なしで初めて呼ぶ。タブ B の低レベル Store の登録も
+  // 拡張スキーマの openTable() を既定値なしで初めて呼ぶ。タブ B の低レベル Store の登録も
   // カタログのレコードも無いため、スキーマの比較だけでは共有しているエンジンの既存の登録を
   // 広げると分からない。ワーカーが alterTable の前に既定値の不足を見つけないと、エンジンの
   // スキーマだけが広がり、旧スキーマの未公開セグメントを新しいスキーマで埋められなくなる
@@ -1822,7 +1873,7 @@ test("タブをまたいだ初回登録で既定値のない必須カラムを�
     await page.evaluate(() => {
       window.icebergExperiment.appendIcebergShared();
     });
-    // タブ B はテーブルを登録せずにストアを開き、既定値なしの拡張スキーマで table() を
+    // タブ B はテーブルを登録せずにストアを開き、既定値なしの拡張スキーマで openTable() を
     // 初めて呼ぶ。NULL を許容しない追加カラムの既定値が無いため、登録は拒否される
     await second.evaluate(
       (name) => window.icebergExperiment.openIcebergUnregistered(name),
@@ -1905,7 +1956,7 @@ test("タブをまたいだ初回登録で Object.prototype と同名の必須�
   page,
 }) => {
   // タブ A が旧スキーマで行を追加して flush だけし、commit しない間、タブ B が登録なしで
-  // toString を追加したスキーマの table() を既定値なしで初めて呼ぶ。既定値の有無を
+  // toString を追加したスキーマの openTable() を既定値なしで初めて呼ぶ。既定値の有無を
   // 継承したプロパティで判定すると、Object.prototype.toString が既定値として見えてしまい、
   // 既定値が無いのにワーカーが alterTable してしまう。自身のプロパティだけを見て、
   // エンジンを変更せずに拒否することを確かめる
@@ -1921,7 +1972,7 @@ test("タブをまたいだ初回登録で Object.prototype と同名の必須�
     await page.evaluate(() => {
       window.icebergExperiment.appendIcebergShared();
     });
-    // タブ B はテーブルを登録せずにストアを開き、toString を追加したスキーマで table() を
+    // タブ B はテーブルを登録せずにストアを開き、toString を追加したスキーマで openTable() を
     // 既定値なしで初めて呼ぶ。既定値が無いため、登録は拒否される
     await second.evaluate(
       (name) => window.icebergExperiment.openIcebergUnregistered(name),
@@ -1995,7 +2046,7 @@ test("タブをまたいだ初回登録で Object.prototype と同名の NULL �
   page,
 }) => {
   // タブ A が旧スキーマで行を追加して flush だけし、commit しない間、タブ B が登録なしで
-  // toString を NULL を許容するカラムとして追加したスキーマの table() を初めて呼ぶ。
+  // toString を NULL を許容するカラムとして追加したスキーマの openTable() を初めて呼ぶ。
   // 既定値は要らないが、commit 時の書き直しで wasm へ既定値を渡す経路が継承した
   // Object.prototype.toString を既定値と取り違えると、旧スキーマの行が関数の文字列表現で
   // 埋まってしまう。NULL のまま書き直せることを確かめる
@@ -2069,7 +2120,7 @@ test("タブをまたいだ初回登録で互換でないスキーマや partiti
   page,
 }) => {
   // タブ A が旧スキーマで行を追加して flush だけし、commit しない間、タブ B が登録なしで
-  // 末尾への追加になっていないスキーマや、違う partition spec の table() を初めて呼ぶ。
+  // 末尾への追加になっていないスキーマや、違う partition spec の openTable() を初めて呼ぶ。
   // どちらも共有しているエンジンの登録と合わないが、スキーマの不一致と partition spec の
   // 不一致は、呼び出し側が判別できるよう別のエラーにする
   const directory = `iceberg-multitab-incompat-${crypto.randomUUID()}`;
@@ -2426,7 +2477,7 @@ test("スキーマの書き換えに失敗しても、書き換え中に別の�
 });
 
 test("別のタブが spec を変えて公開した後も、同じタブでテーブルを登録し直せる", async ({ page }) => {
-  // 履歴を取り込んでも低レベル Store のテーブル登録が古いままだと、同じ定義で table() を
+  // 履歴を取り込んでも低レベル Store のテーブル登録が古いままだと、同じ定義で openTable() を
   // 呼び直したときに tableDefinitionConflict か PartitionSpecMismatchError になる
   const directory = `iceberg-spec-reregister-${crypto.randomUUID()}`;
   await page.goto("/iceberg.html");

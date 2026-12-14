@@ -750,6 +750,41 @@ fn rewrite_with_lineage_writes_row_lineage_columns() {
     assert_eq!(last_updated, &[1, 2, 2, 3, 3, 3]);
 }
 
+/// 来歴付きの rewrite は、指定した最小セグメント数を満たす場合だけ始める。
+#[test]
+fn rewrite_with_lineage_honors_min_segments() {
+    let (mut engine, mut storage) = engine_with_three_segments();
+    let mut lineage = BTreeMap::new();
+    let mut tables = BTreeSet::new();
+    tables.insert(String::from("clock"));
+    for (index, segment) in engine.segments().iter().enumerate() {
+        lineage.insert(segment.path.clone(), (index as i64, index as i64 + 1));
+    }
+
+    // 公開済みのファイルが 1 つなら、下限に 1 を渡しても自分自身を書き直さない
+    let only_one = BTreeMap::from([(engine.segments()[0].path.clone(), (0, 1))]);
+    assert_eq!(
+        engine.rewrite_tables_with_lineage_and_min_segments(&tables, &only_one, 1),
+        Ok(false)
+    );
+
+    // 3 セグメントしかないため、4 セグメントを要求されたら何もしない
+    assert_eq!(
+        engine.rewrite_tables_with_lineage_and_min_segments(&tables, &lineage, 4),
+        Ok(false)
+    );
+    assert!(!engine.is_compacting());
+
+    // 3 セグメントを要求されたら、3 つすべてをまとめる
+    assert_eq!(
+        engine.rewrite_tables_with_lineage_and_min_segments(&tables, &lineage, 3),
+        Ok(true)
+    );
+    storage.run(&mut engine);
+    assert!(!engine.is_compacting());
+    assert_eq!(sealed_paths(&engine).len(), 4);
+}
+
 /// すでに実体カラムを持つ出力を再度まとめても、行ごとの来歴を引き継ぐ。
 #[test]
 fn rewrite_preserves_existing_row_lineage_columns() {

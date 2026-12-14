@@ -2,13 +2,176 @@
 
 import { assert, test } from "vite-plus/test";
 
+import { normalizeIcebergRetention, tableMaxAgeMsOf } from "../src/iceberg/retention.ts";
+import { normalizeSnapshotRetention, normalizeUnsupportedOptions } from "../src/iceberg/store.ts";
 import { Store } from "../src/index.ts";
 
-test("保持期間が正の安全な整数でなければ Iceberg のストアを開けない", async () => {
-  // 不正な値は、ブラウザのカタログやストレージに触れる前に拒否する。保持期間がテーブルの
+/** 設定の検証で拒否されたエラーを取り出す */
+async function rejectionOf(options: Parameters<typeof Store.open>[0]): Promise<unknown> {
+  try {
+    await Store.open(options);
+  } catch (error) {
+    return error;
+  }
+  return undefined;
+}
+
+test("ストアの既定の保持期間は 30 日で、明示したときだけテーブルの上限になる", () => {
+  const dayMs = 86_400_000;
+  const maxAgeMs = 30 * dayMs;
+  const archive = { maxAgeMs: 60 * dayMs };
+  for (const options of [undefined, {}]) {
+    const store = normalizeIcebergRetention(options);
+    assert.equal(store.maxAgeMs, maxAgeMs);
+    assert.equal(tableMaxAgeMsOf(store, "archive", undefined, archive), archive.maxAgeMs);
+  }
+  const store = normalizeIcebergRetention({ maxAgeMs });
+  // 新しい指定だけでなく、保存済みの値も上限と照合する
+  assert.equal(tableMaxAgeMsOf(store, "archive", undefined, { maxAgeMs }), maxAgeMs);
+  assert.throws(() => {
+    tableMaxAgeMsOf(store, "archive", undefined, archive);
+  }, RangeError);
+  assert.throws(() => {
+    tableMaxAgeMsOf(store, "archive", archive.maxAgeMs);
+  }, RangeError);
+});
+
+test("テーブルの保持期間は省略で維持し、再指定で更新し、空の設定で解除する", () => {
+  const store = normalizeIcebergRetention();
+  const hour = 3_600_000;
+  assert.equal(tableMaxAgeMsOf(store, "events", hour), hour);
+  assert.equal(tableMaxAgeMsOf(store, "events", hour, { maxAgeMs: 2 * hour }), 2 * hour);
+  assert.isUndefined(tableMaxAgeMsOf(store, "events", hour, {}));
+  // 不正な値を設定の解除とみなさない
+  for (const maxAgeMs of [0, -1, 1.5, Number.NaN, Number.MAX_SAFE_INTEGER + 1]) {
+    assert.throws(() => {
+      tableMaxAgeMsOf(store, "events", hour, { maxAgeMs });
+    }, RangeError);
+  }
+  assert.throws(() => {
+    // @ts-expect-error テーブル単位でも保持を無効にできない
+    tableMaxAgeMsOf(store, "events", hour, false);
+  }, TypeError);
+  assert.throws(() => {
+    // @ts-expect-error 設定名の間違いで保存済みの期間を消さない
+    tableMaxAgeMsOf(store, "events", hour, { maxAge: hour });
+  }, TypeError);
+});
+
+test("データの保持期間は無効にできない", async () => {
+  // 型と、型検査を通さない JavaScript からの呼び出しの両方で拒否する
+  // @ts-expect-error 公開ストアの保持設定に false は指定できない
+  const error = await rejectionOf({ directory: "ake", retention: false });
+  assert.ok(error instanceof TypeError, `TypeError ではない: ${String(error)}`);
+  assert.match(error.message, /retention/u);
+});
+
+test("データの有効期限が正の安全な整数でなければ Iceberg のストアを開けない", async () => {
+  // 不正な値は、ブラウザのカタログやストレージに触れる前に拒否する。有効期限がテーブルの
   // 時間 transform の幅以上であることは、テーブルを登録するときに公開 API が検証する
-  const options = { directory: "ake", retention: { maxAgeMs: 0 } };
-  const rejection = await Store.open(options).catch((error: unknown) => error);
+  const rejection = await rejectionOf({ directory: "ake", retention: { maxAgeMs: 0 } });
   assert.ok(rejection instanceof RangeError, `RangeError ではない: ${String(rejection)}`);
-  assert.match(rejection.message, /maxAgeMs/u, "不正な設定名が示されていない");
+  assert.match(rejection.message, /retention\.maxAgeMs/u, "不正な設定名が示されていない");
+});
+
+test("ストアを開くときにはテーブルごとの保持期間を指定できない", async () => {
+  const error = await rejectionOf({
+    directory: "ake",
+    // @ts-expect-error テーブルごとの設定はテーブルを開くときに渡す
+    retention: { tableMaxAgeMs: { events: 3_600_000 } },
+  });
+  assert.ok(error instanceof TypeError, `TypeError ではない: ${String(error)}`);
+  assert.match(error.message, /retention\.tableMaxAgeMs/u);
+});
+
+test("公開 API では過去版の保持も読み取りも指定できない", async () => {
+  // 型検査を通さない呼び出しでも、指定を無視して最新版だけを残してはならない
+  const error = await rejectionOf({
+    directory: "ake",
+    // @ts-expect-error 履歴の保持は内部設定であり、サポート対象外の設定にも含めない
+    unsupportedOptions: { snapshotRetention: { minCount: 2 } },
+  });
+  assert.ok(error instanceof TypeError, `TypeError ではない: ${String(error)}`);
+  assert.match(error.message, /unsupportedOptions\.snapshotRetention/u);
+  assert.notProperty(Store.prototype, "snapshotVersions");
+  assert.notProperty(Store.prototype, "snapshotAt");
+});
+
+test("通常は最新版だけを残し、内部では件数と期間で過去版を保持できる", () => {
+  // 保持数には最新版を含む。期間による保持も止めないと、直近の版が残ってしまう
+  assert.deepEqual(normalizeSnapshotRetention(), { minCount: 1, maxAgeMs: 0 });
+  assert.deepEqual(normalizeSnapshotRetention({ minCount: 3 }), { minCount: 3, maxAgeMs: 0 });
+  assert.deepEqual(normalizeSnapshotRetention({ maxAgeMs: 500 }), { minCount: 1, maxAgeMs: 500 });
+  assert.isFalse(normalizeSnapshotRetention(false));
+  assert.throws(() => {
+    normalizeSnapshotRetention({ minCount: 0 });
+  }, RangeError);
+  assert.throws(() => {
+    normalizeSnapshotRetention({ maxAgeMs: -1 });
+  }, RangeError);
+});
+
+test("サポート対象外の設定はバックグラウンド処理の周期だけを含む", () => {
+  assert.deepEqual(normalizeUnsupportedOptions(), { backgroundTaskIntervalMs: 5000 });
+  // ブラウザのタイマーで表せる最大の周期まで指定できる
+  assert.deepEqual(normalizeUnsupportedOptions({ backgroundTaskIntervalMs: 2_147_483_647 }), {
+    backgroundTaskIntervalMs: 2_147_483_647,
+  });
+});
+
+test("ブラウザのタイマーで表せないバックグラウンド処理の周期を拒否する", async () => {
+  // setInterval が符号付き 32 bit に変換すると、長い周期が短い周期に化ける
+  for (const backgroundTaskIntervalMs of [0, 1.5, 2 ** 31]) {
+    const error = await rejectionOf({
+      directory: "ake",
+      unsupportedOptions: { backgroundTaskIntervalMs },
+    });
+    assert.ok(error instanceof RangeError, `RangeError ではない: ${String(error)}`);
+    assert.match(error.message, /unsupportedOptions\.backgroundTaskIntervalMs/u);
+  }
+});
+
+test("サポート対象外のオプションを含め、設定名の間違いを見逃さない", async () => {
+  // 正しい設定と一緒に渡された場合でも、誤った設定名を見逃さない
+  const options = [
+    { unsupportedOptions: { backgroundTaskIntervalMs: 100, backgroundTaskInterval: 60 } },
+    { compaction: { automatic: true, minFiles: 10 } },
+    { retention: { maxAgeMs: 86_400_000, tableMaxAge: { events: 3_600_000 } } },
+    { snapshotRetention: { minCount: 1 } },
+    { dataExpiration: { maxAgeMs: 86_400_000 } },
+  ];
+  for (const option of options) {
+    const error = await rejectionOf({ directory: "ake", ...option });
+    assert.ok(error instanceof TypeError, `TypeError ではない: ${String(error)}`);
+    assert.match(error.message, /unknown option/u);
+  }
+});
+
+test("自動コンパクションの下限をサポート対象外の設定に指定できない", async () => {
+  // 古い指定を無視して既定の 12 個で実行しないよう、型と実行時の両方で拒否する
+  const error = await rejectionOf({
+    directory: "ake",
+    // @ts-expect-error ファイル数はコンパクションの設定で指定する
+    unsupportedOptions: { autoCompactionMinFileCount: 8 },
+  });
+  assert.ok(error instanceof TypeError, `TypeError ではない: ${String(error)}`);
+  assert.match(error.message, /unsupportedOptions\.autoCompactionMinFileCount/u);
+});
+
+test("自動コンパクションの下限は 2 以上で、Wasm の u32 で表せる整数に限る", async () => {
+  // 0 は無効化を意味しない。1 ファイルだけを書き直すこともない
+  for (const minFileCount of [0, 1, 2.5, Number.NaN, 2 ** 32]) {
+    const error = await rejectionOf({ directory: "ake", compaction: { minFileCount } });
+    assert.ok(error instanceof RangeError, `RangeError ではない: ${String(error)}`);
+    assert.match(error.message, /compaction\.minFileCount/u);
+  }
+});
+
+test("コンパクションの目標サイズは 1 MiB 以上 128 MiB 以下の整数に限る", async () => {
+  const mib = 1024 * 1024;
+  for (const targetFileSizeBytes of [mib - 1, mib + 0.5, 128 * mib + 1]) {
+    const error = await rejectionOf({ directory: "ake", compaction: { targetFileSizeBytes } });
+    assert.ok(error instanceof RangeError, `RangeError ではない: ${String(error)}`);
+    assert.match(error.message, /compaction\.targetFileSizeBytes/u);
+  }
 });

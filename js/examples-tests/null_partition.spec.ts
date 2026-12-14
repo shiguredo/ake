@@ -1,6 +1,6 @@
 // サンプルの NULL を含む値 transform のデモを検証する。
 //
-// デモは本体のストアとは別の、保持期間を設定しないストアを使う。NULL の行だけの
+// デモは本体とは別のストアを使う。NULL の行だけの
 // パーティションが `p/null` のデータファイルになり、transform の結果の行はそちらへ
 // 混ざらないことを、画面に表示された結果から確かめる。
 
@@ -38,7 +38,7 @@ test("NULL を含む値 transform のデモが、p/null のパスと行数を表
     .waitFor({ state: "visible", timeout: WAIT_TIMEOUT_MS });
 
   const section = page.locator("section", {
-    has: page.getByRole("heading", { name: "6. NULL を含む値 transform" }),
+    has: page.getByRole("heading", { name: "6. 値が NULL の行を分ける" }),
   });
   await section.getByRole("button", { name: "デモを実行する" }).click();
 

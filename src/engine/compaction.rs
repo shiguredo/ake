@@ -217,13 +217,30 @@ impl Engine {
         tables: &BTreeSet<String>,
         lineage: &BTreeMap<String, (i64, i64)>,
     ) -> Result<bool, Error> {
+        self.rewrite_tables_with_lineage_and_min_segments(tables, lineage, MIN_SEGMENTS)
+    }
+
+    /// 最小セグメント数を指定して、行リネージを保ちながら書き直す
+    ///
+    /// 自動コンパクションは、小さなファイルが十分にたまるまで待つ。手動の
+    /// コンパクションは 2 つから始める。下限に 2 未満を指定しても、1 つだけでは書き直さない。
+    pub fn rewrite_tables_with_lineage_and_min_segments(
+        &mut self,
+        tables: &BTreeSet<String>,
+        lineage: &BTreeMap<String, (i64, i64)>,
+        min_segments: usize,
+    ) -> Result<bool, Error> {
         self.ensure_ready()?;
         if self.compaction.is_some() {
             return Ok(false);
         }
-        let Some(inputs) =
-            self.select_compaction(MIN_SEGMENTS, false, None, Some(tables), Some(lineage))
-        else {
+        let Some(inputs) = self.select_compaction(
+            min_segments.max(MIN_SEGMENTS),
+            false,
+            None,
+            Some(tables),
+            Some(lineage),
+        ) else {
             return Ok(false);
         };
         self.start_compaction(

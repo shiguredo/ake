@@ -41,13 +41,11 @@ test("公開 API で行を保存し、Iceberg と Parquet として読み取れ�
 
   // 現在の版は Iceberg v3 で、2 つのデータファイルを参照している
   const metadata = await page.evaluate(() => window.publicAkeTest.metadata());
+  assert.equal(metadata.version, 2);
   assert.equal(metadata.formatVersion, 3);
   assert.equal(metadata.dataFiles, 2);
-  // 保持している版と、版ごとの行数
-  const versions = await page.evaluate(() => window.publicAkeTest.versions());
-  assert.deepEqual(versions, [1, 2]);
-  assert.equal(await page.evaluate(() => window.publicAkeTest.rowsAtVersion(1)), 1);
-  assert.equal(await page.evaluate(() => window.publicAkeTest.rowsAtVersion(2)), 3);
+  // 1 回目のコミットで保存した行も、最新版から読める
+  assert.deepEqual(await page.evaluate(() => window.publicAkeTest.readIds()), [0, 1, 2]);
   // 2 つのセグメントをまとめ、カタログを新しい版へ切り替える
   const compacted = await page.evaluate(() => window.publicAkeTest.compact());
   assert.equal(compacted.compacted, 1);
@@ -67,6 +65,7 @@ test("公開 API で行を保存し、Iceberg と Parquet として読み取れ�
   await page.evaluate((options) => window.publicAkeTest.openStore(options), { directory });
   const reopened = await page.evaluate(() => window.publicAkeTest.segments());
   assert.equal(reopened.length, 1, JSON.stringify(reopened));
+  assert.deepEqual(await page.evaluate(() => window.publicAkeTest.metadata()), compactedMetadata);
   // エンジンの復旧直後は SegmentInfo.rows が未確定のため、Parquet の Footer で行数を確かめる
   const reopenedFooter = await page.evaluate(() => window.publicAkeTest.footer());
   assert.equal(reopenedFooter.numRows, 3);

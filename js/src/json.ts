@@ -131,7 +131,7 @@ export function jsonShreddedKeysOf(
 /**
  * JSON のテキストを行として取り込むテーブル
  *
- * `Store.jsonTable()` で取得する。追加した行はコミットするまで永続化されない。
+ * `store.openJsonTable()` で取得する。追加した行はコミットするまで永続化されない。
  */
 export class JsonTable {
   /** テーブルの名前 */
@@ -142,7 +142,7 @@ export class JsonTable {
   /** まだワーカーへ送っていないテキスト */
   #texts: string[] = [];
 
-  /** @internal `Store.jsonTable()` から呼び出す */
+  /** @internal JSON テーブルの登録時に呼び出す */
   constructor(name: string, batchRows: () => number, send: SendJson, ensureOpen: () => void) {
     this.name = name;
     this.#batchRows = batchRows;

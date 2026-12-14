@@ -26,7 +26,7 @@ test("保持期間が正の安全な整数でなければストアを開けな�
     const error = await openFailure({ directory: "ake", retention: { maxAgeMs } });
     assert.ok(error instanceof RangeError, `RangeError ではない: ${String(error)}`);
     assert.ok(
-      error.message.includes("invalid retention maxAgeMs"),
+      error.message.includes("invalid retention.maxAgeMs"),
       `エラーメッセージが違う: ${error.message}`,
     );
   }
@@ -39,7 +39,7 @@ test("テーブルごとの保持期間がストア全体より長ければス�
   });
   assert.ok(error instanceof RangeError, `RangeError ではない: ${String(error)}`);
   assert.ok(
-    error.message.includes("invalid table retention"),
+    error.message.includes("invalid retention.tableMaxAgeMs.audio"),
     `エラーメッセージが違う: ${error.message}`,
   );
 });
@@ -52,7 +52,7 @@ test("テーブルごとの保持期間が安全な整数でなければスト�
     });
     assert.ok(error instanceof RangeError, `RangeError ではない: ${String(error)}`);
     assert.ok(
-      error.message.includes("invalid table retention"),
+      error.message.includes("invalid retention.tableMaxAgeMs.audio"),
       `エラーメッセージが違う: ${error.message}`,
     );
   }

@@ -10,14 +10,18 @@ export {
   PartitionSpecMismatchError,
   RetentionShorterThanPartitionUnitError,
   SchemaMismatchError,
-  SnapshotAtNotFoundError,
   SnapshotOpenError,
-  SnapshotVersionNotFoundError,
   TableKindMismatchError,
   UnpublishedSegmentsError,
 } from "./iceberg/errors.ts";
 export { UnsupportedFormatError } from "./iceberg/encode.ts";
-export type { CatalogSnapshot, IcebergStoreOptions as StoreOptions } from "./iceberg/store.ts";
+export type { RetentionOptions } from "./iceberg/retention.ts";
+export type {
+  CatalogSnapshot,
+  CompactionOptions,
+  IcebergStoreOptions as StoreOptions,
+  UnsupportedOptions,
+} from "./iceberg/store.ts";
 export type {
   PartitionDefinition,
   PartitionInput,
@@ -28,7 +32,6 @@ export type { FilterScalar, ReadFilter } from "./iceberg/filter.ts";
 export type { CatalogDeleteFile, CatalogRecord } from "./iceberg/catalog.ts";
 export type { DroppedRows, SegmentInfo, Snapshot, StorageFailure } from "./store.ts";
 export type { StorageStatus } from "./persistence.ts";
-export type { RetentionOptions } from "./retention.ts";
 export { isStoreRetentionConflictError } from "./store.ts";
 export { Table } from "./table.ts";
 export { JsonTable } from "./json.ts";

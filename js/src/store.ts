@@ -246,8 +246,8 @@ export interface StoreInternalOptions {
   /**
    * Iceberg の設定を表す文字列
    *
-   * カタログの名前、保持するスナップショットの数、正規化した保持期間を JSON にしたもので
-   * ある。同じエンジンを共有する接続は、すべて同じ値を使わなければならない。省略した
+   * カタログ名と、期限、保持、統合、自動処理の実効設定を JSON にしたもの。
+   * 同じエンジンを共有する接続は、すべて同じ値を使わなければならない。省略した
    * 接続は照合に加えず、最初に設定を持つ接続の値へ束縛する。
    */
   readonly icebergSettings?: string;
@@ -1179,12 +1179,14 @@ export class Store {
   async rewrite(
     tables?: readonly string[],
     lineage?: Readonly<Record<string, readonly [string, string]>>,
+    minSegments?: number,
   ): Promise<CompactionResult> {
     this.#ensureOpen();
     const value = await this.#request({
       type: "rewrite",
       ...(tables === undefined ? {} : { tables }),
       ...(lineage === undefined ? {} : { lineage }),
+      ...(minSegments === undefined ? {} : { minSegments }),
     });
     if (value.kind !== "compacted") {
       throw new Error(`unexpected response: expected compacted, actual=${value.kind}`);

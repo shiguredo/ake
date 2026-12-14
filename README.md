@@ -26,8 +26,8 @@ Ake (#CC543A) は、ブラウザで動作する [Apache Iceberg](https://iceberg
   - 複数のタブで同じデータを共有できる
   - 落ちても中途半端なファイルを残さない
 - リテンション
-  - 古いデータを自動で消せる
-  - 稼働中に消せるので、止めなくてよい
+  - ストア全体とテーブルごとにデータの保持期間を指定できる
+  - ストアを止めずに古いデータを削除し、空き容量を増やせる
 - コンパクション
   - ファイルが増えても読み取りが遅くならない
   - 削除した行があっても読み続けられる
@@ -39,8 +39,7 @@ Ake (#CC543A) は、ブラウザで動作する [Apache Iceberg](https://iceberg
   - [Semi-structured Types](https://iceberg.apache.org/spec/#semi-structured-types): スキーマを変えずに JSON を保存できる
   - [Row Lineage](https://iceberg.apache.org/spec/#row-lineage): 行を一意に追跡できる。コンパクションでも変わらない
   - [Snapshots](https://iceberg.apache.org/spec/#snapshots): 読み取り中に内容が変わらない
-  - [Point in Time Reads (Time Travel)](https://iceberg.apache.org/spec/#point-in-time-reads-time-travel): 過去の状態を読める
-  - [Partition Specs](https://iceberg.apache.org/spec/#partition-specs): パーティション単位でリテンションできる
+  - [Partition Specs](https://iceberg.apache.org/spec/#partition-specs): パーティション単位で古いデータを削除できる
   - [Deletion Vectors](https://iceberg.apache.org/spec/#deletion-vectors): データファイルを書き換えずに消せる
   - [Manifests](https://iceberg.apache.org/spec/#manifests): 不要なファイルを読み飛ばせる
 - Apache Parquet
@@ -80,7 +79,7 @@ Ake (#CC543A) は、ブラウザで動作する [Apache Iceberg](https://iceberg
 
 ## 使い方
 
-`@shiguredo/ake` を使います。ワーカーの起動と保存は内部で行います。追記したデータは一定間隔で自動的に Iceberg のスナップショットとして保存されます。
+ブラウザ向けのパッケージをインストールします。
 
 ```bash
 npm install @shiguredo/ake
@@ -88,40 +87,37 @@ npm install @shiguredo/ake
 
 ### 行を追加する
 
-テーブルの定義を渡してテーブルを取得します。
+ストアを開くときに必要なのは、保存先のディレクトリ名だけです。追加した行は、およそ 5 秒ごとに自動で保存されます。
 
 ```typescript
 import { Store } from "@shiguredo/ake";
 
-// ストアを開く。ディレクトリは OPFS の直下に作られる
 const store = await Store.open({ directory: "ake" });
 
-// テーブルを取得する。初めての名前なら作られる。
 // 末尾に ? を付けたカラムは NULL を許容する
-const stats = await store.table("rtc_stats", {
+const stats = await store.openTable("rtc_stats", {
   timestamp_ms: "float64",
   kind: "string",
   packets_received: "int64",
   jitter: "float64?",
 });
 
-// 行を追加する。INT64 のカラムには bigint を渡し、
-// NULL を許容するカラムは省略できる
+// INT64 のカラムには bigint を渡す。NULL を許容するカラムは省略できる
 stats.append({ timestamp_ms: Date.now(), kind: "audio", packets_received: 1234n, jitter: 0.004 });
 stats.append({ timestamp_ms: Date.now(), kind: "video", packets_received: 5678n });
 
-// 閉じるときにも、まだ公開していないデータが保存される
+// ストアを閉じるときに、未保存の行も保存する
 await store.close();
-
-// 不要になったストアを削除する。開いているストアがあるとリジェクトする
-await Store.destroy("ake");
 ```
 
-同じ形の行がたくさんある場合は、カラム単位で値をまとめて追加できます。
+ストアを閉じてもデータは残ります。同じディレクトリを開くと、前回の続きから書き込めます。
+
+### 複数の行をまとめて追加する
+
+同じ形の行がたくさんある場合は、カラム単位で値をまとめて追加できます。以降の追記例では、ストアを開いた状態で操作します。
 
 ```typescript
-// カラム単位の値の並びとして、複数の行をまとめて追加する
-const samples = await store.table("audio_level", { timestamp_ms: "float64", level: "float32" });
+const samples = await store.openTable("audio_level", { timestamp_ms: "float64", level: "float32" });
 samples.appendBatch({
   timestamp_ms: Float64Array.of(1000, 1020, 1040),
   level: Float32Array.of(0.1, 0.2, 0.3),
@@ -133,8 +129,7 @@ samples.appendBatch({
 JSON のテキストを、そのまま 1 行として追加できます。
 
 ```typescript
-// JSON のテキストを行として取り込むテーブルを取得する
-const events = await store.jsonTable("events", {
+const events = await store.openJsonTable("events", {
   // 指定したキーの値は、型付きのカラムにも入る
   columns: {
     time: { key: "time", type: "timestampRfc3339" },
@@ -148,42 +143,77 @@ events.appendJson('{"time":"2026-12-01T09:00:00Z","message":"hello"}');
 
 ### リテンション
 
-ログを一定期間だけ保存する設定をリテンションと呼びます。次の例では、全体で 7 日、デバッグ用のテーブルだけ 1 日保存します。
+データの保持期間は既定で 30 日です。期限を過ぎたデータは自動で削除します。
+
+次の例では、デバッグ用のログを 1 日、ほかのデータを 7 日保持します。
 
 ```typescript
 import { Store } from "@shiguredo/ake";
 
 const store = await Store.open({
   directory: "ake",
-  retention: {
-    maxAgeMs: 7 * 24 * 3_600_000,
-    tableMaxAgeMs: { debug_logs: 24 * 3_600_000 },
-  },
+  retention: { maxAgeMs: 7 * 24 * 3_600_000 },
 });
+
+await store.openTable(
+  "debug_logs",
+  { message: "string" },
+  { retention: { maxAgeMs: 24 * 3_600_000 } },
+);
 ```
 
-期限は書き込みを受け付けたパーティションの終了時刻から数えます。期限を過ぎたパーティションは、ストアを開いたまま削除します。
+テーブルごとの保持期間はカタログに保存されます。ストア全体の保持期間は保存されないため、次回も 7 日にするには再指定が必要です。
+
+保持期間は、書き込みを受け付けた区間 (パーティション) の終わりから数えます。既定では 1 時間ごとに区切るため、10:15 と 10:55 の書き込みはどちらも 11:00 から数えます。
+
+詳しくは [リテンション仕様](docs/RETENTION.md) を参照してください。
 
 ### コンパクション
 
-小さなファイルがたまると、自動で 1 つのファイルにまとめます。明示的にまとめることもできます。
+既定では、同じパーティションに小さなファイルが 12 個以上あると、自動で 1 つにまとめます。ファイルの目標サイズは 64 MiB です。
 
-コンパクションは、小さなファイルをまとめて書き直します。置き換えたファイルは、読み取りが終わってから削除します。
+次の例では、自動でまとめるファイル数の下限を 8 個、目標サイズを 32 MiB に変更します。
 
 ```typescript
-// まとめられる範囲を 1 つ書き換える。まだまとめられるファイルがあれば、繰り返し呼ぶ
-const result = await store.compact();
-console.log(result.compacted, result.replaced);
+import { Store } from "@shiguredo/ake";
+
+const store = await Store.open({
+  directory: "ake",
+  compaction: { minFileCount: 8, targetFileSizeBytes: 32 * 1024 * 1024 },
+});
 ```
+
+自動コンパクションだけを止めることもできます。
+
+```typescript
+import { Store } from "@shiguredo/ake";
+
+const store = await Store.open({
+  directory: "ake",
+  compaction: { automatic: false },
+});
+```
+
+手動では 2 個からまとめられます。対象のテーブルを開き、読み取り中のスナップショットを閉じてから、追加した行を保存します。
+
+```typescript
+await store.commit();
+await store.compact();
+```
+
+目標サイズだけを変更する例は [API リファレンス](docs/API.md#コンパクション) を参照してください。
 
 ## DuckDB-Wasm の Iceberg 拡張を利用する
 
 保存したデータは、[DuckDB-Wasm](https://duckdb.org/docs/stable/clients/wasm/overview) の [Iceberg 拡張](https://duckdb.org/docs/stable/core_extensions/iceberg/overview) で読めます。
 
+<details>
+<summary>音声と映像に分けて行数を集計する例</summary>
+
 ```typescript
 import { DuckDBDataProtocol } from "@duckdb/duckdb-wasm";
 
-// database は初期化済みの AsyncDuckDB
+// 初期化済みの DuckDB-Wasm に、読み取るファイルを登録する
 const snapshot = await store.snapshot();
 try {
   const record = snapshot.records.get("rtc_stats");
@@ -262,15 +292,13 @@ try {
 }
 ```
 
-`version-hint.text` は Iceberg の仕様ではなく、DuckDB がカタログなしで読むための慣習です。Ake は最新版を指すこのファイルをカタログレコードに含めるため、`version` を指定せずに読めます。過去の版を読む場合は `iceberg_scan()` に `version` を明示してください。
+</details>
 
 ## サンプル
 
-<https://shiguredo.github.io/ake/> で、サンプルをブラウザから試せます。
+[ブラウザでサンプルを試す](https://shiguredo.github.io/ake/) / [動かし方とソースコード](js/examples)
 
-WebRTC の統計情報を Ake で保存し、[DuckDB-Wasm](https://duckdb.org/docs/stable/clients/wasm/overview) の Iceberg 拡張で集計します。データはブラウザの外へ送りません。
-
-ソースコードは [js/examples/](js/examples) にあります。
+WebRTC の統計情報を Ake で保存し、DuckDB-Wasm で集計します。データはブラウザの外へ送りません。
 
 ## ライセンス
 
