@@ -2046,9 +2046,13 @@ async function encryptedMaintenance() {
   }
 }
 
-/** 別のカタログ名を指定した破棄が、その名前のカタログを作らず、データも消さないことを確かめる */
+/**
+ * 別のカタログ名を指定した破棄が、その名前のカタログを作らず、記録も書かず、
+ * データも消さないことを確かめる
+ */
 async function destroyWithUnknownCatalog() {
   const directory = newDirectory("destroy-unknown");
+  const another = `ake-${directory}-another`;
   const store = await openTestStore({
     directory,
     autoCommit: false,
@@ -2061,12 +2065,42 @@ async function destroyWithUnknownCatalog() {
   } finally {
     await store.close();
   }
-  const another = `ake-${directory}-another`;
-  const error = await errorOfOperation(() => IcebergStore.destroy(directory, another));
-  const created = await catalogVersionOf(another);
-  const dataKept = await directoryExists(directory);
-  await IcebergStore.destroy(directory);
-  return { error, created, dataKept };
+  try {
+    // 存在しない名前で破棄しようとしても、カタログは作られない
+    const missingError = await errorOfOperation(() => IcebergStore.destroy(directory, another));
+    const created = await catalogVersionOf(another);
+    // 自分のデータは残り、開き直して読める
+    const reopened = await openTestStore({
+      directory,
+      autoCommit: false,
+      compaction: { automatic: false },
+    });
+    let ids: number[];
+    try {
+      await reopened.openTable(BASIC_TABLE, BASIC_SCHEMA);
+      ids = idsOf(await reopened.read(BASIC_TABLE));
+    } finally {
+      await reopened.close();
+    }
+    // 別の名前のカタログが既にある場合も、そのカタログにこのディレクトリの記録を書かない
+    const other = await openCatalog(another);
+    other.close();
+    const existingError = await errorOfOperation(() => IcebergStore.destroy(directory, another));
+    const check = await openCatalog(another);
+    let bound = true;
+    try {
+      await check.verifyComplete(directory);
+    } catch {
+      bound = false;
+    } finally {
+      check.close();
+    }
+    return { missingError, created, ids, existingError, bound };
+  } finally {
+    // 退行して別名のカタログが作られた場合も、テストの後始末で残さない
+    await replaceCatalog(another, 0);
+    await IcebergStore.destroy(directory);
+  }
 }
 
 /** 移行元のストアを 1 つ作って閉じる。カタログ名も返す */

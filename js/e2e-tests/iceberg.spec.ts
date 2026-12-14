@@ -2595,14 +2595,20 @@ test("鍵の移行は使用中の移行元と既存の移行先を拒否し、�
   assert.deepEqual(result.retried, [1, 2, 3, 4]);
 });
 
-test("別のカタログ名を指定した破棄は、そのカタログを作らずデータも消さない", async ({ page }) => {
+test("別のカタログ名を指定した破棄は、カタログを作らず記録も書かずデータも消さない", async ({
+  page,
+}) => {
   await page.goto("/iceberg.html");
+  await page.waitForFunction(() => typeof window.icebergExperiment === "object");
   const result = await page.evaluate(() => window.icebergExperiment.destroyWithUnknownCatalog());
-  assert.match(result.error, /store belongs to a different iceberg catalog/u);
   // 取り違えた名前のカタログを作らない
+  assert.match(result.missingError, /store belongs to a different iceberg catalog/u);
   assert.equal(result.created, undefined);
-  // 自分のデータは残る
-  assert.equal(result.dataKept, true);
+  // 自分のデータは残り、開き直して読める
+  assert.deepEqual(result.ids, [1]);
+  // 別名のカタログが既にある場合も、記録を書かない
+  assert.match(result.existingError, /store belongs to a different iceberg catalog/u);
+  assert.equal(result.bound, false);
 });
 
 test("移行元のカタログが無い場合と古い版の場合は、理由の分かるエラーで止まる", async ({ page }) => {

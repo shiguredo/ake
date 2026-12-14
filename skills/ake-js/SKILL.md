@@ -167,7 +167,7 @@ import type {
 | `store.startupExpiryCandidates` | ワーカーの起動時刻を基準に、最新のスナップショットで期限切れに見えるデータを集計した結果。パーティション数 `partitions`、ファイル数 `segments`、合計バイト数 `bytes` (`bigint`) を持つ |
 | `store.compaction` | 既定値を補ったコンパクションの設定 |
 | `store.unsupportedOptions` | サポート対象外の内部設定。通常は変更しない |
-| `Store.destroy(directory, catalogName?)` | OPFS のディレクトリと IndexedDB のカタログを削除する。開いているストアがあるとリジェクトする |
+| `Store.destroy(directory, catalogName?)` | OPFS のディレクトリと IndexedDB のカタログを削除する。開いているストアがあるとリジェクトする。`catalogName` は通常は省略し、別の名前を指定すると何も削除せずに失敗する |
 | `Store.storageStatus()` | ストレージが永続化されているかどうかと、容量の見積もりを返す。ストアを開いていなくても呼べる |
 | `store.openTable(name, schema, options?)` | スカラーカラムのテーブルを開く。`options` でパーティション (`partition`)、保持期間 (`retention`)、追加カラムの既定値 (`defaults`) を指定できる |
 | `store.openJsonTable(name, schema, options?)` | JSON のテキストを行として取り込むテーブルを開く。`options` で時間単位のパーティション (`partition`) と保持期間 (`retention`) を指定できる |
