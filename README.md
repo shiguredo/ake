@@ -34,10 +34,6 @@ Ake (#CC543A) は、ブラウザで動作する [Apache Iceberg](https://iceberg
 - 削除
   - データファイルを書き換えずに行を消せる
   - 削除した行は読み取りに出てこない
-- [Parquet の暗号化](docs/API.md#parquet-の暗号化) (試験的な機能)
-  - 全カラムと Footer を暗号化できる。Iceberg のメタデータと削除ベクターは平文で保存する
-  - 元のストアを残したまま、平文からの移行や鍵の更新ができる
-  - 形式と守る範囲は [暗号化仕様](docs/ENCRYPTION.md) にまとめている
 - Apache Iceberg
   - [Version 3](https://iceberg.apache.org/spec/#version-3-extended-types-and-capabilities): Iceberg 対応ツールでそのまま読める
   - [Semi-structured Types](https://iceberg.apache.org/spec/#semi-structured-types): スキーマを変えずに JSON を保存できる
@@ -49,6 +45,7 @@ Ake (#CC543A) は、ブラウザで動作する [Apache Iceberg](https://iceberg
 - Apache Parquet
   - Zstandard で圧縮できる
   - 少ないメモリで大量に書ける
+  - 暗号化に対応する
 - DuckDB-Wasm
   - Iceberg 拡張でそのまま読める
 - JSON の取り込み
@@ -207,6 +204,21 @@ await store.compact();
 
 目標サイズだけを変更する例は [API リファレンス](docs/API.md#コンパクション) を参照してください。
 
+### 暗号化
+
+ストアを開くときに 32 バイトの鍵を指定すると、Parquet のファイルを暗号化して保存します。
+
+```typescript
+import { Store } from "@shiguredo/ake";
+
+// key は安全な乱数で作った 32 バイトの Uint8Array で、アプリケーションが保管する
+const store = await Store.open({ directory: "ake", encryption: key });
+```
+
+Ake は鍵を保存しないため、次に開くときも同じ鍵を指定します。鍵を失うと、データを復号できなくなります。
+
+詳しくは [API リファレンス](docs/API.md#parquet-の暗号化) を参照してください。
+
 ## DuckDB-Wasm の Iceberg 拡張を利用する
 
 保存したデータは、[DuckDB-Wasm](https://duckdb.org/docs/stable/clients/wasm/overview) の [Iceberg 拡張](https://duckdb.org/docs/stable/core_extensions/iceberg/overview) で読めます。
@@ -306,7 +318,9 @@ try {
 
 WebRTC の統計情報を Ake で保存し、DuckDB-Wasm で集計します。データはブラウザの外へ送りません。
 
-[暗号化のサンプル](js/examples/README.md#parquet-の暗号化) では、パスキーで鍵を取得してイベントを保存し、Ake と DuckDB-Wasm の集計結果を比べられます。予備のパスキーを登録して、元のパスキーを失った場合の復旧も試せます。
+[ブラウザで Ake で暗号化のサンプルを試す](https://shiguredo.github.io/ake/encryption/) / [動かし方とソースコード](js/examples/README.md#ake-で暗号化のサンプル)
+
+Ake で暗号化のサンプルでは、パスキーの鍵を使って WebRTC の統計情報を暗号化したストアへ追記し続け、Ake と DuckDB-Wasm の集計結果を比べられます。予備のパスキーを登録して、元のパスキーを失った場合の復旧も試せます。
 
 ## ライセンス
 
