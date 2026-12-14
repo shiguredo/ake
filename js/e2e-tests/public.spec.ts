@@ -75,9 +75,6 @@ test("公開 API で行を保存し、Iceberg と Parquet として読み取れ�
 
 test("暗号化したストアを開き直して追記しても既存の暗号文は変わらない", async ({ page }) => {
   const directory = storeDirectory("public-encryption");
-  page.on("console", (message) => {
-    process.stdout.write(`console: ${message.text()}\n`);
-  });
   await openPage(page);
 
   // 鍵はブラウザ内にだけ置く。ファイルの統合と通常の追記を区別するため、自動統合を止める。
@@ -86,23 +83,12 @@ test("暗号化したストアを開き直して追記しても既存の暗号�
     const encryption = crypto.getRandomValues(new Uint8Array(32));
     const options = { directory: name, encryption, compaction: { automatic: false } };
     async function appendOne(id: number) {
-      // ハングしたときに、どの操作で止まったかを CI のログで分かるようにする
-      // eslint-disable-next-line no-console
-      console.log(`step: openStore ${id}`);
       await api.openStore(options);
       try {
-        // eslint-disable-next-line no-console
-        console.log(`step: appendRows ${id}`);
         await api.appendRows(id, 1);
-        // eslint-disable-next-line no-console
-        console.log(`step: commit ${id}`);
         await api.commit();
-        // eslint-disable-next-line no-console
-        console.log(`step: storedFiles ${id}`);
         return { files: await api.storedFiles(), ids: await api.readIds() };
       } finally {
-        // eslint-disable-next-line no-console
-        console.log(`step: close ${id}`);
         await api.close();
       }
     }
