@@ -420,7 +420,7 @@ function Summary({ data }: { readonly data: Results }): JSX.Element {
         {data.bytes.toLocaleString("ja-JP")} バイト)
       </p>
       <p class="mt-1 text-sm">
-        全ファイルの先頭 4 バイトが <code class="font-bold text-sky-800">PARE</code>{" "}
+        全ファイルの先頭 4 バイトが <code class="font-bold text-ake-800">PARE</code>{" "}
         であることを確認しました。
       </p>
       <table class="my-4 w-full text-right text-sm tabular-nums">
@@ -481,18 +481,19 @@ function Summary({ data }: { readonly data: Results }): JSX.Element {
 /**
  * 操作の結果や失敗を表示する
  *
- * 高さを固定して、メッセージが出ても消えても、ほかの部分の位置が動かないようにする。
+ * 高さを固定し、メッセージの長さが変わっても、ほかの部分の位置が動かないようにする。
+ * メッセージがあるときは、確保した高さ全体を色のついた枠で埋める。
  */
 function StatusMessage(): JSX.Element {
   return (
-    <div class="pointer-events-none sticky top-2 z-10 h-24 overflow-y-auto">
+    <div class="pointer-events-none sticky top-2 z-10 h-24">
       {status.value !== "" && (
         <output
-          class={
+          class={`${
             statusError.value
-              ? "pointer-events-auto block rounded bg-red-50 px-2 py-1 text-sm text-red-900"
-              : "pointer-events-auto block rounded bg-sky-50 px-2 py-1 text-sm text-sky-950"
-          }
+              ? "border-red-300 bg-red-50 text-red-900"
+              : "border-ake-200 bg-ake-50 text-ake-950"
+          } pointer-events-auto block h-full overflow-y-auto rounded-lg border px-3 py-2 text-base font-medium shadow-sm`}
         >
           {status.value}
         </output>
@@ -506,7 +507,7 @@ function EncryptionApp(): JSX.Element {
   const busy = running.value || !supported;
   const storedBytes = stored.value.reduce((sum, file) => sum + file.bytes, 0);
   const primary =
-    "rounded bg-sky-700 px-4 py-2 text-sm font-medium text-white hover:bg-sky-800 disabled:opacity-50";
+    "rounded bg-ake-600 px-4 py-2 text-sm font-medium text-white hover:bg-ake-700 disabled:opacity-50";
   return (
     <main class="mx-auto flex max-w-3xl flex-col gap-4 p-4">
       <header>
@@ -515,7 +516,7 @@ function EncryptionApp(): JSX.Element {
           WebAuthn の PRF 拡張で鍵を取得し、Ake で暗号化したストアへ WebRTC
           の統計情報を追記して、DuckDB-Wasm の Iceberg 拡張で集計します。
         </p>
-        <a class="mt-2 inline-block text-sm text-sky-700 underline" href="../">
+        <a class="mt-2 inline-block text-sm text-ake-700 underline" href="../">
           Ake と DuckDB-Wasm Iceberg 拡張のサンプルに戻る
         </a>
       </header>
@@ -589,7 +590,7 @@ function EncryptionApp(): JSX.Element {
           </button>
           <button
             type="button"
-            class="rounded border border-sky-700 px-4 py-2 text-sm font-medium text-sky-800 hover:bg-sky-50 disabled:opacity-50"
+            class="rounded border border-ake-700 px-4 py-2 text-sm font-medium text-ake-800 hover:bg-ake-50 disabled:opacity-50"
             disabled={!collecting.value}
             onClick={() => {
               stopCollecting();
@@ -651,7 +652,7 @@ function EncryptionApp(): JSX.Element {
         <div class="flex flex-wrap gap-2">
           <button
             type="button"
-            class="rounded border border-sky-700 px-4 py-2 text-sm font-medium text-sky-800 hover:bg-sky-50 disabled:opacity-50"
+            class="rounded border border-ake-700 px-4 py-2 text-sm font-medium text-ake-800 hover:bg-ake-50 disabled:opacity-50"
             disabled={busy}
             onClick={() => void run("downloadEncrypted")}
           >
@@ -659,7 +660,7 @@ function EncryptionApp(): JSX.Element {
           </button>
           <button
             type="button"
-            class="rounded border border-sky-700 px-4 py-2 text-sm font-medium text-sky-800 hover:bg-sky-50 disabled:opacity-50"
+            class="rounded border border-ake-700 px-4 py-2 text-sm font-medium text-ake-800 hover:bg-ake-50 disabled:opacity-50"
             disabled={busy || !unlocked.value}
             onClick={() => void run("downloadDecrypted")}
           >
@@ -690,7 +691,7 @@ function EncryptionApp(): JSX.Element {
               {backup.value === undefined ? (
                 <button
                   type="button"
-                  class="rounded border border-sky-700 px-3 py-2 text-sky-800 disabled:opacity-50"
+                  class="rounded border border-ake-700 px-3 py-2 text-ake-800 disabled:opacity-50"
                   disabled={busy}
                   onClick={() => void run("backup")}
                 >
@@ -721,7 +722,7 @@ function EncryptionApp(): JSX.Element {
           </>
         ) : (
           <details class="mt-2">
-            <summary class="cursor-pointer text-sky-800">パスキーやデータが残っている場合</summary>
+            <summary class="cursor-pointer text-ake-800">パスキーやデータが残っている場合</summary>
             <p class="mt-2 text-slate-600">{MANUAL_REMOVAL}</p>
             <p class="mt-2 text-slate-600">
               登録情報を失うと、以前のデータは復号できません。データだけが残っている場合はここで削除できます。

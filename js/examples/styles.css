@@ -1,2 +1,19 @@
 /* Tailwind CSS v4 を読み込む。スタイルはコンポーネントのユーティリティクラスで指定する */
 @import "tailwindcss";
+
+/*
+ * Ake (緋) の色。製品のベースカラー #CC543A を 600 にして、明るい色と暗い色を並べた。
+ */
+@theme {
+  --color-ake-50: #faeeeb;
+  --color-ake-100: #f5ddd8;
+  --color-ake-200: #eabbb0;
+  --color-ake-300: #e09889;
+  --color-ake-400: #d67661;
+  --color-ake-500: #d1654e;
+  --color-ake-600: #cc543a;
+  --color-ake-700: #ad4731;
+  --color-ake-800: #8f3b29;
+  --color-ake-900: #702e20;
+  --color-ake-950: #471d14;
+}

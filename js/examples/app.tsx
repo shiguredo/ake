@@ -72,7 +72,7 @@ function Section(props: {
 
 /** ボタンの見た目の種類ごとの、色のクラス */
 const BUTTON_COLORS = {
-  primary: "bg-sky-600 text-white hover:bg-sky-700",
+  primary: "bg-ake-600 text-white hover:bg-ake-700",
   secondary: "bg-slate-200 text-slate-900 hover:bg-slate-300",
   danger: "border border-red-300 bg-white text-red-700 hover:bg-red-50",
 } as const;
@@ -623,7 +623,7 @@ export function App(): JSX.Element {
           WebRTC の統計情報を Ake で保存し、DuckDB-Wasm
           で集計します。データはブラウザの外へ送りません。
         </p>
-        <a class="mt-2 inline-block text-sm text-sky-700 underline" href="./encryption/">
+        <a class="mt-2 inline-block text-sm text-ake-700 underline" href="./encryption/">
           Ake で暗号化のサンプル
         </a>
       </header>
