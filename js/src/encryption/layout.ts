@@ -1,57 +1,12 @@
-// Ake が出力する Parquet の配置だけを扱う。鍵や暗号方式は扱わず、本体の圧縮も解かない。
+// Ake が出力する Parquet の配置だけを扱う。鍵そのものは扱わず、本体の圧縮も解かない。
+// 列の chunk に付ける暗号化の印 (Footer 鍵であることを示す 4 バイト) だけは、配置の一部として扱う。
 // 根拠: Apache Parquet Format の parquet.thrift の PageHeader、ColumnMetaData、ColumnChunk、
 // RowGroup、FileMetaData と Encryption.md の 5.3、5.4 節。将来の改訂で変更される可能性がある。
 
-import { check, CompactEditor, encodeInteger, join } from "./compact.ts";
-
-/** ファイル内の絶対位置で区間を読む。連続した入力には Uint8Array をそのまま使う */
-export interface ParquetInput {
-  readonly length: number;
-  readonly subarray: (start: number, end: number) => Uint8Array<ArrayBuffer>;
-}
-
-/**
- * 順に追記されたバイト列を、ファイル全体を結合せずに読む。
- * ページの走査中は前回の位置から先に進むだけで、次の走査で先頭に戻る。
- * 複数の追記にまたがる範囲だけコピーし、通常のページは入力のビューを返す。
- */
-export function chunkedInput(chunks: readonly Uint8Array<ArrayBuffer>[]): ParquetInput {
-  const length = chunks.reduce((total, chunk) => total + chunk.length, 0);
-  let index = 0;
-  let offset = 0;
-  return {
-    length,
-    subarray(start, end) {
-      check(start >= 0 && start <= end && end <= length);
-      if (start < offset) {
-        index = 0;
-        offset = 0;
-      }
-      const parts: Uint8Array[] = [];
-      while (offset < end) {
-        const chunk = chunks[index];
-        check(chunk !== undefined);
-        const next = offset + chunk.length;
-        if (start < next) {
-          const view = chunk.subarray(Math.max(0, start - offset), end - offset);
-          if (next >= end && parts.length === 0) {
-            return view;
-          }
-          parts.push(view);
-        }
-        if (next >= end) {
-          break;
-        }
-        offset = next;
-        index += 1;
-      }
-      return join(parts);
-    },
-  };
-}
+import { check, CompactEditor, encodeInteger } from "./compact.ts";
 
 /** 入力のページの範囲と、ファイル内での位置 */
-export interface Page {
+interface Page {
   readonly start: number;
   readonly end: number;
   readonly group: number;

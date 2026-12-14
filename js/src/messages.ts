@@ -514,7 +514,8 @@ export interface ErrorResponse {
     | "retentionConflict"
     | "schemaMismatch"
     | "partitionSpecMismatch"
-    | "tableKindMismatch";
+    | "tableKindMismatch"
+    | "encryption";
 }
 
 /** 行を保存できずに捨てたことを知らせる通知 */

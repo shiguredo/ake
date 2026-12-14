@@ -127,8 +127,9 @@ export interface IcebergStoreOptions extends Omit<StoreOptions, "retention"> {
   /**
    * Parquet の全列と Footer に使う AES-GCM 鍵 (32 バイト)。試験的な機能。
    *
-   * 鍵は保存しない。安全な乱数で作り、開くたびに同じ鍵を渡す。既存の平文ファイルは
-   * 移行しない。テーブル名、スキーマ、パーティション値、削除ベクターなどは暗号化しない。
+   * 鍵は保存しない。安全な乱数で作り、開くたびに同じ鍵を渡す。既存の平文の Parquet に
+   * 暗号化を後付けすることはできない。テーブル名、スキーマ、パーティション値、削除ベクター
+   * などは暗号化しない。
    */
   readonly encryption?: Uint8Array;
   /**
@@ -1253,7 +1254,7 @@ export class IcebergStore {
    * 全テーブルの公開済みの最新版を、新しいディレクトリへ暗号化して複製する。
    *
    * 全タブでストアを閉じてから実行する。移行元は変更も削除もしない。
-   * 途中で失敗した場合は、新しく作った移行先を破棄してからやり直す。
+   * 途中で失敗した場合は、呼び出し側が `Store.destroy()` で移行先を破棄してからやり直す。
    */
   static async copyEncrypted(
     source: { readonly directory: string; readonly encryption?: Uint8Array },

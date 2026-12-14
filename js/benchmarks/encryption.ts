@@ -4,8 +4,12 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 
 import { join } from "../src/encryption/compact.ts";
-import { rewriteFooter } from "../src/encryption/layout.ts";
-import { decryptParquet, encryptParquet, ParquetEncryptor } from "../src/encryption/parquet.ts";
+import {
+  decryptParquet,
+  encryptParquet,
+  ParquetEncryptor,
+  splitParquet,
+} from "../src/encryption/parquet.ts";
 import { EngineRunner } from "../src/engine.ts";
 import { MemoryStorage } from "../src/storage/memory.ts";
 
@@ -58,31 +62,12 @@ async function createSegment(sizeMiB: number): Promise<Uint8Array<ArrayBuffer>> 
 /**
  * 平文を、エンジンが書き込む単位に分ける。
  *
- * ローグループの境目は、実際に使う rewriteFooter に Footer を歩かせて求める。
- * 返すバイト列は平文のビューであり、新しく確保しない。
+ * 移行と同じ splitParquet を使う。書き込みの単位が変わると、測っている対象も
+ * 変わるため、実際に使う関数を共有する。エンジンは最後のローグループと Footer を
+ * 1 回の書き込みで出すため、本番より push が 1 回多い。
  */
-async function writesOf(plain: Uint8Array<ArrayBuffer>): Promise<Uint8Array<ArrayBuffer>[]> {
-  const trailer = plain.length - 8;
-  const footerLength = new DataView(plain.buffer, plain.byteOffset + trailer, 4).getUint32(0, true);
-  const footerStart = trailer - footerLength;
-  const starts: number[] = [];
-  let group = -1;
-  await rewriteFooter(plain.subarray(footerStart, trailer), footerStart, false, (page) => {
-    const { group: current, start, end } = page;
-    if (current !== group) {
-      group = current;
-      starts.push(start);
-    }
-    return { compressed: end - start, uncompressed: 0 };
-  });
-  const boundaries = [...starts.slice(1), plain.length];
-  const writes: Uint8Array<ArrayBuffer>[] = [];
-  let start = 0;
-  for (const end of boundaries) {
-    writes.push(plain.subarray(start, end));
-    start = end;
-  }
-  return writes;
+function writesOf(plain: Uint8Array<ArrayBuffer>): Promise<Uint8Array<ArrayBuffer>[]> {
+  return splitParquet(plain);
 }
 
 /** 書き込みの並びを、届いた順に変換する。暗号文は sink へ渡し、呼び出し側で保持しない */

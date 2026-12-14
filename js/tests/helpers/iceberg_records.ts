@@ -144,7 +144,7 @@ export function snapshotOf(written: readonly WasmSegmentInfo[], storage: MemoryS
     },
     close: () => {
       paths.clear();
-      return storage.close();
+      return Promise.resolve();
     },
   };
 }

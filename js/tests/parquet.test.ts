@@ -177,11 +177,8 @@ test("Parquet のページ、辞書、統計、VARIANT を含む Footer を暗�
   const multiple = await buildFile(3, 32);
   const footer = await readParquetFooter(multiple);
   assert.equal(footer.rowGroupOffsets.length, 3);
-  // OPFS での同期と同様、ローグループごとの入力を連結せずに渡す。
   // 復号で先頭から書き戻しても、後続の辞書やページを壊さないことを確かめる。
-  const boundaries = [0, ...footer.rowGroupOffsets];
-  const chunks = boundaries.map((start, index) => multiple.subarray(start, boundaries[index + 1]));
-  const file = new File([await encryptParquet(chunks, key)], "multiple.parquet");
+  const file = new File([await encryptParquet(multiple, key)], "multiple.parquet");
   assert.deepEqual(await decryptParquet(file, key), multiple);
   // 15 個以上では、Thrift のリストの長さが型と別のバイトに書かれる。
   for (const plain of [await buildFile(), multiple, await buildFile(15), await buildJsonFile()]) {

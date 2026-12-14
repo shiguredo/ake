@@ -1,6 +1,10 @@
 // 閉じたストアから、新しい鍵を使うストアへ公開済みの最新データを複製する。
 // 移行元の Parquet、Puffin、カタログは、成功時も失敗時も変更しない。
 
+// カタログ、ストレージ、暗号化、削除ベクターを 1 か所で調停するため、依存が多くなる
+// oxlint-disable import/max-dependencies
+
+import { splitParquet } from "../encryption/parquet.ts";
 import { catalogLockName } from "../lock.ts";
 import { currentPartitionOf } from "../partition.ts";
 import { validateName } from "../schema.ts";
@@ -76,7 +80,13 @@ async function copyTable(
     const bytes = await reader.read(path);
     try {
       await writer.create(path);
-      await writer.write(path, 0, bytes);
+      // 暗号化したストレージは、1 回の書き込みを 1 つのローグループとして扱う。
+      // ファイル全体をまとめて渡すと、2 つ目以降のローグループの序数が合わなくなる
+      let offset = 0;
+      for (const piece of await splitParquet(bytes)) {
+        await writer.write(path, offset, piece);
+        offset += piece.byteLength;
+      }
       await writer.sync(path);
     } finally {
       bytes.fill(0);

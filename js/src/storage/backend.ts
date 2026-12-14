@@ -25,7 +25,7 @@ export interface StorageBackend {
   /** ファイルの名前を変える */
   readonly rename: (from: string, to: string) => Promise<void>;
   /** ファイルの全体を読む。確定済みのセグメントに対してだけ呼ばれる */
-  readonly read: (path: string) => Promise<Uint8Array>;
+  readonly read: (path: string) => Promise<Uint8Array<ArrayBuffer>>;
   /** ファイルを削除する。対象が存在しない場合は何もしない */
   readonly delete: (path: string) => Promise<void>;
   /** ディレクトリを再帰的に削除する。対象が存在しない場合は何もしない */

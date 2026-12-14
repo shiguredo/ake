@@ -6,6 +6,7 @@ import {
   encrypt,
   validateEncryptionKey,
 } from "../encryption/aes_gcm.ts";
+import { StoreEncryptionError } from "../encryption/errors.ts";
 
 /** 検証値の平文は 1 バイトの版番号 */
 const VERSION = 1;
@@ -38,25 +39,25 @@ export async function verifyEncryptionBinding(
 ): Promise<void> {
   if (binding === undefined) {
     if (key !== undefined) {
-      throw new Error("store is already open without encryption");
+      throw new StoreEncryptionError("store is already open without encryption");
     }
     return;
   }
   if (key === undefined) {
-    throw new Error("store encryption key is required");
+    throw new StoreEncryptionError("store encryption key is required");
   }
   validateEncryptionKey(key);
   if (binding.size !== AES_GCM_OVERHEAD + 1) {
-    throw new Error(BINDING_ERROR);
+    throw new StoreEncryptionError(BINDING_ERROR);
   }
   const bytes = new Uint8Array(await binding.arrayBuffer());
   let decrypted: Uint8Array;
   try {
     decrypted = await decrypt(key, bindingAad(directory), bytes);
   } catch (error) {
-    throw new Error(BINDING_ERROR, { cause: error });
+    throw new StoreEncryptionError(BINDING_ERROR, { cause: error });
   }
   if (decrypted[0] !== VERSION) {
-    throw new Error(BINDING_ERROR);
+    throw new StoreEncryptionError(BINDING_ERROR);
   }
 }

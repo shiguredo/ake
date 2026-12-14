@@ -51,7 +51,7 @@ export class MemoryStorage implements StorageBackend {
     return Promise.resolve();
   }
 
-  read(path: string): Promise<Uint8Array> {
+  read(path: string): Promise<Uint8Array<ArrayBuffer>> {
     const file = this.files.get(path);
     if (file === undefined) {
       return Promise.reject(new Error(`file does not exist: path=${path}`));

@@ -14,6 +14,7 @@ export {
   TableKindMismatchError,
   UnpublishedSegmentsError,
 } from "./iceberg/errors.ts";
+export { StoreEncryptionError } from "./encryption/errors.ts";
 export { UnsupportedFormatError } from "./iceberg/encode.ts";
 export type { RetentionOptions } from "./iceberg/retention.ts";
 export type {

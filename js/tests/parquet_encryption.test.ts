@@ -4,8 +4,12 @@
 import { assert, test } from "vite-plus/test";
 
 import { join } from "../src/encryption/compact.ts";
-import { rewriteFooter } from "../src/encryption/layout.ts";
-import { decryptParquet, encryptParquet, ParquetEncryptor } from "../src/encryption/parquet.ts";
+import {
+  decryptParquet,
+  encryptParquet,
+  ParquetEncryptor,
+  splitParquet,
+} from "../src/encryption/parquet.ts";
 import { MemoryStorage } from "../src/storage/memory.ts";
 import { at, startTestEngine, TABLE } from "./helpers/iceberg_records.ts";
 
@@ -50,17 +54,14 @@ test("Wasm なしで暗号化し、ページヘッダーの長さが変わって
   assert.deepEqual(await decryptParquet(encrypted, key), PARQUET);
 });
 
-test("書き込みの境目をまたいだページと Footer を暗号化し、同じ File を繰り返し復号できる", async () => {
+test("同じ File から繰り返し復号でき、変換の入力も暗号文も変更しない", async () => {
   const key = await crypto.subtle.generateKey({ name: "AES-GCM", length: 256 }, false, [
     "encrypt",
     "decrypt",
   ]);
-  // エンジンの追記単位が、ページや末尾の長さの境界と一致するとは限らない。
-  // Magic、ヘッダー、本体、Footer、末尾の長さの途中でバッファを分ける。
+  // 平文のバイト列は変換で変更されない
   const original = new Uint8Array(PARQUET);
-  const boundaries = [0, 1, 9, 41, 150, original.length - 6, original.length];
-  const parts = boundaries.slice(1).map((end, index) => original.subarray(boundaries[index], end));
-  const encrypted = await encryptParquet(parts, key);
+  const encrypted = await encryptParquet(original, key);
   assert.deepEqual(original, PARQUET);
   const file = new File([encrypted], "segment.parquet");
   assert.deepEqual(await decryptParquet(file, key), PARQUET);
@@ -123,6 +124,7 @@ function columnsOf(ids: readonly number[]) {
 async function buildSegment(
   rowGroups: number,
   flushLast: boolean,
+  identicalRows = false,
 ): Promise<Uint8Array<ArrayBuffer>> {
   const storage = new MemoryStorage();
   const runner = await startTestEngine(storage);
@@ -133,7 +135,11 @@ async function buildSegment(
       { name: "label", type: "string", nullable: false },
     ]);
     for (let group = 0; group < rowGroups; group += 1) {
-      const ids = Array.from({ length: 3 }, (_, index) => group * 3 + index + 1);
+      // 同じ内容のローグループを作ると、ページのモジュールの長さが揃う
+      const ids = Array.from(
+        { length: 3 },
+        (_, index) => (identicalRows ? 0 : group * 3) + index + 1,
+      );
       // 単調時刻は戻せないため、書き込みと tick で同じ歩幅だけ進める
       assert.equal(runner.append(TABLE, columnsOf(ids), group * 5001), "ok");
       // 経過時間でローグループを書き出させる。単調時刻は戻せないので進めるだけにする
@@ -157,52 +163,51 @@ async function buildSegment(
   return new Uint8Array(bytes);
 }
 
-/** 平文の Footer の開始位置を返す */
-function footerStartOf(plain: Uint8Array<ArrayBuffer>): number {
-  const trailer = plain.length - 8;
-  const length = new DataView(plain.buffer, plain.byteOffset + trailer, 4).getUint32(0, true);
-  return trailer - length;
-}
-
 /**
  * 平文を、エンジンが書き込む単位に分ける。
  *
- * ローグループの境目は、実際に使う rewriteFooter に Footer を歩かせて求める。
- * `separateFooter` が true なら Footer だけを別の書き込みにする。
+ * 本体は splitParquet に任せ、`mergeFooter` が true なら最後のローグループと
+ * Footer を 1 つの書き込みにまとめる。
  */
 async function writesOf(
   plain: Uint8Array<ArrayBuffer>,
-  separateFooter: boolean,
+  mergeFooter: boolean,
 ): Promise<Uint8Array<ArrayBuffer>[]> {
-  const footerStart = footerStartOf(plain);
-  const trailer = plain.length - 8;
-  const starts: number[] = [];
-  let group = -1;
-  await rewriteFooter(plain.subarray(footerStart, trailer), footerStart, false, (page) => {
-    const { group: current, start, end } = page;
-    if (current !== group) {
-      group = current;
-      starts.push(start);
-    }
-    return { compressed: end - start, uncompressed: 0 };
-  });
-  assert.isAtLeast(starts.length, 1, "ローグループが 1 つも無い");
-  const boundaries = [
-    0,
-    ...starts.slice(1),
-    ...(separateFooter ? [footerStart] : []),
-    plain.length,
-  ];
-  const writes: Uint8Array<ArrayBuffer>[] = [];
-  let start = 0;
-  for (const end of boundaries) {
-    if (end !== start) {
-      writes.push(plain.subarray(start, end));
-      start = end;
-    }
+  const pieces = await splitParquet(plain);
+  assert.isAtLeast(pieces.length, 2, "ローグループと Footer に分かれていない");
+  if (!mergeFooter) {
+    return pieces;
   }
-  return writes;
+  const footer = pieces.pop();
+  const last = pieces.pop();
+  if (footer === undefined || last === undefined) {
+    assert.fail("ローグループと Footer に分かれていない");
+  }
+  return [...pieces, join([last, footer])];
 }
+
+test("ローグループの境界で平文を分け、連結すると元の平文に戻る", async () => {
+  // 3 つのローグループを作り、Footer を最後の断片に分ける
+  const plain = await buildSegment(3, false);
+  const pieces = await splitParquet(plain);
+  assert.lengthOf(pieces, 4, "ローグループ 3 つと Footer に分かれていない");
+  // 断片は平文のビューであり、先頭から順に並べると元のファイルに戻る
+  assert.deepEqual(join(pieces), plain);
+  const starts = pieces.map((piece) => piece.byteOffset - plain.byteOffset);
+  assert.equal(starts[0], 0, "先頭の断片がファイルの先頭から始まっていない");
+  for (let index = 1; index < pieces.length; index += 1) {
+    const previous = at(pieces, index - 1);
+    assert.equal(
+      previous.byteOffset - plain.byteOffset + previous.byteLength,
+      at(starts, index),
+      "断片の間に隙間か重なりがある",
+    );
+  }
+  // 最後の断片は、Footer の先頭から始まる
+  const trailer = plain.byteLength - 8;
+  const footerLength = new DataView(plain.buffer, plain.byteOffset + trailer, 4).getUint32(0, true);
+  assert.equal(starts[3], trailer - footerLength, "最後の断片が Footer から始まっていない");
+});
 
 /** 平文を書き込みの並びに分け、逐次暗号化した結果を 1 つのバイト列にまとめる */
 async function encryptWrites(
@@ -228,7 +233,7 @@ test("ローグループごとに届く平文をページ単位で暗号化し�
   ]);
   // 最後のローグループは Footer と同じ書き込みにまとめられる
   const plain = await buildSegment(3, false);
-  const encrypted = await encryptWrites(key, await writesOf(plain, false));
+  const encrypted = await encryptWrites(key, await writesOf(plain, true));
   const whole = await encryptParquet(plain, key);
   // 完成したファイルをまとめて変換した場合と同じ大きさになり、復号すると元に戻る
   assert.equal(encrypted.length, whole.length);
@@ -241,10 +246,10 @@ test("最後のローグループと Footer が別の書き込みでも変換で
     "decrypt",
   ]);
   const plain = await buildSegment(3, true);
-  const separated = await encryptWrites(key, await writesOf(plain, true));
+  const separated = await encryptWrites(key, await writesOf(plain, false));
   assert.deepEqual(await decryptParquet(separated, key), plain);
   // Footer だけの書き込みも、最後のローグループに続けて届く書き込みも同じ大きさになる
-  const merged = await encryptWrites(key, await writesOf(plain, false));
+  const merged = await encryptWrites(key, await writesOf(plain, true));
   assert.equal(merged.length, separated.length);
   assert.deepEqual(await decryptParquet(merged, key), plain);
 });
@@ -255,7 +260,7 @@ test("ページの途中で書き込みが切れても、端数を次の書き�
     "decrypt",
   ]);
   const plain = await buildSegment(3, true);
-  const writes = await writesOf(plain, true);
+  const writes = await writesOf(plain, false);
   const first = at(writes, 0);
   // 先頭の書き込みを、ページヘッダーの途中で 2 つに分ける
   const split = [first.subarray(0, 6), first.subarray(6), ...writes.slice(1)];
@@ -281,4 +286,74 @@ test("ローグループの区切りが Footer と合わない場合や、Footer
 
   // 完了した変換へ、さらにページを渡すことはできない
   assert.instanceOf(await missing.push(plain).catch((error: unknown) => error), Error);
+});
+
+/** 暗号化したファイルのモジュールの範囲を、先頭から順に返す。フッターの領域は含めない */
+function modulesOf(encrypted: Uint8Array<ArrayBuffer>): { start: number; end: number }[] {
+  const view = new DataView(encrypted.buffer, encrypted.byteOffset, encrypted.byteLength);
+  const trailer = encrypted.length - 8;
+  const footerStart = trailer - view.getUint32(trailer, true);
+  const modules: { start: number; end: number }[] = [];
+  let offset = 4;
+  while (offset + 4 <= footerStart) {
+    const end = offset + 4 + view.getUint32(offset, true);
+    assert.isAtMost(end, footerStart, "モジュールがフッターの領域を越えている");
+    modules.push({ start: offset, end });
+    offset = end;
+  }
+  return modules;
+}
+
+/** 指定した範囲を、同じ位置の別のバイト列で置き換えた新しいバイト列を返す */
+function replaceModule(
+  target: Uint8Array<ArrayBuffer>,
+  source: Uint8Array<ArrayBuffer>,
+  range: { start: number; end: number },
+): Uint8Array<ArrayBuffer> {
+  const replaced = new Uint8Array(target);
+  replaced.set(source.subarray(range.start, range.end), range.start);
+  return replaced;
+}
+
+test("同じファイルの中で別のローグループのページを入れ替えると、序数の照合で復号に失敗する", async () => {
+  const key = await crypto.subtle.generateKey({ name: "AES-GCM", length: 256 }, false, [
+    "encrypt",
+    "decrypt",
+  ]);
+  // 内容の同じローグループを作り、ページのモジュールの長さを揃える
+  const plain = await buildSegment(2, true, true);
+  const encrypted = await encryptParquet(plain, key);
+  const modules = modulesOf(encrypted);
+  // 1 つのローグループは 3 列 × ヘッダーと本体の 6 モジュールである。
+  // 並びが変わると、入れ替えるモジュールの意味も変わるため、数も確かめる
+  assert.lengthOf(modules, 12, "ローグループ 2 つ分のモジュールが無い");
+  const first = at(modules, 1);
+  const second = at(modules, 7);
+  assert.equal(
+    first.end - first.start,
+    second.end - second.start,
+    "入れ替えるモジュールの長さが違う",
+  );
+  const damaged = new Uint8Array(encrypted);
+  damaged.set(encrypted.subarray(second.start, second.end), first.start);
+  damaged.set(encrypted.subarray(first.start, first.end), second.start);
+  const result = await decryptParquet(damaged, key).catch((error: unknown) => error);
+  assert.instanceOf(result, DOMException);
+});
+
+test("別のファイルのページを混ぜると、ファイル識別子の照合で復号に失敗する", async () => {
+  const key = await crypto.subtle.generateKey({ name: "AES-GCM", length: 256 }, false, [
+    "encrypt",
+    "decrypt",
+  ]);
+  // 同じ平文を 2 回暗号化すると、モジュールの配置は同じでファイル識別子だけが変わる
+  const plain = await buildSegment(2, true);
+  const first = await encryptParquet(plain, key);
+  const second = await encryptParquet(plain, key);
+  assert.equal(first.length, second.length, "同じ平文の暗号文の長さが違う");
+  const modules = modulesOf(first);
+  assert.isAtLeast(modules.length, 2, "モジュールが足りない");
+  const damaged = replaceModule(first, second, at(modules, 1));
+  const result = await decryptParquet(damaged, key).catch((error: unknown) => error);
+  assert.instanceOf(result, DOMException);
 });

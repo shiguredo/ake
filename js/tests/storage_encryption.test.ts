@@ -2,6 +2,7 @@
 
 import { assert, test } from "vite-plus/test";
 
+import { StoreEncryptionError } from "../src/encryption/errors.ts";
 import { createEncryptionBinding, verifyEncryptionBinding } from "../src/storage/encryption.ts";
 
 /** テストごとに、外へ取り出せない鍵を新しく作る */
@@ -9,12 +10,24 @@ function generateKey(): Promise<CryptoKey> {
   return crypto.subtle.generateKey({ name: "AES-GCM", length: 256 }, false, ["encrypt", "decrypt"]);
 }
 
-/** 鍵の照合を拒否した理由を返す */
-async function errorMessageOf(operation: Promise<unknown>): Promise<string> {
+/**
+ * 鍵の照合を拒否した理由を返す。
+ *
+ * 呼び出し側は `StoreEncryptionError` で判別するため、型も一緒に確かめる。
+ */
+function errorMessageOf(operation: Promise<unknown>): Promise<string> {
+  return rejectionMessageOf(operation, StoreEncryptionError);
+}
+
+/** 拒否した理由を返し、例外の型も確かめる。引数の型の誤りは TypeError になる */
+async function rejectionMessageOf(
+  operation: Promise<unknown>,
+  expected: new (message: string) => Error,
+): Promise<string> {
   try {
     await operation;
   } catch (error) {
-    assert.ok(error instanceof Error, "例外が Error ではない");
+    assert.instanceOf(error, expected);
     return error.message;
   }
   assert.fail("鍵の設定が拒否されなかった");
@@ -92,12 +105,13 @@ test("初回の暗号化にも別タブの照合にも、非抽出かつ暗号�
       "decrypt",
     ]),
   ]) {
+    // 鍵の形の誤りは、呼び出し側の引数の誤りであるため TypeError になる
     assert.include(
-      await errorMessageOf(createEncryptionBinding("store", key)),
+      await rejectionMessageOf(createEncryptionBinding("store", key), TypeError),
       "invalid store encryption key",
     );
     assert.include(
-      await errorMessageOf(verifyEncryptionBinding("store", key, binding)),
+      await rejectionMessageOf(verifyEncryptionBinding("store", key, binding), TypeError),
       "invalid store encryption key",
     );
   }

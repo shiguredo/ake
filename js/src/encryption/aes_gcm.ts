@@ -10,10 +10,10 @@ export const AES_GCM_OVERHEAD = IV_BYTES + TAG_BYTES;
 /** 呼び出し側が保持する生の鍵を、取り出せない鍵に変換する。入力のビューは保持しない */
 export function importEncryptionKey(bytes: Uint8Array): Promise<CryptoKey> {
   if (!(bytes instanceof Uint8Array)) {
-    throw new TypeError("encryption must be a Uint8Array");
+    throw new TypeError(`encryption must be a Uint8Array: actual=${typeof bytes}`);
   }
   if (bytes.byteLength !== 32) {
-    throw new RangeError("encryption must be a 32-byte key");
+    throw new RangeError(`encryption must be a 32-byte key: actual=${bytes.byteLength}`);
   }
   const copy = new Uint8Array(bytes);
   try {

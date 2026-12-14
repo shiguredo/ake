@@ -14,6 +14,7 @@
 // oxlint-disable import/max-dependencies
 
 import { importEncryptionKey } from "./encryption/aes_gcm.ts";
+import { StoreEncryptionError } from "./encryption/errors.ts";
 import { EngineRunner } from "./engine.ts";
 import { snapshotLockName } from "./lock.ts";
 import {
@@ -433,8 +434,13 @@ async function open(port: MessagePort, request: OpenRequest): Promise<ResultValu
   // WebKit は CryptoKey を共有ワーカーへ複製できないため、鍵のバイト列を受け取って
   // ここで取り出せない鍵に変換する。受け取ったバイト列は、変換した後に消す
   const bytes = request.encryption;
-  const encryption = bytes === undefined ? undefined : await importEncryptionKey(bytes);
-  bytes?.fill(0);
+  let encryption: CryptoKey | undefined;
+  try {
+    encryption = bytes === undefined ? undefined : await importEncryptionKey(bytes);
+  } finally {
+    // 変換に失敗した場合も、ワーカーに複製された鍵のバイト列を残さない
+    bytes?.fill(0);
+  }
   // 入力はメイン側で正規化済み。false と省略は、合流の可否を判断するまで区別する
   const retention = request.retention === false ? undefined : request.retention;
   if (store === undefined) {
@@ -950,6 +956,8 @@ function respondError(port: MessagePort, id: number, error: unknown): void {
     respond(port, { type: "error", id, message, code: "partitionSpecMismatch" });
   } else if (error instanceof TableKindMismatchRequestError) {
     respond(port, { type: "error", id, message, code: "tableKindMismatch" });
+  } else if (error instanceof StoreEncryptionError) {
+    respond(port, { type: "error", id, message, code: "encryption" });
   } else {
     respond(port, { type: "error", id, message });
   }

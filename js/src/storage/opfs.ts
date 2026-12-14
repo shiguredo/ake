@@ -23,6 +23,7 @@
 // 直接依頼されるファイルの取得が交差すると、削除の途中のファイルを読んだり、閉じる途中の
 // ストリームへ書き込んだりするためである。
 
+import { StoreEncryptionError } from "../encryption/errors.ts";
 import { decryptParquet, ParquetEncryptor } from "../encryption/parquet.ts";
 import { acquireLock, UNAVAILABLE } from "../lock.ts";
 import { validateName } from "../schema.ts";
@@ -279,7 +280,7 @@ export class OpfsStorage implements StorageBackend {
     const directory = this.#root.name;
     if (this.#encryption !== undefined) {
       if (bindingRequired && this.#encryption.binding === undefined) {
-        throw new Error("store encryption binding is missing");
+        throw new StoreEncryptionError("store encryption binding is missing");
       }
       await verifyEncryptionBinding(directory, key, this.#encryption.binding);
       return;
@@ -300,13 +301,16 @@ export class OpfsStorage implements StorageBackend {
       await verifyEncryptionBinding(directory, key, binding);
     } else if (bindingRequired) {
       // 検証値だけが失われた場合も、平文ストアや新規ストアとみなしてはならない。
-      throw new Error("store encryption binding is missing");
+      throw new StoreEncryptionError("store encryption binding is missing");
     } else if (key !== undefined) {
       // 暗号化を有効にする初回だけ、既存のセグメントとの混在を防ぐために列挙する。
       const entries: FileEntry[] = [];
       await OpfsStorage.#walk(this.#root, "", entries);
-      if (entries.some(({ path }) => path.endsWith(".parquet"))) {
-        throw new Error("cannot enable encryption on a store with existing segments");
+      const existing = entries.find(({ path }) => path.endsWith(".parquet"));
+      if (existing !== undefined) {
+        throw new StoreEncryptionError(
+          `cannot enable encryption on a store with existing segments: path=${existing.path}`,
+        );
       }
       binding = await createEncryptionBinding(directory, key);
       await this.#saveEncryptionBinding(binding);
@@ -359,7 +363,7 @@ export class OpfsStorage implements StorageBackend {
         throw new Error("store iceberg catalog binding is missing");
       }
       if (mode === "plain" && key !== undefined) {
-        throw new Error("store is not encrypted");
+        throw new StoreEncryptionError("store is not encrypted");
       }
       // 暗号化済みなら既存の検証値を必須とする。平文なら検証値がないことも確かめる。
       await this.#bindEncryption(key, mode === "encrypted");
@@ -582,7 +586,7 @@ export class OpfsStorage implements StorageBackend {
     });
   }
 
-  read(path: string): Promise<Uint8Array> {
+  read(path: string): Promise<Uint8Array<ArrayBuffer>> {
     return this.#enqueue(async () => {
       const file = await this.#fileOf(path);
       // コンパクションなど、エンジンが扱うセグメントは常に平文にする。

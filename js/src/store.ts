@@ -1,6 +1,7 @@
 // oxlint-disable import/max-dependencies
 // ストアの公開 API を定義する。SharedWorker につなぎ、メッセージで操作を依頼する。
 
+import { StoreEncryptionError } from "./encryption/errors.ts";
 import { JsonTable, jsonColumnsOf, jsonShreddedKeysOf } from "./json.ts";
 import type { JsonSchema } from "./json.ts";
 import {
@@ -1598,6 +1599,8 @@ export class Store {
       pending.reject(partitionSpecMismatchError(response.message));
     } else if (response.code === "tableKindMismatch") {
       pending.reject(storeTableKindMismatchError(response.message));
+    } else if (response.code === "encryption") {
+      pending.reject(new StoreEncryptionError(response.message));
     } else {
       pending.reject(new Error(response.message));
     }

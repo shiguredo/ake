@@ -592,7 +592,9 @@ export class IcebergCatalog {
       throw new Error(`incomplete encrypted copy: directory=${directory}`);
     }
     if (actual !== directory) {
-      throw new Error(`iceberg catalog directory mismatch: expected=${directory}`);
+      throw new Error(
+        `iceberg catalog directory mismatch: expected=${directory}, actual=${JSON.stringify(actual)}`,
+      );
     }
   }
 

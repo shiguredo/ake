@@ -3,14 +3,12 @@
 // 仕様の改訂により将来変更される可能性がある。
 //
 // ページは独立したモジュールとして暗号化するため、変換にはセグメント全体を
-// 結合した出力を必要としない。完成したファイルをまとめて変換する
-// writeEncryptedParquet() と、書き込みのたびに変換する ParquetEncryptor の
-// 2 つの入口を置き、ページと Footer の処理を共有する。
+// 結合した出力を必要としない。書き込みのたびに変換する ParquetEncryptor を唯一の
+// 実装とし、完成したファイルをまとめて変換する encryptParquet() からも使う。
 
 import { AES_GCM_OVERHEAD, decrypt, encrypt } from "./aes_gcm.ts";
 import { check, CompactEditor, join } from "./compact.ts";
-import { chunkedInput, MAX_HEADER_BYTES, rewriteFooter, rewriteHeader } from "./layout.ts";
-import type { Page, ParquetInput } from "./layout.ts";
+import { MAX_HEADER_BYTES, rewriteFooter, rewriteHeader } from "./layout.ts";
 
 const PLAIN = new TextEncoder().encode("PAR1");
 const ENCRYPTED = new TextEncoder().encode("PARE");
@@ -20,11 +18,8 @@ const FILE_ID_BYTES = 8;
 const MAX_U32 = 4_294_967_295;
 const MAX_ORDINAL = 32_767;
 
-/** 暗号化したバイト列を、ファイル内の順に受け取る関数 */
-export type EncryptedSink = (bytes: Uint8Array<ArrayBuffer>) => Promise<void>;
-
 /** 追加認証データに含める、ページの位置 */
-export interface PagePosition {
+interface PagePosition {
   readonly group: number;
   readonly column: number;
   readonly dictionary: boolean;
@@ -90,7 +85,7 @@ function unseal(
 }
 
 /** 先頭と末尾の Magic を照合し、Footer の開始位置を求める */
-function footerOffset(bytes: ParquetInput, magic: Uint8Array): number {
+function footerOffset(bytes: Uint8Array, magic: Uint8Array): number {
   check(bytes.length >= 12 && bytes.length <= MAX_U32);
   const first = bytes.subarray(0, 4);
   const trailer = bytes.length - 8;
@@ -114,6 +109,7 @@ function pageAad(id: Uint8Array, page: PagePosition, header: boolean): Uint8Arra
   const view = new DataView(aad.buffer, FILE_ID_BYTES + 1);
   view.setInt16(0, page.group, true);
   view.setInt16(2, page.column, true);
+  // 配列は 0 で初期化されるため、各列で唯一のデータページの序数 (0) は書かない
   return aad;
 }
 
@@ -153,84 +149,76 @@ async function sealPage(
   };
 }
 
-/** 暗号化の情報、暗号化したフッター、その長さ、末尾の Magic を出力し、そのバイト数を返す */
+/** 暗号化の情報、暗号化したフッター、その長さ、末尾の Magic を作る */
 async function sealFooter(
   key: CryptoKey,
   id: Uint8Array,
   footer: Uint8Array<ArrayBuffer>,
-  sink: EncryptedSink,
-): Promise<number> {
+): Promise<{ chunks: Uint8Array<ArrayBuffer>[]; length: number }> {
   const metadata = cryptoMetadata(id);
   const module = new Uint8Array(footer.length + MODULE_OVERHEAD);
   const end = await sealInto(module, 0, key, Uint8Array.of(...id, 0), footer);
   check(end === module.length);
   // 長さは、暗号化の情報の先頭から暗号化したフッターの終わりまでを指す
   const length = metadata.length + module.length;
-  await sink(metadata);
-  await sink(module);
-  await sink(join([lengthBytes(length), ENCRYPTED]));
-  return length + 8;
+  return { chunks: [metadata, module, join([lengthBytes(length), ENCRYPTED])], length };
 }
 
 /**
- * 平文の Parquet をページ単位で暗号化し、ファイル内の順に sink へ渡す。
+ * 平文の Parquet を、書き込みの単位に分ける。
  *
- * セグメント全体を結合した出力を作らないため、呼び出し側はページ 1 つ分の
- * バイト列だけを余分に保持する。
+ * 先頭の断片はファイルの Magic を含み、末尾の断片はフッターと末尾の長さ、Magic を含む。
+ * 断片は平文のビューであり、新しく確保しない。移行のように、ローグループ単位で
+ * 書き込む必要がある経路で使う。
  */
-export async function writeEncryptedParquet(
-  input: Uint8Array<ArrayBuffer> | readonly Uint8Array<ArrayBuffer>[],
-  key: CryptoKey,
-  sink: EncryptedSink,
-): Promise<number> {
-  // 連続した入力と、ページの境目で分かれた入力を同じように読む
-  const bytes: ParquetInput = input instanceof Uint8Array ? input : chunkedInput(input);
-  const start = footerOffset(bytes, PLAIN);
-  const id = crypto.getRandomValues(new Uint8Array(FILE_ID_BYTES));
-  const pages: Page[] = [];
-  // 先に各ページの出力サイズを求め、Footer が指す位置を書き換える
-  const trailer = bytes.length - 8;
-  const layout = await rewriteFooter(bytes.subarray(start, trailer), start, false, (page) => {
-    const prefix = bytes.subarray(page.start, Math.min(page.start + MAX_HEADER_BYTES, page.end));
-    const { header, compressed, uncompressed } = rewriteHeader(
-      prefix,
-      page.dictionary,
-      MODULE_OVERHEAD,
-    );
-    pages.push(page);
-    const headerLength = header.length + MODULE_OVERHEAD;
-    return {
-      compressed: headerLength + compressed + MODULE_OVERHEAD,
-      uncompressed: headerLength + uncompressed,
-    };
+export async function splitParquet(
+  plain: Uint8Array<ArrayBuffer>,
+): Promise<Uint8Array<ArrayBuffer>[]> {
+  const trailer = plain.length - 8;
+  const footerStart = footerOffset(plain, PLAIN);
+  // 実際のフッターを歩き、ローグループの先頭を平文の位置で受け取る
+  const starts: number[] = [];
+  let group = -1;
+  await rewriteFooter(plain.subarray(footerStart, trailer), footerStart, false, (page) => {
+    const { group: current, start } = page;
+    if (current !== group) {
+      group = current;
+      starts.push(start);
+    }
+    return { compressed: page.end - page.start, uncompressed: 0 };
   });
-  await sink(ENCRYPTED);
-  let offset = ENCRYPTED.length;
-  for (const page of pages) {
-    const sealed = await sealPage(key, id, page, bytes.subarray(page.start, page.end));
-    await sink(sealed.bytes);
-    offset += sealed.bytes.length;
+  // 最初の断片は、ファイルの先頭の Magic から始まる
+  const boundaries = [0, ...starts.slice(1), footerStart, plain.length];
+  const pieces: Uint8Array<ArrayBuffer>[] = [];
+  let start = 0;
+  for (const end of boundaries) {
+    if (end !== start) {
+      pieces.push(plain.subarray(start, end));
+      start = end;
+    }
   }
-  check(offset === layout.offset);
-  return offset + (await sealFooter(key, id, layout.footer, sink));
+  return pieces;
 }
 
 /**
  * 平文の Parquet を暗号化し、暗号文を 1 つのバイト列として返す。
  *
- * 戻り値を作るためにページごとの暗号文をいったん集めるため、変換の間は暗号文と
- * 同じ大きさの領域を余分に確保する。セグメントを書き出すときは、代わりに
- * ParquetEncryptor を使い、暗号文をページごとに書き込み先へ渡す。
+ * 戻り値を作るためにページごとの暗号文をいったん集め、最後に 1 つの配列へ結合する。
+ * そのため変換の間は、暗号文 2 つ分に相当する領域を余分に確保する。セグメントを
+ * 書き出すときは、代わりに ParquetEncryptor を使い、暗号文をページごとに渡す。
  */
 export async function encryptParquet(
-  input: Uint8Array<ArrayBuffer> | readonly Uint8Array<ArrayBuffer>[],
+  plain: Uint8Array<ArrayBuffer>,
   key: CryptoKey,
 ): Promise<Uint8Array<ArrayBuffer>> {
+  // 完成したファイルをまとめて変換する場合も、書き込みの単位に分けて同じ実装を使う
+  const encryptor = new ParquetEncryptor(key);
   const chunks: Uint8Array<ArrayBuffer>[] = [];
-  await writeEncryptedParquet(input, key, (bytes) => {
-    chunks.push(bytes);
-    return Promise.resolve();
-  });
+  for (const piece of await splitParquet(plain)) {
+    chunks.push(...(await encryptor.push(piece)));
+  }
+  const { chunks: tail } = await encryptor.finish();
+  chunks.push(...tail);
   return join(chunks);
 }
 
@@ -402,12 +390,9 @@ export class ParquetEncryptor {
       return { compressed: record.compressed, uncompressed: record.uncompressed };
     });
     check(index === this.#pages.length && layout.offset === this.#outputBytes);
-    const chunks: Uint8Array<ArrayBuffer>[] = [];
-    const length = await sealFooter(this.#key, this.#id, layout.footer, (bytes) => {
-      chunks.push(bytes);
-      return Promise.resolve();
-    });
-    return { chunks, size: layout.offset + length };
+    const { chunks, length } = await sealFooter(this.#key, this.#id, layout.footer);
+    // 末尾の 8 バイトは、Footer の長さと Magic である
+    return { chunks, size: layout.offset + length + 8 };
   }
 }
 
@@ -415,8 +400,8 @@ export class ParquetEncryptor {
  * 暗号化したセグメントを復号する。
  *
  * 先に Footer を認証し、その配置に従って全ページを認証してから平文を返す。
- * 呼び出し側が所有するバイト列を渡した場合は、認証済みの範囲を先頭から
- * 平文で上書きし、復号したバイト列をもう 1 つ確保しない。
+ * `Uint8Array` を渡した場合は入力を書き換えず、復号したバイト列を新しく確保する。
+ * `Blob` を渡した場合は、読み込んだ専用のバッファを先頭から平文で上書きする。
  */
 export async function decryptParquet(
   source: Uint8Array<ArrayBuffer> | Blob,
