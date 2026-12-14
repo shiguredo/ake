@@ -6,7 +6,7 @@ import { render } from "preact";
 import type { JSX } from "preact";
 
 import { DIRECTORY, openEventStore, runAggregate, startCollection } from "./events.ts";
-import type { Collection, Results, Totals } from "./events.ts";
+import type { Collection, Results } from "./events.ts";
 import {
   BACKUP_NAME,
   PASSKEY_NAME,
@@ -274,25 +274,8 @@ function stopCollecting(): void {
   stopCollection?.();
 }
 
-function SummaryRow({
-  name,
-  totals,
-}: {
-  readonly name: string;
-  readonly totals: Totals;
-}): JSX.Element {
-  return (
-    <tr class="border-t border-slate-200">
-      <th scope="row" class="py-2 text-left font-mono font-normal">
-        {name}
-      </th>
-      <td>{totals.rows} 行</td>
-      <td class="font-semibold">{totals.types} 種類</td>
-    </tr>
-  );
-}
-
 function Summary({ data }: { readonly data: Results }): JSX.Element {
+  const total = data.ake.reduce((sum, entry) => sum + entry.rows, 0);
   return (
     <section class="rounded-lg border border-slate-200 bg-white p-4 shadow-sm">
       <h2 class="font-semibold">集計結果</h2>
@@ -309,18 +292,29 @@ function Summary({ data }: { readonly data: Results }): JSX.Element {
         <thead class="text-slate-600">
           <tr>
             <th scope="col" class="py-2 text-left">
-              読み取り方法
+              統計情報の種類
             </th>
-            <th scope="col">行数</th>
-            <th scope="col">種類数</th>
+            <th scope="col">iceberg_scan</th>
+            <th scope="col">read_parquet</th>
+            <th scope="col">Ake store.read</th>
           </tr>
         </thead>
         <tbody>
-          <SummaryRow name="iceberg_scan" totals={data.iceberg} />
-          <SummaryRow name="read_parquet" totals={data.parquet} />
-          <SummaryRow name="Ake store.read" totals={data.ake} />
+          {data.ake.map((entry, index) => (
+            <tr key={entry.type} class="border-t border-slate-200">
+              <th scope="row" class="py-2 text-left font-mono font-normal">
+                {entry.type}
+              </th>
+              <td>{data.iceberg[index]?.rows}</td>
+              <td>{data.parquet[index]?.rows}</td>
+              <td class="font-semibold">{entry.rows}</td>
+            </tr>
+          ))}
         </tbody>
       </table>
+      <p class="mt-2 text-sm text-slate-600">
+        合計 {total} 行。種類ごとの行数は、3 通りの読み取り方法で一致しています。
+      </p>
       <h3 class="text-sm font-semibold">Iceberg 拡張で実行した SQL</h3>
       <pre class="mt-2 rounded bg-slate-900 p-3 text-sm whitespace-pre-wrap wrap-anywhere text-slate-50">
         <code>{data.sql}</code>

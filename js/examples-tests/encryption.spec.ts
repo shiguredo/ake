@@ -92,8 +92,8 @@ function storedHeaders(page: Page): Promise<string[]> {
   });
 }
 
-/** 3 通りの集計が一致することを確かめ、行数と種類数の表示を返す */
-async function checkTotals(page: Page): Promise<readonly string[]> {
+/** 3 通りの集計が一致することを確かめ、合計の行数を返す */
+async function checkTotals(page: Page): Promise<number> {
   const status = page.getByRole("status");
   await status.filter({ hasText: /集計が完了|失敗/u }).waitFor();
   assert.match((await status.textContent()) ?? "", /集計が完了/u);
@@ -103,19 +103,23 @@ async function checkTotals(page: Page): Promise<readonly string[]> {
   assert.match(sql, /encryption_config = \{footer_key: 'demo'\}/u);
   const results = page.getByRole("table", { name: "統計情報の集計" });
   const cells = await results.getByRole("cell").allTextContents();
-  assert.equal(cells.length, 6, "3 通り × 2 列の結果がない");
-  const [rows, types] = cells;
-  // 3 通りの行数と種類数が一致する
-  assert.deepEqual(cells.slice(2, 4), [rows, types]);
-  assert.deepEqual(cells.slice(4, 6), [rows, types]);
-  // 統計情報が 1 行以上追加されている
-  assert.match(rows ?? "", /^[1-9][0-9]* 行$/u);
-  assert.match(types ?? "", /^[1-9][0-9]* 種類$/u);
+  assert.ok(cells.length >= 3, "種類ごとの結果がない");
+  assert.equal(cells.length % 3, 0, "3 通りの列がない");
+  let total = 0;
+  for (let index = 0; index < cells.length; index += 3) {
+    const [iceberg, parquet, ake] = cells.slice(index, index + 3);
+    // 3 通りの行数が種類ごとに一致する
+    assert.equal(iceberg, parquet);
+    assert.equal(iceberg, ake);
+    assert.match(ake ?? "", /^[1-9][0-9]*$/u);
+    total += Number(ake);
+  }
+  assert.ok(total > 0, "統計情報の行がない");
   // 鍵を登録しない場合の集計は失敗する
   await page.getByRole("heading", { name: "鍵を登録しない場合" }).waitFor();
   const withoutKey = (await page.locator("pre code").nth(1).textContent()) ?? "";
   assert.notEqual(withoutKey, "失敗しませんでした", "鍵を登録しない集計が失敗していない");
-  return [rows ?? "", types ?? ""];
+  return total;
 }
 
 /** 収集を始め、行が追加されてから止める */
@@ -155,13 +159,13 @@ test("パスキーで暗号化したストアに WebRTC の統計情報を収集
   // 鍵がメモリに残っていない状態から、再度本人確認をして同じストアを開く。
   await page.reload();
   await read.click();
-  assert.deepEqual(await checkTotals(page), before);
+  assert.equal(await checkTotals(page), before);
 
   // もう一度収集して、行が増えることを確かめる
   await collectStats(page);
   await read.click();
   const after = await checkTotals(page);
-  assert.notDeepEqual(after, before);
+  assert.ok(after > before, "収集の後で行が増えていない");
 
   // 誤って押しても、確認を取り消せば登録と保存データは残る。
   const remove = page.getByRole("button", { name: "パスキーとデータを削除" });

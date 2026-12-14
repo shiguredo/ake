@@ -16,10 +16,10 @@ export const DIRECTORY = "ake-example-encryption";
 /** getStats() を呼び出す間隔 (ミリ秒) */
 const COLLECT_INTERVAL_MS = 1000;
 
-/** 集計に使う、読み取り方法ごとの値 */
-export interface Totals {
+/** 統計情報の種類ごとの行数 */
+export interface TypeRows {
+  readonly type: string;
   readonly rows: number;
-  readonly types: number;
 }
 
 /** 鍵を登録せずに DuckDB で集計したときの結果 */
@@ -35,31 +35,75 @@ export interface Results {
   readonly version: number;
   readonly fileCount: number;
   readonly bytes: number;
-  readonly ake: Totals;
-  readonly iceberg: Totals;
-  readonly parquet: Totals;
+  /** Ake が復号して読んだ、種類ごとの行数 */
+  readonly ake: readonly TypeRows[];
+  /** iceberg_scan で集計した、種類ごとの行数 */
+  readonly iceberg: readonly TypeRows[];
+  /** read_parquet で集計した、種類ごとの行数 */
+  readonly parquet: readonly TypeRows[];
   readonly withoutKey: WithoutKey;
   readonly sql: string;
 }
 
 /** 鍵そのものではなく、登録時に付けた名前を SQL に指定する。 */
 function aggregateSql(scan: "iceberg_scan" | "read_parquet", source: string): string {
-  return `SELECT count(*)::INTEGER AS row_count,
-       count(DISTINCT type)::INTEGER AS type_count
+  return `SELECT type, count(*)::INTEGER AS row_count
 FROM ${scan}(
   ${source},
   encryption_config = {footer_key: 'demo'}
-)`;
+)
+GROUP BY type
+ORDER BY type`;
 }
 
-async function aggregate(connection: AsyncDuckDBConnection, sql: string): Promise<Totals> {
+/** DuckDB の集計結果を、種類ごとの行数へ変える */
+async function aggregate(
+  connection: AsyncDuckDBConnection,
+  sql: string,
+): Promise<readonly TypeRows[]> {
   const result = await connection.query(sql);
-  const rows: unknown = result.getChild("row_count")?.get(0);
-  const types: unknown = result.getChild("type_count")?.get(0);
-  if (typeof rows !== "number" || typeof types !== "number") {
-    throw new TypeError("expected integer row and type counts from DuckDB");
+  const types = result.getChild("type");
+  const counts = result.getChild("row_count");
+  if (types === null || counts === null) {
+    throw new TypeError("expected type and row count columns from DuckDB");
   }
-  return { rows, types };
+  const rows: TypeRows[] = [];
+  for (let index = 0; index < result.numRows; index += 1) {
+    const type: unknown = types.get(index);
+    const count: unknown = counts.get(index);
+    if (typeof type !== "string" || typeof count !== "number") {
+      throw new TypeError("expected string type and integer count from DuckDB");
+    }
+    rows.push({ type, rows: count });
+  }
+  return rows;
+}
+
+/** Ake が復号して読んだ行を、種類ごとに数える */
+function totalsOf(rows: readonly Readonly<Record<string, unknown>>[]): readonly TypeRows[] {
+  const counts = new Map<string, number>();
+  for (const row of rows) {
+    const type = String(row["type"]);
+    counts.set(type, (counts.get(type) ?? 0) + 1);
+  }
+  const entries = [...counts.entries()].map(([type, count]) => ({ type, rows: count }));
+  // 種類の名前は ASCII のため、符号の比較で DuckDB の ORDER BY と同じ順になる
+  return entries.toSorted((left, right) => {
+    if (left.type === right.type) {
+      return 0;
+    }
+    return left.type < right.type ? -1 : 1;
+  });
+}
+
+/** 2 つの集計の、種類と行数が一致するか確かめる */
+function sameTypes(left: readonly TypeRows[], right: readonly TypeRows[]): boolean {
+  return (
+    left.length === right.length &&
+    left.every(
+      (entry, index) => right[index]?.type === entry.type && right[index]?.rows === entry.rows,
+    )
+  );
 }
 
 /** 失敗の内容を画面へ出せる文字列にする */
@@ -116,7 +160,7 @@ async function withoutKey(
 async function compareReads(
   snapshot: CatalogSnapshot,
   key: Uint8Array,
-  ake: Totals,
+  ake: readonly TypeRows[],
 ): Promise<Results> {
   const record = snapshot.records.get(STATS_TABLE);
   if (record === undefined || record.dataFiles.length === 0) {
@@ -154,7 +198,7 @@ async function compareReads(
       aggregateSql("read_parquet", `[${paths.join(", ")}]`),
     );
     for (const result of [iceberg, parquet]) {
-      if (result.rows !== ake.rows || result.types !== ake.types) {
+      if (!sameTypes(result, ake)) {
         throw new Error("DuckDB and Ake aggregation results differ");
       }
     }
@@ -256,9 +300,7 @@ export async function runAggregate(key: Uint8Array): Promise<Results | undefined
     if (rows.length === 0) {
       return undefined;
     }
-    const types = new Set(rows.map((row) => String(row["type"])));
-    const ake: Totals = { rows: rows.length, types: types.size };
-    return await store.withSnapshot((snapshot) => compareReads(snapshot, key, ake));
+    return await store.withSnapshot((snapshot) => compareReads(snapshot, key, totalsOf(rows)));
   } finally {
     await store.close();
   }
