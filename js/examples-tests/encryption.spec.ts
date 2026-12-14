@@ -92,54 +92,76 @@ function storedHeaders(page: Page): Promise<string[]> {
   });
 }
 
-/** Ake、read_parquet、iceberg_scan はそれぞれ個別に集計する。 */
-async function checkTotals(page: Page, batches: number): Promise<void> {
+/** 3 通りの集計が一致することを確かめ、行数と種類数の表示を返す */
+async function checkTotals(page: Page): Promise<readonly string[]> {
   const status = page.getByRole("status");
   await status.filter({ hasText: /集計が完了|失敗/u }).waitFor();
   assert.match((await status.textContent()) ?? "", /集計が完了/u);
   // Iceberg 経由の読み取りでも、ファイルを復号するための鍵名を指定している。
-  const sql = (await page.locator("pre code").textContent()) ?? "";
+  const sql = (await page.locator("pre code").first().textContent()) ?? "";
   assert.match(sql, /iceberg_scan\(/u);
   assert.match(sql, /encryption_config = \{footer_key: 'demo'\}/u);
-  const results = page.getByRole("table", { name: "処理時間の集計" });
-  const totals = [`${3 * batches} 件`, `${42 * batches} ms`];
-  assert.deepEqual(await results.getByRole("cell").allTextContents(), [
-    ...totals,
-    ...totals,
-    ...totals,
-  ]);
-  assert.deepEqual(
-    await storedHeaders(page),
-    Array.from({ length: batches }, () => "PARE"),
-  );
+  const results = page.getByRole("table", { name: "統計情報の集計" });
+  const cells = await results.getByRole("cell").allTextContents();
+  assert.equal(cells.length, 6, "3 通り × 2 列の結果がない");
+  const [rows, types] = cells;
+  // 3 通りの行数と種類数が一致する
+  assert.deepEqual(cells.slice(2, 4), [rows, types]);
+  assert.deepEqual(cells.slice(4, 6), [rows, types]);
+  // 統計情報が 1 行以上追加されている
+  assert.match(rows ?? "", /^[1-9][0-9]* 行$/u);
+  assert.match(types ?? "", /^[1-9][0-9]* 種類$/u);
+  // 鍵を登録しない場合の集計は失敗する
+  await page.getByRole("heading", { name: "鍵を登録しない場合" }).waitFor();
+  const withoutKey = (await page.locator("pre code").nth(1).textContent()) ?? "";
+  assert.notEqual(withoutKey, "失敗しませんでした", "鍵を登録しない集計が失敗していない");
+  return [rows ?? "", types ?? ""];
 }
 
-test("パスキーで暗号化した Parquet を再読み込み後も Iceberg 拡張で集計し、追記できる", async ({
+/** 収集を始め、行が追加されてから止める */
+async function collectStats(page: Page): Promise<void> {
+  await page.getByRole("button", { name: "収集を始める" }).click();
+  await page.getByRole("status").filter({ hasText: "WebRTC の統計情報を収集しています" }).waitFor();
+  await page.getByText(/追加した行: [1-9][0-9]*/u).waitFor();
+  await page.getByRole("button", { name: "収集を止める" }).click();
+  await page.getByRole("status").filter({ hasText: "収集を止めました" }).waitFor();
+}
+
+test("パスキーで暗号化したストアに WebRTC の統計情報を収集し、再読み込み後も集計できる", async ({
   page,
 }) => {
   const { session } = await installAuthenticator(page, true);
   await page.goto("/index.html");
-  await page.getByRole("link", { name: "Parquet の暗号化を試す" }).click();
+  await page.getByRole("link", { name: "Ake で暗号化のサンプル" }).click();
   await page.waitForURL("**/encryption/");
-  const append = page.getByRole("button", { name: "3 件を追記して集計" });
+  const collect = page.getByRole("button", { name: "収集を始める" });
   const read = page.getByRole("button", { name: "保存済みのデータを集計" });
-  assert.ok(await append.isDisabled());
+  assert.ok(await collect.isDisabled());
   await page.getByRole("button", { name: "パスキーを登録" }).click();
   // 登録が終わるまで、ほかの操作は受け付けない。完了の表示を待ってから次へ進む
   await page.getByRole("status").filter({ hasText: "パスキーを登録しました" }).waitFor();
-  // 追記する前の集計では、空のファイルを作らない。
+  // 収集する前の集計では、空のファイルを作らない。
   await read.click();
   await page.getByRole("status").filter({ hasText: "保存済みのデータはありません" }).waitFor();
   assert.deepEqual(await storedHeaders(page), []);
-  await append.click();
-  await checkTotals(page, 1);
+
+  await collectStats(page);
+  await read.click();
+  const before = await checkTotals(page);
+  // 暗号化された Parquet だけが保存されている
+  const headers = await storedHeaders(page);
+  assert.ok(headers.length > 0 && headers.every((header) => header === "PARE"));
 
   // 鍵がメモリに残っていない状態から、再度本人確認をして同じストアを開く。
   await page.reload();
   await read.click();
-  await checkTotals(page, 1);
-  await append.click();
-  await checkTotals(page, 2);
+  assert.deepEqual(await checkTotals(page), before);
+
+  // もう一度収集して、行が増えることを確かめる
+  await collectStats(page);
+  await read.click();
+  const after = await checkTotals(page);
+  assert.notDeepEqual(after, before);
 
   // 誤って押しても、確認を取り消せば登録と保存データは残る。
   const remove = page.getByRole("button", { name: "パスキーとデータを削除" });
@@ -148,7 +170,8 @@ test("パスキーで暗号化した Parquet を再読み込み後も Iceberg �
   });
   await remove.click();
   assert.ok(await read.isEnabled());
-  assert.deepEqual(await storedHeaders(page), ["PARE", "PARE"]);
+  const kept = await storedHeaders(page);
+  assert.ok(kept.length > 0);
 
   // 削除通知は端末での処理を保証しない。ここでは通知に従う Chromium の認証器を使う。
   const deleted = waitForDeletion(session);
@@ -179,11 +202,12 @@ test("事前に予備を登録すると、元のパスキーを失っても同�
   const { session, authenticatorId } = await installAuthenticator(page, true);
   await page.goto("/encryption/");
   await page.getByRole("button", { name: "パスキーを登録" }).click();
-  const append = page.getByRole("button", { name: "3 件を追記して集計" });
+  const collect = page.getByRole("button", { name: "収集を始める" });
   // 登録が終わるまで、ほかの操作は受け付けない。完了の表示を待ってから次へ進む
   await page.getByRole("status").filter({ hasText: "パスキーを登録しました" }).waitFor();
-  await append.click();
-  await checkTotals(page, 1);
+  await collectStats(page);
+  await page.getByRole("button", { name: "保存済みのデータを集計" }).click();
+  await checkTotals(page);
   await page.getByRole("button", { name: "予備を登録" }).click();
   const useBackup = page.getByRole("checkbox", { name: "予備のパスキーを使う" });
   await useBackup.waitFor();
@@ -208,9 +232,10 @@ test("事前に予備を登録すると、元のパスキーを失っても同�
   await page.reload();
   await useBackup.check();
   await page.getByRole("button", { name: "保存済みのデータを集計" }).click();
-  await checkTotals(page, 1);
-  await append.click();
-  await checkTotals(page, 2);
+  await checkTotals(page);
+  await collectStats(page);
+  await page.getByRole("button", { name: "保存済みのデータを集計" }).click();
+  await checkTotals(page);
 
   // 初期化で予備の登録情報も消し、認証器にも登録解除を通知する。
   const deleted = waitForDeletion(session);
@@ -221,7 +246,7 @@ test("事前に予備を登録すると、元のパスキーを失っても同�
   await deleted;
   await page.reload();
   assert.ok(await useBackup.isHidden());
-  assert.ok(await append.isDisabled());
+  assert.ok(await collect.isDisabled());
   assert.deepEqual(await storedHeaders(page), []);
 });
 
@@ -250,6 +275,6 @@ test("PRF 非対応の場合は作成直後のパスキーを削除し、保存�
   await page.getByRole("button", { name: "パスキーを登録" }).click();
   await page.getByRole("status").filter({ hasText: "PRF に対応していません" }).waitFor();
   await deleted;
-  assert.ok(await page.getByRole("button", { name: "3 件を追記して集計" }).isDisabled());
+  assert.ok(await page.getByRole("button", { name: "収集を始める" }).isDisabled());
   assert.deepEqual(await storedHeaders(page), []);
 });

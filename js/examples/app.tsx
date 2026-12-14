@@ -624,7 +624,7 @@ export function App(): JSX.Element {
           で集計します。データはブラウザの外へ送りません。
         </p>
         <a class="mt-2 inline-block text-sm text-sky-700 underline" href="./encryption/">
-          Parquet の暗号化を試す
+          Ake で暗号化のサンプル
         </a>
       </header>
       <Status />

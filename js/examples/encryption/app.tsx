@@ -5,8 +5,8 @@ import { Store } from "@shiguredo/ake";
 import { render } from "preact";
 import type { JSX } from "preact";
 
-import { DIRECTORY, DURATIONS_MS, openEventStore, runEvents } from "./events.ts";
-import type { Results, Totals } from "./events.ts";
+import { DIRECTORY, openEventStore, runAggregate, startCollection } from "./events.ts";
+import type { Collection, Results, Totals } from "./events.ts";
 import {
   BACKUP_NAME,
   PASSKEY_NAME,
@@ -27,6 +27,9 @@ const registration = signal<string | undefined>();
 const backup = signal<string | undefined>();
 const useBackup = signal(false);
 const result = signal<Results | undefined>();
+const collecting = signal(false);
+const collectedRows = signal(0);
+let stopCollection: (() => void) | undefined;
 const status = signal("");
 const supported =
   globalThis.isSecureContext &&
@@ -49,13 +52,13 @@ function refreshRegistration(): void {
     status.value =
       registration.value === undefined && backup.value === undefined
         ? "まず、このサンプル専用のパスキーを登録してください。"
-        : "パスキーは登録済みです。追記または集計のたびに本人確認を行います。";
+        : "パスキーは登録済みです。収集または集計のたびに本人確認を行います。";
   } catch {
     status.value = "ブラウザのサイトデータへのアクセスを許可してください。";
   }
 }
 
-type Action = "register" | "backup" | "append" | "read" | "reset";
+type Action = "register" | "backup" | "read" | "reset";
 
 /**
  * 別のタブで登録、書き込み、初期化のいずれかを実行中なら、順番待ちせずに戻る。
@@ -146,8 +149,8 @@ async function run(action: Action): Promise<void> {
         refreshRegistration();
         status.value =
           action === "register"
-            ? "パスキーを登録しました。「3 件を追記して集計」で最初のファイルを作成します。"
-            : "予備を登録しました。「予備のパスキーを使う」を選ぶと、予備で追記や集計ができます。";
+            ? "パスキーを登録しました。「収集を始める」で暗号化したストアへ統計情報を追加します。"
+            : "予備を登録しました。「予備のパスキーを使う」を選ぶと、予備で収集や集計ができます。";
         return;
       }
       const selected = useBackup.value ? savedBackup : saved;
@@ -160,23 +163,14 @@ async function run(action: Action): Promise<void> {
         : "本人確認に失敗しました。登録したパスキーを使用してください。";
       const withKey = useBackup.value ? withBackup : withPasskey;
       result.value = await withKey(selected, (key) => {
-        status.value =
-          action === "append"
-            ? "Web Crypto API で暗号化して保存しています…"
-            : "保存済みのデータを集計しています…";
+        status.value = "保存済みのデータを集計しています…";
         failure =
-          action === "append"
-            ? "追記に失敗しました。再度追記する前に、保存済みのデータを集計してください。"
-            : "集計に失敗しました。パスキーと、Iceberg 拡張を取得できるネットワーク環境を確認してください。";
-        return runEvents(key, action === "append", () => {
-          status.value = "追記しました。DuckDB-Wasm の Iceberg 拡張で集計しています…";
-          failure =
-            "追記は完了しましたが、集計に失敗しました。ネットワーク接続を確認して「保存済みのデータを集計」をお試しください。";
-        });
+          "集計に失敗しました。パスキーと、Iceberg 拡張を取得できるネットワーク環境を確認してください。";
+        return runAggregate(key);
       });
       status.value =
         result.value === undefined
-          ? "保存済みのデータはありません。「3 件を追記して集計」で追加できます。"
+          ? "保存済みのデータはありません。「収集を始める」で統計情報を追加できます。"
           : "集計が完了しました。3 通りの結果が一致しました。";
     });
   } catch (error) {
@@ -198,6 +192,88 @@ async function run(action: Action): Promise<void> {
   }
 }
 
+/** 収集を始める。収集を止めるまで、この操作は終わらない */
+async function startCollect(): Promise<void> {
+  if (running.value || collecting.value) {
+    return;
+  }
+  const saved = registration.value;
+  const savedBackup = backup.value;
+  if (saved === undefined && savedBackup === undefined) {
+    return;
+  }
+  running.value = true;
+  result.value = undefined;
+  collectedRows.value = 0;
+  status.value = "登録情報を確認しています…";
+  let failure = "統計情報の収集を始められませんでした。";
+  try {
+    await navigator.locks.request(DIRECTORY, { ifAvailable: true }, async (lock) => {
+      if (lock === null) {
+        status.value = "別のタブで操作中です。操作が終わってからもう一度お試しください。";
+        return;
+      }
+      if (
+        (localStorage.getItem(REGISTRATION) ?? undefined) !== saved ||
+        (localStorage.getItem(BACKUP) ?? undefined) !== savedBackup
+      ) {
+        refreshRegistration();
+        return;
+      }
+      const selected = useBackup.value ? savedBackup : saved;
+      if (selected === undefined) {
+        return;
+      }
+      status.value = "登録したパスキーで本人確認をしてください。";
+      failure = useBackup.value
+        ? "復号に失敗しました。予備のパスキーと登録情報を確認してください。"
+        : "本人確認に失敗しました。登録したパスキーを使用してください。";
+      const withKey = useBackup.value ? withBackup : withPasskey;
+      await withKey(selected, async (key) => {
+        status.value = "WebRTC の統計情報を収集しています…";
+        const stopped = Promise.withResolvers<void>();
+        stopCollection = () => {
+          stopped.resolve();
+        };
+        let collection: Collection | undefined;
+        try {
+          collection = await startCollection(
+            key,
+            (rows) => {
+              collectedRows.value = rows;
+            },
+            (message) => {
+              status.value = message;
+            },
+          );
+          collecting.value = true;
+          await stopped.promise;
+        } finally {
+          collecting.value = false;
+          stopCollection = undefined;
+          await collection?.stop();
+        }
+        status.value = "収集を止めました。「保存済みのデータを集計」で確かめられます。";
+      });
+    });
+  } catch (error) {
+    if (error instanceof PrfUnavailableError) {
+      status.value = "このブラウザまたはパスキーは PRF に対応していません。";
+    } else if (error instanceof DOMException && error.name === "NotAllowedError") {
+      status.value = "操作がキャンセルされたか、パスキーの使用が許可されませんでした。";
+    } else {
+      status.value = failure;
+    }
+  } finally {
+    running.value = false;
+  }
+}
+
+/** 収集を止める。ストアを閉じてから収集の操作が終わる */
+function stopCollecting(): void {
+  stopCollection?.();
+}
+
 function SummaryRow({
   name,
   totals,
@@ -210,8 +286,8 @@ function SummaryRow({
       <th scope="row" class="py-2 text-left font-mono font-normal">
         {name}
       </th>
-      <td>{totals.count} 件</td>
-      <td class="font-semibold">{totals.totalMs} ms</td>
+      <td>{totals.rows} 行</td>
+      <td class="font-semibold">{totals.types} 種類</td>
     </tr>
   );
 }
@@ -219,7 +295,7 @@ function SummaryRow({
 function Summary({ data }: { readonly data: Results }): JSX.Element {
   return (
     <section class="rounded-lg border border-slate-200 bg-white p-4 shadow-sm">
-      <h2 class="font-semibold">Iceberg テーブルの集計結果</h2>
+      <h2 class="font-semibold">集計結果</h2>
       <p class="mt-2 text-sm text-slate-600">
         メタデータ v{data.version} / 暗号化 Parquet {data.fileCount} ファイル (
         {data.bytes.toLocaleString("ja-JP")} バイト)
@@ -229,14 +305,14 @@ function Summary({ data }: { readonly data: Results }): JSX.Element {
         であることを確認しました。
       </p>
       <table class="my-4 w-full text-right text-sm tabular-nums">
-        <caption class="sr-only">処理時間の集計</caption>
+        <caption class="sr-only">統計情報の集計</caption>
         <thead class="text-slate-600">
           <tr>
             <th scope="col" class="py-2 text-left">
               読み取り方法
             </th>
-            <th scope="col">件数</th>
-            <th scope="col">合計</th>
+            <th scope="col">行数</th>
+            <th scope="col">種類数</th>
           </tr>
         </thead>
         <tbody>
@@ -254,6 +330,19 @@ function Summary({ data }: { readonly data: Results }): JSX.Element {
         のメタデータをたどり、暗号化されたファイルを直接復号します。Ake
         で復号したコピーは渡しません。
       </p>
+      <h3 class="mt-4 text-sm font-semibold">鍵を登録しない場合</h3>
+      <p class="mt-2 text-sm text-slate-600">
+        暗号化されたファイルの値を使って集計すると、鍵を登録しない場合は次のエラーで止まります。
+      </p>
+      <pre class="mt-2 rounded bg-slate-100 p-3 text-sm whitespace-pre-wrap wrap-anywhere">
+        <code>{data.withoutKey.error === "" ? "失敗しませんでした" : data.withoutKey.error}</code>
+      </pre>
+      <p class="mt-2 text-sm text-slate-600">
+        <code>count(*)</code> は manifest の行数だけで答えられる場合があります。この実行では{" "}
+        {data.withoutKey.count === undefined
+          ? "答えられませんでした。"
+          : `鍵がなくても ${data.withoutKey.count} 行になりました。`}
+      </p>
     </section>
   );
 }
@@ -269,7 +358,7 @@ function EncryptionApp(): JSX.Element {
         <a class="text-sm text-sky-700 underline" href="../">
           WebRTC のサンプルに戻る
         </a>
-        <h1 class="mt-3 text-2xl font-bold">Parquet の暗号化を試す</h1>
+        <h1 class="mt-3 text-2xl font-bold">Ake で暗号化のサンプル</h1>
         <p class="mt-1 text-sm text-slate-600">
           WebAuthn の PRF 拡張で鍵を取得し、Ake で暗号化した Parquet を DuckDB-Wasm の Iceberg
           拡張で集計します。
@@ -282,41 +371,9 @@ function EncryptionApp(): JSX.Element {
           バイトの暗号鍵は操作のたびに取得し、平文では保存しません。
         </p>
         {registered ? (
-          <div class="flex flex-wrap items-center gap-x-4 gap-y-2 text-sm">
-            <span class="font-medium">
-              {registration.value === undefined ? BACKUP_NAME : PASSKEY_NAME} を登録済み
-            </span>
-            {backup.value === undefined ? (
-              <button
-                type="button"
-                class="rounded border border-sky-700 px-3 py-2 text-sky-800 disabled:opacity-50"
-                disabled={busy}
-                onClick={() => void run("backup")}
-              >
-                予備を登録
-              </button>
-            ) : (
-              <label class="flex items-center gap-2">
-                <input
-                  type="checkbox"
-                  checked={useBackup.value}
-                  disabled={busy || registration.value === undefined}
-                  onChange={(event) => {
-                    useBackup.value = event.currentTarget.checked;
-                  }}
-                />
-                予備のパスキーを使う
-              </label>
-            )}
-            <button
-              type="button"
-              class="rounded border border-red-300 px-3 py-2 text-red-800 hover:bg-red-50 disabled:opacity-50"
-              disabled={busy}
-              onClick={() => void run("reset")}
-            >
-              パスキーとデータを削除
-            </button>
-          </div>
+          <p class="text-sm font-medium">
+            {registration.value === undefined ? BACKUP_NAME : PASSKEY_NAME} を登録済み
+          </p>
         ) : (
           <button
             type="button"
@@ -327,44 +384,95 @@ function EncryptionApp(): JSX.Element {
             パスキーを登録
           </button>
         )}
-        <h2 class="mt-5 border-t border-slate-200 pt-4 font-semibold">2. イベントを追記して集計</h2>
+      </section>
+      <section class="rounded-lg border border-slate-200 bg-white p-4 shadow-sm">
+        <h2 class="font-semibold">2. WebRTC の統計情報を収集する</h2>
         <p class="my-2 text-sm text-slate-600">
-          1 回の追記で処理時間が {DURATIONS_MS.join(" ms、")} ms の 3
-          件を保存します。受け付けた時刻で 1 時間ごとに区切り、保持期間は既定の 30 日です。
+          「収集を始める」を押すと本人確認を行い、パスキーの鍵で暗号化したストアを開きます。ループバック接続の
+          WebRTC を作り、毎秒取得した統計情報を 1 統計 1 行として追記し続けます。
         </p>
         <div class="flex flex-wrap gap-2">
           <button
             type="button"
             class={primary}
-            disabled={busy || !registered}
-            onClick={() => void run("append")}
+            disabled={busy || !registered || collecting.value}
+            onClick={() => void startCollect()}
           >
-            3 件を追記して集計
+            収集を始める
           </button>
           <button
             type="button"
             class="rounded border border-sky-700 px-4 py-2 text-sm font-medium text-sky-800 hover:bg-sky-50 disabled:opacity-50"
-            disabled={busy || !registered}
-            onClick={() => void run("read")}
+            disabled={!collecting.value}
+            onClick={() => {
+              stopCollecting();
+            }}
           >
-            保存済みのデータを集計
+            収集を止める
           </button>
         </div>
+        <p class="mt-3 text-sm">追加した行: {collectedRows.value.toLocaleString()}</p>
         <output class="mt-4 block rounded bg-sky-50 p-3 text-sm text-sky-950">
           {status.value}
         </output>
       </section>
+      <section class="rounded-lg border border-slate-200 bg-white p-4 shadow-sm">
+        <h2 class="font-semibold">3. 集計する</h2>
+        <p class="my-2 text-sm text-slate-600">
+          保存済みのデータを、Ake で復号した結果と DuckDB-Wasm の Iceberg 拡張 (
+          <code>iceberg_scan</code> と <code>read_parquet</code>) の 3
+          通りで集計し、行数と種類数が一致することを確かめます。
+        </p>
+        <button
+          type="button"
+          class={primary}
+          disabled={busy || !registered || collecting.value}
+          onClick={() => void run("read")}
+        >
+          保存済みのデータを集計
+        </button>
+      </section>
       {result.value !== undefined && <Summary data={result.value} />}
       <section class="rounded-lg border border-slate-200 bg-white p-4 text-sm shadow-sm">
-        <h2 class="font-semibold">ブラウザに残るデータ</h2>
-        <p class="mt-2 text-slate-600">
-          OPFS に保存する Parquet の全カラムと Footer を Web Crypto API で暗号化します。Iceberg
-          のメタデータは平文です。集計時には DuckDB の拡張をネットワークから取得します。
-        </p>
+        <h2 class="font-semibold">パスキーの管理</h2>
         {registered ? (
-          <p class="mt-2 text-slate-600">
-            紛失に備え、別の認証器に予備を登録できます。予備のパスキーで暗号化したデータ鍵をこのブラウザに保存します。使えるパスキーや登録情報がなくなると復号できません。「パスキーとデータを削除」で全データと登録情報を削除し、対応するブラウザでは予備を含めパスキーの削除も依頼します。端末での削除はこのページでは確認できません。
-          </p>
+          <>
+            <p class="my-2 text-slate-600">
+              紛失に備え、別の認証器に予備を登録できます。予備のパスキーで暗号化したデータ鍵をこのブラウザに保存します。使えるパスキーや登録情報がなくなると復号できません。
+            </p>
+            <div class="flex flex-wrap items-center gap-x-4 gap-y-2">
+              {backup.value === undefined ? (
+                <button
+                  type="button"
+                  class="rounded border border-sky-700 px-3 py-2 text-sky-800 disabled:opacity-50"
+                  disabled={busy}
+                  onClick={() => void run("backup")}
+                >
+                  予備を登録
+                </button>
+              ) : (
+                <label class="flex items-center gap-2">
+                  <input
+                    type="checkbox"
+                    checked={useBackup.value}
+                    disabled={busy || registration.value === undefined}
+                    onChange={(event) => {
+                      useBackup.value = event.currentTarget.checked;
+                    }}
+                  />
+                  予備のパスキーを使う
+                </label>
+              )}
+              <button
+                type="button"
+                class="rounded border border-red-300 px-3 py-2 text-red-800 hover:bg-red-50 disabled:opacity-50"
+                disabled={busy}
+                onClick={() => void run("reset")}
+              >
+                パスキーとデータを削除
+              </button>
+            </div>
+          </>
         ) : (
           <details class="mt-2">
             <summary class="cursor-pointer text-sky-800">パスキーやデータが残っている場合</summary>
@@ -382,6 +490,13 @@ function EncryptionApp(): JSX.Element {
             </button>
           </details>
         )}
+      </section>
+      <section class="rounded-lg border border-slate-200 bg-white p-4 text-sm shadow-sm">
+        <h2 class="font-semibold">ブラウザに残るデータ</h2>
+        <p class="mt-2 text-slate-600">
+          OPFS に保存する Parquet の全カラムと Footer を Web Crypto API で暗号化します。Iceberg
+          のメタデータは平文です。集計時には DuckDB の拡張をネットワークから取得します。
+        </p>
       </section>
     </main>
   );

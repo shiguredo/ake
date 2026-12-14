@@ -3,7 +3,7 @@
 // 状態は signal で持ち、画面は値を読むだけにする。
 
 import { signal } from "@preact/signals";
-import type { JsonSchema, JsonTable, SegmentInfo } from "@shiguredo/ake";
+import type { JsonTable, SegmentInfo } from "@shiguredo/ake";
 import { Store } from "@shiguredo/ake";
 
 import { runCompositePartitionDemo } from "./composite_partition.ts";
@@ -16,6 +16,7 @@ import { runNullPartitionDemo } from "./null_partition.ts";
 import type { NullPartitionRow } from "./null_partition.ts";
 import { runPartitionEvolutionDemo } from "./partition_evolution.ts";
 import type { PartitionEvolutionRow } from "./partition_evolution.ts";
+import { STATS_SCHEMA, STATS_TABLE, statsRowsOf } from "./stats.ts";
 import { runStringIdentityDemo } from "./string_identity.ts";
 import type { StringIdentityRow } from "./string_identity.ts";
 import { startLoopback } from "./webrtc.ts";
@@ -65,14 +66,11 @@ const CLEAR_CHANNEL = "ake-example:clear";
 /** 削除を知らせるメッセージ */
 const CLEAR_MESSAGE = "clear";
 
-/** 統計情報を入れるテーブルの名前 */
-const TABLE = "rtc_stats";
-
 /** SQL の中でテーブルを参照する名前 */
 export const VIEW = "stats";
 
 /** データがない間に画面へ出す iceberg_scan の例 */
-const EXAMPLE_SOURCE = `iceberg_scan('opfs://${DIRECTORY}/tables/${TABLE}')`;
+const EXAMPLE_SOURCE = `iceberg_scan('opfs://${DIRECTORY}/tables/${STATS_TABLE}')`;
 
 /** プリセットの目印を、画面表示用の iceberg_scan に置き換える */
 function displaySql(sql: string): string {
@@ -106,23 +104,6 @@ const CLEAR_TIMEOUT_MS = 10_000;
 
 /** ほかのタブがストアを閉じたかを確かめ直す間隔 (ミリ秒) */
 const CLEAR_RETRY_INTERVAL_MS = 50;
-
-/**
- * 統計情報を取り込むテーブルの定義
- *
- * getStats() が返す統計情報は、種類ごとに項目が違う。全体を VARIANT のカラムに入れ、
- * どの種類にも共通する項目だけを型付きのカラムにも写す。
- * `timestamp` は、小数つきのミリ秒である。
- */
-const SCHEMA: JsonSchema = {
-  columns: {
-    stats_time: { key: "timestamp", type: "timestampUnixMilliseconds" },
-    connection: { key: "connection", type: "string" },
-    type: { key: "type", type: "string" },
-    id: { key: "id", type: "string" },
-  },
-  payload: "payload",
-};
 
 /** あらかじめ用意した SQL */
 export const PRESETS: readonly { readonly label: string; readonly sql: string }[] = [
@@ -398,7 +379,7 @@ async function refreshSegments(): Promise<boolean> {
   const snapshot = await store.snapshot();
   try {
     const previous = segments.value;
-    const next = snapshot.segments.filter((segment) => segment.table === TABLE);
+    const next = snapshot.segments.filter((segment) => segment.table === STATS_TABLE);
     segments.value = next;
     return (
       next.length !== previous.length ||
@@ -475,7 +456,7 @@ async function queryCommitted(sql: string): Promise<void> {
   }
   const snapshot = await store.snapshot();
   try {
-    const result = await runQuery(snapshot, TABLE, VIEW, sql);
+    const result = await runQuery(snapshot, STATS_TABLE, VIEW, sql);
     queryResult.value = result;
     if (result !== undefined) {
       activeQuery.value = result.sql;
@@ -569,21 +550,14 @@ async function collect(): Promise<void> {
     return;
   }
   try {
-    for (const [connection, peer] of loopback.peers) {
-      const report = await peer.getStats();
-      // 取得を待つ間にストアが閉じられた場合は、閉じたストアのテーブルへ追加しない
-      if (table !== target) {
-        return;
-      }
-      // RTCStatsReport の値は型が付いていないため、unknown として受け取って確かめる
-      const entries: readonly unknown[] = [...report.values()];
-      for (const entry of entries) {
-        if (typeof entry === "object" && entry !== null) {
-          // 統計情報をそのまま JSON にする。どちらの接続のものかだけを足す
-          target.appendJson(JSON.stringify({ connection, ...entry }));
-          appendedRows.value += 1;
-        }
-      }
+    const rows = await statsRowsOf(loopback);
+    // 取得を待つ間にストアが閉じられた場合は、閉じたストアのテーブルへ追加しない
+    if (table !== target) {
+      return;
+    }
+    for (const row of rows) {
+      target.appendJson(row);
+      appendedRows.value += 1;
     }
     // 前の周期の失敗は、この周期で取得できた時点で解消している
     clearShownError("collect");
@@ -764,7 +738,7 @@ async function openStoreNow(): Promise<void> {
       );
     };
     // テーブルを取得できてから、開いたストアとして扱う
-    const openedTable = await opened.openJsonTable(TABLE, SCHEMA);
+    const openedTable = await opened.openJsonTable(STATS_TABLE, STATS_SCHEMA);
     store = opened;
     table = openedTable;
     storeStatus.value = "ready";
