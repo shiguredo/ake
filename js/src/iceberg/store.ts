@@ -3117,7 +3117,9 @@ export class IcebergStore {
       try {
         // 公開用の組み立ては暗号文の一覧で行う。走査で復号したファイルを、公開が終わるまで
         // 保持しないためである。行数はカタログの記録から決まる。
-        listing = await this.#store.snapshot();
+        // 共有ロックを 2 本取ると、待ち行列に排他の要求が入った時点で後から取れなくなるため、
+        // この一覧はリースを取らない
+        listing = await this.#store.snapshotWithoutLease();
         // エンジンの一覧には、過去版だけを参照するコンパクションの入力や未公開のファイルも
         // 含まれる。delete では現在の版のファイルだけを走査し、そのまま次の版に引き継ぐ。
         const currentPaths = dataPathsOf(record);
@@ -3159,6 +3161,16 @@ export class IcebergStore {
 
         // getFile は、その一覧を通して得たセグメントだけを受け付ける
         const listingSegments = listing.segments.filter(({ path }) => currentPaths.has(path));
+        // 2 つの一覧が食い違うと、新しい版からファイルが抜け落ちるため、パスの集合で確かめる
+        const scanPaths = new Set(tableSegments.map(({ path }) => path));
+        if (
+          listingSegments.length !== scanPaths.size ||
+          listingSegments.some(({ path }) => !scanPaths.has(path))
+        ) {
+          throw new Error(
+            `snapshot segments changed during delete: paths=${scanPaths.size}, listed=${listingSegments.length}`,
+          );
+        }
         const tableSnapshot: Snapshot = {
           segments: listingSegments,
           getFile: listing.getFile,

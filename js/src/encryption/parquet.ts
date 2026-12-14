@@ -1,4 +1,4 @@
-// Ake の Parquet ファイルを、全列で Footer 鍵を使う AES_GCM_V1 に変換する。
+// Ake の Parquet ファイルを、全カラムで Footer 鍵を使う AES_GCM_V1 に変換する。
 // 根拠: Apache Parquet Format の Encryption.md (4.2、4.4、5.3、5.4 節)。
 // 仕様の改訂により将来変更される可能性がある。
 //
@@ -25,7 +25,7 @@ interface PagePosition {
   readonly dictionary: boolean;
 }
 
-/** フッターの書き換えに使う、暗号化したページ 1 つ分の情報 */
+/** Footer の書き換えに使う、暗号化したページ 1 つ分の情報 */
 interface PageRecord extends PagePosition {
   /** 平文のファイル内でのページの開始位置 */
   readonly start: number;
@@ -116,7 +116,7 @@ function pageAad(id: Uint8Array, page: PagePosition, header: boolean): Uint8Arra
 /**
  * 平文のページ 1 つを、ヘッダーと本体に分けて暗号化する。
  *
- * 出力するバイト列と、フッターに書く圧縮後・圧縮前のサイズを返す。サイズには
+ * 出力するバイト列と、Footer に書く圧縮後・圧縮前のサイズを返す。サイズには
  * ヘッダーのモジュールも含むが、本体の暗号化で増えた分は含めない。
  */
 async function sealPage(
@@ -149,7 +149,7 @@ async function sealPage(
   };
 }
 
-/** 暗号化の情報、暗号化したフッター、その長さ、末尾の Magic を作る */
+/** 暗号化の情報、暗号化した Footer、その長さ、末尾の Magic を作る */
 async function sealFooter(
   key: CryptoKey,
   id: Uint8Array,
@@ -159,7 +159,7 @@ async function sealFooter(
   const module = new Uint8Array(footer.length + MODULE_OVERHEAD);
   const end = await sealInto(module, 0, key, Uint8Array.of(...id, 0), footer);
   check(end === module.length);
-  // 長さは、暗号化の情報の先頭から暗号化したフッターの終わりまでを指す
+  // 長さは、暗号化の情報の先頭から暗号化した Footer の終わりまでを指す
   const length = metadata.length + module.length;
   return { chunks: [metadata, module, join([lengthBytes(length), ENCRYPTED])], length };
 }
@@ -167,7 +167,7 @@ async function sealFooter(
 /**
  * 平文の Parquet を、書き込みの単位に分ける。
  *
- * 先頭の断片はファイルの Magic を含み、末尾の断片はフッターと末尾の長さ、Magic を含む。
+ * 先頭の断片はファイルの Magic を含み、末尾の断片は Footer と末尾の長さ、Magic を含む。
  * 断片は平文のビューであり、新しく確保しない。移行のように、ローグループ単位で
  * 書き込む必要がある経路で使う。
  */
@@ -176,7 +176,7 @@ export async function splitParquet(
 ): Promise<Uint8Array<ArrayBuffer>[]> {
   const trailer = plain.length - 8;
   const footerStart = footerOffset(plain, PLAIN);
-  // 実際のフッターを歩き、ローグループの先頭を平文の位置で受け取る
+  // 実際の Footer を歩き、ローグループの先頭を平文の位置で受け取る
   const starts: number[] = [];
   let group = -1;
   await rewriteFooter(plain.subarray(footerStart, trailer), footerStart, false, (page) => {
@@ -273,7 +273,7 @@ export class ParquetEncryptor {
   #plaintextBytes = 0;
   /** 出力した暗号文のバイト数 */
   #outputBytes = 0;
-  /** フッターの書き換えに使う、暗号化したページの情報 */
+  /** Footer の書き換えに使う、暗号化したページの情報 */
   readonly #pages: PageRecord[] = [];
   /** これまでに受け取ったローグループの数 */
   #groups = 0;
@@ -372,7 +372,7 @@ export class ParquetEncryptor {
     check(PLAIN.every((byte, index) => region[trailer + 4 + index] === byte));
     // 長さは直前の Footer のバイト数であり、Footer はこの領域の先頭から始まる
     check(lengthOf(region, trailer) === trailer);
-    // ページ領域の平文の終端が、書き換えたフッターの検算に使う出力位置になる
+    // ページ領域の平文の終端が、書き換えた Footer の検算に使う出力位置になる
     const pagesEnd = this.#plaintextBytes - region.length;
     let index = 0;
     const layout = await rewriteFooter(region.subarray(0, trailer), pagesEnd, false, (page) => {
