@@ -8,15 +8,7 @@ import { randomUUID } from "node:crypto";
 import { assert, test } from "vite-plus/test";
 
 import { S3ClientError, S3ObjectStore } from "../../src/remote/s3.ts";
-
-/** 環境変数を取り出す。設定されていなければ結合テストを実行できないため失敗する */
-function environmentOf(name: string): string {
-  const value = process.env[name];
-  if (value === undefined || value === "") {
-    throw new Error(`integration environment variable is missing: name=${name}`);
-  }
-  return value;
-}
+import { ensureBucket, environmentOf } from "./support.ts";
 
 /** 結合テストで使う S3 互換サービスの接続情報 */
 const ENDPOINT = environmentOf("AKE_REMOTE_S3_ENDPOINT");
@@ -24,6 +16,15 @@ const REGION = environmentOf("AKE_REMOTE_S3_REGION");
 const BUCKET = environmentOf("AKE_REMOTE_S3_BUCKET");
 const ACCESS_KEY_ID = environmentOf("AKE_REMOTE_S3_ACCESS_KEY_ID");
 const SECRET_ACCESS_KEY = environmentOf("AKE_REMOTE_S3_SECRET_ACCESS_KEY");
+
+/** テスト用のバケットを作るための接続情報 */
+const TEST_BUCKET = {
+  endpoint: ENDPOINT,
+  region: REGION,
+  bucket: BUCKET,
+  accessKeyId: ACCESS_KEY_ID,
+  secretAccessKey: SECRET_ACCESS_KEY,
+};
 
 /** 指定した認証情報で S3 クライアントを作る */
 function storeWith(accessKeyId: string, secretAccessKey: string): S3ObjectStore {
@@ -48,6 +49,7 @@ async function s3ErrorOf(operation: Promise<unknown>): Promise<S3ClientError> {
 }
 
 test("実サービスへ Uint8Array と Blob を PUT し、HEAD で大きさを確かめる", async () => {
+  await ensureBucket(TEST_BUCKET);
   const store = storeWith(ACCESS_KEY_ID, SECRET_ACCESS_KEY);
   const prefix = `integration/${randomUUID()}`;
   const bytes = new TextEncoder().encode("ake integration bytes");
@@ -70,12 +72,14 @@ test("実サービスへ Uint8Array と Blob を PUT し、HEAD で大きさを�
 });
 
 test("存在しないオブジェクトの HEAD は undefined になる", async () => {
+  await ensureBucket(TEST_BUCKET);
   const store = storeWith(ACCESS_KEY_ID, SECRET_ACCESS_KEY);
   const missingUri = `s3://${BUCKET}/integration/${randomUUID()}/missing.bin`;
   assert.isUndefined(await store.head(missingUri));
 });
 
 test("認証情報が正しくない PUT は S3ClientError になる", async () => {
+  await ensureBucket(TEST_BUCKET);
   const store = storeWith("ake-integration-wrong-access-key", "ake-integration-wrong-secret");
   const uri = `s3://${BUCKET}/integration/${randomUUID()}/denied.bin`;
   const error = await s3ErrorOf(store.put(uri, new Uint8Array([1])));

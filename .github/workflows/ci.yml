@@ -6,8 +6,8 @@
 #   ake の no_std ビルドと rustdoc の警告を検査する
 # - js-test ジョブ: @shiguredo/ake の単体テストと Property-Based Testing を実行し、配布用のビルドが
 #   通ることを確かめる
-# - remote-s3-integration ジョブ: S3 互換オブジェクトクライアントを、実際の S3 互換
-#   サービスに接続して検査する
+# - remote-integration ジョブ: kikyo-local の S3 互換 API を使って、S3 互換
+#   オブジェクトクライアントを検査する
 # - e2e ジョブ: Playwright の E2E テストを、ブラウザごとに分けて実行する
 #   - chrome: 開発サーバーのテストページと、配布用のビルドを取り込んで本番用にビルドした
 #     テストページを相手にする。ブラウザは Playwright の Chromium である
@@ -22,7 +22,7 @@
 # - runner:
 #   - Rust のビルドとブラウザを動かすジョブは ubuntu-26.04 を使う (ubuntu-slim には Rust がなく、
 #     1 vCPU ではビルドとブラウザのテストに足りない)
-#   - remote-s3-integration ジョブも ubuntu-26.04 を使う (コンテナーを起動するため、
+#   - remote-integration ジョブも ubuntu-26.04 を使う (コンテナーを起動するため、
 #     ubuntu-slim では足りない)
 # - Rust のツールチェーンは、rust-toolchain.toml の指定を rustup が読んで用意する
 # - Fuzzing は CI では実行しない (fuzz/ の lint だけを prek ジョブで行う)
@@ -120,8 +120,8 @@ jobs:
       - run: vp run build
       - run: vp test run
 
-  remote-s3-integration:
-    name: remote-s3-integration
+  remote-integration:
+    name: remote-integration
     runs-on: ubuntu-26.04
     timeout-minutes: 20
     defaults:
@@ -134,19 +134,18 @@ jobs:
           working-directory: js
           node-version: "24"
           cache: true
-      # S3 互換サービスは POSIX のディレクトリーをバケットとして公開する。
-      # warehouse バケットを先に作る
-      - name: 実サービス用の S3 バケットを用意する
-        run: mkdir -p tests/integration/s3-data/warehouse
+      # kikyo-local は S3 互換 API と Iceberg REST Catalog API を提供する。
+      # GHCR の latest は手動更新のため、検証したイメージの digest を固定する
       - name: 実サービスを起動する
         run: |
-          docker run --detach --name ake-remote-s3 \
+          docker run --detach --name ake-remote-kikyo \
             --publish 9000:9000 \
-            --volume "$PWD/tests/integration/s3-data:/data" \
-            --env ROOT_ACCESS_KEY=admin \
-            --env ROOT_SECRET_KEY=password \
-            versity/versitygw:v1.12.0 \
-            --port :9000 --iam-dir /tmp/iam posix --versioning-dir /tmp/versions /data
+            --tmpfs /data \
+            --env KIKYO_LOCAL_ACCESS_KEY=admin \
+            --env KIKYO_LOCAL_SECRET_KEY=admin \
+            --env KIKYO_LOCAL_DATA_DIR=/data \
+            --env KIKYO_LOCAL_ICEBERG_WAREHOUSE=warehouse \
+            ghcr.io/shiguredo/kikyo-local@sha256:e0cb92bddf3d41e0f325b55619a4d64d8380f50ec98a965c40f6d52a868e28ac
           for attempt in $(seq 1 60); do
             if curl -sS -o /dev/null http://127.0.0.1:9000/ 2>/dev/null; then
               echo "services are ready"
@@ -155,7 +154,7 @@ jobs:
             sleep 2
           done
           echo "services did not become ready"
-          docker logs ake-remote-s3 || true
+          docker logs ake-remote-kikyo || true
           exit 1
       - name: 結合テストを実行する
         run: vp test run --config vitest.integration.config.ts tests/integration/s3.test.ts
@@ -164,11 +163,11 @@ jobs:
           AKE_REMOTE_S3_REGION: us-east-1
           AKE_REMOTE_S3_BUCKET: warehouse
           AKE_REMOTE_S3_ACCESS_KEY_ID: admin
-          AKE_REMOTE_S3_SECRET_ACCESS_KEY: password
+          AKE_REMOTE_S3_SECRET_ACCESS_KEY: admin
       - name: 実サービスを片付ける
         if: always()
         run: |
-          docker rm --force ake-remote-s3 || true
+          docker rm --force ake-remote-kikyo || true
 
   e2e:
     name: e2e (${{ matrix.browser }})
