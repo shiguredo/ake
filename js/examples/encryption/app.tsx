@@ -443,7 +443,7 @@ function Summary({ data }: { readonly data: Results }): JSX.Element {
   const total = data.ake.reduce((sum, entry) => sum + entry.rows, 0);
   return (
     <section class="rounded-lg border border-slate-200 bg-white p-4 shadow-sm">
-      <h2 class="font-semibold">集計結果</h2>
+      <h2 class="mb-3 text-lg font-semibold">集計結果</h2>
       <p class="mt-2 text-sm text-slate-600">
         メタデータ v{data.version} / 暗号化 Parquet {data.fileCount} ファイル (
         {data.bytes.toLocaleString("ja-JP")} バイト)
@@ -538,7 +538,7 @@ function EncryptionApp(): JSX.Element {
   const primary =
     "rounded bg-ake-600 px-4 py-2 text-sm font-medium text-white hover:bg-ake-700 disabled:opacity-50";
   return (
-    <main class="mx-auto flex max-w-3xl flex-col gap-4 p-4">
+    <main class="mx-auto flex max-w-4xl flex-col gap-4 p-4">
       <header>
         <h1 class="text-2xl font-bold">Ake で暗号化のサンプル</h1>
         <p class="mt-1 text-sm text-slate-600">
@@ -551,7 +551,7 @@ function EncryptionApp(): JSX.Element {
       </header>
       <StatusMessage />
       <section class="rounded-lg border border-slate-200 bg-white p-4 shadow-sm">
-        <h2 class="font-semibold">1. パスキーを登録</h2>
+        <h2 class="mb-3 text-lg font-semibold">1. パスキーを登録</h2>
         <p class="my-2 text-sm text-slate-600">
           PRF 対応のブラウザと認証器が必要です。資格情報 ID とソルトだけをこのブラウザに保存します。
         </p>
@@ -571,7 +571,7 @@ function EncryptionApp(): JSX.Element {
         )}
       </section>
       <section class="rounded-lg border border-slate-200 bg-white p-4 shadow-sm">
-        <h2 class="font-semibold">2. パスキーを使って鍵を取得</h2>
+        <h2 class="mb-3 text-lg font-semibold">2. パスキーを使って鍵を取得</h2>
         <p class="my-2 text-sm text-slate-600">
           「鍵を取得する」を押すと、パスキーの秘密鍵に結びついた PRF の出力を 32
           バイトの鍵として取り出します。鍵でストアを開いて確かめ、ページを閉じるか「鍵を破棄する」まで保持します。
@@ -602,7 +602,7 @@ function EncryptionApp(): JSX.Element {
         )}
       </section>
       <section class="rounded-lg border border-slate-200 bg-white p-4 shadow-sm">
-        <h2 class="font-semibold">3. WebRTC の統計情報を収集する</h2>
+        <h2 class="mb-3 text-lg font-semibold">3. WebRTC の統計情報を収集する</h2>
         <p class="my-2 text-sm text-slate-600">
           取得した鍵で暗号化したストアへ、ループバック接続の WebRTC の統計情報を毎秒追記します。
         </p>
@@ -629,7 +629,7 @@ function EncryptionApp(): JSX.Element {
         <p class="mt-3 text-sm">追加した行: {collectedRows.value.toLocaleString()}</p>
       </section>
       <section class="rounded-lg border border-slate-200 bg-white p-4 shadow-sm">
-        <h2 class="font-semibold">4. 保存済みのデータ</h2>
+        <h2 class="mb-3 text-lg font-semibold">4. 保存済みのデータ</h2>
         <p class="my-2 text-sm text-slate-600">
           保存済みのファイルの一覧です。各行のボタンでダウンロードできます。
         </p>
@@ -712,7 +712,7 @@ function EncryptionApp(): JSX.Element {
         </div>
       </section>
       <section class="rounded-lg border border-slate-200 bg-white p-4 shadow-sm">
-        <h2 class="font-semibold">5. 集計する</h2>
+        <h2 class="mb-3 text-lg font-semibold">5. 集計する</h2>
         <p class="my-2 text-sm text-slate-600">
           Ake と DuckDB-Wasm の Iceberg 拡張 (<code>iceberg_scan</code> / <code>read_parquet</code>)
           の 3 通りで、種類ごとの行数を比べます。鍵が無いと失敗します。
@@ -723,7 +723,7 @@ function EncryptionApp(): JSX.Element {
       </section>
       {result.value !== undefined && <Summary data={result.value} />}
       <section class="rounded-lg border border-slate-200 bg-white p-4 text-sm shadow-sm">
-        <h2 class="font-semibold">パスキーの管理</h2>
+        <h2 class="mb-3 text-lg font-semibold">パスキーの管理</h2>
         {registered ? (
           <>
             <p class="my-2 text-slate-600">
@@ -781,7 +781,7 @@ function EncryptionApp(): JSX.Element {
         )}
       </section>
       <section class="rounded-lg border border-slate-200 bg-white p-4 text-sm shadow-sm">
-        <h2 class="font-semibold">ブラウザに残るデータ</h2>
+        <h2 class="mb-3 text-lg font-semibold">ブラウザに残るデータ</h2>
         <p class="mt-2 text-slate-600">
           Parquet の全カラムと Footer を暗号化して OPFS に保存します。Iceberg
           のメタデータは平文です。
