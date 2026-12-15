@@ -97,6 +97,12 @@ type Action =
   | "clear"
   | "reset";
 
+/** 操作が完了したときに表示するメッセージ */
+interface Completion {
+  readonly message: string;
+  readonly error: boolean;
+}
+
 /**
  * 本人確認を済ませた鍵で処理する。まだ本人確認をしていなければ、ここでパスキーの
  * 本人確認を行い、得た鍵をページを閉じるまで使い回す。
@@ -177,10 +183,16 @@ async function run(action: Action, path?: string): Promise<void> {
   }
   showStatus("登録情報を確認しています…");
   let failure = "登録情報の確認に失敗しました。ブラウザのサイトデータの設定を確認してください。";
+  // 完了のメッセージは、操作を受け付ける状態に戻してから表示する。
+  // 先に表示すると、完了と書いてあるのにボタンが押せない状態が見えてしまう。
+  let completion: Completion | undefined;
+  const complete = (message: string, error = false): void => {
+    completion = { message, error };
+  };
   try {
     await navigator.locks.request(DIRECTORY, { ifAvailable: true }, async (lock) => {
       if (lock === null) {
-        showStatus("別のタブで操作中です。操作が終わってからもう一度お試しください。");
+        complete("別のタブで操作中です。操作が終わってからもう一度お試しください。");
         return;
       }
       if (
@@ -198,7 +210,7 @@ async function run(action: Action, path?: string): Promise<void> {
         unlocked.value = false;
         await refreshStored();
         if (credentials.length === 0) {
-          showStatus("このサンプルの保存データを削除しました。");
+          complete("このサンプルの保存データを削除しました。");
           return;
         }
         localStorage.removeItem(REGISTRATION);
@@ -207,7 +219,7 @@ async function run(action: Action, path?: string): Promise<void> {
         const requested = await Promise.all(
           credentials.map((item) => requestPasskeyDeletion(item)),
         );
-        showStatus(
+        complete(
           requested.every(Boolean)
             ? `データと登録情報を削除し、パスキーの削除を依頼しました。${MANUAL_REMOVAL}`
             : `データと登録情報を削除しました。パスキーの削除は依頼できませんでした。${MANUAL_REMOVAL}`,
@@ -240,13 +252,14 @@ async function run(action: Action, path?: string): Promise<void> {
         } catch {
           // 登録情報を保存できないと、後からこのパスキーを指定して削除を依頼できない。
           await requestPasskeyDeletion(created);
-          showError(
+          complete(
             `登録情報を保存できませんでした。${action === "backup" ? REMOVE_BACKUP : MANUAL_REMOVAL}`,
+            true,
           );
           return;
         }
         refreshRegistration();
-        showStatus(
+        complete(
           action === "register"
             ? "パスキーを登録しました。次は「鍵を取得する」を押してください。"
             : "予備を登録しました。「予備のパスキーを使う」を選ぶと、予備で収集や集計ができます。",
@@ -261,14 +274,14 @@ async function run(action: Action, path?: string): Promise<void> {
         const name = encryptedDownloadName(path);
         showStatus(`「${name}」をダウンロードしています…`);
         await downloadEncryptedFile(path);
-        showStatus(`「${name}」をダウンロードしました。`);
+        complete(`「${name}」をダウンロードしました。`);
         return;
       }
       if (action === "clear") {
         // 保存したデータだけを削除する。パスキーの登録情報は残す
         await Store.destroy(DIRECTORY);
         await refreshStored();
-        showStatus("保存したデータをすべて削除しました。パスキーの登録情報は残っています。");
+        complete("保存したデータをすべて削除しました。パスキーの登録情報は残っています。");
         return;
       }
       if (action === "read" && !unlocked.value) {
@@ -276,9 +289,9 @@ async function run(action: Action, path?: string): Promise<void> {
         showStatus("鍵を使わずに集計しようとしています…");
         const message = await aggregateWithoutKey();
         if (message === undefined) {
-          showStatus("保存済みのデータはありません。先に鍵を取得して収集してください。");
+          complete("保存済みのデータはありません。先に鍵を取得して収集してください。");
         } else {
-          showError(`鍵がないため集計できません: ${message}`);
+          complete(`鍵がないため集計できません: ${message}`, true);
         }
         return;
       }
@@ -297,7 +310,7 @@ async function run(action: Action, path?: string): Promise<void> {
         await withKey(useBackup.value ? "backup" : "passkey", selected, async (key) => {
           showStatus(`「${name}」をダウンロードしています…`);
           await downloadDecryptedFile(key, path);
-          showStatus(`「${name}」をダウンロードしました。`);
+          complete(`「${name}」をダウンロードしました。`);
         });
         return;
       }
@@ -308,8 +321,8 @@ async function run(action: Action, path?: string): Promise<void> {
           const store = await openEventStore(key);
           await store.close();
         });
-        showStatus("鍵を取得しました。「収集を始める」で暗号化して保存できます。");
         await refreshStored();
+        complete("鍵を取得しました。「収集を始める」で暗号化して保存できます。");
         return;
       }
       result.value = await withKey(useBackup.value ? "backup" : "passkey", selected, (key) => {
@@ -318,29 +331,34 @@ async function run(action: Action, path?: string): Promise<void> {
           "集計に失敗しました。パスキーと、Iceberg 拡張を取得できるネットワーク環境を確認してください。";
         return runAggregate(key);
       });
-      showStatus(
+      await refreshStored();
+      complete(
         result.value === undefined
           ? "保存済みのデータはありません。「収集を始める」で統計情報を追加できます。"
           : "集計が完了しました。3 通りの結果が一致しました。",
       );
-      await refreshStored();
     });
   } catch (error) {
+    let message: string;
     if (error instanceof PrfUnavailableError) {
-      const message =
+      const prfMessage =
         "このブラウザまたはパスキーは PRF に対応していません。データは書き込みません。";
-      showError(action === "register" ? message + MANUAL_REMOVAL : message);
+      message = action === "register" ? prfMessage + MANUAL_REMOVAL : prfMessage;
     } else if (error instanceof DOMException && error.name === "NotAllowedError") {
-      showError("操作がキャンセルされたか、パスキーの使用が許可されませんでした。");
+      message = "操作がキャンセルされたか、パスキーの使用が許可されませんでした。";
     } else {
       // 失敗の理由がコンソールにしか出ないと分からないため、例外の内容も画面に出す
-      showError(`${failure} (${errorTextOf(error)})`);
+      message = `${failure} (${errorTextOf(error)})`;
     }
     if (action === "backup") {
-      showStatus(`${status.value}${REMOVE_BACKUP}`, statusError.value);
+      message += REMOVE_BACKUP;
     }
+    complete(message, true);
   } finally {
     running.value = false;
+    if (completion !== undefined) {
+      showStatus(completion.message, completion.error);
+    }
   }
 }
 
@@ -360,10 +378,15 @@ async function startCollect(): Promise<void> {
   collectedRows.value = 0;
   showStatus("登録情報を確認しています…");
   let failure = "統計情報の収集を始められませんでした。";
+  // 完了のメッセージは、操作を受け付ける状態に戻してから表示する。
+  let completion: Completion | undefined;
+  const complete = (message: string, error = false): void => {
+    completion = { message, error };
+  };
   try {
     await navigator.locks.request(DIRECTORY, { ifAvailable: true }, async (lock) => {
       if (lock === null) {
-        showStatus("別のタブで操作中です。操作が終わってからもう一度お試しください。");
+        complete("別のタブで操作中です。操作が終わってからもう一度お試しください。");
         return;
       }
       if (
@@ -417,20 +440,23 @@ async function startCollect(): Promise<void> {
           stopCollection = undefined;
           await collection?.stop();
         }
-        showStatus("収集を止めました。「保存済みのデータを集計」で確かめられます。");
         await refreshStored();
+        complete("収集を止めました。「保存済みのデータを集計」で確かめられます。");
       });
     });
   } catch (error) {
     if (error instanceof PrfUnavailableError) {
-      showError("このブラウザまたはパスキーは PRF に対応していません。");
+      complete("このブラウザまたはパスキーは PRF に対応していません。", true);
     } else if (error instanceof DOMException && error.name === "NotAllowedError") {
-      showError("操作がキャンセルされたか、パスキーの使用が許可されませんでした。");
+      complete("操作がキャンセルされたか、パスキーの使用が許可されませんでした。", true);
     } else {
-      showError(`${failure} (${errorTextOf(error)})`);
+      complete(`${failure} (${errorTextOf(error)})`, true);
     }
   } finally {
     running.value = false;
+    if (completion !== undefined) {
+      showStatus(completion.message, completion.error);
+    }
   }
 }
 
