@@ -7,7 +7,7 @@ import { randomUUID } from "node:crypto";
 
 import { assert, test } from "vite-plus/test";
 
-import { S3ClientError, S3ObjectStore } from "../../src/remote/s3.ts";
+import { S3ClientError, S3ObjectClient } from "../../src/remote/s3.ts";
 import { ensureBucket, environmentOf } from "./support.ts";
 
 /** 結合テストで使う S3 互換サービスの接続情報 */
@@ -27,8 +27,8 @@ const TEST_BUCKET = {
 };
 
 /** 指定した認証情報で S3 クライアントを作る */
-function storeWith(accessKeyId: string, secretAccessKey: string): S3ObjectStore {
-  return new S3ObjectStore({
+function storeWith(accessKeyId: string, secretAccessKey: string): S3ObjectClient {
+  return new S3ObjectClient({
     endpoint: ENDPOINT,
     region: REGION,
     credentials: { accessKeyId, secretAccessKey },

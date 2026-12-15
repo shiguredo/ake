@@ -3,7 +3,7 @@
 
 import { assert, test } from "vite-plus/test";
 
-import { parseS3Uri, S3ObjectStore, s3ObjectUrlOf } from "../src/remote/s3.ts";
+import { parseS3Uri, S3ObjectClient, s3ObjectUrlOf } from "../src/remote/s3.ts";
 
 test("s3:// のロケーションからバケットとキーを取り出す", () => {
   assert.deepEqual(parseS3Uri("s3://bucket/prefix/file.parquet"), {
@@ -70,7 +70,7 @@ test("キーのパーセント文字を二重に解釈しない", () => {
 
 test("http と https 以外のエンドポイントを拒否する", () => {
   assert.throws(() => {
-    const store = new S3ObjectStore({
+    const store = new S3ObjectClient({
       endpoint: "ftp://s3.example.com",
       region: "us-east-1",
       credentials: {

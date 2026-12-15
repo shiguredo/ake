@@ -61,7 +61,7 @@ export interface S3HeadOptions {
 export type S3Addressing = "path" | "virtual";
 
 /** S3 互換オブジェクトストレージの接続設定 */
-export interface S3ObjectStoreOptions {
+export interface S3ObjectClientOptions {
   /** エンドポイントの URL。例: https://s3.example.com */
   readonly endpoint: string;
   /** SigV4 のリージョン */
@@ -184,7 +184,7 @@ async function errorOfResponse(response: Response, method: string): Promise<S3Cl
 }
 
 /** S3 互換オブジェクトストレージのクライアント */
-export class S3ObjectStore {
+export class S3ObjectClient {
   readonly #endpoint: URL;
   readonly #region: string;
   readonly #credentials: S3CredentialsProvider;
@@ -192,7 +192,7 @@ export class S3ObjectStore {
   readonly #fetch: FetchLike;
   readonly #now: () => Date;
 
-  constructor(options: S3ObjectStoreOptions) {
+  constructor(options: S3ObjectClientOptions) {
     const endpoint = new URL(options.endpoint);
     if (endpoint.protocol !== "http:" && endpoint.protocol !== "https:") {
       throw new TypeError(`unsupported S3 endpoint protocol: protocol=${endpoint.protocol}`);
