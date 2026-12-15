@@ -43,6 +43,7 @@
     "fmt": "vp fmt --write .",
     "typecheck": "tsc --noEmit && tsc --noEmit -p tests && tsc --noEmit -p e2e-tests && tsc --noEmit -p benchmarks && tsc --noEmit -p examples && tsc --noEmit -p examples-tests",
     "test": "vp test run",
+    "integration-test": "vp test run --config vitest.integration.config.ts",
     "e2e-test": "vp run build && vp exec playwright test",
     "bench": "vp exec playwright test --config playwright.bench.config.ts"
   },

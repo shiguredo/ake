@@ -14,6 +14,9 @@ README.md
 test-results/
 playwright-report/
 
+# 実サービス結合テストが使う S3 のローカルデータ
+tests/integration/s3-data/
+
 # pnpm のローカルストア
 .pnpm-store/
 

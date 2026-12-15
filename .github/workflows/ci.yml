@@ -6,6 +6,8 @@
 #   ake の no_std ビルドと rustdoc の警告を検査する
 # - js-test ジョブ: @shiguredo/ake の単体テストと Property-Based Testing を実行し、配布用のビルドが
 #   通ることを確かめる
+# - remote-s3-integration ジョブ: S3 互換オブジェクトクライアントを、実際の S3 互換
+#   サービスに接続して検査する
 # - e2e ジョブ: Playwright の E2E テストを、ブラウザごとに分けて実行する
 #   - chrome: 開発サーバーのテストページと、配布用のビルドを取り込んで本番用にビルドした
 #     テストページを相手にする。ブラウザは Playwright の Chromium である
@@ -20,6 +22,8 @@
 # - runner:
 #   - Rust のビルドとブラウザを動かすジョブは ubuntu-26.04 を使う (ubuntu-slim には Rust がなく、
 #     1 vCPU ではビルドとブラウザのテストに足りない)
+#   - remote-s3-integration ジョブも ubuntu-26.04 を使う (コンテナーを起動するため、
+#     ubuntu-slim では足りない)
 # - Rust のツールチェーンは、rust-toolchain.toml の指定を rustup が読んで用意する
 # - Fuzzing は CI では実行しない (fuzz/ の lint だけを prek ジョブで行う)
 
@@ -115,6 +119,56 @@ jobs:
       # vp run build は、その生成に続けて配布用のビルドを行う
       - run: vp run build
       - run: vp test run
+
+  remote-s3-integration:
+    name: remote-s3-integration
+    runs-on: ubuntu-26.04
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: js
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: voidzero-dev/setup-vp@12ac3887d08942687c0a9b09c59b320aacd7bf11 # v1.22.1
+        with:
+          working-directory: js
+          node-version: "24"
+          cache: true
+      # S3 互換サービスは POSIX のディレクトリーをバケットとして公開する。
+      # warehouse バケットを先に作る
+      - name: 実サービス用の S3 バケットを用意する
+        run: mkdir -p tests/integration/s3-data/warehouse
+      - name: 実サービスを起動する
+        run: |
+          docker run --detach --name ake-remote-s3 \
+            --publish 9000:9000 \
+            --volume "$PWD/tests/integration/s3-data:/data" \
+            --env ROOT_ACCESS_KEY=admin \
+            --env ROOT_SECRET_KEY=password \
+            versity/versitygw:v1.12.0 \
+            --port :9000 --iam-dir /tmp/iam posix --versioning-dir /tmp/versions /data
+          for attempt in $(seq 1 60); do
+            if curl -sS -o /dev/null http://127.0.0.1:9000/ 2>/dev/null; then
+              echo "services are ready"
+              exit 0
+            fi
+            sleep 2
+          done
+          echo "services did not become ready"
+          docker logs ake-remote-s3 || true
+          exit 1
+      - name: 結合テストを実行する
+        run: vp test run --config vitest.integration.config.ts tests/integration/s3.test.ts
+        env:
+          AKE_REMOTE_S3_ENDPOINT: http://127.0.0.1:9000
+          AKE_REMOTE_S3_REGION: us-east-1
+          AKE_REMOTE_S3_BUCKET: warehouse
+          AKE_REMOTE_S3_ACCESS_KEY_ID: admin
+          AKE_REMOTE_S3_SECRET_ACCESS_KEY: password
+      - name: 実サービスを片付ける
+        if: always()
+        run: |
+          docker rm --force ake-remote-s3 || true
 
   e2e:
     name: e2e (${{ matrix.browser }})
