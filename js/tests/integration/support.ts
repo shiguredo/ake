@@ -61,3 +61,68 @@ export async function ensureBucket(bucket: IntegrationBucket): Promise<void> {
     );
   }
 }
+
+/** XML の文字列をエスケープする */
+function xmlEscape(value: string): string {
+  return value
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replaceAll('"', "&quot;")
+    .replaceAll("'", "&apos;");
+}
+
+/**
+ * テスト用のバケットにブラウザからの S3 リクエストを許可する CORS を設定する
+ *
+ * kikyo-local はバケットごとの CORS 設定を参照して、プリフライトと応答の CORS
+ * ヘッダーを決める。ブラウザのテストページと同じオリジンだけを許可する。
+ */
+export async function configureBucketCors(
+  bucket: IntegrationBucket,
+  origin: string,
+): Promise<void> {
+  const body = `<?xml version="1.0" encoding="UTF-8"?>
+<CORSConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
+  <CORSRule>
+    <AllowedOrigin>${xmlEscape(origin)}</AllowedOrigin>
+    <AllowedMethod>PUT</AllowedMethod>
+    <AllowedMethod>HEAD</AllowedMethod>
+    <AllowedHeader>authorization</AllowedHeader>
+    <AllowedHeader>content-type</AllowedHeader>
+    <AllowedHeader>x-amz-content-sha256</AllowedHeader>
+    <AllowedHeader>x-amz-date</AllowedHeader>
+    <AllowedHeader>x-amz-security-token</AllowedHeader>
+    <ExposeHeader>ETag</ExposeHeader>
+    <MaxAgeSeconds>600</MaxAgeSeconds>
+  </CORSRule>
+</CORSConfiguration>`;
+  const payloadHash = await sha256Hex(body);
+  const url = `${bucket.endpoint.replace(/\/+$/u, "")}/${encodeURIComponent(bucket.bucket)}?cors`;
+  const headers = {
+    "content-type": "application/xml",
+    "x-amz-content-sha256": payloadHash,
+  };
+  const signed = await signAwsRequest({
+    method: "PUT",
+    url,
+    headers,
+    payloadHash,
+    region: bucket.region,
+    service: "s3",
+    credentials: {
+      accessKeyId: bucket.accessKeyId,
+      secretAccessKey: bucket.secretAccessKey,
+    },
+  });
+  const response = await fetch(url, {
+    method: "PUT",
+    headers: { ...headers, ...signed },
+    body,
+  });
+  if (!response.ok) {
+    throw new Error(
+      `failed to configure bucket CORS: status=${response.status}, body=${await response.text()}`,
+    );
+  }
+}

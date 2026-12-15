@@ -23,6 +23,9 @@ const productionBaseURL = `http://localhost:${productionPort}`;
 export default defineConfig({
   testDir: "e2e-tests",
   testMatch: /.*\.spec\.ts$/u,
+  // kikyo-local を相手にするブラウザの結合テストは、remote-integration ジョブで
+  // playwright.remote.config.ts を使って実行する
+  testIgnore: /remote\.spec\.ts$/u,
   // OPFS と Web Locks はブラウザのコンテキストごとに独立しているため、並列に実行できる
   fullyParallel: true,
   forbidOnly: true,

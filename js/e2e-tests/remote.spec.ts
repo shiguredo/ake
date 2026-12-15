@@ -1,0 +1,113 @@
+// S3 クライアントと Iceberg REST Catalog クライアントを、実際のブラウザから
+// kikyo-local に接続して確かめる。
+//
+// Node.js の結合テストでは確認できない CORS のプリフライト、ブラウザの fetch、
+// Web Crypto を通る経路を確認する。REST は新規にテーブルを作る経路と、既存の
+// テーブルを読み込んで更新する経路の両方を確認する。
+
+import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
+
+import { test } from "@playwright/test";
+import type { Page } from "@playwright/test";
+
+import { bearerAuth } from "../src/remote/auth.ts";
+import { RestCatalogClient } from "../src/remote/rest_catalog.ts";
+import { environmentOf } from "../tests/integration/support.ts";
+
+/** 結合テストで使う S3 互換サービスの接続情報 */
+const S3_ENDPOINT = environmentOf("AKE_REMOTE_S3_ENDPOINT");
+const S3_REGION = environmentOf("AKE_REMOTE_S3_REGION");
+const S3_BUCKET = environmentOf("AKE_REMOTE_S3_BUCKET");
+const S3_ACCESS_KEY_ID = environmentOf("AKE_REMOTE_S3_ACCESS_KEY_ID");
+const S3_SECRET_ACCESS_KEY = environmentOf("AKE_REMOTE_S3_SECRET_ACCESS_KEY");
+
+/** 結合テストで使うカタログの接続情報 */
+const REST_URI = environmentOf("AKE_REMOTE_REST_URI");
+const REST_WAREHOUSE = environmentOf("AKE_REMOTE_REST_WAREHOUSE");
+const REST_TOKEN = environmentOf("AKE_REMOTE_REST_TOKEN");
+
+/** テストページを開き、リモートテスト用の API が公開されるのを待つ */
+async function openRemotePage(page: Page): Promise<void> {
+  await page.goto("/remote.html");
+  await page.waitForFunction(() => "remoteAkeTest" in window);
+}
+
+/** 既存テーブルの更新テスト用に、名前空間とテーブルを用意する */
+async function seedExistingTable(namespace: readonly string[]) {
+  const catalog = await RestCatalogClient.connect({
+    uri: REST_URI,
+    warehouse: REST_WAREHOUSE,
+    auth: bearerAuth(REST_TOKEN),
+  });
+  await catalog.createNamespace(namespace, { owner: "ake" });
+  const created = await catalog.createTable(namespace, {
+    name: "events",
+    schema: {
+      type: "struct",
+      fields: [{ id: 1, name: "id", required: true, type: "long" }],
+    },
+    properties: { owner: "ake" },
+  });
+  return { catalog, tableUuid: created.metadata.tableUuid };
+}
+
+test("ブラウザから S3 互換オブジェクトを PUT して HEAD できる", async ({ page }) => {
+  await openRemotePage(page);
+  const text = "ake browser s3";
+  const key = `browser/${randomUUID()}/object.bin`;
+  const uri = `s3://${S3_BUCKET}/${key}`;
+  const result = await page.evaluate(
+    (input) => window.remoteAkeTest.s3PutAndHead(input.config, input.uri, input.text),
+    {
+      config: {
+        endpoint: S3_ENDPOINT,
+        region: S3_REGION,
+        accessKeyId: S3_ACCESS_KEY_ID,
+        secretAccessKey: S3_SECRET_ACCESS_KEY,
+      },
+      uri,
+      text,
+    },
+  );
+  assert.equal(result.bytesSize, String(text.length));
+  assert.equal(result.blobSize, String(text.length));
+});
+
+test("ブラウザから Iceberg REST Catalog の名前空間とテーブルを操作できる", async ({ page }) => {
+  await openRemotePage(page);
+  const namespace = [`browser_${randomUUID().replaceAll("-", "")}`];
+  const result = await page.evaluate((config) => window.remoteAkeTest.restRoundTrip(config), {
+    uri: REST_URI,
+    warehouse: REST_WAREHOUSE,
+    token: REST_TOKEN,
+    namespace,
+    table: "events",
+  });
+  assert.equal(result.namespaceExisted, false);
+  assert.equal(result.namespaceExistsAfter, true);
+  assert.match(result.tableUuid, /^[0-9a-f-]{36}$/iu);
+  assert.equal(result.property, "ok");
+});
+
+test("ブラウザから既存の Iceberg テーブルを読み込んで更新できる", async ({ page }) => {
+  const namespace = [`browser_existing_${randomUUID().replaceAll("-", "")}`];
+  const seeded = await seedExistingTable(namespace);
+  await openRemotePage(page);
+  // 既存テーブルの更新と、Idempotency-Key を含むプリフライトの CORS を確認する
+  const result = await page.evaluate((config) => window.remoteAkeTest.restUpdateExisting(config), {
+    uri: REST_URI,
+    warehouse: REST_WAREHOUSE,
+    token: REST_TOKEN,
+    namespace,
+    table: "events",
+    idempotencyKey: randomUUID(),
+  });
+  assert.equal(result.tableUuid, seeded.tableUuid);
+  assert.equal(result.property, "ok");
+
+  // ブラウザの更新がカタログに保存されたことを、Node.js 側から読み直して確かめる
+  const loaded = await seeded.catalog.loadTable(namespace, "events");
+  assert.equal(loaded.metadata.tableUuid, seeded.tableUuid);
+  assert.equal(loaded.metadata.properties["ake.browser.existing"], "ok");
+});

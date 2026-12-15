@@ -7,7 +7,7 @@
 # - js-test ジョブ: @shiguredo/ake の単体テストと Property-Based Testing を実行し、配布用のビルドが
 #   通ることを確かめる
 # - remote-integration ジョブ: kikyo-local の S3 互換 API と Iceberg REST Catalog API を
-#   使って、S3 と REST Catalog のクライアントを検査する
+#   使って、S3 と REST Catalog のクライアントを Node.js とブラウザで検査する
 # - e2e ジョブ: Playwright の E2E テストを、ブラウザごとに分けて実行する
 #   - chrome: 開発サーバーのテストページと、配布用のビルドを取り込んで本番用にビルドした
 #     テストページを相手にする。ブラウザは Playwright の Chromium である
@@ -127,6 +127,15 @@ jobs:
     defaults:
       run:
         working-directory: js
+    env:
+      AKE_REMOTE_S3_ENDPOINT: http://127.0.0.1:9000
+      AKE_REMOTE_S3_REGION: us-east-1
+      AKE_REMOTE_S3_BUCKET: warehouse
+      AKE_REMOTE_S3_ACCESS_KEY_ID: admin
+      AKE_REMOTE_S3_SECRET_ACCESS_KEY: admin
+      AKE_REMOTE_REST_URI: http://127.0.0.1:9000/iceberg
+      AKE_REMOTE_REST_WAREHOUSE: s3://warehouse/
+      AKE_REMOTE_REST_TOKEN: admin
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: voidzero-dev/setup-vp@12ac3887d08942687c0a9b09c59b320aacd7bf11 # v1.22.1
@@ -145,7 +154,7 @@ jobs:
             --env KIKYO_LOCAL_SECRET_KEY=admin \
             --env KIKYO_LOCAL_DATA_DIR=/data \
             --env KIKYO_LOCAL_ICEBERG_WAREHOUSE=warehouse \
-            ghcr.io/shiguredo/kikyo-local@sha256:e0cb92bddf3d41e0f325b55619a4d64d8380f50ec98a965c40f6d52a868e28ac
+            ghcr.io/shiguredo/kikyo-local@sha256:c8970cbfdbaf6da6b84a1c05428e5d48cb4d4ac13ef4086e63edd772ce0189c3
           for attempt in $(seq 1 60); do
             if curl -sS -o /dev/null http://127.0.0.1:9000/ 2>/dev/null; then
               echo "services are ready"
@@ -158,15 +167,10 @@ jobs:
           exit 1
       - name: 結合テストを実行する
         run: vp test run --config vitest.integration.config.ts tests/integration/s3.test.ts tests/integration/rest_catalog.test.ts
-        env:
-          AKE_REMOTE_S3_ENDPOINT: http://127.0.0.1:9000
-          AKE_REMOTE_S3_REGION: us-east-1
-          AKE_REMOTE_S3_BUCKET: warehouse
-          AKE_REMOTE_S3_ACCESS_KEY_ID: admin
-          AKE_REMOTE_S3_SECRET_ACCESS_KEY: admin
-          AKE_REMOTE_REST_URI: http://127.0.0.1:9000/iceberg
-          AKE_REMOTE_REST_WAREHOUSE: s3://warehouse/
-          AKE_REMOTE_REST_TOKEN: admin
+      - name: Playwright のブラウザを用意する
+        run: vp exec playwright install --with-deps chromium webkit
+      - name: ブラウザの結合テストを実行する
+        run: vp exec playwright test --config playwright.remote.config.ts
       - name: 実サービスを片付ける
         if: always()
         run: |
