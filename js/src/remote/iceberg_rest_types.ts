@@ -10,11 +10,11 @@
 
 import type { JsonObject, JsonValue } from "./json.ts";
 
-/** 応答の形が REST Catalog の型と合わないことを表す例外 */
-export class RestCatalogProtocolError extends Error {
+/** 応答の形が Iceberg REST Catalog の型と合わないことを表す例外 */
+export class IcebergRestProtocolError extends Error {
   constructor(message: string) {
     super(message);
-    this.name = "RestCatalogProtocolError";
+    this.name = "IcebergRestProtocolError";
   }
 }
 
@@ -51,7 +51,7 @@ export interface LoadTableResult {
 }
 
 /** updateTable の結果 */
-export interface CommitTableResult {
+export interface CommitTableResponse {
   /** 新しい metadata.json の場所 */
   readonly metadataLocation: string;
   /** 更新後のテーブルの metadata */
@@ -242,7 +242,7 @@ export type TableUpdate =
   | UpgradeFormatVersionUpdate;
 
 /** assert-table-uuid の requirement */
-export interface AssertTableUuid {
+export interface AssertTableUUID {
   readonly type: "assert-table-uuid";
   readonly uuid: string;
 }
@@ -268,13 +268,13 @@ export interface AssertDefaultSpecId {
 
 /** updateTable で送る requirement */
 export type TableRequirement =
-  | AssertTableUuid
+  | AssertTableUUID
   | AssertRefSnapshotId
   | AssertCurrentSchemaId
   | AssertDefaultSpecId;
 
 /** updateTable の要求 */
-export interface UpdateTableRequest {
+export interface CommitTableRequest {
   /** 満たしていなければコミットを拒否する条件 */
   readonly requirements: readonly TableRequirement[];
   /** 適用する更新 */
@@ -303,15 +303,15 @@ function isJsonArray(value: JsonValue | undefined): value is readonly JsonValue[
 }
 
 /** 応答が想定の形でないことを表す例外を作る */
-function protocolError(path: string, expected: string): RestCatalogProtocolError {
-  return new RestCatalogProtocolError(`${path} must be ${expected}`);
+function protocolError(path: string, expected: string): IcebergRestProtocolError {
+  return new IcebergRestProtocolError(`${path} must be ${expected}`);
 }
 
 /** フィールドを取り出す。存在しなければ失敗する */
 function requireField(object: JsonObject, key: string, path: string): JsonValue {
   const value = object[key];
   if (value === undefined) {
-    throw new RestCatalogProtocolError(`${path}.${key} is missing`);
+    throw new IcebergRestProtocolError(`${path}.${key} is missing`);
   }
   return value;
 }
@@ -424,7 +424,7 @@ function parseSchema(value: JsonValue, path: string): Schema {
   const object = requireObject(value, path);
   const schemaType = requireString(requireField(object, "type", path), `${path}.type`);
   if (schemaType !== "struct") {
-    throw new RestCatalogProtocolError(`${path}.type must be "struct"`);
+    throw new IcebergRestProtocolError(`${path}.type must be "struct"`);
   }
   const fields = requireArray(requireField(object, "fields", path), `${path}.fields`).map(
     (field, index) => parseSchemaField(field, `${path}.fields[${index}]`),
@@ -587,7 +587,7 @@ export function parseLoadTableResult(value: JsonValue): LoadTableResult {
 }
 
 /** updateTable の結果を読む */
-export function parseCommitTableResult(value: JsonValue): CommitTableResult {
+export function parseCommitTableResponse(value: JsonValue): CommitTableResponse {
   const object = requireObject(value, "commitTable");
   return {
     metadataLocation: requireString(
@@ -739,7 +739,7 @@ function requirementToJson(requirement: TableRequirement): JsonObject {
 }
 
 /** updateTable の要求を JSON にする */
-export function updateTableRequestToJson(request: UpdateTableRequest): JsonObject {
+export function commitTableRequestToJson(request: CommitTableRequest): JsonObject {
   return jsonObjectOf({
     requirements: request.requirements.map(requirementToJson),
     updates: request.updates.map(updateToJson),

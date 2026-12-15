@@ -13,27 +13,27 @@
 import type { AuthRequest, RequestAuth } from "./auth.ts";
 import { defaultFetch } from "./http.ts";
 import type { FetchLike } from "./http.ts";
-import { parseJson, stringifyJson } from "./json.ts";
-import type { JsonObject, JsonValue } from "./json.ts";
 import {
+  commitTableRequestToJson,
   createTableRequestToJson,
+  IcebergRestProtocolError,
   parseCatalogConfig,
-  parseCommitTableResult,
+  parseCommitTableResponse,
   parseLoadTableResult,
-  RestCatalogProtocolError,
-  updateTableRequestToJson,
-} from "./rest_types.ts";
+} from "./iceberg_rest_types.ts";
 import type {
   CatalogConfig,
-  CommitTableResult,
+  CommitTableRequest,
+  CommitTableResponse,
   CreateTableRequest,
   LoadTableResult,
-  UpdateTableRequest,
-} from "./rest_types.ts";
+} from "./iceberg_rest_types.ts";
+import { parseJson, stringifyJson } from "./json.ts";
+import type { JsonObject, JsonValue } from "./json.ts";
 import { encodeNamespacePath, encodePathSegment, encodeQueryValue } from "./uri.ts";
 
-/** REST Catalog のクライアントの接続設定 */
-export interface RestCatalogOptions {
+/** Iceberg REST Catalog クライアントの接続設定 */
+export interface IcebergRestCatalogClientOptions {
   /** カタログの URI。例: https://catalog.example.com */
   readonly uri: string;
   /** warehouse の指定。カタログによっては必要 */
@@ -58,8 +58,8 @@ export interface UpdateTableOptions {
   readonly idempotencyKey?: string;
 }
 
-/** REST Catalog のエラーの種類 */
-export type RestCatalogErrorKind =
+/** Iceberg REST Catalog のエラーの種類 */
+export type IcebergRestCatalogErrorKind =
   | "notFound"
   | "unauthorized"
   | "forbidden"
@@ -69,7 +69,7 @@ export type RestCatalogErrorKind =
   | "unknown";
 
 /** カタログの HTTP の要求が失敗したことを表す例外 */
-export class RestCatalogError extends Error {
+export class IcebergRestCatalogError extends Error {
   /** HTTP の状態 */
   readonly status: number;
   /** Iceberg のエラー応答の type。取れない場合は undefined */
@@ -77,17 +77,17 @@ export class RestCatalogError extends Error {
   /** Iceberg のエラー応答の code。取れない場合は undefined */
   readonly errorCode: string | undefined;
   /** 状態から分類した種類 */
-  readonly kind: RestCatalogErrorKind;
+  readonly kind: IcebergRestCatalogErrorKind;
 
   constructor(
     status: number,
-    kind: RestCatalogErrorKind,
+    kind: IcebergRestCatalogErrorKind,
     errorType: string | undefined,
     errorCode: string | undefined,
     message: string,
   ) {
     super(message);
-    this.name = "RestCatalogError";
+    this.name = "IcebergRestCatalogError";
     this.status = status;
     this.kind = kind;
     this.errorType = errorType;
@@ -103,7 +103,7 @@ interface CatalogErrorBody {
 }
 
 /** HTTP の状態からエラーの種類を決める */
-function kindOfStatus(status: number): RestCatalogErrorKind {
+function kindOfStatus(status: number): IcebergRestCatalogErrorKind {
   if (status === 400 || status === 422) {
     return "invalid";
   }
@@ -159,7 +159,10 @@ function isJsonObject(value: JsonValue | undefined): value is JsonObject {
 }
 
 /** 失敗した応答から例外を作る */
-export function catalogErrorOfResponse(status: number, text: string): RestCatalogError {
+export function icebergRestCatalogErrorOfResponse(
+  status: number,
+  text: string,
+): IcebergRestCatalogError {
   const body = errorBodyOf(text);
   const kind = kindOfStatus(status);
   const details = [
@@ -167,7 +170,7 @@ export function catalogErrorOfResponse(status: number, text: string): RestCatalo
     ...(body.type === undefined ? [] : [`type=${body.type}`]),
     ...(body.message === undefined ? [] : [`message=${body.message}`]),
   ].join(", ");
-  return new RestCatalogError(
+  return new IcebergRestCatalogError(
     status,
     kind,
     body.type,
@@ -177,7 +180,7 @@ export function catalogErrorOfResponse(status: number, text: string): RestCatalo
 }
 
 /** カタログの URI を、末尾のスラッシュを除いた絶対 URL にする */
-export function restCatalogBaseUri(uri: string): string {
+export function icebergRestCatalogBaseUri(uri: string): string {
   const url = new URL(uri);
   if (url.protocol !== "http:" && url.protocol !== "https:") {
     throw new TypeError(`unsupported catalog URI protocol: protocol=${url.protocol}`);
@@ -190,14 +193,17 @@ export function restCatalogBaseUri(uri: string): string {
 }
 
 /** prefix 付きのエンドポイントの URL を作る */
-export function restCatalogUrl(baseUri: string, prefix: string, path: string): string {
+export function icebergRestCatalogUrl(baseUri: string, prefix: string, path: string): string {
   const trimmedPrefix = prefix.replaceAll(/^\/+|\/+$/gu, "");
   const prefixPart = trimmedPrefix === "" ? "" : `${trimmedPrefix}/`;
   return `${baseUri}/v1/${prefixPart}${path}`;
 }
 
 /** 設定を取得するエンドポイントの URL を作る */
-export function restCatalogConfigUrl(baseUri: string, warehouse: string | undefined): string {
+export function icebergRestCatalogConfigUrl(
+  baseUri: string,
+  warehouse: string | undefined,
+): string {
   const query = warehouse === undefined ? "" : `?warehouse=${encodeQueryValue(warehouse)}`;
   return `${baseUri}/v1/config${query}`;
 }
@@ -222,7 +228,7 @@ function validateTableName(table: string): void {
 }
 
 /** Iceberg REST Catalog のクライアント */
-export class RestCatalogClient {
+export class IcebergRestCatalogClient {
   #baseUri: string;
   readonly #warehouse: string | undefined;
   readonly #auth: RequestAuth | undefined;
@@ -231,8 +237,8 @@ export class RestCatalogClient {
   #prefix = "";
   #config: CatalogConfig = { defaults: {}, overrides: {} };
 
-  constructor(options: RestCatalogOptions) {
-    this.#baseUri = restCatalogBaseUri(options.uri);
+  constructor(options: IcebergRestCatalogClientOptions) {
+    this.#baseUri = icebergRestCatalogBaseUri(options.uri);
     this.#warehouse = options.warehouse;
     this.#auth = options.auth;
     this.#fetch = options.fetch ?? defaultFetch;
@@ -244,8 +250,10 @@ export class RestCatalogClient {
    *
    * /v1/config の overrides にある prefix と URI を、以降の要求に使う。
    */
-  static async connect(options: RestCatalogOptions): Promise<RestCatalogClient> {
-    const client = new RestCatalogClient(options);
+  static async connect(
+    options: IcebergRestCatalogClientOptions,
+  ): Promise<IcebergRestCatalogClient> {
+    const client = new IcebergRestCatalogClient(options);
     await client.#refreshConfig();
     return client;
   }
@@ -257,7 +265,7 @@ export class RestCatalogClient {
 
   /** 設定を取得して prefix と URI を反映する */
   async #refreshConfig(): Promise<void> {
-    const url = restCatalogConfigUrl(this.#baseUri, this.#warehouse);
+    const url = icebergRestCatalogConfigUrl(this.#baseUri, this.#warehouse);
     const response = await this.#send("GET", url);
     const value = await this.#readJson(response);
     const config = parseCatalogConfig(value);
@@ -268,13 +276,13 @@ export class RestCatalogClient {
     }
     const { uri } = config.overrides;
     if (uri !== undefined) {
-      this.#baseUri = restCatalogBaseUri(uri);
+      this.#baseUri = icebergRestCatalogBaseUri(uri);
     }
   }
 
   /** 設定の取得後に、prefix 付きのエンドポイントの URL を作る */
   #urlOf(path: string): string {
-    return restCatalogUrl(this.#baseUri, this.#prefix, path);
+    return icebergRestCatalogUrl(this.#baseUri, this.#prefix, path);
   }
 
   /** 名前空間のパスを作る */
@@ -293,13 +301,13 @@ export class RestCatalogClient {
     try {
       return parseJson(text);
     } catch (error) {
-      throw new RestCatalogProtocolError(
+      throw new IcebergRestProtocolError(
         `catalog response is not valid JSON: status=${response.status}, cause=${error instanceof Error ? error.message : String(error)}`,
       );
     }
   }
 
-  /** リクエストを送る。失敗した応答は RestCatalogError にする */
+  /** リクエストを送る。失敗した応答は IcebergRestCatalogError にする */
   async #send(
     method: string,
     url: string,
@@ -331,7 +339,7 @@ export class RestCatalogClient {
     });
     if (!response.ok) {
       const text = method === "HEAD" ? "" : await response.text();
-      throw catalogErrorOfResponse(response.status, text);
+      throw icebergRestCatalogErrorOfResponse(response.status, text);
     }
     return response;
   }
@@ -344,7 +352,7 @@ export class RestCatalogClient {
       await this.#send("HEAD", url);
       return true;
     } catch (error) {
-      if (error instanceof RestCatalogError && error.status === 404) {
+      if (error instanceof IcebergRestCatalogError && error.status === 404) {
         return false;
       }
       throw error;
@@ -403,9 +411,9 @@ export class RestCatalogClient {
   async updateTable(
     namespace: readonly string[],
     table: string,
-    request: UpdateTableRequest,
+    request: CommitTableRequest,
     options: UpdateTableOptions = {},
-  ): Promise<CommitTableResult> {
+  ): Promise<CommitTableResponse> {
     validateNamespace(namespace);
     validateTableName(table);
     const extraHeaders =
@@ -413,9 +421,9 @@ export class RestCatalogClient {
     const response = await this.#send(
       "POST",
       this.#urlOf(this.#tablePath(namespace, table)),
-      stringifyJson(updateTableRequestToJson(request)),
+      stringifyJson(commitTableRequestToJson(request)),
       extraHeaders,
     );
-    return parseCommitTableResult(await this.#readJson(response));
+    return parseCommitTableResponse(await this.#readJson(response));
   }
 }

@@ -7,9 +7,9 @@
 // ブラウザ経路の検証専用の入口である。
 
 import { bearerAuth } from "../src/remote/auth.ts";
-import { RestCatalogClient } from "../src/remote/rest_catalog.ts";
-import type { TableMetadata, TableRequirement } from "../src/remote/rest_types.ts";
-import { S3ObjectStore } from "../src/remote/s3.ts";
+import { IcebergRestCatalogClient } from "../src/remote/iceberg_rest_catalog.ts";
+import type { TableMetadata, TableRequirement } from "../src/remote/iceberg_rest_types.ts";
+import { S3ObjectClient } from "../src/remote/s3.ts";
 import type { RemoteAkeTestApi } from "./remote_api.ts";
 
 /** カタログの現在の状態に合わせた更新の前提条件を返す */
@@ -24,7 +24,7 @@ function requirementsOf(metadata: TableMetadata): readonly TableRequirement[] {
 
 const api: RemoteAkeTestApi = {
   async s3PutAndHead(config, uri, text) {
-    const store = new S3ObjectStore({
+    const store = new S3ObjectClient({
       endpoint: config.endpoint,
       region: config.region,
       credentials: {
@@ -45,7 +45,7 @@ const api: RemoteAkeTestApi = {
   },
 
   async restRoundTrip(config) {
-    const catalog = await RestCatalogClient.connect({
+    const catalog = await IcebergRestCatalogClient.connect({
       uri: config.uri,
       warehouse: config.warehouse,
       auth: bearerAuth(config.token),
@@ -80,7 +80,7 @@ const api: RemoteAkeTestApi = {
   },
 
   async restUpdateExisting(config) {
-    const catalog = await RestCatalogClient.connect({
+    const catalog = await IcebergRestCatalogClient.connect({
       uri: config.uri,
       warehouse: config.warehouse,
       auth: bearerAuth(config.token),

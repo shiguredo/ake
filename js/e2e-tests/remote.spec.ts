@@ -12,7 +12,7 @@ import { test } from "@playwright/test";
 import type { Page } from "@playwright/test";
 
 import { bearerAuth } from "../src/remote/auth.ts";
-import { RestCatalogClient } from "../src/remote/rest_catalog.ts";
+import { IcebergRestCatalogClient } from "../src/remote/iceberg_rest_catalog.ts";
 import { environmentOf } from "../tests/integration/support.ts";
 
 /** 結合テストで使う S3 互換サービスの接続情報 */
@@ -35,7 +35,7 @@ async function openRemotePage(page: Page): Promise<void> {
 
 /** 既存テーブルの更新テスト用に、名前空間とテーブルを用意する */
 async function seedExistingTable(namespace: readonly string[]) {
-  const catalog = await RestCatalogClient.connect({
+  const catalog = await IcebergRestCatalogClient.connect({
     uri: REST_URI,
     warehouse: REST_WAREHOUSE,
     auth: bearerAuth(REST_TOKEN),

@@ -8,24 +8,24 @@
 
 import { assert, test } from "vite-plus/test";
 
-import { parseJson, stringifyJson } from "../src/remote/json.ts";
-import type { JsonObject, JsonValue } from "../src/remote/json.ts";
 import {
-  catalogErrorOfResponse,
-  restCatalogBaseUri,
-  restCatalogConfigUrl,
-  restCatalogUrl,
-} from "../src/remote/rest_catalog.ts";
+  icebergRestCatalogErrorOfResponse,
+  icebergRestCatalogBaseUri,
+  icebergRestCatalogConfigUrl,
+  icebergRestCatalogUrl,
+} from "../src/remote/iceberg_rest_catalog.ts";
 import {
   createTableRequestToJson,
   parseCatalogConfig,
-  parseCommitTableResult,
+  parseCommitTableResponse,
   parseLoadTableResult,
   parseTableMetadata,
-  RestCatalogProtocolError,
-  updateTableRequestToJson,
-} from "../src/remote/rest_types.ts";
-import type { UpdateTableRequest } from "../src/remote/rest_types.ts";
+  IcebergRestProtocolError,
+  commitTableRequestToJson,
+} from "../src/remote/iceberg_rest_types.ts";
+import type { CommitTableRequest } from "../src/remote/iceberg_rest_types.ts";
+import { parseJson, stringifyJson } from "../src/remote/json.ts";
+import type { JsonObject, JsonValue } from "../src/remote/json.ts";
 import { encodeNamespacePath, encodeObjectKey, encodePathSegment } from "../src/remote/uri.ts";
 
 /** JSON の値がオブジェクトかどうか */
@@ -154,7 +154,7 @@ test("必要なフィールドがない metadata を拒否する", () => {
   delete withoutLocation["location"];
   assert.throws(() => {
     parseTableMetadata(withoutLocation);
-  }, RestCatalogProtocolError);
+  }, IcebergRestProtocolError);
 });
 
 test("カタログの設定とストレージの認証情報を読む", () => {
@@ -195,7 +195,7 @@ test("カタログの設定とストレージの認証情報を読む", () => {
 });
 
 test("コミットの結果を読む", () => {
-  const result = parseCommitTableResult(
+  const result = parseCommitTableResponse(
     parseJson(`{
       "metadata-location": "s3://bucket/meta-2.json",
       "metadata": ${METADATA_TEXT}
@@ -227,7 +227,7 @@ test("テーブルを作る要求を JSON にする", () => {
 });
 
 test("64 bit の値を含む updateTable の要求を JSON にする", () => {
-  const request: UpdateTableRequest = {
+  const request: CommitTableRequest = {
     requirements: [
       { type: "assert-table-uuid", uuid: "table-uuid-1" },
       { type: "assert-ref-snapshot-id", ref: "main", snapshotId: null },
@@ -271,7 +271,7 @@ test("64 bit の値を含む updateTable の要求を JSON にする", () => {
       { action: "remove-properties", removals: ["ake.old"] },
     ],
   };
-  const text = stringifyJson(updateTableRequestToJson(request));
+  const text = stringifyJson(commitTableRequestToJson(request));
   assert.match(text, /"snapshot-id":9007199254740993/u);
   const value = objectOf(parseJson(text));
   assert.equal(arrayOf(fieldOf(value, "requirements")).length, 4);
@@ -290,15 +290,15 @@ test("名前空間、table、prefix、warehouse の URL を組み立てる", () 
   assert.equal(encodeNamespacePath(["a", "b c"]), "a%1Fb%20c");
   assert.equal(encodeObjectKey("a/b c"), "a/b%20c");
   assert.equal(
-    restCatalogBaseUri("https://catalog.example.com/iceberg/"),
+    icebergRestCatalogBaseUri("https://catalog.example.com/iceberg/"),
     "https://catalog.example.com/iceberg",
   );
   assert.equal(
-    restCatalogUrl("https://catalog.example.com", "", "namespaces"),
+    icebergRestCatalogUrl("https://catalog.example.com", "", "namespaces"),
     "https://catalog.example.com/v1/namespaces",
   );
   assert.equal(
-    restCatalogUrl(
+    icebergRestCatalogUrl(
       "https://catalog.example.com",
       "arn%3Aaws%3As3tables%3Aus-east-1%3A1%3Abucket%2Fname/",
       "namespaces/a%1Fb/tables/events",
@@ -306,19 +306,22 @@ test("名前空間、table、prefix、warehouse の URL を組み立てる", () 
     "https://catalog.example.com/v1/arn%3Aaws%3As3tables%3Aus-east-1%3A1%3Abucket%2Fname/namespaces/a%1Fb/tables/events",
   );
   assert.equal(
-    restCatalogConfigUrl("https://catalog.example.com", "arn:aws:s3tables:us-east-1:1:bucket/name"),
+    icebergRestCatalogConfigUrl(
+      "https://catalog.example.com",
+      "arn:aws:s3tables:us-east-1:1:bucket/name",
+    ),
     "https://catalog.example.com/v1/config?warehouse=arn%3Aaws%3As3tables%3Aus-east-1%3A1%3Abucket%2Fname",
   );
   assert.throws(() => {
-    restCatalogBaseUri("ftp://catalog.example.com");
+    icebergRestCatalogBaseUri("ftp://catalog.example.com");
   }, TypeError);
   assert.throws(() => {
-    restCatalogBaseUri("https://catalog.example.com?x=1");
+    icebergRestCatalogBaseUri("https://catalog.example.com?x=1");
   }, TypeError);
 });
 
 test("カタログのエラー応答を状態と種類に分類する", () => {
-  const notFound = catalogErrorOfResponse(
+  const notFound = icebergRestCatalogErrorOfResponse(
     404,
     JSON.stringify({
       error: { message: "table is missing", type: "NoSuchTableException", code: "404" },
@@ -330,11 +333,11 @@ test("カタログのエラー応答を状態と種類に分類する", () => {
   assert.equal(notFound.errorCode, "404");
   assert.match(notFound.message, /table is missing/u);
 
-  assert.equal(catalogErrorOfResponse(401, "").kind, "unauthorized");
-  assert.equal(catalogErrorOfResponse(403, "").kind, "forbidden");
-  assert.equal(catalogErrorOfResponse(400, "").kind, "invalid");
-  assert.equal(catalogErrorOfResponse(409, "").kind, "conflict");
-  assert.equal(catalogErrorOfResponse(503, "").kind, "server");
-  assert.equal(catalogErrorOfResponse(418, "not JSON").kind, "unknown");
-  assert.equal(catalogErrorOfResponse(500, "not JSON").errorType, undefined);
+  assert.equal(icebergRestCatalogErrorOfResponse(401, "").kind, "unauthorized");
+  assert.equal(icebergRestCatalogErrorOfResponse(403, "").kind, "forbidden");
+  assert.equal(icebergRestCatalogErrorOfResponse(400, "").kind, "invalid");
+  assert.equal(icebergRestCatalogErrorOfResponse(409, "").kind, "conflict");
+  assert.equal(icebergRestCatalogErrorOfResponse(503, "").kind, "server");
+  assert.equal(icebergRestCatalogErrorOfResponse(418, "not JSON").kind, "unknown");
+  assert.equal(icebergRestCatalogErrorOfResponse(500, "not JSON").errorType, undefined);
 });

@@ -11,8 +11,15 @@ import { randomUUID } from "node:crypto";
 import { assert, test } from "vite-plus/test";
 
 import { bearerAuth } from "../../src/remote/auth.ts";
-import { RestCatalogClient, RestCatalogError } from "../../src/remote/rest_catalog.ts";
-import type { Schema, TableMetadata, TableRequirement } from "../../src/remote/rest_types.ts";
+import {
+  IcebergRestCatalogClient,
+  IcebergRestCatalogError,
+} from "../../src/remote/iceberg_rest_catalog.ts";
+import type {
+  Schema,
+  TableMetadata,
+  TableRequirement,
+} from "../../src/remote/iceberg_rest_types.ts";
 import { ensureBucket, environmentOf } from "./support.ts";
 
 /** 結合テストで使うカタログの接続情報 */
@@ -30,9 +37,9 @@ const TEST_BUCKET = {
 };
 
 /** バケットを用意してカタログへ接続する */
-async function connectCatalog(): Promise<RestCatalogClient> {
+async function connectCatalog(): Promise<IcebergRestCatalogClient> {
   await ensureBucket(TEST_BUCKET);
-  return RestCatalogClient.connect({
+  return IcebergRestCatalogClient.connect({
     uri: CATALOG_URI,
     warehouse: WAREHOUSE,
     auth: bearerAuth(TOKEN),
@@ -67,12 +74,12 @@ function extendedSchema(): Schema {
   };
 }
 
-/** 失敗した操作から RestCatalogError を取り出す */
-async function restErrorOf(operation: Promise<unknown>): Promise<RestCatalogError> {
+/** 失敗した操作から IcebergRestCatalogError を取り出す */
+async function restErrorOf(operation: Promise<unknown>): Promise<IcebergRestCatalogError> {
   try {
     await operation;
   } catch (error) {
-    if (error instanceof RestCatalogError) {
+    if (error instanceof IcebergRestCatalogError) {
       return error;
     }
     throw error;
@@ -82,7 +89,7 @@ async function restErrorOf(operation: Promise<unknown>): Promise<RestCatalogErro
 
 /** 名前空間とテーブルを作り、読み込んだ metadata を返す */
 async function tableOf(
-  catalog: RestCatalogClient,
+  catalog: IcebergRestCatalogClient,
   namespace: readonly string[],
 ): Promise<TableMetadata> {
   await catalog.createNamespace(namespace, { owner: "ake" });
