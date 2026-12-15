@@ -4,27 +4,40 @@
 //
 // 通常の単体テストからは外し、GitHub Actions で実サービスを起動して実行する。
 // 接続情報は環境変数で渡す。テーブルの metadata とデータは、同じジョブで
-// 起動した S3 互換サービスに置かれる。
+// 起動した kikyo-local の S3 互換 API に置かれる。
 
 import { randomUUID } from "node:crypto";
 
 import { assert, test } from "vite-plus/test";
 
+import { bearerAuth } from "../../src/remote/auth.ts";
 import { RestCatalogClient, RestCatalogError } from "../../src/remote/rest_catalog.ts";
 import type { Schema, TableMetadata, TableRequirement } from "../../src/remote/rest_types.ts";
-
-/** 環境変数を取り出す。設定されていなければ結合テストを実行できないため失敗する */
-function environmentOf(name: string): string {
-  const value = process.env[name];
-  if (value === undefined || value === "") {
-    throw new Error(`integration environment variable is missing: name=${name}`);
-  }
-  return value;
-}
+import { ensureBucket, environmentOf } from "./support.ts";
 
 /** 結合テストで使うカタログの接続情報 */
 const CATALOG_URI = environmentOf("AKE_REMOTE_REST_URI");
 const WAREHOUSE = environmentOf("AKE_REMOTE_REST_WAREHOUSE");
+const TOKEN = environmentOf("AKE_REMOTE_REST_TOKEN");
+
+/** テスト用のバケットを作るための接続情報 */
+const TEST_BUCKET = {
+  endpoint: environmentOf("AKE_REMOTE_S3_ENDPOINT"),
+  region: environmentOf("AKE_REMOTE_S3_REGION"),
+  bucket: environmentOf("AKE_REMOTE_S3_BUCKET"),
+  accessKeyId: environmentOf("AKE_REMOTE_S3_ACCESS_KEY_ID"),
+  secretAccessKey: environmentOf("AKE_REMOTE_S3_SECRET_ACCESS_KEY"),
+};
+
+/** バケットを用意してカタログへ接続する */
+async function connectCatalog(): Promise<RestCatalogClient> {
+  await ensureBucket(TEST_BUCKET);
+  return RestCatalogClient.connect({
+    uri: CATALOG_URI,
+    warehouse: WAREHOUSE,
+    auth: bearerAuth(TOKEN),
+  });
+}
 
 /** テストごとに重ならない名前空間 */
 function uniqueNamespace(): readonly string[] {
@@ -93,7 +106,7 @@ function currentSchemaOf(metadata: TableMetadata): Schema {
 }
 
 test("カタログへ接続し、名前空間とテーブルを作成して読み込める", async () => {
-  const catalog = await RestCatalogClient.connect({ uri: CATALOG_URI, warehouse: WAREHOUSE });
+  const catalog = await connectCatalog();
   const namespace = uniqueNamespace();
   assert.isFalse(await catalog.namespaceExists(namespace));
   await catalog.createNamespace(namespace, { owner: "ake" });
@@ -116,7 +129,7 @@ test("カタログへ接続し、名前空間とテーブルを作成して読�
 });
 
 test("requirements と updates を送ってプロパティとスキーマを更新できる", async () => {
-  const catalog = await RestCatalogClient.connect({ uri: CATALOG_URI, warehouse: WAREHOUSE });
+  const catalog = await connectCatalog();
   const namespace = uniqueNamespace();
   const before = await tableOf(catalog, namespace);
   const baseRequirements: readonly TableRequirement[] = [
@@ -167,14 +180,15 @@ test("requirements と updates を送ってプロパティとスキーマを更�
 });
 
 test("存在しないテーブルと重複した名前空間をエラーとして扱う", async () => {
-  const catalog = await RestCatalogClient.connect({ uri: CATALOG_URI, warehouse: WAREHOUSE });
+  const catalog = await connectCatalog();
   const namespace = uniqueNamespace();
+  await catalog.createNamespace(namespace);
+
   const notFound = await restErrorOf(catalog.loadTable(namespace, "missing"));
   assert.equal(notFound.kind, "notFound");
   assert.equal(notFound.status, 404);
   assert.equal(notFound.errorType, "NoSuchTableException");
 
-  await catalog.createNamespace(namespace);
   const conflict = await restErrorOf(catalog.createNamespace(namespace));
   assert.equal(conflict.kind, "conflict");
   assert.equal(conflict.status, 409);
