@@ -126,3 +126,60 @@ export async function configureBucketCors(
     );
   }
 }
+
+/** S3 Tables のテスト用接続情報 */
+export interface IntegrationS3Tables {
+  /** S3 Tables 管理 API のベース URL */
+  readonly managementEndpoint: string;
+  /** SigV4 のリージョン */
+  readonly region: string;
+  /** アクセスキー ID */
+  readonly accessKeyId: string;
+  /** シークレットアクセスキー */
+  readonly secretAccessKey: string;
+}
+
+/** S3 Tables のテーブルバケットを作り、ARN を返す */
+export async function createS3TablesBucket(
+  tables: IntegrationS3Tables,
+  name: string,
+): Promise<string> {
+  const url = `${tables.managementEndpoint.replace(/\/+$/u, "")}/buckets`;
+  const body = JSON.stringify({ name });
+  const headers = { "content-type": "application/json" };
+  const signed = await signAwsRequest({
+    method: "PUT",
+    url,
+    headers,
+    body,
+    region: tables.region,
+    service: "s3tables",
+    credentials: {
+      accessKeyId: tables.accessKeyId,
+      secretAccessKey: tables.secretAccessKey,
+    },
+  });
+  const response = await fetch(url, {
+    method: "PUT",
+    headers: { ...headers, ...signed },
+    body,
+  });
+  const text = await response.text();
+  if (!response.ok) {
+    throw new Error(`failed to create S3 Tables bucket: status=${response.status}, body=${text}`);
+  }
+  let value: unknown;
+  try {
+    value = JSON.parse(text);
+  } catch {
+    throw new Error(`S3 Tables bucket response is not JSON: body=${text}`);
+  }
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    throw new Error(`S3 Tables bucket response is not an object: body=${text}`);
+  }
+  const { arn } = value as { readonly arn?: unknown };
+  if (typeof arn !== "string") {
+    throw new TypeError(`S3 Tables bucket response has no ARN: body=${text}`);
+  }
+  return arn;
+}

@@ -32,6 +32,26 @@ export interface BrowserRestConfig {
   readonly idempotencyKey?: string;
 }
 
+/** ブラウザから S3 Tables を操作するための設定 */
+export interface BrowserS3TablesConfig {
+  /** S3 Tables 管理 API のベース URL */
+  readonly managementEndpoint: string;
+  /** S3 Tables の Iceberg REST の URL */
+  readonly restUri: string;
+  /** SigV4 のリージョン */
+  readonly region: string;
+  /** アクセスキー ID */
+  readonly accessKeyId: string;
+  /** シークレットアクセスキー */
+  readonly secretAccessKey: string;
+  /** 作るテーブルバケット */
+  readonly bucket: string;
+  /** 作る名前空間 */
+  readonly namespace: readonly string[];
+  /** 作るテーブル */
+  readonly table: string;
+}
+
 /** S3 のブラウザテストの結果 */
 export interface BrowserS3Result {
   /** Uint8Array で PUT したオブジェクトの大きさ */
@@ -60,6 +80,16 @@ export interface BrowserRestUpdateResult {
   readonly property: string;
 }
 
+/** S3 Tables のブラウザテストの結果 */
+export interface BrowserS3TablesResult {
+  /** 作ったテーブルバケットの ARN */
+  readonly bucketArn: string;
+  /** 作ったテーブルの UUID */
+  readonly tableUuid: string;
+  /** 更新したプロパティの値 */
+  readonly property: string;
+}
+
 /** ブラウザのリモート結合テストで使う API */
 export interface RemoteAkeTestApi {
   /** S3 クライアントで Uint8Array と Blob を PUT し、HEAD で大きさを返す */
@@ -72,6 +102,8 @@ export interface RemoteAkeTestApi {
   readonly restRoundTrip: (config: BrowserRestConfig) => Promise<BrowserRestResult>;
   /** REST Catalog の既存テーブルを読み込み、プロパティを更新する */
   readonly restUpdateExisting: (config: BrowserRestConfig) => Promise<BrowserRestUpdateResult>;
+  /** S3 Tables の管理 API と Iceberg REST でテーブルを作成して更新する */
+  readonly s3TablesRoundTrip: (config: BrowserS3TablesConfig) => Promise<BrowserS3TablesResult>;
 }
 
 declare global {

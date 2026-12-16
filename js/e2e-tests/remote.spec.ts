@@ -1,9 +1,10 @@
-// S3 クライアントと Iceberg REST Catalog クライアントを、実際のブラウザから
+// S3 クライアント、Iceberg REST Catalog クライアント、S3 Tables を、実際のブラウザから
 // kikyo-local に接続して確かめる。
 //
 // Node.js の結合テストでは確認できない CORS のプリフライト、ブラウザの fetch、
 // Web Crypto を通る経路を確認する。REST は新規にテーブルを作る経路と、既存の
-// テーブルを読み込んで更新する経路の両方を確認する。
+// テーブルを読み込んで更新する経路の両方を確認する。S3 Tables は管理 API と
+// SigV4 (service=s3tables) の Iceberg REST でテーブルを作成して更新する。
 
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
@@ -26,6 +27,10 @@ const S3_SECRET_ACCESS_KEY = environmentOf("AKE_REMOTE_S3_SECRET_ACCESS_KEY");
 const REST_URI = environmentOf("AKE_REMOTE_REST_URI");
 const REST_WAREHOUSE = environmentOf("AKE_REMOTE_REST_WAREHOUSE");
 const REST_TOKEN = environmentOf("AKE_REMOTE_REST_TOKEN");
+
+/** 結合テストで使う S3 Tables の接続情報 */
+const S3TABLES_ENDPOINT = environmentOf("AKE_REMOTE_S3TABLES_ENDPOINT");
+const S3TABLES_REST_URI = environmentOf("AKE_REMOTE_S3TABLES_REST_URI");
 
 /** テストページを開き、リモートテスト用の API が公開されるのを待つ */
 async function openRemotePage(page: Page): Promise<void> {
@@ -110,4 +115,22 @@ test("ブラウザから既存の Iceberg テーブルを読み込んで更新�
   const loaded = await seeded.catalog.loadTable(namespace, "events");
   assert.equal(loaded.metadata.tableUuid, seeded.tableUuid);
   assert.equal(loaded.metadata.properties["ake.browser.existing"], "ok");
+});
+
+test("ブラウザから S3 Tables の管理 API と Iceberg REST を操作できる", async ({ page }) => {
+  await openRemotePage(page);
+  const suffix = randomUUID().replaceAll("-", "").slice(0, 12);
+  const result = await page.evaluate((config) => window.remoteAkeTest.s3TablesRoundTrip(config), {
+    managementEndpoint: S3TABLES_ENDPOINT,
+    restUri: S3TABLES_REST_URI,
+    region: S3_REGION,
+    accessKeyId: S3_ACCESS_KEY_ID,
+    secretAccessKey: S3_SECRET_ACCESS_KEY,
+    bucket: `ake-browser-${suffix}`,
+    namespace: [`browser_s3tables_${suffix}`],
+    table: "events",
+  });
+  assert.match(result.bucketArn, /^arn:aws:s3tables:/u);
+  assert.match(result.tableUuid, /^[0-9a-f-]{36}$/iu);
+  assert.equal(result.property, "ok");
 });
