@@ -135,3 +135,44 @@ test("ブラウザから S3 Tables の管理 API と Iceberg REST を操作で�
   assert.match(result.tableUuid, /^[0-9a-f-]{36}$/iu);
   assert.equal(result.property, "ok");
 });
+
+test("ブラウザからローカルのテーブルをリモートへ push できる", async ({ page }) => {
+  await openRemotePage(page);
+  const suffix = randomUUID().replaceAll("-", "").slice(0, 12);
+  const namespace = [`push_${suffix}`];
+  const storePath = `s3://${S3_BUCKET}/push-${suffix}`;
+  const result = await page.evaluate((config) => window.remoteAkeTest.pushLocalTable(config), {
+    directory: `push-${suffix}`,
+    localTable: "events",
+    storageEndpoint: S3_ENDPOINT,
+    region: S3_REGION,
+    accessKeyId: S3_ACCESS_KEY_ID,
+    secretAccessKey: S3_SECRET_ACCESS_KEY,
+    catalogUri: REST_URI,
+    warehouse: REST_WAREHOUSE,
+    token: REST_TOKEN,
+    namespace,
+    remoteTable: "events",
+    storePath,
+  });
+  assert.equal(result.first.created, true);
+  assert.equal(result.second.created, false);
+  assert.equal(result.third.created, false);
+  assert.notEqual(result.first.localSnapshotId, result.second.localSnapshotId);
+  assert.notEqual(result.first.remoteSnapshotId, result.second.remoteSnapshotId);
+  assert.equal(result.third.localSnapshotId, result.second.localSnapshotId);
+  assert.equal(result.third.remoteSnapshotId, result.second.remoteSnapshotId);
+  assert.match(result.tableUuid, /^[0-9a-f-]{36}$/iu);
+  assert.equal(result.location, `${storePath}/tables/events`);
+
+  // commit の応答だけでなく、カタログから読み直しても最新の snapshot が公開されている
+  const catalog = await IcebergRestCatalogClient.connect({
+    uri: REST_URI,
+    warehouse: REST_WAREHOUSE,
+    auth: bearerAuth(REST_TOKEN),
+  });
+  const loaded = await catalog.loadTable(namespace, "events");
+  assert.equal(loaded.metadata.tableUuid, result.tableUuid);
+  assert.equal(loaded.metadata.currentSnapshotId, BigInt(result.second.remoteSnapshotId));
+  assert.equal(loaded.metadata.location, result.location);
+});

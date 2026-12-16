@@ -6,9 +6,11 @@
 // window.remoteAkeTest として公開する。クライアントはまだ公開 API ではないため、
 // ブラウザ経路の検証専用の入口である。
 
+import { Store } from "../src/index.ts";
 import { bearerAuth, sigV4Auth } from "../src/remote/auth.ts";
 import { IcebergRestCatalogClient } from "../src/remote/iceberg_rest_catalog.ts";
 import type { TableMetadata, TableRequirement } from "../src/remote/iceberg_rest_types.ts";
+import { pushTable } from "../src/remote/push.ts";
 import { S3ObjectClient } from "../src/remote/s3.ts";
 import type { RemoteAkeTestApi } from "./remote_api.ts";
 
@@ -178,6 +180,69 @@ const api: RemoteAkeTestApi = {
       tableUuid: created.metadata.tableUuid,
       property: updated.metadata.properties["ake.browser.s3tables"] ?? "missing",
     };
+  },
+
+  async pushLocalTable(config) {
+    const store = await Store.open({ directory: config.directory });
+    const catalog = await IcebergRestCatalogClient.connect({
+      uri: config.catalogUri,
+      warehouse: config.warehouse,
+      auth: bearerAuth(config.token),
+    });
+    const storage = new S3ObjectClient({
+      endpoint: config.storageEndpoint,
+      region: config.region,
+      credentials: {
+        accessKeyId: config.accessKeyId,
+        secretAccessKey: config.secretAccessKey,
+      },
+    });
+    const target = {
+      catalog,
+      storage,
+      namespace: config.namespace,
+      table: config.remoteTable,
+      storePath: config.storePath,
+    };
+    const pushOnce = async () => {
+      const snapshot = await store.snapshot();
+      try {
+        return await pushTable({ snapshot, table: config.localTable, target });
+      } finally {
+        await snapshot.close();
+      }
+    };
+    try {
+      const table = await store.openTable(config.localTable, { id: "int32", label: "string" });
+      table.append({ id: 1, label: "one" });
+      await store.commit();
+      const first = await pushOnce();
+      table.append({ id: 2, label: "two" });
+      await store.commit();
+      const second = await pushOnce();
+      const third = await pushOnce();
+      return {
+        first: {
+          created: first.created,
+          localSnapshotId: first.localSnapshotId.toString(),
+          remoteSnapshotId: first.remoteSnapshotId.toString(),
+        },
+        second: {
+          created: second.created,
+          localSnapshotId: second.localSnapshotId.toString(),
+          remoteSnapshotId: second.remoteSnapshotId.toString(),
+        },
+        third: {
+          created: third.created,
+          localSnapshotId: third.localSnapshotId.toString(),
+          remoteSnapshotId: third.remoteSnapshotId.toString(),
+        },
+        tableUuid: second.tableUuid,
+        location: second.location,
+      };
+    } finally {
+      await store.close();
+    }
   },
 };
 
