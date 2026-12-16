@@ -365,7 +365,11 @@ async function loadOrCreateTable(
     location: tableLocation,
     schema: currentSchemaOf(localMetadata),
     partitionSpec: currentPartitionSpecOf(localMetadata),
-    properties: propertiesOf(localMetadata),
+    properties: {
+      ...propertiesOf(localMetadata),
+      // Ake は v3 の snapshot を書くため、テーブルも v3 で作る
+      "format-version": String(localMetadata.formatVersion),
+    },
   });
   return { result, created: true };
 }
@@ -505,6 +509,11 @@ export async function pushTable(options: PushTableOptions): Promise<PushTableRes
   if (localMetadata.currentSnapshotId === null) {
     throw new Error(`local table has no snapshot to push: table=${options.table}`);
   }
+  if (localMetadata.formatVersion !== 3) {
+    throw new Error(
+      `local table format version must be 3: table=${options.table}, actual=${localMetadata.formatVersion}`,
+    );
+  }
   const storePath = options.target.storePath.replace(/\/+$/u, "");
   if (storePath === "") {
     throw new Error("remote store path must not be empty");
@@ -534,6 +543,11 @@ export async function pushTable(options: PushTableOptions): Promise<PushTableRes
   }
   const loaded = await loadOrCreateTable(options, localMetadata, tableLocation);
   const remoteMetadata = loaded.result.metadata;
+  if (remoteMetadata.formatVersion > 3) {
+    throw new Error(
+      `remote table format version is newer than Ake supports: table=${options.target.table}, actual=${remoteMetadata.formatVersion}`,
+    );
+  }
   const nextSequence = remoteMetadata.lastSequenceNumber + 1n;
   if (nextSequence > BigInt(Number.MAX_SAFE_INTEGER)) {
     throw new Error(`remote table sequence number is too large: table=${options.target.table}`);
@@ -563,6 +577,12 @@ export async function pushTable(options: PushTableOptions): Promise<PushTableRes
     );
   }
   await uploadTable(table, options.target.storage);
+  const updates: TableUpdate[] = [];
+  if (remoteMetadata.formatVersion < 3) {
+    // すでに v2 で作られたテーブルも、v3 の snapshot を commit する前に v3 へ上げる
+    updates.push({ action: "upgrade-format-version", formatVersion: 3 });
+  }
+  updates.push(...updatesOf(snapshot, remoteMetadata));
   const request: CommitTableRequest = {
     requirements: [
       { type: "assert-table-uuid", uuid: remoteMetadata.tableUuid },
@@ -570,7 +590,7 @@ export async function pushTable(options: PushTableOptions): Promise<PushTableRes
       { type: "assert-current-schema-id", currentSchemaId: remoteMetadata.currentSchemaId },
       { type: "assert-default-spec-id", defaultSpecId: remoteMetadata.defaultSpecId },
     ] satisfies readonly TableRequirement[],
-    updates: updatesOf(snapshot, remoteMetadata),
+    updates,
   };
   const pendingPush: PendingPush = {
     created: loaded.created,
