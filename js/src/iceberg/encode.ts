@@ -81,6 +81,10 @@ export interface ReplacedFileTotals {
 /** Wasm の生成処理に渡す、現在と保持中の版の情報 */
 export interface EncodeIcebergOptions {
   readonly directory: string;
+  /** Iceberg のメタデータに書くストアの場所。省略した場合は OPFS の場所 */
+  readonly storePath?: string;
+  /** メタデータと manifest に書くスキーマ ID。省略した場合はスキーマから計算する */
+  readonly schemaId?: number;
   readonly table: string;
   readonly version: number;
   readonly operation: "append" | "replace" | "delete";
@@ -173,7 +177,8 @@ export async function encodeIcebergSnapshot(
   const snapshotId = randomSnapshotId();
   const decoder = new TextDecoder();
   const request = {
-    storePath: `opfs://${options.directory}`,
+    storePath: options.storePath ?? `opfs://${options.directory}`,
+    schemaId: options.schemaId?.toString(),
     table: options.table,
     tableUuid:
       options.previous === undefined ? (options.tableUuid ?? crypto.randomUUID()) : undefined,

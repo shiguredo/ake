@@ -73,7 +73,10 @@ export async function startTestEngine(storage: MemoryStorage): Promise<EngineRun
 }
 
 /** 2 つのパーティションに 1 ファイルずつ書いた、実際のカタログレコードを作る */
-export async function buildTwoPartitionRecord(nextRowId = 0n): Promise<CatalogRecord> {
+export async function buildTwoPartitionRecord(
+  nextRowId = 0n,
+  storePath?: string,
+): Promise<CatalogRecord> {
   const storage = new MemoryStorage();
   const runner = await startTestEngine(storage);
   let written: readonly WasmSegmentInfo[];
@@ -107,6 +110,7 @@ export async function buildTwoPartitionRecord(nextRowId = 0n): Promise<CatalogRe
     snapshot: snapshotOf(written, storage),
     version: 1,
     nextRowId,
+    ...(storePath === undefined ? {} : { storePath }),
   });
   return toIcebergCatalogRecord(built);
 }
