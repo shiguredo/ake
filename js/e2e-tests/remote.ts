@@ -2,10 +2,12 @@
 //
 // ブラウザのリモート結合テストで使うテストページ。
 //
-// S3 クライアントと Iceberg REST Catalog クライアントを、ソースから直接読み込んで
-// window.remoteAkeTest として公開する。クライアントはまだ公開 API ではないため、
-// ブラウザ経路の検証専用の入口である。
+// 公開 API の Store.push と、S3 クライアント、Iceberg REST Catalog のリクエストを
+// ソースから直接読み込んで window.remoteAkeTest として公開する。ブラウザ経路の
+// 検証専用の入口である。
 
+import { Store } from "../src/index.ts";
+import type { StorePushResult } from "../src/index.ts";
 import { bearerAuth, sigV4Auth } from "../src/remote/auth.ts";
 import { IcebergRestCatalogClient } from "../src/remote/iceberg_rest_catalog.ts";
 import type { TableMetadata, TableRequirement } from "../src/remote/iceberg_rest_types.ts";
@@ -178,6 +180,72 @@ const api: RemoteAkeTestApi = {
       tableUuid: created.metadata.tableUuid,
       property: updated.metadata.properties["ake.browser.s3tables"] ?? "missing",
     };
+  },
+
+  async pushLocalTable(config) {
+    const store = await Store.open({ directory: config.directory });
+    const pushOnce = () =>
+      store.push({
+        table: config.localTable,
+        namespace: config.namespace,
+        remoteTable: config.remoteTable,
+        storePath: config.storePath,
+        catalog: {
+          uri: config.catalogUri,
+          warehouse: config.warehouse,
+          auth: bearerAuth(config.token),
+        },
+        storage: {
+          endpoint: config.storageEndpoint,
+          region: config.region,
+          credentials: {
+            accessKeyId: config.accessKeyId,
+            secretAccessKey: config.secretAccessKey,
+          },
+        },
+      });
+    try {
+      const table = await store.openTable(config.localTable, { id: "int32", label: "string" });
+      table.append({ id: config.firstId ?? 1, label: "one" });
+      await store.commit();
+      let firstError: string | undefined;
+      let first: StorePushResult;
+      try {
+        first = await pushOnce();
+      } catch (error) {
+        if (config.retryFirstPush !== true) {
+          throw error;
+        }
+        firstError = error instanceof Error ? error.message : String(error);
+        first = await pushOnce();
+      }
+      table.append({ id: config.secondId ?? 2, label: "two" });
+      await store.commit();
+      const second = await pushOnce();
+      const third = await pushOnce();
+      return {
+        first: {
+          created: first.created,
+          localSnapshotId: first.localSnapshotId.toString(),
+          remoteSnapshotId: first.remoteSnapshotId.toString(),
+        },
+        second: {
+          created: second.created,
+          localSnapshotId: second.localSnapshotId.toString(),
+          remoteSnapshotId: second.remoteSnapshotId.toString(),
+        },
+        third: {
+          created: third.created,
+          localSnapshotId: third.localSnapshotId.toString(),
+          remoteSnapshotId: third.remoteSnapshotId.toString(),
+        },
+        tableUuid: second.tableUuid,
+        location: second.location,
+        ...(firstError === undefined ? {} : { firstError }),
+      };
+    } finally {
+      await store.close();
+    }
   },
 };
 

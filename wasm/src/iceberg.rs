@@ -10,7 +10,7 @@ use ake::iceberg::metadata::{MetadataLogEntry, SnapshotHistoryEntry, read_histor
 use ake::iceberg::schema::{PartitionField, PartitionLayout, PartitionTransform};
 use ake::iceberg::{
     DeleteFileInput, FileOrigin, FileTotals, Operation, PreviousManifestEntry, SnapshotArtifacts,
-    SnapshotFile, SnapshotInput, build_snapshot,
+    SnapshotFile, SnapshotInput, build_snapshot_with_schema_id,
 };
 use ake::parquet::schema::{DataType, Field, Schema};
 use nojson::{JsonParseError, RawJson, RawJsonValue};
@@ -909,28 +909,36 @@ fn encode_snapshot(request: &str, sync: &[u8]) -> Result<SnapshotArtifacts, Stri
         .collect();
     let store_path: String = get(input, "storePath").map_err(text_error)?;
     let table: String = get(input, "table").map_err(text_error)?;
-    build_snapshot(&SnapshotInput {
-        store_path: &store_path,
-        table: &table,
-        table_uuid: &table_uuid,
-        snapshot_id: get(input, "snapshotId").map_err(text_error)?,
-        parent_snapshot_id,
-        version,
-        timestamp_ms,
-        fields: &fields,
-        operation,
-        partitions: &partitions,
-        default_spec_id,
-        next_row_id,
-        files: &files,
-        replaced,
-        previous_manifests: &previous_entries,
-        properties: &property_pairs,
-        delete_files: &delete_files,
-        history: &history,
-        metadata_log: &metadata_log,
-        sync_markers,
-    })
+    let schema_id = optional_long(input, "schemaId")?
+        .map(|id| {
+            i32::try_from(id).map_err(|_| format!("invalid iceberg schema id: schema-id={id}"))
+        })
+        .transpose()?;
+    build_snapshot_with_schema_id(
+        &SnapshotInput {
+            store_path: &store_path,
+            table: &table,
+            table_uuid: &table_uuid,
+            snapshot_id: get(input, "snapshotId").map_err(text_error)?,
+            parent_snapshot_id,
+            version,
+            timestamp_ms,
+            fields: &fields,
+            operation,
+            partitions: &partitions,
+            default_spec_id,
+            next_row_id,
+            files: &files,
+            replaced,
+            previous_manifests: &previous_entries,
+            properties: &property_pairs,
+            delete_files: &delete_files,
+            history: &history,
+            metadata_log: &metadata_log,
+            sync_markers,
+        },
+        schema_id,
+    )
 }
 
 /// スキーマが、既存のカラムを変えずに末尾へ追加する形になっているかどうかを返す。

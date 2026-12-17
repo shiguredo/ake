@@ -1,4 +1,4 @@
-# Ake
+# Browser Data Lake Ake
 
 [![npm version](https://badge.fury.io/js/@shiguredo%2Fake.svg)](https://badge.fury.io/js/@shiguredo%2Fake)
 [![ake](https://img.shields.io/crates/v/ake.svg)](https://crates.io/crates/ake)
@@ -12,16 +12,16 @@
 
 利用前に <https://github.com/shiguredo/oss> をお読みください。
 
-## Ake について
+## Browser Data Lake Ake について
 
-Ake (#CC543A) は、ブラウザで動作する [Apache Iceberg](https://iceberg.apache.org/) 対応のストレージエンジンです。
+Browser Data Lake Ake (#CC543A) は、ブラウザで動作する [Apache Iceberg](https://iceberg.apache.org/) 対応のデータレイクです。
 
 ログやイベントなどのデータを [Apache Parquet](https://parquet.apache.org/) のファイルとして [Origin Private File System (OPFS)](https://developer.mozilla.org/ja/docs/Web/API/File_System_API/Origin_private_file_system) に、Iceberg のメタデータとカタログを [IndexedDB](https://developer.mozilla.org/ja/docs/Web/API/IndexedDB_API) に保存します。Parquet のデータは Iceberg のスナップショットとして管理し、[DuckDB-Wasm](https://duckdb.org/docs/stable/clients/wasm/overview) の [Iceberg 拡張](https://duckdb.org/docs/stable/core_extensions/iceberg/overview) を利用して、Iceberg テーブルとして読み取れます。
 
 ## 特徴
 
 - ブラウザ対応
-  - サーバが要らない。データはブラウザの外へ出ない
+  - サーバが要らない。push を使わない限り、データはブラウザの外へ出ない
   - 重い処理をしても画面が固まらない
   - 複数のタブで同じデータを共有できる
   - 落ちても中途半端なファイルを残さない
@@ -142,6 +142,45 @@ const events = await store.openJsonTable("events", {
 events.appendJson('{"time":"2026-12-01T09:00:00Z","message":"hello"}');
 ```
 
+### リモートへ push する
+
+`Store.push()` で、ローカルのテーブルを S3 と Iceberg REST Catalog へ push できます。初回はローカルの全データを送り、2 回目以降は前回の push 以降に増えたデータだけを追記します。リモートの既存の manifest は引き継ぐため、別のクライアントが追加した行も残ります。
+
+```typescript
+import { bearerAuth } from "@shiguredo/ake";
+
+const result = await store.push({
+  table: "events",
+  namespace: ["sales"],
+  remoteTable: "events",
+  storePath: "s3://warehouse/sales",
+  catalog: {
+    uri: "https://catalog.example.com",
+    warehouse: "s3://warehouse/",
+    auth: bearerAuth("<TOKEN>"),
+  },
+  storage: {
+    endpoint: "https://s3.example.com",
+    region: "us-east-1",
+    credentials: {
+      accessKeyId: "<ACCESS_KEY_ID>",
+      secretAccessKey: "<SECRET_ACCESS_KEY>",
+    },
+  },
+});
+```
+
+ブラウザからリモートの manifest を読むため、S3 の CORS では `GET`、`PUT`、`HEAD` と認証ヘッダーを許可してください。
+
+現在の制約は次のとおりです。
+
+- ローカルのテーブルは format-version 3 のみ
+- `remoteTable` はローカルの `table` と同じ名前
+- 前回の push 以降にローカルでコンパクションや書き換えが起きていた場合は拒否
+- ローカルとリモートの削除ベクターは未対応
+- partition spec の履歴があるテーブルは未対応
+- 暗号化したストアは未対応
+
 ### リテンション
 
 データの保持期間は既定で 30 日です。期限を過ぎたデータは自動で削除します。
@@ -215,7 +254,7 @@ import { Store } from "@shiguredo/ake";
 const store = await Store.open({ directory: "ake", encryption: key });
 ```
 
-Ake は鍵を保存しないため、次に開くときも同じ鍵を指定します。鍵を失うと、データを復号できなくなります。
+Browser Data Lake Ake は鍵を保存しないため、次に開くときも同じ鍵を指定します。鍵を失うと、データを復号できなくなります。
 
 詳しくは [API リファレンス](docs/API.md#parquet-の暗号化) を参照してください。
 
@@ -316,11 +355,11 @@ try {
 
 [ブラウザでサンプルを試す](https://shiguredo.github.io/ake/) / [動かし方とソースコード](js/examples)
 
-WebRTC の統計情報を Ake で保存し、DuckDB-Wasm で集計します。データはブラウザの外へ送りません。
+WebRTC の統計情報を Browser Data Lake Ake で保存し、DuckDB-Wasm で集計します。データはブラウザの外へ送りません。
 
-[ブラウザで Ake で暗号化のサンプルを試す](https://shiguredo.github.io/ake/encryption/) / [動かし方とソースコード](js/examples/README.md#ake-で暗号化のサンプル)
+[ブラウザで暗号化のサンプルを試す](https://shiguredo.github.io/ake/encryption/) / [動かし方とソースコード](js/examples/README.md#ake-で暗号化のサンプル)
 
-Ake で暗号化のサンプルでは、パスキーの鍵を使って WebRTC の統計情報を暗号化したストアへ追記し続け、Ake と DuckDB-Wasm の集計結果を比べられます。予備のパスキーを登録して、元のパスキーを失った場合の復旧も試せます。
+暗号化のサンプルでは、パスキーの鍵を使って WebRTC の統計情報を暗号化したストアへ追記し続け、Browser Data Lake Ake と DuckDB-Wasm の集計結果を比べられます。予備のパスキーを登録して、元のパスキーを失った場合の復旧も試せます。
 
 ## ライセンス
 

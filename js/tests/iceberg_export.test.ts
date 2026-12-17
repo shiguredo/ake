@@ -1,4 +1,4 @@
-// Iceberg の削除スナップショット (operation=delete) の組み立てを確かめる単体テスト。
+// Iceberg のスナップショット生成と metadata の組み立てを確かめる単体テスト。
 //
 // モックを使わず、エンジンに 2 つのパーティションへ書き込ませ、そのセグメントから実際の
 // カタログレコードを組み立てる。そのレコードと消すファイルの集合だけを渡して、Iceberg v3 の
@@ -26,6 +26,28 @@ import {
   snapshotAt,
   snapshotIdsOf,
 } from "./helpers/iceberg_records.ts";
+
+test("Iceberg のメタデータにリモートのストアの場所を書ける", async () => {
+  // ローカルのファイルを読んで組み立てても、メタデータと manifest のパスは
+  // 指定したリモートのストアの場所の下になる
+  const record = await buildTwoPartitionRecord(0n, "s3://warehouse/prefix");
+  const metadata = readMetadata(record.metadataBytes);
+  assert.equal(metadata["location"], "s3://warehouse/prefix/tables/events");
+  assert.equal(record.tablePath, "s3://warehouse/prefix/tables/events");
+  assert.equal(
+    record.metadataPath,
+    "s3://warehouse/prefix/tables/events/metadata/v1.metadata.json",
+  );
+  assert.equal(currentSnapshotOf(metadata)["manifest-list"], record.manifestListPath);
+  assert.match(record.manifestListPath, /^s3:\/\/warehouse\/prefix\/tables\/events\/metadata\//u);
+  assert.ok(record.manifestBytesByPath !== undefined);
+  for (const path of Object.keys(record.manifestBytesByPath)) {
+    assert.match(path, /^s3:\/\/warehouse\/prefix\/tables\/events\/metadata\//u);
+  }
+  for (const file of record.dataFiles) {
+    assert.equal(file.path, `s3://warehouse/prefix/${file.relativePath}`);
+  }
+});
 
 test("安全な整数の範囲を超える row ID を JSON で丸めずに引き継ぐ", async () => {
   // 読み戻しに Number を使うと、この値と次の値を区別できない。

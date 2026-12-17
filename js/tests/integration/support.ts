@@ -88,6 +88,7 @@ export async function configureBucketCors(
     <AllowedOrigin>${xmlEscape(origin)}</AllowedOrigin>
     <AllowedMethod>PUT</AllowedMethod>
     <AllowedMethod>HEAD</AllowedMethod>
+    <AllowedMethod>GET</AllowedMethod>
     <AllowedHeader>authorization</AllowedHeader>
     <AllowedHeader>content-type</AllowedHeader>
     <AllowedHeader>x-amz-content-sha256</AllowedHeader>

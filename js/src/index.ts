@@ -21,8 +21,20 @@ export type {
   CatalogSnapshot,
   CompactionOptions,
   IcebergStoreOptions as StoreOptions,
+  StorePushOptions,
   UnsupportedOptions,
 } from "./iceberg/store.ts";
+export { bearerAuth, sigV4Auth } from "./remote/auth.ts";
+export type { AuthRequest, RequestAuth, SigV4AuthOptions } from "./remote/auth.ts";
+export type { IcebergRestCatalogClientOptions } from "./remote/iceberg_rest_catalog.ts";
+export type { ConflictRetryOptions, PushTableResult as StorePushResult } from "./remote/push.ts";
+export type {
+  S3Addressing,
+  S3Credentials,
+  S3CredentialsProvider,
+  S3ObjectClientOptions,
+} from "./remote/s3.ts";
+export type { SigV4Credentials } from "./remote/sig_v4.ts";
 export type {
   PartitionDefinition,
   PartitionInput,

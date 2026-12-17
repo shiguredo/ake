@@ -292,6 +292,16 @@ pub struct SnapshotArtifacts {
 /// 不正なファイル、負の行数やバイト数、履歴と重複するスナップショット ID、集計や行 ID
 /// のオーバーフロー、操作とファイルの状態の不一致はエラーにする。
 pub fn build_snapshot(input: &SnapshotInput<'_>) -> Result<SnapshotArtifacts, String> {
+    build_snapshot_with_schema_id(input, None)
+}
+
+/// スキーマ ID を指定して、新しい Iceberg v3 のスナップショットを生成する。
+///
+/// `schema_id` が `None` の場合は、スキーマの内容から計算した ID を使う。
+pub fn build_snapshot_with_schema_id(
+    input: &SnapshotInput<'_>,
+    schema_id: Option<i32>,
+) -> Result<SnapshotArtifacts, String> {
     validate_input(input)?;
     // partition spec の履歴は、フィールド数、時間 transform の数、同一 spec 内の
     // (source-id, transform) の重複を、metadata.json を組み立てる前に確かめる
@@ -476,8 +486,11 @@ pub fn build_snapshot(input: &SnapshotInput<'_>) -> Result<SnapshotArtifacts, St
         Operation::Replace => {}
     }
 
-    let schema_id = schema::schema_id(input.fields);
-    let schema = schema::schema_json(input.fields);
+    let schema_id = schema_id.unwrap_or_else(|| schema::schema_id(input.fields));
+    if schema_id < 0 {
+        return Err(format!("invalid iceberg schema id: schema-id={schema_id}"));
+    }
+    let schema = schema::schema_json_with_id(input.fields, schema_id);
     // 保持するスナップショットが使ったスキーマも、読めるように metadata へ残す
     let mut history_schemas: Vec<String> = Vec::new();
     for entry in input.history {
@@ -1878,7 +1891,7 @@ mod deletion_snapshot_tests {
     use super::tests::{first_bounds, first_contains_null};
     use super::{
         DeleteFileInput, FileOrigin, Operation, SnapshotArtifacts, SnapshotFile, SnapshotInput,
-        build_snapshot,
+        build_snapshot, build_snapshot_with_schema_id,
     };
     use crate::iceberg::manifest::PartitionValueKind;
     use crate::parquet::schema::{DataType, Field};
@@ -3209,6 +3222,59 @@ mod deletion_snapshot_tests {
         assert!(
             error.contains("too many fields"),
             "フィールド数として拒否されていない: error={error}"
+        );
+    }
+
+    /// 指定したスキーマ ID を、スナップショットの metadata に書く。
+    #[test]
+    fn build_snapshot_with_schema_id_uses_the_requested_id() {
+        let sync = [[0x44_u8; 16]; 2];
+        let files = [file("tables/events/p/0/000000.parquet", 2, None, false)];
+        let input = SnapshotInput {
+            store_path: "s3://warehouse/events",
+            table: "events",
+            table_uuid: "00000000-0000-4000-8000-000000000000",
+            snapshot_id: 100,
+            parent_snapshot_id: None,
+            version: 1,
+            timestamp_ms: 1_700_000_000_000,
+            fields: &fields(),
+            operation: Operation::Append,
+            partitions: &[crate::iceberg::schema::PartitionLayout::time(
+                crate::iceberg::schema::PartitionTransform::Hour,
+            )],
+            default_spec_id: 0,
+            next_row_id: 0,
+            files: &files,
+            replaced: super::FileTotals::default(),
+            delete_files: &[],
+            history: &[],
+            metadata_log: &[],
+            previous_manifests: &[],
+            properties: &[],
+            sync_markers: sync,
+        };
+        let artifacts = build_snapshot_with_schema_id(&input, Some(7))
+            .expect("指定したスキーマ ID でスナップショットを作れる");
+        let json = ::nojson::RawJson::parse(
+            core::str::from_utf8(&artifacts.metadata).expect("metadata は UTF-8 である"),
+        )
+        .expect("metadata は JSON である");
+        let schema_id: i64 = json
+            .value()
+            .to_member("current-schema-id")
+            .expect("current-schema-id がある")
+            .required()
+            .expect("current-schema-id は必須である")
+            .try_into()
+            .expect("整数である");
+        assert_eq!(schema_id, 7, "指定したスキーマ ID が metadata に書かれる");
+
+        let error = build_snapshot_with_schema_id(&input, Some(-1))
+            .expect_err("負のスキーマ ID は拒否する");
+        assert!(
+            error.contains("schema-id=-1"),
+            "スキーマ ID の検証エラーになっていない: error={error}"
         );
     }
 }

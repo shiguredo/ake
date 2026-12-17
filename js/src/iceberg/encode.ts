@@ -81,6 +81,10 @@ export interface ReplacedFileTotals {
 /** Wasm の生成処理に渡す、現在と保持中の版の情報 */
 export interface EncodeIcebergOptions {
   readonly directory: string;
+  /** Iceberg のメタデータに書くストアの場所。省略した場合は OPFS の場所 */
+  readonly storePath?: string;
+  /** メタデータと manifest に書くスキーマ ID。省略した場合はスキーマから計算する */
+  readonly schemaId?: number;
   readonly table: string;
   readonly version: number;
   readonly operation: "append" | "replace" | "delete";
@@ -101,6 +105,8 @@ export interface EncodeIcebergOptions {
   readonly tableUuid?: string;
   readonly nextRowId?: bigint;
   readonly previous?: CatalogRecord;
+  /** 前の版の manifest list のエントリー。リモートの manifest を引き継ぐときに使う */
+  readonly previousManifests?: string;
   readonly retained?: readonly CatalogRecord[];
   readonly replaced?: ReplacedFileTotals;
   /** metadata.json の properties に、名前の対応表に加えて書く値 */
@@ -173,7 +179,8 @@ export async function encodeIcebergSnapshot(
   const snapshotId = randomSnapshotId();
   const decoder = new TextDecoder();
   const request = {
-    storePath: `opfs://${options.directory}`,
+    storePath: options.storePath ?? `opfs://${options.directory}`,
+    schemaId: options.schemaId?.toString(),
     table: options.table,
     tableUuid:
       options.previous === undefined ? (options.tableUuid ?? crypto.randomUUID()) : undefined,
@@ -193,7 +200,7 @@ export async function encodeIcebergSnapshot(
     files: [...options.files, ...(options.deletedFiles ?? [])],
     deleteFiles: options.deleteFiles,
     // 前の版の manifest list のエントリーを、そのまま次の版へ引き継ぐ
-    previousManifests: options.previous?.manifestsJson ?? "[]",
+    previousManifests: options.previousManifests ?? options.previous?.manifestsJson ?? "[]",
     properties: JSON.stringify(options.properties ?? {}),
     nextRowId: options.nextRowId?.toString(),
     // 保持版を JS で JSON として読んで作り直すと、64 bit の行 ID が丸められる。

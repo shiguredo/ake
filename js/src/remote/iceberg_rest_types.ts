@@ -72,6 +72,8 @@ export interface TableMetadata {
   readonly nextRowId: bigint;
   /** 現在のスナップショット ID。ない場合は null */
   readonly currentSnapshotId: bigint | null;
+  /** スナップショットの履歴 */
+  readonly snapshots: readonly Snapshot[];
   /** 現在のスキーマ ID */
   readonly currentSchemaId: number;
   /** スキーマの履歴 */
@@ -469,6 +471,40 @@ function parsePartitionSpec(value: JsonValue, path: string): PartitionSpec {
   };
 }
 
+/** スナップショットを読む */
+function parseSnapshot(value: JsonValue, path: string): Snapshot {
+  const object = requireObject(value, path);
+  const parentSnapshotId = object["parent-snapshot-id"];
+  const schemaId = object["schema-id"];
+  const firstRowId = object["first-row-id"];
+  const addedRows = object["added-rows"];
+  return {
+    snapshotId: requireBigInt(requireField(object, "snapshot-id", path), `${path}.snapshot-id`),
+    ...(parentSnapshotId === undefined || parentSnapshotId === null
+      ? {}
+      : {
+          parentSnapshotId: requireBigInt(parentSnapshotId, `${path}.parent-snapshot-id`),
+        }),
+    sequenceNumber: requireBigInt(
+      requireField(object, "sequence-number", path),
+      `${path}.sequence-number`,
+    ),
+    timestampMs: requireBigInt(requireField(object, "timestamp-ms", path), `${path}.timestamp-ms`),
+    manifestList: requireString(
+      requireField(object, "manifest-list", path),
+      `${path}.manifest-list`,
+    ),
+    summary: parseStringMap(requireField(object, "summary", path), `${path}.summary`),
+    ...(schemaId === undefined ? {} : { schemaId: requireInt32(schemaId, `${path}.schema-id`) }),
+    ...(firstRowId === undefined || firstRowId === null
+      ? {}
+      : { firstRowId: requireBigInt(firstRowId, `${path}.first-row-id`) }),
+    ...(addedRows === undefined || addedRows === null
+      ? {}
+      : { addedRows: requireBigInt(addedRows, `${path}.added-rows`) }),
+  };
+}
+
 /** カタログの設定を読む */
 export function parseCatalogConfig(value: JsonValue): CatalogConfig {
   const object = requireObject(value, "config");
@@ -523,6 +559,7 @@ export function parseTableMetadata(value: JsonValue): TableMetadata {
   const lastSequenceNumberValue = object["last-sequence-number"];
   const nextRowIdValue = object["next-row-id"];
   const propertiesValue = object["properties"];
+  const snapshotsValue = object["snapshots"];
   return {
     formatVersion,
     tableUuid: requireString(requireField(object, "table-uuid", "metadata"), "metadata.table-uuid"),
@@ -534,6 +571,12 @@ export function parseTableMetadata(value: JsonValue): TableMetadata {
     nextRowId:
       nextRowIdValue === undefined ? 0n : requireBigInt(nextRowIdValue, "metadata.next-row-id"),
     currentSnapshotId,
+    snapshots:
+      snapshotsValue === undefined
+        ? []
+        : requireArray(snapshotsValue, "metadata.snapshots").map((snapshot, index) =>
+            parseSnapshot(snapshot, `metadata.snapshots[${index}]`),
+          ),
     currentSchemaId: requireInt32(
       requireField(object, "current-schema-id", "metadata"),
       "metadata.current-schema-id",

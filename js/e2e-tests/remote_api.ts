@@ -90,6 +90,66 @@ export interface BrowserS3TablesResult {
   readonly property: string;
 }
 
+/** ブラウザからローカルのテーブルをリモートへ push する設定 */
+export interface BrowserPushConfig {
+  /** ローカルのストアのディレクトリ */
+  readonly directory: string;
+  /** ローカルのテーブル名 */
+  readonly localTable: string;
+  /** S3 互換 API のエンドポイント */
+  readonly storageEndpoint: string;
+  /** S3 の SigV4 のリージョン */
+  readonly region: string;
+  /** S3 のアクセスキー ID */
+  readonly accessKeyId: string;
+  /** S3 のシークレットアクセスキー */
+  readonly secretAccessKey: string;
+  /** Iceberg REST Catalog の URL */
+  readonly catalogUri: string;
+  /** カタログの warehouse */
+  readonly warehouse: string;
+  /** カタログの Bearer トークン */
+  readonly token: string;
+  /** 書き込み先の名前空間 */
+  readonly namespace: readonly string[];
+  /** 書き込み先のテーブル名 */
+  readonly remoteTable: string;
+  /** リモートのストアのルート */
+  readonly storePath: string;
+  /** 最初に書く行の id。省略した場合は 1 */
+  readonly firstId?: number;
+  /** 次に書く行の id。省略した場合は 2 */
+  readonly secondId?: number;
+  /** 最初の push が失敗したら、同じスナップショットでもう一度 push するか */
+  readonly retryFirstPush?: boolean;
+}
+
+/** ブラウザから行った 1 回分の push の結果 */
+export interface BrowserPushStepResult {
+  /** テーブルを新しく作ったか */
+  readonly created: boolean;
+  /** push したローカルのスナップショット ID */
+  readonly localSnapshotId: string;
+  /** commit したリモートのスナップショット ID */
+  readonly remoteSnapshotId: string;
+}
+
+/** ブラウザから 3 回 push した結果 */
+export interface BrowserPushResult {
+  /** 1 回目の push */
+  readonly first: BrowserPushStepResult;
+  /** 2 回目の push */
+  readonly second: BrowserPushStepResult;
+  /** 同じスナップショットをもう一度 push した結果 */
+  readonly third: BrowserPushStepResult;
+  /** リモートのテーブルの UUID */
+  readonly tableUuid: string;
+  /** リモートのテーブルの場所 */
+  readonly location: string;
+  /** 最初の push が失敗したときのエラー。失敗しなかった場合は undefined */
+  readonly firstError?: string;
+}
+
 /** ブラウザのリモート結合テストで使う API */
 export interface RemoteAkeTestApi {
   /** S3 クライアントで Uint8Array と Blob を PUT し、HEAD で大きさを返す */
@@ -104,6 +164,8 @@ export interface RemoteAkeTestApi {
   readonly restUpdateExisting: (config: BrowserRestConfig) => Promise<BrowserRestUpdateResult>;
   /** S3 Tables の管理 API と Iceberg REST でテーブルを作成して更新する */
   readonly s3TablesRoundTrip: (config: BrowserS3TablesConfig) => Promise<BrowserS3TablesResult>;
+  /** ローカルのテーブルを 3 回 push し、初回作成、更新、同じスナップショットの再 push を確かめる */
+  readonly pushLocalTable: (config: BrowserPushConfig) => Promise<BrowserPushResult>;
 }
 
 declare global {

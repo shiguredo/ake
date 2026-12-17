@@ -27,6 +27,10 @@ export type { IcebergFieldDefinition } from "./encode.ts";
 interface BuildOptions {
   /** ストアの OPFS 上のディレクトリ名 */
   readonly directory: string;
+  /** Iceberg のメタデータに書くストアの場所。省略した場合は OPFS の場所 */
+  readonly storePath?: string;
+  /** メタデータと manifest に書くスキーマ ID。省略した場合はスキーマから計算する */
+  readonly schemaId?: number;
   /** テーブルの名前 */
   readonly table: string;
   /** 組み立ての対象にするスナップショット。暗号化したストアでは復号せずに取得する */
@@ -37,6 +41,8 @@ interface BuildOptions {
   readonly tableUuid?: string;
   /** 前のスナップショットにあったデータファイルと、追加時の情報 */
   readonly previousFiles?: ReadonlyMap<string, DataFileOrigin>;
+  /** 前の版の manifest list のエントリー。リモートの manifest を引き継ぐときに使う */
+  readonly previousManifests?: string;
   /** コンパクションで書き直した出力の、先頭行 ID とデータ sequence number */
   readonly rewrittenFiles?: ReadonlyMap<
     string,
@@ -80,7 +86,7 @@ export interface BuildIcebergJsonOptions extends BuildOptions {
 
 /** Iceberg のデータファイル 1 つ分の情報 */
 export interface IcebergDataFile {
-  /** Iceberg のメタデータに書く場所。opfs:// で始まる */
+  /** Iceberg のメタデータに書く場所。storePath と relativePath を連結したもの */
   readonly path: string;
   /** ストアのディレクトリからの相対パス */
   readonly relativePath: string;
@@ -108,7 +114,7 @@ export interface IcebergDataFile {
 
 /** 組み立てた Iceberg テーブルの情報 */
 export interface IcebergTableData {
-  /** テーブルの場所。iceberg_scan() に渡す */
+  /** テーブルの場所。ストアの場所とテーブル名から決まる */
   readonly tablePath: string;
   /** メタデータのバージョン */
   readonly version: number;
@@ -426,6 +432,7 @@ export async function buildIcebergFromFields(
   options: BuildFromFieldsOptions,
 ): Promise<IcebergTableData> {
   const { deleteFiles: buildDeleteFiles, ...encodeOptions } = options;
+  const storePath = options.storePath ?? `opfs://${options.directory}`;
   const encrypted = encryptedSourceOf(options);
   const entries = await collectFiles(options, encrypted);
   const version = options.version ?? 1;
@@ -483,7 +490,7 @@ export async function buildIcebergFromFields(
     ({ wire, segment, file, recordCount, statistics, splitOffsets }, index) => {
       const origin = originOf(fileOrigins, index);
       return {
-        path: `opfs://${options.directory}/${wire.relativePath}`,
+        path: `${storePath}/${wire.relativePath}`,
         relativePath: wire.relativePath,
         sizeInBytes: segment.bytes,
         recordCount,

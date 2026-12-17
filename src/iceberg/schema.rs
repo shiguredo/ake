@@ -722,7 +722,11 @@ pub(crate) fn schema_id(fields: &[Field]) -> i32 {
 
 /// ユーザーのカラム定義と、パーティション用のカラムを並べた Iceberg のスキーマを作る。
 pub(crate) fn schema_json(fields: &[Field]) -> String {
-    let schema_id = schema_id(fields);
+    schema_json_with_id(fields, schema_id(fields))
+}
+
+/// スキーマ ID を指定して、Iceberg のスキーマを作る。
+pub(crate) fn schema_json_with_id(fields: &[Field], schema_id: i32) -> String {
     nojson::json(|f| {
         f.object(|o| {
             o.member("type", "struct")?;

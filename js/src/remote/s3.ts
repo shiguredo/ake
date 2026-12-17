@@ -57,6 +57,12 @@ export interface S3HeadOptions {
   readonly signal?: AbortSignal;
 }
 
+/** オブジェクトを読み込むときの指定 */
+export interface S3GetOptions {
+  /** 中断するためのシグナル */
+  readonly signal?: AbortSignal;
+}
+
 /** S3 のバケットへのアドレスの形式 */
 export type S3Addressing = "path" | "virtual";
 
@@ -244,6 +250,35 @@ export class S3ObjectClient {
       return { size: BigInt(contentLength) };
     }
     return {};
+  }
+
+  /** オブジェクトを読み込む。存在しなければ undefined を返す */
+  async get(uri: string, options: S3GetOptions = {}): Promise<Uint8Array | undefined> {
+    const location = parseS3Uri(uri);
+    const url = s3ObjectUrlOf(this.#endpoint.href, this.#addressing, location);
+    const headers: Record<string, string> = { "x-amz-content-sha256": EMPTY_PAYLOAD_HASH };
+    const signed = await signAwsRequest({
+      method: "GET",
+      url,
+      headers,
+      payloadHash: EMPTY_PAYLOAD_HASH,
+      region: this.#region,
+      service: "s3",
+      credentials: await this.#credentialsOf(),
+      date: this.#now(),
+    });
+    const response = await this.#fetch(url, {
+      method: "GET",
+      headers: { ...headers, ...signed },
+      ...(options.signal === undefined ? {} : { signal: options.signal }),
+    });
+    if (response.status === STATUS_NOT_FOUND) {
+      return undefined;
+    }
+    if (!response.ok) {
+      throw await errorOfResponse(response, "GET");
+    }
+    return new Uint8Array(await response.arrayBuffer());
   }
 
   /** オブジェクトをアップロードする */
