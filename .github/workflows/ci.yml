@@ -123,7 +123,7 @@ jobs:
   remote-integration:
     name: remote-integration
     runs-on: ubuntu-26.04
-    timeout-minutes: 20
+    timeout-minutes: 30
     defaults:
       run:
         working-directory: js
@@ -140,11 +140,17 @@ jobs:
       AKE_REMOTE_S3TABLES_REST_URI: http://127.0.0.1:9000/s3tables/iceberg
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Rust のツールチェーンを用意する
+        run: rustup toolchain install
       - uses: voidzero-dev/setup-vp@12ac3887d08942687c0a9b09c59b320aacd7bf11 # v1.22.1
         with:
           working-directory: js
           node-version: "24"
           cache: true
+      - uses: ./.github/actions/setup-wasm-bindgen
+      # ブラウザの結合テストは Store を使うため、Wasm を先にビルドする
+      - name: Wasm をビルドする
+        run: vp run build
       # kikyo-local は S3 互換 API と Iceberg REST Catalog API を提供する。
       # GHCR の latest は手動更新のため、検証したイメージの digest を固定する
       - name: 実サービスを起動する
@@ -171,7 +177,8 @@ jobs:
         run: vp test run --config vitest.integration.config.ts tests/integration/s3.test.ts tests/integration/iceberg_rest_catalog.test.ts tests/integration/s3tables.test.ts
       - name: Playwright のブラウザを用意する
         run: vp exec playwright install --with-deps chromium webkit
-      # push したテーブルを DuckDB の iceberg 拡張で読み戻すため、CLI と拡張を固定する
+      # push したテーブルを DuckDB の iceberg 拡張で読み戻すため、CLI を固定する。
+      # 拡張は DuckDB v2.0.1 のリポジトリから取得する
       - name: DuckDB CLI を用意する
         run: |
           mkdir -p "$HOME/.local/bin"
