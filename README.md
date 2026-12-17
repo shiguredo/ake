@@ -227,23 +227,38 @@ Browser Data Lake Ake は鍵を保存しないため、次に開くときも同�
 
 暗号化したストアからは push できません。前回の push 後にコンパクションなどでローカルのデータファイルが置き換わった場合も、次の push は失敗します。
 
-以下は [Amazon S3 Tables の Iceberg REST エンドポイント](https://docs.aws.amazon.com/AmazonS3/latest/userguide/s3-tables-integrating-open-source.html) に接続するための `catalog` の設定例です。`tableBucketArn` にはテーブルバケットの ARN を、`credentials` にはアプリケーションが取得した AWS の一時認証情報を指定します。
+Amazon S3 Tables では、テーブルの作成時に保存先が自動で決まるため、`storePath` は省略します。`Store.push()` はカタログが返した保存先にファイルを書き込みます。
+
+以下は [Amazon S3 Tables の Iceberg REST エンドポイント](https://docs.aws.amazon.com/AmazonS3/latest/userguide/s3-tables-integrating-open-source.html) を使う設定例です。`tableBucketArn` にはテーブルバケットの ARN を、`credentials` にはアプリケーションが取得した AWS の一時認証情報を指定します。AWS 上でのテーブル作成とデータの push はまだ検証していません。
 
 ```typescript
 import { sigV4Auth } from "@shiguredo/ake";
 
 const region = "ap-northeast-1";
-const catalog = {
-  uri: `https://s3tables.${region}.amazonaws.com/iceberg`,
-  warehouse: tableBucketArn,
-  auth: sigV4Auth({ region, service: "s3tables", credentials }),
-};
-```
 
-Amazon S3 Tables はテーブルの保存先を自動で決めます。一方、現在の `Store.push()` は新しいテーブルの保存先を `storePath` から組み立てます。AWS 上でテーブルを作成してデータを push するところまでは、まだ検証していません。
+await store.commit();
+const result = await store.push({
+  table: "events",
+  namespace: ["sales"],
+  remoteTable: "events",
+  catalog: {
+    uri: `https://s3tables.${region}.amazonaws.com/iceberg`,
+    warehouse: tableBucketArn,
+    auth: sigV4Auth({ region, service: "s3tables", credentials }),
+  },
+  storage: {
+    endpoint: `https://s3.${region}.amazonaws.com`,
+    region,
+    addressing: "virtual",
+    credentials,
+  },
+});
+```
 
 <details>
 <summary>S3 互換ストレージと Iceberg REST Catalog を組み合わせて push する例</summary>
+
+保存先を自分で決める場合は、`storePath` を指定します。この例では、テーブルを `s3://warehouse/sales/tables/events` に作成します。
 
 ```typescript
 import { bearerAuth } from "@shiguredo/ake";

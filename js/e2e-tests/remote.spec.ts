@@ -184,11 +184,17 @@ test("ブラウザから S3 Tables の管理 API と Iceberg REST を操作で�
   assert.equal(result.property, "ok");
 });
 
-test("ブラウザからローカルのテーブルをリモートへ push できる", async ({ page }) => {
+/** テーブルの新規作成、増分の追記、同じスナップショットの再送を確かめる */
+async function checkPush(page: Page, suffix: string, storePath?: string): Promise<void> {
   await openRemotePage(page);
-  const suffix = randomUUID().replaceAll("-", "").slice(0, 12);
   const namespace = [`push_${suffix}`];
-  const storePath = `s3://${S3_BUCKET}/push-${suffix}`;
+  // カタログが location を無視する場合でも、実際に送った作成要求を検査する
+  const createRequests: unknown[] = [];
+  page.on("request", (request) => {
+    if (request.method() === "POST" && new URL(request.url()).pathname.endsWith("/tables")) {
+      createRequests.push(request.postDataJSON());
+    }
+  });
   const result = await page.evaluate((config) => window.remoteAkeTest.pushLocalTable(config), {
     directory: `push-${suffix}`,
     localTable: "events",
@@ -201,8 +207,18 @@ test("ブラウザからローカルのテーブルをリモートへ push で�
     token: REST_TOKEN,
     namespace,
     remoteTable: "events",
-    storePath,
+    ...(storePath === undefined ? {} : { storePath }),
   });
+  assert.equal(createRequests.length, 1);
+  const [request] = createRequests;
+  assert.ok(typeof request === "object" && request !== null);
+  if (storePath === undefined) {
+    assert.ok(!("location" in request));
+  } else {
+    assert.ok("location" in request);
+    assert.equal(request.location, `${storePath}/tables/events`);
+    assert.equal(result.location, request.location);
+  }
   assert.equal(result.first.created, true);
   assert.equal(result.second.created, false);
   assert.equal(result.third.created, false);
@@ -211,7 +227,6 @@ test("ブラウザからローカルのテーブルをリモートへ push で�
   assert.equal(result.third.localSnapshotId, result.second.localSnapshotId);
   assert.equal(result.third.remoteSnapshotId, result.second.remoteSnapshotId);
   assert.match(result.tableUuid, /^[0-9a-f-]{36}$/iu);
-  assert.equal(result.location, `${storePath}/tables/events`);
 
   // commit の応答だけでなく、カタログから読み直しても最新の snapshot が公開されている
   const catalog = await IcebergRestCatalogClient.connect({
@@ -224,12 +239,29 @@ test("ブラウザからローカルのテーブルをリモートへ push で�
   assert.equal(loaded.metadata.currentSnapshotId, BigInt(result.second.remoteSnapshotId));
   assert.equal(loaded.metadata.location, result.location);
 
+  // 初回も増分も、カタログが返した保存先の下に manifest list を置く
+  const location = result.location.replace(/\/+$/u, "");
+  assert.equal(loaded.metadata.snapshots.length, 2);
+  for (const snapshot of loaded.metadata.snapshots) {
+    assert.ok(snapshot.manifestList.startsWith(`${location}/writers/`));
+  }
+
   // push したリモートの metadata とファイルを、実際の DuckDB から読み戻す
   assert.ok(loaded.metadataLocation !== null);
   assert.deepEqual(readDuckDbRows(loaded.metadataLocation), [
     { id: 1, label: "one", _row_id: 0 },
     { id: 2, label: "two", _row_id: 1 },
   ]);
+}
+
+test("storePath を省略するとカタログが決めた保存先へ push できる", async ({ page }) => {
+  const suffix = randomUUID().replaceAll("-", "").slice(0, 12);
+  await checkPush(page, suffix);
+});
+
+test("storePath を指定するとその配下にテーブルを作って push できる", async ({ page }) => {
+  const suffix = randomUUID().replaceAll("-", "").slice(0, 12);
+  await checkPush(page, suffix, `s3://${S3_BUCKET}/push-${suffix}`);
 });
 
 test("push の再試行は同じ Idempotency-Key とリクエスト本文を再送する", async ({ page }) => {

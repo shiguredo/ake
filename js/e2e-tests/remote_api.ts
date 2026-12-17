@@ -114,8 +114,8 @@ export interface BrowserPushConfig {
   readonly namespace: readonly string[];
   /** 書き込み先のテーブル名 */
   readonly remoteTable: string;
-  /** リモートのストアのルート */
-  readonly storePath: string;
+  /** リモートのストアのルート。省略した場合はカタログが保存先を決める */
+  readonly storePath?: string;
   /** 最初に書く行の id。省略した場合は 1 */
   readonly firstId?: number;
   /** 次に書く行の id。省略した場合は 2 */

@@ -220,10 +220,14 @@ const store = await Store.open({
 | `table` | ローカルのテーブル名 |
 | `namespace` | 書き込み先の名前空間 |
 | `remoteTable` | 書き込み先のテーブル名。`table` と同じ名前を指定する |
-| `storePath` | リモートのストアのルート。例: `s3://warehouse/sales` |
+| `storePath` | 新規テーブルの保存先を組み立てるルート。省略するとカタログが保存先を決める |
 | `catalog` | `IcebergRestCatalogClientOptions`。`uri`、`warehouse`、`auth` などを指定する |
 | `storage` | `S3ObjectClientOptions`。`endpoint`、`region`、`credentials` などを指定する |
 | `conflictRetry` | カタログ競合時の再試行設定。`maxAttempts` (既定 3) と `initialDelayMs` (既定 100) を指定できる |
+
+Amazon S3 Tables では `storePath` を省略する。この場合、テーブルの作成要求に `location` を含めない。`storePath` を指定した場合は、末尾のスラッシュを除き、`<storePath>/tables/<remoteTable>` を `location` に指定する。空文字列とスラッシュだけの文字列は指定できない。
+
+新規作成時も既存テーブルへの追記時も、ファイルの書き込みにはカタログが返した `metadata.location` を使う。`storePath` で既存テーブルの保存先は変更できない。
 
 カタログの認証には `bearerAuth()` または `sigV4Auth()` を使う。S3 の CORS では `GET`、`PUT`、`HEAD` と認証ヘッダーを許可する必要がある。
 
@@ -234,7 +238,8 @@ const store = await Store.open({
 - ローカルとリモートの削除ベクターは未対応
 - partition spec の履歴があるテーブルは未対応
 - 暗号化したストアは未対応
-- push の状態は IndexedDB に保存する。対象はローカルのディレクトリ、カタログ、ストレージの接続先、保存先、名前空間、テーブルごとに分ける
+
+push の状態は IndexedDB に保存し、ローカルのディレクトリ、カタログ、ストレージの接続先、`storePath`、名前空間、テーブルごとに分ける。同じテーブルへの push で `storePath` の指定と省略を切り替えると、別の送信先として扱われ、送信済みの行が重複するおそれがある。初回と同じ指定を続けること。
 
 push の結果は `StorePushResult` で、作成したかどうか、ローカルとリモートのスナップショット ID、テーブル UUID、場所を返す。`Idempotency-Key` と保留中のリクエストは IndexedDB に保存し、失敗した場合は同じキーと本文で再送する。
 

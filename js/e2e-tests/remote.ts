@@ -189,7 +189,7 @@ const api: RemoteAkeTestApi = {
         table: config.localTable,
         namespace: config.namespace,
         remoteTable: config.remoteTable,
-        storePath: config.storePath,
+        ...(config.storePath === undefined ? {} : { storePath: config.storePath }),
         catalog: {
           uri: config.catalogUri,
           warehouse: config.warehouse,
