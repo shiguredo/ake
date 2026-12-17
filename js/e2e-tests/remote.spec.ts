@@ -14,6 +14,7 @@ import type { Page } from "@playwright/test";
 
 import { bearerAuth } from "../src/remote/auth.ts";
 import { IcebergRestCatalogClient } from "../src/remote/iceberg_rest_catalog.ts";
+import { uuidV7 } from "../src/remote/uuid.ts";
 import { environmentOf } from "../tests/integration/support.ts";
 
 /** 結合テストで使う S3 互換サービスの接続情報 */
@@ -106,7 +107,7 @@ test("ブラウザから既存の Iceberg テーブルを読み込んで更新�
     token: REST_TOKEN,
     namespace,
     table: "events",
-    idempotencyKey: randomUUID(),
+    idempotencyKey: uuidV7(),
   });
   assert.equal(result.tableUuid, seeded.tableUuid);
   assert.equal(result.property, "ok");

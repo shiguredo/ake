@@ -156,7 +156,7 @@ jobs:
             --env KIKYO_LOCAL_SECRET_KEY=admin \
             --env KIKYO_LOCAL_DATA_DIR=/data \
             --env KIKYO_LOCAL_ICEBERG_WAREHOUSE=warehouse \
-            ghcr.io/shiguredo/kikyo-local@sha256:171f96db900ac56ef2a9227ebaf0206af08f2b632a0a4b1ab9ac33b789332d8a
+            ghcr.io/shiguredo/kikyo-local@sha256:2f77c63bf96efd7ca5b93db01de430611f7474b083e51095bd7291e25dc61112
           for attempt in $(seq 1 60); do
             if curl -sS -o /dev/null http://127.0.0.1:9000/ 2>/dev/null; then
               echo "services are ready"
