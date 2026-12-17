@@ -539,18 +539,31 @@ function Summary({ data }: { readonly data: Results }): JSX.Element {
  * 高さを固定し、メッセージの長さが変わっても、ほかの部分の位置が動かないようにする。
  * メッセージがあるときは、確保した高さ全体を色のついた枠で埋める。
  */
-function StatusMessage(): JSX.Element {
+/**
+ * 操作の結果を表示する
+ *
+ * ステータスはシグナルを直接読まず、親から props で受け取る。ボタンの disabled は
+ * 親の running シグナルから決まるため、別コンポーネントで直接読むと、ステータスだけが
+ * 先に描画されてボタンがまだ無効に見えることがある。親と同じ描画で更新する。
+ */
+function StatusMessage({
+  message,
+  error,
+}: {
+  readonly message: string;
+  readonly error: boolean;
+}): JSX.Element {
   return (
     <div class="pointer-events-none sticky top-2 z-10 h-24">
-      {status.value !== "" && (
+      {message !== "" && (
         <output
           class={`${
-            statusError.value
+            error
               ? "border-red-300 bg-red-50 text-red-900"
               : "border-ake-200 bg-ake-50 text-ake-950"
           } pointer-events-auto block h-full overflow-y-auto rounded-lg border px-3 py-2 text-base font-medium shadow-sm`}
         >
-          {status.value}
+          {message}
         </output>
       )}
     </div>
@@ -575,7 +588,7 @@ function EncryptionApp(): JSX.Element {
           Ake と DuckDB-Wasm Iceberg 拡張のサンプルに戻る
         </a>
       </header>
-      <StatusMessage />
+      <StatusMessage message={status.value} error={statusError.value} />
       <section class="rounded-lg border border-slate-200 bg-white p-4 shadow-sm">
         <h2 class="mb-3 text-lg font-semibold">1. パスキーを登録</h2>
         <p class="my-2 text-sm text-slate-600">

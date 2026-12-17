@@ -238,9 +238,16 @@ export const test = base.extend<TestFixtures, WorkerFixtures>({
     if (browserName !== "webkit") {
       const browser = await browserProvider();
       const context = await browser.newContext(options);
+      let contextFinished = false;
+      context.on("close", () => {
+        if (!contextFinished) {
+          process.stderr.write(`context closed unexpectedly: browser=${browserName}\n`);
+        }
+      });
       try {
         await use(context);
       } finally {
+        contextFinished = true;
         await context.close();
       }
       return;
@@ -254,20 +261,39 @@ export const test = base.extend<TestFixtures, WorkerFixtures>({
       headless,
       ...options,
     });
+    let contextFinished = false;
+    context.on("close", () => {
+      if (!contextFinished) {
+        process.stderr.write(`context closed unexpectedly: browser=${browserName}\n`);
+      }
+    });
     try {
       await use(context);
     } finally {
+      contextFinished = true;
       await removeStoreDirectories(context, baseURL);
       await context.close();
       await rm(userDataDir, { recursive: true, force: true });
     }
   },
 
-  page: async ({ context }, use) => {
+  page: async ({ context, browserName }, use) => {
     const page = await context.newPage();
+    let pageFinished = false;
+    page.on("crash", () => {
+      if (!pageFinished) {
+        process.stderr.write(`page crashed: browser=${browserName}\n`);
+      }
+    });
+    page.on("close", () => {
+      if (!pageFinished) {
+        process.stderr.write(`page closed unexpectedly: browser=${browserName}\n`);
+      }
+    });
     try {
       await use(page);
     } finally {
+      pageFinished = true;
       await page.close();
     }
   },

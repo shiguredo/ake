@@ -257,6 +257,9 @@ jobs:
       # examples のジョブでもビルドする
       - run: vp run build
       - run: vp exec playwright test ${{ matrix.projects }}
+        env:
+          # macOS の WebKit がページを閉じる原因を調べるため、ブラウザのログを残す
+          DEBUG: ${{ matrix.browser == 'webkit-macos' && 'pw:browser*' || '' }}
       # 失敗したときだけ、Playwright が残した診断情報を保存する。調査に必要なのは直近の
       # 失敗であるため、保存する期間は 7 日にする
       - name: 失敗時のテスト結果をアップロードする
