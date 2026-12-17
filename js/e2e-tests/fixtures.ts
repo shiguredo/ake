@@ -222,6 +222,7 @@ export const test = base.extend<TestFixtures, WorkerFixtures>({
       viewport,
     },
     use,
+    testInfo,
   ) => {
     // 前のテストが残した名前を捨てる。WebKit 以外では OPFS がコンテキストと一緒に
     // 消えるが、名前が残ると、あとで WebKit のテストが削除しようとする
@@ -235,12 +236,23 @@ export const test = base.extend<TestFixtures, WorkerFixtures>({
       userAgent,
       viewport,
     });
+    // テストの実行中にコンテキストが閉じると、テスト本体の失敗原因がページ操作の
+    // エラーだけになる。どのブラウザのどのテストで閉じたかをログに残す。
     if (browserName !== "webkit") {
       const browser = await browserProvider();
       const context = await browser.newContext(options);
+      let contextFinished = false;
+      context.on("close", () => {
+        if (!contextFinished) {
+          process.stderr.write(
+            `context closed during test: browser=${browserName}, test=${testInfo.title}\n`,
+          );
+        }
+      });
       try {
         await use(context);
       } finally {
+        contextFinished = true;
         await context.close();
       }
       return;
@@ -254,20 +266,47 @@ export const test = base.extend<TestFixtures, WorkerFixtures>({
       headless,
       ...options,
     });
+    let contextFinished = false;
+    context.on("close", () => {
+      if (!contextFinished) {
+        process.stderr.write(
+          `context closed during test: browser=${browserName}, test=${testInfo.title}\n`,
+        );
+      }
+    });
     try {
       await use(context);
     } finally {
+      contextFinished = true;
       await removeStoreDirectories(context, baseURL);
       await context.close();
       await rm(userDataDir, { recursive: true, force: true });
     }
   },
 
-  page: async ({ context }, use) => {
+  // テストの実行中にページが閉じる・クラッシュすると、テスト本体は
+  // 「page, context or browser has been closed」というエラーになる。原因を追えるよう、
+  // テスト名と一緒にログへ残す。テストが意識的に page.close() を呼んだ場合も残るため、
+  // テスト名を見て判断する。
+  page: async ({ context, browserName }, use, testInfo) => {
     const page = await context.newPage();
+    let pageFinished = false;
+    page.on("crash", () => {
+      if (!pageFinished) {
+        process.stderr.write(`page crashed: browser=${browserName}, test=${testInfo.title}\n`);
+      }
+    });
+    page.on("close", () => {
+      if (!pageFinished) {
+        process.stderr.write(
+          `page closed during test: browser=${browserName}, test=${testInfo.title}\n`,
+        );
+      }
+    });
     try {
       await use(page);
     } finally {
+      pageFinished = true;
       await page.close();
     }
   },
