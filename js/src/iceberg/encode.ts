@@ -105,6 +105,8 @@ export interface EncodeIcebergOptions {
   readonly tableUuid?: string;
   readonly nextRowId?: bigint;
   readonly previous?: CatalogRecord;
+  /** 前の版の manifest list のエントリー。リモートの manifest を引き継ぐときに使う */
+  readonly previousManifests?: string;
   readonly retained?: readonly CatalogRecord[];
   readonly replaced?: ReplacedFileTotals;
   /** metadata.json の properties に、名前の対応表に加えて書く値 */
@@ -198,7 +200,7 @@ export async function encodeIcebergSnapshot(
     files: [...options.files, ...(options.deletedFiles ?? [])],
     deleteFiles: options.deleteFiles,
     // 前の版の manifest list のエントリーを、そのまま次の版へ引き継ぐ
-    previousManifests: options.previous?.manifestsJson ?? "[]",
+    previousManifests: options.previousManifests ?? options.previous?.manifestsJson ?? "[]",
     properties: JSON.stringify(options.properties ?? {}),
     nextRowId: options.nextRowId?.toString(),
     // 保持版を JS で JSON として読んで作り直すと、64 bit の行 ID が丸められる。

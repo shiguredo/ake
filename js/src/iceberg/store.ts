@@ -165,7 +165,7 @@ export interface StorePushOptions {
   readonly table: string;
   /** 書き込み先の名前空間 */
   readonly namespace: readonly string[];
-  /** 書き込み先のテーブル名 */
+  /** 書き込み先のテーブル名。ローカルの table と同じ名前を指定する */
   readonly remoteTable: string;
   /** リモートのストアのルート。例: s3://warehouse/sales */
   readonly storePath: string;
@@ -2756,8 +2756,14 @@ export class IcebergStore {
    * ローカルのテーブルをリモートの Iceberg REST Catalog と S3 へ push する
    *
    * このストアのローカルのスナップショットを開き、指定したテーブルをリモートへ
-   * 書き込む。同じスナップショットを再び push しても、リモートへ重複した
-   * commit は送らない。
+   * 書き込む。初回はローカルの全データを送り、2 回目以降は前回の push 以降に
+   * 増えたデータだけを追記する。リモートの既存の manifest は引き継ぐため、
+   * 別のクライアントが追加した行も残る。同じスナップショットを再び push しても、
+   * リモートへ重複した commit は送らない。
+   *
+   * ローカルは format-version 3 のみ、削除ベクターと暗号化ストアは未対応である。
+   * 前回の push 以降にローカルのファイルが置き換えられた場合、partition spec の
+   * 履歴がある場合、リモートに削除 manifest がある場合はエラーにする。
    */
   async push(options: StorePushOptions): Promise<PushTableResult> {
     validateOptions("Store.push", options, [
@@ -2782,8 +2788,16 @@ export class IcebergStore {
     if (typeof options.remoteTable !== "string" || options.remoteTable === "") {
       throw new TypeError("Store.push.remoteTable must be a non-empty string");
     }
+    if (options.remoteTable !== options.table) {
+      throw new TypeError(
+        `Store.push.remoteTable must match Store.push.table: expected=${options.table}, actual=${options.remoteTable}`,
+      );
+    }
     if (typeof options.storePath !== "string" || options.storePath === "") {
       throw new TypeError("Store.push.storePath must be a non-empty string");
+    }
+    if (this.#encryption !== undefined) {
+      throw new Error("Store.push is not supported for encrypted stores");
     }
     const catalog = await IcebergRestCatalogClient.connect(options.catalog);
     const storage = new S3ObjectClient(options.storage);

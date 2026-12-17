@@ -1,0 +1,526 @@
+// Iceberg の manifest list を読み、リモートの既存 manifest を引き継ぐ情報を作る。
+//
+// リモートへ追記するときは、現在のスナップショットが参照する manifest を
+// そのまま次のスナップショットへ引き継ぐ。manifest list は Avro の Object
+// Container File であり、ここでは Iceberg v3 の manifest list を読むために
+// 必要な範囲の Avro デコーダを持つ。
+//
+// 根拠: Apache Avro Specification 1.12.0 の "Object Container Files" 節と
+// "Binary Encoding" 節、Apache Iceberg Table Spec の "Manifest Lists" 節。
+// 仕様は将来変更される可能性がある。
+
+// oxlint-disable unicorn/no-null -- Avro の null 値を表現するため
+
+/** リモートの manifest list 1 エントリー分の情報 */
+export interface RemoteManifestListEntry {
+  readonly content: number;
+  readonly partitionSpecId: number;
+  readonly manifestPath: string;
+  readonly manifestLength: string;
+  readonly sequenceNumber: string;
+  readonly addedSnapshotId: string;
+  readonly addedDataFiles: number;
+  readonly existingDataFiles: number;
+  readonly deletedDataFiles: number;
+  readonly addedRows: string;
+  readonly existingRows: string;
+  readonly deletedRows: string;
+  readonly minSequenceNumber: string;
+  readonly firstRowId?: string;
+  readonly partitionSummaries: readonly [];
+}
+
+/** Avro スキーマのフィールド */
+interface AvroField {
+  readonly name: string;
+  readonly type: AvroSchema;
+}
+
+/** Avro スキーマ */
+type AvroSchema =
+  | string
+  | readonly AvroSchema[]
+  | {
+      readonly kind: "record";
+      readonly name: string | undefined;
+      readonly fields: readonly AvroField[];
+    }
+  | { readonly kind: "array"; readonly items: AvroSchema }
+  | { readonly kind: "map"; readonly values: AvroSchema }
+  | {
+      readonly kind: "enum";
+      readonly name: string | undefined;
+      readonly symbols: readonly string[];
+    }
+  | { readonly kind: "fixed"; readonly name: string | undefined; readonly size: number }
+  | { readonly kind: "primitive"; readonly name: string };
+
+/** オブジェクトかどうかを返す */
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/** 配列かどうかを返す */
+function isArray(value: unknown): value is readonly unknown[] {
+  return Array.isArray(value);
+}
+
+/** JSON の値を Avro スキーマにする */
+function parseAvroSchema(value: unknown): AvroSchema {
+  if (typeof value === "string") {
+    return value;
+  }
+  if (isArray(value)) {
+    return value.map((item) => parseAvroSchema(item));
+  }
+  if (!isRecord(value)) {
+    throw new Error("invalid avro schema: expected an object");
+  }
+  const { type, name } = value;
+  if (isArray(type)) {
+    return parseAvroSchema(type);
+  }
+  if (typeof type !== "string") {
+    throw new TypeError(`invalid avro schema: type=${JSON.stringify(type)}`);
+  }
+  const optionalName = typeof name === "string" ? name : undefined;
+  switch (type) {
+    case "record": {
+      const { fields } = value;
+      if (!isArray(fields)) {
+        throw new Error("invalid avro record schema: fields must be an array");
+      }
+      return {
+        kind: "record",
+        name: optionalName,
+        fields: fields.map((field) => {
+          if (!isRecord(field)) {
+            throw new Error("invalid avro record field schema");
+          }
+          const { name: fieldName, type: fieldType } = field;
+          if (typeof fieldName !== "string") {
+            throw new TypeError("invalid avro record field name");
+          }
+          return { name: fieldName, type: parseAvroSchema(fieldType) };
+        }),
+      };
+    }
+    case "array": {
+      const { items } = value;
+      return { kind: "array", items: parseAvroSchema(items) };
+    }
+    case "map": {
+      const { values } = value;
+      return { kind: "map", values: parseAvroSchema(values) };
+    }
+    case "enum": {
+      const { symbols } = value;
+      if (!isArray(symbols) || symbols.some((symbol) => typeof symbol !== "string")) {
+        throw new Error("invalid avro enum schema: symbols must be strings");
+      }
+      return {
+        kind: "enum",
+        name: optionalName,
+        symbols: symbols.filter((symbol): symbol is string => typeof symbol === "string"),
+      };
+    }
+    case "fixed": {
+      const { size } = value;
+      if (typeof size !== "number" || !Number.isSafeInteger(size) || size < 0) {
+        throw new Error("invalid avro fixed schema: size must be a non-negative integer");
+      }
+      return { kind: "fixed", name: optionalName, size };
+    }
+    default: {
+      return { kind: "primitive", name: type };
+    }
+  }
+}
+
+/** 名前付きの Avro 型を、スキーマから集める */
+function registerNamedSchemas(schema: AvroSchema, registry: Map<string, AvroSchema>): void {
+  if (typeof schema === "string") {
+    return;
+  }
+  if (isArray(schema)) {
+    for (const branch of schema) {
+      registerNamedSchemas(branch, registry);
+    }
+    return;
+  }
+  if (
+    (schema.kind === "record" || schema.kind === "enum" || schema.kind === "fixed") &&
+    schema.name !== undefined
+  ) {
+    registry.set(schema.name, schema);
+  }
+  switch (schema.kind) {
+    case "record": {
+      for (const field of schema.fields) {
+        registerNamedSchemas(field.type, registry);
+      }
+      break;
+    }
+    case "array": {
+      registerNamedSchemas(schema.items, registry);
+      break;
+    }
+    case "map": {
+      registerNamedSchemas(schema.values, registry);
+      break;
+    }
+    case "enum":
+    case "fixed":
+    case "primitive": {
+      break;
+    }
+    default: {
+      break;
+    }
+  }
+}
+
+/** Avro のバイナリ表現を読むカーソル */
+class AvroCursor {
+  readonly #bytes: Uint8Array;
+  #offset = 0;
+  readonly #view: DataView;
+
+  constructor(bytes: Uint8Array) {
+    this.#bytes = bytes;
+    this.#view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  }
+
+  /** 残りのバイト数 */
+  get remaining(): number {
+    return this.#bytes.byteLength - this.#offset;
+  }
+
+  /** 指定した長さのバイト列を読む */
+  bytes(length: number): Uint8Array {
+    if (!Number.isSafeInteger(length) || length < 0 || length > this.remaining) {
+      throw new Error(`invalid avro bytes length: length=${String(length)}`);
+    }
+    const value = this.#bytes.subarray(this.#offset, this.#offset + length);
+    this.#offset += length;
+    return value;
+  }
+
+  /** 符号付きの long を読む */
+  long(): bigint {
+    let result = 0n;
+    let shift = 0n;
+    while (true) {
+      if (this.#offset >= this.#bytes.byteLength) {
+        throw new Error("unexpected end of avro input");
+      }
+      const byte = this.#bytes[this.#offset] ?? 0;
+      this.#offset += 1;
+      result |= BigInt(byte & 127) << shift;
+      if ((byte & 128) === 0) {
+        break;
+      }
+      shift += 7n;
+      if (shift > 63n) {
+        throw new Error("avro long is too large");
+      }
+    }
+    return (result >> 1n) ^ -(result & 1n);
+  }
+
+  /** 符号付きの int を読む */
+  int(): number {
+    const value = Number(this.long());
+    if (!Number.isSafeInteger(value)) {
+      throw new TypeError("avro int is out of range");
+    }
+    return value;
+  }
+
+  /** 長さ付きのバイト列を読む */
+  sized(): Uint8Array {
+    const length = this.long();
+    if (length < 0n || length > BigInt(Number.MAX_SAFE_INTEGER)) {
+      throw new Error(`invalid avro length: length=${String(length)}`);
+    }
+    return this.bytes(Number(length));
+  }
+
+  /** 文字列を読む */
+  string(): string {
+    return new TextDecoder().decode(this.sized());
+  }
+
+  /** 32 bit の浮動小数点数を読む */
+  float(): number {
+    if (this.remaining < 4) {
+      throw new Error("unexpected end of avro float");
+    }
+    const value = this.#view.getFloat32(this.#offset, true);
+    this.#offset += 4;
+    return value;
+  }
+
+  /** 64 bit の浮動小数点数を読む */
+  double(): number {
+    if (this.remaining < 8) {
+      throw new Error("unexpected end of avro double");
+    }
+    const value = this.#view.getFloat64(this.#offset, true);
+    this.#offset += 8;
+    return value;
+  }
+}
+
+/** Avro の値を読む */
+function decodeAvroValue(
+  cursor: AvroCursor,
+  schema: AvroSchema,
+  named: ReadonlyMap<string, AvroSchema>,
+): unknown {
+  if (typeof schema === "string") {
+    switch (schema) {
+      case "null": {
+        return null;
+      }
+      case "boolean": {
+        return cursor.long() !== 0n;
+      }
+      case "int": {
+        return cursor.int();
+      }
+      case "long": {
+        return cursor.long();
+      }
+      case "float": {
+        return cursor.float();
+      }
+      case "double": {
+        return cursor.double();
+      }
+      case "bytes": {
+        return cursor.sized();
+      }
+      case "string": {
+        return cursor.string();
+      }
+      default: {
+        const referenced = named.get(schema);
+        if (referenced === undefined) {
+          throw new Error(`unknown avro type: type=${schema}`);
+        }
+        return decodeAvroValue(cursor, referenced, named);
+      }
+    }
+  }
+  if (isArray(schema)) {
+    const index = cursor.long();
+    if (index < 0n || index >= BigInt(schema.length)) {
+      throw new Error(`invalid avro union index: index=${String(index)}`);
+    }
+    const branch = schema[Number(index)];
+    if (branch === undefined) {
+      throw new Error(`invalid avro union index: index=${String(index)}`);
+    }
+    return decodeAvroValue(cursor, branch, named);
+  }
+  switch (schema.kind) {
+    case "record": {
+      const record: Record<string, unknown> = {};
+      for (const field of schema.fields) {
+        record[field.name] = decodeAvroValue(cursor, field.type, named);
+      }
+      return record;
+    }
+    case "array": {
+      const values: unknown[] = [];
+      decodeArray(cursor, () => {
+        values.push(decodeAvroValue(cursor, schema.items, named));
+      });
+      return values;
+    }
+    case "map": {
+      const values: Record<string, unknown> = {};
+      decodeArray(cursor, () => {
+        const key = cursor.string();
+        values[key] = decodeAvroValue(cursor, schema.values, named);
+      });
+      return values;
+    }
+    case "enum": {
+      const index = cursor.int();
+      const symbol = schema.symbols[index];
+      if (symbol === undefined) {
+        throw new Error(`invalid avro enum index: index=${index}`);
+      }
+      return symbol;
+    }
+    case "fixed": {
+      return cursor.bytes(schema.size);
+    }
+    case "primitive": {
+      return decodeAvroValue(cursor, schema.name, named);
+    }
+  }
+}
+
+/** Avro の配列または map のブロックを読む */
+function decodeArray(cursor: AvroCursor, readItem: (index: number) => void): void {
+  while (true) {
+    let count = cursor.long();
+    if (count === 0n) {
+      return;
+    }
+    if (count < 0n) {
+      count = -count;
+      cursor.long();
+    }
+    for (let index = 0n; index < count; index += 1n) {
+      readItem(Number(index));
+    }
+  }
+}
+
+/** ヘッダーの map を読む */
+function readMetadata(cursor: AvroCursor): Map<string, Uint8Array> {
+  const metadata = new Map<string, Uint8Array>();
+  while (true) {
+    let count = cursor.long();
+    if (count === 0n) {
+      return metadata;
+    }
+    if (count < 0n) {
+      count = -count;
+      cursor.long();
+    }
+    for (let index = 0n; index < count; index += 1n) {
+      const key = cursor.string();
+      metadata.set(key, cursor.sized());
+    }
+  }
+}
+
+/** OCF のヘッダーを読む */
+function readContainerHeader(cursor: AvroCursor): {
+  readonly schema: AvroSchema;
+  readonly sync: Uint8Array;
+} {
+  const magic = cursor.bytes(4);
+  if (magic[0] !== 79 || magic[1] !== 98 || magic[2] !== 106 || magic[3] !== 1) {
+    throw new Error("invalid avro object container file magic");
+  }
+  const metadata = readMetadata(cursor);
+  const schemaBytes = metadata.get("avro.schema");
+  if (schemaBytes === undefined) {
+    throw new Error("avro object container file has no avro.schema");
+  }
+  const codecBytes = metadata.get("avro.codec");
+  const codec = codecBytes === undefined ? "null" : new TextDecoder().decode(codecBytes);
+  if (codec !== "null") {
+    throw new Error(`unsupported avro codec for manifest list: codec=${codec}`);
+  }
+  const schema = parseAvroSchema(JSON.parse(new TextDecoder().decode(schemaBytes)) as unknown);
+  const sync = cursor.bytes(16);
+  return { schema, sync };
+}
+
+/** OCF のブロックを読む */
+function readContainerRecords(cursor: AvroCursor, schema: AvroSchema, sync: Uint8Array): unknown[] {
+  const named = new Map<string, AvroSchema>();
+  registerNamedSchemas(schema, named);
+  const records: unknown[] = [];
+  while (cursor.remaining > 0) {
+    const count = cursor.long();
+    if (count < 0n) {
+      throw new Error(`invalid avro block record count: count=${String(count)}`);
+    }
+    const size = cursor.long();
+    if (size < 0n) {
+      throw new Error(`invalid avro block size: size=${String(size)}`);
+    }
+    const block = cursor.bytes(Number(size));
+    const blockSync = cursor.bytes(16);
+    if (blockSync.length !== sync.length || blockSync.some((byte, index) => byte !== sync[index])) {
+      throw new Error("avro block sync marker mismatch");
+    }
+    const blockCursor = new AvroCursor(block);
+    for (let index = 0n; index < count; index += 1n) {
+      records.push(decodeAvroValue(blockCursor, schema, named));
+    }
+    if (blockCursor.remaining !== 0) {
+      throw new Error(`avro block has trailing bytes: bytes=${blockCursor.remaining}`);
+    }
+  }
+  return records;
+}
+
+/** 記録から文字列を取り出す */
+function stringField(record: Record<string, unknown>, name: string): string {
+  const value = record[name];
+  if (typeof value !== "string") {
+    throw new TypeError(`manifest list has no string: field=${name}`);
+  }
+  return value;
+}
+
+/** 記録から整数を取り出す */
+function intField(record: Record<string, unknown>, name: string): number {
+  const value = record[name];
+  if (typeof value === "number" && Number.isSafeInteger(value)) {
+    return value;
+  }
+  if (
+    typeof value === "bigint" &&
+    value >= BigInt(Number.MIN_SAFE_INTEGER) &&
+    value <= BigInt(Number.MAX_SAFE_INTEGER)
+  ) {
+    return Number(value);
+  }
+  throw new Error(`manifest list has no integer: field=${name}`);
+}
+
+/** 記録から long を取り出す */
+function longField(record: Record<string, unknown>, name: string): bigint {
+  const value = record[name];
+  if (typeof value === "bigint") {
+    return value;
+  }
+  if (typeof value === "number" && Number.isSafeInteger(value)) {
+    return BigInt(value);
+  }
+  throw new Error(`manifest list has no long: field=${name}`);
+}
+
+/** manifest list のバイト列を読み、引き継ぎ用のエントリーを返す */
+export function readManifestList(bytes: Uint8Array): readonly RemoteManifestListEntry[] {
+  const cursor = new AvroCursor(bytes);
+  const { schema, sync } = readContainerHeader(cursor);
+  const records = readContainerRecords(cursor, schema, sync);
+  const entries: RemoteManifestListEntry[] = [];
+  for (const record of records) {
+    if (!isRecord(record)) {
+      throw new Error("manifest list record is not an object");
+    }
+    const firstRowId = record["first_row_id"];
+    entries.push({
+      content: intField(record, "content"),
+      partitionSpecId: intField(record, "partition_spec_id"),
+      manifestPath: stringField(record, "manifest_path"),
+      manifestLength: longField(record, "manifest_length").toString(),
+      sequenceNumber: longField(record, "sequence_number").toString(),
+      addedSnapshotId: longField(record, "added_snapshot_id").toString(),
+      addedDataFiles: intField(record, "added_data_files_count"),
+      existingDataFiles: intField(record, "existing_data_files_count"),
+      deletedDataFiles: intField(record, "deleted_data_files_count"),
+      addedRows: longField(record, "added_rows_count").toString(),
+      existingRows: longField(record, "existing_rows_count").toString(),
+      deletedRows: longField(record, "deleted_rows_count").toString(),
+      minSequenceNumber: longField(record, "min_sequence_number").toString(),
+      ...(firstRowId === null || firstRowId === undefined
+        ? {}
+        : { firstRowId: longField(record, "first_row_id").toString() }),
+      partitionSummaries: [],
+    });
+  }
+  return entries;
+}

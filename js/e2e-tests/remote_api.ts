@@ -116,6 +116,10 @@ export interface BrowserPushConfig {
   readonly remoteTable: string;
   /** リモートのストアのルート */
   readonly storePath: string;
+  /** 最初に書く行の id。省略した場合は 1 */
+  readonly firstId?: number;
+  /** 次に書く行の id。省略した場合は 2 */
+  readonly secondId?: number;
   /** 最初の push が失敗したら、同じスナップショットでもう一度 push するか */
   readonly retryFirstPush?: boolean;
 }
@@ -130,7 +134,7 @@ export interface BrowserPushStepResult {
   readonly remoteSnapshotId: string;
 }
 
-/** ブラウザから 2 回 push した結果 */
+/** ブラウザから 3 回 push した結果 */
 export interface BrowserPushResult {
   /** 1 回目の push */
   readonly first: BrowserPushStepResult;
@@ -160,7 +164,7 @@ export interface RemoteAkeTestApi {
   readonly restUpdateExisting: (config: BrowserRestConfig) => Promise<BrowserRestUpdateResult>;
   /** S3 Tables の管理 API と Iceberg REST でテーブルを作成して更新する */
   readonly s3TablesRoundTrip: (config: BrowserS3TablesConfig) => Promise<BrowserS3TablesResult>;
-  /** ローカルのテーブルを 2 回 push し、初回作成と 2 回目の更新を確かめる */
+  /** ローカルのテーブルを 3 回 push し、初回作成、更新、同じスナップショットの再 push を確かめる */
   readonly pushLocalTable: (config: BrowserPushConfig) => Promise<BrowserPushResult>;
 }
 

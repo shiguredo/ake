@@ -21,7 +21,7 @@ Browser Data Lake Ake (#CC543A) は、ブラウザで動作する [Apache Iceber
 ## 特徴
 
 - ブラウザ対応
-  - サーバが要らない。データはブラウザの外へ出ない
+  - サーバが要らない。push を使わない限り、データはブラウザの外へ出ない
   - 重い処理をしても画面が固まらない
   - 複数のタブで同じデータを共有できる
   - 落ちても中途半端なファイルを残さない
@@ -141,6 +141,45 @@ const events = await store.openJsonTable("events", {
 
 events.appendJson('{"time":"2026-12-01T09:00:00Z","message":"hello"}');
 ```
+
+### リモートへ push する
+
+`Store.push()` で、ローカルのテーブルを S3 と Iceberg REST Catalog へ push できます。初回はローカルの全データを送り、2 回目以降は前回の push 以降に増えたデータだけを追記します。リモートの既存の manifest は引き継ぐため、別のクライアントが追加した行も残ります。
+
+```typescript
+import { bearerAuth } from "@shiguredo/ake";
+
+const result = await store.push({
+  table: "events",
+  namespace: ["sales"],
+  remoteTable: "events",
+  storePath: "s3://warehouse/sales",
+  catalog: {
+    uri: "https://catalog.example.com",
+    warehouse: "s3://warehouse/",
+    auth: bearerAuth("<TOKEN>"),
+  },
+  storage: {
+    endpoint: "https://s3.example.com",
+    region: "us-east-1",
+    credentials: {
+      accessKeyId: "<ACCESS_KEY_ID>",
+      secretAccessKey: "<SECRET_ACCESS_KEY>",
+    },
+  },
+});
+```
+
+ブラウザからリモートの manifest を読むため、S3 の CORS では `GET`、`PUT`、`HEAD` と認証ヘッダーを許可してください。
+
+現在の制約は次のとおりです。
+
+- ローカルのテーブルは format-version 3 のみ
+- `remoteTable` はローカルの `table` と同じ名前
+- 前回の push 以降にローカルでコンパクションや書き換えが起きていた場合は拒否
+- ローカルとリモートの削除ベクターは未対応
+- partition spec の履歴があるテーブルは未対応
+- 暗号化したストアは未対応
 
 ### リテンション
 

@@ -28,6 +28,8 @@ export interface PendingPush {
   readonly request: CommitTableRequest;
   /** この操作でテーブルを新しく作ったか */
   readonly created: boolean;
+  /** このスナップショットに含まれるローカルのデータファイルの相対パス */
+  readonly files: readonly string[];
   /** リモートのテーブルの UUID */
   readonly tableUuid: string;
   /** リモートのテーブルの場所 */
@@ -38,6 +40,8 @@ export interface PendingPush {
 export interface CompletedPush {
   /** この操作でテーブルを新しく作ったか */
   readonly created: boolean;
+  /** このスナップショットに含まれるローカルのデータファイルの相対パス */
+  readonly files: readonly string[];
   /** push したローカルのスナップショット ID */
   readonly localSnapshotId: bigint;
   /** commit したリモートのスナップショット ID */
@@ -50,6 +54,8 @@ export interface CompletedPush {
 
 /** push 先ごとの状態 */
 export interface PushState {
+  /** このローカルストアと接続先に固有の書き込み者 ID */
+  readonly writerId?: string;
   /** 最後に成功した push */
   readonly last?: CompletedPush;
   /** 確定応答を待っている push */
@@ -129,6 +135,8 @@ function isCompletedPush(value: unknown): value is CompletedPush {
   }
   return (
     typeof value["created"] === "boolean" &&
+    Array.isArray(value["files"]) &&
+    value["files"].every((file) => typeof file === "string") &&
     typeof value["localSnapshotId"] === "bigint" &&
     typeof value["remoteSnapshotId"] === "bigint" &&
     typeof value["tableUuid"] === "string" &&
@@ -157,8 +165,9 @@ function isPushState(value: unknown): value is PushState {
   if (!isRecord(value)) {
     return false;
   }
-  const { last, pending } = value;
+  const { writerId, last, pending } = value;
   return (
+    (writerId === undefined || typeof writerId === "string") &&
     (last === undefined || isCompletedPush(last)) &&
     (pending === undefined || isPendingPush(pending))
   );

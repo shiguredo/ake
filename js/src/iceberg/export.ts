@@ -41,6 +41,8 @@ interface BuildOptions {
   readonly tableUuid?: string;
   /** 前のスナップショットにあったデータファイルと、追加時の情報 */
   readonly previousFiles?: ReadonlyMap<string, DataFileOrigin>;
+  /** 前の版の manifest list のエントリー。リモートの manifest を引き継ぐときに使う */
+  readonly previousManifests?: string;
   /** コンパクションで書き直した出力の、先頭行 ID とデータ sequence number */
   readonly rewrittenFiles?: ReadonlyMap<
     string,

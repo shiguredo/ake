@@ -65,7 +65,7 @@ function readDuckDbRows(metadataLocation: string): unknown {
     `  USE_SSL ${endpoint.protocol === "https:" ? "true" : "false"}`,
     ");",
     ".output stdout",
-    `SELECT id, label FROM iceberg_scan(${sqlString(metadataLocation)}) ORDER BY id;`,
+    `SELECT id, label, _row_id FROM iceberg_scan(${sqlString(metadataLocation)}) ORDER BY _row_id;`,
   ].join("\n");
   let output: string;
   try {
@@ -227,8 +227,8 @@ test("ブラウザからローカルのテーブルをリモートへ push で�
   // push したリモートの metadata とファイルを、実際の DuckDB から読み戻す
   assert.ok(loaded.metadataLocation !== null);
   assert.deepEqual(readDuckDbRows(loaded.metadataLocation), [
-    { id: 1, label: "one" },
-    { id: 2, label: "two" },
+    { id: 1, label: "one", _row_id: 0 },
+    { id: 2, label: "two", _row_id: 1 },
   ]);
 });
 
@@ -404,6 +404,8 @@ test("push はカタログの競合時に最新の状態を読み込んで再試
         namespace,
         remoteTable: "events",
         storePath,
+        firstId: 10,
+        secondId: 20,
       });
     } finally {
       await otherPage.close();
@@ -450,4 +452,11 @@ test("push はカタログの競合時に最新の状態を読み込んで再試
   });
   const loaded = await catalog.loadTable(namespace, "events");
   assert.equal(loaded.metadata.currentSnapshotId, BigInt(result.second.remoteSnapshotId));
+  assert.ok(loaded.metadataLocation !== null);
+  assert.deepEqual(readDuckDbRows(loaded.metadataLocation), [
+    { id: 10, label: "one", _row_id: 0 },
+    { id: 20, label: "two", _row_id: 1 },
+    { id: 1, label: "one", _row_id: 2 },
+    { id: 2, label: "two", _row_id: 3 },
+  ]);
 });

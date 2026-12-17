@@ -2,9 +2,9 @@
 //
 // ブラウザのリモート結合テストで使うテストページ。
 //
-// S3 クライアントと Iceberg REST Catalog クライアントを、ソースから直接読み込んで
-// window.remoteAkeTest として公開する。クライアントはまだ公開 API ではないため、
-// ブラウザ経路の検証専用の入口である。
+// 公開 API の Store.push と、S3 クライアント、Iceberg REST Catalog のリクエストを
+// ソースから直接読み込んで window.remoteAkeTest として公開する。ブラウザ経路の
+// 検証専用の入口である。
 
 import { Store } from "../src/index.ts";
 import type { StorePushResult } from "../src/index.ts";
@@ -206,7 +206,7 @@ const api: RemoteAkeTestApi = {
       });
     try {
       const table = await store.openTable(config.localTable, { id: "int32", label: "string" });
-      table.append({ id: 1, label: "one" });
+      table.append({ id: config.firstId ?? 1, label: "one" });
       await store.commit();
       let firstError: string | undefined;
       let first: StorePushResult;
@@ -219,7 +219,7 @@ const api: RemoteAkeTestApi = {
         firstError = error instanceof Error ? error.message : String(error);
         first = await pushOnce();
       }
-      table.append({ id: 2, label: "two" });
+      table.append({ id: config.secondId ?? 2, label: "two" });
       await store.commit();
       const second = await pushOnce();
       const third = await pushOnce();

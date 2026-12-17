@@ -7,6 +7,8 @@
 // 根拠: Apache Iceberg REST Catalog OpenAPI の updateTable と TableUpdate、
 // Apache Iceberg Table Spec の Snapshot と Manifest。仕様は将来変更される可能性がある。
 
+// oxlint-disable import/max-dependencies -- リモートの公開 API と再試行を 1 か所で扱うため
+
 import type { CatalogRecord } from "../iceberg/catalog.ts";
 import { buildIcebergFromFields } from "../iceberg/export.ts";
 import type { IcebergFieldDefinition, IcebergTableData } from "../iceberg/export.ts";
@@ -30,6 +32,7 @@ import type {
 import { parseTableMetadata } from "./iceberg_rest_types.ts";
 import { parseJson } from "./json.ts";
 import type { JsonObject, JsonValue } from "./json.ts";
+import { readManifestList } from "./manifest_list.ts";
 import { IndexedDbPushStateStore } from "./push_state.ts";
 import type { CompletedPush, PendingPush, PushState, PushStateStore } from "./push_state.ts";
 import type { S3ObjectClient } from "./s3.ts";
@@ -345,6 +348,7 @@ function assertSameTableShape(
 ): void {
   if (
     JSON.stringify(currentSchemaOf(remote)) !== JSON.stringify(currentSchemaOf(generated)) ||
+    JSON.stringify(remote.partitionSpecs) !== JSON.stringify(generated.partitionSpecs) ||
     JSON.stringify(currentPartitionSpecOf(remote)) !==
       JSON.stringify(currentPartitionSpecOf(generated))
   ) {
@@ -424,6 +428,72 @@ function updatesOf(
   ];
 }
 
+/**
+ * リモートの現在のスナップショットが参照する manifest を、引き継ぎ用の JSON にする
+ *
+ * リモートにデータが無い場合は空の配列を返す。削除 manifest を引き継ぐと
+ * 削除ベクターまで正しく扱う必要があるため、現時点では明示的に拒否する。
+ */
+async function remoteManifestEntriesOf(
+  options: PushTableOptions,
+  remoteMetadata: TableMetadata,
+): Promise<string> {
+  if (remoteMetadata.currentSnapshotId === null) {
+    return "[]";
+  }
+  const current = remoteMetadata.snapshots.find(
+    (snapshot) => snapshot.snapshotId === remoteMetadata.currentSnapshotId,
+  );
+  if (current === undefined) {
+    throw new Error(
+      `remote current snapshot is missing from metadata: table=${options.target.table}, snapshot-id=${remoteMetadata.currentSnapshotId.toString()}`,
+    );
+  }
+  if (!current.manifestList.startsWith("s3://")) {
+    throw new Error(
+      `remote manifest list must be an s3 URI: table=${options.target.table}, path=${current.manifestList}`,
+    );
+  }
+  const manifestListBytes = await options.target.storage.get(current.manifestList);
+  if (manifestListBytes === undefined) {
+    throw new Error(
+      `remote manifest list is missing: table=${options.target.table}, path=${current.manifestList}`,
+    );
+  }
+  const entries = readManifestList(manifestListBytes);
+  if (entries.some((entry) => entry.content !== 0)) {
+    throw new Error(
+      `remote table has deletion manifests, which push does not support: table=${options.target.table}`,
+    );
+  }
+  return JSON.stringify(entries);
+}
+
+/** ローカルの現在のスナップショットに含まれるデータファイルの相対パスを返す */
+function localFilesOf(record: CatalogRecord): readonly string[] {
+  return record.dataFiles.map((file) => file.relativePath).toSorted();
+}
+
+/** 指定したデータファイルだけを含むスナップショットを作る */
+function snapshotOfFiles(options: PushTableOptions, filePaths: readonly string[]): CatalogSnapshot {
+  const wanted = new Set(filePaths);
+  const segments = options.snapshot.segments.filter(
+    (segment) => segment.table === options.table && wanted.has(segment.path),
+  );
+  if (segments.length !== filePaths.length) {
+    throw new Error(
+      `local snapshot is missing data files: table=${options.table}, expected=${filePaths.length}, actual=${segments.length}`,
+    );
+  }
+  return {
+    segments,
+    getFile: (segment) => options.snapshot.getFile(segment),
+    close: () => Promise.resolve(),
+    records: options.snapshot.records,
+    getDeleteFile: (file) => options.snapshot.getDeleteFile(file),
+  };
+}
+
 /** push 先を識別する状態のキーを返す */
 function pushStateIdOf(
   directory: string,
@@ -465,14 +535,17 @@ function delay(milliseconds: number): Promise<void> {
 
 /** 再試行待ちの状態だけを消す */
 function withoutPending(state: PushState | undefined): PushState {
-  return state?.last === undefined ? {} : { last: state.last };
+  return {
+    ...(state?.writerId === undefined ? {} : { writerId: state.writerId }),
+    ...(state?.last === undefined ? {} : { last: state.last }),
+  };
 }
 
 /** 保留中の commit を、同じキーと同じ本文で再送する */
 async function replayPendingPush(
   options: PushTableOptions,
   pending: PendingPush,
-): Promise<PushTableResult> {
+): Promise<CompletedPush> {
   const committed: CommitTableResponse = await options.target.catalog.updateTable(
     options.target.namespace,
     options.target.table,
@@ -481,6 +554,7 @@ async function replayPendingPush(
   );
   return {
     created: pending.created,
+    files: pending.files,
     localSnapshotId: pending.localSnapshotId,
     tableUuid: committed.metadata.tableUuid,
     location: pending.location,
@@ -513,12 +587,16 @@ async function resolvePendingPush(
     // 応答だけを失った場合、既に commit が通っている。再送しない
     const completed: CompletedPush = {
       created: pending.created,
+      files: pending.files,
       localSnapshotId: pending.localSnapshotId,
       remoteSnapshotId: pending.remoteSnapshotId,
       tableUuid: pending.tableUuid,
       location: pending.location,
     };
-    const nextState: PushState = { last: completed };
+    const nextState: PushState = {
+      ...(state?.writerId === undefined ? {} : { writerId: state.writerId }),
+      last: completed,
+    };
     await stateStore.put(stateId, nextState);
     return pending.localSnapshotId === localSnapshotId
       ? { state: nextState, result: completed }
@@ -526,7 +604,10 @@ async function resolvePendingPush(
   }
   try {
     const completed = await replayPendingPush(options, pending);
-    const nextState: PushState = { last: completed };
+    const nextState: PushState = {
+      ...(state?.writerId === undefined ? {} : { writerId: state.writerId }),
+      last: completed,
+    };
     await stateStore.put(stateId, nextState);
     return pending.localSnapshotId === localSnapshotId
       ? { state: nextState, result: completed }
@@ -546,7 +627,6 @@ async function pushTableAttempt(
   localMetadata: TableMetadata,
   localSnapshotId: bigint,
   record: CatalogRecord,
-  storePath: string,
   tableLocation: string,
   stateId: string,
   attempt: { created: boolean },
@@ -582,23 +662,57 @@ async function pushTableAttempt(
       `remote table format version is newer than Ake supports: table=${options.target.table}, actual=${remoteMetadata.formatVersion}`,
     );
   }
+  if (localMetadata.partitionSpecs.length > 1) {
+    throw new Error(
+      `remote push does not support partition spec history yet: table=${options.table}, specs=${String(localMetadata.partitionSpecs.length)}`,
+    );
+  }
+  const currentFiles = localFilesOf(record);
+  let newFiles = currentFiles;
+  if (state?.last !== undefined) {
+    const previousFiles = new Set(state.last.files);
+    const currentFileSet = new Set(currentFiles);
+    const removedFiles = [...previousFiles].filter((path) => !currentFileSet.has(path));
+    if (removedFiles.length > 0) {
+      throw new Error(
+        `local table files were replaced since the last push: table=${options.table}, files=${removedFiles.join(",")}`,
+      );
+    }
+    newFiles = currentFiles.filter((path) => !previousFiles.has(path));
+    if (newFiles.length === 0) {
+      return state.last;
+    }
+  }
+  if (newFiles.length === 0) {
+    throw new Error(`local table has no data files to push: table=${options.table}`);
+  }
+  let writerId = state?.writerId;
+  if (writerId === undefined) {
+    writerId = uuidV7();
+    state = { ...state, writerId };
+    await stateStore.put(stateId, state);
+  }
+  const remoteManifests = await remoteManifestEntriesOf(options, remoteMetadata);
+  const remoteLocation = remoteMetadata.location.replace(/\/+$/u, "");
+  const writerStorePath = `${remoteLocation}/writers/${writerId}`;
   const nextSequence = remoteMetadata.lastSequenceNumber + 1n;
   if (nextSequence > BigInt(Number.MAX_SAFE_INTEGER)) {
     throw new Error(`remote table sequence number is too large: table=${options.target.table}`);
   }
   const table = await buildIcebergFromFields({
     directory: localDirectoryOf(record),
-    storePath,
+    storePath: writerStorePath,
     schemaId: remoteMetadata.currentSchemaId,
     table: options.table,
-    snapshot: options.snapshot,
+    snapshot: snapshotOfFiles(options, newFiles),
     fields: fieldsOf(localMetadata),
     partitions: partitionsOf(localMetadata),
     defaultSpecId: localMetadata.defaultSpecId,
     version: Number(nextSequence),
     nextRowId: remoteMetadata.nextRowId,
     properties: propertiesOf(localMetadata),
-    tableUuid: localMetadata.tableUuid,
+    previousManifests: remoteManifests,
+    tableUuid: remoteMetadata.tableUuid,
   });
   const generatedMetadata = parseTableMetadata(
     parseJson(new TextDecoder().decode(table.metadataBytes)),
@@ -628,14 +742,16 @@ async function pushTableAttempt(
   };
   const pendingPush: PendingPush = {
     created: loaded.created,
+    files: currentFiles,
     localSnapshotId,
     remoteSnapshotId: snapshot.snapshotId,
     idempotencyKey: uuidV7(),
     request,
     tableUuid: remoteMetadata.tableUuid,
-    location: table.tablePath,
+    location: remoteMetadata.location,
   };
   state = {
+    writerId,
     ...(state?.last === undefined ? {} : { last: state.last }),
     pending: pendingPush,
   };
@@ -658,12 +774,13 @@ async function pushTableAttempt(
   }
   const completed: CompletedPush = {
     created: loaded.created,
+    files: pendingPush.files,
     localSnapshotId: pendingPush.localSnapshotId,
     remoteSnapshotId: pendingPush.remoteSnapshotId,
     tableUuid: committed.metadata.tableUuid,
     location: pendingPush.location,
   };
-  await stateStore.put(stateId, { last: completed });
+  await stateStore.put(stateId, { writerId, last: completed });
   return completed;
 }
 
@@ -678,6 +795,11 @@ export async function pushTable(options: PushTableOptions): Promise<PushTableRes
   const record = options.snapshot.records.get(options.table);
   if (record === undefined) {
     throw new Error(`local table is not in the snapshot: table=${options.table}`);
+  }
+  if (options.target.table !== options.table) {
+    throw new Error(
+      `remote table name must match local table name: local=${options.table}, remote=${options.target.table}`,
+    );
   }
   if ((record.deleteFiles ?? []).length > 0) {
     throw new Error(`remote push does not support deletion vectors yet: table=${options.table}`);
@@ -717,7 +839,6 @@ export async function pushTable(options: PushTableOptions): Promise<PushTableRes
         localMetadata,
         localSnapshotId,
         record,
-        storePath,
         tableLocation,
         stateId,
         attempt,

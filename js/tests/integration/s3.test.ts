@@ -78,6 +78,17 @@ test("存在しないオブジェクトの HEAD は undefined になる", async 
   assert.isUndefined(await store.head(missingUri));
 });
 
+test("PUT したオブジェクトを GET で読み、存在しないオブジェクトは undefined になる", async () => {
+  await ensureBucket(TEST_BUCKET);
+  const store = storeWith(ACCESS_KEY_ID, SECRET_ACCESS_KEY);
+  const prefix = `integration/${randomUUID()}`;
+  const bytes = new TextEncoder().encode("ake integration get");
+  const uri = `s3://${BUCKET}/${prefix}/get.bin`;
+  await store.put(uri, bytes);
+  assert.deepEqual(await store.get(uri), bytes);
+  assert.isUndefined(await store.get(`s3://${BUCKET}/${prefix}/missing.bin`));
+});
+
 test("認証情報が正しくない PUT は S3ClientError になる", async () => {
   await ensureBucket(TEST_BUCKET);
   const store = storeWith("ake-integration-wrong-access-key", "ake-integration-wrong-secret");

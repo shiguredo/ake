@@ -180,6 +180,7 @@ const store = await Store.open({
 | `compact()` | カタログを切り替えながら、登録しているテーブルの小さなセグメントをまとめる。Deletion Vectors があるテーブルも、削除位置を出力の行位置へ引き継いでコンパクションする。行リネージを持たない古いカタログのテーブルは、行 ID を復元できないため対象から外す。1 回の呼び出しでまとめられる範囲を 1 つ書き換えるため、まとめられるファイルが残っていれば繰り返し呼ぶ。未公開のセグメントがあると `UnpublishedSegmentsError`、`snapshot()` を開いたまま呼ぶと `SnapshotOpenError` でリジェクトする。通常は自動で行われるため、明示的に行う場合だけ呼ぶ |
 | `tables()` | カタログに登録されているテーブルの名前を返す |
 | `snapshot(options?)` | 最新のスナップショットを返す。DuckDB-Wasm などに渡す Iceberg の情報が必要な場合に使う。詳細は「スナップショット」を参照 |
+| `push(options)` | ローカルのテーブルを S3 と Iceberg REST Catalog へ push する。初回は全データ、2 回目以降は前回の push 以降に増えたデータだけを追記し、リモートの既存 manifest を引き継ぐ。詳細は「リモートへの push」を参照 |
 | `withSnapshot(operation, options?)` | スナップショットを開いてコールバックへ渡し、終了時に必ず閉じる。DuckDB-Wasm 連携で `close()` の呼び忘れを避ける場合に使う |
 | `close()` | ストアを閉じる。残っているデータを Iceberg として公開してから閉じる。最後の公開に失敗した場合は、未公開のデータを消さないよう GC を行わない。最後のタブは排他の解放を待つ |
 | `Store.copyEncrypted(source, destination)` | 閉じたストアの最新版を新しい鍵で複製する静的メソッド。[平文からの移行と鍵の更新](#平文からの移行と鍵の更新) を参照 |
@@ -207,6 +208,35 @@ const store = await Store.open({
 `compaction: { automatic: false }` で自動コンパクションだけを止められる。手動の `compact()` は引き続き使え、`targetFileSizeBytes` も指定できる。自動コミット、期限切れの判定、ファイルの回収は止まらない。
 
 バックグラウンド処理に失敗すると、`onCommitError` にエラーを渡して次の周期で再試行する。`close()` は、残っているデータを公開してから閉じる。
+
+### リモートへの push
+
+`push(options)` は、ローカルのテーブルを S3 と Iceberg REST Catalog へ push する。初回はローカルの全データを送り、2 回目以降は前回の push 以降に増えたデータファイルだけを追記する。リモートの現在のスナップショットが参照する manifest はそのまま次のスナップショットへ引き継ぐため、別のクライアントが追加した行も残る。
+
+`options` は次のものを持つ。
+
+| 項目 | 内容 |
+| --- | --- |
+| `table` | ローカルのテーブル名 |
+| `namespace` | 書き込み先の名前空間 |
+| `remoteTable` | 書き込み先のテーブル名。`table` と同じ名前を指定する |
+| `storePath` | リモートのストアのルート。例: `s3://warehouse/sales` |
+| `catalog` | `IcebergRestCatalogClientOptions`。`uri`、`warehouse`、`auth` などを指定する |
+| `storage` | `S3ObjectClientOptions`。`endpoint`、`region`、`credentials` などを指定する |
+| `conflictRetry` | カタログ競合時の再試行設定。`maxAttempts` (既定 3) と `initialDelayMs` (既定 100) を指定できる |
+
+カタログの認証には `bearerAuth()` または `sigV4Auth()` を使う。S3 の CORS では `GET`、`PUT`、`HEAD` と認証ヘッダーを許可する必要がある。
+
+現在の制約は次のとおりである。
+
+- ローカルのテーブルは format-version 3 のみ
+- 前回の push 以降にローカルのファイルが置き換えられた場合 (コンパクションやスキーマの書き換え) は拒否する
+- ローカルとリモートの削除ベクターは未対応
+- partition spec の履歴があるテーブルは未対応
+- 暗号化したストアは未対応
+- push の状態は IndexedDB に保存する。対象はローカルのディレクトリ、カタログ、ストレージの接続先、保存先、名前空間、テーブルごとに分ける
+
+push の結果は `StorePushResult` で、作成したかどうか、ローカルとリモートのスナップショット ID、テーブル UUID、場所を返す。`Idempotency-Key` と保留中のリクエストは IndexedDB に保存し、失敗した場合は同じキーと本文で再送する。
 
 ### Iceberg を扱う API
 
