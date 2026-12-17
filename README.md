@@ -1,4 +1,4 @@
-# Ake
+# Browser Data Lake Ake
 
 [![npm version](https://badge.fury.io/js/@shiguredo%2Fake.svg)](https://badge.fury.io/js/@shiguredo%2Fake)
 [![ake](https://img.shields.io/crates/v/ake.svg)](https://crates.io/crates/ake)
@@ -12,9 +12,9 @@
 
 利用前に <https://github.com/shiguredo/oss> をお読みください。
 
-## Ake について
+## Browser Data Lake Ake について
 
-Ake (#CC543A) は、ブラウザで動作する [Apache Iceberg](https://iceberg.apache.org/) 対応のストレージエンジンです。
+Browser Data Lake Ake (#CC543A) は、ブラウザで動作する [Apache Iceberg](https://iceberg.apache.org/) 対応のデータレイクです。
 
 ログやイベントなどのデータを [Apache Parquet](https://parquet.apache.org/) のファイルとして [Origin Private File System (OPFS)](https://developer.mozilla.org/ja/docs/Web/API/File_System_API/Origin_private_file_system) に、Iceberg のメタデータとカタログを [IndexedDB](https://developer.mozilla.org/ja/docs/Web/API/IndexedDB_API) に保存します。Parquet のデータは Iceberg のスナップショットとして管理し、[DuckDB-Wasm](https://duckdb.org/docs/stable/clients/wasm/overview) の [Iceberg 拡張](https://duckdb.org/docs/stable/core_extensions/iceberg/overview) を利用して、Iceberg テーブルとして読み取れます。
 
@@ -215,7 +215,7 @@ import { Store } from "@shiguredo/ake";
 const store = await Store.open({ directory: "ake", encryption: key });
 ```
 
-Ake は鍵を保存しないため、次に開くときも同じ鍵を指定します。鍵を失うと、データを復号できなくなります。
+Browser Data Lake Ake は鍵を保存しないため、次に開くときも同じ鍵を指定します。鍵を失うと、データを復号できなくなります。
 
 詳しくは [API リファレンス](docs/API.md#parquet-の暗号化) を参照してください。
 
@@ -316,11 +316,11 @@ try {
 
 [ブラウザでサンプルを試す](https://shiguredo.github.io/ake/) / [動かし方とソースコード](js/examples)
 
-WebRTC の統計情報を Ake で保存し、DuckDB-Wasm で集計します。データはブラウザの外へ送りません。
+WebRTC の統計情報を Browser Data Lake Ake で保存し、DuckDB-Wasm で集計します。データはブラウザの外へ送りません。
 
-[ブラウザで Ake で暗号化のサンプルを試す](https://shiguredo.github.io/ake/encryption/) / [動かし方とソースコード](js/examples/README.md#ake-で暗号化のサンプル)
+[ブラウザで暗号化のサンプルを試す](https://shiguredo.github.io/ake/encryption/) / [動かし方とソースコード](js/examples/README.md#ake-で暗号化のサンプル)
 
-Ake で暗号化のサンプルでは、パスキーの鍵を使って WebRTC の統計情報を暗号化したストアへ追記し続け、Ake と DuckDB-Wasm の集計結果を比べられます。予備のパスキーを登録して、元のパスキーを失った場合の復旧も試せます。
+暗号化のサンプルでは、パスキーの鍵を使って WebRTC の統計情報を暗号化したストアへ追記し続け、Browser Data Lake Ake と DuckDB-Wasm の集計結果を比べられます。予備のパスキーを登録して、元のパスキーを失った場合の復旧も試せます。
 
 ## ライセンス
 
