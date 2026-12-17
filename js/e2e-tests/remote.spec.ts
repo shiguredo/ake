@@ -7,6 +7,7 @@
 // SigV4 (service=s3tables) の Iceberg REST でテーブルを作成して更新する。
 
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 
 import { test } from "@playwright/test";
@@ -33,10 +34,55 @@ const REST_TOKEN = environmentOf("AKE_REMOTE_REST_TOKEN");
 const S3TABLES_ENDPOINT = environmentOf("AKE_REMOTE_S3TABLES_ENDPOINT");
 const S3TABLES_REST_URI = environmentOf("AKE_REMOTE_S3TABLES_REST_URI");
 
+/** DuckDB CLI の実行ファイル。省略した場合は PATH 上の duckdb を使う */
+const DUCKDB_BIN = process.env["AKE_REMOTE_DUCKDB"] ?? "duckdb";
+
 /** テストページを開き、リモートテスト用の API が公開されるのを待つ */
 async function openRemotePage(page: Page): Promise<void> {
   await page.goto("/remote.html");
   await page.waitForFunction(() => "remoteAkeTest" in window);
+}
+
+/** DuckDB の SQL に安全に埋め込む文字列リテラルを作る */
+function sqlString(value: string): string {
+  return `'${value.replaceAll("'", "''")}'`;
+}
+
+/** DuckDB CLI でリモートの Iceberg テーブルを読み、行を JSON として返す */
+function readDuckDbRows(metadataLocation: string): unknown {
+  const endpoint = new URL(S3_ENDPOINT);
+  const sql = [
+    ".output /dev/null",
+    "LOAD httpfs;",
+    "LOAD iceberg;",
+    "CREATE SECRET ake_s3 (",
+    "  TYPE s3,",
+    `  KEY_ID ${sqlString(S3_ACCESS_KEY_ID)},`,
+    `  SECRET ${sqlString(S3_SECRET_ACCESS_KEY)},`,
+    `  REGION ${sqlString(S3_REGION)},`,
+    `  ENDPOINT ${sqlString(endpoint.host)},`,
+    "  URL_STYLE 'path',",
+    `  USE_SSL ${endpoint.protocol === "https:" ? "true" : "false"}`,
+    ");",
+    ".output stdout",
+    `SELECT id, label FROM iceberg_scan(${sqlString(metadataLocation)}) ORDER BY id;`,
+  ].join("\n");
+  let output: string;
+  try {
+    output = execFileSync(DUCKDB_BIN, ["-json", "-bail"], {
+      input: sql,
+      encoding: "utf8",
+    });
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    throw new Error(`DuckDB could not read the pushed table: ${message}`, { cause: error });
+  }
+  const text = output.trim();
+  if (text === "") {
+    throw new Error("DuckDB returned no output");
+  }
+  const rows: unknown = JSON.parse(text);
+  return rows;
 }
 
 /** 既存テーブルの更新テスト用に、名前空間とテーブルを用意する */
@@ -175,4 +221,11 @@ test("ブラウザからローカルのテーブルをリモートへ push で�
   assert.equal(loaded.metadata.tableUuid, result.tableUuid);
   assert.equal(loaded.metadata.currentSnapshotId, BigInt(result.second.remoteSnapshotId));
   assert.equal(loaded.metadata.location, result.location);
+
+  // push したリモートの metadata とファイルを、実際の DuckDB から読み戻す
+  assert.ok(loaded.metadataLocation !== null);
+  assert.deepEqual(readDuckDbRows(loaded.metadataLocation), [
+    { id: 1, label: "one" },
+    { id: 2, label: "two" },
+  ]);
 });
