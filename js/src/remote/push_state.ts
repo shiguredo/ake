@@ -7,8 +7,8 @@
 
 import type { CommitTableRequest } from "./iceberg_rest_types.ts";
 
-/** データベースの名前 */
-const DATABASE_NAME = "ake-remote-push";
+/** データベースの名前。ローカルカタログの `ake-<directory>` と衝突しないようにする */
+const DATABASE_NAME = "ake:remote-push";
 
 /** データベースの版 */
 const DATABASE_VERSION = 1;

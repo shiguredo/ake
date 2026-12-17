@@ -2799,6 +2799,12 @@ export class IcebergStore {
           table: options.remoteTable,
           storePath: options.storePath,
         },
+        stateScope: JSON.stringify([
+          options.catalog.uri,
+          options.catalog.warehouse ?? "",
+          options.storage.endpoint,
+          options.storage.region,
+        ]),
         ...(options.conflictRetry === undefined ? {} : { conflictRetry: options.conflictRetry }),
       });
     } finally {

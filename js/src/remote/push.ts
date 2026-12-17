@@ -63,6 +63,8 @@ export interface PushTableOptions {
   readonly table: string;
   /** push 先 */
   readonly target: RemotePushTarget;
+  /** push 状態をカタログやストレージの接続先ごとに分けるためのキー */
+  readonly stateScope?: string;
   /** カタログ競合時の再試行設定 */
   readonly conflictRetry?: ConflictRetryOptions;
 }
@@ -423,8 +425,13 @@ function updatesOf(
 }
 
 /** push 先を識別する状態のキーを返す */
-function pushStateIdOf(target: RemotePushTarget, storePath: string): string {
-  return JSON.stringify([storePath, target.namespace, target.table]);
+function pushStateIdOf(
+  directory: string,
+  target: RemotePushTarget,
+  storePath: string,
+  stateScope: string,
+): string {
+  return JSON.stringify([directory, stateScope, storePath, target.namespace, target.table]);
 }
 
 /** 競合時の再試行設定を既定値で補う */
@@ -692,7 +699,12 @@ export async function pushTable(options: PushTableOptions): Promise<PushTableRes
     throw new Error("remote store path must not be empty");
   }
   const tableLocation = `${storePath}/tables/${options.table}`;
-  const stateId = pushStateIdOf(options.target, storePath);
+  const stateId = pushStateIdOf(
+    localDirectoryOf(record),
+    options.target,
+    storePath,
+    options.stateScope ?? "",
+  );
   const retry = normalizeConflictRetry(options.conflictRetry);
   let tableCreated = false;
   let attemptNumber = 0;
