@@ -142,45 +142,6 @@ const events = await store.openJsonTable("events", {
 events.appendJson('{"time":"2026-12-01T09:00:00Z","message":"hello"}');
 ```
 
-### リモートへ push する
-
-`Store.push()` で、ローカルのテーブルを S3 と Iceberg REST Catalog へ push できます。初回はローカルの全データを送り、2 回目以降は前回の push 以降に増えたデータだけを追記します。リモートの既存の manifest は引き継ぐため、別のクライアントが追加した行も残ります。
-
-```typescript
-import { bearerAuth } from "@shiguredo/ake";
-
-const result = await store.push({
-  table: "events",
-  namespace: ["sales"],
-  remoteTable: "events",
-  storePath: "s3://warehouse/sales",
-  catalog: {
-    uri: "https://catalog.example.com",
-    warehouse: "s3://warehouse/",
-    auth: bearerAuth("<TOKEN>"),
-  },
-  storage: {
-    endpoint: "https://s3.example.com",
-    region: "us-east-1",
-    credentials: {
-      accessKeyId: "<ACCESS_KEY_ID>",
-      secretAccessKey: "<SECRET_ACCESS_KEY>",
-    },
-  },
-});
-```
-
-ブラウザからリモートの manifest を読むため、S3 の CORS では `GET`、`PUT`、`HEAD` と認証ヘッダーを許可してください。
-
-現在の制約は次のとおりです。
-
-- ローカルのテーブルは format-version 3 のみ
-- `remoteTable` はローカルの `table` と同じ名前
-- 前回の push 以降にローカルでコンパクションや書き換えが起きていた場合は拒否
-- ローカルとリモートの削除ベクターは未対応
-- partition spec の履歴があるテーブルは未対応
-- 暗号化したストアは未対応
-
 ### リテンション
 
 データの保持期間は既定で 30 日です。期限を過ぎたデータは自動で削除します。
@@ -257,6 +218,63 @@ const store = await Store.open({ directory: "ake", encryption: key });
 Browser Data Lake Ake は鍵を保存しないため、次に開くときも同じ鍵を指定します。鍵を失うと、データを復号できなくなります。
 
 詳しくは [API リファレンス](docs/API.md#parquet-の暗号化) を参照してください。
+
+### リモートへ push する
+
+`Store.push()` で、ブラウザに保存したデータをリモートの Iceberg テーブルに追記します。主な送信先として [Amazon S3 Tables](https://docs.aws.amazon.com/AmazonS3/latest/userguide/s3-tables-tables.html) を想定しています。[Apache Polaris](https://polaris.apache.org/) は将来の対応候補です。
+
+初回は対象テーブルの全データを送り、2 回目以降は前回の push 後に増えたデータファイルだけを送ります。別のクライアントがリモートに追加した行も残ります。
+
+暗号化したストアからは push できません。前回の push 後にコンパクションなどでローカルのデータファイルが置き換わった場合も、次の push は失敗します。
+
+以下は [Amazon S3 Tables の Iceberg REST エンドポイント](https://docs.aws.amazon.com/AmazonS3/latest/userguide/s3-tables-integrating-open-source.html) に接続するための `catalog` の設定例です。`tableBucketArn` にはテーブルバケットの ARN を、`credentials` にはアプリケーションが取得した AWS の一時認証情報を指定します。
+
+```typescript
+import { sigV4Auth } from "@shiguredo/ake";
+
+const region = "ap-northeast-1";
+const catalog = {
+  uri: `https://s3tables.${region}.amazonaws.com/iceberg`,
+  warehouse: tableBucketArn,
+  auth: sigV4Auth({ region, service: "s3tables", credentials }),
+};
+```
+
+Amazon S3 Tables はテーブルの保存先を自動で決めます。一方、現在の `Store.push()` は新しいテーブルの保存先を `storePath` から組み立てます。AWS 上でテーブルを作成してデータを push するところまでは、まだ検証していません。
+
+<details>
+<summary>S3 互換ストレージと Iceberg REST Catalog を組み合わせて push する例</summary>
+
+```typescript
+import { bearerAuth } from "@shiguredo/ake";
+
+await store.commit();
+const result = await store.push({
+  table: "events",
+  namespace: ["sales"],
+  remoteTable: "events",
+  storePath: "s3://warehouse/sales",
+  catalog: {
+    uri: "https://catalog.example.com",
+    warehouse: "s3://warehouse/",
+    auth: bearerAuth("<TOKEN>"),
+  },
+  storage: {
+    endpoint: "https://s3.example.com",
+    region: "us-east-1",
+    credentials: {
+      accessKeyId: "<ACCESS_KEY_ID>",
+      secretAccessKey: "<SECRET_ACCESS_KEY>",
+    },
+  },
+});
+```
+
+ブラウザからファイルを読み書きするため、S3 互換ストレージの CORS では `GET`、`PUT`、`HEAD` と認証ヘッダーを許可してください。
+
+</details>
+
+設定項目と制約の詳細は [API リファレンス](docs/API.md#リモートへの-push) を参照してください。
 
 ## DuckDB-Wasm の Iceberg 拡張を利用する
 
