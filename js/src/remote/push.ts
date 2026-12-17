@@ -63,6 +63,16 @@ export interface PushTableOptions {
   readonly table: string;
   /** push 先 */
   readonly target: RemotePushTarget;
+  /** カタログ競合時の再試行設定 */
+  readonly conflictRetry?: ConflictRetryOptions;
+}
+
+/** カタログ競合時の再試行設定 */
+export interface ConflictRetryOptions {
+  /** 合計の試行回数。1 以上。既定は 3 */
+  readonly maxAttempts?: number;
+  /** 最初の再試行までの待ち時間 (ミリ秒)。既定は 100 */
+  readonly initialDelayMs?: number;
 }
 
 /** 1 回分の push の結果 */
@@ -417,6 +427,35 @@ function pushStateIdOf(target: RemotePushTarget, storePath: string): string {
   return JSON.stringify([storePath, target.namespace, target.table]);
 }
 
+/** 競合時の再試行設定を既定値で補う */
+function normalizeConflictRetry(
+  options: ConflictRetryOptions | undefined,
+): Required<ConflictRetryOptions> {
+  const maxAttempts = options?.maxAttempts ?? 3;
+  const initialDelayMs = options?.initialDelayMs ?? 100;
+  if (!Number.isSafeInteger(maxAttempts) || maxAttempts < 1) {
+    throw new TypeError(
+      `conflictRetry.maxAttempts must be a positive integer: actual=${String(maxAttempts)}`,
+    );
+  }
+  if (!Number.isSafeInteger(initialDelayMs) || initialDelayMs < 0) {
+    throw new TypeError(
+      `conflictRetry.initialDelayMs must be a non-negative integer: actual=${String(initialDelayMs)}`,
+    );
+  }
+  return { maxAttempts, initialDelayMs };
+}
+
+/** 指定した時間だけ待つ */
+function delay(milliseconds: number): Promise<void> {
+  if (milliseconds === 0) {
+    return Promise.resolve();
+  }
+  const { promise, resolve } = Promise.withResolvers<void>();
+  setTimeout(resolve, milliseconds);
+  return promise;
+}
+
 /** 再試行待ちの状態だけを消す */
 function withoutPending(state: PushState | undefined): PushState {
   return state?.last === undefined ? {} : { last: state.last };
@@ -494,33 +533,18 @@ async function resolvePendingPush(
   }
 }
 
-/** 1 回分の push を行う */
-export async function pushTable(options: PushTableOptions): Promise<PushTableResult> {
-  const record = options.snapshot.records.get(options.table);
-  if (record === undefined) {
-    throw new Error(`local table is not in the snapshot: table=${options.table}`);
-  }
-  if ((record.deleteFiles ?? []).length > 0) {
-    throw new Error(`remote push does not support deletion vectors yet: table=${options.table}`);
-  }
-  const localMetadata = parseTableMetadata(
-    parseJson(new TextDecoder().decode(record.metadataBytes)),
-  );
-  if (localMetadata.currentSnapshotId === null) {
-    throw new Error(`local table has no snapshot to push: table=${options.table}`);
-  }
-  if (localMetadata.formatVersion !== 3) {
-    throw new Error(
-      `local table format version must be 3: table=${options.table}, actual=${localMetadata.formatVersion}`,
-    );
-  }
-  const storePath = options.target.storePath.replace(/\/+$/u, "");
-  if (storePath === "") {
-    throw new Error("remote store path must not be empty");
-  }
-  const tableLocation = `${storePath}/tables/${options.table}`;
+/** 1 回分の push を試す */
+async function pushTableAttempt(
+  options: PushTableOptions,
+  localMetadata: TableMetadata,
+  localSnapshotId: bigint,
+  record: CatalogRecord,
+  storePath: string,
+  tableLocation: string,
+  stateId: string,
+  attempt: { created: boolean },
+): Promise<PushTableResult> {
   const stateStore = defaultPushStateStore;
-  const stateId = pushStateIdOf(options.target, storePath);
   let state = await stateStore.get(stateId);
   if (state?.pending !== undefined) {
     const resolved = await resolvePendingPush(
@@ -529,7 +553,7 @@ export async function pushTable(options: PushTableOptions): Promise<PushTableRes
       stateId,
       state,
       state.pending,
-      localMetadata.currentSnapshotId,
+      localSnapshotId,
     );
     if (resolved.result !== undefined) {
       return resolved.result;
@@ -537,11 +561,14 @@ export async function pushTable(options: PushTableOptions): Promise<PushTableRes
     const { state: resolvedState } = resolved;
     state = resolvedState;
   }
-  if (state?.last !== undefined && state.last.localSnapshotId === localMetadata.currentSnapshotId) {
+  if (state?.last !== undefined && state.last.localSnapshotId === localSnapshotId) {
     // 前回の push と同じローカルのスナップショットなので、リモートへは送らない
     return state.last;
   }
   const loaded = await loadOrCreateTable(options, localMetadata, tableLocation);
+  if (loaded.created) {
+    attempt.created = true;
+  }
   const remoteMetadata = loaded.result.metadata;
   if (remoteMetadata.formatVersion > 3) {
     throw new Error(
@@ -594,7 +621,7 @@ export async function pushTable(options: PushTableOptions): Promise<PushTableRes
   };
   const pendingPush: PendingPush = {
     created: loaded.created,
-    localSnapshotId: localMetadata.currentSnapshotId,
+    localSnapshotId,
     remoteSnapshotId: snapshot.snapshotId,
     idempotencyKey: uuidV7(),
     request,
@@ -631,4 +658,74 @@ export async function pushTable(options: PushTableOptions): Promise<PushTableRes
   };
   await stateStore.put(stateId, { last: completed });
   return completed;
+}
+
+/**
+ * 1 回分の push を行う
+ *
+ * カタログの競合時は、最新のリモートの状態を読み込み直して新しい
+ * Idempotency-Key で再試行する。競合以外の失敗では再試行せず、保留中の
+ * commit を残して呼び出し側の再試行に任せる。
+ */
+export async function pushTable(options: PushTableOptions): Promise<PushTableResult> {
+  const record = options.snapshot.records.get(options.table);
+  if (record === undefined) {
+    throw new Error(`local table is not in the snapshot: table=${options.table}`);
+  }
+  if ((record.deleteFiles ?? []).length > 0) {
+    throw new Error(`remote push does not support deletion vectors yet: table=${options.table}`);
+  }
+  const localMetadata = parseTableMetadata(
+    parseJson(new TextDecoder().decode(record.metadataBytes)),
+  );
+  if (localMetadata.currentSnapshotId === null) {
+    throw new Error(`local table has no snapshot to push: table=${options.table}`);
+  }
+  if (localMetadata.formatVersion !== 3) {
+    throw new Error(
+      `local table format version must be 3: table=${options.table}, actual=${localMetadata.formatVersion}`,
+    );
+  }
+  const localSnapshotId = localMetadata.currentSnapshotId;
+  const storePath = options.target.storePath.replace(/\/+$/u, "");
+  if (storePath === "") {
+    throw new Error("remote store path must not be empty");
+  }
+  const tableLocation = `${storePath}/tables/${options.table}`;
+  const stateId = pushStateIdOf(options.target, storePath);
+  const retry = normalizeConflictRetry(options.conflictRetry);
+  let tableCreated = false;
+  let attemptNumber = 0;
+  while (true) {
+    attemptNumber += 1;
+    const attempt = { created: false };
+    try {
+      const result = await pushTableAttempt(
+        options,
+        localMetadata,
+        localSnapshotId,
+        record,
+        storePath,
+        tableLocation,
+        stateId,
+        attempt,
+      );
+      if (attempt.created) {
+        tableCreated = true;
+      }
+      return tableCreated && !result.created ? { ...result, created: true } : result;
+    } catch (error) {
+      if (attempt.created) {
+        tableCreated = true;
+      }
+      if (
+        !(error instanceof IcebergRestCatalogError) ||
+        error.kind !== "conflict" ||
+        attemptNumber >= retry.maxAttempts
+      ) {
+        throw error;
+      }
+      await delay(retry.initialDelayMs * 2 ** (attemptNumber - 1));
+    }
+  }
 }

@@ -7,10 +7,10 @@
 // ブラウザ経路の検証専用の入口である。
 
 import { Store } from "../src/index.ts";
+import type { StorePushResult } from "../src/index.ts";
 import { bearerAuth, sigV4Auth } from "../src/remote/auth.ts";
 import { IcebergRestCatalogClient } from "../src/remote/iceberg_rest_catalog.ts";
 import type { TableMetadata, TableRequirement } from "../src/remote/iceberg_rest_types.ts";
-import { pushTable } from "../src/remote/push.ts";
 import { S3ObjectClient } from "../src/remote/s3.ts";
 import type { RemoteAkeTestApi } from "./remote_api.ts";
 
@@ -184,39 +184,41 @@ const api: RemoteAkeTestApi = {
 
   async pushLocalTable(config) {
     const store = await Store.open({ directory: config.directory });
-    const catalog = await IcebergRestCatalogClient.connect({
-      uri: config.catalogUri,
-      warehouse: config.warehouse,
-      auth: bearerAuth(config.token),
-    });
-    const storage = new S3ObjectClient({
-      endpoint: config.storageEndpoint,
-      region: config.region,
-      credentials: {
-        accessKeyId: config.accessKeyId,
-        secretAccessKey: config.secretAccessKey,
-      },
-    });
-    const target = {
-      catalog,
-      storage,
-      namespace: config.namespace,
-      table: config.remoteTable,
-      storePath: config.storePath,
-    };
-    const pushOnce = async () => {
-      const snapshot = await store.snapshot();
-      try {
-        return await pushTable({ snapshot, table: config.localTable, target });
-      } finally {
-        await snapshot.close();
-      }
-    };
+    const pushOnce = () =>
+      store.push({
+        table: config.localTable,
+        namespace: config.namespace,
+        remoteTable: config.remoteTable,
+        storePath: config.storePath,
+        catalog: {
+          uri: config.catalogUri,
+          warehouse: config.warehouse,
+          auth: bearerAuth(config.token),
+        },
+        storage: {
+          endpoint: config.storageEndpoint,
+          region: config.region,
+          credentials: {
+            accessKeyId: config.accessKeyId,
+            secretAccessKey: config.secretAccessKey,
+          },
+        },
+      });
     try {
       const table = await store.openTable(config.localTable, { id: "int32", label: "string" });
       table.append({ id: 1, label: "one" });
       await store.commit();
-      const first = await pushOnce();
+      let firstError: string | undefined;
+      let first: StorePushResult;
+      try {
+        first = await pushOnce();
+      } catch (error) {
+        if (config.retryFirstPush !== true) {
+          throw error;
+        }
+        firstError = error instanceof Error ? error.message : String(error);
+        first = await pushOnce();
+      }
       table.append({ id: 2, label: "two" });
       await store.commit();
       const second = await pushOnce();
@@ -239,6 +241,7 @@ const api: RemoteAkeTestApi = {
         },
         tableUuid: second.tableUuid,
         location: second.location,
+        ...(firstError === undefined ? {} : { firstError }),
       };
     } finally {
       await store.close();

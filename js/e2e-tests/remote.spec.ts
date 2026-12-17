@@ -229,3 +229,224 @@ test("ブラウザからローカルのテーブルをリモートへ push で�
     { id: 2, label: "two" },
   ]);
 });
+
+test("push の再試行は同じ Idempotency-Key とリクエスト本文を再送する", async ({ page }) => {
+  await openRemotePage(page);
+  const suffix = randomUUID().replaceAll("-", "").slice(0, 12);
+  const namespace = [`push_retry_${suffix}`];
+  const storePath = `s3://${S3_BUCKET}/push-retry-${suffix}`;
+  const requests: { readonly idempotencyKey: string | undefined; readonly body: string }[] = [];
+
+  // 最初の updateTable だけをブラウザに失敗させる。kikyo-local には届かないので、
+  // push の pending に保存した内容がそのまま再送される経路を確認できる。
+  await page.route("**/tables/events", async (route) => {
+    if (route.request().method() !== "POST") {
+      await route.continue();
+      return;
+    }
+    requests.push({
+      idempotencyKey: route.request().headers()["idempotency-key"],
+      body: route.request().postData() ?? "",
+    });
+    if (requests.length === 1) {
+      await route.abort("failed");
+      return;
+    }
+    await route.continue();
+  });
+
+  const result = await page.evaluate((config) => window.remoteAkeTest.pushLocalTable(config), {
+    directory: `push-retry-${suffix}`,
+    localTable: "events",
+    storageEndpoint: S3_ENDPOINT,
+    region: S3_REGION,
+    accessKeyId: S3_ACCESS_KEY_ID,
+    secretAccessKey: S3_SECRET_ACCESS_KEY,
+    catalogUri: REST_URI,
+    warehouse: REST_WAREHOUSE,
+    token: REST_TOKEN,
+    namespace,
+    remoteTable: "events",
+    storePath,
+    retryFirstPush: true,
+  });
+
+  assert.ok(result.firstError !== undefined);
+  const firstRequest = requests.at(0);
+  const retriedRequest = requests.at(1);
+  assert.ok(firstRequest !== undefined);
+  assert.ok(retriedRequest !== undefined);
+  assert.match(
+    firstRequest.idempotencyKey ?? "",
+    /^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/iu,
+  );
+  assert.equal(retriedRequest.idempotencyKey, firstRequest.idempotencyKey);
+  assert.equal(retriedRequest.body, firstRequest.body);
+  assert.equal(result.first.created, true);
+  assert.equal(result.second.created, false);
+
+  const catalog = await IcebergRestCatalogClient.connect({
+    uri: REST_URI,
+    warehouse: REST_WAREHOUSE,
+    auth: bearerAuth(REST_TOKEN),
+  });
+  const loaded = await catalog.loadTable(namespace, "events");
+  assert.equal(loaded.metadata.tableUuid, result.tableUuid);
+  assert.equal(loaded.metadata.currentSnapshotId, BigInt(result.second.remoteSnapshotId));
+});
+
+test("push は commit 後に応答を失っても同じ snapshot を重複して commit しない", async ({
+  page,
+}) => {
+  await openRemotePage(page);
+  const suffix = randomUUID().replaceAll("-", "").slice(0, 12);
+  const namespace = [`push_lost_${suffix}`];
+  const storePath = `s3://${S3_BUCKET}/push-lost-${suffix}`;
+  const requests: { readonly idempotencyKey: string | undefined }[] = [];
+
+  // 最初の updateTable は kikyo-local まで届けて commit させるが、ブラウザには
+  // 503 を返して応答だけを失った状況にする。
+  await page.route("**/tables/events", async (route) => {
+    if (route.request().method() !== "POST") {
+      await route.continue();
+      return;
+    }
+    requests.push({ idempotencyKey: route.request().headers()["idempotency-key"] });
+    if (requests.length === 1) {
+      await route.fetch();
+      await route.fulfill({
+        status: 503,
+        contentType: "application/json",
+        body: JSON.stringify({
+          error: { message: "response lost after commit", type: "ServiceUnavailableException" },
+        }),
+      });
+      return;
+    }
+    await route.continue();
+  });
+
+  const result = await page.evaluate((config) => window.remoteAkeTest.pushLocalTable(config), {
+    directory: `push-lost-${suffix}`,
+    localTable: "events",
+    storageEndpoint: S3_ENDPOINT,
+    region: S3_REGION,
+    accessKeyId: S3_ACCESS_KEY_ID,
+    secretAccessKey: S3_SECRET_ACCESS_KEY,
+    catalogUri: REST_URI,
+    warehouse: REST_WAREHOUSE,
+    token: REST_TOKEN,
+    namespace,
+    remoteTable: "events",
+    storePath,
+    retryFirstPush: true,
+  });
+
+  assert.ok(result.firstError !== undefined);
+  assert.equal(result.first.created, true);
+  assert.equal(result.second.created, false);
+  assert.equal(requests.length, 2);
+
+  const catalog = await IcebergRestCatalogClient.connect({
+    uri: REST_URI,
+    warehouse: REST_WAREHOUSE,
+    auth: bearerAuth(REST_TOKEN),
+  });
+  const loaded = await catalog.loadTable(namespace, "events");
+  assert.equal(loaded.metadata.currentSnapshotId, BigInt(result.second.remoteSnapshotId));
+});
+
+test("push はカタログの競合時に最新の状態を読み込んで再試行する", async ({ page, browser }) => {
+  await openRemotePage(page);
+  const suffix = randomUUID().replaceAll("-", "").slice(0, 12);
+  const namespace = [`push_conflict_${suffix}`];
+  const storePath = `s3://${S3_BUCKET}/push-conflict-${suffix}`;
+  const requests: { readonly idempotencyKey: string | undefined; readonly body: string }[] = [];
+  const paused = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  let pausedFirstRequest = false;
+
+  // 最初の updateTable を kikyo-local へ送る前に止める。その間に別の
+  // ブラウザコンテキストから同じテーブルへ push し、前提条件を古くする。
+  await page.route("**/tables/events", async (route) => {
+    if (route.request().method() !== "POST") {
+      await route.continue();
+      return;
+    }
+    requests.push({
+      idempotencyKey: route.request().headers()["idempotency-key"],
+      body: route.request().postData() ?? "",
+    });
+    if (!pausedFirstRequest) {
+      pausedFirstRequest = true;
+      paused.resolve();
+      await release.promise;
+    }
+    await route.continue();
+  });
+
+  const pushFromOther = async () => {
+    const otherContext = await browser.newContext();
+    try {
+      const otherPage = await otherContext.newPage();
+      await openRemotePage(otherPage);
+      return await otherPage.evaluate((config) => window.remoteAkeTest.pushLocalTable(config), {
+        directory: `push-conflict-other-${suffix}`,
+        localTable: "events",
+        storageEndpoint: S3_ENDPOINT,
+        region: S3_REGION,
+        accessKeyId: S3_ACCESS_KEY_ID,
+        secretAccessKey: S3_SECRET_ACCESS_KEY,
+        catalogUri: REST_URI,
+        warehouse: REST_WAREHOUSE,
+        token: REST_TOKEN,
+        namespace,
+        remoteTable: "events",
+        storePath,
+      });
+    } finally {
+      await otherContext.close();
+    }
+  };
+
+  const firstPush = page.evaluate((config) => window.remoteAkeTest.pushLocalTable(config), {
+    directory: `push-conflict-${suffix}`,
+    localTable: "events",
+    storageEndpoint: S3_ENDPOINT,
+    region: S3_REGION,
+    accessKeyId: S3_ACCESS_KEY_ID,
+    secretAccessKey: S3_SECRET_ACCESS_KEY,
+    catalogUri: REST_URI,
+    warehouse: REST_WAREHOUSE,
+    token: REST_TOKEN,
+    namespace,
+    remoteTable: "events",
+    storePath,
+  });
+  await paused.promise;
+  const otherResult = await pushFromOther();
+  assert.equal(otherResult.first.created, false);
+  release.resolve();
+  const result = await firstPush;
+
+  assert.equal(result.firstError, undefined);
+  assert.equal(result.first.created, true);
+  const firstRequest = requests.at(0);
+  const retriedRequest = requests.at(1);
+  assert.ok(firstRequest !== undefined);
+  assert.ok(retriedRequest !== undefined);
+  assert.match(
+    firstRequest.idempotencyKey ?? "",
+    /^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/iu,
+  );
+  assert.notEqual(retriedRequest.idempotencyKey, firstRequest.idempotencyKey);
+  assert.notEqual(retriedRequest.body, firstRequest.body);
+
+  const catalog = await IcebergRestCatalogClient.connect({
+    uri: REST_URI,
+    warehouse: REST_WAREHOUSE,
+    auth: bearerAuth(REST_TOKEN),
+  });
+  const loaded = await catalog.loadTable(namespace, "events");
+  assert.equal(loaded.metadata.currentSnapshotId, BigInt(result.second.remoteSnapshotId));
+});

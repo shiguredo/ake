@@ -116,6 +116,8 @@ export interface BrowserPushConfig {
   readonly remoteTable: string;
   /** リモートのストアのルート */
   readonly storePath: string;
+  /** 最初の push が失敗したら、同じスナップショットでもう一度 push するか */
+  readonly retryFirstPush?: boolean;
 }
 
 /** ブラウザから行った 1 回分の push の結果 */
@@ -140,6 +142,8 @@ export interface BrowserPushResult {
   readonly tableUuid: string;
   /** リモートのテーブルの場所 */
   readonly location: string;
+  /** 最初の push が失敗したときのエラー。失敗しなかった場合は undefined */
+  readonly firstError?: string;
 }
 
 /** ブラウザのリモート結合テストで使う API */

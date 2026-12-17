@@ -32,6 +32,12 @@ import {
   validatePartition,
 } from "../partition.ts";
 import type { PartitionHistory } from "../partition.ts";
+import { IcebergRestCatalogClient } from "../remote/iceberg_rest_catalog.ts";
+import type { IcebergRestCatalogClientOptions } from "../remote/iceberg_rest_catalog.ts";
+import { pushTable } from "../remote/push.ts";
+import type { ConflictRetryOptions, PushTableResult } from "../remote/push.ts";
+import { S3ObjectClient } from "../remote/s3.ts";
+import type { S3ObjectClientOptions } from "../remote/s3.ts";
 import { defaultsOf, fieldsOf, hasDefaultValue, mergeDefaults, validateName } from "../schema.ts";
 import type {
   ColumnDefaults,
@@ -151,6 +157,24 @@ export interface IcebergStoreOptions extends Omit<StoreOptions, "retention"> {
    * 問題が起きた場合は、このオプションを外して再現するか確認してください。
    */
   readonly unsupportedOptions?: UnsupportedOptions;
+}
+
+/** ローカルのテーブルをリモートへ push する設定 */
+export interface StorePushOptions {
+  /** ローカルのテーブル名 */
+  readonly table: string;
+  /** 書き込み先の名前空間 */
+  readonly namespace: readonly string[];
+  /** 書き込み先のテーブル名 */
+  readonly remoteTable: string;
+  /** リモートのストアのルート。例: s3://warehouse/sales */
+  readonly storePath: string;
+  /** Iceberg REST Catalog の接続設定 */
+  readonly catalog: IcebergRestCatalogClientOptions;
+  /** アップロード先 S3 の接続設定 */
+  readonly storage: S3ObjectClientOptions;
+  /** カタログ競合時の再試行設定 */
+  readonly conflictRetry?: ConflictRetryOptions;
 }
 
 /** 過去版の保持を検証するための内部設定 */
@@ -2725,6 +2749,60 @@ export class IcebergStore {
       await this.#reclaimFiles();
     } finally {
       await release();
+    }
+  }
+
+  /**
+   * ローカルのテーブルをリモートの Iceberg REST Catalog と S3 へ push する
+   *
+   * このストアのローカルのスナップショットを開き、指定したテーブルをリモートへ
+   * 書き込む。同じスナップショットを再び push しても、リモートへ重複した
+   * commit は送らない。
+   */
+  async push(options: StorePushOptions): Promise<PushTableResult> {
+    validateOptions("Store.push", options, [
+      "table",
+      "namespace",
+      "remoteTable",
+      "storePath",
+      "catalog",
+      "storage",
+      "conflictRetry",
+    ]);
+    if (typeof options.table !== "string" || options.table === "") {
+      throw new TypeError("Store.push.table must be a non-empty string");
+    }
+    if (
+      !Array.isArray(options.namespace) ||
+      options.namespace.length === 0 ||
+      options.namespace.some((part) => typeof part !== "string" || part === "")
+    ) {
+      throw new TypeError("Store.push.namespace must be a non-empty array of non-empty strings");
+    }
+    if (typeof options.remoteTable !== "string" || options.remoteTable === "") {
+      throw new TypeError("Store.push.remoteTable must be a non-empty string");
+    }
+    if (typeof options.storePath !== "string" || options.storePath === "") {
+      throw new TypeError("Store.push.storePath must be a non-empty string");
+    }
+    const catalog = await IcebergRestCatalogClient.connect(options.catalog);
+    const storage = new S3ObjectClient(options.storage);
+    const snapshot = await this.snapshot();
+    try {
+      return await pushTable({
+        snapshot,
+        table: options.table,
+        target: {
+          catalog,
+          storage,
+          namespace: options.namespace,
+          table: options.remoteTable,
+          storePath: options.storePath,
+        },
+        ...(options.conflictRetry === undefined ? {} : { conflictRetry: options.conflictRetry }),
+      });
+    } finally {
+      await snapshot.close();
     }
   }
 
