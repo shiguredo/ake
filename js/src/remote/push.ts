@@ -54,8 +54,8 @@ export interface RemotePushTarget {
   readonly namespace: readonly string[];
   /** 書き込み先のテーブル名 */
   readonly table: string;
-  /** リモートのストアのルート。例: s3://warehouse/sales */
-  readonly storePath: string;
+  /** 末尾のスラッシュを除いたストアのルート。省略した場合はカタログが保存先を決める */
+  readonly storePath?: string;
 }
 
 /** 1 回分の push の指定 */
@@ -358,27 +358,44 @@ function assertSameTableShape(
   }
 }
 
+/** カタログへの接続前に、テーブル作成と増分管理に使うルートをそろえる */
+export function normalizePushStorePath(storePath?: string): string | undefined {
+  if (storePath === undefined) {
+    return undefined;
+  }
+  if (typeof storePath !== "string") {
+    throw new TypeError(`Store.push.storePath must be a string: actual=${typeof storePath}`);
+  }
+  // 空の指定を省略とみなすと、意図せずカタログが選んだ場所にテーブルを作ってしまう
+  const normalized = storePath.replace(/\/+$/u, "");
+  if (normalized === "") {
+    throw new TypeError("Store.push.storePath must not be empty after removing trailing slashes");
+  }
+  return normalized;
+}
+
 /** リモートのテーブルを読み込む。無ければ namespace とテーブルを作る */
 async function loadOrCreateTable(
   options: PushTableOptions,
   localMetadata: TableMetadata,
-  tableLocation: string,
 ): Promise<{ readonly result: LoadTableResult; readonly created: boolean }> {
-  const { catalog } = options.target;
+  const { catalog, namespace, table, storePath } = options.target;
   try {
-    const result = await catalog.loadTable(options.target.namespace, options.target.table);
+    const result = await catalog.loadTable(namespace, table);
     return { result, created: false };
   } catch (error) {
     if (!(error instanceof IcebergRestCatalogError) || error.status !== 404) {
       throw error;
     }
   }
-  if (!(await catalog.namespaceExists(options.target.namespace))) {
-    await catalog.createNamespace(options.target.namespace, { owner: "ake" });
+  if (!(await catalog.namespaceExists(namespace))) {
+    await catalog.createNamespace(namespace, { owner: "ake" });
   }
-  const result = await catalog.createTable(options.target.namespace, {
-    name: options.target.table,
-    location: tableLocation,
+  // Apache Iceberg REST Catalog OpenAPI の CreateTableRequest では location は任意。
+  // Amazon S3 Tables などが保存先を決める場合は送らない。仕様は将来変更される可能性がある。
+  const result = await catalog.createTable(namespace, {
+    name: table,
+    ...(storePath === undefined ? {} : { location: `${storePath}/tables/${table}` }),
     schema: currentSchemaOf(localMetadata),
     partitionSpec: currentPartitionSpecOf(localMetadata),
     properties: {
@@ -495,13 +512,9 @@ function snapshotOfFiles(options: PushTableOptions, filePaths: readonly string[]
 }
 
 /** push 先を識別する状態のキーを返す */
-function pushStateIdOf(
-  directory: string,
-  target: RemotePushTarget,
-  storePath: string,
-  stateScope: string,
-): string {
-  return JSON.stringify([directory, stateScope, storePath, target.namespace, target.table]);
+function pushStateIdOf(directory: string, target: RemotePushTarget, stateScope: string): string {
+  // 配列内の undefined は JSON の null になり、明示したルートの文字列と区別できる
+  return JSON.stringify([directory, stateScope, target.storePath, target.namespace, target.table]);
 }
 
 /** 競合時の再試行設定を既定値で補う */
@@ -627,7 +640,6 @@ async function pushTableAttempt(
   localMetadata: TableMetadata,
   localSnapshotId: bigint,
   record: CatalogRecord,
-  tableLocation: string,
   stateId: string,
   attempt: { created: boolean },
 ): Promise<PushTableResult> {
@@ -652,7 +664,7 @@ async function pushTableAttempt(
     // 前回の push と同じローカルのスナップショットなので、リモートへは送らない
     return state.last;
   }
-  const loaded = await loadOrCreateTable(options, localMetadata, tableLocation);
+  const loaded = await loadOrCreateTable(options, localMetadata);
   if (loaded.created) {
     attempt.created = true;
   }
@@ -816,17 +828,7 @@ export async function pushTable(options: PushTableOptions): Promise<PushTableRes
     );
   }
   const localSnapshotId = localMetadata.currentSnapshotId;
-  const storePath = options.target.storePath.replace(/\/+$/u, "");
-  if (storePath === "") {
-    throw new Error("remote store path must not be empty");
-  }
-  const tableLocation = `${storePath}/tables/${options.table}`;
-  const stateId = pushStateIdOf(
-    localDirectoryOf(record),
-    options.target,
-    storePath,
-    options.stateScope ?? "",
-  );
+  const stateId = pushStateIdOf(localDirectoryOf(record), options.target, options.stateScope ?? "");
   const retry = normalizeConflictRetry(options.conflictRetry);
   let tableCreated = false;
   let attemptNumber = 0;
@@ -839,7 +841,6 @@ export async function pushTable(options: PushTableOptions): Promise<PushTableRes
         localMetadata,
         localSnapshotId,
         record,
-        tableLocation,
         stateId,
         attempt,
       );

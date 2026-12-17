@@ -65,6 +65,9 @@ test("S3 Tables の管理 API と Iceberg REST でテーブルを作成して更
   });
   const loaded = await catalog.loadTable(namespace, "events");
   assert.equal(loaded.metadata.tableUuid, created.metadata.tableUuid);
+  // location を指定せずに作ったテーブルは、次回も同じ S3 の保存先を参照する
+  assert.match(created.metadata.location, /^s3:\/\/[^/]+/u);
+  assert.equal(loaded.metadata.location, created.metadata.location);
 
   const updated = await catalog.updateTable(namespace, "events", {
     requirements: [

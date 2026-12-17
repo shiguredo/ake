@@ -34,7 +34,7 @@ import {
 import type { PartitionHistory } from "../partition.ts";
 import { IcebergRestCatalogClient } from "../remote/iceberg_rest_catalog.ts";
 import type { IcebergRestCatalogClientOptions } from "../remote/iceberg_rest_catalog.ts";
-import { pushTable } from "../remote/push.ts";
+import { normalizePushStorePath, pushTable } from "../remote/push.ts";
 import type { ConflictRetryOptions, PushTableResult } from "../remote/push.ts";
 import { S3ObjectClient } from "../remote/s3.ts";
 import type { S3ObjectClientOptions } from "../remote/s3.ts";
@@ -167,8 +167,8 @@ export interface StorePushOptions {
   readonly namespace: readonly string[];
   /** 書き込み先のテーブル名。ローカルの table と同じ名前を指定する */
   readonly remoteTable: string;
-  /** リモートのストアのルート。例: s3://warehouse/sales */
-  readonly storePath: string;
+  /** 新規テーブルの保存先を組み立てるルート。省略した場合はカタログが保存先を決める */
+  readonly storePath?: string;
   /** Iceberg REST Catalog の接続設定 */
   readonly catalog: IcebergRestCatalogClientOptions;
   /** アップロード先 S3 の接続設定 */
@@ -2793,9 +2793,7 @@ export class IcebergStore {
         `Store.push.remoteTable must match Store.push.table: expected=${options.table}, actual=${options.remoteTable}`,
       );
     }
-    if (typeof options.storePath !== "string" || options.storePath === "") {
-      throw new TypeError("Store.push.storePath must be a non-empty string");
-    }
+    const storePath = normalizePushStorePath(options.storePath);
     if (this.#encryption !== undefined) {
       throw new Error("Store.push is not supported for encrypted stores");
     }
@@ -2811,7 +2809,7 @@ export class IcebergStore {
           storage,
           namespace: options.namespace,
           table: options.remoteTable,
-          storePath: options.storePath,
+          ...(storePath === undefined ? {} : { storePath }),
         },
         stateScope: JSON.stringify([
           options.catalog.uri,
