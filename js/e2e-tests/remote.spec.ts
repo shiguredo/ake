@@ -10,13 +10,13 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 
-import { test } from "@playwright/test";
 import type { Page } from "@playwright/test";
 
 import { bearerAuth } from "../src/remote/auth.ts";
 import { IcebergRestCatalogClient } from "../src/remote/iceberg_rest_catalog.ts";
 import { uuidV7 } from "../src/remote/uuid.ts";
 import { environmentOf } from "../tests/integration/support.ts";
+import { test } from "./fixtures.ts";
 
 /** 結合テストで使う S3 互換サービスの接続情報 */
 const S3_ENDPOINT = environmentOf("AKE_REMOTE_S3_ENDPOINT");
@@ -72,6 +72,8 @@ function readDuckDbRows(metadataLocation: string): unknown {
     output = execFileSync(DUCKDB_BIN, ["-json", "-bail"], {
       input: sql,
       encoding: "utf8",
+      timeout: 30_000,
+      killSignal: "SIGKILL",
     });
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
@@ -356,7 +358,7 @@ test("push は commit 後に応答を失っても同じ snapshot を重複して
   assert.equal(loaded.metadata.currentSnapshotId, BigInt(result.second.remoteSnapshotId));
 });
 
-test("push はカタログの競合時に最新の状態を読み込んで再試行する", async ({ page, browser }) => {
+test("push はカタログの競合時に最新の状態を読み込んで再試行する", async ({ page, context }) => {
   await openRemotePage(page);
   const suffix = randomUUID().replaceAll("-", "").slice(0, 12);
   const namespace = [`push_conflict_${suffix}`];
@@ -386,9 +388,8 @@ test("push はカタログの競合時に最新の状態を読み込んで再試
   });
 
   const pushFromOther = async () => {
-    const otherContext = await browser.newContext();
+    const otherPage = await context.newPage();
     try {
-      const otherPage = await otherContext.newPage();
       await openRemotePage(otherPage);
       return await otherPage.evaluate((config) => window.remoteAkeTest.pushLocalTable(config), {
         directory: `push-conflict-other-${suffix}`,
@@ -405,7 +406,7 @@ test("push はカタログの競合時に最新の状態を読み込んで再試
         storePath,
       });
     } finally {
-      await otherContext.close();
+      await otherPage.close();
     }
   };
 
