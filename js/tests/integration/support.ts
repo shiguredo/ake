@@ -61,3 +61,125 @@ export async function ensureBucket(bucket: IntegrationBucket): Promise<void> {
     );
   }
 }
+
+/** XML の文字列をエスケープする */
+function xmlEscape(value: string): string {
+  return value
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replaceAll('"', "&quot;")
+    .replaceAll("'", "&apos;");
+}
+
+/**
+ * テスト用のバケットにブラウザからの S3 リクエストを許可する CORS を設定する
+ *
+ * kikyo-local はバケットごとの CORS 設定を参照して、プリフライトと応答の CORS
+ * ヘッダーを決める。ブラウザのテストページと同じオリジンだけを許可する。
+ */
+export async function configureBucketCors(
+  bucket: IntegrationBucket,
+  origin: string,
+): Promise<void> {
+  const body = `<?xml version="1.0" encoding="UTF-8"?>
+<CORSConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
+  <CORSRule>
+    <AllowedOrigin>${xmlEscape(origin)}</AllowedOrigin>
+    <AllowedMethod>PUT</AllowedMethod>
+    <AllowedMethod>HEAD</AllowedMethod>
+    <AllowedHeader>authorization</AllowedHeader>
+    <AllowedHeader>content-type</AllowedHeader>
+    <AllowedHeader>x-amz-content-sha256</AllowedHeader>
+    <AllowedHeader>x-amz-date</AllowedHeader>
+    <AllowedHeader>x-amz-security-token</AllowedHeader>
+    <ExposeHeader>ETag</ExposeHeader>
+    <MaxAgeSeconds>600</MaxAgeSeconds>
+  </CORSRule>
+</CORSConfiguration>`;
+  const payloadHash = await sha256Hex(body);
+  const url = `${bucket.endpoint.replace(/\/+$/u, "")}/${encodeURIComponent(bucket.bucket)}?cors`;
+  const headers = {
+    "content-type": "application/xml",
+    "x-amz-content-sha256": payloadHash,
+  };
+  const signed = await signAwsRequest({
+    method: "PUT",
+    url,
+    headers,
+    payloadHash,
+    region: bucket.region,
+    service: "s3",
+    credentials: {
+      accessKeyId: bucket.accessKeyId,
+      secretAccessKey: bucket.secretAccessKey,
+    },
+  });
+  const response = await fetch(url, {
+    method: "PUT",
+    headers: { ...headers, ...signed },
+    body,
+  });
+  if (!response.ok) {
+    throw new Error(
+      `failed to configure bucket CORS: status=${response.status}, body=${await response.text()}`,
+    );
+  }
+}
+
+/** S3 Tables のテスト用接続情報 */
+export interface IntegrationS3Tables {
+  /** S3 Tables 管理 API のベース URL */
+  readonly managementEndpoint: string;
+  /** SigV4 のリージョン */
+  readonly region: string;
+  /** アクセスキー ID */
+  readonly accessKeyId: string;
+  /** シークレットアクセスキー */
+  readonly secretAccessKey: string;
+}
+
+/** S3 Tables のテーブルバケットを作り、ARN を返す */
+export async function createS3TablesBucket(
+  tables: IntegrationS3Tables,
+  name: string,
+): Promise<string> {
+  const url = `${tables.managementEndpoint.replace(/\/+$/u, "")}/buckets`;
+  const body = JSON.stringify({ name });
+  const headers = { "content-type": "application/json" };
+  const signed = await signAwsRequest({
+    method: "PUT",
+    url,
+    headers,
+    body,
+    region: tables.region,
+    service: "s3tables",
+    credentials: {
+      accessKeyId: tables.accessKeyId,
+      secretAccessKey: tables.secretAccessKey,
+    },
+  });
+  const response = await fetch(url, {
+    method: "PUT",
+    headers: { ...headers, ...signed },
+    body,
+  });
+  const text = await response.text();
+  if (!response.ok) {
+    throw new Error(`failed to create S3 Tables bucket: status=${response.status}, body=${text}`);
+  }
+  let value: unknown;
+  try {
+    value = JSON.parse(text);
+  } catch {
+    throw new Error(`S3 Tables bucket response is not JSON: body=${text}`);
+  }
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    throw new Error(`S3 Tables bucket response is not an object: body=${text}`);
+  }
+  const { arn } = value as { readonly arn?: unknown };
+  if (typeof arn !== "string") {
+    throw new TypeError(`S3 Tables bucket response has no ARN: body=${text}`);
+  }
+  return arn;
+}

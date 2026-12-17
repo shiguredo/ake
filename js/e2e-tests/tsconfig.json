@@ -12,6 +12,12 @@
       "@shiguredo/ake/api": ["../src/api/index.ts"]
     }
   },
-  "include": ["./**/*.ts", "../src/**/*.ts", "../playwright.config.ts"],
+  "include": [
+    "./**/*.ts",
+    "../src/**/*.ts",
+    "../tests/integration/support.ts",
+    "../playwright.config.ts",
+    "../playwright.remote.config.ts"
+  ],
   "exclude": ["../node_modules"]
 }

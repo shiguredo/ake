@@ -1,0 +1,343 @@
+// oxlint-disable unicorn/no-null -- JSON の null を扱うため
+//
+// Iceberg REST Catalog の型と URL の組み立てを確かめる単体テスト。
+//
+// 実際のカタログへの HTTP は結合テストで確認する。ここでは、64 bit の値の
+// 保持、名前空間と prefix のエンコード、更新と requirement の JSON への変換、
+// サーバーのエラー応答の分類を固定する。
+
+import { assert, test } from "vite-plus/test";
+
+import {
+  icebergRestCatalogErrorOfResponse,
+  icebergRestCatalogBaseUri,
+  icebergRestCatalogConfigUrl,
+  icebergRestCatalogUrl,
+} from "../src/remote/iceberg_rest_catalog.ts";
+import {
+  createTableRequestToJson,
+  parseCatalogConfig,
+  parseCommitTableResponse,
+  parseLoadTableResult,
+  parseTableMetadata,
+  IcebergRestProtocolError,
+  commitTableRequestToJson,
+} from "../src/remote/iceberg_rest_types.ts";
+import type { CommitTableRequest } from "../src/remote/iceberg_rest_types.ts";
+import { parseJson, stringifyJson } from "../src/remote/json.ts";
+import type { JsonObject, JsonValue } from "../src/remote/json.ts";
+import { encodeNamespacePath, encodeObjectKey, encodePathSegment } from "../src/remote/uri.ts";
+
+/** JSON の値がオブジェクトかどうか */
+function isJsonObject(value: JsonValue | undefined): value is JsonObject {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/** 読み取った値がオブジェクトであることを確かめて返す */
+function objectOf(value: JsonValue | undefined): JsonObject {
+  if (!isJsonObject(value)) {
+    throw new Error("expected a JSON object");
+  }
+  return value;
+}
+
+/** 読み取った値が配列であることを確かめて返す */
+function arrayOf(value: JsonValue | undefined): readonly JsonValue[] {
+  if (!isJsonArray(value)) {
+    throw new TypeError("expected a JSON array");
+  }
+  return value;
+}
+
+/** JSON の値が配列かどうか */
+function isJsonArray(value: JsonValue | undefined): value is readonly JsonValue[] {
+  return Array.isArray(value);
+}
+
+/** オブジェクトのフィールドを取り出す。存在しなければテストの失敗にする */
+function fieldOf(object: JsonObject, name: string): JsonValue {
+  const value = object[name];
+  if (value === undefined) {
+    throw new Error(`field is missing: name=${name}`);
+  }
+  return value;
+}
+
+/** 配列の位置にある値を取り出す。存在しなければテストの失敗にする */
+function at<Value>(items: readonly Value[], index: number): Value {
+  const value = items[index];
+  if (value === undefined) {
+    throw new Error(`item is missing: index=${index}`);
+  }
+  return value;
+}
+
+/** テストで使う metadata。64 bit の値を含む */
+const METADATA_TEXT = `{
+  "format-version": 3,
+  "table-uuid": "table-uuid-1",
+  "location": "s3://bucket/tables/events",
+  "last-sequence-number": 9007199254740993,
+  "next-row-id": 9007199254740995,
+  "current-snapshot-id": 9007199254740994,
+  "current-schema-id": 1,
+  "schemas": [
+    {
+      "type": "struct",
+      "schema-id": 1,
+      "fields": [
+        {"id": 1, "name": "id", "required": true, "type": "long"},
+        {
+          "id": 2,
+          "name": "payload",
+          "required": false,
+          "type": "variant",
+          "doc": "JSON の値",
+          "initial-default": null
+        }
+      ],
+      "identifier-field-ids": [1]
+    }
+  ],
+  "partition-specs": [
+    {
+      "spec-id": 0,
+      "fields": [
+        {"source-id": 1, "field-id": 1000, "name": "id", "transform": "identity"}
+      ]
+    }
+  ],
+  "default-spec-id": 0,
+  "properties": {"ake.shredded-columns": "payload"}
+}`;
+
+test("64 bit の値を保ったままテーブルの metadata を読む", () => {
+  const metadata = parseTableMetadata(parseJson(METADATA_TEXT));
+  assert.equal(metadata.formatVersion, 3);
+  assert.equal(metadata.tableUuid, "table-uuid-1");
+  assert.equal(metadata.location, "s3://bucket/tables/events");
+  assert.equal(metadata.lastSequenceNumber, 9_007_199_254_740_993n);
+  assert.equal(metadata.nextRowId, 9_007_199_254_740_995n);
+  assert.equal(metadata.currentSnapshotId, 9_007_199_254_740_994n);
+  assert.equal(metadata.currentSchemaId, 1);
+  assert.equal(metadata.defaultSpecId, 0);
+  assert.deepEqual(metadata.properties, { "ake.shredded-columns": "payload" });
+  const schema = at(metadata.schemas, 0);
+  assert.equal(schema.schemaId, 1);
+  assert.deepEqual(schema.identifierFieldIds, [1]);
+  assert.deepEqual(at(schema.fields, 1), {
+    id: 2,
+    name: "payload",
+    required: false,
+    type: "variant",
+    doc: "JSON の値",
+    initialDefault: null,
+  });
+  assert.deepEqual(at(metadata.partitionSpecs, 0), {
+    specId: 0,
+    fields: [{ sourceId: 1, fieldId: 1000, name: "id", transform: "identity" }],
+  });
+});
+
+test("現在のスナップショットがない -1 を null にする", () => {
+  const text = METADATA_TEXT.replace(
+    '"current-snapshot-id": 9007199254740994',
+    '"current-snapshot-id": -1',
+  );
+  const metadata = parseTableMetadata(parseJson(text));
+  assert.isNull(metadata.currentSnapshotId);
+});
+
+test("必要なフィールドがない metadata を拒否する", () => {
+  const value = objectOf(parseJson(METADATA_TEXT));
+  const withoutLocation: Record<string, JsonValue> = { ...value };
+  delete withoutLocation["location"];
+  assert.throws(() => {
+    parseTableMetadata(withoutLocation);
+  }, IcebergRestProtocolError);
+});
+
+test("カタログの設定とストレージの認証情報を読む", () => {
+  const config = parseCatalogConfig(
+    parseJson(
+      JSON.stringify({
+        defaults: { warehouse: "default" },
+        overrides: { prefix: "arn%3Aaws%3As3tables%3Aus-east-1%3A1%3Abucket%2Fname" },
+        endpoints: ["GET /v1/{prefix}/namespaces"],
+        "idempotency-key-lifetime": "PT30M",
+      }),
+    ),
+  );
+  assert.deepEqual(config.defaults, { warehouse: "default" });
+  assert.equal(config.overrides["prefix"], "arn%3Aaws%3As3tables%3Aus-east-1%3A1%3Abucket%2Fname");
+  assert.deepEqual(config.endpoints, ["GET /v1/{prefix}/namespaces"]);
+  assert.equal(config.idempotencyKeyLifetime, "PT30M");
+
+  const result = parseLoadTableResult(
+    parseJson(`{
+      "metadata-location": "s3://bucket/meta.json",
+      "metadata": ${METADATA_TEXT},
+      "config": {"client.region": "us-east-1"},
+      "storage-credentials": [
+        {
+          "prefix": "s3://bucket/tables/events",
+          "config": {"s3.access-key-id": "key", "s3.secret-access-key": "secret"}
+        }
+      ]
+    }`),
+  );
+  assert.equal(result.metadataLocation, "s3://bucket/meta.json");
+  assert.equal(result.metadata.tableUuid, "table-uuid-1");
+  assert.deepEqual(result.config, { "client.region": "us-east-1" });
+  assert.equal(result.storageCredentials.length, 1);
+  assert.equal(result.storageCredentials[0]?.prefix, "s3://bucket/tables/events");
+  assert.equal(result.storageCredentials[0]?.config["s3.access-key-id"], "key");
+});
+
+test("コミットの結果を読む", () => {
+  const result = parseCommitTableResponse(
+    parseJson(`{
+      "metadata-location": "s3://bucket/meta-2.json",
+      "metadata": ${METADATA_TEXT}
+    }`),
+  );
+  assert.equal(result.metadataLocation, "s3://bucket/meta-2.json");
+  assert.equal(result.metadata.tableUuid, "table-uuid-1");
+});
+
+test("テーブルを作る要求を JSON にする", () => {
+  const request = createTableRequestToJson({
+    name: "events",
+    schema: {
+      type: "struct",
+      fields: [
+        { id: 1, name: "id", required: true, type: "long" },
+        { id: 2, name: "payload", required: false, type: "variant" },
+      ],
+    },
+    properties: { "format-version": "3" },
+  });
+  const value = objectOf(parseJson(stringifyJson(request)));
+  assert.equal(value["name"], "events");
+  assert.deepEqual(value["properties"], { "format-version": "3" });
+  const schema = objectOf(fieldOf(value, "schema"));
+  assert.isUndefined(schema["schema-id"]);
+  assert.isUndefined(value["partition-spec"]);
+  assert.isUndefined(value["location"]);
+});
+
+test("64 bit の値を含む updateTable の要求を JSON にする", () => {
+  const request: CommitTableRequest = {
+    requirements: [
+      { type: "assert-table-uuid", uuid: "table-uuid-1" },
+      { type: "assert-ref-snapshot-id", ref: "main", snapshotId: null },
+      { type: "assert-current-schema-id", currentSchemaId: 1 },
+      { type: "assert-default-spec-id", defaultSpecId: 0 },
+    ],
+    updates: [
+      {
+        action: "upgrade-format-version",
+        formatVersion: 3,
+      },
+      {
+        action: "add-schema",
+        schema: {
+          type: "struct",
+          fields: [{ id: 1, name: "id", required: true, type: "long" }],
+        },
+      },
+      { action: "set-current-schema", schemaId: -1 },
+      { action: "add-spec", spec: { fields: [] } },
+      { action: "set-default-spec", specId: -1 },
+      {
+        action: "add-snapshot",
+        snapshot: {
+          snapshotId: 9_007_199_254_740_993n,
+          sequenceNumber: 9_007_199_254_740_994n,
+          timestampMs: 1_700_000_000_000n,
+          manifestList: "s3://bucket/manifest-list.avro",
+          summary: { operation: "append" },
+          firstRowId: 10n,
+          addedRows: 2n,
+        },
+      },
+      {
+        action: "set-snapshot-ref",
+        refName: "main",
+        snapshotId: 9_007_199_254_740_993n,
+        type: "branch",
+      },
+      { action: "set-properties", updates: { "ake.push.protocol-version": "1" } },
+      { action: "remove-properties", removals: ["ake.old"] },
+    ],
+  };
+  const text = stringifyJson(commitTableRequestToJson(request));
+  assert.match(text, /"snapshot-id":9007199254740993/u);
+  const value = objectOf(parseJson(text));
+  assert.equal(arrayOf(fieldOf(value, "requirements")).length, 4);
+  const updates = arrayOf(fieldOf(value, "updates"));
+  const snapshotUpdate = objectOf(at(updates, 5));
+  const snapshot = objectOf(fieldOf(snapshotUpdate, "snapshot"));
+  assert.equal(snapshot["snapshot-id"], 9_007_199_254_740_993n);
+  assert.equal(snapshot["first-row-id"], 10n);
+  const refUpdate = objectOf(at(updates, 6));
+  assert.equal(refUpdate["ref-name"], "main");
+  assert.equal(refUpdate["snapshot-id"], 9_007_199_254_740_993n);
+});
+
+test("名前空間、table、prefix、warehouse の URL を組み立てる", () => {
+  assert.equal(encodePathSegment("a/b!c"), "a%2Fb%21c");
+  assert.equal(encodeNamespacePath(["a", "b c"]), "a%1Fb%20c");
+  assert.equal(encodeObjectKey("a/b c"), "a/b%20c");
+  assert.equal(
+    icebergRestCatalogBaseUri("https://catalog.example.com/iceberg/"),
+    "https://catalog.example.com/iceberg",
+  );
+  assert.equal(
+    icebergRestCatalogUrl("https://catalog.example.com", "", "namespaces"),
+    "https://catalog.example.com/v1/namespaces",
+  );
+  assert.equal(
+    icebergRestCatalogUrl(
+      "https://catalog.example.com",
+      "arn%3Aaws%3As3tables%3Aus-east-1%3A1%3Abucket%2Fname/",
+      "namespaces/a%1Fb/tables/events",
+    ),
+    "https://catalog.example.com/v1/arn%3Aaws%3As3tables%3Aus-east-1%3A1%3Abucket%2Fname/namespaces/a%1Fb/tables/events",
+  );
+  assert.equal(
+    icebergRestCatalogConfigUrl(
+      "https://catalog.example.com",
+      "arn:aws:s3tables:us-east-1:1:bucket/name",
+    ),
+    "https://catalog.example.com/v1/config?warehouse=arn%3Aaws%3As3tables%3Aus-east-1%3A1%3Abucket%2Fname",
+  );
+  assert.throws(() => {
+    icebergRestCatalogBaseUri("ftp://catalog.example.com");
+  }, TypeError);
+  assert.throws(() => {
+    icebergRestCatalogBaseUri("https://catalog.example.com?x=1");
+  }, TypeError);
+});
+
+test("カタログのエラー応答を状態と種類に分類する", () => {
+  const notFound = icebergRestCatalogErrorOfResponse(
+    404,
+    JSON.stringify({
+      error: { message: "table is missing", type: "NoSuchTableException", code: "404" },
+    }),
+  );
+  assert.equal(notFound.kind, "notFound");
+  assert.equal(notFound.status, 404);
+  assert.equal(notFound.errorType, "NoSuchTableException");
+  assert.equal(notFound.errorCode, "404");
+  assert.match(notFound.message, /table is missing/u);
+
+  assert.equal(icebergRestCatalogErrorOfResponse(401, "").kind, "unauthorized");
+  assert.equal(icebergRestCatalogErrorOfResponse(403, "").kind, "forbidden");
+  assert.equal(icebergRestCatalogErrorOfResponse(400, "").kind, "invalid");
+  assert.equal(icebergRestCatalogErrorOfResponse(409, "").kind, "conflict");
+  assert.equal(icebergRestCatalogErrorOfResponse(503, "").kind, "server");
+  assert.equal(icebergRestCatalogErrorOfResponse(418, "not JSON").kind, "unknown");
+  assert.equal(icebergRestCatalogErrorOfResponse(500, "not JSON").errorType, undefined);
+});

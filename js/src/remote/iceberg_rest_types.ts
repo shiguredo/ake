@@ -1,0 +1,747 @@
+// oxlint-disable unicorn/no-null -- REST の null を表現するため
+//
+// Iceberg REST Catalog の型と、その JSON への変換をまとめる。
+//
+// push で使う範囲の定義だけを持つ。スキーマの照合や、どの更新を送るかの判断は
+// クライアントの利用側に残す。JSON の整数は 64 bit を失わない表現で扱う。
+//
+// 根拠: Apache Iceberg REST Catalog OpenAPI 仕様の Config、Namespaces、Tables、
+// TableMetadata、CommitTable の定義。仕様は将来変更される可能性がある。
+
+import type { JsonObject, JsonValue } from "./json.ts";
+
+/** 応答の形が Iceberg REST Catalog の型と合わないことを表す例外 */
+export class IcebergRestProtocolError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "IcebergRestProtocolError";
+  }
+}
+
+/** /v1/config の応答 */
+export interface CatalogConfig {
+  /** クライアントの設定より前に使う既定値 */
+  readonly defaults: Readonly<Record<string, string>>;
+  /** クライアントの設定より後に使う上書き */
+  readonly overrides: Readonly<Record<string, string>>;
+  /** サーバーが対応するエンドポイント */
+  readonly endpoints?: readonly string[];
+  /** Idempotency-Key を使える期間 */
+  readonly idempotencyKeyLifetime?: string;
+}
+
+/** カタログが返すストレージの認証情報 */
+export interface StorageCredential {
+  /** この認証情報を使えるロケーションの接頭辞 */
+  readonly prefix: string;
+  /** ストレージの設定。s3.access-key-id などを含む */
+  readonly config: Readonly<Record<string, string>>;
+}
+
+/** テーブルを読み込んだ結果 */
+export interface LoadTableResult {
+  /** metadata.json の場所。stage-create では null になる */
+  readonly metadataLocation: string | null;
+  /** テーブルの metadata */
+  readonly metadata: TableMetadata;
+  /** テーブル固有の設定 */
+  readonly config: Readonly<Record<string, string>>;
+  /** ストレージの認証情報 */
+  readonly storageCredentials: readonly StorageCredential[];
+}
+
+/** updateTable の結果 */
+export interface CommitTableResponse {
+  /** 新しい metadata.json の場所 */
+  readonly metadataLocation: string;
+  /** 更新後のテーブルの metadata */
+  readonly metadata: TableMetadata;
+}
+
+/** テーブルの metadata のうち、push で使う値 */
+export interface TableMetadata {
+  /** Iceberg の format version */
+  readonly formatVersion: number;
+  /** テーブルの UUID */
+  readonly tableUuid: string;
+  /** テーブルの場所 */
+  readonly location: string;
+  /** 最後に使った sequence number */
+  readonly lastSequenceNumber: bigint;
+  /** 次に割り当てる行 ID */
+  readonly nextRowId: bigint;
+  /** 現在のスナップショット ID。ない場合は null */
+  readonly currentSnapshotId: bigint | null;
+  /** 現在のスキーマ ID */
+  readonly currentSchemaId: number;
+  /** スキーマの履歴 */
+  readonly schemas: readonly Schema[];
+  /** partition spec の履歴 */
+  readonly partitionSpecs: readonly PartitionSpec[];
+  /** 既定の partition spec ID */
+  readonly defaultSpecId: number;
+  /** テーブルのプロパティ */
+  readonly properties: Readonly<Record<string, string>>;
+}
+
+/** Iceberg のスキーマ */
+export interface Schema {
+  /** スキーマの種類。Iceberg では struct だけを使う */
+  readonly type: "struct";
+  /** スキーマ ID。作成の要求では省略できる */
+  readonly schemaId?: number;
+  /** フィールドの並び */
+  readonly fields: readonly SchemaField[];
+  /** 識別子にするフィールドの ID */
+  readonly identifierFieldIds?: readonly number[];
+}
+
+/** スキーマのフィールド */
+export interface SchemaField {
+  /** フィールド ID */
+  readonly id: number;
+  /** フィールドの名前 */
+  readonly name: string;
+  /** NULL を許容しないか */
+  readonly required: boolean;
+  /** 型。構造を持つ型もそのまま JSON の値として保つ */
+  readonly type: JsonValue;
+  /** 説明 */
+  readonly doc?: string;
+  /** 追加前の行に使う既定値 */
+  readonly initialDefault?: JsonValue;
+  /** 書き込みで省略したときの既定値 */
+  readonly writeDefault?: JsonValue;
+}
+
+/** partition spec */
+export interface PartitionSpec {
+  /** spec ID。追加の要求では省略できる */
+  readonly specId?: number;
+  /** パーティションのフィールド */
+  readonly fields: readonly PartitionField[];
+}
+
+/** partition spec のフィールド */
+export interface PartitionField {
+  /** 変換元のフィールド ID */
+  readonly sourceId: number;
+  /** パーティションのフィールド ID */
+  readonly fieldId: number;
+  /** パーティションの名前 */
+  readonly name: string;
+  /** transform の名前 */
+  readonly transform: string;
+}
+
+/** スナップショット */
+export interface Snapshot {
+  /** スナップショット ID */
+  readonly snapshotId: bigint;
+  /** 親のスナップショット ID */
+  readonly parentSnapshotId?: bigint;
+  /** スナップショットの sequence number */
+  readonly sequenceNumber: bigint;
+  /** 作った時刻 */
+  readonly timestampMs: bigint;
+  /** manifest list の場所 */
+  readonly manifestList: string;
+  /** summary */
+  readonly summary: Readonly<Record<string, string>>;
+  /** スナップショットが使うスキーマ ID */
+  readonly schemaId?: number;
+  /** スナップショットで割り当てる行 ID の最初の値 */
+  readonly firstRowId?: bigint;
+  /** スナップショットで割り当てる行 ID の数の上限 */
+  readonly addedRows?: bigint;
+}
+
+/** テーブルを作るときの要求 */
+export interface CreateTableRequest {
+  /** テーブルの名前 */
+  readonly name: string;
+  /** テーブルの場所。省略した場合はカタログが決める */
+  readonly location?: string;
+  /** スキーマ */
+  readonly schema: Schema;
+  /** partition spec */
+  readonly partitionSpec?: PartitionSpec;
+  /** テーブルのプロパティ */
+  readonly properties?: Readonly<Record<string, string>>;
+}
+
+/** add-schema の更新 */
+export interface AddSchemaUpdate {
+  readonly action: "add-schema";
+  readonly schema: Schema;
+}
+
+/** set-current-schema の更新 */
+export interface SetCurrentSchemaUpdate {
+  readonly action: "set-current-schema";
+  readonly schemaId: number;
+}
+
+/** add-spec の更新 */
+export interface AddPartitionSpecUpdate {
+  readonly action: "add-spec";
+  readonly spec: PartitionSpec;
+}
+
+/** set-default-spec の更新 */
+export interface SetDefaultSpecUpdate {
+  readonly action: "set-default-spec";
+  readonly specId: number;
+}
+
+/** add-snapshot の更新 */
+export interface AddSnapshotUpdate {
+  readonly action: "add-snapshot";
+  readonly snapshot: Snapshot;
+}
+
+/** set-snapshot-ref の更新 */
+export interface SetSnapshotRefUpdate {
+  readonly action: "set-snapshot-ref";
+  readonly refName: string;
+  readonly snapshotId: bigint;
+  readonly type: "branch" | "tag";
+  readonly maxRefAgeMs?: bigint;
+  readonly maxSnapshotAgeMs?: bigint;
+  readonly minSnapshotsToKeep?: number;
+}
+
+/** set-properties の更新 */
+export interface SetPropertiesUpdate {
+  readonly action: "set-properties";
+  readonly updates: Readonly<Record<string, string>>;
+}
+
+/** remove-properties の更新 */
+export interface RemovePropertiesUpdate {
+  readonly action: "remove-properties";
+  readonly removals: readonly string[];
+}
+
+/** upgrade-format-version の更新 */
+export interface UpgradeFormatVersionUpdate {
+  readonly action: "upgrade-format-version";
+  readonly formatVersion: number;
+}
+
+/** updateTable で送る更新 */
+export type TableUpdate =
+  | AddSchemaUpdate
+  | SetCurrentSchemaUpdate
+  | AddPartitionSpecUpdate
+  | SetDefaultSpecUpdate
+  | AddSnapshotUpdate
+  | SetSnapshotRefUpdate
+  | SetPropertiesUpdate
+  | RemovePropertiesUpdate
+  | UpgradeFormatVersionUpdate;
+
+/** assert-table-uuid の requirement */
+export interface AssertTableUUID {
+  readonly type: "assert-table-uuid";
+  readonly uuid: string;
+}
+
+/** assert-ref-snapshot-id の requirement */
+export interface AssertRefSnapshotId {
+  readonly type: "assert-ref-snapshot-id";
+  readonly ref: string;
+  readonly snapshotId: bigint | null;
+}
+
+/** assert-current-schema-id の requirement */
+export interface AssertCurrentSchemaId {
+  readonly type: "assert-current-schema-id";
+  readonly currentSchemaId: number;
+}
+
+/** assert-default-spec-id の requirement */
+export interface AssertDefaultSpecId {
+  readonly type: "assert-default-spec-id";
+  readonly defaultSpecId: number;
+}
+
+/** updateTable で送る requirement */
+export type TableRequirement =
+  | AssertTableUUID
+  | AssertRefSnapshotId
+  | AssertCurrentSchemaId
+  | AssertDefaultSpecId;
+
+/** updateTable の要求 */
+export interface CommitTableRequest {
+  /** 満たしていなければコミットを拒否する条件 */
+  readonly requirements: readonly TableRequirement[];
+  /** 適用する更新 */
+  readonly updates: readonly TableUpdate[];
+}
+
+/** undefined の値を除いた JSON のオブジェクトを作る */
+function jsonObjectOf(entries: Readonly<Record<string, JsonValue | undefined>>): JsonObject {
+  const result: Record<string, JsonValue> = {};
+  for (const [key, value] of Object.entries(entries)) {
+    if (value !== undefined) {
+      result[key] = value;
+    }
+  }
+  return result;
+}
+
+/** JSON の値がオブジェクトかどうか */
+function isJsonObject(value: JsonValue | undefined): value is JsonObject {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/** JSON の値が配列かどうか */
+function isJsonArray(value: JsonValue | undefined): value is readonly JsonValue[] {
+  return Array.isArray(value);
+}
+
+/** 応答が想定の形でないことを表す例外を作る */
+function protocolError(path: string, expected: string): IcebergRestProtocolError {
+  return new IcebergRestProtocolError(`${path} must be ${expected}`);
+}
+
+/** フィールドを取り出す。存在しなければ失敗する */
+function requireField(object: JsonObject, key: string, path: string): JsonValue {
+  const value = object[key];
+  if (value === undefined) {
+    throw new IcebergRestProtocolError(`${path}.${key} is missing`);
+  }
+  return value;
+}
+
+/** オブジェクトであることを確かめる */
+function requireObject(value: JsonValue | undefined, path: string): JsonObject {
+  if (!isJsonObject(value)) {
+    throw protocolError(path, "an object");
+  }
+  return value;
+}
+
+/** 配列であることを確かめる */
+function requireArray(value: JsonValue | undefined, path: string): readonly JsonValue[] {
+  if (!isJsonArray(value)) {
+    throw protocolError(path, "an array");
+  }
+  return value;
+}
+
+/** 文字列であることを確かめる */
+function requireString(value: JsonValue | undefined, path: string): string {
+  if (typeof value !== "string") {
+    throw protocolError(path, "a string");
+  }
+  return value;
+}
+
+/** 真偽値であることを確かめる */
+function requireBoolean(value: JsonValue | undefined, path: string): boolean {
+  if (typeof value !== "boolean") {
+    throw protocolError(path, "a boolean");
+  }
+  return value;
+}
+
+/** 整数を number として読む。安全な範囲と整数であることを確かめる */
+function requireInteger(value: JsonValue | undefined, path: string): number {
+  if (typeof value === "number") {
+    if (!Number.isSafeInteger(value)) {
+      throw protocolError(path, "an integer");
+    }
+    return value;
+  }
+  if (typeof value === "bigint") {
+    const number = Number(value);
+    if (!Number.isSafeInteger(number) || BigInt(number) !== value) {
+      throw protocolError(path, "an integer");
+    }
+    return number;
+  }
+  throw protocolError(path, "an integer");
+}
+
+/** 32 bit の整数として読む */
+function requireInt32(value: JsonValue | undefined, path: string): number {
+  const number = requireInteger(value, path);
+  if (number < -(2 ** 31) || number > 2 ** 31 - 1) {
+    throw protocolError(path, "a 32-bit integer");
+  }
+  return number;
+}
+
+/** 64 bit の整数として読む */
+function requireBigInt(value: JsonValue | undefined, path: string): bigint {
+  if (typeof value === "bigint") {
+    return value;
+  }
+  if (typeof value === "number") {
+    if (!Number.isSafeInteger(value)) {
+      throw protocolError(path, "an integer");
+    }
+    return BigInt(value);
+  }
+  throw protocolError(path, "an integer");
+}
+
+/** 文字列の対応表を読む */
+function parseStringMap(
+  value: JsonValue | undefined,
+  path: string,
+): Readonly<Record<string, string>> {
+  const object = requireObject(value, path);
+  const entries: [string, string][] = [];
+  for (const [key, member] of Object.entries(object)) {
+    entries.push([key, requireString(member, `${path}.${key}`)]);
+  }
+  return Object.fromEntries(entries);
+}
+
+/** スキーマのフィールドを読む */
+function parseSchemaField(value: JsonValue, path: string): SchemaField {
+  const object = requireObject(value, path);
+  const { doc } = object;
+  const initialDefault = object["initial-default"];
+  const writeDefault = object["write-default"];
+  return {
+    id: requireInt32(requireField(object, "id", path), `${path}.id`),
+    name: requireString(requireField(object, "name", path), `${path}.name`),
+    required: requireBoolean(requireField(object, "required", path), `${path}.required`),
+    type: requireField(object, "type", path),
+    ...(doc === undefined ? {} : { doc: requireString(doc, `${path}.doc`) }),
+    ...(initialDefault === undefined ? {} : { initialDefault }),
+    ...(writeDefault === undefined ? {} : { writeDefault }),
+  };
+}
+
+/** スキーマを読む */
+function parseSchema(value: JsonValue, path: string): Schema {
+  const object = requireObject(value, path);
+  const schemaType = requireString(requireField(object, "type", path), `${path}.type`);
+  if (schemaType !== "struct") {
+    throw new IcebergRestProtocolError(`${path}.type must be "struct"`);
+  }
+  const fields = requireArray(requireField(object, "fields", path), `${path}.fields`).map(
+    (field, index) => parseSchemaField(field, `${path}.fields[${index}]`),
+  );
+  const schemaId = object["schema-id"];
+  const identifierFieldIds = object["identifier-field-ids"];
+  return {
+    type: "struct",
+    ...(schemaId === undefined ? {} : { schemaId: requireInt32(schemaId, `${path}.schema-id`) }),
+    fields,
+    ...(identifierFieldIds === undefined
+      ? {}
+      : {
+          identifierFieldIds: requireArray(identifierFieldIds, `${path}.identifier-field-ids`).map(
+            (fieldId, index) => requireInt32(fieldId, `${path}.identifier-field-ids[${index}]`),
+          ),
+        }),
+  };
+}
+
+/** partition spec のフィールドを読む */
+function parsePartitionField(value: JsonValue, path: string): PartitionField {
+  const object = requireObject(value, path);
+  return {
+    sourceId: requireInt32(requireField(object, "source-id", path), `${path}.source-id`),
+    fieldId: requireInt32(requireField(object, "field-id", path), `${path}.field-id`),
+    name: requireString(requireField(object, "name", path), `${path}.name`),
+    transform: requireString(requireField(object, "transform", path), `${path}.transform`),
+  };
+}
+
+/** partition spec を読む */
+function parsePartitionSpec(value: JsonValue, path: string): PartitionSpec {
+  const object = requireObject(value, path);
+  const fields = requireArray(requireField(object, "fields", path), `${path}.fields`).map(
+    (field, index) => parsePartitionField(field, `${path}.fields[${index}]`),
+  );
+  const specId = object["spec-id"];
+  return {
+    ...(specId === undefined ? {} : { specId: requireInt32(specId, `${path}.spec-id`) }),
+    fields,
+  };
+}
+
+/** カタログの設定を読む */
+export function parseCatalogConfig(value: JsonValue): CatalogConfig {
+  const object = requireObject(value, "config");
+  const { defaults } = object;
+  const { overrides } = object;
+  const { endpoints } = object;
+  const idempotencyKeyLifetime = object["idempotency-key-lifetime"];
+  if (defaults !== undefined && !isJsonObject(defaults)) {
+    throw protocolError("config.defaults", "an object");
+  }
+  if (overrides !== undefined && !isJsonObject(overrides)) {
+    throw protocolError("config.overrides", "an object");
+  }
+  return {
+    defaults: defaults === undefined ? {} : parseStringMap(defaults, "config.defaults"),
+    overrides: overrides === undefined ? {} : parseStringMap(overrides, "config.overrides"),
+    ...(endpoints === undefined
+      ? {}
+      : {
+          endpoints: requireArray(endpoints, "config.endpoints").map((endpoint, index) =>
+            requireString(endpoint, `config.endpoints[${index}]`),
+          ),
+        }),
+    ...(idempotencyKeyLifetime === undefined
+      ? {}
+      : {
+          idempotencyKeyLifetime: requireString(
+            idempotencyKeyLifetime,
+            "config.idempotency-key-lifetime",
+          ),
+        }),
+  };
+}
+
+/** テーブルの metadata を読む */
+export function parseTableMetadata(value: JsonValue): TableMetadata {
+  const object = requireObject(value, "metadata");
+  const formatVersion = requireInteger(
+    requireField(object, "format-version", "metadata"),
+    "metadata.format-version",
+  );
+  if (formatVersion < 1) {
+    throw protocolError("metadata.format-version", "a positive integer");
+  }
+  const currentSnapshotIdValue = object["current-snapshot-id"];
+  let currentSnapshotId: bigint | null = null;
+  if (currentSnapshotIdValue !== undefined && currentSnapshotIdValue !== null) {
+    const snapshotId = requireBigInt(currentSnapshotIdValue, "metadata.current-snapshot-id");
+    // Iceberg の metadata では、現在のスナップショットがないとき -1 になることがある
+    currentSnapshotId = snapshotId < 0n ? null : snapshotId;
+  }
+  const lastSequenceNumberValue = object["last-sequence-number"];
+  const nextRowIdValue = object["next-row-id"];
+  const propertiesValue = object["properties"];
+  return {
+    formatVersion,
+    tableUuid: requireString(requireField(object, "table-uuid", "metadata"), "metadata.table-uuid"),
+    location: requireString(requireField(object, "location", "metadata"), "metadata.location"),
+    lastSequenceNumber:
+      lastSequenceNumberValue === undefined
+        ? 0n
+        : requireBigInt(lastSequenceNumberValue, "metadata.last-sequence-number"),
+    nextRowId:
+      nextRowIdValue === undefined ? 0n : requireBigInt(nextRowIdValue, "metadata.next-row-id"),
+    currentSnapshotId,
+    currentSchemaId: requireInt32(
+      requireField(object, "current-schema-id", "metadata"),
+      "metadata.current-schema-id",
+    ),
+    schemas: requireArray(requireField(object, "schemas", "metadata"), "metadata.schemas").map(
+      (schema, index) => parseSchema(schema, `metadata.schemas[${index}]`),
+    ),
+    partitionSpecs: requireArray(
+      requireField(object, "partition-specs", "metadata"),
+      "metadata.partition-specs",
+    ).map((spec, index) => parsePartitionSpec(spec, `metadata.partition-specs[${index}]`)),
+    defaultSpecId: requireInt32(
+      requireField(object, "default-spec-id", "metadata"),
+      "metadata.default-spec-id",
+    ),
+    properties:
+      propertiesValue === undefined ? {} : parseStringMap(propertiesValue, "metadata.properties"),
+  };
+}
+
+/** ストレージの認証情報を読む */
+function parseStorageCredential(value: JsonValue, path: string): StorageCredential {
+  const object = requireObject(value, path);
+  return {
+    prefix: requireString(requireField(object, "prefix", path), `${path}.prefix`),
+    config: parseStringMap(requireField(object, "config", path), `${path}.config`),
+  };
+}
+
+/** テーブルを読み込んだ結果を読む */
+export function parseLoadTableResult(value: JsonValue): LoadTableResult {
+  const object = requireObject(value, "loadTable");
+  const metadataLocationValue = object["metadata-location"];
+  let metadataLocation: string | null = null;
+  if (metadataLocationValue !== undefined && metadataLocationValue !== null) {
+    metadataLocation = requireString(metadataLocationValue, "loadTable.metadata-location");
+  }
+  const configValue = object["config"];
+  const credentialsValue = object["storage-credentials"];
+  return {
+    metadataLocation,
+    metadata: parseTableMetadata(requireField(object, "metadata", "loadTable")),
+    config: configValue === undefined ? {} : parseStringMap(configValue, "loadTable.config"),
+    storageCredentials:
+      credentialsValue === undefined
+        ? []
+        : requireArray(credentialsValue, "loadTable.storage-credentials").map((credential, index) =>
+            parseStorageCredential(credential, `loadTable.storage-credentials[${index}]`),
+          ),
+  };
+}
+
+/** updateTable の結果を読む */
+export function parseCommitTableResponse(value: JsonValue): CommitTableResponse {
+  const object = requireObject(value, "commitTable");
+  return {
+    metadataLocation: requireString(
+      requireField(object, "metadata-location", "commitTable"),
+      "commitTable.metadata-location",
+    ),
+    metadata: parseTableMetadata(requireField(object, "metadata", "commitTable")),
+  };
+}
+
+/** スキーマのフィールドを JSON にする */
+function schemaFieldToJson(field: SchemaField): JsonObject {
+  return jsonObjectOf({
+    id: field.id,
+    name: field.name,
+    required: field.required,
+    type: field.type,
+    doc: field.doc,
+    "initial-default": field.initialDefault,
+    "write-default": field.writeDefault,
+  });
+}
+
+/** スキーマを JSON にする */
+function schemaToJson(schema: Schema): JsonObject {
+  return jsonObjectOf({
+    type: "struct",
+    "schema-id": schema.schemaId,
+    fields: schema.fields.map(schemaFieldToJson),
+    "identifier-field-ids": schema.identifierFieldIds,
+  });
+}
+
+/** partition spec のフィールドを JSON にする */
+function partitionFieldToJson(field: PartitionField): JsonObject {
+  return jsonObjectOf({
+    "source-id": field.sourceId,
+    "field-id": field.fieldId,
+    name: field.name,
+    transform: field.transform,
+  });
+}
+
+/** partition spec を JSON にする */
+function partitionSpecToJson(spec: PartitionSpec): JsonObject {
+  return jsonObjectOf({
+    "spec-id": spec.specId,
+    fields: spec.fields.map(partitionFieldToJson),
+  });
+}
+
+/** スナップショットを JSON にする */
+function snapshotToJson(snapshot: Snapshot): JsonObject {
+  return jsonObjectOf({
+    "snapshot-id": snapshot.snapshotId,
+    "parent-snapshot-id": snapshot.parentSnapshotId,
+    "sequence-number": snapshot.sequenceNumber,
+    "timestamp-ms": snapshot.timestampMs,
+    "manifest-list": snapshot.manifestList,
+    summary: snapshot.summary,
+    "schema-id": snapshot.schemaId,
+    "first-row-id": snapshot.firstRowId,
+    "added-rows": snapshot.addedRows,
+  });
+}
+
+/** テーブルを作る要求を JSON にする */
+export function createTableRequestToJson(request: CreateTableRequest): JsonObject {
+  return jsonObjectOf({
+    name: request.name,
+    location: request.location,
+    schema: schemaToJson(request.schema),
+    "partition-spec":
+      request.partitionSpec === undefined ? undefined : partitionSpecToJson(request.partitionSpec),
+    properties: request.properties,
+  });
+}
+
+/** 更新を JSON にする */
+function updateToJson(update: TableUpdate): JsonObject {
+  switch (update.action) {
+    case "add-schema": {
+      return jsonObjectOf({ action: "add-schema", schema: schemaToJson(update.schema) });
+    }
+    case "set-current-schema": {
+      return jsonObjectOf({ action: "set-current-schema", "schema-id": update.schemaId });
+    }
+    case "add-spec": {
+      return jsonObjectOf({ action: "add-spec", spec: partitionSpecToJson(update.spec) });
+    }
+    case "set-default-spec": {
+      return jsonObjectOf({ action: "set-default-spec", "spec-id": update.specId });
+    }
+    case "add-snapshot": {
+      return jsonObjectOf({ action: "add-snapshot", snapshot: snapshotToJson(update.snapshot) });
+    }
+    case "set-snapshot-ref": {
+      return jsonObjectOf({
+        action: "set-snapshot-ref",
+        "ref-name": update.refName,
+        "snapshot-id": update.snapshotId,
+        type: update.type,
+        "max-ref-age-ms": update.maxRefAgeMs,
+        "max-snapshot-age-ms": update.maxSnapshotAgeMs,
+        "min-snapshots-to-keep": update.minSnapshotsToKeep,
+      });
+    }
+    case "set-properties": {
+      return jsonObjectOf({ action: "set-properties", updates: update.updates });
+    }
+    case "remove-properties": {
+      return jsonObjectOf({ action: "remove-properties", removals: [...update.removals] });
+    }
+    case "upgrade-format-version": {
+      return jsonObjectOf({
+        action: "upgrade-format-version",
+        "format-version": update.formatVersion,
+      });
+    }
+  }
+}
+
+/** requirement を JSON にする */
+function requirementToJson(requirement: TableRequirement): JsonObject {
+  switch (requirement.type) {
+    case "assert-table-uuid": {
+      return jsonObjectOf({ type: "assert-table-uuid", uuid: requirement.uuid });
+    }
+    case "assert-ref-snapshot-id": {
+      return jsonObjectOf({
+        type: "assert-ref-snapshot-id",
+        ref: requirement.ref,
+        "snapshot-id": requirement.snapshotId,
+      });
+    }
+    case "assert-current-schema-id": {
+      return jsonObjectOf({
+        type: "assert-current-schema-id",
+        "current-schema-id": requirement.currentSchemaId,
+      });
+    }
+    case "assert-default-spec-id": {
+      return jsonObjectOf({
+        type: "assert-default-spec-id",
+        "default-spec-id": requirement.defaultSpecId,
+      });
+    }
+  }
+}
+
+/** updateTable の要求を JSON にする */
+export function commitTableRequestToJson(request: CommitTableRequest): JsonObject {
+  return jsonObjectOf({
+    requirements: request.requirements.map(requirementToJson),
+    updates: request.updates.map(updateToJson),
+  });
+}
