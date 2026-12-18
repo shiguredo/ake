@@ -84,10 +84,9 @@ export interface BrowserRestUpdateResult {
 export interface BrowserS3TablesResult {
   /** 作ったテーブルバケットの ARN */
   readonly bucketArn: string;
-  /** 作ったテーブルの UUID */
-  readonly tableUuid: string;
-  /** 更新したプロパティの値 */
-  readonly property: string;
+  /** v3 テーブルの作成を拒否した HTTP 応答 */
+  readonly status: number;
+  readonly message: string;
 }
 
 /** ブラウザからローカルのテーブルをリモートへ push する設定 */
@@ -162,10 +161,12 @@ export interface RemoteAkeTestApi {
   readonly restRoundTrip: (config: BrowserRestConfig) => Promise<BrowserRestResult>;
   /** REST Catalog の既存テーブルを読み込み、プロパティを更新する */
   readonly restUpdateExisting: (config: BrowserRestConfig) => Promise<BrowserRestUpdateResult>;
-  /** S3 Tables の管理 API と Iceberg REST でテーブルを作成して更新する */
-  readonly s3TablesRoundTrip: (config: BrowserS3TablesConfig) => Promise<BrowserS3TablesResult>;
+  /** テーブルバケットと名前空間を作り、v3 の作成要求に対する応答を返す */
+  readonly s3TablesCreate: (config: BrowserS3TablesConfig) => Promise<BrowserS3TablesResult>;
   /** ローカルのテーブルを 3 回 push し、初回作成、更新、同じスナップショットの再 push を確かめる */
   readonly pushLocalTable: (config: BrowserPushConfig) => Promise<BrowserPushResult>;
+  /** 既存のストアを開き直し、データを追加せずに push する */
+  readonly pushUnchangedTable: (config: BrowserPushConfig) => Promise<string>;
 }
 
 declare global {

@@ -55,6 +55,42 @@ fn alter_table_rejects_changes_to_existing_columns() {
     );
 }
 
+/// 列定義が同じでも既存 ID を変更したり、合成列の ID を追加列に流用したりはできない。
+/// 拒否したあともスキーマと採番状態を変更しない。
+#[test]
+fn alter_table_does_not_apply_invalid_field_ids() {
+    let (mut engine, _storage) = ready_engine(EngineConfig::new());
+    let table = engine.create_table("clock", schema()).expect("作成できる");
+    let original = engine.table_schema(table).expect("作成済みである").clone();
+    for (value_id, label_id) in [(3, 4), (1, 2), (1, 1), (1, i32::MAX)] {
+        let invalid = Schema::new(vec![
+            Field::new("value", DataType::Int64).with_field_id(value_id),
+            Field::nullable("label", DataType::String).with_field_id(label_id),
+        ])
+        .expect("型と列名は正しい");
+        assert!(matches!(
+            engine.alter_table(table, invalid),
+            Err(Error::InvalidSchema { .. })
+        ));
+        assert_eq!(
+            engine.table_schema(table).expect("テーブルが残っている"),
+            &original
+        );
+        assert_eq!(
+            engine
+                .table_schema(table)
+                .expect("テーブルがある")
+                .partition_column_id(),
+            2
+        );
+    }
+    engine
+        .alter_table(table, extended_schema())
+        .expect("末尾に追加できる");
+    let fields = engine.table_schema(table).expect("変更できた").fields();
+    assert_eq!(fields[1].field_id(), 3);
+}
+
 /// 同じスキーマの指定は何もしない。
 #[test]
 fn alter_table_accepts_the_current_schema() {
@@ -90,7 +126,7 @@ fn alter_table_seals_the_open_segment_and_writes_the_new_columns() {
     engine.commit().expect("確定できる");
     storage.run(&mut engine);
 
-    let mut schemas: Vec<Vec<String>> = storage
+    let mut schemas: Vec<Vec<(String, i32)>> = storage
         .files
         .iter()
         .filter(|(path, _)| path.ends_with(".parquet"))
@@ -100,20 +136,29 @@ fn alter_table_seals_the_open_segment_and_writes_the_new_columns() {
                 .schema()
                 .fields()
                 .iter()
-                .map(|field| String::from(field.name()))
+                // 列位置と ID が一致する場合も、Footer に ID が書かれていることを確認する。
+                .map(|field| {
+                    (
+                        String::from(field.name()),
+                        field.field_id().expect("すべてのカラムに ID がある"),
+                    )
+                })
                 .collect()
         })
         .collect();
     schemas.sort();
-    // ストレージのスキーマには、パーティション用のカラムが足される
+    // パーティション用カラムが末尾へ移っても ID は変わらない。追加列の ID は 3 になる
     assert_eq!(
         schemas,
         vec![
-            vec![String::from("value"), String::from("_ake_partition_start")],
             vec![
-                String::from("value"),
-                String::from("label"),
-                String::from("_ake_partition_start")
+                (String::from("value"), 1),
+                (String::from("_ake_partition_start"), 2)
+            ],
+            vec![
+                (String::from("value"), 1),
+                (String::from("label"), 3),
+                (String::from("_ake_partition_start"), 2)
             ],
         ]
     );
@@ -165,17 +210,23 @@ fn rewrite_segments_with_schema_fills_added_columns_with_null() {
         .map(|(_, bytes)| ParquetReader::new(bytes).expect("読める"))
         .next()
         .expect("書き直したファイルがある");
-    let names: Vec<&str> = rewritten
+    let ids: Vec<_> = rewritten
         .schema()
         .fields()
         .iter()
-        .map(|field| field.name())
+        .map(|field| {
+            (
+                field.name(),
+                field.field_id().expect("書き直したカラムに ID がある"),
+            )
+        })
         .collect();
-    // 追加したカラムと、パーティション用のカラムが書かれている
-    assert!(names.contains(&"label"), "追加したカラムがない: {names:?}");
+    // 書き直しの出力でも、通常の行の追加と同じ ID を使う
+    assert!(ids.contains(&("value", 1)), "元の列の ID が違う: {ids:?}");
+    assert!(ids.contains(&("label", 3)), "追加列の ID が違う: {ids:?}");
     assert!(
-        names.contains(&"_ake_partition_start"),
-        "パーティション用のカラムがない: {names:?}"
+        ids.contains(&("_ake_partition_start", 2)),
+        "パーティション用の列の ID が違う: {ids:?}"
     );
     assert_eq!(rewritten.num_row_groups(), 1);
 }

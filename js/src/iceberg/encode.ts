@@ -4,9 +4,14 @@
 import { jsonColumnsOf } from "../json.ts";
 import type { JsonSchema } from "../json_types.ts";
 import { normalizePartition } from "../partition.ts";
-import type { PartitionSpec, ValueType } from "../schema.ts";
-import { callInitializedWasm } from "../wasm.ts";
-import { icebergSchemaMatches, icebergSnapshot } from "../wasm/ake_wasm.js";
+import { resolvedFieldsOf } from "../schema.ts";
+import type { PartitionSpec, TableFieldIds, ValueType } from "../schema.ts";
+import { callInitializedWasm, fieldIdArray } from "../wasm.ts";
+import {
+  icebergSchemaMatches,
+  icebergSnapshot,
+  rewriteParquetFooterMetadata,
+} from "../wasm/ake_wasm.js";
 import { ensurePackagedWasm } from "../wasm_loader.ts";
 import type { CatalogColumnStatistics, CatalogRecord } from "./catalog.ts";
 
@@ -21,11 +26,29 @@ export class UnsupportedFormatError extends Error {
   }
 }
 
-/** Wasm に渡す Parquet のカラム定義。Iceberg の型と field ID は Rust が決める */
+/** 登録とスキーマ照合に使う、JSON テーブルにも対応したカラム定義 */
 export interface IcebergFieldDefinition {
   readonly name: string;
   readonly type: ValueType | "timestamp" | "variant";
   readonly nullable: boolean;
+  /** 登録時のスキーマ照合では ID がまだないことがある */
+  readonly id?: number;
+}
+
+/** 書き出す時点では JSON の payload を含む全カラムに ID がある */
+export type ResolvedIcebergField = IcebergFieldDefinition & { readonly id: number };
+
+/** エンジンまたは対象版のカタログが確定した、合成カラムを含むスキーマ */
+export interface ResolvedIcebergSchema {
+  readonly fields: readonly ResolvedIcebergField[];
+  readonly partitionColumnId: number;
+}
+
+export function resolvedSchemaOf(
+  fields: readonly IcebergFieldDefinition[],
+  ids: TableFieldIds,
+): ResolvedIcebergSchema {
+  return { fields: resolvedFieldsOf(fields, ids), partitionColumnId: ids.partitionColumnId };
 }
 
 /** 型付きのカラムに加え、JSON 全体が入る VARIANT カラムの定義を渡す */
@@ -79,12 +102,14 @@ export interface ReplacedFileTotals {
 }
 
 /** Wasm の生成処理に渡す、現在と保持中の版の情報 */
-export interface EncodeIcebergOptions {
+interface SnapshotOptions {
   readonly directory: string;
   /** Iceberg のメタデータに書くストアの場所。省略した場合は OPFS の場所 */
   readonly storePath?: string;
   /** メタデータと manifest に書くスキーマ ID。省略した場合はスキーマから計算する */
   readonly schemaId?: number;
+  /** 単一の partition spec の field ID。省略した場合は Ake の既定値から採番する */
+  readonly partitionFieldIds?: readonly number[];
   readonly table: string;
   readonly version: number;
   readonly operation: "append" | "replace" | "delete";
@@ -101,10 +126,8 @@ export interface EncodeIcebergOptions {
   readonly files: readonly FileForEncoding[];
   readonly deletedFiles?: readonly FileForEncoding[];
   readonly deleteFiles?: readonly DeleteFileForEncoding[];
-  readonly fields?: readonly IcebergFieldDefinition[];
   readonly tableUuid?: string;
   readonly nextRowId?: bigint;
-  readonly previous?: CatalogRecord;
   /** 前の版の manifest list のエントリー。リモートの manifest を引き継ぐときに使う */
   readonly previousManifests?: string;
   readonly retained?: readonly CatalogRecord[];
@@ -112,6 +135,18 @@ export interface EncodeIcebergOptions {
   /** metadata.json の properties に、名前の対応表に加えて書く値 */
   readonly properties?: Readonly<Record<string, string>>;
 }
+
+// 保守処理に限って、直前の版からスキーマ全体を引き継ぐ。新規の採番はここでは行わない。
+export type EncodeIcebergOptions = SnapshotOptions &
+  (
+    | (ResolvedIcebergSchema & { readonly previous?: CatalogRecord })
+    | {
+        readonly previous: CatalogRecord;
+        readonly operation: "delete" | "replace";
+        readonly fields?: never;
+        readonly partitionColumnId?: never;
+      }
+  );
 
 /** Wasm で生成した、読み手へ公開する 3 ファイルの情報 */
 export interface EncodedIcebergSnapshot {
@@ -171,6 +206,24 @@ export async function matchesIcebergSchema(
   return callIceberg(() => icebergSchemaMatches(metadata, definitions));
 }
 
+/**
+ * Parquet の Footer メタデータに書かれた field ID を変換する
+ *
+ * `metadata` は Footer のメタデータ部分だけを含む。データ本体とページには触れない。
+ * 返すメタデータを元のファイルのデータ本体の後ろに置くと、変換後の有効な Parquet
+ * ファイルになる。
+ */
+export async function rewriteParquetFooterFieldIds(
+  metadata: Uint8Array,
+  fromIds: readonly number[],
+  toIds: readonly number[],
+): Promise<Uint8Array> {
+  await ensurePackagedWasm();
+  return callIceberg(() =>
+    rewriteParquetFooterMetadata(metadata, fieldIdArray(fromIds), fieldIdArray(toIds)),
+  );
+}
+
 /** Iceberg v3 の生成を 1 回で依頼し、公開前に Wasm の作業領域を解放する */
 export async function encodeIcebergSnapshot(
   options: EncodeIcebergOptions,
@@ -180,7 +233,9 @@ export async function encodeIcebergSnapshot(
   const decoder = new TextDecoder();
   const request = {
     storePath: options.storePath ?? `opfs://${options.directory}`,
-    schemaId: options.schemaId?.toString(),
+    schemaId: options.schemaId,
+    partitionColumnId: options.partitionColumnId,
+    partitionFieldIds: options.partitionFieldIds,
     table: options.table,
     tableUuid:
       options.previous === undefined ? (options.tableUuid ?? crypto.randomUUID()) : undefined,

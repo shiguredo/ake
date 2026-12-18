@@ -278,30 +278,7 @@ impl Engine {
         let index = self
             .table_index(table)
             .ok_or(Error::UnknownTable { table })?;
-        let extends = {
-            let current = &self.tables[index].schema;
-            current.fields().len() <= schema.fields().len()
-                && current
-                    .fields()
-                    .iter()
-                    .zip(schema.fields())
-                    .all(|(old, new)| old == new)
-        };
-        if !extends {
-            return Err(Error::SchemaChangeNotAppendOnly {
-                name: self.tables[index].name.clone(),
-            });
-        }
-        // 予約カラムを追加できると、出力スキーマが重複して作れなくなる
-        if let Some(field) = schema
-            .fields()
-            .iter()
-            .find(|field| super::is_reserved_column_name(field.name()))
-        {
-            return Err(Error::ReservedColumnName {
-                name: String::from(field.name()),
-            });
-        }
+        let schema = super::normalize_schema(schema, None, Some(&self.tables[index]))?;
         if self.compaction.is_some() || paths.is_empty() {
             return Ok(false);
         }
@@ -345,9 +322,9 @@ impl Engine {
         } else {
             None
         };
-        self.tables[index].schema = schema.clone();
         // 出力には、ユーザーのカラムに加えてパーティション用のカラムを書く
         let target = super::storage_schema(&schema);
+        self.tables[index].schema = schema;
         self.start_compaction(
             inputs,
             true,

@@ -129,13 +129,14 @@ impl VariantShredding {
 }
 
 /// スキーマを構成する 1 つのカラムの定義。
+///
+/// 入力と汎用の Parquet では ID を省略できる。テーブルの採番後は `Field<i32>` として扱う。
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Field {
+pub struct Field<Id = Option<i32>> {
     name: String,
     data_type: DataType,
     nullable: bool,
-    /// Parquet に書く field ID。省略した場合はカラムの並びから決める。
-    field_id: Option<i32>,
+    field_id: Id,
     /// VARIANT のカラムの Shredding の定義。`None` なら Shredding しない。
     variant_shredding: Option<VariantShredding>,
 }
@@ -167,6 +168,35 @@ impl Field {
         }
     }
 
+    /// Parquet に書く field ID を指定する。
+    ///
+    /// 省略すると、テーブルへの登録時にエンジンが採番する。
+    /// Parquet エンコーダーに直接渡した場合は ID を書かない。
+    pub fn with_field_id(mut self, field_id: i32) -> Self {
+        self.field_id = Some(field_id);
+        self
+    }
+}
+
+impl Field<i32> {
+    /// 確定した ID を明示した Parquet のカラム定義を作る。
+    pub fn to_parquet_field(&self) -> Field {
+        self.clone().map_id(Some(self.field_id))
+    }
+}
+
+impl<Id: Copy> Field<Id> {
+    /// 物理表現の設定も含めてカラム定義を引き継ぎ、ID の表現だけを変える。
+    pub(crate) fn map_id<NewId>(self, field_id: NewId) -> Field<NewId> {
+        Field {
+            name: self.name,
+            data_type: self.data_type,
+            nullable: self.nullable,
+            field_id,
+            variant_shredding: self.variant_shredding,
+        }
+    }
+
     /// カラム名を返す。
     pub fn name(&self) -> &str {
         &self.name
@@ -182,14 +212,8 @@ impl Field {
         self.nullable
     }
 
-    /// Parquet に書く field ID を指定する。
-    pub fn with_field_id(mut self, field_id: i32) -> Self {
-        self.field_id = Some(field_id);
-        self
-    }
-
-    /// 指定された field ID を返す。
-    pub fn field_id(&self) -> Option<i32> {
+    /// 入力では指定された ID、採番後は確定した ID を返す。
+    pub fn field_id(&self) -> Id {
         self.field_id
     }
 
@@ -259,5 +283,10 @@ impl Schema {
     /// カラム定義の並びを返す。
     pub fn fields(&self) -> &[Field] {
         &self.fields
+    }
+
+    /// 検証済みのカラム定義を取り出す。
+    pub(crate) fn into_fields(self) -> Vec<Field> {
+        self.fields
     }
 }

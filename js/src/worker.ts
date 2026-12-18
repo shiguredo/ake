@@ -43,7 +43,7 @@ import type {
 } from "./messages.ts";
 import { isSamePartitionDefinition } from "./partition.ts";
 import type { RetentionOptions } from "./retention.ts";
-import { hasDefaultValue } from "./schema.ts";
+import { compatibleFieldIds, hasDefaultValue, registrationFieldsOf } from "./schema.ts";
 import type { FieldDefinition, PartitionDefinition } from "./schema.ts";
 import { parseSealedSegmentPath } from "./segment_path.ts";
 import { OpfsStorage } from "./storage/opfs.ts";
@@ -546,7 +546,19 @@ function createTable(
   // 省略は既定の時間 transform を明示したのと同じ扱いにする
   const partition = request.partition ?? DEFAULT_PARTITION;
   const existing = current.tables.get(request.name);
+  const { fieldIds } = request;
   if (existing !== undefined) {
+    if (existing.type !== request.type) {
+      throw tableKindMismatch(request.name);
+    }
+    // 初回の commit 前でも、共有エンジンの登録がカタログより新しいことがある。
+    // 同じ定義を再利用するときも、公開済みの ID との食い違いを見逃さない。
+    if (
+      fieldIds !== undefined &&
+      !compatibleFieldIds(current.runner.fieldIdsOf(request.name), fieldIds)
+    ) {
+      throw schemaMismatch(request.name);
+    }
     if (existing.definition === definition) {
       return false;
     }
@@ -582,7 +594,10 @@ function createTable(
         // 定義が違う以上 partition spec が違うため、ここで必ず拒否される
         ensureSamePartition(existing, partition, request.name);
         // ここへ来るのは、末尾へのカラム追加で partition spec が同じ場合だけである
-        current.runner.alterTable(request.name, request.fields);
+        current.runner.alterTable(
+          request.name,
+          fieldIds === undefined ? request.fields : registrationFieldsOf(request.fields, fieldIds),
+        );
         current.tables.set(request.name, {
           type: "createTable",
           definition,
@@ -612,15 +627,18 @@ function createTable(
     // カタログに記録した spec の履歴があれば、それを使ってエンジンのテーブルを作る。
     // 省略した場合は、現在の spec だけの履歴になる
     const { partitions } = request;
+    const fields =
+      fieldIds === undefined ? request.fields : registrationFieldsOf(request.fields, fieldIds);
     if (partitions === undefined) {
-      current.runner.createTable(request.name, request.fields, partition);
+      current.runner.createTable(request.name, fields, partition, fieldIds?.partitionColumnId);
     } else {
       const defaultSpecId = request.defaultSpecId ?? partitions.length - 1;
       current.runner.createTableWithHistory(
         request.name,
-        request.fields,
+        fields,
         partitions,
         defaultSpecId,
+        fieldIds?.partitionColumnId,
       );
     }
     current.tables.set(request.name, {
@@ -637,6 +655,8 @@ function createTable(
       request.payload,
       request.shredded,
       partition,
+      fieldIds?.fields.map((field) => field.id),
+      fieldIds?.partitionColumnId,
     );
     current.tables.set(request.name, {
       type: "createJsonTable",
@@ -801,7 +821,8 @@ function handle(
       const extended = createTable(current, request);
       // 期限切れに見えるパーティションの概要は、テーブルの spec が分かってから数える
       return {
-        kind: "done",
+        kind: "registered",
+        fieldIds: current.runner.fieldIdsOf(request.name),
         extended,
         startupExpiryCandidates: current.runner.startupExpiryCandidates(),
       };

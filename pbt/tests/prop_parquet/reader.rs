@@ -65,8 +65,17 @@ fn prop_reader_restores_what_the_encoder_wrote() -> noprop::TestResult {
             noprop::sample_with_boundaries(ctx, &[1, 16], noprop::Ratio::one_nth(5), |ctx| {
                 noprop::sample_usize_in(ctx, 1..=5)
             });
+        // ID を省略する列と、列位置に依存しない ID を明示する列を混ぜる。
         let fields: Vec<Field> = (0..column_count)
-            .map(|index| sample_field(ctx, index))
+            .map(|index| {
+                let field = sample_field(ctx, index);
+                if noprop::sample_bool(ctx) {
+                    let id = i32::try_from(column_count - index).expect("カラム数は 16 以下");
+                    field.with_field_id(id)
+                } else {
+                    field
+                }
+            })
             .collect();
         let schema = Schema::new(fields.clone())?;
         let options = EncoderOptions {
@@ -106,6 +115,7 @@ fn prop_reader_restores_what_the_encoder_wrote() -> noprop::TestResult {
         let bytes = encoder.drain();
 
         let reader = ParquetReader::new(&bytes)?;
+        // ID の有無と値を含め、書いたスキーマがそのまま戻る。
         assert_eq!(reader.schema(), &schema);
         assert_eq!(reader.num_row_groups(), expected.len());
         let total_rows: usize = expected.iter().map(|row_group| row_group[0].len()).sum();

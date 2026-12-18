@@ -13,8 +13,8 @@
 
 ## field ID と schema ID
 
-- ユーザーのカラムの field ID は、カラムの位置に 1 を足した値である
-- パーティション用のカラムの field ID は 1000000 に固定する。カラムを追加しても変わらない
+- field ID はテーブル内でカラムを識別する正の整数である。Parquet のスキーマ、manifest のカラム統計、partition spec の `source-id` には同じカラムの ID を使う
+- `last-column-id` はパーティション用のカラム `_ake_partition_start` を含む最大の field ID である。カラムの追加時は [スキーマ進化と既定値](schema_evolution.md) の規則に従って新しい ID を割り当てる
 - schema ID は、スキーマの内容から作る。同じスキーマからは同じ ID になり、カラムを追加すると変わる
 - `schemas` には、保持しているスナップショットが使ったスキーマも含める。各スナップショットの `schema-id` は、そのスナップショットが使ったスキーマを指す
 - manifest のメタデータの `schema-id` は、その manifest を書いたスキーマの ID にする

@@ -1,10 +1,10 @@
 // S3 クライアント、Iceberg REST Catalog クライアント、S3 Tables を、実際のブラウザから
-// kikyo-local に接続して確かめる。
+// kikyo-local と Apache Polaris に接続して確かめる。
 //
 // Node.js の結合テストでは確認できない CORS のプリフライト、ブラウザの fetch、
 // Web Crypto を通る経路を確認する。REST は新規にテーブルを作る経路と、既存の
 // テーブルを読み込んで更新する経路の両方を確認する。S3 Tables は管理 API と
-// SigV4 (service=s3tables) の Iceberg REST でテーブルを作成して更新する。
+// SigV4 (service=s3tables) の Iceberg REST で、v3 非対応の応答まで確認する。
 
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
@@ -65,7 +65,9 @@ function readDuckDbRows(metadataLocation: string): unknown {
     `  USE_SSL ${endpoint.protocol === "https:" ? "true" : "false"}`,
     ");",
     ".output stdout",
-    `SELECT id, label, _row_id FROM iceberg_scan(${sqlString(metadataLocation)}) ORDER BY _row_id;`,
+    // 合成列の field ID が一致しないと、Iceberg の読み取りでは NULL になってしまう。
+    "SELECT id, label, _row_id, _ake_partition_start IS NOT NULL AS has_start",
+    `FROM iceberg_scan(${sqlString(metadataLocation)}) ORDER BY _row_id;`,
   ].join("\n");
   let output: string;
   try {
@@ -166,10 +168,12 @@ test("ブラウザから既存の Iceberg テーブルを読み込んで更新�
   assert.equal(loaded.metadata.properties["ake.browser.existing"], "ok");
 });
 
-test("ブラウザから S3 Tables の管理 API と Iceberg REST を操作できる", async ({ page }) => {
+test("ブラウザから kikyo-local の S3 Tables に接続し、v3 の作成拒否を受け取る", async ({
+  page,
+}) => {
   await openRemotePage(page);
   const suffix = randomUUID().replaceAll("-", "").slice(0, 12);
-  const result = await page.evaluate((config) => window.remoteAkeTest.s3TablesRoundTrip(config), {
+  const result = await page.evaluate((config) => window.remoteAkeTest.s3TablesCreate(config), {
     managementEndpoint: S3TABLES_ENDPOINT,
     restUri: S3TABLES_REST_URI,
     region: S3_REGION,
@@ -180,8 +184,8 @@ test("ブラウザから S3 Tables の管理 API と Iceberg REST を操作で�
     table: "events",
   });
   assert.match(result.bucketArn, /^arn:aws:s3tables:/u);
-  assert.match(result.tableUuid, /^[0-9a-f-]{36}$/iu);
-  assert.equal(result.property, "ok");
+  assert.equal(result.status, 400);
+  assert.match(result.message, /unsupported format-version/u);
 });
 
 /** テーブルの新規作成、増分の追記、同じスナップショットの再送を確かめる */
@@ -249,8 +253,8 @@ async function checkPush(page: Page, suffix: string, storePath?: string): Promis
   // push したリモートの metadata とファイルを、実際の DuckDB から読み戻す
   assert.ok(loaded.metadataLocation !== null);
   assert.deepEqual(readDuckDbRows(loaded.metadataLocation), [
-    { id: 1, label: "one", _row_id: 0 },
-    { id: 2, label: "two", _row_id: 1 },
+    { id: 1, label: "one", _row_id: 0, has_start: true },
+    { id: 2, label: "two", _row_id: 1, has_start: true },
   ]);
 }
 
@@ -262,6 +266,105 @@ test("storePath を省略するとカタログが決めた保存先へ push で�
 test("storePath を指定するとその配下にテーブルを作って push できる", async ({ page }) => {
   const suffix = randomUUID().replaceAll("-", "").slice(0, 12);
   await checkPush(page, suffix, `s3://${S3_BUCKET}/push-${suffix}`);
+});
+
+test("既存のリモートテーブルへ異なる field ID のまま push できる", async ({ page }) => {
+  const suffix = randomUUID().replaceAll("-", "").slice(0, 12);
+  const namespace = [`push_existing_${suffix}`];
+  const storePath = `s3://${S3_BUCKET}/push-existing-${suffix}`;
+  // カタログが field ID を採番し直す場合は、その結果を正本として push が対応する。
+  // kikyo-local のカタログは要求した ID をそのまま保存するため、こちらでは
+  // ユーザーのカラムの field ID も 1..n ではない形で保存される
+  const catalog = await IcebergRestCatalogClient.connect({
+    uri: REST_URI,
+    warehouse: REST_WAREHOUSE,
+    auth: bearerAuth(REST_TOKEN),
+  });
+  await catalog.createNamespace(namespace, { owner: "ake" });
+  await catalog.createTable(namespace, {
+    name: "events",
+    location: `${storePath}/tables/events`,
+    schema: {
+      type: "struct",
+      fields: [
+        { id: 10, name: "id", required: true, type: "int" },
+        { id: 20, name: "label", required: true, type: "string" },
+        { id: 30, name: "_ake_partition_start", required: false, type: "timestamptz" },
+      ],
+    },
+    partitionSpec: {
+      specId: 0,
+      fields: [{ sourceId: 30, fieldId: 1000, name: "_ake_partition_1000", transform: "hour" }],
+    },
+    properties: { "format-version": "3" },
+  });
+  await openRemotePage(page);
+  const config = {
+    directory: `push-existing-${suffix}`,
+    localTable: "events",
+    storageEndpoint: S3_ENDPOINT,
+    region: S3_REGION,
+    accessKeyId: S3_ACCESS_KEY_ID,
+    secretAccessKey: S3_SECRET_ACCESS_KEY,
+    catalogUri: REST_URI,
+    warehouse: REST_WAREHOUSE,
+    token: REST_TOKEN,
+    namespace,
+    remoteTable: "events",
+    storePath,
+  };
+  const result = await page.evaluate(
+    (options) => window.remoteAkeTest.pushLocalTable(options),
+    config,
+  );
+  assert.equal(result.first.created, false);
+  assert.equal(result.second.created, false);
+  assert.equal(result.third.created, false);
+  assert.equal(result.location, `${storePath}/tables/events`);
+
+  const loaded = await catalog.loadTable(namespace, "events");
+  assert.equal(loaded.metadata.tableUuid, result.tableUuid);
+  assert.ok(loaded.metadataLocation !== null);
+  assert.deepEqual(readDuckDbRows(loaded.metadataLocation), [
+    { id: 1, label: "one", _row_id: 0, has_start: true },
+    { id: 2, label: "two", _row_id: 1, has_start: true },
+  ]);
+
+  // メモリ上の状態を捨て、同じ snapshot でも IndexedDB の対応表を使うことを確認する。
+  await openRemotePage(page);
+  const pushUnchanged = () =>
+    page.evaluate((options) => window.remoteAkeTest.pushUnchangedTable(options), config);
+  assert.equal(await pushUnchanged(), result.second.remoteSnapshotId);
+
+  // 外部の書き手が label を削除し、新しい ID で同名列を追加する。
+  // 必須列なので、追加前の行に対するデフォルト値も指定する。
+  const { metadata } = loaded;
+  const current = metadata.schemas.find((schema) => schema.schemaId === metadata.currentSchemaId);
+  assert.ok(current !== undefined);
+  const [, label] = current.fields;
+  assert.ok(label !== undefined && label.name === "label");
+  const updated = await catalog.updateTable(namespace, "events", {
+    requirements: [
+      { type: "assert-table-uuid", uuid: metadata.tableUuid },
+      { type: "assert-ref-snapshot-id", ref: "main", snapshotId: metadata.currentSnapshotId },
+      { type: "assert-current-schema-id", currentSchemaId: metadata.currentSchemaId },
+      { type: "assert-default-spec-id", defaultSpecId: metadata.defaultSpecId },
+    ],
+    updates: [
+      {
+        action: "add-schema",
+        schema: {
+          type: "struct",
+          fields: current.fields.with(1, { ...label, id: 31, initialDefault: "" }),
+        },
+      },
+      { action: "set-current-schema", schemaId: -1 },
+    ],
+  });
+  assert.notEqual(updated.metadata.currentSchemaId, metadata.currentSchemaId);
+  await assert.rejects(pushUnchanged(), /field id.*label/u);
+  const after = await catalog.loadTable(namespace, "events");
+  assert.equal(after.metadata.currentSnapshotId, metadata.currentSnapshotId);
 });
 
 test("push の再試行は同じ Idempotency-Key とリクエスト本文を再送する", async ({ page }) => {
@@ -486,9 +589,9 @@ test("push はカタログの競合時に最新の状態を読み込んで再試
   assert.equal(loaded.metadata.currentSnapshotId, BigInt(result.second.remoteSnapshotId));
   assert.ok(loaded.metadataLocation !== null);
   assert.deepEqual(readDuckDbRows(loaded.metadataLocation), [
-    { id: 10, label: "one", _row_id: 0 },
-    { id: 20, label: "two", _row_id: 1 },
-    { id: 1, label: "one", _row_id: 2 },
-    { id: 2, label: "two", _row_id: 3 },
+    { id: 10, label: "one", _row_id: 0, has_start: true },
+    { id: 20, label: "two", _row_id: 1, has_start: true },
+    { id: 1, label: "one", _row_id: 2, has_start: true },
+    { id: 2, label: "two", _row_id: 3, has_start: true },
   ]);
 });

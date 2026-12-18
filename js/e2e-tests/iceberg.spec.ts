@@ -285,6 +285,17 @@ test("Iceberg の仮想 FS 読み取りを一通り検証する", async ({ page,
   assert.deepEqual(schemaEvolution.details["streamedIds"], [5]);
   // スキーマの書き換えと追記は、1 回のコミットで 1 つの版になる
   assert.deepEqual(schemaEvolution.details["versions"], [1, 2, 3]);
+  // 合成カラムはスキーマの末尾に残り、後から追加した列より小さい ID を保持する。
+  assert.deepEqual(schemaEvolution.details["fieldIds"], {
+    fields: [
+      { name: "id", id: 1 },
+      { name: "value", id: 2 },
+      { name: "name", id: 3 },
+      { name: "region", id: 5 },
+      { name: "level", id: 6 },
+    ],
+    partitionColumnId: 4,
+  });
   // ファイルを置き換えるコミットは manifest を書き直す
   assert.equal(schemaEvolution.details["manifestCount"], 1);
   // カラム追加で schema ID が変わり、保持するスナップショットのスキーマも metadata に残る
@@ -613,7 +624,7 @@ test("Iceberg の仮想 FS 読み取りを一通り検証する", async ({ page,
   assert.equal(format.details["partitionFields"], 1);
   assert.equal(format.details["partitionFieldName"], "_ake_partition_1000");
   assert.equal(format.details["partitionTransform"], "hour");
-  assert.equal(format.details["partitionSourceId"], 1_000_000);
+  assert.equal(format.details["partitionSourceId"], 4);
   assert.equal(format.details["partitionFieldId"], 1000);
   // manifest の partition 値が列として読める
   assert.equal(format.details["partitionQueryError"], "");
@@ -624,8 +635,8 @@ test("Iceberg の仮想 FS 読み取りを一通り検証する", async ({ page,
   assert.equal(format.details["versionHint"], "1");
   assert.match(String(format.details["variantError"]), /invalid column type/u);
   // Parquet のスキーマ要素にも Iceberg と同じ field ID が書かれている。
-  // パーティション用のカラムの field ID は、カラムの追加で変わらないよう固定である
-  assert.deepEqual(format.details["fieldIds"], [1, 2, 3, 1_000_000]);
+  // 作成時にユーザーカラムの次の ID をパーティション用のカラムに割り当てる
+  assert.deepEqual(format.details["fieldIds"], [1, 2, 3, 4]);
   assert.deepEqual(format.details["fieldNames"], ["id", "value", "name", "_ake_partition_start"]);
 
   const identity = scenarioOf(results, "identity_partition");
@@ -2392,12 +2403,17 @@ test("初回 commit の前に 2 回スキーマを広げ、既定値を省略し
     ],
     `拡張前の行が既定値で埋まっていない: ${JSON.stringify(result)}`,
   );
-  // 公開した metadata.json のスキーマも、2 回の拡張をすべて含んでいる
-  assert.deepEqual(
-    result["userFields"],
-    ["id", "value", "name", "note", "level"],
-    `公開したスキーマが拡張されていない: ${JSON.stringify(result)}`,
-  );
+  // 初回の公開前でも、登録のたびに合成カラムを振り直してはならない。
+  assert.deepEqual(result["fieldIds"], {
+    fields: [
+      { name: "id", id: 1 },
+      { name: "value", id: 2 },
+      { name: "name", id: 3 },
+      { name: "note", id: 5 },
+      { name: "level", id: 6 },
+    ],
+    partitionColumnId: 4,
+  });
 });
 
 test("スキーマの書き換えに失敗しても、書き換え中に別のタブが確定させたセグメントを失わない", async ({

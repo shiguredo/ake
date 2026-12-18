@@ -8,7 +8,9 @@
 // 根拠: Apache Iceberg REST Catalog OpenAPI 仕様の Config、Namespaces、Tables、
 // TableMetadata、CommitTable の定義。仕様は将来変更される可能性がある。
 
+import { parseJson } from "./json.ts";
 import type { JsonObject, JsonValue } from "./json.ts";
+import { isUuid } from "./uuid.ts";
 
 /** 応答の形が Iceberg REST Catalog の型と合わないことを表す例外 */
 export class IcebergRestProtocolError extends Error {
@@ -61,7 +63,7 @@ export interface CommitTableResponse {
 /** テーブルの metadata のうち、push で使う値 */
 export interface TableMetadata {
   /** Iceberg の format version */
-  readonly formatVersion: number;
+  readonly formatVersion: 3;
   /** テーブルの UUID */
   readonly tableUuid: string;
   /** テーブルの場所 */
@@ -225,12 +227,6 @@ export interface RemovePropertiesUpdate {
   readonly removals: readonly string[];
 }
 
-/** upgrade-format-version の更新 */
-export interface UpgradeFormatVersionUpdate {
-  readonly action: "upgrade-format-version";
-  readonly formatVersion: number;
-}
-
 /** updateTable で送る更新 */
 export type TableUpdate =
   | AddSchemaUpdate
@@ -240,8 +236,7 @@ export type TableUpdate =
   | AddSnapshotUpdate
   | SetSnapshotRefUpdate
   | SetPropertiesUpdate
-  | RemovePropertiesUpdate
-  | UpgradeFormatVersionUpdate;
+  | RemovePropertiesUpdate;
 
 /** assert-table-uuid の requirement */
 export interface AssertTableUUID {
@@ -539,6 +534,11 @@ export function parseCatalogConfig(value: JsonValue): CatalogConfig {
   };
 }
 
+/** ローカルで生成した metadata を、カタログ応答と同じ精度で読み込む */
+export function parseTableMetadataBytes(bytes: Uint8Array): TableMetadata {
+  return parseTableMetadata(parseJson(new TextDecoder().decode(bytes)));
+}
+
 /** テーブルの metadata を読む */
 export function parseTableMetadata(value: JsonValue): TableMetadata {
   const object = requireObject(value, "metadata");
@@ -546,8 +546,12 @@ export function parseTableMetadata(value: JsonValue): TableMetadata {
     requireField(object, "format-version", "metadata"),
     "metadata.format-version",
   );
-  if (formatVersion < 1) {
-    throw protocolError("metadata.format-version", "a positive integer");
+  if (formatVersion !== 3) {
+    throw protocolError("metadata.format-version", "3");
+  }
+  const tableUuid = requireField(object, "table-uuid", "metadata");
+  if (!isUuid(tableUuid)) {
+    throw protocolError("metadata.table-uuid", "a UUID");
   }
   const currentSnapshotIdValue = object["current-snapshot-id"];
   let currentSnapshotId: bigint | null = null;
@@ -556,20 +560,20 @@ export function parseTableMetadata(value: JsonValue): TableMetadata {
     // Iceberg の metadata では、現在のスナップショットがないとき -1 になることがある
     currentSnapshotId = snapshotId < 0n ? null : snapshotId;
   }
-  const lastSequenceNumberValue = object["last-sequence-number"];
-  const nextRowIdValue = object["next-row-id"];
   const propertiesValue = object["properties"];
   const snapshotsValue = object["snapshots"];
   return {
     formatVersion,
-    tableUuid: requireString(requireField(object, "table-uuid", "metadata"), "metadata.table-uuid"),
+    tableUuid,
     location: requireString(requireField(object, "location", "metadata"), "metadata.location"),
-    lastSequenceNumber:
-      lastSequenceNumberValue === undefined
-        ? 0n
-        : requireBigInt(lastSequenceNumberValue, "metadata.last-sequence-number"),
-    nextRowId:
-      nextRowIdValue === undefined ? 0n : requireBigInt(nextRowIdValue, "metadata.next-row-id"),
+    lastSequenceNumber: requireBigInt(
+      requireField(object, "last-sequence-number", "metadata"),
+      "metadata.last-sequence-number",
+    ),
+    nextRowId: requireBigInt(
+      requireField(object, "next-row-id", "metadata"),
+      "metadata.next-row-id",
+    ),
     currentSnapshotId,
     snapshots:
       snapshotsValue === undefined
@@ -699,13 +703,18 @@ function snapshotToJson(snapshot: Snapshot): JsonObject {
 
 /** テーブルを作る要求を JSON にする */
 export function createTableRequestToJson(request: CreateTableRequest): JsonObject {
+  // 既定の形式はカタログによって異なる。新規作成時に必ず v3 を指定する。
+  const version = request.properties?.["format-version"];
+  if (version !== undefined && version !== "3") {
+    throw protocolError("properties.format-version", "3");
+  }
   return jsonObjectOf({
     name: request.name,
     location: request.location,
     schema: schemaToJson(request.schema),
     "partition-spec":
       request.partitionSpec === undefined ? undefined : partitionSpecToJson(request.partitionSpec),
-    properties: request.properties,
+    properties: { ...request.properties, "format-version": "3" },
   });
 }
 
@@ -743,12 +752,6 @@ function updateToJson(update: TableUpdate): JsonObject {
     }
     case "remove-properties": {
       return jsonObjectOf({ action: "remove-properties", removals: [...update.removals] });
-    }
-    case "upgrade-format-version": {
-      return jsonObjectOf({
-        action: "upgrade-format-version",
-        "format-version": update.formatVersion,
-      });
     }
   }
 }

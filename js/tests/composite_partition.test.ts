@@ -11,8 +11,12 @@ import { assert, test } from "vite-plus/test";
 
 import { EngineRunner } from "../src/engine.ts";
 import { toIcebergCatalogRecord } from "../src/iceberg/catalog.ts";
-import { expectedPartitionSpec, partitionSpecOfMetadata } from "../src/iceberg/catalog_schema.ts";
-import { buildIcebergTable } from "../src/iceberg/export.ts";
+import {
+  expectedPartitionSpec,
+  fieldIdsOfMetadata,
+  partitionSpecOfMetadata,
+} from "../src/iceberg/catalog_schema.ts";
+import { buildIcebergFromFields, resolvedSchemaOf } from "../src/iceberg/export.ts";
 import { normalizePartition, validatePartition } from "../src/partition.ts";
 import type { FieldDefinition } from "../src/schema.ts";
 import { parseSealedSegmentPath } from "../src/segment_path.ts";
@@ -32,6 +36,103 @@ const FIELDS: readonly FieldDefinition[] = [
 
 /** テストで使う、時間 transform と String の identity transform の複合キー */
 const PARTITION = [{ transform: "hour" }, { column: "kind", transform: "identity" }] as const;
+
+test("カタログから合成カラムを含めて ID を復元し、不正な ID を新規採番で補わない", () => {
+  const user = { name: "kind", id: 42, type: "string", required: true };
+  const time = {
+    name: "_ake_partition_start",
+    id: 512,
+    type: "timestamptz",
+    required: false,
+  };
+  const read = (
+    fields: readonly unknown[],
+    lastColumnId = time.id,
+    currentId: number | null = 0,
+    formatVersion = 3,
+  ) =>
+    fieldIdsOfMetadata(
+      new TextEncoder().encode(
+        JSON.stringify({
+          "format-version": formatVersion,
+          "current-schema-id": currentId,
+          "last-column-id": lastColumnId,
+          schemas: [{ "schema-id": 0, type: "struct", fields }],
+        }),
+      ),
+    );
+  assert.deepEqual(read([user, time]), {
+    fields: [{ name: "kind", id: 42 }],
+    partitionColumnId: time.id,
+  });
+  assert.isUndefined(read([user]));
+  assert.isUndefined(read([user, time], time.id, 0, 2));
+  // oxlint-disable-next-line unicorn/no-null -- 不正な JSON の null をスキーマ ID 0 と解釈しない
+  assert.isUndefined(read([user, time], time.id, null));
+  // oxlint-disable-next-line unicorn/no-null -- required に JSON の null が入った場合も拒否する
+  assert.isUndefined(read([{ ...user, required: null }, time]));
+  assert.isUndefined(read([{ ...user, type: "invalid" }, time]));
+  assert.isUndefined(read([user, { ...time, type: "timestamp" }]));
+  assert.isUndefined(read([user, { ...time, required: true }]));
+  assert.isUndefined(read([time, user]));
+  assert.isUndefined(read([user, time], 42));
+  assert.isUndefined(read([user, { ...user, id: 7 }, time]));
+  for (const id of [0, -1, 1.25, time.id, 2_147_483_448, "42"]) {
+    assert.isUndefined(read([{ ...user, id }, time]));
+  }
+});
+
+/** スキーマの並びと一致しない ID を持つ既存テーブルの登録に使う */
+function storedFields(first: number, second: number): readonly FieldDefinition[] {
+  return FIELDS.map((field, index) => ({ ...field, id: index === 0 ? first : second }));
+}
+
+test("末尾追加で合成カラムの ID を動かさず、既存の最大 ID の次から採番する", async () => {
+  const { runner } = await EngineRunner.start(await loadWasm(), new MemoryStorage(), options(), {
+    onSegmentFailed: (path) => assert.fail(`セグメントの書き込みに失敗した: ${path}`),
+  });
+  try {
+    // 最大 ID を持つのが合成列の場合と、ユーザー列の場合の両方を検証する。
+    runner.createTable("fresh", FIELDS, PARTITION);
+    runner.createTable("high_partition", storedFields(1, 2), PARTITION, 512);
+    runner.createTable("sparse", storedFields(42, 7), PARTITION, 20);
+    for (const [name, first, second, partitionColumnId, next] of [
+      ["fresh", 1, 2, 3, 4],
+      ["high_partition", 1, 2, 512, 513],
+      ["sparse", 42, 7, 20, 43],
+    ] as const) {
+      runner.alterTable(name, [...FIELDS, { name: "extra", type: "int32", nullable: true }]);
+      assert.deepEqual(runner.fieldIdsOf(name), {
+        fields: [
+          { name: "id", id: first },
+          { name: "kind", id: second },
+          { name: "extra", id: next },
+        ],
+        partitionColumnId,
+      });
+    }
+    // 型付きカラムの無い JSON でも payload をスキーマの 1 列として採番する。
+    runner.createJsonTable("payload_only", [], "payload", [], [{ transform: "hour" }]);
+    assert.deepEqual(runner.fieldIdsOf("payload_only"), {
+      fields: [{ name: "payload", id: 1 }],
+      partitionColumnId: 2,
+    });
+    // Wasm の i32 引数や Int32Array に変換すれば有効な ID に丸められる値も拒否する。
+    for (const id of [42.5, 2 ** 32 + 42]) {
+      assert.throws(() => {
+        runner.createTable("bad_partition", FIELDS, PARTITION, id);
+      });
+      assert.throws(() => {
+        runner.createTable("bad_field", [{ name: "i", type: "int32", nullable: false, id }]);
+      });
+      assert.throws(() => {
+        runner.createJsonTable("bad_json", [], "payload", [], [{ transform: "hour" }], [id]);
+      });
+    }
+  } finally {
+    await runner.close();
+  }
+});
 
 /** エンジンの設定を作る。実時刻の起点は 0 に固定する */
 function options(): Parameters<typeof EngineRunner.start>[2] {
@@ -164,12 +265,12 @@ test("複合キーは型付きのコンポーネントを `.` で結合したパ
     }
 
     const snapshot = snapshotOf(storage, written);
-    const built = await buildIcebergTable({
+    const built = await buildIcebergFromFields({
       directory: DIRECTORY,
       table: TABLE,
       snapshot,
       version: 1,
-      schema: { id: "int32", kind: "string" },
+      ...resolvedSchemaOf(FIELDS, runner.fieldIdsOf(TABLE)),
       partition: PARTITION,
     });
     const record = toIcebergCatalogRecord(built);
@@ -183,14 +284,14 @@ test("複合キーは型付きのコンポーネントを `.` で結合したパ
     const spec = partitionSpecOfMetadata(record.metadataBytes);
     assert.deepEqual(spec, [
       {
-        sourceId: 1_000_000,
+        sourceId: FIELDS.length + 1,
         fieldId: 1000,
         name: "_ake_partition_1000",
         transform: "hour",
       },
       { sourceId: 2, fieldId: 1001, name: "_ake_partition_1001", transform: "identity" },
     ]);
-    assert.deepEqual(expectedPartitionSpec(PARTITION, FIELDS), spec);
+    assert.deepEqual(expectedPartitionSpec(PARTITION, runner.fieldIdsOf(TABLE)), spec);
 
     // manifest list のフィールドごとの要約は、フィールドの並び順に 2 つ並ぶ
     const manifestEntries = manifestEntriesOf(record.manifestsJson);

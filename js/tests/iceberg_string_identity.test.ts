@@ -14,7 +14,7 @@ import { assert, test } from "vite-plus/test";
 import { EngineRunner } from "../src/engine.ts";
 import { toIcebergCatalogRecord } from "../src/iceberg/catalog.ts";
 import { expectedPartitionSpec, partitionSpecOfMetadata } from "../src/iceberg/catalog_schema.ts";
-import { buildIcebergTable } from "../src/iceberg/export.ts";
+import { buildIcebergFromFields, resolvedSchemaOf } from "../src/iceberg/export.ts";
 import { normalizePartition, validatePartition } from "../src/partition.ts";
 import type { FieldDefinition } from "../src/schema.ts";
 import { parseSealedSegmentPath } from "../src/segment_path.ts";
@@ -163,12 +163,12 @@ test("String の identity transform は値ごとのパスと連番でセグメ�
     }
 
     const snapshot = snapshotOf(storage, written);
-    const built = await buildIcebergTable({
+    const built = await buildIcebergFromFields({
       directory: DIRECTORY,
       table: TABLE,
       snapshot,
       version: 1,
-      schema: { kind: "string", value: "int64" },
+      ...resolvedSchemaOf(FIELDS, runner.fieldIdsOf(TABLE)),
       partition: PARTITION,
     });
     const record = toIcebergCatalogRecord(built);
@@ -182,7 +182,7 @@ test("String の identity transform は値ごとのパスと連番でセグメ�
     assert.deepEqual(spec, [
       { sourceId: 1, fieldId: 1000, name: "_ake_partition_1000", transform: "identity" },
     ]);
-    assert.deepEqual(expectedPartitionSpec(PARTITION, FIELDS), spec);
+    assert.deepEqual(expectedPartitionSpec(PARTITION, runner.fieldIdsOf(TABLE)), spec);
   } finally {
     await runner.close();
   }
@@ -207,12 +207,12 @@ test("Avro の識別子規則を満たさないカラム名でも、partition sp
     assert.equal(runner.append(TABLE, columnsOf(["x"]), 0), "ok");
     await runner.commit();
     const written = runner.segments().filter((segment) => segment.table === TABLE);
-    const built = await buildIcebergTable({
+    const built = await buildIcebergFromFields({
       directory: DIRECTORY,
       table: TABLE,
       snapshot: snapshotOf(storage, written),
       version: 1,
-      schema: { "あ-a": "string", value: "int64" },
+      ...resolvedSchemaOf(fields, runner.fieldIdsOf(TABLE)),
       partition,
     });
     const spec = partitionSpecOfMetadata(toIcebergCatalogRecord(built).metadataBytes);

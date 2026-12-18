@@ -6,8 +6,9 @@
 #   ake の no_std ビルドと rustdoc の警告を検査する
 # - js-test ジョブ: @shiguredo/ake の単体テストと Property-Based Testing を実行し、配布用のビルドが
 #   通ることを確かめる
-# - remote-integration ジョブ: kikyo-local の S3 互換 API と Iceberg REST Catalog API を
-#   使って、S3 と REST Catalog のクライアントを Node.js とブラウザで検査する
+# - remote-integration ジョブ: kikyo-local の S3 互換 API と Iceberg REST Catalog API、
+#   および Apache Polaris の Iceberg REST Catalog API を使って、S3 と REST Catalog の
+#   クライアントを Node.js とブラウザで検査する
 # - e2e ジョブ: Playwright の E2E テストを、ブラウザごとに分けて実行する
 #   - chrome: 開発サーバーのテストページと、配布用のビルドを取り込んで本番用にビルドした
 #     テストページを相手にする。ブラウザは Playwright の Chromium である
@@ -151,28 +152,31 @@ jobs:
       # ブラウザの結合テストは Store を使うため、Wasm を先にビルドする
       - name: Wasm をビルドする
         run: vp run build
-      # kikyo-local は S3 互換 API と Iceberg REST Catalog API を提供する。
-      # GHCR の latest は手動更新のため、検証したイメージの digest を固定する
+      # kikyo-local と Apache Polaris を起動する。kikyo-local は S3 互換 API と
+      # Iceberg REST Catalog API、S3 Tables を提供し、Polaris は kikyo-local を
+      # ストレージに使う Iceberg REST Catalog を提供する。イメージは
+      # docker-compose.yml で digest を固定している
       - name: 実サービスを起動する
         run: |
-          docker run --detach --name ake-remote-kikyo \
-            --publish 9000:9000 \
-            --tmpfs /data \
-            --env KIKYO_LOCAL_ACCESS_KEY=admin \
-            --env KIKYO_LOCAL_SECRET_KEY=admin \
-            --env KIKYO_LOCAL_DATA_DIR=/data \
-            --env KIKYO_LOCAL_ICEBERG_WAREHOUSE=warehouse \
-            ghcr.io/shiguredo/kikyo-local@sha256:2f77c63bf96efd7ca5b93db01de430611f7474b083e51095bd7291e25dc61112
+          docker compose -f docker-compose.yml up --detach
           for attempt in $(seq 1 60); do
             if curl -sS -o /dev/null http://127.0.0.1:9000/ 2>/dev/null; then
-              echo "services are ready"
+              echo "kikyo-local is ready"
               exit 0
             fi
             sleep 2
           done
-          echo "services did not become ready"
-          docker logs ake-remote-kikyo || true
+          echo "kikyo-local did not become ready"
+          docker compose -f docker-compose.yml logs kikyo-local || true
           exit 1
+      # Polaris は in-memory のメタストアで起動するため、テストのたびにカタログを作る。
+      # 出力したトークンを、後続の Polaris 向けテストの環境変数に渡す
+      - name: Polaris のカタログを作成する
+        id: polaris
+        run: |
+          token="$(node tests/integration/polaris_setup.ts)"
+          echo "::add-mask::${token}"
+          echo "token=${token}" >> "${GITHUB_OUTPUT}"
       - name: 結合テストを実行する
         run: vp test run --config vitest.integration.config.ts tests/integration/s3.test.ts tests/integration/iceberg_rest_catalog.test.ts tests/integration/s3tables.test.ts
       - name: Playwright のブラウザを用意する
@@ -193,10 +197,25 @@ jobs:
           "$HOME/.local/bin/duckdb" -bail -c "INSTALL httpfs; INSTALL iceberg;"
       - name: ブラウザの結合テストを実行する
         run: vp exec playwright test --config playwright.remote.config.ts
+      # Apache Polaris は createTable で schema と partition spec の field ID を
+      # 採番し直す。Ake はリモートの field ID を正本として manifest と Parquet の
+      # field ID を変換するため、ブラウザの結合テスト全体を Polaris に対しても実行する
+      - name: Polaris に対する結合テストを実行する
+        env:
+          AKE_REMOTE_REST_URI: http://127.0.0.1:8181/api/catalog
+          AKE_REMOTE_REST_WAREHOUSE: ake
+          AKE_REMOTE_REST_TOKEN: ${{ steps.polaris.outputs.token }}
+        run: vp test run --config vitest.integration.config.ts tests/integration/iceberg_rest_catalog.test.ts
+      - name: Polaris に対するブラウザの結合テストを実行する
+        env:
+          AKE_REMOTE_REST_URI: http://127.0.0.1:8181/api/catalog
+          AKE_REMOTE_REST_WAREHOUSE: ake
+          AKE_REMOTE_REST_TOKEN: ${{ steps.polaris.outputs.token }}
+        run: vp exec playwright test --config playwright.remote.config.ts
       - name: 実サービスを片付ける
         if: always()
         run: |
-          docker rm --force ake-remote-kikyo || true
+          docker compose -f docker-compose.yml down --remove-orphans || true
 
   e2e:
     name: e2e (${{ matrix.browser }})

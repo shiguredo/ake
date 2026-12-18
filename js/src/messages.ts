@@ -3,7 +3,12 @@
 import { jsonColumnsOf, jsonShreddedKeysOf } from "./json.ts";
 import type { JsonColumnDefinition, JsonSchema } from "./json_types.ts";
 import type { RetentionOptions } from "./retention.ts";
-import type { FieldDefinition, PartitionDefinition } from "./schema.ts";
+import type {
+  FieldDefinition,
+  PartitionDefinition,
+  ResolvedFieldDefinition,
+  TableFieldIds,
+} from "./schema.ts";
 import type {
   CompactionResult,
   EngineOptions,
@@ -18,7 +23,7 @@ import type {
  * メッセージの互換性を壊す変更では値を上げる。ワーカーの名前にも含めるため、値が
  * 違えば別のワーカーになり、古い版のワーカーと新しい版のタブが接続することはない。
  */
-export const WORKER_PROTOCOL_VERSION = 19;
+export const WORKER_PROTOCOL_VERSION = 20;
 
 /** メンテナンスで使う時計の値 */
 export interface MaintenanceClock {
@@ -93,7 +98,10 @@ export interface CreateTableRequest {
   readonly type: "createTable";
   readonly id: number;
   readonly name: string;
+  /** ユーザーカラムの定義 */
   readonly fields: readonly FieldDefinition[];
+  /** カタログに記録済みの ID。新しいカラムの採番はエンジンが行う */
+  readonly fieldIds?: TableFieldIds;
   /**
    * 末尾へ追加するカラムの既定値。カラム名から、ワーカーへ送る文字列への対応である
    *
@@ -164,6 +172,8 @@ export interface CreateJsonTableRequest {
   readonly payload: string;
   /** VARIANT のカラムで Shredding する JSON のキー */
   readonly shredded: readonly string[];
+  /** カタログに記録済みの型付きカラム、payload、合成カラムの ID */
+  readonly fieldIds?: TableFieldIds;
   /** パーティションの指定。時間 transform だけを使う。省略した場合は hour になる */
   readonly partition?: readonly PartitionDefinition[];
 }
@@ -213,17 +223,14 @@ export function jsonTableSchemaDefinitionOf(schema: JsonSchema): string {
 /**
  * テーブル種別とスキーマの照合に使う値。カラムの順序も定義の一部である
  *
- * partition spec は含めない。スキーマの不一致と partition spec の不一致を区別して
- * 判定するために使う。
+ * partition spec は含めない。field ID は新規登録ではまだ決まっていないため、
+ * 定義には含めず、カタログにあるときだけエンジンの ID と直接照合する。
  */
 function tableSchemaDefinitionPartsOf(
   request: Omit<CreateTableRequest, "id"> | Omit<CreateJsonTableRequest, "id">,
 ): Readonly<Record<string, unknown>> {
   return request.type === "createTable"
-    ? {
-        type: request.type,
-        fields: request.fields,
-      }
+    ? { type: request.type, fields: request.fields }
     : jsonSchemaDefinitionPartsOf(request.columns, request.payload, request.shredded);
 }
 
@@ -349,7 +356,7 @@ export interface RewriteSegmentsRequest {
   readonly id: number;
   readonly table: string;
   readonly paths: readonly string[];
-  readonly fields: readonly FieldDefinition[];
+  readonly fields: readonly ResolvedFieldDefinition[];
   /** 追加したカラムの既定値。値は文字列にしたものである */
   readonly defaults: Readonly<Record<string, string>>;
   /**
@@ -479,14 +486,17 @@ export type ResultValue =
       readonly specs: readonly (readonly PartitionDefinition[])[];
       readonly currentSpecId: number;
     }
+  | { readonly kind: "done" }
   | {
-      readonly kind: "done";
+      readonly kind: "registered";
+      /** 登録と同じ操作でエンジンが確定した ID。別タブの未公開の変更も含む */
+      readonly fieldIds: TableFieldIds;
       /**
        * 起動した実時刻の上で期限切れに見えるパーティションの概要
        *
        * テーブルの登録では、登録したテーブルの分を足した値を返す。
        */
-      readonly startupExpiryCandidates?: StartupExpiryCandidates;
+      readonly startupExpiryCandidates: StartupExpiryCandidates;
       /**
        * 共有しているエンジンの既存の登録を、末尾へのカラム追加で広げたかどうか
        *
@@ -495,7 +505,7 @@ export type ResultValue =
        * エンジンのスキーマを広げ、旧スキーマの未公開セグメントを確定させる。高レベル API
        * は、そのセグメントを commit 時に新しいスキーマで書き直すためにこれを使う。
        */
-      readonly extended?: boolean;
+      readonly extended: boolean;
     };
 
 /** 依頼の成功を知らせる応答 */

@@ -9,7 +9,8 @@ use ake::error::Error;
 use ake::iceberg::schema::PartitionTransform;
 use ake::id::TableId;
 use ake::json::{JsonColumn, JsonMapping, JsonType, TimestampFormat};
-use ake::partition::PartitionSpec;
+use ake::parquet::schema::{Field, Schema};
+use ake::partition::{PartitionSpec, PartitionSpecs};
 use wasm_bindgen::JsError;
 use wasm_bindgen::prelude::wasm_bindgen;
 
@@ -86,18 +87,43 @@ impl Engine {
         name: &str,
         payload: String,
         partition: Option<String>,
+        field_ids: Option<Vec<i32>>,
+        partition_column_id: Option<i32>,
     ) -> Result<u32, JsError> {
         let columns = core::mem::take(&mut self.json_columns);
         let shredded = core::mem::take(&mut self.json_shredding);
         let mapping = JsonMapping::with_shredding(columns, payload, shredded).map_err(js_error)?;
-        let schema = mapping.schema().clone();
+        let fields: Vec<Field> = if let Some(field_ids) = field_ids {
+            if field_ids.len() != mapping.schema().fields().len() {
+                return Err(JsError::new(&format!(
+                    "json field ids length mismatch: expected={}, actual={}",
+                    mapping.schema().fields().len(),
+                    field_ids.len()
+                )));
+            }
+            mapping
+                .schema()
+                .fields()
+                .iter()
+                .zip(field_ids)
+                .map(|(field, id)| field.clone().with_field_id(id))
+                .collect()
+        } else {
+            mapping.schema().fields().to_vec()
+        };
+        let schema = Schema::new(fields).map_err(js_error)?;
         let partition = match partition {
             Some(text) => parse_partition_spec(schema.fields(), &text).map_err(js_error)?,
             None => PartitionSpec::time(PartitionTransform::Hour),
         };
         let table = self
             .engine
-            .create_table_with_partition(name, schema, partition)
+            .create_table_with_partitions_and_ids(
+                name,
+                schema,
+                PartitionSpecs::single(partition),
+                partition_column_id,
+            )
             .map_err(js_error)?;
         self.json_tables.insert(table.get(), mapping);
         Ok(table.get())

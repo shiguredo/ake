@@ -72,10 +72,13 @@ function at<Value>(items: readonly Value[], index: number): Value {
   return value;
 }
 
+/** 作成、照合、更新で同じテーブルを指す */
+const TABLE_UUID = "01919636-b9de-7751-9349-c44347c7adee";
+
 /** テストで使う metadata。64 bit の値を含む */
 const METADATA_TEXT = `{
   "format-version": 3,
-  "table-uuid": "table-uuid-1",
+  "table-uuid": "${TABLE_UUID}",
   "location": "s3://bucket/tables/events",
   "last-sequence-number": 9007199254740993,
   "next-row-id": 9007199254740995,
@@ -114,7 +117,7 @@ const METADATA_TEXT = `{
 test("64 bit の値を保ったままテーブルの metadata を読む", () => {
   const metadata = parseTableMetadata(parseJson(METADATA_TEXT));
   assert.equal(metadata.formatVersion, 3);
-  assert.equal(metadata.tableUuid, "table-uuid-1");
+  assert.equal(metadata.tableUuid, TABLE_UUID);
   assert.equal(metadata.location, "s3://bucket/tables/events");
   assert.equal(metadata.lastSequenceNumber, 9_007_199_254_740_993n);
   assert.equal(metadata.nextRowId, 9_007_199_254_740_995n);
@@ -148,13 +151,27 @@ test("現在のスナップショットがない -1 を null にする", () => {
   assert.isNull(metadata.currentSnapshotId);
 });
 
-test("必要なフィールドがない metadata を拒否する", () => {
+test("v3 以外の metadata と不正なテーブル UUID を拒否する", () => {
   const value = objectOf(parseJson(METADATA_TEXT));
-  const withoutLocation: Record<string, JsonValue> = { ...value };
-  delete withoutLocation["location"];
+  for (const version of [1, 2, 4]) {
+    assert.throws(() => {
+      parseTableMetadata({ ...value, "format-version": version });
+    }, IcebergRestProtocolError);
+  }
   assert.throws(() => {
-    parseTableMetadata(withoutLocation);
+    parseTableMetadata({ ...value, "table-uuid": "invalid" });
   }, IcebergRestProtocolError);
+});
+
+test("v3 の必須項目を補完せず、欠けた metadata を拒否する", () => {
+  const value = objectOf(parseJson(METADATA_TEXT));
+  for (const name of ["location", "last-sequence-number", "next-row-id"]) {
+    const incomplete: Record<string, JsonValue> = { ...value };
+    delete incomplete[name];
+    assert.throws(() => {
+      parseTableMetadata(incomplete);
+    }, IcebergRestProtocolError);
+  }
 });
 
 test("カタログの設定とストレージの認証情報を読む", () => {
@@ -187,7 +204,7 @@ test("カタログの設定とストレージの認証情報を読む", () => {
     }`),
   );
   assert.equal(result.metadataLocation, "s3://bucket/meta.json");
-  assert.equal(result.metadata.tableUuid, "table-uuid-1");
+  assert.equal(result.metadata.tableUuid, TABLE_UUID);
   assert.deepEqual(result.config, { "client.region": "us-east-1" });
   assert.equal(result.storageCredentials.length, 1);
   assert.equal(result.storageCredentials[0]?.prefix, "s3://bucket/tables/events");
@@ -202,7 +219,17 @@ test("コミットの結果を読む", () => {
     }`),
   );
   assert.equal(result.metadataLocation, "s3://bucket/meta-2.json");
-  assert.equal(result.metadata.tableUuid, "table-uuid-1");
+  assert.equal(result.metadata.tableUuid, TABLE_UUID);
+});
+
+test("v3 以外を指定したテーブル作成要求を送信前に拒否する", () => {
+  assert.throws(() => {
+    createTableRequestToJson({
+      name: "events",
+      schema: { type: "struct", fields: [{ id: 1, name: "id", required: true, type: "long" }] },
+      properties: { "format-version": "2" },
+    });
+  }, IcebergRestProtocolError);
 });
 
 test("テーブルを作る要求を JSON にする", () => {
@@ -215,11 +242,12 @@ test("テーブルを作る要求を JSON にする", () => {
         { id: 2, name: "payload", required: false, type: "variant" },
       ],
     },
-    properties: { "format-version": "3" },
+    properties: { owner: "ake" },
   });
   const value = objectOf(parseJson(stringifyJson(request)));
   assert.equal(value["name"], "events");
-  assert.deepEqual(value["properties"], { "format-version": "3" });
+  // カタログ側の既定値にかかわらず v3 の作成を要求する。
+  assert.deepEqual(value["properties"], { owner: "ake", "format-version": "3" });
   const schema = objectOf(fieldOf(value, "schema"));
   assert.isUndefined(schema["schema-id"]);
   assert.isUndefined(value["partition-spec"]);
@@ -229,16 +257,12 @@ test("テーブルを作る要求を JSON にする", () => {
 test("64 bit の値を含む updateTable の要求を JSON にする", () => {
   const request: CommitTableRequest = {
     requirements: [
-      { type: "assert-table-uuid", uuid: "table-uuid-1" },
+      { type: "assert-table-uuid", uuid: TABLE_UUID },
       { type: "assert-ref-snapshot-id", ref: "main", snapshotId: null },
       { type: "assert-current-schema-id", currentSchemaId: 1 },
       { type: "assert-default-spec-id", defaultSpecId: 0 },
     ],
     updates: [
-      {
-        action: "upgrade-format-version",
-        formatVersion: 3,
-      },
       {
         action: "add-schema",
         schema: {
@@ -276,11 +300,11 @@ test("64 bit の値を含む updateTable の要求を JSON にする", () => {
   const value = objectOf(parseJson(text));
   assert.equal(arrayOf(fieldOf(value, "requirements")).length, 4);
   const updates = arrayOf(fieldOf(value, "updates"));
-  const snapshotUpdate = objectOf(at(updates, 5));
+  const snapshotUpdate = objectOf(at(updates, 4));
   const snapshot = objectOf(fieldOf(snapshotUpdate, "snapshot"));
   assert.equal(snapshot["snapshot-id"], 9_007_199_254_740_993n);
   assert.equal(snapshot["first-row-id"], 10n);
-  const refUpdate = objectOf(at(updates, 6));
+  const refUpdate = objectOf(at(updates, 5));
   assert.equal(refUpdate["ref-name"], "main");
   assert.equal(refUpdate["snapshot-id"], 9_007_199_254_740_993n);
 });

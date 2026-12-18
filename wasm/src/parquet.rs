@@ -38,6 +38,21 @@ pub fn parquet_footer(
     Ok(footer_json(&info))
 }
 
+/// Parquet の Footer メタデータに書かれた field ID を変換する。
+///
+/// `metadata` はファイル末尾の Footer のうち、バイト数と Magic Bytes を除いた部分である。
+/// 変換で長さが変わることがあるため、呼び出し元が末尾のバイト数を更新する。
+///
+/// `fromIds` と `toIds` は同じ長さの配列であり、同じ位置の ID を対応付ける。
+#[wasm_bindgen(js_name = rewriteParquetFooterMetadata)]
+pub fn rewrite_parquet_footer_metadata(
+    metadata: Vec<u8>,
+    from_ids: Vec<i32>,
+    to_ids: Vec<i32>,
+) -> Result<Vec<u8>, JsError> {
+    ake::parquet::rewrite_footer_field_ids(&metadata, &from_ids, &to_ids).map_err(js_error)
+}
+
 /// 読み出した Parquet ファイル 1 つ分の状態。
 ///
 /// コンストラクタではバイト列を保持するだけで、Footer の検証と列の読み出しは
@@ -342,6 +357,9 @@ fn footer_json(info: &FooterInfo) -> String {
                     for field in info.schema().fields() {
                         a.element(nojson::object(|o| {
                             o.member("name", field.name())?;
+                            if let Some(id) = field.field_id() {
+                                o.member("fieldId", id)?;
+                            }
                             o.member("type", data_type_name(field.data_type()))?;
                             o.member("nullable", field.is_nullable())?;
                             // フラットなカラムには統計情報がある。Variant のカラムにはない

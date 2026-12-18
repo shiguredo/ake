@@ -483,7 +483,9 @@ JSON のテキスト 1 件が 1 行になります。型付きのカラムへ写
 
 低レベル `Store`、エンジン、OPFS、IndexedDB のカタログを直接操作する API は公開していない。これらは Store の可視性、リテンション、コンパクションの前提を壊し得るためである。通常の読み書きは `@shiguredo/ake` の `Store` を使う。
 
-`buildIcebergTable` などの `options.snapshot` には `store.snapshot()` の戻り値を渡せる。複数の spec がある場合は `partitions` に ID 順の履歴を、`defaultSpecId` に現在の ID を指定する。`defaultSpecId` を省略すると履歴の最後の spec が使われる。削除ベクターの情報は `deleteFiles` で渡す。暗号化したストアの復号済みスナップショットは `TypeError` になる。一方、`readParquetColumns` などの Parquet 読み取り関数は暗号文を直接読めないので、`decrypt: true` で復号した `File` を渡す。`IcebergCatalog` や `openCatalog` は内部実装である。
+`buildIcebergTable`、`buildIcebergJsonTable`、`exportIceberg` の `options.snapshot` には `store.snapshot()` の戻り値をそのまま渡す。空のテーブルでも `records` に対象テーブルのカタログレコードが必要である。`schema` または `jsonSchema` には、その版のカラムの順序、名前、型、NULL を許容するかどうかが一致する定義を指定する。field ID はカタログから取得する。
+
+複数の spec がある場合は `partitions` に ID 順の履歴を、`defaultSpecId` に現在の ID を指定する。`defaultSpecId` を省略すると履歴の最後の spec が使われる。削除ベクターの情報は `deleteFiles` で渡す。暗号化したストアの復号済みスナップショットは `TypeError` になる。一方、`readParquetColumns` などの Parquet 読み取り関数は暗号文を直接読めないので、`decrypt: true` で復号した `File` を渡す。`IcebergCatalog` や `openCatalog` は内部実装である。
 
 ## DuckDB-Wasm の Iceberg 拡張を利用する
 

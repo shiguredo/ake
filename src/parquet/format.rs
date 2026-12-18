@@ -9,14 +9,18 @@
 //! コメント中の構造体名・フィールド名・フィールド番号・enum の値はこの定義に従う。
 //! フォーマットは後方互換を保って拡張されるが、将来変更される可能性はある。
 
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
+use core::ops::Range;
 
+use crate::iceberg::schema::MAX_FIELD_ID;
 use crate::parquet::compression::Compression;
 use crate::parquet::error::Error;
 use crate::parquet::schema::{DataType, Field, Schema, VariantShreddedField, VariantShredding};
 use crate::parquet::statistics::Statistics;
 use crate::parquet::thrift::{ThriftReader, ThriftType, ThriftWriter};
+use crate::row_lineage;
 
 /// ファイルの先頭と末尾に置く Magic Bytes。
 pub(crate) const MAGIC: [u8; 4] = *b"PAR1";
@@ -278,22 +282,20 @@ pub(crate) fn write_file_metadata(
         writer.field_i32(5, to_i32(fields.len()));
     }
     writer.end_struct();
-    for (index, field) in fields.iter().enumerate() {
+    for field in fields {
         let repetition = if field.is_nullable() {
             REPETITION_OPTIONAL
         } else {
             REPETITION_REQUIRED
         };
-        // Iceberg のスキーマは field ID でカラムを識別する。Parquet 側にも同じ ID を
-        // 書いておき、名前が変わってもカラムを対応付けられるようにする。
-        // 行リネージの予約カラムだけは、位置ではなく予約された ID を使う。
-        let field_id = field.field_id().unwrap_or_else(|| to_i32(index + 1));
+        // Iceberg のテーブルでは登録時に確定した ID が渡される。汎用の Parquet では
+        // 列位置で補うと明示した ID と衝突し得るため、未指定なら書かない。
         if field.data_type() == DataType::Variant {
             write_variant_schema(
                 &mut writer,
                 field.name(),
                 repetition,
-                field_id,
+                field.field_id(),
                 field.variant_shredding(),
             );
             continue;
@@ -305,7 +307,6 @@ pub(crate) fn write_file_metadata(
         writer.field_i32(3, repetition);
         // 4: required string name
         writer.field_binary(4, field.name().as_bytes());
-        // 9: optional i32 field_id
         // 6: optional ConvertedType converted_type
         // logicalType を解釈しない古い Reader のために両方を書く
         if field.data_type() == DataType::String {
@@ -315,7 +316,9 @@ pub(crate) fn write_file_metadata(
             writer.field_i32(6, CONVERTED_TYPE_TIMESTAMP_MICROS);
         }
         // 9: optional i32 field_id
-        writer.field_i32(9, field_id);
+        if let Some(id) = field.field_id() {
+            writer.field_i32(9, id);
+        }
         if field.data_type() == DataType::String {
             // 10: optional LogicalType logicalType
             writer.field_struct(10);
@@ -518,7 +521,7 @@ fn write_variant_schema(
     writer: &mut ThriftWriter<'_>,
     name: &str,
     repetition: i32,
-    field_id: i32,
+    field_id: Option<i32>,
     shredding: Option<&VariantShredding>,
 ) {
     // Shredding する場合は `typed_value` のグループが増える
@@ -533,7 +536,9 @@ fn write_variant_schema(
         // 5: optional i32 num_children
         writer.field_i32(5, to_i32(children));
         // 9: optional i32 field_id
-        writer.field_i32(9, field_id);
+        if let Some(id) = field_id {
+            writer.field_i32(9, id);
+        }
         // 10: optional LogicalType logicalType
         writer.field_struct(10);
         {
@@ -789,7 +794,8 @@ struct SchemaElement {
     name: String,
     num_children: Option<i32>,
     converted_type: Option<i32>,
-    field_id: Option<i32>,
+    /// ID とその可変長整数のバイト範囲。push では値だけを差し替える。
+    field_id: Option<(i32, Range<usize>)>,
     logical_type: Option<LogicalType>,
 }
 
@@ -905,7 +911,7 @@ fn read_logical_type(reader: &mut ThriftReader<'_>) -> Result<LogicalType, Error
     Ok(logical_type)
 }
 
-/// スキーマ要素 (`SchemaElement`) を、リストの要素として読む。
+/// スキーマ要素 (`SchemaElement`) を読む。
 fn read_schema_element(reader: &mut ThriftReader<'_>) -> Result<SchemaElement, Error> {
     let mut element = SchemaElement {
         physical_type: None,
@@ -937,7 +943,14 @@ fn read_schema_element(reader: &mut ThriftReader<'_>) -> Result<SchemaElement, E
             // 6: optional ConvertedType converted_type
             6 => element.converted_type = Some(reader.i32(field_type)?),
             // 9: optional i32 field_id
-            9 => element.field_id = Some(reader.i32(field_type)?),
+            9 => {
+                if element.field_id.is_some() {
+                    return Err(invalid("schema element has multiple field ids"));
+                }
+                let start = reader.position();
+                let id = reader.i32(field_type)?;
+                element.field_id = Some((id, start..reader.position()));
+            }
             // 10: optional LogicalType logicalType
             10 => {
                 reader.field_struct(field_type)?;
@@ -1144,8 +1157,11 @@ fn shredded_leaf_data_type(element: &SchemaElement) -> Result<DataType, Error> {
     }
 }
 
-/// スキーマ要素の並びから、スキーマを組み立てる。
-fn build_schema(elements: &[SchemaElement]) -> Result<Schema, Error> {
+/// スキーマを組み立て、変換時だけトップレベルの各列の ID とバイト範囲を記録する。
+fn build_schema(
+    elements: &[SchemaElement],
+    mut ids: Option<&mut Vec<(i32, Range<usize>)>>,
+) -> Result<Schema, Error> {
     let Some((root, mut rest)) = elements.split_first() else {
         return Err(invalid("schema has no root element"));
     };
@@ -1158,22 +1174,25 @@ fn build_schema(elements: &[SchemaElement]) -> Result<Schema, Error> {
         .ok_or_else(|| invalid("schema root has no child count"))?;
 
     let mut fields = Vec::new();
-    let mut seen_field_ids = alloc::collections::BTreeSet::new();
+    let mut seen_field_ids = BTreeSet::new();
     for _ in 0..columns {
         let Some((element, tail)) = rest.split_first() else {
             return Err(invalid("schema has fewer elements than its child count"));
         };
         rest = tail;
-        if let Some(field_id) = element.field_id {
-            // Ake はユーザーのカラムの並びの 1 始まりを field ID にする。パーティション用の
-            // カラムと行リネージの予約カラムは、並びの位置とは違う固定の ID を持つ。
-            // ID の重複は、すべてのカラムを読んだ後に確かめる
-            if field_id <= 0 {
+        if let Some((field_id, range)) = &element.field_id {
+            // 列の追加後やカタログでの再採番後は、並び順と ID が一致するとは限らない。
+            if *field_id <= 0 {
                 return Err(invalid("schema field id must be positive"));
             }
             if !seen_field_ids.insert(field_id) {
                 return Err(invalid("schema field ids are not unique"));
             }
+            if let Some(ids) = &mut ids {
+                ids.push((*field_id, range.clone()));
+            }
+        } else if ids.is_some() {
+            return Err(unsupported("expected a field id for each top-level column"));
         }
         let nullable = nullable(element)?;
         let mut shredding = None;
@@ -1203,13 +1222,11 @@ fn build_schema(elements: &[SchemaElement]) -> Result<Schema, Error> {
                 .map_err(|_| unsupported("invalid variant shredding definition"))?,
             None => field,
         };
-        // 並びの位置と同じ field ID は、並び順から決まるため Schema に残さない。
-        // パーティション用のカラムと行リネージの予約カラムは、位置とは違う固定の ID を
-        // 持つため残す
-        let position = to_i32(fields.len() + 1);
+        // 列の位置と一致しても、明示された ID は省略しない。スキーマを広げた後の
+        // 書き直しや manifest の統計で、位置と独立した同じ ID を使うためである。
         fields.push(match element.field_id {
-            Some(field_id) if field_id != position => field.with_field_id(field_id),
-            _ => field,
+            Some((field_id, _)) => field.with_field_id(field_id),
+            None => field,
         });
     }
     if !rest.is_empty() {
@@ -1535,6 +1552,14 @@ fn check_row_group(leaves: &[Leaf], raw: &RawRowGroup) -> Result<RowGroupInfo, E
 ///
 /// `metadata` は、メタデータのバイト列だけを過不足なく含んでいなければならない。
 pub(crate) fn read_file_metadata(metadata: &[u8]) -> Result<FileInfo, Error> {
+    read_file_metadata_with_ids(metadata, None)
+}
+
+/// 通常の読み戻しと ID の変換で、同じ検証を行う。ID の位置は変換時にだけ記録する。
+fn read_file_metadata_with_ids(
+    metadata: &[u8],
+    ids: Option<&mut Vec<(i32, Range<usize>)>>,
+) -> Result<FileInfo, Error> {
     let mut reader = ThriftReader::new(metadata);
     let mut elements = None;
     let mut num_rows = None;
@@ -1548,6 +1573,9 @@ pub(crate) fn read_file_metadata(metadata: &[u8]) -> Result<FileInfo, Error> {
             }
             // 2: required list<SchemaElement> schema
             2 => {
+                if elements.is_some() {
+                    return Err(invalid("file metadata has multiple schemas"));
+                }
                 let mut list = Vec::new();
                 for _ in 0..reader.list(field_type, ThriftType::Struct)? {
                     list.push(read_schema_element(&mut reader)?);
@@ -1566,7 +1594,7 @@ pub(crate) fn read_file_metadata(metadata: &[u8]) -> Result<FileInfo, Error> {
             }
             // 6: optional string created_by
             // 7: optional list<ColumnOrder> column_orders
-            // 書き直すときに書き直す側の値になるため、使わない
+            // 読み取りには使わない。ID の変換では元のバイト列のまま残す。
             6 | 7 => reader.skip(field_type)?,
             // キーと値のメタデータ、暗号化などは書かない
             _ => {
@@ -1580,7 +1608,7 @@ pub(crate) fn read_file_metadata(metadata: &[u8]) -> Result<FileInfo, Error> {
         return Err(invalid("footer has bytes left after its metadata"));
     }
     let missing = || invalid("file metadata lacks a required field");
-    let schema = build_schema(&elements.ok_or_else(missing)?)?;
+    let schema = build_schema(&elements.ok_or_else(missing)?, ids)?;
     let num_rows = to_u64(num_rows.ok_or_else(missing)?)?;
 
     let leaves = leaves(&schema);
@@ -1604,6 +1632,68 @@ pub(crate) fn read_file_metadata(metadata: &[u8]) -> Result<FileInfo, Error> {
         num_rows,
         row_groups,
     })
+}
+
+/// Footer のメタデータ (`FileMetaData`) のスキーマに書かれた field ID を変換する。
+///
+/// Footer 全体を生成し直すと、統計情報の未知のフィールドや `created_by` が失われる。
+/// `SchemaElement.field_id` の可変長整数だけを書き換え、残りは元のバイト列を使う。
+pub(crate) fn rewrite_field_ids(
+    metadata: &[u8],
+    from_ids: &[i32],
+    to_ids: &[i32],
+) -> Result<Vec<u8>, Error> {
+    if from_ids.len() != to_ids.len() {
+        return Err(invalid("field id mapping lengths differ"));
+    }
+    if from_ids.is_empty() {
+        return Err(invalid("field id mapping is empty"));
+    }
+    let mut mapping = BTreeMap::new();
+    let mut targets = BTreeSet::new();
+    for (&from, &to) in from_ids.iter().zip(to_ids) {
+        if !(1..=MAX_FIELD_ID).contains(&from) || !(1..=MAX_FIELD_ID).contains(&to) {
+            return Err(invalid(
+                "field id mapping contains a reserved or non-positive id",
+            ));
+        }
+        if mapping.insert(from, to).is_some() {
+            return Err(invalid("field id mapping has duplicate source ids"));
+        }
+        if !targets.insert(to) {
+            return Err(invalid("field id mapping has duplicate target ids"));
+        }
+    }
+    // Ake はトップレベルの各カラムだけに ID を書く。VARIANT の子要素には書かない。
+    let mut ids = Vec::new();
+    let info = read_file_metadata_with_ids(metadata, Some(&mut ids))?;
+    let mut out = Vec::new();
+    let mut start = 0;
+    for (field, (old_id, range)) in info.schema.fields().iter().zip(ids) {
+        // コンパクションで追加した行リネージの予約列はテーブルのスキーマにはない。
+        // 元のバイト列を残すので、これらの列は対応表に含めない。
+        if matches!(
+            (field.name(), old_id),
+            (row_lineage::ROW_ID, row_lineage::ROW_ID_FIELD_ID)
+                | (
+                    row_lineage::LAST_UPDATED_SEQUENCE_NUMBER,
+                    row_lineage::LAST_UPDATED_SEQUENCE_NUMBER_FIELD_ID
+                )
+        ) {
+            continue;
+        }
+        let new_id = mapping
+            .get(&old_id)
+            .ok_or_else(|| unsupported("schema field has no field id mapping"))?;
+        if *new_id == old_id {
+            continue;
+        }
+        out.extend_from_slice(&metadata[start..range.start]);
+        ThriftWriter::new(&mut out).i32(*new_id);
+        start = range.end;
+    }
+    out.extend_from_slice(&metadata[start..]);
+    Ok(out)
 }
 
 /// `bytes` の先頭にあるページヘッダー (`PageHeader`) を読む。
@@ -1744,7 +1834,7 @@ mod tests {
             name: name.to_string(),
             num_children: None,
             converted_type: None,
-            field_id,
+            field_id: field_id.map(|id| (id, 0..0)),
             logical_type: None,
         }
     }
@@ -1752,13 +1842,14 @@ mod tests {
     /// カラムの field ID は、位置と違っても読む。ただし正で、重複してはならない。
     #[test]
     fn schema_field_ids_are_read_and_must_be_unique() {
-        // 並びと違う field ID も読める。パーティション用のカラムは固定の ID を持つ
+        // カラムの位置に依存せず、離れた値の field ID もそのまま読める。
         let elements = vec![
             root(2),
             int32_column("a", Some(1)),
             int32_column("b", Some(1_000_000)),
         ];
-        let schema = build_schema(&elements).expect("読める");
+        let schema = build_schema(&elements, None).expect("読める");
+        assert_eq!(schema.fields()[0].field_id(), Some(1));
         assert_eq!(schema.fields()[1].field_id(), Some(1_000_000));
 
         // field ID の重複は拒否する
@@ -1768,19 +1859,46 @@ mod tests {
             int32_column("b", Some(1)),
         ];
         assert_eq!(
-            build_schema(&elements),
+            build_schema(&elements, None),
             Err(invalid("schema field ids are not unique"))
         );
 
         // 正でない field ID は拒否する
         let elements = vec![root(1), int32_column("a", Some(0))];
         assert_eq!(
-            build_schema(&elements),
+            build_schema(&elements, None),
             Err(invalid("schema field id must be positive"))
         );
 
-        // field ID がないファイルは、並びの位置で対応付けて読む
+        // field ID がないファイルは、明示 ID があるファイルと区別する
         let elements = vec![root(2), int32_column("a", None), int32_column("b", None)];
-        assert!(build_schema(&elements).is_ok());
+        let schema = build_schema(&elements, None).expect("ID がなくても読める");
+        assert_eq!(schema.fields()[0].field_id(), None);
+    }
+
+    /// ID のない列を、ルート要素の ID で補って変換してはいけない。
+    #[test]
+    fn rewrite_requires_top_level_field_ids() {
+        let mut metadata = Vec::new();
+        let mut writer = ThriftWriter::new(&mut metadata);
+        writer.begin_struct();
+        writer.field_i32(1, FORMAT_VERSION);
+        writer.field_list(2, ThriftType::Struct, 2);
+        writer.begin_struct();
+        writer.field_binary(4, ROOT_SCHEMA_NAME.as_bytes());
+        writer.field_i32(5, 1);
+        writer.field_i32(9, 1);
+        writer.end_struct();
+        writer.begin_struct();
+        writer.field_i32(1, PhysicalType::Int32 as i32);
+        writer.field_i32(3, REPETITION_REQUIRED);
+        writer.field_binary(4, b"id");
+        writer.end_struct();
+        writer.field_i64(3, 0);
+        writer.field_list(4, ThriftType::Struct, 0);
+        writer.end_struct();
+        // 通常の読み取りでは位置により列を特定できるが、書き換え先の ID は存在しない。
+        assert!(read_file_metadata(&metadata).is_ok());
+        assert!(rewrite_field_ids(&metadata, &[1], &[7]).is_err());
     }
 }

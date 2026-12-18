@@ -8,12 +8,14 @@ import { normalizePartition, partitionTransformOf } from "./partition.ts";
 import type { PartitionHistory } from "./partition.ts";
 import { normalizeRetention } from "./retention.ts";
 import type { RetentionOptions } from "./retention.ts";
-import { hasDefaultValue } from "./schema.ts";
+import { hasDefaultValue, isValidFieldId } from "./schema.ts";
 import type {
   ColumnData,
   FieldDefinition,
+  ResolvedFieldDefinition,
   PartitionDefinition,
   PartitionSpec,
+  TableFieldIds,
   ValueType,
 } from "./schema.ts";
 import init, {
@@ -58,6 +60,71 @@ const COMPRESSION_CODECS: Readonly<Record<Compression, CompressionCodec>> = {
   uncompressed: CompressionCodec.Uncompressed,
   zstd: CompressionCodec.Zstd,
 };
+
+/** i32 への変換で小数や桁あふれが別の有効な ID に化ける前に検証する */
+function checkedFieldId(id: number): number {
+  if (!isValidFieldId(id)) {
+    throw new RangeError(`invalid field id: id=${String(id)}`);
+  }
+  return id;
+}
+
+function optionalFieldId(id: number | undefined): number | undefined {
+  return id === undefined ? undefined : checkedFieldId(id);
+}
+
+/** Wasm の i32 配列へ変換する前に、すべてのカラムの ID を検証する */
+export function fieldIdArray(ids: readonly number[]): Int32Array {
+  return Int32Array.from(ids, checkedFieldId);
+}
+
+/** カラム追加、書き直しでもテーブル作成時と同じ定義を渡す */
+function setSchema(
+  engine: Engine,
+  fields: readonly FieldDefinition[],
+  defaults?: Readonly<Record<string, string>>,
+): void {
+  engine.schemaClear();
+  for (const field of fields) {
+    engine.schemaAdd(
+      field.name,
+      COLUMN_TYPES[field.type],
+      field.nullable,
+      optionalFieldId(field.id),
+    );
+    if (defaults !== undefined && hasDefaultValue(defaults, field.name)) {
+      const value = defaults[field.name];
+      if (value !== undefined) {
+        engine.schemaSetDefault(field.name, COLUMN_TYPES[field.type], value);
+      }
+    }
+  }
+}
+
+/** テーブルの field ID の JSON を読み取る */
+function parseTableFieldIds(text: string): TableFieldIds {
+  const parsed: unknown = JSON.parse(text);
+  if (typeof parsed !== "object" || parsed === null) {
+    throw new Error(`invalid table field ids: value=${text}`);
+  }
+  const rawFields: unknown = Reflect.get(parsed, "fields");
+  const partitionColumnId: unknown = Reflect.get(parsed, "partitionColumnId");
+  if (!Array.isArray(rawFields) || !isValidFieldId(partitionColumnId)) {
+    throw new Error(`invalid table field ids: value=${text}`);
+  }
+  const fields: { readonly name: string; readonly id: number }[] = rawFields.map((raw) => {
+    if (typeof raw !== "object" || raw === null) {
+      throw new Error(`invalid table field id entry: entry=${JSON.stringify(raw)}`);
+    }
+    const name: unknown = Reflect.get(raw, "name");
+    const id: unknown = Reflect.get(raw, "id");
+    if (typeof name !== "string" || !isValidFieldId(id)) {
+      throw new Error(`invalid table field id entry: entry=${JSON.stringify(raw)}`);
+    }
+    return { name, id };
+  });
+  return { fields, partitionColumnId };
+}
 
 /** ページの圧縮方式 */
 export type Compression = "uncompressed" | "zstd";
@@ -531,16 +598,19 @@ export class AkeEngine {
   }
 
   /** テーブルを作り、その ID を返す */
-  createTable(name: string, fields: readonly FieldDefinition[], partition?: PartitionSpec): number {
+  createTable(
+    name: string,
+    fields: readonly FieldDefinition[],
+    partition?: PartitionSpec,
+    partitionColumnId?: number,
+  ): number {
     return call(() => {
       const engine = this.#engine;
-      engine.schemaClear();
-      for (const field of fields) {
-        engine.schemaAdd(field.name, COLUMN_TYPES[field.type], field.nullable);
-      }
+      setSchema(engine, fields);
       return engine.createTable(
         name,
         partition === undefined ? undefined : JSON.stringify(normalizePartition(partition)),
+        optionalFieldId(partitionColumnId),
       );
     });
   }
@@ -556,14 +626,17 @@ export class AkeEngine {
     fields: readonly FieldDefinition[],
     partitions: readonly (readonly PartitionDefinition[])[],
     defaultSpecId: number,
+    partitionColumnId?: number,
   ): number {
     return call(() => {
       const engine = this.#engine;
-      engine.schemaClear();
-      for (const field of fields) {
-        engine.schemaAdd(field.name, COLUMN_TYPES[field.type], field.nullable);
-      }
-      return engine.createTableWithHistory(name, JSON.stringify(partitions), defaultSpecId);
+      setSchema(engine, fields);
+      return engine.createTableWithHistory(
+        name,
+        JSON.stringify(partitions),
+        defaultSpecId,
+        optionalFieldId(partitionColumnId),
+      );
     });
   }
 
@@ -577,14 +650,16 @@ export class AkeEngine {
     return call(() => parsePartitionHistory(this.#engine.partitionSpecs(table)));
   }
 
+  /** テーブルの field ID を返す */
+  tableFieldIds(table: number): TableFieldIds {
+    return call(() => parseTableFieldIds(this.#engine.tableFieldIds(table)));
+  }
+
   /** テーブルのスキーマを、末尾へのカラム追加で広げる */
   alterTable(table: number, fields: readonly FieldDefinition[]): void {
     call(() => {
       const engine = this.#engine;
-      engine.schemaClear();
-      for (const field of fields) {
-        engine.schemaAdd(field.name, COLUMN_TYPES[field.type], field.nullable);
-      }
+      setSchema(engine, fields);
       engine.alterTable(table);
     });
   }
@@ -628,6 +703,8 @@ export class AkeEngine {
     payload: string,
     shredded: readonly string[],
     partition: readonly PartitionDefinition[],
+    fieldIds?: readonly number[],
+    partitionColumnId?: number,
   ): number {
     return call(() => {
       const engine = this.#engine;
@@ -643,7 +720,13 @@ export class AkeEngine {
       for (const key of shredded) {
         engine.jsonShreddingAdd(key);
       }
-      return engine.createJsonTable(name, payload, JSON.stringify(partition));
+      return engine.createJsonTable(
+        name,
+        payload,
+        JSON.stringify(partition),
+        fieldIds === undefined ? undefined : fieldIdArray(fieldIds),
+        optionalFieldId(partitionColumnId),
+      );
     });
   }
 
@@ -939,20 +1022,13 @@ export class AkeEngine {
   rewriteSegments(
     table: number,
     paths: readonly string[],
-    fields: readonly FieldDefinition[],
+    fields: readonly ResolvedFieldDefinition[],
     defaults: Readonly<Record<string, string>>,
     lineage: Readonly<Record<string, readonly [string, string]>> | undefined,
   ): boolean {
     return call(() => {
       const engine = this.#engine;
-      engine.schemaClear();
-      for (const field of fields) {
-        engine.schemaAdd(field.name, COLUMN_TYPES[field.type], field.nullable);
-        const value = hasDefaultValue(defaults, field.name) ? defaults[field.name] : undefined;
-        if (value !== undefined) {
-          engine.schemaSetDefault(field.name, COLUMN_TYPES[field.type], value);
-        }
-      }
+      setSchema(engine, fields, defaults);
       return engine.rewriteSegments(
         table,
         [...paths],

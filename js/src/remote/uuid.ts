@@ -1,4 +1,4 @@
-// ブラウザで UUIDv7 を作る。
+// テーブルの UUID を検証し、ブラウザでリクエスト用の UUIDv7 を作る。
 //
 // RFC 9562 の UUIDv7 は、48 bit の Unix 時刻 (ミリ秒)、4 bit の version、12 bit の
 // 乱数、2 bit の variant、62 bit の乱数から組み立てる。ブラウザの Crypto API には
@@ -10,6 +10,11 @@ const HEX_DIGITS = "0123456789abcdef";
 
 /** タイムスタンプに使える最大のミリ秒 (48 bit) */
 const MAX_TIMESTAMP_MS = 2n ** 48n - 1n;
+
+/** カタログと IndexedDB の両方で、版を限定せずに UUID の書式を検証する */
+export function isUuid(value: unknown): value is string {
+  return typeof value === "string" && /^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/iu.test(value);
+}
 
 /** UUIDv7 の時刻と乱数から文字列を作る */
 export function uuidV7(nowMs: number = Date.now()): string {

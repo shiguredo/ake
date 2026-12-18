@@ -25,18 +25,21 @@ import type { StorageStatus } from "./persistence.ts";
 import { normalizeRetention } from "./retention.ts";
 import type { RetentionOptions } from "./retention.ts";
 import {
+  compatibleFieldIds,
   defaultsOf,
   ensureRewritableDefaults,
   fieldsOf,
   hasDefaultValue,
   transferablesOf,
   validateName,
+  resolvedFieldsOf,
   wireDefaultsOf,
 } from "./schema.ts";
 import type {
   ColumnData,
   ColumnDefaults,
   FieldDefinition,
+  TableFieldIds,
   PartitionDefinition,
   PartitionSpec,
   Schema,
@@ -479,11 +482,17 @@ type RegisteredTable =
       readonly definition: string;
       /** 登録しているスキーマのカラム定義 */
       readonly fields: readonly FieldDefinition[];
+      readonly fieldIds: TableFieldIds;
       /** 現在の partition spec の指定 */
       readonly partition?: readonly PartitionDefinition[];
       readonly table: Table<Schema>;
     }
-  | { readonly type: "jsonTable"; readonly definition: string; readonly table: JsonTable };
+  | {
+      readonly type: "jsonTable";
+      readonly definition: string;
+      readonly table: JsonTable;
+      readonly fieldIds: TableFieldIds;
+    };
 
 /** `Store.table()` で受け付ける、テーブルの登録の指定 */
 export interface TableRegistrationOptions {
@@ -499,6 +508,8 @@ export interface TableRegistrationOptions {
   readonly partitions?: readonly PartitionSpec[];
   /** 新しい書き込みに使う spec の ID。省略した場合は履歴の最後の spec を使う */
   readonly defaultSpecId?: number;
+  /** カタログから復元する ID。未公開のカラムは共有エンジンの ID を使う */
+  readonly fieldIds?: TableFieldIds;
 }
 
 /**
@@ -764,6 +775,7 @@ export class Store {
     const fields = fieldsOf(schema);
     const defaults = defaultsOf(fields, options.defaults);
     ensureRewritableDefaults(fields, defaults);
+    const existing = this.#tables.get(name);
     // 履歴が指定された場合は、現在の spec を履歴から決める。指定が無ければ、現在の
     // パーティションの指定を spec 1 つだけの履歴として扱う
     const history =
@@ -775,6 +787,7 @@ export class Store {
       type: "createTable",
       name,
       fields,
+      ...(options.fieldIds === undefined ? {} : { fieldIds: options.fieldIds }),
       defaults: wireDefaultsOf(fields, defaults),
       partition: currentPartition,
       ...(options.partitions === undefined
@@ -782,12 +795,17 @@ export class Store {
         : { partitions: history.specs, defaultSpecId: history.currentSpecId }),
     } as const;
     const definition = tableDefinitionOf(request);
-    const existing = this.#tables.get(name);
     if (existing !== undefined) {
       // 同じ名前を別の種別のテーブルとして取得しようとしている場合は、定義の衝突とは
       // 区別して、呼び出し側が判別できるエラーにする
       if (existing.type !== "table") {
         throw tableKindMismatchError(name);
+      }
+      if (
+        options.fieldIds !== undefined &&
+        !compatibleFieldIds(existing.fieldIds, options.fieldIds)
+      ) {
+        throw tableDefinitionConflict(name);
       }
       if (existing.definition === definition) {
         if (!this.#staleTables.delete(name)) {
@@ -811,6 +829,7 @@ export class Store {
           type: "table",
           definition,
           fields,
+          fieldIds: existing.fieldIds,
           partition: currentPartition,
           table: refreshed,
         });
@@ -837,7 +856,7 @@ export class Store {
       // スキーマを広げる。既定値の補完は、その後の commit の #rewriteUnpublishedSegments
       // (高レベル API) が行う
       existing.table.flush();
-      const { extended } = await this.#registerTable(request);
+      const { extended, fieldIds } = await this.#registerTable(request);
       const table = new Table<TableSchema>(
         name,
         fields,
@@ -854,6 +873,7 @@ export class Store {
         type: "table",
         definition,
         fields,
+        fieldIds,
         partition: currentPartition,
         table,
       });
@@ -861,7 +881,7 @@ export class Store {
       this.#updateBatchRows();
       return { table, extended };
     }
-    const { extended } = await this.#registerTable(request);
+    const { extended, fieldIds } = await this.#registerTable(request);
     // 同じ定義で同時に登録を求めた呼び出しが先に解決した場合は、同じバッファを使う
     const registered = this.#tables.get(name);
     if (registered?.type === "table" && registered.definition === definition) {
@@ -883,6 +903,7 @@ export class Store {
       type: "table",
       definition,
       fields,
+      fieldIds,
       partition: currentPartition,
       table,
     });
@@ -916,6 +937,7 @@ export class Store {
     fields: readonly FieldDefinition[],
     partitions: readonly (readonly PartitionDefinition[])[],
     defaultSpecId: number,
+    fieldIds: TableFieldIds,
   ): void {
     this.#ensureOpen();
     const existing = this.#tables.get(name);
@@ -927,6 +949,12 @@ export class Store {
       throw new RangeError(
         `invalid partition spec id: table=${name}, specId=${defaultSpecId}, history=${partitions.length}`,
       );
+    }
+    if (
+      fieldIds.fields.length !== fields.length ||
+      !compatibleFieldIds(existing.fieldIds, fieldIds)
+    ) {
+      throw tableDefinitionConflict(name);
     }
     const definition = tableDefinitionOf({
       type: "createTable",
@@ -945,6 +973,7 @@ export class Store {
       type: "table",
       definition,
       fields,
+      fieldIds,
       partition,
       table: existing.table,
     });
@@ -1008,6 +1037,7 @@ export class Store {
         partition: current,
       }),
       fields: existing.fields,
+      fieldIds: existing.fieldIds,
       partition: current,
       table: existing.table,
     });
@@ -1031,6 +1061,16 @@ export class Store {
     return { specs: value.specs, currentSpecId: value.currentSpecId };
   }
 
+  /** 登録と同じ応答で受け取った ID を返す。別のタブの後続の変更は混ぜない */
+  fieldIdsOf(name: string): TableFieldIds {
+    this.#ensureOpen();
+    const table = this.#tables.get(name);
+    if (table === undefined) {
+      throw new Error(`table is not registered: table=${name}`);
+    }
+    return table.fieldIds;
+  }
+
   /**
    * JSON のテキストを行として取り込むテーブルを取得する
    *
@@ -1044,7 +1084,11 @@ export class Store {
   async jsonTable(
     name: string,
     schema: JsonSchema,
-    options: { readonly partition?: PartitionSpec } = {},
+    options: {
+      readonly partition?: PartitionSpec;
+      /** カタログに記録済みの型付きカラム、payload、合成カラムの ID */
+      readonly fieldIds?: TableFieldIds;
+    } = {},
   ): Promise<JsonTable> {
     this.#ensureOpen();
     validateName("table name", name);
@@ -1057,14 +1101,21 @@ export class Store {
       columns,
       payload: schema.payload,
       shredded,
+      ...(options.fieldIds === undefined ? {} : { fieldIds: options.fieldIds }),
       partition,
     } as const;
     const definition = tableDefinitionOf(request);
     const existing = this.#registeredTable(name, definition, "jsonTable");
     if (existing !== undefined) {
+      if (
+        options.fieldIds !== undefined &&
+        !compatibleFieldIds(existing.fieldIds, options.fieldIds)
+      ) {
+        throw tableDefinitionConflict(name);
+      }
       return existing.table;
     }
-    await this.#registerTable(request);
+    const { fieldIds } = await this.#registerTable(request);
     const registered = this.#registeredTable(name, definition, "jsonTable");
     if (registered !== undefined) {
       return registered.table;
@@ -1079,7 +1130,7 @@ export class Store {
         this.#ensureOpen();
       },
     );
-    this.#tables.set(name, { type: "jsonTable", definition, table });
+    this.#tables.set(name, { type: "jsonTable", definition, table, fieldIds });
     this.#updateBatchRows();
     return table;
   }
@@ -1121,18 +1172,15 @@ export class Store {
   /** ワーカーの登録が成功し、ストアもまだ有効なことを確認する */
   async #registerTable(
     request: Extract<RequestBody, { type: "createTable" | "createJsonTable" }>,
-  ): Promise<{ readonly extended: boolean }> {
+  ): Promise<{ readonly extended: boolean; readonly fieldIds: TableFieldIds }> {
     const result = await this.#request(request);
-    if (result.kind !== "done") {
-      throw new Error(`unexpected response: expected done, actual=${result.kind}`);
+    if (result.kind !== "registered") {
+      throw new Error(`unexpected response: expected registered, actual=${result.kind}`);
     }
-    if (result.startupExpiryCandidates !== undefined) {
-      // テーブルの spec が分かったため、期限切れに見えるパーティションの概要を更新する
-      this.#startupExpiryCandidates = Object.freeze(result.startupExpiryCandidates);
-    }
+    // テーブルの spec が分かったため、期限切れに見えるパーティションの概要を更新する
+    this.#startupExpiryCandidates = Object.freeze(result.startupExpiryCandidates);
     this.#ensureOpen();
-    // 共有しているエンジンの既存の登録を広げたかどうかは、テーブルの登録の応答でだけ返る
-    return { extended: result.extended === true };
+    return result;
   }
 
   /**
@@ -1215,11 +1263,12 @@ export class Store {
     lineage?: Readonly<Record<string, readonly [string, string]>>,
   ): Promise<CompactionResult> {
     this.#ensureOpen();
+    const wireFields = resolvedFieldsOf(fields, this.fieldIdsOf(table));
     const value = await this.#request({
       type: "rewriteSegments",
       table,
       paths,
-      fields,
+      fields: wireFields,
       defaults: wireDefaultsOf(fields, defaults),
       ...(lineage === undefined ? {} : { lineage }),
     });

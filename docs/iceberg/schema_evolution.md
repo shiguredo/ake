@@ -4,7 +4,7 @@
 
 Ake が対応するのは、カラムを末尾に追加する進化と、追加したカラムの既定値である。既存のカラムの型と並び、パーティションの定義は変えない。
 
-末尾への追加だけを許すのは、field ID をカラムの位置から決めているためである。既存のカラムの位置が変わらなければ、field ID は変わらない。
+カラムの識別には、スキーマ上の位置ではなく Iceberg の field ID を使う。カラムを追加しても、既存のカラムの field ID は変わらない。
 
 ## 既定値
 
@@ -32,9 +32,23 @@ const stats = await store.openTable(
 
 ## field ID と schema ID
 
-- ユーザーのカラムの field ID は、カラムの位置に 1 を足した値とする。末尾への追加だけを許すため、既存のカラムの ID は変わらない
-- パーティション用のカラム `_ake_partition_start` の field ID は 1000000 に固定する。カラムを追加しても変わらない
-- 末尾に追加したカラムは、その位置に応じた新しい ID になる。パーティション用のカラムの固定 ID とは重ならない
+テーブルを新しく作るときは、ユーザーのカラムに 1 から順に field ID を割り当て、最後にパーティション用のカラム `_ake_partition_start` に次の ID を割り当てる。JSON テーブルの順序は、型付きのカラム、ペイロード、`_ake_partition_start` である。
+
+カラムを追加するときは、`_ake_partition_start` を含む既存の最大 ID (`last-column-id`) の次から採番する。たとえば、`timestamp_ms` と `kind` を持つテーブルに `region` を追加すると、`region` の ID は 4 になる。`_ake_partition_start` はスキーマの末尾に移るが、ID は 3 のままである。
+
+| スキーマの順序 | 作成時 | `region` の追加後 |
+| --- | --- | --- |
+| 1 | `timestamp_ms` (1) | `timestamp_ms` (1) |
+| 2 | `kind` (2) | `kind` (2) |
+| 3 | `_ake_partition_start` (3) | `region` (4) |
+| 4 | | `_ake_partition_start` (3) |
+
+カラムの ID を省略できるのはスキーマの登録時だけである。Rust のエンジンが採番を確定し、Parquet、metadata.json、manifest、カラム統計に同じ ID を使う。テーブルを開き直すときは、ID が連続していなくてもカタログに保存した値を使う。
+
+パーティションの `source-id` は変換元のカラムの ID を指す。パーティションの `field-id` は変換結果を識別する別の ID である。たとえば、上の例で `_ake_partition_start` に `hour` を適用するときは、`region` を追加した後も `source-id` は 3 のままである。
+
+スナップショットから再出力するときは、その版のカタログに記録したスキーマを使う。データファイルのないテーブルでも同じである。Parquet のフッターを読むときはカラムの ID を照合し、フッターから ID を補わない。
+
 - schema ID は、スキーマの内容 (カラム名、型、NULL を許容するか) から作る。同じスキーマからは同じ ID を作り、カラムを追加すると変わる
 - metadata.json の `schemas` には、保持しているスナップショットが使ったスキーマも含める。各スナップショットの `schema-id` は、そのスナップショットが使ったスキーマを指す
 - manifest のメタデータの `schema-id` は、その manifest を書いたスキーマの ID にする

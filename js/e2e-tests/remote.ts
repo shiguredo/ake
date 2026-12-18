@@ -7,12 +7,15 @@
 // 検証専用の入口である。
 
 import { Store } from "../src/index.ts";
-import type { StorePushResult } from "../src/index.ts";
+import type { StorePushOptions, StorePushResult } from "../src/index.ts";
 import { bearerAuth, sigV4Auth } from "../src/remote/auth.ts";
-import { IcebergRestCatalogClient } from "../src/remote/iceberg_rest_catalog.ts";
+import {
+  IcebergRestCatalogClient,
+  IcebergRestCatalogError,
+} from "../src/remote/iceberg_rest_catalog.ts";
 import type { TableMetadata, TableRequirement } from "../src/remote/iceberg_rest_types.ts";
 import { S3ObjectClient } from "../src/remote/s3.ts";
-import type { RemoteAkeTestApi } from "./remote_api.ts";
+import type { BrowserPushConfig, RemoteAkeTestApi } from "./remote_api.ts";
 
 /** カタログの現在の状態に合わせた更新の前提条件を返す */
 function requirementsOf(metadata: TableMetadata): readonly TableRequirement[] {
@@ -40,6 +43,29 @@ function bucketArnOf(text: string): string {
     throw new TypeError(`S3 Tables bucket response has no ARN: body=${text}`);
   }
   return arn;
+}
+
+/** ストアを開き直した後も同じ接続先に push する */
+function pushOptions(config: BrowserPushConfig): StorePushOptions {
+  return {
+    table: config.localTable,
+    namespace: config.namespace,
+    remoteTable: config.remoteTable,
+    ...(config.storePath === undefined ? {} : { storePath: config.storePath }),
+    catalog: {
+      uri: config.catalogUri,
+      warehouse: config.warehouse,
+      auth: bearerAuth(config.token),
+    },
+    storage: {
+      endpoint: config.storageEndpoint,
+      region: config.region,
+      credentials: {
+        accessKeyId: config.accessKeyId,
+        secretAccessKey: config.secretAccessKey,
+      },
+    },
+  };
 }
 
 const api: RemoteAkeTestApi = {
@@ -128,7 +154,7 @@ const api: RemoteAkeTestApi = {
     };
   },
 
-  async s3TablesRoundTrip(config) {
+  async s3TablesCreate(config) {
     const auth = sigV4Auth({
       region: config.region,
       service: "s3tables",
@@ -157,53 +183,39 @@ const api: RemoteAkeTestApi = {
       auth,
     });
     await catalog.createNamespace(config.namespace, { owner: "ake" });
-    const created = await catalog.createTable(config.namespace, {
-      name: config.table,
-      schema: {
-        type: "struct",
-        fields: [{ id: 1, name: "id", required: true, type: "long" }],
-      },
-      properties: { owner: "ake" },
-    });
-    const loaded = await catalog.loadTable(config.namespace, config.table);
-    const updated = await catalog.updateTable(config.namespace, config.table, {
-      requirements: requirementsOf(loaded.metadata),
-      updates: [
-        {
-          action: "set-properties",
-          updates: { "ake.browser.s3tables": "ok" },
+    // kikyo-local の S3 Tables は v2 が上限である。CORS や署名の失敗と区別する。
+    try {
+      await catalog.createTable(config.namespace, {
+        name: config.table,
+        schema: {
+          type: "struct",
+          fields: [{ id: 1, name: "id", required: true, type: "long" }],
         },
-      ],
-    });
-    return {
-      bucketArn,
-      tableUuid: created.metadata.tableUuid,
-      property: updated.metadata.properties["ake.browser.s3tables"] ?? "missing",
-    };
+      });
+    } catch (error) {
+      if (error instanceof IcebergRestCatalogError) {
+        return { bucketArn, status: error.status, message: error.message };
+      }
+      throw error;
+    }
+    throw new Error("S3 Tables unexpectedly accepted the v3 table");
+  },
+
+  async pushUnchangedTable(config) {
+    const store = await Store.open({ directory: config.directory });
+    try {
+      // 登録したテーブルだけが push 元のスナップショットに含まれる。
+      await store.openTable(config.localTable, { id: "int32", label: "string" });
+      const result = await store.push(pushOptions(config));
+      return result.remoteSnapshotId.toString();
+    } finally {
+      await store.close();
+    }
   },
 
   async pushLocalTable(config) {
     const store = await Store.open({ directory: config.directory });
-    const pushOnce = () =>
-      store.push({
-        table: config.localTable,
-        namespace: config.namespace,
-        remoteTable: config.remoteTable,
-        ...(config.storePath === undefined ? {} : { storePath: config.storePath }),
-        catalog: {
-          uri: config.catalogUri,
-          warehouse: config.warehouse,
-          auth: bearerAuth(config.token),
-        },
-        storage: {
-          endpoint: config.storageEndpoint,
-          region: config.region,
-          credentials: {
-            accessKeyId: config.accessKeyId,
-            secretAccessKey: config.secretAccessKey,
-          },
-        },
-      });
+    const pushOnce = () => store.push(pushOptions(config));
     try {
       const table = await store.openTable(config.localTable, { id: "int32", label: "string" });
       table.append({ id: config.firstId ?? 1, label: "one" });

@@ -1,5 +1,3 @@
-// oxlint-disable unicorn/no-null -- Iceberg REST の null を扱うため
-//
 // S3 Tables の管理 API と Iceberg REST を kikyo-local で確かめる結合テスト。
 //
 // テーブルバケットは管理 API の CreateTableBucket で作り、その ARN を warehouse と
@@ -11,7 +9,7 @@ import { assert, test } from "vite-plus/test";
 
 import { sigV4Auth } from "../../src/remote/auth.ts";
 import { IcebergRestCatalogClient } from "../../src/remote/iceberg_rest_catalog.ts";
-import { createS3TablesBucket, environmentOf } from "./support.ts";
+import { createS3TablesBucket, environmentOf, restErrorOf } from "./support.ts";
 
 /** S3 Tables の管理 API のベース URL */
 const MANAGEMENT_ENDPOINT = environmentOf("AKE_REMOTE_S3TABLES_ENDPOINT");
@@ -28,7 +26,7 @@ const ACCESS_KEY_ID = environmentOf("AKE_REMOTE_S3_ACCESS_KEY_ID");
 /** シークレットアクセスキー */
 const SECRET_ACCESS_KEY = environmentOf("AKE_REMOTE_S3_SECRET_ACCESS_KEY");
 
-test("S3 Tables の管理 API と Iceberg REST でテーブルを作成して更新できる", async () => {
+test("kikyo-local の S3 Tables に接続し、v3 非対応のときに v2 のテーブルを残さない", async () => {
   const suffix = randomUUID().replaceAll("-", "").slice(0, 12);
   const bucketArn = await createS3TablesBucket(
     {
@@ -55,35 +53,22 @@ test("S3 Tables の管理 API と Iceberg REST でテーブルを作成して更
   });
   const namespace = [`ake_s3tables_${suffix}`];
   await catalog.createNamespace(namespace, { owner: "ake" });
-  const created = await catalog.createTable(namespace, {
-    name: "events",
-    schema: {
-      type: "struct",
-      fields: [{ id: 1, name: "id", required: true, type: "long" }],
-    },
-    properties: { owner: "ake" },
-  });
-  const loaded = await catalog.loadTable(namespace, "events");
-  assert.equal(loaded.metadata.tableUuid, created.metadata.tableUuid);
-  // location を指定せずに作ったテーブルは、次回も同じ S3 の保存先を参照する
-  assert.match(created.metadata.location, /^s3:\/\/[^/]+/u);
-  assert.equal(loaded.metadata.location, created.metadata.location);
+  assert.isTrue(await catalog.namespaceExists(namespace));
 
-  const updated = await catalog.updateTable(namespace, "events", {
-    requirements: [
-      { type: "assert-table-uuid", uuid: loaded.metadata.tableUuid },
-      { type: "assert-ref-snapshot-id", ref: "main", snapshotId: null },
-      {
-        type: "assert-current-schema-id",
-        currentSchemaId: loaded.metadata.currentSchemaId,
+  // S3 Tables では location を指定しない。kikyo-local のこの API は v3 を拒否する。
+  // 作成要求の形式を落として再試行していないことを、同じ名前で読み直して確かめる。
+  const rejected = await restErrorOf(
+    catalog.createTable(namespace, {
+      name: "events",
+      schema: {
+        type: "struct",
+        fields: [{ id: 1, name: "id", required: true, type: "long" }],
       },
-      {
-        type: "assert-default-spec-id",
-        defaultSpecId: loaded.metadata.defaultSpecId,
-      },
-    ],
-    updates: [{ action: "set-properties", updates: { "ake.s3tables.test": "ok" } }],
-  });
-  assert.equal(updated.metadata.tableUuid, created.metadata.tableUuid);
-  assert.equal(updated.metadata.properties["ake.s3tables.test"], "ok");
+    }),
+  );
+  assert.equal(rejected.status, 400);
+  assert.match(rejected.message, /unsupported format-version/u);
+  const missing = await restErrorOf(catalog.loadTable(namespace, "events"));
+  assert.equal(missing.status, 404);
+  assert.equal(missing.errorType, "NoSuchTableException");
 });

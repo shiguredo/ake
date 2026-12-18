@@ -12,6 +12,7 @@ import {
   buildIcebergFromFields,
   fieldsForJson,
   registerEncryptedSnapshot,
+  resolvedSchemaOf,
 } from "../src/iceberg/export.ts";
 import { jsonColumnsOf } from "../src/json.ts";
 import { fieldsOf } from "../src/schema.ts";
@@ -51,7 +52,11 @@ async function writeTables(storage: MemoryStorage) {
       runner.tick(time + 5000);
     }
     await runner.commit();
-    return runner.segments();
+    return {
+      written: runner.segments(),
+      scalar: resolvedSchemaOf(fieldsOf(SCHEMA), runner.fieldIdsOf(TABLE)),
+      json: resolvedSchemaOf(fieldsForJson(JSON_SCHEMA), runner.fieldIdsOf(JSON_TABLE)),
+    };
   } finally {
     await runner.close();
   }
@@ -64,11 +69,11 @@ async function encryptedSnapshots() {
     "encrypt",
     "decrypt",
   ]);
-  const written = await writeTables(storage);
-  const plain = await buildIcebergTable({
+  const { written, scalar, json } = await writeTables(storage);
+  const plain = await buildIcebergFromFields({
     directory: DIRECTORY,
     table: TABLE,
-    schema: SCHEMA,
+    ...scalar,
     snapshot: snapshotOf(written, storage),
   });
   // ワーカーと同じく、セグメントのバイト数には暗号化後のファイルサイズを使う。
@@ -82,11 +87,10 @@ async function encryptedSnapshots() {
   const records = new Map<string, CatalogRecord>();
   const snapshot = { ...snapshotOf(sealed, storage), records };
   for (const table of [TABLE, JSON_TABLE]) {
-    const fields = table === TABLE ? fieldsOf(SCHEMA) : fieldsForJson(JSON_SCHEMA);
     const built = await buildIcebergFromFields({
       directory: DIRECTORY,
       table,
-      fields,
+      ...(table === TABLE ? scalar : json),
       snapshot,
       encryption: key,
     });

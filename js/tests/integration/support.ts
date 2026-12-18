@@ -4,7 +4,21 @@
 // 先に作る必要がある。テスト自身が S3 クライアントの署名処理を使ってバケットを
 // 用意することで、CI に別の S3 クライアントを追加しない。
 
+import { IcebergRestCatalogError } from "../../src/remote/iceberg_rest_catalog.ts";
 import { sha256Hex, signAwsRequest } from "../../src/remote/sig_v4.ts";
+
+/** REST カタログの拒否応答だけを取り出し、接続エラーや成功とは区別する */
+export async function restErrorOf(operation: Promise<unknown>): Promise<IcebergRestCatalogError> {
+  try {
+    await operation;
+  } catch (error) {
+    if (error instanceof IcebergRestCatalogError) {
+      return error;
+    }
+    throw error;
+  }
+  throw new Error("REST catalog operation must fail");
+}
 
 /** 環境変数を取り出す。設定されていなければ結合テストを実行できないため失敗する */
 export function environmentOf(name: string): string {

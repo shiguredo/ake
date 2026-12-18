@@ -440,7 +440,7 @@ pub(crate) fn parse_segment_path(path: &str) -> Option<ParsedSegmentPath<'_>> {
 pub(crate) fn partition_matches_spec(
     partition: &PartitionKey,
     spec: &PartitionSpec,
-    schema: &crate::parquet::schema::Schema,
+    schema: &crate::iceberg::schema::ResolvedSchema,
 ) -> bool {
     let components = partition.components();
     if components.len() != spec.fields().len() {
@@ -497,7 +497,7 @@ pub(crate) fn partition_matches_spec(
 pub(crate) fn partition_matches_specs(
     partition: &PartitionKey,
     specs: &PartitionSpecs,
-    schema: &crate::parquet::schema::Schema,
+    schema: &crate::iceberg::schema::ResolvedSchema,
 ) -> bool {
     specs
         .get(partition.spec_id())
@@ -506,7 +506,7 @@ pub(crate) fn partition_matches_specs(
 
 /// パーティションのフィールドのソースのカラムの型を返す。時間 transform では `None` を返す。
 fn source_type(
-    schema: &crate::parquet::schema::Schema,
+    schema: &crate::iceberg::schema::ResolvedSchema,
     field: &crate::partition::PartitionField,
 ) -> Option<crate::parquet::schema::DataType> {
     let index = field.source_column()?;
@@ -525,8 +525,8 @@ mod tests {
         incomplete_segment_path, is_legacy_path, parse_segment_path, partition_directory,
         partition_matches_spec, partition_matches_specs, segment_path,
     };
-    use crate::iceberg::schema::PartitionTransform;
-    use crate::parquet::schema::DataType;
+    use crate::iceberg::schema::{PartitionTransform, test_schema};
+    use crate::parquet::schema::{DataType, Field};
     use crate::partition::{
         PartitionComponent, PartitionField, PartitionKey, PartitionSpec, PartitionSpecs,
     };
@@ -860,11 +860,7 @@ mod tests {
     /// 復旧で見つけたパーティションは、spec ID の spec と突き合わせる。
     #[test]
     fn recovery_checks_the_spec_history() {
-        let schema = crate::parquet::schema::Schema::new(vec![crate::parquet::schema::Field::new(
-            "label",
-            DataType::String,
-        )])
-        .expect("テストのスキーマは正しい");
+        let schema = test_schema(&[Field::new("label", DataType::String)]);
         let hourly = PartitionSpec::time(PartitionTransform::Hour);
         let by_label = PartitionSpec::identity(0);
         let specs = PartitionSpecs::new(vec![hourly, by_label], 1).expect("履歴は正しい");
@@ -901,11 +897,10 @@ mod tests {
             PartitionField::time(PartitionTransform::Hour),
             PartitionField::user_column(1, PartitionTransform::Identity),
         ]);
-        let schema = crate::parquet::schema::Schema::new(vec![
-            crate::parquet::schema::Field::new("id", DataType::Int64),
-            crate::parquet::schema::Field::new("kind", DataType::String),
-        ])
-        .expect("テストのスキーマは正しい");
+        let schema = test_schema(&[
+            Field::new("id", DataType::Int64),
+            Field::new("kind", DataType::String),
+        ]);
         // String の identity transform のフィールドには、String のコンポーネントが対応する
         assert!(partition_matches_spec(
             &PartitionKey::new(vec![
@@ -950,11 +945,10 @@ mod tests {
                 PartitionComponent::StringIdentity(String::from("abc")),
             ]),
             &int_spec,
-            &crate::parquet::schema::Schema::new(vec![
-                crate::parquet::schema::Field::new("id", DataType::Int64),
-                crate::parquet::schema::Field::new("kind", DataType::Int64),
+            &test_schema(&[
+                Field::new("id", DataType::Int64),
+                Field::new("kind", DataType::Int64),
             ])
-            .expect("テストのスキーマは正しい")
         ));
     }
 
@@ -965,11 +959,7 @@ mod tests {
     /// 失敗するパスを確定済みの一覧へ残してしまう。
     #[test]
     fn recovery_rejects_partition_values_that_cannot_be_published() {
-        let schema = crate::parquet::schema::Schema::new(vec![crate::parquet::schema::Field::new(
-            "id",
-            DataType::Int64,
-        )])
-        .expect("テストのスキーマは正しい");
+        let schema = test_schema(&[Field::new("id", DataType::Int64)]);
 
         // bucket の値は、spec の N 未満でなければならない
         let bucket_spec = PartitionSpec::bucket(0, 16);

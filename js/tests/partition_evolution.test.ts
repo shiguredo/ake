@@ -14,7 +14,7 @@ import {
   partitionHistoryOfMetadata,
   partitionSpecsOfMetadata,
 } from "../src/iceberg/catalog_schema.ts";
-import { buildIcebergTable } from "../src/iceberg/export.ts";
+import { buildIcebergFromFields, resolvedSchemaOf } from "../src/iceberg/export.ts";
 import {
   currentPartitionOf,
   normalizePartition,
@@ -168,12 +168,12 @@ test("spec の変更は旧 spec のセグメントを確定し、新 spec を接
 test("再起動しても spec の履歴を復元し、spec ID ごとの連番の続きを使う", async () => {
   const { runner, storage, written } = await writeEvolvedTable();
   const snapshot = snapshotOf(storage, written);
-  const built = await buildIcebergTable({
+  const built = await buildIcebergFromFields({
     directory: DIRECTORY,
     table: TABLE,
     snapshot,
     version: 1,
-    schema: { id: "int32", kind: "string" },
+    ...resolvedSchemaOf(FIELDS, runner.fieldIdsOf(TABLE)),
     partitions: [HOURLY, BY_KIND],
     defaultSpecId: 1,
   });
@@ -233,12 +233,12 @@ test("再起動しても spec の履歴を復元し、spec ID ごとの連番の
 test("spec の履歴ごとに manifest を分け、古い spec の行も公開する", async () => {
   const { runner, storage, written } = await writeEvolvedTable();
   try {
-    const built = await buildIcebergTable({
+    const built = await buildIcebergFromFields({
       directory: DIRECTORY,
       table: TABLE,
       snapshot: snapshotOf(storage, written),
       version: 1,
-      schema: { id: "int32", kind: "string" },
+      ...resolvedSchemaOf(FIELDS, runner.fieldIdsOf(TABLE)),
       partitions: [HOURLY, BY_KIND],
       defaultSpecId: 1,
     });
@@ -263,7 +263,10 @@ test("spec の履歴ごとに manifest を分け、古い spec の行も公開�
     // 現在の spec の manifest spec は metadata.json の履歴の 2 番目と一致する
     const specs = partitionSpecsOfMetadata(record.metadataBytes);
     assert.ok(specs !== undefined);
-    assert.deepEqual(specs[1], expectedPartitionSpecs([HOURLY, BY_KIND], FIELDS)[1]);
+    assert.deepEqual(
+      specs[1],
+      expectedPartitionSpecs([HOURLY, BY_KIND], runner.fieldIdsOf(TABLE))[1],
+    );
   } finally {
     await runner.close();
   }
@@ -315,12 +318,12 @@ test("公開 builder は同一 spec 内で重複した partition フィールド
       { column: "kind", transform: "identity" },
       { column: "kind", transform: "identity" },
     ]);
-    const rejection = await buildIcebergTable({
+    const rejection = await buildIcebergFromFields({
       directory: DIRECTORY,
       table: TABLE,
       snapshot,
       version: 1,
-      schema: { id: "int32", kind: "string" },
+      ...resolvedSchemaOf(FIELDS, runner.fieldIdsOf(TABLE)),
       partitions: [duplicate],
       defaultSpecId: 0,
     }).catch((error: unknown) => error);
@@ -329,12 +332,12 @@ test("公開 builder は同一 spec 内で重複した partition フィールド
 
     // 時間 transform を 2 つ持つ spec は、リテンションの判定単位を決められない
     const twoTimeTransforms = normalizePartition([{ transform: "hour" }, { transform: "day" }]);
-    const timeRejection = await buildIcebergTable({
+    const timeRejection = await buildIcebergFromFields({
       directory: DIRECTORY,
       table: TABLE,
       snapshot,
       version: 1,
-      schema: { id: "int32", kind: "string" },
+      ...resolvedSchemaOf(FIELDS, runner.fieldIdsOf(TABLE)),
       partitions: [twoTimeTransforms],
       defaultSpecId: 0,
     }).catch((error: unknown) => error);

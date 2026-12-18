@@ -34,6 +34,7 @@ spec ID をパーティションのディレクトリ名に含める。
 
 - `partition-specs` に履歴全体を spec ID の昇順で書く
 - `default-spec-id` に現在の spec ID を書く
+- `source-id` は変換元のカラムの field ID である。時間 transform では `_ake_partition_start` の ID を使う。変換結果を識別する `field-id` は、カラムの ID とは別に採番する
 - `last-partition-id` には履歴のすべてのパーティションのフィールドの最大の field ID を書く。partition field ID はテーブル全体で一意であり、同じソースと transform のフィールドは履歴で先に使った ID を再利用し、新しいフィールドだけ最後の ID の次から採番する
 - partition spec のフィールド名は、ユーザーのカラム名ではなく field ID から作る `_ake_partition_<field-id>` である。Avro の識別子規則を満たさないカラム名 (非 ASCII やハイフンを含む名前) を manifest に書かないためである
 - 行を追加しない変更でも、次の commit で metadata.json を新しい spec の履歴に更新する

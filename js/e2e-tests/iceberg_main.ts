@@ -42,8 +42,16 @@ import {
   toIcebergCatalogRecord,
 } from "../src/iceberg/catalog.ts";
 import type { CatalogRecord, IcebergCatalog } from "../src/iceberg/catalog.ts";
-import { partitionSpecsOfMetadata, userFieldsOfMetadata } from "../src/iceberg/catalog_schema.ts";
-import { buildDeleteSnapshot } from "../src/iceberg/export.ts";
+import {
+  fieldIdsOfMetadata,
+  partitionSpecsOfMetadata,
+  userFieldsOfMetadata,
+} from "../src/iceberg/catalog_schema.ts";
+import {
+  buildDeleteSnapshot,
+  buildIcebergFromFields,
+  resolvedSchemaOf,
+} from "../src/iceberg/export.ts";
 import { destroyIcebergStorage } from "../src/iceberg/gc.ts";
 import {
   IcebergStore,
@@ -578,10 +586,10 @@ async function basicScenario(): Promise<Record<string, unknown>> {
     await store.commit();
 
     const snapshot = await store.snapshot();
-    const built = await buildIcebergTable({
+    const built = await buildIcebergFromFields({
       directory,
       table: BASIC_TABLE,
-      schema: BASIC_SCHEMA,
+      ...resolvedSchemaOf(fieldsOf(BASIC_SCHEMA), store.fieldIdsOf(BASIC_TABLE)),
       snapshot,
       version: 1,
     });
@@ -621,10 +629,10 @@ async function multiSegmentScenario(): Promise<Record<string, unknown>> {
     await store.commit();
 
     const snapshot = await store.snapshot();
-    const built = await buildIcebergTable({
+    const built = await buildIcebergFromFields({
       directory,
       table: BASIC_TABLE,
-      schema: BASIC_SCHEMA,
+      ...resolvedSchemaOf(fieldsOf(BASIC_SCHEMA), store.fieldIdsOf(BASIC_TABLE)),
       snapshot,
       version: 1,
     });
@@ -674,10 +682,10 @@ async function allTypesScenario(): Promise<Record<string, unknown>> {
     await store.commit();
 
     const snapshot = await store.snapshot();
-    const built = await buildIcebergTable({
+    const built = await buildIcebergFromFields({
       directory,
       table: TYPES_TABLE,
-      schema: TYPES_SCHEMA,
+      ...resolvedSchemaOf(fieldsOf(TYPES_SCHEMA), store.fieldIdsOf(TYPES_TABLE)),
       snapshot,
       version: 1,
     });
@@ -721,10 +729,10 @@ async function emptyTableScenario(): Promise<Record<string, unknown>> {
     await store.commit();
 
     const snapshot = await store.snapshot();
-    const built = await buildIcebergTable({
+    const built = await buildIcebergFromFields({
       directory,
       table: BASIC_TABLE,
-      schema: BASIC_SCHEMA,
+      ...resolvedSchemaOf(fieldsOf(BASIC_SCHEMA), store.fieldIdsOf(BASIC_TABLE)),
       snapshot,
       version: 1,
     });
@@ -755,17 +763,17 @@ async function multiTableScenario(): Promise<Record<string, unknown>> {
     await store.commit();
 
     const snapshot = await store.snapshot();
-    const builtEvents = await buildIcebergTable({
+    const builtEvents = await buildIcebergFromFields({
       directory,
       table: BASIC_TABLE,
-      schema: BASIC_SCHEMA,
+      ...resolvedSchemaOf(fieldsOf(BASIC_SCHEMA), store.fieldIdsOf(BASIC_TABLE)),
       snapshot,
       version: 1,
     });
-    const builtMetrics = await buildIcebergTable({
+    const builtMetrics = await buildIcebergFromFields({
       directory,
       table: METRICS_TABLE,
-      schema: METRICS_SCHEMA,
+      ...resolvedSchemaOf(fieldsOf(METRICS_SCHEMA), store.fieldIdsOf(METRICS_TABLE)),
       snapshot,
       version: 1,
     });
@@ -866,10 +874,10 @@ async function compactionWithoutLeaseScenario(): Promise<Record<string, unknown>
     await store.commit();
 
     const snapshotBefore = await store.snapshot();
-    const builtV1 = await buildIcebergTable({
+    const builtV1 = await buildIcebergFromFields({
       directory,
       table: BASIC_TABLE,
-      schema: BASIC_SCHEMA,
+      ...resolvedSchemaOf(fieldsOf(BASIC_SCHEMA), store.fieldIdsOf(BASIC_TABLE)),
       snapshot: snapshotBefore,
       version: 1,
     });
@@ -917,10 +925,10 @@ async function compactionWithoutLeaseScenario(): Promise<Record<string, unknown>
         v1Error = errorMessage(error);
       }
 
-      const builtV2 = await buildIcebergTable({
+      const builtV2 = await buildIcebergFromFields({
         directory,
         table: BASIC_TABLE,
-        schema: BASIC_SCHEMA,
+        ...resolvedSchemaOf(fieldsOf(BASIC_SCHEMA), store.fieldIdsOf(BASIC_TABLE)),
         snapshot: snapshotAfter,
         version: 2,
       });
@@ -988,10 +996,10 @@ async function compactionWithLeaseScenario(): Promise<Record<string, unknown>> {
     await store.commit();
 
     const snapshotBefore = await store.snapshot();
-    const builtV1 = await buildIcebergTable({
+    const builtV1 = await buildIcebergFromFields({
       directory,
       table: BASIC_TABLE,
-      schema: BASIC_SCHEMA,
+      ...resolvedSchemaOf(fieldsOf(BASIC_SCHEMA), store.fieldIdsOf(BASIC_TABLE)),
       snapshot: snapshotBefore,
       version: 1,
     });
@@ -1057,10 +1065,10 @@ async function compactionWithLeaseScenario(): Promise<Record<string, unknown>> {
       const afterSegments = snapshotAfter.segments.filter(
         (segment) => segment.table === BASIC_TABLE,
       ).length;
-      const builtV2 = await buildIcebergTable({
+      const builtV2 = await buildIcebergFromFields({
         directory,
         table: BASIC_TABLE,
-        schema: BASIC_SCHEMA,
+        ...resolvedSchemaOf(fieldsOf(BASIC_SCHEMA), store.fieldIdsOf(BASIC_TABLE)),
         snapshot: snapshotAfter,
         version: 2,
       });
@@ -1126,10 +1134,10 @@ async function crashAndGcScenario(): Promise<Record<string, unknown>> {
     table.append({ id: 3, value: 4, name: "gamma" });
     await store.commit();
     const snapshot1 = await store.snapshot();
-    const built1 = await buildIcebergTable({
+    const built1 = await buildIcebergFromFields({
       directory,
       table: BASIC_TABLE,
-      schema: BASIC_SCHEMA,
+      ...resolvedSchemaOf(fieldsOf(BASIC_SCHEMA), store.fieldIdsOf(BASIC_TABLE)),
       snapshot: snapshot1,
       version: 1,
     });
@@ -1162,7 +1170,7 @@ async function crashAndGcScenario(): Promise<Record<string, unknown>> {
       directory,
       table: BASIC_TABLE,
       schema: BASIC_SCHEMA,
-      snapshot,
+      snapshot: { ...snapshot, records: new Map([[BASIC_TABLE, record]]) },
       version: 1,
     });
     const filesByPath = new Map(built.dataFiles.map((file) => [file.path, file.file]));
@@ -1210,17 +1218,17 @@ async function virtualFsPrecedenceScenario(): Promise<Record<string, unknown>> {
     await store.commit();
 
     const snapshot = await store.snapshot();
-    const builtEvents = await buildIcebergTable({
+    const builtEvents = await buildIcebergFromFields({
       directory,
       table: BASIC_TABLE,
-      schema: BASIC_SCHEMA,
+      ...resolvedSchemaOf(fieldsOf(BASIC_SCHEMA), store.fieldIdsOf(BASIC_TABLE)),
       snapshot,
       version: 1,
     });
-    const builtOther = await buildIcebergTable({
+    const builtOther = await buildIcebergFromFields({
       directory,
       table: otherTable,
-      schema: BASIC_SCHEMA,
+      ...resolvedSchemaOf(fieldsOf(BASIC_SCHEMA), store.fieldIdsOf(otherTable)),
       snapshot,
       version: 1,
     });
@@ -1321,10 +1329,10 @@ async function largeEventsScenario(): Promise<Record<string, unknown>> {
     const snapshot = await store.snapshot();
     const segments = snapshot.segments.filter((segment) => segment.table === LARGE_TABLE).length;
     const buildStart = performance.now();
-    const built = await buildIcebergTable({
+    const built = await buildIcebergFromFields({
       directory,
       table: LARGE_TABLE,
-      schema: LARGE_SCHEMA,
+      ...resolvedSchemaOf(fieldsOf(LARGE_SCHEMA), store.fieldIdsOf(LARGE_TABLE)),
       snapshot,
       version: 1,
     });
@@ -1472,10 +1480,10 @@ async function formatGapsScenario(): Promise<Record<string, unknown>> {
     table.append({ id: 2, value: 2.5, name: "beta" });
     await store.commit();
     const snapshot = await store.snapshot();
-    const built = await buildIcebergTable({
+    const built = await buildIcebergFromFields({
       directory,
       table: BASIC_TABLE,
-      schema: BASIC_SCHEMA,
+      ...resolvedSchemaOf(fieldsOf(BASIC_SCHEMA), store.fieldIdsOf(BASIC_TABLE)),
       snapshot,
       version: 1,
     });
@@ -1588,10 +1596,10 @@ async function crashGcOpenScenario(): Promise<Record<string, unknown>> {
       table.append({ id: 3, value: 4, name: "gamma" });
       await store.commit();
       const snapshot = await store.snapshot();
-      const built = await buildIcebergTable({
+      const built = await buildIcebergFromFields({
         directory,
         table: BASIC_TABLE,
-        schema: BASIC_SCHEMA,
+        ...resolvedSchemaOf(fieldsOf(BASIC_SCHEMA), store.fieldIdsOf(BASIC_TABLE)),
         snapshot,
         version: 1,
       });
@@ -2624,6 +2632,7 @@ async function schemaEvolutionScenario(): Promise<Record<string, unknown>> {
       historySchemaIds: [],
     };
     let manifestCount = -1;
+    let fieldIds;
     try {
       const record = snapshot.records.get(BASIC_TABLE);
       if (record === undefined) {
@@ -2631,6 +2640,7 @@ async function schemaEvolutionScenario(): Promise<Record<string, unknown>> {
       }
       // カラムを追加した版の metadata は、前の版のスキーマも残す
       schemaSummary = schemasOfMetadata(record.metadataBytes);
+      fieldIds = fieldIdsOfMetadata(record.metadataBytes);
       const manifestEntries: unknown = JSON.parse(record.manifestsJson ?? "[]");
       if (!Array.isArray(manifestEntries)) {
         throw new TypeError("manifest entries are not an array");
@@ -2670,6 +2680,7 @@ async function schemaEvolutionScenario(): Promise<Record<string, unknown>> {
       streamedIds,
       versions: [initialVersion, regionVersion, levelVersion],
       manifestCount,
+      fieldIds,
       ...schemaSummary,
     };
   } finally {
@@ -6716,10 +6727,10 @@ async function publishShared(): Promise<Record<string, unknown>> {
     throw new Error("shared experiment is not open");
   }
   const snapshot = await shared.store.snapshot();
-  const built = await buildIcebergTable({
+  const built = await buildIcebergFromFields({
     directory: shared.directory,
     table: BASIC_TABLE,
-    schema: BASIC_SCHEMA,
+    ...resolvedSchemaOf(fieldsOf(BASIC_SCHEMA), shared.store.fieldIdsOf(BASIC_TABLE)),
     snapshot,
     version: 1,
   });
@@ -6752,7 +6763,7 @@ async function queryShared(): Promise<Record<string, unknown>> {
       directory: shared.directory,
       table: BASIC_TABLE,
       schema: BASIC_SCHEMA,
-      snapshot,
+      snapshot: { ...snapshot, records: new Map([[BASIC_TABLE, record]]) },
       version: record.version,
     });
     const filesByPath = new Map(built.dataFiles.map((file) => [file.path, file.file]));
@@ -7933,7 +7944,13 @@ async function registrationSyncScenario(directory: string): Promise<Record<strin
     // commit も flush もせずに、行をメインスレッドへ溜める
     synced.append({ id: 2, value: 2, name: "buffered" });
     // 別のタブが spec の履歴だけを増やして公開した状態にする。現在の spec は hour のまま
-    second.synchronizeTable(BASIC_TABLE, fieldsOf(BASIC_SCHEMA), [hour, identity], 0);
+    second.synchronizeTable(
+      BASIC_TABLE,
+      fieldsOf(BASIC_SCHEMA),
+      [hour, identity],
+      0,
+      first.fieldIdsOf(BASIC_TABLE),
+    );
     // 履歴を取り込んだ後に登録し直しても、Table は作り直されない
     const reregistered = await second.table(BASIC_TABLE, BASIC_SCHEMA, {
       partitions: [hour, identity],
@@ -7965,7 +7982,11 @@ async function registrationSyncScenario(directory: string): Promise<Record<strin
       partitions: [hour],
       defaultSpecId: 0,
     });
-    second.synchronizeTable("evolving", fieldsOf(EXTENDED_SCHEMA), [hour], 0);
+    const ids = first.fieldIdsOf("evolving");
+    second.synchronizeTable("evolving", fieldsOf(EXTENDED_SCHEMA), [hour], 0, ids);
+    if (JSON.stringify(second.fieldIdsOf("evolving")) !== JSON.stringify(ids)) {
+      throw new Error("別のタブで追加したカラムの field ID が一致しない");
+    }
     const extended = await second.table("evolving", EXTENDED_SCHEMA, {
       partitions: [hour],
       defaultSpecId: 0,
@@ -8153,7 +8174,7 @@ async function schemaExtensionRepeatedBeforeFirstCommitScenario(
         rows,
         droppedRows,
         // 公開した metadata.json のスキーマが、2 回の拡張をすべて含んでいることを確かめる
-        userFields: userFieldsOfMetadata(record.metadataBytes)?.map((field) => field.name) ?? [],
+        fieldIds: fieldIdsOfMetadata(record.metadataBytes),
         dataFiles: record.dataFiles.length,
       };
     } finally {

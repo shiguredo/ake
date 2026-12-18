@@ -26,6 +26,8 @@ export type ParquetColumnType =
 export interface ParquetColumnInfo {
   /** カラム名 */
   readonly name: string;
+  /** Parquet のスキーマに記録された field ID。記録のないカラムでは省略する */
+  readonly fieldId?: number;
   /** データ型 */
   readonly type: ParquetColumnType;
   /** NULL を許容するかどうか */
@@ -199,11 +201,8 @@ export function isUnsupportedParquetColumnError(error: unknown): error is Parque
   return error instanceof ParquetReadError && error.kind === "unsupportedColumn";
 }
 
-/** Footer だけを読む。ファイル全体をメモリに載せない */
-export async function readParquetFooter(
-  source: ParquetSource,
-  options: ReadParquetOptions = {},
-): Promise<ParquetFooter> {
+/** Footer のバイト列を、末尾のバイト数と Magic Bytes を含めて読む。push の変換にも使う */
+export async function readParquetTail(source: ParquetSource, options: ReadParquetOptions = {}) {
   const maxFooterBytes = normalizeLimit(
     options.maxFooterBytes,
     DEFAULT_MAX_FOOTER_BYTES,
@@ -214,7 +213,6 @@ export async function readParquetFooter(
     throw new ParquetReadError("invalid", `file is too short: size=${size}`);
   }
   options.signal?.throwIfAborted();
-  await ensurePackagedWasm();
 
   // Footer の前に、ファイルの先頭の Magic Bytes も確かめる
   const head = await readSourceRange(source, 0, 4, options.signal);
@@ -242,6 +240,16 @@ export async function readParquetFooter(
   }
   const footerStart = size - 8 - footerLength;
   const tail = await readSourceRange(source, footerStart, size, options.signal);
+  return { tail, size, maxFooterBytes };
+}
+
+/** Footer だけを読む。ファイル全体をメモリに載せない */
+export async function readParquetFooter(
+  source: ParquetSource,
+  options: ReadParquetOptions = {},
+): Promise<ParquetFooter> {
+  const { tail, size, maxFooterBytes } = await readParquetTail(source, options);
+  await ensurePackagedWasm();
   let json: string;
   try {
     json = callInitializedWasm(() => wasmParquetFooter(tail, BigInt(size), maxFooterBytes));
@@ -710,9 +718,16 @@ function parseFooterJson(text: string): ParquetFooter {
     if (!isRecord(columnValue)) {
       throw new ParquetReadError("invalid", "footer column is not an object");
     }
-    const { name } = columnValue;
+    const { name, fieldId } = columnValue;
     if (typeof name !== "string") {
       throw new ParquetReadError("invalid", "footer column name is not a string");
+    }
+    // Parquet には Iceberg の予約 ID を使う行リネージのカラムも含まれる。
+    if (
+      fieldId !== undefined &&
+      (typeof fieldId !== "number" || !Number.isInteger(fieldId) || fieldId <= 0)
+    ) {
+      throw new ParquetReadError("invalid", "invalid footer column field id");
     }
     const typeValue = columnValue["type"];
     if (typeof typeValue !== "string") {
@@ -724,6 +739,7 @@ function parseFooterJson(text: string): ParquetFooter {
     }
     columns.push({
       name,
+      ...(fieldId === undefined ? {} : { fieldId }),
       type: parseColumnType(typeValue),
       nullable,
       statistics: parseColumnStatistics(columnValue),

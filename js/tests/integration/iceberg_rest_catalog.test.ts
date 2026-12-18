@@ -6,21 +6,26 @@
 // 接続情報は環境変数で渡す。テーブルの metadata とデータは、同じジョブで
 // 起動した kikyo-local の S3 互換 API に置かれる。
 
-import { randomUUID } from "node:crypto";
-
 import { assert, test } from "vite-plus/test";
 
+import { buildIcebergTable, readParquetFooter } from "../../src/api/index.ts";
+import { buildIcebergFromFields } from "../../src/iceberg/export.ts";
 import { bearerAuth } from "../../src/remote/auth.ts";
 import {
-  IcebergRestCatalogClient,
-  IcebergRestCatalogError,
-} from "../../src/remote/iceberg_rest_catalog.ts";
+  assertSameTableShape,
+  remoteBindingOf,
+  snapshotWithRemoteIds,
+  tableShapeOf,
+} from "../../src/remote/field_ids.ts";
+import { IcebergRestCatalogClient } from "../../src/remote/iceberg_rest_catalog.ts";
+import { parseTableMetadataBytes } from "../../src/remote/iceberg_rest_types.ts";
 import type {
   Schema,
   TableMetadata,
   TableRequirement,
 } from "../../src/remote/iceberg_rest_types.ts";
-import { ensureBucket, environmentOf } from "./support.ts";
+import { at, DIRECTORY, snapshotWithAddedColumn, TABLE } from "../helpers/iceberg_records.ts";
+import { ensureBucket, environmentOf, restErrorOf } from "./support.ts";
 
 /** 結合テストで使うカタログの接続情報 */
 const CATALOG_URI = environmentOf("AKE_REMOTE_REST_URI");
@@ -48,7 +53,7 @@ async function connectCatalog(): Promise<IcebergRestCatalogClient> {
 
 /** テストごとに重ならない名前空間 */
 function uniqueNamespace(): readonly string[] {
-  return [`ake_integration_${randomUUID().replaceAll("-", "")}`];
+  return [`ake_integration_${crypto.randomUUID().replaceAll("-", "")}`];
 }
 
 /** 最初のスキーマ */
@@ -72,19 +77,6 @@ function extendedSchema(): Schema {
       { id: 3, name: "extra", required: false, type: "string" },
     ],
   };
-}
-
-/** 失敗した操作から IcebergRestCatalogError を取り出す */
-async function restErrorOf(operation: Promise<unknown>): Promise<IcebergRestCatalogError> {
-  try {
-    await operation;
-  } catch (error) {
-    if (error instanceof IcebergRestCatalogError) {
-      return error;
-    }
-    throw error;
-  }
-  throw new Error("REST catalog operation must fail");
 }
 
 /** 名前空間とテーブルを作り、読み込んだ metadata を返す */
@@ -125,14 +117,67 @@ test("カタログへ接続し、名前空間とテーブルを作成して読�
     properties: { owner: "ake" },
   });
   assert.isString(created.metadataLocation);
+  assert.equal(created.metadata.formatVersion, 3);
   assert.equal(created.metadata.schemas.length, 1);
-  assert.match(created.metadata.location, /\/events$/u);
+  // location を省略すると、カタログが決めた S3 の保存先が読み直した後も維持される。
+  assert.match(created.metadata.location, /^s3:\/\/[^/]+\/.*\/events$/u);
 
   const loaded = await catalog.loadTable(namespace, "events");
   assert.equal(loaded.metadata.tableUuid, created.metadata.tableUuid);
   assert.equal(loaded.metadata.location, created.metadata.location);
   assert.equal(loaded.metadata.schemas.length, 1);
   assert.equal(loaded.metadata.properties["owner"], "ake");
+});
+
+test("カラムを追加したテーブルを作り、カタログが確定した ID で Parquet と manifest を書ける", async () => {
+  const options = await snapshotWithAddedColumn();
+  try {
+    // 合成カラムの ID は 2 のまま、追加した label の ID は 3 になる。
+    const original = await buildIcebergTable(options);
+    const local = tableShapeOf(parseTableMetadataBytes(original.metadataBytes));
+    assert.deepEqual(
+      local.schema.fields.map((field) => field.id),
+      [1, 3, 2],
+    );
+
+    const catalog = await connectCatalog();
+    const namespace = uniqueNamespace();
+    await catalog.createNamespace(namespace, { owner: "ake" });
+    const created = await catalog.createTable(namespace, {
+      name: TABLE,
+      schema: local.schema,
+      partitionSpec: local.partitionSpec,
+    });
+    // 受け取った ID を保存するカタログと、列順で振り直すカタログの両方に対応する。
+    const { metadata } = await catalog.loadTable(namespace, TABLE);
+    assert.equal(metadata.formatVersion, 3);
+    const remote = tableShapeOf(metadata);
+    assertSameTableShape(remote, tableShapeOf(created.metadata));
+    assert.equal(at(remote.partitionSpec.fields, 0).sourceId, remote.partitionColumnId);
+    const binding = remoteBindingOf(local, remote);
+    const built = await buildIcebergFromFields({
+      directory: DIRECTORY,
+      table: TABLE,
+      schemaId: metadata.currentSchemaId,
+      fields: binding.fields,
+      partition: remote.partition,
+      partitionColumnId: binding.partitionColumnId,
+      partitionFieldIds: binding.partitionFieldIds,
+      snapshot: await snapshotWithRemoteIds(options.snapshot, binding.fieldIdMapping),
+    });
+    const ids = remote.schema.fields.map((field) => field.id);
+    const data = at(built.dataFiles, 0);
+    const footer = await readParquetFooter(data.file);
+    assert.deepEqual(
+      footer.columns.map((column) => column.fieldId),
+      ids,
+    );
+    assert.isDefined(data.statistics);
+    assert.deepEqual([...data.statistics.valueCounts.keys()], ids.slice(0, -1));
+    assertSameTableShape(remote, tableShapeOf(parseTableMetadataBytes(built.metadataBytes)));
+  } finally {
+    await options.snapshot.close();
+  }
 });
 
 test("requirements と updates を送ってプロパティとスキーマを更新できる", async () => {

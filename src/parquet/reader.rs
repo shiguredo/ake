@@ -1857,3 +1857,145 @@ mod row_lineage_tests {
         assert_eq!(read.columns().len(), 3);
     }
 }
+
+#[cfg(test)]
+mod rewrite_tests {
+    use super::{ParquetReader, read_footer};
+    use crate::parquet::column::{Column, ColumnBatch};
+    use crate::parquet::encoder::{EncoderOptions, ParquetEncoder};
+    use crate::parquet::schema::{DataType, Field, Schema};
+    use crate::parquet::{format, rewrite_footer_field_ids};
+    use crate::row_lineage;
+    use alloc::string::ToString;
+    use alloc::vec;
+
+    /// Footer の field ID を書き換えても、データ本体と統計情報は変わらず読める。
+    #[test]
+    fn rewrite_field_ids_updates_footer_without_moving_data() {
+        let [row_id, last_updated] = row_lineage::fields();
+        let schema = Schema::new(vec![
+            Field::new("id", DataType::Int64).with_field_id(1),
+            Field::new("label", DataType::String).with_field_id(2),
+            Field::new("_ake_partition_start", DataType::Timestamp).with_field_id(1_000_000),
+            row_id,
+            last_updated,
+        ])
+        .expect("スキーマは正しい");
+        let mut encoder = ParquetEncoder::new(schema, EncoderOptions::default());
+        let batch = ColumnBatch::new(vec![
+            Column::int64(vec![7]),
+            Column::string(vec!["seven".to_string()]),
+            Column::timestamp(vec![123]),
+            Column::int64(vec![0])
+                .with_validity(vec![true])
+                .expect("行 ID の配列長が一致する"),
+            Column::int64(vec![1])
+                .with_validity(vec![true])
+                .expect("更新番号の配列長が一致する"),
+        ])
+        .expect("バッチは正しい");
+        encoder.append_batch(&batch).expect("追加できる");
+        encoder.finish().expect("終了できる");
+        let mut bytes = encoder.drain();
+
+        let footer_length = u32::from_le_bytes(
+            bytes[bytes.len() - 8..bytes.len() - 4]
+                .try_into()
+                .expect("Footer の長さは 4 バイトである"),
+        ) as usize;
+        let metadata_start = bytes.len() - 8 - footer_length;
+        // 旧版で作られたファイルを想定し、変換時の実装名で created_by が上書きされないか確かめる。
+        let end = bytes.len() - 8;
+        let metadata = &mut bytes[metadata_start..end];
+        let creator = metadata
+            .windows(12)
+            .position(|window| window == b"ake version ")
+            .expect("作成元がある");
+        metadata[creator..creator + 3].copy_from_slice(b"old");
+        // 先頭 2 列は ID を交換する。末尾追加前のファイルには対応表の 3 列目がない。
+        let local = [1, 2, 1_000_001, 1_000_000];
+        let remote = [2, 1, 42, 30];
+        let new_metadata = rewrite_footer_field_ids(metadata, &local, &remote)
+            .expect("Footer の field ID を書き換えられる");
+        assert!(new_metadata.len() < metadata.len());
+        assert_eq!(
+            rewrite_footer_field_ids(&new_metadata, &remote, &local).expect("元の ID に戻せる"),
+            metadata,
+            "ID 以外のフィールドはバイト単位で一致する"
+        );
+        let mut rewritten = bytes[..metadata_start].to_vec();
+        rewritten.extend_from_slice(&new_metadata);
+        rewritten.extend_from_slice(&(new_metadata.len() as u32).to_le_bytes());
+        rewritten.extend_from_slice(&format::MAGIC);
+
+        let footer =
+            read_footer(&rewritten, rewritten.len() as u64, rewritten.len()).expect("読める");
+        let fields = footer.schema().fields();
+        assert_eq!(fields[0].field_id(), Some(2));
+        assert_eq!(fields[1].field_id(), Some(1));
+        assert_eq!(fields[2].field_id(), Some(30));
+        // 物理ファイルにだけある行リネージ用の予約列は対応表に含めず、ID も変えない。
+        assert_eq!(fields[3].field_id(), Some(row_lineage::ROW_ID_FIELD_ID));
+        assert_eq!(
+            fields[4].field_id(),
+            Some(row_lineage::LAST_UPDATED_SEQUENCE_NUMBER_FIELD_ID)
+        );
+        // 行数と統計情報は変わらない
+        assert_eq!(footer.num_rows(), 1);
+        assert_eq!(
+            footer.column_statistics()[0].min_value(),
+            Some(7i64.to_le_bytes().as_slice())
+        );
+        // 変更後の ID と並び順が違っても、データ本体をそのまま読める。
+        let reader = ParquetReader::new(&rewritten).expect("Parquet を読める");
+        let read = reader.read_row_group(0, 10).expect("行グループを読める");
+        assert_eq!(read, batch);
+    }
+
+    /// 汎用の Parquet では ID のない列をそのまま書き、列位置で ID を補わない。
+    #[test]
+    fn omitted_field_ids_do_not_collide_with_explicit_ids() {
+        // 2 列目を列位置で採番すると、先頭の列に指定した ID と衝突する。
+        // 通常の列と、グループとして書く VARIANT の両方で未指定のままにする。
+        let schema = Schema::new(vec![
+            Field::new("id", DataType::Int64).with_field_id(2),
+            Field::nullable("label", DataType::String),
+            Field::new("payload", DataType::Variant),
+        ])
+        .expect("スキーマは正しい");
+        let mut encoder = ParquetEncoder::new(schema.clone(), EncoderOptions::default());
+        encoder.finish().expect("空のファイルも書ける");
+        let bytes = encoder.drain();
+        let footer = read_footer(&bytes, bytes.len() as u64, bytes.len()).expect("Footer を読める");
+        assert_eq!(footer.schema().fields(), schema.fields());
+    }
+
+    /// 実ファイルに現れない列も含め、対応表全体で正の一意な ID が必要である。
+    #[test]
+    fn rewrite_rejects_invalid_mappings() {
+        let schema = Schema::new(vec![Field::new("id", DataType::Int64).with_field_id(1)])
+            .expect("スキーマは正しい");
+        let mut encoder = ParquetEncoder::new(schema, EncoderOptions::default());
+        encoder.finish().expect("空のファイルも書ける");
+        let bytes = encoder.drain();
+        // 行のないファイルでは先頭の Magic Bytes の直後が Footer になる。
+        let metadata = &bytes[4..bytes.len() - 8];
+        assert!(rewrite_footer_field_ids(metadata, &[1], &[7]).is_ok());
+        for (local, remote) in [
+            (vec![], vec![]),
+            (vec![1], vec![7, 8]),
+            (vec![1, 1], vec![7, 8]),
+            (vec![1, 2], vec![7, 7]),
+            (vec![1, 0], vec![7, 8]),
+            (vec![1], vec![-1]),
+            (vec![1], vec![2_147_483_448]),
+            (vec![1, row_lineage::ROW_ID_FIELD_ID], vec![7, 8]),
+            (vec![2], vec![7]),
+        ] {
+            assert!(
+                rewrite_footer_field_ids(metadata, &local, &remote).is_err(),
+                "不正な対応表を拒否する: {local:?} → {remote:?}"
+            );
+        }
+    }
+}

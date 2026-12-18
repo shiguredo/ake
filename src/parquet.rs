@@ -65,6 +65,8 @@
 //! # Ok::<(), ake::parquet::error::Error>(())
 //! ```
 
+use alloc::vec::Vec;
+
 pub mod column;
 pub mod compression;
 mod dictionary;
@@ -79,3 +81,18 @@ mod statistics;
 mod thrift;
 pub mod variant;
 mod varint;
+
+/// Parquet の Footer メタデータに書かれた field ID を変換する。
+///
+/// `metadata` は Ake が書いた Footer のメタデータだけを含む。返したメタデータの後ろに
+/// 新しいバイト数と Magic Bytes を付けて元の Footer と置き換える。ページは移動しない。
+///
+/// `from_ids` と `to_ids` は同じ長さの正の一意な非予約 ID 列とする。列の追加前に書いた
+/// ファイルにはない ID を含んでもよい。行リネージの予約列以外はすべて変換先が必要である。
+pub fn rewrite_footer_field_ids(
+    metadata: &[u8],
+    from_ids: &[i32],
+    to_ids: &[i32],
+) -> Result<Vec<u8>, error::Error> {
+    format::rewrite_field_ids(metadata, from_ids, to_ids)
+}

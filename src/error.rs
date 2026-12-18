@@ -51,6 +51,11 @@ pub enum Error {
         /// 変更しようとしたテーブルの名前。
         name: String,
     },
+    /// スキーマの field ID が Iceberg の field ID として正しくない。
+    InvalidSchema {
+        /// 拒否した理由。
+        reason: String,
+    },
     /// 起動時の復旧が完了していない、または復旧に失敗している。
     NotReady,
     /// コンパクションが進行中であるため、セグメントを一覧から外せない。
@@ -250,6 +255,7 @@ impl core::fmt::Display for Error {
             Error::SchemaChangeNotAppendOnly { name } => {
                 write!(f, "schema change must only append columns: name={name:?}")
             }
+            Error::InvalidSchema { reason } => write!(f, "invalid schema: {reason}"),
             Error::NotReady => write!(f, "engine is not ready"),
             Error::CompactionInProgress => write!(f, "compaction is in progress"),
             Error::MonotonicTimeWentBackwards { last_ms, now_ms } => write!(

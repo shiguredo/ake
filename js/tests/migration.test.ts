@@ -4,7 +4,7 @@ import { assert, test } from "vite-plus/test";
 
 import { toIcebergCatalogRecord } from "../src/iceberg/catalog.ts";
 import { shreddedColumnsOf } from "../src/iceberg/catalog_schema.ts";
-import { buildIcebergJsonTable } from "../src/iceberg/export.ts";
+import { buildIcebergFromFields, fieldsForJson, resolvedSchemaOf } from "../src/iceberg/export.ts";
 import { buildEncryptedCopyRecord } from "../src/iceberg/migration.ts";
 import { deletionVectorPathOf } from "../src/iceberg/paths.ts";
 import { buildPuffinDeletionVectors } from "../src/iceberg/puffin.ts";
@@ -117,11 +117,12 @@ test("移行後も JSON テーブルの Shredding の設定を復元できる", 
     assert.equal(runner.appendJson("logs", [JSON.stringify({ id: 123 })], 0).status, "ok");
     await runner.commit();
     const snapshot = snapshotOf(runner.segments(), storage);
+    const schema = resolvedSchemaOf(fieldsForJson(jsonSchema), runner.fieldIdsOf("logs"));
     const source = toIcebergCatalogRecord(
-      await buildIcebergJsonTable({
+      await buildIcebergFromFields({
         directory: "original",
         table: "logs",
-        jsonSchema,
+        ...schema,
         properties: { "ake.shredded-columns": "id" },
         snapshot,
       }),

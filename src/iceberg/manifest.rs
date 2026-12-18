@@ -2327,7 +2327,7 @@ mod tests {
         .expect("UTF-8 である");
         assert_eq!(
             partition_spec,
-            r#"[{"source-id":1000000,"field-id":1000,"name":"_ake_partition_1000","transform":"hour"},{"source-id":2,"field-id":1001,"name":"_ake_partition_1001","transform":"identity"}]"#
+            r#"[{"source-id":3,"field-id":1000,"name":"_ake_partition_1000","transform":"hour"},{"source-id":2,"field-id":1001,"name":"_ake_partition_1001","transform":"identity"}]"#
         );
         // Avro スキーマの partition は、2 つのフィールドを持つ record になる。時間 transform の
         // フィールドは int、Int64 の identity transform のフィールドは union [null, long] である
