@@ -1,13 +1,13 @@
 # Ake のリモート結合テストで使う kikyo-local と Apache Polaris を起動する。
 #
-# kikyo-local は S3 互換 API と S3 Tables、Iceberg REST Catalog を提供する。
+# kikyo-local は S3 互換 API と S3 Tables の管理 API、Iceberg REST API を提供する。
 # Polaris は kikyo-local の S3 をストレージに使う Iceberg REST Catalog を提供する。
 # カタログの作成とトークンの取得は結合テストの準備時に行う。
 
 services:
   kikyo-local:
     # GHCR の latest は手動更新のため、検証したイメージの digest を固定する
-    image: ghcr.io/shiguredo/kikyo-local@sha256:2f77c63bf96efd7ca5b93db01de430611f7474b083e51095bd7291e25dc61112
+    image: ghcr.io/shiguredo/kikyo-local@sha256:b98a93b891ee620432b08b331082243c7ff31e0cae47566675999a44266a9063
     ports:
       # テストはホストから 127.0.0.1 で接続する
       - "127.0.0.1:9000:9000"
@@ -17,8 +17,6 @@ services:
       KIKYO_LOCAL_ACCESS_KEY: admin
       KIKYO_LOCAL_SECRET_KEY: admin
       KIKYO_LOCAL_DATA_DIR: /data
-      # kikyo-local 自身の Iceberg REST Catalog と S3 Tables を既存のテストで使う
-      KIKYO_LOCAL_ICEBERG_WAREHOUSE: warehouse
 
   polaris:
     # Apache Polaris 1.9.1 のイメージを digest で固定する

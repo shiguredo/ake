@@ -8,14 +8,12 @@
 
 import { Store } from "../src/index.ts";
 import type { StorePushOptions, StorePushResult } from "../src/index.ts";
-import { bearerAuth, sigV4Auth } from "../src/remote/auth.ts";
-import {
-  IcebergRestCatalogClient,
-  IcebergRestCatalogError,
-} from "../src/remote/iceberg_rest_catalog.ts";
+import { IcebergRestCatalogClient } from "../src/remote/iceberg_rest_catalog.ts";
 import type { TableMetadata, TableRequirement } from "../src/remote/iceberg_rest_types.ts";
 import { S3ObjectClient } from "../src/remote/s3.ts";
-import type { BrowserPushConfig, RemoteAkeTestApi } from "./remote_api.ts";
+import { catalogOptions } from "../tests/integration/catalog.ts";
+import { createS3TablesBucket } from "../tests/integration/support.ts";
+import type { BrowserPushConfig, BrowserS3Config, RemoteAkeTestApi } from "./remote_api.ts";
 
 /** カタログの現在の状態に合わせた更新の前提条件を返す */
 function requirementsOf(metadata: TableMetadata): readonly TableRequirement[] {
@@ -27,22 +25,10 @@ function requirementsOf(metadata: TableMetadata): readonly TableRequirement[] {
   ];
 }
 
-/** CreateTableBucket の応答から ARN を取り出す */
-function bucketArnOf(text: string): string {
-  let value: unknown;
-  try {
-    value = JSON.parse(text);
-  } catch {
-    throw new Error(`S3 Tables bucket response is not JSON: body=${text}`);
-  }
-  if (typeof value !== "object" || value === null || Array.isArray(value)) {
-    throw new Error(`S3 Tables bucket response is not an object: body=${text}`);
-  }
-  const { arn } = value as { readonly arn?: unknown };
-  if (typeof arn !== "string") {
-    throw new TypeError(`S3 Tables bucket response has no ARN: body=${text}`);
-  }
-  return arn;
+/** S3 クライアントと Store.push で同じ接続情報を使う */
+function storageOptions(config: BrowserS3Config) {
+  const { endpoint, region, accessKeyId, secretAccessKey } = config;
+  return { endpoint, region, credentials: { accessKeyId, secretAccessKey } };
 }
 
 /** ストアを開き直した後も同じ接続先に push する */
@@ -52,32 +38,14 @@ function pushOptions(config: BrowserPushConfig): StorePushOptions {
     namespace: config.namespace,
     remoteTable: config.remoteTable,
     ...(config.storePath === undefined ? {} : { storePath: config.storePath }),
-    catalog: {
-      uri: config.catalogUri,
-      warehouse: config.warehouse,
-      auth: bearerAuth(config.token),
-    },
-    storage: {
-      endpoint: config.storageEndpoint,
-      region: config.region,
-      credentials: {
-        accessKeyId: config.accessKeyId,
-        secretAccessKey: config.secretAccessKey,
-      },
-    },
+    catalog: catalogOptions(config.catalog),
+    storage: storageOptions(config.storage),
   };
 }
 
 const api: RemoteAkeTestApi = {
   async s3PutAndHead(config, uri, text) {
-    const store = new S3ObjectClient({
-      endpoint: config.endpoint,
-      region: config.region,
-      credentials: {
-        accessKeyId: config.accessKeyId,
-        secretAccessKey: config.secretAccessKey,
-      },
-    });
+    const store = new S3ObjectClient(storageOptions(config));
     const bytes = new TextEncoder().encode(text);
     const blobUri = `${uri}.blob`;
     await store.put(uri, bytes, { contentType: "application/octet-stream" });
@@ -91,11 +59,7 @@ const api: RemoteAkeTestApi = {
   },
 
   async restRoundTrip(config) {
-    const catalog = await IcebergRestCatalogClient.connect({
-      uri: config.uri,
-      warehouse: config.warehouse,
-      auth: bearerAuth(config.token),
-    });
+    const catalog = await IcebergRestCatalogClient.connect(catalogOptions(config.catalog));
     const namespaceExisted = await catalog.namespaceExists(config.namespace);
     await catalog.createNamespace(config.namespace, { owner: "ake" });
     const namespaceExistsAfter = await catalog.namespaceExists(config.namespace);
@@ -126,11 +90,7 @@ const api: RemoteAkeTestApi = {
   },
 
   async restUpdateExisting(config) {
-    const catalog = await IcebergRestCatalogClient.connect({
-      uri: config.uri,
-      warehouse: config.warehouse,
-      auth: bearerAuth(config.token),
-    });
+    const catalog = await IcebergRestCatalogClient.connect(catalogOptions(config.catalog));
     const loaded = await catalog.loadTable(config.namespace, config.table);
     const updateOptions =
       config.idempotencyKey === undefined ? {} : { idempotencyKey: config.idempotencyKey };
@@ -155,50 +115,26 @@ const api: RemoteAkeTestApi = {
   },
 
   async s3TablesCreate(config) {
-    const auth = sigV4Auth({
-      region: config.region,
-      service: "s3tables",
-      credentials: {
-        accessKeyId: config.accessKeyId,
-        secretAccessKey: config.secretAccessKey,
+    const bucketArn = await createS3TablesBucket(config, config.bucket);
+    const catalog = await IcebergRestCatalogClient.connect(
+      catalogOptions({
+        type: "s3tables",
+        uri: config.restUri,
+        warehouse: bucketArn,
+        region: config.region,
+        credentials: { accessKeyId: config.accessKeyId, secretAccessKey: config.secretAccessKey },
+      }),
+    );
+    await catalog.createNamespace(config.namespace, { owner: "ake" });
+    await catalog.createTable(config.namespace, {
+      name: config.table,
+      schema: {
+        type: "struct",
+        fields: [{ id: 1, name: "id", required: true, type: "long" }],
       },
     });
-    const managementUrl = `${config.managementEndpoint.replace(/\/+$/u, "")}/buckets`;
-    const headers = { "content-type": "application/json" };
-    const body = JSON.stringify({ name: config.bucket });
-    const signed = await auth.authorize({ method: "PUT", url: managementUrl, headers, body });
-    const response = await fetch(managementUrl, {
-      method: "PUT",
-      headers: { ...headers, ...signed },
-      body,
-    });
-    const text = await response.text();
-    if (!response.ok) {
-      throw new Error(`S3 Tables bucket creation failed: status=${response.status}, body=${text}`);
-    }
-    const bucketArn = bucketArnOf(text);
-    const catalog = await IcebergRestCatalogClient.connect({
-      uri: config.restUri,
-      warehouse: bucketArn,
-      auth,
-    });
-    await catalog.createNamespace(config.namespace, { owner: "ake" });
-    // kikyo-local の S3 Tables は v2 が上限である。CORS や署名の失敗と区別する。
-    try {
-      await catalog.createTable(config.namespace, {
-        name: config.table,
-        schema: {
-          type: "struct",
-          fields: [{ id: 1, name: "id", required: true, type: "long" }],
-        },
-      });
-    } catch (error) {
-      if (error instanceof IcebergRestCatalogError) {
-        return { bucketArn, status: error.status, message: error.message };
-      }
-      throw error;
-    }
-    throw new Error("S3 Tables unexpectedly accepted the v3 table");
+    const loaded = await catalog.loadTable(config.namespace, config.table);
+    return { bucketArn, formatVersion: loaded.metadata.formatVersion };
   },
 
   async pushUnchangedTable(config) {

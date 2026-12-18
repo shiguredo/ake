@@ -219,17 +219,11 @@ Browser Data Lake Ake は鍵を保存しないため、次に開くときも同�
 
 詳しくは [API リファレンス](docs/API.md#parquet-の暗号化) を参照してください。
 
-### リモートへ push する
+### リモートへの push
 
-`Store.push()` で、ブラウザに保存したデータをリモートの Iceberg テーブルに追記します。主な送信先として [Amazon S3 Tables](https://docs.aws.amazon.com/AmazonS3/latest/userguide/s3-tables-tables.html) を想定しています。[Apache Polaris](https://polaris.apache.org/) は将来の対応候補です。
+ブラウザに保存したデータをリモートの Iceberg テーブルに追記できます。初回はすべての行を送り、2 回目からは前回の push 以降に追加した行だけを送ります。
 
-初回は対象テーブルの全データを送り、2 回目以降は前回の push 後に増えたデータファイルだけを送ります。別のクライアントがリモートに追加した行も残ります。
-
-暗号化したストアからは push できません。前回の push 後にコンパクションなどでローカルのデータファイルが置き換わった場合も、次の push は失敗します。
-
-Amazon S3 Tables では、テーブルの作成時に保存先が自動で決まるため、`storePath` は省略します。`Store.push()` はカタログが返した保存先にファイルを書き込みます。
-
-以下は [Amazon S3 Tables の Iceberg REST エンドポイント](https://docs.aws.amazon.com/AmazonS3/latest/userguide/s3-tables-integrating-open-source.html) を使う設定例です。`tableBucketArn` にはテーブルバケットの ARN を、`credentials` にはアプリケーションが取得した AWS の一時認証情報を指定します。AWS 上でのテーブル作成とデータの push はまだ検証していません。
+次の例では、`rtc_stats` テーブルに追加した行を保存してから、[Amazon S3 Tables](https://docs.aws.amazon.com/AmazonS3/latest/userguide/s3-tables-tables.html) に送ります。初回の push で送信先にテーブルがなければ、同じ名前で作成します。
 
 ```typescript
 import { sigV4Auth } from "@shiguredo/ake";
@@ -237,10 +231,12 @@ import { sigV4Auth } from "@shiguredo/ake";
 const region = "ap-northeast-1";
 
 await store.commit();
-const result = await store.push({
-  table: "events",
-  namespace: ["sales"],
-  remoteTable: "events",
+
+// tableBucketArn はテーブルバケットの ARN、credentials は AWS の一時認証情報
+await store.push({
+  table: "rtc_stats",
+  namespace: ["webrtc"],
+  remoteTable: "rtc_stats",
   catalog: {
     uri: `https://s3tables.${region}.amazonaws.com/iceberg`,
     warehouse: tableBucketArn,
@@ -255,41 +251,30 @@ const result = await store.push({
 });
 ```
 
-<details>
-<summary>S3 互換ストレージと Iceberg REST Catalog を組み合わせて push する例</summary>
-
-保存先を自分で決める場合は、`storePath` を指定します。この例では、テーブルを `s3://warehouse/sales/tables/events` に作成します。
+[Apache Polaris](https://polaris.apache.org/) と S3 互換ストレージを使う場合は、`warehouse` にカタログ名を指定します。
 
 ```typescript
 import { bearerAuth } from "@shiguredo/ake";
 
 await store.commit();
-const result = await store.push({
-  table: "events",
-  namespace: ["sales"],
-  remoteTable: "events",
-  storePath: "s3://warehouse/sales",
+
+// token は Apache Polaris のアクセストークン、credentials は S3 互換ストレージの認証情報
+await store.push({
+  table: "rtc_stats",
+  namespace: ["webrtc"],
+  remoteTable: "rtc_stats",
   catalog: {
-    uri: "https://catalog.example.com",
-    warehouse: "s3://warehouse/",
-    auth: bearerAuth("<TOKEN>"),
+    uri: "https://polaris.example.com/api/catalog",
+    warehouse: "ake",
+    auth: bearerAuth(token),
   },
-  storage: {
-    endpoint: "https://s3.example.com",
-    region: "us-east-1",
-    credentials: {
-      accessKeyId: "<ACCESS_KEY_ID>",
-      secretAccessKey: "<SECRET_ACCESS_KEY>",
-    },
-  },
+  storage: { endpoint: "https://s3.example.com", region: "us-east-1", credentials },
 });
 ```
 
-ブラウザからファイルを読み書きするため、S3 互換ストレージの CORS では `GET`、`PUT`、`HEAD` と認証ヘッダーを許可してください。
+暗号化したストアからは push できません。前回の push 後にコンパクションなどで送信済みのファイルが置き換わった場合も、次の push は失敗します。
 
-</details>
-
-設定項目と制約の詳細は [API リファレンス](docs/API.md#リモートへの-push) を参照してください。
+詳しくは [API リファレンス](docs/API.md#リモートへの-push) を参照してください。
 
 ## DuckDB-Wasm の Iceberg 拡張を利用する
 

@@ -134,11 +134,9 @@ jobs:
       AKE_REMOTE_S3_BUCKET: warehouse
       AKE_REMOTE_S3_ACCESS_KEY_ID: admin
       AKE_REMOTE_S3_SECRET_ACCESS_KEY: admin
-      AKE_REMOTE_REST_URI: http://127.0.0.1:9000/iceberg
-      AKE_REMOTE_REST_WAREHOUSE: s3://warehouse/
-      AKE_REMOTE_REST_TOKEN: admin
+      AKE_REMOTE_CATALOG: s3tables
+      AKE_REMOTE_REST_URI: http://127.0.0.1:9000/s3tables/iceberg
       AKE_REMOTE_S3TABLES_ENDPOINT: http://127.0.0.1:9000/s3tables
-      AKE_REMOTE_S3TABLES_REST_URI: http://127.0.0.1:9000/s3tables/iceberg
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Rust のツールチェーンを用意する
@@ -149,13 +147,11 @@ jobs:
           node-version: "24"
           cache: true
       - uses: ./.github/actions/setup-wasm-bindgen
-      # ブラウザの結合テストは Store を使うため、Wasm を先にビルドする
+      # 結合テストでは Wasm で Parquet と manifest を生成する
       - name: Wasm をビルドする
         run: vp run build
-      # kikyo-local と Apache Polaris を起動する。kikyo-local は S3 互換 API と
-      # Iceberg REST Catalog API、S3 Tables を提供し、Polaris は kikyo-local を
-      # ストレージに使う Iceberg REST Catalog を提供する。イメージは
-      # docker-compose.yml で digest を固定している
+      # S3 Tables と Apache Polaris のどちらでも、kikyo-local の S3 互換 API で
+      # データファイルと manifest を読み書きする。イメージは digest で固定している
       - name: 実サービスを起動する
         run: |
           docker compose -f docker-compose.yml up --detach
@@ -177,7 +173,7 @@ jobs:
           token="$(node tests/integration/polaris_setup.ts)"
           echo "::add-mask::${token}"
           echo "token=${token}" >> "${GITHUB_OUTPUT}"
-      - name: 結合テストを実行する
+      - name: S3 と S3 Tables に対する結合テストを実行する
         run: vp test run --config vitest.integration.config.ts tests/integration/s3.test.ts tests/integration/iceberg_rest_catalog.test.ts tests/integration/s3tables.test.ts
       - name: Playwright のブラウザを用意する
         run: vp exec playwright install --with-deps chromium webkit
@@ -195,19 +191,21 @@ jobs:
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
           "$HOME/.local/bin/duckdb" --version
           "$HOME/.local/bin/duckdb" -bail -c "INSTALL httpfs; INSTALL iceberg;"
-      - name: ブラウザの結合テストを実行する
+      - name: S3 Tables に対するブラウザの結合テストを実行する
         run: vp exec playwright test --config playwright.remote.config.ts
       # Apache Polaris は createTable で schema と partition spec の field ID を
       # 採番し直す。Ake はリモートの field ID を正本として manifest と Parquet の
-      # field ID を変換するため、ブラウザの結合テスト全体を Polaris に対しても実行する
+      # field ID を変換するため、Polaris でも push と DuckDB での読み戻しを確認する
       - name: Polaris に対する結合テストを実行する
         env:
+          AKE_REMOTE_CATALOG: polaris
           AKE_REMOTE_REST_URI: http://127.0.0.1:8181/api/catalog
           AKE_REMOTE_REST_WAREHOUSE: ake
           AKE_REMOTE_REST_TOKEN: ${{ steps.polaris.outputs.token }}
         run: vp test run --config vitest.integration.config.ts tests/integration/iceberg_rest_catalog.test.ts
       - name: Polaris に対するブラウザの結合テストを実行する
         env:
+          AKE_REMOTE_CATALOG: polaris
           AKE_REMOTE_REST_URI: http://127.0.0.1:8181/api/catalog
           AKE_REMOTE_REST_WAREHOUSE: ake
           AKE_REMOTE_REST_TOKEN: ${{ steps.polaris.outputs.token }}
