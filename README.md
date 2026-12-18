@@ -251,14 +251,15 @@ await store.push({
 });
 ```
 
-[Apache Polaris](https://polaris.apache.org/) と S3 互換ストレージを使う場合は、`warehouse` にカタログ名を指定します。
+[Apache Polaris](https://polaris.apache.org/) を使う場合は、`warehouse` にカタログ名を指定します。データの保存先には S3 または S3 API 互換オブジェクトストレージを使えます。
 
 ```typescript
 import { bearerAuth } from "@shiguredo/ake";
 
 await store.commit();
 
-// token は Apache Polaris のアクセストークン、credentials は S3 互換ストレージの認証情報
+// token は Apache Polaris のアクセストークン
+// credentials は S3 または S3 API 互換オブジェクトストレージの認証情報
 await store.push({
   table: "rtc_stats",
   namespace: ["webrtc"],
