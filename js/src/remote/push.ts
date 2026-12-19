@@ -36,7 +36,7 @@ import { readManifestList } from "./manifest_list.ts";
 import type { RemoteManifestListEntry } from "./manifest_list.ts";
 import { PushStateInitializationRequiredError } from "./push_errors.ts";
 import { IndexedDbPushStateStore, lastPushStatus, pendingCommitStatus } from "./push_state.ts";
-import type { CompletedPush, PendingPush, PushState } from "./push_state.ts";
+import type { CompletedPush, PendingPush, PushBinding, PushState } from "./push_state.ts";
 import type { S3ObjectClient } from "./s3.ts";
 import { uuidV7 } from "./uuid.ts";
 
@@ -422,6 +422,32 @@ export function isDefinitiveCommitRejection(error: unknown): boolean {
 }
 
 /**
+ * リモートの metadata とローカルのテーブルの対応を、公開できるエラー型にそろえて返す
+ *
+ * 形状や ID の対応が合わない場合は `SchemaMismatchError` にする。プロトコルの未対応や
+ * 保存済みの状態の不一致は、それぞれの公開エラー型のまま伝える。
+ */
+function remoteBindingForPush(
+  table: string,
+  local: TableShape,
+  metadata: TableMetadata,
+  binding?: PushBinding,
+): ReturnType<typeof remoteBindingOf> {
+  try {
+    return remoteBindingOf(local, tableShapeOf(metadata), binding);
+  } catch (error) {
+    if (
+      error instanceof SchemaMismatchError ||
+      error instanceof IcebergRestProtocolError ||
+      error instanceof PushStateInitializationRequiredError
+    ) {
+      throw error;
+    }
+    throw new SchemaMismatchError(table, error instanceof Error ? error.message : String(error));
+  }
+}
+
+/**
  * 初送と再送で同じ経路を使う
  *
  * 応答を確認するまでは pending を残す。ただし、カタログが要求自体を拒否したと確定できる
@@ -455,20 +481,7 @@ async function commitPendingPush(
       }
       throw error;
     }
-    try {
-      remoteBindingOf(local, tableShapeOf(committed.metadata), state.binding);
-    } catch (error) {
-      if (
-        error instanceof IcebergRestProtocolError ||
-        error instanceof PushStateInitializationRequiredError
-      ) {
-        throw error;
-      }
-      throw new SchemaMismatchError(
-        target.table,
-        error instanceof Error ? error.message : String(error),
-      );
-    }
+    remoteBindingForPush(target.table, local, committed.metadata, state.binding);
     assertCommitResponse(committed.metadata, pending.request.updates[0].snapshot);
   }
   const completed: CompletedPush = {
@@ -512,24 +525,8 @@ async function pushTableAttempt(
     attempt.created = true;
   }
   const remoteMetadata = loaded.result.metadata;
-  let remote: TableShape;
-  let binding: ReturnType<typeof remoteBindingOf>;
-  try {
-    remote = tableShapeOf(remoteMetadata);
-    binding = remoteBindingOf(local, remote, saved?.binding);
-  } catch (error) {
-    if (
-      error instanceof SchemaMismatchError ||
-      error instanceof IcebergRestProtocolError ||
-      error instanceof PushStateInitializationRequiredError
-    ) {
-      throw error;
-    }
-    throw new SchemaMismatchError(
-      options.table,
-      error instanceof Error ? error.message : String(error),
-    );
-  }
+  const remote = tableShapeOf(remoteMetadata);
+  const binding = remoteBindingForPush(options.table, local, remoteMetadata, saved?.binding);
   const state: PushState = {
     writerId: saved?.writerId ?? uuidV7(),
     binding: binding.identity,

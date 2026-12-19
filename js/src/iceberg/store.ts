@@ -325,6 +325,22 @@ function isSameFieldDefinitions(
 }
 
 /**
+ * 共有エンジンのスキーマが、要求したスキーマより先に進んでいるかを返す
+ *
+ * 共有エンジンに既に登録されたカラムが要求に含まれていなければ、要求は既存の登録を
+ * 狭めることになる。追加するカラムは、共有エンジンとの照合をワーカーに任せる。
+ */
+function sharedSchemaMismatchOf(
+  shared: TableFieldIds,
+  fields: readonly FieldDefinition[],
+): boolean {
+  return (
+    shared.fields.length > fields.length ||
+    shared.fields.some((field, index) => fields[index]?.name !== field.name)
+  );
+}
+
+/**
  * 現在のカラム定義に対して、登録しようとしているスキーマがどう違うかを返す
  *
  * 同じなら `same`、末尾へのカラムの追加なら `extend`、それ以外の変更は `mismatch`
@@ -1017,7 +1033,7 @@ interface SchemaRewriteResult {
   /**
    * 書き直しの出力のうち、削除待ちへ登録したパス
    *
-   * 公開に失敗した場合の後始末で、同じ出力を二重に登録しないために使う。
+   * 公開できたときに削除待ちから外すために使う。
    */
   readonly preRetiredPaths: ReadonlySet<string>;
 }
@@ -1312,6 +1328,20 @@ export class IcebergStore {
     if (registered !== undefined && registered.kind !== "scalar") {
       throw new TableKindMismatchError(name);
     }
+    // スキーマの不一致は partition spec の不一致より先に返す。共有エンジンが要求より
+    // 先にスキーマを広げている場合は、このタブやカタログの partition spec を照合する
+    // 前に SchemaMismatchError にする
+    const shared = await this.#store.inspectTableRegistration(name);
+    if (shared.tableType === "createJsonTable") {
+      throw new TableKindMismatchError(name);
+    }
+    if (
+      shared.tableType === "createTable" &&
+      shared.fieldIds !== undefined &&
+      sharedSchemaMismatchOf(shared.fieldIds, fields)
+    ) {
+      throw new SchemaMismatchError(name, "shared engine registration differs");
+    }
     const record = await this.#catalog.load(name);
     this.#ensureCatalogKind(name, record, "scalar");
     const change = await this.#schemaChangeOf(registered, record, fields, defaults);
@@ -1323,10 +1353,6 @@ export class IcebergStore {
     // スキーマ照合より先に返し、拡張済みの共有エンジンではその既定値で復旧できる
     let sharedExtensionDefaults: ColumnDefaults | undefined;
     if (record === undefined && registered === undefined) {
-      const shared = await this.#store.inspectTableRegistration(name);
-      if (shared.tableType === "createJsonTable") {
-        throw new TableKindMismatchError(name);
-      }
       sharedExtensionDefaults = shared.extensionDefaults;
     }
     // カタログにレコードが無く、このタブでも登録していないテーブルは、再起動で復旧した

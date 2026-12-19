@@ -59,8 +59,9 @@ export class SnapshotAtNotFoundError extends Error {
  *
  * 末尾へのカラム追加でない変更、NULL を許容しない追加カラムに既定値が無い場合、
  * JSON テーブルの Shredding の構成が復旧した未公開セグメントと違う場合を含む。
- * 同じ名前を別の種別のテーブルとして登録しようとした場合と、partition spec
- * だけが違う場合は、それぞれ別のエラーになる。
+ * 同じ名前を別の種別のテーブルとして登録しようとした場合は別のエラーになる。
+ * 登録 API では partition spec だけが違う場合も別のエラーになる。push では、
+ * リモートのスキーマや partition spec がローカルと合わない場合にこのエラーになる。
  */
 export class SchemaMismatchError extends Error {
   constructor(table: string, detail?: string) {

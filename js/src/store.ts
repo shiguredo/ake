@@ -812,13 +812,15 @@ export class Store {
         throw tableDefinitionConflict(name);
       }
       if (existing.definition === definition) {
-        if (!this.#staleTables.delete(name)) {
-          // このタブの定義が変わっていなくても、別のタブが共有エンジンのスキーマや
-          // partition spec を変えている場合がある。同じ定義でもワーカーへ問い合わせ、
-          // 共有エンジンの現在の登録と照合してから Table を返す
-          const { extended, extensionDefaults } = await this.#registerTable(request);
+        // このタブの定義が変わっていなくても、別のタブが共有エンジンのスキーマや
+        // partition spec を変えている場合がある。stale の有無にかかわらず、同じ定義でも
+        // ワーカーへ問い合わせ、共有エンジンの現在の登録と照合してから Table を返す
+        const stale = this.#staleTables.has(name);
+        const { extended, extensionDefaults } = await this.#registerTable(request);
+        if (!stale) {
           return { table: existing.table, extended, extensionDefaults };
         }
+        this.#staleTables.delete(name);
         // カタログから取り込んだスキーマや spec に合わせ直したテーブルは、Table だけが
         // 古い定義のままである。呼び出し側が渡した既定値で作り直す
         const refreshed = new Table<TableSchema>(
@@ -1080,10 +1082,10 @@ export class Store {
   }
 
   /**
-   * 共有ワーカーの登録種別と、別のタブがスキーマを広げたときの既定値を読む
+   * 共有ワーカーの登録種別、別のタブがスキーマを広げたときの既定値、現在の field ID を読む
    *
    * このタブがまだ登録していないテーブルでも、別のタブが同じ共有エンジンへ登録して
-   * いれば、その種別と既定値を返す。登録が無ければ両方 undefined である。登録も
+   * いれば、その種別と既定値、field ID を返す。登録が無ければすべて undefined である。登録も
    * エンジンの変更も行わない。
    *
    * @internal 高レベル API の実装でだけ使う
@@ -1091,6 +1093,7 @@ export class Store {
   async inspectTableRegistration(name: string): Promise<{
     readonly tableType: "createTable" | "createJsonTable" | undefined;
     readonly extensionDefaults: ColumnDefaults | undefined;
+    readonly fieldIds: TableFieldIds | undefined;
   }> {
     this.#ensureOpen();
     validateName("table name", name);
@@ -1098,7 +1101,11 @@ export class Store {
     if (value.kind !== "inspectedTable") {
       throw new Error(`unexpected response: expected inspectedTable, actual=${value.kind}`);
     }
-    return { tableType: value.tableType, extensionDefaults: value.extensionDefaults };
+    return {
+      tableType: value.tableType,
+      extensionDefaults: value.extensionDefaults,
+      fieldIds: value.fieldIds,
+    };
   }
 
   /**

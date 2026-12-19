@@ -1653,6 +1653,54 @@ test("別のタブがスキーマを広げた未公開の状態では、この�
     // 同じタブが拡張後のスキーマを指定すれば、共有エンジンの登録と一致するため
     // 取得し直せる
     await page.evaluate(() => window.icebergExperiment.extendIcebergSharedSchema());
+    await page.evaluate(() => {
+      window.icebergExperiment.appendExtendedIcebergShared();
+    });
+    assert.equal(await page.evaluate(() => window.icebergExperiment.commitIcebergShared()), 2);
+    assert.equal(await page.evaluate(() => window.icebergExperiment.readIcebergShared()), 2);
+  } finally {
+    await second.evaluate(() => window.icebergExperiment.closeIcebergShared()).catch(() => {});
+    await page.evaluate(() => window.icebergExperiment.closeIcebergShared()).catch(() => {});
+    await second.close();
+  }
+});
+
+test("別のタブのスキーマ取り込み後にさらに広げられると、旧スキーマで取得し直せない", async ({
+  page,
+}) => {
+  const directory = `iceberg-shared-stale-schema-${crypto.randomUUID()}`;
+  await page.goto("/iceberg.html");
+  await page.waitForFunction(() => typeof window.icebergExperiment === "object");
+
+  const second = await page.context().newPage();
+  try {
+    await second.goto("/iceberg.html");
+    await second.waitForFunction(() => typeof window.icebergExperiment === "object");
+    await page.evaluate((name) => window.icebergExperiment.openIcebergShared(name), directory);
+    await second.evaluate((name) => window.icebergExperiment.openIcebergShared(name), directory);
+    await page.evaluate(() => {
+      window.icebergExperiment.appendIcebergShared();
+    });
+    assert.equal(await page.evaluate(() => window.icebergExperiment.commitIcebergShared()), 1);
+    await page.evaluate(() => window.icebergExperiment.extendIcebergSharedSchema());
+    assert.equal(await page.evaluate(() => window.icebergExperiment.commitIcebergShared()), 2);
+    // 2 つ目のタブは v2 を取り込み、このタブの登録は stale になる
+    assert.equal(await second.evaluate(() => window.icebergExperiment.commitIcebergShared()), 2);
+    // その後に 1 つ目のタブが共有エンジンのスキーマだけを v3 へ広げる
+    await page.evaluate(() => window.icebergExperiment.extendIcebergSharedSchemaFurther());
+    // 2 つ目のタブは stale のまま v2 で取得し直そうとしても、共有エンジンの v3 と
+    // 食い違うため拒否される
+    assert.equal(
+      await second.evaluate(() => window.icebergExperiment.reopenIcebergSharedExtended()),
+      "SchemaMismatchError",
+    );
+    // partition spec の不一致も同時にあるが、共有エンジンのスキーマ不一致を先に返す
+    assert.equal(
+      await second.evaluate(() =>
+        window.icebergExperiment.reopenIcebergSharedExtendedWithPartition(),
+      ),
+      "SchemaMismatchError",
+    );
   } finally {
     await second.evaluate(() => window.icebergExperiment.closeIcebergShared()).catch(() => {});
     await page.evaluate(() => window.icebergExperiment.closeIcebergShared()).catch(() => {});

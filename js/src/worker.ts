@@ -1141,13 +1141,15 @@ async function dispatch(port: MessagePort, request: WorkerRequest): Promise<void
         break;
       }
       case "inspectTable": {
-        // 登録もエンジンの変更も行わず、共有エンジンの登録種別と拡張時の既定値だけを返す
+        // 登録もエンジンの変更も行わず、共有エンジンの登録種別、拡張時の既定値、現在の field ID を返す
         void reply(port, request.id, () => {
-          const table = openStore(port).tables.get(request.name);
+          const current = openStore(port);
+          const table = current.tables.get(request.name);
           return {
             kind: "inspectedTable",
             tableType: table?.type,
             extensionDefaults: table?.type === "createTable" ? table.extensionDefaults : undefined,
+            fieldIds: table === undefined ? undefined : current.runner.fieldIdsOf(request.name),
           };
         });
         break;

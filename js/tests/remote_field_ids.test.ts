@@ -454,8 +454,8 @@ test("以前の統計とオフセットを再利用しても、カタログに�
 test("公開ビルダーは引き継ぐ manifest の partition field ID を明示して再利用できる", async () => {
   const options = await snapshotWithAddedColumn();
   try {
-    const original = await buildIcebergTable(options);
     const partitionFieldIds = [1500];
+    const original = await buildIcebergTable({ ...options, partitionFieldIds });
     const previousEntries = await readManifestList(original.manifestListBytes);
     const previousManifests = JSON.stringify(previousEntries);
     // リモートの manifest を引き継ぐときは、その partition spec の field ID が必要である。

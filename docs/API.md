@@ -496,7 +496,7 @@ for (const row of rows) {
 
 `options.snapshot` には `store.snapshot()` が返すスナップショットをそのまま渡す。`records` に対象テーブルのカタログレコードが必要である。データファイルが 0 件でも、その版のカタログに記録した field ID を使う。`schema` または `jsonSchema` から得たカラムの順序、名前、型、NULL を許容するかどうかがカタログと一致しない場合と、JSON テーブルの Shredding の構成が一致しない場合は拒否する。たとえば、追加したカラムを含めて出力するには、その変更をコミットしてから新しいスナップショットを取得する。
 
-リモートの manifest list を `previousManifests` で引き継ぐ場合は、その partition spec の field ID を `partitionFieldIds` に指定する。指定は必須で、省略すると失敗する。対象は単一の partition spec のテーブルに限る。
+リモートの manifest list を `previousManifests` で引き継ぐ場合は、その partition spec の field ID を `partitionFieldIds` に指定する。リモートの manifest list には partition field ID が含まれないため、指定を省略すると失敗する。対象は単一の partition spec のテーブルに限る。ローカルの `manifestsJson` をそのまま渡す場合は、エントリーに ID が含まれるため省略できる。
 
 暗号化したストアでは両ビルダーとも、暗号文のサイズとカタログの行数を使い、カラム統計と行グループの開始位置を省く。復号後のサイズやオフセットでは保存先を参照できないため、暗号化したストアの `decrypt: true` のスナップショットは `TypeError` で拒否する。`IcebergCatalog`、`openCatalog`、`toIcebergCatalogRecord` は内部実装である。
 

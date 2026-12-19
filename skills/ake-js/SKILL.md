@@ -190,7 +190,7 @@ import type {
 | `Store.storageStatus()` | ストレージが永続化されているかどうかと、容量の見積もりを返す。ストアを開いていなくても呼べる |
 | `store.openTable(name, schema, options?)` | スカラーカラムのテーブルを開く。`options` でパーティション (`partition`)、保持期間 (`retention`)、追加カラムの既定値 (`defaults`) を指定できる |
 | `store.openJsonTable(name, schema, options?)` | JSON のテキストを行として取り込むテーブルを開く。`options` で時間単位のパーティション (`partition`) と保持期間 (`retention`) を指定できる |
-| `store.push(options)` | ローカルのテーブルを S3 と Iceberg REST Catalog へ push する。対象と接続先は API リファレンスを参照する。保存済みの状態が使えない場合は `PushStateInitializationRequiredError` になる |
+| `store.push(options)` | ローカルのテーブルを S3 と Iceberg REST Catalog へ push する。対象と接続先は API リファレンスを参照する。保存済みの状態が使えない場合は `PushStateInitializationRequiredError`、リモートのスキーマや partition spec がローカルと合わない場合は `SchemaMismatchError` になる |
 | `store.initializePushState(options)` | 宛先の push 状態を消して初期化する。`StorePushStateOptions` として `table`、`namespace`、`remoteTable`、`storePath` と接続先の識別値 (`catalog.uri`、`catalog.warehouse`、`storage.endpoint`、`storage.region`) を渡す。認証情報と `conflictRetry` は使わない。次の push は初回として扱われ、全ファイルを送るため、リモートに行が残っていれば重複し得る |
 | `store.alterPartition(name, partition)` | スカラーカラムのテーブルで、以後の追記に使う partition spec を変更し、その ID を返す |
 | `store.commit()` | 自動コミットを待たずに、それまでに追加した行を公開する。期限切れの判定とファイルの回収も行う |
@@ -508,7 +508,7 @@ JSON のテキスト 1 件が 1 行になります。型付きのカラムへ写
 
 複数の spec がある場合は `partitions` に ID 順の履歴を、`defaultSpecId` に現在の ID を指定する。`defaultSpecId` を省略すると履歴の最後の spec が使われる。削除ベクターの情報は `deleteFiles` で渡す。暗号化したストアの復号済みスナップショットは `TypeError` になる。一方、`readParquetColumns` などの Parquet 読み取り関数は暗号文を直接読めないので、`decrypt: true` で復号した `File` を渡す。`IcebergCatalog` や `openCatalog` は内部実装である。
 
-リモートの manifest list を `previousManifests` で引き継ぐ場合は、その partition spec の field ID を `partitionFieldIds` に指定する。指定は必須で、省略すると失敗する。対象は単一の partition spec のテーブルに限る。
+リモートの manifest list を `previousManifests` で引き継ぐ場合は、その partition spec の field ID を `partitionFieldIds` に指定する。リモートの manifest list には partition field ID が含まれないため、指定を省略すると失敗する。対象は単一の partition spec のテーブルに限る。ローカルの `manifestsJson` をそのまま渡す場合は、エントリーに ID が含まれるため省略できる。
 
 ## DuckDB-Wasm の Iceberg 拡張を利用する
 
