@@ -27,6 +27,15 @@ fn seal_one(engine: &mut Engine, storage: &mut MemoryStorage, table: TableId, ro
     notifications(engine);
 }
 
+/** `value` の後ろに、NULL を許容する `label` を足したスキーマ */
+fn extended_schema() -> Schema {
+    Schema::new(vec![
+        Field::new("value", DataType::Int64),
+        Field::nullable("label", DataType::String),
+    ])
+    .expect("スキーマは正しい")
+}
+
 /// I/O を失敗させた後に、依頼済みの残りの操作を処理する。
 ///
 /// 作成に失敗したファイルへの書き込みのように、対象のファイルがない操作は、実際の
@@ -437,6 +446,118 @@ fn alter_table_retries_unreadable_segments() {
         .expect("スキーマを広げられる");
     assert_eq!(engine.compact(), Ok(true));
     storage.run(&mut engine);
+    assert_eq!(
+        sealed_paths(&engine),
+        ["tables/clock/p/0/000000-000001.parquet"]
+    );
+}
+
+/// スキーマ変更で解除するスキップは、変更したテーブルのセグメントだけに限定する。
+#[test]
+fn alter_table_keeps_other_table_compaction_skips() {
+    let mut storage = MemoryStorage::new();
+    {
+        let (mut engine, mut written) = ready_engine(EngineConfig::new());
+        let clock = engine.create_table("clock", schema()).expect("作成できる");
+        let other = engine.create_table("other", schema()).expect("作成できる");
+        for table in [clock, other] {
+            seal_one(&mut engine, &mut written, table, 1);
+            seal_one(&mut engine, &mut written, table, 2);
+        }
+        storage.files = written.files;
+    }
+    let broken_clock = "tables/clock/p/0/000000.parquet";
+    let broken_other = "tables/other/p/0/000000.parquet";
+    let clock_original = storage
+        .files
+        .get(broken_clock)
+        .cloned()
+        .expect("clock の元のファイルがある");
+    let other_original = storage
+        .files
+        .get(broken_other)
+        .cloned()
+        .expect("other の元のファイルがある");
+    storage
+        .files
+        .insert(broken_clock.to_string(), b"broken".to_vec());
+    storage
+        .files
+        .insert(broken_other.to_string(), b"broken".to_vec());
+
+    let mut engine = Engine::new(EngineConfig::new()).expect("設定は正しい");
+    storage.run(&mut engine);
+    notifications(&mut engine);
+    let clock = engine.create_table("clock", schema()).expect("作成できる");
+    engine.create_table("other", schema()).expect("作成できる");
+    // 2 つのテーブルの読めないセグメントを、それぞれ 1 回ずつ選ばせる
+    for _ in 0..2 {
+        assert_eq!(engine.compact(), Ok(true));
+        storage.run(&mut engine);
+        notifications(&mut engine);
+    }
+
+    storage
+        .files
+        .insert(broken_clock.to_string(), clock_original);
+    storage
+        .files
+        .insert(broken_other.to_string(), other_original);
+    engine
+        .alter_table(clock, extended_schema())
+        .expect("スキーマを広げられる");
+    // clock のスキップだけが解除され、other の読めないセグメントはまだ選ばれない
+    assert_eq!(engine.compact(), Ok(true));
+    storage.run(&mut engine);
+    notifications(&mut engine);
+    let paths: Vec<_> = engine
+        .segments()
+        .iter()
+        .map(|segment| segment.path.as_str())
+        .collect();
+    assert!(paths.contains(&"tables/clock/p/0/000000-000001.parquet"));
+    assert!(paths.contains(&broken_other));
+    assert!(paths.contains(&"tables/other/p/0/000001.parquet"));
+    assert!(!paths.contains(&"tables/other/p/0/000000-000001.parquet"));
+}
+
+/// スキーマ変更で自動コンパクションの探索対象を戻し、次の周期で再試行する。
+#[test]
+fn alter_table_resets_automatic_compaction_pending() {
+    let mut config = EngineConfig::new();
+    config.compaction_min_segments = 2;
+    let (mut engine, mut storage) = ready_engine(config);
+    let table = engine.create_table("clock", schema()).expect("作成できる");
+    seal_one(&mut engine, &mut storage, table, 1);
+    seal_one(&mut engine, &mut storage, table, 1);
+    let broken = "tables/clock/p/0/000000.parquet";
+    let original = storage
+        .files
+        .get(broken)
+        .cloned()
+        .expect("元のファイルがある");
+    storage.files.insert(broken.to_string(), b"broken".to_vec());
+    engine
+        .handle_event(Event::Tick { now_ms: 0 })
+        .expect("時刻の通知は受け付けられる");
+    assert!(
+        engine.is_compacting(),
+        "最初の自動コンパクションが始まっていない"
+    );
+    storage.run(&mut engine);
+    notifications(&mut engine);
+    assert!(!engine.is_compacting());
+
+    storage.files.insert(broken.to_string(), original);
+    engine
+        .alter_table(table, extended_schema())
+        .expect("スキーマを広げられる");
+    engine
+        .handle_event(Event::Tick { now_ms: 1 })
+        .expect("時刻の通知は受け付けられる");
+    assert!(engine.is_compacting(), "自動コンパクションが始まっていない");
+    storage.run(&mut engine);
+    notifications(&mut engine);
     assert_eq!(
         sealed_paths(&engine),
         ["tables/clock/p/0/000000-000001.parquet"]

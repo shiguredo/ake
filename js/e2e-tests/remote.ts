@@ -112,6 +112,15 @@ function legacyPushStateKeyOf(key: string): string | undefined {
   ]);
 }
 
+/** 状態の値を、別のキーの id を持つ値に作り替える */
+function pushStateValueForLegacyKey(value: unknown, key: string, legacyKey: string): unknown {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    throw new Error(`push state is not an object: key=${key}`);
+  }
+  // states は id を in-line key に持つため、キーを変えた値を作って第 2 引数なしで保存する
+  return { ...value, id: legacyKey };
+}
+
 /** スナップショット ID を文字列にして Node.js へ返す */
 function pushStep(result: StorePushResult): BrowserPushStepResult {
   // 内部状態の files などが結果へ漏れていないことを、すべての push で確かめる。
@@ -836,7 +845,11 @@ const api: RemoteAkeTestApi = {
         if (typeof key === "string" && key.startsWith(prefix)) {
           const legacyKey = legacyPushStateKeyOf(key);
           if (legacyKey !== undefined) {
-            moves.push({ from: key, to: legacyKey, value: values[index] });
+            moves.push({
+              from: key,
+              to: legacyKey,
+              value: pushStateValueForLegacyKey(values[index], key, legacyKey),
+            });
           }
         }
       }
@@ -847,7 +860,7 @@ const api: RemoteAkeTestApi = {
       const writeStore = write.objectStore("states");
       for (const move of moves) {
         writeStore.delete(move.from);
-        writeStore.put(move.value, move.to);
+        writeStore.put(move.value);
       }
       await new Promise<void>((resolve, reject) => {
         write.addEventListener(

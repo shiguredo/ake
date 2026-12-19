@@ -43,7 +43,7 @@ import { uuidV7 } from "./uuid.ts";
 /** push の状態を保存する IndexedDB のストア */
 const defaultPushStateStore = new IndexedDbPushStateStore();
 
-/** partition spec の各フィールドについて、manifest list に書く要約の値の型を返す */
+/** partition spec の各フィールドについて、引き継ぐ manifest list の要約の値の型を返す */
 export function partitionSummaryKindsOf(shape: TableShape): readonly PartitionSummaryKind[] {
   return shape.partition.map((definition) => {
     if (definition.transform === "void") {
@@ -66,8 +66,9 @@ export function partitionSummaryKindsOf(shape: TableShape): readonly PartitionSu
     if (field.type === "string") {
       return "string";
     }
+    const type = typeof field.type === "string" ? field.type : "structured";
     throw new Error(
-      `unsupported partition source type for push: column=${definition.column}, type=${JSON.stringify(field.type)}`,
+      `unsupported partition source type for push: column=${definition.column}, type=${type}`,
     );
   });
 }
@@ -530,13 +531,7 @@ export async function clearPushState(
     await navigator.locks.request(`ake:remote-push:${stateId}`, () => withLocks(index + 1, action));
   };
   await withLocks(0, async () => {
-    const deleteIds = new Set(sortedStateIds);
-    for (const key of await defaultPushStateStore.listKeys()) {
-      if (pushStateKeyMatches(key, directory, target, stateScope)) {
-        deleteIds.add(key);
-      }
-    }
-    for (const id of deleteIds) {
+    for (const id of sortedStateIds) {
       await defaultPushStateStore.delete(id);
     }
   });
