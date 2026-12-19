@@ -223,7 +223,7 @@ Browser Data Lake Ake は鍵を保存しないため、次に開くときも同�
 
 ブラウザに保存したデータをリモートの Iceberg テーブルに追記できます。初回はすべての行を送り、2 回目からは前回の push 以降に追加した行だけを送ります。
 
-次の例では、`rtc_stats` テーブルに追加した行を保存してから、[Amazon S3 Tables](https://docs.aws.amazon.com/AmazonS3/latest/userguide/s3-tables-tables.html) に送ります。初回の push で送信先にテーブルがなければ同じ名前で作成し、名前空間が無ければ `owner: "ake"` で作成します。CI では S3 Tables 互換の kikyo-local で確認しており、AWS の S3 Tables での実行はまだ検証していません。
+次の例では、`rtc_stats` テーブルに追加した行を保存してから、[Amazon S3 Tables](https://docs.aws.amazon.com/AmazonS3/latest/userguide/s3-tables-tables.html) に送ります。初回の push で送信先にテーブルがなければ同じ名前で作成し、名前空間が無ければ `owner: "ake"` で作成します。
 
 ```typescript
 import { sigV4Auth } from "@shiguredo/ake";
