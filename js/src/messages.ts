@@ -24,7 +24,7 @@ import type {
  * メッセージの互換性を壊す変更では値を上げる。ワーカーの名前にも含めるため、値が
  * 違えば別のワーカーになり、古い版のワーカーと新しい版のタブが接続することはない。
  */
-export const WORKER_PROTOCOL_VERSION = 22;
+export const WORKER_PROTOCOL_VERSION = 21;
 
 /** メンテナンスで使う時計の値 */
 export interface MaintenanceClock {
@@ -528,8 +528,6 @@ export type ResultValue =
       readonly tableType: "createTable" | "createJsonTable" | undefined;
       /** 共有エンジンでスキーマを広げたときの既定値。無ければ undefined */
       readonly extensionDefaults: ColumnDefaults | undefined;
-      /** 共有エンジンに登録された現在の field ID。登録が無ければ undefined */
-      readonly fieldIds: TableFieldIds | undefined;
     };
 
 /** 依頼の成功を知らせる応答 */

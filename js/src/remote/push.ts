@@ -455,7 +455,20 @@ async function commitPendingPush(
       }
       throw error;
     }
-    remoteBindingOf(local, tableShapeOf(committed.metadata), state.binding);
+    try {
+      remoteBindingOf(local, tableShapeOf(committed.metadata), state.binding);
+    } catch (error) {
+      if (
+        error instanceof IcebergRestProtocolError ||
+        error instanceof PushStateInitializationRequiredError
+      ) {
+        throw error;
+      }
+      throw new SchemaMismatchError(
+        target.table,
+        error instanceof Error ? error.message : String(error),
+      );
+    }
     assertCommitResponse(committed.metadata, pending.request.updates[0].snapshot);
   }
   const completed: CompletedPush = {

@@ -1650,6 +1650,9 @@ test("別のタブがスキーマを広げた未公開の状態では、この�
       await page.evaluate(() => window.icebergExperiment.reopenIcebergSharedBasic()),
       "SchemaMismatchError",
     );
+    // 同じタブが拡張後のスキーマを指定すれば、共有エンジンの登録と一致するため
+    // 取得し直せる
+    await page.evaluate(() => window.icebergExperiment.extendIcebergSharedSchema());
   } finally {
     await second.evaluate(() => window.icebergExperiment.closeIcebergShared()).catch(() => {});
     await page.evaluate(() => window.icebergExperiment.closeIcebergShared()).catch(() => {});

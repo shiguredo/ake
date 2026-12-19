@@ -455,11 +455,9 @@ test("公開ビルダーは引き継ぐ manifest の partition field ID を明�
   const options = await snapshotWithAddedColumn();
   try {
     const original = await buildIcebergTable(options);
-    const metadata = metadataOf(original.metadataBytes);
-    const [spec] = metadata.partitionSpecs;
-    assert.ok(spec !== undefined);
-    const partitionFieldIds = spec.fields.map((field) => field.fieldId);
-    const previousManifests = JSON.stringify(await readManifestList(original.manifestListBytes));
+    const partitionFieldIds = [1500];
+    const previousEntries = await readManifestList(original.manifestListBytes);
+    const previousManifests = JSON.stringify(previousEntries);
     // リモートの manifest を引き継ぐときは、その partition spec の field ID が必要である。
     const rejected = await buildIcebergTable({
       ...options,
@@ -472,7 +470,19 @@ test("公開ビルダーは引き継ぐ manifest の partition field ID を明�
       previousManifests,
       partitionFieldIds,
     });
-    assert.isAbove(inherited.metadataBytes.length, 0);
+    const [inheritedSpec] = metadataOf(inherited.metadataBytes).partitionSpecs;
+    assert.ok(inheritedSpec !== undefined);
+    assert.deepEqual(
+      inheritedSpec.fields.map((field) => field.fieldId),
+      partitionFieldIds,
+    );
+    const inheritedEntries = await readManifestList(inherited.manifestListBytes);
+    const previousPath = previousEntries[0]?.manifestPath;
+    assert.ok(previousPath !== undefined);
+    assert.ok(
+      inheritedEntries.some((entry) => entry.manifestPath === previousPath),
+      "引き継いだ manifest が manifest list に残っていない",
+    );
   } finally {
     await options.snapshot.close();
   }

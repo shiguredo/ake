@@ -361,7 +361,7 @@ const count = await store.withSnapshot(async (snapshot) => {
 | --- | --- |
 | `SnapshotOpenError` | このストアの `snapshot()` を開いたまま、`commit()`、`compact()`、`alterPartition()`、`deleteWhere()` を呼ぶか、保持設定を指定してテーブルを開いた |
 | `UnpublishedSegmentsError` | 未公開のセグメントがあるため、`compact()` を行えなかった |
-| `SchemaMismatchError` | カタログに保存しているスキーマ、共有しているエンジンの既存の登録のスキーマ、または初回の公開前に復旧した未公開セグメントのスキーマと違うスキーマで、同じテーブルを登録しようとした。NULL を許容しない追加カラムに既定値が無い場合と、JSON テーブルの Shredding が合わない場合を含む |
+| `SchemaMismatchError` | カタログに保存しているスキーマ、共有しているエンジンの既存の登録のスキーマ、または初回の公開前に復旧した未公開セグメントのスキーマと違うスキーマで、同じテーブルを登録しようとした。NULL を許容しない追加カラムに既定値が無い場合と、JSON テーブルの Shredding が合わない場合を含む。push でリモートのスキーマや partition spec がローカルと合わない場合も含む |
 | `PartitionSpecMismatchError` | カタログに保存している partition spec の履歴、または共有しているエンジンの既存の登録の partition spec と、登録しようとしている指定が違う。別のタブが公開した履歴と整合しない場合も含む |
 | `TableKindMismatchError` | 同じ名前のテーブルを、スカラーカラムのテーブルと JSON テーブルの別の種別で登録しようとした。このタブが登録済みの場合、共有しているエンジンに別の種別の登録がある場合、カタログの metadata.json が別の種別のテーブルである場合を含む |
 | `RetentionShorterThanPartitionUnitError` | 保持期間が、テーブルの partition spec の時間 transform のウィンドウの最小幅より短い |
@@ -496,7 +496,7 @@ for (const row of rows) {
 
 `options.snapshot` には `store.snapshot()` が返すスナップショットをそのまま渡す。`records` に対象テーブルのカタログレコードが必要である。データファイルが 0 件でも、その版のカタログに記録した field ID を使う。`schema` または `jsonSchema` から得たカラムの順序、名前、型、NULL を許容するかどうかがカタログと一致しない場合と、JSON テーブルの Shredding の構成が一致しない場合は拒否する。たとえば、追加したカラムを含めて出力するには、その変更をコミットしてから新しいスナップショットを取得する。
 
-リモートの manifest list を `previousManifests` で引き継ぐ場合は、その partition spec の field ID を `partitionFieldIds` に指定する。省略するとローカルの採番が使われ、リモートの manifest と一致しないため失敗する。
+リモートの manifest list を `previousManifests` で引き継ぐ場合は、その partition spec の field ID を `partitionFieldIds` に指定する。指定は必須で、省略すると失敗する。対象は単一の partition spec のテーブルに限る。
 
 暗号化したストアでは両ビルダーとも、暗号文のサイズとカタログの行数を使い、カラム統計と行グループの開始位置を省く。復号後のサイズやオフセットでは保存先を参照できないため、暗号化したストアの `decrypt: true` のスナップショットは `TypeError` で拒否する。`IcebergCatalog`、`openCatalog`、`toIcebergCatalogRecord` は内部実装である。
 

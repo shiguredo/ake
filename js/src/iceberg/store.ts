@@ -324,18 +324,6 @@ function isSameFieldDefinitions(
   );
 }
 
-/** 2 つの field ID の対応が、カラムの数と順序まで含めて同じかどうかを返す */
-function sameTableFieldIds(left: TableFieldIds, right: TableFieldIds): boolean {
-  return (
-    left.partitionColumnId === right.partitionColumnId &&
-    left.fields.length === right.fields.length &&
-    left.fields.every(
-      (field, index) =>
-        field.name === right.fields[index]?.name && field.id === right.fields[index]?.id,
-    )
-  );
-}
-
 /**
  * 現在のカラム定義に対して、登録しようとしているスキーマがどう違うかを返す
  *
@@ -1323,21 +1311,6 @@ export class IcebergStore {
     const registered = this.#tables.get(name);
     if (registered !== undefined && registered.kind !== "scalar") {
       throw new TableKindMismatchError(name);
-    }
-    // このタブの定義が変わっていなくても、別のタブが共有エンジンのスキーマを
-    // 広げている場合がある。ローカルの早期 return より先に、共有エンジンの現在の
-    // 登録を確かめる
-    if (registered !== undefined) {
-      const shared = await this.#store.inspectTableRegistration(name);
-      if (shared.tableType === "createJsonTable") {
-        throw new TableKindMismatchError(name);
-      }
-      if (
-        shared.fieldIds !== undefined &&
-        !sameTableFieldIds(registered.fieldIds, shared.fieldIds)
-      ) {
-        throw new SchemaMismatchError(name, "shared engine registration differs");
-      }
     }
     const record = await this.#catalog.load(name);
     this.#ensureCatalogKind(name, record, "scalar");
@@ -2638,7 +2611,7 @@ export class IcebergStore {
         );
         throw error;
       }
-      // 書き直しの前に削除待ちへ登録した出力は公開できたため、削除待ちから外す
+      // 削除待ちへ登録した書き直しの出力は公開できたため、削除待ちから外す
       try {
         await this.#catalog.forgetRetiredFiles([...rewrite.preRetiredPaths]);
       } catch {
@@ -2903,8 +2876,8 @@ export class IcebergStore {
     if (retiredFiles.length === 0) {
       return;
     }
-    // 書き直しの途中で落ちた場合に備えて、書き直しの前から出力を削除待ちへ登録する。
-    // 公開済みの出力がまだ削除待ちに残っていても、どの版も参照しなくなってから回収する
+    // 書き直した出力や、公開できなかった出力は削除待ちへ登録する。公開済みの出力が
+    // まだ削除待ちに残っていても、どの版も参照しなくなってから回収する
     const retainedPaths = await this.#allRetainedPathsOf();
     const pending = retiredFiles.filter((path) => !retainedPaths.has(path));
     if (pending.length === 0) {
@@ -3375,7 +3348,7 @@ export class IcebergStore {
       } finally {
         await snapshot.close();
       }
-      // 書き直しの前に削除待ちへ登録した出力は公開できたため、削除待ちから外す。外せなくても
+      // 削除待ちへ登録した書き直しの出力は公開できたため、削除待ちから外す。外せなくても
       // 現在の版が参照しているうちは回収されないので、次の保守に任せる
       if (schemaRewrite !== undefined) {
         try {

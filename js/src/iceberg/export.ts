@@ -54,8 +54,8 @@ interface BuildOptions {
   /**
    * リモートの partition spec に合わせる partition field ID
    *
-   * previousManifests でリモートの manifest を引き継ぐときに指定する。省略すると
-   * ローカルの採番を使うため、リモートの ID と一致しない場合は失敗する
+   * previousManifests でリモートの manifest を引き継ぐときは必須であり、省略すると
+   * 失敗する。単一の partition spec のテーブルに限る
    */
   readonly partitionFieldIds?: readonly number[];
   /** コンパクションで書き直した出力の、先頭行 ID とデータ sequence number */

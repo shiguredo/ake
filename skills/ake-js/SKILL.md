@@ -135,6 +135,7 @@ import {
   sigV4Auth,
 } from "@shiguredo/ake";
 import type {
+  AuthRequest,
   BatchOf,
   CatalogDeleteFile,
   CatalogRecord,
@@ -145,6 +146,7 @@ import type {
   ConflictRetryOptions,
   DroppedRows,
   FilterScalar,
+  IcebergRestCatalogClientOptions,
   JsonColumn,
   JsonColumnType,
   JsonSchema,
@@ -153,11 +155,18 @@ import type {
   PartitionSpec,
   PartitionTransform,
   ReadFilter,
+  RequestAuth,
   RetentionOptions,
   RowOf,
+  S3Addressing,
+  S3Credentials,
+  S3CredentialsProvider,
+  S3ObjectClientOptions,
   Schema,
   SegmentInfo,
   Snapshot,
+  SigV4AuthOptions,
+  SigV4Credentials,
   StartupExpiryCandidates,
   StorePushOptions,
   StorePushResult,
@@ -499,7 +508,7 @@ JSON のテキスト 1 件が 1 行になります。型付きのカラムへ写
 
 複数の spec がある場合は `partitions` に ID 順の履歴を、`defaultSpecId` に現在の ID を指定する。`defaultSpecId` を省略すると履歴の最後の spec が使われる。削除ベクターの情報は `deleteFiles` で渡す。暗号化したストアの復号済みスナップショットは `TypeError` になる。一方、`readParquetColumns` などの Parquet 読み取り関数は暗号文を直接読めないので、`decrypt: true` で復号した `File` を渡す。`IcebergCatalog` や `openCatalog` は内部実装である。
 
-リモートの manifest list を `previousManifests` で引き継ぐ場合は、その partition spec の field ID を `partitionFieldIds` に指定する。省略するとローカルの採番が使われ、リモートの manifest と一致しないため失敗する。
+リモートの manifest list を `previousManifests` で引き継ぐ場合は、その partition spec の field ID を `partitionFieldIds` に指定する。指定は必須で、省略すると失敗する。対象は単一の partition spec のテーブルに限る。
 
 ## DuckDB-Wasm の Iceberg 拡張を利用する
 

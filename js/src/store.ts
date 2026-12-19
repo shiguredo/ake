@@ -813,7 +813,11 @@ export class Store {
       }
       if (existing.definition === definition) {
         if (!this.#staleTables.delete(name)) {
-          return { table: existing.table, extended: false, extensionDefaults: undefined };
+          // このタブの定義が変わっていなくても、別のタブが共有エンジンのスキーマや
+          // partition spec を変えている場合がある。同じ定義でもワーカーへ問い合わせ、
+          // 共有エンジンの現在の登録と照合してから Table を返す
+          const { extended, extensionDefaults } = await this.#registerTable(request);
+          return { table: existing.table, extended, extensionDefaults };
         }
         // カタログから取り込んだスキーマや spec に合わせ直したテーブルは、Table だけが
         // 古い定義のままである。呼び出し側が渡した既定値で作り直す
@@ -1087,7 +1091,6 @@ export class Store {
   async inspectTableRegistration(name: string): Promise<{
     readonly tableType: "createTable" | "createJsonTable" | undefined;
     readonly extensionDefaults: ColumnDefaults | undefined;
-    readonly fieldIds: TableFieldIds | undefined;
   }> {
     this.#ensureOpen();
     validateName("table name", name);
@@ -1095,11 +1098,7 @@ export class Store {
     if (value.kind !== "inspectedTable") {
       throw new Error(`unexpected response: expected inspectedTable, actual=${value.kind}`);
     }
-    return {
-      tableType: value.tableType,
-      extensionDefaults: value.extensionDefaults,
-      fieldIds: value.fieldIds,
-    };
+    return { tableType: value.tableType, extensionDefaults: value.extensionDefaults };
   }
 
   /**
