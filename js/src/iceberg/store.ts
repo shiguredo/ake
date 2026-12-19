@@ -324,6 +324,18 @@ function isSameFieldDefinitions(
   );
 }
 
+/** 2 つの field ID の対応が、カラムの数と順序まで含めて同じかどうかを返す */
+function sameTableFieldIds(left: TableFieldIds, right: TableFieldIds): boolean {
+  return (
+    left.partitionColumnId === right.partitionColumnId &&
+    left.fields.length === right.fields.length &&
+    left.fields.every(
+      (field, index) =>
+        field.name === right.fields[index]?.name && field.id === right.fields[index]?.id,
+    )
+  );
+}
+
 /**
  * 現在のカラム定義に対して、登録しようとしているスキーマがどう違うかを返す
  *
@@ -1015,10 +1027,9 @@ interface SchemaRewriteResult {
   /** 未公開のセグメントのうち、書き直して置き換えたもの */
   readonly replacedUnpublished: readonly SegmentInfo[];
   /**
-   * 書き直しの前に削除待ちへ登録した出力のパス
+   * 書き直しの出力のうち、削除待ちへ登録したパス
    *
-   * 書き直しの途中でタブが落ちた場合も、再起動時の GC がこの出力を消し、
-   * 元の入力だけから行を復旧できるようにする。
+   * 公開に失敗した場合の後始末で、同じ出力を二重に登録しないために使う。
    */
   readonly preRetiredPaths: ReadonlySet<string>;
 }
@@ -1312,6 +1323,21 @@ export class IcebergStore {
     const registered = this.#tables.get(name);
     if (registered !== undefined && registered.kind !== "scalar") {
       throw new TableKindMismatchError(name);
+    }
+    // このタブの定義が変わっていなくても、別のタブが共有エンジンのスキーマを
+    // 広げている場合がある。ローカルの早期 return より先に、共有エンジンの現在の
+    // 登録を確かめる
+    if (registered !== undefined) {
+      const shared = await this.#store.inspectTableRegistration(name);
+      if (shared.tableType === "createJsonTable") {
+        throw new TableKindMismatchError(name);
+      }
+      if (
+        shared.fieldIds !== undefined &&
+        !sameTableFieldIds(registered.fieldIds, shared.fieldIds)
+      ) {
+        throw new SchemaMismatchError(name, "shared engine registration differs");
+      }
     }
     const record = await this.#catalog.load(name);
     this.#ensureCatalogKind(name, record, "scalar");
@@ -2444,11 +2470,13 @@ export class IcebergStore {
           `cannot rewrite an unpublished segment for a schema change: table=${table}, paths=${JSON.stringify(paths)}; register the table with the extended schema and its defaults before committing`,
         );
       }
+      // 削除待ちの登録に失敗しても、外側の失敗時の後始末がこの出力を一覧から外せるよう、
+      // 登録を待たずに控えておく
+      outputPaths.add(result.path);
       // エンジンが実際に確定した出力だけを削除待ちへ登録する。連番を予測すると、
       // 別のタブが同じテーブルへ追記したセグメントのパスと衝突し、その行を消しかねない。
       await this.#catalog.publishMaintenance([], new Map(), new Set([result.path]));
       preRetiredPaths.add(result.path);
-      outputPaths.add(result.path);
       // 入力の一部しか置き換えていない場合は、残った古いスキーマのセグメントを公開しない。
       // 出力は先に控えてあり、呼び出し側の失敗時の後始末が退役させる
       if (result.replaced !== paths.length) {

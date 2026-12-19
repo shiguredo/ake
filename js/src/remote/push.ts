@@ -11,7 +11,7 @@
 // oxlint-disable import/max-dependencies -- リモートの公開 API と再試行を 1 か所で扱うため
 
 import type { CatalogRecord } from "../iceberg/catalog.ts";
-import { PartitionSpecMismatchError, SchemaMismatchError } from "../iceberg/errors.ts";
+import { SchemaMismatchError } from "../iceberg/errors.ts";
 import { buildIcebergFromFields } from "../iceberg/export.ts";
 import type { IcebergTableData } from "../iceberg/export.ts";
 import type { CatalogSnapshot } from "../iceberg/store.ts";
@@ -507,7 +507,6 @@ async function pushTableAttempt(
   } catch (error) {
     if (
       error instanceof SchemaMismatchError ||
-      error instanceof PartitionSpecMismatchError ||
       error instanceof IcebergRestProtocolError ||
       error instanceof PushStateInitializationRequiredError
     ) {

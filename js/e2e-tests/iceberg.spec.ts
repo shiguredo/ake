@@ -1625,6 +1625,38 @@ test("別のタブがカラム追加後にそのカラムで spec を公開し�
   }
 });
 
+test("別のタブがスキーマを広げた未公開の状態では、このタブは旧スキーマで取得し直せない", async ({
+  page,
+}) => {
+  const directory = `iceberg-shared-unpublished-schema-${crypto.randomUUID()}`;
+  await page.goto("/iceberg.html");
+  await page.waitForFunction(() => typeof window.icebergExperiment === "object");
+
+  const second = await page.context().newPage();
+  try {
+    await second.goto("/iceberg.html");
+    await second.waitForFunction(() => typeof window.icebergExperiment === "object");
+    await page.evaluate((name) => window.icebergExperiment.openIcebergShared(name), directory);
+    await page.evaluate(() => {
+      window.icebergExperiment.appendIcebergShared();
+    });
+    assert.equal(await page.evaluate(() => window.icebergExperiment.commitIcebergShared()), 1);
+    // 別のタブが共有エンジンのスキーマだけを広げ、まだ公開していない
+    await second.evaluate((name) => window.icebergExperiment.openIcebergShared(name), directory);
+    await second.evaluate(() => window.icebergExperiment.extendIcebergSharedSchema());
+    // このタブのローカル定義は旧スキーマのままだが、共有エンジンの登録と合わないため
+    // 旧スキーマで取得し直すと拒否される
+    assert.equal(
+      await page.evaluate(() => window.icebergExperiment.reopenIcebergSharedBasic()),
+      "SchemaMismatchError",
+    );
+  } finally {
+    await second.evaluate(() => window.icebergExperiment.closeIcebergShared()).catch(() => {});
+    await page.evaluate(() => window.icebergExperiment.closeIcebergShared()).catch(() => {});
+    await second.close();
+  }
+});
+
 test("別のタブがスキーマを広げて公開しても、こちらの未公開セグメントを旧スキーマで公開しない", async ({
   page,
 }) => {

@@ -1087,6 +1087,7 @@ export class Store {
   async inspectTableRegistration(name: string): Promise<{
     readonly tableType: "createTable" | "createJsonTable" | undefined;
     readonly extensionDefaults: ColumnDefaults | undefined;
+    readonly fieldIds: TableFieldIds | undefined;
   }> {
     this.#ensureOpen();
     validateName("table name", name);
@@ -1094,7 +1095,11 @@ export class Store {
     if (value.kind !== "inspectedTable") {
       throw new Error(`unexpected response: expected inspectedTable, actual=${value.kind}`);
     }
-    return { tableType: value.tableType, extensionDefaults: value.extensionDefaults };
+    return {
+      tableType: value.tableType,
+      extensionDefaults: value.extensionDefaults,
+      fieldIds: value.fieldIds,
+    };
   }
 
   /**

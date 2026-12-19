@@ -7068,6 +7068,27 @@ async function registerExtendedIcebergShared(): Promise<void> {
   state.extendedTable = await state.store.openTable(BASIC_TABLE, EXTENDED_SCHEMA);
 }
 
+/**
+ * 共有エンジンで別のタブがスキーマを広げた後に、このタブが旧スキーマで取得し直す
+ *
+ * このタブのローカル定義が変わっていなくても、共有エンジンの登録と食い違う場合は
+ * 拒否されなければならない。結果のエラー種別を文字列で返す。
+ */
+async function reopenIcebergSharedBasic(): Promise<string> {
+  if (sharedIceberg === undefined) {
+    throw new Error("shared iceberg experiment is not open");
+  }
+  try {
+    await sharedIceberg.store.openTable(BASIC_TABLE, BASIC_SCHEMA);
+    return "ok";
+  } catch (error) {
+    if (error instanceof SchemaMismatchError) {
+      return "SchemaMismatchError";
+    }
+    throw error;
+  }
+}
+
 /** 登録し直した共有のテーブルへ、追加したカラムを含む行を 1 つ追加する */
 function appendExtendedIcebergShared(): void {
   const state = sharedIceberg;
@@ -9072,6 +9093,7 @@ declare global {
       registerIcebergShared: (partition: PartitionSpec) => Promise<void>;
       readIcebergShared: () => Promise<number>;
       extendIcebergSharedSchema: typeof extendIcebergSharedSchema;
+      reopenIcebergSharedBasic: () => Promise<string>;
       registerExtendedIcebergShared: () => Promise<void>;
       appendExtendedIcebergShared: () => void;
       readIcebergSharedNotes: () => Promise<string[]>;
@@ -9168,6 +9190,7 @@ window.icebergExperiment = {
   registerIcebergShared,
   readIcebergShared,
   extendIcebergSharedSchema,
+  reopenIcebergSharedBasic,
   registerExtendedIcebergShared,
   appendExtendedIcebergShared,
   readIcebergSharedNotes,
