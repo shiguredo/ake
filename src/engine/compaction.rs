@@ -1237,9 +1237,9 @@ fn visible_schema(schema: &Schema) -> Result<Schema, crate::parquet::error::Erro
 ///
 /// ユーザーのカラムは名前、型、NULL の許容、field ID、VARIANT の切り出し定義まで一致させる。
 /// 登録後に追加したカラムが入力に無い場合は、古いスキーマのセグメントとして許す。パーティション
-/// 用カラムは名前だけを確かめる。復旧後の登録で合成列の ID が保存値と揃っていない場合でも、
-/// 古いスキーマのセグメントどうしをまとめられるようにするためである。入力に登録済みスキーマより
-/// 多くのユーザーカラムがあれば false にする。
+/// 用カラムは名前、型、NULL の許容を確かめ、field ID だけを比較しない。復旧後の登録で合成列の
+/// ID が保存値と揃っていない場合でも、古いスキーマのセグメントどうしをまとめられるようにする
+/// ためである。入力に登録済みスキーマより多くのユーザーカラムがあれば false にする。
 fn matches_registered_schema(visible: &Schema, registered: &Schema) -> bool {
     let (
         Some((visible_partition, visible_fields)),
@@ -1252,6 +1252,8 @@ fn matches_registered_schema(visible: &Schema, registered: &Schema) -> bool {
         return false;
     };
     if visible_partition.name() != registered_partition.name()
+        || visible_partition.data_type() != registered_partition.data_type()
+        || visible_partition.is_nullable() != registered_partition.is_nullable()
         || visible_fields.len() > registered_fields.len()
     {
         return false;
@@ -1435,4 +1437,54 @@ fn output_batch_with_columns(
         columns.push(last_updated);
     }
     ColumnBatch::new(columns)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::iceberg::schema::PARTITION_COLUMN_NAME;
+
+    /// 登録済みのスキーマと同じ user 列と、末尾のパーティション用カラムを持つスキーマを作る。
+    fn schema_with_fields(fields: Vec<Field>) -> Schema {
+        Schema::new(fields).expect("テストのスキーマは正しい")
+    }
+
+    /// 通常のコンパクションでは、パーティション用カラムの型と NULL の許容を照合する。
+    ///
+    /// 合成列の field ID だけは、復旧後の登録で ID が揃わない場合があるため比較しない。
+    #[test]
+    fn normal_compaction_checks_partition_column_type_and_nullability() {
+        let value = Field::new("value", DataType::Int64).with_field_id(1);
+        let registered = schema_with_fields(vec![
+            value.clone(),
+            Field::nullable(PARTITION_COLUMN_NAME, DataType::Timestamp).with_field_id(2),
+        ]);
+        assert!(matches_registered_schema(&registered, &registered));
+
+        // 合成列の ID が違っても、名前、型、NULL の許容が同じなら通常コンパクションできる。
+        let other_id = schema_with_fields(vec![
+            value.clone(),
+            Field::nullable(PARTITION_COLUMN_NAME, DataType::Timestamp).with_field_id(99),
+        ]);
+        assert!(matches_registered_schema(&other_id, &registered));
+
+        let wrong_type = schema_with_fields(vec![
+            value.clone(),
+            Field::nullable(PARTITION_COLUMN_NAME, DataType::Int64).with_field_id(2),
+        ]);
+        assert!(!matches_registered_schema(&wrong_type, &registered));
+
+        let not_nullable = schema_with_fields(vec![
+            value.clone(),
+            Field::new(PARTITION_COLUMN_NAME, DataType::Timestamp).with_field_id(2),
+        ]);
+        assert!(!matches_registered_schema(&not_nullable, &registered));
+
+        // ユーザーカラムの field ID は、これまでどおり変更を拒否する。
+        let wrong_user_id = schema_with_fields(vec![
+            value.with_field_id(5),
+            Field::nullable(PARTITION_COLUMN_NAME, DataType::Timestamp).with_field_id(2),
+        ]);
+        assert!(!matches_registered_schema(&wrong_user_id, &registered));
+    }
 }

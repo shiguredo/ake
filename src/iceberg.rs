@@ -384,28 +384,26 @@ pub fn build_snapshot_with_ids(
     } else {
         schema::partition_field_ids(input.partitions)
     };
-    if input.operation == Operation::Append {
-        // 同じ spec ID のまま manifest が使っていた ID を変更すると、新旧の Avro 定義が食い違う。
-        for entry in input
-            .previous_manifests
-            .iter()
-            .filter(|entry| entry.content == 0)
-        {
-            let spec_id = entry.partition_spec_id;
-            let actual = usize::try_from(spec_id)
-                .ok()
-                .and_then(|id| partition_field_ids.per_spec().get(id))
-                .ok_or_else(|| {
-                    format!(
-                        "previous iceberg manifest spec is not in the history: spec-id={spec_id}"
-                    )
-                })?;
-            if actual != entry.partition_field_ids {
-                return Err(format!(
-                    "iceberg partition field ids do not match previous manifest: spec-id={spec_id}, expected={:?}, actual={actual:?}",
-                    entry.partition_field_ids
-                ));
-            }
+    // 同じ spec ID のまま ID を変更すると、再利用する manifest の Avro 定義や、
+    // 保持するスナップショットが参照する manifest の定義が新しい metadata と食い違う。
+    // Append に限らず、Replace や Delete でも既存 spec の ID は変えてはならない。
+    for entry in input
+        .previous_manifests
+        .iter()
+        .filter(|entry| entry.content == 0)
+    {
+        let spec_id = entry.partition_spec_id;
+        let actual = usize::try_from(spec_id)
+            .ok()
+            .and_then(|id| partition_field_ids.per_spec().get(id))
+            .ok_or_else(|| {
+                format!("previous iceberg manifest spec is not in the history: spec-id={spec_id}")
+            })?;
+        if actual != entry.partition_field_ids {
+            return Err(format!(
+                "iceberg partition field ids do not match previous manifest: spec-id={spec_id}, expected={:?}, actual={actual:?}",
+                entry.partition_field_ids
+            ));
         }
     }
     let default_spec_id = usize::try_from(input.default_spec_id)
@@ -3426,6 +3424,20 @@ mod deletion_snapshot_tests {
             assert!(
                 error.contains("partition field ids"),
                 "実際のエラー: {error}"
+            );
+        }
+        // Replace と Delete では前の manifest を再利用しなくても、保持するスナップショットが
+        // 新しい metadata の spec 定義を参照するため、既存 spec の ID を変更してはならない。
+        for operation in [Operation::Replace, Operation::Delete] {
+            let changed = SnapshotInput {
+                operation,
+                ..second
+            };
+            let error = build_snapshot_with_ids(&changed, None, Some(&[1006]))
+                .expect_err("既存 spec の ID を変更してはならない");
+            assert!(
+                error.contains("partition field ids"),
+                "operation={operation:?}, 実際のエラー: {error}"
             );
         }
         let next = build_snapshot_with_ids(&second, None, Some(&[1005]))
