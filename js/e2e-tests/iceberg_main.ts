@@ -6639,11 +6639,14 @@ async function retentionPartitionUnitScenario(): Promise<Record<string, unknown>
     compaction: { automatic: false },
   });
   try {
-    boundaryError = await errorOfOperation(() =>
-      boundaryStore.openTable(BASIC_TABLE, BASIC_SCHEMA, { retention: { maxAgeMs: 3_600_000 } }),
-    );
-    // パーティションの変更を検証するため、保持期間の境界で開いたテーブルを先に公開する
-    await boundaryStore.commit();
+    boundaryError = await errorOfOperation(async () => {
+      const table = await boundaryStore.openTable(BASIC_TABLE, BASIC_SCHEMA, {
+        retention: { maxAgeMs: 3_600_000 },
+      });
+      // パーティションの変更を検証するため、保持期間の境界で開いたテーブルに 1 行入れて公開する
+      table.append({ id: 1, value: 1, name: "row" });
+      await boundaryStore.commit();
+    });
     errors["jsonTable"] = await errorOfOperation(() =>
       boundaryStore.openJsonTable(JSON_TABLE, JSON_SCHEMA, { retention: { maxAgeMs: 3_599_999 } }),
     );
