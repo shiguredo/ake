@@ -21,7 +21,7 @@ Browser Data Lake Ake (#CC543A) は、ブラウザで動作する [Apache Iceber
 ## 特徴
 
 - ブラウザ対応
-  - サーバが要らない。push を使わない限り、データはブラウザの外へ出ない
+  - サーバが要らない。リモートへ送らない限り、データはブラウザの外へ出ない
   - 重い処理をしても画面が固まらない
   - 複数のタブで同じデータを共有できる
   - 落ちても中途半端なファイルを残さない
@@ -219,11 +219,11 @@ Browser Data Lake Ake は鍵を保存しないため、次に開くときも同�
 
 詳しくは [API リファレンス](docs/API.md#parquet-の暗号化) を参照してください。
 
-### リモートへの push
+### リモートへ送る
 
-ブラウザに保存したデータをリモートの Iceberg テーブルに追記できます。初回はすべての行を送り、2 回目からは前回の push 以降に追加した行だけを送ります。
+ブラウザに保存したデータをリモートの Iceberg テーブルに追記できます。初回はすべての行を送り、2 回目からは前回の送信以降に追加した行だけを送ります。
 
-次の例では、`rtc_stats` テーブルに追加した行を保存してから、[Amazon S3 Tables](https://docs.aws.amazon.com/AmazonS3/latest/userguide/s3-tables-tables.html) に送ります。初回の push で送信先にテーブルがなければ同じ名前で作成し、名前空間が無ければ `owner: "ake"` で作成します。
+次の例では、作成したテーブルに追加した行を保存してから、[Amazon S3 Tables](https://docs.aws.amazon.com/AmazonS3/latest/userguide/s3-tables-tables.html) に送ります。送信先にテーブルがなければ同じ名前で作成し、名前空間が無ければ作成します。
 
 ```typescript
 import { sigV4Auth } from "@shiguredo/ake";
@@ -235,6 +235,7 @@ await store.commit();
 // tableBucketArn はテーブルバケットの ARN、credentials は AWS の一時認証情報
 await store.push({
   table: "rtc_stats",
+  // 名前空間が無ければ owner: "ake" で作成される
   namespace: ["webrtc"],
   remoteTable: "rtc_stats",
   catalog: {
@@ -251,7 +252,7 @@ await store.push({
 });
 ```
 
-[Apache Polaris](https://polaris.apache.org/) を使う場合は、`warehouse` にカタログ名を指定します。データの保存先には S3 または S3 API 互換オブジェクトストレージを使えます。
+[Apache Polaris](https://polaris.apache.org/) を使う場合は、カタログ名を指定します。データの保存先には S3 または S3 API 互換オブジェクトストレージを使えます。
 
 ```typescript
 import { bearerAuth } from "@shiguredo/ake";
@@ -266,6 +267,7 @@ await store.push({
   remoteTable: "rtc_stats",
   catalog: {
     uri: "https://polaris.example.com/api/catalog",
+    // Polaris のカタログ名
     warehouse: "ake",
     auth: bearerAuth(token),
   },
@@ -273,7 +275,24 @@ await store.push({
 });
 ```
 
-暗号化したストアからは push できません。前回の push 後にコンパクションなどで送信済みのファイルが置き換わった場合や、送信先のテーブルを作り直した場合、次の push は `PushStateInitializationRequiredError` で失敗します。その場合は `store.initializePushState(options)` で宛先の状態を初期化してから push し直します。次回は全ファイルを送るため、リモートに行が残っていれば重複し得ます。
+暗号化したストアからは送信できません。前回の送信後にコンパクションなどで送信済みのファイルが置き換わった場合や、送信先のテーブルを作り直した場合、次の送信は失敗します。その場合は、送信先の状態を初期化してから送り直します。次回は全ファイルを送るため、リモートに行が残っていれば重複し得ます。
+
+```typescript
+// 送信先の状態を初期化する
+await store.initializePushState({
+  table: "rtc_stats",
+  namespace: ["webrtc"],
+  remoteTable: "rtc_stats",
+  catalog: {
+    uri: `https://s3tables.${region}.amazonaws.com/iceberg`,
+    warehouse: tableBucketArn,
+  },
+  storage: {
+    endpoint: `https://s3.${region}.amazonaws.com`,
+    region,
+  },
+});
+```
 
 詳しくは [API リファレンス](docs/API.md#リモートへの-push) を参照してください。
 
