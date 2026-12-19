@@ -704,24 +704,34 @@ function pushTargetOf(
     throw new TypeError(`${method}.storage.region must be a non-empty string`);
   }
   const storePath = normalizePushStorePath(options.storePath, method);
+  const catalogBase = icebergRestCatalogBaseUri(options.catalog.uri);
+  const storageBase = normalizedS3EndpointOf(options.storage.endpoint);
+  const warehouse = options.catalog.warehouse ?? "";
   const normalizedScope = JSON.stringify([
-    icebergRestCatalogBaseUri(options.catalog.uri),
-    options.catalog.warehouse ?? "",
-    normalizedS3EndpointOf(options.storage.endpoint),
+    catalogBase,
+    warehouse,
+    storageBase,
     options.storage.region,
   ]);
-  const rawScope = JSON.stringify([
-    options.catalog.uri,
-    options.catalog.warehouse ?? "",
-    options.storage.endpoint,
-    options.storage.region,
-  ]);
+  // 旧版は接続先の生値でキーを作っていた。正規化前の表記として、通常の入力、
+  // 正規化後、末尾にスラッシュを付けたものの組み合わせをすべて検出できるようにする。
+  const catalogForms = new Set([options.catalog.uri, catalogBase, `${catalogBase}/`]);
+  const storageForms = new Set([options.storage.endpoint, storageBase, `${storageBase}/`]);
+  const legacyStateScopes = new Set<string>();
+  for (const catalog of catalogForms) {
+    for (const storage of storageForms) {
+      const scope = JSON.stringify([catalog, warehouse, storage, options.storage.region]);
+      if (scope !== normalizedScope) {
+        legacyStateScopes.add(scope);
+      }
+    }
+  }
   return {
     table: options.table,
     namespace: options.namespace,
     ...(storePath === undefined ? {} : { storePath }),
     stateScope: normalizedScope,
-    ...(rawScope === normalizedScope ? {} : { legacyStateScopes: [rawScope] }),
+    ...(legacyStateScopes.size === 0 ? {} : { legacyStateScopes: [...legacyStateScopes] }),
   };
 }
 

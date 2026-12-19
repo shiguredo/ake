@@ -433,6 +433,12 @@ export function lastPushStatus(
   metadata: TableMetadata,
   lastSnapshotId: bigint,
 ): "present" | "unknown" | "removed" {
+  const byId = new Map(metadata.snapshots.map((snapshot) => [snapshot.snapshotId, snapshot]));
+  if (byId.size !== metadata.snapshots.length) {
+    throw new Error(
+      `cannot verify the last pushed snapshot: expected=unique snapshot IDs, actual=${byId.size} distinct IDs for ${metadata.snapshots.length} snapshots`,
+    );
+  }
   if (metadata.currentSnapshotId === lastSnapshotId) {
     return "present";
   }
@@ -440,12 +446,6 @@ export function lastPushStatus(
     // 前回の push が成功していれば main はそのスナップショットを指していた。空に戻った
     // 時点で、履歴に残っているかどうかにかかわらず main からは外れている
     return "removed";
-  }
-  const byId = new Map(metadata.snapshots.map((snapshot) => [snapshot.snapshotId, snapshot]));
-  if (byId.size !== metadata.snapshots.length) {
-    throw new Error(
-      `cannot verify the last pushed snapshot: expected=unique snapshot IDs, actual=${byId.size} distinct IDs for ${metadata.snapshots.length} snapshots`,
-    );
   }
   let id: bigint | undefined = metadata.currentSnapshotId ?? undefined;
   const visited = new Set<bigint>();

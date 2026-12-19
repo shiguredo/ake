@@ -243,7 +243,10 @@ test("push 先との対応が欠けた状態や、別のテーブルの再送要
   // 再送時にテーブル形式を変更する更新が紛れ込んでいても実行しない。
   const upgrade = {
     ...pending.request,
-    updates: [{ action: "upgrade-format-version", formatVersion: 3 }, ...pending.request.updates],
+    updates: [
+      { action: "upgrade-format-version", formatVersion: 3 },
+      ...pending.request.updates.slice(1),
+    ],
   };
   assertInvalidState({ ...state, pending: { ...pending, request: upgrade } });
   assertInvalidState({ writerId, last });
