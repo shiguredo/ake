@@ -510,7 +510,7 @@ engine.append(table, &batch.finish(), now_monotonic_ms)?;
   - 同じテーブルの同じパーティションにあり、連番が隣り合う、確定済みのセグメント
   - `segment_max_bytes` より小さく、入力の合計サイズが `segment_max_bytes` 以下になるもの
   - スキーマが同じもの。過去のパーティションのセグメントも対象になる
-  - 登録済みのテーブルでは、入力のユーザーカラムが登録したスキーマの先頭部分と名前・型・NULL の許容・field ID・VARIANT の切り出し定義まで一致していること。パーティション用カラムは名前が一致していればよく、復旧後の登録で合成列の ID がまだ保存値と揃っていない場合も古いスキーマのセグメントどうしをまとめられる
+  - 登録済みのテーブルでは、入力のユーザーカラムが登録したスキーマの先頭部分と名前・型・NULL の許容・field ID・VARIANT の切り出し定義まで一致していること。パーティション用カラムは名前、型、NULL の許容、field ID が一致していること
 - まとめ方
   - `Action::Read` で元のファイルを 1 つずつ読み、ローグループごとに行を取り出して 1 つのセグメントへ書き直す
   - 書き直したセグメントは、まとめた連番の範囲を名前に持つ (`000002-000005.parquet`)
@@ -603,6 +603,8 @@ for column in &batch.columns {
 
 `ake::parquet::encoder::ParquetEncoder` は、`Schema` と `EncoderOptions` から作り、`ColumnBatch` を追加して Parquet のバイト列を逐次出力する。`Engine` を使わずに Parquet を書きたい場合に使う。
 
+`Field::with_field_id` を指定したカラムだけ、Footer に field ID を書く。指定しないカラムには field ID を書かない。`Engine` 経由で書く場合は、テーブルの登録時に確定した field ID が書かれる。
+
 | メソッド | 内容 |
 | --- | --- |
 | `new(schema, options)` | エンコーダーを作る |
@@ -666,7 +668,7 @@ tables/<テーブル名>/p/<epoch_ms>/000002-000005.parquet  連番 2 から 5 �
 | `DuplicateTable` | 同じ名前のテーブルが既にある |
 | `UnknownTable` | 存在しないテーブルを指定した |
 | `SchemaChangeNotAppendOnly` | 既存のカラムを変更・削除するスキーマ変更である。既存 VARIANT カラムの切り出し定義を変更する場合を含む |
-| `InvalidSchema` | スキーマの field ID が正しくない。範囲外、重複、ID の枯渇、既存 ID の変更、追加するカラムに最大 ID 以下の値を指定した場合、VARIANT の切り出し定義だけを変えて field ID を変更する場合など |
+| `InvalidSchema` | スキーマの field ID が正しくない。範囲外、重複、ID の枯渇、既存 ID の変更、追加するカラムに最大 ID 以下の値を指定した場合、VARIANT の切り出し定義を変えずに field ID だけを変更する場合など |
 | `NotReady` | 起動時の復旧が完了していない、または復旧に失敗している |
 | `CompactionInProgress` | コンパクションが進行中のため、セグメントを一覧から外せない。完了を待ってから、もう一度呼ぶ |
 | `MonotonicTimeWentBackwards` | 単調時計が、前に受け付けた値より小さかった。状態は変化しない |

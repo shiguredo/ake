@@ -7,11 +7,13 @@ use ake::config::EngineConfig;
 use ake::engine::Engine;
 use ake::error::Error;
 use ake::event::Event;
+use ake::iceberg::schema::PartitionTransform;
 use ake::id::{OperationId, TableId};
 use ake::notification::Notification;
 use ake::parquet::column::{Column, ColumnBatch, Values};
 use ake::parquet::reader::ParquetReader;
 use ake::parquet::schema::{DataType, Field, Schema};
+use ake::partition::{PartitionSpec, PartitionSpecs};
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::memory_storage::MemoryStorage;
@@ -445,11 +447,20 @@ fn segments_with_different_schemas_are_merged_separately() {
     storage.run(&mut engine);
     notifications(&mut engine);
     let wider = Schema::new(vec![
-        Field::new("value", DataType::Int64),
-        Field::nullable("label", DataType::String),
+        Field::new("value", DataType::Int64).with_field_id(1),
+        Field::nullable("label", DataType::String).with_field_id(3),
     ])
     .expect("スキーマは正しい");
-    let table = engine.create_table("clock", wider).expect("作成できる");
+    // 復旧したセグメントのパーティション用カラム ID を保つ。ID を省略すると新しい
+    // 採番になり、通常コンパクションの出力を公開するときに登録済みの ID と食い違う。
+    let table = engine
+        .create_table_with_partitions_and_ids(
+            "clock",
+            wider,
+            PartitionSpecs::single(PartitionSpec::time(PartitionTransform::Hour)),
+            Some(2),
+        )
+        .expect("作成できる");
     for _ in 0..2 {
         let batch = ColumnBatch::new(vec![
             Column::int64(vec![7]),

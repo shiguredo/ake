@@ -387,11 +387,7 @@ pub fn build_snapshot_with_ids(
     // 同じ spec ID のまま ID を変更すると、再利用する manifest の Avro 定義や、
     // 保持するスナップショットが参照する manifest の定義が新しい metadata と食い違う。
     // Append に限らず、Replace や Delete でも既存 spec の ID は変えてはならない。
-    for entry in input
-        .previous_manifests
-        .iter()
-        .filter(|entry| entry.content == 0)
-    {
+    for entry in input.previous_manifests {
         let spec_id = entry.partition_spec_id;
         let actual = usize::try_from(spec_id)
             .ok()
@@ -3466,6 +3462,26 @@ mod deletion_snapshot_tests {
                 "実際のエラー: {error}"
             );
         }
+        // 削除 manifest も保持スナップショットから参照されるため、データ manifest と同じく
+        // 履歴に無い spec や field ID の変更を拒否する。
+        let delete_manifest = super::PreviousManifestEntry {
+            content: 1,
+            partition_spec_id: 1,
+            ..super::PreviousManifestEntry::from(&first.manifest_entries[0])
+        };
+        let error = build_snapshot_with_ids(
+            &SnapshotInput {
+                previous_manifests: &[delete_manifest],
+                ..second
+            },
+            None,
+            Some(&[1005]),
+        )
+        .expect_err("削除 manifest の spec も検証する");
+        assert!(
+            error.contains("not in the history"),
+            "実際のエラー: {error}"
+        );
     }
 
     /// 旧版は合成列に 1000000 を固定し、追加列はユーザー列だけの連番で採番していた。

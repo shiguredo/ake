@@ -1875,6 +1875,20 @@ mod tests {
                 .try_into()
                 .expect("fields は配列である");
             assert!(!fields.is_empty(), "fields が空である");
+            if expected_name == "manifest_file" {
+                // v2/v3 の標準名と field ID を固定する。レコードは名前ではなく位置で
+                // 書いているため、スキーマの名前だけが誤っても書き出しは成功してしまう。
+                for expected in [
+                    "\"name\":\"added_files_count\",\"type\":\"int\",\"field-id\":504",
+                    "\"name\":\"existing_files_count\",\"type\":\"int\",\"field-id\":505",
+                    "\"name\":\"deleted_files_count\",\"type\":\"int\",\"field-id\":506",
+                ] {
+                    assert!(
+                        MANIFEST_LIST_SCHEMA.contains(expected),
+                        "manifest list の標準フィールド定義がない: {expected}"
+                    );
+                }
+            }
         }
     }
 

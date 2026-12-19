@@ -1237,9 +1237,9 @@ fn visible_schema(schema: &Schema) -> Result<Schema, crate::parquet::error::Erro
 ///
 /// ユーザーのカラムは名前、型、NULL の許容、field ID、VARIANT の切り出し定義まで一致させる。
 /// 登録後に追加したカラムが入力に無い場合は、古いスキーマのセグメントとして許す。パーティション
-/// 用カラムは名前、型、NULL の許容を確かめ、field ID だけを比較しない。復旧後の登録で合成列の
-/// ID が保存値と揃っていない場合でも、古いスキーマのセグメントどうしをまとめられるようにする
-/// ためである。入力に登録済みスキーマより多くのユーザーカラムがあれば false にする。
+/// 用カラムも名前、型、NULL の許容、field ID を照合する。合成列の ID が登録と違うセグメントを
+/// 通常コンパクションで書き直すと、公開時に登録した ID と出力の ID が食い違うためである。
+/// 入力に登録済みスキーマより多くのユーザーカラムがあれば false にする。
 fn matches_registered_schema(visible: &Schema, registered: &Schema) -> bool {
     let (
         Some((visible_partition, visible_fields)),
@@ -1254,6 +1254,7 @@ fn matches_registered_schema(visible: &Schema, registered: &Schema) -> bool {
     if visible_partition.name() != registered_partition.name()
         || visible_partition.data_type() != registered_partition.data_type()
         || visible_partition.is_nullable() != registered_partition.is_nullable()
+        || visible_partition.field_id() != registered_partition.field_id()
         || visible_fields.len() > registered_fields.len()
     {
         return false;
@@ -1449,9 +1450,7 @@ mod tests {
         Schema::new(fields).expect("テストのスキーマは正しい")
     }
 
-    /// 通常のコンパクションでは、パーティション用カラムの型と NULL の許容を照合する。
-    ///
-    /// 合成列の field ID だけは、復旧後の登録で ID が揃わない場合があるため比較しない。
+    /// 通常のコンパクションでは、パーティション用カラムの型、NULL の許容、field ID を照合する。
     #[test]
     fn normal_compaction_checks_partition_column_type_and_nullability() {
         let value = Field::new("value", DataType::Int64).with_field_id(1);
@@ -1461,12 +1460,12 @@ mod tests {
         ]);
         assert!(matches_registered_schema(&registered, &registered));
 
-        // 合成列の ID が違っても、名前、型、NULL の許容が同じなら通常コンパクションできる。
+        // 合成列の ID が違うと、登録した ID と出力の Footer が食い違うため拒否する。
         let other_id = schema_with_fields(vec![
             value.clone(),
             Field::nullable(PARTITION_COLUMN_NAME, DataType::Timestamp).with_field_id(99),
         ]);
-        assert!(matches_registered_schema(&other_id, &registered));
+        assert!(!matches_registered_schema(&other_id, &registered));
 
         let wrong_type = schema_with_fields(vec![
             value.clone(),
