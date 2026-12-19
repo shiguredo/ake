@@ -57,7 +57,9 @@ tables/<table>/p/<epoch_ms>/<segment>.parquet
 
 復旧は、ファイルを列挙できなかった場合と、旧レイアウトのセグメントを見つけた場合に失敗する。旧レイアウトは 4 要素 (`tables/<table>/partition_start_ms=<ms>/<segment>`) と、旧 Hive 形式の 5 要素 (`tables/<table>/partition_ms=<ms>/partition_start_ms=<ms>/<segment>`) のどちらも対象であり、移行は行わない。時間 transform のウィンドウへの整列は、パスからは spec ID と開始時刻だけが分かるため、テーブルの spec が分かるテーブルの作成時に検証する。整列していないパーティションは `PartitionKindMismatch` として拒否する。
 
-パスは不透明であるため、DuckDB の `hive_partitioning` でパーティションの値をカラムとして読むことはできない。パーティションの開始時刻は、データファイルの `_ake_partition_start` カラムから読む。Iceberg の読み取りでも、パーティションの開始時刻がデータの `_ake_partition_start` (timestamp) として現れ、partition spec の時間 transform はテーブルで指定したもの (`hour`、`day`、`month`) になる。partition spec のフィールド名は field ID から作る `_ake_partition_<field-id>` であり、データのカラム名とは別である。`partition_ms` と `partition_start_ms` は、以前の Hive 形式のパスを `hive_partitioning` で読むときに現れる名前であるため、テーブルのカラム名には引き続き使えない。
+パスは不透明であるため、DuckDB の `hive_partitioning` でパーティションの値をカラムとして読むことはできない。パーティションの開始時刻は、データファイルの `_ake_partition_start` カラムから読む。ユーザーのデータに時刻のカラムがなくても、取り込み時刻を基準にした保持期間と同じウィンドウを Iceberg で表せるよう、Ake がこのカラムを追加する。
+
+Iceberg では `_ake_partition_start` の型は `timestamptz` である。partition spec の時間 transform (`hour`、`day`、`month`) は、このカラムの field ID を `source-id` として参照する。partition spec のフィールド名は変換結果の `field-id` から作る `_ake_partition_<field-id>` であり、データのカラム名とは別である。`partition_ms` と `partition_start_ms` は、以前の Hive 形式のパスを `hive_partitioning` で読むときに現れる名前であるため、テーブルのカラム名には引き続き使えない。
 
 ## 4. 設定
 

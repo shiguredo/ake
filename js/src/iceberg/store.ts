@@ -18,7 +18,14 @@
 // カタログ、削除、読み取り、保持を 1 か所で調停するため、依存が多くなる
 // oxlint-disable import/max-dependencies
 
+import { readParquetFooter } from "../api/parquet.ts";
+import type {
+  ParquetColumnType,
+  ParquetFooter,
+  ParquetVariantShreddedField,
+} from "../api/parquet.ts";
 import { importEncryptionKey } from "../encryption/aes_gcm.ts";
+import { decryptParquet } from "../encryption/parquet.ts";
 import { jsonColumnsOf, jsonShreddedKeysOf } from "../json.ts";
 import type { JsonSchema, JsonTable } from "../json.ts";
 import { acquireReadLock, acquireWriteLock, catalogLockName } from "../lock.ts";
@@ -32,13 +39,30 @@ import {
   validatePartition,
 } from "../partition.ts";
 import type { PartitionHistory } from "../partition.ts";
-import { IcebergRestCatalogClient } from "../remote/iceberg_rest_catalog.ts";
+import {
+  IcebergRestCatalogClient,
+  icebergRestCatalogBaseUri,
+} from "../remote/iceberg_rest_catalog.ts";
 import type { IcebergRestCatalogClientOptions } from "../remote/iceberg_rest_catalog.ts";
-import { normalizePushStorePath, pushTable } from "../remote/push.ts";
+import {
+  clearPushState,
+  normalizePushStorageEndpoint,
+  normalizePushStorePath,
+  pushTable,
+} from "../remote/push.ts";
 import type { ConflictRetryOptions, PushTableResult } from "../remote/push.ts";
 import { S3ObjectClient } from "../remote/s3.ts";
 import type { S3ObjectClientOptions } from "../remote/s3.ts";
-import { defaultsOf, fieldsOf, hasDefaultValue, mergeDefaults, validateName } from "../schema.ts";
+import {
+  compatibleFieldIds,
+  defaultsOf,
+  fieldsOf,
+  hasDefaultValue,
+  isValidFieldId,
+  mergeDefaults,
+  PARTITION_COLUMN_NAME,
+  validateName,
+} from "../schema.ts";
 import type {
   ColumnDefaults,
   ColumnType,
@@ -46,6 +70,7 @@ import type {
   PartitionDefinition,
   PartitionSpec,
   Schema,
+  TableFieldIds,
 } from "../schema.ts";
 import { parseSealedSegmentPath } from "../segment_path.ts";
 import {
@@ -65,17 +90,20 @@ import type { CatalogDeleteFile, CatalogRecord } from "./catalog.ts";
 import {
   catalogFieldsOf,
   deletedFilesOf,
+  ensureShreddingMatches,
   expectedPartitionSpecs,
+  fieldIdsOfMetadata,
   partitionHistoryOfMetadata,
   partitionSpecsOfMetadata,
   shreddingPropertiesOf,
-  shreddedColumnsOf,
+  resolvedSchemaOfMetadata,
   tableKindOfMetadata,
   userFieldsOfMetadata,
 } from "./catalog_schema.ts";
 import type { RegisteredTable, TableKind } from "./catalog_schema.ts";
 import { buildCompactionDeletionVectors } from "./compact.ts";
 import { scanForDeletions, writeDeletionVectors } from "./delete.ts";
+import { resolvedSchemaOf } from "./encode.ts";
 import {
   PartitionSpecMismatchError,
   SchemaMismatchError,
@@ -175,6 +203,22 @@ export interface StorePushOptions {
   readonly storage: S3ObjectClientOptions;
   /** カタログ競合時の再試行設定 */
   readonly conflictRetry?: ConflictRetryOptions;
+}
+
+/** 宛先の push 状態を初期化する設定 */
+export interface StorePushStateOptions {
+  /** ローカルのテーブル名 */
+  readonly table: string;
+  /** 書き込み先の名前空間 */
+  readonly namespace: readonly string[];
+  /** 書き込み先のテーブル名。ローカルの table と同じ名前を指定する */
+  readonly remoteTable: string;
+  /** push のときと同じ保存先のルート */
+  readonly storePath?: string;
+  /** 接続先を識別する値だけを使う。認証と通信は行わない */
+  readonly catalog: Pick<IcebergRestCatalogClientOptions, "uri" | "warehouse">;
+  /** 接続先を識別する値だけを使う。認証と通信は行わない */
+  readonly storage: Pick<S3ObjectClientOptions, "endpoint" | "region">;
 }
 
 /** 過去版の保持を検証するための内部設定 */
@@ -286,6 +330,21 @@ function isSameFieldDefinitions(
 }
 
 /**
+ * 共有エンジンのスキーマが、要求したスキーマの先頭と一致しないかを返す
+ *
+ * カラムの数と名前だけを比較し、型、NULL の許容、field ID は後段のワーカーが照合する。
+ */
+function sharedSchemaDiffersFromRequest(
+  shared: TableFieldIds,
+  fields: readonly FieldDefinition[],
+): boolean {
+  return (
+    shared.fields.length > fields.length ||
+    shared.fields.some((field, index) => fields[index]?.name !== field.name)
+  );
+}
+
+/**
  * 現在のカラム定義に対して、登録しようとしているスキーマがどう違うかを返す
  *
  * 同じなら `same`、末尾へのカラムの追加なら `extend`、それ以外の変更は `mismatch`
@@ -329,13 +388,209 @@ function registrationErrorOf(name: string, error: unknown): never {
   throw error;
 }
 
+/** 既存テーブルの ID を復元できない場合は、新規テーブルとして登録しない */
+function catalogFieldIds(name: string, record: CatalogRecord): TableFieldIds {
+  const ids = fieldIdsOfMetadata(record.metadataBytes);
+  if (ids === undefined) {
+    throw new SchemaMismatchError(name);
+  }
+  return ids;
+}
+
+// Apache Iceberg Table Spec v3 の "Reserved Field IDs" 節で行リネージ用に予約された ID。
+// 将来の仕様変更時には、Rust 側の行リネージ列の定義と合わせて見直す。
+const ROW_ID_FIELD_ID = 2_147_483_540;
+const LAST_UPDATED_SEQUENCE_NUMBER_FIELD_ID = 2_147_483_539;
+
+/** Parquet の Footer から読み取った、ユーザーカラム 1 つ分の field ID と定義 */
+interface ParquetColumnField {
+  readonly name: string;
+  readonly id: number;
+  readonly type: ParquetColumnType;
+  readonly nullable: boolean;
+  readonly shredding: readonly ParquetVariantShreddedField[] | undefined;
+}
+
+/** Parquet の Footer から読み取った、ユーザーカラムとパーティション用カラムの情報 */
+interface ParquetColumnFields {
+  readonly fields: readonly ParquetColumnField[];
+  readonly partitionColumnId: number;
+}
+
+/**
+ * Parquet の Footer から、そのファイルに書かれたカラムの field ID と定義を読み取る
+ *
+ * 行リネージの予約カラムはテーブルのスキーマに含まれないため取り除く。field ID の
+ * 欠けたファイル、パーティション用カラムの無いファイル、ID や名前が重複するファイルからは
+ * 正しい対応を復元できないため undefined を返す。推測で ID を補わない。
+ */
+function parquetColumnFieldsOf(footer: ParquetFooter): ParquetColumnFields | undefined {
+  let partitionColumnId: number | undefined;
+  const fields: ParquetColumnField[] = [];
+  for (const column of footer.columns) {
+    // 行リネージの予約カラムは、コンパクションの出力にだけ加わる
+    const lineage =
+      (column.name === "_row_id" && column.fieldId === ROW_ID_FIELD_ID) ||
+      (column.name === "_last_updated_sequence_number" &&
+        column.fieldId === LAST_UPDATED_SEQUENCE_NUMBER_FIELD_ID);
+    if (!lineage) {
+      if (column.fieldId === undefined || !isValidFieldId(column.fieldId)) {
+        return undefined;
+      }
+      if (column.name === PARTITION_COLUMN_NAME) {
+        // 同じ合成カラムが 2 つあるファイルは、どちらの ID を使うか決められない
+        if (partitionColumnId !== undefined) {
+          return undefined;
+        }
+        partitionColumnId = column.fieldId;
+      } else {
+        fields.push({
+          name: column.name,
+          id: column.fieldId,
+          type: column.type,
+          nullable: column.nullable,
+          shredding: column.shredding,
+        });
+      }
+    }
+  }
+  if (partitionColumnId === undefined) {
+    return undefined;
+  }
+  // field ID とカラム名は、Iceberg のスキーマと Parquet のスキーマのどちらでも一意である
+  const usedIds = new Set<number>([partitionColumnId]);
+  const usedNames = new Set<string>();
+  for (const field of fields) {
+    if (usedIds.has(field.id) || usedNames.has(field.name)) {
+      return undefined;
+    }
+    usedIds.add(field.id);
+    usedNames.add(field.name);
+  }
+  return { fields, partitionColumnId };
+}
+
+/**
+ * JSON テーブルの schema から、payload の VARIANT に書かれる Shredding の定義を作る
+ *
+ * Parquet の Footer に記録された定義と、キー、型、並びを照合するために使う。キーは
+ * schema.shredded の順に並び、型は対応する型付きカラムの型になる。jsonShreddedKeysOf が
+ * キーと型の対応を検証済みである。
+ */
+function jsonShreddingOf(schema: JsonSchema): readonly ParquetVariantShreddedField[] {
+  const columns = jsonColumnsOf(schema);
+  return jsonShreddedKeysOf(schema, columns).map((key) => {
+    const column = columns.find((candidate) => candidate.key === key);
+    if (column === undefined) {
+      throw new RangeError(`invalid shredded key: key has no typed column, key=${key}`);
+    }
+    const { type } = column;
+    if (type === "boolean" || type === "int64" || type === "float64" || type === "string") {
+      return { name: key, type };
+    }
+    throw new RangeError(`invalid shredded key: timestamp columns cannot be shredded, key=${key}`);
+  });
+}
+
+/** VARIANT の Shredding の定義が、キー、型、並びまで一致するかを返す */
+function shreddingMatches(
+  actual: readonly ParquetVariantShreddedField[],
+  expected: readonly ParquetVariantShreddedField[],
+): boolean {
+  return (
+    actual.length === expected.length &&
+    actual.every(
+      (shredded, index) =>
+        shredded.name === expected[index]?.name && shredded.type === expected[index]?.type,
+    )
+  );
+}
+
+/** 復旧したカラムが、登録しようとしているスキーマのカラムと一致するかを返す */
+function recoveredFieldMatches(
+  field: ParquetColumnField,
+  target: IcebergFieldDefinition | undefined,
+  expectedShredding: readonly ParquetVariantShreddedField[] | undefined,
+): boolean {
+  if (
+    target === undefined ||
+    field.name !== target.name ||
+    field.type !== target.type ||
+    field.nullable !== target.nullable
+  ) {
+    return false;
+  }
+  if (target.type !== "variant") {
+    return true;
+  }
+  return shreddingMatches(field.shredding ?? [], expectedShredding ?? []);
+}
+
+/**
+ * Parquet の Footer から、そのファイルに書かれたカラムの field ID を読み取る
+ *
+ * 復旧したセグメントから登録に使う ID を復元するために使う。
+ */
+export function parquetFieldIdsOf(footer: ParquetFooter): TableFieldIds | undefined {
+  const parsed = parquetColumnFieldsOf(footer);
+  if (parsed === undefined) {
+    return undefined;
+  }
+  return {
+    fields: parsed.fields.map(({ name, id }) => ({ name, id })),
+    partitionColumnId: parsed.partitionColumnId,
+  };
+}
+
+/**
+ * 復旧した複数のセグメントの field ID から、テーブルの登録に使う一組を選ぶ
+ *
+ * 初回の公開の前にスキーマを広げていると、セグメントごとにカラムの数が違う。最も
+ * ユーザーカラムの多いセグメントの並びを基準にし、ほかのセグメントのユーザーカラムが
+ * その先頭部分と名前も ID も一致すること、パーティション用カラムの ID がすべて同じ
+ * ことを確かめる。一致しない場合は undefined を返し、ID を推測で補わない。
+ */
+export function recoveredFieldIdsOf(
+  recovered: readonly TableFieldIds[],
+): TableFieldIds | undefined {
+  let longest: TableFieldIds | undefined;
+  for (const ids of recovered) {
+    if (longest === undefined || ids.fields.length > longest.fields.length) {
+      longest = ids;
+    }
+  }
+  if (longest === undefined) {
+    return undefined;
+  }
+  for (const ids of recovered) {
+    if (ids.partitionColumnId !== longest.partitionColumnId) {
+      return undefined;
+    }
+    const matchesPrefix = ids.fields.every((field, index) => {
+      const expected = longest.fields[index];
+      return expected !== undefined && expected.name === field.name && expected.id === field.id;
+    });
+    if (!matchesPrefix) {
+      return undefined;
+    }
+  }
+  return { fields: longest.fields, partitionColumnId: longest.partitionColumnId };
+}
+
+/** 初回の公開前にカラムが増えた場合も、Parquet に書いた ID をそのまま使う */
+function registeredSchemaOf(registered: RegisteredTable) {
+  const fields =
+    registered.kind === "scalar" ? fieldsOf(registered.schema) : fieldsForJson(registered.schema);
+  return resolvedSchemaOf(fields, registered.fieldIds);
+}
+
 /** カラム定義の並びから、テーブルのスキーマを組み立てる */
 function schemaOfFieldDefinitions(fields: readonly FieldDefinition[]): Schema {
-  const schema: Record<string, ColumnType> = {};
-  for (const field of fields) {
-    schema[field.name] = field.nullable ? `${field.type}?` : field.type;
-  }
-  return schema;
+  // 代入では __proto__ が継承したセッターに渡り、対応するカラムだけが失われる。
+  // カタログの並びどおり、すべてのカラムを自身のプロパティとして作る。
+  return Object.fromEntries<ColumnType>(
+    fields.map(({ name, nullable, type }) => [name, nullable ? `${type}?` : type]),
+  );
 }
 
 /**
@@ -400,6 +655,96 @@ function validateOptions(name: string, options: object, keys: readonly string[])
       throw new TypeError(`unknown option: ${name}.${key}`);
     }
   }
+}
+
+/**
+ * push と状態の初期化で共有する対象の指定
+ *
+ * @internal 状態キーの生成を単体テストから確かめるために公開する
+ */
+export interface PushTargetOptions {
+  readonly table: string;
+  readonly namespace: readonly string[];
+  readonly remoteTable: string;
+  readonly storePath?: string;
+  readonly catalog: { readonly uri: string; readonly warehouse?: string };
+  readonly storage: { readonly endpoint: string; readonly region: string };
+}
+
+/**
+ * push の対象を検証し、状態のキーに使う接続先の指定と保存先をまとめる
+ *
+ * @internal 状態キーの生成を単体テストから確かめるために公開する
+ */
+export function pushTargetOf(
+  method: string,
+  options: PushTargetOptions,
+): {
+  readonly table: string;
+  readonly namespace: readonly string[];
+  readonly storePath?: string;
+  readonly stateScope: string;
+} {
+  if (typeof options.table !== "string" || options.table === "") {
+    throw new TypeError(`${method}.table must be a non-empty string`);
+  }
+  if (
+    !Array.isArray(options.namespace) ||
+    options.namespace.length === 0 ||
+    options.namespace.some((part) => typeof part !== "string" || part === "")
+  ) {
+    throw new TypeError(`${method}.namespace must be a non-empty array of non-empty strings`);
+  }
+  if (typeof options.remoteTable !== "string" || options.remoteTable === "") {
+    throw new TypeError(`${method}.remoteTable must be a non-empty string`);
+  }
+  if (options.remoteTable !== options.table) {
+    throw new TypeError(
+      `${method}.remoteTable must match ${method}.table: expected=${options.table}, actual=${options.remoteTable}`,
+    );
+  }
+  if (
+    typeof options.catalog !== "object" ||
+    options.catalog === null ||
+    Array.isArray(options.catalog)
+  ) {
+    throw new TypeError(`${method}.catalog must be an object`);
+  }
+  if (typeof options.catalog.uri !== "string" || options.catalog.uri === "") {
+    throw new TypeError(`${method}.catalog.uri must be a non-empty string`);
+  }
+  if (options.catalog.warehouse !== undefined && typeof options.catalog.warehouse !== "string") {
+    throw new TypeError(`${method}.catalog.warehouse must be a string`);
+  }
+  if (
+    typeof options.storage !== "object" ||
+    options.storage === null ||
+    Array.isArray(options.storage)
+  ) {
+    throw new TypeError(`${method}.storage must be an object`);
+  }
+  if (typeof options.storage.endpoint !== "string" || options.storage.endpoint === "") {
+    throw new TypeError(`${method}.storage.endpoint must be a non-empty string`);
+  }
+  if (typeof options.storage.region !== "string" || options.storage.region === "") {
+    throw new TypeError(`${method}.storage.region must be a non-empty string`);
+  }
+  const storePath = normalizePushStorePath(options.storePath, method);
+  const catalogBase = icebergRestCatalogBaseUri(options.catalog.uri);
+  const storageBase = normalizePushStorageEndpoint(options.storage.endpoint);
+  const warehouse = options.catalog.warehouse ?? "";
+  const normalizedScope = JSON.stringify([
+    catalogBase,
+    warehouse,
+    storageBase,
+    options.storage.region,
+  ]);
+  return {
+    table: options.table,
+    namespace: options.namespace,
+    ...(storePath === undefined ? {} : { storePath }),
+    stateScope: normalizedScope,
+  };
 }
 
 /** データの保持期間とは別に、通常はテーブルごとに最新版だけを残す */
@@ -660,6 +1005,12 @@ interface SchemaRewriteResult {
   readonly unpublishedOutputs: readonly SegmentInfo[];
   /** 未公開のセグメントのうち、書き直して置き換えたもの */
   readonly replacedUnpublished: readonly SegmentInfo[];
+  /**
+   * 書き直しの出力のうち、削除待ちへ登録したパス
+   *
+   * 公開できたときに削除待ちから外すために使う。
+   */
+  readonly preRetiredPaths: ReadonlySet<string>;
 }
 
 /** カタログが参照するファイルだけを見せるストア */
@@ -952,15 +1303,64 @@ export class IcebergStore {
     if (registered !== undefined && registered.kind !== "scalar") {
       throw new TableKindMismatchError(name);
     }
+    // スキーマの不一致は partition spec の不一致より先に返す。共有エンジンが要求より
+    // 先にスキーマを広げている場合は、このタブやカタログの partition spec を照合する
+    // 前に SchemaMismatchError にする
+    const shared = await this.#store.inspectTableRegistration(name);
+    if (shared.tableType === "createJsonTable") {
+      throw new TableKindMismatchError(name);
+    }
+    if (
+      shared.tableType === "createTable" &&
+      shared.fieldIds !== undefined &&
+      sharedSchemaDiffersFromRequest(shared.fieldIds, fields)
+    ) {
+      throw new SchemaMismatchError(name, "shared engine registration differs");
+    }
     const record = await this.#catalog.load(name);
     this.#ensureCatalogKind(name, record, "scalar");
     const change = await this.#schemaChangeOf(registered, record, fields, defaults);
     if (change === "mismatch") {
       throw new SchemaMismatchError(name);
     }
+    // このタブにもカタログにも登録が無い初回の登録では、共有エンジンの登録種別と、
+    // 別のタブがスキーマを広げたときの既定値を先に読む。種別の不一致は復旧の
+    // スキーマ照合より先に返し、拡張済みの共有エンジンではその既定値で復旧できる
+    let sharedExtensionDefaults: ColumnDefaults | undefined;
+    if (record === undefined && registered === undefined) {
+      sharedExtensionDefaults = shared.extensionDefaults;
+    }
+    // カタログにレコードが無く、このタブでも登録していないテーブルは、再起動で復旧した
+    // 未公開セグメントの Footer から field ID を読み取る。初回の公開より前にスキーマを
+    // 広げると古いスキーマのセグメントが残ったままになり、ID を渡さないとエンジンが
+    // カラムの順番で ID を振り直して commit の照合に失敗する
+    const recovered =
+      record === undefined && registered === undefined
+        ? await this.#recoveredSegmentStateOf(name, fields, "scalar")
+        : undefined;
+    if (recovered !== undefined) {
+      // 復旧したセグメントより狭いスキーマで登録する場合、追加する NULL を許容しない
+      // カラムには、既存の行を埋める既定値が必要である。ここで拒否しないと、初回の
+      // commit で書き直しに失敗し続ける
+      const recoveryDefaults = mergeDefaults(sharedExtensionDefaults ?? {}, defaults);
+      const missing = missingDefaultsOf(
+        fields.slice(0, recovered.shortestFields),
+        fields,
+        (column) => hasDefaultValue(recoveryDefaults, column),
+      );
+      if (missing.length > 0) {
+        throw new SchemaMismatchError(name);
+      }
+    }
     // カタログに履歴があれば、それをエンジンへ渡して、古い spec のデータファイルも
     // 作成時の spec のまま読めるようにする
-    const partitions = await this.#partitionHistoryFor(name, partition, fields);
+    const { partitions, fieldIds } = this.#registrationFor(
+      name,
+      record,
+      partition,
+      fields,
+      recovered?.fieldIds,
+    );
     ensureRetentionCovers(name, partitions.specs, age);
     // 共有しているエンジンの既存の登録とスキーマが合わない場合、ワーカーはエンジンを
     // 変更せずに拒否する。末尾への追加でない場合と、NULL を許容しない追加カラムに既定値が
@@ -973,18 +1373,30 @@ export class IcebergStore {
         partition,
         partitions: partitions.specs,
         defaultSpecId: partitions.currentSpecId,
+        ...(fieldIds === undefined ? {} : { fieldIds }),
       })
       .catch((error: unknown) => registrationErrorOf(name, error));
+    // 初回公開より先に別のタブが広げた場合、今回の登録自体はスキーマを変更しない。
+    // それでも旧セグメントを書き直すため、共有エンジンの追加時の既定値を引き継ぐ。
+    // カタログがあるテーブルは公開済みの定義を基準にし、過去の拡張を再適用しない。
+    const inherited = record === undefined ? registration.extensionDefaults : undefined;
     this.#tables.set(name, {
       kind: "scalar",
       schema,
-      defaults,
+      fieldIds: this.#store.fieldIdsOf(name),
+      defaults: inherited === undefined ? defaults : mergeDefaults(inherited, defaults),
       partitions,
     });
     // 共有しているエンジンの既存の登録を広げた場合も、未公開のセグメントを新しい
     // スキーマで書き直す必要がある。このタブの登録もカタログのレコードも無い初回の
-    // 登録では、#schemaChangeOf は "same" を返すため、ワーカーの応答で補う
-    if (change === "extend" || registration.extended) {
+    // 登録では、#schemaChangeOf は "same" を返すため、ワーカーの応答と、復旧した
+    // セグメントが現在のスキーマより短いかどうかで補う
+    if (
+      change === "extend" ||
+      registration.extended ||
+      inherited !== undefined ||
+      recovered?.needsRewrite === true
+    ) {
       this.#pendingSchemaChanges.add(name);
     }
     return registration.table;
@@ -1039,8 +1451,7 @@ export class IcebergStore {
     }
     const record = await this.#catalog.load(name);
     this.#ensureCatalogKind(name, record, "json");
-    await this.#ensureSchemaMatches(name, record, fieldsForJson(schema));
-    this.#ensureShreddingMatches(name, record, schema);
+    await this.#ensureJsonSchemaMatches(name, record, schema);
     // このタブが commit せずに登録している JSON テーブルとスキーマが違う場合は、
     // partition spec の不一致より先にスキーマの不一致として返す。低レベル Store の
     // 登録はスキーマと partition spec を合わせた定義で照合するため、先に partition
@@ -1052,9 +1463,34 @@ export class IcebergStore {
     ) {
       throw new SchemaMismatchError(name);
     }
+    // このタブにもカタログにも登録が無い初回の登録では、共有エンジンの登録種別を先に
+    // 読み、別種別の登録があれば復旧のスキーマ照合より先に拒否する
+    if (record === undefined && registered === undefined) {
+      const shared = await this.#store.inspectTableRegistration(name);
+      if (shared.tableType === "createTable") {
+        throw new TableKindMismatchError(name);
+      }
+    }
+    // カタログにレコードが無く、このタブでも登録していないテーブルは、再起動で復旧した
+    // 未公開セグメントの Footer から field ID を読み取る
+    const recovered =
+      record === undefined && registered === undefined
+        ? await this.#recoveredSegmentStateOf(
+            name,
+            fieldsForJson(schema),
+            "json",
+            jsonShreddingOf(schema),
+          )
+        : undefined;
     // JSON テーブルのパーティションは時間 transform だけであり、カラムを使わないため、
     // spec の検証にフィールドの型は要らない
-    const partitions = await this.#partitionHistoryFor(name, partition, []);
+    const { partitions, fieldIds } = this.#registrationFor(
+      name,
+      record,
+      partition,
+      [],
+      recovered?.fieldIds,
+    );
     // JSON テーブルのエンジンは 1 つの spec で作るため、カタログの履歴も 1 つでなければ
     // ならない。2 つ以上あると、古い spec のパスをエンジンが復旧できない
     if (partitions.specs.length !== 1) {
@@ -1064,9 +1500,14 @@ export class IcebergStore {
     // 共有しているエンジンの既存の登録と JSON テーブルの定義が合わない場合も、
     // スキーマの不一致として伝える
     const table = await this.#store
-      .jsonTable(name, schema, { partition })
+      .jsonTable(name, schema, { partition, ...(fieldIds === undefined ? {} : { fieldIds }) })
       .catch((error: unknown) => registrationErrorOf(name, error));
-    this.#tables.set(name, { kind: "json", schema, partitions });
+    this.#tables.set(name, {
+      kind: "json",
+      schema,
+      partitions,
+      fieldIds: this.#store.fieldIdsOf(name),
+    });
     return table;
   }
 
@@ -1122,6 +1563,12 @@ export class IcebergStore {
       if (registered === undefined || registered.kind !== "scalar") {
         throw new PartitionSpecMismatchError(name);
       }
+      // カタログにレコードが無い初回公開前は、spec 履歴を永続化する場所がない。
+      // ここで変更を許すと、再起動後に古い spec ID のセグメントを説明できず、
+      // 復旧したテーブルを登録できなくなる。
+      if ((await this.#catalog.load(name)) === undefined) {
+        throw new Error(`partition evolution requires a published table: table=${name}`);
+      }
       validatePartition(current, fieldsOf(registered.schema));
       // 新しい spec の時間 transform でも、保持期間の幅を検証する
       const tableAges = await this.#catalog.loadTableRetention();
@@ -1153,9 +1600,7 @@ export class IcebergStore {
         );
       }
       this.#tables.set(name, {
-        kind: "scalar",
-        schema: registered.schema,
-        defaults: registered.defaults,
+        ...registered,
         partitions: history,
       });
       // 現在の spec が変わったら、データファイルが変わらなくても metadata.json を更新する
@@ -1304,7 +1749,7 @@ export class IcebergStore {
     );
   }
 
-  /** ストアとカタログを破棄する */
+  /** ストアとカタログ、このディレクトリの push 状態を破棄する */
   static destroy(directory: string): Promise<void> {
     return destroyIcebergStorage(directory, defaultCatalogName(directory));
   }
@@ -1447,15 +1892,17 @@ export class IcebergStore {
    * カタログの metadata.json から判定した種別が、登録しようとしている種別と
    * 違う場合に [`TableKindMismatchError`] にする
    *
-   * レコードが無い場合と、metadata.json から種別を判定できない場合は何もしない。
-   * 種別を判定できない場合も、従来どおりスキーマの照合で不一致を検出する。
+   * 新規登録と区別し、既存のスキーマを読めなければ登録を拒否する。
    */
   #ensureCatalogKind(name: string, record: CatalogRecord | undefined, kind: TableKind): void {
     if (record === undefined) {
       return;
     }
     const catalogKind = tableKindOfMetadata(record.metadataBytes);
-    if (catalogKind !== undefined && catalogKind !== kind) {
+    if (catalogKind === undefined) {
+      throw new SchemaMismatchError(name);
+    }
+    if (catalogKind !== kind) {
       throw new TableKindMismatchError(name);
     }
   }
@@ -1534,50 +1981,20 @@ export class IcebergStore {
     return mergeDefaults(registered.defaults, defaults);
   }
 
-  /**
-   * カタログに保存しているスキーマと、登録しようとしているスキーマが同じかどうかを確かめる
-   *
-   * Iceberg のスキーマは field ID でカラムを識別する。違うスキーマで登録し直すと、
-   * 同じ field ID が別のカラムを指すことになり、過去のデータを誤って読む。
-   */
-  async #ensureSchemaMatches(
+  /** Iceberg のスキーマに加え、VARIANT の内部で型付きのカラムに切り出す構成も照合する */
+  async #ensureJsonSchemaMatches(
     name: string,
     record: CatalogRecord | undefined,
-    fields: readonly IcebergFieldDefinition[],
+    schema: JsonSchema,
   ): Promise<void> {
+    const fields = fieldsForJson(schema);
     if (record === undefined) {
       return;
     }
     if (!(await matchesIcebergSchema(record, fields))) {
       throw new SchemaMismatchError(name);
     }
-  }
-
-  /**
-   * カタログに記録した shredding の構成と、登録しようとしている構成が同じか確かめる
-   *
-   * 構成が変わると、既存ファイルの `typed_value` の持ち方が新しく書くファイルと食い違う。
-   */
-  #ensureShreddingMatches(
-    name: string,
-    record: CatalogRecord | undefined,
-    schema: JsonSchema,
-  ): void {
-    if (record === undefined) {
-      return;
-    }
-    const recorded = shreddedColumnsOf(record.metadataBytes);
-    const requested = [...jsonShreddedKeysOf(schema, jsonColumnsOf(schema))];
-    if (recorded === undefined) {
-      // 記録のない古いカタログは、Shredding しない構成として扱う
-      if (requested.length > 0) {
-        throw new SchemaMismatchError(name);
-      }
-      return;
-    }
-    if (recorded.length !== requested.length || recorded.some((key) => !requested.includes(key))) {
-      throw new SchemaMismatchError(name);
-    }
+    ensureShreddingMatches(record, schema);
   }
 
   /**
@@ -1591,8 +2008,9 @@ export class IcebergStore {
     name: string,
     record: CatalogRecord,
     fields: readonly FieldDefinition[],
+    ids: TableFieldIds,
   ): PartitionHistory {
-    const history = partitionHistoryOfMetadata(record.metadataBytes);
+    const history = partitionHistoryOfMetadata(record.metadataBytes, ids);
     if (history === undefined) {
       throw new PartitionSpecMismatchError(name);
     }
@@ -1608,7 +2026,7 @@ export class IcebergStore {
       throw new PartitionSpecMismatchError(name);
     }
     // field ID は履歴全体で共有するため、spec 1 つずつではなく履歴全体で組み立て直す
-    const expected = expectedPartitionSpecs(history.specs, fields);
+    const expected = expectedPartitionSpecs(history.specs, ids);
     for (const [index, actual] of recorded.entries()) {
       const expectedSpec = expected[index];
       if (expectedSpec === undefined || !isSameMetadataPartitionSpec(actual, expectedSpec)) {
@@ -1619,36 +2037,136 @@ export class IcebergStore {
   }
 
   /**
-   * テーブルの partition spec の履歴を決める
+   * カタログにレコードの無いテーブルについて、復旧した未公開セグメントから field ID を読み取る
+   *
+   * 初回の公開の前にスキーマを広げると、古いスキーマのセグメントが未公開のまま残る。
+   * 再起動するとエンジンの登録が消えているため、Footer に書かれた field ID を登録へ
+   * 渡さないと、エンジンがカラムの順番で ID を振り直し、古いセグメントの ID と食い違って
+   * commit が恒久的に失敗する。ID は最も長いセグメントから採り、ほかのセグメントの
+   * ユーザーカラムがその先頭部分と一致することと、パーティション用カラムの ID が同じ
+   * ことを確かめる。
+   *
+   * 各セグメントのユーザーカラムは、現在のスキーマの先頭部分と名前・型・NULL の許容まで
+   * 一致しなければならない。現在のスキーマより長いセグメントや、末尾への追加にならない
+   * セグメントは、狭いスキーマや別のスキーマでの再登録を許さずに [`SchemaMismatchError`]
+   * にする。スカラーカラムのテーブルでは、現在のスキーマより短い古いスキーマのセグメントを
+   * `needsRewrite` で知らせ、commit 時の書き直しの対象にする。JSON テーブルはスキーマを
+   * 広げられないため、列数が違うセグメントも [`SchemaMismatchError`] にする。ID を
+   * セグメントが無い場合だけ undefined を返す。Footer の読み取り・復号に失敗した場合や、
+   * ID が不正な場合、セグメントの間で ID が食い違う場合は、位置で採番した登録を残さない
+   * よう、登録の前にエラーにする。
+   */
+  async #recoveredSegmentStateOf(
+    name: string,
+    targetFields: readonly IcebergFieldDefinition[],
+    kind: "scalar" | "json",
+    expectedShredding?: readonly ParquetVariantShreddedField[],
+  ): Promise<
+    | {
+        readonly fieldIds: TableFieldIds;
+        readonly needsRewrite: boolean;
+        readonly shortestFields: number;
+      }
+    | undefined
+  > {
+    // 復旧の走査中に他のタブが古いファイルを回収しても読めるよう、読み取りリースを取る
+    const snapshot = await this.#store.snapshot();
+    try {
+      const parsedSegments: ParquetColumnFields[] = [];
+      const segments = snapshot.segments.filter((segment) => segment.table === name);
+      for (const segment of segments) {
+        const file = await snapshot.getFile(segment);
+        const source =
+          this.#encryption === undefined ? file : await decryptParquet(file, this.#encryption);
+        const parsed = parquetColumnFieldsOf(await readParquetFooter(source));
+        if (parsed === undefined) {
+          throw new SchemaMismatchError(name);
+        }
+        parsedSegments.push(parsed);
+      }
+      if (parsedSegments.length === 0) {
+        return undefined;
+      }
+      // 各セグメントのユーザーカラムは、現在のスキーマの先頭部分と名前・型・NULL の
+      // 許容まで一致しなければならない。一致しないセグメントは末尾への追加で書き直せ
+      // ないため、ID を渡して登録しない
+      for (const parsed of parsedSegments) {
+        for (const [index, field] of parsed.fields.entries()) {
+          const target = targetFields[index];
+          // Parquet の VARIANT は、Shredding したキーと型を typed_value の下に持つ。
+          // 登録しようとしている JSON テーブルの定義と合わなければ、古いファイルを
+          // 新しい定義で公開してしまうため拒否する
+          if (!recoveredFieldMatches(field, target, expectedShredding)) {
+            throw new SchemaMismatchError(name);
+          }
+        }
+      }
+      // JSON テーブルはスキーマを広げられず、旧スキーマのセグメントを書き直せない
+      if (
+        kind === "json" &&
+        parsedSegments.some((parsed) => parsed.fields.length !== targetFields.length)
+      ) {
+        throw new SchemaMismatchError(name);
+      }
+      const fieldIds = recoveredFieldIdsOf(
+        parsedSegments.map((parsed) => ({
+          fields: parsed.fields.map(({ name: fieldName, id }) => ({ name: fieldName, id })),
+          partitionColumnId: parsed.partitionColumnId,
+        })),
+      );
+      if (fieldIds === undefined) {
+        // セグメントの間で ID やカラムの並びが食い違う。位置で採番して登録しない
+        throw new SchemaMismatchError(name);
+      }
+      // 現在のスキーマより短い古いセグメントは、commit で新しいスキーマに書き直す
+      const needsRewrite = parsedSegments.some(
+        (parsed) => parsed.fields.length !== targetFields.length,
+      );
+      let shortestFields = Number.POSITIVE_INFINITY;
+      for (const parsed of parsedSegments) {
+        shortestFields = Math.min(shortestFields, parsed.fields.length);
+      }
+      return { fieldIds, needsRewrite, shortestFields };
+    } finally {
+      await snapshot.close();
+    }
+  }
+
+  /**
+   * スキーマの照合に使ったレコードから、ID と partition spec の履歴を一緒に復元する
    *
    * 登録済みのテーブルは、このストアが保持している履歴を使う。まだ登録していない場合は
    * カタログの metadata.json から履歴を読む。どちらの場合も、登録しようとしている現在の
    * spec が履歴の現在の spec と同じでなければ、[`PartitionSpecMismatchError`] にする。
    * spec を変えるときは `alterPartition` を使う。
    */
-  async #partitionHistoryFor(
+  #registrationFor(
     name: string,
+    record: CatalogRecord | undefined,
     partition: readonly PartitionDefinition[],
     fields: readonly FieldDefinition[],
-  ): Promise<PartitionHistory> {
+    recoveredFieldIds?: TableFieldIds,
+  ): { readonly partitions: PartitionHistory; readonly fieldIds?: TableFieldIds } {
     const registered = this.#tables.get(name);
-    if (registered !== undefined) {
-      const history = registered.partitions;
-      if (!isSamePartitionDefinition(currentPartitionOf(history), partition)) {
-        throw new PartitionSpecMismatchError(name);
+    // このタブで登録済みなら、そちらが保持する ID を優先する。カタログのレコードが
+    // 無い初回の登録では、復旧した未公開セグメントの Footer から読み取った ID を使う
+    let fieldIds = registered?.fieldIds ?? recoveredFieldIds;
+    let partitions = registered?.partitions;
+    if (record !== undefined) {
+      const catalogIds = catalogFieldIds(name, record);
+      if (fieldIds !== undefined && !compatibleFieldIds(fieldIds, catalogIds)) {
+        throw new SchemaMismatchError(name);
       }
-      return history;
+      if (fieldIds === undefined || fieldIds.fields.length < catalogIds.fields.length) {
+        fieldIds = catalogIds;
+      }
+      partitions ??= this.#catalogPartitionHistoryOf(name, record, fields, catalogIds);
     }
-    const record = await this.#catalog.load(name);
-    if (record === undefined) {
-      return partitionHistoryOf(partition);
-    }
-    const history = this.#catalogPartitionHistoryOf(name, record, fields);
-    // 現在の spec が一致することを確かめる
-    if (!isSamePartitionDefinition(currentPartitionOf(history), partition)) {
+    partitions ??= partitionHistoryOf(partition);
+    if (!isSamePartitionDefinition(currentPartitionOf(partitions), partition)) {
       throw new PartitionSpecMismatchError(name);
     }
-    return history;
+    return { partitions, ...(fieldIds === undefined ? {} : { fieldIds }) };
   }
 
   /**
@@ -1688,17 +2206,27 @@ export class IcebergStore {
     // 別のタブがカラムを追加して公開している場合、このタブが登録しているスキーマは古い。
     // 古いスキーマで検証すると、追加したカラムで作られた spec を恒久的に拒否してしまう。
     // JSON テーブルの spec は時間 transform だけであり、ソースのカラムを持たない
+    const catalogIds = catalogFieldIds(name, record);
+    if (!compatibleFieldIds(registered.fieldIds, catalogIds)) {
+      throw new SchemaMismatchError(name);
+    }
     let fields: readonly FieldDefinition[];
     let adoptedSchema: Schema | undefined;
+    let schemaPublished = false;
     if (registered.kind === "scalar") {
       const memoryFields = fieldsOf(registered.schema);
       const catalogFields = userFieldsOfMetadata(record.metadataBytes);
-      if (catalogFields === undefined || isSameFieldDefinitions(memoryFields, catalogFields)) {
+      if (catalogFields === undefined) {
+        throw new SchemaMismatchError(name);
+      }
+      if (isSameFieldDefinitions(memoryFields, catalogFields)) {
         fields = memoryFields;
+        schemaPublished = true;
       } else if (fieldsExtend(memoryFields, catalogFields)) {
         // 別のタブがカラムを追加して公開している。カタログの現在のスキーマに合わせる
-        fields = catalogFields;
         adoptedSchema = schemaOfFieldDefinitions(catalogFields);
+        fields = fieldsOf(adoptedSchema);
+        schemaPublished = true;
       } else if (fieldsExtend(catalogFields, memoryFields)) {
         // このタブが、まだ公開していないカラム追加を持っている
         fields = memoryFields;
@@ -1706,9 +2234,11 @@ export class IcebergStore {
         throw new PartitionSpecMismatchError(name);
       }
     } else {
+      // 登録後に別のタブが先に公開した場合も、異なる構成で上書きしてはならない。
+      await this.#ensureJsonSchemaMatches(name, record, registered.schema);
       fields = [];
     }
-    const catalogHistory = this.#catalogPartitionHistoryOf(name, record, fields);
+    const catalogHistory = this.#catalogPartitionHistoryOf(name, record, fields, catalogIds);
     // このストアが持つ履歴とカタログの履歴は、共通の先頭部分が一致しなければならない
     const memory = registered.partitions;
     const common = Math.min(memory.specs.length, catalogHistory.specs.length);
@@ -1735,10 +2265,22 @@ export class IcebergStore {
       currentSpecId !== memory.currentSpecId ||
       adoptedSchema !== undefined
     ) {
+      // 低レベル Store での照合に失敗したときも再試行できるよう、登録と書き直しの
+      // 保留状態は、スキーマと spec の履歴を同期できた後にだけ更新する。
+      if (registered.kind === "scalar") {
+        this.#store.synchronizeTable(
+          name,
+          fields,
+          specs,
+          currentSpecId,
+          adoptedSchema === undefined ? registered.fieldIds : catalogIds,
+        );
+      }
       if (registered.kind === "scalar" && adoptedSchema !== undefined) {
         this.#tables.set(name, {
           kind: "scalar",
           schema: adoptedSchema,
+          fieldIds: catalogIds,
           defaults: registered.defaults,
           partitions: { specs, currentSpecId },
         });
@@ -1748,12 +2290,11 @@ export class IcebergStore {
       } else {
         this.#tables.set(name, { ...registered, partitions: { specs, currentSpecId } });
       }
-      // 低レベル Store の登録も、取り込んだスキーマと spec の履歴に合わせる。古い定義の
-      // ままにすると、同じ定義で openTable() を呼び直したときに tableDefinitionConflict に
-      // なるか、古いスキーマのテーブルへ追記してしまう
-      if (registered.kind === "scalar") {
-        this.#store.synchronizeTable(name, fields, specs, currentSpecId);
-      }
+    }
+    // 同じ拡張を別のタブが公開済みなら、公開したファイルをもう一度書き直さない。
+    // ID、スキーマ、spec の照合と同期がすべて済んでから未公開分だけを対象にする。
+    if (schemaPublished && this.#pendingSchemaChanges.delete(name)) {
+      this.#pendingSchemaAdoptions.add(name);
     }
   }
 
@@ -1836,6 +2377,13 @@ export class IcebergStore {
         throw new Error(`cannot rewrite a table for a schema change: table=${table}`);
       }
       outputPaths.add(result.path);
+      // 入力の一部しか置き換えていない場合は、残った古いスキーマのファイルを公開しない。
+      // 出力は先に控えてあり、呼び出し側の失敗時の後始末が退役させる
+      if (result.replaced !== paths.length) {
+        throw new Error(
+          `cannot rewrite every input of a table for a schema change: table=${table}, inputs=${paths.length}, replaced=${result.replaced}`,
+        );
+      }
       for (const path of paths) {
         rewrittenPaths.add(path);
       }
@@ -1864,6 +2412,7 @@ export class IcebergStore {
     defaults: ColumnDefaults,
     rewrittenPaths: Set<string>,
     outputPaths: Set<string>,
+    preRetiredPaths: Set<string>,
   ): Promise<void> {
     const currentSegments = snapshot.segments.filter(
       (segment) => segment.table === table && currentDataPaths.has(segment.path),
@@ -1895,7 +2444,20 @@ export class IcebergStore {
           `cannot rewrite an unpublished segment for a schema change: table=${table}, paths=${JSON.stringify(paths)}; register the table with the extended schema and its defaults before committing`,
         );
       }
+      // 削除待ちの登録に失敗しても、外側の失敗時の後始末がこの出力を一覧から外せるよう、
+      // 登録を待たずに控えておく
       outputPaths.add(result.path);
+      // エンジンが実際に確定した出力だけを削除待ちへ登録する。連番を予測すると、
+      // 別のタブが同じテーブルへ追記したセグメントのパスと衝突し、その行を消しかねない。
+      await this.#catalog.publishMaintenance([], new Map(), new Set([result.path]));
+      preRetiredPaths.add(result.path);
+      // 入力の一部しか置き換えていない場合は、残った古いスキーマのセグメントを公開しない。
+      // 出力は先に控えてあり、呼び出し側の失敗時の後始末が退役させる
+      if (result.replaced !== paths.length) {
+        throw new Error(
+          `cannot rewrite every input of an unpublished segment for a schema change: table=${table}, inputs=${paths.length}, replaced=${result.replaced}, paths=${JSON.stringify(paths)}`,
+        );
+      }
       for (const path of paths) {
         rewrittenPaths.add(path);
       }
@@ -1918,6 +2480,7 @@ export class IcebergStore {
     // 確定させたセグメントまで一覧から外し、その行を失う
     const catalogOutputPaths = new Set<string>();
     const unpublishedOutputPaths = new Set<string>();
+    const preRetiredPaths = new Set<string>();
     try {
       const previousRecords = await this.#loadRecords();
       const retainedPaths = await this.#retainedPathsOf();
@@ -1960,6 +2523,7 @@ export class IcebergStore {
             registered.defaults,
             rewrittenUnpublishedPaths,
             unpublishedOutputPaths,
+            preRetiredPaths,
           );
         }
       }
@@ -1986,6 +2550,7 @@ export class IcebergStore {
         replaced,
         unpublishedOutputs,
         replacedUnpublished,
+        preRetiredPaths,
       };
     } catch (error) {
       await after?.close();
@@ -2047,6 +2612,12 @@ export class IcebergStore {
         );
         throw error;
       }
+      // 削除待ちへ登録した書き直しの出力は公開できたため、削除待ちから外す
+      try {
+        await this.#catalog.forgetRetiredFiles([...rewrite.preRetiredPaths]);
+      } catch {
+        // 削除待ちから外せなくても、現在の版が参照しているうちは回収されない
+      }
       // 削除待ちに登録済みの置き換え済みセグメントを、エンジンの一覧からすぐに外す。
       // 残すと、このタブの次の公開で、どの版も参照していないセグメントとして再び
       // 公開されてしまう
@@ -2084,13 +2655,7 @@ export class IcebergStore {
     }
   }
 
-  /**
-   * カタログの書き込みロックの下で、新しい版、期限切れの版、削除待ちを原子的に更新する
-   *
-   * `publications` は、このストアが持つ spec の履歴で組み立てたものだけを渡す。公開できた
-   * テーブルは、まだ公開していなかった spec の変更もこの版に書かれているため、変更を
-   * 完了したものとして扱う。
-   */
+  /** カタログの書き込みロックの下で、新しい版、期限切れの版、削除待ちを原子的に更新する */
   async #publishAndExpire(
     publications: readonly CatalogPublication[],
     unusedPaths: ReadonlySet<string> = new Set(),
@@ -2146,12 +2711,31 @@ export class IcebergStore {
     if (records.length > 0 || candidates.size > 0) {
       await this.#catalog.publishMaintenance(records, expiredVersions, candidates);
     }
-    // 公開した版には、このストアの spec の履歴 (まだ公開していない変更を含む) を書いた。
-    // 変更を残したままにすると、以後の読み直しでこのタブの古い現在の spec を優先し、
-    // 別のタブが公開した新しい spec を巻き戻してしまう
+    // spec だけの変更は削除の版でも公開する。公開後も変更を残すと、別のタブが公開した
+    // 新しい spec を巻き戻してしまう。カラム追加を伴う変更は、削除ではまだ公開せず、
+    // 書き直しを公開した commit またはコンパクションがスキーマと一緒に保留を解く。
     for (const record of records) {
-      this.#pendingPartitionChanges.delete(record.table);
+      if (!this.#pendingSchemaChanges.has(record.table)) {
+        this.#pendingPartitionChanges.delete(record.table);
+      }
     }
+  }
+
+  /** 公開済みのスキーマで削除の版を作るときに使える spec の履歴を返す */
+  #partitionsForDeletion(
+    record: CatalogRecord,
+    registered: PartitionHistory | undefined,
+  ): PartitionHistory {
+    // 未公開のカラムを参照する spec は、古いスキーマには記録できない。現在の spec だけを
+    // 戻しても、履歴にそのカラムを参照する spec が残るため、履歴ごとカタログに合わせる。
+    if (registered !== undefined && !this.#pendingSchemaChanges.has(record.table)) {
+      return registered;
+    }
+    const history = partitionHistoryOfMetadata(record.metadataBytes);
+    if (history === undefined) {
+      throw new PartitionSpecMismatchError(record.table);
+    }
+    return history;
   }
 
   /** 期限切れパーティションを新しい Iceberg スナップショットから外す */
@@ -2252,12 +2836,14 @@ export class IcebergStore {
     // 先に期限切れの版を外さないと、本来残せる版を保持数の枠から追い出してしまう。
     const snapshots = this.#previousVersions(versions.retained);
     const removed = new Set(current.dataFiles.filter(expired).map((file) => file.relativePath));
-    // spec の履歴も渡し、削除後の metadata でも古い spec のデータを読めるようにする
+    // 未公開セグメントの期限判定にはエンジンの履歴が要るが、期限切れの版はまだ
+    // 書き直し前のスキーマで作るため、公開できる履歴だけを記録する。
+    const partitions = this.#partitionsForDeletion(current, history);
     const args = [
       snapshots.retained,
-      history === undefined ? undefined : currentPartitionOf(history),
-      history?.specs,
-      history?.currentSpecId,
+      currentPartitionOf(partitions),
+      partitions.specs,
+      partitions.currentSpecId,
     ] as const;
     const record =
       removed.size > 0
@@ -2287,7 +2873,14 @@ export class IcebergStore {
 
   /** 参照を外したファイルを削除し、削除が済んだものだけを再試行の対象から外す */
   async #reclaimFiles(): Promise<void> {
-    const pending = await this.#catalog.retiredFiles();
+    const retiredFiles = await this.#catalog.retiredFiles();
+    if (retiredFiles.length === 0) {
+      return;
+    }
+    // 書き直した出力や、公開できなかった出力は削除待ちへ登録する。公開済みの出力が
+    // まだ削除待ちに残っていても、どの版も参照しなくなってから回収する
+    const retainedPaths = await this.#allRetainedPathsOf();
+    const pending = retiredFiles.filter((path) => !retainedPaths.has(path));
     if (pending.length === 0) {
       return;
     }
@@ -2308,6 +2901,22 @@ export class IcebergStore {
       throw error;
     }
     await this.#catalog.forgetRetiredFiles(deleted);
+  }
+
+  /** カタログの全テーブルについて、どの版かが参照しているファイルを返す */
+  async #allRetainedPathsOf(): Promise<Set<string>> {
+    const paths = new Set<string>();
+    for (const table of await this.#catalog.listTables()) {
+      for (const record of await this.#catalog.listVersions(table)) {
+        for (const path of dataPathsOf(record)) {
+          paths.add(path);
+        }
+        for (const file of record.deleteFiles ?? []) {
+          paths.add(file.puffinRelativePath);
+        }
+      }
+    }
+    return paths;
   }
 
   /** 自動コミットを無効にしている場合も、既存データの回収は進める */
@@ -2531,10 +3140,7 @@ export class IcebergStore {
         table,
         snapshot,
         version,
-        fields:
-          registered.kind === "scalar"
-            ? fieldsOf(registered.schema)
-            : fieldsForJson(registered.schema),
+        ...registeredSchemaOf(registered),
         ...(latestMetadata === undefined ? {} : { previous: latestMetadata }),
         retained: snapshots.retained,
         ...(rewrittenFiles === undefined ? {} : { rewrittenFiles }),
@@ -2743,6 +3349,15 @@ export class IcebergStore {
       } finally {
         await snapshot.close();
       }
+      // 削除待ちへ登録した書き直しの出力は公開できたため、削除待ちから外す。外せなくても
+      // 現在の版が参照しているうちは回収されないので、次の保守に任せる
+      if (schemaRewrite !== undefined) {
+        try {
+          await this.#catalog.forgetRetiredFiles([...schemaRewrite.preRetiredPaths]);
+        } catch {
+          // 削除待ちから外せなくても、公開済みのデータは残る
+        }
+      }
       // 公開した後に、置き換えた未公開セグメントを一覧から外す。失敗しても、控えたパスは
       // 次の公開で対象から外し続ける。削除待ちには登録済みである
       await this.#finalizeSupersededSegments(supersededInputPaths);
@@ -2761,11 +3376,20 @@ export class IcebergStore {
    * 別のクライアントが追加した行も残る。同じスナップショットを再び push しても、
    * リモートへ重複した commit は送らない。
    *
-   * ローカルは format-version 3 のみ、削除ベクターと暗号化ストアは未対応である。
+   * ローカルとリモートはどちらも format-version 3 に限る。前回の push から
+   * いずれかのテーブル UUID や既存のカラムと partition field の ID の対応が
+   * 変わった場合は拒否する。削除ベクター、暗号化ストア、暗号化されたリモートテーブルは
+   * 未対応である。
    * 前回の push 以降にローカルのファイルが置き換えられた場合、partition spec の
    * 履歴がある場合、リモートに削除 manifest がある場合はエラーにする。
+   *
+   * 保存済みの状態が使えない場合は PushStateInitializationRequiredError で失敗する。
+   * initializePushState() で宛先を初期化してからやり直す。
    */
   async push(options: StorePushOptions): Promise<PushTableResult> {
+    if (this.#closed) {
+      throw new Error("store is closed");
+    }
     validateOptions("Store.push", options, [
       "table",
       "namespace",
@@ -2775,25 +3399,7 @@ export class IcebergStore {
       "storage",
       "conflictRetry",
     ]);
-    if (typeof options.table !== "string" || options.table === "") {
-      throw new TypeError("Store.push.table must be a non-empty string");
-    }
-    if (
-      !Array.isArray(options.namespace) ||
-      options.namespace.length === 0 ||
-      options.namespace.some((part) => typeof part !== "string" || part === "")
-    ) {
-      throw new TypeError("Store.push.namespace must be a non-empty array of non-empty strings");
-    }
-    if (typeof options.remoteTable !== "string" || options.remoteTable === "") {
-      throw new TypeError("Store.push.remoteTable must be a non-empty string");
-    }
-    if (options.remoteTable !== options.table) {
-      throw new TypeError(
-        `Store.push.remoteTable must match Store.push.table: expected=${options.table}, actual=${options.remoteTable}`,
-      );
-    }
-    const storePath = normalizePushStorePath(options.storePath);
+    const target = pushTargetOf("Store.push", options);
     if (this.#encryption !== undefined) {
       throw new Error("Store.push is not supported for encrypted stores");
     }
@@ -2803,25 +3409,44 @@ export class IcebergStore {
     try {
       return await pushTable({
         snapshot,
-        table: options.table,
+        table: target.table,
         target: {
           catalog,
           storage,
-          namespace: options.namespace,
-          table: options.remoteTable,
-          ...(storePath === undefined ? {} : { storePath }),
+          namespace: target.namespace,
+          table: target.table,
+          ...(target.storePath === undefined ? {} : { storePath: target.storePath }),
         },
-        stateScope: JSON.stringify([
-          options.catalog.uri,
-          options.catalog.warehouse ?? "",
-          options.storage.endpoint,
-          options.storage.region,
-        ]),
+        stateScope: target.stateScope,
         ...(options.conflictRetry === undefined ? {} : { conflictRetry: options.conflictRetry }),
       });
     } finally {
       await snapshot.close();
     }
+  }
+
+  /**
+   * 宛先の push 状態を消して、次回の push を初回として扱えるようにする
+   *
+   * 保存済みの状態が使えない場合や、前回の送信先を作り直した場合に呼ぶ。状態は宛先ごとに
+   * 分かれており、ほかの宛先の状態は残る。ローカルのデータには触れず、リモートにも
+   * 通信しない。次回の push はすべてのファイルを送るため、リモートに行が残っていれば
+   * 重複する。
+   */
+  async initializePushState(options: StorePushStateOptions): Promise<void> {
+    if (this.#closed) {
+      throw new Error("store is closed");
+    }
+    validateOptions("Store.initializePushState", options, [
+      "table",
+      "namespace",
+      "remoteTable",
+      "storePath",
+      "catalog",
+      "storage",
+    ]);
+    const target = pushTargetOf("Store.initializePushState", options);
+    await clearPushState(this.#directory, target, target.stateScope);
   }
 
   /**
@@ -3074,7 +3699,7 @@ export class IcebergStore {
         }
         // カタログのスキーマで読む。登録済みのスキーマは、コミット前のカラム追加を
         // 反映しているため、まだ書き直していないファイルには無いカラムを含む
-        const fields = catalogFieldsOf(record, registered.schema);
+        const fields = catalogFieldsOf(record);
         if (options.where !== undefined) {
           validateFilter(fields, options.where);
         }
@@ -3115,13 +3740,12 @@ export class IcebergStore {
       // AsyncIterable なので、where の拒否は反復を始めたときに返す
       return this.#readJsonStream(tableName, registered.schema.payload, options.where);
     }
-    return this.#readStream(tableName, registered.schema, options.where);
+    return this.#readStream(tableName, options.where);
   }
 
   /** スナップショットを開いたまま、行を 1 ファイルずつ返す */
   async *#readStream(
     tableName: string,
-    schema: Schema,
     where: ReadFilter | undefined,
   ): AsyncGenerator<Readonly<Record<string, unknown>>> {
     const snapshot = await this.snapshot({ decrypt: true });
@@ -3130,7 +3754,7 @@ export class IcebergStore {
       if (record === undefined) {
         return;
       }
-      const fields = catalogFieldsOf(record, schema);
+      const fields = catalogFieldsOf(record);
       // フィルタの誤りは、スナップショットを開いてスキーマを決めた後に拒否する
       if (where !== undefined) {
         validateFilter(fields, where);
@@ -3231,10 +3855,13 @@ export class IcebergStore {
         const existing = await readDeletionPositions(this.#directory, record.deleteFiles ?? []);
         // 走査するカラムもカタログのスキーマから決める。登録済みのスキーマは、
         // コミット前のカラム追加を反映しており、まだ書き直していないファイルに無い
+        const schema = resolvedSchemaOfMetadata(record.metadataBytes);
+        if (schema === undefined) {
+          throw new SchemaMismatchError(tableName);
+        }
+        const partitions = this.#partitionsForDeletion(record, current.partitions);
         const scanFields =
-          current.kind === "scalar"
-            ? catalogFieldsOf(record, current.schema)
-            : jsonColumnsOf(current.schema);
+          current.kind === "scalar" ? schema.fields : jsonColumnsOf(current.schema);
         const scan = await scanForDeletions({
           segments: tableSegments,
           getFile: inner.getFile,
@@ -3288,14 +3915,13 @@ export class IcebergStore {
           version: record.version + 1,
           previous: record,
           retained: snapshots.retained,
-          // JSON テーブルは、型付きのカラムだけを述語に渡す。VARIANT の payload は読まない
-          fields:
-            current.kind === "scalar" ? fieldsOf(current.schema) : fieldsForJson(current.schema),
+          ...schema,
           operation: "delete",
           deleteFiles,
-          partition: currentPartitionOf(current.partitions),
-          partitions: current.partitions.specs,
-          defaultSpecId: current.partitions.currentSpecId,
+          properties: shreddingPropertiesOf(current),
+          partition: currentPartitionOf(partitions),
+          partitions: partitions.specs,
+          defaultSpecId: partitions.currentSpecId,
         });
         await this.#publishAndExpire([{ record: toIcebergCatalogRecord(built), ...snapshots }]);
         return scan.newlyDeleted;
@@ -3322,6 +3948,7 @@ export class IcebergStore {
       // 消してしまうと、次の commit が古いスキーマのまま組み立てられて失敗する
       for (const table of published) {
         this.#pendingSchemaChanges.delete(table);
+        this.#pendingPartitionChanges.delete(table);
       }
       // 取り込んだスキーマの未公開セグメントは、公開の有無にかかわらず書き直しが済んでいる
       this.#pendingSchemaAdoptions.clear();

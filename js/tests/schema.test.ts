@@ -4,7 +4,15 @@
 
 import { assert, test } from "vite-plus/test";
 
-import { RowBuffer, columnsFromBatch, fieldsOf, validateName } from "../src/schema.ts";
+import {
+  RowBuffer,
+  columnsFromBatch,
+  fieldsOf,
+  isValidFieldId,
+  registrationFieldsOf,
+  resolvedFieldsOf,
+  validateName,
+} from "../src/schema.ts";
 import type { FieldDefinition, Schema } from "../src/schema.ts";
 
 /** INT32 と INT64 のカラムを 1 つずつ持つスキーマ */
@@ -29,6 +37,51 @@ const NULLABLE_ALL_FIELDS: readonly FieldDefinition[] = [
   { name: "blob", type: "binary", nullable: true },
   { name: "label", type: "string", nullable: true },
 ];
+
+test("Iceberg の field ID は予約範囲の直前までの正の整数に限る", () => {
+  assert.isTrue(isValidFieldId(1));
+  assert.isTrue(isValidFieldId(2_147_483_447));
+  for (const id of [0, -1, 1.5, "1", 2_147_483_448, 2_147_483_647]) {
+    assert.isFalse(isValidFieldId(id), `不正な field ID を受理した: id=${JSON.stringify(id)}`);
+  }
+});
+
+test("保存済みの列の順序と ID を守り、未採番の末尾追加は登録時だけ認める", () => {
+  // 列順からの採番と区別するため、保存済みの ID は昇順にしない。
+  const ids = {
+    fields: [
+      { name: "count", id: 42 },
+      { name: "sequence", id: 7 },
+    ],
+    partitionColumnId: 20,
+  };
+  const extended = [...FIELDS, ...fieldsOf({ label: "string?" })];
+  assert.deepEqual(
+    registrationFieldsOf(extended, ids).map((field) => field.id),
+    [42, 7, undefined],
+  );
+  assert.throws(
+    () => {
+      resolvedFieldsOf(extended, ids);
+    },
+    RangeError,
+    /expected=2, actual=3/u,
+  );
+  assert.throws(
+    () => {
+      registrationFieldsOf(FIELDS.toReversed(), ids);
+    },
+    RangeError,
+    /index=0, expected=count, actual=sequence/u,
+  );
+  assert.throws(
+    () => {
+      resolvedFieldsOf([{ name: "count" }, { name: "sequence", id: 2 }], ids);
+    },
+    RangeError,
+    /name=sequence, expected=7, actual=2/u,
+  );
+});
 
 test("ファイル名として安全でない名前は拒否される", () => {
   for (const name of ["", "a/b", "..", "a b", "日本語", "x".repeat(65)]) {
@@ -72,6 +125,9 @@ test("Ake が予約しているカラム名と同じ名前のカラムは拒否�
     "partition_start_ms",
     "PARTITION_START_MS",
     "_ake_partition_start",
+    "_row_id",
+    "_last_updated_sequence_number",
+    "_ROW_ID",
   ]) {
     const schema: Schema = { [name]: "int64" };
     assert.throws(

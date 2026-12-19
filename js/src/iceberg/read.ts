@@ -4,7 +4,7 @@
 // 読むと削除済みの行が見えてしまうため、行を組み立てる時点で位置を除外する。
 
 import { readParquetColumns, readParquetVariants } from "../api/parquet.ts";
-import type { FieldDefinition } from "../schema.ts";
+import type { ResolvedFieldDefinition } from "../schema.ts";
 import type { Snapshot, SegmentInfo } from "../store.ts";
 import { fromCatalogStatistics } from "./catalog.ts";
 import type { IcebergCatalogDataFile, CatalogDeleteFile } from "./catalog.ts";
@@ -28,7 +28,7 @@ export interface ReadTableInput {
   /** 現在のカタログが参照する削除ファイル */
   readonly deleteFiles: readonly CatalogDeleteFile[];
   /** ユーザーのカラム定義 */
-  readonly fields: readonly FieldDefinition[];
+  readonly fields: readonly ResolvedFieldDefinition[];
   /** 行のフィルタ。統計で一致しないと分かったファイルは読まない */
   readonly where?: ReadFilter | undefined;
 }

@@ -26,6 +26,7 @@ export type {
   IcebergExport,
   IcebergTableData,
 } from "../iceberg/export.ts";
+export { SchemaMismatchError, UnsupportedFormatError } from "../iceberg/errors.ts";
 
 // `./parquet.ts` の公開項目と一致させる。増減した場合はこの一覧も更新する
 export {
@@ -70,7 +71,9 @@ export type {
   ParquetReadableColumnType,
   ParquetReadResult,
   ParquetSource,
+  ParquetShreddedColumnType,
   ParquetVariantColumnData,
+  ParquetVariantShreddedField,
   ParquetVariantReadResult,
   ReadParquetOptions,
 } from "./parquet.ts";

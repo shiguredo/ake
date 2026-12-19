@@ -27,7 +27,29 @@ export interface RemoteManifestListEntry {
   readonly deletedRows: string;
   readonly minSequenceNumber: string;
   readonly firstRowId?: string;
-  readonly partitionSummaries: readonly [];
+  readonly partitionSummaries: readonly RemotePartitionSummary[];
+}
+
+/** manifest list に書かれた、partition field 1 つ分の要約 */
+export interface RemotePartitionSummary {
+  readonly containsNull: boolean;
+  readonly kind?: PartitionSummaryKind;
+  readonly minimum?: string;
+  readonly maximum?: string;
+}
+
+/** partition field の値の型 */
+export type PartitionSummaryKind = "int" | "long" | "string" | "void";
+
+/** manifest list を読むときの指定 */
+export interface ReadManifestListOptions {
+  /**
+   * partition spec の各フィールドの値の型
+   *
+   * 省略した場合は partitions の要約を読まず、空の配列にする。要約を次の版へ
+   * 引き継ぐときは、現在の partition spec の順に型を指定する
+   */
+  readonly partitionKinds?: readonly PartitionSummaryKind[];
 }
 
 /** Avro スキーマのフィールド */
@@ -404,6 +426,7 @@ function readMetadata(cursor: AvroCursor): Map<string, Uint8Array> {
 function readContainerHeader(cursor: AvroCursor): {
   readonly schema: AvroSchema;
   readonly sync: Uint8Array;
+  readonly codec: string;
 } {
   const magic = cursor.bytes(4);
   if (magic[0] !== 79 || magic[1] !== 98 || magic[2] !== 106 || magic[3] !== 1) {
@@ -416,16 +439,35 @@ function readContainerHeader(cursor: AvroCursor): {
   }
   const codecBytes = metadata.get("avro.codec");
   const codec = codecBytes === undefined ? "null" : new TextDecoder().decode(codecBytes);
-  if (codec !== "null") {
+  if (codec !== "null" && codec !== "deflate") {
     throw new Error(`unsupported avro codec for manifest list: codec=${codec}`);
   }
   const schema = parseAvroSchema(JSON.parse(new TextDecoder().decode(schemaBytes)) as unknown);
   const sync = cursor.bytes(16);
-  return { schema, sync };
+  return { schema, sync, codec };
+}
+
+/** 圧縮された Avro のブロックを展開する */
+async function decodeBlock(block: Uint8Array, codec: string): Promise<Uint8Array> {
+  if (codec === "null") {
+    return block;
+  }
+  if (codec !== "deflate") {
+    throw new Error(`unsupported avro codec for manifest list: codec=${codec}`);
+  }
+  const copy = new Uint8Array(block.byteLength);
+  copy.set(block);
+  const stream = new Blob([copy]).stream().pipeThrough(new DecompressionStream("deflate-raw"));
+  return new Uint8Array(await new Response(stream).arrayBuffer());
 }
 
 /** OCF のブロックを読む */
-function readContainerRecords(cursor: AvroCursor, schema: AvroSchema, sync: Uint8Array): unknown[] {
+async function readContainerRecords(
+  cursor: AvroCursor,
+  schema: AvroSchema,
+  sync: Uint8Array,
+  codec: string,
+): Promise<unknown[]> {
   const named = new Map<string, AvroSchema>();
   registerNamedSchemas(schema, named);
   const records: unknown[] = [];
@@ -443,7 +485,7 @@ function readContainerRecords(cursor: AvroCursor, schema: AvroSchema, sync: Uint
     if (blockSync.length !== sync.length || blockSync.some((byte, index) => byte !== sync[index])) {
       throw new Error("avro block sync marker mismatch");
     }
-    const blockCursor = new AvroCursor(block);
+    const blockCursor = new AvroCursor(await decodeBlock(block, codec));
     for (let index = 0n; index < count; index += 1n) {
       records.push(decodeAvroValue(blockCursor, schema, named));
     }
@@ -452,6 +494,16 @@ function readContainerRecords(cursor: AvroCursor, schema: AvroSchema, sync: Uint
     }
   }
   return records;
+}
+
+/** 旧版と標準のどちらの名前でも、整数のフィールドを読む */
+function intFieldAny(record: Record<string, unknown>, names: readonly string[]): number {
+  for (const name of names) {
+    if (record[name] !== undefined) {
+      return intField(record, name);
+    }
+  }
+  throw new Error(`manifest list has no integer: field=${names.join("|")}`);
 }
 
 /** 記録から文字列を取り出す */
@@ -491,15 +543,103 @@ function longField(record: Record<string, unknown>, name: string): bigint {
   throw new Error(`manifest list has no long: field=${name}`);
 }
 
+/** リトルエンディアンのバイト列から、partition の境界を読む */
+function partitionBoundOf(kind: PartitionSummaryKind, bytes: Uint8Array): string {
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  switch (kind) {
+    case "int": {
+      if (bytes.byteLength !== 4) {
+        throw new Error(`invalid int partition bound: bytes=${bytes.byteLength}`);
+      }
+      return view.getInt32(0, true).toString();
+    }
+    case "long": {
+      if (bytes.byteLength !== 8) {
+        throw new Error(`invalid long partition bound: bytes=${bytes.byteLength}`);
+      }
+      return view.getBigInt64(0, true).toString();
+    }
+    case "string": {
+      return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+    }
+    case "void": {
+      throw new Error("void partition field must not have bounds");
+    }
+  }
+}
+
+/** manifest list の partitions フィールドを、引き継ぎ用の要約に変換する */
+function partitionSummariesOf(
+  value: unknown,
+  kinds: readonly PartitionSummaryKind[] | undefined,
+): readonly RemotePartitionSummary[] {
+  if (value === undefined || value === null || kinds === undefined) {
+    return [];
+  }
+  if (!Array.isArray(value)) {
+    throw new TypeError("manifest list partitions is not an array");
+  }
+  if (value.length !== kinds.length) {
+    throw new Error(
+      `manifest list partition summary count does not match partition spec: expected=${kinds.length}, actual=${value.length}`,
+    );
+  }
+  return value.map((item, index) => {
+    if (!isRecord(item)) {
+      throw new Error(`manifest list partition summary is not an object: index=${index}`);
+    }
+    const containsNull = item["contains_null"];
+    if (typeof containsNull !== "boolean") {
+      throw new TypeError(`manifest list partition summary has no contains_null: index=${index}`);
+    }
+    const kind = kinds[index];
+    if (kind === undefined) {
+      throw new Error(`manifest list partition summary kind is missing: index=${index}`);
+    }
+    const lower = item["lower_bound"];
+    const upper = item["upper_bound"];
+    const lowerPresent = lower !== undefined && lower !== null;
+    const upperPresent = upper !== undefined && upper !== null;
+    if (kind === "void") {
+      if (lowerPresent || upperPresent) {
+        throw new Error(`void partition field must not have bounds: index=${index}`);
+      }
+      return { containsNull };
+    }
+    if (
+      (lowerPresent && !(lower instanceof Uint8Array)) ||
+      (upperPresent && !(upper instanceof Uint8Array))
+    ) {
+      throw new TypeError(`manifest list partition summary bound is not bytes: index=${index}`);
+    }
+    if (!lowerPresent || !upperPresent) {
+      // Ake は境界を両側そろえて持つため、片側だけの要約は境界を省いて contains_null だけを残す
+      return { containsNull };
+    }
+    return {
+      containsNull,
+      kind,
+      minimum: partitionBoundOf(kind, lower),
+      maximum: partitionBoundOf(kind, upper),
+    };
+  });
+}
+
 /** manifest list のバイト列を読み、引き継ぎ用のエントリーを返す */
-export function readManifestList(bytes: Uint8Array): readonly RemoteManifestListEntry[] {
+export async function readManifestList(
+  bytes: Uint8Array,
+  options: ReadManifestListOptions = {},
+): Promise<readonly RemoteManifestListEntry[]> {
   const cursor = new AvroCursor(bytes);
-  const { schema, sync } = readContainerHeader(cursor);
-  const records = readContainerRecords(cursor, schema, sync);
+  const { schema, sync, codec } = readContainerHeader(cursor);
+  const records = await readContainerRecords(cursor, schema, sync, codec);
   const entries: RemoteManifestListEntry[] = [];
   for (const record of records) {
     if (!isRecord(record)) {
       throw new Error("manifest list record is not an object");
+    }
+    if (record["key_metadata"] !== undefined && record["key_metadata"] !== null) {
+      throw new Error("encrypted manifest lists are not supported");
     }
     const firstRowId = record["first_row_id"];
     entries.push({
@@ -509,9 +649,9 @@ export function readManifestList(bytes: Uint8Array): readonly RemoteManifestList
       manifestLength: longField(record, "manifest_length").toString(),
       sequenceNumber: longField(record, "sequence_number").toString(),
       addedSnapshotId: longField(record, "added_snapshot_id").toString(),
-      addedDataFiles: intField(record, "added_data_files_count"),
-      existingDataFiles: intField(record, "existing_data_files_count"),
-      deletedDataFiles: intField(record, "deleted_data_files_count"),
+      addedDataFiles: intFieldAny(record, ["added_files_count", "added_data_files_count"]),
+      existingDataFiles: intFieldAny(record, ["existing_files_count", "existing_data_files_count"]),
+      deletedDataFiles: intFieldAny(record, ["deleted_files_count", "deleted_data_files_count"]),
       addedRows: longField(record, "added_rows_count").toString(),
       existingRows: longField(record, "existing_rows_count").toString(),
       deletedRows: longField(record, "deleted_rows_count").toString(),
@@ -519,7 +659,7 @@ export function readManifestList(bytes: Uint8Array): readonly RemoteManifestList
       ...(firstRowId === null || firstRowId === undefined
         ? {}
         : { firstRowId: longField(record, "first_row_id").toString() }),
-      partitionSummaries: [],
+      partitionSummaries: partitionSummariesOf(record["partitions"], options.partitionKinds),
     });
   }
   return entries;

@@ -71,9 +71,10 @@ test("パーティションのフィールド名は field ID から作り、Avro
   assert.equal(partitionFieldName(1001), "_ake_partition_1001");
 
   // 非 ASCII やハイフンを含むカラム名でも、manifest に書く名前は Avro の識別子規則を満たす
-  const fields: readonly FieldDefinition[] = [
-    { name: "あ-a", type: "string", nullable: false },
-    { name: "id", type: "int64", nullable: false },
+  // スキーマの位置とは異なる ID で source-id が復元されることも確認する。
+  const fields = [
+    { name: "あ-a", id: 42 },
+    { name: "id", id: 7 },
   ];
   const specs = expectedPartitionSpecs(
     [
@@ -83,15 +84,15 @@ test("パーティションのフィールド名は field ID から作り、Avro
         { column: "id", transform: "bucket[16]" },
       ],
     ],
-    fields,
+    { fields, partitionColumnId: 20 },
   );
   assert.deepEqual(specs[0], [
-    { sourceId: 1, fieldId: 1000, name: "_ake_partition_1000", transform: "identity" },
+    { sourceId: 42, fieldId: 1000, name: "_ake_partition_1000", transform: "identity" },
   ]);
   // 同じソースと transform の組は、履歴を通して同じ field ID と名前を再利用する
   assert.deepEqual(specs[1], [
-    { sourceId: 1, fieldId: 1000, name: "_ake_partition_1000", transform: "identity" },
-    { sourceId: 2, fieldId: 1001, name: "_ake_partition_1001", transform: "bucket[16]" },
+    { sourceId: 42, fieldId: 1000, name: "_ake_partition_1000", transform: "identity" },
+    { sourceId: 7, fieldId: 1001, name: "_ake_partition_1001", transform: "bucket[16]" },
   ]);
   for (const spec of specs) {
     for (const field of spec) {

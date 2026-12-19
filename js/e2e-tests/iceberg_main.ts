@@ -26,6 +26,7 @@ import {
   SnapshotOpenError,
   Store as PublicStore,
   TableKindMismatchError,
+  UnsupportedFormatError,
 } from "@shiguredo/ake";
 import {
   buildIcebergJsonTable,
@@ -42,8 +43,16 @@ import {
   toIcebergCatalogRecord,
 } from "../src/iceberg/catalog.ts";
 import type { CatalogRecord, IcebergCatalog } from "../src/iceberg/catalog.ts";
-import { partitionSpecsOfMetadata, userFieldsOfMetadata } from "../src/iceberg/catalog_schema.ts";
-import { buildDeleteSnapshot } from "../src/iceberg/export.ts";
+import {
+  fieldIdsOfMetadata,
+  partitionSpecsOfMetadata,
+  userFieldsOfMetadata,
+} from "../src/iceberg/catalog_schema.ts";
+import {
+  buildDeleteSnapshot,
+  buildIcebergFromFields,
+  resolvedSchemaOf,
+} from "../src/iceberg/export.ts";
 import { destroyIcebergStorage } from "../src/iceberg/gc.ts";
 import {
   IcebergStore,
@@ -202,6 +211,12 @@ const EXTENDED_SCHEMA = {
   note: "string?",
 } as const;
 
+/** EXTENDED_SCHEMA に、さらに NULL を許容するカラムを追加したスキーマ */
+const FURTHER_EXTENDED_SCHEMA = {
+  ...EXTENDED_SCHEMA,
+  extra: "int32?",
+} as const;
+
 /**
  * NULL を許容しないカラムを追加したスキーマ
  *
@@ -241,6 +256,7 @@ const PROTOTYPE_EXTENDED_DEFAULTS = { toString: "backfilled" } as const;
 const PROTOTYPE_NULLABLE_SCHEMA = {
   ...BASIC_SCHEMA,
   toString: "string?",
+  ["__proto__"]: "string?",
 } as const;
 
 /**
@@ -419,20 +435,25 @@ function summarizedRowsOf(
 /**
  * 読み取った行から、ID と Object.prototype と同名のカラムを ID の昇順で取り出す
  *
- * `toString` と同名のカラムが、継承したプロパティではなく保存した値として読めるかを
+ * `toString` や `__proto__` と同名のカラムが、継承したプロパティではなく保存した値として読めるかを
  * 確かめるために使う。
  */
 function prototypeSummarizedRowsOf(
   rows: readonly Readonly<Record<string, unknown>>[],
-): readonly { readonly id: number; readonly toString: string }[] {
+): readonly { readonly id: number; readonly toString: string; readonly prototype?: string }[] {
   return rows
     .map((row) => {
       // 継承した Object.prototype.toString を読まないよう、自身のプロパティだけを見る
       const value = Object.hasOwn(row, "toString") ? row["toString"] : undefined;
+      const prototype: unknown = Object.hasOwn(row, "__proto__") ? row["__proto__"] : undefined;
       return {
         id: Number(row["id"]),
         // NULL の行は、空文字列の値と区別できるよう "<null>" にする
         toString: typeof value === "string" ? value : "<null>",
+        // __proto__ を持つスキーマでは、NULL とカラム自体の欠落も区別する。
+        ...(Object.hasOwn(row, "__proto__")
+          ? { prototype: typeof prototype === "string" ? prototype : "<null>" }
+          : {}),
       };
     })
     .toSorted((left, right) => left.id - right.id);
@@ -578,10 +599,10 @@ async function basicScenario(): Promise<Record<string, unknown>> {
     await store.commit();
 
     const snapshot = await store.snapshot();
-    const built = await buildIcebergTable({
+    const built = await buildIcebergFromFields({
       directory,
       table: BASIC_TABLE,
-      schema: BASIC_SCHEMA,
+      ...resolvedSchemaOf(fieldsOf(BASIC_SCHEMA), store.fieldIdsOf(BASIC_TABLE)),
       snapshot,
       version: 1,
     });
@@ -621,10 +642,10 @@ async function multiSegmentScenario(): Promise<Record<string, unknown>> {
     await store.commit();
 
     const snapshot = await store.snapshot();
-    const built = await buildIcebergTable({
+    const built = await buildIcebergFromFields({
       directory,
       table: BASIC_TABLE,
-      schema: BASIC_SCHEMA,
+      ...resolvedSchemaOf(fieldsOf(BASIC_SCHEMA), store.fieldIdsOf(BASIC_TABLE)),
       snapshot,
       version: 1,
     });
@@ -674,10 +695,10 @@ async function allTypesScenario(): Promise<Record<string, unknown>> {
     await store.commit();
 
     const snapshot = await store.snapshot();
-    const built = await buildIcebergTable({
+    const built = await buildIcebergFromFields({
       directory,
       table: TYPES_TABLE,
-      schema: TYPES_SCHEMA,
+      ...resolvedSchemaOf(fieldsOf(TYPES_SCHEMA), store.fieldIdsOf(TYPES_TABLE)),
       snapshot,
       version: 1,
     });
@@ -721,10 +742,10 @@ async function emptyTableScenario(): Promise<Record<string, unknown>> {
     await store.commit();
 
     const snapshot = await store.snapshot();
-    const built = await buildIcebergTable({
+    const built = await buildIcebergFromFields({
       directory,
       table: BASIC_TABLE,
-      schema: BASIC_SCHEMA,
+      ...resolvedSchemaOf(fieldsOf(BASIC_SCHEMA), store.fieldIdsOf(BASIC_TABLE)),
       snapshot,
       version: 1,
     });
@@ -755,17 +776,17 @@ async function multiTableScenario(): Promise<Record<string, unknown>> {
     await store.commit();
 
     const snapshot = await store.snapshot();
-    const builtEvents = await buildIcebergTable({
+    const builtEvents = await buildIcebergFromFields({
       directory,
       table: BASIC_TABLE,
-      schema: BASIC_SCHEMA,
+      ...resolvedSchemaOf(fieldsOf(BASIC_SCHEMA), store.fieldIdsOf(BASIC_TABLE)),
       snapshot,
       version: 1,
     });
-    const builtMetrics = await buildIcebergTable({
+    const builtMetrics = await buildIcebergFromFields({
       directory,
       table: METRICS_TABLE,
-      schema: METRICS_SCHEMA,
+      ...resolvedSchemaOf(fieldsOf(METRICS_SCHEMA), store.fieldIdsOf(METRICS_TABLE)),
       snapshot,
       version: 1,
     });
@@ -866,10 +887,10 @@ async function compactionWithoutLeaseScenario(): Promise<Record<string, unknown>
     await store.commit();
 
     const snapshotBefore = await store.snapshot();
-    const builtV1 = await buildIcebergTable({
+    const builtV1 = await buildIcebergFromFields({
       directory,
       table: BASIC_TABLE,
-      schema: BASIC_SCHEMA,
+      ...resolvedSchemaOf(fieldsOf(BASIC_SCHEMA), store.fieldIdsOf(BASIC_TABLE)),
       snapshot: snapshotBefore,
       version: 1,
     });
@@ -917,10 +938,10 @@ async function compactionWithoutLeaseScenario(): Promise<Record<string, unknown>
         v1Error = errorMessage(error);
       }
 
-      const builtV2 = await buildIcebergTable({
+      const builtV2 = await buildIcebergFromFields({
         directory,
         table: BASIC_TABLE,
-        schema: BASIC_SCHEMA,
+        ...resolvedSchemaOf(fieldsOf(BASIC_SCHEMA), store.fieldIdsOf(BASIC_TABLE)),
         snapshot: snapshotAfter,
         version: 2,
       });
@@ -988,10 +1009,10 @@ async function compactionWithLeaseScenario(): Promise<Record<string, unknown>> {
     await store.commit();
 
     const snapshotBefore = await store.snapshot();
-    const builtV1 = await buildIcebergTable({
+    const builtV1 = await buildIcebergFromFields({
       directory,
       table: BASIC_TABLE,
-      schema: BASIC_SCHEMA,
+      ...resolvedSchemaOf(fieldsOf(BASIC_SCHEMA), store.fieldIdsOf(BASIC_TABLE)),
       snapshot: snapshotBefore,
       version: 1,
     });
@@ -1057,10 +1078,10 @@ async function compactionWithLeaseScenario(): Promise<Record<string, unknown>> {
       const afterSegments = snapshotAfter.segments.filter(
         (segment) => segment.table === BASIC_TABLE,
       ).length;
-      const builtV2 = await buildIcebergTable({
+      const builtV2 = await buildIcebergFromFields({
         directory,
         table: BASIC_TABLE,
-        schema: BASIC_SCHEMA,
+        ...resolvedSchemaOf(fieldsOf(BASIC_SCHEMA), store.fieldIdsOf(BASIC_TABLE)),
         snapshot: snapshotAfter,
         version: 2,
       });
@@ -1126,10 +1147,10 @@ async function crashAndGcScenario(): Promise<Record<string, unknown>> {
     table.append({ id: 3, value: 4, name: "gamma" });
     await store.commit();
     const snapshot1 = await store.snapshot();
-    const built1 = await buildIcebergTable({
+    const built1 = await buildIcebergFromFields({
       directory,
       table: BASIC_TABLE,
-      schema: BASIC_SCHEMA,
+      ...resolvedSchemaOf(fieldsOf(BASIC_SCHEMA), store.fieldIdsOf(BASIC_TABLE)),
       snapshot: snapshot1,
       version: 1,
     });
@@ -1162,7 +1183,7 @@ async function crashAndGcScenario(): Promise<Record<string, unknown>> {
       directory,
       table: BASIC_TABLE,
       schema: BASIC_SCHEMA,
-      snapshot,
+      snapshot: { ...snapshot, records: new Map([[BASIC_TABLE, record]]) },
       version: 1,
     });
     const filesByPath = new Map(built.dataFiles.map((file) => [file.path, file.file]));
@@ -1210,17 +1231,17 @@ async function virtualFsPrecedenceScenario(): Promise<Record<string, unknown>> {
     await store.commit();
 
     const snapshot = await store.snapshot();
-    const builtEvents = await buildIcebergTable({
+    const builtEvents = await buildIcebergFromFields({
       directory,
       table: BASIC_TABLE,
-      schema: BASIC_SCHEMA,
+      ...resolvedSchemaOf(fieldsOf(BASIC_SCHEMA), store.fieldIdsOf(BASIC_TABLE)),
       snapshot,
       version: 1,
     });
-    const builtOther = await buildIcebergTable({
+    const builtOther = await buildIcebergFromFields({
       directory,
       table: otherTable,
-      schema: BASIC_SCHEMA,
+      ...resolvedSchemaOf(fieldsOf(BASIC_SCHEMA), store.fieldIdsOf(otherTable)),
       snapshot,
       version: 1,
     });
@@ -1321,10 +1342,10 @@ async function largeEventsScenario(): Promise<Record<string, unknown>> {
     const snapshot = await store.snapshot();
     const segments = snapshot.segments.filter((segment) => segment.table === LARGE_TABLE).length;
     const buildStart = performance.now();
-    const built = await buildIcebergTable({
+    const built = await buildIcebergFromFields({
       directory,
       table: LARGE_TABLE,
-      schema: LARGE_SCHEMA,
+      ...resolvedSchemaOf(fieldsOf(LARGE_SCHEMA), store.fieldIdsOf(LARGE_TABLE)),
       snapshot,
       version: 1,
     });
@@ -1472,10 +1493,10 @@ async function formatGapsScenario(): Promise<Record<string, unknown>> {
     table.append({ id: 2, value: 2.5, name: "beta" });
     await store.commit();
     const snapshot = await store.snapshot();
-    const built = await buildIcebergTable({
+    const built = await buildIcebergFromFields({
       directory,
       table: BASIC_TABLE,
-      schema: BASIC_SCHEMA,
+      ...resolvedSchemaOf(fieldsOf(BASIC_SCHEMA), store.fieldIdsOf(BASIC_TABLE)),
       snapshot,
       version: 1,
     });
@@ -1588,10 +1609,10 @@ async function crashGcOpenScenario(): Promise<Record<string, unknown>> {
       table.append({ id: 3, value: 4, name: "gamma" });
       await store.commit();
       const snapshot = await store.snapshot();
-      const built = await buildIcebergTable({
+      const built = await buildIcebergFromFields({
         directory,
         table: BASIC_TABLE,
-        schema: BASIC_SCHEMA,
+        ...resolvedSchemaOf(fieldsOf(BASIC_SCHEMA), store.fieldIdsOf(BASIC_TABLE)),
         snapshot,
         version: 1,
       });
@@ -2352,6 +2373,59 @@ async function encryptedCopyFailure() {
   }
 }
 
+/** 既存カタログの format-version が未対応なら、種別の判定やスキーマ照合とは区別して拒否する */
+async function unsupportedFormatScenario(): Promise<Record<string, unknown>> {
+  const directory = newDirectory("unsupported-format");
+  const catalogName = catalogNameOf(directory);
+  const options = { directory, catalogName, autoCommit: false };
+  const store = await openTestStore(options);
+  try {
+    const table = await store.openTable(BASIC_TABLE, BASIC_SCHEMA);
+    const json = await store.openJsonTable(JSON_TABLE, JSON_SCHEMA);
+    table.append({ id: 1, value: 1, name: "one" });
+    json.appendJson('{"time":"2026-12-01T00:00:00Z","status":200}');
+    await store.commit();
+  } finally {
+    await store.close();
+  }
+  const catalog = await openCatalog(catalogName);
+  try {
+    for (const name of [BASIC_TABLE, JSON_TABLE]) {
+      const record = await catalog.load(name);
+      if (record === undefined) {
+        throw new Error(`カタログに ${name} のレコードがない`);
+      }
+      // 実際に公開したカタログの版だけを v2 に変え、種別や ID には手を加えない。
+      const metadata: unknown = JSON.parse(new TextDecoder().decode(record.metadataBytes));
+      if (typeof metadata !== "object" || metadata === null) {
+        throw new Error(`テーブル ${name} のメタデータがオブジェクトではない`);
+      }
+      const metadataBytes = new TextEncoder().encode(
+        JSON.stringify({ ...metadata, "format-version": 2 }),
+      );
+      await catalog.publish({ ...record, metadataBytes });
+    }
+  } finally {
+    catalog.close();
+  }
+  const reopened = await openTestStore(options);
+  try {
+    const scalar: unknown = await reopened
+      .openTable(BASIC_TABLE, BASIC_SCHEMA)
+      .catch((error: unknown) => error);
+    const json: unknown = await reopened
+      .openJsonTable(JSON_TABLE, JSON_SCHEMA)
+      .catch((error: unknown) => error);
+    return {
+      scalar: scalar instanceof UnsupportedFormatError ? scalar.name : undefined,
+      json: json instanceof UnsupportedFormatError ? json.name : undefined,
+    };
+  } finally {
+    await reopened.close();
+    await destroyIcebergStorage(directory, catalogName);
+  }
+}
+
 /**
  * カラム追加のコミット前に、追加前のファイルを読めるかを確かめる
  *
@@ -2369,6 +2443,12 @@ async function pendingSchemaReadScenario(): Promise<Record<string, unknown>> {
 
     // コミットせずにカラムを追加する。既存ファイルはまだ古いスキーマである
     await store.openTable(BASIC_TABLE, { ...BASIC_SCHEMA, label: "string?" });
+    await store.alterPartition(BASIC_TABLE, { column: "label", transform: "identity" });
+    const publishedSpec = () =>
+      store.withSnapshot(({ records }) => {
+        const record = records.get(BASIC_TABLE);
+        return record === undefined ? undefined : partitionMetadataStateOf(record);
+      });
     const beforeCommit = await store.read(BASIC_TABLE);
     const streamedIds: number[] = [];
     for await (const row of store.readStream(BASIC_TABLE)) {
@@ -2376,6 +2456,8 @@ async function pendingSchemaReadScenario(): Promise<Record<string, unknown>> {
     }
     // 述語の走査も、追加前のファイルにあるカラムだけで行える
     const deleted = await store.deleteWhere(BASIC_TABLE, (row) => Number(row["id"]) === 1);
+    // 削除の版には追加前のスキーマしかない。新カラムを参照する spec は次の commit まで保留する。
+    const deletionSpec = await publishedSpec();
 
     await store.commit();
     const afterCommit = await store.read(BASIC_TABLE);
@@ -2385,6 +2467,8 @@ async function pendingSchemaReadScenario(): Promise<Record<string, unknown>> {
       beforeLabel: beforeCommit[0]?.["label"],
       streamedIds,
       deleted,
+      deletionSpec,
+      committedSpec: await publishedSpec(),
       afterIds: afterCommit.map((row) => Number(row["id"])),
     };
   } finally {
@@ -2394,6 +2478,41 @@ async function pendingSchemaReadScenario(): Promise<Record<string, unknown>> {
     } catch {
       // 後始末の失敗は、シナリオの結果を変えない
     }
+  }
+}
+
+/** スキーマ変更と同じ commit で期限切れを処理する版にも、まだ無いカラムの spec を混ぜない */
+async function pendingSchemaExpiryScenario(): Promise<Record<string, unknown>> {
+  // ディレクトリ名は 64 文字まで。UUID を加えても収まる長さにする
+  const directory = newDirectory("schema-expiry");
+  const hourMs = 3_600_000;
+  const store = await openTestStore({
+    directory,
+    autoCommit: false,
+    compaction: { automatic: false },
+    retention: { maxAgeMs: hourMs },
+    initialWallOffsetMs: -(Date.now() % hourMs),
+  });
+  try {
+    const table = await store.openTable(BASIC_TABLE, BASIC_SCHEMA);
+    table.append({ id: 1, value: 1, name: "expired" });
+    await store.commit();
+    const extended = await store.openTable(BASIC_TABLE, EXTENDED_SCHEMA);
+    await store.alterPartition(BASIC_TABLE, { column: "note", transform: "identity" });
+    await storeInternalOperations(store).advanceClock(2 * hourMs);
+    extended.append({ id: 2, value: 2, name: "current", note: "retained" });
+    await store.commit();
+    const rows = await store.read(BASIC_TABLE);
+    return await store.withSnapshot(({ records }) => {
+      const record = records.get(BASIC_TABLE);
+      return {
+        notes: rows.map((row) => row["note"]),
+        spec: record === undefined ? undefined : partitionMetadataStateOf(record),
+      };
+    });
+  } finally {
+    await store.close();
+    await IcebergStore.destroy(directory);
   }
 }
 
@@ -2624,6 +2743,7 @@ async function schemaEvolutionScenario(): Promise<Record<string, unknown>> {
       historySchemaIds: [],
     };
     let manifestCount = -1;
+    let fieldIds;
     try {
       const record = snapshot.records.get(BASIC_TABLE);
       if (record === undefined) {
@@ -2631,6 +2751,7 @@ async function schemaEvolutionScenario(): Promise<Record<string, unknown>> {
       }
       // カラムを追加した版の metadata は、前の版のスキーマも残す
       schemaSummary = schemasOfMetadata(record.metadataBytes);
+      fieldIds = fieldIdsOfMetadata(record.metadataBytes);
       const manifestEntries: unknown = JSON.parse(record.manifestsJson ?? "[]");
       if (!Array.isArray(manifestEntries)) {
         throw new TypeError("manifest entries are not an array");
@@ -2670,6 +2791,7 @@ async function schemaEvolutionScenario(): Promise<Record<string, unknown>> {
       streamedIds,
       versions: [initialVersion, regionVersion, levelVersion],
       manifestCount,
+      fieldIds,
       ...schemaSummary,
     };
   } finally {
@@ -2682,7 +2804,6 @@ async function schemaEvolutionScenario(): Promise<Record<string, unknown>> {
   }
 }
 
-/** 追記だけのコミットで manifest が増えるかを確かめるシナリオ */
 /**
  * Shredding の構成を変えて開き直すと、拒否されるかを確かめる
  *
@@ -2696,8 +2817,21 @@ async function jsonShreddedRestartScenario(): Promise<Record<string, unknown>> {
     status: { key: "status", type: "int64?" },
     path: { key: "path", type: "string?" },
   } as const;
+  // 旧形式では ["a", "b"] と ["a,b"] を区別できない。型を変える場合も列の定義は変えず、
+  // キーの割り当てだけを入れ替え、切り出しの構成を照合しなければ区別できないようにする。
+  const ordered = {
+    columns: {
+      count: { key: "a", type: "int64" },
+      label: { key: "b", type: "string" },
+      combined: { key: "a,b", type: "int64?" },
+    },
+    payload: "payload",
+    shredded: ["a", "b"],
+  } as const satisfies JsonSchema;
   const options = { directory, autoCommit: false };
   const store = await openTestStore(options);
+  let deleted: number;
+  let orderedDeleted: number;
   try {
     const table = await store.openJsonTable(JSON_TABLE, {
       columns,
@@ -2705,7 +2839,12 @@ async function jsonShreddedRestartScenario(): Promise<Record<string, unknown>> {
       shredded: ["status"],
     });
     table.appendJson('{"time":"2026-12-01T00:00:00Z","status":200,"path":"/a"}');
+    const orderedTable = await store.openJsonTable("ordered", ordered);
+    orderedTable.appendJson('{"a":1,"b":"s","a,b":2}');
     await store.commit();
+    // 追記を伴わない削除の版にも、元の Shredding の構成を記録する必要がある。
+    deleted = await store.deleteWhere(JSON_TABLE, () => true);
+    orderedDeleted = await store.deleteWhere("ordered", () => true);
   } finally {
     await store.close();
   }
@@ -2728,7 +2867,26 @@ async function jsonShreddedRestartScenario(): Promise<Record<string, unknown>> {
       payload: "payload",
       shredded: ["status"],
     });
-    return { mismatch };
+    const mismatchOf = async (schema: JsonSchema): Promise<string> => {
+      try {
+        await reopened.openJsonTable("ordered", schema);
+        return "none";
+      } catch (error) {
+        return registrationErrorNameOf(error);
+      }
+    };
+    const orderMismatch = await mismatchOf({ ...ordered, shredded: ["b", "a"] });
+    const boundaryMismatch = await mismatchOf({ ...ordered, shredded: ["a,b"] });
+    const typeMismatch = await mismatchOf({
+      ...ordered,
+      columns: {
+        ...ordered.columns,
+        count: { ...ordered.columns.count, key: "b" },
+        label: { ...ordered.columns.label, key: "a" },
+      },
+    });
+    await reopened.openJsonTable("ordered", ordered);
+    return { mismatch, deleted, orderedDeleted, orderMismatch, boundaryMismatch, typeMismatch };
   } finally {
     await reopened.close();
     try {
@@ -2739,6 +2897,7 @@ async function jsonShreddedRestartScenario(): Promise<Record<string, unknown>> {
   }
 }
 
+/** 追記だけのコミットで manifest が増えるかを確かめるシナリオ */
 async function manifestAppendScenario(): Promise<Record<string, unknown>> {
   const directory = newDirectory("manifest-append");
   const store = await openTestStore({ directory, autoCommit: false });
@@ -6480,9 +6639,14 @@ async function retentionPartitionUnitScenario(): Promise<Record<string, unknown>
     compaction: { automatic: false },
   });
   try {
-    boundaryError = await errorOfOperation(() =>
-      boundaryStore.openTable(BASIC_TABLE, BASIC_SCHEMA, { retention: { maxAgeMs: 3_600_000 } }),
-    );
+    boundaryError = await errorOfOperation(async () => {
+      const table = await boundaryStore.openTable(BASIC_TABLE, BASIC_SCHEMA, {
+        retention: { maxAgeMs: 3_600_000 },
+      });
+      // パーティションの変更を検証するため、保持期間の境界で開いたテーブルに 1 行入れて公開する
+      table.append({ id: 1, value: 1, name: "row" });
+      await boundaryStore.commit();
+    });
     errors["jsonTable"] = await errorOfOperation(() =>
       boundaryStore.openJsonTable(JSON_TABLE, JSON_SCHEMA, { retention: { maxAgeMs: 3_599_999 } }),
     );
@@ -6591,7 +6755,9 @@ const SCENARIOS: readonly {
   { name: "old_lineage_compaction", run: oldLineageCompactionScenario },
   { name: "deletion_vector", run: deletionVectorScenario },
   { name: "deletion_restart_compaction", run: deletionRestartCompactionScenario },
+  { name: "unsupported_format", run: unsupportedFormatScenario },
   { name: "pending_schema_read", run: pendingSchemaReadScenario },
+  { name: "pending_schema_expiry", run: pendingSchemaExpiryScenario },
   { name: "schema_evolution", run: schemaEvolutionScenario },
   { name: "catalog_auto_compaction", run: catalogAutoCompactionScenario },
   { name: "auto_commit", run: autoCommitScenario },
@@ -6716,10 +6882,10 @@ async function publishShared(): Promise<Record<string, unknown>> {
     throw new Error("shared experiment is not open");
   }
   const snapshot = await shared.store.snapshot();
-  const built = await buildIcebergTable({
+  const built = await buildIcebergFromFields({
     directory: shared.directory,
     table: BASIC_TABLE,
-    schema: BASIC_SCHEMA,
+    ...resolvedSchemaOf(fieldsOf(BASIC_SCHEMA), shared.store.fieldIdsOf(BASIC_TABLE)),
     snapshot,
     version: 1,
   });
@@ -6752,7 +6918,7 @@ async function queryShared(): Promise<Record<string, unknown>> {
       directory: shared.directory,
       table: BASIC_TABLE,
       schema: BASIC_SCHEMA,
-      snapshot,
+      snapshot: { ...snapshot, records: new Map([[BASIC_TABLE, record]]) },
       version: record.version,
     });
     const filesByPath = new Map(built.dataFiles.map((file) => [file.path, file.file]));
@@ -6806,7 +6972,7 @@ let sharedIceberg: SharedIcebergState | undefined;
  *
  * タブごとに IcebergStore を開くが、エンジンは同じディレクトリを開いているタブで共有される。
  */
-async function openIcebergShared(directory: string): Promise<void> {
+async function openIcebergShared(directory: string, encryption?: readonly number[]): Promise<void> {
   if (sharedIceberg !== undefined) {
     throw new Error("shared iceberg experiment is already open");
   }
@@ -6815,6 +6981,7 @@ async function openIcebergShared(directory: string): Promise<void> {
   const store = await openTestStore({
     directory,
     catalogName,
+    ...(encryption === undefined ? {} : { encryption: new Uint8Array(encryption) }),
     autoCommit: false,
     compaction: { automatic: false },
     snapshotRetention: { minCount: 5 },
@@ -6881,14 +7048,33 @@ async function readIcebergShared(): Promise<number> {
 /**
  * 共有の Iceberg ストアのテーブルのスキーマを、末尾へカラムを追加して広げる
  *
- * 別のタブがカラムを追加し、そのカラムで spec を公開した状況を作るために使う。
+ * 既定値なしで同じスキーマを登録した別のタブが書き直せるか確かめるため、必須カラムの
+ * 既定値はここでだけ渡す。
  * スキーマの変更は、次の commit で既存のファイルを書き直して公開する。
  */
-async function extendIcebergSharedSchema(): Promise<void> {
+async function extendIcebergSharedSchema(required = false): Promise<void> {
   if (sharedIceberg === undefined) {
     throw new Error("shared iceberg experiment is not open");
   }
-  await sharedIceberg.store.openTable(BASIC_TABLE, EXTENDED_SCHEMA);
+  if (required) {
+    sharedIceberg.extendedTable = await sharedIceberg.store.openTable(
+      BASIC_TABLE,
+      REQUIRED_EXTENDED_SCHEMA,
+      {
+        defaults: REQUIRED_EXTENDED_DEFAULTS,
+      },
+    );
+    return;
+  }
+  sharedIceberg.extendedTable = await sharedIceberg.store.openTable(BASIC_TABLE, EXTENDED_SCHEMA);
+}
+
+/** 共有の Iceberg ストアのテーブルを、EXTENDED_SCHEMA からもう一段広げる */
+async function extendIcebergSharedSchemaFurther(): Promise<void> {
+  if (sharedIceberg === undefined) {
+    throw new Error("shared iceberg experiment is not open");
+  }
+  await sharedIceberg.store.openTable(BASIC_TABLE, FURTHER_EXTENDED_SCHEMA);
 }
 
 /**
@@ -6905,6 +7091,68 @@ async function registerExtendedIcebergShared(): Promise<void> {
   state.extendedTable = await state.store.openTable(BASIC_TABLE, EXTENDED_SCHEMA);
 }
 
+/**
+ * 共有エンジンで別のタブがスキーマを広げた後に、このタブが旧スキーマで取得し直す
+ *
+ * このタブのローカル定義が変わっていなくても、共有エンジンの登録と食い違う場合は
+ * 拒否されなければならない。結果のエラー種別を文字列で返す。
+ */
+async function reopenIcebergSharedBasic(): Promise<string> {
+  if (sharedIceberg === undefined) {
+    throw new Error("shared iceberg experiment is not open");
+  }
+  try {
+    await sharedIceberg.store.openTable(BASIC_TABLE, BASIC_SCHEMA);
+    return "ok";
+  } catch (error) {
+    if (error instanceof SchemaMismatchError) {
+      return "SchemaMismatchError";
+    }
+    if (error instanceof PartitionSpecMismatchError) {
+      return "PartitionSpecMismatchError";
+    }
+    throw error;
+  }
+}
+
+/** 共有エンジンでさらにスキーマが広がった後に、このタブが EXTENDED_SCHEMA で取得し直す */
+async function reopenIcebergSharedExtended(): Promise<string> {
+  if (sharedIceberg === undefined) {
+    throw new Error("shared iceberg experiment is not open");
+  }
+  try {
+    await sharedIceberg.store.openTable(BASIC_TABLE, EXTENDED_SCHEMA);
+    return "ok";
+  } catch (error) {
+    if (error instanceof SchemaMismatchError) {
+      return "SchemaMismatchError";
+    }
+    if (error instanceof PartitionSpecMismatchError) {
+      return "PartitionSpecMismatchError";
+    }
+    throw error;
+  }
+}
+
+/** スキーマがさらに広がった状態で、partition を変えた登録し直しを試す */
+async function reopenIcebergSharedExtendedWithPartition(): Promise<string> {
+  if (sharedIceberg === undefined) {
+    throw new Error("shared iceberg experiment is not open");
+  }
+  try {
+    await sharedIceberg.store.openTable(BASIC_TABLE, EXTENDED_SCHEMA, { partition: "day" });
+    return "ok";
+  } catch (error) {
+    if (error instanceof SchemaMismatchError) {
+      return "SchemaMismatchError";
+    }
+    if (error instanceof PartitionSpecMismatchError) {
+      return "PartitionSpecMismatchError";
+    }
+    throw error;
+  }
+}
+
 /** 登録し直した共有のテーブルへ、追加したカラムを含む行を 1 つ追加する */
 function appendExtendedIcebergShared(): void {
   const state = sharedIceberg;
@@ -6919,18 +7167,22 @@ function appendExtendedIcebergShared(): void {
     name: "extended",
     note: "adopted",
   });
+  // 別のタブが先に commit した時点で、追加したカラムのある行を共有エンジンへ届けておく。
+  state.extendedTable.flush();
 }
 
-/** 共有の Iceberg ストアの行の、追加したカラムの値を返す。値が無ければ空文字列 */
+/** 書き直したファイルの列挙順に依存しないよう、追加カラムの値を昇順で返す。値が無ければ空文字列 */
 async function readIcebergSharedNotes(): Promise<string[]> {
   if (sharedIceberg === undefined) {
     throw new Error("shared iceberg experiment is not open");
   }
   const rows = await sharedIceberg.store.read(BASIC_TABLE);
-  return rows.map((row) => {
-    const { note } = row;
-    return typeof note === "string" ? note : "";
-  });
+  return rows
+    .map((row) => {
+      const { note } = row;
+      return typeof note === "string" ? note : "";
+    })
+    .toSorted();
 }
 
 /** 共有の Iceberg ストアの行の要約と、捨てた行数を返す */
@@ -6994,6 +7246,20 @@ async function openIcebergUnregistered(directory: string): Promise<void> {
     initialWallOffsetMs: -(Date.now() % 3_600_000),
   });
   unregisteredIceberg = { store };
+}
+
+/** もう一方のタブが広げた定義を既定値なしで初めて登録し、追記せずに公開して値を読む */
+async function publishExistingIcebergExtension(required: boolean): Promise<{
+  readonly version: number;
+  readonly rows: readonly Readonly<Record<string, unknown>>[];
+}> {
+  if (unregisteredIceberg === undefined) {
+    throw new Error("unregistered iceberg experiment is not open");
+  }
+  const { store } = unregisteredIceberg;
+  await store.openTable(BASIC_TABLE, required ? REQUIRED_EXTENDED_SCHEMA : EXTENDED_SCHEMA);
+  const version = await commitIcebergUnregistered();
+  return { version, rows: await store.read(BASIC_TABLE) };
 }
 
 /**
@@ -7201,13 +7467,13 @@ async function registerPrototypeNullableIcebergUnregistered(): Promise<void> {
   );
 }
 
-/** NULL を許容する toString カラムに値を入れた行を 1 つ追加する */
+/** NULL を許容する toString と __proto__ に値を入れた行を 1 つ追加する */
 function appendPrototypeNullableIcebergUnregistered(): void {
   const table = unregisteredIceberg?.prototypeNullableTable;
   if (table === undefined) {
     throw new Error("prototype nullable iceberg table is not registered");
   }
-  table.append({ id: 2, value: 2, name: "initial", toString: "explicit" });
+  table.append({ id: 2, value: 2, name: "initial", toString: "explicit", ["__proto__"]: "own" });
 }
 
 /** 初回登録した共有のテーブルへ、Object.prototype と同名のカラムを含む行を 1 つ追加する */
@@ -7404,6 +7670,7 @@ async function icebergSpecState(): Promise<Record<string, unknown>> {
     }
     return {
       ...partitionMetadataStateOf(record),
+      fieldIds: fieldIdsOfMetadata(record.metadataBytes),
       dataPaths: record.dataFiles.map((file) => file.relativePath),
     };
   } finally {
@@ -7933,7 +8200,13 @@ async function registrationSyncScenario(directory: string): Promise<Record<strin
     // commit も flush もせずに、行をメインスレッドへ溜める
     synced.append({ id: 2, value: 2, name: "buffered" });
     // 別のタブが spec の履歴だけを増やして公開した状態にする。現在の spec は hour のまま
-    second.synchronizeTable(BASIC_TABLE, fieldsOf(BASIC_SCHEMA), [hour, identity], 0);
+    second.synchronizeTable(
+      BASIC_TABLE,
+      fieldsOf(BASIC_SCHEMA),
+      [hour, identity],
+      0,
+      first.fieldIdsOf(BASIC_TABLE),
+    );
     // 履歴を取り込んだ後に登録し直しても、Table は作り直されない
     const reregistered = await second.table(BASIC_TABLE, BASIC_SCHEMA, {
       partitions: [hour, identity],
@@ -7965,7 +8238,10 @@ async function registrationSyncScenario(directory: string): Promise<Record<strin
       partitions: [hour],
       defaultSpecId: 0,
     });
-    second.synchronizeTable("evolving", fieldsOf(EXTENDED_SCHEMA), [hour], 0);
+    const ids = first.fieldIdsOf("evolving");
+    second.synchronizeTable("evolving", fieldsOf(EXTENDED_SCHEMA), [hour], 0, ids);
+    // 再登録が同期直後の状態を上書きしても、各時点の ID を独立して照合できるようにする。
+    const synchronizedIds = structuredClone(second.fieldIdsOf("evolving"));
     const extended = await second.table("evolving", EXTENDED_SCHEMA, {
       partitions: [hour],
       defaultSpecId: 0,
@@ -7975,7 +8251,14 @@ async function registrationSyncScenario(directory: string): Promise<Record<strin
     // 旧 Table の行は置き換える前に送られ、新しいスキーマと食い違うため捨てられる
     await second.commit();
     const { droppedRows } = second;
-    return { reusedTable, publishedRows, replacedTable, droppedRows };
+    return {
+      reusedTable,
+      publishedRows,
+      replacedTable,
+      droppedRows,
+      synchronizedIds,
+      reregisteredIds: second.fieldIdsOf("evolving"),
+    };
   } finally {
     await second.close();
     await first.close();
@@ -8153,8 +8436,365 @@ async function schemaExtensionRepeatedBeforeFirstCommitScenario(
         rows,
         droppedRows,
         // 公開した metadata.json のスキーマが、2 回の拡張をすべて含んでいることを確かめる
-        userFields: userFieldsOfMetadata(record.metadataBytes)?.map((field) => field.name) ?? [],
+        fieldIds: fieldIdsOfMetadata(record.metadataBytes),
         dataFiles: record.dataFiles.length,
+      };
+    } finally {
+      await snapshot.close();
+    }
+  } finally {
+    await store.close();
+    await destroyIcebergStorage(directory, catalogName).catch(() => {});
+  }
+}
+
+/**
+ * 初回 commit の前にスキーマを広げた後に再起動しても、field ID を保って公開できるかを確かめる
+ *
+ * IcebergStore の close() は残っているデータを必ず公開するため、カタログにレコードが
+ * 無いまま再起動した状態は、低レベル Store で同じ未公開のセグメントを書いてエンジンを
+ * 止めることで作る。再起動後の IcebergStore は、カタログのレコードが無いテーブルの
+ * 復旧セグメントの Footer から field ID を読み取り、エンジンがカラムの順番で ID を
+ * 振り直さないようにする。初回の公開より前に追加したカラムの ID と、旧スキーマの行を
+ * 既定値で埋めた書き直しの両方を確かめる。
+ */
+async function schemaExtensionRestartBeforeFirstCommitScenario(
+  directory: string,
+): Promise<Record<string, unknown>> {
+  const catalogName = catalogNameOf(directory);
+  const raw = await openConfiguredStore({ directory }, RAW_STORE_OPTIONS);
+  try {
+    const table = await raw.table(BASIC_TABLE, BASIC_SCHEMA);
+    table.append({ id: 1, value: 1, name: "before" });
+    // 拡張スキーマで 2 つ目のセグメントを書く。旧スキーマのセグメントも未公開のまま残る
+    const extended = await raw.table(BASIC_TABLE, REQUIRED_EXTENDED_SCHEMA, {
+      defaults: REQUIRED_EXTENDED_DEFAULTS,
+    });
+    extended.append({ id: 2, value: 2, name: "after", note: "explicit", level: 7 });
+    // カタログには公開せずに、エンジンが書いたセグメントだけを確定させる
+    await raw.commit();
+  } finally {
+    await raw.close();
+  }
+
+  // セグメントを書いた時点では、カタログにレコードが無いことを確かめる
+  const check = await openCatalog(catalogName);
+  let hadCatalogRecord: boolean;
+  try {
+    hadCatalogRecord = (await check.load(BASIC_TABLE)) !== undefined;
+  } finally {
+    check.close();
+  }
+  const store = await openTestStore({
+    directory,
+    catalogName,
+    autoCommit: false,
+    compaction: { automatic: false },
+    snapshotRetention: { minCount: 5 },
+  });
+  try {
+    // 復旧したセグメントの方が長いため、広げる前のスキーマでの再登録は拒否される
+    let narrowError = "none";
+    try {
+      await store.openTable(BASIC_TABLE, BASIC_SCHEMA);
+    } catch (error) {
+      narrowError = registrationErrorNameOf(error);
+    }
+    // 拡張スキーマと既定値で登録し直すと、旧セグメントも新しいスキーマで書き直して公開できる
+    const extended = await store.openTable(BASIC_TABLE, REQUIRED_EXTENDED_SCHEMA, {
+      defaults: REQUIRED_EXTENDED_DEFAULTS,
+    });
+    extended.append({ id: 3, value: 3, name: "reopened", note: "reopened", level: 8 });
+    await store.commit();
+    const rows = summarizedRowsOf(await store.read(BASIC_TABLE));
+    const snapshot = await store.snapshot();
+    try {
+      const record = snapshot.records.get(BASIC_TABLE);
+      if (record === undefined) {
+        throw new Error("catalog record is missing");
+      }
+      return {
+        hadCatalogRecord,
+        narrowError,
+        rows,
+        droppedRows: store.droppedRows,
+        // 公開した metadata.json の field ID が、再起動前の拡張で決まった ID のままである
+        fieldIds: fieldIdsOfMetadata(record.metadataBytes),
+      };
+    } finally {
+      await snapshot.close();
+    }
+  } finally {
+    await store.close();
+    await destroyIcebergStorage(directory, catalogName).catch(() => {});
+  }
+}
+
+/**
+ * 暗号化したストアでも、初回の公開前に再起動して field ID と Shredding を保てるか
+ *
+ * 復旧ではセグメントを復号して Parquet の Footer を読む。スカラーのスキーマ拡張と、
+ * Shredding した JSON テーブルの両方について、暗号化したまま書き、再起動後に
+ * 公開できることを確かめる。
+ */
+async function encryptedRestartBeforeFirstCommitScenario(
+  directory: string,
+): Promise<Record<string, unknown>> {
+  const catalogName = catalogNameOf(directory);
+  const encryption = crypto.getRandomValues(new Uint8Array(32));
+  const raw = await openConfiguredStore({ directory }, { ...RAW_STORE_OPTIONS, encryption });
+  try {
+    const table = await raw.table(BASIC_TABLE, BASIC_SCHEMA);
+    table.append({ id: 1, value: 1, name: "before" });
+    const extended = await raw.table(BASIC_TABLE, REQUIRED_EXTENDED_SCHEMA, {
+      defaults: REQUIRED_EXTENDED_DEFAULTS,
+    });
+    extended.append({ id: 2, value: 2, name: "after", note: "explicit", level: 7 });
+    const json = await raw.jsonTable(JSON_TABLE, JSON_SHREDDED_MISMATCH_SCHEMA, {
+      partition: "hour",
+    });
+    json.appendJson('{"time":"2026-12-01T00:00:00Z","status":200}');
+    await raw.commit();
+  } finally {
+    await raw.close();
+  }
+  const check = await openCatalog(catalogName);
+  let hadCatalogRecord: boolean;
+  try {
+    hadCatalogRecord = (await check.load(BASIC_TABLE)) !== undefined;
+  } finally {
+    check.close();
+  }
+  const store = await openTestStore({
+    directory,
+    catalogName,
+    encryption,
+    autoCommit: false,
+    compaction: { automatic: false },
+    snapshotRetention: { minCount: 5 },
+  });
+  try {
+    const scalar = await store.openTable(BASIC_TABLE, REQUIRED_EXTENDED_SCHEMA, {
+      defaults: REQUIRED_EXTENDED_DEFAULTS,
+    });
+    scalar.append({ id: 3, value: 3, name: "reopened", note: "reopened", level: 8 });
+    const json = await store.openJsonTable(JSON_TABLE, JSON_SHREDDED_MISMATCH_SCHEMA, {
+      partition: "hour",
+    });
+    json.appendJson('{"time":"2026-12-01T00:00:01Z","status":201}');
+    await store.commit();
+    const scalarValues = await store.read(BASIC_TABLE);
+    const scalarRows = scalarValues
+      .map((row) => ({
+        id: Number(row["id"]),
+        note: String(row["note"]),
+        level: Number(row["level"]),
+      }))
+      .toSorted((left, right) => left.id - right.id);
+    const jsonValues = await store.read(JSON_TABLE);
+    const jsonStatuses = jsonValues
+      .map((row) => Number(row["status"]))
+      .toSorted((left, right) => left - right);
+    const snapshot = await store.snapshot();
+    try {
+      const scalarRecord = snapshot.records.get(BASIC_TABLE);
+      const jsonRecord = snapshot.records.get(JSON_TABLE);
+      if (scalarRecord === undefined || jsonRecord === undefined) {
+        throw new Error("catalog record is missing");
+      }
+      return {
+        hadCatalogRecord,
+        scalarRows,
+        scalarFieldIds: fieldIdsOfMetadata(scalarRecord.metadataBytes),
+        jsonStatuses,
+        jsonFieldIds: fieldIdsOfMetadata(jsonRecord.metadataBytes),
+      };
+    } finally {
+      await snapshot.close();
+    }
+  } finally {
+    await store.close();
+    await destroyIcebergStorage(directory, catalogName).catch(() => {});
+  }
+}
+
+/**
+ * 旧版が書いた合成カラム ID 1,000,000 の未公開セグメントを、再起動後も公開できるか
+ *
+ * 旧版はユーザーカラムを 1 から順に、合成カラム `_ake_partition_start` を 1,000,000 に
+ * 固定していた。カタログにレコードが無い状態で再起動すると、新しい既定の採番 (合成カラムは
+ * ユーザーカラムの次の ID) では Footer の ID と一致しない。Footer から読み取った ID を
+ * 登録へ渡すことで、スカラーカラムのテーブルと JSON テーブルのどちらも公開できることを
+ * 確かめる。
+ */
+async function legacyPartitionColumnIdRestartScenario(
+  directory: string,
+): Promise<Record<string, unknown>> {
+  const catalogName = catalogNameOf(directory);
+  const legacyPartitionColumnId = 1_000_000;
+  const raw = await openConfiguredStore({ directory }, RAW_STORE_OPTIONS);
+  try {
+    const scalar = await raw.table(BASIC_TABLE, BASIC_SCHEMA, {
+      fieldIds: {
+        fields: [
+          { name: "id", id: 1 },
+          { name: "value", id: 2 },
+          { name: "name", id: 3 },
+        ],
+        partitionColumnId: legacyPartitionColumnId,
+      },
+    });
+    scalar.append({ id: 1, value: 1, name: "legacy" });
+    // JSON テーブルも同じ旧採番で書く。型付きカラムの後ろに payload が並ぶ
+    const json = await raw.jsonTable(JSON_TABLE, JSON_SCHEMA, {
+      partition: "hour",
+      fieldIds: {
+        fields: [
+          { name: "event_time", id: 1 },
+          { name: "sampled_at", id: 2 },
+          { name: "status", id: 3 },
+          { name: "payload", id: 4 },
+        ],
+        partitionColumnId: legacyPartitionColumnId,
+      },
+    });
+    json.appendJson('{"time":"2026-12-01T00:00:00Z","status":200}');
+    // カタログには公開せずに、エンジンが書いたセグメントだけを確定させる
+    await raw.commit();
+  } finally {
+    await raw.close();
+  }
+
+  const check = await openCatalog(catalogName);
+  let hadCatalogRecord: boolean;
+  try {
+    hadCatalogRecord = (await check.load(BASIC_TABLE)) !== undefined;
+  } finally {
+    check.close();
+  }
+  const store = await openTestStore({
+    directory,
+    catalogName,
+    autoCommit: false,
+    compaction: { automatic: false },
+    snapshotRetention: { minCount: 5 },
+  });
+  try {
+    const scalar = await store.openTable(BASIC_TABLE, BASIC_SCHEMA);
+    scalar.append({ id: 2, value: 2, name: "new" });
+    const json = await store.openJsonTable(JSON_TABLE, JSON_SCHEMA, { partition: "hour" });
+    json.appendJson('{"time":"2026-12-01T00:00:01Z","status":201}');
+    await store.commit();
+    const scalarValues = await store.read(BASIC_TABLE);
+    const scalarRows = scalarValues
+      .map((row) => ({ id: Number(row["id"]), name: String(row["name"]) }))
+      .toSorted((left, right) => left.id - right.id);
+    const jsonRows = await store.read(JSON_TABLE);
+    const jsonStatuses = jsonRows
+      .map((row) => Number(row["status"]))
+      .toSorted((left, right) => left - right);
+    const snapshot = await store.snapshot();
+    try {
+      const scalarRecord = snapshot.records.get(BASIC_TABLE);
+      const jsonRecord = snapshot.records.get(JSON_TABLE);
+      if (scalarRecord === undefined || jsonRecord === undefined) {
+        throw new Error("catalog record is missing");
+      }
+      return {
+        hadCatalogRecord,
+        scalarRows,
+        scalarFieldIds: fieldIdsOfMetadata(scalarRecord.metadataBytes),
+        jsonCount: jsonRows.length,
+        jsonStatuses,
+        jsonFieldIds: fieldIdsOfMetadata(jsonRecord.metadataBytes),
+      };
+    } finally {
+      await snapshot.close();
+    }
+  } finally {
+    await store.close();
+    await destroyIcebergStorage(directory, catalogName).catch(() => {});
+  }
+}
+
+/**
+ * 初回の公開前に再起動したテーブルで、Shredding と既定値の不足を登録時に拒否できるか
+ *
+ * カタログにレコードが無いテーブルは、未公開セグメントの Footer から field ID を
+ * 復元する。このとき JSON の Shredding が登録しようとしている定義と合わない場合と、
+ * NULL を許容しない追加カラムに既定値がない場合は、登録の時点で SchemaMismatchError に
+ * する。拒否した後に正しい定義で登録し直せば、未公開セグメントを公開できる。
+ */
+async function restartBeforeFirstCommitRejectsMismatchScenario(
+  directory: string,
+): Promise<Record<string, unknown>> {
+  const catalogName = catalogNameOf(directory);
+  const raw = await openConfiguredStore({ directory }, RAW_STORE_OPTIONS);
+  try {
+    const scalar = await raw.table(BASIC_TABLE, BASIC_SCHEMA);
+    scalar.append({ id: 1, value: 1, name: "before" });
+    const json = await raw.jsonTable(JSON_TABLE, JSON_SHREDDED_MISMATCH_SCHEMA, {
+      partition: "hour",
+    });
+    json.appendJson('{"time":"2026-12-01T00:00:00Z","status":200}');
+    // カタログには公開せずに、エンジンが書いたセグメントだけを確定させる
+    await raw.commit();
+  } finally {
+    await raw.close();
+  }
+  const store = await openTestStore({
+    directory,
+    catalogName,
+    autoCommit: false,
+    compaction: { automatic: false },
+    snapshotRetention: { minCount: 5 },
+  });
+  try {
+    let shreddedError = "none";
+    try {
+      await store.openJsonTable(JSON_TABLE, JSON_SCHEMA, { partition: "hour" });
+    } catch (error) {
+      shreddedError = registrationErrorNameOf(error);
+    }
+    let defaultsError = "none";
+    try {
+      await store.openTable(BASIC_TABLE, REQUIRED_EXTENDED_SCHEMA);
+    } catch (error) {
+      defaultsError = registrationErrorNameOf(error);
+    }
+    const scalar = await store.openTable(BASIC_TABLE, REQUIRED_EXTENDED_SCHEMA, {
+      defaults: REQUIRED_EXTENDED_DEFAULTS,
+    });
+    scalar.append({ id: 2, value: 2, name: "after", note: "explicit", level: 7 });
+    const json = await store.openJsonTable(JSON_TABLE, JSON_SHREDDED_MISMATCH_SCHEMA, {
+      partition: "hour",
+    });
+    json.appendJson('{"time":"2026-12-01T00:00:01Z","status":201}');
+    await store.commit();
+    const scalarValues = await store.read(BASIC_TABLE);
+    const scalarRows = scalarValues
+      .map((row) => ({
+        id: Number(row["id"]),
+        note: String(row["note"]),
+        level: Number(row["level"]),
+      }))
+      .toSorted((left, right) => left.id - right.id);
+    const jsonValues = await store.read(JSON_TABLE);
+    const jsonStatuses = jsonValues
+      .map((row) => Number(row["status"]))
+      .toSorted((left, right) => left - right);
+    const snapshot = await store.snapshot();
+    try {
+      const record = snapshot.records.get(JSON_TABLE);
+      if (record === undefined) {
+        throw new Error("catalog record is missing");
+      }
+      return {
+        shreddedError,
+        defaultsError,
+        scalarRows,
+        jsonStatuses,
+        jsonFieldIds: fieldIdsOfMetadata(record.metadataBytes),
       };
     } finally {
       await snapshot.close();
@@ -8406,6 +9046,100 @@ function hourPartition(): readonly PartitionDefinition[] {
   return [{ transform: "hour" }];
 }
 
+/** 初回の commit 前に partition spec を変更できないことを確かめる */
+async function partitionEvolutionBeforeFirstCommitScenario(
+  directory: string,
+): Promise<Record<string, unknown>> {
+  const catalogName = catalogNameOf(directory);
+  const store = await openTestStore({
+    directory,
+    catalogName,
+    autoCommit: false,
+    compaction: { automatic: false },
+  });
+  try {
+    const table = await store.openTable(BASIC_TABLE, BASIC_SCHEMA);
+    table.append({ id: 1, value: 1.5, name: "before" });
+    let beforeError = "none";
+    try {
+      await store.alterPartition(BASIC_TABLE, { column: "name", transform: "identity" });
+    } catch (error) {
+      beforeError = error instanceof Error ? `${error.name}: ${error.message}` : String(error);
+    }
+    await store.commit();
+    const rows = await store.read(BASIC_TABLE);
+    let afterError = "none";
+    let specId: number | undefined;
+    try {
+      specId = await store.alterPartition(BASIC_TABLE, { column: "name", transform: "identity" });
+    } catch (error) {
+      afterError = error instanceof Error ? `${error.name}: ${error.message}` : String(error);
+    }
+    return { beforeError, afterError, specId, rows: rows.length };
+  } finally {
+    await store.close();
+    await destroyIcebergStorage(directory, catalogName).catch(() => {});
+  }
+}
+
+/** ディレクトリの下にある最初の Parquet ファイルを切り詰める */
+async function truncateFirstParquetFile(directory: string): Promise<boolean> {
+  const root = await navigator.storage.getDirectory();
+  const base = await root.getDirectoryHandle(directory);
+  let truncated = false;
+  const walk = async (handle: FileSystemDirectoryHandle): Promise<void> => {
+    for await (const [name, entry] of handle.entries()) {
+      if (truncated) {
+        return;
+      }
+      if (entry.kind === "directory") {
+        await walk(entry);
+      } else if (name.endsWith(".parquet")) {
+        const writable = await entry.createWritable();
+        await writable.truncate(12);
+        await writable.close();
+        truncated = true;
+        return;
+      }
+    }
+  };
+  await walk(base);
+  return truncated;
+}
+
+/** 未公開セグメントの Footer を壊したとき、位置採番の登録をせずに失敗することを確かめる */
+async function corruptUnpublishedSegmentScenario(
+  directory: string,
+): Promise<Record<string, unknown>> {
+  const catalogName = catalogNameOf(directory);
+  const raw = await openConfiguredStore({ directory }, RAW_STORE_OPTIONS);
+  try {
+    const table = await raw.table(BASIC_TABLE, BASIC_SCHEMA);
+    table.append({ id: 1, value: 1.5, name: "broken" });
+    await raw.commit();
+  } finally {
+    await raw.close();
+  }
+  const truncated = await truncateFirstParquetFile(directory);
+  let error = "none";
+  let store: Awaited<ReturnType<typeof openTestStore>> | undefined;
+  try {
+    store = await openTestStore({
+      directory,
+      catalogName,
+      autoCommit: false,
+      compaction: { automatic: false },
+    });
+    await store.openTable(BASIC_TABLE, BASIC_SCHEMA);
+  } catch (error_) {
+    error = error_ instanceof Error ? `${error_.name}: ${error_.message}` : String(error_);
+  } finally {
+    await store?.close().catch(() => {});
+    await destroyIcebergStorage(directory, catalogName).catch(() => {});
+  }
+  return { truncated, error };
+}
+
 declare global {
   interface Window {
     icebergExperiment: {
@@ -8416,13 +9150,17 @@ declare global {
       publishShared: () => Promise<Record<string, unknown>>;
       queryShared: () => Promise<Record<string, unknown>>;
       closeShared: () => Promise<void>;
-      openIcebergShared: (directory: string) => Promise<void>;
+      openIcebergShared: typeof openIcebergShared;
       appendIcebergShared: () => void;
       commitIcebergShared: () => Promise<number>;
       alterIcebergShared: (partition: PartitionSpec) => Promise<number>;
       registerIcebergShared: (partition: PartitionSpec) => Promise<void>;
       readIcebergShared: () => Promise<number>;
-      extendIcebergSharedSchema: () => Promise<void>;
+      extendIcebergSharedSchema: typeof extendIcebergSharedSchema;
+      extendIcebergSharedSchemaFurther: () => Promise<void>;
+      reopenIcebergSharedBasic: () => Promise<string>;
+      reopenIcebergSharedExtended: () => Promise<string>;
+      reopenIcebergSharedExtendedWithPartition: () => Promise<string>;
       registerExtendedIcebergShared: () => Promise<void>;
       appendExtendedIcebergShared: () => void;
       readIcebergSharedNotes: () => Promise<string[]>;
@@ -8435,6 +9173,7 @@ declare global {
         readonly droppedRows: number;
       }>;
       openIcebergUnregistered: (directory: string) => Promise<void>;
+      publishExistingIcebergExtension: typeof publishExistingIcebergExtension;
       registerExtendedIcebergUnregisteredWithoutDefaults: () => Promise<string>;
       registerExtendedDayPartitionIcebergUnregisteredWithoutDefaults: () => Promise<string>;
       registerBasicIcebergUnregistered: () => Promise<string>;
@@ -8488,6 +9227,16 @@ declare global {
       schemaExtensionRepeatedBeforeFirstCommit: (
         directory: string,
       ) => Promise<Record<string, unknown>>;
+      schemaExtensionRestartBeforeFirstCommit: (
+        directory: string,
+      ) => Promise<Record<string, unknown>>;
+      encryptedRestartBeforeFirstCommit: (directory: string) => Promise<Record<string, unknown>>;
+      legacyPartitionColumnIdRestart: (directory: string) => Promise<Record<string, unknown>>;
+      restartBeforeFirstCommitRejectsMismatch: (
+        directory: string,
+      ) => Promise<Record<string, unknown>>;
+      partitionEvolutionBeforeFirstCommit: (directory: string) => Promise<Record<string, unknown>>;
+      corruptUnpublishedSegment: (directory: string) => Promise<Record<string, unknown>>;
       schemaRewriteFailure: (directory: string) => Promise<Record<string, unknown>>;
     };
   }
@@ -8508,12 +9257,17 @@ window.icebergExperiment = {
   registerIcebergShared,
   readIcebergShared,
   extendIcebergSharedSchema,
+  extendIcebergSharedSchemaFurther,
+  reopenIcebergSharedBasic,
+  reopenIcebergSharedExtended,
+  reopenIcebergSharedExtendedWithPartition,
   registerExtendedIcebergShared,
   appendExtendedIcebergShared,
   readIcebergSharedNotes,
   readIcebergSharedSummary,
   readIcebergSharedPrototype,
   openIcebergUnregistered,
+  publishExistingIcebergExtension,
   registerExtendedIcebergUnregisteredWithoutDefaults,
   registerExtendedDayPartitionIcebergUnregisteredWithoutDefaults,
   registerBasicIcebergUnregistered,
@@ -8559,6 +9313,12 @@ window.icebergExperiment = {
   schemaExtensionBeforeFlush: schemaExtensionBeforeFlushScenario,
   schemaExtensionBeforeFirstCommit: schemaExtensionBeforeFirstCommitScenario,
   schemaExtensionRepeatedBeforeFirstCommit: schemaExtensionRepeatedBeforeFirstCommitScenario,
+  schemaExtensionRestartBeforeFirstCommit: schemaExtensionRestartBeforeFirstCommitScenario,
+  encryptedRestartBeforeFirstCommit: encryptedRestartBeforeFirstCommitScenario,
+  legacyPartitionColumnIdRestart: legacyPartitionColumnIdRestartScenario,
+  restartBeforeFirstCommitRejectsMismatch: restartBeforeFirstCommitRejectsMismatchScenario,
+  partitionEvolutionBeforeFirstCommit: partitionEvolutionBeforeFirstCommitScenario,
+  corruptUnpublishedSegment: corruptUnpublishedSegmentScenario,
   schemaRewriteFailure: schemaRewriteFailureScenario,
 };
 

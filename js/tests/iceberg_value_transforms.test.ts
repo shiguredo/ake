@@ -15,7 +15,7 @@ import { assert, test } from "vite-plus/test";
 import { EngineRunner } from "../src/engine.ts";
 import { toIcebergCatalogRecord } from "../src/iceberg/catalog.ts";
 import { expectedPartitionSpec, partitionSpecOfMetadata } from "../src/iceberg/catalog_schema.ts";
-import { buildIcebergTable } from "../src/iceberg/export.ts";
+import { buildIcebergFromFields, resolvedSchemaOf } from "../src/iceberg/export.ts";
 import { normalizePartition, validatePartition } from "../src/partition.ts";
 import type { FieldDefinition, PartitionDefinition } from "../src/schema.ts";
 import { parseSealedSegmentPath } from "../src/segment_path.ts";
@@ -201,12 +201,12 @@ test("bucket transform は値ごとのパスでセグメントを書き、partit
     }
 
     const snapshot = snapshotOf(storage, written);
-    const built = await buildIcebergTable({
+    const built = await buildIcebergFromFields({
       directory: DIRECTORY,
       table: TABLE,
       snapshot,
       version: 1,
-      schema: { kind: "int64", value: "int64" },
+      ...resolvedSchemaOf(FIELDS, runner.fieldIdsOf(TABLE)),
       partition,
     });
     const record = toIcebergCatalogRecord(built);
@@ -225,7 +225,7 @@ test("bucket transform は値ごとのパスでセグメントを書き、partit
         transform: "bucket[16]",
       },
     ]);
-    assert.deepEqual(expectedPartitionSpec(partition, FIELDS), spec);
+    assert.deepEqual(expectedPartitionSpec(partition, runner.fieldIdsOf(TABLE)), spec);
   } finally {
     await runner.close();
   }
@@ -251,12 +251,12 @@ test("void transform はすべての行を 1 つのパーティションへ書�
     );
 
     const snapshot = snapshotOf(storage, written);
-    const built = await buildIcebergTable({
+    const built = await buildIcebergFromFields({
       directory: DIRECTORY,
       table: TABLE,
       snapshot,
       version: 1,
-      schema: { kind: "int64", value: "int64" },
+      ...resolvedSchemaOf(FIELDS, runner.fieldIdsOf(TABLE)),
       partition,
     });
     const record = toIcebergCatalogRecord(built);
@@ -269,7 +269,7 @@ test("void transform はすべての行を 1 つのパーティションへ書�
         transform: "void",
       },
     ]);
-    assert.deepEqual(expectedPartitionSpec(partition, FIELDS), spec);
+    assert.deepEqual(expectedPartitionSpec(partition, runner.fieldIdsOf(TABLE)), spec);
   } finally {
     await runner.close();
   }

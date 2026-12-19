@@ -3,7 +3,7 @@
 // フィルタはカラムと値の比較の組み合わせである。ファイルの統計から、一致する行が
 // ないと分かるファイルは読まない。値の比較は、カラムの型に合わせて行う。
 
-import type { FieldDefinition, ValueType } from "../schema.ts";
+import type { FieldDefinition, ResolvedFieldDefinition, ValueType } from "../schema.ts";
 import type { ManifestColumnStatistics } from "./catalog.ts";
 
 /** フィルタで比べる値 */
@@ -189,7 +189,7 @@ function decodeBound(type: ValueType, bytes: Uint8Array): FilterScalar | undefin
 /** 統計が、フィルタに一致する行を含みうるかどうかを返す */
 export function mayMatchStatistics(
   statistics: ManifestColumnStatistics | undefined,
-  fields: readonly FieldDefinition[],
+  fields: readonly ResolvedFieldDefinition[],
   filter: ReadFilter,
 ): boolean {
   if (statistics === undefined) {
@@ -205,12 +205,12 @@ export function mayMatchStatistics(
     // 否定は、ファイル全体が一致するかどうかを決められないため、常に読み取る
     return true;
   }
-  const index = fields.findIndex((field) => field.name === filter.column);
-  const field = fields[index];
+  const field = fields.find((candidate) => candidate.name === filter.column);
   if (field === undefined) {
     throw new RangeError(`unknown filter column: column=${filter.column}`);
   }
-  const fieldId = index + 1;
+  // manifest の統計のキーは列番号ではなく、対象版のカタログが持つ ID。
+  const fieldId = field.id;
   if (filter.op === "isNull") {
     const nullCount = statistics.nullValueCounts.get(fieldId);
     return nullCount === undefined || nullCount > 0n;

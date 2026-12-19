@@ -22,6 +22,7 @@ use pbt::parquet_reader::{self, Cell};
 use pbt::storage::MemoryStorage;
 
 mod compaction;
+mod field_ids;
 
 /// テーブルの名前。
 const TABLE_NAMES: [&str; 2] = ["alpha", "beta"];

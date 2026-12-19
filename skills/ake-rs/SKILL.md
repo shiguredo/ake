@@ -219,7 +219,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 | `new_keeping_superseded_segments(config) -> Result<Engine, Error>` | 起動時の復旧で、置き換え済みのセグメントを削除せずに残すエンジンを作る。過去のスナップショットが参照するファイルを、復旧の時点では削除できない呼び出し側が使う |
 | `create_table(name, schema) -> Result<TableId, Error>` | 行を受け付けた時刻に基づき、UTC の 1 時間ごとにパーティションを分けるテーブルを作る |
 | `create_table_with_partition(name, schema, partition) -> Result<TableId, Error>` | 1 つの partition spec を持つテーブルを作る |
-| `create_table_with_partitions(name, schema, partitions) -> Result<TableId, Error>` | partition spec の履歴を持つテーブルを作る。既存のストアを開き直すときに、カタログに記録した履歴を渡す。復旧で見つけたセグメントの spec ID と履歴を照合する |
+| `create_table_with_partitions(name, schema, partitions) -> Result<TableId, Error>` | partition spec の履歴を持つテーブルを作る。カラムの field ID は省略できる。新規テーブルではユーザーのカラムに 1 から順に割り当て、最後にパーティション用カラムの ID を割り当てる。既存のストアを開き直すときに、カタログに記録した履歴を渡す。復旧で見つけたセグメントの spec ID と履歴を照合する |
+| `create_table_with_partitions_and_ids(name, schema, partitions, partition_column_id) -> Result<TableId, Error>` | ユーザーのカラムとパーティション用カラムの field ID を明示して、partition spec の履歴を持つテーブルを作る。復旧では、保存したスキーマの ID とパーティション用カラムの ID を渡す。ID が 1 以上 `MAX_FIELD_ID` 以下でない、重複する、または採番できる ID がない場合は `InvalidSchema` を返す |
 | `alter_table(table, schema) -> Result<(), Error>` | テーブルのスキーマを、末尾へのカラム追加で広げる。開いているセグメントは先に確定する |
 | `alter_partition(table, partition) -> Result<u32, Error>` | partition spec を履歴の末尾へ追加し、現在の spec にして、その ID を返す。履歴に同じ spec があれば追加せずに切り替える。開いているセグメントは先に確定する |
 | `append(table, &batch, monotonic_ms) -> Result<(), Error>` | 単調時計の値を添えて行を追加する。エラーを返した場合、バッチは取り込まれていない |
@@ -231,7 +232,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 | `rewrite_tables(tables) -> Result<bool, Error>` | 指定したテーブルのセグメントだけを書き直す。それ以外は `rewrite` と同じである |
 | `rewrite_tables_with_lineage(tables, lineage) -> Result<bool, Error>` | 行リネージを保ちながら、指定したテーブルのセグメントを 2 つ以上まとめて書き直す |
 | `rewrite_tables_with_lineage_and_min_segments(tables, lineage, min_segments) -> Result<bool, Error>` | 行リネージを保つ書き直しで、まとめるセグメント数の下限を指定する。0 と 1 は 2 として扱う |
-| `rewrite_segments_with_schema(table, paths, schema, lineage, defaults) -> Result<bool, Error>` | 指定したセグメントを、末尾へカラムを追加したスキーマで書き直す。入力にないカラムは `defaults` に名前と型の合う既定値があればその値で、なければ NULL で埋める。後者で NULL を許容しない場合は失敗する。`lineage` は `Option<BTreeMap<String, (i64, i64)>>` であり、`Some` なら行 ID とデータ sequence number を引き継ぎ、`None` なら行リネージのカラムを書かない。まだカタログへ公開していないセグメントは行 ID を持たないため `None` を渡す |
+| `rewrite_segments_with_schema(table, paths, schema, lineage, defaults) -> Result<bool, Error>` | 指定したセグメントを、末尾へカラムを追加したスキーマで書き直す。スキーマは現在と同じか末尾への追加で、既存の field ID は省略しても引き継ぐ。入力にないカラムは `defaults` に名前と型の合う既定値があればその値で、なければ NULL で埋める。後者で NULL を許容しない場合は失敗する。入力ごとに、ユーザーのカラムが field ID と VARIANT の切り出し定義も含めて出力と一致することを Footer で確かめ、一致しない場合や入力が読めない場合は、書きかけの出力を残さず書き直し全体を中断して `Notification::CompactionFailed { skipped: None }` を通知する。`lineage` は `Option<BTreeMap<String, (i64, i64)>>` であり、`Some` なら行 ID とデータ sequence number を引き継ぎ、`None` なら行リネージのカラムを書かない。まだカタログへ公開していないセグメントは行 ID を持たないため `None` を渡す |
 | `remove_sealed(paths) -> Result<usize, Error>` | 指定したパスを確定済みの一覧から外す。ファイルは削除しない |
 | `finalize(paths) -> Result<usize, Error>` | `rewrite` で残した元のセグメントを、一覧から外して削除を依頼する |
 | `is_compacting() -> bool` | コンパクションが進行中かどうかを返す |
@@ -239,7 +240,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 | `poll_action() -> Option<Action>` | 実行すべき I/O 操作を 1 つ取り出す |
 | `poll_notification() -> Option<Notification>` | 通知を 1 つ取り出す |
 | `segments() -> &[SegmentInfo]` | 確定済みのセグメントの一覧を返す |
-| `table_schema(table) -> Result<&Schema, Error>` | テーブルのスキーマを返す。partition spec のソースのカラム名を解決するために使う |
+| `table_schema(table) -> Result<&ResolvedSchema, Error>` | テーブルの確定したスキーマを返す。ユーザーのカラムの field ID と定義、パーティション用カラムの ID を持つ。partition spec のソースのカラム名を解決するときと、復旧で `create_table_with_partitions_and_ids` に渡す定義を作るときに使う |
 | `partition_specs(table) -> Result<&PartitionSpecs, Error>` | テーブルの partition spec の履歴と、現在の spec ID を返す。エンジンを共有する利用者が、spec を変更する前に、記録している履歴と照合するために使う |
 | `startup_expiry_candidates() -> StartupExpiryCandidates` | 登録済みのテーブルについて、起動時の実時刻で期限切れに見えるパーティション数 (`partitions`)、セグメント数 (`segments`)、合計バイト数 (`bytes`) を返す |
 | `pending_io_bytes() -> u64` | 完了していない書き込みのバイト数を返す |
@@ -340,6 +341,21 @@ let partition = PartitionSpec::new(vec![
 ```
 
 `alter_partition` で分け方を変えても、既存のセグメントは書き直さない。呼び出し側が `partition_specs(table)` の履歴と現在の spec ID を保存し、ストアを開き直すときに `create_table_with_partitions` で復元する。
+
+復旧では、`table_schema(table)` で受け取った `ResolvedSchema` のユーザーカラムの定義と field ID、`partition_column_id()`、および `partition_specs(table)` の履歴を保存しておき、ストアを開き直すときに `create_table_with_partitions_and_ids` へ渡す。field ID を省略して `create_table_with_partitions` で作り直すと、カラムの順番で ID が振り直されるため、保存済みの Parquet の field ID と一致しない。
+
+`ResolvedSchema` は `#[doc(hidden)]` の `ake::iceberg` 配下の `schema` にあり、`Engine` が受け取る `Schema` とは型が違う。`ResolvedSchema::fields()` の各要素を `Field::to_parquet_field()` で `Schema` の要素に変換する。
+
+```rust
+use ake::parquet::schema::{Field, Schema};
+
+let resolved = engine.table_schema(table)?;
+let schema = Schema::new(resolved.fields().iter().map(Field::to_parquet_field).collect())?;
+```
+
+`Field::to_parquet_field()` は確定した field ID を明示した Parquet のカラム定義を返す。復旧では、この `schema` と `resolved.partition_column_id()`、`partition_specs(table)` の履歴を `create_table_with_partitions_and_ids` に渡す。
+
+以前の版 (`2026.1.0-canary.7` まで) は、ユーザーカラムに 1 始まりの位置の ID、パーティション用カラム `_ake_partition_start` に固定の `1_000_000` を使っていた。旧版で作ったストアを復旧するときは、保存した metadata や既存の Parquet の Footer (`ParquetReader::schema()` の field ID) からこれらの ID を読み取り、`create_table_with_partitions_and_ids` に明示する。省略すると新しい規則で採番し直されるため、既存ファイルの ID と一致しない。
 
 ## リテンション
 
@@ -494,12 +510,14 @@ engine.append(table, &batch.finish(), now_monotonic_ms)?;
   - 同じテーブルの同じパーティションにあり、連番が隣り合う、確定済みのセグメント
   - `segment_max_bytes` より小さく、入力の合計サイズが `segment_max_bytes` 以下になるもの
   - スキーマが同じもの。過去のパーティションのセグメントも対象になる
+  - 登録済みのテーブルでは、入力のユーザーカラムが登録したスキーマの先頭部分と名前・型・NULL の許容・field ID・VARIANT の切り出し定義まで一致していること。パーティション用カラムは名前、型、NULL の許容、field ID が一致していること
 - まとめ方
   - `Action::Read` で元のファイルを 1 つずつ読み、ローグループごとに行を取り出して 1 つのセグメントへ書き直す
   - 書き直したセグメントは、まとめた連番の範囲を名前に持つ (`000002-000005.parquet`)
   - 書き直したセグメントを公開した後に、元のセグメントの削除を依頼する
 - 入力を読めない場合
-  - 読めないセグメントや異なるスキーマに出会うまでに、2 つ以上のセグメントを書き直し終えていれば、その分だけをまとめる。1 つのセグメントの途中で書き直しに失敗した場合は、公開前の出力を破棄する
+  - 登録済みのテーブルスキーマと一致しない入力は、まとめずに全体を中止する。その入力は以後のコンパクションで選ばれないため、続けて呼ぶと残りの組をまとめられる (`Notification::CompactionFailed { skipped: Some(path) }`)
+  - 読めないセグメントや、入力どうしのスキーマが違う組に出会うまでに、2 つ以上のセグメントを書き直し終えていれば、その分だけをまとめる。1 つのセグメントの途中で書き直しに失敗した場合、および `rewrite_segments_with_schema` で読めない入力や登録した出力スキーマと合わない入力に出会った場合は、公開前の出力を破棄して全体を中止する
 - 途中で終了した場合
   - 公開する前に終了した場合は、元のセグメントがそのまま残る
   - 公開した後、元のセグメントを削除し終える前に終了した場合は、次の起動で削除を依頼する。範囲つきの名前から、置き換え済みであることが分かる
@@ -513,11 +531,13 @@ engine.append(table, &batch.finish(), now_monotonic_ms)?;
   - 最大のセグメントのサイズが残りの合計以下になる組を選ぶ。小さなセグメントが少したまるたびに、大きなセグメントを丸ごと書き直さないためである
   - まもなくドロップされるパーティションは、対象から外す。書き直しても、すぐに削除されるためである
 - 読めるファイル
-  - ake が書いた形のファイルだけを読む。それ以外の形のファイルは、対象から外す (`Notification::CompactionFailed` の `skipped`)
+  - ake が書いた形のファイルだけを読む。それ以外の形のファイルと、登録済みのテーブルスキーマと一致しないファイルは対象から外す (`Notification::CompactionFailed` の `skipped`)
 
 ## Iceberg のメタデータ
 
 `iceberg::build_snapshot` は、確定済みのセグメントと Deletion Vectors から、metadata.json、manifest list、manifest のバイト列を組み立てる。
+
+`SnapshotInput` はスキーマを `schema`、書き直し後の partition field ID を `partition_field_ids` で受け取る。partition spec が 1 つだけで、ID を明示する場合は `iceberg::build_snapshot_with_ids` を使う。`previous_manifests` の各要素は、引き継ぐ manifest の `partition_spec_id`、`partition_field_ids`、必要なら spec のフィールド数と同じ `partition_summaries` を持つ。`partition_spec_id` は履歴にあり、`partition_field_ids` は新しい metadata の spec と一致しなければならないが、同じ spec ID の transform や source-id の定義そのものは前の metadata と照合しないため、呼び出し側が履歴を保つ。
 
 - `format-version` は 3 を書く
 - 追記だけのスナップショットは、`previous_manifests` で渡したデータ用 manifest を引き継ぎ、新しいデータ用 manifest を足す
@@ -585,6 +605,8 @@ for column in &batch.columns {
 
 `ake::parquet::encoder::ParquetEncoder` は、`Schema` と `EncoderOptions` から作り、`ColumnBatch` を追加して Parquet のバイト列を逐次出力する。`Engine` を使わずに Parquet を書きたい場合に使う。
 
+`Field::with_field_id` を指定したカラムだけ、Footer に field ID を書く。指定しないカラムには field ID を書かない。`Engine` 経由で書く場合は、テーブルの登録時に確定した field ID が書かれる。
+
 | メソッド | 内容 |
 | --- | --- |
 | `new(schema, options)` | エンコーダーを作る |
@@ -647,7 +669,8 @@ tables/<テーブル名>/p/<epoch_ms>/000002-000005.parquet  連番 2 から 5 �
 | `ReservedColumnName` | 予約されたカラム名を使っている |
 | `DuplicateTable` | 同じ名前のテーブルが既にある |
 | `UnknownTable` | 存在しないテーブルを指定した |
-| `SchemaChangeNotAppendOnly` | 既存のカラムを変更・削除するスキーマ変更である |
+| `SchemaChangeNotAppendOnly` | 既存のカラムを変更・削除するスキーマ変更である。既存 VARIANT カラムの切り出し定義を変更する場合を含む |
+| `InvalidSchema` | スキーマの field ID が正しくない。範囲外、重複、ID の枯渇、既存 ID の変更、追加するカラムに最大 ID 以下の値を指定した場合、VARIANT の切り出し定義を変えずに field ID だけを変更する場合など |
 | `NotReady` | 起動時の復旧が完了していない、または復旧に失敗している |
 | `CompactionInProgress` | コンパクションが進行中のため、セグメントを一覧から外せない。完了を待ってから、もう一度呼ぶ |
 | `MonotonicTimeWentBackwards` | 単調時計が、前に受け付けた値より小さかった。状態は変化しない |

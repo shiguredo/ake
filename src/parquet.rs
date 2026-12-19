@@ -65,6 +65,9 @@
 //! # Ok::<(), ake::parquet::error::Error>(())
 //! ```
 
+use alloc::vec::Vec;
+use core::ops::Range;
+
 pub mod column;
 pub mod compression;
 mod dictionary;
@@ -73,9 +76,71 @@ pub mod error;
 mod format;
 mod levels;
 mod plain;
+mod push;
 pub mod reader;
 pub mod schema;
 mod statistics;
 mod thrift;
 pub mod variant;
 mod varint;
+
+/// Parquet の Footer メタデータに書かれた field ID を変換する。
+///
+/// `metadata` は Ake が書いた Footer のメタデータだけを含む。返したメタデータの後ろに
+/// 新しいバイト数と Magic Bytes を付けて元の Footer と置き換える。ページは移動しない。
+///
+/// `from_ids` と `to_ids` は空でない同じ長さの配列とし、同じ位置の ID を対応付ける。
+/// それぞれに正の一意な非予約 ID を指定する。列の追加前に書いたファイルにはない ID を
+/// 含んでもよい。行リネージの予約列は変換せず、他の列にはすべて変換先が必要である。
+///
+/// 対応表がこの条件に合わない場合、トップレベルの列に ID がない場合、または Footer が
+/// 壊れているか Ake が対応していない形式の場合はエラーを返す。
+pub fn rewrite_footer_field_ids(
+    metadata: &[u8],
+    from_ids: &[i32],
+    to_ids: &[i32],
+) -> Result<Vec<u8>, error::Error> {
+    let (rewritten, _) = format::rewrite_field_ids(metadata, from_ids, to_ids)?;
+    Ok(rewritten)
+}
+
+/// push で送信する Parquet のデータ本体と Footer の組み立て方。
+pub struct PushFileLayout {
+    /// 先頭の Magic Bytes と残すページ。元ファイルの半開区間をこの順に連結する。
+    pub ranges: Vec<Range<u64>>,
+    /// 連結したデータの後に置く Footer メタデータ。長さと Magic Bytes は含めない。
+    pub metadata: Vec<u8>,
+}
+
+/// Ake が書いた Parquet を別の Iceberg テーブルに新規追加するための変換を計画する。
+///
+/// `data_end` は元ファイルの Footer メタデータの開始位置である。他の引数と対応表の
+/// 条件は [`rewrite_footer_field_ids`] と同じ。変換が不要な場合は `None` を返す。
+/// 実体化した行リネージは列 ID が同じ場合も取り除き、追加先で継承させる。
+///
+/// ID の変換に失敗した場合に加え、予約列が Ake の末尾 2 列と一致しない場合や、
+/// 行リネージの有無を問わずページの配置とサイズが不正な場合にもエラーを返す。
+pub fn plan_push_file(
+    metadata: &[u8],
+    data_end: u64,
+    from_ids: &[i32],
+    to_ids: &[i32],
+) -> Result<Option<PushFileLayout>, error::Error> {
+    if data_end < format::MAGIC.len() as u64 || i64::try_from(data_end).is_err() {
+        return Err(error::Error::InvalidFile {
+            reason: "invalid footer offset",
+        });
+    }
+    let (rewritten, has_lineage) = format::rewrite_field_ids(metadata, from_ids, to_ids)?;
+    if has_lineage {
+        return push::without_row_lineage(&rewritten, data_end).map(Some);
+    }
+    push::validate_push_layout(&rewritten, data_end)?;
+    if rewritten == metadata {
+        return Ok(None);
+    }
+    Ok(Some(PushFileLayout {
+        ranges: core::iter::once(0..data_end).collect(),
+        metadata: rewritten,
+    }))
+}

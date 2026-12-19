@@ -1,16 +1,17 @@
 //! Parquet のカラム定義から、Iceberg v3 のスキーマと partition spec を組み立てる。
 //!
 //! 根拠: Apache Iceberg Table Spec の "Schemas and Data Types" 節と "Partitioning" 節。
-//! バージョン 3 のテーブルだけを扱い、カラムの並び順をそのまま field ID にする。
-//! Ake はカラムを末尾に追加するだけなので、既存のカラムの field ID は変わらない。
-//! パーティション用のカラムの field ID は固定し、カラムの追加で変わらないようにする。
+//! 新規テーブルで field ID をすべて省略すると、ユーザーのカラム、パーティション用の
+//! カラムの順に 1 から採番する。一部だけ指定する場合の規則は [`resolve_field_ids`] を参照。
+//! 既存のテーブルでは metadata.json の field ID をそのまま使い、末尾に追加するカラムに
+//! だけ最大値の次から採番する。カラムの並び順と field ID の大小は一致するとは限らない。
 //! スキーマの内容が変わると schema ID も変わる。仕様はバージョン付きだが、将来変更される
 //! 可能性はある。
 //!
 //! パーティションのフィールドは、受け付けた時刻の開始位置を持つ `_ake_partition_start` の
 //! 時間 transform (`month`、`hour`、`day`) か、ユーザーのカラムを使う値 transform
 //! (`identity`、`bucket[N]`、`void`) である。1 つ以上のフィールドを並べた
-//! partition spec を作り、フィールドの field ID は 1000 から振る。identity transform の
+//! partition spec を作り、フィールドの field ID は指定しない場合 1000 から振る。identity transform の
 //! ソースは Int64 か String のカラムであり、ほかの値 transform のソースは Int64 のカラムで
 //! ある。ユーザーのカラムの後ろに、パーティション用のカラムを 1 つ足す。値 transform でも
 //! このカラムは残す。データファイルの形をパーティションの種類によらず同じにするためである。
@@ -22,6 +23,7 @@
 //! 再利用する。Iceberg の仕様では、テーブル全体で partition field ID を一意にし、同じ
 //! フィールドには同じ ID を使う。
 
+use alloc::collections::BTreeSet;
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
@@ -33,13 +35,193 @@ use crate::parquet::schema::{DataType, Field, Schema};
 /// パーティションを表すカラムの名前。Parquet の Footer と同じ名前を使う。
 pub(crate) const PARTITION_COLUMN_NAME: &str = "_ake_partition_start";
 
+/// データファイルのパーティション用カラムと行リネージ用のカラムは、ユーザー列に含めない。
+pub(crate) fn is_reserved_column_name(name: &str) -> bool {
+    name.eq_ignore_ascii_case(PARTITION_COLUMN_NAME)
+        || name.eq_ignore_ascii_case(crate::row_lineage::ROW_ID)
+        || name.eq_ignore_ascii_case(crate::row_lineage::LAST_UPDATED_SEQUENCE_NUMBER)
+}
+
 /// パーティション自体の field ID。partition spec の field ID と揃える。
 pub(crate) const PARTITION_FIELD_ID: i32 = 1000;
 
-/// パーティション用のカラムの field ID。
+/// ユーザーカラムとパーティション用カラムに割り当てられる field ID の上限。
 ///
-/// カラムを追加しても変わらないよう、ユーザーのカラムと重ならない大きな値にする。
-pub(crate) const PARTITION_COLUMN_ID: i32 = 1_000_000;
+/// Apache Iceberg Table Spec の "Reserved Field IDs" 節では、符号付き 32 bit 整数の
+/// 上端 200 個を `_row_id` などのメタデータ用に予約している。
+pub const MAX_FIELD_ID: i32 = i32::MAX - 200;
+
+/// ユーザーのカラムとパーティション用カラムの ID が確定したテーブルスキーマ。
+///
+/// [`resolve_field_ids`] で作る。パーティション用カラムを含め、すべての ID が
+/// 1 以上 [`MAX_FIELD_ID`] 以下で、重複しない。カラム順と ID 順は一致するとは限らない。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedSchema {
+    fields: Vec<Field<i32>>,
+    partition_column_id: i32,
+}
+
+impl ResolvedSchema {
+    /// パーティション用カラムを除いたユーザーのカラムを、入力した順で返す。
+    pub fn fields(&self) -> &[Field<i32>] {
+        &self.fields
+    }
+
+    /// パーティション用カラム `_ake_partition_start` の field ID を返す。
+    ///
+    /// 時間 transform の `source-id` に使う。partition spec の `field-id` とは別である。
+    pub fn partition_column_id(&self) -> i32 {
+        self.partition_column_id
+    }
+
+    /// パーティション用カラムを含めた field ID の最大値を返す。
+    ///
+    /// Ake はカラムを削除しないため、この値が `last-column-id` になる。
+    pub fn last_column_id(&self) -> i32 {
+        self.fields
+            .iter()
+            .map(Field::field_id)
+            .fold(self.partition_column_id, i32::max)
+    }
+}
+
+/// ユーザーのカラムとパーティション用カラムの field ID を決める。
+///
+/// `previous` が `None` なら、`partition_column_id` を含め、明示された ID を先にすべて
+/// 確保する。未指定のユーザーカラムはその最大値の次から、すべて未指定なら 1 から
+/// カラム順に採番する。パーティション用カラムが未指定なら最後に採番する。
+///
+/// `previous` がある場合は、既存のユーザーカラムとパーティション用カラムの ID を
+/// 引き継ぐ。末尾に追加するカラムは左から順に、そこまでの最大 ID を超える ID を
+/// 明示するか、省略して最大 ID の次を使う。例えば前の最大値が 30 のとき、40 を指定し、
+/// 次を省略すると 41 になる。先に省略してから 31 を指定すると重複するため拒否する。
+///
+/// 既存のカラムとの照合には Iceberg の論理定義を使う。VARIANT の切り出し定義など
+/// Parquet の物理表現は `schema` から取り込み、ここでは変更の有無を検証しない。
+///
+/// 次の場合はエラーを返す。
+///
+/// - ID が 1 以上 [`MAX_FIELD_ID`] 以下でない、重複する、または採番できる ID がない
+/// - ユーザーカラム名が `_ake_partition_start`、`_row_id`、`_last_updated_sequence_number`
+///   のいずれかに ASCII の大文字と小文字を区別せずに一致する
+/// - 既存のカラムを削除するか、名前、型、NULL の許容、並び、または ID を変える
+/// - パーティション用カラムの ID を変えるか、追加するカラムの ID がそれまでの最大値以下である
+pub fn resolve_field_ids(
+    schema: Schema,
+    mut partition_column_id: Option<i32>,
+    previous: Option<&ResolvedSchema>,
+) -> Result<ResolvedSchema, String> {
+    // 明示された ID を先に検証する。新規テーブルで一部だけが明示されている場合は
+    // 後ろのカラムとの衝突を避けるため、明示された最大値の次から採番する。
+    let mut maximum = validate_field_ids(schema.fields(), partition_column_id)?;
+    let mut fields = schema.into_fields().into_iter();
+    let mut result = Vec::with_capacity(fields.len());
+    if let Some(previous) = previous {
+        if !is_append_only(previous.fields(), fields.as_slice()) {
+            return Err(String::from(
+                "iceberg schema does not match the previous snapshot",
+            ));
+        }
+        let previous_partition_id = previous.partition_column_id();
+        if let Some(id) = partition_column_id
+            && id != previous_partition_id
+        {
+            return Err(format!(
+                "iceberg partition column field id cannot change: expected={previous_partition_id}, actual={id}"
+            ));
+        }
+        partition_column_id = Some(previous_partition_id);
+        maximum = previous.last_column_id();
+        for (old, new) in previous.fields().iter().zip(&mut fields) {
+            let id = old.field_id();
+            if let Some(actual) = new.field_id()
+                && actual != id
+            {
+                return Err(format!(
+                    "iceberg field id cannot change: name={}, expected={id}, actual={actual}",
+                    old.name()
+                ));
+            }
+            // 物理表現の設定は今回の入力に従い、既存のスキーマからは ID だけを引き継ぐ
+            result.push(new.map_id(id));
+        }
+    }
+
+    for field in fields {
+        let id = match field.field_id() {
+            Some(id) if previous.is_some() && id <= maximum => {
+                return Err(format!(
+                    "added iceberg field id must exceed the current maximum: name={}, id={id}, maximum={maximum}",
+                    field.name()
+                ));
+            }
+            Some(id) => id,
+            None => next_id(maximum)?,
+        };
+        result.push(field.map_id(id));
+        maximum = maximum.max(id);
+    }
+    let partition_column_id = match partition_column_id {
+        Some(id) => id,
+        None => next_id(maximum)?,
+    };
+    Ok(ResolvedSchema {
+        fields: result,
+        partition_column_id,
+    })
+}
+
+/// field ID が省略されていても、既存のカラムの定義と並びが変わっていないか判定する。
+pub(crate) fn is_append_only<Id: Copy>(previous: &[Field<i32>], fields: &[Field<Id>]) -> bool {
+    previous.len() <= fields.len()
+        && previous.iter().zip(fields).all(|(old, new)| {
+            old.name() == new.name()
+                && old.data_type() == new.data_type()
+                && old.is_nullable() == new.is_nullable()
+        })
+}
+
+fn next_id(id: i32) -> Result<i32, String> {
+    if id >= MAX_FIELD_ID {
+        return Err(String::from("iceberg field ids are exhausted"));
+    }
+    Ok(id + 1)
+}
+
+/// パーティション用カラムも含めて明示された ID が正の値で重複しないことを確かめ、最大値を返す。
+fn validate_field_ids(fields: &[Field], partition_column_id: Option<i32>) -> Result<i32, String> {
+    let mut used = BTreeSet::new();
+    if let Some(id) = partition_column_id {
+        if !(1..=MAX_FIELD_ID).contains(&id) {
+            return Err(format!(
+                "invalid iceberg partition column field id: id={id}"
+            ));
+        }
+        used.insert(id);
+    }
+    for field in fields {
+        if is_reserved_column_name(field.name()) {
+            return Err(format!(
+                "iceberg column name is reserved: name={}",
+                field.name()
+            ));
+        }
+        let Some(id) = field.field_id() else { continue };
+        if !(1..=MAX_FIELD_ID).contains(&id) {
+            return Err(format!(
+                "invalid iceberg field id: name={}, id={id}",
+                field.name()
+            ));
+        }
+        if !used.insert(id) {
+            return Err(format!(
+                "iceberg field ids are not unique: name={}, id={id}",
+                field.name()
+            ));
+        }
+    }
+    Ok(used.last().copied().unwrap_or(0))
+}
 
 /// transform のパラメータ (`bucket[N]` の N) の上限。
 ///
@@ -267,9 +449,22 @@ pub struct PartitionField {
 
 impl PartitionField {
     /// 受け付けた時刻の開始位置を使う時間 transform のフィールドを作る。
+    ///
+    /// テストで使う。実際のテーブルでは、パーティション用カラムの field ID を
+    /// [`PartitionField::time_with_source_id`] に渡す。
+    #[cfg(test)]
     pub fn time(transform: PartitionTransform) -> Self {
+        Self::time_with_source_id(transform, PARTITION_COLUMN_ID)
+    }
+
+    /// 指定したソースの field ID を使う時間 transform のフィールドを作る。
+    ///
+    /// `transform` は `Month`、`Hour`、`Day` のいずれか、`source_id` は
+    /// [`ResolvedSchema::partition_column_id`] とする。ここでは検証せず、時間 transform の
+    /// `source_id` がパーティション用カラムと異なる場合はスナップショットの生成時に拒否する。
+    pub fn time_with_source_id(transform: PartitionTransform, source_id: i32) -> Self {
         Self {
-            source_id: PARTITION_COLUMN_ID,
+            source_id,
             transform,
             value_kind: PartitionValueKind::Int,
         }
@@ -396,8 +591,21 @@ impl PartitionLayout {
     }
 
     /// 受け付けた時刻の開始位置を使う時間 transform 1 つで分ける spec を作る。
+    ///
+    /// テストで使う。実際のテーブルでは、ソースの field ID を指定する。
+    #[cfg(test)]
     pub fn time(transform: PartitionTransform) -> Self {
-        Self::new(alloc::vec![PartitionField::time(transform)])
+        Self::time_with_source_id(transform, PARTITION_COLUMN_ID)
+    }
+
+    /// パーティション用カラムの field ID を指定して時間 transform 1 つの spec を作る。
+    ///
+    /// `source_id` には列の位置ではなく [`ResolvedSchema::partition_column_id`] を渡す。
+    /// 引数の条件と検証のタイミングは [`PartitionField::time_with_source_id`] と同じである。
+    pub fn time_with_source_id(transform: PartitionTransform, source_id: i32) -> Self {
+        Self::new(alloc::vec![PartitionField::time_with_source_id(
+            transform, source_id
+        )])
     }
 
     /// ユーザーのカラムの値を使う値 transform 1 つで分ける spec を作る。
@@ -510,6 +718,14 @@ fn validate_partition_layout(partition: &PartitionLayout) -> Result<(), String> 
         ));
     }
     for (index, field) in fields.iter().enumerate() {
+        // Rust の呼び出し元は名前のパースを経ずに Bucket を組み立てられる。
+        if let PartitionTransform::Bucket(count) = field.transform
+            && !(1..=MAX_TRANSFORM_PARAMETER).contains(&count)
+        {
+            return Err(format!(
+                "invalid iceberg bucket count: expected=1..={MAX_TRANSFORM_PARAMETER}, actual={count}"
+            ));
+        }
         if fields[..index].iter().any(|previous| {
             previous.source_id == field.source_id && previous.transform == field.transform
         }) {
@@ -523,8 +739,13 @@ fn validate_partition_layout(partition: &PartitionLayout) -> Result<(), String> 
     Ok(())
 }
 
-/// partition spec の履歴が、Iceberg の metadata.json に書ける形か確かめる。
-pub(crate) fn validate_partition_layouts(partitions: &[PartitionLayout]) -> Result<(), String> {
+/// partition spec の履歴をすべて検証する。source-id は列の位置ではなく、スキーマの
+/// field ID を指す。時間 transform のソースはパーティション用カラムだけに限る。
+pub(crate) fn validate_partition_layouts(
+    partitions: &[PartitionLayout],
+    schema: &ResolvedSchema,
+) -> Result<(), String> {
+    let partition_column_id = schema.partition_column_id();
     if partitions.is_empty() {
         return Err(String::from(
             "an iceberg partition spec history requires at least one spec",
@@ -532,6 +753,52 @@ pub(crate) fn validate_partition_layouts(partitions: &[PartitionLayout]) -> Resu
     }
     for partition in partitions {
         validate_partition_layout(partition)?;
+        for field in partition.fields() {
+            let expected = if field.transform.is_time() {
+                if field.source_id != partition_column_id {
+                    return Err(format!(
+                        "iceberg time transform must use the partition column: expected={partition_column_id}, actual={}",
+                        field.source_id
+                    ));
+                }
+                PartitionValueKind::Int
+            } else {
+                let source = schema
+                    .fields()
+                    .iter()
+                    .find(|source| source.field_id() == field.source_id)
+                    .ok_or_else(|| {
+                        format!(
+                            "unknown iceberg partition source-id: id={}",
+                            field.source_id
+                        )
+                    })?;
+                let actual = source.data_type();
+                if actual != DataType::Int64 && !(field.is_identity() && actual == DataType::String)
+                {
+                    let supported = if field.is_identity() {
+                        "Int64 or String"
+                    } else {
+                        "Int64"
+                    };
+                    return Err(format!(
+                        "unsupported iceberg partition source type: source-id={}, transform={}, expected={supported}, actual={actual:?}",
+                        field.source_id,
+                        field.transform.name()
+                    ));
+                }
+                value_kind_of(field.transform, actual)
+            };
+            // manifest の Avro 型には宣言値を使うため、ソースと transform による結果型と照合する。
+            if field.value_kind != expected {
+                return Err(format!(
+                    "invalid iceberg partition value kind: source-id={}, transform={}, expected={expected:?}, actual={:?}",
+                    field.source_id,
+                    field.transform.name(),
+                    field.value_kind
+                ));
+            }
+        }
     }
     Ok(())
 }
@@ -580,6 +847,40 @@ pub(crate) fn partition_field_ids(specs: &[PartitionLayout]) -> PartitionFieldId
         per_spec.push(field_ids);
     }
     PartitionFieldIds { per_spec }
+}
+
+/// 指定した spec ごとの field ID を使って、partition spec の履歴を作る。
+///
+/// リモートカタログの partition spec をそのまま使う場合に使う。field ID は正の値で
+/// 重複してはならない。spec の数と field の数が一致しない場合はエラーを返す。
+pub(crate) fn partition_field_ids_explicit(
+    specs: &[PartitionLayout],
+    per_spec: Vec<Vec<i32>>,
+) -> Result<PartitionFieldIds, String> {
+    if specs.len() != per_spec.len() {
+        return Err(String::from(
+            "iceberg partition field ids must have one entry per spec",
+        ));
+    }
+    let mut seen = BTreeSet::new();
+    for (spec, field_ids) in specs.iter().zip(&per_spec) {
+        if spec.fields().len() != field_ids.len() {
+            return Err(String::from(
+                "iceberg partition field ids must match the number of partition fields",
+            ));
+        }
+        for field_id in field_ids {
+            if *field_id <= 0 {
+                return Err(format!("invalid iceberg partition field id: id={field_id}"));
+            }
+            if !seen.insert(*field_id) {
+                return Err(format!(
+                    "iceberg partition field ids are not unique: id={field_id}"
+                ));
+            }
+        }
+    }
+    Ok(PartitionFieldIds { per_spec })
 }
 
 /// spec の履歴の、spec ごとの partition field ID。
@@ -696,11 +997,11 @@ fn parquet_data_type(name: &str) -> Option<DataType> {
     }
 }
 
-/// スキーマの内容から、テーブル内で一意な schema ID を作る。
+/// スキーマの内容から schema ID を作る。
 ///
-/// 同じスキーマからは同じ ID を作る。カラムを追加すると ID が変わるため、過去の版の
-/// metadata.json と混ざらない。ハッシュを使うため、ID の順序に意味はない。
-pub(crate) fn schema_id(fields: &[Field]) -> i32 {
+/// 同じ論理定義からは同じ ID を作る。ハッシュを使うため ID の順序に意味はなく、
+/// 保持する異なるスキーマと ID が衝突した場合はスナップショットの生成時に拒否する。
+pub(crate) fn schema_id<Id: Copy>(fields: &[Field<Id>]) -> i32 {
     fn mix(mut hash: u32, bytes: &[u8]) -> u32 {
         for byte in bytes {
             hash ^= u32::from(*byte);
@@ -720,13 +1021,25 @@ pub(crate) fn schema_id(fields: &[Field]) -> i32 {
     if id == 0 { 1 } else { id }
 }
 
-/// ユーザーのカラム定義と、パーティション用のカラムを並べた Iceberg のスキーマを作る。
-pub(crate) fn schema_json(fields: &[Field]) -> String {
-    schema_json_with_id(fields, schema_id(fields))
+/// テストの既定のスキーマで使う、パーティション用カラムの field ID。
+#[cfg(test)]
+pub(crate) const PARTITION_COLUMN_ID: i32 = 3;
+
+/// テストで使うカラム定義からテーブルのスキーマを作る。
+#[cfg(test)]
+pub(crate) fn test_schema(fields: &[Field]) -> ResolvedSchema {
+    let schema = Schema::new(fields.to_vec()).expect("スキーマは正しい");
+    resolve_field_ids(schema, None, None).expect("テスト用の ID を決められる")
 }
 
-/// スキーマ ID を指定して、Iceberg のスキーマを作る。
-pub(crate) fn schema_json_with_id(fields: &[Field], schema_id: i32) -> String {
+/// テスト用のユーザーのカラム定義と、パーティション用のカラムを並べたスキーマを作る。
+#[cfg(test)]
+pub(crate) fn schema_json(fields: &[Field]) -> String {
+    schema_json_with_ids(&test_schema(fields), schema_id(fields))
+}
+
+/// 確定したカラムの ID と指定されたスキーマ ID で Iceberg のスキーマを作る。
+pub(crate) fn schema_json_with_ids(schema: &ResolvedSchema, schema_id: i32) -> String {
     nojson::json(|f| {
         f.object(|o| {
             o.member("type", "struct")?;
@@ -734,16 +1047,16 @@ pub(crate) fn schema_json_with_id(fields: &[Field], schema_id: i32) -> String {
             o.member(
                 "fields",
                 nojson::array(|a| {
-                    for (index, field) in fields.iter().enumerate() {
+                    for field in schema.fields() {
                         a.element(nojson::object(|f| {
-                            f.member("id", index + 1)?;
+                            f.member("id", field.field_id())?;
                             f.member("name", field.name())?;
                             f.member("required", !field.is_nullable())?;
                             f.member("type", iceberg_type_name(field.data_type()))
                         }))?;
                     }
                     a.element(nojson::object(|f| {
-                        f.member("id", PARTITION_COLUMN_ID)?;
+                        f.member("id", schema.partition_column_id())?;
                         f.member("name", PARTITION_COLUMN_NAME)?;
                         f.member("required", false)?;
                         f.member("type", "timestamptz")
@@ -796,8 +1109,17 @@ pub(crate) fn partition_fields_json(partition: &PartitionLayout) -> String {
 ///
 /// spec ID は履歴の添字である。それぞれの spec の fields は、テーブル全体で一意な
 /// partition field ID を持つ。
+#[cfg(test)]
 pub(crate) fn partition_specs_json(specs: &[PartitionLayout]) -> String {
     let field_ids = partition_field_ids(specs);
+    partition_specs_json_with_field_ids(specs, &field_ids)
+}
+
+/// 指定した partition field ID を使って、metadata.json に書く partition spec の履歴を返す。
+pub(crate) fn partition_specs_json_with_field_ids(
+    specs: &[PartitionLayout],
+    field_ids: &PartitionFieldIds,
+) -> String {
     nojson::json(|f| {
         f.array(|a| {
             for (spec_id, (spec, spec_field_ids)) in
@@ -824,17 +1146,23 @@ pub(crate) fn partition_specs_json(specs: &[PartitionLayout]) -> String {
 ///
 /// Iceberg の `schema.name-mapping.default` プロパティに JSON 文字列として入れる。
 /// Parquet の field ID が正しくても、名前で読む実装との互換性のために入れておく。
+#[cfg(test)]
 pub(crate) fn name_mapping_json(fields: &[Field]) -> String {
+    name_mapping_json_with_ids(&test_schema(fields))
+}
+
+/// パーティション用カラムを含む確定した ID で、名前の対応表を作る。
+pub(crate) fn name_mapping_json_with_ids(schema: &ResolvedSchema) -> String {
     nojson::json(|f| {
         f.array(|a| {
-            for (index, field) in fields.iter().enumerate() {
+            for field in schema.fields() {
                 a.element(nojson::object(|o| {
-                    o.member("field-id", index + 1)?;
+                    o.member("field-id", field.field_id())?;
                     o.member("names", nojson::array(|names| names.element(field.name())))
                 }))?;
             }
             a.element(nojson::object(|o| {
-                o.member("field-id", PARTITION_COLUMN_ID)?;
+                o.member("field-id", schema.partition_column_id())?;
                 o.member(
                     "names",
                     nojson::array(|names| names.element(PARTITION_COLUMN_NAME)),
@@ -845,10 +1173,11 @@ pub(crate) fn name_mapping_json(fields: &[Field]) -> String {
     .to_string()
 }
 
-/// JSON の値の並びから、ユーザーのカラム定義を読み取る。
+/// JSON の値の並びから、ユーザーのカラム定義とパーティション用カラムの field ID を読む。
 ///
-/// 最後のパーティション用カラムは除いて返す。field ID は 1 から順に並んでいることを確かめる。
-pub(crate) fn parse_fields(fields: RawJsonValue<'_, '_>) -> Result<Vec<Field>, String> {
+/// 最後のパーティション用カラムは除いて返す。ユーザーのカラムの field ID は、記録された
+/// 値をそのまま返す。並びは field ID の順と一致している必要はない。
+pub(crate) fn parse_fields(fields: RawJsonValue<'_, '_>) -> Result<ResolvedSchema, String> {
     let entries: Vec<RawJsonValue<'_, '_>> = fields
         .to_array()
         .map_err(|error| format!("invalid iceberg schema: {error}"))?
@@ -869,34 +1198,35 @@ pub(crate) fn parse_fields(fields: RawJsonValue<'_, '_>) -> Result<Vec<Field>, S
         ));
     }
     let partition_id: i64 = required(*partition, "id")?;
-    if partition_id != i64::from(PARTITION_COLUMN_ID) {
-        return Err(format!(
-            "invalid iceberg schema: the partition column has an unexpected field id: actual={partition_id}"
-        ));
-    }
+    let partition_column_id = i32::try_from(partition_id).map_err(|_| {
+        format!("invalid iceberg schema: invalid partition column field id: id={partition_id}")
+    })?;
     let mut result = Vec::new();
     for (index, entry) in user_fields.iter().enumerate() {
         let id: i64 = required(*entry, "id")?;
-        if id != i64::try_from(index + 1).map_err(text_error)? {
-            return Err(format!(
-                "invalid iceberg schema: field ids must be sequential, index={}, actual={id}",
+        let id = i32::try_from(id).map_err(|_| {
+            format!(
+                "invalid iceberg schema: invalid field id: index={}, id={id}",
                 index + 1
-            ));
-        }
+            )
+        })?;
         let name: String = required(*entry, "name")?;
         let required_flag: bool = required(*entry, "required")?;
         let type_name: String = required(*entry, "type")?;
         let data_type = parquet_data_type(&type_name)
             .ok_or_else(|| format!("unsupported iceberg column type: type={type_name}"))?;
-        result.push(if required_flag {
+        let field = if required_flag {
             Field::new(name, data_type)
         } else {
             Field::nullable(name, data_type)
-        });
+        };
+        result.push(field.with_field_id(id));
     }
-    // カラム名の重複と空文字列は、スキーマの組み立てで拒否する
-    let schema = Schema::new(result).map_err(text_error)?;
-    Ok(schema.fields().to_vec())
+    resolve_field_ids(
+        Schema::new(result).map_err(text_error)?,
+        Some(partition_column_id),
+        None,
+    )
 }
 
 /// JSON の値から必須の項目を読む。
@@ -924,11 +1254,14 @@ fn text_error(error: impl core::fmt::Display) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        MAX_TRANSFORM_PARAMETER, PARTITION_COLUMN_ID, PARTITION_COLUMN_NAME, PartitionField,
-        PartitionLayout, PartitionTransform, PartitionValueKind, name_mapping_json, parse_fields,
-        partition_field_ids, partition_field_name, partition_fields_json, schema_id, schema_json,
+        MAX_FIELD_ID, MAX_TRANSFORM_PARAMETER, PARTITION_COLUMN_ID, PARTITION_COLUMN_NAME,
+        PartitionField, PartitionLayout, PartitionTransform, PartitionValueKind, name_mapping_json,
+        name_mapping_json_with_ids, parse_fields, partition_field_ids,
+        partition_field_ids_explicit, partition_field_name, partition_fields_json,
+        partition_specs_json_with_field_ids, resolve_field_ids, schema_id, schema_json,
+        schema_json_with_ids, test_schema, validate_field_ids,
     };
-    use crate::parquet::schema::{DataType, Field};
+    use crate::parquet::schema::{DataType, Field, Schema};
     use alloc::format;
     use alloc::vec;
     use alloc::vec::Vec;
@@ -939,6 +1272,105 @@ mod tests {
             Field::new("id", DataType::Int32),
             Field::nullable("label", DataType::String),
         ]
+    }
+
+    fn input(fields: &[Field]) -> Schema {
+        Schema::new(fields.to_vec()).expect("テストのカラム定義は正しい")
+    }
+
+    /// Iceberg のメタデータ用に予約された範囲は、指定しても自動採番でも使えない。
+    /// 一方、予約範囲の直前の ID まで使ったテーブルを開き直すことはできる。
+    #[test]
+    fn field_ids_stop_before_the_reserved_range() {
+        let fields = user_fields();
+        let last = 2_147_483_447;
+        assert_eq!(MAX_FIELD_ID, last);
+        for id in [i32::MIN, -1, 0, last + 1, i32::MAX] {
+            let invalid = [fields[0].clone().with_field_id(id)];
+            assert!(resolve_field_ids(input(&invalid), Some(1), None).is_err());
+            assert!(resolve_field_ids(input(&fields), Some(id), None).is_err());
+            // 確定済みのスキーマからは不正な ID を出力できないので、入力を直接作る。
+            let text = format!(
+                r#"{{"fields":[{{"id":{id},"name":"id","required":true,"type":"int"}},{{"id":1,"name":"_ake_partition_start","required":false,"type":"timestamptz"}}]}}"#
+            );
+            let json = RawJson::parse(&text).expect("JSON は正しい");
+            let entries = json
+                .value()
+                .to_member("fields")
+                .expect("fields がある")
+                .required()
+                .expect("fields が必須である");
+            assert!(
+                parse_fields(entries).is_err(),
+                "予約または不正な ID を読み込んだ: id={id}"
+            );
+        }
+        let at_limit = [fields[0].clone().with_field_id(last)];
+        let previous =
+            resolve_field_ids(input(&at_limit), Some(1), None).expect("上限値を指定できる");
+        assert!(resolve_field_ids(input(&at_limit), Some(1), Some(&previous)).is_ok());
+        assert!(resolve_field_ids(input(&at_limit), None, None).is_err());
+        assert!(resolve_field_ids(input(&fields), None, Some(&previous)).is_err());
+        let near_limit = [fields[0].clone().with_field_id(last - 1)];
+        assert_eq!(test_schema(&near_limit).partition_column_id(), last);
+        let previous =
+            resolve_field_ids(input(&near_limit), Some(1), None).expect("既存の ID は正しい");
+        let extended =
+            resolve_field_ids(input(&fields), None, Some(&previous)).expect("最後の ID を使える");
+        assert_eq!(extended.fields()[1].field_id(), last);
+        let invalid = [fields[0].clone(), fields[1].clone().with_field_id(last + 1)];
+        assert!(resolve_field_ids(input(&invalid), None, Some(&previous)).is_err());
+    }
+
+    /// ID の飛び番は既存列の予約として扱うため、追加する列に小さい未使用の ID を指定しても拒否する。
+    #[test]
+    fn extension_cannot_change_or_reuse_an_existing_id() {
+        let fields = user_fields();
+        let old = [fields[0].clone().with_field_id(10)];
+        let previous = resolve_field_ids(input(&old), Some(30), None).expect("既存の ID は正しい");
+        assert!(resolve_field_ids(input(&fields), Some(20), Some(&previous)).is_err());
+        let changed = input(&[fields[0].clone().with_field_id(11)]);
+        assert!(resolve_field_ids(changed, None, Some(&previous)).is_err());
+        for id in [1, 10, 20, 30] {
+            let additional = [fields[0].clone(), fields[1].clone().with_field_id(id)];
+            assert!(resolve_field_ids(input(&additional), None, Some(&previous)).is_err());
+        }
+        let additional = [fields[0].clone(), fields[1].clone().with_field_id(40)];
+        let resolved = resolve_field_ids(input(&additional), None, Some(&previous))
+            .expect("最大 ID より大きい");
+        assert_eq!(resolved.partition_column_id(), 30);
+        assert_eq!(resolved.fields()[0].field_id(), 10);
+        assert_eq!(resolved.fields()[1].field_id(), 40);
+    }
+
+    /// 追加するカラムの採番は左から順に行い、後ろに明示された ID は先に予約しない。
+    #[test]
+    fn extension_checks_ids_in_column_order() {
+        let fields = user_fields();
+        let old = [fields[0].clone().with_field_id(10)];
+        let previous = resolve_field_ids(input(&old), Some(30), None).expect("既存の ID は正しい");
+        let last = Field::nullable("comment", DataType::String);
+        let mut added = vec![
+            fields[0].clone(),
+            fields[1].clone().with_field_id(40),
+            last.clone(),
+        ];
+        let resolved = resolve_field_ids(input(&added), None, Some(&previous))
+            .expect("明示した ID の次を採番できる");
+        assert_eq!(resolved.fields()[2].field_id(), 41);
+
+        // どちらも変更前の最大 ID を超えるが、追加順が降順なら拒否する。
+        added[2] = last.clone().with_field_id(39);
+        assert!(resolve_field_ids(input(&added), None, Some(&previous)).is_err());
+        // 追加の先頭で 31 を自動採番するので、その後に 31 は明示できない。
+        added[1] = fields[1].clone();
+        added[2] = last.with_field_id(31);
+        assert!(resolve_field_ids(input(&added), None, Some(&previous)).is_err());
+        // 新規作成では逆に、後ろに明示した ID も含めた最大値の次から採番する。
+        let created = resolve_field_ids(input(&added), Some(30), None).expect("新規に作成できる");
+        assert_eq!(created.fields()[0].field_id(), 32);
+        assert_eq!(created.fields()[1].field_id(), 33);
+        assert_eq!(created.fields()[2].field_id(), 31);
     }
 
     /// ユーザーのカラムの後ろに、パーティション用のカラムを足す。
@@ -952,6 +1384,47 @@ mod tests {
                 schema_id(&user_fields())
             )
         );
+    }
+
+    /// field ID と schema ID を明示して、リモートのスキーマと同じ形を書ける。
+    #[test]
+    fn schema_json_uses_explicit_field_ids() {
+        let fields = vec![
+            Field::new("id", DataType::Int32).with_field_id(10),
+            Field::nullable("label", DataType::String).with_field_id(20),
+        ];
+        let schema =
+            resolve_field_ids(input(&fields), Some(30), None).expect("明示した ID は正しい");
+        assert_eq!(
+            schema_json_with_ids(&schema, 7),
+            "{\"type\":\"struct\",\"schema-id\":7,\"fields\":[{\"id\":10,\"name\":\"id\",\"required\":true,\"type\":\"int\"},{\"id\":20,\"name\":\"label\",\"required\":false,\"type\":\"string\"},{\"id\":30,\"name\":\"_ake_partition_start\",\"required\":false,\"type\":\"timestamptz\"}]}"
+        );
+        assert_eq!(
+            name_mapping_json_with_ids(&schema),
+            "[{\"field-id\":10,\"names\":[\"id\"]},{\"field-id\":20,\"names\":[\"label\"]},{\"field-id\":30,\"names\":[\"_ake_partition_start\"]}]"
+        );
+        assert!(validate_field_ids(&fields, Some(30)).is_ok());
+        // パーティション用カラムと同じ field ID は拒否する
+        assert!(validate_field_ids(&fields, Some(20)).is_err());
+    }
+
+    /// リモートの partition field ID を明示して、partition spec の履歴を書ける。
+    #[test]
+    fn explicit_partition_field_ids_are_used() {
+        let layout = PartitionLayout::new(vec![PartitionField::time_with_source_id(
+            PartitionTransform::Hour,
+            30,
+        )]);
+        let ids = partition_field_ids_explicit(core::slice::from_ref(&layout), vec![vec![1005]])
+            .expect("明示した field ID を使える");
+        assert_eq!(ids.of(0), &[1005]);
+        assert_eq!(ids.last(), Some(1005));
+        assert_eq!(
+            partition_specs_json_with_field_ids(core::slice::from_ref(&layout), &ids),
+            "[{\"spec-id\":0,\"fields\":[{\"source-id\":30,\"field-id\":1005,\"name\":\"_ake_partition_1005\",\"transform\":\"hour\"}]}]"
+        );
+        // パーティションのフィールド数と field ID の数が違う場合は拒否する
+        assert!(partition_field_ids_explicit(&[layout], vec![vec![1005, 1006]]).is_err());
     }
 
     /// スキーマの内容が変わると schema ID も変わる。
@@ -1223,9 +1696,13 @@ mod tests {
                 .expect("fields は必須である"),
         )
         .expect("読み直せる");
-        assert_eq!(fields, user_fields());
-        assert_eq!(fields.last().map(Field::name), Some("label"));
-        assert_ne!(fields.last().map(Field::name), Some(PARTITION_COLUMN_NAME));
+        assert_eq!(fields.partition_column_id(), PARTITION_COLUMN_ID);
+        assert_eq!(fields, test_schema(&user_fields()));
+        assert_eq!(fields.fields().last().map(Field::name), Some("label"));
+        assert_ne!(
+            fields.fields().last().map(Field::name),
+            Some(PARTITION_COLUMN_NAME)
+        );
     }
 
     /// 最後のカラムがパーティション用でなければ拒否する。
@@ -1248,11 +1725,30 @@ mod tests {
         );
     }
 
-    /// パーティション用カラムの field ID が想定と違えば拒否する。
+    /// 記録された field ID は、並びや値の大小によらずそのまま読む。
     #[test]
-    fn parse_fields_rejects_unexpected_partition_field_id() {
+    fn parse_fields_keeps_recorded_field_ids() {
         let json = RawJson::parse(
-            r#"{"fields":[{"id":1,"name":"id","required":true,"type":"int"},{"id":5,"name":"_ake_partition_start","required":false,"type":"timestamptz"}]}"#,
+            r#"{"fields":[{"id":10,"name":"id","required":true,"type":"int"},{"id":5,"name":"_ake_partition_start","required":false,"type":"timestamptz"}]}"#,
+        )
+        .expect("テストの JSON は正しい");
+        let parsed = parse_fields(
+            json.value()
+                .to_member("fields")
+                .expect("fields がある")
+                .required()
+                .expect("fields は必須である"),
+        )
+        .expect("記録された field ID を読める");
+        assert_eq!(parsed.partition_column_id(), 5);
+        assert_eq!(parsed.fields()[0].field_id(), 10);
+    }
+
+    /// パーティション用カラムと重複する field ID は拒否する。
+    #[test]
+    fn parse_fields_rejects_duplicate_partition_field_id() {
+        let json = RawJson::parse(
+            r#"{"fields":[{"id":5,"name":"id","required":true,"type":"int"},{"id":5,"name":"_ake_partition_start","required":false,"type":"timestamptz"}]}"#,
         )
         .expect("テストの JSON は正しい");
         let error = parse_fields(
@@ -1262,9 +1758,9 @@ mod tests {
                 .required()
                 .expect("fields は必須である"),
         )
-        .expect_err("field ID が 2 ではない");
+        .expect_err("field ID が重複している");
         assert!(
-            error.contains("the partition column has an unexpected field id"),
+            error.contains("field ids are not unique"),
             "実際のエラー: {error}"
         );
     }

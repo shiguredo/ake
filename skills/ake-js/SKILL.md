@@ -118,17 +118,24 @@ import {
   Store,
   Table,
   JsonTable,
+  IcebergRestCatalogError,
+  IcebergRestProtocolError,
   PartitionSpecMismatchError,
+  PushStateInitializationRequiredError,
   RetentionShorterThanPartitionUnitError,
   SchemaMismatchError,
+  S3ClientError,
   SnapshotOpenError,
   TableKindMismatchError,
   StoreEncryptionError,
   UnsupportedFormatError,
   UnpublishedSegmentsError,
+  bearerAuth,
   isStoreRetentionConflictError,
+  sigV4Auth,
 } from "@shiguredo/ake";
 import type {
+  AuthRequest,
   BatchOf,
   CatalogDeleteFile,
   CatalogRecord,
@@ -136,8 +143,10 @@ import type {
   ColumnType,
   CompactionOptions,
   CompactionResult,
+  ConflictRetryOptions,
   DroppedRows,
   FilterScalar,
+  IcebergRestCatalogClientOptions,
   JsonColumn,
   JsonColumnType,
   JsonSchema,
@@ -146,12 +155,22 @@ import type {
   PartitionSpec,
   PartitionTransform,
   ReadFilter,
+  RequestAuth,
   RetentionOptions,
   RowOf,
+  S3Addressing,
+  S3Credentials,
+  S3CredentialsProvider,
+  S3ObjectClientOptions,
   Schema,
   SegmentInfo,
   Snapshot,
+  SigV4AuthOptions,
+  SigV4Credentials,
   StartupExpiryCandidates,
+  StorePushOptions,
+  StorePushResult,
+  StorePushStateOptions,
   StorageFailure,
   StorageStatus,
   StoreOptions,
@@ -167,10 +186,12 @@ import type {
 | `store.startupExpiryCandidates` | ワーカーの起動時刻を基準に、最新のスナップショットで期限切れに見えるデータを集計した結果。パーティション数 `partitions`、ファイル数 `segments`、合計バイト数 `bytes` (`bigint`) を持つ |
 | `store.compaction` | 既定値を補ったコンパクションの設定 |
 | `store.unsupportedOptions` | サポート対象外の内部設定。通常は変更しない |
-| `Store.destroy(directory)` | OPFS のディレクトリと IndexedDB のカタログを削除する。開いているストアがあるとリジェクトする。カタログとディレクトリの対応が合わない場合は、何も削除せずに失敗する |
+| `Store.destroy(directory)` | OPFS のディレクトリ、IndexedDB のカタログ、このディレクトリの push 状態を削除する。開いているストアがあるとリジェクトする。カタログとディレクトリの対応が合わない場合は、何も削除せずに失敗する |
 | `Store.storageStatus()` | ストレージが永続化されているかどうかと、容量の見積もりを返す。ストアを開いていなくても呼べる |
 | `store.openTable(name, schema, options?)` | スカラーカラムのテーブルを開く。`options` でパーティション (`partition`)、保持期間 (`retention`)、追加カラムの既定値 (`defaults`) を指定できる |
 | `store.openJsonTable(name, schema, options?)` | JSON のテキストを行として取り込むテーブルを開く。`options` で時間単位のパーティション (`partition`) と保持期間 (`retention`) を指定できる |
+| `store.push(options)` | ローカルのテーブルを S3 と Iceberg REST Catalog へ push する。対象と接続先は API リファレンスを参照する。保存済みの状態が使えない場合は `PushStateInitializationRequiredError`、リモートのスキーマや partition spec がローカルと合わない場合は `SchemaMismatchError` になる |
+| `store.initializePushState(options)` | 宛先の push 状態を消して初期化する。`StorePushStateOptions` として `table`、`namespace`、`remoteTable`、`storePath` と接続先の識別値 (`catalog.uri`、`catalog.warehouse`、`storage.endpoint`、`storage.region`) を渡す。認証情報と `conflictRetry` は使わない。次の push は初回として扱われ、全ファイルを送るため、リモートに行が残っていれば重複し得る |
 | `store.alterPartition(name, partition)` | スカラーカラムのテーブルで、以後の追記に使う partition spec を変更し、その ID を返す |
 | `store.commit()` | 自動コミットを待たずに、それまでに追加した行を公開する。期限切れの判定とファイルの回収も行う |
 | `store.compact()` | 登録したテーブルの小さなファイルをまとめ、カタログを新しいスナップショットに切り替える。結果は `CompactionResult` で返す |
@@ -197,7 +218,7 @@ import type {
 
 - `openTable()` と `openJsonTable()` は、指定したテーブルがなければ作成する。登録が成功すると Promise が解決する。失敗した場合は、次のエラーを `instanceof` で判別できる
   - `TableKindMismatchError`: 同じ名前をスカラーカラムのテーブルと JSON テーブルの両方に使おうとした。スキーマや partition spec の照合より先に判定する
-  - `SchemaMismatchError`: カタログまたは共有エンジンに登録済みのスキーマと互換性がない
+  - `SchemaMismatchError`: カタログ、共有エンジン、または初回の公開前に復旧した未公開セグメントのスキーマと互換性がない。NULL を許容しない追加カラムの既定値が無い場合と、JSON テーブルの Shredding の構成が違う場合を含む
   - `PartitionSpecMismatchError`: 指定したパーティションの分け方が現在の partition spec と一致しない
   - `RetentionShorterThanPartitionUnitError`: 保持期間が時間 transform の単位より短い。`table`、`maxAgeMs`、`unitMs` を持つ
   - `UnsupportedFormatError`: カタログの Iceberg メタデータが v3 ではない
@@ -237,7 +258,7 @@ import type {
 
 ディレクトリとテーブルの名前には、1 バイト以上 64 バイト以下の ASCII 英数字、`_`、`-` だけを使えます。
 
-カラム名には空文字列と、予約名の `partition_ms`、`partition_start_ms`、`_ake_partition_start` を使えません (大文字小文字を区別しない)。`partition_ms` と `partition_start_ms` は、以前の Hive 形式のパスを DuckDB の `hive_partitioning` で読むときに現れる名前です。データファイルには、ユーザーのカラムの後ろに `_ake_partition_start` (timestamp) のカラムが入ります。
+カラム名には空文字列と、予約名の `partition_ms`、`partition_start_ms`、`_ake_partition_start`、`_row_id`、`_last_updated_sequence_number` を使えません (大文字小文字を区別しない)。`partition_ms` と `partition_start_ms` は、以前の Hive 形式のパスを DuckDB の `hive_partitioning` で読むときに現れる名前です。`_row_id` と `_last_updated_sequence_number` は Iceberg v3 の行リネージ用のカラムです。データファイルには、ユーザーのカラムの後ろに `_ake_partition_start` (timestamp) のカラムが入ります。
 
 ## パーティション
 
@@ -483,7 +504,11 @@ JSON のテキスト 1 件が 1 行になります。型付きのカラムへ写
 
 低レベル `Store`、エンジン、OPFS、IndexedDB のカタログを直接操作する API は公開していない。これらは Store の可視性、リテンション、コンパクションの前提を壊し得るためである。通常の読み書きは `@shiguredo/ake` の `Store` を使う。
 
-`buildIcebergTable` などの `options.snapshot` には `store.snapshot()` の戻り値を渡せる。複数の spec がある場合は `partitions` に ID 順の履歴を、`defaultSpecId` に現在の ID を指定する。`defaultSpecId` を省略すると履歴の最後の spec が使われる。削除ベクターの情報は `deleteFiles` で渡す。暗号化したストアの復号済みスナップショットは `TypeError` になる。一方、`readParquetColumns` などの Parquet 読み取り関数は暗号文を直接読めないので、`decrypt: true` で復号した `File` を渡す。`IcebergCatalog` や `openCatalog` は内部実装である。
+`buildIcebergTable`、`buildIcebergJsonTable`、`exportIceberg` の `options.snapshot` には `store.snapshot()` の戻り値をそのまま渡す。空のテーブルでも `records` に対象テーブルのカタログレコードが必要である。`schema` または `jsonSchema` には、その版のカラムの順序、名前、型、NULL を許容するかどうかが一致する定義を指定する。field ID はカタログから取得する。
+
+複数の spec がある場合は `partitions` に ID 順の履歴を、`defaultSpecId` に現在の ID を指定する。`defaultSpecId` を省略すると履歴の最後の spec が使われる。削除ベクターの情報は `deleteFiles` で渡す。暗号化したストアの復号済みスナップショットは `TypeError` になる。一方、`readParquetColumns` などの Parquet 読み取り関数は暗号文を直接読めないので、`decrypt: true` で復号した `File` を渡す。`IcebergCatalog` や `openCatalog` は内部実装である。
+
+リモートの manifest list を `previousManifests` で引き継ぐ場合は、その partition spec の field ID を `partitionFieldIds` に指定する。リモートの manifest list には partition field ID が含まれないため、指定を省略すると失敗する。対象は単一の partition spec のテーブルに限る。ローカルの `manifestsJson` をそのまま渡す場合は、エントリーに ID が含まれるため省略できる。
 
 ## DuckDB-Wasm の Iceberg 拡張を利用する
 
@@ -600,7 +625,7 @@ console.log(result.numRows, result.columns);
 Node.js 24 以上では配布物の `wasmUrl` が `file://` になり `fetch` で読めないため、`initWasm(await readFile(fileURLToPath(wasmUrl)))` で初期化してから呼びます。
 
 - `readParquetFooter(source)` は Footer だけを読む。`Blob` の場合は末尾の Footer と先頭の Magic Bytes だけを読む
-  - `columns` の各要素は `statistics` を持ち、`compressedBytes`、`numValues`、`nullCount`、`minValue`、`maxValue` を読める。`minValue` と `maxValue` は Parquet の PLAIN エンコードのバイト列である
+  - `columns` の各要素は `fieldId`、`statistics`、Shredding した VARIANT の `shredding` (`{ name, type }` の並び) を持つ。`statistics` は `compressedBytes`、`numValues`、`nullCount`、`minValue`、`maxValue` を読める。`minValue` と `maxValue` は Parquet の PLAIN エンコードのバイト列である
 - `numRows(source)` は行数だけを返す
 - `readParquetColumns(source, options)` は指定した列だけを返す。`columns` を省略するとすべての列を読むが、VARIANT のカラムがある場合は `unsupportedColumn` になる。混在する場合は VARIANT 以外の列名を `columns` に指定する
 - `readParquetVariants(source, options)` は VARIANT のカラムを、行ごとの JSON のテキストとして返す

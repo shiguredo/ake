@@ -12,7 +12,9 @@ use crate::action::Action;
 use crate::config::EngineConfig;
 use crate::error::Error;
 use crate::event::{Event, FileEntry};
-use crate::iceberg::schema::PartitionTransform;
+use crate::iceberg::schema::{
+    PartitionTransform, ResolvedSchema, is_append_only, resolve_field_ids,
+};
 use crate::id::{CommitId, OperationId, TableId};
 use crate::notification::{Notification, RecoveryFailure, StartupExpiryCandidates};
 use crate::partition::{
@@ -39,7 +41,7 @@ enum State {
 /// テーブル 1 つ分の状態。
 struct Table {
     name: String,
-    schema: Schema,
+    schema: ResolvedSchema,
     /// テーブルのパーティション spec の履歴と、現在の spec ID。
     ///
     /// 古いデータファイルは作成時の spec ID のまま読む。行の追加には現在の spec を使う。
@@ -163,19 +165,54 @@ struct PendingDrop {
 }
 
 /// パーティションの開始時刻を持つ、データファイルの末尾のカラム名
-pub const PARTITION_START_COLUMN: &str = "_ake_partition_start";
+pub const PARTITION_START_COLUMN: &str = crate::iceberg::schema::PARTITION_COLUMN_NAME;
 
 /// ユーザーのスキーマに、データファイルへ書くパーティションのカラムを加える
 ///
-/// このカラムは Iceberg のスキーマでは、ユーザーのカラムの後ろに置く。データファイルの
-/// カラムの位置が Iceberg の field ID になるため、末尾に置く必要がある。
-fn storage_schema(schema: &Schema) -> Schema {
-    let mut fields = schema.fields().to_vec();
+/// ユーザーのカラムとパーティション用のカラムは、どちらも明示的な field ID を持つ。
+/// パーティション用のカラムは、Iceberg のスキーマではユーザーのカラムの後ろに置く。
+fn storage_schema(schema: &ResolvedSchema) -> Schema {
+    let mut fields: Vec<_> = schema
+        .fields()
+        .iter()
+        .map(Field::to_parquet_field)
+        .collect();
     fields.push(
         Field::nullable(PARTITION_START_COLUMN, DataType::Timestamp)
-            .with_field_id(crate::iceberg::schema::PARTITION_COLUMN_ID),
+            .with_field_id(schema.partition_column_id()),
     );
     Schema::new(fields).expect("never fails: the partition column is reserved")
+}
+
+/// 作成、カラム追加、書き直しのいずれでも、Iceberg と同じ規則で field ID を決める。
+fn normalize_schema(
+    schema: Schema,
+    partition_column_id: Option<i32>,
+    current: Option<&Table>,
+) -> Result<ResolvedSchema, Error> {
+    // 予約カラムが加わるとデータファイル用の内部スキーマを組み立てられなくなる
+    ensure_no_reserved_columns(&schema)?;
+    // Iceberg の論理スキーマには VARIANT の切り出し定義がない。エンジンでは
+    // 既存の値を位置で引き継ぐため、キー、型、並びも同じでなければならない。
+    if let Some(table) = current
+        && (!is_append_only(table.schema.fields(), schema.fields())
+            || table
+                .schema
+                .fields()
+                .iter()
+                .zip(schema.fields())
+                .any(|(old, new)| old.variant_shredding() != new.variant_shredding()))
+    {
+        return Err(Error::SchemaChangeNotAppendOnly {
+            name: table.name.clone(),
+        });
+    }
+    resolve_field_ids(
+        schema,
+        partition_column_id,
+        current.map(|table| &table.schema),
+    )
+    .map_err(|reason| Error::InvalidSchema { reason })
 }
 
 /// 保持期間の設定を起動時に検証する。
@@ -212,7 +249,10 @@ fn validate_retention(config: &EngineConfig) -> Result<(), Error> {
 /// フィールドは 1 つ以上 [`partition_path::MAX_PARTITION_FIELDS`] 以下であり、受け付けた時刻を
 /// 使う時間 transform のフィールドは 1 つまでである。同じソースと transform の組を 2 回
 /// 指定すると、パーティションのフィールド名が重複するため拒否する。
-fn validate_partition_spec(schema: &Schema, partition: &PartitionSpec) -> Result<(), Error> {
+fn validate_partition_spec(
+    schema: &ResolvedSchema,
+    partition: &PartitionSpec,
+) -> Result<(), Error> {
     let fields = partition.fields();
     if fields.is_empty() {
         return Err(Error::InvalidPartitionSpec {
@@ -489,7 +529,7 @@ fn partition_component_of_value(transform: PartitionTransform, value: i64) -> Pa
 fn partition_groups(
     batch: &ColumnBatch,
     spec: &PartitionSpec,
-    schema: &Schema,
+    schema: &ResolvedSchema,
     partition_start_ms: u64,
     spec_id: u32,
 ) -> Result<Vec<PartitionGroup>, Error> {
@@ -689,12 +729,19 @@ impl Engine {
     /// 受け付けた時刻の 1 時間ごとのパーティションになる。それ以外のパーティションを
     /// 使う場合は [`Engine::create_table_with_partition`] を使う。
     ///
+    /// field ID は [`Engine::create_table_with_partitions_and_ids`] で `partition_column_id` を
+    /// 省略した場合と同じ規則で採番する。保存済みのパーティション用カラムの ID を
+    /// 引き継ぐ場合は、同メソッドで明示する。
+    ///
     /// 以下の場合はエラーを返す。
     ///
     /// - 起動時の復旧が完了していない ([`Error::NotReady`])
     /// - テーブル名として使えない名前である ([`Error::InvalidName`])
     /// - 同じ名前のテーブルが既にある ([`Error::DuplicateTable`])
     /// - 予約されたカラム名がある ([`Error::ReservedColumnName`])
+    /// - field ID が範囲外、重複、または枯渇している ([`Error::InvalidSchema`])
+    /// - 保持期間が 1 時間より短い ([`Error::RetentionShorterThanPartitionUnit`])
+    /// - 復旧したセグメントのパーティションが指定と合わない ([`Error::PartitionKindMismatch`])
     pub fn create_table(&mut self, name: &str, schema: Schema) -> Result<TableId, Error> {
         self.create_table_with_partition(
             name,
@@ -712,12 +759,16 @@ impl Engine {
     /// transform のフィールドがあれば保持期間を適用できる。保持期間は、テーブルの時間
     /// transform のウィンドウの幅以上でなければならない。
     ///
+    /// field ID は [`Engine::create_table_with_partitions_and_ids`] で `partition_column_id` を
+    /// 省略した場合と同じ規則で採番する。
+    ///
     /// 以下の場合はエラーを返す。
     ///
     /// - 起動時の復旧が完了していない ([`Error::NotReady`])
     /// - テーブル名として使えない名前である ([`Error::InvalidName`])
     /// - 同じ名前のテーブルが既にある ([`Error::DuplicateTable`])
     /// - 予約されたカラム名がある ([`Error::ReservedColumnName`])
+    /// - field ID が範囲外、重複、または枯渇している ([`Error::InvalidSchema`])
     /// - パーティションの指定が正しくない ([`Error::InvalidPartitionSpec`]、
     ///   [`Error::UnknownPartitionSource`]、[`Error::PartitionSourceNotInt64`]、
     ///   [`Error::PartitionSourceNotIdentityType`])
@@ -740,6 +791,10 @@ impl Engine {
     /// ストアを開き直すときは、カタログに記録した履歴を渡す。復旧で見つけたセグメントは、
     /// パスに書かれた spec ID と履歴を照合する。
     ///
+    /// パーティション用カラムにはユーザーカラムの最大 ID の次を割り当てる。カラムを
+    /// 追加したテーブルなど、保存済みの ID を引き継ぐ場合は
+    /// [`Engine::create_table_with_partitions_and_ids`] で明示する。
+    ///
     /// それ以外の条件は [`Engine::create_table_with_partition`] と同じである。履歴のどの
     /// spec もスキーマと整合し、保持期間を適用できる必要がある。
     pub fn create_table_with_partitions(
@@ -748,13 +803,36 @@ impl Engine {
         schema: Schema,
         partitions: PartitionSpecs,
     ) -> Result<TableId, Error> {
+        self.create_table_with_partitions_and_ids(name, schema, partitions, None)
+    }
+
+    /// ユーザーカラムとパーティション用カラムの field ID を指定してテーブルを作る。
+    ///
+    /// [`resolve_field_ids`] の新規テーブルの規則で採番する。`partition_column_id` を
+    /// 含めて明示された最大 ID の次から、すべて省略した場合は 1 から、未指定の
+    /// ユーザーカラムに順に割り当てる。`partition_column_id` を省略すると最後に採番する。
+    ///
+    /// 復旧ではセグメントのパスからカラムの ID や切り出し定義を復元できない。
+    /// [`Engine::table_schema`] で取得して保存したユーザーカラムの定義と ID、
+    /// パーティション用カラムの ID、partition spec の履歴を渡す。
+    ///
+    /// ID が 1 以上 [`crate::iceberg::schema::MAX_FIELD_ID`] 以下でない、重複する、または
+    /// 採番できる ID がない場合は [`Error::InvalidSchema`] を返す。その他のエラーと
+    /// spec の履歴の条件は [`Engine::create_table_with_partitions`] と同じである。
+    pub fn create_table_with_partitions_and_ids(
+        &mut self,
+        name: &str,
+        schema: Schema,
+        partitions: PartitionSpecs,
+        partition_column_id: Option<i32>,
+    ) -> Result<TableId, Error> {
         self.ensure_ready()?;
         if !partition_path::is_valid_name(name) {
             return Err(Error::InvalidName {
                 name: name.to_string(),
             });
         }
-        ensure_no_reserved_columns(&schema)?;
+        let schema = normalize_schema(schema, partition_column_id, None)?;
         // 履歴のどの spec も、スキーマと整合しなければならない。過去の spec も、その spec で
         // 書かれたデータファイルを読むために使う
         for partition in partitions.specs() {
@@ -881,34 +959,27 @@ impl Engine {
     /// テーブルのスキーマを、末尾へのカラム追加だけで広げる。
     ///
     /// 開いているセグメントを確定してからスキーマを広げる。追加したカラムは、それ以降の
-    /// 行から書く。既存のカラムの型、並び、NULL の許容は変えられない。
+    /// 行から書く。既存のカラムの名前、型、並び、NULL の許容、VARIANT の切り出し定義は
+    /// 変えられない。同じスキーマなら何もしない。
+    ///
+    /// 既存の field ID は省略しても引き継ぐ。追加するカラムは [`resolve_field_ids`] に従い、
+    /// パーティション用カラムを含むそれまでの最大 ID を超える ID を左から順に指定する。
+    /// 省略したカラムにはその時点の最大 ID の次を割り当てる。
     ///
     /// 次の場合はエラーを返す。
     ///
     /// - 起動時の復旧が完了していない ([`Error::NotReady`])
     /// - 存在しないテーブルを指定した ([`Error::UnknownTable`])
+    /// - 予約されたカラム名がある ([`Error::ReservedColumnName`])
     /// - 既存のカラムを変える、または削除する ([`Error::SchemaChangeNotAppendOnly`])
+    /// - 既存の field ID を変更する、追加するカラムの ID が不正、または採番できる ID がない
+    ///   ([`Error::InvalidSchema`])
     pub fn alter_table(&mut self, table: TableId, schema: Schema) -> Result<(), Error> {
         self.ensure_ready()?;
         let index = self
             .table_index(table)
             .ok_or(Error::UnknownTable { table })?;
-        let extends = {
-            let current = &self.tables[index].schema;
-            current.fields().len() <= schema.fields().len()
-                && current
-                    .fields()
-                    .iter()
-                    .zip(schema.fields())
-                    .all(|(old, new)| old == new)
-        };
-        if !extends {
-            return Err(Error::SchemaChangeNotAppendOnly {
-                name: self.tables[index].name.clone(),
-            });
-        }
-        // 予約カラムを追加できると、行を書くときの内部スキーマが重複して作れなくなる
-        ensure_no_reserved_columns(&schema)?;
+        let schema = normalize_schema(schema, None, Some(&self.tables[index]))?;
         if self.tables[index].schema == schema {
             return Ok(());
         }
@@ -919,7 +990,23 @@ impl Engine {
             self.seal_segment(key);
         }
         self.tables[index].schema = schema;
+        let table_name = self.tables[index].name.clone();
+        self.clear_compaction_skips_of_table(&table_name);
         Ok(())
+    }
+
+    /// 指定したテーブルの確定済みセグメントのコンパクションスキップを解除する
+    ///
+    /// スキーマを変えると、読めなかったセグメントも含めて対象を選び直す。ほかの
+    /// テーブルのスキップは残し、自動コンパクションも全パーティションを再探索する。
+    pub(super) fn clear_compaction_skips_of_table(&mut self, table_name: &str) {
+        self.compaction_skips.retain(|path| {
+            !self
+                .sealed
+                .iter()
+                .any(|segment| segment.table == table_name && &segment.path == path)
+        });
+        self.automatic_compaction_pending = None;
     }
 
     /// テーブルの partition spec を変更する。
@@ -1622,12 +1709,14 @@ impl Engine {
         }
     }
 
-    /// テーブルのスキーマを返す。
+    /// テーブルの field ID が確定したスキーマを返す。
     ///
-    /// partition spec の指定を、カラムの名前から解決するために使う。
+    /// [`ResolvedSchema::fields`] にはユーザーカラムだけが入力順に並ぶ。
+    /// [`ResolvedSchema::partition_column_id`] はパーティション用カラムの ID であり、
+    /// カラムの追加後は最大 ID とは限らない。復旧時にはどちらの ID も引き継ぐ。
     ///
     /// 存在しないテーブルを指定した場合は [`Error::UnknownTable`] を返す。
-    pub fn table_schema(&self, table: TableId) -> Result<&Schema, Error> {
+    pub fn table_schema(&self, table: TableId) -> Result<&ResolvedSchema, Error> {
         let index = self
             .table_index(table)
             .ok_or(Error::UnknownTable { table })?;
@@ -2483,9 +2572,7 @@ impl Engine {
 fn is_reserved_column_name(name: &str) -> bool {
     name.eq_ignore_ascii_case("partition_ms")
         || name.eq_ignore_ascii_case("partition_start_ms")
-        || name.eq_ignore_ascii_case(PARTITION_START_COLUMN)
-        || name.eq_ignore_ascii_case(crate::row_lineage::ROW_ID)
-        || name.eq_ignore_ascii_case(crate::row_lineage::LAST_UPDATED_SEQUENCE_NUMBER)
+        || crate::iceberg::schema::is_reserved_column_name(name)
 }
 
 /// 予約カラム名を含むスキーマを拒否する

@@ -2,12 +2,12 @@
 //!
 //! ファイルの読み書き、時計、乱数、カタログのトランザクションは呼び出し側が担当する。
 
-use alloc::collections::BTreeSet;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use crate::parquet::schema::Field;
+use crate::iceberg::schema::ResolvedSchema;
 use crate::partition::{PartitionComponent, PartitionKey};
 use crate::partition_path::parse_segment_path;
 
@@ -155,7 +155,36 @@ pub struct PreviousManifestEntry<'a> {
     pub content: i32,
     /// この manifest が使う partition spec の ID。
     pub partition_spec_id: i32,
+    /// この manifest を作ったときの partition field ID。spec のフィールド順に並べる。
+    pub partition_field_ids: &'a [i32],
     pub manifest_path: &'a str,
+    pub manifest_length: i64,
+    pub sequence_number: i64,
+    pub added_snapshot_id: i64,
+    pub added_data_files: i32,
+    pub existing_data_files: i32,
+    pub deleted_data_files: i32,
+    pub added_rows: i64,
+    pub existing_rows: i64,
+    pub deleted_rows: i64,
+    pub min_sequence_number: i64,
+    pub first_row_id: Option<i64>,
+    /// 含まれるファイルの、パーティションのフィールドごとの要約。
+    ///
+    /// partition spec のフィールドと同じ並び順であり、空でなければ同じ数だけ並ぶ。
+    /// 空の場合は要約を引き継がない。
+    pub partition_summaries: Vec<PartitionFieldSummary>,
+}
+
+/// 生成した manifest list の、所有するエントリー。次の版へ引き継ぐために返す。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ManifestListEntryOwned {
+    pub content: i32,
+    /// この manifest が使う partition spec の ID。
+    pub partition_spec_id: i32,
+    /// 次の版で manifest の再利用を検証するための、spec のフィールド順の partition field ID。
+    pub partition_field_ids: Vec<i32>,
+    pub manifest_path: String,
     pub manifest_length: i64,
     pub sequence_number: i64,
     pub added_snapshot_id: i64,
@@ -173,28 +202,28 @@ pub struct PreviousManifestEntry<'a> {
     pub partition_summaries: Vec<PartitionFieldSummary>,
 }
 
-/// 生成した manifest list の、所有するエントリー。次の版へ引き継ぐために返す。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ManifestListEntryOwned {
-    pub content: i32,
-    /// この manifest が使う partition spec の ID。
-    pub partition_spec_id: i32,
-    pub manifest_path: String,
-    pub manifest_length: i64,
-    pub sequence_number: i64,
-    pub added_snapshot_id: i64,
-    pub added_data_files: i32,
-    pub existing_data_files: i32,
-    pub deleted_data_files: i32,
-    pub added_rows: i64,
-    pub existing_rows: i64,
-    pub deleted_rows: i64,
-    pub min_sequence_number: i64,
-    pub first_row_id: Option<i64>,
-    /// 含まれるファイルの、パーティションのフィールドごとの要約。
-    ///
-    /// partition spec のフィールドと同じ並び順であり、同じ数だけ並ぶ。
-    pub partition_summaries: Vec<PartitionFieldSummary>,
+/// 生成した manifest の spec と partition field ID を変えず、次の版の入力にする。
+impl<'a> From<&'a ManifestListEntryOwned> for PreviousManifestEntry<'a> {
+    fn from(entry: &'a ManifestListEntryOwned) -> Self {
+        Self {
+            content: entry.content,
+            partition_spec_id: entry.partition_spec_id,
+            partition_field_ids: &entry.partition_field_ids,
+            manifest_path: &entry.manifest_path,
+            manifest_length: entry.manifest_length,
+            sequence_number: entry.sequence_number,
+            added_snapshot_id: entry.added_snapshot_id,
+            added_data_files: entry.added_data_files,
+            existing_data_files: entry.existing_data_files,
+            deleted_data_files: entry.deleted_data_files,
+            added_rows: entry.added_rows,
+            existing_rows: entry.existing_rows,
+            deleted_rows: entry.deleted_rows,
+            min_sequence_number: entry.min_sequence_number,
+            first_row_id: entry.first_row_id,
+            partition_summaries: entry.partition_summaries.clone(),
+        }
+    }
 }
 
 /// Iceberg v3 のスナップショットを生成するための入力。
@@ -214,13 +243,18 @@ pub struct SnapshotInput<'a> {
     pub version: i64,
     /// スナップショットを作った時刻 (エポックミリ秒)。
     pub timestamp_ms: i64,
-    /// Parquet に保存するテーブルのスキーマ。
-    pub fields: &'a [Field],
+    /// Parquet に保存したカラムと同じ ID を使う確定済みのスキーマ。
+    ///
+    /// [`crate::engine::Engine::table_schema`] の戻り値などを使う。カラムの並びから
+    /// ID を再計算しない。パーティション用カラムの ID もこのスキーマから取得する。
+    pub schema: &'a ResolvedSchema,
     /// このスナップショットの操作。
     pub operation: Operation,
     /// パーティション spec の履歴。spec ID は添字であり、0 から連番である。
     ///
     /// 古いデータファイルは、パスに書かれた spec ID の spec で読む。
+    /// 時間 transform の `source-id` は [`ResolvedSchema::partition_column_id`]、
+    /// 値 transform の `source-id` はユーザーカラムの field ID とする。
     pub partitions: &'a [schema::PartitionLayout],
     /// 新しい書き込みに使う spec の ID。metadata.json の `default-spec-id` になる。
     pub default_spec_id: i32,
@@ -240,6 +274,8 @@ pub struct SnapshotInput<'a> {
     /// 削除ベクターで書き直すため、追加分だけを渡すと前の版の削除が消える。
     pub delete_files: &'a [DeleteFileInput<'a>],
     /// 保持するスナップショットの履歴。古い順に並べる。
+    ///
+    /// 各版のスキーマと ID は [`metadata::read_history`] などで取得した値を使う。
     pub history: &'a [SnapshotHistoryEntry],
     /// 保持する metadata.json の履歴。古い順に並べる。
     pub metadata_log: &'a [MetadataLogEntry],
@@ -289,23 +325,45 @@ pub struct SnapshotArtifacts {
 
 /// 新しい Iceberg v3 のスナップショットを生成する。
 ///
+/// [`build_snapshot_with_ids`] でスキーマ ID と partition field ID を両方省略した場合と
+/// 同じ規則で採番し、履歴との整合性を検証する。カラムの field ID は採番し直さない。
+///
 /// 不正なファイル、負の行数やバイト数、履歴と重複するスナップショット ID、集計や行 ID
-/// のオーバーフロー、操作とファイルの状態の不一致はエラーにする。
+/// のオーバーフロー、操作とファイルの状態の不一致、スキーマや partition spec の不整合は
+/// エラーにする。
 pub fn build_snapshot(input: &SnapshotInput<'_>) -> Result<SnapshotArtifacts, String> {
-    build_snapshot_with_schema_id(input, None)
+    build_snapshot_with_ids(input, None, None)
 }
 
-/// スキーマ ID を指定して、新しい Iceberg v3 のスナップショットを生成する。
+/// スキーマ ID と partition field ID を指定して、
+/// 新しい Iceberg v3 のスナップショットを生成する。
 ///
-/// `schema_id` が `None` の場合は、スキーマの内容から計算した ID を使う。
-pub fn build_snapshot_with_schema_id(
+/// `schema_id` は 0 以上の `i32` とする。省略すると、ユーザーカラムの名前、型、NULL の
+/// 許容、並びから正の ID を計算する。カラムの field ID は `input.schema` の値を使う。
+///
+/// `partition_field_ids` はカラムの ID とは別である。指定する場合は spec が 1 つのときに
+/// 限り、フィールドの並びと同じ順、同じ数で、重複しない正の `i32` を渡す。省略すると
+/// spec の履歴順に、同じ `source-id` と transform の組には同じ ID を使い、新しい組に
+/// 1000 から順に割り当てる。
+///
+/// [`build_snapshot`] に記載したスキーマと partition spec の不整合には、次の場合を含む。
+///
+/// - 指定した ID の範囲、個数、重複の条件を満たさない
+/// - 時間 transform のソースがパーティション用カラムではない、値 transform のソースが
+///   対応する型のユーザーカラムではない、または結果型や bucket 数が不正である
+/// - 再利用する manifest の spec が履歴にない、またはその partition field ID が変わった
+/// - 保持する版と比べて既存カラムの名前、型、NULL の許容、並び、ID が変わった、
+///   またはパーティション用カラムの ID が変わった
+/// - 直前の親を保持する場合、その親から新たに追加したカラムの ID が親の最大 ID 以下である
+/// - 保持する版のスキーマ ID が 0 以上の `i32` に収まらない、または現在と保持する版を
+///   通じて同じスキーマ ID が異なる論理定義を指す
+pub fn build_snapshot_with_ids(
     input: &SnapshotInput<'_>,
     schema_id: Option<i32>,
+    partition_field_ids: Option<&[i32]>,
 ) -> Result<SnapshotArtifacts, String> {
     validate_input(input)?;
-    // partition spec の履歴は、フィールド数、時間 transform の数、同一 spec 内の
-    // (source-id, transform) の重複を、metadata.json を組み立てる前に確かめる
-    schema::validate_partition_layouts(input.partitions)?;
+    schema::validate_partition_layouts(input.partitions, input.schema)?;
     let table_path = format!("{}/tables/{}", input.store_path, input.table);
     let metadata_path = format!("{table_path}/metadata/v{}.metadata.json", input.version);
     let manifest_list_path = format!(
@@ -317,7 +375,43 @@ pub fn build_snapshot_with_schema_id(
 
     // partition field ID はテーブル全体で一意でなければならず、同じフィールド (source-id と
     // transform の組) には履歴を通して同じ ID を使う
-    let partition_field_ids = schema::partition_field_ids(input.partitions);
+    let partition_field_ids = if let Some(field_ids) = partition_field_ids {
+        if input.partitions.len() != 1 {
+            return Err(String::from(
+                "iceberg partition field ids are supported only for a single partition spec",
+            ));
+        }
+        schema::partition_field_ids_explicit(input.partitions, alloc::vec![field_ids.to_vec()])?
+    } else {
+        schema::partition_field_ids(input.partitions)
+    };
+    // 同じ spec ID のまま ID を変更すると、再利用する manifest の Avro 定義や、
+    // 保持するスナップショットが参照する manifest の定義が新しい metadata と食い違う。
+    // Append に限らず、Replace や Delete でも既存 spec の ID は変えてはならない。
+    for entry in input.previous_manifests {
+        let spec_id = entry.partition_spec_id;
+        let actual = usize::try_from(spec_id)
+            .ok()
+            .and_then(|id| partition_field_ids.per_spec().get(id))
+            .ok_or_else(|| {
+                format!("previous iceberg manifest spec is not in the history: spec-id={spec_id}")
+            })?;
+        if actual != entry.partition_field_ids {
+            return Err(format!(
+                "iceberg partition field ids do not match previous manifest: spec-id={spec_id}, expected={:?}, actual={actual:?}",
+                entry.partition_field_ids
+            ));
+        }
+        if !entry.partition_summaries.is_empty()
+            && entry.partition_summaries.len() != entry.partition_field_ids.len()
+        {
+            return Err(format!(
+                "iceberg partition summaries do not match previous manifest: spec-id={spec_id}, expected={}, actual={}",
+                entry.partition_field_ids.len(),
+                entry.partition_summaries.len()
+            ));
+        }
+    }
     let default_spec_id = usize::try_from(input.default_spec_id)
         .map_err(|_| String::from("invalid iceberg default partition spec id"))?;
     input
@@ -486,26 +580,23 @@ pub fn build_snapshot_with_schema_id(
         Operation::Replace => {}
     }
 
-    let schema_id = schema_id.unwrap_or_else(|| schema::schema_id(input.fields));
+    let schema_id = schema_id.unwrap_or_else(|| schema::schema_id(input.schema.fields()));
     if schema_id < 0 {
         return Err(format!("invalid iceberg schema id: schema-id={schema_id}"));
     }
-    let schema = schema::schema_json_with_id(input.fields, schema_id);
-    // 保持するスナップショットが使ったスキーマも、読めるように metadata へ残す
-    let mut history_schemas: Vec<String> = Vec::new();
-    for entry in input.history {
-        if !entry.schema_fields.is_empty() {
-            let text = schema::schema_json(&entry.schema_fields);
-            if !history_schemas.iter().any(|existing| existing == &text) {
-                history_schemas.push(text);
-            }
-        }
-    }
-    let partition_specs = schema::partition_specs_json(input.partitions);
+    let schema = schema::schema_json_with_ids(input.schema, schema_id);
+    let history_schemas = history_schemas(
+        input.history,
+        input.parent_snapshot_id,
+        input.schema,
+        schema_id,
+    )?;
+    let partition_specs =
+        schema::partition_specs_json_with_field_ids(input.partitions, &partition_field_ids);
     let last_partition_id = partition_field_ids
         .last()
         .ok_or("iceberg partition spec history is empty")?;
-    let name_mapping = schema::name_mapping_json(input.fields);
+    let name_mapping = schema::name_mapping_json_with_ids(input.schema);
 
     // 新しい manifest を spec ごとに書く。データファイルが 1 つも無い場合でも、最新の版が
     // 参照する manifest を 1 つは持つように、現在の spec の空の manifest を書く
@@ -795,6 +886,10 @@ pub fn build_snapshot_with_schema_id(
         .map(|entry| ManifestListEntryOwned {
             content: entry.content,
             partition_spec_id: entry.partition_spec_id,
+            partition_field_ids: partition_field_ids
+                .of(usize::try_from(entry.partition_spec_id)
+                    .expect("never fails: validated partition spec id"))
+                .to_vec(),
             manifest_path: String::from(entry.manifest_path),
             manifest_length: entry.manifest_length,
             sequence_number: entry.sequence_number,
@@ -830,7 +925,7 @@ pub fn build_snapshot_with_schema_id(
             added_rows: next_row_id - input.next_row_id,
             next_row_id,
             manifest_list_path: &manifest_list_path,
-            last_column_id: schema::PARTITION_COLUMN_ID as usize,
+            last_column_id: input.schema.last_column_id(),
             schema_id,
             operation: input.operation.as_str(),
             history_schemas: &history_schemas,
@@ -895,6 +990,55 @@ fn validate_input(input: &SnapshotInput<'_>) -> Result<(), String> {
         return Err(String::from("invalid iceberg snapshot input"));
     }
     Ok(())
+}
+
+/// 過去のスキーマはハッシュで ID を再計算せず、スナップショットが参照する ID のまま残す。
+/// 追記のみのテーブルではどの過去のスキーマも現行の先頭部分と一致するので、同じ schema ID が
+/// 同じカラム数を表すこともここで確かめられる。
+fn history_schemas(
+    history: &[SnapshotHistoryEntry],
+    parent_snapshot_id: Option<i64>,
+    current: &ResolvedSchema,
+    schema_id: i32,
+) -> Result<Vec<String>, String> {
+    let mut schemas = Vec::new();
+    let fields = current.fields();
+    let mut lengths = BTreeMap::from([(schema_id, fields.len())]);
+    for entry in history {
+        let previous = entry.schema.fields();
+        let maximum = entry.schema.last_column_id();
+        if entry.schema.partition_column_id() != current.partition_column_id()
+            || !schema::is_append_only(previous, fields)
+            || previous
+                .iter()
+                .zip(fields)
+                .any(|(old, new)| old.field_id() != new.field_id())
+            // 旧採番では合成列の ID より小さい列も追加できた。保存済みの列には新しい
+            // 採番規則を遡及せず、直前の親を基準に今回追加した列だけを検証する。
+            || (Some(entry.snapshot_id) == parent_snapshot_id && fields[previous.len()..]
+                .iter()
+                .any(|new| new.field_id() <= maximum))
+        {
+            return Err(format!(
+                "iceberg schema does not match the retained snapshot: snapshot-id={}",
+                entry.snapshot_id
+            ));
+        }
+        let id = i32::try_from(entry.schema_id)
+            .ok()
+            .filter(|id| *id >= 0)
+            .ok_or_else(|| format!("invalid iceberg schema id: schema-id={}", entry.schema_id))?;
+        if let Some(length) = lengths.insert(id, previous.len()) {
+            if length != previous.len() {
+                return Err(format!(
+                    "iceberg schema id is reused by a different schema: schema-id={id}"
+                ));
+            }
+            continue;
+        }
+        schemas.push(schema::schema_json_with_ids(&entry.schema, id));
+    }
+    Ok(schemas)
 }
 
 /// パスから求めた、データファイルのパーティションの値。
@@ -1226,7 +1370,7 @@ mod tests {
             parent_snapshot_id: None,
             version: 1,
             timestamp_ms: 1_700_000_000_000,
-            fields: &fields(),
+            schema: &crate::iceberg::schema::test_schema(&fields()),
             operation: Operation::Append,
             partitions: &[crate::iceberg::schema::PartitionLayout::time(
                 crate::iceberg::schema::PartitionTransform::Hour,
@@ -1346,7 +1490,7 @@ mod tests {
             parent_snapshot_id: Some(100),
             version: 2,
             timestamp_ms: 1_700_000_000_001,
-            fields: &fields(),
+            schema: &crate::iceberg::schema::test_schema(&fields()),
             operation: Operation::Delete,
             partitions: &[crate::iceberg::schema::PartitionLayout::time(
                 crate::iceberg::schema::PartitionTransform::Hour,
@@ -1424,7 +1568,7 @@ mod tests {
             parent_snapshot_id: Some(100),
             version: 2,
             timestamp_ms: 1_700_000_000_001,
-            fields: &fields(),
+            schema: &crate::iceberg::schema::test_schema(&fields()),
             operation: Operation::Delete,
             partitions: &[crate::iceberg::schema::PartitionLayout::time(
                 crate::iceberg::schema::PartitionTransform::Hour,
@@ -1460,7 +1604,7 @@ mod tests {
             parent_snapshot_id: None,
             version: 1,
             timestamp_ms: 1_700_000_000_000,
-            fields: &fields(),
+            schema: &crate::iceberg::schema::test_schema(&fields()),
             operation: Operation::Append,
             partitions: &[crate::iceberg::schema::PartitionLayout::time(
                 crate::iceberg::schema::PartitionTransform::Hour,
@@ -1505,7 +1649,7 @@ mod tests {
             parent_snapshot_id: None,
             version: 1,
             timestamp_ms: 1_700_000_000_000,
-            fields: &fields(),
+            schema: &crate::iceberg::schema::test_schema(&fields()),
             operation: Operation::Append,
             partitions: &[crate::iceberg::schema::PartitionLayout::time(
                 crate::iceberg::schema::PartitionTransform::Hour,
@@ -1548,7 +1692,7 @@ mod tests {
             parent_snapshot_id: Some(100),
             version: 2,
             timestamp_ms: 1_700_000_000_001,
-            fields: &fields(),
+            schema: &crate::iceberg::schema::test_schema(&fields()),
             operation: Operation::Append,
             partitions: &[crate::iceberg::schema::PartitionLayout::time(
                 crate::iceberg::schema::PartitionTransform::Hour,
@@ -1594,7 +1738,7 @@ mod tests {
             parent_snapshot_id: Some(100),
             version: 2,
             timestamp_ms: 1_700_000_000_001,
-            fields: &fields(),
+            schema: &crate::iceberg::schema::test_schema(&fields()),
             operation: Operation::Replace,
             partitions: &[crate::iceberg::schema::PartitionLayout::time(
                 crate::iceberg::schema::PartitionTransform::Hour,
@@ -1663,7 +1807,7 @@ mod tests {
             parent_snapshot_id: Some(100),
             version: 2,
             timestamp_ms: 1_700_000_000_001,
-            fields: &fields(),
+            schema: &crate::iceberg::schema::test_schema(&fields()),
             operation: Operation::Replace,
             partitions: &[crate::iceberg::schema::PartitionLayout::time(
                 crate::iceberg::schema::PartitionTransform::Hour,
@@ -1745,7 +1889,7 @@ mod tests {
             parent_snapshot_id: Some(100),
             version: 2,
             timestamp_ms: 1_700_000_000_001,
-            fields: &fields(),
+            schema: &crate::iceberg::schema::test_schema(&fields()),
             operation: Operation::Delete,
             partitions: &[crate::iceberg::schema::PartitionLayout::time(
                 crate::iceberg::schema::PartitionTransform::Hour,
@@ -1834,11 +1978,14 @@ mod lineage_rewrite_tests {
             parent_snapshot_id: Some(1),
             version: 2,
             timestamp_ms: 1_700_000_000_002,
-            fields: &fields(),
+            schema: &crate::iceberg::schema::test_schema(&fields()),
             operation: Operation::Replace,
-            partitions: &[crate::iceberg::schema::PartitionLayout::time(
-                crate::iceberg::schema::PartitionTransform::Hour,
-            )],
+            partitions: &[
+                crate::iceberg::schema::PartitionLayout::time_with_source_id(
+                    crate::iceberg::schema::PartitionTransform::Hour,
+                    2,
+                ),
+            ],
             default_spec_id: 0,
             next_row_id: 2,
             files: &files,
@@ -1891,7 +2038,7 @@ mod deletion_snapshot_tests {
     use super::tests::{first_bounds, first_contains_null};
     use super::{
         DeleteFileInput, FileOrigin, Operation, SnapshotArtifacts, SnapshotFile, SnapshotInput,
-        build_snapshot, build_snapshot_with_schema_id,
+        build_snapshot, build_snapshot_with_ids,
     };
     use crate::iceberg::manifest::PartitionValueKind;
     use crate::parquet::schema::{DataType, Field};
@@ -1959,11 +2106,14 @@ mod deletion_snapshot_tests {
             parent_snapshot_id: Some(1),
             version: 2,
             timestamp_ms: 1_700_000_000_002,
-            fields: &fields(),
+            schema: &crate::iceberg::schema::test_schema(&fields()),
             operation: Operation::Delete,
-            partitions: &[crate::iceberg::schema::PartitionLayout::time(
-                crate::iceberg::schema::PartitionTransform::Hour,
-            )],
+            partitions: &[
+                crate::iceberg::schema::PartitionLayout::time_with_source_id(
+                    crate::iceberg::schema::PartitionTransform::Hour,
+                    2,
+                ),
+            ],
             default_spec_id: 0,
             next_row_id: 2,
             files: &files,
@@ -2015,7 +2165,7 @@ mod deletion_snapshot_tests {
             parent_snapshot_id: None,
             version: 1,
             timestamp_ms: 1_700_000_000_000,
-            fields: &fields,
+            schema: &crate::iceberg::schema::test_schema(&fields),
             operation: Operation::Append,
             partitions: &[crate::iceberg::schema::PartitionLayout::identity(2)],
             default_spec_id: 0,
@@ -2125,7 +2275,7 @@ mod deletion_snapshot_tests {
             parent_snapshot_id: None,
             version: 1,
             timestamp_ms: 1_700_000_000_000,
-            fields: &fields,
+            schema: &crate::iceberg::schema::test_schema(&fields),
             operation: Operation::Append,
             partitions: &[partition],
             default_spec_id: 0,
@@ -2264,7 +2414,7 @@ mod deletion_snapshot_tests {
             parent_snapshot_id: None,
             version: 1,
             timestamp_ms: 1_700_000_000_000,
-            fields: &fields,
+            schema: &crate::iceberg::schema::test_schema(&fields),
             operation: Operation::Append,
             partitions: &[crate::iceberg::schema::PartitionLayout::string_identity(2)],
             default_spec_id: 0,
@@ -2329,7 +2479,7 @@ mod deletion_snapshot_tests {
             parent_snapshot_id: None,
             version: 1,
             timestamp_ms: 1_700_000_000_000,
-            fields: &fields,
+            schema: &crate::iceberg::schema::test_schema(&fields),
             operation: Operation::Append,
             partitions: &[crate::iceberg::schema::PartitionLayout::string_identity(2)],
             default_spec_id: 0,
@@ -2363,10 +2513,10 @@ mod deletion_snapshot_tests {
             parent_snapshot_id: None,
             version: 1,
             timestamp_ms: 1_700_000_000_000,
-            fields: &[
+            schema: &crate::iceberg::schema::test_schema(&[
                 Field::new("id", DataType::Int32),
                 Field::new("kind", DataType::Int64),
-            ],
+            ]),
             operation: Operation::Append,
             partitions: &[crate::iceberg::schema::PartitionLayout::identity(2)],
             default_spec_id: 0,
@@ -2407,7 +2557,7 @@ mod deletion_snapshot_tests {
             parent_snapshot_id: None,
             version: 1,
             timestamp_ms: 1_700_000_000_000,
-            fields: &fields,
+            schema: &crate::iceberg::schema::test_schema(&fields),
             operation: Operation::Append,
             partitions: &[crate::iceberg::schema::PartitionLayout::bucket(2, 16)],
             default_spec_id: 0,
@@ -2461,7 +2611,7 @@ mod deletion_snapshot_tests {
             parent_snapshot_id: None,
             version: 1,
             timestamp_ms: 1_700_000_000_000,
-            fields: &fields,
+            schema: &crate::iceberg::schema::test_schema(&fields),
             operation: Operation::Append,
             partitions: &[crate::iceberg::schema::PartitionLayout::void(2)],
             default_spec_id: 0,
@@ -2520,7 +2670,7 @@ mod deletion_snapshot_tests {
             parent_snapshot_id: None,
             version: 1,
             timestamp_ms: 1_700_000_000_000,
-            fields: &fields,
+            schema: &crate::iceberg::schema::test_schema(&fields),
             operation: Operation::Append,
             partitions: &[crate::iceberg::schema::PartitionLayout::identity(2)],
             default_spec_id: 0,
@@ -2576,7 +2726,7 @@ mod deletion_snapshot_tests {
             parent_snapshot_id: None,
             version: 1,
             timestamp_ms: 1_700_000_000_000,
-            fields: &fields,
+            schema: &crate::iceberg::schema::test_schema(&fields),
             operation: Operation::Append,
             partitions: &[crate::iceberg::schema::PartitionLayout::bucket(2, 16)],
             default_spec_id: 0,
@@ -2624,7 +2774,7 @@ mod deletion_snapshot_tests {
             parent_snapshot_id: None,
             version: 1,
             timestamp_ms: 1_700_000_000_000,
-            fields: &fields,
+            schema: &crate::iceberg::schema::test_schema(&fields),
             operation: Operation::Append,
             partitions: &[crate::iceberg::schema::PartitionLayout::identity(2)],
             default_spec_id: 0,
@@ -2679,7 +2829,7 @@ mod deletion_snapshot_tests {
             parent_snapshot_id: None,
             version: 1,
             timestamp_ms: 1_700_000_000_000,
-            fields: &fields,
+            schema: &crate::iceberg::schema::test_schema(&fields),
             operation: Operation::Append,
             partitions: &[hourly, by_label],
             default_spec_id: 1,
@@ -2841,7 +2991,7 @@ mod deletion_snapshot_tests {
             parent_snapshot_id: None,
             version: 1,
             timestamp_ms: 1_700_000_000_000,
-            fields: &fields,
+            schema: &crate::iceberg::schema::test_schema(&fields),
             operation: Operation::Append,
             partitions: &[hourly.clone(), by_label, hourly],
             default_spec_id: 2,
@@ -2966,7 +3116,7 @@ mod deletion_snapshot_tests {
             parent_snapshot_id: None,
             version: 2,
             timestamp_ms: 1_700_000_000_000,
-            fields: &fields,
+            schema: &crate::iceberg::schema::test_schema(&fields),
             operation: Operation::Delete,
             partitions: &[hourly, by_label],
             default_spec_id: 1,
@@ -3059,7 +3209,7 @@ mod deletion_snapshot_tests {
             parent_snapshot_id: Some(1),
             version: 2,
             timestamp_ms: 1_700_000_001_000,
-            fields: &fields,
+            schema: &crate::iceberg::schema::test_schema(&fields),
             operation: Operation::Delete,
             partitions: &[hourly, by_label],
             default_spec_id: 1,
@@ -3139,12 +3289,12 @@ mod deletion_snapshot_tests {
         assert_eq!((source_id, transform.as_str(), name.as_str()), expected);
     }
 
-    /// 空のファイル一覧と、指定した partition spec の履歴で、最初のスナップショットを
-    /// 組み立てようとする。入力の検証だけを確かめるために使う。
-    fn build_with_partitions(
-        partitions: &[crate::iceberg::schema::PartitionLayout],
-    ) -> Result<SnapshotArtifacts, String> {
-        build_snapshot(&SnapshotInput {
+    /// データファイルの有無にかかわらず、書き出すスキーマと spec を検証するための入力。
+    fn empty_snapshot<'a>(
+        schema: &'a crate::iceberg::schema::ResolvedSchema,
+        partitions: &'a [crate::iceberg::schema::PartitionLayout],
+    ) -> SnapshotInput<'a> {
+        SnapshotInput {
             store_path: "opfs://ake",
             table: "events",
             table_uuid: "00000000-0000-4000-8000-000000000000",
@@ -3152,7 +3302,7 @@ mod deletion_snapshot_tests {
             parent_snapshot_id: None,
             version: 1,
             timestamp_ms: 1_700_000_000_000,
-            fields: &fields(),
+            schema,
             operation: Operation::Append,
             partitions,
             default_spec_id: 0,
@@ -3165,7 +3315,289 @@ mod deletion_snapshot_tests {
             previous_manifests: &[],
             properties: &[],
             sync_markers: [[0x33_u8; 16]; 2],
-        })
+        }
+    }
+
+    fn build_with_partitions(
+        partitions: &[crate::iceberg::schema::PartitionLayout],
+    ) -> Result<SnapshotArtifacts, String> {
+        build_snapshot(&empty_snapshot(
+            &crate::iceberg::schema::test_schema(&fields()),
+            partitions,
+        ))
+    }
+
+    /// Rust で直接組み立てた spec も、実際のソース型と transform の結果型に一致しなければならない。
+    #[test]
+    fn build_snapshot_rejects_invalid_partition_types_and_bucket_counts() {
+        use crate::iceberg::schema::{
+            MAX_TRANSFORM_PARAMETER, PartitionField, PartitionLayout, PartitionTransform,
+            test_schema,
+        };
+
+        let schema = test_schema(&[
+            Field::new("id", DataType::Int32),
+            Field::new("kind", DataType::String),
+        ]);
+        for layout in [
+            PartitionLayout::identity(1),
+            PartitionLayout::bucket(2, 16),
+            PartitionLayout::void(2),
+        ] {
+            let error = build_snapshot(&empty_snapshot(&schema, &[layout]))
+                .expect_err("対応していない型をソースにできない");
+            assert!(error.contains("source type"), "実際のエラー: {error}");
+        }
+        // ソースの ID と transform が正しくても、宣言した型が違うと manifest と spec が矛盾する。
+        for layout in [
+            PartitionLayout::string_identity(1),
+            PartitionLayout::new(vec![PartitionField {
+                value_kind: PartitionValueKind::Long,
+                ..PartitionField::time_with_source_id(PartitionTransform::Hour, 2)
+            }]),
+        ] {
+            let error = build_with_partitions(&[layout]).expect_err("結果型の不一致は拒否する");
+            assert!(error.contains("value kind"), "実際のエラー: {error}");
+        }
+        for count in [0, MAX_TRANSFORM_PARAMETER + 1] {
+            let error = build_with_partitions(&[PartitionLayout::bucket(1, count)])
+                .expect_err("文字列からの変換を経由しない不正な bucket 数も拒否する");
+            assert!(error.contains("bucket"), "実際のエラー: {error}");
+        }
+    }
+
+    /// 明示する partition field ID は単一 spec にだけ指定でき、各フィールドに固有の正数を使う。
+    #[test]
+    fn build_snapshot_with_ids_rejects_invalid_partition_field_ids() {
+        use crate::iceberg::schema::{
+            PartitionField, PartitionLayout, PartitionTransform, test_schema,
+        };
+
+        let schema = test_schema(&fields());
+        let partitions = [
+            PartitionLayout::new(vec![
+                PartitionField::time_with_source_id(PartitionTransform::Hour, 2),
+                PartitionField::identity(1),
+            ]),
+            PartitionLayout::identity(1),
+        ];
+        let input = empty_snapshot(&schema, &partitions[..1]);
+        for (ids, reason) in [
+            ([1005, 0], "id=0"),
+            ([1005, -1], "id=-1"),
+            ([1005, 1005], "not unique"),
+        ] {
+            let error = build_snapshot_with_ids(&input, None, Some(&ids))
+                .expect_err("不正な partition field ID は拒否する");
+            assert!(error.contains(reason), "実際のエラー: {error}");
+        }
+        let error = build_snapshot_with_ids(
+            &empty_snapshot(&schema, &partitions),
+            None,
+            Some(&[1005, 1006]),
+        )
+        .expect_err("複数の spec への明示指定は拒否する");
+        assert!(
+            error.contains("single partition spec"),
+            "実際のエラー: {error}"
+        );
+    }
+
+    /// 同一 spec に異なる field ID の manifest を混ぜない。省略して自動採番に戻す場合も拒否する。
+    #[test]
+    fn build_snapshot_checks_partition_field_ids_of_reused_manifests() {
+        use crate::iceberg::schema::{PartitionLayout, PartitionTransform, test_schema};
+
+        let schema = test_schema(&fields());
+        let partitions = [PartitionLayout::time_with_source_id(
+            PartitionTransform::Hour,
+            2,
+        )];
+        let input = empty_snapshot(&schema, &partitions);
+        let first = build_snapshot_with_ids(&input, None, Some(&[1005]))
+            .expect("初版は任意の正の ID を指定できる");
+        let previous = super::PreviousManifestEntry::from(&first.manifest_entries[0]);
+        let second = SnapshotInput {
+            snapshot_id: 101,
+            parent_snapshot_id: Some(100),
+            version: 2,
+            previous_manifests: &[previous],
+            ..input
+        };
+        for ids in [None, Some([1006].as_slice())] {
+            let error = build_snapshot_with_ids(&second, None, ids)
+                .expect_err("既存の partition field ID を変更してはならない");
+            assert!(
+                error.contains("partition field ids"),
+                "実際のエラー: {error}"
+            );
+        }
+        // Replace と Delete では前の manifest を再利用しなくても、保持するスナップショットが
+        // 新しい metadata の spec 定義を参照するため、既存 spec の ID を変更してはならない。
+        for operation in [Operation::Replace, Operation::Delete] {
+            let changed = SnapshotInput {
+                operation,
+                ..second
+            };
+            let error = build_snapshot_with_ids(&changed, None, Some(&[1006]))
+                .expect_err("既存 spec の ID を変更してはならない");
+            assert!(
+                error.contains("partition field ids"),
+                "operation={operation:?}, 実際のエラー: {error}"
+            );
+        }
+        let next = build_snapshot_with_ids(&second, None, Some(&[1005]))
+            .expect("同じ ID なら古い manifest を再利用できる");
+        assert_eq!(next.manifest_entries.len(), 2);
+        for entry in &next.manifest_entries {
+            assert_eq!(entry.partition_field_ids, [1005]);
+        }
+        // 参照先の spec がない場合、現在の spec に読み替えずエラーにする。
+        for spec_id in [-1, 1] {
+            let invalid = super::PreviousManifestEntry {
+                partition_spec_id: spec_id,
+                ..super::PreviousManifestEntry::from(&first.manifest_entries[0])
+            };
+            let error = build_snapshot_with_ids(
+                &SnapshotInput {
+                    previous_manifests: &[invalid],
+                    ..second
+                },
+                None,
+                Some(&[1005]),
+            )
+            .expect_err("履歴にない spec は使用できない");
+            assert!(
+                error.contains("not in the history"),
+                "実際のエラー: {error}"
+            );
+        }
+        // 削除 manifest も保持スナップショットから参照されるため、データ manifest と同じく
+        // 履歴に無い spec や field ID の変更を拒否する。
+        let delete_manifest = super::PreviousManifestEntry {
+            content: 1,
+            partition_spec_id: 1,
+            ..super::PreviousManifestEntry::from(&first.manifest_entries[0])
+        };
+        let error = build_snapshot_with_ids(
+            &SnapshotInput {
+                previous_manifests: &[delete_manifest],
+                ..second
+            },
+            None,
+            Some(&[1005]),
+        )
+        .expect_err("削除 manifest の spec も検証する");
+        assert!(
+            error.contains("not in the history"),
+            "実際のエラー: {error}"
+        );
+        // partition の要約の数が spec のフィールド数と合わない manifest も再利用しない。
+        let base = super::PreviousManifestEntry::from(&first.manifest_entries[0]);
+        let mut summaries = base.partition_summaries;
+        summaries.push(crate::iceberg::manifest::PartitionFieldSummary::new(
+            false, None,
+        ));
+        let invalid_summary = super::PreviousManifestEntry {
+            partition_summaries: summaries,
+            ..base
+        };
+        let error = build_snapshot_with_ids(
+            &SnapshotInput {
+                previous_manifests: &[invalid_summary],
+                ..second
+            },
+            None,
+            Some(&[1005]),
+        )
+        .expect_err("要約の数が合わない manifest は再利用できない");
+        assert!(
+            error.contains("partition summaries"),
+            "実際のエラー: {error}"
+        );
+    }
+
+    /// 旧版は合成列に 1000000 を固定し、追加列はユーザー列だけの連番で採番していた。
+    /// その 2 世代を保持したまま新しい規則で続けても、保存済みの列は採番し直さない。
+    #[test]
+    fn build_snapshot_keeps_legacy_field_ids_in_retained_history() {
+        use crate::iceberg::metadata::{read_history, read_previous};
+        use crate::iceberg::schema::{PartitionLayout, PartitionTransform, resolve_field_ids};
+        use crate::parquet::schema::Schema;
+
+        let fields = [
+            Field::new("id", DataType::Int64).with_field_id(1),
+            Field::nullable("kind", DataType::String).with_field_id(2),
+            Field::nullable("extra", DataType::String).with_field_id(1_000_001),
+        ];
+        let schema = |count| {
+            resolve_field_ids(
+                Schema::new(fields[..count].to_vec()).expect("スキーマは正しい"),
+                Some(1_000_000),
+                None,
+            )
+            .expect("指定した ID を保つ")
+        };
+        let partitions = [PartitionLayout::time_with_source_id(
+            PartitionTransform::Hour,
+            1_000_000,
+        )];
+        let mut history = Vec::new();
+        let mut logs = Vec::new();
+        // 出力時の新規採番の検証を経由せず、旧採番で書き出された 2 版を復元する。
+        for (version, count) in [(1, 1), (2, 2)] {
+            let artifacts = build_snapshot(&SnapshotInput {
+                snapshot_id: version,
+                version,
+                parent_snapshot_id: (version == 2).then_some(1),
+                ..empty_snapshot(&schema(count), &partitions)
+            })
+            .expect("旧採番のスナップショットを組み立てられる");
+            let (entry, log) = read_history(
+                core::str::from_utf8(&artifacts.metadata).expect("metadata は UTF-8 である"),
+                &artifacts.manifest_list_path,
+                &artifacts.metadata_path,
+            )
+            .expect("旧採番の履歴を読める");
+            history.push(entry);
+            logs.push(log);
+        }
+        // 親の失効後も、古い版に無い列をすべて新規追加とみなしてはならない。
+        for retained in [1, 2] {
+            for count in [2, 3] {
+                let current = schema(count);
+                let next = build_snapshot(&SnapshotInput {
+                    snapshot_id: 3,
+                    parent_snapshot_id: Some(2),
+                    version: 3,
+                    history: &history[..retained],
+                    metadata_log: &logs[..retained],
+                    ..empty_snapshot(&current, &partitions)
+                })
+                .expect("旧採番の履歴に続けて追記できる");
+                let stored = read_previous(
+                    core::str::from_utf8(&next.metadata).expect("metadata は UTF-8 である"),
+                )
+                .expect("追記したスキーマを復元できる");
+                assert_eq!(stored.schema, current);
+            }
+        }
+    }
+
+    /// spec の source-id を採番に流用しない。時間 transform は合成列の ID、値 transform は
+    /// 実際に存在するユーザー列の ID でなければならない。
+    #[test]
+    fn build_snapshot_rejects_a_mismatched_source_id() {
+        use crate::iceberg::schema::{PartitionLayout, PartitionTransform};
+
+        let layout = PartitionLayout::time_with_source_id(PartitionTransform::Hour, 100);
+        let error = build_with_partitions(&[layout]).expect_err("合成列の ID は 2 である");
+        assert!(error.contains("partition column"), "実際のエラー: {error}");
+        for id in [0, 2, 100] {
+            let error = build_with_partitions(&[PartitionLayout::identity(id)])
+                .expect_err("ユーザー列の ID ではない");
+            assert!(error.contains("source-id"), "実際のエラー: {error}");
+        }
     }
 
     /// 同じ (source-id, transform) を 2 回持つ spec は、field ID と Avro のフィールド名が
@@ -3227,7 +3659,7 @@ mod deletion_snapshot_tests {
 
     /// 指定したスキーマ ID を、スナップショットの metadata に書く。
     #[test]
-    fn build_snapshot_with_schema_id_uses_the_requested_id() {
+    fn build_snapshot_with_ids_uses_the_requested_schema_id() {
         let sync = [[0x44_u8; 16]; 2];
         let files = [file("tables/events/p/0/000000.parquet", 2, None, false)];
         let input = SnapshotInput {
@@ -3238,11 +3670,14 @@ mod deletion_snapshot_tests {
             parent_snapshot_id: None,
             version: 1,
             timestamp_ms: 1_700_000_000_000,
-            fields: &fields(),
+            schema: &crate::iceberg::schema::test_schema(&fields()),
             operation: Operation::Append,
-            partitions: &[crate::iceberg::schema::PartitionLayout::time(
-                crate::iceberg::schema::PartitionTransform::Hour,
-            )],
+            partitions: &[
+                crate::iceberg::schema::PartitionLayout::time_with_source_id(
+                    crate::iceberg::schema::PartitionTransform::Hour,
+                    2,
+                ),
+            ],
             default_spec_id: 0,
             next_row_id: 0,
             files: &files,
@@ -3254,7 +3689,7 @@ mod deletion_snapshot_tests {
             properties: &[],
             sync_markers: sync,
         };
-        let artifacts = build_snapshot_with_schema_id(&input, Some(7))
+        let artifacts = build_snapshot_with_ids(&input, Some(7), None)
             .expect("指定したスキーマ ID でスナップショットを作れる");
         let json = ::nojson::RawJson::parse(
             core::str::from_utf8(&artifacts.metadata).expect("metadata は UTF-8 である"),
@@ -3270,11 +3705,94 @@ mod deletion_snapshot_tests {
             .expect("整数である");
         assert_eq!(schema_id, 7, "指定したスキーマ ID が metadata に書かれる");
 
-        let error = build_snapshot_with_schema_id(&input, Some(-1))
+        let error = build_snapshot_with_ids(&input, Some(-1), None)
             .expect_err("負のスキーマ ID は拒否する");
         assert!(
             error.contains("schema-id=-1"),
             "スキーマ ID の検証エラーになっていない: error={error}"
         );
+    }
+
+    /// 単独では正しいスキーマでも、保持するスナップショットの ID と矛盾すれば拒否する。
+    #[test]
+    fn build_snapshot_rejects_id_changes_against_retained_history() {
+        use crate::iceberg::metadata::read_history;
+        use crate::iceberg::schema::{PartitionLayout, PartitionTransform, resolve_field_ids};
+        use crate::parquet::schema::Schema;
+
+        let schema = |id, partition, added: Option<i32>| {
+            let mut fields = vec![Field::new("id", DataType::Int64).with_field_id(id)];
+            if let Some(added) = added {
+                fields.push(Field::nullable("label", DataType::String).with_field_id(added));
+            }
+            resolve_field_ids(
+                Schema::new(fields).expect("スキーマは正しい"),
+                Some(partition),
+                None,
+            )
+            .expect("単独では有効な ID である")
+        };
+        let input = SnapshotInput {
+            store_path: "opfs://ake",
+            table: "events",
+            table_uuid: "00000000-0000-4000-8000-000000000000",
+            snapshot_id: 1,
+            parent_snapshot_id: None,
+            version: 1,
+            timestamp_ms: 100,
+            schema: &schema(10, 30, None),
+            operation: Operation::Append,
+            partitions: &[PartitionLayout::time_with_source_id(
+                PartitionTransform::Hour,
+                30,
+            )],
+            default_spec_id: 0,
+            next_row_id: 0,
+            files: &[],
+            replaced: super::FileTotals::default(),
+            delete_files: &[],
+            history: &[],
+            metadata_log: &[],
+            previous_manifests: &[],
+            properties: &[],
+            sync_markers: [[0x44; 16]; 2],
+        };
+        let first = build_snapshot_with_ids(&input, Some(7), None).expect("最初の版を作成できる");
+        let text = core::str::from_utf8(&first.metadata).expect("metadata は UTF-8 である");
+        let (history, log) = read_history(text, &first.manifest_list_path, &first.metadata_path)
+            .expect("最初の版を履歴として読み込める");
+
+        // 正しい拡張はユーザー列 10、合成列 30、追加列 31、スキーマ ID 8 である。
+        // 一度に 1 つだけ条件を変え、履歴との照合で拒否されたことをエラーで確認する。
+        let mismatch = "iceberg schema does not match the retained snapshot: snapshot-id=1";
+        let reused = "iceberg schema id is reused by a different schema: schema-id=7";
+        for (id, partition, added, schema_id, reason) in [
+            (10, 29, 31, 8, mismatch),
+            (11, 30, 31, 8, mismatch),
+            (10, 30, 20, 8, mismatch),
+            (10, 30, 31, 7, reused),
+        ] {
+            let second = SnapshotInput {
+                snapshot_id: 2,
+                parent_snapshot_id: Some(1),
+                version: 2,
+                timestamp_ms: 200,
+                schema: &schema(id, partition, Some(added)),
+                // 現在の合成列に合わせ、spec の検証ではなく履歴の検証まで進める。
+                partitions: &[PartitionLayout::time_with_source_id(
+                    PartitionTransform::Hour,
+                    partition,
+                )],
+                history: core::slice::from_ref(&history),
+                metadata_log: core::slice::from_ref(&log),
+                ..input
+            };
+            let error = build_snapshot_with_ids(&second, Some(schema_id), None)
+                .expect_err("履歴と整合しない ID は拒否する");
+            assert_eq!(
+                error, reason,
+                "既存列={id} 合成列={partition} 追加列={added}"
+            );
+        }
     }
 }

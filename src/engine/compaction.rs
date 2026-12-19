@@ -112,15 +112,23 @@ pub(super) struct Compaction {
 
 /// 元のセグメントを取り込めなかった理由。
 enum Rejection {
-    /// 元のセグメントを読めない (壊れている、対応していない形である、行数が多すぎる)。
+    /// 元のセグメントを読めない (壊れている、対応していない形である)。
+    ///
+    /// target_schema を指定した書き直しでは使わない。読めない入力はすべて
+    /// [`Rejection::Fatal`] として扱い、書き直し全体を中止する。
     Unreadable,
-    /// 書き直しの途中で、元のセグメントの行を読み切れなかった。
+    /// 書き直しの途中で、元のセグメントの行を読み切れなかった。または通常のコンパクションで、
+    /// 登録済みのテーブルスキーマと入力ファイルのカラム定義が一致しなかった。
     ///
     /// 追加済みの行があるかもしれないため、手前までを公開せずにコンパクション全体を中止する。
+    /// 対象の入力は以後のコンパクションから外し、次の呼び出しで残りの組へ進めるようにする。
     Partial,
     /// 元のセグメントのスキーマが、それまでに読んだものと違う。
     SchemaMismatch,
     /// 書き直しを続けられない。
+    ///
+    /// target_schema を指定した書き直しでは、読めない入力もここに含める。呼び出し側は
+    /// 全入力を置き換えたものとして入力を退役させるため、途中までの出力を公開できない。
     Fatal,
 }
 
@@ -256,7 +264,14 @@ impl Engine {
 
     /// 指定したセグメントを、指定したスキーマで書き直す
     ///
-    /// スキーマは末尾へのカラム追加でなければならない。追加したカラムは NULL で埋める。
+    /// スキーマは現在と同じか、末尾へのカラム追加でなければならない。既存の field ID は
+    /// 省略しても引き継ぐ。追加するカラムの採番と既存の VARIANT の切り出し定義の制約は
+    /// [`Engine::alter_table`] と同じである。入力にないカラムは、型の合う `defaults` の値か、
+    /// NULL を許容する場合は NULL で埋める。VARIANT は NULL で補えない。
+    /// 入力ごとに、ユーザーのカラムが field ID と VARIANT の切り出し定義も含めて出力の
+    /// 先頭から順に一致し、パーティション用カラムも一致することを確かめる。一致しない場合や
+    /// 値を補えない場合、入力が読めない場合は、途中までの出力を公開せずに書き直し全体を
+    /// 中断し [`Notification::CompactionFailed`] を通知する。
     /// 元のセグメントは、カタログが新しいスナップショットを公開するまで一覧に残す。
     ///
     /// `lineage` を渡した場合は、入力を書き直すときに先頭の行 ID とデータ sequence number を
@@ -264,8 +279,13 @@ impl Engine {
     /// まだカタログへ公開していないセグメントは、行 ID を持たないため省略する。その場合の
     /// 行 ID は、metadata.json を組み立てるときに新しいファイルとして割り当てる。
     ///
-    /// 書き直しを始めた場合は `true` を返す。対象のセグメントがない場合と、すでに
+    /// 書き直しを始めた場合はテーブルのスキーマを更新し、`true` を返す。`paths` が空、
+    /// 重複する、未確定のパスを含む、複数のパーティションにまたがる、またはすでに
     /// コンパクションが進行中の場合は、何もせずに `false` を返す。
+    ///
+    /// `false` を返す条件を調べる前に、起動状態、テーブル、スキーマを検証する。この検証の
+    /// エラーは [`Engine::alter_table`] と同じである。セグメントを 1 つだけ書き直すときに
+    /// 出力の連番を確保できなければ [`Error::SequenceExhausted`] を返す。
     pub fn rewrite_segments_with_schema(
         &mut self,
         table: TableId,
@@ -278,30 +298,7 @@ impl Engine {
         let index = self
             .table_index(table)
             .ok_or(Error::UnknownTable { table })?;
-        let extends = {
-            let current = &self.tables[index].schema;
-            current.fields().len() <= schema.fields().len()
-                && current
-                    .fields()
-                    .iter()
-                    .zip(schema.fields())
-                    .all(|(old, new)| old == new)
-        };
-        if !extends {
-            return Err(Error::SchemaChangeNotAppendOnly {
-                name: self.tables[index].name.clone(),
-            });
-        }
-        // 予約カラムを追加できると、出力スキーマが重複して作れなくなる
-        if let Some(field) = schema
-            .fields()
-            .iter()
-            .find(|field| super::is_reserved_column_name(field.name()))
-        {
-            return Err(Error::ReservedColumnName {
-                name: String::from(field.name()),
-            });
-        }
+        let schema = super::normalize_schema(schema, None, Some(&self.tables[index]))?;
         if self.compaction.is_some() || paths.is_empty() {
             return Ok(false);
         }
@@ -345,9 +342,11 @@ impl Engine {
         } else {
             None
         };
-        self.tables[index].schema = schema.clone();
         // 出力には、ユーザーのカラムに加えてパーティション用のカラムを書く
         let target = super::storage_schema(&schema);
+        let table_name = self.tables[index].name.clone();
+        self.tables[index].schema = schema;
+        self.clear_compaction_skips_of_table(&table_name);
         self.start_compaction(
             inputs,
             true,
@@ -781,16 +780,54 @@ impl Engine {
         compaction: &mut Compaction,
         bytes: &[u8],
     ) -> Result<(), Rejection> {
-        let reader = ParquetReader::new(bytes).map_err(|_| Rejection::Unreadable)?;
+        // スキーマを広げる書き直し (target_schema あり) では、読めない入力をスキップして
+        // 手前までを部分成功にしてはいけない。呼び出し側は書き直しが完了したものとして
+        // 全入力を退役させるため、途中の入力を落とすと残りの行が失われる。target_schema を
+        // 指定した書き直しでは、読めない入力をすべて Fatal として書き直し全体を中止する。
+        // 通常のコンパクション (target_schema なし) では、従来どおり Unreadable として
+        // 読めないセグメントを対象から外し、手前までをまとめる。
+        let reader = ParquetReader::new(bytes).map_err(|_| {
+            if compaction.target_schema.is_some() {
+                Rejection::Fatal
+            } else {
+                Rejection::Unreadable
+            }
+        })?;
         let visible = visible_schema(reader.schema()).map_err(|_| Rejection::Fatal)?;
-        // スキーマを広げる書き直しでは、入力ごとにスキーマが違ってよい
-        if compaction.target_schema.is_none()
-            && compaction
+        if let Some(target) = &compaction.target_schema {
+            // 復旧時の登録内容だけでは、各ファイルの列や ID を保証できない。末尾の
+            // パーティション用カラムを分け、ユーザーのカラムは末尾への追加だけを許す。
+            let (partition, fields) = visible.fields().split_last().ok_or(Rejection::Fatal)?;
+            let (target_partition, target_fields) =
+                target.fields().split_last().ok_or(Rejection::Fatal)?;
+            if partition != target_partition || !target_fields.starts_with(fields) {
+                // 通常のコンパクションと違い、一致した入力だけを公開してはいけない。
+                return Err(Rejection::Fatal);
+            }
+        } else {
+            // 通常のコンパクションでも、登録済みのテーブルスキーマと入力ファイルの
+            // カラム定義 (field ID、型、NULL の許容、VARIANT の切り出し定義) を照合する。
+            // 入力が古いスキーマの先頭部分であることは許すが、VARIANT の切り出し定義などが
+            // 食い違ったまま書き直すと、登録した定義と逆のファイルを公開してしまう。
+            if let Some(table) = self
+                .tables
+                .iter()
+                .find(|table| table.name == compaction.table)
+            {
+                let registered = super::storage_schema(&table.schema);
+                if !matches_registered_schema(&visible, &registered) {
+                    // 登録済みの定義と合わない入力を、次のコンパクションでも選び続けないよう
+                    // Partial としてパスをスキップ記録させ、書き直し全体を中止する。
+                    return Err(Rejection::Partial);
+                }
+            }
+            if compaction
                 .schema
                 .as_ref()
                 .is_some_and(|schema| schema != &visible)
-        {
-            return Err(Rejection::SchemaMismatch);
+            {
+                return Err(Rejection::SchemaMismatch);
+            }
         }
         let input_path = &compaction.inputs[compaction.consumed].path;
         let has_lineage_columns = reader.schema().fields().iter().any(row_lineage::is_field);
@@ -823,7 +860,14 @@ impl Engine {
         for index in 0..reader.num_row_groups() {
             let batch = reader
                 .read_row_group(index, MAX_ROW_GROUP_ROWS)
-                .map_err(|_| Rejection::Partial)?;
+                .map_err(|_| {
+                    if compaction.target_schema.is_some() {
+                        // スキーマを広げる書き直しでは、読めない入力を行ごとに飛ばさず全体を中止する。
+                        Rejection::Fatal
+                    } else {
+                        Rejection::Partial
+                    }
+                })?;
             let output_batch = match &compaction.target_schema {
                 Some(target) => output_batch_for_target(
                     &batch,
@@ -1191,7 +1235,34 @@ fn visible_schema(schema: &Schema) -> Result<Schema, crate::parquet::error::Erro
     )
 }
 
-/// 入力バッチから、行リネージのカラムを除いたユーザーのカラムを取り出す。
+/// 通常のコンパクションで、入力の可視スキーマが登録済みのテーブルスキーマの先頭部分かを返す
+///
+/// ユーザーのカラムは名前、型、NULL の許容、field ID、VARIANT の切り出し定義まで一致させる。
+/// 登録後に追加したカラムが入力に無い場合は、古いスキーマのセグメントとして許す。パーティション
+/// 用カラムも名前、型、NULL の許容、field ID を照合する。合成列の ID が登録と違うセグメントを
+/// 通常コンパクションで書き直すと、公開時に登録した ID と出力の ID が食い違うためである。
+/// 入力に登録済みスキーマより多くのユーザーカラムがあれば false にする。
+fn matches_registered_schema(visible: &Schema, registered: &Schema) -> bool {
+    let (
+        Some((visible_partition, visible_fields)),
+        Some((registered_partition, registered_fields)),
+    ) = (
+        visible.fields().split_last(),
+        registered.fields().split_last(),
+    )
+    else {
+        return false;
+    };
+    if visible_partition != registered_partition || visible_fields.len() > registered_fields.len() {
+        return false;
+    }
+    visible_fields
+        .iter()
+        .zip(registered_fields)
+        .all(|(visible, registered)| visible == registered)
+}
+
+/// 入力バッチから、行リネージを除いたユーザーのカラムとパーティション用カラムを取り出す。
 fn visible_batch(batch: &ColumnBatch, schema: &Schema) -> Vec<Column> {
     batch
         .columns()
@@ -1238,8 +1309,8 @@ fn output_batch(
 
 /// 指定した出力のスキーマに合わせて、入力バッチからカラムを組み立てる
 ///
-/// 入力にないカラムは NULL で埋める。NULL を許容しないカラムを埋めることはできない。
-/// 入力にあって出力にないカラムは落とす。
+/// 入力との一致を確認したカラムはそのまま使い、追加したカラムだけを既定値で埋める。
+/// 型の合う既定値がない場合は NULL を許容し、かつ VARIANT でないカラムだけを NULL で埋める。
 fn output_batch_for_target(
     batch: &ColumnBatch,
     input: &Schema,
@@ -1249,41 +1320,27 @@ fn output_batch_for_target(
     preserve_lineage: bool,
     input_row_offset: u64,
 ) -> Result<ColumnBatch, crate::parquet::error::Error> {
-    let mut columns = Vec::with_capacity(target.fields().len() + 2);
-    for (index, field) in target.fields().iter().enumerate() {
-        let position = input
-            .fields()
-            .iter()
-            .position(|candidate| candidate.name() == field.name());
-        match position {
-            Some(position) => {
-                let column = batch.columns()[position].clone();
-                if column.data_type() != field.data_type() {
-                    return Err(crate::parquet::error::Error::ColumnTypeMismatch {
-                        index,
-                        expected: field.data_type(),
-                        actual: column.data_type(),
-                    });
-                }
-                columns.push(column);
-            }
-            None => {
-                let fallback = defaults
-                    .get(field.name())
-                    .filter(|default| default.data_type() == field.data_type());
-                match fallback {
-                    Some(default) => columns.push(constant_column(default, batch.num_rows())),
-                    None if field.is_nullable() => columns.push(
-                        null_column(field, batch.num_rows())
-                            .ok_or(crate::parquet::error::Error::UnexpectedNull { index })?,
-                    ),
-                    None => {
-                        return Err(crate::parquet::error::Error::UnexpectedNull { index });
-                    }
-                }
-            }
+    // パーティション用カラムを一度外し、追加したカラムの後ろに戻す。
+    let mut columns = visible_batch(batch, input);
+    let partition = columns.pop().ok_or(ParquetError::EmptySchema)?;
+    let (_, fields) = target
+        .fields()
+        .split_last()
+        .ok_or(ParquetError::EmptySchema)?;
+    for (index, field) in fields.iter().enumerate().skip(columns.len()) {
+        let fallback = defaults
+            .get(field.name())
+            .filter(|default| default.data_type() == field.data_type());
+        match fallback {
+            Some(default) => columns.push(constant_column(default, batch.num_rows())),
+            None if field.is_nullable() => columns.push(
+                null_column(field, batch.num_rows())
+                    .ok_or(ParquetError::UnexpectedNull { index })?,
+            ),
+            None => return Err(ParquetError::UnexpectedNull { index }),
         }
     }
+    columns.push(partition);
     output_batch_with_columns(
         columns,
         batch,
@@ -1372,4 +1429,52 @@ fn output_batch_with_columns(
         columns.push(last_updated);
     }
     ColumnBatch::new(columns)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::iceberg::schema::PARTITION_COLUMN_NAME;
+
+    /// 登録済みのスキーマと同じ user 列と、末尾のパーティション用カラムを持つスキーマを作る。
+    fn schema_with_fields(fields: Vec<Field>) -> Schema {
+        Schema::new(fields).expect("テストのスキーマは正しい")
+    }
+
+    /// 通常のコンパクションでは、パーティション用カラムの型、NULL の許容、field ID を照合する。
+    #[test]
+    fn normal_compaction_checks_partition_column_definition() {
+        let value = Field::new("value", DataType::Int64).with_field_id(1);
+        let registered = schema_with_fields(vec![
+            value.clone(),
+            Field::nullable(PARTITION_COLUMN_NAME, DataType::Timestamp).with_field_id(2),
+        ]);
+        assert!(matches_registered_schema(&registered, &registered));
+
+        // 合成列の ID が違うと、登録した ID と出力の Footer が食い違うため拒否する。
+        let other_id = schema_with_fields(vec![
+            value.clone(),
+            Field::nullable(PARTITION_COLUMN_NAME, DataType::Timestamp).with_field_id(99),
+        ]);
+        assert!(!matches_registered_schema(&other_id, &registered));
+
+        let wrong_type = schema_with_fields(vec![
+            value.clone(),
+            Field::nullable(PARTITION_COLUMN_NAME, DataType::Int64).with_field_id(2),
+        ]);
+        assert!(!matches_registered_schema(&wrong_type, &registered));
+
+        let not_nullable = schema_with_fields(vec![
+            value.clone(),
+            Field::new(PARTITION_COLUMN_NAME, DataType::Timestamp).with_field_id(2),
+        ]);
+        assert!(!matches_registered_schema(&not_nullable, &registered));
+
+        // ユーザーカラムの field ID は、これまでどおり変更を拒否する。
+        let wrong_user_id = schema_with_fields(vec![
+            value.with_field_id(5),
+            Field::nullable(PARTITION_COLUMN_NAME, DataType::Timestamp).with_field_id(2),
+        ]);
+        assert!(!matches_registered_schema(&wrong_user_id, &registered));
+    }
 }

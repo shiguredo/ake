@@ -14,8 +14,8 @@ import { assert, test } from "vite-plus/test";
 import { EngineRunner } from "../src/engine.ts";
 import { toIcebergCatalogRecord } from "../src/iceberg/catalog.ts";
 import { expectedPartitionSpec, partitionSpecOfMetadata } from "../src/iceberg/catalog_schema.ts";
-import { buildIcebergTable } from "../src/iceberg/export.ts";
-import type { ColumnData, FieldDefinition, PartitionDefinition, ValueType } from "../src/schema.ts";
+import { buildIcebergFromFields, resolvedSchemaOf } from "../src/iceberg/export.ts";
+import type { ColumnData, FieldDefinition, PartitionDefinition } from "../src/schema.ts";
 import { parseSealedSegmentPath } from "../src/segment_path.ts";
 import { MemoryStorage } from "../src/storage/memory.ts";
 
@@ -79,7 +79,6 @@ async function writeNullTable(
   readonly runner: EngineRunner;
   readonly storage: MemoryStorage;
   readonly written: ReturnType<EngineRunner["segments"]>;
-  readonly schema: Readonly<Record<string, ValueType>>;
 }> {
   const storage = new MemoryStorage();
   const { runner } = await EngineRunner.start(await loadWasm(), storage, options(), {
@@ -95,15 +94,10 @@ async function writeNullTable(
     await runner.close();
     throw error;
   }
-  const schema: Record<string, ValueType> = {};
-  for (const field of fields) {
-    schema[field.name] = field.type;
-  }
   return {
     runner,
     storage,
     written: runner.segments().filter((segment) => segment.table === TABLE),
-    schema,
   };
 }
 
@@ -353,18 +347,18 @@ test("p/null のパスだけを NULL パーティションとして解釈する"
 /** NULL パーティションを含む Iceberg のメタデータを組み立て、カタログのレコードと照合する */
 test("NULL パーティションを含むテーブルのメタデータを組み立て、partition spec を照合できる", async () => {
   const partition = { column: "kind", transform: "identity" } as const;
-  const { runner, storage, written, schema } = await writeNullTable(FIELDS, partition, [
+  const { runner, storage, written } = await writeNullTable(FIELDS, partition, [
     int64Column([1n, undefined, 1n]),
     { type: "int64", values: BigInt64Array.from([0n, 1n, 2n]) },
   ]);
   try {
     const snapshot = snapshotOf(storage, written);
-    const built = await buildIcebergTable({
+    const built = await buildIcebergFromFields({
       directory: DIRECTORY,
       table: TABLE,
       snapshot,
       version: 1,
-      schema,
+      ...resolvedSchemaOf(FIELDS, runner.fieldIdsOf(TABLE)),
       partition,
     });
     const record = toIcebergCatalogRecord(built);
@@ -386,7 +380,7 @@ test("NULL パーティションを含むテーブルのメタデータを組み
     assert.deepEqual(spec, [
       { sourceId: 1, fieldId: 1000, name: "_ake_partition_1000", transform: "identity" },
     ]);
-    assert.deepEqual(expectedPartitionSpec(partition, FIELDS), spec);
+    assert.deepEqual(expectedPartitionSpec(partition, runner.fieldIdsOf(TABLE)), spec);
   } finally {
     await runner.close();
   }

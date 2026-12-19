@@ -5,6 +5,17 @@
 
 // oxlint-disable max-classes-per-file
 
+/** Iceberg v3 以外のメタデータを読んだときに、Rust が返すメッセージの先頭 */
+export const UNSUPPORTED_VERSION_PREFIX = "unsupported iceberg format version: expected=3, actual=";
+
+/** Iceberg v3 以外のメタデータを読んだ */
+export class UnsupportedFormatError extends Error {
+  constructor(actual: unknown) {
+    super(`${UNSUPPORTED_VERSION_PREFIX}${String(actual)}`);
+    this.name = "UnsupportedFormatError";
+  }
+}
+
 /** スナップショットを開いたまま、そのストアのコミットやコンパクションを呼んだ */
 export class SnapshotOpenError extends Error {
   constructor(operation: string) {
@@ -42,16 +53,23 @@ export class SnapshotAtNotFoundError extends Error {
 }
 
 /**
- * カタログに保存しているスキーマ、または共有しているエンジンの既存の登録のスキーマと、
- * 登録しようとしているスキーマが違う
+ * カタログに保存しているスキーマ、共有しているエンジンの既存の登録のスキーマ、
+ * または初回の公開前に復旧した未公開セグメントのスキーマと、登録しようとしている
+ * スキーマが違う
  *
- * 末尾へのカラム追加でない変更と、NULL を許容しない追加カラムに既定値が無い場合を
- * 含む。同じ名前を別の種別のテーブルとして登録しようとした場合と、partition spec
- * だけが違う場合は、それぞれ別のエラーになる。
+ * 末尾へのカラム追加でない変更、NULL を許容しない追加カラムに既定値が無い場合、
+ * JSON テーブルの Shredding の構成が復旧した未公開セグメントと違う場合を含む。
+ * 同じ名前を別の種別のテーブルとして登録しようとした場合は別のエラーになる。
+ * 登録 API では partition spec だけが違う場合も別のエラーになる。push では、
+ * リモートのスキーマや partition spec がローカルと合わない場合にこのエラーになる。
  */
 export class SchemaMismatchError extends Error {
-  constructor(table: string) {
-    super(`schema does not match the existing table: table=${table}`);
+  constructor(table: string, detail?: string) {
+    super(
+      detail === undefined
+        ? `schema does not match the existing table: table=${table}`
+        : `schema does not match the existing table: table=${table}: ${detail}`,
+    );
     this.name = "SchemaMismatchError";
   }
 }

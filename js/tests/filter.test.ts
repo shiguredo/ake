@@ -4,10 +4,12 @@ import { assert, test } from "vite-plus/test";
 
 import type { ManifestColumnStatistics } from "../src/iceberg/catalog.ts";
 import { mayMatchStatistics, matchesFilter, validateFilter } from "../src/iceberg/filter.ts";
-import { fieldsOf } from "../src/schema.ts";
 
-/** value は INT32、label は STRING のカラム */
-const FIELDS = fieldsOf({ value: "int32", label: "string" });
+// value は 1 列目だが、ID 1 は別の列に使われている。列の位置で統計を引いてはならない。
+const FIELDS = [
+  { name: "value", type: "int32", nullable: false, id: 42 },
+  { name: "label", type: "string", nullable: false, id: 1 },
+] as const;
 
 /** INT32 をリトルエンディアンのバイト列にする */
 function int32Bytes(value: number): Uint8Array {
@@ -25,10 +27,10 @@ function statisticsOf(
 ): ManifestColumnStatistics {
   return {
     columnSizes: new Map(),
-    valueCounts: new Map([[1, valueCount]]),
-    nullValueCounts: new Map([[1, nullCount]]),
-    lowerBounds: new Map([[1, int32Bytes(lower)]]),
-    upperBounds: new Map([[1, int32Bytes(upper)]]),
+    valueCounts: new Map([[42, valueCount]]),
+    nullValueCounts: new Map([[42, nullCount]]),
+    lowerBounds: new Map([[42, int32Bytes(lower)]]),
+    upperBounds: new Map([[42, int32Bytes(upper)]]),
   };
 }
 

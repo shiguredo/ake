@@ -22,10 +22,13 @@ use crate::engine::js_error;
 /// 返す JSON は次の形である。
 ///
 /// ```text
-/// {"numRows":"6","numRowGroups":3,"rowGroupRows":["2","2","2"],"footerBytes":123,"columns":[{"name":"value","type":"int64","nullable":false}]}
+/// {"numRows":"6","numRowGroups":3,"rowGroupRows":["2","2","2"],"footerBytes":123,"rowGroupOffsets":["4"],"columns":[{"name":"value","fieldId":1,"type":"int64","nullable":false},{"name":"payload","fieldId":2,"type":"variant","nullable":false,"shredding":[{"name":"status","type":"int64"}]}]}
 /// ```
 ///
 /// `numRows` は 64 bit 整数を正確に表すため、10 進数の文字列にする。
+/// `columns` の `fieldId` は、Parquet のスキーマに field ID がある場合だけ含める。
+/// `columns` の `shredding` は、Shredding した VARIANT のカラムだけに含める。値は
+/// `typed_value` に切り出した JSON のキーと型の並びである。
 #[wasm_bindgen(js_name = parquetFooter)]
 pub fn parquet_footer(
     tail: Vec<u8>,
@@ -36,6 +39,47 @@ pub fn parquet_footer(
     let info =
         ake::parquet::reader::read_footer(&tail, file_len, max_footer_bytes).map_err(js_error)?;
     Ok(footer_json(&info))
+}
+
+/// push で送信する Parquet のデータ本体と Footer の組み立て方。
+#[wasm_bindgen]
+pub struct ParquetPushFile {
+    layout: ake::parquet::PushFileLayout,
+}
+
+#[wasm_bindgen]
+impl ParquetPushFile {
+    /// 元ファイルから残す範囲を、開始位置と終了位置 (含まない) の組の列として取り出す。
+    #[wasm_bindgen(js_name = takeRanges)]
+    pub fn take_ranges(&mut self) -> Vec<u64> {
+        self.layout
+            .ranges
+            .drain(..)
+            .flat_map(|range| [range.start, range.end])
+            .collect()
+    }
+
+    /// 変換後の Footer メタデータを取り出す。バイト数と Magic Bytes は含めない。
+    #[wasm_bindgen(js_name = takeMetadata)]
+    pub fn take_metadata(&mut self) -> Vec<u8> {
+        std::mem::take(&mut self.layout.metadata)
+    }
+}
+
+/// push 用に列 ID を変換し、行リネージの実体化済みの列を取り除く。
+///
+/// `metadata` はバイト数と Magic Bytes を除いた Footer、`dataEnd` は元の Footer の開始位置。
+/// ID 配列の条件とエラーは [`ake::parquet::plan_push_file`] と同じ。変換不要なら `None` を返す。
+#[wasm_bindgen(js_name = planParquetPushFile)]
+pub fn plan_parquet_push_file(
+    metadata: Vec<u8>,
+    data_end: u64,
+    from_ids: Vec<i32>,
+    to_ids: Vec<i32>,
+) -> Result<Option<ParquetPushFile>, JsError> {
+    let plan =
+        ake::parquet::plan_push_file(&metadata, data_end, &from_ids, &to_ids).map_err(js_error)?;
+    Ok(plan.map(|layout| ParquetPushFile { layout }))
 }
 
 /// 読み出した Parquet ファイル 1 つ分の状態。
@@ -342,8 +386,31 @@ fn footer_json(info: &FooterInfo) -> String {
                     for field in info.schema().fields() {
                         a.element(nojson::object(|o| {
                             o.member("name", field.name())?;
+                            if let Some(id) = field.field_id() {
+                                o.member("fieldId", id)?;
+                            }
                             o.member("type", data_type_name(field.data_type()))?;
                             o.member("nullable", field.is_nullable())?;
+                            if let Some(shredding) = field.variant_shredding() {
+                                // 復旧時に、保存済みの JSON テーブルの Shredding の構成が
+                                // 登録しようとしているスキーマと一致するかを確かめる
+                                o.member(
+                                    "shredding",
+                                    nojson::array(|a| {
+                                        for shredded in shredding.fields() {
+                                            a.element(nojson::object(|o| {
+                                                o.member("name", shredded.name())?;
+                                                o.member(
+                                                    "type",
+                                                    data_type_name(shredded.data_type()),
+                                                )?;
+                                                Ok(())
+                                            }))?;
+                                        }
+                                        Ok(())
+                                    }),
+                                )?;
+                            }
                             // フラットなカラムには統計情報がある。Variant のカラムにはない
                             if let Some(column) = statistics.iter().find(|column| {
                                 column.path().len() == 1 && column.path()[0] == field.name()

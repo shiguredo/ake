@@ -9,6 +9,7 @@ Ake は、テーブルの partition spec を実行中に変更できる。Iceber
 - テーブルは partition spec の履歴を持ち、spec ID は 0 から始まる連番である
 - `alterPartition()` で新しい spec を履歴の末尾へ追加し、現在の spec ID を更新する。履歴に同じフィールドの並びの spec が既にある場合は、追加せずに `default-spec-id` をその spec へ切り替える。既存の spec と ID は変えない
 - 既存のストアは spec 0 だけの履歴として扱う
+- 初回の commit より前は spec を変更できない。カタログに履歴が無い状態で spec を増やすと、再起動後に復旧したセグメントの spec ID を説明できず、テーブルを登録できないためである
 - エンジンとカタログの両方が履歴を持つ。再オープン時は metadata.json の履歴をエンジンへ渡し、復旧で見つけたセグメントの spec ID と照合する
 - 履歴に無い spec ID のセグメントがある場合は、テーブルの登録を拒否する
 
@@ -34,6 +35,7 @@ spec ID をパーティションのディレクトリ名に含める。
 
 - `partition-specs` に履歴全体を spec ID の昇順で書く
 - `default-spec-id` に現在の spec ID を書く
+- `source-id` は変換元のカラムの field ID である。時間 transform では `_ake_partition_start` の ID を使う。変換結果を識別する `field-id` は、カラムの ID とは別に採番する
 - `last-partition-id` には履歴のすべてのパーティションのフィールドの最大の field ID を書く。partition field ID はテーブル全体で一意であり、同じソースと transform のフィールドは履歴で先に使った ID を再利用し、新しいフィールドだけ最後の ID の次から採番する
 - partition spec のフィールド名は、ユーザーのカラム名ではなく field ID から作る `_ake_partition_<field-id>` である。Avro の識別子規則を満たさないカラム名 (非 ASCII やハイフンを含む名前) を manifest に書かないためである
 - 行を追加しない変更でも、次の commit で metadata.json を新しい spec の履歴に更新する

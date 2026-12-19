@@ -9,7 +9,8 @@ use ake::error::Error;
 use ake::iceberg::schema::PartitionTransform;
 use ake::id::TableId;
 use ake::json::{JsonColumn, JsonMapping, JsonType, TimestampFormat};
-use ake::partition::PartitionSpec;
+use ake::parquet::schema::{Field, Schema};
+use ake::partition::{PartitionSpec, PartitionSpecs};
 use wasm_bindgen::JsError;
 use wasm_bindgen::prelude::wasm_bindgen;
 
@@ -75,9 +76,20 @@ impl Engine {
     /// テーブルのカラムは、型付きのカラムが追加した順に並び、最後に VARIANT のカラムが並ぶ。
     /// VARIANT のカラムの名前は `payload` で指定する。
     ///
+    /// `field_ids` には型付きのカラムの Iceberg の field ID を追加順に並べ、最後に `payload` の
+    /// ID を 1 つ加える。パーティション用カラム `_ake_partition_start` の ID は配列に含めず、
+    /// `partition_column_id` で指定する。`field_ids` を省略すると型付きのカラムと `payload` に、
+    /// `partition_column_id` を省略するとパーティション用カラムに [`Engine::create_table`] と同じ
+    /// 規則で ID を割り当てる。
+    ///
     /// `partition` は `{"transform": "hour"}` の形の JSON であり、省略した場合は受け付けた
-    /// 時刻の 1 時間ごとのパーティションになる。JSON テーブルでは値 transform を使えない
-    /// (VARIANT のカラムはパーティションのソースにできない)。
+    /// 時刻の 1 時間ごとのパーティションになる。VARIANT の `payload` は、値 transform のソースに
+    /// 指定できない。
+    ///
+    /// `field_ids` の長さが列数と一致しない場合、`partition_column_id` を含む ID が 1 以上
+    /// [`ake::iceberg::schema::MAX_FIELD_ID`] 以下でない場合、重複する場合、または採番できる
+    /// ID がない場合は [`JsError`] を返す。対応やパーティションが不正な場合、テーブルの
+    /// 登録に失敗した場合も [`JsError`] を返す。
     ///
     /// 成功しても失敗しても、組み立て中の対応は空になる。
     #[wasm_bindgen(js_name = createJsonTable)]
@@ -86,18 +98,43 @@ impl Engine {
         name: &str,
         payload: String,
         partition: Option<String>,
+        field_ids: Option<Vec<i32>>,
+        partition_column_id: Option<i32>,
     ) -> Result<u32, JsError> {
         let columns = core::mem::take(&mut self.json_columns);
         let shredded = core::mem::take(&mut self.json_shredding);
         let mapping = JsonMapping::with_shredding(columns, payload, shredded).map_err(js_error)?;
-        let schema = mapping.schema().clone();
+        let fields: Vec<Field> = if let Some(field_ids) = field_ids {
+            if field_ids.len() != mapping.schema().fields().len() {
+                return Err(JsError::new(&format!(
+                    "json field ids length mismatch: expected={}, actual={}",
+                    mapping.schema().fields().len(),
+                    field_ids.len()
+                )));
+            }
+            mapping
+                .schema()
+                .fields()
+                .iter()
+                .zip(field_ids)
+                .map(|(field, id)| field.clone().with_field_id(id))
+                .collect()
+        } else {
+            mapping.schema().fields().to_vec()
+        };
+        let schema = Schema::new(fields).map_err(js_error)?;
         let partition = match partition {
             Some(text) => parse_partition_spec(schema.fields(), &text).map_err(js_error)?,
             None => PartitionSpec::time(PartitionTransform::Hour),
         };
         let table = self
             .engine
-            .create_table_with_partition(name, schema, partition)
+            .create_table_with_partitions_and_ids(
+                name,
+                schema,
+                PartitionSpecs::single(partition),
+                partition_column_id,
+            )
             .map_err(js_error)?;
         self.json_tables.insert(table.get(), mapping);
         Ok(table.get())

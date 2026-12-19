@@ -36,7 +36,7 @@ function isJsonObject(value: JsonValue | undefined): value is JsonObject {
 /** 読み取った値がオブジェクトであることを確かめて返す */
 function objectOf(value: JsonValue | undefined): JsonObject {
   if (!isJsonObject(value)) {
-    throw new Error("expected a JSON object");
+    throw new Error(`JSON オブジェクトが必要です: 実際の型=${typeof value}`);
   }
   return value;
 }
@@ -44,7 +44,7 @@ function objectOf(value: JsonValue | undefined): JsonObject {
 /** 読み取った値が配列であることを確かめて返す */
 function arrayOf(value: JsonValue | undefined): readonly JsonValue[] {
   if (!isJsonArray(value)) {
-    throw new TypeError("expected a JSON array");
+    throw new TypeError(`JSON 配列が必要です: 実際の型=${typeof value}`);
   }
   return value;
 }
@@ -58,7 +58,7 @@ function isJsonArray(value: JsonValue | undefined): value is readonly JsonValue[
 function fieldOf(object: JsonObject, name: string): JsonValue {
   const value = object[name];
   if (value === undefined) {
-    throw new Error(`field is missing: name=${name}`);
+    throw new Error(`必要なフィールドがありません: 名前=${name}`);
   }
   return value;
 }
@@ -67,15 +67,31 @@ function fieldOf(object: JsonObject, name: string): JsonValue {
 function at<Value>(items: readonly Value[], index: number): Value {
   const value = items[index];
   if (value === undefined) {
-    throw new Error(`item is missing: index=${index}`);
+    throw new Error(`必要な要素がありません: 位置=${index}, 要素数=${items.length}`);
   }
   return value;
 }
 
+/** 例外のメッセージを取り出す。例外が出なければテストを失敗させる */
+function errorOf(action: () => void): Error {
+  try {
+    action();
+  } catch (error) {
+    if (error instanceof Error) {
+      return error;
+    }
+    assert.fail(`Error ではない: actual=${String(error)}`);
+  }
+  assert.fail("例外が投げられなかった");
+}
+
+/** 作成、照合、更新で同じテーブルを指す */
+const TABLE_UUID = "01919636-b9de-7751-9349-c44347c7adee";
+
 /** テストで使う metadata。64 bit の値を含む */
 const METADATA_TEXT = `{
   "format-version": 3,
-  "table-uuid": "table-uuid-1",
+  "table-uuid": "${TABLE_UUID}",
   "location": "s3://bucket/tables/events",
   "last-sequence-number": 9007199254740993,
   "next-row-id": 9007199254740995,
@@ -114,7 +130,7 @@ const METADATA_TEXT = `{
 test("64 bit の値を保ったままテーブルの metadata を読む", () => {
   const metadata = parseTableMetadata(parseJson(METADATA_TEXT));
   assert.equal(metadata.formatVersion, 3);
-  assert.equal(metadata.tableUuid, "table-uuid-1");
+  assert.equal(metadata.tableUuid, TABLE_UUID);
   assert.equal(metadata.location, "s3://bucket/tables/events");
   assert.equal(metadata.lastSequenceNumber, 9_007_199_254_740_993n);
   assert.equal(metadata.nextRowId, 9_007_199_254_740_995n);
@@ -148,13 +164,58 @@ test("現在のスナップショットがない -1 を null にする", () => {
   assert.isNull(metadata.currentSnapshotId);
 });
 
-test("必要なフィールドがない metadata を拒否する", () => {
+test("v3 以外の metadata と不正なテーブル UUID を拒否する", () => {
   const value = objectOf(parseJson(METADATA_TEXT));
-  const withoutLocation: Record<string, JsonValue> = { ...value };
-  delete withoutLocation["location"];
-  assert.throws(() => {
-    parseTableMetadata(withoutLocation);
-  }, IcebergRestProtocolError);
+  for (const version of [1, 2, 4]) {
+    assert.throws(
+      () => {
+        parseTableMetadata({ ...value, "format-version": version });
+      },
+      IcebergRestProtocolError,
+      `metadata.format-version: expected=3, actual=${version}`,
+    );
+  }
+  assert.throws(
+    () => {
+      parseTableMetadata({ ...value, "table-uuid": "invalid" });
+    },
+    IcebergRestProtocolError,
+    /metadata.table-uuid: expected=a UUID, actual=invalid string/u,
+  );
+});
+
+test("負の連番や行 ID と long の上限を超えた値を push に使わない", () => {
+  const value = objectOf(parseJson(METADATA_TEXT));
+  for (const name of ["last-sequence-number", "next-row-id"]) {
+    for (const invalid of [-1n, 9_223_372_036_854_775_808n]) {
+      assert.throws(
+        () => {
+          parseTableMetadata({ ...value, [name]: invalid });
+        },
+        IcebergRestProtocolError,
+        `metadata.${name}: expected=non-negative long, actual=${invalid}`,
+      );
+    }
+  }
+  // -1 以外の負数を「親なし」に読み替えると、既存のテーブルへ初送してしまう。
+  assert.throws(
+    () => {
+      parseTableMetadata({ ...value, "current-snapshot-id": -2 });
+    },
+    IcebergRestProtocolError,
+    /metadata.current-snapshot-id/u,
+  );
+});
+
+test("v3 の必須項目を補完せず、欠けた metadata を拒否する", () => {
+  const value = objectOf(parseJson(METADATA_TEXT));
+  for (const name of ["location", "last-sequence-number", "next-row-id"]) {
+    const incomplete: Record<string, JsonValue> = { ...value };
+    delete incomplete[name];
+    assert.throws(() => {
+      parseTableMetadata(incomplete);
+    }, IcebergRestProtocolError);
+  }
 });
 
 test("カタログの設定とストレージの認証情報を読む", () => {
@@ -187,11 +248,162 @@ test("カタログの設定とストレージの認証情報を読む", () => {
     }`),
   );
   assert.equal(result.metadataLocation, "s3://bucket/meta.json");
-  assert.equal(result.metadata.tableUuid, "table-uuid-1");
+  assert.equal(result.metadata.tableUuid, TABLE_UUID);
   assert.deepEqual(result.config, { "client.region": "us-east-1" });
   assert.equal(result.storageCredentials.length, 1);
   assert.equal(result.storageCredentials[0]?.prefix, "s3://bucket/tables/events");
   assert.equal(result.storageCredentials[0]?.config["s3.access-key-id"], "key");
+});
+
+test("設定や認証情報の非文字列値は、値そのものではなく型とパスだけで拒否する", () => {
+  const numberValue = 123_456_789;
+  const bigintValue = 1_234_567_890_123_456_789n;
+  const secretText = "super-secret-token-123456789";
+  // 設定の各項目が文字列以外の値を持つ場合に、パスと型だけが診断に出ることを確かめる。
+  const catalogCases: readonly {
+    readonly input: JsonValue;
+    readonly pattern: RegExp;
+    readonly forbidden: readonly string[];
+  }[] = [
+    {
+      input: { defaults: { sample: numberValue } },
+      pattern: /config\.defaults\.sample: expected=a string, actual=invalid number/u,
+      forbidden: ["123456789"],
+    },
+    {
+      input: { defaults: { sample: bigintValue } },
+      pattern: /config\.defaults\.sample: expected=a string, actual=invalid bigint/u,
+      forbidden: ["1234567890123456789"],
+    },
+    {
+      input: { overrides: { sample: numberValue } },
+      pattern: /config\.overrides\.sample: expected=a string, actual=invalid number/u,
+      forbidden: ["123456789"],
+    },
+    {
+      input: { overrides: { sample: bigintValue } },
+      pattern: /config\.overrides\.sample: expected=a string, actual=invalid bigint/u,
+      forbidden: ["1234567890123456789"],
+    },
+    {
+      input: { endpoints: ["GET /v1/namespaces", numberValue] },
+      pattern: /config\.endpoints\[1\]: expected=a string, actual=invalid number/u,
+      forbidden: ["123456789"],
+    },
+    {
+      input: { "idempotency-key-lifetime": bigintValue },
+      pattern: /config\.idempotency-key-lifetime: expected=a string, actual=invalid bigint/u,
+      forbidden: ["1234567890123456789"],
+    },
+    {
+      input: { defaults: { sample: { token: secretText } } },
+      pattern: /config\.defaults\.sample: expected=a string, actual=object/u,
+      forbidden: [secretText],
+    },
+    {
+      input: numberValue,
+      pattern: /config: expected=an object, actual=invalid number/u,
+      forbidden: ["123456789"],
+    },
+  ];
+  for (const testCase of catalogCases) {
+    const error = errorOf(() => {
+      parseCatalogConfig(testCase.input);
+    });
+    assert.instanceOf(error, IcebergRestProtocolError);
+    assert.match(error.message, testCase.pattern);
+    for (const forbidden of testCase.forbidden) {
+      assert.notInclude(error.message, forbidden, "設定の値そのものを例外に含めない");
+    }
+  }
+  // metadata の ID 診断は、従来どおり実際の値を使って原因を特定できるようにする。
+  const metadataError = errorOf(() => {
+    parseTableMetadata({ ...objectOf(parseJson(METADATA_TEXT)), "format-version": 2 });
+  });
+  assert.equal(metadataError.message, "metadata.format-version: expected=3, actual=2");
+
+  const loadTableBase = {
+    "metadata-location": "s3://bucket/meta.json",
+    metadata: parseJson(METADATA_TEXT),
+  };
+  // テーブル固有の設定とストレージの認証情報も、値の内容は診断に出さない。
+  const loadTableCases: readonly {
+    readonly input: JsonValue;
+    readonly pattern: RegExp;
+    readonly forbidden: readonly string[];
+  }[] = [
+    {
+      input: { ...loadTableBase, config: { "client.secret": numberValue } },
+      pattern: /loadTable\.config\.client\.secret: expected=a string, actual=invalid number/u,
+      forbidden: ["123456789"],
+    },
+    {
+      input: { ...loadTableBase, config: { "client.secret": bigintValue } },
+      pattern: /loadTable\.config\.client\.secret: expected=a string, actual=invalid bigint/u,
+      forbidden: ["1234567890123456789"],
+    },
+    {
+      input: { ...loadTableBase, config: { "client.region": { token: secretText } } },
+      pattern: /loadTable\.config\.client\.region: expected=a string, actual=object/u,
+      forbidden: [secretText],
+    },
+    {
+      input: {
+        ...loadTableBase,
+        "storage-credentials": [{ prefix: numberValue, config: {} }],
+      },
+      pattern:
+        /loadTable\.storage-credentials\[0\]\.prefix: expected=a string, actual=invalid number/u,
+      forbidden: ["123456789"],
+    },
+    {
+      input: {
+        ...loadTableBase,
+        "storage-credentials": [
+          { prefix: secretText, config: { "s3.secret-access-key": bigintValue } },
+        ],
+      },
+      pattern:
+        /loadTable\.storage-credentials\[0\]\.config\.s3\.secret-access-key: expected=a string, actual=invalid bigint/u,
+      forbidden: ["1234567890123456789", secretText],
+    },
+    {
+      input: {
+        ...loadTableBase,
+        "storage-credentials": [
+          { prefix: "s3://bucket", config: { "s3.session-token": { token: secretText } } },
+        ],
+      },
+      pattern:
+        /loadTable\.storage-credentials\[0\]\.config\.s3\.session-token: expected=a string, actual=object/u,
+      forbidden: [secretText],
+    },
+    {
+      input: { ...loadTableBase, "storage-credentials": { token: secretText } },
+      pattern: /loadTable\.storage-credentials: expected=an array, actual=object/u,
+      forbidden: [secretText],
+    },
+    {
+      input: { ...loadTableBase, "storage-credentials": [secretText] },
+      pattern: /loadTable\.storage-credentials\[0\]: expected=an object, actual=invalid string/u,
+      forbidden: [secretText],
+    },
+    {
+      input: numberValue,
+      pattern: /loadTable: expected=an object, actual=invalid number/u,
+      forbidden: ["123456789"],
+    },
+  ];
+  for (const testCase of loadTableCases) {
+    const error = errorOf(() => {
+      parseLoadTableResult(testCase.input);
+    });
+    assert.instanceOf(error, IcebergRestProtocolError);
+    assert.match(error.message, testCase.pattern);
+    for (const forbidden of testCase.forbidden) {
+      assert.notInclude(error.message, forbidden, "認証情報の値そのものを例外に含めない");
+    }
+  }
 });
 
 test("コミットの結果を読む", () => {
@@ -202,7 +414,17 @@ test("コミットの結果を読む", () => {
     }`),
   );
   assert.equal(result.metadataLocation, "s3://bucket/meta-2.json");
-  assert.equal(result.metadata.tableUuid, "table-uuid-1");
+  assert.equal(result.metadata.tableUuid, TABLE_UUID);
+});
+
+test("v3 以外を指定したテーブル作成要求を送信前に拒否する", () => {
+  assert.throws(() => {
+    createTableRequestToJson({
+      name: "events",
+      schema: { type: "struct", fields: [{ id: 1, name: "id", required: true, type: "long" }] },
+      properties: { "format-version": "2" },
+    });
+  }, IcebergRestProtocolError);
 });
 
 test("テーブルを作る要求を JSON にする", () => {
@@ -215,11 +437,12 @@ test("テーブルを作る要求を JSON にする", () => {
         { id: 2, name: "payload", required: false, type: "variant" },
       ],
     },
-    properties: { "format-version": "3" },
+    properties: { owner: "ake" },
   });
   const value = objectOf(parseJson(stringifyJson(request)));
   assert.equal(value["name"], "events");
-  assert.deepEqual(value["properties"], { "format-version": "3" });
+  // カタログ側の既定値にかかわらず v3 の作成を要求する。
+  assert.deepEqual(value["properties"], { owner: "ake", "format-version": "3" });
   const schema = objectOf(fieldOf(value, "schema"));
   assert.isUndefined(schema["schema-id"]);
   assert.isUndefined(value["partition-spec"]);
@@ -229,16 +452,12 @@ test("テーブルを作る要求を JSON にする", () => {
 test("64 bit の値を含む updateTable の要求を JSON にする", () => {
   const request: CommitTableRequest = {
     requirements: [
-      { type: "assert-table-uuid", uuid: "table-uuid-1" },
+      { type: "assert-table-uuid", uuid: TABLE_UUID },
       { type: "assert-ref-snapshot-id", ref: "main", snapshotId: null },
       { type: "assert-current-schema-id", currentSchemaId: 1 },
       { type: "assert-default-spec-id", defaultSpecId: 0 },
     ],
     updates: [
-      {
-        action: "upgrade-format-version",
-        formatVersion: 3,
-      },
       {
         action: "add-schema",
         schema: {
@@ -276,11 +495,11 @@ test("64 bit の値を含む updateTable の要求を JSON にする", () => {
   const value = objectOf(parseJson(text));
   assert.equal(arrayOf(fieldOf(value, "requirements")).length, 4);
   const updates = arrayOf(fieldOf(value, "updates"));
-  const snapshotUpdate = objectOf(at(updates, 5));
+  const snapshotUpdate = objectOf(at(updates, 4));
   const snapshot = objectOf(fieldOf(snapshotUpdate, "snapshot"));
   assert.equal(snapshot["snapshot-id"], 9_007_199_254_740_993n);
   assert.equal(snapshot["first-row-id"], 10n);
-  const refUpdate = objectOf(at(updates, 6));
+  const refUpdate = objectOf(at(updates, 5));
   assert.equal(refUpdate["ref-name"], "main");
   assert.equal(refUpdate["snapshot-id"], 9_007_199_254_740_993n);
 });

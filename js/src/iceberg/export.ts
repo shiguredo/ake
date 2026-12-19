@@ -5,7 +5,7 @@ import { readParquetFooter } from "../api/parquet.ts";
 import type { ParquetFooter } from "../api/parquet.ts";
 import { decryptParquet } from "../encryption/parquet.ts";
 import type { JsonSchema } from "../json_types.ts";
-import { fieldsOf } from "../schema.ts";
+import { fieldsOf, PARTITION_COLUMN_NAME } from "../schema.ts";
 import type { PartitionSpec, Schema } from "../schema.ts";
 import type { SegmentInfo, Snapshot } from "../store.ts";
 import { fromCatalogStatistics, toCatalogStatistics } from "./catalog.ts";
@@ -15,12 +15,22 @@ import type {
   ManifestColumnStatistics,
   CatalogDeleteFile,
 } from "./catalog.ts";
-import { shreddedColumnsOf } from "./catalog_schema.ts";
-import { encodeIcebergSnapshot, fieldsForJson, originOf } from "./encode.ts";
-import type { FileForEncoding, IcebergFieldDefinition, ReplacedFileTotals } from "./encode.ts";
+import {
+  ensureShreddingMatches,
+  resolvedSchemaOfMetadata,
+  storedShreddingProperties,
+} from "./catalog_schema.ts";
+import { encodeIcebergSnapshot, fieldsForJson, matchesIcebergSchema, originOf } from "./encode.ts";
+import type {
+  FileForEncoding,
+  IcebergFieldDefinition,
+  ReplacedFileTotals,
+  ResolvedIcebergSchema,
+} from "./encode.ts";
+import { SchemaMismatchError } from "./errors.ts";
 
 // Iceberg のスキーマ照合は生成処理と同じ境界を使うため、このモジュールからも参照できる。
-export { fieldsForJson, matchesIcebergSchema } from "./encode.ts";
+export { fieldsForJson, matchesIcebergSchema, resolvedSchemaOf } from "./encode.ts";
 export type { IcebergFieldDefinition } from "./encode.ts";
 
 /** Iceberg の組み立てに必要な、テーブルの種類に依存しない情報 */
@@ -33,8 +43,6 @@ interface BuildOptions {
   readonly schemaId?: number;
   /** テーブルの名前 */
   readonly table: string;
-  /** 組み立ての対象にするスナップショット。暗号化したストアでは復号せずに取得する */
-  readonly snapshot: Snapshot;
   /** メタデータのバージョン。省略した場合は 1 にする */
   readonly version?: number;
   /** テーブルの UUID。省略した場合は作る */
@@ -43,6 +51,13 @@ interface BuildOptions {
   readonly previousFiles?: ReadonlyMap<string, DataFileOrigin>;
   /** 前の版の manifest list のエントリー。リモートの manifest を引き継ぐときに使う */
   readonly previousManifests?: string;
+  /**
+   * リモートの partition spec に合わせる partition field ID
+   *
+   * previousManifests でリモートの manifest を引き継ぐときは必須であり、省略すると
+   * 失敗する。単一の partition spec のテーブルに限る
+   */
+  readonly partitionFieldIds?: readonly number[];
   /** コンパクションで書き直した出力の、先頭行 ID とデータ sequence number */
   readonly rewrittenFiles?: ReadonlyMap<
     string,
@@ -72,14 +87,20 @@ interface BuildOptions {
   readonly defaultSpecId?: number;
 }
 
+/** 再出力には、対象版のデータファイルと同じ時点のカタログが必要になる */
+interface RebuildOptions extends BuildOptions {
+  /** Store.snapshot() の戻り値。暗号化したストアでは復号せずに取得する */
+  readonly snapshot: Snapshot & { readonly records: ReadonlyMap<string, CatalogRecord> };
+}
+
 /** スカラーカラムのテーブルの metadata を組み立てるときに渡す内容 */
-export interface BuildIcebergOptions extends BuildOptions {
+export interface BuildIcebergOptions extends RebuildOptions {
   /** テーブルのスキーマ */
   readonly schema: Schema;
 }
 
 /** JSON テーブルの metadata を組み立てるときに渡す内容 */
-export interface BuildIcebergJsonOptions extends BuildOptions {
+export interface BuildIcebergJsonOptions extends RebuildOptions {
   /** JSON テーブルのスキーマ */
   readonly jsonSchema: JsonSchema;
 }
@@ -172,55 +193,64 @@ export interface IcebergExport {
   readonly files: readonly string[];
 }
 
-/** Footer のキャッシュの上限。データファイルは書き換えないため、読んだ結果を使い回せる */
-const FOOTER_CACHE_LIMIT = 4096;
+// push で ID だけを書き換えた File は、元のファイルとパスもバイト数も同じことがある。
+// 同一の File から読み取った Footer だけを再利用する。
+const footerCache = new WeakMap<File, ParquetFooter>();
 
-/** 読み込んだ Footer。キーは OPFS 上の場所と、ファイルのバイト数である */
-const footerCache = new Map<string, ParquetFooter>();
-
-/**
- * データファイルの Footer を読む
- *
- * データファイルは書き換えないため、一度読んだ Footer を使い回す。同じ場所に別の
- * ファイルが書かれる可能性に備えて、バイト数もキーに含める。
- */
-async function footerOf(
-  directory: string,
-  relativePath: string,
-  file: File,
-): Promise<ParquetFooter> {
-  const key = `${directory}/${relativePath}/${file.size}`;
-  const cached = footerCache.get(key);
+async function footerOf(file: File): Promise<ParquetFooter> {
+  const cached = footerCache.get(file);
   if (cached !== undefined) {
     return cached;
   }
   const footer = await readParquetFooter(file);
-  if (footerCache.size >= FOOTER_CACHE_LIMIT) {
-    const oldest = footerCache.keys().next().value;
-    if (oldest !== undefined) {
-      footerCache.delete(oldest);
+  footerCache.set(file, footer);
+  return footer;
+}
+
+// Apache Iceberg Table Spec v3 の "Reserved Field IDs" 節で行リネージ用に予約された ID。
+// 将来の仕様変更時には、Rust 側の行リネージ列の定義と合わせて見直す。
+const ROW_ID_FIELD_ID = 2_147_483_540;
+const LAST_UPDATED_SEQUENCE_NUMBER_FIELD_ID = 2_147_483_539;
+
+/** Footer は確定済みのスキーマと照合するだけで、採番や ID の復元には使わない */
+function assertFooterIds(ids: ReadonlyMap<string, number>, footer: ParquetFooter): void {
+  const remaining = new Map(ids);
+  for (const { name, fieldId } of footer.columns) {
+    // コンパクションで加えた Iceberg の行リネージ列はテーブルのスキーマに含まれない。
+    const lineage =
+      (name === "_row_id" && fieldId === ROW_ID_FIELD_ID) ||
+      (name === "_last_updated_sequence_number" &&
+        fieldId === LAST_UPDATED_SEQUENCE_NUMBER_FIELD_ID);
+    if (!lineage) {
+      const expected = remaining.get(name);
+      if (expected === undefined || expected !== fieldId) {
+        throw new Error(
+          `parquet field id mismatch: name=${name}, expected=${expected}, actual=${fieldId}`,
+        );
+      }
+      remaining.delete(name);
     }
   }
-  footerCache.set(key, footer);
-  return footer;
+  if (remaining.size > 0) {
+    throw new Error(`missing parquet field ids: columns=${[...remaining.keys()].join(",")}`);
+  }
 }
 
 /** Footer のカラムの統計を、Iceberg の field ID ごとの統計にする */
 function columnStatisticsOf(
   footer: ParquetFooter,
-  fields: readonly IcebergFieldDefinition[],
+  fieldIds: ReadonlyMap<string, number>,
 ): ManifestColumnStatistics | undefined {
-  const fieldIds = new Map(fields.map((field, index) => [field.name, index + 1]));
   const columnSizes = new Map<number, bigint>();
   const valueCounts = new Map<number, bigint>();
   const nullValueCounts = new Map<number, bigint>();
   const lowerBounds = new Map<number, Uint8Array>();
   const upperBounds = new Map<number, Uint8Array>();
   for (const column of footer.columns) {
-    const id = fieldIds.get(column.name);
-    const { statistics } = column;
+    const { name, statistics } = column;
+    const id = fieldIds.get(name);
     // 統計情報を書いていないカラム (Variant など) は飛ばす
-    if (id !== undefined && statistics !== undefined) {
+    if (id !== undefined && statistics !== undefined && name !== PARTITION_COLUMN_NAME) {
       columnSizes.set(id, BigInt(statistics.compressedBytes));
       valueCounts.set(id, BigInt(statistics.numValues));
       if (statistics.nullCount !== undefined) {
@@ -277,9 +307,9 @@ function previousFilesOf(record: CatalogRecord): Map<string, DataFileOrigin> {
 }
 
 /** IndexedDB への公開に使う版の情報を加えた組み立てオプション */
-interface BuildFromFieldsOptions extends BuildOptions {
+interface BuildFromFieldsOptions extends BuildOptions, ResolvedIcebergSchema {
+  readonly snapshot: Snapshot;
   readonly encryption?: CryptoKey | undefined;
-  readonly fields: readonly IcebergFieldDefinition[];
   readonly previous?: CatalogRecord;
   readonly retained?: readonly CatalogRecord[];
 }
@@ -293,7 +323,7 @@ const encryptedSnapshots = new WeakMap<
 
 /** 暗号化したストアの公開スナップショットを、同じ時点のカタログに結び付ける */
 export function registerEncryptedSnapshot(
-  snapshot: Snapshot & { readonly records: ReadonlyMap<string, CatalogRecord> },
+  snapshot: RebuildOptions["snapshot"],
   decrypt: boolean,
 ): void {
   encryptedSnapshots.set(snapshot.getFile, decrypt ? "decrypted" : snapshot.records);
@@ -359,6 +389,7 @@ function lineageFieldsOf(
 async function collectFiles(
   options: BuildFromFieldsOptions,
   encrypted: EncryptedSource | undefined,
+  fieldIds: ReadonlyMap<string, number>,
 ): Promise<FileEntry[]> {
   const segments = options.snapshot.segments
     .filter((segment) => segment.table === options.table)
@@ -384,7 +415,7 @@ async function collectFiles(
     // 復号したファイルのオフセットも、保存したファイルの位置とは異なるため使わない。
     let splitOffsets = encrypted === undefined ? origin?.splitOffsets : [];
     if (splitOffsets === undefined) {
-      footer = await footerOf(options.directory, segment.path, file);
+      footer = await footerOf(file);
       splitOffsets = footer.rowGroupOffsets.map(String);
     }
     let recordCount: bigint;
@@ -396,6 +427,12 @@ async function collectFiles(
         throw new Error(`missing encrypted data file in snapshot catalog: path=${segment.path}`);
       }
       recordCount = rows;
+    } else if (encrypted !== undefined && origin === undefined) {
+      // 未公開のセグメントには、別のタブが新しいカラムを追加した後に書いたものもある。
+      // 行数が既知でも復号して ID を照合し、古い定義のまま公開しない。復号した Footer は
+      // ファイルの照合と行数の取得だけに使い、統計やオフセットには使わない。
+      footer = await readParquetFooter(await decryptParquet(file, encrypted.key));
+      recordCount = BigInt(footer.numRows);
     } else if (encrypted !== undefined) {
       recordCount =
         segment.rows ??
@@ -404,9 +441,12 @@ async function collectFiles(
     } else if (origin?.recordCount !== undefined && origin.statistics !== undefined) {
       ({ recordCount, statistics } = origin);
     } else {
-      footer ??= await footerOf(options.directory, segment.path, file);
+      footer ??= await footerOf(file);
       recordCount = segment.rows ?? BigInt(footer.numRows);
-      statistics = columnStatisticsOf(footer, options.fields);
+      statistics = columnStatisticsOf(footer, fieldIds);
+    }
+    if (footer !== undefined) {
+      assertFooterIds(fieldIds, footer);
     }
     files.push({
       file,
@@ -434,7 +474,11 @@ export async function buildIcebergFromFields(
   const { deleteFiles: buildDeleteFiles, ...encodeOptions } = options;
   const storePath = options.storePath ?? `opfs://${options.directory}`;
   const encrypted = encryptedSourceOf(options);
-  const entries = await collectFiles(options, encrypted);
+  const fieldIds = new Map([
+    ...options.fields.map(({ name, id }) => [name, id] as const),
+    [PARTITION_COLUMN_NAME, options.partitionColumnId] as const,
+  ]);
+  const entries = await collectFiles(options, encrypted, fieldIds);
   const version = options.version ?? 1;
   const deletedFiles: FileForEncoding[] = (options.deletedFiles ?? []).flatMap((file) => {
     if (file.addedSnapshotId === undefined || file.dataSequenceNumber === undefined) {
@@ -492,7 +536,7 @@ export async function buildIcebergFromFields(
       return {
         path: `${storePath}/${wire.relativePath}`,
         relativePath: wire.relativePath,
-        sizeInBytes: segment.bytes,
+        sizeInBytes: BigInt(wire.sizeInBytes),
         recordCount,
         firstRowId: origin.firstRowId,
         partitionStartMs: segment.partitionStartMs,
@@ -592,17 +636,14 @@ async function buildMaintenanceSnapshot(
   const deleteFiles = (record.deleteFiles ?? []).filter(
     (file) => !removedPaths.has(file.referencedDataFile),
   );
-  // スキーマだけでは JSON の Shredding 構成を復元できない。期限切れ処理や鍵の移行でも引き継ぐ。
-  const shredded = shreddedColumnsOf(record.metadataBytes);
   const { fileOrigins, deleteManifestPath, deleteManifestBytes, ...artifacts } =
     await encodeIcebergSnapshot({
       retained,
       directory,
       table: record.table,
       previous: record,
-      ...(shredded === undefined
-        ? {}
-        : { properties: { "ake.shredded-columns": shredded.join(",") } }),
+      // スキーマだけでは JSON の Shredding 構成を復元できない。期限切れ処理や鍵の移行でも引き継ぐ。
+      properties: storedShreddingProperties(record),
       version,
       operation,
       ...(partition === undefined ? {} : { partition }),
@@ -668,14 +709,41 @@ async function buildMaintenanceSnapshot(
   };
 }
 
+/** 対象版のカタログを正本とし、空のテーブルでもスキーマ全体を照合する */
+async function buildFromSnapshot(
+  options: BuildIcebergOptions | BuildIcebergJsonOptions,
+  fields: readonly IcebergFieldDefinition[],
+): Promise<IcebergTableData> {
+  const record = options.snapshot.records.get(options.table);
+  if (record === undefined) {
+    throw new Error(`missing snapshot catalog record: table=${options.table}`);
+  }
+  const schema = resolvedSchemaOfMetadata(record.metadataBytes, "reject");
+  if (schema === undefined) {
+    throw new SchemaMismatchError(options.table);
+  }
+  if (!(await matchesIcebergSchema(record, fields))) {
+    throw new SchemaMismatchError(options.table);
+  }
+  if ("jsonSchema" in options) {
+    const shredding = ensureShreddingMatches(record, options.jsonSchema, options.properties);
+    return buildIcebergFromFields({
+      ...options,
+      ...schema,
+      properties: { ...options.properties, ...shredding },
+    });
+  }
+  return buildIcebergFromFields({ ...options, ...schema });
+}
+
 /** スカラーカラムのテーブルから Iceberg v3 のメタデータを組み立てる */
 export function buildIcebergTable(options: BuildIcebergOptions): Promise<IcebergTableData> {
-  return buildIcebergFromFields({ ...options, fields: fieldsOf(options.schema) });
+  return buildFromSnapshot(options, fieldsOf(options.schema));
 }
 
 /** JSON テーブルから Iceberg v3 のメタデータを組み立てる */
 export function buildIcebergJsonTable(options: BuildIcebergJsonOptions): Promise<IcebergTableData> {
-  return buildIcebergFromFields({ ...options, fields: fieldsForJson(options.jsonSchema) });
+  return buildFromSnapshot(options, fieldsForJson(options.jsonSchema));
 }
 
 /** 削除した版に残るファイルを、新しい来歴でカタログの形に組み直す */

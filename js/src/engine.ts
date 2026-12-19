@@ -4,7 +4,13 @@
 
 import type { JsonColumnDefinition } from "./json_types.ts";
 import type { PartitionHistory } from "./partition.ts";
-import type { FieldDefinition, PartitionDefinition, PartitionSpec } from "./schema.ts";
+import type {
+  FieldDefinition,
+  ResolvedFieldDefinition,
+  PartitionDefinition,
+  PartitionSpec,
+  TableFieldIds,
+} from "./schema.ts";
 import type { StorageBackend } from "./storage/backend.ts";
 import { AkeEngine } from "./wasm.ts";
 import type {
@@ -189,9 +195,14 @@ export class EngineRunner {
   }
 
   /** テーブルを作る */
-  createTable(name: string, fields: readonly FieldDefinition[], partition?: PartitionSpec): void {
+  createTable(
+    name: string,
+    fields: readonly FieldDefinition[],
+    partition?: PartitionSpec,
+    partitionColumnId?: number,
+  ): void {
     this.#ensureUsable();
-    this.#tables.set(name, this.#engine.createTable(name, fields, partition));
+    this.#tables.set(name, this.#engine.createTable(name, fields, partition, partitionColumnId));
   }
 
   /** partition spec の履歴を持つテーブルを作る */
@@ -200,11 +211,18 @@ export class EngineRunner {
     fields: readonly FieldDefinition[],
     partitions: readonly (readonly PartitionDefinition[])[],
     defaultSpecId: number,
+    partitionColumnId?: number,
   ): void {
     this.#ensureUsable();
     this.#tables.set(
       name,
-      this.#engine.createTableWithHistory(name, fields, partitions, defaultSpecId),
+      this.#engine.createTableWithHistory(
+        name,
+        fields,
+        partitions,
+        defaultSpecId,
+        partitionColumnId,
+      ),
     );
   }
 
@@ -236,6 +254,16 @@ export class EngineRunner {
       throw new RangeError(`unknown table: name=${name}`);
     }
     return this.#engine.partitionSpecs(tableId);
+  }
+
+  /** テーブルの field ID を返す。共有しているエンジンの既存登録を読むために使う */
+  fieldIdsOf(name: string): TableFieldIds {
+    this.#ensureUsable();
+    const tableId = this.#tables.get(name);
+    if (tableId === undefined) {
+      throw new RangeError(`unknown table: name=${name}`);
+    }
+    return this.#engine.tableFieldIds(tableId);
   }
 
   /** テーブルのスキーマを、末尾へのカラム追加で広げる */
@@ -272,11 +300,21 @@ export class EngineRunner {
     payload: string,
     shredded: readonly string[],
     partition: readonly PartitionDefinition[],
+    fieldIds?: readonly number[],
+    partitionColumnId?: number,
   ): void {
     this.#ensureUsable();
     this.#tables.set(
       name,
-      this.#engine.createJsonTable(name, columns, payload, shredded, partition),
+      this.#engine.createJsonTable(
+        name,
+        columns,
+        payload,
+        shredded,
+        partition,
+        fieldIds,
+        partitionColumnId,
+      ),
     );
   }
 
@@ -404,7 +442,7 @@ export class EngineRunner {
   async rewriteSegments(
     table: string,
     paths: readonly string[],
-    fields: readonly FieldDefinition[],
+    fields: readonly ResolvedFieldDefinition[],
     defaults: Readonly<Record<string, string>>,
     lineage: Readonly<Record<string, readonly [string, string]>> | undefined,
   ): Promise<CompactionResult> {
@@ -429,7 +467,7 @@ export class EngineRunner {
   async #rewriteSegments(
     tableId: number,
     paths: readonly string[],
-    fields: readonly FieldDefinition[],
+    fields: readonly ResolvedFieldDefinition[],
     defaults: Readonly<Record<string, string>>,
     lineage: Readonly<Record<string, readonly [string, string]>> | undefined,
   ): Promise<CompactionResult> {

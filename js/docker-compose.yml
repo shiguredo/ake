@@ -1,0 +1,46 @@
+# Ake のリモート結合テストで使う kikyo-local と Apache Polaris を起動する。
+#
+# kikyo-local は S3 互換 API と S3 Tables の管理 API、Iceberg REST API を提供する。
+# Polaris は kikyo-local の S3 をストレージに使う Iceberg REST Catalog を提供する。
+# カタログの作成とトークンの取得は結合テストの準備時に行う。
+
+services:
+  kikyo-local:
+    # GHCR の latest は手動更新のため、検証したイメージの digest を固定する
+    image: ghcr.io/shiguredo/kikyo-local@sha256:b98a93b891ee620432b08b331082243c7ff31e0cae47566675999a44266a9063
+    ports:
+      # テストはホストから 127.0.0.1 で接続する
+      - "127.0.0.1:9000:9000"
+    tmpfs:
+      - /data
+    environment:
+      KIKYO_LOCAL_ACCESS_KEY: admin
+      KIKYO_LOCAL_SECRET_KEY: admin
+      KIKYO_LOCAL_DATA_DIR: /data
+
+  polaris:
+    # Apache Polaris 1.9.1 のイメージを digest で固定する
+    image: apache/polaris:1.9.1@sha256:f2a9a03f4e6ef40045c629bbd0d83d404f638e5900759438f5f4b6711a93d61c
+    ports:
+      # 8181 は REST API、8182 はヘルスチェックとメトリクスである
+      - "127.0.0.1:8181:8181"
+      - "127.0.0.1:8182:8182"
+    depends_on:
+      - kikyo-local
+    environment:
+      # テスト専用の root 資格情報。新しいコンテナでは in-memory の
+      # メタストアが起動ごとに空になるため、ブートストラップで root を作る
+      POLARIS_BOOTSTRAP_CREDENTIALS: POLARIS,root,s3cr3t
+      # ブラウザの結合テストはテストページのオリジンから直接 Polaris を呼ぶ
+      QUARKUS_HTTP_CORS_ENABLED: "true"
+      QUARKUS_HTTP_CORS_ORIGINS: "http://localhost:${AKE_REMOTE_E2E_PORT:-5179}"
+      QUARKUS_HTTP_CORS_METHODS: GET,POST,PUT,DELETE,HEAD,OPTIONS
+      QUARKUS_HTTP_CORS_HEADERS: authorization,content-type,idempotency-key
+      # コンテナ内にログファイルを書かない
+      QUARKUS_LOG_FILE_ENABLED: "false"
+      # Polaris 自身が kikyo-local へ metadata を書くための資格情報である
+      AWS_ACCESS_KEY_ID: admin
+      AWS_SECRET_ACCESS_KEY: admin
+      AWS_REGION: us-east-1
+      # Ake は既定の名前空間レイアウトに縛られない場所へテーブルを作る
+      polaris.features."ALLOW_UNSTRUCTURED_TABLE_LOCATION": "true"

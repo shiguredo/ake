@@ -12,18 +12,23 @@ export {
   SchemaMismatchError,
   SnapshotOpenError,
   TableKindMismatchError,
+  UnsupportedFormatError,
   UnpublishedSegmentsError,
 } from "./iceberg/errors.ts";
 export { StoreEncryptionError } from "./encryption/errors.ts";
-export { UnsupportedFormatError } from "./iceberg/encode.ts";
 export type { RetentionOptions } from "./iceberg/retention.ts";
 export type {
   CatalogSnapshot,
   CompactionOptions,
   IcebergStoreOptions as StoreOptions,
   StorePushOptions,
+  StorePushStateOptions,
   UnsupportedOptions,
 } from "./iceberg/store.ts";
+export { PushStateInitializationRequiredError } from "./remote/push_errors.ts";
+export { IcebergRestCatalogError } from "./remote/iceberg_rest_catalog.ts";
+export { IcebergRestProtocolError } from "./remote/iceberg_rest_types.ts";
+export { S3ClientError } from "./remote/s3.ts";
 export { bearerAuth, sigV4Auth } from "./remote/auth.ts";
 export type { AuthRequest, RequestAuth, SigV4AuthOptions } from "./remote/auth.ts";
 export type { IcebergRestCatalogClientOptions } from "./remote/iceberg_rest_catalog.ts";

@@ -14,9 +14,8 @@ use alloc::vec::Vec;
 
 use nojson::{JsonParseError, JsonValueKind, RawJson, RawJsonValue};
 
-use super::schema::parse_fields;
+use super::schema::{ResolvedSchema, parse_fields};
 use super::{DeleteFileTotals, FileTotals};
-use crate::parquet::schema::Field;
 
 /// Iceberg v3 のテーブルだけを扱うことを確かめる。
 const EXPECTED_FORMAT_VERSION: i64 = 3;
@@ -41,11 +40,13 @@ pub struct SnapshotHistoryEntry {
     /// スナップショットの summary。値はすべて文字列である。
     pub summary: BTreeMap<String, String>,
     /// このスナップショットが使ったスキーマの ID。
-    pub schema_id: i64,
-    /// このスナップショットが使ったスキーマの、ユーザーのカラム定義。
     ///
-    /// 保持する版の metadata から読み直したときに、`schemas` を組み直すために使う。
-    pub schema_fields: Vec<Field>,
+    /// 次の版の生成時は 0 以上の `i32` に収まり、同じ ID が同じ論理定義を指す必要がある。
+    pub schema_id: i64,
+    /// このスナップショットが使った確定済みのスキーマ。
+    ///
+    /// この版の `schema-id` から読み取ったカラムの定義と ID を保ち、`schemas` を組み直す。
+    pub schema: ResolvedSchema,
 }
 
 /// 過去の metadata.json の履歴 1 つ分。
@@ -68,8 +69,13 @@ pub struct PreviousMetadata {
     pub snapshot_id: i64,
     /// 現在のスナップショットを作った時刻 (エポックミリ秒)。
     pub timestamp_ms: i64,
-    /// パーティション用のカラムを除いた、ユーザーのカラム定義。
-    pub fields: Vec<Field>,
+    /// パーティション用のカラムを含めた確定済みのスキーマ。
+    ///
+    /// 次の版でカラムを追加するときは [`crate::iceberg::schema::resolve_field_ids`] の
+    /// `previous` に渡す。VARIANT の切り出し定義は Iceberg のスキーマには含まれない。
+    pub schema: ResolvedSchema,
+    /// 旧形式の manifest 記録でも、作成時の partition field ID を spec ID から復元できる。
+    pub partition_field_ids: BTreeMap<i32, Vec<i32>>,
 }
 
 /// metadata.json を組み立てるときに渡す内容。
@@ -96,7 +102,7 @@ pub(crate) struct MetadataInput<'a> {
     /// manifest list の場所。
     pub(crate) manifest_list_path: &'a str,
     /// パーティション用のカラムを含む、最後の field ID。
-    pub(crate) last_column_id: usize,
+    pub(crate) last_column_id: i32,
     /// 現在のスキーマの ID。
     pub(crate) schema_id: i32,
     /// このスナップショットの操作。`append`、`replace`、`delete` のいずれか。
@@ -449,7 +455,66 @@ fn parse_object<'text>(text: &'text str) -> Result<RawJson<'text>, String> {
     ))
 }
 
+/// 現在の版と保持する版のどちらも、記録された schema ID でスキーマを探す。
+fn read_schema(root: RawJsonValue<'_, '_>, schema_id: i64) -> Result<ResolvedSchema, String> {
+    let schemas: Vec<RawJsonValue<'_, '_>> = required(root, "schemas", "iceberg metadata")?;
+    let mut selected = None;
+    for schema in schemas {
+        let id: i64 = required(schema, "schema-id", "iceberg metadata")?;
+        if id == schema_id && selected.replace(schema).is_some() {
+            return Err(format!(
+                "invalid iceberg metadata: duplicate schema-id={schema_id}"
+            ));
+        }
+    }
+    let schema = selected.ok_or_else(|| {
+        format!("invalid iceberg metadata: schema is missing: schema-id={schema_id}")
+    })?;
+    let schema_type: String = required(schema, "type", "iceberg schema")?;
+    if schema_type != "struct" {
+        return Err(format!(
+            "invalid iceberg schema type: expected=struct, actual={schema_type}"
+        ));
+    }
+    let fields = schema
+        .to_member("fields")
+        .map_err(|error| format!("invalid iceberg schema: {error}"))?
+        .required()
+        .map_err(|error| format!("invalid iceberg schema: {error}"))?;
+    parse_fields(fields)
+}
+
+/// 保存した manifest と照合するために、各 spec のフィールド順で ID を取り出す。
+fn read_partition_field_ids(root: RawJsonValue<'_, '_>) -> Result<BTreeMap<i32, Vec<i32>>, String> {
+    let specs: Option<Vec<RawJsonValue<'_, '_>>> =
+        optional(root, "partition-specs", "iceberg metadata")?;
+    let mut result = BTreeMap::new();
+    for spec in specs.unwrap_or_default() {
+        let spec_id: i32 = required(spec, "spec-id", "iceberg partition spec")?;
+        let fields: Vec<RawJsonValue<'_, '_>> = required(spec, "fields", "iceberg partition spec")?;
+        let ids = fields
+            .into_iter()
+            .map(|field| required(field, "field-id", "iceberg partition field"))
+            .collect::<Result<Vec<i32>, _>>()?;
+        if result.insert(spec_id, ids).is_some() {
+            return Err(format!(
+                "invalid iceberg metadata: duplicate spec-id={spec_id}"
+            ));
+        }
+    }
+    Ok(result)
+}
+
 /// 保存済みの metadata.json から、次の版を作るための値を読み取る。
+///
+/// `current-schema-id` の参照先から、カラム順に依存せず記録された field ID を読み取る。
+/// 未指定の ID は補わない。次の場合はエラーを返す。
+///
+/// - Iceberg v3 の JSON オブジェクトではない、必須項目を読めない、または参照先がない
+/// - スキーマが未対応の型を含むか、末尾のカラムが NULL を許容する `timestamptz` 型の
+///   `_ake_partition_start` ではない
+/// - カラムの名前や ID が [`crate::iceberg::schema::resolve_field_ids`] の条件を満たさない
+/// - `last-column-id` がパーティション用カラムを含む最大 field ID と異なる
 pub fn read_previous(text: &str) -> Result<PreviousMetadata, String> {
     let json = parse_object(text)?;
     let root = json.value();
@@ -458,35 +523,35 @@ pub fn read_previous(text: &str) -> Result<PreviousMetadata, String> {
     let snapshot_id: i64 = required(root, "current-snapshot-id", "iceberg metadata")?;
     let timestamp_ms: i64 = required(root, "last-updated-ms", "iceberg metadata")?;
     let current_schema_id: i64 = required(root, "current-schema-id", "iceberg metadata")?;
-    let schemas: Vec<RawJsonValue<'_, '_>> = required(root, "schemas", "iceberg metadata")?;
-    let schema = schemas
-        .into_iter()
-        .find(|schema| {
-            let id: Option<i64> = optional(*schema, "schema-id", "iceberg metadata")
-                .ok()
-                .flatten();
-            id == Some(current_schema_id)
-        })
-        .ok_or_else(|| {
-            format!("invalid iceberg metadata: schema is missing: schema-id={current_schema_id}")
-        })?;
-    let fields = schema
-        .to_member("fields")
-        .map_err(|error| format!("invalid iceberg schema: {error}"))?
-        .required()
-        .map_err(|error| format!("invalid iceberg schema: {error}"))?;
+    let schema = read_schema(root, current_schema_id)?;
+    // Ake はカラムの削除に対応しない。過去に使った ID を再利用しないよう、現在の
+    // スキーマからは再現できない最大 ID が記録されている場合も拒否する。
+    let recorded: i64 = required(root, "last-column-id", "iceberg metadata")?;
+    let maximum = schema.last_column_id();
+    if recorded != i64::from(maximum) {
+        return Err(format!(
+            "invalid iceberg metadata: last-column-id does not match the schema: expected={maximum}, actual={recorded}"
+        ));
+    }
     Ok(PreviousMetadata {
         table_uuid,
         next_row_id,
         snapshot_id,
         timestamp_ms,
-        fields: parse_fields(fields)?,
+        schema,
+        partition_field_ids: read_partition_field_ids(root)?,
     })
 }
 
 /// 保存済みの metadata.json から、指定した manifest list を指すスナップショットを読む。
 ///
 /// 戻り値は、履歴に載せるスナップショットと、その metadata.json の履歴である。
+/// スキーマは `current-schema-id` ではなく、そのスナップショットの `schema-id` から読む。
+/// 過去の版では最大 field ID が現在と異なることがあるため、`last-column-id` とは比較しない。
+///
+/// Iceberg v3 の JSON オブジェクトではない、指定したスナップショットやそのスキーマがない、
+/// 必須項目を読めない、またはカラムの定義や field ID が [`read_previous`] と同じ条件を
+/// 満たさない場合はエラーを返す。
 pub fn read_history(
     text: &str,
     manifest_list_path: &str,
@@ -517,25 +582,7 @@ pub fn read_history(
     let added_rows = nullable_i64(snapshot, "added-rows", "iceberg snapshot")?.unwrap_or_default();
     let summary = string_map(snapshot, "summary", "iceberg snapshot")?;
     let schema_id: i64 = required(snapshot, "schema-id", "iceberg snapshot")?;
-    // このスナップショットが使ったスキーマを、metadata の schemas から探す
-    let schemas: Vec<RawJsonValue<'_, '_>> = required(root, "schemas", "iceberg metadata")?;
-    let schema = schemas
-        .into_iter()
-        .find(|schema| {
-            let id: Option<i64> = optional(*schema, "schema-id", "iceberg metadata")
-                .ok()
-                .flatten();
-            id == Some(schema_id)
-        })
-        .ok_or_else(|| {
-            format!("invalid iceberg metadata: schema is missing: schema-id={schema_id}")
-        })?;
-    let fields_value = schema
-        .to_member("fields")
-        .map_err(|error| format!("invalid iceberg metadata: {error}"))?
-        .required()
-        .map_err(|error| format!("invalid iceberg metadata: {error}"))?;
-    let schema_fields = parse_fields(fields_value)?;
+    let schema = read_schema(root, schema_id)?;
     let last_updated_ms: i64 = required(root, "last-updated-ms", "iceberg metadata")?;
     Ok((
         SnapshotHistoryEntry {
@@ -548,7 +595,7 @@ pub fn read_history(
             added_rows,
             summary,
             schema_id,
-            schema_fields,
+            schema,
         },
         MetadataLogEntry {
             timestamp_ms: last_updated_ms,
@@ -605,7 +652,7 @@ mod tests {
             added_rows: 2,
             next_row_id: 7,
             manifest_list_path: "opfs://ake/tables/events/metadata/snap-99.avro",
-            last_column_id: 2,
+            last_column_id: 3,
             schema_id: 0,
             operation: "append",
             history_schemas: &[],
@@ -645,7 +692,10 @@ mod tests {
             added_rows: 1,
             summary,
             schema_id: 0,
-            schema_fields: Vec::new(),
+            schema: crate::iceberg::schema::test_schema(&[
+                Field::new("id", DataType::Int64),
+                Field::nullable("label", DataType::String),
+            ]),
         }
     }
 
@@ -892,8 +942,8 @@ mod tests {
             metadata_path: String::from("opfs://ake/tables/events/metadata/v1.metadata.json"),
         }];
         let fields = [
-            Field::new("id", DataType::Int64),
-            Field::nullable("label", DataType::String),
+            Field::new("id", DataType::Int64).with_field_id(1),
+            Field::nullable("label", DataType::String).with_field_id(2),
         ];
         for entry in &mut history {
             entry.schema_id = i64::from(crate::iceberg::schema::schema_id(&fields));
@@ -915,7 +965,25 @@ mod tests {
         assert_eq!(previous.table_uuid, "00000000-0000-4000-8000-000000000000");
         assert_eq!(previous.next_row_id, 7);
         assert_eq!(previous.snapshot_id, 99);
-        assert_eq!(previous.fields, fields);
+        assert_eq!(previous.partition_field_ids[&0], [1000]);
+        assert_eq!(
+            previous.schema.partition_column_id(),
+            crate::iceberg::schema::PARTITION_COLUMN_ID
+        );
+        assert_eq!(
+            previous.schema,
+            crate::iceberg::schema::test_schema(&fields)
+        );
+        // 追記のみのテーブルでは大きすぎる last-column-id も不正である。現在の最大 ID で
+        // 書き戻すと、過去に使われていた ID を新しい列に割り当てかねない。
+        for invalid in [2, 4, i64::MAX] {
+            let changed = text.replace(
+                "\"last-column-id\":3",
+                &alloc::format!("\"last-column-id\":{invalid}"),
+            );
+            let error = read_previous(&changed).expect_err("最大 ID の不一致を拒否する");
+            assert!(error.contains("last-column-id"), "実際のエラー: {error}");
+        }
         let (snapshot, metadata_log) = read_history(
             text,
             "opfs://ake/tables/events/metadata/snap-3.avro",
@@ -923,10 +991,30 @@ mod tests {
         )
         .expect("履歴を読める");
         assert_eq!(snapshot.snapshot_id, 3);
+        assert_eq!(snapshot.schema, previous.schema);
         // 履歴の parent-snapshot-id も読み直せる
         assert_eq!(snapshot.parent_snapshot_id, Some(2));
         assert_eq!(snapshot.first_row_id, 30);
         assert_eq!(metadata_log.timestamp_ms, 1_700_000_000_099);
+    }
+
+    /// schema ID が曖昧な場合や struct 以外の型が記録されている場合は、先頭の定義を流用しない。
+    #[test]
+    fn read_previous_rejects_ambiguous_or_non_struct_schemas() {
+        let schema = crate::iceberg::schema::schema_json(&[Field::new("id", DataType::Int64)]);
+        let id = crate::iceberg::schema::schema_id(&[Field::new("id", DataType::Int64)]);
+        let metadata = |schemas: &str| {
+            alloc::format!(
+                r#"{{"format-version":3,"table-uuid":"00000000-0000-4000-8000-000000000000","last-updated-ms":5,"next-row-id":0,"current-snapshot-id":10,"current-schema-id":{id},"last-column-id":2,"schemas":[{schemas}]}}"#
+            )
+        };
+        read_previous(&metadata(&schema)).expect("単一の struct は読み込める");
+        let duplicate = metadata(&alloc::format!("{schema},{schema}"));
+        let error = read_previous(&duplicate).expect_err("重複したスキーマ ID は拒否する");
+        assert!(error.contains("duplicate"), "実際のエラー: {error}");
+        let error = read_previous(&metadata(&schema.replace("struct", "list")))
+            .expect_err("struct 以外は拒否する");
+        assert!(error.contains("struct"), "実際のエラー: {error}");
     }
 
     /// v3 以外の metadata は、v3 として解釈せずに拒否する。

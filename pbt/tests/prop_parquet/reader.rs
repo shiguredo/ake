@@ -5,12 +5,14 @@
 
 use std::cell::Cell as Counter;
 
+use ake::iceberg::schema::MAX_FIELD_ID;
 use ake::parquet::column::{Column, ColumnBatch};
 use ake::parquet::compression::Compression;
 use ake::parquet::encoder::{EncoderOptions, ParquetEncoder};
 use ake::parquet::error::Error;
 use ake::parquet::reader::{ParquetReader, ReadLimits, read_footer};
 use ake::parquet::schema::{DataType, Field, Schema};
+use ake::parquet::{plan_push_file, rewrite_footer_field_ids};
 use pbt::parquet_reader::{self, Cell};
 
 use super::encoder::{sample_batch, sample_field};
@@ -34,6 +36,105 @@ fn projected_cells(column: &ake::parquet::reader::ProjectedColumn) -> Vec<Option
         None => Column::new(column.values.clone()),
     };
     parquet_reader::cells(&output)
+}
+
+/// 正の field ID を ZigZag 符号化した際に、可変長整数の長さが変わる境界を並べ替える。
+/// 根拠: Apache Thrift の "Thrift Compact protocol encoding" の整数型の符号化規則。
+/// 将来の改訂で変更される可能性がある。
+fn sample_ids(ctx: &mut noprop::TestCaseContext) -> [i32; 10] {
+    let mut ids = [
+        1,
+        63,
+        64,
+        8191,
+        8192,
+        1_048_575,
+        1_048_576,
+        134_217_727,
+        134_217_728,
+        MAX_FIELD_ID,
+    ];
+    for index in 1..ids.len() {
+        let other = noprop::sample_usize_in(ctx, 0..=index);
+        ids.swap(index, other);
+    }
+    ids
+}
+
+/// 交換や長さの増減を含む ID の変換と逆変換で、Footer 全体が元のバイト列に戻る。
+/// 送信用に行リネージを外す場合は、送信先の ID で最初から予約列を含めずに書いた
+/// ファイルと一致する。複数ローグループにまたがる辞書ページのオフセットと統計も比較する。
+#[test]
+fn prop_rewrite_footer_field_ids() -> noprop::TestResult {
+    let seed = noprop::seed_from_env_or_time("AKE_PBT_SEED")?;
+    let mut runner = noprop::Runner::new(seed);
+    runner.run(256, |ctx| {
+        let from = sample_ids(ctx);
+        let to = sample_ids(ctx);
+        // 列追加前のファイルにはない ID も対応表に残す。
+        let count = noprop::sample_usize_in(ctx, 1..=from.len() - 1);
+        let mut local = vec![Field::nullable("payload", DataType::Variant).with_field_id(from[0])];
+        for (index, &id) in from.iter().take(count).enumerate().skip(1) {
+            local.push(sample_field(ctx, index).with_field_id(id));
+        }
+        let remote = Schema::new(
+            local
+                .iter()
+                .cloned()
+                .zip(to)
+                .map(|(field, id)| field.with_field_id(id))
+                .collect(),
+        )?;
+        // Apache Iceberg Table Spec v3 "Metadata Columns" の予約 ID。将来変更される可能性がある。
+        local.push(Field::nullable("_row_id", DataType::Int64).with_field_id(2_147_483_540));
+        local.push(
+            Field::nullable("_last_updated_sequence_number", DataType::Int64)
+                .with_field_id(2_147_483_539),
+        );
+        let options = EncoderOptions {
+            statistics: noprop::sample_bool(ctx),
+            compression: noprop::sample_choice(
+                ctx,
+                &[Compression::Zstd, Compression::Uncompressed],
+            ),
+            ..EncoderOptions::default()
+        };
+        let mut encoder = ParquetEncoder::new(Schema::new(local.clone())?, options);
+        let mut expected = ParquetEncoder::new(remote, options);
+        for _ in 0..noprop::sample_usize_in(ctx, 0..=4) {
+            let batch = sample_batch(ctx, &local)?;
+            encoder.append_batch(&batch)?;
+            expected.append_batch(&ColumnBatch::new(batch.columns()[..count].to_vec())?)?;
+            encoder.flush_row_group()?;
+            expected.flush_row_group()?;
+        }
+        encoder.finish()?;
+        expected.finish()?;
+        let bytes = encoder.drain();
+        let footer = read_footer(&bytes, bytes.len() as u64, bytes.len())?;
+        let start = bytes.len() - 8 - footer.footer_bytes();
+        let metadata = &bytes[start..bytes.len() - 8];
+        let rewritten = rewrite_footer_field_ids(metadata, &from, &to)?;
+        assert_eq!(rewrite_footer_field_ids(&rewritten, &to, &from)?, metadata);
+
+        // 予約列を除去する際に、ページの切り詰めや末尾の余分なデータを受け付けない。
+        assert!(plan_push_file(metadata, start as u64 - 1, &from, &to).is_err());
+        assert!(plan_push_file(metadata, start as u64 + 1, &from, &to).is_err());
+        let plan =
+            plan_push_file(metadata, start as u64, &from, &to)?.expect("行リネージを取り除く");
+        let mut pushed = Vec::new();
+        for range in plan.ranges {
+            pushed.extend_from_slice(
+                &bytes[usize::try_from(range.start)?..usize::try_from(range.end)?],
+            );
+        }
+        pushed.extend_from_slice(&plan.metadata);
+        pushed.extend_from_slice(&u32::try_from(plan.metadata.len())?.to_le_bytes());
+        pushed.extend_from_slice(b"PAR1");
+        assert_eq!(pushed, expected.drain());
+        Ok(())
+    })?;
+    Ok(())
 }
 
 /// エンコーダーが書いたファイルを読み戻すと、追加した内容に戻る。
@@ -65,8 +166,17 @@ fn prop_reader_restores_what_the_encoder_wrote() -> noprop::TestResult {
             noprop::sample_with_boundaries(ctx, &[1, 16], noprop::Ratio::one_nth(5), |ctx| {
                 noprop::sample_usize_in(ctx, 1..=5)
             });
+        // ID を省略する列と、列位置に依存しない ID を明示する列を混ぜる。
         let fields: Vec<Field> = (0..column_count)
-            .map(|index| sample_field(ctx, index))
+            .map(|index| {
+                let field = sample_field(ctx, index);
+                if noprop::sample_bool(ctx) {
+                    let id = i32::try_from(column_count - index).expect("カラム数は 16 以下");
+                    field.with_field_id(id)
+                } else {
+                    field
+                }
+            })
             .collect();
         let schema = Schema::new(fields.clone())?;
         let options = EncoderOptions {
@@ -106,6 +216,7 @@ fn prop_reader_restores_what_the_encoder_wrote() -> noprop::TestResult {
         let bytes = encoder.drain();
 
         let reader = ParquetReader::new(&bytes)?;
+        // ID の有無と値を含め、書いたスキーマがそのまま戻る。
         assert_eq!(reader.schema(), &schema);
         assert_eq!(reader.num_row_groups(), expected.len());
         let total_rows: usize = expected.iter().map(|row_group| row_group[0].len()).sum();

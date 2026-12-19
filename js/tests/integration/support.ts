@@ -1,10 +1,25 @@
 // 実サービス結合テストで共通に使う処理。
 //
-// kikyo-local は認証を有効にすると、warehouse バケットを署名付きの S3 リクエストで
-// 先に作る必要がある。テスト自身が S3 クライアントの署名処理を使ってバケットを
-// 用意することで、CI に別の S3 クライアントを追加しない。
+// S3 Tables は管理 API でテーブルバケットを作り、Polaris は S3 互換 API で
+// 通常のバケットを用意する。いずれも Ake の署名処理を使う。
 
+import { IcebergRestCatalogError } from "../../src/remote/iceberg_rest_catalog.ts";
+import { S3ObjectClient } from "../../src/remote/s3.ts";
 import { sha256Hex, signAwsRequest } from "../../src/remote/sig_v4.ts";
+import type { IntegrationCatalog } from "./catalog.ts";
+
+/** REST カタログの拒否応答だけを取り出し、接続エラーや成功とは区別する */
+export async function restErrorOf(operation: Promise<unknown>): Promise<IcebergRestCatalogError> {
+  try {
+    await operation;
+  } catch (error) {
+    if (error instanceof IcebergRestCatalogError) {
+      return error;
+    }
+    throw error;
+  }
+  throw new Error("REST catalog operation must fail");
+}
 
 /** 環境変数を取り出す。設定されていなければ結合テストを実行できないため失敗する */
 export function environmentOf(name: string): string {
@@ -27,6 +42,49 @@ export interface IntegrationBucket {
   readonly accessKeyId: string;
   /** シークレットアクセスキー */
   readonly secretAccessKey: string;
+}
+
+/** S3 互換 API の接続先と、通常の S3 操作および Polaris で使うバケット */
+export function integrationBucket(): IntegrationBucket {
+  return {
+    endpoint: environmentOf("AKE_REMOTE_S3_ENDPOINT"),
+    region: environmentOf("AKE_REMOTE_S3_REGION"),
+    bucket: environmentOf("AKE_REMOTE_S3_BUCKET"),
+    accessKeyId: environmentOf("AKE_REMOTE_S3_ACCESS_KEY_ID"),
+    secretAccessKey: environmentOf("AKE_REMOTE_S3_SECRET_ACCESS_KEY"),
+  };
+}
+
+/** カタログが返した S3 URI に直接アクセスするクライアント */
+export function integrationStorage(): S3ObjectClient {
+  const { endpoint, region, accessKeyId, secretAccessKey } = integrationBucket();
+  return new S3ObjectClient({ endpoint, region, credentials: { accessKeyId, secretAccessKey } });
+}
+
+/** カタログごとに保存先を用意して、ブラウザにも渡せる接続設定を返す */
+export async function prepareCatalog(): Promise<IntegrationCatalog> {
+  const type = environmentOf("AKE_REMOTE_CATALOG");
+  const uri = environmentOf("AKE_REMOTE_REST_URI");
+  const bucket = integrationBucket();
+  if (type === "s3tables") {
+    const { region, accessKeyId, secretAccessKey } = bucket;
+    const managementEndpoint = environmentOf("AKE_REMOTE_S3TABLES_ENDPOINT");
+    const warehouse = await createS3TablesBucket(
+      { managementEndpoint, region, accessKeyId, secretAccessKey },
+      `ake-${crypto.randomUUID()}`,
+    );
+    return { type, uri, warehouse, region, credentials: { accessKeyId, secretAccessKey } };
+  }
+  if (type === "polaris") {
+    await ensureBucket(bucket);
+    return {
+      type,
+      uri,
+      warehouse: environmentOf("AKE_REMOTE_REST_WAREHOUSE"),
+      token: environmentOf("AKE_REMOTE_REST_TOKEN"),
+    };
+  }
+  throw new Error(`expected s3tables or polaris: AKE_REMOTE_CATALOG=${type}`);
 }
 
 /**

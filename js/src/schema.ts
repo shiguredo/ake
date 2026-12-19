@@ -88,12 +88,80 @@ export type BatchOf<TableSchema extends Schema> = {
 /** カラム名から既定値への対応 */
 export type ColumnDefaults = Readonly<Record<string, Validated>>;
 
-/** カラム 1 つ分の定義 */
+/** 登録時のカラム定義。新しいカラムは Rust が ID を割り当てる */
 export interface FieldDefinition {
   readonly name: string;
   readonly type: ValueType;
   /** NULL を許容するかどうか */
   readonly nullable: boolean;
+  /** 既存カラムを登録するときに引き継ぐ Iceberg の field ID */
+  readonly id?: number;
+}
+
+/** 採番後のカラム定義。読み取り、書き直し、統計の照合では ID を省略できない */
+export type ResolvedFieldDefinition = FieldDefinition & { readonly id: number };
+
+/** エンジンが採番し、Iceberg のスキーマに永続化するカラムの ID */
+export interface TableFieldIds {
+  /** JSON テーブルでは型付きカラムの次に payload が続く */
+  readonly fields: readonly { readonly name: string; readonly id: number }[];
+  /** パーティション用カラム `_ake_partition_start` の field ID */
+  readonly partitionColumnId: number;
+}
+
+/** テーブルのカラムに割り当てられる Iceberg の field ID かを確かめる */
+export function isValidFieldId(value: unknown): value is number {
+  return typeof value === "number" && Number.isInteger(value) && value > 0 && value <= MAX_FIELD_ID;
+}
+
+/**
+ * 公開済みと未公開のスキーマで、両方にあるカラムの ID が一致するかを確かめる
+ *
+ * どちらが新しくても、末尾追加なら共通部分と合成カラムの ID は変わらない。
+ */
+export function compatibleFieldIds(left: TableFieldIds, right: TableFieldIds): boolean {
+  return (
+    left.partitionColumnId === right.partitionColumnId &&
+    left.fields.every((field, index) => {
+      const other = right.fields[index];
+      return other === undefined || (field.name === other.name && field.id === other.id);
+    })
+  );
+}
+
+/** 登録時だけ、保存した定義の後ろに未採番のカラムを追加できる */
+export function registrationFieldsOf(
+  fields: readonly FieldDefinition[],
+  ids: TableFieldIds,
+): readonly FieldDefinition[] {
+  const count = ids.fields.length;
+  return [...resolvedFieldsOf(fields.slice(0, count), ids), ...fields.slice(count)];
+}
+
+/** 登録後は全カラムの ID を必須にし、列数、順序、名前と明示された ID を照合する */
+export function resolvedFieldsOf<Field extends { readonly name: string; readonly id?: number }>(
+  fields: readonly Field[],
+  ids: TableFieldIds,
+): readonly (Field & { readonly id: number })[] {
+  if (ids.fields.length !== fields.length) {
+    throw new RangeError(
+      `field id count does not match schema: expected=${ids.fields.length}, actual=${fields.length}`,
+    );
+  }
+  return fields.map((field, index) => {
+    const stored = ids.fields[index];
+    if (stored?.name !== field.name) {
+      throw new RangeError(
+        `column name mismatch: index=${index}, expected=${stored?.name}, actual=${field.name}`,
+      );
+    }
+    if (field.id !== undefined && stored.id !== field.id) {
+      throw new RangeError(
+        `field id does not match column: name=${field.name}, expected=${stored.id}, actual=${field.id}`,
+      );
+    }
+    return { ...field, id: stored.id };
+  });
 }
 
 /**
@@ -270,6 +338,9 @@ export function validateDefault(field: FieldDefinition, value: unknown): Validat
   return validate(field, value);
 }
 
+/** Ake が時間 transform のソースとして追加するカラム名 */
+export const PARTITION_COLUMN_NAME = "_ake_partition_start";
+
 /**
  * Ake が予約しているカラム名
  *
@@ -282,8 +353,9 @@ export function validateDefault(field: FieldDefinition, value: unknown): Validat
 export const RESERVED_COLUMN_NAMES: ReadonlySet<string> = new Set([
   "partition_ms",
   "partition_start_ms",
-  // Iceberg の時間 transform を表す列として、メタデータに必ず追加する
-  "_ake_partition_start",
+  "_row_id",
+  "_last_updated_sequence_number",
+  PARTITION_COLUMN_NAME,
 ]);
 
 /** NULL を許容するカラムのデータ型の末尾に付ける記号 */
@@ -294,6 +366,10 @@ const INT32_MIN = -2_147_483_648;
 
 /** 32 bit 符号付き整数の最大値 */
 const INT32_MAX = 2_147_483_647;
+
+// Apache Iceberg Table Spec v3 の "Reserved Field IDs" 節では上位 200 個の ID が予約済み。
+// 将来の仕様変更時には、Rust 側の ID 上限と合わせて見直す。
+const MAX_FIELD_ID = INT32_MAX - 200;
 
 /** 64 bit 符号付き整数のビット数 */
 const INT64_BITS = 64;

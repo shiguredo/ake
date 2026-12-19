@@ -2,12 +2,13 @@
 //
 // 任意のスキーマと行を生成し、行単位の追加 (RowBuffer) とカラム単位の追加
 // (columnsFromBatch) の結果から、追加した行をそのまま復元できることを確かめる。
+// field ID の互換性は、カラムを末尾に追加する前後のスキーマで確かめる。
 // エラーパスと境界値は schema.test.ts で確かめる。
 
 import { fc, test } from "@fast-check/vitest";
 import { assert } from "vite-plus/test";
 
-import { RowBuffer, columnsFromBatch, fieldsOf } from "../src/schema.ts";
+import { RowBuffer, columnsFromBatch, compatibleFieldIds, fieldsOf } from "../src/schema.ts";
 import type { ColumnData, FieldDefinition } from "../src/schema.ts";
 import {
   batchOf,
@@ -137,6 +138,46 @@ function countReached(tableCase: TableCase, batch: Readonly<Record<string, unkno
     }
   }
 }
+
+// 合成カラム、変更用、既存カラムの順に、重複しない ID を生成する。末尾追加用に上限まで余裕を残す。
+const fieldIdsArbitrary = fc.uniqueArray(fc.integer({ min: 1, max: 1_000_000 }), {
+  minLength: 3,
+  maxLength: 12,
+});
+
+test.prop([fieldIdsArbitrary, fc.integer({ min: 1, max: 6 })])(
+  "field ID の互換性は末尾追加の前後で対称であり、共通カラムの名前か ID の変更を許さない",
+  (ids, addedCount) => {
+    const [partitionColumnId, replacement, ...columnIds] = ids;
+    assert.isDefined(partitionColumnId);
+    assert.isDefined(replacement);
+    const fields = columnIds.map((id, index) => ({ name: `column_${index}`, id }));
+    const before = { fields, partitionColumnId };
+    const maximum = Math.max(...ids);
+    const added = Array.from({ length: addedCount }, (_, index) => ({
+      name: `added_${index}`,
+      id: maximum + index + 1,
+    }));
+    const after = { fields: [...fields, ...added], partitionColumnId };
+    assert.isTrue(compatibleFieldIds(before, after));
+    assert.isTrue(compatibleFieldIds(after, before));
+
+    // 他の条件は変えず、合成カラムの ID または共通部分の 1 か所だけを変える。
+    const changedPartition = { ...before, partitionColumnId: replacement };
+    assert.isFalse(compatibleFieldIds(changedPartition, after));
+    assert.isFalse(compatibleFieldIds(after, changedPartition));
+    for (const [index, field] of fields.entries()) {
+      for (const changed of [
+        { ...field, name: "renamed" },
+        { ...field, id: replacement },
+      ]) {
+        const incompatible = { ...before, fields: fields.with(index, changed) };
+        assert.isFalse(compatibleFieldIds(incompatible, after));
+        assert.isFalse(compatibleFieldIds(after, incompatible));
+      }
+    }
+  },
+);
 
 test.prop([tableArbitrary])(
   "行単位とカラム単位のどちらで追加しても、追加した行をそのまま復元できる",

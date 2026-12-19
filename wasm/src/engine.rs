@@ -364,7 +364,8 @@ impl Engine {
 
     /// 指定したセグメントを、組み立て中のスキーマで書き直す
     ///
-    /// スキーマは末尾へのカラム追加でなければならない。追加したカラムは NULL で埋める。
+    /// 全カラムに field ID があり、スキーマは末尾へのカラム追加でなければならない。
+    /// 追加したカラムは NULL で埋める。
     /// 元のセグメントは、カタログが新しいスナップショットを公開するまで一覧に残す。
     ///
     /// `lineage` を省略した場合は行リネージを引き継がず、出力には行リネージのカラムを
@@ -379,6 +380,7 @@ impl Engine {
         let fields = core::mem::take(&mut self.fields);
         let defaults = core::mem::take(&mut self.defaults);
         let schema = ake::parquet::schema::Schema::new(fields).map_err(js_error)?;
+        crate::table::require_field_ids(&schema).map_err(js_error)?;
         let lineage = lineage.as_deref().map(parse_lineage).transpose()?;
         self.engine
             .rewrite_segments_with_schema(TableId::new(table), &paths, schema, lineage, defaults)

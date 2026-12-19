@@ -6,49 +6,35 @@
 // 接続情報は環境変数で渡す。テーブルの metadata とデータは、同じジョブで
 // 起動した kikyo-local の S3 互換 API に置かれる。
 
-import { randomUUID } from "node:crypto";
-
 import { assert, test } from "vite-plus/test";
 
-import { bearerAuth } from "../../src/remote/auth.ts";
+import { buildIcebergTable, readParquetFooter } from "../../src/api/index.ts";
+import { buildIcebergFromFields } from "../../src/iceberg/export.ts";
 import {
-  IcebergRestCatalogClient,
-  IcebergRestCatalogError,
-} from "../../src/remote/iceberg_rest_catalog.ts";
+  assertSameTableShape,
+  remoteBindingOf,
+  snapshotWithRemoteIds,
+  tableShapeOf,
+} from "../../src/remote/field_ids.ts";
+import { IcebergRestCatalogClient } from "../../src/remote/iceberg_rest_catalog.ts";
+import { parseTableMetadataBytes } from "../../src/remote/iceberg_rest_types.ts";
 import type {
   Schema,
   TableMetadata,
   TableRequirement,
 } from "../../src/remote/iceberg_rest_types.ts";
-import { ensureBucket, environmentOf } from "./support.ts";
-
-/** 結合テストで使うカタログの接続情報 */
-const CATALOG_URI = environmentOf("AKE_REMOTE_REST_URI");
-const WAREHOUSE = environmentOf("AKE_REMOTE_REST_WAREHOUSE");
-const TOKEN = environmentOf("AKE_REMOTE_REST_TOKEN");
-
-/** テスト用のバケットを作るための接続情報 */
-const TEST_BUCKET = {
-  endpoint: environmentOf("AKE_REMOTE_S3_ENDPOINT"),
-  region: environmentOf("AKE_REMOTE_S3_REGION"),
-  bucket: environmentOf("AKE_REMOTE_S3_BUCKET"),
-  accessKeyId: environmentOf("AKE_REMOTE_S3_ACCESS_KEY_ID"),
-  secretAccessKey: environmentOf("AKE_REMOTE_S3_SECRET_ACCESS_KEY"),
-};
+import { at, DIRECTORY, snapshotWithAddedColumn, TABLE } from "../helpers/iceberg_records.ts";
+import { catalogOptions } from "./catalog.ts";
+import { integrationStorage, prepareCatalog, restErrorOf } from "./support.ts";
 
 /** バケットを用意してカタログへ接続する */
 async function connectCatalog(): Promise<IcebergRestCatalogClient> {
-  await ensureBucket(TEST_BUCKET);
-  return IcebergRestCatalogClient.connect({
-    uri: CATALOG_URI,
-    warehouse: WAREHOUSE,
-    auth: bearerAuth(TOKEN),
-  });
+  return IcebergRestCatalogClient.connect(catalogOptions(await prepareCatalog()));
 }
 
 /** テストごとに重ならない名前空間 */
 function uniqueNamespace(): readonly string[] {
-  return [`ake_integration_${randomUUID().replaceAll("-", "")}`];
+  return [`ake_integration_${crypto.randomUUID().replaceAll("-", "")}`];
 }
 
 /** 最初のスキーマ */
@@ -72,19 +58,6 @@ function extendedSchema(): Schema {
       { id: 3, name: "extra", required: false, type: "string" },
     ],
   };
-}
-
-/** 失敗した操作から IcebergRestCatalogError を取り出す */
-async function restErrorOf(operation: Promise<unknown>): Promise<IcebergRestCatalogError> {
-  try {
-    await operation;
-  } catch (error) {
-    if (error instanceof IcebergRestCatalogError) {
-      return error;
-    }
-    throw error;
-  }
-  throw new Error("REST catalog operation must fail");
 }
 
 /** 名前空間とテーブルを作り、読み込んだ metadata を返す */
@@ -125,14 +98,104 @@ test("カタログへ接続し、名前空間とテーブルを作成して読�
     properties: { owner: "ake" },
   });
   assert.isString(created.metadataLocation);
+  assert.equal(created.metadata.formatVersion, 3);
   assert.equal(created.metadata.schemas.length, 1);
-  assert.match(created.metadata.location, /\/events$/u);
+  // location を省略すると、カタログが決めた S3 の保存先が読み直した後も維持される。
+  assert.match(created.metadata.location, /^s3:\/\/[^/]+\/.+/u);
+  assert.equal(created.metadata.nextRowId, 0n);
 
   const loaded = await catalog.loadTable(namespace, "events");
   assert.equal(loaded.metadata.tableUuid, created.metadata.tableUuid);
   assert.equal(loaded.metadata.location, created.metadata.location);
   assert.equal(loaded.metadata.schemas.length, 1);
   assert.equal(loaded.metadata.properties["owner"], "ake");
+});
+
+test("カラムを追加したテーブルを作り、カタログが確定した ID で Parquet と manifest を書ける", async () => {
+  const options = await snapshotWithAddedColumn();
+  try {
+    // 合成カラムの ID は 2 のまま、追加した label の ID は 3 になる。
+    const original = await buildIcebergTable(options);
+    const local = tableShapeOf(parseTableMetadataBytes(original.metadataBytes));
+    assert.deepEqual(
+      local.schema.fields.map((field) => field.id),
+      [1, 3, 2],
+    );
+
+    const catalog = await connectCatalog();
+    const namespace = uniqueNamespace();
+    await catalog.createNamespace(namespace, { owner: "ake" });
+    const created = await catalog.createTable(namespace, {
+      name: TABLE,
+      schema: local.schema,
+      partitionSpec: local.partitionSpec,
+    });
+    // 受け取った ID を保存するカタログと、列順で振り直すカタログの両方に対応する。
+    const { metadata } = await catalog.loadTable(namespace, TABLE);
+    assert.equal(metadata.formatVersion, 3);
+    const remote = tableShapeOf(metadata);
+    assertSameTableShape(remote, tableShapeOf(created.metadata));
+    assert.equal(at(remote.partitionSpec.fields, 0).sourceId, remote.partitionColumnId);
+    const binding = remoteBindingOf(local, remote);
+    const built = await buildIcebergFromFields({
+      directory: DIRECTORY,
+      storePath: `${metadata.location}/writers/${crypto.randomUUID()}`,
+      table: TABLE,
+      tableUuid: metadata.tableUuid,
+      version: 1,
+      nextRowId: metadata.nextRowId,
+      schemaId: metadata.currentSchemaId,
+      fields: binding.fields,
+      partition: remote.partition,
+      partitionColumnId: binding.partitionColumnId,
+      partitionFieldIds: binding.partitionFieldIds,
+      snapshot: await snapshotWithRemoteIds(options.snapshot, binding.fieldIdMapping),
+    });
+    const ids = remote.schema.fields.map((field) => field.id);
+    const data = at(built.dataFiles, 0);
+    const footer = await readParquetFooter(data.file);
+    assert.deepEqual(
+      footer.columns.map((column) => column.fieldId),
+      ids,
+    );
+    assert.isDefined(data.statistics);
+    assert.deepEqual([...data.statistics.valueCounts.keys()], ids.slice(0, -1));
+    const generated = parseTableMetadataBytes(built.metadataBytes);
+    assertSameTableShape(remote, tableShapeOf(generated));
+
+    // データと manifest を保存してから、カタログに最初の 1 行を公開する。
+    const storage = integrationStorage();
+    await storage.put(data.path, data.file);
+    for (const manifest of built.manifests) {
+      await storage.put(manifest.path, manifest.bytes);
+    }
+    await storage.put(built.manifestListPath, built.manifestListBytes);
+    const snapshot = at(generated.snapshots, 0);
+    await catalog.updateTable(namespace, TABLE, {
+      requirements: [
+        { type: "assert-table-uuid", uuid: metadata.tableUuid },
+        { type: "assert-ref-snapshot-id", ref: "main", snapshotId: null },
+      ],
+      updates: [
+        { action: "add-snapshot", snapshot },
+        {
+          action: "set-snapshot-ref",
+          refName: "main",
+          snapshotId: snapshot.snapshotId,
+          type: "branch",
+        },
+      ],
+    });
+
+    // v3 の行 ID が次の追記で重ならないように、再取得した値が進んでいることを確かめる。
+    const loaded = await catalog.loadTable(namespace, TABLE);
+    assert.equal(loaded.metadata.currentSnapshotId, snapshot.snapshotId);
+    assert.equal(loaded.metadata.nextRowId, 1n);
+    assert.equal(at(loaded.metadata.snapshots, 0).firstRowId, 0n);
+    assert.equal(at(loaded.metadata.snapshots, 0).addedRows, 1n);
+  } finally {
+    await options.snapshot.close();
+  }
 });
 
 test("requirements と updates を送ってプロパティとスキーマを更新できる", async () => {
@@ -187,7 +250,8 @@ test("requirements と updates を送ってプロパティとスキーマを更�
 });
 
 test("存在しないテーブルと重複した名前空間をエラーとして扱う", async () => {
-  const catalog = await connectCatalog();
+  const config = await prepareCatalog();
+  const catalog = await IcebergRestCatalogClient.connect(catalogOptions(config));
   const namespace = uniqueNamespace();
   await catalog.createNamespace(namespace);
 
@@ -199,5 +263,10 @@ test("存在しないテーブルと重複した名前空間をエラーとし�
   const conflict = await restErrorOf(catalog.createNamespace(namespace));
   assert.equal(conflict.kind, "conflict");
   assert.equal(conflict.status, 409);
-  assert.equal(conflict.errorType, "AlreadyExistsException");
+  // 名前空間の重複はどちらも 409 だが、カタログが返す例外名は異なる。
+  const duplicateNamespaceError = {
+    s3tables: "CommitFailedException",
+    polaris: "AlreadyExistsException",
+  };
+  assert.equal(conflict.errorType, duplicateNamespaceError[config.type]);
 });

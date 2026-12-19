@@ -7,7 +7,13 @@
 // 読むため、ファイル全体をメモリに載せない。列を読む場合は、渡されたファイルの全体を
 // 読み、指定した列だけを展開する。
 
-import { WasmParquetFile, callInitializedWasm, wasmParquetFooter } from "../wasm.ts";
+import {
+  WasmParquetFile,
+  callInitializedWasm,
+  waitForWasm,
+  wasmParquetFooter,
+  wasmReady,
+} from "../wasm.ts";
 import { ensurePackagedWasm } from "../wasm_loader.ts";
 
 /** Parquet のカラムのデータ型 */
@@ -22,14 +28,33 @@ export type ParquetColumnType =
   | "timestamp"
   | "variant";
 
+/** VARIANT の Shredding で typed_value に切り出すフィールドのデータ型 */
+export type ParquetShreddedColumnType = "boolean" | "int64" | "float64" | "string";
+
+/** VARIANT の Shredding で typed_value に切り出すフィールド 1 つ分の情報 */
+export interface ParquetVariantShreddedField {
+  /** JSON のキー */
+  readonly name: string;
+  /** typed_value に書かれたデータ型 */
+  readonly type: ParquetShreddedColumnType;
+}
+
 /** Footer から読み取ったカラムの情報 */
 export interface ParquetColumnInfo {
   /** カラム名 */
   readonly name: string;
+  /** Parquet のスキーマに記録された field ID。記録のないカラムでは省略する */
+  readonly fieldId?: number;
   /** データ型 */
   readonly type: ParquetColumnType;
   /** NULL を許容するかどうか */
   readonly nullable: boolean;
+  /**
+   * VARIANT のカラムの Shredding の定義
+   *
+   * Shredding しない VARIANT のカラムと、VARIANT 以外のカラムでは省略する。
+   */
+  readonly shredding?: readonly ParquetVariantShreddedField[];
   /**
    * カラムの統計情報
    *
@@ -100,7 +125,11 @@ export interface ReadParquetOptions {
   readonly maxFooterBytes?: number;
   /** ファイル全体のバイト数の上限。既定は 128 MiB */
   readonly maxBytes?: number;
-  /** 読み取りの中断。読み取りのフェーズでだけ尊重する */
+  /**
+   * ファイルの読み取りや Wasm の初期化を待つ間に中断できる。
+   * 共有の初期化自体は中断せず、成否が分かった時点で元の中断理由を投げる。
+   * Wasm で同期的に解析している間は中断できない。
+   */
   readonly signal?: AbortSignal;
 }
 
@@ -199,11 +228,15 @@ export function isUnsupportedParquetColumnError(error: unknown): error is Parque
   return error instanceof ParquetReadError && error.kind === "unsupportedColumn";
 }
 
-/** Footer だけを読む。ファイル全体をメモリに載せない */
-export async function readParquetFooter(
+/**
+ * Footer のバイト列を、末尾のバイト数と Magic Bytes を含めて読む
+ *
+ * @internal 配布物の公開 API には含めない。Parquet の読み取りと Footer の検査で共有する
+ */
+export async function readParquetTail(
   source: ParquetSource,
   options: ReadParquetOptions = {},
-): Promise<ParquetFooter> {
+): Promise<{ readonly tail: Uint8Array; readonly size: number; readonly maxFooterBytes: number }> {
   const maxFooterBytes = normalizeLimit(
     options.maxFooterBytes,
     DEFAULT_MAX_FOOTER_BYTES,
@@ -214,7 +247,6 @@ export async function readParquetFooter(
     throw new ParquetReadError("invalid", `file is too short: size=${size}`);
   }
   options.signal?.throwIfAborted();
-  await ensurePackagedWasm();
 
   // Footer の前に、ファイルの先頭の Magic Bytes も確かめる
   const head = await readSourceRange(source, 0, 4, options.signal);
@@ -242,6 +274,28 @@ export async function readParquetFooter(
   }
   const footerStart = size - 8 - footerLength;
   const tail = await readSourceRange(source, footerStart, size, options.signal);
+  return { tail, size, maxFooterBytes };
+}
+
+/** Footer だけを読む。ファイル全体をメモリに載せない */
+export async function readParquetFooter(
+  source: ParquetSource,
+  options: ReadParquetOptions = {},
+): Promise<ParquetFooter> {
+  // 読み取りを始めた時点で開始済みの初期化があれば、その完了を待つ。待っている間に
+  // 初期化が失敗しても、後から配布用の Wasm を取り直して読み取りを成功させない。
+  // 中断された場合は、初期化の成否にかかわらず中断理由を返す
+  const pendingInitialization = wasmReady() ? waitForWasm() : undefined;
+  // 末尾の読み取りが失敗して待たない経路でも、初期化の失敗を未処理にしない
+  // oxlint-disable-next-line promise/prefer-await-to-then -- 後で待つ Promise に失敗の受け皿を付ける
+  void pendingInitialization?.catch(() => {});
+  const { tail, size, maxFooterBytes } = await readParquetTail(source, options);
+  try {
+    await (pendingInitialization ?? ensurePackagedWasm());
+  } finally {
+    // 共有する Wasm の初期化が失敗しても、待機中に中断した読み取りには元の中断理由を返す。
+    options.signal?.throwIfAborted();
+  }
   let json: string;
   try {
     json = callInitializedWasm(() => wasmParquetFooter(tail, BigInt(size), maxFooterBytes));
@@ -299,7 +353,7 @@ export async function readParquetColumns(
   }
 
   const bytes = await readSourceAll(source, maxBytes, options.signal);
-  await ensurePackagedWasm();
+  options.signal?.throwIfAborted();
   let file: WasmParquetFile;
   try {
     file = callInitializedWasm(() => new WasmParquetFile(bytes));
@@ -512,7 +566,7 @@ export async function readParquetVariants(
     );
   }
   const bytes = await readSourceAll(source, maxBytes, options.signal);
-  await ensurePackagedWasm();
+  options.signal?.throwIfAborted();
   let file: WasmParquetFile;
   try {
     file = callInitializedWasm(() => new WasmParquetFile(bytes));
@@ -710,9 +764,19 @@ function parseFooterJson(text: string): ParquetFooter {
     if (!isRecord(columnValue)) {
       throw new ParquetReadError("invalid", "footer column is not an object");
     }
-    const { name } = columnValue;
+    const { name, fieldId } = columnValue;
     if (typeof name !== "string") {
       throw new ParquetReadError("invalid", "footer column name is not a string");
+    }
+    // Parquet には Iceberg の予約 ID を使う行リネージのカラムも含まれる。
+    if (
+      fieldId !== undefined &&
+      (typeof fieldId !== "number" || !Number.isInteger(fieldId) || fieldId <= 0)
+    ) {
+      throw new ParquetReadError(
+        "invalid",
+        `invalid footer column field id: name=${name}, expected=positive integer, actual=${JSON.stringify(fieldId)}`,
+      );
     }
     const typeValue = columnValue["type"];
     if (typeof typeValue !== "string") {
@@ -722,10 +786,14 @@ function parseFooterJson(text: string): ParquetFooter {
     if (typeof nullable !== "boolean") {
       throw new ParquetReadError("invalid", "footer column nullable is not a boolean");
     }
+    const type = parseColumnType(typeValue);
+    const shredding = parseColumnShredding(columnValue, type);
     columns.push({
       name,
-      type: parseColumnType(typeValue),
+      ...(fieldId === undefined ? {} : { fieldId }),
+      type,
       nullable,
+      ...(shredding === undefined ? {} : { shredding }),
       statistics: parseColumnStatistics(columnValue),
     });
   }
@@ -737,6 +805,60 @@ function parseFooterJson(text: string): ParquetFooter {
     footerBytes,
     columns,
   };
+}
+
+/** Footer のカラムの Shredding の定義を読む。Variant 以外のカラムには付かない */
+function parseColumnShredding(
+  value: Record<string, unknown>,
+  type: ParquetColumnType,
+): readonly ParquetVariantShreddedField[] | undefined {
+  const { shredding } = value;
+  if (shredding === undefined) {
+    return undefined;
+  }
+  if (type !== "variant") {
+    throw new ParquetReadError(
+      "invalid",
+      `footer column shredding is only allowed for variant: type=${type}`,
+    );
+  }
+  if (!Array.isArray(shredding) || shredding.length === 0) {
+    throw new ParquetReadError("invalid", "footer column shredding is not a non-empty array");
+  }
+  const fields: ParquetVariantShreddedField[] = [];
+  const names = new Set<string>();
+  for (const fieldValue of shredding) {
+    if (!isRecord(fieldValue)) {
+      throw new ParquetReadError("invalid", "footer shredded variant field is not an object");
+    }
+    const { name, type: fieldType } = fieldValue;
+    if (typeof name !== "string" || name === "") {
+      throw new ParquetReadError(
+        "invalid",
+        "footer shredded variant field name is not a non-empty string",
+      );
+    }
+    if (
+      fieldType !== "boolean" &&
+      fieldType !== "int64" &&
+      fieldType !== "float64" &&
+      fieldType !== "string"
+    ) {
+      throw new ParquetReadError(
+        "invalid",
+        `footer shredded variant field type is not supported: name=${name}, type=${JSON.stringify(fieldType)}`,
+      );
+    }
+    if (names.has(name)) {
+      throw new ParquetReadError(
+        "invalid",
+        `footer shredded variant field name is duplicated: name=${name}`,
+      );
+    }
+    names.add(name);
+    fields.push({ name, type: fieldType });
+  }
+  return fields;
 }
 
 /** Footer のカラムの統計情報を読む。統計情報を持たないカラムでは `undefined` を返す */

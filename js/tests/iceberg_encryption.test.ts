@@ -12,6 +12,7 @@ import {
   buildIcebergFromFields,
   fieldsForJson,
   registerEncryptedSnapshot,
+  resolvedSchemaOf,
 } from "../src/iceberg/export.ts";
 import { jsonColumnsOf } from "../src/json.ts";
 import { fieldsOf } from "../src/schema.ts";
@@ -51,7 +52,11 @@ async function writeTables(storage: MemoryStorage) {
       runner.tick(time + 5000);
     }
     await runner.commit();
-    return runner.segments();
+    return {
+      written: runner.segments(),
+      scalar: resolvedSchemaOf(fieldsOf(SCHEMA), runner.fieldIdsOf(TABLE)),
+      json: resolvedSchemaOf(fieldsForJson(JSON_SCHEMA), runner.fieldIdsOf(JSON_TABLE)),
+    };
   } finally {
     await runner.close();
   }
@@ -64,11 +69,11 @@ async function encryptedSnapshots() {
     "encrypt",
     "decrypt",
   ]);
-  const written = await writeTables(storage);
-  const plain = await buildIcebergTable({
+  const { written, scalar, json } = await writeTables(storage);
+  const plain = await buildIcebergFromFields({
     directory: DIRECTORY,
     table: TABLE,
-    schema: SCHEMA,
+    ...scalar,
     snapshot: snapshotOf(written, storage),
   });
   // ワーカーと同じく、セグメントのバイト数には暗号化後のファイルサイズを使う。
@@ -82,11 +87,10 @@ async function encryptedSnapshots() {
   const records = new Map<string, CatalogRecord>();
   const snapshot = { ...snapshotOf(sealed, storage), records };
   for (const table of [TABLE, JSON_TABLE]) {
-    const fields = table === TABLE ? fieldsOf(SCHEMA) : fieldsForJson(JSON_SCHEMA);
     const built = await buildIcebergFromFields({
       directory: DIRECTORY,
       table,
-      fields,
+      ...(table === TABLE ? scalar : json),
       snapshot,
       encryption: key,
     });
@@ -107,11 +111,50 @@ async function encryptedSnapshots() {
     createTables(restarted);
     const recovered = { ...snapshotOf(restarted.segments(), storage), records };
     registerEncryptedSnapshot(recovered, false);
-    return { snapshot, recovered, decrypted, plain };
+    // 公開前のストア内のスナップショットは、公開 API が参照するカタログに結び付けない。
+    return {
+      snapshot,
+      recovered,
+      decrypted,
+      plain,
+      unpublished: snapshotOf(sealed, storage),
+      key,
+      scalar,
+    };
   } finally {
     await restarted.close();
   }
 }
+
+test("行数が既知の暗号化ファイルでも、公開前にカラム名と field ID を照合する", async () => {
+  const { unpublished, key, scalar } = await encryptedSnapshots();
+  const options = {
+    directory: DIRECTORY,
+    table: TABLE,
+    snapshot: unpublished,
+    encryption: key,
+    ...scalar,
+  };
+  const field = at(scalar.fields, 0);
+  // 別のタブの定義で書いたファイルを、カラムが異なる登録や古い ID で公開してはならない。
+  for (const changed of [
+    { ...field, name: "other" },
+    { ...field, id: 7 },
+  ]) {
+    const rejection: unknown = await buildIcebergFromFields({
+      ...options,
+      fields: [changed],
+    }).catch((error: unknown) => error);
+    assert.instanceOf(rejection, Error);
+    assert.match(rejection.message, /parquet field id mismatch: name=id, expected=.+, actual=1/u);
+  }
+  // 照合のために復号しても、平文の統計や位置は公開しない。
+  const built = await buildIcebergFromFields(options);
+  const file = at(built.dataFiles, 0);
+  assert.equal(file.recordCount, 2n);
+  assert.isUndefined(file.statistics);
+  assert.deepEqual(file.splitOffsets, []);
+});
 
 test("暗号化されたスカラーと JSON のテーブルを、再起動後も統計とオフセットなしで公開できる", async () => {
   const { snapshot, recovered } = await encryptedSnapshots();

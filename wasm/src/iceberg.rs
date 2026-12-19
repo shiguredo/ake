@@ -6,11 +6,13 @@ use std::mem;
 use ake::iceberg::manifest::{
     ColumnStatistics, PartitionBounds, PartitionFieldSummary, PartitionValueKind,
 };
-use ake::iceberg::metadata::{MetadataLogEntry, SnapshotHistoryEntry, read_history, read_previous};
-use ake::iceberg::schema::{PartitionField, PartitionLayout, PartitionTransform};
+use ake::iceberg::metadata::{PreviousMetadata, read_history, read_previous};
+use ake::iceberg::schema::{
+    PartitionField, PartitionLayout, PartitionTransform, ResolvedSchema, resolve_field_ids,
+};
 use ake::iceberg::{
-    DeleteFileInput, FileOrigin, FileTotals, Operation, PreviousManifestEntry, SnapshotArtifacts,
-    SnapshotFile, SnapshotInput, build_snapshot_with_schema_id,
+    DeleteFileInput, FileOrigin, FileTotals, ManifestListEntryOwned, Operation,
+    PreviousManifestEntry, SnapshotArtifacts, SnapshotFile, SnapshotInput, build_snapshot_with_ids,
 };
 use ake::parquet::schema::{DataType, Field, Schema};
 use nojson::{JsonParseError, RawJson, RawJsonValue};
@@ -131,6 +133,7 @@ impl IcebergArtifacts {
                 a.element(nojson::object(|o| {
                     o.member("content", entry.content)?;
                     o.member("partitionSpecId", entry.partition_spec_id)?;
+                    o.member("partitionFieldIds", &entry.partition_field_ids)?;
                     o.member("manifestPath", entry.manifest_path.as_str())?;
                     o.member("manifestLength", entry.manifest_length.to_string())?;
                     o.member("sequenceNumber", entry.sequence_number.to_string())?;
@@ -251,12 +254,16 @@ pub fn iceberg_snapshot(request: &str, sync: &[u8]) -> Result<IcebergArtifacts, 
 
 /// カタログにある Iceberg のスキーマと、登録する Parquet のカラム定義を照合する。
 ///
-/// `definitions` はカラム定義の配列を含む JSON である。不正な入力は例外にする。
+/// `definitions` はカラム定義の配列を含む JSON である。JSON の形が不正な場合は例外にする。
+/// field ID や予約名が Iceberg の規則に合わない定義は、一致しないものとして false を返す。
 #[wasm_bindgen(js_name = icebergSchemaMatches)]
 pub fn iceberg_schema_matches(metadata: &str, definitions: &str) -> Result<bool, JsError> {
     let stored = read_previous(metadata).map_err(js_error)?;
     let definitions = RawJson::parse(definitions).map_err(js_error)?;
-    Ok(stored.fields == parse_fields(definitions.value()).map_err(js_error)?)
+    let schema = parse_schema(definitions.value()).map_err(js_error)?;
+    // ID を省略したカラムは保存済みの ID で照合する。末尾追加は同一スキーマではない。
+    Ok(schema.fields().len() == stored.schema.fields().len()
+        && resolve_field_ids(schema, None, Some(&stored.schema)).is_ok())
 }
 
 type JsonValue<'text, 'raw> = RawJsonValue<'text, 'raw>;
@@ -287,12 +294,13 @@ fn member<'text, 'raw>(
     object.to_member(key)?.required()
 }
 
-fn parse_fields(input: JsonValue<'_, '_>) -> Result<Vec<Field>, String> {
+fn parse_schema(input: JsonValue<'_, '_>) -> Result<Schema, String> {
     let mut fields = Vec::new();
     for column in input.to_array().map_err(text_error)? {
         let name: String = get(column, "name").map_err(text_error)?;
         let kind: String = get(column, "type").map_err(text_error)?;
         let nullable = get(column, "nullable").map_err(text_error)?;
+        let field_id = optional::<i32>(column, "id").map_err(text_error)?;
         let data_type = match kind.as_str() {
             "boolean" => DataType::Boolean,
             "int32" => DataType::Int32,
@@ -305,14 +313,51 @@ fn parse_fields(input: JsonValue<'_, '_>) -> Result<Vec<Field>, String> {
             "variant" => DataType::Variant,
             _ => return Err(format!("unsupported iceberg column type: type={kind}")),
         };
-        fields.push(if nullable {
+        let field = if nullable {
             Field::nullable(name, data_type)
         } else {
             Field::new(name, data_type)
+        };
+        fields.push(match field_id {
+            Some(id) => field.with_field_id(id),
+            None => field,
         });
     }
-    let schema = Schema::new(fields).map_err(text_error)?;
-    Ok(schema.fields().to_vec())
+    Schema::new(fields).map_err(text_error)
+}
+
+/// 書き出すスキーマには全カラムの ID を要求し、この段階での採番を防ぐ。
+/// 保守処理でスキーマ全体を省略した場合だけ、直前の版をそのまま使う。
+fn snapshot_schema(
+    input: JsonValue<'_, '_>,
+    operation: Operation,
+    previous: Option<ResolvedSchema>,
+) -> Result<ResolvedSchema, String> {
+    let Some(fields) = input.to_member("fields").map_err(text_error)?.optional() else {
+        if let Some(previous) = previous
+            && matches!(operation, Operation::Delete | Operation::Replace)
+            && input
+                .to_member("partitionColumnId")
+                .map_err(text_error)?
+                .optional()
+                .is_none()
+        {
+            return Ok(previous);
+        }
+        return Err(String::from("iceberg snapshot fields are required"));
+    };
+    let schema = parse_schema(fields)?;
+    crate::table::require_field_ids(&schema)?;
+    let partition_column_id = get(input, "partitionColumnId").map_err(text_error)?;
+    if operation != Operation::Replace
+        && let Some(previous) = &previous
+        && schema.fields().len() != previous.fields().len()
+    {
+        return Err(String::from(
+            "iceberg schema does not match the previous snapshot",
+        ));
+    }
+    resolve_field_ids(schema, Some(partition_column_id), previous.as_ref())
 }
 
 fn text_error(error: impl std::fmt::Display) -> String {
@@ -337,78 +382,22 @@ fn optional_long(object: JsonValue<'_, '_>, key: &str) -> Result<Option<i64>, St
         .transpose()
 }
 
-/// manifest list のパーティションの要約を読む。
-///
-/// 以前の版の Ake は `partitionStartMs` と `partitionEndMs` と `partitionIdentity` で書き、
-/// 値の型を long かどうかだけで区別していた。その形も読めるようにしておく。
-fn parse_partition_bounds(input: JsonValue<'_, '_>) -> Result<Option<PartitionBounds>, String> {
-    if let Some(kind) = optional::<String>(input, "partitionKind").map_err(text_error)? {
-        return match kind.as_str() {
-            "int" => Ok(Some(PartitionBounds::int(
-                long(input, "partitionMinimum")?,
-                long(input, "partitionMaximum")?,
-            ))),
-            "long" => Ok(Some(PartitionBounds::long(
-                long(input, "partitionMinimum")?,
-                long(input, "partitionMaximum")?,
-            ))),
-            "string" => Ok(Some(PartitionBounds::string(
-                get(input, "partitionMinimum").map_err(text_error)?,
-                get(input, "partitionMaximum").map_err(text_error)?,
-            ))),
-            // void transform は境界を持たない
-            "void" => Ok(Some(PartitionBounds::void())),
-            _ => Err(format!(
-                "unsupported iceberg partition value kind: kind={kind}"
-            )),
-        };
-    }
-    match (
-        optional_long(input, "partitionStartMs")?,
-        optional_long(input, "partitionEndMs")?,
-    ) {
-        (Some(minimum), Some(maximum)) => Ok(Some(
-            if optional::<bool>(input, "partitionIdentity")
-                .map_err(text_error)?
-                .unwrap_or(false)
-            {
-                PartitionBounds::long(minimum, maximum)
-            } else {
-                PartitionBounds::int(minimum, maximum)
-            },
-        )),
-        _ => Ok(None),
-    }
-}
-
 /// manifest list のパーティションの要約の並びを読む。
-///
-/// 新しい形式は `partitionSummaries` の配列であり、フィールドの数だけ要約が並ぶ。配列が
-/// 無い場合は、1 フィールドの spec を書いた旧形式の項目から 1 つの要約を作る。
 fn parse_partition_summaries(
     input: JsonValue<'_, '_>,
 ) -> Result<Vec<PartitionFieldSummary>, String> {
-    if let Some(summaries) =
-        optional::<Vec<JsonValue<'_, '_>>>(input, "partitionSummaries").map_err(text_error)?
-    {
-        let mut result = Vec::with_capacity(summaries.len());
-        for summary in summaries {
-            let contains_null = optional::<bool>(summary, "containsNull")
-                .map_err(text_error)?
-                .unwrap_or(false);
-            let bounds = match optional::<String>(summary, "kind").map_err(text_error)? {
-                Some(kind) => Some(parse_partition_bounds_of_kind(summary, &kind)?),
-                None => None,
-            };
-            result.push(PartitionFieldSummary::new(contains_null, bounds));
-        }
-        return Ok(result);
+    let summaries =
+        get::<Vec<JsonValue<'_, '_>>>(input, "partitionSummaries").map_err(text_error)?;
+    let mut result = Vec::with_capacity(summaries.len());
+    for summary in summaries {
+        let contains_null = get(summary, "containsNull").map_err(text_error)?;
+        let bounds = match optional::<String>(summary, "kind").map_err(text_error)? {
+            Some(kind) => Some(parse_partition_bounds_of_kind(summary, &kind)?),
+            None => None,
+        };
+        result.push(PartitionFieldSummary::new(contains_null, bounds));
     }
-    // 旧形式は、パーティションが 1 つだけの manifest list の項目である
-    Ok(vec![PartitionFieldSummary::new(
-        parse_partition_contains_null(input)?,
-        parse_partition_bounds(input)?,
-    )])
+    Ok(result)
 }
 
 /// パーティション値の型の名前と、その最小値・最大値から、境界を作る。
@@ -435,22 +424,6 @@ fn parse_partition_bounds_of_kind(
             "unsupported iceberg partition value kind: kind={kind}"
         )),
     }
-}
-
-/// manifest list のパーティションの要約から、NULL のパーティションを含むかどうかを読む。
-///
-/// 以前の版の Ake はこの項目を書いていなかった。その場合でも、void transform の要約は
-/// NULL のパーティションであるため、ここで補う。
-fn parse_partition_contains_null(input: JsonValue<'_, '_>) -> Result<bool, String> {
-    if let Some(contains_null) =
-        optional::<bool>(input, "partitionContainsNull").map_err(text_error)?
-    {
-        return Ok(contains_null);
-    }
-    Ok(optional::<String>(input, "partitionKind")
-        .map_err(text_error)?
-        .as_deref()
-        == Some("void"))
 }
 
 fn hex_bytes(value: &str) -> Result<Vec<u8>, String> {
@@ -504,71 +477,55 @@ fn parse_statistics(input: JsonValue<'_, '_>) -> Result<ColumnStatistics, String
     })
 }
 
-/// 前の manifest list から引き継ぐ manifest 1 つ分の入力。
-#[derive(Debug)]
-struct PreviousManifestInput {
-    content: i32,
-    partition_spec_id: i32,
-    manifest_path: String,
-    manifest_length: i64,
-    sequence_number: i64,
-    added_snapshot_id: i64,
-    added_data_files: i32,
-    existing_data_files: i32,
-    deleted_data_files: i32,
-    added_rows: i64,
-    existing_rows: i64,
-    deleted_rows: i64,
-    min_sequence_number: i64,
-    first_row_id: Option<i64>,
-    /// パーティションのフィールドごとの要約。partition spec のフィールドの並び順に並ぶ。
-    partition_summaries: Vec<PartitionFieldSummary>,
-}
-
-impl PreviousManifestInput {
-    fn parse(input: JsonValue<'_, '_>) -> Result<Self, String> {
-        Ok(Self {
-            content: get(input, "content").map_err(text_error)?,
-            // partition spec の履歴を持つ前の版は partitionSpecId を書いていない。
-            // その場合は spec 0 の manifest として引き継ぐ
-            partition_spec_id: optional(input, "partitionSpecId")
-                .map_err(text_error)?
-                .unwrap_or(0),
-            manifest_path: get(input, "manifestPath").map_err(text_error)?,
-            manifest_length: long(input, "manifestLength")?,
-            sequence_number: long(input, "sequenceNumber")?,
-            added_snapshot_id: long(input, "addedSnapshotId")?,
-            added_data_files: get(input, "addedDataFiles").map_err(text_error)?,
-            existing_data_files: get(input, "existingDataFiles").map_err(text_error)?,
-            deleted_data_files: get(input, "deletedDataFiles").map_err(text_error)?,
-            added_rows: long(input, "addedRows")?,
-            existing_rows: long(input, "existingRows")?,
-            deleted_rows: long(input, "deletedRows")?,
-            min_sequence_number: long(input, "minSequenceNumber")?,
-            first_row_id: optional_long(input, "firstRowId")?,
-            partition_summaries: parse_partition_summaries(input)?,
-        })
-    }
-
-    fn as_entry(&self) -> PreviousManifestEntry<'_> {
-        PreviousManifestEntry {
-            content: self.content,
-            partition_spec_id: self.partition_spec_id,
-            manifest_path: &self.manifest_path,
-            manifest_length: self.manifest_length,
-            sequence_number: self.sequence_number,
-            added_snapshot_id: self.added_snapshot_id,
-            added_data_files: self.added_data_files,
-            existing_data_files: self.existing_data_files,
-            deleted_data_files: self.deleted_data_files,
-            added_rows: self.added_rows,
-            existing_rows: self.existing_rows,
-            deleted_rows: self.deleted_rows,
-            min_sequence_number: self.min_sequence_number,
-            first_row_id: self.first_row_id,
-            partition_summaries: self.partition_summaries.clone(),
+/// 前の manifest list から引き継ぐ manifest 1 つ分の入力を読む。
+fn parse_previous_manifest(
+    input: JsonValue<'_, '_>,
+    previous: Option<&PreviousMetadata>,
+    remote_field_ids: Option<&[i32]>,
+) -> Result<ManifestListEntryOwned, String> {
+    let partition_spec_id = get(input, "partitionSpecId").map_err(text_error)?;
+    let recorded = optional::<Vec<i32>>(input, "partitionFieldIds").map_err(text_error)?;
+    let partition_field_ids = if let Some(previous) = previous {
+        // 旧形式のローカル記録には ID が無い。新形式でも必ず metadata の記録と照合する。
+        let expected = previous.partition_field_ids.get(&partition_spec_id).ok_or_else(|| {
+                format!("previous iceberg manifest spec is missing from metadata: spec-id={partition_spec_id}")
+            })?;
+        if let Some(actual) = recorded {
+            if &actual != expected {
+                return Err(format!(
+                    "previous iceberg partition field ids do not match metadata: spec-id={partition_spec_id}, expected={expected:?}, actual={actual:?}"
+                ));
+            }
+            actual
+        } else {
+            expected.clone()
         }
-    }
+    } else {
+        // リモートの manifest list には ID が無いため、カタログの照合済みの ID を使う。
+        recorded
+            .or_else(|| remote_field_ids.map(<[i32]>::to_vec))
+            .ok_or_else(|| {
+                format!("missing previous iceberg partition field ids: spec-id={partition_spec_id}")
+            })?
+    };
+    Ok(ManifestListEntryOwned {
+        content: get(input, "content").map_err(text_error)?,
+        partition_spec_id,
+        partition_field_ids,
+        manifest_path: get(input, "manifestPath").map_err(text_error)?,
+        manifest_length: long(input, "manifestLength")?,
+        sequence_number: long(input, "sequenceNumber")?,
+        added_snapshot_id: long(input, "addedSnapshotId")?,
+        added_data_files: get(input, "addedDataFiles").map_err(text_error)?,
+        existing_data_files: get(input, "existingDataFiles").map_err(text_error)?,
+        deleted_data_files: get(input, "deletedDataFiles").map_err(text_error)?,
+        added_rows: long(input, "addedRows")?,
+        existing_rows: long(input, "existingRows")?,
+        deleted_rows: long(input, "deletedRows")?,
+        min_sequence_number: long(input, "minSequenceNumber")?,
+        first_row_id: optional_long(input, "firstRowId")?,
+        partition_summaries: parse_partition_summaries(input)?,
+    })
 }
 
 #[derive(Debug)]
@@ -640,28 +597,6 @@ impl FileInput {
     }
 }
 
-fn parse_history(entry: JsonValue<'_, '_>) -> Result<SnapshotHistoryEntry, JsonParseError> {
-    Ok(SnapshotHistoryEntry {
-        snapshot_id: get(entry, "snapshotId")?,
-        parent_snapshot_id: optional(entry, "parentSnapshotId")?,
-        sequence_number: get(entry, "sequenceNumber")?,
-        timestamp_ms: get(entry, "timestampMs")?,
-        manifest_list_path: get(entry, "manifestListPath")?,
-        first_row_id: optional(entry, "firstRowId")?.unwrap_or(0),
-        added_rows: optional(entry, "addedRows")?.unwrap_or(0),
-        summary: get(entry, "summary")?,
-        schema_id: optional(entry, "schemaId")?.unwrap_or(0),
-        schema_fields: Vec::new(),
-    })
-}
-
-fn parse_log(entry: JsonValue<'_, '_>) -> Result<MetadataLogEntry, JsonParseError> {
-    Ok(MetadataLogEntry {
-        timestamp_ms: get(entry, "timestampMs")?,
-        metadata_path: get(entry, "metadataPath")?,
-    })
-}
-
 fn encode_snapshot(request: &str, sync: &[u8]) -> Result<SnapshotArtifacts, String> {
     let (manifest_sync, manifest_list_sync) = sync
         .split_at_checked(16)
@@ -672,20 +607,6 @@ fn encode_snapshot(request: &str, sync: &[u8]) -> Result<SnapshotArtifacts, Stri
     ];
     let json = RawJson::parse(request).map_err(text_error)?;
     let input = json.value();
-    let previous_manifests_text: String = optional::<String>(input, "previousManifests")
-        .map_err(text_error)?
-        .unwrap_or_else(|| String::from("[]"));
-    let previous_manifests_json = RawJson::parse(&previous_manifests_text).map_err(text_error)?;
-    let previous_manifests: Vec<PreviousManifestInput> = previous_manifests_json
-        .value()
-        .to_array()
-        .map_err(text_error)?
-        .map(PreviousManifestInput::parse)
-        .collect::<Result<Vec<_>, String>>()?;
-    let previous_entries: Vec<PreviousManifestEntry<'_>> = previous_manifests
-        .iter()
-        .map(PreviousManifestInput::as_entry)
-        .collect();
     // metadata.json の properties に書く、名前の対応表以外の値を読む
     let properties_text: String = optional::<String>(input, "properties")
         .map_err(text_error)?
@@ -693,10 +614,15 @@ fn encode_snapshot(request: &str, sync: &[u8]) -> Result<SnapshotArtifacts, Stri
     let properties_json = RawJson::parse(&properties_text).map_err(text_error)?;
     let mut properties: Vec<(String, String)> = Vec::new();
     for (name, value) in properties_json.value().to_object().map_err(text_error)? {
-        // キーと値は、どちらも引用符を外した文字列として読む
+        // JSON 文字列を値に持つ場合もあるため、キーと値をそれぞれ 1 回だけ復号する。
         properties.push((
-            name.as_string_str().map_err(text_error)?.to_string(),
-            value.as_string_str().map_err(text_error)?.to_string(),
+            name.to_unquoted_string_str()
+                .map_err(text_error)?
+                .into_owned(),
+            value
+                .to_unquoted_string_str()
+                .map_err(text_error)?
+                .into_owned(),
         ));
     }
     let property_pairs: Vec<(&str, &str)> = properties
@@ -714,43 +640,28 @@ fn encode_snapshot(request: &str, sync: &[u8]) -> Result<SnapshotArtifacts, Stri
             ));
         }
     };
-    // partition spec の履歴を読む。`partitionSpecs` は spec ID の昇順に並ぶ
-    // `{"specId", "fields"}` の配列である。省略した場合は、`partition` を spec 0 だけの
-    // 履歴として扱う
+    // `partitionSpecs` は spec ID の昇順に並ぶ `{"specId", "fields"}` の配列である。
     let mut partition_definitions: Vec<Vec<(PartitionTransform, Option<String>)>> = Vec::new();
-    if let Some(history) = input
-        .to_member("partitionSpecs")
-        .map_err(text_error)?
-        .optional()
-    {
-        for (index, entry) in history.to_array().map_err(text_error)?.enumerate() {
-            let spec_id: i32 = get(entry, "specId").map_err(text_error)?;
-            let expected = i32::try_from(index).map_err(text_error)?;
-            if spec_id != expected {
-                return Err(format!(
-                    "iceberg partition spec ids must be sequential: expected={expected}, actual={spec_id}"
-                ));
-            }
-            let fields = entry
-                .to_member("fields")
-                .map_err(text_error)?
-                .required()
-                .map_err(text_error)?;
-            partition_definitions.push(parse_partition_definitions(fields)?);
-        }
-        if partition_definitions.is_empty() {
-            return Err(String::from(
-                "iceberg partition spec history requires at least one spec",
+    let partition_field_ids =
+        optional::<Vec<i32>>(input, "partitionFieldIds").map_err(text_error)?;
+    let history = member(input, "partitionSpecs").map_err(text_error)?;
+    for (index, entry) in history.to_array().map_err(text_error)?.enumerate() {
+        let spec_id: i32 = get(entry, "specId").map_err(text_error)?;
+        let expected = i32::try_from(index).map_err(text_error)?;
+        if spec_id != expected {
+            return Err(format!(
+                "iceberg partition spec ids must be sequential: expected={expected}, actual={spec_id}"
             ));
         }
-    } else {
-        partition_definitions.push(parse_partition_definitions(
-            member(input, "partition").map_err(text_error)?,
-        )?);
+        let fields = member(entry, "fields").map_err(text_error)?;
+        partition_definitions.push(parse_partition_definitions(fields)?);
     }
-    let default_spec_id: i32 = optional(input, "defaultSpecId")
-        .map_err(text_error)?
-        .unwrap_or(0);
+    if partition_definitions.is_empty() {
+        return Err(String::from(
+            "iceberg partition spec history requires at least one spec",
+        ));
+    }
+    let default_spec_id: i32 = get(input, "defaultSpecId").map_err(text_error)?;
     if default_spec_id < 0
         || usize::try_from(default_spec_id).map_or(true, |id| id >= partition_definitions.len())
     {
@@ -765,11 +676,27 @@ fn encode_snapshot(request: &str, sync: &[u8]) -> Result<SnapshotArtifacts, Stri
         .as_deref()
         .map(read_previous)
         .transpose()?;
+    let previous_manifests_text: String = optional::<String>(input, "previousManifests")
+        .map_err(text_error)?
+        .unwrap_or_else(|| String::from("[]"));
+    let previous_manifests_json = RawJson::parse(&previous_manifests_text).map_err(text_error)?;
+    let previous_manifests: Vec<ManifestListEntryOwned> = previous_manifests_json
+        .value()
+        .to_array()
+        .map_err(text_error)?
+        .map(|entry| {
+            parse_previous_manifest(entry, previous.as_ref(), partition_field_ids.as_deref())
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    let previous_entries: Vec<PreviousManifestEntry<'_>> = previous_manifests
+        .iter()
+        .map(PreviousManifestEntry::from)
+        .collect();
     let parent_snapshot_id = previous.as_ref().map(|previous| previous.snapshot_id);
-    let (fields, table_uuid, next_row_id, fallback) = if let Some(previous) = previous {
+    let (previous_schema, table_uuid, next_row_id, fallback) = if let Some(previous) = previous {
         timestamp_ms = timestamp_ms.max(previous.timestamp_ms);
         // データの期限切れと履歴だけの更新は、スキーマを変更せずに manifest を作り直す。
-        // 通常の replace は fields を持つので、従来どおりスキーマの互換性を検証する。
+        // 通常の replace は fields を持つので、既存カラムの ID と定義が変わらないことを検証する。
         let maintenance = operation == Operation::Delete
             || (operation == Operation::Replace
                 && input
@@ -786,34 +713,27 @@ fn encode_snapshot(request: &str, sync: &[u8]) -> Result<SnapshotArtifacts, Stri
         } else {
             None
         };
-        let fields = if maintenance {
-            previous.fields
-        } else {
-            let fields = parse_fields(member(input, "fields").map_err(text_error)?)?;
-            if fields != previous.fields
-                && (operation != Operation::Replace || !fields_extend(&previous.fields, &fields))
-            {
-                return Err(String::from(
-                    "iceberg schema does not match the previous snapshot",
-                ));
-            }
-            fields
-        };
-        (fields, previous.table_uuid, previous.next_row_id, fallback)
+        (
+            Some(previous.schema),
+            previous.table_uuid,
+            previous.next_row_id,
+            fallback,
+        )
     } else {
         (
-            parse_fields(member(input, "fields").map_err(text_error)?)?,
+            None,
             get(input, "tableUuid").map_err(text_error)?,
             optional_long(input, "nextRowId")?.unwrap_or(0),
             None,
         )
     };
+    let schema = snapshot_schema(input, operation, previous_schema)?;
     // パーティションのソースのカラムは、スキーマと突き合わせて検証する
     let mut partitions = Vec::with_capacity(partition_definitions.len());
     for definitions in &partition_definitions {
         let mut partition_fields = Vec::with_capacity(definitions.len());
         for (transform, column) in definitions {
-            partition_fields.push(partition_field_of(&fields, *transform, column.as_deref())?);
+            partition_fields.push(partition_field_of(&schema, *transform, column.as_deref())?);
         }
         // 同一 spec 内の (source-id, transform) の重複と、時間 transform の数を、
         // metadata.json を組み立てる前に拒否する
@@ -827,18 +747,6 @@ fn encode_snapshot(request: &str, sync: &[u8]) -> Result<SnapshotArtifacts, Stri
     let files: Vec<_> = files.iter().map(FileInput::as_snapshot_file).collect();
     let mut history = Vec::new();
     let mut metadata_log = Vec::new();
-    for entry in optional::<Vec<JsonValue<'_, '_>>>(input, "history")
-        .map_err(text_error)?
-        .unwrap_or_default()
-    {
-        history.push(parse_history(entry).map_err(text_error)?);
-    }
-    for entry in optional::<Vec<JsonValue<'_, '_>>>(input, "metadataLog")
-        .map_err(text_error)?
-        .unwrap_or_default()
-    {
-        metadata_log.push(parse_log(entry).map_err(text_error)?);
-    }
     for entry in optional::<Vec<JsonValue<'_, '_>>>(input, "retainedVersions")
         .map_err(text_error)?
         .unwrap_or_default()
@@ -909,12 +817,8 @@ fn encode_snapshot(request: &str, sync: &[u8]) -> Result<SnapshotArtifacts, Stri
         .collect();
     let store_path: String = get(input, "storePath").map_err(text_error)?;
     let table: String = get(input, "table").map_err(text_error)?;
-    let schema_id = optional_long(input, "schemaId")?
-        .map(|id| {
-            i32::try_from(id).map_err(|_| format!("invalid iceberg schema id: schema-id={id}"))
-        })
-        .transpose()?;
-    build_snapshot_with_schema_id(
+    let schema_id = optional(input, "schemaId").map_err(text_error)?;
+    build_snapshot_with_ids(
         &SnapshotInput {
             store_path: &store_path,
             table: &table,
@@ -923,7 +827,7 @@ fn encode_snapshot(request: &str, sync: &[u8]) -> Result<SnapshotArtifacts, Stri
             parent_snapshot_id,
             version,
             timestamp_ms,
-            fields: &fields,
+            schema: &schema,
             operation,
             partitions: &partitions,
             default_spec_id,
@@ -938,17 +842,8 @@ fn encode_snapshot(request: &str, sync: &[u8]) -> Result<SnapshotArtifacts, Stri
             sync_markers,
         },
         schema_id,
+        partition_field_ids.as_deref(),
     )
-}
-
-/// スキーマが、既存のカラムを変えずに末尾へ追加する形になっているかどうかを返す。
-fn fields_extend(previous: &[Field], next: &[Field]) -> bool {
-    previous.len() < next.len()
-        && previous.iter().zip(next).all(|(old, new)| {
-            old.name() == new.name()
-                && old.data_type() == new.data_type()
-                && old.is_nullable() == new.is_nullable()
-        })
 }
 
 /// 1 つの partition spec の指定を、transform とソースのカラムの並びにする。
@@ -984,17 +879,17 @@ fn parse_partition_definitions(
 /// NULL を許容するカラムも受け付ける (NULL の行は NULL パーティションへ送る)。時間 transform
 /// のソースは受け付けた時刻から作る合成カラムだけである。
 fn partition_field_of(
-    fields: &[Field],
+    schema: &ResolvedSchema,
     transform: PartitionTransform,
     column: Option<&str>,
 ) -> Result<PartitionField, String> {
     match (transform.is_user_column(), column) {
         (true, Some(column)) => {
-            let index = fields
+            let field = schema
+                .fields()
                 .iter()
-                .position(|field| field.name() == column)
+                .find(|field| field.name() == column)
                 .ok_or_else(|| format!("unknown partition column: column={column}"))?;
-            let field = &fields[index];
             // identity transform だけが String のカラムをソースにできる
             let supported = if transform.is_identity() {
                 matches!(field.data_type(), DataType::Int64 | DataType::String)
@@ -1010,10 +905,8 @@ fn partition_field_of(
                     format!("partition source column must be int64: column={column}")
                 });
             }
-            let source_id =
-                i32::try_from(index + 1).map_err(|_| String::from("too many partition columns"))?;
             Ok(PartitionField::user_column(
-                source_id,
+                field.field_id(),
                 transform,
                 field.data_type(),
             ))
@@ -1025,6 +918,62 @@ fn partition_field_of(
         (false, Some(_)) => Err(String::from(
             "a time transform must not have a source column",
         )),
-        (false, None) => Ok(PartitionField::time(transform)),
+        (false, None) => Ok(PartitionField::time_with_source_id(
+            transform,
+            schema.partition_column_id(),
+        )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Operation, snapshot_schema};
+    use nojson::RawJson;
+
+    /// 登録済みの ID を Wasm で採番し直すと、Parquet と metadata の対応が壊れる。
+    /// 直前の版から ID を補える場合も、カラム単位の ID の省略は受け付けない。
+    #[test]
+    fn snapshot_schema_requires_all_ids() {
+        let request = RawJson::parse(
+            r#"{"fields":[{"name":"n","type":"int64","nullable":false,"id":10}],"partitionColumnId":5}"#,
+        ).expect("テストの JSON は正しい");
+        let schema = snapshot_schema(request.value(), Operation::Append, None)
+            .expect("すべての ID が明示されている");
+        assert_eq!(schema.fields()[0].field_id(), 10);
+        assert_eq!(schema.partition_column_id(), 5);
+        for text in [
+            r#"{"fields":[{"name":"n","type":"int64","nullable":false}],"partitionColumnId":5}"#,
+            r#"{"fields":[{"name":"n","type":"int64","nullable":false,"id":10}]}"#,
+        ] {
+            let json = RawJson::parse(text).expect("テストの JSON は正しい");
+            for previous in [None, Some(schema.clone())] {
+                assert!(
+                    snapshot_schema(json.value(), Operation::Replace, previous).is_err(),
+                    "ID の一部を省略したスキーマが通った: {text}"
+                );
+            }
+        }
+    }
+
+    /// スキーマを省略できるのは直前の版から定義全体を引き継ぐ保守処理だけである。
+    #[test]
+    fn only_maintenance_can_omit_the_entire_schema() {
+        let request = RawJson::parse(
+            r#"{"fields":[{"name":"n","type":"int64","nullable":false,"id":10}],"partitionColumnId":5}"#,
+        ).expect("テストの JSON は正しい");
+        let schema = snapshot_schema(request.value(), Operation::Append, None)
+            .expect("すべての ID が明示されている");
+        let empty = RawJson::parse("{}").expect("空オブジェクトである");
+        let partial = RawJson::parse(r#"{"partitionColumnId":5}"#).expect("テストの JSON は正しい");
+        assert!(snapshot_schema(empty.value(), Operation::Append, Some(schema.clone())).is_err());
+        for operation in [Operation::Delete, Operation::Replace] {
+            assert!(snapshot_schema(empty.value(), operation, None).is_err());
+            assert!(snapshot_schema(partial.value(), operation, Some(schema.clone())).is_err());
+            assert_eq!(
+                snapshot_schema(empty.value(), operation, Some(schema.clone()))
+                    .expect("直前の版の ID も含めて引き継ぐ"),
+                schema
+            );
+        }
     }
 }

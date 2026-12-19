@@ -4,28 +4,37 @@
 import { jsonColumnsOf } from "../json.ts";
 import type { JsonSchema } from "../json_types.ts";
 import { normalizePartition } from "../partition.ts";
-import type { PartitionSpec, ValueType } from "../schema.ts";
-import { callInitializedWasm } from "../wasm.ts";
-import { icebergSchemaMatches, icebergSnapshot } from "../wasm/ake_wasm.js";
+import { resolvedFieldsOf } from "../schema.ts";
+import type { PartitionSpec, TableFieldIds, ValueType } from "../schema.ts";
+import { callInitializedWasm, fieldIdArray } from "../wasm.ts";
+import { icebergSchemaMatches, icebergSnapshot, planParquetPushFile } from "../wasm/ake_wasm.js";
 import { ensurePackagedWasm } from "../wasm_loader.ts";
 import type { CatalogColumnStatistics, CatalogRecord } from "./catalog.ts";
+import { UNSUPPORTED_VERSION_PREFIX, UnsupportedFormatError } from "./errors.ts";
 
-/** Iceberg v3 以外のメタデータを読んだときに、Rust が返すメッセージの先頭 */
-const UNSUPPORTED_VERSION_PREFIX = "unsupported iceberg format version: expected=3, actual=";
-
-/** Iceberg v3 以外のメタデータを読んだ */
-export class UnsupportedFormatError extends Error {
-  constructor(actual: unknown) {
-    super(`${UNSUPPORTED_VERSION_PREFIX}${String(actual)}`);
-    this.name = "UnsupportedFormatError";
-  }
-}
-
-/** Wasm に渡す Parquet のカラム定義。Iceberg の型と field ID は Rust が決める */
+/** 登録とスキーマ照合に使う、JSON テーブルにも対応したカラム定義 */
 export interface IcebergFieldDefinition {
   readonly name: string;
   readonly type: ValueType | "timestamp" | "variant";
   readonly nullable: boolean;
+  /** 登録時のスキーマ照合では ID がまだないことがある */
+  readonly id?: number;
+}
+
+/** 書き出す時点では JSON の payload を含む全カラムに ID がある */
+export type ResolvedIcebergField = IcebergFieldDefinition & { readonly id: number };
+
+/** エンジンまたは対象版のカタログが確定した、合成カラムを含むスキーマ */
+export interface ResolvedIcebergSchema {
+  readonly fields: readonly ResolvedIcebergField[];
+  readonly partitionColumnId: number;
+}
+
+export function resolvedSchemaOf(
+  fields: readonly IcebergFieldDefinition[],
+  ids: TableFieldIds,
+): ResolvedIcebergSchema {
+  return { fields: resolvedFieldsOf(fields, ids), partitionColumnId: ids.partitionColumnId };
 }
 
 /** 型付きのカラムに加え、JSON 全体が入る VARIANT カラムの定義を渡す */
@@ -79,12 +88,14 @@ export interface ReplacedFileTotals {
 }
 
 /** Wasm の生成処理に渡す、現在と保持中の版の情報 */
-export interface EncodeIcebergOptions {
+interface SnapshotOptions {
   readonly directory: string;
   /** Iceberg のメタデータに書くストアの場所。省略した場合は OPFS の場所 */
   readonly storePath?: string;
   /** メタデータと manifest に書くスキーマ ID。省略した場合はスキーマから計算する */
   readonly schemaId?: number;
+  /** 単一の partition spec の field ID。省略した場合は Ake の既定値から採番する */
+  readonly partitionFieldIds?: readonly number[];
   readonly table: string;
   readonly version: number;
   readonly operation: "append" | "replace" | "delete";
@@ -101,10 +112,8 @@ export interface EncodeIcebergOptions {
   readonly files: readonly FileForEncoding[];
   readonly deletedFiles?: readonly FileForEncoding[];
   readonly deleteFiles?: readonly DeleteFileForEncoding[];
-  readonly fields?: readonly IcebergFieldDefinition[];
   readonly tableUuid?: string;
   readonly nextRowId?: bigint;
-  readonly previous?: CatalogRecord;
   /** 前の版の manifest list のエントリー。リモートの manifest を引き継ぐときに使う */
   readonly previousManifests?: string;
   readonly retained?: readonly CatalogRecord[];
@@ -112,6 +121,18 @@ export interface EncodeIcebergOptions {
   /** metadata.json の properties に、名前の対応表に加えて書く値 */
   readonly properties?: Readonly<Record<string, string>>;
 }
+
+// 保守処理に限って、直前の版からスキーマ全体を引き継ぐ。新規の採番はここでは行わない。
+export type EncodeIcebergOptions = SnapshotOptions &
+  (
+    | (ResolvedIcebergSchema & { readonly previous?: CatalogRecord })
+    | {
+        readonly previous: CatalogRecord;
+        readonly operation: "delete" | "replace";
+        readonly fields?: never;
+        readonly partitionColumnId?: never;
+      }
+  );
 
 /** Wasm で生成した、読み手へ公開する 3 ファイルの情報 */
 export interface EncodedIcebergSnapshot {
@@ -171,6 +192,33 @@ export async function matchesIcebergSchema(
   return callIceberg(() => icebergSchemaMatches(metadata, definitions));
 }
 
+/**
+ * 列 ID の変換と行リネージの除去を Footer の情報だけで計画する
+ *
+ * `dataEnd` は元の Footer の開始位置。元のファイルを送れる場合は undefined を返す。
+ * それ以外では、残す半開区間の開始位置と終了位置を交互に並べた配列と、
+ * 連結後のオフセットを使った Footer メタデータを返す。
+ */
+export async function planParquetForPush(
+  metadata: Uint8Array,
+  dataEnd: bigint,
+  fromIds: readonly number[],
+  toIds: readonly number[],
+): Promise<{ readonly metadata: Uint8Array; readonly ranges: BigUint64Array } | undefined> {
+  await ensurePackagedWasm();
+  return callIceberg(() => {
+    const plan = planParquetPushFile(metadata, dataEnd, fieldIdArray(fromIds), fieldIdArray(toIds));
+    if (plan === undefined) {
+      return;
+    }
+    try {
+      return { metadata: plan.takeMetadata(), ranges: plan.takeRanges() };
+    } finally {
+      plan.free();
+    }
+  });
+}
+
 /** Iceberg v3 の生成を 1 回で依頼し、公開前に Wasm の作業領域を解放する */
 export async function encodeIcebergSnapshot(
   options: EncodeIcebergOptions,
@@ -180,7 +228,9 @@ export async function encodeIcebergSnapshot(
   const decoder = new TextDecoder();
   const request = {
     storePath: options.storePath ?? `opfs://${options.directory}`,
-    schemaId: options.schemaId?.toString(),
+    schemaId: options.schemaId,
+    partitionColumnId: options.partitionColumnId,
+    partitionFieldIds: options.partitionFieldIds,
     table: options.table,
     tableUuid:
       options.previous === undefined ? (options.tableUuid ?? crypto.randomUUID()) : undefined,
