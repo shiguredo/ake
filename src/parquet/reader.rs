@@ -1,6 +1,6 @@
 //! このエンコーダーが書いた Parquet ファイルを読み戻す。
 //!
-//! push で行リネージを除くために、Footer のカラム ID を書き換えたバイト列も組み立てる。
+//! push 用の Footer の組み立ては [`super::push`] が扱う。
 //!
 //! 読めるのは、[`crate::parquet::encoder::ParquetEncoder`] が書く形のファイルだけである。
 //! 小さなファイルをまとめて書き直すために使うものであり、任意の Parquet ファイルを読む
