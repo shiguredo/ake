@@ -34,6 +34,15 @@ fn schema() -> Schema {
     Schema::new(vec![Field::new("value", DataType::Int64)]).expect("スキーマは正しい")
 }
 
+/// `value` の後ろに、NULL を許容する `label` を足したスキーマ
+fn extended_schema() -> Schema {
+    Schema::new(vec![
+        Field::new("value", DataType::Int64),
+        Field::nullable("label", DataType::String),
+    ])
+    .expect("スキーマは正しい")
+}
+
 /// 上のスキーマに合う、指定した行数のバッチを作る。
 fn batch(rows: i64) -> ColumnBatch {
     ColumnBatch::new(vec![Column::int64((0..rows).collect())]).expect("バッチは正しい")

@@ -990,9 +990,16 @@ impl Engine {
             self.seal_segment(key);
         }
         self.tables[index].schema = schema;
-        // スキーマを変えると、読めなかったセグメントも含めて対象を選び直す。ほかの
-        // テーブルのスキップは残し、変更したテーブルの確定済みセグメントだけを対象にする
         let table_name = self.tables[index].name.clone();
+        self.clear_compaction_skips_of_table(&table_name);
+        Ok(())
+    }
+
+    /// 指定したテーブルの確定済みセグメントのコンパクションスキップを解除する
+    ///
+    /// スキーマを変えると、読めなかったセグメントも含めて対象を選び直す。ほかの
+    /// テーブルのスキップは残し、自動コンパクションも全パーティションを再探索する。
+    pub(super) fn clear_compaction_skips_of_table(&mut self, table_name: &str) {
         self.compaction_skips.retain(|path| {
             !self
                 .sealed
@@ -1000,7 +1007,6 @@ impl Engine {
                 .any(|segment| segment.table == table_name && &segment.path == path)
         });
         self.automatic_compaction_pending = None;
-        Ok(())
     }
 
     /// テーブルの partition spec を変更する。

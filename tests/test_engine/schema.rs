@@ -12,7 +12,7 @@ use ake::parquet::reader::ParquetReader;
 use ake::parquet::schema::{DataType, Field, Schema, VariantShreddedField, VariantShredding};
 use ake::parquet::variant;
 
-use super::{MemoryStorage, batch, notifications, ready_engine, schema};
+use super::{MemoryStorage, batch, extended_schema, notifications, ready_engine, schema};
 
 /// 指定した行数のセグメントを 1 つ確定して公開する。
 fn seal_one(engine: &mut Engine, storage: &mut MemoryStorage, table: TableId, rows: i64) {
@@ -20,15 +20,6 @@ fn seal_one(engine: &mut Engine, storage: &mut MemoryStorage, table: TableId, ro
     engine.commit().expect("コミットできる");
     storage.run(engine);
     notifications(engine);
-}
-
-/// `value` の後ろに、NULL を許容する `label` を足したスキーマを作る。
-fn extended_schema() -> Schema {
-    Schema::new(vec![
-        Field::new("value", DataType::Int64),
-        Field::nullable("label", DataType::String),
-    ])
-    .expect("スキーマは正しい")
 }
 
 /// 2 つのキーを切り出す VARIANT カラムを持つスキーマを作る。

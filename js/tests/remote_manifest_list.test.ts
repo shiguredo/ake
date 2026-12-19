@@ -374,6 +374,31 @@ test("片側だけの境界は境界を保持せず、contains_null だけを残
   assert.deepEqual(entries[0]?.partitionSummaries, [{ containsNull: true }]);
 });
 
+test("void の partition 要約に境界がある場合は拒否する", async () => {
+  const lower = new Uint8Array(8);
+  const upper = new Uint8Array(8);
+  for (const summary of [
+    { containsNull: true, lower },
+    { containsNull: true, upper },
+    { containsNull: true, lower, upper },
+  ]) {
+    const rejection = await readManifestList(
+      await manifestListFixture({
+        countNames: {
+          added: "added_files_count",
+          existing: "existing_files_count",
+          deleted: "deleted_files_count",
+        },
+        codec: "null",
+        partitionSummaries: [summary],
+      }),
+      { partitionKinds: ["void"] },
+    ).catch((error: unknown) => error);
+    assert.instanceOf(rejection, Error);
+    assert.match(rejection.message, /void partition field must not have bounds/u);
+  }
+});
+
 test("partition spec の transform とソース型から要約の値の型を決める", () => {
   const shape: TableShape = {
     tableUuid: "00000000-0000-0000-0000-000000000000",

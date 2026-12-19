@@ -840,14 +840,13 @@ const api: RemoteAkeTestApi = {
         );
       });
       const prefix = `[${JSON.stringify(config.directory)},`;
-      const moves: { readonly from: string; readonly to: string; readonly value: unknown }[] = [];
+      const moves: { readonly from: string; readonly value: unknown }[] = [];
       for (const [index, key] of keys.entries()) {
         if (typeof key === "string" && key.startsWith(prefix)) {
           const legacyKey = legacyPushStateKeyOf(key);
           if (legacyKey !== undefined) {
             moves.push({
               from: key,
-              to: legacyKey,
               value: pushStateValueForLegacyKey(values[index], key, legacyKey),
             });
           }

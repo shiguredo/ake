@@ -17,7 +17,9 @@ use ake::partition::{PartitionSpec, PartitionSpecs};
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::memory_storage::MemoryStorage;
-use super::{batch, complete_next, fail_next, notifications, ready_engine, schema};
+use super::{
+    batch, complete_next, extended_schema, fail_next, notifications, ready_engine, schema,
+};
 
 /// テーブルに行を追加してコミットし、確定済みのセグメントを 1 つ作る。
 fn seal_one(engine: &mut Engine, storage: &mut MemoryStorage, table: TableId, rows: i64) {
@@ -25,15 +27,6 @@ fn seal_one(engine: &mut Engine, storage: &mut MemoryStorage, table: TableId, ro
     engine.commit().expect("コミットできる");
     storage.run(engine);
     notifications(engine);
-}
-
-/** `value` の後ろに、NULL を許容する `label` を足したスキーマ */
-fn extended_schema() -> Schema {
-    Schema::new(vec![
-        Field::new("value", DataType::Int64),
-        Field::nullable("label", DataType::String),
-    ])
-    .expect("スキーマは正しい")
 }
 
 /// I/O を失敗させた後に、依頼済みの残りの操作を処理する。
@@ -435,11 +428,7 @@ fn alter_table_retries_unreadable_segments() {
     // 読めないセグメントを直し、登録スキーマを変えると、スキップの記録も消えて
     // もう一度まとめられるようになる。
     storage.files.insert(broken.to_string(), original);
-    let wider = Schema::new(vec![
-        Field::new("value", DataType::Int64),
-        Field::nullable("label", DataType::String),
-    ])
-    .expect("スキーマは正しい");
+    let wider = extended_schema();
     let table = engine.create_table("clock", schema()).expect("作成できる");
     engine
         .alter_table(table, wider)
@@ -510,15 +499,13 @@ fn alter_table_keeps_other_table_compaction_skips() {
     assert_eq!(engine.compact(), Ok(true));
     storage.run(&mut engine);
     notifications(&mut engine);
-    let paths: Vec<_> = engine
-        .segments()
-        .iter()
-        .map(|segment| segment.path.as_str())
-        .collect();
+    let paths = sealed_paths(&engine);
     assert!(paths.contains(&"tables/clock/p/0/000000-000001.parquet"));
     assert!(paths.contains(&broken_other));
     assert!(paths.contains(&"tables/other/p/0/000001.parquet"));
     assert!(!paths.contains(&"tables/other/p/0/000000-000001.parquet"));
+    // other の組がまだスキップされたままなら、追加で探査しても選ばれない
+    assert_eq!(engine.compact(), Ok(false));
 }
 
 /// スキーマ変更で自動コンパクションの探索対象を戻し、次の周期で再試行する。
@@ -548,12 +535,18 @@ fn alter_table_resets_automatic_compaction_pending() {
     notifications(&mut engine);
     assert!(!engine.is_compacting());
 
+    // 壊れたファイルを残したまま次の周期を回し、自動コンパクションの探索対象を空にする
+    engine
+        .handle_event(Event::Tick { now_ms: 1 })
+        .expect("時刻の通知は受け付けられる");
+    assert!(!engine.is_compacting());
+
     storage.files.insert(broken.to_string(), original);
     engine
         .alter_table(table, extended_schema())
         .expect("スキーマを広げられる");
     engine
-        .handle_event(Event::Tick { now_ms: 1 })
+        .handle_event(Event::Tick { now_ms: 2 })
         .expect("時刻の通知は受け付けられる");
     assert!(engine.is_compacting(), "自動コンパクションが始まっていない");
     storage.run(&mut engine);
@@ -679,6 +672,17 @@ fn segments_with_different_schemas_are_merged_separately() {
         ]
     );
     // 記録済みの組は選ばないため、次の呼び出しは何もしない
+    assert_eq!(engine.compact(), Ok(false));
+    // 登録スキーマをさらに広げても、ファイルの schemas が違う組の記録は残す
+    let even_wider = Schema::new(vec![
+        Field::new("value", DataType::Int64).with_field_id(1),
+        Field::nullable("label", DataType::String).with_field_id(3),
+        Field::nullable("extra", DataType::String).with_field_id(4),
+    ])
+    .expect("スキーマは正しい");
+    engine
+        .alter_table(table, even_wider)
+        .expect("スキーマを広げられる");
     assert_eq!(engine.compact(), Ok(false));
     assert_eq!(
         read_values(&storage, "tables/clock/p/0/000000-000001.parquet"),
