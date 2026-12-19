@@ -63,8 +63,12 @@ export class SnapshotAtNotFoundError extends Error {
  * だけが違う場合は、それぞれ別のエラーになる。
  */
 export class SchemaMismatchError extends Error {
-  constructor(table: string) {
-    super(`schema does not match the existing table: table=${table}`);
+  constructor(table: string, detail?: string) {
+    super(
+      detail === undefined
+        ? `schema does not match the existing table: table=${table}`
+        : `schema does not match the existing table: table=${table}: ${detail}`,
+    );
     this.name = "SchemaMismatchError";
   }
 }

@@ -236,7 +236,7 @@ Amazon S3 Tables では `storePath` を省略する。この場合、テーブ�
 
 新規作成時も既存テーブルへの追記時も、ファイルの書き込みにはカタログが返した `metadata.location` を使う。`storePath` で既存テーブルの保存先は変更できない。
 
-カタログの認証には `bearerAuth()` または `sigV4Auth()` を使う。初回の push で名前空間が無ければ、`owner: "ake"` で作成する。S3 の CORS では `GET`、`PUT`、`HEAD` と認証ヘッダーを許可する必要がある。ブラウザから REST カタログを直接呼ぶ構成では、カタログ側でもオリジンを許可し、`GET`、`POST`、`HEAD`、`OPTIONS` と `authorization`、`content-type`、`idempotency-key` のヘッダーを許可する必要がある。SigV4 で認証する場合は `x-amz-date` と、セッショントークンを使う場合は `x-amz-security-token` も許可する。
+カタログの認証には `bearerAuth()` または `sigV4Auth()` を使う。初回の push で名前空間が無ければ、`owner: "ake"` で作成する。S3 の CORS では `GET`、`PUT`、`HEAD` と `authorization`、`content-type`、`x-amz-content-sha256`、`x-amz-date`、`x-amz-security-token` のヘッダーを許可する必要がある。ブラウザから REST カタログを直接呼ぶ構成では、カタログ側でもオリジンを許可し、`GET`、`POST`、`HEAD`、`OPTIONS` と `authorization`、`content-type`、`idempotency-key` のヘッダーを許可する必要がある。SigV4 で認証する場合は `x-amz-date` と、セッショントークンを使う場合は `x-amz-security-token` も許可する。`includeContentSha256` を使う場合は `x-amz-content-sha256` も加える。
 
 push のたびに、両側のカラムの順序、名前、型、NULL を許容するかどうかと、パーティションの変換元と変換方法を照合する。初回の push で両側の ID の対応を確定し、以降もその対応が維持されていることを確かめる。リモートのカタログが異なる field ID を割り当てた場合は、送信する Parquet、manifest、カラム統計にリモートの ID を使う。ローカルの ID は変更しない。
 
@@ -367,6 +367,9 @@ const count = await store.withSnapshot(async (snapshot) => {
 | `UnsupportedFormatError` | カタログに保存している metadata.json の format version が 3 ではない |
 | `StoreEncryptionError` | 暗号化したストアの鍵が無い、鍵が合わない、検証値が壊れている、または平文の `.parquet` があるストアに暗号化を後付けしようとした |
 | `PushStateInitializationRequiredError` | push の保存済みの状態が使えない、送信先のテーブルが消えた、送信済みのローカルファイルが置き換わった、またはリモートの `main` から前回のスナップショットが外れた。`store.initializePushState(options)` で宛先ごとの状態を初期化してから push し直す |
+| `IcebergRestCatalogError` | Iceberg REST Catalog への要求が HTTP エラーで失敗した。`status`、`kind`、`errorType`、`errorCode` を持つ |
+| `IcebergRestProtocolError` | Iceberg REST Catalog の応答の形が合わない、未対応の metadata である、または暗号化されたリモートテーブルである |
+| `S3ClientError` | S3 への要求が HTTP エラーで失敗した。`status` と `code` を持つ |
 
 同じ名前を別の種別で登録しようとした場合は、スキーマの不一致や partition spec の不一致より先に `TableKindMismatchError` になる。種別は、このタブの登録、カタログの metadata.json、共有しているエンジンの登録の順に判定し、どれかが別の種別であればエンジンとカタログの登録を変更しない。JSON テーブルは payload を VARIANT のカラムとして持つため、カタログの metadata.json に `variant` のカラムがあれば JSON テーブルと判定する。
 

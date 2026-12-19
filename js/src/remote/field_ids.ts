@@ -8,6 +8,7 @@ import { isTimeTransform, partitionFieldName, partitionTransformOf } from "../pa
 import { isValidFieldId, PARTITION_COLUMN_NAME } from "../schema.ts";
 import type { PartitionDefinition } from "../schema.ts";
 import type { SegmentInfo, Snapshot } from "../store.ts";
+import { IcebergRestProtocolError } from "./iceberg_rest_types.ts";
 import type { PartitionSpec, Schema, TableMetadata } from "./iceberg_rest_types.ts";
 import type { JsonValue } from "./json.ts";
 import { PushStateInitializationRequiredError } from "./push_errors.ts";
@@ -49,7 +50,7 @@ export function tableShapeOf(metadata: TableMetadata): TableShape {
     metadata.hasEncryptionKeys === true ||
     metadata.snapshots.some((snapshot) => snapshot.keyId !== undefined)
   ) {
-    throw new Error("encrypted remote iceberg tables are not supported");
+    throw new IcebergRestProtocolError("encrypted remote iceberg tables are not supported");
   }
   const matches = metadata.schemas.filter(
     (candidate) => candidate.schemaId === metadata.currentSchemaId,

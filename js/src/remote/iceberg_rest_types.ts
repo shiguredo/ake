@@ -558,6 +558,9 @@ function parseSnapshot(value: JsonValue, path: string): Snapshot {
   const firstRowId = object["first-row-id"];
   const addedRows = object["added-rows"];
   const keyId = object["key-id"];
+  if (keyId !== undefined && keyId !== null && (typeof keyId !== "string" || keyId === "")) {
+    throw protocolError(`${path}.key-id`, "a non-empty string", keyId);
+  }
   return {
     snapshotId: requireNonNegativeLong(
       requireField(object, "snapshot-id", path),
@@ -656,9 +659,12 @@ export function parseTableMetadata(value: JsonValue): TableMetadata {
           parseSnapshot(snapshot, `metadata.snapshots[${index}]`),
         );
   const encryptionKeys = object["encryption-keys"];
+  const encryptionKeyEntries =
+    encryptionKeys === undefined || encryptionKeys === null
+      ? []
+      : requireArray(encryptionKeys, "metadata.encryption-keys");
   const hasEncryptionKeys =
-    (Array.isArray(encryptionKeys) && encryptionKeys.length > 0) ||
-    snapshots.some((snapshot) => snapshot.keyId !== undefined);
+    encryptionKeyEntries.length > 0 || snapshots.some((snapshot) => snapshot.keyId !== undefined);
   return {
     formatVersion,
     tableUuid,

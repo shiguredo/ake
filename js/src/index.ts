@@ -26,6 +26,9 @@ export type {
   UnsupportedOptions,
 } from "./iceberg/store.ts";
 export { PushStateInitializationRequiredError } from "./remote/push_errors.ts";
+export { IcebergRestCatalogError } from "./remote/iceberg_rest_catalog.ts";
+export { IcebergRestProtocolError } from "./remote/iceberg_rest_types.ts";
+export { S3ClientError } from "./remote/s3.ts";
 export { bearerAuth, sigV4Auth } from "./remote/auth.ts";
 export type { AuthRequest, RequestAuth, SigV4AuthOptions } from "./remote/auth.ts";
 export type { IcebergRestCatalogClientOptions } from "./remote/iceberg_rest_catalog.ts";

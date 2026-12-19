@@ -142,7 +142,7 @@ import {
   tableMaxAgeMsOf,
 } from "./retention.ts";
 import type { NormalizedRetentionOptions, RetentionOptions, SnapshotHistory } from "./retention.ts";
-import { hasSamePartitionRange, isInputOf, isSamePartition, rangesOverlap } from "./segments.ts";
+import { hasSamePartitionRange, isInputOf, rangesOverlap } from "./segments.ts";
 
 /**
  * IcebergStore を開くときの設定
@@ -637,8 +637,12 @@ function validateOptions(name: string, options: object, keys: readonly string[])
   }
 }
 
-/** push と状態の初期化で共有する対象の指定 */
-interface PushTargetOptions {
+/**
+ * push と状態の初期化で共有する対象の指定
+ *
+ * @internal 状態キーの生成を単体テストから確かめるために公開する
+ */
+export interface PushTargetOptions {
   readonly table: string;
   readonly namespace: readonly string[];
   readonly remoteTable: string;
@@ -647,8 +651,12 @@ interface PushTargetOptions {
   readonly storage: { readonly endpoint: string; readonly region: string };
 }
 
-/** push の対象を検証し、状態のキーに使う接続先の指定と保存先をまとめる */
-function pushTargetOf(
+/**
+ * push の対象を検証し、状態のキーに使う接続先の指定と保存先をまとめる
+ *
+ * @internal 状態キーの生成を単体テストから確かめるために公開する
+ */
+export function pushTargetOf(
   method: string,
   options: PushTargetOptions,
 ): {
@@ -657,7 +665,7 @@ function pushTargetOf(
   readonly storePath?: string;
   readonly stateScope: string;
   /** 接続先の正規化前の値で作った旧い状態キーのスコープ */
-  readonly legacyStateScopes?: readonly string[];
+  readonly legacyStateScopes: readonly string[];
 } {
   if (typeof options.table !== "string" || options.table === "") {
     throw new TypeError(`${method}.table must be a non-empty string`);
@@ -731,7 +739,7 @@ function pushTargetOf(
     namespace: options.namespace,
     ...(storePath === undefined ? {} : { storePath }),
     stateScope: normalizedScope,
-    ...(legacyStateScopes.size === 0 ? {} : { legacyStateScopes: [...legacyStateScopes] }),
+    legacyStateScopes: [...legacyStateScopes],
   };
 }
 
@@ -946,60 +954,6 @@ async function retireFailedRewriteOutputs(
     }
   }
   await catalog.publishMaintenance([], new Map(), new Set(paths));
-}
-
-/**
- * 未公開セグメントの書き直しで、エンジンが作る出力のパスを予測する
- *
- * 書き直しの出力を先に削除待ちへ登録しておくために使う。入力を 1 つ書き直す場合は
- * 同じパーティションにある確定済みセグメントの最大連番の次、複数をまとめる場合は
- * 入力の最初と最後の連番の範囲になる。エンジンのパスの付け方と一致させる。
- */
-function predictedRewriteOutputPath(
-  snapshot: Snapshot,
-  table: string,
-  paths: readonly string[],
-): string | undefined {
-  const inputPaths = new Set(paths);
-  const inputs = snapshot.segments
-    .filter((segment) => segment.table === table && inputPaths.has(segment.path))
-    .toSorted((left, right) => {
-      if (left.sequence < right.sequence) {
-        return -1;
-      }
-      if (left.sequence > right.sequence) {
-        return 1;
-      }
-      return 0;
-    });
-  const [first] = inputs;
-  if (first === undefined) {
-    return undefined;
-  }
-  const separator = first.path.lastIndexOf("/");
-  if (separator === -1) {
-    return undefined;
-  }
-  const directory = first.path.slice(0, separator);
-  if (inputs.length === 1) {
-    let maximum = first.lastSequence;
-    for (const segment of snapshot.segments) {
-      if (isSamePartition(segment, first) && segment.lastSequence > maximum) {
-        maximum = segment.lastSequence;
-      }
-    }
-    return `${directory}/${rewriteSequenceName(maximum + 1n)}.parquet`;
-  }
-  const last = inputs.at(-1);
-  if (last === undefined) {
-    return undefined;
-  }
-  return `${directory}/${rewriteSequenceName(first.sequence)}-${rewriteSequenceName(last.lastSequence)}.parquet`;
-}
-
-/** 書き換えの出力のファイル名に使う連番を、最低 6 桁にそろえる */
-function rewriteSequenceName(value: bigint): string {
-  return value.toString().padStart(6, "0");
 }
 
 /** バックグラウンド処理で使う、既定値を補った設定 */
@@ -2482,13 +2436,6 @@ export class IcebergStore {
       }
     }
     for (const paths of partitions.values()) {
-      const predicted = predictedRewriteOutputPath(snapshot, table, paths);
-      if (predicted !== undefined) {
-        // 書き直しの途中でタブが落ちても、再起動時の GC が書きかけの出力を消せるように、
-        // エンジンへ書き直しを頼む前に出力のパスを削除待ちへ登録する
-        await this.#catalog.publishMaintenance([], new Map(), new Set([predicted]));
-        preRetiredPaths.add(predicted);
-      }
       const result = await this.#store.rewriteSegments(table, paths, fieldsOf(schema), defaults);
       if (result.compacted === 0 || result.path === undefined) {
         // データを壊さないよう、公開せずに失敗させる。呼び出し側が拡張したスキーマと
@@ -2497,11 +2444,10 @@ export class IcebergStore {
           `cannot rewrite an unpublished segment for a schema change: table=${table}, paths=${JSON.stringify(paths)}; register the table with the extended schema and its defaults before committing`,
         );
       }
-      if (predicted !== undefined && result.path !== predicted) {
-        // 予測と違うパスに書かれた場合も、実際の出力を削除待ちへ登録する
-        await this.#catalog.publishMaintenance([], new Map(), new Set([result.path]));
-        preRetiredPaths.add(result.path);
-      }
+      // エンジンが実際に確定した出力だけを削除待ちへ登録する。連番を予測すると、
+      // 別のタブが同じテーブルへ追記したセグメントのパスと衝突し、その行を消しかねない。
+      await this.#catalog.publishMaintenance([], new Map(), new Set([result.path]));
+      preRetiredPaths.add(result.path);
       outputPaths.add(result.path);
       // 入力の一部しか置き換えていない場合は、残った古いスキーマのセグメントを公開しない。
       // 出力は先に控えてあり、呼び出し側の失敗時の後始末が退役させる
@@ -3430,7 +3376,8 @@ export class IcebergStore {
    *
    * ローカルとリモートはどちらも format-version 3 に限る。前回の push から
    * いずれかのテーブル UUID や既存のカラムと partition field の ID の対応が
-   * 変わった場合は拒否する。削除ベクターと暗号化ストアは未対応である。
+   * 変わった場合は拒否する。削除ベクター、暗号化ストア、暗号化されたリモートテーブルは
+   * 未対応である。
    * 前回の push 以降にローカルのファイルが置き換えられた場合、partition spec の
    * 履歴がある場合、リモートに削除 manifest がある場合はエラーにする。
    *
@@ -3438,6 +3385,9 @@ export class IcebergStore {
    * initializePushState() で宛先を初期化してからやり直す。
    */
   async push(options: StorePushOptions): Promise<PushTableResult> {
+    if (this.#closed) {
+      throw new Error("store is closed");
+    }
     validateOptions("Store.push", options, [
       "table",
       "namespace",
@@ -3466,9 +3416,7 @@ export class IcebergStore {
           ...(target.storePath === undefined ? {} : { storePath: target.storePath }),
         },
         stateScope: target.stateScope,
-        ...(target.legacyStateScopes === undefined
-          ? {}
-          : { legacyStateScopes: target.legacyStateScopes }),
+        legacyStateScopes: target.legacyStateScopes,
         ...(options.conflictRetry === undefined ? {} : { conflictRetry: options.conflictRetry }),
       });
     } finally {
@@ -3497,12 +3445,7 @@ export class IcebergStore {
       "storage",
     ]);
     const target = pushTargetOf("Store.initializePushState", options);
-    await clearPushState(
-      this.#directory,
-      target,
-      target.stateScope,
-      target.legacyStateScopes ?? [],
-    );
+    await clearPushState(this.#directory, target, target.stateScope, target.legacyStateScopes);
   }
 
   /**

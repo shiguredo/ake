@@ -11,6 +11,7 @@
 // oxlint-disable import/max-dependencies -- リモートの公開 API と再試行を 1 か所で扱うため
 
 import type { CatalogRecord } from "../iceberg/catalog.ts";
+import { PartitionSpecMismatchError, SchemaMismatchError } from "../iceberg/errors.ts";
 import { buildIcebergFromFields } from "../iceberg/export.ts";
 import type { IcebergTableData } from "../iceberg/export.ts";
 import type { CatalogSnapshot } from "../iceberg/store.ts";
@@ -30,7 +31,7 @@ import type {
   Snapshot as IcebergSnapshot,
   TableMetadata,
 } from "./iceberg_rest_types.ts";
-import { parseTableMetadataBytes } from "./iceberg_rest_types.ts";
+import { IcebergRestProtocolError, parseTableMetadataBytes } from "./iceberg_rest_types.ts";
 import { readManifestList } from "./manifest_list.ts";
 import type { RemoteManifestListEntry } from "./manifest_list.ts";
 import { PushStateInitializationRequiredError } from "./push_errors.ts";
@@ -498,8 +499,25 @@ async function pushTableAttempt(
     attempt.created = true;
   }
   const remoteMetadata = loaded.result.metadata;
-  const remote = tableShapeOf(remoteMetadata);
-  const binding = remoteBindingOf(local, remote, saved?.binding);
+  let remote: TableShape;
+  let binding: ReturnType<typeof remoteBindingOf>;
+  try {
+    remote = tableShapeOf(remoteMetadata);
+    binding = remoteBindingOf(local, remote, saved?.binding);
+  } catch (error) {
+    if (
+      error instanceof SchemaMismatchError ||
+      error instanceof PartitionSpecMismatchError ||
+      error instanceof IcebergRestProtocolError ||
+      error instanceof PushStateInitializationRequiredError
+    ) {
+      throw error;
+    }
+    throw new SchemaMismatchError(
+      options.table,
+      error instanceof Error ? error.message : String(error),
+    );
+  }
   const state: PushState = {
     writerId: saved?.writerId ?? uuidV7(),
     binding: binding.identity,

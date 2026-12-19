@@ -1,5 +1,6 @@
 import { assert, test } from "vite-plus/test";
 
+import { pushTargetOf } from "../src/iceberg/store.ts";
 import { icebergRestCatalogErrorOfResponse } from "../src/remote/iceberg_rest_catalog.ts";
 import { parseTableMetadataBytes } from "../src/remote/iceberg_rest_types.ts";
 import { readManifestList } from "../src/remote/manifest_list.ts";
@@ -31,6 +32,49 @@ test("push の保存先は末尾のスラッシュの有無で変わらない", 
   const storePath = "s3://warehouse/sales";
   assert.equal(normalizePushStorePath(`${storePath}///`), storePath);
   assert.equal(normalizePushStorePath(storePath), storePath);
+});
+
+test("push 状態のキーは接続先を正規化し、末尾スラッシュ付きの旧表記も候補に残す", () => {
+  const options = {
+    table: "events",
+    namespace: ["webfeed"],
+    remoteTable: "events",
+    catalog: { uri: "https://catalog.example.com/" },
+    storage: { endpoint: "https://s3.example.com/", region: "ap-northeast-1" },
+  };
+  const target = pushTargetOf("test", options);
+  assert.equal(
+    target.stateScope,
+    JSON.stringify(["https://catalog.example.com", "", "https://s3.example.com", "ap-northeast-1"]),
+  );
+  assert.deepEqual(target.legacyStateScopes, [
+    JSON.stringify([
+      "https://catalog.example.com/",
+      "",
+      "https://s3.example.com/",
+      "ap-northeast-1",
+    ]),
+    JSON.stringify([
+      "https://catalog.example.com/",
+      "",
+      "https://s3.example.com",
+      "ap-northeast-1",
+    ]),
+    JSON.stringify([
+      "https://catalog.example.com",
+      "",
+      "https://s3.example.com/",
+      "ap-northeast-1",
+    ]),
+  ]);
+  // 末尾スラッシュなしで呼んでも、同じ正規化キーと同じ旧キー候補になる。
+  const normalized = pushTargetOf("test", {
+    ...options,
+    catalog: { uri: "https://catalog.example.com" },
+    storage: { endpoint: "https://s3.example.com", region: "ap-northeast-1" },
+  });
+  assert.equal(normalized.stateScope, target.stateScope);
+  assert.deepEqual(normalized.legacyStateScopes.toSorted(), target.legacyStateScopes.toSorted());
 });
 
 test("要求そのものが拒否されたと確定できる 4xx だけ pending を外す", () => {
