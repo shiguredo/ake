@@ -1251,24 +1251,13 @@ fn matches_registered_schema(visible: &Schema, registered: &Schema) -> bool {
     else {
         return false;
     };
-    if visible_partition.name() != registered_partition.name()
-        || visible_partition.data_type() != registered_partition.data_type()
-        || visible_partition.is_nullable() != registered_partition.is_nullable()
-        || visible_partition.field_id() != registered_partition.field_id()
-        || visible_fields.len() > registered_fields.len()
-    {
+    if visible_partition != registered_partition || visible_fields.len() > registered_fields.len() {
         return false;
     }
     visible_fields
         .iter()
         .zip(registered_fields)
-        .all(|(visible, registered)| {
-            visible.name() == registered.name()
-                && visible.data_type() == registered.data_type()
-                && visible.is_nullable() == registered.is_nullable()
-                && visible.field_id() == registered.field_id()
-                && visible.variant_shredding() == registered.variant_shredding()
-        })
+        .all(|(visible, registered)| visible == registered)
 }
 
 /// 入力バッチから、行リネージを除いたユーザーのカラムとパーティション用カラムを取り出す。
@@ -1452,7 +1441,7 @@ mod tests {
 
     /// 通常のコンパクションでは、パーティション用カラムの型、NULL の許容、field ID を照合する。
     #[test]
-    fn normal_compaction_checks_partition_column_type_and_nullability() {
+    fn normal_compaction_checks_partition_column_definition() {
         let value = Field::new("value", DataType::Int64).with_field_id(1);
         let registered = schema_with_fields(vec![
             value.clone(),

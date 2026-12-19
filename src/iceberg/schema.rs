@@ -11,7 +11,7 @@
 //! パーティションのフィールドは、受け付けた時刻の開始位置を持つ `_ake_partition_start` の
 //! 時間 transform (`month`、`hour`、`day`) か、ユーザーのカラムを使う値 transform
 //! (`identity`、`bucket[N]`、`void`) である。1 つ以上のフィールドを並べた
-//! partition spec を作り、フィールドの field ID は 1000 から振る。identity transform の
+//! partition spec を作り、フィールドの field ID は指定しない場合 1000 から振る。identity transform の
 //! ソースは Int64 か String のカラムであり、ほかの値 transform のソースは Int64 のカラムで
 //! ある。ユーザーのカラムの後ろに、パーティション用のカラムを 1 つ足す。値 transform でも
 //! このカラムは残す。データファイルの形をパーティションの種類によらず同じにするためである。
@@ -862,7 +862,7 @@ pub(crate) fn partition_field_ids_explicit(
             "iceberg partition field ids must have one entry per spec",
         ));
     }
-    let mut seen = alloc::collections::BTreeSet::new();
+    let mut seen = BTreeSet::new();
     for (spec, field_ids) in specs.iter().zip(&per_spec) {
         if spec.fields().len() != field_ids.len() {
             return Err(String::from(
@@ -1021,7 +1021,7 @@ pub(crate) fn schema_id<Id: Copy>(fields: &[Field<Id>]) -> i32 {
     if id == 0 { 1 } else { id }
 }
 
-/// テストの 2 列のスキーマで使う、パーティション用カラムの field ID。
+/// テストの既定のスキーマで使う、パーティション用カラムの field ID。
 #[cfg(test)]
 pub(crate) const PARTITION_COLUMN_ID: i32 = 3;
 

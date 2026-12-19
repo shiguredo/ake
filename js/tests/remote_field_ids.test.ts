@@ -26,6 +26,7 @@ import {
   createTableRequestToJson,
   parseTableMetadataBytes as metadataOf,
 } from "../src/remote/iceberg_rest_types.ts";
+import { readManifestList } from "../src/remote/manifest_list.ts";
 import { fieldsOf, PARTITION_COLUMN_NAME } from "../src/schema.ts";
 import type { FieldDefinition, PartitionDefinition, PartitionSpec } from "../src/schema.ts";
 import { MemoryStorage } from "../src/storage/memory.ts";
@@ -445,6 +446,33 @@ test("以前の統計とオフセットを再利用しても、カタログに�
     const rebuiltShape = tableShapeOf(metadataOf(rebuilt.metadataBytes));
     assertSameTableShape(tableShapeOf(metadata), rebuiltShape);
     assert.deepEqual(at(rebuilt.dataFiles, 0).statistics, statistics);
+  } finally {
+    await options.snapshot.close();
+  }
+});
+
+test("公開ビルダーは引き継ぐ manifest の partition field ID を明示して再利用できる", async () => {
+  const options = await snapshotWithAddedColumn();
+  try {
+    const original = await buildIcebergTable(options);
+    const metadata = metadataOf(original.metadataBytes);
+    const [spec] = metadata.partitionSpecs;
+    assert.ok(spec !== undefined);
+    const partitionFieldIds = spec.fields.map((field) => field.fieldId);
+    const previousManifests = JSON.stringify(await readManifestList(original.manifestListBytes));
+    // リモートの manifest を引き継ぐときは、その partition spec の field ID が必要である。
+    const rejected = await buildIcebergTable({
+      ...options,
+      previousManifests,
+    }).catch((error: unknown) => error);
+    assert.instanceOf(rejected, Error);
+    assert.match(rejected.message, /missing previous iceberg partition field ids/u);
+    const inherited = await buildIcebergTable({
+      ...options,
+      previousManifests,
+      partitionFieldIds,
+    });
+    assert.isAbove(inherited.metadataBytes.length, 0);
   } finally {
     await options.snapshot.close();
   }

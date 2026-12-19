@@ -254,7 +254,8 @@ pub fn iceberg_snapshot(request: &str, sync: &[u8]) -> Result<IcebergArtifacts, 
 
 /// カタログにある Iceberg のスキーマと、登録する Parquet のカラム定義を照合する。
 ///
-/// `definitions` はカラム定義の配列を含む JSON である。不正な入力は例外にする。
+/// `definitions` はカラム定義の配列を含む JSON である。JSON の形が不正な場合は例外にする。
+/// field ID や予約名が Iceberg の規則に合わない定義は、一致しないものとして false を返す。
 #[wasm_bindgen(js_name = icebergSchemaMatches)]
 pub fn iceberg_schema_matches(metadata: &str, definitions: &str) -> Result<bool, JsError> {
     let stored = read_previous(metadata).map_err(js_error)?;

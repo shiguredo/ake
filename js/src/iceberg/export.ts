@@ -51,6 +51,13 @@ interface BuildOptions {
   readonly previousFiles?: ReadonlyMap<string, DataFileOrigin>;
   /** 前の版の manifest list のエントリー。リモートの manifest を引き継ぐときに使う */
   readonly previousManifests?: string;
+  /**
+   * リモートの partition spec に合わせる partition field ID
+   *
+   * previousManifests でリモートの manifest を引き継ぐときに指定する。省略すると
+   * ローカルの採番を使うため、リモートの ID と一致しない場合は失敗する
+   */
+  readonly partitionFieldIds?: readonly number[];
   /** コンパクションで書き直した出力の、先頭行 ID とデータ sequence number */
   readonly rewrittenFiles?: ReadonlyMap<
     string,
@@ -303,8 +310,6 @@ function previousFilesOf(record: CatalogRecord): Map<string, DataFileOrigin> {
 interface BuildFromFieldsOptions extends BuildOptions, ResolvedIcebergSchema {
   readonly snapshot: Snapshot;
   readonly encryption?: CryptoKey | undefined;
-  /** リモートに合わせる場合だけ、単一の partition spec の field ID を指定する */
-  readonly partitionFieldIds?: readonly number[];
   readonly previous?: CatalogRecord;
   readonly retained?: readonly CatalogRecord[];
 }
