@@ -64,7 +64,7 @@ function pushOptions(config: BrowserPushConfig): StorePushOptions {
   };
 }
 
-/** 状態の初期化では、接続先を識別する値と対象の指定だけを渡す */
+/** 状態のリセットでは、接続先を識別する値と対象の指定だけを渡す */
 function pushStateOptions(config: BrowserPushConfig): StorePushStateOptions {
   return {
     table: config.localTable,
@@ -286,28 +286,28 @@ const api: RemoteAkeTestApi = {
     }
   },
 
-  async initializePushState(config) {
+  async resetPushState(config) {
     const store = await Store.open({ directory: config.directory });
     try {
-      await store.initializePushState(pushStateOptions(config));
+      await store.resetPushState(pushStateOptions(config));
     } finally {
       await store.close();
     }
   },
 
-  async initializePushStateClosed(config) {
+  async resetPushStateClosed(config) {
     const store = await Store.open({ directory: config.directory });
     await store.close();
     let error = "none";
     try {
-      await store.initializePushState(pushStateOptions(config));
+      await store.resetPushState(pushStateOptions(config));
     } catch (error_) {
       error = error_ instanceof Error ? error_.message : String(error_);
     }
     return error;
   },
 
-  async initializePushStateInvalid(config) {
+  async resetPushStateInvalid(config) {
     const store = await Store.open({ directory: config.directory });
     try {
       const base = pushStateOptions(config);
@@ -322,7 +322,7 @@ const api: RemoteAkeTestApi = {
       for (const [label, options] of Object.entries(cases)) {
         let error = "none";
         try {
-          await store.initializePushState(options);
+          await store.resetPushState(options);
         } catch (error_) {
           error = error_ instanceof Error ? error_.message : String(error_);
         }

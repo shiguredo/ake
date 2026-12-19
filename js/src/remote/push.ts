@@ -34,7 +34,7 @@ import type {
 import { IcebergRestProtocolError, parseTableMetadataBytes } from "./iceberg_rest_types.ts";
 import { readManifestList } from "./manifest_list.ts";
 import type { PartitionSummaryKind, RemoteManifestListEntry } from "./manifest_list.ts";
-import { PushStateInitializationRequiredError } from "./push_errors.ts";
+import { PushStateResetRequiredError } from "./push_errors.ts";
 import { IndexedDbPushStateStore, lastPushStatus, pendingCommitStatus } from "./push_state.ts";
 import type { CompletedPush, PendingPush, PushBinding, PushState } from "./push_state.ts";
 import type { S3ObjectClient } from "./s3.ts";
@@ -209,7 +209,7 @@ async function loadOrCreateTable(
     }
     if (state !== undefined) {
       // 前回の宛先を見失っても、同名のテーブルを新設して差分だけを送ってはいけない。
-      throw new PushStateInitializationRequiredError(
+      throw new PushStateResetRequiredError(
         `previously bound remote table is missing: table=${options.target.table}, expected=${state.binding.remoteTableUuid}, actual=not found`,
         {
           cause: error,
@@ -623,7 +623,7 @@ function remoteShapeAndBindingForPush(
     if (
       error instanceof SchemaMismatchError ||
       error instanceof IcebergRestProtocolError ||
-      error instanceof PushStateInitializationRequiredError
+      error instanceof PushStateResetRequiredError
     ) {
       throw error;
     }
@@ -691,7 +691,7 @@ async function pushTableAttempt(
 ): Promise<PushTableResult> {
   // 同じ snapshot の再 push と pending の解決でも、差分の有無を判定する前に必ず照合する。
   const saved = await defaultPushStateStore.get(stateId);
-  // 接続先の URL を正規化する前の状態が残っていれば、初回として再送せず初期化を求める
+  // 接続先の URL を正規化する前の状態が残っていれば、初回として送信し直さずリセットを求める
   const legacyStateIds = await legacyStateIdsOf(
     localDirectoryOf(record),
     options.target,
@@ -701,7 +701,7 @@ async function pushTableAttempt(
   for (const legacyStateId of legacyStateIds) {
     const legacyState = await defaultPushStateStore.get(legacyStateId);
     if (legacyState !== undefined) {
-      throw new PushStateInitializationRequiredError(
+      throw new PushStateResetRequiredError(
         `push state uses an old destination key: expected=${stateId}, actual=${legacyStateId}`,
       );
     }
@@ -751,7 +751,7 @@ async function pushTableAttempt(
     const lastStatus = lastPushStatus(remoteMetadata, state.last.remoteSnapshotId);
     if (lastStatus === "removed") {
       // 前回送った行が main から外れている。差分だけを送ると、欠落したまま成功する。
-      throw new PushStateInitializationRequiredError(
+      throw new PushStateResetRequiredError(
         `remote main no longer contains the last pushed snapshot: table=${options.target.table}, expected=${state.last.remoteSnapshotId}, actual=${String(remoteMetadata.currentSnapshotId)}`,
       );
     }
@@ -766,7 +766,7 @@ async function pushTableAttempt(
     const currentFileSet = new Set(currentFiles);
     const removedFiles = [...previousFiles].filter((path) => !currentFileSet.has(path));
     if (removedFiles.length > 0) {
-      throw new PushStateInitializationRequiredError(
+      throw new PushStateResetRequiredError(
         `local table files were replaced since the last push: table=${options.table}, files=${removedFiles.join(",")}`,
       );
     }

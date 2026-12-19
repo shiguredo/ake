@@ -22,7 +22,7 @@ import type {
   Snapshot,
   TableMetadata,
 } from "./iceberg_rest_types.ts";
-import { PushStateInitializationRequiredError } from "./push_errors.ts";
+import { PushStateResetRequiredError } from "./push_errors.ts";
 import { isUuid } from "./uuid.ts";
 
 /** データベースの名前。ローカルカタログの `ake-<directory>` と衝突しないようにする */
@@ -31,7 +31,7 @@ const DATABASE_NAME = "ake:remote-push";
 /**
  * データベースの版
  *
- * 保存形式の互換性は保証しない。読めない状態は移行せず、初期化が必要なものとして扱う。
+ * 保存形式の互換性は保証しない。読めない状態は移行せず、リセットが必要なものとして扱う。
  * object store の構成を変えるときだけ上げる。レコードの形だけが変わるときは上げない。
  */
 const DATABASE_VERSION = 1;
@@ -417,7 +417,7 @@ export function pendingCommitStatus(
     }
     id = snapshot.parentSnapshotId;
   }
-  throw new PushStateInitializationRequiredError(
+  throw new PushStateResetRequiredError(
     `cannot resolve pending snapshot: expected=${pending.snapshotId} on main or a known conflict, actual current=${String(metadata.currentSnapshotId)}; the pending request is kept, and initializing discards it and may duplicate rows`,
   );
 }
@@ -615,7 +615,7 @@ export class IndexedDbPushStateStore {
     try {
       assertPushState(value);
     } catch (error) {
-      throw new PushStateInitializationRequiredError(
+      throw new PushStateResetRequiredError(
         error instanceof Error ? error.message : String(error),
         { cause: error },
       );

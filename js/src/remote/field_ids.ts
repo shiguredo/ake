@@ -11,7 +11,7 @@ import type { SegmentInfo, Snapshot } from "../store.ts";
 import { IcebergRestProtocolError } from "./iceberg_rest_types.ts";
 import type { PartitionSpec, Schema, TableMetadata } from "./iceberg_rest_types.ts";
 import type { JsonValue } from "./json.ts";
-import { PushStateInitializationRequiredError } from "./push_errors.ts";
+import { PushStateResetRequiredError } from "./push_errors.ts";
 import { isValidPartitionFieldId } from "./push_state.ts";
 import type { PushBinding } from "./push_state.ts";
 
@@ -150,22 +150,22 @@ function fieldTypeOf(type: JsonValue): ResolvedIcebergField["type"] {
 export function remoteBindingOf(local: TableShape, remote: TableShape, previous?: PushBinding) {
   if (previous !== undefined) {
     if (previous.localTableUuid !== local.tableUuid) {
-      throw new PushStateInitializationRequiredError(
+      throw new PushStateResetRequiredError(
         `local table uuid changed since the first push: expected=${previous.localTableUuid}, actual=${local.tableUuid}`,
       );
     }
     if (previous.remoteTableUuid !== remote.tableUuid) {
-      throw new PushStateInitializationRequiredError(
+      throw new PushStateResetRequiredError(
         `remote table uuid changed since the first push: expected=${previous.remoteTableUuid}, actual=${remote.tableUuid}`,
       );
     }
     if (previous.fields.length > local.schema.fields.length) {
-      throw new PushStateInitializationRequiredError(
+      throw new PushStateResetRequiredError(
         `a previously bound field id is missing: expectedMinimum=${previous.fields.length}, actual=${local.schema.fields.length}`,
       );
     }
     if (previous.partitionFields.length !== local.partitionSpec.fields.length) {
-      throw new PushStateInitializationRequiredError(
+      throw new PushStateResetRequiredError(
         `partition field id count changed since the first push: expected=${previous.partitionFields.length}, actual=${local.partitionSpec.fields.length}`,
       );
     }
@@ -206,7 +206,7 @@ export function remoteBindingOf(local: TableShape, remote: TableShape, previous?
       saved !== undefined &&
       (saved.name !== field.name || saved.localId !== field.id || saved.remoteId !== target.id)
     ) {
-      throw new PushStateInitializationRequiredError(
+      throw new PushStateResetRequiredError(
         `push field id mapping changed: index=${index}, expectedField=${saved.name}, actualField=${field.name}, ` +
           `expectedLocalId=${saved.localId}, expectedRemoteId=${saved.remoteId}, actualLocalId=${field.id}, actualRemoteId=${target.id}`,
       );
@@ -250,7 +250,7 @@ export function remoteBindingOf(local: TableShape, remote: TableShape, previous?
         saved.sourceId !== field.sourceId ||
         saved.transform !== field.transform)
     ) {
-      throw new PushStateInitializationRequiredError(
+      throw new PushStateResetRequiredError(
         `push partition field id mapping changed: index=${index}, ` +
           `expectedLocalId=${saved.localId}, expectedRemoteId=${saved.remoteId}, actualLocalId=${field.fieldId}, actualRemoteId=${target.fieldId}, ` +
           `expectedSourceId=${saved.sourceId}, actualSourceId=${field.sourceId}, expectedTransform=${saved.transform}, actualTransform=${field.transform}`,

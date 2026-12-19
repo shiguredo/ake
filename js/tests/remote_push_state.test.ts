@@ -8,7 +8,7 @@ import { assert, test } from "vite-plus/test";
 import { buildIcebergFromFields } from "../src/iceberg/export.ts";
 import { remoteBindingOf, tableShapeOf } from "../src/remote/field_ids.ts";
 import { parseTableMetadataBytes } from "../src/remote/iceberg_rest_types.ts";
-import { PushStateInitializationRequiredError } from "../src/remote/push_errors.ts";
+import { PushStateResetRequiredError } from "../src/remote/push_errors.ts";
 import {
   assertPushState,
   IndexedDbPushStateStore,
@@ -118,7 +118,7 @@ test("初回に確定した両テーブルの UUID と合成列を含む ID 対�
   }, /local table uuid/u);
 });
 
-test("対応が変わったときは初期化が必要なエラーを作る", async () => {
+test("対応が変わったときはリセットが必要なエラーを作る", async () => {
   const record = await buildTwoPartitionRecord();
   const local = tableShapeOf(parseTableMetadataBytes(record.metadataBytes));
   const remote = await shapeOf(crypto.randomUUID());
@@ -130,9 +130,9 @@ test("対応が変わったときは初期化が必要なエラーを作る", as
   } catch (error_) {
     error = error_;
   }
-  assert.instanceOf(error, PushStateInitializationRequiredError);
+  assert.instanceOf(error, PushStateResetRequiredError);
   assert.match(error.message, /remote table uuid/u);
-  assert.match(error.message, /initialize the push state/u);
+  assert.match(error.message, /reset the push state/u);
 });
 
 test("同じ UUID のまま列を再作成した場合と partition field の再採番を拒否する", async () => {

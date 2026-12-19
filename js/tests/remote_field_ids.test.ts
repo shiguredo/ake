@@ -822,7 +822,7 @@ test("列 ID と partition field ID は別々に照合し、不正な ID や対�
   assert.throws(() => {
     tableShapeOf({ ...metadata, schemas: [local.schema, ...remote.schemas] });
   }, /current schema/u);
-  // ID 以外が同じでも、変換前の定義をリモートへ送ることはできない。
+  // ID 以外が同じでも、変換前の定義をリモートへ送信することはできない。
   assert.throws(() => {
     assertSameTableShape(tableShapeOf(remote), local);
   }, /field ids differ: .*expected=1500, actual=1/u);

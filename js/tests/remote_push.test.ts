@@ -35,7 +35,7 @@ test("push の保存先は末尾のスラッシュの有無で変わらない", 
   assert.equal(normalizePushStorePath(storePath), storePath);
 });
 
-test("push の状態スコープは接続先の URL 表記を正規化する", () => {
+test("送信状態のスコープは接続先の URL 表記を正規化する", () => {
   const options = {
     table: "events",
     namespace: ["webfeed"],
@@ -50,7 +50,7 @@ test("push の状態スコープは接続先の URL 表記を正規化する", (
   );
 });
 
-test("push 状態のキーは接続先の URL 表記を正規化して照合する", () => {
+test("送信状態のキーは接続先の URL 表記を正規化して照合する", () => {
   const directory = "events";
   const target = { table: "events", namespace: ["webfeed"] };
   const stateScope = JSON.stringify([

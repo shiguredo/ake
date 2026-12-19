@@ -235,17 +235,17 @@ export interface RemoteAkeTestApi {
   ) => Promise<BrowserPushStepResult & { readonly currentLocalSnapshotId: string }>;
   /** 既存のストアを開き直し、データを追加せずに push する */
   readonly pushUnchangedTable: (config: BrowserPushConfig) => Promise<string>;
-  /** 宛先の push 状態を消して初期化する */
-  readonly initializePushState: (config: BrowserPushConfig) => Promise<void>;
-  /** 閉じたストアで initializePushState を呼んだときのエラーを返す */
-  readonly initializePushStateClosed: (config: BrowserPushConfig) => Promise<string>;
-  /** 不正な対象指定で initializePushState を呼んだときの項目ごとのエラーを返す */
-  readonly initializePushStateInvalid: (
+  /** 宛先の送信状態を消してリセットする */
+  readonly resetPushState: (config: BrowserPushConfig) => Promise<void>;
+  /** 閉じたストアで resetPushState を呼んだときのエラーを返す */
+  readonly resetPushStateClosed: (config: BrowserPushConfig) => Promise<string>;
+  /** 不正な対象指定で resetPushState を呼んだときの項目ごとのエラーを返す */
+  readonly resetPushStateInvalid: (
     config: BrowserPushConfig,
   ) => Promise<Readonly<Record<string, string>>>;
-  /** このディレクトリの保存済み push 状態を、検証に通らない旧形式の記録へ書き換える */
+  /** このディレクトリの保存済み送信状態を、検証に通らない旧形式の記録へ書き換える */
   readonly writeLegacyPushState: (config: BrowserPushConfig) => Promise<void>;
-  /** 現在の push 状態を、接続先の末尾スラッシュ付きの旧キーへ移す */
+  /** 現在の送信状態を、接続先の末尾スラッシュ付きの旧キーへ移す */
   readonly movePushStateToLegacyKey: (config: BrowserPushConfig) => Promise<void>;
   /** 同じスナップショットを並行して初回 push し、両方のリモートのスナップショット ID を返す */
   readonly pushConcurrently: (config: BrowserPushConfig) => Promise<readonly [string, string]>;
@@ -269,11 +269,11 @@ export interface RemoteAkeTestApi {
   ) => Promise<BrowserIncrementalPushResult>;
   /** 初回 push の後にファイルをコンパクションで置き換え、次の push のエラーを返す */
   readonly pushThenCompact: (config: BrowserPushConfig) => Promise<BrowserCompactPushResult>;
-  /** ローカルのストアとカタログと push 状態を破棄する */
+  /** ローカルのストアとカタログと送信状態を破棄する */
   readonly destroyStore: (directory: string) => Promise<void>;
-  /** ディレクトリに属する push 状態のキーを返す */
+  /** ディレクトリに属する送信状態のキーを返す */
   readonly listPushStateKeys: (directory: string) => Promise<readonly string[]>;
-  /** push 状態のすべてのキーを返す */
+  /** 送信状態のすべてのキーを返す */
   readonly listAllPushStateKeys: () => Promise<readonly string[]>;
   /** 状態として読めない記録を、指定したキーで保存する */
   readonly writeInvalidPushState: (key: string) => Promise<void>;
