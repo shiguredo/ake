@@ -34,11 +34,6 @@ Browser Data Lake Ake (#CC543A) は、ブラウザで動作する [Apache Iceber
 - 削除
   - データファイルを書き換えずに行を消せる
   - 削除した行は読み取りに出てこない
-- リモートへの送信
-  - ブラウザに保存した Iceberg テーブルを、Iceberg REST Catalog API に対応したサービスへ送信できる
-  - Amazon S3 Tables や Apache Polaris へ送信できる
-  - 初回はすべての行を、2 回目からは前回の送信以降に追加した行だけを送信する
-  - ほかのクライアントが追加した行も残る
 - Apache Iceberg
   - [Version 3](https://iceberg.apache.org/spec/#version-3-extended-types-and-capabilities): Iceberg 対応ツールでそのまま読める
   - [Semi-structured Types](https://iceberg.apache.org/spec/#semi-structured-types): スキーマを変えずに JSON を保存できる
@@ -56,6 +51,11 @@ Browser Data Lake Ake (#CC543A) は、ブラウザで動作する [Apache Iceber
 - JSON の取り込み
   - 形を決めずに JSON を保存できる
   - 指定したキーは型付きのカラムになる
+- リモートへの送信
+  - Iceberg REST Catalog API を使って、ブラウザに保存した Iceberg テーブルをリモートの Iceberg テーブルへ送信できる
+  - 送信先に Amazon S3 Tables や Apache Polaris を使える
+  - 初回はすべての行を、2 回目からは前回の送信以降に追加した行だけを送信する
+  - ほかのクライアントが追加した行も残る
 - [Sans I/O](https://sans-io.readthedocs.io/index.html)
   - 好きなストレージの上で動かせる
 - [`no_std`](https://doc.rust-lang.org/reference/names/preludes.html#the-no_std-attribute) 対応
