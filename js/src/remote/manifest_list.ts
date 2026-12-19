@@ -600,16 +600,15 @@ function partitionSummariesOf(
     const upper = item["upper_bound"];
     const lowerPresent = lower !== undefined && lower !== null;
     const upperPresent = upper !== undefined && upper !== null;
-    if (lowerPresent !== upperPresent) {
-      throw new Error(
-        `manifest list partition summary has only one bound: index=${index}, lower=${lowerPresent}, upper=${upperPresent}`,
-      );
+    if (
+      (lowerPresent && !(lower instanceof Uint8Array)) ||
+      (upperPresent && !(upper instanceof Uint8Array))
+    ) {
+      throw new TypeError(`manifest list partition summary bound is not bytes: index=${index}`);
     }
     if (!lowerPresent || !upperPresent) {
+      // Ake は境界を両側そろえて持つため、片側だけの要約は境界を省いて contains_null だけを残す
       return { containsNull };
-    }
-    if (!(lower instanceof Uint8Array) || !(upper instanceof Uint8Array)) {
-      throw new TypeError(`manifest list partition summary bound is not bytes: index=${index}`);
     }
     if (kind === "void") {
       throw new Error(`void partition field must not have bounds: index=${index}`);

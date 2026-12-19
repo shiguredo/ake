@@ -990,10 +990,16 @@ impl Engine {
             self.seal_segment(key);
         }
         self.tables[index].schema = schema;
-        // スキーマを変えると、以前にスキーマや書き直しの失敗でまとめられなかった組が
-        // まとめられるようになる。スキーマ変更後は対象を選び直す
-        self.compaction_skips.clear();
-        self.compaction_pair_skips.clear();
+        // スキーマを変えると、読めなかったセグメントも含めて対象を選び直す。ほかの
+        // テーブルのスキップは残し、変更したテーブルの確定済みセグメントだけを対象にする
+        let table_name = self.tables[index].name.clone();
+        self.compaction_skips.retain(|path| {
+            !self
+                .sealed
+                .iter()
+                .any(|segment| segment.table == table_name && &segment.path == path)
+        });
+        self.automatic_compaction_pending = None;
         Ok(())
     }
 

@@ -18,13 +18,12 @@ import type { CatalogSnapshot } from "../iceberg/store.ts";
 import type { Snapshot } from "../store.ts";
 import {
   assertSameTableShape,
-  partitionSummaryKindsOf,
   remoteBindingOf,
   snapshotWithRemoteIds,
   tableShapeOf,
 } from "./field_ids.ts";
 import type { TableShape } from "./field_ids.ts";
-import { IcebergRestCatalogError } from "./iceberg_rest_catalog.ts";
+import { IcebergRestCatalogError, icebergRestCatalogBaseUri } from "./iceberg_rest_catalog.ts";
 import type { IcebergRestCatalogClient } from "./iceberg_rest_catalog.ts";
 import type {
   CommitTableResponse,
@@ -43,6 +42,35 @@ import { uuidV7 } from "./uuid.ts";
 
 /** push の状態を保存する IndexedDB のストア */
 const defaultPushStateStore = new IndexedDbPushStateStore();
+
+/** partition spec の各フィールドについて、manifest list に書く要約の値の型を返す */
+export function partitionSummaryKindsOf(shape: TableShape): readonly PartitionSummaryKind[] {
+  return shape.partition.map((definition) => {
+    if (definition.transform === "void") {
+      return "void";
+    }
+    // 時間 transform と bucket の結果は int である
+    if (definition.column === undefined || definition.transform !== "identity") {
+      return "int";
+    }
+    const field = shape.schema.fields.find((candidate) => candidate.name === definition.column);
+    if (field === undefined) {
+      throw new Error(`partition source column is missing: column=${definition.column}`);
+    }
+    if (field.type === "int") {
+      return "int";
+    }
+    if (field.type === "long") {
+      return "long";
+    }
+    if (field.type === "string") {
+      return "string";
+    }
+    throw new Error(
+      `unsupported partition source type for push: column=${definition.column}, type=${JSON.stringify(field.type)}`,
+    );
+  });
+}
 
 /** push 先の Iceberg REST Catalog と S3 */
 export interface RemotePushTarget {
@@ -68,8 +96,6 @@ export interface PushTableOptions {
   readonly target: RemotePushTarget;
   /** push 状態をカタログやストレージの接続先ごとに分けるためのキー */
   readonly stateScope?: string;
-  /** 接続先の正規化前の値で作った旧い状態キーのスコープ */
-  readonly legacyStateScopes?: readonly string[];
   /** カタログ競合時の再試行設定 */
   readonly conflictRetry?: ConflictRetryOptions;
 }
@@ -150,6 +176,19 @@ export function normalizePushStorePath(
     );
   }
   return normalized;
+}
+
+/** push 状態のキーに使う S3 の接続先を、末尾のスラッシュを除いた URL にそろえる */
+export function normalizePushStorageEndpoint(endpoint: string): string {
+  const url = new URL(endpoint);
+  if (url.protocol !== "http:" && url.protocol !== "https:") {
+    throw new TypeError(`unsupported S3 endpoint protocol: protocol=${url.protocol}`);
+  }
+  if (url.search !== "" || url.hash !== "") {
+    throw new TypeError("S3 endpoint must not have a query or fragment");
+  }
+  const path = url.pathname === "/" ? "" : url.pathname.replace(/\/+$/u, "");
+  return `${url.origin}${path}`;
 }
 
 /** リモートのテーブルを読み込む。初回だけ、無ければ namespace とテーブルを作る */
@@ -322,6 +361,147 @@ function pushStateIdOf(directory: string, target: PushStateTarget, stateScope: s
   return JSON.stringify([directory, stateScope, target.storePath, target.namespace, target.table]);
 }
 
+/** 状態スコープの文字列を、カタログ URI、warehouse、S3 エンドポイント、リージョンに分ける */
+function scopePartsOf(scope: string): readonly [string, string, string, string] | undefined {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(scope);
+  } catch {
+    return undefined;
+  }
+  if (!Array.isArray(parsed) || parsed.length !== 4) {
+    return undefined;
+  }
+  const catalogUri: unknown = Reflect.get(parsed, 0);
+  const warehouse: unknown = Reflect.get(parsed, 1);
+  const endpoint: unknown = Reflect.get(parsed, 2);
+  const region: unknown = Reflect.get(parsed, 3);
+  if (
+    typeof catalogUri !== "string" ||
+    typeof warehouse !== "string" ||
+    typeof endpoint !== "string" ||
+    typeof region !== "string"
+  ) {
+    return undefined;
+  }
+  return [catalogUri, warehouse, endpoint, region];
+}
+
+/** 状態スコープの接続先を、現在のキーの表記に正規化する */
+function normalizedStateScopeOf(scope: string): string | undefined {
+  const parts = scopePartsOf(scope);
+  if (parts === undefined) {
+    return undefined;
+  }
+  try {
+    return JSON.stringify([
+      icebergRestCatalogBaseUri(parts[0]),
+      parts[1],
+      normalizePushStorageEndpoint(parts[2]),
+      parts[3],
+    ]);
+  } catch {
+    return undefined;
+  }
+}
+
+/** 2 つの状態スコープが、接続先の URL 表記を除いて同じ宛先を指すかどうかを返す */
+function stateScopesMatch(left: string, right: string): boolean {
+  const normalizedLeft = normalizedStateScopeOf(left);
+  return normalizedLeft !== undefined && normalizedLeft === normalizedStateScopeOf(right);
+}
+
+/** 状態キーの配列を分解する */
+function parseStateKey(key: string):
+  | {
+      readonly directory: string;
+      readonly scope: string;
+      readonly storePath?: string;
+      readonly namespace: readonly string[];
+      readonly table: string;
+    }
+  | undefined {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(key);
+  } catch {
+    return undefined;
+  }
+  if (!Array.isArray(parsed) || parsed.length !== 5) {
+    return undefined;
+  }
+  const directory: unknown = Reflect.get(parsed, 0);
+  const scope: unknown = Reflect.get(parsed, 1);
+  const storePathValue: unknown = Reflect.get(parsed, 2);
+  const namespace: unknown = Reflect.get(parsed, 3);
+  const table: unknown = Reflect.get(parsed, 4);
+  if (
+    typeof directory !== "string" ||
+    typeof scope !== "string" ||
+    !Array.isArray(namespace) ||
+    typeof table !== "string"
+  ) {
+    return undefined;
+  }
+  const namespaceParts: string[] = [];
+  for (let index = 0; index < namespace.length; index += 1) {
+    const part: unknown = Reflect.get(namespace, index);
+    if (typeof part !== "string") {
+      return undefined;
+    }
+    namespaceParts.push(part);
+  }
+  return {
+    directory,
+    scope,
+    ...(typeof storePathValue === "string" ? { storePath: storePathValue } : {}),
+    namespace: namespaceParts,
+    table,
+  };
+}
+
+/**
+ * 状態キーが、指定した宛先の同じ接続先を指すかどうかを返す
+ *
+ * 接続先の URL は、既定ポート、ホスト名の大文字小文字、相対パスを正規化してから比べる。
+ */
+export function pushStateKeyMatches(
+  key: string,
+  directory: string,
+  target: {
+    readonly namespace: readonly string[];
+    readonly table: string;
+    readonly storePath?: string;
+  },
+  stateScope: string,
+): boolean {
+  const parts = parseStateKey(key);
+  if (
+    parts === undefined ||
+    parts.directory !== directory ||
+    parts.table !== target.table ||
+    parts.storePath !== target.storePath ||
+    parts.namespace.length !== target.namespace.length ||
+    parts.namespace.some((part, index) => part !== target.namespace[index])
+  ) {
+    return false;
+  }
+  return stateScopesMatch(parts.scope, stateScope);
+}
+
+/** 現在のキー以外で、同じ宛先の旧い表記を持つ状態キーを返す */
+async function legacyStateIdsOf(
+  directory: string,
+  target: PushStateTarget,
+  stateScope: string,
+  stateId: string,
+): Promise<readonly string[]> {
+  const keys = await defaultPushStateStore.listKeys();
+  return keys
+    .filter((key) => key !== stateId && pushStateKeyMatches(key, directory, target, stateScope))
+    .toSorted();
+}
+
 /**
  * 宛先の push 状態を削除する
  *
@@ -334,11 +514,11 @@ export async function clearPushState(
   directory: string,
   target: PushStateTarget,
   stateScope: string,
-  legacyStateScopes: readonly string[] = [],
 ): Promise<void> {
+  const currentStateId = pushStateIdOf(directory, target, stateScope);
   const stateIds = new Set([
-    pushStateIdOf(directory, target, stateScope),
-    ...legacyStateScopes.map((scope) => pushStateIdOf(directory, target, scope)),
+    currentStateId,
+    ...(await legacyStateIdsOf(directory, target, stateScope, currentStateId)),
   ]);
   const sortedStateIds = [...stateIds].toSorted();
   const withLocks = async (index: number, action: () => Promise<void>): Promise<void> => {
@@ -350,8 +530,14 @@ export async function clearPushState(
     await navigator.locks.request(`ake:remote-push:${stateId}`, () => withLocks(index + 1, action));
   };
   await withLocks(0, async () => {
-    for (const stateId of sortedStateIds) {
-      await defaultPushStateStore.delete(stateId);
+    const deleteIds = new Set(sortedStateIds);
+    for (const key of await defaultPushStateStore.listKeys()) {
+      if (pushStateKeyMatches(key, directory, target, stateScope)) {
+        deleteIds.add(key);
+      }
+    }
+    for (const id of deleteIds) {
+      await defaultPushStateStore.delete(id);
     }
   });
 }
@@ -424,19 +610,20 @@ export function isDefinitiveCommitRejection(error: unknown): boolean {
 }
 
 /**
- * リモートの metadata とローカルのテーブルの対応を、公開できるエラー型にそろえて返す
+ * リモートの metadata の形状とローカルのテーブルの対応を、公開できるエラー型にそろえて返す
  *
  * 形状や ID の対応が合わない場合は `SchemaMismatchError` にする。プロトコルの未対応や
  * 保存済みの状態の不一致は、それぞれの公開エラー型のまま伝える。
  */
-function remoteBindingForPush(
+function remoteShapeAndBindingForPush(
   table: string,
   local: TableShape,
   metadata: TableMetadata,
   binding?: PushBinding,
-): ReturnType<typeof remoteBindingOf> {
+): { readonly remote: TableShape; readonly binding: ReturnType<typeof remoteBindingOf> } {
   try {
-    return remoteBindingOf(local, tableShapeOf(metadata), binding);
+    const remote = tableShapeOf(metadata);
+    return { remote, binding: remoteBindingOf(local, remote, binding) };
   } catch (error) {
     if (
       error instanceof SchemaMismatchError ||
@@ -483,7 +670,7 @@ async function commitPendingPush(
       }
       throw error;
     }
-    remoteBindingForPush(target.table, local, committed.metadata, state.binding);
+    remoteShapeAndBindingForPush(target.table, local, committed.metadata, state.binding);
     assertCommitResponse(committed.metadata, pending.request.updates[0].snapshot);
   }
   const completed: CompletedPush = {
@@ -510,9 +697,12 @@ async function pushTableAttempt(
   // 同じ snapshot の再 push と pending の解決でも、差分の有無を判定する前に必ず照合する。
   const saved = await defaultPushStateStore.get(stateId);
   // 接続先の URL を正規化する前の状態が残っていれば、初回として再送せず初期化を求める
-  const legacyStateIds = (options.legacyStateScopes ?? [])
-    .map((scope) => pushStateIdOf(localDirectoryOf(record), options.target, scope))
-    .filter((legacyId) => legacyId !== stateId);
+  const legacyStateIds = await legacyStateIdsOf(
+    localDirectoryOf(record),
+    options.target,
+    options.stateScope ?? "",
+    stateId,
+  );
   for (const legacyStateId of legacyStateIds) {
     const legacyState = await defaultPushStateStore.get(legacyStateId);
     if (legacyState !== undefined) {
@@ -527,8 +717,12 @@ async function pushTableAttempt(
     attempt.created = true;
   }
   const remoteMetadata = loaded.result.metadata;
-  const remote = tableShapeOf(remoteMetadata);
-  const binding = remoteBindingForPush(options.table, local, remoteMetadata, saved?.binding);
+  const { remote, binding } = remoteShapeAndBindingForPush(
+    options.table,
+    local,
+    remoteMetadata,
+    saved?.binding,
+  );
   const state: PushState = {
     writerId: saved?.writerId ?? uuidV7(),
     binding: binding.identity,

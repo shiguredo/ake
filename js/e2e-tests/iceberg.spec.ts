@@ -1708,6 +1708,41 @@ test("別のタブのスキーマ取り込み後にさらに広げられると�
   }
 });
 
+test("stale のまま共有エンジンの partition spec だけが変わると、旧い spec で取得し直せない", async ({
+  page,
+}) => {
+  const directory = `iceberg-shared-stale-partition-${crypto.randomUUID()}`;
+  await page.goto("/iceberg.html");
+  await page.waitForFunction(() => typeof window.icebergExperiment === "object");
+
+  const second = await page.context().newPage();
+  try {
+    await second.goto("/iceberg.html");
+    await second.waitForFunction(() => typeof window.icebergExperiment === "object");
+    await page.evaluate((name) => window.icebergExperiment.openIcebergShared(name), directory);
+    await second.evaluate((name) => window.icebergExperiment.openIcebergShared(name), directory);
+    await page.evaluate(() => {
+      window.icebergExperiment.appendIcebergShared();
+    });
+    assert.equal(await page.evaluate(() => window.icebergExperiment.commitIcebergShared()), 1);
+    await page.evaluate(() => window.icebergExperiment.extendIcebergSharedSchema());
+    assert.equal(await page.evaluate(() => window.icebergExperiment.commitIcebergShared()), 2);
+    // 2 つ目のタブは v2 を取り込むが、schema は一致したまま stale になる
+    assert.equal(await second.evaluate(() => window.icebergExperiment.commitIcebergShared()), 2);
+    // 1 つ目のタブが共有エンジンの partition spec だけを変える
+    await page.evaluate(() => window.icebergExperiment.alterIcebergShared({ transform: "day" }));
+    // 2 つ目のタブは stale のまま旧い hour の spec で取得し直そうとしても拒否される
+    assert.equal(
+      await second.evaluate(() => window.icebergExperiment.reopenIcebergSharedExtended()),
+      "PartitionSpecMismatchError",
+    );
+  } finally {
+    await second.evaluate(() => window.icebergExperiment.closeIcebergShared()).catch(() => {});
+    await page.evaluate(() => window.icebergExperiment.closeIcebergShared()).catch(() => {});
+    await second.close();
+  }
+});
+
 test("別のタブがスキーマを広げて公開しても、こちらの未公開セグメントを旧スキーマで公開しない", async ({
   page,
 }) => {

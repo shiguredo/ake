@@ -44,7 +44,12 @@ import {
   icebergRestCatalogBaseUri,
 } from "../remote/iceberg_rest_catalog.ts";
 import type { IcebergRestCatalogClientOptions } from "../remote/iceberg_rest_catalog.ts";
-import { clearPushState, normalizePushStorePath, pushTable } from "../remote/push.ts";
+import {
+  clearPushState,
+  normalizePushStorageEndpoint,
+  normalizePushStorePath,
+  pushTable,
+} from "../remote/push.ts";
 import type { ConflictRetryOptions, PushTableResult } from "../remote/push.ts";
 import { S3ObjectClient } from "../remote/s3.ts";
 import type { S3ObjectClientOptions } from "../remote/s3.ts";
@@ -325,12 +330,11 @@ function isSameFieldDefinitions(
 }
 
 /**
- * 共有エンジンのスキーマが、要求したスキーマより先に進んでいるかを返す
+ * 共有エンジンのスキーマが、要求したスキーマの先頭と一致しないかを返す
  *
- * 共有エンジンに既に登録されたカラムが要求に含まれていなければ、要求は既存の登録を
- * 狭めることになる。追加するカラムは、共有エンジンとの照合をワーカーに任せる。
+ * カラムの数と名前だけを比較し、型、NULL の許容、field ID は後段のワーカーが照合する。
  */
-function sharedSchemaMismatchOf(
+function sharedSchemaDiffersFromRequest(
   shared: TableFieldIds,
   fields: readonly FieldDefinition[],
 ): boolean {
@@ -680,8 +684,6 @@ export function pushTargetOf(
   readonly namespace: readonly string[];
   readonly storePath?: string;
   readonly stateScope: string;
-  /** 接続先の正規化前の値で作った旧い状態キーのスコープ */
-  readonly legacyStateScopes: readonly string[];
 } {
   if (typeof options.table !== "string" || options.table === "") {
     throw new TypeError(`${method}.table must be a non-empty string`);
@@ -729,7 +731,7 @@ export function pushTargetOf(
   }
   const storePath = normalizePushStorePath(options.storePath, method);
   const catalogBase = icebergRestCatalogBaseUri(options.catalog.uri);
-  const storageBase = normalizedS3EndpointOf(options.storage.endpoint);
+  const storageBase = normalizePushStorageEndpoint(options.storage.endpoint);
   const warehouse = options.catalog.warehouse ?? "";
   const normalizedScope = JSON.stringify([
     catalogBase,
@@ -737,39 +739,12 @@ export function pushTargetOf(
     storageBase,
     options.storage.region,
   ]);
-  // 旧版は接続先の生値でキーを作っていた。正規化前の表記として、通常の入力、
-  // 正規化後、末尾にスラッシュを付けたものの組み合わせをすべて検出できるようにする。
-  const catalogForms = new Set([options.catalog.uri, catalogBase, `${catalogBase}/`]);
-  const storageForms = new Set([options.storage.endpoint, storageBase, `${storageBase}/`]);
-  const legacyStateScopes = new Set<string>();
-  for (const catalog of catalogForms) {
-    for (const storage of storageForms) {
-      const scope = JSON.stringify([catalog, warehouse, storage, options.storage.region]);
-      if (scope !== normalizedScope) {
-        legacyStateScopes.add(scope);
-      }
-    }
-  }
   return {
     table: options.table,
     namespace: options.namespace,
     ...(storePath === undefined ? {} : { storePath }),
     stateScope: normalizedScope,
-    legacyStateScopes: [...legacyStateScopes],
   };
-}
-
-/** push 状態のキーに使う S3 の接続先を、末尾のスラッシュを除いた URL にそろえる */
-function normalizedS3EndpointOf(endpoint: string): string {
-  const url = new URL(endpoint);
-  if (url.protocol !== "http:" && url.protocol !== "https:") {
-    throw new TypeError(`unsupported S3 endpoint protocol: protocol=${url.protocol}`);
-  }
-  if (url.search !== "" || url.hash !== "") {
-    throw new TypeError("S3 endpoint must not have a query or fragment");
-  }
-  const path = url.pathname === "/" ? "" : url.pathname.replace(/\/+$/u, "");
-  return `${url.origin}${path}`;
 }
 
 /** データの保持期間とは別に、通常はテーブルごとに最新版だけを残す */
@@ -1338,7 +1313,7 @@ export class IcebergStore {
     if (
       shared.tableType === "createTable" &&
       shared.fieldIds !== undefined &&
-      sharedSchemaMismatchOf(shared.fieldIds, fields)
+      sharedSchemaDiffersFromRequest(shared.fieldIds, fields)
     ) {
       throw new SchemaMismatchError(name, "shared engine registration differs");
     }
@@ -3443,7 +3418,6 @@ export class IcebergStore {
           ...(target.storePath === undefined ? {} : { storePath: target.storePath }),
         },
         stateScope: target.stateScope,
-        legacyStateScopes: target.legacyStateScopes,
         ...(options.conflictRetry === undefined ? {} : { conflictRetry: options.conflictRetry }),
       });
     } finally {
@@ -3472,7 +3446,7 @@ export class IcebergStore {
       "storage",
     ]);
     const target = pushTargetOf("Store.initializePushState", options);
-    await clearPushState(this.#directory, target, target.stateScope, target.legacyStateScopes);
+    await clearPushState(this.#directory, target, target.stateScope);
   }
 
   /**

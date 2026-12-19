@@ -815,6 +815,40 @@ test("リモートの既存テーブルとスキーマが異なる場合は Sche
   );
 });
 
+test("リモートのテーブル形状が push の前提と合わない場合は SchemaMismatchError で拒否する", async ({
+  page,
+  remote,
+}) => {
+  const suffix = uniqueSuffix();
+  const namespace = [`push_shape_mismatch_${suffix}`];
+  const catalog = remote.client;
+  await catalog.createNamespace(namespace, { owner: "ake" });
+  // Ake の合成列を持たない、別のクライアントが作った形のテーブル
+  await catalog.createTable(namespace, {
+    name: "events",
+    schema: {
+      type: "struct",
+      fields: [
+        { id: 10, name: "id", required: true, type: "int" },
+        { id: 20, name: "label", required: true, type: "string" },
+      ],
+    },
+    partitionSpec: {
+      specId: 0,
+      fields: [{ sourceId: 20, fieldId: 1000, name: "_ake_partition_1000", transform: "identity" }],
+    },
+  });
+  await openRemotePage(page);
+  const config = pushConfig(remote, namespace, `push-shape-mismatch-${suffix}`);
+  await assert.rejects(
+    page.evaluate(
+      (options) => window.remoteAkeTest.pushRow(options, { id: 1, label: "one" }),
+      config,
+    ),
+    /schema does not match the existing table/u,
+  );
+});
+
 test("既存のテーブルと field ID が異なる列を Store.push で送り DuckDB で読める", async ({
   page,
   remote,

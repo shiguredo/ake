@@ -7103,6 +7103,9 @@ async function reopenIcebergSharedBasic(): Promise<string> {
     if (error instanceof SchemaMismatchError) {
       return "SchemaMismatchError";
     }
+    if (error instanceof PartitionSpecMismatchError) {
+      return "PartitionSpecMismatchError";
+    }
     throw error;
   }
 }
@@ -7118,6 +7121,9 @@ async function reopenIcebergSharedExtended(): Promise<string> {
   } catch (error) {
     if (error instanceof SchemaMismatchError) {
       return "SchemaMismatchError";
+    }
+    if (error instanceof PartitionSpecMismatchError) {
+      return "PartitionSpecMismatchError";
     }
     throw error;
   }

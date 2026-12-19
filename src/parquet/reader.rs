@@ -1,6 +1,6 @@
 //! このエンコーダーが書いた Parquet ファイルを読み戻す。
 //!
-//! push 用の Footer の組み立ては [`super::push`] が扱う。
+//! push 用の Footer の組み立ては、モジュール内の push が扱う。
 //!
 //! 読めるのは、[`crate::parquet::encoder::ParquetEncoder`] が書く形のファイルだけである。
 //! 小さなファイルをまとめて書き直すために使うものであり、任意の Parquet ファイルを読む

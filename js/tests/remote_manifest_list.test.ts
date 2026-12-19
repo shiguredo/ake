@@ -5,9 +5,11 @@
 
 import { assert, test } from "vite-plus/test";
 
-import { partitionSummaryKindsOf, tableShapeOf } from "../src/remote/field_ids.ts";
+import { tableShapeOf } from "../src/remote/field_ids.ts";
+import type { TableShape } from "../src/remote/field_ids.ts";
 import { parseTableMetadataBytes } from "../src/remote/iceberg_rest_types.ts";
 import { readManifestList } from "../src/remote/manifest_list.ts";
+import { partitionSummaryKindsOf } from "../src/remote/push.ts";
 import { buildTwoPartitionRecord } from "./helpers/iceberg_records.ts";
 
 /** Avro の long を ZigZag 可変長整数にする */
@@ -294,6 +296,116 @@ test("Ake が書いた partition 要約を、spec の型に合わせて保持で
   assert.ok(entry !== undefined);
   assert.equal(entry.partitionSummaries.length, shape.partition.length);
   assert.ok(entry.partitionSummaries.every((summary) => summary.kind !== undefined));
+});
+
+test("int と string の partition 要約と、境界を持たない要約を読める", async () => {
+  const intLower = new Uint8Array(4);
+  const intUpper = new Uint8Array(4);
+  new DataView(intLower.buffer).setInt32(0, -2, true);
+  new DataView(intUpper.buffer).setInt32(0, 9, true);
+  const stringLower = new TextEncoder().encode("a");
+  const stringUpper = new TextEncoder().encode("z");
+  const entries = await readManifestList(
+    await manifestListFixture({
+      countNames: {
+        added: "added_files_count",
+        existing: "existing_files_count",
+        deleted: "deleted_files_count",
+      },
+      codec: "null",
+      partitionSummaries: [
+        { containsNull: false, lower: intLower, upper: intUpper },
+        { containsNull: true, lower: stringLower, upper: stringUpper },
+      ],
+    }),
+    { partitionKinds: ["int", "string"] },
+  );
+  assert.deepEqual(entries[0]?.partitionSummaries, [
+    { containsNull: false, kind: "int", minimum: "-2", maximum: "9" },
+    { containsNull: true, kind: "string", minimum: "a", maximum: "z" },
+  ]);
+  const withoutBounds = await readManifestList(
+    await manifestListFixture({
+      countNames: {
+        added: "added_files_count",
+        existing: "existing_files_count",
+        deleted: "deleted_files_count",
+      },
+      codec: "null",
+      partitionSummaries: [{ containsNull: true }],
+    }),
+    { partitionKinds: ["void"] },
+  );
+  assert.deepEqual(withoutBounds[0]?.partitionSummaries, [{ containsNull: true }]);
+});
+
+test("partition 要約の個数が spec と合わない場合は拒否する", async () => {
+  const rejection = await readManifestList(
+    await manifestListFixture({
+      countNames: {
+        added: "added_files_count",
+        existing: "existing_files_count",
+        deleted: "deleted_files_count",
+      },
+      codec: "null",
+      partitionSummaries: [{ containsNull: true }],
+    }),
+    { partitionKinds: ["long", "string"] },
+  ).catch((error: unknown) => error);
+  assert.instanceOf(rejection, Error);
+  assert.match(rejection.message, /partition summary count/u);
+});
+
+test("片側だけの境界は境界を保持せず、contains_null だけを残す", async () => {
+  const lower = new Uint8Array(8);
+  new DataView(lower.buffer).setBigInt64(0, 5n, true);
+  const entries = await readManifestList(
+    await manifestListFixture({
+      countNames: {
+        added: "added_files_count",
+        existing: "existing_files_count",
+        deleted: "deleted_files_count",
+      },
+      codec: "null",
+      partitionSummaries: [{ containsNull: true, lower }],
+    }),
+    { partitionKinds: ["long"] },
+  );
+  assert.deepEqual(entries[0]?.partitionSummaries, [{ containsNull: true }]);
+});
+
+test("partition spec の transform とソース型から要約の値の型を決める", () => {
+  const shape: TableShape = {
+    tableUuid: "00000000-0000-0000-0000-000000000000",
+    schema: {
+      type: "struct",
+      schemaId: 0,
+      fields: [
+        { id: 1, name: "id", required: false, type: "long" },
+        { id: 2, name: "label", required: false, type: "string" },
+        { id: 3, name: "_ake_partition_start", required: false, type: "timestamptz" },
+      ],
+    },
+    partitionSpec: {
+      specId: 0,
+      fields: [
+        { sourceId: 1, fieldId: 1000, name: "_ake_partition_1000", transform: "identity" },
+        { sourceId: 2, fieldId: 1001, name: "_ake_partition_1001", transform: "identity" },
+        { sourceId: 3, fieldId: 1002, name: "_ake_partition_1002", transform: "hour" },
+        { sourceId: 1, fieldId: 1003, name: "_ake_partition_1003", transform: "bucket[4]" },
+        { sourceId: 1, fieldId: 1004, name: "_ake_partition_1004", transform: "void" },
+      ],
+    },
+    partition: [
+      { column: "id", transform: "identity" },
+      { column: "label", transform: "identity" },
+      { transform: "hour" },
+      { column: "id", transform: "bucket[4]" },
+      { column: "id", transform: "void" },
+    ],
+    partitionColumnId: 3,
+  };
+  assert.deepEqual(partitionSummaryKindsOf(shape), ["long", "string", "int", "int", "void"]);
 });
 
 test("Avro の Object Container File ではない入力を拒否する", async () => {

@@ -18,7 +18,6 @@ import { jsonColumnsOf } from "../src/json.ts";
 import { normalizePartition, partitionFieldName } from "../src/partition.ts";
 import {
   assertSameTableShape,
-  partitionSummaryKindsOf,
   remoteBindingOf,
   snapshotWithRemoteIds,
   tableShapeOf,
@@ -28,6 +27,7 @@ import {
   parseTableMetadataBytes as metadataOf,
 } from "../src/remote/iceberg_rest_types.ts";
 import { readManifestList } from "../src/remote/manifest_list.ts";
+import { partitionSummaryKindsOf } from "../src/remote/push.ts";
 import { fieldsOf, PARTITION_COLUMN_NAME } from "../src/schema.ts";
 import type { FieldDefinition, PartitionDefinition, PartitionSpec } from "../src/schema.ts";
 import { MemoryStorage } from "../src/storage/memory.ts";

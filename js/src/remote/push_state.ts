@@ -623,6 +623,15 @@ export class IndexedDbPushStateStore {
     return value;
   }
 
+  /** 保存されている状態のキーをすべて返す */
+  async listKeys(): Promise<readonly string[]> {
+    const database = await this.#open();
+    const transaction = database.transaction(STORE_NAME, "readonly");
+    const keys = await requestResult(transaction.objectStore(STORE_NAME).getAllKeys());
+    await transactionDone(transaction);
+    return keys.filter((key): key is string => typeof key === "string");
+  }
+
   async put(id: string, state: PushState): Promise<void> {
     assertPushState(state);
     const database = await this.#open();

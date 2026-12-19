@@ -171,7 +171,8 @@ pub struct PreviousManifestEntry<'a> {
     pub first_row_id: Option<i64>,
     /// 含まれるファイルの、パーティションのフィールドごとの要約。
     ///
-    /// partition spec のフィールドと同じ並び順であり、同じ数だけ並ぶ。
+    /// partition spec のフィールドと同じ並び順であり、空でなければ同じ数だけ並ぶ。
+    /// 空の場合は要約を引き継がない。
     pub partition_summaries: Vec<PartitionFieldSummary>,
 }
 

@@ -345,9 +345,16 @@ impl Engine {
         // 出力には、ユーザーのカラムに加えてパーティション用のカラムを書く
         let target = super::storage_schema(&schema);
         self.tables[index].schema = schema;
-        // 登録スキーマが変わったため、以前の組のスキップを引き継がない
-        self.compaction_skips.clear();
-        self.compaction_pair_skips.clear();
+        // 登録スキーマが変わったため、このテーブルの確定済みセグメントのスキップを
+        // 引き継がない。ほかのテーブルのスキップは残す
+        let table_name = self.tables[index].name.clone();
+        self.compaction_skips.retain(|path| {
+            !self
+                .sealed
+                .iter()
+                .any(|segment| segment.table == table_name && &segment.path == path)
+        });
+        self.automatic_compaction_pending = None;
         self.start_compaction(
             inputs,
             true,

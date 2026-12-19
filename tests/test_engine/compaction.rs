@@ -393,9 +393,9 @@ fn corrupted_data_page_aborts_compaction() {
     );
 }
 
-/// スキーマを変更したら、前にスキーマ不一致でまとめられなかった組を選び直す。
+/// スキーマを変更したら、前に読めなかったセグメントも選び直す。
 #[test]
-fn alter_table_clears_compaction_skips() {
+fn alter_table_retries_unreadable_segments() {
     let mut storage = MemoryStorage::new();
     {
         let (mut engine, mut written) = ready_engine(EngineConfig::new());

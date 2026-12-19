@@ -9,6 +9,7 @@ import {
   assertCommitResponse,
   isDefinitiveCommitRejection,
   normalizePushStorePath,
+  pushStateKeyMatches,
 } from "../src/remote/push.ts";
 import { at, buildTwoPartitionRecord } from "./helpers/iceberg_records.ts";
 
@@ -34,47 +35,66 @@ test("push の保存先は末尾のスラッシュの有無で変わらない", 
   assert.equal(normalizePushStorePath(storePath), storePath);
 });
 
-test("push 状態のキーは接続先を正規化し、末尾スラッシュ付きの旧表記も候補に残す", () => {
+test("push の状態スコープは接続先の URL 表記を正規化する", () => {
   const options = {
     table: "events",
     namespace: ["webfeed"],
     remoteTable: "events",
-    catalog: { uri: "https://catalog.example.com/" },
-    storage: { endpoint: "https://s3.example.com/", region: "ap-northeast-1" },
+    catalog: { uri: "https://CATALOG.EXAMPLE.COM:443/" },
+    storage: { endpoint: "https://S3.EXAMPLE.COM:443/", region: "ap-northeast-1" },
   };
   const target = pushTargetOf("test", options);
   assert.equal(
     target.stateScope,
     JSON.stringify(["https://catalog.example.com", "", "https://s3.example.com", "ap-northeast-1"]),
   );
-  assert.deepEqual(target.legacyStateScopes, [
-    JSON.stringify([
-      "https://catalog.example.com/",
-      "",
-      "https://s3.example.com/",
-      "ap-northeast-1",
-    ]),
-    JSON.stringify([
-      "https://catalog.example.com/",
-      "",
-      "https://s3.example.com",
-      "ap-northeast-1",
-    ]),
-    JSON.stringify([
-      "https://catalog.example.com",
-      "",
-      "https://s3.example.com/",
-      "ap-northeast-1",
-    ]),
+});
+
+test("push 状態のキーは接続先の URL 表記を正規化して照合する", () => {
+  const directory = "events";
+  const target = { table: "events", namespace: ["webfeed"] };
+  const stateScope = JSON.stringify([
+    "https://catalog.example.com",
+    "",
+    "https://s3.example.com",
+    "ap-northeast-1",
   ]);
-  // 末尾スラッシュなしで呼んでも、同じ正規化キーと同じ旧キー候補になる。
-  const normalized = pushTargetOf("test", {
-    ...options,
-    catalog: { uri: "https://catalog.example.com" },
-    storage: { endpoint: "https://s3.example.com", region: "ap-northeast-1" },
-  });
-  assert.equal(normalized.stateScope, target.stateScope);
-  assert.deepEqual(normalized.legacyStateScopes.toSorted(), target.legacyStateScopes.toSorted());
+  const keyOf = (catalog: string, storage: string): string =>
+    JSON.stringify([
+      directory,
+      JSON.stringify([catalog, "", storage, "ap-northeast-1"]),
+      undefined,
+      ["webfeed"],
+      "events",
+    ]);
+  const variants: readonly (readonly [string, string])[] = [
+    ["https://catalog.example.com", "https://s3.example.com"],
+    ["https://catalog.example.com/", "https://s3.example.com/"],
+    ["https://CATALOG.EXAMPLE.COM:443", "https://S3.EXAMPLE.COM:443/"],
+    ["https://catalog.example.com:443/path/..", "https://s3.example.com/./"],
+  ];
+  for (const [catalog, storage] of variants) {
+    assert.isTrue(
+      pushStateKeyMatches(keyOf(catalog, storage), directory, target, stateScope),
+      `旧い表記のキーを検出する: catalog=${catalog}, storage=${storage}`,
+    );
+  }
+  assert.isFalse(
+    pushStateKeyMatches(
+      keyOf("https://other.example.com", "https://s3.example.com"),
+      directory,
+      target,
+      stateScope,
+    ),
+  );
+  assert.isFalse(
+    pushStateKeyMatches(
+      JSON.stringify([directory, stateScope, "other-store", ["webfeed"], "events"]),
+      directory,
+      target,
+      stateScope,
+    ),
+  );
 });
 
 test("要求そのものが拒否されたと確定できる 4xx だけ pending を外す", () => {
