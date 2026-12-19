@@ -121,7 +121,7 @@ import {
   IcebergRestCatalogError,
   IcebergRestProtocolError,
   PartitionSpecMismatchError,
-  PushStateInitializationRequiredError,
+  PushStateResetRequiredError,
   RetentionShorterThanPartitionUnitError,
   SchemaMismatchError,
   S3ClientError,
@@ -186,12 +186,12 @@ import type {
 | `store.startupExpiryCandidates` | ワーカーの起動時刻を基準に、最新のスナップショットで期限切れに見えるデータを集計した結果。パーティション数 `partitions`、ファイル数 `segments`、合計バイト数 `bytes` (`bigint`) を持つ |
 | `store.compaction` | 既定値を補ったコンパクションの設定 |
 | `store.unsupportedOptions` | サポート対象外の内部設定。通常は変更しない |
-| `Store.destroy(directory)` | OPFS のディレクトリ、IndexedDB のカタログ、このディレクトリの push 状態を削除する。開いているストアがあるとリジェクトする。カタログとディレクトリの対応が合わない場合は、何も削除せずに失敗する |
+| `Store.destroy(directory)` | OPFS のディレクトリ、IndexedDB のカタログ、このディレクトリの送信状態を削除する。開いているストアがあるとリジェクトする。カタログとディレクトリの対応が合わない場合は、何も削除せずに失敗する |
 | `Store.storageStatus()` | ストレージが永続化されているかどうかと、容量の見積もりを返す。ストアを開いていなくても呼べる |
 | `store.openTable(name, schema, options?)` | スカラーカラムのテーブルを開く。`options` でパーティション (`partition`)、保持期間 (`retention`)、追加カラムの既定値 (`defaults`) を指定できる |
 | `store.openJsonTable(name, schema, options?)` | JSON のテキストを行として取り込むテーブルを開く。`options` で時間単位のパーティション (`partition`) と保持期間 (`retention`) を指定できる |
-| `store.push(options)` | ローカルのテーブルを S3 と Iceberg REST Catalog へ push する。対象と接続先は API リファレンスを参照する。保存済みの状態が使えない場合は `PushStateInitializationRequiredError`、リモートのスキーマや partition spec がローカルと合わない場合は `SchemaMismatchError` になる |
-| `store.initializePushState(options)` | 宛先の push 状態を消して初期化する。`StorePushStateOptions` として `table`、`namespace`、`remoteTable`、`storePath` と接続先の識別値 (`catalog.uri`、`catalog.warehouse`、`storage.endpoint`、`storage.region`) を渡す。認証情報と `conflictRetry` は使わない。次の push は初回として扱われ、全ファイルを送るため、リモートに行が残っていれば重複し得る |
+| `store.push(options)` | ローカルのテーブルを S3 と Iceberg REST Catalog へ送信する。対象と接続先は API リファレンスを参照する。保存済みの状態が使えない場合は `PushStateResetRequiredError`、リモートのスキーマや partition spec がローカルと合わない場合は `SchemaMismatchError` になる |
+| `store.resetPushState(options)` | 宛先の送信状態を消してリセットする。`StorePushStateOptions` として `table`、`namespace`、`remoteTable`、`storePath` と接続先の識別値 (`catalog.uri`、`catalog.warehouse`、`storage.endpoint`、`storage.region`) を渡す。認証情報と `conflictRetry` は使わない。次の送信は初回として扱われ、全ファイルを送信するため、リモートに行が残っていれば重複し得る |
 | `store.alterPartition(name, partition)` | スカラーカラムのテーブルで、以後の追記に使う partition spec を変更し、その ID を返す |
 | `store.commit()` | 自動コミットを待たずに、それまでに追加した行を公開する。期限切れの判定とファイルの回収も行う |
 | `store.compact()` | 登録したテーブルの小さなファイルをまとめ、カタログを新しいスナップショットに切り替える。結果は `CompactionResult` で返す |

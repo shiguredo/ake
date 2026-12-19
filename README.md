@@ -34,6 +34,11 @@ Browser Data Lake Ake (#CC543A) は、ブラウザで動作する [Apache Iceber
 - 削除
   - データファイルを書き換えずに行を消せる
   - 削除した行は読み取りに出てこない
+- リモートへの送信
+  - ブラウザに保存した Iceberg テーブルを、Iceberg REST Catalog API に対応したサービスへ送信できる
+  - Amazon S3 Tables や Apache Polaris へ送信できる
+  - 初回はすべての行を、2 回目からは前回の送信以降に追加した行だけを送信する
+  - ほかのクライアントが追加した行も残る
 - Apache Iceberg
   - [Version 3](https://iceberg.apache.org/spec/#version-3-extended-types-and-capabilities): Iceberg 対応ツールでそのまま読める
   - [Semi-structured Types](https://iceberg.apache.org/spec/#semi-structured-types): スキーマを変えずに JSON を保存できる
@@ -219,11 +224,11 @@ Browser Data Lake Ake は鍵を保存しないため、次に開くときも同�
 
 詳しくは [API リファレンス](docs/API.md#parquet-の暗号化) を参照してください。
 
-### リモートへ送る
+### リモートへの送信
 
-ブラウザに保存したデータをリモートの Iceberg テーブルに追記できます。初回はすべての行を送り、2 回目からは前回の送信以降に追加した行だけを送ります。
+ブラウザに保存した Iceberg テーブルを、Iceberg REST Catalog API に対応したサービスへ送信できます。送信先の Iceberg テーブルにはデータを追記し、初回はすべての行を、2 回目からは前回の送信以降に追加した行だけを送信します。
 
-次の例では、作成したテーブルに追加した行を保存してから、[Amazon S3 Tables](https://docs.aws.amazon.com/AmazonS3/latest/userguide/s3-tables-tables.html) に送ります。送信先にテーブルがなければ同じ名前で作成し、名前空間が無ければ作成します。
+次の例では、作成したテーブルに追加した行を保存してから、[Amazon S3 Tables](https://docs.aws.amazon.com/AmazonS3/latest/userguide/s3-tables-tables.html) に送信します。送信先にテーブルがなければ同じ名前で作成し、名前空間が無ければ作成します。
 
 ```typescript
 import { sigV4Auth } from "@shiguredo/ake";
@@ -275,11 +280,11 @@ await store.push({
 });
 ```
 
-暗号化したストアからは送信できません。前回の送信後にコンパクションなどで送信済みのファイルが置き換わった場合や、送信先のテーブルを作り直した場合、次の送信は失敗します。その場合は、送信先の状態を初期化してから送り直します。次回は全ファイルを送るため、リモートに行が残っていれば重複し得ます。
+暗号化したストアからは送信できません。前回の送信後にコンパクションなどで送信済みのファイルが置き換わった場合や、送信先のテーブルを作り直した場合、次の送信は失敗します。その場合は、送信先の状態をリセットしてから送信し直します。次回は全ファイルを送信するため、リモートに行が残っていれば重複し得ます。
 
 ```typescript
-// 送信先の状態を初期化する
-await store.initializePushState({
+// 送信先の状態をリセットする
+await store.resetPushState({
   table: "rtc_stats",
   namespace: ["webrtc"],
   remoteTable: "rtc_stats",
@@ -294,7 +299,7 @@ await store.initializePushState({
 });
 ```
 
-詳しくは [API リファレンス](docs/API.md#リモートへの-push) を参照してください。
+詳しくは [API リファレンス](docs/API.md#リモートへの送信) を参照してください。
 
 ## DuckDB-Wasm の Iceberg 拡張を利用する
 
