@@ -245,6 +245,8 @@ export interface RemoteAkeTestApi {
   ) => Promise<Readonly<Record<string, string>>>;
   /** このディレクトリの保存済み push 状態を、検証に通らない旧形式の記録へ書き換える */
   readonly writeLegacyPushState: (config: BrowserPushConfig) => Promise<void>;
+  /** 現在の push 状態を、接続先の末尾スラッシュ付きの旧キーへ移す */
+  readonly movePushStateToLegacyKey: (config: BrowserPushConfig) => Promise<void>;
   /** 同じスナップショットを並行して初回 push し、両方のリモートのスナップショット ID を返す */
   readonly pushConcurrently: (config: BrowserPushConfig) => Promise<readonly [string, string]>;
   /** 複合 partition のテーブルを push し、ローカルの既定の partition spec と結果を返す */

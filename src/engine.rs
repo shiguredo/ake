@@ -990,6 +990,10 @@ impl Engine {
             self.seal_segment(key);
         }
         self.tables[index].schema = schema;
+        // スキーマを変えると、以前にスキーマや書き直しの失敗でまとめられなかった組が
+        // まとめられるようになる。スキーマ変更後は対象を選び直す
+        self.compaction_skips.clear();
+        self.compaction_pair_skips.clear();
         Ok(())
     }
 

@@ -76,6 +76,42 @@ function pushStateOptions(config: BrowserPushConfig): StorePushStateOptions {
   };
 }
 
+/**
+ * 現在の状態キーから、接続先のカタログ URI に末尾スラッシュを付けた旧形式のキーを作る
+ *
+ * 旧キーの形をテストで作るためだけに使う。キーの形が読めない場合は undefined を返す。
+ */
+function legacyPushStateKeyOf(key: string): string | undefined {
+  const parsed: unknown = JSON.parse(key);
+  if (!Array.isArray(parsed)) {
+    return undefined;
+  }
+  const scope: unknown = Reflect.get(parsed, 1);
+  if (typeof scope !== "string") {
+    return undefined;
+  }
+  const scopeValue: unknown = JSON.parse(scope);
+  if (!Array.isArray(scopeValue)) {
+    return undefined;
+  }
+  const catalogUri: unknown = Reflect.get(scopeValue, 0);
+  if (typeof catalogUri !== "string") {
+    return undefined;
+  }
+  const legacyScope: unknown[] = [];
+  for (let index = 0; index < scopeValue.length; index += 1) {
+    legacyScope.push(Reflect.get(scopeValue, index));
+  }
+  legacyScope[0] = catalogUri.endsWith("/") ? catalogUri : `${catalogUri}/`;
+  return JSON.stringify([
+    Reflect.get(parsed, 0),
+    JSON.stringify(legacyScope),
+    Reflect.get(parsed, 2),
+    Reflect.get(parsed, 3),
+    Reflect.get(parsed, 4),
+  ]);
+}
+
 /** スナップショット ID を文字列にして Node.js へ返す */
 function pushStep(result: StorePushResult): BrowserPushStepResult {
   // 内部状態の files などが結果へ漏れていないことを、すべての push で確かめる。
@@ -734,6 +770,108 @@ const api: RemoteAkeTestApi = {
         );
       });
       return keys.filter((key): key is string => typeof key === "string");
+    } finally {
+      database.close();
+    }
+  },
+
+  async movePushStateToLegacyKey(config) {
+    const database = await new Promise<IDBDatabase>((resolve, reject) => {
+      const request = indexedDB.open("ake:remote-push", 1);
+      request.addEventListener(
+        "success",
+        () => {
+          resolve(request.result);
+        },
+        { once: true },
+      );
+      request.addEventListener(
+        "error",
+        () => {
+          reject(request.error ?? new Error("indexeddb open failed"));
+        },
+        { once: true },
+      );
+    });
+    try {
+      const read = database.transaction("states", "readonly");
+      const store = read.objectStore("states");
+      const keys = await new Promise<IDBValidKey[]>((resolve, reject) => {
+        const request = store.getAllKeys();
+        request.addEventListener(
+          "success",
+          () => {
+            resolve(request.result);
+          },
+          { once: true },
+        );
+        request.addEventListener(
+          "error",
+          () => {
+            reject(request.error ?? new Error("indexeddb read failed"));
+          },
+          { once: true },
+        );
+      });
+      const values = await new Promise<unknown[]>((resolve, reject) => {
+        const request = store.getAll();
+        request.addEventListener(
+          "success",
+          () => {
+            resolve(request.result);
+          },
+          { once: true },
+        );
+        request.addEventListener(
+          "error",
+          () => {
+            reject(request.error ?? new Error("indexeddb read failed"));
+          },
+          { once: true },
+        );
+      });
+      const prefix = `[${JSON.stringify(config.directory)},`;
+      const moves: { readonly from: string; readonly to: string; readonly value: unknown }[] = [];
+      for (const [index, key] of keys.entries()) {
+        if (typeof key === "string" && key.startsWith(prefix)) {
+          const legacyKey = legacyPushStateKeyOf(key);
+          if (legacyKey !== undefined) {
+            moves.push({ from: key, to: legacyKey, value: values[index] });
+          }
+        }
+      }
+      if (moves.length === 0) {
+        throw new Error(`push state is missing for the directory: directory=${config.directory}`);
+      }
+      const write = database.transaction("states", "readwrite");
+      const writeStore = write.objectStore("states");
+      for (const move of moves) {
+        writeStore.delete(move.from);
+        writeStore.put(move.value, move.to);
+      }
+      await new Promise<void>((resolve, reject) => {
+        write.addEventListener(
+          "complete",
+          () => {
+            resolve();
+          },
+          { once: true },
+        );
+        write.addEventListener(
+          "error",
+          () => {
+            reject(write.error ?? new Error("indexeddb write failed"));
+          },
+          { once: true },
+        );
+        write.addEventListener(
+          "abort",
+          () => {
+            reject(write.error ?? new Error("indexeddb write aborted"));
+          },
+          { once: true },
+        );
+      });
     } finally {
       database.close();
     }

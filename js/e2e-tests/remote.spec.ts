@@ -739,6 +739,82 @@ test("保存済みの状態が検証できないときは初期化を要求し�
   assert.equal(loaded.metadata.snapshots.length, 2);
 });
 
+test("接続先の末尾スラッシュ付きの旧キーが残っている場合は初期化を要求し、初期化で消す", async ({
+  page,
+  remote,
+}) => {
+  await openRemotePage(page);
+  const suffix = uniqueSuffix();
+  const namespace = [`push_old_key_${suffix}`];
+  const config = pushConfig(remote, namespace, `push-old-key-${suffix}`);
+  const first = await page.evaluate(
+    (options) => window.remoteAkeTest.pushRow(options, { id: 1, label: "one" }),
+    config,
+  );
+  assert.equal(first.created, true);
+  await page.evaluate((options) => window.remoteAkeTest.movePushStateToLegacyKey(options), config);
+  // 正規化前の接続先で保存された状態を見つけ、初回として再送せず初期化を求める。
+  await assert.rejects(
+    page.evaluate((options) => window.remoteAkeTest.pushUnchangedTable(options), config),
+    /old destination key/u,
+  );
+  const before = await page.evaluate(
+    (directory) => window.remoteAkeTest.listPushStateKeys(directory),
+    config.directory,
+  );
+  assert.equal(before.length, 1);
+  // 初期化すると、現在のキーだけでなく旧キーの状態も消す。
+  await page.evaluate((options) => window.remoteAkeTest.initializePushState(options), config);
+  const after = await page.evaluate(
+    (directory) => window.remoteAkeTest.listPushStateKeys(directory),
+    config.directory,
+  );
+  assert.equal(after.length, 0);
+});
+
+test("リモートの既存テーブルとスキーマが異なる場合は SchemaMismatchError で拒否する", async ({
+  page,
+  remote,
+}) => {
+  const suffix = uniqueSuffix();
+  const namespace = [`push_schema_mismatch_${suffix}`];
+  const storePath =
+    remote.config.type === "polaris"
+      ? `s3://${STORAGE.bucket}/push-schema-mismatch-${suffix}`
+      : undefined;
+  const catalog = remote.client;
+  await catalog.createNamespace(namespace, { owner: "ake" });
+  await catalog.createTable(namespace, {
+    name: "events",
+    ...(storePath === undefined ? {} : { location: `${storePath}/tables/events` }),
+    schema: {
+      type: "struct",
+      fields: [
+        { id: 10, name: "id", required: true, type: "int" },
+        { id: 20, name: "other", required: true, type: "string" },
+        { id: 30, name: "_ake_partition_start", required: false, type: "timestamptz" },
+      ],
+    },
+    partitionSpec: {
+      specId: 0,
+      fields: [{ sourceId: 30, fieldId: 1000, name: "_ake_partition_1000", transform: "hour" }],
+    },
+  });
+  await openRemotePage(page);
+  const config = {
+    ...pushConfig(remote, namespace, `push-schema-mismatch-${suffix}`),
+    ...(storePath === undefined ? {} : { storePath }),
+  };
+  // ローカルは label、リモートは other という別の列を持つ。
+  await assert.rejects(
+    page.evaluate(
+      (options) => window.remoteAkeTest.pushRow(options, { id: 1, label: "one" }),
+      config,
+    ),
+    /schema does not match the existing table/u,
+  );
+});
+
 test("既存のテーブルと field ID が異なる列を Store.push で送り DuckDB で読める", async ({
   page,
   remote,

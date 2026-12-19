@@ -344,7 +344,7 @@ let partition = PartitionSpec::new(vec![
 
 復旧では、`table_schema(table)` で受け取った `ResolvedSchema` のユーザーカラムの定義と field ID、`partition_column_id()`、および `partition_specs(table)` の履歴を保存しておき、ストアを開き直すときに `create_table_with_partitions_and_ids` へ渡す。field ID を省略して `create_table_with_partitions` で作り直すと、カラムの順番で ID が振り直されるため、保存済みの Parquet の field ID と一致しない。
 
-`ResolvedSchema` は `#[doc(hidden)]` の `ake::iceberg::schema` にあり、`Engine` が受け取る `Schema` とは型が違う。`ResolvedSchema::fields()` の各要素を `Field::to_parquet_field()` で `Schema` の要素に変換する。
+`ResolvedSchema` は `#[doc(hidden)]` の `ake::iceberg` 配下の `schema` にあり、`Engine` が受け取る `Schema` とは型が違う。`ResolvedSchema::fields()` の各要素を `Field::to_parquet_field()` で `Schema` の要素に変換する。
 
 ```rust
 use ake::parquet::schema::{Field, Schema};
@@ -536,6 +536,8 @@ engine.append(table, &batch.finish(), now_monotonic_ms)?;
 ## Iceberg のメタデータ
 
 `iceberg::build_snapshot` は、確定済みのセグメントと Deletion Vectors から、metadata.json、manifest list、manifest のバイト列を組み立てる。
+
+`SnapshotInput` はスキーマを `schema`、書き直し後の partition field ID を `partition_field_ids` で受け取る。partition spec が 1 つだけで、ID を明示する場合は `iceberg::build_snapshot_with_ids` を使う。`previous_manifests` の各要素は、引き継ぐ manifest の `partition_spec_id`、`partition_field_ids`、必要なら spec のフィールド数と同じ `partition_summaries` を持つ。`partition_spec_id` は履歴にあり、`partition_field_ids` は新しい metadata の spec と一致しなければならないが、同じ spec ID の transform や source-id の定義そのものは前の metadata と照合しないため、呼び出し側が履歴を保つ。
 
 - `format-version` は 3 を書く
 - 追記だけのスナップショットは、`previous_manifests` で渡したデータ用 manifest を引き継ぎ、新しいデータ用 manifest を足す

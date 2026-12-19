@@ -393,6 +393,56 @@ fn corrupted_data_page_aborts_compaction() {
     );
 }
 
+/// スキーマを変更したら、前にスキーマ不一致でまとめられなかった組を選び直す。
+#[test]
+fn alter_table_clears_compaction_skips() {
+    let mut storage = MemoryStorage::new();
+    {
+        let (mut engine, mut written) = ready_engine(EngineConfig::new());
+        let table = engine.create_table("clock", schema()).expect("作成できる");
+        seal_one(&mut engine, &mut written, table, 1);
+        seal_one(&mut engine, &mut written, table, 2);
+        storage.files = written.files;
+    }
+    let broken = "tables/clock/p/0/000000.parquet";
+    let original = storage
+        .files
+        .get(broken)
+        .cloned()
+        .expect("元のファイルがある");
+    storage.files.insert(broken.to_string(), b"broken".to_vec());
+
+    let mut engine = Engine::new(EngineConfig::new()).expect("設定は正しい");
+    storage.run(&mut engine);
+    notifications(&mut engine);
+    assert_eq!(engine.compact(), Ok(true));
+    storage.run(&mut engine);
+    notifications(&mut engine);
+    assert_eq!(
+        sealed_paths(&engine),
+        [broken, "tables/clock/p/0/000001.parquet"]
+    );
+
+    // 読めないセグメントを直し、登録スキーマを変えると、スキップの記録も消えて
+    // もう一度まとめられるようになる。
+    storage.files.insert(broken.to_string(), original);
+    let wider = Schema::new(vec![
+        Field::new("value", DataType::Int64),
+        Field::nullable("label", DataType::String),
+    ])
+    .expect("スキーマは正しい");
+    let table = engine.create_table("clock", schema()).expect("作成できる");
+    engine
+        .alter_table(table, wider)
+        .expect("スキーマを広げられる");
+    assert_eq!(engine.compact(), Ok(true));
+    storage.run(&mut engine);
+    assert_eq!(
+        sealed_paths(&engine),
+        ["tables/clock/p/0/000000-000001.parquet"]
+    );
+}
+
 /// 先頭のセグメントが読めない場合は、何も書かずに中止し、次からはその後ろをまとめる。
 #[test]
 fn unreadable_first_segment_aborts_without_writing() {
