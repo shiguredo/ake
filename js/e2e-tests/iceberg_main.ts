@@ -2477,7 +2477,8 @@ async function pendingSchemaReadScenario(): Promise<Record<string, unknown>> {
 
 /** スキーマ変更と同じ commit で期限切れを処理する版にも、まだ無いカラムの spec を混ぜない */
 async function pendingSchemaExpiryScenario(): Promise<Record<string, unknown>> {
-  const directory = newDirectory("pending-schema-expiry");
+  // ディレクトリ名は 64 文字まで。UUID を加えても収まる長さにする
+  const directory = newDirectory("schema-expiry");
   const hourMs = 3_600_000;
   const store = await openTestStore({
     directory,

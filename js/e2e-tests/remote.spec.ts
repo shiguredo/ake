@@ -725,7 +725,7 @@ test("保存済みの状態が検証できないときは初期化を要求し�
   // 保存形式を移行せず、初期化が必要なエラーとして拒否する。
   await assert.rejects(
     page.evaluate((options) => window.remoteAkeTest.pushUnchangedTable(options), config),
-    /initialize the push state with store\.initializePushState before pushing/u,
+    /initialize the push state with store\.initializePushState\(options\) before pushing/u,
   );
 
   await page.evaluate((options) => window.remoteAkeTest.initializePushState(options), config);
@@ -1315,7 +1315,7 @@ if (CATALOG_TYPE === "polaris") {
     assert.equal(updated.metadata.currentSnapshotId, BigInt(result.first.remoteSnapshotId));
     await assert.rejects(
       page.evaluate((options) => window.remoteAkeTest.pushUnchangedTable(options), config),
-      /initialize the push state with store\.initializePushState before pushing/u,
+      /initialize the push state with store\.initializePushState\(options\) before pushing/u,
     );
     const after = await remote.client.loadTable(namespace, "events");
     assert.equal(after.metadata.currentSnapshotId, BigInt(result.first.remoteSnapshotId));
@@ -1335,7 +1335,10 @@ test("コンパクションで置き換えたローカルファイルは差分�
   );
   assert.equal(result.first.created, true);
   assert.match(result.error, /local table files were replaced/u);
-  assert.match(result.error, /initialize the push state with store\.initializePushState/u);
+  assert.match(
+    result.error,
+    /initialize the push state with store\.initializePushState\(options\)/u,
+  );
 });
 
 test("push 状態は宛先ごとに初期化でき、Store.destroy でディレクトリの状態も消える", async ({
