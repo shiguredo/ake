@@ -691,8 +691,8 @@ if (CATALOG_TYPE === "polaris") {
     const missing = await restErrorOf(remote.client.loadTable(namespace, "events"));
     assert.equal(missing.status, 404);
 
-    // 状態を初期化すると初回として扱い、同じ名前でテーブルを作り直してデータを送れる。
-    await page.evaluate((options) => window.remoteAkeTest.initializePushState(options), config);
+    // 状態をリセットすると初回として扱い、同じ名前でテーブルを作り直してデータを送れる。
+    await page.evaluate((options) => window.remoteAkeTest.resetPushState(options), config);
     const recreated = await page.evaluate(
       (options) => window.remoteAkeTest.pushUnchangedTable(options),
       config,
@@ -707,7 +707,7 @@ if (CATALOG_TYPE === "polaris") {
   });
 }
 
-test("保存済みの状態が検証できないときは初期化を要求し、初期化後に送り直せる", async ({
+test("保存済みの状態が検証できないときはリセットを要求し、リセット後に送信し直せる", async ({
   page,
   remote,
 }) => {
@@ -722,14 +722,14 @@ test("保存済みの状態が検証できないときは初期化を要求し�
   assert.equal(first.created, true);
 
   await page.evaluate((options) => window.remoteAkeTest.writeLegacyPushState(options), config);
-  // 保存形式を移行せず、初期化が必要なエラーとして拒否する。
+  // 保存形式を移行せず、リセットが必要なエラーとして拒否する。
   await assert.rejects(
     page.evaluate((options) => window.remoteAkeTest.pushUnchangedTable(options), config),
-    /initialize the push state with store\.initializePushState\(options\) before pushing/u,
+    /reset the push state with store\.resetPushState\(options\) before pushing/u,
   );
 
-  await page.evaluate((options) => window.remoteAkeTest.initializePushState(options), config);
-  // 初期化後は初回として扱い、既存のリモートテーブルへ全ファイルを送り直す。
+  await page.evaluate((options) => window.remoteAkeTest.resetPushState(options), config);
+  // リセット後は初回として扱い、既存のリモートテーブルへ全ファイルを送信し直す。
   const second = await page.evaluate(
     (options) => window.remoteAkeTest.pushUnchangedTable(options),
     config,
@@ -739,7 +739,7 @@ test("保存済みの状態が検証できないときは初期化を要求し�
   assert.equal(loaded.metadata.snapshots.length, 2);
 });
 
-test("接続先の末尾スラッシュ付きの旧キーが残っている場合は初期化を要求し、初期化で消す", async ({
+test("接続先の末尾スラッシュ付きの旧キーが残っている場合はリセットを要求し、リセットで消す", async ({
   page,
   remote,
 }) => {
@@ -753,7 +753,7 @@ test("接続先の末尾スラッシュ付きの旧キーが残っている場�
   );
   assert.equal(first.created, true);
   await page.evaluate((options) => window.remoteAkeTest.movePushStateToLegacyKey(options), config);
-  // 正規化前の接続先で保存された状態を見つけ、初回として再送せず初期化を求める。
+  // 正規化前の接続先で保存された状態を見つけ、初回として送信し直さずリセットを求める。
   await assert.rejects(
     page.evaluate((options) => window.remoteAkeTest.pushUnchangedTable(options), config),
     /old destination key/u,
@@ -763,8 +763,8 @@ test("接続先の末尾スラッシュ付きの旧キーが残っている場�
     config.directory,
   );
   assert.equal(before.length, 1);
-  // 初期化すると、現在のキーだけでなく旧キーの状態も消す。
-  await page.evaluate((options) => window.remoteAkeTest.initializePushState(options), config);
+  // リセットすると、現在のキーだけでなく旧キーの状態も消す。
+  await page.evaluate((options) => window.remoteAkeTest.resetPushState(options), config);
   const after = await page.evaluate(
     (directory) => window.remoteAkeTest.listPushStateKeys(directory),
     config.directory,
@@ -1389,7 +1389,7 @@ test("増分 push の確定 4xx 拒否後は新しいキーと本文で送り直
 });
 
 if (CATALOG_TYPE === "polaris") {
-  test("前回 push のスナップショットが main から外れたら初期化を要求する", async ({
+  test("前回の送信のスナップショットが main から外れたらリセットを要求する", async ({
     page,
     remote,
   }) => {
@@ -1425,14 +1425,14 @@ if (CATALOG_TYPE === "polaris") {
     assert.equal(updated.metadata.currentSnapshotId, BigInt(result.first.remoteSnapshotId));
     await assert.rejects(
       page.evaluate((options) => window.remoteAkeTest.pushUnchangedTable(options), config),
-      /initialize the push state with store\.initializePushState\(options\) before pushing/u,
+      /reset the push state with store\.resetPushState\(options\) before pushing/u,
     );
     const after = await remote.client.loadTable(namespace, "events");
     assert.equal(after.metadata.currentSnapshotId, BigInt(result.first.remoteSnapshotId));
   });
 }
 
-test("コンパクションで置き換えたローカルファイルは差分として送らず初期化を要求する", async ({
+test("コンパクションで置き換えたローカルファイルは差分として送信せずリセットを要求する", async ({
   page,
   remote,
 }) => {
@@ -1445,13 +1445,10 @@ test("コンパクションで置き換えたローカルファイルは差分�
   );
   assert.equal(result.first.created, true);
   assert.match(result.error, /local table files were replaced/u);
-  assert.match(
-    result.error,
-    /initialize the push state with store\.initializePushState\(options\)/u,
-  );
+  assert.match(result.error, /reset the push state with store\.resetPushState\(options\)/u);
 });
 
-test("push 状態は宛先ごとに初期化でき、Store.destroy でディレクトリの状態も消える", async ({
+test("送信状態は宛先ごとにリセットでき、Store.destroy でディレクトリの状態も消える", async ({
   page,
   remote,
 }) => {
@@ -1488,13 +1485,13 @@ test("push 状態は宛先ごとに初期化でき、Store.destroy でディレ�
   );
   assert.equal(otherBefore.length, 1);
 
-  await page.evaluate((options) => window.remoteAkeTest.initializePushState(options), configA);
-  const afterInitialize = await page.evaluate(
+  await page.evaluate((options) => window.remoteAkeTest.resetPushState(options), configA);
+  const afterReset = await page.evaluate(
     (name) => window.remoteAkeTest.listPushStateKeys(name),
     directory,
   );
-  assert.equal(afterInitialize.length, 1);
-  const remaining: unknown = JSON.parse(afterInitialize[0] ?? "[]");
+  assert.equal(afterReset.length, 1);
+  const remaining: unknown = JSON.parse(afterReset[0] ?? "[]");
   assert.ok(Array.isArray(remaining));
   assert.deepEqual(Reflect.get(remaining, 3), namespaceB);
   // 状態として読めないキーは削除の対象にせず、別ディレクトリの状態も残す。
@@ -1523,17 +1520,17 @@ test("push 状態は宛先ごとに初期化でき、Store.destroy でディレ�
   ]);
 });
 
-test("initializePushState は閉じたストアと不正な対象指定を拒否する", async ({ page, remote }) => {
+test("resetPushState は閉じたストアと不正な対象指定を拒否する", async ({ page, remote }) => {
   await openRemotePage(page);
   const suffix = uniqueSuffix();
   const config = pushConfig(remote, [`push_invalid_${suffix}`], `push-invalid-${suffix}`);
   const closed = await page.evaluate(
-    (options) => window.remoteAkeTest.initializePushStateClosed(options),
+    (options) => window.remoteAkeTest.resetPushStateClosed(options),
     config,
   );
   assert.equal(closed, "store is closed");
   const invalid = await page.evaluate(
-    (options) => window.remoteAkeTest.initializePushStateInvalid(options),
+    (options) => window.remoteAkeTest.resetPushStateInvalid(options),
     config,
   );
   assert.match(invalid["emptyNamespace"] ?? "", /namespace/u);
@@ -1543,7 +1540,7 @@ test("initializePushState は閉じたストアと不正な対象指定を拒否
   assert.match(invalid["emptyStorageEndpoint"] ?? "", /storage\.endpoint/u);
 });
 
-test("push 状態のデータベースが無いときに Store.destroy を呼んでもデータベースを作らない", async ({
+test("送信状態のデータベースが無いときに Store.destroy を呼んでもデータベースを作らない", async ({
   page,
 }) => {
   await openRemotePage(page);

@@ -187,7 +187,7 @@ export interface IcebergStoreOptions extends Omit<StoreOptions, "retention"> {
   readonly unsupportedOptions?: UnsupportedOptions;
 }
 
-/** ローカルのテーブルをリモートへ push する設定 */
+/** ローカルのテーブルをリモートへ送信する設定 */
 export interface StorePushOptions {
   /** ローカルのテーブル名 */
   readonly table: string;
@@ -205,7 +205,7 @@ export interface StorePushOptions {
   readonly conflictRetry?: ConflictRetryOptions;
 }
 
-/** 宛先の push 状態を初期化する設定 */
+/** 宛先の送信状態をリセットする設定 */
 export interface StorePushStateOptions {
   /** ローカルのテーブル名 */
   readonly table: string;
@@ -213,7 +213,7 @@ export interface StorePushStateOptions {
   readonly namespace: readonly string[];
   /** 書き込み先のテーブル名。ローカルの table と同じ名前を指定する */
   readonly remoteTable: string;
-  /** push のときと同じ保存先のルート */
+  /** 送信のときと同じ保存先のルート */
   readonly storePath?: string;
   /** 接続先を識別する値だけを使う。認証と通信は行わない */
   readonly catalog: Pick<IcebergRestCatalogClientOptions, "uri" | "warehouse">;
@@ -658,7 +658,7 @@ function validateOptions(name: string, options: object, keys: readonly string[])
 }
 
 /**
- * push と状態の初期化で共有する対象の指定
+ * 送信と状態のリセットで共有する対象の指定
  *
  * @internal 状態キーの生成を単体テストから確かめるために公開する
  */
@@ -1749,7 +1749,7 @@ export class IcebergStore {
     );
   }
 
-  /** ストアとカタログ、このディレクトリの push 状態を破棄する */
+  /** ストアとカタログ、このディレクトリの送信状態を破棄する */
   static destroy(directory: string): Promise<void> {
     return destroyIcebergStorage(directory, defaultCatalogName(directory));
   }
@@ -3368,23 +3368,23 @@ export class IcebergStore {
   }
 
   /**
-   * ローカルのテーブルをリモートの Iceberg REST Catalog と S3 へ push する
+   * ローカルのテーブルをリモートの Iceberg REST Catalog と S3 へ送信する
    *
    * このストアのローカルのスナップショットを開き、指定したテーブルをリモートへ
-   * 書き込む。初回はローカルの全データを送り、2 回目以降は前回の push 以降に
+   * 書き込む。初回はローカルの全データを送信し、2 回目以降は前回の送信以降に
    * 増えたデータだけを追記する。リモートの既存の manifest は引き継ぐため、
-   * 別のクライアントが追加した行も残る。同じスナップショットを再び push しても、
+   * 別のクライアントが追加した行も残る。同じスナップショットを再び送信しても、
    * リモートへ重複した commit は送らない。
    *
-   * ローカルとリモートはどちらも format-version 3 に限る。前回の push から
+   * ローカルとリモートはどちらも format-version 3 に限る。前回の送信から
    * いずれかのテーブル UUID や既存のカラムと partition field の ID の対応が
    * 変わった場合は拒否する。削除ベクター、暗号化ストア、暗号化されたリモートテーブルは
    * 未対応である。
-   * 前回の push 以降にローカルのファイルが置き換えられた場合、partition spec の
+   * 前回の送信以降にローカルのファイルが置き換えられた場合、partition spec の
    * 履歴がある場合、リモートに削除 manifest がある場合はエラーにする。
    *
-   * 保存済みの状態が使えない場合は PushStateInitializationRequiredError で失敗する。
-   * initializePushState() で宛先を初期化してからやり直す。
+   * 保存済みの状態が使えない場合は PushStateResetRequiredError で失敗する。
+   * resetPushState() で宛先の状態をリセットしてからやり直す。
    */
   async push(options: StorePushOptions): Promise<PushTableResult> {
     if (this.#closed) {
@@ -3426,18 +3426,18 @@ export class IcebergStore {
   }
 
   /**
-   * 宛先の push 状態を消して、次回の push を初回として扱えるようにする
+   * 宛先の送信状態を消して、次回の送信を初回として扱えるようにする
    *
    * 保存済みの状態が使えない場合や、前回の送信先を作り直した場合に呼ぶ。状態は宛先ごとに
    * 分かれており、ほかの宛先の状態は残る。ローカルのデータには触れず、リモートにも
-   * 通信しない。次回の push はすべてのファイルを送るため、リモートに行が残っていれば
+   * 通信しない。次回の送信はすべてのファイルを送信するため、リモートに行が残っていれば
    * 重複する。
    */
-  async initializePushState(options: StorePushStateOptions): Promise<void> {
+  async resetPushState(options: StorePushStateOptions): Promise<void> {
     if (this.#closed) {
       throw new Error("store is closed");
     }
-    validateOptions("Store.initializePushState", options, [
+    validateOptions("Store.resetPushState", options, [
       "table",
       "namespace",
       "remoteTable",
@@ -3445,7 +3445,7 @@ export class IcebergStore {
       "catalog",
       "storage",
     ]);
-    const target = pushTargetOf("Store.initializePushState", options);
+    const target = pushTargetOf("Store.resetPushState", options);
     await clearPushState(this.#directory, target, target.stateScope);
   }
 

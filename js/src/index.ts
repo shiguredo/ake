@@ -25,7 +25,7 @@ export type {
   StorePushStateOptions,
   UnsupportedOptions,
 } from "./iceberg/store.ts";
-export { PushStateInitializationRequiredError } from "./remote/push_errors.ts";
+export { PushStateResetRequiredError } from "./remote/push_errors.ts";
 export { IcebergRestCatalogError } from "./remote/iceberg_rest_catalog.ts";
 export { IcebergRestProtocolError } from "./remote/iceberg_rest_types.ts";
 export { S3ClientError } from "./remote/s3.ts";
