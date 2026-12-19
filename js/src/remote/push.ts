@@ -274,7 +274,7 @@ async function remoteManifestEntriesOf(
       `remote manifest list is missing: table=${options.target.table}, path=${current.manifestList}`,
     );
   }
-  const entries = readManifestList(manifestListBytes);
+  const entries = await readManifestList(manifestListBytes);
   if (entries.some((entry) => entry.content !== 0)) {
     throw new Error(
       `remote table has deletion manifests, which push does not support: table=${options.target.table}`,

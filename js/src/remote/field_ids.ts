@@ -45,6 +45,12 @@ function typeNameOf(type: JsonValue | undefined): string {
 
 /** ローカルとリモートの両方で、push が扱える定義かを確かめる */
 export function tableShapeOf(metadata: TableMetadata): TableShape {
+  if (
+    metadata.hasEncryptionKeys === true ||
+    metadata.snapshots.some((snapshot) => snapshot.keyId !== undefined)
+  ) {
+    throw new Error("encrypted remote iceberg tables are not supported");
+  }
   const matches = metadata.schemas.filter(
     (candidate) => candidate.schemaId === metadata.currentSchemaId,
   );

@@ -83,7 +83,7 @@ test("差分の summary は、追加した分と、引き継いだ manifest を�
   const second = await buildTwoPartitionRecord(5n, "s3://warehouse/second");
   const parent = at(parseTableMetadataBytes(first.metadataBytes).snapshots, 0);
   const added = at(parseTableMetadataBytes(second.metadataBytes).snapshots, 0);
-  const manifests = readManifestList(first.manifestListBytes);
+  const manifests = await readManifestList(first.manifestListBytes);
   const snapshot = appendSnapshot(added, parent, manifests);
   assert.equal(snapshot.parentSnapshotId, parent.snapshotId);
   assert.equal(snapshot.firstRowId, 5n);

@@ -34,6 +34,7 @@ import {
   at,
   buildTwoPartitionRecord,
   DIRECTORY,
+  readMetadata,
   SCHEMA,
   snapshotOf,
   snapshotWithAddedColumn,
@@ -389,6 +390,16 @@ test("再出力では v3 以外のカタログ metadata を UnsupportedFormatErr
   }).catch((error: unknown) => error);
   assert.instanceOf(rejection, UnsupportedFormatError);
   assert.equal(rejection.name, "UnsupportedFormatError");
+});
+
+test("暗号化キーを持つリモート metadata は push 用の形状検証で拒否する", async () => {
+  const record = await buildTwoPartitionRecord();
+  const metadata = readMetadata(record.metadataBytes);
+  metadata["encryption-keys"] = [{ "key-id": "key", "encrypted-by": "kms" }];
+  const parsed = metadataOf(new TextEncoder().encode(JSON.stringify(metadata)));
+  assert.throws(() => {
+    tableShapeOf(parsed);
+  }, /encrypted remote iceberg tables/u);
 });
 
 test("再出力では残る列の ID がすべて一致しても、カタログの追加列がない Parquet を拒否する", async () => {

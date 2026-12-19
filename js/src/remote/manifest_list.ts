@@ -404,6 +404,7 @@ function readMetadata(cursor: AvroCursor): Map<string, Uint8Array> {
 function readContainerHeader(cursor: AvroCursor): {
   readonly schema: AvroSchema;
   readonly sync: Uint8Array;
+  readonly codec: string;
 } {
   const magic = cursor.bytes(4);
   if (magic[0] !== 79 || magic[1] !== 98 || magic[2] !== 106 || magic[3] !== 1) {
@@ -416,16 +417,35 @@ function readContainerHeader(cursor: AvroCursor): {
   }
   const codecBytes = metadata.get("avro.codec");
   const codec = codecBytes === undefined ? "null" : new TextDecoder().decode(codecBytes);
-  if (codec !== "null") {
+  if (codec !== "null" && codec !== "deflate") {
     throw new Error(`unsupported avro codec for manifest list: codec=${codec}`);
   }
   const schema = parseAvroSchema(JSON.parse(new TextDecoder().decode(schemaBytes)) as unknown);
   const sync = cursor.bytes(16);
-  return { schema, sync };
+  return { schema, sync, codec };
+}
+
+/** 圧縮された Avro のブロックを展開する */
+async function decodeBlock(block: Uint8Array, codec: string): Promise<Uint8Array> {
+  if (codec === "null") {
+    return block;
+  }
+  if (codec !== "deflate") {
+    throw new Error(`unsupported avro codec for manifest list: codec=${codec}`);
+  }
+  const copy = new Uint8Array(block.byteLength);
+  copy.set(block);
+  const stream = new Blob([copy]).stream().pipeThrough(new DecompressionStream("deflate-raw"));
+  return new Uint8Array(await new Response(stream).arrayBuffer());
 }
 
 /** OCF のブロックを読む */
-function readContainerRecords(cursor: AvroCursor, schema: AvroSchema, sync: Uint8Array): unknown[] {
+async function readContainerRecords(
+  cursor: AvroCursor,
+  schema: AvroSchema,
+  sync: Uint8Array,
+  codec: string,
+): Promise<unknown[]> {
   const named = new Map<string, AvroSchema>();
   registerNamedSchemas(schema, named);
   const records: unknown[] = [];
@@ -443,7 +463,7 @@ function readContainerRecords(cursor: AvroCursor, schema: AvroSchema, sync: Uint
     if (blockSync.length !== sync.length || blockSync.some((byte, index) => byte !== sync[index])) {
       throw new Error("avro block sync marker mismatch");
     }
-    const blockCursor = new AvroCursor(block);
+    const blockCursor = new AvroCursor(await decodeBlock(block, codec));
     for (let index = 0n; index < count; index += 1n) {
       records.push(decodeAvroValue(blockCursor, schema, named));
     }
@@ -452,6 +472,16 @@ function readContainerRecords(cursor: AvroCursor, schema: AvroSchema, sync: Uint
     }
   }
   return records;
+}
+
+/** 旧版と標準のどちらの名前でも、整数のフィールドを読む */
+function intFieldAny(record: Record<string, unknown>, names: readonly string[]): number {
+  for (const name of names) {
+    if (record[name] !== undefined) {
+      return intField(record, name);
+    }
+  }
+  throw new Error(`manifest list has no integer: field=${names.join("|")}`);
 }
 
 /** 記録から文字列を取り出す */
@@ -492,14 +522,19 @@ function longField(record: Record<string, unknown>, name: string): bigint {
 }
 
 /** manifest list のバイト列を読み、引き継ぎ用のエントリーを返す */
-export function readManifestList(bytes: Uint8Array): readonly RemoteManifestListEntry[] {
+export async function readManifestList(
+  bytes: Uint8Array,
+): Promise<readonly RemoteManifestListEntry[]> {
   const cursor = new AvroCursor(bytes);
-  const { schema, sync } = readContainerHeader(cursor);
-  const records = readContainerRecords(cursor, schema, sync);
+  const { schema, sync, codec } = readContainerHeader(cursor);
+  const records = await readContainerRecords(cursor, schema, sync, codec);
   const entries: RemoteManifestListEntry[] = [];
   for (const record of records) {
     if (!isRecord(record)) {
       throw new Error("manifest list record is not an object");
+    }
+    if (record["key_metadata"] !== undefined && record["key_metadata"] !== null) {
+      throw new Error("encrypted manifest lists are not supported");
     }
     const firstRowId = record["first_row_id"];
     entries.push({
@@ -509,9 +544,9 @@ export function readManifestList(bytes: Uint8Array): readonly RemoteManifestList
       manifestLength: longField(record, "manifest_length").toString(),
       sequenceNumber: longField(record, "sequence_number").toString(),
       addedSnapshotId: longField(record, "added_snapshot_id").toString(),
-      addedDataFiles: intField(record, "added_data_files_count"),
-      existingDataFiles: intField(record, "existing_data_files_count"),
-      deletedDataFiles: intField(record, "deleted_data_files_count"),
+      addedDataFiles: intFieldAny(record, ["added_files_count", "added_data_files_count"]),
+      existingDataFiles: intFieldAny(record, ["existing_files_count", "existing_data_files_count"]),
+      deletedDataFiles: intFieldAny(record, ["deleted_files_count", "deleted_data_files_count"]),
       addedRows: longField(record, "added_rows_count").toString(),
       existingRows: longField(record, "existing_rows_count").toString(),
       deletedRows: longField(record, "deleted_rows_count").toString(),

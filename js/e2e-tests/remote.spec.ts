@@ -240,7 +240,7 @@ async function readCurrentManifest(metadata: TableMetadata): Promise<{
     throw new Error(`manifest list is missing: path=${snapshot.manifestList}`);
   }
   // manifest list は 1 つの spec だけを使うテーブルのエントリーを持つ。
-  const entries = readManifestList(manifestListBytes);
+  const entries = await readManifestList(manifestListBytes);
   // 追記を重ねた snapshot では、引き継いだ manifest の後ろに今回の manifest が並ぶ。
   const dataManifest = entries.findLast((entry) => entry.content === 0);
   if (dataManifest === undefined) {

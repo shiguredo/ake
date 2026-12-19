@@ -10,7 +10,7 @@ import { buildTwoPartitionRecord } from "./helpers/iceberg_records.ts";
 
 test("Ake が書いた manifest list から引き継ぎ用のエントリーを読める", async () => {
   const record = await buildTwoPartitionRecord(0n, "s3://warehouse/prefix");
-  const entries = readManifestList(record.manifestListBytes);
+  const entries = await readManifestList(record.manifestListBytes);
   assert.equal(entries.length, 1);
   const [entry] = entries;
   assert.ok(entry !== undefined);
@@ -26,8 +26,10 @@ test("Ake が書いた manifest list から引き継ぎ用のエントリーを�
   assert.equal(entry.firstRowId, "0");
 });
 
-test("Avro の Object Container File ではない入力を拒否する", () => {
-  assert.throws(() => {
-    readManifestList(new Uint8Array([0, 1, 2, 3]));
-  }, /invalid avro object container file magic/u);
+test("Avro の Object Container File ではない入力を拒否する", async () => {
+  const rejection = await readManifestList(new Uint8Array([0, 1, 2, 3])).catch(
+    (error: unknown) => error,
+  );
+  assert.instanceOf(rejection, Error);
+  assert.match(rejection.message, /invalid avro object container file magic/u);
 });

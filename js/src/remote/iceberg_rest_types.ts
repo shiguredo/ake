@@ -87,6 +87,8 @@ export interface TableMetadata {
   readonly defaultSpecId: number;
   /** テーブルのプロパティ */
   readonly properties: Readonly<Record<string, string>>;
+  /** metadata に暗号化キーの情報があるか */
+  readonly hasEncryptionKeys?: boolean;
 }
 
 /** Iceberg のスキーマ */
@@ -159,6 +161,8 @@ export interface Snapshot {
   readonly firstRowId?: bigint;
   /** スナップショットで割り当てる行 ID の数の上限 */
   readonly addedRows?: bigint;
+  /** 暗号化されたスナップショットのキー ID */
+  readonly keyId?: string;
 }
 
 /** テーブルを作るときの要求 */
@@ -553,6 +557,7 @@ function parseSnapshot(value: JsonValue, path: string): Snapshot {
   const schemaId = object["schema-id"];
   const firstRowId = object["first-row-id"];
   const addedRows = object["added-rows"];
+  const keyId = object["key-id"];
   return {
     snapshotId: requireNonNegativeLong(
       requireField(object, "snapshot-id", path),
@@ -580,6 +585,9 @@ function parseSnapshot(value: JsonValue, path: string): Snapshot {
     ...(addedRows === undefined || addedRows === null
       ? {}
       : { addedRows: requireNonNegativeLong(addedRows, `${path}.added-rows`) }),
+    ...(keyId === undefined || keyId === null
+      ? {}
+      : { keyId: requireString(keyId, `${path}.key-id`) }),
   };
 }
 
@@ -641,6 +649,16 @@ export function parseTableMetadata(value: JsonValue): TableMetadata {
   }
   const propertiesValue = object["properties"];
   const snapshotsValue = object["snapshots"];
+  const snapshots =
+    snapshotsValue === undefined
+      ? []
+      : requireArray(snapshotsValue, "metadata.snapshots").map((snapshot, index) =>
+          parseSnapshot(snapshot, `metadata.snapshots[${index}]`),
+        );
+  const encryptionKeys = object["encryption-keys"];
+  const hasEncryptionKeys =
+    (Array.isArray(encryptionKeys) && encryptionKeys.length > 0) ||
+    snapshots.some((snapshot) => snapshot.keyId !== undefined);
   return {
     formatVersion,
     tableUuid,
@@ -654,12 +672,7 @@ export function parseTableMetadata(value: JsonValue): TableMetadata {
       "metadata.next-row-id",
     ),
     currentSnapshotId,
-    snapshots:
-      snapshotsValue === undefined
-        ? []
-        : requireArray(snapshotsValue, "metadata.snapshots").map((snapshot, index) =>
-            parseSnapshot(snapshot, `metadata.snapshots[${index}]`),
-          ),
+    snapshots,
     currentSchemaId: requireInt32(
       requireField(object, "current-schema-id", "metadata"),
       "metadata.current-schema-id",
@@ -677,6 +690,7 @@ export function parseTableMetadata(value: JsonValue): TableMetadata {
     ),
     properties:
       propertiesValue === undefined ? {} : parseStringMap(propertiesValue, "metadata.properties"),
+    ...(hasEncryptionKeys ? { hasEncryptionKeys: true } : {}),
   };
 }
 
