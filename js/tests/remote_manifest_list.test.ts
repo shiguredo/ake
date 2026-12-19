@@ -5,6 +5,8 @@
 
 import { assert, test } from "vite-plus/test";
 
+import { partitionSummaryKindsOf, tableShapeOf } from "../src/remote/field_ids.ts";
+import { parseTableMetadataBytes } from "../src/remote/iceberg_rest_types.ts";
 import { readManifestList } from "../src/remote/manifest_list.ts";
 import { buildTwoPartitionRecord } from "./helpers/iceberg_records.ts";
 
@@ -60,6 +62,37 @@ async function compressBlock(block: Uint8Array, codec: string): Promise<Uint8Arr
 }
 
 /** テスト用の manifest list を、指定したフィールド名と codec で組み立てる */
+function partitionBytesOf(
+  summaries:
+    | readonly {
+        readonly containsNull: boolean;
+        readonly lower?: Uint8Array;
+        readonly upper?: Uint8Array;
+      }[]
+    | undefined,
+): number[] {
+  const bytes: number[] = [];
+  if (summaries === undefined) {
+    bytes.push(...avroLong(0n));
+    return bytes;
+  }
+  bytes.push(...avroLong(1n), ...avroLong(BigInt(summaries.length)));
+  for (const summary of summaries) {
+    bytes.push(
+      ...avroLong(summary.containsNull ? 1n : 0n),
+      ...avroLong(0n),
+      ...(summary.lower === undefined
+        ? avroLong(0n)
+        : [...avroLong(1n), ...avroBytes(summary.lower)]),
+      ...(summary.upper === undefined
+        ? avroLong(0n)
+        : [...avroLong(1n), ...avroBytes(summary.upper)]),
+    );
+  }
+  bytes.push(...avroLong(0n));
+  return bytes;
+}
+
 async function manifestListFixture(options: {
   readonly countNames: {
     readonly added: string;
@@ -68,8 +101,13 @@ async function manifestListFixture(options: {
   };
   readonly codec: "null" | "deflate";
   readonly keyMetadata?: Uint8Array;
+  readonly partitionSummaries?: readonly {
+    readonly containsNull: boolean;
+    readonly lower?: Uint8Array;
+    readonly upper?: Uint8Array;
+  }[];
 }): Promise<Uint8Array> {
-  const { countNames, codec, keyMetadata } = options;
+  const { countNames, codec, keyMetadata, partitionSummaries } = options;
   const schema = {
     type: "record",
     name: "manifest_file",
@@ -124,8 +162,7 @@ async function manifestListFixture(options: {
     ...avroLong(5n),
     ...avroLong(3n),
     ...avroLong(1n),
-    // partitions は null
-    ...avroLong(0n),
+    ...partitionBytesOf(partitionSummaries),
     ...(keyMetadata === undefined ? avroLong(0n) : [...avroLong(1n), ...avroBytes(keyMetadata)]),
     // first_row_id は null
     ...avroLong(0n),
@@ -222,6 +259,41 @@ test("暗号化された manifest list を拒否する", async () => {
   ).catch((error: unknown) => error);
   assert.instanceOf(rejection, Error);
   assert.match(rejection.message, /encrypted manifest lists are not supported/u);
+});
+
+test("partition 要約の境界を値の型に応じて読める", async () => {
+  const lower = new Uint8Array(8);
+  const upper = new Uint8Array(8);
+  new DataView(lower.buffer).setBigInt64(0, -3n, true);
+  new DataView(upper.buffer).setBigInt64(0, 7n, true);
+  const entries = await readManifestList(
+    await manifestListFixture({
+      countNames: {
+        added: "added_files_count",
+        existing: "existing_files_count",
+        deleted: "deleted_files_count",
+      },
+      codec: "null",
+      partitionSummaries: [{ containsNull: true, lower, upper }],
+    }),
+    { partitionKinds: ["long"] },
+  );
+  assert.deepEqual(entries[0]?.partitionSummaries, [
+    { containsNull: true, kind: "long", minimum: "-3", maximum: "7" },
+  ]);
+});
+
+test("Ake が書いた partition 要約を、spec の型に合わせて保持できる", async () => {
+  const record = await buildTwoPartitionRecord();
+  const metadata = parseTableMetadataBytes(record.metadataBytes);
+  const shape = tableShapeOf(metadata);
+  const entries = await readManifestList(record.manifestListBytes, {
+    partitionKinds: partitionSummaryKindsOf(shape),
+  });
+  const [entry] = entries;
+  assert.ok(entry !== undefined);
+  assert.equal(entry.partitionSummaries.length, shape.partition.length);
+  assert.ok(entry.partitionSummaries.every((summary) => summary.kind !== undefined));
 });
 
 test("Avro の Object Container File ではない入力を拒否する", async () => {

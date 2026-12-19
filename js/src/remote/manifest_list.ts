@@ -27,7 +27,29 @@ export interface RemoteManifestListEntry {
   readonly deletedRows: string;
   readonly minSequenceNumber: string;
   readonly firstRowId?: string;
-  readonly partitionSummaries: readonly [];
+  readonly partitionSummaries: readonly RemotePartitionSummary[];
+}
+
+/** manifest list に書かれた、partition field 1 つ分の要約 */
+export interface RemotePartitionSummary {
+  readonly containsNull: boolean;
+  readonly kind?: PartitionSummaryKind;
+  readonly minimum?: string;
+  readonly maximum?: string;
+}
+
+/** partition field の値の型 */
+export type PartitionSummaryKind = "int" | "long" | "string" | "void";
+
+/** manifest list を読むときの指定 */
+export interface ReadManifestListOptions {
+  /**
+   * partition spec の各フィールドの値の型
+   *
+   * 省略した場合は partitions の要約を読まず、空の配列にする。要約を次の版へ
+   * 引き継ぐときは、現在の partition spec の順に型を指定する
+   */
+  readonly partitionKinds?: readonly PartitionSummaryKind[];
 }
 
 /** Avro スキーマのフィールド */
@@ -521,9 +543,90 @@ function longField(record: Record<string, unknown>, name: string): bigint {
   throw new Error(`manifest list has no long: field=${name}`);
 }
 
+/** リトルエンディアンのバイト列から、partition の境界を読む */
+function partitionBoundOf(kind: PartitionSummaryKind, bytes: Uint8Array): string {
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  switch (kind) {
+    case "int": {
+      if (bytes.byteLength !== 4) {
+        throw new Error(`invalid int partition bound: bytes=${bytes.byteLength}`);
+      }
+      return view.getInt32(0, true).toString();
+    }
+    case "long": {
+      if (bytes.byteLength !== 8) {
+        throw new Error(`invalid long partition bound: bytes=${bytes.byteLength}`);
+      }
+      return view.getBigInt64(0, true).toString();
+    }
+    case "string": {
+      return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+    }
+    case "void": {
+      throw new Error("void partition field must not have bounds");
+    }
+  }
+}
+
+/** manifest list の partitions フィールドを、引き継ぎ用の要約に変換する */
+function partitionSummariesOf(
+  value: unknown,
+  kinds: readonly PartitionSummaryKind[] | undefined,
+): readonly RemotePartitionSummary[] {
+  if (value === undefined || value === null || kinds === undefined) {
+    return [];
+  }
+  if (!Array.isArray(value)) {
+    throw new TypeError("manifest list partitions is not an array");
+  }
+  if (value.length !== kinds.length) {
+    throw new Error(
+      `manifest list partition summary count does not match partition spec: expected=${kinds.length}, actual=${value.length}`,
+    );
+  }
+  return value.map((item, index) => {
+    if (!isRecord(item)) {
+      throw new Error(`manifest list partition summary is not an object: index=${index}`);
+    }
+    const containsNull = item["contains_null"];
+    if (typeof containsNull !== "boolean") {
+      throw new TypeError(`manifest list partition summary has no contains_null: index=${index}`);
+    }
+    const kind = kinds[index];
+    if (kind === undefined) {
+      throw new Error(`manifest list partition summary kind is missing: index=${index}`);
+    }
+    const lower = item["lower_bound"];
+    const upper = item["upper_bound"];
+    const lowerPresent = lower !== undefined && lower !== null;
+    const upperPresent = upper !== undefined && upper !== null;
+    if (lowerPresent !== upperPresent) {
+      throw new Error(
+        `manifest list partition summary has only one bound: index=${index}, lower=${lowerPresent}, upper=${upperPresent}`,
+      );
+    }
+    if (!lowerPresent || !upperPresent) {
+      return { containsNull };
+    }
+    if (!(lower instanceof Uint8Array) || !(upper instanceof Uint8Array)) {
+      throw new TypeError(`manifest list partition summary bound is not bytes: index=${index}`);
+    }
+    if (kind === "void") {
+      throw new Error(`void partition field must not have bounds: index=${index}`);
+    }
+    return {
+      containsNull,
+      kind,
+      minimum: partitionBoundOf(kind, lower),
+      maximum: partitionBoundOf(kind, upper),
+    };
+  });
+}
+
 /** manifest list のバイト列を読み、引き継ぎ用のエントリーを返す */
 export async function readManifestList(
   bytes: Uint8Array,
+  options: ReadManifestListOptions = {},
 ): Promise<readonly RemoteManifestListEntry[]> {
   const cursor = new AvroCursor(bytes);
   const { schema, sync, codec } = readContainerHeader(cursor);
@@ -554,7 +657,7 @@ export async function readManifestList(
       ...(firstRowId === null || firstRowId === undefined
         ? {}
         : { firstRowId: longField(record, "first_row_id").toString() }),
-      partitionSummaries: [],
+      partitionSummaries: partitionSummariesOf(record["partitions"], options.partitionKinds),
     });
   }
   return entries;

@@ -76,6 +76,7 @@ pub mod error;
 mod format;
 mod levels;
 mod plain;
+mod push;
 pub mod reader;
 pub mod schema;
 mod statistics;
@@ -132,8 +133,9 @@ pub fn plan_push_file(
     }
     let (rewritten, has_lineage) = format::rewrite_field_ids(metadata, from_ids, to_ids)?;
     if has_lineage {
-        return reader::without_row_lineage(&rewritten, data_end).map(Some);
+        return push::without_row_lineage(&rewritten, data_end).map(Some);
     }
+    push::validate_push_layout(&rewritten, data_end)?;
     if rewritten == metadata {
         return Ok(None);
     }

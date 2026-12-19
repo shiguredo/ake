@@ -401,6 +401,15 @@ pub fn build_snapshot_with_ids(
                 entry.partition_field_ids
             ));
         }
+        if !entry.partition_summaries.is_empty()
+            && entry.partition_summaries.len() != entry.partition_field_ids.len()
+        {
+            return Err(format!(
+                "iceberg partition summaries do not match previous manifest: spec-id={spec_id}, expected={}, actual={}",
+                entry.partition_field_ids.len(),
+                entry.partition_summaries.len()
+            ));
+        }
     }
     let default_spec_id = usize::try_from(input.default_spec_id)
         .map_err(|_| String::from("invalid iceberg default partition spec id"))?;
@@ -3480,6 +3489,29 @@ mod deletion_snapshot_tests {
         .expect_err("削除 manifest の spec も検証する");
         assert!(
             error.contains("not in the history"),
+            "実際のエラー: {error}"
+        );
+        // partition の要約の数が spec のフィールド数と合わない manifest も再利用しない。
+        let base = super::PreviousManifestEntry::from(&first.manifest_entries[0]);
+        let mut summaries = base.partition_summaries;
+        summaries.push(crate::iceberg::manifest::PartitionFieldSummary::new(
+            false, None,
+        ));
+        let invalid_summary = super::PreviousManifestEntry {
+            partition_summaries: summaries,
+            ..base
+        };
+        let error = build_snapshot_with_ids(
+            &SnapshotInput {
+                previous_manifests: &[invalid_summary],
+                ..second
+            },
+            None,
+            Some(&[1005]),
+        )
+        .expect_err("要約の数が合わない manifest は再利用できない");
+        assert!(
+            error.contains("partition summaries"),
             "実際のエラー: {error}"
         );
     }

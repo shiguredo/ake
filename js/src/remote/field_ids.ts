@@ -19,6 +19,9 @@ import type { PushBinding } from "./push_state.ts";
 // メタデータ長 4 バイトと Magic Bytes 4 バイトがある。将来変更される可能性がある。
 const PARQUET_TRAILER_BYTES = 8;
 
+/** partition の要約に書く値の型 */
+type PartitionSummaryKind = "int" | "long" | "string" | "void";
+
 /** テーブル作成には ID を含む元の定義を使い、manifest の生成には Ake の指定を使う */
 export interface TableShape {
   readonly tableUuid: string;
@@ -26,6 +29,35 @@ export interface TableShape {
   readonly partitionSpec: PartitionSpec;
   readonly partition: readonly PartitionDefinition[];
   readonly partitionColumnId: number;
+}
+
+/** partition spec の各フィールドについて、manifest list に書く要約の値の型を返す */
+export function partitionSummaryKindsOf(shape: TableShape): readonly PartitionSummaryKind[] {
+  return shape.partition.map((definition) => {
+    if (definition.transform === "void") {
+      return "void";
+    }
+    // 時間 transform と bucket の結果は int である
+    if (definition.column === undefined || definition.transform !== "identity") {
+      return "int";
+    }
+    const field = shape.schema.fields.find((candidate) => candidate.name === definition.column);
+    if (field === undefined) {
+      throw new Error(`partition source column is missing: column=${definition.column}`);
+    }
+    if (field.type === "int") {
+      return "int";
+    }
+    if (field.type === "long") {
+      return "long";
+    }
+    if (field.type === "string") {
+      return "string";
+    }
+    throw new Error(
+      `unsupported partition source type for push: column=${definition.column}, type=${typeNameOf(field.type)}`,
+    );
+  });
 }
 
 /** 入れ子の型に含まれる既定値や大きな整数を展開せず、型名だけを診断に使う */

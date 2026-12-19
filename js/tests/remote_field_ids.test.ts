@@ -18,6 +18,7 @@ import { jsonColumnsOf } from "../src/json.ts";
 import { normalizePartition, partitionFieldName } from "../src/partition.ts";
 import {
   assertSameTableShape,
+  partitionSummaryKindsOf,
   remoteBindingOf,
   snapshotWithRemoteIds,
   tableShapeOf,
@@ -456,7 +457,13 @@ test("公開ビルダーは引き継ぐ manifest の partition field ID を明�
   try {
     const partitionFieldIds = [1500];
     const original = await buildIcebergTable({ ...options, partitionFieldIds });
-    const previousEntries = await readManifestList(original.manifestListBytes);
+    const kinds = partitionSummaryKindsOf(tableShapeOf(metadataOf(original.metadataBytes)));
+    const previousEntries = await readManifestList(original.manifestListBytes, {
+      partitionKinds: kinds,
+    });
+    const [previousEntry] = previousEntries;
+    assert.ok(previousEntry !== undefined);
+    assert.isAbove(previousEntry.partitionSummaries.length, 0);
     const previousManifests = JSON.stringify(previousEntries);
     // リモートの manifest を引き継ぐときは、その partition spec の field ID が必要である。
     const rejected = await buildIcebergTable({
@@ -476,12 +483,21 @@ test("公開ビルダーは引き継ぐ manifest の partition field ID を明�
       inheritedSpec.fields.map((field) => field.fieldId),
       partitionFieldIds,
     );
-    const inheritedEntries = await readManifestList(inherited.manifestListBytes);
+    const inheritedEntries = await readManifestList(inherited.manifestListBytes, {
+      partitionKinds: kinds,
+    });
     const previousPath = previousEntries[0]?.manifestPath;
     assert.ok(previousPath !== undefined);
     assert.ok(
       inheritedEntries.some((entry) => entry.manifestPath === previousPath),
       "引き継いだ manifest が manifest list に残っていない",
+    );
+    const inheritedPrevious = inheritedEntries.find((entry) => entry.manifestPath === previousPath);
+    assert.ok(inheritedPrevious !== undefined);
+    assert.deepEqual(
+      inheritedPrevious.partitionSummaries,
+      previousEntry.partitionSummaries,
+      "引き継いだ manifest の partition 要約が失われている",
     );
   } finally {
     await options.snapshot.close();

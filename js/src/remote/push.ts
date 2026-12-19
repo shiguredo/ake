@@ -18,6 +18,7 @@ import type { CatalogSnapshot } from "../iceberg/store.ts";
 import type { Snapshot } from "../store.ts";
 import {
   assertSameTableShape,
+  partitionSummaryKindsOf,
   remoteBindingOf,
   snapshotWithRemoteIds,
   tableShapeOf,
@@ -33,7 +34,7 @@ import type {
 } from "./iceberg_rest_types.ts";
 import { IcebergRestProtocolError, parseTableMetadataBytes } from "./iceberg_rest_types.ts";
 import { readManifestList } from "./manifest_list.ts";
-import type { RemoteManifestListEntry } from "./manifest_list.ts";
+import type { PartitionSummaryKind, RemoteManifestListEntry } from "./manifest_list.ts";
 import { PushStateInitializationRequiredError } from "./push_errors.ts";
 import { IndexedDbPushStateStore, lastPushStatus, pendingCommitStatus } from "./push_state.ts";
 import type { CompletedPush, PendingPush, PushBinding, PushState } from "./push_state.ts";
@@ -260,6 +261,7 @@ export function appendSnapshot(
 async function remoteManifestEntriesOf(
   options: PushTableOptions,
   current: IcebergSnapshot | undefined,
+  partitionKinds: readonly PartitionSummaryKind[],
 ): Promise<readonly RemoteManifestListEntry[]> {
   if (current === undefined) {
     return [];
@@ -275,7 +277,7 @@ async function remoteManifestEntriesOf(
       `remote manifest list is missing: table=${options.target.table}, path=${current.manifestList}`,
     );
   }
-  const entries = await readManifestList(manifestListBytes);
+  const entries = await readManifestList(manifestListBytes, { partitionKinds });
   if (entries.some((entry) => entry.content !== 0)) {
     throw new Error(
       `remote table has deletion manifests, which push does not support: table=${options.target.table}`,
@@ -591,7 +593,11 @@ async function pushTableAttempt(
   }
   const parent =
     remoteMetadata.currentSnapshotId === null ? undefined : currentSnapshotOf(remoteMetadata);
-  const remoteManifests = await remoteManifestEntriesOf(options, parent);
+  const remoteManifests = await remoteManifestEntriesOf(
+    options,
+    parent,
+    partitionSummaryKindsOf(remote),
+  );
   const remoteLocation = remoteMetadata.location.replace(/\/+$/u, "");
   const writerStorePath = `${remoteLocation}/writers/${state.writerId}`;
   const nextSequence = remoteMetadata.lastSequenceNumber + 1n;
