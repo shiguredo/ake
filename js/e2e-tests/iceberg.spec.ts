@@ -1628,7 +1628,7 @@ test("別のタブがカラム追加後にそのカラムで spec を公開し�
 test("別のタブがスキーマを広げた未公開の状態では、このタブは旧スキーマで取得し直せない", async ({
   page,
 }) => {
-  const directory = `iceberg-shared-unpublished-schema-${crypto.randomUUID()}`;
+  const directory = `shared-unpublished-schema-${crypto.randomUUID()}`;
   await page.goto("/iceberg.html");
   await page.waitForFunction(() => typeof window.icebergExperiment === "object");
 
@@ -1711,7 +1711,7 @@ test("別のタブのスキーマ取り込み後にさらに広げられると�
 test("stale のまま共有エンジンの partition spec だけが変わると、旧い spec で取得し直せない", async ({
   page,
 }) => {
-  const directory = `iceberg-shared-stale-partition-${crypto.randomUUID()}`;
+  const directory = `shared-stale-partition-${crypto.randomUUID()}`;
   await page.goto("/iceberg.html");
   await page.waitForFunction(() => typeof window.icebergExperiment === "object");
 

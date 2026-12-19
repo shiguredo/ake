@@ -6642,6 +6642,8 @@ async function retentionPartitionUnitScenario(): Promise<Record<string, unknown>
     boundaryError = await errorOfOperation(() =>
       boundaryStore.openTable(BASIC_TABLE, BASIC_SCHEMA, { retention: { maxAgeMs: 3_600_000 } }),
     );
+    // パーティションの変更を検証するため、保持期間の境界で開いたテーブルを先に公開する
+    await boundaryStore.commit();
     errors["jsonTable"] = await errorOfOperation(() =>
       boundaryStore.openJsonTable(JSON_TABLE, JSON_SCHEMA, { retention: { maxAgeMs: 3_599_999 } }),
     );
