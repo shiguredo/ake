@@ -4,7 +4,11 @@
 
 import { assert, test } from "vite-plus/test";
 
-import { buildIcebergTable } from "../src/api/index.ts";
+import {
+  buildIcebergTable,
+  SchemaMismatchError,
+  UnsupportedFormatError,
+} from "../src/api/index.ts";
 import { readParquetColumns, readParquetFooter, readParquetVariants } from "../src/api/parquet.ts";
 import type { EngineRunner } from "../src/engine.ts";
 import { toIcebergCatalogRecord } from "../src/iceberg/catalog.ts";
@@ -353,12 +357,38 @@ test("再出力では空のテーブルでもカタログと異なる型、必�
         schema,
         snapshot,
       }).catch((error: unknown) => error);
-      assert.instanceOf(rejection, Error);
-      assert.match(rejection.message, /snapshot schema mismatch/u);
+      assert.instanceOf(rejection, SchemaMismatchError);
+      assert.equal(rejection.name, "SchemaMismatchError");
     }
   } finally {
     await snapshot.close();
   }
+});
+
+test("再出力では v3 以外のカタログ metadata を UnsupportedFormatError で拒否する", async () => {
+  const record = await buildTwoPartitionRecord();
+  // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- v2 の metadata を作るテスト用の複製
+  const metadata = JSON.parse(new TextDecoder().decode(record.metadataBytes)) as Record<
+    string,
+    unknown
+  >;
+  metadata["format-version"] = 2;
+  const unsupported = {
+    ...record,
+    metadataBytes: new TextEncoder().encode(JSON.stringify(metadata)),
+  };
+  const snapshot = {
+    ...snapshotOf([], new MemoryStorage()),
+    records: new Map([[TABLE, unsupported]]),
+  };
+  const rejection: unknown = await buildIcebergTable({
+    directory: DIRECTORY,
+    table: TABLE,
+    schema: SCHEMA,
+    snapshot,
+  }).catch((error: unknown) => error);
+  assert.instanceOf(rejection, UnsupportedFormatError);
+  assert.equal(rejection.name, "UnsupportedFormatError");
 });
 
 test("再出力では残る列の ID がすべて一致しても、カタログの追加列がない Parquet を拒否する", async () => {

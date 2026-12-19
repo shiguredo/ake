@@ -9,6 +9,7 @@ Ake は、テーブルの partition spec を実行中に変更できる。Iceber
 - テーブルは partition spec の履歴を持ち、spec ID は 0 から始まる連番である
 - `alterPartition()` で新しい spec を履歴の末尾へ追加し、現在の spec ID を更新する。履歴に同じフィールドの並びの spec が既にある場合は、追加せずに `default-spec-id` をその spec へ切り替える。既存の spec と ID は変えない
 - 既存のストアは spec 0 だけの履歴として扱う
+- 初回の commit より前は spec を変更できない。カタログに履歴が無い状態で spec を増やすと、再起動後に復旧したセグメントの spec ID を説明できず、テーブルを登録できないためである
 - エンジンとカタログの両方が履歴を持つ。再オープン時は metadata.json の履歴をエンジンへ渡し、復旧で見つけたセグメントの spec ID と照合する
 - 履歴に無い spec ID のセグメントがある場合は、テーブルの登録を拒否する
 

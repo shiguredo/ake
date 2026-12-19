@@ -10,17 +10,7 @@ import { callInitializedWasm, fieldIdArray } from "../wasm.ts";
 import { icebergSchemaMatches, icebergSnapshot, planParquetPushFile } from "../wasm/ake_wasm.js";
 import { ensurePackagedWasm } from "../wasm_loader.ts";
 import type { CatalogColumnStatistics, CatalogRecord } from "./catalog.ts";
-
-/** Iceberg v3 以外のメタデータを読んだときに、Rust が返すメッセージの先頭 */
-const UNSUPPORTED_VERSION_PREFIX = "unsupported iceberg format version: expected=3, actual=";
-
-/** Iceberg v3 以外のメタデータを読んだ */
-export class UnsupportedFormatError extends Error {
-  constructor(actual: unknown) {
-    super(`${UNSUPPORTED_VERSION_PREFIX}${String(actual)}`);
-    this.name = "UnsupportedFormatError";
-  }
-}
+import { UNSUPPORTED_VERSION_PREFIX, UnsupportedFormatError } from "./errors.ts";
 
 /** 登録とスキーマ照合に使う、JSON テーブルにも対応したカラム定義 */
 export interface IcebergFieldDefinition {

@@ -2672,6 +2672,44 @@ test("暗号化ストアでも初回公開前の再起動で field ID と Shredd
   );
 });
 
+test("初回の commit 前に partition spec を変更できない", async ({ page }) => {
+  const directory = `iceberg-partition-first-${crypto.randomUUID()}`;
+  await page.goto("/iceberg.html");
+  await page.waitForFunction(() => typeof window.icebergExperiment === "object");
+  const result = await page.evaluate(
+    (name) => window.icebergExperiment.partitionEvolutionBeforeFirstCommit(name),
+    directory,
+  );
+  assert.match(
+    String(result["beforeError"]),
+    /partition evolution requires a published table/u,
+    `初回公開前の partition 変更が拒否されていない: ${JSON.stringify(result)}`,
+  );
+  assert.equal(result["rows"], 1, `拒否後に commit できていない: ${JSON.stringify(result)}`);
+  assert.equal(
+    result["afterError"],
+    "none",
+    `初回公開後の partition 変更が拒否された: ${JSON.stringify(result)}`,
+  );
+  assert.equal(result["specId"], 1, `新しい spec の ID が違う: ${JSON.stringify(result)}`);
+});
+
+test("未公開セグメントの Footer が読めないとき、位置採番で登録せずに失敗する", async ({ page }) => {
+  const directory = `iceberg-recovery-corrupt-${crypto.randomUUID()}`;
+  await page.goto("/iceberg.html");
+  await page.waitForFunction(() => typeof window.icebergExperiment === "object");
+  const result = await page.evaluate(
+    (name) => window.icebergExperiment.corruptUnpublishedSegment(name),
+    directory,
+  );
+  assert.equal(result["truncated"], true, `Parquet を切り詰めていない: ${JSON.stringify(result)}`);
+  assert.notEqual(
+    result["error"],
+    "none",
+    `壊れた Footer から位置採番で登録された: ${JSON.stringify(result)}`,
+  );
+});
+
 test("旧採番の合成カラム ID を持つ未公開セグメントを、再起動後も同じ ID で公開できる", async ({
   page,
 }) => {

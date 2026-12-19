@@ -27,6 +27,7 @@ import type {
   ReplacedFileTotals,
   ResolvedIcebergSchema,
 } from "./encode.ts";
+import { SchemaMismatchError } from "./errors.ts";
 
 // Iceberg のスキーマ照合は生成処理と同じ境界を使うため、このモジュールからも参照できる。
 export { fieldsForJson, matchesIcebergSchema, resolvedSchemaOf } from "./encode.ts";
@@ -712,16 +713,12 @@ async function buildFromSnapshot(
   if (record === undefined) {
     throw new Error(`missing snapshot catalog record: table=${options.table}`);
   }
-  const schema = resolvedSchemaOfMetadata(record.metadataBytes);
+  const schema = resolvedSchemaOfMetadata(record.metadataBytes, "reject");
   if (schema === undefined) {
-    throw new Error(
-      `invalid snapshot catalog schema: table=${options.table}, version=${record.version}`,
-    );
+    throw new SchemaMismatchError(options.table);
   }
   if (!(await matchesIcebergSchema(record, fields))) {
-    throw new Error(
-      `snapshot schema mismatch: table=${options.table}, expected=${JSON.stringify(schema.fields)}, actual=${JSON.stringify(fields)}`,
-    );
+    throw new SchemaMismatchError(options.table);
   }
   if ("jsonSchema" in options) {
     const shredding = ensureShreddingMatches(record, options.jsonSchema, options.properties);

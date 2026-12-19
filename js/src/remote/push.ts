@@ -323,8 +323,9 @@ function pushStateIdOf(directory: string, target: PushStateTarget, stateScope: s
  * 宛先の push 状態を削除する
  *
  * 次の push は初回として扱われ、すべてのファイルを送る。ローカルのデータには触れず、
- * リモートにも通信しない。push と同じ Web Lock を取るため、同じ宛先の実行中の push とは
- * 直列になる。
+ * リモートにも通信しない。保存先の状態キーごとに push と同じ Web Lock を取るため、
+ * 同じ宛先の実行中の push とは直列になる。接続先の正規化前のキーが残っている場合も、
+ * その旧キーのロックも取る。
  */
 export async function clearPushState(
   directory: string,
@@ -336,13 +337,17 @@ export async function clearPushState(
     pushStateIdOf(directory, target, stateScope),
     ...legacyStateScopes.map((scope) => pushStateIdOf(directory, target, scope)),
   ]);
-  const stateIdList = [...stateIds];
-  const [first] = stateIdList;
-  if (first === undefined) {
-    return;
-  }
-  await navigator.locks.request(`ake:remote-push:${first}`, async () => {
-    for (const stateId of stateIdList) {
+  const sortedStateIds = [...stateIds].toSorted();
+  const withLocks = async (index: number, action: () => Promise<void>): Promise<void> => {
+    const stateId = sortedStateIds[index];
+    if (stateId === undefined) {
+      await action();
+      return;
+    }
+    await navigator.locks.request(`ake:remote-push:${stateId}`, () => withLocks(index + 1, action));
+  };
+  await withLocks(0, async () => {
+    for (const stateId of sortedStateIds) {
       await defaultPushStateStore.delete(stateId);
     }
   });

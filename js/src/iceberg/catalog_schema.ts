@@ -23,9 +23,8 @@ import type {
 } from "../schema.ts";
 import type { SegmentInfo } from "../store.ts";
 import type { CatalogRecord } from "./catalog.ts";
-import { UnsupportedFormatError } from "./encode.ts";
 import type { ResolvedIcebergField, ResolvedIcebergSchema } from "./encode.ts";
-import { SchemaMismatchError } from "./errors.ts";
+import { SchemaMismatchError, UnsupportedFormatError } from "./errors.ts";
 
 /** Iceberg のテーブルの種別 */
 export type TableKind = "scalar" | "json";
@@ -441,8 +440,9 @@ export function expectedPartitionSpec(
  */
 export function resolvedSchemaOfMetadata(
   metadataBytes: Uint8Array,
+  unsupportedVersion: "ignore" | "reject" = "ignore",
 ): ResolvedIcebergSchema | undefined {
-  return resolvedSchemaOfObject(parseMetadataObject(metadataBytes));
+  return resolvedSchemaOfObject(parseMetadataObject(metadataBytes, unsupportedVersion));
 }
 
 /** 版を検査した metadata.json のオブジェクトから現在のスキーマを復元する */

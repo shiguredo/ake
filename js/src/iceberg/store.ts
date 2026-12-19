@@ -53,6 +53,7 @@ import {
   defaultsOf,
   fieldsOf,
   hasDefaultValue,
+  isValidFieldId,
   mergeDefaults,
   PARTITION_COLUMN_NAME,
   validateName,
@@ -413,7 +414,7 @@ function parquetColumnFieldsOf(footer: ParquetFooter): ParquetColumnFields | und
       (column.name === "_last_updated_sequence_number" &&
         column.fieldId === LAST_UPDATED_SEQUENCE_NUMBER_FIELD_ID);
     if (!lineage) {
-      if (column.fieldId === undefined) {
+      if (column.fieldId === undefined || !isValidFieldId(column.fieldId)) {
         return undefined;
       }
       if (column.name === PARTITION_COLUMN_NAME) {
@@ -1598,6 +1599,12 @@ export class IcebergStore {
       if (registered === undefined || registered.kind !== "scalar") {
         throw new PartitionSpecMismatchError(name);
       }
+      // カタログにレコードが無い初回公開前は、spec 履歴を永続化する場所がない。
+      // ここで変更を許すと、再起動後に古い spec ID のセグメントを説明できず、
+      // 復旧したテーブルを登録できなくなる。
+      if ((await this.#catalog.load(name)) === undefined) {
+        throw new Error(`partition evolution requires a published table: table=${name}`);
+      }
       validatePartition(current, fieldsOf(registered.schema));
       // 新しい spec の時間 transform でも、保持期間の幅を検証する
       const tableAges = await this.#catalog.loadTableRetention();
@@ -2081,8 +2088,9 @@ export class IcebergStore {
    * にする。スカラーカラムのテーブルでは、現在のスキーマより短い古いスキーマのセグメントを
    * `needsRewrite` で知らせ、commit 時の書き直しの対象にする。JSON テーブルはスキーマを
    * 広げられないため、列数が違うセグメントも [`SchemaMismatchError`] にする。ID を
-   * 読み取れないファイルや、セグメントの間で ID が食い違う場合は undefined を返し、
-   * commit 側の照合に任せる。
+   * セグメントが無い場合だけ undefined を返す。Footer の読み取り・復号に失敗した場合や、
+   * ID が不正な場合、セグメントの間で ID が食い違う場合は、位置で採番した登録を残さない
+   * よう、登録の前にエラーにする。
    */
   async #recoveredSegmentStateOf(
     name: string,
@@ -2103,19 +2111,12 @@ export class IcebergStore {
       const parsedSegments: ParquetColumnFields[] = [];
       const segments = snapshot.segments.filter((segment) => segment.table === name);
       for (const segment of segments) {
-        let parsed: ParquetColumnFields | undefined;
-        try {
-          const file = await snapshot.getFile(segment);
-          const source =
-            this.#encryption === undefined ? file : await decryptParquet(file, this.#encryption);
-          parsed = parquetColumnFieldsOf(await readParquetFooter(source));
-        } catch {
-          // 読めないファイルからは ID を復元せず、本来の登録や commit の照合に任せる
-          parsed = undefined;
-        }
+        const file = await snapshot.getFile(segment);
+        const source =
+          this.#encryption === undefined ? file : await decryptParquet(file, this.#encryption);
+        const parsed = parquetColumnFieldsOf(await readParquetFooter(source));
         if (parsed === undefined) {
-          // ID を読み取れないファイルからは復元しない。commit の照合で失敗させる
-          return undefined;
+          throw new SchemaMismatchError(name);
         }
         parsedSegments.push(parsed);
       }
@@ -2150,8 +2151,8 @@ export class IcebergStore {
         })),
       );
       if (fieldIds === undefined) {
-        // セグメントの間で ID やカラムの並びが食い違う。commit の照合で失敗させる
-        return undefined;
+        // セグメントの間で ID やカラムの並びが食い違う。位置で採番して登録しない
+        throw new SchemaMismatchError(name);
       }
       // 現在のスキーマより短い古いセグメントは、commit で新しいスキーマに書き直す
       const needsRewrite = parsedSegments.some(

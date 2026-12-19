@@ -8961,6 +8961,100 @@ function hourPartition(): readonly PartitionDefinition[] {
   return [{ transform: "hour" }];
 }
 
+/** 初回の commit 前に partition spec を変更できないことを確かめる */
+async function partitionEvolutionBeforeFirstCommitScenario(
+  directory: string,
+): Promise<Record<string, unknown>> {
+  const catalogName = catalogNameOf(directory);
+  const store = await openTestStore({
+    directory,
+    catalogName,
+    autoCommit: false,
+    compaction: { automatic: false },
+  });
+  try {
+    const table = await store.openTable(BASIC_TABLE, BASIC_SCHEMA);
+    table.append({ id: 1, value: 1.5, name: "before" });
+    let beforeError = "none";
+    try {
+      await store.alterPartition(BASIC_TABLE, { column: "name", transform: "identity" });
+    } catch (error) {
+      beforeError = error instanceof Error ? `${error.name}: ${error.message}` : String(error);
+    }
+    await store.commit();
+    const rows = await store.read(BASIC_TABLE);
+    let afterError = "none";
+    let specId: number | undefined;
+    try {
+      specId = await store.alterPartition(BASIC_TABLE, { column: "name", transform: "identity" });
+    } catch (error) {
+      afterError = error instanceof Error ? `${error.name}: ${error.message}` : String(error);
+    }
+    return { beforeError, afterError, specId, rows: rows.length };
+  } finally {
+    await store.close();
+    await destroyIcebergStorage(directory, catalogName).catch(() => {});
+  }
+}
+
+/** ディレクトリの下にある最初の Parquet ファイルを切り詰める */
+async function truncateFirstParquetFile(directory: string): Promise<boolean> {
+  const root = await navigator.storage.getDirectory();
+  const base = await root.getDirectoryHandle(directory);
+  let truncated = false;
+  const walk = async (handle: FileSystemDirectoryHandle): Promise<void> => {
+    for await (const [name, entry] of handle.entries()) {
+      if (truncated) {
+        return;
+      }
+      if (entry.kind === "directory") {
+        await walk(entry);
+      } else if (name.endsWith(".parquet")) {
+        const writable = await entry.createWritable();
+        await writable.truncate(12);
+        await writable.close();
+        truncated = true;
+        return;
+      }
+    }
+  };
+  await walk(base);
+  return truncated;
+}
+
+/** 未公開セグメントの Footer を壊したとき、位置採番の登録をせずに失敗することを確かめる */
+async function corruptUnpublishedSegmentScenario(
+  directory: string,
+): Promise<Record<string, unknown>> {
+  const catalogName = catalogNameOf(directory);
+  const raw = await openConfiguredStore({ directory }, RAW_STORE_OPTIONS);
+  try {
+    const table = await raw.table(BASIC_TABLE, BASIC_SCHEMA);
+    table.append({ id: 1, value: 1.5, name: "broken" });
+    await raw.commit();
+  } finally {
+    await raw.close();
+  }
+  const truncated = await truncateFirstParquetFile(directory);
+  let error = "none";
+  let store: Awaited<ReturnType<typeof openTestStore>> | undefined;
+  try {
+    store = await openTestStore({
+      directory,
+      catalogName,
+      autoCommit: false,
+      compaction: { automatic: false },
+    });
+    await store.openTable(BASIC_TABLE, BASIC_SCHEMA);
+  } catch (error_) {
+    error = error_ instanceof Error ? `${error_.name}: ${error_.message}` : String(error_);
+  } finally {
+    await store?.close().catch(() => {});
+    await destroyIcebergStorage(directory, catalogName).catch(() => {});
+  }
+  return { truncated, error };
+}
+
 declare global {
   interface Window {
     icebergExperiment: {
@@ -9052,6 +9146,8 @@ declare global {
       restartBeforeFirstCommitRejectsMismatch: (
         directory: string,
       ) => Promise<Record<string, unknown>>;
+      partitionEvolutionBeforeFirstCommit: (directory: string) => Promise<Record<string, unknown>>;
+      corruptUnpublishedSegment: (directory: string) => Promise<Record<string, unknown>>;
       schemaRewriteFailure: (directory: string) => Promise<Record<string, unknown>>;
     };
   }
@@ -9128,6 +9224,8 @@ window.icebergExperiment = {
   encryptedRestartBeforeFirstCommit: encryptedRestartBeforeFirstCommitScenario,
   legacyPartitionColumnIdRestart: legacyPartitionColumnIdRestartScenario,
   restartBeforeFirstCommitRejectsMismatch: restartBeforeFirstCommitRejectsMismatchScenario,
+  partitionEvolutionBeforeFirstCommit: partitionEvolutionBeforeFirstCommitScenario,
+  corruptUnpublishedSegment: corruptUnpublishedSegmentScenario,
   schemaRewriteFailure: schemaRewriteFailureScenario,
 };
 

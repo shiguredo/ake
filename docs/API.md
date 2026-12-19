@@ -399,6 +399,7 @@ await store.commit();
 ```
 
 - 変更時に開いているセグメントを確定し、以降の行の追加は新しい spec で行う。既存のデータファイルは作成時の spec ID のまま残り、変更後のスナップショットでも読める。
+- 初回の `commit()` より前は partition spec を変更できない。カタログに履歴を保存する場所が無く、再起動後に古い spec ID のセグメントを復元できないためである。
 - 保存パスは spec 0 では従来の形 (`tables/<テーブル名>/p/<キー>/`) を保ち、spec 1 以降は `v<specId>_` の接頭辞を付ける (`tables/<テーブル名>/p/v1_s_YWJj/`)。
 - metadata.json の `partition-specs` は履歴全体になり、`default-spec-id` が現在の spec になる。manifest は spec ごとに分かれ、manifest list のエントリーにも spec ID と spec ごとの要約が入る。
 - 変更だけを行い、行を追加しない場合も、次の `commit()` で metadata.json を新しい spec の履歴に更新する。

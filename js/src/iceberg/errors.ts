@@ -5,6 +5,17 @@
 
 // oxlint-disable max-classes-per-file
 
+/** Iceberg v3 以外のメタデータを読んだときに、Rust が返すメッセージの先頭 */
+export const UNSUPPORTED_VERSION_PREFIX = "unsupported iceberg format version: expected=3, actual=";
+
+/** Iceberg v3 以外のメタデータを読んだ */
+export class UnsupportedFormatError extends Error {
+  constructor(actual: unknown) {
+    super(`${UNSUPPORTED_VERSION_PREFIX}${String(actual)}`);
+    this.name = "UnsupportedFormatError";
+  }
+}
+
 /** スナップショットを開いたまま、そのストアのコミットやコンパクションを呼んだ */
 export class SnapshotOpenError extends Error {
   constructor(operation: string) {
