@@ -84,11 +84,18 @@ Shredding した `typed_value` の葉は、対応する Parquet の型のカラ�
 
 Iceberg の manifest の統計には載せない。Iceberg の統計はカラムの field ID ごとであり、Shredding したフィールドは Iceberg のスキーマのカラムではないためである。
 
+### カタログへの記録と照合
+
+同じテーブルの Shredding の定義は変更できない。`openJsonTable()` は、再起動後も、カタログに記録した定義、または初回の公開前に残った未公開セグメントの Footer に記録された定義と、キー、型、並びを照合し、異なる指定を `SchemaMismatchError` で拒否する。エンジンはコンパクションでも入力ファイルの定義を照合し、一致しなければ元のファイルを残して書き直しを中断する。
+
+`metadata.json` の `properties` にある `ake.shredded-columns-v2` の値は、キーと型の組を `shredded` の順に並べた JSON 配列の文字列である。たとえば `[{"key":"a,b","type":"int64"}]` は、キーが `a,b` のフィールド 1 つを表す。Shredding しないテーブルには記録しない。
+
+旧形式の `ake.shredded-columns` には、キーをカンマで連結した文字列だけがある。この形式では同じ順序で連結した結果を照合する。型の変更や、`["a,b"]` と `["a", "b"]` の違いは判別できない。旧形式のテーブルを開いて追記、行の削除、コンパクション、スキーマの書き換えを公開すると、登録した構成を新形式で記録する。期限切れ処理や暗号鍵の移行では、元の形式を引き継ぐ。
+
 ### 制約
 
 - 配列と、オブジェクトの入れ子の Shredding は行わない
 - 時刻は Shredding しない。Ake は時刻を Variant の値として持たず、JSON の文字列や数値をそのまま Variant に入れる。仕様の `typed_value` は時刻を表す整数であり、Variant の値をそのまま切り出せない。Variant Encoding の仕様にある timestamp のプリミティブ型は、Ake の Variant の実装がまだ扱わない
-- 同じテーブルのファイルは、同じ Shredding の定義を持つ。定義を変えると Parquet のスキーマが変わるため、違う定義のファイルが混ざったテーブルのコンパクションは `SchemaMismatchError` で止まる。定義を変えるときは、既存のファイルを書き直す
 - Shredding したカラムだけを読む最適化は行わない
 
 ### DuckDB

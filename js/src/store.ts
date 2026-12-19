@@ -5,11 +5,11 @@ import { StoreEncryptionError } from "./encryption/errors.ts";
 import { JsonTable, jsonColumnsOf, jsonShreddedKeysOf } from "./json.ts";
 import type { JsonSchema } from "./json.ts";
 import {
-  WORKER_PROTOCOL_VERSION,
   fieldsExtend,
   missingDefaultsOf,
   tableDefinitionConflict,
   tableDefinitionOf,
+  WORKER_PROTOCOL_VERSION,
 } from "./messages.ts";
 import type { MaintenanceClock, ResultValue, WorkerRequest, WorkerResponse } from "./messages.ts";
 import {
@@ -756,12 +756,12 @@ export class Store {
   }
 
   /**
-   * テーブルを取得し、共有しているエンジンの既存の登録を広げたかどうかを返す
+   * テーブルを取得し、共有エンジンの登録を広げたかどうかと、拡張時の既定値を返す
    *
    * `table()` と同じ登録を行う。このタブの登録もカタログのレコードも無い初回の登録でも、
    * 別のタブが同じテーブルを旧スキーマで登録していれば、ワーカーはエンジンのスキーマを
-   * 広げ、旧スキーマの未公開セグメントを確定させる。高レベル API は、そのセグメントを
-   * commit 時に新しいスキーマで書き直すために、この結果を使う。
+   * 広げ、旧スキーマの未公開セグメントを確定させる。別のタブがすでに広げたときも、
+   * このタブが先に commit する場合は、その既定値で旧セグメントを書き直す必要がある。
    *
    * @internal 高レベル API の実装でだけ使う
    */
@@ -769,7 +769,11 @@ export class Store {
     name: string,
     schema: TableSchema,
     options: TableRegistrationOptions = {},
-  ): Promise<{ readonly table: Table<TableSchema>; readonly extended: boolean }> {
+  ): Promise<{
+    readonly table: Table<TableSchema>;
+    readonly extended: boolean;
+    readonly extensionDefaults: ColumnDefaults | undefined;
+  }> {
     this.#ensureOpen();
     validateName("table name", name);
     const fields = fieldsOf(schema);
@@ -788,7 +792,7 @@ export class Store {
       name,
       fields,
       ...(options.fieldIds === undefined ? {} : { fieldIds: options.fieldIds }),
-      defaults: wireDefaultsOf(fields, defaults),
+      defaults,
       partition: currentPartition,
       ...(options.partitions === undefined
         ? {}
@@ -809,7 +813,7 @@ export class Store {
       }
       if (existing.definition === definition) {
         if (!this.#staleTables.delete(name)) {
-          return { table: existing.table, extended: false };
+          return { table: existing.table, extended: false, extensionDefaults: undefined };
         }
         // カタログから取り込んだスキーマや spec に合わせ直したテーブルは、Table だけが
         // 古い定義のままである。呼び出し側が渡した既定値で作り直す
@@ -834,7 +838,7 @@ export class Store {
           table: refreshed,
         });
         this.#updateBatchRows();
-        return { table: refreshed, extended: false };
+        return { table: refreshed, extended: false, extensionDefaults: undefined };
       }
       // 末尾へのカラム追加は、ワーカーがエンジンのスキーマを広げる
       if (!fieldsExtend(existing.fields, fields)) {
@@ -856,7 +860,7 @@ export class Store {
       // スキーマを広げる。既定値の補完は、その後の commit の #rewriteUnpublishedSegments
       // (高レベル API) が行う
       existing.table.flush();
-      const { extended, fieldIds } = await this.#registerTable(request);
+      const { extended, extensionDefaults, fieldIds } = await this.#registerTable(request);
       const table = new Table<TableSchema>(
         name,
         fields,
@@ -879,13 +883,13 @@ export class Store {
       });
       this.#staleTables.delete(name);
       this.#updateBatchRows();
-      return { table, extended };
+      return { table, extended, extensionDefaults };
     }
-    const { extended, fieldIds } = await this.#registerTable(request);
+    const { extended, extensionDefaults, fieldIds } = await this.#registerTable(request);
     // 同じ定義で同時に登録を求めた呼び出しが先に解決した場合は、同じバッファを使う
     const registered = this.#tables.get(name);
     if (registered?.type === "table" && registered.definition === definition) {
-      return { table: registered.table, extended };
+      return { table: registered.table, extended, extensionDefaults };
     }
     const table = new Table<TableSchema>(
       name,
@@ -909,7 +913,7 @@ export class Store {
     });
     this.#staleTables.delete(name);
     this.#updateBatchRows();
-    return { table, extended };
+    return { table, extended, extensionDefaults };
   }
 
   /**
@@ -1072,6 +1076,28 @@ export class Store {
   }
 
   /**
+   * 共有ワーカーの登録種別と、別のタブがスキーマを広げたときの既定値を読む
+   *
+   * このタブがまだ登録していないテーブルでも、別のタブが同じ共有エンジンへ登録して
+   * いれば、その種別と既定値を返す。登録が無ければ両方 undefined である。登録も
+   * エンジンの変更も行わない。
+   *
+   * @internal 高レベル API の実装でだけ使う
+   */
+  async inspectTableRegistration(name: string): Promise<{
+    readonly tableType: "createTable" | "createJsonTable" | undefined;
+    readonly extensionDefaults: ColumnDefaults | undefined;
+  }> {
+    this.#ensureOpen();
+    validateName("table name", name);
+    const value = await this.#request({ type: "inspectTable", name });
+    if (value.kind !== "inspectedTable") {
+      throw new Error(`unexpected response: expected inspectedTable, actual=${value.kind}`);
+    }
+    return { tableType: value.tableType, extensionDefaults: value.extensionDefaults };
+  }
+
+  /**
    * JSON のテキストを行として取り込むテーブルを取得する
    *
    * JSON のテキスト 1 件が 1 行になる。テキストの全体が VARIANT のカラムに入り、
@@ -1172,7 +1198,7 @@ export class Store {
   /** ワーカーの登録が成功し、ストアもまだ有効なことを確認する */
   async #registerTable(
     request: Extract<RequestBody, { type: "createTable" | "createJsonTable" }>,
-  ): Promise<{ readonly extended: boolean; readonly fieldIds: TableFieldIds }> {
+  ): Promise<Extract<ResultValue, { kind: "registered" }>> {
     const result = await this.#request(request);
     if (result.kind !== "registered") {
       throw new Error(`unexpected response: expected registered, actual=${result.kind}`);

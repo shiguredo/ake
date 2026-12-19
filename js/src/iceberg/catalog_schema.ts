@@ -23,7 +23,9 @@ import type {
 } from "../schema.ts";
 import type { SegmentInfo } from "../store.ts";
 import type { CatalogRecord } from "./catalog.ts";
+import { UnsupportedFormatError } from "./encode.ts";
 import type { ResolvedIcebergField, ResolvedIcebergSchema } from "./encode.ts";
+import { SchemaMismatchError } from "./errors.ts";
 
 /** Iceberg のテーブルの種別 */
 export type TableKind = "scalar" | "json";
@@ -46,20 +48,84 @@ export type RegisteredTable =
       readonly partitions: PartitionHistory;
     };
 
-/**
- * JSON テーブルの shredding 構成を、metadata.json の properties に書く形にする
- *
- * この構成を変えると、既存ファイルと新しいファイルで `typed_value` の持ち方が変わる。
- * 再起動後に黙って変えられないよう、metadata に残して照合する。
- */
+// 旧形式では任意の JSON キーが値になり得る。値の先頭などではなく、プロパティ名で区別する。
+const SHREDDING = "ake.shredded-columns-v2";
+const LEGACY_SHREDDING = "ake.shredded-columns";
+const SHREDDING_PROPERTIES = [SHREDDING, LEGACY_SHREDDING] as const;
+
+/** エンジンが typed_value に書く順序で、キーと NULL 許容の記号を除いた型を記録する */
+function encodedShredding(
+  schema: JsonSchema,
+  property: (typeof SHREDDING_PROPERTIES)[number],
+): string | undefined {
+  const columns = jsonColumnsOf(schema);
+  const keys = jsonShreddedKeysOf(schema, columns);
+  if (keys.length === 0) {
+    return undefined;
+  }
+  if (property === LEGACY_SHREDDING) {
+    // 旧形式では型とキーの境界を復元できない。分割せず、元の順序で連結した結果を照合する。
+    return keys.join(",");
+  }
+  // jsonShreddedKeysOf でカラムの存在は検証済み。同じキーのカラムが複数ある場合は
+  // Rust の JsonMapping::with_shredding と同じく、最初のカラムの型を使う。
+  return JSON.stringify(
+    keys.map((key) => ({ key, type: columns.find((column) => column.key === key)?.type })),
+  );
+}
+
+/** 登録済みの構成を公開するときは、旧形式で開いたテーブルも新形式で書く */
 export function shreddingPropertiesOf(
   registered: RegisteredTable,
 ): Readonly<Record<string, string>> {
-  if (registered.kind !== "json") {
+  const value =
+    registered.kind === "json" ? encodedShredding(registered.schema, SHREDDING) : undefined;
+  return value === undefined ? {} : { [SHREDDING]: value };
+}
+
+/** 登録を必要としない保守処理では、記録されていない型を補わず元の形式を引き継ぐ */
+export function storedShreddingProperties(record: CatalogRecord): Readonly<Record<string, string>> {
+  const metadata = parseMetadataObject(record.metadataBytes);
+  if (metadata === undefined) {
+    throw new SchemaMismatchError(record.table);
+  }
+  const properties: unknown = Reflect.get(metadata, "properties");
+  if (properties === undefined) {
     return {};
   }
-  const keys = [...jsonShreddedKeysOf(registered.schema, jsonColumnsOf(registered.schema))];
-  return keys.length === 0 ? {} : { "ake.shredded-columns": keys.join(",") };
+  if (typeof properties !== "object" || properties === null || Array.isArray(properties)) {
+    throw new SchemaMismatchError(record.table);
+  }
+  for (const name of SHREDDING_PROPERTIES) {
+    const value: unknown = Reflect.get(properties, name);
+    if (value !== undefined) {
+      if (typeof value !== "string") {
+        throw new SchemaMismatchError(record.table);
+      }
+      return { [name]: value };
+    }
+  }
+  return {};
+}
+
+/** カタログと同じ形式で照合する。記録のない版は Shredding しない場合だけ開ける */
+export function ensureShreddingMatches(
+  record: CatalogRecord,
+  schema: JsonSchema,
+  additional?: Readonly<Record<string, string>>,
+): Readonly<Record<string, string>> {
+  const properties = storedShreddingProperties(record);
+  const name = properties[LEGACY_SHREDDING] === undefined ? SHREDDING : LEGACY_SHREDDING;
+  if (properties[name] !== encodedShredding(schema, name)) {
+    throw new SchemaMismatchError(record.table);
+  }
+  // 再出力時の追加プロパティにも、カタログの記録と食い違う指定を許さない。
+  for (const key of SHREDDING_PROPERTIES) {
+    if (additional?.[key] !== undefined && additional[key] !== properties[key]) {
+      throw new SchemaMismatchError(record.table);
+    }
+  }
+  return properties;
 }
 
 /**
@@ -89,30 +155,8 @@ export function deletedFilesOf(segments: readonly SegmentInfo[]): {
   };
 }
 
-/** metadata.json の properties から、Shredding したカラムの並びを返す */
-export function shreddedColumnsOf(metadataBytes: Uint8Array): readonly string[] | undefined {
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(new TextDecoder().decode(metadataBytes));
-  } catch {
-    return undefined;
-  }
-  if (typeof parsed !== "object" || parsed === null) {
-    return undefined;
-  }
-  const properties: unknown = Reflect.get(parsed, "properties");
-  if (typeof properties !== "object" || properties === null) {
-    return undefined;
-  }
-  const value: unknown = Reflect.get(properties, "ake.shredded-columns");
-  if (typeof value !== "string" || value === "") {
-    return undefined;
-  }
-  return value.split(",");
-}
-
 /** Iceberg の型を、スカラーと JSON の書き出しに使う型へ戻す */
-const ICEBERG_VALUE_TYPES = new Map<string, ResolvedIcebergField["type"]>([
+export const ICEBERG_VALUE_TYPES: ReadonlyMap<string, ResolvedIcebergField["type"]> = new Map([
   ["boolean", "boolean"],
   ["int", "int32"],
   ["long", "int64"],
@@ -214,18 +258,29 @@ export function defaultSpecIdOfMetadata(metadataBytes: Uint8Array): number | und
 }
 
 /** Iceberg v3 の metadata.json のみを読み取る */
-function parseMetadataObject(metadataBytes: Uint8Array): object | undefined {
+function parseMetadataObject(
+  metadataBytes: Uint8Array,
+  unsupportedVersion: "ignore" | "reject" = "ignore",
+): object | undefined {
   let parsed: unknown;
   try {
     parsed = JSON.parse(new TextDecoder().decode(metadataBytes));
   } catch {
     return undefined;
   }
-  return typeof parsed === "object" &&
-    parsed !== null &&
-    Reflect.get(parsed, "format-version") === 3
-    ? parsed
-    : undefined;
+  if (typeof parsed !== "object" || parsed === null) {
+    return undefined;
+  }
+  // Apache Iceberg Table Spec の Table Metadata Fields 節。現状は v3 のみを読み書きする。
+  // 他の版に対応する際は、Wasm 側の版の検査と合わせて見直す。
+  const version: unknown = Reflect.get(parsed, "format-version");
+  if (version === 3) {
+    return parsed;
+  }
+  if (version !== undefined && unsupportedVersion === "reject") {
+    throw new UnsupportedFormatError(version);
+  }
+  return undefined;
 }
 
 /** metadata.json の spec 1 つ分から、フィールドの並びを読む */
@@ -387,7 +442,11 @@ export function expectedPartitionSpec(
 export function resolvedSchemaOfMetadata(
   metadataBytes: Uint8Array,
 ): ResolvedIcebergSchema | undefined {
-  const parsed = parseMetadataObject(metadataBytes);
+  return resolvedSchemaOfObject(parseMetadataObject(metadataBytes));
+}
+
+/** 版を検査した metadata.json のオブジェクトから現在のスキーマを復元する */
+function resolvedSchemaOfObject(parsed: object | undefined): ResolvedIcebergSchema | undefined {
   if (parsed === undefined) {
     return undefined;
   }
@@ -512,7 +571,9 @@ function currentSchemaFieldsOfMetadata(parsed: object): readonly unknown[] | und
  * 無いため、判定には使わない。
  */
 export function tableKindOfMetadata(metadataBytes: Uint8Array): TableKind | undefined {
-  const schema = resolvedSchemaOfMetadata(metadataBytes);
+  // 登録時の種別判定は Wasm のスキーマ照合より先に行う。明示された版が未対応なら、
+  // スキーマの破損と区別して、照合まで進んだ場合と同じエラーを呼び出し元に伝える。
+  const schema = resolvedSchemaOfObject(parseMetadataObject(metadataBytes, "reject"));
   if (schema === undefined) {
     return undefined;
   }

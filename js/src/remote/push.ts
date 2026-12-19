@@ -5,7 +5,8 @@
 // namespace とテーブルを作り、2 回目以降は既存のテーブルを読み込んで commit する。
 //
 // 根拠: Apache Iceberg REST Catalog OpenAPI の updateTable と TableUpdate、
-// Apache Iceberg Table Spec の Snapshot と Manifest。仕様は将来変更される可能性がある。
+// Apache Iceberg Table Spec の「Snapshots」「Manifest Lists」節 (v3)。
+// これらの節には番号がなく、仕様は将来変更される可能性がある。
 
 // oxlint-disable import/max-dependencies -- リモートの公開 API と再試行を 1 か所で扱うため
 
@@ -24,19 +25,16 @@ import type { TableShape } from "./field_ids.ts";
 import { IcebergRestCatalogError } from "./iceberg_rest_catalog.ts";
 import type { IcebergRestCatalogClient } from "./iceberg_rest_catalog.ts";
 import type {
-  AddSnapshotUpdate,
-  CommitTableRequest,
+  CommitTableResponse,
   LoadTableResult,
   Snapshot as IcebergSnapshot,
-  TableRequirement,
   TableMetadata,
-  TableUpdate,
 } from "./iceberg_rest_types.ts";
 import { parseTableMetadataBytes } from "./iceberg_rest_types.ts";
-import { parseJson } from "./json.ts";
-import type { JsonObject, JsonValue } from "./json.ts";
 import { readManifestList } from "./manifest_list.ts";
-import { IndexedDbPushStateStore } from "./push_state.ts";
+import type { RemoteManifestListEntry } from "./manifest_list.ts";
+import { PushStateInitializationRequiredError } from "./push_errors.ts";
+import { IndexedDbPushStateStore, lastPushStatus, pendingCommitStatus } from "./push_state.ts";
 import type { CompletedPush, PendingPush, PushState } from "./push_state.ts";
 import type { S3ObjectClient } from "./s3.ts";
 import { uuidV7 } from "./uuid.ts";
@@ -68,6 +66,8 @@ export interface PushTableOptions {
   readonly target: RemotePushTarget;
   /** push 状態をカタログやストレージの接続先ごとに分けるためのキー */
   readonly stateScope?: string;
+  /** 接続先の正規化前の値で作った旧い状態キーのスコープ */
+  readonly legacyStateScopes?: readonly string[];
   /** カタログ競合時の再試行設定 */
   readonly conflictRetry?: ConflictRetryOptions;
 }
@@ -94,119 +94,17 @@ export interface PushTableResult {
   readonly remoteSnapshotId: bigint;
 }
 
-/** JSON の値がオブジェクトかどうかを返す */
-function isJsonObject(value: JsonValue | undefined): value is JsonObject {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-/** JSON のオブジェクトを取り出す。存在しなければ失敗する */
-function objectOf(value: JsonValue | undefined, path: string): JsonObject {
-  if (!isJsonObject(value)) {
-    throw new Error(`iceberg metadata is not an object: path=${path}`);
-  }
-  return value;
-}
-
-/** JSON の整数を bigint にする。安全な整数と bigint だけを受け付ける */
-function bigintOf(value: JsonValue | undefined, path: string): bigint {
-  if (typeof value === "bigint") {
-    return value;
-  }
-  if (typeof value === "number" && Number.isSafeInteger(value)) {
-    return BigInt(value);
-  }
-  throw new Error(`iceberg metadata has no integer: path=${path}`);
-}
-
-/** JSON の整数を number にする */
-function numberValueOf(value: JsonValue | undefined, path: string): number {
-  if (typeof value === "number" && Number.isSafeInteger(value)) {
-    return value;
-  }
-  throw new Error(`iceberg metadata has no integer: path=${path}`);
-}
-
-/** JSON の文字列を取り出す */
-function stringValueOf(value: JsonValue | undefined, path: string): string {
-  if (typeof value === "string") {
-    return value;
-  }
-  throw new Error(`iceberg metadata has no string: path=${path}`);
-}
-
-/** JSON の値が配列かどうかを返す */
-function isJsonArray(value: JsonValue | undefined): value is readonly JsonValue[] {
-  return Array.isArray(value);
-}
-
-/** JSON の配列を取り出す */
-function arrayOf(value: JsonValue | undefined, path: string): readonly JsonValue[] {
-  if (!isJsonArray(value)) {
-    throw new TypeError(`iceberg metadata has no array: path=${path}`);
-  }
-  return value;
-}
-
-/** JSON の任意の整数を bigint にする */
-function optionalBigintOf(value: JsonValue | undefined, path: string): bigint | undefined {
-  if (value === undefined || value === null) {
-    return undefined;
-  }
-  return bigintOf(value, path);
-}
-
-/** スナップショットの summary を読む */
-function summaryOf(value: JsonValue | undefined, path: string): Readonly<Record<string, string>> {
-  const object = objectOf(value, path);
-  const summary: Record<string, string> = {};
-  for (const [name, entry] of Object.entries(object)) {
-    summary[name] = stringValueOf(entry, `${path}.${name}`);
-  }
-  return summary;
-}
-
-/** 生成した metadata の現在のスナップショットを、REST の型に変換する */
-function snapshotOfMetadata(metadataBytes: Uint8Array): IcebergSnapshot {
-  const root = objectOf(parseJson(new TextDecoder().decode(metadataBytes)), "metadata");
-  const currentSnapshotId = bigintOf(root["current-snapshot-id"], "metadata.current-snapshot-id");
-  const snapshots = arrayOf(root["snapshots"], "metadata.snapshots");
-  let snapshot: JsonObject | undefined;
-  for (const entry of snapshots) {
-    if (
-      isJsonObject(entry) &&
-      bigintOf(entry["snapshot-id"], "metadata.snapshots.snapshot-id") === currentSnapshotId
-    ) {
-      snapshot = entry;
-      break;
-    }
-  }
+/** 追記元または生成した metadata から現在のスナップショットを選ぶ */
+function currentSnapshotOf(metadata: TableMetadata): IcebergSnapshot {
+  const snapshot = metadata.snapshots.find(
+    (entry) => entry.snapshotId === metadata.currentSnapshotId,
+  );
   if (snapshot === undefined) {
     throw new Error(
-      `iceberg metadata has no current snapshot: snapshot-id=${currentSnapshotId.toString()}`,
+      `iceberg current snapshot is missing: table=${metadata.tableUuid}, expected=${String(metadata.currentSnapshotId)}, actual=absent`,
     );
   }
-  const parentSnapshotId = optionalBigintOf(
-    snapshot["parent-snapshot-id"],
-    "metadata.snapshots.parent-snapshot-id",
-  );
-  const schemaIdValue = snapshot["schema-id"];
-  const schemaId =
-    schemaIdValue === undefined
-      ? undefined
-      : numberValueOf(schemaIdValue, "metadata.snapshots.schema-id");
-  const firstRowId = optionalBigintOf(snapshot["first-row-id"], "metadata.snapshots.first-row-id");
-  const addedRows = optionalBigintOf(snapshot["added-rows"], "metadata.snapshots.added-rows");
-  return {
-    snapshotId: currentSnapshotId,
-    sequenceNumber: bigintOf(snapshot["sequence-number"], "metadata.snapshots.sequence-number"),
-    timestampMs: bigintOf(snapshot["timestamp-ms"], "metadata.snapshots.timestamp-ms"),
-    manifestList: stringValueOf(snapshot["manifest-list"], "metadata.snapshots.manifest-list"),
-    summary: summaryOf(snapshot["summary"], "metadata.snapshots.summary"),
-    ...(parentSnapshotId === undefined ? {} : { parentSnapshotId }),
-    ...(schemaId === undefined ? {} : { schemaId }),
-    ...(firstRowId === undefined ? {} : { firstRowId }),
-    ...(addedRows === undefined ? {} : { addedRows }),
-  };
+  return snapshot;
 }
 
 /** ローカルのテーブルのストアのディレクトリを返す */
@@ -225,28 +123,29 @@ function localDirectoryOf(record: CatalogRecord): string {
 
 /** リモートへ作るテーブルのプロパティを、ローカルの metadata から取り出す */
 function propertiesOf(metadata: TableMetadata): Readonly<Record<string, string>> {
-  const properties: Record<string, string> = {};
-  for (const [name, value] of Object.entries(metadata.properties)) {
-    // 名前の対応表はローカルのフィールド ID を参照するため、リモートへは渡さない
-    if (name !== "schema.name-mapping.default") {
-      properties[name] = value;
-    }
-  }
-  return properties;
+  // 名前の対応表はローカルのフィールド ID を参照するため、リモートへは渡さない
+  return Object.fromEntries(
+    Object.entries(metadata.properties).filter(([key]) => key !== "schema.name-mapping.default"),
+  );
 }
 
 /** カタログへの接続前に、テーブル作成と増分管理に使うルートをそろえる */
-export function normalizePushStorePath(storePath?: string): string | undefined {
+export function normalizePushStorePath(
+  storePath?: string,
+  method = "Store.push",
+): string | undefined {
   if (storePath === undefined) {
     return undefined;
   }
   if (typeof storePath !== "string") {
-    throw new TypeError(`Store.push.storePath must be a string: actual=${typeof storePath}`);
+    throw new TypeError(`${method}.storePath must be a string: actual=${typeof storePath}`);
   }
   // 空の指定を省略とみなすと、意図せずカタログが選んだ場所にテーブルを作ってしまう
   const normalized = storePath.replace(/\/+$/u, "");
   if (normalized === "") {
-    throw new TypeError("Store.push.storePath must not be empty after removing trailing slashes");
+    throw new TypeError(
+      `${method}.storePath after trimming slashes: expected=non-empty path, actual=empty`,
+    );
   }
   return normalized;
 }
@@ -268,9 +167,12 @@ async function loadOrCreateTable(
     }
     if (state !== undefined) {
       // 前回の宛先を見失っても、同名のテーブルを新設して差分だけを送ってはいけない。
-      throw new Error(`previously bound remote table is missing: table=${options.target.table}`, {
-        cause: error,
-      });
+      throw new PushStateInitializationRequiredError(
+        `previously bound remote table is missing: table=${options.target.table}, expected=${state.binding.remoteTableUuid}, actual=not found`,
+        {
+          cause: error,
+        },
+      );
     }
   }
   if (!(await catalog.namespaceExists(namespace))) {
@@ -304,49 +206,62 @@ async function uploadTable(table: IcebergTableData, storage: S3ObjectClient): Pr
   await storage.put(table.manifestListPath, table.manifestListBytes);
 }
 
-/** 生成したリモート用の metadata を、REST の update にする */
-function updatesOf(
-  snapshot: IcebergSnapshot,
-  remoteMetadata: TableMetadata,
-): readonly TableUpdate[] {
-  const withParent: IcebergSnapshot = {
-    ...snapshot,
-    ...(remoteMetadata.currentSnapshotId === null
-      ? {}
-      : { parentSnapshotId: remoteMetadata.currentSnapshotId }),
-  };
-  const addSnapshot: AddSnapshotUpdate = { action: "add-snapshot", snapshot: withParent };
-  return [
-    addSnapshot,
-    {
-      action: "set-snapshot-ref",
-      refName: "main",
-      snapshotId: withParent.snapshotId,
-      type: "branch",
+/**
+ * 差分ファイルだけを渡したビルダーの総計に、引き継いだファイルを加える。
+ *
+ * Iceberg Table Spec「Manifest Lists」節の added と existing は互いに重複せず、
+ * deleted は既に除かれている。親の summary に集計がなくても行数とファイル数を
+ * 復元できる。データファイルのバイト数は manifest の長さからは分からない。
+ */
+export function appendSnapshot(
+  added: IcebergSnapshot,
+  parent: IcebergSnapshot,
+  manifests: readonly RemoteManifestListEntry[],
+): IcebergSnapshot {
+  const summary = { ...added.summary };
+  const addedRecords = summary["added-records"];
+  const addedFiles = summary["added-data-files"];
+  const addedBytes = summary["added-files-size"];
+  if (addedRecords === undefined || addedFiles === undefined || addedBytes === undefined) {
+    throw new Error(
+      `incomplete append summary: expected=added-records,added-data-files,added-files-size, actual=${Object.keys(summary).join(",")}`,
+    );
+  }
+  let records = BigInt(addedRecords);
+  let files = BigInt(addedFiles);
+  for (const manifest of manifests) {
+    records += BigInt(manifest.addedRows) + BigInt(manifest.existingRows);
+    files += BigInt(manifest.addedDataFiles) + BigInt(manifest.existingDataFiles);
+  }
+  const previousBytes = parent.summary["total-files-size"];
+  if (previousBytes !== undefined && /^\d+$/u.test(previousBytes)) {
+    summary["total-files-size"] = (BigInt(previousBytes) + BigInt(addedBytes)).toString();
+  } else {
+    delete summary["total-files-size"];
+  }
+  return {
+    ...added,
+    parentSnapshotId: parent.snapshotId,
+    summary: {
+      ...summary,
+      "total-records": records.toString(),
+      "total-data-files": files.toString(),
     },
-  ];
+  };
 }
 
 /**
- * リモートの現在のスナップショットが参照する manifest を、引き継ぎ用の JSON にする
+ * リモートの現在のスナップショットが参照する manifest を取得する
  *
  * リモートにデータが無い場合は空の配列を返す。削除 manifest を引き継ぐと
  * 削除ベクターまで正しく扱う必要があるため、現時点では明示的に拒否する。
  */
 async function remoteManifestEntriesOf(
   options: PushTableOptions,
-  remoteMetadata: TableMetadata,
-): Promise<string> {
-  if (remoteMetadata.currentSnapshotId === null) {
-    return "[]";
-  }
-  const current = remoteMetadata.snapshots.find(
-    (snapshot) => snapshot.snapshotId === remoteMetadata.currentSnapshotId,
-  );
+  current: IcebergSnapshot | undefined,
+): Promise<readonly RemoteManifestListEntry[]> {
   if (current === undefined) {
-    throw new Error(
-      `remote current snapshot is missing from metadata: table=${options.target.table}, snapshot-id=${remoteMetadata.currentSnapshotId.toString()}`,
-    );
+    return [];
   }
   if (!current.manifestList.startsWith("s3://")) {
     throw new Error(
@@ -365,7 +280,7 @@ async function remoteManifestEntriesOf(
       `remote table has deletion manifests, which push does not support: table=${options.target.table}`,
     );
   }
-  return JSON.stringify(entries);
+  return entries;
 }
 
 /** ローカルの現在のスナップショットに含まれるデータファイルの相対パスを返す */
@@ -391,10 +306,57 @@ function snapshotOfFiles(options: PushTableOptions, filePaths: readonly string[]
   };
 }
 
+/** push 状態のキーを決める対象の指定 */
+interface PushStateTarget {
+  readonly namespace: readonly string[];
+  readonly table: string;
+  readonly storePath?: string;
+}
+
 /** push 先を識別する状態のキーを返す */
-function pushStateIdOf(directory: string, target: RemotePushTarget, stateScope: string): string {
+function pushStateIdOf(directory: string, target: PushStateTarget, stateScope: string): string {
   // 配列内の undefined は JSON の null になり、明示したルートの文字列と区別できる
   return JSON.stringify([directory, stateScope, target.storePath, target.namespace, target.table]);
+}
+
+/**
+ * 宛先の push 状態を削除する
+ *
+ * 次の push は初回として扱われ、すべてのファイルを送る。ローカルのデータには触れず、
+ * リモートにも通信しない。push と同じ Web Lock を取るため、同じ宛先の実行中の push とは
+ * 直列になる。
+ */
+export async function clearPushState(
+  directory: string,
+  target: PushStateTarget,
+  stateScope: string,
+  legacyStateScopes: readonly string[] = [],
+): Promise<void> {
+  const stateIds = new Set([
+    pushStateIdOf(directory, target, stateScope),
+    ...legacyStateScopes.map((scope) => pushStateIdOf(directory, target, scope)),
+  ]);
+  const stateIdList = [...stateIds];
+  const [first] = stateIdList;
+  if (first === undefined) {
+    return;
+  }
+  await navigator.locks.request(`ake:remote-push:${first}`, async () => {
+    for (const stateId of stateIdList) {
+      await defaultPushStateStore.delete(stateId);
+    }
+  });
+}
+
+/** 保存している完了状態から、公開する push の結果だけを取り出す */
+function pushResultOf(completed: CompletedPush): PushTableResult {
+  return {
+    created: completed.created,
+    localSnapshotId: completed.localSnapshotId,
+    tableUuid: completed.tableUuid,
+    location: completed.location,
+    remoteSnapshotId: completed.remoteSnapshotId,
+  };
 }
 
 /** 競合時の再試行設定を既定値で補う */
@@ -426,7 +388,39 @@ function delay(milliseconds: number): Promise<void> {
   return promise;
 }
 
-/** 初送と再送で同じ経路を使い、応答を確認するまでは pending を残す */
+/** 応答の現在の ID だけでは、送った manifest と同じ追記だと確定できない */
+export function assertCommitResponse(metadata: TableMetadata, pending: IcebergSnapshot): void {
+  if (metadata.currentSnapshotId !== pending.snapshotId) {
+    throw new Error(
+      `remote commit returned a different snapshot: expected=${pending.snapshotId}, actual=${String(metadata.currentSnapshotId)}`,
+    );
+  }
+  // 現在の ID が一致する場合、履歴に同じ追記が 1 件だけあれば成功し、それ以外は例外になる。
+  pendingCommitStatus(metadata, pending);
+}
+
+/** カタログが要求そのものを拒否したと確定できるエラーかを返す */
+export function isDefinitiveCommitRejection(error: unknown): boolean {
+  // 4xx のうち、408 のタイムアウト、409 の競合、425 の再試行、429 の流量制限は、
+  // 送信の成否が確定していない。それ以外の 4xx は要求自体が拒否されたとみなす。
+  // 5xx とネットワークの失敗でも成否は確定しない。
+  if (!(error instanceof IcebergRestCatalogError)) {
+    return false;
+  }
+  if (error.status < 400 || error.status >= 500) {
+    return false;
+  }
+  return (
+    error.status !== 408 && error.status !== 409 && error.status !== 425 && error.status !== 429
+  );
+}
+
+/**
+ * 初送と再送で同じ経路を使う
+ *
+ * 応答を確認するまでは pending を残す。ただし、カタログが要求自体を拒否したと確定できる
+ * 場合は、同じ要求を再送しても成功しないため pending だけを外す。
+ */
 async function commitPendingPush(
   target: RemotePushTarget,
   local: TableShape,
@@ -436,8 +430,10 @@ async function commitPendingPush(
   alreadyCommitted: boolean,
 ): Promise<CompletedPush> {
   if (!alreadyCommitted) {
+    let committed: CommitTableResponse;
     try {
-      const committed = await target.catalog.updateTable(
+      // 再送に対する 409 は初送が失敗した証拠ではない。次の読み込みまで pending を残す。
+      committed = await target.catalog.updateTable(
         target.namespace,
         target.table,
         pending.request,
@@ -445,18 +441,16 @@ async function commitPendingPush(
           idempotencyKey: pending.idempotencyKey,
         },
       );
-      // commit で別のテーブルや列の情報が返っても、保存済みの対応は上書きしない。
-      remoteBindingOf(local, tableShapeOf(committed.metadata), state.binding);
-      if (committed.metadata.currentSnapshotId !== pending.remoteSnapshotId) {
-        throw new Error(`remote commit returned a different snapshot: table=${target.table}`);
-      }
     } catch (error) {
-      if (error instanceof IcebergRestCatalogError && error.status >= 400 && error.status < 500) {
-        // 確定した 4xx の後は新しいキーを使う。競合した初回の push でも対応表は残す。
+      // 408/409/425/429 を除く 4xx は、要求そのものがカタログに拒否されたと確定できる。
+      // 同じ要求を再送し続けても永久に失敗するため、pending だけを外して保存する。
+      if (isDefinitiveCommitRejection(error)) {
         await defaultPushStateStore.put(stateId, state);
       }
       throw error;
     }
+    remoteBindingOf(local, tableShapeOf(committed.metadata), state.binding);
+    assertCommitResponse(committed.metadata, pending.request.updates[0].snapshot);
   }
   const completed: CompletedPush = {
     created: pending.created,
@@ -481,6 +475,18 @@ async function pushTableAttempt(
 ): Promise<PushTableResult> {
   // 同じ snapshot の再 push と pending の解決でも、差分の有無を判定する前に必ず照合する。
   const saved = await defaultPushStateStore.get(stateId);
+  // 接続先の URL を正規化する前の状態が残っていれば、初回として再送せず初期化を求める
+  const legacyStateIds = (options.legacyStateScopes ?? [])
+    .map((scope) => pushStateIdOf(localDirectoryOf(record), options.target, scope))
+    .filter((legacyId) => legacyId !== stateId);
+  for (const legacyStateId of legacyStateIds) {
+    const legacyState = await defaultPushStateStore.get(legacyStateId);
+    if (legacyState !== undefined) {
+      throw new PushStateInitializationRequiredError(
+        `push state uses an old destination key: expected=${stateId}, actual=${legacyStateId}`,
+      );
+    }
+  }
   const local = tableShapeOf(localMetadata);
   const loaded = await loadOrCreateTable(options, localMetadata, local, saved);
   if (loaded.created) {
@@ -499,22 +505,36 @@ async function pushTableAttempt(
     await defaultPushStateStore.put(stateId, { ...saved, ...state });
   }
   if (saved?.pending !== undefined) {
-    const completed = await commitPendingPush(
-      options.target,
-      local,
-      stateId,
-      state,
-      saved.pending,
-      remoteMetadata.currentSnapshotId === saved.pending.remoteSnapshotId,
-    );
-    if (completed.localSnapshotId === localSnapshotId) {
-      return completed;
+    const status = pendingCommitStatus(remoteMetadata, saved.pending.request.updates[0].snapshot);
+    if (status !== "conflict") {
+      const completed = await commitPendingPush(
+        options.target,
+        local,
+        stateId,
+        state,
+        saved.pending,
+        status === "committed",
+      );
+      if (completed.localSnapshotId === localSnapshotId) {
+        return pushResultOf(completed);
+      }
+      // 保留していた commit の後にもローカルの更新がある。確定後の metadata で差分を計算する。
+      return pushTableAttempt(options, localMetadata, localSnapshotId, record, stateId, attempt);
     }
-    // 保留していた commit の後にもローカルの更新がある。確定後の metadata で差分を計算する。
-    return pushTableAttempt(options, localMetadata, localSnapshotId, record, stateId, attempt);
+    // 未反映を確認できた。このときだけ元の対応表と最終成功分を残し、要求を作り直す。
+    await defaultPushStateStore.put(stateId, state);
+  }
+  if (state.last !== undefined) {
+    const lastStatus = lastPushStatus(remoteMetadata, state.last.remoteSnapshotId);
+    if (lastStatus === "removed") {
+      // 前回送った行が main から外れている。差分だけを送ると、欠落したまま成功する。
+      throw new PushStateInitializationRequiredError(
+        `remote main no longer contains the last pushed snapshot: table=${options.target.table}, expected=${state.last.remoteSnapshotId}, actual=${String(remoteMetadata.currentSnapshotId)}`,
+      );
+    }
   }
   if (state.last?.localSnapshotId === localSnapshotId) {
-    return state.last;
+    return pushResultOf(state.last);
   }
   const currentFiles = localFilesOf(record);
   let newFiles = currentFiles;
@@ -523,19 +543,23 @@ async function pushTableAttempt(
     const currentFileSet = new Set(currentFiles);
     const removedFiles = [...previousFiles].filter((path) => !currentFileSet.has(path));
     if (removedFiles.length > 0) {
-      throw new Error(
+      throw new PushStateInitializationRequiredError(
         `local table files were replaced since the last push: table=${options.table}, files=${removedFiles.join(",")}`,
       );
     }
     newFiles = currentFiles.filter((path) => !previousFiles.has(path));
     if (newFiles.length === 0) {
-      return state.last;
+      // 期限切れ処理が履歴だけを進めると、ファイルが同じでもローカルの snapshot だけが
+      // 変わる。送信済みのファイルは変わらないため、前回の結果を返す
+      return pushResultOf(state.last);
     }
   }
   if (newFiles.length === 0) {
     throw new Error(`local table has no data files to push: table=${options.table}`);
   }
-  const remoteManifests = await remoteManifestEntriesOf(options, remoteMetadata);
+  const parent =
+    remoteMetadata.currentSnapshotId === null ? undefined : currentSnapshotOf(remoteMetadata);
+  const remoteManifests = await remoteManifestEntriesOf(options, parent);
   const remoteLocation = remoteMetadata.location.replace(/\/+$/u, "");
   const writerStorePath = `${remoteLocation}/writers/${state.writerId}`;
   const nextSequence = remoteMetadata.lastSequenceNumber + 1n;
@@ -557,26 +581,35 @@ async function pushTableAttempt(
     version: Number(nextSequence),
     nextRowId: remoteMetadata.nextRowId,
     properties: propertiesOf(localMetadata),
-    previousManifests: remoteManifests,
+    previousManifests: JSON.stringify(remoteManifests),
     tableUuid: remoteMetadata.tableUuid,
   });
   const generatedMetadata = parseTableMetadataBytes(table.metadataBytes);
   assertSameTableShape(remote, tableShapeOf(generatedMetadata));
-  const snapshot = snapshotOfMetadata(table.metadataBytes);
+  const added = currentSnapshotOf(generatedMetadata);
+  const snapshot = parent === undefined ? added : appendSnapshot(added, parent, remoteManifests);
   if (snapshot.schemaId !== remoteMetadata.currentSchemaId) {
     throw new Error(
       `remote snapshot schema differs from the table: expected=${remoteMetadata.currentSchemaId}, actual=${String(snapshot.schemaId)}`,
     );
   }
   await uploadTable(table, options.target.storage);
-  const request: CommitTableRequest = {
+  const request: PendingPush["request"] = {
     requirements: [
       { type: "assert-table-uuid", uuid: remoteMetadata.tableUuid },
       { type: "assert-ref-snapshot-id", ref: "main", snapshotId: remoteMetadata.currentSnapshotId },
       { type: "assert-current-schema-id", currentSchemaId: remoteMetadata.currentSchemaId },
       { type: "assert-default-spec-id", defaultSpecId: remoteMetadata.defaultSpecId },
-    ] satisfies readonly TableRequirement[],
-    updates: updatesOf(snapshot, remoteMetadata),
+    ],
+    updates: [
+      { action: "add-snapshot", snapshot },
+      {
+        action: "set-snapshot-ref",
+        refName: "main",
+        snapshotId: snapshot.snapshotId,
+        type: "branch",
+      },
+    ],
   };
   const pendingPush: PendingPush = {
     created: loaded.created,
@@ -589,15 +622,18 @@ async function pushTableAttempt(
     location: remoteMetadata.location,
   };
   await defaultPushStateStore.put(stateId, { ...state, pending: pendingPush });
-  return commitPendingPush(options.target, local, stateId, state, pendingPush, false);
+  return pushResultOf(
+    await commitPendingPush(options.target, local, stateId, state, pendingPush, false),
+  );
 }
 
 /**
  * 1 回分の push を行う
  *
- * カタログの競合時は、最新のリモートの状態を読み込み直して新しい
- * Idempotency-Key で再試行する。競合以外の失敗では再試行せず、保留中の
- * commit を残して呼び出し側の再試行に任せる。
+ * カタログの競合時は、リモートの状態を読み直す。別の commit が先に反映された
+ * ことを確認できた場合にだけ新しい Idempotency-Key を発行する。要求自体が拒否された
+ * 場合は保留中の commit を外してエラーを返す。それ以外の失敗では、保留中の commit を
+ * 残して呼び出し側の再試行に任せる。
  */
 export async function pushTable(options: PushTableOptions): Promise<PushTableResult> {
   const record = options.snapshot.records.get(options.table);

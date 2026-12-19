@@ -3,7 +3,8 @@
 //! 読み戻すのは、このモジュールが書き出す形のメタデータだけである。このモジュールが
 //! 書かないフィールドを持つメタデータは、対応していないものとして拒否する。意味の分からない
 //! フィールドを読み飛ばすと、書き直したときにその情報を黙って失うためである。
-//! ただし統計情報 (Statistics) は、書き戻さずに読むだけなので、未知のフィールドを読み飛ばす。
+//! ただし統計情報 (Statistics) は未知のフィールドを読み飛ばす。行リネージを外して Footer を
+//! 再生成する際は、このモジュールが書く統計情報だけを引き継ぐ。
 //!
 //! 根拠: Apache Parquet Format の `parquet.thrift`。
 //! コメント中の構造体名・フィールド名・フィールド番号・enum の値はこの定義に従う。
@@ -692,6 +693,8 @@ pub(crate) struct ChunkInfo {
     pub(crate) dictionary_page_offset: Option<u64>,
     /// 最初の Data Page のページヘッダーが始まる、ファイル内での絶対オフセット。
     pub(crate) data_page_offset: u64,
+    /// ページヘッダーと圧縮前のページ本体を合わせたバイト数。Footer の再生成に使う。
+    pub(crate) uncompressed_size: u64,
     /// すべてのページの、ページヘッダーと圧縮後のページ本体を合わせたバイト数。
     pub(crate) compressed_size: u64,
     /// 値の数 (NULL を含む)。
@@ -805,6 +808,7 @@ struct RawChunk {
     path: Vec<String>,
     codec: i32,
     num_values: i64,
+    uncompressed_size: i64,
     compressed_size: i64,
     data_page_offset: i64,
     dictionary_page_offset: Option<i64>,
@@ -1268,6 +1272,7 @@ fn read_column_metadata(reader: &mut ThriftReader<'_>) -> Result<RawChunk, Error
     let mut path = None;
     let mut codec = None;
     let mut num_values = None;
+    let mut uncompressed_size = None;
     let mut compressed_size = None;
     let mut data_page_offset = None;
     let mut dictionary_page_offset = None;
@@ -1300,10 +1305,8 @@ fn read_column_metadata(reader: &mut ThriftReader<'_>) -> Result<RawChunk, Error
             4 => codec = Some(reader.i32(field_type)?),
             // 5: required i64 num_values
             5 => num_values = Some(reader.i64(field_type)?),
-            // 6: required i64 total_uncompressed_size (ページヘッダーから分かるため、使わない)
-            6 => {
-                reader.i64(field_type)?;
-            }
+            // 6: required i64 total_uncompressed_size
+            6 => uncompressed_size = Some(reader.i64(field_type)?),
             // 7: required i64 total_compressed_size
             7 => compressed_size = Some(reader.i64(field_type)?),
             // 9: required i64 data_page_offset
@@ -1326,6 +1329,7 @@ fn read_column_metadata(reader: &mut ThriftReader<'_>) -> Result<RawChunk, Error
         path: path.ok_or_else(missing)?,
         codec: codec.ok_or_else(missing)?,
         num_values: num_values.ok_or_else(missing)?,
+        uncompressed_size: uncompressed_size.ok_or_else(missing)?,
         compressed_size: compressed_size.ok_or_else(missing)?,
         data_page_offset: data_page_offset.ok_or_else(missing)?,
         dictionary_page_offset,
@@ -1540,6 +1544,7 @@ fn check_row_group(leaves: &[Leaf], raw: &RawRowGroup) -> Result<RowGroupInfo, E
             compression,
             dictionary_page_offset: chunk.dictionary_page_offset.map(to_u64).transpose()?,
             data_page_offset: to_u64(chunk.data_page_offset)?,
+            uncompressed_size: to_u64(chunk.uncompressed_size)?,
             compressed_size: to_u64(chunk.compressed_size)?,
             num_values,
             statistics: chunk.statistics.clone(),
@@ -1638,11 +1643,12 @@ fn read_file_metadata_with_ids(
 ///
 /// Footer 全体を生成し直すと、統計情報の未知のフィールドや `created_by` が失われる。
 /// `SchemaElement.field_id` の可変長整数だけを書き換え、残りは元のバイト列を使う。
+/// 戻り値の第 2 要素は、行リネージの予約列を含むかどうかである。
 pub(crate) fn rewrite_field_ids(
     metadata: &[u8],
     from_ids: &[i32],
     to_ids: &[i32],
-) -> Result<Vec<u8>, Error> {
+) -> Result<(Vec<u8>, bool), Error> {
     if from_ids.len() != to_ids.len() {
         return Err(invalid("field id mapping lengths differ"));
     }
@@ -1693,7 +1699,7 @@ pub(crate) fn rewrite_field_ids(
         start = range.end;
     }
     out.extend_from_slice(&metadata[start..]);
-    Ok(out)
+    Ok((out, info.schema.fields().iter().any(row_lineage::is_field)))
 }
 
 /// `bytes` の先頭にあるページヘッダー (`PageHeader`) を読む。

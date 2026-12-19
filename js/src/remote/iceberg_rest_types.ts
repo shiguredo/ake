@@ -6,7 +6,8 @@
 // クライアントの利用側に残す。JSON の整数は 64 bit を失わない表現で扱う。
 //
 // 根拠: Apache Iceberg REST Catalog OpenAPI 仕様の Config、Namespaces、Tables、
-// TableMetadata、CommitTable の定義。仕様は将来変更される可能性がある。
+// TableMetadata、CommitTable の定義と Apache Iceberg Table Spec の
+// 「Table Metadata」「Row Lineage」節 (v3)。節番号はなく、仕様は将来変更される可能性がある。
 
 import { parseJson } from "./json.ts";
 import type { JsonObject, JsonValue } from "./json.ts";
@@ -299,16 +300,94 @@ function isJsonArray(value: JsonValue | undefined): value is readonly JsonValue[
   return Array.isArray(value);
 }
 
-/** 応答が想定の形でないことを表す例外を作る */
-function protocolError(path: string, expected: string): IcebergRestProtocolError {
-  return new IcebergRestProtocolError(`${path} must be ${expected}`);
+/** 設定には認証情報も含まれるため、文字列やオブジェクトの内容を診断に出さない */
+function protocolError(
+  path: string,
+  expected: string,
+  value: JsonValue | undefined,
+): IcebergRestProtocolError {
+  let actual: string;
+  if (typeof value === "string") {
+    actual = "invalid string";
+  } else if (value === undefined) {
+    actual = "missing";
+  } else if (isJsonArray(value)) {
+    actual = "array";
+  } else if (isJsonObject(value)) {
+    actual = "object";
+  } else {
+    actual = String(value);
+  }
+  return new IcebergRestProtocolError(`${path}: expected=${expected}, actual=${actual}`);
+}
+
+/**
+ * カタログの設定やストレージの認証情報の診断を作る
+ *
+ * 設定値には認証情報が含まれるため、値そのものや文字列の内容は出さず、型の名前だけを示す。
+ */
+function configProtocolError(
+  path: string,
+  expected: string,
+  value: JsonValue | undefined,
+): IcebergRestProtocolError {
+  let actual: string;
+  if (value === undefined) {
+    actual = "missing";
+  } else if (value === null) {
+    actual = "null";
+  } else if (isJsonArray(value)) {
+    actual = "array";
+  } else if (isJsonObject(value)) {
+    actual = "object";
+  } else {
+    actual = `invalid ${typeof value}`;
+  }
+  return new IcebergRestProtocolError(`${path}: expected=${expected}, actual=${actual}`);
+}
+
+/** 設定のオブジェクトを確かめる。値は診断に出さず、型の名前だけを示す */
+function requireConfigObject(value: JsonValue | undefined, path: string): JsonObject {
+  if (!isJsonObject(value)) {
+    throw configProtocolError(path, "an object", value);
+  }
+  return value;
+}
+
+/** 設定の配列を確かめる。値は診断に出さず、型の名前だけを示す */
+function requireConfigArray(value: JsonValue | undefined, path: string): readonly JsonValue[] {
+  if (!isJsonArray(value)) {
+    throw configProtocolError(path, "an array", value);
+  }
+  return value;
+}
+
+/** 設定の文字列を確かめる。内容は診断に出さず、型の名前だけを示す */
+function requireConfigString(value: JsonValue | undefined, path: string): string {
+  if (typeof value !== "string") {
+    throw configProtocolError(path, "a string", value);
+  }
+  return value;
+}
+
+/** 設定の文字列の対応表を読む。メンバーの値も診断に出さない */
+function parseConfigStringMap(
+  value: JsonValue | undefined,
+  path: string,
+): Readonly<Record<string, string>> {
+  const object = requireConfigObject(value, path);
+  const entries: [string, string][] = [];
+  for (const [key, member] of Object.entries(object)) {
+    entries.push([key, requireConfigString(member, `${path}.${key}`)]);
+  }
+  return Object.fromEntries(entries);
 }
 
 /** フィールドを取り出す。存在しなければ失敗する */
 function requireField(object: JsonObject, key: string, path: string): JsonValue {
   const value = object[key];
   if (value === undefined) {
-    throw new IcebergRestProtocolError(`${path}.${key} is missing`);
+    throw protocolError(`${path}.${key}`, "a required field", value);
   }
   return value;
 }
@@ -316,7 +395,7 @@ function requireField(object: JsonObject, key: string, path: string): JsonValue 
 /** オブジェクトであることを確かめる */
 function requireObject(value: JsonValue | undefined, path: string): JsonObject {
   if (!isJsonObject(value)) {
-    throw protocolError(path, "an object");
+    throw protocolError(path, "an object", value);
   }
   return value;
 }
@@ -324,7 +403,7 @@ function requireObject(value: JsonValue | undefined, path: string): JsonObject {
 /** 配列であることを確かめる */
 function requireArray(value: JsonValue | undefined, path: string): readonly JsonValue[] {
   if (!isJsonArray(value)) {
-    throw protocolError(path, "an array");
+    throw protocolError(path, "an array", value);
   }
   return value;
 }
@@ -332,7 +411,7 @@ function requireArray(value: JsonValue | undefined, path: string): readonly Json
 /** 文字列であることを確かめる */
 function requireString(value: JsonValue | undefined, path: string): string {
   if (typeof value !== "string") {
-    throw protocolError(path, "a string");
+    throw protocolError(path, "a string", value);
   }
   return value;
 }
@@ -340,50 +419,51 @@ function requireString(value: JsonValue | undefined, path: string): string {
 /** 真偽値であることを確かめる */
 function requireBoolean(value: JsonValue | undefined, path: string): boolean {
   if (typeof value !== "boolean") {
-    throw protocolError(path, "a boolean");
+    throw protocolError(path, "a boolean", value);
   }
   return value;
 }
 
 /** 整数を number として読む。安全な範囲と整数であることを確かめる */
 function requireInteger(value: JsonValue | undefined, path: string): number {
-  if (typeof value === "number") {
-    if (!Number.isSafeInteger(value)) {
-      throw protocolError(path, "an integer");
+  if (typeof value === "number" || typeof value === "bigint") {
+    const integer = Number(value);
+    if (Number.isSafeInteger(integer)) {
+      return integer;
     }
-    return value;
   }
-  if (typeof value === "bigint") {
-    const number = Number(value);
-    if (!Number.isSafeInteger(number) || BigInt(number) !== value) {
-      throw protocolError(path, "an integer");
-    }
-    return number;
-  }
-  throw protocolError(path, "an integer");
+  throw protocolError(path, "a safe integer", value);
 }
 
 /** 32 bit の整数として読む */
 function requireInt32(value: JsonValue | undefined, path: string): number {
   const number = requireInteger(value, path);
   if (number < -(2 ** 31) || number > 2 ** 31 - 1) {
-    throw protocolError(path, "a 32-bit integer");
+    throw protocolError(path, "a 32-bit integer", value);
   }
   return number;
 }
 
-/** 64 bit の整数として読む */
+/** JSON の整数を精度を落とさず読む */
 function requireBigInt(value: JsonValue | undefined, path: string): bigint {
   if (typeof value === "bigint") {
     return value;
   }
-  if (typeof value === "number") {
-    if (!Number.isSafeInteger(value)) {
-      throw protocolError(path, "an integer");
-    }
-    return BigInt(value);
+  return BigInt(requireInteger(value, path));
+}
+
+/** カタログの採番と保存した再送要求に共通の、非負の long の範囲を確認する */
+export function isNonNegativeLong(value: unknown): value is bigint {
+  return typeof value === "bigint" && value >= 0n && value <= 9_223_372_036_854_775_807n;
+}
+
+/** 連番と行 ID を v3 の long として検証する */
+function requireNonNegativeLong(value: JsonValue, path: string): bigint {
+  const id = requireBigInt(value, path);
+  if (!isNonNegativeLong(id)) {
+    throw protocolError(path, "non-negative long", id);
   }
-  throw protocolError(path, "an integer");
+  return id;
 }
 
 /** 文字列の対応表を読む */
@@ -421,7 +501,7 @@ function parseSchema(value: JsonValue, path: string): Schema {
   const object = requireObject(value, path);
   const schemaType = requireString(requireField(object, "type", path), `${path}.type`);
   if (schemaType !== "struct") {
-    throw new IcebergRestProtocolError(`${path}.type must be "struct"`);
+    throw protocolError(`${path}.type`, "struct", object["type"]);
   }
   const fields = requireArray(requireField(object, "fields", path), `${path}.fields`).map(
     (field, index) => parseSchemaField(field, `${path}.fields[${index}]`),
@@ -474,13 +554,16 @@ function parseSnapshot(value: JsonValue, path: string): Snapshot {
   const firstRowId = object["first-row-id"];
   const addedRows = object["added-rows"];
   return {
-    snapshotId: requireBigInt(requireField(object, "snapshot-id", path), `${path}.snapshot-id`),
+    snapshotId: requireNonNegativeLong(
+      requireField(object, "snapshot-id", path),
+      `${path}.snapshot-id`,
+    ),
     ...(parentSnapshotId === undefined || parentSnapshotId === null
       ? {}
       : {
-          parentSnapshotId: requireBigInt(parentSnapshotId, `${path}.parent-snapshot-id`),
+          parentSnapshotId: requireNonNegativeLong(parentSnapshotId, `${path}.parent-snapshot-id`),
         }),
-    sequenceNumber: requireBigInt(
+    sequenceNumber: requireNonNegativeLong(
       requireField(object, "sequence-number", path),
       `${path}.sequence-number`,
     ),
@@ -493,40 +576,34 @@ function parseSnapshot(value: JsonValue, path: string): Snapshot {
     ...(schemaId === undefined ? {} : { schemaId: requireInt32(schemaId, `${path}.schema-id`) }),
     ...(firstRowId === undefined || firstRowId === null
       ? {}
-      : { firstRowId: requireBigInt(firstRowId, `${path}.first-row-id`) }),
+      : { firstRowId: requireNonNegativeLong(firstRowId, `${path}.first-row-id`) }),
     ...(addedRows === undefined || addedRows === null
       ? {}
-      : { addedRows: requireBigInt(addedRows, `${path}.added-rows`) }),
+      : { addedRows: requireNonNegativeLong(addedRows, `${path}.added-rows`) }),
   };
 }
 
 /** カタログの設定を読む */
 export function parseCatalogConfig(value: JsonValue): CatalogConfig {
-  const object = requireObject(value, "config");
+  const object = requireConfigObject(value, "config");
   const { defaults } = object;
   const { overrides } = object;
   const { endpoints } = object;
   const idempotencyKeyLifetime = object["idempotency-key-lifetime"];
-  if (defaults !== undefined && !isJsonObject(defaults)) {
-    throw protocolError("config.defaults", "an object");
-  }
-  if (overrides !== undefined && !isJsonObject(overrides)) {
-    throw protocolError("config.overrides", "an object");
-  }
   return {
-    defaults: defaults === undefined ? {} : parseStringMap(defaults, "config.defaults"),
-    overrides: overrides === undefined ? {} : parseStringMap(overrides, "config.overrides"),
+    defaults: defaults === undefined ? {} : parseConfigStringMap(defaults, "config.defaults"),
+    overrides: overrides === undefined ? {} : parseConfigStringMap(overrides, "config.overrides"),
     ...(endpoints === undefined
       ? {}
       : {
-          endpoints: requireArray(endpoints, "config.endpoints").map((endpoint, index) =>
-            requireString(endpoint, `config.endpoints[${index}]`),
+          endpoints: requireConfigArray(endpoints, "config.endpoints").map((endpoint, index) =>
+            requireConfigString(endpoint, `config.endpoints[${index}]`),
           ),
         }),
     ...(idempotencyKeyLifetime === undefined
       ? {}
       : {
-          idempotencyKeyLifetime: requireString(
+          idempotencyKeyLifetime: requireConfigString(
             idempotencyKeyLifetime,
             "config.idempotency-key-lifetime",
           ),
@@ -547,18 +624,20 @@ export function parseTableMetadata(value: JsonValue): TableMetadata {
     "metadata.format-version",
   );
   if (formatVersion !== 3) {
-    throw protocolError("metadata.format-version", "3");
+    throw protocolError("metadata.format-version", "3", formatVersion);
   }
   const tableUuid = requireField(object, "table-uuid", "metadata");
   if (!isUuid(tableUuid)) {
-    throw protocolError("metadata.table-uuid", "a UUID");
+    throw protocolError("metadata.table-uuid", "a UUID", tableUuid);
   }
   const currentSnapshotIdValue = object["current-snapshot-id"];
   let currentSnapshotId: bigint | null = null;
   if (currentSnapshotIdValue !== undefined && currentSnapshotIdValue !== null) {
     const snapshotId = requireBigInt(currentSnapshotIdValue, "metadata.current-snapshot-id");
     // Iceberg の metadata では、現在のスナップショットがないとき -1 になることがある
-    currentSnapshotId = snapshotId < 0n ? null : snapshotId;
+    if (snapshotId !== -1n) {
+      currentSnapshotId = requireNonNegativeLong(snapshotId, "metadata.current-snapshot-id");
+    }
   }
   const propertiesValue = object["properties"];
   const snapshotsValue = object["snapshots"];
@@ -566,11 +645,11 @@ export function parseTableMetadata(value: JsonValue): TableMetadata {
     formatVersion,
     tableUuid,
     location: requireString(requireField(object, "location", "metadata"), "metadata.location"),
-    lastSequenceNumber: requireBigInt(
+    lastSequenceNumber: requireNonNegativeLong(
       requireField(object, "last-sequence-number", "metadata"),
       "metadata.last-sequence-number",
     ),
-    nextRowId: requireBigInt(
+    nextRowId: requireNonNegativeLong(
       requireField(object, "next-row-id", "metadata"),
       "metadata.next-row-id",
     ),
@@ -603,32 +682,33 @@ export function parseTableMetadata(value: JsonValue): TableMetadata {
 
 /** ストレージの認証情報を読む */
 function parseStorageCredential(value: JsonValue, path: string): StorageCredential {
-  const object = requireObject(value, path);
+  const object = requireConfigObject(value, path);
   return {
-    prefix: requireString(requireField(object, "prefix", path), `${path}.prefix`),
-    config: parseStringMap(requireField(object, "config", path), `${path}.config`),
+    prefix: requireConfigString(requireField(object, "prefix", path), `${path}.prefix`),
+    config: parseConfigStringMap(requireField(object, "config", path), `${path}.config`),
   };
 }
 
 /** テーブルを読み込んだ結果を読む */
 export function parseLoadTableResult(value: JsonValue): LoadTableResult {
-  const object = requireObject(value, "loadTable");
+  const object = requireConfigObject(value, "loadTable");
   const metadataLocationValue = object["metadata-location"];
   let metadataLocation: string | null = null;
   if (metadataLocationValue !== undefined && metadataLocationValue !== null) {
-    metadataLocation = requireString(metadataLocationValue, "loadTable.metadata-location");
+    metadataLocation = requireConfigString(metadataLocationValue, "loadTable.metadata-location");
   }
   const configValue = object["config"];
   const credentialsValue = object["storage-credentials"];
   return {
     metadataLocation,
     metadata: parseTableMetadata(requireField(object, "metadata", "loadTable")),
-    config: configValue === undefined ? {} : parseStringMap(configValue, "loadTable.config"),
+    config: configValue === undefined ? {} : parseConfigStringMap(configValue, "loadTable.config"),
     storageCredentials:
       credentialsValue === undefined
         ? []
-        : requireArray(credentialsValue, "loadTable.storage-credentials").map((credential, index) =>
-            parseStorageCredential(credential, `loadTable.storage-credentials[${index}]`),
+        : requireConfigArray(credentialsValue, "loadTable.storage-credentials").map(
+            (credential, index) =>
+              parseStorageCredential(credential, `loadTable.storage-credentials[${index}]`),
           ),
   };
 }
@@ -706,7 +786,7 @@ export function createTableRequestToJson(request: CreateTableRequest): JsonObjec
   // 既定の形式はカタログによって異なる。新規作成時に必ず v3 を指定する。
   const version = request.properties?.["format-version"];
   if (version !== undefined && version !== "3") {
-    throw protocolError("properties.format-version", "3");
+    throw protocolError("properties.format-version", "3", version);
   }
   return jsonObjectOf({
     name: request.name,

@@ -8,6 +8,7 @@
 // 最初の公開より前のデータは、まだ削除が確定していなければ残す。
 
 import { catalogLockName } from "../lock.ts";
+import { deletePushStatesForDirectory } from "../remote/push_state.ts";
 import { parseSealedSegmentPath } from "../segment_path.ts";
 import { OpfsStorage } from "../storage/opfs.ts";
 import { IcebergCatalog } from "./catalog.ts";
@@ -134,16 +135,27 @@ export async function destroyIcebergStorage(directory: string, catalogName: stri
       const databases = await indexedDB.databases();
       if (!databases.some((database) => database.name === catalogName)) {
         await OpfsStorage.destroy(directory, catalogName);
+        await deletePushStatesForDirectory(directory);
         return;
       }
       const catalog = await IcebergCatalog.open(catalogName);
+      let pushStateError: Error | undefined;
       try {
         await catalog.bindDirectory(directory, "destroy");
         await OpfsStorage.destroy(directory, catalogName);
+        try {
+          await deletePushStatesForDirectory(directory);
+        } catch (error) {
+          // OPFS を消した後にカタログの削除を止めないよう、記録して後で投げる
+          pushStateError = error instanceof Error ? error : new Error("delete push states failed");
+        }
       } finally {
         catalog.close();
       }
       await IcebergCatalog.delete(catalogName);
+      if (pushStateError !== undefined) {
+        throw pushStateError;
+      }
     },
   );
 }

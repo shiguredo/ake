@@ -22,8 +22,10 @@ export type {
   CompactionOptions,
   IcebergStoreOptions as StoreOptions,
   StorePushOptions,
+  StorePushStateOptions,
   UnsupportedOptions,
 } from "./iceberg/store.ts";
+export { PushStateInitializationRequiredError } from "./remote/push_errors.ts";
 export { bearerAuth, sigV4Auth } from "./remote/auth.ts";
 export type { AuthRequest, RequestAuth, SigV4AuthOptions } from "./remote/auth.ts";
 export type { IcebergRestCatalogClientOptions } from "./remote/iceberg_rest_catalog.ts";

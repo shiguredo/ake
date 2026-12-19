@@ -6,13 +6,13 @@ use std::mem;
 use ake::iceberg::manifest::{
     ColumnStatistics, PartitionBounds, PartitionFieldSummary, PartitionValueKind,
 };
-use ake::iceberg::metadata::{read_history, read_previous};
+use ake::iceberg::metadata::{PreviousMetadata, read_history, read_previous};
 use ake::iceberg::schema::{
     PartitionField, PartitionLayout, PartitionTransform, ResolvedSchema, resolve_field_ids,
 };
 use ake::iceberg::{
-    DeleteFileInput, FileOrigin, FileTotals, Operation, PreviousManifestEntry, SnapshotArtifacts,
-    SnapshotFile, SnapshotInput, build_snapshot_with_ids,
+    DeleteFileInput, FileOrigin, FileTotals, ManifestListEntryOwned, Operation,
+    PreviousManifestEntry, SnapshotArtifacts, SnapshotFile, SnapshotInput, build_snapshot_with_ids,
 };
 use ake::parquet::schema::{DataType, Field, Schema};
 use nojson::{JsonParseError, RawJson, RawJsonValue};
@@ -133,6 +133,7 @@ impl IcebergArtifacts {
                 a.element(nojson::object(|o| {
                     o.member("content", entry.content)?;
                     o.member("partitionSpecId", entry.partition_spec_id)?;
+                    o.member("partitionFieldIds", &entry.partition_field_ids)?;
                     o.member("manifestPath", entry.manifest_path.as_str())?;
                     o.member("manifestLength", entry.manifest_length.to_string())?;
                     o.member("sequenceNumber", entry.sequence_number.to_string())?;
@@ -475,67 +476,55 @@ fn parse_statistics(input: JsonValue<'_, '_>) -> Result<ColumnStatistics, String
     })
 }
 
-/// 前の manifest list から引き継ぐ manifest 1 つ分の入力。
-#[derive(Debug)]
-struct PreviousManifestInput {
-    content: i32,
-    partition_spec_id: i32,
-    manifest_path: String,
-    manifest_length: i64,
-    sequence_number: i64,
-    added_snapshot_id: i64,
-    added_data_files: i32,
-    existing_data_files: i32,
-    deleted_data_files: i32,
-    added_rows: i64,
-    existing_rows: i64,
-    deleted_rows: i64,
-    min_sequence_number: i64,
-    first_row_id: Option<i64>,
-    /// パーティションのフィールドごとの要約。partition spec のフィールドの並び順に並ぶ。
-    partition_summaries: Vec<PartitionFieldSummary>,
-}
-
-impl PreviousManifestInput {
-    fn parse(input: JsonValue<'_, '_>) -> Result<Self, String> {
-        Ok(Self {
-            content: get(input, "content").map_err(text_error)?,
-            partition_spec_id: get(input, "partitionSpecId").map_err(text_error)?,
-            manifest_path: get(input, "manifestPath").map_err(text_error)?,
-            manifest_length: long(input, "manifestLength")?,
-            sequence_number: long(input, "sequenceNumber")?,
-            added_snapshot_id: long(input, "addedSnapshotId")?,
-            added_data_files: get(input, "addedDataFiles").map_err(text_error)?,
-            existing_data_files: get(input, "existingDataFiles").map_err(text_error)?,
-            deleted_data_files: get(input, "deletedDataFiles").map_err(text_error)?,
-            added_rows: long(input, "addedRows")?,
-            existing_rows: long(input, "existingRows")?,
-            deleted_rows: long(input, "deletedRows")?,
-            min_sequence_number: long(input, "minSequenceNumber")?,
-            first_row_id: optional_long(input, "firstRowId")?,
-            partition_summaries: parse_partition_summaries(input)?,
-        })
-    }
-
-    fn as_entry(&self) -> PreviousManifestEntry<'_> {
-        PreviousManifestEntry {
-            content: self.content,
-            partition_spec_id: self.partition_spec_id,
-            manifest_path: &self.manifest_path,
-            manifest_length: self.manifest_length,
-            sequence_number: self.sequence_number,
-            added_snapshot_id: self.added_snapshot_id,
-            added_data_files: self.added_data_files,
-            existing_data_files: self.existing_data_files,
-            deleted_data_files: self.deleted_data_files,
-            added_rows: self.added_rows,
-            existing_rows: self.existing_rows,
-            deleted_rows: self.deleted_rows,
-            min_sequence_number: self.min_sequence_number,
-            first_row_id: self.first_row_id,
-            partition_summaries: self.partition_summaries.clone(),
+/// 前の manifest list から引き継ぐ manifest 1 つ分の入力を読む。
+fn parse_previous_manifest(
+    input: JsonValue<'_, '_>,
+    previous: Option<&PreviousMetadata>,
+    remote_field_ids: Option<&[i32]>,
+) -> Result<ManifestListEntryOwned, String> {
+    let partition_spec_id = get(input, "partitionSpecId").map_err(text_error)?;
+    let recorded = optional::<Vec<i32>>(input, "partitionFieldIds").map_err(text_error)?;
+    let partition_field_ids = if let Some(previous) = previous {
+        // 旧形式のローカル記録には ID が無い。新形式でも必ず metadata の記録と照合する。
+        let expected = previous.partition_field_ids.get(&partition_spec_id).ok_or_else(|| {
+                format!("previous iceberg manifest spec is missing from metadata: spec-id={partition_spec_id}")
+            })?;
+        if let Some(actual) = recorded {
+            if &actual != expected {
+                return Err(format!(
+                    "previous iceberg partition field ids do not match metadata: spec-id={partition_spec_id}, expected={expected:?}, actual={actual:?}"
+                ));
+            }
+            actual
+        } else {
+            expected.clone()
         }
-    }
+    } else {
+        // リモートの manifest list には ID が無いため、カタログの照合済みの ID を使う。
+        recorded
+            .or_else(|| remote_field_ids.map(<[i32]>::to_vec))
+            .ok_or_else(|| {
+                format!("missing previous iceberg partition field ids: spec-id={partition_spec_id}")
+            })?
+    };
+    Ok(ManifestListEntryOwned {
+        content: get(input, "content").map_err(text_error)?,
+        partition_spec_id,
+        partition_field_ids,
+        manifest_path: get(input, "manifestPath").map_err(text_error)?,
+        manifest_length: long(input, "manifestLength")?,
+        sequence_number: long(input, "sequenceNumber")?,
+        added_snapshot_id: long(input, "addedSnapshotId")?,
+        added_data_files: get(input, "addedDataFiles").map_err(text_error)?,
+        existing_data_files: get(input, "existingDataFiles").map_err(text_error)?,
+        deleted_data_files: get(input, "deletedDataFiles").map_err(text_error)?,
+        added_rows: long(input, "addedRows")?,
+        existing_rows: long(input, "existingRows")?,
+        deleted_rows: long(input, "deletedRows")?,
+        min_sequence_number: long(input, "minSequenceNumber")?,
+        first_row_id: optional_long(input, "firstRowId")?,
+        partition_summaries: parse_partition_summaries(input)?,
+    })
 }
 
 #[derive(Debug)]
@@ -617,20 +606,6 @@ fn encode_snapshot(request: &str, sync: &[u8]) -> Result<SnapshotArtifacts, Stri
     ];
     let json = RawJson::parse(request).map_err(text_error)?;
     let input = json.value();
-    let previous_manifests_text: String = optional::<String>(input, "previousManifests")
-        .map_err(text_error)?
-        .unwrap_or_else(|| String::from("[]"));
-    let previous_manifests_json = RawJson::parse(&previous_manifests_text).map_err(text_error)?;
-    let previous_manifests: Vec<PreviousManifestInput> = previous_manifests_json
-        .value()
-        .to_array()
-        .map_err(text_error)?
-        .map(PreviousManifestInput::parse)
-        .collect::<Result<Vec<_>, String>>()?;
-    let previous_entries: Vec<PreviousManifestEntry<'_>> = previous_manifests
-        .iter()
-        .map(PreviousManifestInput::as_entry)
-        .collect();
     // metadata.json の properties に書く、名前の対応表以外の値を読む
     let properties_text: String = optional::<String>(input, "properties")
         .map_err(text_error)?
@@ -638,10 +613,15 @@ fn encode_snapshot(request: &str, sync: &[u8]) -> Result<SnapshotArtifacts, Stri
     let properties_json = RawJson::parse(&properties_text).map_err(text_error)?;
     let mut properties: Vec<(String, String)> = Vec::new();
     for (name, value) in properties_json.value().to_object().map_err(text_error)? {
-        // キーと値は、どちらも引用符を外した文字列として読む
+        // JSON 文字列を値に持つ場合もあるため、キーと値をそれぞれ 1 回だけ復号する。
         properties.push((
-            name.as_string_str().map_err(text_error)?.to_string(),
-            value.as_string_str().map_err(text_error)?.to_string(),
+            name.to_unquoted_string_str()
+                .map_err(text_error)?
+                .into_owned(),
+            value
+                .to_unquoted_string_str()
+                .map_err(text_error)?
+                .into_owned(),
         ));
     }
     let property_pairs: Vec<(&str, &str)> = properties
@@ -695,6 +675,22 @@ fn encode_snapshot(request: &str, sync: &[u8]) -> Result<SnapshotArtifacts, Stri
         .as_deref()
         .map(read_previous)
         .transpose()?;
+    let previous_manifests_text: String = optional::<String>(input, "previousManifests")
+        .map_err(text_error)?
+        .unwrap_or_else(|| String::from("[]"));
+    let previous_manifests_json = RawJson::parse(&previous_manifests_text).map_err(text_error)?;
+    let previous_manifests: Vec<ManifestListEntryOwned> = previous_manifests_json
+        .value()
+        .to_array()
+        .map_err(text_error)?
+        .map(|entry| {
+            parse_previous_manifest(entry, previous.as_ref(), partition_field_ids.as_deref())
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    let previous_entries: Vec<PreviousManifestEntry<'_>> = previous_manifests
+        .iter()
+        .map(PreviousManifestEntry::from)
+        .collect();
     let parent_snapshot_id = previous.as_ref().map(|previous| previous.snapshot_id);
     let (previous_schema, table_uuid, next_row_id, fallback) = if let Some(previous) = previous {
         timestamp_ms = timestamp_ms.max(previous.timestamp_ms);

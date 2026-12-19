@@ -1,7 +1,8 @@
 // push ではローカルの field ID を変えず、カタログから返された ID に送信分だけ合わせる。
 
 import { readParquetTail } from "../api/parquet.ts";
-import { rewriteParquetFooterFieldIds } from "../iceberg/encode.ts";
+import { ICEBERG_VALUE_TYPES } from "../iceberg/catalog_schema.ts";
+import { planParquetForPush } from "../iceberg/encode.ts";
 import type { ResolvedIcebergField } from "../iceberg/encode.ts";
 import { isTimeTransform, partitionFieldName, partitionTransformOf } from "../partition.ts";
 import { isValidFieldId, PARTITION_COLUMN_NAME } from "../schema.ts";
@@ -9,7 +10,13 @@ import type { PartitionDefinition } from "../schema.ts";
 import type { SegmentInfo, Snapshot } from "../store.ts";
 import type { PartitionSpec, Schema, TableMetadata } from "./iceberg_rest_types.ts";
 import type { JsonValue } from "./json.ts";
+import { PushStateInitializationRequiredError } from "./push_errors.ts";
+import { isValidPartitionFieldId } from "./push_state.ts";
 import type { PushBinding } from "./push_state.ts";
+
+// Apache Parquet Format の README.md "File format" に従い、末尾にはリトルエンディアンの
+// メタデータ長 4 バイトと Magic Bytes 4 バイトがある。将来変更される可能性がある。
+const PARQUET_TRAILER_BYTES = 8;
 
 /** テーブル作成には ID を含む元の定義を使い、manifest の生成には Ake の指定を使う */
 export interface TableShape {
@@ -20,6 +27,22 @@ export interface TableShape {
   readonly partitionColumnId: number;
 }
 
+/** 入れ子の型に含まれる既定値や大きな整数を展開せず、型名だけを診断に使う */
+function typeNameOf(type: JsonValue | undefined): string {
+  if (typeof type === "string") {
+    return type;
+  }
+  if (
+    type !== null &&
+    typeof type === "object" &&
+    "type" in type &&
+    typeof type["type"] === "string"
+  ) {
+    return type["type"];
+  }
+  return type === undefined ? "missing" : "invalid";
+}
+
 /** ローカルとリモートの両方で、push が扱える定義かを確かめる */
 export function tableShapeOf(metadata: TableMetadata): TableShape {
   const matches = metadata.schemas.filter(
@@ -28,12 +51,18 @@ export function tableShapeOf(metadata: TableMetadata): TableShape {
   const [schema] = matches;
   if (matches.length !== 1 || schema === undefined) {
     throw new Error(
-      `iceberg metadata must have a unique current schema: schema-id=${metadata.currentSchemaId}`,
+      `iceberg metadata must have a unique current schema: schema-id=${metadata.currentSchemaId}, expected=1, actual=${matches.length}`,
     );
   }
   const start = schema.fields.at(-1);
   if (start?.name !== PARTITION_COLUMN_NAME || start.type !== "timestamptz" || start.required) {
-    throw new Error("table schema must end with the Ake partition column");
+    const actual =
+      start === undefined
+        ? "missing"
+        : `${start.name}:${typeNameOf(start.type)}:${start.required ? "required" : "optional"}`;
+    throw new Error(
+      `table schema must end with the Ake partition column: expected=${PARTITION_COLUMN_NAME}:timestamptz:optional, actual=${actual}`,
+    );
   }
   const names = new Map<number, string>();
   const seen = new Set<string>();
@@ -55,18 +84,22 @@ export function tableShapeOf(metadata: TableMetadata): TableShape {
     metadata.defaultSpecId !== 0 ||
     partitionSpec?.specId !== 0
   ) {
-    throw new Error("remote push supports only a single partition spec with id 0");
+    throw new Error(
+      `remote push supports only a single partition spec: expectedCount=1, actualCount=${metadata.partitionSpecs.length}, ` +
+        `expectedDefaultId=0, actualDefaultId=${metadata.defaultSpecId}, expectedId=0, actualId=${partitionSpec?.specId ?? "missing"}`,
+    );
   }
-  // partition field の ID 空間はカラムのものと独立している。名前は Rust が ID から生成する。
+  // Apache Iceberg Table Spec v3 "Partitioning" に従い、partition field の ID 空間を
+  // カラムのものとは独立に扱う。将来変更される可能性がある。名前は Rust が ID から生成する。
   const ids = new Set<number>();
   const partition = partitionSpec.fields.map((field): PartitionDefinition => {
-    if (field.fieldId <= 0 || ids.has(field.fieldId)) {
+    if (!isValidPartitionFieldId(field.fieldId) || ids.has(field.fieldId)) {
       throw new Error(`invalid partition field id: field-id=${field.fieldId}`);
     }
     ids.add(field.fieldId);
     if (field.name !== partitionFieldName(field.fieldId)) {
       throw new Error(
-        `unsupported partition field name: name=${field.name}, field-id=${field.fieldId}`,
+        `unsupported partition field name: field-id=${field.fieldId}, expected=${partitionFieldName(field.fieldId)}, actual=${field.name}`,
       );
     }
     const transform = partitionTransformOf(field.transform);
@@ -88,37 +121,19 @@ export function tableShapeOf(metadata: TableMetadata): TableShape {
   };
 }
 
-/** Iceberg の型名を、Ake のフィールドの型に変換する */
+/**
+ * Iceberg の型名を、Ake のフィールドの型に変換する。
+ * 根拠: Apache Iceberg Table Spec v3 "Schemas and Data Types"。
+ * 将来の仕様で型の種類や対応が変更される可能性がある。
+ */
 function fieldTypeOf(type: JsonValue): ResolvedIcebergField["type"] {
-  if (typeof type !== "string") {
-    throw new TypeError("push supports only primitive and variant iceberg fields");
+  const resolved = typeof type === "string" ? ICEBERG_VALUE_TYPES.get(type) : undefined;
+  if (resolved === undefined) {
+    throw new Error(
+      `unsupported iceberg field type for push: expected=primitive or variant, actual=${typeNameOf(type)}`,
+    );
   }
-  switch (type) {
-    case "boolean":
-    case "binary":
-    case "string":
-    case "variant": {
-      return type;
-    }
-    case "int": {
-      return "int32";
-    }
-    case "long": {
-      return "int64";
-    }
-    case "float": {
-      return "float32";
-    }
-    case "double": {
-      return "float64";
-    }
-    case "timestamptz": {
-      return "timestamp";
-    }
-    default: {
-      throw new Error(`unsupported iceberg field type for push: type=${type}`);
-    }
-  }
+  return resolved;
 }
 
 /**
@@ -128,20 +143,30 @@ function fieldTypeOf(type: JsonValue): ResolvedIcebergField["type"] {
 export function remoteBindingOf(local: TableShape, remote: TableShape, previous?: PushBinding) {
   if (previous !== undefined) {
     if (previous.localTableUuid !== local.tableUuid) {
-      throw new Error("local table uuid changed since the first push");
+      throw new PushStateInitializationRequiredError(
+        `local table uuid changed since the first push: expected=${previous.localTableUuid}, actual=${local.tableUuid}`,
+      );
     }
     if (previous.remoteTableUuid !== remote.tableUuid) {
-      throw new Error("remote table uuid changed since the first push");
+      throw new PushStateInitializationRequiredError(
+        `remote table uuid changed since the first push: expected=${previous.remoteTableUuid}, actual=${remote.tableUuid}`,
+      );
     }
     if (previous.fields.length > local.schema.fields.length) {
-      throw new Error("a previously bound field id is missing");
+      throw new PushStateInitializationRequiredError(
+        `a previously bound field id is missing: expectedMinimum=${previous.fields.length}, actual=${local.schema.fields.length}`,
+      );
     }
     if (previous.partitionFields.length !== local.partitionSpec.fields.length) {
-      throw new Error("partition field id count changed since the first push");
+      throw new PushStateInitializationRequiredError(
+        `partition field id count changed since the first push: expected=${previous.partitionFields.length}, actual=${local.partitionSpec.fields.length}`,
+      );
     }
   }
   if (local.schema.fields.length !== remote.schema.fields.length) {
-    throw new Error("remote table schema differs from the local table: field count mismatch");
+    throw new Error(
+      `remote table schema differs from the local table: field count mismatch: expected=${local.schema.fields.length}, actual=${remote.schema.fields.length}`,
+    );
   }
   const fieldIdMapping = new Map<number, number>();
   const fields: ResolvedIcebergField[] = [];
@@ -154,10 +179,18 @@ export function remoteBindingOf(local: TableShape, remote: TableShape, previous?
       target === undefined ||
       field.name !== target.name ||
       field.required !== target.required ||
-      field.type !== target.type
+      typeNameOf(field.type) !== typeNameOf(target.type)
     ) {
       throw new Error(
-        `remote table schema differs from the local table: field=${field.name}, index=${index}`,
+        `remote table schema differs from the local table: index=${index}, expectedField=${field.name}, actualField=${target?.name}, ` +
+          `expectedType=${typeNameOf(field.type)}, actualType=${typeNameOf(target?.type)}, expectedRequired=${field.required}, actualRequired=${target?.required}`,
+      );
+    }
+    if (typeof field.type !== "string" || typeof target.type !== "string") {
+      // 構造型はオブジェクトの参照で比較され、型名だけでは中身の一致を確かめられない。
+      // push が扱うのは primitive と variant だけであり、未対応の型として拒否する。
+      throw new TypeError(
+        `unsupported iceberg field type for push: expected=primitive or variant, actual=${typeNameOf(field.type)}`,
       );
     }
     const saved =
@@ -166,7 +199,10 @@ export function remoteBindingOf(local: TableShape, remote: TableShape, previous?
       saved !== undefined &&
       (saved.name !== field.name || saved.localId !== field.id || saved.remoteId !== target.id)
     ) {
-      throw new Error(`push field id mapping changed: field=${field.name}`);
+      throw new PushStateInitializationRequiredError(
+        `push field id mapping changed: index=${index}, expectedField=${saved.name}, actualField=${field.name}, ` +
+          `expectedLocalId=${saved.localId}, expectedRemoteId=${saved.remoteId}, actualLocalId=${field.id}, actualRemoteId=${target.id}`,
+      );
     }
     columnIds.push({ name: field.name, localId: field.id, remoteId: target.id });
     fieldIdMapping.set(field.id, target.id);
@@ -181,19 +217,23 @@ export function remoteBindingOf(local: TableShape, remote: TableShape, previous?
   }
   if (local.partitionSpec.fields.length !== remote.partitionSpec.fields.length) {
     throw new Error(
-      "remote table partition spec differs from the local table: field count mismatch",
+      `remote table partition spec differs from the local table: field count mismatch: expected=${local.partitionSpec.fields.length}, actual=${remote.partitionSpec.fields.length}`,
     );
   }
   const partitionFieldIds: number[] = [];
   const partitionFields: PushBinding["partitionFields"][number][] = [];
   for (const [index, field] of local.partitionSpec.fields.entries()) {
     const target = remote.partitionSpec.fields[index];
+    const sourceId = fieldIdMapping.get(field.sourceId);
     if (
       target === undefined ||
-      fieldIdMapping.get(field.sourceId) !== target.sourceId ||
+      sourceId !== target.sourceId ||
       field.transform !== target.transform
     ) {
-      throw new Error(`remote table partition spec differs from the local table: index=${index}`);
+      throw new Error(
+        `remote table partition spec differs from the local table: index=${index}, expectedSourceId=${sourceId}, actualSourceId=${target?.sourceId}, ` +
+          `expectedTransform=${field.transform}, actualTransform=${target?.transform}`,
+      );
     }
     const saved = previous?.partitionFields[index];
     if (
@@ -203,7 +243,11 @@ export function remoteBindingOf(local: TableShape, remote: TableShape, previous?
         saved.sourceId !== field.sourceId ||
         saved.transform !== field.transform)
     ) {
-      throw new Error(`push partition field id mapping changed: index=${index}`);
+      throw new PushStateInitializationRequiredError(
+        `push partition field id mapping changed: index=${index}, ` +
+          `expectedLocalId=${saved.localId}, expectedRemoteId=${saved.remoteId}, actualLocalId=${field.fieldId}, actualRemoteId=${target.fieldId}, ` +
+          `expectedSourceId=${saved.sourceId}, actualSourceId=${field.sourceId}, expectedTransform=${saved.transform}, actualTransform=${field.transform}`,
+      );
     }
     partitionFields.push({
       localId: field.fieldId,
@@ -230,42 +274,89 @@ export function remoteBindingOf(local: TableShape, remote: TableShape, previous?
 
 /** 送信前に、生成したテーブルの定義がカタログと ID まで一致することを確かめる */
 export function assertSameTableShape(remote: TableShape, generated: TableShape): void {
-  const { fieldIdMapping, partitionFieldIds } = remoteBindingOf(generated, remote);
-  if (
-    remote.schema.schemaId !== generated.schema.schemaId ||
-    [...fieldIdMapping].some(([from, to]) => from !== to) ||
-    partitionFieldIds.some((id, index) => id !== generated.partitionSpec.fields[index]?.fieldId)
-  ) {
-    throw new Error("generated table field ids differ from the remote table");
+  if (remote.schema.schemaId !== generated.schema.schemaId) {
+    throw new Error(
+      `generated table schema id differs: expected=${remote.schema.schemaId}, actual=${generated.schema.schemaId}`,
+    );
+  }
+  const { identity } = remoteBindingOf(generated, remote);
+  for (const field of identity.fields) {
+    if (field.localId !== field.remoteId) {
+      throw new Error(
+        `generated table field ids differ: field=${field.name}, expected=${field.remoteId}, actual=${field.localId}`,
+      );
+    }
+  }
+  for (const [index, field] of identity.partitionFields.entries()) {
+    if (field.localId !== field.remoteId) {
+      throw new Error(
+        `generated table partition field ids differ: index=${index}, expected=${field.remoteId}, actual=${field.localId}`,
+      );
+    }
   }
 }
 
+/** 列 ID がすべて同じ場合も予約列の有無を確認し、変換不要なら元のファイルを返す */
+async function fileWithRemoteIds(
+  file: File,
+  fromIds: readonly number[],
+  toIds: readonly number[],
+): Promise<File> {
+  if (!Number.isSafeInteger(file.size)) {
+    throw new RangeError(`parquet file size exceeds the safe integer range: size=${file.size}`);
+  }
+  const { tail, size } = await readParquetTail(file);
+  const plan = await planParquetForPush(
+    tail.subarray(0, -PARQUET_TRAILER_BYTES),
+    BigInt(size - tail.byteLength),
+    fromIds,
+    toIds,
+  );
+  if (plan === undefined) {
+    return file;
+  }
+  // Wasm が検証した元ファイル内の範囲なので、両端は size 以下の安全な整数である。
+  // ページは File.slice() で参照し、バイト列をメモリに複写しない。
+  const parts: BlobPart[] = [];
+  for (let index = 0; index < plan.ranges.length; index += 2) {
+    const start = plan.ranges[index];
+    const end = plan.ranges[index + 1];
+    if (start === undefined || end === undefined) {
+      throw new Error(`incomplete parquet page range: index=${index}`);
+    }
+    parts.push(file.slice(Number(start), Number(end)));
+  }
+  const trailer = tail.slice(-PARQUET_TRAILER_BYTES);
+  new DataView(trailer.buffer).setUint32(0, plan.metadata.byteLength, true);
+  parts.push(new Uint8Array(plan.metadata), trailer);
+  return new File(parts, file.name);
+}
+
 /**
- * 送信する Parquet の Footer だけを変換する。ID は可変長なので、変換後の File と長さを
- * 同じスナップショットで渡し、manifest とアップロードで参照するファイルを一致させる。
+ * 送信する Parquet の列 ID を変換し、ローカルで実体化した行リネージは取り除く。
+ * 変換後の File と長さを同じスナップショットで渡し、manifest とアップロードで参照する
+ * ファイルを一致させる。
  */
 export async function snapshotWithRemoteIds(
   snapshot: Snapshot,
   mapping: ReadonlyMap<number, number>,
 ): Promise<Snapshot> {
-  if ([...mapping].every(([from, to]) => from === to)) {
-    return snapshot;
-  }
   const files = new Map<SegmentInfo, File>();
+  let changed = false;
   const fromIds = [...mapping.keys()];
   const toIds = [...mapping.values()];
   for (const segment of snapshot.segments) {
     const file = await snapshot.getFile(segment);
-    const { tail } = await readParquetTail(file);
-    const metadata = await rewriteParquetFooterFieldIds(tail.subarray(0, -8), fromIds, toIds);
-    const trailer = tail.slice(-8);
-    new DataView(trailer.buffer).setUint32(0, metadata.byteLength, true);
-    // ページは元ファイルの範囲を参照し、バイト列をメモリに複写しない。
-    const translated = new File(
-      [file.slice(0, -tail.byteLength), new Uint8Array(metadata), trailer],
-      file.name,
-    );
-    files.set({ ...segment, bytes: BigInt(translated.size) }, translated);
+    const translated = await fileWithRemoteIds(file, fromIds, toIds);
+    if (translated === file) {
+      files.set(segment, file);
+    } else {
+      files.set({ ...segment, bytes: BigInt(translated.size) }, translated);
+      changed = true;
+    }
+  }
+  if (!changed) {
+    return snapshot;
   }
   return {
     segments: [...files.keys()],

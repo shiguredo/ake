@@ -36,7 +36,9 @@ use crate::parquet::format::{self, ChunkInfo, FileInfo, PageInfo, PageKind, Valu
 use crate::parquet::levels;
 use crate::parquet::plain;
 use crate::parquet::schema::{DataType, Field, Schema, VariantShredding};
+use crate::parquet::statistics::{MinMax, Statistics};
 use crate::parquet::variant::{self, Variant};
+use crate::row_lineage;
 
 /// Footer の末尾にある、メタデータの長さフィールドのバイト数。
 const FOOTER_LENGTH_LEN: usize = 4;
@@ -1569,6 +1571,105 @@ fn chunk_range(chunk: &ChunkInfo, data_end: u64) -> Result<(u64, u64), Error> {
     Ok((first_page, end))
 }
 
+/// Ake の書き出す統計情報を、値を再集計せずに Footer へ移す。
+fn retained_statistics(stats: format::ChunkStatistics) -> Result<Statistics, Error> {
+    let null_count = stats
+        .null_count
+        .ok_or_else(|| invalid("column statistics lack null count"))?;
+    let min_max = match (stats.min_value, stats.max_value) {
+        (Some(min), Some(max)) => Some(MinMax { min, max }),
+        (None, None) => None,
+        _ => return Err(invalid("column statistics lack one bound")),
+    };
+    Ok(Statistics {
+        null_count,
+        min_max,
+    })
+}
+
+/// ローカルの行 ID と更新番号は追加先のテーブルでは意味を持たない。各ローグループの
+/// 末尾から予約列のページを外し、残すページの位置とローグループのサイズを更新する。
+/// 根拠: Apache Iceberg Table Spec v3 "Row Lineage" の新規行の継承規則。
+/// 将来変更される可能性がある。
+pub(super) fn without_row_lineage(
+    metadata: &[u8],
+    data_end: u64,
+) -> Result<super::PushFileLayout, Error> {
+    let info = format::read_file_metadata(metadata)?;
+    let retained = info
+        .schema
+        .fields()
+        .strip_suffix(&row_lineage::fields())
+        .ok_or_else(|| invalid("row lineage columns do not match the expected schema suffix"))?;
+    let schema = Schema::new(retained.to_vec())?;
+    // VARIANT が複数の葉を持つので、トップレベルの列数で区切らない。
+    let keep: usize = retained.iter().map(format::leaf_count).sum();
+    let compression = info
+        .row_groups
+        .first()
+        .and_then(|group| group.chunks.first())
+        .map_or(Compression::Uncompressed, |chunk| chunk.compression);
+    let mut ranges = Vec::new();
+    let mut groups = Vec::new();
+    let mut cursor = format::MAGIC.len() as u64;
+    let mut copy_from = 0;
+    let mut removed = 0;
+    for group in info.row_groups {
+        let mut columns = Vec::new();
+        let mut uncompressed = 0u64;
+        for (index, chunk) in group.chunks.into_iter().enumerate() {
+            let (start, end) = chunk_range(&chunk, data_end)?;
+            // Ake は先頭の Magic Bytes から Footer 直前まで隙間なく順に書く。
+            // 重複や範囲外のページがある場合に、別の列のバイト列を送信してはならない。
+            if start != cursor || !(start..end).contains(&chunk.data_page_offset) {
+                return Err(invalid(
+                    "column chunks do not match the expected page layout",
+                ));
+            }
+            cursor = end;
+            if index >= keep {
+                if index == keep {
+                    ranges.push(copy_from..start);
+                }
+                removed += end - start;
+                continue;
+            }
+            if chunk.compression != compression {
+                return Err(invalid(
+                    "retained columns have different compression codecs",
+                ));
+            }
+            // 圧縮後の合計は配置の検証で data_end 以下と分かる。圧縮前は別に検証する。
+            uncompressed = uncompressed
+                .checked_add(chunk.uncompressed_size)
+                .filter(|size| i64::try_from(*size).is_ok())
+                .ok_or_else(|| invalid("row group uncompressed size overflows"))?;
+            columns.push(format::ColumnChunkMeta {
+                dictionary_page_offset: chunk.dictionary_page_offset.map(|offset| offset - removed),
+                data_page_offset: chunk.data_page_offset - removed,
+                compressed_size: chunk.compressed_size,
+                uncompressed_size: chunk.uncompressed_size,
+                statistics: chunk.statistics.map(retained_statistics).transpose()?,
+            });
+        }
+        copy_from = cursor;
+        groups.push(format::RowGroupMeta {
+            num_rows: group.num_rows,
+            columns,
+        });
+    }
+    if cursor != data_end {
+        return Err(invalid("column chunks do not end at the footer"));
+    }
+    if groups.is_empty() {
+        // 行がないファイルにも先頭の Magic Bytes が必要になる。
+        ranges.push(0..cursor);
+    }
+    let mut metadata = Vec::new();
+    format::write_file_metadata(&mut metadata, &schema, compression, &groups);
+    Ok(super::PushFileLayout { ranges, metadata })
+}
+
 #[cfg(test)]
 mod tests {
     use alloc::vec;
@@ -1737,6 +1838,7 @@ mod tests {
             compression: Compression::Uncompressed,
             dictionary_page_offset: Some(base),
             data_page_offset: base + 10,
+            uncompressed_size: 20,
             compressed_size: 20,
             num_values: 1,
             statistics: None,
@@ -1864,7 +1966,7 @@ mod rewrite_tests {
     use crate::parquet::column::{Column, ColumnBatch};
     use crate::parquet::encoder::{EncoderOptions, ParquetEncoder};
     use crate::parquet::schema::{DataType, Field, Schema};
-    use crate::parquet::{format, rewrite_footer_field_ids};
+    use crate::parquet::{format, plan_push_file, rewrite_footer_field_ids};
     use crate::row_lineage;
     use alloc::string::ToString;
     use alloc::vec;
@@ -1950,6 +2052,25 @@ mod rewrite_tests {
         let reader = ParquetReader::new(&rewritten).expect("Parquet を読める");
         let read = reader.read_row_group(0, 10).expect("行グループを読める");
         assert_eq!(read, batch);
+    }
+
+    /// 予約列の欠落や順序の不整合を見逃すと、送信すべき列を誤って取り除き得る。
+    /// ID を変更しない場合でも、不完全な末尾は拒否する。
+    #[test]
+    fn push_rejects_invalid_lineage_columns() {
+        let [row_id, updated] = row_lineage::fields();
+        let id = Field::new("id", DataType::Int64).with_field_id(1);
+        for fields in [
+            vec![id.clone(), row_id.clone()],
+            vec![id.clone(), updated.clone(), row_id.clone()],
+            vec![row_id, updated, id],
+        ] {
+            let schema = Schema::new(fields).expect("汎用のスキーマとしては正しい");
+            let mut encoder = ParquetEncoder::new(schema, EncoderOptions::default());
+            encoder.finish().expect("空のファイルも書ける");
+            let bytes = encoder.drain();
+            assert!(plan_push_file(&bytes[4..bytes.len() - 8], 4, &[1], &[1]).is_err());
+        }
     }
 
     /// 汎用の Parquet では ID のない列をそのまま書き、列位置で ID を補わない。

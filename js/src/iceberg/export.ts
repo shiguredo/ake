@@ -15,7 +15,11 @@ import type {
   ManifestColumnStatistics,
   CatalogDeleteFile,
 } from "./catalog.ts";
-import { resolvedSchemaOfMetadata, shreddedColumnsOf } from "./catalog_schema.ts";
+import {
+  ensureShreddingMatches,
+  resolvedSchemaOfMetadata,
+  storedShreddingProperties,
+} from "./catalog_schema.ts";
 import { encodeIcebergSnapshot, fieldsForJson, matchesIcebergSchema, originOf } from "./encode.ts";
 import type {
   FileForEncoding,
@@ -195,14 +199,20 @@ async function footerOf(file: File): Promise<ParquetFooter> {
   return footer;
 }
 
+// Apache Iceberg Table Spec v3 の "Reserved Field IDs" 節で行リネージ用に予約された ID。
+// 将来の仕様変更時には、Rust 側の行リネージ列の定義と合わせて見直す。
+const ROW_ID_FIELD_ID = 2_147_483_540;
+const LAST_UPDATED_SEQUENCE_NUMBER_FIELD_ID = 2_147_483_539;
+
 /** Footer は確定済みのスキーマと照合するだけで、採番や ID の復元には使わない */
 function assertFooterIds(ids: ReadonlyMap<string, number>, footer: ParquetFooter): void {
   const remaining = new Map(ids);
   for (const { name, fieldId } of footer.columns) {
     // コンパクションで加えた Iceberg の行リネージ列はテーブルのスキーマに含まれない。
     const lineage =
-      (name === "_row_id" && fieldId === 2_147_483_540) ||
-      (name === "_last_updated_sequence_number" && fieldId === 2_147_483_539);
+      (name === "_row_id" && fieldId === ROW_ID_FIELD_ID) ||
+      (name === "_last_updated_sequence_number" &&
+        fieldId === LAST_UPDATED_SEQUENCE_NUMBER_FIELD_ID);
     if (!lineage) {
       const expected = remaining.get(name);
       if (expected === undefined || expected !== fieldId) {
@@ -411,6 +421,12 @@ async function collectFiles(
         throw new Error(`missing encrypted data file in snapshot catalog: path=${segment.path}`);
       }
       recordCount = rows;
+    } else if (encrypted !== undefined && origin === undefined) {
+      // 未公開のセグメントには、別のタブが新しいカラムを追加した後に書いたものもある。
+      // 行数が既知でも復号して ID を照合し、古い定義のまま公開しない。復号した Footer は
+      // ファイルの照合と行数の取得だけに使い、統計やオフセットには使わない。
+      footer = await readParquetFooter(await decryptParquet(file, encrypted.key));
+      recordCount = BigInt(footer.numRows);
     } else if (encrypted !== undefined) {
       recordCount =
         segment.rows ??
@@ -614,17 +630,14 @@ async function buildMaintenanceSnapshot(
   const deleteFiles = (record.deleteFiles ?? []).filter(
     (file) => !removedPaths.has(file.referencedDataFile),
   );
-  // スキーマだけでは JSON の Shredding 構成を復元できない。期限切れ処理や鍵の移行でも引き継ぐ。
-  const shredded = shreddedColumnsOf(record.metadataBytes);
   const { fileOrigins, deleteManifestPath, deleteManifestBytes, ...artifacts } =
     await encodeIcebergSnapshot({
       retained,
       directory,
       table: record.table,
       previous: record,
-      ...(shredded === undefined
-        ? {}
-        : { properties: { "ake.shredded-columns": shredded.join(",") } }),
+      // スキーマだけでは JSON の Shredding 構成を復元できない。期限切れ処理や鍵の移行でも引き継ぐ。
+      properties: storedShreddingProperties(record),
       version,
       operation,
       ...(partition === undefined ? {} : { partition }),
@@ -692,7 +705,7 @@ async function buildMaintenanceSnapshot(
 
 /** 対象版のカタログを正本とし、空のテーブルでもスキーマ全体を照合する */
 async function buildFromSnapshot(
-  options: RebuildOptions,
+  options: BuildIcebergOptions | BuildIcebergJsonOptions,
   fields: readonly IcebergFieldDefinition[],
 ): Promise<IcebergTableData> {
   const record = options.snapshot.records.get(options.table);
@@ -700,8 +713,23 @@ async function buildFromSnapshot(
     throw new Error(`missing snapshot catalog record: table=${options.table}`);
   }
   const schema = resolvedSchemaOfMetadata(record.metadataBytes);
-  if (schema === undefined || !(await matchesIcebergSchema(record, fields))) {
-    throw new Error(`snapshot schema mismatch: table=${options.table}`);
+  if (schema === undefined) {
+    throw new Error(
+      `invalid snapshot catalog schema: table=${options.table}, version=${record.version}`,
+    );
+  }
+  if (!(await matchesIcebergSchema(record, fields))) {
+    throw new Error(
+      `snapshot schema mismatch: table=${options.table}, expected=${JSON.stringify(schema.fields)}, actual=${JSON.stringify(fields)}`,
+    );
+  }
+  if ("jsonSchema" in options) {
+    const shredding = ensureShreddingMatches(record, options.jsonSchema, options.properties);
+    return buildIcebergFromFields({
+      ...options,
+      ...schema,
+      properties: { ...options.properties, ...shredding },
+    });
   }
   return buildIcebergFromFields({ ...options, ...schema });
 }

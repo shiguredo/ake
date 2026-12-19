@@ -8,6 +8,17 @@ import assert from "node:assert/strict";
 import { test } from "./fixtures.ts";
 import type { ScenarioResult } from "./iceberg_main.ts";
 
+// 合成カラムは初回の登録で ID 4 を使用済みのため、追加したカラムの ID は 5 になる。
+const EXTENDED_FIELD_IDS = {
+  fields: [
+    { name: "id", id: 1 },
+    { name: "value", id: 2 },
+    { name: "name", id: 3 },
+    { name: "note", id: 5 },
+  ],
+  partitionColumnId: 4,
+};
+
 /** 値が数値の配列なら、数値だけを取り出す */
 function numbersOf(value: unknown): number[] {
   return Array.isArray(value)
@@ -358,6 +369,11 @@ test("Iceberg の仮想 FS 読み取りを一通り検証する", async ({ page,
   assert.equal(deletionRestart.details["deleteFiles"], 1);
   assert.equal(deletionRestart.details["duckCount"], 3);
 
+  const unsupportedFormat = scenarioOf(results, "unsupported_format");
+  assertSucceeded(unsupportedFormat);
+  assert.equal(unsupportedFormat.details["scalar"], "UnsupportedFormatError");
+  assert.equal(unsupportedFormat.details["json"], "UnsupportedFormatError");
+
   const pendingSchema = scenarioOf(results, "pending_schema_read");
   assertSucceeded(pendingSchema);
   // カラム追加のコミット前でも、カタログのスキーマで読み取りと削除ができる
@@ -366,8 +382,15 @@ test("Iceberg の仮想 FS 読み取りを一通り検証する", async ({ page,
   assert.equal(pendingSchema.details["beforeLabel"], undefined);
   assert.deepEqual(pendingSchema.details["streamedIds"], [1, 2]);
   assert.equal(pendingSchema.details["deleted"], 1);
+  assert.deepEqual(pendingSchema.details["deletionSpec"], { defaultSpecId: 0, specCount: 1 });
+  assert.deepEqual(pendingSchema.details["committedSpec"], { defaultSpecId: 1, specCount: 2 });
   // コミット後は、追加したカラムを持つ行だけが残る
   assert.deepEqual(pendingSchema.details["afterIds"], [2]);
+
+  const pendingExpiry = scenarioOf(results, "pending_schema_expiry");
+  assertSucceeded(pendingExpiry);
+  assert.deepEqual(pendingExpiry.details["notes"], ["retained"]);
+  assert.deepEqual(pendingExpiry.details["spec"], { defaultSpecId: 1, specCount: 2 });
 
   const autoCompaction = scenarioOf(results, "catalog_auto_compaction");
   assertSucceeded(autoCompaction);
@@ -571,8 +594,13 @@ test("Iceberg の仮想 FS 読み取りを一通り検証する", async ({ page,
 
   const jsonShreddedRestart = scenarioOf(results, "json_shredded_restart");
   assertSucceeded(jsonShreddedRestart);
+  assert.equal(jsonShreddedRestart.details["deleted"], 1);
   // Shredding の構成を変えて開き直すと拒否し、同じ構成なら開ける
   assert.equal(jsonShreddedRestart.details["mismatch"], "SchemaMismatchError");
+  assert.equal(jsonShreddedRestart.details["orderedDeleted"], 1);
+  assert.equal(jsonShreddedRestart.details["orderMismatch"], "SchemaMismatchError");
+  assert.equal(jsonShreddedRestart.details["boundaryMismatch"], "SchemaMismatchError");
+  assert.equal(jsonShreddedRestart.details["typeMismatch"], "SchemaMismatchError");
 
   const manifestAppend = scenarioOf(results, "manifest_append");
   assertSucceeded(manifestAppend);
@@ -1588,6 +1616,7 @@ test("別のタブがカラム追加後にそのカラムで spec を公開し�
     const state = await second.evaluate(() => window.icebergExperiment.icebergSpecState());
     assert.equal(state["defaultSpecId"], 0);
     assert.equal(state["specCount"], 2);
+    assert.deepEqual(state["fieldIds"], EXTENDED_FIELD_IDS);
     assert.equal(await second.evaluate(() => window.icebergExperiment.readIcebergShared()), 1);
   } finally {
     await second.evaluate(() => window.icebergExperiment.closeIcebergShared()).catch(() => {});
@@ -1648,6 +1677,55 @@ test("別のタブがスキーマを広げて公開しても、こちらの未�
   }
 });
 
+for (const encrypted of [false, true]) {
+  test(`${encrypted ? "暗号化" : "平文"} の未公開ファイルに別のタブで追加したカラムがあるときは、古い定義で公開しない`, async ({
+    page,
+  }) => {
+    const directory = `iceberg-unpublished-field-${crypto.randomUUID()}`;
+    const encryption = encrypted ? [...crypto.getRandomValues(new Uint8Array(32))] : undefined;
+    const second = await page.context().newPage();
+    try {
+      for (const tab of [page, second]) {
+        await tab.goto("/iceberg.html");
+        await tab.waitForFunction(() => typeof window.icebergExperiment === "object");
+        await tab.evaluate(
+          (options) =>
+            window.icebergExperiment.openIcebergShared(options.directory, options.encryption),
+          { directory, encryption },
+        );
+      }
+      await page.evaluate(() => {
+        window.icebergExperiment.appendIcebergShared();
+      });
+      assert.equal(await page.evaluate(() => window.icebergExperiment.commitIcebergShared()), 1);
+
+      // 新カラムの行は送信済みだが、スキーマを追加したタブはまだ commit していない。
+      await second.evaluate(() => window.icebergExperiment.registerExtendedIcebergShared());
+      await second.evaluate(() => {
+        window.icebergExperiment.appendExtendedIcebergShared();
+      });
+      assert.equal(await second.evaluate(() => window.icebergExperiment.readIcebergShared()), 1);
+      await assert.rejects(
+        page.evaluate(() => window.icebergExperiment.commitIcebergShared()),
+        /parquet field id mismatch: name=note/u,
+      );
+      assert.equal(await page.evaluate(() => window.icebergExperiment.readIcebergShared()), 1);
+
+      // 正しい定義で再試行でき、旧タブでの失敗を挟んでも追加した値が失われない。
+      assert.equal(await second.evaluate(() => window.icebergExperiment.commitIcebergShared()), 2);
+      assert.equal(await page.evaluate(() => window.icebergExperiment.commitIcebergShared()), 2);
+      assert.deepEqual(
+        await page.evaluate(() => window.icebergExperiment.readIcebergSharedNotes()),
+        ["", "adopted"],
+      );
+    } finally {
+      await second.evaluate(() => window.icebergExperiment.closeIcebergShared()).catch(() => {});
+      await page.evaluate(() => window.icebergExperiment.closeIcebergShared()).catch(() => {});
+      await second.close();
+    }
+  });
+}
+
 test("別のタブの spec の履歴を取り込んでも、未送信の行を失わない", async ({ page }) => {
   // 低レベル Store の登録を履歴に合わせ直すとき、Table を作り直すとメインスレッドに
   // 溜まっていた未送信の行が送信対象から外れて黙って失われる。spec の履歴だけが伸びた
@@ -1665,6 +1743,9 @@ test("別のタブの spec の履歴を取り込んでも、未送信の行を�
   assert.equal(result["publishedRows"], 2, "未送信の行が失われている");
   // スキーマの取り込みでは Table を作り直す
   assert.equal(result["replacedTable"], true, "スキーマの取り込みで Table を作り直していない");
+  // 登録側の ID と同じ参照を比較せず、同期直後と再登録後のそれぞれを検証する。
+  assert.deepEqual(result["synchronizedIds"], EXTENDED_FIELD_IDS);
+  assert.deepEqual(result["reregisteredIds"], EXTENDED_FIELD_IDS);
   // 旧スキーマの行は、置き換える前の flush で捨てられたことを通知する
   assert.equal(result["droppedRows"], 1, "旧スキーマの行を捨てたことを通知していない");
 });
@@ -1864,6 +1945,70 @@ test("タブをまたいだ初回登録でスキーマを広げても、別の�
   }
 });
 
+for (const required of [false, true]) {
+  test(`別のタブが ${required ? "必須" : "NULL 可"} カラムを追加した定義を初めて登録し、そのタブより先に公開できる`, async ({
+    page,
+  }) => {
+    const directory = `iceberg-extend-${crypto.randomUUID()}`;
+    const second = await page.context().newPage();
+    try {
+      for (const tab of [page, second]) {
+        await tab.goto("/iceberg.html");
+        await tab.waitForFunction(() => typeof window.icebergExperiment === "object");
+      }
+      // タブ A だけで拡張まで済ませ、旧スキーマのセグメントを未公開のまま確定させる。
+      await page.evaluate((name) => window.icebergExperiment.openIcebergShared(name), directory);
+      await page.evaluate((mandatory) => {
+        window.icebergExperiment.appendIcebergShared();
+        return window.icebergExperiment.extendIcebergSharedSchema(mandatory);
+      }, required);
+
+      // タブ B は既定値を指定せず、行も追加しない。拡張したのはタブ A なので、ワーカーの
+      // 登録が一致するだけでは、書き直しが必要なことも追加したカラムの既定値も分からない。
+      const publish = () =>
+        second.evaluate(
+          async (options) => {
+            const experiment = window.icebergExperiment;
+            await experiment.openIcebergUnregistered(options.directory);
+            try {
+              return await experiment.publishExistingIcebergExtension(options.required);
+            } finally {
+              await experiment.closeIcebergUnregistered();
+            }
+          },
+          { directory, required },
+        );
+      const result = await publish();
+      assert.equal(result.version, 1);
+      assert.deepEqual(result.rows, [
+        {
+          id: 1,
+          value: 1,
+          name: "shared",
+          ...(required ? { note: "backfilled", level: 42 } : { note: undefined }),
+        },
+      ]);
+      const state = await page.evaluate(() => window.icebergExperiment.icebergSpecState());
+      assert.deepEqual(
+        state["fieldIds"],
+        required
+          ? {
+              ...EXTENDED_FIELD_IDS,
+              fields: [...EXTENDED_FIELD_IDS.fields, { name: "level", id: 6 }],
+            }
+          : EXTENDED_FIELD_IDS,
+      );
+
+      // タブ A に残った変更の処理でも、公開後に同じ定義で開き直した場合も版を進めない。
+      assert.equal(await page.evaluate(() => window.icebergExperiment.commitIcebergShared()), 1);
+      assert.deepEqual(await publish(), result);
+    } finally {
+      await page.evaluate(() => window.icebergExperiment.closeIcebergShared()).catch(() => {});
+      await second.close();
+    }
+  });
+}
+
 test("タブをまたいだ初回登録で既定値のない必須カラムを追加すると、エンジンを変更せずに SchemaMismatchError になる", async ({
   page,
 }) => {
@@ -2057,7 +2202,7 @@ test("タブをまたいだ初回登録で Object.prototype と同名の NULL �
   page,
 }) => {
   // タブ A が旧スキーマで行を追加して flush だけし、commit しない間、タブ B が登録なしで
-  // toString を NULL を許容するカラムとして追加したスキーマの openTable() を初めて呼ぶ。
+  // toString と __proto__ を NULL を許容するカラムとして追加したスキーマの openTable() を初めて呼ぶ。
   // 既定値は要らないが、commit 時の書き直しで wasm へ既定値を渡す経路が継承した
   // Object.prototype.toString を既定値と取り違えると、旧スキーマの行が関数の文字列表現で
   // 埋まってしまう。NULL のまま書き直せることを確かめる
@@ -2091,13 +2236,13 @@ test("タブをまたいだ初回登録で Object.prototype と同名の NULL �
     const secondRead = await second.evaluate(() =>
       window.icebergExperiment.readPrototypeIcebergUnregistered(),
     );
-    // 旧スキーマの行の toString は NULL のままであり、旧スキーマの行を関数の文字列表現で
-    // 埋めていない。新しい行は明示した値を持つ
+    // 旧スキーマの行の toString と __proto__ はどちらも NULL のままであり、継承した
+    // プロパティを文字列にして埋めていない。新しい行は明示した値を持つ。
     assert.deepEqual(
       secondRead.rows,
       [
-        { id: 1, toString: "<null>" },
-        { id: 2, toString: "explicit" },
+        { id: 1, toString: "<null>", prototype: "<null>" },
+        { id: 2, toString: "explicit", prototype: "own" },
       ],
       `継承したプロパティを既定値として書き込んでいる: ${JSON.stringify(secondRead)}`,
     );
@@ -2106,15 +2251,17 @@ test("タブをまたいだ初回登録で Object.prototype と同名の NULL �
       0,
       `初回登録したタブが行を捨てている: ${JSON.stringify(secondRead)}`,
     );
-    // 旧スキーマのままのタブ A からも、同じ行を読める
+    // 通常のオブジェクトへの代入でスキーマを復元すると __proto__ が失われ、タブ A の
+    // 低レベル Store がカラム数と ID 数の違いで登録を拒否する。取り込みだけなら版は増えない。
+    assert.equal(await page.evaluate(() => window.icebergExperiment.commitIcebergShared()), 1);
     const firstRead = await page.evaluate(() =>
       window.icebergExperiment.readIcebergSharedPrototype(),
     );
     assert.deepEqual(
       firstRead.rows,
       [
-        { id: 1, toString: "<null>" },
-        { id: 2, toString: "explicit" },
+        { id: 1, toString: "<null>", prototype: "<null>" },
+        { id: 2, toString: "explicit", prototype: "own" },
       ],
       `先に登録したタブから公開した行を読めない: ${JSON.stringify(firstRead)}`,
     );
@@ -2414,6 +2561,226 @@ test("初回 commit の前に 2 回スキーマを広げ、既定値を省略し
     ],
     partitionColumnId: 4,
   });
+});
+
+test("初回 commit の前にスキーマを広げた後に再起動しても、field ID を保って公開できる", async ({
+  page,
+}) => {
+  // 初回の公開より前にスキーマを広げると、旧スキーマの未公開セグメントが残る。再起動すると
+  // エンジンの登録が消え、カタログにもレコードが無いため、Footer に書かれた field ID を
+  // 読み取らないとエンジンが列の順番で ID を振り直し、commit が恒久的に失敗する
+  const directory = `iceberg-schema-restart-${crypto.randomUUID()}`;
+  await page.goto("/iceberg.html");
+  await page.waitForFunction(() => typeof window.icebergExperiment === "object");
+  const result = await page.evaluate(
+    (name) => window.icebergExperiment.schemaExtensionRestartBeforeFirstCommit(name),
+    directory,
+  );
+  assert.equal(
+    result["hadCatalogRecord"],
+    false,
+    `カタログにレコードがある状態で再起動を確かめている: ${JSON.stringify(result)}`,
+  );
+  assert.equal(
+    result["narrowError"],
+    "SchemaMismatchError",
+    `復旧セグメントより狭いスキーマでの再登録が拒否されていない: ${JSON.stringify(result)}`,
+  );
+  assert.equal(result["droppedRows"], 0, `行を捨てている: ${JSON.stringify(result)}`);
+  // 旧スキーマの行は追加カラムの既定値で埋まり、再起動後に追加した行も読める
+  assert.deepEqual(
+    result["rows"],
+    [
+      { id: 1, note: "backfilled", level: 42 },
+      { id: 2, note: "explicit", level: 7 },
+      { id: 3, note: "reopened", level: 8 },
+    ],
+    `旧スキーマの行が既定値で埋まっていない: ${JSON.stringify(result)}`,
+  );
+  // 拡張スキーマのフィールド ID は、初回の公開より前に広げたときの採番のままである
+  assert.deepEqual(
+    result["fieldIds"],
+    {
+      fields: [
+        { name: "id", id: 1 },
+        { name: "value", id: 2 },
+        { name: "name", id: 3 },
+        { name: "note", id: 5 },
+        { name: "level", id: 6 },
+      ],
+      partitionColumnId: 4,
+    },
+    `再起動でフィールド ID が変わっている: ${JSON.stringify(result)}`,
+  );
+});
+
+test("暗号化ストアでも初回公開前の再起動で field ID と Shredding を保って公開できる", async ({
+  page,
+}) => {
+  const directory = `iceberg-encrypted-restart-${crypto.randomUUID()}`;
+  await page.goto("/iceberg.html");
+  await page.waitForFunction(() => typeof window.icebergExperiment === "object");
+  const result = await page.evaluate(
+    (name) => window.icebergExperiment.encryptedRestartBeforeFirstCommit(name),
+    directory,
+  );
+  assert.equal(
+    result["hadCatalogRecord"],
+    false,
+    `カタログにレコードがある状態で再起動を確かめている: ${JSON.stringify(result)}`,
+  );
+  assert.deepEqual(
+    result["scalarRows"],
+    [
+      { id: 1, note: "backfilled", level: 42 },
+      { id: 2, note: "explicit", level: 7 },
+      { id: 3, note: "reopened", level: 8 },
+    ],
+    `暗号化ストアの復旧でスキーマ拡張の行が読めない: ${JSON.stringify(result)}`,
+  );
+  assert.deepEqual(
+    result["jsonStatuses"],
+    [200, 201],
+    `暗号化ストアの復旧で Shredding した JSON の行が読めない: ${JSON.stringify(result)}`,
+  );
+  assert.deepEqual(
+    result["scalarFieldIds"],
+    {
+      fields: [
+        { name: "id", id: 1 },
+        { name: "value", id: 2 },
+        { name: "name", id: 3 },
+        { name: "note", id: 5 },
+        { name: "level", id: 6 },
+      ],
+      partitionColumnId: 4,
+    },
+    `暗号化ストアの復旧で field ID が変わっている: ${JSON.stringify(result)}`,
+  );
+  assert.deepEqual(
+    result["jsonFieldIds"],
+    {
+      fields: [
+        { name: "event_time", id: 1 },
+        { name: "sampled_at", id: 2 },
+        { name: "status", id: 3 },
+        { name: "payload", id: 4 },
+      ],
+      partitionColumnId: 5,
+    },
+    `暗号化ストアの復旧で JSON テーブルの field ID が変わっている: ${JSON.stringify(result)}`,
+  );
+});
+
+test("旧採番の合成カラム ID を持つ未公開セグメントを、再起動後も同じ ID で公開できる", async ({
+  page,
+}) => {
+  // 旧版は合成カラムの ID を 1,000,000 に固定していた。カタログにレコードが無い状態で
+  // 再起動すると、新しい既定の採番とは一致しないため、Footer から読み取った ID を
+  // 登録へ渡さないと commit が恒久的に失敗する
+  const directory = `iceberg-legacy-partition-id-${crypto.randomUUID()}`;
+  await page.goto("/iceberg.html");
+  await page.waitForFunction(() => typeof window.icebergExperiment === "object");
+  const result = await page.evaluate(
+    (name) => window.icebergExperiment.legacyPartitionColumnIdRestart(name),
+    directory,
+  );
+  assert.equal(
+    result["hadCatalogRecord"],
+    false,
+    `カタログにレコードがある状態で再起動を確かめている: ${JSON.stringify(result)}`,
+  );
+  assert.deepEqual(
+    result["scalarRows"],
+    [
+      { id: 1, name: "legacy" },
+      { id: 2, name: "new" },
+    ],
+    `旧採番のテーブルの行を読めない: ${JSON.stringify(result)}`,
+  );
+  assert.deepEqual(
+    result["scalarFieldIds"],
+    {
+      fields: [
+        { name: "id", id: 1 },
+        { name: "value", id: 2 },
+        { name: "name", id: 3 },
+      ],
+      partitionColumnId: 1_000_000,
+    },
+    `旧採番の合成カラム ID が引き継がれていない: ${JSON.stringify(result)}`,
+  );
+  assert.equal(
+    result["jsonCount"],
+    2,
+    `旧採番の JSON テーブルの行を読めない: ${JSON.stringify(result)}`,
+  );
+  assert.deepEqual(
+    result["jsonStatuses"],
+    [200, 201],
+    `旧採番の JSON テーブルの内容が読めない: ${JSON.stringify(result)}`,
+  );
+  assert.deepEqual(
+    result["jsonFieldIds"],
+    {
+      fields: [
+        { name: "event_time", id: 1 },
+        { name: "sampled_at", id: 2 },
+        { name: "status", id: 3 },
+        { name: "payload", id: 4 },
+      ],
+      partitionColumnId: 1_000_000,
+    },
+    `旧採番の JSON テーブルの field ID が引き継がれていない: ${JSON.stringify(result)}`,
+  );
+});
+
+test("初回公開前の再起動では Shredding の不一致と必須カラムの既定値不足を登録時に拒否する", async ({
+  page,
+}) => {
+  const directory = `iceberg-restart-mismatch-${crypto.randomUUID()}`;
+  await page.goto("/iceberg.html");
+  await page.waitForFunction(() => typeof window.icebergExperiment === "object");
+  const result = await page.evaluate(
+    (name) => window.icebergExperiment.restartBeforeFirstCommitRejectsMismatch(name),
+    directory,
+  );
+  assert.equal(
+    result["shreddedError"],
+    "SchemaMismatchError",
+    `Shredding の不一致が登録時に拒否されていない: ${JSON.stringify(result)}`,
+  );
+  assert.equal(
+    result["defaultsError"],
+    "SchemaMismatchError",
+    `必須カラムの既定値不足が登録時に拒否されていない: ${JSON.stringify(result)}`,
+  );
+  assert.deepEqual(
+    result["scalarRows"],
+    [
+      { id: 1, note: "backfilled", level: 42 },
+      { id: 2, note: "explicit", level: 7 },
+    ],
+    `既定値で埋めた行を公開できていない: ${JSON.stringify(result)}`,
+  );
+  assert.deepEqual(
+    result["jsonStatuses"],
+    [200, 201],
+    `Shredding した JSON テーブルの行を公開できていない: ${JSON.stringify(result)}`,
+  );
+  assert.deepEqual(
+    result["jsonFieldIds"],
+    {
+      fields: [
+        { name: "event_time", id: 1 },
+        { name: "sampled_at", id: 2 },
+        { name: "status", id: 3 },
+        { name: "payload", id: 4 },
+      ],
+      partitionColumnId: 5,
+    },
+    `復旧した JSON テーブルの field ID が引き継がれていない: ${JSON.stringify(result)}`,
+  );
 });
 
 test("スキーマの書き換えに失敗しても、書き換え中に別のタブが確定させたセグメントを失わない", async ({

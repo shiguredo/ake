@@ -48,7 +48,8 @@ impl Engine {
     /// - `name`: カラム名
     /// - `column_type`: データ型
     /// - `nullable`: NULL を許容するかどうか
-    /// - `id`: Iceberg の field ID。省略した場合はエンジンが割り当てる
+    /// - `id`: Iceberg の field ID。省略した場合、新しいカラムにはエンジンが ID を割り当て、
+    ///   既存のカラムは [`Engine::alter_table`] で元の ID を引き継ぐ
     #[wasm_bindgen(js_name = schemaAdd)]
     pub fn schema_add(
         &mut self,
@@ -128,6 +129,15 @@ impl Engine {
     /// パーティションになる。値 transform (`identity`、`bucket[N]`、`void`) の
     /// カラムは Int64 でなければならない (identity transform だけは String も受け付ける)。
     ///
+    /// `partition_column_id` はパーティション用カラム `_ake_partition_start` の Iceberg の
+    /// field ID であり、partition spec の field ID とは異なる。明示した ID の最大値の次から、
+    /// すべて省略した場合は 1 から、未指定のユーザーカラムに順に割り当てる。
+    /// `partition_column_id` を省略した場合は最後に割り当てる。
+    ///
+    /// パーティション用カラムを含めて、ID は 1 以上 [`ake::iceberg::schema::MAX_FIELD_ID`] 以下で
+    /// 重複してはならない。この条件を満たさない場合や採番できる ID がない場合は [`JsError`] を
+    /// 返す。スキーマやパーティションが不正な場合、テーブルの登録に失敗した場合も同様である。
+    ///
     /// 成功しても失敗しても、組み立て中のスキーマは空になる。
     #[wasm_bindgen(js_name = createTable)]
     pub fn create_table(
@@ -159,6 +169,11 @@ impl Engine {
     /// 1 つ以上のフィールドの指定を並べた配列である。`default_spec_id` は、新しい書き込みに
     /// 使う spec の ID であり、履歴の添字である。既存のストアを開き直すときに、カタログに
     /// 記録した履歴を渡す。
+    ///
+    /// `partition_column_id` にはカタログに記録した `_ake_partition_start` の field ID を渡す。
+    /// 省略した場合はユーザーカラムの最大 ID の次を割り当てる。ID の範囲、重複、採番に関する
+    /// 制約と [`JsError`] を返す条件は [`Engine::create_table`] と同じである。履歴が不正な場合や
+    /// `default_spec_id` が履歴にない場合も [`JsError`] を返す。
     ///
     /// 成功しても失敗しても、組み立て中のスキーマは空になる。
     #[wasm_bindgen(js_name = createTableWithHistory)]
@@ -217,6 +232,7 @@ impl Engine {
     ///
     /// `{"fields":[{"name":"id","id":1}],"partitionColumnId":2}` の形である。共有している
     /// エンジンの既存登録から field ID を読み、metadata.json と一致させるために使う。
+    /// `table` が未登録の場合は [`JsError`] を返す。
     #[wasm_bindgen(js_name = tableFieldIds)]
     pub fn table_field_ids(&self, table: u32) -> Result<String, JsError> {
         let table_id = TableId::new(table);
@@ -242,6 +258,12 @@ impl Engine {
     }
 
     /// 組み立てたスキーマで、テーブルのスキーマを末尾に広げる。
+    ///
+    /// 既存のカラムの field ID は省略しても引き継ぐ。追加するカラムは左から順に、
+    /// パーティション用カラムを含むそれまでの最大 ID を超える ID を指定するか、省略して
+    /// 最大 ID の次を割り当てる。既存のカラムを削除するか、名前、型、NULL の許容、並び、
+    /// または ID を変更する場合は [`JsError`] を返す。未登録のテーブルを指定した場合、
+    /// 追加する ID が不正な場合、または採番できる ID がない場合も同様である。
     ///
     /// 成功しても失敗しても、組み立て中のスキーマは空になる。
     #[wasm_bindgen(js_name = alterTable)]

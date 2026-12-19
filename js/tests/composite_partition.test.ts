@@ -5,11 +5,9 @@
 // 固定する。manifest と manifest list の Avro の読み戻しは Rust の単体テストで、DuckDB からの
 // 読み取りは E2E で確かめる。
 
-import { readFile } from "node:fs/promises";
-
 import { assert, test } from "vite-plus/test";
 
-import { EngineRunner } from "../src/engine.ts";
+import type { EngineRunner } from "../src/engine.ts";
 import { toIcebergCatalogRecord } from "../src/iceberg/catalog.ts";
 import {
   expectedPartitionSpec,
@@ -21,6 +19,7 @@ import { normalizePartition, validatePartition } from "../src/partition.ts";
 import type { FieldDefinition } from "../src/schema.ts";
 import { parseSealedSegmentPath } from "../src/segment_path.ts";
 import { MemoryStorage } from "../src/storage/memory.ts";
+import { snapshotOf, startTestEngine } from "./helpers/iceberg_records.ts";
 
 /** テストで使うストアのディレクトリ名 */
 const DIRECTORY = "ake-composite";
@@ -88,9 +87,7 @@ function storedFields(first: number, second: number): readonly FieldDefinition[]
 }
 
 test("末尾追加で合成カラムの ID を動かさず、既存の最大 ID の次から採番する", async () => {
-  const { runner } = await EngineRunner.start(await loadWasm(), new MemoryStorage(), options(), {
-    onSegmentFailed: (path) => assert.fail(`セグメントの書き込みに失敗した: ${path}`),
-  });
+  const runner = await startTestEngine(new MemoryStorage());
   try {
     // 最大 ID を持つのが合成列の場合と、ユーザー列の場合の両方を検証する。
     runner.createTable("fresh", FIELDS, PARTITION);
@@ -134,26 +131,30 @@ test("末尾追加で合成カラムの ID を動かさず、既存の最大 ID 
   }
 });
 
-/** エンジンの設定を作る。実時刻の起点は 0 に固定する */
-function options(): Parameters<typeof EngineRunner.start>[2] {
-  return {
-    initialClock: { wallMs: 0, monotonicMs: 0 },
-    rowGroupTargetBytes: 256 * 1024,
-    rowGroupIntervalMs: 5000,
-    segmentMaxBytes: 32 * 1024 * 1024,
-    segmentIntervalMs: 300_000,
-    maxPendingIoBytes: 16 * 1024 * 1024,
-    compactionMinSegments: 0,
-    compression: "zstd",
-    statistics: true,
-  };
-}
-
-/** ビルド済みの Wasm を読み込む */
-async function loadWasm(): Promise<Uint8Array<ArrayBuffer>> {
-  const bytes = await readFile(new URL("../src/wasm/ake_wasm_bg.wasm", import.meta.url));
-  return new Uint8Array(bytes);
-}
+test("JSON の field ID の個数は型付きカラムと payload の列数に一致しなければならない", async () => {
+  const runner = await startTestEngine(new MemoryStorage());
+  const columns = [{ name: "id", key: "id", type: "int64", nullable: false }] as const;
+  const partition = [{ transform: "hour" }] as const;
+  try {
+    // 個々の ID は有効な値にし、Wasm 側で ID の不足と余分な ID の両方を検出させる。
+    for (const ids of [[42], [42, 7, 11]]) {
+      assert.throws(() => {
+        runner.createJsonTable(TABLE, columns, "payload", [], partition, ids, 20);
+      }, `json field ids length mismatch: expected=2, actual=${ids.length}`);
+    }
+    // 正しい数なら同じテーブル名で登録し直せる。合成カラムの ID は配列には含めない。
+    runner.createJsonTable(TABLE, columns, "payload", [], partition, [42, 7], 20);
+    assert.deepEqual(runner.fieldIdsOf(TABLE), {
+      fields: [
+        { name: "id", id: 42 },
+        { name: "payload", id: 7 },
+      ],
+      partitionColumnId: 20,
+    });
+  } finally {
+    await runner.close();
+  }
+});
 
 /** id と kind の並びから、バッチのカラムを作る */
 function columnsOf(ids: readonly number[], kinds: readonly string[]) {
@@ -170,11 +171,7 @@ async function writeCompositeTable(kinds: readonly string[]): Promise<{
   readonly written: ReturnType<EngineRunner["segments"]>;
 }> {
   const storage = new MemoryStorage();
-  const { runner } = await EngineRunner.start(await loadWasm(), storage, options(), {
-    onSegmentFailed: (path) => {
-      assert.fail(`セグメントが破棄された: ${path}`);
-    },
-  });
+  const runner = await startTestEngine(storage);
   try {
     runner.createTable(TABLE, FIELDS, PARTITION);
     const ids = kinds.map((_, index) => index + 1);
@@ -217,36 +214,6 @@ function summariesOf(entry: Record<string, unknown>): readonly unknown[] {
   return summaries;
 }
 
-/** エンジンのセグメントを、ストアの snapshot() が返す形にする */
-function snapshotOf(storage: MemoryStorage, written: ReturnType<EngineRunner["segments"]>) {
-  const segments = written.map((segment) => ({
-    id: `${segment.table}/${segment.partitionName}/${segment.sequence}-${segment.lastSequence}`,
-    path: segment.path,
-    table: segment.table,
-    partitionStartMs: segment.partitionStartMs,
-    partitionIsTime: segment.partitionIsTime,
-    partitionName: segment.partitionName,
-    partitionSpecId: segment.partitionSpecId,
-    sequence: segment.sequence,
-    lastSequence: segment.lastSequence,
-    bytes: segment.bytes,
-    rows: segment.rows,
-  }));
-  const paths = new Map(segments.map((segment, index) => [segment, written[index]?.path ?? ""]));
-  return {
-    segments,
-    getFile: (segment: (typeof segments)[number]) => {
-      const path = paths.get(segment);
-      const bytes = path === undefined ? undefined : storage.files.get(path);
-      if (path === undefined || bytes === undefined) {
-        return Promise.reject(new Error(`セグメントのファイルが無い: id=${segment.id}`));
-      }
-      return Promise.resolve(new File([new Uint8Array(bytes)], path));
-    },
-    close: () => Promise.resolve(),
-  };
-}
-
 test("複合キーは型付きのコンポーネントを `.` で結合したパスになり、spec は 2 フィールドになる", async () => {
   const { runner, storage, written } = await writeCompositeTable(["a", "b", "a"]);
   try {
@@ -264,7 +231,7 @@ test("複合キーは型付きのコンポーネントを `.` で結合したパ
       assert.equal(segment.partitionStartMs, 0);
     }
 
-    const snapshot = snapshotOf(storage, written);
+    const snapshot = snapshotOf(written, storage);
     const built = await buildIcebergFromFields({
       directory: DIRECTORY,
       table: TABLE,

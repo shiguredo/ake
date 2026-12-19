@@ -1,7 +1,7 @@
 // テストで使う、実際のエンジンが書いた Parquet から組み立てたカタログレコードと、
 // metadata.json を読み取るための関数をまとめる。
 //
-// モックを使わず、エンジンに 2 つのパーティションへ書き込ませ、そのセグメントから
+// モックを使わず、エンジンに 2 つのパーティションへ書き込ませ、セグメントと
 // エンジンの登録結果から本物のカタログレコードを組み立てる。削除スナップショットの
 // テストは、このレコードだけを入力にする。
 
@@ -14,7 +14,7 @@ import { toIcebergCatalogRecord } from "../../src/iceberg/catalog.ts";
 import type { IcebergCatalogDataFile, CatalogRecord } from "../../src/iceberg/catalog.ts";
 import { buildIcebergFromFields, resolvedSchemaOf } from "../../src/iceberg/export.ts";
 import { fieldsOf } from "../../src/schema.ts";
-import type { Schema } from "../../src/schema.ts";
+import type { PartitionSpec, Schema } from "../../src/schema.ts";
 import { MemoryStorage } from "../../src/storage/memory.ts";
 import type { SegmentInfo, Snapshot } from "../../src/store.ts";
 import type { EngineOptions, SegmentInfo as WasmSegmentInfo } from "../../src/wasm.ts";
@@ -73,6 +73,24 @@ export async function startTestEngine(storage: MemoryStorage): Promise<EngineRun
   return runner;
 }
 
+/** 公開 API で再出力できるよう、エンジンの採番とセグメントから対象版のカタログを作る */
+export async function snapshotWithCatalog(
+  runner: EngineRunner,
+  storage: MemoryStorage,
+  schema: Schema,
+  partitions?: readonly PartitionSpec[],
+) {
+  const snapshot = snapshotOf(runner.segments(), storage);
+  const built = await buildIcebergFromFields({
+    directory: DIRECTORY,
+    table: TABLE,
+    snapshot,
+    ...resolvedSchemaOf(fieldsOf(schema), runner.fieldIdsOf(TABLE)),
+    ...(partitions === undefined ? {} : { partitions }),
+  });
+  return { ...snapshot, records: new Map([[TABLE, toIcebergCatalogRecord(built)]]) };
+}
+
 /** 合成カラムの後で label を追加し、列順と ID が異なるスナップショットを作る */
 export async function snapshotWithAddedColumn() {
   const storage = new MemoryStorage();
@@ -83,18 +101,11 @@ export async function snapshotWithAddedColumn() {
     runner.alterTable(TABLE, fieldsOf(schema));
     assert.equal(runner.append(TABLE, columnsOf([11]), 0), "ok");
     await runner.commit();
-    const snapshot = snapshotOf(runner.segments(), storage);
-    const built = await buildIcebergFromFields({
-      directory: DIRECTORY,
-      table: TABLE,
-      snapshot,
-      ...resolvedSchemaOf(fieldsOf(schema), runner.fieldIdsOf(TABLE)),
-    });
     return {
       directory: DIRECTORY,
       table: TABLE,
       schema,
-      snapshot: { ...snapshot, records: new Map([[TABLE, toIcebergCatalogRecord(built)]]) },
+      snapshot: await snapshotWithCatalog(runner, storage, schema),
     };
   } finally {
     await runner.close();
@@ -141,21 +152,13 @@ export async function buildTwoPartitionRecord(
 
 /** エンジンが確定したファイルだけを読めるメモリ上のスナップショットを作る */
 export function snapshotOf(written: readonly WasmSegmentInfo[], storage: MemoryStorage): Snapshot {
-  // ストアの snapshot() が返す形に合わせる。ID の作り方は src/store.ts と同じである
+  // ストアの snapshot() と同様に、開始時刻が同じ値 transform のパーティションも
+  // ディレクトリ名で区別し、spec ID と transform の結果をそのまま残す。
   const paths = new Map<SegmentInfo, string>();
   const segments: SegmentInfo[] = written.map((segment) => {
     const info: SegmentInfo = {
-      id: `${segment.table}/${segment.partitionStartMs}/${segment.sequence}-${segment.lastSequence}`,
-      path: segment.path,
-      table: segment.table,
-      partitionStartMs: segment.partitionStartMs,
-      partitionIsTime: segment.partitionIsTime,
-      partitionName: segment.path.split("/").at(-2) ?? "",
-      partitionSpecId: segment.partitionSpecId,
-      sequence: segment.sequence,
-      lastSequence: segment.lastSequence,
-      bytes: segment.bytes,
-      rows: segment.rows,
+      ...segment,
+      id: `${segment.table}/${segment.partitionName}/${segment.sequence}-${segment.lastSequence}`,
     };
     paths.set(info, segment.path);
     return info;

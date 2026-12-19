@@ -70,7 +70,9 @@ export type {
   ParquetReadableColumnType,
   ParquetReadResult,
   ParquetSource,
+  ParquetShreddedColumnType,
   ParquetVariantColumnData,
+  ParquetVariantShreddedField,
   ParquetVariantReadResult,
   ReadParquetOptions,
 } from "./parquet.ts";

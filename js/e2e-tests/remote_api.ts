@@ -27,8 +27,6 @@ export interface BrowserRestConfig {
   readonly namespace: readonly string[];
   /** 対象のテーブル */
   readonly table: string;
-  /** updateTable で送る Idempotency-Key。省略した場合は送らない */
-  readonly idempotencyKey?: string;
 }
 
 /** ブラウザから S3 Tables を操作するための設定 */
@@ -99,6 +97,8 @@ export interface BrowserPushConfig {
   readonly firstId?: number;
   /** 次に書く行の id。省略した場合は 2 */
   readonly secondId?: number;
+  /** 合成列の ID が決まってから label を追加して、列の並びと ID の順序を変える */
+  readonly addLabelColumn?: boolean;
   /** 最初の push が失敗したら、同じスナップショットでもう一度 push するか */
   readonly retryFirstPush?: boolean;
 }
@@ -121,12 +121,95 @@ export interface BrowserPushResult {
   readonly second: BrowserPushStepResult;
   /** 同じスナップショットをもう一度 push した結果 */
   readonly third: BrowserPushStepResult;
+  /** push 後のローカルの metadata から読み直した列順の field ID */
+  readonly localFieldIds: readonly number[];
   /** リモートのテーブルの UUID */
   readonly tableUuid: string;
   /** リモートのテーブルの場所 */
   readonly location: string;
   /** 最初の push が失敗したときのエラー。失敗しなかった場合は undefined */
   readonly firstError?: string;
+}
+
+/** partition spec のフィールド 1 つ分の値 */
+export interface BrowserPartitionFieldResult {
+  /** 変換元の列の field ID */
+  readonly sourceId: number;
+  /** パーティションのフィールドの field ID */
+  readonly fieldId: number;
+  /** パーティションのフィールドの名前 */
+  readonly name: string;
+  /** transform の名前 */
+  readonly transform: string;
+}
+
+/** ブラウザから複合 partition のテーブルを push した結果 */
+export interface BrowserPartitionedPushResult {
+  /** 1 回分の push の結果 */
+  readonly step: BrowserPushStepResult;
+  /** push 後のローカルの metadata から読み直した列順の field ID */
+  readonly localFieldIds: readonly number[];
+  /** push 後のローカルの metadata にある既定の partition spec */
+  readonly localPartitionSpec: {
+    readonly specId: number;
+    readonly fields: readonly BrowserPartitionFieldResult[];
+  };
+  /** リモートのテーブルの UUID */
+  readonly tableUuid: string;
+  /** リモートのテーブルの場所 */
+  readonly location: string;
+}
+
+/** ブラウザから JSON テーブルを 2 回 push した結果 */
+export interface BrowserJsonPushResult {
+  /** 1 回目の push */
+  readonly first: BrowserPushStepResult;
+  /** 2 回目の push */
+  readonly second: BrowserPushStepResult;
+  /** push 後のローカルの metadata から読み直した列順の field ID */
+  readonly localFieldIds: readonly number[];
+  /** リモートのテーブルの UUID */
+  readonly tableUuid: string;
+  /** リモートのテーブルの場所 */
+  readonly location: string;
+}
+
+/** 確定した拒否を受けた後に push し直した結果 */
+export interface BrowserRejectedCommitResult {
+  /** 最初の push が返したエラー */
+  readonly firstError: string;
+  /** 2 回目の push の結果 */
+  readonly second: BrowserPushStepResult;
+  /** リモートのテーブルの UUID */
+  readonly tableUuid: string;
+  /** リモートのテーブルの場所 */
+  readonly location: string;
+}
+
+/** 増分 push が失敗した後に push し直した結果 */
+export interface BrowserIncrementalPushResult {
+  /** 最初の push の結果 */
+  readonly first: BrowserPushStepResult;
+  /** 増分 push が返したエラー */
+  readonly error: string;
+  /** 失敗後に push し直した結果 */
+  readonly second: BrowserPushStepResult;
+  /** リモートのテーブルの UUID */
+  readonly tableUuid: string;
+  /** リモートのテーブルの場所 */
+  readonly location: string;
+}
+
+/** コンパクションでファイルを置き換えた後に push した結果 */
+export interface BrowserCompactPushResult {
+  /** 最初の push の結果 */
+  readonly first: BrowserPushStepResult;
+  /** コンパクション後の push が返したエラー。失敗しなかった場合は none */
+  readonly error: string;
+  /** リモートのテーブルの UUID */
+  readonly tableUuid: string;
+  /** リモートのテーブルの場所 */
+  readonly location: string;
 }
 
 /** ブラウザのリモート結合テストで使う API */
@@ -145,8 +228,53 @@ export interface RemoteAkeTestApi {
   readonly s3TablesCreate: (config: BrowserS3TablesConfig) => Promise<BrowserS3TablesResult>;
   /** ローカルのテーブルを 3 回 push し、初回作成、更新、同じスナップショットの再 push を確かめる */
   readonly pushLocalTable: (config: BrowserPushConfig) => Promise<BrowserPushResult>;
+  /** 1 行を追記して 1 回だけ push し、送信結果とローカルから読み直した最新の ID を返す */
+  readonly pushRow: (
+    config: BrowserPushConfig,
+    row: { readonly id: number; readonly label: string },
+  ) => Promise<BrowserPushStepResult & { readonly currentLocalSnapshotId: string }>;
   /** 既存のストアを開き直し、データを追加せずに push する */
   readonly pushUnchangedTable: (config: BrowserPushConfig) => Promise<string>;
+  /** 宛先の push 状態を消して初期化する */
+  readonly initializePushState: (config: BrowserPushConfig) => Promise<void>;
+  /** 閉じたストアで initializePushState を呼んだときのエラーを返す */
+  readonly initializePushStateClosed: (config: BrowserPushConfig) => Promise<string>;
+  /** 不正な対象指定で initializePushState を呼んだときの項目ごとのエラーを返す */
+  readonly initializePushStateInvalid: (
+    config: BrowserPushConfig,
+  ) => Promise<Readonly<Record<string, string>>>;
+  /** このディレクトリの保存済み push 状態を、検証に通らない旧形式の記録へ書き換える */
+  readonly writeLegacyPushState: (config: BrowserPushConfig) => Promise<void>;
+  /** 同じスナップショットを並行して初回 push し、両方のリモートのスナップショット ID を返す */
+  readonly pushConcurrently: (config: BrowserPushConfig) => Promise<readonly [string, string]>;
+  /** 複合 partition のテーブルを push し、ローカルの既定の partition spec と結果を返す */
+  readonly pushPartitionedTable: (
+    config: BrowserPushConfig,
+  ) => Promise<BrowserPartitionedPushResult>;
+  /** JSON テーブルを 2 回 push し、結果とローカルの field ID を返す */
+  readonly pushJsonTable: (config: BrowserPushConfig) => Promise<BrowserJsonPushResult>;
+  /** 最初の push がカタログに拒否された後で push し直し、最初のエラーと 2 回目の結果を返す */
+  readonly pushAfterRejectedCommit: (
+    config: BrowserPushConfig,
+  ) => Promise<BrowserRejectedCommitResult>;
+  /** 初回 push の後に追記し、増分 push が拒否された後で push し直す */
+  readonly pushAfterRejectedIncremental: (
+    config: BrowserPushConfig,
+  ) => Promise<BrowserIncrementalPushResult>;
+  /** 初回 push の後に追記し、増分 push の応答を失った後で再送する */
+  readonly retryIncrementalPush: (
+    config: BrowserPushConfig,
+  ) => Promise<BrowserIncrementalPushResult>;
+  /** 初回 push の後にファイルをコンパクションで置き換え、次の push のエラーを返す */
+  readonly pushThenCompact: (config: BrowserPushConfig) => Promise<BrowserCompactPushResult>;
+  /** ローカルのストアとカタログと push 状態を破棄する */
+  readonly destroyStore: (directory: string) => Promise<void>;
+  /** ディレクトリに属する push 状態のキーを返す */
+  readonly listPushStateKeys: (directory: string) => Promise<readonly string[]>;
+  /** push 状態のすべてのキーを返す */
+  readonly listAllPushStateKeys: () => Promise<readonly string[]>;
+  /** 状態として読めない記録を、指定したキーで保存する */
+  readonly writeInvalidPushState: (key: string) => Promise<void>;
 }
 
 declare global {

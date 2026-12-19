@@ -170,8 +170,13 @@ impl Field {
 
     /// Parquet に書く field ID を指定する。
     ///
-    /// 省略すると、テーブルへの登録時にエンジンが採番する。
-    /// Parquet エンコーダーに直接渡した場合は ID を書かない。
+    /// このメソッドと [`Schema::new`] では ID を検証しない。テーブルに登録する場合は
+    /// 1 以上 [`crate::iceberg::schema::MAX_FIELD_ID`] 以下で、パーティション用カラムを
+    /// 含めて重複しない ID を使う。省略時の採番と変更時の制約は
+    /// [`crate::iceberg::schema::resolve_field_ids`] を参照。
+    ///
+    /// エンジンを通さず Parquet エンコーダーに直接渡した場合は、指定した ID をそのまま
+    /// 書き、指定しなければ ID を書かない。
     pub fn with_field_id(mut self, field_id: i32) -> Self {
         self.field_id = Some(field_id);
         self
@@ -180,6 +185,8 @@ impl Field {
 
 impl Field<i32> {
     /// 確定した ID を明示した Parquet のカラム定義を作る。
+    ///
+    /// 型、NULL の許容、VARIANT の切り出し定義は変えず、ID を `Some` で包む。
     pub fn to_parquet_field(&self) -> Field {
         self.clone().map_id(Some(self.field_id))
     }
@@ -212,7 +219,8 @@ impl<Id: Copy> Field<Id> {
         self.nullable
     }
 
-    /// 入力では指定された ID、採番後は確定した ID を返す。
+    /// 入力では指定された ID を `Some`、省略時は `None` で返す。
+    /// [`crate::iceberg::schema::ResolvedSchema`] のカラムでは確定した `i32` の ID を返す。
     pub fn field_id(&self) -> Id {
         self.field_id
     }

@@ -1,7 +1,8 @@
 //! Parquet のカラム定義から、Iceberg v3 のスキーマと partition spec を組み立てる。
 //!
 //! 根拠: Apache Iceberg Table Spec の "Schemas and Data Types" 節と "Partitioning" 節。
-//! 新規テーブルではユーザーのカラム、パーティション用のカラムの順に 1 から採番する。
+//! 新規テーブルで field ID をすべて省略すると、ユーザーのカラム、パーティション用の
+//! カラムの順に 1 から採番する。一部だけ指定する場合の規則は [`resolve_field_ids`] を参照。
 //! 既存のテーブルでは metadata.json の field ID をそのまま使い、末尾に追加するカラムに
 //! だけ最大値の次から採番する。カラムの並び順と field ID の大小は一致するとは限らない。
 //! スキーマの内容が変わると schema ID も変わる。仕様はバージョン付きだが、将来変更される
@@ -44,13 +45,16 @@ pub(crate) fn is_reserved_column_name(name: &str) -> bool {
 /// パーティション自体の field ID。partition spec の field ID と揃える。
 pub(crate) const PARTITION_FIELD_ID: i32 = 1000;
 
+/// ユーザーカラムとパーティション用カラムに割り当てられる field ID の上限。
+///
 /// Apache Iceberg Table Spec の "Reserved Field IDs" 節では、符号付き 32 bit 整数の
 /// 上端 200 個を `_row_id` などのメタデータ用に予約している。
 pub const MAX_FIELD_ID: i32 = i32::MAX - 200;
 
 /// ユーザーのカラムとパーティション用カラムの ID が確定したテーブルスキーマ。
 ///
-/// [`resolve_field_ids`] でだけ作れる。どのカラムにも範囲内で重複のない ID がある。
+/// [`resolve_field_ids`] で作る。パーティション用カラムを含め、すべての ID が
+/// 1 以上 [`MAX_FIELD_ID`] 以下で、重複しない。カラム順と ID 順は一致するとは限らない。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolvedSchema {
     fields: Vec<Field<i32>>,
@@ -58,17 +62,21 @@ pub struct ResolvedSchema {
 }
 
 impl ResolvedSchema {
-    /// パーティション用カラムを除いたユーザーのカラムを返す。
+    /// パーティション用カラムを除いたユーザーのカラムを、入力した順で返す。
     pub fn fields(&self) -> &[Field<i32>] {
         &self.fields
     }
 
     /// パーティション用カラム `_ake_partition_start` の field ID を返す。
+    ///
+    /// 時間 transform の `source-id` に使う。partition spec の `field-id` とは別である。
     pub fn partition_column_id(&self) -> i32 {
         self.partition_column_id
     }
 
-    /// Ake はカラムを削除しないため、割り当て済みの最大値が `last-column-id` になる。
+    /// パーティション用カラムを含めた field ID の最大値を返す。
+    ///
+    /// Ake はカラムを削除しないため、この値が `last-column-id` になる。
     pub fn last_column_id(&self) -> i32 {
         self.fields
             .iter()
@@ -79,11 +87,25 @@ impl ResolvedSchema {
 
 /// ユーザーのカラムとパーティション用カラムの field ID を決める。
 ///
-/// 新規テーブルでは 1 から順に採番する。カタログの復元などで一部の ID が明示されて
-/// いる場合は、それらの最大値の次から採番する。パーティション用カラムの ID が未指定なら
-/// 最後に採番する。
-/// `previous` には、既存のユーザーカラムとパーティション用カラムの ID を渡す。既存の
-/// カラムの定義と ID は変えず、末尾に追加するカラムには最大 ID の次から採番する。
+/// `previous` が `None` なら、`partition_column_id` を含め、明示された ID を先にすべて
+/// 確保する。未指定のユーザーカラムはその最大値の次から、すべて未指定なら 1 から
+/// カラム順に採番する。パーティション用カラムが未指定なら最後に採番する。
+///
+/// `previous` がある場合は、既存のユーザーカラムとパーティション用カラムの ID を
+/// 引き継ぐ。末尾に追加するカラムは左から順に、そこまでの最大 ID を超える ID を
+/// 明示するか、省略して最大 ID の次を使う。例えば前の最大値が 30 のとき、40 を指定し、
+/// 次を省略すると 41 になる。先に省略してから 31 を指定すると重複するため拒否する。
+///
+/// 既存のカラムとの照合には Iceberg の論理定義を使う。VARIANT の切り出し定義など
+/// Parquet の物理表現は `schema` から取り込み、ここでは変更の有無を検証しない。
+///
+/// 次の場合はエラーを返す。
+///
+/// - ID が 1 以上 [`MAX_FIELD_ID`] 以下でない、重複する、または採番できる ID がない
+/// - ユーザーカラム名が `_ake_partition_start`、`_row_id`、`_last_updated_sequence_number`
+///   のいずれかに ASCII の大文字と小文字を区別せずに一致する
+/// - 既存のカラムを削除するか、名前、型、NULL の許容、並び、または ID を変える
+/// - パーティション用カラムの ID を変えるか、追加するカラムの ID がそれまでの最大値以下である
 pub fn resolve_field_ids(
     schema: Schema,
     mut partition_column_id: Option<i32>,
@@ -436,6 +458,10 @@ impl PartitionField {
     }
 
     /// 指定したソースの field ID を使う時間 transform のフィールドを作る。
+    ///
+    /// `transform` は `Month`、`Hour`、`Day` のいずれか、`source_id` は
+    /// [`ResolvedSchema::partition_column_id`] とする。ここでは検証せず、時間 transform の
+    /// `source_id` がパーティション用カラムと異なる場合はスナップショットの生成時に拒否する。
     pub fn time_with_source_id(transform: PartitionTransform, source_id: i32) -> Self {
         Self {
             source_id,
@@ -573,6 +599,9 @@ impl PartitionLayout {
     }
 
     /// パーティション用カラムの field ID を指定して時間 transform 1 つの spec を作る。
+    ///
+    /// `source_id` には列の位置ではなく [`ResolvedSchema::partition_column_id`] を渡す。
+    /// 引数の条件と検証のタイミングは [`PartitionField::time_with_source_id`] と同じである。
     pub fn time_with_source_id(transform: PartitionTransform, source_id: i32) -> Self {
         Self::new(alloc::vec![PartitionField::time_with_source_id(
             transform, source_id
@@ -689,6 +718,14 @@ fn validate_partition_layout(partition: &PartitionLayout) -> Result<(), String> 
         ));
     }
     for (index, field) in fields.iter().enumerate() {
+        // Rust の呼び出し元は名前のパースを経ずに Bucket を組み立てられる。
+        if let PartitionTransform::Bucket(count) = field.transform
+            && !(1..=MAX_TRANSFORM_PARAMETER).contains(&count)
+        {
+            return Err(format!(
+                "invalid iceberg bucket count: expected=1..={MAX_TRANSFORM_PARAMETER}, actual={count}"
+            ));
+        }
         if fields[..index].iter().any(|previous| {
             previous.source_id == field.source_id && previous.transform == field.transform
         }) {
@@ -717,21 +754,48 @@ pub(crate) fn validate_partition_layouts(
     for partition in partitions {
         validate_partition_layout(partition)?;
         for field in partition.fields() {
-            if field.transform.is_time() {
+            let expected = if field.transform.is_time() {
                 if field.source_id != partition_column_id {
                     return Err(format!(
                         "iceberg time transform must use the partition column: expected={partition_column_id}, actual={}",
                         field.source_id
                     ));
                 }
-            } else if !schema
-                .fields()
-                .iter()
-                .any(|source| source.field_id() == field.source_id)
-            {
+                PartitionValueKind::Int
+            } else {
+                let source = schema
+                    .fields()
+                    .iter()
+                    .find(|source| source.field_id() == field.source_id)
+                    .ok_or_else(|| {
+                        format!(
+                            "unknown iceberg partition source-id: id={}",
+                            field.source_id
+                        )
+                    })?;
+                let actual = source.data_type();
+                if actual != DataType::Int64 && !(field.is_identity() && actual == DataType::String)
+                {
+                    let supported = if field.is_identity() {
+                        "Int64 or String"
+                    } else {
+                        "Int64"
+                    };
+                    return Err(format!(
+                        "unsupported iceberg partition source type: source-id={}, transform={}, expected={supported}, actual={actual:?}",
+                        field.source_id,
+                        field.transform.name()
+                    ));
+                }
+                value_kind_of(field.transform, actual)
+            };
+            // manifest の Avro 型には宣言値を使うため、ソースと transform による結果型と照合する。
+            if field.value_kind != expected {
                 return Err(format!(
-                    "unknown iceberg partition source-id: id={}",
-                    field.source_id
+                    "invalid iceberg partition value kind: source-id={}, transform={}, expected={expected:?}, actual={:?}",
+                    field.source_id,
+                    field.transform.name(),
+                    field.value_kind
                 ));
             }
         }
@@ -933,10 +997,10 @@ fn parquet_data_type(name: &str) -> Option<DataType> {
     }
 }
 
-/// スキーマの内容から、テーブル内で一意な schema ID を作る。
+/// スキーマの内容から schema ID を作る。
 ///
-/// 同じスキーマからは同じ ID を作る。カラムを追加すると ID が変わるため、過去の版の
-/// metadata.json と混ざらない。ハッシュを使うため、ID の順序に意味はない。
+/// 同じ論理定義からは同じ ID を作る。ハッシュを使うため ID の順序に意味はなく、
+/// 保持する異なるスキーマと ID が衝突した場合はスナップショットの生成時に拒否する。
 pub(crate) fn schema_id<Id: Copy>(fields: &[Field<Id>]) -> i32 {
     fn mix(mut hash: u32, bytes: &[u8]) -> u32 {
         for byte in bytes {
@@ -1277,6 +1341,36 @@ mod tests {
         assert_eq!(resolved.partition_column_id(), 30);
         assert_eq!(resolved.fields()[0].field_id(), 10);
         assert_eq!(resolved.fields()[1].field_id(), 40);
+    }
+
+    /// 追加するカラムの採番は左から順に行い、後ろに明示された ID は先に予約しない。
+    #[test]
+    fn extension_checks_ids_in_column_order() {
+        let fields = user_fields();
+        let old = [fields[0].clone().with_field_id(10)];
+        let previous = resolve_field_ids(input(&old), Some(30), None).expect("既存の ID は正しい");
+        let last = Field::nullable("comment", DataType::String);
+        let mut added = vec![
+            fields[0].clone(),
+            fields[1].clone().with_field_id(40),
+            last.clone(),
+        ];
+        let resolved = resolve_field_ids(input(&added), None, Some(&previous))
+            .expect("明示した ID の次を採番できる");
+        assert_eq!(resolved.fields()[2].field_id(), 41);
+
+        // どちらも変更前の最大 ID を超えるが、追加順が降順なら拒否する。
+        added[2] = last.clone().with_field_id(39);
+        assert!(resolve_field_ids(input(&added), None, Some(&previous)).is_err());
+        // 追加の先頭で 31 を自動採番するので、その後に 31 は明示できない。
+        added[1] = fields[1].clone();
+        added[2] = last.with_field_id(31);
+        assert!(resolve_field_ids(input(&added), None, Some(&previous)).is_err());
+        // 新規作成では逆に、後ろに明示した ID も含めた最大値の次から採番する。
+        let created = resolve_field_ids(input(&added), Some(30), None).expect("新規に作成できる");
+        assert_eq!(created.fields()[0].field_id(), 32);
+        assert_eq!(created.fields()[1].field_id(), 33);
+        assert_eq!(created.fields()[2].field_id(), 31);
     }
 
     /// ユーザーのカラムの後ろに、パーティション用のカラムを足す。

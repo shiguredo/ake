@@ -136,6 +136,8 @@ jobs:
       AKE_REMOTE_S3_SECRET_ACCESS_KEY: admin
       AKE_REMOTE_CATALOG: s3tables
       AKE_REMOTE_REST_URI: http://127.0.0.1:9000/s3tables/iceberg
+      # Polaris の作成時と接続時で同じカタログ名を使う。S3 Tables では作成した ARN を使う
+      AKE_REMOTE_REST_WAREHOUSE: ake
       AKE_REMOTE_S3TABLES_ENDPOINT: http://127.0.0.1:9000/s3tables
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -174,7 +176,7 @@ jobs:
           echo "::add-mask::${token}"
           echo "token=${token}" >> "${GITHUB_OUTPUT}"
       - name: S3 と S3 Tables に対する結合テストを実行する
-        run: vp test run --config vitest.integration.config.ts tests/integration/s3.test.ts tests/integration/iceberg_rest_catalog.test.ts tests/integration/s3tables.test.ts
+        run: vp run integration-test
       - name: Playwright のブラウザを用意する
         run: vp exec playwright install --with-deps chromium webkit
       # push したテーブルを DuckDB の iceberg 拡張で読み戻すため、CLI を固定する。
@@ -200,14 +202,12 @@ jobs:
         env:
           AKE_REMOTE_CATALOG: polaris
           AKE_REMOTE_REST_URI: http://127.0.0.1:8181/api/catalog
-          AKE_REMOTE_REST_WAREHOUSE: ake
           AKE_REMOTE_REST_TOKEN: ${{ steps.polaris.outputs.token }}
-        run: vp test run --config vitest.integration.config.ts tests/integration/iceberg_rest_catalog.test.ts
+        run: vp run integration-test
       - name: Polaris に対するブラウザの結合テストを実行する
         env:
           AKE_REMOTE_CATALOG: polaris
           AKE_REMOTE_REST_URI: http://127.0.0.1:8181/api/catalog
-          AKE_REMOTE_REST_WAREHOUSE: ake
           AKE_REMOTE_REST_TOKEN: ${{ steps.polaris.outputs.token }}
         run: vp exec playwright test --config playwright.remote.config.ts
       - name: 実サービスを片付ける

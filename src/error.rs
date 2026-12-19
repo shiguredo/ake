@@ -47,11 +47,17 @@ pub enum Error {
         table: TableId,
     },
     /// テーブルのスキーマが、既存のカラムを変えずに末尾へ追加する形になっていない。
+    ///
+    /// 既存の VARIANT カラムの切り出し定義の変更も含む。field ID だけの変更は
+    /// [`Error::InvalidSchema`] になる。
     SchemaChangeNotAppendOnly {
         /// 変更しようとしたテーブルの名前。
         name: String,
     },
     /// スキーマの field ID が Iceberg の field ID として正しくない。
+    ///
+    /// 範囲外、重複、採番できる ID の枯渇、既存 ID の変更、追加するカラムに
+    /// それまでの最大 ID 以下の値を指定した場合に返す。
     InvalidSchema {
         /// 拒否した理由。
         reason: String,

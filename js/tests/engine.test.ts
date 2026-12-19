@@ -11,7 +11,7 @@ import { assert, test } from "vite-plus/test";
 
 import { EngineRunner } from "../src/engine.ts";
 import type { JsonColumnDefinition } from "../src/json.ts";
-import type { ColumnData, FieldDefinition } from "../src/schema.ts";
+import type { ColumnData, FieldDefinition, ResolvedFieldDefinition } from "../src/schema.ts";
 import { MemoryStorage } from "../src/storage/memory.ts";
 import type { EngineOptions } from "../src/wasm.ts";
 import { decompressZstd } from "./helpers/zstd.ts";
@@ -210,6 +210,69 @@ test("起動時に不完全なセグメントを削除し、過去のセグメ�
   assert.equal(segments[0]?.partitionStartMs, 0);
   assert.isUndefined(segments[0]?.rows);
   await runner.close();
+});
+
+test("復旧したセグメントのカラムを改番したり、落としたりする書き直しを拒否する", async () => {
+  const storage = new MemoryStorage();
+  const first = await start(storage);
+  const sequence: ResolvedFieldDefinition = {
+    name: "sequence",
+    type: "int64",
+    nullable: true,
+    id: 1,
+  };
+  const value: ResolvedFieldDefinition = { name: "value", type: "int64", nullable: true, id: 2 };
+  first.createTable("events", [sequence, value]);
+  first.append(
+    "events",
+    [
+      { type: "int64", values: BigInt64Array.of(1n) },
+      { type: "int64", values: BigInt64Array.of(555n) },
+    ],
+    0,
+  );
+  await first.commit();
+  await first.close();
+  const paths = [...storage.files.keys()];
+  // カタログへ公開する前のセグメントなので、行リネージは渡さない。
+  const lineage = undefined;
+
+  // 登録と書き直しの引数が一致していても、実際の入力の ID と名前を変えてはいけない。
+  const swapped = [
+    { ...sequence, id: 2 },
+    { ...value, id: 1 },
+  ];
+  const replaced = [sequence, { ...value, name: "extra", id: 3 }];
+  for (const [registered, target] of [
+    [swapped, swapped],
+    [[sequence], replaced],
+  ] as const) {
+    const recovered = await start(storage);
+    recovered.createTable("events", registered);
+    recovered.alterTable("events", target);
+    assert.match(
+      await rejectionMessage(recovered.rewriteSegments("events", paths, target, {}, lineage)),
+      /compaction aborted/u,
+    );
+    assert.deepEqual([...storage.files.keys()], paths);
+    await recovered.close();
+  }
+
+  // 正しい定義で開き直すと、元の値を保ったまま末尾へ追加できる。
+  const recovered = await start(storage);
+  recovered.createTable("events", [sequence, value]);
+  const extended = [sequence, value, { ...value, name: "extra", id: 4 }];
+  const result = await recovered.rewriteSegments("events", paths, extended, {}, lineage);
+  assert.isDefined(result.path);
+  const bytes = await storage.read(result.path);
+  const rows = await parquetReadObjects({
+    file: bytes.buffer,
+    compressors: { ZSTD: decompressZstd },
+  });
+  assert.deepEqual(rows, [
+    { sequence: 1n, value: 555n, extra: NULL, _ake_partition_start: new Date(0) },
+  ]);
+  await recovered.close();
 });
 
 test("作っていないテーブルへの追加と、スキーマに合わない追加は例外になる", async () => {

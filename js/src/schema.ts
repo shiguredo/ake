@@ -109,11 +109,9 @@ export interface TableFieldIds {
   readonly partitionColumnId: number;
 }
 
-/** Iceberg の Reserved Field IDs により、符号付き 32 ビット整数の上位 200 個は予約済み */
+/** テーブルのカラムに割り当てられる Iceberg の field ID かを確かめる */
 export function isValidFieldId(value: unknown): value is number {
-  return (
-    typeof value === "number" && Number.isInteger(value) && value > 0 && value <= 2_147_483_447
-  );
+  return typeof value === "number" && Number.isInteger(value) && value > 0 && value <= MAX_FIELD_ID;
 }
 
 /**
@@ -146,12 +144,21 @@ export function resolvedFieldsOf<Field extends { readonly name: string; readonly
   ids: TableFieldIds,
 ): readonly (Field & { readonly id: number })[] {
   if (ids.fields.length !== fields.length) {
-    throw new RangeError("field id count does not match schema");
+    throw new RangeError(
+      `field id count does not match schema: expected=${ids.fields.length}, actual=${fields.length}`,
+    );
   }
   return fields.map((field, index) => {
     const stored = ids.fields[index];
-    if (stored?.name !== field.name || (field.id !== undefined && stored.id !== field.id)) {
-      throw new RangeError(`field id does not match column: name=${field.name}`);
+    if (stored?.name !== field.name) {
+      throw new RangeError(
+        `column name mismatch: index=${index}, expected=${stored?.name}, actual=${field.name}`,
+      );
+    }
+    if (field.id !== undefined && stored.id !== field.id) {
+      throw new RangeError(
+        `field id does not match column: name=${field.name}, expected=${stored.id}, actual=${field.id}`,
+      );
     }
     return { ...field, id: stored.id };
   });
@@ -346,6 +353,8 @@ export const PARTITION_COLUMN_NAME = "_ake_partition_start";
 export const RESERVED_COLUMN_NAMES: ReadonlySet<string> = new Set([
   "partition_ms",
   "partition_start_ms",
+  "_row_id",
+  "_last_updated_sequence_number",
   PARTITION_COLUMN_NAME,
 ]);
 
@@ -357,6 +366,10 @@ const INT32_MIN = -2_147_483_648;
 
 /** 32 bit 符号付き整数の最大値 */
 const INT32_MAX = 2_147_483_647;
+
+// Apache Iceberg Table Spec v3 の "Reserved Field IDs" 節では上位 200 個の ID が予約済み。
+// 将来の仕様変更時には、Rust 側の ID 上限と合わせて見直す。
+const MAX_FIELD_ID = INT32_MAX - 200;
 
 /** 64 bit 符号付き整数のビット数 */
 const INT64_BITS = 64;

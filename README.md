@@ -223,7 +223,7 @@ Browser Data Lake Ake は鍵を保存しないため、次に開くときも同�
 
 ブラウザに保存したデータをリモートの Iceberg テーブルに追記できます。初回はすべての行を送り、2 回目からは前回の push 以降に追加した行だけを送ります。
 
-次の例では、`rtc_stats` テーブルに追加した行を保存してから、[Amazon S3 Tables](https://docs.aws.amazon.com/AmazonS3/latest/userguide/s3-tables-tables.html) に送ります。初回の push で送信先にテーブルがなければ、同じ名前で作成します。
+次の例では、`rtc_stats` テーブルに追加した行を保存してから、[Amazon S3 Tables](https://docs.aws.amazon.com/AmazonS3/latest/userguide/s3-tables-tables.html) に送ります。初回の push で送信先にテーブルがなければ同じ名前で作成し、名前空間が無ければ `owner: "ake"` で作成します。CI では S3 Tables 互換の kikyo-local で確認しており、AWS の S3 Tables での実行はまだ検証していません。
 
 ```typescript
 import { sigV4Auth } from "@shiguredo/ake";
@@ -273,7 +273,7 @@ await store.push({
 });
 ```
 
-暗号化したストアからは push できません。前回の push 後にコンパクションなどで送信済みのファイルが置き換わった場合も、次の push は失敗します。
+暗号化したストアからは push できません。前回の push 後にコンパクションなどで送信済みのファイルが置き換わった場合や、送信先のテーブルを作り直した場合、次の push は `PushStateInitializationRequiredError` で失敗します。その場合は `store.initializePushState(options)` で宛先の状態を初期化してから push し直します。次回は全ファイルを送るため、リモートに行が残っていれば重複し得ます。
 
 詳しくは [API リファレンス](docs/API.md#リモートへの-push) を参照してください。
 

@@ -7,11 +7,7 @@ import { normalizePartition } from "../partition.ts";
 import { resolvedFieldsOf } from "../schema.ts";
 import type { PartitionSpec, TableFieldIds, ValueType } from "../schema.ts";
 import { callInitializedWasm, fieldIdArray } from "../wasm.ts";
-import {
-  icebergSchemaMatches,
-  icebergSnapshot,
-  rewriteParquetFooterMetadata,
-} from "../wasm/ake_wasm.js";
+import { icebergSchemaMatches, icebergSnapshot, planParquetPushFile } from "../wasm/ake_wasm.js";
 import { ensurePackagedWasm } from "../wasm_loader.ts";
 import type { CatalogColumnStatistics, CatalogRecord } from "./catalog.ts";
 
@@ -207,21 +203,30 @@ export async function matchesIcebergSchema(
 }
 
 /**
- * Parquet の Footer メタデータに書かれた field ID を変換する
+ * 列 ID の変換と行リネージの除去を Footer の情報だけで計画する
  *
- * `metadata` は Footer のメタデータ部分だけを含む。データ本体とページには触れない。
- * 返すメタデータを元のファイルのデータ本体の後ろに置くと、変換後の有効な Parquet
- * ファイルになる。
+ * `dataEnd` は元の Footer の開始位置。元のファイルを送れる場合は undefined を返す。
+ * それ以外では、残す半開区間の開始位置と終了位置を交互に並べた配列と、
+ * 連結後のオフセットを使った Footer メタデータを返す。
  */
-export async function rewriteParquetFooterFieldIds(
+export async function planParquetForPush(
   metadata: Uint8Array,
+  dataEnd: bigint,
   fromIds: readonly number[],
   toIds: readonly number[],
-): Promise<Uint8Array> {
+): Promise<{ readonly metadata: Uint8Array; readonly ranges: BigUint64Array } | undefined> {
   await ensurePackagedWasm();
-  return callIceberg(() =>
-    rewriteParquetFooterMetadata(metadata, fieldIdArray(fromIds), fieldIdArray(toIds)),
-  );
+  return callIceberg(() => {
+    const plan = planParquetPushFile(metadata, dataEnd, fieldIdArray(fromIds), fieldIdArray(toIds));
+    if (plan === undefined) {
+      return;
+    }
+    try {
+      return { metadata: plan.takeMetadata(), ranges: plan.takeRanges() };
+    } finally {
+      plan.free();
+    }
+  });
 }
 
 /** Iceberg v3 の生成を 1 回で依頼し、公開前に Wasm の作業領域を解放する */

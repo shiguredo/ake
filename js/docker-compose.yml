@@ -33,7 +33,7 @@ services:
       POLARIS_BOOTSTRAP_CREDENTIALS: POLARIS,root,s3cr3t
       # ブラウザの結合テストはテストページのオリジンから直接 Polaris を呼ぶ
       QUARKUS_HTTP_CORS_ENABLED: "true"
-      QUARKUS_HTTP_CORS_ORIGINS: http://localhost:5179
+      QUARKUS_HTTP_CORS_ORIGINS: "http://localhost:${AKE_REMOTE_E2E_PORT:-5179}"
       QUARKUS_HTTP_CORS_METHODS: GET,POST,PUT,DELETE,HEAD,OPTIONS
       QUARKUS_HTTP_CORS_HEADERS: authorization,content-type,idempotency-key
       # コンテナ内にログファイルを書かない

@@ -3,12 +3,19 @@
 import { assert, test } from "vite-plus/test";
 
 import { toIcebergCatalogRecord } from "../src/iceberg/catalog.ts";
-import { shreddedColumnsOf } from "../src/iceberg/catalog_schema.ts";
-import { buildIcebergFromFields, fieldsForJson, resolvedSchemaOf } from "../src/iceberg/export.ts";
+import { shreddingPropertiesOf, tableKindOfMetadata } from "../src/iceberg/catalog_schema.ts";
+import {
+  buildIcebergFromFields,
+  buildIcebergJsonTable,
+  fieldsForJson,
+  resolvedSchemaOf,
+} from "../src/iceberg/export.ts";
+import type { BuildIcebergJsonOptions } from "../src/iceberg/export.ts";
 import { buildEncryptedCopyRecord } from "../src/iceberg/migration.ts";
 import { deletionVectorPathOf } from "../src/iceberg/paths.ts";
 import { buildPuffinDeletionVectors } from "../src/iceberg/puffin.ts";
 import { jsonColumnsOf } from "../src/json.ts";
+import type { JsonSchema } from "../src/json.ts";
 import { MemoryStorage } from "../src/storage/memory.ts";
 import {
   at,
@@ -18,7 +25,23 @@ import {
   snapshotIdsOf,
   snapshotOf,
   startTestEngine,
+  stringRecordOf,
 } from "./helpers/iceberg_records.ts";
+
+test("テーブル種別の判定では未対応の Iceberg の版と v3 のスキーマ不正を区別する", async () => {
+  const { metadataBytes } = await buildTwoPartitionRecord(0n);
+  const metadata = readMetadata(metadataBytes);
+  const encode = (changes: Record<string, unknown>) =>
+    new TextEncoder().encode(JSON.stringify({ ...metadata, ...changes }));
+  assert.equal(tableKindOfMetadata(metadataBytes), "scalar");
+  for (const version of [1, 2, 4]) {
+    assert.throws(() => {
+      tableKindOfMetadata(encode({ "format-version": version }));
+    }, `unsupported iceberg format version: expected=3, actual=${version}`);
+  }
+  // v3 のカタログが壊れている場合は、登録 API が従来どおり SchemaMismatchError にする。
+  assert.isUndefined(tableKindOfMetadata(encode({ schemas: [] })));
+});
 
 test("移行後の全 manifest は移行先を指し、統計を残さずに 64 bit の行 ID を維持する", async () => {
   const firstId = 2n ** 53n + 1n;
@@ -98,42 +121,129 @@ test("移行後の削除 manifest が新しい Puffin を参照し、次の版�
   assert.isUndefined(at(record.deleteFiles, 0).newlyAdded);
 });
 
-test("移行後も JSON テーブルの Shredding の設定を復元できる", async () => {
+/** 実際のセグメントを公開し、再出力したカタログから鍵の移行先のメタデータを組み立てる */
+async function migratedJsonSnapshot(jsonSchema: JsonSchema, row: string, legacy?: string) {
   const storage = new MemoryStorage();
   const runner = await startTestEngine(storage);
-  const jsonSchema = {
-    columns: { id: { key: "id", type: "int64" } },
-    payload: "payload",
-    shredded: ["id"],
-  } as const;
+  const partition = [{ transform: "hour" }] as const;
   try {
     runner.createJsonTable(
       "logs",
       jsonColumnsOf(jsonSchema),
       jsonSchema.payload,
-      ["id"],
-      [{ transform: "hour" }],
+      jsonSchema.shredded ?? [],
+      partition,
     );
-    assert.equal(runner.appendJson("logs", [JSON.stringify({ id: 123 })], 0).status, "ok");
+    assert.equal(runner.appendJson("logs", [row], 0).status, "ok");
     await runner.commit();
+    const fieldIds = runner.fieldIdsOf("logs");
     const snapshot = snapshotOf(runner.segments(), storage);
-    const schema = resolvedSchemaOf(fieldsForJson(jsonSchema), runner.fieldIdsOf("logs"));
+    const schema = resolvedSchemaOf(fieldsForJson(jsonSchema), fieldIds);
+    const properties =
+      legacy === undefined
+        ? shreddingPropertiesOf({
+            kind: "json",
+            schema: jsonSchema,
+            fieldIds,
+            partitions: { specs: [partition], currentSpecId: 0 },
+          })
+        : { "ake.shredded-columns": legacy };
     const source = toIcebergCatalogRecord(
       await buildIcebergFromFields({
         directory: "original",
         table: "logs",
         ...schema,
-        properties: { "ake.shredded-columns": "id" },
+        properties,
         snapshot,
       }),
     );
-    assert.deepEqual(shreddedColumnsOf(source.metadataBytes), ["id"]);
+    const options = {
+      directory: "original",
+      table: "logs",
+      snapshot: { ...snapshot, records: new Map([["logs", source]]) },
+    };
+    const rebuilt = toIcebergCatalogRecord(await buildIcebergJsonTable({ ...options, jsonSchema }));
     const sizes = new Map(
-      source.dataFiles.map((file) => [file.relativePath, BigInt(file.sizeInBytes) + 128n]),
+      rebuilt.dataFiles.map((file) => [file.relativePath, BigInt(file.sizeInBytes) + 128n]),
     );
-    const copy = await buildEncryptedCopyRecord(source, "encrypted", sizes, []);
-    assert.deepEqual(shreddedColumnsOf(copy.metadataBytes), ["id"]);
+    const copy = await buildEncryptedCopyRecord(rebuilt, "encrypted", sizes, []);
+    return { options, copied: stringRecordOf(readMetadata(copy.metadataBytes), "properties") };
   } finally {
     await runner.close();
+  }
+}
+
+/** 単に失敗するだけでなく、Store と同じスキーマの不一致として拒否されることを確かめる */
+async function assertSchemaMismatch(options: BuildIcebergJsonOptions): Promise<void> {
+  const rejection: unknown = await buildIcebergJsonTable(options).catch((error: unknown) => error);
+  assert.instanceOf(rejection, Error);
+  assert.equal(rejection.name, "SchemaMismatchError");
+}
+
+test("Shredding の記録がない版の再出力で、後から構成を加えることはできない", async () => {
+  const jsonSchema = { columns: { id: { key: "id", type: "int64" } }, payload: "payload" } as const;
+  const { options, copied } = await migratedJsonSnapshot(jsonSchema, '{"id":123}');
+  assert.isUndefined(copied["ake.shredded-columns"]);
+  assert.isUndefined(copied["ake.shredded-columns-v2"]);
+  await assertSchemaMismatch({ ...options, jsonSchema: { ...jsonSchema, shredded: ["id"] } });
+  // 任意の追加プロパティからも、ファイルにない Shredding の記録を書き込めてはならない。
+  await assertSchemaMismatch({
+    ...options,
+    jsonSchema,
+    properties: { "ake.shredded-columns": "id" },
+  });
+});
+
+test("移行後も旧形式の Shredding のキーを元の順序で照合する", async () => {
+  const jsonSchema = {
+    columns: { id: { key: "id", type: "int64" }, name: { key: "name", type: "string?" } },
+    payload: "payload",
+    shredded: ["name", "id"],
+  } as const;
+  const { options, copied } = await migratedJsonSnapshot(jsonSchema, '{"id":123}', "name,id");
+  assert.equal(copied["ake.shredded-columns"], "name,id");
+  // 旧形式に型はないが、キーの順序は保存されている。カラムの宣言順に変えてはならない。
+  await assertSchemaMismatch({
+    ...options,
+    jsonSchema: { ...jsonSchema, shredded: ["id", "name"] },
+  });
+});
+
+test("再出力と鍵の移行を経ても Shredding のキー、型、並びを区別する", async () => {
+  // カンマ区切りなら 1 つのキーと 2 つのキーが同じ記録になる。引用符なども復元できる必要がある。
+  const escaped = 'x,"\\\n';
+  const columns = {
+    count: { key: "id", type: "int64" },
+    label: { key: "name", type: "string?" },
+    joined: { key: "id,name", type: "int64?" },
+    flag: { key: escaped, type: "boolean?" },
+  } as const;
+  const jsonSchema = { columns, payload: "payload", shredded: ["id", "name", escaped] } as const;
+  const row = JSON.stringify({ id: 1, name: "test", [escaped]: true });
+  const { options, copied } = await migratedJsonSnapshot(jsonSchema, row);
+  assert.equal(
+    copied["ake.shredded-columns-v2"],
+    JSON.stringify([
+      { key: "id", type: "int64" },
+      { key: "name", type: "string" },
+      { key: escaped, type: "boolean" },
+    ]),
+  );
+  // カラム名と型を保ってキーだけを入れ替えると、Iceberg のスキーマは同じでも
+  // Parquet の typed_value の型が変わる。再出力の前にこの違いも検出する。
+  for (const changed of [
+    { ...jsonSchema, shredded: ["id,name", escaped] },
+    { ...jsonSchema, shredded: ["name", "id", escaped] },
+    { ...jsonSchema, shredded: [] },
+    {
+      ...jsonSchema,
+      columns: {
+        ...columns,
+        count: { ...columns.count, key: "name" },
+        label: { ...columns.label, key: "id" },
+      },
+    },
+  ]) {
+    await assertSchemaMismatch({ ...options, jsonSchema: changed });
   }
 });

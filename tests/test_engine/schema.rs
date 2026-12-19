@@ -9,7 +9,8 @@ use ake::id::TableId;
 use ake::notification::Notification;
 use ake::parquet::column::{Column, ColumnBatch, DefaultValue, Values};
 use ake::parquet::reader::ParquetReader;
-use ake::parquet::schema::{DataType, Field, Schema};
+use ake::parquet::schema::{DataType, Field, Schema, VariantShreddedField, VariantShredding};
+use ake::parquet::variant;
 
 use super::{MemoryStorage, batch, notifications, ready_engine, schema};
 
@@ -53,6 +54,383 @@ fn alter_table_rejects_changes_to_existing_columns() {
             name: String::from("clock")
         })
     );
+}
+
+/// 2 つのキーを切り出す VARIANT カラムを持つスキーマを作る。
+fn variant_schema(fields: [(&str, DataType); 2]) -> Schema {
+    let shredding = VariantShredding::new(
+        fields
+            .into_iter()
+            .map(|(name, data_type)| VariantShreddedField::new(name, data_type))
+            .collect(),
+    )
+    .expect("切り出しの定義は正しい");
+    let field = Field::new("payload", DataType::Variant)
+        .with_variant_shredding(shredding)
+        .expect("VARIANT から切り出せる");
+    Schema::new(vec![field]).expect("スキーマは正しい")
+}
+
+/// 書き直しの対象となる、キー a と b を切り出したセグメントを確定する。
+fn seal_variant(engine: &mut Engine, storage: &mut MemoryStorage) -> TableId {
+    let initial = variant_schema([("a", DataType::Int64), ("b", DataType::Int64)]);
+    let table = engine.create_table("events", initial).expect("作成できる");
+    let original = engine.table_schema(table).expect("作成済みである");
+    let shredding = original.fields()[0]
+        .variant_shredding()
+        .expect("定義がある");
+    let value = ake::json::parse(r#"{"a":1,"b":2}"#).expect("JSON は正しい");
+    let encoded = variant::encode_shredded(&value, shredding).expect("値を切り出せる");
+    let batch = ColumnBatch::new(vec![Column::variant(vec![encoded])]).expect("バッチは正しい");
+    engine.append(table, &batch, 0).expect("追加できる");
+    engine.commit().expect("確定できる");
+    storage.run(engine);
+    notifications(engine);
+    table
+}
+
+/// 切り出した値は位置で対応するため、キーや型、並びが変わると元の値を復元できない。
+/// 論理型が同じ VARIANT でも、書き直しとカラム追加のどちらからも変更を拒否する。
+#[test]
+fn schema_changes_reject_modified_variant_shredding() {
+    let (mut engine, mut storage) = ready_engine(EngineConfig::new());
+    let table = seal_variant(&mut engine, &mut storage);
+    let original = engine.table_schema(table).expect("作成済みである").clone();
+    let paths = [engine.segments()[0].path.clone()];
+
+    for changed in [
+        variant_schema([("c", DataType::Int64), ("b", DataType::Int64)]),
+        variant_schema([("a", DataType::String), ("b", DataType::Int64)]),
+        variant_schema([("b", DataType::Int64), ("a", DataType::Int64)]),
+        Schema::new(vec![Field::new("payload", DataType::Variant)]).expect("スキーマは正しい"),
+    ] {
+        let error = Error::SchemaChangeNotAppendOnly {
+            name: String::from("events"),
+        };
+        // alter_table を経ず、確定したセグメントを直接書き直す場合も検証する。
+        assert_eq!(
+            engine.rewrite_segments_with_schema(
+                table,
+                &paths,
+                changed.clone(),
+                None,
+                BTreeMap::new()
+            ),
+            Err(error.clone())
+        );
+        assert!(
+            engine.poll_action().is_none(),
+            "スキーマを拒否したのに書き直しを開始した"
+        );
+        assert_eq!(
+            engine.table_schema(table).expect("テーブルがある"),
+            &original
+        );
+        assert_eq!(engine.alter_table(table, changed), Err(error));
+        assert_eq!(
+            engine.table_schema(table).expect("テーブルがある"),
+            &original
+        );
+    }
+
+    // 拒否したあとも同じ入力を使える。パーティション用カラムが末尾へ移っても、
+    // 定義を変えなかった VARIANT のキーと値は書き直す前と一致しなければならない。
+    let extended = Schema::new(vec![
+        original.fields()[0].to_parquet_field(),
+        Field::nullable("label", DataType::String),
+    ])
+    .expect("スキーマは正しい");
+    assert_eq!(
+        engine.rewrite_segments_with_schema(table, &paths, extended, None, BTreeMap::new()),
+        Ok(true)
+    );
+    storage.run(&mut engine);
+    let output = engine
+        .segments()
+        .iter()
+        .find(|segment| segment.path != paths[0])
+        .expect("拒否後に書き直した出力がある");
+    let reader = ParquetReader::new(&storage.files[&output.path]).expect("出力を読める");
+    let batch = reader.read_row_group(0, 1).expect("書き直した行を読める");
+    let Values::Variant(values) = batch.columns()[0].values() else {
+        panic!("VARIANT がない");
+    };
+    assert_eq!(
+        variant::decode(values[0].metadata(), values[0].value()).expect("値を復元できる"),
+        ake::json::parse(r#"{"a":1,"b":2}"#).expect("JSON は正しい")
+    );
+    assert_eq!(batch.columns()[1].null_count(), 1);
+}
+
+/// 復旧で誤った切り出し定義を登録しても、入力ファイルの値を別のキーに書き換えない。
+#[test]
+fn rewrite_rejects_variant_shredding_different_from_the_footer() {
+    let (mut engine, mut storage) = ready_engine(EngineConfig::new());
+    seal_variant(&mut engine, &mut storage);
+    drop(engine);
+
+    let mut recovered = Engine::new(EngineConfig::new()).expect("設定は正しい");
+    storage.run(&mut recovered);
+    notifications(&mut recovered);
+    let wrong = variant_schema([("c", DataType::Int64), ("b", DataType::Int64)]);
+    let table = recovered
+        .create_table("events", wrong.clone())
+        .expect("登録できる");
+    let input = recovered.segments()[0].clone();
+    // 登録したスキーマと引数は同じなので、実際の Footer を読んで初めて不一致が分かる。
+    assert_eq!(
+        recovered.rewrite_segments_with_schema(
+            table,
+            core::slice::from_ref(&input.path),
+            wrong,
+            None,
+            BTreeMap::new()
+        ),
+        Ok(true)
+    );
+    storage.run(&mut recovered);
+    assert_eq!(
+        notifications(&mut recovered),
+        vec![Notification::CompactionFailed { skipped: None }]
+    );
+    assert_eq!(recovered.segments(), &[input]);
+}
+
+/// 通常のコンパクションでも、登録した VARIANT の切り出し定義と入力ファイルの定義が
+/// 違えば、元のファイルを残して処理を中断する。
+///
+/// 旧形式のカンマ区切りの記録ではキーの区切りを一意に決められず、登録した定義と
+/// ファイルの定義が食い違ったまま受理される場合がある。そのまま書き直すと、登録した
+/// 定義と逆の切り出しで書かれたファイルを公開してしまう。不一致の入力は今後の
+/// コンパクションから外し、登録した定義と一致する後続の組はまとめられることを確かめる。
+#[test]
+fn compaction_rejects_variant_shredding_different_from_registered_schema() {
+    let (mut engine, mut storage) = ready_engine(EngineConfig::new());
+    let table = engine
+        .create_table(
+            "events",
+            variant_schema([("a", DataType::Int64), ("b", DataType::Int64)]),
+        )
+        .expect("作成できる");
+    let initial = engine.table_schema(table).expect("テーブルがある").clone();
+    let shredding = initial.fields()[0]
+        .variant_shredding()
+        .expect("切り出しの定義がある");
+    for _ in 0..2 {
+        let value = ake::json::parse(r#"{"a":1,"b":2}"#).expect("JSON は正しい");
+        let encoded = variant::encode_shredded(&value, shredding).expect("値を切り出せる");
+        let batch = ColumnBatch::new(vec![Column::variant(vec![encoded])]).expect("バッチは正しい");
+        engine.append(table, &batch, 0).expect("追加できる");
+        engine.commit().expect("確定できる");
+        storage.run(&mut engine);
+        notifications(&mut engine);
+    }
+    drop(engine);
+
+    let mut recovered = Engine::new(EngineConfig::new()).expect("設定は正しい");
+    storage.run(&mut recovered);
+    notifications(&mut recovered);
+    // 登録したスキーマだけが別のキーの切り出しを指定している。
+    let wrong = Schema::new(vec![
+        Field::new("payload", DataType::Variant)
+            .with_variant_shredding(
+                VariantShredding::new(vec![VariantShreddedField::new("a,b", DataType::Int64)])
+                    .expect("切り出しの定義は正しい"),
+            )
+            .expect("VARIANT から切り出せる"),
+    ])
+    .expect("スキーマは正しい");
+    let table = recovered
+        .create_table("events", wrong.clone())
+        .expect("登録できる");
+    let new_shredding = wrong.fields()[0]
+        .variant_shredding()
+        .expect("切り出しの定義がある");
+    // 登録した定義と一致するセグメントを 2 つ追加し、前半は旧形式、後半は新しい定義で書く。
+    for _ in 0..2 {
+        let value = ake::json::parse(r#"{"a,b":3}"#).expect("JSON は正しい");
+        let encoded = variant::encode_shredded(&value, new_shredding).expect("値を切り出せる");
+        let batch = ColumnBatch::new(vec![Column::variant(vec![encoded])]).expect("バッチは正しい");
+        recovered.append(table, &batch, 0).expect("追加できる");
+        recovered.commit().expect("確定できる");
+        storage.run(&mut recovered);
+        notifications(&mut recovered);
+    }
+    let inputs = recovered.segments().to_vec();
+    assert_eq!(inputs.len(), 4, "4 つの入力が復旧していない");
+    let files = storage.files.clone();
+    // 先頭から順に、登録した定義と合わないセグメントを対象から外す。
+    for index in [0, 1] {
+        let skipped = inputs[index].path.clone();
+        assert_eq!(recovered.compact(), Ok(true));
+        storage.run(&mut recovered);
+        assert_eq!(
+            notifications(&mut recovered),
+            vec![Notification::CompactionFailed {
+                skipped: Some(skipped)
+            }]
+        );
+        assert_eq!(recovered.segments(), inputs, "セグメント一覧が変わっている");
+        assert_eq!(storage.files, files, "元のファイルが書き換わっている");
+    }
+    // 不一致の入力を外した後は、登録した定義と一致する後半の 2 つをまとめられる。
+    assert_eq!(recovered.compact(), Ok(true));
+    storage.run(&mut recovered);
+    assert!(
+        matches!(
+            notifications(&mut recovered).as_slice(),
+            [Notification::CompactionCompleted { replaced, .. }] if replaced.len() == 2
+        ),
+        "登録済みの定義と一致する組がまとまっていない"
+    );
+    let remaining: Vec<_> = recovered
+        .segments()
+        .iter()
+        .map(|segment| segment.path.as_str())
+        .collect();
+    assert_eq!(remaining.len(), 3);
+    assert!(remaining.contains(&inputs[0].path.as_str()));
+    assert!(remaining.contains(&inputs[1].path.as_str()));
+    assert!(remaining.iter().all(|path| *path != inputs[2].path));
+    assert!(remaining.iter().all(|path| *path != inputs[3].path));
+}
+
+/// 復旧時に登録した定義がどれか 1 つの入力と合わなければ、書き直し全体を中止する。
+#[test]
+fn rewrite_rejects_incompatible_input_after_recovery() {
+    let (mut engine, mut storage) = ready_engine(EngineConfig::new());
+    let table = engine.create_table("clock", schema()).expect("作成できる");
+    // 先頭の 2 つだけならまとめられる。最後のセグメントにだけ label がある。
+    seal_one(&mut engine, &mut storage, table, 1);
+    seal_one(&mut engine, &mut storage, table, 1);
+    engine
+        .alter_table(table, extended_schema())
+        .expect("末尾に追加できる");
+    let row = ColumnBatch::new(vec![
+        Column::int64(vec![2]),
+        Column::string(vec![String::from("last")]),
+    ])
+    .expect("バッチは正しい");
+    engine.append(table, &row, 0).expect("追加できる");
+    engine.commit().expect("確定できる");
+    storage.run(&mut engine);
+    let partitions = engine
+        .partition_specs(table)
+        .expect("テーブルがある")
+        .clone();
+    drop(engine);
+
+    let files = storage.files.clone();
+    let value = Field::new("value", DataType::Int64).with_field_id(1);
+    let label = Field::nullable("label", DataType::String).with_field_id(3);
+    let nullable = Field::nullable("value", DataType::Int64).with_field_id(1);
+    // それぞれ、欠落、改番、並びの変更、NULL の許容の変更、パーティション用カラムの改番。
+    for (fields, partition_id) in [
+        (vec![value.clone()], 2),
+        (vec![value.clone(), label.clone().with_field_id(4)], 2),
+        (vec![label.clone(), value.clone()], 2),
+        (vec![nullable, label.clone()], 2),
+        (vec![value, label], 4),
+    ] {
+        // 3 つ目の入力で中止したときに、書きかけの出力も残らないことを確かめる。
+        let mut config = EngineConfig::new();
+        config.row_group_target_bytes = 1;
+        let mut recovered = Engine::new(config).expect("設定は正しい");
+        storage.run(&mut recovered);
+        notifications(&mut recovered);
+        let wrong = Schema::new(fields).expect("スキーマ単体では正しい");
+        let table = recovered
+            .create_table_with_partitions_and_ids(
+                "clock",
+                wrong.clone(),
+                partitions.clone(),
+                Some(partition_id),
+            )
+            .expect("登録できる");
+        let inputs = recovered.segments().to_vec();
+        let paths: Vec<_> = inputs.iter().map(|segment| segment.path.clone()).collect();
+        assert_eq!(paths.len(), 3);
+        assert_eq!(
+            recovered.rewrite_segments_with_schema(table, &paths, wrong, None, BTreeMap::new()),
+            Ok(true)
+        );
+        storage.run(&mut recovered);
+        assert_eq!(
+            notifications(&mut recovered),
+            vec![Notification::CompactionFailed { skipped: None }]
+        );
+        assert_eq!(recovered.segments(), inputs);
+        assert_eq!(storage.files, files);
+    }
+}
+
+/// スキーマを広げる書き直しでは、読めない入力があれば書き直し全体を中止する。
+///
+/// 呼び出し側は書き直しが完了したものとして全入力を退役させる。そのため、3 つ目の
+/// 入力が読めないときに先頭 2 つだけで部分成功すると、残りの行が一覧から消える。
+/// 3 つ目の入力で `ParquetReader::new` が失敗する場合も Fatal として扱い、書きかけの
+/// 出力を残さずに中止することを確かめる。
+#[test]
+fn rewrite_with_schema_aborts_on_unreadable_input_after_recovery() {
+    let (mut engine, mut storage) = ready_engine(EngineConfig::new());
+    let table = engine.create_table("clock", schema()).expect("作成できる");
+    // 3 つ目の入力は、2 つ読み終えて enough が成り立つ位置にある。4 つ目の入力も含めて、
+    // 先頭だけが書き直されないことを確かめる
+    for _ in 0..4 {
+        seal_one(&mut engine, &mut storage, table, 1);
+    }
+    let saved = engine.table_schema(table).expect("テーブルがある").clone();
+    let partitions = engine
+        .partition_specs(table)
+        .expect("テーブルがある")
+        .clone();
+    drop(engine);
+
+    // 3 つ目の入力の保存済みバイト列を、Parquet として読めないものに置き換える。
+    // Footer のスキーマ不一致ではなく、`ParquetReader::new` の時点で失敗することを確かめる
+    let broken = "tables/clock/p/0/000002.parquet".to_string();
+    storage.files.insert(broken.clone(), b"broken".to_vec());
+    assert!(
+        ParquetReader::new(&storage.files[&broken]).is_err(),
+        "3 本目の入力が ParquetReader::new で失敗しない"
+    );
+
+    let mut config = EngineConfig::new();
+    // 書き直しの途中で出力をローグループ単位に書き出し、書きかけのファイルが
+    // 残らないことを確かめられるようにする
+    config.row_group_target_bytes = 1;
+    let mut recovered = Engine::new(config).expect("設定は正しい");
+    storage.run(&mut recovered);
+    notifications(&mut recovered);
+    // 保存済みのスキーマと合成列 ID のまま登録する。そうしないと、3 本目より前の
+    // 入力で Footer のスキーマ不一致が起きてしまう
+    let saved_schema = Schema::new(saved.fields().iter().map(Field::to_parquet_field).collect())
+        .expect("保存済みのスキーマは正しい");
+    let table = recovered
+        .create_table_with_partitions_and_ids(
+            "clock",
+            saved_schema.clone(),
+            partitions,
+            Some(saved.partition_column_id()),
+        )
+        .expect("保存済みのスキーマと合成列 ID で登録できる");
+    let inputs = recovered.segments().to_vec();
+    let paths: Vec<_> = inputs.iter().map(|segment| segment.path.clone()).collect();
+    assert_eq!(paths.len(), 4, "4 つの入力が復旧していない");
+    assert_eq!(paths[2], broken, "壊した入力が 3 本目にない");
+    let files = storage.files.clone();
+
+    assert_eq!(
+        recovered.rewrite_segments_with_schema(table, &paths, saved_schema, None, BTreeMap::new()),
+        Ok(true)
+    );
+    storage.run(&mut recovered);
+    assert_eq!(
+        notifications(&mut recovered),
+        vec![Notification::CompactionFailed { skipped: None }]
+    );
+    assert_eq!(recovered.segments(), inputs, "セグメント一覧が変わっている");
+    assert_eq!(storage.files, files, "書きかけの出力が残っている");
 }
 
 /// 列定義が同じでも既存 ID を変更したり、合成列の ID を追加列に流用したりはできない。
@@ -370,14 +748,32 @@ fn recovered_rewrite_inputs_are_not_compaction_candidates() {
         .find(|segment| segment.path != input.path)
         .expect("出力がある")
         .clone();
+    // 書き直しで追加したカラムの ID は 3 であり、後ろにあるパーティション用カラムの ID は 2 である。
+    let saved = engine.table_schema(table).expect("テーブルがある").clone();
+    assert_eq!(saved.fields()[1].field_id(), 3);
+    assert_eq!(saved.partition_column_id(), 2);
+    let partitions = engine
+        .partition_specs(table)
+        .expect("テーブルがある")
+        .clone();
     // エンジンを捨て、保存されているセグメントから開き直す。入力と出力が一覧に戻る
     drop(engine);
     let mut recovered = Engine::new(EngineConfig::new()).expect("設定は正しい");
     storage.run(&mut recovered);
     notifications(&mut recovered);
-    recovered
-        .create_table("clock", extended_schema())
-        .expect("作成できる");
+    let restored = recovered
+        .create_table_with_partitions_and_ids(
+            "clock",
+            Schema::new(saved.fields().iter().map(Field::to_parquet_field).collect())
+                .expect("保存済みのスキーマは正しい"),
+            partitions,
+            Some(saved.partition_column_id()),
+        )
+        .expect("保存済みの ID で登録できる");
+    assert_eq!(
+        recovered.table_schema(restored).expect("復旧できた"),
+        &saved
+    );
     assert_eq!(
         recovered.segments().len(),
         2,

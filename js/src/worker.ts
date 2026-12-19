@@ -18,11 +18,11 @@ import { StoreEncryptionError } from "./encryption/errors.ts";
 import { EngineRunner } from "./engine.ts";
 import { snapshotLockName } from "./lock.ts";
 import {
-  WORKER_PROTOCOL_VERSION,
   fieldsExtend,
   missingDefaultsOf,
   tableDefinitionOf,
   tableSchemaDefinitionOf,
+  WORKER_PROTOCOL_VERSION,
 } from "./messages.ts";
 import type {
   AdvanceClockRequest,
@@ -43,8 +43,13 @@ import type {
 } from "./messages.ts";
 import { isSamePartitionDefinition } from "./partition.ts";
 import type { RetentionOptions } from "./retention.ts";
-import { compatibleFieldIds, hasDefaultValue, registrationFieldsOf } from "./schema.ts";
-import type { FieldDefinition, PartitionDefinition } from "./schema.ts";
+import {
+  compatibleFieldIds,
+  hasDefaultValue,
+  mergeDefaults,
+  registrationFieldsOf,
+} from "./schema.ts";
+import type { ColumnDefaults, FieldDefinition, PartitionDefinition } from "./schema.ts";
 import { parseSealedSegmentPath } from "./segment_path.ts";
 import { OpfsStorage } from "./storage/opfs.ts";
 import { messageOf, nameOf } from "./strings.ts";
@@ -59,6 +64,8 @@ interface ScalarTableRegistration {
   readonly schemaDefinition: string;
   /** カラム定義 */
   readonly fields: readonly FieldDefinition[];
+  /** 別のタブが先に公開するときに、旧スキーマのセグメントを埋めるための既定値 */
+  readonly extensionDefaults?: ColumnDefaults;
   /** パーティションの指定 (現在の spec) */
   readonly partition?: readonly PartitionDefinition[];
 }
@@ -524,7 +531,7 @@ function tableKindMismatch(name: string): TableKindMismatchRequestError {
 }
 
 /**
- * テーブルを作る。同じ定義で作成済みであれば、何もしない
+ * テーブルを作る。同じ定義で、かつ fieldIds が共有エンジンの既存の ID と互換であれば何もしない
  *
  * 複数のタブが同じテーブルを使うためである。違う定義で作成済みの場合は、テーブル種別の
  * 衝突、partition spec の不一致、スキーマの不一致を区別して拒否する。末尾へのカラム
@@ -535,7 +542,8 @@ function tableKindMismatch(name: string): TableKindMismatchRequestError {
  * スキーマの不一致と partition spec の不一致が同時にある場合は、スキーマの不一致を先に
  * 返す。スキーマはテーブルの同一性を決める基本の定義であり、カタログとの照合もスキーマを
  * 先に行うため、エンジンの登録との照合でも順序をそろえる。どちらの不一致でも、エンジンは
- * 変更しない。
+ * 変更しない。定義が同じでも fieldIds が共有エンジンの現在の ID と互換でなければ、
+ * スキーマの不一致として拒否する。
  */
 function createTable(
   current: OpenStore,
@@ -598,20 +606,22 @@ function createTable(
           request.name,
           fieldIds === undefined ? request.fields : registrationFieldsOf(request.fields, fieldIds),
         );
+        // 何度かに分けて追加した場合も、最初のスキーマで書いた行から埋められるようにする。
+        // 既定値が 1 つも無くても空の対応を残し、拡張していない登録と区別する。
         current.tables.set(request.name, {
           type: "createTable",
           definition,
           schemaDefinition,
           fields: request.fields,
+          extensionDefaults: mergeDefaults(
+            existing.extensionDefaults ?? {},
+            request.defaults ?? {},
+          ),
           partition,
         });
         return true;
       }
       case "createJsonTable": {
-        // 同じ名前を別の種別のテーブルとして登録しようとしている場合は区別する
-        if (existing.type !== "createJsonTable") {
-          throw tableKindMismatch(request.name);
-        }
         // JSON テーブルはスキーマを広げられない。カラム定義か Shredding の構成が違えば
         // スキーマの不一致であり、partition spec の不一致より先に判定する
         if (schemaChanged) {
@@ -685,15 +695,13 @@ function alterPartition(current: OpenStore, request: AlterPartitionRequest): num
     // ため、ここでは現在の spec だけを記録する。履歴をここでも積むと、履歴に同じ spec が
     // ある場合の切り替えと、まだ公開していない変更の扱いが二重になる
     current.tables.set(request.name, {
-      type: "createTable",
+      ...existing,
       definition: tableDefinitionOf({
         type: "createTable",
         name: request.name,
         fields: existing.fields,
         partition: request.partition,
       }),
-      schemaDefinition: existing.schemaDefinition,
-      fields: existing.fields,
       partition: request.partition,
     });
   }
@@ -819,11 +827,15 @@ function handle(
     case "createJsonTable": {
       const current = openStore(port);
       const extended = createTable(current, request);
+      // 今回の登録で広げなかった場合も、以前の拡張を初めて公開するタブに既定値を渡す。
+      const registered = current.tables.get(request.name);
       // 期限切れに見えるパーティションの概要は、テーブルの spec が分かってから数える
       return {
         kind: "registered",
         fieldIds: current.runner.fieldIdsOf(request.name),
         extended,
+        extensionDefaults:
+          registered?.type === "createTable" ? registered.extensionDefaults : undefined,
         startupExpiryCandidates: current.runner.startupExpiryCandidates(),
       };
     }
@@ -1126,6 +1138,18 @@ async function dispatch(port: MessagePort, request: WorkerRequest): Promise<void
       }
       case "getFile": {
         void reply(port, request.id, () => getFile(port, request));
+        break;
+      }
+      case "inspectTable": {
+        // 登録もエンジンの変更も行わず、共有エンジンの登録種別と拡張時の既定値だけを返す
+        void reply(port, request.id, () => {
+          const table = openStore(port).tables.get(request.name);
+          return {
+            kind: "inspectedTable",
+            tableType: table?.type,
+            extensionDefaults: table?.type === "createTable" ? table.extensionDefaults : undefined,
+          };
+        });
         break;
       }
       case "open":

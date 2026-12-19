@@ -181,19 +181,24 @@ const store = await Store.open({
 | `tables()` | カタログに登録されているテーブルの名前を返す |
 | `snapshot(options?)` | 最新のスナップショットを返す。DuckDB-Wasm などに渡す Iceberg の情報が必要な場合に使う。詳細は「スナップショット」を参照 |
 | `push(options)` | ローカルのテーブルを S3 と Iceberg REST Catalog へ push する。初回は全データ、2 回目以降は前回の push 以降に増えたデータだけを追記し、リモートの既存 manifest を引き継ぐ。詳細は「リモートへの push」を参照 |
+| `initializePushState(options)` | 宛先の push 状態を消して初期化する。保存済みの状態が使えない場合に呼ぶ。`push` と同じ `table`、`namespace`、`remoteTable`、`storePath` と接続先の識別値 (`catalog.uri`、`catalog.warehouse`、`storage.endpoint`、`storage.region`) を渡す。認証情報と `conflictRetry` は使わない。ローカルのデータは消さず、リモートにも通信しない。次回の push は初回として扱われ、すべてのファイルを送るため、リモートに行が残っていれば重複し得る |
 | `withSnapshot(operation, options?)` | スナップショットを開いてコールバックへ渡し、終了時に必ず閉じる。DuckDB-Wasm 連携で `close()` の呼び忘れを避ける場合に使う |
 | `close()` | ストアを閉じる。残っているデータを Iceberg として公開してから閉じる。最後の公開に失敗した場合は、未公開のデータを消さないよう GC を行わない。最後のタブは排他の解放を待つ |
 | `Store.copyEncrypted(source, destination)` | 閉じたストアの最新版を新しい鍵で複製する静的メソッド。[平文からの移行と鍵の更新](#平文からの移行と鍵の更新) を参照 |
-| `Store.destroy(directory)` | OPFS のディレクトリと IndexedDB のカタログを削除する静的メソッド。開いているストアがあるとリジェクトする。カタログとディレクトリの対応が合わない場合は、何も削除せずに失敗する |
+| `Store.destroy(directory)` | OPFS のディレクトリ、IndexedDB のカタログ、このディレクトリの push 状態を削除する静的メソッド。開いているストアがあるとリジェクトする。カタログとディレクトリの対応が合わない場合は、何も削除せずに失敗する |
 | `Store.storageStatus()` | ストレージの利用状況を返す静的メソッド |
 
 `openTable()` の第 3 引数の `defaults` は、カラム名から既定値への対応である。既定値は、行を追加するときに NULL を許容しないカラムの値を省略した場合と、カラムを追加する前の行を埋める場合に使う。既定値は Iceberg のメタデータには書かず、カラムを追加するときの書き直しで実体の値にする。
+
+カラム名には `partition_ms`、`partition_start_ms`、`_ake_partition_start`、`_row_id`、`_last_updated_sequence_number` を使えない (大文字小文字を区別しない)。これらは Ake が内部の情報や行リネージに使う名前である。
 
 このタブの登録もカタログのレコードも無い初回の登録でも、別のタブが同じテーブルを旧スキーマで登録していれば、`openTable()` は共有しているエンジンのスキーマを末尾への追加で広げる。この場合も NULL を許容しない追加カラムには既定値が要る。不足している場合は、エンジンのスキーマを変えずに `SchemaMismatchError` でリジェクトする。末尾へのカラム追加でないスキーマでは、エンジンのスキーマを変えずに `SchemaMismatchError` でリジェクトする。partition spec だけが違う場合は `PartitionSpecMismatchError` でリジェクトする。
 
 スキーマの不一致と partition spec の不一致が同時にある場合は、スキーマの不一致 (`SchemaMismatchError`) を先に返す。スキーマはテーブルの同一性を決める基本の定義であり、カタログとの照合でもスキーマを先に判定する。NULL を許容しない追加カラムの既定値の不足もスキーマの不一致に含むため、partition spec の不一致より先に返す。partition spec だけが違う場合にだけ `PartitionSpecMismatchError` になる。`openJsonTable()` でも同じ順序で判定し、JSON テーブルのスキーマ (カラム定義と Shredding の構成) の不一致を partition spec の不一致より先に返す。
 
 未公開のスキーマ変更がある間に同じテーブルを `openTable()` で登録し直すと、以前に指定した既定値を引き継ぐ。2 回目の登録で既定値を省略しても、commit 時に未公開のセグメントを新しいスキーマで書き直すための既定値は失われない。
+
+カタログにまだレコードが無いテーブルを再起動後に開き直すときは、確定済みの未公開セグメントが残っていれば、その Parquet フッターから field ID を復元する。ただし起動時の GC は、カタログにテーブルが 1 つでもあると、どの版も参照していない未公開セグメントを削除する。復元できるのは、未公開セグメントが残っている場合に限る。初回の公開より前にカラムを追加していた場合は、拡張後のスキーマを渡して開き直す。NULL を許容しない追加カラムには、このときも既定値が必要であり、不足していれば `SchemaMismatchError` になる。JSON テーブルでは、Footer に記録された VARIANT の Shredding のキー、型、並びも `shredded` と照合し、異なれば `SchemaMismatchError` になる。
 
 `openTable()` と `openJsonTable()` は非同期でテーブルを開く。指定した名前のテーブルがなければ作成する。失敗した場合は、返された Promise がリジェクトする。
 
@@ -213,6 +218,8 @@ const store = await Store.open({
 
 `push(options)` は、ローカルのテーブルを S3 と Iceberg REST Catalog へ push する。初回はローカルの全データを送り、2 回目以降は前回の push 以降に増えたデータファイルだけを追記する。リモートの現在のスナップショットが参照する manifest はそのまま次のスナップショットへ引き継ぐため、別のクライアントが追加した行も残る。
 
+push の対象は、このストアで `openTable()` または `openJsonTable()` で開き、`commit()` で公開したテーブルである。開いていないテーブルや、まだ公開していないテーブルは push できない。
+
 `options` は次のものを持つ。
 
 | 項目 | 内容 |
@@ -229,9 +236,13 @@ Amazon S3 Tables では `storePath` を省略する。この場合、テーブ�
 
 新規作成時も既存テーブルへの追記時も、ファイルの書き込みにはカタログが返した `metadata.location` を使う。`storePath` で既存テーブルの保存先は変更できない。
 
-カタログの認証には `bearerAuth()` または `sigV4Auth()` を使う。S3 の CORS では `GET`、`PUT`、`HEAD` と認証ヘッダーを許可する必要がある。
+カタログの認証には `bearerAuth()` または `sigV4Auth()` を使う。初回の push で名前空間が無ければ、`owner: "ake"` で作成する。S3 の CORS では `GET`、`PUT`、`HEAD` と認証ヘッダーを許可する必要がある。ブラウザから REST カタログを直接呼ぶ構成では、カタログ側でもオリジンを許可し、`GET`、`POST`、`HEAD`、`OPTIONS` と `authorization`、`content-type`、`idempotency-key` のヘッダーを許可する必要がある。
 
-初回の push では、両側のカラムの順序、名前、型、NULL を許容するかどうかと、パーティションの変換元と変換方法を照合する。リモートのカタログが異なる field ID を割り当てた場合は、送信する Parquet、manifest、カラム統計にリモートの ID を使う。ローカルの ID は変更しない。
+push のたびに、両側のカラムの順序、名前、型、NULL を許容するかどうかと、パーティションの変換元と変換方法を照合する。初回の push で両側の ID の対応を確定し、以降もその対応が維持されていることを確かめる。リモートのカタログが異なる field ID を割り当てた場合は、送信する Parquet、manifest、カラム統計にリモートの ID を使う。ローカルの ID は変更しない。
+
+パーティションは、時間 transform と値 transform を組み合わせた複数フィールドの spec にも対応する。
+
+行 ID はテーブルごとに一意である。ローカルの行 ID は引き継がず、リモートの `next-row-id` から順に新しい ID を割り当てる。コンパクションで `_row_id` と `_last_updated_sequence_number` が Parquet に書き込まれていても、送信するファイルからだけ両列を取り除き、リモートでの追記時に行 ID と更新時の連番を決める。
 
 データを送る前に、両側のテーブル UUID と、カラムとパーティションのそれぞれの ID の対応を IndexedDB に保存する。再送時や差分がない場合も、リモートのテーブルを読み直して照合する。同名でテーブルを作り直した場合、既存の ID の対応が変わった場合、保存済みの状態に対応情報がない場合は拒否する。
 
@@ -240,12 +251,33 @@ Amazon S3 Tables では `storePath` を省略する。この場合、テーブ�
 - ローカルとリモートのテーブルはどちらも `format-version` が 3 であること。リモートに新しくテーブルを作るときも 3 を指定する
 - 前回の push 以降にローカルのファイルが置き換えられた場合 (コンパクションやスキーマの書き換え) は拒否する
 - ローカルとリモートの削除ベクターは未対応
-- partition spec の履歴があるテーブルは未対応
+- partition spec は ID が 0 のものが 1 つだけで、各フィールドの名前は `_ake_partition_<field ID>` であること
+- 初回の push の後は、両側のカラム構成が一致していること。片側だけのカラム追加や削除は拒否する。ローカルでカラムを追加するとスキーマの書き換えでファイルが置き換わるため、両側で同じカラムを追加しても、初回の push 後に拡張したテーブルは送信できない。初回の push より前に拡張したテーブルでは、Ake の合成列 `_ake_partition_start` が末尾にあり、リモート側も同じ位置に合成列があることを前提に、両側のユーザーカラムが同じ順序で一致していれば送信できる。別のクライアントが合成列より後ろにカラムを追加したテーブルは送信できない
 - 暗号化したストアは未対応
 
-push の状態はローカルのディレクトリ、カタログ、ストレージの接続先、`storePath`、名前空間、テーブルごとに分ける。同じテーブルへの push で `storePath` の指定と省略を切り替えると、別の送信先として扱われ、送信済みの行が重複するおそれがある。初回と同じ指定を続けること。
+push の状態はローカルのディレクトリ、カタログ、ストレージの接続先、`storePath`、名前空間、テーブルごとに分ける。同じテーブルへの push でも、`storePath` の指定と省略を切り替えたり、カタログやストレージの接続先、名前空間、テーブルを変えたりすると、別の送信先として扱われ、状態も別になる。その場合は初回の push として全ファイルを送るため、送信済みの行が重複するおそれがある。初回と同じ指定を続けること。
 
-push の結果は `StorePushResult` で、作成したかどうか、ローカルとリモートのスナップショット ID、テーブル UUID、場所を返す。`Idempotency-Key` と保留中のリクエストは IndexedDB に保存し、失敗した場合は同じキーと本文で再送する。
+push の状態は保存形式の互換性を保証しない。読み出し時に検証できない状態や、保存済みのテーブル UUID、カラムと partition field の ID の対応が変わった場合は、移行や自動削除をせずに `PushStateInitializationRequiredError` を返す。前回の push 以降にローカルのファイルが置き換えられた場合も同じエラーになる。エラーには、`store.initializePushState(options)` で宛先を初期化する必要があることを含める。初期化するとその宛先の状態だけを消し、次の push は初回として扱う。保留中の要求も破棄されるため、リモートに既に反映されていた場合は行が重複し得る。保存形式の移行が必要な場合は利用側で行う。
+
+ローカルのリテンションで期限切れになったファイルが、前回の push 以降に最新版から外れた場合も「置き換え」として `PushStateInitializationRequiredError` になる。初期化して再送すると、残っているファイルの行がリモートに重複して現れ得る。
+
+`initializePushState(options)` は `table`、`namespace`、`remoteTable`、`storePath`、`catalog.uri`、`catalog.warehouse`、`storage.endpoint`、`storage.region` を使って宛先を特定する。`catalog` と `storage` の認証情報は使わない。`Store.destroy()` はディレクトリを削除するときに、そのディレクトリの push 状態もすべて削除する。
+
+同じ push 状態を使う push は Web Locks で 1 件ずつ実行する。カタログを更新する前に、`Idempotency-Key` とリクエスト本文を IndexedDB に保存する。更新の応答では、現在のスナップショット ID に加えて、履歴に記録された manifest list、親、連番、行 ID の範囲を送信内容と照合する。
+
+応答を受け取れなかった場合や照合できなかった場合は、同じ宛先にもう一度 `push()` を呼び出す。リモートの `main` の履歴を調べ、次のように処理する。
+
+- 保留中の更新が現在または祖先のスナップショットにある場合は、再送せずに成功を記録する
+- 更新が反映されておらず、親と連番などの前提条件が変わっていない場合は、同じキーと本文で再送する
+- 競合により更新が反映されなかったと確認できた場合は、最新の状態から差分を計算し直し、新しいキーで送る
+- カタログが要求自体を拒否した (HTTP の 4xx のうち 408、409、425、429 を除くもの) 場合は、同じ要求を再送しても成功しないため、保留中の要求を消してエラーを返す。対応表と最後に成功した結果は残す
+- 履歴の期限切れなどで成否を判定できない場合は、重複を避けるため、保留中の状態を残して `PushStateInitializationRequiredError` を返す。初期化すると保留中の要求も破棄され、リモートに反映済みの場合は行が重複し得る。スナップショット ID の重複や行 ID の食い違いのように、カタログの応答が壊れている場合は、保留を残したまま別のエラーを返す
+
+保留中にローカルで別の追記を公開した場合は、保留した更新を確定してから、同じ `push()` の中で残りの差分を送る。
+
+push は、前回の push のリモートのスナップショットが現在の `main` の祖先にあるかも確認する。リモートの履歴に残っているのに `main` の祖先でない場合は、`main` の巻き戻しや差し替えとみなし、`PushStateInitializationRequiredError` で失敗する。`main` が空に戻った場合も、前回のスナップショットが履歴に残っているかどうかにかかわらず同じエラーになる。前回のスナップショットが期限切れで履歴に無い場合や、祖先の履歴が欠けている場合は、`main` が空でない限り判定できないため、そのまま続ける。`main` が外部で巻き戻された後に前回のスナップショットが期限切れになった場合は検出できない。
+
+push の結果は `StorePushResult` で、作成したかどうか、ローカルとリモートのスナップショット ID、テーブル UUID、場所を返す。
 
 ### Iceberg を扱う API
 
@@ -327,12 +359,13 @@ const count = await store.withSnapshot(async (snapshot) => {
 | --- | --- |
 | `SnapshotOpenError` | このストアの `snapshot()` を開いたまま、`commit()`、`compact()`、`alterPartition()`、`deleteWhere()` を呼ぶか、保持設定を指定してテーブルを開いた |
 | `UnpublishedSegmentsError` | 未公開のセグメントがあるため、`compact()` を行えなかった |
-| `SchemaMismatchError` | カタログに保存しているスキーマ、または共有しているエンジンの既存の登録のスキーマと違うスキーマで、同じテーブルを登録しようとした。NULL を許容しない追加カラムに既定値が無い場合を含む |
+| `SchemaMismatchError` | カタログに保存しているスキーマ、共有しているエンジンの既存の登録のスキーマ、または初回の公開前に復旧した未公開セグメントのスキーマと違うスキーマで、同じテーブルを登録しようとした。NULL を許容しない追加カラムに既定値が無い場合と、JSON テーブルの Shredding が合わない場合を含む |
 | `PartitionSpecMismatchError` | カタログに保存している partition spec の履歴、または共有しているエンジンの既存の登録の partition spec と、登録しようとしている指定が違う。別のタブが公開した履歴と整合しない場合も含む |
 | `TableKindMismatchError` | 同じ名前のテーブルを、スカラーカラムのテーブルと JSON テーブルの別の種別で登録しようとした。このタブが登録済みの場合、共有しているエンジンに別の種別の登録がある場合、カタログの metadata.json が別の種別のテーブルである場合を含む |
 | `RetentionShorterThanPartitionUnitError` | 保持期間が、テーブルの partition spec の時間 transform のウィンドウの最小幅より短い |
 | `UnsupportedFormatError` | カタログに保存している metadata.json の format version が 3 ではない |
 | `StoreEncryptionError` | 暗号化したストアの鍵が無い、鍵が合わない、検証値が壊れている、または平文の `.parquet` があるストアに暗号化を後付けしようとした |
+| `PushStateInitializationRequiredError` | push の保存済みの状態が使えない、送信先のテーブルが消えた、送信済みのローカルファイルが置き換わった、またはリモートの `main` から前回のスナップショットが外れた。`store.initializePushState(options)` で宛先ごとの状態を初期化してから push し直す |
 
 同じ名前を別の種別で登録しようとした場合は、スキーマの不一致や partition spec の不一致より先に `TableKindMismatchError` になる。種別は、このタブの登録、カタログの metadata.json、共有しているエンジンの登録の順に判定し、どれかが別の種別であればエンジンとカタログの登録を変更しない。JSON テーブルは payload を VARIANT のカラムとして持つため、カタログの metadata.json に `variant` のカラムがあれば JSON テーブルと判定する。
 
@@ -404,7 +437,7 @@ const table = await store.openJsonTable("http_log", {
 
 JSON テーブルのパーティションも、時間 transform のフィールドを 1 つだけ持つ spec である。保持期間を指定する場合は、`options.partition` の時間 transform のウィンドウの最小幅 (`hour` は 1 時間、`day` は 1 日、`month` は 28 日) 以上にする。値 transform と複数フィールドは受け付けないため、パーティションの変更もできない。
 
-Shredding の定義は Parquet のスキーマの一部であり、Iceberg のスキーマには現れない。同じテーブルへ書き込むときは、同じ `shredded` を指定する。定義を変えると、Parquet のスキーマが違うファイルが同じテーブルに混ざり、コンパクションが `SchemaMismatchError` で止まる。詳しくは [Variant の Shredding](iceberg/variant_shredding.md) を参照する。
+Shredding の定義は Parquet のスキーマの一部であり、Iceberg のスキーマには現れない。同じテーブルへ書き込むときは、同じ `shredded` を指定する。カタログに記録した定義と違う場合は、`openJsonTable()` が `SchemaMismatchError` を返す。コンパクションでも、登録した定義が入力ファイルと違う場合は、元のファイルを残して処理を中断する。詳しくは [Variant の Shredding](iceberg/variant_shredding.md) を参照する。
 
 元のストアを閉じ始めた後は、取得済みのテーブルにも追記できない。
 
@@ -455,7 +488,7 @@ for (const row of rows) {
 - `buildIcebergJsonTable(options)`: JSON テーブル版
 - `exportIceberg`、`writeIcebergTable`: 組み立てたメタデータを OPFS に書き出す。`exportIceberg` が返す `files` は version-hint.text も含む
 
-`options.snapshot` には `store.snapshot()` が返すスナップショットをそのまま渡す。`records` に対象テーブルのカタログレコードが必要である。データファイルが 0 件でも、その版のカタログに記録した field ID を使う。`schema` または `jsonSchema` から得たカラムの順序、名前、型、NULL を許容するかどうかがカタログと一致しない場合は拒否する。たとえば、追加したカラムを含めて出力するには、その変更をコミットしてから新しいスナップショットを取得する。
+`options.snapshot` には `store.snapshot()` が返すスナップショットをそのまま渡す。`records` に対象テーブルのカタログレコードが必要である。データファイルが 0 件でも、その版のカタログに記録した field ID を使う。`schema` または `jsonSchema` から得たカラムの順序、名前、型、NULL を許容するかどうかがカタログと一致しない場合と、JSON テーブルの Shredding の構成が一致しない場合は拒否する。たとえば、追加したカラムを含めて出力するには、その変更をコミットしてから新しいスナップショットを取得する。
 
 暗号化したストアでは両ビルダーとも、暗号文のサイズとカタログの行数を使い、カラム統計と行グループの開始位置を省く。復号後のサイズやオフセットでは保存先を参照できないため、暗号化したストアの `decrypt: true` のスナップショットは `TypeError` で拒否する。`IcebergCatalog`、`openCatalog`、`toIcebergCatalogRecord` は内部実装である。
 
@@ -536,7 +569,7 @@ const result = await readParquetColumns(bytes, {
 
 Footer のメタデータだけを読み、行数、行グループ数、行グループごとの行数、カラムの定義を返す。`source` が `Blob` の場合は、末尾の Footer と先頭の Magic Bytes だけを読む。ファイル全体をメモリに載せない。
 
-`columns` の各要素は、カラム名、型、NULL を許容するかどうかに加えて、`statistics` を持つ。`statistics` は `compressedBytes`、`numValues`、`nullCount`、`minValue`、`maxValue` を持つ。`minValue` と `maxValue` は Parquet の PLAIN エンコードのバイト列であり、統計情報を持てないカラム (VARIANT など) では `statistics` が `undefined` になる。
+`columns` の各要素は、カラム名、型、NULL を許容するかどうかに加えて、`fieldId`、`statistics`、Shredding した VARIANT の `shredding` を持つ。`fieldId` は Parquet に記録されたフィールド ID (`number`) であり、記録がなければ省略する。`shredding` は `{ name, type }` の並びで、Shredding しない VARIANT と VARIANT 以外のカラムでは省略する。`statistics` は `compressedBytes`、`numValues`、`nullCount`、`minValue`、`maxValue` を持つ。`minValue` と `maxValue` は Parquet の PLAIN エンコードのバイト列であり、統計情報を持てないカラム (VARIANT など) では `statistics` が `undefined` になる。
 
 `options.maxFooterBytes` は Footer のメタデータのバイト数の上限である。既定は 16 MiB。`options.signal` で読み取りを中断できる。
 
@@ -560,7 +593,7 @@ Footer から行数だけを返す。`readParquetFooter` の糖衣である。`r
 - `maxPageBytes` は 1 ページの展開後のバイト数の上限である。既定は 16 MiB。既定値は既定のローグループ (256 KiB) を前提とする。より大きなバッチや `rowGroupTargetBytes` を使う場合は、書き込み側の最大ページ以上に上げる。
 - `maxFooterBytes` は Footer のメタデータのバイト数の上限である。既定は 16 MiB。`readParquetColumns` と `numRows` でも使う。
 - `maxBytes` はファイル全体のバイト数の上限である。既定は 128 MiB。上限を超える場合は、`kind` が `tooLarge` の `ParquetReadError` を返す。ファイルは JavaScript と Wasm の両方に保持されるため、実際のメモリはその約 2 倍になる。`columns` が空の場合も検査する。
-- `signal` は読み取りのフェーズでだけ尊重する。Wasm のデコードは中断できない。
+- `signal` で読み取りを中断できる。共有する Wasm の初期化を待つ間に中断した場合は、初期化の成否にかかわらず待機後に中断理由を返す。初期化そのものと、開始済みの Wasm のデコードは中断できない。
 
 値の型は次のとおりである。
 

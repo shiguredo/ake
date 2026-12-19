@@ -64,7 +64,9 @@ const COMPRESSION_CODECS: Readonly<Record<Compression, CompressionCodec>> = {
 /** i32 への変換で小数や桁あふれが別の有効な ID に化ける前に検証する */
 function checkedFieldId(id: number): number {
   if (!isValidFieldId(id)) {
-    throw new RangeError(`invalid field id: id=${String(id)}`);
+    throw new RangeError(
+      `invalid field id: expected=positive non-reserved integer, actual=${String(id)}`,
+    );
   }
   return id;
 }
@@ -105,21 +107,33 @@ function setSchema(
 function parseTableFieldIds(text: string): TableFieldIds {
   const parsed: unknown = JSON.parse(text);
   if (typeof parsed !== "object" || parsed === null) {
-    throw new Error(`invalid table field ids: value=${text}`);
+    throw new Error(`invalid table field ids: expected=object, actual=${text}`);
   }
   const rawFields: unknown = Reflect.get(parsed, "fields");
   const partitionColumnId: unknown = Reflect.get(parsed, "partitionColumnId");
-  if (!Array.isArray(rawFields) || !isValidFieldId(partitionColumnId)) {
-    throw new Error(`invalid table field ids: value=${text}`);
+  if (!Array.isArray(rawFields)) {
+    throw new TypeError(
+      `invalid table field ids: expectedFields=array, actualFields=${JSON.stringify(rawFields)}`,
+    );
   }
-  const fields: { readonly name: string; readonly id: number }[] = rawFields.map((raw) => {
+  if (!isValidFieldId(partitionColumnId)) {
+    throw new Error(
+      `invalid table partition column id: expected=positive non-reserved integer, actual=${JSON.stringify(partitionColumnId)}`,
+    );
+  }
+  const fields: { readonly name: string; readonly id: number }[] = rawFields.map((raw, index) => {
     if (typeof raw !== "object" || raw === null) {
-      throw new Error(`invalid table field id entry: entry=${JSON.stringify(raw)}`);
+      throw new Error(
+        `invalid table field id entry: index=${index}, expected=object, actual=${JSON.stringify(raw)}`,
+      );
     }
     const name: unknown = Reflect.get(raw, "name");
     const id: unknown = Reflect.get(raw, "id");
     if (typeof name !== "string" || !isValidFieldId(id)) {
-      throw new Error(`invalid table field id entry: entry=${JSON.stringify(raw)}`);
+      throw new Error(
+        `invalid table field id entry: index=${index}, expectedName=string, actualName=${JSON.stringify(name)}, ` +
+          `expectedId=positive non-reserved integer, actualId=${JSON.stringify(id)}`,
+      );
     }
     return { name, id };
   });

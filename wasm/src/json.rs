@@ -76,9 +76,20 @@ impl Engine {
     /// テーブルのカラムは、型付きのカラムが追加した順に並び、最後に VARIANT のカラムが並ぶ。
     /// VARIANT のカラムの名前は `payload` で指定する。
     ///
+    /// `field_ids` には型付きのカラムの Iceberg の field ID を追加順に並べ、最後に `payload` の
+    /// ID を 1 つ加える。パーティション用カラム `_ake_partition_start` の ID は配列に含めず、
+    /// `partition_column_id` で指定する。`field_ids` を省略すると型付きのカラムと `payload` に、
+    /// `partition_column_id` を省略するとパーティション用カラムに [`Engine::create_table`] と同じ
+    /// 規則で ID を割り当てる。
+    ///
     /// `partition` は `{"transform": "hour"}` の形の JSON であり、省略した場合は受け付けた
-    /// 時刻の 1 時間ごとのパーティションになる。JSON テーブルでは値 transform を使えない
-    /// (VARIANT のカラムはパーティションのソースにできない)。
+    /// 時刻の 1 時間ごとのパーティションになる。VARIANT の `payload` は、値 transform のソースに
+    /// 指定できない。
+    ///
+    /// `field_ids` の長さが列数と一致しない場合、`partition_column_id` を含む ID が 1 以上
+    /// [`ake::iceberg::schema::MAX_FIELD_ID`] 以下でない場合、重複する場合、または採番できる
+    /// ID がない場合は [`JsError`] を返す。対応やパーティションが不正な場合、テーブルの
+    /// 登録に失敗した場合も [`JsError`] を返す。
     ///
     /// 成功しても失敗しても、組み立て中の対応は空になる。
     #[wasm_bindgen(js_name = createJsonTable)]
