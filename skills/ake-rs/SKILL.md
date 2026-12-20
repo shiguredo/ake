@@ -718,6 +718,7 @@ tables/<テーブル名>/p/<epoch_ms>/000002-000005.parquet  連番 2 から 5 �
 | `VariantTooLarge` | Variant をエンコードした結果が表現できる大きさを超える |
 | `InvalidVariantShredding` | Variant の Shredding の定義が正しくない |
 | `VariantShreddingMismatch` | Variant の値とスキーマの Shredding の定義が一致しない |
+| `VariantShreddingDefinitionMismatch` | Variant の値とスキーマの Shredding の定義で、フィールドの名前・型・順序が一致しない |
 | `InvalidFile` | 読もうとしたバイト列が Parquet ファイルとして正しくない |
 | `UnsupportedFile` | 読もうとしたファイルが対応していない形である |
 | `TooManyRows` | 読もうとした row group の行数が上限を超えている |

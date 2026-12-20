@@ -292,6 +292,11 @@ pub(crate) struct ManifestDataFile<'a> {
     pub(crate) data_sequence_number: i64,
     /// このファイルの先頭の行に割り当てる row ID。継承に任せる場合は `None`。
     pub(crate) first_row_id: Option<i64>,
+    /// 生きているファイルの来歴の並び (`SnapshotArtifacts::origins`) での添字。
+    ///
+    /// 書き出した manifest の継承後の `first_row_id` を、呼び出し側へ返す来歴へ
+    /// 反映するために使う。削除したファイルでは `None` である。
+    pub(crate) origin_index: Option<usize>,
     /// データファイルの場所。Iceberg の location と同じく URI で書く。
     pub(crate) path: &'a str,
     /// ファイルのバイト数。
@@ -546,9 +551,16 @@ fn write_manifest_entry(
     // snapshot_id: union [null, long] の long
     buffer.write_long(1);
     buffer.write_long(file.snapshot_id);
-    // sequence_number: union [null, long] の long
-    buffer.write_long(1);
-    buffer.write_long(file.data_sequence_number);
+    // sequence_number: union [null, long]。新しく追加したファイルは manifest の
+    // sequence number から継承するため null を書く。書き直したファイルは、データが
+    // 元の古い sequence number に属するため明示する。根拠: Apache Iceberg Table Spec の
+    // "Sequence Number Inheritance" 節
+    if file.status == FileStatus::Added && !file.explicit_first_row_id {
+        buffer.write_null();
+    } else {
+        buffer.write_long(1);
+        buffer.write_long(file.data_sequence_number);
+    }
     // file_sequence_number: ファイルを追加したスナップショットの sequence number である。
     // 根拠: Apache Iceberg Table Spec の "Sequence Number Inheritance" 節。追加された
     // ファイルは manifest の sequence number から継承するため null を書き、以前からある
@@ -914,6 +926,7 @@ mod tests {
             snapshot_id: 7,
             data_sequence_number: 2,
             first_row_id: None,
+            origin_index: None,
             path: FILE_PATH,
             size_in_bytes: 1024,
             record_count: 3,
@@ -1123,7 +1136,7 @@ mod tests {
     struct Entry {
         status: i32,
         snapshot_id: i64,
-        data_sequence_number: i64,
+        data_sequence_number: Option<i64>,
         file_sequence_number: Option<i64>,
         content: i32,
         path: String,
@@ -1155,7 +1168,11 @@ mod tests {
     ) -> Entry {
         let status = cursor.int();
         let snapshot_id = cursor.union_long();
-        let data_sequence_number = cursor.union_long();
+        let data_sequence_number = if cursor.long() == 0 {
+            None
+        } else {
+            Some(cursor.long())
+        };
         let file_sequence_number = if cursor.long() == 0 {
             None
         } else {
@@ -1600,7 +1617,7 @@ mod tests {
         // 削除されたファイルの snapshot_id は、削除したスナップショットの ID である
         assert_eq!(entries[2].snapshot_id, 42);
         // データの sequence number は、ファイルを追加したときの値のままである
-        assert_eq!(entries[2].data_sequence_number, 2);
+        assert_eq!(entries[2].data_sequence_number, Some(2));
     }
 
     #[test]
@@ -1611,9 +1628,25 @@ mod tests {
     }
 
     #[test]
-    fn file_sequence_number_is_null_for_added_and_equal_to_data_for_others() {
+    fn rewritten_added_file_writes_explicit_sequence_and_first_row_id() {
+        // コンパクションで書き直したファイルは、元の行 ID と data sequence number を
+        // 引き継いでいるため、manifest から継承せず明示する
+        let mut file = data_file(FileStatus::Added);
+        file.first_row_id = Some(11);
+        file.explicit_first_row_id = true;
+        let entries = read_entries(&manifest_of(&[file]), false);
+        assert_eq!(entries[0].first_row_id, Some(11));
+        assert_eq!(entries[0].data_sequence_number, Some(2));
+        // file_sequence_number は追加したスナップショットの sequence number から継承する
+        assert_eq!(entries[0].file_sequence_number, None);
+    }
+
+    #[test]
+    fn sequence_numbers_are_null_for_added_and_equal_to_data_for_others() {
         // 根拠: Apache Iceberg Table Spec の "Sequence Number Inheritance" 節。追加された
-        // ファイルは manifest の sequence number から継承し、それ以外は元の値のままにする
+        // ファイルは manifest の sequence number から継承し、それ以外は元の値のままにする。
+        // 書き直したファイルは古い data sequence number を明示するが、ここでは新しく追加した
+        // ファイルを確かめる
         let mut existing = data_file(FileStatus::Existing);
         existing.first_row_id = Some(11);
         let mut deleted = data_file(FileStatus::Deleted);
@@ -1623,12 +1656,13 @@ mod tests {
             &manifest_of(&[data_file(FileStatus::Added), existing, deleted]),
             false,
         );
+        assert_eq!(entries[0].data_sequence_number, None);
         assert_eq!(entries[0].file_sequence_number, None);
         assert_eq!(entries[1].file_sequence_number, Some(2));
         assert_eq!(entries[2].file_sequence_number, Some(2));
-        // Ake はファイルを追加した時点の version を data と file の両方に使う
-        assert_eq!(entries[1].data_sequence_number, 2);
-        assert_eq!(entries[2].data_sequence_number, 2);
+        // 以前からあるファイルと削除したファイルは、元の data sequence number を持つ
+        assert_eq!(entries[1].data_sequence_number, Some(2));
+        assert_eq!(entries[2].data_sequence_number, Some(2));
     }
 
     #[test]
@@ -2367,7 +2401,10 @@ mod tests {
         let mut cursor = Cursor::new(&container.block);
         assert_eq!(cursor.int(), 1, "status が違う");
         cursor.union_long();
-        cursor.union_long();
+        // 追加したファイルの data sequence number は manifest から継承するため null である
+        if cursor.long() == 1 {
+            cursor.long();
+        }
         if cursor.long() == 1 {
             cursor.long();
         }

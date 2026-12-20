@@ -79,6 +79,10 @@ impl VariantShreddedField {
 /// Shredding するカラムへ渡す値は、[`crate::parquet::variant::encode_shredded`] で、この
 /// 定義に従ってエンコードしなければならない。定義は Parquet のスキーマの一部であるため、
 /// 同じテーブルのファイルは同じ定義を持つようにする。
+///
+/// `encode_shredded` が返す値は、エンコードに使ったこの定義を保持する。エンコーダーは
+/// バッチを追加するときに、値が持つ定義とスキーマのこの定義が、フィールドの数・名前・
+/// 型・順序のすべてで一致するかを確かめる。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VariantShredding {
     fields: Vec<VariantShreddedField>,

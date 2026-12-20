@@ -84,6 +84,16 @@ fn error_messages_describe_the_cause() {
             "variant is too large: size=4294967296, limit=4294967295",
         ),
         (
+            Error::VariantShreddingDefinitionMismatch {
+                index: 1,
+                expected_name: "event_ts".to_string(),
+                actual_name: "event_time".to_string(),
+                expected_type: DataType::Int64,
+                actual_type: DataType::String,
+            },
+            "variant shredding definition mismatch: index=1, expected_name=\"event_ts\", actual_name=\"event_time\", expected_type=Int64, actual_type=String",
+        ),
+        (
             Error::InvalidFile {
                 reason: "file is too short",
             },

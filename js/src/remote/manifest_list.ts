@@ -82,6 +82,22 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+/**
+ * Avro の文字列を UTF-8 として読むデコーダ
+ *
+ * Avro の string は任意の文字列を運ぶ。既定の `ignoreBOM: false` は先頭の U+FEFF を
+ * 除去して値を壊すため、`ignoreBOM: true` で U+FEFF を値の一部として保持する。
+ */
+const AVRO_STRING_DECODER = new TextDecoder("utf-8", { ignoreBOM: true });
+
+/**
+ * 文字列パーティションの境界を UTF-8 として読むデコーダ
+ *
+ * 境界の文字列でも先頭の U+FEFF を値の一部として保持する。UTF-8 として読めない
+ * 境界は、値として扱えないため拒否する。
+ */
+const PARTITION_STRING_DECODER = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+
 /** 配列かどうかを返す */
 function isArray(value: unknown): value is readonly unknown[] {
   return Array.isArray(value);
@@ -270,7 +286,7 @@ class AvroCursor {
 
   /** 文字列を読む */
   string(): string {
-    return new TextDecoder().decode(this.sized());
+    return AVRO_STRING_DECODER.decode(this.sized());
   }
 
   /** 32 bit の浮動小数点数を読む */
@@ -560,7 +576,7 @@ function partitionBoundOf(kind: PartitionSummaryKind, bytes: Uint8Array): string
       return view.getBigInt64(0, true).toString();
     }
     case "string": {
-      return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+      return PARTITION_STRING_DECODER.decode(bytes);
     }
     case "void": {
       throw new Error("void partition field must not have bounds");

@@ -3228,6 +3228,87 @@ test("コンパクションの公開に失敗しても、公開済みのスキ�
   assert.equal(result["afterRestoreOtherCount"], 2);
 });
 
+test("コンパクションの公開に失敗しても、その間に別のタブが確定させたセグメントを失わない", async ({
+  page,
+  browserName,
+}) => {
+  // 書き換えの進み具合に合わせて別のタブを操作する、実時間に依存した重いシナリオで
+  // ある。書き込みの速さが実行環境で変わるため、確認済みの Chromium だけで実行する。
+  // 対象の処理はブラウザに依存しない JavaScript であり、WebKit の確認はほかの
+  // シナリオが担う
+  test.skip(browserName !== "chromium", "実時間に依存する重いシナリオは Chromium だけで実行する");
+
+  // 書き換えの途中で別のタブが確定できるだけの時間が要る。既定の 60 秒では足りない
+  // 環境があるため、タイムアウトを明示する
+  test.setTimeout(180_000);
+
+  // コンパクションの出力を before と after の差分で求めると、書き換えの最中に別の
+  // タブが追記して確定させたセグメントも出力に含まれる。公開に失敗したときの退役が
+  // そのセグメントまで一覧から外すと、その行が公開できなくなる
+  const directory = `iceberg-compaction-race-${crypto.randomUUID()}`;
+  await page.goto("/iceberg.html");
+  await page.waitForFunction(() => typeof window.icebergExperiment === "object");
+  const result = await page.evaluate(
+    (name) => window.icebergExperiment.compactionConcurrentAppendFailure(name),
+    directory,
+  );
+  // コンパクションの公開が失敗している
+  assert.notEqual(
+    result["compactError"],
+    "none",
+    `コンパクションの公開が失敗していない: ${JSON.stringify(result)}`,
+  );
+  // 書き換えの出力は見つかったうえで公開に失敗している。出力が見つからない
+  // エラーで止まると、公開の失敗を確かめたことにならない
+  assert.ok(
+    !String(result["compactError"]).includes("compaction output is missing"),
+    `書き換えの出力を特定できずにコンパクションが中断している: ${JSON.stringify(result)}`,
+  );
+  // 書き換えが始まってから別のタブの追記が確定し、その追記が書き換えの完了より前に
+  // 終わっている。この順序でなければ、確定したセグメントは after の一覧に入らない
+  assert.ok(
+    Number(result["rewriteStartedAtMs"]) >= 0,
+    `書き換えの開始を確認できていない: ${JSON.stringify(result)}`,
+  );
+  assert.ok(
+    Number(result["rewriteStartedAtMs"]) < Number(result["appendedAtMs"]),
+    `書き換えの開始前に追記を確定している: ${JSON.stringify(result)}`,
+  );
+  assert.ok(
+    Number(result["appendedAtMs"]) < Number(result["compactFinishedAtMs"]),
+    `コンパクションの完了後に追記を確定している: ${JSON.stringify(result)}`,
+  );
+  assert.equal(
+    result["rewriteInProgressAfterAppend"],
+    true,
+    `追記の確定時点で書き換えが終わっている: ${JSON.stringify(result)}`,
+  );
+  // 書き換えの間に別のタブが確定させたセグメントが、失敗後も一覧に残っている
+  assert.equal(
+    result["otherSegments"],
+    1,
+    `公開の失敗で、別のタブが確定させたセグメントまで退役させている: ${JSON.stringify(result)}`,
+  );
+  // セグメントのファイルも OPFS に残っている
+  assert.equal(result["otherFilesExist"], true, "確定させたセグメントのファイルが削除されている");
+  // 残ったセグメントを次のコミットで公開でき、その行を読める
+  assert.equal(
+    result["publishError"],
+    "none",
+    `確定させたセグメントを公開できない: ${JSON.stringify(result)}`,
+  );
+  assert.equal(
+    result["readError"],
+    "none",
+    `確定させたセグメントの行を読めない: ${JSON.stringify(result)}`,
+  );
+  assert.equal(
+    result["otherRows"],
+    1,
+    `確定させたセグメントの行が失われている: ${JSON.stringify(result)}`,
+  );
+});
+
 test("別のタブが公開しないまま spec を A→B→A と戻したら、こちらの変更を拒否する", async ({
   page,
 }) => {

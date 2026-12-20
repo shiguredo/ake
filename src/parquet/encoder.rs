@@ -143,6 +143,9 @@ impl ParquetEncoder {
     /// - バッチのカラム数がスキーマと一致しない ([`Error::ColumnCountMismatch`])
     /// - バッチのカラムのデータ型がスキーマと一致しない ([`Error::ColumnTypeMismatch`])
     /// - NULL を許容しないカラムに NULL の行が含まれている ([`Error::UnexpectedNull`])
+    /// - Shredding する VARIANT のカラムに、スキーマの Shredding の定義と一致しない値が
+    ///   含まれている ([`Error::VariantShreddingMismatch`] /
+    ///   [`Error::VariantShreddingDefinitionMismatch`])
     /// - 追加するとローグループの概算サイズが上限を超える ([`Error::RowGroupTooLarge`])
     pub fn append_batch(&mut self, batch: &ColumnBatch) -> Result<(), Error> {
         // エラー時に状態を変化させないため、検証をすべて終えてから追加する
@@ -448,7 +451,12 @@ impl ParquetEncoder {
     /// `typed_value` の順に並ぶ。Definition Level の最大値は、NULL を許容する親の数で決まる。
     ///
     /// 値がスキーマの Shredding の定義と一致しない場合は
-    /// [`Error::VariantShreddingMismatch`] を返す。
+    /// [`Error::VariantShreddingMismatch`] または
+    /// [`Error::VariantShreddingDefinitionMismatch`] を返す。
+    ///
+    /// 値はバッチを追加するときに検証済みであるため、この関数は通常ここへ到達しない。
+    /// 検証を通らずに値が入り込んだ場合でも、誤った型や名前で書き出さないためにここでも
+    /// 定義を確かめる。
     fn write_shredded_variant(
         &mut self,
         num_values: i32,
@@ -502,7 +510,15 @@ impl ParquetEncoder {
                         typed_value.push(None, shredded_max_def, group_def);
                     }
                 }
-                Some(ShreddedVariant::Object { object, fields }) => {
+                Some(ShreddedVariant::Object {
+                    shredding: value_shredding,
+                    object,
+                    fields,
+                }) => {
+                    // バッチの追加時に検証済みだが、ここでも定義を確かめる。
+                    // 値の型がスキーマのフィールドの型と違うまま `typed_value` へ
+                    // 書き出さないようにするためである
+                    validate_shredding_definition(&value_shredding, shredding)?;
                     if fields.len() != expected {
                         return Err(Error::VariantShreddingMismatch {
                             expected,
@@ -888,7 +904,8 @@ impl core::fmt::Debug for ParquetEncoder {
 /// バッチの VARIANT の値が、スキーマの Shredding の定義に合っているか確かめる。
 ///
 /// 合っていない値は、ローグループを書き出すときに初めて分かる。ここで拒否しておけば、
-/// 追加した行を失わずに呼び出し側へエラーを返せる。
+/// 追加した行を失わずに呼び出し側へエラーを返せる。フィールドの数だけでなく、
+/// フィールドの名前・型・順序もスキーマの定義と一致することを確かめる。
 fn validate_shredded_variant(column: &Column, shredding: &VariantShredding) -> Result<(), Error> {
     let Values::Variant(values) = column.values() else {
         return Ok(());
@@ -910,12 +927,48 @@ fn validate_shredded_variant(column: &Column, shredding: &VariantShredding) -> R
             }
             // オブジェクトではない値は、`typed_value` を持たない
             Some(ShreddedVariant::NotObject) => {}
-            Some(ShreddedVariant::Object { fields, .. }) => {
-                let actual = fields.len();
-                if actual != expected {
-                    return Err(Error::VariantShreddingMismatch { expected, actual });
-                }
+            Some(ShreddedVariant::Object {
+                shredding: value_shredding,
+                ..
+            }) => {
+                validate_shredding_definition(value_shredding, shredding)?;
             }
+        }
+    }
+    Ok(())
+}
+
+/// 値が持つ Shredding の定義が、スキーマの定義と一致するか確かめる。
+///
+/// フィールドの数が違う場合は [`Error::VariantShreddingMismatch`] を返す。数は同じで、
+/// 名前・型・順序のいずれかが違う場合は
+/// [`Error::VariantShreddingDefinitionMismatch`] を返す。順序の違いは、同じ位置にある
+/// フィールドの名前か型の違いとして見つかる。
+fn validate_shredding_definition(
+    actual: &VariantShredding,
+    expected: &VariantShredding,
+) -> Result<(), Error> {
+    let expected_fields = expected.fields();
+    let actual_fields = actual.fields();
+    if actual_fields.len() != expected_fields.len() {
+        return Err(Error::VariantShreddingMismatch {
+            expected: expected_fields.len(),
+            actual: actual_fields.len(),
+        });
+    }
+    for (index, (expected_field, actual_field)) in
+        expected_fields.iter().zip(actual_fields).enumerate()
+    {
+        if expected_field.name() != actual_field.name()
+            || expected_field.data_type() != actual_field.data_type()
+        {
+            return Err(Error::VariantShreddingDefinitionMismatch {
+                index,
+                expected_name: String::from(expected_field.name()),
+                actual_name: String::from(actual_field.name()),
+                expected_type: expected_field.data_type(),
+                actual_type: actual_field.data_type(),
+            });
         }
     }
     Ok(())
@@ -1031,8 +1084,9 @@ impl TypedLeafBuilder {
 /// # Panics
 ///
 /// 値のデータ型が並びのデータ型と一致しない場合はパニックする。
-/// [`ShreddedScalar`] は `encode_shredded` が Shredding の定義に合わせて作るため、
-/// 一致しない値は渡されない。
+/// [`ShreddedScalar`] は `encode_shredded` が値に持たせた Shredding の定義に合わせて
+/// 作る。バッチを追加するときの検証で、その定義がスキーマの定義と一致することを
+/// 確かめているため、一致しない値は渡されない。
 fn push_shredded_scalar(values: &mut Values, value: Option<&ShreddedScalar>) {
     match (values, value) {
         (Values::Boolean(out), Some(ShreddedScalar::Boolean(value))) => out.push(*value),

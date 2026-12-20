@@ -419,7 +419,7 @@ pub fn build_snapshot_with_ids(
         .get(default_spec_id)
         .ok_or("iceberg default partition spec id is out of range")?;
 
-    let (assigned, next_row_id) = assign_row_ids(input)?;
+    let (assigned, mut next_row_id) = assign_row_ids(input)?;
     let mut added = FileTotals::default();
     let mut deleted = FileTotals::default();
     let mut live = FileTotals::default();
@@ -533,6 +533,13 @@ pub fn build_snapshot_with_ids(
                 // なるため、読み手が先行エントリーから値を継承して別の行 ID を割り当てることは
                 // ない。根拠: Apache Iceberg Table Spec の "First Row ID Inheritance" 節。
                 first_row_id: origin.first_row_id,
+                // 削除したファイルは来歴を返さない。生きているファイルだけが
+                // 継承後の先頭行 ID を呼び出し側へ返す
+                origin_index: if file.deleted {
+                    None
+                } else {
+                    Some(origins.len() - 1)
+                },
                 path,
                 size_in_bytes: file.size_in_bytes,
                 record_count: file.record_count,
@@ -545,9 +552,10 @@ pub fn build_snapshot_with_ids(
                     .collect(),
                 statistics: file.statistics,
                 split_offsets: file.split_offsets,
-                // manifest を spec ごとに分けると、追加したファイルの行 ID が manifest の
-                // 中で連続しなくなる。継承に頼らず、ファイルごとに先頭の行 ID を明示する
-                explicit_first_row_id: status == FileStatus::Added,
+                // 新しく追加したファイルは manifest list の先頭行 ID から継承する。
+                // 書き直したファイルだけは、元の行 ID を引き継いでいることを示すため
+                // 明示する
+                explicit_first_row_id: file.rewritten,
                 content: 0,
                 file_format: "PARQUET",
                 referenced_data_file: None,
@@ -640,7 +648,12 @@ pub fn build_snapshot_with_ids(
         let mut entry_min_sequence_number = input.version;
         let mut entry_summaries = PartitionSummaries::new(input.partitions[spec_id].fields().len());
         for file in files {
-            entry_min_sequence_number = entry_min_sequence_number.min(file.data_sequence_number);
+            // 仕様の min_sequence_number は、生きているデータファイルと削除ファイルの
+            // 最小の data sequence number である。削除したファイルは含めない
+            if file.status != FileStatus::Deleted {
+                entry_min_sequence_number =
+                    entry_min_sequence_number.min(file.data_sequence_number);
+            }
             entry_summaries.add(&file.partition_values, file.path)?;
             let totals = match file.status {
                 FileStatus::Added => &mut entry_added,
@@ -651,11 +664,6 @@ pub fn build_snapshot_with_ids(
                 .add_manifest(file)
                 .ok_or("iceberg file totals exceed their integer range")?;
         }
-        let first_row_id = files
-            .iter()
-            .filter(|file| file.status == FileStatus::Added)
-            .filter_map(|file| file.first_row_id)
-            .min();
         new_manifest_entries.push(ManifestListEntry {
             content: 0,
             partition_spec_id: i32::try_from(spec_id)
@@ -672,7 +680,7 @@ pub fn build_snapshot_with_ids(
             existing_rows: entry_existing.rows,
             deleted_rows: entry_deleted.rows,
             min_sequence_number: entry_min_sequence_number,
-            first_row_id,
+            first_row_id: None,
             partition_summaries: entry_summaries.into_summaries(),
         });
         manifests.push((manifest_path.clone(), bytes));
@@ -705,6 +713,56 @@ pub fn build_snapshot_with_ids(
     } else {
         Vec::new()
     };
+    let mut next_manifest_first_row_id = input.next_row_id;
+    let mut max_next_row_id = next_row_id;
+    // 前の版から引き継ぐデータ manifest のうち、先頭行 ID が未割り当てのものに割り当てる。
+    // 古い manifest は null の先頭行 ID を持つファイルを含む場合があるため、継承で
+    // 割り当てられ得る行 ID の上限まで next-row-id を進める
+    for entry in &mut manifest_entries {
+        if entry.content != 0 || entry.first_row_id.is_some() {
+            continue;
+        }
+        entry.first_row_id = Some(next_manifest_first_row_id);
+        next_manifest_first_row_id = next_manifest_first_row_id
+            .checked_add(entry.added_rows)
+            .and_then(|value| value.checked_add(entry.existing_rows))
+            .ok_or("iceberg row IDs exceed i64")?;
+        max_next_row_id = max_next_row_id.max(next_manifest_first_row_id);
+    }
+    // 新しいデータ manifest にも先頭行 ID を割り当てる。追加したファイルの先頭行 ID は、
+    // この値と、同じ manifest の先行する null のファイルの行数から継承される
+    for entry in &mut new_manifest_entries {
+        entry.first_row_id = Some(next_manifest_first_row_id);
+        next_manifest_first_row_id = next_manifest_first_row_id
+            .checked_add(entry.added_rows)
+            .and_then(|value| value.checked_add(entry.existing_rows))
+            .ok_or("iceberg row IDs exceed i64")?;
+    }
+    // 新しく追加したファイルの来歴を、manifest の継承後の先頭行 ID に合わせる。
+    // 呼び出し側はこの値をカタログに記録し、次のコンパクションの来歴に使う
+    for (index, &spec_id) in written_spec_ids.iter().enumerate() {
+        let entry = &new_manifest_entries[index];
+        let mut next = entry
+            .first_row_id
+            .expect("never fails: every new data manifest has a first row id");
+        let mut has_inherited = false;
+        for file in &manifest_files[spec_id] {
+            if file.status == FileStatus::Added && !file.explicit_first_row_id {
+                has_inherited = true;
+                let origin_index = file
+                    .origin_index
+                    .expect("never fails: an added live file has an origin");
+                origins[origin_index].first_row_id = Some(next);
+                next = next
+                    .checked_add(file.record_count)
+                    .ok_or("iceberg row IDs exceed i64")?;
+            }
+        }
+        if has_inherited {
+            max_next_row_id = max_next_row_id.max(next);
+        }
+    }
+    next_row_id = max_next_row_id;
     manifest_entries.extend(new_manifest_entries);
 
     // 削除ベクターも、参照するデータファイルの spec ごとに manifest を分ける。
@@ -799,6 +857,8 @@ pub fn build_snapshot_with_ids(
                 snapshot_id,
                 data_sequence_number,
                 first_row_id: None,
+                // 削除ベクターは行 ID を持たない
+                origin_index: None,
                 path: &delete_full_paths[index],
                 size_in_bytes: file.size_in_bytes,
                 record_count: file.cardinality,
@@ -1295,6 +1355,17 @@ fn assign_row_ids(input: &SnapshotInput<'_>) -> Result<(Vec<FileOrigin>, i64), S
                 .ok_or("iceberg row IDs exceed i64")?;
         }
     }
+    // 削除したファイルにも、manifest には割り当て済みの先頭行 ID を書く必要がある。
+    // 元の値が分からない古い記録では、削除する行に新しい範囲を割り当てる。削除済みの
+    // 行の ID は読み手に使われないが、`next-row-id` をその分だけ進めておく
+    for (file, origin) in input.files.iter().zip(&mut origins) {
+        if file.deleted && origin.first_row_id.is_none() {
+            origin.first_row_id = Some(next);
+            next = next
+                .checked_add(file.record_count)
+                .ok_or("iceberg row IDs exceed i64")?;
+        }
+    }
     Ok((origins, next))
 }
 
@@ -1773,6 +1844,250 @@ mod tests {
             text.contains("\"operation\":\"replace\""),
             "操作が replace ではない: {text}"
         );
+        // 新しい manifest には、追加したファイルが 1 つも無くても先頭行 ID を割り当てる。
+        // 削除したファイルの古い sequence number は、min_sequence_number に含めない
+        assert_eq!(artifacts.manifest_entries[0].first_row_id, Some(2));
+        assert_eq!(artifacts.manifest_entries[0].min_sequence_number, 2);
+        assert_eq!(artifacts.origins[0].first_row_id, Some(2));
+    }
+
+    /// 追加したファイルが無いデータ manifest にも先頭行 ID を割り当てる。
+    ///
+    /// 根拠: Apache Iceberg Table Spec の "Snapshot Root File First Row ID Assignment" 節と
+    /// "Row Lineage for Upgraded Tables" 節。すべてのデータ manifest に `first_row_id` を
+    /// 割り当てる必要がある。`min_sequence_number` は生きているファイルだけの最小値である。
+    #[test]
+    fn build_snapshot_assigns_first_row_id_without_added_files() {
+        let sync = [[0x33_u8; 16]; 2];
+        let existing_path = "tables/events/p/0/000000.parquet";
+        let deleted_path = "tables/events/p/0/000001.parquet";
+        let existing_origin = FileOrigin {
+            snapshot_id: 100,
+            sequence_number: 5,
+            first_row_id: Some(10),
+        };
+        let deleted_origin = FileOrigin {
+            snapshot_id: 100,
+            sequence_number: 1,
+            first_row_id: Some(20),
+        };
+        let files = [
+            file(existing_path, 2, Some(existing_origin), false),
+            file(deleted_path, 3, Some(deleted_origin), true),
+        ];
+        let artifacts = build_snapshot(&SnapshotInput {
+            store_path: "opfs://ake",
+            table: "events",
+            table_uuid: "00000000-0000-4000-8000-000000000000",
+            snapshot_id: 101,
+            parent_snapshot_id: Some(100),
+            version: 6,
+            timestamp_ms: 1_700_000_000_001,
+            schema: &crate::iceberg::schema::test_schema(&fields()),
+            operation: Operation::Delete,
+            partitions: &[crate::iceberg::schema::PartitionLayout::time(
+                crate::iceberg::schema::PartitionTransform::Hour,
+            )],
+            default_spec_id: 0,
+            next_row_id: 30,
+            files: &files,
+            replaced: super::FileTotals::default(),
+            delete_files: &[],
+            history: &[],
+            metadata_log: &[],
+            previous_manifests: &[],
+            properties: &[],
+            sync_markers: sync,
+        })
+        .expect("削除のスナップショットを作れる");
+
+        let entry = &artifacts.manifest_entries[0];
+        assert_eq!(entry.content, 0);
+        assert_eq!(entry.first_row_id, Some(30));
+        assert_eq!(entry.added_data_files, 0);
+        assert_eq!(entry.existing_data_files, 1);
+        assert_eq!(entry.deleted_data_files, 1);
+        // 生きている既存ファイルの sequence number だけを最小値に使う
+        assert_eq!(entry.min_sequence_number, 5);
+        assert_eq!(artifacts.origins.len(), 1);
+        assert_eq!(artifacts.origins[0].first_row_id, Some(10));
+    }
+
+    /// 行 ID が分からない削除ファイルにも、先頭行 ID を割り当てて manifest に書く。
+    ///
+    /// 根拠: Apache Iceberg Table Spec の "First Row ID Inheritance" 節。削除した
+    /// エントリーも ADDED 以外であり、先頭行 ID を書く必要がある。
+    #[test]
+    fn build_snapshot_assigns_first_row_id_to_deleted_file_without_lineage() {
+        let sync = [[0x33_u8; 16]; 2];
+        let existing_path = "tables/events/p/0/000000.parquet";
+        let deleted_path = "tables/events/p/0/000001.parquet";
+        let existing_origin = FileOrigin {
+            snapshot_id: 100,
+            sequence_number: 5,
+            first_row_id: Some(10),
+        };
+        let deleted_origin = FileOrigin {
+            snapshot_id: 100,
+            sequence_number: 1,
+            first_row_id: None,
+        };
+        let files = [
+            file(existing_path, 2, Some(existing_origin), false),
+            file(deleted_path, 3, Some(deleted_origin), true),
+        ];
+        let artifacts = build_snapshot(&SnapshotInput {
+            store_path: "opfs://ake",
+            table: "events",
+            table_uuid: "00000000-0000-4000-8000-000000000000",
+            snapshot_id: 101,
+            parent_snapshot_id: Some(100),
+            version: 6,
+            timestamp_ms: 1_700_000_000_001,
+            schema: &crate::iceberg::schema::test_schema(&fields()),
+            operation: Operation::Delete,
+            partitions: &[crate::iceberg::schema::PartitionLayout::time(
+                crate::iceberg::schema::PartitionTransform::Hour,
+            )],
+            default_spec_id: 0,
+            next_row_id: 20,
+            files: &files,
+            replaced: super::FileTotals::default(),
+            delete_files: &[],
+            history: &[],
+            metadata_log: &[],
+            previous_manifests: &[],
+            properties: &[],
+            sync_markers: sync,
+        })
+        .expect("削除のスナップショットを作れる");
+
+        let json =
+            ::nojson::RawJson::parse(core::str::from_utf8(&artifacts.metadata).expect("UTF-8"))
+                .expect("metadata は JSON である");
+        let next_row_id: i64 = json
+            .value()
+            .to_member("next-row-id")
+            .expect("next-row-id がある")
+            .required()
+            .expect("next-row-id は必須である")
+            .try_into()
+            .expect("整数である");
+        // 削除したファイルの 3 行分を割り当てて、次の行 ID を進める
+        assert_eq!(next_row_id, 23);
+        assert_eq!(artifacts.origins.len(), 1);
+        assert_eq!(artifacts.origins[0].first_row_id, Some(10));
+    }
+
+    /// 引き継いだデータ manifest に先頭行 ID が無い場合も割り当て、追加ファイルの来歴を
+    /// 継承後の値に合わせる。
+    ///
+    /// 根拠: Apache Iceberg Table Spec の "Snapshot Root File First Row ID Assignment" 節。
+    /// 古い manifest は、null の先頭行 ID を持つファイルを含む場合があるため、次の版で
+    /// 先頭行 ID を割り当てる必要がある。
+    #[test]
+    fn build_snapshot_assigns_first_row_id_to_reused_manifests() {
+        let sync = [[0x33_u8; 16]; 2];
+        let schema = crate::iceberg::schema::test_schema(&fields());
+        let partitions = [crate::iceberg::schema::PartitionLayout::time(
+            crate::iceberg::schema::PartitionTransform::Hour,
+        )];
+        let existing_path = "tables/events/p/0/000000.parquet";
+        let deleted_path = "tables/events/p/0/000001.parquet";
+        let existing_origin = FileOrigin {
+            snapshot_id: 100,
+            sequence_number: 5,
+            first_row_id: Some(10),
+        };
+        let deleted_origin = FileOrigin {
+            snapshot_id: 100,
+            sequence_number: 1,
+            first_row_id: Some(20),
+        };
+        let first_files = [
+            file(existing_path, 2, Some(existing_origin), false),
+            file(deleted_path, 3, Some(deleted_origin), true),
+        ];
+        let first = build_snapshot(&SnapshotInput {
+            store_path: "opfs://ake",
+            table: "events",
+            table_uuid: "00000000-0000-4000-8000-000000000000",
+            snapshot_id: 100,
+            parent_snapshot_id: None,
+            version: 6,
+            timestamp_ms: 1_700_000_000_000,
+            schema: &schema,
+            operation: Operation::Delete,
+            partitions: &partitions,
+            default_spec_id: 0,
+            next_row_id: 30,
+            files: &first_files,
+            replaced: super::FileTotals::default(),
+            delete_files: &[],
+            history: &[],
+            metadata_log: &[],
+            previous_manifests: &[],
+            properties: &[],
+            sync_markers: sync,
+        })
+        .expect("削除のスナップショットを作れる");
+        let mut previous = super::PreviousManifestEntry::from(&first.manifest_entries[0]);
+        // 古い書き手が先頭行 ID を書かなかったデータ manifest を再現する
+        previous.first_row_id = None;
+
+        let new_path = "tables/events/p/0/000002.parquet";
+        let files = [
+            file(existing_path, 2, Some(existing_origin), false),
+            file(new_path, 3, None, false),
+        ];
+        let second = build_snapshot(&SnapshotInput {
+            store_path: "opfs://ake",
+            table: "events",
+            table_uuid: "00000000-0000-4000-8000-000000000000",
+            snapshot_id: 101,
+            parent_snapshot_id: Some(100),
+            version: 7,
+            timestamp_ms: 1_700_000_000_001,
+            schema: &schema,
+            operation: Operation::Append,
+            partitions: &partitions,
+            default_spec_id: 0,
+            next_row_id: 30,
+            files: &files,
+            replaced: super::FileTotals::default(),
+            delete_files: &[],
+            history: &[],
+            metadata_log: &[],
+            previous_manifests: &[previous],
+            properties: &[],
+            sync_markers: sync,
+        })
+        .expect("引き継いだ manifest を持つ追記のスナップショットを作れる");
+
+        let data_entries: Vec<_> = second
+            .manifest_entries
+            .iter()
+            .filter(|entry| entry.content == 0)
+            .collect();
+        assert_eq!(data_entries.len(), 2);
+        // 古い manifest は existing_rows 2 を数えて次へ進み、新しい manifest は 32 から始まる
+        assert_eq!(data_entries[0].first_row_id, Some(30));
+        assert_eq!(data_entries[1].first_row_id, Some(32));
+        // 既存ファイルの来歴はそのまま、新しく追加したファイルの来歴は継承後の値になる
+        assert_eq!(second.origins[0].first_row_id, Some(10));
+        assert_eq!(second.origins[1].first_row_id, Some(32));
+        // 継承で割り当て得る行 ID の上限まで next-row-id を進める
+        let json = ::nojson::RawJson::parse(core::str::from_utf8(&second.metadata).expect("UTF-8"))
+            .expect("metadata は JSON である");
+        let next_row_id: i64 = json
+            .value()
+            .to_member("next-row-id")
+            .expect("next-row-id がある")
+            .required()
+            .expect("next-row-id は必須である")
+            .try_into()
+            .expect("整数である");
+        assert_eq!(next_row_id, 35);
     }
     /// コンパクションでも、出力へ引き継いだ削除ベクターを加えられる。
     #[test]
@@ -2941,6 +3256,12 @@ mod deletion_snapshot_tests {
                 .and_then(|bounds| bounds.minimum_string().map(String::from)),
             Some(String::from("a"))
         );
+        // 追加したファイルは、manifest list の先頭行 ID から manifest ごとに順に継承する。
+        // 来歴に返す値も、継承後の値に一致する
+        assert_eq!(data_entries[0].first_row_id, Some(0));
+        assert_eq!(data_entries[1].first_row_id, Some(2));
+        assert_eq!(artifacts.origins[0].first_row_id, Some(0));
+        assert_eq!(artifacts.origins[1].first_row_id, Some(2));
         // manifest のヘッダーにも、それぞれの spec ID と field ID が書かれる
         assert!(
             artifacts.manifests[0]

@@ -16,7 +16,10 @@ Iceberg v3 では、すべての行に `_row_id` と `_last_updated_sequence_num
 新しく追加した行は、Parquet に行リネージのカラムを書かない。
 
 - manifest list の `first_row_id` と manifest のエントリーから、読み取り時に `_row_id` を継承する
-- `_last_updated_sequence_number` は、データファイルの manifest エントリーの sequence number から継承する
+- 新しく追加したファイルの manifest エントリーの `first_row_id`、`sequence_number`、`file_sequence_number` は null にして、manifest list から継承する
+- すべてのデータ manifest に `first_row_id` を割り当てる。既存の manifest に値があればそれを残し、無ければ snapshot の `first-row-id` から順に割り当てる
+- manifest list の `min_sequence_number` は、生きているデータファイルと削除ファイルの最小値にする
+- `_last_updated_sequence_number` は、データファイルの manifest エントリーの sequence number から継承する。新しく追加したファイルは null なので、manifest list の sequence number から継承する
 - snapshot の `first-row-id` は、コミット前の `next-row-id` にする
 - `added-rows` は、新しく行 ID を割り当てた行数の上限にする
 

@@ -7,10 +7,13 @@
 // manifest と manifest list の Avro の読み戻しは Rust の単体テストで、DuckDB からの
 // 読み取りは E2E で確かめる。
 
+// oxlint-disable import/max-dependencies -- 実際のエンジン、Iceberg の組み立て、保存パスの解析をまたいで、string identity の経路を検証するため
+
 import { readFile } from "node:fs/promises";
 
 import { assert, test } from "vite-plus/test";
 
+import { encodeBase64Url } from "../src/base64url.ts";
 import { EngineRunner } from "../src/engine.ts";
 import { toIcebergCatalogRecord } from "../src/iceberg/catalog.ts";
 import { expectedPartitionSpec, partitionSpecOfMetadata } from "../src/iceberg/catalog_schema.ts";
@@ -289,6 +292,18 @@ test("String の identity transform のパーティションを、空文字列�
     "tables/events/p/s_/000000.parquet.tmp",
   ]) {
     assert.isUndefined(parseSealedSegmentPath(invalid), `不正なパスを受け入れた: ${invalid}`);
+  }
+});
+
+test("先頭に U+FEFF を持つ string identity のパスから、U+FEFF を保持したまま値を復元できる", () => {
+  // U+FEFF は UTF-8 で BOM と同じ EF BB BF のバイト列になるが、string identity の値としては
+  // 通常の文字であり、復号で除去してはならない。保存パスは encodeBase64Url で組み立てる。
+  for (const value of ["\uFEFF", "a\uFEFF", "\uFEFFabc"]) {
+    const path = `tables/events/p/s_${encodeBase64Url(value)}/000000.parquet`;
+    assert.deepEqual(parseSealedSegmentPath(path), {
+      table: "events",
+      partitionStringIdentity: value,
+    });
   }
 });
 

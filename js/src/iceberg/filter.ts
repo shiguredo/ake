@@ -154,6 +154,14 @@ export function matchesFilter(row: Readonly<Record<string, unknown>>, filter: Re
   }
 }
 
+/**
+ * 統計の文字列を UTF-8 として読むデコーダ
+ *
+ * 既定の `ignoreBOM: false` は先頭の U+FEFF を除去し、統計の下限と上限を実際の値と
+ * 異なる文字列にしてしまう。文字列の比較では U+FEFF も値の一部であるため、保持する。
+ */
+const BOUND_TEXT_DECODER = new TextDecoder("utf-8", { ignoreBOM: true });
+
 /** 統計の下限と上限から、カラムの値を読む */
 function decodeBound(type: ValueType, bytes: Uint8Array): FilterScalar | undefined {
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
@@ -175,7 +183,7 @@ function decodeBound(type: ValueType, bytes: Uint8Array): FilterScalar | undefin
       return bytes.byteLength >= 8 ? view.getFloat64(0, true) : undefined;
     }
     case "string": {
-      return new TextDecoder().decode(bytes);
+      return BOUND_TEXT_DECODER.decode(bytes);
     }
     case "binary": {
       return new Uint8Array(bytes);

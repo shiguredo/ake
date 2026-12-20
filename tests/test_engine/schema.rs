@@ -819,7 +819,9 @@ mod rewrite_recovery {
             .clone();
         // エンジンを捨て、保存されているセグメントから開き直す。入力と出力が一覧に戻る
         drop(engine);
-        let mut recovered = Engine::new(EngineConfig::new()).expect("設定は正しい");
+        // Iceberg のストアと同じく、過去の版が参照する入力を残す復旧を使う
+        let mut recovered =
+            Engine::new_keeping_superseded_segments(EngineConfig::new()).expect("設定は正しい");
         storage.run(&mut recovered);
         notifications(&mut recovered);
         let restored = recovered

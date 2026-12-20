@@ -89,6 +89,13 @@ pub(crate) struct ParsedSegmentPath<'a> {
     pub(crate) last_sequence: u64,
     /// 書き込み中のまま残された不完全なセグメントかどうか。
     pub(crate) incomplete: bool,
+    /// 書き直した出力が記録する、置き換え元の連番の範囲。
+    ///
+    /// 単一入力の書き直しは、出力に新しい連番を割り当てるため、連番の範囲だけでは
+    /// 置き換え元を特定できない。また、その出力をさらにまとめた場合も、置き換え元は
+    /// 出力の範囲の外に残る。再起動後に置き換え済みの入力を候補に戻さないため、
+    /// ファイル名に置き換え元の範囲を記録する。それ以外のセグメントでは空である。
+    pub(crate) replaced: Vec<(u64, u64)>,
 }
 
 /// テーブル名として使える名前かどうかを返す。
@@ -278,11 +285,24 @@ pub(crate) fn partition_directory(table: &str, partition: &PartitionKey) -> Stri
 
 /// セグメントのファイル名を組み立てる。
 fn segment_file_name(first_sequence: u64, last_sequence: u64, incomplete: bool) -> String {
-    let stem = if first_sequence == last_sequence {
+    segment_file_name_with_replaced(first_sequence, last_sequence, &[], incomplete)
+}
+
+/// 置き換え元の連番の範囲を記録した、セグメントのファイル名を組み立てる。
+fn segment_file_name_with_replaced(
+    first_sequence: u64,
+    last_sequence: u64,
+    replaced: &[(u64, u64)],
+    incomplete: bool,
+) -> String {
+    let mut stem = if first_sequence == last_sequence {
         format!("{first_sequence:06}")
     } else {
         format!("{first_sequence:06}-{last_sequence:06}")
     };
+    for (first, last) in replaced {
+        stem.push_str(&format!("-r{first}-{last}"));
+    }
     let suffix = if incomplete { INCOMPLETE_SUFFIX } else { "" };
     format!("{stem}{SEGMENT_EXTENSION}{suffix}")
 }
@@ -293,6 +313,34 @@ pub(crate) fn segment_path(table: &str, partition: &PartitionKey, sequence: u64)
         "{}/{}",
         partition_directory(table, partition),
         segment_file_name(sequence, sequence, false)
+    )
+}
+
+/// 単一の入力を書き直した確定済みセグメントのパスを返す。
+pub(crate) fn rewritten_segment_path(
+    table: &str,
+    partition: &PartitionKey,
+    sequence: u64,
+    replaced: &[(u64, u64)],
+) -> String {
+    format!(
+        "{}/{}",
+        partition_directory(table, partition),
+        segment_file_name_with_replaced(sequence, sequence, replaced, false)
+    )
+}
+
+/// 単一の入力を書き直しているセグメントのパスを返す。
+pub(crate) fn incomplete_rewritten_segment_path(
+    table: &str,
+    partition: &PartitionKey,
+    sequence: u64,
+    replaced: &[(u64, u64)],
+) -> String {
+    format!(
+        "{}/{}",
+        partition_directory(table, partition),
+        segment_file_name_with_replaced(sequence, sequence, replaced, true)
     )
 }
 
@@ -329,17 +377,37 @@ pub(crate) fn compacted_segment_path(
     )
 }
 
-/// まとめたセグメントの、書き込み中のパスを返す。
-pub(crate) fn incomplete_compacted_segment_path(
+/// 置き換え元の連番の範囲を記録した、まとめたセグメントのパスを返す。
+pub(crate) fn compacted_segment_path_with_replaced(
     table: &str,
     partition: &PartitionKey,
     first: u64,
     last: u64,
+    replaced: &[(u64, u64)],
+) -> String {
+    debug_assert!(
+        first < last,
+        "never happens: a compacted segment covers at least two sequences"
+    );
+    format!(
+        "{}/{}",
+        partition_directory(table, partition),
+        segment_file_name_with_replaced(first, last, replaced, false)
+    )
+}
+
+/// 置き換え元の連番の範囲を記録した、まとめたセグメントの書き込み中のパスを返す。
+pub(crate) fn incomplete_compacted_segment_path_with_replaced(
+    table: &str,
+    partition: &PartitionKey,
+    first: u64,
+    last: u64,
+    replaced: &[(u64, u64)],
 ) -> String {
     format!(
         "{}/{}",
         partition_directory(table, partition),
-        segment_file_name(first, last, true)
+        segment_file_name_with_replaced(first, last, replaced, true)
     )
 }
 
@@ -371,17 +439,34 @@ pub(crate) fn is_legacy_path(path: &str) -> bool {
     *root == TABLES_DIRECTORY && is_valid_name(table) && parse_segment_file(file).is_some()
 }
 
+/// セグメントのファイル名を解釈した結果。
+struct ParsedSegmentFile {
+    sequence: u64,
+    last_sequence: u64,
+    incomplete: bool,
+    /// 置き換え元の連番の範囲。ファイル名に記録されていなければ空である。
+    replaced: Vec<(u64, u64)>,
+}
+
 /// セグメントのファイル名を解釈する。
-fn parse_segment_file(file: &str) -> Option<(u64, u64, bool)> {
+///
+/// 書き直した出力は、連番の範囲に続けて `-r<置き換え元の最初>-<置き換え元の最後>` を
+/// 1 つ以上持つ。置き換え元の範囲は、再起動時に置き換え済みの入力を一覧から外すために
+/// 使う。置き換え元の範囲は 0 を付けない 10 進表記だけを受け付ける。
+fn parse_segment_file(file: &str) -> Option<ParsedSegmentFile> {
     let (file, incomplete) = match file.strip_suffix(INCOMPLETE_SUFFIX) {
         Some(file) => (file, true),
         None => (file, false),
     };
     let stem = file.strip_suffix(SEGMENT_EXTENSION)?;
-    match stem.split_once('-') {
+    let (base, replaced_text) = match stem.split_once("-r") {
+        Some((base, replaced)) => (base, Some(replaced)),
+        None => (stem, None),
+    };
+    let (sequence, last_sequence) = match base.split_once('-') {
         None => {
-            let sequence = parse_number(stem)?;
-            Some((sequence, sequence, incomplete))
+            let sequence = parse_number(base)?;
+            (sequence, sequence)
         }
         Some((first, last)) => {
             let first = parse_number(first)?;
@@ -390,9 +475,35 @@ fn parse_segment_file(file: &str) -> Option<(u64, u64, bool)> {
             if first >= last {
                 return None;
             }
-            Some((first, last, incomplete))
+            (first, last)
+        }
+    };
+    let mut replaced = Vec::new();
+    if let Some(mut rest) = replaced_text {
+        loop {
+            let (first, tail) = rest.split_once('-')?;
+            let (last, next) = match tail.split_once("-r") {
+                Some((last, next)) => (last, Some(next)),
+                None => (tail, None),
+            };
+            let first = parse_canonical_number(first)?;
+            let last = parse_canonical_number(last)?;
+            if first > last {
+                return None;
+            }
+            replaced.push((first, last));
+            match next {
+                Some(next) => rest = next,
+                None => break,
+            }
         }
     }
+    Some(ParsedSegmentFile {
+        sequence,
+        last_sequence,
+        incomplete,
+        replaced,
+    })
 }
 
 /// パスをパーティションを持つセグメントのパスとして解釈する。
@@ -418,13 +529,14 @@ pub(crate) fn parse_segment_path(path: &str) -> Option<ParsedSegmentPath<'_>> {
         return None;
     }
     let partition = parse_partition_key(partition)?;
-    let (sequence, last_sequence, incomplete) = parse_segment_file(file)?;
+    let parsed = parse_segment_file(file)?;
     Some(ParsedSegmentPath {
         table,
         partition,
-        sequence,
-        last_sequence,
-        incomplete,
+        sequence: parsed.sequence,
+        last_sequence: parsed.last_sequence,
+        incomplete: parsed.incomplete,
+        replaced: parsed.replaced,
     })
 }
 
@@ -521,9 +633,10 @@ mod tests {
     use alloc::vec;
 
     use super::{
-        MAX_PARTITION_FIELDS, compacted_segment_path, incomplete_compacted_segment_path,
+        MAX_PARTITION_FIELDS, compacted_segment_path, compacted_segment_path_with_replaced,
+        incomplete_compacted_segment_path_with_replaced, incomplete_rewritten_segment_path,
         incomplete_segment_path, is_legacy_path, parse_segment_path, partition_directory,
-        partition_matches_spec, partition_matches_specs, segment_path,
+        partition_matches_spec, partition_matches_specs, rewritten_segment_path, segment_path,
     };
     use crate::iceberg::schema::{PartitionTransform, test_schema};
     use crate::parquet::schema::{DataType, Field};
@@ -550,7 +663,8 @@ mod tests {
     #[test]
     fn range_and_incomplete_paths_round_trip() {
         let partition = PartitionKey::time(2_000);
-        let path = incomplete_compacted_segment_path("rtc_stats", &partition, 3, 5);
+        let path =
+            incomplete_compacted_segment_path_with_replaced("rtc_stats", &partition, 3, 5, &[]);
         assert_eq!(path, "tables/rtc_stats/p/2000/000003-000005.parquet.tmp");
         let parsed = parse_segment_path(&path).expect("セグメントとして解釈できる");
         assert_eq!(parsed.partition, partition);
@@ -566,6 +680,55 @@ mod tests {
             incomplete_segment_path("rtc_stats", &partition, 7),
             "tables/rtc_stats/p/2000/000007.parquet.tmp"
         );
+    }
+
+    /// 単一の入力を書き直した出力のパスは、置き換え元の連番の範囲を往復する。
+    #[test]
+    fn rewritten_paths_round_trip() {
+        let partition = PartitionKey::time(0);
+        let path = rewritten_segment_path("events", &partition, 7, &[(3, 5)]);
+        assert_eq!(path, "tables/events/p/0/000007-r3-5.parquet");
+        let parsed = parse_segment_path(&path).expect("セグメントとして解釈できる");
+        assert_eq!(parsed.partition, partition);
+        assert_eq!(parsed.sequence, 7);
+        assert_eq!(parsed.last_sequence, 7);
+        assert_eq!(parsed.replaced, vec![(3, 5)]);
+        assert!(!parsed.incomplete);
+
+        let path = incomplete_rewritten_segment_path("events", &partition, 8, &[(6, 6)]);
+        assert_eq!(path, "tables/events/p/0/000008-r6-6.parquet.tmp");
+        let parsed = parse_segment_path(&path).expect("セグメントとして解釈できる");
+        assert_eq!(parsed.sequence, 8);
+        assert_eq!(parsed.replaced, vec![(6, 6)]);
+        assert!(parsed.incomplete);
+
+        // まとめた出力も、置き換え元の範囲を複数記録できる
+        let path =
+            compacted_segment_path_with_replaced("events", &partition, 7, 9, &[(3, 5), (6, 6)]);
+        assert_eq!(path, "tables/events/p/0/000007-000009-r3-5-r6-6.parquet");
+        let parsed = parse_segment_path(&path).expect("セグメントとして解釈できる");
+        assert_eq!(parsed.sequence, 7);
+        assert_eq!(parsed.last_sequence, 9);
+        assert_eq!(parsed.replaced, vec![(3, 5), (6, 6)]);
+
+        let path =
+            incomplete_compacted_segment_path_with_replaced("events", &partition, 7, 9, &[(3, 5)]);
+        assert_eq!(path, "tables/events/p/0/000007-000009-r3-5.parquet.tmp");
+    }
+
+    /// 置き換え元の範囲が逆転している、または連番の桁数が足りないパスは拒否する。
+    #[test]
+    fn invalid_rewritten_paths_are_rejected() {
+        for path in [
+            "tables/events/p/0/000007-r5-3.parquet",
+            "tables/events/p/0/000007-r03-5.parquet",
+            "tables/events/p/0/000007-r3-5-r8-6.parquet",
+        ] {
+            assert!(
+                parse_segment_path(path).is_none(),
+                "不正なパスを受け付けた: path={path}"
+            );
+        }
     }
 
     /// identity transform のパーティションは、負の値も含めてパスと値が往復する。
