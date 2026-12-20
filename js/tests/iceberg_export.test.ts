@@ -13,19 +13,134 @@
 
 import { assert, test } from "vite-plus/test";
 
-import { buildDeleteSnapshot, buildHistorySnapshot } from "../src/iceberg/export.ts";
+import { toIcebergCatalogRecord } from "../src/iceberg/catalog.ts";
+import type {
+  CatalogDeleteFile,
+  CatalogRecord,
+  IcebergCatalogDataFile,
+} from "../src/iceberg/catalog.ts";
+import {
+  buildDeleteSnapshot,
+  buildHistorySnapshot,
+  buildIcebergFromFields,
+  resolvedSchemaOf,
+} from "../src/iceberg/export.ts";
+import { deletionVectorPathOf } from "../src/iceberg/paths.ts";
+import { buildPuffinDeletionVectors } from "../src/iceberg/puffin.ts";
+import { fieldsOf } from "../src/schema.ts";
+import { MemoryStorage } from "../src/storage/memory.ts";
 import {
   at,
   buildTwoPartitionRecord,
   currentSnapshotOf,
   currentSummaryOf,
   dataFilesOf,
+  DIRECTORY,
   errorMessageOf,
   numberOf,
   readMetadata,
+  SCHEMA,
   snapshotAt,
   snapshotIdsOf,
+  snapshotOf,
+  startTestEngine,
+  TABLE,
 } from "./helpers/iceberg_records.ts";
+
+/** 来歴を持たない古いカタログの記録を再現する */
+function withoutLineage(record: CatalogRecord): CatalogRecord {
+  // 古い記録はデータファイルに addedSnapshotId と dataSequenceNumber を持たない。
+  return {
+    ...record,
+    dataFiles: record.dataFiles.map(
+      ({ addedSnapshotId: _addedSnapshotId, dataSequenceNumber: _dataSequenceNumber, ...file }) =>
+        file,
+    ),
+  };
+}
+
+/** 先頭の行 ID だけを持たない古いカタログの記録を再現する */
+function withoutFirstRowId(record: CatalogRecord): CatalogRecord {
+  // 追加時の情報は残っていても、先頭の行 ID が無い古い記録を再現する。
+  return {
+    ...record,
+    dataFiles: record.dataFiles.map(({ firstRowId: _firstRowId, ...file }) => file),
+  };
+}
+
+/** 削除ベクターの来歴を持たない古いカタログの記録を再現する */
+function withoutDeleteFileLineage(
+  record: CatalogRecord,
+  deleteFile: CatalogDeleteFile,
+): CatalogRecord {
+  const {
+    addedSnapshotId: _addedSnapshotId,
+    dataSequenceNumber: _dataSequenceNumber,
+    ...legacyDeleteFile
+  } = deleteFile;
+  return { ...record, deleteFiles: [legacyDeleteFile] };
+}
+
+/** 実在するデータファイルを参照する、削除ベクターのカタログ記録を作る */
+async function deleteFileOf(
+  record: CatalogRecord,
+  file: IcebergCatalogDataFile,
+): Promise<CatalogDeleteFile> {
+  const puffin = await buildPuffinDeletionVectors([
+    { referencedDataFile: `opfs://${DIRECTORY}/${file.relativePath}`, positions: [0n] },
+  ]);
+  const blob = at(puffin.blobs, 0);
+  const puffinRelativePath = deletionVectorPathOf(record.table, record.version + 1);
+  assert.isDefined(file.partitionStartMs, "パーティションの開始時刻がある");
+  return {
+    puffinPath: `opfs://${DIRECTORY}/${puffinRelativePath}`,
+    puffinRelativePath,
+    puffinSizeInBytes: String(puffin.bytes.byteLength),
+    referencedDataFile: file.relativePath,
+    contentOffset: String(blob.offset),
+    contentSizeInBytes: String(blob.length),
+    cardinality: String(blob.cardinality),
+    partitionStartMs: file.partitionStartMs,
+    addedSnapshotId: record.version,
+    dataSequenceNumber: record.version,
+  };
+}
+
+/** 実際のエンジンに 1 ファイルを書かせ、公開したカタログレコードとスナップショットを作る */
+async function oneFileRecord() {
+  const storage = new MemoryStorage();
+  const runner = await startTestEngine(storage);
+  try {
+    const fields = fieldsOf(SCHEMA);
+    runner.createTable(TABLE, fields);
+    assert.equal(
+      runner.append(
+        TABLE,
+        [
+          { type: "int32", values: Int32Array.of(1) },
+          { type: "string", values: ["row-1"] },
+        ],
+        0,
+      ),
+      "ok",
+    );
+    await runner.commit();
+    const written = runner.segments().filter((segment) => segment.table === TABLE);
+    const snapshot = snapshotOf(written, storage);
+    const schema = resolvedSchemaOf(fields, runner.fieldIdsOf(TABLE));
+    const built = await buildIcebergFromFields({
+      directory: DIRECTORY,
+      table: TABLE,
+      ...schema,
+      snapshot,
+      version: 1,
+    });
+    return { storage, runner, schema, snapshot, record: toIcebergCatalogRecord(built) };
+  } catch (error) {
+    await runner.close();
+    throw error;
+  }
+}
 
 test("Iceberg のメタデータにリモートのストアの場所を書ける", async () => {
   // ローカルのファイルを読んで組み立てても、メタデータと manifest のパスは
@@ -283,4 +398,92 @@ test("カタログレコードは、版を指定せずに読むための version
   const result = await buildDeleteSnapshot(record, new Set([removed.relativePath]));
   assert.equal(result.versionHintPath, `${result.tablePath}/metadata/version-hint.text`);
   assert.equal(result.versionHint, String(result.version));
+});
+
+test("来歴を持たない古いカタログのデータファイルは、削除や履歴の更新で来歴を作らない", async () => {
+  const record = await buildTwoPartitionRecord();
+  const legacy = withoutLineage(record);
+  const removed = at(dataFilesOf(legacy), 0).relativePath;
+  // 削除スナップショットは、消すファイルと残るファイルの来歴が要る
+  const deleteFailure = await buildDeleteSnapshot(legacy, new Set([removed])).catch(
+    (error: unknown) => error,
+  );
+  assert.match(errorMessageOf(deleteFailure), /data file is missing lineage/u);
+  // 履歴だけを進めるスナップショットも、残るファイルの来歴を書き直すため拒否する
+  const historyFailure = await buildHistorySnapshot(legacy, [legacy]).catch(
+    (error: unknown) => error,
+  );
+  assert.match(errorMessageOf(historyFailure), /data file is missing lineage/u);
+});
+
+test("先頭の行 ID を持たない古いカタログのデータファイルは、保守処理で行 ID を作らない", async () => {
+  const record = await buildTwoPartitionRecord();
+  const legacy = withoutFirstRowId(record);
+  const removed = at(dataFilesOf(legacy), 0).relativePath;
+  // 保守処理は既存ファイルの manifest を書き直すため、残るファイルにも消すファイルにも
+  // 先頭の行 ID が要る。新しい行 ID を割り当てずに失敗させる
+  for (const build of [
+    () => buildDeleteSnapshot(legacy, new Set([removed])),
+    () => buildHistorySnapshot(legacy, [legacy]),
+  ]) {
+    const failure = await build().catch((error: unknown) => error);
+    assert.match(errorMessageOf(failure), /data file is missing first row id/u);
+  }
+});
+
+test("来歴を持たない古いカタログの削除ベクターは、新しい削除ベクターとして書き出さない", async () => {
+  const record = await buildTwoPartitionRecord();
+  const file = at(dataFilesOf(record), 0);
+  const legacy = withoutDeleteFileLineage(record, await deleteFileOf(record, file));
+  // 削除ベクターが参照するファイルは残す。参照するファイルを消す場合は、
+  // 削除ベクターも一緒に外れるため来歴を問わない
+  const remaining = at(dataFilesOf(legacy), 1).relativePath;
+  for (const build of [
+    () => buildDeleteSnapshot(legacy, new Set([remaining])),
+    () => buildHistorySnapshot(legacy, [legacy]),
+  ]) {
+    const failure = await build().catch((error: unknown) => error);
+    assert.match(errorMessageOf(failure), /existing deletion vector is missing lineage/u);
+  }
+});
+
+test("来歴を持たない古いカタログのデータファイルは、追記や置き換えの削除で来歴を作らない", async () => {
+  const { runner, storage, schema, snapshot, record } = await oneFileRecord();
+  try {
+    const legacy = withoutLineage(record);
+    // 前の版の来歴が欠けていると、既存ファイルを新しいスナップショットの追加として
+    // 書き直してしまう。追記でも来歴を作らずに失敗させる
+    const appendFailure = await buildIcebergFromFields({
+      directory: DIRECTORY,
+      table: TABLE,
+      ...schema,
+      snapshot,
+      version: 2,
+      previous: legacy,
+    }).catch((error: unknown) => error);
+    assert.match(errorMessageOf(appendFailure), /data file is missing lineage/u);
+    // 追加時の情報があっても先頭の行 ID が無い場合は、新しい行 ID を割り当てない
+    const firstRowFailure = await buildIcebergFromFields({
+      directory: DIRECTORY,
+      table: TABLE,
+      ...schema,
+      snapshot,
+      version: 2,
+      previous: withoutFirstRowId(record),
+    }).catch((error: unknown) => error);
+    assert.match(errorMessageOf(firstRowFailure), /data file is missing first row id/u);
+    // 置き換えで削除するファイルの DELETED エントリーにも、元の来歴が要る
+    const replaceFailure = await buildIcebergFromFields({
+      directory: DIRECTORY,
+      table: TABLE,
+      ...schema,
+      snapshot: snapshotOf([], storage),
+      version: 2,
+      operation: "replace",
+      deletedFiles: legacy.dataFiles,
+    }).catch((error: unknown) => error);
+    assert.match(errorMessageOf(replaceFailure), /data file is missing lineage/u);
+  } finally {
+    await runner.close();
+  }
 });

@@ -52,10 +52,10 @@ export interface CatalogDeleteFile {
   readonly cardinality: string;
   /** 参照するデータファイルのパーティション開始時刻 */
   readonly partitionStartMs: number;
-  /** 削除ベクターが追加されたスナップショットの ID */
-  readonly addedSnapshotId: number;
-  /** 削除ベクターが追加されたときの sequence number */
-  readonly dataSequenceNumber: number;
+  /** 削除ベクターが追加されたスナップショットの ID。古い記録にはない */
+  readonly addedSnapshotId?: number;
+  /** 削除ベクターが追加されたときの sequence number。古い記録にはない */
+  readonly dataSequenceNumber?: number;
   /**
    * このスナップショットで新しく作った削除ベクターかどうか
    *

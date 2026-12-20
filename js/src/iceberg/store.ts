@@ -86,7 +86,7 @@ import {
 import type { DroppedRows, SegmentInfo, Snapshot, StorageFailure, StoreOptions } from "../store.ts";
 import type { CompactionResult, StartupExpiryCandidates } from "../wasm.ts";
 import { IcebergCatalog, lastUpdatedMsOf, toIcebergCatalogRecord } from "./catalog.ts";
-import type { CatalogDeleteFile, CatalogRecord } from "./catalog.ts";
+import type { CatalogDeleteFile, CatalogRecord, IcebergCatalogDataFile } from "./catalog.ts";
 import {
   catalogFieldsOf,
   deletedFilesOf,
@@ -883,6 +883,101 @@ function deletionVectorPathsOf(record: CatalogRecord | undefined): string[] {
   return (record?.deleteFiles ?? []).map((file) => file.puffinRelativePath);
 }
 
+/** 10 進の非負整数文字列を bigint にする。不正な場合は undefined を返す */
+function parseNonNegativeBigInt(value: string): bigint | undefined {
+  if (!/^[0-9]+$/u.test(value)) {
+    return undefined;
+  }
+  return BigInt(value);
+}
+
+/** 削除ベクターの検証に使う、データファイル 1 つ分の行数 */
+export interface DeletionVectorDataFile {
+  readonly relativePath: string;
+  readonly rows: bigint | undefined;
+}
+
+/**
+ * 削除ベクターの参照先と範囲を確かめる
+ *
+ * 参照するデータファイルが現在の版のデータファイルに存在すること、cardinality が
+ * 参照先の行数を超えないこと、offset と size が Puffin ファイル内に収まることを
+ * 確かめる。JS 側で明らかな不整合を拒否し、壊れた削除ベクターを Iceberg のカタログへ
+ * 公開しない。Rust 側の検証とは独立に、カタログへ渡す前の値を検査する。
+ */
+export function validateDeletionVectors(
+  table: string,
+  deleteFiles: readonly CatalogDeleteFile[],
+  dataFiles: readonly DeletionVectorDataFile[],
+): void {
+  if (deleteFiles.length === 0) {
+    return;
+  }
+  const rowsByPath = new Map<string, bigint>();
+  for (const file of dataFiles) {
+    if (file.rows !== undefined) {
+      rowsByPath.set(file.relativePath, file.rows);
+    }
+  }
+  for (const file of deleteFiles) {
+    const rows = rowsByPath.get(file.referencedDataFile);
+    if (rows === undefined) {
+      throw new Error(
+        `deletion vector references an unknown data file: table=${table}, dataFile=${file.referencedDataFile}, puffin=${file.puffinRelativePath}`,
+      );
+    }
+    const cardinality = parseNonNegativeBigInt(file.cardinality);
+    if (cardinality === undefined) {
+      throw new Error(
+        `invalid deletion vector cardinality: table=${table}, puffin=${file.puffinRelativePath}, actual=${JSON.stringify(file.cardinality)}`,
+      );
+    }
+    if (cardinality > rows) {
+      throw new Error(
+        `deletion vector cardinality exceeds the data file rows: table=${table}, dataFile=${file.referencedDataFile}, expected<=${rows}, actual=${cardinality}`,
+      );
+    }
+    const contentOffset = parseNonNegativeBigInt(file.contentOffset);
+    const contentSize = parseNonNegativeBigInt(file.contentSizeInBytes);
+    const puffinSize = parseNonNegativeBigInt(file.puffinSizeInBytes);
+    if (contentOffset === undefined || contentSize === undefined || puffinSize === undefined) {
+      throw new Error(
+        `invalid deletion vector range: table=${table}, puffin=${file.puffinRelativePath}, offset=${JSON.stringify(file.contentOffset)}, size=${JSON.stringify(file.contentSizeInBytes)}, puffinSize=${JSON.stringify(file.puffinSizeInBytes)}`,
+      );
+    }
+    if (contentOffset + contentSize > puffinSize) {
+      throw new Error(
+        `deletion vector range exceeds the puffin file: table=${table}, puffin=${file.puffinRelativePath}, offset=${contentOffset}, size=${contentSize}, puffinSize=${puffinSize}`,
+      );
+    }
+  }
+}
+
+/**
+ * 削除ベクターの検証に使う、データファイルの行数を集める
+ *
+ * カタログの記録にある行数を先に取り、新しい出力のセグメントが持つ行数で上書きする。
+ * どちらにも無いファイルは検証できないため、含めない。
+ */
+function deletionVectorDataFilesOf(
+  segments: readonly SegmentInfo[],
+  catalogFiles: readonly IcebergCatalogDataFile[] | undefined,
+): DeletionVectorDataFile[] {
+  const rowsByPath = new Map<string, bigint>();
+  for (const file of catalogFiles ?? []) {
+    const rows = parseNonNegativeBigInt(file.recordCount);
+    if (rows !== undefined) {
+      rowsByPath.set(file.relativePath, rows);
+    }
+  }
+  for (const segment of segments) {
+    if (segment.rows !== undefined) {
+      rowsByPath.set(segment.path, segment.rows);
+    }
+  }
+  return [...rowsByPath].map(([relativePath, rows]) => ({ relativePath, rows }));
+}
+
 /** カタログのレコードが参照する相対パスの集合を返す */
 function pathsOf(record: CatalogRecord | undefined): Set<string> {
   const paths = new Set<string>();
@@ -1089,6 +1184,8 @@ export class IcebergStore {
   #backgroundTask: Promise<void> | undefined;
   /** 閉じる処理を始めたかどうか */
   #closed = false;
+  /** 進行中の close の結果。二重に呼ばれた場合は同じ完了を待つ */
+  #closing: Promise<void> | undefined;
   /** このタブ内で、カタログのロック取得を直列化する待ち行列 */
   #catalogQueue: Promise<void> = Promise.resolve();
 
@@ -1204,6 +1301,9 @@ export class IcebergStore {
       // 周期で呼ぶ #maybeCompact が更新する
       // 復旧で置き換え済みのセグメントを削除すると、保持している過去のスナップショットが
       // 参照するファイルが消える。カタログが参照しなくなった後に、こちらで削除する
+      // ワーカーとの接続が失われたときの後始末で、このストアのスナップショットが
+      // 保持しているカタログの読み取りロックを解放するために使う
+      const termination: { store: IcebergStore | undefined } = { store: undefined };
       store = await openConfiguredStore(
         // 省略すると起動済みのワーカーの設定を引き継ぐため、無効を明示する
         { directory: options.directory, retention: false },
@@ -1227,6 +1327,12 @@ export class IcebergStore {
           ...(internal.initialWallOffsetMs === undefined
             ? {}
             : { initialWallOffsetMs: internal.initialWallOffsetMs }),
+          onTerminate: () => {
+            const current = termination.store;
+            if (current !== undefined) {
+              current.#onWorkerTerminated();
+            }
+          },
         },
       );
       const icebergStore = new IcebergStore(
@@ -1241,11 +1347,17 @@ export class IcebergStore {
         retention,
         await startupExpiryCandidatesOf(catalog, store, retention.maxAgeMs, tableAges),
       );
+      termination.store = icebergStore;
       // テスト専用の時計の操作を、包んでいるストアのものとして使えるようにする。配布
       // エントリには含めない
       const runningStore = store;
       registerStoreInternalOperations(icebergStore, {
         advanceClock: (ms) => storeInternalOperations(runningStore).advanceClock(ms),
+        // テスト専用: ワーカーとの接続が失われた場合を再現する。包んでいるストアを止めると、
+        // onTerminate からこのストアのスナップショットの読み取りロックも解放される
+        terminate: () => {
+          storeInternalOperations(runningStore).terminate();
+        },
       });
       // すでに参照を外したファイルだけを起動時に回収する。保持数の変更は次の公開と同時に適用する。
       await icebergStore.#reclaimFiles();
@@ -2571,15 +2683,22 @@ export class IcebergStore {
         preRetiredPaths,
       };
     } catch (error) {
-      await after?.close();
-      // 書き換えた出力は、公開しないまま確定済みの一覧に残る。再起動の復旧で拾い直されない
-      // よう、一覧から外して削除待ちに載せる。書き直しの途中で失敗した場合は、成功した
-      // 分の出力だけが残る
-      await retireFailedRewriteOutputs(this.#catalog, this.#store, [
-        ...catalogOutputPaths,
-        ...unpublishedOutputPaths,
-      ]);
-      await before.close();
+      try {
+        await after?.close();
+      } catch {
+        // 書き換えの失敗の原因を報告するため、閉じる失敗では上書きしない
+      }
+      try {
+        // 書き換えた出力は、公開しないまま確定済みの一覧に残る。再起動の復旧で拾い直されない
+        // よう、一覧から外して削除待ちに載せる。書き直しの途中で失敗した場合は、成功した
+        // 分の出力だけが残る。後始末が失敗しても、読み取りリースだけは解放する
+        await retireFailedRewriteOutputs(this.#catalog, this.#store, [
+          ...catalogOutputPaths,
+          ...unpublishedOutputPaths,
+        ]);
+      } finally {
+        await before.close();
+      }
       throw error;
     }
   }
@@ -2644,8 +2763,11 @@ export class IcebergStore {
       );
       return published;
     } finally {
-      await rewrite.after.close();
-      await rewrite.before.close();
+      try {
+        await rewrite.after.close();
+      } finally {
+        await rewrite.before.close();
+      }
     }
   }
 
@@ -2839,6 +2961,24 @@ export class IcebergStore {
     specOf: (specId: number) => readonly PartitionDefinition[] | undefined,
     history: PartitionHistory | undefined,
   ): Promise<CatalogPublication | undefined> {
+    // 行リネージを持たない古いカタログのテーブルは、保守用のスナップショットを
+    // 組み立てられない。削除ベクターの来歴が欠けている場合も同じである。コンパクションと
+    // 同じく期限切れの対象から外し、ほかのテーブルの保守を止めない。根拠:
+    // docs/iceberg/row_lineage.md の「既存カタログとの互換性」節。この方針は将来変更される
+    // 可能性がある
+    if (
+      !current.dataFiles.every(
+        (file) =>
+          file.firstRowId !== undefined &&
+          file.addedSnapshotId !== undefined &&
+          file.dataSequenceNumber !== undefined,
+      ) ||
+      (current.deleteFiles ?? []).some(
+        (file) => file.addedSnapshotId === undefined || file.dataSequenceNumber === undefined,
+      )
+    ) {
+      return undefined;
+    }
     const expired = (file: {
       readonly relativePath: string;
       readonly partitionStartMs?: number;
@@ -3151,6 +3291,15 @@ export class IcebergStore {
     ) {
       deleteFilesForBuild = latestMetadata.deleteFiles;
     }
+    if (deleteFilesForBuild !== undefined) {
+      // 公開する前に、参照するデータファイル・cardinality・Puffin 内の範囲を確かめる。
+      // 壊れた削除ベクターを Iceberg のカタログへ出さない
+      validateDeletionVectors(
+        table,
+        deleteFilesForBuild,
+        deletionVectorDataFilesOf(snapshot.segments, latestMetadata?.dataFiles),
+      );
+    }
     const record = toIcebergCatalogRecord(
       await buildIcebergFromFields({
         directory: this.#directory,
@@ -3225,8 +3374,11 @@ export class IcebergStore {
         previousRecords = await this.#loadRecords();
       } else {
         const { before, after, previousRecords: records } = schemaRewrite;
-        await before.close();
-        await after.close();
+        try {
+          await before.close();
+        } finally {
+          await after.close();
+        }
         previousRecords = records;
       }
       // 書き直して置き換えたファイルは、この版のデータファイルに含めない。カタログの
@@ -3558,10 +3710,14 @@ export class IcebergStore {
         }
         closed = true;
         this.#snapshotReleases.delete(close);
+        // カタログの読み取りロックの解放を先に開始する。このスナップショットは閉じ始めて
+        // おり、ファイルの削除は内側の読み取りリースが防ぐため、先に解放しても安全である。
+        // ワーカーが止まった後に同じタブですぐ開き直せるよう、ロックの数を先に減らす
+        const releasing = release();
         try {
           await inner.close();
         } finally {
-          await release();
+          await releasing;
         }
       };
       this.#snapshotReleases.add(close);
@@ -3924,6 +4080,12 @@ export class IcebergStore {
           getFile: listing.getFile,
           close: () => Promise.resolve(),
         };
+        // 新しい削除ベクターと引き継ぐ削除ベクターの両方を、公開の前に確かめる
+        validateDeletionVectors(
+          tableName,
+          deleteFiles,
+          deletionVectorDataFilesOf(tableSegments, record.dataFiles),
+        );
         const snapshots = this.#previousVersions(await this.#catalog.listVersions(tableName));
         const built = await buildIcebergFromFields({
           directory: this.#directory,
@@ -4007,6 +4169,15 @@ export class IcebergStore {
           }
           lineage[file.relativePath] = [file.firstRowId, String(file.dataSequenceNumber)];
         }
+        // 既存の削除ベクターの来歴が欠けている場合も、書き換えで来歴を捏造せず対象から外す
+        if (
+          complete &&
+          (record.deleteFiles ?? []).some(
+            (file) => file.addedSnapshotId === undefined || file.dataSequenceNumber === undefined,
+          )
+        ) {
+          complete = false;
+        }
         if (complete) {
           rewriteTables.add(table);
         }
@@ -4078,15 +4249,48 @@ export class IcebergStore {
   }
 
   /**
-   * ストアを閉じ、カタログが参照していない Parquet を回収してからカタログを閉じる
+   * ワーカーとの接続が失われたときに、このストアの後始末をする
    *
-   * ほかのタブが同じストアを開いている場合は、ファイルの安全性を優先して回収しない。
+   * 開いているスナップショットの読み取りロックを解放し、背景処理を止めてカタログを閉じる。
+   * ワーカーが止まった後はコミットも公開もできないため、close() の公開処理は行わない。
    */
-  async close(): Promise<void> {
+  #onWorkerTerminated(): void {
     if (this.#closed) {
       return;
     }
     this.#closed = true;
+    if (this.#backgroundTaskTimer !== undefined) {
+      clearInterval(this.#backgroundTaskTimer);
+      this.#backgroundTaskTimer = undefined;
+    }
+    // スナップショットが保持するカタログの読み取りロックを解放する。解放しないと、
+    // 同じカタログを開く別のタブのコミットが待ち続ける
+    const releases = [...this.#snapshotReleases];
+    this.#snapshotReleases.clear();
+    void Promise.allSettled(releases.map((closeSnapshot) => closeSnapshot()));
+    this.#catalog.close();
+    openCatalogNames.delete(this.#catalogName);
+  }
+
+  /**
+   * ストアを閉じ、カタログが参照していない Parquet を回収してからカタログを閉じる
+   *
+   * ほかのタブが同じストアを開いている場合は、ファイルの安全性を優先して回収しない。
+   */
+  close(): Promise<void> {
+    if (this.#closing !== undefined) {
+      return this.#closing;
+    }
+    if (this.#closed) {
+      return Promise.resolve();
+    }
+    this.#closed = true;
+    this.#closing = this.#close();
+    return this.#closing;
+  }
+
+  /** ストアを閉じる本体。二重に実行しないよう、呼び出しは close() が直列化する */
+  async #close(): Promise<void> {
     if (this.#backgroundTaskTimer !== undefined) {
       clearInterval(this.#backgroundTaskTimer);
       this.#backgroundTaskTimer = undefined;

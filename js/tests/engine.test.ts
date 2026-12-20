@@ -275,6 +275,58 @@ test("復旧したセグメントのカラムを改番したり、落とした�
   await recovered.close();
 });
 
+test("テーブルと来歴を指定した書き直しは、入力をスキップしても失敗として扱う", async () => {
+  // 入力ファイルのスキーマが登録済みのスキーマと合わない場合、エンジンは入力を
+  // スキップして CompactionFailed を通知する。テーブルと来歴を明示した書き直しでは、
+  // スキップされた入力を書き換えずに成功とみなさないよう、失敗として扱う
+  const storage = new MemoryStorage();
+  const first = await start(storage);
+  const fields: readonly ResolvedFieldDefinition[] = [
+    { name: "id", type: "int32", nullable: false, id: 1 },
+    { name: "value", type: "int64", nullable: false, id: 2 },
+  ];
+  first.createTable("events", fields);
+  for (const value of [10n, 20n]) {
+    first.append(
+      "events",
+      [
+        { type: "int32", values: Int32Array.of(1) },
+        { type: "int64", values: BigInt64Array.of(value) },
+      ],
+      0,
+    );
+    await first.commit();
+  }
+  await first.close();
+  const paths = [...storage.files.keys()].toSorted();
+  assert.equal(paths.length, 2);
+  const [firstPath, secondPath] = paths;
+  assert.isDefined(firstPath);
+  assert.isDefined(secondPath);
+
+  // 登録済みのスキーマを、入力ファイルの field ID と合わないものに変えて復旧する
+  const recovered = await start(storage);
+  const mismatched: readonly ResolvedFieldDefinition[] = [
+    { name: "id", type: "int32", nullable: false, id: 1 },
+    { name: "value", type: "int64", nullable: false, id: 3 },
+  ];
+  recovered.createTable("events", mismatched);
+  assert.match(
+    await rejectionMessage(
+      recovered.rewrite(
+        ["events"],
+        {
+          [firstPath]: ["0", "1"],
+          [secondPath]: ["1", "2"],
+        },
+        2,
+      ),
+    ),
+    /compaction aborted/u,
+  );
+  await recovered.close();
+});
+
 test("作っていないテーブルへの追加と、スキーマに合わない追加は例外になる", async () => {
   const runner = await start(new MemoryStorage());
   runner.createTable("audio", FIELDS);

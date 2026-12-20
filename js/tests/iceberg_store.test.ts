@@ -2,8 +2,13 @@
 
 import { assert, test } from "vite-plus/test";
 
+import type { CatalogDeleteFile } from "../src/iceberg/catalog.ts";
 import { normalizeIcebergRetention, tableMaxAgeMsOf } from "../src/iceberg/retention.ts";
-import { normalizeSnapshotRetention, normalizeUnsupportedOptions } from "../src/iceberg/store.ts";
+import {
+  normalizeSnapshotRetention,
+  normalizeUnsupportedOptions,
+  validateDeletionVectors,
+} from "../src/iceberg/store.ts";
 import { Store } from "../src/index.ts";
 
 /** 設定の検証で拒否されたエラーを取り出す */
@@ -207,5 +212,65 @@ test("コンパクションの目標サイズは 1 MiB 以上 128 MiB 以下の�
     const error = await rejectionOf({ directory: "ake", compaction: { targetFileSizeBytes } });
     assert.ok(error instanceof RangeError, `RangeError ではない: ${String(error)}`);
     assert.match(error.message, /compaction\.targetFileSizeBytes/u);
+  }
+});
+
+test("削除ベクターは参照先のデータファイル、cardinality、Puffin 内の範囲を公開前に検証する", () => {
+  // 実在するデータファイル 1 つと、その行数を上限にした削除ベクターを作る。
+  // 正常な値では例外にならず、参照先・cardinality・offset と size の不整合だけを拒否する
+  const dataFile = { relativePath: "tables/events/p/0/000000.parquet", rows: 3n };
+  const valid: CatalogDeleteFile = {
+    puffinPath: "opfs://ake/tables/events/p/000000-deletes.puffin",
+    puffinRelativePath: "tables/events/p/000000-deletes.puffin",
+    puffinSizeInBytes: "100",
+    referencedDataFile: dataFile.relativePath,
+    contentOffset: "10",
+    contentSizeInBytes: "20",
+    cardinality: "2",
+    partitionStartMs: 0,
+    addedSnapshotId: 1,
+    dataSequenceNumber: 1,
+  };
+  validateDeletionVectors("events", [valid], [dataFile]);
+  // 参照するデータファイルが現在の版に無い場合は拒否する
+  assert.throws(() => {
+    validateDeletionVectors(
+      "events",
+      [{ ...valid, referencedDataFile: "tables/events/p/0/missing.parquet" }],
+      [dataFile],
+    );
+  }, /references an unknown data file/u);
+  // 行数が分からないデータファイルは、cardinality を確かめられないため拒否する
+  assert.throws(() => {
+    validateDeletionVectors("events", [valid], [{ ...dataFile, rows: undefined }]);
+  }, /references an unknown data file/u);
+  // cardinality は参照先の行数を超えられない
+  assert.throws(() => {
+    validateDeletionVectors("events", [{ ...valid, cardinality: "4" }], [dataFile]);
+  }, /exceeds the data file rows/u);
+  // cardinality の桁区切りや負数、非数値は受け付けない
+  for (const cardinality of ["-1", "1.5", "", "x"]) {
+    assert.throws(() => {
+      validateDeletionVectors("events", [{ ...valid, cardinality }], [dataFile]);
+    }, /invalid deletion vector cardinality/u);
+  }
+  // offset と size は Puffin ファイルの長さに収まらなければならない
+  assert.throws(() => {
+    validateDeletionVectors(
+      "events",
+      [{ ...valid, contentOffset: "90", contentSizeInBytes: "20" }],
+      [dataFile],
+    );
+  }, /exceeds the puffin file/u);
+  // offset や size が非負の整数でなければ拒否する
+  for (const change of [
+    { contentOffset: "-1" },
+    { contentOffset: "x" },
+    { contentSizeInBytes: "1.5" },
+    { puffinSizeInBytes: "" },
+  ]) {
+    assert.throws(() => {
+      validateDeletionVectors("events", [{ ...valid, ...change }], [dataFile]);
+    }, /invalid deletion vector range/u);
   }
 });

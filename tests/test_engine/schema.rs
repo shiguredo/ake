@@ -348,7 +348,9 @@ mod variant_shredding {
         storage.run(&mut recovered);
         assert_eq!(
             notifications(&mut recovered),
-            vec![Notification::CompactionFailed { skipped: None }]
+            vec![Notification::CompactionFailed {
+                skipped: Some(input.path.clone())
+            }]
         );
         assert_eq!(recovered.segments(), &[input]);
     }
@@ -488,14 +490,17 @@ mod rewrite_recovery {
         let label = Field::nullable("label", DataType::String).with_field_id(3);
         let nullable = Field::nullable("value", DataType::Int64).with_field_id(1);
         // それぞれ、欠落、改番、並びの変更、NULL の許容の変更、パーティション用カラムの改番。
-        for (fields, partition_id) in [
-            (vec![value.clone()], 2),
-            (vec![value.clone(), label.clone().with_field_id(4)], 2),
-            (vec![label.clone(), value.clone()], 2),
-            (vec![nullable, label.clone()], 2),
-            (vec![value, label], 4),
+        // 最後の要素は、最初に書き直しを中止する入力の位置である。欠落と改番は先頭の 2 つが
+        // 一致するため 3 つ目、並びと NULL の許容とパーティション用カラムの変更は 1 つ目で
+        // 中止する
+        for (fields, partition_id, failed_input) in [
+            (vec![value.clone()], 2, 2),
+            (vec![value.clone(), label.clone().with_field_id(4)], 2, 2),
+            (vec![label.clone(), value.clone()], 2, 0),
+            (vec![nullable, label.clone()], 2, 0),
+            (vec![value, label], 4, 0),
         ] {
-            // 3 つ目の入力で中止したときに、書きかけの出力も残らないことを確かめる。
+            // 書き直しを中止したときに、書きかけの出力も残らないことを確かめる。
             let mut config = EngineConfig::new();
             config.row_group_target_bytes = 1;
             let mut recovered = Engine::new(config).expect("設定は正しい");
@@ -518,9 +523,12 @@ mod rewrite_recovery {
                 Ok(true)
             );
             storage.run(&mut recovered);
+            // 中止した入力をスキップとして記録するため、通知の skipped にもそのパスが入る
             assert_eq!(
                 notifications(&mut recovered),
-                vec![Notification::CompactionFailed { skipped: None }]
+                vec![Notification::CompactionFailed {
+                    skipped: Some(inputs[failed_input].path.clone())
+                }]
             );
             assert_eq!(recovered.segments(), inputs);
             assert_eq!(storage.files, files);
@@ -595,9 +603,12 @@ mod rewrite_recovery {
             Ok(true)
         );
         storage.run(&mut recovered);
+        // 3 つ目の入力で中止し、その入力をスキップとして記録する
         assert_eq!(
             notifications(&mut recovered),
-            vec![Notification::CompactionFailed { skipped: None }]
+            vec![Notification::CompactionFailed {
+                skipped: Some(broken.clone())
+            }]
         );
         assert_eq!(recovered.segments(), inputs, "セグメント一覧が変わっている");
         assert_eq!(storage.files, files, "書きかけの出力が残っている");
@@ -724,6 +735,99 @@ mod rewrite_recovery {
         assert!(
             !names.contains(&"_row_id") && !names.contains(&"_last_updated_sequence_number"),
             "行リネージのカラムを書いている: {names:?}"
+        );
+    }
+
+    /// テーブルのスキーマは、書き直しが完了したときに更新する。
+    ///
+    /// 書き直しの途中でスキーマを先に更新すると、書き直しが失敗して出力を公開できなくても
+    /// テーブルのスキーマだけが新しいものになる。完了するまで古いスキーマのままであることと、
+    /// 失敗した場合は古いスキーマのままであることを確かめる。
+    #[test]
+    fn rewrite_segments_with_schema_updates_table_schema_on_completion() {
+        let (mut engine, mut storage) = ready_engine(EngineConfig::new());
+        let table = engine.create_table("clock", schema()).expect("作成できる");
+        seal_one(&mut engine, &mut storage, table, 2);
+        let input = engine.segments()[0].clone();
+        let original = engine.table_schema(table).expect("テーブルがある").clone();
+
+        assert!(
+            engine
+                .rewrite_segments_with_schema(
+                    table,
+                    core::slice::from_ref(&input.path),
+                    extended_schema(),
+                    None,
+                    BTreeMap::new(),
+                )
+                .expect("書き直せる"),
+            "書き直しが始まっていない"
+        );
+        // 完了するまでは、テーブルのスキーマを古いままにする
+        assert_eq!(
+            engine.table_schema(table).expect("テーブルがある"),
+            &original,
+            "書き直しの完了前にテーブルのスキーマが更新されている"
+        );
+        let mut completed = false;
+        while let Some(action) = engine.poll_action() {
+            let event = storage.execute(action);
+            engine.handle_event(event).expect("結果は受け付けられる");
+            let done = notifications(&mut engine).iter().any(|notification| {
+                matches!(notification, Notification::CompactionCompleted { .. })
+            });
+            if done {
+                completed = true;
+                break;
+            }
+            assert_eq!(
+                engine.table_schema(table).expect("テーブルがある"),
+                &original,
+                "書き直しの完了前にテーブルのスキーマが更新されている"
+            );
+        }
+        assert!(completed, "書き直しが完了していない");
+        let updated = engine.table_schema(table).expect("テーブルがある");
+        let fields = updated.fields();
+        assert_eq!(
+            fields.len(),
+            2,
+            "追加したカラムがスキーマに反映されていない"
+        );
+        assert_eq!((fields[0].name(), fields[0].field_id()), ("value", 1));
+        assert_eq!((fields[1].name(), fields[1].field_id()), ("label", 3));
+        assert_eq!(updated.partition_column_id(), 2);
+
+        // 読めない入力を書き直そうとして失敗しても、テーブルのスキーマは変えない
+        let (mut engine, mut storage) = ready_engine(EngineConfig::new());
+        let table = engine.create_table("clock", schema()).expect("作成できる");
+        seal_one(&mut engine, &mut storage, table, 2);
+        let input = engine.segments()[0].clone();
+        let original = engine.table_schema(table).expect("テーブルがある").clone();
+        storage.files.insert(input.path.clone(), b"broken".to_vec());
+        assert!(
+            engine
+                .rewrite_segments_with_schema(
+                    table,
+                    core::slice::from_ref(&input.path),
+                    extended_schema(),
+                    None,
+                    BTreeMap::new(),
+                )
+                .expect("書き直せる"),
+            "書き直しが始まっていない"
+        );
+        storage.run(&mut engine);
+        assert_eq!(
+            notifications(&mut engine),
+            vec![Notification::CompactionFailed {
+                skipped: Some(input.path.clone())
+            }]
+        );
+        assert_eq!(
+            engine.table_schema(table).expect("テーブルがある"),
+            &original,
+            "失敗した書き直しでテーブルのスキーマが更新されている"
         );
     }
 

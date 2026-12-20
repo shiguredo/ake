@@ -18,17 +18,11 @@ export function encodeStrings(values: readonly string[]): {
   data: Uint8Array;
   lengths: Uint32Array;
 } {
-  const joined = values.join("");
-  const data = ENCODER.encode(joined);
   const lengths = new Uint32Array(values.length);
-  if (data.length === joined.length) {
-    // ASCII だけなら、UTF-8 のバイト数は UTF-16 のコード単位数と等しい
-    for (const [index, value] of values.entries()) {
-      lengths[index] = value.length;
-    }
-    return { data, lengths };
-  }
-  // ASCII 以外を含む場合は、値ごとのバイト数を知るために書き込み直す
+  // 値を 1 つずつエンコードする。値を join("") してからエンコードすると、ある値の
+  // 末尾の高位サロゲートと次の値の先頭の低位サロゲートが 1 つのサロゲートペアに
+  // まとめられ、値ごとの長さと連結したバイト列が食い違う
+  let total = 0;
   for (const [index, value] of values.entries()) {
     const capacity = value.length * UTF8_MAX_BYTES_PER_UNIT;
     if (scratch.length < capacity) {
@@ -36,6 +30,21 @@ export function encodeStrings(values: readonly string[]): {
     }
     const { written } = ENCODER.encodeInto(value, scratch);
     lengths[index] = written;
+    total += written;
+  }
+  // 値ごとの長さが決まったので、連結したバイト列へ書き込む
+  const data = new Uint8Array(total);
+  let offset = 0;
+  for (const [index, value] of values.entries()) {
+    const length = lengths[index] ?? 0;
+    const { written } = ENCODER.encodeInto(value, data.subarray(offset, offset + length));
+    if (written !== length) {
+      // 同じ値を同じエンコーダーでもう一度書いているため、ここへ来ることはない
+      throw new Error(
+        `encoded string length changed: expected=${length}, actual=${written}, index=${index}`,
+      );
+    }
+    offset += written;
   }
   return { data, lengths };
 }

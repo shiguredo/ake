@@ -713,7 +713,9 @@ fn read_count(bytes: &[u8], position: &mut usize, is_large: bool) -> Result<usiz
     read_unsigned(bytes, position, if is_large { 4 } else { 1 })
 }
 
-/// オフセットの並びを読み、先頭からの相対位置として検証する。
+/// 配列の field_offset の並びを読み、先頭からの相対位置として検証する。
+///
+/// 配列の値は順に並ぶため、offset は単調増加でなければならない。
 fn read_offsets(
     bytes: &[u8],
     position: &mut usize,
@@ -731,8 +733,14 @@ fn read_offsets(
     for _ in 0..=count {
         offsets.push(read_unsigned(bytes, position, offset_size)?);
     }
-    let body_length = bytes.len() - *position;
-    if offsets.last().copied() != Some(body_length) {
+    // 最後の offset が本体の長さである。オブジェクトの非単調な offset から値を読む
+    // 場合、値の後ろに別の値が続くため、本体より入力の残りが長くてもよい
+    let body_length = offsets.last().copied().unwrap_or(0);
+    if body_length > bytes.len() - *position {
+        return Err(invalid("variant container is truncated"));
+    }
+    // 先頭の要素は本体の先頭から始まる
+    if offsets.first().copied() != Some(0) {
         return Err(invalid("invalid variant container offsets"));
     }
     let mut previous = 0;
@@ -741,6 +749,43 @@ fn read_offsets(
             return Err(invalid("invalid variant container offsets"));
         }
         previous = *offset;
+    }
+    Ok(offsets)
+}
+
+/// オブジェクトのフィールドの offset を読み、値の並びの範囲を検証する。
+///
+/// 根拠: Apache Parquet Format の VariantEncoding.md "Object field ID order and uniqueness"。
+/// オブジェクトの field_id と field_offset は、対応するフィールド名の辞書順に並ぶが、
+/// 値そのものは任意の順序で置けるため、field_offset は単調に増加しない。最後の
+/// offset は値の並び全体の長さであり、個々の値の開始位置はその範囲に収まらなければ
+/// ならない。値どうしの重なりと隙間は、呼び出し側で値ごとの長さを確かめて拒否する。
+fn read_object_offsets(
+    bytes: &[u8],
+    position: &mut usize,
+    count: usize,
+    offset_size: usize,
+) -> Result<Vec<usize>, Error> {
+    let needed = count
+        .checked_mul(offset_size)
+        .and_then(|value| value.checked_add(offset_size))
+        .ok_or_else(|| invalid("variant object size overflows"))?;
+    if needed > bytes.len() - *position {
+        return Err(invalid("variant object is truncated"));
+    }
+    let mut offsets = Vec::with_capacity(count + 1);
+    for _ in 0..=count {
+        offsets.push(read_unsigned(bytes, position, offset_size)?);
+    }
+    // 最後の offset が値の並びの長さである。親のオブジェクトから読む場合は、
+    // 値の後ろに別のフィールドの値が続くため、入力の残りが長くてもよい
+    let body_length = offsets.last().copied().unwrap_or(0);
+    if body_length > bytes.len() - *position {
+        return Err(invalid("variant object is truncated"));
+    }
+    // 個々の値の開始位置が、値の並びの範囲を超えないことを確かめる
+    if offsets.iter().any(|offset| *offset > body_length) {
+        return Err(invalid("invalid variant object offsets"));
     }
     Ok(offsets)
 }
@@ -770,30 +815,42 @@ fn decode_object(
     for _ in 0..count {
         field_ids.push(read_unsigned(bytes, position, field_id_size)?);
     }
-    let offsets = read_offsets(bytes, position, count, offset_size)?;
+    let offsets = read_object_offsets(bytes, position, count, offset_size)?;
     let body_start = *position;
+    let body_length = offsets.last().copied().unwrap_or(0);
+    let body = &bytes[body_start..body_start + body_length];
     let mut fields = Vec::with_capacity(count);
+    let mut ranges = Vec::with_capacity(count);
     for index in 0..count {
         let field_id = field_ids[index];
         let key = dictionary
             .get(field_id)
             .ok_or_else(|| invalid("variant field ID is out of range"))?;
-        let start = body_start + offsets[index];
-        let end = body_start + offsets[index + 1];
-        let slice = &bytes[start..end];
+        // offset は単調とは限らないため、開始位置から値の終わりまでを個別に読み取る
+        let start = offsets[index];
         let mut inner = 0;
-        let value = decode_value(slice, &mut inner, dictionary, depth + 1)?;
-        if inner != slice.len() {
-            return Err(invalid("variant field has trailing bytes"));
-        }
+        let value = decode_value(&body[start..], &mut inner, dictionary, depth + 1)?;
+        ranges.push((start, start + inner));
         fields.push((key.clone(), value));
+    }
+    // 値の範囲が重なったり、値の並びに隙間や余りがあったりしないかを確かめる
+    ranges.sort_unstable_by_key(|range| range.0);
+    let mut expected = 0;
+    for (start, end) in ranges {
+        if start != expected || end <= start || end > body_length {
+            return Err(invalid("invalid variant object offsets"));
+        }
+        expected = end;
+    }
+    if expected != body_length {
+        return Err(invalid("invalid variant object offsets"));
     }
     // 辞書に同じキーが複数ある場合は、オブジェクトのキーが重複する
     if fields.windows(2).any(|pair| pair[0].0 == pair[1].0) {
         return Err(invalid("variant object keys are duplicated"));
     }
     // 本体をすべて読んだため、位置を本体の末尾へ進める
-    *position += offsets.last().copied().unwrap_or(0);
+    *position = body_start + body_length;
     Ok(Variant::Object(fields))
 }
 
@@ -813,11 +870,11 @@ fn decode_array(
     let count = read_count(bytes, position, is_large)?;
     let offsets = read_offsets(bytes, position, count, offset_size)?;
     let body_start = *position;
+    let body_length = offsets.last().copied().unwrap_or(0);
+    let body = &bytes[body_start..body_start + body_length];
     let mut elements = Vec::with_capacity(count);
     for index in 0..count {
-        let start = body_start + offsets[index];
-        let end = body_start + offsets[index + 1];
-        let slice = &bytes[start..end];
+        let slice = &body[offsets[index]..offsets[index + 1]];
         let mut inner = 0;
         let value = decode_value(slice, &mut inner, dictionary, depth + 1)?;
         if inner != slice.len() {
@@ -826,7 +883,7 @@ fn decode_array(
         elements.push(value);
     }
     // 本体をすべて読んだため、位置を本体の末尾へ進める
-    *position += offsets.last().copied().unwrap_or(0);
+    *position = body_start + body_length;
     Ok(Variant::Array(elements))
 }
 

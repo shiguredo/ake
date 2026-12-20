@@ -6,6 +6,7 @@
 
 import type { StorageStatus } from "@shiguredo/ake";
 
+import type { PartitionDefinition } from "../src/schema.ts";
 import type { StoreOptions } from "../src/store.ts";
 
 /**
@@ -314,6 +315,30 @@ export interface AkeTestApi {
   readonly segmentFailuresLowLevel: () => readonly LowLevelSegmentFailure[];
   /** 低レベル API を閉じる */
   readonly closeLowLevel: () => Promise<void>;
+  /**
+   * 共有しているエンジンへ、partition spec の履歴を指定してテーブルを登録する
+   *
+   * 登録できた場合は空文字列を返し、失敗した場合は例外の名前を返す。
+   */
+  readonly registerHistoryTable: (
+    partitions: readonly (readonly PartitionDefinition[])[],
+    defaultSpecId: number,
+    extended: boolean,
+  ) => Promise<string>;
+  /**
+   * 指定したテーブルだけで、確定済みのセグメントを書き換える
+   *
+   * ワーカーが書き換えの依頼を直列化しているかを、別のタブから同時に依頼して確かめる。
+   */
+  readonly rewriteStoreTables: (tables: readonly string[]) => Promise<{
+    readonly compacted: number;
+    readonly replaced: number;
+    readonly path: string | undefined;
+  }>;
+  /** テスト専用: ワーカーとの接続が失われたときの後始末を呼ぶ */
+  readonly terminateStore: () => void;
+  /** スナップショットの排他ロックを取得できるかどうかを返す */
+  readonly snapshotLockAvailable: (directory: string) => Promise<boolean>;
 }
 
 declare global {

@@ -232,7 +232,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 | `rewrite_tables(tables) -> Result<bool, Error>` | 指定したテーブルのセグメントだけを書き直す。それ以外は `rewrite` と同じである |
 | `rewrite_tables_with_lineage(tables, lineage) -> Result<bool, Error>` | 行リネージを保ちながら、指定したテーブルのセグメントを 2 つ以上まとめて書き直す |
 | `rewrite_tables_with_lineage_and_min_segments(tables, lineage, min_segments) -> Result<bool, Error>` | 行リネージを保つ書き直しで、まとめるセグメント数の下限を指定する。0 と 1 は 2 として扱う |
-| `rewrite_segments_with_schema(table, paths, schema, lineage, defaults) -> Result<bool, Error>` | 指定したセグメントを、末尾へカラムを追加したスキーマで書き直す。スキーマは現在と同じか末尾への追加で、既存の field ID は省略しても引き継ぐ。入力にないカラムは `defaults` に名前と型の合う既定値があればその値で、なければ NULL で埋める。後者で NULL を許容しない場合は失敗する。入力ごとに、ユーザーのカラムが field ID と VARIANT の切り出し定義も含めて出力と一致することを Footer で確かめ、一致しない場合や入力が読めない場合は、書きかけの出力を残さず書き直し全体を中断して `Notification::CompactionFailed { skipped: None }` を通知する。`lineage` は `Option<BTreeMap<String, (i64, i64)>>` であり、`Some` なら行 ID とデータ sequence number を引き継ぎ、`None` なら行リネージのカラムを書かない。まだカタログへ公開していないセグメントは行 ID を持たないため `None` を渡す |
+| `rewrite_segments_with_schema(table, paths, schema, lineage, defaults) -> Result<bool, Error>` | 指定したセグメントを、末尾へカラムを追加したスキーマで書き直す。スキーマは現在と同じか末尾への追加で、既存の field ID は省略しても引き継ぐ。入力にないカラムは `defaults` に名前と型の合う既定値があればその値で、なければ NULL で埋める。後者で NULL を許容しない場合は失敗する。入力ごとに、ユーザーのカラムが field ID と VARIANT の切り出し定義も含めて出力と一致することを Footer で確かめ、一致しない場合や入力が読めない場合は、書きかけの出力を残さず書き直し全体を中断して `Notification::CompactionFailed { skipped: Some(path) }` を通知する。`skipped` は中止の原因になった入力のパスである。`lineage` は `Option<BTreeMap<String, (i64, i64)>>` であり、`Some` なら行 ID とデータ sequence number を引き継ぎ、入力に行リネージのカラムが無い場合も出力に書く。`None` の場合は、入力に行リネージのカラムがあればそのまま引き継ぎ、無ければ書かない。入力ごとに列の有無が食い違う場合は失敗する。まだカタログへ公開していないセグメントは行 ID を持たないため `None` を渡す。書き直しを始める前に開いているセグメントをすべて確定し、テーブルのスキーマは書き直しが完了したときに更新する |
 | `remove_sealed(paths) -> Result<usize, Error>` | 指定したパスを確定済みの一覧から外す。ファイルは削除しない |
 | `finalize(paths) -> Result<usize, Error>` | `rewrite` で残した元のセグメントを、一覧から外して削除を依頼する |
 | `is_compacting() -> bool` | コンパクションが進行中かどうかを返す |
@@ -286,7 +286,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 | `CommitCompleted { commit }` | コミットが完了した。依頼した時点までに追加した行は、すべて確定済みのセグメントになっている |
 | `CommitFailed { commit }` | コミットが失敗した。対象のセグメントのうち、少なくとも 1 つが破棄された |
 | `CompactionCompleted { segment, replaced }` | コンパクションが完了した。`replaced` は、置き換えた元のセグメントである |
-| `CompactionFailed { skipped }` | 読み書きの失敗やスキーマ不一致によりコンパクションを中止した。元のセグメントは変わらない |
+| `CompactionFailed { skipped }` | 読み書きの失敗、スキーマ不一致、書き直しの続行不能によりコンパクションを中止した。元のセグメントは変わらない |
 | `CompactionCancelledByRetention` | 入力が期限切れになり、コンパクションを中止した。物理的なドロップの結果は別に通知する |
 
 `RecoveryFailure` は `ListFailed` と `LegacyLayout { path }` を持つ。時間 transform のウィンドウへの整列は、テーブルの作成時に `PartitionKindMismatch` として検証する。

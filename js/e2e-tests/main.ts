@@ -11,6 +11,7 @@ import duckdbWasmUrl from "@duckdb/duckdb-wasm/dist/duckdb-eh.wasm?url";
 import type {
   DroppedRows,
   JsonSchema,
+  PartitionDefinition,
   Schema,
   SegmentInfo,
   Snapshot,
@@ -18,6 +19,7 @@ import type {
   Table,
 } from "@shiguredo/ake";
 
+import { snapshotLockName } from "../src/lock.ts";
 import { storeInternalOperations } from "../src/store.ts";
 import type {
   AkeTestApi,
@@ -661,6 +663,61 @@ async function closeLowLevel(): Promise<void> {
   lowLevelRunner = undefined;
 }
 
+/** ワーカーの共有を確かめるテーブルの名前 */
+const HISTORY_TABLE = "history_events";
+
+/** 履歴付きの登録で使う、最小のスキーマ */
+const HISTORY_SCHEMA = { kind: "int64" } as const;
+
+/** 履歴付きの登録で、末尾にカラムを追加したスキーマ */
+const EXTENDED_HISTORY_SCHEMA = { kind: "int64", note: "string?" } as const;
+
+/**
+ * 共有しているエンジンへ、partition spec の履歴を指定してテーブルを登録する
+ *
+ * 登録できた場合は空文字列を返し、失敗した場合は例外の名前を返す。別のタブが登録した
+ * 履歴と同じかを、ワーカーが照合することを確かめるために使う。
+ */
+async function registerHistoryTable(
+  partitions: readonly (readonly PartitionDefinition[])[],
+  defaultSpecId: number,
+  extended: boolean,
+): Promise<string> {
+  try {
+    await requireStore().table(HISTORY_TABLE, extended ? EXTENDED_HISTORY_SCHEMA : HISTORY_SCHEMA, {
+      partitions,
+      defaultSpecId,
+    });
+    return "";
+  } catch (error) {
+    return error instanceof Error ? error.name : String(error);
+  }
+}
+
+/** 指定したテーブルだけで、確定済みのセグメントを書き換える */
+async function rewriteStoreTables(tables: readonly string[]): Promise<{
+  readonly compacted: number;
+  readonly replaced: number;
+  readonly path: string | undefined;
+}> {
+  const result = await requireStore().rewrite(tables);
+  return { compacted: result.compacted, replaced: result.replaced, path: result.path };
+}
+
+/** テスト専用: ワーカーとの接続が失われたときの後始末を呼ぶ */
+function terminateStore(): void {
+  storeInternalOperations(requireStore()).terminate();
+}
+
+/** スナップショットの排他ロックを取得できるかどうかを返す */
+function snapshotLockAvailable(directory: string): Promise<boolean> {
+  return navigator.locks.request(
+    snapshotLockName(directory),
+    { ifAvailable: true },
+    (lock) => lock !== null,
+  );
+}
+
 const api: AkeTestApi = {
   async openStore(options: StoreTestOptions): Promise<void> {
     // すでに開いているストアを、別のストアで誤って上書きしないようにする
@@ -1106,6 +1163,10 @@ const api: AkeTestApi = {
   setLowLevelFailDeleteDirectory,
   segmentFailuresLowLevel,
   closeLowLevel,
+  registerHistoryTable,
+  rewriteStoreTables,
+  terminateStore,
+  snapshotLockAvailable,
 };
 
 window.akeTest = api;

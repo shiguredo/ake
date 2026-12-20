@@ -3,12 +3,19 @@
 import { assert, test } from "vite-plus/test";
 
 import type { ManifestColumnStatistics } from "../src/iceberg/catalog.ts";
-import { mayMatchStatistics, matchesFilter, validateFilter } from "../src/iceberg/filter.ts";
+import {
+  mayMatchStatistics,
+  matchesFilter,
+  normalizeFilter,
+  validateFilter,
+} from "../src/iceberg/filter.ts";
 
 // value は 1 列目だが、ID 1 は別の列に使われている。列の位置で統計を引いてはならない。
 const FIELDS = [
   { name: "value", type: "int32", nullable: false, id: 42 },
   { name: "label", type: "string", nullable: false, id: 1 },
+  { name: "ratio", type: "float32", nullable: false, id: 43 },
+  { name: "count", type: "int64", nullable: false, id: 44 },
 ] as const;
 
 /** INT32 をリトルエンディアンのバイト列にする */
@@ -46,6 +53,24 @@ function stringStatisticsOf(lower: string, upper: string): ManifestColumnStatist
   };
 }
 
+/** FLOAT32 をリトルエンディアンのバイト列にする */
+function float32Bytes(value: number): Uint8Array {
+  const bytes = new Uint8Array(4);
+  new DataView(bytes.buffer).setFloat32(0, value, true);
+  return bytes;
+}
+
+/** float32 カラム (ratio, field ID 43) の下限と上限を持つ統計を作る */
+function float32StatisticsOf(lower: number, upper: number): ManifestColumnStatistics {
+  return {
+    columnSizes: new Map(),
+    valueCounts: new Map([[43, 4n]]),
+    nullValueCounts: new Map([[43, 0n]]),
+    lowerBounds: new Map([[43, float32Bytes(lower)]]),
+    upperBounds: new Map([[43, float32Bytes(upper)]]),
+  };
+}
+
 test("行のフィルタは比較と論理演算を評価する", () => {
   const row = { value: 15, label: "x" };
   assert.equal(matchesFilter(row, { column: "value", op: "eq", value: 15 }), true);
@@ -72,6 +97,196 @@ test("行のフィルタは比較と論理演算を評価する", () => {
   // NULL は比較に一致しない
   assert.equal(matchesFilter({ value: undefined }, { column: "value", op: "eq", value: 1 }), false);
   assert.equal(matchesFilter({ value: undefined }, { column: "value", op: "isNull" }), true);
+});
+
+test("NULL との比較と not は三値論理で評価する", () => {
+  // NULL の行では、比較が真でも偽でもなく不明 (NULL) になる。
+  // NOT は不明を反転しないため、否定した比較にも一致しない
+  const row = { value: undefined, label: "x" };
+  assert.equal(matchesFilter(row, { column: "value", op: "eq", value: 1 }), false);
+  assert.equal(matchesFilter(row, { not: { column: "value", op: "eq", value: 1 } }), false);
+  assert.equal(matchesFilter(row, { not: { column: "value", op: "lt", value: 1 } }), false);
+  // IS NULL と IS NOT NULL は NULL でも真偽が決まる
+  assert.equal(matchesFilter(row, { column: "value", op: "isNull" }), true);
+  assert.equal(matchesFilter(row, { column: "value", op: "notNull" }), false);
+  assert.equal(matchesFilter(row, { not: { column: "value", op: "isNull" } }), false);
+  assert.equal(matchesFilter(row, { not: { column: "value", op: "notNull" } }), true);
+  // AND は false があれば false、NULL と true の組は NULL になる
+  assert.equal(
+    matchesFilter(row, {
+      and: [
+        { column: "value", op: "eq", value: 1 },
+        { column: "label", op: "notNull" },
+      ],
+    }),
+    false,
+  );
+  assert.equal(
+    matchesFilter(row, {
+      and: [
+        { column: "value", op: "isNull" },
+        { column: "label", op: "eq", value: "x" },
+      ],
+    }),
+    true,
+  );
+  // OR は true があれば true、NULL と false の組は NULL になる
+  assert.equal(
+    matchesFilter(row, {
+      or: [
+        { column: "value", op: "eq", value: 1 },
+        { column: "label", op: "eq", value: "y" },
+      ],
+    }),
+    false,
+  );
+  assert.equal(
+    matchesFilter(row, {
+      or: [
+        { column: "value", op: "isNull" },
+        { column: "label", op: "eq", value: "y" },
+      ],
+    }),
+    true,
+  );
+  // 否定した OR も、NULL を含むと一致しない
+  assert.equal(
+    matchesFilter(row, {
+      not: {
+        or: [
+          { column: "value", op: "eq", value: 1 },
+          { column: "label", op: "eq", value: "y" },
+        ],
+      },
+    }),
+    false,
+  );
+});
+
+test("文字列は UTF-16 のコード単位ではなく Unicode コードポイント順で比べる", () => {
+  // U+E000 は BMP、U+10000 は BMP 外である。UTF-16 のコード単位では U+10000 の
+  // 高位サロゲート (0xD800) が U+E000 より小さいため順序が逆になるが、
+  // コードポイント順では U+E000 < U+10000 である
+  const bmp = "\uE000";
+  const supplementary = "\u{10000}";
+  assert.equal(
+    matchesFilter({ label: supplementary }, { column: "label", op: "gt", value: bmp }),
+    true,
+  );
+  assert.equal(
+    matchesFilter({ label: supplementary }, { column: "label", op: "lt", value: bmp }),
+    false,
+  );
+  assert.equal(
+    matchesFilter({ label: bmp }, { column: "label", op: "lt", value: supplementary }),
+    true,
+  );
+  assert.equal(
+    matchesFilter({ label: bmp }, { column: "label", op: "gt", value: supplementary }),
+    false,
+  );
+  assert.equal(
+    matchesFilter({ label: supplementary }, { column: "label", op: "eq", value: supplementary }),
+    true,
+  );
+
+  // 統計の下限と上限もコードポイント順で比べる。U+E001 は U+E000 と U+10000 の間にある
+  const statistics = stringStatisticsOf(bmp, supplementary);
+  assert.equal(
+    mayMatchStatistics(statistics, FIELDS, { column: "label", op: "eq", value: "\uE001" }),
+    true,
+  );
+  assert.equal(
+    mayMatchStatistics(statistics, FIELDS, { column: "label", op: "eq", value: "\u{10001}" }),
+    false,
+  );
+});
+
+test("NaN の比較は Iceberg の規則に従う", () => {
+  // NaN どうしは等しく、大小比較は偽になる
+  const nanRow = { ratio: Number.NaN };
+  assert.equal(matchesFilter(nanRow, { column: "ratio", op: "eq", value: Number.NaN }), true);
+  assert.equal(matchesFilter(nanRow, { column: "ratio", op: "lte", value: Number.NaN }), true);
+  assert.equal(matchesFilter(nanRow, { column: "ratio", op: "gte", value: Number.NaN }), true);
+  assert.equal(matchesFilter(nanRow, { column: "ratio", op: "lt", value: Number.NaN }), false);
+  assert.equal(matchesFilter(nanRow, { column: "ratio", op: "gt", value: Number.NaN }), false);
+  // NaN と数値は等しくなく、大小比較は偽になる
+  assert.equal(matchesFilter(nanRow, { column: "ratio", op: "eq", value: 1 }), false);
+  assert.equal(matchesFilter(nanRow, { column: "ratio", op: "lt", value: 1 }), false);
+  assert.equal(matchesFilter(nanRow, { column: "ratio", op: "lte", value: 1 }), false);
+  assert.equal(matchesFilter(nanRow, { column: "ratio", op: "gt", value: 1 }), false);
+  assert.equal(matchesFilter(nanRow, { column: "ratio", op: "gte", value: 1 }), false);
+  assert.equal(
+    matchesFilter({ ratio: 1 }, { column: "ratio", op: "eq", value: Number.NaN }),
+    false,
+  );
+  // NaN は NULL ではないため、比較が偽になった否定は真になる
+  assert.equal(matchesFilter(nanRow, { not: { column: "ratio", op: "lt", value: 1 } }), true);
+
+  // NaN は統計の下限と上限に含まれないため、NaN のフィルタ値から一致の有無を判断しない
+  const statistics = float32StatisticsOf(0, 1);
+  // eq は NaN の行があれば一致するが、NaN の行の有無は統計から分からない
+  assert.equal(
+    mayMatchStatistics(statistics, FIELDS, { column: "ratio", op: "eq", value: Number.NaN }),
+    true,
+  );
+  // lt と gt は NaN と数値の比較が常に偽になるため、一致する行はない
+  assert.equal(
+    mayMatchStatistics(statistics, FIELDS, { column: "ratio", op: "lt", value: Number.NaN }),
+    false,
+  );
+  assert.equal(
+    mayMatchStatistics(statistics, FIELDS, { column: "ratio", op: "gt", value: Number.NaN }),
+    false,
+  );
+  // 壊れた統計で下限と上限が NaN でも、一致しないと決めつけない
+  const brokenStatistics = float32StatisticsOf(Number.NaN, Number.NaN);
+  assert.equal(
+    mayMatchStatistics(brokenStatistics, FIELDS, { column: "ratio", op: "lt", value: 5 }),
+    true,
+  );
+});
+
+test("int32・int64 と float32 のフィルタの値を型に合わせて扱う", () => {
+  // int32 は 32 bit 符号付き整数だけを受け付ける
+  validateFilter(FIELDS, { column: "value", op: "eq", value: -2_147_483_648 });
+  validateFilter(FIELDS, { column: "value", op: "eq", value: 2_147_483_647 });
+  for (const value of [-2_147_483_649, 2_147_483_648, 1.5, Number.NaN, Number.POSITIVE_INFINITY]) {
+    assert.throws(() => {
+      validateFilter(FIELDS, { column: "value", op: "eq", value });
+    }, RangeError);
+  }
+  // 境界値も比較できる
+  assert.equal(
+    matchesFilter({ value: 2_147_483_647 }, { column: "value", op: "eq", value: 2_147_483_647 }),
+    true,
+  );
+  assert.equal(
+    matchesFilter({ value: -2_147_483_648 }, { column: "value", op: "lt", value: -2_147_483_647 }),
+    true,
+  );
+  // int64 は 64 bit 符号付き整数の範囲だけを受け付ける
+  validateFilter(FIELDS, { column: "count", op: "eq", value: -(2n ** 63n) });
+  validateFilter(FIELDS, { column: "count", op: "eq", value: 2n ** 63n - 1n });
+  for (const value of [-(2n ** 63n) - 1n, 2n ** 63n]) {
+    assert.throws(() => {
+      validateFilter(FIELDS, { column: "count", op: "eq", value });
+    }, RangeError);
+  }
+
+  // float32 のカラムの値は 32 bit に丸められている。フィルタの値も同じように丸める
+  const rounded = Math.fround(0.1);
+  assert.notEqual(rounded, 0.1);
+  const filter = { column: "ratio", op: "eq", value: 0.1 } as const;
+  validateFilter(FIELDS, filter);
+  // 丸めないフィルタの値は、32 bit に丸められたカラムの値と等しくならない
+  assert.equal(matchesFilter({ ratio: rounded }, filter), false);
+  // 正規化すると、32 bit に丸められたカラムの値と等しくなる
+  assert.equal(matchesFilter({ ratio: rounded }, normalizeFilter(FIELDS, filter)), true);
+  // 統計の判定でも、フィルタの値を 32 bit に丸めてから比べる。
+  // 丸めないと、下限と上限が 0.1 の float32 値であるファイルを刈ってしまう
+  const statistics = float32StatisticsOf(0.1, 0.1);
+  assert.equal(mayMatchStatistics(statistics, FIELDS, filter), true);
 });
 
 test("統計から一致しないと分かるファイルは読まない", () => {

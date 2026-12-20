@@ -81,7 +81,9 @@ pub struct DeleteFileInput<'a> {
     pub relative_path: &'a str,
     /// Puffin ファイルのバイト数。
     pub size_in_bytes: i64,
-    /// 削除ベクターが参照するデータファイルの、相対パス。
+    /// 削除ベクターが参照するデータファイルの、ストアのルートからの相対パス。
+    ///
+    /// 古い記録ではストアのルート付きの絶対パスも受け付ける。
     pub referenced_data_file: &'a str,
     /// Puffin ファイル内での削除ベクターの開始オフセット。
     pub content_offset: i64,
@@ -331,6 +333,9 @@ pub struct SnapshotArtifacts {
 /// 不正なファイル、負の行数やバイト数、履歴と重複するスナップショット ID、集計や行 ID
 /// のオーバーフロー、操作とファイルの状態の不一致、スキーマや partition spec の不整合は
 /// エラーにする。
+/// 削除ベクターが生きているデータファイルを参照しない場合、削除ベクターのパーティションや
+/// 範囲が参照先と一致しない場合、引き継ぐ manifest list のエントリーが不正な場合も
+/// エラーにする。
 pub fn build_snapshot(input: &SnapshotInput<'_>) -> Result<SnapshotArtifacts, String> {
     build_snapshot_with_ids(input, None, None)
 }
@@ -389,6 +394,67 @@ pub fn build_snapshot_with_ids(
     // 保持するスナップショットが参照する manifest の定義が新しい metadata と食い違う。
     // Append に限らず、Replace や Delete でも既存 spec の ID は変えてはならない。
     for entry in input.previous_manifests {
+        // manifest list のエントリーは、manifest の内容を表す集計と来歴を持つ。
+        // 不正な値をそのまま引き継ぐと、次の版の manifest list が壊れるため、
+        // ここで範囲と整合性を確かめる。
+        if entry.content != 0 && entry.content != 1 {
+            return Err(format!(
+                "invalid iceberg previous manifest content: path={}, content={}",
+                entry.manifest_path, entry.content
+            ));
+        }
+        if entry.manifest_length < 0 {
+            return Err(format!(
+                "invalid iceberg previous manifest length: path={}, length={}",
+                entry.manifest_path, entry.manifest_length
+            ));
+        }
+        if entry.sequence_number <= 0 {
+            return Err(format!(
+                "invalid iceberg previous manifest sequence number: path={}, sequence-number={}",
+                entry.manifest_path, entry.sequence_number
+            ));
+        }
+        if entry.added_snapshot_id <= 0 {
+            return Err(format!(
+                "invalid iceberg previous manifest snapshot id: path={}, added-snapshot-id={}",
+                entry.manifest_path, entry.added_snapshot_id
+            ));
+        }
+        if entry.added_data_files < 0
+            || entry.existing_data_files < 0
+            || entry.deleted_data_files < 0
+        {
+            return Err(format!(
+                "invalid iceberg previous manifest file counts: path={}",
+                entry.manifest_path
+            ));
+        }
+        if entry.added_rows < 0 || entry.existing_rows < 0 || entry.deleted_rows < 0 {
+            return Err(format!(
+                "invalid iceberg previous manifest row counts: path={}",
+                entry.manifest_path
+            ));
+        }
+        if entry.min_sequence_number < 0 || entry.min_sequence_number > entry.sequence_number {
+            return Err(format!(
+                "invalid iceberg previous manifest min sequence number: path={}, min-sequence-number={}, sequence-number={}",
+                entry.manifest_path, entry.min_sequence_number, entry.sequence_number
+            ));
+        }
+        if entry.first_row_id.is_some_and(|id| id < 0) {
+            return Err(format!(
+                "invalid iceberg previous manifest first row id: path={}, first-row-id={:?}",
+                entry.manifest_path, entry.first_row_id
+            ));
+        }
+        // 削除 manifest のファイルは行 ID を持たないため、先頭行 ID を持ってはならない。
+        if entry.content == 1 && entry.first_row_id.is_some() {
+            return Err(format!(
+                "iceberg delete manifest must not have a first row id: path={}, first-row-id={:?}",
+                entry.manifest_path, entry.first_row_id
+            ));
+        }
         let spec_id = entry.partition_spec_id;
         let actual = usize::try_from(spec_id)
             .ok()
@@ -474,6 +540,10 @@ pub fn build_snapshot_with_ids(
         paths.push(format!("{}/{}", input.store_path, file.relative_path));
         spec_ids.push(spec_id);
     }
+    // 削除ベクターは、このスナップショットで生きているデータファイルだけを参照し、
+    // 参照先のパーティションと整合していなければならない。削除 manifest を書く前に
+    // 検証し、書くパーティションの値もここで求めておく。
+    let delete_partitions = validate_delete_files(input, &partition_values, &spec_ids)?;
 
     // spec ID ごとに manifest を分ける。spec が変わっていると、partition タプルの形も
     // partition spec の ID も異なるため、1 つの manifest に混ぜられない
@@ -783,37 +853,24 @@ pub fn build_snapshot_with_ids(
         let delete_full_referenced: Vec<String> = input
             .delete_files
             .iter()
-            .map(|file| format!("{}/{}", input.store_path, file.referenced_data_file))
+            .map(|file| {
+                // 参照先のパスは、ストアのルートからの相対パスに正規化してから組み立てる
+                format!(
+                    "{}/{}",
+                    input.store_path,
+                    referenced_relative_path(input.store_path, file.referenced_data_file)
+                )
+            })
             .collect();
-        // 仕様は、1 つのデータファイルにつき削除ベクターを 1 つだけ許す。
-        // 複数あると、読み手によって適用する位置が変わる
-        let mut seen_referenced = BTreeSet::new();
         // spec ごとの (追加した削除ファイル数, 既存の削除ファイル数, 追加した削除行数,
         // 既存の削除行数, 最小の sequence number) を集計する
         let mut delete_rows_by_spec: Vec<(i32, i32, i64, i64, i64)> = alloc::vec![
             (0, 0, 0, 0, input.version);
             input.partitions.len()
         ];
-        for (index, file) in input.delete_files.iter().enumerate() {
-            // 1 つの Puffin に複数のデータファイルの削除ベクターを入れられるため、
-            // Puffin のパスではなく、参照するデータファイルの重複を見る
-            if !seen_referenced.insert(file.referenced_data_file) {
-                return Err(format!(
-                    "duplicate iceberg deletion vector: path={}",
-                    file.referenced_data_file
-                ));
-            }
-            if file.size_in_bytes < 0
-                || file.content_offset < 0
-                || file.content_size_in_bytes < 0
-                || file.cardinality < 0
-            {
-                return Err(format!(
-                    "iceberg deletion vector has a negative value: path={}",
-                    file.relative_path
-                ));
-            }
-            let (spec_id, partition_value) = delete_partition_values(input, file)?;
+        for (index, (file, (spec_id, partition_value))) in
+            input.delete_files.iter().zip(delete_partitions).enumerate()
+        {
             // 削除ベクターも、参照するデータファイルのパーティションの値をそのまま持つ
             let converted: Vec<Option<PartitionValue>> = partition_value
                 .iter()
@@ -1235,6 +1292,12 @@ fn data_partition_value(
         }
         (schema::PartitionTransform::Void, PartitionComponent::Void) => PartitionValue::Void,
         (transform, PartitionComponent::TimeWindow(partition_start_ms)) if transform.is_time() => {
+            // パスに書かれた開始時刻は、transform のウィンドウの開始時刻でなければならない。
+            // ウィンドウの中間の時刻を受け付けると、同じパーティションを表すパスが複数でき、
+            // パスからパーティションの値を一意に復元できなくなる
+            if transform.time_window_start(*partition_start_ms) != Some(*partition_start_ms) {
+                return None;
+            }
             let partition_start_ms = i64::try_from(*partition_start_ms).ok()?;
             PartitionValue::Int(transform.time_value(partition_start_ms)?)
         }
@@ -1244,6 +1307,17 @@ fn data_partition_value(
     // transform のテーブルに String のパスが混ざるなど、パーティションの種類を変えた
     // ストアを、型を取り違えたまま公開しないためである
     (value.kind() == field.value_kind()).then_some(DataPartitionValue::Value(value))
+}
+
+/// 削除ベクターが参照するデータファイルのパスから、ストアのルートからの相対パスを取り出す。
+///
+/// `referenced_data_file` は相対パスを想定するが、古い記録にはストアのルートからの
+/// 絶対パスが入っている場合がある。ストアのルートの接頭辞が付いていれば取り除く。
+fn referenced_relative_path<'a>(store_path: &str, referenced_data_file: &'a str) -> &'a str {
+    referenced_data_file
+        .strip_prefix(store_path)
+        .and_then(|path| path.strip_prefix('/'))
+        .unwrap_or(referenced_data_file)
 }
 
 /// 削除ベクターが属するパーティションの値を求める。
@@ -1256,11 +1330,7 @@ fn delete_partition_values(
     input: &SnapshotInput<'_>,
     file: &DeleteFileInput<'_>,
 ) -> Result<(usize, Vec<DataPartitionValue>), String> {
-    let relative = file
-        .referenced_data_file
-        .strip_prefix(input.store_path)
-        .and_then(|path| path.strip_prefix('/'))
-        .unwrap_or(file.referenced_data_file);
+    let relative = referenced_relative_path(input.store_path, file.referenced_data_file);
     // 参照するデータファイルのパスから、そのファイルが使った spec ID とパーティションの値を
     // 復元する。削除ベクターは、参照するデータファイルと同じ spec の manifest に載せる
     if let Some(parsed) = parse_segment_path(relative) {
@@ -1296,6 +1366,134 @@ fn delete_partition_values(
         "cannot determine the partition of the iceberg deletion vector: path={}",
         file.relative_path
     ))
+}
+
+/// 削除ベクターの入力が、このスナップショットのデータファイルと整合することを検証する。
+///
+/// 戻り値は削除ベクターごとの、属する spec ID と manifest に書くパーティションの値である。
+/// `partition_values` と `spec_ids` は `input.files` と同じ順の、データファイルの
+/// パーティションの値と spec ID である。
+fn validate_delete_files(
+    input: &SnapshotInput<'_>,
+    partition_values: &[Vec<DataPartitionValue>],
+    spec_ids: &[usize],
+) -> Result<Vec<(usize, Vec<DataPartitionValue>)>, String> {
+    if input.delete_files.is_empty() {
+        return Ok(Vec::new());
+    }
+    // 参照先にできるのは、このスナップショットで生きているデータファイルだけである。
+    // 相対パスで引けるようにしておき、削除されたファイルを参照した場合は区別して報告する
+    let mut live: BTreeMap<&str, (&[DataPartitionValue], usize, i64)> = BTreeMap::new();
+    let mut deleted_paths: BTreeSet<&str> = BTreeSet::new();
+    for ((file, values), &spec_id) in input.files.iter().zip(partition_values).zip(spec_ids) {
+        if file.deleted {
+            deleted_paths.insert(file.relative_path);
+        } else {
+            live.insert(
+                file.relative_path,
+                (values.as_slice(), spec_id, file.record_count),
+            );
+        }
+    }
+    // 仕様は、1 つのデータファイルにつき削除ベクターを 1 つだけ許す。複数あると、
+    // 読み手によって適用する位置が変わる
+    let mut seen_referenced = BTreeSet::new();
+    let mut partitions = Vec::new();
+    for file in input.delete_files {
+        let relative = referenced_relative_path(input.store_path, file.referenced_data_file);
+        // 1 つの Puffin に複数のデータファイルの削除ベクターを入れられるため、
+        // Puffin のパスではなく、参照するデータファイルの重複を見る
+        if !seen_referenced.insert(relative) {
+            return Err(format!(
+                "duplicate iceberg deletion vector: path={}",
+                file.referenced_data_file
+            ));
+        }
+        // 負の値は、Puffin の範囲や削除行数として表現できない
+        if file.size_in_bytes < 0
+            || file.content_offset < 0
+            || file.content_size_in_bytes < 0
+            || file.cardinality < 0
+        {
+            return Err(format!(
+                "iceberg deletion vector has a negative value: path={}",
+                file.relative_path
+            ));
+        }
+        // Puffin 内の範囲が Puffin のファイルサイズに収まることを、桁あふれも含めて確かめる
+        let content_end = file
+            .content_offset
+            .checked_add(file.content_size_in_bytes)
+            .ok_or_else(|| {
+                format!(
+                    "iceberg deletion vector content range overflows: path={}",
+                    file.relative_path
+                )
+            })?;
+        if content_end > file.size_in_bytes {
+            return Err(format!(
+                "iceberg deletion vector content range exceeds the puffin file size: path={}",
+                file.relative_path
+            ));
+        }
+        let Some((live_values, live_spec_id, live_record_count)) = live.get(relative) else {
+            if deleted_paths.contains(relative) {
+                return Err(format!(
+                    "iceberg deletion vector references a deleted data file: path={}",
+                    file.referenced_data_file
+                ));
+            }
+            return Err(format!(
+                "iceberg deletion vector references an unknown data file: path={}",
+                file.referenced_data_file
+            ));
+        };
+        // 削除する行数は、参照するデータファイルの行数を超えられない
+        if file.cardinality > *live_record_count {
+            return Err(format!(
+                "iceberg deletion vector cardinality exceeds the referenced data file rows: path={}",
+                file.referenced_data_file
+            ));
+        }
+        // 削除ベクターの来歴は、以前からある削除ベクターだけが持つ。削除ファイルは
+        // 行 ID を持たないため、先頭行 ID は常に None である
+        if let Some(origin) = file.origin
+            && (origin.snapshot_id <= 0
+                || origin.sequence_number <= 0
+                || origin.sequence_number > input.version
+                || origin.first_row_id.is_some())
+        {
+            return Err(format!(
+                "invalid iceberg deletion vector lineage: path={}",
+                file.relative_path
+            ));
+        }
+        // 削除ベクターは、参照するデータファイルと同じパーティションに属する
+        let (spec_id, values) = delete_partition_values(input, file)?;
+        if spec_id != *live_spec_id || values.as_slice() != *live_values {
+            return Err(format!(
+                "iceberg deletion vector partition does not match the referenced data file: path={}",
+                file.relative_path
+            ));
+        }
+        // 時間 transform 1 フィールドの spec では、削除ベクターが記録するパーティションの
+        // 開始時刻も参照先のパーティションと一致しなければならない。複数フィールドの spec は
+        // 開始時刻を持たないため、この検証は行わない
+        if let Some(spec) = input.partitions.get(*live_spec_id)
+            && let Some(field) = spec.single()
+            && field.transform.is_time()
+            && let Some(DataPartitionValue::Value(PartitionValue::Int(expected))) =
+                live_values.first()
+            && field.transform.time_value(file.partition_start_ms) != Some(*expected)
+        {
+            return Err(format!(
+                "iceberg deletion vector partition start does not match the referenced data file: path={}",
+                file.referenced_data_file
+            ));
+        }
+        partitions.push((spec_id, values));
+    }
+    Ok(partitions)
 }
 
 /// 生きているファイルの行 ID を割り当て、次に使える行 ID を返す。
@@ -1696,6 +1894,56 @@ mod tests {
             error.starts_with("invalid iceberg segment path"),
             "実際のエラー: {error}"
         );
+    }
+
+    /// 時間 transform のパーティションのパスは、transform のウィンドウの開始時刻でなければならない。
+    #[test]
+    fn build_snapshot_rejects_a_time_partition_path_that_is_not_window_aligned() {
+        let sync = [[0x33_u8; 16]; 2];
+        for (path, expected) in [
+            ("tables/events/p/3600000/000000.parquet", None),
+            (
+                "tables/events/p/3600001/000000.parquet",
+                Some("partition key does not match the partition spec"),
+            ),
+        ] {
+            let files = [file(path, 1, None, false)];
+            let result = build_snapshot(&SnapshotInput {
+                store_path: "opfs://ake",
+                table: "events",
+                table_uuid: "00000000-0000-4000-8000-000000000000",
+                snapshot_id: 100,
+                parent_snapshot_id: None,
+                version: 1,
+                timestamp_ms: 1_700_000_000_000,
+                schema: &crate::iceberg::schema::test_schema(&fields()),
+                operation: Operation::Append,
+                partitions: &[crate::iceberg::schema::PartitionLayout::time(
+                    crate::iceberg::schema::PartitionTransform::Hour,
+                )],
+                default_spec_id: 0,
+                next_row_id: 0,
+                files: &files,
+                replaced: super::FileTotals::default(),
+                delete_files: &[],
+                history: &[],
+                metadata_log: &[],
+                previous_manifests: &[],
+                properties: &[],
+                sync_markers: sync,
+            });
+            match expected {
+                // hour の開始時刻 3600000 に整列したパスは受け付ける
+                None => {
+                    result.expect("ウィンドウの開始時刻に整列したパスは受け付けられる");
+                }
+                // 3600001 は hour のウィンドウの開始時刻ではないため拒否する
+                Some(reason) => {
+                    let error = result.expect_err("整列していないパスは拒否する");
+                    assert!(error.contains(reason), "実際のエラー: {error}");
+                }
+            }
+        }
     }
 
     /// 統計情報を持たないファイルでも、空の manifest を書ける。
@@ -2448,6 +2696,432 @@ mod deletion_snapshot_tests {
             )
         );
         assert!(!artifacts.delete_manifest.is_empty());
+    }
+
+    /// 削除ベクター 1 つを持つ delete スナップショットの入力。
+    ///
+    /// 参照するデータファイルは、呼び出し側が `files` に渡す。
+    fn delete_input<'a>(
+        schema: &'a crate::iceberg::schema::ResolvedSchema,
+        partitions: &'a [crate::iceberg::schema::PartitionLayout],
+        files: &'a [SnapshotFile<'a>],
+        delete_files: &'a [DeleteFileInput<'a>],
+    ) -> SnapshotInput<'a> {
+        SnapshotInput {
+            store_path: "opfs://ake",
+            table: "events",
+            table_uuid: "00000000-0000-4000-8000-000000000000",
+            snapshot_id: 2,
+            parent_snapshot_id: Some(1),
+            version: 2,
+            timestamp_ms: 1_700_000_000_002,
+            schema,
+            operation: Operation::Delete,
+            partitions,
+            default_spec_id: 0,
+            next_row_id: 0,
+            files,
+            replaced: super::FileTotals::default(),
+            delete_files,
+            history: &[],
+            metadata_log: &[],
+            previous_manifests: &[],
+            properties: &[],
+            sync_markers: [[0x33_u8; 16]; 2],
+        }
+    }
+
+    /// テストで使う、有効な削除ベクター。
+    fn delete_file<'a>(referenced_data_file: &'a str) -> DeleteFileInput<'a> {
+        DeleteFileInput {
+            relative_path: "tables/events/metadata/dv-1.puffin",
+            size_in_bytes: 64,
+            referenced_data_file,
+            content_offset: 4,
+            content_size_in_bytes: 32,
+            cardinality: 1,
+            partition_start_ms: 0,
+            origin: None,
+        }
+    }
+
+    /// 削除ベクターは、このスナップショットで生きているデータファイルだけを参照できる。
+    #[test]
+    fn build_snapshot_rejects_delete_vector_referencing_unknown_or_deleted_data_file() {
+        let schema = crate::iceberg::schema::test_schema(&fields());
+        let partitions = [
+            crate::iceberg::schema::PartitionLayout::time_with_source_id(
+                crate::iceberg::schema::PartitionTransform::Hour,
+                2,
+            ),
+        ];
+        let origin = Some(FileOrigin {
+            snapshot_id: 1,
+            sequence_number: 1,
+            first_row_id: Some(0),
+        });
+        let live_path = "tables/events/p/0/000000.parquet";
+        let deleted_path = "tables/events/p/0/000001.parquet";
+        // 生きているファイルだけを持つスナップショットで、存在しないファイルを参照する
+        let live_files = [file(live_path, 3, origin, false)];
+        let unknown = [delete_file("tables/events/p/0/000002.parquet")];
+        let error = build_snapshot(&delete_input(&schema, &partitions, &live_files, &unknown))
+            .expect_err("存在しないデータファイルを参照する削除ベクターは拒否する");
+        assert!(error.contains("unknown data file"), "実際のエラー: {error}");
+        // このスナップショットで削除されるファイルを参照する削除ベクターも拒否する
+        let files_with_deleted = [
+            file(live_path, 3, origin, false),
+            file(deleted_path, 2, origin, true),
+        ];
+        let referencing_deleted = [delete_file(deleted_path)];
+        let error = build_snapshot(&delete_input(
+            &schema,
+            &partitions,
+            &files_with_deleted,
+            &referencing_deleted,
+        ))
+        .expect_err("削除されたデータファイルを参照する削除ベクターは拒否する");
+        assert!(error.contains("deleted data file"), "実際のエラー: {error}");
+    }
+
+    /// 削除ベクターの Puffin 内の範囲は、負の値や Puffin のファイルサイズを超える値にできない。
+    #[test]
+    fn build_snapshot_rejects_delete_vector_with_invalid_content_range() {
+        let schema = crate::iceberg::schema::test_schema(&fields());
+        let partitions = [
+            crate::iceberg::schema::PartitionLayout::time_with_source_id(
+                crate::iceberg::schema::PartitionTransform::Hour,
+                2,
+            ),
+        ];
+        let origin = Some(FileOrigin {
+            snapshot_id: 1,
+            sequence_number: 1,
+            first_row_id: Some(0),
+        });
+        let live_path = "tables/events/p/0/000000.parquet";
+        let files = [file(live_path, 3, origin, false)];
+        for (delete_file, reason) in [
+            (
+                DeleteFileInput {
+                    content_offset: -1,
+                    ..delete_file(live_path)
+                },
+                "negative value",
+            ),
+            (
+                DeleteFileInput {
+                    content_size_in_bytes: -1,
+                    ..delete_file(live_path)
+                },
+                "negative value",
+            ),
+            (
+                DeleteFileInput {
+                    size_in_bytes: -1,
+                    ..delete_file(live_path)
+                },
+                "negative value",
+            ),
+            (
+                DeleteFileInput {
+                    content_offset: 60,
+                    content_size_in_bytes: 10,
+                    ..delete_file(live_path)
+                },
+                "exceeds the puffin file size",
+            ),
+            (
+                DeleteFileInput {
+                    content_offset: i64::MAX,
+                    content_size_in_bytes: 1,
+                    ..delete_file(live_path)
+                },
+                "overflows",
+            ),
+        ] {
+            let delete_files = [delete_file];
+            let error = build_snapshot(&delete_input(&schema, &partitions, &files, &delete_files))
+                .expect_err("不正な範囲の削除ベクターは拒否する");
+            assert!(
+                error.contains(reason),
+                "理由={reason}, 実際のエラー: {error}"
+            );
+        }
+    }
+
+    /// 削除ベクターの削除行数は、参照するデータファイルの行数を超えられない。
+    #[test]
+    fn build_snapshot_rejects_delete_vector_with_invalid_cardinality() {
+        let schema = crate::iceberg::schema::test_schema(&fields());
+        let partitions = [
+            crate::iceberg::schema::PartitionLayout::time_with_source_id(
+                crate::iceberg::schema::PartitionTransform::Hour,
+                2,
+            ),
+        ];
+        let origin = Some(FileOrigin {
+            snapshot_id: 1,
+            sequence_number: 1,
+            first_row_id: Some(0),
+        });
+        let live_path = "tables/events/p/0/000000.parquet";
+        let files = [file(live_path, 3, origin, false)];
+        // 負の行数は拒否する
+        let negative = [DeleteFileInput {
+            cardinality: -1,
+            ..delete_file(live_path)
+        }];
+        let error = build_snapshot(&delete_input(&schema, &partitions, &files, &negative))
+            .expect_err("負の削除行数は拒否する");
+        assert!(error.contains("negative value"), "実際のエラー: {error}");
+        // 参照先の行数 3 を超える 4 行は拒否する
+        let too_many = [DeleteFileInput {
+            cardinality: 4,
+            ..delete_file(live_path)
+        }];
+        let error = build_snapshot(&delete_input(&schema, &partitions, &files, &too_many))
+            .expect_err("参照先の行数を超える削除行数は拒否する");
+        assert!(error.contains("cardinality"), "実際のエラー: {error}");
+        // 参照先の行数と同じ 3 行は受け付ける
+        let boundary = [DeleteFileInput {
+            cardinality: 3,
+            ..delete_file(live_path)
+        }];
+        build_snapshot(&delete_input(&schema, &partitions, &files, &boundary))
+            .expect("参照先の行数と同じ削除行数は受け付けられる");
+    }
+
+    /// 削除ベクターの来歴は、削除ファイルの性質と現在の版に合わなければならない。
+    #[test]
+    fn build_snapshot_rejects_delete_vector_with_invalid_lineage() {
+        let schema = crate::iceberg::schema::test_schema(&fields());
+        let partitions = [
+            crate::iceberg::schema::PartitionLayout::time_with_source_id(
+                crate::iceberg::schema::PartitionTransform::Hour,
+                2,
+            ),
+        ];
+        let origin = Some(FileOrigin {
+            snapshot_id: 1,
+            sequence_number: 1,
+            first_row_id: Some(0),
+        });
+        let live_path = "tables/events/p/0/000000.parquet";
+        let files = [file(live_path, 3, origin, false)];
+        for (origin, reason) in [
+            (
+                Some(FileOrigin {
+                    snapshot_id: 0,
+                    sequence_number: 1,
+                    first_row_id: None,
+                }),
+                "snapshot id",
+            ),
+            (
+                Some(FileOrigin {
+                    snapshot_id: 1,
+                    sequence_number: 0,
+                    first_row_id: None,
+                }),
+                "sequence number",
+            ),
+            (
+                Some(FileOrigin {
+                    snapshot_id: 1,
+                    sequence_number: 3,
+                    first_row_id: None,
+                }),
+                "sequence number",
+            ),
+            (
+                Some(FileOrigin {
+                    snapshot_id: 1,
+                    sequence_number: 1,
+                    first_row_id: Some(0),
+                }),
+                "first row id",
+            ),
+        ] {
+            let delete_files = [DeleteFileInput {
+                origin,
+                ..delete_file(live_path)
+            }];
+            let error = build_snapshot(&delete_input(&schema, &partitions, &files, &delete_files))
+                .expect_err("不正な来歴の削除ベクターは拒否する");
+            assert!(
+                error.contains("lineage"),
+                "理由={reason}, 実際のエラー: {error}"
+            );
+        }
+    }
+
+    /// 現在の版を読み取り用に組み直す場合、その版で追加した削除ベクターの来歴は
+    /// `sequence_number == version` になる。新しい版を作る場合の `version` より大きい値とは
+    /// 区別し、現在の版の削除ベクターは受け付ける。
+    #[test]
+    fn build_snapshot_accepts_delete_vector_added_in_the_current_version() {
+        let schema = crate::iceberg::schema::test_schema(&fields());
+        let partitions = [
+            crate::iceberg::schema::PartitionLayout::time_with_source_id(
+                crate::iceberg::schema::PartitionTransform::Hour,
+                2,
+            ),
+        ];
+        let origin = Some(FileOrigin {
+            snapshot_id: 1,
+            sequence_number: 1,
+            first_row_id: Some(0),
+        });
+        let live_path = "tables/events/p/0/000000.parquet";
+        let files = [file(live_path, 3, origin, false)];
+        let delete_files = [DeleteFileInput {
+            origin: Some(FileOrigin {
+                snapshot_id: 2,
+                sequence_number: 2,
+                first_row_id: None,
+            }),
+            ..delete_file(live_path)
+        }];
+        build_snapshot(&delete_input(&schema, &partitions, &files, &delete_files))
+            .expect("現在の版の削除ベクターは再構築できる");
+    }
+
+    /// 削除ベクターのパーティションは、参照するデータファイルのパーティションと一致しなければならない。
+    #[test]
+    fn build_snapshot_rejects_delete_vector_with_mismatched_partition() {
+        let schema = crate::iceberg::schema::test_schema(&fields());
+        let partitions = [
+            crate::iceberg::schema::PartitionLayout::time_with_source_id(
+                crate::iceberg::schema::PartitionTransform::Hour,
+                2,
+            ),
+        ];
+        let origin = Some(FileOrigin {
+            snapshot_id: 1,
+            sequence_number: 1,
+            first_row_id: Some(0),
+        });
+        // 参照先のデータファイルは hour 1 のパーティションにある
+        let live_path = "tables/events/p/3600000/000000.parquet";
+        let files = [file(live_path, 3, origin, false)];
+        // 削除ベクターは hour 0 の開始時刻を記録しているため、参照先と一致しない
+        let mismatched = [DeleteFileInput {
+            partition_start_ms: 0,
+            ..delete_file(live_path)
+        }];
+        let error = build_snapshot(&delete_input(&schema, &partitions, &files, &mismatched))
+            .expect_err("参照先とパーティションが違う削除ベクターは拒否する");
+        assert!(error.contains("partition start"), "実際のエラー: {error}");
+        // 参照先と同じ開始時刻なら受け付ける
+        let matching = [DeleteFileInput {
+            partition_start_ms: 3_600_000,
+            ..delete_file(live_path)
+        }];
+        build_snapshot(&delete_input(&schema, &partitions, &files, &matching))
+            .expect("参照先と同じパーティションの削除ベクターは受け付けられる");
+    }
+
+    /// 複数フィールドの spec の削除ベクターは、開始時刻を持たないため開始時刻が 0 でも受け付ける。
+    #[test]
+    fn build_snapshot_accepts_delete_vector_of_a_composite_partition() {
+        let fields = [
+            Field::new("id", DataType::Int32),
+            Field::new("label", DataType::String),
+        ];
+        let schema = crate::iceberg::schema::test_schema(&fields);
+        let partitions = [crate::iceberg::schema::PartitionLayout::new(vec![
+            crate::iceberg::schema::PartitionField::time(
+                crate::iceberg::schema::PartitionTransform::Hour,
+            ),
+            crate::iceberg::schema::PartitionField::string_identity(2),
+        ])];
+        let origin = Some(FileOrigin {
+            snapshot_id: 1,
+            sequence_number: 1,
+            first_row_id: Some(0),
+        });
+        // hour 1 と文字列 "a" の複合パーティションにあるデータファイルを参照する
+        let live_path = "tables/events/p/t3600000.s_YQ/000000.parquet";
+        let files = [file(live_path, 3, origin, false)];
+        // 複数フィールドのパスは開始時刻を持たないため、開始時刻は 0 で記録される
+        let delete_files = [delete_file(live_path)];
+        build_snapshot(&delete_input(&schema, &partitions, &files, &delete_files))
+            .expect("複数フィールドの spec の削除ベクターも受け付けられる");
+    }
+
+    /// 古い記録のストアのルート付きの参照先も、相対パスに正規化して同じように扱う。
+    #[test]
+    fn build_snapshot_accepts_delete_vector_with_full_referenced_data_path() {
+        let schema = crate::iceberg::schema::test_schema(&fields());
+        let partitions = [
+            crate::iceberg::schema::PartitionLayout::time_with_source_id(
+                crate::iceberg::schema::PartitionTransform::Hour,
+                2,
+            ),
+        ];
+        let origin = Some(FileOrigin {
+            snapshot_id: 1,
+            sequence_number: 1,
+            first_row_id: Some(0),
+        });
+        let live_path = "tables/events/p/0/000000.parquet";
+        let files = [file(live_path, 3, origin, false)];
+        // ストアのルート付きの参照先を渡しても、生きているデータファイルに解決できる
+        let full_path = "opfs://ake/tables/events/p/0/000000.parquet";
+        let delete_files = [delete_file(full_path)];
+        let artifacts = build_snapshot(&delete_input(&schema, &partitions, &files, &delete_files))
+            .expect("ストアのルート付きの参照先を持つ削除ベクターも受け付けられる");
+        // 削除 manifest の referenced_data_file に、ストアのルートが二重に付かない
+        let expected = full_path.as_bytes();
+        assert!(
+            artifacts
+                .delete_manifest
+                .windows(expected.len())
+                .any(|window| window == expected),
+            "削除 manifest の参照先が正しくない"
+        );
+        let doubled = b"opfs://ake/opfs://ake/";
+        assert!(
+            !artifacts
+                .delete_manifest
+                .windows(doubled.len())
+                .any(|window| window == doubled),
+            "削除 manifest の参照先にストアのルートが二重に付いている"
+        );
+    }
+
+    /// 1 つのデータファイルを参照する削除ベクターは、パスの書き方によらず 1 つだけにする。
+    #[test]
+    fn build_snapshot_rejects_duplicate_delete_vectors_for_the_same_data_file() {
+        let schema = crate::iceberg::schema::test_schema(&fields());
+        let partitions = [
+            crate::iceberg::schema::PartitionLayout::time_with_source_id(
+                crate::iceberg::schema::PartitionTransform::Hour,
+                2,
+            ),
+        ];
+        let origin = Some(FileOrigin {
+            snapshot_id: 1,
+            sequence_number: 1,
+            first_row_id: Some(0),
+        });
+        let live_path = "tables/events/p/0/000000.parquet";
+        let files = [file(live_path, 3, origin, false)];
+        // 相対パスとストアのルート付きのパスは、同じデータファイルを指す
+        let delete_files = [
+            delete_file(live_path),
+            DeleteFileInput {
+                relative_path: "tables/events/metadata/dv-2.puffin",
+                ..delete_file("opfs://ake/tables/events/p/0/000000.parquet")
+            },
+        ];
+        let error = build_snapshot(&delete_input(&schema, &partitions, &files, &delete_files))
+            .expect_err("同じデータファイルを参照する削除ベクターは拒否する");
+        assert!(
+            error.contains("duplicate iceberg deletion vector"),
+            "実際のエラー: {error}"
+        );
     }
 
     /// identity transform のスナップショットは、partition spec と long の境界を持つ。
@@ -3427,7 +4101,12 @@ mod deletion_snapshot_tests {
             content_size_in_bytes: 30,
             cardinality: 1,
             partition_start_ms: 0,
-            origin,
+            // 削除ファイルは行 ID を持たないため、先頭行 ID は None にする
+            origin: Some(FileOrigin {
+                snapshot_id: 1,
+                sequence_number: 1,
+                first_row_id: None,
+            }),
         }];
         let artifacts = build_snapshot(&SnapshotInput {
             store_path: "opfs://ake",
@@ -3798,6 +4477,9 @@ mod deletion_snapshot_tests {
         let delete_manifest = super::PreviousManifestEntry {
             content: 1,
             partition_spec_id: 1,
+            // 削除 manifest は先頭行 ID を持たない。ここでは spec の検証を確かめたいため、
+            // 先頭行 ID を正しく None にしておく
+            first_row_id: None,
             ..super::PreviousManifestEntry::from(&first.manifest_entries[0])
         };
         let error = build_snapshot_with_ids(
@@ -3836,6 +4518,160 @@ mod deletion_snapshot_tests {
             error.contains("partition summaries"),
             "実際のエラー: {error}"
         );
+    }
+
+    /// 前の版から引き継ぐ manifest list のエントリーは、集計と来歴の値が正しくなければならない。
+    #[test]
+    fn build_snapshot_rejects_invalid_previous_manifest_entries() {
+        use crate::iceberg::schema::{PartitionLayout, PartitionTransform, test_schema};
+
+        let schema = test_schema(&fields());
+        let partitions = [PartitionLayout::time_with_source_id(
+            PartitionTransform::Hour,
+            2,
+        )];
+        let input = empty_snapshot(&schema, &partitions);
+        let first = build_snapshot_with_ids(&input, None, Some(&[1005])).expect("初版を作成できる");
+        let base = super::PreviousManifestEntry::from(&first.manifest_entries[0]);
+        let second = SnapshotInput {
+            snapshot_id: 101,
+            parent_snapshot_id: Some(100),
+            version: 2,
+            ..input
+        };
+        // 削除 manifest は先頭行 ID を持たない。ここでは不正な項目だけを変えたいため、
+        // 基準のエントリーから先頭行 ID を外した削除 manifest も用意する
+        let valid_delete = super::PreviousManifestEntry {
+            content: 1,
+            first_row_id: None,
+            ..base.clone()
+        };
+        build_snapshot_with_ids(
+            &SnapshotInput {
+                previous_manifests: &[valid_delete],
+                ..second
+            },
+            None,
+            Some(&[1005]),
+        )
+        .expect("先頭行 ID のない削除 manifest は引き継げる");
+        // 1 つずつ項目を壊し、集計と来歴の検証で拒否されることを確かめる
+        let invalid_entries = [
+            (
+                "previous manifest content",
+                super::PreviousManifestEntry {
+                    content: 2,
+                    ..base.clone()
+                },
+            ),
+            (
+                "previous manifest length",
+                super::PreviousManifestEntry {
+                    manifest_length: -1,
+                    ..base.clone()
+                },
+            ),
+            (
+                "previous manifest sequence number",
+                super::PreviousManifestEntry {
+                    sequence_number: 0,
+                    ..base.clone()
+                },
+            ),
+            (
+                "previous manifest snapshot id",
+                super::PreviousManifestEntry {
+                    added_snapshot_id: 0,
+                    ..base.clone()
+                },
+            ),
+            (
+                "previous manifest file counts",
+                super::PreviousManifestEntry {
+                    added_data_files: -1,
+                    ..base.clone()
+                },
+            ),
+            (
+                "previous manifest file counts",
+                super::PreviousManifestEntry {
+                    existing_data_files: -1,
+                    ..base.clone()
+                },
+            ),
+            (
+                "previous manifest file counts",
+                super::PreviousManifestEntry {
+                    deleted_data_files: -1,
+                    ..base.clone()
+                },
+            ),
+            (
+                "previous manifest row counts",
+                super::PreviousManifestEntry {
+                    added_rows: -1,
+                    ..base.clone()
+                },
+            ),
+            (
+                "previous manifest row counts",
+                super::PreviousManifestEntry {
+                    existing_rows: -1,
+                    ..base.clone()
+                },
+            ),
+            (
+                "previous manifest row counts",
+                super::PreviousManifestEntry {
+                    deleted_rows: -1,
+                    ..base.clone()
+                },
+            ),
+            (
+                "previous manifest min sequence number",
+                super::PreviousManifestEntry {
+                    min_sequence_number: -1,
+                    ..base.clone()
+                },
+            ),
+            (
+                "previous manifest min sequence number",
+                super::PreviousManifestEntry {
+                    min_sequence_number: 2,
+                    ..base.clone()
+                },
+            ),
+            (
+                "previous manifest first row id",
+                super::PreviousManifestEntry {
+                    first_row_id: Some(-1),
+                    ..base.clone()
+                },
+            ),
+            (
+                "delete manifest must not have a first row id",
+                super::PreviousManifestEntry {
+                    content: 1,
+                    first_row_id: Some(0),
+                    ..base.clone()
+                },
+            ),
+        ];
+        for (reason, invalid) in invalid_entries {
+            let error = build_snapshot_with_ids(
+                &SnapshotInput {
+                    previous_manifests: &[invalid],
+                    ..second
+                },
+                None,
+                Some(&[1005]),
+            )
+            .expect_err("不正な previous manifest は拒否する");
+            assert!(
+                error.contains(reason),
+                "理由={reason}, 実際のエラー: {error}"
+            );
+        }
     }
 
     /// 旧版は合成列に 1000000 を固定し、追加列はユーザー列だけの連番で採番していた。

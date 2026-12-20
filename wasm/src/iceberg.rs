@@ -225,18 +225,12 @@ impl IcebergArtifacts {
     }
 
     /// 残るファイルごとに、先頭の行 ID、追加時のスナップショット ID、sequence number を返す。
+    ///
+    /// 先頭の行 ID を持たない来歴が残っている場合は例外を投げる。`-1` などの代わりの値を
+    /// 返すと、呼び出し側が有効な行 ID と取り違えるためである。
     #[wasm_bindgen(js_name = takeFileOrigins)]
-    pub fn take_file_origins(&mut self) -> Vec<i64> {
-        mem::take(&mut self.0.origins)
-            .into_iter()
-            .flat_map(|origin| {
-                [
-                    origin.first_row_id.unwrap_or(-1),
-                    origin.snapshot_id,
-                    origin.sequence_number,
-                ]
-            })
-            .collect()
+    pub fn take_file_origins(&mut self) -> Result<Vec<i64>, JsError> {
+        flatten_origins(mem::take(&mut self.0.origins)).map_err(js_error)
     }
 }
 
@@ -245,6 +239,8 @@ impl IcebergArtifacts {
 /// `request` は境界用の JSON。ファイルのサイズ・行数・行 ID・カラム統計の 64 bit 整数は
 /// 10 進文字列で受ける。`sync` は manifest と manifest list に使う 32 バイトである。
 /// 不正な入力や Iceberg v3 以外のメタデータを受けたときは例外を投げる。
+/// 保守処理 (Delete、または fields のない Replace) で、既存ファイルに `firstRowId` が
+/// 無い場合も例外を投げる。既存の行の来歴を捏造しないためである。
 #[wasm_bindgen(js_name = icebergSnapshot)]
 pub fn iceberg_snapshot(request: &str, sync: &[u8]) -> Result<IcebergArtifacts, JsError> {
     encode_snapshot(request, sync)
@@ -540,30 +536,101 @@ struct FileInput {
     split_offsets: Vec<i64>,
 }
 
+/// 保守処理で古い記録の既存ファイルに補う、追加時の情報。
+///
+/// 直前の版から決められるのはスナップショット ID と sequence number だけである。
+/// 先頭の行 ID は直前の版からは決められないため、ここでは補わない。
+#[derive(Debug, Clone, Copy)]
+struct FallbackOrigin {
+    snapshot_id: i64,
+    sequence_number: i64,
+}
+
 impl FileInput {
-    fn parse(input: JsonValue<'_, '_>, fallback: Option<FileOrigin>) -> Result<Self, String> {
-        let snapshot_id = optional(input, "addedSnapshotId").map_err(text_error)?;
-        let sequence_number = optional(input, "dataSequenceNumber").map_err(text_error)?;
+    /// ファイル 1 つ分の入力を読む。
+    ///
+    /// `maintenance` は、既存ファイルの manifest だけを書き直す保守処理 (Delete、または
+    /// fields のない Replace) であるかどうか。保守処理では、古い記録の既存ファイルに
+    /// `fallback` から追加時のスナップショット ID と sequence number を補う。先頭の行 ID は
+    /// 補わない。既存の行の来歴を捏造しないよう、保守処理で既存ファイルに先頭の行 ID が
+    /// 無い場合はエラーにする。
+    fn parse(
+        input: JsonValue<'_, '_>,
+        fallback: Option<FallbackOrigin>,
+        maintenance: bool,
+    ) -> Result<Self, String> {
+        let relative_path: String = get(input, "relativePath").map_err(text_error)?;
+        let deleted: bool = optional(input, "deleted")
+            .map_err(text_error)?
+            .unwrap_or(false);
+        let rewritten: bool = optional(input, "rewritten")
+            .map_err(text_error)?
+            .unwrap_or(false);
+        let added_snapshot_id: Option<i64> =
+            optional(input, "addedSnapshotId").map_err(text_error)?;
+        let data_sequence_number: Option<i64> =
+            optional(input, "dataSequenceNumber").map_err(text_error)?;
         let first_row_id = optional_long(input, "firstRowId")?;
-        let origin = snapshot_id
-            .or(fallback.map(|file| file.snapshot_id))
-            .zip(sequence_number.or(fallback.map(|file| file.sequence_number)))
-            .map(|(snapshot_id, sequence_number)| FileOrigin {
+        // 先頭の行 ID は 0 以上である。負の値をそのまま渡すと、有効な行 ID と取り違える
+        if first_row_id.is_some_and(|id| id < 0) {
+            return Err(format!(
+                "invalid iceberg first row id: path={relative_path}"
+            ));
+        }
+        // 追加時の情報は両方揃っているか、両方無いかのどちらかでなければならない。
+        // 片方だけから来歴を作ると、スナップショット ID と sequence number の対応が崩れる
+        let explicit = match (added_snapshot_id, data_sequence_number) {
+            (Some(snapshot_id), Some(sequence_number)) => Some((snapshot_id, sequence_number)),
+            (None, None) => None,
+            _ => {
+                return Err(format!(
+                    "incomplete iceberg file lineage: path={relative_path}"
+                ));
+            }
+        };
+        let origin = match (explicit, fallback) {
+            (Some((snapshot_id, sequence_number)), _) => Some(FileOrigin {
                 snapshot_id,
                 sequence_number,
                 first_row_id,
-            });
+            }),
+            (None, Some(fallback)) => {
+                // fallback は古い記録の既存ファイルにだけ使う。書き直したファイルは
+                // この版で作った新しいファイルであり、前の版の来歴を継承してはならない
+                if rewritten {
+                    return Err(format!(
+                        "rewritten iceberg data file cannot use fallback lineage: path={relative_path}"
+                    ));
+                }
+                Some(FileOrigin {
+                    snapshot_id: fallback.snapshot_id,
+                    sequence_number: fallback.sequence_number,
+                    first_row_id,
+                })
+            }
+            (None, None) => None,
+        };
+        // 保守処理で既存ファイルに先頭の行 ID が無い場合、新しい行 ID を割り当てると
+        // 既存の行の来歴が変わる。呼び出し側が来歴を渡すまで受け付けない
+        if maintenance && origin.is_some() && first_row_id.is_none() {
+            return Err(format!(
+                "existing iceberg data file has no first row id: path={relative_path}"
+            ));
+        }
+        // 来歴を持たないファイルに先頭の行 ID だけを渡しても、その値をどの行に
+        // 対応させるか決められない。来歴全体を渡すよう求める
+        if origin.is_none() && first_row_id.is_some() {
+            return Err(format!(
+                "iceberg data file has a first row id without lineage: path={relative_path}"
+            ));
+        }
         Ok(Self {
-            relative_path: get(input, "relativePath").map_err(text_error)?,
+            relative_path,
             size_in_bytes: long(input, "sizeInBytes")?,
             record_count: long(input, "recordCount")?,
             origin,
-            deleted: optional(input, "deleted")
-                .map_err(text_error)?
-                .unwrap_or(false),
-            rewritten: optional(input, "rewritten")
-                .map_err(text_error)?
-                .unwrap_or(false),
+            deleted,
+            rewritten,
             statistics: input
                 .to_member("statistics")
                 .map_err(text_error)?
@@ -595,6 +662,25 @@ impl FileInput {
             },
         }
     }
+}
+
+/// 残るファイルの来歴を、ファイルごとに `[先頭の行 ID, スナップショット ID, sequence number]`
+/// の並びへ直す。
+///
+/// 先頭の行 ID を持たない来歴は、呼び出し側へ返す値を決められないためエラーにする。
+/// `-1` などの代わりの値を入れると、呼び出し側が有効な行 ID と取り違える。
+fn flatten_origins(origins: Vec<FileOrigin>) -> Result<Vec<i64>, String> {
+    let mut values = Vec::new();
+    for origin in origins {
+        let first_row_id = origin.first_row_id.ok_or_else(|| {
+            format!(
+                "iceberg file origin has no first row id: snapshot-id={}, sequence-number={}",
+                origin.snapshot_id, origin.sequence_number
+            )
+        })?;
+        values.extend([first_row_id, origin.snapshot_id, origin.sequence_number]);
+    }
+    Ok(values)
 }
 
 fn encode_snapshot(request: &str, sync: &[u8]) -> Result<SnapshotArtifacts, String> {
@@ -693,22 +779,23 @@ fn encode_snapshot(request: &str, sync: &[u8]) -> Result<SnapshotArtifacts, Stri
         .map(PreviousManifestEntry::from)
         .collect();
     let parent_snapshot_id = previous.as_ref().map(|previous| previous.snapshot_id);
+    // データの期限切れと履歴だけの更新は、スキーマを変更せずに manifest を作り直す。
+    // 通常の replace は fields を持つので、既存カラムの ID と定義が変わらないことを検証する。
+    let maintenance = operation == Operation::Delete
+        || (operation == Operation::Replace
+            && input
+                .to_member("fields")
+                .map_err(text_error)?
+                .optional()
+                .is_none());
     let (previous_schema, table_uuid, next_row_id, fallback) = if let Some(previous) = previous {
         timestamp_ms = timestamp_ms.max(previous.timestamp_ms);
-        // データの期限切れと履歴だけの更新は、スキーマを変更せずに manifest を作り直す。
-        // 通常の replace は fields を持つので、既存カラムの ID と定義が変わらないことを検証する。
-        let maintenance = operation == Operation::Delete
-            || (operation == Operation::Replace
-                && input
-                    .to_member("fields")
-                    .map_err(text_error)?
-                    .optional()
-                    .is_none());
+        // 保守処理では、古い記録の既存ファイルに追加時のスナップショット ID と
+        // sequence number を補う。先頭の行 ID は補わない
         let fallback = if maintenance {
-            Some(FileOrigin {
+            Some(FallbackOrigin {
                 snapshot_id: previous.snapshot_id,
                 sequence_number: version.checked_sub(1).ok_or("invalid iceberg version")?,
-                first_row_id: None,
             })
         } else {
             None
@@ -742,7 +829,7 @@ fn encode_snapshot(request: &str, sync: &[u8]) -> Result<SnapshotArtifacts, Stri
     let files: Vec<FileInput> = get::<Vec<JsonValue<'_, '_>>>(input, "files")
         .map_err(text_error)?
         .into_iter()
-        .map(|file| FileInput::parse(file, fallback))
+        .map(|file| FileInput::parse(file, fallback, maintenance))
         .collect::<Result<_, _>>()?;
     let files: Vec<_> = files.iter().map(FileInput::as_snapshot_file).collect();
     let mut history = Vec::new();
@@ -927,8 +1014,129 @@ fn partition_field_of(
 
 #[cfg(test)]
 mod tests {
-    use super::{Operation, snapshot_schema};
+    use super::{FallbackOrigin, FileInput, Operation, flatten_origins, snapshot_schema};
+    use ake::iceberg::FileOrigin;
     use nojson::RawJson;
+
+    /// 保守処理で読む既存ファイルの JSON に、来歴などの項目を足して読む。
+    fn parse_existing_file(
+        extra: &str,
+        fallback: Option<FallbackOrigin>,
+        maintenance: bool,
+    ) -> Result<FileInput, String> {
+        let text = format!(
+            r#"{{"relativePath":"tables/events/p/0/000000.parquet","sizeInBytes":"10","recordCount":"2"{extra}}}"#
+        );
+        let json = RawJson::parse(&text).expect("テストの JSON は正しい");
+        FileInput::parse(json.value(), fallback, maintenance)
+    }
+
+    /// 保守処理で先頭の行 ID の無い既存ファイルを受け入れると、assign_row_ids が新しい
+    /// 行 ID を割り当て、既存の行の来歴を捏造する。古い記録のファイルはエラーにする。
+    #[test]
+    fn maintenance_requires_first_row_id_for_existing_files() {
+        let fallback = FallbackOrigin {
+            snapshot_id: 100,
+            sequence_number: 5,
+        };
+        // 古い記録のように来歴が全く無いファイルは、fallback だけでは受け入れない
+        let error = parse_existing_file("", Some(fallback), true)
+            .expect_err("先頭の行 ID の無い既存ファイルを受け入れた");
+        assert!(
+            error.contains("first row id"),
+            "エラーが先頭の行 ID の欠落を説明していない: {error}"
+        );
+        // 追加時の情報だけがあって先頭の行 ID が無いファイルも受け入れない
+        let error = parse_existing_file(
+            r#","addedSnapshotId":100,"dataSequenceNumber":5"#,
+            None,
+            true,
+        )
+        .expect_err("先頭の行 ID の無い既存ファイルを受け入れた");
+        assert!(
+            error.contains("first row id"),
+            "エラーが先頭の行 ID の欠落を説明していない: {error}"
+        );
+        // 先頭の行 ID があれば、追加時の情報を fallback から補って既存ファイルとして扱う
+        let file = parse_existing_file(r#","firstRowId":"10""#, Some(fallback), true)
+            .expect("先頭の行 ID があれば古い記録でも保守処理で読める");
+        let origin = file.origin.expect("既存ファイルの来歴がある");
+        assert_eq!(origin.snapshot_id, 100);
+        assert_eq!(origin.sequence_number, 5);
+        assert_eq!(origin.first_row_id, Some(10));
+    }
+
+    /// fallback は古い既存ファイルにだけ使う。書き直したファイルは新しい出力であり、
+    /// 前の版の来歴を継承してはならない。
+    #[test]
+    fn fallback_lineage_rejects_rewritten_files() {
+        let fallback = FallbackOrigin {
+            snapshot_id: 100,
+            sequence_number: 5,
+        };
+        let error = parse_existing_file(
+            r#","firstRowId":"10","rewritten":true"#,
+            Some(fallback),
+            true,
+        )
+        .expect_err("書き直したファイルに fallback の来歴を使った");
+        assert!(
+            error.contains("fallback"),
+            "エラーが fallback を使えない理由を説明していない: {error}"
+        );
+    }
+
+    /// 追加時の情報の片方だけや、負の先頭の行 ID、来歴の無い先頭の行 ID は受け付けない。
+    #[test]
+    fn file_lineage_rejects_incomplete_and_invalid_values() {
+        for (extra, expected) in [
+            (
+                r#","addedSnapshotId":100"#,
+                "incomplete iceberg file lineage",
+            ),
+            (
+                r#","dataSequenceNumber":5"#,
+                "incomplete iceberg file lineage",
+            ),
+            (
+                r#","addedSnapshotId":100,"dataSequenceNumber":5,"firstRowId":"-1""#,
+                "invalid iceberg first row id",
+            ),
+            (r#","firstRowId":"10""#, "first row id without lineage"),
+        ] {
+            let error =
+                parse_existing_file(extra, None, false).expect_err("不正な来歴を受け入れた");
+            assert!(
+                error.contains(expected),
+                "エラーの内容が期待と違う: expected={expected}, actual={error}"
+            );
+        }
+    }
+
+    /// 先頭の行 ID の無い来歴は、`-1` などの代わりの値で返さずにエラーにする。
+    #[test]
+    fn flatten_origins_rejects_missing_first_row_id() {
+        let error = flatten_origins(vec![FileOrigin {
+            snapshot_id: 100,
+            sequence_number: 5,
+            first_row_id: None,
+        }])
+        .expect_err("先頭の行 ID の無い来歴を返した");
+        assert!(
+            error.contains("first row id"),
+            "エラーが先頭の行 ID の欠落を説明していない: {error}"
+        );
+        // 先頭の行 ID がある場合は、ファイルごとに 3 つの値を並べて返す
+        assert_eq!(
+            flatten_origins(vec![FileOrigin {
+                snapshot_id: 100,
+                sequence_number: 5,
+                first_row_id: Some(10),
+            }])
+            .expect("先頭の行 ID がある"),
+            vec![10, 100, 5]
+        );
+    }
 
     /// 登録済みの ID を Wasm で採番し直すと、Parquet と metadata の対応が壊れる。
     /// 直前の版から ID を補える場合も、カラム単位の ID の省略は受け付けない。

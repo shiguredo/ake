@@ -34,9 +34,14 @@ pub struct SnapshotHistoryEntry {
     /// manifest list の場所。
     pub manifest_list_path: String,
     /// このスナップショットの先頭の row ID。
-    pub first_row_id: i64,
+    ///
+    /// 行リネージを導入する前のスナップショットでは `None` である。次の版の metadata に
+    /// 書き戻すときも、未割り当てのまま null を書く。
+    pub first_row_id: Option<i64>,
     /// このスナップショットで割り当てた row ID の数の上限。
-    pub added_rows: i64,
+    ///
+    /// 行リネージを導入する前のスナップショットでは `None` である。
+    pub added_rows: Option<i64>,
     /// スナップショットの summary。値はすべて文字列である。
     pub summary: BTreeMap<String, String>,
     /// このスナップショットが使ったスキーマの ID。
@@ -577,9 +582,8 @@ pub fn read_history(
     let parent_snapshot_id = nullable_i64(snapshot, "parent-snapshot-id", "iceberg snapshot")?;
     let sequence_number: i64 = required(snapshot, "sequence-number", "iceberg snapshot")?;
     let timestamp_ms: i64 = required(snapshot, "timestamp-ms", "iceberg snapshot")?;
-    let first_row_id =
-        nullable_i64(snapshot, "first-row-id", "iceberg snapshot")?.unwrap_or_default();
-    let added_rows = nullable_i64(snapshot, "added-rows", "iceberg snapshot")?.unwrap_or_default();
+    let first_row_id = nullable_i64(snapshot, "first-row-id", "iceberg snapshot")?;
+    let added_rows = nullable_i64(snapshot, "added-rows", "iceberg snapshot")?;
     let summary = string_map(snapshot, "summary", "iceberg snapshot")?;
     let schema_id: i64 = required(snapshot, "schema-id", "iceberg snapshot")?;
     let schema = read_schema(root, schema_id)?;
@@ -688,8 +692,8 @@ mod tests {
             sequence_number: id,
             timestamp_ms: 1_700_000_000_000 + id,
             manifest_list_path: format!("opfs://ake/tables/events/metadata/snap-{id}.avro"),
-            first_row_id: id * 10,
-            added_rows: 1,
+            first_row_id: Some(id * 10),
+            added_rows: Some(1),
             summary,
             schema_id: 0,
             schema: crate::iceberg::schema::test_schema(&[
@@ -994,7 +998,7 @@ mod tests {
         assert_eq!(snapshot.schema, previous.schema);
         // 履歴の parent-snapshot-id も読み直せる
         assert_eq!(snapshot.parent_snapshot_id, Some(2));
-        assert_eq!(snapshot.first_row_id, 30);
+        assert_eq!(snapshot.first_row_id, Some(30));
         assert_eq!(metadata_log.timestamp_ms, 1_700_000_000_099);
     }
 
@@ -1058,15 +1062,15 @@ mod tests {
         assert_eq!(previous.next_row_id, 9_007_199_254_740_993);
     }
 
-    /// 履歴の row ID が null や欠落でも 0 として読み、summary は文字列だけを残す。
+    /// 履歴の row ID が null や欠落でも、未割り当てのまま読み、summary は文字列だけを残す。
     #[test]
-    fn read_history_tolerates_missing_row_ids_and_non_string_summary_values() {
+    fn read_history_preserves_missing_row_ids_and_non_string_summary_values() {
         let text = r#"{"format-version":3,"last-updated-ms":5,"schemas":[{"type":"struct","schema-id":0,"fields":[{"id":1,"name":"id","required":true,"type":"long"},{"id":1000000,"name":"_ake_partition_start","required":false,"type":"timestamptz"}]}],"snapshots":[{"sequence-number":2,"snapshot-id":10,"timestamp-ms":3,"first-row-id":null,"added-rows":null,"manifest-list":"opfs://ake/x.avro","summary":{"operation":"append","ignored":7,"missing":null},"schema-id":0}]}"#;
         let (snapshot, metadata_log) =
             read_history(text, "opfs://ake/x.avro", "opfs://ake/v1.metadata.json")
                 .expect("欠落した値があっても読める");
-        assert_eq!(snapshot.first_row_id, 0);
-        assert_eq!(snapshot.added_rows, 0);
+        assert_eq!(snapshot.first_row_id, None);
+        assert_eq!(snapshot.added_rows, None);
         assert_eq!(snapshot.summary.len(), 1);
         assert_eq!(
             snapshot.summary.get("operation").map(String::as_str),

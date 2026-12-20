@@ -42,6 +42,7 @@ import type {
   WorkerResponse,
 } from "./messages.ts";
 import { isSamePartitionDefinition } from "./partition.ts";
+import type { PartitionHistory } from "./partition.ts";
 import type { RetentionOptions } from "./retention.ts";
 import {
   compatibleFieldIds,
@@ -68,6 +69,10 @@ interface ScalarTableRegistration {
   readonly extensionDefaults?: ColumnDefaults;
   /** パーティションの指定 (現在の spec) */
   readonly partition?: readonly PartitionDefinition[];
+  /** パーティションの指定の履歴。spec ID の昇順に並び、添字が spec ID である */
+  readonly partitions: readonly (readonly PartitionDefinition[])[];
+  /** 新しい書き込みに使う spec の ID */
+  readonly defaultSpecId: number;
 }
 
 /** ワーカーが登録した、JSON テーブルの定義 */
@@ -126,6 +131,8 @@ interface OpenStore {
   readonly clients: Map<MessagePort, Set<Promise<void>>>;
   /** 作成済みのテーブルの定義 (キーは名前、値は定義を文字列にしたもの) */
   readonly tables: Map<string, TableRegistration>;
+  /** 手動のコンパクションと書き換えを 1 つずつ実行するための待ち行列 */
+  compactionQueue: Promise<void>;
   /** ワーカーがこのストアを閉じたかどうか */
   closed: boolean;
 }
@@ -311,6 +318,7 @@ async function start(
     timer,
     clients,
     tables: new Map(),
+    compactionQueue: Promise.resolve(),
     closed: false,
   };
 }
@@ -490,25 +498,93 @@ function openStore(port: MessagePort): OpenStore {
 const DEFAULT_PARTITION: readonly PartitionDefinition[] = [{ transform: "hour" }];
 
 /**
- * 登録済みのスカラーカラムのテーブルと、登録しようとしている partition spec が
+ * 登録済みのスカラーカラムのテーブルと、登録しようとしている partition spec の履歴が
  * 同じであることを確かめる
  *
- * スキーマの不一致とは区別できるよう、専用のエラーにする。スキーマの不一致と partition
- * spec の不一致が同時にある場合は、呼び出し側がスキーマの不一致を先に判定する。この
- * 関数は、スキーマの不一致が無いことを確かめた後で呼ばれる。スキーマが同じで定義だけが
- * 違う場合も、この関数で partition spec の不一致として拒否する。
+ * 現在の spec だけでなく、spec の履歴全体と現在の spec ID を照合する。現在の spec が
+ * 同じでも履歴が違うテーブルは、古いデータの spec ID を説明できないため、別の定義として
+ * 拒否する。スキーマの不一致とは区別できるよう、専用のエラーにする。スキーマの不一致と
+ * partition spec の不一致が同時にある場合は、呼び出し側がスキーマの不一致を先に判定する。
+ * この関数は、スキーマの不一致が無いことを確かめた後で呼ばれる。
  *
  * JSON テーブルは partition spec を変更できず、登録し直すときも spec が同じであること
  * だけを確かめるため、この関数は使わない。
  */
-function ensureSamePartition(
+function ensureSamePartitionHistory(
   existing: ScalarTableRegistration,
-  partition: readonly PartitionDefinition[],
+  partitions: readonly (readonly PartitionDefinition[])[],
+  defaultSpecId: number,
   name: string,
 ): void {
-  if (!isSamePartitionDefinition(existing.partition ?? DEFAULT_PARTITION, partition)) {
+  if (
+    existing.defaultSpecId !== defaultSpecId ||
+    existing.partitions.length !== partitions.length
+  ) {
     throw partitionSpecMismatch(name);
   }
+  for (const [index, existingSpec] of existing.partitions.entries()) {
+    const requestedSpec = partitions[index];
+    if (requestedSpec === undefined || !isSamePartitionDefinition(existingSpec, requestedSpec)) {
+      throw partitionSpecMismatch(name);
+    }
+  }
+}
+
+/**
+ * 登録済みの履歴が、依頼の履歴の先頭と一致することを確かめる
+ *
+ * カタログの履歴が別のタブによって末尾へ伸びた場合、既存の履歴は依頼の履歴の先頭と
+ * 一致し、現在の spec も変わらない。この場合は同じテーブルとして再利用し、登録の履歴
+ * だけを新しいものへ更新する。既存の spec が変わった場合や履歴が縮んだ場合は拒否する。
+ * エンジンの履歴はここでは変えない。現在の spec を変えずに履歴だけを足す操作を
+ * エンジンは持たないため、履歴がずれた状態で spec を変えようとしたときは、上位の
+ * ストアがエンジンの履歴との不一致として拒否する。
+ */
+function ensurePartitionHistoryExtends(
+  existing: ScalarTableRegistration,
+  partitions: readonly (readonly PartitionDefinition[])[],
+  defaultSpecId: number,
+  name: string,
+): void {
+  if (existing.defaultSpecId !== defaultSpecId || existing.partitions.length > partitions.length) {
+    throw partitionSpecMismatch(name);
+  }
+  for (const [index, existingSpec] of existing.partitions.entries()) {
+    const requestedSpec = partitions[index];
+    if (requestedSpec === undefined || !isSamePartitionDefinition(existingSpec, requestedSpec)) {
+      throw partitionSpecMismatch(name);
+    }
+  }
+}
+
+/**
+ * 登録の依頼から partition spec の履歴を組み立てる
+ *
+ * 履歴が省略された場合は、現在の spec だけの履歴として扱う。JSON テーブルは履歴を
+ * 持たないため、現在の spec だけの履歴にする。現在の spec ID が履歴の範囲にあり、
+ * 履歴の現在の spec が依頼の partition と一致することを確かめる。一致しない依頼で
+ * エンジンの履歴を作ると、metadata.json の default-spec-id と食い違うためである。
+ */
+function requestedPartitionHistory(
+  request: CreateTableRequest | CreateJsonTableRequest,
+  partition: readonly PartitionDefinition[],
+): PartitionHistory {
+  if (request.type === "createJsonTable") {
+    return { specs: [partition], currentSpecId: 0 };
+  }
+  const specs = request.partitions ?? [partition];
+  const currentSpecId = request.defaultSpecId ?? specs.length - 1;
+  const current = specs[currentSpecId];
+  if (
+    !Number.isSafeInteger(currentSpecId) ||
+    current === undefined ||
+    !isSamePartitionDefinition(current, partition)
+  ) {
+    throw new RangeError(
+      `invalid partition spec history: table=${request.name}, defaultSpecId=${String(request.defaultSpecId)}, specs=${specs.length}`,
+    );
+  }
+  return { specs, currentSpecId };
 }
 
 /** 登録済みのテーブルと、受け取った partition spec が違うことを伝えるエラーを作る */
@@ -553,6 +629,8 @@ function createTable(
   const schemaDefinition = tableSchemaDefinitionOf(request);
   // 省略は既定の時間 transform を明示したのと同じ扱いにする
   const partition = request.partition ?? DEFAULT_PARTITION;
+  // 履歴の照合には、現在の spec だけでなく履歴全体と現在の spec ID を使う
+  const history = requestedPartitionHistory(request, partition);
   const existing = current.tables.get(request.name);
   const { fieldIds } = request;
   if (existing !== undefined) {
@@ -567,41 +645,56 @@ function createTable(
     ) {
       throw schemaMismatch(request.name);
     }
-    if (existing.definition === definition) {
-      return false;
-    }
-    // スキーマが同じか、末尾へのカラム追加であることを先に確かめる。スキーマの
-    // 不一致は partition spec の不一致より先に返す
-    const schemaChanged = existing.schemaDefinition !== schemaDefinition;
     switch (request.type) {
       case "createTable": {
-        // 同じ名前を別の種別のテーブルとして登録しようとしている場合は区別する
+        // 同じ名前を別の種別のテーブルとして登録しようとしている場合は区別する。
+        // 冒頭の種別の照合でも拒否しているが、登録の型を絞り込むためここでも確かめる
         if (existing.type !== "createTable") {
           throw tableKindMismatch(request.name);
         }
-        if (schemaChanged) {
-          // 末尾へのカラム追加でないスキーマは、エンジンを変更せずに拒否する
-          if (!fieldsExtend(existing.fields, request.fields)) {
-            throw schemaMismatch(request.name);
-          }
-          // 追加するカラムは、それ以前の行を既定値で埋めなければならない。partition
-          // spec の不一致より先に、共有しているエンジンを広げる前に確かめ、足りなければ
-          // エンジンを変更せずに拒否する。このタブが低レベル API で登録済みの場合は同じ
-          // 検証を通っているが、別のタブが登録したエンジンを初回登録で広げる場合も
-          // ここで確かめる
-          const missing = missingDefaultsOf(
-            existing.fields,
-            request.fields,
-            (column) => request.defaults !== undefined && hasDefaultValue(request.defaults, column),
+        if (existing.schemaDefinition === schemaDefinition) {
+          // スキーマが同じ場合は、partition spec の履歴が同じか、既存の履歴が依頼の
+          // 履歴の先頭と一致するときだけ同じ定義とみなす。現在の spec が同じで、別の
+          // タブが履歴の末尾へ spec を足した場合は、登録の履歴を更新して再利用する
+          ensurePartitionHistoryExtends(
+            existing,
+            history.specs,
+            history.currentSpecId,
+            request.name,
           );
-          if (missing.length > 0) {
-            throw schemaMismatch(request.name, missing);
+          if (existing.definition !== definition) {
+            // 履歴が先頭で一致していても現在の spec の定義が違う場合は、別の定義である
+            throw partitionSpecMismatch(request.name);
           }
+          current.tables.set(request.name, {
+            ...existing,
+            partition,
+            partitions: history.specs,
+            defaultSpecId: history.currentSpecId,
+          });
+          return false;
         }
-        // スキーマの不一致が無いので、partition spec を照合する。スキーマが同じ場合は、
-        // 定義が違う以上 partition spec が違うため、ここで必ず拒否される
-        ensureSamePartition(existing, partition, request.name);
-        // ここへ来るのは、末尾へのカラム追加で partition spec が同じ場合だけである
+        // 末尾へのカラム追加でないスキーマは、エンジンを変更せずに拒否する
+        if (!fieldsExtend(existing.fields, request.fields)) {
+          throw schemaMismatch(request.name);
+        }
+        // 追加するカラムは、それ以前の行を既定値で埋めなければならない。partition
+        // spec の履歴の不一致より先に、共有しているエンジンを広げる前に確かめ、足りなければ
+        // エンジンを変更せずに拒否する。このタブが低レベル API で登録済みの場合は同じ
+        // 検証を通っているが、別のタブが登録したエンジンを初回登録で広げる場合も
+        // ここで確かめる
+        const missing = missingDefaultsOf(
+          existing.fields,
+          request.fields,
+          (column) => request.defaults !== undefined && hasDefaultValue(request.defaults, column),
+        );
+        if (missing.length > 0) {
+          throw schemaMismatch(request.name, missing);
+        }
+        // スキーマの不一致が無いので、partition spec の履歴を照合する。履歴が違えば
+        // エンジンのスキーマも広げずに拒否する
+        ensureSamePartitionHistory(existing, history.specs, history.currentSpecId, request.name);
+        // ここへ来るのは、末尾へのカラム追加で partition spec の履歴が同じ場合だけである
         current.runner.alterTable(
           request.name,
           fieldIds === undefined ? request.fields : registrationFieldsOf(request.fields, fieldIds),
@@ -618,17 +711,21 @@ function createTable(
             request.defaults ?? {},
           ),
           partition,
+          partitions: history.specs,
+          defaultSpecId: history.currentSpecId,
         });
         return true;
       }
       case "createJsonTable": {
+        if (existing.definition === definition) {
+          return false;
+        }
         // JSON テーブルはスキーマを広げられない。カラム定義か Shredding の構成が違えば
         // スキーマの不一致であり、partition spec の不一致より先に判定する
-        if (schemaChanged) {
+        if (existing.schemaDefinition !== schemaDefinition) {
           throw schemaMismatch(request.name);
         }
-        // スキーマが同じで定義が違う場合は partition spec だけが違う。定義が同じ場合は
-        // 冒頭で返しているため、ここでは必ず partition spec の不一致になる
+        // スキーマが同じで定義が違う場合は partition spec だけが違う
         throw partitionSpecMismatch(request.name);
       }
     }
@@ -636,18 +733,16 @@ function createTable(
   if (request.type === "createTable") {
     // カタログに記録した spec の履歴があれば、それを使ってエンジンのテーブルを作る。
     // 省略した場合は、現在の spec だけの履歴になる
-    const { partitions } = request;
     const fields =
       fieldIds === undefined ? request.fields : registrationFieldsOf(request.fields, fieldIds);
-    if (partitions === undefined) {
+    if (request.partitions === undefined) {
       current.runner.createTable(request.name, fields, partition, fieldIds?.partitionColumnId);
     } else {
-      const defaultSpecId = request.defaultSpecId ?? partitions.length - 1;
       current.runner.createTableWithHistory(
         request.name,
         fields,
-        partitions,
-        defaultSpecId,
+        request.partitions,
+        history.currentSpecId,
         fieldIds?.partitionColumnId,
       );
     }
@@ -657,6 +752,8 @@ function createTable(
       schemaDefinition,
       fields: request.fields,
       partition,
+      partitions: history.specs,
+      defaultSpecId: history.currentSpecId,
     });
   } else {
     current.runner.createJsonTable(
@@ -691,9 +788,16 @@ function alterPartition(current: OpenStore, request: AlterPartitionRequest): num
   }
   const specId = current.runner.alterPartition(request.name, request.partition);
   if (existing.type === "createTable") {
-    // 現在の spec が変わったため、テーブルの定義も作り直す。spec の履歴はエンジンが持つ
-    // ため、ここでは現在の spec だけを記録する。履歴をここでも積むと、履歴に同じ spec が
-    // ある場合の切り替えと、まだ公開していない変更の扱いが二重になる
+    // 現在の spec と履歴が変わったため、テーブルの定義も作り直す。spec の切り替えと
+    // 追加の規則はエンジンが持つため、確定した履歴をそのまま登録へ取り込む。履歴を
+    // ここで作り直すと、履歴に同じ spec がある場合の切り替えと、まだ公開していない
+    // 変更の扱いが二重になる
+    const history = current.runner.partitionSpecs(request.name);
+    if (history.currentSpecId !== specId) {
+      throw new Error(
+        `partition spec history changed unexpectedly: table=${request.name}, expected=${specId}, actual=${history.currentSpecId}`,
+      );
+    }
     current.tables.set(request.name, {
       ...existing,
       definition: tableDefinitionOf({
@@ -703,9 +807,37 @@ function alterPartition(current: OpenStore, request: AlterPartitionRequest): num
         partition: request.partition,
       }),
       partition: request.partition,
+      partitions: history.specs,
+      defaultSpecId: history.currentSpecId,
     });
   }
   return specId;
+}
+
+/**
+ * 手動のコンパクションと書き換えを、依頼された順に 1 つずつ実行する
+ *
+ * エンジンは進行中のコンパクションの完了を待つ処理を共有するため、別の依頼が進行中に
+ * 来ると、その依頼の結果を自分の結果として受け取ることがある。共有しているワーカーでは
+ * 別のタブからも依頼が来るため、ワーカーで直列化し、それぞれの依頼が自分の結果だけを
+ * 受け取るようにする。
+ */
+async function serializeCompaction<Result>(
+  current: OpenStore,
+  operation: () => Promise<Result>,
+): Promise<Result> {
+  const previous = current.compactionQueue;
+  const { promise: release, resolve } = Promise.withResolvers<void>();
+  current.compactionQueue = (async () => {
+    await previous;
+    await release;
+  })();
+  await previous;
+  try {
+    return await operation();
+  } finally {
+    resolve();
+  }
 }
 
 /**
@@ -1063,32 +1195,35 @@ async function dispatch(port: MessagePort, request: WorkerRequest): Promise<void
         break;
       }
       case "compact": {
+        const current = openStore(port);
         void reply(port, request.id, async () => ({
           kind: "compacted",
-          result: await openStore(port).runner.compact(),
+          result: await serializeCompaction(current, () => current.runner.compact()),
         }));
         break;
       }
       case "rewrite": {
+        const current = openStore(port);
         void reply(port, request.id, async () => ({
           kind: "compacted",
-          result: await openStore(port).runner.rewrite(
-            request.tables,
-            request.lineage,
-            request.minSegments,
+          result: await serializeCompaction(current, () =>
+            current.runner.rewrite(request.tables, request.lineage, request.minSegments),
           ),
         }));
         break;
       }
       case "rewriteSegments": {
+        const current = openStore(port);
         void reply(port, request.id, async () => ({
           kind: "compacted",
-          result: await openStore(port).runner.rewriteSegments(
-            request.table,
-            request.paths,
-            request.fields,
-            request.defaults,
-            request.lineage,
+          result: await serializeCompaction(current, () =>
+            current.runner.rewriteSegments(
+              request.table,
+              request.paths,
+              request.fields,
+              request.defaults,
+              request.lineage,
+            ),
           ),
         }));
         break;

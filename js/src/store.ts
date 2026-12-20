@@ -265,6 +265,13 @@ export interface StoreInternalOptions {
    * 開けない。省略した場合は、Iceberg を使わない生の接続として開く。
    */
   readonly icebergCatalogName?: string;
+  /**
+   * ワーカーとの接続が失われてストアを止めるときに呼ばれる関数
+   *
+   * Iceberg のストアのように、このストアの外側でカタログの読み取りロックを持つ場合に、
+   * その解放を依頼する。通常の close() では呼ばない。配布エントリには含めない。
+   */
+  readonly onTerminate?: () => void;
 }
 
 /** 非公開の実装を、このモジュール内の試験用入口から呼ぶ */
@@ -287,6 +294,13 @@ export interface StoreInternalOperations {
    * エントリには含めない。
    */
   readonly advanceClock: (ms: number) => Promise<void>;
+  /**
+   * テスト専用: ワーカーとの接続が失われたときの後始末を再現する
+   *
+   * 開いているスナップショットの読み取りリースが解放されることを E2E テストで確かめる
+   * ためにだけ使う。配布エントリには含めない。
+   */
+  readonly terminate: () => void;
 }
 
 /** ストアごとのテスト専用の内部操作。Iceberg のストアも登録する */
@@ -528,6 +542,8 @@ export class Store {
   readonly #snapshotLock: string;
   /** 閉じていない Snapshot が保持している読み取りロックの解放関数 */
   readonly #snapshotReleases = new Set<() => Promise<void>>();
+  /** ワーカーとの接続が失われたときに、外側のストアへ後始末を依頼する関数 */
+  readonly #onTerminate: (() => void) | undefined;
   readonly #batchRows: { rows: number };
   readonly #batchRowsFixed: boolean;
   readonly #tables = new Map<string, RegisteredTable>();
@@ -562,6 +578,7 @@ export class Store {
     this.#port = worker.port;
     this.#releaseClientLock = releaseClientLock;
     this.#snapshotLock = snapshotLock;
+    this.#onTerminate = internal.onTerminate;
     this.#batchRows = { rows: internal.batchRows ?? KIBIBYTE };
     this.#batchRowsFixed = internal.batchRows !== undefined;
     worker.port.addEventListener("message", (event: MessageEvent<WorkerResponse>) => {
@@ -676,6 +693,10 @@ export class Store {
             throw new Error(`unexpected response: expected done, actual=${value.kind}`);
           }
           openedStore.#ensureOpen();
+        },
+        // テスト専用: ワーカーとの接続が失われた場合を再現する
+        terminate: () => {
+          openedStore.#terminate();
         },
       });
       if (opened.retention !== undefined) {
@@ -1536,18 +1557,24 @@ export class Store {
   async #close(): Promise<void> {
     // 閉じていない一覧の読み取りロックを解放する。一覧を閉じ忘れたままストアを閉じても、
     // ほかのタブのコンパクションとリテンションを妨げないようにする
-    const releases = [...this.#snapshotReleases];
-    this.#snapshotReleases.clear();
-    await Promise.allSettled(releases.map((release) => release()));
+    await this.#releaseSnapshotLeases();
     try {
       await this.#request({ type: "close" });
     } finally {
-      this.#terminate();
+      // 通常の close では、外側のストア自身が後始末をする
+      this.#terminate(new Error("store is closed"), false);
     }
   }
 
+  /** 閉じていない一覧が保持している読み取りリースをすべて解放する */
+  async #releaseSnapshotLeases(): Promise<void> {
+    const releases = [...this.#snapshotReleases];
+    this.#snapshotReleases.clear();
+    await Promise.allSettled(releases.map((release) => release()));
+  }
+
   /** ワーカーとの接続とタイマーを止め、以降の操作を受け付けないようにする */
-  #terminate(error: Error = new Error("store is closed")): void {
+  #terminate(error: Error = new Error("store is closed"), notify = true): void {
     if (this.#closed) {
       return;
     }
@@ -1555,6 +1582,18 @@ export class Store {
     clearInterval(this.#flushTimer);
     this.#port.close();
     this.#tables.clear();
+    // 閉じていない一覧が保持する読み取りリースを解放する。残したままにすると、
+    // このタブが生きている間、別のタブのコンパクションと削除が待ち続ける
+    void this.#releaseSnapshotLeases();
+    // 外側のストアがカタログの読み取りロックを持っている場合は、その解放も依頼する。
+    // 通常の close() では、外側のストア自身が後始末をするため呼ばない
+    if (notify) {
+      try {
+        this.#onTerminate?.();
+      } catch {
+        // 通知の失敗で、ほかのリソースの後始末を止めない
+      }
+    }
     // ワーカーは、このロックが解放されたことで、タブがいなくなったことを知る
     this.#releaseClientLock();
     this.#failAll(error);

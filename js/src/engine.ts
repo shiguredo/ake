@@ -117,6 +117,8 @@ export class EngineRunner {
   #compactionWaiter: CompactionWaiter | undefined;
   /** 同時に依頼された手動のコンパクションが共有する処理 */
   #compacting: Promise<CompactionResult> | undefined;
+  /** 手動のコンパクションと書き換えの依頼を、1 つずつ実行する待ち行列 */
+  #compactionQueue: Promise<void> = Promise.resolve();
   /** テーブル名からエンジンのテーブル ID への対応 */
   readonly #tables = new Map<string, number>();
   /** 実行中の I/O の処理。実行していない間は undefined */
@@ -397,12 +399,14 @@ export class EngineRunner {
     if (this.#compacting !== undefined) {
       return this.#compacting;
     }
-    const compacting = this.#compact();
+    const compacting = this.#serializeCompaction(() => this.#compact());
     this.#compacting = compacting;
     try {
       return await compacting;
     } finally {
-      this.#compacting = undefined;
+      if (this.#compacting === compacting) {
+        this.#compacting = undefined;
+      }
     }
   }
 
@@ -411,6 +415,9 @@ export class EngineRunner {
    *
    * 出力を確定済みの一覧へ追加し、元のセグメントも一覧に残す。Iceberg のカタログを
    * 切り替えた後に finalize で元のセグメントを削除する。
+   *
+   * 同時に依頼された書き換えやコンパクションは、依頼された順に 1 つずつ実行する。
+   * 自動で始まったコンパクションが進行中の場合は、その終了を待ってから書き換える。
    */
   async rewrite(
     tables?: readonly string[],
@@ -418,16 +425,10 @@ export class EngineRunner {
     minSegments?: number,
   ): Promise<CompactionResult> {
     this.#ensureUsable();
-    if (this.#compacting !== undefined) {
-      return this.#compacting;
-    }
-    const rewriting = this.#rewrite(tables, lineage, minSegments);
-    this.#compacting = rewriting;
-    try {
-      return await rewriting;
-    } finally {
-      this.#compacting = undefined;
-    }
+    const result = await this.#serializeCompaction(() =>
+      this.#rewrite(tables, lineage, minSegments),
+    );
+    return result;
   }
 
   /**
@@ -438,6 +439,9 @@ export class EngineRunner {
    *
    * `lineage` を省略した場合は行リネージを引き継がない。まだカタログへ公開していない
    * セグメントは行 ID を持たないため、書き直すときは省略する。
+   *
+   * 同時に依頼された書き換えやコンパクションは、依頼された順に 1 つずつ実行する。
+   * 自動で始まったコンパクションが進行中の場合は、その終了を待ってから書き換える。
    */
   async rewriteSegments(
     table: string,
@@ -451,16 +455,60 @@ export class EngineRunner {
     if (tableId === undefined) {
       throw new RangeError(`unknown table: name=${table}`);
     }
-    if (this.#compacting !== undefined) {
-      return this.#compacting;
-    }
-    const rewriting = this.#rewriteSegments(tableId, paths, fields, defaults, lineage);
-    this.#compacting = rewriting;
+    const result = await this.#serializeCompaction(() =>
+      this.#rewriteSegments(tableId, paths, fields, defaults, lineage),
+    );
+    return result;
+  }
+
+  /**
+   * 手動のコンパクションと書き換えを、依頼された順に 1 つずつ実行する
+   *
+   * エンジンは進行中のコンパクションの完了を待つ処理を共有するため、別の依頼が進行中に
+   * 来ると、その依頼の結果を自分の結果として受け取ることがある。書き換えの対象や
+   * スキーマは依頼ごとに違うため、結果を共有せず、1 つずつ実行する。
+   */
+  async #serializeCompaction<Result>(operation: () => Promise<Result>): Promise<Result> {
+    const previous = this.#compactionQueue;
+    const { promise: release, resolve } = Promise.withResolvers<void>();
+    this.#compactionQueue = (async () => {
+      await previous;
+      await release;
+    })();
+    await previous;
     try {
-      return await rewriting;
+      return await operation();
     } finally {
-      this.#compacting = undefined;
+      resolve();
     }
+  }
+
+  /** 進行中のコンパクションの結末を待つ */
+  async #awaitCompactionOutcome(): Promise<CompactionOutcome> {
+    const { promise, resolve, reject } = Promise.withResolvers<CompactionOutcome>();
+    this.#compactionWaiter = { resolve, reject };
+    this.#schedule();
+    const outcome = await promise;
+    this.#ensureUsable();
+    return outcome;
+  }
+
+  /**
+   * エンジンが行っているコンパクションが終わるまで待つ
+   *
+   * 自動で始まったコンパクションの結果は、書き換えの依頼の結果ではない。自分の
+   * 書き換えを始める前に、進行中のコンパクションが終わるのを待つ。待っている間に
+   * I/O の失敗でコンパクションが中断した場合は、エンジンを続けて使える状態とは
+   * 限らないため、書き換えを失敗させる。
+   */
+  async #waitForCompactionIdle(): Promise<void> {
+    while (this.#engine.isCompacting()) {
+      const outcome = await this.#awaitCompactionOutcome();
+      if (outcome.kind === "compactionFailed" && outcome.skipped === undefined) {
+        throw new Error("compaction aborted: the input could not be compacted");
+      }
+    }
+    this.#ensureUsable();
   }
 
   /** 指定したセグメントを、指定したスキーマで 1 回書き直す */
@@ -471,22 +519,17 @@ export class EngineRunner {
     defaults: Readonly<Record<string, string>>,
     lineage: Readonly<Record<string, readonly [string, string]>> | undefined,
   ): Promise<CompactionResult> {
-    this.#ensureUsable();
-    if (
-      !this.#engine.isCompacting() &&
-      !this.#engine.rewriteSegments(tableId, paths, fields, defaults, lineage)
-    ) {
+    await this.#waitForCompactionIdle();
+    if (!this.#engine.rewriteSegments(tableId, paths, fields, defaults, lineage)) {
       return { compacted: 0, replaced: 0 };
     }
-    const { promise, resolve, reject } = Promise.withResolvers<CompactionOutcome>();
-    this.#compactionWaiter = { resolve, reject };
-    this.#schedule();
-    const outcome = await promise;
-    this.#ensureUsable();
+    const outcome = await this.#awaitCompactionOutcome();
     if (outcome.kind === "compactionCompleted") {
       return { compacted: 1, replaced: outcome.replaced, path: outcome.path };
     }
-    if (outcome.kind === "compactionFailed" && outcome.skipped === undefined) {
+    // 指定したパスだけを書き直す依頼では、対象から外して続けるという扱いがない。
+    // スキップする入力が示されていても、書き直しは失敗したものとして扱う
+    if (outcome.kind === "compactionFailed") {
       throw new Error("compaction aborted: the input could not be compacted");
     }
     return { compacted: 0, replaced: 0 };
@@ -498,19 +541,21 @@ export class EngineRunner {
     lineage?: Readonly<Record<string, readonly [string, string]>>,
     minSegments?: number,
   ): Promise<CompactionResult> {
-    this.#ensureUsable();
-    if (!this.#engine.isCompacting() && !this.#engine.rewrite(tables, lineage, minSegments)) {
+    await this.#waitForCompactionIdle();
+    if (!this.#engine.rewrite(tables, lineage, minSegments)) {
       return { compacted: 0, replaced: 0 };
     }
-    const { promise, resolve, reject } = Promise.withResolvers<CompactionOutcome>();
-    this.#compactionWaiter = { resolve, reject };
-    this.#schedule();
-    const outcome = await promise;
-    this.#ensureUsable();
+    const outcome = await this.#awaitCompactionOutcome();
     if (outcome.kind === "compactionCompleted") {
       return { compacted: 1, replaced: outcome.replaced, path: outcome.path };
     }
-    if (outcome.kind === "compactionFailed" && outcome.skipped === undefined) {
+    // テーブルや来歴を指定した書き直しは、対象を絞って明示的に依頼している。
+    // 入力をスキップして続けると、呼び出し側が依頼した書き換えが済んだと誤解するため、
+    // スキップする入力が示されていても失敗として扱う
+    if (
+      outcome.kind === "compactionFailed" &&
+      (tables !== undefined || lineage !== undefined || outcome.skipped === undefined)
+    ) {
       throw new Error("compaction aborted: the input could not be compacted");
     }
     return { compacted: 0, replaced: 0 };

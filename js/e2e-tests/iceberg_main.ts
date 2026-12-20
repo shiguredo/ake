@@ -66,6 +66,7 @@ import type {
   IcebergStoreInternalOptions,
   IcebergStoreOptions,
 } from "../src/iceberg/store.ts";
+import { IndexedDbPushStateStore } from "../src/remote/push_state.ts";
 import { fieldsOf } from "../src/schema.ts";
 import {
   Store,
@@ -9308,6 +9309,286 @@ async function corruptUnpublishedSegmentScenario(
   return { truncated, error };
 }
 
+/**
+ * IcebergStore を二重に閉じても後処理が重複せず、閉じた後に開き直せることを確かめる
+ *
+ * 1 回目の close の完了を待たずに 2 回目を呼び、2 回目が解決した時点でカタログの排他が
+ * 解放されているかを確かめる。2 回目が 1 回目の完了を待たずに解決すると、同じタブで
+ * 開き直すときにストアがまだ開いているとして失敗する。
+ */
+async function closeTwiceScenario(directory: string): Promise<Record<string, unknown>> {
+  const catalogName = catalogNameOf(directory);
+  const options = {
+    directory,
+    catalogName,
+    autoCommit: false,
+    compaction: { automatic: false },
+    snapshotRetention: { minCount: 5 },
+  } as const;
+  const store = await openTestStore(options);
+  let firstError = "none";
+  let secondError = "none";
+  let reopenError = "none";
+  let rows = -1;
+  let reopened: Awaited<ReturnType<typeof openTestStore>> | undefined;
+  try {
+    const table = await store.openTable(BASIC_TABLE, BASIC_SCHEMA);
+    table.append({ id: 1, value: 1, name: "close" });
+    await store.commit();
+    const first = (async () => {
+      try {
+        await store.close();
+      } catch (error) {
+        firstError = errorMessage(error);
+      }
+    })();
+    const second = (async () => {
+      try {
+        await store.close();
+      } catch (error) {
+        secondError = errorMessage(error);
+      }
+    })();
+    // 2 回目の close が解決した時点で、1 回目の後処理がすべて終わっていなければならない
+    await second;
+    try {
+      reopened = await openTestStore(options);
+      await reopened.openTable(BASIC_TABLE, BASIC_SCHEMA);
+      const readRows = await reopened.read(BASIC_TABLE);
+      rows = readRows.length;
+    } catch (error) {
+      reopenError = errorMessage(error);
+    } finally {
+      await reopened?.close().catch(() => {});
+      reopened = undefined;
+    }
+    await first;
+    // すでに閉じたストアへの close も、例外にせず解決する
+    try {
+      await store.close();
+    } catch (error) {
+      secondError = errorMessage(error);
+    }
+  } finally {
+    await reopened?.close().catch(() => {});
+    await store.close().catch(() => {});
+    await destroyIcebergStorage(directory, catalogName).catch(() => {});
+  }
+  return { firstError, secondError, reopenError, rows };
+}
+
+/**
+ * 行リネージを持たない古いカタログのテーブルは期限切れの対象から外し、ほかのテーブルの
+ * 期限切れを止めないことを確かめる
+ *
+ * 古い記録のデータファイルから先頭の行 ID を外し、保持期間を過ぎた後に commit して
+ * 期限切れの処理を走らせる。行リネージの無いテーブルはデータを残し、行リネージのある
+ * テーブルは期限切れにする。
+ */
+async function oldLineageExpiryScenario(directory: string): Promise<Record<string, unknown>> {
+  const catalogName = catalogNameOf(directory);
+  const hourMs = 3_600_000;
+  const legacyTable = "legacy_events";
+  const normalTable = "normal_events";
+  const oldDeleteTable = "old_delete_events";
+  const store = await openTestStore({
+    directory,
+    catalogName,
+    autoCommit: false,
+    compaction: { automatic: false },
+    retention: { maxAgeMs: hourMs },
+    initialWallOffsetMs: -(Date.now() % hourMs),
+  });
+  let commitError = "none";
+  let legacyCount = -1;
+  let normalCount = -1;
+  let oldDeleteCount = -1;
+  try {
+    const legacy = await store.openTable(legacyTable, BASIC_SCHEMA);
+    legacy.append({ id: 1, value: 1, name: "legacy" });
+    const normal = await store.openTable(normalTable, BASIC_SCHEMA);
+    normal.append({ id: 2, value: 2, name: "normal" });
+    const oldDelete = await store.openTable(oldDeleteTable, BASIC_SCHEMA);
+    oldDelete.append({ id: 3, value: 3, name: "delete" });
+    oldDelete.append({ id: 4, value: 4, name: "keep" });
+    await store.commit();
+    // 削除ベクターの来歴だけが欠けているテーブルを作る。データファイルの来歴は残す
+    await store.deleteWhere(oldDeleteTable, (row) => Number(row["id"]) === 3);
+    // 古いカタログの記録を再現する。データファイルから先頭の行 ID を外す
+    const catalog = await openCatalog(catalogName);
+    try {
+      const record = await catalog.load(legacyTable);
+      if (record === undefined) {
+        throw new Error("catalog record is missing");
+      }
+      await catalog.publish({
+        ...record,
+        dataFiles: record.dataFiles.map(({ firstRowId: _firstRowId, ...file }) => file),
+      });
+      const oldDeleteRecord = await catalog.load(oldDeleteTable);
+      if (oldDeleteRecord === undefined) {
+        throw new Error("old deletion vector catalog record is missing");
+      }
+      if ((oldDeleteRecord.deleteFiles ?? []).length === 0) {
+        throw new Error("old deletion vector catalog record has no delete files");
+      }
+      await catalog.publish({
+        ...oldDeleteRecord,
+        deleteFiles: (oldDeleteRecord.deleteFiles ?? []).map(
+          ({ addedSnapshotId: _snapshot, dataSequenceNumber: _sequence, ...file }) => file,
+        ),
+      });
+    } finally {
+      catalog.close();
+    }
+    // 保持期間を過ぎた後に commit し、期限切れの処理を走らせる
+    await storeInternalOperations(store).advanceClock(2 * hourMs);
+    try {
+      await store.commit();
+    } catch (error) {
+      commitError = errorMessage(error);
+    }
+    const legacyRows = await store.read(legacyTable);
+    legacyCount = legacyRows.length;
+    const normalRows = await store.read(normalTable);
+    normalCount = normalRows.length;
+    const oldDeleteRows = await store.read(oldDeleteTable);
+    oldDeleteCount = oldDeleteRows.length;
+  } finally {
+    await store.close().catch(() => {});
+    await destroyIcebergStorage(directory, catalogName).catch(() => {});
+  }
+  return { commitError, legacyCount, normalCount, oldDeleteCount };
+}
+
+/** テストで IndexedDB を指定した版で開き、状態のオブジェクトストアを作る */
+function openPushStateDatabaseForTest(name: string, version: number): Promise<IDBDatabase> {
+  const { promise, resolve, reject } = Promise.withResolvers<IDBDatabase>();
+  const request = indexedDB.open(name, version);
+  request.addEventListener("upgradeneeded", () => {
+    request.result.createObjectStore("states", { keyPath: "id" });
+  });
+  request.addEventListener(
+    "success",
+    () => {
+      resolve(request.result);
+    },
+    { once: true },
+  );
+  request.addEventListener(
+    "error",
+    () => {
+      reject(request.error ?? new Error("indexeddb open failed"));
+    },
+    { once: true },
+  );
+  return promise;
+}
+
+/** テストで IndexedDB を削除する */
+function deletePushStateDatabaseForTest(name: string): Promise<void> {
+  const { promise, resolve, reject } = Promise.withResolvers<void>();
+  const request = indexedDB.deleteDatabase(name);
+  request.addEventListener(
+    "success",
+    () => {
+      resolve();
+    },
+    { once: true },
+  );
+  request.addEventListener(
+    "error",
+    () => {
+      reject(request.error ?? new Error("indexeddb delete failed"));
+    },
+    { once: true },
+  );
+  request.addEventListener(
+    "blocked",
+    () => {
+      reject(new Error("indexeddb delete is blocked by another connection"));
+    },
+    { once: true },
+  );
+  return promise;
+}
+
+/**
+ * 送信状態のデータベースを開けなかった後、同じインスタンスで開き直せることを確かめる
+ *
+ * 先に高い版でデータベースを作り、版 1 で開く要求を失敗させる。その後で障害を除き、
+ * 同じ IndexedDbPushStateStore から開き直す。拒否された Promise を残していると、
+ * 2 回目の要求も同じ失敗を返し続ける。
+ */
+async function pushStateRetryScenario(): Promise<Record<string, unknown>> {
+  const databaseName = "ake:remote-push";
+  const blocker = await openPushStateDatabaseForTest(databaseName, 2);
+  const store = new IndexedDbPushStateStore();
+  let firstError = "";
+  try {
+    await store.listKeys();
+  } catch (error) {
+    firstError = errorMessage(error);
+  }
+  // 障害の原因を除き、データベースを削除してから同じインスタンスで開き直す
+  blocker.close();
+  await deletePushStateDatabaseForTest(databaseName);
+  let retryError = "";
+  let keys: readonly string[] = [];
+  try {
+    keys = await store.listKeys();
+  } catch (error) {
+    retryError = errorMessage(error);
+  }
+  return { firstError, retryError, keys };
+}
+
+/**
+ * ワーカーとの接続が失われたとき、開いているスナップショットのカタログの読み取りロックを
+ * 解放し、同じタブでストアを開き直せることを確かめる
+ *
+ * スナップショットを開いたまま、テスト専用の入口でワーカー終了時の後始末を呼ぶ。カタログの
+ * 読み取りロックが残っていれば、開き直しの排他取得が待ち続ける。
+ */
+async function icebergTerminateScenario(directory: string): Promise<Record<string, unknown>> {
+  const catalogName = catalogNameOf(directory);
+  const options = {
+    directory,
+    catalogName,
+    autoCommit: false,
+    compaction: { automatic: false },
+    snapshotRetention: { minCount: 5 },
+  } as const;
+  const store = await openTestStore(options);
+  let reopenError = "none";
+  let rows = -1;
+  let reopened: Awaited<ReturnType<typeof openTestStore>> | undefined;
+  let snapshot: Awaited<ReturnType<typeof store.snapshot>> | undefined;
+  try {
+    const table = await store.openTable(BASIC_TABLE, BASIC_SCHEMA);
+    table.append({ id: 1, value: 1, name: "terminate" });
+    await store.commit();
+    // スナップショットを開いたまま、ワーカーとの接続が失われた場合を再現する
+    snapshot = await store.snapshot();
+    storeInternalOperations(store).terminate();
+    // カタログの読み取りロックとストア名が解放されていなければ、開き直しは待ち続けるか失敗する
+    try {
+      reopened = await openTestStore(options);
+      await reopened.openTable(BASIC_TABLE, BASIC_SCHEMA);
+      const readRows = await reopened.read(BASIC_TABLE);
+      rows = readRows.length;
+    } catch (error) {
+      reopenError = errorMessage(error);
+    }
+  } finally {
+    await snapshot?.close().catch(() => {});
+    await reopened?.close().catch(() => {});
+    await store.close().catch(() => {});
+    await destroyIcebergStorage(directory, catalogName).catch(() => {});
+  }
+  return { reopenError, rows };
+}
+
 declare global {
   interface Window {
     icebergExperiment: {
@@ -9407,6 +9688,10 @@ declare global {
       partitionEvolutionBeforeFirstCommit: (directory: string) => Promise<Record<string, unknown>>;
       corruptUnpublishedSegment: (directory: string) => Promise<Record<string, unknown>>;
       schemaRewriteFailure: (directory: string) => Promise<Record<string, unknown>>;
+      closeTwice: (directory: string) => Promise<Record<string, unknown>>;
+      oldLineageExpiry: (directory: string) => Promise<Record<string, unknown>>;
+      pushStateRetry: () => Promise<Record<string, unknown>>;
+      icebergTerminate: (directory: string) => Promise<Record<string, unknown>>;
     };
   }
 }
@@ -9490,6 +9775,10 @@ window.icebergExperiment = {
   partitionEvolutionBeforeFirstCommit: partitionEvolutionBeforeFirstCommitScenario,
   corruptUnpublishedSegment: corruptUnpublishedSegmentScenario,
   schemaRewriteFailure: schemaRewriteFailureScenario,
+  closeTwice: closeTwiceScenario,
+  oldLineageExpiry: oldLineageExpiryScenario,
+  pushStateRetry: pushStateRetryScenario,
+  icebergTerminate: icebergTerminateScenario,
 };
 
 /** 値がオブジェクトかどうかを返す */

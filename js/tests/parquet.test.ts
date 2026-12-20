@@ -16,6 +16,7 @@ import {
   numRows,
   readParquetColumns,
   readParquetFooter,
+  readParquetVariants,
   timestampToDate,
 } from "../src/api/index.ts";
 import { decryptParquet, encryptParquet } from "../src/encryption/parquet.ts";
@@ -165,6 +166,17 @@ async function buildJsonFile(): Promise<Uint8Array<ArrayBuffer>> {
     assert.fail(`JSON の Parquet ファイルの中身が無い: path=${path}`);
   }
   return new Uint8Array(stored);
+}
+
+/**
+ * NULL を含む VARIANT のカラムを持つ、テスト用の Parquet ファイルを読む
+ *
+ * エンジンの JSON テーブルは payload を NULL にできないため、NULL を許容する
+ * VARIANT のカラムを ParquetEncoder で書いた固定のファイルを使う。
+ */
+async function loadVariantFixture(): Promise<Uint8Array<ArrayBuffer>> {
+  const bytes = await readFile(new URL("./fixtures/variant_null.parquet", import.meta.url));
+  return new Uint8Array(bytes);
 }
 
 function generateKey(): Promise<CryptoKey> {
@@ -471,6 +483,28 @@ test("VARIANT のカラムは明示しない限り読まない", async () => {
       isUnsupportedParquetColumnError,
     ),
   );
+});
+
+/** VARIANT の SQL の NULL と JSON の null を区別できる */
+test("VARIANT の NULL と JSON の null を区別できる", async () => {
+  await ensureTestWasm();
+  const file = await loadVariantFixture();
+  const footer = await readParquetFooter(file);
+  assert.deepEqual(
+    footer.columns.map((column) => [column.name, column.type, column.nullable]),
+    [["payload", "variant", true]],
+  );
+  const result = await readParquetVariants(file, { columns: ["payload"] });
+  assert.equal(result.numRows, 3);
+  assert.isFalse(result.truncated);
+  const [column] = result.columns;
+  assert.isDefined(column);
+  assert.equal(column.name, "payload");
+  assert.equal(column.type, "variant");
+  // 行 0 は SQL の NULL、行 1 は JSON の null、行 2 はオブジェクトである。
+  // values だけでは行 0 と行 1 はどちらも "null" になるため、validity で区別する
+  assert.deepEqual(column.values, ["null", "null", '{"a":1}']);
+  assert.deepEqual(column.validity, Uint8Array.of(0, 1, 1));
 });
 
 /** 未対応の形式は UnsupportedParquetError として判別できる */

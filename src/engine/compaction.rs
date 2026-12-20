@@ -25,6 +25,7 @@ use alloc::vec::Vec;
 
 use crate::action::Action;
 use crate::error::Error;
+use crate::iceberg::schema::ResolvedSchema;
 use crate::id::{OperationId, TableId};
 use crate::notification::Notification;
 use crate::parquet::column::{Column, ColumnBatch, DefaultValue};
@@ -78,6 +79,11 @@ pub(super) struct Compaction {
     schema: Option<Schema>,
     /// スキーマを広げる書き直しの、出力のスキーマ。指定しない場合は入力に合わせる。
     target_schema: Option<Schema>,
+    /// 書き直しの完了時にテーブルへ適用するユーザーのスキーマ。
+    ///
+    /// `target_schema` は出力ファイルに書く内部スキーマであり、こちらはテーブルに登録する
+    /// ユーザーのカラム定義である。書き直しが失敗または中止した場合は適用しない。
+    table_schema: Option<ResolvedSchema>,
     /// 入力を 1 つだけ書き直す場合の、出力に割り当てる連番。
     ///
     /// 入力の連番をそのまま使うと、元のファイルと名前が重なるため、新しい連番を使う。
@@ -109,9 +115,16 @@ pub(super) struct Compaction {
     bytes: u64,
     /// 入力パスごとの、先頭行 ID とデータの sequence number。
     ///
-    /// Iceberg の行リネージを実体カラムとして書き直すときに使う。`None` の場合は
-    /// 行リネージのカラムを書かない。
+    /// Iceberg の行リネージを実体カラムとして書き直すときに使う。`None` の場合は、
+    /// 入力に行リネージのカラムがあればそのまま引き継ぎ、なければ書かない。
     lineage: Option<BTreeMap<String, (i64, i64)>>,
+    /// 出力が行リネージのカラムを持つかどうか。最初の入力を読んだときに決める。
+    ///
+    /// 来歴を渡した場合は、入力にカラムがなくても来歴から値を合成するため、常に
+    /// `Some(true)` になる。来歴を渡さない場合は、最初の入力がカラムを持つときだけ
+    /// `Some(true)` にする。来歴を渡さないときに後続の入力でカラムの有無が食い違う
+    /// 場合は、列を黙って落とさずに拒否する。
+    output_lineage: Option<bool>,
     /// 現在読んでいる入力の、先頭からの行数。
     current_input_rows: u64,
 }
@@ -281,13 +294,18 @@ impl Engine {
     /// 元のセグメントは、カタログが新しいスナップショットを公開するまで一覧に残す。
     ///
     /// `lineage` を渡した場合は、入力を書き直すときに先頭の行 ID とデータ sequence number を
-    /// 引き継ぐ。省略した場合は行リネージを引き継がず、出力には行リネージのカラムを書かない。
-    /// まだカタログへ公開していないセグメントは、行 ID を持たないため省略する。その場合の
+    /// 引き継ぐ。省略した場合は行リネージを引き継がない。ただし、省略しても入力に行リネージ
+    /// の 2 列があれば、その値をそのまま出力へ引き継ぐ。入力にカラムがなければ、出力には
+    /// 行リネージのカラムを書かない。最初の入力で出力に行リネージのカラムを持つかを決め、
+    /// 来歴を渡さないときに後続の入力で有無が食い違う場合は書き直し全体を中止する。まだ
+    /// カタログへ公開していないセグメントは、行 ID を持たないため省略する。その場合の
     /// 行 ID は、metadata.json を組み立てるときに新しいファイルとして割り当てる。
     ///
-    /// 書き直しを始めた場合はテーブルのスキーマを更新し、`true` を返す。`paths` が空、
-    /// 重複する、未確定のパスを含む、複数のパーティションにまたがる、またはすでに
-    /// コンパクションが進行中の場合は、何もせずに `false` を返す。
+    /// 書き直しを始める前に、テーブルの開いているセグメントをすべて確定へ進める。
+    /// テーブルのスキーマは、書き直しが完了したときに更新する。失敗または中止した場合は
+    /// スキーマを変えない。書き直しを始めた場合は `true` を返す。`paths` が空、重複する、
+    /// 未確定のパスを含む、複数のパーティションにまたがる、またはすでにコンパクションが
+    /// 進行中の場合は、何もせずに `false` を返す。
     ///
     /// `false` を返す条件を調べる前に、起動状態、テーブル、スキーマを検証する。この検証の
     /// エラーは [`Engine::alter_table`] と同じである。セグメントを 1 つだけ書き直すときに
@@ -379,9 +397,12 @@ impl Engine {
         };
         // 出力には、ユーザーのカラムに加えてパーティション用のカラムを書く
         let target = super::storage_schema(&schema);
-        let table_name = self.tables[index].name.clone();
-        self.tables[index].schema = schema;
-        self.clear_compaction_skips_of_table(&table_name);
+        // 開いているセグメントは古いスキーマで書いているため、すべて先に確定へ進める。
+        // パーティションごとに開いているセグメントがあり得る
+        let open: Vec<_> = self.tables[index].open.values().cloned().collect();
+        for key in open {
+            self.seal_segment(key);
+        }
         self.start_compaction(
             inputs,
             true,
@@ -390,6 +411,12 @@ impl Engine {
             output_sequence,
             defaults,
         );
+        // テーブルのスキーマは、書き直しが完了したときに適用する。失敗または中止した
+        // 場合は適用しないため、進行中のコンパクションに預ける
+        self.compaction
+            .as_mut()
+            .expect("never fails: start_compaction sets a running compaction")
+            .table_schema = Some(schema);
         Ok(true)
     }
 
@@ -535,6 +562,7 @@ impl Engine {
             consumed: 0,
             schema: None,
             target_schema,
+            table_schema: None,
             defaults,
             encoder: None,
             phase: Phase::Reading,
@@ -544,6 +572,7 @@ impl Engine {
             rows: 0,
             bytes: 0,
             lineage,
+            output_lineage: None,
             current_input_rows: 0,
         });
         self.request_compaction_read();
@@ -847,12 +876,11 @@ impl Engine {
                 let enough = compaction.consumed >= MIN_SEGMENTS;
                 // 読めないセグメントは以後も選ばない。スキーマが違う場合は、その組を
                 // まとめられない組として記録し、以後はその境界で並びを切る
-                let mut skipped: Option<String> = None;
-                match rejection {
+                let skipped = match rejection {
                     Rejection::Unreadable | Rejection::Partial => {
                         let path = compaction.inputs[compaction.consumed].path.clone();
                         self.compaction_skips.insert(path.clone());
-                        skipped = Some(path);
+                        Some(path)
                     }
                     Rejection::SchemaMismatch => {
                         let next = compaction.inputs[compaction.consumed].path.clone();
@@ -863,10 +891,17 @@ impl Engine {
                             compaction.inputs[0].path.clone()
                         };
                         self.compaction_pair_skips.insert((previous, next.clone()));
-                        skipped = Some(next);
+                        Some(next)
                     }
-                    Rejection::Fatal => {}
-                }
+                    Rejection::Fatal => {
+                        // 書き直しを続けられない入力を、次のコンパクションでも選び続けないよう
+                        // スキップとして記録する。target_schema を指定した書き直しは明示した
+                        // パスだけを扱い、この記録の影響を受けない
+                        let path = compaction.inputs[compaction.consumed].path.clone();
+                        self.compaction_skips.insert(path.clone());
+                        Some(path)
+                    }
+                };
                 if skipped.is_some() {
                     self.revisit_compaction_partition(compaction.inputs[0].partition.clone());
                 }
@@ -941,15 +976,58 @@ impl Engine {
                 return Err(Rejection::SchemaMismatch);
             }
         }
-        let input_path = &compaction.inputs[compaction.consumed].path;
-        let has_lineage_columns = reader.schema().fields().iter().any(row_lineage::is_field);
+        let input_path = compaction.inputs[compaction.consumed].path.clone();
+        // 行リネージのカラムは、予約された 2 列がそろっているときだけ値を引き継げる。
+        // 片方だけを持つファイルは壊れているものとして扱い、列を黙って落とさない
+        let lineage_columns = reader
+            .schema()
+            .fields()
+            .iter()
+            .filter(|field| row_lineage::is_field(field))
+            .count();
+        if lineage_columns != 0 && lineage_columns != row_lineage::fields().len() {
+            return Err(Rejection::Fatal);
+        }
+        let has_lineage_columns = lineage_columns != 0;
+        // 出力が行リネージのカラムを持つかは、最初の入力で決める。来歴を渡した場合は、
+        // 入力にカラムがなくても来歴から値を合成するため、常に出力にカラムを持つ
+        let output_lineage = match compaction.output_lineage {
+            Some(output_lineage) => {
+                // 出力にカラムを持つ場合は、入力にカラムがなくても来歴があれば合成できる。
+                // それ以外の食い違いは、列を黙って落とすことになるため拒否する
+                let compatible = match (output_lineage, has_lineage_columns) {
+                    (true, true) | (false, false) => true,
+                    // 出力にカラムを持つ場合は、来歴があれば入力の欠けた列を合成できる
+                    (true, false) => compaction.lineage.is_some(),
+                    // 出力にカラムを持たないのに、入力にカラムがあると列を落とすことになる
+                    (false, true) => false,
+                };
+                if !compatible {
+                    // スキーマを広げる書き直しは、入力の一部だけを公開してはいけないため
+                    // 全体を中止する。通常のコンパクションは、合わない組を記録して手前までを
+                    // まとめる
+                    return Err(if compaction.target_schema.is_some() {
+                        Rejection::Fatal
+                    } else {
+                        Rejection::SchemaMismatch
+                    });
+                }
+                output_lineage
+            }
+            None => {
+                let output_lineage = compaction.lineage.is_some() || has_lineage_columns;
+                compaction.output_lineage = Some(output_lineage);
+                output_lineage
+            }
+        };
         let lineage = match &compaction.lineage {
             Some(lineage) if !has_lineage_columns => {
-                Some(*lineage.get(input_path).ok_or(Rejection::Fatal)?)
+                Some(*lineage.get(&input_path).ok_or(Rejection::Fatal)?)
             }
             _ => None,
         };
-        let preserve_lineage = compaction.lineage.is_some() && has_lineage_columns;
+        // 入力にカラムがある場合は、その値をそのまま引き継ぐ
+        let preserve_lineage = has_lineage_columns;
         let mut encoder = match compaction.encoder.take() {
             Some(encoder) => encoder,
             None => {
@@ -959,7 +1037,7 @@ impl Engine {
                     .unwrap_or_else(|| visible.clone());
                 compaction.schema = Some(output.clone());
                 let mut fields = output.fields().to_vec();
-                if compaction.lineage.is_some() {
+                if output_lineage {
                     fields.extend(row_lineage::fields());
                 }
                 let output_schema = Schema::new(fields).map_err(|_| Rejection::Fatal)?;
@@ -1228,6 +1306,20 @@ impl Engine {
             }
         }
         self.revisit_compaction_partition(segment.partition.clone());
+
+        // 書き直しが公開まで終えたので、テーブルのスキーマを適用する。失敗または中止した
+        // 場合はスキーマを変えないため、ここで初めて更新する。スキーマを変えたときは、
+        // 読めなかったセグメントのスキップも解除して選び直せるようにする
+        if let Some(schema) = compaction.table_schema
+            && let Some(index) = self
+                .tables
+                .iter()
+                .position(|table| table.name == compaction.table)
+        {
+            self.tables[index].schema = schema;
+            let table_name = compaction.table.clone();
+            self.clear_compaction_skips_of_table(&table_name);
+        }
 
         // 書き直したセグメントは公開済みであり、元のセグメントの行をすべて含んでいる。
         // rewrite の場合は、Iceberg のカタログを更新するまで元のセグメントを残す。
