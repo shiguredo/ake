@@ -5,6 +5,8 @@
 
 import assert from "node:assert/strict";
 
+import type { Page } from "@playwright/test";
+
 import { test } from "./fixtures.ts";
 import type { ScenarioResult } from "./iceberg_main.ts";
 
@@ -64,11 +66,20 @@ function assertSucceeded(result: ScenarioResult): void {
   );
 }
 
-test("Iceberg の仮想 FS 読み取りを一通り検証する", async ({ page, browserName }) => {
-  // 性能シナリオは Chromium でだけ実行する。ほかのブラウザは互換性のシナリオだけを実行する
-  const includePerformance = browserName === "chromium";
-
-  test.setTimeout(includePerformance ? 240_000 : 300_000);
+/**
+ * 指定したシナリオを 1 つのページで実行し、結果を返す
+ *
+ * シナリオのグループごとにテストを分け、新しいページで実行する。1 つのページで
+ * すべてのシナリオを実行すると、WebKit がページごとクラッシュしたときに原因の
+ * 切り分けが難しくなるためである。
+ */
+async function runScenarios(
+  page: Page,
+  names: readonly string[],
+  includePerformance: boolean,
+): Promise<readonly ScenarioResult[]> {
+  // 性能シナリオを含むグループは、1 つのテストが長くなるため長めに取る
+  test.setTimeout(includePerformance ? 240_000 : 180_000);
 
   page.on("console", (message) => {
     // eslint-disable-next-line no-console
@@ -76,10 +87,31 @@ test("Iceberg の仮想 FS 読み取りを一通り検証する", async ({ page,
   });
   await page.goto("/iceberg.html");
   await page.waitForFunction(() => typeof window.icebergExperiment === "object");
+  return page.evaluate(
+    ({ include, names: scenarioNames }) =>
+      window.icebergExperiment.runAll({ includePerformance: include, names: scenarioNames }),
+    { include: includePerformance, names },
+  );
+}
 
-  const results = await page.evaluate(
-    (include) => window.icebergExperiment.runAll({ includePerformance: include }),
-    includePerformance,
+test("Iceberg の基本とコンパクションを検証する", async ({ page }) => {
+  const results = await runScenarios(
+    page,
+    [
+      "basic",
+      "version_hint",
+      "multi_segment",
+      "all_types",
+      "multi_table",
+      "empty_table",
+      "compaction_without_lease",
+      "compaction_with_lease",
+      "crash_and_gc",
+      "catalog_compaction",
+      "maintenance_without_auto_commit",
+      "old_lineage_compaction",
+    ],
+    false,
   );
   const basic = scenarioOf(results, "basic");
   assertSucceeded(basic);
@@ -218,7 +250,27 @@ test("Iceberg の仮想 FS 読み取りを一通り検証する", async ({ page,
   assertSucceeded(oldLineage);
   assert.deepEqual(oldLineage.details["compacted"], { compacted: 0, replaced: 0 });
   assert.deepEqual(oldLineage.details["ids"], [1, 2]);
+});
 
+test("Iceberg のスナップショットとスキーマを検証する", async ({ page }) => {
+  const results = await runScenarios(
+    page,
+    [
+      "snapshot_time_travel",
+      "snapshot_at",
+      "restart_time_travel",
+      "snapshot_commit_conflict",
+      "schema_mismatch",
+      "cross_partition",
+      "schema_evolution",
+      "deletion_vector",
+      "deletion_restart_compaction",
+      "unsupported_format",
+      "pending_schema_read",
+      "pending_schema_expiry",
+    ],
+    false,
+  );
   const timeTravel = scenarioOf(results, "snapshot_time_travel");
   assertSucceeded(timeTravel);
   // 現在のスナップショットは 3 つのデータファイルを参照し、過去のバージョンは 1 つだけを参照する
@@ -391,7 +443,27 @@ test("Iceberg の仮想 FS 読み取りを一通り検証する", async ({ page,
   assertSucceeded(pendingExpiry);
   assert.deepEqual(pendingExpiry.details["notes"], ["retained"]);
   assert.deepEqual(pendingExpiry.details["spec"], { defaultSpecId: 1, specCount: 2 });
+});
 
+test("Iceberg の自動処理と保持を検証する", async ({ page }) => {
+  const results = await runScenarios(
+    page,
+    [
+      "catalog_auto_compaction",
+      "auto_commit",
+      "rewrite",
+      "crash_rewrite",
+      "snapshot_expiry",
+      "data_retention",
+      "retention_history",
+      "retention_history_only",
+      "config_defaults",
+      "restart_pending_reclaim",
+      "manual_compaction",
+      "crash_gc_open",
+    ],
+    false,
+  );
   const autoCompaction = scenarioOf(results, "catalog_auto_compaction");
   assertSucceeded(autoCompaction);
   // 自動コンパクションが失敗していない
@@ -525,7 +597,22 @@ test("Iceberg の仮想 FS 読み取りを一通り検証する", async ({ page,
   assert.equal(crashGc.details["segments"], 1);
   assert.equal(crashGc.details["count"], 3);
   assert.equal(crashGc.details["total"], 8);
+});
 
+test("Iceberg の JSON と削除ベクターを検証する", async ({ page }) => {
+  const results = await runScenarios(
+    page,
+    [
+      "json_variant",
+      "json_shredded",
+      "json_read",
+      "json_shredded_restart",
+      "manifest_append",
+      "deletion_gc",
+      "virtual_fs_precedence",
+    ],
+    false,
+  );
   const jsonVariant = scenarioOf(results, "json_variant");
   assertSucceeded(jsonVariant);
   assert.equal(jsonVariant.details["segments"], 1);
@@ -621,32 +708,20 @@ test("Iceberg の仮想 FS 読み取りを一通り検証する", async ({ page,
   // 実 OPFS の 3 行ではなく、仮想 FS に登録した 2 行が読まれる
   assert.equal(precedence.details["virtualFsWins"], true);
   assert.equal(precedence.details["count"], 2);
+});
 
-  if (includePerformance) {
-    const large = scenarioOf(results, "large_events");
-    assertSucceeded(large);
-    assert.equal(large.details["rows"], 1_000_000);
-    assert.equal(large.details["icebergCount"], 1_000_000);
-    assert.equal(large.details["parquetCount"], 1_000_000);
-    assert.equal(large.details["icebergTotal"], 499_500_000);
-    assert.equal(large.details["parquetTotal"], 499_500_000);
-    assert.equal(large.details["dataFiles"], large.details["segments"]);
-    assert.equal(typeof large.details["ingestMs"], "number");
-    assert.equal(typeof large.details["registerMs"], "number");
-
-    const random = scenarioOf(results, "large_random");
-    assertSucceeded(random);
-    assert.equal(random.details["rows"], 100_000);
-    assert.equal(random.details["icebergCount"], 100_000);
-    assert.equal(random.details["parquetCount"], 100_000);
-    assert.equal(random.details["dataFiles"], random.details["segments"]);
-    assert.ok(Number(random.details["parquetBytes"]) > 1_000_000);
-    assert.ok(
-      Math.abs(Number(random.details["icebergTotal"]) - Number(random.details["parquetTotal"])) <
-        1e-6,
-    );
-  }
-
+test("Iceberg のパーティションと変換を検証する", async ({ page }) => {
+  const results = await runScenarios(
+    page,
+    [
+      "format_gaps",
+      "identity_partition",
+      "string_identity_partition",
+      "value_transforms",
+      "composite_partition",
+    ],
+    false,
+  );
   const format = scenarioOf(results, "format_gaps");
   assertSucceeded(format);
   assert.equal(format.details["partitionFields"], 1);
@@ -942,7 +1017,20 @@ test("Iceberg の仮想 FS 読み取りを一通り検証する", async ({ page,
   // 開き直しても同じ指定なら使え、変えた指定は拒否する
   assert.equal(composite.details["reopenedCount"], 3);
   assert.equal(composite.details["mismatchError"], "PartitionSpecMismatchError");
+});
 
+test("Iceberg のパーティション進化と JSON パーティションを検証する", async ({ page }) => {
+  const results = await runScenarios(
+    page,
+    [
+      "partition_evolution",
+      "empty_schema_evolution",
+      "unpublished_schema_evolution",
+      "json_partition",
+      "json_registration_mismatch",
+    ],
+    false,
+  );
   const evolution = scenarioOf(results, "partition_evolution");
   assertSucceeded(evolution);
   // spec の履歴が 2 つあり、現在の spec は identity である
@@ -1048,7 +1136,22 @@ test("Iceberg の仮想 FS 読み取りを一通り検証する", async ({ page,
     2,
     `拒否の後に正しい登録で commit と read ができていない: ${JSON.stringify(jsonRegistrationMismatch.details)}`,
   );
+});
 
+test("Iceberg の登録と保持の境界を検証する", async ({ page }) => {
+  const results = await runScenarios(
+    page,
+    [
+      "prototype_column",
+      "table_kind_mismatch",
+      "committed_table_kind_mismatch",
+      "store_table_kind_mismatch",
+      "retention_partition_unit",
+      "table_retention",
+      "null_partition",
+    ],
+    false,
+  );
   // __proto__ と同名のカラムも、行の組み立てで自身のプロパティになる
   const prototypeColumn = scenarioOf(results, "prototype_column");
   assertSucceeded(prototypeColumn);
@@ -1304,6 +1407,34 @@ test("Iceberg の仮想 FS 読み取りを一通り検証する", async ({ page,
 
   // 開き直しても、NULL の行も含めてすべての行を読める
   assert.equal(nullPartition.details["reopenedCount"], 13);
+});
+
+test("Iceberg の性能シナリオを検証する", async ({ page, browserName }) => {
+  test.skip(browserName !== "chromium", "性能シナリオは Chromium でだけ実行する");
+
+  const results = await runScenarios(page, ["large_events", "large_random"], true);
+  const large = scenarioOf(results, "large_events");
+  assertSucceeded(large);
+  assert.equal(large.details["rows"], 1_000_000);
+  assert.equal(large.details["icebergCount"], 1_000_000);
+  assert.equal(large.details["parquetCount"], 1_000_000);
+  assert.equal(large.details["icebergTotal"], 499_500_000);
+  assert.equal(large.details["parquetTotal"], 499_500_000);
+  assert.equal(large.details["dataFiles"], large.details["segments"]);
+  assert.equal(typeof large.details["ingestMs"], "number");
+  assert.equal(typeof large.details["registerMs"], "number");
+
+  const random = scenarioOf(results, "large_random");
+  assertSucceeded(random);
+  assert.equal(random.details["rows"], 100_000);
+  assert.equal(random.details["icebergCount"], 100_000);
+  assert.equal(random.details["parquetCount"], 100_000);
+  assert.equal(random.details["dataFiles"], random.details["segments"]);
+  assert.ok(Number(random.details["parquetBytes"]) > 1_000_000);
+  assert.ok(
+    Math.abs(Number(random.details["icebergTotal"]) - Number(random.details["parquetTotal"])) <
+      1e-6,
+  );
 });
 
 test("2 つのタブから同じ Iceberg テーブルを読める", async ({ page }) => {

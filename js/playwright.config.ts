@@ -53,6 +53,15 @@ export default defineConfig({
       name: "webkit",
       use: {
         ...devices["iPhone 17"],
+        // macOS の WebKit でページがクラッシュしたときの調査用に、失敗したテストの trace を
+        // 残す。trace のスクリーンショットは macOS の WebKit で IOSurface を保持して
+        // WindowServer を不安定にする報告があるため、スクリーンショットは無効にする。
+        trace: {
+          mode: "retain-on-failure",
+          screenshots: false,
+          snapshots: true,
+          sources: true,
+        },
       },
     },
     {

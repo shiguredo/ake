@@ -284,6 +284,22 @@ jobs:
           path: js/test-results/
           retention-days: 7
           if-no-files-found: ignore
+      # WebKit のページプロセスがクラッシュした場合、Playwright の成果物だけでは原因を
+      # 特定できない。macOS のクラッシュレポートも失敗時に残す
+      - name: macOS のクラッシュレポートを集める
+        if: failure() && runner.os == 'macOS'
+        run: |
+          mkdir -p "$GITHUB_WORKSPACE/crash-reports/user" "$GITHUB_WORKSPACE/crash-reports/system"
+          cp -R "$HOME/Library/Logs/DiagnosticReports/." "$GITHUB_WORKSPACE/crash-reports/user/" 2>/dev/null || true
+          cp -R "/Library/Logs/DiagnosticReports/." "$GITHUB_WORKSPACE/crash-reports/system/" 2>/dev/null || true
+      - name: macOS のクラッシュレポートをアップロードする
+        if: failure() && runner.os == 'macOS'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: macos-crash-reports-${{ matrix.browser }}
+          path: ${{ github.workspace }}/crash-reports
+          retention-days: 7
+          if-no-files-found: ignore
 
   # Slack への通知は、通知先のチャンネルのシークレット (SLACK_CHANNEL) を登録するまで止めておく
   # slack-notify:
