@@ -2,6 +2,7 @@
 
 import { assert, test } from "vite-plus/test";
 
+import { encodeBase64Url } from "../src/base64url.ts";
 import {
   expiryCutoffOf,
   minimumWindowMsOf,
@@ -10,14 +11,32 @@ import {
   partitionSnapshotsByData,
   snapshotAtTime,
 } from "../src/iceberg/retention.ts";
+import type { PartitionDefinition } from "../src/schema.ts";
 import { parseSealedSegmentPath } from "../src/segment_path.ts";
 
 /** テストで使うテーブルの partition spec (受け付けた時刻の 1 時間ごと) */
 const HOUR_SPEC = [{ transform: "hour" } as const];
 
+/** String の identity transform だけを持つ partition spec */
+const STRING_IDENTITY_SPEC = [{ column: "kind", transform: "identity" } as const];
+
 /** spec ID から spec を引く。spec 0 だけを持つテーブルである */
 function specOf(specId: number): readonly { readonly transform: "hour" }[] | undefined {
   return specId === 0 ? HOUR_SPEC : undefined;
+}
+
+/** spec 0 を hour、spec 1 を string identity とするテーブルの spec。spec を変更したテーブルを表す */
+const EVOLVED_SPECS: ReadonlyMap<number, readonly PartitionDefinition[]> = new Map<
+  number,
+  readonly PartitionDefinition[]
+>([
+  [0, HOUR_SPEC],
+  [1, STRING_IDENTITY_SPEC],
+]);
+
+/** spec ID から spec を引く。spec 0 は hour、spec 1 は string identity である */
+function evolvedSpecOf(specId: number) {
+  return EVOLVED_SPECS.get(specId);
 }
 
 /** パーティションの終了時刻を取得し、取得できなければテストを失敗させる */
@@ -81,6 +100,16 @@ test("物理削除は有効な確定済みセグメントのパスに限定す�
       `不正なパスを受け入れた: ${JSON.stringify(invalid)}`,
     );
   }
+});
+
+test("U+FEFF で始まる string identity のパスを、spec 0 にフォールバックせずに扱う", () => {
+  // spec 0 は hour、spec 1 は string identity のテーブルである。U+FEFF で始まる値の
+  // 保存パスは、先頭の U+FEFF を復号で除去すると base64url として一致しなくなり、
+  // パスの解析に失敗する。その場合 spec 0 にフォールバックし、値 transform の
+  // パーティションを時間パーティションとして扱ってしまう。
+  const path = `tables/events/p/v1_s_${encodeBase64Url("\uFEFF")}/000000.parquet`;
+  // 値 transform のパーティションは時間を持たないため、終了時刻は決まらない
+  assert.isUndefined(partitionEndOf({ relativePath: path, partitionStartMs: 0 }, evolvedSpecOf));
 });
 
 test("時間 transform のウィンドウの最小幅は、保持期間の検証に使う単位になる", () => {

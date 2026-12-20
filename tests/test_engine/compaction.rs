@@ -1241,7 +1241,7 @@ fn compacting_a_rewrite_output_keeps_its_inputs_out_of_candidates() {
     );
     storage.run(&mut engine);
     notifications(&mut engine);
-    let rewritten = "tables/clock/p/0/000003.parquet";
+    let rewritten = "tables/clock/p/0/000003-r0-0.parquet";
     assert_eq!(
         sealed_paths(&engine),
         [
@@ -1264,7 +1264,7 @@ fn compacting_a_rewrite_output_keeps_its_inputs_out_of_candidates() {
     let Notification::CompactionCompleted { segment, replaced } = &completed[0] else {
         panic!("コンパクションの完了通知ではない: {completed:?}");
     };
-    assert_eq!(segment.path, "tables/clock/p/0/000001-000003.parquet");
+    assert_eq!(segment.path, "tables/clock/p/0/000001-000003-r0-0.parquet");
     assert_eq!(
         replaced,
         &[inputs[1].clone(), inputs[2].clone(), rewritten_info],
@@ -1291,6 +1291,305 @@ fn compacting_a_rewrite_output_keeps_its_inputs_out_of_candidates() {
     );
 }
 
+/// 隣り合わない入力を書き直そうとしても開始せず、中間のセグメントを失わない。
+#[test]
+fn rewrite_segments_with_schema_rejects_non_adjacent_inputs() {
+    let (mut engine, mut storage, table) = engine_with_three_segments_and_table();
+    let inputs = engine.segments().to_vec();
+    assert_eq!(
+        engine.rewrite_segments_with_schema(
+            table,
+            &[inputs[0].path.clone(), inputs[2].path.clone()],
+            schema(),
+            None,
+            BTreeMap::new(),
+        ),
+        Ok(false),
+        "隣り合わない入力を書き直してはいけない"
+    );
+    assert!(!engine.is_compacting(), "書き直しが始まっている");
+    assert_eq!(
+        sealed_paths(&engine),
+        [
+            inputs[0].path.as_str(),
+            inputs[1].path.as_str(),
+            inputs[2].path.as_str(),
+        ],
+        "書き直しを拒否したのに一覧が変わっている"
+    );
+    // 後から通常のコンパクションを実行しても、中間のセグメントの行が失われない
+    assert_eq!(engine.compact(), Ok(true));
+    storage.run(&mut engine);
+    let completed = notifications(&mut engine);
+    assert_eq!(completed.len(), 1, "コンパクションの完了が 1 回ではない");
+    let Notification::CompactionCompleted { segment, .. } = &completed[0] else {
+        panic!("コンパクションの完了通知ではない: {completed:?}");
+    };
+    assert_eq!(
+        read_values(&storage, &segment.path),
+        [0, 0, 1, 0, 1, 2],
+        "まとめた出力の行が欠けているか、重複している"
+    );
+}
+
+/// 入力に含まれないセグメントが出力の範囲に重なる場合も、書き直しを開始しない。
+#[test]
+fn rewrite_segments_with_schema_rejects_an_input_covered_by_another_segment() {
+    let (mut engine, mut storage, table) = engine_with_three_segments_and_table();
+    let inputs = engine.segments().to_vec();
+    // 3 つのセグメントをまとめた出力を、入力も残したまま作る
+    assert_eq!(engine.rewrite(), Ok(true));
+    storage.run(&mut engine);
+    notifications(&mut engine);
+    let paths = sealed_paths(&engine);
+    assert!(
+        paths.contains(&"tables/clock/p/0/000000-000002.parquet"),
+        "まとめた出力がない: {paths:?}"
+    );
+    // [1,1] は [0,2] に含まれているため、単独で書き直してはいけない
+    assert_eq!(
+        engine.rewrite_segments_with_schema(
+            table,
+            core::slice::from_ref(&inputs[1].path),
+            schema(),
+            None,
+            BTreeMap::new(),
+        ),
+        Ok(false),
+        "包含するセグメントがある入力を書き直してはいけない"
+    );
+}
+
+/// 開いているセグメントと同じ連番を書き直しの出力に使わない。
+#[test]
+fn rewrite_single_segment_does_not_collide_with_an_open_segment() {
+    let (mut engine, mut storage, table) = engine_with_three_segments_and_table();
+    let inputs = engine.segments().to_vec();
+    // 開いているセグメントを 1 つ作る。連番は 3 になる。行グループの目標サイズを
+    // 超える量を追加し、書き込み中のファイルを実際に作らせる
+    engine.append(table, &batch(40_000), 0).expect("追加できる");
+    // 確定済みの [2,2] を 1 つだけ書き直す。出力の連番は 4 になる
+    assert_eq!(
+        engine.rewrite_segments_with_schema(
+            table,
+            core::slice::from_ref(&inputs[2].path),
+            schema(),
+            None,
+            BTreeMap::new(),
+        ),
+        Ok(true),
+        "書き直しが始まっていない"
+    );
+    storage.run(&mut engine);
+    notifications(&mut engine);
+    let paths = sealed_paths(&engine);
+    assert!(
+        paths.contains(&"tables/clock/p/0/000004-r2-2.parquet"),
+        "書き直した出力の連番が開いているセグメントと衝突している: {paths:?}"
+    );
+    assert!(
+        storage
+            .files
+            .contains_key("tables/clock/p/0/000003.parquet.tmp"),
+        "開いているセグメントのファイルが消えている"
+    );
+    // 開いているセグメントを確定しても、書き直した出力と両方の行が読める
+    engine.commit().expect("コミットできる");
+    storage.run(&mut engine);
+    notifications(&mut engine);
+    let paths = sealed_paths(&engine);
+    assert!(paths.contains(&"tables/clock/p/0/000003.parquet"));
+    assert!(paths.contains(&"tables/clock/p/0/000004-r2-2.parquet"));
+}
+
+/// 単一の入力を書き直した置換対応は、再起動後も候補から入力を外す。
+#[test]
+fn rewrite_single_segment_replacement_survives_restart() {
+    let (mut engine, mut storage, table) = engine_with_three_segments_and_table();
+    let inputs = engine.segments().to_vec();
+    assert_eq!(
+        engine.rewrite_segments_with_schema(
+            table,
+            core::slice::from_ref(&inputs[0].path),
+            schema(),
+            None,
+            BTreeMap::new(),
+        ),
+        Ok(true),
+        "書き直しが始まっていない"
+    );
+    storage.run(&mut engine);
+    notifications(&mut engine);
+    let output = "tables/clock/p/0/000003-r0-0.parquet";
+    assert!(
+        sealed_paths(&engine).contains(&output),
+        "書き直しの出力がない"
+    );
+
+    let config = EngineConfig::new();
+    let mut recovered = Engine::new_keeping_superseded_segments(config).expect("設定は正しい");
+    storage.run(&mut recovered);
+    notifications(&mut recovered);
+    assert!(
+        sealed_paths(&recovered).contains(&inputs[0].path.as_str()),
+        "置き換え済みの入力が一覧に残っていない"
+    );
+    assert!(
+        sealed_paths(&recovered).contains(&output),
+        "書き直しの出力が一覧に残っていない"
+    );
+
+    // 置き換え済みの入力を候補に戻さない。残りの [1,2] と出力 [3] だけをまとめる
+    assert_eq!(recovered.compact(), Ok(true), "コンパクションが始まらない");
+    storage.run(&mut recovered);
+    let completed = notifications(&mut recovered);
+    assert_eq!(completed.len(), 1, "コンパクションの完了が 1 回ではない");
+    let Notification::CompactionCompleted { segment, replaced } = &completed[0] else {
+        panic!("コンパクションの完了通知ではない: {completed:?}");
+    };
+    assert_eq!(segment.path, "tables/clock/p/0/000001-000003-r0-0.parquet");
+    assert!(
+        !replaced.iter().any(|input| input.path == inputs[0].path),
+        "置き換え済みの入力がコンパクションの対象に戻っている"
+    );
+    assert_eq!(
+        recovered.compact(),
+        Ok(false),
+        "置き換え済みの入力が再び候補になっている"
+    );
+}
+
+/// 書き直しの出力をさらにまとめても、置き換え元の対応は再起動後に残る。
+#[test]
+fn rewrite_replacement_survives_compaction_and_restart() {
+    let (mut engine, mut storage, table) = engine_with_three_segments_and_table();
+    let inputs = engine.segments().to_vec();
+    assert_eq!(
+        engine.rewrite_segments_with_schema(
+            table,
+            core::slice::from_ref(&inputs[0].path),
+            schema(),
+            None,
+            BTreeMap::new(),
+        ),
+        Ok(true),
+        "書き直しが始まっていない"
+    );
+    storage.run(&mut engine);
+    notifications(&mut engine);
+    // [1,2] と書き直しの出力 [3] をまとめる。出力は置き換え元の [0,0] を記録する
+    assert_eq!(engine.compact(), Ok(true), "コンパクションが始まらない");
+    storage.run(&mut engine);
+    notifications(&mut engine);
+    let merged = "tables/clock/p/0/000001-000003-r0-0.parquet";
+    assert!(
+        sealed_paths(&engine).contains(&merged),
+        "まとめた出力に置き換え元の範囲が記録されていない"
+    );
+
+    let config = EngineConfig::new();
+    let mut recovered = Engine::new_keeping_superseded_segments(config).expect("設定は正しい");
+    storage.run(&mut recovered);
+    notifications(&mut recovered);
+    assert_eq!(
+        recovered.compact(),
+        Ok(false),
+        "置き換え済みの入力がまとめた出力との間で再び候補になっている"
+    );
+}
+
+/// 単一の入力を書き直した置換対応は、既定の復旧で入力を削除する。
+#[test]
+fn rewrite_replacement_is_deleted_on_default_recovery() {
+    let (mut engine, mut storage, table) = engine_with_three_segments_and_table();
+    let inputs = engine.segments().to_vec();
+    assert_eq!(
+        engine.rewrite_segments_with_schema(
+            table,
+            core::slice::from_ref(&inputs[0].path),
+            schema(),
+            None,
+            BTreeMap::new(),
+        ),
+        Ok(true),
+        "書き直しが始まっていない"
+    );
+    storage.run(&mut engine);
+    notifications(&mut engine);
+
+    let config = EngineConfig::new();
+    let mut recovered = Engine::new(config).expect("設定は正しい");
+    storage.run(&mut recovered);
+    assert_eq!(
+        notifications(&mut recovered),
+        vec![Notification::Ready {
+            deleted_incomplete_segments: 0,
+            // 置き換え元の [0,0] だけを削除する
+            deleted_superseded_segments: 1,
+        }],
+        "置き換え元の入力を削除していない"
+    );
+    assert!(
+        !storage.files.contains_key(&inputs[0].path),
+        "置き換え元の入力のファイルが残っている"
+    );
+    let paths = sealed_paths(&recovered);
+    assert!(!paths.contains(&inputs[0].path.as_str()));
+    assert!(paths.contains(&inputs[1].path.as_str()));
+    assert!(paths.contains(&inputs[2].path.as_str()));
+    assert!(paths.contains(&"tables/clock/p/0/000003-r0-0.parquet"));
+}
+
+/// 書き直しの出力をまとめた出力が失敗して退役しても、元の置き換え対応を復元する。
+#[test]
+fn removing_a_compacted_rewrite_output_restores_the_rewrite_mapping() {
+    let (mut engine, mut storage, table) = engine_with_three_segments_and_table();
+    let inputs = engine.segments().to_vec();
+    // [0] を書き直して、置き換え元の範囲を記録した出力 [3] を作る
+    assert_eq!(
+        engine.rewrite_segments_with_schema(
+            table,
+            core::slice::from_ref(&inputs[0].path),
+            schema(),
+            None,
+            BTreeMap::new(),
+        ),
+        Ok(true),
+        "書き直しが始まっていない"
+    );
+    storage.run(&mut engine);
+    notifications(&mut engine);
+    // [1,2] と書き直しの出力 [3] を、入力を残したまままとめる
+    assert_eq!(engine.rewrite(), Ok(true), "まとめが始まらない");
+    storage.run(&mut engine);
+    notifications(&mut engine);
+    let merged = "tables/clock/p/0/000001-000003-r0-0.parquet";
+    assert!(
+        sealed_paths(&engine).contains(&merged),
+        "まとめた出力がない"
+    );
+    // 公開に失敗したとして、まとめた出力を一覧から外す
+    assert_eq!(engine.remove_sealed(&[String::from(merged)]), Ok(1));
+    // 呼び出し側が、公開に失敗した出力のファイルを片付ける
+    storage.files.remove(merged);
+    storage.synced.remove(merged);
+
+    // 残った書き直しの出力のファイル名から、[0] を置き換え済みであることを復元する。
+    // [0] を候補に戻すと、書き直しの出力とまとめて行が重複する
+    assert_eq!(engine.compact(), Ok(true), "コンパクションが始まらない");
+    storage.run(&mut engine);
+    let completed = notifications(&mut engine);
+    assert_eq!(completed.len(), 1, "コンパクションの完了が 1 回ではない");
+    let Notification::CompactionCompleted { segment, replaced } = &completed[0] else {
+        panic!("コンパクションの完了通知ではない: {completed:?}");
+    };
+    assert_eq!(segment.path, merged);
+    assert!(
+        !replaced.iter().any(|input| input.path == inputs[0].path),
+        "置き換え済みの入力が候補に戻っている"
+    );
+}
+
 /// rewrite の出力が一覧から外れたら、置き換え済みの入力を候補へ戻す。
 ///
 /// rewrite は入力を一覧に残すため、通常のコンパクションは置き換え済みの入力を選ばない。
@@ -1301,7 +1600,7 @@ fn compacting_a_rewrite_output_keeps_its_inputs_out_of_candidates() {
 fn removing_a_rewrite_output_restores_its_inputs_as_candidates() {
     let (mut engine, mut storage, table) = engine_with_three_segments_and_table();
     let inputs = engine.segments().to_vec();
-    let rewritten = "tables/clock/p/0/000003.parquet";
+    let rewritten = "tables/clock/p/0/000003-r0-0.parquet";
     assert!(
         engine
             .rewrite_segments_with_schema(

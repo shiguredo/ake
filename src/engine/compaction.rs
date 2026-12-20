@@ -82,6 +82,12 @@ pub(super) struct Compaction {
     ///
     /// 入力の連番をそのまま使うと、元のファイルと名前が重なるため、新しい連番を使う。
     output_sequence: Option<u64>,
+    /// 出力のファイル名に記録する、置き換え元の連番の範囲。
+    ///
+    /// 単一入力の書き直しでは入力そのもの、入力をさらにまとめた場合は、その入力が
+    /// 置き換えた元のセグメントの範囲を記録する。再起動後も置き換え済みの入力を
+    /// 候補に戻さないためである。
+    output_replaced: Vec<(u64, u64)>,
     /// 追加したカラムを埋める既定値。キーはカラムの名前である。
     defaults: BTreeMap<String, DefaultValue>,
     /// 書き直す先のエンコーダー。最初の元のセグメントを読んだときに作る。
@@ -302,6 +308,9 @@ impl Engine {
         if self.compaction.is_some() || paths.is_empty() {
             return Ok(false);
         }
+        // 書き直しの入力に、置き換え済みのセグメントが含まれていないか確かめる。
+        // 公開に失敗した出力の対応も、残った出力のファイル名から復元する
+        self.prune_replaced_inputs();
         let name = self.tables[index].name.clone();
         let mut inputs: Vec<SegmentInfo> = self
             .sealed
@@ -322,18 +331,44 @@ impl Engine {
         if inputs.iter().any(|segment| &segment.partition != partition) {
             return Ok(false);
         }
+        // 入力を連番の昇順に並べ、隣り合っていることを確かめる。間のセグメントを
+        // 含めずに書き直すと、出力が名乗る連番の範囲に中間のセグメントが入り、
+        // 再起動時に置き換え済みとして削除されて行が失われる
+        if inputs
+            .windows(2)
+            .any(|pair| pair[0].last_sequence.checked_add(1) != Some(pair[1].sequence))
+        {
+            return Ok(false);
+        }
+        let first_sequence = first.sequence;
+        let last_sequence = inputs
+            .last()
+            .map(|segment| segment.last_sequence)
+            .unwrap_or(first.last_sequence);
+        // 入力に含まれないセグメントが、出力の連番の範囲に重なる場合も書き直さない。
+        // 包含や交差を許すと、出力に含まれない行が置き換え済みとして扱われる
+        if self.sealed.iter().any(|segment| {
+            segment.table == name
+                && &segment.partition == partition
+                && !paths.iter().any(|path| path == &segment.path)
+                && segment.sequence <= last_sequence
+                && segment.last_sequence >= first_sequence
+        }) {
+            return Ok(false);
+        }
+        // 既に書き直した入力をもう一度書き直すと、出力に同じ行が二重に入る
+        if inputs
+            .iter()
+            .any(|segment| self.replaced_inputs.contains_key(&segment.path))
+        {
+            return Ok(false);
+        }
         // 入力を 1 つだけ書き直す場合は、出力に新しい連番を割り当てる。
-        // 入力の連番を使い回すと、元のファイルと名前が重なるためである
+        // 入力の連番を使い回すと、元のファイルと名前が重なるためである。
+        // 連番は、開いているセグメントも含めて次に使える値から取る
         let output_sequence = if inputs.len() == 1 {
-            let maximum = self
-                .sealed
-                .iter()
-                .filter(|segment| segment.table == name && &segment.partition == partition)
-                .map(|segment| segment.last_sequence)
-                .max()
-                .unwrap_or(first.last_sequence);
-            let sequence = maximum
-                .checked_add(1)
+            let sequence = self
+                .next_sequence(index, partition)
                 .ok_or(Error::SequenceExhausted { table })?;
             // 書き直したセグメントにも連番を割り当てたため、次に開くセグメントの連番を
             // 出力より後ろへ進める。パーティションとテーブルごとに記録する
@@ -454,14 +489,32 @@ impl Engine {
     ) {
         let first = inputs
             .first()
-            .expect("never fails: a compaction has at least two inputs");
+            .expect("never fails: a compaction has at least one input");
+        let mut output_replaced = self.replaced_ranges_of(&inputs);
+        if inputs.len() == 1 {
+            output_replaced.push((first.sequence, first.last_sequence));
+        }
+        let output_replaced = merge_ranges(output_replaced);
         let generation = self.next_compaction;
         self.next_compaction += 1;
         let incomplete_path = match output_sequence {
             Some(sequence) => {
-                partition_path::incomplete_segment_path(&first.table, &first.partition, sequence)
+                if inputs.len() == 1 {
+                    partition_path::incomplete_rewritten_segment_path(
+                        &first.table,
+                        &first.partition,
+                        sequence,
+                        &output_replaced,
+                    )
+                } else {
+                    partition_path::incomplete_segment_path(
+                        &first.table,
+                        &first.partition,
+                        sequence,
+                    )
+                }
             }
-            None => partition_path::incomplete_compacted_segment_path(
+            None => partition_path::incomplete_compacted_segment_path_with_replaced(
                 &first.table,
                 &first.partition,
                 first.sequence,
@@ -469,6 +522,7 @@ impl Engine {
                     .last()
                     .expect("never fails: a compaction has at least one input")
                     .last_sequence,
+                &output_replaced,
             ),
         };
         self.compaction = Some(Compaction {
@@ -476,6 +530,7 @@ impl Engine {
             table: first.table.clone(),
             incomplete_path,
             output_sequence,
+            output_replaced,
             inputs,
             consumed: 0,
             schema: None,
@@ -627,9 +682,6 @@ impl Engine {
     /// 一覧から消える。その入力を候補に戻さないと、カタログが参照している入力を
     /// 永久にまとめられなくなる。
     fn prune_replaced_inputs(&mut self) {
-        if self.replaced_inputs.is_empty() {
-            return;
-        }
         let sealed: BTreeSet<&str> = self
             .sealed
             .iter()
@@ -638,6 +690,66 @@ impl Engine {
         self.replaced_inputs.retain(|input, output| {
             sealed.contains(input.as_str()) && sealed.contains(output.as_str())
         });
+        // 書き直しの出力をまとめた後に公開へ失敗して出力を一覧から外した場合、残った
+        // 書き直しの出力が持つ置き換え元の対応を失うと、置き換え済みの入力が候補に
+        // 戻る。ファイル名に記録した置き換え元の範囲から対応を復元する
+        let mut restored: BTreeMap<String, (u64, String)> = BTreeMap::new();
+        for (input, output) in &self.replaced_inputs {
+            if let Some(parsed) = partition_path::parse_segment_path(output) {
+                restored.insert(input.clone(), (parsed.sequence, output.clone()));
+            }
+        }
+        for segment in &self.sealed {
+            let Some(parsed) = partition_path::parse_segment_path(&segment.path) else {
+                continue;
+            };
+            for &(first, last) in &parsed.replaced {
+                let input = if first == last {
+                    partition_path::segment_path(parsed.table, &parsed.partition, first)
+                } else {
+                    partition_path::compacted_segment_path(
+                        parsed.table,
+                        &parsed.partition,
+                        first,
+                        last,
+                    )
+                };
+                if !sealed.contains(input.as_str()) {
+                    continue;
+                }
+                // 同じ入力を複数の出力が置き換えている場合は、より新しい出力を選ぶ
+                let candidate = (segment.sequence, segment.path.clone());
+                let replace = restored
+                    .get(&input)
+                    .is_none_or(|(sequence, _)| *sequence < candidate.0);
+                if replace {
+                    restored.insert(input, candidate);
+                }
+            }
+        }
+        self.replaced_inputs = restored
+            .into_iter()
+            .map(|(input, (_, output))| (input, output))
+            .collect();
+    }
+
+    /// 入力が置き換えた元のセグメントの連番の範囲を集める。
+    ///
+    /// 入力が書き直しの出力である場合、その出力をさらにまとめると、置き換え元の
+    /// セグメントは新しい出力の連番の範囲の外に残る。新しい出力のファイル名にも
+    /// 置き換え元の範囲を記録し、再起動後も候補から外せるようにする。
+    fn replaced_ranges_of(&self, inputs: &[SegmentInfo]) -> Vec<(u64, u64)> {
+        let mut ranges = Vec::new();
+        for (replaced, output) in &self.replaced_inputs {
+            if !inputs.iter().any(|input| &input.path == output) {
+                continue;
+            }
+            let Some(parsed) = partition_path::parse_segment_path(replaced) else {
+                continue;
+            };
+            ranges.push((parsed.sequence, parsed.last_sequence));
+        }
+        ranges
     }
 
     /// 自動のコンパクションの対象から外すほど、まもなく削除されるパーティションかどうか。
@@ -1048,7 +1160,7 @@ impl Engine {
         let first = compaction
             .inputs
             .first()
-            .expect("never fails: a compaction has at least two inputs");
+            .expect("never fails: a compaction has at least one input");
         let sequence = compaction.output_sequence.unwrap_or(first.sequence);
         let last_sequence = match compaction.output_sequence {
             Some(sequence) => sequence,
@@ -1205,12 +1317,21 @@ fn compacted_path(compaction: &Compaction) -> String {
     let first = compaction
         .inputs
         .first()
-        .expect("never fails: a compaction has at least two inputs");
+        .expect("never fails: a compaction has at least one input");
     match compaction.output_sequence {
         Some(sequence) => {
-            partition_path::segment_path(&compaction.table, &first.partition, sequence)
+            if compaction.inputs.len() == 1 {
+                partition_path::rewritten_segment_path(
+                    &compaction.table,
+                    &first.partition,
+                    sequence,
+                    &compaction.output_replaced,
+                )
+            } else {
+                partition_path::segment_path(&compaction.table, &first.partition, sequence)
+            }
         }
-        None => partition_path::compacted_segment_path(
+        None => partition_path::compacted_segment_path_with_replaced(
             &compaction.table,
             &first.partition,
             first.sequence,
@@ -1219,8 +1340,28 @@ fn compacted_path(compaction: &Compaction) -> String {
                 .last()
                 .expect("never fails: a compaction has at least one input")
                 .last_sequence,
+            &compaction.output_replaced,
         ),
     }
+}
+
+/// 置き換え元の連番の範囲を、重なりと隣接をまとめて並べる。
+///
+/// 隣接する範囲をまとめても、その間に置き換えられていないセグメントの連番は存在しない。
+/// ファイル名に同じ範囲を重複して記録しないためにも使う。
+fn merge_ranges(mut ranges: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
+    ranges.sort_unstable();
+    let mut merged: Vec<(u64, u64)> = Vec::new();
+    for (first, last) in ranges {
+        if let Some(previous) = merged.last_mut()
+            && first <= previous.1.saturating_add(1)
+        {
+            previous.1 = previous.1.max(last);
+            continue;
+        }
+        merged.push((first, last));
+    }
+    merged
 }
 
 /// 行リネージのカラムを除いたスキーマを返す。

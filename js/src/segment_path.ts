@@ -18,9 +18,13 @@ import { decodeBase64Url } from "./base64url.ts";
  *
  * partition spec を変えたテーブルでは、spec 1 以降のディレクトリ名の先頭に `v<specId>_` が
  * 付く (`v1_t3600000.s_YWJj`)。spec 0 は既存の保存パスとの互換性のために付けない。
+ *
+ * 書き直した出力は、連番の範囲に続けて置き換え元の連番の範囲を
+ * `-r<置き換え元の最初>-<置き換え元の最後>` の形で記録する。ここではセグメントとして
+ * 認識し、置き換え元の範囲は解釈しない。
  */
 const SEALED_SEGMENT_PATTERN =
-  /^tables\/(?<table>[A-Za-z0-9_-]{1,64})\/p\/(?<partition>[^/]+)\/(?<first>[0-9]{6,20})(?:-(?<last>[0-9]{6,20}))?\.parquet$/u;
+  /^tables\/(?<table>[A-Za-z0-9_-]{1,64})\/p\/(?<partition>[^/]+)\/(?<first>[0-9]{6,20})(?:-(?<last>[0-9]{6,20}))?(?:-r[0-9]+-[0-9]+)*\.parquet$/u;
 
 /** コンポーネント 1 つの表現。複合キーのコンポーネントは、この形のどれかである */
 const COMPONENT_PATTERN =

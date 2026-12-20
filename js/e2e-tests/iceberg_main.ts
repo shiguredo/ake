@@ -8110,6 +8110,174 @@ async function compactionPublishFailure(directory: string): Promise<Record<strin
 }
 
 /**
+ * コンパクションの公開に失敗しても、その間に別のタブが確定させたセグメントを退役させない
+ *
+ * コンパクションの出力を before と after の差分で求めると、書き換えの最中に別のタブが
+ * 追記して確定させたセグメントも出力に含まれる。公開に失敗したときの退役がその
+ * セグメントまで一覧から外して削除待ちに載せると、その行が公開できなくなる。
+ */
+async function compactionConcurrentAppendFailure(
+  directory: string,
+): Promise<Record<string, unknown>> {
+  const catalogName = catalogNameOf(directory);
+  const tableName = "compact_race_events";
+  const otherTable = "compact_race_other_events";
+  // 1 回のコンパクションで書き直す量を多くし、書き換えの書き込み中に別のタブの追記を
+  // 確定できるだけの時間を稼ぐ。パーティションは値 transform にして、実時刻が時間の
+  // 境界をまたいでも全セグメントが 1 つのパーティションに集まるようにする
+  const rowsPerCommit = 100_000;
+  // 別のタブの追記の確定 (書き込みと同期) より書き換えが十分に長く続く量にする。
+  // 少なすぎると書き換えが先に終わり、確定したセグメントが after の一覧に入らない
+  const commitCount = 24;
+  const partition = { column: "name", transform: "identity" } as const;
+  const store = await openTestStore({
+    directory,
+    catalogName,
+    autoCommit: false,
+    compaction: { automatic: false },
+    snapshotRetention: { minCount: 5 },
+  });
+  // コンパクションの公開を失敗させるために、ストアとは別の接続でカタログを壊す
+  const catalog = await openCatalog(catalogName);
+  // 別のタブとして、共有エンジンへ直接つなぐ raw Store を開く
+  const other = await openConfiguredStore(
+    { directory },
+    {
+      compactionMinSegments: 0,
+      keepSupersededSegments: true,
+      batchIntervalMs: 60_000,
+      // IcebergStore が起動したエンジンと同じセグメントサイズにする
+      segmentMaxBytes: 64 * 1024 * 1024,
+    },
+  );
+  try {
+    const table = await store.openTable(tableName, BASIC_SCHEMA, { partition });
+    for (let commit = 0; commit < commitCount; commit += 1) {
+      const ids = new Int32Array(rowsPerCommit);
+      const values = new Float64Array(rowsPerCommit);
+      const names: string[] = [];
+      for (let row = 0; row < rowsPerCommit; row += 1) {
+        const id = commit * rowsPerCommit + row;
+        ids[row] = id;
+        values[row] = id;
+        names.push("large");
+      }
+      table.appendBatch({ id: ids, value: values, name: names });
+      await store.commit();
+    }
+    // 別のタブが追記するテーブルをこのストアにも登録する。コンパクションの公開は
+    // このストアが登録しているテーブルだけを対象にするためである
+    await store.openTable(otherTable, BASIC_SCHEMA);
+    const otherRaw = await other.table(otherTable, BASIC_SCHEMA, {
+      partitions: [hourPartition()],
+      defaultSpecId: 0,
+    });
+    // コンパクションの公開だけを失敗させるため、コンパクション対象のテーブルの
+    // カタログの記録を壊す。データファイルの一覧と来歴は残すため、書き換えは進む
+    const tableRecord = await catalog.load(tableName);
+    if (tableRecord === undefined) {
+      throw new Error("catalog record is missing");
+    }
+    await catalog.publishMaintenance(
+      [{ ...tableRecord, manifestsJson: "{not a manifest list" }],
+      new Map(),
+      new Set(),
+    );
+
+    const startedAt = performance.now();
+    let compactError = "none";
+    // コンパクションを開始し、書き換えが進んでいる間に別のタブの追記を確定させる。
+    // コンパクションの結果は、追記の確定後に待つ
+    const compacting = (async () => {
+      try {
+        await store.compact();
+      } catch (error) {
+        compactError = errorMessage(error);
+      }
+    })();
+    // 書き換えの出力は、書き込み中は .tmp として現れ、確定する直前に改名される。
+    // .tmp が見えるのは書き換えが始まった後なので、この時点で before の一覧は取れている。
+    // 実時間を待つのではなく、ファイルの存在で書き換えの開始を待つ
+    let rewriteStartedAtMs = -1;
+    for (let attempt = 0; attempt < 5000; attempt += 1) {
+      const files = await listOpfsFiles(directory);
+      const writing = files.some(
+        (file) => file.path.startsWith(`tables/${tableName}/`) && file.path.endsWith(".tmp"),
+      );
+      if (writing) {
+        rewriteStartedAtMs = performance.now() - startedAt;
+        break;
+      }
+      await sleep(2);
+    }
+    if (rewriteStartedAtMs < 0) {
+      throw new Error("the compaction did not start writing an output in time");
+    }
+    // 書き換えが終わる前に、別のタブが行を追記してセグメントを確定させる
+    otherRaw.append({ id: 1, value: 1, name: "concurrent" });
+    await other.commit();
+    const appendedAtMs = performance.now() - startedAt;
+    // 追記を確定した時点で書き換えの一時ファイルが残っていれば、書き換えはまだ
+    // 終わっておらず、確定したセグメントはコンパクションの after の一覧に含まれる
+    const filesAfterAppend = await listOpfsFiles(directory);
+    const rewriteInProgressAfterAppend = filesAfterAppend.some(
+      (file) => file.path.startsWith(`tables/${tableName}/`) && file.path.endsWith(".tmp"),
+    );
+    await compacting;
+    const compactFinishedAtMs = performance.now() - startedAt;
+
+    // コンパクションの失敗後も、別のタブが確定させたセグメントは一覧に残っている
+    const otherSnapshot = await other.snapshot();
+    let otherSegments = 0;
+    let otherSegmentPaths: readonly string[] = [];
+    try {
+      const segments = otherSnapshot.segments.filter((segment) => segment.table === otherTable);
+      otherSegments = segments.length;
+      otherSegmentPaths = segments.map((segment) => segment.path);
+    } finally {
+      await otherSnapshot.close();
+    }
+    const filesAfterFailureList = await listOpfsFiles(directory);
+    const filesAfterFailure = new Set(filesAfterFailureList.map((file) => file.path));
+    const otherFilesExist = otherSegmentPaths.every((path) => filesAfterFailure.has(path));
+
+    // 壊した記録を戻し、残ったセグメントをこのストアの次のコミットで公開する
+    await catalog.publishMaintenance([tableRecord], new Map(), new Set());
+    let publishError = "none";
+    try {
+      await store.commit();
+    } catch (error) {
+      publishError = errorMessage(error);
+    }
+    let readError = "none";
+    let otherRows = -1;
+    try {
+      const rows = await store.read(otherTable);
+      otherRows = rows.length;
+    } catch (error) {
+      readError = errorMessage(error);
+    }
+    return {
+      compactError,
+      rewriteStartedAtMs,
+      appendedAtMs,
+      compactFinishedAtMs,
+      rewriteInProgressAfterAppend,
+      otherSegments,
+      otherFilesExist,
+      publishError,
+      readError,
+      otherRows,
+    };
+  } finally {
+    catalog.close();
+    await other.close();
+    await store.close().catch(() => {});
+    await destroyIcebergStorage(directory, catalogName);
+  }
+}
+
+/**
  * スキーマを広げた commit の後にストアを開き直し、コンパクションできるかを確かめる
  *
  * 開き直すと、エンジンは保存されているファイルから入力と出力の両方を一覧へ戻す。
@@ -9220,6 +9388,7 @@ declare global {
       schemaExtensionAfterCompact: (directory: string) => Promise<Record<string, unknown>>;
       schemaExtensionThenCompaction: (directory: string) => Promise<Record<string, unknown>>;
       compactionPublishFailure: (directory: string) => Promise<Record<string, unknown>>;
+      compactionConcurrentAppendFailure: (directory: string) => Promise<Record<string, unknown>>;
       schemaExtensionReopenCompaction: (directory: string) => Promise<Record<string, unknown>>;
       registrationSync: (directory: string) => Promise<Record<string, unknown>>;
       schemaExtensionBeforeFlush: (directory: string) => Promise<Record<string, unknown>>;
@@ -9308,6 +9477,7 @@ window.icebergExperiment = {
   schemaExtensionAfterCompact,
   schemaExtensionThenCompaction,
   compactionPublishFailure,
+  compactionConcurrentAppendFailure,
   schemaExtensionReopenCompaction,
   registrationSync: registrationSyncScenario,
   schemaExtensionBeforeFlush: schemaExtensionBeforeFlushScenario,

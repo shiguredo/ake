@@ -135,6 +135,10 @@ pub fn encode(value: &Variant) -> Result<VariantValue, Error> {
 /// オブジェクトのフィールドがすべて Shredding された場合は、トップレベルの `value` が
 /// NULL になる。
 ///
+/// 返す値は、渡した `shredding` の定義を保持する。エンコーダーはバッチを追加するときに、
+/// 値が持つ定義とスキーマの定義が、フィールドの数・名前・型・順序のすべてで一致するかを
+/// 確かめる。
+///
 /// エラーを返す条件は [`encode`] と同じである。
 pub fn encode_shredded(
     value: &Variant,
@@ -230,7 +234,13 @@ pub fn encode_shredded(
     Ok(VariantValue::from_shredded(
         metadata,
         encoded,
-        ShreddedVariant::Object { object, fields },
+        ShreddedVariant::Object {
+            // エンコードに使った定義を値に持たせる。バッチを追加するときに、
+            // スキーマの定義と一致するかを確かめるために使う
+            shredding: shredding.clone(),
+            object,
+            fields,
+        },
     ))
 }
 

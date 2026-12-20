@@ -947,6 +947,24 @@ async function retireFailedRewriteOutputs(
   await catalog.publishMaintenance([], new Map(), new Set(paths));
 }
 
+/**
+ * コンパクションの書き換えが確定させた出力セグメントだけを返す
+ *
+ * 書き換えの前後の一覧の差分で求めると、書き換えの間に別のタブの追記やエンジンの
+ * tick で確定したセグメントも出力に含まれる。それらを出力と誤認すると、公開に
+ * 失敗したときに退役させて行を失う。書き換えが返した出力パスに一致するものだけを
+ * 選ぶ。
+ */
+function compactionOutputsOf(
+  segments: readonly SegmentInfo[],
+  outputPath: string | undefined,
+): readonly SegmentInfo[] {
+  if (outputPath === undefined) {
+    return [];
+  }
+  return segments.filter((segment) => segment.path === outputPath);
+}
+
 /** バックグラウンド処理で使う、既定値を補った設定 */
 interface BackgroundTaskSettings extends Required<UnsupportedOptions> {
   readonly autoCommit: boolean;
@@ -4004,9 +4022,19 @@ export class IcebergStore {
 
       const after = await this.#store.snapshotWithoutLease();
       try {
-        // rewrite で追加された出力と、出力が置き換えた元のセグメントを求める
-        const beforeIds = new Set(before.segments.map((segment) => segment.id));
-        const outputs = after.segments.filter((segment) => !beforeIds.has(segment.id));
+        // 書き換えが実際に確定させた出力だけを求める。before と after の差分で
+        // 求めると、書き換えの間に別のタブの追記やエンジンの tick で確定した
+        // セグメントも出力に含まれ、公開に失敗したときに退役させて行を失う
+        const outputs = compactionOutputsOf(after.segments, result.path);
+        // 書き換えが出力を作ったのに一覧から見つからない場合は、公開する出力を
+        // 特定できない。置き換えた入力だけをカタログから外して行を失わないよう、
+        // 黙って続けずにエラーにする
+        if (result.compacted > 0 && outputs.length === 0) {
+          throw new Error(
+            `compaction output is missing from the sealed segments: path=${result.path ?? "undefined"}, compacted=${result.compacted}`,
+          );
+        }
+        // 出力が置き換えた元のセグメントを求める
         const replaced = before.segments.filter(
           (input) =>
             currentPaths.has(input.path) &&
@@ -4024,6 +4052,8 @@ export class IcebergStore {
         );
         const replacedIds = new Set(replaced.map((segment) => segment.id));
         // 過去版と未公開のファイルは引き継がない。現在の版と今回の出力だけを公開する。
+        // 書き換えの間に別のタブが確定させたセグメントは含めない。未公開のまま残し、
+        // そのタブのコミットまたはこのストアの次のコミットで公開する
         const catalogSegments = [
           ...before.segments.filter(
             (segment) => currentPaths.has(segment.path) && !replacedIds.has(segment.id),

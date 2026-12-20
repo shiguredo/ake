@@ -22,8 +22,14 @@ const VALUES: ReadonlyMap<string, number> = new Map(
   ALPHABET.split("").map((character, index) => [character, index]),
 );
 
-/** 復号したバイト列を UTF-8 の文字列として読む。読めなければ undefined を返す */
-const UTF8_DECODER = new TextDecoder("utf-8", { fatal: true });
+/**
+ * 復号したバイト列を UTF-8 の文字列として読む。読めなければ undefined を返す
+ *
+ * `ignoreBOM: true` を指定して、先頭の U+FEFF を除去しない。既定の `ignoreBOM: false` は
+ * 先頭の U+FEFF を BOM とみなして落とすため、U+FEFF で始まる文字列を往復させると
+ * 別の文字列になり、書き出した表現と一致しなくなる。U+FEFF も文字列の値の一部である。
+ */
+const UTF8_DECODER = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 
 /**
  * 文字列を URL-safe base64 (パディングなし) にする

@@ -34,6 +34,18 @@ function statisticsOf(
   };
 }
 
+/** 文字列カラム (label, field ID 1) の下限と上限を持つ統計を作る */
+function stringStatisticsOf(lower: string, upper: string): ManifestColumnStatistics {
+  const encoder = new TextEncoder();
+  return {
+    columnSizes: new Map(),
+    valueCounts: new Map([[1, 4n]]),
+    nullValueCounts: new Map([[1, 0n]]),
+    lowerBounds: new Map([[1, encoder.encode(lower)]]),
+    upperBounds: new Map([[1, encoder.encode(upper)]]),
+  };
+}
+
 test("行のフィルタは比較と論理演算を評価する", () => {
   const row = { value: 15, label: "x" };
   assert.equal(matchesFilter(row, { column: "value", op: "eq", value: 15 }), true);
@@ -83,6 +95,36 @@ test("統計から一致しないと分かるファイルは読まない", () =>
   assert.equal(
     mayMatchStatistics(statistics, FIELDS, { column: "value", op: "gte", value: 20 }),
     true,
+  );
+});
+
+test("文字列の統計の下限と上限が先頭に U+FEFF を含んでも、一致する値を刈らない", () => {
+  // U+FEFF は UTF-8 で EF BB BF の 3 バイトになる。統計の境界を読むときに先頭の
+  // U+FEFF を除去してしまうと、下限と上限が実際の値より小さくなり、範囲内にある
+  // フィルタの値を範囲外と誤判定して、一致するファイルを読まなくなる。
+  const statistics = stringStatisticsOf("\uFEFFa", "\uFEFFz");
+  // 下限と上限の間にある値は、ファイルに一致する行がある可能性があるため読む
+  assert.equal(
+    mayMatchStatistics(statistics, FIELDS, { column: "label", op: "eq", value: "\uFEFFm" }),
+    true,
+  );
+  // 下限と上限に一致する値も読む
+  assert.equal(
+    mayMatchStatistics(statistics, FIELDS, { column: "label", op: "eq", value: "\uFEFFa" }),
+    true,
+  );
+  assert.equal(
+    mayMatchStatistics(statistics, FIELDS, { column: "label", op: "eq", value: "\uFEFFz" }),
+    true,
+  );
+  // 範囲外の値は刈る
+  assert.equal(
+    mayMatchStatistics(statistics, FIELDS, { column: "label", op: "eq", value: "a" }),
+    false,
+  );
+  assert.equal(
+    mayMatchStatistics(statistics, FIELDS, { column: "label", op: "eq", value: "z" }),
+    false,
   );
 });
 

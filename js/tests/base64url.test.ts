@@ -39,6 +39,23 @@ test("符号化した文字列は元の文字列へ戻せる", () => {
   }
 });
 
+test("先頭の U+FEFF を含む文字列もそのまま往復する", () => {
+  // U+FEFF は UTF-8 で EF BB BF の 3 バイトになる。TextDecoder の既定の
+  // `ignoreBOM: false` は先頭の U+FEFF を BOM とみなして除去するため、復号した文字列が
+  // 符号化前と一致しなくなる。U+FEFF は文字列の値の一部であり、先頭でも先頭以外でも
+  // 保持しなければならない。
+  for (const value of ["\uFEFF", "a\uFEFF", "\uFEFFa", "a\uFEFFb"]) {
+    const encoded = encodeBase64Url(value);
+    assert.equal(
+      decodeBase64Url(encoded),
+      value,
+      `U+FEFF を含む文字列の往復に失敗した: value=${JSON.stringify(value)}`,
+    );
+  }
+  // U+FEFF 単独の符号化結果を固定する
+  assert.equal(encodeBase64Url("\uFEFF"), "77u_");
+});
+
 test("不正な文字列は復号しない", () => {
   for (const encoded of [
     // 標準の base64 の文字 (URL-safe ではない)

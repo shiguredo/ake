@@ -5,12 +5,13 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::parquet::error::Error;
-use crate::parquet::schema::DataType;
+use crate::parquet::schema::{DataType, VariantShredding};
 
 /// Variant Binary Encoding でエンコード済みの、Variant の値 1 つ分。
 ///
 /// メタデータ (キーの辞書) と値の 2 つのバイト列からなる。Shredding する場合は、
-/// 仕様の `value` と `typed_value` に分けた形も持つ。
+/// 仕様の `value` と `typed_value` に分けた形と、そのときに使った Shredding の定義も持つ。
+/// 定義を持つことで、バッチを追加するときにスキーマの定義と一致するかを確かめられる。
 ///
 /// 根拠: Apache Parquet Format の VariantEncoding.md と、VariantShredding.md。
 /// フォーマットは後方互換を保って拡張されるが、将来変更される可能性はある。
@@ -96,6 +97,10 @@ pub(crate) enum ShreddedVariant {
     NotObject,
     /// 値がオブジェクトである。`value` と `typed_value` に分けて書く。
     Object {
+        /// この値をエンコードするときに使った Shredding の定義。
+        ///
+        /// フィールドの名前・型・順序が、スキーマの定義と一致するかを確かめるために持つ。
+        shredding: VariantShredding,
         /// トップレベルの `value` に書く値。Shredding したフィールド以外が残らない場合は
         /// `None`。
         object: Option<Vec<u8>>,
@@ -109,7 +114,9 @@ impl ShreddedVariant {
     fn estimated_bytes(&self) -> usize {
         match self {
             ShreddedVariant::NotObject => 0,
-            ShreddedVariant::Object { object, fields } => {
+            // Shredding の定義はスキーマのフィールド数に比例する小さな値であり、
+            // 値のデータ本体の見積もりには含めない
+            ShreddedVariant::Object { object, fields, .. } => {
                 let object = object.as_ref().map_or(0, Vec::len);
                 fields.iter().fold(object, |total, field| {
                     total.saturating_add(field.estimated_bytes())

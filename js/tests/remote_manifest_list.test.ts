@@ -103,13 +103,14 @@ async function manifestListFixture(options: {
   };
   readonly codec: "null" | "deflate";
   readonly keyMetadata?: Uint8Array;
+  readonly manifestPath?: string;
   readonly partitionSummaries?: readonly {
     readonly containsNull: boolean;
     readonly lower?: Uint8Array;
     readonly upper?: Uint8Array;
   }[];
 }): Promise<Uint8Array> {
-  const { countNames, codec, keyMetadata, partitionSummaries } = options;
+  const { countNames, codec, keyMetadata, manifestPath, partitionSummaries } = options;
   const schema = {
     type: "record",
     name: "manifest_file",
@@ -151,7 +152,7 @@ async function manifestListFixture(options: {
     ],
   };
   const record: number[] = [
-    ...avroString("s3://warehouse/test/tables/events/metadata/m1.avro"),
+    ...avroString(manifestPath ?? "s3://warehouse/test/tables/events/metadata/m1.avro"),
     ...avroLong(123n),
     ...avroInt(0),
     ...avroInt(0),
@@ -337,6 +338,33 @@ test("int と string の partition 要約と、境界を持たない要約を読
     { partitionKinds: ["void"] },
   );
   assert.deepEqual(withoutBounds[0]?.partitionSummaries, [{ containsNull: true }]);
+});
+
+test("Avro の文字列と文字列パーティション境界の先頭の U+FEFF を保持する", async () => {
+  // U+FEFF は UTF-8 で EF BB BF の 3 バイトになる。Avro の string と string パーティションの
+  // 境界は任意の文字列を運ぶため、復号で先頭の U+FEFF を除去してはならない。
+  const manifestPath = "\uFEFFs3://warehouse/test/tables/events/metadata/m1.avro";
+  const lower = new TextEncoder().encode("\uFEFFa");
+  const upper = new TextEncoder().encode("\uFEFFz");
+  const entries = await readManifestList(
+    await manifestListFixture({
+      countNames: {
+        added: "added_files_count",
+        existing: "existing_files_count",
+        deleted: "deleted_files_count",
+      },
+      codec: "null",
+      manifestPath,
+      partitionSummaries: [{ containsNull: false, lower, upper }],
+    }),
+    { partitionKinds: ["string"] },
+  );
+  const [entry] = entries;
+  assert.ok(entry !== undefined);
+  assert.equal(entry.manifestPath, manifestPath);
+  assert.deepEqual(entry.partitionSummaries, [
+    { containsNull: false, kind: "string", minimum: "\uFEFFa", maximum: "\uFEFFz" },
+  ]);
 });
 
 test("partition 要約の個数が spec と合わない場合は拒否する", async () => {

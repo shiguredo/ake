@@ -8,6 +8,7 @@
 
 use ake::parquet::column::{Column, ColumnBatch, Values, VariantValue};
 use ake::parquet::encoder::{EncoderOptions, ParquetEncoder};
+use ake::parquet::error::Error;
 use ake::parquet::reader::{ParquetReader, read_footer};
 use ake::parquet::schema::{DataType, Field, Schema, VariantShreddedField, VariantShredding};
 use ake::parquet::variant::{self, Variant};
@@ -92,6 +93,48 @@ fn write_file(shredding: Option<&VariantShredding>, values: &[Option<Variant>]) 
     encoder.append_batch(&batch).expect("バッチを追加できる");
     encoder.finish().expect("エンコーダーを終了できる");
     encoder.drain()
+}
+
+/// 1 つの VARIANT カラムを持つエンコーダーを、指定した Shredding の定義で作る。
+fn encoder_with_shredding(shredding: VariantShredding) -> ParquetEncoder {
+    let field = Field::new("event", DataType::Variant)
+        .with_variant_shredding(shredding)
+        .expect("VARIANT のカラムに Shredding を指定できる");
+    let schema = Schema::new(vec![field]).expect("スキーマは正しい");
+    ParquetEncoder::new(schema, EncoderOptions::default())
+}
+
+/// スキーマと違う定義でエンコードした値が、バッチの追加で拒否されることを確かめる。
+///
+/// 拒否したバッチがバッファに残らず、書き出してもローグループが作られないことも確かめる。
+fn assert_shredding_rejected(
+    shredding: VariantShredding,
+    value: Variant,
+    value_shredding: &VariantShredding,
+    expected: Error,
+    message: &str,
+) {
+    let mut encoder = encoder_with_shredding(shredding);
+    let encoded = variant::encode_shredded(&value, value_shredding)
+        .expect("値は値側の Shredding の定義でエンコードできる");
+    let batch = ColumnBatch::new(vec![Column::variant(vec![encoded])]).expect("バッチは正しい");
+    let error = encoder
+        .append_batch(&batch)
+        .expect_err("スキーマと定義の違う値は拒否される");
+    assert_eq!(error, expected, "{message}: エラーの内容");
+    assert_eq!(
+        encoder.buffered_rows(),
+        0,
+        "{message}: 拒否したバッチがバッファに残っている"
+    );
+    encoder
+        .flush_row_group()
+        .expect("バッファが空なら何も書き出さない");
+    assert_eq!(
+        encoder.num_row_groups(),
+        0,
+        "{message}: 拒否したバッチのローグループが書き出されている"
+    );
 }
 
 /// 書き出したファイルを読み戻し、行ごとの Variant の値を返す。
@@ -333,11 +376,86 @@ fn values_that_do_not_match_the_shredding_are_rejected() {
         .expect_err("Shredding の定義に合わない値は拒否される");
     assert_eq!(
         error,
-        ake::parquet::error::Error::VariantShreddingMismatch {
+        Error::VariantShreddingMismatch {
             expected: 2,
             actual: 0,
         },
         "Shredding したフィールドの数の違いを報告する",
+    );
+}
+
+/// フィールドの数が同じでも、型が違う Shredding の定義でエンコードした値は拒否される。
+///
+/// 型を確かめずに書き出すと、`typed_value` の書き出しでパニックする。
+#[test]
+fn values_shredded_with_different_field_types_are_rejected() {
+    let value_shredding = define(&[
+        ("event_type", DataType::Int64),
+        ("event_ts", DataType::String),
+    ]);
+    let value = json(r#"{"event_type":1,"event_ts":"2024-10-24"}"#);
+    assert_shredding_rejected(
+        event_shredding(),
+        value,
+        &value_shredding,
+        Error::VariantShreddingDefinitionMismatch {
+            index: 0,
+            expected_name: "event_type".to_string(),
+            actual_name: "event_type".to_string(),
+            expected_type: DataType::String,
+            actual_type: DataType::Int64,
+        },
+        "フィールドの型が違う値",
+    );
+}
+
+/// フィールドの数が同じでも、名前が違う Shredding の定義でエンコードした値は拒否される。
+///
+/// 名前を確かめずに書き出すと、値がスキーマのフィールド名の下に公開されてしまう。
+#[test]
+fn values_shredded_with_different_field_names_are_rejected() {
+    let value_shredding = define(&[
+        ("event_kind", DataType::String),
+        ("event_time", DataType::Int64),
+    ]);
+    let value = json(r#"{"event_kind":"noop","event_time":1729794114937}"#);
+    assert_shredding_rejected(
+        event_shredding(),
+        value,
+        &value_shredding,
+        Error::VariantShreddingDefinitionMismatch {
+            index: 0,
+            expected_name: "event_type".to_string(),
+            actual_name: "event_kind".to_string(),
+            expected_type: DataType::String,
+            actual_type: DataType::String,
+        },
+        "フィールドの名前が違う値",
+    );
+}
+
+/// フィールドの数と種類が同じでも、順序が違う Shredding の定義でエンコードした値は拒否される。
+///
+/// 順序を確かめずに書き出すと、位置の合わない `typed_value` を書いてしまう。
+#[test]
+fn values_shredded_with_different_field_order_are_rejected() {
+    let value_shredding = define(&[
+        ("event_ts", DataType::Int64),
+        ("event_type", DataType::String),
+    ]);
+    let value = json(r#"{"event_type":"noop","event_ts":1729794114937}"#);
+    assert_shredding_rejected(
+        event_shredding(),
+        value,
+        &value_shredding,
+        Error::VariantShreddingDefinitionMismatch {
+            index: 0,
+            expected_name: "event_type".to_string(),
+            actual_name: "event_ts".to_string(),
+            expected_type: DataType::String,
+            actual_type: DataType::Int64,
+        },
+        "フィールドの順序が違う値",
     );
 }
 

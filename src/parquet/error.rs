@@ -106,15 +106,35 @@ pub enum Error {
         /// 正しくないと判断した理由。
         reason: &'static str,
     },
-    /// Variant の値が、スキーマが定める Shredding の定義と一致しない。
+    /// Variant の値が持つ Shredding したフィールドの数が、スキーマの定義と一致しない。
+    ///
+    /// Shredding されていない値は、フィールドの数が 0 として扱う。
     ///
     /// Shredding するカラムへは、[`crate::parquet::variant::encode_shredded`] が返す値を
-    /// 渡さなければならない。
+    /// 渡さなければならない。フィールドの数は同じで、名前・型・順序が異なる場合は
+    /// [`Error::VariantShreddingDefinitionMismatch`] を返す。
     VariantShreddingMismatch {
         /// スキーマが定める、Shredding したフィールドの数。
         expected: usize,
         /// 値が持つ、Shredding したフィールドの数。
         actual: usize,
+    },
+    /// Variant の値が持つ Shredding の定義が、スキーマの定義と一致しない。
+    ///
+    /// フィールドの数は同じだが、名前・型・順序のいずれかが異なる場合に返す。
+    /// Shredding するカラムへは、スキーマと同じ定義で
+    /// [`crate::parquet::variant::encode_shredded`] した値を渡さなければならない。
+    VariantShreddingDefinitionMismatch {
+        /// 一致しなかったフィールドの位置。
+        index: usize,
+        /// スキーマが定めるフィールドの名前。
+        expected_name: String,
+        /// 値が持つフィールドの名前。
+        actual_name: String,
+        /// スキーマが定めるフィールドのデータ型。
+        expected_type: DataType,
+        /// 値が持つフィールドのデータ型。
+        actual_type: DataType,
     },
     /// 読もうとしたバイト列が、Parquet ファイルとして正しくない。
     ///
@@ -234,6 +254,16 @@ impl core::fmt::Display for Error {
             Error::VariantShreddingMismatch { expected, actual } => write!(
                 f,
                 "variant shredding mismatch: expected={expected}, actual={actual}"
+            ),
+            Error::VariantShreddingDefinitionMismatch {
+                index,
+                expected_name,
+                actual_name,
+                expected_type,
+                actual_type,
+            } => write!(
+                f,
+                "variant shredding definition mismatch: index={index}, expected_name={expected_name:?}, actual_name={actual_name:?}, expected_type={expected_type:?}, actual_type={actual_type:?}"
             ),
             Error::InvalidFile { reason } => write!(f, "invalid parquet file: reason={reason}"),
             Error::UnsupportedFile { reason } => {

@@ -2409,6 +2409,8 @@ impl Engine {
     fn recover_segments(&mut self, entries: Vec<FileEntry>) -> Result<(), Error> {
         let mut complete_segments = Vec::new();
         let mut incomplete_paths = Vec::new();
+        // 単一の入力を書き直した出力が記録する、置き換え元のパスと出力のパス
+        let mut replaced_mappings: Vec<(String, String)> = Vec::new();
         let mut next_sequences: BTreeMap<String, BTreeMap<PartitionKey, Option<u64>>> =
             BTreeMap::new();
 
@@ -2447,6 +2449,19 @@ impl Engine {
             if incomplete {
                 incomplete_paths.push(entry.path);
             } else {
+                for (replaced_first, replaced_last) in parsed.replaced {
+                    let input_path = if replaced_first == replaced_last {
+                        partition_path::segment_path(&table, &partition, replaced_first)
+                    } else {
+                        partition_path::compacted_segment_path(
+                            &table,
+                            &partition,
+                            replaced_first,
+                            replaced_last,
+                        )
+                    };
+                    replaced_mappings.push((input_path, entry.path.clone()));
+                }
                 complete_segments.push(SegmentInfo {
                     path: entry.path,
                     table,
@@ -2468,7 +2483,7 @@ impl Engine {
         self.sealed = complete_segments;
         // 置き換え済みのセグメントを残す場合でも、列挙の結果に同じパスが 2 回現れた場合は
         // 1 つだけを残す
-        let deleted_superseded_segments = if self.recovery_keeps_superseded_segments {
+        let mut deleted_superseded_segments = if self.recovery_keeps_superseded_segments {
             self.dedupe_sealed_segments();
             0
         } else {
@@ -2476,6 +2491,31 @@ impl Engine {
         };
         self.sealed
             .sort_by(|left, right| left.path.cmp(&right.path));
+        // 単一の入力を書き直した出力は、出力の連番が入力の範囲の外にあるため、
+        // 連番の範囲だけでは置き換え済みの入力を判定できない。ファイル名に記録した
+        // 置き換え元の範囲から対応を復元する
+        let mut sealed_paths: BTreeSet<String> = self
+            .sealed
+            .iter()
+            .map(|segment| segment.path.clone())
+            .collect();
+        for (input_path, output_path) in replaced_mappings {
+            if !sealed_paths.contains(&output_path) || !sealed_paths.contains(&input_path) {
+                continue;
+            }
+            if self.recovery_keeps_superseded_segments {
+                self.replaced_inputs.insert(input_path, output_path);
+            } else {
+                self.sealed.retain(|segment| segment.path != input_path);
+                sealed_paths.remove(&input_path);
+                deleted_superseded_segments += 1;
+                let operation = self.new_operation(OperationKind::Cleanup, 0);
+                self.actions.push_back(Action::Delete {
+                    operation,
+                    path: input_path,
+                });
+            }
+        }
 
         // 期限切れに見える復旧データは、確定済みの一覧から外さずに集計だけする。パーティション
         // の終了時刻はテーブルの spec の時間 transform から決まるため、集計はテーブルを登録した
