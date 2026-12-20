@@ -6800,21 +6800,31 @@ const SCENARIOS: readonly {
   { name: "large_random", run: largeRandomScenario },
 ];
 
-/** すべてのシナリオを順に実行する */
 /** runAll の設定 */
 export interface RunAllOptions {
   /** 性能を測る大きなシナリオを含めるかどうか。省略した場合は含める */
   readonly includePerformance?: boolean;
+  /** 実行するシナリオの名前。省略した場合はすべて実行する */
+  readonly names?: readonly string[];
 }
 
 /** 性能を測るシナリオの名前 */
 const PERFORMANCE_SCENARIO_NAMES: ReadonlySet<string> = new Set(["large_events", "large_random"]);
 
 async function runAll(options: RunAllOptions = {}): Promise<readonly ScenarioResult[]> {
-  const scenarios =
-    options.includePerformance === false
-      ? SCENARIOS.filter((scenario) => !PERFORMANCE_SCENARIO_NAMES.has(scenario.name))
-      : SCENARIOS;
+  const requested = options.names;
+  if (requested !== undefined) {
+    const known = new Set(SCENARIOS.map((scenario) => scenario.name));
+    const unknown = requested.filter((name) => !known.has(name));
+    if (unknown.length > 0) {
+      throw new Error(`unknown scenario: names=${unknown.join(",")}`);
+    }
+  }
+  const scenarios = SCENARIOS.filter(
+    (scenario) =>
+      (requested === undefined || requested.includes(scenario.name)) &&
+      (options.includePerformance !== false || !PERFORMANCE_SCENARIO_NAMES.has(scenario.name)),
+  );
   const results: ScenarioResult[] = [];
   for (const scenario of scenarios) {
     // eslint-disable-next-line no-console
