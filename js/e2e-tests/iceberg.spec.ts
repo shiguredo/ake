@@ -3474,3 +3474,67 @@ test("スキーマ拡張の後に開き直したストアでも、コンパク�
   assert.equal(result["secondError"], "none");
   assert.equal(result["count"], 2);
 });
+
+test("Iceberg ストアを二重に閉じても後処理が重複せず、閉じた後に開き直せる", async ({ page }) => {
+  // 1 回目の close の完了を待たずに 2 回目を呼ぶ。2 回目が 1 回目の完了を待たずに
+  // 解決すると、カタログの排他や開いているカタログが残り、同じタブで開き直せない
+  const directory = `iceberg-close-twice-${crypto.randomUUID()}`;
+  await page.goto("/iceberg.html");
+  await page.waitForFunction(() => typeof window.icebergExperiment === "object");
+  const result = await page.evaluate(
+    (name) => window.icebergExperiment.closeTwice(name),
+    directory,
+  );
+  assert.equal(result["firstError"], "none", "1 回目の close が失敗している");
+  assert.equal(result["secondError"], "none", "2 回目の close が失敗している");
+  assert.equal(result["reopenError"], "none", "2 回目の close が 1 回目の完了を待っていない");
+  assert.equal(result["rows"], 1, "閉じた後に開き直して行を読めない");
+});
+
+test("行リネージを持たない古いカタログのテーブルは期限切れにせず、ほかのテーブルの期限切れは続ける", async ({
+  page,
+}) => {
+  // 古いカタログの記録では、データファイルに先頭の行 ID が無い。保守用のスナップショットを
+  // 組み立てられないため、そのテーブルだけ期限切れの対象から外し、commit 全体を失敗させない
+  const directory = `iceberg-old-lineage-expiry-${crypto.randomUUID()}`;
+  await page.goto("/iceberg.html");
+  await page.waitForFunction(() => typeof window.icebergExperiment === "object");
+  const result = await page.evaluate(
+    (name) => window.icebergExperiment.oldLineageExpiry(name),
+    directory,
+  );
+  assert.equal(result["commitError"], "none", "古いカタログのテーブルのせいで commit が失敗した");
+  assert.equal(result["legacyCount"], 1, "行リネージの無いテーブルのデータが消えている");
+  assert.equal(result["normalCount"], 0, "行リネージのあるテーブルが期限切れになっていない");
+  assert.equal(
+    result["oldDeleteCount"],
+    1,
+    "削除ベクターの来歴が無いテーブルが期限切れになっている",
+  );
+});
+
+test("送信状態のデータベースを開けなかった後、同じインスタンスで開き直せる", async ({ page }) => {
+  // 拒否された Promise をキャッシュすると、障害が解消した後も同じ失敗を返し続ける
+  await page.goto("/iceberg.html");
+  await page.waitForFunction(() => typeof window.icebergExperiment === "object");
+  const result = await page.evaluate(() => window.icebergExperiment.pushStateRetry());
+  assert.match(String(result["firstError"]), /version/u, "最初の失敗を確かめていない");
+  assert.equal(result["retryError"], "", "失敗した Promise を残して再試行できなくなっている");
+  assert.deepEqual(result["keys"], [], "開き直したデータベースの状態が違う");
+});
+
+test("ワーカーとの接続が失われたとき、開いているスナップショットの読み取りロックを解放する", async ({
+  page,
+}) => {
+  // スナップショットを開いたままワーカーが止まると、カタログの読み取りロックを解放する
+  // 手段がなくなり、同じタブでも別のタブでもストアを開き直せなくなる
+  const directory = `iceberg-terminate-${crypto.randomUUID()}`;
+  await page.goto("/iceberg.html");
+  await page.waitForFunction(() => typeof window.icebergExperiment === "object");
+  const result = await page.evaluate(
+    (name) => window.icebergExperiment.icebergTerminate(name),
+    directory,
+  );
+  assert.equal(result["reopenError"], "none", "ワーカー終了後にストアを開き直せない");
+  assert.equal(result["rows"], 1, "開き直したストアから行を読めない");
+});

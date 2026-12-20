@@ -734,7 +734,8 @@ export class RowBuffer {
    * 並び順で、足りない NULL を許容しないカラムを検証する。
    *
    * NULL を許容するカラムは、null または undefined を渡すか、プロパティごと省略すると
-   * NULL になる。NULL を許容しないカラムを省略した場合は例外を投げる。
+   * NULL になる。NULL を許容しないカラムを省略した場合は、既定値があればそれを使い、
+   * 無ければ例外を投げる。既定値は NULL を許容するカラムの省略には使わない。
    */
   append(row: Readonly<Record<string, unknown>>): void {
     const fields = this.#fields;
@@ -889,15 +890,16 @@ export function columnsFromBatch(
     if (values !== undefined) {
       return columnFromValues(field, values);
     }
-    // 値を省略したカラムは、既定値か NULL で埋める
-    const fallback = defaults.get(field.name);
-    if (fallback !== undefined) {
-      return columnOf(
-        field,
-        Array.from({ length: rowCount }, () => fallback),
-      );
-    }
+    // 値を省略したカラムは、NULL を許容しない場合だけ既定値で埋める。NULL を許容する
+    // カラムは、既定値があっても省略を NULL として扱う。行の追加と同じ規則にする
     if (!field.nullable) {
+      const fallback = defaults.get(field.name);
+      if (fallback !== undefined) {
+        return columnOf(
+          field,
+          Array.from({ length: rowCount }, () => fallback),
+        );
+      }
       // oxlint-disable-next-line unicorn/no-useless-undefined -- undefined を渡した場合と同じエラーにする
       validate(field, undefined);
     }

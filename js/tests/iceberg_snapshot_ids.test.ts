@@ -9,7 +9,7 @@ import { assert, test } from "vite-plus/test";
 import { readParquetColumns, readParquetFooter } from "../src/api/parquet.ts";
 import type { CatalogRecord } from "../src/iceberg/catalog.ts";
 import { encodeIcebergSnapshot, fieldsForJson } from "../src/iceberg/encode.ts";
-import type { EncodedIcebergSnapshot } from "../src/iceberg/encode.ts";
+import type { EncodedIcebergSnapshot, FileForEncoding } from "../src/iceberg/encode.ts";
 import { parquetFieldIdsOf, recoveredFieldIdsOf } from "../src/iceberg/store.ts";
 import type { JsonColumnDefinition, JsonSchema } from "../src/json.ts";
 import { normalizePartition } from "../src/partition.ts";
@@ -24,6 +24,8 @@ import { MemoryStorage } from "../src/storage/memory.ts";
 import { initWasm } from "../src/wasm.ts";
 import {
   at,
+  buildTwoPartitionRecord,
+  dataFilesOf,
   DIRECTORY,
   startTestEngine,
   TABLE,
@@ -633,5 +635,53 @@ test("JSON テーブルの Footer は payload の Shredding のキーと型を�
     assert.isUndefined(status.shredding);
   } finally {
     await engine.close();
+  }
+});
+
+test("来歴の欠けた古いカタログのファイルは、保守処理で受け入れない", async () => {
+  await initialize();
+  const record = await buildTwoPartitionRecord();
+  const files = dataFilesOf(record);
+  const removed = at(files, 0);
+  // 古いカタログを模して、データファイルから来歴の項目を消す。来歴が全く無い場合と、
+  // 追加時の情報だけがあって先頭の行 ID が無い場合の両方を確かめる
+  const stripVariants = [
+    (file: (typeof files)[number]) => {
+      const {
+        firstRowId: _firstRowId,
+        addedSnapshotId: _addedSnapshotId,
+        dataSequenceNumber: _dataSequenceNumber,
+        ...rest
+      } = file;
+      return rest;
+    },
+    (file: (typeof files)[number]) => {
+      const { firstRowId: _firstRowId, ...rest } = file;
+      return rest;
+    },
+  ];
+  for (const strip of stripVariants) {
+    const oldFiles = record.dataFiles.map(strip);
+    const oldRecord: CatalogRecord = { ...record, dataFiles: oldFiles };
+    // 削除するファイルには削除の印を付け、残りのファイルと一緒に保守処理へ渡す
+    const deletionFiles: FileForEncoding[] = [];
+    for (const file of oldFiles) {
+      deletionFiles.push({
+        ...file,
+        deleted: file.relativePath === removed.relativePath,
+      });
+    }
+    // 先頭の行 ID の無い既存ファイルに新しい行 ID を割り当てると、既存の行の来歴が
+    // 変わる。保守処理は、呼び出し側が来歴を渡すまで受け入れない
+    const rejected: unknown = await encodeIcebergSnapshot({
+      directory: DIRECTORY,
+      table: TABLE,
+      previous: oldRecord,
+      version: oldRecord.version + 1,
+      operation: "delete",
+      files: deletionFiles,
+    }).catch((error: unknown) => error);
+    assert.instanceOf(rejected, Error);
+    assert.match(rejected.message, /first row id/u);
   }
 });

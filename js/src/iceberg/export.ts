@@ -22,6 +22,7 @@ import {
 } from "./catalog_schema.ts";
 import { encodeIcebergSnapshot, fieldsForJson, matchesIcebergSchema, originOf } from "./encode.ts";
 import type {
+  DeleteFileForEncoding,
   FileForEncoding,
   IcebergFieldDefinition,
   ReplacedFileTotals,
@@ -286,22 +287,80 @@ export interface DataFileOrigin {
   readonly splitOffsets?: readonly string[];
 }
 
+/**
+ * 既存のデータファイルの来歴を取り出す
+ *
+ * 古いカタログの記録では来歴が欠けていることがある。追加時の情報を新しい
+ * スナップショットの追加として扱うと、実際とは異なる来歴を捏造してしまう。
+ * 先頭の行 ID も、新しい値で補うと既存の行の来歴が変わる。来歴を作らずに
+ * 失敗させる。
+ */
+function requireDataFileLineage(
+  file: IcebergCatalogDataFile,
+  table: string,
+): {
+  readonly addedSnapshotId: number;
+  readonly dataSequenceNumber: number;
+  readonly firstRowId: bigint;
+} {
+  if (file.addedSnapshotId === undefined || file.dataSequenceNumber === undefined) {
+    throw new Error(`data file is missing lineage: path=${file.relativePath}, table=${table}`);
+  }
+  if (file.firstRowId === undefined) {
+    throw new Error(`data file is missing first row id: path=${file.relativePath}, table=${table}`);
+  }
+  return {
+    addedSnapshotId: file.addedSnapshotId,
+    dataSequenceNumber: file.dataSequenceNumber,
+    firstRowId: BigInt(file.firstRowId),
+  };
+}
+
+/**
+ * 削除ベクターを wasm に渡す形にする
+ *
+ * このスナップショットで新しく作った削除ベクターだけは来歴を持たない。既存の
+ * 削除ベクターの来歴が欠けている古い記録を新しい削除ベクターとして渡すと、
+ * wasm が現在のスナップショットと版を追加時の来歴として書き込む。
+ * 新しい来歴を作らずに失敗させる。
+ */
+function encodedDeleteFileOf(file: CatalogDeleteFile, table: string): DeleteFileForEncoding {
+  const encoded: DeleteFileForEncoding = {
+    relativePath: file.puffinRelativePath,
+    sizeInBytes: file.puffinSizeInBytes,
+    referencedDataFile: file.referencedDataFile,
+    contentOffset: file.contentOffset,
+    contentSizeInBytes: file.contentSizeInBytes,
+    cardinality: file.cardinality,
+    partitionStartMs: String(file.partitionStartMs),
+  };
+  if (file.newlyAdded === true) {
+    return encoded;
+  }
+  if (file.addedSnapshotId === undefined || file.dataSequenceNumber === undefined) {
+    throw new Error(
+      `existing deletion vector is missing lineage: path=${file.puffinRelativePath}, referenced=${file.referencedDataFile}, table=${table}`,
+    );
+  }
+  return {
+    ...encoded,
+    addedSnapshotId: file.addedSnapshotId.toString(),
+    dataSequenceNumber: file.dataSequenceNumber.toString(),
+  };
+}
+
 /** カタログから既存ファイルの情報を復元する */
 function previousFilesOf(record: CatalogRecord): Map<string, DataFileOrigin> {
   const files = new Map<string, DataFileOrigin>();
   for (const file of record.dataFiles) {
-    if (file.addedSnapshotId !== undefined && file.dataSequenceNumber !== undefined) {
-      files.set(file.relativePath, {
-        addedSnapshotId: file.addedSnapshotId,
-        dataSequenceNumber: file.dataSequenceNumber,
-        recordCount: BigInt(file.recordCount),
-        ...(file.firstRowId === undefined ? {} : { firstRowId: BigInt(file.firstRowId) }),
-        ...(file.statistics === undefined
-          ? {}
-          : { statistics: fromCatalogStatistics(file.statistics) }),
-        ...(file.splitOffsets === undefined ? {} : { splitOffsets: file.splitOffsets }),
-      });
-    }
+    files.set(file.relativePath, {
+      ...requireDataFileLineage(file, record.table),
+      recordCount: BigInt(file.recordCount),
+      ...(file.statistics === undefined
+        ? {}
+        : { statistics: fromCatalogStatistics(file.statistics) }),
+      ...(file.splitOffsets === undefined ? {} : { splitOffsets: file.splitOffsets }),
+    });
   }
   return files;
 }
@@ -480,26 +539,22 @@ export async function buildIcebergFromFields(
   ]);
   const entries = await collectFiles(options, encrypted, fieldIds);
   const version = options.version ?? 1;
-  const deletedFiles: FileForEncoding[] = (options.deletedFiles ?? []).flatMap((file) => {
-    if (file.addedSnapshotId === undefined || file.dataSequenceNumber === undefined) {
-      // 来歴のない古いファイルは、DELETED エントリーにできない
-      return [];
-    }
-    return [
-      {
-        relativePath: file.relativePath,
-        sizeInBytes: file.sizeInBytes,
-        recordCount: file.recordCount,
-        ...(file.firstRowId === undefined ? {} : { firstRowId: file.firstRowId }),
-        ...(encrypted !== undefined || file.statistics === undefined
-          ? {}
-          : { statistics: file.statistics }),
-        addedSnapshotId: file.addedSnapshotId,
-        dataSequenceNumber: file.dataSequenceNumber,
-        deleted: true,
-      },
-    ];
-  });
+  const deletedFiles: FileForEncoding[] = [];
+  for (const file of options.deletedFiles ?? []) {
+    const lineage = requireDataFileLineage(file, options.table);
+    deletedFiles.push({
+      relativePath: file.relativePath,
+      sizeInBytes: file.sizeInBytes,
+      recordCount: file.recordCount,
+      firstRowId: lineage.firstRowId.toString(),
+      ...(encrypted !== undefined || file.statistics === undefined
+        ? {}
+        : { statistics: file.statistics }),
+      addedSnapshotId: lineage.addedSnapshotId,
+      dataSequenceNumber: lineage.dataSequenceNumber,
+      deleted: true,
+    });
+  }
   const { fileOrigins, deleteManifestPath, deleteManifestBytes, ...artifacts } =
     await encodeIcebergSnapshot({
       ...encodeOptions,
@@ -508,21 +563,7 @@ export async function buildIcebergFromFields(
       ...(buildDeleteFiles === undefined
         ? {}
         : {
-            deleteFiles: buildDeleteFiles.map((file) => ({
-              relativePath: file.puffinRelativePath,
-              sizeInBytes: file.puffinSizeInBytes,
-              referencedDataFile: file.referencedDataFile,
-              contentOffset: file.contentOffset,
-              contentSizeInBytes: file.contentSizeInBytes,
-              cardinality: file.cardinality,
-              partitionStartMs: String(file.partitionStartMs),
-              ...(file.newlyAdded === true
-                ? {}
-                : {
-                    addedSnapshotId: file.addedSnapshotId?.toString(),
-                    dataSequenceNumber: file.dataSequenceNumber?.toString(),
-                  }),
-            })),
+            deleteFiles: buildDeleteFiles.map((file) => encodedDeleteFileOf(file, options.table)),
           }),
       version,
       operation: options.operation ?? "append",
@@ -633,6 +674,12 @@ async function buildMaintenanceSnapshot(
     throw new Error(`invalid iceberg catalog table path: path=${record.tablePath}`);
   }
   const version = record.version + 1;
+  // 古いカタログの記録でデータファイルの来歴が欠けていると、wasm が前の版の
+  // スナップショットと sequence number で補ったり、先頭の行 ID を割り当てたりする。
+  // 来歴を作らずに失敗させる
+  for (const file of record.dataFiles) {
+    requireDataFileLineage(file, record.table);
+  }
   const deleteFiles = (record.deleteFiles ?? []).filter(
     (file) => !removedPaths.has(file.referencedDataFile),
   );
@@ -652,21 +699,7 @@ async function buildMaintenanceSnapshot(
       ...(deleteFiles.length === 0
         ? {}
         : {
-            deleteFiles: deleteFiles.map((file) => ({
-              relativePath: file.puffinRelativePath,
-              sizeInBytes: file.puffinSizeInBytes,
-              referencedDataFile: file.referencedDataFile,
-              contentOffset: file.contentOffset,
-              contentSizeInBytes: file.contentSizeInBytes,
-              cardinality: file.cardinality,
-              partitionStartMs: String(file.partitionStartMs),
-              ...(file.newlyAdded === true
-                ? {}
-                : {
-                    addedSnapshotId: file.addedSnapshotId?.toString(),
-                    dataSequenceNumber: file.dataSequenceNumber?.toString(),
-                  }),
-            })),
+            deleteFiles: deleteFiles.map((file) => encodedDeleteFileOf(file, record.table)),
           }),
       files: record.dataFiles.map((file) => ({
         ...file,

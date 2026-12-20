@@ -559,6 +559,35 @@ function longField(record: Record<string, unknown>, name: string): bigint {
   throw new Error(`manifest list has no long: field=${name}`);
 }
 
+/** manifest list の非負の整数を確かめる */
+function nonNegativeInt(value: number, field: string): number {
+  if (value < 0) {
+    throw new Error(`invalid manifest list ${field}: expected>=0, actual=${value}`);
+  }
+  return value;
+}
+
+/** manifest list の非負の long を確かめる */
+function nonNegativeLong(value: bigint, field: string): bigint {
+  if (value < 0n) {
+    throw new Error(`invalid manifest list ${field}: expected>=0, actual=${value}`);
+  }
+  return value;
+}
+
+/** manifest list の正の long を確かめる */
+function positiveLong(value: bigint, field: string): bigint {
+  if (value <= 0n) {
+    throw new Error(`invalid manifest list ${field}: expected>0, actual=${value}`);
+  }
+  return value;
+}
+
+/** Avro の値を、エラーメッセージに書ける文字列にする */
+function avroValueText(value: unknown): string {
+  return typeof value === "bigint" ? value.toString() : (JSON.stringify(value) ?? "undefined");
+}
+
 /** リトルエンディアンのバイト列から、partition の境界を読む */
 function partitionBoundOf(kind: PartitionSummaryKind, bytes: Uint8Array): string {
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
@@ -657,24 +686,85 @@ export async function readManifestList(
     if (record["key_metadata"] !== undefined && record["key_metadata"] !== null) {
       throw new Error("encrypted manifest lists are not supported");
     }
-    const firstRowId = record["first_row_id"];
+    // 根拠: Apache Iceberg Table Spec の "Manifest Lists" 節。content は 0 がデータ、
+    // 1 が削除であり、そのほかの値は解釈できない。仕様は将来変更される可能性がある。
+    const content = intField(record, "content");
+    if (content !== 0 && content !== 1) {
+      throw new Error(`invalid manifest list content: expected=0 or 1, actual=${content}`);
+    }
+    const partitionSpecId = nonNegativeInt(
+      intField(record, "partition_spec_id"),
+      "partition_spec_id",
+    );
+    const manifestPath = stringField(record, "manifest_path");
+    if (manifestPath === "") {
+      throw new Error(
+        `invalid manifest list manifest_path: expected non-empty string, actual=${JSON.stringify(manifestPath)}`,
+      );
+    }
+    const manifestLength = nonNegativeLong(longField(record, "manifest_length"), "manifest_length");
+    const sequenceNumber = positiveLong(longField(record, "sequence_number"), "sequence_number");
+    const addedSnapshotId = positiveLong(
+      longField(record, "added_snapshot_id"),
+      "added_snapshot_id",
+    );
+    const addedDataFiles = nonNegativeInt(
+      intFieldAny(record, ["added_files_count", "added_data_files_count"]),
+      "added_data_files",
+    );
+    const existingDataFiles = nonNegativeInt(
+      intFieldAny(record, ["existing_files_count", "existing_data_files_count"]),
+      "existing_data_files",
+    );
+    const deletedDataFiles = nonNegativeInt(
+      intFieldAny(record, ["deleted_files_count", "deleted_data_files_count"]),
+      "deleted_data_files",
+    );
+    const addedRows = nonNegativeLong(longField(record, "added_rows_count"), "added_rows_count");
+    const existingRows = nonNegativeLong(
+      longField(record, "existing_rows_count"),
+      "existing_rows_count",
+    );
+    const deletedRows = nonNegativeLong(
+      longField(record, "deleted_rows_count"),
+      "deleted_rows_count",
+    );
+    const minSequenceNumber = nonNegativeLong(
+      longField(record, "min_sequence_number"),
+      "min_sequence_number",
+    );
+    if (minSequenceNumber > sequenceNumber) {
+      throw new Error(
+        `invalid manifest list min_sequence_number: expected<=${sequenceNumber}, actual=${minSequenceNumber}`,
+      );
+    }
+    const firstRowIdValue = record["first_row_id"];
+    let firstRowId: bigint | undefined;
+    if (firstRowIdValue !== null && firstRowIdValue !== undefined) {
+      // 削除 manifest の行は削除ベクターであり、行 ID を持たない。
+      // 根拠: Apache Iceberg Table Spec の "First Row ID Inheritance" 節。
+      if (content === 1) {
+        throw new Error(
+          `invalid manifest list first_row_id: delete manifest must be null, content=${content}, actual=${avroValueText(firstRowIdValue)}`,
+        );
+      }
+      firstRowId = nonNegativeLong(longField(record, "first_row_id"), "first_row_id");
+    }
     entries.push({
-      content: intField(record, "content"),
-      partitionSpecId: intField(record, "partition_spec_id"),
-      manifestPath: stringField(record, "manifest_path"),
-      manifestLength: longField(record, "manifest_length").toString(),
-      sequenceNumber: longField(record, "sequence_number").toString(),
-      addedSnapshotId: longField(record, "added_snapshot_id").toString(),
-      addedDataFiles: intFieldAny(record, ["added_files_count", "added_data_files_count"]),
-      existingDataFiles: intFieldAny(record, ["existing_files_count", "existing_data_files_count"]),
-      deletedDataFiles: intFieldAny(record, ["deleted_files_count", "deleted_data_files_count"]),
-      addedRows: longField(record, "added_rows_count").toString(),
-      existingRows: longField(record, "existing_rows_count").toString(),
-      deletedRows: longField(record, "deleted_rows_count").toString(),
-      minSequenceNumber: longField(record, "min_sequence_number").toString(),
-      ...(firstRowId === null || firstRowId === undefined
-        ? {}
-        : { firstRowId: longField(record, "first_row_id").toString() }),
+      content,
+      partitionSpecId,
+      manifestPath,
+      manifestLength: manifestLength.toString(),
+      sequenceNumber: sequenceNumber.toString(),
+      addedSnapshotId: addedSnapshotId.toString(),
+      addedDataFiles,
+      existingDataFiles,
+      deletedDataFiles,
+      addedRows: addedRows.toString(),
+      existingRows: existingRows.toString(),
+      deletedRows: deletedRows.toString(),
+      minSequenceNumber: minSequenceNumber.toString(),
+      ...(firstRowId === undefined ? {} : { firstRowId: firstRowId.toString() }),
       partitionSummaries: partitionSummariesOf(record["partitions"], options.partitionKinds),
     });
   }

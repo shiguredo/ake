@@ -1339,12 +1339,12 @@ fn prop_recovery_deletes_only_strictly_contained_segments() -> noprop::TestResul
             // 範囲が含まれ合うように、連番は狭い範囲から選ぶ
             let first = noprop::sample_usize_in(ctx, 0..=4) as u64;
             let last = first + noprop::sample_usize_in(ctx, 0..=3) as u64;
-            // このエンジンは 6 桁に埋めた名前だけを作るが、埋めていない名前も解釈する
-            let name = match (first == last, noprop::sample_bool(ctx)) {
-                (true, true) => format!("{first:06}"),
-                (true, false) => format!("{first}"),
-                (false, true) => format!("{first:06}-{last:06}"),
-                (false, false) => format!("{first}-{last}"),
+            // このエンジンが作る、6 桁に埋めた正規の名前だけを使う。埋めていない名前や
+            // 先頭に余分な 0 を付けた名前は、別の連番として解釈されない
+            let name = if first == last {
+                format!("{first:06}")
+            } else {
+                format!("{first:06}-{last:06}")
             };
             let range = ListedRange {
                 table,

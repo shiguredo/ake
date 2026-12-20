@@ -28,7 +28,7 @@ const stats = await store.openTable(
 );
 ```
 
-既定値を持つカラムは、`append()` と `appendBatch()` で値を省略できる。省略した値は、呼び出し側で既定値に置き換えてからエンジンへ送る。
+NULL を許容しないカラムで既定値を持つものは、`append()` と `appendBatch()` で値を省略できる。省略した値は、呼び出し側で既定値に置き換えてからエンジンへ送る。NULL を許容するカラムは、既定値があっても値を省略すると NULL になる。
 
 ## field ID と schema ID
 

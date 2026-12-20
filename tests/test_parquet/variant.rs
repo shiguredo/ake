@@ -23,6 +23,59 @@ fn nested_objects(depth: usize) -> Variant {
     value
 }
 
+/// 整列済みの辞書のメタデータを作る。offset は 1 バイトで書く。
+fn metadata_of(keys: &[&str]) -> Vec<u8> {
+    let mut metadata = vec![
+        // header: version=1、sorted_strings=1、offset_size_minus_one=0 (offset は 1 バイト)
+        0x11,
+        keys.len() as u8,
+    ];
+    let mut offset = 0u8;
+    metadata.push(offset);
+    for key in keys {
+        offset += key.len() as u8;
+        metadata.push(offset);
+    }
+    for key in keys {
+        metadata.extend_from_slice(key.as_bytes());
+    }
+    metadata
+}
+
+/// フィールド ID と offset と本体のバイト列から、オブジェクトの値を作る。
+///
+/// 要素数は 255 以下、フィールド ID と offset は 1 バイトである。
+fn object_value(field_ids: &[u8], offsets: &[u8], body: &[u8]) -> Vec<u8> {
+    let mut value = vec![
+        // value_metadata: basic_type=2 (object)、is_large=0、field_id_size=1、offset_size=1
+        0x02,
+        field_ids.len() as u8,
+    ];
+    value.extend_from_slice(field_ids);
+    value.extend_from_slice(offsets);
+    value.extend_from_slice(body);
+    value
+}
+
+/// offset と本体のバイト列から、配列の値を作る。
+///
+/// 要素数は 255 以下、offset は 1 バイトである。
+fn array_value(offsets: &[u8], body: &[u8]) -> Vec<u8> {
+    let mut value = vec![
+        // value_metadata: basic_type=3 (array)、is_large=0、offset_size=1
+        0x03,
+        (offsets.len() - 1) as u8,
+    ];
+    value.extend_from_slice(offsets);
+    value.extend_from_slice(body);
+    value
+}
+
+/// 壊れた Variant のバイト列を表すエラーを作る。
+fn invalid(reason: &'static str) -> Error {
+    Error::InvalidFile { reason }
+}
+
 /// 同じキーを 2 つ以上持つオブジェクトは、入れ子の内側にあっても拒否される。
 #[test]
 fn duplicate_keys_are_rejected() {
@@ -146,4 +199,127 @@ fn malformed_bytes_are_rejected() {
     let encoded = variant::encode(&Variant::Integer(1)).expect("エンコードできる");
     assert!(variant::decode(&[], &[]).is_err());
     assert!(variant::decode(encoded.metadata(), &encoded.value()[..1]).is_err());
+}
+
+/// オブジェクトの field_offset は単調に増加しなくてよい。
+///
+/// 根拠: Apache Parquet Format の VariantEncoding.md "Object field ID order and uniqueness"。
+/// オブジェクトの field_id と field_offset はフィールド名の辞書順に並ぶが、値そのものは
+/// 任意の順序で置けるため、field_offset は昇順にならない。
+#[test]
+fn object_offsets_may_not_be_monotonic() {
+    let metadata = metadata_of(&["a", "b"]);
+    // フィールド "a" の値 (null) を後ろに、フィールド "b" の値 (true) を前に置く。
+    // offset は "a" が 1、"b" が 0 となり、単調に増加しない
+    let value = object_value(&[0, 1], &[1, 0, 2], &[0x04, 0x00]);
+    assert_eq!(
+        variant::decode(&metadata, &value),
+        Ok(Variant::Object(vec![
+            ("a".to_string(), Variant::Null),
+            ("b".to_string(), Variant::Boolean(true)),
+        ]))
+    );
+
+    // 値の長さが異なっても、offset から値の終わりまでを個別に読める。
+    // 本体の並びは "b" (true)、"c" (1 バイトの文字列 "x")、"a" (null) であり、
+    // offset は "a" が 3、"b" が 0、"c" が 1 になる
+    let metadata = metadata_of(&["a", "b", "c"]);
+    let value = object_value(&[0, 1, 2], &[3, 0, 1, 4], &[0x04, 0x05, b'x', 0x00]);
+    assert_eq!(
+        variant::decode(&metadata, &value),
+        Ok(Variant::Object(vec![
+            ("a".to_string(), Variant::Null),
+            ("b".to_string(), Variant::Boolean(true)),
+            ("c".to_string(), Variant::String("x".to_string())),
+        ]))
+    );
+
+    // 入れ子のオブジェクトでも、非単調な offset を読める。
+    // 外側の "x" の値が、内側の非単調なオブジェクトである
+    let metadata = metadata_of(&["a", "b", "x"]);
+    let inner = object_value(&[0, 1], &[1, 0, 2], &[0x04, 0x00]);
+    let value = object_value(&[2], &[0, inner.len() as u8], &inner);
+    assert_eq!(
+        variant::decode(&metadata, &value),
+        Ok(Variant::Object(vec![(
+            "x".to_string(),
+            Variant::Object(vec![
+                ("a".to_string(), Variant::Null),
+                ("b".to_string(), Variant::Boolean(true)),
+            ]),
+        )]))
+    );
+}
+
+/// オブジェクトの offset が値の並びの範囲を外れる、または値の範囲が重なる場合は拒否する。
+#[test]
+fn invalid_object_offsets_are_rejected() {
+    let metadata = metadata_of(&["a", "b"]);
+    let expected = invalid("invalid variant object offsets");
+
+    // 値の並び (2 バイト) を超える位置を指す offset
+    assert_eq!(
+        variant::decode(&metadata, &object_value(&[0, 1], &[0, 3, 2], &[0x00, 0x00])),
+        Err(expected.clone())
+    );
+    // 最後の offset が値の並びの長さと一致しない
+    assert_eq!(
+        variant::decode(&metadata, &object_value(&[0, 1], &[0, 0, 1], &[0x00, 0x00])),
+        Err(expected.clone())
+    );
+    // 2 つの値が同じ位置から始まり、範囲が重なる
+    assert_eq!(
+        variant::decode(&metadata, &object_value(&[0, 1], &[0, 0, 2], &[0x00, 0x00])),
+        Err(expected.clone())
+    );
+    // 1 つ目の値 (2 バイトの文字列 "\0") の途中から 2 つ目の値が始まり、範囲が重なる
+    assert_eq!(
+        variant::decode(&metadata, &object_value(&[0, 1], &[0, 1, 2], &[0x05, 0x00])),
+        Err(expected.clone())
+    );
+    // 値の並びに隙間がある
+    assert_eq!(
+        variant::decode(
+            &metadata,
+            &object_value(&[0, 1], &[0, 2, 3], &[0x00, 0x00, 0x00])
+        ),
+        Err(expected.clone())
+    );
+    // 空のオブジェクトに値の並びがある
+    assert_eq!(
+        variant::decode(&metadata, &[0x02, 0x00, 0x01, 0x00]),
+        Err(expected)
+    );
+}
+
+/// 辞書の offset は単調に増加しなければならない。
+#[test]
+fn dictionary_offsets_must_be_monotonic() {
+    // 辞書 ["a", "b"] の offset を [1, 0, 2] にして、後ろから前に戻す。
+    // 最後の offset はデータの長さと一致するが、単調ではない
+    let metadata = vec![0x11, 0x02, 0x01, 0x00, 0x02, b'a', b'b'];
+    assert_eq!(
+        variant::decode(&metadata, &[0x00]),
+        Err(invalid("invalid variant dictionary offsets"))
+    );
+}
+
+/// 配列の offset は単調に増加し、先頭の要素の offset は 0 でなければならない。
+#[test]
+fn array_offsets_must_be_monotonic() {
+    // 空の辞書と、offset を [0, 2, 1] にした 2 要素の配列。
+    // 最後の offset は本体 (1 バイト) の長さと一致するが、途中で前に戻る
+    let metadata = metadata_of(&[]);
+    let value = array_value(&[0, 2, 1], &[0x00]);
+    assert_eq!(
+        variant::decode(&metadata, &value),
+        Err(invalid("invalid variant container offsets"))
+    );
+
+    // 単調ではあるが、先頭の要素が本体の先頭から始まらない
+    let value = array_value(&[1, 2], &[0x00, 0x00]);
+    assert_eq!(
+        variant::decode(&metadata, &value),
+        Err(invalid("invalid variant container offsets"))
+    );
 }

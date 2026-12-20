@@ -29,6 +29,46 @@ fn seal_one(engine: &mut Engine, storage: &mut MemoryStorage, table: TableId, ro
     notifications(engine);
 }
 
+/// 指定した 1 つのセグメントを、行リネージのカラム付きで書き直し、元のセグメントを一覧から外す。
+///
+/// 書き直した出力のパスを返す。出力には `_row_id` と `_last_updated_sequence_number` が入る。
+fn rewrite_single_with_lineage(
+    engine: &mut Engine,
+    storage: &mut MemoryStorage,
+    table: TableId,
+    path: &str,
+    lineage: (i64, i64),
+) -> String {
+    let lineage = BTreeMap::from([(path.to_string(), lineage)]);
+    assert!(
+        engine
+            .rewrite_segments_with_schema(
+                table,
+                &[path.to_string()],
+                schema(),
+                Some(lineage),
+                BTreeMap::new(),
+            )
+            .expect("書き直せる"),
+        "書き直しが始まっていない"
+    );
+    storage.run(engine);
+    let completed = notifications(engine);
+    assert_eq!(completed.len(), 1, "書き直しの完了が 1 回ではない");
+    let Notification::CompactionCompleted { segment, .. } = &completed[0] else {
+        panic!("書き直しの完了通知ではない: {completed:?}");
+    };
+    let output = segment.path.clone();
+    assert_eq!(
+        engine.finalize(&[path.to_string()]),
+        Ok(1),
+        "書き直した元のセグメントを一覧から外せない"
+    );
+    storage.run(engine);
+    notifications(engine);
+    output
+}
+
 /// I/O を失敗させた後に、依頼済みの残りの操作を処理する。
 ///
 /// 作成に失敗したファイルへの書き込みのように、対象のファイルがない操作は、実際の
@@ -1035,6 +1075,207 @@ fn rewrite_preserves_existing_row_lineage_columns() {
     assert_eq!(last_updated, &[1, 2, 2, 3, 3, 3, 4]);
 }
 
+/// 来歴を渡さないコンパクションでも、入力にある行リネージのカラムを落とさず値を引き継ぐ。
+///
+/// 行リネージのカラムを持つセグメントどうしを `compact()` (来歴なし) でまとめる。
+/// 出力スキーマに行リネージの 2 列が残り、各行の値が入力のまま保存されることを確かめる。
+#[test]
+fn compaction_without_lineage_preserves_row_lineage_columns() {
+    let (mut engine, mut storage, table) = engine_with_three_segments_and_table();
+    let inputs = engine.segments().to_vec();
+    // 先頭の 2 セグメントを、行リネージを付けて 1 つずつ書き直す。単一入力の書き直しは
+    // パーティションで次に使える連番を出力へ割り当てるため、2 つの出力は連番が隣り合う
+    let first =
+        rewrite_single_with_lineage(&mut engine, &mut storage, table, &inputs[0].path, (0, 1));
+    let second =
+        rewrite_single_with_lineage(&mut engine, &mut storage, table, &inputs[1].path, (10, 2));
+    // 残した 3 つ目の入力も一覧から外し、行リネージのカラムを持つ 2 つだけにする
+    assert_eq!(engine.finalize(&[inputs[2].path.clone()]), Ok(1));
+    storage.run(&mut engine);
+    notifications(&mut engine);
+    assert_eq!(sealed_paths(&engine), [first.as_str(), second.as_str()]);
+
+    assert_eq!(engine.compact(), Ok(true), "コンパクションが始まらない");
+    storage.run(&mut engine);
+    let completed = notifications(&mut engine);
+    assert_eq!(completed.len(), 1, "コンパクションの完了が 1 回ではない");
+    let Notification::CompactionCompleted { segment, replaced } = &completed[0] else {
+        panic!("コンパクションの完了通知ではない: {completed:?}");
+    };
+    assert_eq!(replaced.len(), 2, "2 つの入力がまとめられていない");
+    let bytes = storage
+        .files
+        .get(&segment.path)
+        .expect("出力ファイルがある");
+    let reader = ParquetReader::new(bytes).expect("出力を読める");
+    let names: Vec<&str> = reader
+        .schema()
+        .fields()
+        .iter()
+        .map(|field| field.name())
+        .collect();
+    // ユーザーのカラムとパーティション用カラムの後ろに、行リネージの 2 列が残る
+    assert_eq!(
+        names,
+        [
+            "value",
+            "_ake_partition_start",
+            "_row_id",
+            "_last_updated_sequence_number"
+        ],
+        "行リネージのカラムが出力に残っていない: {names:?}"
+    );
+    let batch = reader.read_row_group(0, 1024).expect("行を読める");
+    let Values::Int64(values) = batch.columns()[0].values() else {
+        panic!("value が INT64 ではない");
+    };
+    assert_eq!(values, &[0, 0, 1], "ユーザーのカラムの値が変わっている");
+    let Values::Int64(row_ids) = batch.columns()[2].values() else {
+        panic!("行 ID が INT64 ではない");
+    };
+    assert_eq!(row_ids, &[0, 10, 11], "行 ID が入力から引き継がれていない");
+    let Values::Int64(last_updated) = batch.columns()[3].values() else {
+        panic!("最終更新 sequence が INT64 ではない");
+    };
+    assert_eq!(
+        last_updated,
+        &[1, 2, 2],
+        "最終更新 sequence が入力から引き継がれていない"
+    );
+}
+
+/// 行リネージのカラムの有無が入力どうしで食い違う場合は、列を黙って落とさず拒否する。
+#[test]
+fn compaction_rejects_mixed_row_lineage_columns() {
+    // 1 つ目: 先頭の入力にカラムがあり、後続の入力にカラムがない場合
+    let (mut engine, mut storage, table) = engine_with_three_segments_and_table();
+    let inputs = engine.segments().to_vec();
+    let with_lineage =
+        rewrite_single_with_lineage(&mut engine, &mut storage, table, &inputs[0].path, (0, 1));
+    // 残りの入力を一覧から外し、行リネージのカラムを持つ出力だけを残す
+    assert_eq!(
+        engine.finalize(&[inputs[1].path.clone(), inputs[2].path.clone()]),
+        Ok(2)
+    );
+    storage.run(&mut engine);
+    notifications(&mut engine);
+    // 後ろにカラムを持たないセグメントを追記し、隣り合う連番にする
+    seal_one(&mut engine, &mut storage, table, 1);
+    let without_lineage = engine
+        .segments()
+        .iter()
+        .find(|segment| segment.path != with_lineage)
+        .expect("追記したセグメントがある")
+        .path
+        .clone();
+    let before: Vec<String> = engine
+        .segments()
+        .iter()
+        .map(|segment| segment.path.clone())
+        .collect();
+    let files = storage.files.clone();
+
+    assert_eq!(engine.compact(), Ok(true), "コンパクションが始まらない");
+    storage.run(&mut engine);
+    assert_eq!(
+        notifications(&mut engine),
+        vec![Notification::CompactionFailed {
+            skipped: Some(without_lineage.clone())
+        }],
+        "行リネージのカラムの有無が食い違う入力を拒否していない"
+    );
+    assert_eq!(
+        engine
+            .segments()
+            .iter()
+            .map(|segment| segment.path.clone())
+            .collect::<Vec<_>>(),
+        before,
+        "拒否したのにセグメントの一覧が変わっている"
+    );
+    assert_eq!(
+        storage.files, files,
+        "拒否したのにファイルが書き換わっている"
+    );
+    // 拒否した組を記録するため、次の呼び出しで同じ組を選び続けない
+    assert_eq!(engine.compact(), Ok(false), "拒否した組を選び直している");
+
+    // 2 つ目: 先頭の入力にカラムがなく、後続の入力にカラムがある場合
+    let (mut engine, mut storage, table) = engine_with_three_segments_and_table();
+    let inputs = engine.segments().to_vec();
+    let with_lineage =
+        rewrite_single_with_lineage(&mut engine, &mut storage, table, &inputs[1].path, (0, 1));
+    // 書き直したセグメントの手前に、カラムを持たない入力が残る
+    let before: Vec<String> = engine
+        .segments()
+        .iter()
+        .map(|segment| segment.path.clone())
+        .collect();
+    let files = storage.files.clone();
+    assert_eq!(engine.compact(), Ok(true), "コンパクションが始まらない");
+    storage.run(&mut engine);
+    assert_eq!(
+        notifications(&mut engine),
+        vec![Notification::CompactionFailed {
+            skipped: Some(with_lineage.clone())
+        }],
+        "行リネージのカラムの有無が食い違う入力を拒否していない"
+    );
+    assert_eq!(
+        engine
+            .segments()
+            .iter()
+            .map(|segment| segment.path.clone())
+            .collect::<Vec<_>>(),
+        before,
+        "拒否したのにセグメントの一覧が変わっている"
+    );
+    assert_eq!(
+        storage.files, files,
+        "拒否したのにファイルが書き換わっている"
+    );
+    assert_eq!(engine.compact(), Ok(false), "拒否した組を選び直している");
+}
+
+/// 行リネージの割り当てに失敗した入力は、スキップとして記録して次のコンパクションで選ばない。
+#[test]
+fn lineage_overflow_skips_the_failed_input() {
+    let (mut engine, mut storage) = engine_with_three_segments();
+    let segments = engine.segments().to_vec();
+    let mut lineage = BTreeMap::new();
+    let mut tables = BTreeSet::new();
+    tables.insert(String::from("clock"));
+    // 2 つ目のセグメント (2 行) の先頭行 ID を i64 の最大値にする。2 行目で行 ID が
+    // 溢れ、書き直しを続けられなくなる
+    lineage.insert(segments[0].path.clone(), (0, 1));
+    lineage.insert(segments[1].path.clone(), (i64::MAX, 2));
+    lineage.insert(segments[2].path.clone(), (0, 3));
+    assert_eq!(
+        engine.rewrite_tables_with_lineage(&tables, &lineage),
+        Ok(true),
+        "書き直しが始まらない"
+    );
+    storage.run(&mut engine);
+    assert_eq!(
+        notifications(&mut engine),
+        vec![Notification::CompactionFailed {
+            skipped: Some(segments[1].path.clone())
+        }],
+        "行 ID が溢れた入力をスキップとして記録していない"
+    );
+    assert_eq!(
+        engine.segments(),
+        segments,
+        "中止したのに一覧が変わっている"
+    );
+    // スキップした入力を除くと連番が隣り合う組が残らないため、次の呼び出しは何もしない
+    assert_eq!(
+        engine.compact(),
+        Ok(false),
+        "スキップした入力がコンパクションの候補に戻っている"
+    );
+}
+
 /// rewrite_tables は、指定したテーブルのセグメントだけを書き換える。
 ///
 /// Iceberg のカタログを更新できるのは、呼び出し側が登録しているテーブルだけである。
@@ -1226,14 +1467,15 @@ fn compacting_a_rewrite_output_keeps_its_inputs_out_of_candidates() {
     let (mut engine, mut storage, table) = engine_with_three_segments_and_table();
     let inputs = engine.segments().to_vec();
     // 先頭のセグメントだけを書き換える。出力の連番は、このパーティションで使った最大の
-    // 連番の次になる
+    // 連番の次になる。ここでは置き換え済み入力の対応を確かめるため、行リネージは渡さない。
+    // 行リネージのカラムの有無が食い違う入力の拒否は別のテストで確かめる
     assert!(
         engine
             .rewrite_segments_with_schema(
                 table,
                 core::slice::from_ref(&inputs[0].path),
                 schema(),
-                Some(BTreeMap::from([(inputs[0].path.clone(), (0_i64, 1_i64))])),
+                None,
                 BTreeMap::new(),
             )
             .expect("書き直せる"),
@@ -1360,7 +1602,7 @@ fn rewrite_segments_with_schema_rejects_an_input_covered_by_another_segment() {
     );
 }
 
-/// 開いているセグメントと同じ連番を書き直しの出力に使わない。
+/// 開いているセグメントを確定してから書き直し、出力の連番を衝突させない。
 #[test]
 fn rewrite_single_segment_does_not_collide_with_an_open_segment() {
     let (mut engine, mut storage, table) = engine_with_three_segments_and_table();
@@ -1387,13 +1629,18 @@ fn rewrite_single_segment_does_not_collide_with_an_open_segment() {
         paths.contains(&"tables/clock/p/0/000004-r2-2.parquet"),
         "書き直した出力の連番が開いているセグメントと衝突している: {paths:?}"
     );
+    // 書き直しを始める前に開いていたセグメントは確定し、公開されている
     assert!(
-        storage
+        paths.contains(&"tables/clock/p/0/000003.parquet"),
+        "書き直しを始める前に開いていたセグメントが公開されていない: {paths:?}"
+    );
+    assert!(
+        !storage
             .files
             .contains_key("tables/clock/p/0/000003.parquet.tmp"),
-        "開いているセグメントのファイルが消えている"
+        "開いていたセグメントの書き込み中のファイルが残っている"
     );
-    // 開いているセグメントを確定しても、書き直した出力と両方の行が読める
+    // 開いていたセグメントの行と、書き直した出力の行の両方が読める
     engine.commit().expect("コミットできる");
     storage.run(&mut engine);
     notifications(&mut engine);

@@ -22,6 +22,7 @@ Iceberg v3 では、すべての行に `_row_id` と `_last_updated_sequence_num
 - `_last_updated_sequence_number` は、データファイルの manifest エントリーの sequence number から継承する。新しく追加したファイルは null なので、manifest list の sequence number から継承する
 - snapshot の `first-row-id` は、コミット前の `next-row-id` にする
 - `added-rows` は、新しく行 ID を割り当てた行数の上限にする
+- 行リネージを導入する前のスナップショットの `first-row-id` と `added-rows` は、null のまま保持し、0 として扱わない
 
 ## コンパクション
 

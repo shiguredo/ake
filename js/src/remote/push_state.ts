@@ -600,7 +600,21 @@ export class IndexedDbPushStateStore {
 
   /** データベースを開く */
   #open(): Promise<IDBDatabase> {
-    this.#database ??= openPushStateDatabase();
+    if (this.#database === undefined) {
+      const opening = openPushStateDatabase();
+      this.#database = opening;
+      // 開けなかった Promise を残すと、同じインスタンスからの再試行が失敗し続ける。
+      // 失敗した場合だけ捨てて、次の呼び出しで開き直す
+      void (async () => {
+        try {
+          await opening;
+        } catch {
+          if (this.#database === opening) {
+            this.#database = undefined;
+          }
+        }
+      })();
+    }
     return this.#database;
   }
 

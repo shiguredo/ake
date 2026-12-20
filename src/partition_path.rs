@@ -131,6 +131,20 @@ fn parse_canonical_number(digits: &str) -> Option<u64> {
     Some(value)
 }
 
+/// セグメントの連番として、書き出した表現と一致する 6 桁以上の 0 詰め 10 進表記だけを受け付ける。
+///
+/// 書き出しは `format!("{value:06}")` であり、先頭に余分な 0 を付けた名前や 6 桁に満たない
+/// 名前を受け付けると、同じ連番を表すパスが複数でき、復旧で同じセグメントを二重に扱う
+/// 恐れがある。
+fn parse_segment_sequence(digits: &str) -> Option<u64> {
+    let value = parse_number(digits)?;
+    // 書き出した名前と一致する表現だけを受け付ける
+    if format!("{value:06}") != digits {
+        return None;
+    }
+    Some(value)
+}
+
 /// identity transform のパーティションのディレクトリ名を、Int64 の値として解釈する。
 ///
 /// 常に 16 桁の小文字 16 進数であり、書き出した名前と一致する場合だけ受け付ける。
@@ -450,6 +464,10 @@ struct ParsedSegmentFile {
 
 /// セグメントのファイル名を解釈する。
 ///
+/// 単一の連番とまとめた範囲の両端は、書き出しと同じ 6 桁以上の 0 詰め 10 進表記だけを
+/// 受け付ける。先頭に余分な 0 を付けた名前や桁数が足りない名前は、同じ連番の別の表現に
+/// なるため拒否する。
+///
 /// 書き直した出力は、連番の範囲に続けて `-r<置き換え元の最初>-<置き換え元の最後>` を
 /// 1 つ以上持つ。置き換え元の範囲は、再起動時に置き換え済みの入力を一覧から外すために
 /// 使う。置き換え元の範囲は 0 を付けない 10 進表記だけを受け付ける。
@@ -465,12 +483,12 @@ fn parse_segment_file(file: &str) -> Option<ParsedSegmentFile> {
     };
     let (sequence, last_sequence) = match base.split_once('-') {
         None => {
-            let sequence = parse_number(base)?;
+            let sequence = parse_segment_sequence(base)?;
             (sequence, sequence)
         }
         Some((first, last)) => {
-            let first = parse_number(first)?;
-            let last = parse_number(last)?;
+            let first = parse_segment_sequence(first)?;
+            let last = parse_segment_sequence(last)?;
             // まとめたセグメントは 2 つ以上の連番を含む
             if first >= last {
                 return None;
@@ -727,6 +745,43 @@ mod tests {
             assert!(
                 parse_segment_path(path).is_none(),
                 "不正なパスを受け付けた: path={path}"
+            );
+        }
+    }
+
+    /// セグメントの連番は、書き出した 6 桁以上の 0 詰め表記だけを受け付ける。
+    ///
+    /// 先頭に余分な 0 を付けた名前や桁数が足りない名前を受け付けると、同じ連番を表す
+    /// パスが複数でき、復旧で同じセグメントを二重に扱う恐れがある。
+    #[test]
+    fn non_canonical_segment_sequences_are_rejected() {
+        // 書き出した表現と一致する名前は受け付ける
+        let single = parse_segment_path("tables/events/p/0/000000.parquet")
+            .expect("6 桁の連番として解釈できる");
+        assert_eq!(single.sequence, 0);
+        assert_eq!(single.last_sequence, 0);
+        let range = parse_segment_path("tables/events/p/0/000003-000005.parquet")
+            .expect("6 桁の範囲として解釈できる");
+        assert_eq!(range.sequence, 3);
+        assert_eq!(range.last_sequence, 5);
+        // 6 桁を超える連番は、0 詰めが不要になるため 7 桁以上になる
+        let wide = parse_segment_path("tables/events/p/0/1000000.parquet")
+            .expect("7 桁の連番として解釈できる");
+        assert_eq!(wide.sequence, 1_000_000);
+
+        // 先頭に余分な 0 を付けた名前、桁数が足りない名前、範囲の片側だけ余分な 0 を
+        // 付けた名前、書き込み中のファイルの非正規な名前は、同じ連番の別の表現になるため
+        // 拒否する
+        for path in [
+            "tables/events/p/0/0000000.parquet",
+            "tables/events/p/0/3.parquet",
+            "tables/events/p/0/0000003-000005.parquet",
+            "tables/events/p/0/000003-0000005.parquet",
+            "tables/events/p/0/0000000.parquet.tmp",
+        ] {
+            assert!(
+                parse_segment_path(path).is_none(),
+                "非正規の連番を受け入れた: path={path}"
             );
         }
     }

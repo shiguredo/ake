@@ -3,14 +3,17 @@
 // 実際のエンジンと buildIcebergFromFields が書いた manifest list を入力にする。
 // モックは使わず、Ake が生成した Avro の Object Container File をそのまま読む。
 
+// oxlint-disable unicorn/no-null -- Avro の null 値を表現するため
+
 import { assert, test } from "vite-plus/test";
 
 import { tableShapeOf } from "../src/remote/field_ids.ts";
 import type { TableShape } from "../src/remote/field_ids.ts";
 import { parseTableMetadataBytes } from "../src/remote/iceberg_rest_types.ts";
 import { readManifestList } from "../src/remote/manifest_list.ts";
+import type { RemoteManifestListEntry } from "../src/remote/manifest_list.ts";
 import { partitionSummaryKindsOf } from "../src/remote/push.ts";
-import { buildTwoPartitionRecord } from "./helpers/iceberg_records.ts";
+import { at, buildTwoPartitionRecord, errorMessageOf } from "./helpers/iceberg_records.ts";
 
 /** Avro の long を ZigZag 可変長整数にする */
 function avroLong(value: bigint): number[] {
@@ -95,6 +98,23 @@ function partitionBytesOf(
   return bytes;
 }
 
+/** manifest list のエントリーに書く値。省略した項目は正常な値にする */
+interface ManifestListEntryValues {
+  readonly content?: number;
+  readonly partitionSpecId?: number;
+  readonly manifestLength?: bigint;
+  readonly sequenceNumber?: bigint;
+  readonly minSequenceNumber?: bigint;
+  readonly addedSnapshotId?: bigint;
+  readonly addedFiles?: number;
+  readonly existingFiles?: number;
+  readonly deletedFiles?: number;
+  readonly addedRows?: bigint;
+  readonly existingRows?: bigint;
+  readonly deletedRows?: bigint;
+  readonly firstRowId?: bigint | null;
+}
+
 async function manifestListFixture(options: {
   readonly countNames: {
     readonly added: string;
@@ -109,8 +129,11 @@ async function manifestListFixture(options: {
     readonly lower?: Uint8Array;
     readonly upper?: Uint8Array;
   }[];
+  readonly entry?: ManifestListEntryValues;
 }): Promise<Uint8Array> {
-  const { countNames, codec, keyMetadata, manifestPath, partitionSummaries } = options;
+  const { countNames, codec, keyMetadata, manifestPath, partitionSummaries, entry } = options;
+  const values = entry ?? {};
+  const firstRowId = values.firstRowId === undefined ? null : values.firstRowId;
   const schema = {
     type: "record",
     name: "manifest_file",
@@ -153,22 +176,21 @@ async function manifestListFixture(options: {
   };
   const record: number[] = [
     ...avroString(manifestPath ?? "s3://warehouse/test/tables/events/metadata/m1.avro"),
-    ...avroLong(123n),
-    ...avroInt(0),
-    ...avroInt(0),
-    ...avroLong(1n),
-    ...avroLong(1n),
-    ...avroLong(1n),
-    ...avroInt(2),
-    ...avroInt(1),
-    ...avroInt(0),
-    ...avroLong(5n),
-    ...avroLong(3n),
-    ...avroLong(1n),
+    ...avroLong(values.manifestLength ?? 123n),
+    ...avroInt(values.partitionSpecId ?? 0),
+    ...avroInt(values.content ?? 0),
+    ...avroLong(values.sequenceNumber ?? 1n),
+    ...avroLong(values.minSequenceNumber ?? 1n),
+    ...avroLong(values.addedSnapshotId ?? 1n),
+    ...avroInt(values.addedFiles ?? 2),
+    ...avroInt(values.existingFiles ?? 1),
+    ...avroInt(values.deletedFiles ?? 0),
+    ...avroLong(values.addedRows ?? 5n),
+    ...avroLong(values.existingRows ?? 3n),
+    ...avroLong(values.deletedRows ?? 1n),
     ...partitionBytesOf(partitionSummaries),
     ...(keyMetadata === undefined ? avroLong(0n) : [...avroLong(1n), ...avroBytes(keyMetadata)]),
-    // first_row_id は null
-    ...avroLong(0n),
+    ...(firstRowId === null ? avroLong(0n) : [...avroLong(1n), ...avroLong(firstRowId)]),
   ];
   const block = await compressBlock(new Uint8Array(record), codec);
   const sync = new Uint8Array(16).fill(0x33);
@@ -189,6 +211,25 @@ async function manifestListFixture(options: {
     ...block,
     ...sync,
   ]);
+}
+
+/** 正常な manifest list に、指定したエントリーの値だけを入れて読む */
+async function readFixtureEntry(
+  entry: ManifestListEntryValues,
+  manifestPath?: string,
+): Promise<readonly RemoteManifestListEntry[]> {
+  return readManifestList(
+    await manifestListFixture({
+      countNames: {
+        added: "added_files_count",
+        existing: "existing_files_count",
+        deleted: "deleted_files_count",
+      },
+      codec: "null",
+      entry,
+      ...(manifestPath === undefined ? {} : { manifestPath }),
+    }),
+  );
 }
 
 test("Ake が書いた manifest list から引き継ぎ用のエントリーを読める", async () => {
@@ -467,4 +508,138 @@ test("Avro の Object Container File ではない入力を拒否する", async (
   );
   assert.instanceOf(rejection, Error);
   assert.match(rejection.message, /invalid avro object container file magic/u);
+});
+
+test("manifest list の content、partition spec、パス、長さ、sequence、snapshot ID の不正値を拒否する", async () => {
+  // 各項目は Iceberg v3 の manifest list で満たすべき範囲を持つ。
+  // 範囲外の値を読み取ると、後続の処理が誤った manifest を引き継ぐ。
+  const cases: readonly {
+    readonly description: string;
+    readonly entry: ManifestListEntryValues;
+    readonly manifestPath?: string;
+    readonly expected: RegExp;
+  }[] = [
+    {
+      description: "content が 2",
+      entry: { content: 2 },
+      expected: /invalid manifest list content/u,
+    },
+    {
+      description: "content が -1",
+      entry: { content: -1 },
+      expected: /invalid manifest list content/u,
+    },
+    {
+      description: "partition_spec_id が負",
+      entry: { partitionSpecId: -1 },
+      expected: /invalid manifest list partition_spec_id/u,
+    },
+    {
+      description: "manifest_path が空",
+      entry: {},
+      manifestPath: "",
+      expected: /invalid manifest list manifest_path/u,
+    },
+    {
+      description: "manifest_length が負",
+      entry: { manifestLength: -1n },
+      expected: /invalid manifest list manifest_length/u,
+    },
+    {
+      description: "sequence_number が 0",
+      entry: { sequenceNumber: 0n },
+      expected: /invalid manifest list sequence_number/u,
+    },
+    {
+      description: "added_snapshot_id が 0",
+      entry: { addedSnapshotId: 0n },
+      expected: /invalid manifest list added_snapshot_id/u,
+    },
+  ];
+  for (const { description, entry, manifestPath, expected } of cases) {
+    const rejection = await readFixtureEntry(entry, manifestPath).catch((error: unknown) => error);
+    assert.match(errorMessageOf(rejection), expected, description);
+  }
+});
+
+test("manifest list のファイル数と行数の負の値を拒否する", async () => {
+  const cases: readonly {
+    readonly description: string;
+    readonly entry: ManifestListEntryValues;
+    readonly expected: RegExp;
+  }[] = [
+    {
+      description: "added_data_files が負",
+      entry: { addedFiles: -1 },
+      expected: /invalid manifest list added_data_files/u,
+    },
+    {
+      description: "existing_data_files が負",
+      entry: { existingFiles: -1 },
+      expected: /invalid manifest list existing_data_files/u,
+    },
+    {
+      description: "deleted_data_files が負",
+      entry: { deletedFiles: -1 },
+      expected: /invalid manifest list deleted_data_files/u,
+    },
+    {
+      description: "added_rows_count が負",
+      entry: { addedRows: -1n },
+      expected: /invalid manifest list added_rows_count/u,
+    },
+    {
+      description: "existing_rows_count が負",
+      entry: { existingRows: -1n },
+      expected: /invalid manifest list existing_rows_count/u,
+    },
+    {
+      description: "deleted_rows_count が負",
+      entry: { deletedRows: -1n },
+      expected: /invalid manifest list deleted_rows_count/u,
+    },
+  ];
+  for (const { description, entry, expected } of cases) {
+    const rejection = await readFixtureEntry(entry).catch((error: unknown) => error);
+    assert.match(errorMessageOf(rejection), expected, description);
+  }
+});
+
+test("manifest list の min_sequence_number と first_row_id の不正値を拒否し、削除 manifest の null を許す", async () => {
+  const cases: readonly {
+    readonly description: string;
+    readonly entry: ManifestListEntryValues;
+    readonly expected: RegExp;
+  }[] = [
+    {
+      description: "min_sequence_number が負",
+      entry: { minSequenceNumber: -1n },
+      expected: /invalid manifest list min_sequence_number/u,
+    },
+    {
+      description: "min_sequence_number が sequence_number より大きい",
+      entry: { sequenceNumber: 2n, minSequenceNumber: 3n },
+      expected: /invalid manifest list min_sequence_number/u,
+    },
+    {
+      description: "first_row_id が負",
+      entry: { firstRowId: -1n },
+      expected: /invalid manifest list first_row_id/u,
+    },
+    {
+      description: "削除 manifest の first_row_id が null ではない",
+      entry: { content: 1, firstRowId: 0n },
+      expected: /invalid manifest list first_row_id/u,
+    },
+  ];
+  for (const { description, entry, expected } of cases) {
+    const rejection = await readFixtureEntry(entry).catch((error: unknown) => error);
+    assert.match(errorMessageOf(rejection), expected, description);
+  }
+  // データ manifest では 0 以上の first_row_id を、削除 manifest では null を読める
+  const dataEntry = at(await readFixtureEntry({ firstRowId: 0n }), 0);
+  assert.equal(dataEntry.firstRowId, "0");
+  const deleteEntry = at(await readFixtureEntry({ content: 1 }), 0);
+  assert.equal(deleteEntry.content, 1);
+  assert.isUndefined(deleteEntry.firstRowId);
 });

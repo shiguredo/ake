@@ -103,6 +103,21 @@ const STATUS_NOT_FOUND = 404;
 /** S3 のロケーションのスキーム */
 const S3_SCHEME = "s3://";
 
+/** URL の解決で特別な意味を持つ、ドットだけのパスセグメント */
+const SPECIAL_PATH_SEGMENTS = new Set([".", ".."]);
+
+/**
+ * 仮想ホスト形式のバケット名に使える形式
+ *
+ * バケット名はホスト名の先頭に付くラベルになる。ホスト名として解釈できない
+ * 文字を含むと、別のホストや不正な URL になる。S3 のバケット名の規則に
+ * 合わせ、ドットで区切った各ラベルを英小文字、数字、ハイフンにする。
+ * 根拠: Amazon S3 のバケット名の規則と RFC 3986 の host の規則。
+ * 仕様は将来変更される可能性がある。
+ */
+const VIRTUAL_HOST_BUCKET =
+  /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)*$/u;
+
 /** 空の本文の SHA-256。S3 の HEAD に付ける */
 const EMPTY_PAYLOAD_HASH = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
 
@@ -135,6 +150,37 @@ function endpointPathOf(endpoint: URL): string {
 }
 
 /**
+ * オブジェクトのバケットとキーを検査する
+ *
+ * parseS3Uri を通らない呼び出しでも、URL にできないロケーションを受け付けない。
+ */
+function validateLocation(addressing: S3Addressing, location: S3Location): void {
+  if (location.bucket === "") {
+    throw new TypeError("S3 bucket must not be empty");
+  }
+  if (location.key === "") {
+    throw new TypeError("S3 object key must not be empty");
+  }
+  if (location.bucket.includes("/") || SPECIAL_PATH_SEGMENTS.has(location.bucket)) {
+    throw new TypeError(`invalid S3 bucket: bucket=${JSON.stringify(location.bucket)}`);
+  }
+  for (const segment of location.key.split("/")) {
+    // "." や ".." だけのセグメントは、URL の解決で別のパスに変わる。キーを
+    // 保ったまま URL にできないため、別のオブジェクトを指さないよう拒否する
+    if (SPECIAL_PATH_SEGMENTS.has(segment)) {
+      throw new TypeError(
+        `invalid S3 object key: path segment ${JSON.stringify(segment)} is resolved by URL parsers, key=${JSON.stringify(location.key)}`,
+      );
+    }
+  }
+  if (addressing === "virtual" && !VIRTUAL_HOST_BUCKET.test(location.bucket)) {
+    throw new TypeError(
+      `invalid S3 bucket for virtual-host addressing: bucket=${JSON.stringify(location.bucket)}`,
+    );
+  }
+}
+
+/**
  * オブジェクトの送り先の URL を作る
  *
  * パス形式ではバケットをパスに入れる。仮想ホスト形式ではバケットをホスト名の
@@ -152,6 +198,7 @@ export function s3ObjectUrlOf(
   if (endpointUrl.search !== "" || endpointUrl.hash !== "") {
     throw new TypeError("S3 endpoint must not have a query or fragment");
   }
+  validateLocation(addressing, location);
   const basePath = endpointPathOf(endpointUrl);
   const encodedKey = encodeObjectKey(location.key);
   if (addressing === "path") {

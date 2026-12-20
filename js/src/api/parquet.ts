@@ -511,6 +511,13 @@ export interface ParquetVariantColumnData {
   readonly name: string;
   /** データ型 */
   readonly type: "variant";
+  /**
+   * 行ごとの有効フラグ。0 が NULL。NULL を許容しないカラムでは省略する
+   *
+   * `values` の行は SQL の NULL でも JSON の `null` と同じ文字列になる。
+   * NULL と JSON の null を区別するにはこのフラグを見る。
+   */
+  readonly validity?: Uint8Array;
   /** 行ごとの JSON のテキスト */
   readonly values: readonly string[];
 }
@@ -582,10 +589,14 @@ export async function readParquetVariants(
     const truncated = file.truncated();
     const columns: ParquetVariantColumnData[] = [];
     for (const [index, info] of selected.entries()) {
+      // takeVariantJson がカラムを取り出すため、NULL を表す有効フラグを先に読む
+      const validity = callInitializedWasm(() => file.takeColumnValidity(index));
+      const values = callInitializedWasm(() => file.takeVariantJson(index));
       columns.push({
         name: info.name,
         type: "variant",
-        values: callInitializedWasm(() => file.takeVariantJson(index)),
+        ...(validity === undefined ? {} : { validity }),
+        values,
       });
     }
     return { numRows: readRows, columns, truncated };

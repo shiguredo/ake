@@ -620,7 +620,7 @@ NULL を許容するカラムは `validity` を持つ。0 が NULL である。N
 
 #### `readParquetVariants(source, options)`
 
-VARIANT のカラムを読み出す。`columns` に VARIANT のカラム名を 1 つ以上指定する。戻り値は `{ numRows, columns, truncated }` である。`columns` の各要素は `{ name, type: "variant", values }` を持ち、`values` は行ごとの JSON のテキストである。`maxRows` などの上限と `signal` は `readParquetColumns` と同じである。
+VARIANT のカラムを読み出す。`columns` に VARIANT のカラム名を 1 つ以上指定する。戻り値は `{ numRows, columns, truncated }` である。`columns` の各要素は `{ name, type: "variant", values }` を持ち、`values` は行ごとの JSON のテキストである。NULL を許容する VARIANT のカラムでは `validity` も持ち、行ごとの値が NULL かどうかを `0` で表す。SQL の NULL と JSON の `null` は `values` だけでは区別できないため、NULL を区別するには `validity` を見る。`maxRows` などの上限と `signal` は `readParquetColumns` と同じである。
 
 VARIANT のカラムは `readParquetColumns` では列として読めない。Footer には `variant` として現れる。VARIANT を含めないよう `columns` を明示するか、`readParquetVariants` を使う。`readParquetVariants` は VARIANT を JSON のテキストとして返す。
 

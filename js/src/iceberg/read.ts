@@ -8,7 +8,7 @@ import type { ResolvedFieldDefinition } from "../schema.ts";
 import type { Snapshot, SegmentInfo } from "../store.ts";
 import { fromCatalogStatistics } from "./catalog.ts";
 import type { IcebergCatalogDataFile, CatalogDeleteFile } from "./catalog.ts";
-import { matchesFilter, mayMatchStatistics, validateFilter } from "./filter.ts";
+import { matchesFilter, mayMatchStatistics, normalizeFilter, validateFilter } from "./filter.ts";
 import type { ReadFilter } from "./filter.ts";
 import { readDeletionPositions } from "./positions.ts";
 import { rowAt } from "./rows.ts";
@@ -100,14 +100,15 @@ export async function* iterateTableRows(
     // 統計の有無や `and` の枝刈りに左右されず、不正なフィルタは読み取りの前に拒否する
     validateFilter(input.fields, input.where);
   }
+  // float32 のカラムは値を 32 bit に丸めて比べる。統計の判定と行の判定で同じ値を使う
+  const where = input.where === undefined ? undefined : normalizeFilter(input.fields, input.where);
   // 複数のデータファイルが同じ Puffin を参照しても、反復の間は 1 回だけ読む
   const puffinCache = new Map<string, Uint8Array>();
   for (const dataFile of input.dataFiles) {
     // 統計から一致する行がないと分かるファイルは読まない
     const statistics =
       dataFile.statistics === undefined ? undefined : fromCatalogStatistics(dataFile.statistics);
-    const mayMatch =
-      input.where === undefined || mayMatchStatistics(statistics, input.fields, input.where);
+    const mayMatch = where === undefined || mayMatchStatistics(statistics, input.fields, where);
     if (mayMatch) {
       // 刈り込んだファイルの Puffin は読まない。削除ベクターはファイルごとに読む
       const deleteFiles = input.deleteFiles.filter(
@@ -121,7 +122,7 @@ export async function* iterateTableRows(
       );
       const fileRows = await readDataFile(input, dataFile, deleted);
       for (const row of fileRows) {
-        if (input.where === undefined || matchesFilter(row, input.where)) {
+        if (where === undefined || matchesFilter(row, where)) {
           yield row;
         }
       }
@@ -184,7 +185,9 @@ export async function* iterateJsonTableRows(
     if (result.truncated) {
       throw new Error(`too many rows to read: path=${dataFile.relativePath}`);
     }
-    const values = result.columns[0]?.values ?? [];
+    const [column] = result.columns;
+    const values = column?.values ?? [];
+    const validity = column?.validity;
     const deleteFiles = input.deleteFiles.filter(
       (deleteFile) => deleteFile.referencedDataFile === dataFile.relativePath,
     );
@@ -196,6 +199,12 @@ export async function* iterateJsonTableRows(
     );
     for (let position = 0; position < values.length; position += 1) {
       if (!deleted.has(String(position))) {
+        if (validity !== undefined && validity[position] === 0) {
+          // VARIANT の NULL は JSON の null とは別物であり、payload として読む値を持たない
+          throw new Error(
+            `json payload is NULL: table=${input.table}, path=${dataFile.relativePath}, position=${position}`,
+          );
+        }
         const text = values[position];
         if (text === undefined) {
           throw new Error(
