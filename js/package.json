@@ -49,12 +49,12 @@
   },
   "devDependencies": {
     "@fast-check/vitest": "0.6.2",
-    "@playwright/test": "1.66.0",
+    "@playwright/test": "1.66.1",
     "@types/emscripten": "1.41.6",
     "@types/node": "26.6.12",
-    "fast-check": "4.11.0",
-    "hyparquet": "1.35.1",
-    "typescript": "7.0.2",
+    "fast-check": "5.0.1",
+    "hyparquet": "1.35.2",
+    "typescript": "7.1.2",
     "vite-plus": "catalog:",
     "vitest": "catalog:"
   },
