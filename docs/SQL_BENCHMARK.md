@@ -88,9 +88,9 @@
 
 `baseline` にはデータセットと入力の複製が含まれる。最適化後は入力の複製が射影したカラムだけになるため、`baseline` も小さくなる。たとえば `join_projection` では、`baseline` が約 255.6 MiB から約 179.2 MiB に減った。
 
-## 機能追加後の計測
+## 機能追加直後の計測
 
-SQL の機能 (`CASE`、`COALESCE`、`CAST`、`LIKE`、集計修飾子、ウィンドウのフレーム、相関サブクエリ) を追加したあとに、同じ環境でブラウザのベンチマークを再計測した。SQL の Wasm は 953 KB から 1.07 MB に増えた。小さいクエリは Worker と Wasm の起動の影響で 1 から 2 ms 程度、JOIN や集計は数 ms 遅くなった。数 ms の変動には計測のばらつきも含まれる。Rust の実行時間はおおむね同程度で、optimizer の時間は約 0.2 から 1.2 マイクロ秒である。
+SQL の機能 (`CASE`、`COALESCE`、`CAST`、`LIKE`、集計修飾子、ウィンドウのフレーム、相関サブクエリ) を追加した直後の計測である。この計測では、SQL の Wasm は 953 KB から 1.07 MB に増えた。小さいクエリは Worker と Wasm の起動の影響で 1 から 2 ms 程度、JOIN や集計は数 ms 遅くなった。数 ms の変動には計測のばらつきも含まれる。Rust の実行時間はおおむね同程度で、optimizer の時間は約 0.2 から 1.2 マイクロ秒である。
 
 | クエリ | 機能追加後 (ms) |
 | --- | ---: |
@@ -106,6 +106,36 @@ SQL の機能 (`CASE`、`COALESCE`、`CAST`、`LIKE`、集計修飾子、ウィ�
 | `subquery_in` | 35.0 |
 | `cte` | 28.5 |
 | `window` | 32.5 |
+
+この計測のあと、Wasm のサイズ最適化で SQL の Wasm は 665 KB まで小さくなった。
+
+## Wasm のサイズ最適化
+
+配布する Wasm は、`[profile.wasm-release]` (`opt-level = "s"`、`panic = "abort"`、`release` の LTO と `codegen-units = 1` を継承) でビルドし、`wasm-bindgen` の生成後に `wasm-opt -Oz` を実行する。`wasm-opt` は `js/scripts/build-wasm.mjs` が呼び出し、CI では `setup-binaryen` が binaryen を用意する。Wasm をビルドするには `wasm-bindgen` と `wasm-opt` が必要である。
+
+| Wasm | 最適化前 (バイト) | 最適化後 (バイト) | 削減率 |
+| --- | ---: | ---: | ---: |
+| `ake_wasm_bg.wasm` | 1,395,841 | 871,823 | 37.5% |
+| `ake_sql_wasm_bg.wasm` | 1,067,272 | 665,350 | 37.7% |
+
+`gzip -9` で圧縮したサイズも、本体が 469,017 バイトから 348,694 バイト、SQL が 358,788 バイトから 269,882 バイトに減った。
+
+同じ環境で、サイズ最適化前後のビルドを続けて計測した。1 回のウォームアップのあと 5 回実行した中央値である。実行時間はおおむね同等で、数 % の変動は計測のばらつきの範囲に収まる。
+
+| クエリ | 最適化前 (ms) | 最適化後 (ms) |
+| --- | ---: | ---: |
+| `tiny` | 22.1 | 22.0 |
+| `projection_simple` | 22.4 | 22.9 |
+| `aggregate_simple` | 54.6 | 52.7 |
+| `count_star` | 27.6 | 28.1 |
+| `join_projection` | 37.2 | 35.9 |
+| `join_selective` | 31.1 | 31.7 |
+| `join_swapped` | 49.4 | 48.5 |
+| `join_swapped_full` | 61.1 | 61.1 |
+| `union` | 58.0 | 58.6 |
+| `subquery_in` | 35.6 | 36.0 |
+| `cte` | 28.3 | 28.5 |
+| `window` | 31.9 | 32.2 |
 
 ## 残っている性能課題
 

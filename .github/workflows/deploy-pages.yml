@@ -47,6 +47,7 @@ jobs:
           node-version: "24"
           cache: true
       - uses: ./.github/actions/setup-wasm-bindgen
+      - uses: ./.github/actions/setup-binaryen
       - run: vp run build:wasm
       - name: サンプルを本番用にビルドする
         run: vp build examples --base /ake/

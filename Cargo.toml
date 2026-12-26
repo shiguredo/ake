@@ -55,11 +55,17 @@ ake-sql-wasm = { path = "sql-wasm" }
 [profile.dev]
 panic = "unwind"
 
-# 配布する .wasm のサイズと実行速度のための設定
-# ライブラリクレートは利用側のプロファイルでビルドされるため、影響するのは ake-wasm だけである
-#
-# strip は指定しない。strip すると target_features セクションが消え、wasm-bindgen が
-# 有効な Wasm の機能を検出できなくなるためである。代わりに .wasm は大きくなる
+# ネイティブの release ビルドとベンチマークの設定
 [profile.release]
 lto = true
 codegen-units = 1
+
+# 配布する .wasm のサイズを優先する設定
+# opt-level = "s" はサイズと実行速度のバランスを取り、wasm-opt と組み合わせる
+#
+# strip は指定しない。strip すると target_features セクションが消え、wasm-bindgen が
+# 有効な Wasm の機能を検出できなくなるためである。代わりに wasm-opt で削る
+[profile.wasm-release]
+inherits = "release"
+opt-level = "s"
+panic = "abort"
