@@ -31,6 +31,10 @@ pub(crate) enum TokenKind {
     Plus,
     /// `-`。
     Minus,
+    /// `->`。
+    Arrow,
+    /// `->>`。
+    ArrowText,
     /// `*`。
     Star,
     /// `/`。
@@ -39,6 +43,16 @@ pub(crate) enum TokenKind {
     SlashSlash,
     /// `%`。
     Percent,
+    /// `||`。
+    PipePipe,
+    /// `~`。
+    Tilde,
+    /// `~*`。
+    TildeStar,
+    /// `!~`。
+    NotTilde,
+    /// `!~*`。
+    NotTildeStar,
     /// `=` または `==`。
     Eq,
     /// `!=` または `<>`。
@@ -284,19 +298,19 @@ impl<'src> Lexer<'src> {
             }
             b'-' => {
                 if self.bytes.get(self.pos + 1) == Some(&b'>') {
-                    // -> と ->> は未対応
-                    self.pos += 2;
-                    if self.peek() == Some(b'>') {
-                        self.pos += 1;
+                    if self.bytes.get(self.pos + 2) == Some(&b'>') {
+                        self.pos += 3;
+                        self.push(TokenKind::ArrowText, start);
+                    } else {
+                        self.pos += 2;
+                        self.push(TokenKind::Arrow, start);
                     }
-                    return Err(LexError::new(
-                        LexErrorKind::UnsupportedCharacter,
-                        Span::new(start, self.pos),
-                    ));
+                    Ok(())
+                } else {
+                    self.pos += 1;
+                    self.push(TokenKind::Minus, start);
+                    Ok(())
                 }
-                self.pos += 1;
-                self.push(TokenKind::Minus, start);
-                Ok(())
             }
             b'*' => {
                 if self.bytes.get(self.pos + 1) == Some(&b'*') {
@@ -326,6 +340,30 @@ impl<'src> Lexer<'src> {
                 self.push(TokenKind::Percent, start);
                 Ok(())
             }
+            b'|' => {
+                if self.bytes.get(self.pos + 1) == Some(&b'|') {
+                    self.pos += 2;
+                    self.push(TokenKind::PipePipe, start);
+                    Ok(())
+                } else {
+                    // `|` はビット演算で未対応
+                    self.pos += 1;
+                    Err(LexError::new(
+                        LexErrorKind::UnsupportedCharacter,
+                        Span::new(start, self.pos),
+                    ))
+                }
+            }
+            b'~' => {
+                if self.bytes.get(self.pos + 1) == Some(&b'*') {
+                    self.pos += 2;
+                    self.push(TokenKind::TildeStar, start);
+                } else {
+                    self.pos += 1;
+                    self.push(TokenKind::Tilde, start);
+                }
+                Ok(())
+            }
             b'=' => {
                 if self.bytes.get(self.pos + 1) == Some(&b'=') {
                     self.pos += 2;
@@ -347,6 +385,15 @@ impl<'src> Lexer<'src> {
                 if self.bytes.get(self.pos + 1) == Some(&b'=') {
                     self.pos += 2;
                     self.push(TokenKind::NotEq, start);
+                    Ok(())
+                } else if self.bytes.get(self.pos + 1) == Some(&b'~') {
+                    if self.bytes.get(self.pos + 2) == Some(&b'*') {
+                        self.pos += 3;
+                        self.push(TokenKind::NotTildeStar, start);
+                    } else {
+                        self.pos += 2;
+                        self.push(TokenKind::NotTilde, start);
+                    }
                     Ok(())
                 } else {
                     // ! は階乗や正規表現の否定で未対応
@@ -403,8 +450,7 @@ impl<'src> Lexer<'src> {
                 }
                 Ok(())
             }
-            b'|' | b'&' | b'^' | b'~' | b'[' | b']' | b'{' | b'}' | b'?' | b'$' | b'#' | b'@'
-            | b':' => {
+            b'&' | b'^' | b'[' | b']' | b'{' | b'}' | b'?' | b'$' | b'#' | b'@' | b':' => {
                 // DuckDB では使えるが未対応の記号
                 self.advance_char();
                 Err(LexError::new(
@@ -672,10 +718,17 @@ mod tests {
         let expected = [
             (TokenKind::Plus, "+"),
             (TokenKind::Minus, "-"),
+            (TokenKind::Arrow, "->"),
+            (TokenKind::ArrowText, "->>"),
             (TokenKind::Star, "*"),
             (TokenKind::Slash, "/"),
             (TokenKind::SlashSlash, "//"),
             (TokenKind::Percent, "%"),
+            (TokenKind::PipePipe, "||"),
+            (TokenKind::Tilde, "~"),
+            (TokenKind::TildeStar, "~*"),
+            (TokenKind::NotTilde, "!~"),
+            (TokenKind::NotTildeStar, "!~*"),
             (TokenKind::Eq, "="),
             (TokenKind::Eq, "=="),
             (TokenKind::NotEq, "!="),
@@ -769,8 +822,8 @@ mod tests {
     fn unsupported_and_unexpected_characters_are_rejected() {
         // 未対応の記号と解釈できない文字を拒否する
         for source in [
-            "::", "||", "**", "<<", ">>", "->", "->>", "=>", "&", "|", "^", "~", "[", "]", "{",
-            "}", "?", "$", "#", "@", ":",
+            "::", "**", "<<", ">>", "=>", "&", "|", "^", "[", "]", "{", "}", "?", "$", "#", "@",
+            ":",
         ] {
             let error = lex(source).expect_err("未対応の記号");
             assert_eq!(

@@ -1,6 +1,6 @@
 //! ウィンドウ関数の統合テスト。
 //!
-//! 順位、集計、lag / lead、first_value / last_value、既定のフレームを確かめる。
+//! 順位、集計、lag / lead、first_value / last_value、既定のフレーム、QUALIFY を確かめる。
 
 use ake_sql::batch::Batch;
 use ake_sql::binder::{BindErrorKind, bind_catalog};
@@ -258,6 +258,65 @@ fn aggregate_windows_use_the_default_frame() {
             Value::Int64(3),
             Value::Int64(2),
             Value::Int64(3),
+        ],
+    );
+}
+
+#[test]
+fn arg_max_and_arg_min_work_as_window_aggregates() {
+    // パーティション全体の最大値と最小値を持つ行の arg を返す
+    let result = run(
+        "SELECT id, arg_max(id, value) OVER (PARTITION BY kind) AS max_id, arg_min(id, value) OVER (PARTITION BY kind) AS min_id FROM events ORDER BY id",
+    );
+    assert_eq!(
+        result.columns[1].data_type,
+        Type::Int64,
+        "arg_max の型は arg の型"
+    );
+    assert_eq!(
+        result.columns[2].data_type,
+        Type::Int64,
+        "arg_min の型は arg の型"
+    );
+    assert_column(
+        &result,
+        1,
+        &[
+            Value::Int64(2),
+            Value::Int64(2),
+            Value::Int64(6),
+            Value::Int64(6),
+            Value::Int64(2),
+            Value::Int64(6),
+        ],
+    );
+    assert_column(
+        &result,
+        2,
+        &[
+            Value::Int64(1),
+            Value::Int64(1),
+            Value::Int64(3),
+            Value::Int64(3),
+            Value::Int64(1),
+            Value::Int64(3),
+        ],
+    );
+
+    // ORDER BY ありの既定フレームでは現在行のピアまでを対象にする
+    let result = run(
+        "SELECT id, arg_max(id, value) OVER (PARTITION BY kind ORDER BY id) AS running FROM events ORDER BY id",
+    );
+    assert_column(
+        &result,
+        1,
+        &[
+            Value::Int64(1),
+            Value::Int64(2),
+            Value::Int64(3),
+            Value::Int64(4),
+            Value::Int64(2),
+            Value::Int64(6),
         ],
     );
 }
@@ -833,5 +892,146 @@ fn rejects_unsupported_window_uses() {
         bind_error("SELECT lag(id, -1) OVER (ORDER BY id) FROM events"),
         BindErrorKind::Type,
         "オフセットが負"
+    );
+}
+
+#[test]
+fn qualify_filters_rows_with_window_function() {
+    // QUALIFY に直接書いたウィンドウ関数で行を絞り込む
+    let result = run(
+        "SELECT id FROM events QUALIFY row_number() OVER (PARTITION BY kind ORDER BY id) = 1 ORDER BY id",
+    );
+    assert_column(&result, 0, &[Value::Int64(1), Value::Int64(3)]);
+}
+
+#[test]
+fn qualify_references_select_window_alias() {
+    // 選択リストに書いたウィンドウ関数の別名を QUALIFY から参照する
+    let result = run(
+        "SELECT id, row_number() OVER (PARTITION BY kind ORDER BY id) AS r FROM events QUALIFY r + 1 <= 2 ORDER BY id",
+    );
+    assert_column(&result, 0, &[Value::Int64(1), Value::Int64(3)]);
+    assert_column(&result, 1, &[Value::Int64(1), Value::Int64(1)]);
+
+    // 別名だけの条件でも参照できる
+    let result = run(
+        "SELECT id, row_number() OVER (PARTITION BY kind ORDER BY id) AS r FROM events QUALIFY r = 2 ORDER BY id",
+    );
+    assert_column(&result, 0, &[Value::Int64(2), Value::Int64(4)]);
+    assert_column(&result, 1, &[Value::Int64(2), Value::Int64(2)]);
+}
+
+#[test]
+fn qualify_combines_aggregate_having_and_window() {
+    // 集計と HAVING の後に QUALIFY を適用する
+    let result = run(
+        "SELECT kind, count(*) AS n FROM events GROUP BY kind HAVING count(*) > 2 QUALIFY row_number() OVER (ORDER BY kind) = 1 ORDER BY kind",
+    );
+    assert_column(&result, 0, &[Value::Varchar(String::from("a"))]);
+    assert_column(&result, 1, &[Value::Int64(3)]);
+
+    // 集計関数の別名も QUALIFY で参照できる
+    let result = run(
+        "SELECT kind, count(*) AS n, row_number() OVER (ORDER BY kind) AS r FROM events GROUP BY kind QUALIFY n > 2 AND r = 1 ORDER BY kind",
+    );
+    assert_column(&result, 0, &[Value::Varchar(String::from("a"))]);
+    assert_column(&result, 1, &[Value::Int64(3)]);
+    assert_column(&result, 2, &[Value::Int64(1)]);
+
+    // 集計関数を QUALIFY に直接書くこともできる
+    let result = run(
+        "SELECT kind, count(*) AS n FROM events GROUP BY kind QUALIFY count(*) > 2 AND row_number() OVER (ORDER BY kind) = 1 ORDER BY kind",
+    );
+    assert_column(&result, 0, &[Value::Varchar(String::from("a"))]);
+    assert_column(&result, 1, &[Value::Int64(3)]);
+
+    // GROUP BY のカラムの別名も QUALIFY で参照できる
+    let result = run(
+        "SELECT kind AS k, count(*) AS n FROM events GROUP BY kind QUALIFY k = 'a' AND row_number() OVER (ORDER BY kind) = 1 ORDER BY k",
+    );
+    assert_column(&result, 0, &[Value::Varchar(String::from("a"))]);
+    assert_column(&result, 1, &[Value::Int64(3)]);
+}
+
+#[test]
+fn qualify_runs_before_order_by_and_limit() {
+    // QUALIFY は ORDER BY と LIMIT より前に評価する
+    let result = run(
+        "SELECT id FROM events QUALIFY row_number() OVER (ORDER BY id) <= 3 ORDER BY id DESC LIMIT 1",
+    );
+    assert_column(&result, 0, &[Value::Int64(3)]);
+}
+
+#[test]
+fn qualify_column_takes_precedence_over_alias() {
+    // QUALIFY では同名の選択リストの別名よりテーブルカラムを優先する
+    let result = run(
+        "SELECT value AS id, row_number() OVER (ORDER BY value) AS r FROM events QUALIFY id = 2",
+    );
+    assert_eq!(result.row_count, 1, "カラム id が 2 の行だけが残る");
+    assert_column(&result, 0, &[Value::Int32(20)]);
+    assert_column(&result, 1, &[Value::Int64(2)]);
+}
+
+#[test]
+fn qualify_requires_boolean_predicate() {
+    // QUALIFY の条件は真偽値でなければならない
+    assert_eq!(
+        bind_error("SELECT id FROM events QUALIFY row_number() OVER ()"),
+        BindErrorKind::Type,
+        "QUALIFY の条件が整数"
+    );
+}
+
+#[test]
+fn qualify_requires_a_window_function() {
+    // 選択リストにも QUALIFY にもウィンドウ関数がない場合は拒否する
+    assert_eq!(
+        bind_error("SELECT id FROM events QUALIFY id = 1"),
+        BindErrorKind::Unsupported,
+        "ウィンドウ関数のない QUALIFY"
+    );
+    assert_eq!(
+        bind_error("SELECT count(*) FROM events QUALIFY count(*) > 1"),
+        BindErrorKind::Unsupported,
+        "集計関数だけの QUALIFY"
+    );
+}
+
+#[test]
+fn qualify_rejects_ambiguous_alias() {
+    // 同じ名前の別名が複数ある場合は曖昧として拒否する
+    assert_eq!(
+        bind_error("SELECT id AS x, kind AS x FROM events QUALIFY x = 'a'"),
+        BindErrorKind::AmbiguousAlias,
+        "QUALIFY の曖昧な別名"
+    );
+}
+
+#[test]
+fn qualify_alias_keeps_context_restrictions() {
+    // 集計の引数の中ではウィンドウ関数の別名を使えない
+    assert_eq!(
+        bind_error("SELECT row_number() OVER () AS r FROM events QUALIFY sum(r) > 1"),
+        BindErrorKind::Unsupported,
+        "集計の引数の中のウィンドウ関数の別名"
+    );
+    // 集計の引数の中では集計の別名を使えない
+    assert_eq!(
+        bind_error("SELECT count(*) AS n FROM events QUALIFY sum(n) > 1"),
+        BindErrorKind::Aggregate,
+        "集計の引数の中の集計の別名"
+    );
+}
+
+#[test]
+fn qualify_rejects_correlated_subquery_in_grouped_expression() {
+    // 集計後の式に相関サブクエリは書けない
+    assert_eq!(
+        bind_error(
+            "SELECT kind, count(*) AS n FROM events GROUP BY kind QUALIFY EXISTS (SELECT 1 FROM events AS e2 WHERE e2.kind = events.kind)"
+        ),
+        BindErrorKind::Unsupported,
+        "QUALIFY の相関サブクエリ"
     );
 }

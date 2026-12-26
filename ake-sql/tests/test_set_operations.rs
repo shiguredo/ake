@@ -234,6 +234,51 @@ fn set_operations_can_combine_with_joins() {
 }
 
 #[test]
+fn distinct_on_can_be_used_in_set_operation_operands() {
+    // DISTINCT ON の隠したカラムは集合演算の出力に含めない
+    let result = run(
+        "SELECT DISTINCT ON (n) n, label FROM left_table UNION SELECT n, label FROM right_table ORDER BY n",
+    );
+    assert_column(
+        &result,
+        0,
+        &[
+            Value::Int64(1),
+            Value::Int64(2),
+            Value::Int64(3),
+            Value::Int64(4),
+            Value::Null,
+        ],
+    );
+    assert_column(
+        &result,
+        1,
+        &[
+            Value::Varchar(String::from("a")),
+            Value::Varchar(String::from("b")),
+            Value::Varchar(String::from("c")),
+            Value::Varchar(String::from("d")),
+            Value::Varchar(String::from("n")),
+        ],
+    );
+
+    // 右側のオペランドでも隠したカラムを出力に含めない
+    let result =
+        run("SELECT n FROM left_table UNION SELECT DISTINCT ON (n) n FROM right_table ORDER BY n");
+    assert_column(
+        &result,
+        0,
+        &[
+            Value::Int64(1),
+            Value::Int64(2),
+            Value::Int64(3),
+            Value::Int64(4),
+            Value::Null,
+        ],
+    );
+}
+
+#[test]
 fn rejects_mismatched_set_operations() {
     // 列数、型、ORDER BY が合わない集合演算を拒否する
     assert_eq!(

@@ -41,7 +41,7 @@ fn scan_columns(plan: &LogicalPlan) -> Option<&[usize]> {
         | LogicalPlan::Aggregate { input, .. }
         | LogicalPlan::Having { input, .. }
         | LogicalPlan::Project { input, .. }
-        | LogicalPlan::Distinct { input }
+        | LogicalPlan::Distinct { input, .. }
         | LogicalPlan::Sort { input, .. }
         | LogicalPlan::Limit { input, .. } => scan_columns(input),
         LogicalPlan::Join { .. } => None,

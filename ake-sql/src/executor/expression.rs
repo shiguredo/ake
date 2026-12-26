@@ -198,6 +198,17 @@ pub(super) fn eval_expr(
             }
             Ok(Value::Null)
         }
+        BoundExpr::Function {
+            function,
+            arguments,
+            ..
+        } => {
+            let mut values = Vec::new();
+            for argument in arguments {
+                values.push(eval_expr(argument, row, context)?);
+            }
+            function.evaluate(&values)
+        }
         BoundExpr::Like {
             expr,
             pattern,
@@ -294,6 +305,45 @@ fn eval_binary(op: BinaryOp, left: &Value, right: &Value) -> Result<Value, ExecE
                 eval_integer_division(left, right)
             }
         }
+        BinaryOp::Concat => eval_concat(left, right),
+    }
+}
+
+/// 連結演算子 `||` を評価する。
+fn eval_concat(left: &Value, right: &Value) -> Result<Value, ExecError> {
+    if left.is_null() || right.is_null() {
+        return Ok(Value::Null);
+    }
+    match (left, right) {
+        (Value::Binary(left), Value::Binary(right)) => {
+            let mut bytes = left.clone();
+            bytes.extend_from_slice(right);
+            Ok(Value::Binary(bytes))
+        }
+        (left, right) => {
+            let mut text = concat_text(left)?;
+            text.push_str(&concat_text(right)?);
+            Ok(Value::Varchar(text))
+        }
+    }
+}
+
+/// 連結のために値を文字列へ変換する。
+fn concat_text(value: &Value) -> Result<String, ExecError> {
+    match value {
+        Value::Varchar(value) => Ok(value.clone()),
+        Value::Boolean(value) => Ok(String::from(if *value { "true" } else { "false" })),
+        Value::Int32(value) => Ok(value.to_string()),
+        Value::Int64(value) => Ok(value.to_string()),
+        Value::Int128(value) => Ok(value.to_string()),
+        Value::Decimal(decimal) => Ok(decimal.to_string()),
+        other => Err(ExecError::new(
+            ExecErrorKind::Type,
+            format!(
+                "cannot concatenate value of type: actual={}",
+                other.data_type()
+            ),
+        )),
     }
 }
 

@@ -31,10 +31,46 @@ pub enum TypeError {
         /// 未対応の結果型。
         ty: Type,
     },
+    /// 連結できないオペランドの組み合わせ。
+    UnsupportedConcatOperands {
+        /// 左のオペランドの型。
+        left: Type,
+        /// 右のオペランドの型。
+        right: Type,
+    },
     /// 集計の引数型が未対応。
     UnsupportedAggregateArgument {
         /// 集計関数の名前。
         function: &'static str,
+        /// 引数の型。
+        ty: Type,
+    },
+    /// 集計の引数の数が合わない。
+    InvalidAggregateArgumentCount {
+        /// 関数の名前。
+        function: &'static str,
+        /// 期待する引数の数。
+        expected: usize,
+        /// 実際の引数の数。
+        actual: usize,
+    },
+    /// スカラー関数の引数の数が合わない。
+    InvalidScalarArgumentCount {
+        /// 関数の名前。
+        function: &'static str,
+        /// 引数の最小の数。
+        minimum: usize,
+        /// 引数の最大の数。
+        maximum: usize,
+        /// 実際の引数の数。
+        actual: usize,
+    },
+    /// スカラー関数の引数型が未対応。
+    UnsupportedScalarArgument {
+        /// 関数の名前。
+        function: &'static str,
+        /// 引数の位置。
+        index: usize,
         /// 引数の型。
         ty: Type,
     },
@@ -65,10 +101,47 @@ impl fmt::Display for TypeError {
             Self::UnsupportedResultType { ty } => {
                 write!(f, "unsupported result type: ty={ty}")
             }
+            Self::UnsupportedConcatOperands { left, right } => {
+                write!(
+                    f,
+                    "unsupported concatenation operands: left={left}, right={right}"
+                )
+            }
             Self::UnsupportedAggregateArgument { function, ty } => {
                 write!(
                     f,
                     "unsupported aggregate argument: function={function}, ty={ty}"
+                )
+            }
+            Self::InvalidAggregateArgumentCount {
+                function,
+                expected,
+                actual,
+            } => {
+                write!(
+                    f,
+                    "invalid aggregate argument count: function={function}, expected={expected}, actual={actual}"
+                )
+            }
+            Self::InvalidScalarArgumentCount {
+                function,
+                minimum,
+                maximum,
+                actual,
+            } => {
+                write!(
+                    f,
+                    "invalid argument count: function={function}, minimum={minimum}, maximum={maximum}, actual={actual}"
+                )
+            }
+            Self::UnsupportedScalarArgument {
+                function,
+                index,
+                ty,
+            } => {
+                write!(
+                    f,
+                    "unsupported scalar argument: function={function}, index={index}, ty={ty}"
                 )
             }
             Self::UnsupportedCast { from, to } => {
@@ -214,7 +287,44 @@ pub fn binary_result_type(op: BinaryOp, left: Type, right: Type) -> Result<Type,
         }
         BinaryOp::Div => division_result_type(left, right),
         BinaryOp::IntDiv => integer_division_result_type(left, right),
+        BinaryOp::Concat => concat_result_type(left, right),
     }
+}
+
+/// 連結演算子 `||` の結果型を返す。
+///
+/// 両方がバイト列ならバイト列、それ以外は文字列を返す。DuckDB は数値や真偽値も
+/// 文字列へ変換して連結するが、Ake が扱えるのは文字列・真偽値・整数・DECIMAL と
+/// バイト列だけである。浮動小数点と、バイト列と文字列などの混在は拒否する。
+pub fn concat_result_type(left: Type, right: Type) -> Result<Type, TypeError> {
+    if left == Type::Binary && right == Type::Binary {
+        return Ok(Type::Binary);
+    }
+    let stringable = |ty: Type| {
+        matches!(
+            ty,
+            Type::Null
+                | Type::Varchar
+                | Type::Boolean
+                | Type::Int32
+                | Type::Int64
+                | Type::Int128
+                | Type::Decimal { .. }
+        )
+    };
+    if left == Type::Binary || right == Type::Binary {
+        // NULL とバイト列の連結は、DuckDB では文字列になる
+        if (left == Type::Binary && right == Type::Null)
+            || (left == Type::Null && right == Type::Binary)
+        {
+            return Ok(Type::Varchar);
+        }
+        return Err(TypeError::UnsupportedConcatOperands { left, right });
+    }
+    if !stringable(left) || !stringable(right) {
+        return Err(TypeError::UnsupportedConcatOperands { left, right });
+    }
+    Ok(Type::Varchar)
 }
 
 /// 単項演算の結果型を返す。

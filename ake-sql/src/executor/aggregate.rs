@@ -1,7 +1,6 @@
 //! 集計の実行。
 
 use alloc::boxed::Box;
-use alloc::vec;
 use alloc::vec::Vec;
 use core::cell::Cell;
 use core::cmp::Ordering;
@@ -46,14 +45,24 @@ pub(super) fn aggregate_update(
                     continue;
                 }
             }
-            let value = match &call.argument {
-                Some(argument) => Some(eval_expr(argument, &row, context)?),
-                None => None,
-            };
-            state.update(value.as_ref())?;
+            update_aggregate_state(state, call, &row, context)?;
         }
     }
     Ok(())
+}
+
+/// 集計の引数を評価して状態を更新する。
+pub(super) fn update_aggregate_state(
+    state: &mut AggregateState,
+    call: &AggregateCall,
+    row: &[Value],
+    context: &mut ExecContext,
+) -> Result<(), ExecError> {
+    let mut values = Vec::new();
+    for argument in &call.arguments {
+        values.push(eval_expr(argument, row, context)?);
+    }
+    state.update(&values)
 }
 
 /// 集計の結果を出力する。
@@ -130,12 +139,14 @@ pub(super) fn stream_aggregate(
 
 /// 集計の初期状態を作る。
 pub(super) fn aggregate_state(call: &AggregateCall) -> Result<AggregateState, ExecError> {
-    let argument_type = call.argument.as_ref().map(|argument| argument.data_type());
+    let argument_types: Vec<Type> = call
+        .arguments
+        .iter()
+        .map(|argument| argument.data_type())
+        .collect();
+    let argument_type = argument_types.first().copied();
     let state = match call.function {
-        AggregateFunction::Count => Ok(AggregateState::Count {
-            count: 0,
-            count_star: call.argument.is_none(),
-        }),
+        AggregateFunction::Count => Ok(AggregateState::Count { count: 0 }),
         AggregateFunction::Sum => match argument_type {
             Some(Type::Boolean) | Some(Type::Int32) | Some(Type::Int64) | Some(Type::Int128)
             | Some(Type::Null) | None => Ok(AggregateState::SumInt {
@@ -178,6 +189,30 @@ pub(super) fn aggregate_state(call: &AggregateCall) -> Result<AggregateState, Ex
                 "unsupported avg argument",
             )),
         },
+        AggregateFunction::ArgMax => match argument_types.as_slice() {
+            [arg_type, value_type] if !arg_type.is_decimal() && !value_type.is_decimal() => {
+                Ok(AggregateState::ArgMax {
+                    arg: None,
+                    value: None,
+                })
+            }
+            _ => Err(ExecError::new(
+                ExecErrorKind::Unsupported,
+                "unsupported arg_max argument",
+            )),
+        },
+        AggregateFunction::ArgMin => match argument_types.as_slice() {
+            [arg_type, value_type] if !arg_type.is_decimal() && !value_type.is_decimal() => {
+                Ok(AggregateState::ArgMin {
+                    arg: None,
+                    value: None,
+                })
+            }
+            _ => Err(ExecError::new(
+                ExecErrorKind::Unsupported,
+                "unsupported arg_min argument",
+            )),
+        },
     }?;
     if call.distinct {
         Ok(AggregateState::Distinct {
@@ -196,8 +231,6 @@ pub(super) enum AggregateState {
     Count {
         /// 件数。
         count: i64,
-        /// `count(*)` かどうか。
-        count_star: bool,
     },
     /// 整数の sum。
     SumInt {
@@ -221,6 +254,20 @@ pub(super) enum AggregateState {
     /// 最大値。
     Max {
         /// 現在の最大値。
+        value: Option<Value>,
+    },
+    /// arg_max。
+    ArgMax {
+        /// 現在の最大値に対応する arg の値。
+        arg: Option<Value>,
+        /// 現在の最大値。
+        value: Option<Value>,
+    },
+    /// arg_min。
+    ArgMin {
+        /// 現在の最小値に対応する arg の値。
+        arg: Option<Value>,
+        /// 現在の最小値。
         value: Option<Value>,
     },
     /// 整数の avg。
@@ -247,14 +294,17 @@ pub(super) enum AggregateState {
 }
 
 impl AggregateState {
-    /// 1 行分の値で状態を更新する。
-    pub(super) fn update(&mut self, value: Option<&Value>) -> Result<(), ExecError> {
+    /// 1 行分の引数の値で状態を更新する。
+    ///
+    /// `values` は式の引数を評価した結果である。`count(*)` は引数がない
+    /// 空のスライスで表す。
+    pub(super) fn update(&mut self, values: &[Value]) -> Result<(), ExecError> {
         match self {
-            Self::Count { count, count_star } => {
-                let should_count = if *count_star {
-                    true
-                } else {
-                    value.is_some_and(|value| !value.is_null())
+            Self::Count { count } => {
+                // 引数がなければ count(*)、あれば最初の引数が NULL でない行だけ数える
+                let should_count = match values.first() {
+                    Some(value) => !value.is_null(),
+                    None => true,
                 };
                 if should_count {
                     *count = count
@@ -263,7 +313,7 @@ impl AggregateState {
                 }
             }
             Self::SumInt { sum, has_value }
-                if let Some(value) = value
+                if let Some(value) = values.first()
                     && !value.is_null() =>
             {
                 *sum = sum
@@ -272,14 +322,14 @@ impl AggregateState {
                 *has_value = true;
             }
             Self::SumFloat { sum, has_value }
-                if let Some(value) = value
+                if let Some(value) = values.first()
                     && !value.is_null() =>
             {
                 *sum += value_to_f64(value)?;
                 *has_value = true;
             }
             Self::Min { value: current }
-                if let Some(value) = value
+                if let Some(value) = values.first()
                     && !value.is_null() =>
             {
                 let replace = match current {
@@ -291,7 +341,7 @@ impl AggregateState {
                 }
             }
             Self::Max { value: current }
-                if let Some(value) = value
+                if let Some(value) = values.first()
                     && !value.is_null() =>
             {
                 let replace = match current {
@@ -302,8 +352,46 @@ impl AggregateState {
                     *current = Some(value.clone());
                 }
             }
+            Self::ArgMax {
+                arg: current_arg,
+                value: current_value,
+            } => {
+                if let [arg, value] = values
+                    && !arg.is_null()
+                    && !value.is_null()
+                {
+                    let replace = match current_value {
+                        Some(current) => {
+                            compare_non_null_values(value, current) == Ordering::Greater
+                        }
+                        None => true,
+                    };
+                    if replace {
+                        *current_arg = Some(arg.clone());
+                        *current_value = Some(value.clone());
+                    }
+                }
+            }
+            Self::ArgMin {
+                arg: current_arg,
+                value: current_value,
+            } => {
+                if let [arg, value] = values
+                    && !arg.is_null()
+                    && !value.is_null()
+                {
+                    let replace = match current_value {
+                        Some(current) => compare_non_null_values(value, current) == Ordering::Less,
+                        None => true,
+                    };
+                    if replace {
+                        *current_arg = Some(arg.clone());
+                        *current_value = Some(value.clone());
+                    }
+                }
+            }
             Self::AvgInt { sum, count }
-                if let Some(value) = value
+                if let Some(value) = values.first()
                     && !value.is_null() =>
             {
                 *sum = sum
@@ -314,7 +402,7 @@ impl AggregateState {
                     .ok_or_else(|| ExecError::new(ExecErrorKind::Overflow, "avg count overflow"))?;
             }
             Self::AvgFloat { sum, count }
-                if let Some(value) = value
+                if let Some(value) = values.first()
                     && !value.is_null() =>
             {
                 *sum += value_to_f64(value)?;
@@ -323,12 +411,13 @@ impl AggregateState {
                     .ok_or_else(|| ExecError::new(ExecErrorKind::Overflow, "avg count overflow"))?;
             }
             Self::Distinct { inner, seen } => {
-                if let Some(value) = value {
-                    if seen.insert(ValueKey(vec![value.clone()])) {
-                        inner.update(Some(value))?;
-                    }
+                if values.is_empty() {
+                    inner.update(values)?;
                 } else {
-                    inner.update(None)?;
+                    let key = ValueKey(values.to_vec());
+                    if seen.insert(key) {
+                        inner.update(values)?;
+                    }
                 }
             }
             _ => {}
@@ -355,6 +444,9 @@ impl AggregateState {
                 }
             }
             Self::Min { value } | Self::Max { value } => value.clone().unwrap_or(Value::Null),
+            Self::ArgMax { arg, .. } | Self::ArgMin { arg, .. } => {
+                arg.clone().unwrap_or(Value::Null)
+            }
             Self::AvgInt { sum, count } => {
                 if *count == 0 {
                     Value::Null

@@ -7,6 +7,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use crate::aggregate::AggregateFunction;
+use crate::function::ScalarFunction;
 use crate::literal::Literal;
 use crate::operator::{BinaryOp, UnaryOp};
 use crate::span::Span;
@@ -24,6 +25,8 @@ pub enum Statement {
 pub struct SelectStatement {
     /// DISTINCT を指定したかどうか。
     pub distinct: bool,
+    /// DISTINCT ON の式。空でなければ DISTINCT ON である。
+    pub distinct_on: Vec<Expr>,
     /// 選択リスト。
     pub select_list: Vec<SelectItem>,
     /// FROM のテーブル。
@@ -40,6 +43,8 @@ pub struct SelectStatement {
     pub group_by: Vec<Expr>,
     /// HAVING の条件。
     pub having: Option<Expr>,
+    /// QUALIFY の条件。
+    pub qualify: Option<Expr>,
     /// ORDER BY の並び。
     pub order_by: Vec<OrderByExpr>,
     /// LIMIT の式。
@@ -480,6 +485,15 @@ pub enum Expr {
         /// 式の範囲。
         span: Span,
     },
+    /// スカラー関数の呼び出し。
+    Function {
+        /// 関数。
+        function: ScalarFunction,
+        /// 引数。
+        arguments: Vec<Expr>,
+        /// 式の範囲。
+        span: Span,
+    },
     /// パターン一致。
     Like {
         /// 判定する式。
@@ -515,6 +529,7 @@ impl Expr {
             | Self::Cast { span, .. }
             | Self::Case { span, .. }
             | Self::Coalesce { span, .. }
+            | Self::Function { span, .. }
             | Self::Like { span, .. } => *span,
         }
     }
@@ -525,8 +540,8 @@ impl Expr {
 pub enum AggregateArgument {
     /// `*`。
     Star,
-    /// 式。
-    Expr(Box<Expr>),
+    /// 式の一覧。
+    Exprs(Vec<Expr>),
 }
 
 #[cfg(test)]

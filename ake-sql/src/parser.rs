@@ -7,6 +7,7 @@
 use alloc::boxed::Box;
 use alloc::format;
 use alloc::string::{String, ToString};
+use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt;
 
@@ -16,6 +17,7 @@ use crate::ast::{
     SelectItem, SelectStatement, SetOperation, SetOperationKind, Statement, TableFactor, TableRef,
     WindowFrame, WindowFrameBound, WindowFrameUnits, WindowFunction,
 };
+use crate::function::ScalarFunction;
 use crate::keyword_lists::KeywordInfo;
 use crate::lexer::{self, LexError, LexErrorKind, Token, TokenKind};
 use crate::literal::Literal;
@@ -813,12 +815,28 @@ impl<'src> Parser<'src> {
         let select_span = self.expect_keyword("SELECT")?;
         let start = select_span.start();
         let mut distinct = false;
+        let mut distinct_on = Vec::new();
         if self.eat_keyword("ALL").is_some() {
             // ALL は既定
         } else if self.eat_keyword("DISTINCT").is_some() {
-            distinct = true;
-            if self.at_keyword("ON") {
-                return self.unsupported_current("DISTINCT ON");
+            if self.eat_keyword("ON").is_some() {
+                // DISTINCT ON は指定した式だけで重複を判定する
+                self.expect_kind(TokenKind::LParen, "(")?;
+                if self.at_kind(TokenKind::RParen) {
+                    return self.syntax(self.current_span(), "empty DISTINCT ON list");
+                }
+                loop {
+                    distinct_on.push(self.parse_expr()?);
+                    if self.eat_kind(TokenKind::Comma).is_none() {
+                        break;
+                    }
+                    if self.at_kind(TokenKind::RParen) {
+                        break;
+                    }
+                }
+                self.expect_kind(TokenKind::RParen, ")")?;
+            } else {
+                distinct = true;
             }
         }
         let select_list = self.parse_select_list()?;
@@ -845,12 +863,18 @@ impl<'src> Parser<'src> {
         } else {
             None
         };
-        if self.at_keyword("QUALIFY") || self.at_keyword("WINDOW") {
-            return self.unsupported_current("QUALIFY or WINDOW");
+        let qualify = if self.eat_keyword("QUALIFY").is_some() {
+            Some(self.parse_expr()?)
+        } else {
+            None
+        };
+        if self.at_keyword("WINDOW") {
+            return self.unsupported_current("WINDOW");
         }
         let span = Span::new(start, self.last_end);
         Ok(SelectStatement {
             distinct,
+            distinct_on,
             select_list,
             from,
             joins,
@@ -859,6 +883,7 @@ impl<'src> Parser<'src> {
             where_clause,
             group_by,
             having,
+            qualify,
             order_by: Vec::new(),
             limit: None,
             offset: None,
@@ -1262,7 +1287,7 @@ impl<'src> Parser<'src> {
         if self.at_end() {
             return Ok(());
         }
-        if self.at_any_keyword(&["FETCH", "QUALIFY", "WINDOW"]) {
+        if self.at_any_keyword(&["FETCH", "WINDOW"]) {
             return self.unsupported_current("unsupported clause");
         }
         if saw_semicolon {
@@ -1411,7 +1436,7 @@ impl<'src> Parser<'src> {
 
     /// IN と BETWEEN を解析する。
     fn parse_in_between(&mut self) -> Result<Expr, ParseError> {
-        let mut expr = self.parse_additive()?;
+        let mut expr = self.parse_concat()?;
         loop {
             if self.at_keyword("IN") {
                 self.advance();
@@ -1455,29 +1480,76 @@ impl<'src> Parser<'src> {
             }
         }
         loop {
-            let (negated, not_span) = if self.at_keyword("LIKE") || self.at_keyword("ILIKE") {
-                (false, None)
-            } else if self.at_keyword("NOT") && self.next_keyword_is_any(&["LIKE", "ILIKE"]) {
-                (true, self.advance().map(|token| token.span))
-            } else {
-                break;
-            };
-            let case_insensitive = self.at_keyword("ILIKE");
-            self.advance();
-            let pattern = self.parse_additive()?;
-            if self.at_keyword("ESCAPE") {
-                return self.unsupported_current("LIKE ESCAPE");
+            if self.at_keyword("LIKE") || self.at_keyword("ILIKE") {
+                let case_insensitive = self.at_keyword("ILIKE");
+                self.advance();
+                let pattern = self.parse_concat()?;
+                if self.at_keyword("ESCAPE") {
+                    return self.unsupported_current("LIKE ESCAPE");
+                }
+                let span = Span::new(expr.span().start(), pattern.span().end());
+                expr = Expr::Like {
+                    expr: Box::new(expr),
+                    pattern: Box::new(pattern),
+                    negated: false,
+                    case_insensitive,
+                    span,
+                };
+                continue;
             }
-            let start = not_span
-                .map(|span| span.start())
-                .unwrap_or(expr.span().start());
-            let span = Span::new(start, pattern.span().end());
-            expr = Expr::Like {
-                expr: Box::new(expr),
-                pattern: Box::new(pattern),
-                negated,
-                case_insensitive,
+            if self.at_keyword("NOT") && self.next_keyword_is_any(&["LIKE", "ILIKE"]) {
+                let not_span = self.advance().map(|token| token.span);
+                let case_insensitive = self.at_keyword("ILIKE");
+                self.advance();
+                let pattern = self.parse_concat()?;
+                if self.at_keyword("ESCAPE") {
+                    return self.unsupported_current("LIKE ESCAPE");
+                }
+                let start = not_span
+                    .map(|span| span.start())
+                    .unwrap_or(expr.span().start());
+                let span = Span::new(start, pattern.span().end());
+                expr = Expr::Like {
+                    expr: Box::new(expr),
+                    pattern: Box::new(pattern),
+                    negated: true,
+                    case_insensitive,
+                    span,
+                };
+                continue;
+            }
+            let (negated, case_insensitive) = match self.current().map(|token| token.kind) {
+                Some(TokenKind::Tilde) => (false, false),
+                Some(TokenKind::TildeStar) => (false, true),
+                Some(TokenKind::NotTilde) => (true, false),
+                Some(TokenKind::NotTildeStar) => (true, true),
+                _ => break,
+            };
+            self.advance();
+            let pattern = self.parse_concat()?;
+            let span = Span::new(expr.span().start(), pattern.span().end());
+            let mut arguments = Vec::new();
+            arguments.push(expr);
+            arguments.push(pattern);
+            if case_insensitive {
+                arguments.push(Expr::Literal {
+                    literal: Literal::String(String::from("i")),
+                    span,
+                });
+            }
+            let matched = Expr::Function {
+                function: ScalarFunction::RegexpMatches,
+                arguments,
                 span,
+            };
+            expr = if negated {
+                Expr::Unary {
+                    op: UnaryOp::Not,
+                    expr: Box::new(matched),
+                    span,
+                }
+            } else {
+                matched
             };
         }
         if self.at_any_keyword(&["GLOB", "SIMILAR", "REGEXP", "RLIKE"]) {
@@ -1498,7 +1570,7 @@ impl<'src> Parser<'src> {
     fn try_parse_between(&mut self) -> Option<(Expr, Expr, Span)> {
         let checkpoint = self.checkpoint();
         let between_span = self.advance().map(|token| token.span)?;
-        let low = match self.parse_additive() {
+        let low = match self.parse_concat() {
             Ok(expr) => expr,
             Err(_) => {
                 self.restore(checkpoint);
@@ -1509,7 +1581,7 @@ impl<'src> Parser<'src> {
             self.restore(checkpoint);
             return None;
         }
-        let high = match self.parse_additive() {
+        let high = match self.parse_concat() {
             Ok(expr) => expr,
             Err(_) => {
                 self.restore(checkpoint);
@@ -1593,6 +1665,45 @@ impl<'src> Parser<'src> {
                 op,
                 left: Box::new(expr),
                 right: Box::new(right),
+                span,
+            };
+        }
+        Ok(expr)
+    }
+
+    /// 文字列やバイト列の連結を解析する。
+    fn parse_concat(&mut self) -> Result<Expr, ParseError> {
+        let mut expr = self.parse_arrow()?;
+        while self.at_kind(TokenKind::PipePipe) {
+            self.advance();
+            let right = self.parse_arrow()?;
+            let span = Span::new(expr.span().start(), right.span().end());
+            expr = Expr::Binary {
+                op: BinaryOp::Concat,
+                left: Box::new(expr),
+                right: Box::new(right),
+                span,
+            };
+        }
+        Ok(expr)
+    }
+
+    /// JSON の抽出演算子を解析する。
+    fn parse_arrow(&mut self) -> Result<Expr, ParseError> {
+        let mut expr = self.parse_additive()?;
+        loop {
+            let function = match self.current().map(|token| token.kind) {
+                Some(TokenKind::Arrow) => ScalarFunction::JsonExtract,
+                Some(TokenKind::ArrowText) => ScalarFunction::JsonExtractString,
+                _ => break,
+            };
+            self.advance();
+            let right = self.parse_additive()?;
+            let span = Span::new(expr.span().start(), right.span().end());
+            let arguments = vec![expr, right];
+            expr = Expr::Function {
+                function,
+                arguments,
                 span,
             };
         }
@@ -1931,6 +2042,9 @@ impl<'src> Parser<'src> {
         if name.value.eq_ignore_ascii_case("COALESCE") {
             return self.parse_coalesce(name);
         }
+        if let Some(function) = ScalarFunction::from_name(&name.value) {
+            return self.parse_scalar_function_call(name, function);
+        }
         let aggregate = AggregateFunction::from_name(&name.value);
         let window = WindowFunction::from_name(&name.value);
         if aggregate.is_none() && window.is_none() {
@@ -2040,13 +2154,14 @@ impl<'src> Parser<'src> {
             }
             AggregateArgument::Star
         } else {
-            if arguments.len() != 1 {
+            let expected = function.argument_count();
+            if arguments.len() != expected {
                 return self.syntax(
                     name.span,
-                    format!("aggregate takes one argument: {}", name.value),
+                    format!("aggregate takes {} arguments: {}", expected, name.value),
                 );
             }
-            AggregateArgument::Expr(Box::new(arguments.remove(0)))
+            AggregateArgument::Exprs(arguments)
         };
         if self.at_keyword("WITHIN") {
             return self.unsupported_current("aggregate modifier");
@@ -2062,6 +2177,49 @@ impl<'src> Parser<'src> {
             distinct,
             filter,
             span,
+        })
+    }
+
+    /// スカラー関数の呼び出しを解析する。
+    fn parse_scalar_function_call(
+        &mut self,
+        name: Ident,
+        function: ScalarFunction,
+    ) -> Result<Expr, ParseError> {
+        self.expect_kind(TokenKind::LParen, "(")?;
+        let mut arguments = Vec::new();
+        if !self.at_kind(TokenKind::RParen) {
+            if self.at_keyword("DISTINCT") || self.at_keyword("ALL") {
+                return self.unsupported_current("scalar function modifier");
+            }
+            loop {
+                arguments.push(self.parse_expr()?);
+                if self.eat_kind(TokenKind::Comma).is_none() {
+                    break;
+                }
+                if self.at_kind(TokenKind::RParen) {
+                    return self.syntax(self.current_span(), "expected expression after comma");
+                }
+            }
+        }
+        let end = self.expect_kind(TokenKind::RParen, ")")?;
+        if self.at_keyword("FILTER") {
+            return self.unsupported_current("FILTER on a scalar function");
+        }
+        if self.at_keyword("OVER") {
+            return self.unsupported_current("OVER on a scalar function");
+        }
+        let (minimum, maximum) = function.argument_count();
+        if arguments.len() < minimum || arguments.len() > maximum {
+            return self.syntax(
+                name.span,
+                format!("invalid arguments for function: {}", name.value),
+            );
+        }
+        Ok(Expr::Function {
+            function,
+            arguments,
+            span: Span::new(name.span.start(), end.end()),
         })
     }
 
@@ -2107,7 +2265,9 @@ impl<'src> Parser<'src> {
                 !star && argument_count == 0
             }
             WindowFunction::CountStar => star && argument_count == 0,
-            WindowFunction::Aggregate(_) => !star && argument_count == 1,
+            WindowFunction::Aggregate(function) => {
+                !star && argument_count == function.argument_count()
+            }
             WindowFunction::Lag | WindowFunction::Lead => (1..=3).contains(&argument_count),
             WindowFunction::FirstValue | WindowFunction::LastValue => argument_count == 1,
         };
@@ -2392,9 +2552,10 @@ mod tests {
     use super::{ParseErrorKind, parse};
     use crate::aggregate::AggregateFunction;
     use crate::ast::{
-        Expr, JoinKind, SelectExpr, SetOperationKind, Statement, WindowFrameBound,
-        WindowFrameUnits, WindowFunction,
+        AggregateArgument, Expr, JoinKind, SelectExpr, SetOperationKind, Statement,
+        WindowFrameBound, WindowFrameUnits, WindowFunction,
     };
+    use crate::function::ScalarFunction;
     use crate::literal::Literal;
     use crate::operator::{BinaryOp, UnaryOp};
     use crate::types::Type;
@@ -2452,8 +2613,58 @@ mod tests {
         // SELECT ALL と SELECT DISTINCT を解析する
         let statement = select("SELECT ALL a FROM t");
         assert!(!statement.distinct, "ALL は DISTINCT ではない");
+        assert!(
+            statement.distinct_on.is_empty(),
+            "ALL は DISTINCT ON ではない"
+        );
         let statement = select("SELECT DISTINCT a FROM t");
         assert!(statement.distinct, "DISTINCT が付く");
+        assert!(
+            statement.distinct_on.is_empty(),
+            "DISTINCT は DISTINCT ON ではない"
+        );
+    }
+
+    #[test]
+    fn parses_distinct_on() {
+        // DISTINCT ON の式の並びを解析する
+        let statement = select("SELECT DISTINCT ON (a, b + 1) a, b FROM t ORDER BY a");
+        assert!(
+            !statement.distinct,
+            "DISTINCT ON は通常の DISTINCT ではない"
+        );
+        assert_eq!(statement.distinct_on.len(), 2, "DISTINCT ON は 2 式");
+        assert!(
+            matches!(&statement.distinct_on[0], Expr::Column { name, .. } if name.value == "a"),
+            "1 つ目はカラム参照"
+        );
+        assert!(
+            matches!(&statement.distinct_on[1], Expr::Binary { .. }),
+            "2 つ目は式"
+        );
+        assert_eq!(statement.order_by.len(), 1, "ORDER BY がある");
+        assert_eq!(
+            error_kind("SELECT DISTINCT ON () a FROM t"),
+            ParseErrorKind::Syntax,
+            "空の DISTINCT ON は構文エラー"
+        );
+    }
+
+    #[test]
+    fn parses_qualify_before_order_by() {
+        // QUALIFY は HAVING の後、ORDER BY の前に書く
+        let statement = select(
+            "SELECT a FROM t HAVING count(*) > 1 QUALIFY row_number() OVER () = 1 ORDER BY a LIMIT 2",
+        );
+        assert!(statement.having.is_some(), "HAVING がある");
+        assert!(statement.qualify.is_some(), "QUALIFY がある");
+        assert_eq!(statement.order_by.len(), 1, "ORDER BY がある");
+        assert!(statement.limit.is_some(), "LIMIT がある");
+        assert_eq!(
+            error_kind("SELECT a FROM t ORDER BY a QUALIFY a = 1"),
+            ParseErrorKind::Syntax,
+            "ORDER BY の後の QUALIFY は構文エラー"
+        );
     }
 
     #[test]
@@ -2544,6 +2755,113 @@ mod tests {
     }
 
     #[test]
+    fn parses_concat_arrow_and_regex_operators() {
+        // 連結は加算より弱く、比較より強い
+        let statement = select("SELECT 'a' || 1 + 2 FROM t");
+        let SelectExpr::Expr(Expr::Binary {
+            op, left, right, ..
+        }) = &statement.select_list[0].expr
+        else {
+            panic!("連結が根になる: {:?}", statement.select_list[0].expr);
+        };
+        assert_eq!(*op, BinaryOp::Concat, "連結の演算子");
+        assert!(
+            matches!(left.as_ref(), Expr::Literal { .. }),
+            "左はリテラル"
+        );
+        assert!(
+            matches!(
+                right.as_ref(),
+                Expr::Binary {
+                    op: BinaryOp::Add,
+                    ..
+                }
+            ),
+            "右は加算になる"
+        );
+
+        // 矢印は加算より弱く、連結より強い
+        let statement = select("SELECT a || b -> 'x' FROM t");
+        let SelectExpr::Expr(Expr::Binary { op, right, .. }) = &statement.select_list[0].expr
+        else {
+            panic!("連結が根になる");
+        };
+        assert_eq!(*op, BinaryOp::Concat, "連結の演算子");
+        assert!(
+            matches!(
+                right.as_ref(),
+                Expr::Function {
+                    function: ScalarFunction::JsonExtract,
+                    ..
+                }
+            ),
+            "右は JSON の矢印になる"
+        );
+        let statement = select("SELECT a ->> 'x' + 1 FROM t");
+        let SelectExpr::Expr(Expr::Function {
+            function,
+            arguments,
+            ..
+        }) = &statement.select_list[0].expr
+        else {
+            panic!("矢印が根になる");
+        };
+        assert_eq!(*function, ScalarFunction::JsonExtractString, "矢印の関数");
+        assert!(
+            matches!(
+                &arguments[1],
+                Expr::Binary {
+                    op: BinaryOp::Add,
+                    ..
+                }
+            ),
+            "右オペランドが加算になる"
+        );
+
+        // 正規表現演算子は比較より強く、関数に下ろす
+        let statement = select("SELECT a ~ 'x' = true FROM t");
+        let SelectExpr::Expr(Expr::Binary { op, left, .. }) = &statement.select_list[0].expr else {
+            panic!("比較が根になる");
+        };
+        assert_eq!(*op, BinaryOp::Eq, "比較の演算子");
+        assert!(
+            matches!(
+                left.as_ref(),
+                Expr::Function {
+                    function: ScalarFunction::RegexpMatches,
+                    ..
+                }
+            ),
+            "左は regexp_matches になる"
+        );
+        let statement = select("SELECT a ~* 'x' FROM t");
+        let SelectExpr::Expr(Expr::Function {
+            function,
+            arguments,
+            ..
+        }) = &statement.select_list[0].expr
+        else {
+            panic!("関数が根になる");
+        };
+        assert_eq!(*function, ScalarFunction::RegexpMatches, "関数");
+        assert_eq!(arguments.len(), 3, "大文字小文字のオプションが増える");
+        let statement = select("SELECT a !~ 'x' FROM t");
+        let SelectExpr::Expr(expr) = &statement.select_list[0].expr else {
+            panic!("式がある");
+        };
+        assert!(
+            matches!(
+                expr,
+                Expr::Unary {
+                    op: UnaryOp::Not,
+                    ..
+                }
+            ),
+            "!~ は NOT になる"
+        );
+    }
+
+    #[test]
     fn between_keeps_and_outside_the_bounds() {
         // BETWEEN の AND は外側の AND と区別する
         let statement = select("SELECT a FROM t WHERE a BETWEEN b AND c AND d");
@@ -2600,6 +2918,53 @@ mod tests {
     }
 
     #[test]
+    fn parses_multi_argument_aggregates_and_aliases() {
+        // 2 引数の集計と別名を解析する
+        let statement = select(
+            "SELECT arg_max(kind, value), arg_min(kind, value), argmax(kind, value), max_by(kind, value), argmin(kind, value), min_by(kind, value) FROM t",
+        );
+        let functions = [
+            AggregateFunction::ArgMax,
+            AggregateFunction::ArgMin,
+            AggregateFunction::ArgMax,
+            AggregateFunction::ArgMax,
+            AggregateFunction::ArgMin,
+            AggregateFunction::ArgMin,
+        ];
+        for (item, expected) in statement.select_list.iter().zip(functions) {
+            let SelectExpr::Expr(Expr::Aggregate {
+                function, argument, ..
+            }) = &item.expr
+            else {
+                panic!("集計ではない: {:?}", item.expr);
+            };
+            assert_eq!(*function, expected, "集計関数が一致する");
+            let AggregateArgument::Exprs(exprs) = argument else {
+                panic!("式の引数である: {argument:?}");
+            };
+            assert_eq!(exprs.len(), 2, "2 引数を持つ");
+        }
+    }
+
+    #[test]
+    fn rejects_invalid_aggregate_argument_counts() {
+        // 集計ごとの引数の数に合わない呼び出しを拒否する
+        for source in [
+            "SELECT arg_max(a) FROM t",
+            "SELECT arg_max(a, b, c) FROM t",
+            "SELECT arg_min(a) FROM t",
+            "SELECT sum(a, b) FROM t",
+            "SELECT count() FROM t",
+        ] {
+            assert_eq!(
+                error_kind(source),
+                ParseErrorKind::Syntax,
+                "引数の数が合わない集計を拒否する: {source}"
+            );
+        }
+    }
+
+    #[test]
     fn parses_quoted_identifiers_and_strings() {
         // 引用符付きの識別子と文字列を解析する
         let statement = select("SELECT \"a b\" FROM \"t\"");
@@ -2631,10 +2996,8 @@ mod tests {
     fn rejects_unsupported_clauses() {
         // 未対応の節を拒否する
         for source in [
-            "SELECT DISTINCT ON (a) a FROM t",
             "SELECT a FROM t GROUP BY ALL",
             "SELECT a FROM t ORDER BY ALL",
-            "SELECT a FROM t QUALIFY a = 1",
             "SELECT a FROM t WINDOW w AS ()",
             "SELECT a FROM t LIMIT ALL",
             "SELECT a FROM t LIMIT 10%",
@@ -3033,6 +3396,23 @@ mod tests {
         };
         assert_eq!(*function, WindowFunction::Lag, "lag");
         assert_eq!(arguments.len(), 3, "lag の引数");
+
+        let statement =
+            select("SELECT arg_max(kind, value) OVER (PARTITION BY id) AS m FROM events");
+        let SelectExpr::Expr(Expr::Window {
+            function,
+            arguments,
+            ..
+        }) = &statement.select_list[0].expr
+        else {
+            panic!("集計のウィンドウ関数である");
+        };
+        assert_eq!(
+            *function,
+            WindowFunction::Aggregate(AggregateFunction::ArgMax),
+            "arg_max"
+        );
+        assert_eq!(arguments.len(), 2, "arg_max の引数");
     }
 
     #[test]
@@ -3054,6 +3434,9 @@ mod tests {
             "SELECT sum(a, b) OVER () FROM t",
             "SELECT sum(*) OVER () FROM t",
             "SELECT rank(*) OVER () FROM t",
+            "SELECT arg_max(a) OVER () FROM t",
+            "SELECT arg_max(a, b, c) OVER () FROM t",
+            "SELECT arg_min(a) OVER () FROM t",
         ] {
             assert_eq!(
                 error_kind(source),
@@ -3167,10 +3550,8 @@ mod tests {
             "SELECT a FROM t WHERE a = INTERVAL '1 day'",
             "SELECT a FROM t WHERE a = DEFAULT",
             "SELECT a FROM t WHERE a = ARRAY[1, 2]",
-            "SELECT a FROM t WHERE a = 1 || 2",
             "SELECT a FROM t WHERE a = b::INT",
             "SELECT a FROM t WHERE a = b[1]",
-            "SELECT a FROM t WHERE a = b -> 'x'",
             "SELECT a FROM t WHERE a = $1",
             "SELECT a FROM t WHERE a = ?",
             "SELECT a FROM t WHERE a = :name",

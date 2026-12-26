@@ -85,7 +85,16 @@ pub fn format_expr(expr: &Expr, schema: &TableSchema) -> String {
             }
             let argument = match argument {
                 AggregateArgument::Star => String::from("*"),
-                AggregateArgument::Expr(expr) => format_expr(expr, schema),
+                AggregateArgument::Exprs(exprs) => {
+                    let mut text = String::new();
+                    for (index, expr) in exprs.iter().enumerate() {
+                        if index > 0 {
+                            text.push_str(", ");
+                        }
+                        text.push_str(&format_expr(expr, schema));
+                    }
+                    text
+                }
             };
             let mut text = format!(
                 "{}({}{})",
@@ -136,6 +145,22 @@ pub fn format_expr(expr: &Expr, schema: &TableSchema) -> String {
         }
         Expr::Coalesce { arguments, .. } => {
             let mut text = String::from("coalesce(");
+            for (index, argument) in arguments.iter().enumerate() {
+                if index > 0 {
+                    text.push_str(", ");
+                }
+                text.push_str(&format_expr(argument, schema));
+            }
+            text.push(')');
+            text
+        }
+        Expr::Function {
+            function,
+            arguments,
+            ..
+        } => {
+            let mut text = String::from(function.name());
+            text.push('(');
             for (index, argument) in arguments.iter().enumerate() {
                 if index > 0 {
                     text.push_str(", ");
@@ -407,6 +432,14 @@ mod tests {
             format_expr(&first_expr("SELECT sum(id) FROM events"), &schema),
             "sum(id)",
             "sum"
+        );
+        assert_eq!(
+            format_expr(
+                &first_expr("SELECT arg_max(kind, value) FROM events"),
+                &schema
+            ),
+            "arg_max(kind, value)",
+            "arg_max"
         );
         assert_eq!(
             format_expr(

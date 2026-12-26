@@ -19,6 +19,7 @@ use crate::ast::{
 };
 use crate::cast::{self, TypeError};
 use crate::display::format_expr;
+use crate::function::ScalarFunction;
 use crate::literal::Literal;
 use crate::operator::BinaryOp;
 use crate::plan::{
@@ -325,6 +326,21 @@ struct Binder<'a> {
     aggregates: Vec<AggregateCall>,
     /// ウィンドウ関数の一覧。
     windows: Vec<WindowCall>,
+    /// 選択リストの別名。QUALIFY と DISTINCT ON の束縛中だけ使う。
+    select_aliases: Vec<(String, BoundExpr)>,
+    /// 選択リストの別名とテーブルのカラムのどちらを優先するか。
+    select_alias_mode: SelectAliasMode,
+}
+
+/// 選択リストの別名とテーブルのカラムの優先順位。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SelectAliasMode {
+    /// 別名を使わない。
+    None,
+    /// 別名をテーブルのカラムより優先する。
+    Prefer,
+    /// テーブルのカラムがなければ別名を使う。
+    Fallback,
 }
 
 impl<'a> Binder<'a> {
@@ -337,6 +353,8 @@ impl<'a> Binder<'a> {
             outer_scopes: Vec::new(),
             aggregates: Vec::new(),
             windows: Vec::new(),
+            select_aliases: Vec::new(),
+            select_alias_mode: SelectAliasMode::None,
         }
     }
 
@@ -388,7 +406,8 @@ impl<'a> Binder<'a> {
             return self.bind_single_select(select, true);
         }
         let left = self.bind_single_select(select, false)?;
-        let mut plan = left.plan;
+        // DISTINCT ON などで隠したカラムは集合演算の出力に含めない
+        let mut plan = project_visible(left.plan, &left.output_columns);
         let mut output_columns = left.output_columns;
         for operation in &select.set_operations {
             plan = self.bind_set_operation(plan, &mut output_columns, operation)?;
@@ -456,6 +475,15 @@ impl<'a> Binder<'a> {
         self.windows.clear();
         let mut plan = self.bind_from(select)?;
         let select_items = self.bind_select_list(select)?;
+        // QUALIFY と DISTINCT ON の束縛中だけ、選択リストの別名を参照できるようにする
+        let select_aliases: Vec<(String, BoundExpr)> = select_items
+            .iter()
+            .filter_map(|item| {
+                item.alias
+                    .as_ref()
+                    .map(|alias| (alias.clone(), item.expr.clone()))
+            })
+            .collect();
         let where_expr = if let Some(expr) = &select.where_clause {
             let predicate = self.bind_expr(expr, FILTER_CONTEXT)?;
             require_boolean(&predicate, expr.span(), "WHERE")?;
@@ -471,6 +499,44 @@ impl<'a> Binder<'a> {
         } else {
             None
         };
+        let qualify = if let Some(expr) = &select.qualify {
+            let saved_aliases =
+                core::mem::replace(&mut self.select_aliases, select_aliases.clone());
+            let saved_mode =
+                core::mem::replace(&mut self.select_alias_mode, SelectAliasMode::Fallback);
+            let bound = self.bind_expr(expr, SELECT_CONTEXT);
+            self.select_aliases = saved_aliases;
+            self.select_alias_mode = saved_mode;
+            let predicate = bound?;
+            require_boolean(&predicate, expr.span(), "QUALIFY")?;
+            Some((predicate, expr.span()))
+        } else {
+            None
+        };
+        let distinct_on = if select.distinct_on.is_empty() {
+            Vec::new()
+        } else {
+            let saved_aliases =
+                core::mem::replace(&mut self.select_aliases, select_aliases.clone());
+            let saved_mode =
+                core::mem::replace(&mut self.select_alias_mode, SelectAliasMode::Prefer);
+            let bound = self.bind_distinct_on(&select.distinct_on, &select_items);
+            self.select_aliases = saved_aliases;
+            self.select_alias_mode = saved_mode;
+            bound?
+        };
+        // DuckDB 2.0.1 と同じく、QUALIFY には選択リストか QUALIFY 自身に
+        // ウィンドウ関数が必要である。
+        if let Some((predicate, span)) = &qualify
+            && !select_items.iter().any(|item| contains_window(&item.expr))
+            && !contains_window(predicate)
+        {
+            return Err(BindError::new(
+                BindErrorKind::Unsupported,
+                *span,
+                "QUALIFY requires a window function in the select list or QUALIFY",
+            ));
+        }
         let order_by = if apply_tail {
             self.bind_order_by(&select.order_by, &select_items, select.distinct)?
         } else {
@@ -524,6 +590,22 @@ impl<'a> Binder<'a> {
                 && expr_has_post_aggregation_correlation(predicate)
             {
                 correlated = true;
+            }
+            if !correlated
+                && let Some((predicate, _)) = &qualify
+                && expr_has_post_aggregation_correlation(predicate)
+            {
+                correlated = true;
+            }
+            if !correlated {
+                for expr in &distinct_on {
+                    if !group_by.iter().any(|group| group == expr)
+                        && expr_has_post_aggregation_correlation(expr)
+                    {
+                        correlated = true;
+                        break;
+                    }
+                }
             }
             if !correlated {
                 for order in &order_by {
@@ -632,6 +714,22 @@ impl<'a> Binder<'a> {
         } else {
             self.scope.columns.len()
         };
+        if let Some((predicate, span)) = &qualify {
+            let predicate = if is_aggregate {
+                self.rewrite_grouped(predicate, &group_by, *span)?
+            } else {
+                predicate.clone()
+            };
+            let predicate = if self.windows.is_empty() {
+                predicate
+            } else {
+                self.rewrite_windows(&predicate, base_width, *span)?
+            };
+            plan = LogicalPlan::Filter {
+                input: Box::new(plan),
+                predicate,
+            };
+        }
         let mut project_expressions = Vec::new();
         for item in &select_items {
             let expr = if is_aggregate {
@@ -649,6 +747,33 @@ impl<'a> Binder<'a> {
             project_expressions.push(expr);
         }
         let visible = project_expressions.len();
+        // DISTINCT ON の式は、選択リストの式と同じように集計後とウィンドウの
+        // 書き換えを行ってから、既存の射影式と一致すればその位置を再利用する。
+        let mut distinct_on_keys = Vec::new();
+        for expr in &distinct_on {
+            let rewritten = if is_aggregate {
+                self.rewrite_grouped(expr, &group_by, select.span)?
+            } else {
+                expr.clone()
+            };
+            let rewritten = if self.windows.is_empty() {
+                rewritten
+            } else {
+                self.rewrite_windows(&rewritten, base_width, select.span)?
+            };
+            let index = match project_expressions
+                .iter()
+                .position(|existing| existing == &rewritten)
+            {
+                Some(index) => index,
+                None => {
+                    let index = project_expressions.len();
+                    project_expressions.push(rewritten);
+                    index
+                }
+            };
+            distinct_on_keys.push(index);
+        }
         let mut sort_keys = Vec::new();
         for order in &order_by {
             let column_index = match &order.key {
@@ -676,15 +801,31 @@ impl<'a> Binder<'a> {
             visible,
         };
         if select.distinct {
+            // 通常の DISTINCT は全カラムで重複を判定してから並び替える
             plan = LogicalPlan::Distinct {
                 input: Box::new(plan),
+                keys: None,
             };
-        }
-        if !sort_keys.is_empty() {
-            plan = LogicalPlan::Sort {
-                input: Box::new(plan),
-                keys: sort_keys,
-            };
+            if !sort_keys.is_empty() {
+                plan = LogicalPlan::Sort {
+                    input: Box::new(plan),
+                    keys: sort_keys,
+                };
+            }
+        } else {
+            // DISTINCT ON は並び替えてから各グループの先頭行を選ぶ
+            if !sort_keys.is_empty() {
+                plan = LogicalPlan::Sort {
+                    input: Box::new(plan),
+                    keys: sort_keys,
+                };
+            }
+            if !distinct_on_keys.is_empty() {
+                plan = LogicalPlan::Distinct {
+                    input: Box::new(plan),
+                    keys: Some(distinct_on_keys),
+                };
+            }
         }
         if limit.is_some() || offset > 0 {
             plan = LogicalPlan::Limit {
@@ -738,7 +879,11 @@ impl<'a> Binder<'a> {
             common_types.push(common);
         }
         let left_plan = cast_plan_columns(left, left_columns, &common_types);
-        let right_plan = cast_plan_columns(right.plan, &right.output_columns, &common_types);
+        let right_plan = cast_plan_columns(
+            project_visible(right.plan, &right.output_columns),
+            &right.output_columns,
+            &common_types,
+        );
         for (column, common) in left_columns.iter_mut().zip(&common_types) {
             column.data_type = *common;
         }
@@ -1181,6 +1326,27 @@ impl<'a> Binder<'a> {
         Ok(keys)
     }
 
+    /// DISTINCT ON の式を束縛する。
+    ///
+    /// 整数リテラルは選択リストの序数として扱い、それ以外は選択リストの別名を
+    /// 参照できる式として束縛する。
+    fn bind_distinct_on(
+        &mut self,
+        expressions: &'a [Expr],
+        select_items: &[BoundSelectItem],
+    ) -> Result<Vec<BoundExpr>, BindError> {
+        let mut keys = Vec::new();
+        for expr in expressions {
+            if let Some(value) = integer_literal_value(expr) {
+                let index = ordinal_index(value, select_items.len(), expr.span(), "DISTINCT ON")?;
+                keys.push(select_items[index].expr.clone());
+                continue;
+            }
+            keys.push(self.bind_expr(expr, SELECT_CONTEXT)?);
+        }
+        Ok(keys)
+    }
+
     /// ORDER BY の式を束縛する。
     fn bind_order_expression(
         &mut self,
@@ -1223,6 +1389,28 @@ impl<'a> Binder<'a> {
                 }
                 found = Some(index);
             }
+        }
+        Ok(found)
+    }
+
+    /// 選択リストの別名から束縛済みの式を探す。
+    ///
+    /// QUALIFY と DISTINCT ON の束縛中だけ別名が登録されている。同じ名前の
+    /// 別名が複数ある場合は曖昧として拒否する。
+    fn resolve_select_alias(&self, name: &str, span: Span) -> Result<Option<BoundExpr>, BindError> {
+        let mut found = None;
+        for (alias, expr) in &self.select_aliases {
+            if !alias.eq_ignore_ascii_case(name) {
+                continue;
+            }
+            if found.is_some() {
+                return Err(BindError::new(
+                    BindErrorKind::AmbiguousAlias,
+                    span,
+                    format!("alias is ambiguous: {name}"),
+                ));
+            }
+            found = Some(expr.clone());
         }
         Ok(found)
     }
@@ -1290,26 +1478,45 @@ impl<'a> Binder<'a> {
                 qualifier,
                 name,
                 span,
-            } => match self.resolve_column(qualifier.as_ref(), name, *span) {
-                Ok(index) => {
-                    let data_type = self.scope.columns[index].data_type;
-                    Ok(BoundExpr::Column { index, data_type })
-                }
-                Err(error)
-                    if error.kind == BindErrorKind::UnknownTable
-                        || (error.kind == BindErrorKind::UnknownColumn && qualifier.is_none()) =>
+            } => {
+                // DISTINCT ON では、修飾なしの名前が選択リストの別名に一致すれば
+                // テーブルのカラムより別名を優先する。
+                if qualifier.is_none()
+                    && self.select_alias_mode == SelectAliasMode::Prefer
+                    && let Some(alias) = self.resolve_select_alias(&name.value, *span)?
                 {
-                    match self.resolve_outer_column(qualifier.as_ref(), name, *span)? {
-                        Some((level, index, data_type)) => Ok(BoundExpr::OuterColumn {
-                            level,
-                            index,
-                            data_type,
-                        }),
-                        None => Err(error),
-                    }
+                    return use_select_alias(alias, context, *span);
                 }
-                Err(error) => Err(error),
-            },
+                match self.resolve_column(qualifier.as_ref(), name, *span) {
+                    Ok(index) => {
+                        let data_type = self.scope.columns[index].data_type;
+                        Ok(BoundExpr::Column { index, data_type })
+                    }
+                    Err(error)
+                        if error.kind == BindErrorKind::UnknownTable
+                            || (error.kind == BindErrorKind::UnknownColumn
+                                && qualifier.is_none()) =>
+                    {
+                        // QUALIFY ではテーブルのカラムを優先し、見つからない場合だけ
+                        // 選択リストの別名を使う。
+                        if qualifier.is_none()
+                            && self.select_alias_mode == SelectAliasMode::Fallback
+                            && let Some(alias) = self.resolve_select_alias(&name.value, *span)?
+                        {
+                            return use_select_alias(alias, context, *span);
+                        }
+                        match self.resolve_outer_column(qualifier.as_ref(), name, *span)? {
+                            Some((level, index, data_type)) => Ok(BoundExpr::OuterColumn {
+                                level,
+                                index,
+                                data_type,
+                            }),
+                            None => Err(error),
+                        }
+                    }
+                    Err(error) => Err(error),
+                }
+            }
             Expr::Literal { literal, span } => self.bind_literal(literal, *span),
             Expr::Unary { op, expr, span } => {
                 let inner = self.bind_expr(expr, context)?;
@@ -1429,7 +1636,7 @@ impl<'a> Binder<'a> {
                         "aggregate is not allowed here",
                     ));
                 }
-                let (argument_expr, argument_type) = match argument {
+                let (arguments, argument_types) = match argument {
                     AggregateArgument::Star => {
                         if *function != AggregateFunction::Count {
                             return Err(BindError::new(
@@ -1438,18 +1645,21 @@ impl<'a> Binder<'a> {
                                 format!("only count(*) accepts *: {}", function.name()),
                             ));
                         }
-                        (None, Type::Null)
+                        (Vec::new(), Vec::new())
                     }
-                    AggregateArgument::Expr(expr) => {
-                        let bound = self.bind_expr(expr, AGGREGATE_ARGUMENT_CONTEXT)?;
-                        let data_type = bound.data_type();
-                        (Some(Box::new(bound)), data_type)
+                    AggregateArgument::Exprs(exprs) => {
+                        let mut bound = Vec::new();
+                        for expr in exprs {
+                            bound.push(self.bind_expr(expr, AGGREGATE_ARGUMENT_CONTEXT)?);
+                        }
+                        let types = bound.iter().map(|argument| argument.data_type()).collect();
+                        (bound, types)
                     }
                 };
                 let data_type = function
-                    .return_type(argument_type)
+                    .return_type(&argument_types)
                     .map_err(|error| BindError::from_type(error, *span))?;
-                if *distinct && argument_expr.is_none() {
+                if *distinct && arguments.is_empty() {
                     return Err(BindError::new(
                         BindErrorKind::Aggregate,
                         *span,
@@ -1466,7 +1676,7 @@ impl<'a> Binder<'a> {
                 };
                 let index = self.aggregate_index(
                     *function,
-                    argument_expr.as_deref(),
+                    &arguments,
                     data_type,
                     *distinct,
                     filter_expr.as_ref(),
@@ -1474,7 +1684,7 @@ impl<'a> Binder<'a> {
                 Ok(BoundExpr::Aggregate {
                     index,
                     function: *function,
-                    argument: argument_expr,
+                    arguments,
                     distinct: *distinct,
                     filter: filter_expr.map(Box::new),
                     data_type,
@@ -1655,6 +1865,27 @@ impl<'a> Binder<'a> {
                     data_type,
                 })
             }
+            Expr::Function {
+                function,
+                arguments,
+                span,
+            } => {
+                let mut bound = Vec::new();
+                for argument in arguments {
+                    bound.push(self.bind_expr(argument, context)?);
+                }
+                let argument_types: Vec<Type> =
+                    bound.iter().map(|argument| argument.data_type()).collect();
+                let data_type = function
+                    .return_type(&argument_types)
+                    .map_err(|error| BindError::from_type(error, *span))?;
+                validate_scalar_function_arguments(*function, &bound, *span)?;
+                Ok(BoundExpr::Function {
+                    function: *function,
+                    arguments: bound,
+                    data_type,
+                })
+            }
             Expr::Like {
                 expr,
                 pattern,
@@ -1705,18 +1936,26 @@ impl<'a> Binder<'a> {
             | WindowFunction::DenseRank
             | WindowFunction::CountStar => (Vec::new(), Type::Int64, None),
             WindowFunction::Aggregate(aggregate) => {
-                let Some(argument) = arguments.first() else {
+                let expected = aggregate.argument_count();
+                if arguments.len() != expected {
                     return Err(BindError::new(
                         BindErrorKind::Type,
                         span,
-                        "window aggregate requires one argument",
+                        format!("window aggregate requires {expected} arguments"),
                     ));
-                };
-                let argument = self.bind_expr(argument, WINDOW_ARGUMENT_CONTEXT)?;
+                }
+                let mut bound_arguments = Vec::new();
+                for argument in arguments {
+                    bound_arguments.push(self.bind_expr(argument, WINDOW_ARGUMENT_CONTEXT)?);
+                }
+                let argument_types: Vec<Type> = bound_arguments
+                    .iter()
+                    .map(|argument| argument.data_type())
+                    .collect();
                 let data_type = aggregate
-                    .return_type(argument.data_type())
+                    .return_type(&argument_types)
                     .map_err(|error| BindError::from_type(error, span))?;
-                (vec![argument], data_type, None)
+                (bound_arguments, data_type, None)
             }
             WindowFunction::Lag | WindowFunction::Lead => {
                 let Some(value_expr) = arguments.first() else {
@@ -1871,6 +2110,17 @@ impl<'a> Binder<'a> {
                 result: Type::Boolean,
             });
         }
+        if op == BinaryOp::Concat {
+            // 連結のオペランドは変換せず、評価時に型ごとの文字列またはバイト列へ直す
+            let result = cast::binary_result_type(op, left.data_type(), right.data_type())
+                .map_err(|error| BindError::from_type(error, span))?;
+            return Ok(BoundExpr::Binary {
+                op,
+                left: Box::new(left),
+                right: Box::new(right),
+                result,
+            });
+        }
         let result = cast::binary_result_type(op, left.data_type(), right.data_type())
             .map_err(|error| BindError::from_type(error, span))?;
         let left = if result == Type::Null {
@@ -1938,14 +2188,14 @@ impl<'a> Binder<'a> {
     fn aggregate_index(
         &mut self,
         function: AggregateFunction,
-        argument: Option<&BoundExpr>,
+        arguments: &[BoundExpr],
         data_type: Type,
         distinct: bool,
         filter: Option<&BoundExpr>,
     ) -> usize {
         if let Some(index) = self.aggregates.iter().position(|call| {
             call.function == function
-                && call.argument.as_ref() == argument
+                && call.arguments.as_slice() == arguments
                 && call.data_type == data_type
                 && call.distinct == distinct
                 && call.filter.as_deref() == filter
@@ -1955,7 +2205,7 @@ impl<'a> Binder<'a> {
         let index = self.aggregates.len();
         self.aggregates.push(AggregateCall {
             function,
-            argument: argument.cloned(),
+            arguments: arguments.to_vec(),
             distinct,
             filter: filter.cloned().map(Box::new),
             data_type,
@@ -2101,6 +2351,21 @@ impl<'a> Binder<'a> {
                     data_type: *data_type,
                 })
             }
+            BoundExpr::Function {
+                function,
+                arguments,
+                data_type,
+            } => {
+                let mut rewritten = Vec::new();
+                for argument in arguments {
+                    rewritten.push(self.rewrite_grouped(argument, group_by, span)?);
+                }
+                Ok(BoundExpr::Function {
+                    function: *function,
+                    arguments: rewritten,
+                    data_type: *data_type,
+                })
+            }
             BoundExpr::Like {
                 expr,
                 pattern,
@@ -2234,6 +2499,21 @@ impl<'a> Binder<'a> {
                     data_type: *data_type,
                 })
             }
+            BoundExpr::Function {
+                function,
+                arguments,
+                data_type,
+            } => {
+                let mut rewritten = Vec::new();
+                for argument in arguments {
+                    rewritten.push(self.rewrite_windows(argument, base, span)?);
+                }
+                Ok(BoundExpr::Function {
+                    function: *function,
+                    arguments: rewritten,
+                    data_type: *data_type,
+                })
+            }
             BoundExpr::Like {
                 expr,
                 pattern,
@@ -2247,6 +2527,38 @@ impl<'a> Binder<'a> {
             }),
         }
     }
+}
+
+/// 選択リストの別名を、その文脈で使えるか確かめて返す。
+fn use_select_alias(
+    alias: BoundExpr,
+    context: BindContext,
+    span: Span,
+) -> Result<BoundExpr, BindError> {
+    if contains_aggregate(&alias) {
+        if context.in_aggregate {
+            return Err(BindError::new(
+                BindErrorKind::Aggregate,
+                span,
+                "nested aggregate is not allowed",
+            ));
+        }
+        if !context.allow_aggregates {
+            return Err(BindError::new(
+                BindErrorKind::Aggregate,
+                span,
+                "aggregate is not allowed here",
+            ));
+        }
+    }
+    if contains_window(&alias) && !context.allow_windows {
+        return Err(BindError::new(
+            BindErrorKind::Unsupported,
+            span,
+            "window function is not allowed here",
+        ));
+    }
+    Ok(alias)
 }
 
 /// 式が集計を含むかどうかを返す。
@@ -2280,6 +2592,7 @@ fn contains_aggregate(expr: &BoundExpr) -> bool {
             }) || else_expr.as_deref().is_some_and(contains_aggregate)
         }
         BoundExpr::Coalesce { arguments, .. } => arguments.iter().any(contains_aggregate),
+        BoundExpr::Function { arguments, .. } => arguments.iter().any(contains_aggregate),
         BoundExpr::Like { expr, pattern, .. } => {
             contains_aggregate(expr) || contains_aggregate(pattern)
         }
@@ -2342,10 +2655,9 @@ fn contains_window(expr: &BoundExpr) -> bool {
             expr, low, high, ..
         } => contains_window(expr) || contains_window(low) || contains_window(high),
         BoundExpr::Aggregate {
-            argument, filter, ..
+            arguments, filter, ..
         } => {
-            argument.as_deref().is_some_and(contains_window)
-                || filter.as_deref().is_some_and(contains_window)
+            arguments.iter().any(contains_window) || filter.as_deref().is_some_and(contains_window)
         }
         BoundExpr::Subquery { .. } | BoundExpr::Exists { .. } => false,
         BoundExpr::InSubquery { expr, .. } => contains_window(expr),
@@ -2360,6 +2672,7 @@ fn contains_window(expr: &BoundExpr) -> bool {
                 || else_expr.as_deref().is_some_and(contains_window)
         }
         BoundExpr::Coalesce { arguments, .. } => arguments.iter().any(contains_window),
+        BoundExpr::Function { arguments, .. } => arguments.iter().any(contains_window),
         BoundExpr::Like { expr, pattern, .. } => contains_window(expr) || contains_window(pattern),
     }
 }
@@ -2413,6 +2726,9 @@ fn expr_has_post_aggregation_correlation(expr: &BoundExpr) -> bool {
         BoundExpr::Coalesce { arguments, .. } => {
             arguments.iter().any(expr_has_post_aggregation_correlation)
         }
+        BoundExpr::Function { arguments, .. } => {
+            arguments.iter().any(expr_has_post_aggregation_correlation)
+        }
         BoundExpr::Like { expr, pattern, .. } => {
             expr_has_post_aggregation_correlation(expr)
                 || expr_has_post_aggregation_correlation(pattern)
@@ -2445,6 +2761,30 @@ fn bound_integer_literal_value(expr: &BoundExpr) -> Option<i128> {
         } => Some(*value),
         _ => None,
     }
+}
+
+/// スカラー関数の引数に、束縛時に確かめられる条件があれば検査する。
+fn validate_scalar_function_arguments(
+    function: ScalarFunction,
+    arguments: &[BoundExpr],
+    span: Span,
+) -> Result<(), BindError> {
+    if function != ScalarFunction::RegexpExtract {
+        return Ok(());
+    }
+    let Some(group) = arguments.get(2) else {
+        return Ok(());
+    };
+    if matches!(group.data_type(), Type::Int32 | Type::Int64 | Type::Int128)
+        && bound_integer_literal_value(group).is_none()
+    {
+        return Err(BindError::new(
+            BindErrorKind::Type,
+            span,
+            "regexp_extract group must be an integer literal",
+        ));
+    }
+    Ok(())
 }
 
 /// 序数を 0 始まりの位置にする。
@@ -3488,6 +3828,87 @@ mod tests {
                 other => panic!("Having ではない: {other:?}"),
             },
             other => panic!("Project ではない: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn binds_arg_max_and_arg_min_with_multiple_arguments() {
+        // arg_max と arg_min は arg の型を結果型にし、引数の一覧で集計を再利用する
+        let result = plan(
+            "SELECT arg_max(kind, value), argmax(kind, value), arg_max(kind, flag), arg_min(id, value), min_by(id, value) FROM events",
+        );
+        assert_eq!(
+            result.output_columns[0].data_type,
+            Type::Varchar,
+            "arg_max は arg の型を返す"
+        );
+        assert_eq!(
+            result.output_columns[1].data_type,
+            Type::Varchar,
+            "argmax は arg_max と同じ型を返す"
+        );
+        assert_eq!(
+            result.output_columns[2].data_type,
+            Type::Varchar,
+            "val が異なる arg_max も arg の型を返す"
+        );
+        assert_eq!(
+            result.output_columns[3].data_type,
+            Type::Int64,
+            "arg_min は arg の型を返す"
+        );
+        assert_eq!(
+            result.output_columns[4].data_type,
+            Type::Int64,
+            "min_by は arg_min と同じ型を返す"
+        );
+        match result.plan {
+            LogicalPlan::Project { input, .. } => match *input {
+                LogicalPlan::Aggregate { aggregates, .. } => {
+                    assert_eq!(
+                        aggregates.len(),
+                        3,
+                        "引数の一覧が同じ集計は再利用し、異なる集計は分ける"
+                    );
+                    assert_eq!(
+                        aggregates[0].function,
+                        AggregateFunction::ArgMax,
+                        "1 つ目は arg_max"
+                    );
+                    assert_eq!(aggregates[0].arguments.len(), 2, "arg_max は 2 引数");
+                    assert_eq!(
+                        aggregates[1].function,
+                        AggregateFunction::ArgMax,
+                        "2 つ目は val が異なる arg_max"
+                    );
+                    assert_eq!(aggregates[1].arguments.len(), 2, "arg_max は 2 引数");
+                    assert_eq!(
+                        aggregates[2].function,
+                        AggregateFunction::ArgMin,
+                        "3 つ目は arg_min"
+                    );
+                    assert_eq!(aggregates[2].arguments.len(), 2, "arg_min は 2 引数");
+                }
+                other => panic!("Aggregate ではない: {other:?}"),
+            },
+            other => panic!("Project ではない: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn rejects_decimal_arg_max_and_arg_min() {
+        // arg_max と arg_min は arg と val の DECIMAL を拒否する
+        for source in [
+            "SELECT arg_max(1.5, value) FROM events",
+            "SELECT arg_max(kind, 1.5) FROM events",
+            "SELECT arg_min(1.5, value) FROM events",
+            "SELECT arg_min(kind, 1.5) FROM events",
+        ] {
+            assert_eq!(
+                error_kind(source),
+                BindErrorKind::Type,
+                "DECIMAL の引数を拒否する: {source}"
+            );
         }
     }
 

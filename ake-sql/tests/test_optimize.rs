@@ -226,7 +226,7 @@ fn collect_scan_columns(plan: &LogicalPlan, scans: &mut BTreeMap<String, Vec<Vec
         | LogicalPlan::Aggregate { input, .. }
         | LogicalPlan::Having { input, .. }
         | LogicalPlan::Project { input, .. }
-        | LogicalPlan::Distinct { input }
+        | LogicalPlan::Distinct { input, .. }
         | LogicalPlan::Sort { input, .. }
         | LogicalPlan::Limit { input, .. }
         | LogicalPlan::Subquery { input }
@@ -245,7 +245,7 @@ fn count_windows(plan: &LogicalPlan) -> usize {
         | LogicalPlan::Aggregate { input, .. }
         | LogicalPlan::Having { input, .. }
         | LogicalPlan::Project { input, .. }
-        | LogicalPlan::Distinct { input }
+        | LogicalPlan::Distinct { input, .. }
         | LogicalPlan::Sort { input, .. }
         | LogicalPlan::Limit { input, .. }
         | LogicalPlan::Subquery { input } => count_windows(input),
@@ -413,6 +413,27 @@ fn union_all_can_drop_columns_but_distinct_cannot() {
         "SELECT id FROM (SELECT id, kind FROM events UNION SELECT id, label FROM labels) AS t",
     );
     assert_eq!(result.row_count, 9, "2 列で重複を判定する");
+}
+
+#[test]
+fn distinct_on_keeps_keys_and_order_by_columns() {
+    // DISTINCT ON は重複判定のキーと並び替えに使うカラムをスキャンから落とさない
+    let optimized =
+        assert_same_as_unoptimized("SELECT DISTINCT ON (kind) id FROM events ORDER BY value DESC");
+    assert_eq!(
+        optimized.table_projections.get("events"),
+        Some(&vec![0, 1, 2]),
+        "events は id と kind と value を読む"
+    );
+
+    // 使わないカラムは従来どおり落とす
+    let optimized =
+        assert_same_as_unoptimized("SELECT DISTINCT ON (kind) id FROM events ORDER BY kind");
+    assert_eq!(
+        optimized.table_projections.get("events"),
+        Some(&vec![0, 1]),
+        "events は id と kind だけを読む"
+    );
 }
 
 #[test]
@@ -687,6 +708,8 @@ fn optimize_is_idempotent_for_complex_plans() {
         "SELECT id FROM events WHERE id IN (SELECT id FROM labels) AND id < 4",
         "WITH recent AS (SELECT id, kind FROM events WHERE id < 4) SELECT id FROM recent",
         "SELECT id, sum(value) OVER (ORDER BY id) AS total FROM events",
+        "SELECT DISTINCT ON (kind) id FROM events ORDER BY value DESC",
+        "SELECT id FROM events QUALIFY row_number() OVER (ORDER BY id) <= 2 ORDER BY id",
     ] {
         let catalog = [events_schema(), labels_schema()];
         let statement = parse(sql).expect("解析できる");

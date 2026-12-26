@@ -151,8 +151,10 @@ fn collect_expr_table_names(
             collect_expr_table_names(high, cte_names, names, seen);
         }
         Expr::Aggregate { argument, .. } => {
-            if let AggregateArgument::Expr(expr) = argument {
-                collect_expr_table_names(expr, cte_names, names, seen);
+            if let AggregateArgument::Exprs(exprs) = argument {
+                for expr in exprs {
+                    collect_expr_table_names(expr, cte_names, names, seen);
+                }
             }
         }
         Expr::Window {
@@ -196,6 +198,11 @@ fn collect_expr_table_names(
                 collect_expr_table_names(argument, cte_names, names, seen);
             }
         }
+        Expr::Function { arguments, .. } => {
+            for argument in arguments {
+                collect_expr_table_names(argument, cte_names, names, seen);
+            }
+        }
         Expr::Like { expr, pattern, .. } => {
             collect_expr_table_names(expr, cte_names, names, seen);
             collect_expr_table_names(pattern, cte_names, names, seen);
@@ -229,6 +236,12 @@ fn collect_select_table_names(
         collect_expr_table_names(expr, cte_names, names, seen);
     }
     if let Some(expr) = &select.having {
+        collect_expr_table_names(expr, cte_names, names, seen);
+    }
+    for expr in &select.distinct_on {
+        collect_expr_table_names(expr, cte_names, names, seen);
+    }
+    if let Some(expr) = &select.qualify {
         collect_expr_table_names(expr, cte_names, names, seen);
     }
     for order in &select.order_by {
@@ -305,7 +318,7 @@ fn expr_contains_subquery(expr: &Expr) -> bool {
                 || expr_contains_subquery(high)
         }
         Expr::Aggregate { argument, .. } => match argument {
-            AggregateArgument::Expr(expr) => expr_contains_subquery(expr),
+            AggregateArgument::Exprs(exprs) => exprs.iter().any(expr_contains_subquery),
             AggregateArgument::Star => false,
         },
         Expr::Window {
@@ -334,6 +347,7 @@ fn expr_contains_subquery(expr: &Expr) -> bool {
                 || else_expr.as_deref().is_some_and(expr_contains_subquery)
         }
         Expr::Coalesce { arguments, .. } => arguments.iter().any(expr_contains_subquery),
+        Expr::Function { arguments, .. } => arguments.iter().any(expr_contains_subquery),
         Expr::Like { expr, pattern, .. } => {
             expr_contains_subquery(expr) || expr_contains_subquery(pattern)
         }
@@ -366,6 +380,8 @@ fn select_contains_subquery(select: &SelectStatement) -> bool {
         .is_some_and(expr_contains_subquery)
         || select.group_by.iter().any(expr_contains_subquery)
         || select.having.as_ref().is_some_and(expr_contains_subquery)
+        || select.distinct_on.iter().any(expr_contains_subquery)
+        || select.qualify.as_ref().is_some_and(expr_contains_subquery)
         || select
             .order_by
             .iter()

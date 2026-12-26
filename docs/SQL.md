@@ -51,14 +51,15 @@ result.columns[2];
 - `UNION`、`UNION ALL`、`INTERSECT`、`INTERSECT ALL`、`EXCEPT`、`EXCEPT ALL`
 - `FROM` の派生テーブル、スカラーサブクエリ、`IN` / `NOT IN` / `EXISTS` / `NOT EXISTS` サブクエリ、相関サブクエリ
 - `WITH` 句による非再帰 CTE、CTE のカラム別名、先行 CTE の参照
-- ウィンドウ関数: `row_number`、`rank`、`dense_rank`、`count`、`sum`、`avg` (`mean`)、`min`、`max`、`lag`、`lead`、`first_value`、`last_value`
+- ウィンドウ関数: `row_number`、`rank`、`dense_rank`、`count`、`sum`、`avg` (`mean`)、`min`、`max`、`arg_max` (`argmax`、`max_by`)、`arg_min` (`argmin`、`min_by`)、`lag`、`lead`、`first_value`、`last_value`
 - `OVER` の `PARTITION BY` と `ORDER BY`
 - ウィンドウのフレーム指定 (`ROWS`、`RANGE`、`GROUPS`、`PRECEDING`、`FOLLOWING`、`UNBOUNDED`、`CURRENT ROW`)
 - `GROUP BY` や集計関数とウィンドウ関数の併用
 - `*`、`table.*`、式、別名
-- `WHERE`、`GROUP BY`、`HAVING`、`ORDER BY`、`LIMIT`、`OFFSET`、`DISTINCT`
-- 集計関数: `count`、`sum`、`min`、`max`、`avg`、`mean`、`count(DISTINCT expr)`、`FILTER (WHERE ...)`
-- 式: 算術演算、比較、`AND` / `OR` / `NOT`、`IS NULL` / `IS NOT NULL`、`IN`、`BETWEEN`、`CASE`、`COALESCE`、`CAST` / `TRY_CAST`、`LIKE` / `ILIKE`、括弧
+- `WHERE`、`GROUP BY`、`HAVING`、`QUALIFY`、`ORDER BY`、`LIMIT`、`OFFSET`、`DISTINCT`、`DISTINCT ON (式, ...)`
+- 集計関数: `count`、`sum`、`min`、`max`、`avg`、`mean`、`arg_max` (`argmax`、`max_by`)、`arg_min` (`argmin`、`min_by`)、`DISTINCT`、`FILTER (WHERE ...)`
+- スカラー関数: `COALESCE`、`CAST` / `TRY_CAST`、`lower` (`lcase`)、`upper` (`ucase`)、`length` (`char_length`、`character_length`、`len`)、`split_part`、`json_extract` (`json_extract_path`)、`json_extract_string` (`json_extract_path_text`)、`regexp_matches`、`regexp_full_match`、`regexp_extract`
+- 式: 算術演算、比較、`AND` / `OR` / `NOT`、`IS NULL` / `IS NOT NULL`、`IN`、`BETWEEN`、`CASE`、`LIKE` / `ILIKE`、`||`、`->` / `->>`、`~` / `!~` / `~*` / `!~*`、括弧
 - `ORDER BY` の `ASC` / `DESC`、`NULLS FIRST` / `NULLS LAST`
 - `LIMIT` と `OFFSET` はどちらの順でも書ける
 - `GROUP BY` と `ORDER BY` では、選択リストの別名と序数を使える
@@ -69,23 +70,22 @@ result.columns[2];
 ## できないこと
 
 - 再帰 CTE (`WITH RECURSIVE`)、`MATERIALIZED` / `NOT MATERIALIZED`
-- `WHERE` や `HAVING` など選択リスト以外でのウィンドウ関数
+- `WHERE` や `HAVING`、`ORDER BY` など、選択リスト・`QUALIFY`・`DISTINCT ON` 以外でのウィンドウ関数
 - 名前付きウィンドウ、ウィンドウ関数の `FILTER` と `DISTINCT`
 - `USING`、`NATURAL JOIN`、`ASOF JOIN`、`SEMI JOIN`、`ANTI JOIN`
 - 集合演算のオペランドを括弧で囲む構文、集合演算の `ORDER BY` の式
-- `COALESCE` と `CAST` / `TRY_CAST` 以外のスカラー関数 (`split_part`、`lower`、`upper`、`length`、`epoch_ms` など) と、`iceberg_scan` などのテーブル関数
+- 上記のスカラー関数以外 (`epoch_ms`、`date_trunc`、`time_bucket`、`to_timestamp`、`regexp_replace`、`regexp_extract_all` など) と、`iceberg_scan` などのテーブル関数
 - `IS TRUE` / `IS FALSE` / `IS UNKNOWN`、`IS DISTINCT FROM`、`ISNULL` / `NOTNULL`
-- 文字列の連結 (`||`)
 - 配列型 (`LIST`) と配列リテラル、`STRUCT` 型、`UNNEST`、`DATE` / `TIME` / `TIMESTAMP` / `INTERVAL` の型とリテラル
 - 書き込み (`INSERT`、`UPDATE`、`DELETE`、`CREATE`)
-- JSON テーブル、時刻型と VARIANT 型のカラム、Ake が書く形式以外の Parquet
+- JSON テーブル、JSON 型のカラム、時刻型と VARIANT 型のカラム、Ake が書く形式以外の Parquet
 - 過去のスナップショットの指定。読むのは現在のスナップショットだけ
 - 結果のストリーミング。`QueryResult` はすべての行をメモリに載せる
 - 複数テーブルのクエリでのスキャンのストリーミング。スキャン層がすべての入力バッチをメモリに載せる
 - `DECIMAL` を結果型にする式
 - `FROM` のない `SELECT`、`VALUES`、`TABLE`、空の選択リスト、複数の文
 - 集計関数の中の `ORDER BY`、`WITHIN GROUP`
-- その他の DuckDB 構文 (`DISTINCT ON`、`QUALIFY`、`GROUP BY ALL`、`ORDER BY ALL`、`LIMIT BY`、`PIVOT` / `UNPIVOT` など)
+- その他の DuckDB 構文 (`GROUP BY ALL`、`ORDER BY ALL`、`PIVOT` / `UNPIVOT` など)
 
 ## テーブルの指定
 
@@ -143,13 +143,15 @@ ORDER BY t.id
 
 サブクエリは外側のカラムを参照できる。外側を参照できるのは、スカラーサブクエリ、`IN` / `NOT IN`、`EXISTS` / `NOT EXISTS` の式サブクエリである。`FROM` の派生テーブルは外側を参照できない。外側のカラムを参照するサブクエリは、外側の行ごとに評価する。入れ子のサブクエリから、外側の複数の段のカラムを参照できる。
 
-`GROUP BY` や集計関数がある問い合わせでは、`WHERE`、`GROUP BY`、集計関数の引数と `FILTER` の中で相関サブクエリを使える。集計後の結果に対して評価する式、たとえば選択リストの集計関数の外側や `HAVING`、`ORDER BY` に相関サブクエリを書くことはできない。`GROUP BY` に含まれる式は集計前に評価するため、相関サブクエリを使える。
+`GROUP BY` や集計関数がある問い合わせでは、`WHERE`、`GROUP BY`、集計関数の引数と `FILTER` の中で相関サブクエリを使える。集計後の結果に対して評価する式、たとえば選択リストの集計関数の外側や `HAVING`、`QUALIFY`、`ORDER BY` に相関サブクエリを書くことはできない。`GROUP BY` に含まれる式は集計前に評価するため、相関サブクエリを使える。
 
 サブクエリの内側も最適化し、必要なカラムだけを読む。サブクエリの内側の `WHERE` はファイルの枝刈りに使う。派生テーブルの外側の `WHERE` は内側へ押し下げない。
 
 ## 式
 
-比較 (`=`、`<>`、`<`、`<=`、`>`、`>=`)、論理 (`AND`、`OR`、`NOT`)、算術 (`+`、`-`、`*`、`/`、`//`、`%`)、`IS NULL` / `IS NOT NULL`、`IN` / `NOT IN`、`BETWEEN` / `NOT BETWEEN` を扱う。`/` は浮動小数点の除算、`//` は整数の除算、`%` は剰余である。比較と論理演算は SQL の三値論理に従う。`IN` / `NOT IN` は値のリストとサブクエリを受け付ける。`BETWEEN` は両端を含む。`||` による文字列の連結は未対応である。
+比較 (`=`、`<>`、`<`、`<=`、`>`、`>=`)、論理 (`AND`、`OR`、`NOT`)、算術 (`+`、`-`、`*`、`/`、`//`、`%`)、`IS NULL` / `IS NOT NULL`、`IN` / `NOT IN`、`BETWEEN` / `NOT BETWEEN` を扱う。`/` は浮動小数点の除算、`//` は整数の除算、`%` は剰余である。比較と論理演算は SQL の三値論理に従う。`IN` / `NOT IN` は値のリストとサブクエリを受け付ける。`BETWEEN` は両端を含む。`||` は文字列の連結、`->` と `->>` は JSON の抽出、`~`、`!~`、`~*`、`!~*` は正規表現のマッチに使う。`||` は比較より強く、加算より弱い。`->` と `->>` は加算より弱く、`||` より強い。
+
+`||` は、文字列、真偽値、整数、`DECIMAL` を文字列に変換して連結する。どちらかが NULL なら NULL を返す。バイト列どうしはバイト列として連結する。浮動小数点 (`FLOAT` / `DOUBLE`) と、バイト列と文字列などの混在は未対応である。
 
 `CASE` は検索 CASE と単純 CASE を扱う。`WHEN` は上から順に評価し、最初に真になった `THEN` の値を返す。`ELSE` を省略した場合は NULL を返す。単純 CASE は対象と `WHEN` の値を `=` で比べる。結果の型は、すべての `THEN` と `ELSE` の共通型に揃える。
 
@@ -167,13 +169,51 @@ ORDER BY id
 
 `CAST` は Ake の型の間で明示的に変換する。変換先には `BOOLEAN`、`INTEGER` (`INT`)、`BIGINT`、`HUGEINT`、`FLOAT`、`DOUBLE`、`VARCHAR` とその別名を指定できる。`TINYINT`、`SMALLINT`、`DECIMAL` と、長さを指定する型は未対応である。整数と真偽値から文字列、文字列から数値と真偽値、整数の拡大と縮小、真偽値と整数の相互変換、真偽値から浮動小数点、浮動小数点と整数の相互変換、DECIMAL から整数と浮動小数点への変換を扱う。浮動小数点から整数への変換は偶数への丸め (half-to-even) で、DECIMAL から整数への変換は 0 から遠い方へ丸める。変換できない文字列や範囲を超える値は実行時エラーになる。`TRY_CAST` は `CAST` と同じ変換を扱い、変換できない文字列や範囲を超える値ではエラーにせず NULL を返す。未対応の型変換は `CAST` と同じく束縛時にエラーになる。浮動小数点と DECIMAL から文字列への変換、バイト列の変換は未対応である。
 
-`LIKE` と `ILIKE` は `%` (任意の長さの文字列) と `_` (任意の 1 文字) を使ったパターン一致を扱う。`LIKE` は大文字小文字を区別し、`ILIKE` は区別しない。`NOT LIKE` と `NOT ILIKE` も扱う。`ESCAPE`、`GLOB`、`SIMILAR TO`、`REGEXP`、`RLIKE` は未対応である。左右の値は文字列でなければならない。パターンが NULL の場合は NULL を返す。
+`LIKE` と `ILIKE` は `%` (任意の長さの文字列) と `_` (任意の 1 文字) を使ったパターン一致を扱う。`LIKE` は大文字小文字を区別し、`ILIKE` は区別しない。`NOT LIKE` と `NOT ILIKE` も扱う。`ESCAPE`、`GLOB`、`SIMILAR TO`、`REGEXP`、`RLIKE` は未対応である。正規表現のマッチには `~`、`!~`、`~*`、`!~*` を使う。左右の値は文字列でなければならない。パターンが NULL の場合は NULL を返す。
+
+## スカラー関数
+
+`COALESCE` と `CAST` / `TRY_CAST` は式の節で説明する。この節では文字列、JSON、正規表現の関数を扱う。
+
+### 文字列関数
+
+`lower` (`lcase`) は文字列を小文字に、`upper` (`ucase`) は文字列を大文字にする。NULL は NULL を返す。
+
+`length` (`char_length`、`character_length`、`len`) は文字列の文字数 (Unicode スカラーの数) を `BIGINT` で返す。NULL は NULL を返す。
+
+`split_part(string, delimiter, index)` は、`delimiter` で分割した `index` 番目の文字列を返す。`index` は 1 始まりで、負の場合は末尾から数える。`index` が 0 か範囲外の場合は空文字列を返す。`delimiter` が空文字列の場合は 1 文字ごとに分割する。引数に NULL がある場合は NULL を返す。`index` は整数型のみで、文字列の `index` は未対応である。
+
+### JSON 関数
+
+`json_extract` (`json_extract_path`) と `json_extract_string` (`json_extract_path_text`) は、JSON を含む `VARCHAR` からパスで値を取り出す。JSON 型のカラムは未対応である。JSON テーブルの payload は VARIANT 型であり、Ake SQL ではまだ読めないため、JSON 関数は `VARCHAR` のカラムに対して使う。
+
+パスには、空文字列 (ルート)、`$` で始まる JSONPath (`$.key`、`$."quoted key"`、`$[N]`、`$[#-N]`、`$[-N]`)、`/` で始まる JSON Pointer、それ以外の単一のオブジェクトキーを指定できる。整数をパスとして渡すと配列の添字になり、負の場合は末尾から数える。ワイルドカード (`$.*`、`$[*]`)、再帰 (`$..key`)、スライス、フィルタは未対応である。壊れた JSON と未対応のパスは実行時エラーになる。DuckDB はワイルドカードなどで LIST を返すが、Ake は LIST 型が未対応のためエラーになる。
+
+`json_extract_string` は、文字列なら引用符を外して返し、数値と真偽値は表記のまま、オブジェクトと配列は空白を除いた JSON 表記で返す。パスがない場合と JSON の `null` を選んだ場合は NULL を返す。
+
+`json_extract` は値を JSON の表記で `VARCHAR` として返す。Ake には JSON 型がないため、結果の型は `VARCHAR` になる。JSON の `null` は `"null"` という文字列を返し、パスがない場合は NULL を返す。文字列は引用符付き、数値と真偽値はその表記、オブジェクトと配列は空白を含まない JSON 表記で返す。数値や文字列の正規化は DuckDB と一部異なる。
+
+`->` は `json_extract`、`->>` は `json_extract_string` と同じである。`->` のチェーンも書ける。優先順位は加算より弱く、`||` より強い。
+
+### 正規表現関数
+
+`regexp_matches(string, pattern[, options])` は文字列のどこかがパターンに一致するかを、`regexp_full_match(string, pattern[, options])` は文字列全体がパターンに一致するかを `BOOLEAN` で返す。`string` と `pattern` が NULL の場合は NULL を返す。`options` が明示的に NULL の場合は実行時エラーになる。パターンやオプションが不正な場合も実行時エラーになる。
+
+`options` には、大文字小文字を区別する `c`、区別しない `i`、パターンをリテラルとして扱う `l`、`.` を改行に一致させる `s` を指定できる。`m`、`n`、`p` は `.` を改行に一致させない指定で、既定と同じである。`c` と `i`、`s` と `m` / `n` / `p` が両方ある場合は後から書いたものが勝つ。オプションの空白は無視する。`g` と `k` は他の関数専用のため指定できない。
+
+`regexp_extract(string, pattern[, group][, options])` は指定したキャプチャグループを `VARCHAR` で返す。`group` を省略した場合は 0 (一致した全体) になる。3 番目の引数が文字列の場合は `options` として扱い、`group` は 0 になる。`group` は 0 から 9 の整数リテラルで指定する。範囲外の場合は実行時エラーになる。一致しない場合と存在しないグループは空文字列を返す。`group` が定数でない場合は束縛時エラーになる。
+
+正規表現では Unicode の `\p{...}` クラス、Unicode の大文字小文字、`\w` / `\d` / `\s` / `\b` を使える。`\w` / `\d` / `\s` / `\b` は Unicode に対応するため、ASCII のみの DuckDB の RE2 と結果が一部異なる。`\p{Alphabetic}` などの対応も DuckDB と一部異なる。
+
+演算子 `~` は `regexp_matches(a, b)`、`!~` はその否定、`~*` は `options` に `i` を付けた `regexp_matches`、`!~*` はその否定である。`REGEXP` / `RLIKE` と `SIMILAR TO` は未対応である。DuckDB 2.0.1 は `REGEXP` / `RLIKE` 演算子を受け付けないため、`~` 系を使う。
 
 ## 集計
 
 集計関数には `DISTINCT` と `FILTER (WHERE ...)` を付けられる。`DISTINCT` は重複する値を 1 つにまとめてから集計する。NULL は重複の判定に含めず、`count` は数えない。`FILTER` は条件を満たす行だけを集計する。条件は真偽値でなければならず、`FILTER` の中に集計は書けない。
 
 `count(*)` は行数を数え、`count(expr)` は NULL でない値を数える。`count` は `BIGINT` を返す。`sum` は整数と真偽値なら `HUGEINT`、浮動小数点なら `DOUBLE` を返す。`avg` (`mean`) は `DOUBLE` を返す。`min` と `max` は引数と同じ型を返す。`sum` は文字列、バイト列、`DECIMAL` を、`avg` は真偽値、文字列、バイト列を、`min` と `max` は `DECIMAL` を受け付けない。`DECIMAL` を返す集計は未対応である。
+
+`arg_max(arg, val)` と `arg_min(arg, val)` は、`val` が最大 / 最小の行の `arg` を返す。別名は `arg_max` が `argmax` と `max_by`、`arg_min` が `argmin` と `min_by` である。`arg` と `val` のどちらかが NULL の行は無視する。空のグループや有効な行がない場合は NULL を返す。結果の型は `arg` の型になる。`arg` と `val` に `DECIMAL` は使えない。`val` の並び替えには真偽値、整数、浮動小数点、`VARCHAR`、`BLOB`、`NULL` を使える。`val` が同じ行が複数ある場合は、最初に出現した行の `arg` を返す。`DISTINCT` を付けると、全引数の組で重複を除く。`FILTER (WHERE ...)` も使える。集計ウィンドウとしても使える。
 
 ```sql
 SELECT kind,
@@ -206,7 +246,7 @@ SELECT x FROM recent ORDER BY x
 
 ## ウィンドウ関数
 
-`row_number`、`rank`、`dense_rank`、`count`、`sum`、`avg` (`mean`)、`min`、`max`、`lag`、`lead`、`first_value`、`last_value` を `OVER` で使える。`OVER` には `PARTITION BY` と `ORDER BY` を指定できる。
+`row_number`、`rank`、`dense_rank`、`count`、`sum`、`avg` (`mean`)、`min`、`max`、`arg_max` (`argmax`、`max_by`)、`arg_min` (`argmin`、`min_by`)、`lag`、`lead`、`first_value`、`last_value` を `OVER` で使える。`OVER` には `PARTITION BY` と `ORDER BY` を指定できる。
 
 ```sql
 SELECT id, sum(value) OVER (PARTITION BY kind ORDER BY id) AS running
@@ -216,7 +256,7 @@ ORDER BY id
 
 `ORDER BY` を指定した場合の既定のフレームは、パーティションの先頭から現在行のピアまでである。`ORDER BY` を指定しない場合は、パーティション全体がフレームになる。`last_value` はこの既定のフレームに従うため、`ORDER BY` を指定すると現在行のピアの最後の値を返す。
 
-ウィンドウ関数は選択リストだけで使える。`WHERE`、`GROUP BY`、`HAVING`、`JOIN` の `ON`、`ORDER BY` にウィンドウ関数を書くことはできない。選択リストの別名や序数で `ORDER BY` することはできる。`GROUP BY` や集計関数と同じ SELECT でも使える。その場合は集計後の結果に対してウィンドウ関数を計算し、ウィンドウの引数、`PARTITION BY`、`ORDER BY` に集計関数とグループのカラムを書ける。
+ウィンドウ関数は選択リストと `QUALIFY` と `DISTINCT ON` の式で使える。`WHERE`、`GROUP BY`、`HAVING`、`JOIN` の `ON`、`ORDER BY` にウィンドウ関数を書くことはできない。選択リストの別名や序数で `ORDER BY` することはできる。`GROUP BY` や集計関数と同じ SELECT でも使える。その場合は集計後の結果に対してウィンドウ関数を計算し、ウィンドウの引数、`PARTITION BY`、`ORDER BY` に集計関数とグループのカラムを書ける。
 
 ```sql
 SELECT kind,
@@ -231,9 +271,32 @@ ORDER BY kind
 
 フレームは `ROWS`、`RANGE`、`GROUPS` で指定できる。`BETWEEN` で始まりと終わりを指定するか、始まりだけを指定する。始まりだけを指定した場合は、終わりが `CURRENT ROW` になる。境界には `UNBOUNDED PRECEDING`、`UNBOUNDED FOLLOWING`、`CURRENT ROW`、`n PRECEDING`、`n FOLLOWING` を指定できる。`n` は 0 以上の整数リテラルである。
 
-`ROWS` は行数、`RANGE` は `ORDER BY` の値の範囲、`GROUPS` はピアグループの数でフレームを決める。`RANGE` で `PRECEDING` や `FOLLOWING` を使う場合は、`ORDER BY` が 1 つで、その式の型が整数または浮動小数点でなければならない。`RANGE` で `UNBOUNDED` と `CURRENT ROW` だけを使う場合は、複数の `ORDER BY` を指定できる。フレームは `sum`、`avg`、`count`、`min`、`max`、`first_value`、`last_value` に影響する。`row_number`、`rank`、`dense_rank`、`lag`、`lead` はフレームに影響されない。`EXCLUDE` は未対応である。
+`ROWS` は行数、`RANGE` は `ORDER BY` の値の範囲、`GROUPS` はピアグループの数でフレームを決める。`RANGE` で `PRECEDING` や `FOLLOWING` を使う場合は、`ORDER BY` が 1 つで、その式の型が整数または浮動小数点でなければならない。`RANGE` で `UNBOUNDED` と `CURRENT ROW` だけを使う場合は、複数の `ORDER BY` を指定できる。フレームは `sum`、`avg`、`count`、`min`、`max`、`arg_max`、`arg_min`、`first_value`、`last_value` に影響する。`row_number`、`rank`、`dense_rank`、`lag`、`lead` はフレームに影響されない。`EXCLUDE` は未対応である。
 
 `lag` と `lead` のオフセットは 0 以上の整数リテラルで指定する。既定値は省略できる。ウィンドウ関数は `WHERE` の後、`DISTINCT` と `ORDER BY` と `LIMIT` の前に計算する。ウィンドウ関数では、必要な引数と `PARTITION BY` / `ORDER BY` のカラムだけを読み、不要なウィンドウ関数は計算しない。`WHERE` はファイルの枝刈りに使う。
+
+## QUALIFY
+
+`QUALIFY` は `HAVING` の後、`ORDER BY` の前に書く。ウィンドウ関数の結果で行を絞り込む。選択リストか `QUALIFY` に少なくとも 1 つのウィンドウ関数が必要である。条件は真偽値でなければならず、NULL は偽として扱う。
+
+`HAVING` と同様に、`GROUP BY` や集計関数と併用できる。選択リストのウィンドウ関数の別名を参照でき、別名は式の中でも使える。同じ名前のテーブルカラムがある場合はテーブルカラムを優先し、見つからない場合に別名を使う。`WINDOW` 節は未対応である。相関サブクエリの制限は選択リストや `HAVING` と同じである。
+
+```sql
+SELECT id, row_number() OVER (PARTITION BY kind ORDER BY id) AS rn
+FROM events
+QUALIFY rn = 1
+ORDER BY id
+```
+
+## DISTINCT ON
+
+`SELECT DISTINCT ON (式, ...) ...` は、`ON` の式の組ごとに最初の 1 行を返す。`ORDER BY` がある場合はその順序で先頭行を選び、ない場合は先頭行は未定義である。`ON` の式には選択リストの別名と序数を使える。別名は式の中でも使え、テーブルカラムより優先する。`ON` の式に集計関数とウィンドウ関数を書ける。`ORDER BY` には選択リストにない式も書ける。NULL はグループの判定で互いに等しいものとして扱う。通常の `DISTINCT` とは別で、同時には書けない。出力の順序は `ORDER BY` の順になる。
+
+```sql
+SELECT DISTINCT ON (kind) kind, id, value
+FROM events
+ORDER BY kind, value DESC
+```
 
 ## 結果
 
@@ -279,10 +342,16 @@ ORDER BY kind
 - SQL のエンジンは、Ake が書く形式の Parquet だけを読む
 - 集計関数の外にあるカラム参照は、`GROUP BY` に含める必要がある。`HAVING` は `GROUP BY` または集計関数がある場合だけ書ける
 - `ORDER BY` の NULL の既定の位置は `NULLS LAST` である。`NaN` は `NaN` どうしを等しいものとして扱い、数値より大きいものとして並べる。`-0.0` と `0.0` は等しい
-- `DISTINCT` と `ORDER BY` を組み合わせる場合は、`ORDER BY` の式が選択リストに含まれている必要がある
+- 通常の `DISTINCT` と `ORDER BY` を組み合わせる場合は、`ORDER BY` の式が選択リストに含まれている必要がある
 - `DECIMAL` を結果型にする式は未対応である。比較など、途中の計算に `DECIMAL` を使うことはできる
 - `HUGEINT` の結果は `bigint[]` で返す。Ake は Arrow に依存しない。DuckDB-Wasm は `HUGEINT` を Arrow の `DecimalBigNum` で返す
 - 浮動小数点の集計は、加算の順序の違いにより DuckDB-Wasm と完全には一致しないことがある
+- `lower` / `upper` は Unicode の完全マッピングで変換するため、DuckDB の単純マッピングと一部異なる。例えば `upper('ß')` は DuckDB では `ẞ`、Ake では `SS` になる
+- 正規表現の `\w` / `\d` / `\s` / `\b` (Perl クラス) は Unicode に対応するため、ASCII のみの DuckDB の RE2 と結果が一部異なる。`\p{Alphabetic}` などの `\p{...}` の対応も DuckDB と一部異なる
+- JSON 関数は JSON を `VARCHAR` として扱い、Ake には JSON 型がない。`json_extract` の数値や文字列の正規化は DuckDB と一部異なる
+- `split_part` の `index` は整数型だけで、DuckDB のように文字列を暗黙変換で受け付けない
+- `||` は浮動小数点と、バイト列と文字列などの混在を扱えない
+- `arg_max` と `arg_min` は `val` が同じ行が複数ある場合、Ake では最初に出現した行を返す。DuckDB の結果は順序に依存する
 
 ## 参考
 

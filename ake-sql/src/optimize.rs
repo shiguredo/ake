@@ -276,7 +276,7 @@ impl Optimizer {
                     collect_expr_columns(expression, &mut input_required);
                 }
                 for aggregate in aggregates {
-                    if let Some(argument) = &aggregate.argument {
+                    for argument in &aggregate.arguments {
                         collect_expr_columns(argument, &mut input_required);
                     }
                     if let Some(filter) = &aggregate.filter {
@@ -292,10 +292,11 @@ impl Optimizer {
                     .iter()
                     .map(|aggregate| AggregateCall {
                         function: aggregate.function,
-                        argument: aggregate
-                            .argument
-                            .as_ref()
-                            .map(|argument| self.optimize_expr(argument, &input_remap)),
+                        arguments: aggregate
+                            .arguments
+                            .iter()
+                            .map(|argument| self.optimize_expr(argument, &input_remap))
+                            .collect(),
                         distinct: aggregate.distinct,
                         filter: aggregate
                             .filter
@@ -315,14 +316,29 @@ impl Optimizer {
                     remap,
                 )
             }
-            LogicalPlan::Distinct { input } => {
-                // 重複の判定にはすべての入力カラムを使う
+            LogicalPlan::Distinct { input, keys } => {
                 let input_width = plan_output_width(input);
-                let input_required = vec![true; input_width];
+                let input_required = match keys {
+                    // DISTINCT ON は重複の判定に使うカラムと、親が必要とするカラムを残す
+                    Some(keys) => {
+                        let mut input_required = vec![false; input_width];
+                        copy_required(required, &mut input_required);
+                        for key in keys {
+                            input_required[*key] = true;
+                        }
+                        input_required
+                    }
+                    // 通常の DISTINCT は重複の判定にすべての入力カラムを使う
+                    None => vec![true; input_width],
+                };
                 let (new_input, input_remap) = self.optimize_node(input, &input_required, None);
+                let new_keys = keys
+                    .as_ref()
+                    .map(|keys| keys.iter().map(|&key| input_remap[key]).collect());
                 (
                     LogicalPlan::Distinct {
                         input: Box::new(new_input),
+                        keys: new_keys,
                     },
                     input_remap,
                 )
@@ -632,16 +648,17 @@ impl Optimizer {
             BoundExpr::Aggregate {
                 index,
                 function,
-                argument,
+                arguments,
                 distinct,
                 filter,
                 data_type,
             } => BoundExpr::Aggregate {
                 index: *index,
                 function: *function,
-                argument: argument
-                    .as_ref()
-                    .map(|argument| Box::new(self.optimize_expr(argument, remap))),
+                arguments: arguments
+                    .iter()
+                    .map(|argument| self.optimize_expr(argument, remap))
+                    .collect(),
                 distinct: *distinct,
                 filter: filter
                     .as_ref()
@@ -699,6 +716,18 @@ impl Optimizer {
                 arguments,
                 data_type,
             } => BoundExpr::Coalesce {
+                arguments: arguments
+                    .iter()
+                    .map(|argument| self.optimize_expr(argument, remap))
+                    .collect(),
+                data_type: *data_type,
+            },
+            BoundExpr::Function {
+                function,
+                arguments,
+                data_type,
+            } => BoundExpr::Function {
+                function: *function,
                 arguments: arguments
                     .iter()
                     .map(|argument| self.optimize_expr(argument, remap))
@@ -785,7 +814,7 @@ fn plan_output_width(plan: &LogicalPlan) -> usize {
         LogicalPlan::SetOperation { left, .. } => plan_output_width(left),
         LogicalPlan::Filter { input, .. }
         | LogicalPlan::Having { input, .. }
-        | LogicalPlan::Distinct { input }
+        | LogicalPlan::Distinct { input, .. }
         | LogicalPlan::Sort { input, .. }
         | LogicalPlan::Limit { input, .. }
         | LogicalPlan::Subquery { input } => plan_output_width(input),
@@ -859,9 +888,9 @@ fn collect_expr_columns(expr: &BoundExpr, required: &mut [bool]) {
             collect_expr_columns(high, required);
         }
         BoundExpr::Aggregate {
-            argument, filter, ..
+            arguments, filter, ..
         } => {
-            if let Some(argument) = argument {
+            for argument in arguments {
                 collect_expr_columns(argument, required);
             }
             if let Some(filter) = filter {
@@ -889,6 +918,11 @@ fn collect_expr_columns(expr: &BoundExpr, required: &mut [bool]) {
             }
         }
         BoundExpr::Coalesce { arguments, .. } => {
+            for argument in arguments {
+                collect_expr_columns(argument, required);
+            }
+        }
+        BoundExpr::Function { arguments, .. } => {
             for argument in arguments {
                 collect_expr_columns(argument, required);
             }
@@ -959,7 +993,7 @@ fn collect_subquery_outer_columns(plan: &LogicalPlan, target_level: usize, requi
                 collect_expr_outer_columns(expression, target_level, required);
             }
             for aggregate in aggregates {
-                if let Some(argument) = &aggregate.argument {
+                for argument in &aggregate.arguments {
                     collect_expr_outer_columns(argument, target_level, required);
                 }
                 if let Some(filter) = &aggregate.filter {
@@ -979,7 +1013,7 @@ fn collect_subquery_outer_columns(plan: &LogicalPlan, target_level: usize, requi
                 collect_expr_outer_columns(expression, target_level, required);
             }
         }
-        LogicalPlan::Distinct { input }
+        LogicalPlan::Distinct { input, .. }
         | LogicalPlan::Sort { input, .. }
         | LogicalPlan::Limit { input, .. } => {
             collect_subquery_outer_columns(input, target_level, required);
@@ -1021,9 +1055,9 @@ fn collect_expr_outer_columns(expr: &BoundExpr, target_level: usize, required: &
             collect_expr_outer_columns(high, target_level, required);
         }
         BoundExpr::Aggregate {
-            argument, filter, ..
+            arguments, filter, ..
         } => {
-            if let Some(argument) = argument {
+            for argument in arguments {
                 collect_expr_outer_columns(argument, target_level, required);
             }
             if let Some(filter) = filter {
@@ -1051,6 +1085,11 @@ fn collect_expr_outer_columns(expr: &BoundExpr, target_level: usize, required: &
             }
         }
         BoundExpr::Coalesce { arguments, .. } => {
+            for argument in arguments {
+                collect_expr_outer_columns(argument, target_level, required);
+            }
+        }
+        BoundExpr::Function { arguments, .. } => {
             for argument in arguments {
                 collect_expr_outer_columns(argument, target_level, required);
             }
@@ -1147,16 +1186,17 @@ fn map_expr_columns<F: Fn(usize) -> usize>(expr: &BoundExpr, map: &F) -> BoundEx
         BoundExpr::Aggregate {
             index,
             function,
-            argument,
+            arguments,
             distinct,
             filter,
             data_type,
         } => BoundExpr::Aggregate {
             index: *index,
             function: *function,
-            argument: argument
-                .as_ref()
-                .map(|argument| Box::new(map_expr_columns(argument, map))),
+            arguments: arguments
+                .iter()
+                .map(|argument| map_expr_columns(argument, map))
+                .collect(),
             distinct: *distinct,
             filter: filter
                 .as_ref()
@@ -1214,6 +1254,18 @@ fn map_expr_columns<F: Fn(usize) -> usize>(expr: &BoundExpr, map: &F) -> BoundEx
             arguments,
             data_type,
         } => BoundExpr::Coalesce {
+            arguments: arguments
+                .iter()
+                .map(|argument| map_expr_columns(argument, map))
+                .collect(),
+            data_type: *data_type,
+        },
+        BoundExpr::Function {
+            function,
+            arguments,
+            data_type,
+        } => BoundExpr::Function {
+            function: *function,
             arguments: arguments
                 .iter()
                 .map(|argument| map_expr_columns(argument, map))
@@ -1400,9 +1452,9 @@ fn collect_expr_side(
             collect_expr_side(high, left_width, seen_left, seen_right);
         }
         BoundExpr::Aggregate {
-            argument, filter, ..
+            arguments, filter, ..
         } => {
-            if let Some(argument) = argument {
+            for argument in arguments {
                 collect_expr_side(argument, left_width, seen_left, seen_right);
             }
             if let Some(filter) = filter {
@@ -1427,6 +1479,11 @@ fn collect_expr_side(
             }
         }
         BoundExpr::Coalesce { arguments, .. } => {
+            for argument in arguments {
+                collect_expr_side(argument, left_width, seen_left, seen_right);
+            }
+        }
+        BoundExpr::Function { arguments, .. } => {
             for argument in arguments {
                 collect_expr_side(argument, left_width, seen_left, seen_right);
             }
@@ -1486,7 +1543,7 @@ mod tests {
             | LogicalPlan::Aggregate { input, .. }
             | LogicalPlan::Having { input, .. }
             | LogicalPlan::Project { input, .. }
-            | LogicalPlan::Distinct { input }
+            | LogicalPlan::Distinct { input, .. }
             | LogicalPlan::Sort { input, .. }
             | LogicalPlan::Limit { input, .. } => scan_columns(input),
             LogicalPlan::Subquery { input } => scan_columns(input),
@@ -1575,7 +1632,7 @@ mod tests {
                         },
                         "GROUP BY の位置を詰め直す"
                     );
-                    assert!(aggregates[0].argument.is_none(), "count(*) は引数なし");
+                    assert!(aggregates[0].arguments.is_empty(), "count(*) は引数なし");
                 }
                 other => panic!("Aggregate ではない: {other:?}"),
             },
@@ -1588,12 +1645,41 @@ mod tests {
             LogicalPlan::Project { input, .. } => match &**input {
                 LogicalPlan::Aggregate { aggregates, .. } => {
                     assert_eq!(
-                        aggregates[0].argument,
-                        Some(BoundExpr::Column {
+                        aggregates[0].arguments,
+                        vec![BoundExpr::Column {
                             index: 0,
                             data_type: Type::Int32
-                        }),
+                        }],
                         "集計の引数を詰め直す"
+                    );
+                }
+                other => panic!("Aggregate ではない: {other:?}"),
+            },
+            other => panic!("Project ではない: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn prunes_multi_argument_aggregate_arguments() {
+        // 複数引数の集計はすべての引数を読み、位置を詰め直す
+        let result = optimize(&plan("SELECT arg_max(kind, value) FROM events"));
+        assert_eq!(scan_columns(&result.plan), &[1, 2], "kind と value を読む");
+        match &result.plan {
+            LogicalPlan::Project { input, .. } => match &**input {
+                LogicalPlan::Aggregate { aggregates, .. } => {
+                    assert_eq!(
+                        aggregates[0].arguments,
+                        vec![
+                            BoundExpr::Column {
+                                index: 0,
+                                data_type: Type::Varchar
+                            },
+                            BoundExpr::Column {
+                                index: 1,
+                                data_type: Type::Int32
+                            },
+                        ],
+                        "arg_max の両方の引数を詰め直す"
                     );
                 }
                 other => panic!("Aggregate ではない: {other:?}"),

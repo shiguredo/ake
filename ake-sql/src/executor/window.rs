@@ -15,7 +15,7 @@ use crate::types::Type;
 use crate::value::Value;
 
 use super::ExecContext;
-use super::aggregate::aggregate_state;
+use super::aggregate::{aggregate_state, update_aggregate_state};
 use super::expression::{
     ValueKey, compare_f64, compare_for_grouping, compare_for_sorting, eval_expr,
 };
@@ -563,14 +563,14 @@ fn compute_window_partition(
             let aggregate = match call.function {
                 WindowFunction::CountStar => AggregateCall {
                     function: AggregateFunction::Count,
-                    argument: None,
+                    arguments: Vec::new(),
                     distinct: false,
                     filter: None,
                     data_type: Type::Int64,
                 },
                 WindowFunction::Aggregate(function) => AggregateCall {
                     function,
-                    argument: call.arguments.first().cloned(),
+                    arguments: call.arguments.clone(),
                     distinct: false,
                     filter: None,
                     data_type: call.data_type,
@@ -588,14 +588,8 @@ fn compute_window_partition(
                 while group_start < entries.len() {
                     let group_end = window_group_end(entries, group_start);
                     for entry in &entries[group_start..group_end] {
-                        let value = match &aggregate.argument {
-                            Some(argument) => {
-                                let row = input.row(entry.index)?;
-                                Some(eval_expr(argument, &row, context)?)
-                            }
-                            None => None,
-                        };
-                        state.update(value.as_ref())?;
+                        let row = input.row(entry.index)?;
+                        update_aggregate_state(&mut state, &aggregate, &row, context)?;
                     }
                     let value = state.result();
                     for entry in &entries[group_start..group_end] {
@@ -630,14 +624,8 @@ fn compute_window_partition(
                             let end = end as usize;
                             while next_end <= end {
                                 let entry = &entries[next_end];
-                                let value = match &aggregate.argument {
-                                    Some(argument) => {
-                                        let row = input.row(entry.index)?;
-                                        Some(eval_expr(argument, &row, context)?)
-                                    }
-                                    None => None,
-                                };
-                                state.update(value.as_ref())?;
+                                let row = input.row(entry.index)?;
+                                update_aggregate_state(&mut state, &aggregate, &row, context)?;
                                 next_end += 1;
                             }
                         }
@@ -656,14 +644,8 @@ fn compute_window_partition(
                         let mut state = aggregate_state(&aggregate)?;
                         if start as isize <= end {
                             for entry in &entries[start..=end as usize] {
-                                let value = match &aggregate.argument {
-                                    Some(argument) => {
-                                        let row = input.row(entry.index)?;
-                                        Some(eval_expr(argument, &row, context)?)
-                                    }
-                                    None => None,
-                                };
-                                state.update(value.as_ref())?;
+                                let row = input.row(entry.index)?;
+                                update_aggregate_state(&mut state, &aggregate, &row, context)?;
                             }
                         }
                         result[entries[position].index] = state.result();

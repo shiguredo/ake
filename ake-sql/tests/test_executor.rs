@@ -641,6 +641,149 @@ fn distinct_rows() {
 }
 
 #[test]
+fn distinct_on_picks_first_row_per_key_following_order_by() {
+    // ORDER BY の順で各グループの先頭行を選ぶ
+    let result = run(
+        "SELECT DISTINCT ON (kind) id, kind, value FROM events ORDER BY kind, value DESC NULLS LAST",
+    );
+    assert_column(&result, 0, &[Value::Int64(2), Value::Int64(3)]);
+    assert_column(
+        &result,
+        1,
+        &[
+            Value::Varchar(String::from("audio")),
+            Value::Varchar(String::from("video")),
+        ],
+    );
+    assert_column(&result, 2, &[Value::Int32(20), Value::Int32(30)]);
+
+    // 並び順を変えると選ばれる行も変わる
+    let result =
+        run("SELECT DISTINCT ON (kind) id, value FROM events ORDER BY kind, value ASC NULLS FIRST");
+    assert_column(&result, 0, &[Value::Int64(1), Value::Int64(4)]);
+    assert_column(&result, 1, &[Value::Int32(10), Value::Null]);
+}
+
+#[test]
+fn distinct_on_without_order_by_returns_first_input_row() {
+    // ORDER BY がなければ入力順で最初の行を選ぶ
+    let result = run("SELECT DISTINCT ON (kind) id, kind FROM events");
+    assert_column(&result, 0, &[Value::Int64(1), Value::Int64(3)]);
+}
+
+#[test]
+fn distinct_on_accepts_alias_expression_and_ordinal() {
+    // 選択リストの別名を ON の式に使える
+    let result = run("SELECT DISTINCT ON (k) id, kind AS k FROM events ORDER BY id");
+    assert_column(&result, 0, &[Value::Int64(1), Value::Int64(3)]);
+    assert_column(
+        &result,
+        1,
+        &[
+            Value::Varchar(String::from("audio")),
+            Value::Varchar(String::from("video")),
+        ],
+    );
+
+    // 別名は式の中でも使える
+    let result = run("SELECT DISTINCT ON (x = 20) value AS x, id FROM events ORDER BY id");
+    assert_column(
+        &result,
+        0,
+        &[Value::Int32(10), Value::Int32(20), Value::Null],
+    );
+    assert_column(
+        &result,
+        1,
+        &[Value::Int64(1), Value::Int64(2), Value::Int64(4)],
+    );
+
+    // 整数リテラルは選択リストの序数として扱う
+    let result = run("SELECT DISTINCT ON (2) id, kind FROM events ORDER BY id");
+    assert_column(&result, 0, &[Value::Int64(1), Value::Int64(3)]);
+    let result = run("SELECT DISTINCT ON (2) id, kind FROM events ORDER BY kind, id DESC");
+    assert_column(&result, 0, &[Value::Int64(2), Value::Int64(4)]);
+}
+
+#[test]
+fn distinct_on_allows_order_by_expression_not_in_select_list() {
+    // DISTINCT ON では ORDER BY の式が選択リストになくてもよい
+    let result =
+        run("SELECT DISTINCT ON (kind) id FROM events ORDER BY kind, value DESC NULLS LAST");
+    assert_column(&result, 0, &[Value::Int64(2), Value::Int64(3)]);
+}
+
+#[test]
+fn distinct_on_works_in_aggregate_query() {
+    // 集計クエリでは ON の式を集計後の式として扱う
+    let result = run("SELECT DISTINCT ON (count(*)) kind FROM events GROUP BY kind ORDER BY kind");
+    assert_column(&result, 0, &[Value::Varchar(String::from("audio"))]);
+
+    // 集計関数の別名も ON の式に使える
+    let result =
+        run("SELECT DISTINCT ON (n) kind, count(*) AS n FROM events GROUP BY kind ORDER BY kind");
+    assert_column(&result, 0, &[Value::Varchar(String::from("audio"))]);
+    assert_column(&result, 1, &[Value::Int64(2)]);
+}
+
+#[test]
+fn distinct_on_can_use_window_function_as_key() {
+    // ON の式にウィンドウ関数を書ける
+    let result = run(
+        "SELECT DISTINCT ON (row_number() OVER (PARTITION BY kind ORDER BY id)) id FROM events ORDER BY id",
+    );
+    assert_column(&result, 0, &[Value::Int64(1), Value::Int64(2)]);
+}
+
+#[test]
+fn distinct_on_treats_nulls_as_equal() {
+    // NULL は ON の式のグループ判定で互いに等しいものとして扱う
+    let result = run(
+        "SELECT DISTINCT ON (CASE WHEN kind = 'audio' THEN NULL ELSE value END) id FROM events ORDER BY id",
+    );
+    assert_column(&result, 0, &[Value::Int64(1), Value::Int64(3)]);
+}
+
+#[test]
+fn distinct_on_alias_takes_precedence_over_column() {
+    // ON の式では同名のテーブルカラムより選択リストの別名を優先する
+    let result =
+        run("SELECT DISTINCT ON (kind) id AS kind, id AS row_id FROM events ORDER BY row_id");
+    assert_eq!(
+        result.row_count, 4,
+        "別名の id はすべて異なるため 4 行が残る"
+    );
+    assert_column(
+        &result,
+        0,
+        &[
+            Value::Int64(1),
+            Value::Int64(2),
+            Value::Int64(3),
+            Value::Int64(4),
+        ],
+    );
+}
+
+#[test]
+fn distinct_on_leaves_plain_distinct_unchanged() {
+    // 通常の DISTINCT は全カラムで重複を判定し、DISTINCT ON とは別物である
+    let result = run("SELECT DISTINCT kind FROM events ORDER BY kind");
+    assert_column(
+        &result,
+        0,
+        &[
+            Value::Varchar(String::from("audio")),
+            Value::Varchar(String::from("video")),
+        ],
+    );
+    let result = run("SELECT DISTINCT kind, id FROM events ORDER BY kind, id");
+    assert_eq!(result.row_count, 4, "kind と id の組はすべて異なる");
+    let result = run("SELECT DISTINCT ON (kind) id, kind FROM events ORDER BY kind, id");
+    assert_eq!(result.row_count, 2, "kind だけで重複を判定する");
+}
+
+#[test]
 fn orders_rows_with_nulls() {
     // NULL の順序
     let result = run("SELECT id FROM events ORDER BY value");
@@ -926,8 +1069,12 @@ fn streaming_query_matches_execute() {
         "SELECT kind, count(*) AS n, sum(value) AS s FROM events GROUP BY kind ORDER BY kind",
         "SELECT count(*) FROM events",
         "SELECT DISTINCT kind FROM events ORDER BY kind",
+        "SELECT DISTINCT ON (kind) id, kind FROM events ORDER BY kind, id DESC",
+        "SELECT DISTINCT ON (flag) id, flag FROM events ORDER BY id",
         "SELECT id FROM events WHERE value IS NOT NULL ORDER BY id LIMIT 2 OFFSET 1",
         "SELECT id, row_number() OVER (ORDER BY id) AS rn FROM events ORDER BY id",
+        "SELECT id FROM events QUALIFY row_number() OVER (ORDER BY id) <= 2 ORDER BY id",
+        "SELECT id, row_number() OVER (PARTITION BY kind ORDER BY id) AS r FROM events QUALIFY r = 1 ORDER BY id",
         "SELECT id FROM events ORDER BY value DESC NULLS LAST, id",
         "SELECT kind, count(*) FROM events GROUP BY kind HAVING count(*) > 1 ORDER BY kind",
         "SELECT id FROM events WHERE value > 15 ORDER BY id LIMIT 1",

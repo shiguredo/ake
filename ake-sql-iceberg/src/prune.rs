@@ -158,6 +158,7 @@ fn may_match(
         BoundExpr::Window { .. }
         | BoundExpr::Case { .. }
         | BoundExpr::Coalesce { .. }
+        | BoundExpr::Function { .. }
         | BoundExpr::Like { .. }
         | BoundExpr::OuterColumn { .. } => true,
     }
