@@ -11,6 +11,7 @@ use hashbrown::HashSet;
 
 use crate::decimal::Decimal;
 use crate::exec_error::{ExecError, ExecErrorKind};
+use crate::interval::{self, Interval};
 use crate::operator::{BinaryOp, UnaryOp};
 use crate::plan::{BoundExpr, plan_contains_outer_column};
 use crate::time;
@@ -384,6 +385,10 @@ fn eval_unary(op: UnaryOp, value: &Value) -> Result<Value, ExecError> {
                     .map_err(|error| ExecError::new(ExecErrorKind::Type, error.to_string()))?;
                 Ok(Value::Decimal(decimal))
             }
+            Value::Interval(interval) => interval
+                .neg()
+                .map(Value::Interval)
+                .map_err(time_arithmetic_error),
             other => Err(ExecError::new(
                 ExecErrorKind::Type,
                 format!("negation requires numeric: actual={}", other.data_type()),
@@ -468,6 +473,127 @@ fn eval_comparison(left: &Value, right: &Value, op: BinaryOp) -> Value {
 /// 加算、減算、乗算、剰余を評価する。
 fn eval_arithmetic(op: BinaryOp, left: &Value, right: &Value) -> Result<Value, ExecError> {
     match (left, right) {
+        // DATE と INTEGER の加減算。整数は INTEGER だけを受け付ける。
+        (Value::Date(date), Value::Int32(delta)) => match op {
+            BinaryOp::Add => time::add_days_to_date(*date, *delta)
+                .map(Value::Date)
+                .map_err(time_arithmetic_error),
+            BinaryOp::Sub => time::subtract_days_from_date(*date, *delta)
+                .map(Value::Date)
+                .map_err(time_arithmetic_error),
+            _ => Err(ExecError::new(
+                ExecErrorKind::Type,
+                "unsupported date and integer operator",
+            )),
+        },
+        (Value::Int32(delta), Value::Date(date)) if op == BinaryOp::Add => {
+            time::add_days_to_date(*date, *delta)
+                .map(Value::Date)
+                .map_err(time_arithmetic_error)
+        }
+        // DATE どうしの差は BIGINT の日数になる。
+        (Value::Date(left), Value::Date(right)) if op == BinaryOp::Sub => {
+            Ok(Value::Int64(i64::from(*left) - i64::from(*right)))
+        }
+        // INTERVAL どうしの加減算。
+        (Value::Interval(left), Value::Interval(right)) => match op {
+            BinaryOp::Add => left
+                .add(*right)
+                .map(Value::Interval)
+                .map_err(time_arithmetic_error),
+            BinaryOp::Sub => left
+                .sub(*right)
+                .map(Value::Interval)
+                .map_err(time_arithmetic_error),
+            _ => Err(ExecError::new(
+                ExecErrorKind::Type,
+                "unsupported interval operator",
+            )),
+        },
+        // TIMESTAMP と INTERVAL。
+        (Value::Timestamp(timestamp), Value::Interval(interval)) => match op {
+            BinaryOp::Add => time::add_interval_to_timestamp(*timestamp, interval)
+                .map(Value::Timestamp)
+                .map_err(time_arithmetic_error),
+            BinaryOp::Sub => time::sub_interval_from_timestamp(*timestamp, interval)
+                .map(Value::Timestamp)
+                .map_err(time_arithmetic_error),
+            _ => Err(ExecError::new(
+                ExecErrorKind::Type,
+                "unsupported timestamp and interval operator",
+            )),
+        },
+        (Value::Interval(interval), Value::Timestamp(timestamp)) if op == BinaryOp::Add => {
+            time::add_interval_to_timestamp(*timestamp, interval)
+                .map(Value::Timestamp)
+                .map_err(time_arithmetic_error)
+        }
+        // TIMESTAMPTZ と INTERVAL。セッションのタイムゾーンは UTC 固定なので、
+        // UTC のマイクロ秒に対してそのまま足し引きする。
+        (Value::Timestamptz(timestamp), Value::Interval(interval)) => match op {
+            BinaryOp::Add => time::add_interval_to_timestamp(*timestamp, interval)
+                .map(Value::Timestamptz)
+                .map_err(time_arithmetic_error),
+            BinaryOp::Sub => time::sub_interval_from_timestamp(*timestamp, interval)
+                .map(Value::Timestamptz)
+                .map_err(time_arithmetic_error),
+            _ => Err(ExecError::new(
+                ExecErrorKind::Type,
+                "unsupported timestamptz and interval operator",
+            )),
+        },
+        (Value::Interval(interval), Value::Timestamptz(timestamp)) if op == BinaryOp::Add => {
+            time::add_interval_to_timestamp(*timestamp, interval)
+                .map(Value::Timestamptz)
+                .map_err(time_arithmetic_error)
+        }
+        // TIME と INTERVAL。月と日は無視して時刻だけを足し引きする。
+        (Value::Time(time), Value::Interval(interval)) => match op {
+            BinaryOp::Add => time::add_interval_to_time(*time, interval)
+                .map(Value::Time)
+                .map_err(time_arithmetic_error),
+            BinaryOp::Sub => time::sub_interval_from_time(*time, interval)
+                .map(Value::Time)
+                .map_err(time_arithmetic_error),
+            _ => Err(ExecError::new(
+                ExecErrorKind::Type,
+                "unsupported time and interval operator",
+            )),
+        },
+        (Value::Interval(interval), Value::Time(time)) if op == BinaryOp::Add => {
+            time::add_interval_to_time(*time, interval)
+                .map(Value::Time)
+                .map_err(time_arithmetic_error)
+        }
+        // DATE + TIME は DATE を真夜中の TIMESTAMP に直してから足す。
+        (Value::Timestamp(timestamp), Value::Time(time)) if op == BinaryOp::Add => {
+            time::add_time_to_timestamp(*timestamp, *time)
+                .map(Value::Timestamp)
+                .map_err(time_arithmetic_error)
+        }
+        (Value::Time(time), Value::Timestamp(timestamp)) if op == BinaryOp::Add => {
+            time::add_time_to_timestamp(*timestamp, *time)
+                .map(Value::Timestamp)
+                .map_err(time_arithmetic_error)
+        }
+        // TIMESTAMP どうしの差は INTERVAL になる。
+        (Value::Timestamp(left), Value::Timestamp(right)) if op == BinaryOp::Sub => {
+            time::interval_between_timestamps(*left, *right)
+                .map(Value::Interval)
+                .map_err(time_arithmetic_error)
+        }
+        (Value::Timestamptz(left), Value::Timestamptz(right)) if op == BinaryOp::Sub => {
+            time::interval_between_timestamps(*left, *right)
+                .map(Value::Interval)
+                .map_err(time_arithmetic_error)
+        }
+        // INTERVAL の整数・小数倍。
+        (Value::Interval(interval), factor) if op == BinaryOp::Mul && is_numeric_value(factor) => {
+            interval_multiplied_by_number(interval, factor)
+        }
+        (factor, Value::Interval(interval)) if op == BinaryOp::Mul && is_numeric_value(factor) => {
+            interval_multiplied_by_number(interval, factor)
+        }
         (Value::Int32(left), Value::Int32(right)) => match op {
             BinaryOp::Add => left
                 .checked_add(*right)
@@ -588,12 +714,86 @@ fn eval_arithmetic(op: BinaryOp, left: &Value, right: &Value) -> Result<Value, E
 /// 浮動小数点の除算を評価する。
 fn eval_division(left: &Value, right: &Value) -> Result<Value, ExecError> {
     match (left, right) {
+        (Value::Interval(interval), divisor) if is_numeric_value(divisor) => {
+            interval_divided_by_number(interval, divisor)
+        }
         (Value::Float32(left), Value::Float32(right)) => Ok(Value::Float32(left / right)),
         (Value::Float64(left), Value::Float64(right)) => Ok(Value::Float64(left / right)),
         _ => Err(ExecError::new(
             ExecErrorKind::Type,
             "division requires floating point operands",
         )),
+    }
+}
+
+/// 値が数値型かどうかを返す。
+fn is_numeric_value(value: &Value) -> bool {
+    matches!(
+        value,
+        Value::Int32(_)
+            | Value::Int64(_)
+            | Value::Int128(_)
+            | Value::Float32(_)
+            | Value::Float64(_)
+            | Value::Decimal(_)
+    )
+}
+
+/// INTERVAL を数値倍する。
+///
+/// DuckDB と同じく、整数型は INT32 の範囲に収まる範囲でフィールドごとに掛け、
+/// 小数型は下位の単位へ繰り下げる。
+fn interval_multiplied_by_number(interval: &Interval, factor: &Value) -> Result<Value, ExecError> {
+    let result = match factor {
+        Value::Int32(value) => interval.mul_int(i64::from(*value)),
+        Value::Int64(value) => interval.mul_int(*value),
+        Value::Int128(value) => {
+            let value = i64::try_from(*value)
+                .map_err(|_| ExecError::new(ExecErrorKind::Overflow, "interval factor overflow"))?;
+            interval.mul_int(value)
+        }
+        Value::Float32(value) => interval.mul_float(f64::from(*value)),
+        Value::Float64(value) => interval.mul_float(*value),
+        Value::Decimal(decimal) => interval.mul_float(decimal.to_f64()),
+        other => {
+            return Err(ExecError::new(
+                ExecErrorKind::Type,
+                format!(
+                    "interval factor requires numeric: actual={}",
+                    other.data_type()
+                ),
+            ));
+        }
+    };
+    result.map(Value::Interval).map_err(time_arithmetic_error)
+}
+
+/// INTERVAL を数値で割る。
+///
+/// DuckDB と同じく、割る数を DOUBLE にしてから逆数を掛ける。
+fn interval_divided_by_number(interval: &Interval, divisor: &Value) -> Result<Value, ExecError> {
+    let divisor = value_to_f64(divisor)?;
+    if divisor == 0.0 {
+        return Err(ExecError::new(
+            ExecErrorKind::DivisionByZero,
+            "division by zero",
+        ));
+    }
+    interval
+        .div_float(divisor)
+        .map(Value::Interval)
+        .map_err(time_arithmetic_error)
+}
+
+/// 時間型の演算で起きたエラーを実行エラーへ変換する。
+fn time_arithmetic_error(error: time::TimeError) -> ExecError {
+    match error {
+        time::TimeError::OutOfRange => {
+            ExecError::new(ExecErrorKind::Overflow, "interval operation overflow")
+        }
+        time::TimeError::InvalidFormat | time::TimeError::InvalidDate => {
+            ExecError::new(ExecErrorKind::Type, "invalid time value in arithmetic")
+        }
     }
 }
 
@@ -870,6 +1070,14 @@ fn cast_value(value: Value, target: Type) -> Result<Value, ExecError> {
         (Value::Varchar(text), Type::Time) => time::parse_time(&text)
             .map(Value::Time)
             .map_err(|_| invalid_text("time", &text)),
+        (Value::Varchar(text), Type::Interval) => interval::parse_interval(&text)
+            .map(Value::Interval)
+            .map_err(|error| match error {
+                time::TimeError::OutOfRange => {
+                    ExecError::new(ExecErrorKind::Overflow, "interval is out of range")
+                }
+                _ => invalid_text("interval", &text),
+            }),
         (Value::Timestamp(value), Type::Timestamptz) => Ok(Value::Timestamptz(value)),
         (Value::Timestamptz(value), Type::Timestamp) => Ok(Value::Timestamp(value)),
         (Value::Date(value), Type::Timestamp) => time::date_to_micros(value)
@@ -893,6 +1101,7 @@ fn cast_value(value: Value, target: Type) -> Result<Value, ExecError> {
         }
         (Value::Date(value), Type::Varchar) => Ok(Value::Varchar(time::format_date(value))),
         (Value::Time(value), Type::Varchar) => Ok(Value::Varchar(time::format_time(value))),
+        (Value::Interval(value), Type::Varchar) => Ok(Value::Varchar(value.to_string())),
         (value, target) => Err(ExecError::new(
             ExecErrorKind::Type,
             format!("unsupported cast: from={}, to={target}", value.data_type()),
@@ -1104,6 +1313,7 @@ pub(super) fn compare_non_null_values(left: &Value, right: &Value) -> Ordering {
         (Value::Timestamptz(left), Value::Timestamptz(right)) => left.cmp(right),
         (Value::Date(left), Value::Date(right)) => left.cmp(right),
         (Value::Time(left), Value::Time(right)) => left.cmp(right),
+        (Value::Interval(left), Value::Interval(right)) => left.cmp_normalized(right),
         // 混在した比較は束縛で TIMESTAMPTZ にそろえるが、念のためマイクロ秒で比べる。
         (Value::Timestamp(left), Value::Timestamptz(right)) => left.cmp(right),
         (Value::Timestamptz(left), Value::Timestamp(right)) => left.cmp(right),
@@ -1145,9 +1355,10 @@ fn value_type_rank(value: &Value) -> u8 {
         Value::Binary(_) => 8,
         Value::Date(_) => 9,
         Value::Time(_) => 10,
-        Value::Timestamp(_) => 11,
-        Value::Timestamptz(_) => 12,
-        Value::Null => 13,
+        Value::Interval(_) => 11,
+        Value::Timestamp(_) => 12,
+        Value::Timestamptz(_) => 13,
+        Value::Null => 14,
     }
 }
 
@@ -1288,6 +1499,10 @@ impl Hash for ValueKey {
                 Value::Time(value) => {
                     12u8.hash(state);
                     value.hash(state);
+                }
+                Value::Interval(value) => {
+                    13u8.hash(state);
+                    value.normalized_hash_key().hash(state);
                 }
             }
         }

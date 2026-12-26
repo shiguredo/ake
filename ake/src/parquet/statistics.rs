@@ -58,12 +58,15 @@ pub(crate) fn compute(column: &Column) -> Statistics {
             max: [u8::from(max)].to_vec(),
         }),
         // 符号付き整数として比較する
-        Values::Int32(values) => ordered_min_max(values, validity).map(|(min, max)| MinMax {
-            min: min.to_le_bytes().to_vec(),
-            max: max.to_le_bytes().to_vec(),
-        }),
-        // 時刻の順序は、符号付き整数としての順序である (LogicalTypes.md の TIMESTAMP の Sort Order)
-        Values::Int64(values) | Values::Timestamp(values) => {
+        Values::Int32(values) | Values::Date(values) => {
+            ordered_min_max(values, validity).map(|(min, max)| MinMax {
+                min: min.to_le_bytes().to_vec(),
+                max: max.to_le_bytes().to_vec(),
+            })
+        }
+        // 時刻と日付の順序は、符号付き整数としての順序である
+        // (LogicalTypes.md の TIMESTAMP / TIME / DATE の Sort Order)
+        Values::Int64(values) | Values::Timestamp(values) | Values::Time(values) => {
             ordered_min_max(values, validity).map(|(min, max)| MinMax {
                 min: min.to_le_bytes().to_vec(),
                 max: max.to_le_bytes().to_vec(),

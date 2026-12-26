@@ -188,6 +188,30 @@ test("全データ型の行を保存し、DuckDB-Wasm で同じ値を読み戻�
   await page.evaluate(() => window.akeTest.closeStore());
 });
 
+test("DATE と TIME の行を保存し、DuckDB-Wasm で読み戻せる", async ({ page }) => {
+  const directory = storeDirectory("date_time");
+  await openPage(page);
+  await page.evaluate((options) => window.akeTest.openStore(options), { directory });
+  await page.evaluate((table) => window.akeTest.appendDateTimeRows(table), "events");
+  await page.evaluate(() => window.akeTest.commit());
+
+  // DuckDB は DATE と TIME をそれぞれの型として読み、文字列にすると正規化される
+  const rows = await page.evaluate(
+    (table) =>
+      window.akeTest.query(
+        table,
+        "SELECT CAST(day AS VARCHAR) AS day_text, CAST(clock AS VARCHAR) AS clock_text FROM t ORDER BY day",
+      ),
+    "events",
+  );
+  assert.deepEqual(rows, [
+    { day_text: "1969-12-31", clock_text: "00:00:00" },
+    { day_text: "2024-05-19", clock_text: "12:34:56.789123" },
+  ]);
+
+  await page.evaluate(() => window.akeTest.closeStore());
+});
+
 test("NULL を含む行を保存し、DuckDB-Wasm で NULL の位置と値を読み戻せる", async ({ page }) => {
   const directory = storeDirectory("observations");
   await openPage(page);

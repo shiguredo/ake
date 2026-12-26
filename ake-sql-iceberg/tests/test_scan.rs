@@ -796,3 +796,154 @@ fn prunes_files_by_timestamptz_statistics() {
         "2024-01-01 より前のファイルを読まない"
     );
 }
+
+/// 日付と時刻のカラムを含むテーブルのスキーマ。
+fn date_time_schema() -> ScanSchema {
+    ScanSchema {
+        table_name: String::from("events"),
+        columns: vec![
+            ScanColumn {
+                name: String::from("id"),
+                field_id: 1,
+                data_type: Type::Int64,
+                nullable: false,
+            },
+            ScanColumn {
+                name: String::from("day"),
+                field_id: 2,
+                data_type: Type::Date,
+                nullable: true,
+            },
+            ScanColumn {
+                name: String::from("clock"),
+                field_id: 3,
+                data_type: Type::Time,
+                nullable: true,
+            },
+        ],
+    }
+}
+
+/// Date と Time のカラムを含む Parquet ファイルを作る。
+fn encode_date_time_file(rows: &[(i64, Option<i32>, Option<i64>)]) -> Vec<u8> {
+    let fields = vec![
+        Field::new("id", DataType::Int64).with_field_id(1),
+        Field::nullable("day", DataType::Date).with_field_id(2),
+        Field::nullable("clock", DataType::Time).with_field_id(3),
+    ];
+    let id = Column::int64(rows.iter().map(|row| row.0).collect());
+    let day = Column::date(rows.iter().map(|row| row.1.unwrap_or(0)).collect())
+        .with_validity(rows.iter().map(|row| row.1.is_some()).collect())
+        .expect("有効フラグの長さが合う");
+    let clock = Column::time(rows.iter().map(|row| row.2.unwrap_or(0)).collect())
+        .with_validity(rows.iter().map(|row| row.2.is_some()).collect())
+        .expect("有効フラグの長さが合う");
+    let schema = Schema::new(fields).expect("スキーマが正しい");
+    let batch = ColumnBatch::new(vec![id, day, clock]).expect("バッチが正しい");
+    let mut encoder = ParquetEncoder::new(schema, EncoderOptions::default());
+    encoder.append_batch(&batch).expect("追加できる");
+    encoder.flush_row_group().expect("ローグループを書ける");
+    let mut bytes = encoder.drain();
+    encoder.finish().expect("Footer を書ける");
+    bytes.extend(encoder.drain());
+    bytes
+}
+
+#[test]
+fn scans_date_and_time_columns() {
+    // Parquet の DATE を SQL の DATE として、TIME を SQL の TIME として読む
+    let rows = [
+        (1, Some(19_862), Some(45_296_789_123)),
+        (2, None, None),
+        (3, Some(-719_528), Some(86_400_000_000)),
+    ];
+    let bytes = encode_date_time_file(&rows);
+    let schema = date_time_schema();
+    let statement = parse(
+        "SELECT id, CAST(day AS VARCHAR) AS day_text, CAST(clock AS VARCHAR) AS clock_text \
+         FROM events ORDER BY id",
+    )
+    .expect("解析できる");
+    let plan = bind(&schema.table_schema(), &statement).expect("束縛できる");
+    let mut scanner = Scanner::new(
+        &schema,
+        &plan,
+        vec![data_file("data/0.parquet", rows.len() as u64)],
+        Vec::new(),
+        ScanLimits::default(),
+    )
+    .expect("スキャナを作れる");
+    scanner
+        .add_data_file("data/0.parquet", &bytes)
+        .expect("データファイルを読める");
+    let plan = scanner.plan().clone();
+    let batches = scanner.finish().expect("スキャンを終えられる");
+    let result = execute(&plan, batches).expect("実行できる");
+    assert_eq!(
+        column(&result, 0),
+        &[Value::Int64(1), Value::Int64(2), Value::Int64(3)],
+        "id の値"
+    );
+    assert_eq!(
+        column(&result, 1),
+        &[
+            Value::Varchar(String::from("2024-05-19")),
+            Value::Null,
+            Value::Varchar(String::from("0001-01-01 (BC)")),
+        ],
+        "DATE の文字列化"
+    );
+    assert_eq!(
+        column(&result, 2),
+        &[
+            Value::Varchar(String::from("12:34:56.789123")),
+            Value::Null,
+            Value::Varchar(String::from("24:00:00")),
+        ],
+        "TIME の文字列化"
+    );
+}
+
+#[test]
+fn prunes_files_by_date_and_time_statistics() {
+    // DATE と TIME の統計情報でもファイルを枝刈りできる
+    let schema = date_time_schema();
+    let statement =
+        parse("SELECT id FROM events WHERE day > DATE '2024-01-01' AND clock > TIME '12:00:00'")
+            .expect("解析できる");
+    let plan = bind(&schema.table_schema(), &statement).expect("束縛できる");
+    let mut first = FileStatistics::default();
+    first.lower_bounds.insert(2, 0_i32.to_le_bytes().to_vec());
+    first
+        .upper_bounds
+        .insert(2, 1_000_i32.to_le_bytes().to_vec());
+    first.lower_bounds.insert(3, 0_i64.to_le_bytes().to_vec());
+    first
+        .upper_bounds
+        .insert(3, 3_600_000_000_i64.to_le_bytes().to_vec());
+    let mut second = FileStatistics::default();
+    second
+        .lower_bounds
+        .insert(2, 19_800_i32.to_le_bytes().to_vec());
+    second
+        .upper_bounds
+        .insert(2, 20_000_i32.to_le_bytes().to_vec());
+    second
+        .lower_bounds
+        .insert(3, 45_000_000_000_i64.to_le_bytes().to_vec());
+    second
+        .upper_bounds
+        .insert(3, 46_000_000_000_i64.to_le_bytes().to_vec());
+    let files = vec![
+        stats_file("data/0.parquet", first),
+        stats_file("data/1.parquet", second),
+    ];
+    let pending = Scanner::new(&schema, &plan, files, Vec::new(), ScanLimits::default())
+        .expect("スキャナを作れる")
+        .pending_data_files();
+    assert_eq!(
+        pending,
+        vec![String::from("data/1.parquet")],
+        "2024-01-01 と 12:00:00 より前のファイルを読まない"
+    );
+}

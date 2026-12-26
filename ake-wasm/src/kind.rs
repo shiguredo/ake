@@ -75,6 +75,10 @@ pub enum ColumnType {
     String = 6,
     /// UTC の 1970-01-01T00:00:00 からのマイクロ秒で表す timestamp。
     Timestamp = 7,
+    /// 1970-01-01 からの日数で表す date。
+    Date = 8,
+    /// 真夜中からのマイクロ秒で表す time。
+    Time = 9,
 }
 
 /// JSON の値を写す先の、型付きのカラムのデータ型。

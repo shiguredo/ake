@@ -11,7 +11,7 @@ use ake::parquet::schema::{DataType, Field, Schema};
 use pbt::parquet_reader::{self, Cell};
 
 /// 対応しているすべてのデータ型。
-const DATA_TYPES: [DataType; 9] = [
+const DATA_TYPES: [DataType; 11] = [
     DataType::Boolean,
     DataType::Int32,
     DataType::Int64,
@@ -21,6 +21,8 @@ const DATA_TYPES: [DataType; 9] = [
     DataType::String,
     DataType::Variant,
     DataType::Timestamp,
+    DataType::Date,
+    DataType::Time,
 ];
 
 /// 操作の重み (追加・ローグループの確定・回収)。
@@ -160,6 +162,30 @@ fn sample_values(ctx: &mut noprop::TestCaseContext, data_type: DataType, rows: u
                     noprop::sample_with_boundaries(
                         ctx,
                         &[i64::MIN, -1, 0, 1, i64::MAX],
+                        boundary,
+                        noprop::sample_i64,
+                    )
+                })
+                .collect(),
+        ),
+        DataType::Date => Values::Date(
+            (0..rows)
+                .map(|_| {
+                    noprop::sample_with_boundaries(
+                        ctx,
+                        &[i32::MIN, -1, 0, 1, i32::MAX],
+                        boundary,
+                        noprop::sample_i32,
+                    )
+                })
+                .collect(),
+        ),
+        DataType::Time => Values::Time(
+            (0..rows)
+                .map(|_| {
+                    noprop::sample_with_boundaries(
+                        ctx,
+                        &[0, 1, 86_399_999_999, i64::MAX],
                         boundary,
                         noprop::sample_i64,
                     )
@@ -363,6 +389,8 @@ fn prop_streamed_output_roundtrips_through_official_reader() -> noprop::TestResu
     let dictionary_chunks = Counter::new(0usize);
     let plain_variant_chunks = Counter::new(0usize);
     let timestamp_chunks = Counter::new(0usize);
+    let date_chunks = Counter::new(0usize);
+    let time_chunks = Counter::new(0usize);
 
     runner.run(256, |ctx| {
         // カラム数 16 は、Footer のリストの長さが 1 バイトに収まらなくなる境界を越える
@@ -482,6 +510,12 @@ fn prop_streamed_output_roundtrips_through_official_reader() -> noprop::TestResu
                 if field.data_type() == DataType::Timestamp && cells.iter().any(Option::is_some) {
                     timestamp_chunks.set(timestamp_chunks.get() + 1);
                 }
+                if field.data_type() == DataType::Date && cells.iter().any(Option::is_some) {
+                    date_chunks.set(date_chunks.get() + 1);
+                }
+                if field.data_type() == DataType::Time && cells.iter().any(Option::is_some) {
+                    time_chunks.set(time_chunks.get() + 1);
+                }
                 let nulls = cells.iter().filter(|cell| cell.is_none()).count();
                 if field.is_nullable() {
                     if nulls == cells.len() {
@@ -581,6 +615,8 @@ fn prop_streamed_output_roundtrips_through_official_reader() -> noprop::TestResu
         ("カラム数 16 のファイル", &many_column_files),
         ("値を持つ Variant のカラム", &variant_chunks),
         ("値を持つ時刻のカラム", &timestamp_chunks),
+        ("値を持つ日付のカラム", &date_chunks),
+        ("値を持つ時刻型のカラム", &time_chunks),
     ] {
         assert!(count.get() > 0, "{name}に一度も到達していない\n{runner}");
     }

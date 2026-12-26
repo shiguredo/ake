@@ -123,3 +123,48 @@ test("timestamp の既定値は bigint の i64 範囲だけを受け付け、登
   const defaults = defaultsOf(fields, { observed_at: 1_000_000n });
   assert.deepEqual(wireDefaultsOf(fields, defaults), { observed_at: "1000000" });
 });
+
+test("date と time の既定値は日数とマイクロ秒として行とバッチに埋まる", () => {
+  const fields = fieldsOf({ value: "int64", day: "date", clock: "time" });
+  const defaults = new Map<string, number | bigint>([
+    ["day", 19_862],
+    ["clock", 1_000_000n],
+  ]);
+
+  const buffer = new RowBuffer(fields, defaults);
+  buffer.append({ value: 1n });
+  const [, rowDay, rowClock] = buffer.take();
+  assert.deepEqual(rowDay, { type: "date", values: Int32Array.of(19_862) });
+  assert.deepEqual(rowClock, { type: "time", values: BigInt64Array.of(1_000_000n) });
+
+  const { rowCount, columns } = columnsFromBatch(fields, { value: [1n, 2n] }, defaults);
+  assert.equal(rowCount, 2);
+  const [, batchDay, batchClock] = columns;
+  assert.deepEqual(batchDay, { type: "date", values: Int32Array.of(19_862, 19_862) });
+  assert.deepEqual(batchClock, {
+    type: "time",
+    values: BigInt64Array.of(1_000_000n, 1_000_000n),
+  });
+});
+
+test("date と time の既定値はそれぞれの範囲だけを受け付け、登録用の文字列にする", () => {
+  const fields = fieldsOf({ value: "int64", day: "date", clock: "time" });
+  // date は i32 の整数だけを受け付ける
+  assert.throws(() => {
+    defaultsOf(fields, { day: 1.5 });
+  }, TypeError);
+  assert.throws(() => {
+    defaultsOf(fields, { day: 2 ** 31 });
+  }, RangeError);
+  // time は bigint の i64 範囲だけを受け付ける
+  assert.throws(() => {
+    defaultsOf(fields, { clock: 1 });
+  }, TypeError);
+  assert.throws(() => {
+    defaultsOf(fields, { clock: 2n ** 63n });
+  }, RangeError);
+
+  // Wasm へは 10 進表記の文字列で渡す
+  const defaults = defaultsOf(fields, { day: 19_862, clock: 1_000_000n });
+  assert.deepEqual(wireDefaultsOf(fields, defaults), { day: "19862", clock: "1000000" });
+});

@@ -200,7 +200,7 @@ const store = await Store.open({
 
 `openTable()` の第 3 引数の `defaults` は、カラム名から既定値への対応である。既定値は、行を追加するときに NULL を許容しないカラムの値を省略した場合と、カラムを追加する前の行を埋める場合に使う。既定値は Iceberg のメタデータには書かず、カラムを追加するときの書き直しで実体の値にする。
 
-スキーマのカラムには `boolean`、`int32`、`int64`、`float32`、`float64`、`binary`、`string`、`timestamp` を使える。`timestamp` は UTC の 1970-01-01T00:00:00 からのマイクロ秒を `bigint` で表し、Iceberg では `timestamptz` になる。SQL では `TIMESTAMPTZ` として読める。SQL の `TIMESTAMP` はタイムゾーンを持たない日時であり、Ake の保存形式にはまだ対応していない。詳細は [SQL リファレンス](SQL.md) を参照する。
+スキーマのカラムには `boolean`、`int32`、`int64`、`float32`、`float64`、`binary`、`string`、`timestamp`、`date`、`time` を使える。`timestamp` は UTC の 1970-01-01T00:00:00 からのマイクロ秒を `bigint` で表し、Iceberg では `timestamptz` になる。SQL では `TIMESTAMPTZ` として読める。`date` は 1970-01-01 からの日数を `number` で表し、Iceberg では `date`、SQL では `DATE` として読める。`time` は真夜中からのマイクロ秒を `bigint` で表し、Iceberg では `time`、SQL では `TIME` として読める。SQL の `TIMESTAMP` はタイムゾーンを持たない日時であり、Ake の保存形式にはまだ対応していない。詳細は [SQL リファレンス](SQL.md) を参照する。
 
 カラム名には `partition_ms`、`partition_start_ms`、`_ake_partition_start`、`_row_id`、`_last_updated_sequence_number` を使えない (大文字小文字を区別しない)。これらは Ake が内部の情報や行リネージに使う名前である。
 
@@ -645,6 +645,8 @@ Footer から行数だけを返す。`readParquetFooter` の糖衣である。`r
 | `string` | `string[]` |
 | `binary` | `Uint8Array[]` |
 | `timestamp` | `BigInt64Array` (UTC の 1970-01-01T00:00:00 からのマイクロ秒) |
+| `date` | `Int32Array` (1970-01-01 からの日数) |
+| `time` | `BigInt64Array` (真夜中からのマイクロ秒) |
 
 NULL を許容するカラムは `validity` を持つ。0 が NULL である。NULL の行の `values` の要素は存在するが、内容は保存されていない。
 

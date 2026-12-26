@@ -1596,6 +1596,8 @@ fn constant_column(value: &DefaultValue, rows: usize) -> Column {
         DefaultValue::Binary(value) => Values::Binary(alloc::vec![value.clone(); rows]),
         DefaultValue::String(value) => Values::String(alloc::vec![value.clone(); rows]),
         DefaultValue::Timestamp(value) => Values::Timestamp(alloc::vec![*value; rows]),
+        DefaultValue::Date(value) => Values::Date(alloc::vec![*value; rows]),
+        DefaultValue::Time(value) => Values::Time(alloc::vec![*value; rows]),
     };
     Column::new(values)
 }
@@ -1612,6 +1614,8 @@ fn null_column(field: &Field, rows: usize) -> Option<Column> {
         DataType::Binary => Values::Binary(alloc::vec![Vec::new(); rows]),
         DataType::String => Values::String(alloc::vec![String::new(); rows]),
         DataType::Timestamp => Values::Timestamp(alloc::vec![0; rows]),
+        DataType::Date => Values::Date(alloc::vec![0; rows]),
+        DataType::Time => Values::Time(alloc::vec![0; rows]),
         DataType::Variant => return None,
     };
     Column::new(values)

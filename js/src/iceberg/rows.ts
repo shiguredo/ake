@@ -25,7 +25,11 @@ export function columnValueAt(column: ParquetColumnData | undefined, position: n
     }
     case "int64":
     case "timestamp":
+    case "time":
     case "binary": {
+      return column.values[position];
+    }
+    case "date": {
       return column.values[position];
     }
     default: {

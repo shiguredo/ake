@@ -4,6 +4,7 @@ use alloc::string::String;
 use core::fmt;
 
 use crate::decimal::{Decimal, DecimalError};
+use crate::interval::Interval;
 use crate::types::Type;
 
 /// SQL のリテラル。
@@ -34,6 +35,8 @@ pub enum Literal {
     Date(i32),
     /// 時刻。真夜中からのマイクロ秒。
     Time(i64),
+    /// 時間間隔。
+    Interval(Interval),
 }
 
 /// リテラルを作るときのエラー。
@@ -118,6 +121,7 @@ impl Literal {
             Self::Timestamptz(_) => Type::Timestamptz,
             Self::Date(_) => Type::Date,
             Self::Time(_) => Type::Time,
+            Self::Interval(_) => Type::Interval,
         }
     }
 }
@@ -137,6 +141,7 @@ fn integer_natural_type(value: i128) -> Type {
 mod tests {
     use super::{Literal, LiteralError};
     use crate::decimal::{Decimal, DecimalError};
+    use crate::interval::Interval;
     use crate::types::Type;
 
     #[test]
@@ -262,6 +267,11 @@ mod tests {
         );
         assert_eq!(Literal::Date(1).data_type(), Type::Date, "Date の型");
         assert_eq!(Literal::Time(1).data_type(), Type::Time, "Time の型");
+        assert_eq!(
+            Literal::Interval(Interval::new(1, 0, 0)).data_type(),
+            Type::Interval,
+            "Interval の型"
+        );
         assert_eq!(Literal::Null.data_type(), Type::Null, "NULL の型");
     }
 }

@@ -22,6 +22,8 @@ import { ensurePackagedWasm } from "../wasm_loader.ts";
  * `timestamp` は UTC の instant を表し、値はエポックからのマイクロ秒である。SQL の結果型の
  * `timestamp` (naive な日時) とは意味が異なるため、SQL の UTC の instant は `timestamptz`
  * として扱う。
+ *
+ * `date` は 1970-01-01 からの日数、`time` は真夜中からのマイクロ秒である。
  */
 export type ParquetColumnType =
   | "boolean"
@@ -32,6 +34,8 @@ export type ParquetColumnType =
   | "binary"
   | "string"
   | "timestamp"
+  | "date"
+  | "time"
   | "variant";
 
 /** VARIANT の Shredding で typed_value に切り出すフィールドのデータ型 */
@@ -156,7 +160,9 @@ export type ParquetColumnData =
   | (ParquetColumnDataBase & { readonly type: "float64"; readonly values: Float64Array })
   | (ParquetColumnDataBase & { readonly type: "binary"; readonly values: readonly Uint8Array[] })
   | (ParquetColumnDataBase & { readonly type: "string"; readonly values: readonly string[] })
-  | (ParquetColumnDataBase & { readonly type: "timestamp"; readonly values: BigInt64Array });
+  | (ParquetColumnDataBase & { readonly type: "timestamp"; readonly values: BigInt64Array })
+  | (ParquetColumnDataBase & { readonly type: "date"; readonly values: Int32Array })
+  | (ParquetColumnDataBase & { readonly type: "time"; readonly values: BigInt64Array });
 
 /** 読み出したカラムの値 */
 export type ParquetColumnValues = ParquetColumnData["values"];
@@ -685,6 +691,20 @@ function readColumnData(
         values: callInitializedWasm(() => file.takeColumnTimestamp(index)),
       };
     }
+    case "date": {
+      return {
+        ...common,
+        type: "date",
+        values: callInitializedWasm(() => file.takeColumnDate(index)),
+      };
+    }
+    case "time": {
+      return {
+        ...common,
+        type: "time",
+        values: callInitializedWasm(() => file.takeColumnTime(index)),
+      };
+    }
     case "binary": {
       const data = callInitializedWasm(() => file.takeColumnBinary(index));
       const lengths = callInitializedWasm(() => file.takeColumnBinaryLengths(index));
@@ -950,6 +970,8 @@ function parseColumnType(value: string): ParquetColumnType {
     case "binary":
     case "string":
     case "timestamp":
+    case "date":
+    case "time":
     case "variant": {
       return value;
     }

@@ -16,8 +16,11 @@
 //!
 //! # 対応範囲
 //!
-//! - データ型: BOOLEAN / INT32 / INT64 / FLOAT / DOUBLE / BYTE_ARRAY / STRING / TIMESTAMP / VARIANT
+//! - データ型: BOOLEAN / INT32 / INT64 / FLOAT / DOUBLE / BYTE_ARRAY / STRING / TIMESTAMP /
+//!   DATE / TIME / VARIANT
 //!   - TIMESTAMP は、UTC に正規化したマイクロ秒を INT64 として書く
+//!   - DATE は、1970-01-01 からの日数を INT32 として書く
+//!   - TIME は、真夜中からのマイクロ秒を UTC に正規化せず INT64 として書く
 //! - フラットなスキーマ。カラムごとに NULL を許容するか (OPTIONAL / REQUIRED) を指定できる
 //!   - VARIANT のカラムだけは、`metadata` と `value` を持つグループとして書く
 //!   - [`schema::Field::with_variant_shredding`] を指定すると、トップレベルのオブジェクトの

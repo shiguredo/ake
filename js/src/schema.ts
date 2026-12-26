@@ -6,12 +6,19 @@
  * `timestamp` は UTC の 1970-01-01T00:00:00 からのマイクロ秒を `bigint` で表す。
  * Parquet では `TIMESTAMP(MICROS, isAdjustedToUTC=true)`、Iceberg では `timestamptz`、
  * SQL では `TIMESTAMPTZ` に対応する。
+ *
+ * `date` は 1970-01-01 からの日数を `number` で表し、Parquet では `DATE`、Iceberg では
+ * `date`、SQL では `DATE` に対応する。`time` は真夜中からのマイクロ秒を `bigint` で表し、
+ * Parquet では `TIME(MICROS, isAdjustedToUTC=false)`、Iceberg では `time`、SQL では
+ * `TIME` に対応する。
  */
 export type ValueType =
   | "boolean"
   | "int32"
   | "int64"
   | "timestamp"
+  | "date"
+  | "time"
   | "float32"
   | "float64"
   | "binary"
@@ -34,7 +41,7 @@ export type Schema = Readonly<Record<string, ColumnType>>;
 /** 値のデータ型に対応する、行の中での値の型 */
 type ValueOf<Type extends ValueType> = Type extends "boolean"
   ? boolean
-  : Type extends "int64" | "timestamp"
+  : Type extends "int64" | "timestamp" | "time"
     ? bigint
     : Type extends "binary"
       ? Uint8Array
@@ -72,15 +79,17 @@ type ValuesOf<Type extends ValueType> = Type extends "boolean"
   ? readonly boolean[]
   : Type extends "int32"
     ? Int32Array
-    : Type extends "int64" | "timestamp"
-      ? BigInt64Array
-      : Type extends "float32"
-        ? Float32Array
-        : Type extends "float64"
-          ? Float64Array
-          : Type extends "binary"
-            ? readonly Uint8Array[]
-            : readonly string[];
+    : Type extends "date"
+      ? Int32Array
+      : Type extends "int64" | "timestamp" | "time"
+        ? BigInt64Array
+        : Type extends "float32"
+          ? Float32Array
+          : Type extends "float64"
+            ? Float64Array
+            : Type extends "binary"
+              ? readonly Uint8Array[]
+              : readonly string[];
 
 /**
  * カラムのデータ型に対応する、バッチの中での値の並びの型
@@ -219,6 +228,8 @@ type ColumnValues =
   | { readonly type: "int32"; readonly values: Int32Array }
   | { readonly type: "int64"; readonly values: BigInt64Array }
   | { readonly type: "timestamp"; readonly values: BigInt64Array }
+  | { readonly type: "date"; readonly values: Int32Array }
+  | { readonly type: "time"; readonly values: BigInt64Array }
   | { readonly type: "float32"; readonly values: Float32Array }
   | { readonly type: "float64"; readonly values: Float64Array }
   | { readonly type: "binary"; readonly values: readonly Uint8Array[] }
@@ -395,6 +406,8 @@ const VALUE_TYPES: ReadonlySet<string> = new Set<ValueType>([
   "int32",
   "int64",
   "timestamp",
+  "date",
+  "time",
   "float32",
   "float64",
   "binary",
@@ -488,7 +501,8 @@ function validate(field: FieldDefinition, value: unknown): Validated {
       }
       return value;
     }
-    case "int32": {
+    case "int32":
+    case "date": {
       if (typeof value !== "number" || !Number.isInteger(value)) {
         throw typeMismatch(field, "an integer number", value);
       }
@@ -500,8 +514,10 @@ function validate(field: FieldDefinition, value: unknown): Validated {
       return value;
     }
     case "int64":
-    case "timestamp": {
-      // timestamp は UTC のマイクロ秒を表す。int64 と同じ 64 bit 符号付き整数の範囲だけを受け付ける
+    case "timestamp":
+    case "time": {
+      // timestamp は UTC のマイクロ秒、time は真夜中からのマイクロ秒を表す。
+      // int64 と同じ 64 bit 符号付き整数の範囲だけを受け付ける
       if (typeof value !== "bigint") {
         throw typeMismatch(field, "bigint", value);
       }
@@ -580,7 +596,8 @@ function columnOf(field: FieldDefinition, values: readonly Validated[]): ColumnD
       }
       return withValidity({ type: "boolean", values: packed }, hasNull ? validity : undefined);
     }
-    case "int32": {
+    case "int32":
+    case "date": {
       const packed = new Int32Array(length);
       for (let index = 0; index < length; index += 1) {
         const value = values[index];
@@ -595,7 +612,10 @@ function columnOf(field: FieldDefinition, values: readonly Validated[]): ColumnD
           }
         }
       }
-      return withValidity({ type: "int32", values: packed }, hasNull ? validity : undefined);
+      return withValidity(
+        { type: field.type === "date" ? "date" : "int32", values: packed },
+        hasNull ? validity : undefined,
+      );
     }
     case "int64": {
       const packed = new BigInt64Array(length);
@@ -614,8 +634,10 @@ function columnOf(field: FieldDefinition, values: readonly Validated[]): ColumnD
       }
       return withValidity({ type: "int64", values: packed }, hasNull ? validity : undefined);
     }
-    case "timestamp": {
-      // timestamp は int64 と同じ 8 バイトの bigint で、エンジンへは TIMESTAMP のカラムとして渡す
+    case "timestamp":
+    case "time": {
+      // timestamp と time は int64 と同じ 8 バイトの bigint で、
+      // エンジンへはそれぞれ TIMESTAMP と TIME のカラムとして渡す
       const packed = new BigInt64Array(length);
       for (let index = 0; index < length; index += 1) {
         const value = values[index];
@@ -630,7 +652,10 @@ function columnOf(field: FieldDefinition, values: readonly Validated[]): ColumnD
           }
         }
       }
-      return withValidity({ type: "timestamp", values: packed }, hasNull ? validity : undefined);
+      return withValidity(
+        { type: field.type === "time" ? "time" : "timestamp", values: packed },
+        hasNull ? validity : undefined,
+      );
     }
     case "float32": {
       const packed = new Float32Array(length);
@@ -858,6 +883,12 @@ function columnFromValues(field: FieldDefinition, values: unknown): ColumnData {
       }
       return { type: "int32", values: new Int32Array(values) };
     }
+    case "date": {
+      if (!(values instanceof Int32Array)) {
+        throw typeMismatch(field, "Int32Array", values);
+      }
+      return { type: "date", values: new Int32Array(values) };
+    }
     case "int64": {
       if (!(values instanceof BigInt64Array)) {
         throw typeMismatch(field, "BigInt64Array", values);
@@ -869,6 +900,12 @@ function columnFromValues(field: FieldDefinition, values: unknown): ColumnData {
         throw typeMismatch(field, "BigInt64Array", values);
       }
       return { type: "timestamp", values: new BigInt64Array(values) };
+    }
+    case "time": {
+      if (!(values instanceof BigInt64Array)) {
+        throw typeMismatch(field, "BigInt64Array", values);
+      }
+      return { type: "time", values: new BigInt64Array(values) };
     }
     case "float32": {
       if (!(values instanceof Float32Array)) {

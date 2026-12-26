@@ -16,6 +16,7 @@ pub fn format_expr(expr: &Expr, schema: &TableSchema) -> String {
     match expr {
         Expr::Column { name, .. } => resolved_column_name(schema, &name.value).to_string(),
         Expr::Literal { literal, .. } => format_literal(literal),
+        Expr::CurrentTime { kind, .. } => format!("{}()", kind.expression_name()),
         Expr::Unary { op, expr, .. } => match op {
             UnaryOp::Not => format!("(NOT {})", format_expr(expr, schema)),
             UnaryOp::Neg => format!("(-{})", format_expr(expr, schema)),
@@ -308,6 +309,8 @@ fn format_literal(literal: &Literal) -> String {
         Literal::Time(value) => {
             format!("CAST('{}' AS TIME)", crate::time::format_time(*value))
         }
+        // DuckDB は文字列から作った INTERVAL リテラルの出力カラム名を CAST(...) の形にする。
+        Literal::Interval(value) => format!("CAST('{value}' AS INTERVAL)"),
     }
 }
 

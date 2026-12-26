@@ -164,6 +164,8 @@ export const ICEBERG_VALUE_TYPES: ReadonlyMap<string, ResolvedIcebergField["type
   ["binary", "binary"],
   ["string", "string"],
   ["timestamptz", "timestamp"],
+  ["date", "date"],
+  ["time", "time"],
   ["variant", "variant"],
 ]);
 

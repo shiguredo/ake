@@ -1,6 +1,7 @@
 //! 集計の実行。
 
 use alloc::boxed::Box;
+use alloc::format;
 use alloc::vec::Vec;
 use core::cell::Cell;
 use core::cmp::Ordering;
@@ -10,6 +11,7 @@ use hashbrown::{HashMap, HashSet};
 use crate::aggregate::AggregateFunction;
 use crate::batch::Batch;
 use crate::exec_error::{ExecError, ExecErrorKind};
+use crate::interval::Interval;
 use crate::plan::{AggregateCall, BoundExpr, LogicalPlan};
 use crate::types::Type;
 use crate::value::Value;
@@ -163,7 +165,8 @@ pub(super) fn aggregate_state(call: &AggregateCall) -> Result<AggregateState, Ex
             | Some(Type::Timestamp)
             | Some(Type::Timestamptz)
             | Some(Type::Date)
-            | Some(Type::Time) => Err(ExecError::new(
+            | Some(Type::Time)
+            | Some(Type::Interval) => Err(ExecError::new(
                 ExecErrorKind::Unsupported,
                 "unsupported sum argument",
             )),
@@ -191,6 +194,10 @@ pub(super) fn aggregate_state(call: &AggregateCall) -> Result<AggregateState, Ex
             | Some(Type::Decimal { .. })
             | Some(Type::Null)
             | None => Ok(AggregateState::AvgFloat { sum: 0.0, count: 0 }),
+            Some(Type::Interval) => Ok(AggregateState::AvgInterval {
+                sum: Interval::new(0, 0, 0),
+                count: 0,
+            }),
             Some(Type::Boolean)
             | Some(Type::Varchar)
             | Some(Type::Binary)
@@ -294,6 +301,13 @@ pub(super) enum AggregateState {
     AvgFloat {
         /// 合計。
         sum: f64,
+        /// 件数。
+        count: i64,
+    },
+    /// INTERVAL の avg。
+    AvgInterval {
+        /// フィールドごとの合計。
+        sum: Interval,
         /// 件数。
         count: i64,
     },
@@ -423,6 +437,21 @@ impl AggregateState {
                     .checked_add(1)
                     .ok_or_else(|| ExecError::new(ExecErrorKind::Overflow, "avg count overflow"))?;
             }
+            Self::AvgInterval { sum, count }
+                if let Some(value) = values.first()
+                    && !value.is_null() =>
+            {
+                let Value::Interval(value) = value else {
+                    return Err(ExecError::new(
+                        ExecErrorKind::Type,
+                        format!("interval required for avg: actual={}", value.data_type()),
+                    ));
+                };
+                *sum = sum.add(*value).map_err(aggregate_time_error)?;
+                *count = count
+                    .checked_add(1)
+                    .ok_or_else(|| ExecError::new(ExecErrorKind::Overflow, "avg count overflow"))?;
+            }
             Self::Distinct { inner, seen } => {
                 if values.is_empty() {
                     inner.update(values)?;
@@ -477,7 +506,56 @@ impl AggregateState {
                     Value::Float64(*sum / *count as f64)
                 }
             }
+            Self::AvgInterval { sum, count } => {
+                if *count == 0 {
+                    Value::Null
+                } else {
+                    Value::Interval(interval_average(*sum, *count))
+                }
+            }
             Self::Distinct { inner, .. } => inner.result(),
+        }
+    }
+}
+
+/// INTERVAL の平均を DuckDB 2.0.1 の手順で計算する。
+///
+/// 月の余りを 30 日として日へ配分し、日の余りをマイクロ秒へ配分する。マイクロ秒の
+/// 余りは件数で割らずにそのまま足す。これは DuckDB の
+/// `IntervalAverageOperation::Finalize` と同じ計算である。
+fn interval_average(sum: Interval, count: i64) -> Interval {
+    let count = i128::from(count);
+    let months = i128::from(sum.months()) / count;
+    let mut months_remainder = i128::from(sum.months()) % count;
+    let days_base = i128::from(sum.days()) / count;
+    let mut days_remainder = i128::from(sum.days()) % count;
+    let micros_base = i128::from(sum.micros()) / count;
+    let mut micros_remainder = i128::from(sum.micros()) % count;
+
+    months_remainder *= 30;
+    let days = days_base + months_remainder / count;
+    days_remainder += months_remainder % count;
+
+    let shifted_days = days_remainder * MICROS_PER_DAY;
+    micros_remainder += shifted_days / count;
+    let micros = micros_base + micros_remainder;
+
+    // DuckDB は結果をそれぞれのフィールドの幅へ代入する。極端な件数では
+    // 桁あふれするが、通常の範囲ではここで切り捨てが起きない。
+    Interval::new(months as i32, days as i32, micros as i64)
+}
+
+/// 1 日のマイクロ秒数。
+const MICROS_PER_DAY: i128 = 86_400_000_000;
+
+/// 集計中の時間計算のエラーを実行エラーへ変換する。
+fn aggregate_time_error(error: crate::time::TimeError) -> ExecError {
+    match error {
+        crate::time::TimeError::OutOfRange => {
+            ExecError::new(ExecErrorKind::Overflow, "interval aggregate overflow")
+        }
+        crate::time::TimeError::InvalidFormat | crate::time::TimeError::InvalidDate => {
+            ExecError::new(ExecErrorKind::Type, "invalid time value in aggregate")
         }
     }
 }

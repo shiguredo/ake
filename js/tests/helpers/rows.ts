@@ -34,6 +34,8 @@ const VALUE_TYPES: readonly ValueType[] = [
   "int32",
   "int64",
   "timestamp",
+  "date",
+  "time",
   "float32",
   "float64",
   "binary",
@@ -104,6 +106,12 @@ function valueArbitrary(type: ValueType, asciiOnly: boolean): fc.Arbitrary<Value
     }
     case "int64":
     case "timestamp": {
+      return fc.bigInt({ min: -(2n ** 63n), max: 2n ** 63n - 1n });
+    }
+    case "date": {
+      return fc.integer({ min: -2_147_483_648, max: 2_147_483_647 });
+    }
+    case "time": {
       return fc.bigInt({ min: -(2n ** 63n), max: 2n ** 63n - 1n });
     }
     case "float32": {
@@ -218,8 +226,14 @@ function typedArrayOf(
     case "int32": {
       return Int32Array.from(numbers);
     }
+    case "date": {
+      return Int32Array.from(numbers);
+    }
     case "int64":
     case "timestamp": {
+      return BigInt64Array.from(values.filter((value) => typeof value === "bigint"));
+    }
+    case "time": {
       return BigInt64Array.from(values.filter((value) => typeof value === "bigint"));
     }
     case "float32": {
@@ -285,8 +299,14 @@ export function cellsOf(column: ColumnData): Cell[] {
     case "float64": {
       return Array.from(column.values, (value, index) => (valid(index) ? value : undefined));
     }
+    case "date": {
+      return Array.from(column.values, (value, index) => (valid(index) ? value : undefined));
+    }
     case "int64":
     case "timestamp": {
+      return Array.from(column.values, (value, index) => (valid(index) ? value : undefined));
+    }
+    case "time": {
       return Array.from(column.values, (value, index) => (valid(index) ? value : undefined));
     }
     case "binary": {

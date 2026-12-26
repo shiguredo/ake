@@ -135,6 +135,11 @@ function displayCell(column: QueryColumn, row: number): string {
       // 真夜中からのマイクロ秒をそのまま表示する
       return String(required(column.values[row], column.name, row));
     }
+    case "interval": {
+      const values = stringArrayOf(column);
+      // INTERVAL は DuckDB の文字列表記で返る
+      return required(values[row], column.name, row);
+    }
     case "int128": {
       const values = bigIntArrayOf(column);
       return String(required(values[row], column.name, row));

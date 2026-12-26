@@ -131,7 +131,7 @@ fn collect_expr_table_names(
             collect_expr_table_names(expr, cte_names, names, seen);
             collect_select_table_names(select, cte_names, names, seen);
         }
-        Expr::Column { .. } | Expr::Literal { .. } => {}
+        Expr::Column { .. } | Expr::Literal { .. } | Expr::CurrentTime { .. } => {}
         Expr::Unary { expr, .. } | Expr::Parenthesized { expr, .. } => {
             collect_expr_table_names(expr, cte_names, names, seen);
         }
@@ -308,7 +308,7 @@ fn table_factor_contains_subquery(factor: &TableFactor) -> bool {
 fn expr_contains_subquery(expr: &Expr) -> bool {
     match expr {
         Expr::Subquery { .. } | Expr::InSubquery { .. } | Expr::Exists { .. } => true,
-        Expr::Column { .. } | Expr::Literal { .. } => false,
+        Expr::Column { .. } | Expr::Literal { .. } | Expr::CurrentTime { .. } => false,
         Expr::Unary { expr, .. } | Expr::Parenthesized { expr, .. } => expr_contains_subquery(expr),
         Expr::Binary { left, right, .. } => {
             expr_contains_subquery(left) || expr_contains_subquery(right)
@@ -425,9 +425,38 @@ fn parse_request(input: JsonValue<'_, '_>) -> Result<Scanner, String> {
     let data_files = parse_data_files(member(input, "dataFiles")?)?;
     let delete_files = parse_delete_files(member(input, "deleteFiles")?)?;
     let limits = parse_limits(member(input, "limits")?)?;
+    let now_micros = parse_now_micros(input)?;
     let statement = parse(&sql).map_err(text_error)?;
-    let plan = ake_sql::binder::bind(&schema.table_schema(), &statement).map_err(text_error)?;
+    let plan = ake_sql::binder::bind_with_now(&schema.table_schema(), &statement, now_micros)
+        .map_err(text_error)?;
     Scanner::new(&schema, &plan, data_files, delete_files, limits).map_err(text_error)
+}
+
+/// リクエストの `nowMs` を UTC のマイクロ秒へ変換する。
+///
+/// `nowMs` はエポックからのミリ秒で、省略できる。省略した場合は `None` を返し、
+/// 現在時刻を使う SQL は束縛エラーになる。小数部はマイクロ秒へ丸める。
+fn parse_now_micros(input: JsonValue<'_, '_>) -> Result<Option<i64>, String> {
+    let Some(value) = optional(input, "nowMs")? else {
+        return Ok(None);
+    };
+    let now_ms: f64 = value.try_into().map_err(text_error)?;
+    if !now_ms.is_finite() {
+        return Err(format!(
+            "invalid nowMs: expected a finite number, actual={now_ms}"
+        ));
+    }
+    let micros = (now_ms * 1000.0).round();
+    // i64::MAX を f64 にすると 2^63 になるため、上限は 2^63 と厳密に比べる。
+    if !micros.is_finite()
+        || micros < -9_223_372_036_854_775_808.0
+        || micros >= 9_223_372_036_854_775_808.0
+    {
+        return Err(format!(
+            "invalid nowMs: converted value is out of range, actual={now_ms}"
+        ));
+    }
+    Ok(Some(micros as i64))
 }
 
 /// スキーマの JSON を読む。
@@ -455,6 +484,9 @@ fn parse_schema(input: JsonValue<'_, '_>) -> Result<ScanSchema, String> {
             // ストレージと Iceberg の timestamp カラムは UTC の instant である。
             // SQL では naive な TIMESTAMP と区別するため、TIMESTAMPTZ として扱う。
             "timestamp" | "timestamptz" => Type::Timestamptz,
+            // 保存層の DATE と TIME は、そのまま SQL の DATE と TIME として読む。
+            "date" => Type::Date,
+            "time" => Type::Time,
             _ => {
                 return Err(format!(
                     "unsupported SQL column type: column={name}, type={kind}"
@@ -656,9 +688,13 @@ impl SqlQuery {
     ///   "schema": {"table": "events", "columns": [...]},
     ///   "dataFiles": [...],
     ///   "deleteFiles": [...],
+    ///   "nowMs": 1717245296789.123,
     ///   "limits": {"maxRows": 1000000, "maxBytes": 268435456, "maxPageBytes": 16777216}
     /// }
     /// ```
+    ///
+    /// `nowMs` は省略できる。指定しない場合、`current_timestamp` や `now()` を
+    /// 使うクエリは束縛エラーになる。
     #[wasm_bindgen(constructor)]
     pub fn new(request: &str) -> Result<SqlQuery, JsError> {
         let json = RawJson::parse(request).map_err(js_error)?;
@@ -776,6 +812,7 @@ struct MultiTableRequest {
 fn parse_multi_request(input: JsonValue<'_, '_>) -> Result<MultiTableRequest, String> {
     let sql: String = get(input, "sql")?;
     let limits = parse_limits(member(input, "limits")?)?;
+    let now_micros = parse_now_micros(input)?;
     let mut tables = Vec::new();
     for entry in member(input, "tables")?.to_array().map_err(text_error)? {
         let schema = parse_schema(entry)?;
@@ -792,7 +829,8 @@ fn parse_multi_request(input: JsonValue<'_, '_>) -> Result<MultiTableRequest, St
         .iter()
         .map(|table| table.schema.table_schema())
         .collect();
-    let plan = ake_sql::binder::bind_catalog(&catalog, &statement).map_err(text_error)?;
+    let plan = ake_sql::binder::bind_catalog_with_now(&catalog, &statement, now_micros)
+        .map_err(text_error)?;
     let optimized = ake_sql::optimize::optimize_plan(&plan);
     let projections = optimized.table_projections;
     let predicates = optimized.table_predicates;
@@ -1059,6 +1097,7 @@ impl SqlResult {
             Type::Timestamptz => "timestamptz",
             Type::Date => "date",
             Type::Time => "time",
+            Type::Interval => "interval",
             Type::Null => "null",
         };
         Ok(String::from(name))
@@ -1196,6 +1235,24 @@ impl SqlResult {
         Ok(output)
     }
 
+    /// 時間間隔のカラムを取り出す。
+    ///
+    /// 値は DuckDB の INTERVAL 表記の文字列である。NULL の行には空文字列を入れ、
+    /// [`SqlResult::take_column_validity`] の有効フラグで区別する。
+    #[wasm_bindgen(js_name = takeColumnInterval)]
+    pub fn take_column_interval(&mut self, index: usize) -> Result<Vec<String>, JsError> {
+        let values = self.take_values(index, Type::Interval)?;
+        let mut output = Vec::with_capacity(values.len());
+        for value in values {
+            match value {
+                Value::Interval(value) => output.push(value.to_string()),
+                Value::Null => output.push(String::new()),
+                other => return Err(unexpected_value(&other)),
+            }
+        }
+        Ok(output)
+    }
+
     /// 128 bit 整数のカラムを取り出す。
     ///
     /// JavaScript の BigInt へ変換できるよう、10 進の文字列で返す。
@@ -1314,11 +1371,15 @@ mod tests {
     use std::vec;
     use std::vec::Vec;
 
+    use ake_sql::interval::Interval;
     use ake_sql::types::Type;
     use ake_sql::value::Value;
     use nojson::RawJson;
 
-    use super::{SqlResult, SqlResultColumn, parse_schema, query_has_subquery, query_table_names};
+    use super::{
+        SqlResult, SqlResultColumn, parse_now_micros, parse_schema, query_has_subquery,
+        query_table_names,
+    };
 
     fn table_names(sql: &str) -> Vec<String> {
         match query_table_names(sql) {
@@ -1454,6 +1515,26 @@ mod tests {
     }
 
     #[test]
+    fn schema_maps_date_and_time_to_sql_types() {
+        // 保存層の DATE と TIME を SQL でも同じ型として読む
+        let json = RawJson::parse(
+            r#"{"table":"events","columns":[{"name":"day","type":"date","nullable":true,"fieldId":1},{"name":"clock","type":"time","nullable":true,"fieldId":2}]}"#,
+        )
+        .expect("スキーマの JSON を解析できる");
+        let schema = parse_schema(json.value()).expect("date と time のスキーマを受け付ける");
+        assert_eq!(
+            schema.columns[0].data_type,
+            Type::Date,
+            "date は DATE に写す"
+        );
+        assert_eq!(
+            schema.columns[1].data_type,
+            Type::Time,
+            "time は TIME に写す"
+        );
+    }
+
+    #[test]
     fn date_and_time_columns_report_types_and_values() {
         // DATE は 1970-01-01 からの日数、TIME は真夜中からのマイクロ秒で取り出す。
         // NULL の行は 0 にし、有効フラグで区別する
@@ -1496,5 +1577,69 @@ mod tests {
             vec![45_296_789_123, 0],
             "time のマイクロ秒を返す"
         );
+    }
+
+    #[test]
+    fn interval_columns_report_type_and_string_values() {
+        // INTERVAL は DuckDB の表記の文字列として取り出す。NULL の行は空文字列にする
+        let mut result = SqlResult {
+            row_count: 2,
+            columns: vec![SqlResultColumn {
+                name: String::from("delta"),
+                data_type: Type::Interval,
+                values: vec![Value::Interval(Interval::new(1, 2, 3)), Value::Null],
+                validity: Some(vec![1, 0]),
+                binary_lengths: None,
+            }],
+        };
+        assert_eq!(
+            result.column_type(0).expect("interval の型名を取り出せる"),
+            String::from("interval"),
+            "INTERVAL は interval と報告する"
+        );
+        assert_eq!(
+            result
+                .take_column_interval(0)
+                .expect("interval の値を取り出せる"),
+            vec![
+                String::from("1 month 2 days 00:00:00.000003"),
+                String::new()
+            ],
+            "INTERVAL の表記を返し、NULL の行は空文字列にする"
+        );
+    }
+
+    #[test]
+    fn request_now_ms_is_optional_and_rounds_to_microseconds() {
+        let json = RawJson::parse("{}").expect("空の JSON を解析できる");
+        assert_eq!(
+            parse_now_micros(json.value()),
+            Ok(None),
+            "nowMs がなければ現在時刻は注入しない"
+        );
+        let json = RawJson::parse(r#"{"nowMs":1717245296789.123}"#)
+            .expect("nowMs を含む JSON を解析できる");
+        assert_eq!(
+            parse_now_micros(json.value()),
+            Ok(Some(1_717_245_296_789_123)),
+            "nowMs をマイクロ秒へ丸める"
+        );
+        let json = RawJson::parse(r#"{"nowMs":null}"#).expect("null の JSON を解析できる");
+        assert_eq!(
+            parse_now_micros(json.value()),
+            Ok(None),
+            "nowMs が null なら注入しない"
+        );
+        for source in [
+            r#"{"nowMs":"1717245296789"}"#,
+            r#"{"nowMs":-1e300}"#,
+            r#"{"nowMs":1e300}"#,
+        ] {
+            let json = RawJson::parse(source).expect("JSON を解析できる");
+            assert!(
+                parse_now_micros(json.value()).is_err(),
+                "不正な nowMs を拒否する: {source}"
+            );
+        }
     }
 }

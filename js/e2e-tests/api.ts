@@ -198,6 +198,12 @@ export interface AkeTestApi {
     useBatch: boolean,
   ) => Promise<void>;
   /**
+   * DATE と TIME のカラムを持つテーブルに、固定の 2 行を追加する
+   *
+   * テーブルがまだなければ作り、作成に失敗した場合はリジェクトする。
+   */
+  readonly appendDateTimeRows: (table: string) => Promise<void>;
+  /**
    * NULL を許容するカラムを持つテーブルに、行番号から決まる値を持つ行を追加する
    *
    * 引数の意味は appendSampleRows と同じである。

@@ -59,9 +59,11 @@ result.columns[2];
 - `WHERE`、`GROUP BY`、`HAVING`、`QUALIFY`、`ORDER BY`、`LIMIT`、`OFFSET`、`DISTINCT`、`DISTINCT ON (式, ...)`
 - `GROUP BY ALL`、`ORDER BY ALL`、簡易 `UNPIVOT` 文
 - 集計関数: `count`、`sum`、`min`、`max`、`avg`、`mean`、`arg_max` (`argmax`、`max_by`)、`arg_min` (`argmin`、`min_by`)、`DISTINCT`、`FILTER (WHERE ...)`
-- スカラー関数: `COALESCE`、`CAST` / `TRY_CAST`、`lower` (`lcase`)、`upper` (`ucase`)、`length` (`char_length`、`character_length`、`len`)、`split_part`、`json_extract` (`json_extract_path`)、`json_extract_string` (`json_extract_path_text`)、`regexp_matches`、`regexp_full_match`、`regexp_extract`、`epoch_ms`、`to_timestamp`、`make_timestamp`、`make_date`、`make_time`、`last_day`、`date_trunc`、`date_part` (`datepart`)、`date_diff` (`datediff`、`date_sub`、`datesub`)、`strftime`、`strptime`、`try_strptime`
-- `TIMESTAMP` / `TIMESTAMPTZ` / `DATE` / `TIME` の型、型リテラル、比較、キャスト、時間型の並び替え・グループ化・集計
-- `TIMESTAMP` / `TIMESTAMPTZ` の `EXTRACT(part FROM ts)`、成分関数 (`year`、`month`、`day`、`hour`、`minute`、`second`、`dayofweek`、`yearweek`、`dayname` など)
+- スカラー関数: `COALESCE`、`CAST` / `TRY_CAST`、`lower` (`lcase`)、`upper` (`ucase`)、`length` (`char_length`、`character_length`、`len`)、`split_part`、`json_extract` (`json_extract_path`)、`json_extract_string` (`json_extract_path_text`)、`regexp_matches`、`regexp_full_match`、`regexp_extract`、`epoch_ms`、`to_timestamp`、`make_timestamp`、`make_date`、`make_time`、`last_day`、`date_trunc`、`date_part` (`datepart`)、`date_diff` (`datediff`、`date_sub`、`datesub`)、`strftime`、`strptime`、`try_strptime`、`timezone`、`time_bucket`、`now`、`transaction_timestamp`、`get_current_timestamp`、`current_date`、`today`、`current_localtimestamp`、`current_localtime`
+- `TIMESTAMP` / `TIMESTAMPTZ` / `DATE` / `TIME` / `INTERVAL` の型、型リテラル、比較、キャスト、時間型の並び替え・グループ化・集計
+- 裸の `current_timestamp` / `current_date` / `localtimestamp` / `localtime`
+- `DATE` / `TIME` / `TIMESTAMP` / `TIMESTAMPTZ` / `INTERVAL` の `date_part` / `EXTRACT` と、`TIMESTAMP` / `TIMESTAMPTZ` の成分関数 (`year`、`month`、`day`、`hour`、`minute`、`second`、`dayofweek`、`yearweek`、`dayname` など)
+- 時間型の算術演算、`INTERVAL` の加減算と乗除算と平均、現在時刻、`AT TIME ZONE`、IANA タイムゾーン名
 - 式: 算術演算、比較、`AND` / `OR` / `NOT`、`IS NULL` / `IS NOT NULL`、`IN`、`BETWEEN`、`CASE`、`LIKE` / `ILIKE`、`||`、`->` / `->>`、`~` / `!~` / `~*` / `!~*`、括弧
 - `ORDER BY` の `ASC` / `DESC`、`NULLS FIRST` / `NULLS LAST`
 - `LIMIT` と `OFFSET` はどちらの順でも書ける
@@ -77,11 +79,11 @@ result.columns[2];
 - 名前付きウィンドウ、ウィンドウ関数の `FILTER` と `DISTINCT`
 - `USING`、`NATURAL JOIN`、`ASOF JOIN`、`SEMI JOIN`、`ANTI JOIN`
 - 集合演算のオペランドを括弧で囲む構文、集合演算の `ORDER BY` の式
-- 上記のスカラー関数以外 (`time_bucket`、`regexp_replace`、`regexp_extract_all` など) と、`iceberg_scan` などのテーブル関数
+- 上記のスカラー関数以外 (`regexp_replace`、`regexp_extract_all` など) と、`iceberg_scan` などのテーブル関数
 - `IS TRUE` / `IS FALSE` / `IS UNKNOWN`、`IS DISTINCT FROM`、`ISNULL` / `NOTNULL`
-- 配列型 (`LIST`) と配列リテラル、`STRUCT` 型、`UNNEST`、`INTERVAL` の型とリテラル、`TIMESTAMP(p)` の精度指定
+- 配列型 (`LIST`) と配列リテラル、`STRUCT` 型、`UNNEST`、`TIMESTAMP(p)` の精度指定
 - 書き込み (`INSERT`、`UPDATE`、`DELETE`、`CREATE`)
-- JSON テーブル、JSON 型のカラム、VARIANT 型のカラム、Iceberg の `timestamp` (タイムゾーンなし) のカラム、`DATE` / `TIME` の保存層のカラム、Ake が書く形式以外の Parquet
+- JSON テーブル、JSON 型のカラム、VARIANT 型のカラム、Iceberg の `timestamp` (タイムゾーンなし) のカラム、Ake が書く形式以外の Parquet
 - 過去のスナップショットの指定。読むのは現在のスナップショットだけ
 - 結果のストリーミング。`QueryResult` はすべての行をメモリに載せる
 - 複数テーブルのクエリでのスキャンのストリーミング。スキャン層がすべての入力バッチをメモリに載せる
@@ -89,8 +91,9 @@ result.columns[2];
 - `FROM` のない `SELECT`、`VALUES`、`TABLE`、空の選択リスト、複数の文
 - 集計関数の中の `ORDER BY`、`WITHIN GROUP`
 - `UNPIVOT` のテーブル節 (`FROM t UNPIVOT (...)`)、`INCLUDE NULLS`、`COLUMNS(*)`、`ON` の式と `(a, b) AS 名前` のグループ化、複数の `VALUE` カラム、`WITH` を伴う `UNPIVOT`、サブクエリの中の `UNPIVOT`
-- 時間型の算術演算と `INTERVAL`、`current_timestamp` / `now()`、`AT TIME ZONE`、IANA タイムゾーン名、`infinity` / `-infinity`、2 引数の `timezone`
-- `date_part` の配列指定 (`date_part(['year', ...], ts)` の STRUCT を返す形) と、`DATE` / `TIME` / `INTERVAL` に対する `date_part` / `EXTRACT`
+- `current_time` / `get_current_time` (`TIME WITH TIME ZONE`)、`infinity` / `-infinity`
+- `DATE` / `TIME` / `INTERVAL` に対する `date_trunc`、`epoch_ms`、`date_diff`、`date_sub`、`strftime`、成分関数
+- `date_part` の配列指定 (`date_part(['year', ...], ts)` の STRUCT を返す形)
 - `PIVOT` とその他の DuckDB 構文
 
 ## テーブルの指定
@@ -173,7 +176,7 @@ ORDER BY id
 
 `COALESCE` は引数を先頭から評価し、最初の NULL でない値を返す。すべて NULL の場合は NULL を返す。結果の型は引数の共通型に揃える。
 
-`CAST` は Ake の型の間で明示的に変換する。変換先には `BOOLEAN`、`INTEGER` (`INT`)、`BIGINT`、`HUGEINT`、`FLOAT`、`DOUBLE`、`VARCHAR` とその別名、`TIMESTAMP`、`TIMESTAMPTZ`、`TIMESTAMP WITH TIME ZONE`、`TIMESTAMP WITHOUT TIME ZONE`、`DATE`、`TIME` を指定できる。`TINYINT`、`SMALLINT`、`DECIMAL`、長さを指定する型、`TIMESTAMP(p)`、`TIME(p)` は未対応である。整数と真偽値から文字列、文字列から数値と真偽値、整数の拡大と縮小、真偽値と整数の相互変換、真偽値から浮動小数点、浮動小数点と整数の相互変換、DECIMAL から整数と浮動小数点への変換、文字列と時間型の相互変換、`TIMESTAMP` と `TIMESTAMPTZ`、`DATE` と `TIMESTAMP` / `TIMESTAMPTZ` の相互変換、`TIMESTAMP` から `TIME` への変換を扱う。浮動小数点から整数への変換は偶数への丸め (half-to-even) で、DECIMAL から整数への変換は 0 から遠い方へ丸める。変換できない文字列や範囲を超える値は実行時エラーになる。`TRY_CAST` は `CAST` と同じ変換を扱い、変換できない文字列や範囲を超える値ではエラーにせず NULL を返す。未対応の型変換は `CAST` と同じく束縛時にエラーになる。浮動小数点と DECIMAL から文字列への変換、バイト列の変換は未対応である。時間型の変換規則は「時間型と時間関数」を参照する。
+`CAST` は Ake の型の間で明示的に変換する。変換先には `BOOLEAN`、`INTEGER` (`INT`)、`BIGINT`、`HUGEINT`、`FLOAT`、`DOUBLE`、`VARCHAR` とその別名、`TIMESTAMP`、`TIMESTAMPTZ`、`TIMESTAMP WITH TIME ZONE`、`TIMESTAMP WITHOUT TIME ZONE`、`DATE`、`TIME`、`INTERVAL` を指定できる。`TINYINT`、`SMALLINT`、`DECIMAL`、長さを指定する型、`TIMESTAMP(p)`、`TIME(p)` は未対応である。整数と真偽値から文字列、文字列から数値と真偽値、整数の拡大と縮小、真偽値と整数の相互変換、真偽値から浮動小数点、浮動小数点と整数の相互変換、DECIMAL から整数と浮動小数点への変換、文字列と時間型および `INTERVAL` の相互変換、`TIMESTAMP` と `TIMESTAMPTZ`、`DATE` と `TIMESTAMP` / `TIMESTAMPTZ` の相互変換、`TIMESTAMP` から `TIME` への変換を扱う。`INTERVAL` と数値や日付型の相互変換はできない。浮動小数点から整数への変換は偶数への丸め (half-to-even) で、DECIMAL から整数への変換は 0 から遠い方へ丸める。変換できない文字列や範囲を超える値は実行時エラーになる。`TRY_CAST` は `CAST` と同じ変換を扱い、変換できない文字列や範囲を超える値ではエラーにせず NULL を返す。未対応の型変換は `CAST` と同じく束縛時にエラーになる。浮動小数点と DECIMAL から文字列への変換、バイト列の変換は未対応である。時間型の変換規則は「時間型と時間関数」を参照する。
 
 `LIKE` と `ILIKE` は `%` (任意の長さの文字列) と `_` (任意の 1 文字) を使ったパターン一致を扱う。`LIKE` は大文字小文字を区別し、`ILIKE` は区別しない。`NOT LIKE` と `NOT ILIKE` も扱う。`ESCAPE`、`GLOB`、`SIMILAR TO`、`REGEXP`、`RLIKE` は未対応である。正規表現のマッチには `~`、`!~`、`~*`、`!~*` を使う。左右の値は文字列でなければならない。パターンが NULL の場合は NULL を返す。
 
@@ -219,31 +222,111 @@ ORDER BY id
 
 `TIMESTAMP` はタイムゾーンを持たない日時、`TIMESTAMPTZ` (`TIMESTAMP WITH TIME ZONE`) は UTC の瞬間を表す。どちらも 1970-01-01 00:00:00 からのマイクロ秒を 64 bit 符号付き整数で持つ。暦はプロレプティック・グレゴリオ暦で、閏秒は扱わない。1 日は常に 86400 秒である。
 
-`DATE` は 1970-01-01 からの日数を 32 bit 符号付き整数、`TIME` は真夜中からのマイクロ秒を 64 bit 符号付き整数で持つ。`DATE` は DuckDB と同じく `-2147483646` から `2147483646` までの日数を扱う。`TIME` は `24:00:00` まで表せる。どちらも SQL の計算結果の型として使い、Iceberg や Parquet の `DATE` / `TIME` カラムはまだ読めない。
+`DATE` は 1970-01-01 からの日数を 32 bit 符号付き整数、`TIME` は真夜中からのマイクロ秒を 64 bit 符号付き整数で持つ。`DATE` は DuckDB と同じく `-2147483646` から `2147483646` までの日数を扱う。`TIME` は `24:00:00` まで表せる。
 
-Ake の SQL はタイムゾーンを UTC に固定する。DuckDB はセッションのタイムゾーンに依存するため、DuckDB と結果を比べるときは `SET TimeZone='UTC'` を指定する。
+`INTERVAL` は暦月 (`months`、32 bit)、暦日 (`days`、32 bit)、マイクロ秒 (`micros`、64 bit) を別々に持つ。加算と減算では正規化せず、フィールドごとに計算する。比較、`ORDER BY`、`GROUP BY`、`DISTINCT`、`min`、`max`、`arg_max`、`arg_min` では、1 か月を 30 日、1 日を 24 時間として正規化した値を使う。たとえば `INTERVAL '1 month' = INTERVAL '30 days'` は true、`INTERVAL '1 day' = INTERVAL '24 hours'` も true になる。
+
+Ake の SQL のセッションタイムゾーンは UTC に固定で、変更できない。DuckDB はセッションのタイムゾーンに依存するため、DuckDB と結果を比べるときは `SET TimeZone='UTC'` を指定する。`AT TIME ZONE` と 3 引数 `time_bucket` は引数で指定した IANA タイムゾーン名を使うが、それ以外の時間型の計算と表示は UTC で行う。
 
 Iceberg の `timestamptz` と Parquet の `TIMESTAMP(MICROS, isAdjustedToUTC=true)` は SQL の `TIMESTAMPTZ` として読む。JS のスキーマ型 `timestamp` はこの形で、`Store.openTable()` で作った `timestamp` カラムは SQL では `TIMESTAMPTZ` になる。Iceberg の `timestamp` (タイムゾーンなし) と Parquet の `isAdjustedToUTC=false` のタイムスタンプは未対応である。SQL の `TIMESTAMP` は、リテラルや計算結果の型として使う。
 
+Iceberg と Parquet の `date` と `time` のカラムは SQL の `DATE` と `TIME` として読む。JS のスキーマ型 `date` は 1970-01-01 からの日数を `number`、`time` は真夜中からのマイクロ秒を `bigint` で表す。Parquet では `DATE` を `INT32` の DATE、`TIME` を `INT64` の TIME(MICROS) として保存する。Iceberg の `date` と `time` については [API リファレンス](API.md) を参照する。
+
 ### リテラルとキャスト
 
-`TIMESTAMP '...'`、`TIMESTAMPTZ '...'`、`TIMESTAMP WITH TIME ZONE '...'`、`TIMESTAMP WITHOUT TIME ZONE '...'`、`DATE '...'`、`TIME '...'` を書ける。`TIMESTAMPTZ` と `TIMESTAMP WITH TIME ZONE` は同じ型である。
+`TIMESTAMP '...'`、`TIMESTAMPTZ '...'`、`TIMESTAMP WITH TIME ZONE '...'`、`TIMESTAMP WITHOUT TIME ZONE '...'`、`DATE '...'`、`TIME '...'`、`INTERVAL '...'` を書ける。`TIMESTAMPTZ` と `TIMESTAMP WITH TIME ZONE` は同じ型である。
 
 日時は `YYYY-MM-DD` と、続けて `HH:MM[:SS[.ffffff]]` を書く。日付と時刻の区切りは空白または `T` で、空白は連続していてもよい。年は 1〜7 桁、月と日と時と分と秒は 1〜2 桁を受け付ける。秒の小数部は 7 桁目以降を切り捨て、小数部が空でも 0 として扱う。`24:00:00` は翌日の `00:00:00` になる。閏秒 (`:60`) は拒否する。日付の後に `(BC)` を付けると紀元前になり、`(BC)` は大文字小文字を区別しない。年 0 は `0000` で書け、負の年は `-1-01-01` のようにも書ける。
 
-タイムゾーンのオフセットは `Z` または `±HH[:MM[:SS]]` で、時だけの `±HH` とコロンなしの `±HHMM` も受け付ける。各成分は 2 桁で、0〜99 を受け付け、60 分や 60 秒は繰り上げる。`TIMESTAMP` はオフセットを無視し、`TIMESTAMPTZ` はオフセットを引いて UTC に正規化する。オフセットを省略した場合は UTC として扱う。タイムゾーン名 (IANA 名や `UTC` など) は未対応である。
+タイムゾーンのオフセットは `Z` または `±HH[:MM[:SS]]` で、時だけの `±HH` とコロンなしの `±HHMM` も受け付ける。各成分は 2 桁で、0〜99 を受け付け、60 分や 60 秒は繰り上げる。`TIMESTAMP` はオフセットを無視し、`TIMESTAMPTZ` はオフセットを引いて UTC に正規化する。オフセットを省略した場合は UTC として扱う。型リテラルの文字列には IANA のタイムゾーン名を書けない。`AT TIME ZONE` と `timezone` 関数で IANA 名を指定する。
 
 `DATE` は `YYYY-MM-DD` と、続けて時刻とそのオフセットを書いてもよく、日付部分だけを使う。時刻が `24:00:00` でも日付は翌日へ進まない。`TIME` は `HH:MM[:SS[.ffffff]]` で、先頭に日付を書いてもよく、日付だけなら `00:00:00` になる。時、分、秒は 1〜2 桁で、分と秒はコロンの直後が数字でなければ 0 として扱う。`TIME '24:00:00'` は 24 時として保持し、`24:00:00.000001` と `23:59:60` は拒否する。`TIME` のオフセットは無視する。
 
-`DATE` / `TIME` は、`epoch_ms`、`date_trunc`、`date_part` / `EXTRACT`、`date_diff`、`strftime`、成分関数の引数にはまだ使えない。
+`INTERVAL '...'` は DuckDB の文字列形式を受け付ける。年、月、週、日、時、分、秒、ミリ秒、マイクロ秒と、それぞれの複数形や短縮形を書ける。先頭の `@` と末尾の `ago` も受け付ける。小数は下位の単位へ繰り下げ、たとえば `INTERVAL '1.5 hours'` は `01:30:00` になる。裸の数値は秒として扱う。負の値は各フィールドに負号として持たせ、正規化はしない。`INTERVAL '1 year 2 months 3 days 04:05:06.789'` は 1 年 2 か月 3 日 4 時間 5 分 6.789 秒を表す。
 
-`CAST` と `TRY_CAST` では、`VARCHAR` と時間型の相互変換、`TIMESTAMP` と `TIMESTAMPTZ`、`DATE` と `TIMESTAMP` / `TIMESTAMPTZ` の相互変換、`TIMESTAMP` から `TIME` への変換ができる。`TIME` から `TIMESTAMP`、`TIMESTAMPTZ` から `TIME`、`DATE` と `TIME` の相互変換はできない。`TRY_CAST` は変換できない文字列で NULL を返す。暗黙変換は `TIMESTAMP` から `TIMESTAMPTZ`、`DATE` から `TIMESTAMP`、`DATE` から `TIMESTAMPTZ` だけで、`VARCHAR` と時間型の間、`TIMESTAMPTZ` から `TIMESTAMP`、`TIME` と他の時間型の暗黙変換はない。文字列と比較する場合は型リテラルか `CAST` を使う。
+`INTERVAL n UNIT`、`INTERVAL (expr) UNIT`、`INTERVAL 'n' UNIT` の数値構文も使える。単位は年、四半期、月、週、日、時、分、秒、ミリ秒、マイクロ秒、十年、世紀、千年紀のフル名と複数形だけで、`yr` などの短縮形は使えない。式を書く場合は括弧が必要で、`INTERVAL 1 + 2 DAY` は書けない。単位のない数値構文も拒否する。数値は年、四半期、月、週、日では `INTEGER` へ切り捨て、時と分では `BIGINT` へ切り捨て、秒とミリ秒ではマイクロ秒へ最近傍の偶数丸めをする。マイクロ秒は切り捨てる。たとえば `INTERVAL 1.5 HOUR` は `01:00:00`、`INTERVAL 1.5 SECOND` は `00:00:01.5` になる。文字列、真偽値、数値、NULL を数値の式として受け付ける。
 
-`TIMESTAMP`、`TIMESTAMPTZ`、`DATE` を混ぜる式の共通型は、`TIMESTAMPTZ` が含まれる場合は `TIMESTAMPTZ`、含まれない場合は `TIMESTAMP` になる。`DATE` は真夜中の `TIMESTAMP` として扱う。`TIME` は `TIME` どうしでのみ比較できる。
+`DATE`、`TIME`、`INTERVAL` は `date_part` / `EXTRACT` に使える。`DATE` は `last_day` の引数にもできる。`epoch_ms`、`date_trunc`、`date_diff`、`date_sub`、`strftime`、成分関数には、まだ `TIMESTAMP` または `TIMESTAMPTZ` だけを渡せる。`TIME` の日付系の単位や `DATE` のタイムゾーン系の単位は実行時エラーになる。
 
-文字列への変換は、`TIMESTAMP` を `YYYY-MM-DD HH:MM:SS[.ffffff]` の形にし、`TIMESTAMPTZ` は末尾に `+00` を付ける。`DATE` は `YYYY-MM-DD`、`TIME` は `HH:MM:SS[.ffffff]` の形にする。小数秒は末尾の 0 を削り、`TIME` は 24 時を `24:00:00` として表す。年が 1〜9999 の範囲外の場合は `0001-01-01 (BC)` や `10000-01-01` のように表す。
+`CAST` と `TRY_CAST` では、`VARCHAR` と時間型および `INTERVAL` の相互変換、`TIMESTAMP` と `TIMESTAMPTZ`、`DATE` と `TIMESTAMP` / `TIMESTAMPTZ` の相互変換、`TIMESTAMP` から `TIME` への変換ができる。`INTERVAL` と数値や日付型の相互変換、`TIME` から `TIMESTAMP`、`TIMESTAMPTZ` から `TIME`、`DATE` と `TIME` の相互変換はできない。`TRY_CAST` は変換できない文字列で NULL を返す。暗黙変換は `TIMESTAMP` から `TIMESTAMPTZ`、`DATE` から `TIMESTAMP`、`DATE` から `TIMESTAMPTZ` だけで、`VARCHAR` と時間型や `INTERVAL` の間、`TIMESTAMPTZ` から `TIMESTAMP`、`TIME` と他の時間型、`INTERVAL` と他の型の暗黙変換はない。文字列と比較する場合は型リテラルか `CAST` を使う。
+
+`TIMESTAMP`、`TIMESTAMPTZ`、`DATE` を混ぜる式の共通型は、`TIMESTAMPTZ` が含まれる場合は `TIMESTAMPTZ`、含まれない場合は `TIMESTAMP` になる。`DATE` は真夜中の `TIMESTAMP` として扱う。`TIME` は `TIME` どうしでのみ比較でき、`INTERVAL` は `INTERVAL` どうしでのみ比較できる。
+
+文字列への変換は、`TIMESTAMP` を `YYYY-MM-DD HH:MM:SS[.ffffff]` の形にし、`TIMESTAMPTZ` は末尾に `+00` を付ける。`DATE` は `YYYY-MM-DD`、`TIME` は `HH:MM:SS[.ffffff]` の形にする。小数秒は末尾の 0 を削り、`TIME` は 24 時を `24:00:00` として表す。年が 1〜9999 の範囲外の場合は `0001-01-01 (BC)` や `10000-01-01` のように表す。`INTERVAL` は `1 year 2 months 3 days 04:05:06.789`、`25:00:00`、`1 month -1 day`、`00:00:00` のように表す。年は 12 か月ごとにまとめ、月と日は 0 方向へ割った商と余りで表示する。
+
+### 時間型の演算
+
+`+`、`-`、`*`、`/` を時間型に使える。結果型は次のとおりである。
+
+| 演算 | 結果型 |
+| --- | --- |
+| `DATE ± INTEGER`、`INTEGER + DATE` | `DATE` |
+| `DATE ± INTERVAL`、`INTERVAL + DATE` | `TIMESTAMP` |
+| `DATE + TIME`、`TIME + DATE` | `TIMESTAMP` |
+| `DATE - DATE` | `BIGINT` |
+| `TIME ± INTERVAL`、`INTERVAL + TIME` | `TIME` |
+| `TIMESTAMP ± INTERVAL`、`INTERVAL + TIMESTAMP` | `TIMESTAMP` |
+| `TIMESTAMPTZ ± INTERVAL`、`INTERVAL + TIMESTAMPTZ` | `TIMESTAMPTZ` |
+| `TIMESTAMP - TIMESTAMP`、`TIMESTAMPTZ - TIMESTAMPTZ`、`DATE` と `TIMESTAMP` 系の差 | `INTERVAL` |
+| `INTERVAL ± INTERVAL`、`INTERVAL * 数値`、`数値 * INTERVAL`、`INTERVAL / 数値` | `INTERVAL` |
+
+`DATE` に足せる整数は `INTEGER` だけで、`BIGINT` や `HUGEINT` は暗黙変換されない。`INTERVAL - DATE`、`TIME - TIME`、`INTERVAL + 数値`、`INTERVAL * INTERVAL`、`INTERVAL / INTERVAL`、数値を `INTERVAL` で割る演算、`//` と `%` は束縛できない。`INTERVAL` の単項マイナスは使えるが、単項プラスは束縛できない。
+
+`TIMESTAMP` に `INTERVAL` を足すときは、暦月を加えて月末に切り詰め、そのあと日数とマイクロ秒を足す。`TIMESTAMPTZ` も UTC のマイクロ秒に対して同じ計算をする。`TIME` には `INTERVAL` のマイクロ秒だけを足し引きし、月と日は無視して 24 時間で折り返す。`TIME '24:00:00'` に 0 を足すと `00:00:00` になる。`TIMESTAMP` どうしの差は、総マイクロ秒の差を 24 時間で割り、0 方向へ切り捨てた日数と、被除数と同じ符号のマイクロ秒の余りに分けた `INTERVAL` になる。`DATE` どうしの差は日数の `BIGINT` になる。
+
+`INTERVAL` の整数倍は、係数を `INTEGER` に収まる範囲でフィールドごとに掛ける。係数が `INTEGER` の範囲を超える場合は実行時エラーになる。小数倍は月と日の小数部を下位へ繰り下げる。`INTERVAL` の除算は逆数を掛ける。0 除算と桁あふれは実行時エラーになる。
+
+型付きの NULL は NULL を返す。型なしの NULL は DuckDB の演算子選択に合わせ、`INTERVAL + NULL`、`NULL + INTERVAL`、`NULL - INTERVAL`、`NULL / INTERVAL`、`TIME + NULL` などを束縛できない。一方、`INTERVAL - NULL`、`INTERVAL * NULL`、`NULL * INTERVAL`、`INTERVAL / NULL`、`DATE + NULL`、`TIME - NULL`、`TIMESTAMP + NULL` は NULL を返す。`NULL - DATE` は `BIGINT` の NULL、`NULL - TIMESTAMP` と `NULL - TIMESTAMPTZ` は `INTERVAL` の NULL になる。
+
+### タイムゾーン
+
+`ts AT TIME ZONE zone` と `timezone(zone, ts)` は、`TIMESTAMP` または `DATE` を指定したタイムゾーンのローカル時刻とみなして `TIMESTAMPTZ` へ直す。`TIMESTAMPTZ` を渡すと、その瞬間を指定したタイムゾーンのローカル時刻へ直して naive な `TIMESTAMP` を返す。`TIME` と数値は渡せない。`zone` は `VARCHAR` または NULL で、IANA のタイムゾーン名だけを受け付ける。名前は大文字小文字を区別せず、`US/Eastern` のような別名も使える。`Z`、`+05:30`、数値、`INTERVAL` は受け付けない。未知名は実行時エラーになる。
+
+タイムゾーンには同梱した IANA Time Zone Database のデータを使う。夏時間の開始で存在しないローカル時刻は、遷移前のオフセットで解釈する。夏時間の終了で曖昧なローカル時刻は、標準時 (後の instant) を選ぶ。たとえば `TIMESTAMP '2024-03-10 02:30:00' AT TIME ZONE 'America/New_York'` は `2024-03-10 07:30:00+00`、`TIMESTAMP '2024-11-03 01:30:00' AT TIME ZONE 'America/New_York'` は `2024-11-03 06:30:00+00` になる。
+
+`zone` が NULL なら NULL を返す。`ts` が NULL の場合はタイムゾーン名を検査せずに NULL を返す。`AT TIME ZONE` は加減算や文字列連結より強く結合する。右側のタイムゾーン名には基本式だけを書けるため、`'Asia' || '/Tokyo'` を 1 つの名前として使う場合は括弧を付ける。`AT TIME ZONE` と 2 引数 `timezone` の出力カラム名は `timezone(zone, time)` の形になる。`TIMESTAMP '2024-01-01 00:00:00' + INTERVAL '1 day' AT TIME ZONE 'Asia/Tokyo'` は `INTERVAL` に `AT TIME ZONE` が結合するため束縛できない。加算の結果に適用する場合は括弧を付ける。
+
+1 引数の `timezone(ts)` は `TIMESTAMP` または `TIMESTAMPTZ` のタイムゾーンオフセットを秒数の `BIGINT` で返す。Ake は UTC 固定なので常に 0 になる。`current_time` と `get_current_time` が返す `TIME WITH TIME ZONE` は Ake の型にないため、未対応である。`AT TIME ZONE` や 2 引数 `timezone` に型なし NULL の時刻を渡す場合、DuckDB は両方の引数が NULL のときに `TIME WITH TIME ZONE` を選ぶ。Ake はこの型を持たないため、その組み合わせは束縛できない。
 
 ### 時間関数
+
+#### `time_bucket`
+
+`time_bucket(width, time)` と `time_bucket(width, time, modifier)` は、`time` を幅 `width` のバケットの先頭へ切り下げる。`time` には `DATE`、`TIME`、`TIMESTAMP`、`TIMESTAMPTZ` を渡せ、結果の型は 3 引数目の型によって決まる。2 引数目が `DATE` で 3 引数目が `TIMESTAMP` なら `TIMESTAMP`、`TIMESTAMPTZ` なら `TIMESTAMPTZ` のように、`DATE` と `TIMESTAMP` 系を混ぜると共通型へ変換する。`TIME` は `TIME` だけを受け付ける。
+
+`width` は `INTERVAL` か型なし NULL、または `INTERVAL` として解釈できる文字列リテラルでなければならない。`VARCHAR` の列や `CAST` した値は幅にできない。幅は 0 より大きくなければならず、月だけの幅か、日とマイクロ秒の幅のどちらかにする。月に日や時刻が混ざる幅、`TIMESTAMPTZ` で日に時刻が混ざる幅は実行時エラーになる。
+
+3 引数目を省略したときの既定の原点は、日や時刻を含む幅の場合は 2000-01-03 00:00:00、月幅の場合は 2000-01-01 00:00:00 である。`TIMESTAMPTZ` では、タイムゾーンを指定した場合はその地域のローカル時刻、指定しない場合は UTC で原点を決める。日幅と月幅はローカルの暦で計算し、夏時間の境界では DuckDB と同じくバケットのずれを補正する。
+
+3 引数目には、`INTERVAL` の offset、時刻型の origin、`TIMESTAMPTZ` のタイムゾーン名を指定できる。offset は既定の原点をずらす。origin は `DATE`、`TIME`、`TIMESTAMP`、`TIMESTAMPTZ` のいずれかで、2 引数目と同じ共通型へ変換して使う。タイムゾーン名は `VARCHAR` または NULL で、`AT TIME ZONE` と同じく IANA の名前だけを受け付ける。未知名は実行時エラーになる。
+
+`DATE` または `TIMESTAMP` の 3 引数目に `VARCHAR` を渡すと、`TIMESTAMPTZ` へ変換してタイムゾーンを適用する。ただし、文字列リテラルでタイムゾーンを書くと DuckDB は offset や origin とも解釈して曖昧になるため、束縛エラーになる。`CAST('Asia/Tokyo' AS VARCHAR)` のように型を付けるか、`VARCHAR` の列を使う場合は変換される。`TIMESTAMPTZ` には文字列リテラルをそのまま書ける。`TIME` にタイムゾーンは渡せない。
+
+いずれかの引数が NULL なら NULL を返す。これは幅の検証より先に行う。幅には型なし NULL を書ける。2 引数目に型なし NULL を書いた場合、2 引数なら束縛時エラーになるが、3 引数目があればその型から結果型を決める。3 引数目が `DATE`、`TIME`、`TIMESTAMP`、`TIMESTAMPTZ` なら同じ型、`VARCHAR` なら `TIMESTAMPTZ` になる。3 引数目が `INTERVAL` か型なし NULL なら決められず束縛時エラーになる。3 引数目の型なし NULL は `TIMESTAMP` と `TIMESTAMPTZ` では NULL になるが、`DATE` と `TIME` では offset と origin のどちらにも決められず束縛時エラーになる。出力カラム名は DuckDB と同じく、書いた引数をそのまま並べた `time_bucket(...)` の形になる。
+
+```sql
+SELECT time_bucket(INTERVAL '1 day', TIMESTAMP '2024-01-15 12:34:56');
+-- 2024-01-15 00:00:00
+
+SELECT time_bucket(INTERVAL '1 day', TIMESTAMPTZ '2024-01-15 12:34:56+00', 'Asia/Tokyo');
+-- 2024-01-14 15:00:00+00
+```
+
+#### 現在時刻
+
+現在時刻を返す式を次のように書ける。1 つのクエリの中では、どの書き方を使っても同じ時刻になる。
+
+| 式 | 結果型 | 値 |
+| --- | --- | --- |
+| `current_timestamp` | `TIMESTAMPTZ` | UTC の instant |
+| `now()`、`transaction_timestamp()`、`get_current_timestamp()` | `TIMESTAMPTZ` | UTC の instant |
+| `current_date`、`current_date()`、`today()` | `DATE` | UTC の日付 |
+| `localtimestamp`、`current_localtimestamp()` | `TIMESTAMP` | UTC の日時 |
+| `localtime`、`current_localtime()` | `TIME` | UTC の時刻 |
+
+時刻は Ake のエンジンがデータに付ける時刻と同じ論理壁時計を、クエリを実行するときに 1 度だけ読み取って使う。同じクエリの中では一定で、別の `Store.query()` では変わりうる。SQL の実行専用 Worker はクエリごとに時計の値を Wasm へ渡す。
+
+同じ名前のカラムが今のスコープにある場合は、カラム参照が優先される。外側のスコープのカラムは優先されず、裸の現在時刻になる。`current_timestamp()`、`localtimestamp()`、`localtime()`、`current_time()` のようにカッコを付ける形は使えない。`current_time` と `get_current_time` は `TIME WITH TIME ZONE` を返すため未対応である。`now()` などの関数に引数は渡せない。
 
 #### `epoch_ms`
 
@@ -279,7 +362,7 @@ Iceberg の `timestamptz` と Parquet の `TIMESTAMP(MICROS, isAdjustedToUTC=tru
 
 #### `date_part` と `EXTRACT`
 
-`date_part(part, ts)` と `datepart(part, ts)` は、`ts` から `part` の成分を取り出す。`EXTRACT(part FROM ts)` は同じで、`part` には識別子または文字列リテラルを書ける。`part` は `VARCHAR` または NULL、`ts` は `TIMESTAMP` または `TIMESTAMPTZ` でなければならない。`ts` が型なしの NULL の場合は束縛時エラーになる。
+`date_part(part, ts)` と `datepart(part, ts)` は、`ts` から `part` の成分を取り出す。`EXTRACT(part FROM ts)` は同じで、`part` には識別子または文字列リテラルを書ける。`part` は `VARCHAR` または NULL、`ts` は `DATE`、`TIME`、`TIMESTAMP`、`TIMESTAMPTZ`、`INTERVAL` のいずれかでなければならない。`ts` が型なしの NULL の場合は束縛時エラーになる。型付きの NULL は NULL を返す。
 
 `part` が文字列リテラルの場合、`epoch` と `julian` は `DOUBLE`、それ以外の有効な単位は `BIGINT` を返す。`part` が列や式の場合は、DuckDB と同じく `date_part` の戻り値型は `DOUBLE` になる。`part` が NULL の場合は NULL を返す。`ts` が NULL の場合は、`part` が未対応でも NULL を返す。未対応の `part` は実行時エラーになる。`part` の大文字小文字は区別しない。
 
@@ -299,10 +382,28 @@ Iceberg の `timestamptz` と Parquet の `TIMESTAMP(MICROS, isAdjustedToUTC=tru
 | `isoyear` | ISO 週の年。年境界で暦年と異なることがある |
 | `century`、`decade`、`millennium` | 世紀、十年、千年紀。紀元前と年 0 も DuckDB と同じ規則で数える |
 | `era` | 紀元後は 1、紀元前は 0 |
+| `yearweek` | ISO の年と週をまとめた整数。紀元後は `年 * 100 + 週`、紀元前と年 0 は `年 * 100 - 週` |
 | `timezone`、`timezone_hour`、`timezone_minute` | UTC 固定なので常に 0 |
 | `julian` | ユリウス日。1970-01-01 00:00:00 は 2440588.0 |
 
 DuckDB 2.0.1 が受理する別名も受け付ける。`m` は分、`w` と `weekofyear` は週、`dow`、`weekday`、`dayofweek` は曜日、`doy` と `dayofyear` は年初からの日数である。
+
+入力の型によって、使える単位が異なる。使えない単位は実行時エラーになる。
+
+| 入力型 | 使える単位 |
+| --- | --- |
+| `DATE` | 日付系の単位と `hour`、`minute`、`second`、`millisecond`、`microsecond`、`epoch`、`julian`、`yearweek`。`timezone`、`timezone_hour`、`timezone_minute` は使えない |
+| `TIME` | `hour`、`minute`、`second`、`millisecond`、`microsecond`、`epoch`、`timezone`、`timezone_hour`、`timezone_minute` |
+| `TIMESTAMP`、`TIMESTAMPTZ` | 表のすべての単位 |
+| `INTERVAL` | `year`、`quarter`、`month`、`day`、`hour`、`minute`、`second`、`millisecond`、`microsecond`、`epoch`、`century`、`decade`、`millennium` |
+
+`DATE` は 1970-01-01 からの日数から直接計算する。`hour` から `microsecond` までは 0 を返し、`epoch` は `日数 * 86400`、`julian` は `日数 + 2440588.0` になる。`DATE` の範囲全体を扱えるため、`TIMESTAMP` に変換すると範囲を超えるような日付でも計算できる。
+
+`TIME` は日付へ変換せずに時刻のマイクロ秒から計算する。`TIME '24:00:00'` の `hour` は 24、`epoch` は 86400.0 になる。`timezone`、`timezone_hour`、`timezone_minute` は 0 を返す。
+
+`INTERVAL` はフィールドごとに計算する。`year` は月を 12 で割った 0 方向の商、`month` はその余りになる。`quarter` は年の部分を無視し、月の余りを 3 で割った 0 方向の商に 1 を足す。たとえば `INTERVAL '14 months'` は `year` が 1、`quarter` が 1、`month` が 2、`INTERVAL '-14 months'` は `year` が -1、`quarter` が 1、`month` が -2 になる。`hour`、`minute`、`second`、`millisecond`、`microsecond` はマイクロ秒のフィールドから計算し、日へ繰り上げたり 24 時間で折り返したりしない。`INTERVAL '25 hours'` の `hour` は 25 になる。`century`、`decade`、`millennium` は年の部分を 100、10、1,000 で割った 0 方向の商になる。`epoch` は 1 年を 365.25 日、1 月を 30 日、1 日を 24 時間として換算し、マイクロ秒の小数部を足す。負の `INTERVAL` では、月の余りと時刻の成分が被除数と同じ符号になる。
+
+`dayname`、`monthname`、`isfinite`、`epoch_us`、`epoch_ns`、`nanosecond` は `date_part` の単位ではない。`date_part` の配列指定 (`date_part(['year', ...], ts)`) も未対応である。
 
 #### 成分関数
 
@@ -319,7 +420,7 @@ DuckDB 2.0.1 が受理する別名も受け付ける。`m` は分、`w` と `wee
 
 `dayname(NULL)`、`monthname(NULL)`、`julian(NULL)`、`isfinite(NULL)` のように型なしの NULL も DuckDB と同じく受け付けて NULL を返す。それ以外の成分関数は型なしの NULL を束縛で拒否する。
 
-2 引数の `timezone` は未対応である。
+2 引数の `timezone` は「タイムゾーン」を参照する。
 
 #### `date_diff` と `date_sub`
 
@@ -436,17 +537,17 @@ DuckDB 2.0.1 が受理する別名も受け付ける。`m` は分、`w` と `wee
 
 ### 比較と集計
 
-`TIMESTAMP`、`TIMESTAMPTZ`、`DATE`、`TIME` は比較、`ORDER BY`、`GROUP BY`、`DISTINCT`、`JOIN`、ウィンドウ関数の `ORDER BY` や引数に使える。`min`、`max`、`arg_max`、`arg_min` の `val` にも使える。`sum` と `avg` は時間型を受け付けない。`DATE` は `TIMESTAMP` と `TIMESTAMPTZ` とも比較でき、真夜中の `TIMESTAMP` として扱う。`TIME` は `TIME` どうしでだけ比較する。
+`TIMESTAMP`、`TIMESTAMPTZ`、`DATE`、`TIME`、`INTERVAL` は比較、`ORDER BY`、`GROUP BY`、`DISTINCT`、`JOIN`、ウィンドウ関数の `ORDER BY` や引数に使える。`min`、`max`、`arg_max`、`arg_min` の `val` にも使える。`DATE` は `TIMESTAMP` と `TIMESTAMPTZ` とも比較でき、真夜中の `TIMESTAMP` として扱う。`TIME` は `TIME` どうしでだけ比較する。`INTERVAL` は `INTERVAL` どうしでだけ比較し、1 か月を 30 日、1 日を 24 時間として正規化した順序を使う。
 
-時間型の算術演算と `INTERVAL`、`time_bucket`、`current_timestamp` / `now()`、`AT TIME ZONE` は未対応である。
+`avg` は `INTERVAL` を受け付けて `INTERVAL` を返す。`sum` は `INTERVAL` を含む時間型を受け付けない。`avg(INTERVAL)` は DuckDB 2.0.1 と同じく、月と日の余りを下位の単位へ配分し、マイクロ秒の余りを件数で割らずにそのまま足す。そのため、まれに単純な平均から最大で件数 - 1 マイクロ秒ほどずれる。
 
 ## 集計
 
 集計関数には `DISTINCT` と `FILTER (WHERE ...)` を付けられる。`DISTINCT` は重複する値を 1 つにまとめてから集計する。NULL は重複の判定に含めず、`count` は数えない。`FILTER` は条件を満たす行だけを集計する。条件は真偽値でなければならず、`FILTER` の中に集計は書けない。
 
-`count(*)` は行数を数え、`count(expr)` は NULL でない値を数える。`count` は `BIGINT` を返す。`sum` は整数と真偽値なら `HUGEINT`、浮動小数点なら `DOUBLE` を返す。`avg` (`mean`) は `DOUBLE` を返す。`min` と `max` は引数と同じ型を返す。`sum` は文字列、バイト列、`DECIMAL`、時間型を、`avg` は真偽値、文字列、バイト列、時間型を、`min` と `max` は `DECIMAL` を受け付けない。`DECIMAL` を返す集計は未対応である。
+`count(*)` は行数を数え、`count(expr)` は NULL でない値を数える。`count` は `BIGINT` を返す。`sum` は整数と真偽値なら `HUGEINT`、浮動小数点なら `DOUBLE` を返す。`avg` (`mean`) は数値なら `DOUBLE`、`INTERVAL` なら `INTERVAL` を返す。`min` と `max` は引数と同じ型を返す。`sum` は文字列、バイト列、`DECIMAL`、`DATE`、`TIME`、`TIMESTAMP`、`TIMESTAMPTZ`、`INTERVAL` を、`avg` は真偽値、文字列、バイト列、`DATE`、`TIME`、`TIMESTAMP`、`TIMESTAMPTZ` を、`min` と `max` は `DECIMAL` を受け付けない。`DECIMAL` を返す集計は未対応である。
 
-`arg_max(arg, val)` と `arg_min(arg, val)` は、`val` が最大 / 最小の行の `arg` を返す。別名は `arg_max` が `argmax` と `max_by`、`arg_min` が `argmin` と `min_by` である。`arg` と `val` のどちらかが NULL の行は無視する。空のグループや有効な行がない場合は NULL を返す。結果の型は `arg` の型になる。`arg` と `val` に `DECIMAL` は使えない。`val` の並び替えには真偽値、整数、浮動小数点、`VARCHAR`、`BLOB`、`TIMESTAMP`、`TIMESTAMPTZ`、`DATE`、`TIME`、`NULL` を使える。`val` が同じ行が複数ある場合は、最初に出現した行の `arg` を返す。`DISTINCT` を付けると、全引数の組で重複を除く。`FILTER (WHERE ...)` も使える。集計ウィンドウとしても使える。
+`arg_max(arg, val)` と `arg_min(arg, val)` は、`val` が最大 / 最小の行の `arg` を返す。別名は `arg_max` が `argmax` と `max_by`、`arg_min` が `argmin` と `min_by` である。`arg` と `val` のどちらかが NULL の行は無視する。空のグループや有効な行がない場合は NULL を返す。結果の型は `arg` の型になる。`arg` と `val` に `DECIMAL` は使えない。`val` の並び替えには真偽値、整数、浮動小数点、`VARCHAR`、`BLOB`、`TIMESTAMP`、`TIMESTAMPTZ`、`DATE`、`TIME`、`INTERVAL`、`NULL` を使える。`val` が同じ行が複数ある場合は、最初に出現した行の `arg` を返す。`DISTINCT` を付けると、全引数の組で重複を除く。`FILTER (WHERE ...)` も使える。集計ウィンドウとしても使える。
 
 ```sql
 SELECT kind,
@@ -597,9 +698,12 @@ ORDER BY empid, month
 | `binary` | `Uint8Array[]` |
 | `timestamp` | `BigInt64Array` (タイムゾーンを持たない日時の、1970-01-01 00:00:00 からのマイクロ秒) |
 | `timestamptz` | `BigInt64Array` (UTC の instant の、1970-01-01 00:00:00 からのマイクロ秒) |
+| `date` | `Int32Array` (1970-01-01 からの日数) |
+| `time` | `BigInt64Array` (真夜中からのマイクロ秒) |
+| `interval` | `string[]` (DuckDB の `INTERVAL` 表記) |
 | `null` | `Uint8Array` (すべて NULL、`validity` はすべて 0) |
 
-`validity` は行ごとに 1 が値あり、0 が NULL である。NULL が 1 つもないカラムでは `validity` を省略する。
+`validity` は行ごとに 1 が値あり、0 が NULL である。NULL が 1 つもないカラムでは `validity` を省略する。`interval` の NULL の行の `values` は空文字列になる。
 
 ## オプション
 
@@ -639,14 +743,15 @@ ORDER BY empid, month
 - `||` は浮動小数点と、バイト列と文字列などの混在を扱えない
 - `arg_max` と `arg_min` は `val` が同じ行が複数ある場合、Ake では最初に出現した行を返す。DuckDB の結果は順序に依存する
 - 時間型は UTC 固定である。DuckDB と結果を比べるときは `SET TimeZone='UTC'` を指定する。文字列化と `date_trunc` も UTC で行う
-- 時間型の暗黙変換は `TIMESTAMP` から `TIMESTAMPTZ` だけである。文字列との比較には型リテラルか `CAST` を使う
+- 時間型の暗黙変換は `TIMESTAMP` から `TIMESTAMPTZ`、`DATE` から `TIMESTAMP` と `TIMESTAMPTZ` だけである。文字列との比較には型リテラルか `CAST` を使う
 - Iceberg の `timestamptz` は `TIMESTAMPTZ` として読める。Iceberg の `timestamp` (タイムゾーンなし) のカラムはまだ読めない
-- 時間型のリテラルは DuckDB 2.0.1 の形式に合わせているが、タイムゾーン名と `TIMESTAMP(p)` は未対応である
+- 時間型のリテラルは DuckDB 2.0.1 の形式に合わせているが、`TIMESTAMP(p)` は未対応である。IANA のタイムゾーン名は `AT TIME ZONE` と 2 引数 `timezone` で使う
 - `date_part` の戻り値型は part が文字列リテラルなら `epoch` と `julian` 以外を `BIGINT` とする。DuckDB は timestamp が定数 NULL のときに `DOUBLE` を返す場合がある
 - `EXTRACT(year FROM ts)` の出力カラム名は `date_part('year', ts)` の形になる。DuckDB は `date_part('YEAR', ...)` のように part を大文字にする
 - `datediff` と `datesub` の出力カラム名は Ake では `date_diff(...)` と `date_sub(...)` の形になる。DuckDB は書いた関数名になる
 - `strftime` の未対応の書式は、Ake では日時が NULL でないときに実行時エラーになる。DuckDB は書式が定数なら束縛時にエラーにする場合がある
 - `strptime` と `try_strptime` の書式は、Ake では文字列リテラルか NULL に限る。DuckDB は定数式も受け付け、書式が不正なら束縛時にエラーにする場合がある。Ake は実行時エラーにする。`%n` と `%Z` は Ake では非 NULL の入力で未対応エラーになり、`infinity` と `-infinity` も未対応である
+- `time_bucket` の幅が 0 以下のときのエラーメッセージと種別は DuckDB と一部異なる。Ake はすべて入力エラーにする
 
 ## 参考
 

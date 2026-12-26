@@ -197,6 +197,10 @@ pub enum Values {
     Variant(Vec<VariantValue>),
     /// 時刻の並び。UTC の 1970-01-01T00:00:00 からのマイクロ秒である。
     Timestamp(Vec<i64>),
+    /// 日付の並び。1970-01-01 からの日数である。
+    Date(Vec<i32>),
+    /// 時刻の並び。真夜中からのマイクロ秒である。
+    Time(Vec<i64>),
 }
 
 impl Values {
@@ -212,6 +216,8 @@ impl Values {
             Values::String(_) => DataType::String,
             Values::Variant(_) => DataType::Variant,
             Values::Timestamp(_) => DataType::Timestamp,
+            Values::Date(_) => DataType::Date,
+            Values::Time(_) => DataType::Time,
         }
     }
 
@@ -227,6 +233,8 @@ impl Values {
             Values::String(values) => values.len(),
             Values::Variant(values) => values.len(),
             Values::Timestamp(values) => values.len(),
+            Values::Date(values) => values.len(),
+            Values::Time(values) => values.len(),
         }
     }
 
@@ -247,6 +255,8 @@ impl Values {
             DataType::String => Values::String(Vec::new()),
             DataType::Variant => Values::Variant(Vec::new()),
             DataType::Timestamp => Values::Timestamp(Vec::new()),
+            DataType::Date => Values::Date(Vec::new()),
+            DataType::Time => Values::Time(Vec::new()),
         }
     }
 
@@ -268,6 +278,8 @@ impl Values {
             (Values::Timestamp(values), Values::Timestamp(other)) => {
                 values.extend_from_slice(other);
             }
+            (Values::Date(values), Values::Date(other)) => values.extend_from_slice(other),
+            (Values::Time(values), Values::Time(other)) => values.extend_from_slice(other),
             _ => unreachable!("never happens: column types are validated before appending"),
         }
     }
@@ -291,6 +303,8 @@ impl Values {
             (Values::String(values), Values::String(mut other)) => values.append(&mut other),
             (Values::Variant(values), Values::Variant(mut other)) => values.append(&mut other),
             (Values::Timestamp(values), Values::Timestamp(mut other)) => values.append(&mut other),
+            (Values::Date(values), Values::Date(mut other)) => values.append(&mut other),
+            (Values::Time(values), Values::Time(mut other)) => values.append(&mut other),
             _ => unreachable!("never happens: column types are validated before appending"),
         }
     }
@@ -317,6 +331,8 @@ impl Values {
             Values::Float32(values) => core::mem::size_of_val(&values[start..]),
             Values::Float64(values) => core::mem::size_of_val(&values[start..]),
             Values::Timestamp(values) => core::mem::size_of_val(&values[start..]),
+            Values::Date(values) => core::mem::size_of_val(&values[start..]),
+            Values::Time(values) => core::mem::size_of_val(&values[start..]),
             Values::Binary(values) => {
                 let slice = &values[start..];
                 slice
@@ -351,8 +367,8 @@ impl Values {
     pub(crate) fn page_estimated_bytes(&self, num_values: usize, page_bytes: usize) -> usize {
         match self {
             Values::Boolean(_) => num_values,
-            Values::Int32(_) | Values::Float32(_) => num_values.saturating_mul(4),
-            Values::Int64(_) | Values::Float64(_) | Values::Timestamp(_) => {
+            Values::Int32(_) | Values::Float32(_) | Values::Date(_) => num_values.saturating_mul(4),
+            Values::Int64(_) | Values::Float64(_) | Values::Timestamp(_) | Values::Time(_) => {
                 num_values.saturating_mul(8)
             }
             Values::Binary(_) => num_values
@@ -379,6 +395,8 @@ pub enum DefaultValue {
     Binary(Vec<u8>),
     String(String),
     Timestamp(i64),
+    Date(i32),
+    Time(i64),
 }
 
 impl DefaultValue {
@@ -393,6 +411,8 @@ impl DefaultValue {
             DefaultValue::Binary(_) => DataType::Binary,
             DefaultValue::String(_) => DataType::String,
             DefaultValue::Timestamp(_) => DataType::Timestamp,
+            DefaultValue::Date(_) => DataType::Date,
+            DefaultValue::Time(_) => DataType::Time,
         }
     }
 }
@@ -455,6 +475,16 @@ impl Column {
     /// 時刻 (UTC の 1970-01-01T00:00:00 からのマイクロ秒) の並びから、NULL を含まないカラムを作る。
     pub fn timestamp(values: Vec<i64>) -> Self {
         Self::new(Values::Timestamp(values))
+    }
+
+    /// 日付 (1970-01-01 からの日数) の並びから、NULL を含まないカラムを作る。
+    pub fn date(values: Vec<i32>) -> Self {
+        Self::new(Values::Date(values))
+    }
+
+    /// 時刻 (真夜中からのマイクロ秒) の並びから、NULL を含まないカラムを作る。
+    pub fn time(values: Vec<i64>) -> Self {
+        Self::new(Values::Time(values))
     }
 
     /// Variant の値の並びから、NULL を含まないカラムを作る。
@@ -611,6 +641,8 @@ impl Column {
             Values::Timestamp(values) => {
                 Values::Timestamp(rows.iter().map(|row| values[*row]).collect())
             }
+            Values::Date(values) => Values::Date(rows.iter().map(|row| values[*row]).collect()),
+            Values::Time(values) => Values::Time(rows.iter().map(|row| values[*row]).collect()),
         };
         let validity = self
             .validity

@@ -7,9 +7,12 @@ use core::fmt;
 
 use crate::cast::TypeError;
 use crate::exec_error::{ExecError, ExecErrorKind};
+use crate::interval::{self, IntervalUnit};
 use crate::json_functions;
 use crate::regex_functions;
 use crate::time;
+use crate::time_bucket;
+use crate::timezone;
 use crate::types::Type;
 use crate::value::Value;
 
@@ -62,6 +65,13 @@ pub enum ScalarFunction {
     TryStrptime,
     /// 日時から 1 つの成分を取り出す関数。
     DateComponent(DateComponent),
+    /// 数値と単位から INTERVAL を作る。
+    ///
+    /// SQL の `INTERVAL 1 DAY` や `INTERVAL (expr) HOUR` を表す内部関数である。
+    /// 通常の関数名からは解決しない。
+    IntervalNumber(IntervalUnit),
+    /// 時間型を指定した幅のバケットへ切り下げる。
+    TimeBucket,
 }
 
 /// 日時から 1 つの成分を取り出す関数。
@@ -331,6 +341,8 @@ impl ScalarFunction {
             Some(Self::DateDiff)
         } else if name.eq_ignore_ascii_case("date_sub") || name.eq_ignore_ascii_case("datesub") {
             Some(Self::DateSub)
+        } else if name.eq_ignore_ascii_case("time_bucket") {
+            Some(Self::TimeBucket)
         } else if name.eq_ignore_ascii_case("strftime") {
             Some(Self::Strftime)
         } else if name.eq_ignore_ascii_case("strptime") {
@@ -368,6 +380,8 @@ impl ScalarFunction {
             Self::Strptime => "strptime",
             Self::TryStrptime => "try_strptime",
             Self::DateComponent(component) => component.name(),
+            Self::IntervalNumber(unit) => interval_unit_function_name(unit),
+            Self::TimeBucket => "time_bucket",
         }
     }
 
@@ -389,7 +403,16 @@ impl ScalarFunction {
             Self::DateDiff | Self::DateSub => (3, 3),
             Self::Strftime => (2, 2),
             Self::Strptime | Self::TryStrptime => (2, 2),
-            Self::DateComponent(_) => (1, 1),
+            Self::DateComponent(component) => {
+                if component == DateComponent::Timezone {
+                    // 2 引数は AT TIME ZONE と同じ変換である。
+                    (1, 2)
+                } else {
+                    (1, 1)
+                }
+            }
+            Self::IntervalNumber(_) => (1, 1),
+            Self::TimeBucket => (2, 3),
         }
     }
 
@@ -696,15 +719,19 @@ impl ScalarFunction {
                         ty: part,
                     });
                 }
-                // `date_part` は型付きの TIMESTAMP または TIMESTAMPTZ だけを受け付ける。
+                // `date_part` は型付きの DATE/TIME/TIMESTAMP/TIMESTAMPTZ/INTERVAL を受け付ける。
                 // 型なしの NULL は DuckDB と同じく束縛エラーにする。
-                let timestamp = arguments[1];
-                match timestamp {
-                    Type::Timestamp | Type::Timestamptz => Ok(Type::Float64),
+                let input = arguments[1];
+                match input {
+                    Type::Timestamp
+                    | Type::Timestamptz
+                    | Type::Date
+                    | Type::Time
+                    | Type::Interval => Ok(Type::Float64),
                     _ => Err(TypeError::UnsupportedScalarArgument {
                         function: self.name(),
                         index: 1,
-                        ty: timestamp,
+                        ty: input,
                     }),
                 }
             }
@@ -788,6 +815,29 @@ impl ScalarFunction {
                 Ok(Type::Timestamp)
             }
             Self::DateComponent(component) => {
+                if component == DateComponent::Timezone && arguments.len() == 2 {
+                    let zone = arguments[0];
+                    if !matches!(zone, Type::Varchar | Type::Null) {
+                        return Err(TypeError::UnsupportedScalarArgument {
+                            function: self.name(),
+                            index: 0,
+                            ty: zone,
+                        });
+                    }
+                    let time = arguments[1];
+                    return match time {
+                        Type::Timestamp | Type::Date => Ok(Type::Timestamptz),
+                        Type::Timestamptz => Ok(Type::Timestamp),
+                        // 型なし NULL は DuckDB では TIME WITH TIME ZONE の重複に
+                        // 解決される。Ake は TIME WITH TIME ZONE を持たないため拒否する。
+                        // 型付き NULL は下の型で結果型が決まる。
+                        _ => Err(TypeError::UnsupportedScalarArgument {
+                            function: self.name(),
+                            index: 1,
+                            ty: time,
+                        }),
+                    };
+                }
                 let argument = arguments[0];
                 let accepted = match argument {
                     Type::Timestamp | Type::Timestamptz => true,
@@ -802,6 +852,137 @@ impl ScalarFunction {
                         index: 0,
                         ty: argument,
                     })
+                }
+            }
+            Self::IntervalNumber(_) => {
+                let argument = arguments[0];
+                let accepted = matches!(
+                    argument,
+                    Type::Null
+                        | Type::Boolean
+                        | Type::Int32
+                        | Type::Int64
+                        | Type::Int128
+                        | Type::Float32
+                        | Type::Float64
+                        | Type::Decimal { .. }
+                        | Type::Varchar
+                );
+                if accepted {
+                    Ok(Type::Interval)
+                } else {
+                    Err(TypeError::UnsupportedScalarArgument {
+                        function: self.name(),
+                        index: 0,
+                        ty: argument,
+                    })
+                }
+            }
+            Self::TimeBucket => {
+                let width = arguments[0];
+                if !matches!(width, Type::Interval | Type::Null) {
+                    return Err(TypeError::UnsupportedScalarArgument {
+                        function: self.name(),
+                        index: 0,
+                        ty: width,
+                    });
+                }
+                let time = arguments[1];
+                if time == Type::Null {
+                    // 2 引数目が型なし NULL でも、3 引数目の型から候補を 1 つに
+                    // 決められる場合はその型を結果型にする。offset の INTERVAL は
+                    // TIME と DATE の両方にあるため、この方法では決められない。
+                    if arguments.len() == 2 {
+                        return Err(TypeError::UnsupportedScalarArgument {
+                            function: self.name(),
+                            index: 1,
+                            ty: time,
+                        });
+                    }
+                    return match arguments[2] {
+                        Type::Date => Ok(Type::Date),
+                        Type::Time => Ok(Type::Time),
+                        Type::Timestamp => Ok(Type::Timestamp),
+                        Type::Timestamptz => Ok(Type::Timestamptz),
+                        // VARCHAR は TIMESTAMPTZ のタイムゾーンとして扱う。
+                        Type::Varchar => Ok(Type::Timestamptz),
+                        modifier => Err(TypeError::UnsupportedScalarArgument {
+                            function: self.name(),
+                            index: 2,
+                            ty: modifier,
+                        }),
+                    };
+                }
+                if !matches!(
+                    time,
+                    Type::Date | Type::Time | Type::Timestamp | Type::Timestamptz
+                ) {
+                    return Err(TypeError::UnsupportedScalarArgument {
+                        function: self.name(),
+                        index: 1,
+                        ty: time,
+                    });
+                }
+                if arguments.len() == 2 {
+                    return Ok(time);
+                }
+                let modifier = arguments[2];
+                if modifier == Type::Interval {
+                    return Ok(time);
+                }
+                match time {
+                    Type::Time => {
+                        // 型なし NULL は offset と origin のどちらにも決められない。
+                        if modifier == Type::Time {
+                            Ok(Type::Time)
+                        } else {
+                            Err(TypeError::UnsupportedScalarArgument {
+                                function: self.name(),
+                                index: 2,
+                                ty: modifier,
+                            })
+                        }
+                    }
+                    Type::Date | Type::Timestamp | Type::Timestamptz => {
+                        if modifier == Type::Null {
+                            // DuckDB は TIMESTAMP と TIMESTAMPTZ では型なし NULL の
+                            // 3 引数目を選べるが、DATE では offset と origin の
+                            // どちらにも決められない。
+                            if time == Type::Date {
+                                return Err(TypeError::UnsupportedScalarArgument {
+                                    function: self.name(),
+                                    index: 2,
+                                    ty: modifier,
+                                });
+                            }
+                            return Ok(time);
+                        }
+                        if modifier == Type::Varchar {
+                            // VARCHAR の 3 引数目はタイムゾーンとして扱う。
+                            // DATE と TIMESTAMP は TIMESTAMPTZ へ暗黙変換してから
+                            // タイムゾーンを適用する。
+                            return Ok(Type::Timestamptz);
+                        }
+                        if matches!(modifier, Type::Date | Type::Timestamp | Type::Timestamptz) {
+                            return crate::cast::common_type(time, modifier).ok_or(
+                                TypeError::UnsupportedScalarArgument {
+                                    function: self.name(),
+                                    index: 2,
+                                    ty: modifier,
+                                },
+                            );
+                        }
+                        Err(TypeError::UnsupportedScalarArgument {
+                            function: self.name(),
+                            index: 2,
+                            ty: modifier,
+                        })
+                    }
+                    _ => Err(TypeError::UnsupportedScalarArgument {
+                        function: self.name(),
+                        index: 1,
+                        ty: time,
+                    }),
                 }
             }
         }
@@ -1156,20 +1337,10 @@ impl ScalarFunction {
                 }
             }
             Self::DatePart => {
-                // ts が NULL なら、part が未対応の単位でも NULL を返す。DuckDB と同じ。
-                let micros = match arguments[1] {
-                    Value::Null => return Ok(Value::Null),
-                    Value::Timestamp(micros) | Value::Timestamptz(micros) => micros,
-                    ref other => {
-                        return Err(ExecError::new(
-                            ExecErrorKind::Type,
-                            format!(
-                                "date_part requires a timestamp: actual={}",
-                                other.data_type()
-                            ),
-                        ));
-                    }
-                };
+                // 入力が NULL なら、part が未対応の単位でも NULL を返す。DuckDB と同じ。
+                if arguments[1].is_null() {
+                    return Ok(Value::Null);
+                }
                 let part = match arguments[0] {
                     Value::Null => return Ok(Value::Null),
                     Value::Varchar(ref text) => text.as_str(),
@@ -1189,7 +1360,33 @@ impl ScalarFunction {
                         format!("invalid date_part specifier: {part}"),
                     )
                 })?;
-                Ok(Value::Float64(spec.extract(micros)))
+                let input_type = arguments[1].data_type();
+                let value = match &arguments[1] {
+                    Value::Timestamp(micros) | Value::Timestamptz(micros) => {
+                        Some(spec.extract(*micros))
+                    }
+                    Value::Date(days) => spec.extract_date(*days),
+                    Value::Time(time) => spec.extract_time(*time),
+                    Value::Interval(interval) => spec.extract_interval(interval),
+                    other => {
+                        return Err(ExecError::new(
+                            ExecErrorKind::Type,
+                            format!(
+                                "date_part requires a date, time, interval, or timestamp: actual={}",
+                                other.data_type()
+                            ),
+                        ));
+                    }
+                };
+                let value = value.ok_or_else(|| {
+                    ExecError::new(
+                        ExecErrorKind::InvalidInput,
+                        format!(
+                            "date_part unit is not supported for this value: part={part}, type={input_type}"
+                        ),
+                    )
+                })?;
+                Ok(Value::Float64(value))
             }
             Self::DateDiff | Self::DateSub => {
                 // どれかの引数が NULL なら、未対応の単位でも NULL を返す。DuckDB と同じ。
@@ -1344,6 +1541,9 @@ impl ScalarFunction {
                 Ok(Value::Null)
             }
             Self::DateComponent(component) => {
+                if component == DateComponent::Timezone && arguments.len() == 2 {
+                    return evaluate_timezone(&arguments[0], &arguments[1]);
+                }
                 let micros = match arguments[0] {
                     Value::Null => return Ok(Value::Null),
                     Value::Timestamp(micros) | Value::Timestamptz(micros) => micros,
@@ -1359,7 +1559,256 @@ impl ScalarFunction {
                 };
                 component.evaluate(micros)
             }
+            Self::IntervalNumber(unit) => {
+                if matches!(arguments[0], Value::Null) {
+                    return Ok(Value::Null);
+                }
+                let value = interval_number_argument(self, &arguments[0], 0)?;
+                interval::interval_from_number(value, unit)
+                    .map(Value::Interval)
+                    .map_err(time_error)
+            }
+            Self::TimeBucket => evaluate_time_bucket(arguments),
         }
+    }
+}
+
+/// `time_bucket` を評価する。
+///
+/// どの引数でも NULL は結果を NULL にする。これは幅の検証より先に短絡する
+/// DuckDB の挙動に合わせる。
+fn evaluate_time_bucket(arguments: &[Value]) -> Result<Value, ExecError> {
+    if arguments.iter().any(Value::is_null) {
+        return Ok(Value::Null);
+    }
+    let Value::Interval(width) = arguments[0] else {
+        return Err(ExecError::new(
+            ExecErrorKind::Type,
+            format!(
+                "time_bucket width requires an interval: actual={}",
+                arguments[0].data_type()
+            ),
+        ));
+    };
+    let modifier = arguments.get(2);
+    match &arguments[1] {
+        Value::Date(ts) => {
+            let modifier = match modifier {
+                None => time_bucket::DateModifier::None,
+                Some(Value::Interval(offset)) => time_bucket::DateModifier::Offset(*offset),
+                Some(Value::Date(origin)) => time_bucket::DateModifier::Origin(*origin),
+                Some(other) => return Err(time_bucket_modifier_error("date", other)),
+            };
+            time_bucket::bucket_date(width, *ts, modifier)
+                .map(Value::Date)
+                .map_err(time_bucket_exec_error)
+        }
+        Value::Time(ts) => {
+            let modifier = match modifier {
+                None => time_bucket::TimeModifier::None,
+                Some(Value::Interval(offset)) => time_bucket::TimeModifier::Offset(*offset),
+                Some(Value::Time(origin)) => time_bucket::TimeModifier::Origin(*origin),
+                Some(other) => return Err(time_bucket_modifier_error("time", other)),
+            };
+            time_bucket::bucket_time(width, *ts, modifier)
+                .map(Value::Time)
+                .map_err(time_bucket_exec_error)
+        }
+        Value::Timestamp(ts) => {
+            let modifier = match modifier {
+                None => time_bucket::TimestampModifier::None,
+                Some(Value::Interval(offset)) => time_bucket::TimestampModifier::Offset(*offset),
+                Some(Value::Timestamp(origin)) => time_bucket::TimestampModifier::Origin(*origin),
+                Some(other) => return Err(time_bucket_modifier_error("timestamp", other)),
+            };
+            time_bucket::bucket_timestamp(width, *ts, modifier)
+                .map(Value::Timestamp)
+                .map_err(time_bucket_exec_error)
+        }
+        Value::Timestamptz(ts) => {
+            let modifier = match modifier {
+                None => time_bucket::TimestamptzModifier::None,
+                Some(Value::Interval(offset)) => time_bucket::TimestamptzModifier::Offset(*offset),
+                Some(Value::Timestamptz(origin)) => {
+                    time_bucket::TimestamptzModifier::Origin(*origin)
+                }
+                Some(Value::Varchar(zone)) => {
+                    if !timezone::exists(zone) {
+                        return Err(ExecError::new(
+                            ExecErrorKind::InvalidInput,
+                            format!("unknown timezone: {zone}"),
+                        ));
+                    }
+                    time_bucket::TimestamptzModifier::TimeZone(zone.clone())
+                }
+                Some(other) => return Err(time_bucket_modifier_error("timestamptz", other)),
+            };
+            time_bucket::bucket_timestamptz(width, *ts, modifier)
+                .map(Value::Timestamptz)
+                .map_err(time_bucket_exec_error)
+        }
+        other => Err(ExecError::new(
+            ExecErrorKind::Type,
+            format!(
+                "time_bucket requires a date, time, or timestamp: actual={}",
+                other.data_type()
+            ),
+        )),
+    }
+}
+
+/// `time_bucket` の 3 引数目の型が合わないときのエラーを作る。
+fn time_bucket_modifier_error(target: &str, value: &Value) -> ExecError {
+    ExecError::new(
+        ExecErrorKind::Type,
+        format!(
+            "time_bucket {target} modifier has an unexpected type: actual={}",
+            value.data_type()
+        ),
+    )
+}
+
+/// `time_bucket` の計算エラーを実行エラーへ変換する。
+fn time_bucket_exec_error(error: time_bucket::TimeBucketError) -> ExecError {
+    match error {
+        time_bucket::TimeBucketError::InvalidPeriod
+        | time_bucket::TimeBucketError::MixedMonthWidth
+        | time_bucket::TimeBucketError::MixedDayWidth => {
+            ExecError::new(ExecErrorKind::InvalidInput, error.to_string())
+        }
+        time_bucket::TimeBucketError::OutOfRange => {
+            ExecError::new(ExecErrorKind::Overflow, "time bucket is out of range")
+        }
+        time_bucket::TimeBucketError::Time(time::TimeError::OutOfRange) => {
+            ExecError::new(ExecErrorKind::Overflow, "time bucket is out of range")
+        }
+        time_bucket::TimeBucketError::Time(time::TimeError::InvalidFormat) => ExecError::new(
+            ExecErrorKind::InvalidInput,
+            "invalid timezone in time_bucket",
+        ),
+        time_bucket::TimeBucketError::Time(time::TimeError::InvalidDate) => {
+            ExecError::new(ExecErrorKind::InvalidInput, "invalid date in time_bucket")
+        }
+    }
+}
+
+/// 2 引数の `timezone(zone, time)` と `AT TIME ZONE` を評価する。
+///
+/// タイムゾーン名は IANA の名前だけを受け付ける。DuckDB と同じく、時刻が NULL の
+/// 場合はタイムゾーン名を検査せずに NULL を返す。
+fn evaluate_timezone(zone: &Value, value: &Value) -> Result<Value, ExecError> {
+    if value.is_null() {
+        return Ok(Value::Null);
+    }
+    let zone = match zone {
+        Value::Null => return Ok(Value::Null),
+        Value::Varchar(zone) => zone,
+        other => {
+            return Err(ExecError::new(
+                ExecErrorKind::Type,
+                format!(
+                    "timezone name requires string: actual={}",
+                    other.data_type()
+                ),
+            ));
+        }
+    };
+    if !timezone::exists(zone) {
+        return Err(ExecError::new(
+            ExecErrorKind::InvalidInput,
+            format!("unknown timezone: {zone}"),
+        ));
+    }
+    match value {
+        Value::Timestamp(micros) => timezone::local_to_utc(*micros, zone)
+            .map(Value::Timestamptz)
+            .map_err(|error| timezone_exec_error(error, zone)),
+        Value::Date(days) => {
+            let micros = time::date_to_micros(*days).map_err(time_error)?;
+            timezone::local_to_utc(micros, zone)
+                .map(Value::Timestamptz)
+                .map_err(|error| timezone_exec_error(error, zone))
+        }
+        Value::Timestamptz(micros) => timezone::utc_to_local(*micros, zone)
+            .map(Value::Timestamp)
+            .map_err(|error| timezone_exec_error(error, zone)),
+        other => Err(ExecError::new(
+            ExecErrorKind::Type,
+            format!(
+                "timezone requires a timestamp or date: actual={}",
+                other.data_type()
+            ),
+        )),
+    }
+}
+
+/// タイムゾーン変換のエラーを実行エラーへ変換する。
+fn timezone_exec_error(error: time::TimeError, zone: &str) -> ExecError {
+    match error {
+        time::TimeError::InvalidFormat => ExecError::new(
+            ExecErrorKind::InvalidInput,
+            format!("unknown timezone: {zone}"),
+        ),
+        time::TimeError::OutOfRange => ExecError::new(
+            ExecErrorKind::Overflow,
+            format!("timezone conversion is out of range: zone={zone}"),
+        ),
+        time::TimeError::InvalidDate => ExecError::new(
+            ExecErrorKind::InvalidInput,
+            format!("invalid timestamp for timezone: zone={zone}"),
+        ),
+    }
+}
+
+/// 数値構文の INTERVAL の、単位を表す関数名を返す。
+fn interval_unit_function_name(unit: IntervalUnit) -> &'static str {
+    match unit {
+        IntervalUnit::Year => "to_years",
+        IntervalUnit::Quarter => "to_quarters",
+        IntervalUnit::Month => "to_months",
+        IntervalUnit::Week => "to_weeks",
+        IntervalUnit::Day => "to_days",
+        IntervalUnit::Hour => "to_hours",
+        IntervalUnit::Minute => "to_minutes",
+        IntervalUnit::Second => "to_seconds",
+        IntervalUnit::Millisecond => "to_milliseconds",
+        IntervalUnit::Microsecond => "to_microseconds",
+        IntervalUnit::Decade => "to_decades",
+        IntervalUnit::Century => "to_centuries",
+        IntervalUnit::Millennium => "to_millennia",
+    }
+}
+
+/// 数値構文の INTERVAL の引数を DOUBLE へ変換する。
+///
+/// DuckDB と同じく、真偽値と数値の文字列を受け付ける。NULL は呼び出し側で扱う。
+fn interval_number_argument(
+    function: ScalarFunction,
+    value: &Value,
+    index: usize,
+) -> Result<f64, ExecError> {
+    match value {
+        Value::Boolean(value) => Ok(if *value { 1.0 } else { 0.0 }),
+        Value::Int32(value) => Ok(f64::from(*value)),
+        Value::Int64(value) => Ok(*value as f64),
+        Value::Int128(value) => Ok(*value as f64),
+        Value::Float32(value) => Ok(f64::from(*value)),
+        Value::Float64(value) => Ok(*value),
+        Value::Decimal(decimal) => Ok(decimal.to_f64()),
+        Value::Varchar(text) => text.trim().parse::<f64>().map_err(|_| {
+            ExecError::new(
+                ExecErrorKind::InvalidInput,
+                format!("could not convert string to interval number: value={text}"),
+            )
+        }),
+        other => Err(ExecError::new(
+            ExecErrorKind::Type,
+            format!(
+                "numeric argument required: function={}, index={index}, actual={}",
+                function.name(),
+                other.data_type()
+            ),
+        )),
     }
 }
 

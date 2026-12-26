@@ -18,6 +18,7 @@ use ake_sql::batch::Batch;
 use ake_sql::binder::bind;
 use ake_sql::decimal::Decimal;
 use ake_sql::executor::execute;
+use ake_sql::interval::Interval;
 use ake_sql::optimize::optimize;
 use ake_sql::parser::parse;
 use ake_sql::plan::{LogicalPlan, QueryPlan};
@@ -348,6 +349,14 @@ fn cell_value(cell: &CellInput, data_type: Type, nullable: bool) -> Value {
         Type::Time => {
             // TIME は 24:00:00 までの範囲へ折り返す。
             Value::Time(cell.integer.rem_euclid(86_400_000_001))
+        }
+        Type::Interval => {
+            // 構造化入力の型選択では INTERVAL を生成しないが、網羅性のために扱う。
+            Value::Interval(Interval::new(
+                cell.integer as i32,
+                cell.integer as i32,
+                cell.integer,
+            ))
         }
         Type::Null => Value::Null,
     }

@@ -4,6 +4,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use crate::decimal::Decimal;
+use crate::interval::Interval;
 use crate::types::Type;
 
 /// SQL の値。
@@ -37,6 +38,8 @@ pub enum Value {
     Date(i32),
     /// 時刻。真夜中からのマイクロ秒。
     Time(i64),
+    /// 時間間隔。暦月、暦日、マイクロ秒を別々に持つ。
+    Interval(Interval),
 }
 
 impl Value {
@@ -60,6 +63,7 @@ impl Value {
             Self::Timestamptz(_) => Type::Timestamptz,
             Self::Date(_) => Type::Date,
             Self::Time(_) => Type::Time,
+            Self::Interval(_) => Type::Interval,
         }
     }
 
@@ -143,6 +147,11 @@ mod tests {
         );
         assert_eq!(Value::Date(1).data_type(), Type::Date, "Date の型は DATE");
         assert_eq!(Value::Time(1).data_type(), Type::Time, "Time の型は TIME");
+        assert_eq!(
+            Value::Interval(crate::interval::Interval::new(1, 2, 3)).data_type(),
+            Type::Interval,
+            "Interval の型は INTERVAL"
+        );
     }
 
     #[test]

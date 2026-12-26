@@ -13,13 +13,14 @@ use core::fmt;
 
 use crate::aggregate::AggregateFunction;
 use crate::ast::{
-    AggregateArgument, Expr, Ident, JoinKind, OrderByAll, OrderByExpr, SelectExpr, SelectStatement,
-    SetOperation, SetOperationKind, Statement, TableFactor, TableRef, WindowFrame,
+    AggregateArgument, CurrentTimeKind, Expr, Ident, JoinKind, OrderByAll, OrderByExpr, SelectExpr,
+    SelectStatement, SetOperation, SetOperationKind, Statement, TableFactor, TableRef, WindowFrame,
     WindowFrameBound, WindowFrameUnits, WindowFunction,
 };
 use crate::cast::{self, TypeError};
 use crate::display::format_expr;
 use crate::function::ScalarFunction;
+use crate::interval;
 use crate::literal::Literal;
 use crate::operator::BinaryOp;
 use crate::plan::{
@@ -105,7 +106,20 @@ impl core::error::Error for BindError {}
 
 /// 文を束縛する。
 pub fn bind<'a>(schema: &'a TableSchema, statement: &'a Statement) -> Result<QueryPlan, BindError> {
-    bind_catalog(core::slice::from_ref(schema), statement)
+    bind_with_now(schema, statement, None)
+}
+
+/// 現在時刻を渡して文を束縛する。
+///
+/// `now_micros` は UTC の 1970-01-01 00:00:00 からのマイクロ秒である。現在時刻を
+/// 使う式を含む文で `None` を渡すと束縛エラーになる。1 つの文の中では同じ時刻を
+/// 使う。
+pub fn bind_with_now<'a>(
+    schema: &'a TableSchema,
+    statement: &'a Statement,
+    now_micros: Option<i64>,
+) -> Result<QueryPlan, BindError> {
+    bind_catalog_with_now(core::slice::from_ref(schema), statement, now_micros)
 }
 
 /// 複数のテーブルを持つカタログに対して文を束縛する。
@@ -113,8 +127,17 @@ pub fn bind_catalog<'a>(
     catalog: &'a [TableSchema],
     statement: &'a Statement,
 ) -> Result<QueryPlan, BindError> {
+    bind_catalog_with_now(catalog, statement, None)
+}
+
+/// 現在時刻を渡して、複数のテーブルを持つカタログに対して文を束縛する。
+pub fn bind_catalog_with_now<'a>(
+    catalog: &'a [TableSchema],
+    statement: &'a Statement,
+    now_micros: Option<i64>,
+) -> Result<QueryPlan, BindError> {
     match statement {
-        Statement::Select(select) => Binder::new(catalog).bind_select(select),
+        Statement::Select(select) => Binder::new(catalog, now_micros).bind_select(select),
     }
 }
 
@@ -331,6 +354,8 @@ struct Binder<'a> {
     select_aliases: Vec<(String, BoundExpr)>,
     /// 選択リストの別名とテーブルのカラムのどちらを優先するか。
     select_alias_mode: SelectAliasMode,
+    /// クエリで使う現在時刻。UTC の 1970-01-01 00:00:00 からのマイクロ秒。
+    now_micros: Option<i64>,
 }
 
 /// 選択リストの別名とテーブルのカラムの優先順位。
@@ -346,7 +371,7 @@ enum SelectAliasMode {
 
 impl<'a> Binder<'a> {
     /// 束縛の状態を作る。
-    fn new(catalog: &'a [TableSchema]) -> Self {
+    fn new(catalog: &'a [TableSchema], now_micros: Option<i64>) -> Self {
         Self {
             catalog,
             ctes: Vec::new(),
@@ -356,6 +381,7 @@ impl<'a> Binder<'a> {
             windows: Vec::new(),
             select_aliases: Vec::new(),
             select_alias_mode: SelectAliasMode::None,
+            now_micros,
         }
     }
 
@@ -1247,7 +1273,7 @@ impl<'a> Binder<'a> {
         select: &'a SelectStatement,
         allow_outer: bool,
     ) -> Result<QueryPlan, BindError> {
-        let mut binder = Binder::new(self.catalog);
+        let mut binder = Binder::new(self.catalog, self.now_micros);
         binder.ctes = self.ctes.clone();
         if allow_outer {
             let mut outer_scopes = Vec::with_capacity(self.outer_scopes.len() + 1);
@@ -1714,6 +1740,14 @@ impl<'a> Binder<'a> {
                         {
                             return use_select_alias(alias, context, *span);
                         }
+                        // 裸の current_timestamp などは、外側のカラムより優先する。
+                        // 同じ名前のカラムが今のスコープにある場合は、上のカラム解決で
+                        // 先に選ばれている。
+                        if qualifier.is_none()
+                            && let Some(kind) = CurrentTimeKind::from_bare_name(&name.value)
+                        {
+                            return self.current_time_literal(kind, *span);
+                        }
                         match self.resolve_outer_column(qualifier.as_ref(), name, *span)? {
                             Some((level, index, data_type)) => Ok(BoundExpr::OuterColumn {
                                 level,
@@ -1727,6 +1761,7 @@ impl<'a> Binder<'a> {
                 }
             }
             Expr::Literal { literal, span } => self.bind_literal(literal, *span),
+            Expr::CurrentTime { kind, span } => self.current_time_literal(*kind, *span),
             Expr::Unary { op, expr, span } => {
                 let inner = self.bind_expr(expr, context)?;
                 let result = cast::unary_result_type(*op, inner.data_type())
@@ -2083,12 +2118,73 @@ impl<'a> Binder<'a> {
                 for argument in arguments {
                     bound.push(self.bind_expr(argument, context)?);
                 }
+                // time_bucket の幅は文字列リテラルを INTERVAL へ暗黙変換する。
+                // DuckDB は VARCHAR の列や明示キャストを変換しないため、リテラルだけを扱う。
+                if *function == ScalarFunction::TimeBucket {
+                    let width_literal = match bound.first() {
+                        Some(BoundExpr::Literal {
+                            value: Value::Varchar(text),
+                        }) => Some(text.clone()),
+                        _ => None,
+                    };
+                    if let Some(text) = width_literal {
+                        let parsed = interval::parse_interval(&text).map_err(|error| {
+                            BindError::new(
+                                BindErrorKind::Type,
+                                *span,
+                                format!("time_bucket width is not a valid interval: {error}"),
+                            )
+                        })?;
+                        bound[0] = BoundExpr::Literal {
+                            value: Value::Interval(parsed),
+                        };
+                    }
+                }
+                // time_bucket の 3 引数目が文字列リテラルで、2 引数目が DATE か
+                // TIMESTAMP の場合は、offset と origin のどちらにも解釈できて
+                // DuckDB と同じく曖昧になる。TIMESTAMPTZ ならタイムゾーンに一意に決まる。
+                if *function == ScalarFunction::TimeBucket && bound.len() == 3 {
+                    let timestamp_like =
+                        matches!(bound[1].data_type(), Type::Date | Type::Timestamp);
+                    let modifier_literal = matches!(
+                        &bound[2],
+                        BoundExpr::Literal {
+                            value: Value::Varchar(_)
+                        }
+                    );
+                    if timestamp_like && modifier_literal {
+                        return Err(BindError::new(
+                            BindErrorKind::Type,
+                            *span,
+                            "time_bucket modifier is ambiguous for a string literal",
+                        ));
+                    }
+                }
                 let argument_types: Vec<Type> =
                     bound.iter().map(|argument| argument.data_type()).collect();
                 let mut data_type = function
                     .return_type(&argument_types)
                     .map_err(|error| BindError::from_type(error, *span))?;
                 validate_scalar_function_arguments(*function, &bound, *span)?;
+                // time_bucket の origin は DATE / TIMESTAMP / TIMESTAMPTZ を混ぜられる。
+                // 結果型とオペランドの型をそろえるため、共通型へ変換してから実行する。
+                if *function == ScalarFunction::TimeBucket && bound.len() == 3 {
+                    let origin_like =
+                        |ty: Type| matches!(ty, Type::Date | Type::Timestamp | Type::Timestamptz);
+                    if origin_like(bound[1].data_type()) && origin_like(bound[2].data_type()) {
+                        let time_arg = bound.remove(1);
+                        let origin_arg = bound.remove(1);
+                        bound.insert(1, cast_to(time_arg, data_type, *span)?);
+                        bound.insert(2, cast_to(origin_arg, data_type, *span)?);
+                    } else if matches!(bound[1].data_type(), Type::Date | Type::Timestamp)
+                        && bound[2].data_type() == Type::Varchar
+                    {
+                        // DATE と TIMESTAMP に VARCHAR の 3 引数目を渡した場合は、
+                        // タイムゾーンを適用するため TIMESTAMPTZ へ変換する。
+                        let time_arg = bound.remove(1);
+                        bound.insert(1, cast_to(time_arg, data_type, *span)?);
+                    }
+                }
                 // strptime は書式の内容で戻り値型が TIMESTAMP と TIMESTAMPTZ に分かれる。
                 // DuckDB は書式が定数式であることを要求するが、Ake は文字列リテラルと
                 // NULL だけを受け付け、書式の内容を束縛時に確認する。
@@ -2326,6 +2422,47 @@ impl<'a> Binder<'a> {
             Literal::Timestamptz(value) => Value::Timestamptz(*value),
             Literal::Date(value) => Value::Date(*value),
             Literal::Time(value) => Value::Time(*value),
+            Literal::Interval(value) => Value::Interval(*value),
+        };
+        Ok(BoundExpr::Literal { value })
+    }
+
+    /// 現在時刻の式をリテラルへ束縛する。
+    ///
+    /// 時計を持たないため、時刻は `bind_with_now` で渡されたものだけを使う。
+    /// 時刻が渡されていない場合は束縛エラーにする。
+    fn current_time_literal(
+        &self,
+        kind: CurrentTimeKind,
+        span: Span,
+    ) -> Result<BoundExpr, BindError> {
+        let Some(now_micros) = self.now_micros else {
+            return Err(BindError::new(
+                BindErrorKind::Unsupported,
+                span,
+                "current time is not available",
+            ));
+        };
+        let value = match kind.data_type() {
+            Type::Timestamptz => Value::Timestamptz(now_micros),
+            Type::Timestamp => Value::Timestamp(now_micros),
+            Type::Date => {
+                Value::Date(crate::time::date_from_micros(now_micros).map_err(|error| {
+                    BindError::new(
+                        BindErrorKind::Type,
+                        span,
+                        format!("current time is out of date range: {error}"),
+                    )
+                })?)
+            }
+            Type::Time => Value::Time(crate::time::time_from_micros(now_micros)),
+            _ => {
+                return Err(BindError::new(
+                    BindErrorKind::Unsupported,
+                    span,
+                    "unsupported current time type",
+                ));
+            }
         };
         Ok(BoundExpr::Literal { value })
     }
@@ -2350,34 +2487,15 @@ impl<'a> Binder<'a> {
                 result: Type::Boolean,
             });
         }
-        if op == BinaryOp::Concat {
-            // 連結のオペランドは変換せず、評価時に型ごとの文字列またはバイト列へ直す
-            let result = cast::binary_result_type(op, left.data_type(), right.data_type())
-                .map_err(|error| BindError::from_type(error, span))?;
-            return Ok(BoundExpr::Binary {
-                op,
-                left: Box::new(left),
-                right: Box::new(right),
-                result,
-            });
-        }
-        let result = cast::binary_result_type(op, left.data_type(), right.data_type())
+        let types = cast::binary_operation_types(op, left.data_type(), right.data_type())
             .map_err(|error| BindError::from_type(error, span))?;
-        let left = if result == Type::Null {
-            left
-        } else {
-            cast_to(left, result, span)?
-        };
-        let right = if result == Type::Null {
-            right
-        } else {
-            cast_to(right, result, span)?
-        };
+        let left = cast_to(left, types.left, span)?;
+        let right = cast_to(right, types.right, span)?;
         Ok(BoundExpr::Binary {
             op,
             left: Box::new(left),
             right: Box::new(right),
-            result,
+            result: types.result,
         })
     }
 

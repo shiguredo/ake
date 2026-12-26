@@ -322,6 +322,58 @@ test("timestamp のフィルタはマイクロ秒の bigint で扱う", () => {
   );
 });
 
+test("date は日数の number、time はマイクロ秒の bigint でフィルタと統計を扱う", () => {
+  const fields = [
+    { name: "day", type: "date", nullable: false, id: 60 },
+    { name: "clock", type: "time", nullable: false, id: 61 },
+  ] as const;
+  validateFilter(fields, { column: "day", op: "eq", value: 19_862 });
+  assert.throws(() => {
+    validateFilter(fields, { column: "day", op: "eq", value: 1.5 });
+  }, RangeError);
+  validateFilter(fields, { column: "clock", op: "eq", value: 1n });
+  assert.throws(() => {
+    validateFilter(fields, { column: "clock", op: "eq", value: 1 });
+  }, RangeError);
+
+  // 統計の境界も、date は 4 バイト、time は 8 バイトのリトルエンディアンで読む
+  const statistics: ManifestColumnStatistics = {
+    columnSizes: new Map(),
+    valueCounts: new Map([
+      [60, 2n],
+      [61, 2n],
+    ]),
+    nullValueCounts: new Map([
+      [60, 0n],
+      [61, 0n],
+    ]),
+    lowerBounds: new Map([
+      [60, int32Bytes(0)],
+      [61, int64Bytes(0n)],
+    ]),
+    upperBounds: new Map([
+      [60, int32Bytes(1000)],
+      [61, int64Bytes(1000n)],
+    ]),
+  };
+  assert.equal(
+    mayMatchStatistics(statistics, fields, { column: "day", op: "eq", value: 500 }),
+    true,
+  );
+  assert.equal(
+    mayMatchStatistics(statistics, fields, { column: "day", op: "gt", value: 1000 }),
+    false,
+  );
+  assert.equal(
+    mayMatchStatistics(statistics, fields, { column: "clock", op: "eq", value: 500n }),
+    true,
+  );
+  assert.equal(
+    mayMatchStatistics(statistics, fields, { column: "clock", op: "gt", value: 1000n }),
+    false,
+  );
+});
+
 test("統計から一致しないと分かるファイルは読まない", () => {
   const statistics = statisticsOf(10, 20);
   assert.equal(

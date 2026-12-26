@@ -93,3 +93,15 @@ export function nullableRow(index: number): NullableRow {
     payload: index % 9 === 0 ? undefined : Uint8Array.of(index % 256, 255),
   };
 }
+
+/** DATE と TIME のカラムを持つテーブルのスキーマ */
+export const DATE_TIME_SCHEMA = {
+  day: "date",
+  clock: "time",
+} as const;
+
+/** DATE と TIME のカラムに入れる 2 行分の値 */
+export const DATE_TIME_ROWS = [
+  { day: 19_862, clock: 45_296_789_123n },
+  { day: -1, clock: 0n },
+] as const;

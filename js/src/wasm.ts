@@ -39,6 +39,8 @@ const COLUMN_TYPES: Readonly<Record<ValueType, ColumnType>> = {
   int32: ColumnType.Int32,
   int64: ColumnType.Int64,
   timestamp: ColumnType.Timestamp,
+  date: ColumnType.Date,
+  time: ColumnType.Time,
   float32: ColumnType.Float32,
   float64: ColumnType.Float64,
   binary: ColumnType.Binary,
@@ -1111,6 +1113,14 @@ export class AkeEngine {
       }
       case "timestamp": {
         engine.batchAddTimestamp(column.values);
+        return;
+      }
+      case "date": {
+        engine.batchAddDate(column.values);
+        return;
+      }
+      case "time": {
+        engine.batchAddTime(column.values);
         return;
       }
       case "float32": {

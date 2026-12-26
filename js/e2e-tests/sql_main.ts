@@ -175,6 +175,16 @@ function akeValueAt(column: QueryColumn, index: number): unknown {
       // 真夜中からのマイクロ秒
       return (values[index] ?? 0n).toString();
     }
+    case "interval": {
+      if (!Array.isArray(values)) {
+        throw new TypeError(`unexpected interval column values: column=${column.name}`);
+      }
+      const value: unknown = values[index];
+      if (typeof value !== "string") {
+        throw new TypeError(`unexpected interval value: column=${column.name}`);
+      }
+      return value;
+    }
     case "int128": {
       if (!Array.isArray(values)) {
         throw new TypeError(`unexpected int128 column values: column=${column.name}`);
@@ -322,6 +332,13 @@ function duckValueOf(type: QueryColumnType, column: string, value: unknown): unk
         `unexpected DuckDB time value: column=${column}, value=${describeValue(value)}, type=${typeof value}`,
       );
     }
+    case "interval": {
+      // DuckDB-Wasm の Arrow の interval は Arrow JS が解釈できず、日数や
+      // マイクロ秒が失われる。比較するときは CAST(interval AS VARCHAR) を使う。
+      throw new Error(
+        `DuckDB-Wasm の interval は直接比較できないため CAST(... AS VARCHAR) を使う: column=${column}`,
+      );
+    }
     case "string": {
       if (typeof value === "string") {
         return value;
@@ -413,9 +430,15 @@ async function compareQueries(
 ): Promise<number> {
   let compared = 0;
   for (const query of queries) {
-    const ake = await store.query(query.ake);
-    const duckRows = await duckdb.query(query.duckdb);
-    assertQueryResult(query.ake, ake, duckRows);
+    try {
+      const ake = await store.query(query.ake);
+      const duckRows = await duckdb.query(query.duckdb);
+      assertQueryResult(query.ake, ake, duckRows);
+    } catch (error) {
+      throw new Error(`query comparison failed: sql=${query.ake}, error=${errorMessage(error)}`, {
+        cause: error,
+      });
+    }
     compared += 1;
   }
   return compared;
@@ -905,6 +928,45 @@ async function timestampScenario(): Promise<Readonly<Record<string, unknown>>> {
         ake: "SELECT make_date(NULL, NULL, NULL) AS d, make_time(NULL, NULL, NULL) AS t, last_day(NULL) AS l FROM events ORDER BY recorded_at",
         duckdb: `SELECT make_date(NULL, NULL, NULL) AS d, make_time(NULL, NULL, NULL) AS t, last_day(NULL) AS l FROM ${scan} ORDER BY recorded_at`,
       },
+      // INTERVAL の表記、演算、時間型との算術を比較する。
+      // DuckDB-Wasm の INTERVAL は直接取り出せないため文字列へ変換する。
+      {
+        ake: "SELECT CAST(INTERVAL '1 month 2 days 3 hours' AS VARCHAR) AS iv, CAST(INTERVAL '1 month' + INTERVAL '2 days' AS VARCHAR) AS sum_iv, CAST(INTERVAL '1 hour' * 2.5 AS VARCHAR) AS mul_iv, CAST(TIMESTAMP '2024-01-31 00:00:00' + INTERVAL '1 month' AS VARCHAR) AS month_end, CAST(DATE '2024-01-01' + INTERVAL '1 day' AS VARCHAR) AS date_add, CAST(DATE '2024-01-02' - DATE '2024-01-01' AS VARCHAR) AS date_diff, CAST(TIME '23:00:00' + INTERVAL '2 hours' AS VARCHAR) AS time_wrap, CAST(TIMESTAMPTZ '2024-01-02 00:00:00+00' - TIMESTAMPTZ '2024-01-01 00:00:00+00' AS VARCHAR) AS tstz_diff FROM events ORDER BY recorded_at",
+        duckdb: `SELECT CAST(INTERVAL '1 month 2 days 3 hours' AS VARCHAR) AS iv, CAST(INTERVAL '1 month' + INTERVAL '2 days' AS VARCHAR) AS sum_iv, CAST(INTERVAL '1 hour' * 2.5 AS VARCHAR) AS mul_iv, CAST(TIMESTAMP '2024-01-31 00:00:00' + INTERVAL '1 month' AS VARCHAR) AS month_end, CAST(DATE '2024-01-01' + INTERVAL '1 day' AS VARCHAR) AS date_add, CAST(DATE '2024-01-02' - DATE '2024-01-01' AS VARCHAR) AS date_diff, CAST(TIME '23:00:00' + INTERVAL '2 hours' AS VARCHAR) AS time_wrap, CAST(TIMESTAMPTZ '2024-01-02 00:00:00+00' - TIMESTAMPTZ '2024-01-01 00:00:00+00' AS VARCHAR) AS tstz_diff FROM ${scan} ORDER BY recorded_at`,
+      },
+      {
+        ake: "SELECT INTERVAL '1 month' = INTERVAL '30 days' AS eq_month, INTERVAL '1 day' = INTERVAL '24 hours' AS eq_day, INTERVAL '1 month' < INTERVAL '31 days' AS lt_month FROM events ORDER BY recorded_at",
+        duckdb: `SELECT INTERVAL '1 month' = INTERVAL '30 days' AS eq_month, INTERVAL '1 day' = INTERVAL '24 hours' AS eq_day, INTERVAL '1 month' < INTERVAL '31 days' AS lt_month FROM ${scan} ORDER BY recorded_at`,
+      },
+      {
+        ake: "SELECT CAST(avg(x) AS VARCHAR) AS avg_iv FROM (SELECT INTERVAL '1 month' AS x FROM events UNION ALL SELECT INTERVAL '2 days' AS x FROM events) AS t",
+        duckdb: `SELECT CAST(avg(x) AS VARCHAR) AS avg_iv FROM (SELECT INTERVAL '1 month' AS x FROM ${scan} UNION ALL SELECT INTERVAL '2 days' AS x FROM ${scan}) AS t`,
+      },
+      // AT TIME ZONE と timezone 関数を、夏時間の境界も含めて比較する。
+      {
+        ake: "SELECT CAST(TIMESTAMP '2024-03-10 02:30:00' AT TIME ZONE 'America/New_York' AS VARCHAR) AS gap, CAST(TIMESTAMPTZ '2024-11-03 01:30:00+00' AT TIME ZONE 'America/New_York' AS VARCHAR) AS fold, CAST(TIMESTAMPTZ '2024-07-01 00:00:00+00' AT TIME ZONE 'America/New_York' AS VARCHAR) AS summer, CAST(timezone('Asia/Tokyo', TIMESTAMP '2024-01-01 00:00:00') AS VARCHAR) AS tokyo FROM events ORDER BY recorded_at",
+        duckdb: `SELECT CAST(TIMESTAMP '2024-03-10 02:30:00' AT TIME ZONE 'America/New_York' AS VARCHAR) AS gap, CAST(TIMESTAMPTZ '2024-11-03 01:30:00+00' AT TIME ZONE 'America/New_York' AS VARCHAR) AS fold, CAST(TIMESTAMPTZ '2024-07-01 00:00:00+00' AT TIME ZONE 'America/New_York' AS VARCHAR) AS summer, CAST(timezone('Asia/Tokyo', TIMESTAMP '2024-01-01 00:00:00') AS VARCHAR) AS tokyo FROM ${scan} ORDER BY recorded_at`,
+      },
+      {
+        ake: "SELECT timezone(TIMESTAMP '2024-01-01 00:00:00') AS tz_offset, timezone(TIMESTAMPTZ '2024-01-01 00:00:00+00') AS offset_tz FROM events ORDER BY recorded_at",
+        duckdb: `SELECT timezone(TIMESTAMP '2024-01-01 00:00:00') AS tz_offset, timezone(TIMESTAMPTZ '2024-01-01 00:00:00+00') AS offset_tz FROM ${scan} ORDER BY recorded_at`,
+      },
+      // time_bucket を入力の型、offset、origin、タイムゾーン、文字列幅で比較する。
+      // DuckDB-Wasm は time_bucket の TIME オーバーロードを持たないため、TIME は
+      // Rust のテストで確かめる。
+      {
+        ake: "SELECT time_bucket(INTERVAL '1 day', TIMESTAMP '2024-01-15 12:34:56') AS ts_day, time_bucket(INTERVAL '1 month', TIMESTAMP '2024-03-15 12:34:56') AS ts_month, time_bucket(INTERVAL '1 day', recorded_at) AS recorded_day, time_bucket(INTERVAL '1 day', recorded_at, 'Asia/Tokyo') AS recorded_tokyo FROM events ORDER BY recorded_at",
+        duckdb: `SELECT time_bucket(INTERVAL '1 day', TIMESTAMP '2024-01-15 12:34:56') AS ts_day, time_bucket(INTERVAL '1 month', TIMESTAMP '2024-03-15 12:34:56') AS ts_month, time_bucket(INTERVAL '1 day', recorded_at) AS recorded_day, time_bucket(INTERVAL '1 day', recorded_at, 'Asia/Tokyo') AS recorded_tokyo FROM ${scan} ORDER BY recorded_at`,
+      },
+      {
+        ake: "SELECT time_bucket('1 day', TIMESTAMP '2024-01-15 12:34:56') AS text_width, time_bucket(INTERVAL '1 day', DATE '2024-01-15') AS date_bucket FROM events ORDER BY recorded_at",
+        duckdb: `SELECT time_bucket('1 day', TIMESTAMP '2024-01-15 12:34:56') AS text_width, time_bucket(INTERVAL '1 day', DATE '2024-01-15') AS date_bucket FROM ${scan} ORDER BY recorded_at`,
+      },
+      // date_part と EXTRACT を DATE、TIME、INTERVAL に対して比較する。
+      {
+        ake: "SELECT date_part('year', INTERVAL '14 months') AS iv_year, date_part('quarter', INTERVAL '-14 months') AS iv_quarter, date_part('hour', INTERVAL '25 hours') AS iv_hour, date_part('epoch', INTERVAL '1 month') AS iv_epoch, date_part('day', DATE '2024-03-15') AS date_day, date_part('hour', TIME '12:34:56') AS time_hour, EXTRACT(month FROM DATE '2024-03-15') AS date_month FROM events ORDER BY recorded_at",
+        duckdb: `SELECT date_part('year', INTERVAL '14 months') AS iv_year, date_part('quarter', INTERVAL '-14 months') AS iv_quarter, date_part('hour', INTERVAL '25 hours') AS iv_hour, date_part('epoch', INTERVAL '1 month') AS iv_epoch, date_part('day', DATE '2024-03-15') AS date_day, date_part('hour', TIME '12:34:56') AS time_hour, EXTRACT(month FROM DATE '2024-03-15') AS date_month FROM ${scan} ORDER BY recorded_at`,
+      },
     ]);
 
     const result = await store.query("SELECT recorded_at FROM events ORDER BY recorded_at");
@@ -925,11 +987,138 @@ async function timestampScenario(): Promise<Readonly<Record<string, unknown>>> {
   }
 }
 
+/**
+ * 現在時刻の式を確かめる
+ *
+ * DuckDB と比較できないため、同じクエリの中の一貫性と、実行時の実時刻との近さを
+ * 確かめる。現在時刻は Store の論理壁時計からクエリごとに 1 度だけ読み取られる。
+ */
+async function currentTimeScenario(): Promise<Readonly<Record<string, unknown>>> {
+  const directory = `sql-current-time-${crypto.randomUUID()}`;
+  const store = await Store.open({
+    directory,
+    compaction: { automatic: false },
+  });
+  try {
+    const table = await store.openTable("events", { id: "int64" });
+    table.append({ id: 1n });
+    await store.commit();
+
+    const before = Date.now();
+    const result = await store.query(
+      "SELECT now() AS now_ts, current_timestamp AS current_ts, transaction_timestamp() AS transaction_ts, get_current_timestamp() AS get_ts, localtimestamp AS local_ts, current_localtimestamp() AS local_ts2, current_date AS current_date_bare, current_date() AS current_date_call, today() AS today_call, localtime AS local_time, current_localtime() AS local_time2 FROM events LIMIT 1",
+    );
+    const after = Date.now();
+
+    const expectedTypes: Readonly<Record<string, QueryColumnType>> = {
+      now_ts: "timestamptz",
+      current_ts: "timestamptz",
+      transaction_ts: "timestamptz",
+      get_ts: "timestamptz",
+      local_ts: "timestamp",
+      local_ts2: "timestamp",
+      current_date_bare: "date",
+      current_date_call: "date",
+      today_call: "date",
+      local_time: "time",
+      local_time2: "time",
+    };
+    if (result.rowCount !== 1) {
+      throw new Error(`現在時刻の結果が 1 行でない: actual=${result.rowCount}`);
+    }
+    const columns = new Map(result.columns.map((column) => [column.name, column]));
+    for (const [name, expectedType] of Object.entries(expectedTypes)) {
+      const column = columns.get(name);
+      if (column === undefined) {
+        throw new Error(`現在時刻のカラムが足りない: name=${name}`);
+      }
+      if (column.type !== expectedType) {
+        throw new Error(
+          `現在時刻の型が違う: name=${name}, expected=${expectedType}, actual=${column.type}`,
+        );
+      }
+    }
+    const valueOf = (name: string): string => {
+      const column = columns.get(name);
+      if (column === undefined) {
+        throw new Error(`現在時刻のカラムが足りない: name=${name}`);
+      }
+      const value = akeValueAt(column, 0);
+      if (typeof value !== "string") {
+        throw new TypeError(`現在時刻の値が文字列でない: name=${name}, type=${typeof value}`);
+      }
+      return value;
+    };
+
+    const nowText = valueOf("now_ts");
+    const nowMicros = BigInt(nowText);
+    // 同じクエリの中の現在時刻は、どの書き方でも同じ instant になる。
+    for (const name of ["current_ts", "transaction_ts", "get_ts", "local_ts", "local_ts2"]) {
+      if (valueOf(name) !== nowText) {
+        throw new Error(`同じクエリの現在時刻が一致しない: name=${name}, now=${nowText}`);
+      }
+    }
+    const microsPerDay = 86_400_000_000n;
+    const currentDate = valueOf("current_date_bare");
+    const expectedDate = (nowMicros / microsPerDay).toString();
+    for (const name of ["current_date_call", "today_call"]) {
+      if (valueOf(name) !== currentDate || currentDate !== expectedDate) {
+        throw new Error(
+          `現在日付が一致しない: name=${name}, expected=${expectedDate}, actual=${valueOf(name)}`,
+        );
+      }
+    }
+    const localTime = valueOf("local_time");
+    const expectedTime = (nowMicros % microsPerDay).toString();
+    if (localTime !== expectedTime || valueOf("local_time2") !== expectedTime) {
+      throw new Error(
+        `現在時刻の時刻成分が一致しない: expected=${expectedTime}, localtime=${localTime}, current_localtime=${valueOf("local_time2")}`,
+      );
+    }
+    // 現在時刻はエンジンの論理壁時計から取る。クエリの実行前後で挟んだ実時刻と
+    // 比べ、分単位でずれていないことを確かめる。
+    const tolerance = 60_000;
+    if (
+      nowMicros < BigInt(before - tolerance) * 1000n ||
+      nowMicros > BigInt(after + tolerance) * 1000n
+    ) {
+      throw new Error(
+        `現在時刻が実行時の実時刻から離れている: now=${nowText}, before=${before}, after=${after}`,
+      );
+    }
+    // 別のクエリでは時刻が戻らない。
+    const second = await store.query("SELECT now() AS now_ts FROM events LIMIT 1");
+    const [secondColumn] = second.columns;
+    if (secondColumn === undefined) {
+      throw new Error("2 回目の現在時刻のカラムがない");
+    }
+    const secondValue = akeValueAt(secondColumn, 0);
+    if (typeof secondValue !== "string") {
+      throw new TypeError(`2 回目の現在時刻が文字列でない: type=${typeof secondValue}`);
+    }
+    const secondMicros = BigInt(secondValue);
+    if (secondMicros < nowMicros) {
+      throw new Error(`2 回目の現在時刻が戻っている: first=${nowText}, second=${secondValue}`);
+    }
+    return {
+      now: nowText,
+      currentDate,
+      localTime,
+      types: expectedTypes,
+      second: secondValue,
+    };
+  } finally {
+    await store.close().catch(() => {});
+    await Store.destroy(directory).catch(() => {});
+  }
+}
+
 /** すべてのシナリオを実行する */
 async function runAll(): Promise<readonly SqlScenarioResult[]> {
   return [
     await runScenario("basic", basicScenario),
     await runScenario("timestamp", timestampScenario),
+    await runScenario("currentTime", currentTimeScenario),
   ];
 }
 

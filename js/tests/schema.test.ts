@@ -221,6 +221,76 @@ test("TIMESTAMP は UTC のマイクロ秒を bigint で受け付け、i64 の�
   );
 });
 
+test("DATE は日数を number で、TIME はマイクロ秒を bigint で受け付け、範囲外を拒否する", () => {
+  const fields: readonly FieldDefinition[] = [
+    { name: "day", type: "date", nullable: false },
+    { name: "clock", type: "time", nullable: false },
+  ];
+  const buffer = new RowBuffer(fields);
+  buffer.append({ day: -2_147_483_648, clock: -(2n ** 63n) });
+  buffer.append({ day: 2_147_483_647, clock: 2n ** 63n - 1n });
+  assert.equal(buffer.rowCount, 2);
+
+  assert.throws(
+    () => {
+      buffer.append({ day: 0.5, clock: 0n });
+    },
+    TypeError,
+    "column=day, type=date, expected an integer number, actual=number",
+  );
+  assert.throws(
+    () => {
+      buffer.append({ day: 2_147_483_648, clock: 0n });
+    },
+    RangeError,
+    "value out of range",
+  );
+  assert.throws(
+    () => {
+      buffer.append({ day: 0, clock: 1 });
+    },
+    TypeError,
+    "column=clock, type=time, expected bigint, actual=number",
+  );
+  assert.throws(
+    () => {
+      buffer.append({ day: 0, clock: 2n ** 63n });
+    },
+    RangeError,
+    "value out of range",
+  );
+  assert.equal(buffer.rowCount, 2, "拒否した行が追加されている");
+
+  // バッチでは date に Int32Array、time に BigInt64Array を受け付ける
+  assert.deepEqual(
+    columnsFromBatch(fields, {
+      day: Int32Array.of(1, -1),
+      clock: BigInt64Array.of(1n, -1n),
+    }),
+    {
+      rowCount: 2,
+      columns: [
+        { type: "date", values: Int32Array.of(1, -1) },
+        { type: "time", values: BigInt64Array.of(1n, -1n) },
+      ],
+    },
+  );
+  assert.throws(
+    () => {
+      columnsFromBatch(fields, { day: BigInt64Array.of(1n), clock: BigInt64Array.of(1n) });
+    },
+    TypeError,
+    "expected Int32Array, actual=BigInt64Array",
+  );
+  assert.throws(
+    () => {
+      columnsFromBatch(fields, { day: Int32Array.of(1), clock: Float64Array.of(1) });
+    },
+    TypeError,
+    "expected BigInt64Array, actual=Float64Array",
+  );
+});
+
 test("後ろのカラムの値が不正な行は、前のカラムも含めて追加されない", () => {
   const buffer = new RowBuffer(FIELDS);
   buffer.append({ count: 1, sequence: 1n });

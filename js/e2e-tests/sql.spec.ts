@@ -48,4 +48,12 @@ test("Store.query() の結果が DuckDB-Wasm と一致する", async ({ page }) 
     ["-1500", "1700000000123456"],
     "マイクロ秒の値を返す",
   );
+
+  const currentTime = results.find((result) => result.name === "currentTime");
+  assert.ok(currentTime !== undefined, "currentTime のシナリオがある");
+  assert.equal(
+    currentTime.ok,
+    true,
+    `currentTime のシナリオが失敗した: error=${currentTime.error ?? ""}`,
+  );
 });

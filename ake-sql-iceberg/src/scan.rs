@@ -599,6 +599,8 @@ fn parquet_type_to_sql(data_type: DataType) -> Option<Type> {
         DataType::String => Some(Type::Varchar),
         DataType::Binary => Some(Type::Binary),
         DataType::Timestamp => Some(Type::Timestamptz),
+        DataType::Date => Some(Type::Date),
+        DataType::Time => Some(Type::Time),
         DataType::Variant => None,
     }
 }
@@ -623,6 +625,8 @@ fn convert_values(
             deleted,
             Value::Timestamptz,
         )),
+        Values::Date(values) => Ok(convert_simple(values, validity, deleted, Value::Date)),
+        Values::Time(values) => Ok(convert_simple(values, validity, deleted, Value::Time)),
         Values::Variant(_) => Err(ScanError::new(
             ScanErrorKind::Unsupported,
             "unsupported parquet column type",

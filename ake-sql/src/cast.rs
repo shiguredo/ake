@@ -242,9 +242,9 @@ pub fn explicit_cast(from: Type, to: Type) -> bool {
         ) | (
             // 文字列と時間型の相互変換は明示変換だけで許可する。
             Type::Varchar,
-            Type::Timestamp | Type::Timestamptz | Type::Date | Type::Time,
+            Type::Timestamp | Type::Timestamptz | Type::Date | Type::Time | Type::Interval,
         ) | (
-            Type::Timestamp | Type::Timestamptz | Type::Date | Type::Time,
+            Type::Timestamp | Type::Timestamptz | Type::Date | Type::Time | Type::Interval,
             Type::Varchar,
         )
             | (
@@ -303,6 +303,30 @@ pub fn common_type(left: Type, right: Type) -> Option<Type> {
 
 /// 二項演算の結果型を返す。
 pub fn binary_result_type(op: BinaryOp, left: Type, right: Type) -> Result<Type, TypeError> {
+    Ok(binary_operation_types(op, left, right)?.result)
+}
+
+/// 二項演算の各オペランドの変換先と結果型。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BinaryTypes {
+    /// 左オペランドの変換先。
+    pub left: Type,
+    /// 右オペランドの変換先。
+    pub right: Type,
+    /// 演算の結果型。
+    pub result: Type,
+}
+
+/// 二項演算の各オペランドの変換先と結果型を返す。
+///
+/// 時間型の演算は、結果型とオペランドの型が一致しないことがある。たとえば
+/// `DATE + INTERVAL` は DATE を TIMESTAMP へ変換してから加算し、結果は
+/// TIMESTAMP になる。`DATE - DATE` はどちらも DATE のまま BIGINT を返す。
+pub fn binary_operation_types(
+    op: BinaryOp,
+    left: Type,
+    right: Type,
+) -> Result<BinaryTypes, TypeError> {
     match op {
         BinaryOp::Eq
         | BinaryOp::NotEq
@@ -310,8 +334,12 @@ pub fn binary_result_type(op: BinaryOp, left: Type, right: Type) -> Result<Type,
         | BinaryOp::Lte
         | BinaryOp::Gt
         | BinaryOp::Gte => {
-            common_type(left, right).ok_or(TypeError::NoCommonType { left, right })?;
-            Ok(Type::Boolean)
+            let common = common_type(left, right).ok_or(TypeError::NoCommonType { left, right })?;
+            Ok(BinaryTypes {
+                left: common,
+                right: common,
+                result: Type::Boolean,
+            })
         }
         BinaryOp::And | BinaryOp::Or => {
             for ty in [left, right] {
@@ -319,15 +347,344 @@ pub fn binary_result_type(op: BinaryOp, left: Type, right: Type) -> Result<Type,
                     return Err(TypeError::NotBoolean { ty });
                 }
             }
-            Ok(Type::Boolean)
+            Ok(BinaryTypes {
+                left: Type::Boolean,
+                right: Type::Boolean,
+                result: Type::Boolean,
+            })
         }
-        BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Mod => {
-            arithmetic_result_type(left, right)
+        BinaryOp::Add | BinaryOp::Sub => {
+            if let Some(types) = temporal_add_sub_types(op, left, right)? {
+                return Ok(types);
+            }
+            let result = arithmetic_result_type(left, right)?;
+            Ok(BinaryTypes {
+                left: result,
+                right: result,
+                result,
+            })
         }
-        BinaryOp::Div => division_result_type(left, right),
-        BinaryOp::IntDiv => integer_division_result_type(left, right),
-        BinaryOp::Concat => concat_result_type(left, right),
+        BinaryOp::Mul => {
+            if let Some(types) = interval_multiplication_types(left, right)? {
+                return Ok(types);
+            }
+            let result = arithmetic_result_type(left, right)?;
+            Ok(BinaryTypes {
+                left: result,
+                right: result,
+                result,
+            })
+        }
+        BinaryOp::Div => {
+            if let Some(types) = interval_division_types(left, right)? {
+                return Ok(types);
+            }
+            let result = division_result_type(left, right)?;
+            Ok(BinaryTypes {
+                left: result,
+                right: result,
+                result,
+            })
+        }
+        BinaryOp::Mod => {
+            let result = arithmetic_result_type(left, right)?;
+            Ok(BinaryTypes {
+                left: result,
+                right: result,
+                result,
+            })
+        }
+        BinaryOp::IntDiv => {
+            let result = integer_division_result_type(left, right)?;
+            Ok(BinaryTypes {
+                left: result,
+                right: result,
+                result,
+            })
+        }
+        BinaryOp::Concat => Ok(BinaryTypes {
+            left,
+            right,
+            result: concat_result_type(left, right)?,
+        }),
     }
+}
+
+/// 時間型かどうかを返す。
+fn is_temporal(ty: Type) -> bool {
+    matches!(
+        ty,
+        Type::Date | Type::Time | Type::Timestamp | Type::Timestamptz | Type::Interval
+    )
+}
+
+/// 加算と減算の、時間型を含む場合の変換先と結果型を返す。
+///
+/// 時間型を含まなければ `None` を返す。含む場合は、DuckDB の演算子解決の結果を
+/// `Some` で返す。型なし NULL との組み合わせも、DuckDB の束縛結果に合わせる。
+fn temporal_add_sub_types(
+    op: BinaryOp,
+    left: Type,
+    right: Type,
+) -> Result<Option<BinaryTypes>, TypeError> {
+    if !is_temporal(left) && !is_temporal(right) {
+        return Ok(None);
+    }
+    let result = match (op, left, right) {
+        // INTERVAL どうしの加算と減算。
+        (BinaryOp::Add | BinaryOp::Sub, Type::Interval, Type::Interval) => BinaryTypes {
+            left: Type::Interval,
+            right: Type::Interval,
+            result: Type::Interval,
+        },
+        // DATE と INTERVAL。加算の結果は TIMESTAMP になる。
+        (BinaryOp::Add, Type::Date, Type::Interval)
+        | (BinaryOp::Add, Type::Interval, Type::Date)
+        | (BinaryOp::Sub, Type::Date, Type::Interval) => BinaryTypes {
+            left: if left == Type::Date {
+                Type::Timestamp
+            } else {
+                left
+            },
+            right: if right == Type::Date {
+                Type::Timestamp
+            } else {
+                right
+            },
+            result: Type::Timestamp,
+        },
+        // TIME と INTERVAL。月と日は無視し、時刻の部分だけを足し引きする。
+        (BinaryOp::Add, Type::Time, Type::Interval)
+        | (BinaryOp::Add, Type::Interval, Type::Time)
+        | (BinaryOp::Sub, Type::Time, Type::Interval) => BinaryTypes {
+            left,
+            right,
+            result: Type::Time,
+        },
+        // TIMESTAMP と INTERVAL。
+        (BinaryOp::Add, Type::Timestamp, Type::Interval)
+        | (BinaryOp::Add, Type::Interval, Type::Timestamp)
+        | (BinaryOp::Sub, Type::Timestamp, Type::Interval) => BinaryTypes {
+            left,
+            right,
+            result: Type::Timestamp,
+        },
+        // TIMESTAMPTZ と INTERVAL。
+        (BinaryOp::Add, Type::Timestamptz, Type::Interval)
+        | (BinaryOp::Add, Type::Interval, Type::Timestamptz)
+        | (BinaryOp::Sub, Type::Timestamptz, Type::Interval) => BinaryTypes {
+            left,
+            right,
+            result: Type::Timestamptz,
+        },
+        // DATE と INTEGER。INTEGER に暗黙変換できる型は INTEGER だけである。
+        (BinaryOp::Add | BinaryOp::Sub, Type::Date, Type::Int32)
+        | (BinaryOp::Add, Type::Int32, Type::Date) => BinaryTypes {
+            left,
+            right,
+            result: Type::Date,
+        },
+        // DATE と TIME。日付を真夜中の TIMESTAMP として足す。
+        (BinaryOp::Add, Type::Date, Type::Time) => BinaryTypes {
+            left: Type::Timestamp,
+            right: Type::Time,
+            result: Type::Timestamp,
+        },
+        (BinaryOp::Add, Type::Time, Type::Date) => BinaryTypes {
+            left: Type::Time,
+            right: Type::Timestamp,
+            result: Type::Timestamp,
+        },
+        // DATE どうしの差は INTEGER ではなく BIGINT の日数になる。
+        (BinaryOp::Sub, Type::Date, Type::Date) => BinaryTypes {
+            left: Type::Date,
+            right: Type::Date,
+            result: Type::Int64,
+        },
+        // DATE と TIMESTAMP 系の差。DATE を TIMESTAMP 系へ変換してから引く。
+        (BinaryOp::Sub, Type::Date, Type::Timestamp)
+        | (BinaryOp::Sub, Type::Timestamp, Type::Date) => BinaryTypes {
+            left: if left == Type::Date {
+                Type::Timestamp
+            } else {
+                left
+            },
+            right: if right == Type::Date {
+                Type::Timestamp
+            } else {
+                right
+            },
+            result: Type::Interval,
+        },
+        (BinaryOp::Sub, Type::Date, Type::Timestamptz)
+        | (BinaryOp::Sub, Type::Timestamptz, Type::Date) => BinaryTypes {
+            left: if left == Type::Date {
+                Type::Timestamptz
+            } else {
+                left
+            },
+            right: if right == Type::Date {
+                Type::Timestamptz
+            } else {
+                right
+            },
+            result: Type::Interval,
+        },
+        // TIMESTAMP と TIMESTAMPTZ の差。TIMESTAMP を UTC として TIMESTAMPTZ へ直す。
+        (BinaryOp::Sub, Type::Timestamp, Type::Timestamp) => BinaryTypes {
+            left: Type::Timestamp,
+            right: Type::Timestamp,
+            result: Type::Interval,
+        },
+        (BinaryOp::Sub, Type::Timestamptz, Type::Timestamptz) => BinaryTypes {
+            left: Type::Timestamptz,
+            right: Type::Timestamptz,
+            result: Type::Interval,
+        },
+        (BinaryOp::Sub, Type::Timestamp, Type::Timestamptz)
+        | (BinaryOp::Sub, Type::Timestamptz, Type::Timestamp) => BinaryTypes {
+            left: Type::Timestamptz,
+            right: Type::Timestamptz,
+            result: Type::Interval,
+        },
+        // 型なし NULL と時間型の組み合わせ。DuckDB の束縛結果に合わせる。
+        (BinaryOp::Add, Type::Date, Type::Null)
+        | (BinaryOp::Add, Type::Null, Type::Date)
+        | (BinaryOp::Sub, Type::Date, Type::Null) => BinaryTypes {
+            left: Type::Date,
+            right: Type::Date,
+            result: Type::Date,
+        },
+        (BinaryOp::Sub, Type::Null, Type::Date) => BinaryTypes {
+            left: Type::Date,
+            right: Type::Date,
+            result: Type::Int64,
+        },
+        (BinaryOp::Add, Type::Timestamp, Type::Null)
+        | (BinaryOp::Add, Type::Null, Type::Timestamp)
+        | (BinaryOp::Sub, Type::Timestamp, Type::Null) => BinaryTypes {
+            left: Type::Timestamp,
+            right: Type::Timestamp,
+            result: Type::Timestamp,
+        },
+        (BinaryOp::Sub, Type::Null, Type::Timestamp) => BinaryTypes {
+            left: Type::Timestamp,
+            right: Type::Timestamp,
+            result: Type::Interval,
+        },
+        (BinaryOp::Add, Type::Timestamptz, Type::Null)
+        | (BinaryOp::Add, Type::Null, Type::Timestamptz)
+        | (BinaryOp::Sub, Type::Timestamptz, Type::Null) => BinaryTypes {
+            left: Type::Timestamptz,
+            right: Type::Timestamptz,
+            result: Type::Timestamptz,
+        },
+        (BinaryOp::Sub, Type::Null, Type::Timestamptz) => BinaryTypes {
+            left: Type::Timestamptz,
+            right: Type::Timestamptz,
+            result: Type::Interval,
+        },
+        (BinaryOp::Sub, Type::Time, Type::Null) => BinaryTypes {
+            left: Type::Time,
+            right: Type::Time,
+            result: Type::Time,
+        },
+        (BinaryOp::Sub, Type::Interval, Type::Null) => BinaryTypes {
+            left: Type::Interval,
+            right: Type::Interval,
+            result: Type::Interval,
+        },
+        _ => {
+            // 以前と同じエラーの種類を保つため、通常の算術の型検査へ任せる。
+            let result = arithmetic_result_type(left, right)?;
+            return Ok(Some(BinaryTypes {
+                left: result,
+                right: result,
+                result,
+            }));
+        }
+    };
+    Ok(Some(result))
+}
+
+/// INTERVAL の乗算の変換先と結果型を返す。
+///
+/// INTERVAL を含まなければ `None` を返す。INTERVAL と数値の乗算だけを許可し、
+/// 結果は常に INTERVAL になる。型なし NULL は DuckDB と同じく INTERVAL とみなす。
+fn interval_multiplication_types(
+    left: Type,
+    right: Type,
+) -> Result<Option<BinaryTypes>, TypeError> {
+    if left != Type::Interval && right != Type::Interval {
+        return Ok(None);
+    }
+    let allowed = |ty: Type| ty == Type::Interval || ty.is_numeric() || ty == Type::Null;
+    if !allowed(left) || !allowed(right) {
+        let result = arithmetic_result_type(left, right)?;
+        return Ok(Some(BinaryTypes {
+            left: result,
+            right: result,
+            result,
+        }));
+    }
+    if left == Type::Interval && right == Type::Interval {
+        let result = arithmetic_result_type(left, right)?;
+        return Ok(Some(BinaryTypes {
+            left: result,
+            right: result,
+            result,
+        }));
+    }
+    Ok(Some(BinaryTypes {
+        left: if left == Type::Null {
+            Type::Interval
+        } else {
+            left
+        },
+        right: if right == Type::Null {
+            Type::Interval
+        } else {
+            right
+        },
+        result: Type::Interval,
+    }))
+}
+
+/// INTERVAL の除算の変換先と結果型を返す。
+///
+/// INTERVAL を含まなければ `None` を返す。INTERVAL を数値で割る形だけを許可する。
+/// 型なし NULL は右側だけ INTERVAL とみなす。左側が型なし NULL の場合は DuckDB も
+/// 束縛できない。
+fn interval_division_types(left: Type, right: Type) -> Result<Option<BinaryTypes>, TypeError> {
+    if left != Type::Interval && right != Type::Interval {
+        return Ok(None);
+    }
+    if left != Type::Interval {
+        let result = division_result_type(left, right)?;
+        return Ok(Some(BinaryTypes {
+            left: result,
+            right: result,
+            result,
+        }));
+    }
+    let divisor_ok = right.is_numeric() || right == Type::Null;
+    if !divisor_ok {
+        let result = division_result_type(left, right)?;
+        return Ok(Some(BinaryTypes {
+            left: result,
+            right: result,
+            result,
+        }));
+    }
+    Ok(Some(BinaryTypes {
+        left: Type::Interval,
+        right: if right == Type::Null {
+            Type::Interval
+        } else {
+            right
+        },
+        result: Type::Interval,
+    }))
 }
 
 /// 連結演算子 `||` の結果型を返す。
@@ -377,7 +734,14 @@ pub fn unary_result_type(op: UnaryOp, operand: Type) -> Result<Type, TypeError> 
             }
         }
         UnaryOp::Neg | UnaryOp::Plus => {
-            if operand.is_numeric() || operand == Type::Null {
+            if operand == Type::Interval {
+                // INTERVAL の符号反転はできるが、単項プラスは DuckDB にない。
+                if op == UnaryOp::Neg {
+                    Ok(Type::Interval)
+                } else {
+                    Err(TypeError::NotNumeric { ty: operand })
+                }
+            } else if operand.is_numeric() || operand == Type::Null {
                 Ok(operand)
             } else {
                 Err(TypeError::NotNumeric { ty: operand })

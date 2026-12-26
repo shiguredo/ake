@@ -42,6 +42,25 @@ test("timestamp カラムを持つスカラーテーブルを JS のスキーマ
   assert.equal(tableKindOfMetadata(metadata), "scalar");
 });
 
+test("date と time カラムを持つスカラーテーブルを JS のスキーマとして受け付ける", () => {
+  const day = metadataOf([{ name: "day", id: 1, type: "date", required: true }, PARTITION_FIELD]);
+  // Iceberg の date は日数の number として扱う
+  assert.deepEqual(userFieldsOfMetadata(day), [
+    { name: "day", id: 1, type: "date", nullable: false },
+  ]);
+  assert.equal(tableKindOfMetadata(day), "scalar");
+
+  const clock = metadataOf([
+    { name: "clock", id: 1, type: "time", required: false },
+    PARTITION_FIELD,
+  ]);
+  // Iceberg の time は真夜中からのマイクロ秒の bigint として扱う
+  assert.deepEqual(userFieldsOfMetadata(clock), [
+    { name: "clock", id: 1, type: "time", nullable: true },
+  ]);
+  assert.equal(tableKindOfMetadata(clock), "scalar");
+});
+
 test("variant カラムを持つテーブルは引き続きスカラーテーブルとして扱わない", () => {
   const metadata = metadataOf([
     { name: "payload", id: 1, type: "variant", required: false },

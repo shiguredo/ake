@@ -13,11 +13,13 @@ use core::fmt;
 
 use crate::aggregate::AggregateFunction;
 use crate::ast::{
-    AggregateArgument, Alias, Cte, Expr, Ident, Join, JoinKind, OrderByAll, OrderByExpr,
-    SelectExpr, SelectItem, SelectStatement, SetOperation, SetOperationKind, Statement,
-    TableFactor, TableRef, WindowFrame, WindowFrameBound, WindowFrameUnits, WindowFunction,
+    AggregateArgument, Alias, Cte, CurrentTimeKind, Expr, Ident, Join, JoinKind, OrderByAll,
+    OrderByExpr, SelectExpr, SelectItem, SelectStatement, SetOperation, SetOperationKind,
+    Statement, TableFactor, TableRef, WindowFrame, WindowFrameBound, WindowFrameUnits,
+    WindowFunction,
 };
-use crate::function::ScalarFunction;
+use crate::function::{DateComponent, ScalarFunction};
+use crate::interval::IntervalUnit;
 use crate::keyword_lists::KeywordInfo;
 use crate::lexer::{self, LexError, LexErrorKind, Token, TokenKind};
 use crate::literal::Literal;
@@ -142,6 +144,16 @@ fn map_lex_error(source: &str, error: LexError) -> ParseError {
     ParseError::new(kind, error.span, message)
 }
 
+/// INTERVAL の文字列解析のエラーを構文エラーへ変換する。
+fn interval_parse_error(error: crate::time::TimeError, span: Span) -> ParseError {
+    let message = match error {
+        crate::time::TimeError::InvalidFormat => "invalid interval format",
+        crate::time::TimeError::InvalidDate => "invalid interval date",
+        crate::time::TimeError::OutOfRange => "interval is out of range",
+    };
+    ParseError::new(ParseErrorKind::Syntax, span, message.to_string())
+}
+
 /// 字句解析の位置の記憶。
 #[derive(Debug, Clone, Copy)]
 struct Checkpoint {
@@ -254,6 +266,25 @@ impl<'src> Parser<'src> {
             }
             None => false,
         }
+    }
+
+    /// 現在から n 個先のトークンが指定した語かどうかを返す。
+    ///
+    /// `AT TIME ZONE` のように、キーワード表にない語とある語が混在する構文を
+    /// 先読みするために使う。
+    fn word_at(&self, n: usize, word: &str) -> bool {
+        match self.peek_n(n) {
+            Some(token) => {
+                matches!(token.kind, TokenKind::Identifier | TokenKind::Keyword(_))
+                    && self.text(token.span).eq_ignore_ascii_case(word)
+            }
+            None => false,
+        }
+    }
+
+    /// 現在の位置が `AT TIME ZONE` の始まりかどうかを返す。
+    fn at_time_zone_start(&self) -> bool {
+        self.at_word("AT") && self.word_at(1, "TIME") && self.word_at(2, "ZONE")
     }
 
     /// 次のトークンがキーワードかどうかを返す。
@@ -1949,6 +1980,21 @@ impl<'src> Parser<'src> {
                 span: Span::new(span.start(), end),
             };
         }
+        // `AT TIME ZONE` は後置演算子として、加減算や文字列連結より強く結合する。
+        // 右側のタイムゾーン名は基本式だけを読み、`'Asia' || '/Tokyo'` のような
+        // 連結は外側で行う。DuckDB も同じ構文解析をする。
+        while self.at_time_zone_start() {
+            self.advance();
+            self.advance();
+            self.advance();
+            let zone = self.parse_primary()?;
+            let span = Span::new(expr.span().start(), zone.span().end());
+            expr = Expr::Function {
+                function: ScalarFunction::DateComponent(DateComponent::Timezone),
+                arguments: vec![zone, expr],
+                span,
+            };
+        }
         Ok(expr)
     }
 
@@ -2051,20 +2097,10 @@ impl<'src> Parser<'src> {
                 if text.eq_ignore_ascii_case("LAMBDA") {
                     return self.unsupported(token.span, "LAMBDA expression");
                 }
-                if text.eq_ignore_ascii_case("INTERVAL") {
-                    let next_kind = self.peek_n(1).map(|token| token.kind);
-                    if matches!(
-                        next_kind,
-                        Some(
-                            TokenKind::String
-                                | TokenKind::Integer
-                                | TokenKind::Decimal
-                                | TokenKind::Float
-                                | TokenKind::LParen
-                        )
-                    ) {
-                        return self.unsupported_current("INTERVAL literal");
-                    }
+                if text.eq_ignore_ascii_case("INTERVAL")
+                    && let Some(expr) = self.parse_interval_literal()?
+                {
+                    return Ok(expr);
                 }
                 // TIME はカラム名にも使えるキーワードなので、直後が文字列のときだけ
                 // 型リテラルにする。DATE も将来キーワードになった場合に備えて扱う。
@@ -2206,6 +2242,98 @@ impl<'src> Parser<'src> {
         })
     }
 
+    /// 現在のトークンが数値構文の INTERVAL の単位かどうかを返す。
+    fn current_interval_unit(&self) -> Option<IntervalUnit> {
+        let token = self.current()?;
+        if !matches!(token.kind, TokenKind::Identifier | TokenKind::Keyword(_)) {
+            return None;
+        }
+        IntervalUnit::from_numeric_name(self.text(token.span))
+    }
+
+    /// 数値構文の INTERVAL の単位を読む。
+    fn parse_interval_unit(&mut self) -> Result<IntervalUnit, ParseError> {
+        let Some(unit) = self.current_interval_unit() else {
+            return self.syntax(self.current_span(), "expected interval unit");
+        };
+        self.advance();
+        Ok(unit)
+    }
+
+    /// 数値構文の INTERVAL を表す関数呼び出しを作る。
+    fn interval_number_expr(&self, start: Span, value: Expr, unit: IntervalUnit) -> Expr {
+        Expr::Function {
+            function: ScalarFunction::IntervalNumber(unit),
+            arguments: vec![value],
+            span: Span::new(start.start(), self.last_end),
+        }
+    }
+
+    /// INTERVAL のリテラルを解析する。
+    ///
+    /// 直後が文字列、数値、または括弧で始まる場合は INTERVAL として読む。それ以外は
+    /// `INTERVAL` という名前のカラム参照になりうるため `None` を返す。
+    fn parse_interval_literal(&mut self) -> Result<Option<Expr>, ParseError> {
+        let next_kind = match self.peek_n(1) {
+            Some(token) => token.kind,
+            None => return Ok(None),
+        };
+        if !matches!(
+            next_kind,
+            TokenKind::String
+                | TokenKind::Integer
+                | TokenKind::Decimal
+                | TokenKind::Float
+                | TokenKind::LParen
+        ) {
+            return Ok(None);
+        }
+        let start = self.current_span();
+        self.advance();
+        match next_kind {
+            TokenKind::String => {
+                let string_span = self.current_span();
+                let text = self.parse_string_literal_value()?;
+                if self.current_interval_unit().is_some() {
+                    // `INTERVAL '1' DAY` は数値と単位の構文として扱う。
+                    let unit = self.parse_interval_unit()?;
+                    let value = Expr::Literal {
+                        literal: Literal::String(text),
+                        span: string_span,
+                    };
+                    Ok(Some(self.interval_number_expr(start, value, unit)))
+                } else {
+                    let interval = crate::interval::parse_interval(&text).map_err(|error| {
+                        interval_parse_error(error, Span::new(start.start(), self.last_end))
+                    })?;
+                    Ok(Some(Expr::Literal {
+                        literal: Literal::Interval(interval),
+                        span: Span::new(start.start(), self.last_end),
+                    }))
+                }
+            }
+            TokenKind::Integer | TokenKind::Decimal | TokenKind::Float => {
+                let Some(token) = self.current() else {
+                    return self.syntax(start, "expected interval value");
+                };
+                let literal = self.parse_number_literal_span(token.span)?;
+                let value = Expr::Literal {
+                    literal,
+                    span: token.span,
+                };
+                self.advance();
+                let unit = self.parse_interval_unit()?;
+                Ok(Some(self.interval_number_expr(start, value, unit)))
+            }
+            TokenKind::LParen => {
+                let value = self.parse_parenthesized()?;
+                let unit = self.parse_interval_unit()?;
+                Ok(Some(self.interval_number_expr(start, value, unit)))
+            }
+            _ => Ok(None),
+        }
+    }
+
     /// CAST または TRY_CAST の式を解析する。
     fn parse_cast(&mut self, try_cast: bool) -> Result<Expr, ParseError> {
         let keyword = if try_cast { "TRY_CAST" } else { "CAST" };
@@ -2315,6 +2443,8 @@ impl<'src> Parser<'src> {
             Type::Date
         } else if name.value.eq_ignore_ascii_case("TIME") {
             Type::Time
+        } else if name.value.eq_ignore_ascii_case("INTERVAL") {
+            Type::Interval
         } else {
             return self.unsupported(name.span, format!("cast type: {}", name.value));
         };
@@ -2327,6 +2457,9 @@ impl<'src> Parser<'src> {
     /// 関数呼び出しを解析する。
     fn parse_function_call(&mut self) -> Result<Expr, ParseError> {
         let name = self.parse_ident_with(allow_any_keyword)?;
+        if let Some(kind) = CurrentTimeKind::from_function_name(&name.value) {
+            return self.parse_current_time_function(name, kind);
+        }
         if name.value.eq_ignore_ascii_case("COALESCE") {
             return self.parse_coalesce(name);
         }
@@ -2510,6 +2643,35 @@ impl<'src> Parser<'src> {
         Ok(Expr::Function {
             function,
             arguments,
+            span: Span::new(name.span.start(), end.end()),
+        })
+    }
+
+    /// 現在時刻を返す関数を解析する。
+    ///
+    /// `now()` などの現在時刻関数は引数を持たない。DuckDB と同じく、関数の形で
+    /// 使えるものだけをここで扱い、裸の識別子はカラム参照として束縛時に解決する。
+    fn parse_current_time_function(
+        &mut self,
+        name: Ident,
+        kind: CurrentTimeKind,
+    ) -> Result<Expr, ParseError> {
+        self.expect_kind(TokenKind::LParen, "(")?;
+        if !self.at_kind(TokenKind::RParen) {
+            return self.syntax(
+                self.current_span(),
+                "current time function takes no arguments",
+            );
+        }
+        let end = self.expect_kind(TokenKind::RParen, ")")?;
+        if self.at_keyword("FILTER") {
+            return self.unsupported_current("FILTER on a current time function");
+        }
+        if self.at_keyword("OVER") {
+            return self.unsupported_current("OVER on a current time function");
+        }
+        Ok(Expr::CurrentTime {
+            kind,
             span: Span::new(name.span.start(), end.end()),
         })
     }
@@ -3950,7 +4112,6 @@ mod tests {
             "SELECT a FROM t WHERE a = b.c.d",
             "SELECT a FROM t WHERE a = b.c()",
             "SELECT a FROM t WHERE a = (1, 2)",
-            "SELECT a FROM t WHERE a = INTERVAL '1 day'",
             "SELECT a FROM t WHERE a = DEFAULT",
             "SELECT a FROM t WHERE a = ARRAY[1, 2]",
             "SELECT a FROM t WHERE a = b::INT",

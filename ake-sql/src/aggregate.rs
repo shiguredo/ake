@@ -116,7 +116,8 @@ impl AggregateFunction {
                     | Type::Timestamp
                     | Type::Timestamptz
                     | Type::Date
-                    | Type::Time => Err(TypeError::UnsupportedAggregateArgument {
+                    | Type::Time
+                    | Type::Interval => Err(TypeError::UnsupportedAggregateArgument {
                         function: self.name(),
                         ty: argument,
                     }),
@@ -132,6 +133,7 @@ impl AggregateFunction {
                     | Type::Float64
                     | Type::Decimal { .. }
                     | Type::Null => Ok(Type::Float64),
+                    Type::Interval => Ok(Type::Interval),
                     Type::Boolean
                     | Type::Varchar
                     | Type::Binary
@@ -192,6 +194,7 @@ fn is_orderable(ty: Type) -> bool {
             | Type::Timestamptz
             | Type::Date
             | Type::Time
+            | Type::Interval
             | Type::Null
     )
 }

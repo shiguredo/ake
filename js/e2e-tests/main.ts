@@ -48,7 +48,14 @@ import {
   loadWasm,
 } from "./internal.ts";
 import type { EngineOptions, StorageBackend } from "./internal.ts";
-import { NULLABLE_SCHEMA, SAMPLE_SCHEMA, nullableRow, sampleRow } from "./sample.ts";
+import {
+  DATE_TIME_ROWS,
+  DATE_TIME_SCHEMA,
+  NULLABLE_SCHEMA,
+  SAMPLE_SCHEMA,
+  nullableRow,
+  sampleRow,
+} from "./sample.ts";
 
 /**
  * WebRTC の統計情報を溜めるテーブルのスキーマ
@@ -818,6 +825,14 @@ const api: AkeTestApi = {
       total: rows.map((row) => row.total),
       ratio: rows.map((row) => row.ratio),
       payload: rows.map((row) => row.payload),
+    });
+  },
+
+  async appendDateTimeRows(tableName: string): Promise<void> {
+    const table = await requireStore().table(tableName, DATE_TIME_SCHEMA);
+    table.appendBatch({
+      day: Int32Array.from(DATE_TIME_ROWS, (row) => row.day),
+      clock: BigInt64Array.from(DATE_TIME_ROWS, (row) => row.clock),
     });
   },
 

@@ -67,6 +67,8 @@ impl Engine {
             ColumnType::Binary => DataType::Binary,
             ColumnType::String => DataType::String,
             ColumnType::Timestamp => DataType::Timestamp,
+            ColumnType::Date => DataType::Date,
+            ColumnType::Time => DataType::Time,
         };
         let field = if nullable {
             Field::nullable(name, data_type)
@@ -121,6 +123,16 @@ impl Engine {
                 value
                     .parse()
                     .map_err(|_| JsError::new("invalid timestamp default"))?,
+            ),
+            ColumnType::Date => DefaultValue::Date(
+                value
+                    .parse()
+                    .map_err(|_| JsError::new("invalid date default"))?,
+            ),
+            ColumnType::Time => DefaultValue::Time(
+                value
+                    .parse()
+                    .map_err(|_| JsError::new("invalid time default"))?,
             ),
         };
         self.defaults.insert(name, default);
@@ -305,6 +317,22 @@ impl Engine {
     #[wasm_bindgen(js_name = batchAddTimestamp)]
     pub fn batch_add_timestamp(&mut self, values: Vec<i64>) {
         self.columns.push(Column::timestamp(values));
+    }
+
+    /// 組み立て中のバッチに DATE のカラムを追加する。
+    ///
+    /// 値は 1970-01-01 からの日数である。
+    #[wasm_bindgen(js_name = batchAddDate)]
+    pub fn batch_add_date(&mut self, values: Vec<i32>) {
+        self.columns.push(Column::date(values));
+    }
+
+    /// 組み立て中のバッチに TIME のカラムを追加する。
+    ///
+    /// 値は真夜中からのマイクロ秒である。
+    #[wasm_bindgen(js_name = batchAddTime)]
+    pub fn batch_add_time(&mut self, values: Vec<i64>) {
+        self.columns.push(Column::time(values));
     }
 
     /// 組み立て中のバッチに FLOAT32 のカラムを追加する。

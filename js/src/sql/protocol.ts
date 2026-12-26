@@ -62,6 +62,8 @@ export type SqlMainMessage =
       readonly wasmUrl: string;
       readonly sql: string;
       readonly limits: SqlLimits;
+      /** クエリで使う現在時刻。エポックからのミリ秒 */
+      readonly nowMs: number;
     }
   | { readonly type: "table"; readonly id: number; readonly table: SqlTableInfo }
   | { readonly type: "file"; readonly id: number; readonly bytes: ArrayBuffer }

@@ -36,6 +36,8 @@ pub enum Type {
     Date,
     /// 時刻。真夜中からのマイクロ秒。
     Time,
+    /// 時間間隔。暦月、暦日、マイクロ秒を別々に持つ。
+    Interval,
     /// 型のない NULL。
     Null,
 }
@@ -91,6 +93,7 @@ impl fmt::Display for Type {
             Self::Timestamptz => f.write_str("TIMESTAMP WITH TIME ZONE"),
             Self::Date => f.write_str("DATE"),
             Self::Time => f.write_str("TIME"),
+            Self::Interval => f.write_str("INTERVAL"),
             Self::Null => f.write_str("NULL"),
         }
     }
@@ -169,6 +172,11 @@ mod tests {
         );
         assert_eq!(Type::Date.to_string(), "DATE", "DATE と表示する");
         assert_eq!(Type::Time.to_string(), "TIME", "TIME と表示する");
+        assert_eq!(
+            Type::Interval.to_string(),
+            "INTERVAL",
+            "INTERVAL と表示する"
+        );
         assert_eq!(Type::Boolean.to_string(), "BOOLEAN", "BOOLEAN と表示する");
         assert_eq!(Type::Null.to_string(), "NULL", "NULL と表示する");
     }

@@ -14,6 +14,8 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt;
 
+use crate::interval::Interval;
+
 /// 1 秒のマイクロ秒数。
 const MICROS_PER_SECOND: i64 = 1_000_000;
 /// 1 分のマイクロ秒数。
@@ -459,6 +461,30 @@ pub(crate) fn date_from_micros(micros: i64) -> Result<i32, TimeError> {
     date_days_from_i64(days)
 }
 
+/// 1970-01-01 からの日数で表した日付を、1970 年 1 月からの通算月数へ変換する。
+///
+/// 年と月は暦のとおりに数える。負の月も扱える。
+pub(crate) fn epoch_months_from_date(days: i32) -> Result<i32, TimeError> {
+    let (year, month, _) = civil_from_days(i64::from(days));
+    let months = (year - 1970) * 12 + month - 1;
+    i32::try_from(months).map_err(|_| TimeError::OutOfRange)
+}
+
+/// 1970 年 1 月からの通算月数を、その月の 1 日の日数へ変換する。
+pub(crate) fn date_from_epoch_months(months: i32) -> Result<i32, TimeError> {
+    let months = i64::from(months);
+    let year = 1970 + months.div_euclid(12);
+    let month = months.rem_euclid(12) + 1;
+    date_days_from_i64(days_from_civil(year, month, 1))
+}
+
+/// マイクロ秒で表した日時を、1970 年 1 月からの通算月数へ変換する。
+///
+/// 日付はローカルの暦として扱う。月の途中でも、その月の通算月数を返す。
+pub(crate) fn epoch_months_from_micros(micros: i64) -> Result<i32, TimeError> {
+    epoch_months_from_date(date_from_micros(micros)?)
+}
+
 /// TIMESTAMP のマイクロ秒から、1 日の中の時刻を取り出す。
 pub(crate) fn time_from_micros(micros: i64) -> i64 {
     split_micros(micros).1
@@ -538,17 +564,18 @@ pub(crate) fn nanosecond(micros: i64) -> i64 {
 }
 
 /// ISO 週の年と週番号を返す。
-pub(crate) fn iso_year_week(micros: i64) -> (i64, i64) {
-    let (days, _) = split_micros(micros);
-    iso_week(days)
-}
-
 /// DuckDB の `yearweek` と同じ整数を返す。
 ///
 /// 紀元後は `年 * 100 + 週`、紀元前と年 0 は `年 * 100 - 週` になる。年 0 の
 /// 第 1 週は `-1` になる。
 pub(crate) fn year_week(micros: i64) -> i64 {
-    let (year, week) = iso_year_week(micros);
+    let (days, _) = split_micros(micros);
+    year_week_from_days(days)
+}
+
+/// 1970-01-01 からの日数で表した日付の `yearweek` を返す。
+fn year_week_from_days(days: i64) -> i64 {
+    let (year, week) = iso_week(days);
     if year > 0 {
         year * 100 + week
     } else {
@@ -1617,7 +1644,7 @@ fn split_micros(micros: i64) -> (i64, i64) {
 /// 年月日から 1970-01-01 からの日数を返す。
 ///
 /// プロレプティック・グレゴリオ暦で、年 0 以下も扱える。
-fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+pub(crate) fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
     // 1 月と 2 月は前年の 3 月から数える。
     let year = if month <= 2 { year - 1 } else { year };
     let era = if year >= 0 { year } else { year - 399 } / 400;
@@ -1630,7 +1657,7 @@ fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
 /// 1970-01-01 からの日数から年月日を返す。
 ///
 /// プロレプティック・グレゴリオ暦で、年 0 以下も扱える。
-fn civil_from_days(days: i64) -> (i64, i64, i64) {
+pub(crate) fn civil_from_days(days: i64) -> (i64, i64, i64) {
     let shifted = days + 719_468;
     let era = if shifted >= 0 {
         shifted
@@ -1663,7 +1690,7 @@ fn is_leap_year(year: i64) -> bool {
 }
 
 /// 年月の日数を返す。月が 1〜12 でなければ `None` を返す。
-fn days_in_month(year: i64, month: i64) -> Option<i64> {
+pub(crate) fn days_in_month(year: i64, month: i64) -> Option<i64> {
     let days = match month {
         1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
         4 | 6 | 9 | 11 => 30,
@@ -1763,6 +1790,95 @@ pub(crate) fn last_day_of_month(days: i32) -> Result<i32, TimeError> {
     let last = days_in_month(year, month).ok_or(TimeError::InvalidDate)?;
     let last_days = days_from_civil(year, month, last);
     date_days_from_i64(last_days)
+}
+
+/// TIMESTAMP に INTERVAL を足す。
+///
+/// 暦月を加えて月末に切り詰め、そのあと日数とマイクロ秒を足す。DuckDB の
+/// TIMESTAMP + INTERVAL と同じ順序で、フィールドを正規化してから計算はしない。
+pub(crate) fn add_interval_to_timestamp(
+    micros: i64,
+    interval: &Interval,
+) -> Result<i64, TimeError> {
+    let (year, month, day, time_of_day) = add_months_fields(micros, i64::from(interval.months()));
+    let days = days_from_civil(year, month, day);
+    let total = i128::from(days) * i128::from(MICROS_PER_DAY)
+        + i128::from(time_of_day)
+        + i128::from(interval.days()) * i128::from(MICROS_PER_DAY)
+        + i128::from(interval.micros());
+    i64::try_from(total).map_err(|_| TimeError::OutOfRange)
+}
+
+/// TIMESTAMP から INTERVAL を引く。
+///
+/// 暦月を引くときも月末に切り詰める。日数とマイクロ秒はそのまま引く。
+pub(crate) fn sub_interval_from_timestamp(
+    micros: i64,
+    interval: &Interval,
+) -> Result<i64, TimeError> {
+    let (year, month, day, time_of_day) = add_months_fields(micros, -i64::from(interval.months()));
+    let days = days_from_civil(year, month, day);
+    let total = i128::from(days) * i128::from(MICROS_PER_DAY) + i128::from(time_of_day)
+        - i128::from(interval.days()) * i128::from(MICROS_PER_DAY)
+        - i128::from(interval.micros());
+    i64::try_from(total).map_err(|_| TimeError::OutOfRange)
+}
+
+/// 2 つの TIMESTAMP の差を INTERVAL で返す。
+///
+/// 総マイクロ秒の差を 24 時間で割り、0 方向へ切り捨てた日数と、被除数と同じ符号の
+/// マイクロ秒の余りに分ける。月は使わない。
+pub(crate) fn interval_between_timestamps(later: i64, earlier: i64) -> Result<Interval, TimeError> {
+    let total = i128::from(later) - i128::from(earlier);
+    let day_micros = i128::from(MICROS_PER_DAY);
+    let days = i32::try_from(total / day_micros).map_err(|_| TimeError::OutOfRange)?;
+    let micros = i64::try_from(total % day_micros).map_err(|_| TimeError::OutOfRange)?;
+    Ok(Interval::new(0, days, micros))
+}
+
+/// TIMESTAMP に時刻を足す。
+///
+/// DATE + TIME のように、日付を真夜中の TIMESTAMP とみなして時刻を足す計算に使う。
+pub(crate) fn add_time_to_timestamp(micros: i64, time_micros: i64) -> Result<i64, TimeError> {
+    let total = i128::from(micros) + i128::from(time_micros);
+    i64::try_from(total).map_err(|_| TimeError::OutOfRange)
+}
+
+/// TIME に INTERVAL のマイクロ秒だけを足す。
+///
+/// 月と日は無視し、24 時間で折り返す。DuckDB の TIME + INTERVAL と同じである。
+pub(crate) fn add_interval_to_time(
+    time_micros: i64,
+    interval: &Interval,
+) -> Result<i64, TimeError> {
+    wrap_time_shift(time_micros, i128::from(interval.micros()))
+}
+
+/// TIME から INTERVAL のマイクロ秒だけを引く。
+///
+/// 月と日は無視し、24 時間で折り返す。
+pub(crate) fn sub_interval_from_time(
+    time_micros: i64,
+    interval: &Interval,
+) -> Result<i64, TimeError> {
+    wrap_time_shift(time_micros, -i128::from(interval.micros()))
+}
+
+/// 時刻を 24 時間の範囲へ折り返す。
+fn wrap_time_shift(time_micros: i64, delta: i128) -> Result<i64, TimeError> {
+    let total = i128::from(time_micros) + delta;
+    let wrapped = total.rem_euclid(i128::from(MICROS_PER_DAY));
+    i64::try_from(wrapped).map_err(|_| TimeError::OutOfRange)
+}
+
+/// DATE に日数を足す。
+pub(crate) fn add_days_to_date(days: i32, delta: i32) -> Result<i32, TimeError> {
+    date_days_from_i64(i64::from(days) + i64::from(delta))
+}
+
+/// DATE から日数を引く。
+pub(crate) fn subtract_days_from_date(days: i32, delta: i32) -> Result<i32, TimeError> {
+    date_days_from_i64(i64::from(days) - i64::from(delta))
 }
 
 /// 日時の成分から 1970-01-01 00:00:00 からのマイクロ秒を作る。
@@ -1999,6 +2115,8 @@ pub(crate) enum DatePartSpec {
     DayOfYear,
     /// ISO の年。
     IsoYear,
+    /// ISO の年と週をまとめた整数。
+    YearWeek,
     /// 紀元前かどうか。紀元後は 1、紀元前は 0。
     Era,
     /// タイムゾーンのオフセット (秒)。UTC 固定なので 0。
@@ -2050,6 +2168,7 @@ const DATE_PART_ALIASES: &[(&str, DatePartSpec)] = &[
     ("doy", DatePartSpec::DayOfYear),
     ("dayofyear", DatePartSpec::DayOfYear),
     ("isoyear", DatePartSpec::IsoYear),
+    ("yearweek", DatePartSpec::YearWeek),
     ("hour", DatePartSpec::Hour),
     ("hours", DatePartSpec::Hour),
     ("h", DatePartSpec::Hour),
@@ -2123,33 +2242,122 @@ impl DatePartSpec {
     /// 整数で表せる成分を取り出す。
     pub(crate) fn extract_integer(self, micros: i64) -> i64 {
         let (days, time_of_day) = split_micros(micros);
-        let (year, month, day) = civil_from_days(days);
+        if let Some(value) = self.extract_date_integer(days) {
+            return value;
+        }
         let hour = time_of_day / MICROS_PER_HOUR;
         let minute = (time_of_day / MICROS_PER_MINUTE) % 60;
         let second = (time_of_day / MICROS_PER_SECOND) % 60;
         let micro = time_of_day % MICROS_PER_SECOND;
         match self {
-            Self::Year => year,
-            Self::Quarter => (month - 1) / 3 + 1,
-            Self::Month => month,
-            Self::Week => iso_week(days).1,
-            Self::Day => day,
             Self::Hour => hour,
             Self::Minute => minute,
             Self::Second => second,
             Self::Millisecond => second * 1_000 + micro / 1_000,
             Self::Microsecond => second * 1_000_000 + micro,
+            Self::Timezone | Self::TimezoneHour | Self::TimezoneMinute => 0,
+            Self::Epoch | Self::Julian => 0,
+            _ => 0,
+        }
+    }
+
+    /// 日付系の成分を、1970-01-01 からの日数から取り出す。
+    ///
+    /// 日付系でない単位なら `None` を返す。
+    fn extract_date_integer(self, days: i64) -> Option<i64> {
+        let (year, month, day) = civil_from_days(days);
+        Some(match self {
+            Self::Year => year,
+            Self::Quarter => (month - 1) / 3 + 1,
+            Self::Month => month,
+            Self::Week => iso_week(days).1,
+            Self::Day => day,
             Self::DayOfWeek => (weekday_from_days(days) + 1) % 7,
             Self::IsoDayOfWeek => weekday_from_days(days) + 1,
             Self::DayOfYear => days - days_from_civil(year, 1, 1) + 1,
             Self::IsoYear => iso_week(days).0,
+            Self::YearWeek => year_week_from_days(days),
             Self::Century => year_part(year, 100),
             Self::Decade => year / 10,
             Self::Millennium => year_part(year, 1_000),
             Self::Era => i64::from(year > 0),
-            Self::Timezone | Self::TimezoneHour | Self::TimezoneMinute => 0,
-            Self::Epoch | Self::Julian => 0,
+            _ => return None,
+        })
+    }
+
+    /// DATE から成分を取り出す。
+    ///
+    /// 日付系の単位は日数から直接計算する。時刻系の単位は 0 を返す。DATE では
+    /// 扱えないタイムゾーンの単位は `None` を返す。極端な DATE でも TIMESTAMP へ
+    /// 変換せずに計算できる。
+    pub(crate) fn extract_date(self, days: i32) -> Option<f64> {
+        let days = i64::from(days);
+        if let Some(value) = self.extract_date_integer(days) {
+            return Some(value as f64);
         }
+        match self {
+            Self::Hour | Self::Minute | Self::Second | Self::Millisecond | Self::Microsecond => {
+                Some(0.0)
+            }
+            Self::Epoch => Some(days as f64 * 86_400.0),
+            Self::Julian => Some(days as f64 + 2_440_588.0),
+            _ => None,
+        }
+    }
+
+    /// TIME から成分を取り出す。
+    ///
+    /// TIME は 24:00:00 を表せるため、日付へ変換せずに時刻のマイクロ秒から直接
+    /// 計算する。DATE/TIMESTAMP 系の単位は `None` を返す。
+    pub(crate) fn extract_time(self, time_micros: i64) -> Option<f64> {
+        let second = (time_micros / MICROS_PER_SECOND) % 60;
+        let micro = time_micros % MICROS_PER_SECOND;
+        let value = match self {
+            Self::Hour => time_micros / MICROS_PER_HOUR,
+            Self::Minute => (time_micros / MICROS_PER_MINUTE) % 60,
+            Self::Second => second,
+            Self::Millisecond => second * 1_000 + micro / 1_000,
+            Self::Microsecond => second * 1_000_000 + micro,
+            Self::Epoch => return Some(time_micros as f64 / 1_000_000.0),
+            Self::Timezone | Self::TimezoneHour | Self::TimezoneMinute => 0,
+            _ => return None,
+        };
+        Some(value as f64)
+    }
+
+    /// INTERVAL から成分を取り出す。
+    ///
+    /// DuckDB 2.0.1 と同じく、年は月を 12 で割った商、月は余りを使う。
+    /// `quarter` は年の部分を無視し、月の余りから計算する。`epoch` は 1 年を
+    /// 365.25 日、1 月を 30 日として換算する。
+    pub(crate) fn extract_interval(self, interval: &Interval) -> Option<f64> {
+        let months = i64::from(interval.months());
+        let days = i64::from(interval.days());
+        let micros = interval.micros();
+        let year = months / 12;
+        let month = months % 12;
+        let second = (micros / MICROS_PER_SECOND) % 60;
+        let micro = micros % MICROS_PER_SECOND;
+        let value = match self {
+            Self::Millennium => year / 1_000,
+            Self::Century => year / 100,
+            Self::Decade => year / 10,
+            Self::Year => year,
+            Self::Quarter => month / 3 + 1,
+            Self::Month => month,
+            Self::Day => days,
+            Self::Hour => micros / MICROS_PER_HOUR,
+            Self::Minute => (micros / MICROS_PER_MINUTE) % 60,
+            Self::Second => second,
+            Self::Millisecond => second * 1_000 + micro / 1_000,
+            Self::Microsecond => second * 1_000_000 + micro,
+            Self::Epoch => {
+                let total_days = year as f64 * 365.25 + month as f64 * 30.0 + days as f64;
+                return Some(total_days * 86_400.0 + micros as f64 / 1_000_000.0);
+            }
+            _ => return None,
+        };
+        Some(value as f64)
     }
 }
 
