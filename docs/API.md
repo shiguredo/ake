@@ -490,7 +490,7 @@ for (const row of rows) {
 
 ### SQL で読む
 
-`query(sql, options?)` は、現在のカタログが参照するテーブルを DuckDB-Wasm 互換 SQL のほんの一部で読み、列指向の結果を返す。SQL を使う場合は、まず DuckDB-Wasm を採用することを検討すべきである。DuckDB-Wasm は高機能であり、性能も良い。Ake の SQL は、ちょっとした確認や集計のためのものに留める。性能は DuckDB-Wasm の方が良い。SQL の実行は専用の Worker で行い、SQL の Wasm はクエリのたびに読み込む。
+`query(sql, options?)` は、現在のカタログが参照するテーブルを DuckDB-Wasm 互換 SQL のほんの一部で読み、列指向の結果を返す。ブラウザで Ake にため込んだデータを解析する場合は、DuckDB-Wasm を検討すること。SQL の実行は専用の Worker で行い、SQL の Wasm はクエリのたびに読み込む。
 
 ```javascript
 const result = await store.query(`
