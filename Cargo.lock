@@ -29,6 +29,7 @@ dependencies = [
 name = "ake"
 version = "2026.1.0-canary.8"
 dependencies = [
+ "base64ct",
  "nojson",
  "shiguredo_zstd",
 ]
@@ -121,6 +122,12 @@ name = "autocfg"
 version = "1.5.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "107d767ae7f210ff0fc54d5c3a5b82d419af40bac5d038cc0a8a85c1c9720d0c"
+
+[[package]]
+name = "base64ct"
+version = "1.8.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2af50177e190e07a26ab74f8b1efbfe2ef87da2116221318cb1c2e82baf7de06"
 
 [[package]]
 name = "bumpalo"

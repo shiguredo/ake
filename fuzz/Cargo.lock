@@ -6,6 +6,7 @@ version = 4
 name = "ake"
 version = "2026.1.0-canary.8"
 dependencies = [
+ "base64ct",
  "nojson",
  "shiguredo_zstd",
 ]
@@ -25,6 +26,12 @@ checksum = "3bc62ac97cc33321f50863d514c3bc38a453947a8f9e781137e47c7401020aed"
 dependencies = [
  "derive_arbitrary",
 ]
+
+[[package]]
+name = "base64ct"
+version = "1.8.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2af50177e190e07a26ab74f8b1efbfe2ef87da2116221318cb1c2e82baf7de06"
 
 [[package]]
 name = "cc"

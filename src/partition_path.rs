@@ -27,6 +27,8 @@ use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
+use base64ct::{Base64UrlUnpadded, Encoding};
+
 use crate::partition::{
     COMPONENT_SEPARATOR, PartitionComponent, PartitionKey, PartitionSpec, PartitionSpecs,
     SPEC_ID_PREFIX,
@@ -175,7 +177,7 @@ fn parse_identity_value(component: &str) -> Option<i64> {
 /// 確かめる。同じ文字列を表す別のディレクトリが 2 つできないようにするためである。
 fn parse_string_identity_value(component: &str) -> Option<String> {
     let encoded = component.strip_prefix(STRING_IDENTITY_PREFIX)?;
-    let bytes = crate::base64url::decode(encoded)?;
+    let bytes = Base64UrlUnpadded::decode_vec(encoded).ok()?;
     // 復号したバイト列が UTF-8 でなければ、元の String の値にならない
     let value = core::str::from_utf8(&bytes).ok()?;
     // 書き出した名前と一致する場合だけ受け付ける。空文字列も受け付ける
@@ -871,11 +873,12 @@ mod tests {
         for component in [
             // 標準の base64 の文字 (URL-safe ではない)
             "s_ab+c", "s_ab/c", // パディングは付けない
-            "s_YQ==",
+            "s_YQ==", // 空白はアルファベットにない
+            "s_Y Q",
             // 4 で割って 1 余る長さはどのバイト列も表さない
-            "s_A",
+            "s_A", "s_AAAAA",
             // 末尾のビットが 0 でない表現は、同じ文字列の別の表現になる
-            "s_Zh", "s_44G",
+            "s_Zh", "s_44G", "s_Zm9", "s_Zm9vYh",
             // UTF-8 として読めないバイト列
             "s__w",
             // 接頭辞だけの `s_` は空文字列として正しいため、ここには入れない

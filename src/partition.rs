@@ -26,6 +26,8 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
+use base64ct::{Base64UrlUnpadded, Encoding};
+
 use crate::iceberg::schema::PartitionTransform;
 
 /// 複合キーのコンポーネントを区切る文字。
@@ -161,7 +163,7 @@ impl PartitionComponent {
             // 空文字列も `s_` という一意な名前になり、値の文字列を含まないため
             // ファイル名に使えない文字 (NUL や `/`) を含む値も表現できる
             Self::StringIdentity(value) => {
-                format!("s_{}", crate::base64url::encode(value.as_bytes()))
+                format!("s_{}", Base64UrlUnpadded::encode_string(value.as_bytes()))
             }
             Self::Bucket(value) => format!("bucket_{value}"),
             Self::Void => String::from("void"),
@@ -914,6 +916,20 @@ mod tests {
         assert_eq!(
             PartitionKey::string_identity(String::from("abc")).directory_name(),
             "s_YWJj"
+        );
+        // 1 バイトと 2 バイトの値は、パディングなしで 2 文字と 3 文字になる
+        assert_eq!(
+            PartitionKey::string_identity(String::from("f")).directory_name(),
+            "s_Zg"
+        );
+        assert_eq!(
+            PartitionKey::string_identity(String::from("fo")).directory_name(),
+            "s_Zm8"
+        );
+        // 6 バイトの値は 8 文字になる
+        assert_eq!(
+            PartitionKey::string_identity(String::from("foobar")).directory_name(),
+            "s_Zm9vYmFy"
         );
         // 値に `/` を含んでも、保存パスの区切りにはならない
         assert_eq!(

@@ -105,7 +105,6 @@ extern crate alloc;
 
 pub mod action;
 mod avro;
-mod base64url;
 pub mod config;
 pub mod engine;
 pub mod error;
