@@ -30,5 +30,6 @@ pub mod parser;
 pub mod plan;
 pub mod schema;
 pub mod span;
+pub mod syntax;
 pub mod types;
 pub mod value;
