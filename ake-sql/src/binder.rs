@@ -28,7 +28,7 @@ use crate::plan::{
 };
 use crate::schema::{ColumnDef, TableSchema};
 use crate::span::Span;
-use crate::time::DatePartSpec;
+use crate::time::{DatePartSpec, strptime_format_is_timestamptz};
 use crate::types::Type;
 use crate::value::Value;
 
@@ -2085,10 +2085,21 @@ impl<'a> Binder<'a> {
                 }
                 let argument_types: Vec<Type> =
                     bound.iter().map(|argument| argument.data_type()).collect();
-                let data_type = function
+                let mut data_type = function
                     .return_type(&argument_types)
                     .map_err(|error| BindError::from_type(error, *span))?;
                 validate_scalar_function_arguments(*function, &bound, *span)?;
+                // strptime は書式の内容で戻り値型が TIMESTAMP と TIMESTAMPTZ に分かれる。
+                // DuckDB は書式が定数式であることを要求するが、Ake は文字列リテラルと
+                // NULL だけを受け付け、書式の内容を束縛時に確認する。
+                if matches!(
+                    function,
+                    ScalarFunction::Strptime | ScalarFunction::TryStrptime
+                ) && let Some(Some(format)) = bound.get(1).and_then(bound_string_constant)
+                    && strptime_format_is_timestamptz(format).unwrap_or(false)
+                {
+                    data_type = Type::Timestamptz;
+                }
                 // DuckDB の date_part は part が文字列リテラルなら、epoch と julian を除いて
                 // BIGINT を返す。それ以外の part は DOUBLE を返す。
                 let part_returns_integer = *function == ScalarFunction::DatePart
@@ -3124,6 +3135,25 @@ fn bound_string_literal_value(expr: &BoundExpr) -> Option<&str> {
     }
 }
 
+/// 束縛済みの式が文字列リテラルまたは NULL の定数なら値を返す。
+///
+/// 外側の `None` は定数とみなせないことを表し、`Some(None)` は NULL を表す。
+fn bound_string_constant(expr: &BoundExpr) -> Option<Option<&str>> {
+    match expr {
+        BoundExpr::Literal {
+            value: Value::Varchar(value),
+        } => Some(Some(value.as_str())),
+        BoundExpr::Literal { value: Value::Null } => Some(None),
+        // 文字列リテラルや NULL を VARCHAR へキャストしたものは、同じ値として扱える。
+        BoundExpr::Cast {
+            expr,
+            to: Type::Varchar,
+            ..
+        } => bound_string_constant(expr),
+        _ => None,
+    }
+}
+
 /// スカラー関数の引数に、束縛時に確かめられる条件があれば検査する。
 fn validate_scalar_function_arguments(
     function: ScalarFunction,
@@ -3160,6 +3190,22 @@ fn validate_scalar_function_arguments(
                     BindErrorKind::Type,
                     span,
                     "strftime format must be a constant expression",
+                ));
+            }
+        }
+        ScalarFunction::Strptime | ScalarFunction::TryStrptime => {
+            if arguments.len() != 2 {
+                return Ok(());
+            }
+            // 書式は戻り値型の決定に使うため、文字列リテラルまたは NULL だけを受け付ける。
+            if bound_string_constant(&arguments[1]).is_none() {
+                return Err(BindError::new(
+                    BindErrorKind::Type,
+                    span,
+                    format!(
+                        "{} format must be a string literal or NULL",
+                        function.name()
+                    ),
                 ));
             }
         }

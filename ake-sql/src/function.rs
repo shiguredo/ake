@@ -48,6 +48,10 @@ pub enum ScalarFunction {
     DateSub,
     /// 日時を書式に従って文字列へ整形する。
     Strftime,
+    /// 文字列を書式に従って日時へ解析する。
+    Strptime,
+    /// 文字列を書式に従って日時へ解析し、失敗時は NULL を返す。
+    TryStrptime,
     /// 日時から 1 つの成分を取り出す関数。
     DateComponent(DateComponent),
 }
@@ -313,6 +317,10 @@ impl ScalarFunction {
             Some(Self::DateSub)
         } else if name.eq_ignore_ascii_case("strftime") {
             Some(Self::Strftime)
+        } else if name.eq_ignore_ascii_case("strptime") {
+            Some(Self::Strptime)
+        } else if name.eq_ignore_ascii_case("try_strptime") {
+            Some(Self::TryStrptime)
         } else {
             DateComponent::from_name(name).map(Self::DateComponent)
         }
@@ -337,6 +345,8 @@ impl ScalarFunction {
             Self::DateDiff => "date_diff",
             Self::DateSub => "date_sub",
             Self::Strftime => "strftime",
+            Self::Strptime => "strptime",
+            Self::TryStrptime => "try_strptime",
             Self::DateComponent(component) => component.name(),
         }
     }
@@ -354,6 +364,7 @@ impl ScalarFunction {
             Self::DatePart => (2, 2),
             Self::DateDiff | Self::DateSub => (3, 3),
             Self::Strftime => (2, 2),
+            Self::Strptime | Self::TryStrptime => (2, 2),
             Self::DateComponent(_) => (1, 1),
         }
     }
@@ -612,6 +623,19 @@ impl ScalarFunction {
                         ty: first,
                     })
                 }
+            }
+            Self::Strptime | Self::TryStrptime => {
+                // シグネチャは strptime(VARCHAR, VARCHAR) で、型なしの NULL も受け付ける。
+                for (index, argument) in arguments.iter().enumerate() {
+                    if !matches!(argument, Type::Varchar | Type::Null) {
+                        return Err(TypeError::UnsupportedScalarArgument {
+                            function: self.name(),
+                            index,
+                            ty: *argument,
+                        });
+                    }
+                }
+                Ok(Type::Timestamp)
             }
             Self::DateComponent(component) => {
                 let argument = arguments[0];
@@ -1040,6 +1064,67 @@ impl ScalarFunction {
                         ExecError::new(ExecErrorKind::InvalidInput, error.to_string())
                     })?;
                 Ok(Value::Varchar(formatted))
+            }
+            Self::Strptime | Self::TryStrptime => {
+                let input = match &arguments[0] {
+                    Value::Varchar(input) => Some(input.as_str()),
+                    Value::Null => None,
+                    other => {
+                        return Err(ExecError::new(
+                            ExecErrorKind::Type,
+                            format!(
+                                "{} requires a string input: actual={}",
+                                self.name(),
+                                other.data_type()
+                            ),
+                        ));
+                    }
+                };
+                let format = match &arguments[1] {
+                    Value::Varchar(format) => Some(format.as_str()),
+                    Value::Null => None,
+                    other => {
+                        return Err(ExecError::new(
+                            ExecErrorKind::Type,
+                            format!(
+                                "{} requires a string format: actual={}",
+                                self.name(),
+                                other.data_type()
+                            ),
+                        ));
+                    }
+                };
+                // 書式が NULL なら、入力を解析せずに NULL を返す。
+                let Some(format) = format else {
+                    return Ok(Value::Null);
+                };
+                if let Some(input) = input {
+                    match time::parse_strptime(input, format) {
+                        Ok(parsed) => {
+                            return Ok(if parsed.is_timestamptz {
+                                Value::Timestamptz(parsed.micros)
+                            } else {
+                                Value::Timestamp(parsed.micros)
+                            });
+                        }
+                        Err(time::StrptimeError::InvalidInput) if self == Self::TryStrptime => {
+                            return Ok(Value::Null);
+                        }
+                        Err(error) => {
+                            let kind = match error {
+                                time::StrptimeError::Unsupported => ExecErrorKind::Unsupported,
+                                time::StrptimeError::InvalidFormat
+                                | time::StrptimeError::InvalidInput => ExecErrorKind::InvalidInput,
+                            };
+                            return Err(ExecError::new(kind, error.to_string()));
+                        }
+                    }
+                }
+                // 入力が NULL でも、書式の構文エラーは返す。DuckDB と同じ。
+                time::validate_strptime_format(format).map_err(|error| {
+                    ExecError::new(ExecErrorKind::InvalidInput, error.to_string())
+                })?;
+                Ok(Value::Null)
             }
             Self::DateComponent(component) => {
                 let micros = match arguments[0] {

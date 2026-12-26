@@ -59,7 +59,7 @@ result.columns[2];
 - `WHERE`、`GROUP BY`、`HAVING`、`QUALIFY`、`ORDER BY`、`LIMIT`、`OFFSET`、`DISTINCT`、`DISTINCT ON (式, ...)`
 - `GROUP BY ALL`、`ORDER BY ALL`、簡易 `UNPIVOT` 文
 - 集計関数: `count`、`sum`、`min`、`max`、`avg`、`mean`、`arg_max` (`argmax`、`max_by`)、`arg_min` (`argmin`、`min_by`)、`DISTINCT`、`FILTER (WHERE ...)`
-- スカラー関数: `COALESCE`、`CAST` / `TRY_CAST`、`lower` (`lcase`)、`upper` (`ucase`)、`length` (`char_length`、`character_length`、`len`)、`split_part`、`json_extract` (`json_extract_path`)、`json_extract_string` (`json_extract_path_text`)、`regexp_matches`、`regexp_full_match`、`regexp_extract`、`epoch_ms`、`to_timestamp`、`date_trunc`、`date_part` (`datepart`)、`date_diff` (`datediff`、`date_sub`、`datesub`)、`strftime`
+- スカラー関数: `COALESCE`、`CAST` / `TRY_CAST`、`lower` (`lcase`)、`upper` (`ucase`)、`length` (`char_length`、`character_length`、`len`)、`split_part`、`json_extract` (`json_extract_path`)、`json_extract_string` (`json_extract_path_text`)、`regexp_matches`、`regexp_full_match`、`regexp_extract`、`epoch_ms`、`to_timestamp`、`date_trunc`、`date_part` (`datepart`)、`date_diff` (`datediff`、`date_sub`、`datesub`)、`strftime`、`strptime`、`try_strptime`
 - `TIMESTAMP` / `TIMESTAMPTZ` の型、型リテラル、比較、キャスト、時間型の並び替え・グループ化・集計、`EXTRACT(part FROM ts)`、成分関数 (`year`、`month`、`day`、`hour`、`minute`、`second`、`dayofweek`、`yearweek`、`dayname` など)
 - 式: 算術演算、比較、`AND` / `OR` / `NOT`、`IS NULL` / `IS NOT NULL`、`IN`、`BETWEEN`、`CASE`、`LIKE` / `ILIKE`、`||`、`->` / `->>`、`~` / `!~` / `~*` / `!~*`、括弧
 - `ORDER BY` の `ASC` / `DESC`、`NULLS FIRST` / `NULLS LAST`
@@ -312,7 +312,7 @@ DuckDB 2.0.1 が受理する別名も受け付ける。`m` は分、`w` と `wee
 
 `dayname(NULL)`、`monthname(NULL)`、`julian(NULL)`、`isfinite(NULL)` のように型なしの NULL も DuckDB と同じく受け付けて NULL を返す。それ以外の成分関数は型なしの NULL を束縛で拒否する。
 
-`last_day`、2 引数の `timezone`、`strptime` / `try_strptime` は未対応である。
+`last_day` と 2 引数の `timezone` は未対応である。
 
 #### `date_diff` と `date_sub`
 
@@ -384,6 +384,20 @@ DuckDB 2.0.1 が受理する別名も受け付ける。`m` は分、`w` と `wee
 `%Y` と `%G` は、0 から 9999 までの年を 4 桁に 0 詰めし、それ以外の年は符号付きの十進数にする。年 0 は `0000`、紀元前の年は `-1` のようになる。`%y` は年の絶対値の下 2 桁になり、`%c` と `%x` も同じ `%Y` の規則で年を出す。これは TIMESTAMP の通常の文字列化が使う `(BC)` 表記とは異なる。`%U` と `%W` は年始の最初の日曜または月曜より前が `00` になる。`%V` は ISO 週番号なので、ISO 週の年には `%G` を使う。
 
 `%-` の修飾子は `d`、`H`、`I`、`j`、`m`、`M`、`S`、`y` だけに付けられる。空の書式を書いたり、それ以外の指定子に `%-` を付けたり、未対応の指定子や末尾の `%` を書いたりすると、日時が NULL でないときに実行時エラーになる。`DATE` と `TIME` に対する `strftime` も未対応である。
+
+#### `strptime` と `try_strptime`
+
+`strptime(input, format)` と `try_strptime(input, format)` は、`input` を `format` に従って `TIMESTAMP` または `TIMESTAMPTZ` へ解析する。`input` は `VARCHAR` または NULL、`format` は `VARCHAR` の文字列リテラルまたは NULL でなければならない。DuckDB は `lower('%Y')` や `'%Y' || '-%m'` のような定数式も書式として受け付けるが、Ake は文字列リテラルと NULL だけを受け付ける。文字列リテラルや NULL を `VARCHAR` へキャストしたものは受け付ける。書式がカラムを参照する場合や、文字列リテラルでも NULL でもない式の場合は束縛時エラーになる。書式に `%z` または `%Z` があると戻り値型は `TIMESTAMPTZ` になり、それ以外は `TIMESTAMP` になる。`%z` はオフセットを引いて UTC へ正規化し、日付をまたぐ計算も行う。`%Z` はタイムゾーン名を扱わないため、入力が NULL のときだけ `TIMESTAMPTZ` の NULL を返し、非 NULL の入力では未対応の実行時エラーになる。`%n` は DuckDB では `TIMESTAMP_NS` を返すが、Ake はナノ秒精度の型を持たないため、非 NULL の入力では未対応の実行時エラーになり、NULL の入力では `TIMESTAMP` の NULL を返す。
+
+`input` と `format` のどちらかが NULL なら NULL を返す。ただし、`format` が文字列リテラルで、空の書式や未対応の指定子、末尾の `%`、許可されない `%-` 修飾子を含む場合は、`input` が NULL でも実行時エラーになる。`format` が NULL の場合は書式を解析しないため、エラーにならない。`try_strptime` は入力の不一致や日付の範囲外で NULL を返すが、書式エラーと未対応の指定子は NULL にせず、実行時エラーにする。`strptime` は入力の不一致や日付の範囲外でも実行時エラーにする。
+
+書式は `strftime` と同じ指定子と `%-` 修飾子を使う。`%c`、`%x`、`%X`、`%T` は解析時に展開する。`%-` 修飾子は解析時に 0 詰めの有無を問わない。`%Y` と `%G` は最大 4 桁、`%y`、`%m`、`%d`、`%H`、`%I`、`%M`、`%S`、`%U`、`%V`、`%W` は最大 2 桁、`%j` は最大 3 桁、`%f` は最大 6 桁、`%g` は最大 3 桁を読み、1 桁もなければエラーにする。`%m` は 1〜12、`%d` は 1〜31、`%H` は 0〜23、`%I` は 1〜12、`%M` と `%S` は 0〜59、`%j` は 1〜366、`%U` と `%W` は 0〜53、`%V` は 1〜53、`%u` は 1〜7、`%w` は 0〜6 を範囲とする。`%y` は 00〜68 を 2000〜2068、69〜99 を 1969〜1999 にし、1 桁の `%y` も受け付ける。`%f` と `%g` が両方ある場合は後から出てきた値だけで小数秒を決め、右側は 0 で埋める。
+
+指定しなかった年、月、日、時、分、秒、マイクロ秒は 1900-01-01 00:00:00 の既定値になる。`input` の先頭と末尾の空白は読み飛ばし、書式の連続した空白は入力の連続した空白に一致させる。月の英語名は `%b` と `%h` が省略形、`%B` が完全形を大文字小文字を区別せず受け付け、曜日名は `%a` が省略形、`%A` が完全形を受け付ける。曜日名は解析するだけで、日付の検証には使わない。`%p` は `AM` と `PM` を大文字小文字を区別せず受け付け、`%I` と組み合わせて時を決める。`%p` だけの場合は PM が 12 時になる。`%H` と `%p` を組み合わせた場合は、12 時までなら AM/PM で時を調整し、13 時以上はエラーにする。
+
+`%G`、`%V`、`%u` から ISO 週の日付を、`%Y`、`%U` または `%W` と `%w` から日曜始まりまたは月曜始まりの週の日付を、`%j` から年初からの日付を再構成する。週や通算日の指定は DuckDB 2.0.1 と同じ状態機械で優先順位を決める。たとえば `%G %V %Y` では後に出た `%Y` が ISO 年の状態を上書きするため ISO 週は使われず、2024-01-01 になる。`%G %V %m-%d` のように後から `%m` と `%d` が来ると、年は既定の 1900 のまま月日だけを使い、1900-05-19 になる。`%j` は `%m` と `%d` より優先されず、`%Y %V`、`%G %U`、`%j %U` のように互換性のない週の組み合わせは実行時エラーになる。`%Y` だけ、`%j` だけ、`%U` だけのように一部の成分だけを指定した場合も、既定値で補って計算する。
+
+`%z` は `+HH`、`+HHMM`、`+HH:MM`、`+HH:MM:SS` とそれぞれの負号を受け付ける。時、分、秒はそれぞれ 0〜99 の値を読み、分と秒は 60 以上でも繰り上げて計算する。`Z` や `UTC`、`+2`、`+HHMMSS` は受け付けない。DuckDB と同じく、前後の空白を除いた入力が大文字小文字を区別せず `epoch` の場合は、書式に関係なく 1970-01-01 00:00:00 を返す。`infinity` と `-infinity` は未対応の実行時エラーになる。
 
 ### 比較と集計
 
@@ -597,6 +611,7 @@ ORDER BY empid, month
 - `EXTRACT(year FROM ts)` の出力カラム名は `date_part('year', ts)` の形になる。DuckDB は `date_part('YEAR', ...)` のように part を大文字にする
 - `datediff` と `datesub` の出力カラム名は Ake では `date_diff(...)` と `date_sub(...)` の形になる。DuckDB は書いた関数名になる
 - `strftime` の未対応の書式は、Ake では日時が NULL でないときに実行時エラーになる。DuckDB は書式が定数なら束縛時にエラーにする場合がある
+- `strptime` と `try_strptime` の書式は、Ake では文字列リテラルか NULL に限る。DuckDB は定数式も受け付け、書式が不正なら束縛時にエラーにする場合がある。Ake は実行時エラーにする。`%n` と `%Z` は Ake では非 NULL の入力で未対応エラーになり、`infinity` と `-infinity` も未対応である
 
 ## 参考
 

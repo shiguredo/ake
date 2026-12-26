@@ -11,6 +11,7 @@
 
 use alloc::format;
 use alloc::string::String;
+use alloc::vec::Vec;
 use core::fmt;
 
 /// 1 秒のマイクロ秒数。
@@ -53,6 +54,42 @@ impl fmt::Display for StrftimeError {
 }
 
 impl core::error::Error for StrftimeError {}
+
+/// `strptime` の解析で起きたエラー。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StrptimeError {
+    /// 書式が不正。
+    InvalidFormat,
+    /// 入力が書式に一致しない、または日付として無効。
+    InvalidInput,
+    /// 未対応の指定子。
+    Unsupported,
+}
+
+impl fmt::Display for StrptimeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidFormat => f.write_str("invalid strptime format"),
+            Self::InvalidInput => f.write_str("invalid timestamp input for strptime format"),
+            Self::Unsupported => {
+                f.write_str("strptime does not support %n, %Z, infinity, or -infinity")
+            }
+        }
+    }
+}
+
+impl core::error::Error for StrptimeError {}
+
+/// `strptime` の解析結果。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct StrptimeResult {
+    /// 1970-01-01 00:00:00 からのマイクロ秒。
+    ///
+    /// 書式に UTC オフセットがある場合は UTC へ正規化した値になる。
+    pub(crate) micros: i64,
+    /// 書式に UTC オフセットまたはタイムゾーン名があるか。
+    pub(crate) is_timestamptz: bool,
+}
 
 /// 解析した日時の部品。
 struct DateTimeFields {
@@ -330,45 +367,49 @@ pub(crate) fn format_timestamptz(micros: i64) -> String {
     format_datetime(micros, true)
 }
 
+/// 曜日の英語名。日曜を先頭にする。
+const WEEKDAY_NAMES: [&str; 7] = [
+    "Sunday",
+    "Monday",
+    "Tuesday",
+    "Wednesday",
+    "Thursday",
+    "Friday",
+    "Saturday",
+];
+
+/// 月の英語名。1 月を先頭にする。
+const MONTH_NAMES: [&str; 12] = [
+    "January",
+    "February",
+    "March",
+    "April",
+    "May",
+    "June",
+    "July",
+    "August",
+    "September",
+    "October",
+    "November",
+    "December",
+];
+
 /// 曜日の英語名を返す。
 ///
 /// DuckDB の `dayname` と同じく、日曜を `"Sunday"` とする。
 pub(crate) fn day_name(micros: i64) -> &'static str {
-    const NAMES: [&str; 7] = [
-        "Sunday",
-        "Monday",
-        "Tuesday",
-        "Wednesday",
-        "Thursday",
-        "Friday",
-        "Saturday",
-    ];
     let (days, _) = split_micros(micros);
     let sunday_based = (weekday_from_days(days) + 1) % 7;
-    NAMES[sunday_based as usize]
+    WEEKDAY_NAMES[sunday_based as usize]
 }
 
 /// 月の英語名を返す。
 ///
 /// DuckDB の `monthname` と同じく、1 月を `"January"` とする。
 pub(crate) fn month_name(micros: i64) -> &'static str {
-    const NAMES: [&str; 12] = [
-        "January",
-        "February",
-        "March",
-        "April",
-        "May",
-        "June",
-        "July",
-        "August",
-        "September",
-        "October",
-        "November",
-        "December",
-    ];
     let (days, _) = split_micros(micros);
     let (_, month, _) = civil_from_days(days);
-    NAMES[(month - 1) as usize]
+    MONTH_NAMES[(month - 1) as usize]
 }
 
 /// 秒の分を含むナノ秒を返す。
@@ -401,6 +442,199 @@ pub(crate) fn year_week(micros: i64) -> i64 {
     }
 }
 
+/// 時間の書式を構成する項目。
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum TimeFormatItem {
+    /// 指定子以外の文字列。
+    Literal(String),
+    /// 書式指定子。
+    Specifier {
+        /// 指定子の種類。
+        specifier: TimeFormatSpecifier,
+        /// `%-` 修飾子が付いているか。
+        unpadded: bool,
+    },
+}
+
+/// 時間の書式の指定子。
+///
+/// `%c`、`%x`、`%X`、`%T` は解析時に展開するため、この列挙型には含めない。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TimeFormatSpecifier {
+    /// 曜日の省略形 (`%a`)。
+    AbbreviatedWeekdayName,
+    /// 曜日の完全形 (`%A`)。
+    FullWeekdayName,
+    /// 月の省略形 (`%b` と `%h`)。
+    AbbreviatedMonthName,
+    /// 月の完全形 (`%B`)。
+    FullMonthName,
+    /// 日 (`%d`)。
+    DayOfMonth,
+    /// マイクロ秒 (`%f`)。
+    Microsecond,
+    /// ミリ秒 (`%g`)。
+    Millisecond,
+    /// ISO 週の年 (`%G`)。
+    IsoYear,
+    /// 24 時間制の時 (`%H`)。
+    Hour24,
+    /// 12 時間制の時 (`%I`)。
+    Hour12,
+    /// 年初からの日数 (`%j`)。
+    DayOfYear,
+    /// 月 (`%m`)。
+    Month,
+    /// 分 (`%M`)。
+    Minute,
+    /// ナノ秒 (`%n`)。
+    Nanosecond,
+    /// 午前と午後 (`%p`)。
+    AmPm,
+    /// 秒 (`%S`)。
+    Second,
+    /// ISO の曜日 (`%u`)。
+    IsoWeekday,
+    /// 日曜始まりの週番号 (`%U`)。
+    WeekNumberSunday,
+    /// ISO 週番号 (`%V`)。
+    IsoWeek,
+    /// 日曜を 0 とする曜日 (`%w`)。
+    SundayWeekday,
+    /// 月曜始まりの週番号 (`%W`)。
+    WeekNumberMonday,
+    /// 年の下 2 桁 (`%y`)。
+    YearWithoutCentury,
+    /// 年 (`%Y`)。
+    Year,
+    /// UTC からのオフセット (`%z`)。
+    UtcOffset,
+    /// タイムゾーン名 (`%Z`)。
+    TimeZoneName,
+}
+
+impl TimeFormatSpecifier {
+    /// `%-` 修飾子を付けられる指定子かを返す。
+    fn allows_unpadded(self) -> bool {
+        matches!(
+            self,
+            Self::DayOfMonth
+                | Self::Hour24
+                | Self::Hour12
+                | Self::DayOfYear
+                | Self::Month
+                | Self::Minute
+                | Self::Second
+                | Self::YearWithoutCentury
+        )
+    }
+}
+
+/// DuckDB の時間書式を項目へ分解する。
+///
+/// `%c`、`%x`、`%X`、`%T` は DuckDB と同じく解析時に展開する。`%%` は
+/// リテラルの `%` にする。空の書式、未対応の指定子、末尾の `%`、許可されない
+/// `%-` 修飾子はエラーにする。
+fn parse_time_format(format: &str) -> Result<Vec<TimeFormatItem>, StrftimeError> {
+    if format.is_empty() {
+        return Err(StrftimeError);
+    }
+    let mut items = Vec::new();
+    let mut literal = String::new();
+    let mut chars = format.chars();
+    while let Some(ch) = chars.next() {
+        if ch != '%' {
+            literal.push(ch);
+            continue;
+        }
+        let Some(next) = chars.next() else {
+            return Err(StrftimeError);
+        };
+        let (unpadded, specifier_char) = if next == '-' {
+            let Some(specifier_char) = chars.next() else {
+                return Err(StrftimeError);
+            };
+            (true, specifier_char)
+        } else {
+            (false, next)
+        };
+        let expansion = match specifier_char {
+            'c' => Some("%Y-%m-%d %H:%M:%S"),
+            'x' => Some("%Y-%m-%d"),
+            'X' | 'T' => Some("%H:%M:%S"),
+            _ => None,
+        };
+        if let Some(expansion) = expansion {
+            if unpadded {
+                return Err(StrftimeError);
+            }
+            if !literal.is_empty() {
+                items.push(TimeFormatItem::Literal(core::mem::take(&mut literal)));
+            }
+            items.extend(parse_time_format(expansion)?);
+            continue;
+        }
+        let specifier = match specifier_char {
+            'a' => TimeFormatSpecifier::AbbreviatedWeekdayName,
+            'A' => TimeFormatSpecifier::FullWeekdayName,
+            'b' | 'h' => TimeFormatSpecifier::AbbreviatedMonthName,
+            'B' => TimeFormatSpecifier::FullMonthName,
+            'd' => TimeFormatSpecifier::DayOfMonth,
+            'f' => TimeFormatSpecifier::Microsecond,
+            'g' => TimeFormatSpecifier::Millisecond,
+            'G' => TimeFormatSpecifier::IsoYear,
+            'H' => TimeFormatSpecifier::Hour24,
+            'I' => TimeFormatSpecifier::Hour12,
+            'j' => TimeFormatSpecifier::DayOfYear,
+            'm' => TimeFormatSpecifier::Month,
+            'M' => TimeFormatSpecifier::Minute,
+            'n' => TimeFormatSpecifier::Nanosecond,
+            'p' => TimeFormatSpecifier::AmPm,
+            'S' => TimeFormatSpecifier::Second,
+            'u' => TimeFormatSpecifier::IsoWeekday,
+            'U' => TimeFormatSpecifier::WeekNumberSunday,
+            'V' => TimeFormatSpecifier::IsoWeek,
+            'w' => TimeFormatSpecifier::SundayWeekday,
+            'W' => TimeFormatSpecifier::WeekNumberMonday,
+            'y' => TimeFormatSpecifier::YearWithoutCentury,
+            'Y' => TimeFormatSpecifier::Year,
+            'z' => TimeFormatSpecifier::UtcOffset,
+            'Z' => TimeFormatSpecifier::TimeZoneName,
+            '%' => {
+                if unpadded {
+                    return Err(StrftimeError);
+                }
+                literal.push('%');
+                continue;
+            }
+            _ => return Err(StrftimeError),
+        };
+        if unpadded && !specifier.allows_unpadded() {
+            return Err(StrftimeError);
+        }
+        if !literal.is_empty() {
+            items.push(TimeFormatItem::Literal(core::mem::take(&mut literal)));
+        }
+        items.push(TimeFormatItem::Specifier {
+            specifier,
+            unpadded,
+        });
+    }
+    if !literal.is_empty() {
+        items.push(TimeFormatItem::Literal(literal));
+    }
+    Ok(items)
+}
+
+/// 数値を幅に合わせて 0 詰めし、結果へ追加する。
+fn push_padded_number(result: &mut String, value: i64, width: usize, unpadded: bool) {
+    if unpadded {
+        result.push_str(&format!("{value}"));
+    } else {
+        result.push_str(&format!("{value:0width$}"));
+    }
+}
+
 /// 日時を DuckDB の `strftime` と同じ書式で文字列へ整形する。
 ///
 /// `is_timestamptz` が true の場合は `%Z` を `UTC` にし、false の場合は空にする。
@@ -411,11 +645,6 @@ pub(crate) fn format_strftime(
     is_timestamptz: bool,
     format: &str,
 ) -> Result<String, StrftimeError> {
-    // DuckDB 2.0.1 は空の書式を書式エラーにする。日時が NULL のときは、
-    // 呼び出し側が書式を解析せずに NULL を返す。
-    if format.is_empty() {
-        return Err(StrftimeError);
-    }
     let (days, time_of_day) = split_micros(micros);
     let (year, month, day) = civil_from_days(days);
     let hour = time_of_day / MICROS_PER_HOUR;
@@ -435,79 +664,766 @@ pub(crate) fn format_strftime(
     let full_month = month_name(micros);
     let hour12 = if hour % 12 == 0 { 12 } else { hour % 12 };
     let mut result = String::new();
-    let mut chars = format.chars();
-    while let Some(ch) = chars.next() {
-        if ch != '%' {
-            result.push(ch);
-            continue;
-        }
-        let Some(next) = chars.next() else {
-            return Err(StrftimeError);
-        };
-        let (unpadded, specifier) = if next == '-' {
-            let Some(specifier) = chars.next() else {
-                return Err(StrftimeError);
-            };
-            (true, specifier)
-        } else {
-            (false, next)
-        };
-        match (unpadded, specifier) {
-            (false, 'a') => result.push_str(abbreviate(full_weekday)),
-            (false, 'A') => result.push_str(full_weekday),
-            (false, 'b') | (false, 'h') => result.push_str(abbreviate(full_month)),
-            (false, 'B') => result.push_str(full_month),
-            (false, 'c') => {
-                push_strftime_year(&mut result, year);
-                result.push_str(&format!(
-                    "-{month:02}-{day:02} {hour:02}:{minute:02}:{second:02}"
-                ));
-            }
-            (false, 'd') => result.push_str(&format!("{day:02}")),
-            (true, 'd') => result.push_str(&format!("{day}")),
-            (false, 'f') => result.push_str(&format!("{micro:06}")),
-            (false, 'g') => result.push_str(&format!("{:03}", micro / 1_000)),
-            (false, 'G') => push_strftime_year(&mut result, iso_year),
-            (false, 'H') => result.push_str(&format!("{hour:02}")),
-            (true, 'H') => result.push_str(&format!("{hour}")),
-            (false, 'I') => result.push_str(&format!("{hour12:02}")),
-            (true, 'I') => result.push_str(&format!("{hour12}")),
-            (false, 'j') => result.push_str(&format!("{day_of_year:03}")),
-            (true, 'j') => result.push_str(&format!("{day_of_year}")),
-            (false, 'm') => result.push_str(&format!("{month:02}")),
-            (true, 'm') => result.push_str(&format!("{month}")),
-            (false, 'M') => result.push_str(&format!("{minute:02}")),
-            (true, 'M') => result.push_str(&format!("{minute}")),
-            (false, 'n') => result.push_str(&format!("{:09}", micro * 1_000)),
-            (false, 'p') => result.push_str(if hour < 12 { "AM" } else { "PM" }),
-            (false, 'S') => result.push_str(&format!("{second:02}")),
-            (true, 'S') => result.push_str(&format!("{second}")),
-            (false, 'T') | (false, 'X') => {
-                result.push_str(&format!("{hour:02}:{minute:02}:{second:02}"));
-            }
-            (false, 'u') => result.push_str(&format!("{iso_weekday}")),
-            (false, 'U') => result.push_str(&format!("{week_sunday:02}")),
-            (false, 'V') => result.push_str(&format!("{iso_week_number:02}")),
-            (false, 'w') => result.push_str(&format!("{sunday_weekday}")),
-            (false, 'W') => result.push_str(&format!("{week_monday:02}")),
-            (false, 'x') => {
-                push_strftime_year(&mut result, year);
-                result.push_str(&format!("-{month:02}-{day:02}"));
-            }
-            (false, 'y') => result.push_str(&format!("{:02}", year.unsigned_abs() % 100)),
-            (true, 'y') => result.push_str(&format!("{}", year.unsigned_abs() % 100)),
-            (false, 'Y') => push_strftime_year(&mut result, year),
-            (false, 'z') => result.push_str("+00"),
-            (false, 'Z') => {
-                if is_timestamptz {
-                    result.push_str("UTC");
+    for item in parse_time_format(format)? {
+        match item {
+            TimeFormatItem::Literal(text) => result.push_str(&text),
+            TimeFormatItem::Specifier {
+                specifier,
+                unpadded,
+            } => match specifier {
+                TimeFormatSpecifier::AbbreviatedWeekdayName => {
+                    result.push_str(abbreviate(full_weekday));
                 }
-            }
-            (false, '%') => result.push('%'),
-            _ => return Err(StrftimeError),
+                TimeFormatSpecifier::FullWeekdayName => result.push_str(full_weekday),
+                TimeFormatSpecifier::AbbreviatedMonthName => {
+                    result.push_str(abbreviate(full_month));
+                }
+                TimeFormatSpecifier::FullMonthName => result.push_str(full_month),
+                TimeFormatSpecifier::DayOfMonth => {
+                    push_padded_number(&mut result, day, 2, unpadded);
+                }
+                TimeFormatSpecifier::Microsecond => {
+                    result.push_str(&format!("{micro:06}"));
+                }
+                TimeFormatSpecifier::Millisecond => {
+                    result.push_str(&format!("{:03}", micro / 1_000));
+                }
+                TimeFormatSpecifier::IsoYear => push_strftime_year(&mut result, iso_year),
+                TimeFormatSpecifier::Hour24 => {
+                    push_padded_number(&mut result, hour, 2, unpadded);
+                }
+                TimeFormatSpecifier::Hour12 => {
+                    push_padded_number(&mut result, hour12, 2, unpadded);
+                }
+                TimeFormatSpecifier::DayOfYear => {
+                    push_padded_number(&mut result, day_of_year, 3, unpadded);
+                }
+                TimeFormatSpecifier::Month => {
+                    push_padded_number(&mut result, month, 2, unpadded);
+                }
+                TimeFormatSpecifier::Minute => {
+                    push_padded_number(&mut result, minute, 2, unpadded);
+                }
+                TimeFormatSpecifier::Nanosecond => {
+                    result.push_str(&format!("{:09}", micro * 1_000));
+                }
+                TimeFormatSpecifier::AmPm => {
+                    result.push_str(if hour < 12 { "AM" } else { "PM" });
+                }
+                TimeFormatSpecifier::Second => {
+                    push_padded_number(&mut result, second, 2, unpadded);
+                }
+                TimeFormatSpecifier::IsoWeekday => {
+                    result.push_str(&format!("{iso_weekday}"));
+                }
+                TimeFormatSpecifier::WeekNumberSunday => {
+                    result.push_str(&format!("{week_sunday:02}"));
+                }
+                TimeFormatSpecifier::IsoWeek => {
+                    result.push_str(&format!("{iso_week_number:02}"));
+                }
+                TimeFormatSpecifier::SundayWeekday => {
+                    result.push_str(&format!("{sunday_weekday}"));
+                }
+                TimeFormatSpecifier::WeekNumberMonday => {
+                    result.push_str(&format!("{week_monday:02}"));
+                }
+                TimeFormatSpecifier::YearWithoutCentury => {
+                    if unpadded {
+                        result.push_str(&format!("{}", year.unsigned_abs() % 100));
+                    } else {
+                        result.push_str(&format!("{:02}", year.unsigned_abs() % 100));
+                    }
+                }
+                TimeFormatSpecifier::Year => push_strftime_year(&mut result, year),
+                TimeFormatSpecifier::UtcOffset => result.push_str("+00"),
+                TimeFormatSpecifier::TimeZoneName => {
+                    if is_timestamptz {
+                        result.push_str("UTC");
+                    }
+                }
+            },
         }
     }
     Ok(result)
+}
+
+/// `strptime` の書式が TIMESTAMPTZ を返すかを返す。
+///
+/// `%z` と `%Z` が含まれる場合に true になる。書式が不正ならエラーにする。
+pub(crate) fn strptime_format_is_timestamptz(format: &str) -> Result<bool, StrptimeError> {
+    let items = parse_time_format(format).map_err(|_| StrptimeError::InvalidFormat)?;
+    Ok(is_timestamptz_format(&items))
+}
+
+/// `strptime` の書式を検査する。
+///
+/// 入力が NULL のときは、書式の構文だけを検査して NULL を返すために使う。
+pub(crate) fn validate_strptime_format(format: &str) -> Result<(), StrptimeError> {
+    strptime_format_is_timestamptz(format).map(|_| ())
+}
+
+/// 書式が TIMESTAMPTZ を返す指定子を含むかを返す。
+fn is_timestamptz_format(items: &[TimeFormatItem]) -> bool {
+    items.iter().any(|item| {
+        matches!(
+            item,
+            TimeFormatItem::Specifier {
+                specifier: TimeFormatSpecifier::UtcOffset | TimeFormatSpecifier::TimeZoneName,
+                ..
+            }
+        )
+    })
+}
+
+/// 入力の解析に対応していない指定子を書式が含むかを返す。
+fn has_unsupported_strptime_specifier(items: &[TimeFormatItem]) -> bool {
+    items.iter().any(|item| {
+        matches!(
+            item,
+            TimeFormatItem::Specifier {
+                specifier: TimeFormatSpecifier::Nanosecond | TimeFormatSpecifier::TimeZoneName,
+                ..
+            }
+        )
+    })
+}
+
+/// 入力が `strptime` の書式に一致するかを調べる。
+///
+/// DuckDB 2.0.1 の `StrpTimeFormat::Parse` と同じく、先頭と末尾の空白を読み飛ばし、
+/// 既定の日時は 1900-01-01 00:00:00 にする。`%f` と `%g` が両方ある場合は後から
+/// 出てきた値だけで小数秒を決める。
+pub(crate) fn parse_strptime(input: &str, format: &str) -> Result<StrptimeResult, StrptimeError> {
+    let items = parse_time_format(format).map_err(|_| StrptimeError::InvalidFormat)?;
+    if has_unsupported_strptime_specifier(&items) {
+        return Err(StrptimeError::Unsupported);
+    }
+    let is_timestamptz = is_timestamptz_format(&items);
+    let input = input.as_bytes();
+    let mut pos = 0usize;
+    while pos < input.len() && is_time_space(input[pos]) {
+        pos += 1;
+    }
+    // DuckDB は書式の解析より先に、epoch と infinity を特殊な入力として調べる。
+    let remaining_len = input.len() - pos;
+    if remaining_len > 4 && input[pos..pos + 5].eq_ignore_ascii_case(b"epoch") {
+        ensure_special_input_end(input, pos + 5)?;
+        return Ok(StrptimeResult {
+            micros: 0,
+            is_timestamptz,
+        });
+    }
+    if remaining_len >= 8 && input[pos..pos + 8].eq_ignore_ascii_case(b"infinity") {
+        ensure_special_input_end(input, pos + 8)?;
+        return Err(StrptimeError::Unsupported);
+    }
+    if input.get(pos) == Some(&b'-')
+        && remaining_len >= 9
+        && input[pos + 1..pos + 9].eq_ignore_ascii_case(b"infinity")
+    {
+        ensure_special_input_end(input, pos + 9)?;
+        return Err(StrptimeError::Unsupported);
+    }
+    let mut state = StrptimeState::new();
+    for item in &items {
+        match item {
+            TimeFormatItem::Literal(literal) => {
+                match_strptime_literal(input, &mut pos, literal)?;
+            }
+            TimeFormatItem::Specifier { specifier, .. } => {
+                parse_strptime_specifier(&mut state, input, &mut pos, *specifier)?;
+            }
+        }
+    }
+    // 末尾の空白は読み飛ばす。
+    while pos < input.len() && is_time_space(input[pos]) {
+        pos += 1;
+    }
+    if pos != input.len() {
+        return Err(StrptimeError::InvalidInput);
+    }
+    state.apply_ampm()?;
+    let date_days = state.resolve_date()?;
+    let micros = state.to_micros(date_days)?;
+    Ok(StrptimeResult {
+        micros,
+        is_timestamptz,
+    })
+}
+
+/// 特殊入力の後ろに空白以外の文字が残らないことを確かめる。
+fn ensure_special_input_end(input: &[u8], mut end: usize) -> Result<(), StrptimeError> {
+    while end < input.len() && is_time_space(input[end]) {
+        end += 1;
+    }
+    if end == input.len() {
+        Ok(())
+    } else {
+        Err(StrptimeError::InvalidInput)
+    }
+}
+
+/// `strptime` の解析状態。
+struct StrptimeState {
+    /// 年。既定は 1900。
+    year: i64,
+    /// 月。既定は 1。
+    month: i64,
+    /// 日。既定は 1。
+    day: i64,
+    /// 時。既定は 0。
+    hour: i64,
+    /// 分。既定は 0。
+    minute: i64,
+    /// 秒。既定は 0。
+    second: i64,
+    /// マイクロ秒。既定は 0。
+    micro: i64,
+    /// UTC からのオフセット (秒)。東側を正とする。
+    offset_seconds: i64,
+    /// 午前と午後。
+    ampm: StrptimeAmPm,
+    /// どの指定子で日付を決めるか。
+    offset_source: StrptimeOffsetSource,
+    /// 週番号。`%U` と `%W` で使う。
+    weekno: i64,
+    /// 曜日。`%w` で使う。
+    weekday: i64,
+    /// `%w` を指定されたか。
+    has_weekday: bool,
+    /// 年初からの日数。`%j` で使う。
+    yearday: i64,
+    /// ISO 週の年。`%G` で使う。
+    iso_year: i64,
+    /// ISO 週番号。`%V` で使う。
+    iso_week: i64,
+    /// ISO の曜日。`%u` で使う。
+    iso_weekday: i64,
+}
+
+impl StrptimeState {
+    /// 既定値で状態を作る。
+    fn new() -> Self {
+        Self {
+            year: 1900,
+            month: 1,
+            day: 1,
+            hour: 0,
+            minute: 0,
+            second: 0,
+            micro: 0,
+            offset_seconds: 0,
+            ampm: StrptimeAmPm::None,
+            offset_source: StrptimeOffsetSource::None,
+            weekno: 0,
+            weekday: 0,
+            has_weekday: false,
+            yearday: 0,
+            iso_year: 10_000,
+            iso_week: 54,
+            iso_weekday: 8,
+        }
+    }
+
+    /// `%p` の指定を時へ反映する。
+    fn apply_ampm(&mut self) -> Result<(), StrptimeError> {
+        if self.ampm == StrptimeAmPm::None {
+            return Ok(());
+        }
+        // DuckDB は 13 時以上に %p が付くとエラーにする。
+        if self.hour > 12 {
+            return Err(StrptimeError::InvalidInput);
+        }
+        match self.ampm {
+            StrptimeAmPm::Am => {
+                if self.hour == 12 {
+                    self.hour = 0;
+                }
+            }
+            StrptimeAmPm::Pm => {
+                if self.hour != 12 {
+                    self.hour += 12;
+                }
+            }
+            StrptimeAmPm::None => {}
+        }
+        Ok(())
+    }
+
+    /// 指定子から日付を決め、1970-01-01 からの日数を返す。
+    fn resolve_date(&self) -> Result<i64, StrptimeError> {
+        match self.offset_source {
+            StrptimeOffsetSource::IsoWeek => {
+                // 既定の ISO 年、週、曜日は DuckDB と同じく 1900、1、1 にする。
+                let iso_year = if self.iso_year > 9_999 {
+                    1900
+                } else {
+                    self.iso_year
+                };
+                let iso_week = if self.iso_week > 53 { 1 } else { self.iso_week };
+                let iso_weekday = if self.iso_weekday > 7 {
+                    1
+                } else {
+                    self.iso_weekday
+                };
+                // 1 月 4 日を含む月曜始まりの週が第 1 週になる。
+                let jan4 = days_from_civil(iso_year, 1, 4);
+                let week1 = jan4 - weekday_from_days(jan4);
+                Ok(week1 + (iso_week - 1) * 7 + (iso_weekday - 1))
+            }
+            StrptimeOffsetSource::WeekSunday | StrptimeOffsetSource::WeekMonday => {
+                let monday_first = self.offset_source == StrptimeOffsetSource::WeekMonday;
+                let jan1 = days_from_civil(self.year, 1, 1);
+                let mut yeardate = jan1 - weekday_from_days(jan1);
+                // 日曜始まりの週は、月曜始まりの週の前日から始まる。
+                if !monday_first {
+                    yeardate -= 1;
+                }
+                // 年始の週より前は第 0 週になり、その次の週が第 1 週になる。
+                if yeardate >= jan1 {
+                    yeardate -= 7;
+                }
+                let weekday = if self.has_weekday {
+                    let offset = if monday_first { 1 } else { 0 };
+                    (self.weekday + 7 - offset) % 7
+                } else {
+                    0
+                };
+                Ok(yeardate + self.weekno * 7 + weekday)
+            }
+            StrptimeOffsetSource::DayOfYear => {
+                let date_days = days_from_civil(self.year, 1, 1) + self.yearday - 1;
+                let (result_year, _, _) = civil_from_days(date_days);
+                // 2023 年の 366 日目のように、翌年へあふれる値はエラーにする。
+                if result_year != self.year {
+                    return Err(StrptimeError::InvalidInput);
+                }
+                Ok(date_days)
+            }
+            StrptimeOffsetSource::None
+            | StrptimeOffsetSource::DateFields
+            | StrptimeOffsetSource::Year => {
+                let max_day =
+                    days_in_month(self.year, self.month).ok_or(StrptimeError::InvalidInput)?;
+                if self.day < 1 || self.day > max_day {
+                    return Err(StrptimeError::InvalidInput);
+                }
+                Ok(days_from_civil(self.year, self.month, self.day))
+            }
+        }
+    }
+
+    /// 日付と時刻を 1970-01-01 00:00:00 からのマイクロ秒にする。
+    fn to_micros(&self, date_days: i64) -> Result<i64, StrptimeError> {
+        let time_micros =
+            ((self.hour * 60 + self.minute) * 60 + self.second) * MICROS_PER_SECOND + self.micro;
+        // オフセットは東側を正とするため、UTC にするには引く。
+        let total = i128::from(date_days) * i128::from(MICROS_PER_DAY) + i128::from(time_micros)
+            - i128::from(self.offset_seconds) * i128::from(MICROS_PER_SECOND);
+        i64::try_from(total).map_err(|_| StrptimeError::InvalidInput)
+    }
+}
+
+/// `strptime` の午前と午後。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StrptimeAmPm {
+    /// `%p` がない。
+    None,
+    /// 午前。
+    Am,
+    /// 午後。
+    Pm,
+}
+
+/// `strptime` で日付を決める指定子の状態。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StrptimeOffsetSource {
+    /// 年、月、日だけを使う。
+    None,
+    /// `%m` または `%d` を指定した。
+    DateFields,
+    /// 年だけを指定した。
+    Year,
+    /// `%U` を指定した。
+    WeekSunday,
+    /// `%W` を指定した。
+    WeekMonday,
+    /// `%G` または `%V` を指定した。
+    IsoWeek,
+    /// `%j` を指定した。
+    DayOfYear,
+}
+
+/// 入力が書式のリテラルに一致するか調べ、位置を進める。
+fn match_strptime_literal(
+    input: &[u8],
+    pos: &mut usize,
+    literal: &str,
+) -> Result<(), StrptimeError> {
+    let literal = literal.as_bytes();
+    let mut index = 0usize;
+    while index < literal.len() {
+        if is_time_space(literal[index]) {
+            // 書式の連続した空白は、入力の連続した空白に一致させる。
+            if *pos >= input.len() || !is_time_space(input[*pos]) {
+                return Err(StrptimeError::InvalidInput);
+            }
+            while *pos < input.len() && is_time_space(input[*pos]) {
+                *pos += 1;
+            }
+            index += 1;
+            while index < literal.len() && is_time_space(literal[index]) {
+                index += 1;
+            }
+            continue;
+        }
+        if input.get(*pos) != Some(&literal[index]) {
+            return Err(StrptimeError::InvalidInput);
+        }
+        *pos += 1;
+        index += 1;
+    }
+    Ok(())
+}
+
+/// DuckDB が時間文字列の空白として扱う ASCII の空白かを返す。
+fn is_time_space(byte: u8) -> bool {
+    matches!(byte, b' ' | b'\t' | b'\n' | b'\x0b' | b'\x0c' | b'\r')
+}
+
+/// 指定した最大幅まで十進数を読み、値を返す。
+fn parse_strptime_number(
+    input: &[u8],
+    pos: &mut usize,
+    width: usize,
+) -> Result<i64, StrptimeError> {
+    let start = *pos;
+    let limit = (*pos + width).min(input.len());
+    let mut value = 0i64;
+    while *pos < limit && input[*pos].is_ascii_digit() {
+        value = value * 10 + i64::from(input[*pos] - b'0');
+        *pos += 1;
+    }
+    if *pos == start {
+        return Err(StrptimeError::InvalidInput);
+    }
+    Ok(value)
+}
+
+/// 小数秒を指定した幅まで読み、右側を 0 で埋めてマイクロ秒にする。
+fn parse_strptime_fraction(
+    input: &[u8],
+    pos: &mut usize,
+    width: usize,
+    scale: i64,
+) -> Result<i64, StrptimeError> {
+    let start = *pos;
+    let limit = (*pos + width).min(input.len());
+    let mut value = 0i64;
+    while *pos < limit && input[*pos].is_ascii_digit() {
+        value = value * 10 + i64::from(input[*pos] - b'0');
+        *pos += 1;
+    }
+    let digits = *pos - start;
+    if digits == 0 {
+        return Err(StrptimeError::InvalidInput);
+    }
+    for _ in digits..width {
+        value *= 10;
+    }
+    Ok(value * scale)
+}
+
+/// 英語名のいずれかが入力に一致するか調べ、その添字を返す。
+fn parse_strptime_collection(
+    input: &[u8],
+    pos: &mut usize,
+    names: &[&'static str],
+    abbreviated: bool,
+) -> Result<usize, StrptimeError> {
+    for (index, name) in names.iter().enumerate() {
+        let candidate = if abbreviated { abbreviate(name) } else { *name };
+        let candidate = candidate.as_bytes();
+        let end = *pos + candidate.len();
+        if end <= input.len() && input[*pos..end].eq_ignore_ascii_case(candidate) {
+            *pos = end;
+            return Ok(index);
+        }
+    }
+    Err(StrptimeError::InvalidInput)
+}
+
+/// 午前または午後を読む。
+fn parse_strptime_ampm(input: &[u8], pos: &mut usize) -> Result<StrptimeAmPm, StrptimeError> {
+    let end = *pos + 2;
+    if end > input.len() {
+        return Err(StrptimeError::InvalidInput);
+    }
+    let pair = &input[*pos..end];
+    let ampm = if pair.eq_ignore_ascii_case(b"am") {
+        StrptimeAmPm::Am
+    } else if pair.eq_ignore_ascii_case(b"pm") {
+        StrptimeAmPm::Pm
+    } else {
+        return Err(StrptimeError::InvalidInput);
+    };
+    *pos = end;
+    Ok(ampm)
+}
+
+/// UTC オフセットを読み、東側を正とする秒数を返す。
+///
+/// `+HH`、`+HHMM`、`+HH:MM`、`+HH:MM:SS` と、それぞれの負号を受け付ける。
+/// `Z` やタイムゾーン名は受け付けない。
+fn parse_strptime_offset(input: &[u8], pos: &mut usize) -> Result<i64, StrptimeError> {
+    let Some(&sign_byte) = input.get(*pos) else {
+        return Err(StrptimeError::InvalidInput);
+    };
+    let sign = match sign_byte {
+        b'+' => 1i64,
+        b'-' => -1i64,
+        _ => return Err(StrptimeError::InvalidInput),
+    };
+    *pos += 1;
+    let hours = parse_fixed_digits(input, pos, 2).map_err(|_| StrptimeError::InvalidInput)?;
+    let mut minutes = 0i64;
+    let mut seconds = 0i64;
+    if input.get(*pos) == Some(&b':') {
+        *pos += 1;
+        minutes = parse_fixed_digits(input, pos, 2).map_err(|_| StrptimeError::InvalidInput)?;
+        if input.get(*pos) == Some(&b':') {
+            *pos += 1;
+            seconds = parse_fixed_digits(input, pos, 2).map_err(|_| StrptimeError::InvalidInput)?;
+        }
+    } else if input.get(*pos).is_some_and(|byte| byte.is_ascii_digit()) {
+        // コロンなしの HHMM を受け付ける。HHMMSS は DuckDB も拒否する。
+        minutes = parse_fixed_digits(input, pos, 2).map_err(|_| StrptimeError::InvalidInput)?;
+    }
+    Ok(sign * (hours * 3600 + minutes * 60 + seconds))
+}
+
+/// 1 つの指定子を解析して状態へ反映する。
+fn parse_strptime_specifier(
+    state: &mut StrptimeState,
+    input: &[u8],
+    pos: &mut usize,
+    specifier: TimeFormatSpecifier,
+) -> Result<(), StrptimeError> {
+    match specifier {
+        TimeFormatSpecifier::AbbreviatedWeekdayName => {
+            // 曜日名は解析するが、日付の計算には使わない。
+            parse_strptime_collection(input, pos, &WEEKDAY_NAMES, true)?;
+        }
+        TimeFormatSpecifier::FullWeekdayName => {
+            parse_strptime_collection(input, pos, &WEEKDAY_NAMES, false)?;
+        }
+        TimeFormatSpecifier::AbbreviatedMonthName => {
+            let month = parse_strptime_collection(input, pos, &MONTH_NAMES, true)?;
+            state.month = (month as i64) + 1;
+        }
+        TimeFormatSpecifier::FullMonthName => {
+            let month = parse_strptime_collection(input, pos, &MONTH_NAMES, false)?;
+            state.month = (month as i64) + 1;
+        }
+        TimeFormatSpecifier::DayOfMonth => {
+            let number = parse_strptime_number(input, pos, 2)?;
+            if !(1..=31).contains(&number) {
+                return Err(StrptimeError::InvalidInput);
+            }
+            state.day = number;
+            state.offset_source = StrptimeOffsetSource::DateFields;
+        }
+        TimeFormatSpecifier::Microsecond => {
+            state.micro = parse_strptime_fraction(input, pos, 6, 1)?;
+        }
+        TimeFormatSpecifier::Millisecond => {
+            state.micro = parse_strptime_fraction(input, pos, 3, 1_000)?;
+        }
+        TimeFormatSpecifier::IsoYear => {
+            let number = parse_strptime_number(input, pos, 4)?;
+            if number > 9_999 {
+                return Err(StrptimeError::InvalidInput);
+            }
+            match state.offset_source {
+                StrptimeOffsetSource::DateFields | StrptimeOffsetSource::Year => {
+                    // 年と月日がすでにある場合は検証だけして使わない。
+                }
+                StrptimeOffsetSource::None => {
+                    state.offset_source = StrptimeOffsetSource::IsoWeek;
+                }
+                StrptimeOffsetSource::IsoWeek => {
+                    if state.iso_year <= 9_999 {
+                        return Err(StrptimeError::InvalidInput);
+                    }
+                }
+                StrptimeOffsetSource::WeekSunday
+                | StrptimeOffsetSource::WeekMonday
+                | StrptimeOffsetSource::DayOfYear => {
+                    return Err(StrptimeError::InvalidInput);
+                }
+            }
+            state.iso_year = number;
+        }
+        TimeFormatSpecifier::Hour24 => {
+            let number = parse_strptime_number(input, pos, 2)?;
+            if number >= 24 {
+                return Err(StrptimeError::InvalidInput);
+            }
+            state.hour = number;
+        }
+        TimeFormatSpecifier::Hour12 => {
+            let number = parse_strptime_number(input, pos, 2)?;
+            if !(1..=12).contains(&number) {
+                return Err(StrptimeError::InvalidInput);
+            }
+            state.hour = number;
+        }
+        TimeFormatSpecifier::DayOfYear => {
+            let number = parse_strptime_number(input, pos, 3)?;
+            match state.offset_source {
+                StrptimeOffsetSource::DateFields => {
+                    // 月日がすでにある場合は検証だけして使わない。
+                }
+                StrptimeOffsetSource::Year | StrptimeOffsetSource::None => {
+                    state.offset_source = StrptimeOffsetSource::DayOfYear;
+                }
+                _ => return Err(StrptimeError::InvalidInput),
+            }
+            if !(1..=366).contains(&number) {
+                return Err(StrptimeError::InvalidInput);
+            }
+            state.yearday = number;
+        }
+        TimeFormatSpecifier::Month => {
+            let number = parse_strptime_number(input, pos, 2)?;
+            if !(1..=12).contains(&number) {
+                return Err(StrptimeError::InvalidInput);
+            }
+            state.month = number;
+            state.offset_source = StrptimeOffsetSource::DateFields;
+        }
+        TimeFormatSpecifier::Minute => {
+            let number = parse_strptime_number(input, pos, 2)?;
+            if number >= 60 {
+                return Err(StrptimeError::InvalidInput);
+            }
+            state.minute = number;
+        }
+        TimeFormatSpecifier::Nanosecond | TimeFormatSpecifier::TimeZoneName => {
+            return Err(StrptimeError::Unsupported);
+        }
+        TimeFormatSpecifier::AmPm => {
+            state.ampm = parse_strptime_ampm(input, pos)?;
+        }
+        TimeFormatSpecifier::Second => {
+            let number = parse_strptime_number(input, pos, 2)?;
+            if number >= 60 {
+                return Err(StrptimeError::InvalidInput);
+            }
+            state.second = number;
+        }
+        TimeFormatSpecifier::IsoWeekday => {
+            let number = parse_strptime_number(input, pos, 1)?;
+            if state.iso_weekday <= 7 {
+                return Err(StrptimeError::InvalidInput);
+            }
+            if !(1..=7).contains(&number) {
+                return Err(StrptimeError::InvalidInput);
+            }
+            state.iso_weekday = number;
+        }
+        TimeFormatSpecifier::WeekNumberSunday => {
+            let number = parse_strptime_number(input, pos, 2)?;
+            match state.offset_source {
+                StrptimeOffsetSource::DateFields => {}
+                StrptimeOffsetSource::Year | StrptimeOffsetSource::None => {
+                    state.offset_source = StrptimeOffsetSource::WeekSunday;
+                }
+                _ => return Err(StrptimeError::InvalidInput),
+            }
+            if number > 53 {
+                return Err(StrptimeError::InvalidInput);
+            }
+            state.weekno = number;
+        }
+        TimeFormatSpecifier::IsoWeek => {
+            let number = parse_strptime_number(input, pos, 2)?;
+            match state.offset_source {
+                StrptimeOffsetSource::Year => return Err(StrptimeError::InvalidInput),
+                StrptimeOffsetSource::DateFields => {}
+                StrptimeOffsetSource::None => {
+                    state.offset_source = StrptimeOffsetSource::IsoWeek;
+                }
+                StrptimeOffsetSource::IsoWeek => {
+                    if state.iso_week <= 53 {
+                        return Err(StrptimeError::InvalidInput);
+                    }
+                }
+                _ => return Err(StrptimeError::InvalidInput),
+            }
+            if !(1..=53).contains(&number) {
+                return Err(StrptimeError::InvalidInput);
+            }
+            state.iso_week = number;
+        }
+        TimeFormatSpecifier::SundayWeekday => {
+            let number = parse_strptime_number(input, pos, 1)?;
+            if number > 6 {
+                return Err(StrptimeError::InvalidInput);
+            }
+            state.has_weekday = true;
+            state.weekday = number;
+        }
+        TimeFormatSpecifier::WeekNumberMonday => {
+            let number = parse_strptime_number(input, pos, 2)?;
+            match state.offset_source {
+                StrptimeOffsetSource::DateFields => {}
+                StrptimeOffsetSource::Year | StrptimeOffsetSource::None => {
+                    state.offset_source = StrptimeOffsetSource::WeekMonday;
+                }
+                _ => return Err(StrptimeError::InvalidInput),
+            }
+            if number > 53 {
+                return Err(StrptimeError::InvalidInput);
+            }
+            state.weekno = number;
+        }
+        TimeFormatSpecifier::YearWithoutCentury => {
+            let number = parse_strptime_number(input, pos, 2)?;
+            if number > 99 {
+                return Err(StrptimeError::InvalidInput);
+            }
+            match state.offset_source {
+                StrptimeOffsetSource::IsoWeek | StrptimeOffsetSource::None => {
+                    state.offset_source = StrptimeOffsetSource::Year;
+                }
+                _ => {}
+            }
+            state.year = if number >= 69 {
+                1900 + number
+            } else {
+                2000 + number
+            };
+        }
+        TimeFormatSpecifier::Year => {
+            let number = parse_strptime_number(input, pos, 4)?;
+            if number > 9_999 {
+                return Err(StrptimeError::InvalidInput);
+            }
+            match state.offset_source {
+                StrptimeOffsetSource::IsoWeek | StrptimeOffsetSource::None => {
+                    state.offset_source = StrptimeOffsetSource::Year;
+                }
+                _ => {}
+            }
+            state.year = number;
+        }
+        TimeFormatSpecifier::UtcOffset => {
+            state.offset_seconds = parse_strptime_offset(input, pos)?;
+        }
+    }
+    Ok(())
 }
 
 /// `strftime` の年を結果へ追加する。
@@ -1307,10 +2223,11 @@ fn iso_week(days: i64) -> (i64, i64) {
 #[cfg(test)]
 mod tests {
     use super::{
-        DateDiffUnit, DatePartSpec, DateTruncPart, StrftimeError, TimeError, civil_from_days,
-        day_name, days_from_civil, format_strftime, format_timestamp, format_timestamptz,
-        month_name, nanosecond, parse_timestamp, parse_timestamptz, seconds_to_micros,
-        weekday_from_days, year_week,
+        DateDiffUnit, DatePartSpec, DateTruncPart, StrftimeError, StrptimeError, TimeError,
+        civil_from_days, day_name, days_from_civil, format_strftime, format_timestamp,
+        format_timestamptz, month_name, nanosecond, parse_strptime, parse_timestamp,
+        parse_timestamptz, seconds_to_micros, strptime_format_is_timestamptz, weekday_from_days,
+        year_week,
     };
 
     #[test]
@@ -2604,6 +3521,279 @@ mod tests {
                 format_strftime(micros, false, format),
                 Err(StrftimeError),
                 "未対応の書式: {format}"
+            );
+        }
+    }
+
+    #[test]
+    fn strptime_uses_duckdb_defaults_and_component_fields() {
+        // 指定しなかった成分は、DuckDB と同じく 1900-01-01 00:00:00 の既定値になる。
+        for (input, format, expected) in [
+            (
+                "2024-05-19 12:34:56.789123",
+                "%Y-%m-%d %H:%M:%S.%f",
+                "2024-05-19 12:34:56.789123",
+            ),
+            ("2024-05-19", "%Y-%m-%d", "2024-05-19 00:00:00"),
+            ("2024", "%Y", "2024-01-01 00:00:00"),
+            ("12:34:56", "%H:%M:%S", "1900-01-01 12:34:56"),
+            ("05", "%m", "1900-05-01 00:00:00"),
+            ("15", "%d", "1900-01-15 00:00:00"),
+            ("2024-05", "%Y-%m", "2024-05-01 00:00:00"),
+            ("05-15", "%m-%d", "1900-05-15 00:00:00"),
+            ("123", "%j", "1900-05-03 00:00:00"),
+            ("5", "%y", "2005-01-01 00:00:00"),
+            ("69", "%y", "1969-01-01 00:00:00"),
+            ("00", "%y", "2000-01-01 00:00:00"),
+            ("24", "%y", "2024-01-01 00:00:00"),
+            ("12", "%I", "1900-01-01 12:00:00"),
+            ("12 AM", "%I %p", "1900-01-01 00:00:00"),
+            ("12 PM", "%I %p", "1900-01-01 12:00:00"),
+            ("11 PM", "%I %p", "1900-01-01 23:00:00"),
+            ("PM", "%p", "1900-01-01 12:00:00"),
+            ("12 PM", "%H %p", "1900-01-01 12:00:00"),
+            ("11 PM", "%H %p", "1900-01-01 23:00:00"),
+            ("0 PM", "%H %p", "1900-01-01 12:00:00"),
+            ("Jan", "%b", "1900-01-01 00:00:00"),
+            ("January", "%B", "1900-01-01 00:00:00"),
+            ("january", "%B", "1900-01-01 00:00:00"),
+            ("Mon", "%a", "1900-01-01 00:00:00"),
+            ("Monday", "%A", "1900-01-01 00:00:00"),
+            ("2024 May 19", "%Y %B %d", "2024-05-19 00:00:00"),
+            ("2024 Jan 19", "%Y %b %d", "2024-01-19 00:00:00"),
+            ("2024-05-19 Monday", "%Y-%m-%d %A", "2024-05-19 00:00:00"),
+            ("  2024  ", "%Y", "2024-01-01 00:00:00"),
+            (
+                "2024-05-19   12:00:00",
+                "%Y-%m-%d %H:%M:%S",
+                "2024-05-19 12:00:00",
+            ),
+            ("2024\t05", "%Y %m", "2024-05-01 00:00:00"),
+            (
+                "2024-01-01 00:00:00.1",
+                "%Y-%m-%d %H:%M:%S.%f",
+                "2024-01-01 00:00:00.1",
+            ),
+            (
+                "2024-01-01 00:00:00.789",
+                "%Y-%m-%d %H:%M:%S.%g",
+                "2024-01-01 00:00:00.789",
+            ),
+            (
+                "2024-01-01 00:00:00.123456.789",
+                "%Y-%m-%d %H:%M:%S.%f.%g",
+                "2024-01-01 00:00:00.789",
+            ),
+            (
+                "2024-01-01 00:00:00.123.456789",
+                "%Y-%m-%d %H:%M:%S.%g.%f",
+                "2024-01-01 00:00:00.456789",
+            ),
+            ("2024-05-19 12:34:56", "%c", "2024-05-19 12:34:56"),
+            ("2024-05-19", "%x", "2024-05-19 00:00:00"),
+            ("12:34:56", "%X", "1900-01-01 12:34:56"),
+            ("2024 05-19 100", "%Y %m-%d %j", "2024-05-19 00:00:00"),
+            ("abc", "abc", "1900-01-01 00:00:00"),
+            ("2024 20 2024", "%G %V %Y", "2024-01-01 00:00:00"),
+            ("2024 20 05-19", "%G %V %m-%d", "1900-05-19 00:00:00"),
+            ("2024 20 05-19", "%Y %U %m-%d", "2024-05-19 00:00:00"),
+            ("2024 05-19 20", "%Y %m-%d %U", "2024-05-19 00:00:00"),
+        ] {
+            let parsed = parse_strptime(input, format).expect("解析できる");
+            assert!(!parsed.is_timestamptz, "TIMESTAMP の書式: {format}");
+            assert_eq!(
+                format_timestamp(parsed.micros),
+                expected,
+                "解析結果: {input} {format}"
+            );
+        }
+    }
+
+    #[test]
+    fn strptime_reconstructs_iso_and_calendar_weeks() {
+        for (input, format, expected) in [
+            ("2024 20", "%G %V", "2024-05-13 00:00:00"),
+            ("2024 7", "%G %u", "2024-01-07 00:00:00"),
+            ("2024 20", "%Y %U", "2024-05-19 00:00:00"),
+            ("2024 20", "%Y %W", "2024-05-13 00:00:00"),
+            ("2024 0", "%Y %U", "2023-12-31 00:00:00"),
+            ("2024 53", "%Y %U", "2025-01-05 00:00:00"),
+            ("2024 0", "%Y %W", "2023-12-25 00:00:00"),
+            ("2024 53", "%Y %W", "2024-12-30 00:00:00"),
+            ("2024 20 6", "%Y %U %w", "2024-05-25 00:00:00"),
+            ("2024 20 6", "%Y %W %w", "2024-05-18 00:00:00"),
+            ("2024 20 0", "%Y %U %w", "2024-05-19 00:00:00"),
+            ("2024 20 0", "%Y %W %w", "2024-05-19 00:00:00"),
+            ("2024 20 1", "%Y %U %w", "2024-05-20 00:00:00"),
+            ("2024 20 1", "%Y %W %w", "2024-05-13 00:00:00"),
+            ("2024 20 7", "%G %V %u", "2024-05-19 00:00:00"),
+            ("2024 20 3", "%G %V %u", "2024-05-15 00:00:00"),
+            ("20 2024", "%V %Y", "2024-01-01 00:00:00"),
+            ("20 2024", "%U %Y", "2024-05-19 00:00:00"),
+            ("20 2024", "%W %Y", "2024-05-13 00:00:00"),
+            ("123 2024", "%j %Y", "2024-05-02 00:00:00"),
+            ("20 2024", "%V %G", "2024-05-13 00:00:00"),
+            ("05-19 2024", "%m-%d %Y", "2024-05-19 00:00:00"),
+            ("05-19 2024", "%m-%d %G", "1900-05-19 00:00:00"),
+            // 週から計算した日付は年をまたぐことがある。
+            ("9999 53 1", "%G %V %u", "10000-01-03 00:00:00"),
+            ("9999 53", "%Y %U", "10000-01-02 00:00:00"),
+            ("9999 53", "%Y %W", "10000-01-03 00:00:00"),
+        ] {
+            let parsed = parse_strptime(input, format).expect("解析できる");
+            assert_eq!(
+                format_timestamp(parsed.micros),
+                expected,
+                "週の解析結果: {input} {format}"
+            );
+        }
+    }
+
+    #[test]
+    fn strptime_handles_utc_offsets_and_epoch() {
+        for (input, format, expected) in [
+            (
+                "2024-05-19 12:34:56+02:00",
+                "%Y-%m-%d %H:%M:%S%z",
+                "2024-05-19 10:34:56+00",
+            ),
+            (
+                "2024-05-19 12:34:56+0200",
+                "%Y-%m-%d %H:%M:%S%z",
+                "2024-05-19 10:34:56+00",
+            ),
+            (
+                "2024-05-19 12:34:56+02",
+                "%Y-%m-%d %H:%M:%S%z",
+                "2024-05-19 10:34:56+00",
+            ),
+            (
+                "2024-05-19 12:34:56+02:00:00",
+                "%Y-%m-%d %H:%M:%S%z",
+                "2024-05-19 10:34:56+00",
+            ),
+            (
+                "2024-05-19 12:34:56-05:30",
+                "%Y-%m-%d %H:%M:%S%z",
+                "2024-05-19 18:04:56+00",
+            ),
+            (
+                "2024-05-19 12:34:56+02:60",
+                "%Y-%m-%d %H:%M:%S%z",
+                "2024-05-19 09:34:56+00",
+            ),
+            (
+                "2024-05-19 12:34:56+02:00:60",
+                "%Y-%m-%d %H:%M:%S%z",
+                "2024-05-19 10:33:56+00",
+            ),
+            ("+02", "%z", "1899-12-31 22:00:00+00"),
+            ("epoch", "%Y", "1970-01-01 00:00:00"),
+            ("EPOCH", "%Y", "1970-01-01 00:00:00"),
+            (" epoch ", "%Y", "1970-01-01 00:00:00"),
+            ("epoch", "%z", "1970-01-01 00:00:00+00"),
+        ] {
+            let parsed = parse_strptime(input, format).expect("解析できる");
+            let actual = if parsed.is_timestamptz {
+                format_timestamptz(parsed.micros)
+            } else {
+                format_timestamp(parsed.micros)
+            };
+            assert_eq!(actual, expected, "オフセットの解析結果: {input} {format}");
+        }
+    }
+
+    #[test]
+    fn strptime_selects_timestamptz_from_the_format() {
+        assert_eq!(
+            strptime_format_is_timestamptz("%z"),
+            Ok(true),
+            "書式に %z がある"
+        );
+        assert_eq!(
+            strptime_format_is_timestamptz("%Y %Z"),
+            Ok(true),
+            "書式に %Z がある"
+        );
+        assert_eq!(
+            strptime_format_is_timestamptz("%Y-%m-%d"),
+            Ok(false),
+            "書式にオフセットがない"
+        );
+        assert_eq!(
+            strptime_format_is_timestamptz("%c"),
+            Ok(false),
+            "合成指定子を展開する"
+        );
+        for format in ["", "%Q", "abc%"] {
+            assert_eq!(
+                strptime_format_is_timestamptz(format),
+                Err(StrptimeError::InvalidFormat),
+                "不正な書式: {format}"
+            );
+        }
+    }
+
+    #[test]
+    fn strptime_rejects_invalid_values_and_formats() {
+        for format in ["", "%Q", "abc%", "%-", "%-Y", "%-c"] {
+            assert_eq!(
+                parse_strptime("2024", format),
+                Err(StrptimeError::InvalidFormat),
+                "不正な書式: {format}"
+            );
+        }
+        for (input, format) in [
+            ("2024-05-19x", "%Y-%m-%d"),
+            ("2024", "%Y-%m-%d"),
+            ("2024-05-19", "%Y - %m - %d"),
+            ("005", "%m"),
+            ("01234", "%Y"),
+            ("2024-01-01 00:00:00.1234567", "%Y-%m-%d %H:%M:%S.%f"),
+            ("24:00:00", "%H:%M:%S"),
+            ("12:60:00", "%H:%M:%S"),
+            ("12:00:60", "%H:%M:%S"),
+            ("20 PM", "%H %p"),
+            ("0", "%I"),
+            ("13", "%I"),
+            ("2024-02-30", "%Y-%m-%d"),
+            ("2023-02-29", "%Y-%m-%d"),
+            ("2024-04-31", "%Y-%m-%d"),
+            ("2023 366", "%Y %j"),
+            ("2024 367", "%Y %j"),
+            ("2024 54", "%Y %U"),
+            ("2024 54", "%Y %W"),
+            ("2024 0", "%G %V"),
+            ("2024 8", "%G %u"),
+            ("2024 20", "%Y %V"),
+            ("2024 20", "%G %U"),
+            ("2024 20", "%j %U"),
+            ("2024 20", "%U %W"),
+            ("2024-05-19 12:34:56Z", "%Y-%m-%d %H:%M:%S%z"),
+            ("2024-05-19 12:34:56+2", "%Y-%m-%d %H:%M:%S%z"),
+            ("2024-05-19 12:34:56+023015", "%Y-%m-%d %H:%M:%S%z"),
+            ("2024-05-19 12:34:56+02:3", "%Y-%m-%d %H:%M:%S%z"),
+            ("epochX", "epochX"),
+            ("infinityX", "%Y"),
+            ("-infinityX", "%Y"),
+        ] {
+            assert_eq!(
+                parse_strptime(input, format),
+                Err(StrptimeError::InvalidInput),
+                "不正な入力: {input} {format}"
+            );
+        }
+        for (input, format) in [
+            ("2024-01-01 00:00:00.123456789", "%Y-%m-%d %H:%M:%S.%n"),
+            ("2024-01-01 00:00:00 UTC", "%Y-%m-%d %H:%M:%S %Z"),
+            ("infinity", "%Y"),
+            ("-infinity", "%Y"),
+            (" Infinity ", "%Y"),
+        ] {
+            assert_eq!(
+                parse_strptime(input, format),
+                Err(StrptimeError::Unsupported),
+                "未対応の指定子: {input} {format}"
             );
         }
     }

@@ -2,7 +2,8 @@
 //!
 //! TIMESTAMP と TIMESTAMPTZ のリテラル、キャスト、整形、比較、並び替え、グループ化、
 //! 集計、`epoch_ms`、`to_timestamp`、`date_trunc`、`date_part`、`EXTRACT`、成分関数、
-//! `date_diff`、`date_sub`、`strftime` を DuckDB 2.0.1 の振る舞いに合わせて確かめる。
+//! `date_diff`、`date_sub`、`strftime`、`strptime`、`try_strptime` を DuckDB 2.0.1 の
+//! 振る舞いに合わせて確かめる。
 //! 期待値は DuckDB 2.0.1 の CLI で確認した。
 
 use ake_sql::batch::Batch;
@@ -2027,4 +2028,202 @@ fn strftime_formats_timestamps() {
         ExecErrorKind::InvalidInput,
         "未対応の strftime の書式 (書式が先)"
     );
+}
+
+#[test]
+fn strptime_parses_timestamps_and_timestamptz() {
+    // 入力はカラムでもよく、書式は文字列リテラルならよい
+    assert_single(
+        "SELECT strptime(text_ts, '%Y-%m-%d %H:%M:%S') FROM events WHERE id = 1",
+        Type::Timestamp,
+        Value::Timestamp(T_2024_01_01_12),
+    );
+    assert_single(
+        "SELECT try_strptime(text_ts, '%Y-%m-%dT%H:%M:%S.%f') FROM events WHERE id = 2",
+        Type::Timestamp,
+        Value::Timestamp(T_2023_06_15_0830),
+    );
+    // %z があると TIMESTAMPTZ になり、UTC へ正規化する
+    assert_single(
+        "SELECT strptime('2024-01-01 14:00:00+02:00', '%Y-%m-%d %H:%M:%S%z') FROM events WHERE id = 1",
+        Type::Timestamptz,
+        Value::Timestamptz(T_2024_01_01_12),
+    );
+    assert_single(
+        "SELECT strptime('2024-01-01 12:00:00', '%Y-%m-%d %H:%M:%S') FROM events WHERE id = 1",
+        Type::Timestamp,
+        Value::Timestamp(T_2024_01_01_12),
+    );
+    assert_single(
+        "SELECT strptime('epoch', '%Y') FROM events WHERE id = 1",
+        Type::Timestamp,
+        Value::Timestamp(0),
+    );
+    // 入力の不一致や範囲外は try_strptime が NULL を返す
+    assert_single(
+        "SELECT try_strptime('not a timestamp', '%Y-%m-%d') FROM events WHERE id = 1",
+        Type::Timestamp,
+        Value::Null,
+    );
+    assert_single(
+        "SELECT try_strptime('2024-02-30', '%Y-%m-%d') FROM events WHERE id = 1",
+        Type::Timestamp,
+        Value::Null,
+    );
+    assert_single(
+        "SELECT try_strptime('2024-01-01', '%z') FROM events WHERE id = 1",
+        Type::Timestamptz,
+        Value::Null,
+    );
+}
+
+#[test]
+fn strptime_returns_null_for_null_arguments_and_rejects_bad_formats() {
+    // どちらかの引数が NULL なら NULL を返す。%z と %Z の書式は TIMESTAMPTZ になる。
+    for (sql, expected_type) in [
+        (
+            "SELECT strptime('2024', NULL) FROM events WHERE id = 1",
+            Type::Timestamp,
+        ),
+        (
+            "SELECT strptime(NULL, '%Y') FROM events WHERE id = 1",
+            Type::Timestamp,
+        ),
+        (
+            "SELECT strptime(NULL, NULL) FROM events WHERE id = 1",
+            Type::Timestamp,
+        ),
+        (
+            "SELECT strptime(CAST(NULL AS VARCHAR), '%Y') FROM events WHERE id = 1",
+            Type::Timestamp,
+        ),
+        (
+            "SELECT strptime('2024', CAST(NULL AS VARCHAR)) FROM events WHERE id = 1",
+            Type::Timestamp,
+        ),
+        (
+            "SELECT try_strptime(NULL, NULL) FROM events WHERE id = 1",
+            Type::Timestamp,
+        ),
+        (
+            "SELECT try_strptime('2024', NULL) FROM events WHERE id = 1",
+            Type::Timestamp,
+        ),
+        (
+            "SELECT strptime(NULL, '%z') FROM events WHERE id = 1",
+            Type::Timestamptz,
+        ),
+        (
+            "SELECT try_strptime(NULL, '%z') FROM events WHERE id = 1",
+            Type::Timestamptz,
+        ),
+        (
+            "SELECT strptime(NULL, '%Z') FROM events WHERE id = 1",
+            Type::Timestamptz,
+        ),
+        (
+            "SELECT strptime(NULL, '%n') FROM events WHERE id = 1",
+            Type::Timestamp,
+        ),
+        (
+            "SELECT try_strptime(NULL, '%Z') FROM events WHERE id = 1",
+            Type::Timestamptz,
+        ),
+        (
+            "SELECT try_strptime(NULL, '%n') FROM events WHERE id = 1",
+            Type::Timestamp,
+        ),
+    ] {
+        assert_single(sql, expected_type, Value::Null);
+    }
+
+    // 書式が不正なら、入力が NULL でも実行時エラーになる
+    for sql in [
+        "SELECT strptime(NULL, '') FROM events WHERE id = 1",
+        "SELECT strptime(NULL, '%Q') FROM events WHERE id = 1",
+        "SELECT try_strptime(NULL, '') FROM events WHERE id = 1",
+        "SELECT try_strptime(NULL, '%Q') FROM events WHERE id = 1",
+        "SELECT strptime('2024', '%Q') FROM events WHERE id = 1",
+        "SELECT try_strptime('bad', '%Q') FROM events WHERE id = 1",
+    ] {
+        assert_eq!(
+            run_error(sql),
+            ExecErrorKind::InvalidInput,
+            "strptime の書式エラー: {sql}"
+        );
+    }
+
+    // 入力の不一致や範囲外は strptime がエラーにする
+    for sql in [
+        "SELECT strptime('bad', '%Y-%m-%d') FROM events WHERE id = 1",
+        "SELECT strptime('2024-02-30', '%Y-%m-%d') FROM events WHERE id = 1",
+        "SELECT strptime('2024-05-19x', '%Y-%m-%d') FROM events WHERE id = 1",
+    ] {
+        assert_eq!(
+            run_error(sql),
+            ExecErrorKind::InvalidInput,
+            "strptime の入力エラー: {sql}"
+        );
+    }
+
+    // %n と %Z は非 NULL の入力では未対応としてエラーにする
+    for sql in [
+        "SELECT strptime('2024-01-01 00:00:00 UTC', '%Y-%m-%d %H:%M:%S %Z') FROM events WHERE id = 1",
+        "SELECT try_strptime('2024-01-01 00:00:00.123456789', '%Y-%m-%d %H:%M:%S.%n') FROM events WHERE id = 1",
+        "SELECT strptime('infinity', '%Y') FROM events WHERE id = 1",
+        "SELECT try_strptime('-infinity', '%Y') FROM events WHERE id = 1",
+    ] {
+        assert_eq!(
+            run_error(sql),
+            ExecErrorKind::Unsupported,
+            "strptime の未対応指定子: {sql}"
+        );
+    }
+}
+
+#[test]
+fn strptime_requires_a_literal_format_and_string_arguments() {
+    // 書式は文字列リテラルまたは NULL だけを受け付ける
+    for sql in [
+        "SELECT strptime('2024', text_ts) FROM events WHERE id = 1",
+        "SELECT strptime('2024', lower(text_ts)) FROM events WHERE id = 1",
+        "SELECT strptime('2024', lower('%Y')) FROM events WHERE id = 1",
+        "SELECT strptime('2024', '%Y' || '') FROM events WHERE id = 1",
+        "SELECT try_strptime('2024', text_ts) FROM events WHERE id = 1",
+        "SELECT try_strptime('2024', lower('%Y')) FROM events WHERE id = 1",
+    ] {
+        assert_eq!(
+            bind_error(sql),
+            BindErrorKind::Type,
+            "strptime の書式は文字列リテラル: {sql}"
+        );
+    }
+
+    // 引数の型が違う場合は束縛エラーになる
+    for sql in [
+        "SELECT strptime('2024', 1) FROM events WHERE id = 1",
+        "SELECT strptime(1, '%Y') FROM events WHERE id = 1",
+        "SELECT strptime(ts, '%Y') FROM events WHERE id = 1",
+        "SELECT strptime(text_ts, ts) FROM events WHERE id = 1",
+        "SELECT try_strptime(ts, '%Y') FROM events WHERE id = 1",
+    ] {
+        assert_eq!(
+            bind_error(sql),
+            BindErrorKind::Type,
+            "strptime の引数の型: {sql}"
+        );
+    }
+
+    // 引数の数が違う場合は構文エラーになる
+    for sql in [
+        "SELECT strptime(text_ts) FROM events WHERE id = 1",
+        "SELECT strptime(text_ts, '%Y', 1) FROM events WHERE id = 1",
+        "SELECT try_strptime(text_ts) FROM events WHERE id = 1",
+    ] {
+        assert_eq!(
+            parse_error_kind(sql),
+            ParseErrorKind::Syntax,
+            "strptime の引数の数: {sql}"
+        );
+    }
 }

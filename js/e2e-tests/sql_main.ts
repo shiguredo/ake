@@ -795,6 +795,23 @@ async function timestampScenario(): Promise<Readonly<Record<string, unknown>>> {
         ake: "SELECT strftime(recorded_at, lower('%Y')) AS lower_format, strftime(recorded_at, '%Y' || '-%m') AS concat_format FROM events ORDER BY recorded_at",
         duckdb: `SELECT strftime(recorded_at, lower('%Y')) AS lower_format, strftime(recorded_at, '%Y' || '-%m') AS concat_format FROM ${scan} ORDER BY recorded_at`,
       },
+      // strptime は文字列リテラルの書式から TIMESTAMP と TIMESTAMPTZ を作る。
+      {
+        ake: "SELECT strptime('2024-05-19 12:34:56.789123', '%Y-%m-%d %H:%M:%S.%f') AS parsed, strptime('2024 20', '%G %V') AS iso_week, strptime('2024 20', '%Y %U') AS sunday_week, strptime('2024 20', '%Y %W') AS monday_week FROM events ORDER BY recorded_at",
+        duckdb: `SELECT strptime('2024-05-19 12:34:56.789123', '%Y-%m-%d %H:%M:%S.%f') AS parsed, strptime('2024 20', '%G %V') AS iso_week, strptime('2024 20', '%Y %U') AS sunday_week, strptime('2024 20', '%Y %W') AS monday_week FROM ${scan} ORDER BY recorded_at`,
+      },
+      {
+        ake: "SELECT strptime('2024-05-19 12:34:56+02:00', '%Y-%m-%d %H:%M:%S%z') AS parsed_tz, strptime('2024-01-01 00:30:00+02:00', '%Y-%m-%d %H:%M:%S%z') AS rolled FROM events ORDER BY recorded_at",
+        duckdb: `SELECT strptime('2024-05-19 12:34:56+02:00', '%Y-%m-%d %H:%M:%S%z') AS parsed_tz, strptime('2024-01-01 00:30:00+02:00', '%Y-%m-%d %H:%M:%S%z') AS rolled FROM ${scan} ORDER BY recorded_at`,
+      },
+      {
+        ake: "SELECT try_strptime('not a timestamp', '%Y-%m-%d') AS failed, try_strptime('2024-05-19', '%Y-%m-%d') AS parsed, try_strptime('2024-02-30', '%Y-%m-%d') AS out_of_range FROM events ORDER BY recorded_at",
+        duckdb: `SELECT try_strptime('not a timestamp', '%Y-%m-%d') AS failed, try_strptime('2024-05-19', '%Y-%m-%d') AS parsed, try_strptime('2024-02-30', '%Y-%m-%d') AS out_of_range FROM ${scan} ORDER BY recorded_at`,
+      },
+      {
+        ake: "SELECT strptime('epoch', '%Y') AS epoch, strptime(NULL, '%z') AS null_tz, strptime('2024', NULL) AS null_ts FROM events ORDER BY recorded_at",
+        duckdb: `SELECT strptime('epoch', '%Y') AS epoch, strptime(NULL, '%z') AS null_tz, strptime('2024', NULL) AS null_ts FROM ${scan} ORDER BY recorded_at`,
+      },
     ]);
 
     const result = await store.query("SELECT recorded_at FROM events ORDER BY recorded_at");
