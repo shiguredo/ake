@@ -13,7 +13,7 @@ use core::fmt;
 
 use crate::aggregate::AggregateFunction;
 use crate::ast::{
-    AggregateArgument, Expr, Ident, JoinKind, OrderByExpr, SelectExpr, SelectStatement,
+    AggregateArgument, Expr, Ident, JoinKind, OrderByAll, OrderByExpr, SelectExpr, SelectStatement,
     SetOperation, SetOperationKind, Statement, TableFactor, TableRef, WindowFrame,
     WindowFrameBound, WindowFrameUnits, WindowFunction,
 };
@@ -412,7 +412,11 @@ impl<'a> Binder<'a> {
         for operation in &select.set_operations {
             plan = self.bind_set_operation(plan, &mut output_columns, operation)?;
         }
-        let order_by = self.bind_set_order_by(&select.order_by, &output_columns)?;
+        let order_by = if let Some(order_by_all) = &select.order_by_all {
+            order_by_all_keys(output_columns.len(), order_by_all)
+        } else {
+            self.bind_set_order_by(&select.order_by, &output_columns)?
+        };
         let mut sort_keys = Vec::new();
         for order in &order_by {
             let column_index = match &order.key {
@@ -491,7 +495,11 @@ impl<'a> Binder<'a> {
         } else {
             None
         };
-        let group_by = self.bind_group_by(&select.group_by, &select_items)?;
+        let group_by = if select.group_by_all {
+            self.bind_group_by_all(&select_items)?
+        } else {
+            self.bind_group_by(&select.group_by, &select_items)?
+        };
         let having = if let Some(expr) = &select.having {
             let predicate = self.bind_expr(expr, HAVING_CONTEXT)?;
             require_boolean(&predicate, expr.span(), "HAVING")?;
@@ -538,11 +546,19 @@ impl<'a> Binder<'a> {
             ));
         }
         let order_by = if apply_tail {
-            self.bind_order_by(&select.order_by, &select_items, select.distinct)?
+            if let Some(order_by_all) = &select.order_by_all {
+                order_by_all_keys(select_items.len(), order_by_all)
+            } else {
+                self.bind_order_by(&select.order_by, &select_items, select.distinct)?
+            }
         } else {
             Vec::new()
         };
-        let is_aggregate = !group_by.is_empty() || !self.aggregates.is_empty();
+        // GROUP BY ALL でキーが空でも、HAVING があれば 1 つのグループとして
+        // 集計する。DuckDB 2.0.1 と同じ挙動である。
+        let is_aggregate = !group_by.is_empty()
+            || !self.aggregates.is_empty()
+            || (select.group_by_all && having.is_some());
         if having.is_some() && !is_aggregate {
             let span = having
                 .as_ref()
@@ -1057,7 +1073,159 @@ impl<'a> Binder<'a> {
                     Scope { columns },
                 ))
             }
+            TableFactor::Unpivot {
+                source,
+                on,
+                name_column,
+                value_column,
+                span,
+            } => self.bind_unpivot(source, on, name_column, value_column, *span),
         }
+    }
+
+    /// UNPIVOT の対象を束縛する。
+    ///
+    /// ON のカラムごとに、NULL でない行だけを残して 1 つの射影を作り、
+    /// それらを UNION ALL で連結する。出力は ON に指定しないカラム、
+    /// NAME カラム、VALUE カラムの順になる。
+    fn bind_unpivot(
+        &mut self,
+        source: &'a TableFactor,
+        on: &'a [Ident],
+        name_column: &'a Ident,
+        value_column: &'a Ident,
+        span: Span,
+    ) -> Result<(LogicalPlan, Scope), BindError> {
+        let (source_plan, source_scope) = self.bind_table_factor(source)?;
+        let mut on_indices = Vec::with_capacity(on.len());
+        for column in on {
+            match resolve_in_scope(&source_scope, None, column, column.span)? {
+                ColumnResolution::Found(index) => on_indices.push((column, index)),
+                ColumnResolution::NotFound => {
+                    return Err(BindError::new(
+                        BindErrorKind::UnknownColumn,
+                        column.span,
+                        format!("UNPIVOT column not found: {}", column.value),
+                    ));
+                }
+                ColumnResolution::QualifierNotFound => {
+                    return Err(BindError::new(
+                        BindErrorKind::UnknownTable,
+                        column.span,
+                        format!("unknown table or alias: {}", column.value),
+                    ));
+                }
+            }
+        }
+        let Some((_, first_index)) = on_indices.first() else {
+            return Err(BindError::new(
+                BindErrorKind::Unsupported,
+                span,
+                "UNPIVOT requires at least one column",
+            ));
+        };
+        let mut common_type = source_scope.columns[*first_index].data_type;
+        for (column, index) in on_indices.iter().skip(1) {
+            let data_type = source_scope.columns[*index].data_type;
+            let Some(common) = cast::common_type(common_type, data_type) else {
+                return Err(BindError::new(
+                    BindErrorKind::Type,
+                    column.span,
+                    format!(
+                        "UNPIVOT columns have no common type: left={common_type}, right={data_type}"
+                    ),
+                ));
+            };
+            common_type = common;
+        }
+        let identity: Vec<usize> = (0..source_scope.columns.len())
+            .filter(|index| !on_indices.iter().any(|(_, selected)| selected == index))
+            .collect();
+        let mut existing_names: Vec<String> = identity
+            .iter()
+            .map(|index| source_scope.columns[*index].name.clone())
+            .collect();
+        let name_name = unique_column_name(&name_column.value, &mut existing_names);
+        let value_name = unique_column_name(&value_column.value, &mut existing_names);
+
+        let mut branches = Vec::with_capacity(on_indices.len());
+        for (_, index) in &on_indices {
+            let source_column = &source_scope.columns[*index];
+            let predicate = BoundExpr::IsNull {
+                expr: Box::new(BoundExpr::Column {
+                    index: *index,
+                    data_type: source_column.data_type,
+                }),
+                negated: true,
+            };
+            let filtered = LogicalPlan::Filter {
+                input: Box::new(source_plan.clone()),
+                predicate,
+            };
+            let mut expressions = Vec::with_capacity(identity.len() + 2);
+            for identity_index in &identity {
+                let identity_column = &source_scope.columns[*identity_index];
+                expressions.push(BoundExpr::Column {
+                    index: *identity_index,
+                    data_type: identity_column.data_type,
+                });
+            }
+            expressions.push(BoundExpr::Literal {
+                value: Value::Varchar(source_column.name.clone()),
+            });
+            let value = BoundExpr::Column {
+                index: *index,
+                data_type: source_column.data_type,
+            };
+            let value = if source_column.data_type == common_type {
+                value
+            } else {
+                BoundExpr::Cast {
+                    expr: Box::new(value),
+                    to: common_type,
+                    try_cast: false,
+                }
+            };
+            expressions.push(value);
+            branches.push(LogicalPlan::Project {
+                input: Box::new(filtered),
+                expressions,
+                visible: identity.len() + 2,
+            });
+        }
+        let mut branches = branches.into_iter();
+        let mut plan = branches.next().expect("UNPIVOT は 1 つ以上のカラムを持つ");
+        for branch in branches {
+            plan = LogicalPlan::SetOperation {
+                left: Box::new(plan),
+                right: Box::new(branch),
+                operator: SetOperator::Union,
+                all: true,
+            };
+        }
+        let mut columns = Vec::with_capacity(identity.len() + 2);
+        for index in &identity {
+            let column = &source_scope.columns[*index];
+            columns.push(ScopeColumn {
+                qualifier: String::new(),
+                name: column.name.clone(),
+                data_type: column.data_type,
+                nullable: column.nullable,
+            });
+        }
+        columns.push(ScopeColumn {
+            qualifier: String::new(),
+            name: name_name,
+            data_type: Type::Varchar,
+            nullable: false,
+        });
+        columns.push(ScopeColumn {
+            qualifier: String::new(),
+            name: value_name,
+            data_type: common_type,
+            nullable: false,
+        });
+        Ok((plan, Scope { columns }))
     }
 
     /// 名前から CTE を探す。
@@ -1247,6 +1415,46 @@ impl<'a> Binder<'a> {
             }
             if !group_by.iter().any(|existing| existing == &bound) {
                 group_by.push(bound);
+            }
+        }
+        Ok(group_by)
+    }
+
+    /// GROUP BY ALL のグループキーを選択リストから作る。
+    ///
+    /// DuckDB 2.0.1 と同じく、集計の外でカラムを参照する選択リストの式を
+    /// すべてグループキーにする。定数式はキーにしない。集計と非集計のカラムが
+    /// 混ざった式と、カラムを参照するウィンドウ式は拒否する。
+    fn bind_group_by_all(
+        &self,
+        select_items: &[BoundSelectItem],
+    ) -> Result<Vec<BoundExpr>, BindError> {
+        let mut group_by = Vec::new();
+        for item in select_items {
+            if contains_window(&item.expr) {
+                if expr_references_column(&item.expr, &self.windows, true) {
+                    return Err(BindError::new(
+                        BindErrorKind::Unsupported,
+                        item.span,
+                        "GROUP BY ALL cannot group on a window expression",
+                    ));
+                }
+                continue;
+            }
+            if contains_aggregate(&item.expr) {
+                if expr_references_column(&item.expr, &self.windows, false) {
+                    return Err(BindError::new(
+                        BindErrorKind::GroupBy,
+                        item.span,
+                        "GROUP BY ALL cannot mix aggregates with non-aggregated columns",
+                    ));
+                }
+                continue;
+            }
+            if expr_references_column(&item.expr, &self.windows, false)
+                && !group_by.iter().any(|existing| existing == &item.expr)
+            {
+                group_by.push(item.expr.clone());
             }
         }
         Ok(group_by)
@@ -2525,6 +2733,130 @@ impl<'a> Binder<'a> {
                 negated: *negated,
                 case_insensitive: *case_insensitive,
             }),
+        }
+    }
+}
+
+/// ORDER BY ALL の並びを、出力カラムすべてのキーにする。
+fn order_by_all_keys(column_count: usize, order_by_all: &OrderByAll) -> Vec<BoundOrderKey> {
+    (0..column_count)
+        .map(|index| BoundOrderKey {
+            key: OrderKey::Output(index),
+            descending: order_by_all.descending,
+            nulls_first: order_by_all.nulls_first.unwrap_or(false),
+            span: order_by_all.span,
+        })
+        .collect()
+}
+
+/// 既存のカラム名と重複しない名前を返す。
+///
+/// DuckDB の UNPIVOT と同じく、重複する場合は `_1`、`_2` のように連番を付ける。
+fn unique_column_name(base: &str, existing: &mut Vec<String>) -> String {
+    let mut name = String::from(base);
+    if existing
+        .iter()
+        .any(|other| other.eq_ignore_ascii_case(&name))
+    {
+        let mut suffix = 1usize;
+        loop {
+            name = format!("{base}_{suffix}");
+            if !existing
+                .iter()
+                .any(|other| other.eq_ignore_ascii_case(&name))
+            {
+                break;
+            }
+            suffix += 1;
+        }
+    }
+    existing.push(name.clone());
+    name
+}
+
+/// 式がカラムを参照するかどうかを返す。
+///
+/// `include_aggregates` が false の場合は集計関数の中をたどらない。集計の外に
+/// あるカラム参照だけを見るときに使う。ウィンドウ関数は `windows` の定義を
+/// たどり、引数と PARTITION BY と ORDER BY を確認する。
+fn expr_references_column(
+    expr: &BoundExpr,
+    windows: &[WindowCall],
+    include_aggregates: bool,
+) -> bool {
+    match expr {
+        BoundExpr::Column { .. } | BoundExpr::OuterColumn { .. } => true,
+        BoundExpr::Literal { .. } | BoundExpr::Subquery { .. } | BoundExpr::Exists { .. } => false,
+        BoundExpr::Window { index, .. } => windows.get(*index).is_some_and(|call| {
+            call.arguments
+                .iter()
+                .any(|argument| expr_references_column(argument, windows, true))
+                || call
+                    .partition_by
+                    .iter()
+                    .any(|partition| expr_references_column(partition, windows, true))
+                || call
+                    .order_by
+                    .iter()
+                    .any(|order| expr_references_column(&order.expr, windows, true))
+        }),
+        BoundExpr::Aggregate {
+            arguments, filter, ..
+        } => {
+            include_aggregates
+                && (arguments
+                    .iter()
+                    .any(|argument| expr_references_column(argument, windows, include_aggregates))
+                    || filter.as_deref().is_some_and(|filter| {
+                        expr_references_column(filter, windows, include_aggregates)
+                    }))
+        }
+        BoundExpr::Cast { expr, .. }
+        | BoundExpr::Unary { expr, .. }
+        | BoundExpr::IsNull { expr, .. } => {
+            expr_references_column(expr, windows, include_aggregates)
+        }
+        BoundExpr::Binary { left, right, .. } => {
+            expr_references_column(left, windows, include_aggregates)
+                || expr_references_column(right, windows, include_aggregates)
+        }
+        BoundExpr::InList { expr, list, .. } => {
+            expr_references_column(expr, windows, include_aggregates)
+                || list
+                    .iter()
+                    .any(|item| expr_references_column(item, windows, include_aggregates))
+        }
+        BoundExpr::Between {
+            expr, low, high, ..
+        } => {
+            expr_references_column(expr, windows, include_aggregates)
+                || expr_references_column(low, windows, include_aggregates)
+                || expr_references_column(high, windows, include_aggregates)
+        }
+        BoundExpr::InSubquery { expr, .. } => {
+            expr_references_column(expr, windows, include_aggregates)
+        }
+        BoundExpr::Case {
+            branches,
+            else_expr,
+            ..
+        } => {
+            branches.iter().any(|(condition, result)| {
+                expr_references_column(condition, windows, include_aggregates)
+                    || expr_references_column(result, windows, include_aggregates)
+            }) || else_expr.as_deref().is_some_and(|else_expr| {
+                expr_references_column(else_expr, windows, include_aggregates)
+            })
+        }
+        BoundExpr::Coalesce { arguments, .. } => arguments
+            .iter()
+            .any(|argument| expr_references_column(argument, windows, include_aggregates)),
+        BoundExpr::Function { arguments, .. } => arguments
+            .iter()
+            .any(|argument| expr_references_column(argument, windows, include_aggregates)),
+        BoundExpr::Like { expr, pattern, .. } => {
+            expr_references_column(expr, windows, include_aggregates)
+                || expr_references_column(pattern, windows, include_aggregates)
         }
     }
 }

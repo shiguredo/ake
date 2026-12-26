@@ -41,12 +41,16 @@ pub struct SelectStatement {
     pub where_clause: Option<Expr>,
     /// GROUP BY の式。
     pub group_by: Vec<Expr>,
+    /// GROUP BY ALL を指定したかどうか。
+    pub group_by_all: bool,
     /// HAVING の条件。
     pub having: Option<Expr>,
     /// QUALIFY の条件。
     pub qualify: Option<Expr>,
     /// ORDER BY の並び。
     pub order_by: Vec<OrderByExpr>,
+    /// ORDER BY ALL の指定。指定時は `order_by` が空になる。
+    pub order_by_all: Option<OrderByAll>,
     /// LIMIT の式。
     pub limit: Option<Expr>,
     /// OFFSET の式。
@@ -226,6 +230,22 @@ pub enum TableFactor {
         /// 参照の範囲。
         span: Span,
     },
+    /// UNPIVOT の対象。
+    ///
+    /// 簡易 UNPIVOT 文を SELECT に変換するときに使う。出力は ON に指定しない
+    /// カラム、NAME カラム、VALUE カラムの順になる。
+    Unpivot {
+        /// 展開する元のテーブル参照。
+        source: Box<TableFactor>,
+        /// 展開するカラムの名前。
+        on: Vec<Ident>,
+        /// NAME カラムの名前。
+        name_column: Ident,
+        /// VALUE カラムの名前。
+        value_column: Ident,
+        /// 参照の範囲。
+        span: Span,
+    },
 }
 
 impl TableFactor {
@@ -234,6 +254,7 @@ impl TableFactor {
         match self {
             Self::Table(table) => table.alias.as_ref(),
             Self::Subquery { alias, .. } => alias.as_ref(),
+            Self::Unpivot { .. } => None,
         }
     }
 
@@ -242,6 +263,7 @@ impl TableFactor {
         match self {
             Self::Table(table) => table.span,
             Self::Subquery { span, .. } => *span,
+            Self::Unpivot { span, .. } => *span,
         }
     }
 }
@@ -319,6 +341,19 @@ pub struct OrderByExpr {
     /// NULL を先にするかどうか。省略時は NULL を後ろにする。
     pub nulls_first: Option<bool>,
     /// 要素の範囲。
+    pub span: Span,
+}
+
+/// ORDER BY ALL の指定。
+///
+/// ALL は出力カラムを左から右へすべて並び替える。式としての並びは持たない。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OrderByAll {
+    /// 降順かどうか。
+    pub descending: bool,
+    /// NULL を先にするかどうか。省略時は NULL を後ろにする。
+    pub nulls_first: Option<bool>,
+    /// 指定の範囲。
     pub span: Span,
 }
 

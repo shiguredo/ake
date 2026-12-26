@@ -57,12 +57,13 @@ result.columns[2];
 - `GROUP BY` や集計関数とウィンドウ関数の併用
 - `*`、`table.*`、式、別名
 - `WHERE`、`GROUP BY`、`HAVING`、`QUALIFY`、`ORDER BY`、`LIMIT`、`OFFSET`、`DISTINCT`、`DISTINCT ON (式, ...)`
+- `GROUP BY ALL`、`ORDER BY ALL`、簡易 `UNPIVOT` 文
 - 集計関数: `count`、`sum`、`min`、`max`、`avg`、`mean`、`arg_max` (`argmax`、`max_by`)、`arg_min` (`argmin`、`min_by`)、`DISTINCT`、`FILTER (WHERE ...)`
 - スカラー関数: `COALESCE`、`CAST` / `TRY_CAST`、`lower` (`lcase`)、`upper` (`ucase`)、`length` (`char_length`、`character_length`、`len`)、`split_part`、`json_extract` (`json_extract_path`)、`json_extract_string` (`json_extract_path_text`)、`regexp_matches`、`regexp_full_match`、`regexp_extract`
 - 式: 算術演算、比較、`AND` / `OR` / `NOT`、`IS NULL` / `IS NOT NULL`、`IN`、`BETWEEN`、`CASE`、`LIKE` / `ILIKE`、`||`、`->` / `->>`、`~` / `!~` / `~*` / `!~*`、括弧
 - `ORDER BY` の `ASC` / `DESC`、`NULLS FIRST` / `NULLS LAST`
 - `LIMIT` と `OFFSET` はどちらの順でも書ける
-- `GROUP BY` と `ORDER BY` では、選択リストの別名と序数を使える
+- `GROUP BY` と `ORDER BY` では、選択リストの別名と序数を使える (`GROUP BY ALL` と `ORDER BY ALL` を除く)
 - 削除ベクターの適用、統計情報によるファイルの枝刈り、必要なカラムだけの読み取り
 - カラムごとに値をまとめた結果
 - `AbortSignal` と、行数、メモリ、ページサイズ、ファイルサイズの上限
@@ -85,7 +86,8 @@ result.columns[2];
 - `DECIMAL` を結果型にする式
 - `FROM` のない `SELECT`、`VALUES`、`TABLE`、空の選択リスト、複数の文
 - 集計関数の中の `ORDER BY`、`WITHIN GROUP`
-- その他の DuckDB 構文 (`GROUP BY ALL`、`ORDER BY ALL`、`PIVOT` / `UNPIVOT` など)
+- `UNPIVOT` のテーブル節 (`FROM t UNPIVOT (...)`)、`INCLUDE NULLS`、`COLUMNS(*)`、`ON` の式と `(a, b) AS 名前` のグループ化、複数の `VALUE` カラム、`WITH` を伴う `UNPIVOT`、サブクエリの中の `UNPIVOT`
+- `PIVOT` とその他の DuckDB 構文
 
 ## テーブルの指定
 
@@ -226,6 +228,33 @@ ORDER BY kind
 
 `DISTINCT` と `FILTER` は同じ集計に同時に付けられる。`FILTER` の条件が NULL になる行は、条件を満たさないものとして扱う。ウィンドウ関数に `DISTINCT` や `FILTER` は付けられない。集計関数の中の `ORDER BY` と `WITHIN GROUP` は未対応である。
 
+## GROUP BY ALL
+
+`GROUP BY ALL` は、選択リストの式のうち、集計関数の外でカラムを参照するものをすべてグループキーにする。`GROUP BY ALL` は単独で書き、他の式と並べられない。選択リストのワイルドカードは、展開後のカラムをグループキーにする。
+
+定数式はグループキーにしない。集計関数の外にカラム参照がない集計式もキーにしない。展開後のキーが 1 つもなく、集計関数もなければ、`GROUP BY` のない問い合わせと同じくすべての行を返す。ただし `HAVING` がある場合は、1 つのグループとして集計する。
+
+集計関数と非集計のカラムを同じ式に混ぜることはできない。カラムを参照するウィンドウ関数はグループキーにできない。カラムを参照しないウィンドウ関数はキーにしない。`HAVING`、`QUALIFY`、`ORDER BY` は通常の `GROUP BY` と同じ規則で使える。相関サブクエリの制限も `GROUP BY` と同じである。
+
+```sql
+SELECT lower(kind) AS kind, count(*) AS n
+FROM events
+GROUP BY ALL
+ORDER BY kind
+```
+
+## ORDER BY ALL
+
+`ORDER BY ALL [ASC | DESC] [NULLS FIRST | NULLS LAST]` は、出力カラムを左から右へすべて並び替える。`ALL` は単独で書き、他の式と並べられない。方向と NULL の位置は `ORDER BY` と同じで、既定は昇順、`NULLS LAST` である。集合演算の後ろにも書け、その場合は集合演算全体の出力カラムを並び替える。
+
+ウィンドウ関数の `OVER` の中では `ORDER BY ALL` を書けない。
+
+```sql
+SELECT kind, id
+FROM events
+ORDER BY ALL DESC
+```
+
 ## CTE
 
 `WITH` 句で非再帰の CTE を定義できる。後ろの CTE は前の CTE を参照でき、本体はすべての CTE を参照できる。CTE の名前はカタログのテーブル名より優先する。
@@ -298,6 +327,29 @@ FROM events
 ORDER BY kind, value DESC
 ```
 
+## UNPIVOT
+
+簡易 `UNPIVOT` 文は、複数のカラムを `NAME` と `VALUE` の組へ展開する。
+
+```sql
+UNPIVOT sales
+ON jan, feb, mar
+INTO NAME month VALUE amount
+ORDER BY empid, month
+```
+
+`ON` に指定したカラムごとに 1 行を作る。出力は `ON` に指定しないカラム、`NAME` カラム、`VALUE` カラムの順で、`ON` に指定しないカラムは元の順序と型を保つ。`NAME` は `VARCHAR` で、元のカラム名を値に持つ。`VALUE` カラムの値は、そのカラムの行の値である。`VALUE` が NULL の行は出力しない。簡易 `UNPIVOT` 文には NULL を含める指定がない。
+
+`ON` に書けるのは元のデータセットのカラム名だけである。式、ワイルドカード、`COLUMNS(*)`、`(a, b) AS 名前` のグループ化は未対応である。同じカラムを `ON` に複数回書くと、その回数だけ行を出力する。
+
+`ON` のカラムの型は共通型にそろえ、`VALUE` の型はその共通型になる。共通型がない場合は束縛時エラーになる。共通型への変換は集合演算と同じ規則を使う。
+
+`NAME` と `VALUE` の名前が出力済みのカラム名と衝突する場合は、DuckDB と同じく `_1`、`_2` のように連番を付ける。例えば `id` カラムがあるときに `INTO NAME id` とすると、`NAME` カラムの名前は `id_1` になる。
+
+元のデータセットにはテーブル名か、括弧で囲んだ `SELECT` を書ける。テーブル参照には別名を付けられる。出力カラムは修飾できない。末尾には `ORDER BY`、`ORDER BY ALL`、`LIMIT`、`OFFSET` を書ける。`ORDER BY` を書かない場合の出力順序は保証しない。`UNPIVOT` は `ON` のカラムごとに元の入力を読み、`UNION ALL` で連結する。
+
+`FROM` に続く `UNPIVOT` のテーブル節、`INCLUDE NULLS`、複数の `VALUE` カラム、`COLUMNS(*)`、`WITH` を伴う `UNPIVOT`、サブクエリの中の `UNPIVOT` は未対応である。`PIVOT` も未対応である。
+
 ## 結果
 
 `QueryResult` は `rowCount` と `columns` を持つ。各カラムは `name`、`type`、`values` を持つ。NULL を含むカラムは `validity` も持つ。
@@ -334,6 +386,7 @@ ORDER BY kind, value DESC
 - 実行器は中間結果をバッチ単位で流す。ソートとウィンドウ関数は入力を、集計はグループの状態を、`DISTINCT` と集合演算は重複判定の集合を保持する。JOIN は build 側を保持し、probe 側がスキャンと射影だけの場合はバッチごとに流す
 - 結果は `QueryResult` としてすべてメモリに載せる
 - `LIMIT` は、並び替えや集計、フィルタ、重複の除去がない経路ではスキャンへ押し下げる。単一テーブルのストリーミング実行では、フィルタや重複の除去があっても `LIMIT` に達した時点で残りのデータファイルを読むのをやめる。並び替え、集計、ウィンドウ関数、集合演算がある場合や、複数テーブルのクエリでは、`LIMIT` が小さくても対象のファイルを読み切る
+- `UNPIVOT` は `ON` のカラムごとに元の入力を読み、`UNION ALL` で連結する
 - 相関サブクエリは外側の行ごとに実行する。外側の行数が多いと遅くなる
 - SQL の入力は 1 MiB 以下、トークンは 100,000 個以下、式の入れ子は 128 段以下、単項演算子は 64 個以下
 - `LIMIT` と `OFFSET` には 0 以上の整数リテラルだけを指定できる

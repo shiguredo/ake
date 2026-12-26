@@ -79,12 +79,13 @@ console.log(result.columns.map((column) => column.name));
 - `GROUP BY` や集計関数とウィンドウ関数の併用
 - `*`、`table.*`、式、別名
 - `WHERE`、`GROUP BY`、`HAVING`、`QUALIFY`、`ORDER BY`、`LIMIT`、`OFFSET`、`DISTINCT`、`DISTINCT ON (式, ...)`
+- `GROUP BY ALL`、`ORDER BY ALL`、簡易 `UNPIVOT` 文
 - 集計関数: `count`、`sum`、`min`、`max`、`avg`、`mean`、`arg_max` (`argmax`、`max_by`)、`arg_min` (`argmin`、`min_by`)、`DISTINCT`、`FILTER (WHERE ...)`
 - スカラー関数: `COALESCE`、`CAST` / `TRY_CAST`、`lower` (`lcase`)、`upper` (`ucase`)、`length` (`char_length`、`character_length`、`len`)、`split_part`、`json_extract` (`json_extract_path`)、`json_extract_string` (`json_extract_path_text`)、`regexp_matches`、`regexp_full_match`、`regexp_extract`
 - 式: 算術演算、比較、`AND` / `OR` / `NOT`、`IS NULL` / `IS NOT NULL`、`IN`、`BETWEEN`、`CASE`、`LIKE` / `ILIKE`、`||`、`->` / `->>`、`~` / `!~` / `~*` / `!~*`、括弧
 - `ORDER BY` の `ASC` / `DESC`、`NULLS FIRST` / `NULLS LAST`
 - `LIMIT` と `OFFSET` はどちらの順でも書ける
-- `GROUP BY` と `ORDER BY` では、選択リストの別名と序数を使える
+- `GROUP BY` と `ORDER BY` では、選択リストの別名と序数を使える (`GROUP BY ALL` と `ORDER BY ALL` を除く)
 - 削除ベクターの適用、統計情報によるファイルの枝刈り、必要なカラムだけの読み取り
 - カラムごとに値をまとめた結果
 - `AbortSignal` と、行数、メモリ、ページサイズ、ファイルサイズの上限
@@ -127,6 +128,14 @@ console.log(result.columns.map((column) => column.name));
 
 `SELECT DISTINCT ON (式, ...)` は、`ON` の式の組ごとに最初の 1 行を返す。`ORDER BY` がある場合はその順序で先頭行を選び、ない場合は先頭行は未定義である。`ON` の式には選択リストの別名と序数を使え、別名は式の中でも使え、同じ名前のテーブルカラムより優先する。`ON` の式に集計関数とウィンドウ関数を書ける。`ORDER BY` には選択リストにない式も書ける。NULL はグループの判定で互いに等しいものとして扱う。通常の `DISTINCT` とは別で、同時には書けない。出力の順序は `ORDER BY` の順になる。
 
+### GROUP BY ALL と ORDER BY ALL
+
+`GROUP BY ALL` は、選択リストの式のうち集計関数の外でカラムを参照するものをすべてグループキーにする。`ALL` は単独で書き、定数式と集計式はキーにしない。集計と非集計のカラムが混じった式と、カラムを参照するウィンドウ式はエラーになる。キーが 1 つもなく集計もなければ全行を返すが、`HAVING` がある場合は 1 つのグループとして集計する。`ORDER BY ALL [ASC | DESC] [NULLS FIRST | NULLS LAST]` は出力カラムを左から右へすべて並び替える。`ALL` は単独で書く。集合演算の後ろにも書け、ウィンドウの `OVER` の中には書けない。
+
+### UNPIVOT
+
+`UNPIVOT dataset ON カラム, ... INTO NAME 名前 VALUE 値 [ORDER BY ...] [LIMIT ...] [OFFSET ...]` は、`ON` のカラムごとに行を作り、`ON` に指定しないカラム、`NAME`、`VALUE` の順に出力する。`VALUE` が NULL の行は出力しない。`ON` のカラムの型は共通型にそろえ、共通型がなければエラーになる。`NAME` と `VALUE` が出力済みのカラム名と衝突する場合は `_1`、`_2` のように連番を付ける。`ON` はカラム名だけを扱い、式、ワイルドカード、`COLUMNS(*)`、`(a, b) AS 名前` のグループ化、複数の `VALUE` カラムは未対応である。データセットにはテーブルまたは括弧で囲んだ `SELECT` を書き、末尾に `ORDER BY`、`ORDER BY ALL`、`LIMIT`、`OFFSET` を書ける。`FROM` に続く `UNPIVOT` のテーブル節、`INCLUDE NULLS`、`WITH` を伴う `UNPIVOT`、サブクエリの中の `UNPIVOT`、`PIVOT` は未対応である。出力順序は `ORDER BY` がなければ保証しない。
+
 ## できないこと
 
 - 再帰 CTE (`WITH RECURSIVE`)、`MATERIALIZED` / `NOT MATERIALIZED`
@@ -145,7 +154,8 @@ console.log(result.columns.map((column) => column.name));
 - `DECIMAL` を結果型にする式
 - `FROM` のない `SELECT`、`VALUES`、`TABLE`、空の選択リスト、複数の文
 - 集計関数の中の `ORDER BY`、`WITHIN GROUP`
-- その他の DuckDB 構文 (`GROUP BY ALL`、`ORDER BY ALL`、`PIVOT` / `UNPIVOT` など)
+- `UNPIVOT` のテーブル節 (`FROM t UNPIVOT (...)`)、`INCLUDE NULLS`、`COLUMNS(*)`、`ON` の式と `(a, b) AS 名前` のグループ化、複数の `VALUE` カラム、`WITH` を伴う `UNPIVOT`、サブクエリの中の `UNPIVOT`
+- `PIVOT` とその他の DuckDB 構文
 
 ## 注意
 
@@ -153,6 +163,7 @@ console.log(result.columns.map((column) => column.name));
 - 実行器は中間結果をバッチ単位で流す。ソートとウィンドウ関数は入力を、集計はグループの状態を、`DISTINCT` と集合演算は重複判定の集合を保持する。JOIN は build 側を保持し、probe 側がスキャンと射影だけの場合はバッチごとに流す
 - 結果は `QueryResult` としてすべてメモリに載せる
 - `LIMIT` は、並び替えや集計、フィルタ、重複の除去がない経路ではスキャンへ押し下げる。単一テーブルのストリーミング実行では、フィルタや重複の除去があっても `LIMIT` に達した時点で残りのデータファイルを読むのをやめる。並び替え、集計、ウィンドウ関数、集合演算がある場合や、複数テーブルのクエリでは、`LIMIT` が小さくても対象のファイルを読み切る
+- `UNPIVOT` は `ON` のカラムごとに元の入力を読み、`UNION ALL` で連結する
 - 相関サブクエリは外側の行ごとに実行する。外側の行数が多いと遅くなる
 - 集計後の結果に対して評価する式 (選択リストの集計関数の外側、`HAVING`、`QUALIFY`、`ORDER BY`) に相関サブクエリを書くことはできない
 - SQL の入力は 1 MiB 以下、トークンは 100,000 個以下、式の入れ子は 128 段以下、単項演算子は 64 個以下

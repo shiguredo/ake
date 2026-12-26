@@ -110,6 +110,9 @@ fn collect_table_factor_names(
         TableFactor::Subquery { select, .. } => {
             collect_select_table_names(select, cte_names, names, seen);
         }
+        TableFactor::Unpivot { source, .. } => {
+            collect_table_factor_names(source, cte_names, names, seen);
+        }
     }
 }
 
@@ -294,7 +297,11 @@ pub fn query_has_join(sql: &str) -> Result<bool, JsError> {
 
 /// テーブル参照がサブクエリかどうかを返す。
 fn table_factor_contains_subquery(factor: &TableFactor) -> bool {
-    matches!(factor, TableFactor::Subquery { .. })
+    match factor {
+        TableFactor::Subquery { .. } => true,
+        TableFactor::Table(_) => false,
+        TableFactor::Unpivot { source, .. } => table_factor_contains_subquery(source),
+    }
 }
 
 /// 式がサブクエリを含むかどうかを返す。
@@ -1220,4 +1227,51 @@ fn unexpected_value(value: &Value) -> JsError {
         "unexpected value type: actual={}",
         value.data_type()
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{query_has_subquery, query_table_names};
+
+    fn table_names(sql: &str) -> Vec<String> {
+        match query_table_names(sql) {
+            Ok(names) => names,
+            Err(_) => panic!("テーブル名を集められる: {sql}"),
+        }
+    }
+
+    fn has_subquery(sql: &str) -> bool {
+        match query_has_subquery(sql) {
+            Ok(value) => value,
+            Err(_) => panic!("サブクエリの有無を判定できる: {sql}"),
+        }
+    }
+
+    #[test]
+    fn table_names_include_unpivot_source() {
+        // UNPIVOT の元のテーブルと、元の派生テーブルが参照するテーブルを集める
+        assert_eq!(
+            table_names("UNPIVOT sales ON jan, feb INTO NAME month VALUE amount"),
+            vec![String::from("sales")],
+            "UNPIVOT の元のテーブル名"
+        );
+        assert_eq!(
+            table_names("UNPIVOT (SELECT * FROM events) ON kind INTO NAME n VALUE v"),
+            vec![String::from("events")],
+            "UNPIVOT の元の派生テーブルのテーブル名"
+        );
+    }
+
+    #[test]
+    fn subquery_detection_follows_unpivot_source() {
+        // UNPIVOT の元が派生テーブルの場合だけサブクエリを含むと判定する
+        assert!(
+            !has_subquery("UNPIVOT sales ON jan INTO NAME month VALUE amount"),
+            "テーブルだけの UNPIVOT はサブクエリを含まない"
+        );
+        assert!(
+            has_subquery("UNPIVOT (SELECT * FROM sales) ON jan INTO NAME month VALUE amount"),
+            "派生テーブルの UNPIVOT はサブクエリを含む"
+        );
+    }
 }

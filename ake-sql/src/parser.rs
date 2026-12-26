@@ -13,9 +13,9 @@ use core::fmt;
 
 use crate::aggregate::AggregateFunction;
 use crate::ast::{
-    AggregateArgument, Alias, Cte, Expr, Ident, Join, JoinKind, OrderByExpr, SelectExpr,
-    SelectItem, SelectStatement, SetOperation, SetOperationKind, Statement, TableFactor, TableRef,
-    WindowFrame, WindowFrameBound, WindowFrameUnits, WindowFunction,
+    AggregateArgument, Alias, Cte, Expr, Ident, Join, JoinKind, OrderByAll, OrderByExpr,
+    SelectExpr, SelectItem, SelectStatement, SetOperation, SetOperationKind, Statement,
+    TableFactor, TableRef, WindowFrame, WindowFrameBound, WindowFrameUnits, WindowFunction,
 };
 use crate::function::ScalarFunction;
 use crate::keyword_lists::KeywordInfo;
@@ -626,6 +626,9 @@ impl<'src> Parser<'src> {
         if self.at_keyword("WITH") {
             return self.parse_with_statement();
         }
+        if self.at_keyword("UNPIVOT") {
+            return self.parse_unpivot_statement();
+        }
         if self.at_any_keyword(&[
             "WITH",
             "FROM",
@@ -681,19 +684,81 @@ impl<'src> Parser<'src> {
     /// SELECT 文を解析する。
     fn parse_select_statement(&mut self) -> Result<Statement, ParseError> {
         let mut select = self.parse_union_except()?;
-        let order_by = if self.at_keyword("ORDER") {
-            self.advance();
-            self.expect_keyword("BY")?;
-            self.parse_order_by_list()?
-        } else {
-            Vec::new()
-        };
+        let (order_by, order_by_all) = self.parse_order_by_clause()?;
         let (limit, offset) = self.parse_limit_offset()?;
         select.order_by = order_by;
+        select.order_by_all = order_by_all;
         select.limit = limit;
         select.offset = offset;
         select.span = Span::new(select.span.start(), self.last_end);
         Ok(Statement::Select(select))
+    }
+
+    /// 簡易 UNPIVOT 文を解析する。
+    ///
+    /// `UNPIVOT 数据集 ON カラム, ... INTO NAME 名前 VALUE 値 [ORDER BY ...] [LIMIT ...] [OFFSET ...]`
+    /// を、UNPIVOT のテーブル参照を持つ SELECT 文に変換する。末尾の ORDER BY と
+    /// LIMIT は変換後の SELECT の節として扱う。
+    fn parse_unpivot_statement(&mut self) -> Result<Statement, ParseError> {
+        let start = self.expect_keyword("UNPIVOT")?;
+        let source = self.parse_table_factor()?;
+        self.expect_keyword("ON")?;
+        let on = self.parse_unpivot_columns()?;
+        self.expect_keyword("INTO")?;
+        self.expect_keyword("NAME")?;
+        let name_column = self.parse_ident_with(allow_column_name)?;
+        self.expect_keyword("VALUE")?;
+        let value_column = self.parse_ident_with(allow_column_name)?;
+        let from_end = self.last_end;
+        let (order_by, order_by_all) = self.parse_order_by_clause()?;
+        let (limit, offset) = self.parse_limit_offset()?;
+        let span = Span::new(start.start(), self.last_end);
+        let from = TableFactor::Unpivot {
+            source: Box::new(source),
+            on,
+            name_column,
+            value_column,
+            span: Span::new(start.start(), from_end),
+        };
+        let select = SelectStatement {
+            distinct: false,
+            distinct_on: Vec::new(),
+            select_list: vec![SelectItem {
+                expr: SelectExpr::Wildcard,
+                alias: None,
+                span: start,
+            }],
+            from,
+            joins: Vec::new(),
+            ctes: Vec::new(),
+            set_operations: Vec::new(),
+            where_clause: None,
+            group_by: Vec::new(),
+            group_by_all: false,
+            having: None,
+            qualify: None,
+            order_by,
+            order_by_all,
+            limit,
+            offset,
+            span,
+        };
+        Ok(Statement::Select(select))
+    }
+
+    /// UNPIVOT の ON に並べるカラム名を解析する。
+    fn parse_unpivot_columns(&mut self) -> Result<Vec<Ident>, ParseError> {
+        let mut columns = Vec::new();
+        loop {
+            if self.at_keyword("INTO") {
+                return self.syntax(self.current_span(), "expected UNPIVOT column");
+            }
+            columns.push(self.parse_ident_with(allow_column_name)?);
+            if self.eat_kind(TokenKind::Comma).is_none() {
+                break;
+            }
+        }
+        Ok(columns)
     }
 
     /// WITH 句付きの SELECT 文を解析する。
@@ -851,12 +916,23 @@ impl<'src> Parser<'src> {
         } else {
             None
         };
-        let group_by = if self.at_keyword("GROUP") {
+        let (group_by, group_by_all) = if self.at_keyword("GROUP") {
             self.advance();
             self.expect_keyword("BY")?;
-            self.parse_group_by_list()?
+            if self.at_keyword("ALL") {
+                self.advance();
+                if self.at_kind(TokenKind::Comma) {
+                    return self.syntax(
+                        self.current_span(),
+                        "GROUP BY ALL cannot be combined with other expressions",
+                    );
+                }
+                (Vec::new(), true)
+            } else {
+                (self.parse_group_by_list()?, false)
+            }
         } else {
-            Vec::new()
+            (Vec::new(), false)
         };
         let having = if self.eat_keyword("HAVING").is_some() {
             Some(self.parse_expr()?)
@@ -882,9 +958,11 @@ impl<'src> Parser<'src> {
             set_operations: Vec::new(),
             where_clause,
             group_by,
+            group_by_all,
             having,
             qualify,
             order_by: Vec::new(),
+            order_by_all: None,
             limit: None,
             offset: None,
             span,
@@ -1160,7 +1238,10 @@ impl<'src> Parser<'src> {
                 break;
             }
             if self.at_keyword("ALL") {
-                return self.unsupported_current("GROUP BY ALL");
+                return self.syntax(
+                    self.current_span(),
+                    "GROUP BY ALL cannot be combined with other expressions",
+                );
             }
             if self.at_any_keyword(&["CUBE", "ROLLUP"]) {
                 return self.unsupported_current("grouping sets");
@@ -1183,10 +1264,73 @@ impl<'src> Parser<'src> {
         Ok(expressions)
     }
 
+    /// ORDER BY 節を解析する。
+    ///
+    /// `ORDER BY ALL` は修飾子だけを持ち、式の並びにはならない。式の並びと
+    /// ORDER BY ALL は同時に指定できない。
+    fn parse_order_by_clause(
+        &mut self,
+    ) -> Result<(Vec<OrderByExpr>, Option<OrderByAll>), ParseError> {
+        if !self.at_keyword("ORDER") {
+            return Ok((Vec::new(), None));
+        }
+        self.advance();
+        self.expect_keyword("BY")?;
+        if self.at_keyword("ALL") {
+            let start = self.current_span();
+            self.advance();
+            let (descending, nulls_first) = self.parse_order_modifiers()?;
+            if self.at_kind(TokenKind::Comma) {
+                return self.syntax(
+                    self.current_span(),
+                    "ORDER BY ALL cannot be combined with other expressions",
+                );
+            }
+            let span = Span::new(start.start(), self.last_end);
+            return Ok((
+                Vec::new(),
+                Some(OrderByAll {
+                    descending,
+                    nulls_first,
+                    span,
+                }),
+            ));
+        }
+        Ok((self.parse_order_by_list()?, None))
+    }
+
+    /// ORDER BY の ASC / DESC と NULLS の指定を解析する。
+    fn parse_order_modifiers(&mut self) -> Result<(bool, Option<bool>), ParseError> {
+        let mut descending = false;
+        if self.at_word("ASC") || self.at_word("ASCENDING") {
+            self.advance();
+        } else if self.at_word("DESC") || self.at_word("DESCENDING") {
+            self.advance();
+            descending = true;
+        }
+        let mut nulls_first = None;
+        if self.at_keyword("NULLS") {
+            self.advance();
+            if self.at_keyword("FIRST") {
+                self.advance();
+                nulls_first = Some(true);
+            } else if self.at_keyword("LAST") {
+                self.advance();
+                nulls_first = Some(false);
+            } else {
+                return self.syntax(self.current_span(), "expected FIRST or LAST after NULLS");
+            }
+        }
+        Ok((descending, nulls_first))
+    }
+
     /// ORDER BY の式の並びを解析する。
     fn parse_order_by_list(&mut self) -> Result<Vec<OrderByExpr>, ParseError> {
         if self.at_keyword("ALL") {
-            return self.unsupported_current("ORDER BY ALL");
+            return self.syntax(
+                self.current_span(),
+                "ORDER BY ALL cannot be combined with other expressions",
+            );
         }
         let mut items = Vec::new();
         loop {
@@ -1194,29 +1338,13 @@ impl<'src> Parser<'src> {
                 break;
             }
             if self.at_keyword("ALL") {
-                return self.unsupported_current("ORDER BY ALL");
+                return self.syntax(
+                    self.current_span(),
+                    "ORDER BY ALL cannot be combined with other expressions",
+                );
             }
             let expr = self.parse_expr()?;
-            let mut descending = false;
-            if self.at_word("ASC") || self.at_word("ASCENDING") {
-                self.advance();
-            } else if self.at_word("DESC") || self.at_word("DESCENDING") {
-                self.advance();
-                descending = true;
-            }
-            let mut nulls_first = None;
-            if self.at_keyword("NULLS") {
-                self.advance();
-                if self.at_keyword("FIRST") {
-                    self.advance();
-                    nulls_first = Some(true);
-                } else if self.at_keyword("LAST") {
-                    self.advance();
-                    nulls_first = Some(false);
-                } else {
-                    return self.syntax(self.current_span(), "expected FIRST or LAST after NULLS");
-                }
-            }
+            let (descending, nulls_first) = self.parse_order_modifiers()?;
             let span = Span::new(expr.span().start(), self.last_end);
             items.push(OrderByExpr {
                 expr,
@@ -2303,6 +2431,12 @@ impl<'src> Parser<'src> {
         if self.at_keyword("ORDER") {
             self.advance();
             self.expect_keyword("BY")?;
+            if self.at_keyword("ALL") {
+                return self.syntax(
+                    self.current_span(),
+                    "ORDER BY ALL is not allowed in a window expression",
+                );
+            }
             order_by = self.parse_order_by_list()?;
         }
         let frame = if self.at_any_keyword(&["ROWS", "RANGE", "GROUPS"]) {
@@ -2668,6 +2802,88 @@ mod tests {
     }
 
     #[test]
+    fn parses_group_by_all() {
+        // GROUP BY ALL は式を持たない
+        let statement = select("SELECT a, count(*) FROM t GROUP BY ALL");
+        assert!(statement.group_by_all, "GROUP BY ALL である");
+        assert!(statement.group_by.is_empty(), "GROUP BY の式は空である");
+        let statement = select("SELECT a FROM t GROUP BY a");
+        assert!(!statement.group_by_all, "通常の GROUP BY である");
+    }
+
+    #[test]
+    fn parses_order_by_all_with_modifiers() {
+        // ORDER BY ALL は式の並びを持たず、方向と NULLS の指定だけを持つ
+        let statement = select("SELECT a, b FROM t ORDER BY ALL DESC NULLS FIRST");
+        assert!(statement.order_by.is_empty(), "ORDER BY の式は空である");
+        let Some(order_by_all) = statement.order_by_all else {
+            panic!("ORDER BY ALL がある");
+        };
+        assert!(order_by_all.descending, "DESC が指定されている");
+        assert_eq!(
+            order_by_all.nulls_first,
+            Some(true),
+            "NULLS FIRST が指定されている"
+        );
+    }
+
+    #[test]
+    fn parses_unpivot_statement_into_select() {
+        // 簡易 UNPIVOT 文は UNPIVOT のテーブル参照を持つ SELECT 文になる
+        let statement =
+            select("UNPIVOT sales ON jan, feb INTO NAME month VALUE amount ORDER BY month LIMIT 5");
+        assert_eq!(statement.select_list.len(), 1, "選択リストは 1 要素");
+        assert!(
+            matches!(statement.select_list[0].expr, SelectExpr::Wildcard),
+            "選択リストはワイルドカード"
+        );
+        assert_eq!(statement.order_by.len(), 1, "ORDER BY がある");
+        assert!(statement.limit.is_some(), "LIMIT がある");
+        let crate::ast::TableFactor::Unpivot {
+            source,
+            on,
+            name_column,
+            value_column,
+            ..
+        } = &statement.from
+        else {
+            panic!("UNPIVOT のテーブル参照である");
+        };
+        match source.as_ref() {
+            crate::ast::TableFactor::Table(table) => {
+                assert_eq!(table.name.value, "sales", "元のテーブル名");
+            }
+            other => panic!("テーブル参照ではない: {other:?}"),
+        }
+        assert_eq!(on.len(), 2, "ON のカラムは 2 つ");
+        assert_eq!(on[0].value, "jan", "1 つ目の ON カラム");
+        assert_eq!(on[1].value, "feb", "2 つ目の ON カラム");
+        assert_eq!(name_column.value, "month", "NAME カラムの名前");
+        assert_eq!(value_column.value, "amount", "VALUE カラムの名前");
+    }
+
+    #[test]
+    fn rejects_invalid_all_and_unpivot_forms() {
+        // ALL を他の式と併用する場合と、UNPIVOT の形が壊れている場合は構文エラー
+        for source in [
+            "SELECT a FROM t GROUP BY ALL, a",
+            "SELECT a FROM t GROUP BY a, ALL",
+            "SELECT a FROM t ORDER BY ALL, a",
+            "SELECT a FROM t ORDER BY a, ALL",
+            "SELECT row_number() OVER (ORDER BY ALL) FROM t",
+            "UNPIVOT t ON a, INTO NAME n VALUE v",
+            "UNPIVOT t ON a INTO NAME n",
+            "UNPIVOT t ON a INTO NAME n VALUE v ORDER BY ALL, a",
+        ] {
+            assert_eq!(
+                error_kind(source),
+                ParseErrorKind::Syntax,
+                "不正な ALL または UNPIVOT を拒否する: {source}"
+            );
+        }
+    }
+
+    #[test]
     fn parses_trailing_commas() {
         // 末尾のカンマを許す
         let statement = select("SELECT a, FROM t");
@@ -2996,8 +3212,6 @@ mod tests {
     fn rejects_unsupported_clauses() {
         // 未対応の節を拒否する
         for source in [
-            "SELECT a FROM t GROUP BY ALL",
-            "SELECT a FROM t ORDER BY ALL",
             "SELECT a FROM t WINDOW w AS ()",
             "SELECT a FROM t LIMIT ALL",
             "SELECT a FROM t LIMIT 10%",

@@ -701,6 +701,19 @@ fn correlated_subqueries_keep_outer_columns() {
 }
 
 #[test]
+fn syntax_extensions_keep_results_after_optimization() {
+    // GROUP BY ALL、ORDER BY ALL、UNPIVOT は最適化の前後で同じ結果になる
+    for sql in [
+        "SELECT kind, count(*) AS n FROM events GROUP BY ALL ORDER BY kind",
+        "SELECT id, kind FROM events ORDER BY ALL DESC",
+        "UNPIVOT events ON value, score INTO NAME metric VALUE amount ORDER BY id, metric",
+        "UNPIVOT events ON value, score INTO NAME metric VALUE amount ORDER BY ALL LIMIT 4",
+    ] {
+        assert_same_as_unoptimized(sql);
+    }
+}
+
+#[test]
 fn optimize_is_idempotent_for_complex_plans() {
     // 複雑なプランでも 2 回の最適化で結果が変わらない
     for sql in [
@@ -710,6 +723,7 @@ fn optimize_is_idempotent_for_complex_plans() {
         "SELECT id, sum(value) OVER (ORDER BY id) AS total FROM events",
         "SELECT DISTINCT ON (kind) id FROM events ORDER BY value DESC",
         "SELECT id FROM events QUALIFY row_number() OVER (ORDER BY id) <= 2 ORDER BY id",
+        "UNPIVOT events ON value, score INTO NAME metric VALUE amount ORDER BY ALL LIMIT 4",
     ] {
         let catalog = [events_schema(), labels_schema()];
         let statement = parse(sql).expect("解析できる");
