@@ -66,14 +66,14 @@ jobs:
           rustup toolchain install
           cd fuzz && rustup toolchain install
       # フックが vp を呼ぶため、先に用意する
-      - uses: voidzero-dev/setup-vp@18364cd6654b7cbd8e66ce9e864c858e19681f28 # v1.23.1
+      - uses: voidzero-dev/setup-vp@f73b5bad028718b08aaee25279c97aecd73644b3 # v1.23.2
         with:
           working-directory: js
           node-version: "24"
           cache: true
       # フックが ake-wasm から境界のコードを生成するため、先に用意する
       - uses: ./.github/actions/setup-wasm-bindgen
-      - uses: j178/prek-action@ffc18817213fd6a7359ef0c4a8f3bcbc1590bee2 # v3.1.2
+      - uses: j178/prek-action@a823005f58e444f53aa44082571ac2cc45c38a87 # v3.1.3
 
   rust-test:
     runs-on: ubuntu-26.04
@@ -110,7 +110,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Rust のツールチェーンを用意する
         run: rustup toolchain install
-      - uses: voidzero-dev/setup-vp@18364cd6654b7cbd8e66ce9e864c858e19681f28 # v1.23.1
+      - uses: voidzero-dev/setup-vp@f73b5bad028718b08aaee25279c97aecd73644b3 # v1.23.2
         with:
           working-directory: js
           node-version: ${{ matrix.node }}
@@ -143,7 +143,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Rust のツールチェーンを用意する
         run: rustup toolchain install
-      - uses: voidzero-dev/setup-vp@18364cd6654b7cbd8e66ce9e864c858e19681f28 # v1.23.1
+      - uses: voidzero-dev/setup-vp@f73b5bad028718b08aaee25279c97aecd73644b3 # v1.23.2
         with:
           working-directory: js
           node-version: "24"
@@ -255,7 +255,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Rust のツールチェーンを用意する
         run: rustup toolchain install
-      - uses: voidzero-dev/setup-vp@18364cd6654b7cbd8e66ce9e864c858e19681f28 # v1.23.1
+      - uses: voidzero-dev/setup-vp@f73b5bad028718b08aaee25279c97aecd73644b3 # v1.23.2
         with:
           working-directory: js
           node-version: "24"
