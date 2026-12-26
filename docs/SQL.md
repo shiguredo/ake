@@ -105,7 +105,7 @@ FROM events AS a
 JOIN events AS b ON a.id = b.id
 ```
 
-JOIN を含むクエリでは、カラムの枝刈りと統計情報によるファイルの枝刈りを行わない。結合するテーブルの全カラムを読み、結果をメモリに載せる。
+JOIN では、各テーブルに必要なカラムだけを読み、`WHERE` の片側だけを参照する条件をファイルの枝刈りに使う。`INNER JOIN` と `CROSS JOIN` では、片側だけを参照する `WHERE` の条件を結合の入力へ押し下げる。`LEFT JOIN`、`RIGHT JOIN`、`FULL JOIN` では、`WHERE` の条件はファイルの枝刈りにだけ使い、行のフィルタは結合の上に残す。v1 は結合の両側と結果をメモリに載せる。
 
 ## 集合演算
 
@@ -120,7 +120,7 @@ ORDER BY id
 
 `INTERSECT` は `UNION` と `EXCEPT` より優先順位が高い。`UNION` と `EXCEPT` は左から順に適用する。左右のカラムの数は同じである必要があり、型は共通型にそろえる。結果のカラム名は左側の SELECT から取る。
 
-`ORDER BY`、`LIMIT`、`OFFSET` は集合演算全体に掛かる。`ORDER BY` には出力カラムの名前か序数を指定する。集合演算を含むクエリでも、カラムの枝刈りと統計情報によるファイルの枝刈りを行わない。
+`ORDER BY`、`LIMIT`、`OFFSET` は集合演算全体に掛かる。`ORDER BY` には出力カラムの名前か序数を指定する。集合演算では、各ブランチに必要なカラムだけを読む。`UNION ALL` は不要なカラムを落とせる。`UNION`、`INTERSECT`、`EXCEPT` は重複や一致の判定にすべての出力カラムを使う。集合演算の上にある `WHERE` はブランチへ押し下げない。各ブランチの `WHERE` はファイルの枝刈りに使う。
 
 ## サブクエリ
 
@@ -134,7 +134,7 @@ ORDER BY t.id
 
 スカラーサブクエリは 1 列を返す必要がある。0 行の場合は NULL になり、2 行以上を返した場合は実行時エラーになる。`IN` と `NOT IN` のサブクエリは 1 列を返す必要があり、NULL は SQL の三値論理に従う。`EXISTS` と `NOT EXISTS` は行の有無だけを見る。
 
-サブクエリは相関させられない。内側から外側のカラムを参照するクエリは束縛エラーになる。サブクエリを含むクエリでは、カラムの枝刈りと統計情報によるファイルの枝刈りを行わない。
+サブクエリは相関させられない。内側から外側のカラムを参照するクエリは束縛エラーになる。サブクエリの内側も最適化し、必要なカラムだけを読む。サブクエリの内側の `WHERE` はファイルの枝刈りに使う。派生テーブルの外側の `WHERE` は内側へ押し下げない。
 
 ## CTE
 
@@ -147,7 +147,7 @@ WITH recent AS (
 SELECT id, kind FROM recent ORDER BY id
 ```
 
-CTE にはカラムの別名を付けられる。CTE はインライン化され、参照するたびに実行される。同じ CTE を複数回参照すると、その回数だけスキャンする。CTE を含むクエリでは、カラムの枝刈りと統計情報によるファイルの枝刈りを行わない。
+CTE にはカラムの別名を付けられる。CTE はインライン化され、参照するたびに実行される。同じ CTE を複数回参照すると、その回数だけスキャンする。CTE の参照先も最適化し、外側が必要とするカラムだけを読む。CTE の内側の `WHERE` はファイルの枝刈りに使う。CTE の外側の `WHERE` は内側へ押し下げない。
 
 ```sql
 WITH recent(x) AS (SELECT id FROM events WHERE id > 3)
@@ -168,7 +168,7 @@ ORDER BY id
 
 ウィンドウ関数は選択リストだけで使える。`WHERE`、`GROUP BY`、`HAVING`、`JOIN` の `ON`、`ORDER BY` では使えない。`GROUP BY` や集計関数と同じ SELECT では使えない。フレームの指定、名前付きウィンドウ、`FILTER`、`DISTINCT` は未対応である。
 
-`lag` と `lead` のオフセットは 0 以上の整数リテラルで指定する。既定値は省略できる。ウィンドウ関数は `WHERE` の後、`DISTINCT` と `ORDER BY` と `LIMIT` の前に計算する。ウィンドウ関数を含むクエリでは、カラムの枝刈りと統計情報によるファイルの枝刈りを行わない。
+`lag` と `lead` のオフセットは 0 以上の整数リテラルで指定する。既定値は省略できる。ウィンドウ関数は `WHERE` の後、`DISTINCT` と `ORDER BY` と `LIMIT` の前に計算する。ウィンドウ関数では、必要な引数と `PARTITION BY` / `ORDER BY` のカラムだけを読み、不要なウィンドウ関数は計算しない。`WHERE` はファイルの枝刈りに使う。
 
 ## 結果
 
@@ -202,7 +202,8 @@ ORDER BY id
 
 ## 注意
 
-- Ake の SQL は、ちょっとした確認や集計のためのものに留める。大量のデータの解析には DuckDB-Wasm を使う。v1 はスキャンした行をすべてメモリに載せる
+- Ake の SQL は、ちょっとした確認や集計のためのものに留める。大量のデータの解析には DuckDB-Wasm を使う。v1 はスキャンした行と、JOIN、集合演算、サブクエリ、CTE、集計、ウィンドウ関数の中間結果をメモリに載せる
+- `LIMIT` はスキャンへ押し下げない。`LIMIT 1` でも対象のファイルを読み切る
 - SQL の入力は 1 MiB 以下、トークンは 100,000 個以下、式の入れ子は 128 段以下、単項演算子は 64 個以下
 - `LIMIT` と `OFFSET` には 0 以上の整数リテラルだけを指定できる
 - SQL の Wasm は別成果物で、クエリごとに専用の Worker で読み込む
@@ -218,6 +219,7 @@ ORDER BY id
 ## 参考
 
 - [API リファレンス](API.md)
+- [性能ベンチマーク](SQL_BENCHMARK.md)
 - [DuckDB-Wasm の概要](https://duckdb.org/docs/stable/clients/wasm/overview)
 - [DuckDB の Iceberg 拡張](https://duckdb.org/docs/stable/core_extensions/iceberg/overview)
 - [DuckDB v2.0.1 の PEG 文法](https://github.com/duckdb/duckdb/tree/v2.0.1/src/parser/peg)

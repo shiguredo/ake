@@ -184,6 +184,66 @@ fn left_right_and_full_joins_fill_nulls() {
 }
 
 #[test]
+fn left_smaller_outer_joins_fill_nulls() {
+    // 左側が小さい場合も、左側を build 側にして外側結合の NULL を埋める
+    let result = run(
+        "SELECT labels.id, events.id FROM labels LEFT JOIN events ON labels.id = events.id ORDER BY labels.id",
+    );
+    assert_column(
+        &result,
+        0,
+        &[Value::Int64(1), Value::Int64(2), Value::Int64(5)],
+    );
+    assert_column(&result, 1, &[Value::Int64(1), Value::Int64(2), Value::Null]);
+
+    let result = run(
+        "SELECT labels.id, events.id FROM labels RIGHT JOIN events ON labels.id = events.id ORDER BY events.id",
+    );
+    assert_column(
+        &result,
+        0,
+        &[Value::Int64(1), Value::Int64(2), Value::Null, Value::Null],
+    );
+    assert_column(
+        &result,
+        1,
+        &[
+            Value::Int64(1),
+            Value::Int64(2),
+            Value::Int64(3),
+            Value::Int64(4),
+        ],
+    );
+
+    let result = run(
+        "SELECT labels.id, events.id FROM labels FULL JOIN events ON labels.id = events.id ORDER BY labels.id NULLS LAST, events.id",
+    );
+    assert_eq!(result.row_count, 5, "5 行になる");
+    assert_column(
+        &result,
+        0,
+        &[
+            Value::Int64(1),
+            Value::Int64(2),
+            Value::Int64(5),
+            Value::Null,
+            Value::Null,
+        ],
+    );
+    assert_column(
+        &result,
+        1,
+        &[
+            Value::Int64(1),
+            Value::Int64(2),
+            Value::Null,
+            Value::Int64(3),
+            Value::Int64(4),
+        ],
+    );
+}
+
+#[test]
 fn cross_join_and_comma_join_produce_all_pairs() {
     // CROSS JOIN とカンマ結合はすべての組を作る
     let result = run("SELECT count(*) FROM events CROSS JOIN labels");

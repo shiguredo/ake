@@ -25,7 +25,7 @@ test("Store.query() の結果が DuckDB-Wasm と一致する", async ({ page }) 
   const basic = results.find((result) => result.name === "basic");
   assert.ok(basic !== undefined, "basic のシナリオがある");
   assert.equal(basic.ok, true, `basic のシナリオが失敗した: error=${basic.error ?? ""}`);
-  assert.equal(basic.details["compared"], 70, "比較したクエリの数");
+  assert.equal(basic.details["compared"], 71, "比較したクエリの数");
   assert.ok(basic.details["deleteFiles"] !== 0, "削除ベクターがある");
   assert.ok(
     typeof basic.details["limitError"] === "string" &&

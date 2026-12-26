@@ -1,381 +1,772 @@
 //! 論理プランの最適化。
 //!
-//! v1 では、テーブルから読むカラムを問い合わせに必要なカラムだけに絞る。
-//! スキャン層は、最適化後の [`LogicalPlan::Scan`] の `columns` を見て、Parquet から
-//! 読むカラムを決める。
+//! テーブルから読むカラムを問い合わせに必要なカラムだけに絞り、ファイルの枝刈りに
+//! 使える条件をスキャンへ伝える。JOIN、集合演算、サブクエリ、CTE、ウィンドウ関数を
+//! 含むプランも対象にする。
 //!
 //! 最適化は 1 回だけ呼ぶ。ただし、同じプランに対して繰り返し呼んでも結果は変わらない。
 
+use alloc::boxed::Box;
+use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::string::String;
+use alloc::vec;
 use alloc::vec::Vec;
 
-use crate::plan::{BoundExpr, LogicalPlan, QueryPlan, collect_subquery_plans};
+use crate::operator::BinaryOp;
+use crate::plan::{
+    AggregateCall, BoundExpr, JoinType, LogicalPlan, QueryPlan, SetOperator, SortKey, WindowCall,
+    WindowOrder,
+};
+use crate::types::Type;
+
+/// 最適化の結果。
+#[derive(Debug, Clone, PartialEq)]
+pub struct OptimizedPlan {
+    /// 最適化後のプラン。
+    pub plan: QueryPlan,
+    /// テーブルごとの、スキャンが読むカラムの和集合。
+    ///
+    /// バッチのカラムは、この位置の順に並ぶ。スキャンはここから自分のカラムを選ぶ。
+    pub table_projections: BTreeMap<String, Vec<usize>>,
+    /// テーブルごとの、ファイルの枝刈りに使う条件。
+    ///
+    /// 条件のカラムは、`table_projections` のバッチの位置を参照する。
+    pub table_predicates: BTreeMap<String, Option<BoundExpr>>,
+}
 
 /// テーブルから読むカラムを、問い合わせに必要なカラムだけに絞る。
-///
-/// `Scan.columns` はテーブルのスキーマにおけるカラムの位置の並びである。最適化の
-/// 前後で、スキャンより上の式の [`BoundExpr::Column`] は、スキャンが出力するカラムの
-/// 位置を指す。この関数は、参照されていないカラムをスキャンから外し、式の位置を
-/// 詰め直す。
-///
-/// 集計の上にある式 (HAVING と集計後の射影) は集計の出力を参照するため、スキャンの
-/// カラムを詰め直しても位置は変わらない。集計より下の式 (WHERE と GROUP BY と集計の
-/// 引数) だけを詰め直す。
 pub fn optimize(plan: &QueryPlan) -> QueryPlan {
-    let mut subquery_plans = Vec::new();
-    collect_subquery_plans(&plan.plan, &mut subquery_plans);
-    if contains_join(&plan.plan)
-        || contains_set_operation(&plan.plan)
-        || contains_subquery(&plan.plan)
-        || contains_window(&plan.plan)
-        || !subquery_plans.is_empty()
-    {
-        // v1 では JOIN、集合演算、サブクエリを含むプランのカラム枝刈りは行わない
-        return plan.clone();
-    }
-    let mut required = Vec::new();
-    collect_required(&plan.plan, &mut required);
-    required.sort_unstable();
-    required.dedup();
+    optimize_plan(plan).plan
+}
 
-    let mut new_columns = Vec::new();
-    // 元の位置から、詰め直した後の位置への対応
-    let mut remap = Vec::new();
-    if let Some(columns) = scan_columns(&plan.plan) {
-        remap.resize(columns.len(), 0);
-        for (old_position, column) in columns.iter().enumerate() {
-            if required.binary_search(&old_position).is_ok() {
-                remap[old_position] = new_columns.len();
-                new_columns.push(*column);
-            }
-        }
+/// プランを最適化し、テーブルごとの射影と枝刈り条件も返す。
+pub fn optimize_plan(plan: &QueryPlan) -> OptimizedPlan {
+    let mut optimizer = Optimizer::default();
+    let width = plan_output_width(&plan.plan);
+    let mut required = vec![false; width];
+    for required in required.iter_mut().take(plan.output_columns.len()) {
+        *required = true;
     }
-
-    let rewritten = rewrite_plan(&plan.plan, &new_columns, &remap);
-    QueryPlan {
-        plan: rewritten,
-        output_columns: plan.output_columns.clone(),
+    let (new_plan, _remap) = optimizer.optimize_node(&plan.plan, &required, None);
+    let (table_projections, table_predicates) = optimizer.finish();
+    OptimizedPlan {
+        plan: QueryPlan {
+            plan: new_plan,
+            output_columns: plan.output_columns.clone(),
+        },
+        table_projections,
+        table_predicates,
     }
 }
 
-/// スキャンが出力するカラムの位置のうち、式が参照するものを集める。
-///
-/// 式がスキャンの出力を参照しているかどうかは、その式を持つ節の入力に集計が
-/// 含まれるかどうかで決まる。
-fn collect_required(plan: &LogicalPlan, required: &mut Vec<usize>) {
-    match plan {
-        LogicalPlan::Scan { .. } => {}
-        LogicalPlan::Filter { input, predicate } => {
-            if !contains_aggregate(input) {
-                collect_expr(predicate, required);
+/// 最適化の状態。
+#[derive(Debug, Default)]
+struct Optimizer {
+    /// 最適化したスキャンの一覧。
+    scans: Vec<ScanInfo>,
+}
+
+/// 最適化したスキャン。
+#[derive(Debug, Clone)]
+struct ScanInfo {
+    /// テーブル名。
+    table: String,
+    /// スキャンが読むカラムの、テーブルのスキーマにおける位置。
+    columns: Vec<usize>,
+    /// スキャンの出力カラムを参照する枝刈り条件。
+    predicate: Option<BoundExpr>,
+}
+
+/// 結合のどちら側か。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PredicateSide {
+    /// 左側。
+    Left,
+    /// 右側。
+    Right,
+}
+
+impl Optimizer {
+    /// プランの 1 つの節を最適化する。
+    ///
+    /// `required` は、親が必要とする出力カラムの位置である。戻り値は、最適化後の
+    /// プランと、元の出力カラムの位置から最適化後の位置への対応である。不要に
+    /// なったカラムの対応先は 0 になる。
+    fn optimize_node(
+        &mut self,
+        plan: &LogicalPlan,
+        required: &[bool],
+        pending_predicate: Option<&BoundExpr>,
+    ) -> (LogicalPlan, Vec<usize>) {
+        match plan {
+            LogicalPlan::Scan { table, columns, .. } => {
+                let old_width = columns.len();
+                debug_assert_eq!(required.len(), old_width, "scan required width");
+                let mut required = required.to_vec();
+                if let Some(predicate) = pending_predicate {
+                    collect_expr_columns(predicate, &mut required);
+                }
+                let mut new_columns = Vec::new();
+                let mut remap = vec![0; old_width];
+                for (old_index, &table_column) in columns.iter().enumerate() {
+                    if required.get(old_index).copied().unwrap_or(false) {
+                        remap[old_index] = new_columns.len();
+                        new_columns.push(table_column);
+                    }
+                }
+                let new_predicate =
+                    pending_predicate.map(|predicate| rewrite_columns(predicate, &remap));
+                self.scans.push(ScanInfo {
+                    table: table.clone(),
+                    columns: new_columns.clone(),
+                    predicate: new_predicate.clone(),
+                });
+                (
+                    LogicalPlan::Scan {
+                        table: table.clone(),
+                        columns: new_columns,
+                        predicate: new_predicate,
+                    },
+                    remap,
+                )
             }
-            collect_required(input, required);
+            LogicalPlan::Filter { input, predicate } => {
+                // INNER JOIN と CROSS JOIN では、片側だけを参照する条件を結合の入力へ
+                // 押し下げる。結合前に行を減らせるため、メモリと計算量の両方が減る。
+                if let LogicalPlan::Join {
+                    left,
+                    right,
+                    join_type,
+                    condition,
+                } = &**input
+                    && matches!(join_type, JoinType::Inner | JoinType::Cross)
+                {
+                    let left_width = plan_output_width(left);
+                    let (left_predicate, right_predicate, remaining) =
+                        split_join_filter(predicate, left_width);
+                    let new_input_plan = LogicalPlan::Join {
+                        left: Box::new(wrap_filter(left, left_predicate)),
+                        right: Box::new(wrap_filter(right, right_predicate)),
+                        join_type: *join_type,
+                        condition: condition.clone(),
+                    };
+                    let mut input_required = vec![false; plan_output_width(&new_input_plan)];
+                    copy_required(required, &mut input_required);
+                    if let Some(remaining) = &remaining {
+                        collect_expr_columns(remaining, &mut input_required);
+                    }
+                    let (new_input, input_remap) =
+                        self.optimize_node(&new_input_plan, &input_required, None);
+                    return match remaining {
+                        Some(remaining) => {
+                            let new_predicate = self.optimize_expr(&remaining, &input_remap);
+                            (
+                                LogicalPlan::Filter {
+                                    input: Box::new(new_input),
+                                    predicate: new_predicate,
+                                },
+                                input_remap,
+                            )
+                        }
+                        None => (new_input, input_remap),
+                    };
+                }
+                let input_width = plan_output_width(input);
+                let mut input_required = vec![false; input_width];
+                copy_required(required, &mut input_required);
+                collect_expr_columns(predicate, &mut input_required);
+                // 枝刈り条件はスキャンにも渡すため、サブクエリを先に 1 回だけ最適化する。
+                // カラムの位置は入力のままにして、スキャンの射影が決まってから写す。
+                let identity: Vec<usize> = (0..input_width).collect();
+                let optimized_predicate = self.optimize_expr(predicate, &identity);
+                let (new_input, input_remap) =
+                    self.optimize_node(input, &input_required, Some(&optimized_predicate));
+                let new_predicate = rewrite_columns(&optimized_predicate, &input_remap);
+                (
+                    LogicalPlan::Filter {
+                        input: Box::new(new_input),
+                        predicate: new_predicate,
+                    },
+                    input_remap,
+                )
+            }
+            LogicalPlan::Having { input, predicate } => {
+                let input_width = plan_output_width(input);
+                let mut input_required = vec![false; input_width];
+                copy_required(required, &mut input_required);
+                collect_expr_columns(predicate, &mut input_required);
+                let (new_input, input_remap) = self.optimize_node(input, &input_required, None);
+                let new_predicate = self.optimize_expr(predicate, &input_remap);
+                (
+                    LogicalPlan::Having {
+                        input: Box::new(new_input),
+                        predicate: new_predicate,
+                    },
+                    input_remap,
+                )
+            }
+            LogicalPlan::Project {
+                input,
+                expressions,
+                visible,
+            } => {
+                let input_width = plan_output_width(input);
+                let mut input_required = vec![false; input_width];
+                let mut kept = Vec::new();
+                let mut remap = vec![0; expressions.len()];
+                let mut new_visible = 0;
+                for (old_index, expression) in expressions.iter().enumerate() {
+                    if !required.get(old_index).copied().unwrap_or(false) {
+                        continue;
+                    }
+                    remap[old_index] = kept.len();
+                    collect_expr_columns(expression, &mut input_required);
+                    if old_index < *visible {
+                        new_visible += 1;
+                    }
+                    kept.push(expression);
+                }
+                let (new_input, input_remap) = self.optimize_node(input, &input_required, None);
+                let new_expressions = kept
+                    .into_iter()
+                    .map(|expression| self.optimize_expr(expression, &input_remap))
+                    .collect();
+                (
+                    LogicalPlan::Project {
+                        input: Box::new(new_input),
+                        expressions: new_expressions,
+                        visible: new_visible,
+                    },
+                    remap,
+                )
+            }
+            LogicalPlan::Aggregate {
+                input,
+                group_by,
+                aggregates,
+            } => {
+                let input_width = plan_output_width(input);
+                let mut input_required = vec![false; input_width];
+                for expression in group_by {
+                    collect_expr_columns(expression, &mut input_required);
+                }
+                for aggregate in aggregates {
+                    if let Some(argument) = &aggregate.argument {
+                        collect_expr_columns(argument, &mut input_required);
+                    }
+                }
+                let (new_input, input_remap) = self.optimize_node(input, &input_required, None);
+                let new_group_by = group_by
+                    .iter()
+                    .map(|expression| self.optimize_expr(expression, &input_remap))
+                    .collect();
+                let new_aggregates = aggregates
+                    .iter()
+                    .map(|aggregate| AggregateCall {
+                        function: aggregate.function,
+                        argument: aggregate
+                            .argument
+                            .as_ref()
+                            .map(|argument| self.optimize_expr(argument, &input_remap)),
+                        data_type: aggregate.data_type,
+                    })
+                    .collect();
+                let output_width = group_by.len() + aggregates.len();
+                let remap = (0..output_width).collect();
+                (
+                    LogicalPlan::Aggregate {
+                        input: Box::new(new_input),
+                        group_by: new_group_by,
+                        aggregates: new_aggregates,
+                    },
+                    remap,
+                )
+            }
+            LogicalPlan::Distinct { input } => {
+                // 重複の判定にはすべての入力カラムを使う
+                let input_width = plan_output_width(input);
+                let input_required = vec![true; input_width];
+                let (new_input, input_remap) = self.optimize_node(input, &input_required, None);
+                (
+                    LogicalPlan::Distinct {
+                        input: Box::new(new_input),
+                    },
+                    input_remap,
+                )
+            }
+            LogicalPlan::Sort { input, keys } => {
+                let input_width = plan_output_width(input);
+                let mut input_required = vec![false; input_width];
+                copy_required(required, &mut input_required);
+                for key in keys {
+                    input_required[key.column_index] = true;
+                }
+                let (new_input, input_remap) = self.optimize_node(input, &input_required, None);
+                let new_keys = keys
+                    .iter()
+                    .map(|key| SortKey {
+                        column_index: input_remap[key.column_index],
+                        descending: key.descending,
+                        nulls_first: key.nulls_first,
+                    })
+                    .collect();
+                (
+                    LogicalPlan::Sort {
+                        input: Box::new(new_input),
+                        keys: new_keys,
+                    },
+                    input_remap,
+                )
+            }
+            LogicalPlan::Limit {
+                input,
+                limit,
+                offset,
+            } => {
+                let (new_input, input_remap) = self.optimize_node(input, required, None);
+                (
+                    LogicalPlan::Limit {
+                        input: Box::new(new_input),
+                        limit: *limit,
+                        offset: *offset,
+                    },
+                    input_remap,
+                )
+            }
+            LogicalPlan::Join {
+                left,
+                right,
+                join_type,
+                condition,
+            } => {
+                let left_width = plan_output_width(left);
+                let right_width = plan_output_width(right);
+                let mut left_required = vec![false; left_width];
+                let mut right_required = vec![false; right_width];
+                for (index, value) in left_required.iter_mut().enumerate() {
+                    *value = required.get(index).copied().unwrap_or(false);
+                }
+                for (index, value) in right_required.iter_mut().enumerate() {
+                    *value = required.get(left_width + index).copied().unwrap_or(false);
+                }
+                if let Some(condition) = condition {
+                    let mut condition_required = vec![false; left_width + right_width];
+                    collect_expr_columns(condition, &mut condition_required);
+                    for index in 0..left_width {
+                        if condition_required[index] {
+                            left_required[index] = true;
+                        }
+                    }
+                    for index in 0..right_width {
+                        if condition_required[left_width + index] {
+                            right_required[index] = true;
+                        }
+                    }
+                }
+                let (left_predicate, right_predicate) = match pending_predicate {
+                    Some(predicate) => split_join_predicate(predicate, left_width),
+                    None => (None, None),
+                };
+                let (new_left, left_remap) =
+                    self.optimize_node(left, &left_required, left_predicate.as_ref());
+                let (new_right, right_remap) =
+                    self.optimize_node(right, &right_required, right_predicate.as_ref());
+                let new_left_width = plan_output_width(&new_left);
+                let mut combined_remap = Vec::with_capacity(left_width + right_width);
+                combined_remap.extend_from_slice(&left_remap);
+                for remap in &right_remap {
+                    combined_remap.push(new_left_width + *remap);
+                }
+                let new_condition = condition
+                    .as_ref()
+                    .map(|condition| self.optimize_expr(condition, &combined_remap));
+                (
+                    LogicalPlan::Join {
+                        left: Box::new(new_left),
+                        right: Box::new(new_right),
+                        join_type: *join_type,
+                        condition: new_condition,
+                    },
+                    combined_remap,
+                )
+            }
+            LogicalPlan::SetOperation {
+                left,
+                right,
+                operator,
+                all,
+            } => {
+                let output_width = plan_output_width(left);
+                // UNION ALL は行を連結するだけなので、必要なカラムだけに絞れる。
+                // 重複を除く演算と INTERSECT と EXCEPT は、すべての出力カラムで比較する。
+                let input_required = if *all && *operator == SetOperator::Union {
+                    let mut input_required = vec![false; output_width];
+                    copy_required(required, &mut input_required);
+                    input_required
+                } else {
+                    vec![true; output_width]
+                };
+                let (new_left, left_remap) = self.optimize_node(left, &input_required, None);
+                let (new_right, right_remap) = self.optimize_node(right, &input_required, None);
+                debug_assert_eq!(
+                    plan_output_width(&new_left),
+                    plan_output_width(&new_right),
+                    "set operation widths"
+                );
+                let _ = right_remap;
+                (
+                    LogicalPlan::SetOperation {
+                        left: Box::new(new_left),
+                        right: Box::new(new_right),
+                        operator: *operator,
+                        all: *all,
+                    },
+                    left_remap,
+                )
+            }
+            LogicalPlan::Subquery { input } => {
+                let (new_input, input_remap) = self.optimize_node(input, required, None);
+                (
+                    LogicalPlan::Subquery {
+                        input: Box::new(new_input),
+                    },
+                    input_remap,
+                )
+            }
+            LogicalPlan::Window { input, windows } => {
+                let input_width = plan_output_width(input);
+                let mut input_required = vec![false; input_width];
+                copy_required(required, &mut input_required);
+                let mut kept_window = vec![false; windows.len()];
+                for (window_index, call) in windows.iter().enumerate() {
+                    if required
+                        .get(input_width + window_index)
+                        .copied()
+                        .unwrap_or(false)
+                    {
+                        kept_window[window_index] = true;
+                        collect_window_columns(call, &mut input_required);
+                    }
+                }
+                let (new_input, input_remap) = self.optimize_node(input, &input_required, None);
+                let new_input_width = plan_output_width(&new_input);
+                let mut new_windows = Vec::new();
+                let mut window_remap = vec![0; windows.len()];
+                for (old_window_index, call) in windows.iter().enumerate() {
+                    if !kept_window[old_window_index] {
+                        continue;
+                    }
+                    window_remap[old_window_index] = new_windows.len();
+                    new_windows.push(WindowCall {
+                        function: call.function,
+                        arguments: call
+                            .arguments
+                            .iter()
+                            .map(|expression| self.optimize_expr(expression, &input_remap))
+                            .collect(),
+                        partition_by: call
+                            .partition_by
+                            .iter()
+                            .map(|expression| self.optimize_expr(expression, &input_remap))
+                            .collect(),
+                        order_by: call
+                            .order_by
+                            .iter()
+                            .map(|order| WindowOrder {
+                                expr: self.optimize_expr(&order.expr, &input_remap),
+                                descending: order.descending,
+                                nulls_first: order.nulls_first,
+                            })
+                            .collect(),
+                        data_type: call.data_type,
+                        offset: call.offset,
+                    });
+                }
+                let mut remap = Vec::with_capacity(input_width + windows.len());
+                remap.extend_from_slice(&input_remap);
+                for (old_window_index, kept) in kept_window.iter().enumerate() {
+                    if *kept {
+                        remap.push(new_input_width + window_remap[old_window_index]);
+                    } else {
+                        remap.push(0);
+                    }
+                }
+                (
+                    LogicalPlan::Window {
+                        input: Box::new(new_input),
+                        windows: new_windows,
+                    },
+                    remap,
+                )
+            }
         }
-        LogicalPlan::Aggregate {
-            input,
-            group_by,
-            aggregates,
-        } => {
-            for expr in group_by {
-                collect_expr(expr, required);
+    }
+
+    /// サブクエリのプランを最適化する。
+    ///
+    /// `required_visible` は、元の `output_columns` のうち必要な位置である。
+    /// 最適化後の `output_columns` は、残したカラムだけになる。
+    fn optimize_query_plan(&mut self, plan: &QueryPlan, required_visible: &[bool]) -> QueryPlan {
+        let width = plan_output_width(&plan.plan);
+        let mut required = vec![false; width];
+        let mut output_columns = Vec::new();
+        for (index, column) in plan.output_columns.iter().enumerate() {
+            if required_visible.get(index).copied().unwrap_or(false) && index < width {
+                required[index] = true;
+                output_columns.push(column.clone());
             }
-            for aggregate in aggregates {
-                if let Some(argument) = &aggregate.argument {
-                    collect_expr(argument, required);
+        }
+        let (new_plan, _remap) = self.optimize_node(&plan.plan, &required, None);
+        QueryPlan {
+            plan: new_plan,
+            output_columns,
+        }
+    }
+
+    /// 式を最適化し、サブクエリのプランも最適化する。
+    fn optimize_expr(&mut self, expr: &BoundExpr, remap: &[usize]) -> BoundExpr {
+        match expr {
+            BoundExpr::Column { index, data_type } => BoundExpr::Column {
+                index: remap[*index],
+                data_type: *data_type,
+            },
+            BoundExpr::Literal { value } => BoundExpr::Literal {
+                value: value.clone(),
+            },
+            BoundExpr::Cast { expr, to } => BoundExpr::Cast {
+                expr: Box::new(self.optimize_expr(expr, remap)),
+                to: *to,
+            },
+            BoundExpr::Binary {
+                op,
+                left,
+                right,
+                result,
+            } => BoundExpr::Binary {
+                op: *op,
+                left: Box::new(self.optimize_expr(left, remap)),
+                right: Box::new(self.optimize_expr(right, remap)),
+                result: *result,
+            },
+            BoundExpr::Unary { op, expr, result } => BoundExpr::Unary {
+                op: *op,
+                expr: Box::new(self.optimize_expr(expr, remap)),
+                result: *result,
+            },
+            BoundExpr::IsNull { expr, negated } => BoundExpr::IsNull {
+                expr: Box::new(self.optimize_expr(expr, remap)),
+                negated: *negated,
+            },
+            BoundExpr::InList {
+                expr,
+                list,
+                negated,
+            } => BoundExpr::InList {
+                expr: Box::new(self.optimize_expr(expr, remap)),
+                list: list
+                    .iter()
+                    .map(|item| self.optimize_expr(item, remap))
+                    .collect(),
+                negated: *negated,
+            },
+            BoundExpr::Between {
+                expr,
+                low,
+                high,
+                negated,
+            } => BoundExpr::Between {
+                expr: Box::new(self.optimize_expr(expr, remap)),
+                low: Box::new(self.optimize_expr(low, remap)),
+                high: Box::new(self.optimize_expr(high, remap)),
+                negated: *negated,
+            },
+            BoundExpr::Aggregate {
+                index,
+                function,
+                argument,
+                data_type,
+            } => BoundExpr::Aggregate {
+                index: *index,
+                function: *function,
+                argument: argument
+                    .as_ref()
+                    .map(|argument| Box::new(self.optimize_expr(argument, remap))),
+                data_type: *data_type,
+            },
+            BoundExpr::Subquery {
+                plan,
+                data_type,
+                span,
+            } => BoundExpr::Subquery {
+                plan: Box::new(self.optimize_query_plan(plan, &[true])),
+                data_type: *data_type,
+                span: *span,
+            },
+            BoundExpr::InSubquery {
+                expr,
+                plan,
+                negated,
+                span,
+            } => BoundExpr::InSubquery {
+                expr: Box::new(self.optimize_expr(expr, remap)),
+                plan: Box::new(self.optimize_query_plan(plan, &[true])),
+                negated: *negated,
+                span: *span,
+            },
+            BoundExpr::Exists { plan, span } => BoundExpr::Exists {
+                plan: Box::new(self.optimize_query_plan(plan, &[])),
+                span: *span,
+            },
+            BoundExpr::Window { index, data_type } => BoundExpr::Window {
+                index: *index,
+                data_type: *data_type,
+            },
+        }
+    }
+
+    /// スキャンの情報から、テーブルごとの射影と枝刈り条件を作る。
+    fn finish(
+        self,
+    ) -> (
+        BTreeMap<String, Vec<usize>>,
+        BTreeMap<String, Option<BoundExpr>>,
+    ) {
+        let mut columns_by_table: BTreeMap<String, BTreeSet<usize>> = BTreeMap::new();
+        for scan in &self.scans {
+            columns_by_table
+                .entry(scan.table.clone())
+                .or_default()
+                .extend(scan.columns.iter().copied());
+        }
+        let mut table_projections = BTreeMap::new();
+        let mut table_predicates = BTreeMap::new();
+        for (table, columns) in columns_by_table {
+            let union_columns: Vec<usize> = columns.into_iter().collect();
+            let mut predicates = Vec::new();
+            let mut has_unfiltered_scan = false;
+            for scan in self.scans.iter().filter(|scan| scan.table == table) {
+                match &scan.predicate {
+                    Some(predicate) => {
+                        let remap = projection_remap(&scan.columns, &union_columns);
+                        predicates.push(rewrite_columns(predicate, &remap));
+                    }
+                    None => {
+                        has_unfiltered_scan = true;
+                        break;
+                    }
                 }
             }
-            collect_required(input, required);
+            let predicate = if has_unfiltered_scan {
+                None
+            } else {
+                combine_binary(predicates, BinaryOp::Or)
+            };
+            table_projections.insert(table.clone(), union_columns);
+            table_predicates.insert(table, predicate);
         }
-        LogicalPlan::Having { input, .. } => collect_required(input, required),
-        LogicalPlan::Project {
-            input, expressions, ..
-        } => {
-            if !contains_aggregate(input) {
-                for expr in expressions {
-                    collect_expr(expr, required);
-                }
-            }
-            collect_required(input, required);
-        }
-        LogicalPlan::Distinct { input } | LogicalPlan::Sort { input, .. } => {
-            collect_required(input, required);
-        }
-        LogicalPlan::Limit { input, .. } => collect_required(input, required),
-        LogicalPlan::Join { .. } | LogicalPlan::SetOperation { .. } => {}
-        LogicalPlan::Subquery { input } => collect_required(input, required),
-        LogicalPlan::Window { input, .. } => collect_required(input, required),
+        (table_projections, table_predicates)
     }
 }
 
-/// プランに含まれるスキャンのカラムを返す。
-fn scan_columns(plan: &LogicalPlan) -> Option<&[usize]> {
+/// プランが出力するカラムの数を返す。
+fn plan_output_width(plan: &LogicalPlan) -> usize {
     match plan {
-        LogicalPlan::Scan { columns, .. } => Some(columns),
+        LogicalPlan::Scan { columns, .. } => columns.len(),
+        LogicalPlan::Join { left, right, .. } => plan_output_width(left) + plan_output_width(right),
+        LogicalPlan::SetOperation { left, .. } => plan_output_width(left),
         LogicalPlan::Filter { input, .. }
-        | LogicalPlan::Aggregate { input, .. }
         | LogicalPlan::Having { input, .. }
-        | LogicalPlan::Project { input, .. }
         | LogicalPlan::Distinct { input }
         | LogicalPlan::Sort { input, .. }
-        | LogicalPlan::Limit { input, .. } => scan_columns(input),
-        LogicalPlan::Join { .. } | LogicalPlan::SetOperation { .. } => None,
-        LogicalPlan::Subquery { input } => scan_columns(input),
-        LogicalPlan::Window { input, .. } => scan_columns(input),
+        | LogicalPlan::Limit { input, .. }
+        | LogicalPlan::Subquery { input } => plan_output_width(input),
+        LogicalPlan::Aggregate {
+            group_by,
+            aggregates,
+            ..
+        } => group_by.len() + aggregates.len(),
+        LogicalPlan::Project { expressions, .. } => expressions.len(),
+        LogicalPlan::Window { input, windows } => plan_output_width(input) + windows.len(),
     }
 }
 
-/// 式が参照するカラムの位置を集める。
-fn collect_expr(expr: &BoundExpr, required: &mut Vec<usize>) {
-    match expr {
-        BoundExpr::Column { index, .. } => required.push(*index),
-        BoundExpr::Literal { .. } => {}
-        BoundExpr::Cast { expr, .. } | BoundExpr::Unary { expr, .. } => {
-            collect_expr(expr, required);
+/// 親の必要カラムを、子の必要カラムへコピーする。
+fn copy_required(required: &[bool], target: &mut [bool]) {
+    for (index, value) in required.iter().enumerate() {
+        if *value && index < target.len() {
+            target[index] = true;
         }
-        BoundExpr::IsNull { expr, .. } => collect_expr(expr, required),
+    }
+}
+
+/// 式が参照するカラムを、必要カラムの印に加える。
+///
+/// サブクエリのプランの中のカラムは対象にしない。
+fn collect_expr_columns(expr: &BoundExpr, required: &mut [bool]) {
+    match expr {
+        BoundExpr::Column { index, .. } => {
+            if let Some(slot) = required.get_mut(*index) {
+                *slot = true;
+            }
+        }
+        BoundExpr::Literal { .. } | BoundExpr::Window { .. } => {}
+        BoundExpr::Cast { expr, .. }
+        | BoundExpr::Unary { expr, .. }
+        | BoundExpr::IsNull { expr, .. } => collect_expr_columns(expr, required),
         BoundExpr::Binary { left, right, .. } => {
-            collect_expr(left, required);
-            collect_expr(right, required);
+            collect_expr_columns(left, required);
+            collect_expr_columns(right, required);
         }
         BoundExpr::InList { expr, list, .. } => {
-            collect_expr(expr, required);
+            collect_expr_columns(expr, required);
             for item in list {
-                collect_expr(item, required);
+                collect_expr_columns(item, required);
             }
         }
         BoundExpr::Between {
             expr, low, high, ..
         } => {
-            collect_expr(expr, required);
-            collect_expr(low, required);
-            collect_expr(high, required);
+            collect_expr_columns(expr, required);
+            collect_expr_columns(low, required);
+            collect_expr_columns(high, required);
         }
         BoundExpr::Aggregate { argument, .. } => {
             if let Some(argument) = argument {
-                collect_expr(argument, required);
+                collect_expr_columns(argument, required);
             }
         }
         BoundExpr::Subquery { .. } | BoundExpr::Exists { .. } => {}
-        BoundExpr::InSubquery { expr, .. } => collect_expr(expr, required),
-        BoundExpr::Window { .. } => {}
+        BoundExpr::InSubquery { expr, .. } => collect_expr_columns(expr, required),
     }
 }
 
-/// プランに集計が含まれるかどうかを返す。
-fn contains_aggregate(plan: &LogicalPlan) -> bool {
-    match plan {
-        LogicalPlan::Scan { .. } => false,
-        LogicalPlan::Filter { input, .. }
-        | LogicalPlan::Project { input, .. }
-        | LogicalPlan::Distinct { input }
-        | LogicalPlan::Sort { input, .. }
-        | LogicalPlan::Limit { input, .. } => contains_aggregate(input),
-        LogicalPlan::Aggregate { .. } | LogicalPlan::Having { .. } => true,
-        LogicalPlan::Join { left, right, .. } => {
-            contains_aggregate(left) || contains_aggregate(right)
-        }
-        LogicalPlan::SetOperation { left, right, .. } => {
-            contains_aggregate(left) || contains_aggregate(right)
-        }
-        LogicalPlan::Subquery { input } => contains_aggregate(input),
-        LogicalPlan::Window { input, .. } => contains_aggregate(input),
+/// ウィンドウ関数が参照する入力カラムを、必要カラムの印に加える。
+fn collect_window_columns(call: &WindowCall, required: &mut [bool]) {
+    for expression in &call.arguments {
+        collect_expr_columns(expression, required);
+    }
+    for expression in &call.partition_by {
+        collect_expr_columns(expression, required);
+    }
+    for order in &call.order_by {
+        collect_expr_columns(&order.expr, required);
     }
 }
 
-/// プランに JOIN が含まれるかどうかを返す。
-fn contains_join(plan: &LogicalPlan) -> bool {
-    match plan {
-        LogicalPlan::Join { .. } => true,
-        LogicalPlan::Scan { .. } => false,
-        LogicalPlan::Filter { input, .. }
-        | LogicalPlan::Aggregate { input, .. }
-        | LogicalPlan::Having { input, .. }
-        | LogicalPlan::Project { input, .. }
-        | LogicalPlan::Distinct { input }
-        | LogicalPlan::Sort { input, .. }
-        | LogicalPlan::Limit { input, .. } => contains_join(input),
-        LogicalPlan::SetOperation { left, right, .. } => {
-            contains_join(left) || contains_join(right)
-        }
-        LogicalPlan::Subquery { input } => contains_join(input),
-        LogicalPlan::Window { input, .. } => contains_join(input),
-    }
-}
-
-/// プランに集合演算が含まれるかどうかを返す。
-fn contains_set_operation(plan: &LogicalPlan) -> bool {
-    match plan {
-        LogicalPlan::SetOperation { .. } => true,
-        LogicalPlan::Scan { .. } => false,
-        LogicalPlan::Join { left, right, .. } => {
-            contains_set_operation(left) || contains_set_operation(right)
-        }
-        LogicalPlan::Subquery { input } => contains_set_operation(input),
-        LogicalPlan::Window { input, .. } => contains_set_operation(input),
-        LogicalPlan::Filter { input, .. }
-        | LogicalPlan::Aggregate { input, .. }
-        | LogicalPlan::Having { input, .. }
-        | LogicalPlan::Project { input, .. }
-        | LogicalPlan::Distinct { input }
-        | LogicalPlan::Sort { input, .. }
-        | LogicalPlan::Limit { input, .. } => contains_set_operation(input),
-    }
-}
-
-/// プランに派生テーブルのサブクエリが含まれるかどうかを返す。
-fn contains_subquery(plan: &LogicalPlan) -> bool {
-    match plan {
-        LogicalPlan::Subquery { .. } => true,
-        LogicalPlan::Scan { .. } => false,
-        LogicalPlan::Join { left, right, .. } | LogicalPlan::SetOperation { left, right, .. } => {
-            contains_subquery(left) || contains_subquery(right)
-        }
-        LogicalPlan::Filter { input, .. }
-        | LogicalPlan::Aggregate { input, .. }
-        | LogicalPlan::Having { input, .. }
-        | LogicalPlan::Project { input, .. }
-        | LogicalPlan::Distinct { input }
-        | LogicalPlan::Sort { input, .. }
-        | LogicalPlan::Limit { input, .. } => contains_subquery(input),
-        LogicalPlan::Window { input, .. } => contains_subquery(input),
-    }
-}
-
-/// プランにウィンドウ関数が含まれるかどうかを返す。
-fn contains_window(plan: &LogicalPlan) -> bool {
-    match plan {
-        LogicalPlan::Window { .. } => true,
-        LogicalPlan::Scan { .. } => false,
-        LogicalPlan::Join { left, right, .. } | LogicalPlan::SetOperation { left, right, .. } => {
-            contains_window(left) || contains_window(right)
-        }
-        LogicalPlan::Filter { input, .. }
-        | LogicalPlan::Aggregate { input, .. }
-        | LogicalPlan::Having { input, .. }
-        | LogicalPlan::Project { input, .. }
-        | LogicalPlan::Distinct { input }
-        | LogicalPlan::Sort { input, .. }
-        | LogicalPlan::Limit { input, .. }
-        | LogicalPlan::Subquery { input } => contains_window(input),
-    }
-}
-
-/// スキャンのカラムと、式のカラムの位置を詰め直す。
-fn rewrite_plan(plan: &LogicalPlan, new_columns: &[usize], remap: &[usize]) -> LogicalPlan {
-    match plan {
-        LogicalPlan::Scan { table, .. } => LogicalPlan::Scan {
-            table: table.clone(),
-            columns: new_columns.to_vec(),
-        },
-        LogicalPlan::Filter { input, predicate } => LogicalPlan::Filter {
-            input: alloc::boxed::Box::new(rewrite_plan(input, new_columns, remap)),
-            predicate: if contains_aggregate(input) {
-                predicate.clone()
-            } else {
-                rewrite_expr(predicate, remap)
-            },
-        },
-        LogicalPlan::Aggregate {
-            input,
-            group_by,
-            aggregates,
-        } => LogicalPlan::Aggregate {
-            input: alloc::boxed::Box::new(rewrite_plan(input, new_columns, remap)),
-            group_by: group_by
-                .iter()
-                .map(|expr| rewrite_expr(expr, remap))
-                .collect(),
-            aggregates: aggregates
-                .iter()
-                .map(|aggregate| crate::plan::AggregateCall {
-                    function: aggregate.function,
-                    argument: aggregate
-                        .argument
-                        .as_ref()
-                        .map(|argument| rewrite_expr(argument, remap)),
-                    data_type: aggregate.data_type,
-                })
-                .collect(),
-        },
-        LogicalPlan::Having { input, predicate } => LogicalPlan::Having {
-            input: alloc::boxed::Box::new(rewrite_plan(input, new_columns, remap)),
-            predicate: predicate.clone(),
-        },
-        LogicalPlan::Project {
-            input,
-            expressions,
-            visible,
-        } => LogicalPlan::Project {
-            input: alloc::boxed::Box::new(rewrite_plan(input, new_columns, remap)),
-            expressions: if contains_aggregate(input) {
-                expressions.clone()
-            } else {
-                expressions
-                    .iter()
-                    .map(|expr| rewrite_expr(expr, remap))
-                    .collect()
-            },
-            visible: *visible,
-        },
-        LogicalPlan::Distinct { input } => LogicalPlan::Distinct {
-            input: alloc::boxed::Box::new(rewrite_plan(input, new_columns, remap)),
-        },
-        LogicalPlan::Sort { input, keys } => LogicalPlan::Sort {
-            input: alloc::boxed::Box::new(rewrite_plan(input, new_columns, remap)),
-            keys: keys.clone(),
-        },
-        LogicalPlan::Limit {
-            input,
-            limit,
-            offset,
-        } => LogicalPlan::Limit {
-            input: alloc::boxed::Box::new(rewrite_plan(input, new_columns, remap)),
-            limit: *limit,
-            offset: *offset,
-        },
-        LogicalPlan::Join {
-            left,
-            right,
-            join_type,
-            condition,
-        } => LogicalPlan::Join {
-            left: alloc::boxed::Box::new(rewrite_plan(left, new_columns, remap)),
-            right: alloc::boxed::Box::new(rewrite_plan(right, new_columns, remap)),
-            join_type: *join_type,
-            condition: condition.clone(),
-        },
-        LogicalPlan::SetOperation {
-            left,
-            right,
-            operator,
-            all,
-        } => LogicalPlan::SetOperation {
-            left: alloc::boxed::Box::new(rewrite_plan(left, new_columns, remap)),
-            right: alloc::boxed::Box::new(rewrite_plan(right, new_columns, remap)),
-            operator: *operator,
-            all: *all,
-        },
-        LogicalPlan::Subquery { input } => LogicalPlan::Subquery {
-            input: alloc::boxed::Box::new(rewrite_plan(input, new_columns, remap)),
-        },
-        LogicalPlan::Window { input, windows } => LogicalPlan::Window {
-            input: alloc::boxed::Box::new(rewrite_plan(input, new_columns, remap)),
-            windows: windows.clone(),
-        },
-    }
-}
-
-/// 式のカラムの位置を詰め直す。
-fn rewrite_expr(expr: &BoundExpr, remap: &[usize]) -> BoundExpr {
+/// 式のカラム位置を、指定した関数で写す。
+///
+/// サブクエリのプランは複製するだけで、最適化はしない。
+fn map_expr_columns<F: Fn(usize) -> usize>(expr: &BoundExpr, map: &F) -> BoundExpr {
     match expr {
         BoundExpr::Column { index, data_type } => BoundExpr::Column {
-            index: remap[*index],
+            index: map(*index),
             data_type: *data_type,
         },
         BoundExpr::Literal { value } => BoundExpr::Literal {
             value: value.clone(),
         },
         BoundExpr::Cast { expr, to } => BoundExpr::Cast {
-            expr: alloc::boxed::Box::new(rewrite_expr(expr, remap)),
+            expr: Box::new(map_expr_columns(expr, map)),
             to: *to,
         },
         BoundExpr::Binary {
@@ -385,17 +776,17 @@ fn rewrite_expr(expr: &BoundExpr, remap: &[usize]) -> BoundExpr {
             result,
         } => BoundExpr::Binary {
             op: *op,
-            left: alloc::boxed::Box::new(rewrite_expr(left, remap)),
-            right: alloc::boxed::Box::new(rewrite_expr(right, remap)),
+            left: Box::new(map_expr_columns(left, map)),
+            right: Box::new(map_expr_columns(right, map)),
             result: *result,
         },
         BoundExpr::Unary { op, expr, result } => BoundExpr::Unary {
             op: *op,
-            expr: alloc::boxed::Box::new(rewrite_expr(expr, remap)),
+            expr: Box::new(map_expr_columns(expr, map)),
             result: *result,
         },
         BoundExpr::IsNull { expr, negated } => BoundExpr::IsNull {
-            expr: alloc::boxed::Box::new(rewrite_expr(expr, remap)),
+            expr: Box::new(map_expr_columns(expr, map)),
             negated: *negated,
         },
         BoundExpr::InList {
@@ -403,8 +794,11 @@ fn rewrite_expr(expr: &BoundExpr, remap: &[usize]) -> BoundExpr {
             list,
             negated,
         } => BoundExpr::InList {
-            expr: alloc::boxed::Box::new(rewrite_expr(expr, remap)),
-            list: list.iter().map(|item| rewrite_expr(item, remap)).collect(),
+            expr: Box::new(map_expr_columns(expr, map)),
+            list: list
+                .iter()
+                .map(|item| map_expr_columns(item, map))
+                .collect(),
             negated: *negated,
         },
         BoundExpr::Between {
@@ -413,9 +807,9 @@ fn rewrite_expr(expr: &BoundExpr, remap: &[usize]) -> BoundExpr {
             high,
             negated,
         } => BoundExpr::Between {
-            expr: alloc::boxed::Box::new(rewrite_expr(expr, remap)),
-            low: alloc::boxed::Box::new(rewrite_expr(low, remap)),
-            high: alloc::boxed::Box::new(rewrite_expr(high, remap)),
+            expr: Box::new(map_expr_columns(expr, map)),
+            low: Box::new(map_expr_columns(low, map)),
+            high: Box::new(map_expr_columns(high, map)),
             negated: *negated,
         },
         BoundExpr::Aggregate {
@@ -428,7 +822,7 @@ fn rewrite_expr(expr: &BoundExpr, remap: &[usize]) -> BoundExpr {
             function: *function,
             argument: argument
                 .as_ref()
-                .map(|argument| alloc::boxed::Box::new(rewrite_expr(argument, remap))),
+                .map(|argument| Box::new(map_expr_columns(argument, map))),
             data_type: *data_type,
         },
         BoundExpr::Subquery {
@@ -446,7 +840,7 @@ fn rewrite_expr(expr: &BoundExpr, remap: &[usize]) -> BoundExpr {
             negated,
             span,
         } => BoundExpr::InSubquery {
-            expr: alloc::boxed::Box::new(rewrite_expr(expr, remap)),
+            expr: Box::new(map_expr_columns(expr, map)),
             plan: plan.clone(),
             negated: *negated,
             span: *span,
@@ -459,6 +853,183 @@ fn rewrite_expr(expr: &BoundExpr, remap: &[usize]) -> BoundExpr {
             index: *index,
             data_type: *data_type,
         },
+    }
+}
+
+/// カラム位置を対応表で写す。
+fn rewrite_columns(expr: &BoundExpr, remap: &[usize]) -> BoundExpr {
+    map_expr_columns(expr, &|index| remap[index])
+}
+
+/// 右側の式のカラム位置を、結合前の右側の位置に戻す。
+fn shift_columns(expr: &BoundExpr, offset: usize) -> BoundExpr {
+    map_expr_columns(expr, &|index| index - offset)
+}
+
+/// スキャンの射影から、テーブルの射影への対応表を作る。
+fn projection_remap(scan_columns: &[usize], union_columns: &[usize]) -> Vec<usize> {
+    scan_columns
+        .iter()
+        .map(|column| {
+            union_columns
+                .iter()
+                .position(|candidate| candidate == column)
+                .expect("scan column must be in the table projection")
+        })
+        .collect()
+}
+
+/// 式を AND や OR で結合する。
+fn combine_binary(predicates: Vec<BoundExpr>, op: BinaryOp) -> Option<BoundExpr> {
+    let mut iter = predicates.into_iter();
+    let mut result = iter.next()?;
+    for predicate in iter {
+        result = BoundExpr::Binary {
+            op,
+            left: Box::new(result),
+            right: Box::new(predicate),
+            result: Type::Boolean,
+        };
+    }
+    Some(result)
+}
+
+/// 結合の条件を、左側だけの条件と右側だけの条件に分ける。
+fn split_join_predicate(
+    predicate: &BoundExpr,
+    left_width: usize,
+) -> (Option<BoundExpr>, Option<BoundExpr>) {
+    let mut conjuncts = Vec::new();
+    split_conjuncts(predicate, &mut conjuncts);
+    let mut left_predicates = Vec::new();
+    let mut right_predicates = Vec::new();
+    for conjunct in conjuncts {
+        match predicate_side(conjunct, left_width) {
+            Some(PredicateSide::Left) => left_predicates.push(conjunct.clone()),
+            Some(PredicateSide::Right) => {
+                right_predicates.push(shift_columns(conjunct, left_width));
+            }
+            None => {}
+        }
+    }
+    (
+        combine_binary(left_predicates, BinaryOp::And),
+        combine_binary(right_predicates, BinaryOp::And),
+    )
+}
+
+/// 結合の上のフィルタ条件を、左側だけ、右側だけ、それ以外に分ける。
+fn split_join_filter(
+    predicate: &BoundExpr,
+    left_width: usize,
+) -> (Option<BoundExpr>, Option<BoundExpr>, Option<BoundExpr>) {
+    let mut conjuncts = Vec::new();
+    split_conjuncts(predicate, &mut conjuncts);
+    let mut left_predicates = Vec::new();
+    let mut right_predicates = Vec::new();
+    let mut remaining_predicates = Vec::new();
+    for conjunct in conjuncts {
+        match predicate_side(conjunct, left_width) {
+            Some(PredicateSide::Left) => left_predicates.push(conjunct.clone()),
+            Some(PredicateSide::Right) => {
+                right_predicates.push(shift_columns(conjunct, left_width));
+            }
+            None => remaining_predicates.push(conjunct.clone()),
+        }
+    }
+    (
+        combine_binary(left_predicates, BinaryOp::And),
+        combine_binary(right_predicates, BinaryOp::And),
+        combine_binary(remaining_predicates, BinaryOp::And),
+    )
+}
+
+/// 条件がある場合だけ、入力の上にフィルタを被せる。
+fn wrap_filter(input: &LogicalPlan, predicate: Option<BoundExpr>) -> LogicalPlan {
+    match predicate {
+        Some(predicate) => LogicalPlan::Filter {
+            input: Box::new(input.clone()),
+            predicate,
+        },
+        None => input.clone(),
+    }
+}
+
+/// AND の連鎖を、条件ごとに分ける。
+fn split_conjuncts<'a>(expr: &'a BoundExpr, out: &mut Vec<&'a BoundExpr>) {
+    if let BoundExpr::Binary {
+        op: BinaryOp::And,
+        left,
+        right,
+        ..
+    } = expr
+    {
+        split_conjuncts(left, out);
+        split_conjuncts(right, out);
+    } else {
+        out.push(expr);
+    }
+}
+
+/// 条件が参照するのが左側だけか、右側だけかを返す。
+fn predicate_side(expr: &BoundExpr, left_width: usize) -> Option<PredicateSide> {
+    let mut seen_left = false;
+    let mut seen_right = false;
+    collect_expr_side(expr, left_width, &mut seen_left, &mut seen_right);
+    match (seen_left, seen_right) {
+        (true, false) => Some(PredicateSide::Left),
+        (false, true) => Some(PredicateSide::Right),
+        _ => None,
+    }
+}
+
+/// 条件が参照するカラムを、左右に分けて記録する。
+fn collect_expr_side(
+    expr: &BoundExpr,
+    left_width: usize,
+    seen_left: &mut bool,
+    seen_right: &mut bool,
+) {
+    match expr {
+        BoundExpr::Column { index, .. } => {
+            if *index < left_width {
+                *seen_left = true;
+            } else {
+                *seen_right = true;
+            }
+        }
+        BoundExpr::Literal { .. } | BoundExpr::Window { .. } => {}
+        BoundExpr::Cast { expr, .. }
+        | BoundExpr::Unary { expr, .. }
+        | BoundExpr::IsNull { expr, .. } => {
+            collect_expr_side(expr, left_width, seen_left, seen_right);
+        }
+        BoundExpr::Binary { left, right, .. } => {
+            collect_expr_side(left, left_width, seen_left, seen_right);
+            collect_expr_side(right, left_width, seen_left, seen_right);
+        }
+        BoundExpr::InList { expr, list, .. } => {
+            collect_expr_side(expr, left_width, seen_left, seen_right);
+            for item in list {
+                collect_expr_side(item, left_width, seen_left, seen_right);
+            }
+        }
+        BoundExpr::Between {
+            expr, low, high, ..
+        } => {
+            collect_expr_side(expr, left_width, seen_left, seen_right);
+            collect_expr_side(low, left_width, seen_left, seen_right);
+            collect_expr_side(high, left_width, seen_left, seen_right);
+        }
+        BoundExpr::Aggregate { argument, .. } => {
+            if let Some(argument) = argument {
+                collect_expr_side(argument, left_width, seen_left, seen_right);
+            }
+        }
+        BoundExpr::Subquery { .. } | BoundExpr::Exists { .. } => {}
+        BoundExpr::InSubquery { expr, .. } => {
+            collect_expr_side(expr, left_width, seen_left, seen_right);
+        }
     }
 }
 

@@ -10,9 +10,9 @@ use std::string::{String, ToString};
 use std::vec::Vec;
 
 use ake_sql::ast::{AggregateArgument, Expr, SelectExpr, SelectStatement, Statement, TableFactor};
-use ake_sql::executor::{QueryInput, execute, execute_with_tables};
+use ake_sql::executor::{QueryInput, execute_with_tables};
 use ake_sql::parser::parse;
-use ake_sql::plan::{LogicalPlan, QueryPlan, collect_subquery_plans};
+use ake_sql::plan::QueryPlan;
 use ake_sql::types::Type;
 use ake_sql::value::Value;
 use ake_sql_iceberg::{
@@ -635,9 +635,15 @@ impl SqlQuery {
             .scanner
             .take()
             .ok_or_else(|| JsError::new("query has already been executed"))?;
+        let table = scanner.table_name().to_string();
+        let projection = scanner.projection().to_vec();
         let plan = scanner.plan().clone();
         let batches = scanner.finish().map_err(js_error)?;
-        let result = execute(&plan, batches).map_err(js_error)?;
+        let result = execute_with_tables(
+            &plan,
+            QueryInput::single_with_projection(table, batches, projection),
+        )
+        .map_err(js_error)?;
         SqlResult::new(result)
     }
 }
@@ -652,10 +658,18 @@ struct TableInput {
     delete_files: Vec<DeleteFile>,
 }
 
+/// 複数テーブルのクエリを組み立てた結果。
+struct MultiTableRequest {
+    /// 最適化済みのプラン。
+    plan: QueryPlan,
+    /// テーブルごとのスキャナ。
+    scanners: BTreeMap<String, TableScanner>,
+    /// テーブルごとの射影。
+    projections: BTreeMap<String, Vec<usize>>,
+}
+
 /// 複数テーブルのクエリを組み立てる。
-fn parse_multi_request(
-    input: JsonValue<'_, '_>,
-) -> Result<(QueryPlan, BTreeMap<String, TableScanner>), String> {
+fn parse_multi_request(input: JsonValue<'_, '_>) -> Result<MultiTableRequest, String> {
     let sql: String = get(input, "sql")?;
     let limits = parse_limits(member(input, "limits")?)?;
     let mut tables = Vec::new();
@@ -675,23 +689,34 @@ fn parse_multi_request(
         .map(|table| table.schema.table_schema())
         .collect();
     let plan = ake_sql::binder::bind_catalog(&catalog, &statement).map_err(text_error)?;
-    let plan = ake_sql::optimize::optimize(&plan);
-    let projections = scan_projections(&plan.plan)?;
+    let optimized = ake_sql::optimize::optimize_plan(&plan);
+    let projections = optimized.table_projections;
+    let predicates = optimized.table_predicates;
+    let plan = optimized.plan;
     let mut scanners = BTreeMap::new();
     for table in tables {
         let name = table.schema.table_name.clone();
-        let (projected, data_files, delete_files) = match projections.get(&name) {
-            Some(projected) => (projected.clone(), table.data_files, table.delete_files),
+        let (projected, data_files, delete_files, predicate) = match projections.get(&name) {
+            Some(projected) => (
+                projected.clone(),
+                table.data_files,
+                table.delete_files,
+                predicates
+                    .get(&name)
+                    .and_then(|predicate| predicate.as_ref())
+                    .cloned(),
+            ),
             None => (
                 (0..table.schema.columns.len()).collect(),
                 Vec::new(),
                 Vec::new(),
+                None,
             ),
         };
         let scanner = TableScanner::new(
             &table.schema,
             projected,
-            None,
+            predicate.as_ref(),
             data_files,
             delete_files,
             limits,
@@ -699,56 +724,11 @@ fn parse_multi_request(
         .map_err(text_error)?;
         scanners.insert(name, scanner);
     }
-    Ok((plan, scanners))
-}
-
-/// プランに含まれるテーブルごとのスキャンの射影を返す。
-fn scan_projections(plan: &LogicalPlan) -> Result<BTreeMap<String, Vec<usize>>, String> {
-    let mut projections = BTreeMap::new();
-    collect_scan_projections(plan, &mut projections)?;
-    let mut subqueries = Vec::new();
-    collect_subquery_plans(plan, &mut subqueries);
-    for subquery in subqueries {
-        collect_scan_projections(&subquery.plan, &mut projections)?;
-    }
-    Ok(projections)
-}
-
-fn collect_scan_projections(
-    plan: &LogicalPlan,
-    projections: &mut BTreeMap<String, Vec<usize>>,
-) -> Result<(), String> {
-    match plan {
-        LogicalPlan::Scan { table, columns } => {
-            if let Some(existing) = projections.get(table) {
-                if existing != columns {
-                    return Err(format!(
-                        "table is scanned with different projections: table={table}"
-                    ));
-                }
-            } else {
-                projections.insert(table.clone(), columns.clone());
-            }
-            Ok(())
-        }
-        LogicalPlan::Join { left, right, .. } => {
-            collect_scan_projections(left, projections)?;
-            collect_scan_projections(right, projections)
-        }
-        LogicalPlan::SetOperation { left, right, .. } => {
-            collect_scan_projections(left, projections)?;
-            collect_scan_projections(right, projections)
-        }
-        LogicalPlan::Subquery { input } => collect_scan_projections(input, projections),
-        LogicalPlan::Window { input, .. } => collect_scan_projections(input, projections),
-        LogicalPlan::Filter { input, .. }
-        | LogicalPlan::Aggregate { input, .. }
-        | LogicalPlan::Having { input, .. }
-        | LogicalPlan::Project { input, .. }
-        | LogicalPlan::Distinct { input }
-        | LogicalPlan::Sort { input, .. }
-        | LogicalPlan::Limit { input, .. } => collect_scan_projections(input, projections),
-    }
+    Ok(MultiTableRequest {
+        plan,
+        scanners,
+        projections,
+    })
 }
 
 /// 複数のテーブルを読むクエリ。
@@ -758,6 +738,8 @@ pub struct MultiTableQuery {
     plan: QueryPlan,
     /// テーブルごとのスキャナ。
     scanners: BTreeMap<String, TableScanner>,
+    /// テーブルごとの射影。
+    projections: BTreeMap<String, Vec<usize>>,
 }
 
 #[wasm_bindgen]
@@ -766,8 +748,12 @@ impl MultiTableQuery {
     #[wasm_bindgen(constructor)]
     pub fn new(request: &str) -> Result<MultiTableQuery, JsError> {
         let json = RawJson::parse(request).map_err(js_error)?;
-        let (plan, scanners) = parse_multi_request(json.value()).map_err(js_error)?;
-        Ok(MultiTableQuery { plan, scanners })
+        let request = parse_multi_request(json.value()).map_err(js_error)?;
+        Ok(MultiTableQuery {
+            plan: request.plan,
+            scanners: request.scanners,
+            projections: request.projections,
+        })
     }
 
     /// 読み取る対象のデータファイルの相対パスを返す。
@@ -816,12 +802,17 @@ impl MultiTableQuery {
             return Err(JsError::new("query has already been executed"));
         }
         let scanners = std::mem::take(&mut self.scanners);
+        let projections = std::mem::take(&mut self.projections);
         let mut tables = BTreeMap::new();
         for (table, scanner) in scanners {
             let batches = scanner.finish().map_err(js_error)?;
             tables.insert(table, batches);
         }
-        let result = execute_with_tables(&self.plan, QueryInput::new(tables)).map_err(js_error)?;
+        let result = execute_with_tables(
+            &self.plan,
+            QueryInput::with_projections(tables, projections),
+        )
+        .map_err(js_error)?;
         SqlResult::new(result)
     }
 }

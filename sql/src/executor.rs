@@ -52,19 +52,55 @@ pub struct QueryResult {
 pub struct QueryInput {
     /// テーブル名からバッチへの対応。
     pub tables: BTreeMap<String, Vec<Batch>>,
+    /// テーブル名から、バッチのカラムの順序への対応。
+    ///
+    /// バッチのカラムは、ここに並べたテーブルのカラム位置の順に並ぶ。空の場合は、
+    /// バッチがスキャンのカラムにそのまま対応しているものとして扱う。
+    pub projections: BTreeMap<String, Vec<usize>>,
 }
 
 impl QueryInput {
     /// テーブルごとのバッチから作る。
     pub fn new(tables: BTreeMap<String, Vec<Batch>>) -> Self {
-        Self { tables }
+        Self {
+            tables,
+            projections: BTreeMap::new(),
+        }
+    }
+
+    /// テーブルごとのバッチと射影から作る。
+    pub fn with_projections(
+        tables: BTreeMap<String, Vec<Batch>>,
+        projections: BTreeMap<String, Vec<usize>>,
+    ) -> Self {
+        Self {
+            tables,
+            projections,
+        }
     }
 
     /// 1 つのテーブルのバッチから作る。
     pub fn single(table: impl Into<String>, batches: Vec<Batch>) -> Self {
         let mut tables = BTreeMap::new();
         tables.insert(table.into(), batches);
-        Self { tables }
+        Self::new(tables)
+    }
+
+    /// 1 つのテーブルのバッチと射影から作る。
+    pub fn single_with_projection(
+        table: impl Into<String>,
+        batches: Vec<Batch>,
+        projection: Vec<usize>,
+    ) -> Self {
+        let table = table.into();
+        let mut tables = BTreeMap::new();
+        tables.insert(table.clone(), batches);
+        let mut projections = BTreeMap::new();
+        projections.insert(table, projection);
+        Self {
+            tables,
+            projections,
+        }
     }
 }
 
@@ -112,6 +148,47 @@ pub fn execute_with_tables(plan: &QueryPlan, input: QueryInput) -> Result<QueryR
         });
     }
     Ok(QueryResult { row_count, columns })
+}
+
+/// テーブルの射影から、スキャンが読むカラムを選ぶ。
+fn select_scan_columns(
+    batch: Batch,
+    requested: &[usize],
+    union_columns: &[usize],
+) -> Result<Batch, ExecError> {
+    let Batch { columns, num_rows } = batch;
+    let mut slots: Vec<Option<Column>> = columns.into_iter().map(Some).collect();
+    let mut selected = Vec::with_capacity(requested.len());
+    for table_column in requested {
+        let Some(union_index) = union_columns
+            .iter()
+            .position(|candidate| candidate == table_column)
+        else {
+            return Err(ExecError::new(
+                ExecErrorKind::InvalidPlan,
+                format!(
+                    "scan column is missing from the table projection: table_column={table_column}"
+                ),
+            ));
+        };
+        let Some(slot) = slots.get_mut(union_index) else {
+            return Err(ExecError::new(
+                ExecErrorKind::InvalidPlan,
+                format!(
+                    "table projection index is out of range: index={union_index}, columns={}",
+                    union_columns.len()
+                ),
+            ));
+        };
+        let Some(column) = slot.take() else {
+            return Err(ExecError::new(
+                ExecErrorKind::InvalidPlan,
+                format!("scan column is requested more than once: table_column={table_column}"),
+            ));
+        };
+        selected.push(column);
+    }
+    Batch::new(selected, num_rows)
 }
 
 /// 実行中のテーブル入力の状態。
@@ -238,22 +315,27 @@ fn collect_scan_counts(plan: &LogicalPlan, counts: &mut BTreeMap<String, usize>)
 /// 論理プランを評価する。
 fn eval_plan(plan: &LogicalPlan, context: &mut ExecContext) -> Result<Batch, ExecError> {
     match plan {
-        LogicalPlan::Scan { table, columns } => {
+        LogicalPlan::Scan { table, columns, .. } => {
             let batches = context.take_batches(table)?;
             let batch = Batch::concat(batches)?;
             // スキャンの入力は、プランの `columns` が指すカラムだけを、その順に
-            // 並べたバッチである。スキャン層が射影を済ませて渡す。
-            if batch.columns.len() != columns.len() {
-                return Err(ExecError::new(
-                    ExecErrorKind::InvalidPlan,
-                    format!(
-                        "scan column count mismatch: expected={}, actual={}",
-                        columns.len(),
-                        batch.columns.len()
-                    ),
-                ));
+            // 並べたバッチである。スキャン層が射影を済ませて渡す。複数のスキャンが
+            // 同じテーブルを異なる射影で読む場合は、テーブルの射影から選ぶ。
+            if let Some(union_columns) = context.input.projections.get(table) {
+                select_scan_columns(batch, columns, union_columns)
+            } else {
+                if batch.columns.len() != columns.len() {
+                    return Err(ExecError::new(
+                        ExecErrorKind::InvalidPlan,
+                        format!(
+                            "scan column count mismatch: expected={}, actual={}",
+                            columns.len(),
+                            batch.columns.len()
+                        ),
+                    ));
+                }
+                Ok(batch)
             }
-            Ok(batch)
         }
         LogicalPlan::Join {
             left,
@@ -358,7 +440,17 @@ fn join_batches(
     if let Some(condition) = condition
         && let Some((left_expr, right_expr)) = hash_join_condition(condition, left.columns.len())
     {
-        fill_hash_join(left, right, &left_expr, &right_expr, &mut state, context)?;
+        // 小さい側をハッシュテーブルの build 側にして、メモリ使用量を抑える
+        let build_left = left.num_rows < right.num_rows;
+        fill_hash_join(
+            left,
+            right,
+            &left_expr,
+            &right_expr,
+            build_left,
+            &mut state,
+            context,
+        )?;
         return finish_join(state, left, right, join_type);
     }
     fill_nested_loop_join(left, right, condition, &mut state, context)?;
@@ -564,6 +656,7 @@ fn fill_hash_join(
     right: &Batch,
     left_expr: &BoundExpr,
     right_expr: &BoundExpr,
+    build_left: bool,
     state: &mut JoinState,
     context: &mut ExecContext,
 ) -> Result<(), ExecError> {
@@ -573,31 +666,41 @@ fn fill_hash_join(
         matched_right,
         row_count,
     } = state;
+    let (build_batch, build_expr, probe_batch, probe_expr) = if build_left {
+        (left, left_expr, right, right_expr)
+    } else {
+        (right, right_expr, left, left_expr)
+    };
     let mut map: HashMap<ValueKey, Vec<usize>> = HashMap::new();
-    for right_index in 0..right.num_rows {
-        let row = right.row(right_index)?;
-        let key = eval_expr(right_expr, &row, context)?;
+    for build_index in 0..build_batch.num_rows {
+        let row = build_batch.row(build_index)?;
+        let key = eval_expr(build_expr, &row, context)?;
         if key.is_null() {
             continue;
         }
         map.entry(ValueKey(vec![key]))
             .or_default()
-            .push(right_index);
+            .push(build_index);
     }
-    for (left_index, left_matched) in matched_left.iter_mut().enumerate() {
-        let left_row = left.row(left_index)?;
-        let key = eval_expr(left_expr, &left_row, context)?;
+    for probe_index in 0..probe_batch.num_rows {
+        let probe_row = probe_batch.row(probe_index)?;
+        let key = eval_expr(probe_expr, &probe_row, context)?;
         if key.is_null() {
             continue;
         }
-        let Some(right_indices) = map.get(&ValueKey(vec![key])) else {
+        let Some(build_indices) = map.get(&ValueKey(vec![key])) else {
             continue;
         };
-        for &right_index in right_indices {
-            let right_row = right.row(right_index)?;
-            *left_matched = true;
+        for &build_index in build_indices {
+            let build_row = build_batch.row(build_index)?;
+            let (left_index, right_index, left_row, right_row) = if build_left {
+                (build_index, probe_index, &build_row, &probe_row)
+            } else {
+                (probe_index, build_index, &probe_row, &build_row)
+            };
+            matched_left[left_index] = true;
             matched_right[right_index] = true;
-            push_joined_row(columns, &left_row, &right_row);
+            push_joined_row(columns, left_row, right_row);
             *row_count += 1;
         }
     }
@@ -714,7 +817,7 @@ fn filter_batch(
     predicate: &BoundExpr,
     context: &mut ExecContext,
 ) -> Result<Batch, ExecError> {
-    let mut kept = Vec::new();
+    let mut kept = Vec::with_capacity(batch.num_rows);
     for index in 0..batch.num_rows {
         let row = batch.row(index)?;
         match eval_expr(predicate, &row, context)? {
@@ -737,7 +840,10 @@ fn project_batch(
     expressions: &[BoundExpr],
     context: &mut ExecContext,
 ) -> Result<Batch, ExecError> {
-    let mut values: Vec<Vec<Value>> = expressions.iter().map(|_| Vec::new()).collect();
+    let mut values: Vec<Vec<Value>> = expressions
+        .iter()
+        .map(|_| Vec::with_capacity(batch.num_rows))
+        .collect();
     for index in 0..batch.num_rows {
         let row = batch.row(index)?;
         for (column_index, expression) in expressions.iter().enumerate() {
@@ -989,7 +1095,7 @@ fn compute_window_partition(
 /// 重複する行を除く。
 fn distinct_batch(batch: &Batch) -> Result<Batch, ExecError> {
     let mut seen = HashSet::new();
-    let mut kept = Vec::new();
+    let mut kept = Vec::with_capacity(batch.num_rows);
     for index in 0..batch.num_rows {
         let row = batch.row(index)?;
         if seen.insert(ValueKey(row)) {

@@ -10,8 +10,8 @@ use ake::parquet::column::Values;
 use ake::parquet::reader::{ParquetReader, ReadLimits};
 use ake::parquet::schema::DataType;
 use ake_sql::batch::{Batch, Column};
-use ake_sql::optimize::optimize;
-use ake_sql::plan::{BoundExpr, LogicalPlan, QueryPlan};
+use ake_sql::optimize::optimize_plan;
+use ake_sql::plan::{BoundExpr, QueryPlan};
 use ake_sql::types::Type;
 use ake_sql::value::Value;
 
@@ -61,6 +61,10 @@ pub struct Scanner {
     plan: QueryPlan,
     /// テーブルのスキャン。
     table: TableScanner,
+    /// テーブル名。
+    table_name: String,
+    /// テーブルの射影。バッチのカラムはこの順に並ぶ。
+    projection: Vec<usize>,
 }
 
 impl TableScanner {
@@ -467,24 +471,51 @@ impl Scanner {
         delete_files: Vec<DeleteFile>,
         limits: ScanLimits,
     ) -> Result<Self, ScanError> {
-        let plan = optimize(plan);
-        let projected = scan_columns(&plan.plan)
-            .ok_or_else(|| ScanError::new(ScanErrorKind::Plan, "the plan has no scan node"))?
-            .to_vec();
+        let optimized = optimize_plan(plan);
+        let table_name = schema.table_name.clone();
+        let projection = optimized
+            .table_projections
+            .get(&table_name)
+            .cloned()
+            .ok_or_else(|| {
+                ScanError::new(
+                    ScanErrorKind::Plan,
+                    format!("the plan has no scan node: table={table_name}"),
+                )
+            })?;
+        let predicate = optimized
+            .table_predicates
+            .get(&table_name)
+            .and_then(|predicate| predicate.as_ref());
         let table = TableScanner::new(
             schema,
-            projected,
-            scan_predicate(&plan.plan),
+            projection.clone(),
+            predicate,
             data_files,
             delete_files,
             limits,
         )?;
-        Ok(Self { plan, table })
+        Ok(Self {
+            plan: optimized.plan,
+            table,
+            table_name,
+            projection,
+        })
     }
 
     /// 最適化済みのプランを返す。
     pub fn plan(&self) -> &QueryPlan {
         &self.plan
+    }
+
+    /// テーブル名を返す。
+    pub fn table_name(&self) -> &str {
+        &self.table_name
+    }
+
+    /// テーブルの射影を返す。バッチのカラムはこの順に並ぶ。
+    pub fn projection(&self) -> &[usize] {
+        &self.projection
     }
 
     /// 読み取る対象のデータファイルの相対パスを返す。
@@ -510,52 +541,6 @@ impl Scanner {
     /// スキャンしたバッチを返す。
     pub fn finish(self) -> Result<Vec<Batch>, ScanError> {
         self.table.finish()
-    }
-}
-
-/// プランに含まれるスキャンのカラムを返す。
-fn scan_columns(plan: &LogicalPlan) -> Option<&[usize]> {
-    match plan {
-        LogicalPlan::Scan { columns, .. } => Some(columns),
-        LogicalPlan::Filter { input, .. }
-        | LogicalPlan::Aggregate { input, .. }
-        | LogicalPlan::Having { input, .. }
-        | LogicalPlan::Project { input, .. }
-        | LogicalPlan::Distinct { input }
-        | LogicalPlan::Sort { input, .. }
-        | LogicalPlan::Limit { input, .. } => scan_columns(input),
-        LogicalPlan::Join { .. } => None,
-        LogicalPlan::SetOperation { left, right, .. } => {
-            match (scan_columns(left), scan_columns(right)) {
-                (Some(left), Some(right)) if left == right => Some(left),
-                _ => None,
-            }
-        }
-        LogicalPlan::Subquery { .. } => None,
-        LogicalPlan::Window { input, .. } => scan_columns(input),
-    }
-}
-
-/// スキャンの直上にあるフィルタの条件を返す。
-fn scan_predicate(plan: &LogicalPlan) -> Option<&BoundExpr> {
-    match plan {
-        LogicalPlan::Filter { input, predicate } => {
-            if matches!(**input, LogicalPlan::Scan { .. }) {
-                Some(predicate)
-            } else {
-                scan_predicate(input)
-            }
-        }
-        LogicalPlan::Aggregate { input, .. }
-        | LogicalPlan::Having { input, .. }
-        | LogicalPlan::Project { input, .. }
-        | LogicalPlan::Distinct { input }
-        | LogicalPlan::Sort { input, .. }
-        | LogicalPlan::Limit { input, .. } => scan_predicate(input),
-        LogicalPlan::Scan { .. } => None,
-        LogicalPlan::Join { .. } | LogicalPlan::SetOperation { .. } => None,
-        LogicalPlan::Subquery { .. } => None,
-        LogicalPlan::Window { input, .. } => scan_predicate(input),
     }
 }
 

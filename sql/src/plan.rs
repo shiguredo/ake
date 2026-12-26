@@ -217,6 +217,10 @@ pub enum LogicalPlan {
         table: String,
         /// 読むカラムの位置。
         columns: Vec<usize>,
+        /// ファイルの枝刈りに使う条件。スキャンの出力カラムを参照する。
+        ///
+        /// 実行時には使わない。スキャン層が統計情報から読むファイルを絞るときに使う。
+        predicate: Option<BoundExpr>,
     },
     /// 2 つの入力を結合する。
     Join {

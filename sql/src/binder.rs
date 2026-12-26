@@ -811,6 +811,7 @@ impl<'a> Binder<'a> {
         let plan = LogicalPlan::Scan {
             table: schema.name.clone(),
             columns: (0..schema.columns.len()).collect(),
+            predicate: None,
         };
         Ok((plan, Scope { columns }))
     }

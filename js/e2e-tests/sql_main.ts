@@ -465,6 +465,7 @@ async function basicScenario(): Promise<Readonly<Record<string, unknown>>> {
       "SELECT events.id AS event_id, labels.label AS label FROM {events} FULL JOIN {labels} ON events.id = labels.id ORDER BY events.id NULLS LAST, labels.id",
       "SELECT count(*) AS n FROM {events} CROSS JOIN {labels}",
       "SELECT events.id AS event_id, labels.id AS label_id FROM {events} JOIN {labels} ON events.id < labels.id ORDER BY events.id, labels.id",
+      "SELECT labels.id AS label_id, events.kind AS kind FROM {labels} JOIN {events} ON labels.id = events.id WHERE labels.id < 5 ORDER BY labels.id",
     ];
     const joinQueries = joinTemplates.map((sql) => ({
       ake: sql.replace("{events}", "events").replace("{labels}", "labels"),

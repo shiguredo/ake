@@ -21,6 +21,7 @@ resolver = "3"
 members = [
   "pbt",
   "sql",
+  "sql-bench",
   "sql-iceberg",
   "sql-wasm",
   "wasm",

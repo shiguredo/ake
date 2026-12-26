@@ -107,7 +107,7 @@ impl Batch {
                 ),
             ));
         }
-        let mut row = Vec::new();
+        let mut row = Vec::with_capacity(self.columns.len());
         for column in &self.columns {
             row.push(column.values[index].clone());
         }
@@ -118,7 +118,7 @@ impl Batch {
     pub fn take_rows(&self, indices: &[usize]) -> Result<Self, ExecError> {
         let mut columns = Vec::new();
         for column in &self.columns {
-            let mut values = Vec::new();
+            let mut values = Vec::with_capacity(indices.len());
             for &index in indices {
                 let Some(value) = column.values.get(index) else {
                     return Err(ExecError::new(
