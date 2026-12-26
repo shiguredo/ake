@@ -140,7 +140,7 @@ pub(crate) fn parse_timestamptz(text: &str) -> Result<i64, TimeError> {
 /// 時刻は 24 時ちょうどでも翌日へ繰り上げず、元の日付を返す。
 pub(crate) fn parse_date(text: &str) -> Result<i32, TimeError> {
     let fields = parse_fields(text.trim())?;
-    i32::try_from(fields.date_days).map_err(|_| TimeError::OutOfRange)
+    date_days_from_i64(fields.date_days)
 }
 
 /// TIME の文字列を、真夜中からのマイクロ秒へ解析する。
@@ -159,7 +159,7 @@ pub(crate) fn parse_time(text: &str) -> Result<i64, TimeError> {
 
 /// 文字列から日時の部品を読む。
 ///
-/// DuckDB 2.0.1 と同じく、年は 1〜6 桁、月と日と時と分と秒は 1〜2 桁を受け付ける。
+/// 年は 1〜7 桁、月と日と時と分と秒は 1〜2 桁を受け付ける。
 /// 秒の小数部は 7 桁目以降を切り捨てる。小数部が空でも 0 として受け付ける。
 fn parse_fields(text: &str) -> Result<DateTimeFields, TimeError> {
     let bytes = text.as_bytes();
@@ -169,7 +169,7 @@ fn parse_fields(text: &str) -> Result<DateTimeFields, TimeError> {
     if negative_year {
         index += 1;
     }
-    let mut year = parse_digits(bytes, &mut index, 6)?;
+    let mut year = parse_digits(bytes, &mut index, 7)?;
     if negative_year {
         year = -year;
     }
@@ -456,12 +456,29 @@ pub(crate) fn date_to_micros(days: i32) -> Result<i64, TimeError> {
 /// 負の値でも床方向へ切り捨てる。
 pub(crate) fn date_from_micros(micros: i64) -> Result<i32, TimeError> {
     let (days, _) = split_micros(micros);
-    i32::try_from(days).map_err(|_| TimeError::OutOfRange)
+    date_days_from_i64(days)
 }
 
 /// TIMESTAMP のマイクロ秒から、1 日の中の時刻を取り出す。
 pub(crate) fn time_from_micros(micros: i64) -> i64 {
     split_micros(micros).1
+}
+
+/// DuckDB が DATE として受け付ける最小の日数。
+const MIN_DATE_DAYS: i64 = -2_147_483_646;
+
+/// DuckDB が DATE として受け付ける最大の日数。
+const MAX_DATE_DAYS: i64 = 2_147_483_646;
+
+/// 1970-01-01 からの日数を DATE の 32 bit 整数へ収める。
+///
+/// DuckDB は DATE を `-2147483646` から `2147483646` までの日数で表し、
+/// `i32` の端の値は日付として受け付けない。
+fn date_days_from_i64(days: i64) -> Result<i32, TimeError> {
+    if !(MIN_DATE_DAYS..=MAX_DATE_DAYS).contains(&days) {
+        return Err(TimeError::OutOfRange);
+    }
+    i32::try_from(days).map_err(|_| TimeError::OutOfRange)
 }
 
 /// 曜日の英語名。日曜を先頭にする。
@@ -1678,29 +1695,31 @@ pub(crate) fn seconds_to_micros(seconds: f64) -> Result<i64, TimeError> {
     round_ties_even(seconds * 1_000_000.0)
 }
 
-/// 日時の成分から 1970-01-01 00:00:00 からのマイクロ秒を作る。
+/// 年、月、日から DATE の 1970-01-01 からの日数を作る。
 ///
-/// DuckDB 2.0.1 の `make_timestamp(year, month, day, hour, minute, seconds)` に
-/// 合わせる。日付はプロレプティック・グレゴリオ暦で検査し、時は 24 時ちょうどだけを
-/// 翌日へ繰り上げ、分は 0〜59、秒は 0〜60、マイクロ秒は 0〜1,000,000 まで許す。
-/// 秒の整数部は切り捨て、小数部は 0.5 を 0 から遠い方へ丸めてマイクロ秒にする。
-pub(crate) fn make_timestamp(
-    year: i64,
-    month: i64,
-    day: i64,
-    hour: i64,
-    minute: i64,
-    seconds: f64,
-) -> Result<i64, TimeError> {
-    // 暦の計算で `i64` があふれないよう、年を先に制限する。TIMESTAMP で表せる年は
-    // この範囲より狭く、最後の `i64` への変換でも範囲外を判定する。
-    if !(-1_000_000..=1_000_000).contains(&year) {
+/// DuckDB 2.0.1 の `make_date(year, month, day)` に合わせ、暦にない日付を拒否する。
+/// DATE は i32 の日数で表すため、表せない日付は OutOfRange になる。
+pub(crate) fn make_date(year: i64, month: i64, day: i64) -> Result<i32, TimeError> {
+    // 暦の計算で `i64` があふれないよう、年を先に制限する。DATE で表せる年は
+    // この範囲より狭く、最後の `i32` への変換でも範囲外を判定する。
+    if !(-6_000_000..=6_000_000).contains(&year) {
         return Err(TimeError::OutOfRange);
     }
     let max_day = days_in_month(year, month).ok_or(TimeError::InvalidDate)?;
     if day < 1 || day > max_day {
         return Err(TimeError::InvalidDate);
     }
+    let days = days_from_civil(year, month, day);
+    date_days_from_i64(days)
+}
+
+/// 時、分、秒から TIME の真夜中からのマイクロ秒を作る。
+///
+/// DuckDB 2.0.1 の `make_time(hour, minute, seconds)` に合わせる。時は 24 時ちょうど
+/// だけを 24:00:00 として受け付け、分は 0〜59、秒は 0〜60、マイクロ秒は
+/// 0〜1,000,000 まで許す。秒の整数部は切り捨て、小数部は 0.5 を 0 から遠い方へ
+/// 丸めてマイクロ秒にする。
+pub(crate) fn make_time(hour: i64, minute: i64, seconds: f64) -> Result<i64, TimeError> {
     if !seconds.is_finite() || seconds < 0.0 {
         return Err(TimeError::InvalidDate);
     }
@@ -1734,8 +1753,44 @@ pub(crate) fn make_timestamp(
     if time_micros > i128::from(MICROS_PER_DAY) {
         return Err(TimeError::InvalidDate);
     }
+    i64::try_from(time_micros).map_err(|_| TimeError::OutOfRange)
+}
+
+/// 1970-01-01 からの日数で表した日付の、その月の末日を返す。
+pub(crate) fn last_day_of_month(days: i32) -> Result<i32, TimeError> {
+    date_days_from_i64(i64::from(days))?;
+    let (year, month, _) = civil_from_days(i64::from(days));
+    let last = days_in_month(year, month).ok_or(TimeError::InvalidDate)?;
+    let last_days = days_from_civil(year, month, last);
+    date_days_from_i64(last_days)
+}
+
+/// 日時の成分から 1970-01-01 00:00:00 からのマイクロ秒を作る。
+///
+/// DuckDB 2.0.1 の `make_timestamp(year, month, day, hour, minute, seconds)` に
+/// 合わせる。日付はプロレプティック・グレゴリオ暦で検査し、時は 24 時ちょうどだけを
+/// 翌日へ繰り上げ、分は 0〜59、秒は 0〜60、マイクロ秒は 0〜1,000,000 まで許す。
+/// 秒の整数部は切り捨て、小数部は 0.5 を 0 から遠い方へ丸めてマイクロ秒にする。
+pub(crate) fn make_timestamp(
+    year: i64,
+    month: i64,
+    day: i64,
+    hour: i64,
+    minute: i64,
+    seconds: f64,
+) -> Result<i64, TimeError> {
+    // 暦の計算で `i64` があふれないよう、年を先に制限する。TIMESTAMP で表せる年は
+    // この範囲より狭く、最後の `i64` への変換でも範囲外を判定する。
+    if !(-1_000_000..=1_000_000).contains(&year) {
+        return Err(TimeError::OutOfRange);
+    }
+    let max_day = days_in_month(year, month).ok_or(TimeError::InvalidDate)?;
+    if day < 1 || day > max_day {
+        return Err(TimeError::InvalidDate);
+    }
+    let time_micros = make_time(hour, minute, seconds)?;
     let days = days_from_civil(year, month, day);
-    let total = i128::from(days) * i128::from(MICROS_PER_DAY) + time_micros;
+    let total = i128::from(days) * i128::from(MICROS_PER_DAY) + i128::from(time_micros);
     i64::try_from(total).map_err(|_| TimeError::OutOfRange)
 }
 
@@ -2383,10 +2438,10 @@ mod tests {
     use super::{
         DateDiffUnit, DatePartSpec, DateTruncPart, StrftimeError, StrptimeError, TimeError,
         civil_from_days, date_from_micros, date_to_micros, day_name, days_from_civil, format_date,
-        format_strftime, format_time, format_timestamp, format_timestamptz, make_timestamp,
-        month_name, nanosecond, parse_date, parse_strptime, parse_time, parse_timestamp,
-        parse_timestamptz, seconds_to_micros, strptime_format_is_timestamptz, time_from_micros,
-        weekday_from_days, year_week,
+        format_strftime, format_time, format_timestamp, format_timestamptz, last_day_of_month,
+        make_date, make_time, make_timestamp, month_name, nanosecond, parse_date, parse_strptime,
+        parse_time, parse_timestamp, parse_timestamptz, seconds_to_micros,
+        strptime_format_is_timestamptz, time_from_micros, weekday_from_days, year_week,
     };
 
     #[test]
@@ -4068,6 +4123,24 @@ mod tests {
         ] {
             assert_eq!(parse_date(text), Ok(expected), "DATE の解析: {text}");
         }
+        // DATE は 7 桁の年も受け付け、DuckDB の範囲の端まで扱える。
+        for (text, expected) in [
+            ("1000000-01-01", make_date(1_000_000, 1, 1)),
+            ("-1000000-01-01", make_date(-1_000_000, 1, 1)),
+            ("5881580-07-10", make_date(5_881_580, 7, 10)),
+        ] {
+            assert_eq!(parse_date(text), expected, "7 桁の年の DATE: {text}");
+        }
+        assert_eq!(
+            parse_date("5881580-07-11"),
+            Err(TimeError::OutOfRange),
+            "DATE の範囲より後の 7 桁の年"
+        );
+        assert_eq!(
+            parse_timestamp("1000000-01-01"),
+            Err(TimeError::OutOfRange),
+            "TIMESTAMP で表せない 7 桁の年"
+        );
         for (text, expected) in [
             ("2024-05-19", "2024-05-19"),
             ("1970-01-01", "1970-01-01"),
@@ -4154,5 +4227,123 @@ mod tests {
                 "不正な TIME: {text}"
             );
         }
+    }
+
+    #[test]
+    fn make_date_builds_dates_and_validates_components() {
+        assert_eq!(make_date(2024, 5, 19), Ok(19_862), "2024-05-19");
+        assert_eq!(make_date(2024, 2, 29), Ok(19_782), "閏年の 2 月 29 日");
+        assert_eq!(make_date(2023, 2, 28), Ok(19_416), "平年の 2 月 28 日");
+        assert_eq!(make_date(-1, 1, 1), Ok(-719_893), "0002-01-01 (BC)");
+        assert_eq!(
+            format_date(make_date(1_000_000, 1, 1).expect("DATE で表せる")),
+            "1000000-01-01",
+            "7 桁の年"
+        );
+        // DuckDB は DATE の 32 bit の両端を予約値に使い、その日付を受け付けない。
+        assert_eq!(
+            format_date(make_date(-5_877_641, 6, 25).expect("DATE の最小日")),
+            "5877642-06-25 (BC)",
+            "DATE の最小日"
+        );
+        assert_eq!(
+            format_date(make_date(5_881_580, 7, 10).expect("DATE の最大日")),
+            "5881580-07-10",
+            "DATE の最大日"
+        );
+        assert_eq!(
+            make_date(-5_877_641, 6, 24),
+            Err(TimeError::OutOfRange),
+            "DATE の範囲より前"
+        );
+        assert_eq!(
+            make_date(5_881_580, 7, 11),
+            Err(TimeError::OutOfRange),
+            "DATE の範囲より後"
+        );
+        assert_eq!(
+            make_date(6_000_001, 1, 1),
+            Err(TimeError::OutOfRange),
+            "暦の計算の範囲外の年"
+        );
+        for (year, month, day) in [
+            (2024, 0, 1),
+            (2024, 13, 1),
+            (2024, 1, 0),
+            (2024, 2, 30),
+            (2023, 2, 29),
+            (2024, 4, 31),
+        ] {
+            assert_eq!(
+                make_date(year, month, day),
+                Err(TimeError::InvalidDate),
+                "暦にない日付: {year}-{month}-{day}"
+            );
+        }
+    }
+
+    #[test]
+    fn make_time_builds_times_and_validates_components() {
+        for (hour, minute, seconds, expected) in [
+            (12, 34, 56.789_123, 45_296_789_123),
+            (24, 0, 0.0, 86_400_000_000),
+            (0, 0, 60.5, 60_500_000),
+            (0, 0, 60.999_999_9, 61_000_000),
+            (12, 34, 59.999_999_9, 45_300_000_000),
+            (23, 59, 59.999_999_9, 86_400_000_000),
+            (23, 59, 60.0, 86_400_000_000),
+            (24, 0, 0.000_000_1, 86_400_000_000),
+        ] {
+            assert_eq!(
+                make_time(hour, minute, seconds),
+                Ok(expected),
+                "TIME の値: {hour}:{minute}:{seconds}"
+            );
+        }
+        for (hour, minute, seconds) in [
+            (24, 1, 0.0),
+            (25, 0, 0.0),
+            (12, 60, 0.0),
+            (12, 34, 61.0),
+            (-1, 0, 0.0),
+            (12, -1, 0.0),
+            (0, 0, -0.000_000_1),
+            (24, 0, 0.000_000_9),
+            (23, 59, 60.999_999_9),
+            (0, 0, f64::NAN),
+            (0, 0, f64::INFINITY),
+        ] {
+            assert_eq!(
+                make_time(hour, minute, seconds),
+                Err(TimeError::InvalidDate),
+                "不正な TIME: {hour}:{minute}:{seconds}"
+            );
+        }
+    }
+
+    #[test]
+    fn last_day_finds_the_end_of_the_month() {
+        for (input, expected) in [
+            ("2024-02-15", "2024-02-29"),
+            ("2023-02-15", "2023-02-28"),
+            ("2024-12-15", "2024-12-31"),
+            ("0001-01-01 (BC)", "0001-01-31 (BC)"),
+            ("0000-02-15", "0001-02-29 (BC)"),
+            ("999999-12-15", "999999-12-31"),
+        ] {
+            let days = parse_date(input).expect("解析できる");
+            let last = last_day_of_month(days).expect("月末を返す");
+            assert_eq!(format_date(last), expected, "月末: input={input}");
+        }
+        assert_eq!(
+            last_day_of_month(i32::MAX),
+            Err(TimeError::OutOfRange),
+            "DATE の最大値の翌月"
+        );
+        assert_eq!(
+            last_day_of_month(i32::MIN),
+            Err(TimeError::OutOfRange),
+            "DATE の最小値"
+        );
     }
 }

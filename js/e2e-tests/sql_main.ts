@@ -885,6 +885,26 @@ async function timestampScenario(): Promise<Readonly<Record<string, unknown>>> {
         ake: "SELECT min(DATE '2024-05-19') AS min_date, max(DATE '2024-05-20') AS max_date, arg_max(1, DATE '2024-05-19') AS arg, min(TIME '12:34:56') AS min_time, max(TIME '24:00:00') AS max_time FROM events",
         duckdb: `SELECT min(DATE '2024-05-19') AS min_date, max(DATE '2024-05-20') AS max_date, arg_max(1, DATE '2024-05-19') AS arg, min(TIME '12:34:56') AS min_time, max(TIME '24:00:00') AS max_time FROM ${scan}`,
       },
+      // make_date と make_time は数値文字列と秒の繰り上げも含めて比較する。
+      {
+        ake: "SELECT make_date(2024, 5, 19) AS d, make_date(-1, 1, 1) AS bc, make_time(12, 34, 56.789123) AS t, make_time(24, 0, 0) AS end_time, make_time(0, 0, 60.5) AS carry FROM events ORDER BY recorded_at",
+        duckdb: `SELECT make_date(2024, 5, 19) AS d, make_date(-1, 1, 1) AS bc, make_time(12, 34, 56.789123) AS t, make_time(24, 0, 0) AS end_time, make_time(0, 0, 60.5) AS carry FROM ${scan} ORDER BY recorded_at`,
+      },
+      {
+        // DuckDB-Wasm は 60 秒の端数を 61 秒へ丸める make_time を拒否するため、
+        // 繰り上がりは両方が受け付ける 60.5 秒で比較する。
+        ake: "SELECT CAST(make_date('2024.5', '5.9', '19.4') AS VARCHAR) AS d, CAST(make_time('12.6', '34', '56.5') AS VARCHAR) AS t FROM events ORDER BY recorded_at",
+        duckdb: `SELECT CAST(make_date('2024.5', '5.9', '19.4') AS VARCHAR) AS d, CAST(make_time('12.6', '34', '56.5') AS VARCHAR) AS t FROM ${scan} ORDER BY recorded_at`,
+      },
+      // last_day は DATE、TIMESTAMP、TIMESTAMPTZ から月末の DATE を返す。
+      {
+        ake: "SELECT last_day(DATE '2024-02-15') AS d, last_day(TIMESTAMP '2024-02-15 12:34:56') AS ts, last_day(TIMESTAMPTZ '2024-02-15 12:34:56+00') AS tstz, last_day(DATE '0001-01-01 (BC)') AS bc FROM events ORDER BY recorded_at",
+        duckdb: `SELECT last_day(DATE '2024-02-15') AS d, last_day(TIMESTAMP '2024-02-15 12:34:56') AS ts, last_day(TIMESTAMPTZ '2024-02-15 12:34:56+00') AS tstz, last_day(DATE '0001-01-01 (BC)') AS bc FROM ${scan} ORDER BY recorded_at`,
+      },
+      {
+        ake: "SELECT make_date(NULL, NULL, NULL) AS d, make_time(NULL, NULL, NULL) AS t, last_day(NULL) AS l FROM events ORDER BY recorded_at",
+        duckdb: `SELECT make_date(NULL, NULL, NULL) AS d, make_time(NULL, NULL, NULL) AS t, last_day(NULL) AS l FROM ${scan} ORDER BY recorded_at`,
+      },
     ]);
 
     const result = await store.query("SELECT recorded_at FROM events ORDER BY recorded_at");

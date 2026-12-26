@@ -59,7 +59,7 @@ result.columns[2];
 - `WHERE`、`GROUP BY`、`HAVING`、`QUALIFY`、`ORDER BY`、`LIMIT`、`OFFSET`、`DISTINCT`、`DISTINCT ON (式, ...)`
 - `GROUP BY ALL`、`ORDER BY ALL`、簡易 `UNPIVOT` 文
 - 集計関数: `count`、`sum`、`min`、`max`、`avg`、`mean`、`arg_max` (`argmax`、`max_by`)、`arg_min` (`argmin`、`min_by`)、`DISTINCT`、`FILTER (WHERE ...)`
-- スカラー関数: `COALESCE`、`CAST` / `TRY_CAST`、`lower` (`lcase`)、`upper` (`ucase`)、`length` (`char_length`、`character_length`、`len`)、`split_part`、`json_extract` (`json_extract_path`)、`json_extract_string` (`json_extract_path_text`)、`regexp_matches`、`regexp_full_match`、`regexp_extract`、`epoch_ms`、`to_timestamp`、`make_timestamp`、`date_trunc`、`date_part` (`datepart`)、`date_diff` (`datediff`、`date_sub`、`datesub`)、`strftime`、`strptime`、`try_strptime`
+- スカラー関数: `COALESCE`、`CAST` / `TRY_CAST`、`lower` (`lcase`)、`upper` (`ucase`)、`length` (`char_length`、`character_length`、`len`)、`split_part`、`json_extract` (`json_extract_path`)、`json_extract_string` (`json_extract_path_text`)、`regexp_matches`、`regexp_full_match`、`regexp_extract`、`epoch_ms`、`to_timestamp`、`make_timestamp`、`make_date`、`make_time`、`last_day`、`date_trunc`、`date_part` (`datepart`)、`date_diff` (`datediff`、`date_sub`、`datesub`)、`strftime`、`strptime`、`try_strptime`
 - `TIMESTAMP` / `TIMESTAMPTZ` / `DATE` / `TIME` の型、型リテラル、比較、キャスト、時間型の並び替え・グループ化・集計
 - `TIMESTAMP` / `TIMESTAMPTZ` の `EXTRACT(part FROM ts)`、成分関数 (`year`、`month`、`day`、`hour`、`minute`、`second`、`dayofweek`、`yearweek`、`dayname` など)
 - 式: 算術演算、比較、`AND` / `OR` / `NOT`、`IS NULL` / `IS NOT NULL`、`IN`、`BETWEEN`、`CASE`、`LIKE` / `ILIKE`、`||`、`->` / `->>`、`~` / `!~` / `~*` / `!~*`、括弧
@@ -89,7 +89,7 @@ result.columns[2];
 - `FROM` のない `SELECT`、`VALUES`、`TABLE`、空の選択リスト、複数の文
 - 集計関数の中の `ORDER BY`、`WITHIN GROUP`
 - `UNPIVOT` のテーブル節 (`FROM t UNPIVOT (...)`)、`INCLUDE NULLS`、`COLUMNS(*)`、`ON` の式と `(a, b) AS 名前` のグループ化、複数の `VALUE` カラム、`WITH` を伴う `UNPIVOT`、サブクエリの中の `UNPIVOT`
-- 時間型の算術演算と `INTERVAL`、`current_timestamp` / `now()`、`AT TIME ZONE`、IANA タイムゾーン名、`infinity` / `-infinity`、`last_day`、`make_date`、`make_time`、2 引数の `timezone`
+- 時間型の算術演算と `INTERVAL`、`current_timestamp` / `now()`、`AT TIME ZONE`、IANA タイムゾーン名、`infinity` / `-infinity`、2 引数の `timezone`
 - `date_part` の配列指定 (`date_part(['year', ...], ts)` の STRUCT を返す形) と、`DATE` / `TIME` / `INTERVAL` に対する `date_part` / `EXTRACT`
 - `PIVOT` とその他の DuckDB 構文
 
@@ -219,7 +219,7 @@ ORDER BY id
 
 `TIMESTAMP` はタイムゾーンを持たない日時、`TIMESTAMPTZ` (`TIMESTAMP WITH TIME ZONE`) は UTC の瞬間を表す。どちらも 1970-01-01 00:00:00 からのマイクロ秒を 64 bit 符号付き整数で持つ。暦はプロレプティック・グレゴリオ暦で、閏秒は扱わない。1 日は常に 86400 秒である。
 
-`DATE` は 1970-01-01 からの日数を 32 bit 符号付き整数、`TIME` は真夜中からのマイクロ秒を 64 bit 符号付き整数で持つ。`TIME` は `24:00:00` まで表せる。どちらも SQL の計算結果の型として使い、Iceberg や Parquet の `DATE` / `TIME` カラムはまだ読めない。
+`DATE` は 1970-01-01 からの日数を 32 bit 符号付き整数、`TIME` は真夜中からのマイクロ秒を 64 bit 符号付き整数で持つ。`DATE` は DuckDB と同じく `-2147483646` から `2147483646` までの日数を扱う。`TIME` は `24:00:00` まで表せる。どちらも SQL の計算結果の型として使い、Iceberg や Parquet の `DATE` / `TIME` カラムはまだ読めない。
 
 Ake の SQL はタイムゾーンを UTC に固定する。DuckDB はセッションのタイムゾーンに依存するため、DuckDB と結果を比べるときは `SET TimeZone='UTC'` を指定する。
 
@@ -229,7 +229,7 @@ Iceberg の `timestamptz` と Parquet の `TIMESTAMP(MICROS, isAdjustedToUTC=tru
 
 `TIMESTAMP '...'`、`TIMESTAMPTZ '...'`、`TIMESTAMP WITH TIME ZONE '...'`、`TIMESTAMP WITHOUT TIME ZONE '...'`、`DATE '...'`、`TIME '...'` を書ける。`TIMESTAMPTZ` と `TIMESTAMP WITH TIME ZONE` は同じ型である。
 
-日時は `YYYY-MM-DD` と、続けて `HH:MM[:SS[.ffffff]]` を書く。日付と時刻の区切りは空白または `T` で、空白は連続していてもよい。年は 1〜6 桁、月と日と時と分と秒は 1〜2 桁を受け付ける。秒の小数部は 7 桁目以降を切り捨て、小数部が空でも 0 として扱う。`24:00:00` は翌日の `00:00:00` になる。閏秒 (`:60`) は拒否する。日付の後に `(BC)` を付けると紀元前になり、`(BC)` は大文字小文字を区別しない。年 0 は `0000` で書け、負の年は `-1-01-01` のようにも書ける。
+日時は `YYYY-MM-DD` と、続けて `HH:MM[:SS[.ffffff]]` を書く。日付と時刻の区切りは空白または `T` で、空白は連続していてもよい。年は 1〜7 桁、月と日と時と分と秒は 1〜2 桁を受け付ける。秒の小数部は 7 桁目以降を切り捨て、小数部が空でも 0 として扱う。`24:00:00` は翌日の `00:00:00` になる。閏秒 (`:60`) は拒否する。日付の後に `(BC)` を付けると紀元前になり、`(BC)` は大文字小文字を区別しない。年 0 は `0000` で書け、負の年は `-1-01-01` のようにも書ける。
 
 タイムゾーンのオフセットは `Z` または `±HH[:MM[:SS]]` で、時だけの `±HH` とコロンなしの `±HHMM` も受け付ける。各成分は 2 桁で、0〜99 を受け付け、60 分や 60 秒は繰り上げる。`TIMESTAMP` はオフセットを無視し、`TIMESTAMPTZ` はオフセットを引いて UTC に正規化する。オフセットを省略した場合は UTC として扱う。タイムゾーン名 (IANA 名や `UTC` など) は未対応である。
 
@@ -319,7 +319,7 @@ DuckDB 2.0.1 が受理する別名も受け付ける。`m` は分、`w` と `wee
 
 `dayname(NULL)`、`monthname(NULL)`、`julian(NULL)`、`isfinite(NULL)` のように型なしの NULL も DuckDB と同じく受け付けて NULL を返す。それ以外の成分関数は型なしの NULL を束縛で拒否する。
 
-`last_day` と 2 引数の `timezone` は未対応である。
+2 引数の `timezone` は未対応である。
 
 #### `date_diff` と `date_sub`
 
@@ -413,6 +413,26 @@ DuckDB 2.0.1 が受理する別名も受け付ける。`m` は分、`w` と `wee
 `year`、`month`、`day`、`hour`、`minute` と 1 引数版の `micros` は、`INTEGER`、`BIGINT`、数値の `VARCHAR`、NULL を受け付ける。`seconds` はそれらに加えて `HUGEINT`、`FLOAT`、`DOUBLE`、`DECIMAL` も受け付ける。整数の成分に数値文字列を渡した場合は、小数部を 0.5 を 0 から遠い方へ丸めて整数にする。真偽値や、1 引数版への浮動小数点と `DECIMAL` は束縛時エラーになる。
 
 `month` は 1〜12、`day` はその年月の日数でなければならない。`hour` は 0〜23、`minute` は 0〜59、`seconds` は整数部が 0〜60 の範囲でなければならない。`hour` が 24 の場合は、分と秒とマイクロ秒がすべて 0 のときだけ `24:00:00` として翌日へ繰り上げる。秒の小数部はマイクロ秒へ、0.5 を 0 から遠い方へ丸める。秒が 60 や、丸めで 1,000,000 マイクロ秒になった場合も、合計が 24 時間を超えなければ繰り上がる。日付や時刻の成分が範囲外、または `TIMESTAMP` で表せない場合は実行時エラーになる。
+
+#### `make_date`
+
+`make_date(year, month, day)` は、年、月、日から `DATE` を作る。戻り値は `DATE` で、いずれかの引数が NULL なら NULL を返す。引数は 3 個で、それ以外はエラーになる。
+
+`year`、`month`、`day` は `INTEGER`、`BIGINT`、数値の `VARCHAR`、NULL を受け付ける。数値文字列の小数部は 0.5 を 0 から遠い方へ丸めて整数にする。真偽値、`HUGEINT`、浮動小数点、`DECIMAL` は束縛時エラーになる。
+
+`month` は 1〜12、`day` はその年月の日数でなければならない。暦にない日付は実行時エラーになり、`DATE` で表せない日付はオーバーフローになる。
+
+#### `make_time`
+
+`make_time(hour, minute, seconds)` は、時、分、秒から `TIME` を作る。戻り値は `TIME` で、いずれかの引数が NULL なら NULL を返す。引数は 3 個で、それ以外はエラーになる。
+
+`hour` と `minute` は `INTEGER`、`BIGINT`、数値の `VARCHAR`、NULL を、`seconds` はそれらに加えて `HUGEINT`、`FLOAT`、`DOUBLE`、`DECIMAL` を受け付ける。整数の成分に数値文字列を渡した場合は、小数部を 0.5 を 0 から遠い方へ丸めて整数にする。`hour` と `minute` に浮動小数点、`DECIMAL`、`HUGEINT` を渡した場合と真偽値は束縛時エラーになる。
+
+`hour` は 0〜23、`minute` は 0〜59、`seconds` は整数部が 0〜60 でなければならない。`hour` が 24 の場合は、分と秒とマイクロ秒がすべて 0 のときだけ `24:00:00` として扱う。秒の小数部はマイクロ秒へ 0.5 を 0 から遠い方へ丸め、60 秒や 1,000,000 マイクロ秒になった場合は 24 時間を超えない範囲で繰り上がる。範囲外の時刻、`NaN`、無限大は実行時エラーになる。
+
+#### `last_day`
+
+`last_day(ts)` は、`DATE`、`TIMESTAMP`、`TIMESTAMPTZ` の月の末日を `DATE` で返す。`TIMESTAMP` と `TIMESTAMPTZ` は時刻を捨てて日付を使う。Ake の SQL は UTC 固定なので、`TIMESTAMPTZ` は UTC の日付を使う。`NULL` は `DATE` 型の NULL を返す。`TIME` と文字列は束縛時エラーになる。月末が `DATE` の範囲を超える場合はオーバーフローになる。
 
 ### 比較と集計
 

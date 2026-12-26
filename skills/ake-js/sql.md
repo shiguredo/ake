@@ -85,7 +85,7 @@ console.log(result.columns.map((column) => column.name));
 - `WHERE`、`GROUP BY`、`HAVING`、`QUALIFY`、`ORDER BY`、`LIMIT`、`OFFSET`、`DISTINCT`、`DISTINCT ON (式, ...)`
 - `GROUP BY ALL`、`ORDER BY ALL`、簡易 `UNPIVOT` 文
 - 集計関数: `count`、`sum`、`min`、`max`、`avg`、`mean`、`arg_max` (`argmax`、`max_by`)、`arg_min` (`argmin`、`min_by`)、`DISTINCT`、`FILTER (WHERE ...)`
-- スカラー関数: `COALESCE`、`CAST` / `TRY_CAST`、`lower` (`lcase`)、`upper` (`ucase`)、`length` (`char_length`、`character_length`、`len`)、`split_part`、`json_extract` (`json_extract_path`)、`json_extract_string` (`json_extract_path_text`)、`regexp_matches`、`regexp_full_match`、`regexp_extract`、`epoch_ms`、`to_timestamp`、`make_timestamp`、`date_trunc`、`date_part` (`datepart`)、`date_diff` (`datediff`、`date_sub`、`datesub`)、`strftime`、`strptime`、`try_strptime`
+- スカラー関数: `COALESCE`、`CAST` / `TRY_CAST`、`lower` (`lcase`)、`upper` (`ucase`)、`length` (`char_length`、`character_length`、`len`)、`split_part`、`json_extract` (`json_extract_path`)、`json_extract_string` (`json_extract_path_text`)、`regexp_matches`、`regexp_full_match`、`regexp_extract`、`epoch_ms`、`to_timestamp`、`make_timestamp`、`make_date`、`make_time`、`last_day`、`date_trunc`、`date_part` (`datepart`)、`date_diff` (`datediff`、`date_sub`、`datesub`)、`strftime`、`strptime`、`try_strptime`
 - `TIMESTAMP` / `TIMESTAMPTZ` / `DATE` / `TIME` の型、型リテラル、比較、キャスト、時間型の並び替え・グループ化・集計
 - `TIMESTAMP` / `TIMESTAMPTZ` の `EXTRACT(part FROM ts)`、成分関数 (`year`、`month`、`day`、`hour`、`minute`、`second`、`dayofweek`、`yearweek`、`dayname` など)
 - 式: 算術演算、比較、`AND` / `OR` / `NOT`、`IS NULL` / `IS NOT NULL`、`IN`、`BETWEEN`、`CASE`、`LIKE` / `ILIKE`、`||`、`->` / `->>`、`~` / `!~` / `~*` / `!~*`、括弧
@@ -120,7 +120,7 @@ console.log(result.columns.map((column) => column.name));
 
 `TIMESTAMP` はタイムゾーンを持たない日時、`TIMESTAMPTZ` は UTC の instant で、どちらも 1970-01-01 00:00:00 からのマイクロ秒を 64 bit 符号付き整数で持つ。Ake の SQL は UTC に固定され、暦はプロレプティック・グレゴリオ暦、閏秒は扱わない。`DATE` は 1970-01-01 からの日数を 32 bit 符号付き整数、`TIME` は真夜中からのマイクロ秒を 64 bit 符号付き整数で持ち、`TIME` は `24:00:00` まで表せる。Iceberg の `timestamptz` と JS のスキーマ型 `timestamp` は SQL では `TIMESTAMPTZ` として読む。SQL の `TIMESTAMP`、`DATE`、`TIME` はリテラルや計算結果の型であり、Iceberg の `timestamp` (タイムゾーンなし) と `DATE` / `TIME` のカラムは未対応である。
 
-`TIMESTAMP '...'`、`TIMESTAMPTZ '...'`、`TIMESTAMP WITH TIME ZONE '...'`、`TIMESTAMP WITHOUT TIME ZONE '...'`、`DATE '...'`、`TIME '...'` を書ける。日時は `YYYY-MM-DD` と `HH:MM[:SS[.ffffff]]` で、区切りは空白か `T`。年は 1〜6 桁、月日時分秒は 1〜2 桁、小数部は 7 桁目以降を切り捨てる。`24:00:00` は翌日になる。日付の後に `(BC)` を付けると紀元前、`-1-01-01` のようにも負の年を書ける。オフセットは `Z` または `±HH[:MM[:SS]]` で、`±HH` と `±HHMM` も受け付ける。`TIMESTAMP` はオフセットを無視し、`TIMESTAMPTZ` は UTC に正規化する。オフセットを省略した場合は UTC として扱う。タイムゾーン名は未対応である。
+`TIMESTAMP '...'`、`TIMESTAMPTZ '...'`、`TIMESTAMP WITH TIME ZONE '...'`、`TIMESTAMP WITHOUT TIME ZONE '...'`、`DATE '...'`、`TIME '...'` を書ける。日時は `YYYY-MM-DD` と `HH:MM[:SS[.ffffff]]` で、区切りは空白か `T`。年は 1〜7 桁、月日時分秒は 1〜2 桁、小数部は 7 桁目以降を切り捨てる。`24:00:00` は翌日になる。日付の後に `(BC)` を付けると紀元前、`-1-01-01` のようにも負の年を書ける。オフセットは `Z` または `±HH[:MM[:SS]]` で、`±HH` と `±HHMM` も受け付ける。`TIMESTAMP` はオフセットを無視し、`TIMESTAMPTZ` は UTC に正規化する。オフセットを省略した場合は UTC として扱う。タイムゾーン名は未対応である。
 
 `DATE` は `YYYY-MM-DD` と、続けて時刻とそのオフセットを書いてもよく、日付部分だけを使う。時刻が `24:00:00` でも日付は翌日へ進まない。`TIME` は `HH:MM[:SS[.ffffff]]` で、先頭に日付を書いてもよく、日付だけなら `00:00:00` になる。時、分、秒は 1〜2 桁で、分と秒はコロンの直後が数字でなければ 0 として扱う。`TIME '24:00:00'` は 24 時として保持し、`24:00:00.000001` と `23:59:60` は拒否する。`TIME` のオフセットは無視する。
 
@@ -143,6 +143,10 @@ console.log(result.columns.map((column) => column.name));
 `strptime(input, format)` と `try_strptime(input, format)` は、`input` を `format` に従って `TIMESTAMP` または `TIMESTAMPTZ` へ解析する。`input` は `VARCHAR` または NULL、`format` は `VARCHAR` の文字列リテラルまたは NULL で、DuckDB と違い `lower('%Y')` や `'%Y' || '-%m'` のような定数式は受け付けない。どちらかの引数が NULL なら NULL を返すが、書式が空文字列や不正な指定子を含む場合は入力が NULL でも実行時エラーになる。`strptime` は入力の不一致や日付の範囲外で実行時エラー、`try_strptime` は NULL を返す。書式エラーと未対応の指定子は `try_strptime` でも NULL にしない。書式に `%z` または `%Z` があれば戻り値型は `TIMESTAMPTZ` になり、`%z` はオフセットを引いて UTC に正規化する。`%z` は `+HH`、`+HHMM`、`+HH:MM`、`+HH:MM:SS` とそれぞれの負号を受け付け、`Z` やタイムゾーン名は受け付けない。`%Z` と `%n` は非 NULL の入力では未対応エラーになり、NULL の入力では NULL を返す。指定子と `%-` は `strftime` と同じものを使い、`%c`、`%x`、`%X`、`%T` を展開し、既定値は 1900-01-01 00:00:00 になる。`%Y` と `%G` は最大 4 桁、`%y`、`%m`、`%d`、`%H`、`%I`、`%M`、`%S`、`%U`、`%V`、`%W` は最大 2 桁、`%j` は最大 3 桁、`%f` は最大 6 桁、`%g` は最大 3 桁を読み、値の範囲を検査する。`%G %V %u`、`%Y %U %w`、`%Y %W %w`、`%j` を再構成し、`%Y %V` や `%G %U` などの互換性のない組み合わせはエラーになる。`strptime('epoch', format)` は 1970-01-01 00:00:00 になり、`infinity` と `-infinity` は未対応エラーになる。書式の優先順位は DuckDB 2.0.1 に合わせている。詳細は [Ake SQL リファレンス](https://github.com/shiguredo/ake/blob/develop/docs/SQL.md) を参照する。
 
 `make_timestamp(year, month, day, hour, minute, seconds)` は日時の成分から、`make_timestamp(micros)` はエポックからのマイクロ秒から `TIMESTAMP` を作る。どちらも戻り値は `TIMESTAMP` で、いずれかの引数が NULL なら NULL を返す。引数は 1 個または 6 個で、それ以外はエラーになる。`year`、`month`、`day`、`hour`、`minute` と 1 引数版の `micros` は `INTEGER`、`BIGINT`、数値の `VARCHAR`、NULL を、`seconds` はそれらに加えて `HUGEINT`、`FLOAT`、`DOUBLE`、`DECIMAL` を受け付ける。整数の成分の数値文字列は小数部を丸める。`month` は 1〜12、`day` はその年月の日数、`hour` は 0〜23 か分秒とマイクロ秒が 0 の 24 時、`minute` は 0〜59、`seconds` は整数部が 0〜60 でなければならない。秒の小数部は 0.5 を 0 から遠い方へ丸めてマイクロ秒にし、60 秒や 1,000,000 マイクロ秒は合計が 24 時間を超えなければ繰り上がる。範囲外の日時と `TIMESTAMP` で表せない年は実行時エラーになる。詳細は [Ake SQL リファレンス](https://github.com/shiguredo/ake/blob/develop/docs/SQL.md) を参照する。
+
+`make_date(year, month, day)` は年、月、日から `DATE`、`make_time(hour, minute, seconds)` は時、分、秒から `TIME` を作る。どちらも 3 引数で、いずれかの引数が NULL なら NULL を返す。年、月、日と時、分は `INTEGER`、`BIGINT`、数値の `VARCHAR`、NULL を、秒はそれらに加えて `HUGEINT`、`FLOAT`、`DOUBLE`、`DECIMAL` を受け付ける。整数の成分の数値文字列は小数部を丸める。`make_date` は暦にない日付と `DATE` で表せない日付を実行時エラーにし、`make_time` は 24:00:00 と 60 秒の繰り上げを許し、範囲外の時刻、`NaN`、無限大を実行時エラーにする。
+
+`last_day(ts)` は `DATE`、`TIMESTAMP`、`TIMESTAMPTZ` の月の末日を `DATE` で返す。`TIMESTAMPTZ` は UTC の日付を使う。`NULL` は `DATE` 型の NULL を返す。`TIME` と文字列は束縛時エラーになる。月末が `DATE` の範囲を超える場合はオーバーフローになる。詳細は [Ake SQL リファレンス](https://github.com/shiguredo/ake/blob/develop/docs/SQL.md) を参照する。
 
 時間型は比較、`ORDER BY`、`GROUP BY`、`DISTINCT`、`JOIN`、`min`、`max`、`arg_max`、`arg_min` で使える。`sum` と `avg` は時間型を受け付けない。`DATE` は `TIMESTAMP` と `TIMESTAMPTZ` とも比較でき、真夜中の `TIMESTAMP` として扱う。`TIME` は `TIME` どうしでだけ比較する。時間型の算術演算と `INTERVAL`、`time_bucket`、`current_timestamp` / `now()`、`AT TIME ZONE`、IANA タイムゾーン名は未対応である。
 
@@ -191,7 +195,7 @@ console.log(result.columns.map((column) => column.name));
 - `FROM` のない `SELECT`、`VALUES`、`TABLE`、空の選択リスト、複数の文
 - 集計関数の中の `ORDER BY`、`WITHIN GROUP`
 - `UNPIVOT` のテーブル節 (`FROM t UNPIVOT (...)`)、`INCLUDE NULLS`、`COLUMNS(*)`、`ON` の式と `(a, b) AS 名前` のグループ化、複数の `VALUE` カラム、`WITH` を伴う `UNPIVOT`、サブクエリの中の `UNPIVOT`
-- 時間型の算術演算と `INTERVAL`、`current_timestamp` / `now()`、`AT TIME ZONE`、IANA タイムゾーン名、`infinity` / `-infinity`、`last_day`、`make_date`、`make_time`、2 引数の `timezone`
+- 時間型の算術演算と `INTERVAL`、`current_timestamp` / `now()`、`AT TIME ZONE`、IANA タイムゾーン名、`infinity` / `-infinity`、2 引数の `timezone`
 - `date_part` の配列指定 (`date_part(['year', ...], ts)` の STRUCT を返す形) と、`DATE` / `TIME` / `INTERVAL` に対する `date_part` / `EXTRACT`
 - `PIVOT` とその他の DuckDB 構文
 

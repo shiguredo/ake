@@ -40,6 +40,12 @@ pub enum ScalarFunction {
     ToTimestamp,
     /// 年、月、日、時、分、秒、またはマイクロ秒から TIMESTAMP を作る。
     MakeTimestamp,
+    /// 年、月、日から DATE を作る。
+    MakeDate,
+    /// 時、分、秒から TIME を作る。
+    MakeTime,
+    /// 日時の月の末日を DATE で返す。
+    LastDay,
     /// 日時を指定した単位で切り捨てる。
     DateTrunc,
     /// 日時から指定した成分を取り出す。
@@ -311,6 +317,12 @@ impl ScalarFunction {
             Some(Self::ToTimestamp)
         } else if name.eq_ignore_ascii_case("make_timestamp") {
             Some(Self::MakeTimestamp)
+        } else if name.eq_ignore_ascii_case("make_date") {
+            Some(Self::MakeDate)
+        } else if name.eq_ignore_ascii_case("make_time") {
+            Some(Self::MakeTime)
+        } else if name.eq_ignore_ascii_case("last_day") {
+            Some(Self::LastDay)
         } else if name.eq_ignore_ascii_case("date_trunc") {
             Some(Self::DateTrunc)
         } else if name.eq_ignore_ascii_case("date_part") || name.eq_ignore_ascii_case("datepart") {
@@ -345,6 +357,9 @@ impl ScalarFunction {
             Self::EpochMs => "epoch_ms",
             Self::ToTimestamp => "to_timestamp",
             Self::MakeTimestamp => "make_timestamp",
+            Self::MakeDate => "make_date",
+            Self::MakeTime => "make_time",
+            Self::LastDay => "last_day",
             Self::DateTrunc => "date_trunc",
             Self::DatePart => "date_part",
             Self::DateDiff => "date_diff",
@@ -366,6 +381,9 @@ impl ScalarFunction {
             Self::RegexpExtract => (2, 4),
             Self::EpochMs | Self::ToTimestamp => (1, 1),
             Self::MakeTimestamp => (1, 6),
+            Self::MakeDate => (3, 3),
+            Self::MakeTime => (3, 3),
+            Self::LastDay => (1, 1),
             Self::DateTrunc => (2, 2),
             Self::DatePart => (2, 2),
             Self::DateDiff | Self::DateSub => (3, 3),
@@ -580,6 +598,72 @@ impl ScalarFunction {
                         maximum: 6,
                         actual,
                     }),
+                }
+            }
+            Self::MakeDate => {
+                // DuckDB の make_date は BIGINT と数値文字列を受け付ける。
+                for (index, argument) in arguments.iter().enumerate() {
+                    if !matches!(
+                        argument,
+                        Type::Int32 | Type::Int64 | Type::Varchar | Type::Null
+                    ) {
+                        return Err(TypeError::UnsupportedScalarArgument {
+                            function: self.name(),
+                            index,
+                            ty: *argument,
+                        });
+                    }
+                }
+                Ok(Type::Date)
+            }
+            Self::MakeTime => {
+                // DuckDB の make_time は時と分に整数型を、秒に数値型を受け付ける。
+                for (index, argument) in arguments[..2].iter().enumerate() {
+                    if !matches!(
+                        argument,
+                        Type::Int32 | Type::Int64 | Type::Varchar | Type::Null
+                    ) {
+                        return Err(TypeError::UnsupportedScalarArgument {
+                            function: self.name(),
+                            index,
+                            ty: *argument,
+                        });
+                    }
+                }
+                let seconds = arguments[2];
+                if matches!(
+                    seconds,
+                    Type::Int32
+                        | Type::Int64
+                        | Type::Int128
+                        | Type::Float32
+                        | Type::Float64
+                        | Type::Decimal { .. }
+                        | Type::Varchar
+                        | Type::Null
+                ) {
+                    Ok(Type::Time)
+                } else {
+                    Err(TypeError::UnsupportedScalarArgument {
+                        function: self.name(),
+                        index: 2,
+                        ty: seconds,
+                    })
+                }
+            }
+            Self::LastDay => {
+                let argument = arguments[0];
+                if matches!(
+                    argument,
+                    Type::Date | Type::Timestamp | Type::Timestamptz | Type::Null
+                ) {
+                    Ok(Type::Date)
+                } else {
+                    Err(TypeError::UnsupportedScalarArgument {
+                        function: self.name(),
+                        index: 0,
+                        ty: argument,
+                    })
                 }
             }
             Self::DateTrunc => {
@@ -965,19 +1049,19 @@ impl ScalarFunction {
                     if matches!(arguments[0], Value::Null) {
                         return Ok(Value::Null);
                     }
-                    let micros = make_timestamp_integer_argument(self, &arguments[0], 0)?;
+                    let micros = component_integer_argument(self, &arguments[0], 0)?;
                     Ok(Value::Timestamp(micros))
                 }
                 6 => {
                     if arguments.iter().any(|value| matches!(value, Value::Null)) {
                         return Ok(Value::Null);
                     }
-                    let year = make_timestamp_integer_argument(self, &arguments[0], 0)?;
-                    let month = make_timestamp_integer_argument(self, &arguments[1], 1)?;
-                    let day = make_timestamp_integer_argument(self, &arguments[2], 2)?;
-                    let hour = make_timestamp_integer_argument(self, &arguments[3], 3)?;
-                    let minute = make_timestamp_integer_argument(self, &arguments[4], 4)?;
-                    let seconds = make_timestamp_seconds_argument(self, &arguments[5], 5)?;
+                    let year = component_integer_argument(self, &arguments[0], 0)?;
+                    let month = component_integer_argument(self, &arguments[1], 1)?;
+                    let day = component_integer_argument(self, &arguments[2], 2)?;
+                    let hour = component_integer_argument(self, &arguments[3], 3)?;
+                    let minute = component_integer_argument(self, &arguments[4], 4)?;
+                    let seconds = component_seconds_argument(self, &arguments[5], 5)?;
                     let micros = time::make_timestamp(year, month, day, hour, minute, seconds)
                         .map_err(time_error)?;
                     Ok(Value::Timestamp(micros))
@@ -987,6 +1071,46 @@ impl ScalarFunction {
                     format!("make_timestamp argument count is invalid: actual={actual}"),
                 )),
             },
+            Self::MakeDate => {
+                if arguments.iter().any(|value| matches!(value, Value::Null)) {
+                    return Ok(Value::Null);
+                }
+                let year = component_integer_argument(self, &arguments[0], 0)?;
+                let month = component_integer_argument(self, &arguments[1], 1)?;
+                let day = component_integer_argument(self, &arguments[2], 2)?;
+                let days = time::make_date(year, month, day).map_err(time_error)?;
+                Ok(Value::Date(days))
+            }
+            Self::MakeTime => {
+                if arguments.iter().any(|value| matches!(value, Value::Null)) {
+                    return Ok(Value::Null);
+                }
+                let hour = component_integer_argument(self, &arguments[0], 0)?;
+                let minute = component_integer_argument(self, &arguments[1], 1)?;
+                let seconds = component_seconds_argument(self, &arguments[2], 2)?;
+                let micros = time::make_time(hour, minute, seconds).map_err(time_error)?;
+                Ok(Value::Time(micros))
+            }
+            Self::LastDay => {
+                let days = match &arguments[0] {
+                    Value::Null => return Ok(Value::Null),
+                    Value::Date(days) => *days,
+                    Value::Timestamp(micros) | Value::Timestamptz(micros) => {
+                        time::date_from_micros(*micros).map_err(time_error)?
+                    }
+                    other => {
+                        return Err(ExecError::new(
+                            ExecErrorKind::Type,
+                            format!(
+                                "last_day requires a date or timestamp: actual={}",
+                                other.data_type()
+                            ),
+                        ));
+                    }
+                };
+                let last = time::last_day_of_month(days).map_err(time_error)?;
+                Ok(Value::Date(last))
+            }
             Self::DateTrunc => {
                 // ts が NULL なら part を検証する前に NULL を返す。DuckDB も
                 // date_trunc('bogus', CAST(NULL AS TIMESTAMP)) を NULL にする。
@@ -1300,11 +1424,11 @@ fn integer_argument(
     }
 }
 
-/// `make_timestamp` の整数の成分を取り出す。
+/// 日付と時刻の成分の整数を取り出す。
 ///
 /// DuckDB と同じく、整数型と数値文字列を受け付ける。数値文字列の小数部は
 /// 0.5 を 0 から遠い方へ丸める。
-fn make_timestamp_integer_argument(
+fn component_integer_argument(
     function: ScalarFunction,
     value: &Value,
     index: usize,
@@ -1329,10 +1453,10 @@ fn make_timestamp_integer_argument(
     }
 }
 
-/// `make_timestamp` の秒の成分を取り出す。
+/// 秒の成分を取り出す。
 ///
 /// 秒は DOUBLE へ暗黙変換できる数値型と数値文字列を受け付ける。
-fn make_timestamp_seconds_argument(
+fn component_seconds_argument(
     function: ScalarFunction,
     value: &Value,
     index: usize,
@@ -1489,6 +1613,21 @@ mod tests {
             "regexp_matches を解決する"
         );
         assert_eq!(
+            ScalarFunction::from_name("make_date"),
+            Some(ScalarFunction::MakeDate),
+            "make_date を解決する"
+        );
+        assert_eq!(
+            ScalarFunction::from_name("make_time"),
+            Some(ScalarFunction::MakeTime),
+            "make_time を解決する"
+        );
+        assert_eq!(
+            ScalarFunction::from_name("last_day"),
+            Some(ScalarFunction::LastDay),
+            "last_day を解決する"
+        );
+        assert_eq!(
             ScalarFunction::from_name("regexp_replace"),
             None,
             "未実装の関数は解決しない"
@@ -1535,6 +1674,30 @@ mod tests {
                 actual: 0,
             }),
             "引数がない lower を拒否する"
+        );
+        assert_eq!(
+            ScalarFunction::MakeDate.return_type(&[Type::Int32, Type::Int64, Type::Varchar]),
+            Ok(Type::Date),
+            "make_date は DATE を返す"
+        );
+        assert_eq!(
+            ScalarFunction::MakeTime.return_type(&[Type::Int64, Type::Int64, Type::Float64]),
+            Ok(Type::Time),
+            "make_time は TIME を返す"
+        );
+        assert_eq!(
+            ScalarFunction::LastDay.return_type(&[Type::Date]),
+            Ok(Type::Date),
+            "last_day は DATE を返す"
+        );
+        assert_eq!(
+            ScalarFunction::LastDay.return_type(&[Type::Time]),
+            Err(TypeError::UnsupportedScalarArgument {
+                function: "last_day",
+                index: 0,
+                ty: Type::Time,
+            }),
+            "last_day は TIME を受け付けない"
         );
     }
 

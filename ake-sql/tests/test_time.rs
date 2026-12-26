@@ -2557,3 +2557,276 @@ fn date_and_time_reject_invalid_casts_and_aggregates() {
         "DATE から TIMESTAMP への変換オーバーフロー"
     );
 }
+
+#[test]
+fn make_date_and_make_time_create_values() {
+    // make_date は年、月、日から DATE を作る
+    assert_single(
+        "SELECT make_date(2024, 5, 19) FROM events WHERE id = 1",
+        Type::Date,
+        Value::Date(19_862),
+    );
+    assert_single(
+        "SELECT make_date(CAST(2024 AS BIGINT), 5, 19) FROM events WHERE id = 1",
+        Type::Date,
+        Value::Date(19_862),
+    );
+    assert_single(
+        "SELECT make_date(2024, 2, 29) FROM events WHERE id = 1",
+        Type::Date,
+        Value::Date(19_782),
+    );
+    assert_single(
+        "SELECT make_date(-1, 1, 1) FROM events WHERE id = 1",
+        Type::Date,
+        Value::Date(-719_893),
+    );
+    assert_single(
+        "SELECT make_date(NULL, 1, 1) FROM events WHERE id = 1",
+        Type::Date,
+        Value::Null,
+    );
+    assert_varchar(
+        "SELECT CAST(make_date('2024.5', '5.9', '19.4') AS VARCHAR) FROM events WHERE id = 1",
+        "2025-06-19",
+    );
+    assert_varchar(
+        "SELECT CAST(make_date(1000000, 1, 1) AS VARCHAR) FROM events WHERE id = 1",
+        "1000000-01-01",
+    );
+    assert_varchar(
+        "SELECT CAST(make_date(5881580, 7, 10) AS VARCHAR) FROM events WHERE id = 1",
+        "5881580-07-10",
+    );
+    assert_varchar(
+        "SELECT CAST(make_date(-5877641, 6, 25) AS VARCHAR) FROM events WHERE id = 1",
+        "5877642-06-25 (BC)",
+    );
+    // DATE リテラルも 7 桁の年を扱える。
+    assert_varchar(
+        "SELECT CAST(DATE '1000000-01-01' AS VARCHAR) FROM events WHERE id = 1",
+        "1000000-01-01",
+    );
+    assert_varchar(
+        "SELECT CAST(DATE '5881580-07-10' AS VARCHAR) FROM events WHERE id = 1",
+        "5881580-07-10",
+    );
+    assert_varchar(
+        "SELECT CAST(DATE '-1000000-01-01' AS VARCHAR) FROM events WHERE id = 1",
+        "1000001-01-01 (BC)",
+    );
+
+    // make_time は時、分、秒から TIME を作る
+    assert_single(
+        "SELECT make_time(12, 34, 56.789123) FROM events WHERE id = 1",
+        Type::Time,
+        Value::Time(45_296_789_123),
+    );
+    assert_single(
+        "SELECT make_time(24, 0, 0) FROM events WHERE id = 1",
+        Type::Time,
+        Value::Time(86_400_000_000),
+    );
+    assert_single(
+        "SELECT make_time(0, 0, 60.5) FROM events WHERE id = 1",
+        Type::Time,
+        Value::Time(60_500_000),
+    );
+    assert_single(
+        "SELECT make_time(0, 0, 60.9999999) FROM events WHERE id = 1",
+        Type::Time,
+        Value::Time(61_000_000),
+    );
+    assert_single(
+        "SELECT make_time(12, 34, 59.9999999) FROM events WHERE id = 1",
+        Type::Time,
+        Value::Time(45_300_000_000),
+    );
+    assert_single(
+        "SELECT make_time(23, 59, 59.9999999) FROM events WHERE id = 1",
+        Type::Time,
+        Value::Time(86_400_000_000),
+    );
+    assert_single(
+        "SELECT make_time(CAST(12 AS BIGINT), CAST(34 AS BIGINT), CAST(56 AS HUGEINT)) FROM events WHERE id = 1",
+        Type::Time,
+        Value::Time(45_296_000_000),
+    );
+    assert_single(
+        "SELECT make_time(NULL, 1, 1) FROM events WHERE id = 1",
+        Type::Time,
+        Value::Null,
+    );
+    assert_varchar(
+        "SELECT CAST(make_time('12.6', '34', '56.5') AS VARCHAR) FROM events WHERE id = 1",
+        "13:34:56.5",
+    );
+}
+
+#[test]
+fn make_date_and_make_time_reject_invalid_arguments() {
+    // 引数の型が合わない場合は束縛エラーになる
+    for sql in [
+        "SELECT make_date(2024.0, 1, 1) FROM events WHERE id = 1",
+        "SELECT make_date(CAST(2024 AS DOUBLE), 1, 1) FROM events WHERE id = 1",
+        "SELECT make_date(CAST(2024 AS HUGEINT), 1, 1) FROM events WHERE id = 1",
+        "SELECT make_date(true, 1, 1) FROM events WHERE id = 1",
+        "SELECT make_time(CAST(12.0 AS DOUBLE), 34, 56) FROM events WHERE id = 1",
+        "SELECT make_time(12.0, 34, 56) FROM events WHERE id = 1",
+        "SELECT make_time(12, CAST(34 AS HUGEINT), 56) FROM events WHERE id = 1",
+        "SELECT make_time(12, 34, true) FROM events WHERE id = 1",
+    ] {
+        assert_eq!(
+            bind_error(sql),
+            BindErrorKind::Type,
+            "make_date と make_time の引数の型: {sql}"
+        );
+    }
+
+    // 引数の数が合わない場合は構文エラーになる
+    for sql in [
+        "SELECT make_date(2024, 1) FROM events WHERE id = 1",
+        "SELECT make_date(2024, 1, 1, 1) FROM events WHERE id = 1",
+        "SELECT make_time(1, 2) FROM events WHERE id = 1",
+        "SELECT make_time(1, 2, 3, 4) FROM events WHERE id = 1",
+    ] {
+        assert_eq!(
+            parse_error_kind(sql),
+            ParseErrorKind::Syntax,
+            "make_date と make_time の引数の数: {sql}"
+        );
+    }
+
+    // 暦にない日付は実行時エラーになる
+    for sql in [
+        "SELECT make_date(2024, 0, 1) FROM events WHERE id = 1",
+        "SELECT make_date(2024, 13, 1) FROM events WHERE id = 1",
+        "SELECT make_date(2024, 1, 0) FROM events WHERE id = 1",
+        "SELECT make_date(2024, 2, 30) FROM events WHERE id = 1",
+        "SELECT make_date(2023, 2, 29) FROM events WHERE id = 1",
+    ] {
+        assert_eq!(
+            run_error(sql),
+            ExecErrorKind::InvalidInput,
+            "make_date の日付の範囲: {sql}"
+        );
+    }
+    // 範囲外の年はオーバーフローになる
+    for sql in [
+        "SELECT make_date(6000000, 1, 1) FROM events WHERE id = 1",
+        "SELECT make_date(5881580, 7, 11) FROM events WHERE id = 1",
+        "SELECT make_date(-5877641, 6, 24) FROM events WHERE id = 1",
+    ] {
+        assert_eq!(
+            run_error(sql),
+            ExecErrorKind::Overflow,
+            "make_date の年の範囲: {sql}"
+        );
+    }
+
+    // 時刻の範囲外は実行時エラーになる
+    for sql in [
+        "SELECT make_time(24, 1, 0) FROM events WHERE id = 1",
+        "SELECT make_time(25, 0, 0) FROM events WHERE id = 1",
+        "SELECT make_time(12, 60, 0) FROM events WHERE id = 1",
+        "SELECT make_time(12, 34, 61) FROM events WHERE id = 1",
+        "SELECT make_time(-1, 0, 0) FROM events WHERE id = 1",
+        "SELECT make_time(12, -1, 0) FROM events WHERE id = 1",
+        "SELECT make_time(0, 0, -0.000001) FROM events WHERE id = 1",
+        "SELECT make_time(24, 0, 0.000001) FROM events WHERE id = 1",
+        "SELECT make_time(23, 59, 60.000001) FROM events WHERE id = 1",
+        "SELECT make_time(0, 0, 'NaN') FROM events WHERE id = 1",
+        "SELECT make_time(0, 0, 'Infinity') FROM events WHERE id = 1",
+    ] {
+        assert_eq!(
+            run_error(sql),
+            ExecErrorKind::InvalidInput,
+            "make_time の時刻の範囲: {sql}"
+        );
+    }
+
+    // 数値でない文字列は型エラーになる
+    for sql in [
+        "SELECT make_date('abc', 1, 1) FROM events WHERE id = 1",
+        "SELECT make_time('abc', 34, 56) FROM events WHERE id = 1",
+        "SELECT make_time(12, 34, 'abc') FROM events WHERE id = 1",
+    ] {
+        assert_eq!(
+            run_error(sql),
+            ExecErrorKind::Type,
+            "make_date と make_time の数値文字列: {sql}"
+        );
+    }
+}
+
+#[test]
+fn last_day_returns_the_end_of_the_month_as_date() {
+    assert_single(
+        "SELECT last_day(DATE '2024-02-15') FROM events WHERE id = 1",
+        Type::Date,
+        Value::Date(19_782),
+    );
+    assert_single(
+        "SELECT last_day(TIMESTAMP '2024-02-15 12:34:56') FROM events WHERE id = 1",
+        Type::Date,
+        Value::Date(19_782),
+    );
+    assert_single(
+        "SELECT last_day(TIMESTAMPTZ '2024-02-15 12:34:56+00') FROM events WHERE id = 1",
+        Type::Date,
+        Value::Date(19_782),
+    );
+    assert_single(
+        "SELECT last_day(DATE '2023-02-15') FROM events WHERE id = 1",
+        Type::Date,
+        Value::Date(19_416),
+    );
+    assert_single(
+        "SELECT last_day(DATE '0001-01-01 (BC)') FROM events WHERE id = 1",
+        Type::Date,
+        Value::Date(-719_498),
+    );
+    assert_single(
+        "SELECT last_day(NULL) FROM events WHERE id = 1",
+        Type::Date,
+        Value::Null,
+    );
+    assert_varchar(
+        "SELECT CAST(last_day(DATE '999999-12-31') AS VARCHAR) FROM events WHERE id = 1",
+        "999999-12-31",
+    );
+    assert_varchar(
+        "SELECT CAST(last_day(make_date(-5877641, 6, 25)) AS VARCHAR) FROM events WHERE id = 1",
+        "5877642-06-30 (BC)",
+    );
+
+    // TIME と文字列は束縛で拒否する
+    for sql in [
+        "SELECT last_day(TIME '12:00:00') FROM events WHERE id = 1",
+        "SELECT last_day('2024-02-15') FROM events WHERE id = 1",
+        "SELECT last_day(1) FROM events WHERE id = 1",
+    ] {
+        assert_eq!(
+            bind_error(sql),
+            BindErrorKind::Type,
+            "last_day の引数の型: {sql}"
+        );
+    }
+    // 引数の数が合わない場合は構文エラーになる
+    for sql in [
+        "SELECT last_day() FROM events WHERE id = 1",
+        "SELECT last_day(DATE '2024-01-01', DATE '2024-02-01') FROM events WHERE id = 1",
+    ] {
+        assert_eq!(
+            parse_error_kind(sql),
+            ParseErrorKind::Syntax,
+            "last_day の引数の数: {sql}"
+        );
+    }
+    // 月末が DATE の範囲を超える場合はオーバーフローになる
+    assert_eq!(
+        run_error("SELECT last_day(make_date(5881580, 7, 10)) FROM events WHERE id = 1"),
+        ExecErrorKind::Overflow,
+        "last_day の月の末日が DATE の範囲を超える"
+    );
+}
