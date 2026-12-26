@@ -643,6 +643,7 @@ version = "0.0.0"
 dependencies = [
  "ake",
  "ake-sql",
+ "ake-sql-fmt",
  "bytes",
  "noprop",
  "parquet",

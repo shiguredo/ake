@@ -17,6 +17,8 @@ parquet = { version = "60.3", default-features = false, features = ["zstd"] }
 [dev-dependencies]
 # 検証対象 (Sans I/O な SQL エンジン)
 ake-sql.workspace = true
+# 検証対象 (SQL フォーマッタ)
+ake-sql-fmt.workspace = true
 # PBT (Property-Based Testing) は noprop を使用する
 noprop = "0.2"
 # エンコードした Variant を読み戻して突き合わせるための、Apache 公式の Variant の実装
