@@ -3,27 +3,32 @@
 // 状態は signal で持ち、画面は値を読むだけにする。
 
 import { signal } from "@preact/signals";
-import type { JsonTable, SegmentInfo } from "@shiguredo/ake";
+import type { SegmentInfo } from "@shiguredo/ake";
 import { Store } from "@shiguredo/ake";
 
 import { runCompositePartitionDemo } from "./composite_partition.ts";
 import type { CompositePartitionRow } from "./composite_partition.ts";
-import { ICEBERG_SCAN, forgetFiles, runQuery } from "./duckdb.ts";
-import type { QueryResult } from "./duckdb.ts";
 import { NO_SHOWN_ERROR, clearedShownErrorOf, shownErrorOf } from "./error_display.ts";
 import type { ErrorSource, ShownError } from "./error_display.ts";
 import { runNullPartitionDemo } from "./null_partition.ts";
 import type { NullPartitionRow } from "./null_partition.ts";
 import { runPartitionEvolutionDemo } from "./partition_evolution.ts";
 import type { PartitionEvolutionRow } from "./partition_evolution.ts";
-import { STATS_SCHEMA, STATS_TABLE, statsRowsOf } from "./stats.ts";
+import {
+  DIRECTORY,
+  PRESETS,
+  collectRows,
+  displaySql,
+  forgetFiles,
+  openStatsTable,
+  runSampleQuery,
+} from "./sample.ts";
+import type { StatsTableHandle } from "./sample.ts";
+import { STATS_TABLE } from "./stats.ts";
 import { runStringIdentityDemo } from "./string_identity.ts";
 import type { StringIdentityRow } from "./string_identity.ts";
 import { startLoopback } from "./webrtc.ts";
 import type { Loopback } from "./webrtc.ts";
-
-/** OPFS の直下に作る、ストアのディレクトリの名前。examples-tests のスペックも同じ値を使う */
-const DIRECTORY = "ake-example";
 
 /**
  * このサンプルのタブが、ストアを開いている間だけ共有モードで保持するロックの名前
@@ -39,7 +44,7 @@ const DIRECTORY = "ake-example";
  * 根拠: Web Locks API (W3C Working Draft) の 2.3 節 "Modes and Scheduling" と
  * 2.6 節 "Termination of Locks"。Working Draft であり、将来変更される可能性がある。
  */
-const OPEN_LOCK = "ake-example:open";
+const OPEN_LOCK = `${DIRECTORY}:open`;
 
 /**
  * 保存したファイルを削除している間、削除するタブが排他モードで保持するロックの名前
@@ -53,7 +58,7 @@ const OPEN_LOCK = "ake-example:open";
  * 根拠: Web Locks API (W3C Working Draft) の 2.5 節 "Lock Requests" と 3.2.1 節
  * "The request() method"。Working Draft であり、将来変更される可能性がある。
  */
-const CLEAR_LOCK = "ake-example:clearing";
+const CLEAR_LOCK = `${DIRECTORY}:clearing`;
 
 /**
  * 保存したファイルの削除を、このサンプルを開いているほかのタブへ知らせるチャンネルの名前
@@ -61,21 +66,10 @@ const CLEAR_LOCK = "ake-example:clearing";
  * 根拠: HTML Standard (WHATWG Living Standard) の 9.5 節 "Broadcasting to other browsing
  * contexts"。送信したタブ自身には届かない。Living Standard であり、将来変更される可能性がある。
  */
-const CLEAR_CHANNEL = "ake-example:clear";
+const CLEAR_CHANNEL = `${DIRECTORY}:clear`;
 
 /** 削除を知らせるメッセージ */
 const CLEAR_MESSAGE = "clear";
-
-/** SQL の中でテーブルを参照する名前 */
-export const VIEW = "stats";
-
-/** データがない間に画面へ出す iceberg_scan の例 */
-const EXAMPLE_SOURCE = `iceberg_scan('opfs://${DIRECTORY}/tables/${STATS_TABLE}')`;
-
-/** プリセットの目印を、画面表示用の iceberg_scan に置き換える */
-function displaySql(sql: string): string {
-  return sql.replaceAll(ICEBERG_SCAN, EXAMPLE_SOURCE);
-}
 
 /** getStats() を呼び出す間隔 (ミリ秒) */
 const COLLECT_INTERVAL_MS = 1000;
@@ -104,47 +98,6 @@ const CLEAR_TIMEOUT_MS = 10_000;
 
 /** ほかのタブがストアを閉じたかを確かめ直す間隔 (ミリ秒) */
 const CLEAR_RETRY_INTERVAL_MS = 50;
-
-/** あらかじめ用意した SQL */
-export const PRESETS: readonly { readonly label: string; readonly sql: string }[] = [
-  {
-    label: "種類ごとの行数",
-    sql: `SELECT type, count(*) AS rows, CAST(min(stats_time) AS VARCHAR) AS first_time, CAST(max(stats_time) AS VARCHAR) AS last_time
-FROM ${ICEBERG_SCAN}
-GROUP BY type
-ORDER BY rows DESC`,
-  },
-  {
-    label: "パーティションごとの行数",
-    sql: `SELECT CAST(_ake_partition_start AS VARCHAR) AS partition_start_utc,
-       epoch_ms(_ake_partition_start) AS partition_start_ms, count(*) AS rows
-FROM ${ICEBERG_SCAN}
-GROUP BY _ake_partition_start
-ORDER BY _ake_partition_start DESC`,
-  },
-  {
-    label: "Data Channel の送信量",
-    sql: `-- 型付きのカラムで絞り込み、VARIANT のカラムから値を取り出す
-SELECT CAST(stats_time AS VARCHAR) AS stats_time,
-       CAST(payload.bytesSent AS BIGINT) AS bytes_sent,
-       CAST(payload.messagesSent AS BIGINT) AS messages_sent
-FROM ${ICEBERG_SCAN}
-WHERE type = 'data-channel' AND connection = 'caller'
-ORDER BY stats_time DESC
-LIMIT 10`,
-  },
-  {
-    label: "送信した映像",
-    sql: `SELECT CAST(stats_time AS VARCHAR) AS stats_time,
-       CAST(payload.framesEncoded AS BIGINT) AS frames_encoded,
-       CAST(payload.bytesSent AS BIGINT) AS bytes_sent,
-       CAST(payload.framesPerSecond AS DOUBLE) AS frames_per_second
-FROM ${ICEBERG_SCAN}
-WHERE type = 'outbound-rtp'
-ORDER BY stats_time DESC
-LIMIT 10`,
-  },
-];
 
 /**
  * ストアの状態
@@ -248,14 +201,17 @@ export const activeQuery = signal(displaySql(PRESETS[0]?.sql ?? ""));
 /** 画面に出している SQL。ユーザーが編集していなければ、実行結果に合わせて更新する */
 let displayedSql = activeQuery.value;
 
+/** 画面に表示するクエリの結果 */
+type SampleQueryResult = Awaited<ReturnType<typeof runSampleQuery>>;
+
 /** 直近のクエリの結果。確定済みのセグメントがまだなければ undefined */
-export const queryResult = signal<QueryResult | undefined>();
+export const queryResult = signal<SampleQueryResult | undefined>();
 
 /** 開いているストア。開いていない間は undefined */
 let store: Store | undefined;
 
 /** 統計情報を入れるテーブル。ストアを開いている間だけ値を持つ */
-let table: JsonTable | undefined;
+let table: StatsTableHandle | undefined;
 
 /** 統計情報の取得元の接続。収集していない間は undefined */
 let loopback: Loopback | undefined;
@@ -454,20 +410,15 @@ async function queryCommitted(sql: string): Promise<void> {
   if (store === undefined) {
     return;
   }
-  const snapshot = await store.snapshot();
-  try {
-    const result = await runQuery(snapshot, STATS_TABLE, VIEW, sql);
-    queryResult.value = result;
-    if (result !== undefined) {
-      activeQuery.value = result.sql;
-      // ユーザーが編集していなければ、画面の SQL も実行した内容に合わせる
-      if (queryText.value === displayedSql) {
-        queryText.value = result.sql;
-      }
-      displayedSql = result.sql;
+  const result = await runSampleQuery(store, sql);
+  queryResult.value = result;
+  if (result !== undefined) {
+    activeQuery.value = result.sql;
+    // ユーザーが編集していなければ、画面の SQL も実行した内容に合わせる
+    if (queryText.value === displayedSql) {
+      queryText.value = result.sql;
     }
-  } finally {
-    await snapshot.close();
+    displayedSql = result.sql;
   }
 }
 
@@ -550,15 +501,13 @@ async function collect(): Promise<void> {
     return;
   }
   try {
-    const rows = await statsRowsOf(loopback);
+    const rows = await collectRows(loopback);
     // 取得を待つ間にストアが閉じられた場合は、閉じたストアのテーブルへ追加しない
     if (table !== target) {
       return;
     }
-    for (const row of rows) {
-      target.appendJson(row);
-      appendedRows.value += 1;
-    }
+    target.appendRows(rows);
+    appendedRows.value += rows.length;
     // 前の周期の失敗は、この周期で取得できた時点で解消している
     clearShownError("collect");
   } catch (error) {
@@ -738,7 +687,7 @@ async function openStoreNow(): Promise<void> {
       );
     };
     // テーブルを取得できてから、開いたストアとして扱う
-    const openedTable = await opened.openJsonTable(STATS_TABLE, STATS_SCHEMA);
+    const openedTable = await openStatsTable(opened);
     store = opened;
     table = openedTable;
     storeStatus.value = "ready";
@@ -785,7 +734,7 @@ async function closeStoreNow(): Promise<void> {
     // 自動のクエリが確定済みのファイルを読み終えるのを待ってから閉じる
     await waitForAutoQuery();
     await closing?.close();
-    // 削除するファイルを、DuckDB-Wasm に登録したままにしない
+    // DuckDB-Wasm のサンプルでは、削除するファイルを登録したままにしない
     await forgetFiles();
   } finally {
     segments.value = [];

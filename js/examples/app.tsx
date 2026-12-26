@@ -3,9 +3,9 @@
 import type { SegmentInfo } from "@shiguredo/ake";
 import type { ComponentChildren, JSX } from "preact";
 
+import { PRESETS, sampleInfo } from "./sample.ts";
 import {
   HOUR_MS,
-  PRESETS,
   RETENTION_HOURS,
   activeQuery,
   appendedRows,
@@ -337,7 +337,7 @@ function OpfsTree(): JSX.Element {
 function Query(): JSX.Element {
   const result = queryResult.value;
   return (
-    <Section title="4. DuckDB-Wasm で集計する">
+    <Section title={sampleInfo.querySectionTitle}>
       <p class="mb-3 text-sm text-slate-600">
         集計方法を選ぶと、データを保存するたびに結果が更新されます。SQL
         を編集したら「今すぐ実行する」を押してください。
@@ -618,14 +618,16 @@ export function App(): JSX.Element {
   return (
     <main class="mx-auto flex max-w-4xl flex-col gap-4 p-4">
       <header>
-        <h1 class="text-2xl font-bold">Ake と DuckDB-Wasm Iceberg 拡張のサンプル</h1>
-        <p class="mt-1 text-sm text-slate-600">
-          WebRTC の統計情報を Ake で保存し、DuckDB-Wasm
-          で集計します。データはブラウザの外へ送りません。
-        </p>
-        <a class="mt-2 inline-block text-sm text-ake-700 underline" href="./encryption/">
-          Ake で暗号化のサンプル
-        </a>
+        <h1 class="text-2xl font-bold">{sampleInfo.title}</h1>
+        <p class="mt-1 text-sm text-slate-600">{sampleInfo.description}</p>
+        <div class="mt-2 flex flex-wrap gap-4">
+          <a class="inline-block text-sm text-ake-700 underline" href={sampleInfo.encryptionHref}>
+            Ake で暗号化のサンプル
+          </a>
+          <a class="inline-block text-sm text-ake-700 underline" href={sampleInfo.otherSampleHref}>
+            {sampleInfo.otherSampleLabel}
+          </a>
+        </div>
       </header>
       <Status />
       <Collector />

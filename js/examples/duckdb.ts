@@ -6,16 +6,8 @@ import duckdbWorkerUrl from "@duckdb/duckdb-wasm/dist/duckdb-browser-eh.worker.j
 import duckdbWasmUrl from "@duckdb/duckdb-wasm/dist/duckdb-eh.wasm?url";
 import type { CatalogSnapshot } from "@shiguredo/ake";
 
-/** クエリの結果。値は表示用の文字列にしてある */
-export interface QueryResult {
-  readonly columns: readonly string[];
-  readonly rows: readonly (readonly string[])[];
-  /** 実際に実行した SQL。iceberg_scan の呼び出しを展開したものである */
-  readonly sql: string;
-}
-
-/** SQL の中で iceberg_scan の呼び出しに置き換える目印 */
-export const ICEBERG_SCAN = "{{iceberg_scan}}";
+import type { DisplayQueryResult } from "./query_display.ts";
+import { ICEBERG_SCAN } from "./sql_placeholders.ts";
 
 /** 登録済みのパスはワーカーごとに管理する。別のワーカーに登録したファイルは参照できない。 */
 interface Duckdb {
@@ -210,7 +202,7 @@ export async function runQuery(
   table: string,
   view: string,
   sql: string,
-): Promise<QueryResult | undefined> {
+): Promise<DisplayQueryResult | undefined> {
   const record = snapshot.records.get(table);
   if (record === undefined || record.dataFiles.length === 0) {
     // リテンションなどでテーブルが空になった場合は、登録を解除する
@@ -245,7 +237,7 @@ export async function runQuery(
   // 現在のスナップショットへ結び直す。版を持たない SQL はそのまま最新版を読む
   const quotedTablePath = escapeRegExp(quote(tablePath));
   const tableScan = new RegExp(
-    `\\{\\{iceberg_scan\\}\\}|\\(SELECT \\*, \\d+ AS partition_ms FROM iceberg_scan\\(${quotedTablePath}(?:, version = '[^']*')?\\)\\) AS ake_scan|iceberg_scan\\(${quotedTablePath}(?:, version = '[^']*')?\\)`,
+    `${escapeRegExp(ICEBERG_SCAN)}|\\(SELECT \\*, \\d+ AS partition_ms FROM iceberg_scan\\(${quotedTablePath}(?:, version = '[^']*')?\\)\\) AS ake_scan|iceberg_scan\\(${quotedTablePath}(?:, version = '[^']*')?\\)`,
     "gu",
   );
   const expandedSql = sql.replaceAll(tableScan, scan);

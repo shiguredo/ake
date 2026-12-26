@@ -1,6 +1,6 @@
 // WebRTC の統計情報を Ake の JSON テーブルへ入れるための共通部分。
 //
-// メインのサンプルと暗号化のサンプルは、同じ形のテーブルへ同じように統計情報を追記する。
+// DuckDB-Wasm のサンプルと暗号化のサンプルは、同じ形のテーブルへ同じように統計情報を追記する。
 
 import type { JsonSchema } from "@shiguredo/ake";
 

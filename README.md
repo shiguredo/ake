@@ -413,7 +413,11 @@ try {
 
 [ブラウザでサンプルを試す](https://shiguredo.github.io/ake/) / [動かし方とソースコード](js/examples)
 
-WebRTC の統計情報を Browser Data Lake Ake で保存し、DuckDB-Wasm で集計します。データはブラウザの外へ送りません。
+WebRTC の統計情報を Browser Data Lake Ake で保存し、集計します。データはブラウザの外へ送りません。
+
+[ブラウザで DuckDB-Wasm のサンプルを試す](https://shiguredo.github.io/ake/duckdb-wasm/) / [動かし方とソースコード](js/examples/README.md#duckdb-wasm-で集計するサンプル)
+
+DuckDB-Wasm のサンプルでは、WebRTC の統計情報を JSON テーブルとして Ake に保存し、DuckDB-Wasm で集計します。
 
 [ブラウザで暗号化のサンプルを試す](https://shiguredo.github.io/ake/encryption/) / [動かし方とソースコード](js/examples/README.md#ake-で暗号化のサンプル)
 

@@ -585,7 +585,7 @@ function EncryptionApp(): JSX.Element {
           の統計情報を追記して、DuckDB-Wasm の Iceberg 拡張で集計します。
         </p>
         <a class="mt-2 inline-block text-sm text-ake-700 underline" href="../">
-          Ake と DuckDB-Wasm Iceberg 拡張のサンプルに戻る
+          Browser Data Lake Ake のサンプルに戻る
         </a>
       </header>
       <StatusMessage message={status.value} error={statusError.value} />
