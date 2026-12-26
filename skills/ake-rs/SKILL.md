@@ -42,7 +42,7 @@ Sans I/O / no_std な、追記専用のストレージエンジン。テーブ�
 | crate 名 | `ake` |
 | バージョン | 2026.1.0-canary.8 |
 | Rust Edition | 2024 |
-| 最小 Rust バージョン | 1.95 |
+| 最小 Rust バージョン | 1.101 |
 | ライセンス | Apache-2.0 |
 | 直接の依存 | `nojson` (JSON のパーサー)、`shiguredo_zstd` (Zstandard) |
 
@@ -85,7 +85,7 @@ use ake::parquet::schema::{DataType, Field, Schema};
 
 ## クイックスタート
 
-エンジンは I/O を行わない。`poll_action()` で得た操作を呼び出し側が実行し、その結果を `handle_event()` で通知する。次の例は、メモリ上のバイト列をストレージに見立てている。同じ内容が `examples/memory_store.rs` にあり、`cargo run --example memory_store` で実行できる。
+エンジンは I/O を行わない。`poll_action()` で得た操作を呼び出し側が実行し、その結果を `handle_event()` で通知する。次の例は、メモリ上のバイト列をストレージに見立てている。同じ内容が `ake/examples/memory_store.rs` にあり、`cargo run -p ake --example memory_store` で実行できる。
 
 ```rust
 use std::collections::BTreeMap;
@@ -197,7 +197,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-`examples/native_store.rs` には、エンジンと `std::fs` による I/O を専用スレッドで動かす例がある (`cargo run --example native_store`)。
+`ake/examples/native_store.rs` には、エンジンと `std::fs` による I/O を専用スレッドで動かす例がある (`cargo run -p ake --example native_store`)。
 
 ## エンジンの動かし方
 

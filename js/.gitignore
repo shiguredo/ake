@@ -6,6 +6,7 @@ dist/
 
 # scripts/build-wasm.mjs が ake-wasm から生成する、境界のコード・型定義・.wasm
 src/wasm/
+src/wasm-sql/
 
 # npm へ公開するときに、リポジトリのルートからコピーする README
 README.md

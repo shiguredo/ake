@@ -1,26 +1,13 @@
-[package]
-name = "ake"
-version.workspace = true
-edition.workspace = true
-rust-version.workspace = true
-description = "Sans I/O Append-only Storage Engine"
-readme = "README.md"
-repository.workspace = true
-license.workspace = true
-include = ["/LICENSE", "/README.md", "/avro/**", "/src/**"]
-
-[dependencies]
-# JSON を Variant の値へ変換するためのパーサー
-# no_std で使うため default-features を無効にする
-nojson = { version = "0.3", default-features = false }
-# no_std 対応の Zstandard 実装 (Parquet のページの圧縮と伸長に使う)
-shiguredo_zstd = "2026.1"
-
 [workspace]
 resolver = "3"
 members = [
+  "ake",
+  "ake-sql",
+  "ake-sql-bench",
+  "ake-sql-iceberg",
+  "ake-sql-wasm",
+  "ake-wasm",
   "pbt",
-  "wasm",
 ]
 exclude = [
   "fuzz",
@@ -29,24 +16,44 @@ exclude = [
 [workspace.package]
 version = "2026.1.0-canary.8"
 edition = "2024"
-rust-version = "1.95"
+rust-version = "1.101"
 repository = "https://github.com/shiguredo/ake"
 license = "Apache-2.0"
 
 [workspace.dependencies]
-# Sans I/O なストレージエンジン本体 (ワークスペースのルートのクレート)
-ake = { path = "." }
+# Sans I/O なストレージエンジン本体
+ake = { path = "ake" }
+
+# Sans I/O な SQL エンジン
+ake-sql = { path = "ake-sql" }
+
+# Iceberg のスナップショットを ake-sql のバッチへ変換するスキャン層
+ake-sql-iceberg = { path = "ake-sql-iceberg" }
+
+# ハッシュ表の参照に使う (no_std と alloc で動く)
+hashbrown = { version = "0.17", default-features = false, features = ["default-hasher"] }
+# JSON を Variant の値へ変換するためのパーサー
+# no_std で使うため default-features を無効にする
+nojson = { version = "0.3", default-features = false }
+# JavaScript との境界のコードと TypeScript の型定義の生成
+wasm-bindgen = "0.2"
 
 # noprop は panic 必須 (パニックでケース失敗を検出するため)
 # test プロファイルは dev プロファイルの panic 設定を引き継ぐため dev 側に指定する
 [profile.dev]
 panic = "unwind"
 
-# 配布する .wasm のサイズと実行速度のための設定
-# ライブラリクレートは利用側のプロファイルでビルドされるため、影響するのは ake-wasm だけである
-#
-# strip は指定しない。strip すると target_features セクションが消え、wasm-bindgen が
-# 有効な Wasm の機能を検出できなくなるためである。代わりに .wasm は大きくなる
+# ネイティブの release ビルドとベンチマークの設定
 [profile.release]
 lto = true
 codegen-units = 1
+
+# 配布する .wasm のサイズを優先する設定
+# opt-level = "s" はサイズと実行速度のバランスを取り、wasm-opt と組み合わせる
+#
+# strip は指定しない。strip すると target_features セクションが消え、wasm-bindgen が
+# 有効な Wasm の機能を検出できなくなるためである。代わりに wasm-opt で削る
+[profile.wasm-release]
+inherits = "release"
+opt-level = "s"
+panic = "abort"

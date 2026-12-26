@@ -74,6 +74,8 @@ import type {
   TableFieldIds,
 } from "../schema.ts";
 import { parseSealedSegmentPath } from "../segment_path.ts";
+import { querySql } from "../sql/client.ts";
+import type { QueryOptions, QueryResult } from "../sql/types.ts";
 import {
   Store,
   isStorePartitionSpecMismatchError,
@@ -4318,6 +4320,46 @@ export class IcebergStore {
       { decrypt: true },
     );
     return rows;
+  }
+
+  /**
+   * SQL でテーブルを読む
+   *
+   * SQL は DuckDB-Wasm 互換 SQL のほんの一部である。ブラウザで Ake にため込んだ
+   * データを解析する場合は、DuckDB-Wasm を検討すること。
+   * `FROM <テーブル名>` でテーブルを指定する。`JOIN` で複数のテーブルを結合できる。
+   * 結果は列指向で返す。DuckDB-Wasm で同じ問い合わせを実行する場合は、`FROM` を
+   * `iceberg_scan('<テーブルの場所>')` に置き換える。
+   *
+   * SQL の実行は専用の Worker で行い、SQL の Wasm はクエリのたびに読み込む。
+   * `signal` で中止でき、読み取る行数とメモリには上限を指定できる。
+   *
+   * JSON テーブルは未対応である。JSON テーブルを指定した場合は例外を投げる。
+   */
+  query(sql: string, options: QueryOptions = {}): Promise<QueryResult> {
+    if (this.#closed) {
+      throw new Error("store is closed");
+    }
+    validateOptions("Store.query", options, [
+      "signal",
+      "maxRows",
+      "maxBytes",
+      "maxPageBytes",
+      "maxFileBytes",
+    ]);
+    if (typeof sql !== "string") {
+      throw new TypeError(`Store.query.sql must be a string: actual=${typeof sql}`);
+    }
+    return this.withSnapshot(
+      (snapshot) =>
+        querySql({
+          snapshot,
+          sql,
+          options,
+          isRegisteredTable: (table) => this.#tables.has(table),
+        }),
+      { decrypt: true },
+    );
   }
 
   /**

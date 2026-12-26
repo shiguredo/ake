@@ -1,0 +1,691 @@
+// SQL の差分テスト用のページ。
+//
+// 同じ問い合わせを Ake の Store.query() と DuckDB-Wasm の iceberg_scan に実行し、
+// 結果が一致することを確かめる。Ake は FROM テーブル名、DuckDB は FROM iceberg_scan(...) を使う。
+
+import type {
+  CatalogRecord,
+  CatalogSnapshot,
+  QueryColumn,
+  QueryColumnType,
+  QueryResult,
+} from "@shiguredo/ake";
+import { Store } from "@shiguredo/ake";
+
+import { DuckDbIceberg } from "./iceberg/duckdb.ts";
+
+/** SQL のシナリオ 1 つ分の結果 */
+export interface SqlScenarioResult {
+  /** シナリオの名前 */
+  readonly name: string;
+  /** 成功したかどうか */
+  readonly ok: boolean;
+  /** 成功したときの詳細 */
+  readonly details: Readonly<Record<string, unknown>>;
+  /** 失敗したときのエラー */
+  readonly error: string | undefined;
+}
+
+/** エラーを短い文字列にする */
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+/** エラーメッセージに載せる値の短い表現 */
+function describeValue(value: unknown): string {
+  if (value === undefined) {
+    return "undefined";
+  }
+  if (typeof value === "string") {
+    return value;
+  }
+  if (typeof value === "number" || typeof value === "bigint" || typeof value === "boolean") {
+    return String(value);
+  }
+  if (value instanceof Uint8Array) {
+    return `Uint8Array(${value.byteLength})`;
+  }
+  if (typeof value === "object" && value !== null) {
+    const constructor: unknown = Reflect.get(value, "constructor");
+    const name: unknown =
+      typeof constructor === "function" ? Reflect.get(constructor, "name") : undefined;
+    const keys = Reflect.ownKeys(value)
+      .map((key) => (typeof key === "string" ? key : "symbol"))
+      .join(",");
+    return `${typeof name === "string" ? name : "object"}(${keys})`;
+  }
+  return typeof value;
+}
+
+/** 独自の toString を持つオブジェクトを文字列にする */
+function bigNumText(value: unknown): string | undefined {
+  if (typeof value !== "object" || value === null) {
+    return undefined;
+  }
+  const method: unknown = Reflect.get(value, "toString");
+  if (typeof method !== "function" || method === Object.prototype.toString) {
+    return undefined;
+  }
+  const text: unknown = Reflect.apply(method, value, []);
+  return typeof text === "string" ? text : undefined;
+}
+
+/** シナリオを実行し、例外を結果にまとめる */
+async function runScenario(
+  name: string,
+  body: () => Promise<Readonly<Record<string, unknown>>>,
+): Promise<SqlScenarioResult> {
+  try {
+    return { name, ok: true, details: await body(), error: undefined };
+  } catch (error) {
+    return { name, ok: false, details: {}, error: errorMessage(error) };
+  }
+}
+
+/** カタログレコードのデータファイルを、スナップショットのセグメントから File にする */
+async function filesOfRecord(
+  snapshot: CatalogSnapshot,
+  table: string,
+  record: CatalogRecord,
+): Promise<readonly File[]> {
+  const segments = new Map(
+    snapshot.segments
+      .filter((segment) => segment.table === table)
+      .map((segment) => [segment.path, segment]),
+  );
+  const files: File[] = [];
+  for (const dataFile of record.dataFiles) {
+    const segment = segments.get(dataFile.relativePath);
+    if (segment === undefined) {
+      throw new Error(`data file is missing: path=${dataFile.relativePath}`);
+    }
+    files.push(await snapshot.getFile(segment));
+  }
+  return files;
+}
+
+/** カタログレコードの削除ファイルを、DuckDB へ登録する形にする */
+async function deleteFilesOfRecord(
+  snapshot: CatalogSnapshot,
+  record: CatalogRecord,
+): Promise<readonly { readonly path: string; readonly file: File }[]> {
+  const files: { readonly path: string; readonly file: File }[] = [];
+  for (const deleteFile of record.deleteFiles ?? []) {
+    files.push({
+      path: deleteFile.puffinPath,
+      file: await snapshot.getDeleteFile(deleteFile),
+    });
+  }
+  return files;
+}
+
+/** Arrow の行から、指定したカラムの値を読む */
+function readValue(row: unknown, column: string): unknown {
+  if (typeof row !== "object" || row === null) {
+    throw new Error(`unexpected row: column=${column}, rowType=${typeof row}`);
+  }
+  return Reflect.get(row, column);
+}
+
+/** Ake の結果の、指定した行の値を取り出す */
+function akeValueAt(column: QueryColumn, index: number): unknown {
+  if (column.validity !== undefined && column.validity[index] === 0) {
+    return undefined;
+  }
+  const { values } = column;
+  switch (column.type) {
+    case "boolean": {
+      if (!(values instanceof Uint8Array)) {
+        throw new TypeError(`unexpected boolean column values: column=${column.name}`);
+      }
+      return (values[index] ?? 0) !== 0;
+    }
+    case "int32": {
+      if (!(values instanceof Int32Array)) {
+        throw new TypeError(`unexpected int32 column values: column=${column.name}`);
+      }
+      return String(values[index] ?? 0);
+    }
+    case "int64": {
+      if (!(values instanceof BigInt64Array)) {
+        throw new TypeError(`unexpected int64 column values: column=${column.name}`);
+      }
+      return (values[index] ?? 0n).toString();
+    }
+    case "int128": {
+      if (!Array.isArray(values)) {
+        throw new TypeError(`unexpected int128 column values: column=${column.name}`);
+      }
+      const value: unknown = values[index];
+      if (typeof value !== "bigint") {
+        throw new TypeError(`unexpected int128 value: column=${column.name}`);
+      }
+      return value.toString();
+    }
+    case "float32": {
+      if (!(values instanceof Float32Array)) {
+        throw new TypeError(`unexpected float32 column values: column=${column.name}`);
+      }
+      return values[index] ?? 0;
+    }
+    case "float64": {
+      if (!(values instanceof Float64Array)) {
+        throw new TypeError(`unexpected float64 column values: column=${column.name}`);
+      }
+      return values[index] ?? 0;
+    }
+    case "string": {
+      if (!Array.isArray(values)) {
+        throw new TypeError(`unexpected string column values: column=${column.name}`);
+      }
+      const value: unknown = values[index];
+      if (typeof value !== "string") {
+        throw new TypeError(`unexpected string value: column=${column.name}`);
+      }
+      return value;
+    }
+    case "binary": {
+      if (!Array.isArray(values)) {
+        throw new TypeError(`unexpected binary column values: column=${column.name}`);
+      }
+      const value: unknown = values[index];
+      if (!(value instanceof Uint8Array)) {
+        throw new TypeError(`unexpected binary value: column=${column.name}`);
+      }
+      return value;
+    }
+    case "null": {
+      return undefined;
+    }
+  }
+}
+
+/** DuckDB の値を、Ake の結果と同じ形にする */
+function duckValueOf(type: QueryColumnType, column: string, value: unknown): unknown {
+  if (value === null || value === undefined) {
+    return undefined;
+  }
+  switch (type) {
+    case "boolean": {
+      if (typeof value === "boolean") {
+        return value;
+      }
+      throw new Error(
+        `unexpected DuckDB boolean value: column=${column}, value=${describeValue(value)}, type=${typeof value}`,
+      );
+    }
+    case "int32":
+    case "int64":
+    case "int128": {
+      if (type === "int128") {
+        // DuckDB-Wasm は HUGEINT を Arrow の DecimalBigNum で返す
+        const text = bigNumText(value);
+        if (text !== undefined && /^-?[0-9]+$/u.test(text)) {
+          return text;
+        }
+      }
+      if (typeof value === "bigint") {
+        return value.toString();
+      }
+      if (typeof value === "number") {
+        return String(value);
+      }
+      if (typeof value === "string") {
+        return value;
+      }
+      throw new Error(
+        `unexpected DuckDB integer value: column=${column}, value=${describeValue(value)}, type=${typeof value}`,
+      );
+    }
+    case "float32":
+    case "float64": {
+      if (typeof value === "number") {
+        return value;
+      }
+      if (typeof value === "bigint") {
+        return Number(value);
+      }
+      throw new Error(
+        `unexpected DuckDB float value: column=${column}, value=${describeValue(value)}, type=${typeof value}`,
+      );
+    }
+    case "string": {
+      if (typeof value === "string") {
+        return value;
+      }
+      throw new Error(
+        `unexpected DuckDB string value: column=${column}, value=${describeValue(value)}, type=${typeof value}`,
+      );
+    }
+    case "binary": {
+      if (value instanceof Uint8Array) {
+        return value;
+      }
+      throw new Error(
+        `unexpected DuckDB binary value: column=${column}, value=${describeValue(value)}, type=${typeof value}`,
+      );
+    }
+    case "null": {
+      return undefined;
+    }
+  }
+}
+
+/** 浮動小数点数の値を比べる */
+function floatsEqual(left: number, right: number): boolean {
+  if (Number.isNaN(left) || Number.isNaN(right)) {
+    return Number.isNaN(left) && Number.isNaN(right);
+  }
+  const scale = Math.max(1, Math.abs(left), Math.abs(right));
+  return Math.abs(left - right) <= 1e-6 * scale;
+}
+
+/** 2 つの値を比べる */
+function valuesEqual(type: QueryColumnType, left: unknown, right: unknown): boolean {
+  if (left === undefined || right === undefined) {
+    return left === undefined && right === undefined;
+  }
+  if (type === "float32" || type === "float64") {
+    if (typeof left !== "number" || typeof right !== "number") {
+      return false;
+    }
+    return floatsEqual(left, right);
+  }
+  if (type === "binary") {
+    if (!(left instanceof Uint8Array) || !(right instanceof Uint8Array)) {
+      return false;
+    }
+    if (left.byteLength !== right.byteLength) {
+      return false;
+    }
+    return left.every((byte, index) => byte === right[index]);
+  }
+  return left === right;
+}
+
+/** Ake の結果と DuckDB の行が一致することを確かめる */
+function assertQueryResult(sql: string, ake: QueryResult, duckRows: readonly unknown[]): void {
+  if (duckRows.length !== ake.rowCount) {
+    throw new Error(
+      `row count mismatch: sql=${sql}, ake=${ake.rowCount}, duckdb=${duckRows.length}`,
+    );
+  }
+  for (const column of ake.columns) {
+    for (let index = 0; index < ake.rowCount; index += 1) {
+      const row = duckRows[index];
+      const left = akeValueAt(column, index);
+      const right = duckValueOf(column.type, column.name, readValue(row, column.name));
+      if (!valuesEqual(column.type, left, right)) {
+        throw new Error(
+          `value mismatch: sql=${sql}, column=${column.name}, row=${index}, ake=${describeValue(left)}, duckdb=${describeValue(right)}`,
+        );
+      }
+    }
+  }
+}
+
+/** Ake の SQL と、その FROM だけを DuckDB 向けに置き換えた SQL */
+interface QueryPair {
+  /** Ake で実行する SQL */
+  readonly ake: string;
+  /** DuckDB で実行する SQL */
+  readonly duckdb: string;
+}
+
+/** 同じ問い合わせを Ake と DuckDB で実行し、結果を比べる */
+async function compareQueries(
+  store: Store,
+  duckdb: DuckDbIceberg,
+  queries: readonly QueryPair[],
+): Promise<number> {
+  let compared = 0;
+  for (const query of queries) {
+    const ake = await store.query(query.ake);
+    const duckRows = await duckdb.query(query.duckdb);
+    assertQueryResult(query.ake, ake, duckRows);
+    compared += 1;
+  }
+  return compared;
+}
+
+/** 基本のテーブルのスキーマ */
+const SQL_SCHEMA = {
+  id: "int64",
+  kind: "string",
+  value: "int32?",
+  score: "float32?",
+  flag: "boolean?",
+  payload: "binary?",
+} as const;
+
+/** 基本のシナリオ */
+async function basicScenario(): Promise<Readonly<Record<string, unknown>>> {
+  const directory = `sql-basic-${crypto.randomUUID()}`;
+  const tableName = "events";
+  const store = await Store.open({
+    directory,
+    compaction: { automatic: false },
+  });
+  let snapshot: CatalogSnapshot | undefined;
+  const duckdb = new DuckDbIceberg();
+  try {
+    const table = await store.openTable(tableName, SQL_SCHEMA);
+    table.append({
+      id: 1n,
+      kind: "audio",
+      value: 10,
+      score: 0.5,
+      flag: true,
+      payload: new Uint8Array([1, 2, 3]),
+    });
+    table.append({
+      id: 2n,
+      kind: "video",
+      value: 20,
+      score: 1.5,
+      flag: false,
+      payload: new Uint8Array([4, 5]),
+    });
+    table.append({
+      id: 3n,
+      kind: "audio",
+    });
+    await store.commit();
+    table.append({
+      id: 4n,
+      kind: "video",
+      value: 40,
+      score: 2.5,
+      flag: true,
+      payload: new Uint8Array([6]),
+    });
+    table.append({
+      id: 5n,
+      kind: "audio",
+      value: 50,
+      score: 3.5,
+      flag: false,
+      payload: new Uint8Array(),
+    });
+    await store.commit();
+    // 削除ベクターを適用する
+    await store.deleteWhere(tableName, (row) => {
+      const id = Number(row["id"]);
+      return id === 1 || id === 2;
+    });
+    await store.commit();
+
+    const labels = await store.openTable("labels", { id: "int64", label: "string?" });
+    labels.append({ id: 3n, label: "three" });
+    labels.append({ id: 4n, label: "four" });
+    labels.append({ id: 6n, label: "six" });
+    await store.commit();
+
+    snapshot = await store.snapshot();
+    const record = snapshot.records.get(tableName);
+    if (record === undefined) {
+      throw new Error("catalog record is missing");
+    }
+    const labelsRecord = snapshot.records.get("labels");
+    if (labelsRecord === undefined) {
+      throw new Error("labels catalog record is missing");
+    }
+    await duckdb.open();
+    await duckdb.register(
+      record,
+      await filesOfRecord(snapshot, tableName, record),
+      await deleteFilesOfRecord(snapshot, record),
+    );
+    await duckdb.register(labelsRecord, await filesOfRecord(snapshot, "labels", labelsRecord));
+
+    const scan = `iceberg_scan('${record.tablePath}', version = '${record.version}')`;
+    const labelsScan = `iceberg_scan('${labelsRecord.tablePath}', version = '${labelsRecord.version}')`;
+    const singleTemplates = [
+      "SELECT count(*) AS n FROM {from}",
+      "SELECT kind, count(*) AS n, sum(score) AS total FROM {from} GROUP BY kind ORDER BY kind",
+      "SELECT id, kind, value, score, flag, payload FROM {from} ORDER BY id",
+      "SELECT id, value FROM {from} WHERE value IS NULL ORDER BY id",
+      "SELECT DISTINCT kind FROM {from} ORDER BY kind",
+      "SELECT id, value FROM {from} WHERE id IN (1, 3, 5) ORDER BY id",
+      "SELECT id, value FROM {from} WHERE value BETWEEN 10 AND 40 ORDER BY id",
+      "SELECT id, value FROM {from} ORDER BY value DESC NULLS LAST, id LIMIT 4 OFFSET 1",
+      "SELECT avg(score) AS avg_score, min(value) AS min_value, max(value) AS max_value FROM {from}",
+      "SELECT count(*) AS n FROM {from} WHERE id > 100",
+      "SELECT id FROM {from} WHERE id > 100",
+      "SELECT NULL AS nothing FROM {from} LIMIT 1",
+    ];
+    const singleQueries = singleTemplates.map((sql) => ({
+      ake: sql.replace("{from}", "events"),
+      duckdb: sql.replace("{from}", scan),
+    }));
+    const expressionTemplates = [
+      "SELECT id, CASE WHEN value IS NULL THEN 'missing' WHEN value > 30 THEN 'high' ELSE 'low' END AS label FROM {from} ORDER BY id",
+      "SELECT id, CASE kind WHEN 'audio' THEN 1 WHEN 'video' THEN 2 ELSE 0 END AS k FROM {from} ORDER BY id",
+      "SELECT id, CASE WHEN value > 30 THEN 'big' END AS label FROM {from} ORDER BY id",
+      "SELECT id, COALESCE(value, -1) AS v FROM {from} ORDER BY id",
+      "SELECT id, CAST(value AS BIGINT) AS v FROM {from} ORDER BY id",
+      "SELECT id, CAST(score AS INTEGER) AS v FROM {from} ORDER BY id",
+      "SELECT id, CAST(flag AS INTEGER) AS v FROM {from} ORDER BY id",
+      "SELECT id, CAST(id AS VARCHAR) AS v FROM {from} ORDER BY id",
+      "SELECT id, CAST('123' AS INTEGER) AS v FROM {from} ORDER BY id",
+      "SELECT id, CAST(1.5 AS INTEGER) AS v FROM {from} ORDER BY id",
+      "SELECT id, CAST(2.5 AS INTEGER) AS v FROM {from} ORDER BY id",
+      "SELECT id, CAST(-1.5 AS INTEGER) AS v FROM {from} ORDER BY id",
+      "SELECT id FROM {from} WHERE kind LIKE 'a%' ORDER BY id",
+      "SELECT id FROM {from} WHERE kind LIKE 'a___o' ORDER BY id",
+      "SELECT id FROM {from} WHERE kind ILIKE 'A%' ORDER BY id",
+      "SELECT id FROM {from} WHERE kind NOT LIKE 'a%' ORDER BY id",
+      "SELECT id, kind LIKE 'a%' AS m FROM {from} ORDER BY id",
+      "SELECT count(DISTINCT kind) AS n FROM {from}",
+      "SELECT count(DISTINCT value) AS n FROM {from}",
+      "SELECT sum(DISTINCT value) AS s FROM {from}",
+      "SELECT count(*) FILTER (WHERE kind = 'audio') AS n FROM {from}",
+      "SELECT count(*) FILTER (WHERE value IS NOT NULL) AS n FROM {from}",
+      "SELECT sum(value) FILTER (WHERE kind = 'audio') AS s FROM {from}",
+      "SELECT count(DISTINCT kind) FILTER (WHERE value > 45) AS n FROM {from}",
+      "SELECT kind, count(*) FILTER (WHERE value IS NOT NULL) AS n FROM {from} GROUP BY kind ORDER BY kind",
+      "SELECT kind, count(*) FILTER (WHERE value > 45) AS n FROM {from} GROUP BY kind HAVING count(*) FILTER (WHERE value > 45) > 0 ORDER BY kind",
+    ];
+    const expressionQueries = expressionTemplates.map((sql) => ({
+      ake: sql.replace("{from}", "events"),
+      duckdb: sql.replace("{from}", scan),
+    }));
+    const joinTemplates = [
+      "SELECT events.id AS event_id, labels.label AS label FROM {events} JOIN {labels} ON events.id = labels.id ORDER BY events.id",
+      "SELECT events.id AS event_id, labels.label AS label FROM {events} LEFT JOIN {labels} ON events.id = labels.id ORDER BY events.id",
+      "SELECT events.id AS event_id, labels.label AS label FROM {events} RIGHT JOIN {labels} ON events.id = labels.id ORDER BY labels.id",
+      "SELECT events.id AS event_id, labels.label AS label FROM {events} FULL JOIN {labels} ON events.id = labels.id ORDER BY events.id NULLS LAST, labels.id",
+      "SELECT count(*) AS n FROM {events} CROSS JOIN {labels}",
+      "SELECT events.id AS event_id, labels.id AS label_id FROM {events} JOIN {labels} ON events.id < labels.id ORDER BY events.id, labels.id",
+      "SELECT labels.id AS label_id, events.kind AS kind FROM {labels} JOIN {events} ON labels.id = events.id WHERE labels.id < 5 ORDER BY labels.id",
+    ];
+    const joinQueries = joinTemplates.map((sql) => ({
+      ake: sql.replace("{events}", "events").replace("{labels}", "labels"),
+      duckdb: sql
+        .replace("{events}", `${scan} AS events`)
+        .replace("{labels}", `${labelsScan} AS labels`),
+    }));
+    const selfJoin = {
+      ake: "SELECT count(*) AS n FROM events AS a JOIN events AS b ON a.id = b.id",
+      duckdb: `SELECT count(*) AS n FROM ${scan} AS a JOIN ${scan} AS b ON a.id = b.id`,
+    };
+    const setTemplates = [
+      "SELECT id FROM {events} WHERE id = 3 UNION SELECT id FROM {events} WHERE id = 4 ORDER BY id",
+      "SELECT id FROM {events} UNION SELECT id FROM {labels} ORDER BY id",
+      "SELECT id FROM {events} UNION ALL SELECT id FROM {labels} ORDER BY id",
+      "SELECT id FROM {events} INTERSECT SELECT id FROM {labels} ORDER BY id",
+      "SELECT id FROM {events} EXCEPT SELECT id FROM {labels} ORDER BY id",
+      "SELECT id FROM {events} UNION SELECT id FROM {labels} EXCEPT SELECT id FROM {labels} ORDER BY id",
+      "SELECT value FROM {events} UNION SELECT id FROM {labels} ORDER BY value",
+      "SELECT events.id FROM {events} JOIN {labels} ON events.id = labels.id UNION SELECT id FROM {labels} ORDER BY id",
+      "SELECT id FROM {events} UNION SELECT id FROM {labels} ORDER BY 1 DESC LIMIT 2 OFFSET 1",
+    ];
+    const setQueries = setTemplates.map((sql) => ({
+      ake: sql.replaceAll("{events}", "events").replaceAll("{labels}", "labels"),
+      duckdb: sql
+        .replaceAll("{events}", `${scan} AS events`)
+        .replaceAll("{labels}", `${labelsScan} AS labels`),
+    }));
+    const subqueryTemplates = [
+      "SELECT t.id FROM (SELECT id FROM {events} WHERE id > 3) AS t ORDER BY t.id",
+      "SELECT count(*) AS n FROM (SELECT id FROM {events} UNION SELECT id FROM {labels}) AS t",
+      "SELECT id, (SELECT max(id) FROM {labels}) AS max_label FROM {events} ORDER BY id",
+      "SELECT (SELECT id FROM {labels} WHERE id = 100) AS missing FROM {events} LIMIT 1",
+      "SELECT id, (SELECT count(*) FROM {labels}) AS label_count FROM {events} ORDER BY id",
+      "SELECT id FROM {events} WHERE id IN (SELECT id FROM {labels}) ORDER BY id",
+      "SELECT id FROM {events} WHERE id NOT IN (SELECT id FROM {labels}) ORDER BY id",
+      "SELECT id FROM {events} WHERE value NOT IN (SELECT value FROM {events}) ORDER BY id",
+      "SELECT id FROM {events} WHERE EXISTS (SELECT 1 FROM {labels} WHERE id = 4) ORDER BY id",
+      "SELECT id FROM {events} WHERE NOT EXISTS (SELECT 1 FROM {labels} WHERE id = 100) ORDER BY id",
+      "SELECT id FROM {events} WHERE id IN (SELECT id FROM {labels} WHERE id IN (SELECT id FROM {events})) ORDER BY id",
+      "SELECT events.id FROM {events} JOIN (SELECT id FROM {labels}) AS t ON events.id = t.id ORDER BY events.id",
+      "SELECT id FROM {events} WHERE id IN (SELECT id FROM {labels}) UNION SELECT id FROM {events} WHERE id > 4 ORDER BY id",
+      "SELECT id FROM {events} WHERE EXISTS (SELECT 1 FROM {labels} JOIN {events2} ON labels.id = e2.id) ORDER BY id",
+      "SELECT id FROM {events} WHERE EXISTS (SELECT 1 FROM {labels} WHERE labels.id = events.id) ORDER BY id",
+      "SELECT id FROM {events} WHERE NOT EXISTS (SELECT 1 FROM {labels} WHERE labels.id = events.id) ORDER BY id",
+      "SELECT id, (SELECT count(*) FROM {labels} WHERE labels.id = events.id) AS n FROM {events} ORDER BY id",
+      "SELECT id FROM {events} WHERE id IN (SELECT labels.id FROM {labels} WHERE labels.id = events.id) ORDER BY id",
+      "SELECT id FROM {events} WHERE id NOT IN (SELECT labels.id FROM {labels} WHERE labels.id = events.id) ORDER BY id",
+      "SELECT e2.id FROM {events2} WHERE EXISTS (SELECT 1 FROM {labels} WHERE labels.id = e2.id) ORDER BY e2.id",
+      "SELECT id FROM {events} WHERE EXISTS (SELECT 1 FROM {labels} WHERE labels.id = events.id AND EXISTS (SELECT 1 FROM {events2} WHERE e2.id = labels.id AND e2.id = events.id)) ORDER BY id",
+      "SELECT kind, count(*) AS n FROM {events} WHERE EXISTS (SELECT 1 FROM {labels} WHERE labels.id = events.id) GROUP BY kind ORDER BY kind",
+      "SELECT sum((SELECT count(*) FROM {labels} WHERE labels.id = events.id)) AS total FROM {events}",
+      "SELECT id FROM {events} ORDER BY (SELECT count(*) FROM {labels} WHERE labels.id = events.id), id",
+      "SELECT events.id, labels.label FROM {events} JOIN {labels} ON events.id = labels.id AND EXISTS (SELECT 1 FROM {labels} WHERE labels.id = events.id) ORDER BY events.id, labels.label",
+    ];
+    const subqueryQueries = subqueryTemplates.map((sql) => ({
+      ake: sql
+        .replaceAll("{events2}", "events AS e2")
+        .replaceAll("{events}", "events")
+        .replaceAll("{labels}", "labels"),
+      duckdb: sql
+        .replaceAll("{events2}", `${scan} AS e2`)
+        .replaceAll("{events}", `${scan} AS events`)
+        .replaceAll("{labels}", `${labelsScan} AS labels`),
+    }));
+    const cteTemplates = [
+      "WITH recent AS (SELECT id, kind FROM {events} WHERE id > 3) SELECT id, kind FROM recent ORDER BY id",
+      "WITH recent(x) AS (SELECT id FROM {events} WHERE id > 3) SELECT x FROM recent ORDER BY x",
+      "WITH a AS (SELECT id FROM {events} WHERE id > 3), b AS (SELECT id FROM a WHERE id < 5) SELECT id FROM b ORDER BY id",
+      "WITH e AS (SELECT id FROM {events}) SELECT a.id FROM e AS a JOIN e AS b ON a.id = b.id ORDER BY a.id",
+      "WITH ids AS (SELECT id FROM {labels}) SELECT id FROM {events} WHERE id IN (SELECT id FROM ids) ORDER BY id",
+      "WITH ids AS (SELECT id FROM {labels}) SELECT id FROM {events} UNION SELECT id FROM ids ORDER BY id",
+      "WITH labels AS (SELECT id FROM {events} WHERE id = 3) SELECT id FROM labels ORDER BY id",
+      "WITH l AS (SELECT id FROM {labels} ORDER BY id LIMIT 2) SELECT events.id FROM {events} JOIN l ON events.id = l.id ORDER BY events.id",
+      "WITH unused AS (SELECT id FROM {labels}) SELECT id FROM {events} WHERE id = 3",
+      "WITH joined AS (SELECT events.id FROM {events} JOIN {labels} ON events.id = labels.id) SELECT id FROM joined ORDER BY id",
+      "WITH ids AS (SELECT id FROM {labels} WHERE id IN (SELECT id FROM {events})) SELECT id FROM ids ORDER BY id",
+    ];
+    const cteQueries = cteTemplates.map((sql) => ({
+      ake: sql.replaceAll("{events}", "events").replaceAll("{labels}", "labels"),
+      duckdb: sql
+        .replaceAll("{events}", `${scan} AS events`)
+        .replaceAll("{labels}", `${labelsScan} AS labels`),
+    }));
+    const windowTemplates = [
+      "SELECT id, row_number() OVER (ORDER BY id) AS rn FROM {events} ORDER BY id",
+      "SELECT id, rank() OVER (ORDER BY kind) AS r, dense_rank() OVER (ORDER BY kind) AS d FROM {events} ORDER BY id",
+      "SELECT id, row_number() OVER (PARTITION BY kind ORDER BY id) AS rn FROM {events} ORDER BY id",
+      "SELECT id, sum(value) OVER (PARTITION BY kind ORDER BY id) AS running FROM {events} ORDER BY id",
+      "SELECT id, avg(value) OVER (ORDER BY id) AS running_avg FROM {events} ORDER BY id",
+      "SELECT id, count(*) OVER () AS n FROM {events} ORDER BY id",
+      "SELECT id, count(value) OVER (PARTITION BY kind) AS n FROM {events} ORDER BY id",
+      "SELECT id, lag(id) OVER (ORDER BY id) AS prev FROM {events} ORDER BY id",
+      "SELECT id, lead(id, 2, 0) OVER (ORDER BY id) AS next FROM {events} ORDER BY id",
+      "SELECT id, first_value(id) OVER (PARTITION BY kind ORDER BY id) AS first, last_value(id) OVER (PARTITION BY kind ORDER BY id) AS last FROM {events} ORDER BY id",
+      "SELECT id, row_number() OVER (ORDER BY id) + 10 AS rn FROM {events} ORDER BY id",
+      "SELECT id, row_number() OVER (ORDER BY id) AS rn FROM {events} ORDER BY id LIMIT 2 OFFSET 1",
+      "WITH ranked AS (SELECT id, row_number() OVER (ORDER BY id) AS rn FROM {events}) SELECT id FROM ranked WHERE rn <= 2 ORDER BY id",
+      "SELECT id, sum(value) OVER (ORDER BY id) AS running FROM {events} WHERE kind = 'audio' ORDER BY id",
+      "SELECT DISTINCT kind, count(*) OVER (PARTITION BY kind) AS n FROM {events} ORDER BY kind",
+      "SELECT id, last_value(id) OVER (PARTITION BY kind) AS last FROM {events} ORDER BY id",
+      "SELECT events.id, row_number() OVER (ORDER BY events.id) AS rn FROM {events} JOIN {labels} ON events.id = labels.id ORDER BY events.id",
+      "SELECT kind, count(*) AS n, row_number() OVER (ORDER BY kind) AS rn FROM {events} GROUP BY kind ORDER BY kind",
+      "SELECT kind, count(*) AS n, sum(count(*)) OVER () AS total FROM {events} GROUP BY kind ORDER BY kind",
+      "SELECT kind, count(*) AS n, sum(count(*)) OVER (PARTITION BY kind) AS total FROM {events} GROUP BY kind ORDER BY kind",
+      "SELECT kind, count(*) FILTER (WHERE value > 45) AS n, sum(count(*) FILTER (WHERE value > 45)) OVER () AS total FROM {events} GROUP BY kind ORDER BY kind",
+      "SELECT kind, count(DISTINCT value) AS n, sum(count(DISTINCT value)) OVER () AS total FROM {events} GROUP BY kind ORDER BY kind",
+      "SELECT row_number() OVER (ORDER BY sum(value)) AS rn FROM {events}",
+      "SELECT id, sum(value) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING) AS s FROM {events} ORDER BY id",
+      "SELECT id, sum(value) OVER (ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS s FROM {events} ORDER BY id",
+      "SELECT id, sum(value) OVER (ORDER BY id ROWS BETWEEN 2 PRECEDING AND 1 PRECEDING) AS s FROM {events} ORDER BY id",
+      "SELECT id, sum(value) OVER (ORDER BY id ROWS BETWEEN 2 FOLLOWING AND 3 FOLLOWING) AS s FROM {events} ORDER BY id",
+      "SELECT id, count(*) OVER (ORDER BY id ROWS BETWEEN 2 FOLLOWING AND 3 FOLLOWING) AS n FROM {events} ORDER BY id",
+      "SELECT id, sum(value) OVER (ORDER BY value RANGE BETWEEN 10 PRECEDING AND CURRENT ROW) AS s FROM {events} ORDER BY id",
+      "SELECT id, sum(value) OVER (ORDER BY value DESC RANGE BETWEEN 10 PRECEDING AND CURRENT ROW) AS s FROM {events} ORDER BY id",
+      "SELECT id, sum(value) OVER (ORDER BY value RANGE BETWEEN 15 PRECEDING AND 15 FOLLOWING) AS s FROM {events} ORDER BY id",
+      "SELECT id, sum(value) OVER (ORDER BY kind GROUPS BETWEEN 1 PRECEDING AND CURRENT ROW) AS s FROM {events} ORDER BY id",
+      "SELECT id, sum(value) OVER (ORDER BY kind GROUPS BETWEEN CURRENT ROW AND 1 FOLLOWING) AS s FROM {events} ORDER BY id",
+      "SELECT id, first_value(id) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS f, last_value(id) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS l FROM {events} ORDER BY id",
+      "SELECT kind, count(*) AS n, sum(count(*)) OVER (ORDER BY kind ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS running FROM {events} GROUP BY kind ORDER BY kind",
+    ];
+    const windowQueries = windowTemplates.map((sql) => ({
+      ake: sql.replaceAll("{events}", "events").replaceAll("{labels}", "labels"),
+      duckdb: sql
+        .replaceAll("{events}", `${scan} AS events`)
+        .replaceAll("{labels}", `${labelsScan} AS labels`),
+    }));
+    const queries = [
+      ...singleQueries,
+      ...expressionQueries,
+      ...joinQueries,
+      selfJoin,
+      ...setQueries,
+      ...subqueryQueries,
+      ...cteQueries,
+      ...windowQueries,
+    ];
+    const compared = await compareQueries(store, duckdb, queries);
+
+    // 上限を超えるクエリと、中止したクエリは失敗する
+    let limitError: string | undefined;
+    try {
+      await store.query("SELECT count(*) AS n FROM events", { maxRows: 1 });
+    } catch (error) {
+      limitError = errorMessage(error);
+    }
+    let abortError: string | undefined;
+    const controller = new AbortController();
+    controller.abort();
+    try {
+      await store.query("SELECT count(*) AS n FROM events", {
+        signal: controller.signal,
+      });
+    } catch (error) {
+      abortError = errorMessage(error);
+    }
+    let unsupportedError: string | undefined;
+    try {
+      await store.query("SELECT id FROM events WHERE id LIKE '1'");
+    } catch (error) {
+      unsupportedError = errorMessage(error);
+    }
+    return {
+      compared,
+      deleteFiles: record.deleteFiles?.length ?? 0,
+      limitError,
+      abortError,
+      unsupportedError,
+    };
+  } finally {
+    await duckdb.close().catch(() => {});
+    await snapshot?.close().catch(() => {});
+    await store.close().catch(() => {});
+    await Store.destroy(directory).catch(() => {});
+  }
+}
+
+/** すべてのシナリオを実行する */
+async function runAll(): Promise<readonly SqlScenarioResult[]> {
+  return [await runScenario("basic", basicScenario)];
+}
+
+declare global {
+  interface Window {
+    sqlExperiment: {
+      runAll: () => Promise<readonly SqlScenarioResult[]>;
+    };
+  }
+}
+
+window.sqlExperiment = { runAll };

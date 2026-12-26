@@ -1,6 +1,6 @@
 // 削除ベクター (Puffin の deletion-vector-v1) を読み戻す処理の単体テスト。
 //
-// Rust の Wasm が書いた Blob を、JavaScript のデコーダーで読み直す。書き出しと読み取りで
+// Rust の Wasm が書いた Blob を、Wasm のデコーダーで読み直す。書き出しと読み取りで
 // 位置が一致することを、配列コンテナ・ビットセットコンテナ・複数のコンテナで確かめる。
 //
 // 根拠: Apache Iceberg Puffin Spec の "Deletion Vector V1" と、Roaring bitmap の

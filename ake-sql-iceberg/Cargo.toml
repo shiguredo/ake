@@ -1,0 +1,15 @@
+[package]
+name = "ake-sql-iceberg"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Iceberg Scan Layer for ake-sql"
+repository.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+# Iceberg のデータファイルを読む Parquet の Reader と Puffin のデコーダ
+ake.workspace = true
+# スキャンしたバッチを実行する SQL エンジン
+ake-sql.workspace = true

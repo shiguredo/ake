@@ -1,0 +1,14 @@
+[package]
+name = "ake-sql"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Sans I/O SQL Engine for Ake"
+repository.workspace = true
+license.workspace = true
+include = ["/src/**"]
+publish = false
+
+[dependencies]
+# 集計と DISTINCT のハッシュ表に使う (no_std + alloc で動く)
+hashbrown.workspace = true

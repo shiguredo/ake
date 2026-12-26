@@ -106,6 +106,7 @@ jobs:
           node-version: "24"
           cache: true
       - uses: ./.github/actions/setup-wasm-bindgen
+      - uses: ./.github/actions/setup-binaryen
       # ake-wasm から境界のコードと .wasm を生成し、配布用のビルドを行う
       - run: vp run build
       - run: vp check

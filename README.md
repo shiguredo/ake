@@ -56,6 +56,8 @@ Browser Data Lake Ake (#CC543A) は、ブラウザで動作する [Apache Iceber
   - 送信先に Amazon S3 Tables や Apache Polaris を使える
   - 初回はすべての行を、2 回目からは前回の送信以降に追加した行だけを送信する
   - ほかのクライアントが追加した行も残る
+- SQL
+  - DuckDB-Wasm 互換 SQL のほんの一部を `Store.query()` で実行できる
 - [Sans I/O](https://sans-io.readthedocs.io/index.html)
   - 好きなストレージの上で動かせる
 - [`no_std`](https://doc.rust-lang.org/reference/names/preludes.html#the-no_std-attribute) 対応
@@ -81,7 +83,7 @@ Browser Data Lake Ake (#CC543A) は、ブラウザで動作する [Apache Iceber
 
 ### Rust
 
-- Rust 1.95 以降
+- Rust 1.101 以降
 
 ## 使い方
 
@@ -411,7 +413,11 @@ try {
 
 [ブラウザでサンプルを試す](https://shiguredo.github.io/ake/) / [動かし方とソースコード](js/examples)
 
-WebRTC の統計情報を Browser Data Lake Ake で保存し、DuckDB-Wasm で集計します。データはブラウザの外へ送りません。
+WebRTC の統計情報を Browser Data Lake Ake で保存し、集計します。データはブラウザの外へ送りません。
+
+[ブラウザで DuckDB-Wasm のサンプルを試す](https://shiguredo.github.io/ake/duckdb-wasm/) / [動かし方とソースコード](js/examples/README.md#duckdb-wasm-で集計するサンプル)
+
+DuckDB-Wasm のサンプルでは、WebRTC の統計情報を JSON テーブルとして Ake に保存し、DuckDB-Wasm で集計します。
 
 [ブラウザで暗号化のサンプルを試す](https://shiguredo.github.io/ake/encryption/) / [動かし方とソースコード](js/examples/README.md#ake-で暗号化のサンプル)
 

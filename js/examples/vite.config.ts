@@ -8,15 +8,16 @@ import { defineConfig } from "vite-plus";
 // 依存ライブラリの用途:
 // - preact / @preact/signals: 画面の描画と状態の管理
 // - tailwindcss / @tailwindcss/vite: スタイル
-// - @duckdb/duckdb-wasm: 保存した Parquet ファイルの集計
+// - @duckdb/duckdb-wasm: DuckDB-Wasm のサンプルと暗号化のサンプルで、保存した Parquet ファイルの集計
 export default defineConfig({
   // JSX は、tsconfig.json の jsx と jsxImportSource の指定に従って Preact 向けに変換される
   plugins: [tailwindcss()],
   build: {
-    // 暗号化のページは WebRTC のサンプルとは別のエントリーポイントを使う
+    // DuckDB-Wasm と暗号化のページは、Ake SQL のサンプルとは別のエントリーポイントを使う
     rolldownOptions: {
       input: {
         index: resolve(import.meta.dirname, "index.html"),
+        "duckdb-wasm": resolve(import.meta.dirname, "duckdb-wasm/index.html"),
         encryption: resolve(import.meta.dirname, "encryption/index.html"),
       },
     },

@@ -1,5 +1,5 @@
 // OPFS に確定済みのセグメントを置くパスを読む。
-// src/partition_path.rs の生成規則に合わせ、.tmp やメタデータは扱わない。
+// ake/src/partition_path.rs の生成規則に合わせ、.tmp やメタデータは扱わない。
 
 import { decodeBase64Url } from "./base64url.ts";
 

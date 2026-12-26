@@ -1,6 +1,6 @@
 ---
 name: ake-js
-description: "時雨堂のブラウザ向けストレージエンジン Ake の TypeScript ライブラリ @shiguredo/ake の機能 / API リファレンス。Store / Table / JsonTable の使い方、設定、データ型、JSON の取り込み、パーティション、コミットと失敗の通知、複数のタブからの利用、リテンションとファイルの回収、行の読み取りと削除、コンパクション、DuckDB-Wasm からの読み出し、Parquet の対応範囲に関する質問時に使用。"
+description: "時雨堂のブラウザ向けストレージエンジン Ake の TypeScript ライブラリ @shiguredo/ake の機能 / API リファレンス。Store / Table / JsonTable の使い方、設定、データ型、JSON の取り込み、パーティション、コミットと失敗の通知、複数のタブからの利用、リテンションとファイルの回収、行の読み取りと削除、コンパクション、SQL の実行、DuckDB-Wasm からの読み出し、Parquet の対応範囲に関する質問時に使用。"
 ---
 
 # ake-js
@@ -30,13 +30,15 @@ description: "時雨堂のブラウザ向けストレージエンジン Ake の 
   - 保存したファイルは、変換せずに DuckDB-Wasm と DuckDB で読める
 - JSON の取り込み
   - JSON のテキストを VARIANT のカラムに保存し、指定したキーを型付きのカラムにも写す
+- SQL
+  - `Store.query()` で DuckDB-Wasm 互換 SQL の一部を実行できる
 - コンパクション
   - 小さなファイルを、行を変えずに 1 つのファイルへまとめて書き直す
   - 削除した行の位置を、出力の行位置へ引き継ぐ
 - 不完全なファイルを公開しない
   - Footer まで書き込んで同期した後に、確定済みの名前へ変更する
 
-行の読み取りと絞り込みには `store.read()` または `store.readStream()` を使う。SQL による集計には DuckDB-Wasm などを使う。Parquet の列を直接読むには `@shiguredo/ake/api` を使う。
+行の読み取りと絞り込みには `store.read()` または `store.readStream()` を使う。SQL による確認や集計には `store.query()` を使う。詳細は [sql.md](sql.md) を参照する。大規模な解析には DuckDB-Wasm を使う。Parquet の列を直接読むには `@shiguredo/ake/api` を使う。
 
 ## バージョン情報
 
@@ -154,6 +156,8 @@ import type {
   PartitionInput,
   PartitionSpec,
   PartitionTransform,
+  QueryOptions,
+  QueryResult,
   ReadFilter,
   RequestAuth,
   RetentionOptions,
@@ -195,6 +199,7 @@ import type {
 | `store.resetPushState(options)` | 宛先の送信状態を消してリセットする。`StorePushStateOptions` として `table`、`namespace`、`remoteTable`、`storePath` と接続先の識別値 (`catalog.uri`、`catalog.warehouse`、`storage.endpoint`、`storage.region`) を渡す。認証情報と `conflictRetry` は使わない。次の送信は初回として扱われ、全ファイルを送信するため、リモートに行が残っていれば重複し得る |
 | `store.alterPartition(name, partition)` | スカラーカラムのテーブルで、以後の追記に使う partition spec を変更し、その ID を返す |
 | `store.commit()` | 自動コミットを待たずに、それまでに追加した行を公開する。期限切れの判定とファイルの回収も行う |
+| `store.query(sql, options?)` | DuckDB-Wasm 互換 SQL の一部で、スカラーテーブルを読み、列指向の `QueryResult` を返す。JSON テーブルは未対応。詳細は [sql.md](sql.md) を参照する |
 | `store.compact()` | 登録したテーブルの小さなファイルをまとめ、カタログを新しいスナップショットに切り替える。結果は `CompactionResult` で返す |
 | `store.tables()` | カタログに登録されているテーブルの名前を返す |
 | `store.snapshot(options?)` | 最新のスナップショットを取得する。`segments`、`records`、`getFile(segment)`、`getDeleteFile(deleteFile)`、`close()` を持つ。DuckDB-Wasm へ渡す場合など、Iceberg の構造を扱うときだけ使う |

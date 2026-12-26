@@ -1,6 +1,6 @@
 // URL-safe base64 の符号化と復号を検証する。
 //
-// Rust 側の `src/base64url.rs` と同じ規則であり、パーティションの保存パスの往復に使う。
+// Rust 側のパーティションの保存パスと同じ規則であり、この形式の往復に使う。
 
 import { assert, test } from "vite-plus/test";
 

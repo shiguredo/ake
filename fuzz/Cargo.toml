@@ -45,13 +45,29 @@ test = false
 [[bin]]
 bench = false
 doc = false
+name = "fuzz_sql_executor"
+path = "fuzz_targets/fuzz_sql_executor.rs"
+test = false
+
+[[bin]]
+bench = false
+doc = false
+name = "fuzz_sql_parser"
+path = "fuzz_targets/fuzz_sql_parser.rs"
+test = false
+
+[[bin]]
+bench = false
+doc = false
 name = "fuzz_timestamp"
 path = "fuzz_targets/fuzz_timestamp.rs"
 test = false
 
 [dependencies]
 # 検証対象
-ake = { path = ".." }
+ake = { path = "../ake" }
+# 検証対象 (Sans I/O な SQL エンジン)
+ake-sql = { path = "../ake-sql" }
 # 構造を持った入力を、Fuzzer が生成するバイト列から組み立てる
 arbitrary = { version = "1.5", features = ["derive"] }
 # cargo-fuzz が使う libFuzzer のバインディング

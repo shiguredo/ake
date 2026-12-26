@@ -1,0 +1,33 @@
+# wasm-opt を用意する
+#
+# - 配布する .wasm のサイズを削るため、js/scripts/build-wasm.mjs が wasm-opt を使う
+# - ランナーのイメージに含まれていない場合だけ、binaryen をインストールする
+
+name: setup-binaryen
+description: wasm-opt を用意する
+
+runs:
+  using: composite
+  steps:
+    - name: wasm-opt を確認する
+      id: check
+      shell: bash
+      run: |
+        if command -v wasm-opt >/dev/null 2>&1; then
+          echo "installed=true" >> "${GITHUB_OUTPUT}"
+        else
+          echo "installed=false" >> "${GITHUB_OUTPUT}"
+        fi
+    - name: binaryen をインストールする (Linux)
+      if: steps.check.outputs.installed != 'true' && runner.os == 'Linux'
+      shell: bash
+      run: |
+        sudo apt-get update
+        sudo apt-get install --yes binaryen
+    - name: binaryen をインストールする (macOS)
+      if: steps.check.outputs.installed != 'true' && runner.os == 'macOS'
+      shell: bash
+      run: brew install binaryen
+    - name: wasm-opt のバージョンを表示する
+      shell: bash
+      run: wasm-opt --version
