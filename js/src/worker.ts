@@ -26,6 +26,7 @@ import {
 } from "./messages.ts";
 import type {
   AdvanceClockRequest,
+  AdvanceMaintenanceClockRequest,
   AlterPartitionRequest,
   AppendJsonRequest,
   DeleteFilesRequest,
@@ -435,6 +436,23 @@ async function advanceClock(
   current.clockOffset.ms += request.ms;
   current.runner.tick(performance.now() + current.clockOffset.ms);
   await current.runner.pump();
+  return { kind: "done" };
+}
+
+/**
+ * テスト用に保守用の時計だけを進める
+ *
+ * エンジンのティックを起こさず、開いているセグメントを確定させずに、保守の期限判定だけを
+ * 進める。公開 API には出さず、E2E テストからだけ使う。
+ */
+function advanceMaintenanceClock(
+  current: OpenStore,
+  request: AdvanceMaintenanceClockRequest,
+): ResultValue {
+  if (!Number.isSafeInteger(request.ms) || request.ms < 0) {
+    throw new RangeError("invalid maintenance clock advance: expected a non-negative safe integer");
+  }
+  current.clockOffset.ms += request.ms;
   return { kind: "done" };
 }
 
@@ -948,7 +966,15 @@ function handle(
   port: MessagePort,
   request: Extract<
     WorkerRequest,
-    { type: "open" | "createTable" | "createJsonTable" | "snapshot" | "advanceClock" }
+    {
+      type:
+        | "open"
+        | "createTable"
+        | "createJsonTable"
+        | "snapshot"
+        | "advanceClock"
+        | "advanceMaintenanceClock";
+    }
   >,
 ): ResultValue | Promise<ResultValue> {
   switch (request.type) {
@@ -985,6 +1011,9 @@ function handle(
     }
     case "advanceClock": {
       return advanceClock(openStore(port), request);
+    }
+    case "advanceMaintenanceClock": {
+      return advanceMaintenanceClock(openStore(port), request);
     }
   }
 }
@@ -1293,7 +1322,8 @@ async function dispatch(port: MessagePort, request: WorkerRequest): Promise<void
       case "createTable":
       case "createJsonTable":
       case "snapshot":
-      case "advanceClock": {
+      case "advanceClock":
+      case "advanceMaintenanceClock": {
         await reply(port, request.id, () => handle(port, request));
         break;
       }

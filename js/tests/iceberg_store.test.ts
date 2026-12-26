@@ -3,13 +3,21 @@
 import { assert, test } from "vite-plus/test";
 
 import type { CatalogDeleteFile } from "../src/iceberg/catalog.ts";
-import { normalizeIcebergRetention, tableMaxAgeMsOf } from "../src/iceberg/retention.ts";
+import { currentSnapshotTotalFilesSizeOfMetadata } from "../src/iceberg/catalog_schema.ts";
 import {
+  capacityWindowKeyOf,
+  normalizeIcebergRetention,
+  tableMaxAgeMsOf,
+} from "../src/iceberg/retention.ts";
+import {
+  isRetiredCapacitySegment,
+  isUnpublishedSegment,
   normalizeSnapshotRetention,
   normalizeUnsupportedOptions,
   validateDeletionVectors,
 } from "../src/iceberg/store.ts";
 import { Store } from "../src/index.ts";
+import type { SegmentInfo } from "../src/store.ts";
 
 /** 設定の検証で拒否されたエラーを取り出す */
 async function errorOf(operation: Promise<unknown>): Promise<unknown> {
@@ -23,6 +31,11 @@ async function errorOf(operation: Promise<unknown>): Promise<unknown> {
 
 function rejectionOf(options: Parameters<typeof Store.open>[0]): Promise<unknown> {
   return errorOf(Store.open(options));
+}
+
+/** metadata.json のテスト用のバイト列を作る */
+function metadataBytesOf(value: unknown): Uint8Array {
+  return new TextEncoder().encode(JSON.stringify(value));
 }
 
 test("同じディレクトリへの移行、鍵の指定漏れ、無効な移行元や移行先は拒否する", async () => {
@@ -121,6 +134,108 @@ test("ストアを開くときにはテーブルごとの保持期間を指定�
   });
   assert.ok(error instanceof TypeError, `TypeError ではない: ${String(error)}`);
   assert.match(error.message, /retention\.tableMaxAgeMs/u);
+});
+
+test("容量の上限はストア全体だけで指定でき、省略時は容量による削除をしない", () => {
+  const store = normalizeIcebergRetention({ maxAgeMs: 86_400_000, maxBytes: 1024 });
+  assert.equal(store.maxAgeMs, 86_400_000);
+  assert.equal(store.maxBytes, 1024);
+  assert.equal(store.explicit, true);
+  // 省略時は undefined で、容量による削除をしない
+  assert.isUndefined(normalizeIcebergRetention().maxBytes);
+  // 容量の上限だけを指定しても、テーブルごとの保持期間の上限は有効にしない
+  assert.isFalse(normalizeIcebergRetention({ maxBytes: 1024 }).explicit);
+  // テーブルの保持期間には容量の上限を指定できない
+  assert.throws(() => {
+    // @ts-expect-error 容量の上限はストア全体だけで指定する
+    tableMaxAgeMsOf(store, "events", undefined, { maxBytes: 1024 });
+  }, TypeError);
+  // 正の安全な整数でなければ拒否する
+  for (const maxBytes of [0, -1, 1.5, Number.NaN, Number.MAX_SAFE_INTEGER + 1]) {
+    assert.throws(() => {
+      normalizeIcebergRetention({ maxBytes });
+    }, RangeError);
+  }
+  // 不正な値の表示から、実際の値の型と内容が分かる
+  assert.throws(() => {
+    // @ts-expect-error maxBytes は数値だけを受け付ける
+    normalizeIcebergRetention({ maxBytes: "1024" });
+  }, /actual="1024"/u);
+  let objectError: unknown;
+  try {
+    // @ts-expect-error maxBytes は数値だけを受け付ける
+    normalizeIcebergRetention({ maxBytes: { value: 1024 } });
+  } catch (error) {
+    objectError = error;
+  }
+  assert.ok(objectError instanceof RangeError);
+  assert.ok(objectError.message.includes('actual={"value":1024}'));
+  // 設定名の間違いは容量の指定として受け付けない
+  assert.throws(() => {
+    // @ts-expect-error 設定名の間違い
+    normalizeIcebergRetention({ maxByte: 1024 });
+  }, TypeError);
+});
+
+test("現行スナップショットのデータファイルの合計は summary から読む", () => {
+  const current = metadataBytesOf({
+    "format-version": 3,
+    "current-snapshot-id": 10,
+    snapshots: [
+      { "snapshot-id": 9, summary: { "total-files-size": "1" } },
+      { "snapshot-id": 10, summary: { "total-files-size": "42" } },
+    ],
+  });
+  assert.equal(currentSnapshotTotalFilesSizeOfMetadata(current), 42n);
+  // 現行スナップショットがない場合は読まない
+  assert.isUndefined(
+    currentSnapshotTotalFilesSizeOfMetadata(
+      metadataBytesOf({
+        "format-version": 3,
+        "current-snapshot-id": 11,
+        snapshots: [{ "snapshot-id": 10, summary: { "total-files-size": "42" } }],
+      }),
+    ),
+  );
+  // summary がない場合と、先頭に 0 を付けた表現は読まない
+  assert.isUndefined(
+    currentSnapshotTotalFilesSizeOfMetadata(
+      metadataBytesOf({
+        "format-version": 3,
+        "current-snapshot-id": 10,
+        snapshots: [{ "snapshot-id": 10 }],
+      }),
+    ),
+  );
+  assert.isUndefined(
+    currentSnapshotTotalFilesSizeOfMetadata(
+      metadataBytesOf({
+        "format-version": 3,
+        "current-snapshot-id": 10,
+        snapshots: [{ "snapshot-id": 10, summary: { "total-files-size": "0042" } }],
+      }),
+    ),
+  );
+  // 壊れた JSON、v3 でない metadata、数値でない現行スナップショット ID は読まない
+  assert.isUndefined(currentSnapshotTotalFilesSizeOfMetadata(new TextEncoder().encode("{")));
+  assert.isUndefined(
+    currentSnapshotTotalFilesSizeOfMetadata(
+      metadataBytesOf({
+        "format-version": 2,
+        "current-snapshot-id": 10,
+        snapshots: [{ "snapshot-id": 10, summary: { "total-files-size": "42" } }],
+      }),
+    ),
+  );
+  assert.isUndefined(
+    currentSnapshotTotalFilesSizeOfMetadata(
+      metadataBytesOf({
+        "format-version": 3,
+        "current-snapshot-id": "10",
+        snapshots: [{ "snapshot-id": 10, summary: { "total-files-size": "42" } }],
+      }),
+    ),
+  );
 });
 
 test("公開 API では過去版の保持も読み取りも指定できない", async () => {
@@ -273,4 +388,100 @@ test("削除ベクターは参照先のデータファイル、cardinality、Puf
       validateDeletionVectors("events", [{ ...valid, ...change }], [dataFile]);
     }, /invalid deletion vector range/u);
   }
+});
+
+/** テスト用のセグメントを作る */
+function segmentOf(overrides: Partial<SegmentInfo> = {}): SegmentInfo {
+  return {
+    id: "0",
+    path: "tables/events/p/0/000000.parquet",
+    table: "events",
+    partitionStartMs: 0,
+    partitionIsTime: true,
+    partitionName: "0",
+    partitionSpecId: 0,
+    sequence: 0n,
+    lastSequence: 0n,
+    bytes: 1n,
+    rows: 1n,
+    ...overrides,
+  };
+}
+
+test("容量で落としたウィンドウのセグメントを退役として判定する", () => {
+  const retiredKey = capacityWindowKeyOf({ table: "events", specId: 0, startMs: 0 });
+  const retired = new Set([retiredKey]);
+  assert.equal(isRetiredCapacitySegment(segmentOf(), retired), true);
+  // 開始時刻が違うウィンドウは退役にしない
+  assert.equal(
+    isRetiredCapacitySegment(segmentOf({ partitionStartMs: 3_600_000 }), retired),
+    false,
+  );
+  // 時間 transform を持たないセグメントは退役にしない
+  assert.equal(isRetiredCapacitySegment(segmentOf({ partitionIsTime: false }), retired), false);
+  // spec ID が違うセグメントは退役にしない
+  assert.equal(isRetiredCapacitySegment(segmentOf({ partitionSpecId: 1 }), retired), false);
+});
+
+test("スキーマの書き換えで未公開のセグメントだけを対象にする", () => {
+  const retiredKey = capacityWindowKeyOf({ table: "events", specId: 0, startMs: 0 });
+  const options = {
+    tables: new Set(["events"]),
+    retainedPaths: new Set<string>(),
+    supersededPaths: new Set<string>(),
+    retiredCapacityWindows: new Set<string>(),
+    retiredFiles: new Set<string>(),
+  };
+  const segment = segmentOf();
+  assert.equal(isUnpublishedSegment(segment, options), true);
+  // カタログの版が参照するファイルは対象にしない
+  assert.equal(
+    isUnpublishedSegment(segment, {
+      ...options,
+      retainedPaths: new Set([segment.path]),
+    }),
+    false,
+  );
+  // 置き換え済みの未公開セグメントは対象にしない
+  assert.equal(
+    isUnpublishedSegment(segment, {
+      ...options,
+      supersededPaths: new Set([segment.path]),
+    }),
+    false,
+  );
+  // 容量で落としたウィンドウのセグメントは対象にしない
+  assert.equal(
+    isUnpublishedSegment(segment, {
+      ...options,
+      retiredCapacityWindows: new Set([retiredKey]),
+    }),
+    false,
+  );
+  // 削除待ちのファイルは対象にしない
+  assert.equal(
+    isUnpublishedSegment(segment, {
+      ...options,
+      retiredFiles: new Set([segment.path]),
+    }),
+    false,
+  );
+  // 登録していないテーブルのセグメントは対象にしない
+  assert.equal(isUnpublishedSegment(segment, { ...options, tables: new Set(["metrics"]) }), false);
+  // 現在の版のファイルと連番が重なるセグメントは対象にしない
+  assert.equal(
+    isUnpublishedSegment(segment, {
+      ...options,
+      currentSegments: [segmentOf({ sequence: 0n, lastSequence: 0n })],
+    }),
+    false,
+  );
+  // 連番が重ならなければ対象にする
+  assert.equal(
+    isUnpublishedSegment(segment, {
+      ...options,
+      currentSegments: [segmentOf({ sequence: 1n, lastSequence: 1n })],
+    }),
+    true,
+  );
 });
