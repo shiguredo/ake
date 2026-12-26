@@ -4,6 +4,7 @@ members = [
   "ake",
   "ake-sql",
   "ake-sql-bench",
+  "ake-sql-fmt",
   "ake-sql-iceberg",
   "ake-sql-wasm",
   "ake-wasm",
@@ -25,6 +26,8 @@ license = "Apache-2.0"
 ake = { path = "ake" }
 # Sans I/O な SQL エンジン
 ake-sql = { path = "ake-sql" }
+# SQL フォーマッタ
+ake-sql-fmt = { path = "ake-sql-fmt" }
 # Iceberg のスナップショットを ake-sql のバッチへ変換するスキャン層
 ake-sql-iceberg = { path = "ake-sql-iceberg" }
 

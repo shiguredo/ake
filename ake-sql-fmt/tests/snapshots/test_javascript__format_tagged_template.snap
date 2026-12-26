@@ -1,0 +1,9 @@
+---
+source: ake-sql-fmt/tests/test_javascript.rs
+expression: formatted
+---
+const query = sql`
+  SELECT kind, count(*) AS n
+  FROM events
+  GROUP BY kind
+`;

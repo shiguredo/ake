@@ -1,0 +1,8 @@
+---
+source: ake-sql-fmt/tests/test_javascript.rs
+expression: formatted
+---
+const sql = `
+  select id, name
+  FROM events
+`;

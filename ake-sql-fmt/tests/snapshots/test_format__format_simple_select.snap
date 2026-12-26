@@ -1,0 +1,9 @@
+---
+source: ake-sql-fmt/tests/test_format.rs
+expression: formatted
+---
+SELECT kind, count(*) AS n, sum(value) AS total
+FROM rtc_stats
+WHERE value > 10
+GROUP BY kind
+ORDER BY kind

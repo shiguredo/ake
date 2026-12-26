@@ -1,0 +1,11 @@
+---
+source: ake-sql-fmt/tests/test_format.rs
+expression: formatted
+---
+SELECT
+  id,
+  CASE kind
+    WHEN 'audio' THEN 1
+    ELSE 0
+  END AS is_audio
+FROM events

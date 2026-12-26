@@ -1,0 +1,17 @@
+---
+source: ake-sql-fmt/tests/test_format.rs
+expression: formatted
+---
+WITH recent AS (
+  SELECT id, kind
+  FROM events
+  WHERE id > 3
+),
+labels AS (
+  SELECT id, label
+  FROM labels
+)
+SELECT recent.id, labels.label
+FROM recent
+JOIN labels ON recent.id = labels.id
+ORDER BY recent.id

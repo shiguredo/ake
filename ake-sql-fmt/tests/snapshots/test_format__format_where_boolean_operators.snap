@@ -1,0 +1,11 @@
+---
+source: ake-sql-fmt/tests/test_format.rs
+expression: formatted
+---
+SELECT id
+FROM events
+WHERE value > 10
+  AND kind = 'audio'
+  AND (label = 'a' OR label = 'b')
+  OR id < 0
+ORDER BY id

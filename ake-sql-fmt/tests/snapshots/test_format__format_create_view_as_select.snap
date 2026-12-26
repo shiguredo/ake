@@ -1,0 +1,8 @@
+---
+source: ake-sql-fmt/tests/test_format.rs
+expression: formatted
+---
+CREATE OR REPLACE VIEW events_view AS
+SELECT id, kind
+FROM events
+WHERE id > 0

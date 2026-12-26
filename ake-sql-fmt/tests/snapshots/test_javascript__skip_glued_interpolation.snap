@@ -1,0 +1,5 @@
+---
+source: ake-sql-fmt/tests/test_javascript.rs
+expression: formatted
+---
+const sql = `SELECT id FROM events WHERE id = 1${suffix}`;

@@ -1,0 +1,11 @@
+---
+source: ake-sql-fmt/tests/test_javascript.rs
+expression: formatted
+---
+const sql = `
+  SELECT id, ${column} AS value
+  FROM events
+  WHERE kind = '${kind}' AND id > ${minimum}
+  ORDER BY id
+`;
+store.query(sql);

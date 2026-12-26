@@ -1,0 +1,14 @@
+---
+source: ake-sql-fmt/tests/test_javascript.rs
+expression: formatted
+---
+async function load() {
+  const result = await store.query(`
+    SELECT kind, count(*) AS n
+    FROM events
+    WHERE value > 10
+    GROUP BY kind
+    ORDER BY kind
+  `);
+  return result;
+}

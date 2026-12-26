@@ -1,0 +1,9 @@
+---
+source: ake-sql-fmt/tests/test_javascript.rs
+expression: formatted
+---
+const sql = `
+  -- 最近のイベント
+  SELECT id
+  FROM events
+`;

@@ -1,0 +1,11 @@
+---
+source: ake-sql-fmt/tests/test_format.rs
+expression: formatted
+---
+SELECT
+  id,
+  -- 識別子
+  value /* 値 */
+FROM events
+WHERE value > 1 -- 条件
+ORDER BY id

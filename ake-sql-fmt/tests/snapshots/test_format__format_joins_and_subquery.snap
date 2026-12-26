@@ -1,0 +1,13 @@
+---
+source: ake-sql-fmt/tests/test_format.rs
+expression: formatted
+---
+SELECT e.id, l.label
+FROM (
+  SELECT id
+  FROM events
+  WHERE id > 0
+) AS e
+LEFT JOIN labels AS l ON e.id = l.id
+WHERE l.label IS NOT NULL
+ORDER BY e.id

@@ -1,0 +1,13 @@
+---
+source: ake-sql-fmt/tests/test_format.rs
+expression: formatted
+---
+SELECT
+  id,
+  CAST(value AS BIGINT) AS value,
+  payload->>'name' AS name,
+  count(*) OVER (PARTITION BY kind ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS running
+FROM read_parquet(['events.parquet'])
+WHERE name LIKE 'a%'
+GROUP BY 1, 2, 3
+ORDER BY 1

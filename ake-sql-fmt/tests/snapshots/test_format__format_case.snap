@@ -1,0 +1,13 @@
+---
+source: ake-sql-fmt/tests/test_format.rs
+expression: formatted
+---
+SELECT
+  id,
+  CASE
+    WHEN value IS NULL THEN 'missing'
+    WHEN value > 30 THEN 'high'
+    ELSE 'low'
+  END AS label
+FROM events
+ORDER BY id

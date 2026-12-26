@@ -1,0 +1,16 @@
+[package]
+name = "ake-sql-fmt"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "SQL Formatter for Ake"
+repository.workspace = true
+publish = false
+
+[dependencies]
+# lossless な字句解析と将来の CST パーサーで共有する構文の土台
+ake-sql.workspace = true
+
+[dev-dependencies]
+# フォーマット結果のスナップショットテストに使う
+insta = "1.49"

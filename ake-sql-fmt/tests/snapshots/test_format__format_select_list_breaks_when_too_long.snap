@@ -1,0 +1,10 @@
+---
+source: ake-sql-fmt/tests/test_format.rs
+expression: formatted
+---
+SELECT
+  first_column,
+  second_column,
+  third_column,
+  fourth_column
+FROM events

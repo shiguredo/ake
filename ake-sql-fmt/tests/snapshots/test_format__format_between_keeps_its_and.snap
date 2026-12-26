@@ -1,0 +1,9 @@
+---
+source: ake-sql-fmt/tests/test_format.rs
+expression: formatted
+---
+SELECT id
+FROM events
+WHERE value BETWEEN 1 AND 5
+  AND kind = 'audio'
+ORDER BY id

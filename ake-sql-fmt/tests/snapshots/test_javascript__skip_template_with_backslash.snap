@@ -1,0 +1,5 @@
+---
+source: ake-sql-fmt/tests/test_javascript.rs
+expression: formatted
+---
+const sql = `SELECT 'line\n' AS text, id FROM events`;

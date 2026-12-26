@@ -1,0 +1,5 @@
+---
+source: ake-sql-fmt/tests/test_javascript.rs
+expression: formatted
+---
+const pattern = /`SELECT id FROM events`/u;

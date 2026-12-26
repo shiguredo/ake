@@ -1,0 +1,6 @@
+---
+source: ake-sql-fmt/tests/test_javascript.rs
+expression: formatted
+---
+const message = `SELECT the best option from the list`;
+const html = `<div>select a value from the menu</div>`;
