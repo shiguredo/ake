@@ -284,6 +284,20 @@ fn decode_bound(data_type: Type, bytes: &[u8]) -> Option<Value> {
                     .expect("never fails: the slice has eight bytes"),
             ))
         }),
+        Type::Timestamp => bytes.get(..8).map(|bytes| {
+            Value::Timestamp(i64::from_le_bytes(
+                bytes
+                    .try_into()
+                    .expect("never fails: the slice has eight bytes"),
+            ))
+        }),
+        Type::Timestamptz => bytes.get(..8).map(|bytes| {
+            Value::Timestamptz(i64::from_le_bytes(
+                bytes
+                    .try_into()
+                    .expect("never fails: the slice has eight bytes"),
+            ))
+        }),
         Type::Float32 => bytes.get(..4).map(|bytes| {
             Value::Float32(f32::from_le_bytes(
                 bytes
@@ -314,6 +328,8 @@ fn compare_values(left: &Value, right: &Value) -> Option<Ordering> {
         (Value::Boolean(left), Value::Boolean(right)) => Some(left.cmp(right)),
         (Value::Int32(left), Value::Int32(right)) => Some(left.cmp(right)),
         (Value::Int64(left), Value::Int64(right)) => Some(left.cmp(right)),
+        (Value::Timestamp(left), Value::Timestamp(right)) => Some(left.cmp(right)),
+        (Value::Timestamptz(left), Value::Timestamptz(right)) => Some(left.cmp(right)),
         (Value::Float32(left), Value::Float32(right)) => left.partial_cmp(right),
         (Value::Float64(left), Value::Float64(right)) => left.partial_cmp(right),
         (Value::Varchar(left), Value::Varchar(right)) => Some(left.cmp(right)),

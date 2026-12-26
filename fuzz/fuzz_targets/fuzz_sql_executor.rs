@@ -342,6 +342,8 @@ fn cell_value(cell: &CellInput, data_type: Type, nullable: bool) -> Value {
         }
         Type::Varchar => Value::Varchar(cell.text.clone()),
         Type::Binary => Value::Binary(cell.bytes.clone()),
+        Type::Timestamp => Value::Timestamp(cell.integer),
+        Type::Timestamptz => Value::Timestamptz(cell.integer),
         Type::Null => Value::Null,
     }
 }

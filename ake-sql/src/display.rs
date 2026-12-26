@@ -293,6 +293,15 @@ fn format_literal(literal: &Literal) -> String {
         Literal::Decimal(decimal) => decimal.to_string(),
         Literal::Float(value) => format!("{value:?}"),
         Literal::String(value) => format_string(value),
+        // DuckDB は型リテラルの出力カラム名を CAST(...) の形にする。
+        Literal::Timestamp(value) => format!(
+            "CAST('{}' AS TIMESTAMP)",
+            crate::time::format_timestamp(*value)
+        ),
+        Literal::Timestamptz(value) => format!(
+            "CAST('{}' AS TIMESTAMPTZ)",
+            crate::time::format_timestamptz(*value)
+        ),
     }
 }
 

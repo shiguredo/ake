@@ -61,7 +61,9 @@ function valueMatchesType(type: ValueType, value: unknown): value is FilterScala
     case "float64": {
       return typeof value === "number";
     }
-    case "int64": {
+    case "int64":
+    case "timestamp": {
+      // timestamp は UTC のマイクロ秒を表す int64 と同じ範囲の bigint を受け付ける
       return typeof value === "bigint" && BigInt.asIntN(64, value) === value;
     }
     case "string": {
@@ -355,7 +357,9 @@ function decodeBound(type: ValueType, bytes: Uint8Array): FilterScalar | undefin
     case "int32": {
       return bytes.byteLength >= 4 ? view.getInt32(0, true) : undefined;
     }
-    case "int64": {
+    case "int64":
+    case "timestamp": {
+      // timestamp の統計境界も 8 バイトのリトルエンディアンのマイクロ秒である
       return bytes.byteLength >= 8 ? view.getBigInt64(0, true) : undefined;
     }
     case "float32": {

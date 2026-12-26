@@ -267,6 +267,17 @@ impl<'src> Parser<'src> {
         }
     }
 
+    /// 現在から n 個先のトークンが指定したキーワードかどうかを返す。
+    fn keyword_at(&self, n: usize, keyword: &str) -> bool {
+        match self.peek_n(n) {
+            Some(token) => {
+                matches!(token.kind, TokenKind::Keyword(_))
+                    && self.text(token.span).eq_ignore_ascii_case(keyword)
+            }
+            None => false,
+        }
+    }
+
     /// 次のトークンがいずれかのキーワードかどうかを返す。
     fn next_keyword_is_any(&self, keywords: &[&str]) -> bool {
         keywords.iter().any(|keyword| self.next_keyword_is(keyword))
@@ -458,6 +469,27 @@ impl<'src> Parser<'src> {
             self.peek_n(1).map(|token| token.kind),
             Some(TokenKind::String)
         )
+    }
+
+    /// 現在の TIMESTAMP が型リテラルの始まりかどうかを返す。
+    ///
+    /// `TIMESTAMP '...'` と `TIMESTAMP WITH TIME ZONE '...'`、`TIMESTAMP WITHOUT TIME ZONE '...'`
+    /// を受け付ける。`TIMESTAMP` はカラム名にも使えるキーワードなので、直後が文字列か
+    /// 型の修飾でない場合は型リテラルとして扱わない。
+    fn at_timestamp_literal_start(&self) -> bool {
+        if matches!(
+            self.peek_n(1).map(|token| token.kind),
+            Some(TokenKind::String)
+        ) {
+            return true;
+        }
+        self.next_keyword_is_any(&["WITH", "WITHOUT"])
+            && self.keyword_at(2, "TIME")
+            && self.keyword_at(3, "ZONE")
+            && matches!(
+                self.peek_n(4).map(|token| token.kind),
+                Some(TokenKind::String)
+            )
     }
 
     /// 現在のトークンが `()` かどうかを返す。
@@ -1945,6 +1977,17 @@ impl<'src> Parser<'src> {
             TokenKind::LParen => self.parse_parenthesized(),
             TokenKind::Star => self.syntax(token.span, "unexpected `*`"),
             TokenKind::Identifier | TokenKind::QuotedIdentifier => {
+                // TIMESTAMPTZ はキーワードではないため、引用符なしの識別子で直後が文字列の
+                // ときだけ型リテラルとして扱う。カラム名としても使える。
+                if token.kind == TokenKind::Identifier
+                    && self.text(token.span).eq_ignore_ascii_case("TIMESTAMPTZ")
+                    && matches!(
+                        self.peek_n(1).map(|token| token.kind),
+                        Some(TokenKind::String)
+                    )
+                {
+                    return self.parse_timestamp_literal(true);
+                }
                 if self.at_type_literal_start() {
                     return self.unsupported_current("type literal");
                 }
@@ -2012,6 +2055,11 @@ impl<'src> Parser<'src> {
                         return self.unsupported_current("INTERVAL literal");
                     }
                 }
+                // TIMESTAMP はカラム名にも使えるキーワードなので、直後が文字列か
+                // WITH/WITHOUT TIME ZONE のときだけ型リテラルにする。
+                if text.eq_ignore_ascii_case("TIMESTAMP") && self.at_timestamp_literal_start() {
+                    return self.parse_timestamp_literal(false);
+                }
                 if self.at_type_literal_start() {
                     return self.unsupported_current("type literal");
                 }
@@ -2068,6 +2116,42 @@ impl<'src> Parser<'src> {
             select: Box::new(select),
             span: Span::new(start.start(), close.end()),
         })
+    }
+
+    /// TIMESTAMP または TIMESTAMPTZ の型リテラルを解析する。
+    ///
+    /// `time_zone` が `false` のときは `TIMESTAMP` を読んだ直後で、`WITH TIME ZONE` と
+    /// `WITHOUT TIME ZONE` が続くことがある。`true` のときは `TIMESTAMPTZ` を読んだ直後で、
+    /// 修飾は受け付けない。どちらも直後に文字列リテラルが続くことを前提にする。
+    fn parse_timestamp_literal(&mut self, time_zone: bool) -> Result<Expr, ParseError> {
+        let start = self.current_span();
+        // 型名そのものを消費する。
+        self.advance();
+        let mut with_time_zone = time_zone;
+        if !time_zone && self.at_any_keyword(&["WITH", "WITHOUT"]) {
+            let has_time_zone = self.eat_keyword("WITH").is_some();
+            if !has_time_zone {
+                self.expect_keyword("WITHOUT")?;
+            }
+            self.expect_keyword("TIME")?;
+            self.expect_keyword("ZONE")?;
+            with_time_zone = has_time_zone;
+        }
+        let text = self.parse_string_literal_value()?;
+        let span = Span::new(start.start(), self.last_end);
+        let parsed = if with_time_zone {
+            crate::time::parse_timestamptz(&text)
+        } else {
+            crate::time::parse_timestamp(&text)
+        };
+        let micros = parsed
+            .map_err(|error| ParseError::new(ParseErrorKind::Syntax, span, error.to_string()))?;
+        let literal = if with_time_zone {
+            Literal::Timestamptz(micros)
+        } else {
+            Literal::Timestamp(micros)
+        };
+        Ok(Expr::Literal { literal, span })
     }
 
     /// CAST または TRY_CAST の式を解析する。
@@ -2155,6 +2239,26 @@ impl<'src> Parser<'src> {
             || name.value.eq_ignore_ascii_case("STRING")
         {
             Type::Varchar
+        } else if name.value.eq_ignore_ascii_case("TIMESTAMP") {
+            // TIMESTAMP [WITH|WITHOUT TIME ZONE] を受け付ける。精度指定は未対応。
+            let with_time_zone = if self.eat_keyword("WITH").is_some() {
+                self.expect_keyword("TIME")?;
+                self.expect_keyword("ZONE")?;
+                true
+            } else if self.eat_keyword("WITHOUT").is_some() {
+                self.expect_keyword("TIME")?;
+                self.expect_keyword("ZONE")?;
+                false
+            } else {
+                false
+            };
+            if with_time_zone {
+                Type::Timestamptz
+            } else {
+                Type::Timestamp
+            }
+        } else if name.value.eq_ignore_ascii_case("TIMESTAMPTZ") {
+            Type::Timestamptz
         } else {
             return self.unsupported(name.span, format!("cast type: {}", name.value));
         };
@@ -3761,6 +3865,7 @@ mod tests {
             "SELECT a FROM t WHERE a = b.c()",
             "SELECT a FROM t WHERE a = (1, 2)",
             "SELECT a FROM t WHERE a = DATE '2020-01-01'",
+            "SELECT a FROM t WHERE a = TIME '12:00:00'",
             "SELECT a FROM t WHERE a = INTERVAL '1 day'",
             "SELECT a FROM t WHERE a = DEFAULT",
             "SELECT a FROM t WHERE a = ARRAY[1, 2]",
@@ -3892,6 +3997,119 @@ mod tests {
     }
 
     #[test]
+    fn parses_timestamp_literals_and_casts() {
+        // TIMESTAMP リテラルは naive マイクロ秒になる
+        for (source, expected) in [
+            (
+                "SELECT TIMESTAMP '2024-01-01' FROM t",
+                1_704_067_200_000_000,
+            ),
+            (
+                "SELECT TIMESTAMP '2024-01-01 12:00:00' FROM t",
+                1_704_110_400_000_000,
+            ),
+            // TIMESTAMP はオフセットを無視する
+            (
+                "SELECT TIMESTAMP '2024-01-01 12:00:00+02:00' FROM t",
+                1_704_110_400_000_000,
+            ),
+            // TIMESTAMP WITHOUT TIME ZONE も naive として受け付ける
+            (
+                "SELECT TIMESTAMP WITHOUT TIME ZONE '2024-01-01' FROM t",
+                1_704_067_200_000_000,
+            ),
+        ] {
+            let statement = select(source);
+            let SelectExpr::Expr(Expr::Literal {
+                literal: Literal::Timestamp(actual),
+                ..
+            }) = &statement.select_list[0].expr
+            else {
+                panic!("TIMESTAMP リテラルではない: {source}");
+            };
+            assert_eq!(*actual, expected, "TIMESTAMP の値: {source}");
+        }
+
+        // TIMESTAMPTZ リテラルは UTC のマイクロ秒になる
+        for (source, expected) in [
+            (
+                "SELECT TIMESTAMPTZ '2024-01-01' FROM t",
+                1_704_067_200_000_000,
+            ),
+            (
+                "SELECT TIMESTAMPTZ '2024-01-01 12:00:00+02:00' FROM t",
+                1_704_103_200_000_000,
+            ),
+            (
+                "SELECT TIMESTAMP WITH TIME ZONE '2024-01-01' FROM t",
+                1_704_067_200_000_000,
+            ),
+        ] {
+            let statement = select(source);
+            let SelectExpr::Expr(Expr::Literal {
+                literal: Literal::Timestamptz(actual),
+                ..
+            }) = &statement.select_list[0].expr
+            else {
+                panic!("TIMESTAMPTZ リテラルではない: {source}");
+            };
+            assert_eq!(*actual, expected, "TIMESTAMPTZ の値: {source}");
+        }
+
+        // 直後が文字列でない TIMESTAMP と TIMESTAMPTZ はカラム参照として扱う
+        for (source, name) in [
+            ("SELECT timestamp FROM t", "timestamp"),
+            ("SELECT timestamptz FROM t", "timestamptz"),
+        ] {
+            let statement = select(source);
+            let SelectExpr::Expr(Expr::Column { name: column, .. }) =
+                &statement.select_list[0].expr
+            else {
+                panic!("カラム参照ではない: {source}");
+            };
+            assert_eq!(column.value, name, "カラム名: {source}");
+        }
+
+        // 不正な時刻文字列は構文エラーになる
+        for source in [
+            "SELECT TIMESTAMP '2024-02-30' FROM t",
+            "SELECT TIMESTAMP '2024-01-01 23:59:60' FROM t",
+            "SELECT TIMESTAMPTZ '2024-01-01 12:00:00 Europe/Berlin' FROM t",
+        ] {
+            assert_eq!(
+                error_kind(source),
+                ParseErrorKind::Syntax,
+                "不正な時間リテラルを拒否する: {source}"
+            );
+        }
+
+        // CAST の変換先に TIMESTAMP と TIMESTAMPTZ を追加する
+        for (source, expected) in [
+            ("SELECT CAST(a AS TIMESTAMP) FROM t", Type::Timestamp),
+            ("SELECT CAST(a AS TIMESTAMPTZ) FROM t", Type::Timestamptz),
+            (
+                "SELECT CAST(a AS TIMESTAMP WITH TIME ZONE) FROM t",
+                Type::Timestamptz,
+            ),
+            (
+                "SELECT CAST(a AS TIMESTAMP WITHOUT TIME ZONE) FROM t",
+                Type::Timestamp,
+            ),
+            (
+                "SELECT TRY_CAST(a AS TIMESTAMPTZ) FROM t",
+                Type::Timestamptz,
+            ),
+        ] {
+            let statement = select(source);
+            let SelectExpr::Expr(Expr::Cast { data_type, .. }) = &statement.select_list[0].expr
+            else {
+                panic!("CAST ではない: {source}");
+            };
+            assert_eq!(*data_type, expected, "CAST の変換先: {source}");
+        }
+    }
+
+    #[test]
     fn rejects_invalid_cast_case_and_like() {
         // Ake の型にない CAST の変換先と ESCAPE を拒否する
         for source in [
@@ -3899,6 +4117,8 @@ mod tests {
             "SELECT TRY_CAST(a AS TINYINT) FROM t",
             "SELECT CAST(a AS DECIMAL(10, 2)) FROM t",
             "SELECT CAST(a AS VARCHAR(10)) FROM t",
+            "SELECT CAST(a AS TIMESTAMP(3)) FROM t",
+            "SELECT CAST(a AS TIMESTAMP WITH TIME ZONE(3)) FROM t",
             "SELECT a FROM t WHERE a LIKE 'x' ESCAPE '\\'",
         ] {
             assert_eq!(

@@ -118,6 +118,8 @@ fn sample_value(ctx: &mut noprop::TestCaseContext, data_type: Type) -> Value {
             let len = noprop::sample_usize_in(ctx, 0..=8);
             Value::Binary(noprop::sample_bytes_vec(ctx, len))
         }
+        Type::Timestamp => Value::Timestamp(noprop::sample_i64(ctx)),
+        Type::Timestamptz => Value::Timestamptz(noprop::sample_i64(ctx)),
         Type::Null => Value::Null,
     }
 }

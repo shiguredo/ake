@@ -152,6 +152,15 @@ function akeValueAt(column: QueryColumn, index: number): unknown {
       }
       return (values[index] ?? 0n).toString();
     }
+    case "timestamp":
+    case "timestamptz": {
+      if (!(values instanceof BigInt64Array)) {
+        throw new TypeError(`unexpected ${column.type} column values: column=${column.name}`);
+      }
+      // SQL の timestamp は naive な日時、timestamptz は UTC の instant であり、
+      // どちらもエポックからのマイクロ秒を bigint で返す
+      return (values[index] ?? 0n).toString();
+    }
     case "int128": {
       if (!Array.isArray(values)) {
         throw new TypeError(`unexpected int128 column values: column=${column.name}`);
@@ -247,6 +256,23 @@ function duckValueOf(type: QueryColumnType, column: string, value: unknown): unk
       }
       throw new Error(
         `unexpected DuckDB float value: column=${column}, value=${describeValue(value)}, type=${typeof value}`,
+      );
+    }
+    case "timestamp":
+    case "timestamptz": {
+      // DuckDB-Wasm の Arrow は timestamp をミリ秒の数値で返す。Ake の結果はマイクロ秒を
+      // 文字列にしたものなので、同じ単位へ戻して比べる
+      if (typeof value === "bigint") {
+        return value.toString();
+      }
+      if (typeof value === "number") {
+        return Math.round(value * 1000).toString();
+      }
+      if (value instanceof Date) {
+        return (BigInt(value.getTime()) * 1000n).toString();
+      }
+      throw new Error(
+        `unexpected DuckDB ${type} value: column=${column}, value=${describeValue(value)}, type=${typeof value}`,
       );
     }
     case "string": {
@@ -675,9 +701,72 @@ async function basicScenario(): Promise<Readonly<Record<string, unknown>>> {
   }
 }
 
+/**
+ * timestamp カラムを持つテーブルを登録し、SQL で往復できることを確かめる
+ *
+ * JS の timestamp は UTC の instant を表すため、Iceberg では timestamptz、SQL の結果型では
+ * timestamptz として返る。naive な TIMESTAMP への CAST も結果型 timestamp として返る。
+ */
+async function timestampScenario(): Promise<Readonly<Record<string, unknown>>> {
+  const directory = `sql-timestamp-${crypto.randomUUID()}`;
+  const store = await Store.open({
+    directory,
+    compaction: { automatic: false },
+  });
+  const duckdb = new DuckDbIceberg();
+  let snapshot: CatalogSnapshot | undefined;
+  try {
+    const table = await store.openTable("events", {
+      recorded_at: "timestamp",
+      label: "string?",
+    });
+    table.append({ recorded_at: 1_700_000_000_123_456n, label: "first" });
+    table.append({ recorded_at: -1500n });
+    await store.commit();
+
+    snapshot = await store.snapshot();
+    const record = snapshot.records.get("events");
+    if (record === undefined) {
+      throw new Error("catalog record is missing");
+    }
+    await duckdb.open();
+    await duckdb.register(record, await filesOfRecord(snapshot, "events", record));
+    const scan = `iceberg_scan('${record.tablePath}', version = '${record.version}')`;
+    const compared = await compareQueries(store, duckdb, [
+      {
+        ake: "SELECT recorded_at, label FROM events ORDER BY recorded_at",
+        duckdb: `SELECT recorded_at, label FROM ${scan} ORDER BY recorded_at`,
+      },
+      {
+        ake: "SELECT CAST(recorded_at AS TIMESTAMP) AS naive_at FROM events ORDER BY recorded_at",
+        duckdb: `SELECT CAST(recorded_at AS TIMESTAMP) AS naive_at FROM ${scan} ORDER BY recorded_at`,
+      },
+    ]);
+
+    const result = await store.query("SELECT recorded_at FROM events ORDER BY recorded_at");
+    const [column] = result.columns;
+    if (column === undefined) {
+      throw new Error("timestamp column is missing");
+    }
+    if (column.type !== "timestamptz") {
+      throw new Error(`unexpected timestamp column type: type=${column.type}`);
+    }
+    const values = Array.from({ length: result.rowCount }, (_, index) => akeValueAt(column, index));
+    return { compared, type: column.type, values };
+  } finally {
+    await duckdb.close().catch(() => {});
+    await snapshot?.close().catch(() => {});
+    await store.close().catch(() => {});
+    await Store.destroy(directory).catch(() => {});
+  }
+}
+
 /** すべてのシナリオを実行する */
 async function runAll(): Promise<readonly SqlScenarioResult[]> {
-  return [await runScenario("basic", basicScenario)];
+  return [
+    await runScenario("basic", basicScenario),
+    await runScenario("timestamp", timestampScenario),
+  ];
 }
 
 declare global {

@@ -33,5 +33,6 @@ pub mod plan;
 mod regex_functions;
 pub mod schema;
 pub mod span;
+mod time;
 pub mod types;
 pub mod value;

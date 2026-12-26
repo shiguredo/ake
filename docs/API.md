@@ -200,6 +200,8 @@ const store = await Store.open({
 
 `openTable()` の第 3 引数の `defaults` は、カラム名から既定値への対応である。既定値は、行を追加するときに NULL を許容しないカラムの値を省略した場合と、カラムを追加する前の行を埋める場合に使う。既定値は Iceberg のメタデータには書かず、カラムを追加するときの書き直しで実体の値にする。
 
+スキーマのカラムには `boolean`、`int32`、`int64`、`float32`、`float64`、`binary`、`string`、`timestamp` を使える。`timestamp` は UTC の 1970-01-01T00:00:00 からのマイクロ秒を `bigint` で表し、Iceberg では `timestamptz` になる。SQL では `TIMESTAMPTZ` として読める。SQL の `TIMESTAMP` はタイムゾーンを持たない日時であり、Ake の保存形式にはまだ対応していない。詳細は [SQL リファレンス](SQL.md) を参照する。
+
 カラム名には `partition_ms`、`partition_start_ms`、`_ake_partition_start`、`_row_id`、`_last_updated_sequence_number` を使えない (大文字小文字を区別しない)。これらは Ake が内部の情報や行リネージに使う名前である。
 
 このタブの登録もカタログのレコードも無い初回の登録でも、別のタブが同じテーブルを旧スキーマで登録していれば、`openTable()` は共有しているエンジンのスキーマを末尾への追加で広げる。この場合も NULL を許容しない追加カラムには既定値が要る。不足している場合は、エンジンのスキーマを変えずに `SchemaMismatchError` でリジェクトする。末尾へのカラム追加でないスキーマでは、エンジンのスキーマを変えずに `SchemaMismatchError` でリジェクトする。partition spec だけが違う場合は `PartitionSpecMismatchError` でリジェクトする。

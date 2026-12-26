@@ -133,6 +133,76 @@ test("コミットすると、確定済みの名前を持つ完全な Parquet �
   await runner.close();
 });
 
+test("timestamp カラムを書き、Parquet から読み戻せる", async () => {
+  const storage = new MemoryStorage();
+  const runner = await start(storage);
+  runner.createTable("events", [{ name: "recorded_at", type: "timestamp", nullable: false }]);
+  assert.equal(
+    runner.append(
+      "events",
+      [
+        {
+          type: "timestamp",
+          values: BigInt64Array.of(1_700_000_000_123_456n, -1500n),
+        },
+      ],
+      0,
+    ),
+    "ok",
+  );
+  await runner.commit();
+
+  const bytes = storage.files.get("tables/events/p/0/000000.parquet");
+  assert.isDefined(bytes);
+  const rows = await parquetReadObjects({
+    file: new Uint8Array(bytes).buffer,
+    compressors: { ZSTD: decompressZstd },
+  });
+  // Reader はマイクロ秒をミリ秒へ切り捨てる。負の値は床方向へ丸まる
+  assert.deepEqual(rows, [
+    { recorded_at: new Date(1_700_000_000_123), _ake_partition_start: new Date(0) },
+    { recorded_at: new Date(-2), _ake_partition_start: new Date(0) },
+  ]);
+  await runner.close();
+});
+
+test("timestamp カラムを追加する書き直しでは、既定値をマイクロ秒として埋める", async () => {
+  const storage = new MemoryStorage();
+  const first = await start(storage);
+  const id: ResolvedFieldDefinition = { name: "id", type: "int64", nullable: false, id: 1 };
+  first.createTable("events", [id]);
+  assert.equal(first.append("events", [{ type: "int64", values: BigInt64Array.of(7n) }], 0), "ok");
+  await first.commit();
+  await first.close();
+  const paths = [...storage.files.keys()];
+
+  const recovered = await start(storage);
+  recovered.createTable("events", [id]);
+  const extended: readonly ResolvedFieldDefinition[] = [
+    id,
+    { name: "recorded_at", type: "timestamp", nullable: false, id: 3 },
+  ];
+  // カタログへ公開する前のセグメントなので、行リネージは渡さない
+  const lineage = undefined;
+  const result = await recovered.rewriteSegments(
+    "events",
+    paths,
+    extended,
+    { recorded_at: "1000000" },
+    lineage,
+  );
+  assert.isDefined(result.path);
+  const bytes = await storage.read(result.path);
+  const rows = await parquetReadObjects({
+    file: bytes.buffer,
+    compressors: { ZSTD: decompressZstd },
+  });
+  assert.deepEqual(rows, [
+    { id: 7n, recorded_at: new Date(1000), _ake_partition_start: new Date(0) },
+  ]);
+  await recovered.close();
+});
+
 test("単調時計は安全な範囲で進む値だけを受け付ける", async () => {
   const storage = new MemoryStorage();
   const runner = await start(storage);

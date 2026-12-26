@@ -1,6 +1,11 @@
 // SQL の実行結果の型。
 
-/** 結果のカラムの型 */
+/**
+ * 結果のカラムの型
+ *
+ * `timestamp` はタイムゾーンを持たない naive な日時、`timestamptz` は UTC の instant を
+ * 表す。どちらの値もエポックからのマイクロ秒を `BigInt64Array` で返す。
+ */
 export type QueryColumnType =
   | "boolean"
   | "int32"
@@ -10,6 +15,8 @@ export type QueryColumnType =
   | "float64"
   | "string"
   | "binary"
+  | "timestamp"
+  | "timestamptz"
   | "null";
 
 /** 結果のカラムの値 */

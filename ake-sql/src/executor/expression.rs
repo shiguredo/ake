@@ -13,6 +13,7 @@ use crate::decimal::Decimal;
 use crate::exec_error::{ExecError, ExecErrorKind};
 use crate::operator::{BinaryOp, UnaryOp};
 use crate::plan::{BoundExpr, plan_contains_outer_column};
+use crate::time;
 use crate::types::Type;
 use crate::value::Value;
 
@@ -856,6 +857,21 @@ fn cast_value(value: Value, target: Type) -> Result<Value, ExecError> {
             .parse::<f64>()
             .map(Value::Float64)
             .map_err(|_| invalid_text("floating point", &text)),
+        // 時間型の変換
+        (Value::Varchar(text), Type::Timestamp) => time::parse_timestamp(&text)
+            .map(Value::Timestamp)
+            .map_err(|_| invalid_text("timestamp", &text)),
+        (Value::Varchar(text), Type::Timestamptz) => time::parse_timestamptz(&text)
+            .map(Value::Timestamptz)
+            .map_err(|_| invalid_text("timestamp with time zone", &text)),
+        (Value::Timestamp(value), Type::Timestamptz) => Ok(Value::Timestamptz(value)),
+        (Value::Timestamptz(value), Type::Timestamp) => Ok(Value::Timestamp(value)),
+        (Value::Timestamp(value), Type::Varchar) => {
+            Ok(Value::Varchar(time::format_timestamp(value)))
+        }
+        (Value::Timestamptz(value), Type::Varchar) => {
+            Ok(Value::Varchar(time::format_timestamptz(value)))
+        }
         (value, target) => Err(ExecError::new(
             ExecErrorKind::Type,
             format!("unsupported cast: from={}, to={target}", value.data_type()),
@@ -1063,6 +1079,11 @@ pub(super) fn compare_non_null_values(left: &Value, right: &Value) -> Ordering {
         (Value::Decimal(left), Value::Decimal(right)) => left.cmp(right),
         (Value::Varchar(left), Value::Varchar(right)) => left.cmp(right),
         (Value::Binary(left), Value::Binary(right)) => left.cmp(right),
+        (Value::Timestamp(left), Value::Timestamp(right)) => left.cmp(right),
+        (Value::Timestamptz(left), Value::Timestamptz(right)) => left.cmp(right),
+        // 混在した比較は束縛で TIMESTAMPTZ にそろえるが、念のためマイクロ秒で比べる。
+        (Value::Timestamp(left), Value::Timestamptz(right)) => left.cmp(right),
+        (Value::Timestamptz(left), Value::Timestamp(right)) => left.cmp(right),
         _ => value_type_rank(left).cmp(&value_type_rank(right)),
     }
 }
@@ -1099,7 +1120,9 @@ fn value_type_rank(value: &Value) -> u8 {
         Value::Decimal(_) => 6,
         Value::Varchar(_) => 7,
         Value::Binary(_) => 8,
-        Value::Null => 9,
+        Value::Timestamp(_) => 9,
+        Value::Timestamptz(_) => 10,
+        Value::Null => 11,
     }
 }
 
@@ -1225,6 +1248,12 @@ impl Hash for ValueKey {
                 }
                 Value::Binary(value) => {
                     9u8.hash(state);
+                    value.hash(state);
+                }
+                // 混在した値はマイクロ秒が同じなら等しいと比べるため、ハッシュも
+                // 同じタグと同じ値でそろえる。
+                Value::Timestamp(value) | Value::Timestamptz(value) => {
+                    10u8.hash(state);
                     value.hash(state);
                 }
             }

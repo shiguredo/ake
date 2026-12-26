@@ -1,7 +1,21 @@
 // テーブルのスキーマと、行やバッチをカラム単位のデータへ変換する処理を定義する。
 
-/** 値のデータ型 */
-export type ValueType = "boolean" | "int32" | "int64" | "float32" | "float64" | "binary" | "string";
+/**
+ * 値のデータ型
+ *
+ * `timestamp` は UTC の 1970-01-01T00:00:00 からのマイクロ秒を `bigint` で表す。
+ * Parquet では `TIMESTAMP(MICROS, isAdjustedToUTC=true)`、Iceberg では `timestamptz`、
+ * SQL では `TIMESTAMPTZ` に対応する。
+ */
+export type ValueType =
+  | "boolean"
+  | "int32"
+  | "int64"
+  | "timestamp"
+  | "float32"
+  | "float64"
+  | "binary"
+  | "string";
 
 /**
  * カラムのデータ型
@@ -20,7 +34,7 @@ export type Schema = Readonly<Record<string, ColumnType>>;
 /** 値のデータ型に対応する、行の中での値の型 */
 type ValueOf<Type extends ValueType> = Type extends "boolean"
   ? boolean
-  : Type extends "int64"
+  : Type extends "int64" | "timestamp"
     ? bigint
     : Type extends "binary"
       ? Uint8Array
@@ -58,7 +72,7 @@ type ValuesOf<Type extends ValueType> = Type extends "boolean"
   ? readonly boolean[]
   : Type extends "int32"
     ? Int32Array
-    : Type extends "int64"
+    : Type extends "int64" | "timestamp"
       ? BigInt64Array
       : Type extends "float32"
         ? Float32Array
@@ -204,6 +218,7 @@ type ColumnValues =
   | { readonly type: "boolean"; readonly values: Uint8Array }
   | { readonly type: "int32"; readonly values: Int32Array }
   | { readonly type: "int64"; readonly values: BigInt64Array }
+  | { readonly type: "timestamp"; readonly values: BigInt64Array }
   | { readonly type: "float32"; readonly values: Float32Array }
   | { readonly type: "float64"; readonly values: Float64Array }
   | { readonly type: "binary"; readonly values: readonly Uint8Array[] }
@@ -379,6 +394,7 @@ const VALUE_TYPES: ReadonlySet<string> = new Set<ValueType>([
   "boolean",
   "int32",
   "int64",
+  "timestamp",
   "float32",
   "float64",
   "binary",
@@ -483,7 +499,9 @@ function validate(field: FieldDefinition, value: unknown): Validated {
       }
       return value;
     }
-    case "int64": {
+    case "int64":
+    case "timestamp": {
+      // timestamp は UTC のマイクロ秒を表す。int64 と同じ 64 bit 符号付き整数の範囲だけを受け付ける
       if (typeof value !== "bigint") {
         throw typeMismatch(field, "bigint", value);
       }
@@ -595,6 +613,24 @@ function columnOf(field: FieldDefinition, values: readonly Validated[]): ColumnD
         }
       }
       return withValidity({ type: "int64", values: packed }, hasNull ? validity : undefined);
+    }
+    case "timestamp": {
+      // timestamp は int64 と同じ 8 バイトの bigint で、エンジンへは TIMESTAMP のカラムとして渡す
+      const packed = new BigInt64Array(length);
+      for (let index = 0; index < length; index += 1) {
+        const value = values[index];
+        if (typeof value === "bigint") {
+          packed[index] = value;
+        }
+        if (validity !== undefined) {
+          if (value === undefined) {
+            hasNull = true;
+          } else {
+            validity[index] = 1;
+          }
+        }
+      }
+      return withValidity({ type: "timestamp", values: packed }, hasNull ? validity : undefined);
     }
     case "float32": {
       const packed = new Float32Array(length);
@@ -827,6 +863,12 @@ function columnFromValues(field: FieldDefinition, values: unknown): ColumnData {
         throw typeMismatch(field, "BigInt64Array", values);
       }
       return { type: "int64", values: new BigInt64Array(values) };
+    }
+    case "timestamp": {
+      if (!(values instanceof BigInt64Array)) {
+        throw typeMismatch(field, "BigInt64Array", values);
+      }
+      return { type: "timestamp", values: new BigInt64Array(values) };
     }
     case "float32": {
       if (!(values instanceof Float32Array)) {

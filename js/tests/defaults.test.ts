@@ -2,7 +2,13 @@
 
 import { assert, test } from "vite-plus/test";
 
-import { RowBuffer, columnsFromBatch, fieldsOf } from "../src/schema.ts";
+import {
+  RowBuffer,
+  columnsFromBatch,
+  defaultsOf,
+  fieldsOf,
+  wireDefaultsOf,
+} from "../src/schema.ts";
 import type { ColumnData } from "../src/schema.ts";
 
 /** INT64 の値と、既定値を持つ STRING のカラム */
@@ -79,4 +85,41 @@ test("NULL を許容するカラムを省略した場合は、既定値があっ
   assert.equal(rowCount, 2);
   const [, batchLabel] = columns;
   assertNullStrings(batchLabel, 2);
+});
+
+test("timestamp の既定値は bigint のマイクロ秒として行とバッチに埋まる", () => {
+  const fields = fieldsOf({ value: "int64", observed_at: "timestamp" });
+  const defaults = new Map([["observed_at", 1_000_000n]]);
+
+  const buffer = new RowBuffer(fields, defaults);
+  buffer.append({ value: 1n });
+  const [, rowColumn] = buffer.take();
+  assert.deepEqual(rowColumn, {
+    type: "timestamp",
+    values: BigInt64Array.of(1_000_000n),
+  });
+
+  const { rowCount, columns } = columnsFromBatch(fields, { value: [1n, 2n] }, defaults);
+  assert.equal(rowCount, 2);
+  const [, batchColumn] = columns;
+  assert.deepEqual(batchColumn, {
+    type: "timestamp",
+    values: BigInt64Array.of(1_000_000n, 1_000_000n),
+  });
+});
+
+test("timestamp の既定値は bigint の i64 範囲だけを受け付け、登録用の文字列にする", () => {
+  const fields = fieldsOf({ value: "int64", observed_at: "timestamp" });
+  // number からの暗黙の変換は行わない
+  assert.throws(() => {
+    defaultsOf(fields, { observed_at: 1 });
+  }, TypeError);
+  // i64 の範囲外は拒否する
+  assert.throws(() => {
+    defaultsOf(fields, { observed_at: 2n ** 63n });
+  }, RangeError);
+
+  // Wasm へは 10 進表記の文字列で渡す
+  const defaults = defaultsOf(fields, { observed_at: 1_000_000n });
+  assert.deepEqual(wireDefaultsOf(fields, defaults), { observed_at: "1000000" });
 });

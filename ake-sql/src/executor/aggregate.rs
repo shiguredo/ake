@@ -157,9 +157,14 @@ pub(super) fn aggregate_state(call: &AggregateCall) -> Result<AggregateState, Ex
                 sum: 0.0,
                 has_value: false,
             }),
-            Some(Type::Decimal { .. }) | Some(Type::Varchar) | Some(Type::Binary) => Err(
-                ExecError::new(ExecErrorKind::Unsupported, "unsupported sum argument"),
-            ),
+            Some(Type::Decimal { .. })
+            | Some(Type::Varchar)
+            | Some(Type::Binary)
+            | Some(Type::Timestamp)
+            | Some(Type::Timestamptz) => Err(ExecError::new(
+                ExecErrorKind::Unsupported,
+                "unsupported sum argument",
+            )),
         },
         AggregateFunction::Min => match argument_type {
             None | Some(Type::Decimal { .. }) => Err(ExecError::new(
@@ -184,7 +189,11 @@ pub(super) fn aggregate_state(call: &AggregateCall) -> Result<AggregateState, Ex
             | Some(Type::Decimal { .. })
             | Some(Type::Null)
             | None => Ok(AggregateState::AvgFloat { sum: 0.0, count: 0 }),
-            Some(Type::Boolean) | Some(Type::Varchar) | Some(Type::Binary) => Err(ExecError::new(
+            Some(Type::Boolean)
+            | Some(Type::Varchar)
+            | Some(Type::Binary)
+            | Some(Type::Timestamp)
+            | Some(Type::Timestamptz) => Err(ExecError::new(
                 ExecErrorKind::Unsupported,
                 "unsupported avg argument",
             )),

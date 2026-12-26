@@ -66,6 +66,7 @@ impl Engine {
             ColumnType::Float64 => DataType::Float64,
             ColumnType::Binary => DataType::Binary,
             ColumnType::String => DataType::String,
+            ColumnType::Timestamp => DataType::Timestamp,
         };
         let field = if nullable {
             Field::nullable(name, data_type)
@@ -116,6 +117,11 @@ impl Engine {
             ),
             ColumnType::Binary => return Err(JsError::new("binary default is not supported")),
             ColumnType::String => DefaultValue::String(value),
+            ColumnType::Timestamp => DefaultValue::Timestamp(
+                value
+                    .parse()
+                    .map_err(|_| JsError::new("invalid timestamp default"))?,
+            ),
         };
         self.defaults.insert(name, default);
         Ok(())
@@ -291,6 +297,14 @@ impl Engine {
     #[wasm_bindgen(js_name = batchAddInt64)]
     pub fn batch_add_int64(&mut self, values: Vec<i64>) {
         self.columns.push(Column::int64(values));
+    }
+
+    /// 組み立て中のバッチに TIMESTAMP のカラムを追加する。
+    ///
+    /// 値は UTC の 1970-01-01T00:00:00 からのマイクロ秒である。
+    #[wasm_bindgen(js_name = batchAddTimestamp)]
+    pub fn batch_add_timestamp(&mut self, values: Vec<i64>) {
+        self.columns.push(Column::timestamp(values));
     }
 
     /// 組み立て中のバッチに FLOAT32 のカラムを追加する。

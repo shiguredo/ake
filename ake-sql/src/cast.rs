@@ -189,6 +189,8 @@ pub fn implicit_cast(from: Type, to: Type) -> bool {
             to_scale >= from_scale && to_precision >= from_precision + (to_scale - from_scale)
         }
         (Type::Decimal { .. }, Type::Float32 | Type::Float64) => true,
+        // タイムゾーンなしの日時は UTC 固定のタイムゾーン付き日時へ変換できる。
+        (Type::Timestamp, Type::Timestamptz) => true,
         _ => false,
     }
 }
@@ -234,7 +236,17 @@ pub fn explicit_cast(from: Type, to: Type) -> bool {
         ) | (
             Type::Decimal { .. },
             Type::Int32 | Type::Int64 | Type::Int128 | Type::Float32 | Type::Float64,
-        )
+        ) | (
+            // 文字列と時間型の相互変換は明示変換だけで許可する。
+            Type::Varchar,
+            Type::Timestamp | Type::Timestamptz,
+        ) | (Type::Timestamp | Type::Timestamptz, Type::Varchar,)
+            | (
+                // TIMESTAMP から TIMESTAMPTZ は暗黙でも変換できるが、逆向きは明示だけにする。
+                Type::Timestamp,
+                Type::Timestamptz,
+            )
+            | (Type::Timestamptz, Type::Timestamp,)
     )
 }
 
@@ -258,6 +270,13 @@ pub fn common_type(left: Type, right: Type) -> Option<Type> {
             return common_decimal_type(left, right);
         }
         return common_numeric_type(left, right);
+    }
+    // TIMESTAMP と TIMESTAMPTZ を混ぜるときは UTC 固定で TIMESTAMPTZ にそろえる。
+    if matches!(
+        (left, right),
+        (Type::Timestamp, Type::Timestamptz) | (Type::Timestamptz, Type::Timestamp)
+    ) {
+        return Some(Type::Timestamptz);
     }
     None
 }
@@ -536,7 +555,9 @@ fn implicit_cast_cost(from: Type, to: Type) -> Option<u8> {
 
 #[cfg(test)]
 mod tests {
-    use super::{TypeError, binary_result_type, common_type, implicit_cast, unary_result_type};
+    use super::{
+        TypeError, binary_result_type, common_type, explicit_cast, implicit_cast, unary_result_type,
+    };
     use crate::operator::{BinaryOp, UnaryOp};
     use crate::types::Type;
 
@@ -995,6 +1016,85 @@ mod tests {
             unary_result_type(UnaryOp::Plus, Type::Null),
             Ok(Type::Null),
             "NULL の単項加算"
+        );
+    }
+
+    #[test]
+    fn temporal_casts_follow_duckdb_rules() {
+        // TIMESTAMP から TIMESTAMPTZ は暗黙に変換でき、逆向きは明示変換だけにする
+        assert!(
+            implicit_cast(Type::Timestamp, Type::Timestamptz),
+            "TIMESTAMP は TIMESTAMPTZ へ暗黙に変換できる"
+        );
+        assert!(
+            !implicit_cast(Type::Timestamptz, Type::Timestamp),
+            "TIMESTAMPTZ は TIMESTAMP へ暗黙に変換できない"
+        );
+        // 文字列と時間型の暗黙変換は追加しない
+        for (from, to) in [
+            (Type::Varchar, Type::Timestamp),
+            (Type::Timestamp, Type::Varchar),
+            (Type::Varchar, Type::Timestamptz),
+            (Type::Timestamptz, Type::Varchar),
+        ] {
+            assert!(
+                !implicit_cast(from, to),
+                "文字列と時間型は暗黙に変換できない: {from} -> {to}"
+            );
+        }
+        // 文字列と時間型の相互変換と、時間型どうしの変換は明示変換で許可する
+        for (from, to) in [
+            (Type::Varchar, Type::Timestamp),
+            (Type::Timestamp, Type::Varchar),
+            (Type::Varchar, Type::Timestamptz),
+            (Type::Timestamptz, Type::Varchar),
+            (Type::Timestamp, Type::Timestamptz),
+            (Type::Timestamptz, Type::Timestamp),
+        ] {
+            assert!(explicit_cast(from, to), "明示変換できる: {from} -> {to}");
+        }
+        // 共通型は TIMESTAMPTZ にそろえる
+        assert_eq!(
+            common_type(Type::Timestamp, Type::Timestamptz),
+            Some(Type::Timestamptz),
+            "TIMESTAMP と TIMESTAMPTZ の共通型は TIMESTAMPTZ"
+        );
+        assert_eq!(
+            common_type(Type::Timestamptz, Type::Timestamp),
+            Some(Type::Timestamptz),
+            "TIMESTAMPTZ と TIMESTAMP の共通型は TIMESTAMPTZ"
+        );
+        assert_eq!(
+            common_type(Type::Timestamp, Type::Int64),
+            None,
+            "時間型と整数の共通型はない"
+        );
+        assert_eq!(
+            common_type(Type::Timestamptz, Type::Varchar),
+            None,
+            "時間型と文字列の共通型はない"
+        );
+        // 混在した比較は TIMESTAMPTZ へ CAST される
+        assert_eq!(
+            binary_result_type(BinaryOp::Lt, Type::Timestamp, Type::Timestamptz),
+            Ok(Type::Boolean),
+            "TIMESTAMP と TIMESTAMPTZ を比較できる"
+        );
+        // 時間型の算術演算と連結は未対応のまま拒否する
+        assert_eq!(
+            binary_result_type(BinaryOp::Add, Type::Timestamp, Type::Timestamp),
+            Err(TypeError::NotNumeric {
+                ty: Type::Timestamp,
+            }),
+            "時間型の加算は拒否する"
+        );
+        assert_eq!(
+            binary_result_type(BinaryOp::Concat, Type::Timestamp, Type::Varchar),
+            Err(TypeError::UnsupportedConcatOperands {
+                left: Type::Timestamp,
+                right: Type::Varchar,
+            }),
+            "時間型の連結は拒否する"
         );
     }
 }

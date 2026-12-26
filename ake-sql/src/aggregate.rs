@@ -110,12 +110,14 @@ impl AggregateFunction {
                         Ok(Type::Int128)
                     }
                     Type::Float32 | Type::Float64 => Ok(Type::Float64),
-                    Type::Decimal { .. } | Type::Varchar | Type::Binary => {
-                        Err(TypeError::UnsupportedAggregateArgument {
-                            function: self.name(),
-                            ty: argument,
-                        })
-                    }
+                    Type::Decimal { .. }
+                    | Type::Varchar
+                    | Type::Binary
+                    | Type::Timestamp
+                    | Type::Timestamptz => Err(TypeError::UnsupportedAggregateArgument {
+                        function: self.name(),
+                        ty: argument,
+                    }),
                 }
             }
             Self::Avg => {
@@ -128,12 +130,14 @@ impl AggregateFunction {
                     | Type::Float64
                     | Type::Decimal { .. }
                     | Type::Null => Ok(Type::Float64),
-                    Type::Boolean | Type::Varchar | Type::Binary => {
-                        Err(TypeError::UnsupportedAggregateArgument {
-                            function: self.name(),
-                            ty: argument,
-                        })
-                    }
+                    Type::Boolean
+                    | Type::Varchar
+                    | Type::Binary
+                    | Type::Timestamp
+                    | Type::Timestamptz => Err(TypeError::UnsupportedAggregateArgument {
+                        function: self.name(),
+                        ty: argument,
+                    }),
                 }
             }
             Self::Min | Self::Max => {
@@ -180,6 +184,8 @@ fn is_orderable(ty: Type) -> bool {
             | Type::Float64
             | Type::Varchar
             | Type::Binary
+            | Type::Timestamp
+            | Type::Timestamptz
             | Type::Null
     )
 }
@@ -305,6 +311,16 @@ mod tests {
             }),
             "文字列の sum は拒否する"
         );
+        for ty in [Type::Timestamp, Type::Timestamptz] {
+            assert_eq!(
+                AggregateFunction::Sum.return_type(&[ty]),
+                Err(TypeError::UnsupportedAggregateArgument {
+                    function: "sum",
+                    ty,
+                }),
+                "時間型の sum は拒否する: {ty}"
+            );
+        }
     }
 
     #[test]
@@ -325,7 +341,13 @@ mod tests {
                 "avg は DOUBLE を返す: {ty}"
             );
         }
-        for ty in [Type::Boolean, Type::Varchar, Type::Binary] {
+        for ty in [
+            Type::Boolean,
+            Type::Varchar,
+            Type::Binary,
+            Type::Timestamp,
+            Type::Timestamptz,
+        ] {
             assert_eq!(
                 AggregateFunction::Avg.return_type(&[ty]),
                 Err(TypeError::UnsupportedAggregateArgument {
@@ -349,6 +371,8 @@ mod tests {
             Type::Float64,
             Type::Varchar,
             Type::Binary,
+            Type::Timestamp,
+            Type::Timestamptz,
             Type::Null,
         ] {
             assert_eq!(
@@ -384,6 +408,8 @@ mod tests {
             Type::Float64,
             Type::Varchar,
             Type::Binary,
+            Type::Timestamp,
+            Type::Timestamptz,
             Type::Null,
         ] {
             assert_eq!(
@@ -411,6 +437,8 @@ mod tests {
             Type::Float64,
             Type::Varchar,
             Type::Binary,
+            Type::Timestamp,
+            Type::Timestamptz,
             Type::Null,
         ] {
             assert_eq!(

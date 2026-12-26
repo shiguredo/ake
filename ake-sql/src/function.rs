@@ -9,6 +9,7 @@ use crate::cast::TypeError;
 use crate::exec_error::{ExecError, ExecErrorKind};
 use crate::json_functions;
 use crate::regex_functions;
+use crate::time;
 use crate::types::Type;
 use crate::value::Value;
 
@@ -33,6 +34,12 @@ pub enum ScalarFunction {
     RegexpFullMatch,
     /// 正規表現のキャプチャグループを取り出す。
     RegexpExtract,
+    /// マイクロ秒のエポック値と日時を相互に変換する。
+    EpochMs,
+    /// 秒を TIMESTAMPTZ へ変換する。
+    ToTimestamp,
+    /// 日時を指定した単位で切り捨てる。
+    DateTrunc,
 }
 
 impl ScalarFunction {
@@ -66,6 +73,12 @@ impl ScalarFunction {
             Some(Self::RegexpFullMatch)
         } else if name.eq_ignore_ascii_case("regexp_extract") {
             Some(Self::RegexpExtract)
+        } else if name.eq_ignore_ascii_case("epoch_ms") {
+            Some(Self::EpochMs)
+        } else if name.eq_ignore_ascii_case("to_timestamp") {
+            Some(Self::ToTimestamp)
+        } else if name.eq_ignore_ascii_case("date_trunc") {
+            Some(Self::DateTrunc)
         } else {
             None
         }
@@ -83,6 +96,9 @@ impl ScalarFunction {
             Self::RegexpMatches => "regexp_matches",
             Self::RegexpFullMatch => "regexp_full_match",
             Self::RegexpExtract => "regexp_extract",
+            Self::EpochMs => "epoch_ms",
+            Self::ToTimestamp => "to_timestamp",
+            Self::DateTrunc => "date_trunc",
         }
     }
 
@@ -94,6 +110,8 @@ impl ScalarFunction {
             Self::JsonExtract | Self::JsonExtractString => (2, 2),
             Self::RegexpMatches | Self::RegexpFullMatch => (2, 3),
             Self::RegexpExtract => (2, 4),
+            Self::EpochMs | Self::ToTimestamp => (1, 1),
+            Self::DateTrunc => (2, 2),
         }
     }
 
@@ -205,6 +223,65 @@ impl ScalarFunction {
                     _ => {}
                 }
                 Ok(Type::Varchar)
+            }
+            Self::EpochMs => {
+                // 日時を渡すとマイクロ秒のエポック値を返し、整数を渡すとミリ秒として
+                // TIMESTAMP を返す。NULL は DuckDB と同じく TIMESTAMP を返す。
+                let argument = arguments[0];
+                match argument {
+                    Type::Timestamp | Type::Timestamptz => Ok(Type::Int64),
+                    Type::Int32 | Type::Int64 | Type::Null => Ok(Type::Timestamp),
+                    _ => Err(TypeError::UnsupportedScalarArgument {
+                        function: self.name(),
+                        index: 0,
+                        ty: argument,
+                    }),
+                }
+            }
+            Self::ToTimestamp => {
+                // DuckDB は DOUBLE シグネチャだが、暗黙変換される数値型と数値文字列を
+                // 関数側でも受け付ける。
+                let argument = arguments[0];
+                if matches!(
+                    argument,
+                    Type::Int32
+                        | Type::Int64
+                        | Type::Int128
+                        | Type::Float32
+                        | Type::Float64
+                        | Type::Decimal { .. }
+                        | Type::Varchar
+                        | Type::Null
+                ) {
+                    Ok(Type::Timestamptz)
+                } else {
+                    Err(TypeError::UnsupportedScalarArgument {
+                        function: self.name(),
+                        index: 0,
+                        ty: argument,
+                    })
+                }
+            }
+            Self::DateTrunc => {
+                let part = arguments[0];
+                if !matches!(part, Type::Varchar | Type::Null) {
+                    return Err(TypeError::UnsupportedScalarArgument {
+                        function: self.name(),
+                        index: 0,
+                        ty: part,
+                    });
+                }
+                // 2 つ目の引数は型付きの TIMESTAMP または TIMESTAMPTZ だけを受け付ける。
+                // 型なしの NULL は DuckDB と同じく束縛エラーにする。
+                let timestamp = arguments[1];
+                match timestamp {
+                    Type::Timestamp | Type::Timestamptz => Ok(timestamp),
+                    _ => Err(TypeError::UnsupportedScalarArgument {
+                        function: self.name(),
+                        index: 1,
+                        ty: timestamp,
+                    }),
+                }
             }
         }
     }
@@ -392,8 +469,115 @@ impl ScalarFunction {
                     )),
                 }
             }
+            Self::EpochMs => {
+                match arguments[0] {
+                    Value::Null => Ok(Value::Null),
+                    // マイクロ秒からミリ秒へは 0 方向へ切り捨てる。Rust の整数除算は
+                    // 0 方向への切り捨てなので、DuckDB と同じく負の値も 0 方向になる。
+                    Value::Timestamp(micros) | Value::Timestamptz(micros) => {
+                        Ok(Value::Int64(micros / 1_000))
+                    }
+                    Value::Int32(millis) => {
+                        let micros =
+                            time::millis_to_micros(i64::from(millis)).map_err(time_error)?;
+                        Ok(Value::Timestamp(micros))
+                    }
+                    Value::Int64(millis) => {
+                        let micros = time::millis_to_micros(millis).map_err(time_error)?;
+                        Ok(Value::Timestamp(micros))
+                    }
+                    ref other => Err(ExecError::new(
+                        ExecErrorKind::Type,
+                        format!(
+                            "unsupported epoch_ms argument: actual={}",
+                            other.data_type()
+                        ),
+                    )),
+                }
+            }
+            Self::ToTimestamp => {
+                let seconds = match arguments[0] {
+                    Value::Null => return Ok(Value::Null),
+                    Value::Int32(value) => f64::from(value),
+                    Value::Int64(value) => value as f64,
+                    Value::Int128(value) => value as f64,
+                    Value::Float32(value) => f64::from(value),
+                    Value::Float64(value) => value,
+                    Value::Decimal(decimal) => decimal.to_f64(),
+                    Value::Varchar(ref text) => text.trim().parse::<f64>().map_err(|_| {
+                        ExecError::new(
+                            ExecErrorKind::Type,
+                            format!("invalid numeric text: value={text}"),
+                        )
+                    })?,
+                    ref other => {
+                        return Err(ExecError::new(
+                            ExecErrorKind::Type,
+                            format!(
+                                "unsupported to_timestamp argument: actual={}",
+                                other.data_type()
+                            ),
+                        ));
+                    }
+                };
+                let micros = time::seconds_to_micros(seconds).map_err(time_error)?;
+                Ok(Value::Timestamptz(micros))
+            }
+            Self::DateTrunc => {
+                // ts が NULL なら part を検証する前に NULL を返す。DuckDB も
+                // date_trunc('bogus', CAST(NULL AS TIMESTAMP)) を NULL にする。
+                let (micros, with_time_zone) = match arguments[1] {
+                    Value::Null => return Ok(Value::Null),
+                    Value::Timestamp(micros) => (micros, false),
+                    Value::Timestamptz(micros) => (micros, true),
+                    ref other => {
+                        return Err(ExecError::new(
+                            ExecErrorKind::Type,
+                            format!(
+                                "date_trunc requires a timestamp: actual={}",
+                                other.data_type()
+                            ),
+                        ));
+                    }
+                };
+                let part = match arguments[0] {
+                    Value::Null => return Ok(Value::Null),
+                    Value::Varchar(ref text) => text.as_str(),
+                    ref other => {
+                        return Err(ExecError::new(
+                            ExecErrorKind::Type,
+                            format!(
+                                "date_trunc part must be a string: actual={}",
+                                other.data_type()
+                            ),
+                        ));
+                    }
+                };
+                let part = time::DateTruncPart::from_name(part).ok_or_else(|| {
+                    ExecError::new(
+                        ExecErrorKind::InvalidInput,
+                        format!("invalid date_trunc part: {part}"),
+                    )
+                })?;
+                let truncated = part.truncate(micros).map_err(time_error)?;
+                // 結果の型は入力の日時と同じにする。
+                if with_time_zone {
+                    Ok(Value::Timestamptz(truncated))
+                } else {
+                    Ok(Value::Timestamp(truncated))
+                }
+            }
         }
     }
+}
+
+/// 時間型の変換エラーを実行時エラーへ直す。
+fn time_error(error: time::TimeError) -> ExecError {
+    let kind = match error {
+        time::TimeError::InvalidFormat => ExecErrorKind::InvalidInput,
+        time::TimeError::OutOfRange => ExecErrorKind::Overflow,
+    };
+    ExecError::new(kind, error.to_string())
 }
 
 /// 文字列の引数を取り出す。

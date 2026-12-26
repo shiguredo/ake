@@ -416,8 +416,11 @@ const deleted = await store.deleteWhere("rtc_stats", (row) => row["kind"] === "a
 | `float64` | DOUBLE | `number` |
 | `binary` | BYTE_ARRAY | `Uint8Array` |
 | `string` | BYTE_ARRAY (STRING) | `string` |
+| `timestamp` | INT64 (TIMESTAMP, UTC マイクロ秒) | `bigint` |
 
-時刻はスカラー API の型にはない。時刻は `openJsonTable()` の型付きカラムとして保存する。
+`timestamp` は UTC の 1970-01-01T00:00:00 からのマイクロ秒を `bigint` で表します。Parquet では `TIMESTAMP(MICROS, isAdjustedToUTC=true)`、Iceberg では `timestamptz` になり、SQL では `TIMESTAMPTZ` として読めます。SQL の `TIMESTAMP` (タイムゾーンなし) とは別の型です。Iceberg の `timestamp` (タイムゾーンなし) は未対応です。
+
+時刻を JSON の文字列や数値から変換したい場合は、`openJsonTable()` の型付きカラム (`timestampRfc3339` など) も使えます。
 
 `store.openJsonTable()` の型付きのカラムで使えるデータ型は次のとおりです。
 

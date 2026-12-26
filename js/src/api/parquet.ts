@@ -16,7 +16,13 @@ import {
 } from "../wasm.ts";
 import { ensurePackagedWasm } from "../wasm_loader.ts";
 
-/** Parquet のカラムのデータ型 */
+/**
+ * Parquet のカラムのデータ型
+ *
+ * `timestamp` は UTC の instant を表し、値はエポックからのマイクロ秒である。SQL の結果型の
+ * `timestamp` (naive な日時) とは意味が異なるため、SQL の UTC の instant は `timestamptz`
+ * として扱う。
+ */
 export type ParquetColumnType =
   | "boolean"
   | "int32"

@@ -452,6 +452,9 @@ fn parse_schema(input: JsonValue<'_, '_>) -> Result<ScanSchema, String> {
             "float64" => Type::Float64,
             "string" => Type::Varchar,
             "binary" => Type::Binary,
+            // ストレージと Iceberg の timestamp カラムは UTC の instant である。
+            // SQL では naive な TIMESTAMP と区別するため、TIMESTAMPTZ として扱う。
+            "timestamp" | "timestamptz" => Type::Timestamptz,
             _ => {
                 return Err(format!(
                     "unsupported SQL column type: column={name}, type={kind}"
@@ -1052,6 +1055,8 @@ impl SqlResult {
             Type::Decimal { .. } => "decimal",
             Type::Varchar => "string",
             Type::Binary => "binary",
+            Type::Timestamp => "timestamp",
+            Type::Timestamptz => "timestamptz",
             Type::Null => "null",
         };
         Ok(String::from(name))
@@ -1110,6 +1115,42 @@ impl SqlResult {
         for value in values {
             match value {
                 Value::Int64(value) => output.push(value),
+                Value::Null => output.push(0),
+                other => return Err(unexpected_value(&other)),
+            }
+        }
+        Ok(output)
+    }
+
+    /// naive な timestamp のカラムを取り出す。
+    ///
+    /// 値はエポックからのマイクロ秒である。NULL の行には 0 を入れ、
+    /// [`SqlResult::take_column_validity`] の有効フラグで区別する。
+    #[wasm_bindgen(js_name = takeColumnTimestamp)]
+    pub fn take_column_timestamp(&mut self, index: usize) -> Result<Vec<i64>, JsError> {
+        let values = self.take_values(index, Type::Timestamp)?;
+        let mut output = Vec::with_capacity(values.len());
+        for value in values {
+            match value {
+                Value::Timestamp(value) => output.push(value),
+                Value::Null => output.push(0),
+                other => return Err(unexpected_value(&other)),
+            }
+        }
+        Ok(output)
+    }
+
+    /// UTC の instant を表す timestamptz のカラムを取り出す。
+    ///
+    /// 値はエポックからのマイクロ秒である。NULL の行には 0 を入れ、
+    /// [`SqlResult::take_column_validity`] の有効フラグで区別する。
+    #[wasm_bindgen(js_name = takeColumnTimestamptz)]
+    pub fn take_column_timestamptz(&mut self, index: usize) -> Result<Vec<i64>, JsError> {
+        let values = self.take_values(index, Type::Timestamptz)?;
+        let mut output = Vec::with_capacity(values.len());
+        for value in values {
+            match value {
+                Value::Timestamptz(value) => output.push(value),
                 Value::Null => output.push(0),
                 other => return Err(unexpected_value(&other)),
             }
@@ -1231,7 +1272,15 @@ fn unexpected_value(value: &Value) -> JsError {
 
 #[cfg(test)]
 mod tests {
-    use super::{query_has_subquery, query_table_names};
+    use std::string::String;
+    use std::vec;
+    use std::vec::Vec;
+
+    use ake_sql::types::Type;
+    use ake_sql::value::Value;
+    use nojson::RawJson;
+
+    use super::{SqlResult, SqlResultColumn, parse_schema, query_has_subquery, query_table_names};
 
     fn table_names(sql: &str) -> Vec<String> {
         match query_table_names(sql) {
@@ -1272,6 +1321,97 @@ mod tests {
         assert!(
             has_subquery("UNPIVOT (SELECT * FROM sales) ON jan INTO NAME month VALUE amount"),
             "派生テーブルの UNPIVOT はサブクエリを含む"
+        );
+    }
+
+    #[test]
+    fn schema_maps_storage_timestamp_to_timestamptz() {
+        // ストレージと Iceberg の timestamp は UTC の instant なので、SQL では TIMESTAMPTZ として扱う
+        let json = RawJson::parse(
+            r#"{"table":"events","columns":[{"name":"recorded_at","type":"timestamp","nullable":true,"fieldId":1}]}"#,
+        )
+        .expect("スキーマの JSON を解析できる");
+        let schema = parse_schema(json.value()).expect("timestamp のスキーマを受け付ける");
+        assert_eq!(
+            schema.columns[0].data_type,
+            Type::Timestamptz,
+            "ストレージの timestamp は TIMESTAMPTZ に写す"
+        );
+
+        // "timestamptz" も同じ型として受け付ける
+        let json = RawJson::parse(
+            r#"{"table":"events","columns":[{"name":"recorded_at","type":"timestamptz","nullable":true,"fieldId":1}]}"#,
+        )
+        .expect("スキーマの JSON を解析できる");
+        let schema = parse_schema(json.value()).expect("timestamptz のスキーマを受け付ける");
+        assert_eq!(
+            schema.columns[0].data_type,
+            Type::Timestamptz,
+            "timestamptz は TIMESTAMPTZ に写す"
+        );
+    }
+
+    #[test]
+    fn timestamp_columns_report_types_and_values() {
+        // naive な timestamp と UTC の instant を表す timestamptz を、それぞれの型名と
+        // マイクロ秒の値で取り出す。NULL の行は 0 にし、有効フラグで区別する
+        let mut result = SqlResult {
+            row_count: 2,
+            columns: vec![
+                SqlResultColumn {
+                    name: String::from("recorded_at"),
+                    data_type: Type::Timestamp,
+                    values: vec![Value::Timestamp(1_500_000), Value::Null],
+                    validity: Some(vec![1, 0]),
+                    binary_lengths: None,
+                },
+                SqlResultColumn {
+                    name: String::from("observed_at"),
+                    data_type: Type::Timestamptz,
+                    values: vec![
+                        Value::Timestamptz(-2_000_000),
+                        Value::Timestamptz(3_000_000),
+                    ],
+                    validity: None,
+                    binary_lengths: None,
+                },
+            ],
+        };
+        let timestamp_type = match result.column_type(0) {
+            Ok(value) => value,
+            Err(_) => panic!("timestamp の型名を取り出せる"),
+        };
+        assert_eq!(
+            timestamp_type,
+            String::from("timestamp"),
+            "naive な日時は timestamp と報告する"
+        );
+        let timestamptz_type = match result.column_type(1) {
+            Ok(value) => value,
+            Err(_) => panic!("timestamptz の型名を取り出せる"),
+        };
+        assert_eq!(
+            timestamptz_type,
+            String::from("timestamptz"),
+            "UTC の instant は timestamptz と報告する"
+        );
+        let timestamp_values = match result.take_column_timestamp(0) {
+            Ok(values) => values,
+            Err(_) => panic!("timestamp の値を取り出せる"),
+        };
+        assert_eq!(
+            timestamp_values,
+            vec![1_500_000, 0],
+            "timestamp のマイクロ秒を返し、NULL の行は 0 にする"
+        );
+        let timestamptz_values = match result.take_column_timestamptz(1) {
+            Ok(values) => values,
+            Err(_) => panic!("timestamptz の値を取り出せる"),
+        };
+        assert_eq!(
+            timestamptz_values,
+            vec![-2_000_000, 3_000_000],
+            "timestamptz のマイクロ秒を返す"
         );
     }
 }

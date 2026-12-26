@@ -26,6 +26,10 @@ pub enum Literal {
     Float(f64),
     /// 文字列。
     String(String),
+    /// タイムゾーンを持たない日時。1970-01-01 00:00:00 からのマイクロ秒。
+    Timestamp(i64),
+    /// タイムゾーン付きの日時。UTC の 1970-01-01 00:00:00 からのマイクロ秒。
+    Timestamptz(i64),
 }
 
 /// リテラルを作るときのエラー。
@@ -106,6 +110,8 @@ impl Literal {
             },
             Self::Float(_) => Type::Float64,
             Self::String(_) => Type::Varchar,
+            Self::Timestamp(_) => Type::Timestamp,
+            Self::Timestamptz(_) => Type::Timestamptz,
         }
     }
 }
@@ -237,6 +243,16 @@ mod tests {
             Literal::String(alloc::string::String::from("a")).data_type(),
             Type::Varchar,
             "文字列の型"
+        );
+        assert_eq!(
+            Literal::Timestamp(1).data_type(),
+            Type::Timestamp,
+            "Timestamp の型"
+        );
+        assert_eq!(
+            Literal::Timestamptz(1).data_type(),
+            Type::Timestamptz,
+            "Timestamptz の型"
         );
         assert_eq!(Literal::Null.data_type(), Type::Null, "NULL の型");
     }

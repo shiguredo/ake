@@ -73,6 +73,8 @@ pub enum ColumnType {
     Binary = 5,
     /// UTF-8 文字列。
     String = 6,
+    /// UTC の 1970-01-01T00:00:00 からのマイクロ秒で表す timestamp。
+    Timestamp = 7,
 }
 
 /// JSON の値を写す先の、型付きのカラムのデータ型。

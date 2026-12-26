@@ -34,4 +34,18 @@ test("Store.query() の結果が DuckDB-Wasm と一致する", async ({ page }) 
   );
   assert.ok(typeof basic.details["abortError"] === "string", "中止したクエリは失敗する");
   assert.ok(typeof basic.details["unsupportedError"] === "string", "未対応の SQL は失敗する");
+
+  const timestamp = results.find((result) => result.name === "timestamp");
+  assert.ok(timestamp !== undefined, "timestamp のシナリオがある");
+  assert.equal(
+    timestamp.ok,
+    true,
+    `timestamp のシナリオが失敗した: error=${timestamp.error ?? ""}`,
+  );
+  assert.equal(timestamp.details["type"], "timestamptz", "SQL の結果型は timestamptz である");
+  assert.deepEqual(
+    timestamp.details["values"],
+    ["-1500", "1700000000123456"],
+    "マイクロ秒の値を返す",
+  );
 });

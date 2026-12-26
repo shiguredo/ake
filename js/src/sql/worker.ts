@@ -124,6 +124,8 @@ function isQueryColumnType(value: string): value is QueryColumnType {
     case "float64":
     case "string":
     case "binary":
+    case "timestamp":
+    case "timestamptz":
     case "null": {
       return true;
     }
@@ -157,6 +159,16 @@ function serializeResult(result: SqlResult): QueryResult {
       }
       case "int64": {
         values = result.takeColumnInt64(index);
+        break;
+      }
+      case "timestamp": {
+        // naive な日時。値はエポックからのマイクロ秒で、UTC の instant ではない
+        values = result.takeColumnTimestamp(index);
+        break;
+      }
+      case "timestamptz": {
+        // UTC の instant。値はエポックからのマイクロ秒
+        values = result.takeColumnTimestamptz(index);
         break;
       }
       case "int128": {

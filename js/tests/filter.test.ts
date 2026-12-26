@@ -25,6 +25,13 @@ function int32Bytes(value: number): Uint8Array {
   return bytes;
 }
 
+/** INT64 をリトルエンディアンのバイト列にする */
+function int64Bytes(value: bigint): Uint8Array {
+  const bytes = new Uint8Array(8);
+  new DataView(bytes.buffer).setBigInt64(0, value, true);
+  return bytes;
+}
+
 /** 下限と上限を持つ統計を作る */
 function statisticsOf(
   lower: number,
@@ -287,6 +294,32 @@ test("int32・int64 と float32 のフィルタの値を型に合わせて扱う
   // 丸めないと、下限と上限が 0.1 の float32 値であるファイルを刈ってしまう
   const statistics = float32StatisticsOf(0.1, 0.1);
   assert.equal(mayMatchStatistics(statistics, FIELDS, filter), true);
+});
+
+test("timestamp のフィルタはマイクロ秒の bigint で扱う", () => {
+  // SQL では UTC の instant として扱う timestamp も、フィルタでは int64 と同じく
+  // 64 bit 符号付き整数のマイクロ秒として比べる
+  const fields = [{ name: "recorded_at", type: "timestamp", nullable: false, id: 50 }] as const;
+  validateFilter(fields, { column: "recorded_at", op: "eq", value: 1n });
+  assert.throws(() => {
+    validateFilter(fields, { column: "recorded_at", op: "eq", value: 1 });
+  }, RangeError);
+  // 統計の境界も 8 バイトのリトルエンディアンで読み、範囲外の値を刈る
+  const statistics: ManifestColumnStatistics = {
+    columnSizes: new Map(),
+    valueCounts: new Map([[50, 2n]]),
+    nullValueCounts: new Map([[50, 0n]]),
+    lowerBounds: new Map([[50, int64Bytes(1000n)]]),
+    upperBounds: new Map([[50, int64Bytes(2000n)]]),
+  };
+  assert.equal(
+    mayMatchStatistics(statistics, fields, { column: "recorded_at", op: "eq", value: 1500n }),
+    true,
+  );
+  assert.equal(
+    mayMatchStatistics(statistics, fields, { column: "recorded_at", op: "gt", value: 2000n }),
+    false,
+  );
 });
 
 test("統計から一致しないと分かるファイルは読まない", () => {

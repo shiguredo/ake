@@ -671,3 +671,128 @@ fn rejects_invalid_deletion_vectors() {
         "削除位置が行数を超える"
     );
 }
+
+/// Timestamp カラムを含むテーブルのスキーマ。
+fn timestamp_schema() -> ScanSchema {
+    ScanSchema {
+        table_name: String::from("events"),
+        columns: vec![
+            ScanColumn {
+                name: String::from("id"),
+                field_id: 1,
+                data_type: Type::Int64,
+                nullable: false,
+            },
+            ScanColumn {
+                name: String::from("ts"),
+                field_id: 2,
+                data_type: Type::Timestamptz,
+                nullable: true,
+            },
+        ],
+    }
+}
+
+/// Timestamp カラムを含む Parquet ファイルを作る。
+fn encode_timestamp_file(rows: &[(i64, Option<i64>)]) -> Vec<u8> {
+    let fields = vec![
+        Field::new("id", DataType::Int64).with_field_id(1),
+        Field::nullable("ts", DataType::Timestamp).with_field_id(2),
+    ];
+    let id = Column::int64(rows.iter().map(|row| row.0).collect());
+    let ts = Column::timestamp(rows.iter().map(|row| row.1.unwrap_or(0)).collect())
+        .with_validity(rows.iter().map(|row| row.1.is_some()).collect())
+        .expect("有効フラグの長さが合う");
+    let schema = Schema::new(fields).expect("スキーマが正しい");
+    let batch = ColumnBatch::new(vec![id, ts]).expect("バッチが正しい");
+    let mut encoder = ParquetEncoder::new(schema, EncoderOptions::default());
+    encoder.append_batch(&batch).expect("追加できる");
+    encoder.flush_row_group().expect("ローグループを書ける");
+    let mut bytes = encoder.drain();
+    encoder.finish().expect("Footer を書ける");
+    bytes.extend(encoder.drain());
+    bytes
+}
+
+#[test]
+fn scans_timestamptz_columns() {
+    // Parquet の UTC マイクロ秒の Timestamp を、SQL の TIMESTAMPTZ として読む
+    let rows = [(1, Some(0)), (2, None), (3, Some(1_704_067_200_000_000))];
+    let bytes = encode_timestamp_file(&rows);
+    let schema = timestamp_schema();
+    let statement = parse(
+        "SELECT id, CAST(ts AS VARCHAR) AS ts_text, epoch_ms(ts) AS ms FROM events ORDER BY id",
+    )
+    .expect("解析できる");
+    let plan = bind(&schema.table_schema(), &statement).expect("束縛できる");
+    let mut scanner = Scanner::new(
+        &schema,
+        &plan,
+        vec![data_file("data/0.parquet", rows.len() as u64)],
+        Vec::new(),
+        ScanLimits::default(),
+    )
+    .expect("スキャナを作れる");
+    scanner
+        .add_data_file("data/0.parquet", &bytes)
+        .expect("データファイルを読める");
+    let plan = scanner.plan().clone();
+    let batches = scanner.finish().expect("スキャンを終えられる");
+    let result = execute(&plan, batches).expect("実行できる");
+    assert_eq!(
+        column(&result, 0),
+        &[Value::Int64(1), Value::Int64(2), Value::Int64(3)],
+        "id の値"
+    );
+    assert_eq!(
+        column(&result, 1),
+        &[
+            Value::Varchar(String::from("1970-01-01 00:00:00+00")),
+            Value::Null,
+            Value::Varchar(String::from("2024-01-01 00:00:00+00")),
+        ],
+        "TIMESTAMPTZ の文字列化"
+    );
+    assert_eq!(
+        column(&result, 2),
+        &[
+            Value::Int64(0),
+            Value::Null,
+            Value::Int64(1_704_067_200_000)
+        ],
+        "epoch_ms の値"
+    );
+}
+
+#[test]
+fn prunes_files_by_timestamptz_statistics() {
+    // TIMESTAMPTZ の統計情報でもファイルを枝刈りできる
+    let schema = timestamp_schema();
+    let statement = parse("SELECT id FROM events WHERE ts > TIMESTAMPTZ '2024-01-01 00:00:00+00'")
+        .expect("解析できる");
+    let plan = bind(&schema.table_schema(), &statement).expect("束縛できる");
+    let mut first = FileStatistics::default();
+    first.lower_bounds.insert(2, 0_i64.to_le_bytes().to_vec());
+    first
+        .upper_bounds
+        .insert(2, 1_000_i64.to_le_bytes().to_vec());
+    let mut second = FileStatistics::default();
+    second
+        .lower_bounds
+        .insert(2, 1_704_067_200_000_000_i64.to_le_bytes().to_vec());
+    second
+        .upper_bounds
+        .insert(2, 1_704_067_500_000_000_i64.to_le_bytes().to_vec());
+    let files = vec![
+        stats_file("data/0.parquet", first),
+        stats_file("data/1.parquet", second),
+    ];
+    let pending = Scanner::new(&schema, &plan, files, Vec::new(), ScanLimits::default())
+        .expect("スキャナを作れる")
+        .pending_data_files();
+    assert_eq!(
+        pending,
+        vec![String::from("data/1.parquet")],
+        "2024-01-01 より前のファイルを読まない"
+    );
+}
