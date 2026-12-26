@@ -4,13 +4,20 @@ import { assert, test } from "vite-plus/test";
 
 import type { CatalogDeleteFile } from "../src/iceberg/catalog.ts";
 import { currentSnapshotTotalFilesSizeOfMetadata } from "../src/iceberg/catalog_schema.ts";
-import { normalizeIcebergRetention, tableMaxAgeMsOf } from "../src/iceberg/retention.ts";
 import {
+  capacityWindowKeyOf,
+  normalizeIcebergRetention,
+  tableMaxAgeMsOf,
+} from "../src/iceberg/retention.ts";
+import {
+  isRetiredCapacitySegment,
+  isUnpublishedSegment,
   normalizeSnapshotRetention,
   normalizeUnsupportedOptions,
   validateDeletionVectors,
 } from "../src/iceberg/store.ts";
 import { Store } from "../src/index.ts";
+import type { SegmentInfo } from "../src/store.ts";
 
 /** 設定の検証で拒否されたエラーを取り出す */
 async function errorOf(operation: Promise<unknown>): Promise<unknown> {
@@ -381,4 +388,100 @@ test("削除ベクターは参照先のデータファイル、cardinality、Puf
       validateDeletionVectors("events", [{ ...valid, ...change }], [dataFile]);
     }, /invalid deletion vector range/u);
   }
+});
+
+/** テスト用のセグメントを作る */
+function segmentOf(overrides: Partial<SegmentInfo> = {}): SegmentInfo {
+  return {
+    id: "0",
+    path: "tables/events/p/0/000000.parquet",
+    table: "events",
+    partitionStartMs: 0,
+    partitionIsTime: true,
+    partitionName: "0",
+    partitionSpecId: 0,
+    sequence: 0n,
+    lastSequence: 0n,
+    bytes: 1n,
+    rows: 1n,
+    ...overrides,
+  };
+}
+
+test("容量で落としたウィンドウのセグメントを退役として判定する", () => {
+  const retiredKey = capacityWindowKeyOf({ table: "events", specId: 0, startMs: 0 });
+  const retired = new Set([retiredKey]);
+  assert.equal(isRetiredCapacitySegment(segmentOf(), retired), true);
+  // 開始時刻が違うウィンドウは退役にしない
+  assert.equal(
+    isRetiredCapacitySegment(segmentOf({ partitionStartMs: 3_600_000 }), retired),
+    false,
+  );
+  // 時間 transform を持たないセグメントは退役にしない
+  assert.equal(isRetiredCapacitySegment(segmentOf({ partitionIsTime: false }), retired), false);
+  // spec ID が違うセグメントは退役にしない
+  assert.equal(isRetiredCapacitySegment(segmentOf({ partitionSpecId: 1 }), retired), false);
+});
+
+test("スキーマの書き換えで未公開のセグメントだけを対象にする", () => {
+  const retiredKey = capacityWindowKeyOf({ table: "events", specId: 0, startMs: 0 });
+  const options = {
+    tables: new Set(["events"]),
+    retainedPaths: new Set<string>(),
+    supersededPaths: new Set<string>(),
+    retiredCapacityWindows: new Set<string>(),
+    retiredFiles: new Set<string>(),
+  };
+  const segment = segmentOf();
+  assert.equal(isUnpublishedSegment(segment, options), true);
+  // カタログの版が参照するファイルは対象にしない
+  assert.equal(
+    isUnpublishedSegment(segment, {
+      ...options,
+      retainedPaths: new Set([segment.path]),
+    }),
+    false,
+  );
+  // 置き換え済みの未公開セグメントは対象にしない
+  assert.equal(
+    isUnpublishedSegment(segment, {
+      ...options,
+      supersededPaths: new Set([segment.path]),
+    }),
+    false,
+  );
+  // 容量で落としたウィンドウのセグメントは対象にしない
+  assert.equal(
+    isUnpublishedSegment(segment, {
+      ...options,
+      retiredCapacityWindows: new Set([retiredKey]),
+    }),
+    false,
+  );
+  // 削除待ちのファイルは対象にしない
+  assert.equal(
+    isUnpublishedSegment(segment, {
+      ...options,
+      retiredFiles: new Set([segment.path]),
+    }),
+    false,
+  );
+  // 登録していないテーブルのセグメントは対象にしない
+  assert.equal(isUnpublishedSegment(segment, { ...options, tables: new Set(["metrics"]) }), false);
+  // 現在の版のファイルと連番が重なるセグメントは対象にしない
+  assert.equal(
+    isUnpublishedSegment(segment, {
+      ...options,
+      currentSegments: [segmentOf({ sequence: 0n, lastSequence: 0n })],
+    }),
+    false,
+  );
+  // 連番が重ならなければ対象にする
+  assert.equal(
+    isUnpublishedSegment(segment, {
+      ...options,
+      currentSegments: [segmentOf({ sequence: 1n, lastSequence: 1n })],
+    }),
+    true,
+  );
 });

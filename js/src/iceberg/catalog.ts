@@ -234,6 +234,60 @@ export interface RetiredCapacityWindow {
   readonly startMs: number;
 }
 
+/**
+ * 容量で落としたウィンドウの保存値を検証して返す
+ *
+ * 保存されていない場合は空の配列を返す。壊れた記録は、データを早く消さないよう拒否する。
+ */
+export function retiredCapacityWindowsOf(value: unknown): RetiredCapacityWindow[] {
+  if (value === undefined) {
+    return [];
+  }
+  if (!Array.isArray(value)) {
+    throw new TypeError(
+      `invalid retired capacity windows in iceberg catalog: expected an array, actual=${typeof value}`,
+    );
+  }
+  const windows: RetiredCapacityWindow[] = [];
+  for (const [index, entry] of value.entries()) {
+    if (typeof entry !== "object" || entry === null || Array.isArray(entry)) {
+      throw new TypeError(
+        `invalid retired capacity windows in iceberg catalog: index=${index}, expected an object, actual=${typeof entry}`,
+      );
+    }
+    const table: unknown = Reflect.get(entry, "table");
+    const specId: unknown = Reflect.get(entry, "specId");
+    const startMs: unknown = Reflect.get(entry, "startMs");
+    if (typeof table !== "string") {
+      throw new TypeError(
+        `invalid retired capacity windows in iceberg catalog: index=${index}, field=table, expected=a string, actual=${typeof table}`,
+      );
+    }
+    if (typeof specId !== "number") {
+      throw new TypeError(
+        `invalid retired capacity windows in iceberg catalog: index=${index}, field=specId, expected=a non-negative safe integer, actual=${typeof specId}`,
+      );
+    }
+    if (!Number.isSafeInteger(specId) || specId < 0) {
+      throw new TypeError(
+        `invalid retired capacity windows in iceberg catalog: index=${index}, field=specId, expected=a non-negative safe integer, actual=${specId}`,
+      );
+    }
+    if (typeof startMs !== "number") {
+      throw new TypeError(
+        `invalid retired capacity windows in iceberg catalog: index=${index}, field=startMs, expected=a non-negative safe integer, actual=${typeof startMs}`,
+      );
+    }
+    if (!Number.isSafeInteger(startMs) || startMs < 0) {
+      throw new TypeError(
+        `invalid retired capacity windows in iceberg catalog: index=${index}, field=startMs, expected=a non-negative safe integer, actual=${startMs}`,
+      );
+    }
+    windows.push({ table, specId, startMs });
+  }
+  return windows;
+}
+
 /** メタデータの JSON を復号する */
 const metadataDecoder = new TextDecoder();
 
@@ -727,52 +781,7 @@ export class IcebergCatalog {
     const request = transaction.objectStore("configuration").get("retiredCapacityWindows");
     const value: unknown = await requestResult(request);
     await transactionDone(transaction);
-    if (value === undefined) {
-      return [];
-    }
-    if (!Array.isArray(value)) {
-      throw new TypeError(
-        `invalid retired capacity windows in iceberg catalog: expected an array, actual=${typeof value}`,
-      );
-    }
-    const windows: RetiredCapacityWindow[] = [];
-    for (const [index, entry] of value.entries()) {
-      if (typeof entry !== "object" || entry === null || Array.isArray(entry)) {
-        throw new TypeError(
-          `invalid retired capacity windows in iceberg catalog: index=${index}, expected an object, actual=${typeof entry}`,
-        );
-      }
-      const table: unknown = Reflect.get(entry, "table");
-      const specId: unknown = Reflect.get(entry, "specId");
-      const startMs: unknown = Reflect.get(entry, "startMs");
-      if (typeof table !== "string") {
-        throw new TypeError(
-          `invalid retired capacity windows in iceberg catalog: index=${index}, field=table, expected=a string, actual=${typeof table}`,
-        );
-      }
-      if (typeof specId !== "number") {
-        throw new TypeError(
-          `invalid retired capacity windows in iceberg catalog: index=${index}, field=specId, expected=a non-negative safe integer, actual=${typeof specId}`,
-        );
-      }
-      if (!Number.isSafeInteger(specId) || specId < 0) {
-        throw new TypeError(
-          `invalid retired capacity windows in iceberg catalog: index=${index}, field=specId, expected=a non-negative safe integer, actual=${specId}`,
-        );
-      }
-      if (typeof startMs !== "number") {
-        throw new TypeError(
-          `invalid retired capacity windows in iceberg catalog: index=${index}, field=startMs, expected=a non-negative safe integer, actual=${typeof startMs}`,
-        );
-      }
-      if (!Number.isSafeInteger(startMs) || startMs < 0) {
-        throw new TypeError(
-          `invalid retired capacity windows in iceberg catalog: index=${index}, field=startMs, expected=a non-negative safe integer, actual=${startMs}`,
-        );
-      }
-      windows.push({ table, specId, startMs });
-    }
-    return windows;
+    return retiredCapacityWindowsOf(value);
   }
 
   /**

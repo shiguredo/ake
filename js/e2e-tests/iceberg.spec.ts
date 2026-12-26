@@ -632,6 +632,10 @@ test("容量の上限の境界と嫌がらせ試験を検証する", async ({ pa
       "capacity_retention_puffin",
       "capacity_retention_puffin_capacity",
       "capacity_retention_puffin_shared",
+      "capacity_retention_history",
+      "capacity_retention_legacy",
+      "capacity_retention_json",
+      "capacity_retention_spec_evolution",
       "capacity_retention_open_segment",
       "capacity_retention_compact",
       "capacity_retention_schema_compact",
@@ -725,6 +729,42 @@ test("容量の上限の境界と嫌がらせ試験を検証する", async ({ pa
   assertSucceeded(puffinShared);
   assert.deepEqual(puffinShared.details["afterWindows"], puffinShared.details["initialWindows"]);
   assert.equal(puffinShared.details["rowCount"], 8);
+
+  // 容量で落としたウィンドウを参照する過去版も失効し、古いファイルが回収される
+  const history = scenarioOf(results, "capacity_retention_history");
+  assertSucceeded(history);
+  assert.ok(Number(history.details["compacted"]) > 0, "コンパクションが実行されていない");
+  assert.equal(history.details["retainedDataFiles"], 0);
+  assert.equal(history.details["parquetFiles"], 0);
+
+  // 行リネージを持たないテーブルは容量の候補から外し、通常のテーブルだけを落とす
+  const legacy = scenarioOf(results, "capacity_retention_legacy");
+  assertSucceeded(legacy);
+  assert.equal(legacy.details["commitError"], "");
+  assert.equal(legacy.details["legacyRowCount"], 10);
+  assert.equal(legacy.details["normalRowCount"], 5);
+  const { legacyWindows } = legacy.details;
+  assert.ok(Array.isArray(legacyWindows), "legacyWindows が配列でない");
+  assert.equal(legacyWindows.length, 2);
+  assert.deepEqual(legacy.details["normalWindows"], [legacy.details["secondWindow"]]);
+
+  // JSON テーブルも容量削除の対象になる
+  const json = scenarioOf(results, "capacity_retention_json");
+  assertSucceeded(json);
+  const { initialWindows } = json.details;
+  assert.ok(Array.isArray(initialWindows), "initialWindows が配列でない");
+  assert.equal(initialWindows.length, 2);
+  assert.deepEqual(json.details["afterWindows"], [json.details["newest"]]);
+  assert.deepEqual(json.details["statuses"], [2, 2]);
+
+  // spec をまたいでも、終了時刻がより早い古いウィンドウから落とす
+  const specEvolution = scenarioOf(results, "capacity_retention_spec_evolution");
+  assertSucceeded(specEvolution);
+  assert.equal(specEvolution.details["specId"], 1);
+  assert.deepEqual(specEvolution.details["afterWindows"], [
+    specEvolution.details["dayWindowStart"],
+  ]);
+  assert.deepEqual(specEvolution.details["rowIds"], [100, 101, 102, 103, 104]);
 
   // 未確定のセグメントが残るウィンドウを容量で落としても、次の commit で再公開しない
   const openSegment = scenarioOf(results, "capacity_retention_open_segment");
@@ -1706,8 +1746,11 @@ test("別のタブが容量で落としたウィンドウを、このタブの c
     await page.evaluate(() => {
       window.icebergExperiment.appendCapacitySharedOpen();
     });
-    // ウィンドウの終了を越えるまで待ち、1 つ目のタブが compact() でウィンドウを落とす
-    await page.waitForTimeout(CAPACITY_BOUNDARY_MARGIN_MS + 500);
+    // 保守用の時計だけを境界の先へ進め、1 つ目のタブが compact() でウィンドウを落とす
+    await page.evaluate(
+      (ms) => window.icebergExperiment.advanceCapacitySharedClock(ms),
+      CAPACITY_BOUNDARY_MARGIN_MS + 500,
+    );
     await page.evaluate(() => window.icebergExperiment.compactCapacityShared());
     // 1 つ目のタブの compact() が実際にウィンドウを落としたことを確かめる
     assert.equal(

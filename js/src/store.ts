@@ -295,6 +295,13 @@ export interface StoreInternalOperations {
    */
   readonly advanceClock: (ms: number) => Promise<void>;
   /**
+   * テスト専用: 保守用の時計だけを進める
+   *
+   * エンジンのティックを起こさず、開いているセグメントを確定させずに、保持期間と容量の
+   * 判定だけを進める。配布エントリには含めない。
+   */
+  readonly advanceMaintenanceClock: (ms: number) => Promise<void>;
+  /**
    * テスト専用: ワーカーとの接続が失われたときの後始末を再現する
    *
    * 開いているスナップショットの読み取りリースが解放されることを E2E テストで確かめる
@@ -689,6 +696,13 @@ export class Store {
       internalOperationsOf.set(openedStore, {
         advanceClock: async (ms) => {
           const value = await openedStore.#request({ type: "advanceClock", ms });
+          if (value.kind !== "done") {
+            throw new Error(`unexpected response: expected done, actual=${value.kind}`);
+          }
+          openedStore.#ensureOpen();
+        },
+        advanceMaintenanceClock: async (ms) => {
+          const value = await openedStore.#request({ type: "advanceMaintenanceClock", ms });
           if (value.kind !== "done") {
             throw new Error(`unexpected response: expected done, actual=${value.kind}`);
           }

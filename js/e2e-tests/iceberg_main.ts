@@ -108,6 +108,17 @@ function openTestStore(options: TestStoreOptions): Promise<IcebergStore> {
   });
 }
 
+/** 容量の上限の試験で共通に使うストアの設定 */
+function capacityTestOptionsOf(directory: string, catalogName: string) {
+  return {
+    directory,
+    catalogName,
+    autoCommit: false,
+    compaction: { automatic: false },
+    unsupportedOptions: { backgroundTaskIntervalMs: 3_600_000 },
+  };
+}
+
 /** 実験のシナリオ 1 つ分の結果 */
 export interface ScenarioResult {
   /** シナリオの名前 */
@@ -6807,13 +6818,7 @@ async function capacityRetentionScenario(): Promise<Record<string, unknown>> {
   const catalogName = catalogNameOf(directory);
   const hourMs = 3_600_000;
   const hourStart = Math.floor(Date.now() / hourMs) * hourMs;
-  const options = {
-    directory,
-    catalogName,
-    autoCommit: false,
-    compaction: { automatic: false },
-    unsupportedOptions: { backgroundTaskIntervalMs: 3_600_000 },
-  };
+  const options = capacityTestOptionsOf(directory, catalogName);
   // 3 時間前から 1 時間ごとに 3 つのウィンドウを作り、最後に未来のウィンドウを作る。
   // 未来のウィンドウは、現在のウィンドウと同じく容量による削除の対象にしない
   const seed = await openTestStore({
@@ -6919,13 +6924,7 @@ async function capacityRetentionActiveScenario(): Promise<Record<string, unknown
   const catalogName = catalogNameOf(directory);
   const hourMs = 3_600_000;
   const hourStart = Math.floor(Date.now() / hourMs) * hourMs;
-  const options = {
-    directory,
-    catalogName,
-    autoCommit: false,
-    compaction: { automatic: false },
-    unsupportedOptions: { backgroundTaskIntervalMs: 3_600_000 },
-  };
+  const options = capacityTestOptionsOf(directory, catalogName);
   const seed = await openTestStore({
     ...options,
     initialWallOffsetMs: hourStart - Date.now() - 3 * hourMs,
@@ -6947,7 +6946,7 @@ async function capacityRetentionActiveScenario(): Promise<Record<string, unknown
   if (oldest === undefined || active === undefined || future === undefined) {
     throw new Error(`容量の判定に使うウィンドウの数が違う: actual=${initialStarts.length}`);
   }
-  // 論理ウォールを 2 時間前にして開く。-2 時間のウィンドウがアクティブになり、
+  // ロジカルウォールを 2 時間前にして開く。-2 時間のウィンドウがアクティブになり、
   // -1 時間のウィンドウは未来になる
   const store = await openTestStore({
     ...options,
@@ -6987,13 +6986,7 @@ async function capacityRetentionTablesScenario(): Promise<Record<string, unknown
   const catalogName = catalogNameOf(directory);
   const hourMs = 3_600_000;
   const hourStart = Math.floor(Date.now() / hourMs) * hourMs;
-  const options = {
-    directory,
-    catalogName,
-    autoCommit: false,
-    compaction: { automatic: false },
-    unsupportedOptions: { backgroundTaskIntervalMs: 3_600_000 },
-  };
+  const options = capacityTestOptionsOf(directory, catalogName);
   const seed = await openTestStore({
     ...options,
     initialWallOffsetMs: hourStart - Date.now() - 3 * hourMs,
@@ -7095,13 +7088,7 @@ async function capacityRetentionValueScenario(): Promise<Record<string, unknown>
   const directory = newDirectory("capacity-value");
   const catalogName = catalogNameOf(directory);
   const partition: PartitionSpec = [{ column: "name", transform: "identity" }];
-  const options = {
-    directory,
-    catalogName,
-    autoCommit: false,
-    compaction: { automatic: false },
-    unsupportedOptions: { backgroundTaskIntervalMs: 3_600_000 },
-  };
+  const options = capacityTestOptionsOf(directory, catalogName);
   const seed = await openTestStore(options);
   try {
     const table = await seed.openTable(BASIC_TABLE, BASIC_SCHEMA, { partition });
@@ -7159,13 +7146,7 @@ async function capacityRetentionCompositeScenario(): Promise<Record<string, unkn
   ];
   const hourStart = Math.floor(Date.now() / hourMs) * hourMs;
   const offset = hourStart - Date.now() - 2 * hourMs;
-  const options = {
-    directory,
-    catalogName,
-    autoCommit: false,
-    compaction: { automatic: false },
-    unsupportedOptions: { backgroundTaskIntervalMs: 3_600_000 },
-  };
+  const options = capacityTestOptionsOf(directory, catalogName);
   const seed = await openTestStore({ ...options, initialWallOffsetMs: offset });
   try {
     const table = await seed.openTable(BASIC_TABLE, BASIC_SCHEMA, { partition });
@@ -7227,13 +7208,7 @@ async function capacityRetentionTimeScenario(): Promise<Record<string, unknown>>
   const hourMs = 3_600_000;
   const hourStart = Math.floor(Date.now() / hourMs) * hourMs;
   const offset = hourStart - Date.now() - 3 * hourMs;
-  const options = {
-    directory,
-    catalogName,
-    autoCommit: false,
-    compaction: { automatic: false },
-    unsupportedOptions: { backgroundTaskIntervalMs: 3_600_000 },
-  };
+  const options = capacityTestOptionsOf(directory, catalogName);
   const seed = await openTestStore({ ...options, initialWallOffsetMs: offset });
   try {
     const table = await seed.openTable(BASIC_TABLE, BASIC_SCHEMA);
@@ -7273,7 +7248,7 @@ async function capacityRetentionTimeScenario(): Promise<Record<string, unknown>>
   let rowCount: number;
   try {
     await store.openTable(BASIC_TABLE, BASIC_SCHEMA);
-    // 起動直後の猶予を過ぎるまで進める。論理ウォールは現在の時間帯の先頭になる
+    // 起動直後の猶予を過ぎるまで進める。ロジカルウォールは現在の時間帯の先頭になる
     await storeInternalOperations(store).advanceClock(3 * hourMs);
     await store.commit();
     afterCommit = windowStartsOf(await capacityCatalogStateOf(directory, BASIC_TABLE));
@@ -7300,13 +7275,7 @@ async function capacityRetentionPuffinScenario(): Promise<Record<string, unknown
   const hourMs = 3_600_000;
   const hourStart = Math.floor(Date.now() / hourMs) * hourMs;
   const offset = hourStart - Date.now() - 3 * hourMs;
-  const options = {
-    directory,
-    catalogName,
-    autoCommit: false,
-    compaction: { automatic: false },
-    unsupportedOptions: { backgroundTaskIntervalMs: 3_600_000 },
-  };
+  const options = capacityTestOptionsOf(directory, catalogName);
   const seed = await openTestStore({ ...options, initialWallOffsetMs: offset });
   try {
     const table = await seed.openTable(BASIC_TABLE, BASIC_SCHEMA);
@@ -7380,13 +7349,7 @@ async function capacityRetentionPuffinCapacityScenario(): Promise<Record<string,
   const hourMs = 3_600_000;
   const hourStart = Math.floor(Date.now() / hourMs) * hourMs;
   const offset = hourStart - Date.now() - 2 * hourMs;
-  const options = {
-    directory,
-    catalogName,
-    autoCommit: false,
-    compaction: { automatic: false },
-    unsupportedOptions: { backgroundTaskIntervalMs: 3_600_000 },
-  };
+  const options = capacityTestOptionsOf(directory, catalogName);
   const seed = await openTestStore({ ...options, initialWallOffsetMs: offset });
   try {
     const table = await seed.openTable(BASIC_TABLE, BASIC_SCHEMA);
@@ -7455,13 +7418,7 @@ async function capacityRetentionPuffinSharedScenario(): Promise<Record<string, u
   const catalogName = catalogNameOf(directory);
   const hourMs = 3_600_000;
   const hourStart = Math.floor(Date.now() / hourMs) * hourMs;
-  const options = {
-    directory,
-    catalogName,
-    autoCommit: false,
-    compaction: { automatic: false },
-    unsupportedOptions: { backgroundTaskIntervalMs: 3_600_000 },
-  };
+  const options = capacityTestOptionsOf(directory, catalogName);
   const seed = await openTestStore({
     ...options,
     initialWallOffsetMs: hourStart - 2 * hourMs - Date.now(),
@@ -7511,9 +7468,280 @@ async function capacityRetentionPuffinSharedScenario(): Promise<Record<string, u
 }
 
 /**
+ * 容量で落としたウィンドウを参照する過去版も失効させる
+ *
+ * コンパクションで置き換えた古いファイルを過去版が参照している状態で、容量でその
+ * ウィンドウを落とす。最新版だけでなく、古いファイルを参照する過去版もカタログから
+ * 外れ、ファイルが回収されることを確かめる。
+ */
+async function capacityRetentionHistoryScenario(): Promise<Record<string, unknown>> {
+  const directory = newDirectory("cap-history");
+  const catalogName = catalogNameOf(directory);
+  const hourMs = 3_600_000;
+  const hourStart = Math.floor(Date.now() / hourMs) * hourMs;
+  const options = capacityTestOptionsOf(directory, catalogName);
+  // 1. W に 2 つのファイルを作り、コンパクションで置き換える。過去版は古いファイルを参照する
+  const seed = await openTestStore({
+    ...options,
+    snapshotRetention: { minCount: 2 },
+    initialWallOffsetMs: hourStart - 2 * hourMs - Date.now(),
+  });
+  let compactedCount: number;
+  try {
+    const table = await seed.openTable(BASIC_TABLE, BASIC_SCHEMA);
+    for (let row = 0; row < 5; row += 1) {
+      table.append({ id: row, value: row, name: `first-${row}` });
+    }
+    await seed.commit();
+    for (let row = 0; row < 5; row += 1) {
+      table.append({ id: 100 + row, value: row, name: `second-${row}` });
+    }
+    await seed.commit();
+    const { compacted } = await seed.compact();
+    compactedCount = compacted;
+  } finally {
+    await seed.close();
+  }
+  // 2. 容量で W を落とす。過去版が参照する古いファイルも期限切れにする
+  const store = await openTestStore({
+    ...options,
+    snapshotRetention: { minCount: 2 },
+    retention: { maxBytes: 1 },
+  });
+  let versions: readonly number[];
+  let retainedDataFiles: number;
+  try {
+    await store.openTable(BASIC_TABLE, BASIC_SCHEMA);
+    await store.commit();
+    versions = await snapshotHistoryOf(store).versions(BASIC_TABLE);
+    retainedDataFiles = 0;
+    for (const version of versions) {
+      const snapshot = await snapshotHistoryOf(store).atVersion(version);
+      try {
+        retainedDataFiles += snapshot.records.get(BASIC_TABLE)?.dataFiles.length ?? 0;
+      } finally {
+        await snapshot.close();
+      }
+    }
+  } finally {
+    await store.close();
+  }
+  const listed = await listOpfsFiles(directory);
+  const files = listed.filter((file) => file.path.endsWith(".parquet"));
+  await destroyIcebergStorage(directory, catalogName);
+  return { compacted: compactedCount, versions, retainedDataFiles, parquetFiles: files.length };
+}
+
+/**
+ * 行リネージを持たないテーブルを容量の候補から外す
+ *
+ * 古いカタログのテーブルと通常のテーブルを同じストアに置き、容量の上限を超えたときに
+ * 行リネージを持たないテーブルは残し、通常のテーブルの古いウィンドウだけを落とす。
+ * 落とせないウィンドウで容量の選択が止まらないことを確かめる。
+ */
+async function capacityRetentionLegacyScenario(): Promise<Record<string, unknown>> {
+  const directory = newDirectory("cap-legacy");
+  const catalogName = catalogNameOf(directory);
+  const hourMs = 3_600_000;
+  const hourStart = Math.floor(Date.now() / hourMs) * hourMs;
+  const legacyTable = "legacy_events";
+  const normalTable = "normal_events";
+  const options = capacityTestOptionsOf(directory, catalogName);
+  // 1. 両方のテーブルに W1 と W2 のデータを作り、古いテーブルから行リネージを外す
+  const seed = await openTestStore({
+    ...options,
+    initialWallOffsetMs: hourStart - 2 * hourMs - Date.now(),
+  });
+  try {
+    const legacy = await seed.openTable(legacyTable, BASIC_SCHEMA);
+    const normal = await seed.openTable(normalTable, BASIC_SCHEMA);
+    for (let row = 0; row < 5; row += 1) {
+      legacy.append({ id: row, value: row, name: `legacy-first-${row}` });
+      normal.append({ id: row, value: row, name: `normal-first-${row}` });
+    }
+    await seed.commit();
+    await storeInternalOperations(seed).advanceClock(hourMs);
+    for (let row = 0; row < 5; row += 1) {
+      legacy.append({ id: 100 + row, value: row, name: `legacy-second-${row}` });
+      normal.append({ id: 100 + row, value: row, name: `normal-second-${row}` });
+    }
+    await seed.commit();
+    const catalog = await openCatalog(catalogName);
+    try {
+      const record = await catalog.load(legacyTable);
+      if (record === undefined) {
+        throw new Error("legacy catalog record is missing");
+      }
+      await catalog.publish({
+        ...record,
+        dataFiles: record.dataFiles.map(({ firstRowId: _firstRowId, ...file }) => file),
+      });
+    } finally {
+      catalog.close();
+    }
+  } finally {
+    await seed.close();
+  }
+  // 2. 容量の上限を超えさせ、行リネージを持たないテーブルを残したまま通常のテーブルを落とす
+  const store = await openTestStore({ ...options, retention: { maxBytes: 1 } });
+  let commitError = "";
+  let legacyRowCount: number;
+  let normalRowCount: number;
+  let legacyWindows: readonly number[];
+  let normalWindows: readonly number[];
+  try {
+    await store.openTable(legacyTable, BASIC_SCHEMA);
+    await store.openTable(normalTable, BASIC_SCHEMA);
+    try {
+      await store.commit();
+    } catch (error) {
+      commitError = errorMessage(error);
+    }
+    const legacyRows = await store.read(legacyTable);
+    legacyRowCount = legacyRows.length;
+    const normalRows = await store.read(normalTable);
+    normalRowCount = normalRows.length;
+    legacyWindows = windowStartsOf(await capacityCatalogStateOf(directory, legacyTable));
+    normalWindows = windowStartsOf(await capacityCatalogStateOf(directory, normalTable));
+  } finally {
+    await store.close();
+    await destroyIcebergStorage(directory, catalogName);
+  }
+  return {
+    commitError,
+    legacyRowCount,
+    normalRowCount,
+    legacyWindows,
+    normalWindows,
+    secondWindow: hourStart - hourMs,
+  };
+}
+
+/**
+ * JSON テーブルの容量削除
+ *
+ * 2 つの時間ウィンドウにデータを作り、上限を新しいウィンドウのサイズにして古いウィンドウだけを
+ * 落とす。JSON テーブルも容量削除の対象になることを確かめる。
+ */
+async function capacityRetentionJsonScenario(): Promise<Record<string, unknown>> {
+  const directory = newDirectory("cap-json");
+  const catalogName = catalogNameOf(directory);
+  const hourMs = 3_600_000;
+  const hourStart = Math.floor(Date.now() / hourMs) * hourMs;
+  const options = capacityTestOptionsOf(directory, catalogName);
+  const seed = await openTestStore({
+    ...options,
+    initialWallOffsetMs: hourStart - 2 * hourMs - Date.now(),
+  });
+  try {
+    const table = await seed.openJsonTable(JSON_TABLE, JSON_SCHEMA);
+    table.appendJson('{"time":"2026-12-01T00:00:00Z","status":1}');
+    table.appendJson('{"time":"2026-12-01T00:00:01Z","status":1}');
+    await seed.commit();
+    await storeInternalOperations(seed).advanceClock(hourMs);
+    table.appendJson('{"time":"2026-12-01T01:00:00Z","status":2}');
+    table.appendJson('{"time":"2026-12-01T01:00:01Z","status":2}');
+    await seed.commit();
+  } finally {
+    await seed.close();
+  }
+  const initial = await capacityCatalogStateOf(directory, JSON_TABLE);
+  const initialWindows = windowStartsOf(initial);
+  const [oldest, newest] = initialWindows;
+  if (oldest === undefined || newest === undefined || initialWindows.length !== 2) {
+    throw new Error(`容量の判定に使うウィンドウの数が違う: actual=${initialWindows.length}`);
+  }
+  const maxBytes = Number((initial.windows.get(newest) ?? 0n) + initial.puffinBytes);
+  const store = await openTestStore({ ...options, retention: { maxBytes } });
+  let afterWindows: readonly number[];
+  let statuses: number[];
+  try {
+    await store.openJsonTable(JSON_TABLE, JSON_SCHEMA);
+    await store.commit();
+    afterWindows = windowStartsOf(await capacityCatalogStateOf(directory, JSON_TABLE));
+    const rows = await store.read(JSON_TABLE);
+    statuses = rows.map((row) => Number(row["status"])).toSorted((left, right) => left - right);
+  } finally {
+    await store.close();
+    await destroyIcebergStorage(directory, catalogName);
+  }
+  return { oldest, newest, initialWindows, afterWindows, statuses, maxBytes };
+}
+
+/**
+ * パーティション spec を変えたテーブルの容量削除
+ *
+ * hour の spec 0 と day の spec 1 に、それぞれ過去のウィンドウのデータを作る。容量の
+ * 上限を day のウィンドウのサイズにして、終了時刻がより早い hour のウィンドウだけを落とす。
+ * spec をまたいでも古い完了済みのウィンドウから落とすことを確かめる。
+ */
+async function capacityRetentionSpecEvolutionScenario(): Promise<Record<string, unknown>> {
+  const directory = newDirectory("cap-spec");
+  const catalogName = catalogNameOf(directory);
+  const hourMs = 3_600_000;
+  const dayMs = 24 * hourMs;
+  const dayStart = Math.floor(Date.now() / dayMs) * dayMs;
+  const hourWindowStart = dayStart - 2 * dayMs + 2 * hourMs;
+  const dayWindowStart = dayStart - 2 * dayMs;
+  const options = capacityTestOptionsOf(directory, catalogName);
+  // 1. hour の spec 0 と day の spec 1 に、それぞれ過去のウィンドウのデータを作る
+  const seed = await openTestStore({
+    ...options,
+    initialWallOffsetMs: hourWindowStart - Date.now(),
+  });
+  let specId: number;
+  try {
+    const table = await seed.openTable(BASIC_TABLE, BASIC_SCHEMA);
+    for (let row = 0; row < 5; row += 1) {
+      table.append({ id: row, value: row, name: `hour-${row}` });
+    }
+    await seed.commit();
+    specId = await seed.alterPartition(BASIC_TABLE, { transform: "day" });
+    for (let row = 0; row < 5; row += 1) {
+      table.append({ id: 100 + row, value: row, name: `day-${row}` });
+    }
+    await seed.commit();
+  } finally {
+    await seed.close();
+  }
+  const initial = await capacityCatalogStateOf(directory, BASIC_TABLE);
+  const initialWindows = windowStartsOf(initial);
+  if (
+    !initial.windows.has(hourWindowStart) ||
+    !initial.windows.has(dayWindowStart) ||
+    initialWindows.length !== 2
+  ) {
+    throw new Error(`容量の判定に使うウィンドウの数が違う: actual=${initialWindows.length}`);
+  }
+  const maxBytes = Number((initial.windows.get(dayWindowStart) ?? 0n) + initial.puffinBytes);
+  const store = await openTestStore({ ...options, retention: { maxBytes } });
+  let afterWindows: readonly number[];
+  let rowIds: number[];
+  try {
+    await store.openTable(BASIC_TABLE, BASIC_SCHEMA, { partition: [{ transform: "day" }] });
+    await store.commit();
+    afterWindows = windowStartsOf(await capacityCatalogStateOf(directory, BASIC_TABLE));
+    const rows = await store.read(BASIC_TABLE);
+    rowIds = rows.map((row) => Number(row["id"])).toSorted((left, right) => left - right);
+  } finally {
+    await store.close();
+    await destroyIcebergStorage(directory, catalogName);
+  }
+  return {
+    specId,
+    hourWindowStart,
+    dayWindowStart,
+    initialWindows,
+    afterWindows,
+    rowIds,
+    maxBytes,
+  };
+}
+
+/**
  * 容量で落とすウィンドウに未確定のセグメントがあっても、次の commit で再公開しない
  *
- * エンジンのティックを止めたまま、ワーカーの保守用の時計を実時間で境界の先へ進め、
+ * エンジンのティックを止めたまま、テスト専用操作で保守用の時計だけを境界の先へ進め、
  * 保守を実行する。境界の直前までに確定したファイルと、まだ開いているセグメントが同じ
  * ウィンドウにある状態を作る。`maintenance` が `compact` の場合は、compact() の後に
  * commit() して、落としたウィンドウのセグメントが再公開されないことを確かめる。
@@ -7528,13 +7756,7 @@ async function capacityRetentionBoundaryScenario(
   const nextBoundary = hourStart + hourMs;
   // ウィンドウの終了前に起動し、境界を越えてから保守を実行する
   const initialWallOffsetMs = nextBoundary - CAPACITY_BOUNDARY_MARGIN_MS - Date.now();
-  const options = {
-    directory,
-    catalogName,
-    autoCommit: false,
-    compaction: { automatic: false },
-    unsupportedOptions: { backgroundTaskIntervalMs: 3_600_000 },
-  };
+  const options = capacityTestOptionsOf(directory, catalogName);
   const store = await openTestStore({
     ...options,
     retention: { maxBytes: 1 },
@@ -7556,7 +7778,9 @@ async function capacityRetentionBoundaryScenario(
     for (let row = 0; row < 5; row += 1) {
       table.append({ id: 100 + row, value: row, name: `open-${row}` });
     }
-    await sleep(CAPACITY_BOUNDARY_MARGIN_MS + 500);
+    // 保守用の時計を進める前に、行をワーカーへ送る
+    table.flush();
+    await storeInternalOperations(store).advanceMaintenanceClock(CAPACITY_BOUNDARY_MARGIN_MS + 500);
     const beforeBoundary = await capacityCatalogStateOf(directory, BASIC_TABLE);
     beforeBoundaryFiles = beforeBoundary.dataFileCount;
     if (maintenance === "compact") {
@@ -7590,13 +7814,7 @@ async function capacityRetentionSchemaCompactScenario(): Promise<Record<string, 
   const catalogName = catalogNameOf(directory);
   const hourMs = 3_600_000;
   const hourStart = Math.floor(Date.now() / hourMs) * hourMs;
-  const options = {
-    directory,
-    catalogName,
-    autoCommit: false,
-    compaction: { automatic: false },
-    unsupportedOptions: { backgroundTaskIntervalMs: 3_600_000 },
-  };
+  const options = capacityTestOptionsOf(directory, catalogName);
   // 1. 古いウィンドウ W に、カタログへ公開済みのデータを作る
   const seedOld = await openTestStore({
     ...options,
@@ -7652,22 +7870,17 @@ async function capacityRetentionSchemaCompactScenario(): Promise<Record<string, 
 /**
  * 容量で落とすウィンドウに開いているセグメントがある状態で、スキーマ変更と compact を行う
  *
- * 古いウィンドウ W に開いているセグメントを残し、未来のウィンドウ X のカタログファイルを
- * スキーマ変更で書き換える。スキーマを広げると W の開いているセグメントは確定するが、
- * 容量で落としたウィンドウの行が compact と commit の後に残らないことを確かめる。
+ * 古いウィンドウ W に、スキーマ拡張で確定するセグメントと、未来のウィンドウ X の
+ * カタログファイルの書き換えで確定するセグメントの両方を置く。前者は容量の判定で
+ * 削除待ちになり、後者は compact の未公開検査に現れる。どちらの W のセグメントも
+ * 未公開として公開されず、compact が成功して W の行が残らないことを確かめる。
  */
 async function capacityRetentionSchemaRetiredScenario(): Promise<Record<string, unknown>> {
   const directory = newDirectory("cap-schema-ret");
   const catalogName = catalogNameOf(directory);
   const hourMs = 3_600_000;
   const hourStart = Math.floor(Date.now() / hourMs) * hourMs;
-  const options = {
-    directory,
-    catalogName,
-    autoCommit: false,
-    compaction: { automatic: false },
-    unsupportedOptions: { backgroundTaskIntervalMs: 3_600_000 },
-  };
+  const options = capacityTestOptionsOf(directory, catalogName);
   // 1. W と X に、カタログへ公開済みのデータを作る
   const seed = await openTestStore({
     ...options,
@@ -7679,7 +7892,7 @@ async function capacityRetentionSchemaRetiredScenario(): Promise<Record<string, 
       table.append({ id: row, value: row, name: `old-${row}` });
     }
     await seed.commit();
-    // W から X へ論理ウォールを進め、X のデータファイルを公開する
+    // W から X へロジカルウォールを進め、X のデータファイルを公開する
     await storeInternalOperations(seed).advanceClock(3 * hourMs);
     for (let row = 0; row < 5; row += 1) {
       table.append({ id: 200 + row, value: row, name: `future-${row}` });
@@ -7700,14 +7913,21 @@ async function capacityRetentionSchemaRetiredScenario(): Promise<Record<string, 
   let afterCommitFiles: number;
   let rowIds: number[];
   try {
-    const table = await maintenance.openTable(BASIC_TABLE, BASIC_SCHEMA);
+    // W に BASIC スキーマの開いているセグメントを作る。スキーマ拡張がこれを確定させる
+    const basicTable = await maintenance.openTable(BASIC_TABLE, BASIC_SCHEMA);
     for (let row = 0; row < 5; row += 1) {
-      table.append({ id: 100 + row, value: row, name: `open-${row}` });
+      basicTable.append({ id: 100 + row, value: row, name: `basic-${row}` });
     }
-    // 開いているセグメントをワーカーへ送り、スキーマ変更を保留させる
+    basicTable.flush();
+    // スキーマを広げ、カタログの旧スキーマのファイルを書き換える準備をする
+    const table = await maintenance.openTable(BASIC_TABLE, EXTENDED_SCHEMA);
+    for (let row = 0; row < 5; row += 1) {
+      table.append({ id: 105 + row, value: row, name: `open-${row}` });
+    }
     table.flush();
-    await maintenance.openTable(BASIC_TABLE, EXTENDED_SCHEMA);
-    await sleep(CAPACITY_BOUNDARY_MARGIN_MS + 500);
+    await storeInternalOperations(maintenance).advanceMaintenanceClock(
+      CAPACITY_BOUNDARY_MARGIN_MS + 500,
+    );
     await maintenance.compact();
     const afterCompact = await capacityCatalogStateOf(directory, BASIC_TABLE);
     afterCompactFiles = afterCompact.dataFileCount;
@@ -7882,6 +8102,22 @@ const SCENARIOS: readonly {
   {
     name: "capacity_retention_puffin_shared",
     run: capacityRetentionPuffinSharedScenario,
+  },
+  {
+    name: "capacity_retention_history",
+    run: capacityRetentionHistoryScenario,
+  },
+  {
+    name: "capacity_retention_legacy",
+    run: capacityRetentionLegacyScenario,
+  },
+  {
+    name: "capacity_retention_json",
+    run: capacityRetentionJsonScenario,
+  },
+  {
+    name: "capacity_retention_spec_evolution",
+    run: capacityRetentionSpecEvolutionScenario,
   },
   {
     name: "capacity_retention_open_segment",
@@ -8086,11 +8322,7 @@ const retentionStores: IcebergStore[] = [];
 async function openIcebergWithRetention(directory: string, maxBytes?: number): Promise<string> {
   try {
     const store = await openTestStore({
-      directory,
-      catalogName: catalogNameOf(directory),
-      autoCommit: false,
-      compaction: { automatic: false },
-      unsupportedOptions: { backgroundTaskIntervalMs: 3_600_000 },
+      ...capacityTestOptionsOf(directory, catalogNameOf(directory)),
       ...(maxBytes === undefined ? {} : { retention: { maxBytes } }),
     });
     retentionStores.push(store);
@@ -8118,7 +8350,7 @@ interface CapacitySharedState {
   readonly table: Table<typeof BASIC_SCHEMA>;
 }
 
-/** 2 つのタブで共有する容量の上限の試験の状態 */
+/** 現在開いている容量の上限の試験の状態 */
 let capacityShared: CapacitySharedState | undefined;
 
 /** 容量の上限の試験用に、ウィンドウの終了前に Iceberg ストアを開く */
@@ -8132,11 +8364,7 @@ async function openCapacityShared(directory: string): Promise<void> {
   // 2 つ目以降のタブは、起動済みのエンジンの時計を引き継ぐため、この値は使われない
   const initialWallOffsetMs = hourStart + hourMs - CAPACITY_BOUNDARY_MARGIN_MS - Date.now();
   const store = await openTestStore({
-    directory,
-    catalogName,
-    autoCommit: false,
-    compaction: { automatic: false },
-    unsupportedOptions: { backgroundTaskIntervalMs: 3_600_000 },
+    ...capacityTestOptionsOf(directory, catalogName),
     retention: { maxBytes: 1 },
     initialWallOffsetMs,
     tickIntervalMs: 3_600_000,
@@ -8171,6 +8399,8 @@ function appendCapacitySharedOpen(): void {
   for (let row = 0; row < 5; row += 1) {
     capacityShared.table.append({ id: 100 + row, value: row, name: `open-${row}` });
   }
+  // 保守用の時計を進める前に、行をワーカーへ送る
+  capacityShared.table.flush();
 }
 
 /** 容量の上限の試験で compact() を実行する */
@@ -8179,6 +8409,14 @@ async function compactCapacityShared(): Promise<void> {
     throw new Error("capacity shared experiment is not open");
   }
   await capacityShared.store.compact();
+}
+
+/** 容量の上限の試験で、保守用の時計だけを進める */
+async function advanceCapacitySharedClock(ms: number): Promise<void> {
+  if (capacityShared === undefined) {
+    throw new Error("capacity shared experiment is not open");
+  }
+  await storeInternalOperations(capacityShared.store).advanceMaintenanceClock(ms);
 }
 
 /** 容量の上限の試験で commit() を実行する */
@@ -10858,6 +11096,7 @@ declare global {
       appendCapacitySharedCommitted: typeof appendCapacitySharedCommitted;
       appendCapacitySharedOpen: typeof appendCapacitySharedOpen;
       compactCapacityShared: typeof compactCapacityShared;
+      advanceCapacitySharedClock: typeof advanceCapacitySharedClock;
       commitCapacityShared: typeof commitCapacityShared;
       readCapacityShared: typeof readCapacityShared;
       capacityFilesShared: typeof capacityFilesShared;
@@ -10975,6 +11214,7 @@ window.icebergExperiment = {
   appendCapacitySharedCommitted,
   appendCapacitySharedOpen,
   compactCapacityShared,
+  advanceCapacitySharedClock,
   commitCapacityShared,
   readCapacityShared,
   capacityFilesShared,

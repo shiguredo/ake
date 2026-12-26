@@ -7,6 +7,7 @@ import { assert, test } from "vite-plus/test";
 
 import {
   fromCatalogStatistics,
+  retiredCapacityWindowsOf,
   toCatalogStatistics,
   withVersionHint,
 } from "../src/iceberg/catalog.ts";
@@ -82,4 +83,38 @@ test("version-hint を持つレコードは、そのまま返す", () => {
     versionHint: "3",
   } as unknown as CatalogRecord;
   assert.equal(withVersionHint(record), record);
+});
+
+test("容量で落としたウィンドウの保存値を検証する", () => {
+  const missing: unknown = undefined;
+  assert.deepEqual(retiredCapacityWindowsOf(missing), []);
+  assert.deepEqual(retiredCapacityWindowsOf([{ table: "events", specId: 0, startMs: 1 }]), [
+    { table: "events", specId: 0, startMs: 1 },
+  ]);
+  // 配列でない値は拒否する
+  assert.throws(() => {
+    retiredCapacityWindowsOf({});
+  }, /expected an array/u);
+  // 要素がオブジェクトでない値は拒否する
+  for (const entry of [undefined, [], "events"]) {
+    assert.throws(() => {
+      retiredCapacityWindowsOf([entry]);
+    }, /expected an object/u);
+  }
+  // table が文字列でない場合は拒否する
+  assert.throws(() => {
+    retiredCapacityWindowsOf([{ table: 1, specId: 0, startMs: 0 }]);
+  }, /field=table/u);
+  // specId が非負の安全な整数でない場合は拒否する
+  for (const specId of ["0", -1, 1.5, Number.NaN, Number.MAX_SAFE_INTEGER + 1]) {
+    assert.throws(() => {
+      retiredCapacityWindowsOf([{ table: "events", specId, startMs: 0 }]);
+    }, /field=specId/u);
+  }
+  // startMs が非負の安全な整数でない場合は拒否する
+  for (const startMs of ["0", -1, 1.5, Number.NaN, Number.MAX_SAFE_INTEGER + 1]) {
+    assert.throws(() => {
+      retiredCapacityWindowsOf([{ table: "events", specId: 0, startMs }]);
+    }, /field=startMs/u);
+  }
 });

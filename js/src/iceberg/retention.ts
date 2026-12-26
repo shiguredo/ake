@@ -96,26 +96,22 @@ const MINIMUM_MONTH_MS = 28 * DAY_MS;
 /** データの保持期間の既定値 (30 日) */
 const DEFAULT_DATA_MAX_AGE_MS = 30 * DAY_MS;
 
-/** ストア全体のデータの保持設定 */
-export interface RetentionOptions {
-  /** パーティションの終了時刻からデータを残す期間 (ミリ秒) */
-  readonly maxAgeMs?: number;
-  /** 保持するデータの合計サイズの上限 (バイト)。省略した場合は容量による削除をしない */
-  readonly maxBytes?: number;
-}
-
 /** テーブルごとのデータの保持設定。容量の上限はストア全体だけで指定する */
 export interface TableRetentionOptions {
   /** パーティションの終了時刻からデータを残す期間 (ミリ秒) */
   readonly maxAgeMs?: number;
 }
 
+/** ストア全体のデータの保持設定 */
+export interface RetentionOptions extends TableRetentionOptions {
+  /** 保持するデータの合計サイズの上限 (バイト)。省略した場合は容量による削除をしない */
+  readonly maxBytes?: number;
+}
+
 /** ストア全体の保持設定。明示した場合だけテーブルごとの期間の上限になる */
-export interface NormalizedRetentionOptions {
+export interface NormalizedRetentionOptions extends RetentionOptions {
   readonly maxAgeMs: number;
   readonly explicit: boolean;
-  /** 保持するデータの合計サイズの上限 (バイト)。未指定なら容量による削除をしない */
-  readonly maxBytes?: number;
 }
 
 /** 保持設定のオブジェクトかどうかを返す */
@@ -204,7 +200,7 @@ function tableRetentionFieldsOf(retention: unknown, table: string): { readonly m
   return maxAgeMs === undefined ? {} : { maxAgeMs };
 }
 
-/** ストア全体の保持期間を省略した場合は 30 日にする。容量の上限は省略時は無制限である */
+/** ストア全体の保持期間を省略した場合は 30 日にする。容量の上限は省略時は容量による削除をしない */
 export function normalizeIcebergRetention(
   retention: RetentionOptions = {},
 ): NormalizedRetentionOptions {
@@ -331,6 +327,12 @@ interface PartitionWindow {
   readonly endMs: bigint;
 }
 
+/** パーティションの開始時刻を持つデータファイル */
+export interface PartitionFile {
+  readonly relativePath: string;
+  readonly partitionStartMs?: number;
+}
+
 /**
  * カタログのデータファイルから、時間 transform のウィンドウを求める
  *
@@ -339,8 +341,8 @@ interface PartitionWindow {
  * 復元する。値 transform だけの spec と、パーティションの開始時刻を復元できないファイルでは
  * undefined を返す。
  */
-function partitionWindowOf(
-  file: { readonly relativePath: string; readonly partitionStartMs?: number },
+export function partitionWindowOf(
+  file: PartitionFile,
   specOf: (specId: number) => readonly PartitionDefinition[] | undefined,
 ): PartitionWindow | undefined {
   // 期限の判定に使えないパスは、対象外にする。カタログの壊れた 1 件で保守を止めない
@@ -361,23 +363,16 @@ function partitionWindowOf(
   return endMs === undefined ? undefined : { specId, startMs, endMs };
 }
 
-/**
- * カタログのデータファイルの、時間 transform のパーティションの終了時刻を返す
- *
- * パスから spec ID を復元し、spec の時間 transform から終了時刻を決める。パーティションの
- * 開始時刻は、カタログに記録した値を使う。記録がない古いデータファイルは、パスの名前から
- * 復元する。値 transform だけの spec と、パーティションの開始時刻を復元できないファイルでは
- * undefined を返す。
- */
+/** カタログのデータファイルの、時間 transform のパーティションの終了時刻を返す */
 export function partitionEndOf(
-  file: { readonly relativePath: string; readonly partitionStartMs?: number },
+  file: PartitionFile,
   specOf: (specId: number) => readonly PartitionDefinition[] | undefined,
 ): bigint | undefined {
   return partitionWindowOf(file, specOf)?.endMs;
 }
 
-/** 容量による削除の候補にする、1 つの時間ウィンドウ */
-export interface CapacityWindow<File> {
+/** 容量の削除の候補にする時間ウィンドウの識別情報 */
+interface CapacityWindowIdentity {
   /** ウィンドウが属するテーブル */
   readonly table: string;
   /** パーティションが使う partition spec の ID */
@@ -386,6 +381,10 @@ export interface CapacityWindow<File> {
   readonly startMs: bigint;
   /** 時間 transform のウィンドウの終了時刻 */
   readonly endMs: bigint;
+}
+
+/** 容量による削除の候補にする、1 つの時間ウィンドウ */
+export interface CapacityWindow<File> extends CapacityWindowIdentity {
   /** ウィンドウに属するデータファイル */
   readonly files: readonly File[];
 }
@@ -401,18 +400,8 @@ export function capacityWindowKeyOf(window: {
 
 /** 容量の削除で比べる順序。終了時刻、テーブル名、spec ID、開始時刻の昇順 */
 function compareCapacityWindows(
-  left: {
-    readonly table: string;
-    readonly specId: number;
-    readonly startMs: bigint;
-    readonly endMs: bigint;
-  },
-  right: {
-    readonly table: string;
-    readonly specId: number;
-    readonly startMs: bigint;
-    readonly endMs: bigint;
-  },
+  left: CapacityWindowIdentity,
+  right: CapacityWindowIdentity,
 ): number {
   if (left.endMs !== right.endMs) {
     return left.endMs < right.endMs ? -1 : 1;
@@ -430,21 +419,12 @@ function compareCapacityWindows(
 }
 
 /** 容量の削除の候補として集めた、1 つの時間ウィンドウ */
-interface CapacityWindowGroup<File> {
-  readonly table: string;
-  readonly specId: number;
-  readonly startMs: bigint;
-  readonly endMs: bigint;
+interface CapacityWindowGroup<File> extends CapacityWindowIdentity {
   readonly files: File[];
 }
 
 /** 容量の候補にデータファイルを 1 件加える。対象外のファイルは加えない */
-function addCapacityWindowFile<
-  File extends {
-    readonly relativePath: string;
-    readonly partitionStartMs?: number;
-  },
->(
+function addCapacityWindowFile<File extends PartitionFile>(
   groups: Map<string, CapacityWindowGroup<File>>,
   table: string,
   file: File,
@@ -489,12 +469,7 @@ function addCapacityWindowFile<
  * 1 回の保守で落とすウィンドウを 1 つに絞ることで、削除するファイルと書き換えるメタデータの
  * 量を抑える。上限に達するまで複数回の保守が必要になることがある。
  */
-export function oldestCapacityWindowOf<
-  File extends {
-    readonly relativePath: string;
-    readonly partitionStartMs?: number;
-  },
->(
+export function oldestCapacityWindowOf<File extends PartitionFile>(
   tables: readonly { readonly table: string; readonly files: readonly File[] }[],
   specOf: (table: string, specId: number) => readonly PartitionDefinition[] | undefined,
   logicalWallMs: bigint,
