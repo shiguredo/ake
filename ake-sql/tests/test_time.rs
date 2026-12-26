@@ -2361,3 +2361,199 @@ fn make_timestamp_rejects_invalid_arguments() {
         "make_timestamp の数値でない文字列"
     );
 }
+
+#[test]
+fn date_and_time_literals_and_casts() {
+    // DATE は日数、TIME は真夜中からのマイクロ秒で返る
+    assert_single(
+        "SELECT DATE '2024-05-19' FROM events WHERE id = 1",
+        Type::Date,
+        Value::Date(19_862),
+    );
+    assert_single(
+        "SELECT TIME '12:34:56.789123' FROM events WHERE id = 1",
+        Type::Time,
+        Value::Time(45_296_789_123),
+    );
+    assert_single(
+        "SELECT DATE '0001-01-01 (BC)' FROM events WHERE id = 1",
+        Type::Date,
+        Value::Date(-719_528),
+    );
+    assert_single(
+        "SELECT TIME '24:00:00' FROM events WHERE id = 1",
+        Type::Time,
+        Value::Time(86_400_000_000),
+    );
+
+    // 文字列とのキャスト
+    assert_varchar(
+        "SELECT CAST(DATE '2024-05-19' AS VARCHAR) FROM events WHERE id = 1",
+        "2024-05-19",
+    );
+    assert_varchar(
+        "SELECT CAST(DATE '0001-01-01 (BC)' AS VARCHAR) FROM events WHERE id = 1",
+        "0001-01-01 (BC)",
+    );
+    assert_varchar(
+        "SELECT CAST(TIME '12:34:56.789123' AS VARCHAR) FROM events WHERE id = 1",
+        "12:34:56.789123",
+    );
+    assert_varchar(
+        "SELECT CAST(TIME '24:00:00' AS VARCHAR) FROM events WHERE id = 1",
+        "24:00:00",
+    );
+    assert_single(
+        "SELECT CAST('2024-05-19' AS DATE) FROM events WHERE id = 1",
+        Type::Date,
+        Value::Date(19_862),
+    );
+    assert_single(
+        "SELECT CAST('2024-05-19 12:00:00' AS DATE) FROM events WHERE id = 1",
+        Type::Date,
+        Value::Date(19_862),
+    );
+    assert_single(
+        "SELECT CAST('12:34:56.789123' AS TIME) FROM events WHERE id = 1",
+        Type::Time,
+        Value::Time(45_296_789_123),
+    );
+    assert_single(
+        "SELECT TRY_CAST('not a date' AS DATE) FROM events WHERE id = 1",
+        Type::Date,
+        Value::Null,
+    );
+    assert_single(
+        "SELECT TRY_CAST('2024-02-30' AS DATE) FROM events WHERE id = 1",
+        Type::Date,
+        Value::Null,
+    );
+    assert_single(
+        "SELECT TRY_CAST('25:00:00' AS TIME) FROM events WHERE id = 1",
+        Type::Time,
+        Value::Null,
+    );
+
+    // DATE と TIMESTAMP、TIMESTAMPTZ、TIME の相互キャスト
+    assert_single(
+        "SELECT CAST(DATE '2024-05-19' AS TIMESTAMP) FROM events WHERE id = 1",
+        Type::Timestamp,
+        Value::Timestamp(19_862 * 86_400_000_000),
+    );
+    assert_single(
+        "SELECT CAST(DATE '2024-05-19' AS TIMESTAMPTZ) FROM events WHERE id = 1",
+        Type::Timestamptz,
+        Value::Timestamptz(19_862 * 86_400_000_000),
+    );
+    assert_single(
+        "SELECT CAST(TIMESTAMP '2024-05-19 12:34:56.789123' AS DATE) FROM events WHERE id = 1",
+        Type::Date,
+        Value::Date(19_862),
+    );
+    assert_single(
+        "SELECT CAST(TIMESTAMPTZ '2024-05-19 23:00:00-02:00' AS DATE) FROM events WHERE id = 1",
+        Type::Date,
+        Value::Date(19_863),
+    );
+    assert_single(
+        "SELECT CAST(TIMESTAMP '2024-05-19 12:34:56.789123' AS TIME) FROM events WHERE id = 1",
+        Type::Time,
+        Value::Time(45_296_789_123),
+    );
+}
+
+#[test]
+fn date_and_time_comparisons_and_aggregates() {
+    // DATE は TIMESTAMP と TIMESTAMPTZ の真夜中と比べられる
+    for sql in [
+        "SELECT DATE '2024-05-19' = TIMESTAMP '2024-05-19 00:00:00' FROM events WHERE id = 1",
+        "SELECT DATE '2024-05-19' = TIMESTAMPTZ '2024-05-19 00:00:00+00' FROM events WHERE id = 1",
+        "SELECT DATE '2024-05-19' < TIMESTAMP '2024-05-19 00:00:01' FROM events WHERE id = 1",
+        "SELECT DATE '2024-05-18' < DATE '2024-05-19' FROM events WHERE id = 1",
+        "SELECT TIME '12:00:00' < TIME '13:00:00' FROM events WHERE id = 1",
+        "SELECT TIME '24:00:00' > TIME '23:59:59' FROM events WHERE id = 1",
+    ] {
+        assert_single(sql, Type::Boolean, Value::Boolean(true));
+    }
+
+    // GROUP BY と DISTINCT は DATE と TIME をそのままキーにできる
+    let grouped =
+        run("SELECT DATE '2024-05-19' AS d, count(*) AS n FROM events GROUP BY DATE '2024-05-19'");
+    assert_eq!(grouped.row_count, 1, "DATE の GROUP BY は 1 行になる");
+    assert_eq!(grouped.columns[0].data_type, Type::Date, "DATE の型");
+    assert_column(&grouped, 0, &[Value::Date(19_862)]);
+    assert_column(&grouped, 1, &[Value::Int64(6)]);
+
+    let grouped_time =
+        run("SELECT TIME '12:34:56' AS t, count(*) AS n FROM events GROUP BY TIME '12:34:56'");
+    assert_eq!(grouped_time.row_count, 1, "TIME の GROUP BY は 1 行になる");
+    assert_eq!(grouped_time.columns[0].data_type, Type::Time, "TIME の型");
+    assert_column(&grouped_time, 0, &[Value::Time(45_296_000_000)]);
+    assert_column(&grouped_time, 1, &[Value::Int64(6)]);
+
+    let distinct = run("SELECT DISTINCT DATE '2024-05-19' AS d FROM events");
+    assert_eq!(distinct.row_count, 1, "DATE の DISTINCT は 1 行になる");
+    assert_eq!(distinct.columns[0].data_type, Type::Date, "DATE の型");
+    assert_column(&distinct, 0, &[Value::Date(19_862)]);
+
+    // min、max、arg_max、arg_min は DATE と TIME を並び替えられる
+    assert_single(
+        "SELECT min(DATE '2024-05-19') FROM events",
+        Type::Date,
+        Value::Date(19_862),
+    );
+    assert_single(
+        "SELECT max(TIME '12:34:56') FROM events",
+        Type::Time,
+        Value::Time(45_296_000_000),
+    );
+    assert_varchar(
+        "SELECT arg_max(label, DATE '2024-05-19') FROM events",
+        "first",
+    );
+    assert_varchar(
+        "SELECT arg_min(label, TIME '12:34:56') FROM events",
+        "first",
+    );
+}
+
+#[test]
+fn date_and_time_reject_invalid_casts_and_aggregates() {
+    // DATE と TIME の組み合わせや、対応していない相互キャストは束縛エラーになる
+    for sql in [
+        "SELECT DATE '2024-05-19' = TIME '00:00:00' FROM events WHERE id = 1",
+        "SELECT TIME '12:00:00' = TIMESTAMP '2024-05-19 12:00:00' FROM events WHERE id = 1",
+        "SELECT CAST(TIMESTAMPTZ '2024-05-19 12:00:00+00' AS TIME) FROM events WHERE id = 1",
+        "SELECT CAST(TIME '12:00:00' AS TIMESTAMP) FROM events WHERE id = 1",
+        "SELECT CAST(DATE '2024-05-19' AS TIME) FROM events WHERE id = 1",
+        "SELECT CAST(TIME '12:00:00' AS DATE) FROM events WHERE id = 1",
+        "SELECT CAST(DATE '2024-05-19' AS INTEGER) FROM events WHERE id = 1",
+        "SELECT CAST(1 AS DATE) FROM events WHERE id = 1",
+        "SELECT sum(DATE '2024-05-19') FROM events",
+        "SELECT avg(TIME '12:00:00') FROM events",
+    ] {
+        assert_eq!(
+            bind_error(sql),
+            BindErrorKind::Type,
+            "DATE と TIME の束縛エラー: {sql}"
+        );
+    }
+
+    // 文字列の変換失敗は実行時エラーになる
+    for sql in [
+        "SELECT CAST('not a date' AS DATE) FROM events WHERE id = 1",
+        "SELECT CAST('25:00:00' AS TIME) FROM events WHERE id = 1",
+    ] {
+        assert_eq!(
+            run_error(sql),
+            ExecErrorKind::Type,
+            "DATE と TIME の変換エラー: {sql}"
+        );
+    }
+    // TIMESTAMP で表せない DATE はオーバーフローになる
+    assert_eq!(
+        run_error("SELECT CAST(DATE '999999-01-01' AS TIMESTAMP) FROM events WHERE id = 1"),
+        ExecErrorKind::Overflow,
+        "DATE から TIMESTAMP への変換オーバーフロー"
+    );
+}

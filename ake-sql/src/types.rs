@@ -32,6 +32,10 @@ pub enum Type {
     Timestamp,
     /// タイムゾーン付きの日時。UTC の 1970-01-01 00:00:00 からのマイクロ秒。
     Timestamptz,
+    /// 日付。1970-01-01 からの日数。
+    Date,
+    /// 時刻。真夜中からのマイクロ秒。
+    Time,
     /// 型のない NULL。
     Null,
 }
@@ -85,6 +89,8 @@ impl fmt::Display for Type {
             Self::Binary => f.write_str("BLOB"),
             Self::Timestamp => f.write_str("TIMESTAMP"),
             Self::Timestamptz => f.write_str("TIMESTAMP WITH TIME ZONE"),
+            Self::Date => f.write_str("DATE"),
+            Self::Time => f.write_str("TIME"),
             Self::Null => f.write_str("NULL"),
         }
     }
@@ -161,6 +167,8 @@ mod tests {
             "TIMESTAMP WITH TIME ZONE",
             "TIMESTAMP WITH TIME ZONE と表示する"
         );
+        assert_eq!(Type::Date.to_string(), "DATE", "DATE と表示する");
+        assert_eq!(Type::Time.to_string(), "TIME", "TIME と表示する");
         assert_eq!(Type::Boolean.to_string(), "BOOLEAN", "BOOLEAN と表示する");
         assert_eq!(Type::Null.to_string(), "NULL", "NULL と表示する");
     }

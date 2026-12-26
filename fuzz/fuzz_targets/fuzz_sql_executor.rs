@@ -344,6 +344,11 @@ fn cell_value(cell: &CellInput, data_type: Type, nullable: bool) -> Value {
         Type::Binary => Value::Binary(cell.bytes.clone()),
         Type::Timestamp => Value::Timestamp(cell.integer),
         Type::Timestamptz => Value::Timestamptz(cell.integer),
+        Type::Date => Value::Date(cell.integer as i32),
+        Type::Time => {
+            // TIME は 24:00:00 までの範囲へ折り返す。
+            Value::Time(cell.integer.rem_euclid(86_400_000_001))
+        }
         Type::Null => Value::Null,
     }
 }

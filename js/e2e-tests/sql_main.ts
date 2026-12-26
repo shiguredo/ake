@@ -161,6 +161,20 @@ function akeValueAt(column: QueryColumn, index: number): unknown {
       // どちらもエポックからのマイクロ秒を bigint で返す
       return (values[index] ?? 0n).toString();
     }
+    case "date": {
+      if (!(values instanceof Int32Array)) {
+        throw new TypeError(`unexpected date column values: column=${column.name}`);
+      }
+      // 1970-01-01 からの日数
+      return String(values[index] ?? 0);
+    }
+    case "time": {
+      if (!(values instanceof BigInt64Array)) {
+        throw new TypeError(`unexpected time column values: column=${column.name}`);
+      }
+      // 真夜中からのマイクロ秒
+      return (values[index] ?? 0n).toString();
+    }
     case "int128": {
       if (!Array.isArray(values)) {
         throw new TypeError(`unexpected int128 column values: column=${column.name}`);
@@ -273,6 +287,39 @@ function duckValueOf(type: QueryColumnType, column: string, value: unknown): unk
       }
       throw new Error(
         `unexpected DuckDB ${type} value: column=${column}, value=${describeValue(value)}, type=${typeof value}`,
+      );
+    }
+    case "date": {
+      if (typeof value === "number") {
+        // Arrow JS の DateDay は、エポックからのミリ秒数を数値で返す
+        return Math.floor(value / 86_400_000).toString();
+      }
+      if (typeof value === "bigint") {
+        return value.toString();
+      }
+      if (value instanceof Date) {
+        return Math.floor(value.getTime() / 86_400_000).toString();
+      }
+      throw new Error(
+        `unexpected DuckDB date value: column=${column}, value=${describeValue(value)}, type=${typeof value}`,
+      );
+    }
+    case "time": {
+      if (typeof value === "bigint") {
+        return value.toString();
+      }
+      if (typeof value === "number") {
+        return Math.round(value).toString();
+      }
+      if (value instanceof Date) {
+        const micros =
+          ((value.getUTCHours() * 60 + value.getUTCMinutes()) * 60 + value.getUTCSeconds()) *
+            1_000_000 +
+          value.getUTCMilliseconds() * 1000;
+        return micros.toString();
+      }
+      throw new Error(
+        `unexpected DuckDB time value: column=${column}, value=${describeValue(value)}, type=${typeof value}`,
       );
     }
     case "string": {
@@ -820,6 +867,23 @@ async function timestampScenario(): Promise<Readonly<Record<string, unknown>>> {
       {
         ake: "SELECT make_timestamp(1000000) AS micros, make_timestamp('1000000.9') AS from_text, make_timestamp('2024.5', 1, 1, 0, 0, 0) AS rounded_year FROM events ORDER BY recorded_at",
         duckdb: `SELECT make_timestamp(1000000) AS micros, make_timestamp('1000000.9') AS from_text, make_timestamp('2024.5', 1, 1, 0, 0, 0) AS rounded_year FROM ${scan} ORDER BY recorded_at`,
+      },
+      // DATE と TIME はリテラル、文字列とのキャスト、時間型とのキャストを比較する。
+      {
+        ake: "SELECT DATE '2024-05-19' AS d, DATE '0001-01-01 (BC)' AS bc, DATE '10000-01-01' AS large, TIME '12:34:56.789123' AS t, TIME '24:00:00' AS end_time FROM events ORDER BY recorded_at",
+        duckdb: `SELECT DATE '2024-05-19' AS d, DATE '0001-01-01 (BC)' AS bc, DATE '10000-01-01' AS large, TIME '12:34:56.789123' AS t, TIME '24:00:00' AS end_time FROM ${scan} ORDER BY recorded_at`,
+      },
+      {
+        ake: "SELECT CAST(DATE '2024-05-19' AS VARCHAR) AS date_text, CAST(TIME '12:34:56.789123' AS VARCHAR) AS time_text, CAST('2024-05-19' AS DATE) AS from_text, CAST('12:34:56.789123' AS TIME) AS time_from_text, CAST(DATE '2024-05-19' AS TIMESTAMP) AS ts, CAST(TIMESTAMP '2024-05-19 12:34:56.789123' AS DATE) AS d, CAST(TIMESTAMP '2024-05-19 12:34:56.789123' AS TIME) AS t FROM events ORDER BY recorded_at",
+        duckdb: `SELECT CAST(DATE '2024-05-19' AS VARCHAR) AS date_text, CAST(TIME '12:34:56.789123' AS VARCHAR) AS time_text, CAST('2024-05-19' AS DATE) AS from_text, CAST('12:34:56.789123' AS TIME) AS time_from_text, CAST(DATE '2024-05-19' AS TIMESTAMP) AS ts, CAST(TIMESTAMP '2024-05-19 12:34:56.789123' AS DATE) AS d, CAST(TIMESTAMP '2024-05-19 12:34:56.789123' AS TIME) AS t FROM ${scan} ORDER BY recorded_at`,
+      },
+      {
+        ake: "SELECT DATE '2024-05-19' = TIMESTAMP '2024-05-19 00:00:00' AS date_eq_ts, DATE '2024-05-19' = TIMESTAMPTZ '2024-05-19 00:00:00+00' AS date_eq_tstz, DATE '2024-05-19' < DATE '2024-05-20' AS date_lt, TIME '12:00:00' < TIME '13:00:00' AS time_lt, TIME '24:00:00' > TIME '23:59:59.999999' AS time_max FROM events ORDER BY recorded_at",
+        duckdb: `SELECT DATE '2024-05-19' = TIMESTAMP '2024-05-19 00:00:00' AS date_eq_ts, DATE '2024-05-19' = TIMESTAMPTZ '2024-05-19 00:00:00+00' AS date_eq_tstz, DATE '2024-05-19' < DATE '2024-05-20' AS date_lt, TIME '12:00:00' < TIME '13:00:00' AS time_lt, TIME '24:00:00' > TIME '23:59:59.999999' AS time_max FROM ${scan} ORDER BY recorded_at`,
+      },
+      {
+        ake: "SELECT min(DATE '2024-05-19') AS min_date, max(DATE '2024-05-20') AS max_date, arg_max(1, DATE '2024-05-19') AS arg, min(TIME '12:34:56') AS min_time, max(TIME '24:00:00') AS max_time FROM events",
+        duckdb: `SELECT min(DATE '2024-05-19') AS min_date, max(DATE '2024-05-20') AS max_date, arg_max(1, DATE '2024-05-19') AS arg, min(TIME '12:34:56') AS min_time, max(TIME '24:00:00') AS max_time FROM ${scan}`,
       },
     ]);
 

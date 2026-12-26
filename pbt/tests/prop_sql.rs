@@ -120,6 +120,11 @@ fn sample_value(ctx: &mut noprop::TestCaseContext, data_type: Type) -> Value {
         }
         Type::Timestamp => Value::Timestamp(noprop::sample_i64(ctx)),
         Type::Timestamptz => Value::Timestamptz(noprop::sample_i64(ctx)),
+        Type::Date => Value::Date(noprop::sample_i32(ctx)),
+        Type::Time => {
+            // TIME は 24:00:00 までの範囲だけを生成する。
+            Value::Time(noprop::sample_u64_in(ctx, 0..=86_400_000_000) as i64)
+        }
         Type::Null => Value::Null,
     }
 }

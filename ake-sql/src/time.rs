@@ -98,8 +98,12 @@ pub(crate) struct StrptimeResult {
 struct DateTimeFields {
     /// 1970-01-01 からの日数。
     days: i64,
+    /// 24 時の繰り上げを適用する前の日付 (1970-01-01 からの日数)。
+    date_days: i64,
     /// 1 日の中のマイクロ秒。
     micros_of_day: i64,
+    /// 時刻部分のマイクロ秒。24 時は 24 時間。
+    raw_time_micros: i64,
     /// タイムゾーンのオフセット (秒)。東側を正とする。
     offset_seconds: Option<i64>,
 }
@@ -128,6 +132,29 @@ pub(crate) fn parse_timestamptz(text: &str) -> Result<i64, TimeError> {
         + i128::from(fields.micros_of_day)
         - i128::from(fields.offset_seconds.unwrap_or(0)) * i128::from(MICROS_PER_SECOND);
     i64::try_from(micros).map_err(|_| TimeError::OutOfRange)
+}
+
+/// DATE の文字列を、1970-01-01 からの日数へ解析する。
+///
+/// DuckDB と同じく、日付の後ろに時刻やオフセットが付いていても日付だけを使う。
+/// 時刻は 24 時ちょうどでも翌日へ繰り上げず、元の日付を返す。
+pub(crate) fn parse_date(text: &str) -> Result<i32, TimeError> {
+    let fields = parse_fields(text.trim())?;
+    i32::try_from(fields.date_days).map_err(|_| TimeError::OutOfRange)
+}
+
+/// TIME の文字列を、真夜中からのマイクロ秒へ解析する。
+///
+/// DuckDB と同じく、先頭に日付を書いてもよく、日付だけなら 00:00:00 として扱う。
+/// 日付を書かない場合は、日付を補ってから同じ解析器に通す。
+pub(crate) fn parse_time(text: &str) -> Result<i64, TimeError> {
+    let text = text.trim();
+    if let Ok(fields) = parse_fields(text) {
+        return Ok(fields.raw_time_micros);
+    }
+    let prefixed = format!("1970-01-01 {text}");
+    let fields = parse_fields(&prefixed)?;
+    Ok(fields.raw_time_micros)
 }
 
 /// 文字列から日時の部品を読む。
@@ -178,7 +205,9 @@ fn parse_fields(text: &str) -> Result<DateTimeFields, TimeError> {
         return Err(TimeError::InvalidFormat);
     }
     let mut days = days_from_civil(year, month, day);
+    let date_days = days;
     let mut micros_of_day = 0i64;
+    let mut raw_time_micros = 0i64;
     let mut offset_seconds = None;
     if index < bytes.len() {
         // 日付と時刻の区切りは T または空白だけを受け付ける。DuckDB と同じく、
@@ -198,13 +227,23 @@ fn parse_fields(text: &str) -> Result<DateTimeFields, TimeError> {
         }
         let hour = parse_digits(bytes, &mut index, 2)?;
         expect_byte(bytes, &mut index, b':')?;
-        let minute = parse_digits(bytes, &mut index, 2)?;
+        // DuckDB と同じく、コロンの直後に数字がなければ分を 0 とする。
+        // 2 つ目のコロンが続く場合は分を省略したものとして、秒は読まない。
+        let minute_present = bytes.get(index).is_some_and(|byte| byte.is_ascii_digit());
+        let minute = if minute_present {
+            parse_digits(bytes, &mut index, 2)?
+        } else {
+            0
+        };
         let mut second = 0i64;
         let mut micros = 0i64;
-        if bytes.get(index) == Some(&b':') {
+        if minute_present && bytes.get(index) == Some(&b':') {
             index += 1;
-            second = parse_digits(bytes, &mut index, 2)?;
-            if bytes.get(index) == Some(&b'.') {
+            let second_present = bytes.get(index).is_some_and(|byte| byte.is_ascii_digit());
+            if second_present {
+                second = parse_digits(bytes, &mut index, 2)?;
+            }
+            if second_present && bytes.get(index) == Some(&b'.') {
                 index += 1;
                 micros = parse_fraction(bytes, &mut index)?;
             }
@@ -218,6 +257,11 @@ fn parse_fields(text: &str) -> Result<DateTimeFields, TimeError> {
         if hour > 24 || minute > 59 || second > 59 {
             return Err(TimeError::InvalidFormat);
         }
+        let raw_time = hour * MICROS_PER_HOUR
+            + minute * MICROS_PER_MINUTE
+            + second * MICROS_PER_SECOND
+            + micros;
+        raw_time_micros = raw_time;
         if hour == 24 {
             // 24:00:00 だけを翌日の 00:00:00 として受け付ける。DuckDB と同じ振る舞い。
             if minute != 0 || second != 0 || micros != 0 {
@@ -225,15 +269,14 @@ fn parse_fields(text: &str) -> Result<DateTimeFields, TimeError> {
             }
             days = days.checked_add(1).ok_or(TimeError::OutOfRange)?;
         } else {
-            micros_of_day = hour * MICROS_PER_HOUR
-                + minute * MICROS_PER_MINUTE
-                + second * MICROS_PER_SECOND
-                + micros;
+            micros_of_day = raw_time;
         }
     }
     Ok(DateTimeFields {
         days,
+        date_days,
         micros_of_day,
+        raw_time_micros,
         offset_seconds,
     })
 }
@@ -368,6 +411,57 @@ pub(crate) fn format_timestamp(micros: i64) -> String {
 /// Ake は UTC 固定なので、末尾に `+00` を付ける。
 pub(crate) fn format_timestamptz(micros: i64) -> String {
     format_datetime(micros, true)
+}
+
+/// 1970-01-01 からの日数を DATE の文字列へ整形する。
+///
+/// DuckDB と同じく、年が 1〜9999 は 4 桁、0 以下は紀元前として表示し、10000 以上は
+/// 桁数そのままにする。
+pub(crate) fn format_date(days: i32) -> String {
+    let (year, month, day) = civil_from_days(i64::from(days));
+    if year <= 0 {
+        format!("{:04}-{:02}-{:02} (BC)", 1 - year, month, day)
+    } else if year <= 9_999 {
+        format!("{year:04}-{month:02}-{day:02}")
+    } else {
+        format!("{year}-{month:02}-{day:02}")
+    }
+}
+
+/// 真夜中からのマイクロ秒を TIME の文字列へ整形する。
+///
+/// 小数秒は末尾の 0 を削り、0 なら小数点を付けない。24 時間は `24:00:00` になる。
+pub(crate) fn format_time(micros: i64) -> String {
+    let hour = micros / MICROS_PER_HOUR;
+    let minute = (micros / MICROS_PER_MINUTE) % 60;
+    let second = (micros / MICROS_PER_SECOND) % 60;
+    let micro = micros % MICROS_PER_SECOND;
+    let mut result = format!("{hour:02}:{minute:02}:{second:02}");
+    if micro != 0 {
+        let fraction = format!("{micro:06}");
+        result.push('.');
+        result.push_str(fraction.trim_end_matches('0'));
+    }
+    result
+}
+
+/// DATE の日数を、1970-01-01 00:00:00 からのマイクロ秒へ変換する。
+pub(crate) fn date_to_micros(days: i32) -> Result<i64, TimeError> {
+    let micros = i128::from(days) * i128::from(MICROS_PER_DAY);
+    i64::try_from(micros).map_err(|_| TimeError::OutOfRange)
+}
+
+/// TIMESTAMP または TIMESTAMPTZ のマイクロ秒から、DATE の日数を取り出す。
+///
+/// 負の値でも床方向へ切り捨てる。
+pub(crate) fn date_from_micros(micros: i64) -> Result<i32, TimeError> {
+    let (days, _) = split_micros(micros);
+    i32::try_from(days).map_err(|_| TimeError::OutOfRange)
+}
+
+/// TIMESTAMP のマイクロ秒から、1 日の中の時刻を取り出す。
+pub(crate) fn time_from_micros(micros: i64) -> i64 {
+    split_micros(micros).1
 }
 
 /// 曜日の英語名。日曜を先頭にする。
@@ -2288,9 +2382,10 @@ fn iso_week(days: i64) -> (i64, i64) {
 mod tests {
     use super::{
         DateDiffUnit, DatePartSpec, DateTruncPart, StrftimeError, StrptimeError, TimeError,
-        civil_from_days, day_name, days_from_civil, format_strftime, format_timestamp,
-        format_timestamptz, make_timestamp, month_name, nanosecond, parse_strptime,
-        parse_timestamp, parse_timestamptz, seconds_to_micros, strptime_format_is_timestamptz,
+        civil_from_days, date_from_micros, date_to_micros, day_name, days_from_civil, format_date,
+        format_strftime, format_time, format_timestamp, format_timestamptz, make_timestamp,
+        month_name, nanosecond, parse_date, parse_strptime, parse_time, parse_timestamp,
+        parse_timestamptz, seconds_to_micros, strptime_format_is_timestamptz, time_from_micros,
         weekday_from_days, year_week,
     };
 
@@ -2421,6 +2516,17 @@ mod tests {
             parse_timestamp("2024-01-01 12:00:00"),
             "空の小数部"
         );
+        // コロンの直後に数字がなければ、分と秒を 0 として受け付ける
+        for (text, expected) in [
+            ("2024-01-01 12:", "2024-01-01 12:00:00"),
+            ("2024-01-01 12:34:", "2024-01-01 12:34:00"),
+        ] {
+            assert_eq!(
+                parse_timestamp(text),
+                parse_timestamp(expected),
+                "省略した分と秒: {text}"
+            );
+        }
     }
 
     #[test]
@@ -3943,6 +4049,109 @@ mod tests {
                 make_timestamp(year, 1, 1, 0, 0, 0.0),
                 Err(TimeError::OutOfRange),
                 "範囲外の年: {year}"
+            );
+        }
+    }
+
+    #[test]
+    fn date_and_time_parsing_and_formatting_match_duckdb() {
+        for (text, expected) in [
+            ("2024-05-19", 19_862),
+            ("2024-5-9", 19_852),
+            (" 2024-05-19 ", 19_862),
+            // 時刻が付いていても、DATE は 24 時の繰り上げを適用せず日付だけを使う。
+            ("2024-05-19 24:00:00", 19_862),
+            ("2024-05-19 23:59:59+02:00", 19_862),
+            ("0001-01-01 (BC)", -719_528),
+            ("0000-01-01", -719_528),
+            ("10000-01-01", 2_932_897),
+        ] {
+            assert_eq!(parse_date(text), Ok(expected), "DATE の解析: {text}");
+        }
+        for (text, expected) in [
+            ("2024-05-19", "2024-05-19"),
+            ("1970-01-01", "1970-01-01"),
+            ("0001-01-01 (BC)", "0001-01-01 (BC)"),
+            ("10000-01-01", "10000-01-01"),
+        ] {
+            let days = parse_date(text).expect("解析できる");
+            assert_eq!(format_date(days), expected, "DATE の整形: {text}");
+        }
+
+        for (text, expected) in [
+            ("12:34:56.789123", 45_296_789_123),
+            ("12:34", 45_240_000_000),
+            ("1:2:3", 3_723_000_000),
+            ("12:", 43_200_000_000),
+            ("12:3", 43_380_000_000),
+            ("12:34:", 45_240_000_000),
+            ("12:34:5.", 45_245_000_000),
+            ("12:34:56.1234567", 45_296_123_456),
+            ("24:00:00", 86_400_000_000),
+            ("24:00:00.000000", 86_400_000_000),
+            ("2024-05-19 12:34:56", 45_296_000_000),
+            ("2024-05-19T12:34:56", 45_296_000_000),
+            ("2024-05-19", 0),
+            ("12:34:56+02:00", 45_296_000_000),
+            ("12:34:56Z", 45_296_000_000),
+            (" 12:34:56 ", 45_296_000_000),
+        ] {
+            assert_eq!(parse_time(text), Ok(expected), "TIME の解析: {text}");
+        }
+        for (micros, expected) in [
+            (0, "00:00:00"),
+            (45_296_789_123, "12:34:56.789123"),
+            (45_296_000_000, "12:34:56"),
+            (86_400_000_000, "24:00:00"),
+            (1, "00:00:00.000001"),
+            (86_399_999_999, "23:59:59.999999"),
+        ] {
+            assert_eq!(format_time(micros), expected, "TIME の整形: {micros}");
+        }
+
+        assert_eq!(date_to_micros(0), Ok(0), "1970-01-01");
+        assert_eq!(date_to_micros(1), Ok(86_400_000_000), "1970-01-02");
+        assert_eq!(
+            date_to_micros(i32::MAX),
+            Err(TimeError::OutOfRange),
+            "TIMESTAMP で表せない DATE"
+        );
+        assert_eq!(date_from_micros(-1), Ok(-1), "負の時刻は前日");
+        assert_eq!(date_from_micros(0), Ok(0), "エポック");
+        assert_eq!(date_from_micros(86_400_000_000), Ok(1), "翌日");
+        assert_eq!(time_from_micros(-1), 86_399_999_999, "負の時刻の時刻部分");
+    }
+
+    #[test]
+    fn date_and_time_parsing_rejects_invalid_values() {
+        for text in [
+            "2024-02-30",
+            "2024-05-19 25:00:00",
+            "2024-05-19.5",
+            "12:00:00",
+            "",
+        ] {
+            assert_eq!(
+                parse_date(text),
+                Err(TimeError::InvalidFormat),
+                "不正な DATE: {text}"
+            );
+        }
+        for text in [
+            "12",
+            "12::34",
+            "25:00:00",
+            "24:00:00.000001",
+            "23:59:60",
+            "-1:00:00",
+            "2024-05-19 25:00:00",
+            "2024-05-19 12:34:56x",
+            "",
+        ] {
+            assert_eq!(
+                parse_time(text),
+                Err(TimeError::InvalidFormat),
+                "不正な TIME: {text}"
             );
         }
     }

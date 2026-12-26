@@ -864,14 +864,35 @@ fn cast_value(value: Value, target: Type) -> Result<Value, ExecError> {
         (Value::Varchar(text), Type::Timestamptz) => time::parse_timestamptz(&text)
             .map(Value::Timestamptz)
             .map_err(|_| invalid_text("timestamp with time zone", &text)),
+        (Value::Varchar(text), Type::Date) => time::parse_date(&text)
+            .map(Value::Date)
+            .map_err(|_| invalid_text("date", &text)),
+        (Value::Varchar(text), Type::Time) => time::parse_time(&text)
+            .map(Value::Time)
+            .map_err(|_| invalid_text("time", &text)),
         (Value::Timestamp(value), Type::Timestamptz) => Ok(Value::Timestamptz(value)),
         (Value::Timestamptz(value), Type::Timestamp) => Ok(Value::Timestamp(value)),
+        (Value::Date(value), Type::Timestamp) => time::date_to_micros(value)
+            .map(Value::Timestamp)
+            .map_err(|_| ExecError::new(ExecErrorKind::Overflow, "date is out of timestamp range")),
+        (Value::Date(value), Type::Timestamptz) => time::date_to_micros(value)
+            .map(Value::Timestamptz)
+            .map_err(|_| ExecError::new(ExecErrorKind::Overflow, "date is out of timestamp range")),
+        (Value::Timestamp(value), Type::Date) => time::date_from_micros(value)
+            .map(Value::Date)
+            .map_err(|_| ExecError::new(ExecErrorKind::Overflow, "timestamp is out of date range")),
+        (Value::Timestamptz(value), Type::Date) => time::date_from_micros(value)
+            .map(Value::Date)
+            .map_err(|_| ExecError::new(ExecErrorKind::Overflow, "timestamp is out of date range")),
+        (Value::Timestamp(value), Type::Time) => Ok(Value::Time(time::time_from_micros(value))),
         (Value::Timestamp(value), Type::Varchar) => {
             Ok(Value::Varchar(time::format_timestamp(value)))
         }
         (Value::Timestamptz(value), Type::Varchar) => {
             Ok(Value::Varchar(time::format_timestamptz(value)))
         }
+        (Value::Date(value), Type::Varchar) => Ok(Value::Varchar(time::format_date(value))),
+        (Value::Time(value), Type::Varchar) => Ok(Value::Varchar(time::format_time(value))),
         (value, target) => Err(ExecError::new(
             ExecErrorKind::Type,
             format!("unsupported cast: from={}, to={target}", value.data_type()),
@@ -1081,6 +1102,8 @@ pub(super) fn compare_non_null_values(left: &Value, right: &Value) -> Ordering {
         (Value::Binary(left), Value::Binary(right)) => left.cmp(right),
         (Value::Timestamp(left), Value::Timestamp(right)) => left.cmp(right),
         (Value::Timestamptz(left), Value::Timestamptz(right)) => left.cmp(right),
+        (Value::Date(left), Value::Date(right)) => left.cmp(right),
+        (Value::Time(left), Value::Time(right)) => left.cmp(right),
         // 混在した比較は束縛で TIMESTAMPTZ にそろえるが、念のためマイクロ秒で比べる。
         (Value::Timestamp(left), Value::Timestamptz(right)) => left.cmp(right),
         (Value::Timestamptz(left), Value::Timestamp(right)) => left.cmp(right),
@@ -1120,9 +1143,11 @@ fn value_type_rank(value: &Value) -> u8 {
         Value::Decimal(_) => 6,
         Value::Varchar(_) => 7,
         Value::Binary(_) => 8,
-        Value::Timestamp(_) => 9,
-        Value::Timestamptz(_) => 10,
-        Value::Null => 11,
+        Value::Date(_) => 9,
+        Value::Time(_) => 10,
+        Value::Timestamp(_) => 11,
+        Value::Timestamptz(_) => 12,
+        Value::Null => 13,
     }
 }
 
@@ -1254,6 +1279,14 @@ impl Hash for ValueKey {
                 // 同じタグと同じ値でそろえる。
                 Value::Timestamp(value) | Value::Timestamptz(value) => {
                     10u8.hash(state);
+                    value.hash(state);
+                }
+                Value::Date(value) => {
+                    11u8.hash(state);
+                    value.hash(state);
+                }
+                Value::Time(value) => {
+                    12u8.hash(state);
                     value.hash(state);
                 }
             }

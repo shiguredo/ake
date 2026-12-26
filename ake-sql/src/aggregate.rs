@@ -114,7 +114,9 @@ impl AggregateFunction {
                     | Type::Varchar
                     | Type::Binary
                     | Type::Timestamp
-                    | Type::Timestamptz => Err(TypeError::UnsupportedAggregateArgument {
+                    | Type::Timestamptz
+                    | Type::Date
+                    | Type::Time => Err(TypeError::UnsupportedAggregateArgument {
                         function: self.name(),
                         ty: argument,
                     }),
@@ -134,7 +136,9 @@ impl AggregateFunction {
                     | Type::Varchar
                     | Type::Binary
                     | Type::Timestamp
-                    | Type::Timestamptz => Err(TypeError::UnsupportedAggregateArgument {
+                    | Type::Timestamptz
+                    | Type::Date
+                    | Type::Time => Err(TypeError::UnsupportedAggregateArgument {
                         function: self.name(),
                         ty: argument,
                     }),
@@ -186,6 +190,8 @@ fn is_orderable(ty: Type) -> bool {
             | Type::Binary
             | Type::Timestamp
             | Type::Timestamptz
+            | Type::Date
+            | Type::Time
             | Type::Null
     )
 }
@@ -311,7 +317,7 @@ mod tests {
             }),
             "文字列の sum は拒否する"
         );
-        for ty in [Type::Timestamp, Type::Timestamptz] {
+        for ty in [Type::Timestamp, Type::Timestamptz, Type::Date, Type::Time] {
             assert_eq!(
                 AggregateFunction::Sum.return_type(&[ty]),
                 Err(TypeError::UnsupportedAggregateArgument {
@@ -347,6 +353,8 @@ mod tests {
             Type::Binary,
             Type::Timestamp,
             Type::Timestamptz,
+            Type::Date,
+            Type::Time,
         ] {
             assert_eq!(
                 AggregateFunction::Avg.return_type(&[ty]),
@@ -373,6 +381,8 @@ mod tests {
             Type::Binary,
             Type::Timestamp,
             Type::Timestamptz,
+            Type::Date,
+            Type::Time,
             Type::Null,
         ] {
             assert_eq!(
@@ -410,6 +420,8 @@ mod tests {
             Type::Binary,
             Type::Timestamp,
             Type::Timestamptz,
+            Type::Date,
+            Type::Time,
             Type::Null,
         ] {
             assert_eq!(
@@ -439,6 +451,8 @@ mod tests {
             Type::Binary,
             Type::Timestamp,
             Type::Timestamptz,
+            Type::Date,
+            Type::Time,
             Type::Null,
         ] {
             assert_eq!(

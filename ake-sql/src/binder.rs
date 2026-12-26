@@ -2324,6 +2324,8 @@ impl<'a> Binder<'a> {
             Literal::String(value) => Value::Varchar(value.clone()),
             Literal::Timestamp(value) => Value::Timestamp(*value),
             Literal::Timestamptz(value) => Value::Timestamptz(*value),
+            Literal::Date(value) => Value::Date(*value),
+            Literal::Time(value) => Value::Time(*value),
         };
         Ok(BoundExpr::Literal { value })
     }

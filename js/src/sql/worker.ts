@@ -126,6 +126,8 @@ function isQueryColumnType(value: string): value is QueryColumnType {
     case "binary":
     case "timestamp":
     case "timestamptz":
+    case "date":
+    case "time":
     case "null": {
       return true;
     }
@@ -169,6 +171,16 @@ function serializeResult(result: SqlResult): QueryResult {
       case "timestamptz": {
         // UTC の instant。値はエポックからのマイクロ秒
         values = result.takeColumnTimestamptz(index);
+        break;
+      }
+      case "date": {
+        // 1970-01-01 からの日数
+        values = result.takeColumnDate(index);
+        break;
+      }
+      case "time": {
+        // 真夜中からのマイクロ秒
+        values = result.takeColumnTime(index);
         break;
       }
       case "int128": {

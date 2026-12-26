@@ -5,6 +5,8 @@
  *
  * `timestamp` はタイムゾーンを持たない naive な日時、`timestamptz` は UTC の instant を
  * 表す。どちらの値もエポックからのマイクロ秒を `BigInt64Array` で返す。
+ * `date` は 1970-01-01 からの日数を `Int32Array`、`time` は真夜中からのマイクロ秒を
+ * `BigInt64Array` で返す。
  */
 export type QueryColumnType =
   | "boolean"
@@ -17,6 +19,8 @@ export type QueryColumnType =
   | "binary"
   | "timestamp"
   | "timestamptz"
+  | "date"
+  | "time"
   | "null";
 
 /** 結果のカラムの値 */

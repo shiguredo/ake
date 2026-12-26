@@ -302,6 +302,12 @@ fn format_literal(literal: &Literal) -> String {
             "CAST('{}' AS TIMESTAMPTZ)",
             crate::time::format_timestamptz(*value)
         ),
+        Literal::Date(value) => {
+            format!("CAST('{}' AS DATE)", crate::time::format_date(*value))
+        }
+        Literal::Time(value) => {
+            format!("CAST('{}' AS TIME)", crate::time::format_time(*value))
+        }
     }
 }
 
@@ -397,6 +403,19 @@ mod tests {
             format_expr(&first_expr("SELECT 'it''s' FROM events"), &schema),
             "'it''s'",
             "文字列リテラル"
+        );
+        assert_eq!(
+            format_expr(&first_expr("SELECT DATE '2024-05-19' FROM events"), &schema),
+            "CAST('2024-05-19' AS DATE)",
+            "DATE リテラル"
+        );
+        assert_eq!(
+            format_expr(
+                &first_expr("SELECT TIME '12:34:56.789123' FROM events"),
+                &schema
+            ),
+            "CAST('12:34:56.789123' AS TIME)",
+            "TIME リテラル"
         );
     }
 

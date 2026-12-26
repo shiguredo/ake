@@ -1977,6 +1977,17 @@ impl<'src> Parser<'src> {
             TokenKind::LParen => self.parse_parenthesized(),
             TokenKind::Star => self.syntax(token.span, "unexpected `*`"),
             TokenKind::Identifier | TokenKind::QuotedIdentifier => {
+                // DATE はキーワードではないため、引用符なしの識別子で直後が文字列の
+                // ときだけ型リテラルとして扱う。カラム名としても使える。
+                if token.kind == TokenKind::Identifier
+                    && self.text(token.span).eq_ignore_ascii_case("DATE")
+                    && matches!(
+                        self.peek_n(1).map(|token| token.kind),
+                        Some(TokenKind::String)
+                    )
+                {
+                    return self.parse_date_literal();
+                }
                 // TIMESTAMPTZ はキーワードではないため、引用符なしの識別子で直後が文字列の
                 // ときだけ型リテラルとして扱う。カラム名としても使える。
                 if token.kind == TokenKind::Identifier
@@ -2054,6 +2065,19 @@ impl<'src> Parser<'src> {
                     ) {
                         return self.unsupported_current("INTERVAL literal");
                     }
+                }
+                // TIME はカラム名にも使えるキーワードなので、直後が文字列のときだけ
+                // 型リテラルにする。DATE も将来キーワードになった場合に備えて扱う。
+                if (text.eq_ignore_ascii_case("DATE") || text.eq_ignore_ascii_case("TIME"))
+                    && matches!(
+                        self.peek_n(1).map(|token| token.kind),
+                        Some(TokenKind::String)
+                    )
+                {
+                    if text.eq_ignore_ascii_case("DATE") {
+                        return self.parse_date_literal();
+                    }
+                    return self.parse_time_literal();
                 }
                 // TIMESTAMP はカラム名にも使えるキーワードなので、直後が文字列か
                 // WITH/WITHOUT TIME ZONE のときだけ型リテラルにする。
@@ -2152,6 +2176,34 @@ impl<'src> Parser<'src> {
             Literal::Timestamp(micros)
         };
         Ok(Expr::Literal { literal, span })
+    }
+
+    /// DATE の型リテラルを解析する。
+    fn parse_date_literal(&mut self) -> Result<Expr, ParseError> {
+        let start = self.current_span();
+        self.advance();
+        let text = self.parse_string_literal_value()?;
+        let span = Span::new(start.start(), self.last_end);
+        let days = crate::time::parse_date(&text)
+            .map_err(|error| ParseError::new(ParseErrorKind::Syntax, span, error.to_string()))?;
+        Ok(Expr::Literal {
+            literal: Literal::Date(days),
+            span,
+        })
+    }
+
+    /// TIME の型リテラルを解析する。
+    fn parse_time_literal(&mut self) -> Result<Expr, ParseError> {
+        let start = self.current_span();
+        self.advance();
+        let text = self.parse_string_literal_value()?;
+        let span = Span::new(start.start(), self.last_end);
+        let micros = crate::time::parse_time(&text)
+            .map_err(|error| ParseError::new(ParseErrorKind::Syntax, span, error.to_string()))?;
+        Ok(Expr::Literal {
+            literal: Literal::Time(micros),
+            span,
+        })
     }
 
     /// CAST または TRY_CAST の式を解析する。
@@ -2259,6 +2311,10 @@ impl<'src> Parser<'src> {
             }
         } else if name.value.eq_ignore_ascii_case("TIMESTAMPTZ") {
             Type::Timestamptz
+        } else if name.value.eq_ignore_ascii_case("DATE") {
+            Type::Date
+        } else if name.value.eq_ignore_ascii_case("TIME") {
+            Type::Time
         } else {
             return self.unsupported(name.span, format!("cast type: {}", name.value));
         };
@@ -3894,8 +3950,6 @@ mod tests {
             "SELECT a FROM t WHERE a = b.c.d",
             "SELECT a FROM t WHERE a = b.c()",
             "SELECT a FROM t WHERE a = (1, 2)",
-            "SELECT a FROM t WHERE a = DATE '2020-01-01'",
-            "SELECT a FROM t WHERE a = TIME '12:00:00'",
             "SELECT a FROM t WHERE a = INTERVAL '1 day'",
             "SELECT a FROM t WHERE a = DEFAULT",
             "SELECT a FROM t WHERE a = ARRAY[1, 2]",
@@ -4129,6 +4183,86 @@ mod tests {
                 "SELECT TRY_CAST(a AS TIMESTAMPTZ) FROM t",
                 Type::Timestamptz,
             ),
+        ] {
+            let statement = select(source);
+            let SelectExpr::Expr(Expr::Cast { data_type, .. }) = &statement.select_list[0].expr
+            else {
+                panic!("CAST ではない: {source}");
+            };
+            assert_eq!(*data_type, expected, "CAST の変換先: {source}");
+        }
+    }
+
+    #[test]
+    fn parses_date_and_time_literals_and_casts() {
+        // DATE リテラルは 1970-01-01 からの日数になる。時刻が付いていても日付だけを使う。
+        for (source, expected) in [
+            ("SELECT DATE '2024-05-19' FROM t", 19_862),
+            ("SELECT DATE '2024-05-19 24:00:00' FROM t", 19_862),
+            ("SELECT DATE '0001-01-01 (BC)' FROM t", -719_528),
+        ] {
+            let statement = select(source);
+            let SelectExpr::Expr(Expr::Literal {
+                literal: Literal::Date(actual),
+                ..
+            }) = &statement.select_list[0].expr
+            else {
+                panic!("DATE リテラルではない: {source}");
+            };
+            assert_eq!(*actual, expected, "DATE の値: {source}");
+        }
+
+        // TIME リテラルは真夜中からのマイクロ秒になる
+        for (source, expected) in [
+            ("SELECT TIME '12:34:56.789123' FROM t", 45_296_789_123),
+            ("SELECT TIME '12:34' FROM t", 45_240_000_000),
+            ("SELECT TIME '24:00:00' FROM t", 86_400_000_000),
+        ] {
+            let statement = select(source);
+            let SelectExpr::Expr(Expr::Literal {
+                literal: Literal::Time(actual),
+                ..
+            }) = &statement.select_list[0].expr
+            else {
+                panic!("TIME リテラルではない: {source}");
+            };
+            assert_eq!(*actual, expected, "TIME の値: {source}");
+        }
+
+        // 直後が文字列でない DATE と TIME はカラム参照として扱う
+        for (source, name) in [
+            ("SELECT date FROM t", "date"),
+            ("SELECT time FROM t", "time"),
+        ] {
+            let statement = select(source);
+            let SelectExpr::Expr(Expr::Column { name: column, .. }) =
+                &statement.select_list[0].expr
+            else {
+                panic!("カラム参照ではない: {source}");
+            };
+            assert_eq!(column.value, name, "カラム名: {source}");
+        }
+
+        // 不正な DATE と TIME リテラルは構文エラーになる
+        for source in [
+            "SELECT DATE '2024-02-30' FROM t",
+            "SELECT DATE '2024-05-19 25:00:00' FROM t",
+            "SELECT TIME '24:00:00.000001' FROM t",
+            "SELECT TIME '23:59:60' FROM t",
+        ] {
+            assert_eq!(
+                error_kind(source),
+                ParseErrorKind::Syntax,
+                "不正な DATE と TIME リテラル: {source}"
+            );
+        }
+
+        // CAST の変換先に DATE と TIME を追加する
+        for (source, expected) in [
+            ("SELECT CAST(a AS DATE) FROM t", Type::Date),
+            ("SELECT CAST(a AS TIME) FROM t", Type::Time),
+            ("SELECT TRY_CAST(a AS DATE) FROM t", Type::Date),
+            ("SELECT TRY_CAST(a AS TIME) FROM t", Type::Time),
         ] {
             let statement = select(source);
             let SelectExpr::Expr(Expr::Cast { data_type, .. }) = &statement.select_list[0].expr

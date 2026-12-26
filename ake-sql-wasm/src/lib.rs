@@ -1057,6 +1057,8 @@ impl SqlResult {
             Type::Binary => "binary",
             Type::Timestamp => "timestamp",
             Type::Timestamptz => "timestamptz",
+            Type::Date => "date",
+            Type::Time => "time",
             Type::Null => "null",
         };
         Ok(String::from(name))
@@ -1151,6 +1153,42 @@ impl SqlResult {
         for value in values {
             match value {
                 Value::Timestamptz(value) => output.push(value),
+                Value::Null => output.push(0),
+                other => return Err(unexpected_value(&other)),
+            }
+        }
+        Ok(output)
+    }
+
+    /// 日付のカラムを取り出す。
+    ///
+    /// 値は 1970-01-01 からの日数である。NULL の行には 0 を入れ、
+    /// [`SqlResult::take_column_validity`] の有効フラグで区別する。
+    #[wasm_bindgen(js_name = takeColumnDate)]
+    pub fn take_column_date(&mut self, index: usize) -> Result<Vec<i32>, JsError> {
+        let values = self.take_values(index, Type::Date)?;
+        let mut output = Vec::with_capacity(values.len());
+        for value in values {
+            match value {
+                Value::Date(value) => output.push(value),
+                Value::Null => output.push(0),
+                other => return Err(unexpected_value(&other)),
+            }
+        }
+        Ok(output)
+    }
+
+    /// 時刻のカラムを取り出す。
+    ///
+    /// 値は真夜中からのマイクロ秒である。NULL の行には 0 を入れ、
+    /// [`SqlResult::take_column_validity`] の有効フラグで区別する。
+    #[wasm_bindgen(js_name = takeColumnTime)]
+    pub fn take_column_time(&mut self, index: usize) -> Result<Vec<i64>, JsError> {
+        let values = self.take_values(index, Type::Time)?;
+        let mut output = Vec::with_capacity(values.len());
+        for value in values {
+            match value {
+                Value::Time(value) => output.push(value),
                 Value::Null => output.push(0),
                 other => return Err(unexpected_value(&other)),
             }
@@ -1412,6 +1450,51 @@ mod tests {
             timestamptz_values,
             vec![-2_000_000, 3_000_000],
             "timestamptz のマイクロ秒を返す"
+        );
+    }
+
+    #[test]
+    fn date_and_time_columns_report_types_and_values() {
+        // DATE は 1970-01-01 からの日数、TIME は真夜中からのマイクロ秒で取り出す。
+        // NULL の行は 0 にし、有効フラグで区別する
+        let mut result = SqlResult {
+            row_count: 2,
+            columns: vec![
+                SqlResultColumn {
+                    name: String::from("day"),
+                    data_type: Type::Date,
+                    values: vec![Value::Date(19_732), Value::Null],
+                    validity: Some(vec![1, 0]),
+                    binary_lengths: None,
+                },
+                SqlResultColumn {
+                    name: String::from("clock"),
+                    data_type: Type::Time,
+                    values: vec![Value::Time(45_296_789_123), Value::Time(0)],
+                    validity: None,
+                    binary_lengths: None,
+                },
+            ],
+        };
+        assert_eq!(
+            result.column_type(0).expect("date の型名を取り出せる"),
+            String::from("date"),
+            "DATE は date と報告する"
+        );
+        assert_eq!(
+            result.column_type(1).expect("time の型名を取り出せる"),
+            String::from("time"),
+            "TIME は time と報告する"
+        );
+        assert_eq!(
+            result.take_column_date(0).expect("date の値を取り出せる"),
+            vec![19_732, 0],
+            "date の日数を返し、NULL の行は 0 にする"
+        );
+        assert_eq!(
+            result.take_column_time(1).expect("time の値を取り出せる"),
+            vec![45_296_789_123, 0],
+            "time のマイクロ秒を返す"
         );
     }
 }

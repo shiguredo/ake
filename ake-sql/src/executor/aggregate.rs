@@ -161,7 +161,9 @@ pub(super) fn aggregate_state(call: &AggregateCall) -> Result<AggregateState, Ex
             | Some(Type::Varchar)
             | Some(Type::Binary)
             | Some(Type::Timestamp)
-            | Some(Type::Timestamptz) => Err(ExecError::new(
+            | Some(Type::Timestamptz)
+            | Some(Type::Date)
+            | Some(Type::Time) => Err(ExecError::new(
                 ExecErrorKind::Unsupported,
                 "unsupported sum argument",
             )),
@@ -193,7 +195,9 @@ pub(super) fn aggregate_state(call: &AggregateCall) -> Result<AggregateState, Ex
             | Some(Type::Varchar)
             | Some(Type::Binary)
             | Some(Type::Timestamp)
-            | Some(Type::Timestamptz) => Err(ExecError::new(
+            | Some(Type::Timestamptz)
+            | Some(Type::Date)
+            | Some(Type::Time) => Err(ExecError::new(
                 ExecErrorKind::Unsupported,
                 "unsupported avg argument",
             )),

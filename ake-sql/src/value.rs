@@ -33,6 +33,10 @@ pub enum Value {
     Timestamp(i64),
     /// タイムゾーン付きの日時。UTC の 1970-01-01 00:00:00 からのマイクロ秒。
     Timestamptz(i64),
+    /// 日付。1970-01-01 からの日数。
+    Date(i32),
+    /// 時刻。真夜中からのマイクロ秒。
+    Time(i64),
 }
 
 impl Value {
@@ -54,6 +58,8 @@ impl Value {
             Self::Binary(_) => Type::Binary,
             Self::Timestamp(_) => Type::Timestamp,
             Self::Timestamptz(_) => Type::Timestamptz,
+            Self::Date(_) => Type::Date,
+            Self::Time(_) => Type::Time,
         }
     }
 
@@ -135,6 +141,8 @@ mod tests {
             Type::Timestamptz,
             "Timestamptz の型は TIMESTAMP WITH TIME ZONE"
         );
+        assert_eq!(Value::Date(1).data_type(), Type::Date, "Date の型は DATE");
+        assert_eq!(Value::Time(1).data_type(), Type::Time, "Time の型は TIME");
     }
 
     #[test]

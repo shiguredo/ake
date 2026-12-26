@@ -54,6 +54,8 @@ console.log(result.columns.map((column) => column.name));
 | `binary` | `readonly Uint8Array[]` |
 | `timestamp` | `BigInt64Array` (タイムゾーンを持たない日時の、1970-01-01 00:00:00 からのマイクロ秒) |
 | `timestamptz` | `BigInt64Array` (UTC の instant の、1970-01-01 00:00:00 からのマイクロ秒) |
+| `date` | `Int32Array` (1970-01-01 からの日数) |
+| `time` | `BigInt64Array` (真夜中からのマイクロ秒) |
 | `null` | `Uint8Array` (すべて NULL) |
 
 `validity` は行ごとに 1 が値あり、0 が NULL である。NULL が 1 つもないカラムでは省略する。行ごとの値は `column.values[row]` で読む。
@@ -84,7 +86,8 @@ console.log(result.columns.map((column) => column.name));
 - `GROUP BY ALL`、`ORDER BY ALL`、簡易 `UNPIVOT` 文
 - 集計関数: `count`、`sum`、`min`、`max`、`avg`、`mean`、`arg_max` (`argmax`、`max_by`)、`arg_min` (`argmin`、`min_by`)、`DISTINCT`、`FILTER (WHERE ...)`
 - スカラー関数: `COALESCE`、`CAST` / `TRY_CAST`、`lower` (`lcase`)、`upper` (`ucase`)、`length` (`char_length`、`character_length`、`len`)、`split_part`、`json_extract` (`json_extract_path`)、`json_extract_string` (`json_extract_path_text`)、`regexp_matches`、`regexp_full_match`、`regexp_extract`、`epoch_ms`、`to_timestamp`、`make_timestamp`、`date_trunc`、`date_part` (`datepart`)、`date_diff` (`datediff`、`date_sub`、`datesub`)、`strftime`、`strptime`、`try_strptime`
-- `TIMESTAMP` / `TIMESTAMPTZ` の型、型リテラル、比較、キャスト、時間型の並び替え・グループ化・集計、`EXTRACT(part FROM ts)`、成分関数 (`year`、`month`、`day`、`hour`、`minute`、`second`、`dayofweek`、`yearweek`、`dayname` など)
+- `TIMESTAMP` / `TIMESTAMPTZ` / `DATE` / `TIME` の型、型リテラル、比較、キャスト、時間型の並び替え・グループ化・集計
+- `TIMESTAMP` / `TIMESTAMPTZ` の `EXTRACT(part FROM ts)`、成分関数 (`year`、`month`、`day`、`hour`、`minute`、`second`、`dayofweek`、`yearweek`、`dayname` など)
 - 式: 算術演算、比較、`AND` / `OR` / `NOT`、`IS NULL` / `IS NOT NULL`、`IN`、`BETWEEN`、`CASE`、`LIKE` / `ILIKE`、`||`、`->` / `->>`、`~` / `!~` / `~*` / `!~*`、括弧
 - `ORDER BY` の `ASC` / `DESC`、`NULLS FIRST` / `NULLS LAST`
 - `LIMIT` と `OFFSET` はどちらの順でも書ける
@@ -115,11 +118,13 @@ console.log(result.columns.map((column) => column.name));
 
 ### 時間型と時間関数
 
-`TIMESTAMP` はタイムゾーンを持たない日時、`TIMESTAMPTZ` は UTC の instant で、どちらも 1970-01-01 00:00:00 からのマイクロ秒を 64 bit 符号付き整数で持つ。Ake の SQL は UTC に固定され、暦はプロレプティック・グレゴリオ暦、閏秒は扱わない。Iceberg の `timestamptz` と JS のスキーマ型 `timestamp` は SQL では `TIMESTAMPTZ` として読む。SQL の `TIMESTAMP` はリテラルや計算結果の型であり、Iceberg の `timestamp` (タイムゾーンなし) は未対応である。
+`TIMESTAMP` はタイムゾーンを持たない日時、`TIMESTAMPTZ` は UTC の instant で、どちらも 1970-01-01 00:00:00 からのマイクロ秒を 64 bit 符号付き整数で持つ。Ake の SQL は UTC に固定され、暦はプロレプティック・グレゴリオ暦、閏秒は扱わない。`DATE` は 1970-01-01 からの日数を 32 bit 符号付き整数、`TIME` は真夜中からのマイクロ秒を 64 bit 符号付き整数で持ち、`TIME` は `24:00:00` まで表せる。Iceberg の `timestamptz` と JS のスキーマ型 `timestamp` は SQL では `TIMESTAMPTZ` として読む。SQL の `TIMESTAMP`、`DATE`、`TIME` はリテラルや計算結果の型であり、Iceberg の `timestamp` (タイムゾーンなし) と `DATE` / `TIME` のカラムは未対応である。
 
-`TIMESTAMP '...'`、`TIMESTAMPTZ '...'`、`TIMESTAMP WITH TIME ZONE '...'`、`TIMESTAMP WITHOUT TIME ZONE '...'` を書ける。日時は `YYYY-MM-DD` と `HH:MM[:SS[.ffffff]]` で、区切りは空白か `T`。年は 1〜6 桁、月日時分秒は 1〜2 桁、小数部は 7 桁目以降を切り捨てる。`24:00:00` は翌日になる。日付の後に `(BC)` を付けると紀元前、`-1-01-01` のようにも負の年を書ける。オフセットは `Z` または `±HH[:MM[:SS]]` で、`±HH` と `±HHMM` も受け付ける。`TIMESTAMP` はオフセットを無視し、`TIMESTAMPTZ` は UTC に正規化する。オフセットを省略した場合は UTC として扱う。タイムゾーン名は未対応である。
+`TIMESTAMP '...'`、`TIMESTAMPTZ '...'`、`TIMESTAMP WITH TIME ZONE '...'`、`TIMESTAMP WITHOUT TIME ZONE '...'`、`DATE '...'`、`TIME '...'` を書ける。日時は `YYYY-MM-DD` と `HH:MM[:SS[.ffffff]]` で、区切りは空白か `T`。年は 1〜6 桁、月日時分秒は 1〜2 桁、小数部は 7 桁目以降を切り捨てる。`24:00:00` は翌日になる。日付の後に `(BC)` を付けると紀元前、`-1-01-01` のようにも負の年を書ける。オフセットは `Z` または `±HH[:MM[:SS]]` で、`±HH` と `±HHMM` も受け付ける。`TIMESTAMP` はオフセットを無視し、`TIMESTAMPTZ` は UTC に正規化する。オフセットを省略した場合は UTC として扱う。タイムゾーン名は未対応である。
 
-`VARCHAR` と時間型、`TIMESTAMP` と `TIMESTAMPTZ` は明示 CAST で変換できる。`TRY_CAST` は変換できない文字列で NULL を返す。暗黙変換は `TIMESTAMP` から `TIMESTAMPTZ` だけである。文字列と比較する場合は型リテラルか `CAST` を使う。`TIMESTAMP` と `TIMESTAMPTZ` を混ぜる式の共通型は `TIMESTAMPTZ` になる。文字列化は `TIMESTAMP` が `YYYY-MM-DD HH:MM:SS[.ffffff]`、`TIMESTAMPTZ` が末尾に `+00` を付けた形になる。小数秒は末尾の 0 を削り、年が 1〜9999 の範囲外は `(BC)` や 5 桁以上の年で表す。
+`DATE` は `YYYY-MM-DD` と、続けて時刻とそのオフセットを書いてもよく、日付部分だけを使う。時刻が `24:00:00` でも日付は翌日へ進まない。`TIME` は `HH:MM[:SS[.ffffff]]` で、先頭に日付を書いてもよく、日付だけなら `00:00:00` になる。時、分、秒は 1〜2 桁で、分と秒はコロンの直後が数字でなければ 0 として扱う。`TIME '24:00:00'` は 24 時として保持し、`24:00:00.000001` と `23:59:60` は拒否する。`TIME` のオフセットは無視する。
+
+`VARCHAR` と時間型、`TIMESTAMP` と `TIMESTAMPTZ`、`DATE` と `TIMESTAMP` / `TIMESTAMPTZ` は明示 CAST で変換でき、`TIMESTAMP` は `TIME` へ変換できる。`TRY_CAST` は変換できない文字列で NULL を返す。暗黙変換は `TIMESTAMP` から `TIMESTAMPTZ`、`DATE` から `TIMESTAMP`、`DATE` から `TIMESTAMPTZ` だけである。文字列と比較する場合は型リテラルか `CAST` を使う。`TIMESTAMP`、`TIMESTAMPTZ`、`DATE` を混ぜる式の共通型は、`TIMESTAMPTZ` が含まれる場合は `TIMESTAMPTZ`、含まれない場合は `TIMESTAMP` になる。`DATE` は真夜中の `TIMESTAMP` として扱う。`TIME` は `TIME` どうしでのみ比較できる。文字列化は `TIMESTAMP` が `YYYY-MM-DD HH:MM:SS[.ffffff]`、`TIMESTAMPTZ` が末尾に `+00` を付けた形、`DATE` が `YYYY-MM-DD`、`TIME` が `HH:MM:SS[.ffffff]` になる。小数秒は末尾の 0 を削り、年が 1〜9999 の範囲外は `(BC)` や 5 桁以上の年で表す。`DATE` / `TIME` は、`epoch_ms`、`date_trunc`、`date_part` / `EXTRACT`、`date_diff`、`strftime`、成分関数の引数にはまだ使えない。
 
 `epoch_ms` は、時間型を渡すと 1970-01-01 00:00:00 からのミリ秒数を `BIGINT` で返し、負の値も 0 方向へ切り捨てる。`INT32` と `INT64` を渡すとミリ秒から `TIMESTAMP` を作り、`NULL` は `TIMESTAMP` 型の NULL を返す。`HUGEINT`、`DECIMAL`、浮動小数点、文字列は受け付けない。
 
@@ -139,13 +144,13 @@ console.log(result.columns.map((column) => column.name));
 
 `make_timestamp(year, month, day, hour, minute, seconds)` は日時の成分から、`make_timestamp(micros)` はエポックからのマイクロ秒から `TIMESTAMP` を作る。どちらも戻り値は `TIMESTAMP` で、いずれかの引数が NULL なら NULL を返す。引数は 1 個または 6 個で、それ以外はエラーになる。`year`、`month`、`day`、`hour`、`minute` と 1 引数版の `micros` は `INTEGER`、`BIGINT`、数値の `VARCHAR`、NULL を、`seconds` はそれらに加えて `HUGEINT`、`FLOAT`、`DOUBLE`、`DECIMAL` を受け付ける。整数の成分の数値文字列は小数部を丸める。`month` は 1〜12、`day` はその年月の日数、`hour` は 0〜23 か分秒とマイクロ秒が 0 の 24 時、`minute` は 0〜59、`seconds` は整数部が 0〜60 でなければならない。秒の小数部は 0.5 を 0 から遠い方へ丸めてマイクロ秒にし、60 秒や 1,000,000 マイクロ秒は合計が 24 時間を超えなければ繰り上がる。範囲外の日時と `TIMESTAMP` で表せない年は実行時エラーになる。詳細は [Ake SQL リファレンス](https://github.com/shiguredo/ake/blob/develop/docs/SQL.md) を参照する。
 
-時間型は比較、`ORDER BY`、`GROUP BY`、`DISTINCT`、`JOIN`、`min`、`max`、`arg_max`、`arg_min` で使える。`sum` と `avg` は時間型を受け付けない。時間型の算術演算と `INTERVAL`、`time_bucket`、`current_timestamp` / `now()`、`AT TIME ZONE`、IANA タイムゾーン名は未対応である。
+時間型は比較、`ORDER BY`、`GROUP BY`、`DISTINCT`、`JOIN`、`min`、`max`、`arg_max`、`arg_min` で使える。`sum` と `avg` は時間型を受け付けない。`DATE` は `TIMESTAMP` と `TIMESTAMPTZ` とも比較でき、真夜中の `TIMESTAMP` として扱う。`TIME` は `TIME` どうしでだけ比較する。時間型の算術演算と `INTERVAL`、`time_bucket`、`current_timestamp` / `now()`、`AT TIME ZONE`、IANA タイムゾーン名は未対応である。
 
 ### 集計
 
 集計関数には `DISTINCT` と `FILTER (WHERE ...)` を付けられる。`count(*)` は行数を数え、`count(expr)` は NULL でない値を数える。`count` は `BIGINT` を返す。`sum` は整数と真偽値なら `HUGEINT`、浮動小数点なら `DOUBLE` を返す。`avg` (`mean`) は `DOUBLE` を返す。`min` と `max` は引数と同じ型を返す。`sum` は文字列、バイト列、`DECIMAL`、時間型を、`avg` は真偽値、文字列、バイト列、時間型を、`min` と `max` は `DECIMAL` を受け付けない。`DECIMAL` を返す集計は未対応である。
 
-`arg_max(arg, val)` と `arg_min(arg, val)` は、`val` が最大 / 最小の行の `arg` を返す。別名は `arg_max` が `argmax` と `max_by`、`arg_min` が `argmin` と `min_by` である。`arg` と `val` のどちらかが NULL の行は無視し、有効な行がない場合は NULL を返す。結果の型は `arg` の型で、`arg` と `val` に `DECIMAL` は使えない。`val` には真偽値、整数、浮動小数点、`VARCHAR`、`BLOB`、`TIMESTAMP`、`TIMESTAMPTZ`、`NULL` を指定できる。`val` が同じ行が複数ある場合は、最初に出現した行を返す。`DISTINCT` は全引数の組で重複を除く。`FILTER (WHERE ...)` も使える。集計ウィンドウとしても使える。
+`arg_max(arg, val)` と `arg_min(arg, val)` は、`val` が最大 / 最小の行の `arg` を返す。別名は `arg_max` が `argmax` と `max_by`、`arg_min` が `argmin` と `min_by` である。`arg` と `val` のどちらかが NULL の行は無視し、有効な行がない場合は NULL を返す。結果の型は `arg` の型で、`arg` と `val` に `DECIMAL` は使えない。`val` には真偽値、整数、浮動小数点、`VARCHAR`、`BLOB`、`TIMESTAMP`、`TIMESTAMPTZ`、`DATE`、`TIME`、`NULL` を指定できる。`val` が同じ行が複数ある場合は、最初に出現した行を返す。`DISTINCT` は全引数の組で重複を除く。`FILTER (WHERE ...)` も使える。集計ウィンドウとしても使える。
 
 ### ウィンドウ関数
 
@@ -176,9 +181,9 @@ console.log(result.columns.map((column) => column.name));
 - 集合演算のオペランドを括弧で囲む構文、集合演算の `ORDER BY` の式
 - 上記のスカラー関数以外 (`time_bucket`、`regexp_replace`、`regexp_extract_all` など) と、`iceberg_scan` などのテーブル関数
 - `IS TRUE` / `IS FALSE` / `IS UNKNOWN`、`IS DISTINCT FROM`、`ISNULL` / `NOTNULL`
-- 配列型 (`LIST`) と配列リテラル、`STRUCT` 型、`UNNEST`、`DATE` / `TIME` / `INTERVAL` の型とリテラル、`TIMESTAMP(p)` の精度指定
+- 配列型 (`LIST`) と配列リテラル、`STRUCT` 型、`UNNEST`、`INTERVAL` の型とリテラル、`TIMESTAMP(p)` の精度指定
 - 書き込み (`INSERT`、`UPDATE`、`DELETE`、`CREATE`)
-- JSON テーブル、JSON 型のカラム、VARIANT 型のカラム、Iceberg の `timestamp` (タイムゾーンなし) のカラム、Ake が書く形式以外の Parquet
+- JSON テーブル、JSON 型のカラム、VARIANT 型のカラム、Iceberg の `timestamp` (タイムゾーンなし) のカラム、`DATE` / `TIME` の保存層のカラム、Ake が書く形式以外の Parquet
 - 過去のスナップショットの指定。読むのは現在のスナップショットだけ
 - 結果のストリーミング。`QueryResult` はすべての行をメモリに載せる
 - 複数テーブルのクエリでのスキャンのストリーミング。スキャン層がすべての入力バッチをメモリに載せる
@@ -186,7 +191,7 @@ console.log(result.columns.map((column) => column.name));
 - `FROM` のない `SELECT`、`VALUES`、`TABLE`、空の選択リスト、複数の文
 - 集計関数の中の `ORDER BY`、`WITHIN GROUP`
 - `UNPIVOT` のテーブル節 (`FROM t UNPIVOT (...)`)、`INCLUDE NULLS`、`COLUMNS(*)`、`ON` の式と `(a, b) AS 名前` のグループ化、複数の `VALUE` カラム、`WITH` を伴う `UNPIVOT`、サブクエリの中の `UNPIVOT`
-- 時間型の算術演算と `INTERVAL`、`current_timestamp` / `now()`、`AT TIME ZONE`、IANA タイムゾーン名、`infinity` / `-infinity`、`last_day`、2 引数の `timezone`
+- 時間型の算術演算と `INTERVAL`、`current_timestamp` / `now()`、`AT TIME ZONE`、IANA タイムゾーン名、`infinity` / `-infinity`、`last_day`、`make_date`、`make_time`、2 引数の `timezone`
 - `date_part` の配列指定 (`date_part(['year', ...], ts)` の STRUCT を返す形) と、`DATE` / `TIME` / `INTERVAL` に対する `date_part` / `EXTRACT`
 - `PIVOT` とその他の DuckDB 構文
 
