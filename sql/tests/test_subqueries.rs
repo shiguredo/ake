@@ -294,13 +294,180 @@ fn same_table_subquery_uses_execute_single_table() {
 }
 
 #[test]
-fn rejects_correlated_subquery() {
-    // 相関サブクエリは未対応
+fn correlated_exists_and_scalar_subqueries() {
+    // 外側のカラムを参照する EXISTS
+    let result = run(
+        "SELECT id FROM events WHERE EXISTS (SELECT 1 FROM labels WHERE labels.id = events.id) ORDER BY id",
+    );
+    assert_column(&result, 0, &[Value::Int64(2), Value::Int64(3)]);
+
+    let result = run(
+        "SELECT id FROM events WHERE NOT EXISTS (SELECT 1 FROM labels WHERE labels.id = events.id) ORDER BY id",
+    );
+    assert_column(&result, 0, &[Value::Int64(1), Value::Int64(4)]);
+
+    // 外側のカラムを参照するスカラーサブクエリは行ごとに評価する
+    let result = run(
+        "SELECT id, (SELECT count(*) FROM labels WHERE labels.id = events.id) AS n FROM events ORDER BY id",
+    );
+    assert_column(
+        &result,
+        1,
+        &[
+            Value::Int64(0),
+            Value::Int64(2),
+            Value::Int64(1),
+            Value::Int64(0),
+        ],
+    );
+
+    // 外側のテーブルの別名を参照できる
+    let result = run(
+        "SELECT e.id FROM events AS e WHERE EXISTS (SELECT 1 FROM labels WHERE labels.id = e.id) ORDER BY e.id",
+    );
+    assert_column(&result, 0, &[Value::Int64(2), Value::Int64(3)]);
+
+    // 内側にないカラムは外側から解決する
+    let result = run(
+        "SELECT id FROM events WHERE EXISTS (SELECT 1 FROM numbers WHERE numbers.n = id) ORDER BY id",
+    );
+    assert_column(&result, 0, &[Value::Int64(2), Value::Int64(3)]);
+}
+
+#[test]
+fn correlated_in_subqueries() {
+    // 相関 IN は外側の行ごとに値の集合を作る
+    let result = run(
+        "SELECT id FROM events WHERE id IN (SELECT labels.id FROM labels WHERE labels.id = events.id) ORDER BY id",
+    );
+    assert_column(&result, 0, &[Value::Int64(2), Value::Int64(3)]);
+
+    let result = run(
+        "SELECT id FROM events WHERE id NOT IN (SELECT labels.id FROM labels WHERE labels.id = events.id) ORDER BY id",
+    );
+    assert_column(&result, 0, &[Value::Int64(1), Value::Int64(4)]);
+
+    // NULL を含む相関 NOT IN は行を返さない
+    let result = run(
+        "SELECT id FROM events WHERE id NOT IN (SELECT n FROM numbers WHERE n = events.id OR n IS NULL) ORDER BY id",
+    );
+    assert_eq!(result.row_count, 0, "NULL を含む相関 NOT IN");
+}
+
+#[test]
+fn correlated_subqueries_work_with_aggregates() {
+    // WHERE の相関サブクエリは集計の前に行を絞る
+    let result = run(
+        "SELECT kind, count(*) AS n FROM events WHERE EXISTS (SELECT 1 FROM labels WHERE labels.id = events.id) GROUP BY kind ORDER BY kind",
+    );
+    assert_column(
+        &result,
+        0,
+        &[
+            Value::Varchar(String::from("b")),
+            Value::Varchar(String::from("c")),
+        ],
+    );
+    assert_column(&result, 1, &[Value::Int64(1), Value::Int64(1)]);
+
+    // 集計の引数の中の相関サブクエリは行ごとに評価する
+    let result = run(
+        "SELECT sum((SELECT count(*) FROM labels WHERE labels.id = events.id)) AS total FROM events",
+    );
+    assert_column(&result, 0, &[Value::Int128(3)]);
+}
+
+#[test]
+fn nested_correlated_subqueries() {
+    // 入れ子のサブクエリから外側の 2 段上のカラムを参照する
+    let result = run(
+        "SELECT id FROM events WHERE EXISTS (SELECT 1 FROM labels WHERE labels.id = events.id AND EXISTS (SELECT 1 FROM numbers WHERE numbers.n = labels.id AND numbers.n = events.id)) ORDER BY id",
+    );
+    assert_column(&result, 0, &[Value::Int64(2), Value::Int64(3)]);
+}
+
+#[test]
+fn correlated_subqueries_work_in_join_and_order_by() {
+    // JOIN の ON に相関サブクエリを書ける
+    let result = run(
+        "SELECT events.id, labels.label FROM events JOIN labels ON events.id = labels.id AND EXISTS (SELECT 1 FROM numbers WHERE numbers.n = events.id) ORDER BY events.id, labels.label",
+    );
+    assert_column(
+        &result,
+        0,
+        &[Value::Int64(2), Value::Int64(2), Value::Int64(3)],
+    );
+    assert_column(
+        &result,
+        1,
+        &[
+            Value::Varchar(String::from("deux")),
+            Value::Varchar(String::from("two")),
+            Value::Varchar(String::from("three")),
+        ],
+    );
+
+    // ORDER BY に相関サブクエリを書ける
+    let result = run(
+        "SELECT id FROM events ORDER BY (SELECT count(*) FROM labels WHERE labels.id = events.id), id",
+    );
+    assert_column(
+        &result,
+        0,
+        &[
+            Value::Int64(1),
+            Value::Int64(4),
+            Value::Int64(3),
+            Value::Int64(2),
+        ],
+    );
+}
+
+#[test]
+fn correlated_subquery_can_read_the_same_table_as_the_outer_query() {
+    // 外側とサブクエリが同じテーブルを読む場合も、テーブルを読み直せる
+    let result = run(
+        "SELECT labels.id FROM labels WHERE EXISTS (SELECT 1 FROM labels AS l2 WHERE l2.id = labels.id) ORDER BY labels.id",
+    );
+    assert_column(
+        &result,
+        0,
+        &[
+            Value::Int64(2),
+            Value::Int64(2),
+            Value::Int64(3),
+            Value::Int64(5),
+        ],
+    );
+}
+
+#[test]
+fn derived_tables_cannot_see_the_outer_query() {
+    // 派生テーブルは外側のテーブルを参照できない
     assert_eq!(
         bind_error(
-            "SELECT id FROM events WHERE EXISTS (SELECT 1 FROM labels WHERE labels.id = events.id)"
+            "SELECT id FROM events, (SELECT 1 FROM labels WHERE labels.id = events.id) AS t"
         ),
         BindErrorKind::UnknownTable,
-        "外側のテーブルを参照する"
+        "派生テーブルから外側のテーブルを参照する"
+    );
+}
+
+#[test]
+fn correlated_subqueries_reject_unsupported_grouped_expressions() {
+    // 集計後の式に相関サブクエリは書けない
+    assert_eq!(
+        bind_error(
+            "SELECT count(*), (SELECT max(id) FROM labels WHERE labels.id = events.id) FROM events"
+        ),
+        BindErrorKind::Unsupported,
+        "集計後の式の相関サブクエリ"
+    );
+    assert_eq!(
+        bind_error(
+            "SELECT id FROM events GROUP BY id HAVING EXISTS (SELECT 1 FROM labels WHERE labels.id = events.id)"
+        ),
+        BindErrorKind::Unsupported,
+        "HAVING の相関サブクエリ"
     );
 }

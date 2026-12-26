@@ -171,6 +171,35 @@ fn collect_expr_table_names(
                 collect_expr_table_names(&order.expr, cte_names, names, seen);
             }
         }
+        Expr::Cast { expr, .. } => {
+            collect_expr_table_names(expr, cte_names, names, seen);
+        }
+        Expr::Case {
+            operand,
+            branches,
+            else_expr,
+            ..
+        } => {
+            if let Some(operand) = operand {
+                collect_expr_table_names(operand, cte_names, names, seen);
+            }
+            for (condition, result) in branches {
+                collect_expr_table_names(condition, cte_names, names, seen);
+                collect_expr_table_names(result, cte_names, names, seen);
+            }
+            if let Some(else_expr) = else_expr {
+                collect_expr_table_names(else_expr, cte_names, names, seen);
+            }
+        }
+        Expr::Coalesce { arguments, .. } => {
+            for argument in arguments {
+                collect_expr_table_names(argument, cte_names, names, seen);
+            }
+        }
+        Expr::Like { expr, pattern, .. } => {
+            collect_expr_table_names(expr, cte_names, names, seen);
+            collect_expr_table_names(pattern, cte_names, names, seen);
+        }
     }
 }
 
@@ -290,6 +319,23 @@ fn expr_contains_subquery(expr: &Expr) -> bool {
                 || order_by
                     .iter()
                     .any(|order| expr_contains_subquery(&order.expr))
+        }
+        Expr::Cast { expr, .. } => expr_contains_subquery(expr),
+        Expr::Case {
+            operand,
+            branches,
+            else_expr,
+            ..
+        } => {
+            operand.as_deref().is_some_and(expr_contains_subquery)
+                || branches.iter().any(|(condition, result)| {
+                    expr_contains_subquery(condition) || expr_contains_subquery(result)
+                })
+                || else_expr.as_deref().is_some_and(expr_contains_subquery)
+        }
+        Expr::Coalesce { arguments, .. } => arguments.iter().any(expr_contains_subquery),
+        Expr::Like { expr, pattern, .. } => {
+            expr_contains_subquery(expr) || expr_contains_subquery(pattern)
         }
     }
 }
@@ -692,6 +738,7 @@ fn parse_multi_request(input: JsonValue<'_, '_>) -> Result<MultiTableRequest, St
     let optimized = ake_sql::optimize::optimize_plan(&plan);
     let projections = optimized.table_projections;
     let predicates = optimized.table_predicates;
+    let row_limits = optimized.table_row_limits;
     let plan = optimized.plan;
     let mut scanners = BTreeMap::new();
     for table in tables {
@@ -713,10 +760,12 @@ fn parse_multi_request(input: JsonValue<'_, '_>) -> Result<MultiTableRequest, St
                 None,
             ),
         };
+        let row_limit = row_limits.get(&name).copied().flatten();
         let scanner = TableScanner::new(
             &table.schema,
             projected,
             predicate.as_ref(),
+            row_limit,
             data_files,
             delete_files,
             limits,

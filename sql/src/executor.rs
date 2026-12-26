@@ -15,14 +15,14 @@ use core::hash::{Hash, Hasher};
 use hashbrown::{HashMap, HashSet};
 
 use crate::aggregate::AggregateFunction;
-use crate::ast::WindowFunction;
+use crate::ast::{WindowFrame, WindowFrameBound, WindowFrameUnits, WindowFunction};
 use crate::batch::{Batch, Column};
 use crate::decimal::Decimal;
 use crate::exec_error::{ExecError, ExecErrorKind};
 use crate::operator::{BinaryOp, UnaryOp};
 use crate::plan::{
     AggregateCall, BoundExpr, JoinType, LogicalPlan, QueryPlan, SetOperator, SortKey, WindowCall,
-    WindowOrder, collect_subquery_plans,
+    WindowOrder, collect_subquery_plans, plan_contains_outer_column,
 };
 use crate::types::Type;
 use crate::value::Value;
@@ -120,6 +120,8 @@ pub fn execute_with_tables(plan: &QueryPlan, input: QueryInput) -> Result<QueryR
         input,
         remaining: scan_counts(&plan.plan),
         subqueries: BTreeMap::new(),
+        outer_rows: Vec::new(),
+        retain_tables: plan_contains_outer_column(&plan.plan),
     };
     let batch = eval_plan(&plan.plan, &mut context)?;
     let row_count = batch.num_rows;
@@ -199,6 +201,13 @@ struct ExecContext {
     remaining: BTreeMap<String, usize>,
     /// サブクエリの結果のキャッシュ。
     subqueries: BTreeMap<(usize, usize), CachedSubquery>,
+    /// 外側の問い合わせの行。直近の外側が末尾になる。
+    outer_rows: Vec<Vec<Value>>,
+    /// スキャンしたテーブルを消費せずに残すかどうか。
+    ///
+    /// 相関サブクエリを外側の行ごとに実行する場合は、同じテーブルを何度も
+    /// 読み直すため、テーブルを消費しない。
+    retain_tables: bool,
 }
 
 /// サブクエリの結果のキャッシュ。
@@ -233,8 +242,8 @@ impl ExecContext {
                 format!("table is scanned too many times: table={table}"),
             ));
         }
-        if *remaining > 1 {
-            *remaining -= 1;
+        *remaining -= 1;
+        if self.retain_tables || *remaining > 0 {
             self.input.tables.get(table).cloned().ok_or_else(|| {
                 ExecError::new(
                     ExecErrorKind::InvalidPlan,
@@ -242,7 +251,6 @@ impl ExecContext {
                 )
             })
         } else {
-            *remaining -= 1;
             self.input.tables.remove(table).ok_or_else(|| {
                 ExecError::new(
                     ExecErrorKind::InvalidPlan,
@@ -540,15 +548,51 @@ fn collect_expr_side(
                 && collect_expr_side(low, left_len, seen_left, seen_right)
                 && collect_expr_side(high, left_len, seen_left, seen_right)
         }
-        BoundExpr::Aggregate { argument, .. } => match argument {
-            Some(argument) => collect_expr_side(argument, left_len, seen_left, seen_right),
-            None => true,
-        },
+        BoundExpr::Aggregate {
+            argument, filter, ..
+        } => {
+            let argument_valid = match argument {
+                Some(argument) => collect_expr_side(argument, left_len, seen_left, seen_right),
+                None => true,
+            };
+            let filter_valid = match filter {
+                Some(filter) => collect_expr_side(filter, left_len, seen_left, seen_right),
+                None => true,
+            };
+            argument_valid && filter_valid
+        }
         BoundExpr::Subquery { .. } | BoundExpr::Exists { .. } => true,
         BoundExpr::InSubquery { expr, .. } => {
             collect_expr_side(expr, left_len, seen_left, seen_right)
         }
-        BoundExpr::Window { .. } => true,
+        BoundExpr::Window { .. } | BoundExpr::OuterColumn { .. } => true,
+        BoundExpr::Case {
+            branches,
+            else_expr,
+            ..
+        } => {
+            let mut valid = true;
+            for (condition, result) in branches {
+                valid = collect_expr_side(condition, left_len, seen_left, seen_right)
+                    && collect_expr_side(result, left_len, seen_left, seen_right)
+                    && valid;
+            }
+            if let Some(else_expr) = else_expr {
+                valid = collect_expr_side(else_expr, left_len, seen_left, seen_right) && valid;
+            }
+            valid
+        }
+        BoundExpr::Coalesce { arguments, .. } => {
+            let mut valid = true;
+            for argument in arguments {
+                valid = collect_expr_side(argument, left_len, seen_left, seen_right) && valid;
+            }
+            valid
+        }
+        BoundExpr::Like { expr, pattern, .. } => {
+            collect_expr_side(expr, left_len, seen_left, seen_right)
+                && collect_expr_side(pattern, left_len, seen_left, seen_right)
+        }
     }
 }
 
@@ -557,6 +601,15 @@ fn shift_expr(expr: &BoundExpr, offset: usize) -> BoundExpr {
     match expr {
         BoundExpr::Column { index, data_type } => BoundExpr::Column {
             index: index - offset,
+            data_type: *data_type,
+        },
+        BoundExpr::OuterColumn {
+            level,
+            index,
+            data_type,
+        } => BoundExpr::OuterColumn {
+            level: *level,
+            index: *index,
             data_type: *data_type,
         },
         BoundExpr::Literal { value } => BoundExpr::Literal {
@@ -610,6 +663,8 @@ fn shift_expr(expr: &BoundExpr, offset: usize) -> BoundExpr {
             index,
             function,
             argument,
+            distinct,
+            filter,
             data_type,
         } => BoundExpr::Aggregate {
             index: *index,
@@ -617,6 +672,10 @@ fn shift_expr(expr: &BoundExpr, offset: usize) -> BoundExpr {
             argument: argument
                 .as_ref()
                 .map(|argument| Box::new(shift_expr(argument, offset))),
+            distinct: *distinct,
+            filter: filter
+                .as_ref()
+                .map(|filter| Box::new(shift_expr(filter, offset))),
             data_type: *data_type,
         },
         BoundExpr::Subquery {
@@ -646,6 +705,43 @@ fn shift_expr(expr: &BoundExpr, offset: usize) -> BoundExpr {
         BoundExpr::Window { index, data_type } => BoundExpr::Window {
             index: *index,
             data_type: *data_type,
+        },
+        BoundExpr::Case {
+            branches,
+            else_expr,
+            data_type,
+        } => BoundExpr::Case {
+            branches: branches
+                .iter()
+                .map(|(condition, result)| {
+                    (shift_expr(condition, offset), shift_expr(result, offset))
+                })
+                .collect(),
+            else_expr: else_expr
+                .as_ref()
+                .map(|else_expr| Box::new(shift_expr(else_expr, offset))),
+            data_type: *data_type,
+        },
+        BoundExpr::Coalesce {
+            arguments,
+            data_type,
+        } => BoundExpr::Coalesce {
+            arguments: arguments
+                .iter()
+                .map(|argument| shift_expr(argument, offset))
+                .collect(),
+            data_type: *data_type,
+        },
+        BoundExpr::Like {
+            expr,
+            pattern,
+            negated,
+            case_insensitive,
+        } => BoundExpr::Like {
+            expr: Box::new(shift_expr(expr, offset)),
+            pattern: Box::new(shift_expr(pattern, offset)),
+            negated: *negated,
+            case_insensitive: *case_insensitive,
         },
     }
 }
@@ -958,6 +1054,414 @@ fn window_keys_equal(left: &[Value], right: &[Value]) -> bool {
             .all(|(left, right)| compare_for_grouping(left, right) == Ordering::Equal)
 }
 
+/// ウィンドウのピアグループ。
+struct PeerGroups {
+    /// 行の位置から、そのピアグループの先頭。
+    group_starts: Vec<usize>,
+    /// 行の位置から、そのピアグループの終わり (排他)。
+    group_ends: Vec<usize>,
+    /// 行の位置から、そのピアグループの番号。
+    group_indices: Vec<usize>,
+    /// ピアグループの番号から、その先頭。
+    starts: Vec<usize>,
+    /// ピアグループの番号から、その終わり (排他)。
+    ends: Vec<usize>,
+}
+
+impl PeerGroups {
+    /// パーティションの行からピアグループを作る。
+    fn new(entries: &[WindowRow]) -> Self {
+        let mut group_starts = vec![0; entries.len()];
+        let mut group_ends = vec![0; entries.len()];
+        let mut group_indices = vec![0; entries.len()];
+        let mut starts = Vec::new();
+        let mut ends = Vec::new();
+        let mut start = 0;
+        while start < entries.len() {
+            let end = window_group_end(entries, start);
+            let group_index = starts.len();
+            starts.push(start);
+            ends.push(end);
+            for position in start..end {
+                group_starts[position] = start;
+                group_ends[position] = end;
+                group_indices[position] = group_index;
+            }
+            start = end;
+        }
+        Self {
+            group_starts,
+            group_ends,
+            group_indices,
+            starts,
+            ends,
+        }
+    }
+}
+
+/// RANGE の値の境界を探すための、数値キーの範囲。
+struct RangeOrderInfo {
+    /// NULL でも NaN でもないキーの先頭。
+    numeric_start: usize,
+    /// NULL でも NaN でもないキーの終わり (排他)。
+    numeric_end: usize,
+}
+
+impl RangeOrderInfo {
+    /// 並び替え済みの行から数値キーの範囲を求める。
+    fn new(entries: &[WindowRow]) -> Self {
+        let mut numeric_start = entries.len();
+        let mut numeric_end = 0;
+        for (index, entry) in entries.iter().enumerate() {
+            if !range_key_is_null_or_nan(&entry.keys[0]) {
+                numeric_start = numeric_start.min(index);
+                numeric_end = index + 1;
+            }
+        }
+        Self {
+            numeric_start,
+            numeric_end,
+        }
+    }
+}
+
+/// RANGE の境界の値。
+enum RangeBoundary {
+    /// 整数の境界。
+    Integer(i128),
+    /// 浮動小数点の境界。
+    Float(f64),
+}
+
+/// ウィンドウの既定のフレームを返す。
+fn effective_window_frame(call: &WindowCall) -> WindowFrame {
+    match call.frame.as_deref() {
+        Some(frame) => *frame,
+        None => {
+            if call.order_by.is_empty() {
+                WindowFrame {
+                    units: WindowFrameUnits::Range,
+                    start: WindowFrameBound::UnboundedPreceding,
+                    end: WindowFrameBound::UnboundedFollowing,
+                }
+            } else {
+                WindowFrame {
+                    units: WindowFrameUnits::Range,
+                    start: WindowFrameBound::UnboundedPreceding,
+                    end: WindowFrameBound::CurrentRow,
+                }
+            }
+        }
+    }
+}
+
+/// フレームにオフセットの指定があるかどうかを返す。
+fn window_frame_has_offset(frame: &WindowFrame) -> bool {
+    matches!(
+        frame.start,
+        WindowFrameBound::Preceding(_) | WindowFrameBound::Following(_)
+    ) || matches!(
+        frame.end,
+        WindowFrameBound::Preceding(_) | WindowFrameBound::Following(_)
+    )
+}
+
+/// RANGE の並び替えキーが NULL または NaN かどうかを返す。
+fn range_key_is_null_or_nan(key: &Value) -> bool {
+    match key {
+        Value::Null => true,
+        Value::Float32(value) => value.is_nan(),
+        Value::Float64(value) => value.is_nan(),
+        _ => false,
+    }
+}
+
+/// RANGE の境界の値を求める。
+fn range_boundary(
+    current: &Value,
+    offset: u64,
+    following: bool,
+    descending: bool,
+) -> RangeBoundary {
+    let sign = if following { 1i128 } else { -1i128 };
+    let direction = if descending { -1i128 } else { 1i128 };
+    let delta = sign * direction * i128::from(offset);
+    match current {
+        Value::Int32(value) => RangeBoundary::Integer(i128::from(*value) + delta),
+        Value::Int64(value) => RangeBoundary::Integer(i128::from(*value) + delta),
+        Value::Int128(value) => RangeBoundary::Integer(value.saturating_add(delta)),
+        Value::Float32(value) => RangeBoundary::Float(f64::from(*value) + delta as f64),
+        Value::Float64(value) => RangeBoundary::Float(*value + delta as f64),
+        _ => RangeBoundary::Integer(0),
+    }
+}
+
+/// 並び替えキーと RANGE の境界を比べる。
+fn compare_range_key(key: &Value, boundary: &RangeBoundary) -> Ordering {
+    match (key, boundary) {
+        (Value::Int32(value), RangeBoundary::Integer(boundary)) => i128::from(*value).cmp(boundary),
+        (Value::Int64(value), RangeBoundary::Integer(boundary)) => i128::from(*value).cmp(boundary),
+        (Value::Int128(value), RangeBoundary::Integer(boundary)) => value.cmp(boundary),
+        (Value::Float32(value), RangeBoundary::Float(boundary)) => {
+            compare_f64(f64::from(*value), *boundary)
+        }
+        (Value::Float64(value), RangeBoundary::Float(boundary)) => compare_f64(*value, *boundary),
+        _ => Ordering::Equal,
+    }
+}
+
+/// RANGE の開始位置を二分探索で求める。
+fn range_start_index(
+    entries: &[WindowRow],
+    info: &RangeOrderInfo,
+    boundary: &RangeBoundary,
+    descending: bool,
+) -> usize {
+    let mut low = info.numeric_start;
+    let mut high = info.numeric_end;
+    while low < high {
+        let middle = low + (high - low) / 2;
+        let ordering = compare_range_key(&entries[middle].keys[0], boundary);
+        let before = if descending {
+            ordering == Ordering::Greater
+        } else {
+            ordering == Ordering::Less
+        };
+        if before {
+            low = middle + 1;
+        } else {
+            high = middle;
+        }
+    }
+    low
+}
+
+/// RANGE の終了位置を二分探索で求める。
+fn range_end_index(
+    entries: &[WindowRow],
+    info: &RangeOrderInfo,
+    boundary: &RangeBoundary,
+    descending: bool,
+) -> isize {
+    let mut low = info.numeric_start;
+    let mut high = info.numeric_end;
+    while low < high {
+        let middle = low + (high - low) / 2;
+        let ordering = compare_range_key(&entries[middle].keys[0], boundary);
+        let after = if descending {
+            ordering == Ordering::Less
+        } else {
+            ordering == Ordering::Greater
+        };
+        if after {
+            high = middle;
+        } else {
+            low = middle + 1;
+        }
+    }
+    low as isize - 1
+}
+
+/// ROWS のフレームの始まりを求める。
+fn rows_frame_start(position: usize, len: usize, bound: WindowFrameBound) -> usize {
+    let position = position as i128;
+    let len_i128 = len as i128;
+    let value = match bound {
+        WindowFrameBound::UnboundedPreceding => return 0,
+        WindowFrameBound::Preceding(offset) => position - i128::from(offset),
+        WindowFrameBound::CurrentRow => position,
+        WindowFrameBound::Following(offset) => position + i128::from(offset),
+        WindowFrameBound::UnboundedFollowing => return len,
+    };
+    value.clamp(0, len_i128) as usize
+}
+
+/// ROWS のフレームの終わりを求める。
+fn rows_frame_end(position: usize, len: usize, bound: WindowFrameBound) -> isize {
+    let position = position as i128;
+    let max = len as i128 - 1;
+    let value = match bound {
+        WindowFrameBound::UnboundedPreceding => return -1,
+        WindowFrameBound::Preceding(offset) => position - i128::from(offset),
+        WindowFrameBound::CurrentRow => position,
+        WindowFrameBound::Following(offset) => position + i128::from(offset),
+        WindowFrameBound::UnboundedFollowing => return max as isize,
+    };
+    value.clamp(-1, max) as isize
+}
+
+/// GROUPS のフレームの始まりを求める。
+fn groups_frame_start(
+    position: usize,
+    len: usize,
+    bound: WindowFrameBound,
+    peers: &PeerGroups,
+) -> usize {
+    let group_index = peers.group_indices[position];
+    match bound {
+        WindowFrameBound::UnboundedPreceding => 0,
+        WindowFrameBound::Preceding(offset) => {
+            let target = group_index.saturating_sub(usize::try_from(offset).unwrap_or(usize::MAX));
+            peers.starts[target]
+        }
+        WindowFrameBound::CurrentRow => peers.group_starts[position],
+        WindowFrameBound::Following(offset) => {
+            let target = group_index.saturating_add(usize::try_from(offset).unwrap_or(usize::MAX));
+            if target < peers.starts.len() {
+                peers.starts[target]
+            } else {
+                len
+            }
+        }
+        WindowFrameBound::UnboundedFollowing => len,
+    }
+}
+
+/// GROUPS のフレームの終わりを求める。
+fn groups_frame_end(
+    position: usize,
+    len: usize,
+    bound: WindowFrameBound,
+    peers: &PeerGroups,
+) -> isize {
+    let group_index = peers.group_indices[position];
+    match bound {
+        WindowFrameBound::UnboundedFollowing => len as isize - 1,
+        WindowFrameBound::Following(offset) => {
+            let target = group_index.saturating_add(usize::try_from(offset).unwrap_or(usize::MAX));
+            if target < peers.ends.len() {
+                peers.ends[target] as isize - 1
+            } else {
+                len as isize - 1
+            }
+        }
+        WindowFrameBound::CurrentRow => peers.group_ends[position] as isize - 1,
+        WindowFrameBound::Preceding(offset) => {
+            let target = usize::try_from(offset)
+                .ok()
+                .and_then(|offset| group_index.checked_sub(offset));
+            match target {
+                Some(target) => peers.ends[target] as isize - 1,
+                None => -1,
+            }
+        }
+        WindowFrameBound::UnboundedPreceding => -1,
+    }
+}
+
+/// RANGE のオフセットを使うフレームの境界を求める。
+fn range_frame_bounds(
+    entries: &[WindowRow],
+    position: usize,
+    frame: &WindowFrame,
+    order_by: &[WindowOrder],
+    peers: &PeerGroups,
+    info: &RangeOrderInfo,
+) -> (usize, isize) {
+    let len = entries.len();
+    let descending = order_by
+        .first()
+        .map(|order| order.descending)
+        .unwrap_or(false);
+    let current = &entries[position].keys[0];
+    let null_or_nan = range_key_is_null_or_nan(current);
+    let start = match frame.start {
+        WindowFrameBound::UnboundedPreceding => {
+            if null_or_nan {
+                0
+            } else {
+                info.numeric_start
+            }
+        }
+        WindowFrameBound::CurrentRow => peers.group_starts[position],
+        WindowFrameBound::Preceding(offset) => {
+            if null_or_nan {
+                peers.group_starts[position]
+            } else {
+                let boundary = range_boundary(current, offset, false, descending);
+                range_start_index(entries, info, &boundary, descending)
+            }
+        }
+        WindowFrameBound::Following(offset) => {
+            if null_or_nan {
+                peers.group_starts[position]
+            } else {
+                let boundary = range_boundary(current, offset, true, descending);
+                range_start_index(entries, info, &boundary, descending)
+            }
+        }
+        WindowFrameBound::UnboundedFollowing => len,
+    };
+    let end = match frame.end {
+        WindowFrameBound::UnboundedFollowing => {
+            if null_or_nan {
+                len as isize - 1
+            } else {
+                info.numeric_end as isize - 1
+            }
+        }
+        WindowFrameBound::CurrentRow => peers.group_ends[position] as isize - 1,
+        WindowFrameBound::Preceding(offset) => {
+            if null_or_nan {
+                peers.group_ends[position] as isize - 1
+            } else {
+                let boundary = range_boundary(current, offset, false, descending);
+                range_end_index(entries, info, &boundary, descending)
+            }
+        }
+        WindowFrameBound::Following(offset) => {
+            if null_or_nan {
+                peers.group_ends[position] as isize - 1
+            } else {
+                let boundary = range_boundary(current, offset, true, descending);
+                range_end_index(entries, info, &boundary, descending)
+            }
+        }
+        WindowFrameBound::UnboundedPreceding => -1,
+    };
+    (start, end)
+}
+
+/// フレームの始まりと終わりを行の位置で求める。
+fn window_frame_bounds(
+    entries: &[WindowRow],
+    position: usize,
+    frame: &WindowFrame,
+    order_by: &[WindowOrder],
+    peers: &PeerGroups,
+    range_info: Option<&RangeOrderInfo>,
+) -> (usize, isize) {
+    let len = entries.len();
+    match frame.units {
+        WindowFrameUnits::Rows => (
+            rows_frame_start(position, len, frame.start),
+            rows_frame_end(position, len, frame.end),
+        ),
+        WindowFrameUnits::Groups => (
+            groups_frame_start(position, len, frame.start, peers),
+            groups_frame_end(position, len, frame.end, peers),
+        ),
+        WindowFrameUnits::Range => {
+            if window_frame_has_offset(frame) {
+                match range_info {
+                    Some(info) => {
+                        range_frame_bounds(entries, position, frame, order_by, peers, info)
+                    }
+                    None => (
+                        groups_frame_start(position, len, frame.start, peers),
+                        groups_frame_end(position, len, frame.end, peers),
+                    ),
+                }
+            } else {
+                (
+                    groups_frame_start(position, len, frame.start, peers),
+                    groups_frame_end(position, len, frame.end, peers),
+                )
+            }
+        }
+    }
+}
+
 /// パーティションの 1 つ分のウィンドウ関数を計算する。
 fn compute_window_partition(
     input: &Batch,
@@ -994,11 +1498,15 @@ fn compute_window_partition(
                 WindowFunction::CountStar => AggregateCall {
                     function: AggregateFunction::Count,
                     argument: None,
+                    distinct: false,
+                    filter: None,
                     data_type: Type::Int64,
                 },
                 WindowFunction::Aggregate(function) => AggregateCall {
                     function,
                     argument: call.arguments.first().cloned(),
+                    distinct: false,
+                    filter: None,
                     data_type: call.data_type,
                 },
                 _ => {
@@ -1008,25 +1516,93 @@ fn compute_window_partition(
                     ));
                 }
             };
-            let mut state = aggregate_state(&aggregate)?;
-            let mut group_start = 0;
-            while group_start < entries.len() {
-                let group_end = window_group_end(entries, group_start);
-                for entry in &entries[group_start..group_end] {
-                    let value = match &aggregate.argument {
-                        Some(argument) => {
-                            let row = input.row(entry.index)?;
-                            Some(eval_expr(argument, &row, context)?)
-                        }
-                        None => None,
+            if call.frame.is_none() {
+                let mut state = aggregate_state(&aggregate)?;
+                let mut group_start = 0;
+                while group_start < entries.len() {
+                    let group_end = window_group_end(entries, group_start);
+                    for entry in &entries[group_start..group_end] {
+                        let value = match &aggregate.argument {
+                            Some(argument) => {
+                                let row = input.row(entry.index)?;
+                                Some(eval_expr(argument, &row, context)?)
+                            }
+                            None => None,
+                        };
+                        state.update(value.as_ref())?;
+                    }
+                    let value = state.result();
+                    for entry in &entries[group_start..group_end] {
+                        result[entry.index] = value.clone();
+                    }
+                    group_start = group_end;
+                }
+            } else {
+                let frame = effective_window_frame(call);
+                let peers = PeerGroups::new(entries);
+                let range_info =
+                    if frame.units == WindowFrameUnits::Range && window_frame_has_offset(&frame) {
+                        Some(RangeOrderInfo::new(entries))
+                    } else {
+                        None
                     };
-                    state.update(value.as_ref())?;
+                let fast_path = matches!(frame.start, WindowFrameBound::UnboundedPreceding)
+                    && !(frame.units == WindowFrameUnits::Range && window_frame_has_offset(&frame));
+                if fast_path {
+                    let mut state = aggregate_state(&aggregate)?;
+                    let mut next_end = 0usize;
+                    for position in 0..entries.len() {
+                        let (_, end) = window_frame_bounds(
+                            entries,
+                            position,
+                            &frame,
+                            &call.order_by,
+                            &peers,
+                            range_info.as_ref(),
+                        );
+                        if end >= 0 {
+                            let end = end as usize;
+                            while next_end <= end {
+                                let entry = &entries[next_end];
+                                let value = match &aggregate.argument {
+                                    Some(argument) => {
+                                        let row = input.row(entry.index)?;
+                                        Some(eval_expr(argument, &row, context)?)
+                                    }
+                                    None => None,
+                                };
+                                state.update(value.as_ref())?;
+                                next_end += 1;
+                            }
+                        }
+                        result[entries[position].index] = state.result();
+                    }
+                } else {
+                    for position in 0..entries.len() {
+                        let (start, end) = window_frame_bounds(
+                            entries,
+                            position,
+                            &frame,
+                            &call.order_by,
+                            &peers,
+                            range_info.as_ref(),
+                        );
+                        let mut state = aggregate_state(&aggregate)?;
+                        if start as isize <= end {
+                            for entry in &entries[start..=end as usize] {
+                                let value = match &aggregate.argument {
+                                    Some(argument) => {
+                                        let row = input.row(entry.index)?;
+                                        Some(eval_expr(argument, &row, context)?)
+                                    }
+                                    None => None,
+                                };
+                                state.update(value.as_ref())?;
+                            }
+                        }
+                        result[entries[position].index] = state.result();
+                    }
                 }
-                let value = state.result();
-                for entry in &entries[group_start..group_end] {
-                    result[entry.index] = value.clone();
-                }
-                group_start = group_end;
             }
         }
         WindowFunction::Lag | WindowFunction::Lead => {
@@ -1074,18 +1650,49 @@ fn compute_window_partition(
                 let row = input.row(entry.index)?;
                 values.push(eval_expr(value_expr, &row, context)?);
             }
-            let mut group_start = 0;
-            while group_start < entries.len() {
-                let group_end = window_group_end(entries, group_start);
-                let value = if matches!(call.function, WindowFunction::FirstValue) {
-                    values[0].clone()
-                } else {
-                    values[group_end - 1].clone()
-                };
-                for entry in &entries[group_start..group_end] {
-                    result[entry.index] = value.clone();
+            if call.frame.is_none() {
+                let mut group_start = 0;
+                while group_start < entries.len() {
+                    let group_end = window_group_end(entries, group_start);
+                    let value = if matches!(call.function, WindowFunction::FirstValue) {
+                        values[0].clone()
+                    } else {
+                        values[group_end - 1].clone()
+                    };
+                    for entry in &entries[group_start..group_end] {
+                        result[entry.index] = value.clone();
+                    }
+                    group_start = group_end;
                 }
-                group_start = group_end;
+            } else {
+                let frame = effective_window_frame(call);
+                let peers = PeerGroups::new(entries);
+                let range_info =
+                    if frame.units == WindowFrameUnits::Range && window_frame_has_offset(&frame) {
+                        Some(RangeOrderInfo::new(entries))
+                    } else {
+                        None
+                    };
+                for position in 0..entries.len() {
+                    let (start, end) = window_frame_bounds(
+                        entries,
+                        position,
+                        &frame,
+                        &call.order_by,
+                        &peers,
+                        range_info.as_ref(),
+                    );
+                    let value = if start as isize <= end {
+                        if matches!(call.function, WindowFunction::FirstValue) {
+                            values[start].clone()
+                        } else {
+                            values[end as usize].clone()
+                        }
+                    } else {
+                        Value::Null
+                    };
+                    result[entries[position].index] = value;
+                }
             }
         }
     }
@@ -1286,6 +1893,12 @@ fn aggregate_batch(
             .entry(ValueKey(key_values))
             .or_insert_with(|| initial_states.clone());
         for (state, call) in states.iter_mut().zip(aggregates.iter()) {
+            if let Some(filter) = &call.filter {
+                let passes = matches!(eval_expr(filter, &row, context)?, Value::Boolean(true));
+                if !passes {
+                    continue;
+                }
+            }
             let value = match &call.argument {
                 Some(argument) => Some(eval_expr(argument, &row, context)?),
                 None => None,
@@ -1324,7 +1937,7 @@ fn aggregate_batch(
 /// 集計の初期状態を作る。
 fn aggregate_state(call: &AggregateCall) -> Result<AggregateState, ExecError> {
     let argument_type = call.argument.as_ref().map(|argument| argument.data_type());
-    match call.function {
+    let state = match call.function {
         AggregateFunction::Count => Ok(AggregateState::Count {
             count: 0,
             count_star: call.argument.is_none(),
@@ -1371,6 +1984,14 @@ fn aggregate_state(call: &AggregateCall) -> Result<AggregateState, ExecError> {
                 "unsupported avg argument",
             )),
         },
+    }?;
+    if call.distinct {
+        Ok(AggregateState::Distinct {
+            inner: Box::new(state),
+            seen: HashSet::new(),
+        })
+    } else {
+        Ok(state)
     }
 }
 
@@ -1421,6 +2042,13 @@ enum AggregateState {
         sum: f64,
         /// 件数。
         count: i64,
+    },
+    /// 重複を除く集計。
+    Distinct {
+        /// 重複を除く元の状態。
+        inner: Box<AggregateState>,
+        /// すでに見た値。
+        seen: HashSet<ValueKey>,
     },
 }
 
@@ -1508,6 +2136,15 @@ impl AggregateState {
                     })?;
                 }
             }
+            Self::Distinct { inner, seen } => {
+                if let Some(value) = value {
+                    if seen.insert(ValueKey(vec![value.clone()])) {
+                        inner.update(Some(value))?;
+                    }
+                } else {
+                    inner.update(None)?;
+                }
+            }
         }
         Ok(())
     }
@@ -1548,8 +2185,46 @@ impl AggregateState {
                     Value::Float64(*sum / *count as f64)
                 }
             }
+            Self::Distinct { inner, .. } => inner.result(),
         }
     }
+}
+
+/// 相関サブクエリのプランを、外側の行を渡して評価する。
+///
+/// 外側の行ごとに同じテーブルを読み直すため、スキャン回数をこのプラン用に
+/// 数え直し、終わったら元に戻す。
+fn eval_correlated_plan(
+    plan: &QueryPlan,
+    row: &[Value],
+    context: &mut ExecContext,
+) -> Result<Batch, ExecError> {
+    let saved_remaining = core::mem::replace(&mut context.remaining, scan_counts(&plan.plan));
+    context.outer_rows.push(row.to_vec());
+    let result = eval_plan(&plan.plan, context);
+    context.outer_rows.pop();
+    context.remaining = saved_remaining;
+    result
+}
+
+/// IN サブクエリの結果から値の集合を作る。
+fn in_subquery_set(batch: &Batch) -> Result<(HashSet<ValueKey>, bool), ExecError> {
+    if batch.columns.len() != 1 {
+        return Err(ExecError::new(
+            ExecErrorKind::InvalidPlan,
+            "IN subquery must return one column",
+        ));
+    }
+    let mut values = HashSet::new();
+    let mut has_null = false;
+    for value in &batch.columns[0].values {
+        if value.is_null() {
+            has_null = true;
+        } else {
+            values.insert(ValueKey(vec![value.clone()]));
+        }
+    }
+    Ok((values, has_null))
 }
 
 /// 式を 1 行の値で評価する。
@@ -1568,6 +2243,28 @@ fn eval_expr(
                 ),
             )
         }),
+        BoundExpr::OuterColumn { level, index, .. } => {
+            let position = context
+                .outer_rows
+                .len()
+                .checked_sub(1 + level)
+                .ok_or_else(|| {
+                    ExecError::new(
+                        ExecErrorKind::InvalidPlan,
+                        format!("outer row is missing: level={level}"),
+                    )
+                })?;
+            let outer_row = &context.outer_rows[position];
+            outer_row.get(*index).cloned().ok_or_else(|| {
+                ExecError::new(
+                    ExecErrorKind::InvalidPlan,
+                    format!(
+                        "outer column index out of range: index={index}, row={}",
+                        outer_row.len()
+                    ),
+                )
+            })
+        }
         BoundExpr::Literal { value } => Ok(value.clone()),
         BoundExpr::Cast { expr, to } => {
             let value = eval_expr(expr, row, context)?;
@@ -1602,10 +2299,16 @@ fn eval_expr(
         } => eval_between(expr, low, high, *negated, row, context),
         BoundExpr::Subquery { plan, span, .. } => {
             let key = (span.start(), span.end());
-            if let Some(CachedSubquery::Scalar(value)) = context.subqueries.get(&key) {
+            let correlated = plan_contains_outer_column(&plan.plan);
+            if !correlated && let Some(CachedSubquery::Scalar(value)) = context.subqueries.get(&key)
+            {
                 return Ok(value.clone());
             }
-            let batch = eval_plan(&plan.plan, context)?;
+            let batch = if correlated {
+                eval_correlated_plan(plan, row, context)?
+            } else {
+                eval_plan(&plan.plan, context)?
+            };
             if batch.columns.len() != 1 {
                 return Err(ExecError::new(
                     ExecErrorKind::InvalidPlan,
@@ -1622,9 +2325,11 @@ fn eval_expr(
                     ));
                 }
             };
-            context
-                .subqueries
-                .insert(key, CachedSubquery::Scalar(value.clone()));
+            if !correlated {
+                context
+                    .subqueries
+                    .insert(key, CachedSubquery::Scalar(value.clone()));
+            }
             Ok(value)
         }
         BoundExpr::InSubquery {
@@ -1635,26 +2340,18 @@ fn eval_expr(
         } => {
             let value = eval_expr(expr, row, context)?;
             let key = (span.start(), span.end());
+            let correlated = plan_contains_outer_column(&plan.plan);
+            if correlated {
+                let batch = eval_correlated_plan(plan, row, context)?;
+                let (values, has_null) = in_subquery_set(&batch)?;
+                return eval_in_set(&value, &values, has_null, *negated);
+            }
             if !matches!(
                 context.subqueries.get(&key),
                 Some(CachedSubquery::InSet { .. })
             ) {
                 let batch = eval_plan(&plan.plan, context)?;
-                if batch.columns.len() != 1 {
-                    return Err(ExecError::new(
-                        ExecErrorKind::InvalidPlan,
-                        "IN subquery must return one column",
-                    ));
-                }
-                let mut values = HashSet::new();
-                let mut has_null = false;
-                for value in &batch.columns[0].values {
-                    if value.is_null() {
-                        has_null = true;
-                    } else {
-                        values.insert(ValueKey(vec![value.clone()]));
-                    }
-                }
+                let (values, has_null) = in_subquery_set(&batch)?;
                 context
                     .subqueries
                     .insert(key, CachedSubquery::InSet { values, has_null });
@@ -1670,14 +2367,23 @@ fn eval_expr(
         }
         BoundExpr::Exists { plan, span } => {
             let key = (span.start(), span.end());
-            if let Some(CachedSubquery::Exists(exists)) = context.subqueries.get(&key) {
+            let correlated = plan_contains_outer_column(&plan.plan);
+            if !correlated
+                && let Some(CachedSubquery::Exists(exists)) = context.subqueries.get(&key)
+            {
                 return Ok(Value::Boolean(*exists));
             }
-            let batch = eval_plan(&plan.plan, context)?;
+            let batch = if correlated {
+                eval_correlated_plan(plan, row, context)?
+            } else {
+                eval_plan(&plan.plan, context)?
+            };
             let exists = batch.num_rows > 0;
-            context
-                .subqueries
-                .insert(key, CachedSubquery::Exists(exists));
+            if !correlated {
+                context
+                    .subqueries
+                    .insert(key, CachedSubquery::Exists(exists));
+            }
             Ok(Value::Boolean(exists))
         }
         BoundExpr::Aggregate { .. } => Err(ExecError::new(
@@ -1688,7 +2394,103 @@ fn eval_expr(
             ExecErrorKind::InvalidPlan,
             "window expression was not rewritten",
         )),
+        BoundExpr::Case {
+            branches,
+            else_expr,
+            ..
+        } => {
+            for (condition, result) in branches {
+                let value = eval_expr(condition, row, context)?;
+                match value {
+                    Value::Boolean(true) => return eval_expr(result, row, context),
+                    Value::Boolean(false) | Value::Null => {}
+                    other => {
+                        return Err(ExecError::new(
+                            ExecErrorKind::Type,
+                            format!(
+                                "CASE condition requires boolean: actual={}",
+                                other.data_type()
+                            ),
+                        ));
+                    }
+                }
+            }
+            match else_expr {
+                Some(else_expr) => eval_expr(else_expr, row, context),
+                None => Ok(Value::Null),
+            }
+        }
+        BoundExpr::Coalesce { arguments, .. } => {
+            for argument in arguments {
+                let value = eval_expr(argument, row, context)?;
+                if !value.is_null() {
+                    return Ok(value);
+                }
+            }
+            Ok(Value::Null)
+        }
+        BoundExpr::Like {
+            expr,
+            pattern,
+            negated,
+            case_insensitive,
+        } => {
+            let value = eval_expr(expr, row, context)?;
+            let pattern = eval_expr(pattern, row, context)?;
+            eval_like(&value, &pattern, *negated, *case_insensitive)
+        }
     }
+}
+
+/// パターン一致を評価する。
+fn eval_like(
+    value: &Value,
+    pattern: &Value,
+    negated: bool,
+    case_insensitive: bool,
+) -> Result<Value, ExecError> {
+    let (value, pattern) = match (value, pattern) {
+        (Value::Null, _) | (_, Value::Null) => return Ok(Value::Null),
+        (Value::Varchar(value), Value::Varchar(pattern)) => (value, pattern),
+        (value, pattern) => {
+            return Err(ExecError::new(
+                ExecErrorKind::Type,
+                format!(
+                    "LIKE requires strings: left={}, right={}",
+                    value.data_type(),
+                    pattern.data_type()
+                ),
+            ));
+        }
+    };
+    let matched = if case_insensitive {
+        like_matches(&value.to_lowercase(), &pattern.to_lowercase())
+    } else {
+        like_matches(value, pattern)
+    };
+    Ok(Value::Boolean(if negated { !matched } else { matched }))
+}
+
+/// `%` と `_` を含むパターンが文字列に一致するかどうかを返す。
+fn like_matches(text: &str, pattern: &str) -> bool {
+    let text: Vec<char> = text.chars().collect();
+    let mut previous = vec![false; text.len() + 1];
+    previous[0] = true;
+    for pattern_char in pattern.chars() {
+        let mut current = vec![false; text.len() + 1];
+        if pattern_char == '%' {
+            current[0] = previous[0];
+        }
+        for (index, text_char) in text.iter().enumerate() {
+            current[index + 1] = match pattern_char {
+                '%' => previous[index + 1] || current[index],
+                '_' => previous[index],
+                character => previous[index] && character == *text_char,
+            };
+        }
+        previous = current;
+    }
+    previous[text.len()]
 }
 
 /// 二項演算を評価する。
@@ -2146,35 +2948,218 @@ fn cast_value(value: Value, target: Type) -> Result<Value, ExecError> {
         return Ok(value);
     }
     match (value, target) {
+        // 整数の拡大と縮小
         (Value::Int32(value), Type::Int64) => Ok(Value::Int64(i64::from(value))),
         (Value::Int32(value), Type::Int128) => Ok(Value::Int128(i128::from(value))),
+        (Value::Int32(value), Type::Boolean) => Ok(Value::Boolean(value != 0)),
+        (Value::Int32(value), Type::Varchar) => Ok(Value::Varchar(value.to_string())),
         (Value::Int32(value), Type::Float32) => Ok(Value::Float32(value as f32)),
         (Value::Int32(value), Type::Float64) => Ok(Value::Float64(f64::from(value))),
         (Value::Int32(value), Type::Decimal { precision, scale }) => {
             decimal_from_integer(i128::from(value), precision, scale)
         }
+        (Value::Int64(value), Type::Int32) => i32::try_from(value)
+            .map(Value::Int32)
+            .map_err(integer_overflow),
         (Value::Int64(value), Type::Int128) => Ok(Value::Int128(i128::from(value))),
+        (Value::Int64(value), Type::Boolean) => Ok(Value::Boolean(value != 0)),
+        (Value::Int64(value), Type::Varchar) => Ok(Value::Varchar(value.to_string())),
         (Value::Int64(value), Type::Float32) => Ok(Value::Float32(value as f32)),
         (Value::Int64(value), Type::Float64) => Ok(Value::Float64(value as f64)),
         (Value::Int64(value), Type::Decimal { precision, scale }) => {
             decimal_from_integer(i128::from(value), precision, scale)
         }
+        (Value::Int128(value), Type::Int32) => i32::try_from(value)
+            .map(Value::Int32)
+            .map_err(integer_overflow),
+        (Value::Int128(value), Type::Int64) => i64::try_from(value)
+            .map(Value::Int64)
+            .map_err(integer_overflow),
+        (Value::Int128(value), Type::Boolean) => Ok(Value::Boolean(value != 0)),
+        (Value::Int128(value), Type::Varchar) => Ok(Value::Varchar(value.to_string())),
         (Value::Int128(value), Type::Float32) => Ok(Value::Float32(value as f32)),
         (Value::Int128(value), Type::Float64) => Ok(Value::Float64(value as f64)),
         (Value::Int128(value), Type::Decimal { precision, scale }) => {
             decimal_from_integer(value, precision, scale)
         }
+        // 真偽値の変換
+        (Value::Boolean(value), Type::Int32) => Ok(Value::Int32(if value { 1 } else { 0 })),
+        (Value::Boolean(value), Type::Int64) => Ok(Value::Int64(if value { 1 } else { 0 })),
+        (Value::Boolean(value), Type::Int128) => Ok(Value::Int128(if value { 1 } else { 0 })),
+        (Value::Boolean(value), Type::Float32) => Ok(Value::Float32(if value { 1.0 } else { 0.0 })),
+        (Value::Boolean(value), Type::Float64) => Ok(Value::Float64(if value { 1.0 } else { 0.0 })),
+        (Value::Boolean(value), Type::Varchar) => Ok(Value::Varchar(String::from(if value {
+            "true"
+        } else {
+            "false"
+        }))),
+        // 浮動小数点の変換
+        (Value::Float32(value), Type::Int32 | Type::Int64 | Type::Int128) => {
+            float_to_integer(f64::from(value), target)
+        }
         (Value::Float32(value), Type::Float64) => Ok(Value::Float64(f64::from(value))),
+        (Value::Float64(value), Type::Int32 | Type::Int64 | Type::Int128) => {
+            float_to_integer(value, target)
+        }
+        (Value::Float64(value), Type::Float32) => Ok(Value::Float32(value as f32)),
         (Value::Decimal(decimal), Type::Float32) => Ok(Value::Float32(decimal.to_f32())),
         (Value::Decimal(decimal), Type::Float64) => Ok(Value::Float64(decimal.to_f64())),
+        (Value::Decimal(decimal), Type::Int32 | Type::Int64 | Type::Int128) => {
+            decimal_to_integer(decimal, target)
+        }
         (Value::Decimal(decimal), Type::Decimal { precision, scale }) => {
             decimal_rescale(decimal, precision, scale)
         }
+        // 文字列からの変換
+        (Value::Varchar(text), Type::Boolean) => parse_boolean_text(&text),
+        (Value::Varchar(text), Type::Int32) => text
+            .trim()
+            .parse::<i32>()
+            .map(Value::Int32)
+            .map_err(|_| invalid_text("integer", &text)),
+        (Value::Varchar(text), Type::Int64) => text
+            .trim()
+            .parse::<i64>()
+            .map(Value::Int64)
+            .map_err(|_| invalid_text("integer", &text)),
+        (Value::Varchar(text), Type::Int128) => text
+            .trim()
+            .parse::<i128>()
+            .map(Value::Int128)
+            .map_err(|_| invalid_text("integer", &text)),
+        (Value::Varchar(text), Type::Float32) => text
+            .trim()
+            .parse::<f32>()
+            .map(Value::Float32)
+            .map_err(|_| invalid_text("floating point", &text)),
+        (Value::Varchar(text), Type::Float64) => text
+            .trim()
+            .parse::<f64>()
+            .map(Value::Float64)
+            .map_err(|_| invalid_text("floating point", &text)),
         (value, target) => Err(ExecError::new(
             ExecErrorKind::Type,
             format!("unsupported cast: from={}, to={target}", value.data_type()),
         )),
     }
+}
+
+/// 整数の範囲を超えた変換のエラーを作る。
+fn integer_overflow(_: core::num::TryFromIntError) -> ExecError {
+    ExecError::new(ExecErrorKind::Overflow, "integer cast overflow")
+}
+
+/// DECIMAL を整数に変換する。
+///
+/// 小数部分は 0 から遠い方へ丸める。DuckDB の `CAST` と同じである。
+fn decimal_to_integer(decimal: Decimal, target: Type) -> Result<Value, ExecError> {
+    let divisor = power_of_ten(decimal.scale())?;
+    let value = decimal.value();
+    let quotient = value / divisor;
+    let remainder = value % divisor;
+    let twice = remainder.saturating_mul(2);
+    let rounded = if twice >= divisor {
+        quotient
+            .checked_add(1)
+            .ok_or_else(|| ExecError::new(ExecErrorKind::Overflow, "integer cast overflow"))?
+    } else if twice <= -divisor {
+        quotient
+            .checked_sub(1)
+            .ok_or_else(|| ExecError::new(ExecErrorKind::Overflow, "integer cast overflow"))?
+    } else {
+        quotient
+    };
+    match target {
+        Type::Int32 => i32::try_from(rounded)
+            .map(Value::Int32)
+            .map_err(integer_overflow),
+        Type::Int64 => i64::try_from(rounded)
+            .map(Value::Int64)
+            .map_err(integer_overflow),
+        Type::Int128 => Ok(Value::Int128(rounded)),
+        _ => Err(ExecError::new(
+            ExecErrorKind::Type,
+            format!("unsupported decimal to integer cast: to={target}"),
+        )),
+    }
+}
+
+/// 浮動小数点を整数に変換する。
+///
+/// 小数部分は 0 から遠い方へ丸める。DuckDB の `CAST` と同じである。
+fn float_to_integer(value: f64, target: Type) -> Result<Value, ExecError> {
+    if !value.is_finite() {
+        return Err(ExecError::new(
+            ExecErrorKind::Overflow,
+            "float to integer cast overflow",
+        ));
+    }
+    if value < i128::MIN as f64 || value >= i128::MAX as f64 {
+        return Err(ExecError::new(
+            ExecErrorKind::Overflow,
+            "integer cast overflow",
+        ));
+    }
+    let truncated = value as i128;
+    let fraction = value - truncated as f64;
+    let rounded = if fraction > 0.5 {
+        truncated
+            .checked_add(1)
+            .ok_or_else(|| ExecError::new(ExecErrorKind::Overflow, "integer cast overflow"))?
+    } else if fraction < -0.5 {
+        truncated
+            .checked_sub(1)
+            .ok_or_else(|| ExecError::new(ExecErrorKind::Overflow, "integer cast overflow"))?
+    } else if fraction == 0.5 {
+        if truncated % 2 == 0 {
+            truncated
+        } else {
+            truncated
+                .checked_add(1)
+                .ok_or_else(|| ExecError::new(ExecErrorKind::Overflow, "integer cast overflow"))?
+        }
+    } else if fraction == -0.5 {
+        if truncated % 2 == 0 {
+            truncated
+        } else {
+            truncated
+                .checked_sub(1)
+                .ok_or_else(|| ExecError::new(ExecErrorKind::Overflow, "integer cast overflow"))?
+        }
+    } else {
+        truncated
+    };
+    match target {
+        Type::Int32 => i32::try_from(rounded)
+            .map(Value::Int32)
+            .map_err(integer_overflow),
+        Type::Int64 => i64::try_from(rounded)
+            .map(Value::Int64)
+            .map_err(integer_overflow),
+        Type::Int128 => Ok(Value::Int128(rounded)),
+        _ => Err(ExecError::new(
+            ExecErrorKind::Type,
+            format!("unsupported float to integer cast: to={target}"),
+        )),
+    }
+}
+
+/// 真偽値の文字列を変換する。
+fn parse_boolean_text(text: &str) -> Result<Value, ExecError> {
+    let normalized = text.trim().to_ascii_lowercase();
+    match normalized.as_str() {
+        "true" | "t" | "1" => Ok(Value::Boolean(true)),
+        "false" | "f" | "0" => Ok(Value::Boolean(false)),
+        _ => Err(invalid_text("boolean", text)),
+    }
+}
+
+/// 文字列からの変換のエラーを作る。
+fn invalid_text(expected: &str, text: &str) -> ExecError {
+    ExecError::new(
+        ExecErrorKind::Type,
+        format!("invalid {expected} text: value={text}"),
+    )
 }
 
 /// 整数を DECIMAL に変換する。

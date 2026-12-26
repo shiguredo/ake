@@ -376,6 +376,15 @@ fn stats_file(path: &str, statistics: FileStatistics) -> DataFile {
 
 /// 統計情報から枝刈りした後に残るデータファイルを返す。
 fn pending_files(sql: &str, data_files: Vec<DataFile>) -> Vec<String> {
+    pending_files_with_deletes(sql, data_files, Vec::new())
+}
+
+/// 削除ファイルも渡して、スキャナが読む対象のファイルを返す。
+fn pending_files_with_deletes(
+    sql: &str,
+    data_files: Vec<DataFile>,
+    delete_files: Vec<DeleteFile>,
+) -> Vec<String> {
     let schema = schema();
     let statement = parse(sql).expect("解析できる");
     let plan = bind(&schema.table_schema(), &statement).expect("束縛できる");
@@ -383,7 +392,7 @@ fn pending_files(sql: &str, data_files: Vec<DataFile>) -> Vec<String> {
         &schema,
         &plan,
         data_files,
-        Vec::new(),
+        delete_files,
         ScanLimits::default(),
     )
     .expect("スキャナを作れる")
@@ -466,6 +475,84 @@ fn prunes_files_by_statistics() {
 
     let sql = "SELECT id FROM events WHERE id > 100";
     assert!(pending_files(sql, files()).is_empty(), "どちらも一致しない");
+}
+
+#[test]
+fn limits_files_by_row_limit() {
+    // LIMIT が伝わると、必要な行数を満たすファイルまでしか読まない
+    let files = vec![
+        data_file("data/0.parquet", 3),
+        data_file("data/1.parquet", 3),
+    ];
+    assert_eq!(
+        pending_files("SELECT id FROM events LIMIT 1", files.clone()),
+        vec![String::from("data/0.parquet")],
+        "1 行なら最初のファイルだけ"
+    );
+    assert_eq!(
+        pending_files("SELECT id FROM events LIMIT 4", files.clone()),
+        vec![
+            String::from("data/0.parquet"),
+            String::from("data/1.parquet"),
+        ],
+        "4 行なら 2 つ目のファイルまで"
+    );
+    assert_eq!(
+        pending_files("SELECT id FROM events LIMIT 3 OFFSET 1", files.clone()),
+        vec![
+            String::from("data/0.parquet"),
+            String::from("data/1.parquet"),
+        ],
+        "OFFSET を含めた行数が必要"
+    );
+    assert_eq!(
+        pending_files("SELECT id FROM events LIMIT 0", files.clone()),
+        Vec::<String>::new(),
+        "0 行ならファイルを読まない"
+    );
+    assert_eq!(
+        pending_files("SELECT id FROM events WHERE id > 0 LIMIT 1", files.clone()),
+        vec![
+            String::from("data/0.parquet"),
+            String::from("data/1.parquet"),
+        ],
+        "フィルタがあると押し下げない"
+    );
+    assert_eq!(
+        pending_files("SELECT id FROM events ORDER BY id LIMIT 1", files.clone()),
+        vec![
+            String::from("data/0.parquet"),
+            String::from("data/1.parquet"),
+        ],
+        "並び替えがあると押し下げない"
+    );
+    assert_eq!(
+        pending_files("SELECT DISTINCT id FROM events LIMIT 1", files.clone()),
+        vec![
+            String::from("data/0.parquet"),
+            String::from("data/1.parquet"),
+        ],
+        "重複の除去があると押し下げない"
+    );
+}
+
+#[test]
+fn row_limit_keeps_files_when_deletion_vectors_remove_rows() {
+    // 削除ベクターで行が減る可能性があるため、下限で足りない場合は次のファイルも読む
+    let files = vec![
+        data_file("data/0.parquet", 3),
+        data_file("data/1.parquet", 3),
+    ];
+    let (_bytes, delete_file) =
+        puffin_with_deletions("data/0.parquet", "delete/0.puffin", &[0, 1, 2]);
+    assert_eq!(
+        pending_files_with_deletes("SELECT id FROM events LIMIT 1", files, vec![delete_file]),
+        vec![
+            String::from("data/0.parquet"),
+            String::from("data/1.parquet"),
+        ],
+        "削除で減る可能性があるため次のファイルも読む"
+    );
 }
 
 #[test]

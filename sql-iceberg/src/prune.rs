@@ -155,7 +155,11 @@ fn may_match(
         BoundExpr::Subquery { .. } | BoundExpr::InSubquery { .. } | BoundExpr::Exists { .. } => {
             true
         }
-        BoundExpr::Window { .. } => true,
+        BoundExpr::Window { .. }
+        | BoundExpr::Case { .. }
+        | BoundExpr::Coalesce { .. }
+        | BoundExpr::Like { .. }
+        | BoundExpr::OuterColumn { .. } => true,
     }
 }
 

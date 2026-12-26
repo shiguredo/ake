@@ -14,13 +14,14 @@ use crate::aggregate::AggregateFunction;
 use crate::ast::{
     AggregateArgument, Alias, Cte, Expr, Ident, Join, JoinKind, OrderByExpr, SelectExpr,
     SelectItem, SelectStatement, SetOperation, SetOperationKind, Statement, TableFactor, TableRef,
-    WindowFunction,
+    WindowFrame, WindowFrameBound, WindowFrameUnits, WindowFunction,
 };
 use crate::keyword_lists::KeywordInfo;
 use crate::lexer::{self, LexError, LexErrorKind, Token, TokenKind};
 use crate::literal::Literal;
 use crate::operator::{BinaryOp, UnaryOp};
 use crate::span::Span;
+use crate::types::Type;
 
 /// 入力の最大バイト数。
 const MAX_INPUT_BYTES: usize = 1024 * 1024;
@@ -146,6 +147,16 @@ struct Checkpoint {
     pos: usize,
     /// 最後に読んだトークンの終了位置。
     last_end: usize,
+}
+
+/// OVER の中の指定。
+struct WindowSpec {
+    /// PARTITION BY の式。
+    partition_by: Vec<Expr>,
+    /// ORDER BY の並び。
+    order_by: Vec<OrderByExpr>,
+    /// フレームの指定。
+    frame: Option<WindowFrame>,
 }
 
 /// 構文解析の状態。
@@ -1443,11 +1454,37 @@ impl<'src> Parser<'src> {
                 self.restore(checkpoint);
             }
         }
-        if self.at_any_keyword(&["LIKE", "ILIKE", "GLOB", "SIMILAR", "REGEXP", "RLIKE"]) {
+        loop {
+            let (negated, not_span) = if self.at_keyword("LIKE") || self.at_keyword("ILIKE") {
+                (false, None)
+            } else if self.at_keyword("NOT") && self.next_keyword_is_any(&["LIKE", "ILIKE"]) {
+                (true, self.advance().map(|token| token.span))
+            } else {
+                break;
+            };
+            let case_insensitive = self.at_keyword("ILIKE");
+            self.advance();
+            let pattern = self.parse_additive()?;
+            if self.at_keyword("ESCAPE") {
+                return self.unsupported_current("LIKE ESCAPE");
+            }
+            let start = not_span
+                .map(|span| span.start())
+                .unwrap_or(expr.span().start());
+            let span = Span::new(start, pattern.span().end());
+            expr = Expr::Like {
+                expr: Box::new(expr),
+                pattern: Box::new(pattern),
+                negated,
+                case_insensitive,
+                span,
+            };
+        }
+        if self.at_any_keyword(&["GLOB", "SIMILAR", "REGEXP", "RLIKE"]) {
             return self.unsupported_current("pattern matching");
         }
         if self.at_keyword("NOT")
-            && self.next_keyword_is_any(&["LIKE", "ILIKE", "GLOB", "SIMILAR", "REGEXP", "RLIKE"])
+            && self.next_keyword_is_any(&["GLOB", "SIMILAR", "REGEXP", "RLIKE"])
         {
             return self.unsupported_current("pattern matching");
         }
@@ -1708,10 +1745,10 @@ impl<'src> Parser<'src> {
                     return self.parse_exists();
                 }
                 if text.eq_ignore_ascii_case("CASE") {
-                    return self.unsupported(token.span, "CASE expression");
+                    return self.parse_case();
                 }
                 if text.eq_ignore_ascii_case("CAST") {
-                    return self.unsupported(token.span, "CAST expression");
+                    return self.parse_cast();
                 }
                 if text.eq_ignore_ascii_case("DEFAULT") {
                     return self.unsupported(token.span, "DEFAULT expression");
@@ -1795,9 +1832,104 @@ impl<'src> Parser<'src> {
         })
     }
 
+    /// CAST の式を解析する。
+    fn parse_cast(&mut self) -> Result<Expr, ParseError> {
+        let start = self.expect_keyword("CAST")?;
+        self.expect_kind(TokenKind::LParen, "(")?;
+        let expr = self.parse_expr()?;
+        self.expect_keyword("AS")?;
+        let data_type = self.parse_cast_type()?;
+        let end = self.expect_kind(TokenKind::RParen, ")")?;
+        Ok(Expr::Cast {
+            expr: Box::new(expr),
+            data_type,
+            span: Span::new(start.start(), end.end()),
+        })
+    }
+
+    /// CASE の式を解析する。
+    fn parse_case(&mut self) -> Result<Expr, ParseError> {
+        let start = self.expect_keyword("CASE")?;
+        let operand = if self.at_keyword("WHEN") {
+            None
+        } else {
+            Some(Box::new(self.parse_expr()?))
+        };
+        let mut branches = Vec::new();
+        while self.at_keyword("WHEN") {
+            self.advance();
+            let condition = self.parse_expr()?;
+            self.expect_keyword("THEN")?;
+            let result = self.parse_expr()?;
+            branches.push((condition, result));
+        }
+        if branches.is_empty() {
+            return self.syntax(self.current_span(), "CASE requires at least one WHEN");
+        }
+        let else_expr = if self.at_keyword("ELSE") {
+            self.advance();
+            Some(Box::new(self.parse_expr()?))
+        } else {
+            None
+        };
+        let end = self.expect_keyword("END")?;
+        Ok(Expr::Case {
+            operand,
+            branches,
+            else_expr,
+            span: Span::new(start.start(), end.end()),
+        })
+    }
+
+    /// CAST の変換先の型を解析する。
+    fn parse_cast_type(&mut self) -> Result<Type, ParseError> {
+        let name = self.parse_ident_with(allow_any_keyword)?;
+        let data_type = if name.value.eq_ignore_ascii_case("BOOLEAN")
+            || name.value.eq_ignore_ascii_case("BOOL")
+        {
+            Type::Boolean
+        } else if name.value.eq_ignore_ascii_case("INT")
+            || name.value.eq_ignore_ascii_case("INTEGER")
+            || name.value.eq_ignore_ascii_case("INT32")
+        {
+            Type::Int32
+        } else if name.value.eq_ignore_ascii_case("BIGINT")
+            || name.value.eq_ignore_ascii_case("INT64")
+        {
+            Type::Int64
+        } else if name.value.eq_ignore_ascii_case("HUGEINT")
+            || name.value.eq_ignore_ascii_case("INT128")
+        {
+            Type::Int128
+        } else if name.value.eq_ignore_ascii_case("FLOAT")
+            || name.value.eq_ignore_ascii_case("REAL")
+            || name.value.eq_ignore_ascii_case("FLOAT32")
+        {
+            Type::Float32
+        } else if name.value.eq_ignore_ascii_case("DOUBLE")
+            || name.value.eq_ignore_ascii_case("FLOAT64")
+        {
+            Type::Float64
+        } else if name.value.eq_ignore_ascii_case("VARCHAR")
+            || name.value.eq_ignore_ascii_case("TEXT")
+            || name.value.eq_ignore_ascii_case("STRING")
+        {
+            Type::Varchar
+        } else {
+            return self.unsupported(name.span, format!("cast type: {}", name.value));
+        };
+        if self.at_kind(TokenKind::LParen) {
+            return self.unsupported(self.current_span(), "parameterized cast type");
+        }
+        Ok(data_type)
+    }
+
     /// 関数呼び出しを解析する。
     fn parse_function_call(&mut self) -> Result<Expr, ParseError> {
         let name = self.parse_ident_with(allow_any_keyword)?;
+        if name.value.eq_ignore_ascii_case("COALESCE") {
+            return self.parse_coalesce(name);
+        }
         let aggregate = AggregateFunction::from_name(&name.value);
         let window = WindowFunction::from_name(&name.value);
         if aggregate.is_none() && window.is_none() {
@@ -1806,6 +1938,7 @@ impl<'src> Parser<'src> {
         self.expect_kind(TokenKind::LParen, "(")?;
         let mut arguments = Vec::new();
         let mut star = false;
+        let mut distinct = false;
         if self.at_kind(TokenKind::Star)
             && matches!(
                 self.peek_n(1).map(|token| token.kind),
@@ -1819,9 +1952,9 @@ impl<'src> Parser<'src> {
             self.advance();
         } else {
             if self.at_keyword("DISTINCT") {
-                return self.unsupported_current("DISTINCT function argument");
-            }
-            if self.at_keyword("ALL") {
+                distinct = true;
+                self.advance();
+            } else if self.at_keyword("ALL") {
                 self.advance();
             }
             loop {
@@ -1838,7 +1971,25 @@ impl<'src> Parser<'src> {
             }
             self.expect_kind(TokenKind::RParen, ")")?;
         }
+        let mut filter = None;
+        if self.at_keyword("FILTER") {
+            if aggregate.is_none() {
+                return self.unsupported_current("FILTER on a non-aggregate function");
+            }
+            self.advance();
+            self.expect_kind(TokenKind::LParen, "(")?;
+            self.expect_keyword("WHERE")?;
+            let expr = self.parse_expr()?;
+            self.expect_kind(TokenKind::RParen, ")")?;
+            filter = Some(Box::new(expr));
+        }
         if self.at_keyword("OVER") {
+            if distinct {
+                return self.unsupported_current("DISTINCT window function");
+            }
+            if filter.is_some() {
+                return self.unsupported_current("window FILTER");
+            }
             let function = match (window, aggregate) {
                 (Some(function), _) => function,
                 (None, Some(function)) => WindowFunction::Aggregate(function),
@@ -1857,13 +2008,18 @@ impl<'src> Parser<'src> {
             };
             self.validate_window_arguments(function, arguments.len(), star, name.span)?;
             self.advance();
-            let (partition_by, order_by) = self.parse_window_spec()?;
+            let WindowSpec {
+                partition_by,
+                order_by,
+                frame,
+            } = self.parse_window_spec()?;
             let span = Span::new(name.span.start(), self.last_end);
             return Ok(Expr::Window {
                 function,
                 arguments,
                 partition_by,
                 order_by,
+                frame,
                 span,
             });
         }
@@ -1891,7 +2047,7 @@ impl<'src> Parser<'src> {
             }
             AggregateArgument::Expr(Box::new(arguments.remove(0)))
         };
-        if self.at_any_keyword(&["FILTER", "WITHIN"]) {
+        if self.at_keyword("WITHIN") {
             return self.unsupported_current("aggregate modifier");
         }
         if self.at_word("EXPORT_STATE") {
@@ -1902,7 +2058,38 @@ impl<'src> Parser<'src> {
             name,
             function,
             argument,
+            distinct,
+            filter,
             span,
+        })
+    }
+
+    /// COALESCE の式を解析する。
+    fn parse_coalesce(&mut self, name: Ident) -> Result<Expr, ParseError> {
+        self.expect_kind(TokenKind::LParen, "(")?;
+        if self.at_kind(TokenKind::RParen) {
+            return self.syntax(
+                self.current_span(),
+                "COALESCE requires at least one argument",
+            );
+        }
+        if self.at_keyword("DISTINCT") || self.at_keyword("ALL") {
+            return self.unsupported_current("COALESCE modifier");
+        }
+        let mut arguments = Vec::new();
+        loop {
+            arguments.push(self.parse_expr()?);
+            if self.eat_kind(TokenKind::Comma).is_none() {
+                break;
+            }
+            if self.at_kind(TokenKind::RParen) {
+                return self.syntax(self.current_span(), "expected expression after comma");
+            }
+        }
+        let end = self.expect_kind(TokenKind::RParen, ")")?;
+        Ok(Expr::Coalesce {
+            arguments,
+            span: Span::new(name.span.start(), end.end()),
         })
     }
 
@@ -1934,8 +2121,8 @@ impl<'src> Parser<'src> {
         }
     }
 
-    /// OVER の PARTITION BY と ORDER BY を解析する。
-    fn parse_window_spec(&mut self) -> Result<(Vec<Expr>, Vec<OrderByExpr>), ParseError> {
+    /// OVER の PARTITION BY と ORDER BY とフレームを解析する。
+    fn parse_window_spec(&mut self) -> Result<WindowSpec, ParseError> {
         if !self.at_kind(TokenKind::LParen) {
             return self.unsupported_current("named window");
         }
@@ -1957,14 +2144,100 @@ impl<'src> Parser<'src> {
             self.expect_keyword("BY")?;
             order_by = self.parse_order_by_list()?;
         }
-        if self.at_any_keyword(&["ROWS", "RANGE", "GROUPS"]) {
-            return self.unsupported_current("window frame");
-        }
+        let frame = if self.at_any_keyword(&["ROWS", "RANGE", "GROUPS"]) {
+            Some(self.parse_window_frame()?)
+        } else {
+            None
+        };
         if self.at_keyword("EXCLUDE") {
             return self.unsupported_current("window frame exclusion");
         }
         self.expect_kind(TokenKind::RParen, ")")?;
-        Ok((partition_by, order_by))
+        Ok(WindowSpec {
+            partition_by,
+            order_by,
+            frame,
+        })
+    }
+
+    /// ウィンドウのフレームを解析する。
+    fn parse_window_frame(&mut self) -> Result<WindowFrame, ParseError> {
+        let units = if self.at_keyword("ROWS") {
+            WindowFrameUnits::Rows
+        } else if self.at_keyword("RANGE") {
+            WindowFrameUnits::Range
+        } else {
+            WindowFrameUnits::Groups
+        };
+        self.advance();
+        let (start, end) = if self.at_keyword("BETWEEN") {
+            self.advance();
+            let start = self.parse_window_frame_bound()?;
+            self.expect_keyword("AND")?;
+            let end = self.parse_window_frame_bound()?;
+            (start, end)
+        } else {
+            (
+                self.parse_window_frame_bound()?,
+                WindowFrameBound::CurrentRow,
+            )
+        };
+        validate_window_frame_bounds(start, end, self.current_span())?;
+        Ok(WindowFrame { units, start, end })
+    }
+
+    /// ウィンドウのフレームの端を解析する。
+    fn parse_window_frame_bound(&mut self) -> Result<WindowFrameBound, ParseError> {
+        if self.at_keyword("UNBOUNDED") {
+            self.advance();
+            if self.eat_keyword("PRECEDING").is_some() {
+                return Ok(WindowFrameBound::UnboundedPreceding);
+            }
+            if self.eat_keyword("FOLLOWING").is_some() {
+                return Ok(WindowFrameBound::UnboundedFollowing);
+            }
+            return self.syntax(
+                self.current_span(),
+                "expected PRECEDING or FOLLOWING after UNBOUNDED",
+            );
+        }
+        if self.at_keyword("CURRENT") {
+            self.advance();
+            self.expect_keyword("ROW")?;
+            return Ok(WindowFrameBound::CurrentRow);
+        }
+        let Some(token) = self.current() else {
+            return self.syntax(self.current_span(), "expected window frame bound");
+        };
+        if token.kind != TokenKind::Integer {
+            return self.syntax(
+                token.span,
+                "window frame bound must be an integer, UNBOUNDED, or CURRENT ROW",
+            );
+        }
+        let span = token.span;
+        let literal = self.parse_number_literal_span(span)?;
+        let Literal::Integer { value, .. } = literal else {
+            return self.syntax(span, "window frame offset must be an integer");
+        };
+        self.advance();
+        let offset = u64::try_from(value).map_err(|_| {
+            ParseError::new(
+                ParseErrorKind::Syntax,
+                span,
+                "window frame offset must be a non-negative integer".to_string(),
+            )
+        })?;
+        if self.eat_keyword("PRECEDING").is_some() {
+            Ok(WindowFrameBound::Preceding(offset))
+        } else if self.eat_keyword("FOLLOWING").is_some() {
+            Ok(WindowFrameBound::Following(offset))
+        } else {
+            self.syntax(
+                self.current_span(),
+                "expected PRECEDING or FOLLOWING after window frame offset",
+            )
+        }
     }
 
     /// カラム参照を解析する。
@@ -1997,6 +2270,50 @@ impl<'src> Parser<'src> {
             })
         }
     }
+}
+
+/// ウィンドウのフレームの始まりと終わりが正しい順序かどうかを確かめる。
+fn validate_window_frame_bounds(
+    start: WindowFrameBound,
+    end: WindowFrameBound,
+    span: Span,
+) -> Result<(), ParseError> {
+    let invalid = || {
+        ParseError::new(
+            ParseErrorKind::Syntax,
+            span,
+            "invalid window frame bounds".to_string(),
+        )
+    };
+    if matches!(start, WindowFrameBound::UnboundedFollowing)
+        || matches!(end, WindowFrameBound::UnboundedPreceding)
+    {
+        return Err(invalid());
+    }
+    let rank = |bound: WindowFrameBound| match bound {
+        WindowFrameBound::UnboundedPreceding => 0,
+        WindowFrameBound::Preceding(_) => 1,
+        WindowFrameBound::CurrentRow => 2,
+        WindowFrameBound::Following(_) => 3,
+        WindowFrameBound::UnboundedFollowing => 4,
+    };
+    let start_rank = rank(start);
+    let end_rank = rank(end);
+    if start_rank > end_rank {
+        return Err(invalid());
+    }
+    if start_rank == end_rank {
+        match (start, end) {
+            (WindowFrameBound::Preceding(a), WindowFrameBound::Preceding(b)) if a < b => {
+                return Err(invalid());
+            }
+            (WindowFrameBound::Following(a), WindowFrameBound::Following(b)) if a > b => {
+                return Err(invalid());
+            }
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 /// 数値リテラルの種類かどうかを返す。
@@ -2073,9 +2390,13 @@ fn allow_any_keyword(_info: KeywordInfo) -> bool {
 mod tests {
     use super::{ParseErrorKind, parse};
     use crate::aggregate::AggregateFunction;
-    use crate::ast::{Expr, JoinKind, SelectExpr, SetOperationKind, Statement, WindowFunction};
+    use crate::ast::{
+        Expr, JoinKind, SelectExpr, SetOperationKind, Statement, WindowFrameBound,
+        WindowFrameUnits, WindowFunction,
+    };
     use crate::literal::Literal;
     use crate::operator::{BinaryOp, UnaryOp};
+    use crate::types::Type;
 
     fn select(source: &str) -> crate::ast::SelectStatement {
         match parse(source).expect("解析できる") {
@@ -2719,7 +3040,6 @@ mod tests {
         for source in [
             "SELECT row_number() FROM t",
             "SELECT sum(a) OVER w FROM t",
-            "SELECT sum(a) OVER (ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) FROM t",
             "SELECT sum(DISTINCT a) OVER () FROM t",
         ] {
             assert_eq!(
@@ -2743,19 +3063,102 @@ mod tests {
     }
 
     #[test]
+    fn parses_window_frames() {
+        // ROWS の BETWEEN を解析する
+        let statement = select(
+            "SELECT sum(value) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING) AS s FROM events",
+        );
+        let SelectExpr::Expr(Expr::Window { frame, .. }) = &statement.select_list[0].expr else {
+            panic!("ウィンドウ関数である");
+        };
+        let frame = frame.expect("フレームがある");
+        assert_eq!(frame.units, WindowFrameUnits::Rows, "ROWS");
+        assert_eq!(
+            frame.start,
+            WindowFrameBound::Preceding(1),
+            "始まりは 1 PRECEDING"
+        );
+        assert_eq!(
+            frame.end,
+            WindowFrameBound::Following(1),
+            "終わりは 1 FOLLOWING"
+        );
+
+        // RANGE の UNBOUNDED と CURRENT ROW を解析する
+        let statement = select(
+            "SELECT sum(value) OVER (ORDER BY id RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS s FROM events",
+        );
+        let SelectExpr::Expr(Expr::Window { frame, .. }) = &statement.select_list[0].expr else {
+            panic!("ウィンドウ関数である");
+        };
+        let frame = frame.expect("フレームがある");
+        assert_eq!(frame.units, WindowFrameUnits::Range, "RANGE");
+        assert_eq!(
+            frame.start,
+            WindowFrameBound::UnboundedPreceding,
+            "始まりは UNBOUNDED PRECEDING"
+        );
+        assert_eq!(
+            frame.end,
+            WindowFrameBound::CurrentRow,
+            "終わりは CURRENT ROW"
+        );
+
+        // GROUPS の単一の境界は、終わりが CURRENT ROW になる
+        let statement =
+            select("SELECT sum(value) OVER (ORDER BY id GROUPS 2 PRECEDING) AS s FROM events");
+        let SelectExpr::Expr(Expr::Window { frame, .. }) = &statement.select_list[0].expr else {
+            panic!("ウィンドウ関数である");
+        };
+        let frame = frame.expect("フレームがある");
+        assert_eq!(frame.units, WindowFrameUnits::Groups, "GROUPS");
+        assert_eq!(
+            frame.start,
+            WindowFrameBound::Preceding(2),
+            "始まりは 2 PRECEDING"
+        );
+        assert_eq!(
+            frame.end,
+            WindowFrameBound::CurrentRow,
+            "終わりは CURRENT ROW"
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_window_frames() {
+        // 始まりと終わりの順序が不正なフレームを拒否する
+        for source in [
+            "SELECT sum(a) OVER (ORDER BY a ROWS BETWEEN 1 FOLLOWING AND 1 PRECEDING) FROM t",
+            "SELECT sum(a) OVER (ORDER BY a ROWS BETWEEN 2 FOLLOWING AND 1 FOLLOWING) FROM t",
+            "SELECT sum(a) OVER (ORDER BY a ROWS BETWEEN 1 PRECEDING AND 2 PRECEDING) FROM t",
+            "SELECT sum(a) OVER (ORDER BY a ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED PRECEDING) FROM t",
+            "SELECT sum(a) OVER (ORDER BY a ROWS 1 FOLLOWING) FROM t",
+        ] {
+            assert_eq!(
+                error_kind(source),
+                ParseErrorKind::Syntax,
+                "不正なウィンドウフレームを拒否する: {source}"
+            );
+        }
+        // EXCLUDE は未対応である
+        assert_eq!(
+            error_kind(
+                "SELECT sum(a) OVER (ORDER BY a ROWS BETWEEN 1 PRECEDING AND CURRENT ROW EXCLUDE CURRENT ROW) FROM t"
+            ),
+            ParseErrorKind::Unsupported,
+            "ウィンドウフレームの EXCLUDE を拒否する"
+        );
+    }
+
+    #[test]
     fn rejects_unsupported_expressions() {
         // 未対応の式を拒否する
         for source in [
-            "SELECT a FROM t WHERE a LIKE 'x'",
-            "SELECT a FROM t WHERE a ILIKE 'x'",
             "SELECT a FROM t WHERE a GLOB 'x'",
             "SELECT a FROM t WHERE a SIMILAR TO 'x'",
             "SELECT a FROM t WHERE a IS TRUE",
             "SELECT a FROM t WHERE a IS DISTINCT FROM b",
             "SELECT a FROM t WHERE a ISNULL",
-            "SELECT a FROM t WHERE a = CAST(b AS INT)",
-            "SELECT a FROM t WHERE a = COALESCE(b, c)",
-            "SELECT a FROM t WHERE a = CASE WHEN b THEN c END",
             "SELECT a FROM t WHERE a = b.c.d",
             "SELECT a FROM t WHERE a = b.c()",
             "SELECT a FROM t WHERE a = (1, 2)",
@@ -2780,18 +3183,200 @@ mod tests {
     }
 
     #[test]
+    fn parses_case_coalesce_cast_and_like() {
+        // 検索 CASE を解析する
+        let statement = select("SELECT CASE WHEN a > 1 THEN 'x' ELSE 'y' END FROM t");
+        let SelectExpr::Expr(Expr::Case {
+            operand,
+            branches,
+            else_expr,
+            ..
+        }) = &statement.select_list[0].expr
+        else {
+            panic!("検索 CASE ではない");
+        };
+        assert!(operand.is_none(), "検索 CASE には対象がない");
+        assert_eq!(branches.len(), 1, "WHEN が 1 つ");
+        assert!(else_expr.is_some(), "ELSE がある");
+
+        // 単純 CASE を解析する
+        let statement = select("SELECT CASE a WHEN 1 THEN 'x' END FROM t");
+        let SelectExpr::Expr(Expr::Case {
+            operand,
+            branches,
+            else_expr,
+            ..
+        }) = &statement.select_list[0].expr
+        else {
+            panic!("単純 CASE ではない");
+        };
+        assert!(operand.is_some(), "単純 CASE には対象がある");
+        assert_eq!(branches.len(), 1, "WHEN が 1 つ");
+        assert!(else_expr.is_none(), "ELSE がない");
+
+        // COALESCE を解析する
+        let statement = select("SELECT COALESCE(a, b, 0) FROM t");
+        let SelectExpr::Expr(Expr::Coalesce { arguments, .. }) = &statement.select_list[0].expr
+        else {
+            panic!("COALESCE ではない");
+        };
+        assert_eq!(arguments.len(), 3, "COALESCE の引数");
+
+        // CAST の変換先を解析する
+        for (source, expected) in [
+            ("SELECT CAST(a AS BOOLEAN) FROM t", Type::Boolean),
+            ("SELECT CAST(a AS INTEGER) FROM t", Type::Int32),
+            ("SELECT CAST(a AS BIGINT) FROM t", Type::Int64),
+            ("SELECT CAST(a AS HUGEINT) FROM t", Type::Int128),
+            ("SELECT CAST(a AS FLOAT) FROM t", Type::Float32),
+            ("SELECT CAST(a AS DOUBLE) FROM t", Type::Float64),
+            ("SELECT CAST(a AS VARCHAR) FROM t", Type::Varchar),
+        ] {
+            let statement = select(source);
+            let SelectExpr::Expr(Expr::Cast { data_type, .. }) = &statement.select_list[0].expr
+            else {
+                panic!("CAST ではない: {source}");
+            };
+            assert_eq!(*data_type, expected, "CAST の変換先: {source}");
+        }
+
+        // LIKE と NOT ILIKE を解析する
+        let statement = select("SELECT a FROM t WHERE a LIKE 'x%'");
+        assert!(
+            matches!(
+                statement.where_clause,
+                Some(Expr::Like {
+                    negated: false,
+                    case_insensitive: false,
+                    ..
+                })
+            ),
+            "LIKE"
+        );
+        let statement = select("SELECT a FROM t WHERE a NOT ILIKE 'x_'");
+        assert!(
+            matches!(
+                statement.where_clause,
+                Some(Expr::Like {
+                    negated: true,
+                    case_insensitive: true,
+                    ..
+                })
+            ),
+            "NOT ILIKE"
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_cast_case_and_like() {
+        // Ake の型にない CAST の変換先と ESCAPE を拒否する
+        for source in [
+            "SELECT CAST(a AS TINYINT) FROM t",
+            "SELECT CAST(a AS DECIMAL(10, 2)) FROM t",
+            "SELECT CAST(a AS VARCHAR(10)) FROM t",
+            "SELECT a FROM t WHERE a LIKE 'x' ESCAPE '\\'",
+        ] {
+            assert_eq!(
+                error_kind(source),
+                ParseErrorKind::Unsupported,
+                "未対応の CAST または LIKE を拒否する: {source}"
+            );
+        }
+        // CASE と COALESCE の構文エラーを拒否する
+        for source in [
+            "SELECT CASE a END FROM t",
+            "SELECT CASE WHEN a THEN b FROM t",
+            "SELECT COALESCE() FROM t",
+            "SELECT COALESCE(a,) FROM t",
+        ] {
+            assert_eq!(
+                error_kind(source),
+                ParseErrorKind::Syntax,
+                "CASE または COALESCE の構文エラーを拒否する: {source}"
+            );
+        }
+    }
+
+    #[test]
     fn rejects_unsupported_aggregates() {
         // 未対応の集計を拒否する
         for source in [
-            "SELECT count(DISTINCT a) FROM t",
             "SELECT sum(a ORDER BY b) FROM t",
-            "SELECT sum(a) FILTER (WHERE a > 1) FROM t",
             "SELECT sum(a) WITHIN GROUP (ORDER BY b) FROM t",
         ] {
             assert_eq!(
                 error_kind(source),
                 ParseErrorKind::Unsupported,
                 "未対応の集計を拒否する: {source}"
+            );
+        }
+    }
+
+    #[test]
+    fn parses_aggregate_modifiers() {
+        // DISTINCT と FILTER を解析する
+        let statement = select("SELECT count(DISTINCT a) FROM t");
+        let SelectExpr::Expr(Expr::Aggregate {
+            distinct, filter, ..
+        }) = &statement.select_list[0].expr
+        else {
+            panic!("集計ではない");
+        };
+        assert!(*distinct, "DISTINCT がある");
+        assert!(filter.is_none(), "FILTER がない");
+
+        let statement = select("SELECT sum(a) FILTER (WHERE a > 1) FROM t");
+        let SelectExpr::Expr(Expr::Aggregate {
+            distinct, filter, ..
+        }) = &statement.select_list[0].expr
+        else {
+            panic!("集計ではない");
+        };
+        assert!(!*distinct, "DISTINCT がない");
+        assert!(filter.is_some(), "FILTER がある");
+
+        let statement = select("SELECT count(DISTINCT a) FILTER (WHERE a > 1) FROM t");
+        let SelectExpr::Expr(Expr::Aggregate {
+            distinct, filter, ..
+        }) = &statement.select_list[0].expr
+        else {
+            panic!("集計ではない");
+        };
+        assert!(*distinct, "DISTINCT がある");
+        assert!(filter.is_some(), "FILTER がある");
+
+        let statement = select("SELECT count(*) FILTER (WHERE a > 1) FROM t");
+        let SelectExpr::Expr(Expr::Aggregate { filter, .. }) = &statement.select_list[0].expr
+        else {
+            panic!("集計ではない");
+        };
+        assert!(filter.is_some(), "count(*) に FILTER がある");
+    }
+
+    #[test]
+    fn rejects_invalid_aggregate_modifiers() {
+        // ウィンドウ関数と組み合わせた DISTINCT と FILTER は未対応である
+        for source in [
+            "SELECT count(DISTINCT a) OVER () FROM t",
+            "SELECT sum(a) FILTER (WHERE a > 1) OVER () FROM t",
+            "SELECT row_number(DISTINCT a) OVER () FROM t",
+        ] {
+            assert_eq!(
+                error_kind(source),
+                ParseErrorKind::Unsupported,
+                "未対応の集計修飾子を拒否する: {source}"
+            );
+        }
+        // 集計修飾子の構文エラーを拒否する
+        for source in [
+            "SELECT count(DISTINCT *) FROM t",
+            "SELECT sum(a) FILTER a FROM t",
+            "SELECT sum(a) FILTER (WHERE) FROM t",
+        ] {
+            assert_eq!(
+                error_kind(source),
+                ParseErrorKind::Syntax,
+                "集計修飾子の構文エラーを拒否する: {source}"
             );
         }
     }

@@ -45,6 +45,13 @@ pub enum TypeError {
         /// 変換先の型。
         to: Type,
     },
+    /// 明示変換が未対応。
+    UnsupportedExplicitCast {
+        /// 変換元の型。
+        from: Type,
+        /// 変換先の型。
+        to: Type,
+    },
 }
 
 impl fmt::Display for TypeError {
@@ -66,6 +73,9 @@ impl fmt::Display for TypeError {
             }
             Self::UnsupportedCast { from, to } => {
                 write!(f, "unsupported implicit cast: from={from}, to={to}")
+            }
+            Self::UnsupportedExplicitCast { from, to } => {
+                write!(f, "unsupported cast: from={from}, to={to}")
             }
         }
     }
@@ -108,6 +118,51 @@ pub fn implicit_cast(from: Type, to: Type) -> bool {
         (Type::Decimal { .. }, Type::Float32 | Type::Float64) => true,
         _ => false,
     }
+}
+
+/// 明示変換できるかどうかを返す。
+///
+/// `CAST` で使う。Ake の型で表せる範囲だけを許可する。`TINYINT` や `DECIMAL` など、
+/// Ake の型にない変換先は構文の段階で拒否する。
+pub fn explicit_cast(from: Type, to: Type) -> bool {
+    if from == to || from == Type::Null {
+        return true;
+    }
+    matches!(
+        (from, to),
+        (
+            Type::Boolean,
+            Type::Int32
+                | Type::Int64
+                | Type::Int128
+                | Type::Float32
+                | Type::Float64
+                | Type::Varchar,
+        ) | (
+            Type::Int32 | Type::Int64 | Type::Int128,
+            Type::Boolean
+                | Type::Int32
+                | Type::Int64
+                | Type::Int128
+                | Type::Float32
+                | Type::Float64
+                | Type::Varchar,
+        ) | (
+            Type::Float32 | Type::Float64,
+            Type::Int32 | Type::Int64 | Type::Int128 | Type::Float32 | Type::Float64,
+        ) | (
+            Type::Varchar,
+            Type::Boolean
+                | Type::Int32
+                | Type::Int64
+                | Type::Int128
+                | Type::Float32
+                | Type::Float64,
+        ) | (
+            Type::Decimal { .. },
+            Type::Int32 | Type::Int64 | Type::Int128 | Type::Float32 | Type::Float64,
+        )
+    )
 }
 
 /// 2 つの型に共通の型があれば返す。

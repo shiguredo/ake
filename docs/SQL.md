@@ -48,14 +48,16 @@ result.columns[2];
 - 複数テーブルの `SELECT`、`JOIN`、カンマ結合、自己結合
 - `INNER JOIN`、`LEFT [OUTER] JOIN`、`RIGHT [OUTER] JOIN`、`FULL [OUTER] JOIN`、`CROSS JOIN`
 - `UNION`、`UNION ALL`、`INTERSECT`、`INTERSECT ALL`、`EXCEPT`、`EXCEPT ALL`
-- `FROM` の派生テーブル、スカラーサブクエリ、`IN` / `NOT IN` / `EXISTS` / `NOT EXISTS` サブクエリ
+- `FROM` の派生テーブル、スカラーサブクエリ、`IN` / `NOT IN` / `EXISTS` / `NOT EXISTS` サブクエリ、相関サブクエリ
 - `WITH` 句による非再帰 CTE、CTE のカラム別名、先行 CTE の参照
 - ウィンドウ関数: `row_number`、`rank`、`dense_rank`、`count`、`sum`、`avg`、`min`、`max`、`lag`、`lead`、`first_value`、`last_value`
 - `OVER` の `PARTITION BY` と `ORDER BY`
+- ウィンドウのフレーム指定 (`ROWS`、`RANGE`、`GROUPS`、`PRECEDING`、`FOLLOWING`、`UNBOUNDED`、`CURRENT ROW`)
+- `GROUP BY` や集計関数とウィンドウ関数の併用
 - `*`、`table.*`、式、別名
 - `WHERE`、`GROUP BY`、`HAVING`、`ORDER BY`、`LIMIT`、`OFFSET`、`DISTINCT`
-- 集計関数: `count`、`sum`、`min`、`max`、`avg`、`mean`
-- 式: 算術演算、比較、`AND` / `OR` / `NOT`、`IS NULL` / `IS NOT NULL`、`IN`、`BETWEEN`、括弧
+- 集計関数: `count`、`sum`、`min`、`max`、`avg`、`mean`、`count(DISTINCT expr)`、`FILTER (WHERE ...)`
+- 式: 算術演算、比較、`AND` / `OR` / `NOT`、`IS NULL` / `IS NOT NULL`、`IN`、`BETWEEN`、`CASE`、`COALESCE`、`CAST`、`LIKE` / `ILIKE`、括弧
 - `ORDER BY` の `ASC` / `DESC`、`NULLS FIRST` / `NULLS LAST`
 - `LIMIT` と `OFFSET` はどちらの順でも書ける
 - `GROUP BY` と `ORDER BY` では、選択リストの別名と序数を使える
@@ -65,20 +67,19 @@ result.columns[2];
 
 ## できないこと
 
-- 相関サブクエリ
 - 再帰 CTE (`WITH RECURSIVE`)、`MATERIALIZED` / `NOT MATERIALIZED`
-- `GROUP BY` や集計関数とウィンドウ関数の併用、`WHERE` や `HAVING` など選択リスト以外でのウィンドウ関数
-- ウィンドウのフレーム指定 (`ROWS` / `RANGE` / `GROUPS`)、名前付きウィンドウ、`FILTER`、`DISTINCT`
+- `WHERE` や `HAVING` など選択リスト以外でのウィンドウ関数
+- 名前付きウィンドウ、ウィンドウ関数の `FILTER` と `DISTINCT`
 - `USING`、`NATURAL JOIN`、`ASOF JOIN`、`SEMI JOIN`、`ANTI JOIN`
 - 集合演算のオペランドを括弧で囲む構文、集合演算の `ORDER BY` の式
-- `LIKE`、`CAST`、`CASE`、集計関数とウィンドウ関数以外の関数、テーブル関数 (`iceberg_scan` を含む)
+- `COALESCE`、集計関数、ウィンドウ関数以外の関数、テーブル関数 (`iceberg_scan` を含む)
 - 書き込み (`INSERT`、`UPDATE`、`DELETE`、`CREATE`)
 - JSON テーブル、時刻型と VARIANT 型のカラム、Ake が書く形式以外の Parquet
 - 過去のスナップショットの指定。読むのは現在のスナップショットだけ
 - ストリーミング。v1 はスキャンした行をすべてメモリに載せる
 - `DECIMAL` を結果型にする式
 - `FROM` のない `SELECT`、空の選択リスト、複数の文
-- `count(DISTINCT expr)`、`FILTER`、集計関数の中の `ORDER BY`、`WITHIN GROUP`
+- 集計関数の中の `ORDER BY`、`WITHIN GROUP`
 
 ## テーブルの指定
 
@@ -134,7 +135,46 @@ ORDER BY t.id
 
 スカラーサブクエリは 1 列を返す必要がある。0 行の場合は NULL になり、2 行以上を返した場合は実行時エラーになる。`IN` と `NOT IN` のサブクエリは 1 列を返す必要があり、NULL は SQL の三値論理に従う。`EXISTS` と `NOT EXISTS` は行の有無だけを見る。
 
-サブクエリは相関させられない。内側から外側のカラムを参照するクエリは束縛エラーになる。サブクエリの内側も最適化し、必要なカラムだけを読む。サブクエリの内側の `WHERE` はファイルの枝刈りに使う。派生テーブルの外側の `WHERE` は内側へ押し下げない。
+サブクエリは外側のカラムを参照できる。外側を参照できるのは、スカラーサブクエリ、`IN` / `NOT IN`、`EXISTS` / `NOT EXISTS` の式サブクエリである。`FROM` の派生テーブルは外側を参照できない。外側のカラムを参照するサブクエリは、外側の行ごとに評価する。入れ子のサブクエリから、外側の複数の段のカラムを参照できる。
+
+`GROUP BY` や集計関数がある問い合わせでは、`WHERE`、`GROUP BY`、集計関数の引数と `FILTER` の中で相関サブクエリを使える。集計後の結果に対して評価する式、たとえば選択リストの集計関数の外側や `HAVING`、`ORDER BY` に相関サブクエリを書くことはできない。`GROUP BY` に含まれる式は集計前に評価するため、相関サブクエリを使える。
+
+サブクエリの内側も最適化し、必要なカラムだけを読む。サブクエリの内側の `WHERE` はファイルの枝刈りに使う。派生テーブルの外側の `WHERE` は内側へ押し下げない。
+
+## 式
+
+`CASE` は検索 CASE と単純 CASE を扱う。`WHEN` は上から順に評価し、最初に真になった `THEN` の値を返す。`ELSE` を省略した場合は NULL を返す。単純 CASE は対象と `WHEN` の値を `=` で比べる。結果の型は、すべての `THEN` と `ELSE` の共通型に揃える。
+
+```sql
+SELECT id,
+       CASE WHEN value IS NULL THEN 'missing'
+            WHEN value > 30 THEN 'high'
+            ELSE 'low'
+       END AS label
+FROM events
+ORDER BY id
+```
+
+`COALESCE` は引数を先頭から評価し、最初の NULL でない値を返す。すべて NULL の場合は NULL を返す。結果の型は引数の共通型に揃える。
+
+`CAST` は Ake の型の間で明示的に変換する。変換先には `BOOLEAN`、`INTEGER` (`INT`)、`BIGINT`、`HUGEINT`、`FLOAT`、`DOUBLE`、`VARCHAR` とその別名を指定できる。`TINYINT`、`SMALLINT`、`DECIMAL` と、長さを指定する型は未対応である。整数と真偽値から文字列、文字列から数値と真偽値、整数の拡大と縮小、真偽値と整数の相互変換、真偽値から浮動小数点、浮動小数点と整数の相互変換、DECIMAL から整数と浮動小数点への変換を扱う。浮動小数点から整数への変換は偶数への丸め (half-to-even) で、DECIMAL から整数への変換は 0 から遠い方へ丸める。変換できない文字列や範囲を超える値は実行時エラーになる。浮動小数点と DECIMAL から文字列への変換、バイト列の変換は未対応である。
+
+`LIKE` と `ILIKE` は `%` (任意の長さの文字列) と `_` (任意の 1 文字) を使ったパターン一致を扱う。`LIKE` は大文字小文字を区別し、`ILIKE` は区別しない。`NOT LIKE` と `NOT ILIKE` も扱う。`ESCAPE`、`GLOB`、`SIMILAR TO`、`REGEXP`、`RLIKE` は未対応である。左右の値は文字列でなければならない。パターンが NULL の場合は NULL を返す。
+
+## 集計
+
+集計関数には `DISTINCT` と `FILTER (WHERE ...)` を付けられる。`DISTINCT` は重複する値を 1 つにまとめてから集計する。NULL は重複の判定に含めず、`count` は数えない。`FILTER` は条件を満たす行だけを集計する。条件は真偽値でなければならず、`FILTER` の中に集計は書けない。
+
+```sql
+SELECT kind,
+       count(*) FILTER (WHERE value IS NOT NULL) AS n,
+       count(DISTINCT value) AS distinct_values
+FROM events
+GROUP BY kind
+ORDER BY kind
+```
+
+`DISTINCT` と `FILTER` は同じ集計に同時に付けられる。`FILTER` の条件が NULL になる行は、条件を満たさないものとして扱う。ウィンドウ関数に `DISTINCT` や `FILTER` は付けられない。集計関数の中の `ORDER BY` と `WITHIN GROUP` は未対応である。
 
 ## CTE
 
@@ -166,7 +206,22 @@ ORDER BY id
 
 `ORDER BY` を指定した場合の既定のフレームは、パーティションの先頭から現在行のピアまでである。`ORDER BY` を指定しない場合は、パーティション全体がフレームになる。`last_value` はこの既定のフレームに従うため、`ORDER BY` を指定すると現在行のピアの最後の値を返す。
 
-ウィンドウ関数は選択リストだけで使える。`WHERE`、`GROUP BY`、`HAVING`、`JOIN` の `ON`、`ORDER BY` では使えない。`GROUP BY` や集計関数と同じ SELECT では使えない。フレームの指定、名前付きウィンドウ、`FILTER`、`DISTINCT` は未対応である。
+ウィンドウ関数は選択リストだけで使える。`WHERE`、`GROUP BY`、`HAVING`、`JOIN` の `ON`、`ORDER BY` にウィンドウ関数を書くことはできない。選択リストの別名や序数で `ORDER BY` することはできる。`GROUP BY` や集計関数と同じ SELECT でも使える。その場合は集計後の結果に対してウィンドウ関数を計算し、ウィンドウの引数、`PARTITION BY`、`ORDER BY` に集計関数とグループのカラムを書ける。
+
+```sql
+SELECT kind,
+       count(*) AS n,
+       row_number() OVER (ORDER BY count(*) DESC, kind) AS rank
+FROM events
+GROUP BY kind
+ORDER BY kind
+```
+
+ウィンドウ関数に `DISTINCT` や `FILTER` は付けられない。名前付きウィンドウは未対応である。
+
+フレームは `ROWS`、`RANGE`、`GROUPS` で指定できる。`BETWEEN` で始まりと終わりを指定するか、始まりだけを指定する。始まりだけを指定した場合は、終わりが `CURRENT ROW` になる。境界には `UNBOUNDED PRECEDING`、`UNBOUNDED FOLLOWING`、`CURRENT ROW`、`n PRECEDING`、`n FOLLOWING` を指定できる。`n` は 0 以上の整数リテラルである。
+
+`ROWS` は行数、`RANGE` は `ORDER BY` の値の範囲、`GROUPS` はピアグループの数でフレームを決める。`RANGE` で `PRECEDING` や `FOLLOWING` を使う場合は、`ORDER BY` が 1 つで、その式の型が整数または浮動小数点でなければならない。`RANGE` で `UNBOUNDED` と `CURRENT ROW` だけを使う場合は、複数の `ORDER BY` を指定できる。フレームは `sum`、`avg`、`count`、`min`、`max`、`first_value`、`last_value` に影響する。`row_number`、`rank`、`dense_rank`、`lag`、`lead` はフレームに影響されない。`EXCLUDE` は未対応である。
 
 `lag` と `lead` のオフセットは 0 以上の整数リテラルで指定する。既定値は省略できる。ウィンドウ関数は `WHERE` の後、`DISTINCT` と `ORDER BY` と `LIMIT` の前に計算する。ウィンドウ関数では、必要な引数と `PARTITION BY` / `ORDER BY` のカラムだけを読み、不要なウィンドウ関数は計算しない。`WHERE` はファイルの枝刈りに使う。
 
@@ -203,7 +258,8 @@ ORDER BY id
 ## 注意
 
 - Ake の SQL は、ちょっとした確認や集計のためのものに留める。大量のデータの解析には DuckDB-Wasm を使う。v1 はスキャンした行と、JOIN、集合演算、サブクエリ、CTE、集計、ウィンドウ関数の中間結果をメモリに載せる
-- `LIMIT` はスキャンへ押し下げない。`LIMIT 1` でも対象のファイルを読み切る
+- `LIMIT` は、並び替えや集計、フィルタ、重複の除去がない経路ではスキャンへ押し下げる。これらの節がある場合は、`LIMIT` が小さくても対象のファイルを読み切る
+- 相関サブクエリは外側の行ごとに実行する。外側の行数が多いと遅くなる
 - SQL の入力は 1 MiB 以下、トークンは 100,000 個以下、式の入れ子は 128 段以下、単項演算子は 64 個以下
 - `LIMIT` と `OFFSET` には 0 以上の整数リテラルだけを指定できる
 - SQL の Wasm は別成果物で、クエリごとに専用の Worker で読み込む

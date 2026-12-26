@@ -12,6 +12,7 @@
 - `INNER JOIN` と `CROSS JOIN` で、片側だけを参照する `WHERE` の条件を結合の入力へ押し下げる
 - 等値 JOIN のハッシュテーブルを小さい側で作る
 - 行の取り出し、フィルタ、射影、`DISTINCT` での割り当てを減らす
+- 並び替えや集計、フィルタ、重複の除去がない経路で、`LIMIT` と `OFFSET` をスキャンへ押し下げる
 
 ## ブラウザでの計測
 
@@ -25,14 +26,15 @@
 
 | クエリ | 改善前 (ms) | 改善後 (ms) | 倍率 |
 | --- | ---: | ---: | ---: |
-| `join_projection` | 188.8 | 35.2 | 5.4 |
-| `join_selective` | 193.5 | 30.0 | 6.5 |
-| `join_swapped` | - | 51.0 | - |
-| `join_swapped_full` | - | 57.5 | - |
-| `union` | 154.6 | 53.4 | 2.9 |
-| `subquery_in` | 148.6 | 33.2 | 4.5 |
-| `cte` | 140.1 | 28.3 | 5.0 |
-| `window` | 65.0 | 29.3 | 2.2 |
+| `tiny` | 37.9 | 21.4 | 1.8 |
+| `join_projection` | 188.8 | 36.1 | 5.2 |
+| `join_selective` | 193.5 | 30.2 | 6.4 |
+| `join_swapped` | - | 49.4 | - |
+| `join_swapped_full` | - | 63.2 | - |
+| `union` | 154.6 | 54.6 | 2.8 |
+| `subquery_in` | 148.6 | 32.5 | 4.6 |
+| `cte` | 140.1 | 27.1 | 5.2 |
+| `window` | 65.0 | 30.1 | 2.2 |
 
 `join_swapped` は `labels JOIN events` に `labels.id < 1000` を付けたクエリ、`join_swapped_full` は条件を付けない `labels JOIN events` である。どちらもハッシュテーブルを左側の小さいテーブルで作る経路を計測するために改善後に追加したクエリであり、改善前の値はない。
 
@@ -40,16 +42,17 @@
 
 | クエリ | 改善前 (ms) | 改善後 (ms) |
 | --- | ---: | ---: |
-| `tiny` | 37.9 | 39.7 |
-| `projection_simple` | 21.3 | 21.9 |
-| `aggregate_simple` | 51.5 | 49.4 |
-| `count_star` | 26.2 | 26.1 |
+| `projection_simple` | 21.3 | 20.9 |
+| `aggregate_simple` | 51.5 | 51.1 |
+| `count_star` | 26.2 | 26.5 |
 
-`tiny` は `SELECT id FROM events LIMIT 1` である。`LIMIT` はスキャンへ押し下げていないため、このクエリは今回の改善の対象外である。`projection_simple`、`aggregate_simple`、`count_star` は、改善前から最適化が効いていた単一テーブルのクエリである。
+`tiny` は `SELECT id FROM events LIMIT 1` である。`LIMIT` をスキャンへ押し下げたことで、最初のデータファイルだけを読むようになり、約 38 ms から約 21 ms になった。`projection_simple`、`aggregate_simple`、`count_star` は、改善前から最適化が効いていた単一テーブルのクエリである。
 
 ## Rust での実行時間
 
 `sql-bench` クレートの criterion ベンチマークで、10,000 行の `events` (16 カラム、10 バッチ) と 2,000 行の `labels` (10 カラム、4 バッチ) に対して `execute_with_tables` を実行した。最適化前のプランはすべてのカラムを読み、最適化後のプランは射影、フィルタの押し下げ、build 側の選択を使う。入力の複製は計測の外側で行った。
+
+この計測は `LIMIT` の押し下げを入れる前のものである。対象のクエリに `LIMIT` は含まれないため、結果は `LIMIT` の押し下げで変わらない。
 
 | クエリ | 最適化前 (ms) | 最適化後 (ms) | 倍率 |
 | --- | ---: | ---: | ---: |
@@ -85,9 +88,28 @@
 
 `baseline` にはデータセットと入力の複製が含まれる。最適化後は入力の複製が射影したカラムだけになるため、`baseline` も小さくなる。たとえば `join_projection` では、`baseline` が約 255.6 MiB から約 179.2 MiB に減った。
 
+## 機能追加後の計測
+
+SQL の機能 (`CASE`、`COALESCE`、`CAST`、`LIKE`、集計修飾子、ウィンドウのフレーム、相関サブクエリ) を追加したあとに、同じ環境でブラウザのベンチマークを再計測した。SQL の Wasm は 953 KB から 1.07 MB に増えた。小さいクエリは Worker と Wasm の起動の影響で 1 から 2 ms 程度、JOIN や集計は数 ms 遅くなった。数 ms の変動には計測のばらつきも含まれる。Rust の実行時間はおおむね同程度で、optimizer の時間は約 0.2 から 1.2 マイクロ秒である。
+
+| クエリ | 機能追加後 (ms) |
+| --- | ---: |
+| `tiny` | 22.9 |
+| `projection_simple` | 22.6 |
+| `aggregate_simple` | 55.3 |
+| `count_star` | 28.1 |
+| `join_projection` | 40.2 |
+| `join_selective` | 32.2 |
+| `join_swapped` | 51.9 |
+| `join_swapped_full` | 61.8 |
+| `union` | 54.3 |
+| `subquery_in` | 35.0 |
+| `cte` | 28.5 |
+| `window` | 32.5 |
+
 ## 残っている性能課題
 
-- `LIMIT` をスキャンへ押し下げていない。`LIMIT 1` でも対象のファイルを読み切る
+- フィルタ、並び替え、集計、重複の除去がある `LIMIT` は押し下げない。`LIMIT` が小さくても対象のファイルを読み切る
 - バッチ単位の実行とストリーミングは未対応である。スキャンした行と、JOIN、集合演算、集計、ウィンドウ関数の中間結果をメモリに載せる
 - 外部結合、集合演算、派生テーブル、CTE の外側の `WHERE` は、結合や内側のプランへは押し下げない。一部の条件はファイルの枝刈りにだけ使う
 - 結合順の最適化は未対応である。ハッシュテーブルの build 側を小さい側にするだけである

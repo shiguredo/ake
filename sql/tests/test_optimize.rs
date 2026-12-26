@@ -541,6 +541,145 @@ fn count_star_reads_no_columns() {
 }
 
 #[test]
+fn limit_pushdowns_through_projection_and_subquery() {
+    // LIMIT は射影と派生テーブルを通り抜けて、スキャンの読み取り行数になる
+    let optimized = assert_same_as_unoptimized("SELECT id FROM events LIMIT 5");
+    assert_eq!(
+        optimized.table_row_limits.get("events"),
+        Some(&Some(5)),
+        "LIMIT がスキャンへ伝わる"
+    );
+
+    let optimized = assert_same_as_unoptimized("SELECT id FROM events LIMIT 5 OFFSET 2");
+    assert_eq!(
+        optimized.table_row_limits.get("events"),
+        Some(&Some(7)),
+        "LIMIT と OFFSET の和が上限になる"
+    );
+
+    let optimized = assert_same_as_unoptimized("SELECT id FROM events OFFSET 2");
+    assert_eq!(
+        optimized.table_row_limits.get("events"),
+        Some(&None),
+        "LIMIT がない場合は上限を付けない"
+    );
+
+    let optimized = assert_same_as_unoptimized("SELECT id FROM events LIMIT 0");
+    assert_eq!(
+        optimized.table_row_limits.get("events"),
+        Some(&Some(0)),
+        "LIMIT 0 は 0 行になる"
+    );
+
+    let optimized =
+        assert_same_as_unoptimized("SELECT id FROM (SELECT id FROM events) AS t LIMIT 5");
+    assert_eq!(
+        optimized.table_row_limits.get("events"),
+        Some(&Some(5)),
+        "派生テーブルを通り抜ける"
+    );
+
+    let optimized = assert_same_as_unoptimized(
+        "WITH recent AS (SELECT id FROM events) SELECT id FROM recent LIMIT 5",
+    );
+    assert_eq!(
+        optimized.table_row_limits.get("events"),
+        Some(&Some(5)),
+        "CTE を通り抜ける"
+    );
+}
+
+#[test]
+fn limit_pushdown_stops_at_blocking_operators() {
+    // 行数が変わる節を通り抜けない
+    for sql in [
+        "SELECT id FROM events WHERE id > 1 LIMIT 5",
+        "SELECT id FROM events ORDER BY id LIMIT 5",
+        "SELECT DISTINCT id FROM events LIMIT 5",
+    ] {
+        let optimized = assert_same_as_unoptimized(sql);
+        assert_eq!(
+            optimized.table_row_limits.get("events"),
+            Some(&None),
+            "行数を変える節では上限を付けない: {sql}"
+        );
+    }
+
+    // 同じテーブルに上限のないスキャンが 1 つでもあれば、テーブルの上限は付けない
+    let optimized = assert_same_as_unoptimized(
+        "SELECT a.id FROM (SELECT id FROM events LIMIT 5) AS a CROSS JOIN (SELECT id FROM events) AS b",
+    );
+    assert_eq!(
+        optimized.table_row_limits.get("events"),
+        Some(&None),
+        "上限のないスキャンがあればテーブルの上限は付けない"
+    );
+}
+
+#[test]
+fn correlated_subqueries_keep_outer_columns() {
+    // 相関サブクエリが参照する外側のカラムは、選択しなくてもスキャンに残る
+    let optimized = assert_same_as_unoptimized(
+        "SELECT kind FROM events WHERE EXISTS (SELECT 1 FROM labels WHERE labels.id = events.id) ORDER BY kind",
+    );
+    let scans = scan_columns_by_table(&optimized.plan);
+    let events_scans = scans.get("events").expect("events のスキャンがある");
+    assert!(
+        events_scans
+            .iter()
+            .any(|columns| columns.contains(&0) && columns.contains(&1)),
+        "外側の events のスキャンに id と kind が残る"
+    );
+
+    // IN サブクエリでも外側のカラムが残る
+    let optimized = assert_same_as_unoptimized(
+        "SELECT kind FROM events WHERE id IN (SELECT labels.id FROM labels WHERE labels.id = events.id) ORDER BY kind",
+    );
+    let scans = scan_columns_by_table(&optimized.plan);
+    let events_scans = scans.get("events").expect("events のスキャンがある");
+    assert!(
+        events_scans
+            .iter()
+            .any(|columns| columns.contains(&0) && columns.contains(&1)),
+        "IN サブクエリでも外側の id が残る"
+    );
+
+    // 入れ子の相関サブクエリでも外側のカラムが残る
+    let optimized = assert_same_as_unoptimized(
+        "SELECT kind FROM events WHERE EXISTS (SELECT 1 FROM labels WHERE labels.id = events.id AND EXISTS (SELECT 1 FROM events AS e2 WHERE e2.id = events.id)) ORDER BY kind",
+    );
+    let scans = scan_columns_by_table(&optimized.plan);
+    let events_scans = scans.get("events").expect("events のスキャンがある");
+    assert!(
+        events_scans
+            .iter()
+            .any(|columns| columns.contains(&0) && columns.contains(&1)),
+        "入れ子の相関サブクエリでも外側の id と kind が残る"
+    );
+
+    // 集計の引数の中の相関サブクエリでも外側のカラムが残る
+    let optimized = assert_same_as_unoptimized(
+        "SELECT sum((SELECT count(*) FROM labels WHERE labels.id = events.id)) AS total FROM events",
+    );
+    let scans = scan_columns_by_table(&optimized.plan);
+    let events_scans = scans.get("events").expect("events のスキャンがある");
+    assert!(
+        events_scans.iter().any(|columns| columns.contains(&0)),
+        "集計の引数の相関サブクエリでも外側の id が残る"
+    );
+
+    // ORDER BY の相関サブクエリでも外側のカラムが残る
+    assert_same_as_unoptimized(
+        "SELECT kind FROM events ORDER BY (SELECT count(*) FROM labels WHERE labels.id = events.id), kind",
+    );
+
+    // WHERE の相関サブクエリと GROUP BY を組み合わせても外側のカラムが残る
+    assert_same_as_unoptimized(
+        "SELECT kind, count(*) AS n FROM events WHERE EXISTS (SELECT 1 FROM labels WHERE labels.id = events.id) GROUP BY kind ORDER BY kind",
+    );
+}
+
+#[test]
 fn optimize_is_idempotent_for_complex_plans() {
     // 複雑なプランでも 2 回の最適化で結果が変わらない
     for sql in [

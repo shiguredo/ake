@@ -10,6 +10,7 @@ use crate::aggregate::AggregateFunction;
 use crate::literal::Literal;
 use crate::operator::{BinaryOp, UnaryOp};
 use crate::span::Span;
+use crate::types::Type;
 
 /// SQL の文。
 #[derive(Debug, Clone, PartialEq)]
@@ -132,6 +133,43 @@ impl WindowFunction {
             Self::LastValue => "last_value",
         }
     }
+}
+
+/// ウィンドウフレームの単位。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowFrameUnits {
+    /// 行数。
+    Rows,
+    /// 並び替えの値の範囲。
+    Range,
+    /// ピアグループの数。
+    Groups,
+}
+
+/// ウィンドウフレームの端。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowFrameBound {
+    /// パーティションの先頭。
+    UnboundedPreceding,
+    /// 現在行から指定した行数または値だけ前。
+    Preceding(u64),
+    /// 現在行。
+    CurrentRow,
+    /// 現在行から指定した行数または値だけ後。
+    Following(u64),
+    /// パーティションの末尾。
+    UnboundedFollowing,
+}
+
+/// ウィンドウフレーム。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WindowFrame {
+    /// フレームの単位。
+    pub units: WindowFrameUnits,
+    /// フレームの始まり。
+    pub start: WindowFrameBound,
+    /// フレームの終わり。
+    pub end: WindowFrameBound,
 }
 
 /// CTE。
@@ -359,6 +397,10 @@ pub enum Expr {
         function: AggregateFunction,
         /// 引数。
         argument: AggregateArgument,
+        /// 重複を除いて集計するかどうか。
+        distinct: bool,
+        /// 集計する行の条件。
+        filter: Option<Box<Expr>>,
         /// 式の範囲。
         span: Span,
     },
@@ -404,6 +446,48 @@ pub enum Expr {
         partition_by: Vec<Expr>,
         /// ORDER BY の並び。
         order_by: Vec<OrderByExpr>,
+        /// フレームの指定。
+        frame: Option<WindowFrame>,
+        /// 式の範囲。
+        span: Span,
+    },
+    /// 型変換。
+    Cast {
+        /// 変換する式。
+        expr: Box<Expr>,
+        /// 変換先の型。
+        data_type: Type,
+        /// 式の範囲。
+        span: Span,
+    },
+    /// CASE 式。
+    Case {
+        /// 単純 CASE の対象。検索 CASE では `None`。
+        operand: Option<Box<Expr>>,
+        /// WHEN の条件と THEN の結果の組。
+        branches: Vec<(Expr, Expr)>,
+        /// ELSE の結果。
+        else_expr: Option<Box<Expr>>,
+        /// 式の範囲。
+        span: Span,
+    },
+    /// COALESCE 式。
+    Coalesce {
+        /// 引数。
+        arguments: Vec<Expr>,
+        /// 式の範囲。
+        span: Span,
+    },
+    /// パターン一致。
+    Like {
+        /// 判定する式。
+        expr: Box<Expr>,
+        /// パターン。
+        pattern: Box<Expr>,
+        /// NOT が付いたかどうか。
+        negated: bool,
+        /// 大文字小文字を無視するかどうか。
+        case_insensitive: bool,
         /// 式の範囲。
         span: Span,
     },
@@ -425,7 +509,11 @@ impl Expr {
             | Self::Subquery { span, .. }
             | Self::InSubquery { span, .. }
             | Self::Exists { span, .. }
-            | Self::Window { span, .. } => *span,
+            | Self::Window { span, .. }
+            | Self::Cast { span, .. }
+            | Self::Case { span, .. }
+            | Self::Coalesce { span, .. }
+            | Self::Like { span, .. } => *span,
         }
     }
 }

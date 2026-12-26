@@ -14,7 +14,8 @@ use core::fmt;
 use crate::aggregate::AggregateFunction;
 use crate::ast::{
     AggregateArgument, Expr, Ident, JoinKind, OrderByExpr, SelectExpr, SelectStatement,
-    SetOperation, SetOperationKind, Statement, TableFactor, TableRef, WindowFunction,
+    SetOperation, SetOperationKind, Statement, TableFactor, TableRef, WindowFrame,
+    WindowFrameBound, WindowFrameUnits, WindowFunction,
 };
 use crate::cast::{self, TypeError};
 use crate::display::format_expr;
@@ -22,7 +23,7 @@ use crate::literal::Literal;
 use crate::operator::BinaryOp;
 use crate::plan::{
     AggregateCall, BoundExpr, JoinType, LogicalPlan, OutputColumn, QueryPlan, SetOperator, SortKey,
-    WindowCall, WindowOrder,
+    WindowCall, WindowOrder, plan_contains_outer_column,
 };
 use crate::schema::{ColumnDef, TableSchema};
 use crate::span::Span;
@@ -162,8 +163,11 @@ const ORDER_CONTEXT: BindContext = BindContext {
 };
 
 /// ウィンドウ関数の引数と PARTITION BY と ORDER BY を束縛する文脈。
+///
+/// 集計後の結果に対するウィンドウ関数を扱うため、集計を許す。ウィンドウの
+/// 中にウィンドウは書けない。
 const WINDOW_ARGUMENT_CONTEXT: BindContext = BindContext {
-    allow_aggregates: false,
+    allow_aggregates: true,
     in_aggregate: false,
     allow_windows: false,
 };
@@ -246,6 +250,56 @@ impl Scope {
     }
 }
 
+/// スコープ内のカラム解決の結果。
+enum ColumnResolution {
+    /// 見つかった位置。
+    Found(usize),
+    /// カラムが見つからない。
+    NotFound,
+    /// 修飾子に対応するテーブルまたは別名がない。
+    QualifierNotFound,
+}
+
+/// スコープの中からカラムを探す。
+fn resolve_in_scope(
+    scope: &Scope,
+    qualifier: Option<&Ident>,
+    name: &Ident,
+    span: Span,
+) -> Result<ColumnResolution, BindError> {
+    if let Some(qualifier) = qualifier
+        && !scope
+            .columns
+            .iter()
+            .any(|column| column.qualifier.eq_ignore_ascii_case(&qualifier.value))
+    {
+        return Ok(ColumnResolution::QualifierNotFound);
+    }
+    let mut found = None;
+    for (index, column) in scope.columns.iter().enumerate() {
+        if !column.name.eq_ignore_ascii_case(&name.value) {
+            continue;
+        }
+        if let Some(qualifier) = qualifier
+            && !column.qualifier.eq_ignore_ascii_case(&qualifier.value)
+        {
+            continue;
+        }
+        if found.is_some() {
+            return Err(BindError::new(
+                BindErrorKind::AmbiguousColumn,
+                span,
+                format!("column is ambiguous: {}", name.value),
+            ));
+        }
+        found = Some(index);
+    }
+    Ok(match found {
+        Some(index) => ColumnResolution::Found(index),
+        None => ColumnResolution::NotFound,
+    })
+}
+
 /// CTE の束縛結果。
 #[derive(Debug, Clone)]
 struct CteBinding {
@@ -265,6 +319,8 @@ struct Binder<'a> {
     ctes: Vec<CteBinding>,
     /// FROM で見えるカラム。
     scope: Scope,
+    /// 外側の問い合わせで見えるカラム。直近の外側から順に並ぶ。
+    outer_scopes: Vec<Scope>,
     /// 集計の一覧。
     aggregates: Vec<AggregateCall>,
     /// ウィンドウ関数の一覧。
@@ -278,6 +334,7 @@ impl<'a> Binder<'a> {
             catalog,
             ctes: Vec::new(),
             scope: Scope::default(),
+            outer_scopes: Vec::new(),
             aggregates: Vec::new(),
             windows: Vec::new(),
         }
@@ -420,13 +477,6 @@ impl<'a> Binder<'a> {
             Vec::new()
         };
         let is_aggregate = !group_by.is_empty() || !self.aggregates.is_empty();
-        if !self.windows.is_empty() && is_aggregate {
-            return Err(BindError::new(
-                BindErrorKind::Unsupported,
-                select.span,
-                "window functions with GROUP BY or aggregates are not supported",
-            ));
-        }
         if having.is_some() && !is_aggregate {
             let span = having
                 .as_ref()
@@ -437,6 +487,62 @@ impl<'a> Binder<'a> {
                 span,
                 "HAVING requires GROUP BY or an aggregate",
             ));
+        }
+        if is_aggregate {
+            let mut correlated = false;
+            for item in &select_items {
+                if group_by.iter().any(|group| group == &item.expr) {
+                    continue;
+                }
+                if expr_has_post_aggregation_correlation(&item.expr) {
+                    correlated = true;
+                    break;
+                }
+            }
+            if !correlated {
+                for call in &self.windows {
+                    if call
+                        .arguments
+                        .iter()
+                        .any(expr_has_post_aggregation_correlation)
+                        || call
+                            .partition_by
+                            .iter()
+                            .any(expr_has_post_aggregation_correlation)
+                        || call
+                            .order_by
+                            .iter()
+                            .any(|order| expr_has_post_aggregation_correlation(&order.expr))
+                    {
+                        correlated = true;
+                        break;
+                    }
+                }
+            }
+            if !correlated
+                && let Some((predicate, _)) = &having
+                && expr_has_post_aggregation_correlation(predicate)
+            {
+                correlated = true;
+            }
+            if !correlated {
+                for order in &order_by {
+                    if let OrderKey::Expression(expr) = &order.key
+                        && !group_by.iter().any(|group| group == expr)
+                        && expr_has_post_aggregation_correlation(expr)
+                    {
+                        correlated = true;
+                        break;
+                    }
+                }
+            }
+            if correlated {
+                return Err(BindError::new(
+                    BindErrorKind::Unsupported,
+                    select.span,
+                    "correlated subquery in a grouped expression is not supported",
+                ));
+            }
         }
         let limit = if apply_tail {
             select
@@ -479,16 +585,62 @@ impl<'a> Binder<'a> {
             }
         }
         if !self.windows.is_empty() {
+            let windows = if is_aggregate {
+                let mut rewritten = Vec::new();
+                for call in &self.windows {
+                    let mut arguments = Vec::new();
+                    for argument in &call.arguments {
+                        arguments.push(self.rewrite_grouped(argument, &group_by, select.span)?);
+                    }
+                    let mut partition_by = Vec::new();
+                    for expression in &call.partition_by {
+                        partition_by.push(self.rewrite_grouped(
+                            expression,
+                            &group_by,
+                            select.span,
+                        )?);
+                    }
+                    let mut order_by = Vec::new();
+                    for order in &call.order_by {
+                        order_by.push(WindowOrder {
+                            expr: self.rewrite_grouped(&order.expr, &group_by, select.span)?,
+                            descending: order.descending,
+                            nulls_first: order.nulls_first,
+                        });
+                    }
+                    rewritten.push(WindowCall {
+                        function: call.function,
+                        arguments,
+                        partition_by,
+                        order_by,
+                        frame: call.frame.clone(),
+                        data_type: call.data_type,
+                        offset: call.offset,
+                    });
+                }
+                rewritten
+            } else {
+                self.windows.clone()
+            };
             plan = LogicalPlan::Window {
                 input: Box::new(plan),
-                windows: self.windows.clone(),
+                windows,
             };
         }
-        let base_width = self.scope.columns.len();
+        let base_width = if is_aggregate {
+            group_by.len() + self.aggregates.len()
+        } else {
+            self.scope.columns.len()
+        };
         let mut project_expressions = Vec::new();
         for item in &select_items {
             let expr = if is_aggregate {
-                self.rewrite_grouped(&item.expr, &group_by, item.span)?
+                let grouped = self.rewrite_grouped(&item.expr, &group_by, item.span)?;
+                if self.windows.is_empty() {
+                    grouped
+                } else {
+                    self.rewrite_windows(&grouped, base_width, item.span)?
+                }
             } else if self.windows.is_empty() {
                 item.expr.clone()
             } else {
@@ -736,7 +888,7 @@ impl<'a> Binder<'a> {
                 self.bind_table_ref(table)
             }
             TableFactor::Subquery { select, alias, .. } => {
-                let inner = self.bind_subquery(select)?;
+                let inner = self.bind_subquery(select, false)?;
                 let QueryPlan {
                     plan,
                     output_columns,
@@ -775,9 +927,22 @@ impl<'a> Binder<'a> {
     }
 
     /// サブクエリの SELECT を、独立した binder で束縛する。
-    fn bind_subquery(&mut self, select: &'a SelectStatement) -> Result<QueryPlan, BindError> {
+    ///
+    /// `allow_outer` が true の場合は、外側の問い合わせのカラムを参照できる。
+    /// FROM の派生テーブルは外側を参照できないため false にする。
+    fn bind_subquery(
+        &mut self,
+        select: &'a SelectStatement,
+        allow_outer: bool,
+    ) -> Result<QueryPlan, BindError> {
         let mut binder = Binder::new(self.catalog);
         binder.ctes = self.ctes.clone();
+        if allow_outer {
+            let mut outer_scopes = Vec::with_capacity(self.outer_scopes.len() + 1);
+            outer_scopes.push(self.scope.clone());
+            outer_scopes.extend(self.outer_scopes.iter().cloned());
+            binder.outer_scopes = outer_scopes;
+        }
         binder.bind_select(select)
     }
 
@@ -812,6 +977,7 @@ impl<'a> Binder<'a> {
             table: schema.name.clone(),
             columns: (0..schema.columns.len()).collect(),
             predicate: None,
+            row_limit: None,
         };
         Ok((plan, Scope { columns }))
     }
@@ -927,6 +1093,13 @@ impl<'a> Binder<'a> {
                     BindErrorKind::Aggregate,
                     expr.span(),
                     "aggregate is not allowed in GROUP BY",
+                ));
+            }
+            if contains_window(&bound) {
+                return Err(BindError::new(
+                    BindErrorKind::Unsupported,
+                    expr.span(),
+                    "window function is not allowed in GROUP BY",
                 ));
             }
             if !group_by.iter().any(|existing| existing == &bound) {
@@ -1063,45 +1236,53 @@ impl<'a> Binder<'a> {
         name: &Ident,
         span: Span,
     ) -> Result<usize, BindError> {
-        if let Some(qualifier) = qualifier
-            && !self
-                .scope
-                .columns
-                .iter()
-                .any(|column| column.qualifier.eq_ignore_ascii_case(&qualifier.value))
-        {
-            return Err(BindError::new(
-                BindErrorKind::UnknownTable,
-                qualifier.span,
-                format!("unknown table or alias: {}", qualifier.value),
-            ));
-        }
-        let mut found = None;
-        for (index, column) in self.scope.columns.iter().enumerate() {
-            if !column.name.eq_ignore_ascii_case(&name.value) {
-                continue;
-            }
-            if let Some(qualifier) = qualifier
-                && !column.qualifier.eq_ignore_ascii_case(&qualifier.value)
-            {
-                continue;
-            }
-            if found.is_some() {
-                return Err(BindError::new(
-                    BindErrorKind::AmbiguousColumn,
-                    span,
-                    format!("column is ambiguous: {}", name.value),
-                ));
-            }
-            found = Some(index);
-        }
-        found.ok_or_else(|| {
-            BindError::new(
+        match resolve_in_scope(&self.scope, qualifier, name, span)? {
+            ColumnResolution::Found(index) => Ok(index),
+            ColumnResolution::NotFound => Err(BindError::new(
                 BindErrorKind::UnknownColumn,
                 name.span,
                 format!("column not found: {}", name.value),
-            )
-        })
+            )),
+            ColumnResolution::QualifierNotFound => {
+                let (span, table) = match qualifier {
+                    Some(qualifier) => (qualifier.span, qualifier.value.as_str()),
+                    None => (name.span, name.value.as_str()),
+                };
+                Err(BindError::new(
+                    BindErrorKind::UnknownTable,
+                    span,
+                    format!("unknown table or alias: {table}"),
+                ))
+            }
+        }
+    }
+
+    /// 外側のスコープからカラムを解決する。
+    fn resolve_outer_column(
+        &self,
+        qualifier: Option<&Ident>,
+        name: &Ident,
+        span: Span,
+    ) -> Result<Option<(usize, usize, Type)>, BindError> {
+        for (level, scope) in self.outer_scopes.iter().enumerate() {
+            match resolve_in_scope(scope, qualifier, name, span)? {
+                ColumnResolution::Found(index) => {
+                    let data_type = scope.columns[index].data_type;
+                    return Ok(Some((level, index, data_type)));
+                }
+                ColumnResolution::QualifierNotFound => continue,
+                ColumnResolution::NotFound => {
+                    if qualifier.is_some() {
+                        return Err(BindError::new(
+                            BindErrorKind::UnknownColumn,
+                            name.span,
+                            format!("column not found: {}", name.value),
+                        ));
+                    }
+                }
+            }
+        }
+        Ok(None)
     }
 
     /// 式を束縛する。
@@ -1111,11 +1292,26 @@ impl<'a> Binder<'a> {
                 qualifier,
                 name,
                 span,
-            } => {
-                let index = self.resolve_column(qualifier.as_ref(), name, *span)?;
-                let data_type = self.scope.columns[index].data_type;
-                Ok(BoundExpr::Column { index, data_type })
-            }
+            } => match self.resolve_column(qualifier.as_ref(), name, *span) {
+                Ok(index) => {
+                    let data_type = self.scope.columns[index].data_type;
+                    Ok(BoundExpr::Column { index, data_type })
+                }
+                Err(error)
+                    if error.kind == BindErrorKind::UnknownTable
+                        || (error.kind == BindErrorKind::UnknownColumn && qualifier.is_none()) =>
+                {
+                    match self.resolve_outer_column(qualifier.as_ref(), name, *span)? {
+                        Some((level, index, data_type)) => Ok(BoundExpr::OuterColumn {
+                            level,
+                            index,
+                            data_type,
+                        }),
+                        None => Err(error),
+                    }
+                }
+                Err(error) => Err(error),
+            },
             Expr::Literal { literal, span } => self.bind_literal(literal, *span),
             Expr::Unary { op, expr, span } => {
                 let inner = self.bind_expr(expr, context)?;
@@ -1216,6 +1412,8 @@ impl<'a> Binder<'a> {
             Expr::Aggregate {
                 function,
                 argument,
+                distinct,
+                filter,
                 span,
                 ..
             } => {
@@ -1253,16 +1451,39 @@ impl<'a> Binder<'a> {
                 let data_type = function
                     .return_type(argument_type)
                     .map_err(|error| BindError::from_type(error, *span))?;
-                let index = self.aggregate_index(*function, argument_expr.as_deref(), data_type);
+                if *distinct && argument_expr.is_none() {
+                    return Err(BindError::new(
+                        BindErrorKind::Aggregate,
+                        *span,
+                        "DISTINCT is not allowed with *",
+                    ));
+                }
+                let filter_expr = match filter {
+                    Some(filter) => {
+                        let bound = self.bind_expr(filter, AGGREGATE_ARGUMENT_CONTEXT)?;
+                        require_boolean(&bound, filter.span(), "FILTER")?;
+                        Some(bound)
+                    }
+                    None => None,
+                };
+                let index = self.aggregate_index(
+                    *function,
+                    argument_expr.as_deref(),
+                    data_type,
+                    *distinct,
+                    filter_expr.as_ref(),
+                );
                 Ok(BoundExpr::Aggregate {
                     index,
                     function: *function,
                     argument: argument_expr,
+                    distinct: *distinct,
+                    filter: filter_expr.map(Box::new),
                     data_type,
                 })
             }
             Expr::Subquery { select, span } => {
-                let plan = self.bind_subquery(select)?;
+                let plan = self.bind_subquery(select, true)?;
                 if plan.output_columns.len() != 1 {
                     return Err(BindError::new(
                         BindErrorKind::Type,
@@ -1285,7 +1506,7 @@ impl<'a> Binder<'a> {
                 span,
             } => {
                 let left = self.bind_expr(expr, context)?;
-                let inner = self.bind_subquery(select)?;
+                let inner = self.bind_subquery(select, true)?;
                 if inner.output_columns.len() != 1 {
                     return Err(BindError::new(
                         BindErrorKind::Type,
@@ -1307,7 +1528,7 @@ impl<'a> Binder<'a> {
                 })
             }
             Expr::Exists { select, span } => {
-                let plan = self.bind_subquery(select)?;
+                let plan = self.bind_subquery(select, true)?;
                 let plan = wrap_query_plan_visible(plan);
                 Ok(BoundExpr::Exists {
                     plan: Box::new(plan),
@@ -1319,6 +1540,7 @@ impl<'a> Binder<'a> {
                 arguments,
                 partition_by,
                 order_by,
+                frame,
                 span,
             } => {
                 if !context.allow_windows {
@@ -1328,7 +1550,140 @@ impl<'a> Binder<'a> {
                         "window function is not allowed here",
                     ));
                 }
-                self.bind_window(*function, arguments, partition_by, order_by, *span)
+                self.bind_window(
+                    *function,
+                    arguments,
+                    partition_by,
+                    order_by,
+                    frame.as_ref(),
+                    *span,
+                )
+            }
+            Expr::Cast {
+                expr,
+                data_type,
+                span,
+            } => {
+                let inner = self.bind_expr(expr, context)?;
+                if !cast::explicit_cast(inner.data_type(), *data_type) {
+                    return Err(BindError::from_type(
+                        cast::TypeError::UnsupportedExplicitCast {
+                            from: inner.data_type(),
+                            to: *data_type,
+                        },
+                        *span,
+                    ));
+                }
+                Ok(BoundExpr::Cast {
+                    expr: Box::new(inner),
+                    to: *data_type,
+                })
+            }
+            Expr::Case {
+                operand,
+                branches,
+                else_expr,
+                span,
+            } => {
+                let operand_span = operand.as_ref().map(|operand| operand.span());
+                let operand = match operand {
+                    Some(operand) => Some(self.bind_expr(operand, context)?),
+                    None => None,
+                };
+                let mut conditions = Vec::new();
+                let mut results = Vec::new();
+                for (condition_expr, result_expr) in branches {
+                    let condition = match &operand {
+                        Some(operand) => {
+                            let when_value = self.bind_expr(condition_expr, context)?;
+                            let condition_span = match operand_span {
+                                Some(operand_span) => {
+                                    Span::new(operand_span.start(), condition_expr.span().end())
+                                }
+                                None => condition_expr.span(),
+                            };
+                            self.bind_binary(
+                                BinaryOp::Eq,
+                                operand.clone(),
+                                when_value,
+                                condition_span,
+                            )?
+                        }
+                        None => {
+                            let condition = self.bind_expr(condition_expr, context)?;
+                            require_boolean(&condition, condition_expr.span(), "CASE WHEN")?;
+                            condition
+                        }
+                    };
+                    conditions.push(condition);
+                    results.push(self.bind_expr(result_expr, context)?);
+                }
+                let has_else = else_expr.is_some();
+                if let Some(else_expr) = else_expr {
+                    results.push(self.bind_expr(else_expr, context)?);
+                } else {
+                    results.push(BoundExpr::Literal { value: Value::Null });
+                }
+                let (mut casted, data_type) = self.cast_operands_to_common(results, *span)?;
+                let else_expr = if has_else {
+                    casted.pop().map(Box::new)
+                } else {
+                    casted.pop();
+                    None
+                };
+                Ok(BoundExpr::Case {
+                    branches: conditions.into_iter().zip(casted).collect(),
+                    else_expr,
+                    data_type,
+                })
+            }
+            Expr::Coalesce { arguments, span } => {
+                if arguments.is_empty() {
+                    return Err(BindError::new(
+                        BindErrorKind::Type,
+                        *span,
+                        "COALESCE requires at least one argument",
+                    ));
+                }
+                let mut bound = Vec::new();
+                for argument in arguments {
+                    bound.push(self.bind_expr(argument, context)?);
+                }
+                let (arguments, data_type) = self.cast_operands_to_common(bound, *span)?;
+                Ok(BoundExpr::Coalesce {
+                    arguments,
+                    data_type,
+                })
+            }
+            Expr::Like {
+                expr,
+                pattern,
+                negated,
+                case_insensitive,
+                span,
+            } => {
+                let expr = self.bind_expr(expr, context)?;
+                let pattern = self.bind_expr(pattern, context)?;
+                if !matches!(expr.data_type(), Type::Varchar | Type::Null) {
+                    return Err(BindError::new(
+                        BindErrorKind::Type,
+                        *span,
+                        format!("LIKE requires a string on the left: {}", expr.data_type()),
+                    ));
+                }
+                if !matches!(pattern.data_type(), Type::Varchar | Type::Null) {
+                    return Err(BindError::new(
+                        BindErrorKind::Type,
+                        *span,
+                        format!("LIKE requires a string pattern: {}", pattern.data_type()),
+                    ));
+                }
+                Ok(BoundExpr::Like {
+                    expr: Box::new(expr),
+                    pattern: Box::new(pattern),
+                    negated: *negated,
+                    case_insensitive: *case_insensitive,
+                })
             }
             Expr::Parenthesized { expr, .. } => self.bind_expr(expr, context),
         }
@@ -1341,6 +1696,7 @@ impl<'a> Binder<'a> {
         arguments: &'a [Expr],
         partition_by: &'a [Expr],
         order_by: &'a [OrderByExpr],
+        frame: Option<&WindowFrame>,
         span: Span,
     ) -> Result<BoundExpr, BindError> {
         let (bound_arguments, data_type, offset) = match function {
@@ -1444,11 +1800,15 @@ impl<'a> Binder<'a> {
             });
         }
         let index = self.windows.len();
+        if let Some(frame) = frame {
+            validate_window_frame(frame, &bound_order, span)?;
+        }
         self.windows.push(WindowCall {
             function,
             arguments: bound_arguments,
             partition_by: bound_partition,
             order_by: bound_order,
+            frame: frame.cloned().map(Box::new),
             data_type,
             offset,
         });
@@ -1580,11 +1940,15 @@ impl<'a> Binder<'a> {
         function: AggregateFunction,
         argument: Option<&BoundExpr>,
         data_type: Type,
+        distinct: bool,
+        filter: Option<&BoundExpr>,
     ) -> usize {
         if let Some(index) = self.aggregates.iter().position(|call| {
             call.function == function
                 && call.argument.as_ref() == argument
                 && call.data_type == data_type
+                && call.distinct == distinct
+                && call.filter.as_deref() == filter
         }) {
             return index;
         }
@@ -1592,6 +1956,8 @@ impl<'a> Binder<'a> {
         self.aggregates.push(AggregateCall {
             function,
             argument: argument.cloned(),
+            distinct,
+            filter: filter.cloned().map(Box::new),
             data_type,
         });
         index
@@ -1682,9 +2048,10 @@ impl<'a> Binder<'a> {
                     negated: *negated,
                 })
             }
-            BoundExpr::Subquery { .. } | BoundExpr::Exists { .. } | BoundExpr::Window { .. } => {
-                Ok(expr.clone())
-            }
+            BoundExpr::OuterColumn { .. }
+            | BoundExpr::Subquery { .. }
+            | BoundExpr::Exists { .. }
+            | BoundExpr::Window { .. } => Ok(expr.clone()),
             BoundExpr::InSubquery {
                 expr,
                 plan,
@@ -1695,6 +2062,54 @@ impl<'a> Binder<'a> {
                 plan: plan.clone(),
                 negated: *negated,
                 span: *span,
+            }),
+            BoundExpr::Case {
+                branches,
+                else_expr,
+                data_type,
+            } => {
+                let mut rewritten = Vec::new();
+                for (condition, result) in branches {
+                    rewritten.push((
+                        self.rewrite_grouped(condition, group_by, span)?,
+                        self.rewrite_grouped(result, group_by, span)?,
+                    ));
+                }
+                let else_expr = match else_expr {
+                    Some(else_expr) => {
+                        Some(Box::new(self.rewrite_grouped(else_expr, group_by, span)?))
+                    }
+                    None => None,
+                };
+                Ok(BoundExpr::Case {
+                    branches: rewritten,
+                    else_expr,
+                    data_type: *data_type,
+                })
+            }
+            BoundExpr::Coalesce {
+                arguments,
+                data_type,
+            } => {
+                let mut rewritten = Vec::new();
+                for argument in arguments {
+                    rewritten.push(self.rewrite_grouped(argument, group_by, span)?);
+                }
+                Ok(BoundExpr::Coalesce {
+                    arguments: rewritten,
+                    data_type: *data_type,
+                })
+            }
+            BoundExpr::Like {
+                expr,
+                pattern,
+                negated,
+                case_insensitive,
+            } => Ok(BoundExpr::Like {
+                expr: Box::new(self.rewrite_grouped(expr, group_by, span)?),
+                pattern: Box::new(self.rewrite_grouped(pattern, group_by, span)?),
+                negated: *negated,
+                case_insensitive: *case_insensitive,
             }),
         }
     }
@@ -1711,7 +2126,9 @@ impl<'a> Binder<'a> {
                 index: base + *index,
                 data_type: *data_type,
             }),
-            BoundExpr::Column { .. } | BoundExpr::Literal { .. } => Ok(expr.clone()),
+            BoundExpr::Column { .. }
+            | BoundExpr::OuterColumn { .. }
+            | BoundExpr::Literal { .. } => Ok(expr.clone()),
             BoundExpr::Cast { expr, to } => Ok(BoundExpr::Cast {
                 expr: Box::new(self.rewrite_windows(expr, base, span)?),
                 to: *to,
@@ -1780,6 +2197,52 @@ impl<'a> Binder<'a> {
                 span,
                 "window function with aggregate is not supported",
             )),
+            BoundExpr::Case {
+                branches,
+                else_expr,
+                data_type,
+            } => {
+                let mut rewritten = Vec::new();
+                for (condition, result) in branches {
+                    rewritten.push((
+                        self.rewrite_windows(condition, base, span)?,
+                        self.rewrite_windows(result, base, span)?,
+                    ));
+                }
+                let else_expr = match else_expr {
+                    Some(else_expr) => Some(Box::new(self.rewrite_windows(else_expr, base, span)?)),
+                    None => None,
+                };
+                Ok(BoundExpr::Case {
+                    branches: rewritten,
+                    else_expr,
+                    data_type: *data_type,
+                })
+            }
+            BoundExpr::Coalesce {
+                arguments,
+                data_type,
+            } => {
+                let mut rewritten = Vec::new();
+                for argument in arguments {
+                    rewritten.push(self.rewrite_windows(argument, base, span)?);
+                }
+                Ok(BoundExpr::Coalesce {
+                    arguments: rewritten,
+                    data_type: *data_type,
+                })
+            }
+            BoundExpr::Like {
+                expr,
+                pattern,
+                negated,
+                case_insensitive,
+            } => Ok(BoundExpr::Like {
+                expr: Box::new(self.rewrite_windows(expr, base, span)?),
+                pattern: Box::new(self.rewrite_windows(pattern, base, span)?),
+                negated: *negated,
+                case_insensitive: *case_insensitive,
+            }),
         }
     }
 }
@@ -1788,7 +2251,9 @@ impl<'a> Binder<'a> {
 fn contains_aggregate(expr: &BoundExpr) -> bool {
     match expr {
         BoundExpr::Aggregate { .. } => true,
-        BoundExpr::Column { .. } | BoundExpr::Literal { .. } => false,
+        BoundExpr::Column { .. } | BoundExpr::OuterColumn { .. } | BoundExpr::Literal { .. } => {
+            false
+        }
         BoundExpr::Cast { expr, .. }
         | BoundExpr::Unary { expr, .. }
         | BoundExpr::IsNull { expr, .. } => contains_aggregate(expr),
@@ -1803,6 +2268,153 @@ fn contains_aggregate(expr: &BoundExpr) -> bool {
         } => contains_aggregate(expr) || contains_aggregate(low) || contains_aggregate(high),
         BoundExpr::Subquery { .. } | BoundExpr::Exists { .. } | BoundExpr::Window { .. } => false,
         BoundExpr::InSubquery { expr, .. } => contains_aggregate(expr),
+        BoundExpr::Case {
+            branches,
+            else_expr,
+            ..
+        } => {
+            branches.iter().any(|(condition, result)| {
+                contains_aggregate(condition) || contains_aggregate(result)
+            }) || else_expr.as_deref().is_some_and(contains_aggregate)
+        }
+        BoundExpr::Coalesce { arguments, .. } => arguments.iter().any(contains_aggregate),
+        BoundExpr::Like { expr, pattern, .. } => {
+            contains_aggregate(expr) || contains_aggregate(pattern)
+        }
+    }
+}
+
+/// ウィンドウのフレーム指定が対応する範囲かどうかを確かめる。
+fn validate_window_frame(
+    frame: &WindowFrame,
+    order_by: &[WindowOrder],
+    span: Span,
+) -> Result<(), BindError> {
+    let has_offset = matches!(
+        frame.start,
+        WindowFrameBound::Preceding(_) | WindowFrameBound::Following(_)
+    ) || matches!(
+        frame.end,
+        WindowFrameBound::Preceding(_) | WindowFrameBound::Following(_)
+    );
+    if frame.units == WindowFrameUnits::Range && has_offset {
+        if order_by.len() != 1 {
+            return Err(BindError::new(
+                BindErrorKind::Type,
+                span,
+                "RANGE with an offset requires exactly one ORDER BY expression",
+            ));
+        }
+        let data_type = order_by[0].expr.data_type();
+        if !matches!(
+            data_type,
+            Type::Int32 | Type::Int64 | Type::Int128 | Type::Float32 | Type::Float64
+        ) {
+            return Err(BindError::new(
+                BindErrorKind::Type,
+                span,
+                format!(
+                    "RANGE with an offset requires an integer or floating point ORDER BY expression: {data_type}"
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// 式がウィンドウ関数を含むかどうかを返す。
+fn contains_window(expr: &BoundExpr) -> bool {
+    match expr {
+        BoundExpr::Window { .. } => true,
+        BoundExpr::Column { .. } | BoundExpr::OuterColumn { .. } | BoundExpr::Literal { .. } => {
+            false
+        }
+        BoundExpr::Cast { expr, .. }
+        | BoundExpr::Unary { expr, .. }
+        | BoundExpr::IsNull { expr, .. } => contains_window(expr),
+        BoundExpr::Binary { left, right, .. } => contains_window(left) || contains_window(right),
+        BoundExpr::InList { expr, list, .. } => {
+            contains_window(expr) || list.iter().any(contains_window)
+        }
+        BoundExpr::Between {
+            expr, low, high, ..
+        } => contains_window(expr) || contains_window(low) || contains_window(high),
+        BoundExpr::Aggregate {
+            argument, filter, ..
+        } => {
+            argument.as_deref().is_some_and(contains_window)
+                || filter.as_deref().is_some_and(contains_window)
+        }
+        BoundExpr::Subquery { .. } | BoundExpr::Exists { .. } => false,
+        BoundExpr::InSubquery { expr, .. } => contains_window(expr),
+        BoundExpr::Case {
+            branches,
+            else_expr,
+            ..
+        } => {
+            branches
+                .iter()
+                .any(|(condition, result)| contains_window(condition) || contains_window(result))
+                || else_expr.as_deref().is_some_and(contains_window)
+        }
+        BoundExpr::Coalesce { arguments, .. } => arguments.iter().any(contains_window),
+        BoundExpr::Like { expr, pattern, .. } => contains_window(expr) || contains_window(pattern),
+    }
+}
+
+/// 集計後の式に、外側の行を参照するサブクエリが含まれるかどうかを返す。
+///
+/// 集計関数の引数と `FILTER` は集計前に評価するため、その中は対象にしない。
+fn expr_has_post_aggregation_correlation(expr: &BoundExpr) -> bool {
+    match expr {
+        BoundExpr::Subquery { plan, .. } | BoundExpr::Exists { plan, .. } => {
+            plan_contains_outer_column(&plan.plan)
+        }
+        BoundExpr::InSubquery { expr, plan, .. } => {
+            expr_has_post_aggregation_correlation(expr) || plan_contains_outer_column(&plan.plan)
+        }
+        BoundExpr::Aggregate { .. } => false,
+        BoundExpr::Column { .. }
+        | BoundExpr::OuterColumn { .. }
+        | BoundExpr::Literal { .. }
+        | BoundExpr::Window { .. } => false,
+        BoundExpr::Cast { expr, .. }
+        | BoundExpr::Unary { expr, .. }
+        | BoundExpr::IsNull { expr, .. } => expr_has_post_aggregation_correlation(expr),
+        BoundExpr::Binary { left, right, .. } => {
+            expr_has_post_aggregation_correlation(left)
+                || expr_has_post_aggregation_correlation(right)
+        }
+        BoundExpr::InList { expr, list, .. } => {
+            expr_has_post_aggregation_correlation(expr)
+                || list.iter().any(expr_has_post_aggregation_correlation)
+        }
+        BoundExpr::Between {
+            expr, low, high, ..
+        } => {
+            expr_has_post_aggregation_correlation(expr)
+                || expr_has_post_aggregation_correlation(low)
+                || expr_has_post_aggregation_correlation(high)
+        }
+        BoundExpr::Case {
+            branches,
+            else_expr,
+            ..
+        } => {
+            branches.iter().any(|(condition, result)| {
+                expr_has_post_aggregation_correlation(condition)
+                    || expr_has_post_aggregation_correlation(result)
+            }) || else_expr
+                .as_ref()
+                .is_some_and(|else_expr| expr_has_post_aggregation_correlation(else_expr))
+        }
+        BoundExpr::Coalesce { arguments, .. } => {
+            arguments.iter().any(expr_has_post_aggregation_correlation)
+        }
+        BoundExpr::Like { expr, pattern, .. } => {
+            expr_has_post_aggregation_correlation(expr)
+                || expr_has_post_aggregation_correlation(pattern)
+        }
     }
 }
 

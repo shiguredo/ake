@@ -4,7 +4,9 @@ use alloc::format;
 use alloc::string::{String, ToString};
 
 use crate::aggregate::AggregateFunction;
-use crate::ast::{AggregateArgument, Expr, WindowFunction};
+use crate::ast::{
+    AggregateArgument, Expr, WindowFrame, WindowFrameBound, WindowFrameUnits, WindowFunction,
+};
 use crate::literal::Literal;
 use crate::operator::UnaryOp;
 use crate::schema::TableSchema;
@@ -67,19 +69,96 @@ pub fn format_expr(expr: &Expr, schema: &TableSchema) -> String {
             name,
             function,
             argument,
+            distinct,
+            filter,
             ..
         } => {
             if *function == AggregateFunction::Count && matches!(argument, AggregateArgument::Star)
             {
-                return String::from("count_star()");
+                let mut text = String::from("count_star()");
+                if let Some(filter) = filter {
+                    text.push_str(" FILTER (WHERE ");
+                    text.push_str(&format_expr(filter, schema));
+                    text.push(')');
+                }
+                return text;
             }
             let argument = match argument {
                 AggregateArgument::Star => String::from("*"),
                 AggregateArgument::Expr(expr) => format_expr(expr, schema),
             };
-            format!("{}({})", name.value, argument)
+            let mut text = format!(
+                "{}({}{})",
+                name.value,
+                if *distinct { "DISTINCT " } else { "" },
+                argument
+            );
+            if let Some(filter) = filter {
+                text.push_str(" FILTER (WHERE ");
+                text.push_str(&format_expr(filter, schema));
+                text.push(')');
+            }
+            text
         }
         Expr::Parenthesized { expr, .. } => format!("({})", format_expr(expr, schema)),
+        Expr::Cast {
+            expr, data_type, ..
+        } => format!("CAST({} AS {})", format_expr(expr, schema), data_type),
+        Expr::Case {
+            operand,
+            branches,
+            else_expr,
+            ..
+        } => {
+            let mut text = String::from("CASE");
+            if let Some(operand) = operand {
+                text.push(' ');
+                text.push_str(&format_expr(operand, schema));
+            }
+            for (condition, result) in branches {
+                text.push_str(" WHEN ");
+                text.push_str(&format_expr(condition, schema));
+                text.push_str(" THEN ");
+                text.push_str(&format_expr(result, schema));
+            }
+            if let Some(else_expr) = else_expr {
+                text.push_str(" ELSE ");
+                text.push_str(&format_expr(else_expr, schema));
+            }
+            text.push_str(" END");
+            text
+        }
+        Expr::Coalesce { arguments, .. } => {
+            let mut text = String::from("coalesce(");
+            for (index, argument) in arguments.iter().enumerate() {
+                if index > 0 {
+                    text.push_str(", ");
+                }
+                text.push_str(&format_expr(argument, schema));
+            }
+            text.push(')');
+            text
+        }
+        Expr::Like {
+            expr,
+            pattern,
+            negated,
+            case_insensitive,
+            ..
+        } => {
+            let operator = match (*case_insensitive, *negated) {
+                (true, true) => "NOT ILIKE",
+                (true, false) => "ILIKE",
+                (false, true) => "NOT LIKE",
+                (false, false) => "LIKE",
+            };
+            format!(
+                "({} {} {})",
+                format_expr(expr, schema),
+                operator,
+                format_expr(pattern, schema)
+            )
+        }
         Expr::Subquery { .. } => String::from("(subquery)"),
         Expr::InSubquery { expr, negated, .. } => {
             let operator = if *negated { "NOT IN" } else { "IN" };
@@ -91,6 +170,7 @@ pub fn format_expr(expr: &Expr, schema: &TableSchema) -> String {
             arguments,
             partition_by,
             order_by,
+            frame,
             ..
         } => {
             let mut text = String::new();
@@ -137,9 +217,38 @@ pub fn format_expr(expr: &Expr, schema: &TableSchema) -> String {
                     }
                 }
             }
+            if let Some(frame) = frame {
+                text.push(' ');
+                text.push_str(&format_window_frame(frame));
+            }
             text.push(')');
             text
         }
+    }
+}
+
+/// ウィンドウフレームを表示する。
+fn format_window_frame(frame: &WindowFrame) -> String {
+    let units = match frame.units {
+        WindowFrameUnits::Rows => "ROWS",
+        WindowFrameUnits::Range => "RANGE",
+        WindowFrameUnits::Groups => "GROUPS",
+    };
+    format!(
+        "{units} BETWEEN {} AND {}",
+        format_window_frame_bound(frame.start),
+        format_window_frame_bound(frame.end)
+    )
+}
+
+/// ウィンドウフレームの端を表示する。
+fn format_window_frame_bound(bound: WindowFrameBound) -> String {
+    match bound {
+        WindowFrameBound::UnboundedPreceding => String::from("UNBOUNDED PRECEDING"),
+        WindowFrameBound::Preceding(offset) => format!("{offset} PRECEDING"),
+        WindowFrameBound::CurrentRow => String::from("CURRENT ROW"),
+        WindowFrameBound::Following(offset) => format!("{offset} FOLLOWING"),
+        WindowFrameBound::UnboundedFollowing => String::from("UNBOUNDED FOLLOWING"),
     }
 }
 

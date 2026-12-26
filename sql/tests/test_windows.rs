@@ -435,18 +435,383 @@ fn windows_combine_with_expressions_and_clauses() {
 }
 
 #[test]
+fn window_functions_work_with_group_by() {
+    // GROUP BY の結果に対してウィンドウ関数を計算する
+    let result = run(
+        "SELECT kind, count(*) AS n, row_number() OVER (ORDER BY kind) AS rn FROM events GROUP BY kind ORDER BY kind",
+    );
+    assert_column(&result, 1, &[Value::Int64(3), Value::Int64(3)]);
+    assert_column(&result, 2, &[Value::Int64(1), Value::Int64(2)]);
+
+    // ウィンドウ関数の引数に集計関数を書ける
+    let result = run(
+        "SELECT kind, count(*) AS n, sum(count(*)) OVER () AS total FROM events GROUP BY kind ORDER BY kind",
+    );
+    assert_column(&result, 1, &[Value::Int64(3), Value::Int64(3)]);
+    assert_column(&result, 2, &[Value::Int128(6), Value::Int128(6)]);
+
+    // グループのカラムでウィンドウを分割できる
+    let result = run(
+        "SELECT kind, count(*) AS n, sum(count(*)) OVER (PARTITION BY kind) AS total FROM events GROUP BY kind ORDER BY kind",
+    );
+    assert_column(&result, 2, &[Value::Int128(3), Value::Int128(3)]);
+}
+
+#[test]
+fn window_aggregate_arguments_can_contain_aggregate_modifiers() {
+    // FILTER と DISTINCT の集計をウィンドウの引数に書ける
+    let result = run(
+        "SELECT kind, count(*) FILTER (WHERE value > 15) AS n, sum(count(*) FILTER (WHERE value > 15)) OVER () AS total FROM events GROUP BY kind ORDER BY kind",
+    );
+    assert_column(&result, 1, &[Value::Int64(1), Value::Int64(3)]);
+    assert_column(&result, 2, &[Value::Int128(4), Value::Int128(4)]);
+
+    let result = run(
+        "SELECT kind, count(DISTINCT value) AS n, sum(count(DISTINCT value)) OVER () AS total FROM events GROUP BY kind ORDER BY kind",
+    );
+    assert_column(&result, 1, &[Value::Int64(2), Value::Int64(3)]);
+    assert_column(&result, 2, &[Value::Int128(5), Value::Int128(5)]);
+}
+
+#[test]
+fn window_function_can_use_an_aggregate_without_group_by() {
+    // GROUP BY がなくても、ウィンドウ関数の引数の集計は 1 つのグループに集約される
+    let result = run("SELECT row_number() OVER (ORDER BY sum(value)) AS rn FROM events");
+    assert_column(&result, 0, &[Value::Int64(1)]);
+}
+
+#[test]
+fn group_by_cannot_reference_a_window_function() {
+    // ウィンドウ関数の別名や序数で GROUP BY はできない
+    assert_eq!(
+        bind_error("SELECT row_number() OVER () AS rn FROM events GROUP BY rn"),
+        BindErrorKind::Unsupported,
+        "ウィンドウ関数の別名で GROUP BY できない"
+    );
+    assert_eq!(
+        bind_error("SELECT row_number() OVER () AS rn FROM events GROUP BY 1"),
+        BindErrorKind::Unsupported,
+        "ウィンドウ関数の序数で GROUP BY できない"
+    );
+}
+
+#[test]
+fn rows_frames_use_row_offsets() {
+    // ROWS のフレームは行数で範囲を決める
+    let result = run(
+        "SELECT id, sum(value) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING) AS s FROM events ORDER BY id",
+    );
+    assert_column(
+        &result,
+        1,
+        &[
+            Value::Int128(30),
+            Value::Int128(60),
+            Value::Int128(90),
+            Value::Int128(70),
+            Value::Int128(100),
+            Value::Int128(60),
+        ],
+    );
+
+    let result = run(
+        "SELECT id, sum(value) OVER (ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS s FROM events ORDER BY id",
+    );
+    assert_column(
+        &result,
+        1,
+        &[
+            Value::Int128(10),
+            Value::Int128(30),
+            Value::Int128(60),
+            Value::Int128(100),
+            Value::Int128(100),
+            Value::Int128(160),
+        ],
+    );
+
+    let result = run(
+        "SELECT id, sum(value) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS s FROM events ORDER BY id",
+    );
+    assert_column(
+        &result,
+        1,
+        &[
+            Value::Int128(10),
+            Value::Int128(30),
+            Value::Int128(50),
+            Value::Int128(70),
+            Value::Int128(40),
+            Value::Int128(60),
+        ],
+    );
+
+    let result = run(
+        "SELECT id, sum(value) OVER (ORDER BY id ROWS BETWEEN CURRENT ROW AND 1 FOLLOWING) AS s FROM events ORDER BY id",
+    );
+    assert_column(
+        &result,
+        1,
+        &[
+            Value::Int128(30),
+            Value::Int128(50),
+            Value::Int128(70),
+            Value::Int128(40),
+            Value::Int128(60),
+            Value::Int128(60),
+        ],
+    );
+
+    // 一致する行がないフレームでは集計結果が NULL になる
+    let result = run(
+        "SELECT id, sum(value) OVER (ORDER BY id ROWS BETWEEN 2 PRECEDING AND 1 PRECEDING) AS s FROM events ORDER BY id",
+    );
+    assert_column(
+        &result,
+        1,
+        &[
+            Value::Null,
+            Value::Int128(10),
+            Value::Int128(30),
+            Value::Int128(50),
+            Value::Int128(70),
+            Value::Int128(40),
+        ],
+    );
+
+    let result = run(
+        "SELECT id, sum(value) OVER (ORDER BY id ROWS BETWEEN 2 FOLLOWING AND 3 FOLLOWING) AS s FROM events ORDER BY id",
+    );
+    assert_column(
+        &result,
+        1,
+        &[
+            Value::Int128(70),
+            Value::Int128(40),
+            Value::Int128(60),
+            Value::Int128(60),
+            Value::Null,
+            Value::Null,
+        ],
+    );
+
+    // フレームが空の count は 0 になる
+    let result = run(
+        "SELECT id, count(*) OVER (ORDER BY id ROWS BETWEEN 2 FOLLOWING AND 3 FOLLOWING) AS n FROM events ORDER BY id",
+    );
+    assert_column(
+        &result,
+        1,
+        &[
+            Value::Int64(2),
+            Value::Int64(2),
+            Value::Int64(2),
+            Value::Int64(1),
+            Value::Int64(0),
+            Value::Int64(0),
+        ],
+    );
+}
+
+#[test]
+fn range_frames_use_value_offsets() {
+    // RANGE のフレームは ORDER BY の値の範囲で決める
+    let result = run(
+        "SELECT id, sum(value) OVER (ORDER BY value RANGE BETWEEN 10 PRECEDING AND CURRENT ROW) AS s FROM events ORDER BY id",
+    );
+    assert_column(
+        &result,
+        1,
+        &[
+            Value::Int128(10),
+            Value::Int128(30),
+            Value::Int128(50),
+            Value::Int128(70),
+            Value::Null,
+            Value::Int128(60),
+        ],
+    );
+
+    // 降順では PRECEDING が大きい値の側になる
+    let result = run(
+        "SELECT id, sum(value) OVER (ORDER BY value DESC RANGE BETWEEN 10 PRECEDING AND CURRENT ROW) AS s FROM events ORDER BY id",
+    );
+    assert_column(
+        &result,
+        1,
+        &[
+            Value::Int128(30),
+            Value::Int128(50),
+            Value::Int128(70),
+            Value::Int128(40),
+            Value::Null,
+            Value::Int128(60),
+        ],
+    );
+
+    // 前後の値を含める
+    let result = run(
+        "SELECT id, sum(value) OVER (ORDER BY value RANGE BETWEEN 15 PRECEDING AND 15 FOLLOWING) AS s FROM events ORDER BY id",
+    );
+    assert_column(
+        &result,
+        1,
+        &[
+            Value::Int128(30),
+            Value::Int128(60),
+            Value::Int128(90),
+            Value::Int128(70),
+            Value::Null,
+            Value::Int128(60),
+        ],
+    );
+}
+
+#[test]
+fn groups_frames_use_peer_groups() {
+    // GROUPS のフレームはピアグループの数で決める
+    let result = run(
+        "SELECT id, sum(value) OVER (ORDER BY kind GROUPS BETWEEN 1 PRECEDING AND CURRENT ROW) AS s FROM events ORDER BY id",
+    );
+    assert_column(
+        &result,
+        1,
+        &[
+            Value::Int128(30),
+            Value::Int128(30),
+            Value::Int128(160),
+            Value::Int128(160),
+            Value::Int128(30),
+            Value::Int128(160),
+        ],
+    );
+
+    let result = run(
+        "SELECT id, sum(value) OVER (ORDER BY kind GROUPS BETWEEN CURRENT ROW AND 1 FOLLOWING) AS s FROM events ORDER BY id",
+    );
+    assert_column(
+        &result,
+        1,
+        &[
+            Value::Int128(160),
+            Value::Int128(160),
+            Value::Int128(130),
+            Value::Int128(130),
+            Value::Int128(160),
+            Value::Int128(130),
+        ],
+    );
+
+    // 先頭グループより前のフレームは空になる
+    let result = run(
+        "SELECT id, sum(value) OVER (ORDER BY kind GROUPS BETWEEN 2 PRECEDING AND 1 PRECEDING) AS s FROM events ORDER BY id",
+    );
+    assert_column(
+        &result,
+        1,
+        &[
+            Value::Null,
+            Value::Null,
+            Value::Int128(30),
+            Value::Int128(30),
+            Value::Null,
+            Value::Int128(30),
+        ],
+    );
+}
+
+#[test]
+fn first_value_and_last_value_follow_explicit_frames() {
+    // first_value と last_value は明示したフレームの端の値になる
+    let result = run(
+        "SELECT id, first_value(id) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS f, last_value(id) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS l FROM events ORDER BY id",
+    );
+    assert_column(
+        &result,
+        1,
+        &[
+            Value::Int64(1),
+            Value::Int64(1),
+            Value::Int64(2),
+            Value::Int64(3),
+            Value::Int64(4),
+            Value::Int64(5),
+        ],
+    );
+    assert_column(
+        &result,
+        2,
+        &[
+            Value::Int64(1),
+            Value::Int64(2),
+            Value::Int64(3),
+            Value::Int64(4),
+            Value::Int64(5),
+            Value::Int64(6),
+        ],
+    );
+
+    // 空のフレームでは NULL を返す
+    let result = run(
+        "SELECT id, first_value(id) OVER (ORDER BY id ROWS BETWEEN 2 FOLLOWING AND 3 FOLLOWING) AS f FROM events ORDER BY id",
+    );
+    assert_column(
+        &result,
+        1,
+        &[
+            Value::Int64(3),
+            Value::Int64(4),
+            Value::Int64(5),
+            Value::Int64(6),
+            Value::Null,
+            Value::Null,
+        ],
+    );
+}
+
+#[test]
+fn window_frames_work_with_group_by() {
+    // 集計後の結果にフレームを適用する
+    let result = run(
+        "SELECT kind, count(*) AS n, sum(count(*)) OVER (ORDER BY kind ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS running FROM events GROUP BY kind ORDER BY kind",
+    );
+    assert_column(&result, 1, &[Value::Int64(3), Value::Int64(3)]);
+    assert_column(&result, 2, &[Value::Int128(3), Value::Int128(6)]);
+
+    let result = run(
+        "SELECT kind, count(*) AS n, sum(count(*)) OVER (ORDER BY kind ROWS BETWEEN CURRENT ROW AND 1 FOLLOWING) AS running FROM events GROUP BY kind ORDER BY kind",
+    );
+    assert_column(&result, 2, &[Value::Int128(6), Value::Int128(3)]);
+}
+
+#[test]
+fn rejects_unsupported_range_frames() {
+    // RANGE のオフセットは数値の ORDER BY 1 つに対してだけ使える
+    assert_eq!(
+        bind_error(
+            "SELECT sum(value) OVER (ORDER BY kind RANGE BETWEEN 1 PRECEDING AND CURRENT ROW) FROM events"
+        ),
+        BindErrorKind::Type,
+        "文字列の ORDER BY に対する RANGE のオフセット"
+    );
+    assert_eq!(
+        bind_error(
+            "SELECT sum(value) OVER (RANGE BETWEEN 1 PRECEDING AND CURRENT ROW) FROM events"
+        ),
+        BindErrorKind::Type,
+        "ORDER BY のない RANGE のオフセット"
+    );
+    assert_eq!(
+        bind_error(
+            "SELECT sum(value) OVER (ORDER BY kind, value RANGE BETWEEN 1 PRECEDING AND CURRENT ROW) FROM events"
+        ),
+        BindErrorKind::Type,
+        "複数の ORDER BY に対する RANGE のオフセット"
+    );
+}
+
+#[test]
 fn rejects_unsupported_window_uses() {
-    // GROUP BY とウィンドウ関数は併用できない
-    assert_eq!(
-        bind_error("SELECT kind, row_number() OVER (ORDER BY kind) FROM events GROUP BY kind"),
-        BindErrorKind::Unsupported,
-        "GROUP BY とウィンドウ関数"
-    );
-    assert_eq!(
-        bind_error("SELECT sum(value) + row_number() OVER () FROM events"),
-        BindErrorKind::Unsupported,
-        "集計とウィンドウ関数"
-    );
     // WHERE とウィンドウ関数の引数では使えない
     assert_eq!(
         bind_error("SELECT id FROM events WHERE row_number() OVER () = 1"),

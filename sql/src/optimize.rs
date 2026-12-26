@@ -32,6 +32,11 @@ pub struct OptimizedPlan {
     ///
     /// 条件のカラムは、`table_projections` のバッチの位置を参照する。
     pub table_predicates: BTreeMap<String, Option<BoundExpr>>,
+    /// テーブルごとの、読む行数の上限。
+    ///
+    /// 同じテーブルを複数回スキャンする場合は、上限がないスキャンが 1 つでもあれば
+    /// `None` になる。すべてのスキャンに上限がある場合は、その最大値になる。
+    pub table_row_limits: BTreeMap<String, Option<usize>>,
 }
 
 /// テーブルから読むカラムを、問い合わせに必要なカラムだけに絞る。
@@ -48,14 +53,15 @@ pub fn optimize_plan(plan: &QueryPlan) -> OptimizedPlan {
         *required = true;
     }
     let (new_plan, _remap) = optimizer.optimize_node(&plan.plan, &required, None);
-    let (table_projections, table_predicates) = optimizer.finish();
+    let tables = optimizer.finish();
     OptimizedPlan {
         plan: QueryPlan {
             plan: new_plan,
             output_columns: plan.output_columns.clone(),
         },
-        table_projections,
-        table_predicates,
+        table_projections: tables.projections,
+        table_predicates: tables.predicates,
+        table_row_limits: tables.row_limits,
     }
 }
 
@@ -64,6 +70,16 @@ pub fn optimize_plan(plan: &QueryPlan) -> OptimizedPlan {
 struct Optimizer {
     /// 最適化したスキャンの一覧。
     scans: Vec<ScanInfo>,
+}
+
+/// テーブルごとの最適化の結果。
+struct TableOptimization {
+    /// テーブルごとの射影。
+    projections: BTreeMap<String, Vec<usize>>,
+    /// テーブルごとの枝刈り条件。
+    predicates: BTreeMap<String, Option<BoundExpr>>,
+    /// テーブルごとの行数の上限。
+    row_limits: BTreeMap<String, Option<usize>>,
 }
 
 /// 最適化したスキャン。
@@ -75,6 +91,8 @@ struct ScanInfo {
     columns: Vec<usize>,
     /// スキャンの出力カラムを参照する枝刈り条件。
     predicate: Option<BoundExpr>,
+    /// スキャンが読む行数の上限。
+    row_limit: Option<usize>,
 }
 
 /// 結合のどちら側か。
@@ -99,7 +117,12 @@ impl Optimizer {
         pending_predicate: Option<&BoundExpr>,
     ) -> (LogicalPlan, Vec<usize>) {
         match plan {
-            LogicalPlan::Scan { table, columns, .. } => {
+            LogicalPlan::Scan {
+                table,
+                columns,
+                row_limit,
+                ..
+            } => {
                 let old_width = columns.len();
                 debug_assert_eq!(required.len(), old_width, "scan required width");
                 let mut required = required.to_vec();
@@ -120,12 +143,14 @@ impl Optimizer {
                     table: table.clone(),
                     columns: new_columns.clone(),
                     predicate: new_predicate.clone(),
+                    row_limit: *row_limit,
                 });
                 (
                     LogicalPlan::Scan {
                         table: table.clone(),
                         columns: new_columns,
                         predicate: new_predicate,
+                        row_limit: *row_limit,
                     },
                     remap,
                 )
@@ -254,6 +279,9 @@ impl Optimizer {
                     if let Some(argument) = &aggregate.argument {
                         collect_expr_columns(argument, &mut input_required);
                     }
+                    if let Some(filter) = &aggregate.filter {
+                        collect_expr_columns(filter, &mut input_required);
+                    }
                 }
                 let (new_input, input_remap) = self.optimize_node(input, &input_required, None);
                 let new_group_by = group_by
@@ -268,6 +296,11 @@ impl Optimizer {
                             .argument
                             .as_ref()
                             .map(|argument| self.optimize_expr(argument, &input_remap)),
+                        distinct: aggregate.distinct,
+                        filter: aggregate
+                            .filter
+                            .as_ref()
+                            .map(|filter| Box::new(self.optimize_expr(filter, &input_remap))),
                         data_type: aggregate.data_type,
                     })
                     .collect();
@@ -323,7 +356,12 @@ impl Optimizer {
                 limit,
                 offset,
             } => {
-                let (new_input, input_remap) = self.optimize_node(input, required, None);
+                let mut input_with_limit = (**input).clone();
+                if let Some(limit) = limit {
+                    set_scan_row_limit(&mut input_with_limit, limit.saturating_add(*offset));
+                }
+                let (new_input, input_remap) =
+                    self.optimize_node(&input_with_limit, required, None);
                 (
                     LogicalPlan::Limit {
                         input: Box::new(new_input),
@@ -478,6 +516,7 @@ impl Optimizer {
                                 nulls_first: order.nulls_first,
                             })
                             .collect(),
+                        frame: call.frame.clone(),
                         data_type: call.data_type,
                         offset: call.offset,
                     });
@@ -528,6 +567,15 @@ impl Optimizer {
         match expr {
             BoundExpr::Column { index, data_type } => BoundExpr::Column {
                 index: remap[*index],
+                data_type: *data_type,
+            },
+            BoundExpr::OuterColumn {
+                level,
+                index,
+                data_type,
+            } => BoundExpr::OuterColumn {
+                level: *level,
+                index: *index,
                 data_type: *data_type,
             },
             BoundExpr::Literal { value } => BoundExpr::Literal {
@@ -584,6 +632,8 @@ impl Optimizer {
                 index,
                 function,
                 argument,
+                distinct,
+                filter,
                 data_type,
             } => BoundExpr::Aggregate {
                 index: *index,
@@ -591,6 +641,10 @@ impl Optimizer {
                 argument: argument
                     .as_ref()
                     .map(|argument| Box::new(self.optimize_expr(argument, remap))),
+                distinct: *distinct,
+                filter: filter
+                    .as_ref()
+                    .map(|filter| Box::new(self.optimize_expr(filter, remap))),
                 data_type: *data_type,
             },
             BoundExpr::Subquery {
@@ -621,16 +675,51 @@ impl Optimizer {
                 index: *index,
                 data_type: *data_type,
             },
+            BoundExpr::Case {
+                branches,
+                else_expr,
+                data_type,
+            } => BoundExpr::Case {
+                branches: branches
+                    .iter()
+                    .map(|(condition, result)| {
+                        (
+                            self.optimize_expr(condition, remap),
+                            self.optimize_expr(result, remap),
+                        )
+                    })
+                    .collect(),
+                else_expr: else_expr
+                    .as_ref()
+                    .map(|else_expr| Box::new(self.optimize_expr(else_expr, remap))),
+                data_type: *data_type,
+            },
+            BoundExpr::Coalesce {
+                arguments,
+                data_type,
+            } => BoundExpr::Coalesce {
+                arguments: arguments
+                    .iter()
+                    .map(|argument| self.optimize_expr(argument, remap))
+                    .collect(),
+                data_type: *data_type,
+            },
+            BoundExpr::Like {
+                expr,
+                pattern,
+                negated,
+                case_insensitive,
+            } => BoundExpr::Like {
+                expr: Box::new(self.optimize_expr(expr, remap)),
+                pattern: Box::new(self.optimize_expr(pattern, remap)),
+                negated: *negated,
+                case_insensitive: *case_insensitive,
+            },
         }
     }
 
     /// スキャンの情報から、テーブルごとの射影と枝刈り条件を作る。
-    fn finish(
-        self,
-    ) -> (
-        BTreeMap<String, Vec<usize>>,
-        BTreeMap<String, Option<BoundExpr>>,
-    ) {
+    fn finish(self) -> TableOptimization {
         let mut columns_by_table: BTreeMap<String, BTreeSet<usize>> = BTreeMap::new();
         for scan in &self.scans {
             columns_by_table
@@ -640,8 +729,17 @@ impl Optimizer {
         }
         let mut table_projections = BTreeMap::new();
         let mut table_predicates = BTreeMap::new();
+        let mut table_row_limits = BTreeMap::new();
         for (table, columns) in columns_by_table {
             let union_columns: Vec<usize> = columns.into_iter().collect();
+            let mut has_unlimited_scan = false;
+            let mut max_row_limit = 0usize;
+            for scan in self.scans.iter().filter(|scan| scan.table == table) {
+                match scan.row_limit {
+                    Some(row_limit) => max_row_limit = max_row_limit.max(row_limit),
+                    None => has_unlimited_scan = true,
+                }
+            }
             let mut predicates = Vec::new();
             let mut has_unfiltered_scan = false;
             for scan in self.scans.iter().filter(|scan| scan.table == table) {
@@ -661,10 +759,20 @@ impl Optimizer {
             } else {
                 combine_binary(predicates, BinaryOp::Or)
             };
+            let row_limit = if has_unlimited_scan {
+                None
+            } else {
+                Some(max_row_limit)
+            };
             table_projections.insert(table.clone(), union_columns);
-            table_predicates.insert(table, predicate);
+            table_predicates.insert(table.clone(), predicate);
+            table_row_limits.insert(table.clone(), row_limit);
         }
-        (table_projections, table_predicates)
+        TableOptimization {
+            projections: table_projections,
+            predicates: table_predicates,
+            row_limits: table_row_limits,
+        }
     }
 }
 
@@ -690,6 +798,27 @@ fn plan_output_width(plan: &LogicalPlan) -> usize {
     }
 }
 
+/// 行数の上限を、射影だけをたどってスキャンへ伝える。
+///
+/// 並び替えや集計、フィルタ、重複の除去を通り抜けると行数が変わるため、射影だけを
+/// 通す。スキャンがすでに上限を持つ場合は、小さい方を残す。
+fn set_scan_row_limit(plan: &mut LogicalPlan, row_limit: usize) {
+    match plan {
+        LogicalPlan::Project { input, .. } => set_scan_row_limit(input, row_limit),
+        LogicalPlan::Subquery { input } => set_scan_row_limit(input, row_limit),
+        LogicalPlan::Scan {
+            row_limit: existing,
+            ..
+        } => {
+            *existing = Some(match *existing {
+                Some(current) => current.min(row_limit),
+                None => row_limit,
+            });
+        }
+        _ => {}
+    }
+}
+
 /// 親の必要カラムを、子の必要カラムへコピーする。
 fn copy_required(required: &[bool], target: &mut [bool]) {
     for (index, value) in required.iter().enumerate() {
@@ -709,7 +838,7 @@ fn collect_expr_columns(expr: &BoundExpr, required: &mut [bool]) {
                 *slot = true;
             }
         }
-        BoundExpr::Literal { .. } | BoundExpr::Window { .. } => {}
+        BoundExpr::OuterColumn { .. } | BoundExpr::Literal { .. } | BoundExpr::Window { .. } => {}
         BoundExpr::Cast { expr, .. }
         | BoundExpr::Unary { expr, .. }
         | BoundExpr::IsNull { expr, .. } => collect_expr_columns(expr, required),
@@ -730,13 +859,206 @@ fn collect_expr_columns(expr: &BoundExpr, required: &mut [bool]) {
             collect_expr_columns(low, required);
             collect_expr_columns(high, required);
         }
-        BoundExpr::Aggregate { argument, .. } => {
+        BoundExpr::Aggregate {
+            argument, filter, ..
+        } => {
             if let Some(argument) = argument {
                 collect_expr_columns(argument, required);
             }
+            if let Some(filter) = filter {
+                collect_expr_columns(filter, required);
+            }
         }
-        BoundExpr::Subquery { .. } | BoundExpr::Exists { .. } => {}
-        BoundExpr::InSubquery { expr, .. } => collect_expr_columns(expr, required),
+        BoundExpr::Subquery { plan, .. } | BoundExpr::Exists { plan, .. } => {
+            collect_subquery_outer_columns(&plan.plan, 0, required);
+        }
+        BoundExpr::InSubquery { expr, plan, .. } => {
+            collect_expr_columns(expr, required);
+            collect_subquery_outer_columns(&plan.plan, 0, required);
+        }
+        BoundExpr::Case {
+            branches,
+            else_expr,
+            ..
+        } => {
+            for (condition, result) in branches {
+                collect_expr_columns(condition, required);
+                collect_expr_columns(result, required);
+            }
+            if let Some(else_expr) = else_expr {
+                collect_expr_columns(else_expr, required);
+            }
+        }
+        BoundExpr::Coalesce { arguments, .. } => {
+            for argument in arguments {
+                collect_expr_columns(argument, required);
+            }
+        }
+        BoundExpr::Like { expr, pattern, .. } => {
+            collect_expr_columns(expr, required);
+            collect_expr_columns(pattern, required);
+        }
+    }
+}
+
+/// サブクエリのプランが参照する、外側のカラムを必要カラムの印に加える。
+///
+/// `target_level` は、このサブクエリの直近の外側を 0 としたときの深さである。
+/// 入れ子のサブクエリへ入ると 1 つ深くなる。
+fn collect_subquery_outer_columns(plan: &LogicalPlan, target_level: usize, required: &mut [bool]) {
+    match plan {
+        LogicalPlan::Scan { predicate, .. } => {
+            if let Some(predicate) = predicate {
+                collect_expr_outer_columns(predicate, target_level, required);
+            }
+        }
+        LogicalPlan::Join {
+            left,
+            right,
+            condition,
+            ..
+        } => {
+            collect_subquery_outer_columns(left, target_level, required);
+            collect_subquery_outer_columns(right, target_level, required);
+            if let Some(condition) = condition {
+                collect_expr_outer_columns(condition, target_level, required);
+            }
+        }
+        LogicalPlan::SetOperation { left, right, .. } => {
+            collect_subquery_outer_columns(left, target_level, required);
+            collect_subquery_outer_columns(right, target_level, required);
+        }
+        LogicalPlan::Subquery { input } => {
+            collect_subquery_outer_columns(input, target_level, required);
+        }
+        LogicalPlan::Window { input, windows } => {
+            collect_subquery_outer_columns(input, target_level, required);
+            for call in windows {
+                for expression in &call.arguments {
+                    collect_expr_outer_columns(expression, target_level, required);
+                }
+                for expression in &call.partition_by {
+                    collect_expr_outer_columns(expression, target_level, required);
+                }
+                for order in &call.order_by {
+                    collect_expr_outer_columns(&order.expr, target_level, required);
+                }
+            }
+        }
+        LogicalPlan::Filter { input, predicate } => {
+            collect_subquery_outer_columns(input, target_level, required);
+            collect_expr_outer_columns(predicate, target_level, required);
+        }
+        LogicalPlan::Aggregate {
+            input,
+            group_by,
+            aggregates,
+        } => {
+            collect_subquery_outer_columns(input, target_level, required);
+            for expression in group_by {
+                collect_expr_outer_columns(expression, target_level, required);
+            }
+            for aggregate in aggregates {
+                if let Some(argument) = &aggregate.argument {
+                    collect_expr_outer_columns(argument, target_level, required);
+                }
+                if let Some(filter) = &aggregate.filter {
+                    collect_expr_outer_columns(filter, target_level, required);
+                }
+            }
+        }
+        LogicalPlan::Having { input, predicate } => {
+            collect_subquery_outer_columns(input, target_level, required);
+            collect_expr_outer_columns(predicate, target_level, required);
+        }
+        LogicalPlan::Project {
+            input, expressions, ..
+        } => {
+            collect_subquery_outer_columns(input, target_level, required);
+            for expression in expressions {
+                collect_expr_outer_columns(expression, target_level, required);
+            }
+        }
+        LogicalPlan::Distinct { input }
+        | LogicalPlan::Sort { input, .. }
+        | LogicalPlan::Limit { input, .. } => {
+            collect_subquery_outer_columns(input, target_level, required);
+        }
+    }
+}
+
+/// 式が参照する、外側のカラムを必要カラムの印に加える。
+fn collect_expr_outer_columns(expr: &BoundExpr, target_level: usize, required: &mut [bool]) {
+    match expr {
+        BoundExpr::OuterColumn { level, index, .. } => {
+            if *level == target_level
+                && let Some(slot) = required.get_mut(*index)
+            {
+                *slot = true;
+            }
+        }
+        BoundExpr::Column { .. } | BoundExpr::Literal { .. } | BoundExpr::Window { .. } => {}
+        BoundExpr::Cast { expr, .. }
+        | BoundExpr::Unary { expr, .. }
+        | BoundExpr::IsNull { expr, .. } => {
+            collect_expr_outer_columns(expr, target_level, required);
+        }
+        BoundExpr::Binary { left, right, .. } => {
+            collect_expr_outer_columns(left, target_level, required);
+            collect_expr_outer_columns(right, target_level, required);
+        }
+        BoundExpr::InList { expr, list, .. } => {
+            collect_expr_outer_columns(expr, target_level, required);
+            for item in list {
+                collect_expr_outer_columns(item, target_level, required);
+            }
+        }
+        BoundExpr::Between {
+            expr, low, high, ..
+        } => {
+            collect_expr_outer_columns(expr, target_level, required);
+            collect_expr_outer_columns(low, target_level, required);
+            collect_expr_outer_columns(high, target_level, required);
+        }
+        BoundExpr::Aggregate {
+            argument, filter, ..
+        } => {
+            if let Some(argument) = argument {
+                collect_expr_outer_columns(argument, target_level, required);
+            }
+            if let Some(filter) = filter {
+                collect_expr_outer_columns(filter, target_level, required);
+            }
+        }
+        BoundExpr::Subquery { plan, .. } | BoundExpr::Exists { plan, .. } => {
+            collect_subquery_outer_columns(&plan.plan, target_level + 1, required);
+        }
+        BoundExpr::InSubquery { expr, plan, .. } => {
+            collect_expr_outer_columns(expr, target_level, required);
+            collect_subquery_outer_columns(&plan.plan, target_level + 1, required);
+        }
+        BoundExpr::Case {
+            branches,
+            else_expr,
+            ..
+        } => {
+            for (condition, result) in branches {
+                collect_expr_outer_columns(condition, target_level, required);
+                collect_expr_outer_columns(result, target_level, required);
+            }
+            if let Some(else_expr) = else_expr {
+                collect_expr_outer_columns(else_expr, target_level, required);
+            }
+        }
+        BoundExpr::Coalesce { arguments, .. } => {
+            for argument in arguments {
+                collect_expr_outer_columns(argument, target_level, required);
+            }
+        }
+        BoundExpr::Like { expr, pattern, .. } => {
+            collect_expr_outer_columns(expr, target_level, required);
+            collect_expr_outer_columns(pattern, target_level, required);
+        }
     }
 }
 
@@ -760,6 +1082,15 @@ fn map_expr_columns<F: Fn(usize) -> usize>(expr: &BoundExpr, map: &F) -> BoundEx
     match expr {
         BoundExpr::Column { index, data_type } => BoundExpr::Column {
             index: map(*index),
+            data_type: *data_type,
+        },
+        BoundExpr::OuterColumn {
+            level,
+            index,
+            data_type,
+        } => BoundExpr::OuterColumn {
+            level: *level,
+            index: *index,
             data_type: *data_type,
         },
         BoundExpr::Literal { value } => BoundExpr::Literal {
@@ -816,6 +1147,8 @@ fn map_expr_columns<F: Fn(usize) -> usize>(expr: &BoundExpr, map: &F) -> BoundEx
             index,
             function,
             argument,
+            distinct,
+            filter,
             data_type,
         } => BoundExpr::Aggregate {
             index: *index,
@@ -823,6 +1156,10 @@ fn map_expr_columns<F: Fn(usize) -> usize>(expr: &BoundExpr, map: &F) -> BoundEx
             argument: argument
                 .as_ref()
                 .map(|argument| Box::new(map_expr_columns(argument, map))),
+            distinct: *distinct,
+            filter: filter
+                .as_ref()
+                .map(|filter| Box::new(map_expr_columns(filter, map))),
             data_type: *data_type,
         },
         BoundExpr::Subquery {
@@ -852,6 +1189,46 @@ fn map_expr_columns<F: Fn(usize) -> usize>(expr: &BoundExpr, map: &F) -> BoundEx
         BoundExpr::Window { index, data_type } => BoundExpr::Window {
             index: *index,
             data_type: *data_type,
+        },
+        BoundExpr::Case {
+            branches,
+            else_expr,
+            data_type,
+        } => BoundExpr::Case {
+            branches: branches
+                .iter()
+                .map(|(condition, result)| {
+                    (
+                        map_expr_columns(condition, map),
+                        map_expr_columns(result, map),
+                    )
+                })
+                .collect(),
+            else_expr: else_expr
+                .as_ref()
+                .map(|else_expr| Box::new(map_expr_columns(else_expr, map))),
+            data_type: *data_type,
+        },
+        BoundExpr::Coalesce {
+            arguments,
+            data_type,
+        } => BoundExpr::Coalesce {
+            arguments: arguments
+                .iter()
+                .map(|argument| map_expr_columns(argument, map))
+                .collect(),
+            data_type: *data_type,
+        },
+        BoundExpr::Like {
+            expr,
+            pattern,
+            negated,
+            case_insensitive,
+        } => BoundExpr::Like {
+            expr: Box::new(map_expr_columns(expr, map)),
+            pattern: Box::new(map_expr_columns(pattern, map)),
+            negated: *negated,
+            case_insensitive: *case_insensitive,
         },
     }
 }
@@ -998,7 +1375,7 @@ fn collect_expr_side(
                 *seen_right = true;
             }
         }
-        BoundExpr::Literal { .. } | BoundExpr::Window { .. } => {}
+        BoundExpr::OuterColumn { .. } | BoundExpr::Literal { .. } | BoundExpr::Window { .. } => {}
         BoundExpr::Cast { expr, .. }
         | BoundExpr::Unary { expr, .. }
         | BoundExpr::IsNull { expr, .. } => {
@@ -1021,14 +1398,41 @@ fn collect_expr_side(
             collect_expr_side(low, left_width, seen_left, seen_right);
             collect_expr_side(high, left_width, seen_left, seen_right);
         }
-        BoundExpr::Aggregate { argument, .. } => {
+        BoundExpr::Aggregate {
+            argument, filter, ..
+        } => {
             if let Some(argument) = argument {
                 collect_expr_side(argument, left_width, seen_left, seen_right);
+            }
+            if let Some(filter) = filter {
+                collect_expr_side(filter, left_width, seen_left, seen_right);
             }
         }
         BoundExpr::Subquery { .. } | BoundExpr::Exists { .. } => {}
         BoundExpr::InSubquery { expr, .. } => {
             collect_expr_side(expr, left_width, seen_left, seen_right);
+        }
+        BoundExpr::Case {
+            branches,
+            else_expr,
+            ..
+        } => {
+            for (condition, result) in branches {
+                collect_expr_side(condition, left_width, seen_left, seen_right);
+                collect_expr_side(result, left_width, seen_left, seen_right);
+            }
+            if let Some(else_expr) = else_expr {
+                collect_expr_side(else_expr, left_width, seen_left, seen_right);
+            }
+        }
+        BoundExpr::Coalesce { arguments, .. } => {
+            for argument in arguments {
+                collect_expr_side(argument, left_width, seen_left, seen_right);
+            }
+        }
+        BoundExpr::Like { expr, pattern, .. } => {
+            collect_expr_side(expr, left_width, seen_left, seen_right);
+            collect_expr_side(pattern, left_width, seen_left, seen_right);
         }
     }
 }

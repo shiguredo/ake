@@ -72,11 +72,13 @@ impl TableScanner {
     ///
     /// `projected` は読むカラムの、スキーマにおける位置である。`predicate` は
     /// 統計情報でファイルを枝刈りする条件である。`None` の場合はすべての
-    /// データファイルを読む。
+    /// データファイルを読む。`row_limit` は読む行数の上限である。行の順序を
+    /// 保証する必要がないクエリでだけ渡す。
     pub fn new(
         schema: &ScanSchema,
         projected: Vec<usize>,
         predicate: Option<&BoundExpr>,
+        row_limit: Option<usize>,
         data_files: Vec<DataFile>,
         delete_files: Vec<DeleteFile>,
         limits: ScanLimits,
@@ -116,7 +118,20 @@ impl TableScanner {
         }
         let mut pending = Vec::new();
         let mut pending_set = BTreeSet::new();
+        let mut deleted_by_file: BTreeMap<&str, u64> = BTreeMap::new();
+        for delete_file in &delete_files {
+            let entry = deleted_by_file
+                .entry(delete_file.referenced_data_file.as_str())
+                .or_insert(0);
+            *entry = entry.saturating_add(delete_file.cardinality);
+        }
+        // 削除ベクターの適用後の行数は、record_count から削除件数を引いた値以上になる。
+        // その下限で必要なファイル数を見積もり、足りない場合だけ後ろのファイルを足す。
+        let mut remaining_rows = row_limit.map(|limit| limit as u64);
         for data_file in &data_files {
+            if remaining_rows == Some(0) {
+                break;
+            }
             let may_match = match predicate {
                 Some(predicate) => may_match_file(
                     predicate,
@@ -129,6 +144,14 @@ impl TableScanner {
             if may_match {
                 pending.push(data_file.relative_path.clone());
                 pending_set.insert(data_file.relative_path.clone());
+                if let Some(remaining) = remaining_rows.as_mut() {
+                    let deleted = deleted_by_file
+                        .get(data_file.relative_path.as_str())
+                        .copied()
+                        .unwrap_or(0);
+                    let surviving = data_file.record_count.saturating_sub(deleted);
+                    *remaining = remaining.saturating_sub(surviving);
+                }
             }
         }
         Ok(Self {
@@ -487,10 +510,16 @@ impl Scanner {
             .table_predicates
             .get(&table_name)
             .and_then(|predicate| predicate.as_ref());
+        let row_limit = optimized
+            .table_row_limits
+            .get(&table_name)
+            .copied()
+            .flatten();
         let table = TableScanner::new(
             schema,
             projection.clone(),
             predicate,
+            row_limit,
             data_files,
             delete_files,
             limits,
