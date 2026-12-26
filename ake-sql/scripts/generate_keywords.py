@@ -65,7 +65,7 @@ def main() -> None:
         "//!",
         "//! 出典: DuckDB の `src/parser/peg/grammar/keywords/*.list`",
         f"//! 取得したタグ: {DUCKDB_TAG} (コミット: {DUCKDB_COMMIT})",
-        "//! DuckDB は MIT License で配布されている。ライセンスは `sql/keywords/LICENSE-duckdb` を参照する。",
+        "//! DuckDB は MIT License で配布されている。ライセンスは `ake-sql/keywords/LICENSE-duckdb` を参照する。",
         "",
         "/// 予約語。",
         format_array("RESERVED", categories["RESERVED"]),

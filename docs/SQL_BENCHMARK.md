@@ -50,7 +50,7 @@
 
 ## Rust での実行時間
 
-`sql-bench` クレートの criterion ベンチマークで、10,000 行の `events` (16 カラム、10 バッチ) と 2,000 行の `labels` (10 カラム、4 バッチ) に対して `execute_with_tables` を実行した。最適化前のプランはすべてのカラムを読み、最適化後のプランは射影、フィルタの押し下げ、build 側の選択を使う。入力の複製は計測の外側で行った。
+`ake-sql-bench` クレートの criterion ベンチマークで、10,000 行の `events` (16 カラム、10 バッチ) と 2,000 行の `labels` (10 カラム、4 バッチ) に対して `execute_with_tables` を実行した。最適化前のプランはすべてのカラムを読み、最適化後のプランは射影、フィルタの押し下げ、build 側の選択を使う。入力の複製は計測の外側で行った。
 
 この計測は `LIMIT` の押し下げを入れる前のものである。対象のクエリに `LIMIT` は含まれないため、結果は `LIMIT` の押し下げで変わらない。
 
@@ -71,7 +71,7 @@
 
 ## Rust でのピークメモリ
 
-`sql-bench` クレートの `sql_memory` 例で、100,000 行の `events` (16 カラム、10 バッチ) と 20,000 行の `labels` (10 カラム、4 バッチ) に対して実行した。`peak_alloc` で、データセットと入力の複製を含む実行前の割り当て (`baseline`) と、実行中の追加のピーク (`extra peak`) を記録した。値はプロセスの RSS ではなく、システムアロケーターを通した割り当ての合計である。
+`ake-sql-bench` クレートの `sql_memory` 例で、100,000 行の `events` (16 カラム、10 バッチ) と 20,000 行の `labels` (10 カラム、4 バッチ) に対して実行した。`peak_alloc` で、データセットと入力の複製を含む実行前の割り当て (`baseline`) と、実行中の追加のピーク (`extra peak`) を記録した。値はプロセスの RSS ではなく、システムアロケーターを通した割り当ての合計である。
 
 | クエリ | 最適化前の追加ピーク | 最適化後の追加ピーク | 改善前のベースライン | 改善後のベースライン |
 | --- | ---: | ---: | ---: | ---: |
@@ -165,6 +165,6 @@ cargo run -p ake-sql-bench --example sql_memory --release
 - [SQL リファレンス](SQL.md)
 - [ブラウザのベンチマーク](../js/benchmarks/sql.bench.ts)
 - [ブラウザのベンチマークのクエリとデータセット](../js/benchmarks/sql_main.ts)
-- [Rust の実行時間ベンチマーク](../sql-bench/benches/sql.rs)
-- [Rust のピークメモリ計測](../sql-bench/examples/sql_memory.rs)
-- [Rust のベンチマーク用データセット](../sql-bench/src/lib.rs)
+- [Rust の実行時間ベンチマーク](../ake-sql-bench/benches/sql.rs)
+- [Rust のピークメモリ計測](../ake-sql-bench/examples/sql_memory.rs)
+- [Rust のベンチマーク用データセット](../ake-sql-bench/src/lib.rs)

@@ -11,4 +11,4 @@ publish = false
 
 [dependencies]
 # 集計と DISTINCT のハッシュ表に使う (no_std + alloc で動く)
-hashbrown = { version = "0.17", default-features = false, features = ["default-hasher"] }
+hashbrown.workspace = true

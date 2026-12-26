@@ -2,7 +2,7 @@
 //!
 //! 出典: DuckDB の `src/parser/peg/grammar/keywords/*.list`
 //! 取得したタグ: v2.0.1 (コミット: 8d78114e90a53823803660bf821f6073ac87da8c)
-//! DuckDB は MIT License で配布されている。ライセンスは `sql/keywords/LICENSE-duckdb` を参照する。
+//! DuckDB は MIT License で配布されている。ライセンスは `ake-sql/keywords/LICENSE-duckdb` を参照する。
 
 /// 予約語。
 const RESERVED: &[&str] = &[

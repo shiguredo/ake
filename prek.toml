@@ -136,7 +136,7 @@ id = "vp-build-wasm"
 name = "vp run build:wasm"
 entry = "bash -c 'cd js && vp run build:wasm'"
 language = "system"
-files = "^(js/|src/|wasm/|sql/|sql-iceberg/|sql-wasm/|Cargo\\.(toml|lock)$)"
+files = "^(js/|ake/|ake-wasm/|ake-sql/|ake-sql-iceberg/|ake-sql-wasm/|Cargo\\.(toml|lock)$)"
 pass_filenames = false
 priority = 29
 
@@ -147,7 +147,7 @@ id = "vp-check"
 name = "vp check"
 entry = "bash -c 'cd js && vp check'"
 language = "system"
-files = "^(js|wasm|sql|sql-iceberg|sql-wasm)/"
+files = "^(js|ake-wasm|ake-sql|ake-sql-iceberg|ake-sql-wasm)/"
 pass_filenames = false
 priority = 30
 
@@ -157,7 +157,7 @@ id = "vp-typecheck"
 name = "tsc --noEmit"
 entry = "bash -c 'cd js && vp run typecheck'"
 language = "system"
-files = "^(js|wasm|sql|sql-iceberg|sql-wasm)/"
+files = "^(js|ake-wasm|ake-sql|ake-sql-iceberg|ake-sql-wasm)/"
 pass_filenames = false
 priority = 31
 
@@ -169,7 +169,7 @@ id = "vp-test"
 name = "vp test"
 entry = "bash -c 'cd js && vp test run'"
 language = "system"
-files = "^(js/|src/|wasm/|sql/|sql-iceberg/|sql-wasm/|Cargo\\.(toml|lock)$)"
+files = "^(js/|ake/|ake-wasm/|ake-sql/|ake-sql-iceberg/|ake-sql-wasm/|Cargo\\.(toml|lock)$)"
 pass_filenames = false
 stages = ["pre-push"]
 priority = 32

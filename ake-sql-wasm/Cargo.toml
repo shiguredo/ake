@@ -18,6 +18,6 @@ ake-sql.workspace = true
 # Iceberg のスキャン層
 ake-sql-iceberg.workspace = true
 # スナップショットの入力をまとめて受け取るための境界の JSON を読む
-nojson = { version = "0.3", default-features = false }
+nojson.workspace = true
 # JavaScript との境界のコードと TypeScript の型定義の生成
-wasm-bindgen = "0.2"
+wasm-bindgen.workspace = true
