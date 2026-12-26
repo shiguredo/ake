@@ -96,6 +96,7 @@ function openTestStore(options: TestStoreOptions): Promise<IcebergStore> {
     batchIntervalMs,
     initialWallOffsetMs,
     tickIntervalMs,
+    beforeSchemaRewrite,
     ...publicOptions
   } = options;
   return openIcebergStoreInternal(publicOptions, {
@@ -105,6 +106,7 @@ function openTestStore(options: TestStoreOptions): Promise<IcebergStore> {
     ...(batchIntervalMs === undefined ? {} : { batchIntervalMs }),
     ...(initialWallOffsetMs === undefined ? {} : { initialWallOffsetMs }),
     ...(tickIntervalMs === undefined ? {} : { tickIntervalMs }),
+    ...(beforeSchemaRewrite === undefined ? {} : { beforeSchemaRewrite }),
   });
 }
 
@@ -7944,6 +7946,78 @@ async function capacityRetentionSchemaRetiredScenario(): Promise<Record<string, 
 }
 
 /**
+ * 容量で落としたウィンドウの開いているセグメントを、スキーマ書き換えの対象にしない
+ *
+ * スキーマを先に広げてから古いウィンドウ W に行を追加し、W を容量で落とす。スキーマの
+ * 書き換えの直前にエンジンをティックさせ、W の開いているセグメントを確定させる。
+ * `#rewriteUnpublishedSegments` は確定した W のセグメントを退役ウィンドウとして扱い、
+ * 書き換えて公開しない。compact() の直後にカタログのデータファイルが増えないことを確かめる。
+ */
+async function capacityRetentionSchemaRewriteScenario(): Promise<Record<string, unknown>> {
+  const directory = newDirectory("cap-schema-rewrite");
+  const catalogName = catalogNameOf(directory);
+  const hourMs = 3_600_000;
+  const hourStart = Math.floor(Date.now() / hourMs) * hourMs;
+  const windowStart = hourStart - 2 * hourMs;
+  const nextBoundary = windowStart + hourMs;
+  const options = capacityTestOptionsOf(directory, catalogName);
+  // 1. W にカタログへ公開済みのデータを作る
+  const seed = await openTestStore({
+    ...options,
+    initialWallOffsetMs: windowStart - Date.now(),
+  });
+  try {
+    const table = await seed.openTable(BASIC_TABLE, BASIC_SCHEMA);
+    for (let row = 0; row < 5; row += 1) {
+      table.append({ id: row, value: row, name: `old-${row}` });
+    }
+    await seed.commit();
+  } finally {
+    await seed.close();
+  }
+  // 2. W の終了直前に開き、スキーマを広げて W の開いているセグメントを作る
+  const holder: { store?: IcebergStore } = {};
+  const maintenance = await openTestStore({
+    ...options,
+    retention: { maxBytes: 1 },
+    initialWallOffsetMs: nextBoundary - CAPACITY_BOUNDARY_MARGIN_MS - Date.now(),
+    tickIntervalMs: 3_600_000,
+    batchIntervalMs: 10,
+    beforeSchemaRewrite: async () => {
+      // 書き換えの対象を取る直前にエンジンを 1 回ティックさせ、W の開いているセグメントを確定させる
+      if (holder.store !== undefined) {
+        await storeInternalOperations(holder.store).advanceClock(6000);
+      }
+    },
+  });
+  holder.store = maintenance;
+  let afterCompactFiles: number;
+  let remainingRows: number;
+  try {
+    // カタログのファイルは BASIC スキーマなので、EXTENDED を開くとスキーマ変更が保留される
+    const table = await maintenance.openTable(BASIC_TABLE, EXTENDED_SCHEMA);
+    for (let row = 0; row < 5; row += 1) {
+      table.append({ id: 100 + row, value: row, name: `open-${row}` });
+    }
+    table.flush();
+    // 保守用の時計だけを境界の先へ進める。エンジンのティックはまだ起こさない
+    await storeInternalOperations(maintenance).advanceMaintenanceClock(
+      CAPACITY_BOUNDARY_MARGIN_MS + 500,
+    );
+    await maintenance.compact();
+    const afterCompact = await capacityCatalogStateOf(directory, BASIC_TABLE);
+    afterCompactFiles = afterCompact.dataFileCount;
+    await maintenance.commit();
+    const rows = await maintenance.read(BASIC_TABLE);
+    remainingRows = rows.length;
+  } finally {
+    await maintenance.close();
+    await destroyIcebergStorage(directory, catalogName);
+  }
+  return { afterCompactFiles, remainingRows };
+}
+
+/**
  * 容量の上限の設定を検証する
  *
  * 不正な値はストアを開く前に拒否する。
@@ -8131,6 +8205,10 @@ const SCENARIOS: readonly {
   {
     name: "capacity_retention_schema_retired",
     run: capacityRetentionSchemaRetiredScenario,
+  },
+  {
+    name: "capacity_retention_schema_rewrite",
+    run: capacityRetentionSchemaRewriteScenario,
   },
   { name: "capacity_retention_config", run: capacityRetentionConfigScenario },
   { name: "large_events", run: largeEventsScenario },

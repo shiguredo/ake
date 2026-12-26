@@ -308,6 +308,13 @@ export interface IcebergStoreInternalOptions {
    * 使う。省略した場合は低レベル Store の既定値になる。
    */
   readonly tickIntervalMs?: number;
+  /**
+   * テスト専用: スキーマを書き換える直前に呼ぶフック
+   *
+   * 書き換えの対象を取る前にエンジンのティックを進め、開いているセグメントを確定させた
+   * 状態を作るために E2E テストで使う。省略した場合は何もしない。
+   */
+  readonly beforeSchemaRewrite?: () => Promise<void>;
 }
 
 /** metadata.json の partition spec の 2 つが、フィールドの並びまで同じかどうかを返す */
@@ -1338,6 +1345,7 @@ export class IcebergStore {
   readonly #compaction: Required<CompactionOptions>;
   readonly #snapshotRetention: Required<SnapshotRetentionOptions> | false;
   readonly #retention: NormalizedRetentionOptions;
+  readonly #beforeSchemaRewrite: (() => Promise<void>) | undefined;
   /**
    * 容量で落としたが、まだエンジンにセグメントが残っている時間ウィンドウ
    *
@@ -1417,6 +1425,7 @@ export class IcebergStore {
     snapshotRetention: Required<SnapshotRetentionOptions> | false,
     retention: NormalizedRetentionOptions,
     startupExpiryCandidates: StartupExpiryCandidates,
+    beforeSchemaRewrite: (() => Promise<void>) | undefined,
   ) {
     this.#store = store;
     this.#catalog = catalog;
@@ -1428,6 +1437,7 @@ export class IcebergStore {
     this.#compaction = compaction;
     this.#snapshotRetention = snapshotRetention;
     this.#retention = retention;
+    this.#beforeSchemaRewrite = beforeSchemaRewrite;
     this.startupExpiryCandidates = Object.freeze(startupExpiryCandidates);
   }
 
@@ -1550,6 +1560,7 @@ export class IcebergStore {
         snapshotRetention,
         retention,
         await startupExpiryCandidatesOf(catalog, store, retention.maxAgeMs, tableAges),
+        internal.beforeSchemaRewrite,
       );
       termination.store = icebergStore;
       // テスト専用の時計の操作を、包んでいるストアのものとして使えるようにする。配布
@@ -2811,6 +2822,8 @@ export class IcebergStore {
    * 公開はしない。呼び出し側が、返したスナップショットを閉じる。
    */
   async #rewriteSchemas(): Promise<SchemaRewriteResult> {
+    // テスト専用: 書き換えの対象を取る前に、開いているセグメントを確定させた状態を作る
+    await this.#beforeSchemaRewrite?.();
     const before = await this.#store.snapshotWithoutLease();
     let after: Snapshot | undefined;
     // 書き直しに成功した出力のパスである。失敗したときに退役させる対象は、このパスだけで

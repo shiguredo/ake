@@ -640,6 +640,7 @@ test("容量の上限の境界と嫌がらせ試験を検証する", async ({ pa
       "capacity_retention_compact",
       "capacity_retention_schema_compact",
       "capacity_retention_schema_retired",
+      "capacity_retention_schema_rewrite",
       "capacity_retention_config",
     ],
     false,
@@ -795,6 +796,12 @@ test("容量の上限の境界と嫌がらせ試験を検証する", async ({ pa
   assert.equal(schemaRetired.details["afterCompactFiles"], 1);
   assert.equal(schemaRetired.details["afterCommitFiles"], 1);
   assert.deepEqual(schemaRetired.details["rowIds"], [200, 201, 202, 203, 204]);
+
+  // 容量で落としたウィンドウの開いているセグメントをスキーマ書き換えで公開しない
+  const schemaRewrite = scenarioOf(results, "capacity_retention_schema_rewrite");
+  assertSucceeded(schemaRewrite);
+  assert.equal(schemaRewrite.details["afterCompactFiles"], 0);
+  assert.equal(schemaRewrite.details["remainingRows"], 0);
 
   // 不正な値はストアを開く前に拒否する
   const config = scenarioOf(results, "capacity_retention_config");
