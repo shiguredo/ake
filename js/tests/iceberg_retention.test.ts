@@ -39,6 +39,19 @@ function hourSpecOfTable(_table: string, specId: number) {
   return specOf(specId);
 }
 
+/** spec 0 と spec 1 のどちらも hour を持つテーブルの、テーブル付きの spec 取得 */
+function evolvedHourSpecOfTable(_table: string, specId: number) {
+  return specId === 0 || specId === 1 ? HOUR_SPEC : undefined;
+}
+
+/** テーブル a は hour、テーブル b は day の spec 0 を持つ場合の spec 取得 */
+function hourOrDaySpecOfTable(table: string, specId: number) {
+  if (specId !== 0) {
+    return;
+  }
+  return table === "a" ? HOUR_SPEC : [{ transform: "day" } as const];
+}
+
 /** spec 0 を hour、spec 1 を string identity とするテーブルの spec。spec を変更したテーブルを表す */
 const EVOLVED_SPECS: ReadonlyMap<number, readonly PartitionDefinition[]> = new Map<
   number,
@@ -214,9 +227,10 @@ test("容量の候補は完了済みの時間ウィンドウを古い順に選�
   const a0 = dataFile(0, "000000");
   const a1 = dataFile(hour, "000000");
   const a2 = dataFile(2 * hour, "000000");
+  const a3 = dataFile(3 * hour, "000000");
   const b0 = { relativePath: "tables/b/p/0/000000.parquet", partitionStartMs: 0 };
   const tables = [
-    { table: "a", files: [a0, a1, a2] },
+    { table: "a", files: [a0, a1, a2, a3] },
     { table: "b", files: [b0] },
   ];
 
@@ -236,15 +250,24 @@ test("容量の候補は完了済みの時間ウィンドウを古い順に選�
   assert.equal(next?.table, "b");
   assert.equal(next?.startMs, 0n);
 
-  // 現在のウィンドウは、終了時刻がロジカルウォールより後なので候補にしない
+  // 現在と未来のウィンドウは、終了時刻がロジカルウォールより後なので候補にしない
   assert.isUndefined(
     oldestCapacityWindowOf(
-      [{ table: "a", files: [a2] }],
+      [{ table: "a", files: [a2, a3] }],
       hourSpecOfTable,
       logicalWallMs,
       new Set(),
     ),
   );
+
+  // 終了時刻がロジカルウォールと同じウィンドウは、完了済みとして候補にする
+  const boundary = oldestCapacityWindowOf(
+    [{ table: "a", files: [a1] }],
+    hourSpecOfTable,
+    logicalWallMs,
+    new Set(),
+  );
+  assert.deepEqual(boundary?.files, [a1]);
 });
 
 test("複合パーティションは同じ時間ウィンドウの値パーティションをまとめて候補にする", () => {
@@ -284,4 +307,44 @@ test("値 transform だけの spec と開始時刻のないファイルは容量
       new Set(),
     ),
   );
+});
+
+test("partition evolution の spec をまたいで時間ウィンドウを分けて選ぶ", () => {
+  const spec0 = { relativePath: "tables/a/p/0/000000.parquet", partitionStartMs: 0 };
+  const spec1 = { relativePath: "tables/a/p/v1_0/000000.parquet", partitionStartMs: 0 };
+  const tables = [{ table: "a", files: [spec0, spec1] }];
+
+  // 同じ開始時刻と終了時刻でも、spec が違えば別のウィンドウとして扱う
+  const oldest = oldestCapacityWindowOf(tables, evolvedHourSpecOfTable, 3_600_000n, new Set());
+  assert.equal(oldest?.specId, 0);
+  assert.deepEqual(oldest?.files, [spec0]);
+
+  // spec 0 を除くと、spec 1 のウィンドウが候補になる
+  const next = oldestCapacityWindowOf(
+    tables,
+    evolvedHourSpecOfTable,
+    3_600_000n,
+    new Set([spec0.relativePath]),
+  );
+  assert.equal(next?.specId, 1);
+  assert.deepEqual(next?.files, [spec1]);
+});
+
+test("テーブルごとの spec の時間 transform で終了時刻を決める", () => {
+  const hour = 3_600_000;
+  const day = 24 * hour;
+  const fileA = { relativePath: "tables/a/p/0/000000.parquet", partitionStartMs: 0 };
+  const fileB = { relativePath: "tables/b/p/0/000000.parquet", partitionStartMs: 0 };
+  const oldest = oldestCapacityWindowOf(
+    [
+      { table: "a", files: [fileA] },
+      { table: "b", files: [fileB] },
+    ],
+    hourOrDaySpecOfTable,
+    BigInt(day),
+    new Set(),
+  );
+  // 同じ開始時刻でも、テーブル a は hour、テーブル b は day の終了時刻を使う
+  assert.equal(oldest?.table, "a");
+  assert.equal(oldest?.endMs, BigInt(hour));
 });

@@ -86,7 +86,12 @@ import {
 import type { DroppedRows, SegmentInfo, Snapshot, StorageFailure, StoreOptions } from "../store.ts";
 import type { CompactionResult, StartupExpiryCandidates } from "../wasm.ts";
 import { IcebergCatalog, lastUpdatedMsOf, toIcebergCatalogRecord } from "./catalog.ts";
-import type { CatalogDeleteFile, CatalogRecord, IcebergCatalogDataFile } from "./catalog.ts";
+import type {
+  CatalogDeleteFile,
+  CatalogRecord,
+  IcebergCatalogDataFile,
+  RetiredCapacityWindow,
+} from "./catalog.ts";
 import {
   catalogFieldsOf,
   currentSnapshotTotalFilesSizeOfMetadata,
@@ -137,6 +142,7 @@ import {
   readTableRows,
 } from "./read.ts";
 import {
+  capacityWindowKeyOf,
   ensureRetentionCovers,
   expiryCutoffOf,
   normalizeIcebergRetention,
@@ -292,6 +298,13 @@ export interface IcebergStoreInternalOptions {
    * Store の既定値になる。
    */
   readonly batchIntervalMs?: number;
+  /**
+   * テスト専用: エンジンのティック間隔のミリ秒
+   *
+   * エンジンの論理時計を進めずに、保守用の時計だけを進める競合を作るために E2E テストで
+   * 使う。省略した場合は低レベル Store の既定値になる。
+   */
+  readonly tickIntervalMs?: number;
 }
 
 /** metadata.json の partition spec の 2 つが、フィールドの並びまで同じかどうかを返す */
@@ -1054,10 +1067,62 @@ function dataBytesOf(record: CatalogRecord): bigint {
   return bytes;
 }
 
+/** 時間で期限切れにするデータファイルのパスを集め、そのバイト数の合計を返す */
+function collectTimeExpiredFiles(
+  current: CatalogRecord,
+  deadline: bigint,
+  specOf: (specId: number) => readonly PartitionDefinition[] | undefined,
+  paths: Set<string>,
+): bigint {
+  let bytes = 0n;
+  for (const file of current.dataFiles) {
+    const end = partitionEndOf(file, specOf);
+    if (end !== undefined && end <= deadline) {
+      paths.add(file.relativePath);
+      bytes += BigInt(file.sizeInBytes);
+    }
+  }
+  return bytes;
+}
+
 /** 容量の判定で使う、Puffin ファイル 1 つ分の情報 */
 interface PuffinReferences {
   readonly size: bigint;
   readonly references: Set<string>;
+}
+
+/** 時間で落とすデータファイルの分だけを除いた、残る Puffin の合計バイト数を返す */
+function remainingPuffinBytesOf(
+  puffins: ReadonlyMap<string, PuffinReferences>,
+  timeExpiredPaths: ReadonlySet<string>,
+): bigint {
+  let bytes = 0n;
+  for (const puffin of puffins.values()) {
+    let remains = false;
+    for (const path of puffin.references) {
+      if (!timeExpiredPaths.has(path)) {
+        remains = true;
+        break;
+      }
+    }
+    if (remains) {
+      bytes += puffin.size;
+    }
+  }
+  return bytes;
+}
+
+/** 容量の候補にできるテーブルの、現行版のデータファイルを返す */
+function maintainableCapacityTables(
+  currents: ReadonlyMap<string, CatalogRecord | undefined>,
+): { table: string; files: readonly IcebergCatalogDataFile[] }[] {
+  const tables: { table: string; files: readonly IcebergCatalogDataFile[] }[] = [];
+  for (const [table, current] of currents) {
+    if (current !== undefined && canMaintainRecord(current)) {
+      tables.push({ table, files: current.dataFiles });
+    }
+  }
+  return tables;
 }
 
 /** Puffin ファイルのサイズと、削除ベクターが参照するデータファイルを記録する */
@@ -1213,6 +1278,14 @@ export class IcebergStore {
   readonly #compaction: Required<CompactionOptions>;
   readonly #snapshotRetention: Required<SnapshotRetentionOptions> | false;
   readonly #retention: NormalizedRetentionOptions;
+  /**
+   * 容量で落としたが、まだエンジンにセグメントが残っている時間ウィンドウ
+   *
+   * 容量で落としたウィンドウに属する未確定のセグメントは、次の commit で確定して
+   * 再公開されることがある。落としたウィンドウを覚えておき、次の保守で同じウィンドウの
+   * セグメントを確定済みの一覧から外す。
+   */
+  readonly #retiredCapacityWindows = new Map<string, RetiredCapacityWindow>();
   /** 期限切れに見えるが、エンジンの起動時はまだ削除しないデータ */
   readonly startupExpiryCandidates: StartupExpiryCandidates;
   /** 既定値を補ったストア全体の保持設定 */
@@ -1395,6 +1468,9 @@ export class IcebergStore {
           ...(internal.initialWallOffsetMs === undefined
             ? {}
             : { initialWallOffsetMs: internal.initialWallOffsetMs }),
+          ...(internal.tickIntervalMs === undefined
+            ? {}
+            : { tickIntervalMs: internal.tickIntervalMs }),
           onTerminate: () => {
             const current = termination.store;
             if (current !== undefined) {
@@ -2611,6 +2687,7 @@ export class IcebergStore {
     rewrittenPaths: Set<string>,
     outputPaths: Set<string>,
     preRetiredPaths: Set<string>,
+    retiredFiles: ReadonlySet<string>,
   ): Promise<void> {
     const currentSegments = snapshot.segments.filter(
       (segment) => segment.table === table && currentDataPaths.has(segment.path),
@@ -2622,6 +2699,8 @@ export class IcebergStore {
         segment.table === table &&
         !retainedPaths.has(segment.path) &&
         !this.#supersededSegmentPaths.has(segment.path) &&
+        !this.#isRetiredCapacitySegment(segment) &&
+        !retiredFiles.has(segment.path) &&
         !currentSegments.some((current) => rangesOverlap(current, segment));
       if (unpublished) {
         // パーティションのディレクトリまでをキーにする。値 transform のパーティションは
@@ -2682,6 +2761,9 @@ export class IcebergStore {
     try {
       const previousRecords = await this.#loadRecords();
       const retainedPaths = await this.#retainedPathsOf();
+      // 削除待ちのファイルは、削除が完了するまで未公開のセグメントとして書き換えない。
+      // 書き換えると、削除待ちのウィンドウのデータが新しい版へ再公開されるためである
+      const retiredFiles = new Set(await this.#catalog.retiredFiles());
       const currentDataPaths = new Set<string>();
       for (const record of previousRecords.values()) {
         for (const path of dataPathsOf(record)) {
@@ -2722,6 +2804,7 @@ export class IcebergStore {
             rewrittenUnpublishedPaths,
             unpublishedOutputPaths,
             preRetiredPaths,
+            retiredFiles,
           );
         }
       }
@@ -2807,6 +2890,7 @@ export class IcebergStore {
           rewrite.outputs,
           rewrite.replaced,
           new Set(rewrite.replacedUnpublished.map((segment) => segment.path)),
+          new Set(this.#pendingSchemaChanges),
         );
       } catch (error) {
         // 公開できなかった未公開セグメントの書き直しの出力も、一覧から外して削除待ちに載せる
@@ -2867,6 +2951,7 @@ export class IcebergStore {
   async #publishAndExpire(
     publications: readonly CatalogPublication[],
     unusedPaths: ReadonlySet<string> = new Set(),
+    retiredCapacityWindows?: readonly RetiredCapacityWindow[],
   ): Promise<void> {
     const records = publications.map(({ record }) => record);
     const expiredVersions = new Map<string, number[]>();
@@ -2916,8 +3001,13 @@ export class IcebergStore {
         }
       }
     }
-    if (records.length > 0 || candidates.size > 0) {
-      await this.#catalog.publishMaintenance(records, expiredVersions, candidates);
+    if (records.length > 0 || candidates.size > 0 || retiredCapacityWindows !== undefined) {
+      await this.#catalog.publishMaintenance(
+        records,
+        expiredVersions,
+        candidates,
+        retiredCapacityWindows,
+      );
     }
     // spec だけの変更は削除の版でも公開する。公開後も変更を残すと、別のタブが公開した
     // 新しい spec を巻き戻してしまう。カラム追加を伴う変更は、削除ではまだ公開せず、
@@ -2946,6 +3036,29 @@ export class IcebergStore {
     return history;
   }
 
+  /** カタログに保存された、容量で落とした時間ウィンドウを読み直す */
+  async #refreshRetiredCapacityWindows(): Promise<void> {
+    const windows = await this.#catalog.loadRetiredCapacityWindows();
+    this.#retiredCapacityWindows.clear();
+    for (const window of windows) {
+      this.#retiredCapacityWindows.set(capacityWindowKeyOf(window), window);
+    }
+  }
+
+  /** 容量で落としたウィンドウに属するエンジンのセグメントかを返す */
+  #isRetiredCapacitySegment(segment: SegmentInfo): boolean {
+    if (!isTimePartitionSegment(segment)) {
+      return false;
+    }
+    return this.#retiredCapacityWindows.has(
+      capacityWindowKeyOf({
+        table: segment.table,
+        specId: segment.partitionSpecId,
+        startMs: segment.partitionStartMs,
+      }),
+    );
+  }
+
   /**
    * 期限切れパーティションと、容量の上限を超えた古いパーティションを、新しい Iceberg の
    * スナップショットから外す
@@ -2953,6 +3066,10 @@ export class IcebergStore {
    * 時間による期限切れと容量による削除は同じ保守でまとめて公開する。容量による削除は
    * 1 回の保守で 1 つの時間ウィンドウに絞り、削除するファイルと書き換えるメタデータの量を
    * 抑える。上限を下回るまで複数回の保守が必要になることがある。
+   *
+   * `allowCapacity` が false の場合は新しい容量のウィンドウを選ばない。容量で落とした
+   * ウィンドウのうち、まだエンジンにセグメントが残っているものは、次の保守で同じウィンドウの
+   * セグメントを確定済みの一覧から外す。
    */
   async #expireData(allowCapacity = true): Promise<void> {
     // 別のタブで保存した期間も、まだ開いていないテーブルの期間も反映する
@@ -2962,9 +3079,15 @@ export class IcebergStore {
     const logicalWallMs = BigInt(clock.wallMs) + BigInt(clock.elapsedMs);
     const timeGracePassed =
       clock.elapsedMs >= maxAgeMs || [...ages.values()].some((age) => clock.elapsedMs >= age);
+    // 別のタブが容量で落としたウィンドウも、このタブの保守で退役させる
+    await this.#refreshRetiredCapacityWindows();
     // 容量の上限がなく、どのテーブルも起動後の猶予を過ぎていなければ、ファイルやカタログを
     // 走査しない。容量の上限がある場合は、上限を超えていないかを確かめるために読む
-    if ((maxBytes === undefined || !allowCapacity) && !timeGracePassed) {
+    if (
+      (maxBytes === undefined || !allowCapacity) &&
+      !timeGracePassed &&
+      this.#retiredCapacityWindows.size === 0
+    ) {
       return;
     }
     // パーティションの終了時刻は、テーブルの partition spec の時間 transform から決まる。
@@ -2989,27 +3112,10 @@ export class IcebergStore {
       deadlines.set(table, expiryCutoffOf(ages.get(table) ?? maxAgeMs, clock));
     }
 
-    // 時間で期限切れにするデータファイルを先に集める。容量の判定では、この分を差し引いた
-    // 総量と、この分を除いた候補を使う。行リネージを持たないテーブルは実際には落とせない
-    // ため、差し引く対象にしない
-    const timeExpiredPaths = new Set<string>();
-    let timeExpiredDataBytes = 0n;
-    for (const [table, current] of currents) {
-      const deadline = deadlines.get(table);
-      if (current !== undefined && deadline !== undefined && canMaintainRecord(current)) {
-        for (const file of current.dataFiles) {
-          const end = partitionEndOf(file, (specId) => specOf(table, specId));
-          if (end !== undefined && end <= deadline) {
-            timeExpiredPaths.add(file.relativePath);
-            timeExpiredDataBytes += BigInt(file.sizeInBytes);
-          }
-        }
-      }
-    }
-
     // 容量の上限を超えているかを確かめ、超えていれば最も古い完了済みの時間ウィンドウを 1 つ
     // だけ選ぶ。1 回の保守で落とすウィンドウを 1 つに限り、削除するファイルと書き換える
     // メタデータの量を抑える。上限に達するまで複数回の保守が必要になることがある
+    const timeExpiredPaths = new Set<string>();
     let capacityWindow: CapacityWindow<IcebergCatalogDataFile> | undefined;
     if (maxBytes !== undefined && allowCapacity) {
       let dataBytes = 0n;
@@ -3027,38 +3133,50 @@ export class IcebergStore {
           }
         }
       }
-      const remainingDataBytes = dataBytes - timeExpiredDataBytes;
-      let remainingPuffinBytes = 0n;
+      // 上限を超えていない場合は、時間で落とす分を差し引く前の時点で既に上限以下である。
+      // データファイルを 1 件ずつ走査せずに、ここで容量の判定を終える
+      let grossPuffinBytes = 0n;
       for (const puffin of puffins.values()) {
-        let remains = false;
-        for (const path of puffin.references) {
-          if (!timeExpiredPaths.has(path)) {
-            remains = true;
-            break;
-          }
-        }
-        if (remains) {
-          remainingPuffinBytes += puffin.size;
-        }
+        grossPuffinBytes += puffin.size;
       }
-      if (remainingDataBytes + remainingPuffinBytes > BigInt(maxBytes)) {
-        // 行リネージを持たないテーブルは保守用のスナップショットを組み立てられないため、
-        // 容量の候補から外す。候補に残すと、落とせないウィンドウで古い順の選択が止まる
-        const tables: { table: string; files: readonly IcebergCatalogDataFile[] }[] = [];
+      if (dataBytes + grossPuffinBytes > BigInt(maxBytes)) {
+        // 時間で期限切れにするデータファイルを先に集める。容量の判定では、この分を差し引いた
+        // 総量と、この分を除いた候補を使う。行リネージを持たないテーブルは実際には落とせない
+        // ため、差し引く対象にしない
+        let timeExpiredDataBytes = 0n;
         for (const [table, current] of currents) {
-          if (current !== undefined && canMaintainRecord(current)) {
-            tables.push({ table, files: current.dataFiles });
+          const deadline = deadlines.get(table);
+          if (current !== undefined && deadline !== undefined && canMaintainRecord(current)) {
+            timeExpiredDataBytes += collectTimeExpiredFiles(
+              current,
+              deadline,
+              (specId) => specOf(table, specId),
+              timeExpiredPaths,
+            );
           }
         }
-        capacityWindow = oldestCapacityWindowOf(tables, specOf, logicalWallMs, timeExpiredPaths);
+        const remainingDataBytes = dataBytes - timeExpiredDataBytes;
+        const remainingPuffinBytes = remainingPuffinBytesOf(puffins, timeExpiredPaths);
+        if (remainingDataBytes + remainingPuffinBytes > BigInt(maxBytes)) {
+          // 行リネージを持たないテーブルは保守用のスナップショットを組み立てられないため、
+          // 容量の候補から外す。候補に残すと、落とせないウィンドウで古い順の選択が止まる
+          const tables = maintainableCapacityTables(currents);
+          capacityWindow = oldestCapacityWindowOf(tables, specOf, logicalWallMs, timeExpiredPaths);
+        }
       }
     }
 
-    // 時間で期限切れにするエンジンのセグメントと、容量で落とすウィンドウのセグメントを
+    // 時間で期限切れにするエンジンのセグメントと、容量で落としたウィンドウのセグメントを
     // 確定済みの一覧から外す。カタログのファイルだけを消すと、次の commit で未公開の
     // セグメントが再公開される
+    const capacityWindowKey =
+      capacityWindow === undefined ? undefined : capacityWindowKeyOf(capacityWindow);
     const expiredSegments = new Set<string>();
-    if (timeGracePassed || capacityWindow !== undefined) {
+    if (
+      timeGracePassed ||
+      capacityWindowKey !== undefined ||
+      this.#retiredCapacityWindows.size > 0
+    ) {
       const snapshot = await this.#store.snapshotWithoutLease();
       try {
         for (const segment of snapshot.segments) {
@@ -3074,12 +3192,17 @@ export class IcebergStore {
               ? undefined
               : specPartitionEndOf(spec, BigInt(segment.partitionStartMs));
           const timeExpired = deadline !== undefined && end !== undefined && end <= deadline;
+          const segmentWindowKey = isTime
+            ? capacityWindowKeyOf({
+                table: segment.table,
+                specId: segment.partitionSpecId,
+                startMs: BigInt(segment.partitionStartMs),
+              })
+            : undefined;
           const capacityExpired =
-            capacityWindow !== undefined &&
-            isTime &&
-            segment.table === capacityWindow.table &&
-            segment.partitionSpecId === capacityWindow.specId &&
-            BigInt(segment.partitionStartMs) === capacityWindow.startMs;
+            segmentWindowKey !== undefined &&
+            (segmentWindowKey === capacityWindowKey ||
+              this.#retiredCapacityWindows.has(segmentWindowKey));
           if (timeExpired || capacityExpired) {
             expiredSegments.add(segment.path);
           }
@@ -3126,9 +3249,35 @@ export class IcebergStore {
         }
       }
     }
-    if (publications.length > 0 || expiredSegments.size > 0) {
+    let retiredCapacityWindows: readonly RetiredCapacityWindow[] | undefined;
+    if (
+      capacityWindow !== undefined &&
+      publications.some(({ record }) => record.table === capacityWindow.table)
+    ) {
+      const key = capacityWindowKeyOf(capacityWindow);
+      if (!this.#retiredCapacityWindows.has(key)) {
+        this.#retiredCapacityWindows.set(key, {
+          table: capacityWindow.table,
+          specId: capacityWindow.specId,
+          startMs: Number(capacityWindow.startMs),
+        });
+        retiredCapacityWindows = [...this.#retiredCapacityWindows.values()];
+      }
+    }
+    if (!allowCapacity && this.#retiredCapacityWindows.size > 0) {
+      // commit の 2 回目の判定では、commit が開いているセグメントをすべて確定させている。
+      // ここまでで残っている容量のウィンドウのセグメントは削除待ちへ登録し終えている。
+      // 登録に失敗した場合はカタログの記憶が残り、次の保守で再試行する
+      this.#retiredCapacityWindows.clear();
+      retiredCapacityWindows = [];
+    }
+    if (
+      publications.length > 0 ||
+      expiredSegments.size > 0 ||
+      retiredCapacityWindows !== undefined
+    ) {
       // 期限切れの版を外す処理と、参照を失ったファイルの削除待ちへの登録を一緒に行う。
-      await this.#publishAndExpire(publications, expiredSegments);
+      await this.#publishAndExpire(publications, expiredSegments, retiredCapacityWindows);
     }
   }
 
@@ -3307,6 +3456,7 @@ export class IcebergStore {
     outputs: readonly SegmentInfo[],
     replaced: readonly SegmentInfo[],
     retiredPaths: ReadonlySet<string> = new Set(),
+    schemaChangedTables: ReadonlySet<string> = new Set(),
   ): Promise<readonly string[]> {
     const publishedTables: string[] = [];
     try {
@@ -3328,36 +3478,18 @@ export class IcebergStore {
           };
           const replacedOfTable = replaced.filter((segment) => segment.table === table);
           const outputsOfTable = outputs.filter((segment) => segment.table === table);
-          // カタログのデータファイルを置き換えていない場合は、書き直した出力を新しい
-          // ファイルとして公開する。行 ID を引き継ぐ入力がないため、来歴も削除ベクターも
-          // 作り直さない。既存の削除ベクターは #buildRecord が前の版から引き継ぐ
-          let rewrittenFiles:
-            | ReadonlyMap<
-                string,
-                { readonly firstRowId: bigint; readonly dataSequenceNumber: number }
-              >
-            | undefined;
-          let deleteFiles: readonly CatalogDeleteFile[] | undefined;
-          let replacedInputs: readonly SegmentInfo[] | undefined;
-          if (replacedOfTable.length > 0) {
-            ({ rewrittenFiles, deleteFiles } = await this.#replacedArtifacts(
-              table,
-              previous,
-              version,
-              outputsOfTable,
-              replacedOfTable,
-            ));
-            replacedInputs = replacedOfTable;
-          }
+          // スキーマを広げたテーブルは、置き換えるデータファイルが 0 件でも replace の版を
+          // 作る。append のままでは Iceberg のスキーマ拡張の検証に通らない
           publications.push(
-            await this.#buildRecord(
+            await this.#buildCommitRecord(
               table,
               registered,
               tableSnapshot,
               version,
-              replacedInputs,
-              rewrittenFiles,
-              deleteFiles,
+              previous,
+              replacedOfTable,
+              outputsOfTable,
+              schemaChangedTables.has(table) && previous !== undefined,
             ),
           );
           publishedTables.push(table);
@@ -3402,7 +3534,7 @@ export class IcebergStore {
     outputs: readonly SegmentInfo[],
     schemaChanged: boolean,
   ): Promise<CatalogPublication> {
-    // スキーマを広げた commit は、置き換えるファイルが 0 件でも operation を replace に
+    // スキーマを広げた公開は、置き換えるファイルが 0 件でも operation を replace に
     // する。append のままだと、カタログのスキーマと食い違うため、Iceberg のスナップショットを
     // 組み立てられない (データファイルが 1 つも無いテーブルでは置き換えも 0 件になる)
     if (replaced.length === 0 && !schemaChanged) {
@@ -3528,7 +3660,7 @@ export class IcebergStore {
       await this.#reclaimFiles();
       await this.#store.commit();
       // コミットで確定したファイルも、公開前に期限を判定する。容量による削除は 1 回の
-      // commit で 1 ウィンドウに抑えるため、2 回目の判定では行わない
+      // commit で 1 ウィンドウに抑えるため、2 回目の判定では新しいウィンドウを選ばない
       await this.#expireData(false);
       await this.#reclaimFiles();
       // スキーマを広げたテーブルは、既存のファイルを書き直し、通常のコミットと同じ 1 つの版にまとめる
@@ -3568,6 +3700,9 @@ export class IcebergStore {
         replacedByTable.set(segment.table, replaced);
       }
       const retainedPaths = await this.#retainedPathsOf();
+      // 削除待ちのファイルは、削除が完了するまで公開対象にしない。コンパクション中で
+      // 回収が後回しになった場合も、退役したウィンドウのセグメントを再公開しないためである
+      const retiredFiles = new Set(await this.#catalog.retiredFiles());
       const snapshot = await this.#store.snapshot();
       // 公開した後に一覧から外す、置き換え済みの未公開セグメントのパス
       let supersededInputPaths: readonly string[] = [];
@@ -3617,7 +3752,11 @@ export class IcebergStore {
             if (
               replacedPaths.has(path) ||
               supersededPaths.has(path) ||
-              this.#supersededSegmentPaths.has(path)
+              this.#supersededSegmentPaths.has(path) ||
+              (retiredFiles.has(path) &&
+                !previousPaths.has(path) &&
+                !rewriteOutputPaths.has(path)) ||
+              this.#isRetiredCapacitySegment(segment)
             ) {
               return false;
             }
@@ -4286,6 +4425,8 @@ export class IcebergStore {
 
   /** カタログを排他している間に、読み取り用のファイルを残したまま 1 組を書き直す */
   async #compactUnderCatalogLock(minFileCount: number): Promise<CompactionResult> {
+    // 別のタブが容量で落としたウィンドウのセグメントを、未公開のセグメントとして扱わない
+    await this.#refreshRetiredCapacityWindows();
     // スキーマを広げたテーブルと、別のタブのスキーマを取り込んだテーブルは、カタログを
     // 公開する前に、古いスキーマのファイルを書き直す
     if (this.#pendingSchemaChanges.size > 0 || this.#pendingSchemaAdoptions.size > 0) {
@@ -4313,11 +4454,15 @@ export class IcebergStore {
           currentPaths.add(path);
         }
       }
+      // 削除待ちのファイルは、回収が後回しになっていても未公開のセグメントとして扱わない
+      const retiredFiles = new Set(await this.#catalog.retiredFiles());
       const unpublished = before.segments.some(
         (segment) =>
           this.#tables.has(segment.table) &&
           !retainedPaths.has(segment.path) &&
-          !this.#supersededSegmentPaths.has(segment.path),
+          !this.#supersededSegmentPaths.has(segment.path) &&
+          !this.#isRetiredCapacitySegment(segment) &&
+          !retiredFiles.has(segment.path),
       );
       if (unpublished) {
         throw new UnpublishedSegmentsError();

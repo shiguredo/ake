@@ -7,6 +7,7 @@ import assert from "node:assert/strict";
 
 import type { Page } from "@playwright/test";
 
+import { CAPACITY_BOUNDARY_MARGIN_MS } from "./capacity.ts";
 import { test } from "./fixtures.ts";
 import type { ScenarioResult } from "./iceberg_main.ts";
 
@@ -540,7 +541,6 @@ test("Iceberg の自動処理と保持を検証する", async ({ page }) => {
 
   const capacity = scenarioOf(results, "capacity_retention");
   assertSucceeded(capacity);
-  const capacityOldest = capacity.details["oldest"];
   const capacitySecond = capacity.details["second"];
   const capacityThird = capacity.details["third"];
   const capacityFuture = capacity.details["future"];
@@ -557,8 +557,6 @@ test("Iceberg の自動処理と保持を検証する", async ({ page }) => {
   assert.equal(capacity.details["puffinAfterSecond"], true);
   // 古い 2 ウィンドウの 50 行を落とし、残したウィンドウの 1 行を削除した結果である
   assert.equal(capacity.details["remainingRows"], 40);
-  // 落とした古いウィンドウは、次の commit で再公開されない
-  assert.notEqual(capacityOldest, capacitySecond);
 
   for (const name of ["retention_history", "retention_history_only"]) {
     const history = scenarioOf(results, name);
@@ -631,6 +629,13 @@ test("容量の上限の境界と嫌がらせ試験を検証する", async ({ pa
       "capacity_retention_value",
       "capacity_retention_composite",
       "capacity_retention_time",
+      "capacity_retention_puffin",
+      "capacity_retention_puffin_capacity",
+      "capacity_retention_puffin_shared",
+      "capacity_retention_open_segment",
+      "capacity_retention_compact",
+      "capacity_retention_schema_compact",
+      "capacity_retention_schema_retired",
       "capacity_retention_config",
     ],
     false,
@@ -653,7 +658,7 @@ test("容量の上限の境界と嫌がらせ試験を検証する", async ({ pa
   ]);
   assert.equal(active.details["rowCount"], 21);
 
-  // 未開のテーブルも含めて全テーブルをまたいで古い順に落とし、テーブルごとの保持期間は
+  // まだ開いていないテーブルも含めて全テーブルをまたいで古い順に落とし、テーブルごとの保持期間は
   // 容量の順序に使わない
   const tables = scenarioOf(results, "capacity_retention_tables");
   assertSucceeded(tables);
@@ -673,7 +678,7 @@ test("容量の上限の境界と嫌がらせ試験を検証する", async ({ pa
   assert.ok(Number(value.details["initialFiles"]) >= 2);
   assert.equal(value.details["afterCommitFiles"], value.details["initialFiles"]);
   assert.equal(value.details["overLimit"], true);
-  assert.ok(Number(value.details["afterAppendFiles"]) >= Number(value.details["initialFiles"]));
+  assert.equal(value.details["afterAppendFiles"], Number(value.details["initialFiles"]) + 1);
   assert.equal(value.details["rowCount"], 6);
 
   // 複合パーティションは、同じ時間ウィンドウの値パーティションをまとめて落とす
@@ -691,7 +696,67 @@ test("容量の上限の境界と嫌がらせ試験を検証する", async ({ pa
   assert.deepEqual(time.details["afterSecondCommit"], [time.details["active"]]);
   assert.equal(time.details["rowCount"], 10);
 
-  // 不正な値とテーブルごとの指定は、ストレージに触れる前に拒否する
+  // 時間で落とすウィンドウだけを参照する Puffin は、容量の合計から差し引く
+  const puffin = scenarioOf(results, "capacity_retention_puffin");
+  assertSucceeded(puffin);
+  assert.deepEqual(puffin.details["afterWindows"], [
+    puffin.details["third"],
+    puffin.details["active"],
+  ]);
+  assert.deepEqual(puffin.details["afterPuffinPaths"], []);
+  assert.equal(puffin.details["rowCount"], 20);
+
+  // 容量で落とすウィンドウだけを参照する Puffin は、容量の判定で解放する
+  const puffinCapacity = scenarioOf(results, "capacity_retention_puffin_capacity");
+  assertSucceeded(puffinCapacity);
+  assert.deepEqual(puffinCapacity.details["afterFirst"], [
+    puffinCapacity.details["second"],
+    puffinCapacity.details["active"],
+  ]);
+  assert.deepEqual(puffinCapacity.details["afterSecond"], [
+    puffinCapacity.details["second"],
+    puffinCapacity.details["active"],
+  ]);
+  assert.deepEqual(puffinCapacity.details["afterPuffinPaths"], []);
+  assert.equal(puffinCapacity.details["rowCount"], 20);
+
+  // 共有する Puffin を 1 回だけ数えると上限以下なので、どのウィンドウも落とさない
+  const puffinShared = scenarioOf(results, "capacity_retention_puffin_shared");
+  assertSucceeded(puffinShared);
+  assert.deepEqual(puffinShared.details["afterWindows"], puffinShared.details["initialWindows"]);
+  assert.equal(puffinShared.details["rowCount"], 8);
+
+  // 未確定のセグメントが残るウィンドウを容量で落としても、次の commit で再公開しない
+  const openSegment = scenarioOf(results, "capacity_retention_open_segment");
+  assertSucceeded(openSegment);
+  assert.equal(openSegment.details["beforeBoundaryFiles"], 1);
+  assert.equal(openSegment.details["afterCommitFiles"], 0);
+  assert.equal(openSegment.details["remainingRows"], 0);
+
+  // compact() の後に commit しても、落としたウィンドウの未確定セグメントを再公開しない
+  const compact = scenarioOf(results, "capacity_retention_compact");
+  assertSucceeded(compact);
+  assert.equal(compact.details["beforeBoundaryFiles"], 1);
+  assert.equal(compact.details["afterCompactFiles"], 0);
+  assert.equal(compact.details["afterCommitFiles"], 0);
+  assert.equal(compact.details["remainingRows"], 0);
+
+  // 容量で落としたウィンドウ W のデータを、未来のウィンドウ X の未確定セグメントの
+  // スキーマ書き換えと compact で再公開しない
+  const schemaCompact = scenarioOf(results, "capacity_retention_schema_compact");
+  assertSucceeded(schemaCompact);
+  assert.equal(schemaCompact.details["afterCompactFiles"], 1);
+  assert.equal(schemaCompact.details["afterCommitFiles"], 1);
+  assert.deepEqual(schemaCompact.details["rowIds"], [200, 201, 202, 203, 204]);
+
+  // スキーマ変更で確定した容量で落とすウィンドウのセグメントを、compact と commit で公開しない
+  const schemaRetired = scenarioOf(results, "capacity_retention_schema_retired");
+  assertSucceeded(schemaRetired);
+  assert.equal(schemaRetired.details["afterCompactFiles"], 1);
+  assert.equal(schemaRetired.details["afterCommitFiles"], 1);
+  assert.deepEqual(schemaRetired.details["rowIds"], [200, 201, 202, 203, 204]);
+
+  // 不正な値はストアを開く前に拒否する
   const config = scenarioOf(results, "capacity_retention_config");
   assertSucceeded(config);
   const { invalid } = config.details;
@@ -703,11 +768,6 @@ test("容量の上限の境界と嫌がらせ試験を検証する", async ({ pa
   }
   assert.match(String(config.details["stringError"]), /invalid retention\.maxBytes/u);
   assert.match(String(config.details["unknownError"]), /unknown option: retention\.maxAge/u);
-  assert.match(
-    String(config.details["tableMaxAgeMsError"]),
-    /unknown option: retention\.tableMaxAgeMs/u,
-  );
-  assert.match(String(config.details["tableMaxBytesError"]), /retention\.maxBytes/u);
   const { valid } = config.details;
   if (!isRecord(valid)) {
     assert.fail("valid が対応表でない");
@@ -1632,6 +1692,52 @@ test("2 つ目のタブが違う容量の上限を明示すると拒否される
       .evaluate((name) => window.icebergExperiment.destroyIcebergWithRetention(name), directory)
       .catch(() => {});
     await second.close();
+  }
+});
+
+test("別のタブが容量で落としたウィンドウを、このタブの commit が再公開しない", async ({ page }) => {
+  const directory = `iceberg-capacity-cross-${crypto.randomUUID()}`;
+  await page.goto("/iceberg.html");
+  await page.waitForFunction(() => typeof window.icebergExperiment === "object");
+  let second: Page | undefined;
+  try {
+    await page.evaluate((name) => window.icebergExperiment.openCapacityShared(name), directory);
+    await page.evaluate(() => window.icebergExperiment.appendCapacitySharedCommitted());
+    await page.evaluate(() => {
+      window.icebergExperiment.appendCapacitySharedOpen();
+    });
+    // ウィンドウの終了を越えるまで待ち、1 つ目のタブが compact() でウィンドウを落とす
+    await page.waitForTimeout(CAPACITY_BOUNDARY_MARGIN_MS + 500);
+    await page.evaluate(() => window.icebergExperiment.compactCapacityShared());
+    // 1 つ目のタブの compact() が実際にウィンドウを落としたことを確かめる
+    assert.equal(
+      await page.evaluate((name) => window.icebergExperiment.capacityFilesShared(name), directory),
+      0,
+    );
+    second = await page.context().newPage();
+    await second.goto("/iceberg.html");
+    await second.waitForFunction(() => typeof window.icebergExperiment === "object");
+    // 2 つ目のタブは、1 つ目のタブが落としたウィンドウを記憶していない。
+    // commit() が未確定のセグメントを確定させても、再公開してはならない
+    await second.evaluate((name) => window.icebergExperiment.openCapacityShared(name), directory);
+    await second.evaluate(() => window.icebergExperiment.commitCapacityShared());
+    assert.equal(await second.evaluate(() => window.icebergExperiment.readCapacityShared()), 0);
+    assert.equal(
+      await second.evaluate(
+        (name) => window.icebergExperiment.capacityFilesShared(name),
+        directory,
+      ),
+      0,
+    );
+  } finally {
+    if (second !== undefined) {
+      await second.evaluate(() => window.icebergExperiment.closeCapacityShared()).catch(() => {});
+      await second.close();
+    }
+    await page.evaluate(() => window.icebergExperiment.closeCapacityShared()).catch(() => {});
+    await page
+      .evaluate((name) => window.icebergExperiment.destroyCapacityShared(name), directory)
+      .catch(() => {});
   }
 });
 

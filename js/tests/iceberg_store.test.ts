@@ -136,6 +136,8 @@ test("容量の上限はストア全体だけで指定でき、省略時は容�
   assert.equal(store.explicit, true);
   // 省略時は undefined で、容量による削除をしない
   assert.isUndefined(normalizeIcebergRetention().maxBytes);
+  // 容量の上限だけを指定しても、テーブルごとの保持期間の上限は有効にしない
+  assert.isFalse(normalizeIcebergRetention({ maxBytes: 1024 }).explicit);
   // テーブルの保持期間には容量の上限を指定できない
   assert.throws(() => {
     // @ts-expect-error 容量の上限はストア全体だけで指定する
@@ -147,6 +149,20 @@ test("容量の上限はストア全体だけで指定でき、省略時は容�
       normalizeIcebergRetention({ maxBytes });
     }, RangeError);
   }
+  // 不正な値の表示から、実際の値の型と内容が分かる
+  assert.throws(() => {
+    // @ts-expect-error maxBytes は数値だけを受け付ける
+    normalizeIcebergRetention({ maxBytes: "1024" });
+  }, /actual="1024"/u);
+  let objectError: unknown;
+  try {
+    // @ts-expect-error maxBytes は数値だけを受け付ける
+    normalizeIcebergRetention({ maxBytes: { value: 1024 } });
+  } catch (error) {
+    objectError = error;
+  }
+  assert.ok(objectError instanceof RangeError);
+  assert.ok(objectError.message.includes('actual={"value":1024}'));
   // 設定名の間違いは容量の指定として受け付けない
   assert.throws(() => {
     // @ts-expect-error 設定名の間違い
@@ -174,7 +190,7 @@ test("現行スナップショットのデータファイルの合計は summary
       }),
     ),
   );
-  // summary がない場合と、値が 10 進の文字列でない場合は読まない
+  // summary がない場合と、先頭に 0 を付けた表現は読まない
   assert.isUndefined(
     currentSnapshotTotalFilesSizeOfMetadata(
       metadataBytesOf({
@@ -190,6 +206,26 @@ test("現行スナップショットのデータファイルの合計は summary
         "format-version": 3,
         "current-snapshot-id": 10,
         snapshots: [{ "snapshot-id": 10, summary: { "total-files-size": "0042" } }],
+      }),
+    ),
+  );
+  // 壊れた JSON、v3 でない metadata、数値でない現行スナップショット ID は読まない
+  assert.isUndefined(currentSnapshotTotalFilesSizeOfMetadata(new TextEncoder().encode("{")));
+  assert.isUndefined(
+    currentSnapshotTotalFilesSizeOfMetadata(
+      metadataBytesOf({
+        "format-version": 2,
+        "current-snapshot-id": 10,
+        snapshots: [{ "snapshot-id": 10, summary: { "total-files-size": "42" } }],
+      }),
+    ),
+  );
+  assert.isUndefined(
+    currentSnapshotTotalFilesSizeOfMetadata(
+      metadataBytesOf({
+        "format-version": 3,
+        "current-snapshot-id": "10",
+        snapshots: [{ "snapshot-id": 10, summary: { "total-files-size": "42" } }],
       }),
     ),
   );

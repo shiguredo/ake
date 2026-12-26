@@ -263,6 +263,9 @@ export function defaultSpecIdOfMetadata(metadataBytes: Uint8Array): number | und
  * ファイルは含まない。容量の上限を超えているかを、データファイルを 1 件ずつ集計せずに
  * 確かめるために使う。現行スナップショットがない場合や、値が読めない場合は undefined を
  * 返す。
+ *
+ * 根拠: Apache Iceberg Table Spec の「Optional Snapshot Summary Fields」節の
+ * `total-files-size`。仕様は将来変更される可能性がある。
  */
 export function currentSnapshotTotalFilesSizeOfMetadata(
   metadataBytes: Uint8Array,

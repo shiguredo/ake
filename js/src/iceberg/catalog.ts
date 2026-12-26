@@ -217,6 +217,23 @@ export interface CatalogRecord {
   readonly deleteFiles?: readonly CatalogDeleteFile[];
 }
 
+/**
+ * 容量で落としたが、まだエンジンにセグメントが残っている時間ウィンドウ
+ *
+ * タブ間と再起動をまたいで共有するため、カタログの configuration に保存する。
+ * 容量で落としたときに publishMaintenance と同じトランザクションで記録し、commit の
+ * 2 回目の期限判定でセグメントを削除待ちにした後に消す。更新に失敗した場合は記録が
+ * 残るため、次の保守で再試行する。
+ */
+export interface RetiredCapacityWindow {
+  /** ウィンドウが属するテーブル */
+  readonly table: string;
+  /** パーティションが使う partition spec の ID */
+  readonly specId: number;
+  /** 時間 transform のウィンドウの開始時刻 (エポックミリ秒) */
+  readonly startMs: number;
+}
+
 /** メタデータの JSON を復号する */
 const metadataDecoder = new TextDecoder();
 
@@ -701,6 +718,64 @@ export class IcebergCatalog {
   }
 
   /**
+   * 容量で落としたが、まだエンジンにセグメントが残っている時間ウィンドウを読む
+   *
+   * 保存されていない場合は空の配列を返す。壊れた記録は、データを早く消さないよう拒否する。
+   */
+  async loadRetiredCapacityWindows(): Promise<RetiredCapacityWindow[]> {
+    const transaction = this.#database.transaction("configuration", "readonly");
+    const request = transaction.objectStore("configuration").get("retiredCapacityWindows");
+    const value: unknown = await requestResult(request);
+    await transactionDone(transaction);
+    if (value === undefined) {
+      return [];
+    }
+    if (!Array.isArray(value)) {
+      throw new TypeError(
+        `invalid retired capacity windows in iceberg catalog: expected an array, actual=${typeof value}`,
+      );
+    }
+    const windows: RetiredCapacityWindow[] = [];
+    for (const [index, entry] of value.entries()) {
+      if (typeof entry !== "object" || entry === null || Array.isArray(entry)) {
+        throw new TypeError(
+          `invalid retired capacity windows in iceberg catalog: index=${index}, expected an object, actual=${typeof entry}`,
+        );
+      }
+      const table: unknown = Reflect.get(entry, "table");
+      const specId: unknown = Reflect.get(entry, "specId");
+      const startMs: unknown = Reflect.get(entry, "startMs");
+      if (typeof table !== "string") {
+        throw new TypeError(
+          `invalid retired capacity windows in iceberg catalog: index=${index}, field=table, expected=a string, actual=${typeof table}`,
+        );
+      }
+      if (typeof specId !== "number") {
+        throw new TypeError(
+          `invalid retired capacity windows in iceberg catalog: index=${index}, field=specId, expected=a non-negative safe integer, actual=${typeof specId}`,
+        );
+      }
+      if (!Number.isSafeInteger(specId) || specId < 0) {
+        throw new TypeError(
+          `invalid retired capacity windows in iceberg catalog: index=${index}, field=specId, expected=a non-negative safe integer, actual=${specId}`,
+        );
+      }
+      if (typeof startMs !== "number") {
+        throw new TypeError(
+          `invalid retired capacity windows in iceberg catalog: index=${index}, field=startMs, expected=a non-negative safe integer, actual=${typeof startMs}`,
+        );
+      }
+      if (!Number.isSafeInteger(startMs) || startMs < 0) {
+        throw new TypeError(
+          `invalid retired capacity windows in iceberg catalog: index=${index}, field=startMs, expected=a non-negative safe integer, actual=${startMs}`,
+        );
+      }
+      windows.push({ table, specId, startMs });
+    }
+    return windows;
+  }
+
+  /**
    * テーブルのスナップショットを公開する
    *
    * durability を strict にして、永続化を優先する。ただし、これはブラウザへのヒントで
@@ -719,14 +794,22 @@ export class IcebergCatalog {
     await this.publishMaintenance(records, new Map(), new Set());
   }
 
-  /** 新しい版の公開、過去版の期限切れ、削除待ちへの追加をまとめて確定する */
+  /**
+   * 新しい版の公開、過去版の期限切れ、削除待ちへの追加をまとめて確定する
+   *
+   * `retiredCapacityWindows` を渡した場合は、容量で落とした時間ウィンドウの記録も同じ
+   * トランザクションで更新する。undefined の場合は記録を変更しない。
+   */
   async publishMaintenance(
     records: readonly CatalogRecord[],
     expiredVersions: ReadonlyMap<string, readonly number[]>,
     retiredPaths: ReadonlySet<string>,
+    retiredCapacityWindows?: readonly RetiredCapacityWindow[],
   ): Promise<void> {
     const transaction = this.#database.transaction(
-      ["tables", "snapshots", "retired-files"],
+      retiredCapacityWindows === undefined
+        ? ["tables", "snapshots", "retired-files"]
+        : ["tables", "snapshots", "retired-files", "configuration"],
       "readwrite",
       { durability: "strict" },
     );
@@ -746,6 +829,11 @@ export class IcebergCatalog {
     }
     for (const path of retiredPaths) {
       retiredStore.put(path, path);
+    }
+    if (retiredCapacityWindows !== undefined) {
+      transaction
+        .objectStore("configuration")
+        .put(retiredCapacityWindows, "retiredCapacityWindows");
     }
     await transactionDone(transaction);
   }

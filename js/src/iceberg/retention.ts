@@ -125,15 +125,19 @@ function isRecord(value: unknown): value is Readonly<Record<string, unknown>> {
 
 /** エラーメッセージに載せる、不正な値の説明を返す */
 function invalidValueText(value: unknown): string {
-  if (
-    typeof value === "number" ||
-    typeof value === "string" ||
-    typeof value === "boolean" ||
-    typeof value === "bigint" ||
-    value === null ||
-    value === undefined
-  ) {
+  if (typeof value === "number" || typeof value === "boolean" || typeof value === "bigint") {
     return String(value);
+  }
+  if (value === null || value === undefined) {
+    return String(value);
+  }
+  if (typeof value === "string" || typeof value === "object") {
+    try {
+      const text = JSON.stringify(value);
+      return text ?? typeof value;
+    } catch {
+      return typeof value;
+    }
   }
   return typeof value;
 }
@@ -141,8 +145,7 @@ function invalidValueText(value: unknown): string {
 /**
  * 保持設定のオブジェクトを検証し、許可されたキーだけを持つことを確かめる
  *
- * 設定名の間違いを、既定値の指定やテーブルの設定の解除とみなさない。テーブルごとの設定に
- * `maxBytes` を渡された場合は、黙って無視せずに呼び出し側で拒否する。
+ * 設定名の間違いを、既定値の指定やテーブルの設定の解除とみなさない。
  */
 function retentionFieldsOf(
   retention: unknown,
@@ -186,7 +189,12 @@ function storeRetentionFieldsOf(retention: unknown): {
   };
 }
 
-/** テーブルごとの保持設定を検証する。容量の上限はストア全体だけである */
+/**
+ * テーブルごとの保持設定を検証する
+ *
+ * 容量の上限はストア全体だけで指定する。テーブルごとの設定に `maxBytes` を渡された場合は、
+ * 黙って無視せずに拒否する。
+ */
 function tableRetentionFieldsOf(retention: unknown, table: string): { readonly maxAgeMs?: number } {
   if (isRecord(retention) && "maxBytes" in retention) {
     throw new TypeError(`retention.maxBytes is only supported for the store: table=${table}`);
@@ -314,7 +322,7 @@ export function specPartitionEndOf(
 }
 
 /** パーティションの時間ウィンドウ。spec ID と開始時刻で識別する */
-export interface PartitionWindow {
+interface PartitionWindow {
   /** パーティションが使う partition spec の ID */
   readonly specId: number;
   /** 時間 transform のウィンドウの開始時刻 */
@@ -331,7 +339,7 @@ export interface PartitionWindow {
  * 復元する。値 transform だけの spec と、パーティションの開始時刻を復元できないファイルでは
  * undefined を返す。
  */
-export function partitionWindowOf(
+function partitionWindowOf(
   file: { readonly relativePath: string; readonly partitionStartMs?: number },
   specOf: (specId: number) => readonly PartitionDefinition[] | undefined,
 ): PartitionWindow | undefined {
@@ -380,6 +388,15 @@ export interface CapacityWindow<File> {
   readonly endMs: bigint;
   /** ウィンドウに属するデータファイル */
   readonly files: readonly File[];
+}
+
+/** 容量のウィンドウを識別するキーを返す */
+export function capacityWindowKeyOf(window: {
+  readonly table: string;
+  readonly specId: number;
+  readonly startMs: bigint | number;
+}): string {
+  return `${window.table}\u0000${window.specId}\u0000${window.startMs}`;
 }
 
 /** 容量の削除で比べる順序。終了時刻、テーブル名、spec ID、開始時刻の昇順 */
@@ -444,7 +461,7 @@ function addCapacityWindowFile<
   if (window === undefined || window.endMs > logicalWallMs) {
     return;
   }
-  const key = `${table}\u0000${window.specId}\u0000${window.startMs}`;
+  const key = capacityWindowKeyOf({ table, specId: window.specId, startMs: window.startMs });
   const group = groups.get(key);
   if (group === undefined) {
     groups.set(key, {
