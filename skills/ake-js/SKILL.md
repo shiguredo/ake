@@ -174,6 +174,7 @@ import type {
   StorageFailure,
   StorageStatus,
   StoreOptions,
+  TableRetentionOptions,
   UnsupportedOptions,
 } from "@shiguredo/ake";
 ```
@@ -317,6 +318,8 @@ await store.openTable(
 - 保持期間の下限は `"hour"` では 1 時間、`"day"` では 1 日、`"month"` では 28 日。テーブルを開くときは過去の spec も含めて検証する
 - 時間と値を組み合わせたパーティションにも保持期間が適用される。値だけで分けたパーティションは期限切れにならない
 - 起動時点で期限切れに見えるデータは `store.startupExpiryCandidates` で確認できる。ワーカーの起動後、テーブルの保持期間と同じ時間が経過するまでは期限切れとして削除しない。読み取り中のファイルも読み取りが終わるまで削除しない
+
+`Store.open()` の `retention.maxBytes` では、ストア全体で保持するデータファイルと Puffin (削除ベクター) の合計サイズの上限をバイト単位の正の安全な整数で指定します。`maxBytes` はカタログに保存しないため、ストアを開くたびに指定します。省略すると容量による削除をしません。テーブルごとには指定できず、`openTable()` / `openJsonTable()` の `retention` に指定すると `TypeError` になります。上限を超えると、全テーブルの古い完了済みの時間ウィンドウを 1 回の保守で 1 つ落とします。起動直後の猶予は時間による期限切れにだけ適用し、容量による削除は待ちません。
 
 ## コンパクション
 

@@ -41,7 +41,7 @@ await store.close();
 | --- | --- | --- |
 | `directory` | `string` | なし (必須)。OPFS 直下のディレクトリ名 |
 | [`encryption`](#parquet-の暗号化) | `Uint8Array` | 指定なし (平文)。指定する場合は 32 バイトのデータ鍵 |
-| [`retention`](#リテンション) | `RetentionOptions` | データの保持期間は 30 日 |
+| [`retention`](#リテンション) | `RetentionOptions` | 保持期間は 30 日、容量の上限は指定なし |
 | [`compaction`](#コンパクション) | `CompactionOptions` | 12 個以上で自動実行、目標サイズは 64 MiB |
 | [`unsupportedOptions`](#unsupportedoptions-サポート対象外) | `UnsupportedOptions` | 指定なし |
 
@@ -116,20 +116,29 @@ await Store.copyEncrypted(
 
 ### リテンション
 
-`retention.maxAgeMs` に保持期間をミリ秒単位で指定する (正の安全な整数)。リテンションは無効にできない。
+`retention.maxAgeMs` に保持期間をミリ秒単位で指定する (正の安全な整数)。リテンションは無効にできない。`retention.maxBytes` に保持するデータの合計サイズの上限をバイト単位で指定する (正の安全な整数)。`maxBytes` はストア全体だけで指定し、省略した場合は容量による削除をしない。
 
 | 指定する場所 | 適用範囲 | 省略した場合 |
 | --- | --- | --- |
-| `Store.open()` | ストア全体 | 30 日 |
-| `openTable()`、`openJsonTable()` | 指定したテーブル | カタログに保存した期間。未設定ならストア全体の期間 |
+| `Store.open()` の `maxAgeMs` | ストア全体 | 30 日 |
+| `openTable()`、`openJsonTable()` の `maxAgeMs` | 指定したテーブル | カタログに保存した期間。未設定ならストア全体の期間 |
+| `Store.open()` の `maxBytes` | ストア全体 | 容量による削除をしない |
+
+`Store.open()` の `retention` の型は `RetentionOptions`、`openTable()` と `openJsonTable()` の `retention` の型は `TableRetentionOptions` である。
 
 テーブルを開くときに期間を指定すると、カタログの設定を更新する。`retention: {}` で個別の設定を解除する。再起動後にまだ開いていないテーブルにも保存済みの期間を適用する。
 
+テーブルを開くときの `retention` に `maxBytes` を指定すると、`TypeError` でリジェクトする。容量の上限はテーブルごとには指定できない。
+
 ストア全体の期間を明示した場合だけ、その期間が上限になる。保存済みの期間が上限を超えると `Store.open()` は `RangeError` でリジェクトする。
+
+`maxBytes` はカタログに保存しないため、ストアを開くたびに指定する。同じストアを同時に開くタブでは、`maxBytes` の省略と明示を区別するため、すべてのタブで同じ値を使う。
 
 保持期間は、書き込みを受け付けた区間の終わりから数える。保持期間の下限は、時間単位では 1 時間、日単位では 1 日、月単位では 28 日。下限を下回ると、テーブルの登録やパーティションの変更に失敗する (`RetentionShorterThanPartitionUnitError`)。値だけで分けたパーティションは期限切れにならない。
 
-期限切れのデータを除いた新しい版を公開し、読み取りが終わってから不要なファイルを OPFS から削除する。起動直後は、復旧したデータに保持期間と同じ長さの猶予を置く。詳しくは [リテンション仕様](RETENTION.md) を参照する。
+容量の上限を超えた場合は、全テーブルの古い完了済みの時間ウィンドウから削除する。容量を理由に落とすのは 1 回の保守で 1 ウィンドウであり、上限に達するまで複数回の commit や保守が必要になることがある。現在のウィンドウと未来のウィンドウ、値 transform だけのパーティションは削除しない。落とせるウィンドウが残っていない場合は、書き込みを拒否せずに上限を超えたまま残す。`maxBytes` は保持するデータの上限であり、ブラウザの quota や物理使用量の上限ではない。メタデータ、削除待ちのファイル、未公開セグメント、内部テスト用の過去版は含めない。
+
+期限切れのデータを除いた新しい版を公開し、読み取りが終わってから不要なファイルを OPFS から削除する。起動直後は、復旧したデータに保持期間と同じ長さの猶予を置く。容量による削除はこの猶予を待たない。詳しくは [リテンション仕様](RETENTION.md) を参照する。
 
 ### コンパクション
 
@@ -172,7 +181,7 @@ const store = await Store.open({
 | `onCommitError` | 自動コミットや自動保守に失敗したときに呼ばれる関数を設定する。次の周期で再試行する |
 | `onStorageError` | ストレージの I/O に失敗したときに呼ばれる関数を設定する。`name`、`message`、`path` を受け取る。容量不足は `name` が `QuotaExceededError` になる |
 | `droppedRows` | 保存できずに捨てた行の数 |
-| `retention` | 既定値を補ったストア全体の保持設定。テーブルごとの設定は含まない |
+| `retention` | 既定値を補ったストア全体の保持設定。テーブルごとの設定は含まない。`maxBytes` を指定した場合は `maxBytes` も含む |
 | `compaction` | 既定値を補ったコンパクションの設定 |
 | `unsupportedOptions` | 既定値を補ったサポート対象外の内部設定 |
 | `startupExpiryCandidates` | エンジンの起動時刻では期限切れに見えるが、猶予期間が過ぎるまで残す現行データの概要。`partitions`、`segments`、`bytes` を持つ |

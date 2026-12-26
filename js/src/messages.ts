@@ -442,6 +442,19 @@ export interface AdvanceClockRequest {
   readonly ms: number;
 }
 
+/**
+ * テスト用に保守用の時計だけを進める依頼
+ *
+ * 公開 API には出さない。エンジンのティックを起こさず、開いているセグメントを確定させずに、
+ * 保持期間と容量の判定だけを進めるために E2E テストで使う。
+ */
+export interface AdvanceMaintenanceClockRequest {
+  readonly type: "advanceMaintenanceClock";
+  readonly id: number;
+  /** 進めるミリ秒 */
+  readonly ms: number;
+}
+
 /** ストアを閉じる依頼 */
 export interface CloseRequest {
   readonly type: "close";
@@ -470,6 +483,7 @@ export type WorkerRequest =
   | SnapshotRequest
   | GetFileRequest
   | AdvanceClockRequest
+  | AdvanceMaintenanceClockRequest
   | CloseRequest;
 
 /** 依頼が成功したときに返す値 */
