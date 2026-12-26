@@ -361,7 +361,7 @@ impl TableScanner {
                 }
             }
         }
-        let deleted_count = deleted.map_or(0, BTreeSet::len);
+        let deleted_count = deleted.map_or_default(BTreeSet::len);
         let remaining = num_rows - deleted_count;
         let columns = if self.projected.is_empty() {
             Vec::new()

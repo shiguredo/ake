@@ -42,7 +42,7 @@ Sans I/O / no_std な、追記専用のストレージエンジン。テーブ�
 | crate 名 | `ake` |
 | バージョン | 2026.1.0-canary.8 |
 | Rust Edition | 2024 |
-| 最小 Rust バージョン | 1.95 |
+| 最小 Rust バージョン | 1.101 |
 | ライセンス | Apache-2.0 |
 | 直接の依存 | `nojson` (JSON のパーサー)、`shiguredo_zstd` (Zstandard) |
 

@@ -21,7 +21,7 @@ impl Engine {
     #[wasm_bindgen(js_name = segmentPath)]
     pub fn segment_path(&self, index: usize) -> String {
         self.segment(index)
-            .map_or_else(String::new, |segment| segment.path.clone())
+            .map_or_default(|segment| segment.path.clone())
     }
 
     /// 確定済みのセグメントが属するテーブルの名前を返す。
@@ -29,7 +29,7 @@ impl Engine {
     #[wasm_bindgen(js_name = segmentTable)]
     pub fn segment_table(&self, index: usize) -> String {
         self.segment(index)
-            .map_or_else(String::new, |segment| segment.table.clone())
+            .map_or_default(|segment| segment.table.clone())
     }
 
     /// 確定済みのセグメントのパーティションの開始時刻 (エポックミリ秒) を返す。
@@ -41,7 +41,7 @@ impl Engine {
     pub fn segment_partition_start_ms(&self, index: usize) -> f64 {
         self.segment(index)
             .and_then(|segment| segment.partition_start_ms())
-            .map_or(0.0, |partition_start_ms| partition_start_ms as f64)
+            .map_or_default(|partition_start_ms| partition_start_ms as f64)
     }
 
     /// 確定済みのセグメントが属する partition spec の ID を返す。
@@ -51,7 +51,7 @@ impl Engine {
     #[wasm_bindgen(js_name = segmentPartitionSpecId)]
     pub fn segment_partition_spec_id(&self, index: usize) -> u32 {
         self.segment(index)
-            .map_or(0, |segment| segment.partition.spec_id())
+            .map_or_default(|segment| segment.partition.spec_id())
     }
 
     /// 確定済みのセグメントが、時間 transform のコンポーネントを持つパーティションに属するかを
@@ -123,7 +123,8 @@ impl Engine {
     /// 添字が範囲外の場合は 0 を返す。
     #[wasm_bindgen(js_name = segmentSequence)]
     pub fn segment_sequence(&self, index: usize) -> u64 {
-        self.segment(index).map_or(0, |segment| segment.sequence)
+        self.segment(index)
+            .map_or_default(|segment| segment.sequence)
     }
 
     /// 確定済みのセグメントの、まとめた範囲の最後の連番を返す。
@@ -132,14 +133,15 @@ impl Engine {
     #[wasm_bindgen(js_name = segmentLastSequence)]
     pub fn segment_last_sequence(&self, index: usize) -> u64 {
         self.segment(index)
-            .map_or(0, |segment| segment.last_sequence)
+            .map_or_default(|segment| segment.last_sequence)
     }
 
     /// 確定済みのセグメントのファイルサイズ (バイト) を返す。
     /// 添字が範囲外の場合は 0 を返す。
     #[wasm_bindgen(js_name = segmentBytes)]
     pub fn segment_bytes(&self, index: usize) -> u64 {
-        self.segment(index).map_or(0, |segment| segment.num_bytes)
+        self.segment(index)
+            .map_or_default(|segment| segment.num_bytes)
     }
 
     /// 確定済みのセグメントの行数を返す。

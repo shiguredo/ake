@@ -281,7 +281,7 @@ pub fn read(bytes: Vec<u8>) -> Result<ParquetFile, Box<dyn std::error::Error>> {
                 });
             }
         }
-        if row_group.metadata().num_rows() as usize != columns.first().map_or(0, Vec::len) {
+        if row_group.metadata().num_rows() as usize != columns.first().map_or_default(Vec::len) {
             return Err("ローグループの行数がメタデータと一致しない".into());
         }
 

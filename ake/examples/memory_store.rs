@@ -7,6 +7,7 @@
 //! cargo run --example memory_store
 //! ```
 
+use std::assert_matches;
 use std::collections::BTreeMap;
 
 use ake::action::Action;
@@ -79,10 +80,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // 起動時の復旧 (ファイルの列挙) が終わると、テーブルを作れるようになる
     run(&mut engine, &mut files)?;
-    assert!(matches!(
-        engine.poll_notification(),
-        Some(Notification::Ready { .. })
-    ));
+    assert_matches!(engine.poll_notification(), Some(Notification::Ready { .. }));
 
     let schema = Schema::new(vec![
         Field::new("timestamp_ms", DataType::Int64),

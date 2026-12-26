@@ -16,7 +16,7 @@ exclude = [
 [workspace.package]
 version = "2026.1.0-canary.8"
 edition = "2024"
-rust-version = "1.95"
+rust-version = "1.101"
 repository = "https://github.com/shiguredo/ake"
 license = "Apache-2.0"
 

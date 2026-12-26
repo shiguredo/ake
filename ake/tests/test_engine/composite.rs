@@ -5,6 +5,8 @@
 //! 名前になり、復旧でコンポーネントの数と種類を厳密に確かめる。連番・ローテーション・
 //! コンパクション・リテンションの拒否も複合キーに合わせて確かめる。
 
+use std::assert_matches;
+
 use ake::action::Action;
 use ake::config::{EngineConfig, Retention};
 use ake::engine::Engine;
@@ -408,10 +410,7 @@ fn recovery_rejects_a_key_that_does_not_match_the_composite_spec() {
     config.initial_wall_ms = 0;
     let mut engine = Engine::new(config).expect("設定は正しい");
     storage.run(&mut engine);
-    assert!(matches!(
-        engine.poll_notification(),
-        Some(Notification::Ready { .. })
-    ));
+    assert_matches!(engine.poll_notification(), Some(Notification::Ready { .. }));
     let table = engine
         .create_table_with_partition(
             "events",
@@ -718,10 +717,7 @@ fn recovery_keeps_the_sequence_of_each_composite_key() {
 
     let mut engine = Engine::new(EngineConfig::new()).expect("設定は正しい");
     storage.run(&mut engine);
-    assert!(matches!(
-        engine.poll_notification(),
-        Some(Notification::Ready { .. })
-    ));
+    assert_matches!(engine.poll_notification(), Some(Notification::Ready { .. }));
     let table = engine
         .create_table_with_partition(
             "events",

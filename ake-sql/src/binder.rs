@@ -862,31 +862,29 @@ impl<'a> Binder<'a> {
         factor: &'a TableFactor,
     ) -> Result<(LogicalPlan, Scope), BindError> {
         match factor {
-            TableFactor::Table(table) => {
-                if let Some(binding) = self.find_cte(&table.name.value) {
-                    let qualifier = table
-                        .alias
-                        .as_ref()
-                        .map_or(table.name.value.as_str(), |alias| alias.value.as_str());
-                    let columns = binding
-                        .columns
-                        .iter()
-                        .map(|column| ScopeColumn {
-                            qualifier: qualifier.to_string(),
-                            name: column.name.clone(),
-                            data_type: column.data_type,
-                            nullable: true,
-                        })
-                        .collect();
-                    return Ok((
-                        LogicalPlan::Subquery {
-                            input: Box::new(binding.plan),
-                        },
-                        Scope { columns },
-                    ));
-                }
-                self.bind_table_ref(table)
+            TableFactor::Table(table) if let Some(binding) = self.find_cte(&table.name.value) => {
+                let qualifier = table
+                    .alias
+                    .as_ref()
+                    .map_or(table.name.value.as_str(), |alias| alias.value.as_str());
+                let columns = binding
+                    .columns
+                    .iter()
+                    .map(|column| ScopeColumn {
+                        qualifier: qualifier.to_string(),
+                        name: column.name.clone(),
+                        data_type: column.data_type,
+                        nullable: true,
+                    })
+                    .collect();
+                Ok((
+                    LogicalPlan::Subquery {
+                        input: Box::new(binding.plan),
+                    },
+                    Scope { columns },
+                ))
             }
+            TableFactor::Table(table) => self.bind_table_ref(table),
             TableFactor::Subquery { select, alias, .. } => {
                 let inner = self.bind_subquery(select, false)?;
                 let QueryPlan {

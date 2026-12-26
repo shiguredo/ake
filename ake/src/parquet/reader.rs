@@ -273,7 +273,7 @@ impl Leaf {
     fn estimated_bytes(&self) -> usize {
         self.values
             .estimated_bytes()
-            .saturating_add(self.levels.as_ref().map_or(0, Vec::len))
+            .saturating_add(self.levels.as_ref().map_or_default(Vec::len))
     }
 }
 
@@ -623,7 +623,7 @@ impl<'a> ParquetReader<'a> {
                         *used_bytes,
                         &mut context,
                     )?;
-                    let validity_bytes = validity.as_ref().map_or(0, Vec::len);
+                    let validity_bytes = validity.as_ref().map_or_default(Vec::len);
                     consume_values_budget(&values, validity_bytes, limits, used_bytes)?;
                     columns.push(ProjectedColumn {
                         name: field.name().to_string(),
@@ -645,7 +645,7 @@ impl<'a> ParquetReader<'a> {
                         rows,
                         &mut context,
                     )?;
-                    let validity_bytes = leaf.levels.as_ref().map_or(0, Vec::len);
+                    let validity_bytes = leaf.levels.as_ref().map_or_default(Vec::len);
                     let validity = leaf.validity();
                     consume_values_budget(&leaf.values, validity_bytes, limits, used_bytes)?;
                     columns.push(ProjectedColumn {
@@ -843,7 +843,7 @@ impl<'a> ParquetReader<'a> {
             check_decoded_bytes(
                 context.base_bytes,
                 values_bytes,
-                levels.as_ref().map_or(0, Vec::len),
+                levels.as_ref().map_or_default(Vec::len),
                 page_estimate,
                 context.limits.max_decoded_bytes,
             )?;

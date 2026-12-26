@@ -90,7 +90,7 @@ impl IcebergArtifacts {
         self.0
             .manifests
             .get_mut(index)
-            .map_or_else(Vec::new, |(_, bytes)| mem::take(bytes))
+            .map_or_default(|(_, bytes)| mem::take(bytes))
     }
 
     /// 新しく書いた削除 manifest のパスを、spec ID の昇順に返す。
@@ -111,7 +111,7 @@ impl IcebergArtifacts {
         self.0
             .delete_manifests
             .get_mut(index)
-            .map_or_else(Vec::new, |(_, bytes)| mem::take(bytes))
+            .map_or_default(|(_, bytes)| mem::take(bytes))
     }
 
     /// manifest list が参照する manifest のパスを、並び順に返す。
@@ -430,7 +430,9 @@ fn hex_bytes(value: &str) -> Result<Vec<u8>, String> {
     }
     value
         .as_bytes()
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|pair| {
             std::str::from_utf8(pair)
                 .ok()

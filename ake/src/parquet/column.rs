@@ -80,7 +80,7 @@ impl VariantValue {
         let shredded = self
             .shredded
             .as_ref()
-            .map_or(0, ShreddedVariant::estimated_bytes);
+            .map_or_default(ShreddedVariant::estimated_bytes);
         self.metadata
             .len()
             .saturating_add(self.value.len())
@@ -117,7 +117,7 @@ impl ShreddedVariant {
             // Shredding の定義はスキーマのフィールド数に比例する小さな値であり、
             // 値のデータ本体の見積もりには含めない
             ShreddedVariant::Object { object, fields, .. } => {
-                let object = object.as_ref().map_or(0, Vec::len);
+                let object = object.as_ref().map_or_default(Vec::len);
                 fields.iter().fold(object, |total, field| {
                     total.saturating_add(field.estimated_bytes())
                 })
@@ -141,11 +141,11 @@ pub(crate) struct ShreddedVariantField {
 impl ShreddedVariantField {
     /// メモリ上の概算サイズ (バイト) を返す。
     fn estimated_bytes(&self) -> usize {
-        let value = self.value.as_ref().map_or(0, Vec::len);
+        let value = self.value.as_ref().map_or_default(Vec::len);
         let typed_value = self
             .typed_value
             .as_ref()
-            .map_or(0, ShreddedScalar::estimated_bytes);
+            .map_or_default(ShreddedScalar::estimated_bytes);
         value.saturating_add(typed_value)
     }
 }
@@ -512,9 +512,9 @@ impl Column {
 
     /// NULL の行数を返す。
     pub fn null_count(&self) -> usize {
-        self.validity.as_ref().map_or(0, |validity| {
-            validity.iter().filter(|valid| !**valid).count()
-        })
+        self.validity
+            .as_ref()
+            .map_or_default(|validity| validity.iter().filter(|valid| !**valid).count())
     }
 
     /// 行を 1 つも持たない、指定したデータ型のカラムを作る。
@@ -578,7 +578,7 @@ impl Column {
     ///
     /// 有効フラグを持つ場合は、その分 (1 行 1 バイト) も数える。
     pub(crate) fn estimated_bytes(&self) -> usize {
-        let validity = self.validity.as_ref().map_or(0, Vec::len);
+        let validity = self.validity.as_ref().map_or_default(Vec::len);
         self.values.estimated_bytes().saturating_add(validity)
     }
 
@@ -634,7 +634,7 @@ impl ColumnBatch {
     ///
     /// カラムの行数が揃っていない場合は [`Error::RowCountMismatch`] を返す。
     pub fn new(columns: Vec<Column>) -> Result<Self, Error> {
-        let num_rows = columns.first().map_or(0, Column::len);
+        let num_rows = columns.first().map_or_default(Column::len);
         for (index, column) in columns.iter().enumerate() {
             if column.len() != num_rows {
                 return Err(Error::RowCountMismatch {

@@ -191,6 +191,7 @@ pub enum Error {
 }
 
 impl core::fmt::Display for Error {
+    #[optimize(size)]
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             Error::EmptySchema => write!(f, "schema has no columns"),

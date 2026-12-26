@@ -519,13 +519,10 @@ pub(crate) fn murmur3_x86_32(bytes: &[u8], seed: u32) -> u32 {
     }
 
     let mut hash = seed;
-    let mut chunks = bytes.chunks_exact(4);
-    for chunk in &mut chunks {
+    let (chunks, tail) = bytes.as_chunks::<4>();
+    for chunk in chunks {
         // 4 バイトを little endian の u32 として読む
-        let mut block = u32::from(chunk[0])
-            | (u32::from(chunk[1]) << 8)
-            | (u32::from(chunk[2]) << 16)
-            | (u32::from(chunk[3]) << 24);
+        let mut block = u32::from_le_bytes(*chunk);
         block = block.wrapping_mul(C1);
         block = block.rotate_left(15);
         block = block.wrapping_mul(C2);
@@ -533,7 +530,6 @@ pub(crate) fn murmur3_x86_32(bytes: &[u8], seed: u32) -> u32 {
         hash = hash.rotate_left(13);
         hash = hash.wrapping_mul(5).wrapping_add(0xe654_6b64);
     }
-    let tail = chunks.remainder();
     let mut block = 0_u32;
     match tail {
         [first, second, third] => {

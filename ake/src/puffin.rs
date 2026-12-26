@@ -421,8 +421,9 @@ fn decode_bitset_container(
         .get(..BITSET_CONTAINER_BYTES)
         .ok_or_else(|| String::from("deletion vector bitmap is truncated"))?;
     let mut seen = 0;
-    for (word_index, word) in bytes.chunks_exact(8).enumerate() {
-        let mut word = u64::from_le_bytes(word.try_into().expect("never fails: 8 bytes"));
+    let (words, _) = bytes.as_chunks::<8>();
+    for (word_index, word) in words.iter().enumerate() {
+        let mut word = u64::from_le_bytes(*word);
         if word == 0 {
             continue;
         }

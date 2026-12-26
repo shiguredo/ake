@@ -1656,21 +1656,17 @@ impl<'src> Parser<'src> {
             };
             prefixes.push((op, span));
         }
-        let mut expr = if let Some((_, sign_span)) = prefixes.last().copied() {
-            if let Some(token) = self.current() {
-                if is_number_kind(token.kind) && sign_span.end() == token.span.start() {
-                    // 符号と数値が隣り合っている場合は、符号付きリテラルとして読む
-                    let span = Span::new(sign_span.start(), token.span.end());
-                    let literal = self.parse_number_literal_span(span)?;
-                    self.advance();
-                    prefixes.pop();
-                    Expr::Literal { literal, span }
-                } else {
-                    self.parse_primary()?
-                }
-            } else {
-                self.parse_primary()?
-            }
+        let mut expr = if let Some((_, sign_span)) = prefixes.last().copied()
+            && let Some(token) = self.current()
+            && is_number_kind(token.kind)
+            && sign_span.end() == token.span.start()
+        {
+            // 符号と数値が隣り合っている場合は、符号付きリテラルとして読む
+            let span = Span::new(sign_span.start(), token.span.end());
+            let literal = self.parse_number_literal_span(span)?;
+            self.advance();
+            prefixes.pop();
+            Expr::Literal { literal, span }
         } else {
             self.parse_primary()?
         };

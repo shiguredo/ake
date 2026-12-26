@@ -83,7 +83,7 @@ Browser Data Lake Ake (#CC543A) は、ブラウザで動作する [Apache Iceber
 
 ### Rust
 
-- Rust 1.95 以降
+- Rust 1.101 以降
 
 ## 使い方
 

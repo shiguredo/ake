@@ -131,7 +131,7 @@ impl<'a> Dictionary<'a> {
 fn bit_width(num_entries: usize) -> u8 {
     let max_index = u32::try_from(num_entries.saturating_sub(1))
         .expect("never fails: the entry count was checked to fit in 32 bits");
-    let width = u32::BITS - max_index.leading_zeros();
+    let width = max_index.bit_width();
     // 幅は 32 以下であり、u8 に収まる
     (width as u8).max(1)
 }

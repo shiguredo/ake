@@ -1,5 +1,6 @@
 //! 時計、パスの形、パーティションのローテーション、期限切れ削除、コンパクションを検証する。
 
+use std::assert_matches;
 use std::collections::BTreeMap;
 
 use ake::action::Action;
@@ -88,14 +89,14 @@ fn recovery_fails_with(path: &str, config: EngineConfig) {
     storage.files.insert(path.to_string(), Vec::new());
     let mut engine = Engine::new(config).expect("設定は正しい");
     storage.run(&mut engine);
-    assert!(matches!(
+    assert_matches!(
         engine.poll_notification(),
         Some(Notification::RecoveryFailed { .. })
-    ));
-    assert!(matches!(
+    );
+    assert_matches!(
         engine.create_table("retention", schema()),
         Err(Error::NotReady)
-    ));
+    );
 }
 
 #[test]
@@ -463,10 +464,7 @@ fn expiry_candidate_and_drop_bytes_saturate() {
             entries,
         })
         .expect("列挙の結果を受け付けられる");
-    assert!(matches!(
-        engine.poll_notification(),
-        Some(Notification::Ready { .. })
-    ));
+    assert_matches!(engine.poll_notification(), Some(Notification::Ready { .. }));
     // 期限切れ候補は、テーブルの spec が分かってから数える
     engine
         .create_table("retention", schema())
@@ -763,7 +761,7 @@ fn expiry_aborts_compaction_of_the_expired_partition() {
     let read = engine
         .poll_action()
         .expect("コンパクションの読み込みがある");
-    assert!(matches!(read, Action::Read { .. }));
+    assert_matches!(read, Action::Read { .. });
 
     // 読み込みの結果を返す前に、パーティションを期限切れにする
     notifications(&mut engine);
@@ -830,7 +828,7 @@ fn failed_partition_drop_goes_to_the_tail() {
 
     // 先頭 (t0) の削除を失敗させる。失敗したものは末尾へ戻る
     let action = fail_next(&mut engine);
-    assert!(matches!(action, Action::DeleteDirectory { .. }));
+    assert_matches!(action, Action::DeleteDirectory { .. });
     assert!(
         notifications(&mut engine)
             .iter()
@@ -1132,7 +1130,7 @@ fn pending_drops_do_not_accumulate_without_completion() {
     let action = engine
         .poll_action()
         .expect("最初のティックで削除が依頼される");
-    assert!(matches!(action, Action::DeleteDirectory { .. }));
+    assert_matches!(action, Action::DeleteDirectory { .. });
     tick(&mut engine, 2 * HOUR_MS + 100);
     assert!(
         engine.poll_action().is_none(),

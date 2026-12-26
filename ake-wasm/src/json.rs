@@ -210,7 +210,7 @@ impl Engine {
     pub fn json_rejected_index(&self, index: usize) -> usize {
         self.json_rejected
             .get(index)
-            .map_or(0, |(position, _)| *position)
+            .map_or_default(|(position, _)| *position)
     }
 
     /// 行にできなかった理由を返す。添字が範囲外の場合は空文字列を返す。
@@ -218,6 +218,6 @@ impl Engine {
     pub fn json_rejected_reason(&self, index: usize) -> String {
         self.json_rejected
             .get(index)
-            .map_or_else(String::new, |(_, reason)| reason.clone())
+            .map_or_default(|(_, reason)| reason.clone())
     }
 }

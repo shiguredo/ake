@@ -833,10 +833,8 @@ fn copy_required(required: &[bool], target: &mut [bool]) {
 /// サブクエリのプランの中のカラムは対象にしない。
 fn collect_expr_columns(expr: &BoundExpr, required: &mut [bool]) {
     match expr {
-        BoundExpr::Column { index, .. } => {
-            if let Some(slot) = required.get_mut(*index) {
-                *slot = true;
-            }
+        BoundExpr::Column { index, .. } if let Some(slot) = required.get_mut(*index) => {
+            *slot = true;
         }
         BoundExpr::OuterColumn { .. } | BoundExpr::Literal { .. } | BoundExpr::Window { .. } => {}
         BoundExpr::Cast { expr, .. }
@@ -898,6 +896,7 @@ fn collect_expr_columns(expr: &BoundExpr, required: &mut [bool]) {
             collect_expr_columns(expr, required);
             collect_expr_columns(pattern, required);
         }
+        _ => {}
     }
 }
 

@@ -1,5 +1,6 @@
 //! テーブルのスキーマを、末尾へのカラム追加で広げられるかを検証する。
 
+use std::assert_matches;
 use std::collections::{BTreeMap, BTreeSet};
 
 use ake::config::EngineConfig;
@@ -96,10 +97,10 @@ mod field_ids {
                 Field::nullable("label", DataType::String).with_field_id(label_id),
             ])
             .expect("型と列名は正しい");
-            assert!(matches!(
+            assert_matches!(
                 engine.alter_table(table, invalid),
                 Err(Error::InvalidSchema { .. })
-            ));
+            );
             assert_eq!(
                 engine.table_schema(table).expect("テーブルが残っている"),
                 &original

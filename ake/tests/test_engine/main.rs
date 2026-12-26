@@ -17,6 +17,8 @@ mod value_transforms;
 #[path = "../helpers/memory_storage.rs"]
 mod memory_storage;
 
+use std::assert_matches;
+
 use ake::action::Action;
 use ake::config::EngineConfig;
 use ake::engine::Engine;
@@ -96,7 +98,7 @@ fn engine_is_not_ready_until_recovery_completes() {
 
     // 最初に依頼されるのはファイルの列挙である
     let action = engine.poll_action().expect("列挙が依頼される");
-    assert!(matches!(action, Action::List { .. }));
+    assert_matches!(action, Action::List { .. });
     assert_eq!(engine.poll_action(), None);
 
     let mut storage = MemoryStorage::new();
@@ -119,12 +121,12 @@ fn engine_is_not_ready_until_recovery_completes() {
 fn recovery_failure_makes_engine_unusable() {
     let mut engine = Engine::new(EngineConfig::new()).expect("設定は正しい");
     fail_next(&mut engine);
-    assert!(matches!(
+    assert_matches!(
         notifications(&mut engine).as_slice(),
         [Notification::RecoveryFailed {
             reason: ake::notification::RecoveryFailure::ListFailed
         }]
-    ));
+    );
     assert_eq!(engine.create_table("clock", schema()), Err(Error::NotReady));
 }
 
@@ -237,10 +239,10 @@ fn mismatched_batch_is_rejected() {
     let (mut engine, mut storage) = ready_engine(EngineConfig::new());
     let table = engine.create_table("clock", schema()).expect("作成できる");
     let wrong = ColumnBatch::new(vec![Column::int32(vec![1])]).expect("バッチは正しい");
-    assert!(matches!(
+    assert_matches!(
         engine.append(table, &wrong, 10_000),
         Err(Error::Parquet { .. })
-    ));
+    );
 
     // 1 行も取り込んでいないため、コミットしても何も書き出されない
     let commit = engine.commit().expect("コミットできる");
@@ -267,9 +269,9 @@ fn commit_publishes_segment_step_by_step() {
 
     // 作成と書き込みはまとめて依頼されるが、同期は書き込みの成功を待つ
     let create = engine.poll_action().expect("作成が依頼される");
-    assert!(matches!(&create, Action::Create { path, .. } if path == incomplete));
+    assert_matches!(&create, Action::Create { path, .. } if path == incomplete);
     let write = engine.poll_action().expect("書き込みが依頼される");
-    assert!(matches!(&write, Action::Write { path, offset: 0, .. } if path == incomplete));
+    assert_matches!(&write, Action::Write { path, offset: 0, .. } if path == incomplete);
     assert_eq!(engine.poll_action(), None, "書き込みの成功前に次へ進んだ");
 
     let event = storage.execute(create);
@@ -280,7 +282,7 @@ fn commit_publishes_segment_step_by_step() {
 
     // 名前の変更は同期の成功を待つ
     let sync = engine.poll_action().expect("同期が依頼される");
-    assert!(matches!(&sync, Action::Sync { path, .. } if path == incomplete));
+    assert_matches!(&sync, Action::Sync { path, .. } if path == incomplete);
     assert_eq!(engine.poll_action(), None, "同期の成功前に公開へ進んだ");
     let event = storage.execute(sync);
     engine.handle_event(event).expect("結果は受け付けられる");
@@ -325,9 +327,9 @@ fn write_failure_discards_segment_and_fails_commit() {
     let commit = engine.commit().expect("コミットできる");
 
     let create = complete_next(&mut engine, &mut storage);
-    assert!(matches!(create, Action::Create { .. }));
+    assert_matches!(create, Action::Create { .. });
     let write = fail_next(&mut engine);
-    assert!(matches!(write, Action::Write { .. }));
+    assert_matches!(write, Action::Write { .. });
 
     let incomplete = "tables/clock/p/0/000000.parquet.tmp";
     assert_eq!(
@@ -345,7 +347,7 @@ fn write_failure_discards_segment_and_fails_commit() {
 
     // 同期や公開へは進まず、作成済みのファイルの削除だけが依頼される
     let delete = complete_next(&mut engine, &mut storage);
-    assert!(matches!(&delete, Action::Delete { path, .. } if path == incomplete));
+    assert_matches!(&delete, Action::Delete { path, .. } if path == incomplete);
     assert_eq!(engine.poll_action(), None);
     assert!(storage.files.is_empty());
 
@@ -419,9 +421,9 @@ fn old_partition_failure_does_not_stall_a_new_partition_commit() {
     engine.append(table, &batch(1), 0).expect("追加できる");
     let old_commit = engine.commit().expect("コミットできる");
     let create = complete_next(&mut engine, &mut storage);
-    assert!(matches!(create, Action::Create { .. }));
+    assert_matches!(create, Action::Create { .. });
     let old_write = engine.poll_action().expect("書き込みが依頼される");
-    assert!(matches!(old_write, Action::Write { .. }));
+    assert_matches!(old_write, Action::Write { .. });
 
     // パーティションを切り替え、同じ連番 0 のセグメントを新しいパーティションで開く
     engine
@@ -708,10 +710,10 @@ fn rowless_append_does_not_open_segment() {
         .append(table, &batch(0), 10_000)
         .expect("行のない追加は受け付けられる");
     let wrong = ColumnBatch::new(vec![Column::int32(vec![1])]).expect("バッチは正しい");
-    assert!(matches!(
+    assert_matches!(
         engine.append(table, &wrong, 10_000),
         Err(Error::Parquet { .. })
-    ));
+    );
 
     // セグメントを開いていないため、コミットで捨てるものも待つものもない
     let commit = engine.commit().expect("コミットできる");
@@ -1069,11 +1071,11 @@ fn sync_failure_discards_segment_and_fails_commit() {
     let commit = engine.commit().expect("コミットできる");
 
     let create = complete_next(&mut engine, &mut storage);
-    assert!(matches!(create, Action::Create { .. }));
+    assert_matches!(create, Action::Create { .. });
     let write = complete_next(&mut engine, &mut storage);
-    assert!(matches!(write, Action::Write { .. }));
+    assert_matches!(write, Action::Write { .. });
     let sync = fail_next(&mut engine);
-    assert!(matches!(sync, Action::Sync { .. }));
+    assert_matches!(sync, Action::Sync { .. });
 
     let incomplete = "tables/clock/p/0/000000.parquet.tmp";
     assert_eq!(
@@ -1089,7 +1091,7 @@ fn sync_failure_discards_segment_and_fails_commit() {
     );
     // 同期に失敗したファイルは削除される
     let delete = complete_next(&mut engine, &mut storage);
-    assert!(matches!(&delete, Action::Delete { path, .. } if path == incomplete));
+    assert_matches!(&delete, Action::Delete { path, .. } if path == incomplete);
     assert_eq!(engine.poll_action(), None);
     assert!(storage.files.is_empty());
 }
@@ -1103,13 +1105,13 @@ fn rename_failure_discards_segment_and_fails_commit() {
     let commit = engine.commit().expect("コミットできる");
 
     let create = complete_next(&mut engine, &mut storage);
-    assert!(matches!(create, Action::Create { .. }));
+    assert_matches!(create, Action::Create { .. });
     let write = complete_next(&mut engine, &mut storage);
-    assert!(matches!(write, Action::Write { .. }));
+    assert_matches!(write, Action::Write { .. });
     let sync = complete_next(&mut engine, &mut storage);
-    assert!(matches!(sync, Action::Sync { .. }));
+    assert_matches!(sync, Action::Sync { .. });
     let rename = fail_next(&mut engine);
-    assert!(matches!(rename, Action::Rename { .. }));
+    assert_matches!(rename, Action::Rename { .. });
 
     let incomplete = "tables/clock/p/0/000000.parquet.tmp";
     assert_eq!(
@@ -1125,7 +1127,7 @@ fn rename_failure_discards_segment_and_fails_commit() {
     );
     // 名前の変更に失敗したファイルは削除される
     let delete = complete_next(&mut engine, &mut storage);
-    assert!(matches!(&delete, Action::Delete { path, .. } if path == incomplete));
+    assert_matches!(&delete, Action::Delete { path, .. } if path == incomplete);
     assert_eq!(engine.poll_action(), None);
     assert!(storage.files.is_empty());
 }

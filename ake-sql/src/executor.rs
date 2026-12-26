@@ -2068,73 +2068,65 @@ impl AggregateState {
                         .ok_or_else(|| ExecError::new(ExecErrorKind::Overflow, "count overflow"))?;
                 }
             }
-            Self::SumInt { sum, has_value } => {
+            Self::SumInt { sum, has_value }
                 if let Some(value) = value
-                    && !value.is_null()
-                {
-                    *sum = sum
-                        .checked_add(value_to_i128(value)?)
-                        .ok_or_else(|| ExecError::new(ExecErrorKind::Overflow, "sum overflow"))?;
-                    *has_value = true;
+                    && !value.is_null() =>
+            {
+                *sum = sum
+                    .checked_add(value_to_i128(value)?)
+                    .ok_or_else(|| ExecError::new(ExecErrorKind::Overflow, "sum overflow"))?;
+                *has_value = true;
+            }
+            Self::SumFloat { sum, has_value }
+                if let Some(value) = value
+                    && !value.is_null() =>
+            {
+                *sum += value_to_f64(value)?;
+                *has_value = true;
+            }
+            Self::Min { value: current }
+                if let Some(value) = value
+                    && !value.is_null() =>
+            {
+                let replace = match current {
+                    Some(current) => compare_non_null_values(value, current) == Ordering::Less,
+                    None => true,
+                };
+                if replace {
+                    *current = Some(value.clone());
                 }
             }
-            Self::SumFloat { sum, has_value } => {
+            Self::Max { value: current }
                 if let Some(value) = value
-                    && !value.is_null()
-                {
-                    *sum += value_to_f64(value)?;
-                    *has_value = true;
+                    && !value.is_null() =>
+            {
+                let replace = match current {
+                    Some(current) => compare_non_null_values(value, current) == Ordering::Greater,
+                    None => true,
+                };
+                if replace {
+                    *current = Some(value.clone());
                 }
             }
-            Self::Min { value: current } => {
+            Self::AvgInt { sum, count }
                 if let Some(value) = value
-                    && !value.is_null()
-                {
-                    let replace = match current {
-                        Some(current) => compare_non_null_values(value, current) == Ordering::Less,
-                        None => true,
-                    };
-                    if replace {
-                        *current = Some(value.clone());
-                    }
-                }
+                    && !value.is_null() =>
+            {
+                *sum = sum
+                    .checked_add(value_to_i128(value)?)
+                    .ok_or_else(|| ExecError::new(ExecErrorKind::Overflow, "avg overflow"))?;
+                *count = count
+                    .checked_add(1)
+                    .ok_or_else(|| ExecError::new(ExecErrorKind::Overflow, "avg count overflow"))?;
             }
-            Self::Max { value: current } => {
+            Self::AvgFloat { sum, count }
                 if let Some(value) = value
-                    && !value.is_null()
-                {
-                    let replace = match current {
-                        Some(current) => {
-                            compare_non_null_values(value, current) == Ordering::Greater
-                        }
-                        None => true,
-                    };
-                    if replace {
-                        *current = Some(value.clone());
-                    }
-                }
-            }
-            Self::AvgInt { sum, count } => {
-                if let Some(value) = value
-                    && !value.is_null()
-                {
-                    *sum = sum
-                        .checked_add(value_to_i128(value)?)
-                        .ok_or_else(|| ExecError::new(ExecErrorKind::Overflow, "avg overflow"))?;
-                    *count = count.checked_add(1).ok_or_else(|| {
-                        ExecError::new(ExecErrorKind::Overflow, "avg count overflow")
-                    })?;
-                }
-            }
-            Self::AvgFloat { sum, count } => {
-                if let Some(value) = value
-                    && !value.is_null()
-                {
-                    *sum += value_to_f64(value)?;
-                    *count = count.checked_add(1).ok_or_else(|| {
-                        ExecError::new(ExecErrorKind::Overflow, "avg count overflow")
-                    })?;
-                }
+                    && !value.is_null() =>
+            {
+                *sum += value_to_f64(value)?;
+                *count = count
+                    .checked_add(1)
+                    .ok_or_else(|| ExecError::new(ExecErrorKind::Overflow, "avg count overflow"))?;
             }
             Self::Distinct { inner, seen } => {
                 if let Some(value) = value {
@@ -2145,6 +2137,7 @@ impl AggregateState {
                     inner.update(None)?;
                 }
             }
+            _ => {}
         }
         Ok(())
     }

@@ -6,6 +6,7 @@
 //! リテンションを有効にした場合は、保持期間を過ぎたパーティションだけがドロップされ、
 //! 保持期間内の行はドロップされないことを、公開 API の通知とストレージの内容から確かめる。
 
+use std::assert_matches;
 use std::cell::Cell as Counter;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -207,7 +208,7 @@ impl World {
         // ストレージに残る。そのため、一覧にないファイルの数と、削除を依頼する数は一致しない
         let (kept, superseded) = split_recovered_files(&completed);
         let list = self.engine.poll_action().ok_or("列挙が依頼されていない")?;
-        assert!(matches!(list, Action::List { .. }));
+        assert_matches!(list, Action::List { .. });
         let event = self.storage.execute(list);
         self.engine.handle_event(event)?;
         // 期限切れに見える復旧データの数は、既存の単体テストで確かめている。

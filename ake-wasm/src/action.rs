@@ -38,7 +38,7 @@ impl Engine {
     pub fn action_operation(&self) -> u64 {
         self.action
             .as_ref()
-            .map_or(0, |action| action.operation().get())
+            .map_or_default(|action| action.operation().get())
     }
 
     /// 取り出した操作の対象のパスを返す。

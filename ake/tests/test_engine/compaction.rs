@@ -14,6 +14,7 @@ use ake::parquet::column::{Column, ColumnBatch, Values};
 use ake::parquet::reader::ParquetReader;
 use ake::parquet::schema::{DataType, Field, Schema};
 use ake::partition::{PartitionSpec, PartitionSpecs};
+use std::assert_matches;
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::memory_storage::MemoryStorage;
@@ -151,15 +152,15 @@ fn compaction_publishes_merged_segment_before_deleting_inputs() {
     // 元のセグメントを、連番の順に 1 つずつ読む
     for input in &inputs {
         let action = complete_next(&mut engine, &mut storage);
-        assert!(matches!(&action, Action::Read { path, .. } if *path == input.path));
+        assert_matches!(&action, Action::Read { path, .. } if *path == input.path);
     }
     // すべて読み終えてから、書き直したセグメントを書き、同期し、名前を変えて公開する
     let action = complete_next(&mut engine, &mut storage);
-    assert!(matches!(&action, Action::Create { path, .. } if path == incomplete));
+    assert_matches!(&action, Action::Create { path, .. } if path == incomplete);
     let action = complete_next(&mut engine, &mut storage);
-    assert!(matches!(&action, Action::Write { path, offset: 0, .. } if path == incomplete));
+    assert_matches!(&action, Action::Write { path, offset: 0, .. } if path == incomplete);
     let action = complete_next(&mut engine, &mut storage);
-    assert!(matches!(&action, Action::Sync { path, .. } if path == incomplete));
+    assert_matches!(&action, Action::Sync { path, .. } if path == incomplete);
     // 公開するまでは、一覧も通知も変わらない
     assert_eq!(engine.segments(), inputs);
     assert!(notifications(&mut engine).is_empty());
@@ -193,7 +194,7 @@ fn compaction_publishes_merged_segment_before_deleting_inputs() {
     // 最後に、元のセグメントの削除を依頼する
     for input in &inputs {
         let action = complete_next(&mut engine, &mut storage);
-        assert!(matches!(&action, Action::Delete { path, .. } if *path == input.path));
+        assert_matches!(&action, Action::Delete { path, .. } if *path == input.path);
     }
     assert!(engine.poll_action().is_none());
     assert_eq!(
@@ -380,11 +381,11 @@ fn unreadable_segment_is_skipped() {
     assert_eq!(engine.compact(), Ok(true));
     storage.run(&mut engine);
     let merged = "tables/clock/p/0/000000-000002.parquet";
-    assert!(matches!(
+    assert_matches!(
         notifications(&mut engine).as_slice(),
         [Notification::CompactionCompleted { segment, replaced }]
             if segment.path == merged && replaced.len() == 3
-    ));
+    );
 
     // 読めないセグメントは対象から外れ、その前後をまたいでまとめることもない
     assert_eq!(engine.compact(), Ok(false));
@@ -424,11 +425,11 @@ fn corrupted_data_page_aborts_compaction() {
     storage.run(&mut engine);
     assert!(!engine.is_compacting());
     assert_eq!(engine.segments(), inputs);
-    assert!(matches!(
+    assert_matches!(
         notifications(&mut engine).as_slice(),
         [Notification::CompactionFailed { skipped: Some(path) }]
             if path == broken
-    ));
+    );
     assert_eq!(
         storage.files.keys().collect::<Vec<_>>(),
         inputs.iter().map(|input| &input.path).collect::<Vec<_>>()
@@ -618,7 +619,7 @@ fn unreadable_first_segment_aborts_without_writing() {
 
     assert_eq!(engine.compact(), Ok(true));
     let action = complete_next(&mut engine, &mut storage);
-    assert!(matches!(&action, Action::Read { path, .. } if path == broken));
+    assert_matches!(&action, Action::Read { path, .. } if path == broken);
     // 書きかけのファイルを作っていないため、削除も依頼しない。読めなかったセグメントは、
     // 対象から外したものとして通知される
     assert!(engine.poll_action().is_none());
@@ -749,7 +750,7 @@ fn late_results_of_an_aborted_compaction_are_ignored() {
         vec![Notification::CompactionFailed { skipped: None }]
     );
     let write = engine.poll_action().expect("書き込みが依頼済みである");
-    assert!(matches!(write, Action::Write { .. }));
+    assert_matches!(write, Action::Write { .. });
     assert!(engine.pending_io_bytes() > 0);
 
     // 次のコンパクションを始めた後で、前のコンパクションの書き込みの成功を通知する
@@ -1340,7 +1341,7 @@ fn finalize_removes_rewritten_inputs_after_publication() {
 
     for input in &inputs {
         let action = complete_next(&mut engine, &mut storage);
-        assert!(matches!(&action, Action::Delete { path, .. } if *path == input.path));
+        assert_matches!(&action, Action::Delete { path, .. } if *path == input.path);
     }
     assert!(engine.poll_action().is_none());
     for input in &inputs {

@@ -632,7 +632,7 @@ fn schema_element_count(field: &Field) -> usize {
         // VARIANT のグループは、`metadata` と `value` を持ち、Shredding する場合は
         // `typed_value` のグループと、切り出すフィールドごとのグループを持つ
         DataType::Variant => {
-            let shredded = field.variant_shredding().map_or(0, |shredding| {
+            let shredded = field.variant_shredding().map_or_default(|shredding| {
                 1 + shredding.fields().len() * (1 + VARIANT_SHREDDED_CHILDREN.len())
             });
             1 + VARIANT_CHILDREN.len() + shredded
@@ -1485,9 +1485,9 @@ pub(crate) fn leaf_paths(schema: &Schema) -> Vec<Vec<String>> {
 
 /// カラム 1 つが持つ葉のカラムの数を返す。
 pub(crate) fn leaf_count(field: &Field) -> usize {
-    let shredded = field.variant_shredding().map_or(0, |shredding| {
-        shredding.fields().len() * VARIANT_SHREDDED_CHILDREN.len()
-    });
+    let shredded = field
+        .variant_shredding()
+        .map_or_default(|shredding| shredding.fields().len() * VARIANT_SHREDDED_CHILDREN.len());
     match field.data_type() {
         DataType::Variant => VARIANT_CHILDREN.len() + shredded,
         DataType::Boolean

@@ -320,12 +320,12 @@ fn metadata_dictionary_is_smaller(cells: &[Option<Cell>]) -> bool {
     let entries_len: usize = entries.iter().map(|bytes| 4 + bytes.len()).sum();
     // 最大の番号を表せるビット幅 (1 以上) を、バイト単位に切り上げる
     let max_index = entries.len().saturating_sub(1) as u32;
-    let value_len = ((u32::BITS - max_index.leading_zeros()).max(1) as usize).div_ceil(8);
+    let value_len = (max_index.bit_width().max(1) as usize).div_ceil(8);
     let mut indices_len = 1;
     for run in metadata.chunk_by(|left, right| left == right) {
         // ヘッダーは「繰り返し回数 << 1」の可変長整数である
         let header = (run.len() as u64) << 1;
-        let header_len = (u64::BITS - header.leading_zeros()).max(1).div_ceil(7) as usize;
+        let header_len = header.bit_width().max(1).div_ceil(7) as usize;
         indices_len += header_len + value_len;
     }
     entries_len + indices_len < plain

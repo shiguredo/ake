@@ -3,6 +3,8 @@
 //! 正しい JSON が同じ値の Variant になることと、行として取り込んだ値がカラムに正しく入る
 //! ことは、Property-Based Testing で確かめている。
 
+use std::assert_matches;
+
 use ake::error::Error;
 use ake::json::{self, JsonColumn, JsonMapping, JsonType, TimestampFormat};
 use ake::parquet::column::Values;
@@ -114,10 +116,7 @@ fn invalid_json_is_rejected() {
     // 入れ子は 128 段まで受け付けられる
     let nested = |depth: usize| format!("{}{}", "[".repeat(depth), "]".repeat(depth));
     json::parse(&nested(128)).expect("128 段の入れ子は受け付けられる");
-    assert!(matches!(
-        json::parse(&nested(129)),
-        Err(Error::InvalidJson { .. })
-    ));
+    assert_matches!(json::parse(&nested(129)), Err(Error::InvalidJson { .. }));
 }
 
 /// 型付きのカラムを 1 つだけ持つ対応を作る。
@@ -160,14 +159,14 @@ fn schema_lists_typed_columns_before_the_payload() {
 #[test]
 fn duplicate_column_names_are_rejected() {
     let column = || JsonColumn::new("value", "a", JsonType::Int64);
-    assert!(matches!(
+    assert_matches!(
         JsonMapping::new(vec![column(), column()], "payload"),
         Err(Error::Parquet { .. })
-    ));
-    assert!(matches!(
+    );
+    assert_matches!(
         JsonMapping::new(vec![column()], "value"),
         Err(Error::Parquet { .. })
-    ));
+    );
 }
 
 /// NULL を許容しないカラムでは、キーがない行も値が null の行もエラーになる。

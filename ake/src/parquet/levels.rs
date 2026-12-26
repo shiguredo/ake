@@ -25,8 +25,7 @@ const GROUP_SIZE: usize = 8;
 /// ビット幅は、最大値を含む値の個数 (`max_def + 1`) を表せる最小のビット数である。
 /// 最大値が 0 の場合は、値が 1 つしかないため 1 ビットとする。
 pub(crate) fn bit_width(max_def: u8) -> u8 {
-    let width = u8::BITS - max_def.leading_zeros();
-    u8::try_from(width.max(1)).expect("never fails: a bit width is at most 8")
+    u8::try_from(max_def.bit_width().max(1)).expect("never fails: a bit width is at most 8")
 }
 
 /// Definition Level を RLE / Bit-Packing Hybrid でエンコードし、`out` の末尾へ追記する。

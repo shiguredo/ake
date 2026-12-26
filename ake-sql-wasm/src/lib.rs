@@ -529,7 +529,8 @@ fn decode_hex(text: &str) -> Result<Vec<u8>, String> {
         ));
     }
     let mut bytes = Vec::with_capacity(text.len() / 2);
-    for chunk in text.as_bytes().chunks_exact(2) {
+    let (chunks, _) = text.as_bytes().as_chunks::<2>();
+    for chunk in chunks {
         let high = hex_digit(chunk[0])?;
         let low = hex_digit(chunk[1])?;
         bytes.push((high << 4) | low);
@@ -642,8 +643,7 @@ impl SqlQuery {
     pub fn pending_data_files(&self) -> Vec<String> {
         self.scanner
             .as_ref()
-            .map(Scanner::pending_data_files)
-            .unwrap_or_default()
+            .map_or_default(Scanner::pending_data_files)
     }
 
     /// 読み込む必要がある Puffin ファイルの相対パスを返す。
@@ -651,8 +651,7 @@ impl SqlQuery {
     pub fn pending_puffin_files(&self) -> Vec<String> {
         self.scanner
             .as_ref()
-            .map(Scanner::pending_puffin_files)
-            .unwrap_or_default()
+            .map_or_default(Scanner::pending_puffin_files)
     }
 
     /// Puffin ファイルを読み、削除ベクターの位置を記録する。
