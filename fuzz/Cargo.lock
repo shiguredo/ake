@@ -7,6 +7,7 @@ name = "ake"
 version = "2026.1.0-canary.8"
 dependencies = [
  "base64ct",
+ "hashbrown",
  "nojson",
  "shiguredo_zstd",
 ]

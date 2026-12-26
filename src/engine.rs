@@ -4,6 +4,8 @@ use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
+use hashbrown::HashMap;
+
 use crate::parquet::column::ColumnBatch;
 use crate::parquet::encoder::ParquetEncoder;
 use crate::parquet::schema::{DataType, Field, Schema};
@@ -376,7 +378,7 @@ pub struct Engine {
     /// 進行中 (行を受け付けている、または公開へ進めている) のセグメント。
     segments: BTreeMap<SegmentKey, Segment>,
     /// 完了を待っている I/O 操作。キーは [`OperationId`] の値である。
-    operations: BTreeMap<u64, Operation>,
+    operations: HashMap<u64, Operation>,
     next_operation: u64,
     next_commit: u64,
     commits: Vec<PendingCommit>,
@@ -698,7 +700,7 @@ impl Engine {
             logical_wall_ms,
             tables: Vec::new(),
             segments: BTreeMap::new(),
-            operations: BTreeMap::new(),
+            operations: HashMap::new(),
             next_operation: 0,
             next_commit: 0,
             commits: Vec::new(),

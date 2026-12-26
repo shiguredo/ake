@@ -12,6 +12,8 @@ include = ["/LICENSE", "/README.md", "/avro/**", "/src/**"]
 [dependencies]
 # URL-safe base64 の符号化と復号に使う (no_std と alloc で動く)
 base64ct = { version = "1.8", default-features = false, features = ["alloc"] }
+# ハッシュ表の参照に使う (no_std と alloc で動く)
+hashbrown = { version = "0.17", default-features = false, features = ["default-hasher"] }
 # JSON を Variant の値へ変換するためのパーサー
 # no_std で使うため default-features を無効にする
 nojson = { version = "0.3", default-features = false }

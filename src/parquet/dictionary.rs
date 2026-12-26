@@ -14,8 +14,9 @@
 //! "Run Length Encoding / Bit-Packing Hybrid (RLE = 3)"。
 //! フォーマットは後方互換を保って拡張されるが、将来変更される可能性はある。
 
-use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
+
+use hashbrown::HashMap;
 
 use crate::parquet::error::Error;
 use crate::parquet::varint;
@@ -46,7 +47,7 @@ impl<'a> Dictionary<'a> {
     pub(crate) fn build(values: impl Iterator<Item = &'a [u8]>) -> Self {
         let mut entries: Vec<&'a [u8]> = Vec::new();
         let mut indices = Vec::new();
-        let mut positions: BTreeMap<&'a [u8], u32> = BTreeMap::new();
+        let mut positions: HashMap<&'a [u8], u32> = HashMap::new();
         // 直前の行と同じ値が続くことが多いため、先に直前の値と比べる
         let mut previous: Option<(&'a [u8], u32)> = None;
         for value in values {
