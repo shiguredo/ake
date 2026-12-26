@@ -1,7 +1,8 @@
 //! 時間型の暦計算、文字列の解析、文字列への整形。
 //!
 //! DuckDB 2.0.1 の TIMESTAMP と TIMESTAMP WITH TIME ZONE に合わせて、プロレプティック・
-//! グレゴリオ暦の暦計算、時刻文字列の解析、整形、`date_trunc` の切り捨てを扱う。
+//! グレゴリオ暦の暦計算、時刻文字列の解析、整形、時間関数の成分抽出、切り捨て、差の計算を
+//! 扱う。
 //! 依存クレートは使わず、`i64` のマイクロ秒だけで計算する。
 //!
 //! 基準:
@@ -40,6 +41,18 @@ impl fmt::Display for TimeError {
 }
 
 impl core::error::Error for TimeError {}
+
+/// `strftime` の書式で起きたエラー。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct StrftimeError;
+
+impl fmt::Display for StrftimeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("invalid strftime format")
+    }
+}
+
+impl core::error::Error for StrftimeError {}
 
 /// 解析した日時の部品。
 struct DateTimeFields {
@@ -315,6 +328,200 @@ pub(crate) fn format_timestamp(micros: i64) -> String {
 /// Ake は UTC 固定なので、末尾に `+00` を付ける。
 pub(crate) fn format_timestamptz(micros: i64) -> String {
     format_datetime(micros, true)
+}
+
+/// 曜日の英語名を返す。
+///
+/// DuckDB の `dayname` と同じく、日曜を `"Sunday"` とする。
+pub(crate) fn day_name(micros: i64) -> &'static str {
+    const NAMES: [&str; 7] = [
+        "Sunday",
+        "Monday",
+        "Tuesday",
+        "Wednesday",
+        "Thursday",
+        "Friday",
+        "Saturday",
+    ];
+    let (days, _) = split_micros(micros);
+    let sunday_based = (weekday_from_days(days) + 1) % 7;
+    NAMES[sunday_based as usize]
+}
+
+/// 月の英語名を返す。
+///
+/// DuckDB の `monthname` と同じく、1 月を `"January"` とする。
+pub(crate) fn month_name(micros: i64) -> &'static str {
+    const NAMES: [&str; 12] = [
+        "January",
+        "February",
+        "March",
+        "April",
+        "May",
+        "June",
+        "July",
+        "August",
+        "September",
+        "October",
+        "November",
+        "December",
+    ];
+    let (days, _) = split_micros(micros);
+    let (_, month, _) = civil_from_days(days);
+    NAMES[(month - 1) as usize]
+}
+
+/// 秒の分を含むナノ秒を返す。
+///
+/// マイクロ秒の精度しか持たないため、値は 1000 の倍数になる。DuckDB の
+/// `nanosecond` と同じく、秒の分も含めて 0〜999999999 の値を返す。
+pub(crate) fn nanosecond(micros: i64) -> i64 {
+    let (_, time_of_day) = split_micros(micros);
+    let second = (time_of_day / MICROS_PER_SECOND) % 60;
+    let micro = time_of_day % MICROS_PER_SECOND;
+    second * 1_000_000_000 + micro * 1_000
+}
+
+/// ISO 週の年と週番号を返す。
+pub(crate) fn iso_year_week(micros: i64) -> (i64, i64) {
+    let (days, _) = split_micros(micros);
+    iso_week(days)
+}
+
+/// DuckDB の `yearweek` と同じ整数を返す。
+///
+/// 紀元後は `年 * 100 + 週`、紀元前と年 0 は `年 * 100 - 週` になる。年 0 の
+/// 第 1 週は `-1` になる。
+pub(crate) fn year_week(micros: i64) -> i64 {
+    let (year, week) = iso_year_week(micros);
+    if year > 0 {
+        year * 100 + week
+    } else {
+        year * 100 - week
+    }
+}
+
+/// 日時を DuckDB の `strftime` と同じ書式で文字列へ整形する。
+///
+/// `is_timestamptz` が true の場合は `%Z` を `UTC` にし、false の場合は空にする。
+/// `%z` はどちらも `+00` になる。未対応の書式指定子や末尾の `%` はエラーにする。
+pub(crate) fn format_strftime(
+    micros: i64,
+    is_timestamptz: bool,
+    format: &str,
+) -> Result<String, StrftimeError> {
+    let (days, time_of_day) = split_micros(micros);
+    let (year, month, day) = civil_from_days(days);
+    let hour = time_of_day / MICROS_PER_HOUR;
+    let minute = (time_of_day / MICROS_PER_MINUTE) % 60;
+    let second = (time_of_day / MICROS_PER_SECOND) % 60;
+    let micro = time_of_day % MICROS_PER_SECOND;
+    // 月曜を 0 とする曜日と、ISO の 1 を月曜とする曜日、日曜を 0 とする曜日。
+    let weekday = weekday_from_days(days);
+    let iso_weekday = weekday + 1;
+    let sunday_weekday = (weekday + 1) % 7;
+    let day_of_year = days - days_from_civil(year, 1, 1) + 1;
+    let (iso_year, iso_week_number) = iso_week(days);
+    // 日曜始まりと月曜始まりの週番号。年始の日曜または月曜より前は 0 週になる。
+    let week_sunday = (day_of_year + 6 - sunday_weekday) / 7;
+    let week_monday = (day_of_year + 7 - iso_weekday) / 7;
+    let full_weekday = day_name(micros);
+    let full_month = month_name(micros);
+    let hour12 = if hour % 12 == 0 { 12 } else { hour % 12 };
+    let mut result = String::new();
+    let mut chars = format.chars();
+    while let Some(ch) = chars.next() {
+        if ch != '%' {
+            result.push(ch);
+            continue;
+        }
+        let Some(next) = chars.next() else {
+            return Err(StrftimeError);
+        };
+        let (unpadded, specifier) = if next == '-' {
+            let Some(specifier) = chars.next() else {
+                return Err(StrftimeError);
+            };
+            (true, specifier)
+        } else {
+            (false, next)
+        };
+        match (unpadded, specifier) {
+            (false, 'a') => result.push_str(abbreviate(full_weekday)),
+            (false, 'A') => result.push_str(full_weekday),
+            (false, 'b') | (false, 'h') => result.push_str(abbreviate(full_month)),
+            (false, 'B') => result.push_str(full_month),
+            (false, 'c') => {
+                push_strftime_year(&mut result, year);
+                result.push_str(&format!(
+                    "-{month:02}-{day:02} {hour:02}:{minute:02}:{second:02}"
+                ));
+            }
+            (false, 'd') => result.push_str(&format!("{day:02}")),
+            (true, 'd') => result.push_str(&format!("{day}")),
+            (false, 'f') => result.push_str(&format!("{micro:06}")),
+            (false, 'g') => result.push_str(&format!("{:03}", micro / 1_000)),
+            (false, 'G') => push_strftime_year(&mut result, iso_year),
+            (false, 'H') => result.push_str(&format!("{hour:02}")),
+            (true, 'H') => result.push_str(&format!("{hour}")),
+            (false, 'I') => result.push_str(&format!("{hour12:02}")),
+            (true, 'I') => result.push_str(&format!("{hour12}")),
+            (false, 'j') => result.push_str(&format!("{day_of_year:03}")),
+            (true, 'j') => result.push_str(&format!("{day_of_year}")),
+            (false, 'm') => result.push_str(&format!("{month:02}")),
+            (true, 'm') => result.push_str(&format!("{month}")),
+            (false, 'M') => result.push_str(&format!("{minute:02}")),
+            (true, 'M') => result.push_str(&format!("{minute}")),
+            (false, 'n') => result.push_str(&format!("{:09}", micro * 1_000)),
+            (false, 'p') => result.push_str(if hour < 12 { "AM" } else { "PM" }),
+            (false, 'S') => result.push_str(&format!("{second:02}")),
+            (true, 'S') => result.push_str(&format!("{second}")),
+            (false, 'T') | (false, 'X') => {
+                result.push_str(&format!("{hour:02}:{minute:02}:{second:02}"));
+            }
+            (false, 'u') => result.push_str(&format!("{iso_weekday}")),
+            (false, 'U') => result.push_str(&format!("{week_sunday:02}")),
+            (false, 'V') => result.push_str(&format!("{iso_week_number:02}")),
+            (false, 'w') => result.push_str(&format!("{sunday_weekday}")),
+            (false, 'W') => result.push_str(&format!("{week_monday:02}")),
+            (false, 'x') => {
+                push_strftime_year(&mut result, year);
+                result.push_str(&format!("-{month:02}-{day:02}"));
+            }
+            (false, 'y') => result.push_str(&format!("{:02}", year.unsigned_abs() % 100)),
+            (true, 'y') => result.push_str(&format!("{}", year.unsigned_abs() % 100)),
+            (false, 'Y') => push_strftime_year(&mut result, year),
+            (false, 'z') => result.push_str("+00"),
+            (false, 'Z') => {
+                if is_timestamptz {
+                    result.push_str("UTC");
+                }
+            }
+            (false, '%') => result.push('%'),
+            _ => return Err(StrftimeError),
+        }
+    }
+    Ok(result)
+}
+
+/// `strftime` の年を結果へ追加する。
+///
+/// 0 から 9999 までは 4 桁に 0 詰めし、それ以外は符号付きの十進数にする。DuckDB は
+/// 年 0 を `0000`、紀元前を負の年として表す。
+fn push_strftime_year(result: &mut String, year: i64) {
+    if (0..=9999).contains(&year) {
+        result.push_str(&format!("{year:04}"));
+    } else {
+        result.push_str(&format!("{year}"));
+    }
+}
+
+/// 英語名の先頭 3 文字を返す。
+fn abbreviate(name: &'static str) -> &'static str {
+    match name.get(..3) {
+        Some(abbreviated) => abbreviated,
+        None => name,
+    }
 }
 
 /// マイクロ秒を DuckDB と同じ形式の文字列へ整形する。
@@ -618,12 +825,486 @@ impl DateTruncPart {
     }
 }
 
+/// `date_part` が取り出す日時の成分。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DatePartSpec {
+    /// 千年紀。
+    Millennium,
+    /// 世紀。
+    Century,
+    /// 十年。
+    Decade,
+    /// 年。
+    Year,
+    /// 四半期。
+    Quarter,
+    /// 月。
+    Month,
+    /// ISO 週。
+    Week,
+    /// 日。
+    Day,
+    /// 時。
+    Hour,
+    /// 分。
+    Minute,
+    /// 秒。
+    Second,
+    /// ミリ秒。
+    Millisecond,
+    /// マイクロ秒。
+    Microsecond,
+    /// エポックからの秒数。小数部を含む。
+    Epoch,
+    /// 曜日。日曜を 0 とする。
+    DayOfWeek,
+    /// ISO の曜日。月曜を 1 とする。
+    IsoDayOfWeek,
+    /// 年初からの日数。1 から始まる。
+    DayOfYear,
+    /// ISO の年。
+    IsoYear,
+    /// 紀元前かどうか。紀元後は 1、紀元前は 0。
+    Era,
+    /// タイムゾーンのオフセット (秒)。UTC 固定なので 0。
+    Timezone,
+    /// タイムゾーンのオフセットの時。UTC 固定なので 0。
+    TimezoneHour,
+    /// タイムゾーンのオフセットの分。UTC 固定なので 0。
+    TimezoneMinute,
+    /// ユリウス日。小数部を含む。
+    Julian,
+}
+
+/// DuckDB 2.0.1 が `date_part` の単位として受理する別名。
+const DATE_PART_ALIASES: &[(&str, DatePartSpec)] = &[
+    ("millennium", DatePartSpec::Millennium),
+    ("millennia", DatePartSpec::Millennium),
+    ("mil", DatePartSpec::Millennium),
+    ("millenium", DatePartSpec::Millennium),
+    ("century", DatePartSpec::Century),
+    ("centuries", DatePartSpec::Century),
+    ("c", DatePartSpec::Century),
+    ("cent", DatePartSpec::Century),
+    ("decade", DatePartSpec::Decade),
+    ("decades", DatePartSpec::Decade),
+    ("dec", DatePartSpec::Decade),
+    ("decs", DatePartSpec::Decade),
+    ("year", DatePartSpec::Year),
+    ("years", DatePartSpec::Year),
+    ("y", DatePartSpec::Year),
+    ("yr", DatePartSpec::Year),
+    ("yrs", DatePartSpec::Year),
+    ("quarter", DatePartSpec::Quarter),
+    ("quarters", DatePartSpec::Quarter),
+    ("month", DatePartSpec::Month),
+    ("months", DatePartSpec::Month),
+    ("mon", DatePartSpec::Month),
+    ("mons", DatePartSpec::Month),
+    ("week", DatePartSpec::Week),
+    ("weeks", DatePartSpec::Week),
+    ("w", DatePartSpec::Week),
+    ("weekofyear", DatePartSpec::Week),
+    ("day", DatePartSpec::Day),
+    ("days", DatePartSpec::Day),
+    ("d", DatePartSpec::Day),
+    ("dayofweek", DatePartSpec::DayOfWeek),
+    ("dow", DatePartSpec::DayOfWeek),
+    ("weekday", DatePartSpec::DayOfWeek),
+    ("isodow", DatePartSpec::IsoDayOfWeek),
+    ("doy", DatePartSpec::DayOfYear),
+    ("dayofyear", DatePartSpec::DayOfYear),
+    ("isoyear", DatePartSpec::IsoYear),
+    ("hour", DatePartSpec::Hour),
+    ("hours", DatePartSpec::Hour),
+    ("h", DatePartSpec::Hour),
+    ("hr", DatePartSpec::Hour),
+    ("hrs", DatePartSpec::Hour),
+    ("minute", DatePartSpec::Minute),
+    ("minutes", DatePartSpec::Minute),
+    ("min", DatePartSpec::Minute),
+    ("mins", DatePartSpec::Minute),
+    ("m", DatePartSpec::Minute),
+    ("second", DatePartSpec::Second),
+    ("seconds", DatePartSpec::Second),
+    ("s", DatePartSpec::Second),
+    ("sec", DatePartSpec::Second),
+    ("secs", DatePartSpec::Second),
+    ("millisecond", DatePartSpec::Millisecond),
+    ("milliseconds", DatePartSpec::Millisecond),
+    ("ms", DatePartSpec::Millisecond),
+    ("msec", DatePartSpec::Millisecond),
+    ("msecs", DatePartSpec::Millisecond),
+    ("microsecond", DatePartSpec::Microsecond),
+    ("microseconds", DatePartSpec::Microsecond),
+    ("us", DatePartSpec::Microsecond),
+    ("usec", DatePartSpec::Microsecond),
+    ("usecs", DatePartSpec::Microsecond),
+    ("epoch", DatePartSpec::Epoch),
+    ("era", DatePartSpec::Era),
+    ("timezone", DatePartSpec::Timezone),
+    ("timezone_hour", DatePartSpec::TimezoneHour),
+    ("timezone_minute", DatePartSpec::TimezoneMinute),
+    ("julian", DatePartSpec::Julian),
+];
+
+impl DatePartSpec {
+    /// 単位名から成分を返す。
+    ///
+    /// 大文字小文字を無視し、DuckDB 2.0.1 の別名を受け付ける。該当しなければ
+    /// `None` を返す。
+    pub(crate) fn from_name(name: &str) -> Option<Self> {
+        DATE_PART_ALIASES
+            .iter()
+            .find_map(|(alias, spec)| alias.eq_ignore_ascii_case(name).then_some(*spec))
+    }
+
+    /// 文字列リテラルの part で整数を返す単位かどうかを返す。
+    ///
+    /// `epoch` と `julian` は小数を含むため `DOUBLE` を返す。それ以外の有効な単位は
+    /// `BIGINT` を返す。
+    pub(crate) fn returns_integer(self) -> bool {
+        !matches!(self, Self::Epoch | Self::Julian)
+    }
+
+    /// マイクロ秒から成分の値を取り出す。
+    ///
+    /// `epoch` と `julian` は小数を含むため `f64` で計算する。それ以外の単位は
+    /// 整数を `f64` にして返す。`date_part` の結果型は、この値を束縛側で必要に応じて
+    /// `BIGINT` へ変換する。
+    pub(crate) fn extract(self, micros: i64) -> f64 {
+        match self {
+            Self::Epoch => micros as f64 / 1_000_000.0,
+            Self::Julian => {
+                let (days, time_of_day) = split_micros(micros);
+                // DuckDB の julian は正午を 0.0 とするユリウス日で、1970-01-01 00:00 は
+                // 2440588.0 になる。
+                days as f64 + 2_440_588.0 + time_of_day as f64 / 86_400_000_000.0
+            }
+            _ => self.extract_integer(micros) as f64,
+        }
+    }
+
+    /// 整数で表せる成分を取り出す。
+    pub(crate) fn extract_integer(self, micros: i64) -> i64 {
+        let (days, time_of_day) = split_micros(micros);
+        let (year, month, day) = civil_from_days(days);
+        let hour = time_of_day / MICROS_PER_HOUR;
+        let minute = (time_of_day / MICROS_PER_MINUTE) % 60;
+        let second = (time_of_day / MICROS_PER_SECOND) % 60;
+        let micro = time_of_day % MICROS_PER_SECOND;
+        match self {
+            Self::Year => year,
+            Self::Quarter => (month - 1) / 3 + 1,
+            Self::Month => month,
+            Self::Week => iso_week(days).1,
+            Self::Day => day,
+            Self::Hour => hour,
+            Self::Minute => minute,
+            Self::Second => second,
+            Self::Millisecond => second * 1_000 + micro / 1_000,
+            Self::Microsecond => second * 1_000_000 + micro,
+            Self::DayOfWeek => (weekday_from_days(days) + 1) % 7,
+            Self::IsoDayOfWeek => weekday_from_days(days) + 1,
+            Self::DayOfYear => days - days_from_civil(year, 1, 1) + 1,
+            Self::IsoYear => iso_week(days).0,
+            Self::Century => year_part(year, 100),
+            Self::Decade => year / 10,
+            Self::Millennium => year_part(year, 1_000),
+            Self::Era => i64::from(year > 0),
+            Self::Timezone | Self::TimezoneHour | Self::TimezoneMinute => 0,
+            Self::Epoch | Self::Julian => 0,
+        }
+    }
+}
+
+/// `date_diff` と `date_sub` が使う差の単位。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DateDiffUnit {
+    /// 千年紀。
+    Millennium,
+    /// 世紀。
+    Century,
+    /// 十年。
+    Decade,
+    /// 年。
+    Year,
+    /// ISO の年。
+    IsoYear,
+    /// 四半期。
+    Quarter,
+    /// 月。
+    Month,
+    /// 週。
+    Week,
+    /// 日。
+    Day,
+    /// 時。
+    Hour,
+    /// 分。
+    Minute,
+    /// 秒。
+    Second,
+    /// ミリ秒。
+    Millisecond,
+    /// マイクロ秒。
+    Microsecond,
+}
+
+/// DuckDB 2.0.1 が `date_diff` と `date_sub` の単位として受理する別名。
+///
+/// `date_part` と異なり、`dow` や `doy` などは日の差、`epoch` は秒の差、
+/// `julian` は日の差として扱う。`era`、`timezone`、`nanosecond` は受理しない。
+const DATE_DIFF_ALIASES: &[(&str, DateDiffUnit)] = &[
+    ("millennium", DateDiffUnit::Millennium),
+    ("millennia", DateDiffUnit::Millennium),
+    ("mil", DateDiffUnit::Millennium),
+    ("millenium", DateDiffUnit::Millennium),
+    ("century", DateDiffUnit::Century),
+    ("centuries", DateDiffUnit::Century),
+    ("c", DateDiffUnit::Century),
+    ("cent", DateDiffUnit::Century),
+    ("decade", DateDiffUnit::Decade),
+    ("decades", DateDiffUnit::Decade),
+    ("dec", DateDiffUnit::Decade),
+    ("decs", DateDiffUnit::Decade),
+    ("year", DateDiffUnit::Year),
+    ("years", DateDiffUnit::Year),
+    ("y", DateDiffUnit::Year),
+    ("yr", DateDiffUnit::Year),
+    ("yrs", DateDiffUnit::Year),
+    ("isoyear", DateDiffUnit::IsoYear),
+    ("quarter", DateDiffUnit::Quarter),
+    ("quarters", DateDiffUnit::Quarter),
+    ("month", DateDiffUnit::Month),
+    ("months", DateDiffUnit::Month),
+    ("mon", DateDiffUnit::Month),
+    ("mons", DateDiffUnit::Month),
+    ("week", DateDiffUnit::Week),
+    ("weeks", DateDiffUnit::Week),
+    ("w", DateDiffUnit::Week),
+    ("weekofyear", DateDiffUnit::Week),
+    ("day", DateDiffUnit::Day),
+    ("days", DateDiffUnit::Day),
+    ("d", DateDiffUnit::Day),
+    ("dayofweek", DateDiffUnit::Day),
+    ("dow", DateDiffUnit::Day),
+    ("weekday", DateDiffUnit::Day),
+    ("isodow", DateDiffUnit::Day),
+    ("doy", DateDiffUnit::Day),
+    ("dayofyear", DateDiffUnit::Day),
+    ("dayofmonth", DateDiffUnit::Day),
+    ("julian", DateDiffUnit::Day),
+    ("hour", DateDiffUnit::Hour),
+    ("hours", DateDiffUnit::Hour),
+    ("h", DateDiffUnit::Hour),
+    ("hr", DateDiffUnit::Hour),
+    ("hrs", DateDiffUnit::Hour),
+    ("minute", DateDiffUnit::Minute),
+    ("minutes", DateDiffUnit::Minute),
+    ("min", DateDiffUnit::Minute),
+    ("mins", DateDiffUnit::Minute),
+    ("m", DateDiffUnit::Minute),
+    ("second", DateDiffUnit::Second),
+    ("seconds", DateDiffUnit::Second),
+    ("s", DateDiffUnit::Second),
+    ("sec", DateDiffUnit::Second),
+    ("secs", DateDiffUnit::Second),
+    ("epoch", DateDiffUnit::Second),
+    ("millisecond", DateDiffUnit::Millisecond),
+    ("milliseconds", DateDiffUnit::Millisecond),
+    ("ms", DateDiffUnit::Millisecond),
+    ("msec", DateDiffUnit::Millisecond),
+    ("msecs", DateDiffUnit::Millisecond),
+    ("microsecond", DateDiffUnit::Microsecond),
+    ("microseconds", DateDiffUnit::Microsecond),
+    ("us", DateDiffUnit::Microsecond),
+    ("usec", DateDiffUnit::Microsecond),
+    ("usecs", DateDiffUnit::Microsecond),
+];
+
+impl DateDiffUnit {
+    /// 単位名から差の単位を返す。大文字小文字を無視する。
+    pub(crate) fn from_name(name: &str) -> Option<Self> {
+        DATE_DIFF_ALIASES
+            .iter()
+            .find_map(|(alias, unit)| alias.eq_ignore_ascii_case(name).then_some(*unit))
+    }
+
+    /// `date_diff` と同じく、開始から終了までにまたいだ単位の境界の数を返す。
+    ///
+    /// マイクロ秒から日までは、両方の日時を単位の境界へ切り捨ててから引く。
+    /// 週は日の差を 7 で切り捨てる。月は年月の通し番号の差、四半期は通し番号を
+    /// 3 で割った値の差、年は年の差、ISO 年は ISO 週の年の差を取る。十年と世紀と
+    /// 千年紀は年を 10、100、1,000 で割った値の差を取る。DuckDB 2.0.1 と同じく、
+    /// マイクロ秒から日の境界は床方向へ、四半期と十年と世紀と千年紀の割り算は
+    /// 0 方向へ切り捨てる。
+    pub(crate) fn boundary_difference(self, start: i64, end: i64) -> Result<i64, TimeError> {
+        match self {
+            Self::Microsecond => end.checked_sub(start).ok_or(TimeError::OutOfRange),
+            Self::Millisecond | Self::Second | Self::Minute | Self::Hour => {
+                let width = match self {
+                    Self::Millisecond => 1_000,
+                    Self::Second => MICROS_PER_SECOND,
+                    Self::Minute => MICROS_PER_MINUTE,
+                    Self::Hour => MICROS_PER_HOUR,
+                    _ => unreachable!("単位の幅を持つ分岐だけを通る"),
+                };
+                Ok(end.div_euclid(width) - start.div_euclid(width))
+            }
+            Self::Day => Ok(split_micros(end).0 - split_micros(start).0),
+            Self::Week => Ok((split_micros(end).0 - split_micros(start).0) / 7),
+            Self::Month
+            | Self::Quarter
+            | Self::Year
+            | Self::IsoYear
+            | Self::Decade
+            | Self::Century
+            | Self::Millennium => {
+                let (start_year, start_month, _, _) = date_time_fields(start);
+                let (end_year, end_month, _, _) = date_time_fields(end);
+                let value = match self {
+                    Self::Month => {
+                        (end_year * 12 + end_month - 1) - (start_year * 12 + start_month - 1)
+                    }
+                    Self::Quarter => {
+                        // DuckDB は月の通し番号を 3 で 0 方向へ割った差を使う。
+                        // 紀元前では単純な四半期番号の差と一致しない。
+                        (end_year * 12 + end_month - 1) / 3
+                            - (start_year * 12 + start_month - 1) / 3
+                    }
+                    Self::Year => end_year - start_year,
+                    Self::IsoYear => {
+                        iso_week(split_micros(end).0).0 - iso_week(split_micros(start).0).0
+                    }
+                    Self::Decade => end_year / 10 - start_year / 10,
+                    Self::Century => end_year / 100 - start_year / 100,
+                    Self::Millennium => end_year / 1_000 - start_year / 1_000,
+                    _ => unreachable!("成分の差を取る分岐だけを通る"),
+                };
+                Ok(value)
+            }
+        }
+    }
+
+    /// `date_sub` と同じく、開始から終了までに収まる完了した単位の数を返す。
+    ///
+    /// 向きが逆の場合は符号を反転する。マイクロ秒から週までは経過したマイクロ秒を
+    /// 単位の幅で割り、0 方向へ切り捨てる。月は暦の月、四半期、年、ISO 年、十年、
+    /// 世紀、千年紀は完了した月の数を 3、12、12、120、1,200、12,000 で割る。
+    pub(crate) fn complete_difference(self, start: i64, end: i64) -> Result<i64, TimeError> {
+        match self {
+            Self::Month
+            | Self::Quarter
+            | Self::Year
+            | Self::IsoYear
+            | Self::Decade
+            | Self::Century
+            | Self::Millennium => {
+                let months = complete_months(start, end);
+                let divisor = match self {
+                    Self::Month => 1,
+                    Self::Quarter => 3,
+                    Self::Year | Self::IsoYear => 12,
+                    Self::Decade => 120,
+                    Self::Century => 1_200,
+                    Self::Millennium => 12_000,
+                    _ => unreachable!("完了した月の数を使う分岐だけを通る"),
+                };
+                Ok(months / divisor)
+            }
+            Self::Week
+            | Self::Day
+            | Self::Hour
+            | Self::Minute
+            | Self::Second
+            | Self::Millisecond
+            | Self::Microsecond => {
+                let width: i128 = match self {
+                    Self::Week => 7 * i128::from(MICROS_PER_DAY),
+                    Self::Day => i128::from(MICROS_PER_DAY),
+                    Self::Hour => i128::from(MICROS_PER_HOUR),
+                    Self::Minute => i128::from(MICROS_PER_MINUTE),
+                    Self::Second => i128::from(MICROS_PER_SECOND),
+                    Self::Millisecond => 1_000,
+                    Self::Microsecond => 1,
+                    _ => unreachable!("経過時間を割る分岐だけを通る"),
+                };
+                let count = (i128::from(end) - i128::from(start)) / width;
+                i64::try_from(count).map_err(|_| TimeError::OutOfRange)
+            }
+        }
+    }
+}
+
+/// 2 つの日時の間に完了した暦の月の数を返す。
+///
+/// DuckDB の `date_sub` と同じく、向きが逆なら符号を反転する。開始に月を足した
+/// 日時が終了を超える場合は 1 か月少なくする。月を足すときは、足した先の月に
+/// ない日をその月の最終日へ切り詰める。
+fn complete_months(start: i64, end: i64) -> i64 {
+    if start == end {
+        return 0;
+    }
+    if start > end {
+        return -complete_months(end, start);
+    }
+    let (start_year, start_month, _, _) = date_time_fields(start);
+    let (end_year, end_month, end_day, end_time) = date_time_fields(end);
+    let months = (end_year * 12 + end_month - 1) - (start_year * 12 + start_month - 1);
+    let candidate = add_months_fields(start, months);
+    if candidate <= (end_year, end_month, end_day, end_time) {
+        months
+    } else {
+        months - 1
+    }
+}
+
+/// 日時に月を足し、月末に切り詰めた年月日と時刻を返す。
+fn add_months_fields(micros: i64, months: i64) -> (i64, i64, i64, i64) {
+    let (year, month, day, time_of_day) = date_time_fields(micros);
+    let total_months = year * 12 + month - 1 + months;
+    let new_year = total_months.div_euclid(12);
+    let new_month = total_months.rem_euclid(12) + 1;
+    let new_day = day.min(days_in_month(new_year, new_month).expect("月は 1 から 12 の範囲にある"));
+    (new_year, new_month, new_day, time_of_day)
+}
+
+/// マイクロ秒から年、月、日、1 日の中の時刻を取り出す。
+fn date_time_fields(micros: i64) -> (i64, i64, i64, i64) {
+    let (days, time_of_day) = split_micros(micros);
+    let (year, month, day) = civil_from_days(days);
+    (year, month, day, time_of_day)
+}
+
+/// 年を指定した幅の世紀や千年紀へ切り捨てる。
+///
+/// 紀元後は年 1 から数えるため、年 2024 の世紀は 21 になる。紀元前と年 0 は年を
+/// 0 方向へ寄せて数える。年 0 の世紀は -1、年 -1 の世紀は -1 になる。
+fn year_part(year: i64, width: i64) -> i64 {
+    let base = (year - 1).div_euclid(width);
+    base + i64::from(year > 0)
+}
+
+/// 日数の ISO 週の年と週番号を返す。
+///
+/// その週の木曜日が属する年を ISO の年とし、木曜日の年初からの日数から週番号を求める。
+fn iso_week(days: i64) -> (i64, i64) {
+    let weekday = weekday_from_days(days);
+    // 月曜を 0 とする曜日から、その週の木曜日の日数へ直す。
+    let thursday = days - weekday + 3;
+    let (iso_year, _, _) = civil_from_days(thursday);
+    let day_of_year = thursday - days_from_civil(iso_year, 1, 1) + 1;
+    (iso_year, (day_of_year - 1) / 7 + 1)
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        DateTruncPart, TimeError, civil_from_days, days_from_civil, format_timestamp,
-        format_timestamptz, parse_timestamp, parse_timestamptz, seconds_to_micros,
-        weekday_from_days,
+        DateDiffUnit, DatePartSpec, DateTruncPart, StrftimeError, TimeError, civil_from_days,
+        day_name, days_from_civil, format_strftime, format_timestamp, format_timestamptz,
+        month_name, nanosecond, parse_timestamp, parse_timestamptz, seconds_to_micros,
+        weekday_from_days, year_week,
     };
 
     #[test]
@@ -1137,5 +1818,792 @@ mod tests {
             Ok(i64::MIN),
             "マイクロ秒は範囲外でもそのまま"
         );
+    }
+
+    #[test]
+    fn date_part_extracts_timestamp_components() {
+        // DuckDB 2.0.1 の CLI で確認した値を固定する
+        let micros = parse_timestamp("2024-05-19 12:34:56.789123").expect("解析できる");
+        let cases = [
+            (DatePartSpec::Year, 2024.0),
+            (DatePartSpec::Quarter, 2.0),
+            (DatePartSpec::Month, 5.0),
+            (DatePartSpec::Week, 20.0),
+            (DatePartSpec::Day, 19.0),
+            (DatePartSpec::Hour, 12.0),
+            (DatePartSpec::Minute, 34.0),
+            (DatePartSpec::Second, 56.0),
+            (DatePartSpec::Millisecond, 56_789.0),
+            (DatePartSpec::Microsecond, 56_789_123.0),
+            (DatePartSpec::Epoch, 1_716_122_096.789_123),
+            (DatePartSpec::DayOfWeek, 0.0),
+            (DatePartSpec::IsoDayOfWeek, 7.0),
+            (DatePartSpec::DayOfYear, 140.0),
+            (DatePartSpec::IsoYear, 2024.0),
+            (DatePartSpec::Century, 21.0),
+            (DatePartSpec::Decade, 202.0),
+            (DatePartSpec::Millennium, 3.0),
+            (DatePartSpec::Era, 1.0),
+            (DatePartSpec::Timezone, 0.0),
+            (DatePartSpec::TimezoneHour, 0.0),
+            (DatePartSpec::TimezoneMinute, 0.0),
+            (DatePartSpec::Julian, 2_460_450.524_268_392_5),
+        ];
+        for (spec, expected) in cases {
+            assert_eq!(spec.extract(micros), expected, "成分の値: {spec:?}");
+        }
+    }
+
+    #[test]
+    fn date_part_uses_iso_weeks() {
+        // 年初と年末で ISO 週の年が前後の年にまたがる
+        let cases = [
+            ("2023-01-01", 52, 2022),
+            ("2023-12-31", 52, 2023),
+            ("2024-01-01", 1, 2024),
+            ("2024-12-31", 1, 2025),
+            ("1970-01-01", 1, 1970),
+            ("1969-12-31", 1, 1970),
+        ];
+        for (text, week, iso_year) in cases {
+            let micros = parse_timestamp(text).expect("解析できる");
+            assert_eq!(
+                DatePartSpec::Week.extract(micros),
+                f64::from(week),
+                "ISO 週: {text}"
+            );
+            assert_eq!(
+                DatePartSpec::IsoYear.extract(micros),
+                f64::from(iso_year),
+                "ISO 年: {text}"
+            );
+        }
+    }
+
+    #[test]
+    fn date_part_handles_bc_years() {
+        // 紀元前と年 0 の世紀、十年、千年紀、紀元、ISO 週は DuckDB と同じ値になる
+        let cases = [
+            ("0001-01-01 (BC)", (0.0, -1.0, 0.0, -1.0, 0.0, 52.0, -1.0)),
+            ("0002-01-01 (BC)", (-1.0, -1.0, 0.0, -1.0, 0.0, 53.0, -2.0)),
+        ];
+        for (text, expected) in cases {
+            let micros = parse_timestamp(text).expect("解析できる");
+            let (year, century, decade, millennium, era, week, iso_year) = expected;
+            assert_eq!(DatePartSpec::Year.extract(micros), year, "年: {text}");
+            assert_eq!(
+                DatePartSpec::Century.extract(micros),
+                century,
+                "世紀: {text}"
+            );
+            assert_eq!(DatePartSpec::Decade.extract(micros), decade, "十年: {text}");
+            assert_eq!(
+                DatePartSpec::Millennium.extract(micros),
+                millennium,
+                "千年紀: {text}"
+            );
+            assert_eq!(DatePartSpec::Era.extract(micros), era, "紀元: {text}");
+            assert_eq!(DatePartSpec::Week.extract(micros), week, "週: {text}");
+            assert_eq!(
+                DatePartSpec::IsoYear.extract(micros),
+                iso_year,
+                "ISO 年: {text}"
+            );
+        }
+        // 紀元前の曜日と年初からの日数
+        let micros = parse_timestamp("0001-12-31 (BC)").expect("解析できる");
+        assert_eq!(DatePartSpec::Week.extract(micros), 52.0, "1 BC の年末の週");
+        assert_eq!(
+            DatePartSpec::IsoYear.extract(micros),
+            0.0,
+            "1 BC の年末の ISO 年"
+        );
+        assert_eq!(
+            DatePartSpec::DayOfWeek.extract(micros),
+            0.0,
+            "1 BC の年末の曜日"
+        );
+        assert_eq!(
+            DatePartSpec::IsoDayOfWeek.extract(micros),
+            7.0,
+            "1 BC の年末の ISO 曜日"
+        );
+        assert_eq!(
+            DatePartSpec::DayOfYear.extract(micros),
+            366.0,
+            "1 BC は閏年"
+        );
+        let micros = parse_timestamp("0002-01-01 (BC)").expect("解析できる");
+        assert_eq!(DatePartSpec::DayOfWeek.extract(micros), 5.0, "2 BC の曜日");
+        assert_eq!(
+            DatePartSpec::IsoDayOfWeek.extract(micros),
+            5.0,
+            "2 BC の ISO 曜日"
+        );
+    }
+
+    #[test]
+    fn date_part_epoch_and_julian_keep_fractions() {
+        // エポック直前のマイクロ秒を欠落させない
+        let micros = parse_timestamp("1969-12-31 23:59:59.999999").expect("解析できる");
+        assert_eq!(DatePartSpec::Epoch.extract(micros), -0.000_001, "epoch");
+        assert_eq!(DatePartSpec::Julian.extract(micros), 2_440_588.0, "julian");
+    }
+
+    #[test]
+    fn component_helpers_match_duckdb() {
+        // DuckDB 2.0.1 の CLI で確認した英語名、ナノ秒、ISO 年週
+        let micros = parse_timestamp("2024-05-19 12:34:56.789123").expect("解析できる");
+        assert_eq!(day_name(micros), "Sunday", "曜日名");
+        assert_eq!(month_name(micros), "May", "月名");
+        assert_eq!(nanosecond(micros), 56_789_123_000, "ナノ秒");
+        assert_eq!(year_week(micros), 202_420, "ISO 年週");
+        let bc = parse_timestamp("0002-01-01 (BC)").expect("解析できる");
+        assert_eq!(day_name(bc), "Friday", "紀元前の曜日名");
+        assert_eq!(month_name(bc), "January", "紀元前の月名");
+        let tiny = parse_timestamp("1969-12-31 23:59:59.999999").expect("解析できる");
+        assert_eq!(nanosecond(tiny), 59_999_999_000, "負の値に近いナノ秒");
+        assert_eq!(day_name(tiny), "Wednesday", "1969-12-31 の曜日名");
+        assert_eq!(month_name(tiny), "December", "1969-12-31 の月名");
+
+        // ISO 週の年が負や 0 のときは、年週を 0 方向へ符号を付けた整数にする
+        for (text, expected) in [
+            ("2023-01-01", 202_252),
+            ("2024-12-31", 202_501),
+            ("1970-01-01", 197_001),
+            ("1969-12-31", 197_001),
+            ("0001-01-01 (BC)", -152),
+            ("0002-01-01 (BC)", -253),
+            ("0004-01-01 (BC)", -301),
+            ("0001-12-31 (BC)", -52),
+            ("0002-12-31 (BC)", -152),
+        ] {
+            let micros = parse_timestamp(text).expect("解析できる");
+            assert_eq!(year_week(micros), expected, "yearweek: {text}");
+        }
+    }
+
+    #[test]
+    fn date_part_aliases_and_integer_types() {
+        // 大文字小文字を区別せず、DuckDB の別名を受理する
+        assert_eq!(DatePartSpec::from_name("YEAR"), Some(DatePartSpec::Year));
+        assert_eq!(DatePartSpec::from_name("m"), Some(DatePartSpec::Minute));
+        assert_eq!(
+            DatePartSpec::from_name("dow"),
+            Some(DatePartSpec::DayOfWeek)
+        );
+        assert_eq!(
+            DatePartSpec::from_name("weekday"),
+            Some(DatePartSpec::DayOfWeek)
+        );
+        assert_eq!(
+            DatePartSpec::from_name("weekofyear"),
+            Some(DatePartSpec::Week)
+        );
+        assert_eq!(
+            DatePartSpec::from_name("isoyear"),
+            Some(DatePartSpec::IsoYear)
+        );
+        assert_eq!(
+            DatePartSpec::from_name("julian"),
+            Some(DatePartSpec::Julian)
+        );
+        assert_eq!(DatePartSpec::from_name("bogus"), None);
+        // epoch と julian だけが DOUBLE を返す
+        for spec in [
+            DatePartSpec::Millennium,
+            DatePartSpec::Century,
+            DatePartSpec::Decade,
+            DatePartSpec::Year,
+            DatePartSpec::Quarter,
+            DatePartSpec::Month,
+            DatePartSpec::Week,
+            DatePartSpec::Day,
+            DatePartSpec::Hour,
+            DatePartSpec::Minute,
+            DatePartSpec::Second,
+            DatePartSpec::Millisecond,
+            DatePartSpec::Microsecond,
+            DatePartSpec::DayOfWeek,
+            DatePartSpec::IsoDayOfWeek,
+            DatePartSpec::DayOfYear,
+            DatePartSpec::IsoYear,
+            DatePartSpec::Era,
+            DatePartSpec::Timezone,
+            DatePartSpec::TimezoneHour,
+            DatePartSpec::TimezoneMinute,
+        ] {
+            assert!(spec.returns_integer(), "整数を返す: {spec:?}");
+        }
+        assert!(!DatePartSpec::Epoch.returns_integer(), "epoch は小数を返す");
+        assert!(
+            !DatePartSpec::Julian.returns_integer(),
+            "julian は小数を返す"
+        );
+    }
+
+    #[test]
+    fn date_diff_and_date_sub_aliases_match_duckdb() {
+        // DuckDB 2.0.1 の date_diff と date_sub が受理する単位と別名
+        for (name, unit) in [
+            ("YEAR", DateDiffUnit::Year),
+            ("years", DateDiffUnit::Year),
+            ("isoyear", DateDiffUnit::IsoYear),
+            ("quarter", DateDiffUnit::Quarter),
+            ("mon", DateDiffUnit::Month),
+            ("weekofyear", DateDiffUnit::Week),
+            ("dow", DateDiffUnit::Day),
+            ("weekday", DateDiffUnit::Day),
+            ("dayofyear", DateDiffUnit::Day),
+            ("dayofmonth", DateDiffUnit::Day),
+            ("julian", DateDiffUnit::Day),
+            ("epoch", DateDiffUnit::Second),
+            ("sec", DateDiffUnit::Second),
+            ("ms", DateDiffUnit::Millisecond),
+            ("usec", DateDiffUnit::Microsecond),
+            ("decs", DateDiffUnit::Decade),
+            ("cent", DateDiffUnit::Century),
+            ("millenium", DateDiffUnit::Millennium),
+        ] {
+            assert_eq!(
+                DateDiffUnit::from_name(name),
+                Some(unit),
+                "date_diff の別名: {name}"
+            );
+        }
+        // date_diff が扱わない単位
+        for name in ["era", "timezone", "timezone_hour", "nanosecond", "bogus"] {
+            assert_eq!(
+                DateDiffUnit::from_name(name),
+                None,
+                "date_diff の未対応の単位: {name}"
+            );
+        }
+    }
+
+    #[test]
+    fn date_diff_counts_boundaries_and_components() {
+        let micros = |text: &str| parse_timestamp(text).expect("解析できる");
+        // 日以下は単位の境界をまたいだ回数になる
+        for (unit, start, end, expected) in [
+            (
+                DateDiffUnit::Day,
+                "2024-01-01 23:00:00",
+                "2024-01-02 01:00:00",
+                1,
+            ),
+            (
+                DateDiffUnit::Hour,
+                "2024-01-01 00:59:59",
+                "2024-01-01 01:00:00",
+                1,
+            ),
+            (
+                DateDiffUnit::Second,
+                "1970-01-01 00:00:00.5",
+                "1970-01-01 00:00:01.4",
+                1,
+            ),
+            (
+                DateDiffUnit::Second,
+                "1970-01-01 00:00:00.1",
+                "1970-01-01 00:00:00.9",
+                0,
+            ),
+            (
+                DateDiffUnit::Second,
+                "1969-12-31 23:59:59.5",
+                "1970-01-01 00:00:00.1",
+                1,
+            ),
+            (
+                DateDiffUnit::Millisecond,
+                "1970-01-01 00:00:00.0005",
+                "1970-01-01 00:00:00.0014",
+                1,
+            ),
+            (
+                DateDiffUnit::Microsecond,
+                "1970-01-01 00:00:00.000001",
+                "1970-01-01 00:00:00.000003",
+                2,
+            ),
+            (
+                DateDiffUnit::Microsecond,
+                "1969-12-31 23:59:59.999999",
+                "1970-01-01 00:00:00",
+                1,
+            ),
+        ] {
+            assert_eq!(
+                unit.boundary_difference(micros(start), micros(end)),
+                Ok(expected),
+                "境界の差: {unit:?} {start} -> {end}"
+            );
+        }
+        // 逆向きの差は符号が反対になる
+        assert_eq!(
+            DateDiffUnit::Day
+                .boundary_difference(micros("2024-01-02 01:00:00"), micros("2024-01-01 23:00:00")),
+            Ok(-1),
+            "日を戻る"
+        );
+        assert_eq!(
+            DateDiffUnit::Second.boundary_difference(
+                micros("1970-01-01 00:00:01.4"),
+                micros("1970-01-01 00:00:00.5")
+            ),
+            Ok(-1),
+            "秒を戻る"
+        );
+
+        // 週は日の差を 7 で切り捨てる。ISO 週の境界では数えない。
+        for (start, end, expected) in [
+            ("2024-01-01", "2024-01-07", 0),
+            ("2024-01-01", "2024-01-08", 1),
+            ("2024-01-01", "2024-01-09", 1),
+            ("2024-01-01", "2024-01-14", 1),
+            ("2024-01-01", "2024-01-15", 2),
+            ("2024-01-07", "2024-01-08", 0),
+            ("2024-01-08", "2024-01-01", -1),
+            ("2024-01-09", "2024-01-01", -1),
+        ] {
+            assert_eq!(
+                DateDiffUnit::Week.boundary_difference(micros(start), micros(end)),
+                Ok(expected),
+                "週の差: {start} -> {end}"
+            );
+        }
+
+        // 月、四半期、年、ISO 年、十年、世紀、千年紀は成分の差を取る
+        for (unit, start, end, expected) in [
+            (DateDiffUnit::Month, "2024-01-31", "2024-02-01", 1),
+            (DateDiffUnit::Month, "2024-01-31", "2024-03-01", 2),
+            (DateDiffUnit::Month, "2024-02-01", "2024-01-31", -1),
+            (DateDiffUnit::Quarter, "2024-02-01", "2024-04-01", 1),
+            (DateDiffUnit::Quarter, "2024-03-31", "2024-04-01", 1),
+            (DateDiffUnit::Quarter, "2023-12-31", "2024-01-01", 1),
+            (DateDiffUnit::Year, "2023-12-31", "2024-01-01", 1),
+            (DateDiffUnit::Year, "2024-01-01", "2023-12-31", -1),
+            (DateDiffUnit::IsoYear, "2023-01-01", "2023-01-02", 1),
+            (DateDiffUnit::IsoYear, "2022-12-31", "2023-01-01", 0),
+            (DateDiffUnit::Decade, "2019-01-01", "2028-01-01", 1),
+            (DateDiffUnit::Decade, "2019-12-31", "2020-01-01", 1),
+            (DateDiffUnit::Century, "2000-12-31", "2001-01-01", 0),
+            (DateDiffUnit::Century, "2001-01-01", "2100-01-01", 1),
+            (DateDiffUnit::Millennium, "2000-12-31", "2001-01-01", 0),
+            (DateDiffUnit::Millennium, "2001-01-01", "3001-01-01", 1),
+        ] {
+            assert_eq!(
+                unit.boundary_difference(micros(start), micros(end)),
+                Ok(expected),
+                "成分の差: {unit:?} {start} -> {end}"
+            );
+        }
+
+        // 紀元前と年 0 の差
+        for (unit, start, end, expected) in [
+            (
+                DateDiffUnit::Month,
+                "0001-12-31 (BC)",
+                "0002-01-01 (BC)",
+                -23,
+            ),
+            (
+                DateDiffUnit::Quarter,
+                "0001-12-31 (BC)",
+                "0002-01-01 (BC)",
+                -7,
+            ),
+            (DateDiffUnit::Quarter, "0002-02-28 (BC)", "2024-01-01", 8099),
+            (
+                DateDiffUnit::Quarter,
+                "0002-01-01 (BC)",
+                "0002-02-28 (BC)",
+                1,
+            ),
+            (
+                DateDiffUnit::Quarter,
+                "0002-12-01 (BC)",
+                "0001-01-01 (BC)",
+                0,
+            ),
+            (DateDiffUnit::Year, "0001-12-31 (BC)", "0002-01-01 (BC)", -1),
+            (
+                DateDiffUnit::IsoYear,
+                "0001-12-31 (BC)",
+                "0002-01-01 (BC)",
+                -2,
+            ),
+            (
+                DateDiffUnit::Week,
+                "0001-12-31 (BC)",
+                "0002-01-01 (BC)",
+                -104,
+            ),
+            (
+                DateDiffUnit::Day,
+                "0001-12-31 (BC)",
+                "0002-01-01 (BC)",
+                -730,
+            ),
+            (
+                DateDiffUnit::Decade,
+                "0009-01-01 (BC)",
+                "0010-01-01 (BC)",
+                0,
+            ),
+            (
+                DateDiffUnit::Century,
+                "0001-01-01 (BC)",
+                "0101-01-01 (BC)",
+                -1,
+            ),
+            (
+                DateDiffUnit::Millennium,
+                "0001-01-01 (BC)",
+                "1001-01-01 (BC)",
+                -1,
+            ),
+        ] {
+            assert_eq!(
+                unit.boundary_difference(micros(start), micros(end)),
+                Ok(expected),
+                "紀元前の差: {unit:?} {start} -> {end}"
+            );
+        }
+
+        // マイクロ秒の差が i64 の範囲を超える場合はエラーになる
+        assert_eq!(
+            DateDiffUnit::Microsecond.boundary_difference(i64::MIN, i64::MAX),
+            Err(TimeError::OutOfRange),
+            "マイクロ秒の差のオーバーフロー"
+        );
+    }
+
+    #[test]
+    fn date_sub_counts_complete_units() {
+        let micros = |text: &str| parse_timestamp(text).expect("解析できる");
+        // マイクロ秒から週までは経過した時間のうち、完了した単位だけを数える
+        for (unit, start, end, expected) in [
+            (
+                DateDiffUnit::Hour,
+                "2024-01-01 00:59:59",
+                "2024-01-01 01:00:00",
+                0,
+            ),
+            (
+                DateDiffUnit::Hour,
+                "2024-01-01 01:00:00",
+                "2024-01-01 02:30:00",
+                1,
+            ),
+            (
+                DateDiffUnit::Day,
+                "2024-01-01 00:00:00",
+                "2024-01-02 01:00:00",
+                1,
+            ),
+            (
+                DateDiffUnit::Day,
+                "2024-01-01 00:00:00",
+                "2024-01-01 23:00:00",
+                0,
+            ),
+            (
+                DateDiffUnit::Second,
+                "1970-01-01 00:00:00.5",
+                "1970-01-01 00:00:01.4",
+                0,
+            ),
+            (
+                DateDiffUnit::Week,
+                "2024-01-01 23:00:00",
+                "2024-01-08 01:00:00",
+                0,
+            ),
+            (
+                DateDiffUnit::Week,
+                "2024-01-01 23:00:00",
+                "2024-01-08 23:00:00",
+                1,
+            ),
+            (DateDiffUnit::Week, "2024-01-01", "2024-01-15", 2),
+            (
+                DateDiffUnit::Day,
+                "2024-01-03 01:00:00",
+                "2024-01-01 00:00:00",
+                -2,
+            ),
+        ] {
+            assert_eq!(
+                unit.complete_difference(micros(start), micros(end)),
+                Ok(expected),
+                "完了した時間: {unit:?} {start} -> {end}"
+            );
+        }
+
+        // 月は暦の月で数え、月末の日を短い月へ切り詰める
+        for (unit, start, end, expected) in [
+            (DateDiffUnit::Month, "2024-01-31", "2024-02-28", 0),
+            (DateDiffUnit::Month, "2024-01-31", "2024-02-29", 1),
+            (DateDiffUnit::Month, "2025-01-31", "2025-02-28", 1),
+            (DateDiffUnit::Month, "2025-01-30", "2025-02-28", 1),
+            (DateDiffUnit::Month, "2025-01-31", "2025-02-27", 0),
+            (DateDiffUnit::Month, "2024-01-31", "2024-03-01", 1),
+            (
+                DateDiffUnit::Month,
+                "2024-01-31 12:00:00",
+                "2024-02-29 11:00:00",
+                0,
+            ),
+            (
+                DateDiffUnit::Month,
+                "2024-01-31 12:00:00",
+                "2024-02-29 12:00:00",
+                1,
+            ),
+            (DateDiffUnit::Month, "2024-02-29", "2024-01-31", -1),
+            (
+                DateDiffUnit::Month,
+                "0001-12-31 (BC)",
+                "0002-01-01 (BC)",
+                -23,
+            ),
+        ] {
+            assert_eq!(
+                unit.complete_difference(micros(start), micros(end)),
+                Ok(expected),
+                "完了した月: {unit:?} {start} -> {end}"
+            );
+        }
+
+        // 四半期、年、ISO 年、十年、世紀、千年紀は完了した月の数から求める
+        for (unit, start, end, expected) in [
+            (DateDiffUnit::Quarter, "2024-01-31", "2024-07-30", 1),
+            (DateDiffUnit::Quarter, "2024-01-31", "2024-07-31", 2),
+            (DateDiffUnit::Quarter, "2024-01-31", "2024-04-29", 0),
+            (DateDiffUnit::Quarter, "2024-01-31", "2024-04-30", 1),
+            (DateDiffUnit::Quarter, "2024-02-01", "2024-05-01", 1),
+            (DateDiffUnit::Quarter, "2024-02-01", "2024-04-01", 0),
+            (DateDiffUnit::Year, "2024-02-29", "2025-02-28", 1),
+            (DateDiffUnit::Year, "2024-02-29", "2025-02-27", 0),
+            (DateDiffUnit::Year, "2024-02-29", "2028-02-28", 3),
+            (DateDiffUnit::Year, "2024-02-29", "2028-02-29", 4),
+            (DateDiffUnit::Year, "2024-02-29", "2032-02-28", 7),
+            (DateDiffUnit::Year, "2024-02-29", "2032-02-29", 8),
+            (DateDiffUnit::IsoYear, "2023-01-01", "2023-12-31", 0),
+            (DateDiffUnit::IsoYear, "2022-12-31", "2024-12-31", 2),
+            (DateDiffUnit::Decade, "2000-06-01", "2010-06-01", 1),
+            (DateDiffUnit::Decade, "2000-06-01", "2009-06-01", 0),
+            (DateDiffUnit::Decade, "2000-12-31", "2010-01-01", 0),
+            (DateDiffUnit::Decade, "2000-01-01", "2010-01-01", 1),
+            (DateDiffUnit::Century, "2000-02-29", "2100-02-28", 1),
+            (DateDiffUnit::Century, "2000-02-29", "2100-02-27", 0),
+            (DateDiffUnit::Millennium, "2000-02-29", "3000-02-28", 1),
+            (DateDiffUnit::Millennium, "0002-01-01 (BC)", "0999-01-01", 1),
+            (DateDiffUnit::Millennium, "0001-01-01 (BC)", "0999-01-01", 0),
+            (DateDiffUnit::Year, "0002-01-01 (BC)", "0009-01-01", 10),
+            (DateDiffUnit::Decade, "0002-01-01 (BC)", "0009-01-01", 1),
+            (DateDiffUnit::Century, "0002-01-01 (BC)", "0099-01-01", 1),
+            (DateDiffUnit::Century, "0001-01-01 (BC)", "0099-01-01", 0),
+        ] {
+            assert_eq!(
+                unit.complete_difference(micros(start), micros(end)),
+                Ok(expected),
+                "完了した暦の単位: {unit:?} {start} -> {end}"
+            );
+        }
+
+        // 終了と開始が同じ場合は 0、向きが逆なら符号が反対になる
+        assert_eq!(
+            DateDiffUnit::Month.complete_difference(micros("2024-01-31"), micros("2024-01-31")),
+            Ok(0),
+            "同じ日時"
+        );
+        assert_eq!(
+            DateDiffUnit::Year.complete_difference(micros("2025-02-28"), micros("2024-02-29")),
+            Ok(-1),
+            "年を戻る"
+        );
+
+        // マイクロ秒の差がオーバーフローしても、ミリ秒なら i128 で数えられる
+        assert_eq!(
+            DateDiffUnit::Microsecond.complete_difference(i64::MIN, i64::MAX),
+            Err(TimeError::OutOfRange),
+            "マイクロ秒の完了数のオーバーフロー"
+        );
+        assert_eq!(
+            DateDiffUnit::Millisecond.complete_difference(i64::MIN, i64::MAX),
+            Ok(18_446_744_073_709_551),
+            "ミリ秒の完了数は i64 に収まる"
+        );
+    }
+
+    #[test]
+    fn strftime_formats_duckdb_specifiers() {
+        // 2024-05-19 は日曜、通算日は 140、ISO 週は 20 である
+        let micros = parse_timestamp("2024-05-19 12:34:56.789123").expect("解析できる");
+        for (format, expected) in [
+            ("%a", "Sun"),
+            ("%A", "Sunday"),
+            ("%b", "May"),
+            ("%B", "May"),
+            ("%h", "May"),
+            ("%c", "2024-05-19 12:34:56"),
+            ("%d", "19"),
+            ("%-d", "19"),
+            ("%f", "789123"),
+            ("%g", "789"),
+            ("%G", "2024"),
+            ("%H", "12"),
+            ("%-H", "12"),
+            ("%I", "12"),
+            ("%-I", "12"),
+            ("%j", "140"),
+            ("%-j", "140"),
+            ("%m", "05"),
+            ("%-m", "5"),
+            ("%M", "34"),
+            ("%-M", "34"),
+            ("%n", "789123000"),
+            ("%p", "PM"),
+            ("%S", "56"),
+            ("%-S", "56"),
+            ("%T", "12:34:56"),
+            ("%u", "7"),
+            ("%U", "20"),
+            ("%V", "20"),
+            ("%w", "0"),
+            ("%W", "20"),
+            ("%x", "2024-05-19"),
+            ("%X", "12:34:56"),
+            ("%y", "24"),
+            ("%-y", "24"),
+            ("%Y", "2024"),
+            ("%z", "+00"),
+        ] {
+            let actual = format_strftime(micros, false, format).expect("整形できる");
+            assert_eq!(actual, expected, "書式: {format}");
+        }
+        // %Z は TIMESTAMP では空、TIMESTAMPTZ では UTC になる
+        assert_eq!(
+            format_strftime(micros, false, "%Z").expect("整形できる"),
+            "",
+            "TIMESTAMP の %Z"
+        );
+        assert_eq!(
+            format_strftime(micros, true, "%Z").expect("整形できる"),
+            "UTC",
+            "TIMESTAMPTZ の %Z"
+        );
+        assert_eq!(
+            format_strftime(micros, true, "%z").expect("整形できる"),
+            "+00",
+            "TIMESTAMPTZ の %z"
+        );
+        // 指定子以外の文字、%%、空の書式
+        assert_eq!(
+            format_strftime(micros, false, "%%").expect("整形できる"),
+            "%",
+            "パーセント"
+        );
+        assert_eq!(
+            format_strftime(micros, false, "").expect("整形できる"),
+            "",
+            "空の書式"
+        );
+        assert_eq!(
+            format_strftime(micros, false, "%A, %-d %B %Y - %I:%M:%S %p").expect("整形できる"),
+            "Sunday, 19 May 2024 - 12:34:56 PM",
+            "書式を組み合わせる"
+        );
+        assert_eq!(
+            format_strftime(micros, false, "年月日 %Y-%m-%d").expect("整形できる"),
+            "年月日 2024-05-19",
+            "日本語をそのまま残す"
+        );
+    }
+
+    #[test]
+    fn strftime_formats_week_and_year_boundaries() {
+        for (text, format, expected) in [
+            (
+                "2024-01-01 00:05:09.000001",
+                "%Y-%m-%d %H:%M:%S.%f",
+                "2024-01-01 00:05:09.000001",
+            ),
+            ("2024-01-01 00:05:09.000001", "%I %p", "12 AM"),
+            ("2024-01-01 00:05:09.000001", "%U %W %V %G", "00 01 01 2024"),
+            (
+                "2024-01-01 00:05:09.000001",
+                "%j %g %n",
+                "001 000 000001000",
+            ),
+            ("2023-01-01 00:00:00", "%G %V %U %W", "2022 52 01 00"),
+            ("2024-12-31 00:00:00", "%G %V %U %W", "2025 01 52 53"),
+            ("2021-01-01 00:00:00", "%G %V %U %W", "2020 53 00 00"),
+            (
+                "0001-01-01 (BC) 00:00:00",
+                "%Y %y %-y %G %V %U %W",
+                "0000 00 0 -1 52 00 00",
+            ),
+            ("0001-01-01 (BC) 00:00:00", "%x", "0000-01-01"),
+            ("0001-01-01 (BC) 00:00:00", "%c", "0000-01-01 00:00:00"),
+            ("0001-01-01 (BC) 00:00:00", "%a %u %w", "Sat 6 6"),
+            (
+                "0001-12-31 (BC) 00:00:00",
+                "%Y %j %U %W %V %G %u %w %x",
+                "0000 366 53 52 52 0000 7 0 0000-12-31",
+            ),
+            (
+                "0002-12-31 (BC) 00:00:00",
+                "%Y %j %U %W %V %G %u %w %x",
+                "-1 365 52 52 52 -1 5 5 -1-12-31",
+            ),
+            (
+                "0002-01-01 (BC) 00:00:00",
+                "%Y %y %-y %G %V %x",
+                "-1 01 1 -2 53 -1-01-01",
+            ),
+            (
+                "10000-01-01 00:00:00",
+                "%Y %G %y %x",
+                "10000 9999 00 10000-01-01",
+            ),
+            (
+                "100000-01-01 00:00:00",
+                "%Y %G %y %x",
+                "100000 99999 00 100000-01-01",
+            ),
+            (
+                "100000-01-01 00:00:00",
+                "%j %U %W %V %G %u %w",
+                "001 00 00 52 99999 6 6",
+            ),
+            (
+                "1969-12-31 23:59:59.999999",
+                "%f %g %n %S %p",
+                "999999 999 999999000 59 PM",
+            ),
+        ] {
+            let micros = parse_timestamp(text).expect("解析できる");
+            let actual = format_strftime(micros, false, format).expect("整形できる");
+            assert_eq!(actual, expected, "書式: {text} {format}");
+        }
+    }
+
+    #[test]
+    fn strftime_rejects_unsupported_formats() {
+        let micros = parse_timestamp("2024-05-19 12:34:56").expect("解析できる");
+        for format in [
+            "%Q", "abc%", "%-", "%-Q", "%-Y", "%-%", "%C", "%e", "%F", "%s", "%t",
+        ] {
+            assert_eq!(
+                format_strftime(micros, false, format),
+                Err(StrftimeError),
+                "未対応の書式: {format}"
+            );
+        }
     }
 }

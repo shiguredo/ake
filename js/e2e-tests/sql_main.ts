@@ -741,6 +741,60 @@ async function timestampScenario(): Promise<Readonly<Record<string, unknown>>> {
         ake: "SELECT CAST(recorded_at AS TIMESTAMP) AS naive_at FROM events ORDER BY recorded_at",
         duckdb: `SELECT CAST(recorded_at AS TIMESTAMP) AS naive_at FROM ${scan} ORDER BY recorded_at`,
       },
+      {
+        ake: "SELECT date_part('year', recorded_at) AS year FROM events ORDER BY recorded_at",
+        duckdb: `SELECT date_part('year', recorded_at) AS year FROM ${scan} ORDER BY recorded_at`,
+      },
+      {
+        ake: "SELECT date_part('epoch', recorded_at) AS seconds FROM events ORDER BY recorded_at",
+        duckdb: `SELECT date_part('epoch', recorded_at) AS seconds FROM ${scan} ORDER BY recorded_at`,
+      },
+      {
+        ake: "SELECT EXTRACT(year FROM recorded_at) AS y, EXTRACT(month FROM recorded_at) AS m FROM events ORDER BY recorded_at",
+        duckdb: `SELECT EXTRACT(year FROM recorded_at) AS y, EXTRACT(month FROM recorded_at) AS m FROM ${scan} ORDER BY recorded_at`,
+      },
+      {
+        ake: "SELECT year(recorded_at) AS y, month(recorded_at) AS m, day(recorded_at) AS d, hour(recorded_at) AS h, minute(recorded_at) AS mi, second(recorded_at) AS s FROM events ORDER BY recorded_at",
+        duckdb: `SELECT year(recorded_at) AS y, month(recorded_at) AS m, day(recorded_at) AS d, hour(recorded_at) AS h, minute(recorded_at) AS mi, second(recorded_at) AS s FROM ${scan} ORDER BY recorded_at`,
+      },
+      {
+        ake: "SELECT dayofweek(recorded_at) AS dow, isodow(recorded_at) AS isodow, dayofyear(recorded_at) AS doy, yearweek(recorded_at) AS yw, dayname(recorded_at) AS dayname, monthname(recorded_at) AS monthname FROM events ORDER BY recorded_at",
+        duckdb: `SELECT dayofweek(recorded_at) AS dow, isodow(recorded_at) AS isodow, dayofyear(recorded_at) AS doy, yearweek(recorded_at) AS yw, dayname(recorded_at) AS dayname, monthname(recorded_at) AS monthname FROM ${scan} ORDER BY recorded_at`,
+      },
+      {
+        ake: "SELECT epoch_us(recorded_at) AS us, epoch_ns(recorded_at) AS ns, nanosecond(recorded_at) AS nano, timezone_hour(recorded_at) AS tzh FROM events ORDER BY recorded_at",
+        duckdb: `SELECT epoch_us(recorded_at) AS us, epoch_ns(recorded_at) AS ns, nanosecond(recorded_at) AS nano, timezone_hour(recorded_at) AS tzh FROM ${scan} ORDER BY recorded_at`,
+      },
+      {
+        ake: "SELECT isfinite(recorded_at) AS finite, julian(recorded_at) AS julian FROM events ORDER BY recorded_at",
+        duckdb: `SELECT isfinite(recorded_at) AS finite, julian(recorded_at) AS julian FROM ${scan} ORDER BY recorded_at`,
+      },
+      {
+        ake: "SELECT date_diff('day', recorded_at, TIMESTAMPTZ '2024-01-01 00:00:00+00') AS days, datediff('hour', recorded_at, TIMESTAMPTZ '2024-01-01 00:00:00+00') AS hours FROM events ORDER BY recorded_at",
+        duckdb: `SELECT date_diff('day', recorded_at, TIMESTAMPTZ '2024-01-01 00:00:00+00') AS days, datediff('hour', recorded_at, TIMESTAMPTZ '2024-01-01 00:00:00+00') AS hours FROM ${scan} ORDER BY recorded_at`,
+      },
+      {
+        ake: "SELECT date_sub('week', CAST(recorded_at AS TIMESTAMP), TIMESTAMP '2024-01-01 00:00:00') AS weeks, date_diff('week', CAST(recorded_at AS TIMESTAMP), TIMESTAMP '2024-01-01 00:00:00') AS diff_weeks, datesub('month', CAST(recorded_at AS TIMESTAMP), TIMESTAMP '2024-01-01 00:00:00') AS months, date_diff('month', CAST(recorded_at AS TIMESTAMP), TIMESTAMP '2024-01-01 00:00:00') AS diff_months, date_sub('day', CAST(recorded_at AS TIMESTAMP), TIMESTAMP '2024-01-01 00:00:00') AS sub_days, date_diff('day', CAST(recorded_at AS TIMESTAMP), TIMESTAMP '2024-01-01 00:00:00') AS diff_days, date_diff('isoyear', CAST(recorded_at AS TIMESTAMP), TIMESTAMP '2024-01-01 00:00:00') AS iso_years, date_sub('isoyear', CAST(recorded_at AS TIMESTAMP), TIMESTAMP '2024-01-01 00:00:00') AS sub_iso_years FROM events ORDER BY recorded_at",
+        duckdb: `SELECT date_sub('week', CAST(recorded_at AS TIMESTAMP), TIMESTAMP '2024-01-01 00:00:00') AS weeks, date_diff('week', CAST(recorded_at AS TIMESTAMP), TIMESTAMP '2024-01-01 00:00:00') AS diff_weeks, datesub('month', CAST(recorded_at AS TIMESTAMP), TIMESTAMP '2024-01-01 00:00:00') AS months, date_diff('month', CAST(recorded_at AS TIMESTAMP), TIMESTAMP '2024-01-01 00:00:00') AS diff_months, date_sub('day', CAST(recorded_at AS TIMESTAMP), TIMESTAMP '2024-01-01 00:00:00') AS sub_days, date_diff('day', CAST(recorded_at AS TIMESTAMP), TIMESTAMP '2024-01-01 00:00:00') AS diff_days, date_diff('isoyear', CAST(recorded_at AS TIMESTAMP), TIMESTAMP '2024-01-01 00:00:00') AS iso_years, date_sub('isoyear', CAST(recorded_at AS TIMESTAMP), TIMESTAMP '2024-01-01 00:00:00') AS sub_iso_years FROM ${scan} ORDER BY recorded_at`,
+      },
+      {
+        ake: "SELECT date_diff('microsecond', TIMESTAMP '1970-01-01 00:00:00', CAST(recorded_at AS TIMESTAMP)) AS us FROM events ORDER BY recorded_at",
+        duckdb: `SELECT date_diff('microsecond', TIMESTAMP '1970-01-01 00:00:00', CAST(recorded_at AS TIMESTAMP)) AS us FROM ${scan} ORDER BY recorded_at`,
+      },
+      // DuckDB-Wasm は TIMESTAMP の %n と %Z が DuckDB 2.0.1 と異なるため、
+      // その 2 つは TIMESTAMPTZ の比較と Rust のテストで確認する。
+      {
+        ake: "SELECT strftime(recorded_at, '%Y-%m-%d %H:%M:%S.%f %a %A %b %B %I %p %j %V %G %U %W %u %w %z %Z %g %n') AS formatted FROM events ORDER BY recorded_at",
+        duckdb: `SELECT strftime(recorded_at, '%Y-%m-%d %H:%M:%S.%f %a %A %b %B %I %p %j %V %G %U %W %u %w %z %Z %g %n') AS formatted FROM ${scan} ORDER BY recorded_at`,
+      },
+      {
+        ake: "SELECT strftime('%Y-%m-%d', CAST(recorded_at AS TIMESTAMP)) AS reversed_date, strftime(CAST(recorded_at AS TIMESTAMP), '%c %x %X %T %-d %-H %-I %-j %-m %-M %-S %-y %Y %G %V %U %W %f %g %z') AS naive FROM events ORDER BY recorded_at",
+        duckdb: `SELECT strftime('%Y-%m-%d', CAST(recorded_at AS TIMESTAMP)) AS reversed_date, strftime(CAST(recorded_at AS TIMESTAMP), '%c %x %X %T %-d %-H %-I %-j %-m %-M %-S %-y %Y %G %V %U %W %f %g %z') AS naive FROM ${scan} ORDER BY recorded_at`,
+      },
+      {
+        ake: "SELECT strftime(recorded_at, lower('%Y')) AS lower_format, strftime(recorded_at, '%Y' || '-%m') AS concat_format FROM events ORDER BY recorded_at",
+        duckdb: `SELECT strftime(recorded_at, lower('%Y')) AS lower_format, strftime(recorded_at, '%Y' || '-%m') AS concat_format FROM ${scan} ORDER BY recorded_at`,
+      },
     ]);
 
     const result = await store.query("SELECT recorded_at FROM events ORDER BY recorded_at");

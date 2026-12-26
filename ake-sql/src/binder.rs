@@ -28,6 +28,7 @@ use crate::plan::{
 };
 use crate::schema::{ColumnDef, TableSchema};
 use crate::span::Span;
+use crate::time::DatePartSpec;
 use crate::types::Type;
 use crate::value::Value;
 
@@ -2088,11 +2089,27 @@ impl<'a> Binder<'a> {
                     .return_type(&argument_types)
                     .map_err(|error| BindError::from_type(error, *span))?;
                 validate_scalar_function_arguments(*function, &bound, *span)?;
-                Ok(BoundExpr::Function {
+                // DuckDB の date_part は part が文字列リテラルなら、epoch と julian を除いて
+                // BIGINT を返す。それ以外の part は DOUBLE を返す。
+                let part_returns_integer = *function == ScalarFunction::DatePart
+                    && bound
+                        .first()
+                        .and_then(bound_string_literal_value)
+                        .and_then(DatePartSpec::from_name)
+                        .is_some_and(DatePartSpec::returns_integer);
+                let function = BoundExpr::Function {
                     function: *function,
                     arguments: bound,
                     data_type,
-                })
+                };
+                if part_returns_integer {
+                    return Ok(BoundExpr::Cast {
+                        expr: Box::new(function),
+                        to: Type::Int64,
+                        try_cast: false,
+                    });
+                }
+                Ok(function)
             }
             Expr::Like {
                 expr,
@@ -3097,28 +3114,100 @@ fn bound_integer_literal_value(expr: &BoundExpr) -> Option<i128> {
     }
 }
 
+/// 束縛済みの式が文字列リテラルなら値を返す。
+fn bound_string_literal_value(expr: &BoundExpr) -> Option<&str> {
+    match expr {
+        BoundExpr::Literal {
+            value: Value::Varchar(value),
+        } => Some(value.as_str()),
+        _ => None,
+    }
+}
+
 /// スカラー関数の引数に、束縛時に確かめられる条件があれば検査する。
 fn validate_scalar_function_arguments(
     function: ScalarFunction,
     arguments: &[BoundExpr],
     span: Span,
 ) -> Result<(), BindError> {
-    if function != ScalarFunction::RegexpExtract {
-        return Ok(());
-    }
-    let Some(group) = arguments.get(2) else {
-        return Ok(());
-    };
-    if matches!(group.data_type(), Type::Int32 | Type::Int64 | Type::Int128)
-        && bound_integer_literal_value(group).is_none()
-    {
-        return Err(BindError::new(
-            BindErrorKind::Type,
-            span,
-            "regexp_extract group must be an integer literal",
-        ));
+    match function {
+        ScalarFunction::RegexpExtract => {
+            let Some(group) = arguments.get(2) else {
+                return Ok(());
+            };
+            if matches!(group.data_type(), Type::Int32 | Type::Int64 | Type::Int128)
+                && bound_integer_literal_value(group).is_none()
+            {
+                return Err(BindError::new(
+                    BindErrorKind::Type,
+                    span,
+                    "regexp_extract group must be an integer literal",
+                ));
+            }
+        }
+        ScalarFunction::Strftime => {
+            if arguments.len() != 2 {
+                return Ok(());
+            }
+            // 日時がどちらの引数かによって、書式の位置が決まる。
+            let format_index = match (arguments[0].data_type(), arguments[1].data_type()) {
+                (Type::Timestamp | Type::Timestamptz, _) => 1,
+                (_, Type::Timestamp | Type::Timestamptz) => 0,
+                _ => return Ok(()),
+            };
+            if !expr_is_constant(&arguments[format_index]) {
+                return Err(BindError::new(
+                    BindErrorKind::Type,
+                    span,
+                    "strftime format must be a constant expression",
+                ));
+            }
+        }
+        _ => {}
     }
     Ok(())
+}
+
+/// 式がカラムや集計、ウィンドウ、サブクエリを参照しない定数式かどうかを返す。
+///
+/// `strftime` のように書式が定数であることを要求する関数の検査に使う。
+fn expr_is_constant(expr: &BoundExpr) -> bool {
+    match expr {
+        BoundExpr::Literal { .. } => true,
+        BoundExpr::Column { .. }
+        | BoundExpr::OuterColumn { .. }
+        | BoundExpr::Aggregate { .. }
+        | BoundExpr::Subquery { .. }
+        | BoundExpr::InSubquery { .. }
+        | BoundExpr::Exists { .. }
+        | BoundExpr::Window { .. } => false,
+        BoundExpr::Cast { expr, .. }
+        | BoundExpr::Unary { expr, .. }
+        | BoundExpr::IsNull { expr, .. } => expr_is_constant(expr),
+        BoundExpr::Binary { left, right, .. } => expr_is_constant(left) && expr_is_constant(right),
+        BoundExpr::InList { expr, list, .. } => {
+            expr_is_constant(expr) && list.iter().all(expr_is_constant)
+        }
+        BoundExpr::Between {
+            expr, low, high, ..
+        } => expr_is_constant(expr) && expr_is_constant(low) && expr_is_constant(high),
+        BoundExpr::Case {
+            branches,
+            else_expr,
+            ..
+        } => {
+            branches
+                .iter()
+                .all(|(condition, result)| expr_is_constant(condition) && expr_is_constant(result))
+                && else_expr.as_deref().is_none_or(expr_is_constant)
+        }
+        BoundExpr::Coalesce { arguments, .. } | BoundExpr::Function { arguments, .. } => {
+            arguments.iter().all(expr_is_constant)
+        }
+        BoundExpr::Like { expr, pattern, .. } => {
+            expr_is_constant(expr) && expr_is_constant(pattern)
+        }
+    }
 }
 
 /// 序数を 0 始まりの位置にする。

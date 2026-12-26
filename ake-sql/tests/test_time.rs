@@ -1,8 +1,9 @@
 //! 時間型と時間関数の統合テスト。
 //!
 //! TIMESTAMP と TIMESTAMPTZ のリテラル、キャスト、整形、比較、並び替え、グループ化、
-//! 集計、`epoch_ms`、`to_timestamp`、`date_trunc` を DuckDB 2.0.1 の振る舞いに合わせて
-//! 確かめる。期待値は DuckDB 2.0.1 の CLI で確認した。
+//! 集計、`epoch_ms`、`to_timestamp`、`date_trunc`、`date_part`、`EXTRACT`、成分関数、
+//! `date_diff`、`date_sub`、`strftime` を DuckDB 2.0.1 の振る舞いに合わせて確かめる。
+//! 期待値は DuckDB 2.0.1 の CLI で確認した。
 
 use ake_sql::batch::Batch;
 use ake_sql::binder::{BindErrorKind, bind};
@@ -1150,5 +1151,879 @@ fn temporal_values_work_with_windows_and_existing_functions() {
             Value::Int64(4),
             Value::Int64(5),
         ],
+    );
+}
+
+#[test]
+fn date_part_and_extract_functions() {
+    // part が文字列リテラルなら、epoch と julian を除いて BIGINT を返す
+    assert_single(
+        "SELECT date_part('year', ts) FROM events WHERE id = 1",
+        Type::Int64,
+        Value::Int64(2024),
+    );
+    assert_single(
+        "SELECT datepart('month', tstz) FROM events WHERE id = 1",
+        Type::Int64,
+        Value::Int64(1),
+    );
+    // DuckDB 2.0.1 で確認した単位と別名
+    for (unit, expected) in [
+        ("year", 2024),
+        ("quarter", 1),
+        ("month", 1),
+        ("week", 1),
+        ("day", 1),
+        ("hour", 12),
+        ("minute", 0),
+        ("second", 0),
+        ("millisecond", 0),
+        ("microsecond", 0),
+        ("dow", 1),
+        ("dayofweek", 1),
+        ("weekday", 1),
+        ("isodow", 1),
+        ("doy", 1),
+        ("dayofyear", 1),
+        ("isoyear", 2024),
+        ("century", 21),
+        ("decade", 202),
+        ("millennium", 3),
+        ("era", 1),
+        ("timezone", 0),
+        ("timezone_hour", 0),
+        ("timezone_minute", 0),
+        ("weekofyear", 1),
+    ] {
+        let sql = format!("SELECT date_part('{unit}', ts) FROM events WHERE id = 1");
+        assert_single(&sql, Type::Int64, Value::Int64(expected));
+    }
+
+    // epoch と julian は DOUBLE を返す
+    assert_single(
+        "SELECT date_part('epoch', ts) FROM events WHERE id = 1",
+        Type::Float64,
+        Value::Float64(1_704_110_400.0),
+    );
+    assert_single(
+        "SELECT date_part('epoch', tstz) FROM events WHERE id = 1",
+        Type::Float64,
+        Value::Float64(1_704_110_400.0),
+    );
+    assert_single(
+        "SELECT date_part('julian', ts) FROM events WHERE id = 1",
+        Type::Float64,
+        Value::Float64(2_460_311.5),
+    );
+    // 負のマイクロ秒でも epoch は小数を保つ
+    assert_single(
+        "SELECT date_part('epoch', ts) FROM events WHERE id = 4",
+        Type::Float64,
+        Value::Float64(-0.000_001),
+    );
+
+    // EXTRACT(part FROM ts) は date_part と同じ結果になる
+    assert_single(
+        "SELECT EXTRACT(year FROM ts) FROM events WHERE id = 1",
+        Type::Int64,
+        Value::Int64(2024),
+    );
+    assert_single(
+        "SELECT EXTRACT('month' FROM ts) FROM events WHERE id = 1",
+        Type::Int64,
+        Value::Int64(1),
+    );
+    assert_single(
+        "SELECT EXTRACT(epoch FROM ts) FROM events WHERE id = 1",
+        Type::Float64,
+        Value::Float64(1_704_110_400.0),
+    );
+    assert_single(
+        "SELECT EXTRACT(dayofweek FROM ts) FROM events WHERE id = 1",
+        Type::Int64,
+        Value::Int64(1),
+    );
+    assert_single(
+        "SELECT EXTRACT(year FROM tstz) FROM events WHERE id = 1",
+        Type::Int64,
+        Value::Int64(2024),
+    );
+
+    // part が列や式なら DOUBLE を返す
+    assert_single(
+        "SELECT date_part(CASE WHEN id > 0 THEN 'year' ELSE 'month' END, ts) FROM events WHERE id = 1",
+        Type::Float64,
+        Value::Float64(2024.0),
+    );
+
+    // 小数秒を含む列ではミリ秒とマイクロ秒が秒の分も含む
+    assert_single(
+        "SELECT date_part('millisecond', ts) FROM events WHERE id = 2",
+        Type::Int64,
+        Value::Int64(500),
+    );
+    assert_single(
+        "SELECT date_part('microsecond', ts) FROM events WHERE id = 2",
+        Type::Int64,
+        Value::Int64(500_000),
+    );
+
+    // 列の値が NULL なら、リテラルの part でも BIGINT と DOUBLE の型を保って NULL を返す
+    assert_single(
+        "SELECT date_part('year', ts) FROM events WHERE id = 3",
+        Type::Int64,
+        Value::Null,
+    );
+    assert_single(
+        "SELECT date_part('epoch', ts) FROM events WHERE id = 3",
+        Type::Float64,
+        Value::Null,
+    );
+    // part が NULL なら DOUBLE の NULL を返す
+    assert_single(
+        "SELECT date_part(NULL, ts) FROM events WHERE id = 1",
+        Type::Float64,
+        Value::Null,
+    );
+    // ts が NULL なら、part が未対応でも NULL を返す
+    let (_, value) =
+        select_one("SELECT date_part('bogus', CAST(NULL AS TIMESTAMP)) FROM events WHERE id = 1");
+    assert_eq!(value, Value::Null, "ts が NULL なら part を検査しない");
+
+    // 未対応の part は実行時エラーになる
+    for sql in [
+        "SELECT date_part('bogus', ts) FROM events WHERE id = 1",
+        "SELECT EXTRACT('bogus' FROM ts) FROM events WHERE id = 1",
+    ] {
+        assert_eq!(
+            run_error(sql),
+            ExecErrorKind::InvalidInput,
+            "date_part は未対応の part を拒否する: {sql}"
+        );
+    }
+
+    // 型が合わない引数は束縛で拒否する
+    for sql in [
+        "SELECT date_part('year', NULL) FROM events WHERE id = 1",
+        "SELECT date_part(1, ts) FROM events WHERE id = 1",
+        "SELECT date_part('year', id) FROM events WHERE id = 1",
+        "SELECT date_part('year', label) FROM events WHERE id = 1",
+    ] {
+        assert_eq!(
+            bind_error(sql),
+            BindErrorKind::Type,
+            "date_part は型が合わない引数を拒否する: {sql}"
+        );
+    }
+
+    // EXTRACT の構文で FROM がなければ構文エラーになる
+    for sql in [
+        "SELECT EXTRACT(year, ts) FROM events WHERE id = 1",
+        "SELECT EXTRACT(year FROM) FROM events WHERE id = 1",
+        "SELECT date_part('year') FROM events WHERE id = 1",
+        "SELECT date_part('year', ts, 1) FROM events WHERE id = 1",
+    ] {
+        assert_eq!(
+            parse_error_kind(sql),
+            ParseErrorKind::Syntax,
+            "EXTRACT の構文エラー: {sql}"
+        );
+    }
+}
+
+#[test]
+fn timestamp_component_functions() {
+    // part を関数名で指定する成分関数は、2024-01-01 12:00:00 でこの値になる
+    for (function, expected) in [
+        ("year", 2024),
+        ("quarter", 1),
+        ("month", 1),
+        ("week", 1),
+        ("weekofyear", 1),
+        ("day", 1),
+        ("dayofmonth", 1),
+        ("hour", 12),
+        ("minute", 0),
+        ("second", 0),
+        ("millisecond", 0),
+        ("microsecond", 0),
+        ("nanosecond", 0),
+        ("dayofweek", 1),
+        ("weekday", 1),
+        ("dayofyear", 1),
+        ("isodow", 1),
+        ("isoyear", 2024),
+        ("century", 21),
+        ("decade", 202),
+        ("millennium", 3),
+        ("era", 1),
+        ("timezone", 0),
+        ("timezone_hour", 0),
+        ("timezone_minute", 0),
+        ("yearweek", 202_401),
+    ] {
+        let sql = format!("SELECT {function}(ts) FROM events WHERE id = 1");
+        assert_single(&sql, Type::Int64, Value::Int64(expected));
+    }
+
+    // 戻り値が BIGINT 以外になる成分関数
+    assert_single(
+        "SELECT epoch(ts) FROM events WHERE id = 1",
+        Type::Float64,
+        Value::Float64(1_704_110_400.0),
+    );
+    assert_single(
+        "SELECT julian(ts) FROM events WHERE id = 1",
+        Type::Float64,
+        Value::Float64(2_460_311.5),
+    );
+    assert_single(
+        "SELECT dayname(ts) FROM events WHERE id = 1",
+        Type::Varchar,
+        Value::Varchar(String::from("Monday")),
+    );
+    assert_single(
+        "SELECT monthname(ts) FROM events WHERE id = 1",
+        Type::Varchar,
+        Value::Varchar(String::from("January")),
+    );
+    assert_single(
+        "SELECT isfinite(ts) FROM events WHERE id = 1",
+        Type::Boolean,
+        Value::Boolean(true),
+    );
+
+    // マイクロ秒とナノ秒、エポックの各単位
+    assert_single(
+        "SELECT epoch_us(ts) FROM events WHERE id = 1",
+        Type::Int64,
+        Value::Int64(1_704_110_400_000_000),
+    );
+    assert_single(
+        "SELECT epoch_ns(ts) FROM events WHERE id = 1",
+        Type::Int64,
+        Value::Int64(1_704_110_400_000_000_000),
+    );
+    assert_single(
+        "SELECT nanosecond(ts) FROM events WHERE id = 2",
+        Type::Int64,
+        Value::Int64(500_000_000),
+    );
+    assert_single(
+        "SELECT epoch_ns(ts) FROM events WHERE id = 2",
+        Type::Int64,
+        Value::Int64(1_686_817_800_500_000_000),
+    );
+    assert_single(
+        "SELECT epoch(ts) FROM events WHERE id = 2",
+        Type::Float64,
+        Value::Float64(1_686_817_800.5),
+    );
+
+    // エポック直前の負の値でも秒の分を含めて返す
+    assert_single(
+        "SELECT epoch_us(ts) FROM events WHERE id = 4",
+        Type::Int64,
+        Value::Int64(-1),
+    );
+    assert_single(
+        "SELECT epoch_ns(ts) FROM events WHERE id = 4",
+        Type::Int64,
+        Value::Int64(-1_000),
+    );
+    assert_single(
+        "SELECT nanosecond(ts) FROM events WHERE id = 4",
+        Type::Int64,
+        Value::Int64(59_999_999_000),
+    );
+    assert_single(
+        "SELECT dayname(ts) FROM events WHERE id = 4",
+        Type::Varchar,
+        Value::Varchar(String::from("Wednesday")),
+    );
+    assert_single(
+        "SELECT monthname(ts) FROM events WHERE id = 4",
+        Type::Varchar,
+        Value::Varchar(String::from("December")),
+    );
+    assert_single(
+        "SELECT yearweek(ts) FROM events WHERE id = 4",
+        Type::Int64,
+        Value::Int64(197_001),
+    );
+
+    // TIMESTAMPTZ でも同じ値になる
+    assert_single(
+        "SELECT year(tstz) FROM events WHERE id = 1",
+        Type::Int64,
+        Value::Int64(2024),
+    );
+    assert_single(
+        "SELECT dayname(tstz) FROM events WHERE id = 1",
+        Type::Varchar,
+        Value::Varchar(String::from("Monday")),
+    );
+
+    // 型付きの NULL は各関数の戻り値型で NULL を返す
+    for (sql, data_type) in [
+        (
+            "SELECT year(CAST(NULL AS TIMESTAMP)) FROM events WHERE id = 1",
+            Type::Int64,
+        ),
+        (
+            "SELECT epoch(CAST(NULL AS TIMESTAMP)) FROM events WHERE id = 1",
+            Type::Float64,
+        ),
+        (
+            "SELECT dayname(CAST(NULL AS TIMESTAMP)) FROM events WHERE id = 1",
+            Type::Varchar,
+        ),
+        (
+            "SELECT monthname(CAST(NULL AS TIMESTAMP)) FROM events WHERE id = 1",
+            Type::Varchar,
+        ),
+        (
+            "SELECT epoch_ns(CAST(NULL AS TIMESTAMP)) FROM events WHERE id = 1",
+            Type::Int64,
+        ),
+        (
+            "SELECT julian(CAST(NULL AS TIMESTAMP)) FROM events WHERE id = 1",
+            Type::Float64,
+        ),
+        (
+            "SELECT isfinite(CAST(NULL AS TIMESTAMP)) FROM events WHERE id = 1",
+            Type::Boolean,
+        ),
+    ] {
+        assert_single(sql, data_type, Value::Null);
+    }
+
+    // 型なしの NULL を DuckDB が受け付ける関数だけは、Ake でも NULL を返す
+    for (sql, data_type) in [
+        (
+            "SELECT dayname(NULL) FROM events WHERE id = 1",
+            Type::Varchar,
+        ),
+        (
+            "SELECT monthname(NULL) FROM events WHERE id = 1",
+            Type::Varchar,
+        ),
+        (
+            "SELECT julian(NULL) FROM events WHERE id = 1",
+            Type::Float64,
+        ),
+        (
+            "SELECT isfinite(NULL) FROM events WHERE id = 1",
+            Type::Boolean,
+        ),
+    ] {
+        assert_single(sql, data_type, Value::Null);
+    }
+    // それ以外の成分関数は型なしの NULL を束縛で拒否する
+    for sql in [
+        "SELECT year(NULL) FROM events WHERE id = 1",
+        "SELECT epoch(NULL) FROM events WHERE id = 1",
+        "SELECT nanosecond(NULL) FROM events WHERE id = 1",
+        "SELECT timezone(NULL) FROM events WHERE id = 1",
+    ] {
+        assert_eq!(
+            bind_error(sql),
+            BindErrorKind::Type,
+            "成分関数は型なしの NULL を拒否する: {sql}"
+        );
+    }
+
+    // epoch_ns は i64 の範囲を超えると実行時エラーになる
+    assert_eq!(
+        run_error(
+            "SELECT epoch_ns(TIMESTAMP '294247-01-10 04:00:54.775807') FROM events WHERE id = 1",
+        ),
+        ExecErrorKind::Overflow,
+        "epoch_ns のオーバーフロー"
+    );
+}
+
+#[test]
+fn date_diff_and_aliases() {
+    // 単位を文字列で指定し、2 つの日時の差を BIGINT で返す
+    for (sql, expected) in [
+        (
+            "SELECT date_diff('day', ts, TIMESTAMP '2024-01-02') FROM events WHERE id = 1",
+            1,
+        ),
+        (
+            "SELECT datediff('month', ts, TIMESTAMP '2024-03-01') FROM events WHERE id = 1",
+            2,
+        ),
+        (
+            "SELECT date_diff('year', ts, TIMESTAMP '2024-01-01') FROM events WHERE id = 1",
+            0,
+        ),
+        (
+            "SELECT date_diff('isoyear', ts, TIMESTAMP '2025-01-01') FROM events WHERE id = 1",
+            1,
+        ),
+        (
+            "SELECT date_diff('quarter', ts, TIMESTAMP '2024-04-01') FROM events WHERE id = 1",
+            1,
+        ),
+        (
+            "SELECT date_diff('quarter', TIMESTAMP '0002-02-28 (BC)', TIMESTAMP '2024-01-01') FROM events WHERE id = 1",
+            8099,
+        ),
+        (
+            "SELECT date_diff('quarter', TIMESTAMP '0002-12-01 (BC)', TIMESTAMP '0001-01-01 (BC)') FROM events WHERE id = 1",
+            0,
+        ),
+        (
+            "SELECT date_diff('hour', ts, TIMESTAMP '2024-01-01 13:30:00') FROM events WHERE id = 1",
+            1,
+        ),
+        (
+            "SELECT date_diff('minute', ts, TIMESTAMP '2024-01-01 12:00:59') FROM events WHERE id = 1",
+            0,
+        ),
+        (
+            "SELECT date_diff('second', ts, TIMESTAMP '2024-01-02 12:00:00') FROM events WHERE id = 1",
+            86_400,
+        ),
+        (
+            "SELECT date_diff('millisecond', ts, TIMESTAMP '2024-01-01 12:00:01') FROM events WHERE id = 1",
+            1_000,
+        ),
+        (
+            "SELECT date_diff('microsecond', ts, TIMESTAMP '2024-01-01 12:00:00.000001') FROM events WHERE id = 1",
+            1,
+        ),
+        (
+            "SELECT date_diff('epoch', ts, TIMESTAMP '2024-01-01 12:00:01') FROM events WHERE id = 1",
+            1,
+        ),
+        (
+            "SELECT date_diff('julian', ts, TIMESTAMP '2024-01-02') FROM events WHERE id = 1",
+            1,
+        ),
+        (
+            "SELECT date_diff('dow', ts, TIMESTAMP '2024-01-08') FROM events WHERE id = 1",
+            7,
+        ),
+        (
+            "SELECT date_diff('decade', ts, TIMESTAMP '2034-01-01') FROM events WHERE id = 1",
+            1,
+        ),
+        (
+            "SELECT date_diff('century', ts, TIMESTAMP '2101-01-01') FROM events WHERE id = 1",
+            1,
+        ),
+        (
+            "SELECT date_diff('millennium', ts, TIMESTAMP '3001-01-01') FROM events WHERE id = 1",
+            1,
+        ),
+    ] {
+        assert_single(sql, Type::Int64, Value::Int64(expected));
+    }
+
+    // TIMESTAMPTZ と TIMESTAMP を混ぜても、UTC の値で差を数える
+    assert_single(
+        "SELECT date_diff('day', tstz, TIMESTAMPTZ '2024-01-02 00:00:00+00') FROM events WHERE id = 1",
+        Type::Int64,
+        Value::Int64(1),
+    );
+    assert_single(
+        "SELECT date_diff('day', ts, tstz) FROM events WHERE id = 1",
+        Type::Int64,
+        Value::Int64(0),
+    );
+    // 逆向きの差は負になる
+    assert_single(
+        "SELECT date_diff('day', TIMESTAMP '2024-01-02', ts) FROM events WHERE id = 1",
+        Type::Int64,
+        Value::Int64(-1),
+    );
+    // 単位は行ごとに変わる式でもよい
+    let result = run(
+        "SELECT id, date_diff(CASE WHEN id = 1 THEN 'day' ELSE 'month' END, ts, TIMESTAMP '2024-03-01') AS d FROM events WHERE id IN (1, 6) ORDER BY id",
+    );
+    assert_column(&result, 1, &[Value::Int64(60), Value::Int64(-3)]);
+
+    // どれかの引数が NULL なら、未対応の単位でも NULL を返す
+    for sql in [
+        "SELECT date_diff('day', ts, TIMESTAMP '2024-01-02') FROM events WHERE id = 3",
+        "SELECT date_diff('day', ts, NULL) FROM events WHERE id = 1",
+        "SELECT date_diff('day', NULL, ts) FROM events WHERE id = 1",
+        "SELECT date_diff(NULL, ts, TIMESTAMP '2024-01-02') FROM events WHERE id = 1",
+        "SELECT date_diff(CAST(NULL AS VARCHAR), ts, TIMESTAMP '2024-01-02') FROM events WHERE id = 1",
+        "SELECT date_diff('bogus', CAST(NULL AS TIMESTAMP), TIMESTAMP '2024-01-02') FROM events WHERE id = 1",
+    ] {
+        assert_single(sql, Type::Int64, Value::Null);
+    }
+
+    // 未対応の単位は、日時がそろっているときに実行時エラーになる
+    for unit in [
+        "bogus",
+        "nanosecond",
+        "era",
+        "timezone",
+        "timezone_hour",
+        "timezone_minute",
+    ] {
+        assert_eq!(
+            run_error(&format!(
+                "SELECT date_diff('{unit}', ts, ts) FROM events WHERE id = 1"
+            )),
+            ExecErrorKind::InvalidInput,
+            "未対応の date_diff の単位: {unit}"
+        );
+    }
+
+    // 両方の日時が型なしの NULL の場合は、DuckDB と同じく束縛エラーになる
+    for sql in [
+        "SELECT date_diff('day', NULL, NULL) FROM events WHERE id = 1",
+        "SELECT date_diff(NULL, NULL, NULL) FROM events WHERE id = 1",
+    ] {
+        assert_eq!(
+            bind_error(sql),
+            BindErrorKind::Type,
+            "date_diff の型なし NULL: {sql}"
+        );
+    }
+    // 単位と日時の型が違う場合は束縛エラーになる
+    for sql in [
+        "SELECT date_diff(1, ts, ts) FROM events WHERE id = 1",
+        "SELECT date_diff('day', 1, ts) FROM events WHERE id = 1",
+        "SELECT date_diff('day', ts, 1) FROM events WHERE id = 1",
+    ] {
+        assert_eq!(
+            bind_error(sql),
+            BindErrorKind::Type,
+            "date_diff の引数の型: {sql}"
+        );
+    }
+    // 引数の数が違う場合は構文エラーになる
+    for sql in [
+        "SELECT date_diff('day', ts) FROM events WHERE id = 1",
+        "SELECT date_diff('day', ts, ts, 1) FROM events WHERE id = 1",
+    ] {
+        assert_eq!(
+            parse_error_kind(sql),
+            ParseErrorKind::Syntax,
+            "date_diff の引数の数: {sql}"
+        );
+    }
+
+    // マイクロ秒の差が i64 の範囲を超える場合は実行時エラーになる
+    assert_eq!(
+        run_error(
+            "SELECT date_diff('microsecond', TIMESTAMP '290309-12-21 (BC) 19:59:05.224192', TIMESTAMP '294247-01-10 04:00:54.775807') FROM events WHERE id = 1",
+        ),
+        ExecErrorKind::Overflow,
+        "date_diff のオーバーフロー"
+    );
+}
+
+#[test]
+fn date_sub_and_aliases() {
+    // date_sub は境界ではなく、完了した区間の数を返す
+    for (sql, expected) in [
+        (
+            "SELECT date_sub('day', ts, TIMESTAMP '2024-01-02') FROM events WHERE id = 1",
+            0,
+        ),
+        (
+            "SELECT datesub('day', ts, TIMESTAMP '2024-01-02 12:00:00') FROM events WHERE id = 1",
+            1,
+        ),
+        (
+            "SELECT date_sub('month', ts, TIMESTAMP '2024-03-01') FROM events WHERE id = 1",
+            1,
+        ),
+        (
+            "SELECT datesub('month', ts, TIMESTAMP '2024-03-01 12:00:00') FROM events WHERE id = 1",
+            2,
+        ),
+        (
+            "SELECT date_sub('year', ts, TIMESTAMP '2025-01-01') FROM events WHERE id = 1",
+            0,
+        ),
+        (
+            "SELECT date_sub('year', ts, TIMESTAMP '2025-01-01 12:00:00') FROM events WHERE id = 1",
+            1,
+        ),
+        (
+            "SELECT date_sub('isoyear', ts, TIMESTAMP '2024-12-31') FROM events WHERE id = 1",
+            0,
+        ),
+        (
+            "SELECT date_sub('isoyear', ts, TIMESTAMP '2025-01-01 12:00:00') FROM events WHERE id = 1",
+            1,
+        ),
+        (
+            "SELECT date_sub('quarter', ts, TIMESTAMP '2024-04-01') FROM events WHERE id = 1",
+            0,
+        ),
+        (
+            "SELECT date_sub('quarter', ts, TIMESTAMP '2024-04-01 12:00:00') FROM events WHERE id = 1",
+            1,
+        ),
+        (
+            "SELECT date_sub('week', ts, TIMESTAMP '2024-01-15') FROM events WHERE id = 1",
+            1,
+        ),
+        (
+            "SELECT date_sub('week', ts, TIMESTAMP '2024-01-15 12:00:00') FROM events WHERE id = 1",
+            2,
+        ),
+        (
+            "SELECT date_sub('hour', ts, TIMESTAMP '2024-01-01 13:30:00') FROM events WHERE id = 1",
+            1,
+        ),
+        (
+            "SELECT date_sub('minute', ts, TIMESTAMP '2024-01-01 12:00:59') FROM events WHERE id = 1",
+            0,
+        ),
+        (
+            "SELECT date_sub('second', ts, TIMESTAMP '2024-01-02 12:00:00') FROM events WHERE id = 1",
+            86_400,
+        ),
+        (
+            "SELECT date_sub('millisecond', ts, TIMESTAMP '2024-01-01 12:00:01') FROM events WHERE id = 1",
+            1_000,
+        ),
+        (
+            "SELECT date_sub('microsecond', ts, TIMESTAMP '2024-01-01 12:00:00.000001') FROM events WHERE id = 1",
+            1,
+        ),
+        (
+            "SELECT date_sub('epoch', ts, TIMESTAMP '2024-01-01 12:00:01') FROM events WHERE id = 1",
+            1,
+        ),
+        (
+            "SELECT date_sub('julian', ts, TIMESTAMP '2024-01-08') FROM events WHERE id = 1",
+            6,
+        ),
+        (
+            "SELECT date_sub('dow', ts, TIMESTAMP '2024-01-08') FROM events WHERE id = 1",
+            6,
+        ),
+        (
+            "SELECT date_sub('decade', ts, TIMESTAMP '2034-01-01 12:00:00') FROM events WHERE id = 1",
+            1,
+        ),
+        (
+            "SELECT date_sub('century', ts, TIMESTAMP '2124-01-01 12:00:00') FROM events WHERE id = 1",
+            1,
+        ),
+        (
+            "SELECT date_sub('millennium', ts, TIMESTAMP '3024-01-01 12:00:00') FROM events WHERE id = 1",
+            1,
+        ),
+    ] {
+        assert_single(sql, Type::Int64, Value::Int64(expected));
+    }
+
+    // TIMESTAMPTZ と TIMESTAMP を混ぜても、UTC の値で差を数える
+    assert_single(
+        "SELECT date_sub('day', tstz, TIMESTAMPTZ '2024-01-02 12:00:00+00') FROM events WHERE id = 1",
+        Type::Int64,
+        Value::Int64(1),
+    );
+    assert_single(
+        "SELECT date_sub('day', ts, tstz) FROM events WHERE id = 1",
+        Type::Int64,
+        Value::Int64(0),
+    );
+    // 逆向きの差は負になる
+    assert_single(
+        "SELECT date_sub('month', TIMESTAMP '2024-02-29', ts) FROM events WHERE id = 1",
+        Type::Int64,
+        Value::Int64(-1),
+    );
+    // 単位は行ごとに変わる式でもよい
+    let result = run(
+        "SELECT id, date_sub(CASE WHEN id = 1 THEN 'day' ELSE 'month' END, ts, TIMESTAMP '2024-03-01') AS d FROM events WHERE id IN (1, 6) ORDER BY id",
+    );
+    assert_column(&result, 1, &[Value::Int64(59), Value::Int64(-3)]);
+
+    // どれかの引数が NULL なら、未対応の単位でも NULL を返す
+    for sql in [
+        "SELECT date_sub('day', ts, TIMESTAMP '2024-01-02') FROM events WHERE id = 3",
+        "SELECT date_sub('day', ts, NULL) FROM events WHERE id = 1",
+        "SELECT date_sub('day', NULL, ts) FROM events WHERE id = 1",
+        "SELECT date_sub(NULL, ts, TIMESTAMP '2024-01-02') FROM events WHERE id = 1",
+        "SELECT date_sub('bogus', CAST(NULL AS TIMESTAMP), TIMESTAMP '2024-01-02') FROM events WHERE id = 1",
+    ] {
+        assert_single(sql, Type::Int64, Value::Null);
+    }
+
+    // 未対応の単位は、日時がそろっているときに実行時エラーになる
+    for unit in ["bogus", "nanosecond", "era", "timezone"] {
+        assert_eq!(
+            run_error(&format!(
+                "SELECT date_sub('{unit}', ts, ts) FROM events WHERE id = 1"
+            )),
+            ExecErrorKind::InvalidInput,
+            "未対応の date_sub の単位: {unit}"
+        );
+    }
+    // 両方の日時が型なしの NULL の場合は束縛エラーになる
+    assert_eq!(
+        bind_error("SELECT date_sub('day', NULL, NULL) FROM events WHERE id = 1"),
+        BindErrorKind::Type,
+        "date_sub の型なし NULL"
+    );
+    assert_eq!(
+        bind_error("SELECT date_sub(1, ts, ts) FROM events WHERE id = 1"),
+        BindErrorKind::Type,
+        "date_sub の単位の型"
+    );
+    assert_eq!(
+        parse_error_kind("SELECT date_sub('day', ts) FROM events WHERE id = 1"),
+        ParseErrorKind::Syntax,
+        "date_sub の引数の数"
+    );
+    // マイクロ秒の差が i64 の範囲を超える場合は実行時エラーになる
+    assert_eq!(
+        run_error(
+            "SELECT date_sub('microsecond', TIMESTAMP '290309-12-21 (BC) 19:59:05.224192', TIMESTAMP '294247-01-10 04:00:54.775807') FROM events WHERE id = 1",
+        ),
+        ExecErrorKind::Overflow,
+        "date_sub のオーバーフロー"
+    );
+}
+
+#[test]
+fn strftime_formats_timestamps() {
+    // 日時と書式の順、および書式と日時の順の両方を受け付ける
+    assert_varchar(
+        "SELECT strftime(ts, '%Y-%m-%d %H:%M:%S.%f') FROM events WHERE id = 1",
+        "2024-01-01 12:00:00.000000",
+    );
+    assert_varchar(
+        "SELECT strftime('%Y-%m-%d', ts) FROM events WHERE id = 1",
+        "2024-01-01",
+    );
+    assert_varchar(
+        "SELECT strftime(ts, '%a %A %b %B %I %p %j %V %G %U %W %u %w') FROM events WHERE id = 1",
+        "Mon Monday Jan January 12 PM 001 01 2024 00 01 1 1",
+    );
+    assert_varchar(
+        "SELECT strftime(ts, '%a %A %b %B %I %p %j %V %G %U %W %u %w') FROM events WHERE id = 4",
+        "Wed Wednesday Dec December 11 PM 365 01 1970 52 52 3 3",
+    );
+    assert_varchar(
+        "SELECT strftime(ts, '%f %g %n %c %x %T') FROM events WHERE id = 4",
+        "999999 999 999999000 1969-12-31 23:59:59 1969-12-31 23:59:59",
+    );
+
+    // TIMESTAMPTZ は UTC 固定なので、%Z が UTC、%z が +00 になる。
+    // TIMESTAMP の %Z は空になる。
+    assert_varchar(
+        "SELECT strftime(tstz, '%Z %z') FROM events WHERE id = 1",
+        "UTC +00",
+    );
+    assert_varchar("SELECT strftime(ts, '%Z') FROM events WHERE id = 1", "");
+
+    // 紀元前と大きな年は、DuckDB の年 0 と負の年の表記になる
+    assert_varchar(
+        "SELECT strftime(TIMESTAMP '0001-01-01 (BC)', '%Y %y %G %x') FROM events WHERE id = 1",
+        "0000 00 -1 0000-01-01",
+    );
+    assert_varchar(
+        "SELECT strftime(TIMESTAMP '0002-01-01 (BC)', '%Y %y %-y %G') FROM events WHERE id = 1",
+        "-1 01 1 -2",
+    );
+    assert_varchar(
+        "SELECT strftime(TIMESTAMP '10000-01-01', '%Y %G %y') FROM events WHERE id = 1",
+        "10000 9999 00",
+    );
+
+    // 書式は定数式ならリテラル以外でもよい
+    assert_varchar(
+        "SELECT strftime(ts, lower('%Y')) FROM events WHERE id = 1",
+        "24",
+    );
+    assert_varchar(
+        "SELECT strftime(lower('%Y'), ts) FROM events WHERE id = 1",
+        "24",
+    );
+    assert_varchar(
+        "SELECT strftime(ts, '%Y' || '-%m') FROM events WHERE id = 1",
+        "2024-01",
+    );
+    assert_varchar(
+        "SELECT strftime(ts, CASE WHEN true THEN '%Y' ELSE '%m' END) FROM events WHERE id = 1",
+        "2024",
+    );
+
+    // 空の書式と指定子以外の文字列
+    assert_varchar("SELECT strftime(ts, '') FROM events WHERE id = 1", "");
+    assert_varchar(
+        "SELECT strftime(ts, '年 %Y-%m-%d') FROM events WHERE id = 1",
+        "年 2024-01-01",
+    );
+
+    // どちらかの引数が NULL なら NULL を返す
+    for sql in [
+        "SELECT strftime(ts, '%Y') FROM events WHERE id = 3",
+        "SELECT strftime(ts, NULL) FROM events WHERE id = 1",
+        "SELECT strftime(NULL, ts) FROM events WHERE id = 1",
+        "SELECT strftime(ts, CAST(NULL AS VARCHAR)) FROM events WHERE id = 1",
+        "SELECT strftime(CAST(NULL AS TIMESTAMP), '%Q') FROM events WHERE id = 1",
+    ] {
+        assert_single(sql, Type::Varchar, Value::Null);
+    }
+
+    // 書式がカラムを参照する場合は束縛エラーになる
+    for sql in [
+        "SELECT strftime(ts, text_ts) FROM events WHERE id = 1",
+        "SELECT strftime(ts, lower(text_ts)) FROM events WHERE id = 1",
+        "SELECT strftime(ts, CASE WHEN id = 1 THEN '%Y' ELSE '%m' END) FROM events WHERE id = 1",
+        "SELECT strftime(text_ts, ts) FROM events WHERE id = 1",
+        "SELECT strftime(lower(text_ts), ts) FROM events WHERE id = 1",
+    ] {
+        assert_eq!(
+            bind_error(sql),
+            BindErrorKind::Type,
+            "strftime の書式は定数式: {sql}"
+        );
+    }
+    // 引数の型が違う場合は束縛エラーになる
+    for sql in [
+        "SELECT strftime(ts, 1) FROM events WHERE id = 1",
+        "SELECT strftime(1, ts) FROM events WHERE id = 1",
+        "SELECT strftime(ts, ts) FROM events WHERE id = 1",
+        "SELECT strftime(NULL, NULL) FROM events WHERE id = 1",
+    ] {
+        assert_eq!(
+            bind_error(sql),
+            BindErrorKind::Type,
+            "strftime の引数の型: {sql}"
+        );
+    }
+    // 引数の数が違う場合は構文エラーになる
+    for sql in [
+        "SELECT strftime(ts) FROM events WHERE id = 1",
+        "SELECT strftime(ts, '%Y', 1) FROM events WHERE id = 1",
+    ] {
+        assert_eq!(
+            parse_error_kind(sql),
+            ParseErrorKind::Syntax,
+            "strftime の引数の数: {sql}"
+        );
+    }
+    // 未対応の書式は、日時が NULL でないときに実行時エラーになる
+    for format in ["%Q", "abc%", "%-Y", "%-%"] {
+        assert_eq!(
+            run_error(&format!(
+                "SELECT strftime(ts, '{format}') FROM events WHERE id = 1"
+            )),
+            ExecErrorKind::InvalidInput,
+            "未対応の strftime の書式: {format}"
+        );
+    }
+    assert_eq!(
+        run_error("SELECT strftime('%Q', ts) FROM events WHERE id = 1"),
+        ExecErrorKind::InvalidInput,
+        "未対応の strftime の書式 (書式が先)"
     );
 }

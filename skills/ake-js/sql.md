@@ -83,8 +83,8 @@ console.log(result.columns.map((column) => column.name));
 - `WHERE`、`GROUP BY`、`HAVING`、`QUALIFY`、`ORDER BY`、`LIMIT`、`OFFSET`、`DISTINCT`、`DISTINCT ON (式, ...)`
 - `GROUP BY ALL`、`ORDER BY ALL`、簡易 `UNPIVOT` 文
 - 集計関数: `count`、`sum`、`min`、`max`、`avg`、`mean`、`arg_max` (`argmax`、`max_by`)、`arg_min` (`argmin`、`min_by`)、`DISTINCT`、`FILTER (WHERE ...)`
-- スカラー関数: `COALESCE`、`CAST` / `TRY_CAST`、`lower` (`lcase`)、`upper` (`ucase`)、`length` (`char_length`、`character_length`、`len`)、`split_part`、`json_extract` (`json_extract_path`)、`json_extract_string` (`json_extract_path_text`)、`regexp_matches`、`regexp_full_match`、`regexp_extract`、`epoch_ms`、`to_timestamp`、`date_trunc`
-- `TIMESTAMP` / `TIMESTAMPTZ` の型、型リテラル、比較、キャスト、時間型の並び替え・グループ化・集計
+- スカラー関数: `COALESCE`、`CAST` / `TRY_CAST`、`lower` (`lcase`)、`upper` (`ucase`)、`length` (`char_length`、`character_length`、`len`)、`split_part`、`json_extract` (`json_extract_path`)、`json_extract_string` (`json_extract_path_text`)、`regexp_matches`、`regexp_full_match`、`regexp_extract`、`epoch_ms`、`to_timestamp`、`date_trunc`、`date_part` (`datepart`)、`date_diff` (`datediff`、`date_sub`、`datesub`)、`strftime`
+- `TIMESTAMP` / `TIMESTAMPTZ` の型、型リテラル、比較、キャスト、時間型の並び替え・グループ化・集計、`EXTRACT(part FROM ts)`、成分関数 (`year`、`month`、`day`、`hour`、`minute`、`second`、`dayofweek`、`yearweek`、`dayname` など)
 - 式: 算術演算、比較、`AND` / `OR` / `NOT`、`IS NULL` / `IS NOT NULL`、`IN`、`BETWEEN`、`CASE`、`LIKE` / `ILIKE`、`||`、`->` / `->>`、`~` / `!~` / `~*` / `!~*`、括弧
 - `ORDER BY` の `ASC` / `DESC`、`NULLS FIRST` / `NULLS LAST`
 - `LIMIT` と `OFFSET` はどちらの順でも書ける
@@ -126,6 +126,14 @@ console.log(result.columns.map((column) => column.name));
 `to_timestamp` は整数型、浮動小数点型、`DECIMAL`、数値の `VARCHAR` を秒数として `TIMESTAMPTZ` を作る。秒数に 1,000,000 を掛けてマイクロ秒へ最近傍の偶数丸めを行う。`NULL` は `TIMESTAMPTZ` 型の NULL を返し、`NaN`、無限大、範囲外、数値でない文字列は実行時エラーになる。真偽値は受け付けない。
 
 `date_trunc(part, ts)` は `part` の単位で `ts` を切り捨て、結果の型は `ts` と同じである。`part` は `VARCHAR` または NULL、`ts` は `TIMESTAMP` または `TIMESTAMPTZ` で、`part` または `ts` が NULL なら NULL を返す。型なしの NULL の `ts` は束縛時エラーになる。`TIMESTAMPTZ` は UTC で切り捨てる。週は月曜始まり、四半期は四半期の初日である。`year`、`quarter`、`month`、`week`、`day`、`hour`、`minute`、`second`、`millisecond`、`microsecond`、`century`、`decade`、`millennium` と DuckDB の別名 (`y`、`mon`、`m`、`s`、`ms`、`us`、`w`、`sec`、`epoch` など) を受理する。`m` は分、`epoch` は秒の別名である。詳細な別名は [Ake SQL リファレンス](https://github.com/shiguredo/ake/blob/develop/docs/SQL.md) を参照する。
+
+`date_part(part, ts)`、`datepart(part, ts)`、`EXTRACT(part FROM ts)` は `ts` から `part` の成分を取り出す。`EXTRACT` の `part` には識別子か文字列リテラルを書ける。`ts` は `TIMESTAMP` または `TIMESTAMPTZ` で、型なしの NULL は束縛時エラーになる。`part` が文字列リテラルなら `epoch` と `julian` は `DOUBLE`、それ以外の有効な単位は `BIGINT` を返す。`part` が列や式なら `DOUBLE` を返す。`part` が NULL なら NULL、`ts` が NULL なら未対応の `part` でも NULL を返し、未対応の `part` は実行時エラーになる。`year`、`quarter`、`month`、`week` (ISO 週)、`day`、`hour`、`minute`、`second`、`millisecond`、`microsecond`、`epoch`、`dow` (日曜が 0)、`isodow` (月曜が 1)、`doy`、`isoyear`、`century`、`decade`、`millennium`、`era`、`timezone`、`timezone_hour`、`timezone_minute`、`julian` を扱う。`m` は分、`w` と `weekofyear` は週、`dow` / `weekday` / `dayofweek` は曜日、`doy` / `dayofyear` は年初からの日数である。詳細は [Ake SQL リファレンス](https://github.com/shiguredo/ake/blob/develop/docs/SQL.md) を参照する。
+
+`year(ts)`、`month(ts)`、`day(ts)` などの成分関数も使える。引数は `TIMESTAMP` または `TIMESTAMPTZ` 1 つで、`year`、`quarter`、`month`、`week`、`weekofyear`、`day`、`dayofmonth`、`hour`、`minute`、`second`、`millisecond`、`microsecond`、`nanosecond`、`dayofweek`、`weekday`、`dayofyear`、`isodow`、`isoyear`、`century`、`decade`、`millennium`、`era`、`timezone`、`timezone_hour`、`timezone_minute`、`yearweek`、`epoch_us`、`epoch_ns` は `BIGINT` を、`epoch` と `julian` は `DOUBLE` を、`dayname` と `monthname` は英語の `VARCHAR` を、`isfinite` は `BOOLEAN` を返す。`weekofyear` は `week`、`weekday` は `dayofweek`、`dayofmonth` は `day` の別名である。`week` は ISO 週、`dayofweek` は日曜が 0、`isodow` は月曜が 1、`millisecond` と `microsecond` と `nanosecond` は秒の分を含む。`yearweek` は紀元後が `年 * 100 + 週`、紀元前と年 0 が `年 * 100 - 週` になる。`timezone`、`timezone_hour`、`timezone_minute` は UTC 固定なので常に 0 を返し、`isfinite` は非 NULL の日時で常に true を返す。型付きの NULL は各戻り値型の NULL を返す。型なしの NULL は `dayname`、`monthname`、`julian`、`isfinite` だけが受け付け、それ以外は束縛時エラーになる。`epoch_ns` は `BIGINT` に収まらないと実行時エラーになる。
+
+`date_diff(part, start, end)` と `datediff` は、`part` の境界をまたいだ数を `BIGINT` で返す。`date_sub(part, start, end)` と `datesub` は、完了した `part` の区間の数を `BIGINT` で返す。`part` は `VARCHAR` または NULL、`start` と `end` は `TIMESTAMP` または `TIMESTAMPTZ` で、混在できる。両方に型なしの NULL を書くと束縛時エラー、片方だけなら NULL を返す。どれかの引数が NULL なら NULL を返し、未対応の単位でも NULL のときは NULL になる。`year`、`isoyear`、`quarter`、`month`、`week`、`day`、`hour`、`minute`、`second`、`millisecond`、`microsecond`、`decade`、`century`、`millennium` と DuckDB の別名を扱う。`date_diff` はマイクロ秒から日までを境界の差、`week` を日の差 / 7、`month` を年月の通し番号の差、`quarter` をその通し番号を 3 で 0 方向へ割った差、`year` を年の差、`isoyear` を ISO 週の年の差、`decade`、`century`、`millennium` を年を 0 方向へ切り捨てた差として数える。`date_sub` はマイクロ秒から週までを経過時間 / 単位の幅、`month` を完了した暦月、`quarter`、`year`、`isoyear`、`decade`、`century`、`millennium` を完了した月の数を 3、12、12、120、1,200、12,000 で割った値として数える。`date_sub` の `isoyear` は `year` と同じく暦年になる。`dow`、`weekday`、`dayofweek`、`isodow`、`doy`、`dayofyear`、`dayofmonth`、`julian` は日の差、`epoch` は秒の差になる。`era`、`timezone`、`timezone_hour`、`timezone_minute`、`nanosecond` は未対応で、未対応の単位は実行時エラーになる。マイクロ秒の差が `BIGINT` を超える場合も実行時エラーになる。詳細は [Ake SQL リファレンス](https://github.com/shiguredo/ake/blob/develop/docs/SQL.md) を参照する。
+
+`strftime(ts, format)` と `strftime(format, ts)` は、`TIMESTAMP` または `TIMESTAMPTZ` を `VARCHAR` へ整形する。`format` は `VARCHAR` または NULL の定数式で、カラムや集計、ウィンドウ、サブクエリを参照できない。どちらかの引数が NULL なら NULL を返し、書式が未対応でも NULL のときは NULL になる。書式は `%` 指定子で、`%a`、`%A`、`%b`、`%B`、`%h`、`%c`、`%d`、`%f`、`%g`、`%G`、`%H`、`%I`、`%j`、`%m`、`%M`、`%n`、`%p`、`%S`、`%T`、`%u`、`%U`、`%V`、`%w`、`%W`、`%x`、`%X`、`%y`、`%Y`、`%z`、`%Z`、`%%` を扱う。`%-` は `d`、`H`、`I`、`j`、`m`、`M`、`S`、`y` だけに付けられる。`%f`、`%g`、`%n` は小数秒のマイクロ秒、ミリ秒、ナノ秒で、`%n` はマイクロ秒精度のため 1000 の倍数になる。`%Y` は年 0 を `0000`、紀元前を負の年として整形し、`%y` は年の絶対値の下 2 桁になる。`%z` は UTC 固定なので常に `+00`、`%Z` は `TIMESTAMP` では空、`TIMESTAMPTZ` では `UTC` になる。未対応の指定子は日時が NULL でないときに実行時エラーになる。`strptime` と `try_strptime` は未対応である。詳細は [Ake SQL リファレンス](https://github.com/shiguredo/ake/blob/develop/docs/SQL.md) を参照する。
 
 時間型は比較、`ORDER BY`、`GROUP BY`、`DISTINCT`、`JOIN`、`min`、`max`、`arg_max`、`arg_min` で使える。`sum` と `avg` は時間型を受け付けない。時間型の算術演算と `INTERVAL`、`time_bucket`、`current_timestamp` / `now()`、`AT TIME ZONE`、IANA タイムゾーン名は未対応である。
 
@@ -174,7 +182,8 @@ console.log(result.columns.map((column) => column.name));
 - `FROM` のない `SELECT`、`VALUES`、`TABLE`、空の選択リスト、複数の文
 - 集計関数の中の `ORDER BY`、`WITHIN GROUP`
 - `UNPIVOT` のテーブル節 (`FROM t UNPIVOT (...)`)、`INCLUDE NULLS`、`COLUMNS(*)`、`ON` の式と `(a, b) AS 名前` のグループ化、複数の `VALUE` カラム、`WITH` を伴う `UNPIVOT`、サブクエリの中の `UNPIVOT`
-- 時間型の算術演算と `INTERVAL`、`current_timestamp` / `now()`、`AT TIME ZONE`、IANA タイムゾーン名、`infinity` / `-infinity`
+- 時間型の算術演算と `INTERVAL`、`current_timestamp` / `now()`、`AT TIME ZONE`、IANA タイムゾーン名、`infinity` / `-infinity`、`last_day`、2 引数の `timezone`、`strptime` / `try_strptime`
+- `date_part` の配列指定 (`date_part(['year', ...], ts)` の STRUCT を返す形) と、`DATE` / `TIME` / `INTERVAL` に対する `date_part` / `EXTRACT`
 - `PIVOT` とその他の DuckDB 構文
 
 ## 注意

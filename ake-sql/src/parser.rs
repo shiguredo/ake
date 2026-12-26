@@ -2274,6 +2274,9 @@ impl<'src> Parser<'src> {
         if name.value.eq_ignore_ascii_case("COALESCE") {
             return self.parse_coalesce(name);
         }
+        if name.value.eq_ignore_ascii_case("EXTRACT") {
+            return self.parse_extract(name);
+        }
         if let Some(function) = ScalarFunction::from_name(&name.value) {
             return self.parse_scalar_function_call(name, function);
         }
@@ -2480,6 +2483,33 @@ impl<'src> Parser<'src> {
         let end = self.expect_kind(TokenKind::RParen, ")")?;
         Ok(Expr::Coalesce {
             arguments,
+            span: Span::new(name.span.start(), end.end()),
+        })
+    }
+
+    /// EXTRACT(part FROM ts) の式を解析する。
+    ///
+    /// part は識別子または文字列リテラルで、結果は `date_part(part, ts)` と同じ式にする。
+    /// 単位の検査は束縛と実行に任せる。
+    fn parse_extract(&mut self, name: Ident) -> Result<Expr, ParseError> {
+        self.expect_kind(TokenKind::LParen, "(")?;
+        let part_span = self.current_span();
+        let part = match self.current().map(|token| token.kind) {
+            Some(TokenKind::String) => self.parse_string_literal_value()?,
+            _ => self.parse_ident_with(allow_any_keyword)?.value,
+        };
+        self.expect_keyword("FROM")?;
+        let timestamp = self.parse_expr()?;
+        let end = self.expect_kind(TokenKind::RParen, ")")?;
+        Ok(Expr::Function {
+            function: ScalarFunction::DatePart,
+            arguments: vec![
+                Expr::Literal {
+                    literal: Literal::String(part),
+                    span: part_span,
+                },
+                timestamp,
+            ],
             span: Span::new(name.span.start(), end.end()),
         })
     }
@@ -4106,6 +4136,49 @@ mod tests {
                 panic!("CAST ではない: {source}");
             };
             assert_eq!(*data_type, expected, "CAST の変換先: {source}");
+        }
+    }
+
+    #[test]
+    fn parses_extract_and_date_part() {
+        // EXTRACT(part FROM ts) は part を文字列リテラルにした date_part へ展開する
+        for (source, expected_part) in [
+            ("SELECT EXTRACT(year FROM a) FROM t", "year"),
+            ("SELECT EXTRACT('epoch' FROM a) FROM t", "epoch"),
+            ("SELECT date_part('month', a) FROM t", "month"),
+            ("SELECT datepart('day', a) FROM t", "day"),
+        ] {
+            let statement = select(source);
+            let SelectExpr::Expr(Expr::Function {
+                function,
+                arguments,
+                ..
+            }) = &statement.select_list[0].expr
+            else {
+                panic!("関数呼び出しではない: {source}");
+            };
+            assert_eq!(*function, ScalarFunction::DatePart, "date_part: {source}");
+            assert_eq!(arguments.len(), 2, "引数の数: {source}");
+            let Expr::Literal {
+                literal: Literal::String(part),
+                ..
+            } = &arguments[0]
+            else {
+                panic!("part が文字列リテラルではない: {source}");
+            };
+            assert_eq!(part, expected_part, "part: {source}");
+        }
+
+        // FROM のない EXTRACT は構文エラーになる
+        for source in [
+            "SELECT EXTRACT(year, a) FROM t",
+            "SELECT EXTRACT(year FROM) FROM t",
+        ] {
+            assert_eq!(
+                error_kind(source),
+                ParseErrorKind::Syntax,
+                "EXTRACT の構文エラー: {source}"
+            );
         }
     }
 
