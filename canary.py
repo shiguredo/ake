@@ -1,10 +1,11 @@
 """ake と @shiguredo/ake の canary バージョンを同時に上げ、コミット、タグ付け、プッシュを行う。
 
 ake (crates.io) と @shiguredo/ake (npm) は、常に同じバージョンでリリースする。
-バージョンは次の 2 か所に書かれており、このスクリプトは両方を同じ値に更新する。
+バージョンは次のファイルに書かれており、このスクリプトはすべてを同じ値に更新する。
 
 - Cargo.toml の [workspace.package] の version
 - js/package.json の version
+- skills/ake-js/SKILL.md と skills/ake-rs/SKILL.md のバージョン表
 
 使い方:
 
@@ -23,14 +24,19 @@ ROOT: Path = Path(__file__).resolve().parent
 CARGO_TOML: Path = ROOT / "Cargo.toml"
 PACKAGE_JSON: Path = ROOT / "js" / "package.json"
 
+# バージョンの更新に伴って書き換えるスキル
+SKILL_FILES: list[str] = [
+    "skills/ake-js/SKILL.md",
+    "skills/ake-rs/SKILL.md",
+]
+
 # バージョンの更新に伴って書き換わるファイル。コミットに含める
 VERSION_FILES: list[str] = [
     "Cargo.toml",
     "Cargo.lock",
     "fuzz/Cargo.lock",
     "js/package.json",
-    "skills/ake-js/SKILL.md",
-    "skills/ake-rs/SKILL.md",
+    *SKILL_FILES,
 ]
 
 # スキルのバージョン表の行 (例: | バージョン | 2026.1.0-canary.3 |)
@@ -124,6 +130,66 @@ def replace_package_version(content: str, new_version: str) -> str:
     return updated
 
 
+def read_skill_version(content: str, name: str) -> str:
+    """SKILL.md のバージョン表のバージョンを返す。"""
+    versions = SKILL_VERSION_PATTERN.findall(content)
+    if len(versions) != 1:
+        raise ValueError(
+            f"expected exactly one version row: file={name}, actual={len(versions)}"
+        )
+    return versions[0][1].strip()
+
+
+def replace_skill_version(content: str, new_version: str, name: str) -> str:
+    """SKILL.md のバージョン表のバージョンだけを書き換えた内容を返す。"""
+    updated, count = SKILL_VERSION_PATTERN.subn(
+        lambda match: f"{match.group(1)}{new_version}{match.group(3)}",
+        content,
+    )
+    if count != 1:
+        raise ValueError(
+            f"expected exactly one version row: file={name}, actual={count}"
+        )
+    return updated
+
+
+def ensure_clean_worktree() -> None:
+    """作業ツリーに未コミットの変更がないことを確かめる。"""
+    result = subprocess.run(
+        ["git", "status", "--porcelain"],
+        cwd=ROOT,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    if result.stdout != "":
+        raise ValueError(
+            "working tree is not clean: commit or stash changes before running"
+        )
+
+
+def ensure_tag_absent(version: str) -> None:
+    """同じ名前のタグがローカルにもリモートにもないことを確かめる。"""
+    local = subprocess.run(
+        ["git", "tag", "--list", version],
+        cwd=ROOT,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    if local.stdout.strip() != "":
+        raise ValueError(f"tag already exists locally: {version}")
+    remote = subprocess.run(
+        ["git", "ls-remote", "--tags", "origin", f"refs/tags/{version}"],
+        cwd=ROOT,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    if remote.stdout.strip() != "":
+        raise ValueError(f"tag already exists on origin: {version}")
+
+
 def run(command: list[str], directory: Path, dry_run: bool) -> None:
     """コマンドを実行する。dry-run の場合は、実行するコマンドを表示するだけにする。"""
     location = directory.relative_to(ROOT)
@@ -145,6 +211,8 @@ def main() -> None:
     )
     dry_run: bool = parser.parse_args().dry_run
 
+    ensure_clean_worktree()
+
     cargo_content = CARGO_TOML.read_text(encoding="utf-8")
     package_content = PACKAGE_JSON.read_text(encoding="utf-8")
 
@@ -157,7 +225,17 @@ def main() -> None:
             f"Cargo.toml={cargo_version}, js/package.json={package_version}"
         )
 
+    # スキルのバージョン表も、Cargo.toml と同じバージョンであることを確かめる
+    for name in SKILL_FILES:
+        skill_content = (ROOT / name).read_text(encoding="utf-8")
+        skill_version = read_skill_version(skill_content, name)
+        if skill_version != cargo_version:
+            raise ValueError(
+                f"versions differ: Cargo.toml={cargo_version}, {name}={skill_version}"
+            )
+
     new_version = next_canary_version(cargo_version)
+    ensure_tag_absent(new_version)
     print(f"Current version: {cargo_version}")
     print(f"New version: {new_version}")
     confirmation = input("Do you want to update the version? (Y/n): ").strip().lower()
@@ -167,7 +245,7 @@ def main() -> None:
 
     if dry_run:
         print(
-            f"Dry-run: Would update Cargo.toml and js/package.json to {new_version}"
+            f"Dry-run: Would update Cargo.toml, js/package.json, and skill files to {new_version}"
         )
     else:
         CARGO_TOML.write_text(
@@ -177,17 +255,16 @@ def main() -> None:
             replace_package_version(package_content, new_version), encoding="utf-8"
         )
         # スキルのバージョン表も、リリースごとに追随させる
-        for name in ("skills/ake-js/SKILL.md", "skills/ake-rs/SKILL.md"):
+        for name in SKILL_FILES:
             path = ROOT / name
             content = path.read_text(encoding="utf-8")
             path.write_text(
-                SKILL_VERSION_PATTERN.sub(
-                    lambda match: f"{match.group(1)}{new_version}{match.group(3)}",
-                    content,
-                ),
+                replace_skill_version(content, new_version, name),
                 encoding="utf-8",
             )
-        print(f"Version updated in Cargo.toml and js/package.json to {new_version}")
+        print(
+            f"Version updated to {new_version} in Cargo.toml, js/package.json, and skills"
+        )
 
     # Cargo.lock に記録されている、ワークスペースのクレートのバージョンを更新する。
     # fuzz は別のワークスペースであり、ake をパスで参照しているため、個別に更新する
@@ -199,7 +276,7 @@ def main() -> None:
 
     run(["git", "add", *VERSION_FILES], ROOT, dry_run)
     run(
-        ["git", "commit", "-m", f"[canary] Bump version to {new_version}"],
+        ["git", "commit", "-m", f"canary のバージョンを {new_version} に上げる"],
         ROOT,
         dry_run,
     )
