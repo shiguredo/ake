@@ -1,0 +1,1205 @@
+//! 式の評価と型変換。
+
+use alloc::format;
+use alloc::string::{String, ToString};
+use alloc::vec;
+use alloc::vec::Vec;
+use core::cmp::Ordering;
+use core::hash::{Hash, Hasher};
+
+use hashbrown::HashSet;
+
+use crate::decimal::Decimal;
+use crate::exec_error::{ExecError, ExecErrorKind};
+use crate::operator::{BinaryOp, UnaryOp};
+use crate::plan::{BoundExpr, plan_contains_outer_column};
+use crate::types::Type;
+use crate::value::Value;
+
+use super::subquery::{eval_exists_subquery, eval_in_subquery_set, eval_scalar_subquery};
+use super::{CachedSubquery, ExecContext};
+
+/// 式を 1 行の値で評価する。
+pub(super) fn eval_expr(
+    expr: &BoundExpr,
+    row: &[Value],
+    context: &mut ExecContext,
+) -> Result<Value, ExecError> {
+    match expr {
+        BoundExpr::Column { index, .. } => row.get(*index).cloned().ok_or_else(|| {
+            ExecError::new(
+                ExecErrorKind::InvalidPlan,
+                format!(
+                    "column index out of range: index={index}, row={}",
+                    row.len()
+                ),
+            )
+        }),
+        BoundExpr::OuterColumn { level, index, .. } => {
+            let position = context
+                .outer_rows
+                .len()
+                .checked_sub(1 + level)
+                .ok_or_else(|| {
+                    ExecError::new(
+                        ExecErrorKind::InvalidPlan,
+                        format!("outer row is missing: level={level}"),
+                    )
+                })?;
+            let outer_row = &context.outer_rows[position];
+            outer_row.get(*index).cloned().ok_or_else(|| {
+                ExecError::new(
+                    ExecErrorKind::InvalidPlan,
+                    format!(
+                        "outer column index out of range: index={index}, row={}",
+                        outer_row.len()
+                    ),
+                )
+            })
+        }
+        BoundExpr::Literal { value } => Ok(value.clone()),
+        BoundExpr::Cast { expr, to, try_cast } => {
+            let value = eval_expr(expr, row, context)?;
+            if *try_cast {
+                Ok(cast_value(value, *to).unwrap_or(Value::Null))
+            } else {
+                cast_value(value, *to)
+            }
+        }
+        BoundExpr::Binary {
+            op, left, right, ..
+        } => {
+            let left = eval_expr(left, row, context)?;
+            let right = eval_expr(right, row, context)?;
+            eval_binary(*op, &left, &right)
+        }
+        BoundExpr::Unary { op, expr, .. } => {
+            let value = eval_expr(expr, row, context)?;
+            eval_unary(*op, &value)
+        }
+        BoundExpr::IsNull { expr, negated } => {
+            let value = eval_expr(expr, row, context)?;
+            let is_null = value.is_null();
+            Ok(Value::Boolean(if *negated { !is_null } else { is_null }))
+        }
+        BoundExpr::InList {
+            expr,
+            list,
+            negated,
+        } => eval_in_list(expr, list, *negated, row, context),
+        BoundExpr::Between {
+            expr,
+            low,
+            high,
+            negated,
+        } => eval_between(expr, low, high, *negated, row, context),
+        BoundExpr::Subquery { plan, span, .. } => {
+            let key = (span.start(), span.end());
+            let correlated = plan_contains_outer_column(&plan.plan);
+            if !correlated && let Some(CachedSubquery::Scalar(value)) = context.subqueries.get(&key)
+            {
+                return Ok(value.clone());
+            }
+            let value = eval_scalar_subquery(plan, correlated, row, context)?;
+            if !correlated {
+                context
+                    .subqueries
+                    .insert(key, CachedSubquery::Scalar(value.clone()));
+            }
+            Ok(value)
+        }
+        BoundExpr::InSubquery {
+            expr,
+            plan,
+            negated,
+            span,
+        } => {
+            let value = eval_expr(expr, row, context)?;
+            let key = (span.start(), span.end());
+            let correlated = plan_contains_outer_column(&plan.plan);
+            if correlated {
+                let (values, has_null) = eval_in_subquery_set(plan, true, row, context)?;
+                return eval_in_set(&value, &values, has_null, *negated);
+            }
+            if !matches!(
+                context.subqueries.get(&key),
+                Some(CachedSubquery::InSet { .. })
+            ) {
+                let (values, has_null) = eval_in_subquery_set(plan, false, row, context)?;
+                context
+                    .subqueries
+                    .insert(key, CachedSubquery::InSet { values, has_null });
+            }
+            let Some(CachedSubquery::InSet { values, has_null }) = context.subqueries.get(&key)
+            else {
+                return Err(ExecError::new(
+                    ExecErrorKind::InvalidPlan,
+                    "IN subquery cache is missing",
+                ));
+            };
+            eval_in_set(&value, values, *has_null, *negated)
+        }
+        BoundExpr::Exists { plan, span } => {
+            let key = (span.start(), span.end());
+            let correlated = plan_contains_outer_column(&plan.plan);
+            if !correlated
+                && let Some(CachedSubquery::Exists(exists)) = context.subqueries.get(&key)
+            {
+                return Ok(Value::Boolean(*exists));
+            }
+            let exists = eval_exists_subquery(plan, correlated, row, context)?;
+            if !correlated {
+                context
+                    .subqueries
+                    .insert(key, CachedSubquery::Exists(exists));
+            }
+            Ok(Value::Boolean(exists))
+        }
+        BoundExpr::Aggregate { .. } => Err(ExecError::new(
+            ExecErrorKind::InvalidPlan,
+            "aggregate expression was not rewritten",
+        )),
+        BoundExpr::Window { .. } => Err(ExecError::new(
+            ExecErrorKind::InvalidPlan,
+            "window expression was not rewritten",
+        )),
+        BoundExpr::Case {
+            branches,
+            else_expr,
+            ..
+        } => {
+            for (condition, result) in branches {
+                let value = eval_expr(condition, row, context)?;
+                match value {
+                    Value::Boolean(true) => return eval_expr(result, row, context),
+                    Value::Boolean(false) | Value::Null => {}
+                    other => {
+                        return Err(ExecError::new(
+                            ExecErrorKind::Type,
+                            format!(
+                                "CASE condition requires boolean: actual={}",
+                                other.data_type()
+                            ),
+                        ));
+                    }
+                }
+            }
+            match else_expr {
+                Some(else_expr) => eval_expr(else_expr, row, context),
+                None => Ok(Value::Null),
+            }
+        }
+        BoundExpr::Coalesce { arguments, .. } => {
+            for argument in arguments {
+                let value = eval_expr(argument, row, context)?;
+                if !value.is_null() {
+                    return Ok(value);
+                }
+            }
+            Ok(Value::Null)
+        }
+        BoundExpr::Like {
+            expr,
+            pattern,
+            negated,
+            case_insensitive,
+        } => {
+            let value = eval_expr(expr, row, context)?;
+            let pattern = eval_expr(pattern, row, context)?;
+            eval_like(&value, &pattern, *negated, *case_insensitive)
+        }
+    }
+}
+
+/// パターン一致を評価する。
+fn eval_like(
+    value: &Value,
+    pattern: &Value,
+    negated: bool,
+    case_insensitive: bool,
+) -> Result<Value, ExecError> {
+    let (value, pattern) = match (value, pattern) {
+        (Value::Null, _) | (_, Value::Null) => return Ok(Value::Null),
+        (Value::Varchar(value), Value::Varchar(pattern)) => (value, pattern),
+        (value, pattern) => {
+            return Err(ExecError::new(
+                ExecErrorKind::Type,
+                format!(
+                    "LIKE requires strings: left={}, right={}",
+                    value.data_type(),
+                    pattern.data_type()
+                ),
+            ));
+        }
+    };
+    let matched = if case_insensitive {
+        like_matches(&value.to_lowercase(), &pattern.to_lowercase())
+    } else {
+        like_matches(value, pattern)
+    };
+    Ok(Value::Boolean(if negated { !matched } else { matched }))
+}
+
+/// `%` と `_` を含むパターンが文字列に一致するかどうかを返す。
+fn like_matches(text: &str, pattern: &str) -> bool {
+    let text: Vec<char> = text.chars().collect();
+    let mut previous = vec![false; text.len() + 1];
+    previous[0] = true;
+    for pattern_char in pattern.chars() {
+        let mut current = vec![false; text.len() + 1];
+        if pattern_char == '%' {
+            current[0] = previous[0];
+        }
+        for (index, text_char) in text.iter().enumerate() {
+            current[index + 1] = match pattern_char {
+                '%' => previous[index + 1] || current[index],
+                '_' => previous[index],
+                character => previous[index] && character == *text_char,
+            };
+        }
+        previous = current;
+    }
+    previous[text.len()]
+}
+
+/// 二項演算を評価する。
+fn eval_binary(op: BinaryOp, left: &Value, right: &Value) -> Result<Value, ExecError> {
+    match op {
+        BinaryOp::And => eval_and_values(left, right),
+        BinaryOp::Or => eval_or_values(left, right),
+        BinaryOp::Eq
+        | BinaryOp::NotEq
+        | BinaryOp::Lt
+        | BinaryOp::Lte
+        | BinaryOp::Gt
+        | BinaryOp::Gte => Ok(eval_comparison(left, right, op)),
+        BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Mod => {
+            if left.is_null() || right.is_null() {
+                Ok(Value::Null)
+            } else {
+                eval_arithmetic(op, left, right)
+            }
+        }
+        BinaryOp::Div => {
+            if left.is_null() || right.is_null() {
+                Ok(Value::Null)
+            } else {
+                eval_division(left, right)
+            }
+        }
+        BinaryOp::IntDiv => {
+            if left.is_null() || right.is_null() {
+                Ok(Value::Null)
+            } else {
+                eval_integer_division(left, right)
+            }
+        }
+    }
+}
+
+/// 単項演算を評価する。
+fn eval_unary(op: UnaryOp, value: &Value) -> Result<Value, ExecError> {
+    match op {
+        UnaryOp::Not => match value {
+            Value::Null => Ok(Value::Null),
+            Value::Boolean(value) => Ok(Value::Boolean(!value)),
+            other => Err(ExecError::new(
+                ExecErrorKind::Type,
+                format!("NOT requires boolean: actual={}", other.data_type()),
+            )),
+        },
+        UnaryOp::Neg => match value {
+            Value::Null => Ok(Value::Null),
+            Value::Int32(value) => value
+                .checked_neg()
+                .map(Value::Int32)
+                .ok_or_else(|| ExecError::new(ExecErrorKind::Overflow, "negation overflow")),
+            Value::Int64(value) => value
+                .checked_neg()
+                .map(Value::Int64)
+                .ok_or_else(|| ExecError::new(ExecErrorKind::Overflow, "negation overflow")),
+            Value::Int128(value) => value
+                .checked_neg()
+                .map(Value::Int128)
+                .ok_or_else(|| ExecError::new(ExecErrorKind::Overflow, "negation overflow")),
+            Value::Float32(value) => Ok(Value::Float32(-value)),
+            Value::Float64(value) => Ok(Value::Float64(-value)),
+            Value::Decimal(decimal) => {
+                let negated = decimal
+                    .value()
+                    .checked_neg()
+                    .ok_or_else(|| ExecError::new(ExecErrorKind::Overflow, "negation overflow"))?;
+                let decimal = Decimal::new(negated, decimal.precision(), decimal.scale())
+                    .map_err(|error| ExecError::new(ExecErrorKind::Type, error.to_string()))?;
+                Ok(Value::Decimal(decimal))
+            }
+            other => Err(ExecError::new(
+                ExecErrorKind::Type,
+                format!("negation requires numeric: actual={}", other.data_type()),
+            )),
+        },
+        UnaryOp::Plus => match value {
+            Value::Null => Ok(Value::Null),
+            Value::Int32(_)
+            | Value::Int64(_)
+            | Value::Int128(_)
+            | Value::Float32(_)
+            | Value::Float64(_)
+            | Value::Decimal(_) => Ok(value.clone()),
+            other => Err(ExecError::new(
+                ExecErrorKind::Type,
+                format!("unary plus requires numeric: actual={}", other.data_type()),
+            )),
+        },
+    }
+}
+
+/// 論理積を評価する。
+fn eval_and_values(left: &Value, right: &Value) -> Result<Value, ExecError> {
+    let left = to_bool(left)?;
+    let right = to_bool(right)?;
+    let result = match (left, right) {
+        (Some(false), _) | (_, Some(false)) => Some(false),
+        (Some(true), Some(true)) => Some(true),
+        _ => None,
+    };
+    Ok(match result {
+        Some(value) => Value::Boolean(value),
+        None => Value::Null,
+    })
+}
+
+/// 論理和を評価する。
+fn eval_or_values(left: &Value, right: &Value) -> Result<Value, ExecError> {
+    let left = to_bool(left)?;
+    let right = to_bool(right)?;
+    let result = match (left, right) {
+        (Some(true), _) | (_, Some(true)) => Some(true),
+        (Some(false), Some(false)) => Some(false),
+        _ => None,
+    };
+    Ok(match result {
+        Some(value) => Value::Boolean(value),
+        None => Value::Null,
+    })
+}
+
+/// 値を真偽値に変換する。
+fn to_bool(value: &Value) -> Result<Option<bool>, ExecError> {
+    match value {
+        Value::Boolean(value) => Ok(Some(*value)),
+        Value::Null => Ok(None),
+        other => Err(ExecError::new(
+            ExecErrorKind::Type,
+            format!("boolean required: actual={}", other.data_type()),
+        )),
+    }
+}
+
+/// 比較を評価する。
+fn eval_comparison(left: &Value, right: &Value, op: BinaryOp) -> Value {
+    if left.is_null() || right.is_null() {
+        return Value::Null;
+    }
+    let ordering = compare_non_null_values(left, right);
+    let result = match op {
+        BinaryOp::Eq => ordering == Ordering::Equal,
+        BinaryOp::NotEq => ordering != Ordering::Equal,
+        BinaryOp::Lt => ordering == Ordering::Less,
+        BinaryOp::Lte => ordering != Ordering::Greater,
+        BinaryOp::Gt => ordering == Ordering::Greater,
+        BinaryOp::Gte => ordering != Ordering::Less,
+        _ => return Value::Null,
+    };
+    Value::Boolean(result)
+}
+
+/// 加算、減算、乗算、剰余を評価する。
+fn eval_arithmetic(op: BinaryOp, left: &Value, right: &Value) -> Result<Value, ExecError> {
+    match (left, right) {
+        (Value::Int32(left), Value::Int32(right)) => match op {
+            BinaryOp::Add => left
+                .checked_add(*right)
+                .map(Value::Int32)
+                .ok_or_else(|| ExecError::new(ExecErrorKind::Overflow, "addition overflow")),
+            BinaryOp::Sub => left
+                .checked_sub(*right)
+                .map(Value::Int32)
+                .ok_or_else(|| ExecError::new(ExecErrorKind::Overflow, "subtraction overflow")),
+            BinaryOp::Mul => left
+                .checked_mul(*right)
+                .map(Value::Int32)
+                .ok_or_else(|| ExecError::new(ExecErrorKind::Overflow, "multiplication overflow")),
+            BinaryOp::Mod => {
+                if *right == 0 {
+                    Err(ExecError::new(
+                        ExecErrorKind::DivisionByZero,
+                        "modulo by zero",
+                    ))
+                } else {
+                    left.checked_rem(*right)
+                        .map(Value::Int32)
+                        .ok_or_else(|| ExecError::new(ExecErrorKind::Overflow, "modulo overflow"))
+                }
+            }
+            _ => Err(ExecError::new(
+                ExecErrorKind::Unsupported,
+                "unsupported integer operator",
+            )),
+        },
+        (Value::Int64(left), Value::Int64(right)) => match op {
+            BinaryOp::Add => left
+                .checked_add(*right)
+                .map(Value::Int64)
+                .ok_or_else(|| ExecError::new(ExecErrorKind::Overflow, "addition overflow")),
+            BinaryOp::Sub => left
+                .checked_sub(*right)
+                .map(Value::Int64)
+                .ok_or_else(|| ExecError::new(ExecErrorKind::Overflow, "subtraction overflow")),
+            BinaryOp::Mul => left
+                .checked_mul(*right)
+                .map(Value::Int64)
+                .ok_or_else(|| ExecError::new(ExecErrorKind::Overflow, "multiplication overflow")),
+            BinaryOp::Mod => {
+                if *right == 0 {
+                    Err(ExecError::new(
+                        ExecErrorKind::DivisionByZero,
+                        "modulo by zero",
+                    ))
+                } else {
+                    left.checked_rem(*right)
+                        .map(Value::Int64)
+                        .ok_or_else(|| ExecError::new(ExecErrorKind::Overflow, "modulo overflow"))
+                }
+            }
+            _ => Err(ExecError::new(
+                ExecErrorKind::Unsupported,
+                "unsupported integer operator",
+            )),
+        },
+        (Value::Int128(left), Value::Int128(right)) => match op {
+            BinaryOp::Add => left
+                .checked_add(*right)
+                .map(Value::Int128)
+                .ok_or_else(|| ExecError::new(ExecErrorKind::Overflow, "addition overflow")),
+            BinaryOp::Sub => left
+                .checked_sub(*right)
+                .map(Value::Int128)
+                .ok_or_else(|| ExecError::new(ExecErrorKind::Overflow, "subtraction overflow")),
+            BinaryOp::Mul => left
+                .checked_mul(*right)
+                .map(Value::Int128)
+                .ok_or_else(|| ExecError::new(ExecErrorKind::Overflow, "multiplication overflow")),
+            BinaryOp::Mod => {
+                if *right == 0 {
+                    Err(ExecError::new(
+                        ExecErrorKind::DivisionByZero,
+                        "modulo by zero",
+                    ))
+                } else {
+                    left.checked_rem(*right)
+                        .map(Value::Int128)
+                        .ok_or_else(|| ExecError::new(ExecErrorKind::Overflow, "modulo overflow"))
+                }
+            }
+            _ => Err(ExecError::new(
+                ExecErrorKind::Unsupported,
+                "unsupported integer operator",
+            )),
+        },
+        (Value::Float32(left), Value::Float32(right)) => match op {
+            BinaryOp::Add => Ok(Value::Float32(left + right)),
+            BinaryOp::Sub => Ok(Value::Float32(left - right)),
+            BinaryOp::Mul => Ok(Value::Float32(left * right)),
+            BinaryOp::Mod => Ok(Value::Float32(left % right)),
+            _ => Err(ExecError::new(
+                ExecErrorKind::Unsupported,
+                "unsupported float operator",
+            )),
+        },
+        (Value::Float64(left), Value::Float64(right)) => match op {
+            BinaryOp::Add => Ok(Value::Float64(left + right)),
+            BinaryOp::Sub => Ok(Value::Float64(left - right)),
+            BinaryOp::Mul => Ok(Value::Float64(left * right)),
+            BinaryOp::Mod => Ok(Value::Float64(left % right)),
+            _ => Err(ExecError::new(
+                ExecErrorKind::Unsupported,
+                "unsupported float operator",
+            )),
+        },
+        _ => Err(ExecError::new(
+            ExecErrorKind::Type,
+            "arithmetic operand types do not match",
+        )),
+    }
+}
+
+/// 浮動小数点の除算を評価する。
+fn eval_division(left: &Value, right: &Value) -> Result<Value, ExecError> {
+    match (left, right) {
+        (Value::Float32(left), Value::Float32(right)) => Ok(Value::Float32(left / right)),
+        (Value::Float64(left), Value::Float64(right)) => Ok(Value::Float64(left / right)),
+        _ => Err(ExecError::new(
+            ExecErrorKind::Type,
+            "division requires floating point operands",
+        )),
+    }
+}
+
+/// 整数の除算を評価する。
+fn eval_integer_division(left: &Value, right: &Value) -> Result<Value, ExecError> {
+    match (left, right) {
+        (Value::Int32(left), Value::Int32(right)) => {
+            if *right == 0 {
+                Err(ExecError::new(
+                    ExecErrorKind::DivisionByZero,
+                    "division by zero",
+                ))
+            } else {
+                left.checked_div(*right)
+                    .map(Value::Int32)
+                    .ok_or_else(|| ExecError::new(ExecErrorKind::Overflow, "division overflow"))
+            }
+        }
+        (Value::Int64(left), Value::Int64(right)) => {
+            if *right == 0 {
+                Err(ExecError::new(
+                    ExecErrorKind::DivisionByZero,
+                    "division by zero",
+                ))
+            } else {
+                left.checked_div(*right)
+                    .map(Value::Int64)
+                    .ok_or_else(|| ExecError::new(ExecErrorKind::Overflow, "division overflow"))
+            }
+        }
+        (Value::Int128(left), Value::Int128(right)) => {
+            if *right == 0 {
+                Err(ExecError::new(
+                    ExecErrorKind::DivisionByZero,
+                    "division by zero",
+                ))
+            } else {
+                left.checked_div(*right)
+                    .map(Value::Int128)
+                    .ok_or_else(|| ExecError::new(ExecErrorKind::Overflow, "division overflow"))
+            }
+        }
+        (Value::Float32(left), Value::Float32(right)) => {
+            if *right == 0.0 {
+                Err(ExecError::new(
+                    ExecErrorKind::DivisionByZero,
+                    "division by zero",
+                ))
+            } else {
+                Ok(Value::Float32(left / right))
+            }
+        }
+        (Value::Float64(left), Value::Float64(right)) => {
+            if *right == 0.0 {
+                Err(ExecError::new(
+                    ExecErrorKind::DivisionByZero,
+                    "division by zero",
+                ))
+            } else {
+                Ok(Value::Float64(left / right))
+            }
+        }
+        _ => Err(ExecError::new(
+            ExecErrorKind::Type,
+            "integer division operand types do not match",
+        )),
+    }
+}
+
+/// IN を評価する。
+fn eval_in_list(
+    expr: &BoundExpr,
+    list: &[BoundExpr],
+    negated: bool,
+    row: &[Value],
+    context: &mut ExecContext,
+) -> Result<Value, ExecError> {
+    let value = eval_expr(expr, row, context)?;
+    if value.is_null() {
+        return Ok(Value::Null);
+    }
+    let mut saw_null = false;
+    let mut matched = false;
+    for item in list {
+        let item = eval_expr(item, row, context)?;
+        if item.is_null() {
+            saw_null = true;
+            continue;
+        }
+        if values_equal(&value, &item) {
+            matched = true;
+            break;
+        }
+    }
+    let result = if matched {
+        Value::Boolean(true)
+    } else if saw_null {
+        Value::Null
+    } else {
+        Value::Boolean(false)
+    };
+    if negated {
+        negate_boolean(result)
+    } else {
+        Ok(result)
+    }
+}
+
+/// IN サブクエリを評価する。
+fn eval_in_set(
+    value: &Value,
+    values: &HashSet<ValueKey>,
+    has_null: bool,
+    negated: bool,
+) -> Result<Value, ExecError> {
+    if values.is_empty() && !has_null {
+        return Ok(Value::Boolean(negated));
+    }
+    if value.is_null() {
+        return Ok(Value::Null);
+    }
+    if values.contains(&ValueKey(vec![value.clone()])) {
+        return Ok(Value::Boolean(!negated));
+    }
+    if has_null {
+        Ok(Value::Null)
+    } else {
+        Ok(Value::Boolean(negated))
+    }
+}
+
+/// BETWEEN を評価する。
+fn eval_between(
+    expr: &BoundExpr,
+    low: &BoundExpr,
+    high: &BoundExpr,
+    negated: bool,
+    row: &[Value],
+    context: &mut ExecContext,
+) -> Result<Value, ExecError> {
+    let value = eval_expr(expr, row, context)?;
+    let low = eval_expr(low, row, context)?;
+    let high = eval_expr(high, row, context)?;
+    let lower = eval_comparison(&value, &low, BinaryOp::Gte);
+    let upper = eval_comparison(&value, &high, BinaryOp::Lte);
+    let result = eval_and_values(&lower, &upper)?;
+    if negated {
+        negate_boolean(result)
+    } else {
+        Ok(result)
+    }
+}
+
+/// 真偽値を反転する。
+fn negate_boolean(value: Value) -> Result<Value, ExecError> {
+    match value {
+        Value::Boolean(value) => Ok(Value::Boolean(!value)),
+        Value::Null => Ok(Value::Null),
+        other => Err(ExecError::new(
+            ExecErrorKind::Type,
+            format!("boolean required: actual={}", other.data_type()),
+        )),
+    }
+}
+
+/// 値を対象の型へ変換する。
+fn cast_value(value: Value, target: Type) -> Result<Value, ExecError> {
+    if value.is_null() {
+        return Ok(Value::Null);
+    }
+    if value.data_type() == target {
+        return Ok(value);
+    }
+    match (value, target) {
+        // 整数の拡大と縮小
+        (Value::Int32(value), Type::Int64) => Ok(Value::Int64(i64::from(value))),
+        (Value::Int32(value), Type::Int128) => Ok(Value::Int128(i128::from(value))),
+        (Value::Int32(value), Type::Boolean) => Ok(Value::Boolean(value != 0)),
+        (Value::Int32(value), Type::Varchar) => Ok(Value::Varchar(value.to_string())),
+        (Value::Int32(value), Type::Float32) => Ok(Value::Float32(value as f32)),
+        (Value::Int32(value), Type::Float64) => Ok(Value::Float64(f64::from(value))),
+        (Value::Int32(value), Type::Decimal { precision, scale }) => {
+            decimal_from_integer(i128::from(value), precision, scale)
+        }
+        (Value::Int64(value), Type::Int32) => i32::try_from(value)
+            .map(Value::Int32)
+            .map_err(integer_overflow),
+        (Value::Int64(value), Type::Int128) => Ok(Value::Int128(i128::from(value))),
+        (Value::Int64(value), Type::Boolean) => Ok(Value::Boolean(value != 0)),
+        (Value::Int64(value), Type::Varchar) => Ok(Value::Varchar(value.to_string())),
+        (Value::Int64(value), Type::Float32) => Ok(Value::Float32(value as f32)),
+        (Value::Int64(value), Type::Float64) => Ok(Value::Float64(value as f64)),
+        (Value::Int64(value), Type::Decimal { precision, scale }) => {
+            decimal_from_integer(i128::from(value), precision, scale)
+        }
+        (Value::Int128(value), Type::Int32) => i32::try_from(value)
+            .map(Value::Int32)
+            .map_err(integer_overflow),
+        (Value::Int128(value), Type::Int64) => i64::try_from(value)
+            .map(Value::Int64)
+            .map_err(integer_overflow),
+        (Value::Int128(value), Type::Boolean) => Ok(Value::Boolean(value != 0)),
+        (Value::Int128(value), Type::Varchar) => Ok(Value::Varchar(value.to_string())),
+        (Value::Int128(value), Type::Float32) => Ok(Value::Float32(value as f32)),
+        (Value::Int128(value), Type::Float64) => Ok(Value::Float64(value as f64)),
+        (Value::Int128(value), Type::Decimal { precision, scale }) => {
+            decimal_from_integer(value, precision, scale)
+        }
+        // 真偽値の変換
+        (Value::Boolean(value), Type::Int32) => Ok(Value::Int32(if value { 1 } else { 0 })),
+        (Value::Boolean(value), Type::Int64) => Ok(Value::Int64(if value { 1 } else { 0 })),
+        (Value::Boolean(value), Type::Int128) => Ok(Value::Int128(if value { 1 } else { 0 })),
+        (Value::Boolean(value), Type::Float32) => Ok(Value::Float32(if value { 1.0 } else { 0.0 })),
+        (Value::Boolean(value), Type::Float64) => Ok(Value::Float64(if value { 1.0 } else { 0.0 })),
+        (Value::Boolean(value), Type::Varchar) => Ok(Value::Varchar(String::from(if value {
+            "true"
+        } else {
+            "false"
+        }))),
+        // 浮動小数点の変換
+        (Value::Float32(value), Type::Int32 | Type::Int64 | Type::Int128) => {
+            float_to_integer(f64::from(value), target)
+        }
+        (Value::Float32(value), Type::Float64) => Ok(Value::Float64(f64::from(value))),
+        (Value::Float64(value), Type::Int32 | Type::Int64 | Type::Int128) => {
+            float_to_integer(value, target)
+        }
+        (Value::Float64(value), Type::Float32) => Ok(Value::Float32(value as f32)),
+        (Value::Decimal(decimal), Type::Float32) => Ok(Value::Float32(decimal.to_f32())),
+        (Value::Decimal(decimal), Type::Float64) => Ok(Value::Float64(decimal.to_f64())),
+        (Value::Decimal(decimal), Type::Int32 | Type::Int64 | Type::Int128) => {
+            decimal_to_integer(decimal, target)
+        }
+        (Value::Decimal(decimal), Type::Decimal { precision, scale }) => {
+            decimal_rescale(decimal, precision, scale)
+        }
+        // 文字列からの変換
+        (Value::Varchar(text), Type::Boolean) => parse_boolean_text(&text),
+        (Value::Varchar(text), Type::Int32) => text
+            .trim()
+            .parse::<i32>()
+            .map(Value::Int32)
+            .map_err(|_| invalid_text("integer", &text)),
+        (Value::Varchar(text), Type::Int64) => text
+            .trim()
+            .parse::<i64>()
+            .map(Value::Int64)
+            .map_err(|_| invalid_text("integer", &text)),
+        (Value::Varchar(text), Type::Int128) => text
+            .trim()
+            .parse::<i128>()
+            .map(Value::Int128)
+            .map_err(|_| invalid_text("integer", &text)),
+        (Value::Varchar(text), Type::Float32) => text
+            .trim()
+            .parse::<f32>()
+            .map(Value::Float32)
+            .map_err(|_| invalid_text("floating point", &text)),
+        (Value::Varchar(text), Type::Float64) => text
+            .trim()
+            .parse::<f64>()
+            .map(Value::Float64)
+            .map_err(|_| invalid_text("floating point", &text)),
+        (value, target) => Err(ExecError::new(
+            ExecErrorKind::Type,
+            format!("unsupported cast: from={}, to={target}", value.data_type()),
+        )),
+    }
+}
+
+/// 整数の範囲を超えた変換のエラーを作る。
+fn integer_overflow(_: core::num::TryFromIntError) -> ExecError {
+    ExecError::new(ExecErrorKind::Overflow, "integer cast overflow")
+}
+
+/// DECIMAL を整数に変換する。
+///
+/// 小数部分は 0 から遠い方へ丸める。DuckDB の `CAST` と同じである。
+fn decimal_to_integer(decimal: Decimal, target: Type) -> Result<Value, ExecError> {
+    let divisor = power_of_ten(decimal.scale())?;
+    let value = decimal.value();
+    let quotient = value / divisor;
+    let remainder = value % divisor;
+    let twice = remainder.saturating_mul(2);
+    let rounded = if twice >= divisor {
+        quotient
+            .checked_add(1)
+            .ok_or_else(|| ExecError::new(ExecErrorKind::Overflow, "integer cast overflow"))?
+    } else if twice <= -divisor {
+        quotient
+            .checked_sub(1)
+            .ok_or_else(|| ExecError::new(ExecErrorKind::Overflow, "integer cast overflow"))?
+    } else {
+        quotient
+    };
+    match target {
+        Type::Int32 => i32::try_from(rounded)
+            .map(Value::Int32)
+            .map_err(integer_overflow),
+        Type::Int64 => i64::try_from(rounded)
+            .map(Value::Int64)
+            .map_err(integer_overflow),
+        Type::Int128 => Ok(Value::Int128(rounded)),
+        _ => Err(ExecError::new(
+            ExecErrorKind::Type,
+            format!("unsupported decimal to integer cast: to={target}"),
+        )),
+    }
+}
+
+/// 浮動小数点を整数に変換する。
+///
+/// 小数部分は 0 から遠い方へ丸める。DuckDB の `CAST` と同じである。
+fn float_to_integer(value: f64, target: Type) -> Result<Value, ExecError> {
+    if !value.is_finite() {
+        return Err(ExecError::new(
+            ExecErrorKind::Overflow,
+            "float to integer cast overflow",
+        ));
+    }
+    if value < i128::MIN as f64 || value >= i128::MAX as f64 {
+        return Err(ExecError::new(
+            ExecErrorKind::Overflow,
+            "integer cast overflow",
+        ));
+    }
+    let truncated = value as i128;
+    let fraction = value - truncated as f64;
+    let rounded = if fraction > 0.5 {
+        truncated
+            .checked_add(1)
+            .ok_or_else(|| ExecError::new(ExecErrorKind::Overflow, "integer cast overflow"))?
+    } else if fraction < -0.5 {
+        truncated
+            .checked_sub(1)
+            .ok_or_else(|| ExecError::new(ExecErrorKind::Overflow, "integer cast overflow"))?
+    } else if fraction == 0.5 {
+        if truncated % 2 == 0 {
+            truncated
+        } else {
+            truncated
+                .checked_add(1)
+                .ok_or_else(|| ExecError::new(ExecErrorKind::Overflow, "integer cast overflow"))?
+        }
+    } else if fraction == -0.5 {
+        if truncated % 2 == 0 {
+            truncated
+        } else {
+            truncated
+                .checked_sub(1)
+                .ok_or_else(|| ExecError::new(ExecErrorKind::Overflow, "integer cast overflow"))?
+        }
+    } else {
+        truncated
+    };
+    match target {
+        Type::Int32 => i32::try_from(rounded)
+            .map(Value::Int32)
+            .map_err(integer_overflow),
+        Type::Int64 => i64::try_from(rounded)
+            .map(Value::Int64)
+            .map_err(integer_overflow),
+        Type::Int128 => Ok(Value::Int128(rounded)),
+        _ => Err(ExecError::new(
+            ExecErrorKind::Type,
+            format!("unsupported float to integer cast: to={target}"),
+        )),
+    }
+}
+
+/// 真偽値の文字列を変換する。
+fn parse_boolean_text(text: &str) -> Result<Value, ExecError> {
+    let normalized = text.trim().to_ascii_lowercase();
+    match normalized.as_str() {
+        "true" | "t" | "1" => Ok(Value::Boolean(true)),
+        "false" | "f" | "0" => Ok(Value::Boolean(false)),
+        _ => Err(invalid_text("boolean", text)),
+    }
+}
+
+/// 文字列からの変換のエラーを作る。
+fn invalid_text(expected: &str, text: &str) -> ExecError {
+    ExecError::new(
+        ExecErrorKind::Type,
+        format!("invalid {expected} text: value={text}"),
+    )
+}
+
+/// 整数を DECIMAL に変換する。
+fn decimal_from_integer(value: i128, precision: u8, scale: u8) -> Result<Value, ExecError> {
+    let scaled = value
+        .checked_mul(power_of_ten(scale)?)
+        .ok_or_else(|| ExecError::new(ExecErrorKind::Overflow, "decimal scale overflow"))?;
+    let decimal = Decimal::new(scaled, precision, scale)
+        .map_err(|error| ExecError::new(ExecErrorKind::Type, error.to_string()))?;
+    Ok(Value::Decimal(decimal))
+}
+
+/// DECIMAL のスケールを広げる。
+fn decimal_rescale(decimal: Decimal, precision: u8, scale: u8) -> Result<Value, ExecError> {
+    if scale < decimal.scale() {
+        return Err(ExecError::new(
+            ExecErrorKind::Unsupported,
+            "decimal scale cannot be narrowed",
+        ));
+    }
+    let difference = scale - decimal.scale();
+    let scaled = decimal
+        .value()
+        .checked_mul(power_of_ten(difference)?)
+        .ok_or_else(|| ExecError::new(ExecErrorKind::Overflow, "decimal scale overflow"))?;
+    let decimal = Decimal::new(scaled, precision, scale)
+        .map_err(|error| ExecError::new(ExecErrorKind::Type, error.to_string()))?;
+    Ok(Value::Decimal(decimal))
+}
+
+/// 10 の累乗を返す。
+fn power_of_ten(scale: u8) -> Result<i128, ExecError> {
+    let mut value = 1i128;
+    for _ in 0..scale {
+        value = value
+            .checked_mul(10)
+            .ok_or_else(|| ExecError::new(ExecErrorKind::Overflow, "decimal scale overflow"))?;
+    }
+    Ok(value)
+}
+
+/// 整数の値を取り出す。
+pub(super) fn value_to_i128(value: &Value) -> Result<i128, ExecError> {
+    match value {
+        Value::Boolean(value) => Ok(if *value { 1 } else { 0 }),
+        Value::Int32(value) => Ok(i128::from(*value)),
+        Value::Int64(value) => Ok(i128::from(*value)),
+        Value::Int128(value) => Ok(*value),
+        other => Err(ExecError::new(
+            ExecErrorKind::Type,
+            format!("integer required: actual={}", other.data_type()),
+        )),
+    }
+}
+
+/// 浮動小数点の値を取り出す。
+pub(super) fn value_to_f64(value: &Value) -> Result<f64, ExecError> {
+    match value {
+        Value::Boolean(value) => Ok(if *value { 1.0 } else { 0.0 }),
+        Value::Int32(value) => Ok(f64::from(*value)),
+        Value::Int64(value) => Ok(*value as f64),
+        Value::Int128(value) => Ok(*value as f64),
+        Value::Float32(value) => Ok(f64::from(*value)),
+        Value::Float64(value) => Ok(*value),
+        Value::Decimal(decimal) => Ok(decimal.to_f64()),
+        other => Err(ExecError::new(
+            ExecErrorKind::Type,
+            format!("numeric required: actual={}", other.data_type()),
+        )),
+    }
+}
+
+/// 大小文字を無視せずに数値として比較する。
+pub(super) fn compare_non_null_values(left: &Value, right: &Value) -> Ordering {
+    match (left, right) {
+        (Value::Boolean(left), Value::Boolean(right)) => left.cmp(right),
+        (Value::Int32(left), Value::Int32(right)) => left.cmp(right),
+        (Value::Int64(left), Value::Int64(right)) => left.cmp(right),
+        (Value::Int128(left), Value::Int128(right)) => left.cmp(right),
+        (Value::Float32(left), Value::Float32(right)) => compare_f32(*left, *right),
+        (Value::Float64(left), Value::Float64(right)) => compare_f64(*left, *right),
+        (Value::Decimal(left), Value::Decimal(right)) => left.cmp(right),
+        (Value::Varchar(left), Value::Varchar(right)) => left.cmp(right),
+        (Value::Binary(left), Value::Binary(right)) => left.cmp(right),
+        _ => value_type_rank(left).cmp(&value_type_rank(right)),
+    }
+}
+
+/// f32 を DuckDB の順序で比べる。
+fn compare_f32(left: f32, right: f32) -> Ordering {
+    match (left.is_nan(), right.is_nan()) {
+        (true, true) => Ordering::Equal,
+        (true, false) => Ordering::Greater,
+        (false, true) => Ordering::Less,
+        (false, false) => left.partial_cmp(&right).unwrap_or(Ordering::Equal),
+    }
+}
+
+/// f64 を DuckDB の順序で比べる。
+pub(super) fn compare_f64(left: f64, right: f64) -> Ordering {
+    match (left.is_nan(), right.is_nan()) {
+        (true, true) => Ordering::Equal,
+        (true, false) => Ordering::Greater,
+        (false, true) => Ordering::Less,
+        (false, false) => left.partial_cmp(&right).unwrap_or(Ordering::Equal),
+    }
+}
+
+/// 型の順位を返す。
+fn value_type_rank(value: &Value) -> u8 {
+    match value {
+        Value::Boolean(_) => 0,
+        Value::Int32(_) => 1,
+        Value::Int64(_) => 2,
+        Value::Int128(_) => 3,
+        Value::Float32(_) => 4,
+        Value::Float64(_) => 5,
+        Value::Decimal(_) => 6,
+        Value::Varchar(_) => 7,
+        Value::Binary(_) => 8,
+        Value::Null => 9,
+    }
+}
+
+/// グループ化の順序で比べる。
+pub(super) fn compare_for_grouping(left: &Value, right: &Value) -> Ordering {
+    match (left.is_null(), right.is_null()) {
+        (true, true) => Ordering::Equal,
+        (true, false) => Ordering::Less,
+        (false, true) => Ordering::Greater,
+        (false, false) => compare_non_null_values(left, right),
+    }
+}
+
+/// 並び替えの順序で比べる。
+pub(super) fn compare_for_sorting(
+    left: &Value,
+    right: &Value,
+    descending: bool,
+    nulls_first: bool,
+) -> Ordering {
+    match (left.is_null(), right.is_null()) {
+        (true, true) => Ordering::Equal,
+        (true, false) => {
+            if nulls_first {
+                Ordering::Less
+            } else {
+                Ordering::Greater
+            }
+        }
+        (false, true) => {
+            if nulls_first {
+                Ordering::Greater
+            } else {
+                Ordering::Less
+            }
+        }
+        (false, false) => {
+            let ordering = compare_non_null_values(left, right);
+            if descending {
+                ordering.reverse()
+            } else {
+                ordering
+            }
+        }
+    }
+}
+
+/// 2 つの値が等しいかどうかを返す。
+fn values_equal(left: &Value, right: &Value) -> bool {
+    if left.is_null() || right.is_null() {
+        return false;
+    }
+    compare_non_null_values(left, right) == Ordering::Equal
+}
+
+/// グループ化と DISTINCT のキー。
+#[derive(Debug, Clone)]
+pub(super) struct ValueKey(pub(super) Vec<Value>);
+
+impl PartialEq for ValueKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == Ordering::Equal
+    }
+}
+
+impl Eq for ValueKey {}
+
+impl PartialOrd for ValueKey {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for ValueKey {
+    fn cmp(&self, other: &Self) -> Ordering {
+        for (left, right) in self.0.iter().zip(other.0.iter()) {
+            let ordering = compare_for_grouping(left, right);
+            if ordering != Ordering::Equal {
+                return ordering;
+            }
+        }
+        self.0.len().cmp(&other.0.len())
+    }
+}
+
+impl Hash for ValueKey {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.0.len().hash(state);
+        for value in &self.0 {
+            match value {
+                Value::Null => 0u8.hash(state),
+                Value::Boolean(value) => {
+                    1u8.hash(state);
+                    value.hash(state);
+                }
+                Value::Int32(value) => {
+                    2u8.hash(state);
+                    value.hash(state);
+                }
+                Value::Int64(value) => {
+                    3u8.hash(state);
+                    value.hash(state);
+                }
+                Value::Int128(value) => {
+                    4u8.hash(state);
+                    value.hash(state);
+                }
+                Value::Float32(value) => {
+                    5u8.hash(state);
+                    canonical_f32_bits(*value).hash(state);
+                }
+                Value::Float64(value) => {
+                    6u8.hash(state);
+                    canonical_f64_bits(*value).hash(state);
+                }
+                Value::Decimal(value) => {
+                    7u8.hash(state);
+                    value.hash(state);
+                }
+                Value::Varchar(value) => {
+                    8u8.hash(state);
+                    value.hash(state);
+                }
+                Value::Binary(value) => {
+                    9u8.hash(state);
+                    value.hash(state);
+                }
+            }
+        }
+    }
+}
+
+/// ハッシュ用に f32 のビット列をそろえる。
+fn canonical_f32_bits(value: f32) -> u32 {
+    if value.is_nan() {
+        0x7fc0_0000
+    } else if value == 0.0 {
+        0
+    } else {
+        value.to_bits()
+    }
+}
+
+/// ハッシュ用に f64 のビット列をそろえる。
+fn canonical_f64_bits(value: f64) -> u64 {
+    if value.is_nan() {
+        0x7ff8_0000_0000_0000
+    } else if value == 0.0 {
+        0
+    } else {
+        value.to_bits()
+    }
+}
