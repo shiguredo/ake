@@ -41,6 +41,8 @@ pub enum BoundExpr {
         expr: Box<BoundExpr>,
         /// 変換先の型。
         to: Type,
+        /// 変換できない値を NULL にするかどうか。
+        try_cast: bool,
     },
     /// 二項演算。
     Binary {
@@ -693,6 +695,7 @@ mod tests {
         let cast = BoundExpr::Cast {
             expr: alloc::boxed::Box::new(column),
             to: Type::Float64,
+            try_cast: false,
         };
         assert_eq!(cast.data_type(), Type::Float64, "変換後の型");
     }

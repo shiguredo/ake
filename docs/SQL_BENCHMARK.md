@@ -71,22 +71,38 @@
 
 ## Rust でのピークメモリ
 
-`ake-sql-bench` クレートの `sql_memory` 例で、100,000 行の `events` (16 カラム、10 バッチ) と 20,000 行の `labels` (10 カラム、4 バッチ) に対して実行した。`peak_alloc` で、データセットと入力の複製を含む実行前の割り当て (`baseline`) と、実行中の追加のピーク (`extra peak`) を記録した。値はプロセスの RSS ではなく、システムアロケーターを通した割り当ての合計である。
+`ake-sql-bench` クレートの `sql_memory` 例で、100,000 行の `events` (16 カラム、10 バッチ) と 20,000 行の `labels` (10 カラム、4 バッチ) に対して実行した。`peak_alloc` で、実行前の割り当て (`baseline`)、実行中の絶対ピーク (`peak`)、ベースラインからの追加ピーク (`extra peak`) を記録した。値はプロセスの RSS ではなく、システムアロケーターを通した割り当ての合計である。
 
-| クエリ | 最適化前の追加ピーク | 最適化後の追加ピーク | 改善前のベースライン | 改善後のベースライン |
+バッチ単位の実行とストリーミング化後の計測である。実行器が入力を 1 つのバッチに連結せず、演算子の中間結果をバッチ単位で流すようになったため、最適化前の追加ピークも以前より小さい。最適化後は、入力の射影と条件の押し下げにより絶対ピークがさらに下がる。
+
+| クエリ | 最適化前の絶対ピーク | 最適化後の絶対ピーク | 最適化後の追加ピーク | 最適化後のベースライン |
 | --- | ---: | ---: | ---: | ---: |
-| `count_star` | 55.4 MiB | 796 B | 258.4 MiB | 184.7 MiB |
-| `join_projection` | 87.1 MiB | 7.3 MiB | 255.6 MiB | 179.2 MiB |
-| `join_selective` | 87.1 MiB | 7.3 MiB | 255.6 MiB | 179.2 MiB |
-| `join_swapped` | 87.1 MiB | 9.6 MiB | 259.6 MiB | 187.1 MiB |
-| `join_swapped_full` | 87.1 MiB | 14.0 MiB | 259.6 MiB | 187.1 MiB |
-| `union` | 55.4 MiB | 22.4 MiB | 254.6 MiB | 177.1 MiB |
-| `subquery_in` | 55.4 MiB | 7.3 MiB | 254.6 MiB | 177.1 MiB |
-| `cte` | 59.4 MiB | 7.3 MiB | 263.0 MiB | 193.9 MiB |
-| `window` | 59.4 MiB | 7.3 MiB | 263.0 MiB | 193.9 MiB |
-| `window_sum` | 59.4 MiB | 10.5 MiB | 267.5 MiB | 203.0 MiB |
+| `count_star` | 258.4 MiB | 184.7 MiB | 771 B | 184.7 MiB |
+| `join_projection` | 262.7 MiB | 179.7 MiB | 547.5 KiB | 179.2 MiB |
+| `join_selective` | 262.7 MiB | 179.3 MiB | 78.7 KiB | 179.2 MiB |
+| `join_swapped` | 266.7 MiB | 187.2 MiB | 49.0 KiB | 187.1 MiB |
+| `join_swapped_full` | 266.7 MiB | 190.5 MiB | 3.4 MiB | 187.1 MiB |
+| `union` | 255.0 MiB | 191.6 MiB | 14.6 MiB | 177.1 MiB |
+| `subquery_in` | 254.9 MiB | 178.5 MiB | 1.4 MiB | 177.1 MiB |
+| `cte` | 263.9 MiB | 194.8 MiB | 937.9 KiB | 193.9 MiB |
+| `window` | 263.5 MiB | 194.4 MiB | 547.5 KiB | 193.9 MiB |
+| `window_sum` | 268.1 MiB | 203.5 MiB | 547.6 KiB | 203.0 MiB |
 
-`baseline` にはデータセットと入力の複製が含まれる。最適化後は入力の複製が射影したカラムだけになるため、`baseline` も小さくなる。たとえば `join_projection` では、`baseline` が約 255.6 MiB から約 179.2 MiB に減った。
+ストリーミング化前の最適化後の追加ピークは、`join_projection` が 7.3 MiB、`union` が 22.4 MiB、`window_sum` が 10.5 MiB だった。最適化による入力の射影で、`baseline` が以前の計測と同様に下がっている。
+
+### 入力の渡し方によるメモリ
+
+`ake-sql-bench` の `sql_streaming_memory` 例で、同じデータセットに対して、入力の全バッチを先に作る方法 (`materialized`) と、バッチを 1 つずつ作って実行器へ渡す方法 (`streaming`) を比べた。どちらも最適化後のプランを使い、データセットを除いた追加のピークメモリを記録した。
+
+| クエリ | 全バッチを先に作る | バッチを 1 つずつ渡す |
+| --- | ---: | ---: |
+| `count_star` | 9.3 MiB | 1.2 KiB |
+| `aggregate_simple` | 14.3 MiB | 516.5 KiB |
+| `projection_simple` | 19.9 MiB | 3.0 MiB |
+| `window` | 14.4 MiB | 4.2 MiB |
+| `window_sum` | 19.0 MiB | 5.1 MiB |
+
+`streaming` は、単一テーブルで JOIN・集合演算・サブクエリ・CTE を使わないクエリで使われる。全バッチを先に作る方法の追加ピークには入力の複製が含まれ、`streaming` の追加ピークには 1 バッチ分の複製と実行器の状態が含まれる。
 
 ## 機能追加直後の計測
 
@@ -137,10 +153,15 @@ SQL の機能 (`CASE`、`COALESCE`、`CAST`、`LIKE`、集計修飾子、ウィ�
 | `cte` | 28.3 | 28.5 |
 | `window` | 31.9 | 32.2 |
 
+## 現在のサイズ
+
+TRY_CAST とバッチ実行・ストリーミング化を追加した後のサイズである。SQL の Wasm は 684,357 バイト (`gzip -9` で 280,075 バイト)、本体の Wasm は 864,662 バイト (`gzip -9` で 347,805 バイト) である。バッチ実行・ストリーミング化の前の SQL の Wasm は 655,230 バイトだった。
+
 ## 残っている性能課題
 
-- フィルタ、並び替え、集計、重複の除去がある `LIMIT` は押し下げない。`LIMIT` が小さくても対象のファイルを読み切る
-- バッチ単位の実行とストリーミングは未対応である。スキャンした行と、JOIN、集合演算、集計、ウィンドウ関数の中間結果をメモリに載せる
+- 並び替え、集計、ウィンドウ関数、集合演算がある経路や、複数テーブルのクエリでは、`LIMIT` が小さくても対象のファイルを読み切る。単一テーブルのストリーミング実行では、フィルタや重複の除去があっても `LIMIT` に達した時点で残りのデータファイルを読むのをやめる
+- 複数テーブルのクエリは、実行前にすべてのデータファイルのバッチをメモリに載せる。JOIN は build 側を保持し、probe 側がフィルタなどで行を減らす場合はその入力も保持する
+- ソート、ウィンドウ関数、`DISTINCT`、集計、集合演算は、それぞれ必要な状態をメモリに保持する。結果は `QueryResult` としてすべてメモリに載せる
 - 外部結合、集合演算、派生テーブル、CTE の外側の `WHERE` は、結合や内側のプランへは押し下げない。一部の条件はファイルの枝刈りにだけ使う
 - 結合順の最適化は未対応である。ハッシュテーブルの build 側を小さい側にするだけである
 - 式の評価は行単位で、`Batch::row` が行ごとに `Vec` を作る。列指向の式評価にすると、CPU とメモリをさらに減らせる
@@ -158,6 +179,9 @@ cargo bench -p ake-sql-bench --bench sql
 
 # Rust のピークメモリを計測する
 cargo run -p ake-sql-bench --example sql_memory --release
+
+# 入力の渡し方によるピークメモリを計測する
+cargo run -p ake-sql-bench --example sql_streaming_memory --release
 ```
 
 ## 関連ファイル
@@ -167,4 +191,5 @@ cargo run -p ake-sql-bench --example sql_memory --release
 - [ブラウザのベンチマークのクエリとデータセット](../js/benchmarks/sql_main.ts)
 - [Rust の実行時間ベンチマーク](../ake-sql-bench/benches/sql.rs)
 - [Rust のピークメモリ計測](../ake-sql-bench/examples/sql_memory.rs)
+- [Rust のストリーミングのメモリ計測](../ake-sql-bench/examples/sql_streaming_memory.rs)
 - [Rust のベンチマーク用データセット](../ake-sql-bench/src/lib.rs)

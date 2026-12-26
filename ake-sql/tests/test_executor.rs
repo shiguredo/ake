@@ -6,7 +6,8 @@
 use ake_sql::batch::Batch;
 use ake_sql::binder::bind;
 use ake_sql::exec_error::ExecErrorKind;
-use ake_sql::executor::{QueryResult, execute};
+use ake_sql::executor::{QueryResult, StreamingQuery, execute, is_streamable_plan};
+use ake_sql::optimize::optimize_plan;
 use ake_sql::parser::parse;
 use ake_sql::schema::{ColumnDef, TableSchema};
 use ake_sql::types::Type;
@@ -915,4 +916,72 @@ fn evaluates_nan_and_zero_order() {
     assert_column(&result, 0, &[Value::Int64(1)]);
     let result = run_with_schema("SELECT count(*) FROM t WHERE x < 1.0", &schema, vec![batch]);
     assert_column(&result, 0, &[Value::Int64(2)]);
+}
+
+#[test]
+fn streaming_query_matches_execute() {
+    // 単一テーブルのクエリを、バッチを 1 つずつ渡して実行しても同じ結果になる
+    let queries = [
+        "SELECT id, value + 1 AS v FROM events ORDER BY id",
+        "SELECT kind, count(*) AS n, sum(value) AS s FROM events GROUP BY kind ORDER BY kind",
+        "SELECT count(*) FROM events",
+        "SELECT DISTINCT kind FROM events ORDER BY kind",
+        "SELECT id FROM events WHERE value IS NOT NULL ORDER BY id LIMIT 2 OFFSET 1",
+        "SELECT id, row_number() OVER (ORDER BY id) AS rn FROM events ORDER BY id",
+        "SELECT id FROM events ORDER BY value DESC NULLS LAST, id",
+        "SELECT kind, count(*) FROM events GROUP BY kind HAVING count(*) > 1 ORDER BY kind",
+        "SELECT id FROM events WHERE value > 15 ORDER BY id LIMIT 1",
+        "SELECT id FROM events ORDER BY id LIMIT 0",
+    ];
+    for sql in queries {
+        let statement = parse(sql).expect("解析できる");
+        let plan = bind(&schema(), &statement).expect("束縛できる");
+        assert!(
+            is_streamable_plan(&plan.plan),
+            "ストリーミングできる: {sql}"
+        );
+        let expected = execute(&plan, vec![input()]).expect("実行できる");
+        let optimized = optimize_plan(&plan);
+        let projection = optimized
+            .table_projections
+            .get("events")
+            .cloned()
+            .unwrap_or_default();
+        let projected = input().select_columns(&projection).expect("射影できる");
+        let empty = projected.slice(0, Some(0)).expect("空のバッチを作れる");
+        let mut streaming =
+            StreamingQuery::new(&optimized.plan, projection).expect("ストリーミングを作れる");
+        streaming.push(projected).expect("バッチを追加できる");
+        // スキャン層はファイルがない場合も空のバッチを渡す
+        streaming.push(empty).expect("空のバッチを追加できる");
+        let actual = streaming.finish().expect("終了できる");
+        assert_eq!(actual, expected, "ストリーミングの結果が一致する: {sql}");
+    }
+
+    // JOIN と集合演算は単一テーブルのストリーミングの対象外である
+    let statement =
+        parse("SELECT a.id FROM events AS a JOIN events AS b ON a.id = b.id").expect("解析できる");
+    let plan = bind(&schema(), &statement).expect("束縛できる");
+    assert!(!is_streamable_plan(&plan.plan), "JOIN は対象外");
+}
+
+#[test]
+fn streaming_query_stops_at_limit() {
+    // LIMIT に達したら、残りの入力を読まなくてよい
+    let statement = parse("SELECT id FROM events WHERE value > 15 LIMIT 1").expect("解析できる");
+    let plan = bind(&schema(), &statement).expect("束縛できる");
+    let optimized = optimize_plan(&plan);
+    let projection = optimized
+        .table_projections
+        .get("events")
+        .cloned()
+        .unwrap_or_default();
+    let mut streaming =
+        StreamingQuery::new(&optimized.plan, projection.clone()).expect("ストリーミングを作れる");
+    streaming
+        .push(input().select_columns(&projection).expect("射影できる"))
+        .expect("バッチを追加できる");
+    assert!(streaming.is_done(), "LIMIT に達したら入力を止める");
+    let result = streaming.finish().expect("終了できる");
+    assert_eq!(result.row_count, 1, "1 行");
 }

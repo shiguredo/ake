@@ -1560,6 +1560,7 @@ impl<'a> Binder<'a> {
             Expr::Cast {
                 expr,
                 data_type,
+                try_cast,
                 span,
             } => {
                 let inner = self.bind_expr(expr, context)?;
@@ -1575,6 +1576,7 @@ impl<'a> Binder<'a> {
                 Ok(BoundExpr::Cast {
                     expr: Box::new(inner),
                     to: *data_type,
+                    try_cast: *try_cast,
                 })
             }
             Expr::Case {
@@ -1990,9 +1992,10 @@ impl<'a> Binder<'a> {
                 ),
             )),
             BoundExpr::Literal { .. } => Ok(expr.clone()),
-            BoundExpr::Cast { expr, to } => Ok(BoundExpr::Cast {
+            BoundExpr::Cast { expr, to, try_cast } => Ok(BoundExpr::Cast {
                 expr: Box::new(self.rewrite_grouped(expr, group_by, span)?),
                 to: *to,
+                try_cast: *try_cast,
             }),
             BoundExpr::Binary {
                 op,
@@ -2127,9 +2130,10 @@ impl<'a> Binder<'a> {
             BoundExpr::Column { .. }
             | BoundExpr::OuterColumn { .. }
             | BoundExpr::Literal { .. } => Ok(expr.clone()),
-            BoundExpr::Cast { expr, to } => Ok(BoundExpr::Cast {
+            BoundExpr::Cast { expr, to, try_cast } => Ok(BoundExpr::Cast {
                 expr: Box::new(self.rewrite_windows(expr, base, span)?),
                 to: *to,
+                try_cast: *try_cast,
             }),
             BoundExpr::Binary {
                 op,
@@ -2548,6 +2552,7 @@ fn cast_to(expr: BoundExpr, target: Type, span: Span) -> Result<BoundExpr, BindE
     Ok(BoundExpr::Cast {
         expr: Box::new(expr),
         to: target,
+        try_cast: false,
     })
 }
 
@@ -2598,6 +2603,7 @@ fn cast_plan_columns(
                 BoundExpr::Cast {
                     expr: Box::new(column_expr),
                     to: target_types[index],
+                    try_cast: false,
                 }
             }
         })
@@ -2636,6 +2642,7 @@ fn cast_query_plan_column(plan: QueryPlan, target: Type) -> QueryPlan {
             data_type: from,
         }),
         to: target,
+        try_cast: false,
     };
     QueryPlan {
         plan: LogicalPlan::Project {
@@ -2672,6 +2679,7 @@ fn cast_expr_to(expr: BoundExpr, target: Type) -> BoundExpr {
         BoundExpr::Cast {
             expr: Box::new(expr),
             to: target,
+            try_cast: false,
         }
     }
 }

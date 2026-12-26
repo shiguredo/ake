@@ -233,6 +233,33 @@ fn scans_columns_with_projection_pushdown() {
 }
 
 #[test]
+fn add_data_file_batch_returns_a_batch_without_storing_it() {
+    // ストリーミング用の読み取りはバッチを返し、スキャナには溜めない
+    let rows = rows();
+    let bytes = encode_file(&rows, true);
+    let schema = schema();
+    let statement = parse("SELECT id FROM events ORDER BY id").expect("解析できる");
+    let plan = bind(&schema.table_schema(), &statement).expect("束縛できる");
+    let mut scanner = Scanner::new(
+        &schema,
+        &plan,
+        vec![data_file("data/0.parquet", rows.len() as u64)],
+        Vec::new(),
+        ScanLimits::default(),
+    )
+    .expect("スキャナを作れる");
+    let batch = scanner
+        .add_data_file_batch("data/0.parquet", &bytes)
+        .expect("データファイルを読める");
+    assert_eq!(batch.num_rows, rows.len(), "返したバッチの行数");
+    assert_eq!(batch.columns.len(), 1, "射影したカラムの数");
+    let batches = scanner.finish().expect("スキャンを終えられる");
+    assert_eq!(batches.len(), 1, "保存していないので空のバッチだけが返る");
+    assert_eq!(batches[0].num_rows, 0, "空のバッチの行数");
+    assert_eq!(batches[0].columns.len(), 1, "射影したカラムの型を持つ");
+}
+
+#[test]
 fn applies_deletion_vector() {
     // 削除ベクターの位置の行を除く
     let rows = rows();

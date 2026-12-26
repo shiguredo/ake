@@ -139,6 +139,64 @@ impl Batch {
         Self::new(columns, indices.len())
     }
 
+    /// 指定した行だけで新しいバッチを作る。値を複写せずに移す。
+    ///
+    /// 同じ行を 2 回指定してはならない。呼び出し側は、行の選択や並び替えの
+    /// 結果として重複のない行番号を渡す。
+    pub(crate) fn take_rows_owned(self, indices: &[usize]) -> Result<Self, ExecError> {
+        let num_rows = self.num_rows;
+        for &index in indices {
+            if index >= num_rows {
+                return Err(ExecError::new(
+                    ExecErrorKind::InvalidPlan,
+                    format!("row index out of range: index={index}, rows={num_rows}"),
+                ));
+            }
+        }
+        let mut columns = Vec::with_capacity(self.columns.len());
+        for mut column in self.columns {
+            let mut values = Vec::with_capacity(indices.len());
+            for &index in indices {
+                let value = core::mem::replace(&mut column.values[index], Value::Null);
+                values.push(value);
+            }
+            columns.push(Column {
+                data_type: column.data_type,
+                values,
+            });
+        }
+        Self::new(columns, indices.len())
+    }
+
+    /// 先頭から `offset` 行を読み飛ばし、`limit` 行までを切り出す。値を複写せずに移す。
+    pub(crate) fn slice_owned(
+        self,
+        offset: usize,
+        limit: Option<usize>,
+    ) -> Result<Self, ExecError> {
+        let start = offset.min(self.num_rows);
+        let end = match limit {
+            Some(limit) => start.saturating_add(limit).min(self.num_rows),
+            None => self.num_rows,
+        };
+        if start == 0 && end == self.num_rows {
+            return Ok(self);
+        }
+        let mut columns = Vec::with_capacity(self.columns.len());
+        for mut column in self.columns {
+            let mut values = Vec::with_capacity(end - start);
+            for value in column.values.iter_mut().take(end).skip(start) {
+                let value = core::mem::replace(value, Value::Null);
+                values.push(value);
+            }
+            columns.push(Column {
+                data_type: column.data_type,
+                values,
+            });
+        }
+        Self::new(columns, end - start)
+    }
+
     /// 指定したカラムだけで新しいバッチを作る。
     pub fn select_columns(&self, indices: &[usize]) -> Result<Self, ExecError> {
         let mut columns = Vec::new();
@@ -170,6 +228,14 @@ impl Batch {
 
     /// 複数のバッチを 1 つにまとめる。
     pub fn concat(batches: Vec<Self>) -> Result<Self, ExecError> {
+        let total_rows = batches.iter().try_fold(0_usize, |total, batch| {
+            total.checked_add(batch.num_rows).ok_or_else(|| {
+                ExecError::new(
+                    ExecErrorKind::InvalidPlan,
+                    "row count overflow while concatenating batches",
+                )
+            })
+        })?;
         let mut iter = batches.into_iter();
         let Some(first) = iter.next() else {
             return Err(ExecError::new(
@@ -180,6 +246,10 @@ impl Batch {
         let column_count = first.columns.len();
         let mut columns = first.columns;
         let mut num_rows = first.num_rows;
+        // 列ごとに必要な容量を先に確保し、連結中の再確保を避ける
+        for column in &mut columns {
+            column.values.reserve(total_rows - column.values.len());
+        }
         for batch in iter {
             if batch.columns.len() != column_count {
                 return Err(ExecError::new(
@@ -202,7 +272,12 @@ impl Batch {
                 }
                 columns[index].values.extend(column.values);
             }
-            num_rows += batch.num_rows;
+            num_rows = num_rows.checked_add(batch.num_rows).ok_or_else(|| {
+                ExecError::new(
+                    ExecErrorKind::InvalidPlan,
+                    "row count overflow while concatenating batches",
+                )
+            })?;
         }
         Self::new(columns, num_rows)
     }
@@ -289,6 +364,34 @@ mod tests {
         assert_eq!(selected.columns.len(), 2, "2 列");
         assert_eq!(selected.columns[0].data_type, Type::Varchar, "1 列目");
         assert_eq!(selected.columns[1].data_type, Type::Int64, "2 列目");
+    }
+
+    #[test]
+    fn owned_row_selection_moves_values() {
+        // 所有権を移す行の選択と切り出しが、複写する版と同じ結果になる
+        let batch = sample();
+        let taken = batch.clone().take_rows_owned(&[1]).expect("行を選べる");
+        assert_eq!(taken.num_rows, 1, "1 行");
+        assert_eq!(taken.columns[0].values, vec![Value::Int64(2)], "選んだ行");
+        assert_eq!(
+            taken.columns[1].values,
+            vec![Value::Varchar("b".into())],
+            "選んだ行の文字列"
+        );
+        let sliced = batch.slice_owned(1, Some(1)).expect("切り出せる");
+        assert_eq!(sliced.num_rows, 1, "1 行");
+        assert_eq!(
+            sliced.columns[1].values,
+            vec![Value::Varchar("b".into())],
+            "切り出した行"
+        );
+    }
+
+    #[test]
+    fn owned_row_selection_rejects_out_of_range() {
+        // 範囲外の行番号はエラーにする
+        let error = sample().take_rows_owned(&[2]).expect_err("範囲外の行番号");
+        assert_eq!(error.kind, ExecErrorKind::InvalidPlan, "プランのエラー");
     }
 
     #[test]

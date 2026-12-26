@@ -1744,7 +1744,10 @@ impl<'src> Parser<'src> {
                     return self.parse_case();
                 }
                 if text.eq_ignore_ascii_case("CAST") {
-                    return self.parse_cast();
+                    return self.parse_cast(false);
+                }
+                if text.eq_ignore_ascii_case("TRY_CAST") && self.at_function_call_start() {
+                    return self.parse_cast(true);
                 }
                 if text.eq_ignore_ascii_case("DEFAULT") {
                     return self.unsupported(token.span, "DEFAULT expression");
@@ -1828,9 +1831,10 @@ impl<'src> Parser<'src> {
         })
     }
 
-    /// CAST の式を解析する。
-    fn parse_cast(&mut self) -> Result<Expr, ParseError> {
-        let start = self.expect_keyword("CAST")?;
+    /// CAST または TRY_CAST の式を解析する。
+    fn parse_cast(&mut self, try_cast: bool) -> Result<Expr, ParseError> {
+        let keyword = if try_cast { "TRY_CAST" } else { "CAST" };
+        let start = self.expect_keyword(keyword)?;
         self.expect_kind(TokenKind::LParen, "(")?;
         let expr = self.parse_expr()?;
         self.expect_keyword("AS")?;
@@ -1839,6 +1843,7 @@ impl<'src> Parser<'src> {
         Ok(Expr::Cast {
             expr: Box::new(expr),
             data_type,
+            try_cast,
             span: Span::new(start.start(), end.end()),
         })
     }
@@ -3229,12 +3234,40 @@ mod tests {
             ("SELECT CAST(a AS VARCHAR) FROM t", Type::Varchar),
         ] {
             let statement = select(source);
-            let SelectExpr::Expr(Expr::Cast { data_type, .. }) = &statement.select_list[0].expr
+            let SelectExpr::Expr(Expr::Cast {
+                data_type,
+                try_cast,
+                ..
+            }) = &statement.select_list[0].expr
             else {
                 panic!("CAST ではない: {source}");
             };
             assert_eq!(*data_type, expected, "CAST の変換先: {source}");
+            assert!(!*try_cast, "CAST は TRY_CAST ではない: {source}");
         }
+
+        // TRY_CAST を解析する
+        let statement = select("SELECT TRY_CAST(a AS INTEGER) FROM t");
+        let SelectExpr::Expr(Expr::Cast {
+            data_type,
+            try_cast,
+            ..
+        }) = &statement.select_list[0].expr
+        else {
+            panic!("TRY_CAST ではない");
+        };
+        assert_eq!(*data_type, Type::Int32, "TRY_CAST の変換先");
+        assert!(*try_cast, "TRY_CAST のフラグ");
+
+        // TRY_CAST は括弧が続くときだけ型変換として扱い、カラム名にも使える
+        let statement = select("SELECT try_cast FROM t");
+        assert!(
+            matches!(
+                &statement.select_list[0].expr,
+                SelectExpr::Expr(Expr::Column { .. })
+            ),
+            "TRY_CAST というカラム名"
+        );
 
         // LIKE と NOT ILIKE を解析する
         let statement = select("SELECT a FROM t WHERE a LIKE 'x%'");
@@ -3268,6 +3301,7 @@ mod tests {
         // Ake の型にない CAST の変換先と ESCAPE を拒否する
         for source in [
             "SELECT CAST(a AS TINYINT) FROM t",
+            "SELECT TRY_CAST(a AS TINYINT) FROM t",
             "SELECT CAST(a AS DECIMAL(10, 2)) FROM t",
             "SELECT CAST(a AS VARCHAR(10)) FROM t",
             "SELECT a FROM t WHERE a LIKE 'x' ESCAPE '\\'",

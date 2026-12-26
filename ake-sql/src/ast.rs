@@ -457,6 +457,8 @@ pub enum Expr {
         expr: Box<Expr>,
         /// 変換先の型。
         data_type: Type,
+        /// 変換できない値を NULL にするかどうか。
+        try_cast: bool,
         /// 式の範囲。
         span: Span,
     },

@@ -696,3 +696,9 @@ fn optimize_is_idempotent_for_complex_plans() {
         assert_eq!(once, twice, "繰り返しても同じ: {sql}");
     }
 }
+
+#[test]
+fn try_cast_survives_optimization() {
+    // TRY_CAST は最適化後も変換失敗を NULL にする。CAST へ置き換わない
+    assert_same_as_unoptimized("SELECT TRY_CAST(kind AS INTEGER) AS v FROM events ORDER BY id");
+}

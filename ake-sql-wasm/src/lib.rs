@@ -10,7 +10,7 @@ use std::string::{String, ToString};
 use std::vec::Vec;
 
 use ake_sql::ast::{AggregateArgument, Expr, SelectExpr, SelectStatement, Statement, TableFactor};
-use ake_sql::executor::{QueryInput, execute_with_tables};
+use ake_sql::executor::{QueryInput, StreamingQuery, execute_with_tables, is_streamable_plan};
 use ake_sql::parser::parse;
 use ake_sql::plan::QueryPlan;
 use ake_sql::types::Type;
@@ -612,6 +612,10 @@ fn to_limit(value: f64, name: &str) -> Result<usize, String> {
 pub struct SqlQuery {
     /// スキャナ。実行すると `None` になる。
     scanner: Option<Scanner>,
+    /// 単一テーブルのクエリをバッチごとに実行する状態。
+    ///
+    /// ストリーミングできないプランの場合は `None` で、従来の実行方法を使う。
+    streaming: Option<StreamingQuery>,
 }
 
 #[wasm_bindgen]
@@ -633,8 +637,15 @@ impl SqlQuery {
     pub fn new(request: &str) -> Result<SqlQuery, JsError> {
         let json = RawJson::parse(request).map_err(js_error)?;
         let scanner = parse_request(json.value()).map_err(js_error)?;
+        let plan = scanner.plan().clone();
+        let streaming = if is_streamable_plan(&plan.plan) {
+            Some(StreamingQuery::new(&plan, scanner.projection().to_vec()).map_err(js_error)?)
+        } else {
+            None
+        };
         Ok(SqlQuery {
             scanner: Some(scanner),
+            streaming,
         })
     }
 
@@ -671,7 +682,18 @@ impl SqlQuery {
             .scanner
             .as_mut()
             .ok_or_else(|| JsError::new("query has already been executed"))?;
-        scanner.add_data_file(path, bytes).map_err(js_error)
+        if let Some(streaming) = self.streaming.as_mut() {
+            let batch = scanner.add_data_file_batch(path, bytes).map_err(js_error)?;
+            streaming.push(batch).map_err(js_error)
+        } else {
+            scanner.add_data_file(path, bytes).map_err(js_error)
+        }
+    }
+
+    /// LIMIT に達して、これ以上データファイルを読まなくてよいかどうかを返す。
+    #[wasm_bindgen(js_name = isDone)]
+    pub fn is_done(&self) -> bool {
+        self.streaming.as_ref().is_some_and(StreamingQuery::is_done)
     }
 
     /// スキャンしたバッチを実行し、結果を返す。
@@ -680,6 +702,17 @@ impl SqlQuery {
             .scanner
             .take()
             .ok_or_else(|| JsError::new("query has already been executed"))?;
+        if let Some(mut streaming) = self.streaming.take() {
+            if !streaming.is_done() {
+                // スキャン層はファイルがない場合も射影した型の空のバッチを返す。
+                // それを渡して、演算子の列の型を確定させる。
+                for batch in scanner.finish().map_err(js_error)? {
+                    streaming.push(batch).map_err(js_error)?;
+                }
+            }
+            let result = streaming.finish().map_err(js_error)?;
+            return SqlResult::new(result);
+        }
         let table = scanner.table_name().to_string();
         let projection = scanner.projection().to_vec();
         let plan = scanner.plan().clone();

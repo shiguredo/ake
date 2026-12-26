@@ -382,6 +382,62 @@ fn cast_rejects_unsupported_conversions() {
 }
 
 #[test]
+fn try_cast_converts_valid_values_and_returns_null_on_failure() {
+    // 変換できる値は CAST と同じく変換する
+    let result = run("SELECT TRY_CAST('123' AS INTEGER) AS v FROM events LIMIT 1");
+    assert_eq!(result.columns[0].data_type, Type::Int32, "TRY_CAST の型");
+    assert_column(&result, 0, &[Value::Int32(123)]);
+
+    let result = run("SELECT TRY_CAST(flag AS INTEGER) AS v FROM events ORDER BY id");
+    assert_column(
+        &result,
+        0,
+        &[
+            Value::Int32(1),
+            Value::Int32(0),
+            Value::Int32(1),
+            Value::Null,
+        ],
+    );
+
+    // 変換できない文字列は NULL になる
+    let result = run("SELECT TRY_CAST(kind AS INTEGER) AS v FROM events ORDER BY id");
+    assert_column(
+        &result,
+        0,
+        &[Value::Null, Value::Null, Value::Null, Value::Null],
+    );
+    let result = run("SELECT TRY_CAST('abc' AS BOOLEAN) AS v FROM events LIMIT 1");
+    assert_column(&result, 0, &[Value::Null]);
+    let result = run("SELECT TRY_CAST('1.5' AS INTEGER) AS v FROM events LIMIT 1");
+    assert_column(&result, 0, &[Value::Null]);
+
+    // 範囲を超える変換も NULL になる
+    let result = run("SELECT TRY_CAST(3000000000 AS INTEGER) AS v FROM events LIMIT 1");
+    assert_column(&result, 0, &[Value::Null]);
+    let result = run("SELECT TRY_CAST(CAST('inf' AS DOUBLE) AS INTEGER) AS v FROM events LIMIT 1");
+    assert_column(&result, 0, &[Value::Null]);
+
+    // NULL は NULL のまま
+    let result = run("SELECT TRY_CAST(NULL AS INTEGER) AS v FROM events LIMIT 1");
+    assert_column(&result, 0, &[Value::Null]);
+
+    // 内側の式の評価エラーは TRY_CAST が飲み込まない
+    assert_eq!(
+        run_error("SELECT TRY_CAST(CAST('abc' AS INTEGER) AS BIGINT) AS v FROM events LIMIT 1"),
+        ExecErrorKind::Type,
+        "TRY_CAST の内側の変換エラー"
+    );
+
+    // 未対応の変換は CAST と同じく束縛時に拒否する
+    assert_eq!(
+        bind_error("SELECT TRY_CAST(score AS VARCHAR) FROM events"),
+        BindErrorKind::Type,
+        "TRY_CAST の未対応の変換"
+    );
+}
+
+#[test]
 fn like_matches_percent_and_underscore() {
     // % は任意の長さ、_ は 1 文字に一致する
     let result = run("SELECT id FROM events WHERE kind LIKE 'a%' ORDER BY id");

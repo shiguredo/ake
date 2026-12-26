@@ -102,6 +102,17 @@ async function requestFile(
   return new Uint8Array(result.bytes);
 }
 
+/** データファイルを読み、LIMIT に達したら残りを読まない */
+async function addDataFiles(query: SqlQuery, table: SqlTableInfo): Promise<void> {
+  for (const path of query.pendingDataFiles()) {
+    const bytes = await requestFile(table.table, "data", path);
+    query.addDataFile(path, bytes);
+    if (query.isDone()) {
+      break;
+    }
+  }
+}
+
 /** カラムの型が対応しているかどうかを返す */
 function isQueryColumnType(value: string): value is QueryColumnType {
   switch (value) {
@@ -217,10 +228,7 @@ async function runQuery(message: Extract<SqlMainMessage, { type: "query" }>): Pr
           const bytes = await requestFile(table.table, "puffin", path);
           query.addPuffin(path, bytes);
         }
-        for (const path of query.pendingDataFiles()) {
-          const bytes = await requestFile(table.table, "data", path);
-          query.addDataFile(path, bytes);
-        }
+        await addDataFiles(query, table);
         const result = query.execute();
         try {
           scope.postMessage({ type: "result", result: serializeResult(result) });

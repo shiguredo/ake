@@ -275,6 +275,15 @@ impl TableScanner {
 
     /// データファイルを読み、削除ベクターを適用してバッチに加える。
     pub fn add_data_file(&mut self, path: &str, bytes: &[u8]) -> Result<(), ScanError> {
+        let batch = self.add_data_file_batch(path, bytes)?;
+        self.batches.push(batch);
+        Ok(())
+    }
+
+    /// データファイルを読み、削除ベクターを適用したバッチを返す。
+    ///
+    /// バッチはスキャナに保存しない。ストリーミング実行で使う。
+    pub fn add_data_file_batch(&mut self, path: &str, bytes: &[u8]) -> Result<Batch, ScanError> {
         if self.scanned_files.contains(path) {
             return Err(ScanError::new(
                 ScanErrorKind::InvalidInput,
@@ -423,9 +432,8 @@ impl TableScanner {
                 format!("row limit exceeded: limit={}", self.limits.max_rows),
             )
         })?;
-        self.batches.push(batch);
         self.scanned_files.insert(path.to_string());
-        Ok(())
+        Ok(batch)
     }
 
     /// スキャンしたバッチを返す。
@@ -565,6 +573,13 @@ impl Scanner {
     /// データファイルを読み、削除ベクターを適用してバッチに加える。
     pub fn add_data_file(&mut self, path: &str, bytes: &[u8]) -> Result<(), ScanError> {
         self.table.add_data_file(path, bytes)
+    }
+
+    /// データファイルを読み、削除ベクターを適用したバッチを返す。
+    ///
+    /// バッチはスキャナに保存しない。ストリーミング実行で使う。
+    pub fn add_data_file_batch(&mut self, path: &str, bytes: &[u8]) -> Result<Batch, ScanError> {
+        self.table.add_data_file_batch(path, bytes)
     }
 
     /// スキャンしたバッチを返す。

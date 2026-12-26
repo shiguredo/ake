@@ -1,7 +1,9 @@
 //! 論理プランの実行。
 //!
 //! スキャン層が用意した列指向バッチを受け取り、式評価、集計、並び替え、LIMIT を
-//! 行う。I/O は行わない。v1 はバッチ全体をメモリに載せる。
+//! 行う。I/O は行わない。演算子の間はバッチ単位で流し、入力を 1 つのバッチに
+//! 連結しない。単一テーブルのクエリは [`StreamingQuery`] でファイルごとに
+//! バッチを受け取れる。
 
 use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
@@ -9,6 +11,7 @@ use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec;
 use alloc::vec::Vec;
+use core::cell::Cell;
 use core::cmp::Ordering;
 use core::hash::{Hash, Hasher};
 
@@ -21,11 +24,20 @@ use crate::decimal::Decimal;
 use crate::exec_error::{ExecError, ExecErrorKind};
 use crate::operator::{BinaryOp, UnaryOp};
 use crate::plan::{
-    AggregateCall, BoundExpr, JoinType, LogicalPlan, QueryPlan, SetOperator, SortKey, WindowCall,
-    WindowOrder, collect_subquery_plans, plan_contains_outer_column,
+    AggregateCall, BoundExpr, JoinType, LogicalPlan, OutputColumn, QueryPlan, SetOperator, SortKey,
+    WindowCall, WindowOrder, collect_subquery_plans, plan_contains_outer_column,
 };
 use crate::types::Type;
 use crate::value::Value;
+
+/// 出力バッチの行数の上限。
+///
+/// 演算子の間を流れるバッチをこの行数で区切り、中間結果が 1 つの巨大な
+/// バッチになるのを防ぐ。
+const OUTPUT_BATCH_ROWS: usize = 8192;
+
+/// 出力バッチを受け取るコールバック。
+type BatchSink<'a> = &'a mut dyn FnMut(&mut ExecContext, Batch) -> Result<(), ExecError>;
 
 /// 結果の 1 カラム。
 #[derive(Debug, Clone, PartialEq)]
@@ -123,33 +135,489 @@ pub fn execute_with_tables(plan: &QueryPlan, input: QueryInput) -> Result<QueryR
         outer_rows: Vec::new(),
         retain_tables: plan_contains_outer_column(&plan.plan),
     };
-    let batch = eval_plan(&plan.plan, &mut context)?;
-    let row_count = batch.num_rows;
-    let mut columns = Vec::new();
-    let mut final_columns = batch.columns.into_iter();
-    for output in &plan.output_columns {
-        let Some(column) = final_columns.next() else {
+    let mut result = ResultBuilder::new(&plan.output_columns);
+    let stop = Cell::new(false);
+    {
+        let mut sink = |_: &mut ExecContext, batch: Batch| result.push(batch);
+        eval_plan_into(&plan.plan, &mut context, &mut sink, &stop)?;
+    }
+    Ok(result.finish())
+}
+
+/// 出力バッチを結果のカラムへ積み上げる。
+struct ResultBuilder {
+    /// 結果のカラム。
+    columns: Vec<ResultColumn>,
+    /// 結果の行数。
+    row_count: usize,
+}
+
+impl ResultBuilder {
+    /// 出力カラムの定義から作る。
+    fn new(output_columns: &[OutputColumn]) -> Self {
+        Self {
+            columns: output_columns
+                .iter()
+                .map(|output| ResultColumn {
+                    name: output.name.clone(),
+                    data_type: output.data_type,
+                    values: Vec::new(),
+                })
+                .collect(),
+            row_count: 0,
+        }
+    }
+
+    /// バッチを結果へ追加する。
+    fn push(&mut self, batch: Batch) -> Result<(), ExecError> {
+        if batch.columns.len() < self.columns.len() {
             return Err(ExecError::new(
                 ExecErrorKind::InvalidPlan,
-                "result has fewer columns than output columns",
-            ));
-        };
-        if column.data_type != output.data_type {
-            return Err(ExecError::new(
-                ExecErrorKind::Type,
                 format!(
-                    "column type mismatch: expected={}, actual={}",
-                    output.data_type, column.data_type
+                    "result has fewer columns than output columns: actual={}, expected={}",
+                    batch.columns.len(),
+                    self.columns.len()
                 ),
             ));
         }
-        columns.push(ResultColumn {
-            name: output.name.clone(),
-            data_type: output.data_type,
-            values: column.values,
-        });
+        let mut batch_columns = batch.columns.into_iter();
+        for index in 0..self.columns.len() {
+            let Some(column) = batch_columns.next() else {
+                return Err(ExecError::new(
+                    ExecErrorKind::InvalidPlan,
+                    "result has fewer columns than output columns",
+                ));
+            };
+            if column.data_type != self.columns[index].data_type {
+                return Err(ExecError::new(
+                    ExecErrorKind::Type,
+                    format!(
+                        "column type mismatch: column={index}, expected={}, actual={}",
+                        self.columns[index].data_type, column.data_type
+                    ),
+                ));
+            }
+            self.columns[index].values.extend(column.values);
+        }
+        self.row_count = self.row_count.checked_add(batch.num_rows).ok_or_else(|| {
+            ExecError::new(ExecErrorKind::InvalidPlan, "result row count overflow")
+        })?;
+        Ok(())
     }
-    Ok(QueryResult { row_count, columns })
+
+    /// 結果を返す。
+    fn finish(self) -> QueryResult {
+        QueryResult {
+            row_count: self.row_count,
+            columns: self.columns,
+        }
+    }
+}
+
+/// 単一テーブルのプランを、入力バッチを順に受け取りながら実行する。
+///
+/// スキャンしたバッチをファイルごとに渡し、実行器が処理し終えたバッチを
+/// 保持しないようにするために使う。`new` に渡すプランは、スキャンの上に
+/// 単項の演算子だけが並んでいる必要がある。JOIN と集合演算は扱わない。
+pub struct StreamingQuery {
+    /// スキャンが読むカラムの位置。
+    scan_columns: Vec<usize>,
+    /// スキャン層が渡すバッチのカラムの位置。
+    scan_projection: Vec<usize>,
+    /// スキャンの後ろに続く演算子。
+    stages: Vec<Stage>,
+    /// 式の評価に使う状態。
+    context: ExecContext,
+    /// 結果。
+    result: ResultBuilder,
+    /// 入力の受け付けが終わったかどうか。
+    finished: bool,
+    /// LIMIT に達して、これ以上入力を読まなくてよいかどうか。
+    done: bool,
+}
+
+impl StreamingQuery {
+    /// プランとスキャンの射影から作る。
+    pub fn new(plan: &QueryPlan, scan_projection: Vec<usize>) -> Result<Self, ExecError> {
+        if !is_streamable_plan(&plan.plan) {
+            return Err(ExecError::new(
+                ExecErrorKind::Unsupported,
+                "streaming execution supports only a single table without subqueries",
+            ));
+        }
+        let mut stages = Vec::new();
+        let scan_columns = build_streaming_stages(&plan.plan, &mut stages)?.ok_or_else(|| {
+            ExecError::new(ExecErrorKind::InvalidPlan, "the plan has no scan node")
+        })?;
+        let context = ExecContext {
+            input: QueryInput::new(BTreeMap::new()),
+            remaining: BTreeMap::new(),
+            subqueries: BTreeMap::new(),
+            outer_rows: Vec::new(),
+            retain_tables: false,
+        };
+        Ok(Self {
+            scan_columns,
+            scan_projection,
+            stages,
+            context,
+            result: ResultBuilder::new(&plan.output_columns),
+            finished: false,
+            done: false,
+        })
+    }
+
+    /// 入力のバッチを追加する。
+    pub fn push(&mut self, batch: Batch) -> Result<(), ExecError> {
+        if self.finished || self.done {
+            return Ok(());
+        }
+        let batch = if self.scan_columns == self.scan_projection {
+            batch
+        } else {
+            select_scan_columns(batch, &self.scan_columns, &self.scan_projection)?
+        };
+        self.push_stage(0, batch)
+    }
+
+    /// LIMIT に達して、これ以上入力を読まなくてよいかどうかを返す。
+    pub fn is_done(&self) -> bool {
+        self.done
+    }
+
+    /// 入力を終えて、結果を返す。
+    pub fn finish(mut self) -> Result<QueryResult, ExecError> {
+        if self.finished {
+            return Err(ExecError::new(
+                ExecErrorKind::InvalidPlan,
+                "streaming query is already finished",
+            ));
+        }
+        self.finished = true;
+        for index in 0..self.stages.len() {
+            let stage = core::mem::replace(&mut self.stages[index], Stage::Empty);
+            match stage {
+                Stage::Aggregate {
+                    group_by,
+                    aggregates,
+                    groups,
+                    ..
+                } => {
+                    self.finish_aggregate(index, &group_by, &aggregates, groups)?;
+                }
+                Stage::Sort { keys, batches } => {
+                    if !batches.is_empty() {
+                        let batch = Batch::concat(batches)?;
+                        let sorted = sort_batch(batch, &keys)?;
+                        self.push_stage(index + 1, sorted)?;
+                    }
+                }
+                Stage::Window { windows, batches } => {
+                    if !batches.is_empty() {
+                        let batch = Batch::concat(batches)?;
+                        let output = window_batch(batch, &windows, &mut self.context)?;
+                        self.push_stage(index + 1, output)?;
+                    }
+                }
+                other => {
+                    self.stages[index] = other;
+                }
+            }
+        }
+        Ok(self.result.finish())
+    }
+
+    /// 1 段へバッチを流す。
+    fn push_stage(&mut self, index: usize, batch: Batch) -> Result<(), ExecError> {
+        if index >= self.stages.len() {
+            return self.result.push(batch);
+        }
+        let stage = core::mem::replace(&mut self.stages[index], Stage::Empty);
+        match stage {
+            Stage::Filter { predicate } => {
+                let filtered = filter_batch(batch, &predicate, &mut self.context);
+                self.stages[index] = Stage::Filter { predicate };
+                let filtered = filtered?;
+                self.push_stage(index + 1, filtered)
+            }
+            Stage::Project { expressions } => {
+                let projected = project_batch(batch, &expressions, &mut self.context);
+                self.stages[index] = Stage::Project { expressions };
+                let projected = projected?;
+                self.push_stage(index + 1, projected)
+            }
+            Stage::Aggregate {
+                group_by,
+                aggregates,
+                initial_states,
+                mut groups,
+            } => {
+                let updated = aggregate_update(
+                    &batch,
+                    &group_by,
+                    &aggregates,
+                    &mut self.context,
+                    &mut groups,
+                    &initial_states,
+                );
+                self.stages[index] = Stage::Aggregate {
+                    group_by,
+                    aggregates,
+                    initial_states,
+                    groups,
+                };
+                updated
+            }
+            Stage::Distinct { mut seen } => {
+                let kept = dedup_batch(batch, &mut seen);
+                self.stages[index] = Stage::Distinct { seen };
+                let kept = kept?;
+                self.push_stage(index + 1, kept)
+            }
+            Stage::Sort { keys, mut batches } => {
+                batches.push(batch);
+                self.stages[index] = Stage::Sort { keys, batches };
+                Ok(())
+            }
+            Stage::Window {
+                windows,
+                mut batches,
+            } => {
+                batches.push(batch);
+                self.stages[index] = Stage::Window { windows, batches };
+                Ok(())
+            }
+            Stage::Limit {
+                mut offset_remaining,
+                mut limit_remaining,
+            } => {
+                if self.done {
+                    self.stages[index] = Stage::Limit {
+                        offset_remaining,
+                        limit_remaining,
+                    };
+                    return Ok(());
+                }
+                let mut batch = batch;
+                if limit_remaining == Some(0) {
+                    let output = batch.slice_owned(0, Some(0))?;
+                    self.stages[index] = Stage::Limit {
+                        offset_remaining,
+                        limit_remaining,
+                    };
+                    self.done = true;
+                    return self.push_stage(index + 1, output);
+                }
+                if offset_remaining > 0 {
+                    let skip = offset_remaining.min(batch.num_rows);
+                    offset_remaining -= skip;
+                    if skip > 0 {
+                        batch = batch.slice_owned(skip, None)?;
+                    }
+                }
+                let take = match limit_remaining {
+                    Some(remaining) => remaining.min(batch.num_rows),
+                    None => batch.num_rows,
+                };
+                let output = batch.slice_owned(0, Some(take))?;
+                if let Some(remaining) = &mut limit_remaining {
+                    *remaining -= take;
+                }
+                self.stages[index] = Stage::Limit {
+                    offset_remaining,
+                    limit_remaining,
+                };
+                self.push_stage(index + 1, output)?;
+                if limit_remaining == Some(0) {
+                    self.done = true;
+                }
+                Ok(())
+            }
+            Stage::Empty => self.push_stage(index + 1, batch),
+        }
+    }
+
+    /// 集計の結果を、後ろの段へ流す。
+    fn finish_aggregate(
+        &mut self,
+        index: usize,
+        group_by: &[BoundExpr],
+        aggregates: &[AggregateCall],
+        groups: HashMap<ValueKey, Vec<AggregateState>>,
+    ) -> Result<(), ExecError> {
+        let data_types = group_by
+            .iter()
+            .map(|expression| expression.data_type())
+            .chain(aggregates.iter().map(|call| call.data_type));
+        let mut builder = BatchBuilder::new(data_types);
+        let mut emitted = false;
+        for (key, states) in groups {
+            let mut values = Vec::with_capacity(key.0.len() + states.len());
+            values.extend(key.0);
+            for state in &states {
+                values.push(state.result());
+            }
+            builder.push_row(values);
+            if builder.len() >= OUTPUT_BATCH_ROWS {
+                let batch = builder.take_batch()?;
+                emitted = true;
+                self.push_stage(index + 1, batch)?;
+            }
+        }
+        if builder.len() > 0 || !emitted {
+            self.push_stage(index + 1, builder.take_batch()?)?;
+        }
+        Ok(())
+    }
+}
+
+/// 単一テーブルのプランの 1 段。
+enum Stage {
+    /// WHERE または HAVING のフィルタ。
+    Filter { predicate: BoundExpr },
+    /// 射影。
+    Project { expressions: Vec<BoundExpr> },
+    /// 集計。
+    Aggregate {
+        group_by: Vec<BoundExpr>,
+        aggregates: Vec<AggregateCall>,
+        initial_states: Vec<AggregateState>,
+        groups: HashMap<ValueKey, Vec<AggregateState>>,
+    },
+    /// 重複の除去。
+    Distinct { seen: HashSet<ValueKey> },
+    /// 並び替え。入力を溜める。
+    Sort {
+        keys: Vec<SortKey>,
+        batches: Vec<Batch>,
+    },
+    /// ウィンドウ関数。入力を溜める。
+    Window {
+        windows: Vec<WindowCall>,
+        batches: Vec<Batch>,
+    },
+    /// LIMIT と OFFSET。
+    Limit {
+        offset_remaining: usize,
+        limit_remaining: Option<usize>,
+    },
+    /// 入力の処理が終わった段。
+    Empty,
+}
+
+/// 単一テーブルの連続した演算子だけで構成されたプランかどうかを返す。
+pub fn is_streamable_plan(plan: &LogicalPlan) -> bool {
+    let mut subqueries = Vec::new();
+    collect_subquery_plans(plan, &mut subqueries);
+    if !subqueries.is_empty() {
+        return false;
+    }
+    is_streamable_chain(plan)
+}
+
+/// 単一テーブルの連続した演算子だけで構成されたプランかどうかを返す。
+fn is_streamable_chain(plan: &LogicalPlan) -> bool {
+    match plan {
+        LogicalPlan::Scan { .. } => true,
+        LogicalPlan::Filter { input, .. }
+        | LogicalPlan::Having { input, .. }
+        | LogicalPlan::Project { input, .. }
+        | LogicalPlan::Aggregate { input, .. }
+        | LogicalPlan::Distinct { input }
+        | LogicalPlan::Sort { input, .. }
+        | LogicalPlan::Limit { input, .. }
+        | LogicalPlan::Window { input, .. }
+        | LogicalPlan::Subquery { input } => is_streamable_chain(input),
+        LogicalPlan::Join { .. } | LogicalPlan::SetOperation { .. } => false,
+    }
+}
+
+/// 単一テーブルのプランから、スキャンの後ろの段を組み立てる。
+fn build_streaming_stages(
+    plan: &LogicalPlan,
+    stages: &mut Vec<Stage>,
+) -> Result<Option<Vec<usize>>, ExecError> {
+    match plan {
+        LogicalPlan::Scan { columns, .. } => Ok(Some(columns.clone())),
+        LogicalPlan::Filter { input, predicate } | LogicalPlan::Having { input, predicate } => {
+            let scan = build_streaming_stages(input, stages)?;
+            stages.push(Stage::Filter {
+                predicate: predicate.clone(),
+            });
+            Ok(scan)
+        }
+        LogicalPlan::Project {
+            input, expressions, ..
+        } => {
+            let scan = build_streaming_stages(input, stages)?;
+            stages.push(Stage::Project {
+                expressions: expressions.clone(),
+            });
+            Ok(scan)
+        }
+        LogicalPlan::Aggregate {
+            input,
+            group_by,
+            aggregates,
+        } => {
+            let scan = build_streaming_stages(input, stages)?;
+            let mut initial_states = Vec::with_capacity(aggregates.len());
+            for call in aggregates {
+                initial_states.push(aggregate_state(call)?);
+            }
+            let mut groups = HashMap::new();
+            if group_by.is_empty() {
+                groups.insert(ValueKey(Vec::new()), initial_states.clone());
+            }
+            stages.push(Stage::Aggregate {
+                group_by: group_by.clone(),
+                aggregates: aggregates.clone(),
+                initial_states,
+                groups,
+            });
+            Ok(scan)
+        }
+        LogicalPlan::Distinct { input } => {
+            let scan = build_streaming_stages(input, stages)?;
+            stages.push(Stage::Distinct {
+                seen: HashSet::new(),
+            });
+            Ok(scan)
+        }
+        LogicalPlan::Sort { input, keys } => {
+            let scan = build_streaming_stages(input, stages)?;
+            stages.push(Stage::Sort {
+                keys: keys.clone(),
+                batches: Vec::new(),
+            });
+            Ok(scan)
+        }
+        LogicalPlan::Window { input, windows } => {
+            let scan = build_streaming_stages(input, stages)?;
+            stages.push(Stage::Window {
+                windows: windows.clone(),
+                batches: Vec::new(),
+            });
+            Ok(scan)
+        }
+        LogicalPlan::Limit {
+            input,
+            limit,
+            offset,
+        } => {
+            let scan = build_streaming_stages(input, stages)?;
+            stages.push(Stage::Limit {
+                offset_remaining: *offset,
+                limit_remaining: *limit,
+            });
+            Ok(scan)
+        }
+        LogicalPlan::Subquery { input } => build_streaming_stages(input, stages),
+        LogicalPlan::Join { .. } | LogicalPlan::SetOperation { .. } => Err(ExecError::new(
+            ExecErrorKind::Unsupported,
+            "streaming execution supports only a single table",
+        )),
+    }
 }
 
 /// テーブルの射影から、スキャンが読むカラムを選ぶ。
@@ -191,6 +659,101 @@ fn select_scan_columns(
         selected.push(column);
     }
     Batch::new(selected, num_rows)
+}
+
+/// 出力バッチを組み立てる。
+struct BatchBuilder {
+    /// 出力するカラム。
+    columns: Vec<Column>,
+    /// 出力する行数。
+    num_rows: usize,
+}
+
+impl BatchBuilder {
+    /// カラムの型から空のビルダーを作る。
+    fn new(data_types: impl IntoIterator<Item = Type>) -> Self {
+        Self {
+            columns: data_types
+                .into_iter()
+                .map(|data_type| Column {
+                    data_type,
+                    values: Vec::new(),
+                })
+                .collect(),
+            num_rows: 0,
+        }
+    }
+
+    /// 行数を返す。
+    fn len(&self) -> usize {
+        self.num_rows
+    }
+
+    /// 1 行分の値を追加する。
+    fn push_row(&mut self, values: impl IntoIterator<Item = Value>) {
+        for (column, value) in self.columns.iter_mut().zip(values) {
+            column.values.push(value);
+        }
+        self.num_rows += 1;
+    }
+
+    /// 左右の行を結合した 1 行を追加する。
+    fn push_joined_row(&mut self, left: &[Value], right: &[Value]) {
+        for (column, value) in self.columns.iter_mut().zip(left.iter().chain(right.iter())) {
+            column.values.push(value.clone());
+        }
+        self.num_rows += 1;
+    }
+
+    /// 左側だけの 1 行を追加し、右側を NULL で埋める。
+    fn push_left_only(&mut self, left: &[Value]) {
+        for (index, column) in self.columns.iter_mut().enumerate() {
+            if index < left.len() {
+                column.values.push(left[index].clone());
+            } else {
+                column.values.push(Value::Null);
+            }
+        }
+        self.num_rows += 1;
+    }
+
+    /// 右側だけの 1 行を追加し、左側を NULL で埋める。
+    fn push_right_only(&mut self, left_count: usize, right: &[Value]) {
+        for (index, column) in self.columns.iter_mut().enumerate() {
+            if index < left_count {
+                column.values.push(Value::Null);
+            } else {
+                column.values.push(right[index - left_count].clone());
+            }
+        }
+        self.num_rows += 1;
+    }
+
+    /// 貯めた行をバッチとして取り出し、ビルダーを空にする。
+    fn take_batch(&mut self) -> Result<Batch, ExecError> {
+        let columns = core::mem::take(&mut self.columns);
+        self.columns = columns
+            .iter()
+            .map(|column| Column {
+                data_type: column.data_type,
+                values: Vec::new(),
+            })
+            .collect();
+        let num_rows = core::mem::replace(&mut self.num_rows, 0);
+        Batch::new(columns, num_rows)
+    }
+}
+
+/// カラムの型から 0 行のバッチを作る。
+fn empty_batch_for_types(data_types: &[Type]) -> Result<Batch, ExecError> {
+    let columns = data_types
+        .iter()
+        .map(|data_type| Column {
+            data_type: *data_type,
+            values: Vec::new(),
+        })
+        .collect();
+    Batch::new(columns, 0)
 }
 
 /// 実行中のテーブル入力の状態。
@@ -320,30 +883,143 @@ fn collect_scan_counts(plan: &LogicalPlan, counts: &mut BTreeMap<String, usize>)
     }
 }
 
-/// 論理プランを評価する。
-fn eval_plan(plan: &LogicalPlan, context: &mut ExecContext) -> Result<Batch, ExecError> {
+/// 論理プランを評価し、結果のバッチを集める。
+fn collect_plan(
+    plan: &LogicalPlan,
+    context: &mut ExecContext,
+    stop: &Cell<bool>,
+) -> Result<Batch, ExecError> {
+    let mut batches = Vec::new();
+    {
+        let mut sink = |_: &mut ExecContext, batch: Batch| {
+            batches.push(batch);
+            Ok(())
+        };
+        eval_plan_into(plan, context, &mut sink, stop)?;
+    }
+    Batch::concat(batches)
+}
+
+/// プランが出力するカラムの数を返す。
+fn plan_output_width(plan: &LogicalPlan) -> usize {
+    match plan {
+        LogicalPlan::Scan { columns, .. } => columns.len(),
+        LogicalPlan::Join { left, right, .. } => plan_output_width(left) + plan_output_width(right),
+        LogicalPlan::SetOperation { left, .. } => plan_output_width(left),
+        LogicalPlan::Subquery { input } => plan_output_width(input),
+        LogicalPlan::Window { input, windows } => plan_output_width(input) + windows.len(),
+        LogicalPlan::Filter { input, .. }
+        | LogicalPlan::Having { input, .. }
+        | LogicalPlan::Distinct { input }
+        | LogicalPlan::Sort { input, .. }
+        | LogicalPlan::Limit { input, .. } => plan_output_width(input),
+        LogicalPlan::Aggregate {
+            group_by,
+            aggregates,
+            ..
+        } => group_by.len() + aggregates.len(),
+        LogicalPlan::Project { expressions, .. } => expressions.len(),
+    }
+}
+
+/// 入力のバッチから、プランが出力する行数の上界を見積もる。
+fn estimate_plan_rows(plan: &LogicalPlan, context: &ExecContext) -> Option<usize> {
+    match plan {
+        LogicalPlan::Scan { table, .. } => {
+            let batches = context.input.tables.get(table)?;
+            batches
+                .iter()
+                .try_fold(0_usize, |total, batch| total.checked_add(batch.num_rows))
+        }
+        LogicalPlan::Filter { input, .. }
+        | LogicalPlan::Having { input, .. }
+        | LogicalPlan::Project { input, .. }
+        | LogicalPlan::Subquery { input }
+        | LogicalPlan::Sort { input, .. }
+        | LogicalPlan::Distinct { input }
+        | LogicalPlan::Window { input, .. } => estimate_plan_rows(input, context),
+        LogicalPlan::Limit {
+            input,
+            limit,
+            offset,
+        } => estimate_plan_rows(input, context).map(|rows| {
+            let remaining = rows.saturating_sub(*offset);
+            match limit {
+                Some(limit) => remaining.min(*limit),
+                None => remaining,
+            }
+        }),
+        LogicalPlan::Aggregate { group_by, .. } => {
+            if group_by.is_empty() {
+                Some(1)
+            } else {
+                None
+            }
+        }
+        LogicalPlan::Join { .. } | LogicalPlan::SetOperation { .. } => None,
+    }
+}
+
+/// probe 側をバッチごとに流してよいかどうかを返す。
+///
+/// フィルタや集計などで行が減る場合は、入力を解放してから結合した方が
+/// ピークメモリが小さいため、流さずに集める。
+fn probe_can_stream(plan: &LogicalPlan) -> bool {
+    match plan {
+        LogicalPlan::Scan { .. } => true,
+        LogicalPlan::Project { input, .. } | LogicalPlan::Subquery { input } => {
+            probe_can_stream(input)
+        }
+        _ => false,
+    }
+}
+
+/// 論理プランを評価し、出力バッチを順にコールバックへ渡す。
+fn eval_plan_into(
+    plan: &LogicalPlan,
+    context: &mut ExecContext,
+    sink: BatchSink<'_>,
+    stop: &Cell<bool>,
+) -> Result<(), ExecError> {
+    if stop.get() {
+        return Ok(());
+    }
     match plan {
         LogicalPlan::Scan { table, columns, .. } => {
             let batches = context.take_batches(table)?;
-            let batch = Batch::concat(batches)?;
-            // スキャンの入力は、プランの `columns` が指すカラムだけを、その順に
-            // 並べたバッチである。スキャン層が射影を済ませて渡す。複数のスキャンが
-            // 同じテーブルを異なる射影で読む場合は、テーブルの射影から選ぶ。
-            if let Some(union_columns) = context.input.projections.get(table) {
-                select_scan_columns(batch, columns, union_columns)
-            } else {
-                if batch.columns.len() != columns.len() {
-                    return Err(ExecError::new(
-                        ExecErrorKind::InvalidPlan,
-                        format!(
-                            "scan column count mismatch: expected={}, actual={}",
-                            columns.len(),
-                            batch.columns.len()
-                        ),
-                    ));
-                }
-                Ok(batch)
+            if batches.is_empty() {
+                return Err(ExecError::new(
+                    ExecErrorKind::InvalidPlan,
+                    "no input batches",
+                ));
             }
+            let projection = context.input.projections.get(table).cloned();
+            for batch in batches {
+                if stop.get() {
+                    break;
+                }
+                // スキャンの入力は、プランの `columns` が指すカラムだけを、その順に
+                // 並べたバッチである。スキャン層が射影を済ませて渡す。複数のスキャンが
+                // 同じテーブルを異なる射影で読む場合は、テーブルの射影から選ぶ。
+                let batch = match &projection {
+                    Some(union_columns) => select_scan_columns(batch, columns, union_columns)?,
+                    None => {
+                        if batch.columns.len() != columns.len() {
+                            return Err(ExecError::new(
+                                ExecErrorKind::InvalidPlan,
+                                format!(
+                                    "scan column count mismatch: expected={}, actual={}",
+                                    columns.len(),
+                                    batch.columns.len()
+                                ),
+                            ));
+                        }
+                        batch
+                    }
+                };
+                sink(context, batch)?;
+            }
+            Ok(())
         }
         LogicalPlan::Join {
             left,
@@ -351,99 +1027,203 @@ fn eval_plan(plan: &LogicalPlan, context: &mut ExecContext) -> Result<Batch, Exe
             join_type,
             condition,
         } => {
-            let left = eval_plan(left, context)?;
-            let right = eval_plan(right, context)?;
-            join_batches(&left, &right, *join_type, condition.as_ref(), context)
+            let left_width = plan_output_width(left);
+            let right_width = plan_output_width(right);
+            let left_estimate = estimate_plan_rows(left, context);
+            let right_estimate = estimate_plan_rows(right, context);
+            if let Some(condition) = condition
+                && let Some((left_expr, right_expr)) = hash_join_condition(condition, left_width)
+            {
+                let build_left = match (left_estimate, right_estimate) {
+                    (Some(left), Some(right)) => Some(left < right),
+                    (Some(_), None) => Some(true),
+                    (None, Some(_)) => Some(false),
+                    (None, None) => None,
+                };
+                if let Some(build_left) = build_left {
+                    let probe_plan = if build_left { right } else { left };
+                    // フィルタなどで行が減る probe 側は、いったん集めて入力を解放した方が
+                    // ピークメモリが小さい。スキャンと射影だけの probe 側を流す
+                    if probe_can_stream(probe_plan) {
+                        let spec = HashJoinSpec {
+                            left_expr,
+                            right_expr,
+                            build_left,
+                            join_type: *join_type,
+                            left_width,
+                            right_width,
+                        };
+                        return stream_hash_join(left, right, spec, context, sink, stop);
+                    }
+                }
+            }
+            let left = collect_plan(left, context, stop)?;
+            if stop.get() {
+                return Ok(());
+            }
+            let right = collect_plan(right, context, stop)?;
+            if stop.get() {
+                return Ok(());
+            }
+            join_batches_into(
+                &left,
+                &right,
+                *join_type,
+                condition.as_ref(),
+                context,
+                sink,
+                stop,
+            )
         }
         LogicalPlan::SetOperation {
             left,
             right,
             operator,
             all,
-        } => {
-            let left = eval_plan(left, context)?;
-            let right = eval_plan(right, context)?;
-            set_operation_batch(&left, &right, *operator, *all)
+        } => match operator {
+            SetOperator::Union => stream_union(left, right, *all, context, sink, stop),
+            SetOperator::Intersect => stream_intersect(left, right, *all, context, sink, stop),
+            SetOperator::Except => stream_except(left, right, *all, context, sink, stop),
+        },
+        LogicalPlan::Subquery { input } => eval_plan_into(input, context, sink, stop),
+        LogicalPlan::Window { input, windows } => {
+            let batch = collect_plan(input, context, stop)?;
+            if stop.get() {
+                return Ok(());
+            }
+            let output = window_batch(batch, windows, context)?;
+            sink(context, output)
         }
         LogicalPlan::Filter { input, predicate } => {
-            let batch = eval_plan(input, context)?;
-            filter_batch(&batch, predicate, context)
+            let mut filter_sink = |context: &mut ExecContext, batch: Batch| {
+                let filtered = filter_batch(batch, predicate, context)?;
+                sink(context, filtered)
+            };
+            eval_plan_into(input, context, &mut filter_sink, stop)
         }
         LogicalPlan::Aggregate {
             input,
             group_by,
             aggregates,
-        } => {
-            let batch = eval_plan(input, context)?;
-            aggregate_batch(&batch, group_by, aggregates, context)
-        }
+        } => stream_aggregate(input, group_by, aggregates, context, sink, stop),
         LogicalPlan::Having { input, predicate } => {
-            let batch = eval_plan(input, context)?;
-            filter_batch(&batch, predicate, context)
+            let mut filter_sink = |context: &mut ExecContext, batch: Batch| {
+                let filtered = filter_batch(batch, predicate, context)?;
+                sink(context, filtered)
+            };
+            eval_plan_into(input, context, &mut filter_sink, stop)
         }
         LogicalPlan::Project {
             input, expressions, ..
         } => {
-            let batch = eval_plan(input, context)?;
-            project_batch(&batch, expressions, context)
+            let mut project_sink = |context: &mut ExecContext, batch: Batch| {
+                let projected = project_batch(batch, expressions, context)?;
+                sink(context, projected)
+            };
+            eval_plan_into(input, context, &mut project_sink, stop)
         }
         LogicalPlan::Distinct { input } => {
-            let batch = eval_plan(input, context)?;
-            distinct_batch(&batch)
+            let mut seen = HashSet::new();
+            let mut distinct_sink = |context: &mut ExecContext, batch: Batch| {
+                let kept = dedup_batch(batch, &mut seen)?;
+                sink(context, kept)
+            };
+            eval_plan_into(input, context, &mut distinct_sink, stop)
         }
         LogicalPlan::Sort { input, keys } => {
-            let batch = eval_plan(input, context)?;
-            sort_batch(&batch, keys)
+            let batch = collect_plan(input, context, stop)?;
+            if stop.get() {
+                return Ok(());
+            }
+            let sorted = sort_batch(batch, keys)?;
+            sink(context, sorted)
         }
         LogicalPlan::Limit {
             input,
             limit,
             offset,
-        } => {
-            let batch = eval_plan(input, context)?;
-            batch.slice(*offset, *limit)
-        }
-        LogicalPlan::Subquery { input } => eval_plan(input, context),
-        LogicalPlan::Window { input, windows } => {
-            let batch = eval_plan(input, context)?;
-            window_batch(&batch, windows, context)
-        }
+        } => stream_limit(input, *limit, *offset, context, sink, stop),
+    }
+}
+
+/// 出力バッチを流すための状態。
+struct ExecEmitter<'context, 'sink> {
+    /// 式の評価に使う実行の状態。
+    context: &'context mut ExecContext,
+    /// 出力バッチを受け取るコールバック。
+    sink: BatchSink<'sink>,
+    /// 実行を止めるかどうか。
+    stop: &'sink Cell<bool>,
+}
+
+impl ExecEmitter<'_, '_> {
+    /// バッチを出力する。
+    fn emit(&mut self, batch: Batch) -> Result<(), ExecError> {
+        let Self { context, sink, .. } = self;
+        (**sink)(context, batch)
+    }
+
+    /// 実行を止めるかどうかを返す。
+    fn is_stopped(&self) -> bool {
+        self.stop.get()
     }
 }
 
 /// 結合の出力を組み立てる途中の状態。
-struct JoinState {
-    /// 出力するカラム。
-    columns: Vec<Column>,
+struct JoinOutputState<'a> {
     /// 左側の行が一致したかどうか。
-    matched_left: Vec<bool>,
+    matched_left: &'a mut [bool],
     /// 右側の行が一致したかどうか。
-    matched_right: Vec<bool>,
-    /// 出力する行数。
-    row_count: usize,
+    matched_right: &'a mut [bool],
+    /// 出力を組み立てるビルダー。
+    builder: &'a mut BatchBuilder,
+    /// 1 つ以上のバッチを出力したかどうか。
+    emitted: &'a mut bool,
 }
 
-/// 2 つのバッチを結合する。
-fn join_batches(
+/// 結合の出力が一定行数に達していれば、バッチにして流す。
+fn flush_join_output(
+    builder: &mut BatchBuilder,
+    emitted: &mut bool,
+    emitter: &mut ExecEmitter<'_, '_>,
+) -> Result<(), ExecError> {
+    if builder.len() >= OUTPUT_BATCH_ROWS {
+        let batch = builder.take_batch()?;
+        *emitted = true;
+        emitter.emit(batch)?;
+    }
+    Ok(())
+}
+
+/// 2 つのバッチを結合し、出力をコールバックへ渡す。
+fn join_batches_into(
     left: &Batch,
     right: &Batch,
     join_type: JoinType,
     condition: Option<&BoundExpr>,
     context: &mut ExecContext,
-) -> Result<Batch, ExecError> {
-    let mut state = JoinState {
-        columns: left
-            .columns
+    sink: BatchSink<'_>,
+    stop: &Cell<bool>,
+) -> Result<(), ExecError> {
+    let mut builder = BatchBuilder::new(
+        left.columns
             .iter()
             .chain(right.columns.iter())
-            .map(|column| Column {
-                data_type: column.data_type,
-                values: Vec::new(),
-            })
-            .collect(),
-        matched_left: vec![false; left.num_rows],
-        matched_right: vec![false; right.num_rows],
-        row_count: 0,
+            .map(|column| column.data_type),
+    );
+    let mut matched_left = vec![false; left.num_rows];
+    let mut matched_right = vec![false; right.num_rows];
+    let mut emitted = false;
+    let mut emitter = ExecEmitter {
+        context,
+        sink,
+        stop,
+    };
+    let mut state = JoinOutputState {
+        matched_left: &mut matched_left,
+        matched_right: &mut matched_right,
+        builder: &mut builder,
+        emitted: &mut emitted,
     };
     if let Some(condition) = condition
         && let Some((left_expr, right_expr)) = hash_join_condition(condition, left.columns.len())
@@ -457,12 +1237,263 @@ fn join_batches(
             &right_expr,
             build_left,
             &mut state,
-            context,
+            &mut emitter,
         )?;
-        return finish_join(state, left, right, join_type);
+    } else {
+        fill_nested_loop_join(left, right, condition, &mut state, &mut emitter)?;
     }
-    fill_nested_loop_join(left, right, condition, &mut state, context)?;
-    finish_join(state, left, right, join_type)
+    if emitter.is_stopped() {
+        return Ok(());
+    }
+    let JoinOutputState {
+        matched_left,
+        matched_right,
+        builder,
+        emitted,
+    } = state;
+    // 外側結合では、一致しなかった行を左、右の順に追加する
+    if matches!(join_type, JoinType::Left | JoinType::Full) {
+        for (left_index, matched) in matched_left.iter().enumerate() {
+            if !matched {
+                let left_row = left.row(left_index)?;
+                builder.push_left_only(&left_row);
+                *emitted = true;
+                flush_join_output(builder, emitted, &mut emitter)?;
+                if emitter.is_stopped() {
+                    return Ok(());
+                }
+            }
+        }
+    }
+    if matches!(join_type, JoinType::Right | JoinType::Full) {
+        for (right_index, matched) in matched_right.iter().enumerate() {
+            if !matched {
+                let right_row = right.row(right_index)?;
+                builder.push_right_only(left.columns.len(), &right_row);
+                *emitted = true;
+                flush_join_output(builder, emitted, &mut emitter)?;
+                if emitter.is_stopped() {
+                    return Ok(());
+                }
+            }
+        }
+    }
+    // 行が 1 つもない場合でも、出力の型を伝えるために空のバッチを渡す
+    if builder.len() > 0 || !*emitted {
+        emitter.emit(builder.take_batch()?)?;
+    }
+    Ok(())
+}
+
+/// ハッシュ結合の仕様。
+struct HashJoinSpec {
+    /// 左側のキー。
+    left_expr: BoundExpr,
+    /// 右側のキー。
+    right_expr: BoundExpr,
+    /// 左側を build 側にするかどうか。
+    build_left: bool,
+    /// 結合の種類。
+    join_type: JoinType,
+    /// 左側のカラム数。
+    left_width: usize,
+    /// 右側のカラム数。
+    right_width: usize,
+}
+
+/// ハッシュ結合の build 側を集め、probe 側をバッチごとに流す。
+fn stream_hash_join(
+    left: &LogicalPlan,
+    right: &LogicalPlan,
+    spec: HashJoinSpec,
+    context: &mut ExecContext,
+    sink: BatchSink<'_>,
+    stop: &Cell<bool>,
+) -> Result<(), ExecError> {
+    let HashJoinSpec {
+        left_expr,
+        right_expr,
+        build_left,
+        join_type,
+        left_width,
+        right_width,
+    } = spec;
+    let (build_plan, probe_plan, build_expr, probe_expr, build_width, probe_width) = if build_left {
+        (
+            left,
+            right,
+            &left_expr,
+            &right_expr,
+            left_width,
+            right_width,
+        )
+    } else {
+        (
+            right,
+            left,
+            &right_expr,
+            &left_expr,
+            right_width,
+            left_width,
+        )
+    };
+    let build = collect_plan(build_plan, context, stop)?;
+    if stop.get() {
+        return Ok(());
+    }
+    if build.columns.len() != build_width {
+        return Err(ExecError::new(
+            ExecErrorKind::InvalidPlan,
+            format!(
+                "join build column count mismatch: expected={build_width}, actual={}",
+                build.columns.len()
+            ),
+        ));
+    }
+    let mut map: HashMap<ValueKey, Vec<usize>> = HashMap::new();
+    for build_index in 0..build.num_rows {
+        let row = build.row(build_index)?;
+        let key = eval_expr(build_expr, &row, context)?;
+        if key.is_null() {
+            continue;
+        }
+        map.entry(ValueKey(vec![key]))
+            .or_default()
+            .push(build_index);
+    }
+    let mut matched_build = vec![false; build.num_rows];
+    let mut builder: Option<BatchBuilder> = None;
+    let mut emitted = false;
+    {
+        let mut probe_sink = |context: &mut ExecContext, batch: Batch| {
+            if batch.columns.len() != probe_width {
+                return Err(ExecError::new(
+                    ExecErrorKind::InvalidPlan,
+                    format!(
+                        "join probe column count mismatch: expected={probe_width}, actual={}",
+                        batch.columns.len()
+                    ),
+                ));
+            }
+            if builder.is_none() {
+                let data_types: Vec<Type> = if build_left {
+                    build
+                        .columns
+                        .iter()
+                        .map(|column| column.data_type)
+                        .chain(batch.columns.iter().map(|column| column.data_type))
+                        .collect()
+                } else {
+                    batch
+                        .columns
+                        .iter()
+                        .map(|column| column.data_type)
+                        .chain(build.columns.iter().map(|column| column.data_type))
+                        .collect()
+                };
+                builder = Some(BatchBuilder::new(data_types));
+            }
+            let mut matched_probe = vec![false; batch.num_rows];
+            for (probe_index, probe_matched) in matched_probe.iter_mut().enumerate() {
+                if stop.get() {
+                    return Ok(());
+                }
+                let probe_row = batch.row(probe_index)?;
+                let key = eval_expr(probe_expr, &probe_row, context)?;
+                if key.is_null() {
+                    continue;
+                }
+                let Some(build_indices) = map.get(&ValueKey(vec![key])) else {
+                    continue;
+                };
+                for &build_index in build_indices {
+                    let build_row = build.row(build_index)?;
+                    let (left_row, right_row) = if build_left {
+                        (&build_row, &probe_row)
+                    } else {
+                        (&probe_row, &build_row)
+                    };
+                    matched_build[build_index] = true;
+                    *probe_matched = true;
+                    let builder = builder.as_mut().expect("join builder must be initialized");
+                    builder.push_joined_row(left_row, right_row);
+                    if builder.len() >= OUTPUT_BATCH_ROWS {
+                        let output = builder.take_batch()?;
+                        emitted = true;
+                        sink(context, output)?;
+                        if stop.get() {
+                            return Ok(());
+                        }
+                    }
+                }
+            }
+            let probe_needs_unmatched = if build_left {
+                matches!(join_type, JoinType::Right | JoinType::Full)
+            } else {
+                matches!(join_type, JoinType::Left | JoinType::Full)
+            };
+            if probe_needs_unmatched {
+                for (probe_index, matched) in matched_probe.iter().enumerate() {
+                    if *matched {
+                        continue;
+                    }
+                    let probe_row = batch.row(probe_index)?;
+                    let builder = builder.as_mut().expect("join builder must be initialized");
+                    if build_left {
+                        builder.push_right_only(left_width, &probe_row);
+                    } else {
+                        builder.push_left_only(&probe_row);
+                    }
+                    if builder.len() >= OUTPUT_BATCH_ROWS {
+                        let output = builder.take_batch()?;
+                        emitted = true;
+                        sink(context, output)?;
+                        if stop.get() {
+                            return Ok(());
+                        }
+                    }
+                }
+            }
+            Ok(())
+        };
+        eval_plan_into(probe_plan, context, &mut probe_sink, stop)?;
+    }
+    if stop.get() {
+        return Ok(());
+    }
+    let mut builder = builder.ok_or_else(|| {
+        ExecError::new(ExecErrorKind::InvalidPlan, "join probe produced no batches")
+    })?;
+    let build_needs_unmatched = if build_left {
+        matches!(join_type, JoinType::Left | JoinType::Full)
+    } else {
+        matches!(join_type, JoinType::Right | JoinType::Full)
+    };
+    if build_needs_unmatched {
+        for (build_index, matched) in matched_build.iter().enumerate() {
+            if *matched {
+                continue;
+            }
+            let build_row = build.row(build_index)?;
+            if build_left {
+                builder.push_left_only(&build_row);
+            } else {
+                builder.push_right_only(left_width, &build_row);
+            }
+            if builder.len() >= OUTPUT_BATCH_ROWS {
+                let output = builder.take_batch()?;
+                emitted = true;
+                sink(context, output)?;
+                if stop.get() {
+                    return Ok(());
+                }
+            }
+        }
+    }
+    if builder.len() > 0 || !emitted {
+        sink(context, builder.take_batch()?)?;
+    }
+    Ok(())
 }
 
 /// 結合の側。
@@ -615,9 +1646,10 @@ fn shift_expr(expr: &BoundExpr, offset: usize) -> BoundExpr {
         BoundExpr::Literal { value } => BoundExpr::Literal {
             value: value.clone(),
         },
-        BoundExpr::Cast { expr, to } => BoundExpr::Cast {
+        BoundExpr::Cast { expr, to, try_cast } => BoundExpr::Cast {
             expr: Box::new(shift_expr(expr, offset)),
             to: *to,
+            try_cast: *try_cast,
         },
         BoundExpr::Binary {
             op,
@@ -753,15 +1785,9 @@ fn fill_hash_join(
     left_expr: &BoundExpr,
     right_expr: &BoundExpr,
     build_left: bool,
-    state: &mut JoinState,
-    context: &mut ExecContext,
+    state: &mut JoinOutputState<'_>,
+    emitter: &mut ExecEmitter<'_, '_>,
 ) -> Result<(), ExecError> {
-    let JoinState {
-        columns,
-        matched_left,
-        matched_right,
-        row_count,
-    } = state;
     let (build_batch, build_expr, probe_batch, probe_expr) = if build_left {
         (left, left_expr, right, right_expr)
     } else {
@@ -770,7 +1796,7 @@ fn fill_hash_join(
     let mut map: HashMap<ValueKey, Vec<usize>> = HashMap::new();
     for build_index in 0..build_batch.num_rows {
         let row = build_batch.row(build_index)?;
-        let key = eval_expr(build_expr, &row, context)?;
+        let key = eval_expr(build_expr, &row, emitter.context)?;
         if key.is_null() {
             continue;
         }
@@ -779,8 +1805,11 @@ fn fill_hash_join(
             .push(build_index);
     }
     for probe_index in 0..probe_batch.num_rows {
+        if emitter.is_stopped() {
+            return Ok(());
+        }
         let probe_row = probe_batch.row(probe_index)?;
-        let key = eval_expr(probe_expr, &probe_row, context)?;
+        let key = eval_expr(probe_expr, &probe_row, emitter.context)?;
         if key.is_null() {
             continue;
         }
@@ -794,10 +1823,13 @@ fn fill_hash_join(
             } else {
                 (probe_index, build_index, &probe_row, &build_row)
             };
-            matched_left[left_index] = true;
-            matched_right[right_index] = true;
-            push_joined_row(columns, left_row, right_row);
-            *row_count += 1;
+            state.matched_left[left_index] = true;
+            state.matched_right[right_index] = true;
+            state.builder.push_joined_row(left_row, right_row);
+            flush_join_output(state.builder, state.emitted, emitter)?;
+            if emitter.is_stopped() {
+                return Ok(());
+            }
         }
     }
     Ok(())
@@ -808,18 +1840,18 @@ fn fill_nested_loop_join(
     left: &Batch,
     right: &Batch,
     condition: Option<&BoundExpr>,
-    state: &mut JoinState,
-    context: &mut ExecContext,
+    state: &mut JoinOutputState<'_>,
+    emitter: &mut ExecEmitter<'_, '_>,
 ) -> Result<(), ExecError> {
-    let JoinState {
-        columns,
-        matched_left,
-        matched_right,
-        row_count,
-    } = state;
-    for (left_index, left_matched) in matched_left.iter_mut().enumerate() {
+    for (left_index, left_matched) in state.matched_left.iter_mut().enumerate() {
+        if emitter.is_stopped() {
+            return Ok(());
+        }
         let left_row = left.row(left_index)?;
-        for (right_index, right_matched) in matched_right.iter_mut().enumerate() {
+        for (right_index, right_matched) in state.matched_right.iter_mut().enumerate() {
+            if emitter.is_stopped() {
+                return Ok(());
+            }
             let right_row = right.row(right_index)?;
             let matched = match condition {
                 Some(condition) => {
@@ -827,7 +1859,7 @@ fn fill_nested_loop_join(
                     combined.extend(left_row.iter().cloned());
                     combined.extend(right_row.iter().cloned());
                     matches!(
-                        eval_expr(condition, &combined, context)?,
+                        eval_expr(condition, &combined, emitter.context)?,
                         Value::Boolean(true)
                     )
                 }
@@ -836,80 +1868,20 @@ fn fill_nested_loop_join(
             if matched {
                 *left_matched = true;
                 *right_matched = true;
-                push_joined_row(columns, &left_row, &right_row);
-                *row_count += 1;
+                state.builder.push_joined_row(&left_row, &right_row);
+                flush_join_output(state.builder, state.emitted, emitter)?;
+                if emitter.is_stopped() {
+                    return Ok(());
+                }
             }
         }
     }
     Ok(())
 }
 
-/// 外側結合の一致しない行を追加し、バッチを作る。
-fn finish_join(
-    state: JoinState,
-    left: &Batch,
-    right: &Batch,
-    join_type: JoinType,
-) -> Result<Batch, ExecError> {
-    let JoinState {
-        mut columns,
-        matched_left,
-        matched_right,
-        mut row_count,
-    } = state;
-    if matches!(join_type, JoinType::Left | JoinType::Full) {
-        for (left_index, matched) in matched_left.iter().enumerate() {
-            if !matched {
-                let left_row = left.row(left_index)?;
-                push_left_only(&mut columns, &left_row);
-                row_count += 1;
-            }
-        }
-    }
-    if matches!(join_type, JoinType::Right | JoinType::Full) {
-        for (right_index, matched) in matched_right.iter().enumerate() {
-            if !matched {
-                let right_row = right.row(right_index)?;
-                push_right_only(&mut columns, left.columns.len(), &right_row);
-                row_count += 1;
-            }
-        }
-    }
-    Batch::new(columns, row_count)
-}
-
-/// 結合した 1 行を追加する。
-fn push_joined_row(columns: &mut [Column], left: &[Value], right: &[Value]) {
-    for (column, value) in columns.iter_mut().zip(left.iter().chain(right.iter())) {
-        column.values.push(value.clone());
-    }
-}
-
-/// 左側だけの 1 行を追加し、右側を NULL で埋める。
-fn push_left_only(columns: &mut [Column], left: &[Value]) {
-    for (index, column) in columns.iter_mut().enumerate() {
-        if index < left.len() {
-            column.values.push(left[index].clone());
-        } else {
-            column.values.push(Value::Null);
-        }
-    }
-}
-
-/// 右側だけの 1 行を追加し、左側を NULL で埋める。
-fn push_right_only(columns: &mut [Column], left_count: usize, right: &[Value]) {
-    for (index, column) in columns.iter_mut().enumerate() {
-        if index < left_count {
-            column.values.push(Value::Null);
-        } else {
-            column.values.push(right[index - left_count].clone());
-        }
-    }
-}
-
 /// 述語で行を絞り込む。
 fn filter_batch(
-    batch: &Batch,
+    batch: Batch,
     predicate: &BoundExpr,
     context: &mut ExecContext,
 ) -> Result<Batch, ExecError> {
@@ -927,12 +1899,12 @@ fn filter_batch(
             }
         }
     }
-    batch.take_rows(&kept)
+    batch.take_rows_owned(&kept)
 }
 
 /// 式を評価して射影する。
 fn project_batch(
-    batch: &Batch,
+    batch: Batch,
     expressions: &[BoundExpr],
     context: &mut ExecContext,
 ) -> Result<Batch, ExecError> {
@@ -959,19 +1931,22 @@ fn project_batch(
 
 /// ウィンドウ関数を計算し、入力のカラムの後ろに結果を追加する。
 fn window_batch(
-    input: &Batch,
+    input: Batch,
     windows: &[WindowCall],
     context: &mut ExecContext,
 ) -> Result<Batch, ExecError> {
-    let mut columns = input.columns.clone();
+    let num_rows = input.num_rows;
+    let mut results = Vec::with_capacity(windows.len());
     for call in windows {
-        let values = window_column(input, call, context)?;
-        columns.push(Column {
+        let values = window_column(&input, call, context)?;
+        results.push(Column {
             data_type: call.data_type,
             values,
         });
     }
-    Batch::new(columns, input.num_rows)
+    let mut columns = input.columns;
+    columns.extend(results);
+    Batch::new(columns, num_rows)
 }
 
 /// ウィンドウのパーティション内の 1 行。
@@ -1700,8 +2675,7 @@ fn compute_window_partition(
 }
 
 /// 重複する行を除く。
-fn distinct_batch(batch: &Batch) -> Result<Batch, ExecError> {
-    let mut seen = HashSet::new();
+fn dedup_batch(batch: Batch, seen: &mut HashSet<ValueKey>) -> Result<Batch, ExecError> {
     let mut kept = Vec::with_capacity(batch.num_rows);
     for index in 0..batch.num_rows {
         let row = batch.row(index)?;
@@ -1709,134 +2683,239 @@ fn distinct_batch(batch: &Batch) -> Result<Batch, ExecError> {
             kept.push(index);
         }
     }
-    batch.take_rows(&kept)
+    batch.take_rows_owned(&kept)
 }
 
-/// 2 つのバッチを集合演算でまとめる。
-fn set_operation_batch(
-    left: &Batch,
-    right: &Batch,
-    operator: SetOperator,
-    all: bool,
-) -> Result<Batch, ExecError> {
-    if left.columns.len() != right.columns.len() {
-        return Err(ExecError::new(
-            ExecErrorKind::InvalidPlan,
-            format!(
-                "set operation column count mismatch: left={}, right={}",
-                left.columns.len(),
-                right.columns.len()
-            ),
-        ));
+/// 集合演算の入力のカラムの型を確かめる。
+struct SetSchema {
+    /// 最初のバッチから決めたカラムの型。
+    data_types: Option<Vec<Type>>,
+}
+
+impl SetSchema {
+    /// 空のスキーマを作る。
+    fn new() -> Self {
+        Self { data_types: None }
     }
-    match operator {
-        SetOperator::Union => {
-            let combined = Batch::concat(vec![left.clone(), right.clone()])?;
-            if all {
-                Ok(combined)
-            } else {
-                distinct_batch(&combined)
+
+    /// バッチのカラムの型が、最初のバッチと同じかどうかを確かめる。
+    fn check(&mut self, batch: &Batch) -> Result<(), ExecError> {
+        match &self.data_types {
+            Some(data_types) => {
+                if batch.columns.len() != data_types.len() {
+                    return Err(ExecError::new(
+                        ExecErrorKind::InvalidPlan,
+                        format!(
+                            "set operation column count mismatch: expected={}, actual={}",
+                            data_types.len(),
+                            batch.columns.len()
+                        ),
+                    ));
+                }
+                for (column, expected) in batch.columns.iter().zip(data_types) {
+                    if column.data_type != *expected {
+                        return Err(ExecError::new(
+                            ExecErrorKind::Type,
+                            format!(
+                                "set operation column type mismatch: expected={expected}, actual={}",
+                                column.data_type
+                            ),
+                        ));
+                    }
+                }
+            }
+            None => {
+                self.data_types = Some(
+                    batch
+                        .columns
+                        .iter()
+                        .map(|column| column.data_type)
+                        .collect(),
+                );
             }
         }
-        SetOperator::Intersect => intersect_batch(left, right, all),
-        SetOperator::Except => except_batch(left, right, all),
+        Ok(())
+    }
+
+    /// 0 行のバッチを作る。
+    fn empty_batch(&self) -> Result<Batch, ExecError> {
+        let Some(data_types) = &self.data_types else {
+            return Err(ExecError::new(
+                ExecErrorKind::InvalidPlan,
+                "set operation has no input schema",
+            ));
+        };
+        empty_batch_for_types(data_types)
     }
 }
 
-/// 左のカラムと同じ型を持つ空のカラムを作る。
-fn empty_columns_like(batch: &Batch) -> Vec<Column> {
-    batch
-        .columns
-        .iter()
-        .map(|column| Column {
-            data_type: column.data_type,
-            values: Vec::new(),
-        })
-        .collect()
+/// UNION を実行する。
+fn stream_union(
+    left: &LogicalPlan,
+    right: &LogicalPlan,
+    all: bool,
+    context: &mut ExecContext,
+    sink: BatchSink<'_>,
+    stop: &Cell<bool>,
+) -> Result<(), ExecError> {
+    let mut schema = SetSchema::new();
+    if all {
+        let mut union_sink = |context: &mut ExecContext, batch: Batch| {
+            schema.check(&batch)?;
+            sink(context, batch)
+        };
+        eval_plan_into(left, context, &mut union_sink, stop)?;
+        if stop.get() {
+            return Ok(());
+        }
+        eval_plan_into(right, context, &mut union_sink, stop)
+    } else {
+        let mut seen = HashSet::new();
+        let mut union_sink = |context: &mut ExecContext, batch: Batch| {
+            schema.check(&batch)?;
+            let kept = dedup_batch(batch, &mut seen)?;
+            sink(context, kept)
+        };
+        eval_plan_into(left, context, &mut union_sink, stop)?;
+        if stop.get() {
+            return Ok(());
+        }
+        eval_plan_into(right, context, &mut union_sink, stop)
+    }
+}
+
+/// 右側の行を数えて、集合演算の比較に使う表を作る。
+fn collect_set_counts(
+    plan: &LogicalPlan,
+    all: bool,
+    context: &mut ExecContext,
+    stop: &Cell<bool>,
+    schema: &mut SetSchema,
+) -> Result<HashMap<ValueKey, usize>, ExecError> {
+    let mut counts = HashMap::new();
+    {
+        let mut sink = |_: &mut ExecContext, batch: Batch| {
+            schema.check(&batch)?;
+            for index in 0..batch.num_rows {
+                let row = batch.row(index)?;
+                let count = counts.entry(ValueKey(row)).or_insert(0);
+                if all {
+                    *count += 1;
+                } else {
+                    *count = 1;
+                }
+            }
+            Ok(())
+        };
+        eval_plan_into(plan, context, &mut sink, stop)?;
+    }
+    Ok(counts)
 }
 
 /// INTERSECT を実行する。
-fn intersect_batch(left: &Batch, right: &Batch, all: bool) -> Result<Batch, ExecError> {
-    let mut counts: HashMap<ValueKey, usize> = HashMap::new();
-    for index in 0..right.num_rows {
-        let row = right.row(index)?;
-        let count = counts.entry(ValueKey(row)).or_insert(0);
-        if all {
-            *count += 1;
-        } else {
-            *count = 1;
-        }
+fn stream_intersect(
+    left: &LogicalPlan,
+    right: &LogicalPlan,
+    all: bool,
+    context: &mut ExecContext,
+    sink: BatchSink<'_>,
+    stop: &Cell<bool>,
+) -> Result<(), ExecError> {
+    let mut schema = SetSchema::new();
+    let mut counts = collect_set_counts(right, all, context, stop, &mut schema)?;
+    if stop.get() {
+        return Ok(());
     }
-    let mut columns = empty_columns_like(left);
     let mut seen = HashSet::new();
-    let mut row_count = 0;
-    for index in 0..left.num_rows {
-        let row = left.row(index)?;
-        let key = ValueKey(row.clone());
-        let emit = if all {
-            match counts.get_mut(&key) {
-                Some(count) if *count > 0 => {
-                    *count -= 1;
-                    true
+    let mut emitted = false;
+    {
+        let mut left_sink = |context: &mut ExecContext, batch: Batch| {
+            schema.check(&batch)?;
+            let mut kept = Vec::new();
+            for index in 0..batch.num_rows {
+                let row = batch.row(index)?;
+                let key = ValueKey(row.clone());
+                let emit = if all {
+                    match counts.get_mut(&key) {
+                        Some(count) if *count > 0 => {
+                            *count -= 1;
+                            true
+                        }
+                        _ => false,
+                    }
+                } else {
+                    counts.contains_key(&key) && seen.insert(key)
+                };
+                if emit {
+                    kept.push(index);
                 }
-                _ => false,
             }
-        } else {
-            counts.contains_key(&key) && seen.insert(key)
+            let output = batch.take_rows_owned(&kept)?;
+            emitted = true;
+            sink(context, output)
         };
-        if emit {
-            for (column, value) in columns.iter_mut().zip(row) {
-                column.values.push(value);
-            }
-            row_count += 1;
-        }
+        eval_plan_into(left, context, &mut left_sink, stop)?;
     }
-    Batch::new(columns, row_count)
+    if !emitted && !stop.get() {
+        sink(context, schema.empty_batch()?)?;
+    }
+    Ok(())
 }
 
 /// EXCEPT を実行する。
-fn except_batch(left: &Batch, right: &Batch, all: bool) -> Result<Batch, ExecError> {
-    let mut counts: HashMap<ValueKey, usize> = HashMap::new();
-    for index in 0..right.num_rows {
-        let row = right.row(index)?;
-        let count = counts.entry(ValueKey(row)).or_insert(0);
-        if all {
-            *count += 1;
-        } else {
-            *count = 1;
-        }
+fn stream_except(
+    left: &LogicalPlan,
+    right: &LogicalPlan,
+    all: bool,
+    context: &mut ExecContext,
+    sink: BatchSink<'_>,
+    stop: &Cell<bool>,
+) -> Result<(), ExecError> {
+    let mut schema = SetSchema::new();
+    let mut counts = collect_set_counts(right, all, context, stop, &mut schema)?;
+    if stop.get() {
+        return Ok(());
     }
-    let mut columns = empty_columns_like(left);
     let mut seen = HashSet::new();
-    let mut row_count = 0;
-    for index in 0..left.num_rows {
-        let row = left.row(index)?;
-        let key = ValueKey(row.clone());
-        let emit = if all {
-            match counts.get_mut(&key) {
-                Some(count) if *count > 0 => {
-                    *count -= 1;
+    let mut emitted = false;
+    {
+        let mut left_sink = |context: &mut ExecContext, batch: Batch| {
+            schema.check(&batch)?;
+            let mut kept = Vec::new();
+            for index in 0..batch.num_rows {
+                let row = batch.row(index)?;
+                let key = ValueKey(row.clone());
+                let emit = if all {
+                    match counts.get_mut(&key) {
+                        Some(count) if *count > 0 => {
+                            *count -= 1;
+                            false
+                        }
+                        _ => true,
+                    }
+                } else if counts.contains_key(&key) {
                     false
+                } else {
+                    seen.insert(key)
+                };
+                if emit {
+                    kept.push(index);
                 }
-                _ => true,
             }
-        } else if counts.contains_key(&key) {
-            false
-        } else {
-            seen.insert(key)
+            let output = batch.take_rows_owned(&kept)?;
+            emitted = true;
+            sink(context, output)
         };
-        if emit {
-            for (column, value) in columns.iter_mut().zip(row) {
-                column.values.push(value);
-            }
-            row_count += 1;
-        }
+        eval_plan_into(left, context, &mut left_sink, stop)?;
     }
-    Batch::new(columns, row_count)
+    if !emitted && !stop.get() {
+        sink(context, schema.empty_batch()?)?;
+    }
+    Ok(())
 }
 
 /// 並び替える。
-fn sort_batch(batch: &Batch, keys: &[SortKey]) -> Result<Batch, ExecError> {
+fn sort_batch(batch: Batch, keys: &[SortKey]) -> Result<Batch, ExecError> {
     for key in keys {
         if key.column_index >= batch.columns.len() {
             return Err(ExecError::new(
@@ -1865,24 +2944,18 @@ fn sort_batch(batch: &Batch, keys: &[SortKey]) -> Result<Batch, ExecError> {
         }
         Ordering::Equal
     });
-    batch.take_rows(&indices)
+    batch.take_rows_owned(&indices)
 }
 
-/// 集計する。
-fn aggregate_batch(
+/// 集計の入力を 1 バッチずつ処理する。
+fn aggregate_update(
     batch: &Batch,
     group_by: &[BoundExpr],
     aggregates: &[AggregateCall],
     context: &mut ExecContext,
-) -> Result<Batch, ExecError> {
-    let mut initial_states = Vec::new();
-    for call in aggregates {
-        initial_states.push(aggregate_state(call)?);
-    }
-    let mut groups: HashMap<ValueKey, Vec<AggregateState>> = HashMap::new();
-    if group_by.is_empty() {
-        groups.insert(ValueKey(Vec::new()), initial_states.clone());
-    }
+    groups: &mut HashMap<ValueKey, Vec<AggregateState>>,
+    initial_states: &[AggregateState],
+) -> Result<(), ExecError> {
     for index in 0..batch.num_rows {
         let row = batch.row(index)?;
         let mut key_values = Vec::new();
@@ -1891,7 +2964,7 @@ fn aggregate_batch(
         }
         let states = groups
             .entry(ValueKey(key_values))
-            .or_insert_with(|| initial_states.clone());
+            .or_insert_with(|| initial_states.to_vec());
         for (state, call) in states.iter_mut().zip(aggregates.iter()) {
             if let Some(filter) = &call.filter {
                 let passes = matches!(eval_expr(filter, &row, context)?, Value::Boolean(true));
@@ -1906,32 +2979,154 @@ fn aggregate_batch(
             state.update(value.as_ref())?;
         }
     }
-    let mut group_columns: Vec<Vec<Value>> = group_by.iter().map(|_| Vec::new()).collect();
-    let mut aggregate_columns: Vec<Vec<Value>> = aggregates.iter().map(|_| Vec::new()).collect();
-    let mut num_rows = 0usize;
+    Ok(())
+}
+
+/// 集計の結果を出力する。
+fn aggregate_emit(
+    groups: HashMap<ValueKey, Vec<AggregateState>>,
+    group_by: &[BoundExpr],
+    aggregates: &[AggregateCall],
+    context: &mut ExecContext,
+    sink: BatchSink<'_>,
+    stop: &Cell<bool>,
+) -> Result<(), ExecError> {
+    let data_types = group_by
+        .iter()
+        .map(|expression| expression.data_type())
+        .chain(aggregates.iter().map(|call| call.data_type));
+    let mut builder = BatchBuilder::new(data_types);
+    let mut emitted = false;
     for (key, states) in groups {
-        for (index, value) in key.0.into_iter().enumerate() {
-            group_columns[index].push(value);
+        let mut values = Vec::with_capacity(key.0.len() + states.len());
+        values.extend(key.0);
+        for state in &states {
+            values.push(state.result());
         }
-        for (index, state) in states.iter().enumerate() {
-            aggregate_columns[index].push(state.result());
+        builder.push_row(values);
+        if builder.len() >= OUTPUT_BATCH_ROWS {
+            sink(context, builder.take_batch()?)?;
+            emitted = true;
+            if stop.get() {
+                return Ok(());
+            }
         }
-        num_rows += 1;
     }
-    let mut columns = Vec::new();
-    for (index, expression) in group_by.iter().enumerate() {
-        columns.push(Column {
-            data_type: expression.data_type(),
-            values: core::mem::take(&mut group_columns[index]),
-        });
+    if builder.len() > 0 || !emitted {
+        sink(context, builder.take_batch()?)?;
     }
-    for (index, call) in aggregates.iter().enumerate() {
-        columns.push(Column {
-            data_type: call.data_type,
-            values: core::mem::take(&mut aggregate_columns[index]),
-        });
+    Ok(())
+}
+
+/// 集計を実行する。
+fn stream_aggregate(
+    input: &LogicalPlan,
+    group_by: &[BoundExpr],
+    aggregates: &[AggregateCall],
+    context: &mut ExecContext,
+    sink: BatchSink<'_>,
+    stop: &Cell<bool>,
+) -> Result<(), ExecError> {
+    let mut initial_states = Vec::with_capacity(aggregates.len());
+    for call in aggregates {
+        initial_states.push(aggregate_state(call)?);
     }
-    Batch::new(columns, num_rows)
+    let mut groups: HashMap<ValueKey, Vec<AggregateState>> = HashMap::new();
+    if group_by.is_empty() {
+        groups.insert(ValueKey(Vec::new()), initial_states.clone());
+    }
+    {
+        let mut aggregate_sink = |context: &mut ExecContext, batch: Batch| {
+            aggregate_update(
+                &batch,
+                group_by,
+                aggregates,
+                context,
+                &mut groups,
+                &initial_states,
+            )
+        };
+        eval_plan_into(input, context, &mut aggregate_sink, stop)?;
+    }
+    if stop.get() {
+        return Ok(());
+    }
+    aggregate_emit(groups, group_by, aggregates, context, sink, stop)
+}
+
+/// LIMIT と OFFSET を適用する。
+fn stream_limit(
+    input: &LogicalPlan,
+    limit: Option<usize>,
+    offset: usize,
+    context: &mut ExecContext,
+    sink: BatchSink<'_>,
+    stop: &Cell<bool>,
+) -> Result<(), ExecError> {
+    let mut offset_remaining = offset;
+    let mut limit_remaining = limit;
+    let mut schema: Option<Vec<Type>> = None;
+    let mut emitted = false;
+    // LIMIT に達したときは、この LIMIT の入力だけを止める。親の演算子は止めない
+    let input_stop = Cell::new(false);
+    {
+        let mut limit_sink = |context: &mut ExecContext, batch: Batch| {
+            if stop.get() {
+                input_stop.set(true);
+                return Ok(());
+            }
+            if schema.is_none() {
+                schema = Some(
+                    batch
+                        .columns
+                        .iter()
+                        .map(|column| column.data_type)
+                        .collect(),
+                );
+            }
+            if limit_remaining == Some(0) {
+                input_stop.set(true);
+                if !emitted {
+                    emitted = true;
+                    return sink(context, batch.slice_owned(0, Some(0))?);
+                }
+                return Ok(());
+            }
+            let mut batch = batch;
+            if offset_remaining > 0 {
+                let skip = offset_remaining.min(batch.num_rows);
+                offset_remaining -= skip;
+                if skip > 0 {
+                    batch = batch.slice_owned(skip, None)?;
+                }
+            }
+            if batch.num_rows == 0 {
+                return Ok(());
+            }
+            let take = match limit_remaining {
+                Some(remaining) => remaining.min(batch.num_rows),
+                None => batch.num_rows,
+            };
+            let output = batch.slice_owned(0, Some(take))?;
+            if let Some(remaining) = &mut limit_remaining {
+                *remaining -= take;
+            }
+            emitted = true;
+            sink(context, output)?;
+            if limit_remaining == Some(0) {
+                input_stop.set(true);
+            }
+            Ok(())
+        };
+        eval_plan_into(input, context, &mut limit_sink, &input_stop)?;
+    }
+    if !emitted
+        && !stop.get()
+        && let Some(data_types) = schema
+    {
+        sink(context, empty_batch_for_types(&data_types)?)?;
+    }
+    Ok(())
 }
 
 /// 集計の初期状態を作る。
@@ -2183,41 +3378,124 @@ impl AggregateState {
     }
 }
 
-/// 相関サブクエリのプランを、外側の行を渡して評価する。
+/// 相関サブクエリのプランを、外側の行を渡して評価し、出力バッチをコールバックへ渡す。
 ///
 /// 外側の行ごとに同じテーブルを読み直すため、スキャン回数をこのプラン用に
 /// 数え直し、終わったら元に戻す。
-fn eval_correlated_plan(
+fn eval_correlated_plan_into(
     plan: &QueryPlan,
     row: &[Value],
     context: &mut ExecContext,
-) -> Result<Batch, ExecError> {
+    sink: BatchSink<'_>,
+    stop: &Cell<bool>,
+) -> Result<(), ExecError> {
     let saved_remaining = core::mem::replace(&mut context.remaining, scan_counts(&plan.plan));
     context.outer_rows.push(row.to_vec());
-    let result = eval_plan(&plan.plan, context);
+    let result = eval_plan_into(&plan.plan, context, sink, stop);
     context.outer_rows.pop();
     context.remaining = saved_remaining;
     result
 }
 
-/// IN サブクエリの結果から値の集合を作る。
-fn in_subquery_set(batch: &Batch) -> Result<(HashSet<ValueKey>, bool), ExecError> {
-    if batch.columns.len() != 1 {
-        return Err(ExecError::new(
-            ExecErrorKind::InvalidPlan,
-            "IN subquery must return one column",
-        ));
+/// スカラーサブクエリを評価する。
+fn eval_scalar_subquery(
+    plan: &QueryPlan,
+    correlated: bool,
+    row: &[Value],
+    context: &mut ExecContext,
+) -> Result<Value, ExecError> {
+    let mut value = Value::Null;
+    let mut rows = 0_usize;
+    let stop = Cell::new(false);
+    {
+        let mut sink = |_: &mut ExecContext, batch: Batch| {
+            if batch.columns.len() != 1 {
+                return Err(ExecError::new(
+                    ExecErrorKind::InvalidPlan,
+                    "scalar subquery must return one column",
+                ));
+            }
+            for value_item in &batch.columns[0].values {
+                rows += 1;
+                if rows > 1 {
+                    return Err(ExecError::new(
+                        ExecErrorKind::Cardinality,
+                        "scalar subquery returned more than one row",
+                    ));
+                }
+                value = value_item.clone();
+            }
+            Ok(())
+        };
+        if correlated {
+            eval_correlated_plan_into(plan, row, context, &mut sink, &stop)?;
+        } else {
+            eval_plan_into(&plan.plan, context, &mut sink, &stop)?;
+        }
     }
+    Ok(value)
+}
+
+/// IN サブクエリの値を集合にする。
+fn eval_in_subquery_set(
+    plan: &QueryPlan,
+    correlated: bool,
+    row: &[Value],
+    context: &mut ExecContext,
+) -> Result<(HashSet<ValueKey>, bool), ExecError> {
     let mut values = HashSet::new();
     let mut has_null = false;
-    for value in &batch.columns[0].values {
-        if value.is_null() {
-            has_null = true;
+    let stop = Cell::new(false);
+    {
+        let mut sink = |_: &mut ExecContext, batch: Batch| {
+            if batch.columns.len() != 1 {
+                return Err(ExecError::new(
+                    ExecErrorKind::InvalidPlan,
+                    "IN subquery must return one column",
+                ));
+            }
+            for value in &batch.columns[0].values {
+                if value.is_null() {
+                    has_null = true;
+                } else {
+                    values.insert(ValueKey(vec![value.clone()]));
+                }
+            }
+            Ok(())
+        };
+        if correlated {
+            eval_correlated_plan_into(plan, row, context, &mut sink, &stop)?;
         } else {
-            values.insert(ValueKey(vec![value.clone()]));
+            eval_plan_into(&plan.plan, context, &mut sink, &stop)?;
         }
     }
     Ok((values, has_null))
+}
+
+/// EXISTS サブクエリを評価する。
+fn eval_exists_subquery(
+    plan: &QueryPlan,
+    correlated: bool,
+    row: &[Value],
+    context: &mut ExecContext,
+) -> Result<bool, ExecError> {
+    let mut found = false;
+    let stop = Cell::new(false);
+    {
+        let mut sink = |_: &mut ExecContext, batch: Batch| {
+            if batch.num_rows > 0 {
+                found = true;
+                stop.set(true);
+            }
+            Ok(())
+        };
+        if correlated {
+            eval_correlated_plan_into(plan, row, context, &mut sink, &stop)?;
+        } else {
+            eval_plan_into(&plan.plan, context, &mut sink, &stop)?;
+        }
+    }
+    Ok(found)
 }
 
 /// 式を 1 行の値で評価する。
@@ -2259,9 +3537,13 @@ fn eval_expr(
             })
         }
         BoundExpr::Literal { value } => Ok(value.clone()),
-        BoundExpr::Cast { expr, to } => {
+        BoundExpr::Cast { expr, to, try_cast } => {
             let value = eval_expr(expr, row, context)?;
-            cast_value(value, *to)
+            if *try_cast {
+                Ok(cast_value(value, *to).unwrap_or(Value::Null))
+            } else {
+                cast_value(value, *to)
+            }
         }
         BoundExpr::Binary {
             op, left, right, ..
@@ -2297,27 +3579,7 @@ fn eval_expr(
             {
                 return Ok(value.clone());
             }
-            let batch = if correlated {
-                eval_correlated_plan(plan, row, context)?
-            } else {
-                eval_plan(&plan.plan, context)?
-            };
-            if batch.columns.len() != 1 {
-                return Err(ExecError::new(
-                    ExecErrorKind::InvalidPlan,
-                    "scalar subquery must return one column",
-                ));
-            }
-            let value = match batch.num_rows {
-                0 => Value::Null,
-                1 => batch.columns[0].values[0].clone(),
-                _ => {
-                    return Err(ExecError::new(
-                        ExecErrorKind::Cardinality,
-                        "scalar subquery returned more than one row",
-                    ));
-                }
-            };
+            let value = eval_scalar_subquery(plan, correlated, row, context)?;
             if !correlated {
                 context
                     .subqueries
@@ -2335,16 +3597,14 @@ fn eval_expr(
             let key = (span.start(), span.end());
             let correlated = plan_contains_outer_column(&plan.plan);
             if correlated {
-                let batch = eval_correlated_plan(plan, row, context)?;
-                let (values, has_null) = in_subquery_set(&batch)?;
+                let (values, has_null) = eval_in_subquery_set(plan, true, row, context)?;
                 return eval_in_set(&value, &values, has_null, *negated);
             }
             if !matches!(
                 context.subqueries.get(&key),
                 Some(CachedSubquery::InSet { .. })
             ) {
-                let batch = eval_plan(&plan.plan, context)?;
-                let (values, has_null) = in_subquery_set(&batch)?;
+                let (values, has_null) = eval_in_subquery_set(plan, false, row, context)?;
                 context
                     .subqueries
                     .insert(key, CachedSubquery::InSet { values, has_null });
@@ -2366,12 +3626,7 @@ fn eval_expr(
             {
                 return Ok(Value::Boolean(*exists));
             }
-            let batch = if correlated {
-                eval_correlated_plan(plan, row, context)?
-            } else {
-                eval_plan(&plan.plan, context)?
-            };
-            let exists = batch.num_rows > 0;
+            let exists = eval_exists_subquery(plan, correlated, row, context)?;
             if !correlated {
                 context
                     .subqueries

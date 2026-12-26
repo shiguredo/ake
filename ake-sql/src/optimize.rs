@@ -581,9 +581,10 @@ impl Optimizer {
             BoundExpr::Literal { value } => BoundExpr::Literal {
                 value: value.clone(),
             },
-            BoundExpr::Cast { expr, to } => BoundExpr::Cast {
+            BoundExpr::Cast { expr, to, try_cast } => BoundExpr::Cast {
                 expr: Box::new(self.optimize_expr(expr, remap)),
                 to: *to,
+                try_cast: *try_cast,
             },
             BoundExpr::Binary {
                 op,
@@ -1095,9 +1096,10 @@ fn map_expr_columns<F: Fn(usize) -> usize>(expr: &BoundExpr, map: &F) -> BoundEx
         BoundExpr::Literal { value } => BoundExpr::Literal {
             value: value.clone(),
         },
-        BoundExpr::Cast { expr, to } => BoundExpr::Cast {
+        BoundExpr::Cast { expr, to, try_cast } => BoundExpr::Cast {
             expr: Box::new(map_expr_columns(expr, map)),
             to: *to,
+            try_cast: *try_cast,
         },
         BoundExpr::Binary {
             op,

@@ -102,8 +102,14 @@ pub fn format_expr(expr: &Expr, schema: &TableSchema) -> String {
         }
         Expr::Parenthesized { expr, .. } => format!("({})", format_expr(expr, schema)),
         Expr::Cast {
-            expr, data_type, ..
-        } => format!("CAST({} AS {})", format_expr(expr, schema), data_type),
+            expr,
+            data_type,
+            try_cast,
+            ..
+        } => {
+            let function = if *try_cast { "TRY_CAST" } else { "CAST" };
+            format!("{function}({} AS {})", format_expr(expr, schema), data_type)
+        }
         Expr::Case {
             operand,
             branches,
@@ -401,6 +407,22 @@ mod tests {
             format_expr(&first_expr("SELECT sum(id) FROM events"), &schema),
             "sum(id)",
             "sum"
+        );
+        assert_eq!(
+            format_expr(
+                &first_expr("SELECT CAST(id AS VARCHAR) FROM events"),
+                &schema
+            ),
+            "CAST(id AS VARCHAR)",
+            "CAST"
+        );
+        assert_eq!(
+            format_expr(
+                &first_expr("SELECT TRY_CAST(id AS VARCHAR) FROM events"),
+                &schema
+            ),
+            "TRY_CAST(id AS VARCHAR)",
+            "TRY_CAST"
         );
     }
 }
