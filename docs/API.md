@@ -175,7 +175,7 @@ const store = await Store.open({
 | `openJsonTable(name, schema, options?)` | JSON のテキストを行として取り込むテーブルを開く。登録が成功してから解決する。同じ名前をスカラーカラムのテーブルとして登録済みの場合は `TableKindMismatchError` でリジェクトする。`options.partition` には時間 transform だけを指定でき、省略すると `hour` になる。保持期間がその時間 transform のウィンドウの最小幅より短い場合は `RetentionShorterThanPartitionUnitError` でリジェクトする。カタログまたは共有しているエンジンの既存の登録のスキーマと違う場合は `SchemaMismatchError` でリジェクトする |
 | `read(table, options?)` | 現在のカタログが参照する行を返す。スカラーカラムのテーブルでは、ユーザーが定義したカラムの行を返す。JSON テーブルでは、payload の JSON をそのまま返す。`options.where` にフィルタを渡すと、統計から一致する行がないと分かるファイルを読まず、残りのファイルでも行を絞り込む。JSON テーブルでは `where` を受け付けない。Deletion Vectors に記録された行は除く |
 | `readStream(table, options?)` | 現在のカタログが参照する行を、1 ファイルずつ読みながら返す非同期の反復子を返す。`options.where` は `read` と同じである。すべての行をメモリに載せない。JSON テーブルでも `read()` と同じ payload を返す。JSON テーブルでは `where` を受け付けない |
-| `query(sql, options?)` | DuckDB-Wasm 互換 SQL のほんの一部でテーブルを読み、列指向の結果を返す。`FROM` と `JOIN` にはテーブル名を指定する。SQL の Wasm を専用の Worker で読み込み、クエリのたびに取得する。詳細は [SQL リファレンス](SQL.md) を参照 |
+| `query(sql, options?)` | DuckDB-Wasm 互換 SQL のほんの一部でテーブルを読み、カラムごとに値をまとめた結果を返す。`FROM` と `JOIN` にはテーブル名を指定する。SQL の Wasm を専用の Worker で読み込み、クエリのたびに取得する。詳細は [SQL リファレンス](SQL.md) を参照 |
 | `deleteWhere(table, predicate)` | 述語に一致する行を削除し、削除した行数を返す。スカラーカラムのテーブルと、JSON テーブルの型付きカラムを対象にする。このストアの `snapshot()` を開いたまま呼ぶと、待たずに `SnapshotOpenError` でリジェクトする |
 | `alterPartition(name, partition)` | テーブルの partition spec を変更し、新しい spec の ID を返す。指定が履歴の既存の spec と同じ場合は、履歴を増やさずにその spec へ切り替える。詳細は「パーティションの変更」を参照 |
 | `onDropped` | 行を保存できずに捨てたときに呼ばれる関数を設定する |
@@ -490,7 +490,7 @@ for (const row of rows) {
 
 ### SQL で読む
 
-`query(sql, options?)` は、現在のカタログが参照するテーブルを DuckDB-Wasm 互換 SQL のほんの一部で読み、列指向の結果を返す。ブラウザで Ake にため込んだデータを解析する場合は、DuckDB-Wasm を検討すること。SQL の実行は専用の Worker で行い、SQL の Wasm はクエリのたびに読み込む。
+`query(sql, options?)` は、現在のカタログが参照するテーブルを DuckDB-Wasm 互換 SQL のほんの一部で読み、カラムごとに値をまとめた結果を返す。ブラウザで Ake にため込んだデータを解析する場合は、DuckDB-Wasm を検討すること。SQL の実行は専用の Worker で行い、SQL の Wasm はクエリのたびに読み込む。
 
 ```javascript
 const result = await store.query(`

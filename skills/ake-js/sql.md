@@ -1,6 +1,6 @@
 # Ake SQL
 
-`Store.query(sql, options?)` は、Ake のスカラーテーブルに対して DuckDB-Wasm 互換 SQL の一部を実行し、列指向の結果を返す。SQL の実行は専用の Worker で行い、SQL の Wasm はクエリのたびに読み込む。
+`Store.query(sql, options?)` は、Ake のスカラーテーブルに対して DuckDB-Wasm 互換 SQL の一部を実行し、カラムごとに値をまとめた結果を返す。SQL の実行は専用の Worker で行い、SQL の Wasm はクエリのたびに読み込む。
 
 > [!NOTE]
 > ブラウザで Ake にため込んだデータを解析する場合は、DuckDB-Wasm を検討すること。Ake SQL は、イベントログの確認や集計に必要な機能に絞っている。
@@ -85,7 +85,7 @@ console.log(result.columns.map((column) => column.name));
 - `LIMIT` と `OFFSET` はどちらの順でも書ける
 - `GROUP BY` と `ORDER BY` では、選択リストの別名と序数を使える
 - 削除ベクターの適用、統計情報によるファイルの枝刈り、必要なカラムだけの読み取り
-- 列指向の結果
+- カラムごとに値をまとめた結果
 - `AbortSignal` と、行数、メモリ、ページサイズ、ファイルサイズの上限
 
 ### 式
@@ -147,7 +147,7 @@ console.log(result.columns.map((column) => column.name));
 
 ## DuckDB-Wasm への移行
 
-DuckDB-Wasm で同じ問い合わせを実行する場合は、`FROM <テーブル名>` を `iceberg_scan('<テーブルの場所>')` に置き換える。Ake は `iceberg_scan` テーブル関数を実装しない。テーブルの場所は `store.snapshot()` のカタログレコードから取得する。DuckDB-Wasm の使い方は [SKILL.md](SKILL.md) の該当箇所を参照する。
+DuckDB-Wasm で同じ問い合わせを実行する場合は、`FROM <テーブル名>` を `iceberg_scan('<テーブルの場所>')` に置き換える。Ake は `iceberg_scan` テーブル関数を実装しない。テーブルの場所は `store.snapshot()` のカタログレコードから取得する。DuckDB-Wasm の使い方は [duckdb_wasm.md](duckdb_wasm.md) を参照する。
 
 ## 参考
 

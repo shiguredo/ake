@@ -31,6 +31,8 @@ Browser Data Lake Ake (#CC543A) は、ブラウザで動作する [Apache Iceber
 - コンパクション
   - ファイルが増えても読み取りが遅くならない
   - 削除した行があっても読み続けられる
+- SQL
+  - DuckDB-Wasm 互換 SQL のほんの一部を実行できる
 - 削除
   - データファイルを書き換えずに行を消せる
   - 削除した行は読み取りに出てこない
@@ -46,8 +48,6 @@ Browser Data Lake Ake (#CC543A) は、ブラウザで動作する [Apache Iceber
   - Zstandard で圧縮できる
   - 少ないメモリで大量に書ける
   - 暗号化に対応する
-- DuckDB-Wasm
-  - Iceberg 拡張でそのまま読める
 - JSON の取り込み
   - 形を決めずに JSON を保存できる
   - 指定したキーは型付きのカラムになる
@@ -56,14 +56,14 @@ Browser Data Lake Ake (#CC543A) は、ブラウザで動作する [Apache Iceber
   - 送信先に Amazon S3 Tables や Apache Polaris を使える
   - 初回はすべての行を、2 回目からは前回の送信以降に追加した行だけを送信する
   - ほかのクライアントが追加した行も残る
-- SQL
-  - DuckDB-Wasm 互換 SQL のほんの一部を `Store.query()` で実行できる
 - [Sans I/O](https://sans-io.readthedocs.io/index.html)
   - 好きなストレージの上で動かせる
 - [`no_std`](https://doc.rust-lang.org/reference/names/preludes.html#the-no_std-attribute) 対応
   - 小さい環境にも載せられる
 - unsafe 0
   - メモリの誤りを心配しなくてよい
+- [DuckDB-Wasm](skills/ake-js/duckdb_wasm.md)
+  - Iceberg 拡張でそのまま読める
 
 ## 動作環境
 
@@ -224,6 +224,52 @@ await store.compact();
 
 目標サイズだけを変更する例は [API リファレンス](docs/API.md#コンパクション) を参照してください。
 
+### SQL
+
+クエリを実行すると、カラムごとに値をまとめた結果を返します。SQL の実行は専用の Worker で行い、SQL の Wasm はクエリのたびに読み込みます。
+
+次の例では、「行を追加する」で作ったテーブルを集計します。
+
+```typescript
+const result = await store.query(`
+  -- 種類ごとにパケット数の合計を求める
+  WITH totals AS (
+    SELECT kind, sum(packets_received) AS total
+    FROM rtc_stats
+    GROUP BY kind
+    -- 合計が 0 より大きい種類だけを残す
+    HAVING sum(packets_received) > 0
+  )
+  SELECT
+    r.kind,
+    r.timestamp_ms,
+    r.packets_received,
+    t.total,
+    -- パケット数が 5000 を超えるかどうかで分類する
+    CASE WHEN r.packets_received > 5000 THEN 'high' ELSE 'low' END AS load_level,
+    -- 種類ごとに時系列で累積のパケット数を求める
+    sum(r.packets_received) OVER (
+      PARTITION BY r.kind
+      ORDER BY r.timestamp_ms
+      ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
+    ) AS running_total
+  FROM rtc_stats AS r
+  -- 種類ごとの合計と結合する
+  JOIN totals AS t ON r.kind = t.kind
+  -- 0 より大きいパケット数だけを対象にする
+  WHERE r.packets_received > 0
+  ORDER BY r.kind, r.timestamp_ms
+  LIMIT 10
+`);
+
+console.log(result.rowCount);
+console.log(result.columns.map((column) => column.name));
+```
+
+結果は行数とカラムの一覧を持ちます。各カラムは名前、型、値を持ち、NULL を含む場合は有効性の情報も持ちます。テーブルは、行を追加するときに作ったものを名前で指定します。JSON テーブルは対象外です。Ake SQL は、イベントログの確認や集計に必要な機能に絞っています。大規模な解析には DuckDB-Wasm を検討してください。
+
+対応している SQL と制限は [SQL リファレンス](docs/SQL.md) を参照してください。
+
 ### 暗号化
 
 ストアを開くときに 32 バイトの鍵を指定すると、Parquet のファイルを暗号化して保存します。
@@ -315,99 +361,6 @@ await store.resetPushState({
 ```
 
 詳しくは [API リファレンス](docs/API.md#リモートへの送信) を参照してください。
-
-## DuckDB-Wasm の Iceberg 拡張を利用する
-
-保存したデータは、[DuckDB-Wasm](https://duckdb.org/docs/stable/clients/wasm/overview) の [Iceberg 拡張](https://duckdb.org/docs/stable/core_extensions/iceberg/overview) で読めます。
-
-以下は暗号化していないストアの例です。暗号化した Parquet をそのまま渡す場合は、[DuckDB への鍵の登録](docs/API.md#暗号化した-parquet-を-duckdb-で読む) も必要です。
-
-<details>
-<summary>音声と映像に分けて行数を集計する例</summary>
-
-```typescript
-import { DuckDBDataProtocol } from "@duckdb/duckdb-wasm";
-
-// 初期化済みの DuckDB-Wasm に、読み取るファイルを登録する
-const snapshot = await store.snapshot();
-try {
-  const record = snapshot.records.get("rtc_stats");
-  if (record === undefined) {
-    throw new Error("catalog record is missing");
-  }
-
-  // メタデータとマニフェストはバッファとして、データファイルはファイルとして登録する
-  await database.registerFileBuffer(record.metadataPath, new Uint8Array(record.metadataBytes));
-  await database.registerFileBuffer(
-    record.manifestListPath,
-    new Uint8Array(record.manifestListBytes),
-  );
-  // manifest list が参照する manifest を、すべて登録する
-  for (const [path, bytes] of Object.entries(record.manifestBytesByPath ?? {})) {
-    await database.registerFileBuffer(path, new Uint8Array(bytes));
-  }
-
-  // カタログのデータファイルとセグメントは、相対パスで対応付ける。並び順は保証されない
-  const segments = new Map(
-    snapshot.segments
-      .filter((segment) => segment.table === "rtc_stats")
-      .map((segment) => [segment.path, segment]),
-  );
-  for (const dataFile of record.dataFiles) {
-    const segment = segments.get(dataFile.relativePath);
-    if (segment === undefined) {
-      throw new Error(`data file is missing: path=${dataFile.relativePath}`);
-    }
-    const file = await snapshot.getFile(segment);
-    await database.registerFileHandle(
-      dataFile.path,
-      file,
-      DuckDBDataProtocol.BROWSER_FILEREADER,
-      true,
-    );
-  }
-
-  // 削除ベクターがある場合は、削除 manifest と Puffin も登録する
-  if (record.deleteManifestPath !== undefined) {
-    if (record.deleteManifestBytes === undefined) {
-      throw new Error("delete manifest is missing");
-    }
-    await database.registerFileBuffer(
-      record.deleteManifestPath,
-      new Uint8Array(record.deleteManifestBytes),
-    );
-  }
-  for (const deleteFile of record.deleteFiles ?? []) {
-    const file = await snapshot.getDeleteFile(deleteFile);
-    await database.registerFileHandle(
-      deleteFile.puffinPath,
-      file,
-      DuckDBDataProtocol.BROWSER_FILEREADER,
-      true,
-    );
-  }
-
-  // version-hint.text は、指す先の metadata を登録した後に最後に登録する
-  await database.registerFileBuffer(
-    record.versionHintPath,
-    new TextEncoder().encode(record.versionHint),
-  );
-
-  const connection = await database.connect();
-  await connection.query("LOAD iceberg");
-  const result = await connection.query(
-    `SELECT kind, count(*) AS rows
-     FROM iceberg_scan('${record.tablePath}')
-     GROUP BY kind`,
-  );
-  console.log(result.toArray());
-  await connection.close();
-} finally {
-  await snapshot.close();
-}
-```
-
-</details>
 
 ## サンプル
 
