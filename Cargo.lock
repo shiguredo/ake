@@ -27,7 +27,7 @@ dependencies = [
 
 [[package]]
 name = "ake"
-version = "2026.1.0-canary.8"
+version = "2026.1.0-canary.9"
 dependencies = [
  "base64ct",
  "hashbrown",
@@ -37,7 +37,7 @@ dependencies = [
 
 [[package]]
 name = "ake-sql"
-version = "2026.1.0-canary.8"
+version = "2026.1.0-canary.9"
 dependencies = [
  "hashbrown",
 ]
@@ -53,7 +53,7 @@ dependencies = [
 
 [[package]]
 name = "ake-sql-iceberg"
-version = "2026.1.0-canary.8"
+version = "2026.1.0-canary.9"
 dependencies = [
  "ake",
  "ake-sql",
@@ -61,7 +61,7 @@ dependencies = [
 
 [[package]]
 name = "ake-sql-wasm"
-version = "2026.1.0-canary.8"
+version = "2026.1.0-canary.9"
 dependencies = [
  "ake-sql",
  "ake-sql-iceberg",
@@ -71,7 +71,7 @@ dependencies = [
 
 [[package]]
 name = "ake-wasm"
-version = "2026.1.0-canary.8"
+version = "2026.1.0-canary.9"
 dependencies = [
  "ake",
  "nojson",
