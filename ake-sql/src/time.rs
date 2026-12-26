@@ -404,12 +404,18 @@ pub(crate) fn year_week(micros: i64) -> i64 {
 /// 日時を DuckDB の `strftime` と同じ書式で文字列へ整形する。
 ///
 /// `is_timestamptz` が true の場合は `%Z` を `UTC` にし、false の場合は空にする。
-/// `%z` はどちらも `+00` になる。未対応の書式指定子や末尾の `%` はエラーにする。
+/// `%z` はどちらも `+00` になる。空の書式、未対応の書式指定子、末尾の `%` は
+/// エラーにする。
 pub(crate) fn format_strftime(
     micros: i64,
     is_timestamptz: bool,
     format: &str,
 ) -> Result<String, StrftimeError> {
+    // DuckDB 2.0.1 は空の書式を書式エラーにする。日時が NULL のときは、
+    // 呼び出し側が書式を解析せずに NULL を返す。
+    if format.is_empty() {
+        return Err(StrftimeError);
+    }
     let (days, time_of_day) = split_micros(micros);
     let (year, month, day) = civil_from_days(days);
     let hour = time_of_day / MICROS_PER_HOUR;
@@ -2502,16 +2508,11 @@ mod tests {
             "+00",
             "TIMESTAMPTZ の %z"
         );
-        // 指定子以外の文字、%%、空の書式
+        // 指定子以外の文字と %%
         assert_eq!(
             format_strftime(micros, false, "%%").expect("整形できる"),
             "%",
             "パーセント"
-        );
-        assert_eq!(
-            format_strftime(micros, false, "").expect("整形できる"),
-            "",
-            "空の書式"
         );
         assert_eq!(
             format_strftime(micros, false, "%A, %-d %B %Y - %I:%M:%S %p").expect("整形できる"),
@@ -2597,7 +2598,7 @@ mod tests {
     fn strftime_rejects_unsupported_formats() {
         let micros = parse_timestamp("2024-05-19 12:34:56").expect("解析できる");
         for format in [
-            "%Q", "abc%", "%-", "%-Q", "%-Y", "%-%", "%C", "%e", "%F", "%s", "%t",
+            "", "%Q", "abc%", "%-", "%-Q", "%-Y", "%-%", "%C", "%e", "%F", "%s", "%t",
         ] {
             assert_eq!(
                 format_strftime(micros, false, format),

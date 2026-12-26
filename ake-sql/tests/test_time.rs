@@ -1955,8 +1955,7 @@ fn strftime_formats_timestamps() {
         "2024",
     );
 
-    // 空の書式と指定子以外の文字列
-    assert_varchar("SELECT strftime(ts, '') FROM events WHERE id = 1", "");
+    // 指定子以外の文字列
     assert_varchar(
         "SELECT strftime(ts, '年 %Y-%m-%d') FROM events WHERE id = 1",
         "年 2024-01-01",
@@ -1969,6 +1968,8 @@ fn strftime_formats_timestamps() {
         "SELECT strftime(NULL, ts) FROM events WHERE id = 1",
         "SELECT strftime(ts, CAST(NULL AS VARCHAR)) FROM events WHERE id = 1",
         "SELECT strftime(CAST(NULL AS TIMESTAMP), '%Q') FROM events WHERE id = 1",
+        "SELECT strftime(CAST(NULL AS TIMESTAMP), '') FROM events WHERE id = 1",
+        "SELECT strftime(CAST(NULL AS TIMESTAMPTZ), '') FROM events WHERE id = 1",
     ] {
         assert_single(sql, Type::Varchar, Value::Null);
     }
@@ -2012,7 +2013,7 @@ fn strftime_formats_timestamps() {
         );
     }
     // 未対応の書式は、日時が NULL でないときに実行時エラーになる
-    for format in ["%Q", "abc%", "%-Y", "%-%"] {
+    for format in ["", "%Q", "abc%", "%-Y", "%-%"] {
         assert_eq!(
             run_error(&format!(
                 "SELECT strftime(ts, '{format}') FROM events WHERE id = 1"
