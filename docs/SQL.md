@@ -51,7 +51,7 @@ result.columns[2];
 - `UNION`、`UNION ALL`、`INTERSECT`、`INTERSECT ALL`、`EXCEPT`、`EXCEPT ALL`
 - `FROM` の派生テーブル、スカラーサブクエリ、`IN` / `NOT IN` / `EXISTS` / `NOT EXISTS` サブクエリ、相関サブクエリ
 - `WITH` 句による非再帰 CTE、CTE のカラム別名、先行 CTE の参照
-- ウィンドウ関数: `row_number`、`rank`、`dense_rank`、`count`、`sum`、`avg`、`min`、`max`、`lag`、`lead`、`first_value`、`last_value`
+- ウィンドウ関数: `row_number`、`rank`、`dense_rank`、`count`、`sum`、`avg` (`mean`)、`min`、`max`、`lag`、`lead`、`first_value`、`last_value`
 - `OVER` の `PARTITION BY` と `ORDER BY`
 - ウィンドウのフレーム指定 (`ROWS`、`RANGE`、`GROUPS`、`PRECEDING`、`FOLLOWING`、`UNBOUNDED`、`CURRENT ROW`)
 - `GROUP BY` や集計関数とウィンドウ関数の併用
@@ -73,14 +73,18 @@ result.columns[2];
 - 名前付きウィンドウ、ウィンドウ関数の `FILTER` と `DISTINCT`
 - `USING`、`NATURAL JOIN`、`ASOF JOIN`、`SEMI JOIN`、`ANTI JOIN`
 - 集合演算のオペランドを括弧で囲む構文、集合演算の `ORDER BY` の式
-- `COALESCE`、集計関数、ウィンドウ関数以外の関数、テーブル関数 (`iceberg_scan` を含む)
+- `COALESCE` 以外のスカラー関数 (`TRY_CAST`、`split_part`、`lower`、`upper`、`length`、`epoch_ms` など。`CAST` は除く) と、`iceberg_scan` などのテーブル関数
+- `IS TRUE` / `IS FALSE` / `IS UNKNOWN`、`IS DISTINCT FROM`、`ISNULL` / `NOTNULL`
+- 文字列の連結 (`||`)
+- 配列型 (`LIST`) と配列リテラル、`STRUCT` 型、`UNNEST`、`DATE` / `TIME` / `TIMESTAMP` / `INTERVAL` の型とリテラル
 - 書き込み (`INSERT`、`UPDATE`、`DELETE`、`CREATE`)
 - JSON テーブル、時刻型と VARIANT 型のカラム、Ake が書く形式以外の Parquet
 - 過去のスナップショットの指定。読むのは現在のスナップショットだけ
-- ストリーミング。v1 はスキャンした行をすべてメモリに載せる
+- ストリーミング。スキャンした行をすべてメモリに載せる
 - `DECIMAL` を結果型にする式
-- `FROM` のない `SELECT`、空の選択リスト、複数の文
+- `FROM` のない `SELECT`、`VALUES`、`TABLE`、空の選択リスト、複数の文
 - 集計関数の中の `ORDER BY`、`WITHIN GROUP`
+- その他の DuckDB 構文 (`DISTINCT ON`、`QUALIFY`、`GROUP BY ALL`、`ORDER BY ALL`、`LIMIT BY`、`PIVOT` / `UNPIVOT` など)
 
 ## テーブルの指定
 
@@ -107,7 +111,7 @@ FROM events AS a
 JOIN events AS b ON a.id = b.id
 ```
 
-JOIN では、各テーブルに必要なカラムだけを読み、`WHERE` の片側だけを参照する条件をファイルの枝刈りに使う。`INNER JOIN` と `CROSS JOIN` では、片側だけを参照する `WHERE` の条件を結合の入力へ押し下げる。`LEFT JOIN`、`RIGHT JOIN`、`FULL JOIN` では、`WHERE` の条件はファイルの枝刈りにだけ使い、行のフィルタは結合の上に残す。v1 は結合の両側と結果をメモリに載せる。
+JOIN では、各テーブルに必要なカラムだけを読み、`WHERE` の片側だけを参照する条件をファイルの枝刈りに使う。`INNER JOIN` と `CROSS JOIN` では、片側だけを参照する `WHERE` の条件を結合の入力へ押し下げる。`LEFT JOIN`、`RIGHT JOIN`、`FULL JOIN` では、`WHERE` の条件はファイルの枝刈りにだけ使い、行のフィルタは結合の上に残す。結合の両側と結果をメモリに載せる。
 
 ## 集合演算
 
@@ -144,6 +148,8 @@ ORDER BY t.id
 
 ## 式
 
+比較 (`=`、`<>`、`<`、`<=`、`>`、`>=`)、論理 (`AND`、`OR`、`NOT`)、算術 (`+`、`-`、`*`、`/`、`//`、`%`)、`IS NULL` / `IS NOT NULL`、`IN` / `NOT IN`、`BETWEEN` / `NOT BETWEEN` を扱う。`/` は浮動小数点の除算、`//` は整数の除算、`%` は剰余である。比較と論理演算は SQL の三値論理に従う。`IN` / `NOT IN` は値のリストとサブクエリを受け付ける。`BETWEEN` は両端を含む。`||` による文字列の連結は未対応である。
+
 `CASE` は検索 CASE と単純 CASE を扱う。`WHEN` は上から順に評価し、最初に真になった `THEN` の値を返す。`ELSE` を省略した場合は NULL を返す。単純 CASE は対象と `WHEN` の値を `=` で比べる。結果の型は、すべての `THEN` と `ELSE` の共通型に揃える。
 
 ```sql
@@ -158,13 +164,15 @@ ORDER BY id
 
 `COALESCE` は引数を先頭から評価し、最初の NULL でない値を返す。すべて NULL の場合は NULL を返す。結果の型は引数の共通型に揃える。
 
-`CAST` は Ake の型の間で明示的に変換する。変換先には `BOOLEAN`、`INTEGER` (`INT`)、`BIGINT`、`HUGEINT`、`FLOAT`、`DOUBLE`、`VARCHAR` とその別名を指定できる。`TINYINT`、`SMALLINT`、`DECIMAL` と、長さを指定する型は未対応である。整数と真偽値から文字列、文字列から数値と真偽値、整数の拡大と縮小、真偽値と整数の相互変換、真偽値から浮動小数点、浮動小数点と整数の相互変換、DECIMAL から整数と浮動小数点への変換を扱う。浮動小数点から整数への変換は偶数への丸め (half-to-even) で、DECIMAL から整数への変換は 0 から遠い方へ丸める。変換できない文字列や範囲を超える値は実行時エラーになる。浮動小数点と DECIMAL から文字列への変換、バイト列の変換は未対応である。
+`CAST` は Ake の型の間で明示的に変換する。変換先には `BOOLEAN`、`INTEGER` (`INT`)、`BIGINT`、`HUGEINT`、`FLOAT`、`DOUBLE`、`VARCHAR` とその別名を指定できる。`TINYINT`、`SMALLINT`、`DECIMAL` と、長さを指定する型は未対応である。整数と真偽値から文字列、文字列から数値と真偽値、整数の拡大と縮小、真偽値と整数の相互変換、真偽値から浮動小数点、浮動小数点と整数の相互変換、DECIMAL から整数と浮動小数点への変換を扱う。浮動小数点から整数への変換は偶数への丸め (half-to-even) で、DECIMAL から整数への変換は 0 から遠い方へ丸める。変換できない文字列や範囲を超える値は実行時エラーになる。浮動小数点と DECIMAL から文字列への変換、バイト列の変換は未対応である。`TRY_CAST` は未対応である。
 
 `LIKE` と `ILIKE` は `%` (任意の長さの文字列) と `_` (任意の 1 文字) を使ったパターン一致を扱う。`LIKE` は大文字小文字を区別し、`ILIKE` は区別しない。`NOT LIKE` と `NOT ILIKE` も扱う。`ESCAPE`、`GLOB`、`SIMILAR TO`、`REGEXP`、`RLIKE` は未対応である。左右の値は文字列でなければならない。パターンが NULL の場合は NULL を返す。
 
 ## 集計
 
 集計関数には `DISTINCT` と `FILTER (WHERE ...)` を付けられる。`DISTINCT` は重複する値を 1 つにまとめてから集計する。NULL は重複の判定に含めず、`count` は数えない。`FILTER` は条件を満たす行だけを集計する。条件は真偽値でなければならず、`FILTER` の中に集計は書けない。
+
+`count(*)` は行数を数え、`count(expr)` は NULL でない値を数える。`count` は `BIGINT` を返す。`sum` は整数と真偽値なら `HUGEINT`、浮動小数点なら `DOUBLE` を返す。`avg` (`mean`) は `DOUBLE` を返す。`min` と `max` は引数と同じ型を返す。`sum` は文字列、バイト列、`DECIMAL` を、`avg` は真偽値、文字列、バイト列を、`min` と `max` は `DECIMAL` を受け付けない。`DECIMAL` を返す集計は未対応である。
 
 ```sql
 SELECT kind,
@@ -197,7 +205,7 @@ SELECT x FROM recent ORDER BY x
 
 ## ウィンドウ関数
 
-`row_number`、`rank`、`dense_rank`、`count`、`sum`、`avg`、`min`、`max`、`lag`、`lead`、`first_value`、`last_value` を `OVER` で使える。`OVER` には `PARTITION BY` と `ORDER BY` を指定できる。
+`row_number`、`rank`、`dense_rank`、`count`、`sum`、`avg` (`mean`)、`min`、`max`、`lag`、`lead`、`first_value`、`last_value` を `OVER` で使える。`OVER` には `PARTITION BY` と `ORDER BY` を指定できる。
 
 ```sql
 SELECT id, sum(value) OVER (PARTITION BY kind ORDER BY id) AS running
@@ -258,7 +266,7 @@ ORDER BY kind
 
 ## 注意
 
-- v1 はスキャンした行と、JOIN、集合演算、サブクエリ、CTE、集計、ウィンドウ関数の中間結果をメモリに載せる
+- スキャンした行と、JOIN、集合演算、サブクエリ、CTE、集計、ウィンドウ関数の中間結果をメモリに載せる
 - `LIMIT` は、並び替えや集計、フィルタ、重複の除去がない経路ではスキャンへ押し下げる。これらの節がある場合は、`LIMIT` が小さくても対象のファイルを読み切る
 - 相関サブクエリは外側の行ごとに実行する。外側の行数が多いと遅くなる
 - SQL の入力は 1 MiB 以下、トークンは 100,000 個以下、式の入れ子は 128 段以下、単項演算子は 64 個以下
