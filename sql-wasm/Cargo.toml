@@ -1,0 +1,23 @@
+[package]
+name = "ake-sql-wasm"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "WebAssembly Bindings for ake-sql"
+repository.workspace = true
+license.workspace = true
+publish = false
+
+[lib]
+# JavaScript から読み込む .wasm を出力する
+crate-type = ["cdylib"]
+
+[dependencies]
+# SQL エンジン
+ake-sql.workspace = true
+# Iceberg のスキャン層
+ake-sql-iceberg.workspace = true
+# スナップショットの入力をまとめて受け取るための境界の JSON を読む
+nojson = { version = "0.3", default-features = false }
+# JavaScript との境界のコードと TypeScript の型定義の生成
+wasm-bindgen = "0.2"

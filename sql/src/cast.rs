@@ -1,0 +1,835 @@
+//! 型の変換と演算子の結果型。
+
+use core::fmt;
+
+use crate::decimal::Decimal;
+use crate::operator::{BinaryOp, UnaryOp};
+use crate::types::Type;
+
+/// 型の検査で発生するエラー。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TypeError {
+    /// 共通の型がない。
+    NoCommonType {
+        /// 左の型。
+        left: Type,
+        /// 右の型。
+        right: Type,
+    },
+    /// 数値型が必要なところに数値型でない型がある。
+    NotNumeric {
+        /// 問題の型。
+        ty: Type,
+    },
+    /// 真偽値型が必要なところに真偽値型でない型がある。
+    NotBoolean {
+        /// 問題の型。
+        ty: Type,
+    },
+    /// 結果型が未対応。
+    UnsupportedResultType {
+        /// 未対応の結果型。
+        ty: Type,
+    },
+    /// 集計の引数型が未対応。
+    UnsupportedAggregateArgument {
+        /// 集計関数の名前。
+        function: &'static str,
+        /// 引数の型。
+        ty: Type,
+    },
+    /// 暗黙変換が未対応。
+    UnsupportedCast {
+        /// 変換元の型。
+        from: Type,
+        /// 変換先の型。
+        to: Type,
+    },
+}
+
+impl fmt::Display for TypeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NoCommonType { left, right } => {
+                write!(f, "no common type: left={left}, right={right}")
+            }
+            Self::NotNumeric { ty } => write!(f, "not a numeric type: ty={ty}"),
+            Self::NotBoolean { ty } => write!(f, "not a boolean type: ty={ty}"),
+            Self::UnsupportedResultType { ty } => {
+                write!(f, "unsupported result type: ty={ty}")
+            }
+            Self::UnsupportedAggregateArgument { function, ty } => {
+                write!(
+                    f,
+                    "unsupported aggregate argument: function={function}, ty={ty}"
+                )
+            }
+            Self::UnsupportedCast { from, to } => {
+                write!(f, "unsupported implicit cast: from={from}, to={to}")
+            }
+        }
+    }
+}
+
+impl core::error::Error for TypeError {}
+
+/// 暗黙変換できるかどうかを返す。
+///
+/// v1 で扱う組み合わせだけを許可する。DuckDB が暗黙に変換する組み合わせでも、
+/// ここにないものは未対応として拒否する。
+pub fn implicit_cast(from: Type, to: Type) -> bool {
+    if from == to {
+        return true;
+    }
+    if from == Type::Null {
+        return true;
+    }
+    match (from, to) {
+        (
+            Type::Int32,
+            Type::Int64 | Type::Int128 | Type::Float32 | Type::Float64 | Type::Decimal { .. },
+        ) => true,
+        (Type::Int64, Type::Int128 | Type::Float32 | Type::Float64 | Type::Decimal { .. }) => true,
+        (Type::Int128, Type::Float32 | Type::Float64 | Type::Decimal { .. }) => true,
+        (Type::Float32, Type::Float64) => true,
+        (
+            Type::Decimal {
+                precision: from_precision,
+                scale: from_scale,
+            },
+            Type::Decimal {
+                precision: to_precision,
+                scale: to_scale,
+            },
+        ) => {
+            // スケールを広げても桁数に収まる場合だけ変換できる
+            to_scale >= from_scale && to_precision >= from_precision + (to_scale - from_scale)
+        }
+        (Type::Decimal { .. }, Type::Float32 | Type::Float64) => true,
+        _ => false,
+    }
+}
+
+/// 2 つの型に共通の型があれば返す。
+///
+/// 比較、IN、BETWEEN で使う。数値どうしは DuckDB の暗黙変換の費用が低い型を
+/// 共通型にする。DECIMAL を含む場合は桁数とスケールを計算し、38 桁に収まらない
+/// 場合は共通型なしとする。
+pub fn common_type(left: Type, right: Type) -> Option<Type> {
+    if left == right {
+        return Some(left);
+    }
+    if left == Type::Null {
+        return Some(right);
+    }
+    if right == Type::Null {
+        return Some(left);
+    }
+    if left.is_numeric() && right.is_numeric() {
+        if left.is_decimal() || right.is_decimal() {
+            return common_decimal_type(left, right);
+        }
+        return common_numeric_type(left, right);
+    }
+    None
+}
+
+/// 二項演算の結果型を返す。
+pub fn binary_result_type(op: BinaryOp, left: Type, right: Type) -> Result<Type, TypeError> {
+    match op {
+        BinaryOp::Eq
+        | BinaryOp::NotEq
+        | BinaryOp::Lt
+        | BinaryOp::Lte
+        | BinaryOp::Gt
+        | BinaryOp::Gte => {
+            common_type(left, right).ok_or(TypeError::NoCommonType { left, right })?;
+            Ok(Type::Boolean)
+        }
+        BinaryOp::And | BinaryOp::Or => {
+            for ty in [left, right] {
+                if !matches!(ty, Type::Boolean | Type::Null) {
+                    return Err(TypeError::NotBoolean { ty });
+                }
+            }
+            Ok(Type::Boolean)
+        }
+        BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Mod => {
+            arithmetic_result_type(left, right)
+        }
+        BinaryOp::Div => division_result_type(left, right),
+        BinaryOp::IntDiv => integer_division_result_type(left, right),
+    }
+}
+
+/// 単項演算の結果型を返す。
+pub fn unary_result_type(op: UnaryOp, operand: Type) -> Result<Type, TypeError> {
+    match op {
+        UnaryOp::Not => {
+            if matches!(operand, Type::Boolean | Type::Null) {
+                Ok(Type::Boolean)
+            } else {
+                Err(TypeError::NotBoolean { ty: operand })
+            }
+        }
+        UnaryOp::Neg | UnaryOp::Plus => {
+            if operand.is_numeric() || operand == Type::Null {
+                Ok(operand)
+            } else {
+                Err(TypeError::NotNumeric { ty: operand })
+            }
+        }
+    }
+}
+
+/// 加算、減算、乗算、剰余の結果型を返す。
+fn arithmetic_result_type(left: Type, right: Type) -> Result<Type, TypeError> {
+    if left == Type::Null && right == Type::Null {
+        return Ok(Type::Null);
+    }
+    if left == Type::Null {
+        return arithmetic_operand_type(right);
+    }
+    if right == Type::Null {
+        return arithmetic_operand_type(left);
+    }
+    let common = common_type(left, right).ok_or(TypeError::NoCommonType { left, right })?;
+    if !common.is_numeric() {
+        return Err(TypeError::NotNumeric { ty: common });
+    }
+    if common.is_decimal() {
+        return Err(TypeError::UnsupportedResultType { ty: common });
+    }
+    Ok(common)
+}
+
+/// NULL と組み合わせたときの算術の型を返す。
+fn arithmetic_operand_type(ty: Type) -> Result<Type, TypeError> {
+    if !ty.is_numeric() {
+        return Err(TypeError::NotNumeric { ty });
+    }
+    if ty.is_decimal() {
+        return Err(TypeError::UnsupportedResultType { ty });
+    }
+    Ok(ty)
+}
+
+/// 浮動小数点の除算の結果型を返す。
+fn division_result_type(left: Type, right: Type) -> Result<Type, TypeError> {
+    if left == Type::Null && right == Type::Null {
+        return Ok(Type::Float64);
+    }
+    if left == Type::Null {
+        return division_result_type(right, right);
+    }
+    if right == Type::Null {
+        return division_result_type(left, left);
+    }
+    if !left.is_numeric() {
+        return Err(TypeError::NotNumeric { ty: left });
+    }
+    if !right.is_numeric() {
+        return Err(TypeError::NotNumeric { ty: right });
+    }
+    if left == Type::Float32 && right == Type::Float32 {
+        Ok(Type::Float32)
+    } else {
+        Ok(Type::Float64)
+    }
+}
+
+/// 整数の除算の結果型を返す。
+fn integer_division_result_type(left: Type, right: Type) -> Result<Type, TypeError> {
+    if left == Type::Null && right == Type::Null {
+        return Ok(Type::Null);
+    }
+    // NULL は相手の型に合わせる
+    let (left, right) = match (left, right) {
+        (Type::Null, other) => (other, other),
+        (other, Type::Null) => (other, other),
+        (left, right) => (left, right),
+    };
+    if left.is_integer() && right.is_integer() {
+        return common_type(left, right).ok_or(TypeError::NoCommonType { left, right });
+    }
+    division_result_type(left, right)
+}
+
+/// DECIMAL を含む共通型を返す。
+fn common_decimal_type(left: Type, right: Type) -> Option<Type> {
+    match (left, right) {
+        (
+            Type::Decimal {
+                precision: left_precision,
+                scale: left_scale,
+            },
+            Type::Decimal {
+                precision: right_precision,
+                scale: right_scale,
+            },
+        ) => {
+            let scale = left_scale.max(right_scale);
+            let integer_digits = left_precision
+                .saturating_sub(left_scale)
+                .max(right_precision.saturating_sub(right_scale));
+            let precision = u16::from(integer_digits) + u16::from(scale);
+            if precision > u16::from(Decimal::MAX_PRECISION) {
+                return None;
+            }
+            Some(Type::Decimal {
+                precision: precision as u8,
+                scale,
+            })
+        }
+        (Type::Decimal { precision, scale }, Type::Int32 | Type::Int64)
+        | (Type::Int32 | Type::Int64, Type::Decimal { precision, scale }) => {
+            let integer_digits = match left {
+                Type::Int32 | Type::Int64 => integer_digits_of(left),
+                _ => integer_digits_of(right),
+            };
+            decimal_with_integer(precision, scale, integer_digits)
+        }
+        (Type::Decimal { .. }, Type::Int128) | (Type::Int128, Type::Decimal { .. }) => {
+            // HUGEINT は 39 桁で DECIMAL の最大 38 桁に収まらない
+            None
+        }
+        (Type::Decimal { .. }, Type::Float32 | Type::Float64)
+        | (Type::Float32 | Type::Float64, Type::Decimal { .. }) => Some(Type::Float64),
+        _ => None,
+    }
+}
+
+/// 整数型の最大桁数を返す。
+fn integer_digits_of(ty: Type) -> u16 {
+    match ty {
+        Type::Int32 => 10,
+        Type::Int64 => 19,
+        _ => 0,
+    }
+}
+
+/// DECIMAL と整数の共通型を返す。
+fn decimal_with_integer(precision: u8, scale: u8, integer_digits: u16) -> Option<Type> {
+    let required = integer_digits + u16::from(scale);
+    let precision = u16::from(precision).max(required);
+    if precision > u16::from(Decimal::MAX_PRECISION) {
+        return None;
+    }
+    Some(Type::Decimal {
+        precision: precision as u8,
+        scale,
+    })
+}
+
+/// DECIMAL を含まない数値の共通型を返す。
+fn common_numeric_type(left: Type, right: Type) -> Option<Type> {
+    let mut best: Option<(u8, Type)> = None;
+    for candidate in [
+        Type::Int32,
+        Type::Int64,
+        Type::Int128,
+        Type::Float32,
+        Type::Float64,
+    ] {
+        let (Some(left_cost), Some(right_cost)) = (
+            implicit_cast_cost(left, candidate),
+            implicit_cast_cost(right, candidate),
+        ) else {
+            continue;
+        };
+        let cost = left_cost.max(right_cost);
+        match best {
+            Some((best_cost, _)) if best_cost <= cost => {}
+            _ => best = Some((cost, candidate)),
+        }
+    }
+    best.map(|(_, ty)| ty)
+}
+
+/// 数値型どうしの暗黙変換の費用を返す。
+///
+/// DuckDB の暗黙変換の費用を写す。変換できない場合は `None` を返す。
+fn implicit_cast_cost(from: Type, to: Type) -> Option<u8> {
+    if from == to {
+        return Some(0);
+    }
+    match (from, to) {
+        (Type::Int32, Type::Int64) => Some(101),
+        (Type::Int32, Type::Int128) => Some(103),
+        (Type::Int32, Type::Float32) => Some(110),
+        (Type::Int32, Type::Float64) => Some(104),
+        (Type::Int64, Type::Int128) => Some(103),
+        (Type::Int64, Type::Float32) => Some(110),
+        (Type::Int64, Type::Float64) => Some(104),
+        (Type::Int128, Type::Float32) => Some(110),
+        (Type::Int128, Type::Float64) => Some(104),
+        (Type::Float32, Type::Float64) => Some(104),
+        (Type::Null, _) => Some(0),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{TypeError, binary_result_type, common_type, implicit_cast, unary_result_type};
+    use crate::operator::{BinaryOp, UnaryOp};
+    use crate::types::Type;
+
+    fn decimal(precision: u8, scale: u8) -> Type {
+        Type::Decimal { precision, scale }
+    }
+
+    #[test]
+    fn implicit_cast_allows_numeric_widening_and_float_promotion() {
+        // 数値の拡大と浮動小数点への昇格を許可する
+        for to in [
+            Type::Int64,
+            Type::Int128,
+            Type::Float32,
+            Type::Float64,
+            decimal(18, 3),
+        ] {
+            assert!(
+                implicit_cast(Type::Int32, to),
+                "INTEGER から変換できる: {to}"
+            );
+        }
+        for to in [Type::Int128, Type::Float32, Type::Float64, decimal(18, 3)] {
+            assert!(
+                implicit_cast(Type::Int64, to),
+                "BIGINT から変換できる: {to}"
+            );
+        }
+        for to in [Type::Float32, Type::Float64, decimal(18, 3)] {
+            assert!(
+                implicit_cast(Type::Int128, to),
+                "HUGEINT から変換できる: {to}"
+            );
+        }
+        assert!(
+            implicit_cast(Type::Float32, Type::Float64),
+            "FLOAT は DOUBLE へ変換できる"
+        );
+        assert!(
+            implicit_cast(decimal(2, 1), Type::Float32),
+            "DECIMAL は FLOAT へ変換できる"
+        );
+        assert!(
+            implicit_cast(decimal(2, 1), Type::Float64),
+            "DECIMAL は DOUBLE へ変換できる"
+        );
+        assert!(
+            implicit_cast(decimal(2, 1), decimal(3, 2)),
+            "DECIMAL を広げられる"
+        );
+        assert!(
+            implicit_cast(Type::Null, Type::Int32),
+            "NULL は任意の型へ変換できる"
+        );
+    }
+
+    #[test]
+    fn implicit_cast_rejects_narrowing_and_cross_family_casts() {
+        // 縮小と型の種類をまたぐ変換を拒否する
+        assert!(
+            !implicit_cast(Type::Int64, Type::Int32),
+            "BIGINT を INTEGER へ縮小できない"
+        );
+        assert!(
+            !implicit_cast(Type::Float64, Type::Float32),
+            "DOUBLE を FLOAT へ縮小できない"
+        );
+        assert!(
+            !implicit_cast(Type::Float64, Type::Int64),
+            "DOUBLE を BIGINT へ変換できない"
+        );
+        assert!(
+            !implicit_cast(decimal(2, 1), Type::Int32),
+            "DECIMAL を INTEGER へ変換できない"
+        );
+        assert!(
+            !implicit_cast(Type::Varchar, Type::Int32),
+            "文字列を INTEGER へ変換できない"
+        );
+        assert!(
+            !implicit_cast(Type::Boolean, Type::Int32),
+            "真偽値を INTEGER へ変換できない"
+        );
+        assert!(
+            !implicit_cast(Type::Int32, Type::Varchar),
+            "INTEGER を文字列へ変換できない"
+        );
+        assert!(
+            !implicit_cast(Type::Int32, Type::Boolean),
+            "INTEGER を真偽値へ変換できない"
+        );
+        assert!(
+            !implicit_cast(Type::Binary, Type::Varchar),
+            "バイト列を文字列へ変換できない"
+        );
+        assert!(
+            !implicit_cast(Type::Int32, Type::Null),
+            "非 NULL を NULL へ変換できない"
+        );
+    }
+
+    #[test]
+    fn common_type_prefers_integer_widening() {
+        // 整数どうしは広い型を共通型にする
+        assert_eq!(
+            common_type(Type::Int32, Type::Int64),
+            Some(Type::Int64),
+            "INTEGER と BIGINT の共通型は BIGINT"
+        );
+        assert_eq!(
+            common_type(Type::Int32, Type::Int128),
+            Some(Type::Int128),
+            "INTEGER と HUGEINT の共通型は HUGEINT"
+        );
+        assert_eq!(
+            common_type(Type::Int64, Type::Int128),
+            Some(Type::Int128),
+            "BIGINT と HUGEINT の共通型は HUGEINT"
+        );
+    }
+
+    #[test]
+    fn common_type_promotes_integer_and_float_to_double() {
+        // 整数と FLOAT の共通型は DOUBLE になる
+        for integer in [Type::Int32, Type::Int64, Type::Int128] {
+            assert_eq!(
+                common_type(integer, Type::Float32),
+                Some(Type::Float64),
+                "整数と FLOAT の共通型は DOUBLE: {integer}"
+            );
+        }
+        assert_eq!(
+            common_type(Type::Float32, Type::Float64),
+            Some(Type::Float64),
+            "FLOAT と DOUBLE の共通型は DOUBLE"
+        );
+        assert_eq!(
+            common_type(Type::Int32, Type::Float64),
+            Some(Type::Float64),
+            "INTEGER と DOUBLE の共通型は DOUBLE"
+        );
+    }
+
+    #[test]
+    fn common_type_handles_decimal() {
+        // DECIMAL を含む共通型を桁数とスケールから決める
+        assert_eq!(
+            common_type(decimal(2, 1), Type::Int32),
+            Some(decimal(11, 1)),
+            "DECIMAL(2, 1) と INTEGER の共通型"
+        );
+        assert_eq!(
+            common_type(decimal(2, 1), Type::Int64),
+            Some(decimal(20, 1)),
+            "DECIMAL(2, 1) と BIGINT の共通型"
+        );
+        assert_eq!(
+            common_type(decimal(2, 1), Type::Float32),
+            Some(Type::Float64),
+            "DECIMAL と FLOAT の共通型は DOUBLE"
+        );
+        assert_eq!(
+            common_type(decimal(2, 1), decimal(3, 2)),
+            Some(decimal(3, 2)),
+            "DECIMAL どうしの共通型"
+        );
+        assert_eq!(
+            common_type(decimal(30, 20), Type::Int64),
+            None,
+            "38 桁を超える共通型は作らない"
+        );
+        assert_eq!(
+            common_type(decimal(30, 20), Type::Int128),
+            None,
+            "HUGEINT と DECIMAL の共通型は作らない"
+        );
+    }
+
+    #[test]
+    fn common_type_rejects_incompatible_families() {
+        // 型の種類が違う組み合わせは共通型がない
+        assert_eq!(
+            common_type(Type::Varchar, Type::Int32),
+            None,
+            "文字列と INTEGER の共通型はない"
+        );
+        assert_eq!(
+            common_type(Type::Boolean, Type::Int32),
+            None,
+            "真偽値と INTEGER の共通型はない"
+        );
+        assert_eq!(
+            common_type(Type::Binary, Type::Varchar),
+            None,
+            "バイト列と文字列の共通型はない"
+        );
+    }
+
+    #[test]
+    fn common_type_handles_null_and_same_types() {
+        // NULL と同型の扱い
+        assert_eq!(
+            common_type(Type::Null, Type::Int32),
+            Some(Type::Int32),
+            "NULL と INTEGER"
+        );
+        assert_eq!(
+            common_type(Type::Int32, Type::Null),
+            Some(Type::Int32),
+            "INTEGER と NULL"
+        );
+        assert_eq!(
+            common_type(Type::Null, Type::Null),
+            Some(Type::Null),
+            "NULL と NULL"
+        );
+        assert_eq!(
+            common_type(Type::Varchar, Type::Varchar),
+            Some(Type::Varchar),
+            "文字列どうし"
+        );
+        assert_eq!(
+            common_type(Type::Boolean, Type::Boolean),
+            Some(Type::Boolean),
+            "真偽値どうし"
+        );
+    }
+
+    #[test]
+    fn comparison_returns_boolean() {
+        // 比較の結果は BOOLEAN になる
+        assert_eq!(
+            binary_result_type(BinaryOp::Eq, Type::Int32, Type::Int64),
+            Ok(Type::Boolean),
+            "INTEGER と BIGINT の比較"
+        );
+        assert_eq!(
+            binary_result_type(BinaryOp::Lt, decimal(2, 1), Type::Int32),
+            Ok(Type::Boolean),
+            "DECIMAL と INTEGER の比較"
+        );
+        assert_eq!(
+            binary_result_type(BinaryOp::Gt, Type::Varchar, Type::Varchar),
+            Ok(Type::Boolean),
+            "文字列の比較"
+        );
+        assert_eq!(
+            binary_result_type(BinaryOp::Eq, Type::Null, Type::Null),
+            Ok(Type::Boolean),
+            "NULL と NULL の比較"
+        );
+        assert_eq!(
+            binary_result_type(BinaryOp::Eq, Type::Boolean, Type::Int32),
+            Err(TypeError::NoCommonType {
+                left: Type::Boolean,
+                right: Type::Int32,
+            }),
+            "真偽値と INTEGER は比較できない"
+        );
+    }
+
+    #[test]
+    fn logical_operators_require_boolean() {
+        // 論理演算子は真偽値と NULL だけを受け付ける
+        assert_eq!(
+            binary_result_type(BinaryOp::And, Type::Boolean, Type::Boolean),
+            Ok(Type::Boolean),
+            "真偽値どうしの論理積"
+        );
+        assert_eq!(
+            binary_result_type(BinaryOp::Or, Type::Boolean, Type::Null),
+            Ok(Type::Boolean),
+            "真偽値と NULL の論理和"
+        );
+        assert_eq!(
+            binary_result_type(BinaryOp::And, Type::Boolean, Type::Int32),
+            Err(TypeError::NotBoolean { ty: Type::Int32 }),
+            "INTEGER は論理演算に使えない"
+        );
+    }
+
+    #[test]
+    fn arithmetic_promotes_types() {
+        // 算術の型昇格
+        assert_eq!(
+            binary_result_type(BinaryOp::Add, Type::Int32, Type::Int32),
+            Ok(Type::Int32),
+            "INTEGER と INTEGER の加算"
+        );
+        assert_eq!(
+            binary_result_type(BinaryOp::Add, Type::Int32, Type::Int64),
+            Ok(Type::Int64),
+            "INTEGER と BIGINT の加算"
+        );
+        assert_eq!(
+            binary_result_type(BinaryOp::Add, Type::Int32, Type::Float32),
+            Ok(Type::Float64),
+            "INTEGER と FLOAT の加算"
+        );
+        assert_eq!(
+            binary_result_type(BinaryOp::Add, Type::Float32, Type::Float32),
+            Ok(Type::Float32),
+            "FLOAT と FLOAT の加算"
+        );
+        assert_eq!(
+            binary_result_type(BinaryOp::Add, Type::Int32, Type::Null),
+            Ok(Type::Int32),
+            "INTEGER と NULL の加算"
+        );
+        assert_eq!(
+            binary_result_type(BinaryOp::Add, Type::Null, Type::Null),
+            Ok(Type::Null),
+            "NULL と NULL の加算"
+        );
+        assert_eq!(
+            binary_result_type(BinaryOp::Add, Type::Int32, decimal(2, 1)),
+            Err(TypeError::UnsupportedResultType { ty: decimal(11, 1) }),
+            "DECIMAL を返す加算は拒否する"
+        );
+    }
+
+    #[test]
+    fn division_returns_floating_point() {
+        // 除算の結果型
+        assert_eq!(
+            binary_result_type(BinaryOp::Div, Type::Int32, Type::Int32),
+            Ok(Type::Float64),
+            "INTEGER と INTEGER の除算は DOUBLE"
+        );
+        assert_eq!(
+            binary_result_type(BinaryOp::Div, Type::Float32, Type::Float32),
+            Ok(Type::Float32),
+            "FLOAT と FLOAT の除算は FLOAT"
+        );
+        assert_eq!(
+            binary_result_type(BinaryOp::Div, Type::Float32, Type::Int32),
+            Ok(Type::Float64),
+            "FLOAT と INTEGER の除算は DOUBLE"
+        );
+        assert_eq!(
+            binary_result_type(BinaryOp::Div, decimal(2, 1), Type::Int32),
+            Ok(Type::Float64),
+            "DECIMAL と INTEGER の除算は DOUBLE"
+        );
+        assert_eq!(
+            binary_result_type(BinaryOp::Div, Type::Int32, Type::Null),
+            Ok(Type::Float64),
+            "INTEGER と NULL の除算は DOUBLE"
+        );
+        assert_eq!(
+            binary_result_type(BinaryOp::Div, Type::Null, Type::Float32),
+            Ok(Type::Float32),
+            "NULL と FLOAT の除算は FLOAT"
+        );
+        assert_eq!(
+            binary_result_type(BinaryOp::Div, Type::Null, Type::Null),
+            Ok(Type::Float64),
+            "NULL と NULL の除算は DOUBLE"
+        );
+    }
+
+    #[test]
+    fn integer_division_keeps_integer_type() {
+        // 整数除算の結果型
+        assert_eq!(
+            binary_result_type(BinaryOp::IntDiv, Type::Int32, Type::Int32),
+            Ok(Type::Int32),
+            "INTEGER と INTEGER の整数除算は INTEGER"
+        );
+        assert_eq!(
+            binary_result_type(BinaryOp::IntDiv, Type::Int32, Type::Int64),
+            Ok(Type::Int64),
+            "INTEGER と BIGINT の整数除算は BIGINT"
+        );
+        assert_eq!(
+            binary_result_type(BinaryOp::IntDiv, Type::Float32, Type::Float32),
+            Ok(Type::Float32),
+            "FLOAT と FLOAT の整数除算は FLOAT"
+        );
+        assert_eq!(
+            binary_result_type(BinaryOp::IntDiv, Type::Int32, Type::Float32),
+            Ok(Type::Float64),
+            "INTEGER と FLOAT の整数除算は DOUBLE"
+        );
+        assert_eq!(
+            binary_result_type(BinaryOp::IntDiv, Type::Int32, Type::Null),
+            Ok(Type::Int32),
+            "INTEGER と NULL の整数除算は INTEGER"
+        );
+        assert_eq!(
+            binary_result_type(BinaryOp::IntDiv, Type::Null, Type::Null),
+            Ok(Type::Null),
+            "NULL と NULL の整数除算は NULL"
+        );
+    }
+
+    #[test]
+    fn modulo_follows_arithmetic_and_rejects_decimal() {
+        // 剰余の型
+        assert_eq!(
+            binary_result_type(BinaryOp::Mod, Type::Int32, Type::Int32),
+            Ok(Type::Int32),
+            "INTEGER と INTEGER の剰余"
+        );
+        assert_eq!(
+            binary_result_type(BinaryOp::Mod, Type::Int32, Type::Float32),
+            Ok(Type::Float64),
+            "INTEGER と FLOAT の剰余"
+        );
+        assert_eq!(
+            binary_result_type(BinaryOp::Mod, Type::Int32, decimal(2, 1)),
+            Err(TypeError::UnsupportedResultType { ty: decimal(11, 1) }),
+            "DECIMAL を返す剰余は拒否する"
+        );
+    }
+
+    #[test]
+    fn unary_operators() {
+        // 単項演算の型
+        assert_eq!(
+            unary_result_type(UnaryOp::Not, Type::Boolean),
+            Ok(Type::Boolean),
+            "真偽値の否定"
+        );
+        assert_eq!(
+            unary_result_type(UnaryOp::Not, Type::Null),
+            Ok(Type::Boolean),
+            "NULL の否定"
+        );
+        assert_eq!(
+            unary_result_type(UnaryOp::Not, Type::Int32),
+            Err(TypeError::NotBoolean { ty: Type::Int32 }),
+            "INTEGER は否定できない"
+        );
+        assert_eq!(
+            unary_result_type(UnaryOp::Neg, Type::Int32),
+            Ok(Type::Int32),
+            "INTEGER の符号反転"
+        );
+        assert_eq!(
+            unary_result_type(UnaryOp::Neg, decimal(2, 1)),
+            Ok(decimal(2, 1)),
+            "DECIMAL の符号反転"
+        );
+        assert_eq!(
+            unary_result_type(UnaryOp::Neg, Type::Varchar),
+            Err(TypeError::NotNumeric { ty: Type::Varchar }),
+            "文字列の符号反転は拒否する"
+        );
+        assert_eq!(
+            unary_result_type(UnaryOp::Plus, Type::Float64),
+            Ok(Type::Float64),
+            "DOUBLE の単項加算"
+        );
+        assert_eq!(
+            unary_result_type(UnaryOp::Plus, Type::Null),
+            Ok(Type::Null),
+            "NULL の単項加算"
+        );
+    }
+}

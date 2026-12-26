@@ -1,0 +1,2912 @@
+//! SQL の名前解決と型検査。
+//!
+//! パーサーが作った unbound AST を受け取り、テーブルのスキーマと突き合わせて
+//! 束縛済みの式と論理プランを作る。型の規則は DuckDB に合わせ、対応しない型や
+//! 変換は拒否する。
+
+use alloc::boxed::Box;
+use alloc::format;
+use alloc::string::{String, ToString};
+use alloc::vec;
+use alloc::vec::Vec;
+use core::fmt;
+
+use crate::aggregate::AggregateFunction;
+use crate::ast::{
+    AggregateArgument, Expr, Ident, JoinKind, OrderByExpr, SelectExpr, SelectStatement,
+    SetOperation, SetOperationKind, Statement, TableFactor, TableRef, WindowFunction,
+};
+use crate::cast::{self, TypeError};
+use crate::display::format_expr;
+use crate::literal::Literal;
+use crate::operator::BinaryOp;
+use crate::plan::{
+    AggregateCall, BoundExpr, JoinType, LogicalPlan, OutputColumn, QueryPlan, SetOperator, SortKey,
+    WindowCall, WindowOrder,
+};
+use crate::schema::{ColumnDef, TableSchema};
+use crate::span::Span;
+use crate::types::Type;
+use crate::value::Value;
+
+/// 束縛のエラーの種類。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BindErrorKind {
+    /// テーブルまたは別名が見つからない。
+    UnknownTable,
+    /// カラムが見つからない。
+    UnknownColumn,
+    /// カラムが曖昧である。
+    AmbiguousColumn,
+    /// 型が合わない。
+    Type,
+    /// v1 では未対応。
+    Unsupported,
+    /// 集計の使い方が誤っている。
+    Aggregate,
+    /// GROUP BY の規則に反する。
+    GroupBy,
+    /// 序数が範囲外。
+    OrdinalOutOfRange,
+    /// 別名が曖昧である。
+    AmbiguousAlias,
+    /// GROUP BY も集計もない HAVING。
+    HavingWithoutAggregate,
+    /// LIMIT または OFFSET が不正。
+    Limit,
+}
+
+/// 束縛のエラー。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BindError {
+    /// エラーの種類。
+    pub kind: BindErrorKind,
+    /// エラーの範囲。
+    pub span: Span,
+    /// エラーの説明。
+    pub message: String,
+}
+
+impl BindError {
+    /// エラーを作る。
+    fn new(kind: BindErrorKind, span: Span, message: impl Into<String>) -> Self {
+        Self {
+            kind,
+            span,
+            message: message.into(),
+        }
+    }
+
+    /// 型のエラーから作る。
+    fn from_type(error: TypeError, span: Span) -> Self {
+        Self::new(BindErrorKind::Type, span, error.to_string())
+    }
+
+    /// 共通型がないエラーを作る。
+    fn no_common_type(span: Span, left: Type, right: Type) -> Self {
+        Self::new(
+            BindErrorKind::Type,
+            span,
+            format!("no common type: left={left}, right={right}"),
+        )
+    }
+}
+
+impl fmt::Display for BindError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl core::error::Error for BindError {}
+
+/// 文を束縛する。
+pub fn bind<'a>(schema: &'a TableSchema, statement: &'a Statement) -> Result<QueryPlan, BindError> {
+    bind_catalog(core::slice::from_ref(schema), statement)
+}
+
+/// 複数のテーブルを持つカタログに対して文を束縛する。
+pub fn bind_catalog<'a>(
+    catalog: &'a [TableSchema],
+    statement: &'a Statement,
+) -> Result<QueryPlan, BindError> {
+    match statement {
+        Statement::Select(select) => Binder::new(catalog).bind_select(select),
+    }
+}
+
+/// 式を束縛するときの文脈。
+#[derive(Debug, Clone, Copy)]
+struct BindContext {
+    /// 集計を許すかどうか。
+    allow_aggregates: bool,
+    /// 集計の引数の中にいるかどうか。
+    in_aggregate: bool,
+    /// ウィンドウ関数を許すかどうか。
+    allow_windows: bool,
+}
+
+/// SELECT の式を束縛する文脈。
+const SELECT_CONTEXT: BindContext = BindContext {
+    allow_aggregates: true,
+    in_aggregate: false,
+    allow_windows: true,
+};
+
+/// WHERE や GROUP BY の式を束縛する文脈。
+const FILTER_CONTEXT: BindContext = BindContext {
+    allow_aggregates: false,
+    in_aggregate: false,
+    allow_windows: false,
+};
+
+/// 集計の引数を束縛する文脈。
+const AGGREGATE_ARGUMENT_CONTEXT: BindContext = BindContext {
+    allow_aggregates: false,
+    in_aggregate: true,
+    allow_windows: false,
+};
+
+/// HAVING の式を束縛する文脈。
+const HAVING_CONTEXT: BindContext = BindContext {
+    allow_aggregates: true,
+    in_aggregate: false,
+    allow_windows: false,
+};
+
+/// ORDER BY の式を束縛する文脈。
+const ORDER_CONTEXT: BindContext = BindContext {
+    allow_aggregates: true,
+    in_aggregate: false,
+    allow_windows: false,
+};
+
+/// ウィンドウ関数の引数と PARTITION BY と ORDER BY を束縛する文脈。
+const WINDOW_ARGUMENT_CONTEXT: BindContext = BindContext {
+    allow_aggregates: false,
+    in_aggregate: false,
+    allow_windows: false,
+};
+
+/// 束縛済みの選択リストの要素。
+#[derive(Debug, Clone)]
+struct BoundSelectItem {
+    /// 束縛済みの式。
+    expr: BoundExpr,
+    /// 出力するカラム名。
+    output_name: String,
+    /// 別名。
+    alias: Option<String>,
+    /// 要素の範囲。
+    span: Span,
+}
+
+/// ORDER BY のキー。
+#[derive(Debug, Clone)]
+enum OrderKey {
+    /// 選択リストの出力カラム。
+    Output(usize),
+    /// 選択リストにない式。
+    Expression(BoundExpr),
+}
+
+/// 束縛済みの ORDER BY の要素。
+#[derive(Debug, Clone)]
+struct BoundOrderKey {
+    /// キー。
+    key: OrderKey,
+    /// 降順かどうか。
+    descending: bool,
+    /// NULL を先にするかどうか。
+    nulls_first: bool,
+    /// 要素の範囲。
+    span: Span,
+}
+
+/// スコープの 1 カラム。
+#[derive(Debug, Clone)]
+struct ScopeColumn {
+    /// テーブル名または別名。
+    qualifier: String,
+    /// カラム名。
+    name: String,
+    /// カラムの型。
+    data_type: Type,
+    /// NULL を許容するかどうか。
+    nullable: bool,
+}
+
+/// FROM で見えるカラムの並び。
+#[derive(Debug, Clone, Default)]
+struct Scope {
+    /// カラムの並び。
+    columns: Vec<ScopeColumn>,
+}
+
+impl Scope {
+    /// 別のスコープのカラムを後ろへ加える。
+    fn extend(&mut self, other: Scope) {
+        self.columns.extend(other.columns);
+    }
+
+    /// 式の表示に使うスキーマを作る。
+    fn table_schema(&self) -> TableSchema {
+        TableSchema {
+            name: String::new(),
+            columns: self
+                .columns
+                .iter()
+                .map(|column| ColumnDef {
+                    name: column.name.clone(),
+                    data_type: column.data_type,
+                    nullable: column.nullable,
+                })
+                .collect(),
+        }
+    }
+}
+
+/// CTE の束縛結果。
+#[derive(Debug, Clone)]
+struct CteBinding {
+    /// CTE の名前。
+    name: String,
+    /// CTE のプラン。
+    plan: LogicalPlan,
+    /// CTE の出力カラム。
+    columns: Vec<OutputColumn>,
+}
+
+/// 束縛の状態。
+struct Binder<'a> {
+    /// テーブルのスキーマの一覧。
+    catalog: &'a [TableSchema],
+    /// 参照できる CTE。
+    ctes: Vec<CteBinding>,
+    /// FROM で見えるカラム。
+    scope: Scope,
+    /// 集計の一覧。
+    aggregates: Vec<AggregateCall>,
+    /// ウィンドウ関数の一覧。
+    windows: Vec<WindowCall>,
+}
+
+impl<'a> Binder<'a> {
+    /// 束縛の状態を作る。
+    fn new(catalog: &'a [TableSchema]) -> Self {
+        Self {
+            catalog,
+            ctes: Vec::new(),
+            scope: Scope::default(),
+            aggregates: Vec::new(),
+            windows: Vec::new(),
+        }
+    }
+
+    /// SELECT 文を束縛する。
+    fn bind_select(&mut self, select: &'a SelectStatement) -> Result<QueryPlan, BindError> {
+        if select.ctes.is_empty() {
+            return self.bind_select_body(select);
+        }
+        let saved = self.ctes.len();
+        let result = self.bind_with_ctes(select);
+        self.ctes.truncate(saved);
+        result
+    }
+
+    /// WITH 句の CTE を束縛してから本体を束縛する。
+    fn bind_with_ctes(&mut self, select: &'a SelectStatement) -> Result<QueryPlan, BindError> {
+        for cte in &select.ctes {
+            let mut plan = self.bind_select(&cte.select)?;
+            if !cte.columns.is_empty() {
+                if cte.columns.len() != plan.output_columns.len() {
+                    return Err(BindError::new(
+                        BindErrorKind::Type,
+                        cte.span,
+                        format!(
+                            "CTE column count mismatch: cte={}, columns={}, query={}",
+                            cte.name.value,
+                            cte.columns.len(),
+                            plan.output_columns.len()
+                        ),
+                    ));
+                }
+                for (column, alias) in plan.output_columns.iter_mut().zip(&cte.columns) {
+                    column.name = alias.value.clone();
+                }
+            }
+            plan.plan = project_visible(plan.plan, &plan.output_columns);
+            self.ctes.push(CteBinding {
+                name: cte.name.value.clone(),
+                plan: plan.plan,
+                columns: plan.output_columns,
+            });
+        }
+        self.bind_select_body(select)
+    }
+
+    /// 集合演算と本体を束縛する。
+    fn bind_select_body(&mut self, select: &'a SelectStatement) -> Result<QueryPlan, BindError> {
+        if select.set_operations.is_empty() {
+            return self.bind_single_select(select, true);
+        }
+        let left = self.bind_single_select(select, false)?;
+        let mut plan = left.plan;
+        let mut output_columns = left.output_columns;
+        for operation in &select.set_operations {
+            plan = self.bind_set_operation(plan, &mut output_columns, operation)?;
+        }
+        let order_by = self.bind_set_order_by(&select.order_by, &output_columns)?;
+        let mut sort_keys = Vec::new();
+        for order in &order_by {
+            let column_index = match &order.key {
+                OrderKey::Output(index) => *index,
+                OrderKey::Expression(_) => {
+                    return Err(BindError::new(
+                        BindErrorKind::Unsupported,
+                        order.span,
+                        "ORDER BY expression is not supported for a set operation",
+                    ));
+                }
+            };
+            sort_keys.push(SortKey {
+                column_index,
+                descending: order.descending,
+                nulls_first: order.nulls_first,
+            });
+        }
+        if !sort_keys.is_empty() {
+            plan = LogicalPlan::Sort {
+                input: Box::new(plan),
+                keys: sort_keys,
+            };
+        }
+        let limit = select
+            .limit
+            .as_ref()
+            .map(|expr| extract_limit(expr, "LIMIT"))
+            .transpose()?;
+        let offset = select
+            .offset
+            .as_ref()
+            .map(|expr| extract_limit(expr, "OFFSET"))
+            .transpose()?
+            .unwrap_or(0);
+        if limit.is_some() || offset > 0 {
+            plan = LogicalPlan::Limit {
+                input: Box::new(plan),
+                limit,
+                offset,
+            };
+        }
+        Ok(QueryPlan {
+            plan,
+            output_columns,
+        })
+    }
+
+    /// 1 つの SELECT を束縛する。
+    ///
+    /// `apply_tail` が false の場合は、ORDER BY と LIMIT と OFFSET を無視する。
+    /// 集合演算のオペランドを束縛するときに使う。
+    fn bind_single_select(
+        &mut self,
+        select: &'a SelectStatement,
+        apply_tail: bool,
+    ) -> Result<QueryPlan, BindError> {
+        // 集合演算のオペランドごとに集計を数え直す
+        self.aggregates.clear();
+        self.windows.clear();
+        let mut plan = self.bind_from(select)?;
+        let select_items = self.bind_select_list(select)?;
+        let where_expr = if let Some(expr) = &select.where_clause {
+            let predicate = self.bind_expr(expr, FILTER_CONTEXT)?;
+            require_boolean(&predicate, expr.span(), "WHERE")?;
+            Some(predicate)
+        } else {
+            None
+        };
+        let group_by = self.bind_group_by(&select.group_by, &select_items)?;
+        let having = if let Some(expr) = &select.having {
+            let predicate = self.bind_expr(expr, HAVING_CONTEXT)?;
+            require_boolean(&predicate, expr.span(), "HAVING")?;
+            Some((predicate, expr.span()))
+        } else {
+            None
+        };
+        let order_by = if apply_tail {
+            self.bind_order_by(&select.order_by, &select_items, select.distinct)?
+        } else {
+            Vec::new()
+        };
+        let is_aggregate = !group_by.is_empty() || !self.aggregates.is_empty();
+        if !self.windows.is_empty() && is_aggregate {
+            return Err(BindError::new(
+                BindErrorKind::Unsupported,
+                select.span,
+                "window functions with GROUP BY or aggregates are not supported",
+            ));
+        }
+        if having.is_some() && !is_aggregate {
+            let span = having
+                .as_ref()
+                .map(|(_, span)| *span)
+                .unwrap_or(select.span);
+            return Err(BindError::new(
+                BindErrorKind::HavingWithoutAggregate,
+                span,
+                "HAVING requires GROUP BY or an aggregate",
+            ));
+        }
+        let limit = if apply_tail {
+            select
+                .limit
+                .as_ref()
+                .map(|expr| extract_limit(expr, "LIMIT"))
+                .transpose()?
+        } else {
+            None
+        };
+        let offset = if apply_tail {
+            select
+                .offset
+                .as_ref()
+                .map(|expr| extract_limit(expr, "OFFSET"))
+                .transpose()?
+                .unwrap_or(0)
+        } else {
+            0
+        };
+
+        if let Some(predicate) = where_expr {
+            plan = LogicalPlan::Filter {
+                input: Box::new(plan),
+                predicate,
+            };
+        }
+        if is_aggregate {
+            plan = LogicalPlan::Aggregate {
+                input: Box::new(plan),
+                group_by: group_by.clone(),
+                aggregates: self.aggregates.clone(),
+            };
+            if let Some((predicate, span)) = &having {
+                let predicate = self.rewrite_grouped(predicate, &group_by, *span)?;
+                plan = LogicalPlan::Having {
+                    input: Box::new(plan),
+                    predicate,
+                };
+            }
+        }
+        if !self.windows.is_empty() {
+            plan = LogicalPlan::Window {
+                input: Box::new(plan),
+                windows: self.windows.clone(),
+            };
+        }
+        let base_width = self.scope.columns.len();
+        let mut project_expressions = Vec::new();
+        for item in &select_items {
+            let expr = if is_aggregate {
+                self.rewrite_grouped(&item.expr, &group_by, item.span)?
+            } else if self.windows.is_empty() {
+                item.expr.clone()
+            } else {
+                self.rewrite_windows(&item.expr, base_width, item.span)?
+            };
+            project_expressions.push(expr);
+        }
+        let visible = project_expressions.len();
+        let mut sort_keys = Vec::new();
+        for order in &order_by {
+            let column_index = match &order.key {
+                OrderKey::Output(index) => *index,
+                OrderKey::Expression(expr) => {
+                    let rewritten = if is_aggregate {
+                        self.rewrite_grouped(expr, &group_by, order.span)?
+                    } else {
+                        expr.clone()
+                    };
+                    let index = project_expressions.len();
+                    project_expressions.push(rewritten);
+                    index
+                }
+            };
+            sort_keys.push(SortKey {
+                column_index,
+                descending: order.descending,
+                nulls_first: order.nulls_first,
+            });
+        }
+        plan = LogicalPlan::Project {
+            input: Box::new(plan),
+            expressions: project_expressions,
+            visible,
+        };
+        if select.distinct {
+            plan = LogicalPlan::Distinct {
+                input: Box::new(plan),
+            };
+        }
+        if !sort_keys.is_empty() {
+            plan = LogicalPlan::Sort {
+                input: Box::new(plan),
+                keys: sort_keys,
+            };
+        }
+        if limit.is_some() || offset > 0 {
+            plan = LogicalPlan::Limit {
+                input: Box::new(plan),
+                limit,
+                offset,
+            };
+        }
+        let output_columns = select_items
+            .iter()
+            .map(|item| OutputColumn {
+                name: item.output_name.clone(),
+                data_type: item.expr.data_type(),
+            })
+            .collect();
+        Ok(QueryPlan {
+            plan,
+            output_columns,
+        })
+    }
+
+    /// 集合演算の右側を束縛し、左右の型をそろえたプランを作る。
+    fn bind_set_operation(
+        &mut self,
+        left: LogicalPlan,
+        left_columns: &mut [OutputColumn],
+        operation: &'a SetOperation,
+    ) -> Result<LogicalPlan, BindError> {
+        let right = self.bind_select(&operation.select)?;
+        if left_columns.len() != right.output_columns.len() {
+            return Err(BindError::new(
+                BindErrorKind::Type,
+                operation.span,
+                format!(
+                    "set operation column count mismatch: left={}, right={}",
+                    left_columns.len(),
+                    right.output_columns.len()
+                ),
+            ));
+        }
+        let mut common_types = Vec::with_capacity(left_columns.len());
+        for (left_column, right_column) in left_columns.iter().zip(&right.output_columns) {
+            let common = cast::common_type(left_column.data_type, right_column.data_type)
+                .ok_or_else(|| {
+                    BindError::no_common_type(
+                        operation.span,
+                        left_column.data_type,
+                        right_column.data_type,
+                    )
+                })?;
+            common_types.push(common);
+        }
+        let left_plan = cast_plan_columns(left, left_columns, &common_types);
+        let right_plan = cast_plan_columns(right.plan, &right.output_columns, &common_types);
+        for (column, common) in left_columns.iter_mut().zip(&common_types) {
+            column.data_type = *common;
+        }
+        Ok(LogicalPlan::SetOperation {
+            left: Box::new(left_plan),
+            right: Box::new(right_plan),
+            operator: set_operator_of(operation.operator),
+            all: operation.all,
+        })
+    }
+
+    /// 集合演算の ORDER BY を束縛する。
+    ///
+    /// 出力カラムの名前と序数だけを受け付ける。
+    fn bind_set_order_by(
+        &mut self,
+        expressions: &[OrderByExpr],
+        output_columns: &[OutputColumn],
+    ) -> Result<Vec<BoundOrderKey>, BindError> {
+        let mut keys = Vec::new();
+        for order in expressions {
+            let key = if let Some(value) = integer_literal_value(&order.expr) {
+                let index =
+                    ordinal_index(value, output_columns.len(), order.expr.span(), "ORDER BY")?;
+                OrderKey::Output(index)
+            } else if let Expr::Column {
+                qualifier: None,
+                name,
+                ..
+            } = &order.expr
+            {
+                let mut found = None;
+                for (index, column) in output_columns.iter().enumerate() {
+                    if !column.name.eq_ignore_ascii_case(&name.value) {
+                        continue;
+                    }
+                    if found.is_some() {
+                        return Err(BindError::new(
+                            BindErrorKind::AmbiguousColumn,
+                            order.expr.span(),
+                            format!("column is ambiguous: {}", name.value),
+                        ));
+                    }
+                    found = Some(index);
+                }
+                let index = found.ok_or_else(|| {
+                    BindError::new(
+                        BindErrorKind::UnknownColumn,
+                        name.span,
+                        format!("column not found: {}", name.value),
+                    )
+                })?;
+                OrderKey::Output(index)
+            } else {
+                return Err(BindError::new(
+                    BindErrorKind::Unsupported,
+                    order.expr.span(),
+                    "ORDER BY on a set operation must be a column name or an ordinal",
+                ));
+            };
+            keys.push(BoundOrderKey {
+                key,
+                descending: order.descending,
+                nulls_first: order.nulls_first.unwrap_or(false),
+                span: order.span,
+            });
+        }
+        Ok(keys)
+    }
+
+    /// FROM を束縛し、ベースのプランとスコープを作る。
+    fn bind_from(&mut self, select: &'a SelectStatement) -> Result<LogicalPlan, BindError> {
+        let (mut plan, mut scope) = self.bind_table_factor(&select.from)?;
+        for join in &select.joins {
+            let (right_plan, right_scope) = self.bind_table_factor(&join.table)?;
+            let mut combined = scope.clone();
+            combined.extend(right_scope);
+            let condition = if join.natural {
+                return Err(BindError::new(
+                    BindErrorKind::Unsupported,
+                    join.span,
+                    "NATURAL JOIN is not supported",
+                ));
+            } else if !join.using.is_empty() {
+                return Err(BindError::new(
+                    BindErrorKind::Unsupported,
+                    join.span,
+                    "JOIN USING is not supported",
+                ));
+            } else if let Some(expr) = &join.condition {
+                let saved = core::mem::replace(&mut self.scope, combined.clone());
+                let bound = self.bind_expr(expr, FILTER_CONTEXT);
+                self.scope = saved;
+                let bound = bound?;
+                require_boolean(&bound, expr.span(), "JOIN ON")?;
+                Some(bound)
+            } else if join.kind == JoinKind::Cross {
+                None
+            } else {
+                return Err(BindError::new(
+                    BindErrorKind::Unsupported,
+                    join.span,
+                    "JOIN condition is missing",
+                ));
+            };
+            plan = LogicalPlan::Join {
+                left: Box::new(plan),
+                right: Box::new(right_plan),
+                join_type: join_type_of(join.kind),
+                condition,
+            };
+            scope = combined;
+        }
+        self.scope = scope;
+        Ok(plan)
+    }
+
+    /// FROM のテーブル参照を束縛する。
+    fn bind_table_factor(
+        &mut self,
+        factor: &'a TableFactor,
+    ) -> Result<(LogicalPlan, Scope), BindError> {
+        match factor {
+            TableFactor::Table(table) => {
+                if let Some(binding) = self.find_cte(&table.name.value) {
+                    let qualifier = table
+                        .alias
+                        .as_ref()
+                        .map_or(table.name.value.as_str(), |alias| alias.value.as_str());
+                    let columns = binding
+                        .columns
+                        .iter()
+                        .map(|column| ScopeColumn {
+                            qualifier: qualifier.to_string(),
+                            name: column.name.clone(),
+                            data_type: column.data_type,
+                            nullable: true,
+                        })
+                        .collect();
+                    return Ok((
+                        LogicalPlan::Subquery {
+                            input: Box::new(binding.plan),
+                        },
+                        Scope { columns },
+                    ));
+                }
+                self.bind_table_ref(table)
+            }
+            TableFactor::Subquery { select, alias, .. } => {
+                let inner = self.bind_subquery(select)?;
+                let QueryPlan {
+                    plan,
+                    output_columns,
+                } = inner;
+                let qualifier = alias
+                    .as_ref()
+                    .map(|alias| alias.value.clone())
+                    .unwrap_or_default();
+                let columns = output_columns
+                    .iter()
+                    .map(|column| ScopeColumn {
+                        qualifier: qualifier.clone(),
+                        name: column.name.clone(),
+                        data_type: column.data_type,
+                        nullable: true,
+                    })
+                    .collect();
+                let plan = project_visible(plan, &output_columns);
+                Ok((
+                    LogicalPlan::Subquery {
+                        input: Box::new(plan),
+                    },
+                    Scope { columns },
+                ))
+            }
+        }
+    }
+
+    /// 名前から CTE を探す。
+    fn find_cte(&self, name: &str) -> Option<CteBinding> {
+        self.ctes
+            .iter()
+            .rev()
+            .find(|cte| cte.name.eq_ignore_ascii_case(name))
+            .cloned()
+    }
+
+    /// サブクエリの SELECT を、独立した binder で束縛する。
+    fn bind_subquery(&mut self, select: &'a SelectStatement) -> Result<QueryPlan, BindError> {
+        let mut binder = Binder::new(self.catalog);
+        binder.ctes = self.ctes.clone();
+        binder.bind_select(select)
+    }
+
+    /// テーブル参照を束縛し、スキャンとスコープを作る。
+    fn bind_table_ref(&self, table_ref: &TableRef) -> Result<(LogicalPlan, Scope), BindError> {
+        let schema = self
+            .catalog
+            .iter()
+            .find(|schema| schema.name.eq_ignore_ascii_case(&table_ref.name.value))
+            .ok_or_else(|| {
+                BindError::new(
+                    BindErrorKind::UnknownTable,
+                    table_ref.name.span,
+                    format!("unknown table: {}", table_ref.name.value),
+                )
+            })?;
+        let qualifier = table_ref
+            .alias
+            .as_ref()
+            .map_or(schema.name.as_str(), |alias| alias.value.as_str());
+        let columns = schema
+            .columns
+            .iter()
+            .map(|column| ScopeColumn {
+                qualifier: qualifier.to_string(),
+                name: column.name.clone(),
+                data_type: column.data_type,
+                nullable: column.nullable,
+            })
+            .collect();
+        let plan = LogicalPlan::Scan {
+            table: schema.name.clone(),
+            columns: (0..schema.columns.len()).collect(),
+        };
+        Ok((plan, Scope { columns }))
+    }
+
+    /// 選択リストを束縛する。
+    fn bind_select_list(
+        &mut self,
+        select: &'a SelectStatement,
+    ) -> Result<Vec<BoundSelectItem>, BindError> {
+        let mut items = Vec::new();
+        for item in &select.select_list {
+            match &item.expr {
+                SelectExpr::Wildcard => self.expand_wildcard(None, item.span, &mut items)?,
+                SelectExpr::QualifiedWildcard(qualifier) => {
+                    self.expand_wildcard(Some(&qualifier.value), item.span, &mut items)?;
+                }
+                SelectExpr::Expr(expr) => {
+                    let bound = self.bind_expr(expr, SELECT_CONTEXT)?;
+                    let output_name = if let Some(alias) = &item.alias {
+                        alias.value.clone()
+                    } else {
+                        self.output_name_of(expr, &bound)
+                    };
+                    let alias = item.alias.as_ref().map(|alias| alias.value.clone());
+                    items.push(BoundSelectItem {
+                        expr: bound,
+                        output_name,
+                        alias,
+                        span: item.span,
+                    });
+                }
+            }
+        }
+        if items.is_empty() {
+            return Err(BindError::new(
+                BindErrorKind::Unsupported,
+                select.span,
+                "select list is empty",
+            ));
+        }
+        for item in &items {
+            if item.expr.data_type().is_decimal() {
+                return Err(BindError::new(
+                    BindErrorKind::Unsupported,
+                    item.span,
+                    "DECIMAL is not supported as a result type",
+                ));
+            }
+        }
+        Ok(items)
+    }
+
+    /// すべてのカラムを選択リストへ展開する。
+    fn expand_wildcard(
+        &self,
+        qualifier: Option<&str>,
+        span: Span,
+        items: &mut Vec<BoundSelectItem>,
+    ) -> Result<(), BindError> {
+        if let Some(qualifier) = qualifier
+            && !self
+                .scope
+                .columns
+                .iter()
+                .any(|column| column.qualifier.eq_ignore_ascii_case(qualifier))
+        {
+            return Err(BindError::new(
+                BindErrorKind::UnknownTable,
+                span,
+                format!("unknown table or alias: {qualifier}"),
+            ));
+        }
+        for (index, column) in self.scope.columns.iter().enumerate() {
+            if let Some(qualifier) = qualifier
+                && !column.qualifier.eq_ignore_ascii_case(qualifier)
+            {
+                continue;
+            }
+            items.push(BoundSelectItem {
+                expr: BoundExpr::Column {
+                    index,
+                    data_type: column.data_type,
+                },
+                output_name: column.name.clone(),
+                alias: None,
+                span,
+            });
+        }
+        Ok(())
+    }
+
+    /// 式の出力カラム名を返す。
+    fn output_name_of(&self, expr: &Expr, bound: &BoundExpr) -> String {
+        match (expr, bound) {
+            (Expr::Column { .. }, BoundExpr::Column { index, .. }) => {
+                self.scope.columns[*index].name.clone()
+            }
+            _ => format_expr(expr, &self.scope.table_schema()),
+        }
+    }
+
+    /// GROUP BY の式を束縛する。
+    fn bind_group_by(
+        &mut self,
+        expressions: &'a [Expr],
+        select_items: &[BoundSelectItem],
+    ) -> Result<Vec<BoundExpr>, BindError> {
+        let mut group_by = Vec::new();
+        for expr in expressions {
+            let bound = self.bind_group_by_expr(expr, select_items)?;
+            if contains_aggregate(&bound) {
+                return Err(BindError::new(
+                    BindErrorKind::Aggregate,
+                    expr.span(),
+                    "aggregate is not allowed in GROUP BY",
+                ));
+            }
+            if !group_by.iter().any(|existing| existing == &bound) {
+                group_by.push(bound);
+            }
+        }
+        Ok(group_by)
+    }
+
+    /// GROUP BY の式 1 つを束縛する。
+    fn bind_group_by_expr(
+        &mut self,
+        expr: &'a Expr,
+        select_items: &[BoundSelectItem],
+    ) -> Result<BoundExpr, BindError> {
+        if let Some(value) = integer_literal_value(expr) {
+            let index = ordinal_index(value, select_items.len(), expr.span(), "GROUP BY")?;
+            return Ok(select_items[index].expr.clone());
+        }
+        if let Expr::Column {
+            qualifier: None,
+            name,
+            ..
+        } = expr
+        {
+            match self.resolve_column(None, name, expr.span()) {
+                Ok(index) => {
+                    let data_type = self.scope.columns[index].data_type;
+                    return Ok(BoundExpr::Column { index, data_type });
+                }
+                Err(error) if error.kind == BindErrorKind::UnknownColumn => {
+                    if let Some(index) =
+                        self.select_alias_index(&name.value, select_items, expr.span())?
+                    {
+                        return Ok(select_items[index].expr.clone());
+                    }
+                    return Err(error);
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        self.bind_expr(expr, FILTER_CONTEXT)
+    }
+
+    /// ORDER BY の式を束縛する。
+    fn bind_order_by(
+        &mut self,
+        expressions: &'a [OrderByExpr],
+        select_items: &[BoundSelectItem],
+        distinct: bool,
+    ) -> Result<Vec<BoundOrderKey>, BindError> {
+        let mut keys = Vec::new();
+        for order in expressions {
+            let key = if let Some(value) = integer_literal_value(&order.expr) {
+                let index =
+                    ordinal_index(value, select_items.len(), order.expr.span(), "ORDER BY")?;
+                OrderKey::Output(index)
+            } else if let Expr::Column {
+                qualifier: None,
+                name,
+                ..
+            } = &order.expr
+            {
+                if let Some(index) =
+                    self.select_alias_index(&name.value, select_items, order.expr.span())?
+                {
+                    OrderKey::Output(index)
+                } else {
+                    self.bind_order_expression(&order.expr, select_items, distinct)?
+                }
+            } else {
+                self.bind_order_expression(&order.expr, select_items, distinct)?
+            };
+            keys.push(BoundOrderKey {
+                key,
+                descending: order.descending,
+                nulls_first: order.nulls_first.unwrap_or(false),
+                span: order.span,
+            });
+        }
+        Ok(keys)
+    }
+
+    /// ORDER BY の式を束縛する。
+    fn bind_order_expression(
+        &mut self,
+        expr: &'a Expr,
+        select_items: &[BoundSelectItem],
+        distinct: bool,
+    ) -> Result<OrderKey, BindError> {
+        let bound = self.bind_expr(expr, ORDER_CONTEXT)?;
+        if let Some(index) = select_items.iter().position(|item| item.expr == bound) {
+            return Ok(OrderKey::Output(index));
+        }
+        if distinct {
+            return Err(BindError::new(
+                BindErrorKind::Unsupported,
+                expr.span(),
+                "ORDER BY expression must appear in the select list when DISTINCT is used",
+            ));
+        }
+        Ok(OrderKey::Expression(bound))
+    }
+
+    /// 選択リストの別名から位置を探す。
+    fn select_alias_index(
+        &self,
+        name: &str,
+        select_items: &[BoundSelectItem],
+        span: Span,
+    ) -> Result<Option<usize>, BindError> {
+        let mut found = None;
+        for (index, item) in select_items.iter().enumerate() {
+            if let Some(alias) = &item.alias
+                && alias.eq_ignore_ascii_case(name)
+            {
+                if found.is_some() {
+                    return Err(BindError::new(
+                        BindErrorKind::AmbiguousAlias,
+                        span,
+                        format!("alias is ambiguous: {name}"),
+                    ));
+                }
+                found = Some(index);
+            }
+        }
+        Ok(found)
+    }
+
+    /// カラム参照を解決する。
+    fn resolve_column(
+        &self,
+        qualifier: Option<&Ident>,
+        name: &Ident,
+        span: Span,
+    ) -> Result<usize, BindError> {
+        if let Some(qualifier) = qualifier
+            && !self
+                .scope
+                .columns
+                .iter()
+                .any(|column| column.qualifier.eq_ignore_ascii_case(&qualifier.value))
+        {
+            return Err(BindError::new(
+                BindErrorKind::UnknownTable,
+                qualifier.span,
+                format!("unknown table or alias: {}", qualifier.value),
+            ));
+        }
+        let mut found = None;
+        for (index, column) in self.scope.columns.iter().enumerate() {
+            if !column.name.eq_ignore_ascii_case(&name.value) {
+                continue;
+            }
+            if let Some(qualifier) = qualifier
+                && !column.qualifier.eq_ignore_ascii_case(&qualifier.value)
+            {
+                continue;
+            }
+            if found.is_some() {
+                return Err(BindError::new(
+                    BindErrorKind::AmbiguousColumn,
+                    span,
+                    format!("column is ambiguous: {}", name.value),
+                ));
+            }
+            found = Some(index);
+        }
+        found.ok_or_else(|| {
+            BindError::new(
+                BindErrorKind::UnknownColumn,
+                name.span,
+                format!("column not found: {}", name.value),
+            )
+        })
+    }
+
+    /// 式を束縛する。
+    fn bind_expr(&mut self, expr: &'a Expr, context: BindContext) -> Result<BoundExpr, BindError> {
+        match expr {
+            Expr::Column {
+                qualifier,
+                name,
+                span,
+            } => {
+                let index = self.resolve_column(qualifier.as_ref(), name, *span)?;
+                let data_type = self.scope.columns[index].data_type;
+                Ok(BoundExpr::Column { index, data_type })
+            }
+            Expr::Literal { literal, span } => self.bind_literal(literal, *span),
+            Expr::Unary { op, expr, span } => {
+                let inner = self.bind_expr(expr, context)?;
+                let result = cast::unary_result_type(*op, inner.data_type())
+                    .map_err(|error| BindError::from_type(error, *span))?;
+                Ok(BoundExpr::Unary {
+                    op: *op,
+                    expr: Box::new(inner),
+                    result,
+                })
+            }
+            Expr::Binary {
+                op,
+                left,
+                right,
+                span,
+            } => {
+                let left = self.bind_expr(left, context)?;
+                let right = self.bind_expr(right, context)?;
+                self.bind_binary(*op, left, right, *span)
+            }
+            Expr::IsNull { expr, negated, .. } => {
+                let inner = self.bind_expr(expr, context)?;
+                Ok(BoundExpr::IsNull {
+                    expr: Box::new(inner),
+                    negated: *negated,
+                })
+            }
+            Expr::InList {
+                expr,
+                list,
+                negated,
+                span,
+            } => {
+                let mut operands = Vec::new();
+                operands.push(self.bind_expr(expr, context)?);
+                for item in list {
+                    operands.push(self.bind_expr(item, context)?);
+                }
+                let (operands, _common) = self.cast_operands_to_common(operands, *span)?;
+                let mut iter = operands.into_iter();
+                let Some(expr) = iter.next() else {
+                    return Err(BindError::new(
+                        BindErrorKind::Type,
+                        *span,
+                        "missing IN expression",
+                    ));
+                };
+                let list = iter.collect();
+                Ok(BoundExpr::InList {
+                    expr: Box::new(expr),
+                    list,
+                    negated: *negated,
+                })
+            }
+            Expr::Between {
+                expr,
+                low,
+                high,
+                negated,
+                span,
+            } => {
+                let operands = vec![
+                    self.bind_expr(expr, context)?,
+                    self.bind_expr(low, context)?,
+                    self.bind_expr(high, context)?,
+                ];
+                let (operands, _common) = self.cast_operands_to_common(operands, *span)?;
+                let mut iter = operands.into_iter();
+                let Some(expr) = iter.next() else {
+                    return Err(BindError::new(
+                        BindErrorKind::Type,
+                        *span,
+                        "missing BETWEEN expression",
+                    ));
+                };
+                let Some(low) = iter.next() else {
+                    return Err(BindError::new(
+                        BindErrorKind::Type,
+                        *span,
+                        "missing BETWEEN lower bound",
+                    ));
+                };
+                let Some(high) = iter.next() else {
+                    return Err(BindError::new(
+                        BindErrorKind::Type,
+                        *span,
+                        "missing BETWEEN upper bound",
+                    ));
+                };
+                Ok(BoundExpr::Between {
+                    expr: Box::new(expr),
+                    low: Box::new(low),
+                    high: Box::new(high),
+                    negated: *negated,
+                })
+            }
+            Expr::Aggregate {
+                function,
+                argument,
+                span,
+                ..
+            } => {
+                if context.in_aggregate {
+                    return Err(BindError::new(
+                        BindErrorKind::Aggregate,
+                        *span,
+                        "nested aggregate is not allowed",
+                    ));
+                }
+                if !context.allow_aggregates {
+                    return Err(BindError::new(
+                        BindErrorKind::Aggregate,
+                        *span,
+                        "aggregate is not allowed here",
+                    ));
+                }
+                let (argument_expr, argument_type) = match argument {
+                    AggregateArgument::Star => {
+                        if *function != AggregateFunction::Count {
+                            return Err(BindError::new(
+                                BindErrorKind::Aggregate,
+                                *span,
+                                format!("only count(*) accepts *: {}", function.name()),
+                            ));
+                        }
+                        (None, Type::Null)
+                    }
+                    AggregateArgument::Expr(expr) => {
+                        let bound = self.bind_expr(expr, AGGREGATE_ARGUMENT_CONTEXT)?;
+                        let data_type = bound.data_type();
+                        (Some(Box::new(bound)), data_type)
+                    }
+                };
+                let data_type = function
+                    .return_type(argument_type)
+                    .map_err(|error| BindError::from_type(error, *span))?;
+                let index = self.aggregate_index(*function, argument_expr.as_deref(), data_type);
+                Ok(BoundExpr::Aggregate {
+                    index,
+                    function: *function,
+                    argument: argument_expr,
+                    data_type,
+                })
+            }
+            Expr::Subquery { select, span } => {
+                let plan = self.bind_subquery(select)?;
+                if plan.output_columns.len() != 1 {
+                    return Err(BindError::new(
+                        BindErrorKind::Type,
+                        *span,
+                        "scalar subquery must return exactly one column",
+                    ));
+                }
+                let data_type = plan.output_columns[0].data_type;
+                let plan = wrap_query_plan_visible(plan);
+                Ok(BoundExpr::Subquery {
+                    plan: Box::new(plan),
+                    data_type,
+                    span: *span,
+                })
+            }
+            Expr::InSubquery {
+                expr,
+                select,
+                negated,
+                span,
+            } => {
+                let left = self.bind_expr(expr, context)?;
+                let inner = self.bind_subquery(select)?;
+                if inner.output_columns.len() != 1 {
+                    return Err(BindError::new(
+                        BindErrorKind::Type,
+                        *span,
+                        "IN subquery must return exactly one column",
+                    ));
+                }
+                let right_type = inner.output_columns[0].data_type;
+                let common = cast::common_type(left.data_type(), right_type).ok_or_else(|| {
+                    BindError::no_common_type(*span, left.data_type(), right_type)
+                })?;
+                let left = cast_expr_to(left, common);
+                let inner = cast_query_plan_column(inner, common);
+                Ok(BoundExpr::InSubquery {
+                    expr: Box::new(left),
+                    plan: Box::new(inner),
+                    negated: *negated,
+                    span: *span,
+                })
+            }
+            Expr::Exists { select, span } => {
+                let plan = self.bind_subquery(select)?;
+                let plan = wrap_query_plan_visible(plan);
+                Ok(BoundExpr::Exists {
+                    plan: Box::new(plan),
+                    span: *span,
+                })
+            }
+            Expr::Window {
+                function,
+                arguments,
+                partition_by,
+                order_by,
+                span,
+            } => {
+                if !context.allow_windows {
+                    return Err(BindError::new(
+                        BindErrorKind::Unsupported,
+                        *span,
+                        "window function is not allowed here",
+                    ));
+                }
+                self.bind_window(*function, arguments, partition_by, order_by, *span)
+            }
+            Expr::Parenthesized { expr, .. } => self.bind_expr(expr, context),
+        }
+    }
+
+    /// ウィンドウ関数を束縛する。
+    fn bind_window(
+        &mut self,
+        function: WindowFunction,
+        arguments: &'a [Expr],
+        partition_by: &'a [Expr],
+        order_by: &'a [OrderByExpr],
+        span: Span,
+    ) -> Result<BoundExpr, BindError> {
+        let (bound_arguments, data_type, offset) = match function {
+            WindowFunction::RowNumber
+            | WindowFunction::Rank
+            | WindowFunction::DenseRank
+            | WindowFunction::CountStar => (Vec::new(), Type::Int64, None),
+            WindowFunction::Aggregate(aggregate) => {
+                let Some(argument) = arguments.first() else {
+                    return Err(BindError::new(
+                        BindErrorKind::Type,
+                        span,
+                        "window aggregate requires one argument",
+                    ));
+                };
+                let argument = self.bind_expr(argument, WINDOW_ARGUMENT_CONTEXT)?;
+                let data_type = aggregate
+                    .return_type(argument.data_type())
+                    .map_err(|error| BindError::from_type(error, span))?;
+                (vec![argument], data_type, None)
+            }
+            WindowFunction::Lag | WindowFunction::Lead => {
+                let Some(value_expr) = arguments.first() else {
+                    return Err(BindError::new(
+                        BindErrorKind::Type,
+                        span,
+                        "window function requires a value argument",
+                    ));
+                };
+                let value = self.bind_expr(value_expr, WINDOW_ARGUMENT_CONTEXT)?;
+                let offset = if let Some(offset_expr) = arguments.get(1) {
+                    let offset = integer_literal_value(offset_expr).ok_or_else(|| {
+                        BindError::new(
+                            BindErrorKind::Type,
+                            offset_expr.span(),
+                            "window offset must be a non-negative integer literal",
+                        )
+                    })?;
+                    if offset < 0 {
+                        return Err(BindError::new(
+                            BindErrorKind::Type,
+                            offset_expr.span(),
+                            "window offset must not be negative",
+                        ));
+                    }
+                    usize::try_from(offset).map_err(|_| {
+                        BindError::new(
+                            BindErrorKind::Type,
+                            offset_expr.span(),
+                            "window offset is too large",
+                        )
+                    })?
+                } else {
+                    1
+                };
+                let (value, default, data_type) = if let Some(default_expr) = arguments.get(2) {
+                    let default = self.bind_expr(default_expr, WINDOW_ARGUMENT_CONTEXT)?;
+                    let common = cast::common_type(value.data_type(), default.data_type())
+                        .ok_or_else(|| {
+                            BindError::no_common_type(span, value.data_type(), default.data_type())
+                        })?;
+                    (
+                        cast_expr_to(value, common),
+                        Some(cast_expr_to(default, common)),
+                        common,
+                    )
+                } else {
+                    let data_type = value.data_type();
+                    (value, None, data_type)
+                };
+                let mut bound_arguments = vec![value];
+                if let Some(default) = default {
+                    bound_arguments.push(default);
+                }
+                (bound_arguments, data_type, Some(offset))
+            }
+            WindowFunction::FirstValue | WindowFunction::LastValue => {
+                let Some(value_expr) = arguments.first() else {
+                    return Err(BindError::new(
+                        BindErrorKind::Type,
+                        span,
+                        "window function requires a value argument",
+                    ));
+                };
+                let value = self.bind_expr(value_expr, WINDOW_ARGUMENT_CONTEXT)?;
+                let data_type = value.data_type();
+                (vec![value], data_type, None)
+            }
+        };
+        let mut bound_partition = Vec::new();
+        for expr in partition_by {
+            bound_partition.push(self.bind_expr(expr, WINDOW_ARGUMENT_CONTEXT)?);
+        }
+        let mut bound_order = Vec::new();
+        for order in order_by {
+            let expr = self.bind_expr(&order.expr, WINDOW_ARGUMENT_CONTEXT)?;
+            bound_order.push(WindowOrder {
+                expr,
+                descending: order.descending,
+                nulls_first: order.nulls_first.unwrap_or(false),
+            });
+        }
+        let index = self.windows.len();
+        self.windows.push(WindowCall {
+            function,
+            arguments: bound_arguments,
+            partition_by: bound_partition,
+            order_by: bound_order,
+            data_type,
+            offset,
+        });
+        Ok(BoundExpr::Window { index, data_type })
+    }
+
+    /// リテラルを束縛する。
+    fn bind_literal(&self, literal: &Literal, span: Span) -> Result<BoundExpr, BindError> {
+        let value = match literal {
+            Literal::Null => Value::Null,
+            Literal::Boolean(value) => Value::Boolean(*value),
+            Literal::Integer { value, natural } => match natural {
+                Type::Int32 => Value::Int32(i32::try_from(*value).map_err(|_| {
+                    BindError::new(
+                        BindErrorKind::Type,
+                        span,
+                        "integer literal does not fit INTEGER",
+                    )
+                })?),
+                Type::Int64 => Value::Int64(i64::try_from(*value).map_err(|_| {
+                    BindError::new(
+                        BindErrorKind::Type,
+                        span,
+                        "integer literal does not fit BIGINT",
+                    )
+                })?),
+                Type::Int128 => Value::Int128(*value),
+                _ => {
+                    return Err(BindError::new(
+                        BindErrorKind::Type,
+                        span,
+                        "integer literal has an invalid natural type",
+                    ));
+                }
+            },
+            Literal::Decimal(decimal) => Value::Decimal(*decimal),
+            Literal::Float(value) => Value::Float64(*value),
+            Literal::String(value) => Value::Varchar(value.clone()),
+        };
+        Ok(BoundExpr::Literal { value })
+    }
+
+    /// 二項演算を束縛する。
+    fn bind_binary(
+        &mut self,
+        op: BinaryOp,
+        left: BoundExpr,
+        right: BoundExpr,
+        span: Span,
+    ) -> Result<BoundExpr, BindError> {
+        let mut operands = [left, right];
+        adapt_integer_literals(&mut operands);
+        let [left, right] = operands;
+        if op.is_comparison() {
+            let (left, right, _common) = self.cast_pair_to_common(left, right, span)?;
+            return Ok(BoundExpr::Binary {
+                op,
+                left: Box::new(left),
+                right: Box::new(right),
+                result: Type::Boolean,
+            });
+        }
+        let result = cast::binary_result_type(op, left.data_type(), right.data_type())
+            .map_err(|error| BindError::from_type(error, span))?;
+        let left = if result == Type::Null {
+            left
+        } else {
+            cast_to(left, result, span)?
+        };
+        let right = if result == Type::Null {
+            right
+        } else {
+            cast_to(right, result, span)?
+        };
+        Ok(BoundExpr::Binary {
+            op,
+            left: Box::new(left),
+            right: Box::new(right),
+            result,
+        })
+    }
+
+    /// 2 つのオペランドを共通型へ変換する。
+    fn cast_pair_to_common(
+        &self,
+        left: BoundExpr,
+        right: BoundExpr,
+        span: Span,
+    ) -> Result<(BoundExpr, BoundExpr, Type), BindError> {
+        let left_type = left.data_type();
+        let right_type = right.data_type();
+        let common = cast::common_type(left_type, right_type)
+            .ok_or_else(|| BindError::no_common_type(span, left_type, right_type))?;
+        let left = cast_to(left, common, span)?;
+        let right = cast_to(right, common, span)?;
+        Ok((left, right, common))
+    }
+
+    /// 複数のオペランドを共通型へ変換する。
+    fn cast_operands_to_common(
+        &self,
+        mut operands: Vec<BoundExpr>,
+        span: Span,
+    ) -> Result<(Vec<BoundExpr>, Type), BindError> {
+        adapt_integer_literals(&mut operands);
+        let mut common = None;
+        for operand in &operands {
+            let data_type = operand.data_type();
+            common = match common {
+                None => Some(data_type),
+                Some(current) => match cast::common_type(current, data_type) {
+                    Some(next) => Some(next),
+                    None => return Err(BindError::no_common_type(span, current, data_type)),
+                },
+            };
+        }
+        let common = common
+            .ok_or_else(|| BindError::new(BindErrorKind::Type, span, "no operands to compare"))?;
+        let mut casted = Vec::new();
+        for operand in operands {
+            casted.push(cast_to(operand, common, span)?);
+        }
+        Ok((casted, common))
+    }
+
+    /// 集計の位置を返す。同じ集計は再利用する。
+    fn aggregate_index(
+        &mut self,
+        function: AggregateFunction,
+        argument: Option<&BoundExpr>,
+        data_type: Type,
+    ) -> usize {
+        if let Some(index) = self.aggregates.iter().position(|call| {
+            call.function == function
+                && call.argument.as_ref() == argument
+                && call.data_type == data_type
+        }) {
+            return index;
+        }
+        let index = self.aggregates.len();
+        self.aggregates.push(AggregateCall {
+            function,
+            argument: argument.cloned(),
+            data_type,
+        });
+        index
+    }
+
+    /// 集計の出力を参照する式へ書き換える。
+    fn rewrite_grouped(
+        &self,
+        expr: &BoundExpr,
+        group_by: &[BoundExpr],
+        span: Span,
+    ) -> Result<BoundExpr, BindError> {
+        if let Some(index) = group_by.iter().position(|group| group == expr) {
+            return Ok(BoundExpr::Column {
+                index,
+                data_type: expr.data_type(),
+            });
+        }
+        match expr {
+            BoundExpr::Aggregate {
+                index, data_type, ..
+            } => Ok(BoundExpr::Column {
+                index: group_by.len() + *index,
+                data_type: *data_type,
+            }),
+            BoundExpr::Column { index, .. } => Err(BindError::new(
+                BindErrorKind::GroupBy,
+                span,
+                format!(
+                    "column must appear in GROUP BY or be part of an aggregate: {}",
+                    self.scope.columns[*index].name
+                ),
+            )),
+            BoundExpr::Literal { .. } => Ok(expr.clone()),
+            BoundExpr::Cast { expr, to } => Ok(BoundExpr::Cast {
+                expr: Box::new(self.rewrite_grouped(expr, group_by, span)?),
+                to: *to,
+            }),
+            BoundExpr::Binary {
+                op,
+                left,
+                right,
+                result,
+            } => Ok(BoundExpr::Binary {
+                op: *op,
+                left: Box::new(self.rewrite_grouped(left, group_by, span)?),
+                right: Box::new(self.rewrite_grouped(right, group_by, span)?),
+                result: *result,
+            }),
+            BoundExpr::Unary { op, expr, result } => Ok(BoundExpr::Unary {
+                op: *op,
+                expr: Box::new(self.rewrite_grouped(expr, group_by, span)?),
+                result: *result,
+            }),
+            BoundExpr::IsNull { expr, negated } => Ok(BoundExpr::IsNull {
+                expr: Box::new(self.rewrite_grouped(expr, group_by, span)?),
+                negated: *negated,
+            }),
+            BoundExpr::InList {
+                expr,
+                list,
+                negated,
+            } => {
+                let expr = Box::new(self.rewrite_grouped(expr, group_by, span)?);
+                let mut rewritten = Vec::new();
+                for item in list {
+                    rewritten.push(self.rewrite_grouped(item, group_by, span)?);
+                }
+                Ok(BoundExpr::InList {
+                    expr,
+                    list: rewritten,
+                    negated: *negated,
+                })
+            }
+            BoundExpr::Between {
+                expr,
+                low,
+                high,
+                negated,
+            } => {
+                let expr = Box::new(self.rewrite_grouped(expr, group_by, span)?);
+                let low = Box::new(self.rewrite_grouped(low, group_by, span)?);
+                let high = Box::new(self.rewrite_grouped(high, group_by, span)?);
+                Ok(BoundExpr::Between {
+                    expr,
+                    low,
+                    high,
+                    negated: *negated,
+                })
+            }
+            BoundExpr::Subquery { .. } | BoundExpr::Exists { .. } | BoundExpr::Window { .. } => {
+                Ok(expr.clone())
+            }
+            BoundExpr::InSubquery {
+                expr,
+                plan,
+                negated,
+                span,
+            } => Ok(BoundExpr::InSubquery {
+                expr: Box::new(self.rewrite_grouped(expr, group_by, *span)?),
+                plan: plan.clone(),
+                negated: *negated,
+                span: *span,
+            }),
+        }
+    }
+
+    /// ウィンドウ関数の結果を、ウィンドウが出力するカラム参照へ書き換える。
+    fn rewrite_windows(
+        &self,
+        expr: &BoundExpr,
+        base: usize,
+        span: Span,
+    ) -> Result<BoundExpr, BindError> {
+        match expr {
+            BoundExpr::Window { index, data_type } => Ok(BoundExpr::Column {
+                index: base + *index,
+                data_type: *data_type,
+            }),
+            BoundExpr::Column { .. } | BoundExpr::Literal { .. } => Ok(expr.clone()),
+            BoundExpr::Cast { expr, to } => Ok(BoundExpr::Cast {
+                expr: Box::new(self.rewrite_windows(expr, base, span)?),
+                to: *to,
+            }),
+            BoundExpr::Binary {
+                op,
+                left,
+                right,
+                result,
+            } => Ok(BoundExpr::Binary {
+                op: *op,
+                left: Box::new(self.rewrite_windows(left, base, span)?),
+                right: Box::new(self.rewrite_windows(right, base, span)?),
+                result: *result,
+            }),
+            BoundExpr::Unary { op, expr, result } => Ok(BoundExpr::Unary {
+                op: *op,
+                expr: Box::new(self.rewrite_windows(expr, base, span)?),
+                result: *result,
+            }),
+            BoundExpr::IsNull { expr, negated } => Ok(BoundExpr::IsNull {
+                expr: Box::new(self.rewrite_windows(expr, base, span)?),
+                negated: *negated,
+            }),
+            BoundExpr::InList {
+                expr,
+                list,
+                negated,
+            } => {
+                let expr = Box::new(self.rewrite_windows(expr, base, span)?);
+                let mut rewritten = Vec::new();
+                for item in list {
+                    rewritten.push(self.rewrite_windows(item, base, span)?);
+                }
+                Ok(BoundExpr::InList {
+                    expr,
+                    list: rewritten,
+                    negated: *negated,
+                })
+            }
+            BoundExpr::Between {
+                expr,
+                low,
+                high,
+                negated,
+            } => Ok(BoundExpr::Between {
+                expr: Box::new(self.rewrite_windows(expr, base, span)?),
+                low: Box::new(self.rewrite_windows(low, base, span)?),
+                high: Box::new(self.rewrite_windows(high, base, span)?),
+                negated: *negated,
+            }),
+            BoundExpr::Subquery { .. } | BoundExpr::Exists { .. } => Ok(expr.clone()),
+            BoundExpr::InSubquery {
+                expr,
+                plan,
+                negated,
+                span: inner_span,
+            } => Ok(BoundExpr::InSubquery {
+                expr: Box::new(self.rewrite_windows(expr, base, span)?),
+                plan: plan.clone(),
+                negated: *negated,
+                span: *inner_span,
+            }),
+            BoundExpr::Aggregate { .. } => Err(BindError::new(
+                BindErrorKind::Unsupported,
+                span,
+                "window function with aggregate is not supported",
+            )),
+        }
+    }
+}
+
+/// 式が集計を含むかどうかを返す。
+fn contains_aggregate(expr: &BoundExpr) -> bool {
+    match expr {
+        BoundExpr::Aggregate { .. } => true,
+        BoundExpr::Column { .. } | BoundExpr::Literal { .. } => false,
+        BoundExpr::Cast { expr, .. }
+        | BoundExpr::Unary { expr, .. }
+        | BoundExpr::IsNull { expr, .. } => contains_aggregate(expr),
+        BoundExpr::Binary { left, right, .. } => {
+            contains_aggregate(left) || contains_aggregate(right)
+        }
+        BoundExpr::InList { expr, list, .. } => {
+            contains_aggregate(expr) || list.iter().any(contains_aggregate)
+        }
+        BoundExpr::Between {
+            expr, low, high, ..
+        } => contains_aggregate(expr) || contains_aggregate(low) || contains_aggregate(high),
+        BoundExpr::Subquery { .. } | BoundExpr::Exists { .. } | BoundExpr::Window { .. } => false,
+        BoundExpr::InSubquery { expr, .. } => contains_aggregate(expr),
+    }
+}
+
+/// 式が整数リテラルなら値を返す。
+fn integer_literal_value(expr: &Expr) -> Option<i128> {
+    match expr {
+        Expr::Literal {
+            literal: Literal::Integer { value, .. },
+            ..
+        } => Some(*value),
+        _ => None,
+    }
+}
+
+/// 束縛済みの式が整数リテラルなら値を返す。
+fn bound_integer_literal_value(expr: &BoundExpr) -> Option<i128> {
+    match expr {
+        BoundExpr::Literal {
+            value: Value::Int32(value),
+        } => Some(i128::from(*value)),
+        BoundExpr::Literal {
+            value: Value::Int64(value),
+        } => Some(i128::from(*value)),
+        BoundExpr::Literal {
+            value: Value::Int128(value),
+        } => Some(*value),
+        _ => None,
+    }
+}
+
+/// 序数を 0 始まりの位置にする。
+fn ordinal_index(value: i128, len: usize, span: Span, clause: &str) -> Result<usize, BindError> {
+    if value < 1 || value > len as i128 {
+        return Err(BindError::new(
+            BindErrorKind::OrdinalOutOfRange,
+            span,
+            format!("{clause} ordinal is out of range: {value}"),
+        ));
+    }
+    usize::try_from(value - 1).map_err(|_| {
+        BindError::new(
+            BindErrorKind::OrdinalOutOfRange,
+            span,
+            "ordinal is too large",
+        )
+    })
+}
+
+/// 整数リテラルを相手の型に合わせる。
+fn adapt_integer_literals(operands: &mut [BoundExpr]) {
+    let Some(base) = common_type_of_non_integer_literals(operands) else {
+        return;
+    };
+    for operand in operands {
+        if let Some((adapted, _)) = try_adapt_integer_literal(operand.clone(), base) {
+            *operand = adapted;
+        }
+    }
+}
+
+/// 整数リテラル以外のオペランドの共通型を返す。
+fn common_type_of_non_integer_literals(operands: &[BoundExpr]) -> Option<Type> {
+    let mut base = None;
+    for operand in operands {
+        if bound_integer_literal_value(operand).is_some() {
+            continue;
+        }
+        let data_type = operand.data_type();
+        base = match base {
+            None => Some(data_type),
+            Some(current) => cast::common_type(current, data_type),
+        };
+        base?;
+    }
+    base
+}
+
+/// 整数リテラルを対象の型に合わせる。
+fn try_adapt_integer_literal(expr: BoundExpr, target: Type) -> Option<(BoundExpr, Type)> {
+    let value = bound_integer_literal_value(&expr)?;
+    match target {
+        Type::Int32 => i32::try_from(value).ok().map(|value| {
+            (
+                BoundExpr::Literal {
+                    value: Value::Int32(value),
+                },
+                Type::Int32,
+            )
+        }),
+        Type::Int64 => i64::try_from(value).ok().map(|value| {
+            (
+                BoundExpr::Literal {
+                    value: Value::Int64(value),
+                },
+                Type::Int64,
+            )
+        }),
+        Type::Int128 => Some((
+            BoundExpr::Literal {
+                value: Value::Int128(value),
+            },
+            Type::Int128,
+        )),
+        Type::Float32 => Some((
+            BoundExpr::Literal {
+                value: Value::Float32(value as f32),
+            },
+            Type::Float32,
+        )),
+        Type::Float64 => Some((
+            BoundExpr::Literal {
+                value: Value::Float64(value as f64),
+            },
+            Type::Float64,
+        )),
+        _ => None,
+    }
+}
+
+/// 式を対象の型へ変換する。
+fn cast_to(expr: BoundExpr, target: Type, span: Span) -> Result<BoundExpr, BindError> {
+    let from = expr.data_type();
+    if from == target {
+        return Ok(expr);
+    }
+    if !cast::implicit_cast(from, target) {
+        return Err(BindError::new(
+            BindErrorKind::Type,
+            span,
+            format!("cannot cast {from} to {target}"),
+        ));
+    }
+    Ok(BoundExpr::Cast {
+        expr: Box::new(expr),
+        to: target,
+    })
+}
+
+/// 述語が真偽値または NULL かどうかを確かめる。
+fn join_type_of(kind: JoinKind) -> JoinType {
+    match kind {
+        JoinKind::Inner => JoinType::Inner,
+        JoinKind::Left => JoinType::Left,
+        JoinKind::Right => JoinType::Right,
+        JoinKind::Full => JoinType::Full,
+        JoinKind::Cross => JoinType::Cross,
+    }
+}
+
+/// 集合演算の種類をプランの種類へ変換する。
+fn set_operator_of(kind: SetOperationKind) -> SetOperator {
+    match kind {
+        SetOperationKind::Union => SetOperator::Union,
+        SetOperationKind::Intersect => SetOperator::Intersect,
+        SetOperationKind::Except => SetOperator::Except,
+    }
+}
+
+/// 集合演算のオペランドのカラムを共通型へ変換する。
+fn cast_plan_columns(
+    plan: LogicalPlan,
+    columns: &[OutputColumn],
+    target_types: &[Type],
+) -> LogicalPlan {
+    let needs_cast = columns
+        .iter()
+        .zip(target_types)
+        .any(|(column, target)| column.data_type != *target);
+    if !needs_cast {
+        return plan;
+    }
+    let expressions = columns
+        .iter()
+        .enumerate()
+        .map(|(index, column)| {
+            let column_expr = BoundExpr::Column {
+                index,
+                data_type: column.data_type,
+            };
+            if column.data_type == target_types[index] {
+                column_expr
+            } else {
+                BoundExpr::Cast {
+                    expr: Box::new(column_expr),
+                    to: target_types[index],
+                }
+            }
+        })
+        .collect();
+    LogicalPlan::Project {
+        input: Box::new(plan),
+        expressions,
+        visible: columns.len(),
+    }
+}
+
+/// サブクエリのプランを、見えるカラムだけを出力するように包む。
+fn wrap_query_plan_visible(mut plan: QueryPlan) -> QueryPlan {
+    plan.plan = project_visible(plan.plan, &plan.output_columns);
+    plan
+}
+
+/// サブクエリの 1 カラムを指定の型へ変換する。
+fn cast_query_plan_column(plan: QueryPlan, target: Type) -> QueryPlan {
+    let QueryPlan {
+        plan: logical,
+        mut output_columns,
+    } = plan;
+    let from = output_columns[0].data_type;
+    let logical = project_visible(logical, &output_columns);
+    if from == target {
+        return QueryPlan {
+            plan: logical,
+            output_columns,
+        };
+    }
+    output_columns[0].data_type = target;
+    let cast = BoundExpr::Cast {
+        expr: Box::new(BoundExpr::Column {
+            index: 0,
+            data_type: from,
+        }),
+        to: target,
+    };
+    QueryPlan {
+        plan: LogicalPlan::Project {
+            input: Box::new(logical),
+            expressions: vec![cast],
+            visible: 1,
+        },
+        output_columns,
+    }
+}
+
+/// プランの先頭から、指定したカラムだけを出力する射影を被せる。
+fn project_visible(plan: LogicalPlan, columns: &[OutputColumn]) -> LogicalPlan {
+    let expressions = columns
+        .iter()
+        .enumerate()
+        .map(|(index, column)| BoundExpr::Column {
+            index,
+            data_type: column.data_type,
+        })
+        .collect();
+    LogicalPlan::Project {
+        input: Box::new(plan),
+        expressions,
+        visible: columns.len(),
+    }
+}
+
+/// 式の型が合わない場合にキャストする。
+fn cast_expr_to(expr: BoundExpr, target: Type) -> BoundExpr {
+    if expr.data_type() == target {
+        expr
+    } else {
+        BoundExpr::Cast {
+            expr: Box::new(expr),
+            to: target,
+        }
+    }
+}
+
+fn require_boolean(expr: &BoundExpr, span: Span, clause: &str) -> Result<(), BindError> {
+    let data_type = expr.data_type();
+    if matches!(data_type, Type::Boolean | Type::Null) {
+        Ok(())
+    } else {
+        Err(BindError::new(
+            BindErrorKind::Type,
+            span,
+            format!("{clause} predicate must be boolean: {data_type}"),
+        ))
+    }
+}
+
+/// LIMIT または OFFSET の値を取り出す。
+fn extract_limit(expr: &Expr, name: &str) -> Result<usize, BindError> {
+    match expr {
+        Expr::Literal {
+            literal: Literal::Integer { value, .. },
+            span,
+        } => {
+            if *value < 0 {
+                return Err(BindError::new(
+                    BindErrorKind::Limit,
+                    *span,
+                    format!("{name} must not be negative: {value}"),
+                ));
+            }
+            Ok(usize::try_from(*value).unwrap_or(usize::MAX))
+        }
+        other => Err(BindError::new(
+            BindErrorKind::Unsupported,
+            other.span(),
+            format!("{name} expression must be an integer literal"),
+        )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use alloc::string::String;
+    use alloc::vec;
+    use alloc::vec::Vec;
+
+    use super::{BindError, BindErrorKind, bind};
+    use crate::aggregate::AggregateFunction;
+    use crate::operator::BinaryOp;
+    use crate::parser::parse;
+    use crate::plan::{BoundExpr, LogicalPlan, QueryPlan};
+    use crate::schema::{ColumnDef, TableSchema};
+    use crate::types::Type;
+    use crate::value::Value;
+
+    fn schema() -> TableSchema {
+        TableSchema {
+            name: String::from("events"),
+            columns: vec![
+                ColumnDef {
+                    name: String::from("id"),
+                    data_type: Type::Int64,
+                    nullable: false,
+                },
+                ColumnDef {
+                    name: String::from("kind"),
+                    data_type: Type::Varchar,
+                    nullable: false,
+                },
+                ColumnDef {
+                    name: String::from("value"),
+                    data_type: Type::Int32,
+                    nullable: true,
+                },
+                ColumnDef {
+                    name: String::from("score"),
+                    data_type: Type::Float32,
+                    nullable: true,
+                },
+                ColumnDef {
+                    name: String::from("flag"),
+                    data_type: Type::Boolean,
+                    nullable: true,
+                },
+                ColumnDef {
+                    name: String::from("big"),
+                    data_type: Type::Int64,
+                    nullable: true,
+                },
+            ],
+        }
+    }
+
+    fn plan(source: &str) -> QueryPlan {
+        let schema = schema();
+        let statement = parse(source).expect("解析できる");
+        bind(&schema, &statement).expect("束縛できる")
+    }
+
+    fn bind_error(source: &str) -> BindError {
+        let schema = schema();
+        let statement = parse(source).expect("解析できる");
+        bind(&schema, &statement).expect_err("束縛できない")
+    }
+
+    fn error_kind(source: &str) -> BindErrorKind {
+        bind_error(source).kind
+    }
+
+    #[test]
+    fn binds_a_simple_select() {
+        // 単純な選択を束縛する
+        let result = plan("SELECT id, kind FROM events");
+        assert_eq!(result.output_columns.len(), 2, "2 列");
+        assert_eq!(result.output_columns[0].name, "id", "1 列目の名前");
+        assert_eq!(
+            result.output_columns[0].data_type,
+            Type::Int64,
+            "1 列目の型"
+        );
+        assert_eq!(result.output_columns[1].name, "kind", "2 列目の名前");
+        assert_eq!(
+            result.output_columns[1].data_type,
+            Type::Varchar,
+            "2 列目の型"
+        );
+        match result.plan {
+            LogicalPlan::Project {
+                expressions,
+                visible,
+                ..
+            } => {
+                assert_eq!(visible, 2, "見える列は 2");
+                assert_eq!(expressions.len(), 2, "式は 2");
+                assert!(
+                    matches!(
+                        expressions[0],
+                        BoundExpr::Column {
+                            index: 0,
+                            data_type: Type::Int64
+                        }
+                    ),
+                    "id の参照"
+                );
+                assert!(
+                    matches!(
+                        expressions[1],
+                        BoundExpr::Column {
+                            index: 1,
+                            data_type: Type::Varchar
+                        }
+                    ),
+                    "kind の参照"
+                );
+            }
+            other => panic!("Project ではない: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn expands_wildcards() {
+        // * と t.* を展開する
+        let result = plan("SELECT * FROM events");
+        let names: Vec<&str> = result
+            .output_columns
+            .iter()
+            .map(|column| column.name.as_str())
+            .collect();
+        assert_eq!(
+            names,
+            vec!["id", "kind", "value", "score", "flag", "big"],
+            "すべてのカラムを順に展開する"
+        );
+        let result = plan("SELECT e.* FROM events AS e");
+        assert_eq!(result.output_columns.len(), 6, "別名付きの * も展開する");
+        assert_eq!(
+            error_kind("SELECT x.* FROM events AS e"),
+            BindErrorKind::UnknownTable,
+            "未知の別名を拒否する"
+        );
+    }
+
+    #[test]
+    fn resolves_table_qualifiers() {
+        // テーブル名と別名でカラムを解決する
+        assert_eq!(
+            plan("SELECT events.id FROM events").output_columns[0].name,
+            "id",
+            "テーブル名で修飾する"
+        );
+        assert_eq!(
+            plan("SELECT e.id FROM events AS e").output_columns[0].name,
+            "id",
+            "別名で修飾する"
+        );
+        assert_eq!(
+            error_kind("SELECT events.id FROM events AS e"),
+            BindErrorKind::UnknownTable,
+            "別名を付けたら元のテーブル名は使えない"
+        );
+        assert_eq!(
+            error_kind("SELECT id FROM other"),
+            BindErrorKind::UnknownTable,
+            "未知のテーブルを拒否する"
+        );
+    }
+
+    #[test]
+    fn rejects_unknown_and_ambiguous_columns() {
+        // 未知のカラムと大小文字だけが違うカラムを拒否する
+        assert_eq!(
+            error_kind("SELECT missing FROM events"),
+            BindErrorKind::UnknownColumn,
+            "未知のカラム"
+        );
+        let schema = TableSchema {
+            name: String::from("t"),
+            columns: vec![
+                ColumnDef {
+                    name: String::from("a"),
+                    data_type: Type::Int32,
+                    nullable: false,
+                },
+                ColumnDef {
+                    name: String::from("A"),
+                    data_type: Type::Int32,
+                    nullable: false,
+                },
+            ],
+        };
+        let statement = parse("SELECT a FROM t").expect("解析できる");
+        let error = bind(&schema, &statement).expect_err("束縛できない");
+        assert_eq!(error.kind, BindErrorKind::AmbiguousColumn, "曖昧なカラム");
+        let statement = parse("SELECT * FROM t").expect("解析できる");
+        let result = bind(&schema, &statement).expect("束縛できる");
+        assert_eq!(result.output_columns.len(), 2, "* は両方を返す");
+    }
+
+    #[test]
+    fn uses_aliases_and_output_names() {
+        // 別名と式の出力名を確かめる
+        let result = plan("SELECT id AS x, kind AS \"K\" FROM events");
+        assert_eq!(result.output_columns[0].name, "x", "別名");
+        assert_eq!(result.output_columns[1].name, "K", "引用符付きの別名");
+        let result = plan("SELECT id + 1 FROM events");
+        assert_eq!(result.output_columns[0].name, "(id + 1)", "式の出力名");
+        assert_eq!(result.output_columns[0].data_type, Type::Int64, "式の型");
+        let result = plan("SELECT value + 1, count(*) FROM events GROUP BY value + 1");
+        let names: Vec<&str> = result
+            .output_columns
+            .iter()
+            .map(|column| column.name.as_str())
+            .collect();
+        assert_eq!(
+            names,
+            vec!["(value + 1)", "count_star()"],
+            "式と集計の出力名"
+        );
+    }
+
+    #[test]
+    fn binds_group_by_and_aggregates() {
+        // GROUP BY と集計を束縛する
+        let result =
+            plan("SELECT kind, count(*) AS n, sum(big) AS total FROM events GROUP BY kind");
+        assert_eq!(result.output_columns.len(), 3, "3 列");
+        assert_eq!(result.output_columns[0].name, "kind", "1 列目");
+        assert_eq!(
+            result.output_columns[0].data_type,
+            Type::Varchar,
+            "1 列目の型"
+        );
+        assert_eq!(result.output_columns[1].name, "n", "2 列目");
+        assert_eq!(
+            result.output_columns[1].data_type,
+            Type::Int64,
+            "2 列目の型"
+        );
+        assert_eq!(result.output_columns[2].name, "total", "3 列目");
+        assert_eq!(
+            result.output_columns[2].data_type,
+            Type::Int128,
+            "3 列目の型"
+        );
+        match result.plan {
+            LogicalPlan::Project {
+                expressions, input, ..
+            } => {
+                assert_eq!(expressions.len(), 3, "式は 3");
+                assert!(
+                    matches!(
+                        expressions[0],
+                        BoundExpr::Column {
+                            index: 0,
+                            data_type: Type::Varchar
+                        }
+                    ),
+                    "グループキーの参照"
+                );
+                assert!(
+                    matches!(
+                        expressions[1],
+                        BoundExpr::Column {
+                            index: 1,
+                            data_type: Type::Int64
+                        }
+                    ),
+                    "count(*) の参照"
+                );
+                assert!(
+                    matches!(
+                        expressions[2],
+                        BoundExpr::Column {
+                            index: 2,
+                            data_type: Type::Int128
+                        }
+                    ),
+                    "sum(big) の参照"
+                );
+                match *input {
+                    LogicalPlan::Aggregate {
+                        group_by,
+                        aggregates,
+                        ..
+                    } => {
+                        assert_eq!(group_by.len(), 1, "グループキーは 1");
+                        assert_eq!(aggregates.len(), 2, "集計は 2");
+                        assert_eq!(
+                            aggregates[0].function,
+                            AggregateFunction::Count,
+                            "1 つ目の集計"
+                        );
+                        assert_eq!(aggregates[0].data_type, Type::Int64, "count の型");
+                        assert_eq!(
+                            aggregates[1].function,
+                            AggregateFunction::Sum,
+                            "2 つ目の集計"
+                        );
+                        assert_eq!(aggregates[1].data_type, Type::Int128, "sum の型");
+                    }
+                    other => panic!("Aggregate ではない: {other:?}"),
+                }
+            }
+            other => panic!("Project ではない: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn binds_having_and_order_by() {
+        // HAVING と ORDER BY を束縛する
+        let result = plan(
+            "SELECT kind, count(*) AS n FROM events GROUP BY kind HAVING count(*) > 1 ORDER BY n DESC LIMIT 10 OFFSET 5",
+        );
+        assert_eq!(result.output_columns.len(), 2, "2 列");
+        match result.plan {
+            LogicalPlan::Limit {
+                limit,
+                offset,
+                input,
+            } => {
+                assert_eq!(limit, Some(10), "LIMIT");
+                assert_eq!(offset, 5, "OFFSET");
+                match *input {
+                    LogicalPlan::Sort { keys, input } => {
+                        assert_eq!(keys.len(), 1, "並び替えのキーは 1");
+                        assert_eq!(keys[0].column_index, 1, "n を並び替える");
+                        assert!(keys[0].descending, "降順");
+                        assert!(!keys[0].nulls_first, "NULLS LAST が既定");
+                        match *input {
+                            LogicalPlan::Project { input, visible, .. } => {
+                                assert_eq!(visible, 2, "見える列は 2");
+                                match *input {
+                                    LogicalPlan::Having { predicate, .. } => {
+                                        assert!(
+                                            matches!(
+                                                predicate,
+                                                BoundExpr::Binary {
+                                                    op: BinaryOp::Gt,
+                                                    left,
+                                                    right,
+                                                    result: Type::Boolean
+                                                } if matches!(
+                                                    *left,
+                                                    BoundExpr::Column {
+                                                        index: 1,
+                                                        data_type: Type::Int64
+                                                    }
+                                                ) && matches!(
+                                                    *right,
+                                                    BoundExpr::Literal {
+                                                        value: Value::Int64(1)
+                                                    }
+                                                )
+                                            ),
+                                            "count(*) > 1"
+                                        );
+                                    }
+                                    other => panic!("Having ではない: {other:?}"),
+                                }
+                            }
+                            other => panic!("Project ではない: {other:?}"),
+                        }
+                    }
+                    other => panic!("Sort ではない: {other:?}"),
+                }
+            }
+            other => panic!("Limit ではない: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn binds_hidden_order_expressions() {
+        // 選択リストにない ORDER BY の式を隠しカラムにする
+        let result = plan("SELECT kind FROM events ORDER BY id");
+        assert_eq!(result.output_columns.len(), 1, "出力は 1 列");
+        match result.plan {
+            LogicalPlan::Sort { keys, input } => {
+                assert_eq!(keys.len(), 1, "並び替えのキーは 1");
+                assert_eq!(keys[0].column_index, 1, "隠しカラムを参照する");
+                match *input {
+                    LogicalPlan::Project {
+                        expressions,
+                        visible,
+                        ..
+                    } => {
+                        assert_eq!(visible, 1, "見える列は 1");
+                        assert_eq!(expressions.len(), 2, "隠しカラムを含めて 2");
+                        assert!(
+                            matches!(
+                                expressions[1],
+                                BoundExpr::Column {
+                                    index: 0,
+                                    data_type: Type::Int64
+                                }
+                            ),
+                            "id の隠しカラム"
+                        );
+                    }
+                    other => panic!("Project ではない: {other:?}"),
+                }
+            }
+            other => panic!("Sort ではない: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn resolves_order_by_aliases_and_ordinals() {
+        // ORDER BY の別名と序数を解決する
+        let result = plan("SELECT kind AS k FROM events ORDER BY k");
+        match result.plan {
+            LogicalPlan::Sort { keys, .. } => {
+                assert_eq!(keys[0].column_index, 0, "別名 k")
+            }
+            other => panic!("Sort ではない: {other:?}"),
+        }
+        let result = plan("SELECT kind AS k FROM events ORDER BY 1");
+        match result.plan {
+            LogicalPlan::Sort { keys, .. } => {
+                assert_eq!(keys[0].column_index, 0, "序数 1")
+            }
+            other => panic!("Sort ではない: {other:?}"),
+        }
+        assert_eq!(
+            error_kind("SELECT kind AS k FROM events ORDER BY 2"),
+            BindErrorKind::OrdinalOutOfRange,
+            "範囲外の序数"
+        );
+    }
+
+    #[test]
+    fn resolves_group_by_aliases_and_ordinals() {
+        // GROUP BY の別名と序数を解決する
+        let result = plan("SELECT kind AS k, count(*) FROM events GROUP BY k");
+        match result.plan {
+            LogicalPlan::Project { input, .. } => match *input {
+                LogicalPlan::Aggregate { group_by, .. } => {
+                    assert_eq!(group_by.len(), 1, "別名 k でグループ化する")
+                }
+                other => panic!("Aggregate ではない: {other:?}"),
+            },
+            other => panic!("Project ではない: {other:?}"),
+        }
+        let result = plan("SELECT kind AS k, count(*) FROM events GROUP BY 1");
+        match result.plan {
+            LogicalPlan::Project { input, .. } => match *input {
+                LogicalPlan::Aggregate { group_by, .. } => {
+                    assert_eq!(group_by.len(), 1, "序数 1 でグループ化する")
+                }
+                other => panic!("Aggregate ではない: {other:?}"),
+            },
+            other => panic!("Project ではない: {other:?}"),
+        }
+        assert_eq!(
+            error_kind("SELECT kind AS k, count(*) FROM events GROUP BY 2"),
+            BindErrorKind::Aggregate,
+            "集計を GROUP BY の序数にすると拒否する"
+        );
+        assert_eq!(
+            error_kind("SELECT kind AS k, count(*) FROM events GROUP BY 3"),
+            BindErrorKind::OrdinalOutOfRange,
+            "範囲外の序数"
+        );
+    }
+
+    #[test]
+    fn rejects_group_by_violations() {
+        // GROUP BY の規則に反する式を拒否する
+        assert_eq!(
+            error_kind("SELECT id FROM events GROUP BY kind"),
+            BindErrorKind::GroupBy,
+            "グループ化されていないカラム"
+        );
+        assert!(
+            plan("SELECT id + 1 FROM events GROUP BY id + 1")
+                .output_columns
+                .len()
+                == 1,
+            "同じ式なら許す"
+        );
+        assert_eq!(
+            error_kind("SELECT id FROM events GROUP BY id + 1"),
+            BindErrorKind::GroupBy,
+            "式の一部のカラムだけでは許さない"
+        );
+        assert_eq!(
+            error_kind("SELECT id + 2 FROM events GROUP BY id + 1"),
+            BindErrorKind::GroupBy,
+            "別の式は許さない"
+        );
+    }
+
+    #[test]
+    fn rejects_having_without_group_or_aggregate() {
+        // GROUP BY も集計もない HAVING を拒否する
+        assert_eq!(
+            error_kind("SELECT id FROM events HAVING id > 1"),
+            BindErrorKind::HavingWithoutAggregate,
+            "HAVING だけでは拒否する"
+        );
+    }
+
+    #[test]
+    fn rejects_distinct_order_by_outside_select() {
+        // DISTINCT で選択リストにない ORDER BY を拒否する
+        assert_eq!(
+            error_kind("SELECT DISTINCT kind FROM events ORDER BY id"),
+            BindErrorKind::Unsupported,
+            "選択リストにない式"
+        );
+        assert!(
+            plan("SELECT DISTINCT kind FROM events ORDER BY kind")
+                .output_columns
+                .len()
+                == 1,
+            "選択リストにある式は許す"
+        );
+    }
+
+    #[test]
+    fn rejects_nested_aggregates() {
+        // 入れ子の集計を拒否する
+        assert_eq!(
+            error_kind("SELECT sum(count(*)) FROM events"),
+            BindErrorKind::Aggregate,
+            "入れ子の集計"
+        );
+    }
+
+    #[test]
+    fn rejects_non_boolean_predicates() {
+        // 真偽値でない述語を拒否する
+        assert_eq!(
+            error_kind("SELECT id FROM events WHERE value"),
+            BindErrorKind::Type,
+            "WHERE の型"
+        );
+        assert_eq!(
+            error_kind("SELECT count(*) FROM events HAVING count(*)"),
+            BindErrorKind::Type,
+            "HAVING の型"
+        );
+    }
+
+    #[test]
+    fn adapts_integer_literals() {
+        // 整数リテラルを相手の型に合わせる
+        assert_eq!(
+            plan("SELECT value + 1 FROM events").output_columns[0].data_type,
+            Type::Int32,
+            "INTEGER と INTEGER"
+        );
+        assert_eq!(
+            plan("SELECT score + 1 FROM events").output_columns[0].data_type,
+            Type::Float32,
+            "FLOAT と整数リテラル"
+        );
+        assert_eq!(
+            plan("SELECT value + 2147483648 FROM events").output_columns[0].data_type,
+            Type::Int64,
+            "INTEGER を超えるリテラル"
+        );
+        assert_eq!(
+            plan("SELECT value + 1.5e0 FROM events").output_columns[0].data_type,
+            Type::Float64,
+            "DOUBLE と整数リテラル"
+        );
+        assert_eq!(
+            error_kind("SELECT value + 1.5 FROM events"),
+            BindErrorKind::Type,
+            "DECIMAL を返す加算は拒否する"
+        );
+    }
+
+    #[test]
+    fn compares_with_decimal_literals() {
+        // DECIMAL リテラルとの比較を束縛する
+        let result = plan("SELECT value = 1.5 FROM events");
+        assert_eq!(
+            result.output_columns[0].data_type,
+            Type::Boolean,
+            "比較の型"
+        );
+        let result = plan("SELECT id BETWEEN 1.5 AND 2.5 FROM events");
+        assert_eq!(
+            result.output_columns[0].data_type,
+            Type::Boolean,
+            "BETWEEN の型"
+        );
+    }
+
+    #[test]
+    fn rejects_decimal_results() {
+        // DECIMAL を結果型にしない
+        assert_eq!(
+            error_kind("SELECT 1.5 FROM events"),
+            BindErrorKind::Unsupported,
+            "DECIMAL リテラルを選択する"
+        );
+        assert_eq!(
+            error_kind("SELECT 1.5 AS x FROM events"),
+            BindErrorKind::Unsupported,
+            "別名付きの DECIMAL を選択する"
+        );
+        assert_eq!(
+            plan("SELECT 1.5 = 1.5 FROM events").output_columns[0].data_type,
+            Type::Boolean,
+            "比較は BOOLEAN"
+        );
+        assert_eq!(
+            plan("SELECT 1.5 / 2 FROM events").output_columns[0].data_type,
+            Type::Float64,
+            "除算は DOUBLE"
+        );
+        assert_eq!(
+            plan("SELECT avg(1.5) FROM events").output_columns[0].data_type,
+            Type::Float64,
+            "avg は DOUBLE"
+        );
+        assert_eq!(
+            plan("SELECT count(1.5) FROM events").output_columns[0].data_type,
+            Type::Int64,
+            "count は BIGINT"
+        );
+        assert_eq!(
+            plan("SELECT 1.5 IS NULL FROM events").output_columns[0].data_type,
+            Type::Boolean,
+            "IS NULL は BOOLEAN"
+        );
+    }
+
+    #[test]
+    fn binds_boolean_logic_and_null() {
+        // 真偽値の論理と NULL を束縛する
+        assert!(
+            plan("SELECT id FROM events WHERE flag")
+                .output_columns
+                .len()
+                == 1,
+            "真偽値カラム"
+        );
+        assert!(
+            plan("SELECT id FROM events WHERE NOT flag")
+                .output_columns
+                .len()
+                == 1,
+            "論理否定"
+        );
+        assert!(
+            plan("SELECT id FROM events WHERE flag IS NULL")
+                .output_columns
+                .len()
+                == 1,
+            "IS NULL"
+        );
+        assert!(
+            plan("SELECT id FROM events WHERE flag AND value > 1")
+                .output_columns
+                .len()
+                == 1,
+            "論理積"
+        );
+        assert_eq!(
+            error_kind("SELECT id FROM events WHERE flag AND value"),
+            BindErrorKind::Type,
+            "真偽値でないオペランド"
+        );
+    }
+
+    #[test]
+    fn binds_in_and_between() {
+        // IN と BETWEEN を束縛する
+        assert!(
+            plan("SELECT id FROM events WHERE kind IN ('a', 'b')")
+                .output_columns
+                .len()
+                == 1,
+            "文字列の IN"
+        );
+        assert!(
+            plan("SELECT id FROM events WHERE id IN (1, 2)")
+                .output_columns
+                .len()
+                == 1,
+            "整数の IN"
+        );
+        assert!(
+            plan("SELECT id FROM events WHERE score IN (1, 2)")
+                .output_columns
+                .len()
+                == 1,
+            "FLOAT の IN"
+        );
+        assert!(
+            plan("SELECT id FROM events WHERE id BETWEEN 1 AND 2")
+                .output_columns
+                .len()
+                == 1,
+            "BETWEEN"
+        );
+        assert_eq!(
+            error_kind("SELECT id FROM events WHERE kind IN (1, 2)"),
+            BindErrorKind::Type,
+            "共通型がない IN"
+        );
+    }
+
+    #[test]
+    fn binds_aggregate_types() {
+        // 集計の返り値型を確かめる
+        let result = plan(
+            "SELECT count(*), sum(value), sum(score), avg(value), min(value), max(kind), sum(flag) FROM events",
+        );
+        let types: Vec<Type> = result
+            .output_columns
+            .iter()
+            .map(|column| column.data_type)
+            .collect();
+        assert_eq!(
+            types,
+            vec![
+                Type::Int64,
+                Type::Int128,
+                Type::Float64,
+                Type::Float64,
+                Type::Int32,
+                Type::Varchar,
+                Type::Int128
+            ],
+            "集計の型"
+        );
+        assert_eq!(
+            error_kind("SELECT sum(1.5) FROM events"),
+            BindErrorKind::Type,
+            "DECIMAL の sum は拒否する"
+        );
+        assert_eq!(
+            plan("SELECT avg(1.5) FROM events").output_columns[0].data_type,
+            Type::Float64,
+            "DECIMAL の avg は DOUBLE"
+        );
+    }
+
+    #[test]
+    fn deduplicates_aggregates() {
+        // 同じ集計を再利用する
+        let result = plan("SELECT count(*) AS a, count(*) AS b FROM events");
+        match result.plan {
+            LogicalPlan::Project { input, .. } => match *input {
+                LogicalPlan::Aggregate { aggregates, .. } => {
+                    assert_eq!(aggregates.len(), 1, "同じ集計は 1 つ")
+                }
+                other => panic!("Aggregate ではない: {other:?}"),
+            },
+            other => panic!("Project ではない: {other:?}"),
+        }
+        let result = plan("SELECT count(*) AS n FROM events HAVING count(*) > 1");
+        match result.plan {
+            LogicalPlan::Project { input, .. } => match *input {
+                LogicalPlan::Having { input, .. } => match *input {
+                    LogicalPlan::Aggregate { aggregates, .. } => {
+                        assert_eq!(aggregates.len(), 1, "HAVING と共有する")
+                    }
+                    other => panic!("Aggregate ではない: {other:?}"),
+                },
+                other => panic!("Having ではない: {other:?}"),
+            },
+            other => panic!("Project ではない: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn checks_limit_and_offset() {
+        // LIMIT と OFFSET を確かめる
+        let result = plan("SELECT id FROM events LIMIT 10");
+        match result.plan {
+            LogicalPlan::Limit { limit, offset, .. } => {
+                assert_eq!(limit, Some(10), "LIMIT");
+                assert_eq!(offset, 0, "OFFSET は 0");
+            }
+            other => panic!("Limit ではない: {other:?}"),
+        }
+        let result = plan("SELECT id FROM events OFFSET 5");
+        match result.plan {
+            LogicalPlan::Limit { limit, offset, .. } => {
+                assert_eq!(limit, None, "LIMIT なし");
+                assert_eq!(offset, 5, "OFFSET");
+            }
+            other => panic!("Limit ではない: {other:?}"),
+        }
+        assert_eq!(
+            error_kind("SELECT id FROM events LIMIT 1 + 1"),
+            BindErrorKind::Unsupported,
+            "式の LIMIT は未対応"
+        );
+        assert_eq!(
+            error_kind("SELECT id FROM events LIMIT -1"),
+            BindErrorKind::Limit,
+            "負の LIMIT"
+        );
+    }
+
+    #[test]
+    fn binds_quoted_identifiers() {
+        // 引用符付きの識別子を束縛する
+        let result = plan("SELECT \"id\" FROM \"events\"");
+        assert_eq!(result.output_columns[0].name, "id", "引用符を外す");
+    }
+}

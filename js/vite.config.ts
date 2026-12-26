@@ -1,5 +1,5 @@
 import { readFile } from "node:fs/promises";
-import { basename, dirname, resolve } from "node:path";
+import { basename, dirname, relative, resolve } from "node:path";
 
 import { defineConfig } from "vite-plus";
 import { Rolldown } from "vite-plus/pack";
@@ -64,6 +64,13 @@ async function bundleWorker(workerPath: string): Promise<string> {
   }
 }
 
+/** ワーカーを出力するときのファイル名を返す */
+function workerFileName(workerPath: string): string {
+  const sourceRoot = resolve(import.meta.dirname, "src");
+  const relativePath = relative(sourceRoot, workerPath).replaceAll("\\", "/");
+  return `${relativePath.replace(/\.ts$/u, "").replaceAll("/", "-")}.js`;
+}
+
 /**
  * ワーカーと .wasm を、配布物に同梱するためのプラグイン
  *
@@ -94,7 +101,7 @@ function akeAssetPlugin(): {
       const reference = this.emitFile({
         type: "asset",
         source: isWorker ? await bundleWorker(path) : await readFile(path),
-        fileName: isWorker ? "worker.js" : basename(path),
+        fileName: isWorker ? workerFileName(path) : basename(path),
       });
       return `export default import.meta.ROLLUP_FILE_URL_${reference};`;
     },
@@ -124,12 +131,24 @@ export default defineConfig({
     // import の並び順は、lint ではなくフォーマッタで揃える
     sortImports: true,
     // src/wasm は ake-wasm から生成したコードであり、整形しない
-    ignorePatterns: ["dist/**", "test-results/**", "playwright-report/**", "src/wasm/**"],
+    ignorePatterns: [
+      "dist/**",
+      "test-results/**",
+      "playwright-report/**",
+      "src/wasm/**",
+      "src/wasm-sql/**",
+    ],
   },
   // ===== oxlint =====
   lint: {
     // src/wasm は ake-wasm から生成したコードであり、lint しない
-    ignorePatterns: ["dist/**", "test-results/**", "playwright-report/**", "src/wasm/**"],
+    ignorePatterns: [
+      "dist/**",
+      "test-results/**",
+      "playwright-report/**",
+      "src/wasm/**",
+      "src/wasm-sql/**",
+    ],
     options: {
       // 型情報を使う lint を有効化する
       typeAware: true,

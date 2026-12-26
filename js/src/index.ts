@@ -55,4 +55,11 @@ export { Table } from "./table.ts";
 export { JsonTable } from "./json.ts";
 export type { JsonColumn, JsonColumnType, JsonSchema } from "./json.ts";
 export type { BatchOf, ColumnType, RowOf, Schema } from "./schema.ts";
+export type {
+  QueryColumn,
+  QueryColumnType,
+  QueryColumnValues,
+  QueryOptions,
+  QueryResult,
+} from "./sql/types.ts";
 export type { CompactionResult, StartupExpiryCandidates } from "./wasm.ts";

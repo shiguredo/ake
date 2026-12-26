@@ -77,3 +77,11 @@ pub fn build_deletion_vectors(request: &str) -> Result<Vec<u8>, JsError> {
 pub fn verify_deletion_vector(blob: &[u8]) -> Result<(), JsError> {
     ake::puffin::verify_deletion_vector(blob).map_err(|error| JsError::new(&error))
 }
+
+/// 削除ベクターの Blob を読み、削除する行の位置を返す。
+///
+/// 長さ、Magic、CRC-32 を検証し、壊れている場合はエラーを返す。返す位置は昇順である。
+#[wasm_bindgen(js_name = decodeDeletionVector)]
+pub fn decode_deletion_vector(blob: &[u8]) -> Result<Vec<u64>, JsError> {
+    ake::puffin::decode_deletion_vector(blob).map_err(|error| JsError::new(&error))
+}

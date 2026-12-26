@@ -166,6 +166,7 @@ const store = await Store.open({
 | `openJsonTable(name, schema, options?)` | JSON のテキストを行として取り込むテーブルを開く。登録が成功してから解決する。同じ名前をスカラーカラムのテーブルとして登録済みの場合は `TableKindMismatchError` でリジェクトする。`options.partition` には時間 transform だけを指定でき、省略すると `hour` になる。保持期間がその時間 transform のウィンドウの最小幅より短い場合は `RetentionShorterThanPartitionUnitError` でリジェクトする。カタログまたは共有しているエンジンの既存の登録のスキーマと違う場合は `SchemaMismatchError` でリジェクトする |
 | `read(table, options?)` | 現在のカタログが参照する行を返す。スカラーカラムのテーブルでは、ユーザーが定義したカラムの行を返す。JSON テーブルでは、payload の JSON をそのまま返す。`options.where` にフィルタを渡すと、統計から一致する行がないと分かるファイルを読まず、残りのファイルでも行を絞り込む。JSON テーブルでは `where` を受け付けない。Deletion Vectors に記録された行は除く |
 | `readStream(table, options?)` | 現在のカタログが参照する行を、1 ファイルずつ読みながら返す非同期の反復子を返す。`options.where` は `read` と同じである。すべての行をメモリに載せない。JSON テーブルでも `read()` と同じ payload を返す。JSON テーブルでは `where` を受け付けない |
+| `query(sql, options?)` | DuckDB-Wasm 互換 SQL のほんの一部でテーブルを読み、列指向の結果を返す。`FROM` と `JOIN` にはテーブル名を指定する。SQL の Wasm を専用の Worker で読み込み、クエリのたびに取得する。詳細は [SQL リファレンス](SQL.md) を参照 |
 | `deleteWhere(table, predicate)` | 述語に一致する行を削除し、削除した行数を返す。スカラーカラムのテーブルと、JSON テーブルの型付きカラムを対象にする。このストアの `snapshot()` を開いたまま呼ぶと、待たずに `SnapshotOpenError` でリジェクトする |
 | `alterPartition(name, partition)` | テーブルの partition spec を変更し、新しい spec の ID を返す。指定が履歴の既存の spec と同じ場合は、履歴を増やさずにその spec へ切り替える。詳細は「パーティションの変更」を参照 |
 | `onDropped` | 行を保存できずに捨てたときに呼ばれる関数を設定する |
@@ -478,6 +479,24 @@ for (const row of rows) {
 
 データファイル 1 つあたり 100 万行、128 MiB を超える場合は、読み取りの上限を超えたことを示すエラーになる。`snapshot()` の `getFile()` は Parquet をそのまま返すため、Deletion Vectors を適用した行が必要な場合は `read()` を使う。Deletion Vectors の保存形式、削除 manifest、コンパクション、GC の詳細は [Deletion Vectors](iceberg/deletion_vectors.md) を参照する。
 
+### SQL で読む
+
+`query(sql, options?)` は、現在のカタログが参照するテーブルを DuckDB-Wasm 互換 SQL のほんの一部で読み、列指向の結果を返す。SQL を使う場合は、まず DuckDB-Wasm を採用することを検討すべきである。DuckDB-Wasm は高機能であり、性能も良い。Ake の SQL は、ちょっとした確認や集計のためのものに留める。性能は DuckDB-Wasm の方が良い。SQL の実行は専用の Worker で行い、SQL の Wasm はクエリのたびに読み込む。
+
+```javascript
+const result = await store.query(`
+  SELECT kind, count(*) AS n, sum(score) AS total
+  FROM rtc_stats
+  WHERE value > 10
+  GROUP BY kind
+  ORDER BY n DESC
+`);
+```
+
+`FROM` と `JOIN` にはテーブル名を指定する。複数のテーブルを結合できる。同じ問い合わせを DuckDB-Wasm で実行する場合は、`FROM` を `iceberg_scan('<テーブルの場所>')` に置き換える。
+
+受理する SQL、結果の型、オプション、DuckDB-Wasm との関係は [SQL リファレンス](SQL.md) を参照する。
+
 ## 低レベル `@shiguredo/ake/api`
 
 公開しているのは、Iceberg の可視性を変えない API だけである。
@@ -647,4 +666,5 @@ UTC のマイクロ秒を `Date` にする。`Date` はミリ秒までしか表�
 
 - [Ake リテンション仕様](RETENTION.md)
 - [Ake 暗号化仕様](ENCRYPTION.md)
+- [Ake SQL リファレンス](SQL.md)
 - [ベンチマーク](BENCHMARK.md)

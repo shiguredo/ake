@@ -26,7 +26,10 @@ export default defineConfig({
     ? {
         build: {
           rolldownOptions: {
-            input: resolve(import.meta.dirname, "public.html"),
+            input: [
+              resolve(import.meta.dirname, "public.html"),
+              resolve(import.meta.dirname, "sql.html"),
+            ],
           },
         },
       }

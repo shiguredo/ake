@@ -20,6 +20,9 @@ shiguredo_zstd = "2026.1"
 resolver = "3"
 members = [
   "pbt",
+  "sql",
+  "sql-iceberg",
+  "sql-wasm",
   "wasm",
 ]
 exclude = [
@@ -36,6 +39,15 @@ license = "Apache-2.0"
 [workspace.dependencies]
 # Sans I/O なストレージエンジン本体 (ワークスペースのルートのクレート)
 ake = { path = "." }
+
+# Sans I/O な SQL エンジン
+ake-sql = { path = "sql" }
+
+# Iceberg のスナップショットを ake-sql のバッチへ変換するスキャン層
+ake-sql-iceberg = { path = "sql-iceberg" }
+
+# ake-sql の WebAssembly バインディング
+ake-sql-wasm = { path = "sql-wasm" }
 
 # noprop は panic 必須 (パニックでケース失敗を検出するため)
 # test プロファイルは dev プロファイルの panic 設定を引き継ぐため dev 側に指定する

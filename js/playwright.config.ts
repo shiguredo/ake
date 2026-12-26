@@ -70,7 +70,7 @@ export default defineConfig({
       name: "chromium-production",
       // 低レベル API は公開していないため、公開 API (IcebergStore と Parquet の読み取り)
       // だけで動くテストを選ぶ
-      testMatch: ["public.spec.ts"],
+      testMatch: ["public.spec.ts", "sql.spec.ts"],
       use: {
         ...devices["Desktop Chrome"],
         baseURL: productionBaseURL,

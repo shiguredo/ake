@@ -56,6 +56,9 @@ Browser Data Lake Ake (#CC543A) は、ブラウザで動作する [Apache Iceber
   - 送信先に Amazon S3 Tables や Apache Polaris を使える
   - 初回はすべての行を、2 回目からは前回の送信以降に追加した行だけを送信する
   - ほかのクライアントが追加した行も残る
+- SQL
+  - DuckDB-Wasm 互換 SQL のほんの一部を `Store.query()` で実行できる
+  - SQL を使う場合は、まず DuckDB-Wasm を採用することを検討する
 - [Sans I/O](https://sans-io.readthedocs.io/index.html)
   - 好きなストレージの上で動かせる
 - [`no_std`](https://doc.rust-lang.org/reference/names/preludes.html#the-no_std-attribute) 対応

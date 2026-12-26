@@ -86,10 +86,10 @@ jobs:
         run: cargo test --workspace
       - name: no_std のターゲットを追加する
         run: rustup target add thumbv7em-none-eabihf
-      - name: ake が no_std でビルドできることを確かめる
-        run: cargo build -p ake --target thumbv7em-none-eabihf
+      - name: ake と ake-sql と ake-sql-iceberg が no_std でビルドできることを確かめる
+        run: cargo build -p ake -p ake-sql -p ake-sql-iceberg --target thumbv7em-none-eabihf
       - name: rustdoc の警告を検査する
-        run: cargo doc --no-deps -p ake
+        run: cargo doc --no-deps -p ake -p ake-sql -p ake-sql-iceberg -p ake-sql-wasm
         env:
           RUSTDOCFLAGS: -D warnings
 

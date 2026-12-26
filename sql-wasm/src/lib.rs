@@ -1,0 +1,1135 @@
+//! `ake-sql` の WebAssembly バインディング。
+//!
+//! JavaScript から SQL と Iceberg のスナップショットの入力を受け取り、SQL を実行して
+//! 列指向の結果を返す。ファイルの読み取りは行わず、呼び出し側がバイト列を渡す。
+
+#![forbid(unsafe_code)]
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::string::{String, ToString};
+use std::vec::Vec;
+
+use ake_sql::ast::{AggregateArgument, Expr, SelectExpr, SelectStatement, Statement, TableFactor};
+use ake_sql::executor::{QueryInput, execute, execute_with_tables};
+use ake_sql::parser::parse;
+use ake_sql::plan::{LogicalPlan, QueryPlan, collect_subquery_plans};
+use ake_sql::types::Type;
+use ake_sql::value::Value;
+use ake_sql_iceberg::{
+    DataFile, DeleteFile, FileStatistics, ScanColumn, ScanLimits, ScanSchema, Scanner, TableScanner,
+};
+use nojson::{JsonParseError, JsonValueKind, RawJson, RawJsonValue};
+use wasm_bindgen::JsError;
+use wasm_bindgen::prelude::wasm_bindgen;
+
+/// JSON の値の型に使う別名。
+type JsonValue<'text, 'raw> = RawJsonValue<'text, 'raw>;
+
+/// エラーを JavaScript の `Error` にする。
+fn js_error(error: impl core::fmt::Display) -> JsError {
+    JsError::new(&error.to_string())
+}
+
+/// エラーを文字列にする。
+fn text_error(error: impl core::fmt::Display) -> String {
+    error.to_string()
+}
+
+/// オブジェクトから必須の項目を取り出す。
+fn member<'text, 'raw>(
+    object: JsonValue<'text, 'raw>,
+    key: &str,
+) -> Result<JsonValue<'text, 'raw>, String> {
+    object
+        .to_member(key)
+        .map_err(text_error)?
+        .required()
+        .map_err(text_error)
+}
+
+/// オブジェクトから必須の項目を取り出し、型を変換する。
+fn get<'text, 'raw, Output>(object: JsonValue<'text, 'raw>, key: &str) -> Result<Output, String>
+where
+    Output: TryFrom<JsonValue<'text, 'raw>, Error = JsonParseError>,
+{
+    member(object, key)?.try_into().map_err(text_error)
+}
+
+/// オブジェクトから省略可能な項目を取り出す。
+///
+/// 項目がない場合と、値が JSON の `null` の場合に `None` を返す。
+fn optional<'text, 'raw>(
+    object: JsonValue<'text, 'raw>,
+    key: &str,
+) -> Result<Option<JsonValue<'text, 'raw>>, String> {
+    let Some(value) = object.to_member(key).map_err(text_error)?.optional() else {
+        return Ok(None);
+    };
+    if value.kind() == JsonValueKind::Null {
+        return Ok(None);
+    }
+    Ok(Some(value))
+}
+
+/// SQL が参照するテーブルの名前を取り出す。
+fn query_table_name_of(sql: &str) -> Result<String, String> {
+    let statement = parse(sql).map_err(text_error)?;
+    let Statement::Select(select) = statement;
+    collect_query_table_names(&select)
+        .into_iter()
+        .next()
+        .ok_or_else(|| String::from("the query has no table"))
+}
+
+/// SQL が参照するテーブルの名前を返す。
+#[wasm_bindgen(js_name = queryTableName)]
+pub fn query_table_name(sql: &str) -> Result<String, JsError> {
+    query_table_name_of(sql).map_err(js_error)
+}
+
+/// テーブル名を重複を除いて集める。
+fn push_table_name(names: &mut Vec<String>, seen: &mut BTreeSet<String>, name: &str) {
+    if seen.insert(name.to_ascii_lowercase()) {
+        names.push(name.to_string());
+    }
+}
+
+/// テーブル参照が参照するテーブルの名前を集める。
+fn collect_table_factor_names(
+    factor: &TableFactor,
+    cte_names: &BTreeSet<String>,
+    names: &mut Vec<String>,
+    seen: &mut BTreeSet<String>,
+) {
+    match factor {
+        TableFactor::Table(table) => {
+            if !cte_names.contains(&table.name.value.to_ascii_lowercase()) {
+                push_table_name(names, seen, &table.name.value);
+            }
+        }
+        TableFactor::Subquery { select, .. } => {
+            collect_select_table_names(select, cte_names, names, seen);
+        }
+    }
+}
+
+/// 式が参照するテーブルの名前を集める。
+fn collect_expr_table_names(
+    expr: &Expr,
+    cte_names: &BTreeSet<String>,
+    names: &mut Vec<String>,
+    seen: &mut BTreeSet<String>,
+) {
+    match expr {
+        Expr::Subquery { select, .. } | Expr::Exists { select, .. } => {
+            collect_select_table_names(select, cte_names, names, seen);
+        }
+        Expr::InSubquery { expr, select, .. } => {
+            collect_expr_table_names(expr, cte_names, names, seen);
+            collect_select_table_names(select, cte_names, names, seen);
+        }
+        Expr::Column { .. } | Expr::Literal { .. } => {}
+        Expr::Unary { expr, .. } | Expr::Parenthesized { expr, .. } => {
+            collect_expr_table_names(expr, cte_names, names, seen);
+        }
+        Expr::Binary { left, right, .. } => {
+            collect_expr_table_names(left, cte_names, names, seen);
+            collect_expr_table_names(right, cte_names, names, seen);
+        }
+        Expr::IsNull { expr, .. } => collect_expr_table_names(expr, cte_names, names, seen),
+        Expr::InList { expr, list, .. } => {
+            collect_expr_table_names(expr, cte_names, names, seen);
+            for item in list {
+                collect_expr_table_names(item, cte_names, names, seen);
+            }
+        }
+        Expr::Between {
+            expr, low, high, ..
+        } => {
+            collect_expr_table_names(expr, cte_names, names, seen);
+            collect_expr_table_names(low, cte_names, names, seen);
+            collect_expr_table_names(high, cte_names, names, seen);
+        }
+        Expr::Aggregate { argument, .. } => {
+            if let AggregateArgument::Expr(expr) = argument {
+                collect_expr_table_names(expr, cte_names, names, seen);
+            }
+        }
+        Expr::Window {
+            arguments,
+            partition_by,
+            order_by,
+            ..
+        } => {
+            for expr in arguments {
+                collect_expr_table_names(expr, cte_names, names, seen);
+            }
+            for expr in partition_by {
+                collect_expr_table_names(expr, cte_names, names, seen);
+            }
+            for order in order_by {
+                collect_expr_table_names(&order.expr, cte_names, names, seen);
+            }
+        }
+    }
+}
+
+/// SELECT が参照するテーブルの名前を、重複を除いて集める。
+fn collect_select_table_names(
+    select: &SelectStatement,
+    cte_names: &BTreeSet<String>,
+    names: &mut Vec<String>,
+    seen: &mut BTreeSet<String>,
+) {
+    collect_table_factor_names(&select.from, cte_names, names, seen);
+    for join in &select.joins {
+        collect_table_factor_names(&join.table, cte_names, names, seen);
+        if let Some(condition) = &join.condition {
+            collect_expr_table_names(condition, cte_names, names, seen);
+        }
+    }
+    for item in &select.select_list {
+        if let SelectExpr::Expr(expr) = &item.expr {
+            collect_expr_table_names(expr, cte_names, names, seen);
+        }
+    }
+    if let Some(expr) = &select.where_clause {
+        collect_expr_table_names(expr, cte_names, names, seen);
+    }
+    for expr in &select.group_by {
+        collect_expr_table_names(expr, cte_names, names, seen);
+    }
+    if let Some(expr) = &select.having {
+        collect_expr_table_names(expr, cte_names, names, seen);
+    }
+    for order in &select.order_by {
+        collect_expr_table_names(&order.expr, cte_names, names, seen);
+    }
+    for operation in &select.set_operations {
+        collect_select_table_names(&operation.select, cte_names, names, seen);
+    }
+}
+
+/// SQL が参照するテーブルの名前を、重複を除いて集める。
+fn collect_query_table_names(select: &SelectStatement) -> Vec<String> {
+    let mut names = Vec::new();
+    let mut seen = BTreeSet::new();
+    let mut cte_names = BTreeSet::new();
+    for cte in &select.ctes {
+        collect_select_table_names(&cte.select, &cte_names, &mut names, &mut seen);
+        cte_names.insert(cte.name.value.to_ascii_lowercase());
+    }
+    collect_select_table_names(select, &cte_names, &mut names, &mut seen);
+    names
+}
+
+/// SQL が参照するテーブルの名前を、重複を除いて返す。
+#[wasm_bindgen(js_name = queryTableNames)]
+pub fn query_table_names(sql: &str) -> Result<Vec<String>, JsError> {
+    let statement = parse(sql).map_err(js_error)?;
+    let Statement::Select(select) = statement;
+    Ok(collect_query_table_names(&select))
+}
+
+/// SELECT に JOIN またはカンマ結合があるかどうかを返す。
+fn select_has_join(select: &SelectStatement) -> bool {
+    if !select.joins.is_empty() {
+        return true;
+    }
+    select
+        .set_operations
+        .iter()
+        .any(|operation| select_has_join(&operation.select))
+}
+
+/// SQL に JOIN またはカンマ結合があるかどうかを返す。
+#[wasm_bindgen(js_name = queryHasJoin)]
+pub fn query_has_join(sql: &str) -> Result<bool, JsError> {
+    let statement = parse(sql).map_err(js_error)?;
+    let Statement::Select(select) = statement;
+    Ok(select_has_join(&select))
+}
+
+/// テーブル参照がサブクエリかどうかを返す。
+fn table_factor_contains_subquery(factor: &TableFactor) -> bool {
+    matches!(factor, TableFactor::Subquery { .. })
+}
+
+/// 式がサブクエリを含むかどうかを返す。
+fn expr_contains_subquery(expr: &Expr) -> bool {
+    match expr {
+        Expr::Subquery { .. } | Expr::InSubquery { .. } | Expr::Exists { .. } => true,
+        Expr::Column { .. } | Expr::Literal { .. } => false,
+        Expr::Unary { expr, .. } | Expr::Parenthesized { expr, .. } => expr_contains_subquery(expr),
+        Expr::Binary { left, right, .. } => {
+            expr_contains_subquery(left) || expr_contains_subquery(right)
+        }
+        Expr::IsNull { expr, .. } => expr_contains_subquery(expr),
+        Expr::InList { expr, list, .. } => {
+            expr_contains_subquery(expr) || list.iter().any(expr_contains_subquery)
+        }
+        Expr::Between {
+            expr, low, high, ..
+        } => {
+            expr_contains_subquery(expr)
+                || expr_contains_subquery(low)
+                || expr_contains_subquery(high)
+        }
+        Expr::Aggregate { argument, .. } => match argument {
+            AggregateArgument::Expr(expr) => expr_contains_subquery(expr),
+            AggregateArgument::Star => false,
+        },
+        Expr::Window {
+            arguments,
+            partition_by,
+            order_by,
+            ..
+        } => {
+            arguments.iter().any(expr_contains_subquery)
+                || partition_by.iter().any(expr_contains_subquery)
+                || order_by
+                    .iter()
+                    .any(|order| expr_contains_subquery(&order.expr))
+        }
+    }
+}
+
+/// SELECT がサブクエリを含むかどうかを返す。
+fn select_contains_subquery(select: &SelectStatement) -> bool {
+    if table_factor_contains_subquery(&select.from) {
+        return true;
+    }
+    for join in &select.joins {
+        if table_factor_contains_subquery(&join.table) {
+            return true;
+        }
+        if join.condition.as_ref().is_some_and(expr_contains_subquery) {
+            return true;
+        }
+    }
+    for item in &select.select_list {
+        if let SelectExpr::Expr(expr) = &item.expr
+            && expr_contains_subquery(expr)
+        {
+            return true;
+        }
+    }
+    if select
+        .where_clause
+        .as_ref()
+        .is_some_and(expr_contains_subquery)
+        || select.group_by.iter().any(expr_contains_subquery)
+        || select.having.as_ref().is_some_and(expr_contains_subquery)
+        || select
+            .order_by
+            .iter()
+            .any(|order| expr_contains_subquery(&order.expr))
+    {
+        return true;
+    }
+    select
+        .set_operations
+        .iter()
+        .any(|operation| select_contains_subquery(&operation.select))
+}
+
+/// SQL がサブクエリを含むかどうかを返す。
+#[wasm_bindgen(js_name = queryHasSubquery)]
+pub fn query_has_subquery(sql: &str) -> Result<bool, JsError> {
+    let statement = parse(sql).map_err(js_error)?;
+    let Statement::Select(select) = statement;
+    Ok(select_contains_subquery(&select))
+}
+
+/// SQL が WITH 句を含むかどうかを返す。
+#[wasm_bindgen(js_name = queryHasCte)]
+pub fn query_has_cte(sql: &str) -> Result<bool, JsError> {
+    let statement = parse(sql).map_err(js_error)?;
+    let Statement::Select(select) = statement;
+    Ok(!select.ctes.is_empty())
+}
+
+/// スナップショットの入力を読む。
+fn parse_request(input: JsonValue<'_, '_>) -> Result<Scanner, String> {
+    let sql: String = get(input, "sql")?;
+    let schema = parse_schema(member(input, "schema")?)?;
+    let data_files = parse_data_files(member(input, "dataFiles")?)?;
+    let delete_files = parse_delete_files(member(input, "deleteFiles")?)?;
+    let limits = parse_limits(member(input, "limits")?)?;
+    let statement = parse(&sql).map_err(text_error)?;
+    let plan = ake_sql::binder::bind(&schema.table_schema(), &statement).map_err(text_error)?;
+    Scanner::new(&schema, &plan, data_files, delete_files, limits).map_err(text_error)
+}
+
+/// スキーマの JSON を読む。
+fn parse_schema(input: JsonValue<'_, '_>) -> Result<ScanSchema, String> {
+    let table_name: String = get(input, "table")?;
+    let mut columns = Vec::new();
+    for column in member(input, "columns")?.to_array().map_err(text_error)? {
+        let name: String = get(column, "name")?;
+        let kind: String = get(column, "type")?;
+        let nullable: bool = get(column, "nullable")?;
+        let field_id: i32 = get(column, "fieldId")?;
+        if field_id <= 0 {
+            return Err(format!(
+                "invalid iceberg field id: column={name}, fieldId={field_id}"
+            ));
+        }
+        let data_type = match kind.as_str() {
+            "boolean" => Type::Boolean,
+            "int32" => Type::Int32,
+            "int64" => Type::Int64,
+            "float32" => Type::Float32,
+            "float64" => Type::Float64,
+            "string" => Type::Varchar,
+            "binary" => Type::Binary,
+            _ => {
+                return Err(format!(
+                    "unsupported SQL column type: column={name}, type={kind}"
+                ));
+            }
+        };
+        columns.push(ScanColumn {
+            name,
+            field_id,
+            data_type,
+            nullable,
+        });
+    }
+    Ok(ScanSchema {
+        table_name,
+        columns,
+    })
+}
+
+/// データファイルの JSON を読む。
+fn parse_data_files(input: JsonValue<'_, '_>) -> Result<Vec<DataFile>, String> {
+    let mut files = Vec::new();
+    for entry in input.to_array().map_err(text_error)? {
+        let relative_path: String = get(entry, "relativePath")?;
+        let record_count_text: String = get(entry, "recordCount")?;
+        let record_count = record_count_text.parse::<u64>().map_err(|_| {
+            format!(
+                "invalid data file record count: path={relative_path}, recordCount={record_count_text}"
+            )
+        })?;
+        let statistics = optional(entry, "statistics")?
+            .map(parse_file_statistics)
+            .transpose()?;
+        files.push(DataFile {
+            relative_path,
+            record_count,
+            statistics,
+        });
+    }
+    Ok(files)
+}
+
+/// データファイルの統計情報の JSON を読む。
+fn parse_file_statistics(input: JsonValue<'_, '_>) -> Result<FileStatistics, String> {
+    let mut statistics = FileStatistics::default();
+    if let Some(bounds) = optional(input, "lowerBounds")? {
+        statistics.lower_bounds = parse_bounds(bounds)?;
+    }
+    if let Some(bounds) = optional(input, "upperBounds")? {
+        statistics.upper_bounds = parse_bounds(bounds)?;
+    }
+    if let Some(counts) = optional(input, "valueCounts")? {
+        statistics.value_counts = parse_counts(counts)?;
+    }
+    if let Some(counts) = optional(input, "nullValueCounts")? {
+        statistics.null_value_counts = parse_counts(counts)?;
+    }
+    Ok(statistics)
+}
+
+/// field ID ごとの境界の JSON を読む。
+fn parse_bounds(input: JsonValue<'_, '_>) -> Result<BTreeMap<i32, Vec<u8>>, String> {
+    let mut bounds = BTreeMap::new();
+    for (key, value) in input.to_object().map_err(text_error)? {
+        let key: String = key.try_into().map_err(text_error)?;
+        let field_id = key
+            .parse::<i32>()
+            .map_err(|_| format!("invalid statistics field id: fieldId={key}"))?;
+        let hex: String = value.try_into().map_err(text_error)?;
+        bounds.insert(field_id, decode_hex(&hex)?);
+    }
+    Ok(bounds)
+}
+
+/// field ID ごとの個数の JSON を読む。
+fn parse_counts(input: JsonValue<'_, '_>) -> Result<BTreeMap<i32, u64>, String> {
+    let mut counts = BTreeMap::new();
+    for (key, value) in input.to_object().map_err(text_error)? {
+        let key: String = key.try_into().map_err(text_error)?;
+        let field_id = key
+            .parse::<i32>()
+            .map_err(|_| format!("invalid statistics field id: fieldId={key}"))?;
+        let text: String = value.try_into().map_err(text_error)?;
+        let count = text
+            .parse::<u64>()
+            .map_err(|_| format!("invalid statistics count: fieldId={field_id}, count={text}"))?;
+        counts.insert(field_id, count);
+    }
+    Ok(counts)
+}
+
+/// 16 進数の文字列をバイト列へ戻す。
+fn decode_hex(text: &str) -> Result<Vec<u8>, String> {
+    if !text.len().is_multiple_of(2) {
+        return Err(format!(
+            "statistics bound is not valid hex: length={}",
+            text.len()
+        ));
+    }
+    let mut bytes = Vec::with_capacity(text.len() / 2);
+    for chunk in text.as_bytes().chunks_exact(2) {
+        let high = hex_digit(chunk[0])?;
+        let low = hex_digit(chunk[1])?;
+        bytes.push((high << 4) | low);
+    }
+    Ok(bytes)
+}
+
+/// 16 進数の 1 文字を数値へ変換する。
+fn hex_digit(byte: u8) -> Result<u8, String> {
+    match byte {
+        b'0'..=b'9' => Ok(byte - b'0'),
+        b'a'..=b'f' => Ok(byte - b'a' + 10),
+        b'A'..=b'F' => Ok(byte - b'A' + 10),
+        _ => Err(String::from("statistics bound is not valid hex")),
+    }
+}
+
+/// 削除ファイルの JSON を読む。
+fn parse_delete_files(input: JsonValue<'_, '_>) -> Result<Vec<DeleteFile>, String> {
+    let mut files = Vec::new();
+    for entry in input.to_array().map_err(text_error)? {
+        let puffin_relative_path: String = get(entry, "puffinRelativePath")?;
+        let content_offset_text: String = get(entry, "contentOffset")?;
+        let content_length_text: String = get(entry, "contentSizeInBytes")?;
+        let referenced_data_file: String = get(entry, "referencedDataFile")?;
+        let cardinality_text: String = get(entry, "cardinality")?;
+        let content_offset = content_offset_text.parse::<u64>().map_err(|_| {
+            format!(
+                "invalid deletion vector offset: path={puffin_relative_path}, offset={content_offset_text}"
+            )
+        })?;
+        let content_length = content_length_text.parse::<u64>().map_err(|_| {
+            format!(
+                "invalid deletion vector length: path={puffin_relative_path}, length={content_length_text}"
+            )
+        })?;
+        let cardinality = cardinality_text.parse::<u64>().map_err(|_| {
+            format!(
+                "invalid deletion vector cardinality: path={puffin_relative_path}, cardinality={cardinality_text}"
+            )
+        })?;
+        files.push(DeleteFile {
+            puffin_relative_path,
+            content_offset,
+            content_length,
+            referenced_data_file,
+            cardinality,
+        });
+    }
+    Ok(files)
+}
+
+/// 読み取りの上限の JSON を読む。
+fn parse_limits(input: JsonValue<'_, '_>) -> Result<ScanLimits, String> {
+    let max_rows: f64 = get(input, "maxRows")?;
+    let max_bytes: f64 = get(input, "maxBytes")?;
+    let max_page_bytes: f64 = get(input, "maxPageBytes")?;
+    Ok(ScanLimits {
+        max_rows: to_limit(max_rows, "maxRows")?,
+        max_bytes: to_limit(max_bytes, "maxBytes")?,
+        max_page_bytes: to_limit(max_page_bytes, "maxPageBytes")?,
+    })
+}
+
+/// JavaScript の数値を、0 以上のプラットフォームの上限内の整数にする。
+fn to_limit(value: f64, name: &str) -> Result<usize, String> {
+    if !value.is_finite() || value < 0.0 || value.fract() != 0.0 || value > usize::MAX as f64 {
+        return Err(format!(
+            "invalid {name}: expected a non-negative integer within the platform limit, actual={value}"
+        ));
+    }
+    Ok(value as usize)
+}
+
+/// SQL を実行するための状態。
+///
+/// コンストラクタで SQL を解析してプランを立て、ファイルを追加しながらスキャンする。
+#[wasm_bindgen]
+pub struct SqlQuery {
+    /// スキャナ。実行すると `None` になる。
+    scanner: Option<Scanner>,
+}
+
+#[wasm_bindgen]
+impl SqlQuery {
+    /// スナップショットの入力と SQL から、クエリを組み立てる。
+    ///
+    /// `request` は次の形の JSON である。
+    ///
+    /// ```text
+    /// {
+    ///   "sql": "SELECT ... FROM events",
+    ///   "schema": {"table": "events", "columns": [...]},
+    ///   "dataFiles": [...],
+    ///   "deleteFiles": [...],
+    ///   "limits": {"maxRows": 1000000, "maxBytes": 268435456, "maxPageBytes": 16777216}
+    /// }
+    /// ```
+    #[wasm_bindgen(constructor)]
+    pub fn new(request: &str) -> Result<SqlQuery, JsError> {
+        let json = RawJson::parse(request).map_err(js_error)?;
+        let scanner = parse_request(json.value()).map_err(js_error)?;
+        Ok(SqlQuery {
+            scanner: Some(scanner),
+        })
+    }
+
+    /// 読み取る対象のデータファイルの相対パスを返す。
+    #[wasm_bindgen(js_name = pendingDataFiles)]
+    pub fn pending_data_files(&self) -> Vec<String> {
+        self.scanner
+            .as_ref()
+            .map(Scanner::pending_data_files)
+            .unwrap_or_default()
+    }
+
+    /// 読み込む必要がある Puffin ファイルの相対パスを返す。
+    #[wasm_bindgen(js_name = pendingPuffinFiles)]
+    pub fn pending_puffin_files(&self) -> Vec<String> {
+        self.scanner
+            .as_ref()
+            .map(Scanner::pending_puffin_files)
+            .unwrap_or_default()
+    }
+
+    /// Puffin ファイルを読み、削除ベクターの位置を記録する。
+    #[wasm_bindgen(js_name = addPuffin)]
+    pub fn add_puffin(&mut self, path: &str, bytes: &[u8]) -> Result<(), JsError> {
+        let scanner = self
+            .scanner
+            .as_mut()
+            .ok_or_else(|| JsError::new("query has already been executed"))?;
+        scanner.add_puffin(path, bytes).map_err(js_error)
+    }
+
+    /// データファイルを読み、削除ベクターを適用してバッチに加える。
+    #[wasm_bindgen(js_name = addDataFile)]
+    pub fn add_data_file(&mut self, path: &str, bytes: &[u8]) -> Result<(), JsError> {
+        let scanner = self
+            .scanner
+            .as_mut()
+            .ok_or_else(|| JsError::new("query has already been executed"))?;
+        scanner.add_data_file(path, bytes).map_err(js_error)
+    }
+
+    /// スキャンしたバッチを実行し、結果を返す。
+    pub fn execute(&mut self) -> Result<SqlResult, JsError> {
+        let scanner = self
+            .scanner
+            .take()
+            .ok_or_else(|| JsError::new("query has already been executed"))?;
+        let plan = scanner.plan().clone();
+        let batches = scanner.finish().map_err(js_error)?;
+        let result = execute(&plan, batches).map_err(js_error)?;
+        SqlResult::new(result)
+    }
+}
+
+/// 複数テーブルのクエリの入力。
+struct TableInput {
+    /// テーブルのスキーマ。
+    schema: ScanSchema,
+    /// データファイル。
+    data_files: Vec<DataFile>,
+    /// 削除ファイル。
+    delete_files: Vec<DeleteFile>,
+}
+
+/// 複数テーブルのクエリを組み立てる。
+fn parse_multi_request(
+    input: JsonValue<'_, '_>,
+) -> Result<(QueryPlan, BTreeMap<String, TableScanner>), String> {
+    let sql: String = get(input, "sql")?;
+    let limits = parse_limits(member(input, "limits")?)?;
+    let mut tables = Vec::new();
+    for entry in member(input, "tables")?.to_array().map_err(text_error)? {
+        let schema = parse_schema(entry)?;
+        let data_files = parse_data_files(member(entry, "dataFiles")?)?;
+        let delete_files = parse_delete_files(member(entry, "deleteFiles")?)?;
+        tables.push(TableInput {
+            schema,
+            data_files,
+            delete_files,
+        });
+    }
+    let statement = parse(&sql).map_err(text_error)?;
+    let catalog: Vec<_> = tables
+        .iter()
+        .map(|table| table.schema.table_schema())
+        .collect();
+    let plan = ake_sql::binder::bind_catalog(&catalog, &statement).map_err(text_error)?;
+    let plan = ake_sql::optimize::optimize(&plan);
+    let projections = scan_projections(&plan.plan)?;
+    let mut scanners = BTreeMap::new();
+    for table in tables {
+        let name = table.schema.table_name.clone();
+        let (projected, data_files, delete_files) = match projections.get(&name) {
+            Some(projected) => (projected.clone(), table.data_files, table.delete_files),
+            None => (
+                (0..table.schema.columns.len()).collect(),
+                Vec::new(),
+                Vec::new(),
+            ),
+        };
+        let scanner = TableScanner::new(
+            &table.schema,
+            projected,
+            None,
+            data_files,
+            delete_files,
+            limits,
+        )
+        .map_err(text_error)?;
+        scanners.insert(name, scanner);
+    }
+    Ok((plan, scanners))
+}
+
+/// プランに含まれるテーブルごとのスキャンの射影を返す。
+fn scan_projections(plan: &LogicalPlan) -> Result<BTreeMap<String, Vec<usize>>, String> {
+    let mut projections = BTreeMap::new();
+    collect_scan_projections(plan, &mut projections)?;
+    let mut subqueries = Vec::new();
+    collect_subquery_plans(plan, &mut subqueries);
+    for subquery in subqueries {
+        collect_scan_projections(&subquery.plan, &mut projections)?;
+    }
+    Ok(projections)
+}
+
+fn collect_scan_projections(
+    plan: &LogicalPlan,
+    projections: &mut BTreeMap<String, Vec<usize>>,
+) -> Result<(), String> {
+    match plan {
+        LogicalPlan::Scan { table, columns } => {
+            if let Some(existing) = projections.get(table) {
+                if existing != columns {
+                    return Err(format!(
+                        "table is scanned with different projections: table={table}"
+                    ));
+                }
+            } else {
+                projections.insert(table.clone(), columns.clone());
+            }
+            Ok(())
+        }
+        LogicalPlan::Join { left, right, .. } => {
+            collect_scan_projections(left, projections)?;
+            collect_scan_projections(right, projections)
+        }
+        LogicalPlan::SetOperation { left, right, .. } => {
+            collect_scan_projections(left, projections)?;
+            collect_scan_projections(right, projections)
+        }
+        LogicalPlan::Subquery { input } => collect_scan_projections(input, projections),
+        LogicalPlan::Window { input, .. } => collect_scan_projections(input, projections),
+        LogicalPlan::Filter { input, .. }
+        | LogicalPlan::Aggregate { input, .. }
+        | LogicalPlan::Having { input, .. }
+        | LogicalPlan::Project { input, .. }
+        | LogicalPlan::Distinct { input }
+        | LogicalPlan::Sort { input, .. }
+        | LogicalPlan::Limit { input, .. } => collect_scan_projections(input, projections),
+    }
+}
+
+/// 複数のテーブルを読むクエリ。
+#[wasm_bindgen]
+pub struct MultiTableQuery {
+    /// 最適化済みのプラン。
+    plan: QueryPlan,
+    /// テーブルごとのスキャナ。
+    scanners: BTreeMap<String, TableScanner>,
+}
+
+#[wasm_bindgen]
+impl MultiTableQuery {
+    /// スナップショットの入力と SQL から、複数テーブルのクエリを組み立てる。
+    #[wasm_bindgen(constructor)]
+    pub fn new(request: &str) -> Result<MultiTableQuery, JsError> {
+        let json = RawJson::parse(request).map_err(js_error)?;
+        let (plan, scanners) = parse_multi_request(json.value()).map_err(js_error)?;
+        Ok(MultiTableQuery { plan, scanners })
+    }
+
+    /// 読み取る対象のデータファイルの相対パスを返す。
+    #[wasm_bindgen(js_name = pendingDataFiles)]
+    pub fn pending_data_files(&self, table: &str) -> Result<Vec<String>, JsError> {
+        let scanner = self
+            .scanners
+            .get(table)
+            .ok_or_else(|| JsError::new(&format!("unknown table: table={table}")))?;
+        Ok(scanner.pending_data_files())
+    }
+
+    /// 読み込む必要がある Puffin ファイルの相対パスを返す。
+    #[wasm_bindgen(js_name = pendingPuffinFiles)]
+    pub fn pending_puffin_files(&self, table: &str) -> Result<Vec<String>, JsError> {
+        let scanner = self
+            .scanners
+            .get(table)
+            .ok_or_else(|| JsError::new(&format!("unknown table: table={table}")))?;
+        Ok(scanner.pending_puffin_files())
+    }
+
+    /// Puffin ファイルを読み、削除ベクターの位置を記録する。
+    #[wasm_bindgen(js_name = addPuffin)]
+    pub fn add_puffin(&mut self, table: &str, path: &str, bytes: &[u8]) -> Result<(), JsError> {
+        let scanner = self
+            .scanners
+            .get_mut(table)
+            .ok_or_else(|| JsError::new(&format!("unknown table: table={table}")))?;
+        scanner.add_puffin(path, bytes).map_err(js_error)
+    }
+
+    /// データファイルを読み、削除ベクターを適用してバッチに加える。
+    #[wasm_bindgen(js_name = addDataFile)]
+    pub fn add_data_file(&mut self, table: &str, path: &str, bytes: &[u8]) -> Result<(), JsError> {
+        let scanner = self
+            .scanners
+            .get_mut(table)
+            .ok_or_else(|| JsError::new(&format!("unknown table: table={table}")))?;
+        scanner.add_data_file(path, bytes).map_err(js_error)
+    }
+
+    /// スキャンしたバッチを実行し、結果を返す。
+    pub fn execute(&mut self) -> Result<SqlResult, JsError> {
+        if self.scanners.is_empty() {
+            return Err(JsError::new("query has already been executed"));
+        }
+        let scanners = std::mem::take(&mut self.scanners);
+        let mut tables = BTreeMap::new();
+        for (table, scanner) in scanners {
+            let batches = scanner.finish().map_err(js_error)?;
+            tables.insert(table, batches);
+        }
+        let result = execute_with_tables(&self.plan, QueryInput::new(tables)).map_err(js_error)?;
+        SqlResult::new(result)
+    }
+}
+
+/// 結果の 1 カラム。
+struct SqlResultColumn {
+    /// カラム名。
+    name: String,
+    /// カラムの型。
+    data_type: Type,
+    /// 行ごとの値。
+    values: Vec<Value>,
+    /// 行ごとの有効フラグ。NULL がなければ `None`。
+    validity: Option<Vec<u8>>,
+    /// BINARY カラムの、値ごとの長さ。
+    binary_lengths: Option<Vec<u32>>,
+}
+
+/// SQL の実行結果。
+#[wasm_bindgen]
+pub struct SqlResult {
+    /// 行数。
+    row_count: usize,
+    /// カラムの並び。
+    columns: Vec<SqlResultColumn>,
+}
+
+impl SqlResult {
+    /// SQL エンジンの結果から作る。
+    fn new(result: ake_sql::executor::QueryResult) -> Result<Self, JsError> {
+        let mut columns = Vec::with_capacity(result.columns.len());
+        for column in result.columns {
+            let validity = if column.values.iter().any(Value::is_null) {
+                Some(
+                    column
+                        .values
+                        .iter()
+                        .map(|value| u8::from(!value.is_null()))
+                        .collect(),
+                )
+            } else {
+                None
+            };
+            let binary_lengths = if column.data_type == Type::Binary {
+                let mut lengths = Vec::with_capacity(column.values.len());
+                for value in &column.values {
+                    let length = match value {
+                        Value::Binary(bytes) => u32::try_from(bytes.len()).map_err(|_| {
+                            JsError::new("binary value is too large for the JavaScript boundary")
+                        })?,
+                        _ => 0,
+                    };
+                    lengths.push(length);
+                }
+                Some(lengths)
+            } else {
+                None
+            };
+            columns.push(SqlResultColumn {
+                name: column.name,
+                data_type: column.data_type,
+                values: column.values,
+                validity,
+                binary_lengths,
+            });
+        }
+        Ok(Self {
+            row_count: result.row_count,
+            columns,
+        })
+    }
+
+    /// 添字のカラムを取り出す。
+    fn column(&self, index: usize) -> Result<&SqlResultColumn, JsError> {
+        self.columns.get(index).ok_or_else(|| {
+            JsError::new(&format!(
+                "column index is out of range: index={index}, columns={}",
+                self.columns.len()
+            ))
+        })
+    }
+
+    /// 添字のカラムの値を取り出す。
+    fn take_values(&mut self, index: usize, expected: Type) -> Result<Vec<Value>, JsError> {
+        let columns = self.columns.len();
+        let column = self.columns.get_mut(index).ok_or_else(|| {
+            JsError::new(&format!(
+                "column index is out of range: index={index}, columns={}",
+                columns
+            ))
+        })?;
+        if column.data_type != expected {
+            return Err(JsError::new(&format!(
+                "unexpected column type: expected={expected}, actual={}",
+                column.data_type
+            )));
+        }
+        Ok(std::mem::take(&mut column.values))
+    }
+}
+
+#[wasm_bindgen]
+impl SqlResult {
+    /// 行数を返す。
+    #[wasm_bindgen(js_name = rowCount)]
+    pub fn row_count(&self) -> usize {
+        self.row_count
+    }
+
+    /// カラムの数を返す。
+    #[wasm_bindgen(js_name = columnCount)]
+    pub fn column_count(&self) -> usize {
+        self.columns.len()
+    }
+
+    /// カラム名を返す。
+    #[wasm_bindgen(js_name = columnName)]
+    pub fn column_name(&self, index: usize) -> Result<String, JsError> {
+        Ok(self.column(index)?.name.clone())
+    }
+
+    /// カラムの型を返す。
+    #[wasm_bindgen(js_name = columnType)]
+    pub fn column_type(&self, index: usize) -> Result<String, JsError> {
+        let data_type = self.column(index)?.data_type;
+        let name = match data_type {
+            Type::Boolean => "boolean",
+            Type::Int32 => "int32",
+            Type::Int64 => "int64",
+            Type::Int128 => "int128",
+            Type::Float32 => "float32",
+            Type::Float64 => "float64",
+            Type::Decimal { .. } => "decimal",
+            Type::Varchar => "string",
+            Type::Binary => "binary",
+            Type::Null => "null",
+        };
+        Ok(String::from(name))
+    }
+
+    /// カラムの有効フラグを取り出す。
+    ///
+    /// NULL が 1 つもない場合は `None` を返す。
+    #[wasm_bindgen(js_name = takeColumnValidity)]
+    pub fn take_column_validity(&mut self, index: usize) -> Result<Option<Vec<u8>>, JsError> {
+        let columns = self.columns.len();
+        let column = self.columns.get_mut(index).ok_or_else(|| {
+            JsError::new(&format!(
+                "column index is out of range: index={index}, columns={}",
+                columns
+            ))
+        })?;
+        Ok(column.validity.take())
+    }
+
+    /// 真偽値のカラムを取り出す。
+    #[wasm_bindgen(js_name = takeColumnBoolean)]
+    pub fn take_column_boolean(&mut self, index: usize) -> Result<Vec<u8>, JsError> {
+        let values = self.take_values(index, Type::Boolean)?;
+        let mut output = Vec::with_capacity(values.len());
+        for value in values {
+            match value {
+                Value::Boolean(value) => output.push(u8::from(value)),
+                Value::Null => output.push(0),
+                other => return Err(unexpected_value(&other)),
+            }
+        }
+        Ok(output)
+    }
+
+    /// 32 bit 整数のカラムを取り出す。
+    #[wasm_bindgen(js_name = takeColumnInt32)]
+    pub fn take_column_int32(&mut self, index: usize) -> Result<Vec<i32>, JsError> {
+        let values = self.take_values(index, Type::Int32)?;
+        let mut output = Vec::with_capacity(values.len());
+        for value in values {
+            match value {
+                Value::Int32(value) => output.push(value),
+                Value::Null => output.push(0),
+                other => return Err(unexpected_value(&other)),
+            }
+        }
+        Ok(output)
+    }
+
+    /// 64 bit 整数のカラムを取り出す。
+    #[wasm_bindgen(js_name = takeColumnInt64)]
+    pub fn take_column_int64(&mut self, index: usize) -> Result<Vec<i64>, JsError> {
+        let values = self.take_values(index, Type::Int64)?;
+        let mut output = Vec::with_capacity(values.len());
+        for value in values {
+            match value {
+                Value::Int64(value) => output.push(value),
+                Value::Null => output.push(0),
+                other => return Err(unexpected_value(&other)),
+            }
+        }
+        Ok(output)
+    }
+
+    /// 128 bit 整数のカラムを取り出す。
+    ///
+    /// JavaScript の BigInt へ変換できるよう、10 進の文字列で返す。
+    #[wasm_bindgen(js_name = takeColumnInt128)]
+    pub fn take_column_int128(&mut self, index: usize) -> Result<Vec<String>, JsError> {
+        let values = self.take_values(index, Type::Int128)?;
+        let mut output = Vec::with_capacity(values.len());
+        for value in values {
+            match value {
+                Value::Int128(value) => output.push(value.to_string()),
+                Value::Null => output.push(String::from("0")),
+                other => return Err(unexpected_value(&other)),
+            }
+        }
+        Ok(output)
+    }
+
+    /// 32 bit 浮動小数点のカラムを取り出す。
+    #[wasm_bindgen(js_name = takeColumnFloat32)]
+    pub fn take_column_float32(&mut self, index: usize) -> Result<Vec<f32>, JsError> {
+        let values = self.take_values(index, Type::Float32)?;
+        let mut output = Vec::with_capacity(values.len());
+        for value in values {
+            match value {
+                Value::Float32(value) => output.push(value),
+                Value::Null => output.push(0.0),
+                other => return Err(unexpected_value(&other)),
+            }
+        }
+        Ok(output)
+    }
+
+    /// 64 bit 浮動小数点のカラムを取り出す。
+    #[wasm_bindgen(js_name = takeColumnFloat64)]
+    pub fn take_column_float64(&mut self, index: usize) -> Result<Vec<f64>, JsError> {
+        let values = self.take_values(index, Type::Float64)?;
+        let mut output = Vec::with_capacity(values.len());
+        for value in values {
+            match value {
+                Value::Float64(value) => output.push(value),
+                Value::Null => output.push(0.0),
+                other => return Err(unexpected_value(&other)),
+            }
+        }
+        Ok(output)
+    }
+
+    /// 文字列のカラムを取り出す。
+    #[wasm_bindgen(js_name = takeColumnString)]
+    pub fn take_column_string(&mut self, index: usize) -> Result<Vec<String>, JsError> {
+        let values = self.take_values(index, Type::Varchar)?;
+        let mut output = Vec::with_capacity(values.len());
+        for value in values {
+            match value {
+                Value::Varchar(value) => output.push(value),
+                Value::Null => output.push(String::new()),
+                other => return Err(unexpected_value(&other)),
+            }
+        }
+        Ok(output)
+    }
+
+    /// バイト列のカラムを取り出す。
+    ///
+    /// 値の本体を連結して返す。値ごとの長さは
+    /// [`SqlResult::take_column_binary_lengths`] で取り出す。
+    #[wasm_bindgen(js_name = takeColumnBinary)]
+    pub fn take_column_binary(&mut self, index: usize) -> Result<Vec<u8>, JsError> {
+        let values = self.take_values(index, Type::Binary)?;
+        let mut output = Vec::new();
+        for value in values {
+            match value {
+                Value::Binary(bytes) => output.extend_from_slice(&bytes),
+                Value::Null => {}
+                other => return Err(unexpected_value(&other)),
+            }
+        }
+        Ok(output)
+    }
+
+    /// バイト列のカラムの、値ごとの長さを取り出す。
+    #[wasm_bindgen(js_name = takeColumnBinaryLengths)]
+    pub fn take_column_binary_lengths(&mut self, index: usize) -> Result<Vec<u32>, JsError> {
+        let columns = self.columns.len();
+        let column = self.columns.get_mut(index).ok_or_else(|| {
+            JsError::new(&format!(
+                "column index is out of range: index={index}, columns={}",
+                columns
+            ))
+        })?;
+        if column.data_type != Type::Binary {
+            return Err(JsError::new(&format!(
+                "unexpected column type: expected={}, actual={}",
+                Type::Binary,
+                column.data_type
+            )));
+        }
+        column
+            .binary_lengths
+            .take()
+            .ok_or_else(|| JsError::new("binary lengths have already been taken"))
+    }
+}
+
+/// 値の型が期待と違うことを表すエラーを作る。
+fn unexpected_value(value: &Value) -> JsError {
+    JsError::new(&format!(
+        "unexpected value type: actual={}",
+        value.data_type()
+    ))
+}
