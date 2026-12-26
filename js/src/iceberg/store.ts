@@ -4325,10 +4325,8 @@ export class IcebergStore {
   /**
    * SQL でテーブルを読む
    *
-   * SQL は DuckDB-Wasm 互換 SQL のほんの一部である。SQL を使う場合は、まず
-   * DuckDB-Wasm を採用することを検討すべきである。DuckDB-Wasm は高機能であり、
-   * 性能も良い。Ake の SQL は、ちょっとした確認や集計のためのものに留める。
-   * 性能は DuckDB-Wasm の方が良い。
+   * SQL は DuckDB-Wasm 互換 SQL のほんの一部である。ブラウザで Ake にため込んだ
+   * データを解析する場合は、DuckDB-Wasm を検討すること。
    * `FROM <テーブル名>` でテーブルを指定する。`JOIN` で複数のテーブルを結合できる。
    * 結果は列指向で返す。DuckDB-Wasm で同じ問い合わせを実行する場合は、`FROM` を
    * `iceberg_scan('<テーブルの場所>')` に置き換える。
