@@ -5,8 +5,6 @@ edition.workspace = true
 rust-version.workspace = true
 description = "WebAssembly Bindings for Ake"
 repository.workspace = true
-license.workspace = true
-include = ["/src/**"]
 publish = false
 
 [lib]

@@ -23,10 +23,8 @@ license = "Apache-2.0"
 [workspace.dependencies]
 # Sans I/O なストレージエンジン本体
 ake = { path = "ake" }
-
 # Sans I/O な SQL エンジン
 ake-sql = { path = "ake-sql" }
-
 # Iceberg のスナップショットを ake-sql のバッチへ変換するスキャン層
 ake-sql-iceberg = { path = "ake-sql-iceberg" }
 

@@ -5,7 +5,6 @@ edition.workspace = true
 rust-version.workspace = true
 description = "WebAssembly Bindings for ake-sql"
 repository.workspace = true
-license.workspace = true
 publish = false
 
 [lib]
