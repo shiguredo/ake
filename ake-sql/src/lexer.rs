@@ -81,7 +81,7 @@ pub(crate) enum LexErrorKind {
     UnterminatedQuotedIdentifier,
     /// ブロックコメントが閉じていない。
     UnterminatedComment,
-    /// DuckDB では使えるが v1 では未対応の記号。
+    /// DuckDB では使えるが Ake の SQL では未対応の記号。
     UnsupportedCharacter,
     /// SQL として解釈できない文字。
     UnexpectedCharacter,
@@ -284,7 +284,7 @@ impl<'src> Lexer<'src> {
             }
             b'-' => {
                 if self.bytes.get(self.pos + 1) == Some(&b'>') {
-                    // -> と ->> は v1 では未対応
+                    // -> と ->> は未対応
                     self.pos += 2;
                     if self.peek() == Some(b'>') {
                         self.pos += 1;
@@ -300,7 +300,7 @@ impl<'src> Lexer<'src> {
             }
             b'*' => {
                 if self.bytes.get(self.pos + 1) == Some(&b'*') {
-                    // ** は v1 では未対応
+                    // ** は未対応
                     self.pos += 2;
                     return Err(LexError::new(
                         LexErrorKind::UnsupportedCharacter,
@@ -331,7 +331,7 @@ impl<'src> Lexer<'src> {
                     self.pos += 2;
                     self.push(TokenKind::Eq, start);
                 } else if self.bytes.get(self.pos + 1) == Some(&b'>') {
-                    // => は名前付き引数で v1 では未対応
+                    // => は名前付き引数で未対応
                     self.pos += 2;
                     return Err(LexError::new(
                         LexErrorKind::UnsupportedCharacter,
@@ -349,7 +349,7 @@ impl<'src> Lexer<'src> {
                     self.push(TokenKind::NotEq, start);
                     Ok(())
                 } else {
-                    // ! は階乗や正規表現の否定で v1 では未対応
+                    // ! は階乗や正規表現の否定で未対応
                     self.pos += 1;
                     Err(LexError::new(
                         LexErrorKind::UnsupportedCharacter,
@@ -368,7 +368,7 @@ impl<'src> Lexer<'src> {
                         self.push(TokenKind::NotEq, start);
                     }
                     Some(b'<') => {
-                        // << はビット演算で v1 では未対応
+                        // << はビット演算で未対応
                         self.pos += 2;
                         return Err(LexError::new(
                             LexErrorKind::UnsupportedCharacter,
@@ -389,7 +389,7 @@ impl<'src> Lexer<'src> {
                         self.push(TokenKind::Gte, start);
                     }
                     Some(b'>') => {
-                        // >> はビット演算で v1 では未対応
+                        // >> はビット演算で未対応
                         self.pos += 2;
                         return Err(LexError::new(
                             LexErrorKind::UnsupportedCharacter,
@@ -405,7 +405,7 @@ impl<'src> Lexer<'src> {
             }
             b'|' | b'&' | b'^' | b'~' | b'[' | b']' | b'{' | b'}' | b'?' | b'$' | b'#' | b'@'
             | b':' => {
-                // DuckDB では使えるが v1 では未対応の記号
+                // DuckDB では使えるが未対応の記号
                 self.advance_char();
                 Err(LexError::new(
                     LexErrorKind::UnsupportedCharacter,

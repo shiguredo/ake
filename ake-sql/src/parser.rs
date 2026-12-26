@@ -1,8 +1,8 @@
 //! SQL の構文解析。
 //!
-//! DuckDB v2.0.1 の PEG 文法のうち、v1 で扱う SELECT 文と式だけを解析する。
+//! DuckDB v2.0.1 の PEG 文法のうち、Ake の SQL が扱う SELECT 文と式だけを解析する。
 //! 受理する SQL は DuckDB が受理する SQL の部分集合にする。DuckDB の構文でも
-//! v1 で扱わないものは `Unsupported` として拒否する。
+//! Ake の SQL が扱わないものは `Unsupported` として拒否する。
 
 use alloc::boxed::Box;
 use alloc::format;
@@ -40,7 +40,7 @@ const MAX_PREFIX_OPERATORS: usize = 64;
 pub enum ParseErrorKind {
     /// SQL として解釈できない。
     Syntax,
-    /// DuckDB では使えるが v1 では未対応。
+    /// DuckDB では使えるが Ake の SQL では未対応。
     Unsupported,
     /// 式や括弧の入れ子が深すぎる。
     RecursionLimit,
@@ -80,7 +80,7 @@ impl core::error::Error for ParseError {}
 
 /// SQL を解析する。
 ///
-/// SELECT 文だけを受け付ける。DuckDB の構文でも v1 で扱わないものは
+/// SELECT 文だけを受け付ける。DuckDB の構文でも Ake の SQL が扱わないものは
 /// `ParseErrorKind::Unsupported` を返す。
 pub fn parse(source: &str) -> Result<Statement, ParseError> {
     if source.len() > MAX_INPUT_BYTES {
@@ -1006,7 +1006,7 @@ impl<'src> Parser<'src> {
     /// FROM の結合を解析する。
     ///
     /// カンマ区切りのテーブルは CROSS JOIN として扱う。`JOIN ... ON`、`USING`、
-    /// `NATURAL JOIN` を受理する。`ASOF JOIN` など v1 で扱わない結合は未対応とする。
+    /// `NATURAL JOIN` を受理する。`ASOF JOIN` など Ake の SQL が扱わない結合は未対応とする。
     fn parse_joins(&mut self) -> Result<Vec<Join>, ParseError> {
         let mut joins = Vec::new();
         loop {
@@ -3449,7 +3449,7 @@ mod tests {
 
     #[test]
     fn rejects_valid_duckdb_queries_outside_the_subset() {
-        // DuckDB では動くが v1 の対象外のクエリを拒否する
+        // DuckDB では動くが Ake の SQL の対象外のクエリを拒否する
         for source in [
             "SELECT FROM t",
             "SELECT a",

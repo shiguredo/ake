@@ -338,7 +338,7 @@ fn unqualified_duplicate_column_is_ambiguous() {
 
 #[test]
 fn rejects_unsupported_join_forms() {
-    // USING と NATURAL JOIN は v1 では未対応
+    // USING と NATURAL JOIN は未対応
     assert_eq!(
         bind_error("SELECT events.id FROM events JOIN labels USING (id)"),
         BindErrorKind::Unsupported,

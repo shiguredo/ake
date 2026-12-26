@@ -14,7 +14,7 @@ pub enum ExecErrorKind {
     DivisionByZero,
     /// サブクエリの行数が想定と合わない。
     Cardinality,
-    /// v1 では未対応。
+    /// 未対応。
     Unsupported,
     /// プランまたはバッチの不整合。
     InvalidPlan,

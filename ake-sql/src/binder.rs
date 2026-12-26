@@ -41,7 +41,7 @@ pub enum BindErrorKind {
     AmbiguousColumn,
     /// 型が合わない。
     Type,
-    /// v1 では未対応。
+    /// 未対応。
     Unsupported,
     /// 集計の使い方が誤っている。
     Aggregate,

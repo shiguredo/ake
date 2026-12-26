@@ -8,7 +8,7 @@ use core::fmt;
 pub enum ScanErrorKind {
     /// スナップショットの入力が不正である。
     InvalidInput,
-    /// v1 では未対応である。
+    /// 未対応である。
     Unsupported,
     /// Parquet の読み取りに失敗した。
     Parquet,

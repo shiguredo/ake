@@ -53,7 +53,7 @@ impl AggregateFunction {
 
     /// 引数の型から結果型を返す。
     ///
-    /// DECIMAL を返す集計は v1 では拒否する。`avg` は DECIMAL でも DOUBLE を
+    /// DECIMAL を返す集計は拒否する。`avg` は DECIMAL でも DOUBLE を
     /// 返すので許可する。
     pub fn return_type(self, argument: Type) -> Result<Type, TypeError> {
         match self {

@@ -85,7 +85,7 @@ impl core::error::Error for TypeError {}
 
 /// 暗黙変換できるかどうかを返す。
 ///
-/// v1 で扱う組み合わせだけを許可する。DuckDB が暗黙に変換する組み合わせでも、
+/// Ake の SQL が扱う組み合わせだけを許可する。DuckDB が暗黙に変換する組み合わせでも、
 /// ここにないものは未対応として拒否する。
 pub fn implicit_cast(from: Type, to: Type) -> bool {
     if from == to {

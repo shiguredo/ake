@@ -21,7 +21,7 @@ use ake_sql::value::Value;
 
 /// カラムの型の候補。
 ///
-/// DECIMAL は v1 では結果型として扱えないため、直接選択されるカラムには使わない。
+/// DECIMAL は結果型として扱えないため、直接選択されるカラムには使わない。
 const TYPES: [Type; 8] = [
     Type::Boolean,
     Type::Int32,
