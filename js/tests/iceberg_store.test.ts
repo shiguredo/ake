@@ -3,6 +3,7 @@
 import { assert, test } from "vite-plus/test";
 
 import type { CatalogDeleteFile } from "../src/iceberg/catalog.ts";
+import { currentSnapshotTotalFilesSizeOfMetadata } from "../src/iceberg/catalog_schema.ts";
 import { normalizeIcebergRetention, tableMaxAgeMsOf } from "../src/iceberg/retention.ts";
 import {
   normalizeSnapshotRetention,
@@ -23,6 +24,11 @@ async function errorOf(operation: Promise<unknown>): Promise<unknown> {
 
 function rejectionOf(options: Parameters<typeof Store.open>[0]): Promise<unknown> {
   return errorOf(Store.open(options));
+}
+
+/** metadata.json のテスト用のバイト列を作る */
+function metadataBytesOf(value: unknown): Uint8Array {
+  return new TextEncoder().encode(JSON.stringify(value));
 }
 
 test("同じディレクトリへの移行、鍵の指定漏れ、無効な移行元や移行先は拒否する", async () => {
@@ -121,6 +127,72 @@ test("ストアを開くときにはテーブルごとの保持期間を指定�
   });
   assert.ok(error instanceof TypeError, `TypeError ではない: ${String(error)}`);
   assert.match(error.message, /retention\.tableMaxAgeMs/u);
+});
+
+test("容量の上限はストア全体だけで指定でき、省略時は容量による削除をしない", () => {
+  const store = normalizeIcebergRetention({ maxAgeMs: 86_400_000, maxBytes: 1024 });
+  assert.equal(store.maxAgeMs, 86_400_000);
+  assert.equal(store.maxBytes, 1024);
+  assert.equal(store.explicit, true);
+  // 省略時は undefined で、容量による削除をしない
+  assert.isUndefined(normalizeIcebergRetention().maxBytes);
+  // テーブルの保持期間には容量の上限を指定できない
+  assert.throws(() => {
+    // @ts-expect-error 容量の上限はストア全体だけで指定する
+    tableMaxAgeMsOf(store, "events", undefined, { maxBytes: 1024 });
+  }, TypeError);
+  // 正の安全な整数でなければ拒否する
+  for (const maxBytes of [0, -1, 1.5, Number.NaN, Number.MAX_SAFE_INTEGER + 1]) {
+    assert.throws(() => {
+      normalizeIcebergRetention({ maxBytes });
+    }, RangeError);
+  }
+  // 設定名の間違いは容量の指定として受け付けない
+  assert.throws(() => {
+    // @ts-expect-error 設定名の間違い
+    normalizeIcebergRetention({ maxByte: 1024 });
+  }, TypeError);
+});
+
+test("現行スナップショットのデータファイルの合計は summary から読む", () => {
+  const current = metadataBytesOf({
+    "format-version": 3,
+    "current-snapshot-id": 10,
+    snapshots: [
+      { "snapshot-id": 9, summary: { "total-files-size": "1" } },
+      { "snapshot-id": 10, summary: { "total-files-size": "42" } },
+    ],
+  });
+  assert.equal(currentSnapshotTotalFilesSizeOfMetadata(current), 42n);
+  // 現行スナップショットがない場合は読まない
+  assert.isUndefined(
+    currentSnapshotTotalFilesSizeOfMetadata(
+      metadataBytesOf({
+        "format-version": 3,
+        "current-snapshot-id": 11,
+        snapshots: [{ "snapshot-id": 10, summary: { "total-files-size": "42" } }],
+      }),
+    ),
+  );
+  // summary がない場合と、値が 10 進の文字列でない場合は読まない
+  assert.isUndefined(
+    currentSnapshotTotalFilesSizeOfMetadata(
+      metadataBytesOf({
+        "format-version": 3,
+        "current-snapshot-id": 10,
+        snapshots: [{ "snapshot-id": 10 }],
+      }),
+    ),
+  );
+  assert.isUndefined(
+    currentSnapshotTotalFilesSizeOfMetadata(
+      metadataBytesOf({
+        "format-version": 3,
+        "current-snapshot-id": 10,
+        snapshots: [{ "snapshot-id": 10, summary: { "total-files-size": "0042" } }],
+      }),
+    ),
+  );
 });
 
 test("公開 API では過去版の保持も読み取りも指定できない", async () => {

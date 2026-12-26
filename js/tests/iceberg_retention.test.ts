@@ -6,6 +6,7 @@ import { encodeBase64Url } from "../src/base64url.ts";
 import {
   expiryCutoffOf,
   minimumWindowMsOf,
+  oldestCapacityWindowOf,
   partitionEndOf,
   partitionPreviousSnapshots,
   partitionSnapshotsByData,
@@ -20,9 +21,22 @@ const HOUR_SPEC = [{ transform: "hour" } as const];
 /** String の identity transform だけを持つ partition spec */
 const STRING_IDENTITY_SPEC = [{ column: "kind", transform: "identity" } as const];
 
+/** テスト用のデータファイル。指定した開始時刻の hour パーティションに置く */
+function dataFile(
+  startMs: number,
+  name: string,
+): { relativePath: string; partitionStartMs: number } {
+  return { relativePath: `tables/a/p/${startMs}/${name}.parquet`, partitionStartMs: startMs };
+}
+
 /** spec ID から spec を引く。spec 0 だけを持つテーブルである */
 function specOf(specId: number): readonly { readonly transform: "hour" }[] | undefined {
   return specId === 0 ? HOUR_SPEC : undefined;
+}
+
+/** 全テーブルが hour の spec 0 だけを持つ場合の、テーブル付きの spec 取得 */
+function hourSpecOfTable(_table: string, specId: number) {
+  return specOf(specId);
 }
 
 /** spec 0 を hour、spec 1 を string identity とするテーブルの spec。spec を変更したテーブルを表す */
@@ -192,4 +206,82 @@ test("時刻指定は snapshot-log と同じく、最後の欠番より前の版
   assert.equal(at(2), undefined);
   assert.equal(at(3), versions[1]);
   assert.equal(at(4), versions[2]);
+});
+
+test("容量の候補は完了済みの時間ウィンドウを古い順に選び、現在と未来は残す", () => {
+  const hour = 3_600_000;
+  const logicalWallMs = BigInt(2 * hour);
+  const a0 = dataFile(0, "000000");
+  const a1 = dataFile(hour, "000000");
+  const a2 = dataFile(2 * hour, "000000");
+  const b0 = { relativePath: "tables/b/p/0/000000.parquet", partitionStartMs: 0 };
+  const tables = [
+    { table: "a", files: [a0, a1, a2] },
+    { table: "b", files: [b0] },
+  ];
+
+  // 終了時刻が同じウィンドウは、テーブル名の昇順で先に選ぶ
+  const oldest = oldestCapacityWindowOf(tables, hourSpecOfTable, logicalWallMs, new Set());
+  assert.equal(oldest?.table, "a");
+  assert.equal(oldest?.startMs, 0n);
+  assert.deepEqual(oldest?.files, [a0]);
+
+  // 時間で落とすファイルを除くと、次に古いウィンドウを選ぶ
+  const next = oldestCapacityWindowOf(
+    tables,
+    hourSpecOfTable,
+    logicalWallMs,
+    new Set([a0.relativePath]),
+  );
+  assert.equal(next?.table, "b");
+  assert.equal(next?.startMs, 0n);
+
+  // 現在のウィンドウは、終了時刻がロジカルウォールより後なので候補にしない
+  assert.isUndefined(
+    oldestCapacityWindowOf(
+      [{ table: "a", files: [a2] }],
+      hourSpecOfTable,
+      logicalWallMs,
+      new Set(),
+    ),
+  );
+});
+
+test("複合パーティションは同じ時間ウィンドウの値パーティションをまとめて候補にする", () => {
+  const hour = 3_600_000;
+  const composite = [{ transform: "hour" }, { column: "kind", transform: "identity" }] as const;
+  const files = [
+    { relativePath: "tables/a/p/t0.s_QQ/000000.parquet", partitionStartMs: 0 },
+    { relativePath: "tables/a/p/t0.s_Qg/000000.parquet", partitionStartMs: 0 },
+    { relativePath: "tables/a/p/t3600000.s_QQ/000000.parquet", partitionStartMs: hour },
+  ];
+  const oldest = oldestCapacityWindowOf(
+    [{ table: "a", files }],
+    () => composite,
+    BigInt(2 * hour),
+    new Set(),
+  );
+  assert.equal(oldest?.startMs, 0n);
+  assert.deepEqual(oldest?.files, files.slice(0, 2));
+});
+
+test("値 transform だけの spec と開始時刻のないファイルは容量の候補にしない", () => {
+  const valueOnly = [{ relativePath: "tables/a/p/s_QQ/000000.parquet", partitionStartMs: 0 }];
+  assert.isUndefined(
+    oldestCapacityWindowOf(
+      [{ table: "a", files: valueOnly }],
+      () => STRING_IDENTITY_SPEC,
+      10_000n,
+      new Set(),
+    ),
+  );
+  const missingStart = [{ relativePath: "tables/a/p/t0.s_QQ/000000.parquet" }];
+  assert.isUndefined(
+    oldestCapacityWindowOf(
+      [{ table: "a", files: missingStart }],
+      () => [{ transform: "hour" }, { column: "kind", transform: "identity" }],
+      10_000n,
+      new Set(),
+    ),
+  );
 });

@@ -16,7 +16,7 @@ export {
   UnpublishedSegmentsError,
 } from "./iceberg/errors.ts";
 export { StoreEncryptionError } from "./encryption/errors.ts";
-export type { RetentionOptions } from "./iceberg/retention.ts";
+export type { RetentionOptions, TableRetentionOptions } from "./iceberg/retention.ts";
 export type {
   CatalogSnapshot,
   CompactionOptions,

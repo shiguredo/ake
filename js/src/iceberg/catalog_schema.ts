@@ -256,6 +256,49 @@ export function defaultSpecIdOfMetadata(metadataBytes: Uint8Array): number | und
   return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : undefined;
 }
 
+/**
+ * metadata.json の現行スナップショットの `total-files-size` を返す
+ *
+ * `total-files-size` は現行スナップショットのデータファイルの合計バイト数であり、削除
+ * ファイルは含まない。容量の上限を超えているかを、データファイルを 1 件ずつ集計せずに
+ * 確かめるために使う。現行スナップショットがない場合や、値が読めない場合は undefined を
+ * 返す。
+ */
+export function currentSnapshotTotalFilesSizeOfMetadata(
+  metadataBytes: Uint8Array,
+): bigint | undefined {
+  const parsed = parseMetadataObject(metadataBytes);
+  if (parsed === undefined) {
+    return undefined;
+  }
+  const currentId: unknown = Reflect.get(parsed, "current-snapshot-id");
+  if (typeof currentId !== "number" || !Number.isSafeInteger(currentId)) {
+    return undefined;
+  }
+  const snapshots: unknown = Reflect.get(parsed, "snapshots");
+  if (!Array.isArray(snapshots)) {
+    return undefined;
+  }
+  for (const snapshot of snapshots) {
+    if (typeof snapshot === "object" && snapshot !== null) {
+      const snapshotId: unknown = Reflect.get(snapshot, "snapshot-id");
+      if (snapshotId === currentId) {
+        const summary: unknown = Reflect.get(snapshot, "summary");
+        if (typeof summary !== "object" || summary === null || Array.isArray(summary)) {
+          return undefined;
+        }
+        const total: unknown = Reflect.get(summary, "total-files-size");
+        // Iceberg の summary は文字列の map である。先頭に 0 を付けた表現は受け付けない
+        if (typeof total !== "string" || !/^(?:0|[1-9][0-9]*)$/u.test(total)) {
+          return undefined;
+        }
+        return BigInt(total);
+      }
+    }
+  }
+  return undefined;
+}
+
 /** Iceberg v3 の metadata.json のみを読み取る */
 function parseMetadataObject(
   metadataBytes: Uint8Array,
