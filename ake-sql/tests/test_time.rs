@@ -2227,3 +2227,137 @@ fn strptime_requires_a_literal_format_and_string_arguments() {
         );
     }
 }
+
+#[test]
+fn make_timestamp_creates_timestamps() {
+    for (sql, expected) in [
+        (
+            "SELECT make_timestamp(2024, 1, 1, 12, 0, 0) FROM events WHERE id = 1",
+            T_2024_01_01_12,
+        ),
+        (
+            "SELECT make_timestamp(2024, 1, 1, 24, 0, 0) FROM events WHERE id = 1",
+            T_2024_01_01_12 + 12 * 60 * 60 * 1_000_000,
+        ),
+        (
+            "SELECT make_timestamp(2024, 1, 1, 12, 0, 0.7891235) FROM events WHERE id = 1",
+            T_2024_01_01_12 + 789_124,
+        ),
+        (
+            "SELECT make_timestamp(1970, 1, 1, 0, 0, 0) FROM events WHERE id = 1",
+            0,
+        ),
+        (
+            "SELECT make_timestamp(1000000) FROM events WHERE id = 1",
+            1_000_000,
+        ),
+        ("SELECT make_timestamp(-1) FROM events WHERE id = 1", -1),
+        (
+            "SELECT make_timestamp('1000000.9') FROM events WHERE id = 1",
+            1_000_001,
+        ),
+        (
+            "SELECT make_timestamp('2024', '1', '1', '12', '0', '0') FROM events WHERE id = 1",
+            T_2024_01_01_12,
+        ),
+        (
+            "SELECT make_timestamp(2024, 1, 1, 12, 0, '0.5') FROM events WHERE id = 1",
+            T_2024_01_01_12 + 500_000,
+        ),
+        (
+            "SELECT make_timestamp(2024, 1, 1, 12, 0, CAST(1 AS HUGEINT)) FROM events WHERE id = 1",
+            T_2024_01_01_12 + 1_000_000,
+        ),
+        (
+            "SELECT make_timestamp(2024, 1, 1, 12, 0, CAST(0.5 AS FLOAT)) FROM events WHERE id = 1",
+            T_2024_01_01_12 + 500_000,
+        ),
+    ] {
+        assert_single(sql, Type::Timestamp, Value::Timestamp(expected));
+    }
+
+    // どれかの引数が NULL なら NULL を返す
+    for sql in [
+        "SELECT make_timestamp(NULL) FROM events WHERE id = 1",
+        "SELECT make_timestamp(2024, 1, 1, 0, 0, NULL) FROM events WHERE id = 1",
+        "SELECT make_timestamp(NULL, NULL, NULL, NULL, NULL, NULL) FROM events WHERE id = 1",
+        "SELECT make_timestamp(CAST(NULL AS INT), 1, 1, 0, 0, 0) FROM events WHERE id = 1",
+        "SELECT make_timestamp(2024, 1, 1, 0, 0, CAST(NULL AS DOUBLE)) FROM events WHERE id = 1",
+    ] {
+        assert_single(sql, Type::Timestamp, Value::Null);
+    }
+
+    // 数値文字列の小数部は 0.5 を 0 から遠い方へ丸める
+    assert_varchar(
+        "SELECT CAST(make_timestamp('2024.5', 1, 1, 0, 0, 0) AS VARCHAR) FROM events WHERE id = 1",
+        "2025-01-01 00:00:00",
+    );
+    assert_varchar(
+        "SELECT CAST(make_timestamp('2024.4', 1, 1, 0, 0, 0) AS VARCHAR) FROM events WHERE id = 1",
+        "2024-01-01 00:00:00",
+    );
+}
+
+#[test]
+fn make_timestamp_rejects_invalid_arguments() {
+    // 引数の型が合わない場合は束縛エラーになる
+    for sql in [
+        "SELECT make_timestamp(2024.0, 1, 1, 0, 0, 0) FROM events WHERE id = 1",
+        "SELECT make_timestamp(CAST(2024 AS HUGEINT), 1, 1, 0, 0, 0) FROM events WHERE id = 1",
+        "SELECT make_timestamp(2024, 1, 1, 0, 0, true) FROM events WHERE id = 1",
+        "SELECT make_timestamp(CAST(NULL AS DOUBLE), 1, 1, 0, 0, 0) FROM events WHERE id = 1",
+        "SELECT make_timestamp(CAST(1 AS DOUBLE)) FROM events WHERE id = 1",
+        "SELECT make_timestamp(CAST(1 AS HUGEINT)) FROM events WHERE id = 1",
+        "SELECT make_timestamp(true) FROM events WHERE id = 1",
+        "SELECT make_timestamp(2024, 1, 1, 0, 0) FROM events WHERE id = 1",
+        "SELECT make_timestamp(2024, 1) FROM events WHERE id = 1",
+    ] {
+        assert_eq!(
+            bind_error(sql),
+            BindErrorKind::Type,
+            "make_timestamp の引数の型: {sql}"
+        );
+    }
+
+    // 引数が 1 個でも 6 個でもない場合は構文エラーになる
+    for sql in [
+        "SELECT make_timestamp() FROM events WHERE id = 1",
+        "SELECT make_timestamp(2024, 1, 1, 0, 0, 0, 0) FROM events WHERE id = 1",
+    ] {
+        assert_eq!(
+            parse_error_kind(sql),
+            ParseErrorKind::Syntax,
+            "make_timestamp の引数の数: {sql}"
+        );
+    }
+
+    // 日付または時刻の成分が範囲外なら実行時エラーになる
+    for sql in [
+        "SELECT make_timestamp(2024, 2, 30, 0, 0, 0) FROM events WHERE id = 1",
+        "SELECT make_timestamp(2023, 2, 29, 0, 0, 0) FROM events WHERE id = 1",
+        "SELECT make_timestamp(2024, 1, 1, 25, 0, 0) FROM events WHERE id = 1",
+        "SELECT make_timestamp(2024, 1, 1, 0, 60, 0) FROM events WHERE id = 1",
+        "SELECT make_timestamp(2024, 1, 1, 0, 0, 61) FROM events WHERE id = 1",
+        "SELECT make_timestamp(2024, 1, 1, 23, 59, 60.999999) FROM events WHERE id = 1",
+        "SELECT make_timestamp(2024, 1, 1, 0, 0, -0.5) FROM events WHERE id = 1",
+    ] {
+        assert_eq!(
+            run_error(sql),
+            ExecErrorKind::InvalidInput,
+            "make_timestamp の日時の範囲: {sql}"
+        );
+    }
+
+    // TIMESTAMP で表せない年はオーバーフローになる
+    assert_eq!(
+        run_error("SELECT make_timestamp(300000, 1, 1, 0, 0, 0) FROM events WHERE id = 1"),
+        ExecErrorKind::Overflow,
+        "make_timestamp の年が範囲外"
+    );
+    // 数値でない文字列は実行時エラーになる
+    assert_eq!(
+        run_error("SELECT make_timestamp('abc', 1, 1, 0, 0, 0) FROM events WHERE id = 1"),
+        ExecErrorKind::Type,
+        "make_timestamp の数値でない文字列"
+    );
+}

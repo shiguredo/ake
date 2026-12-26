@@ -38,6 +38,8 @@ pub enum ScalarFunction {
     EpochMs,
     /// 秒を TIMESTAMPTZ へ変換する。
     ToTimestamp,
+    /// 年、月、日、時、分、秒、またはマイクロ秒から TIMESTAMP を作る。
+    MakeTimestamp,
     /// 日時を指定した単位で切り捨てる。
     DateTrunc,
     /// 日時から指定した成分を取り出す。
@@ -307,6 +309,8 @@ impl ScalarFunction {
             Some(Self::EpochMs)
         } else if name.eq_ignore_ascii_case("to_timestamp") {
             Some(Self::ToTimestamp)
+        } else if name.eq_ignore_ascii_case("make_timestamp") {
+            Some(Self::MakeTimestamp)
         } else if name.eq_ignore_ascii_case("date_trunc") {
             Some(Self::DateTrunc)
         } else if name.eq_ignore_ascii_case("date_part") || name.eq_ignore_ascii_case("datepart") {
@@ -340,6 +344,7 @@ impl ScalarFunction {
             Self::RegexpExtract => "regexp_extract",
             Self::EpochMs => "epoch_ms",
             Self::ToTimestamp => "to_timestamp",
+            Self::MakeTimestamp => "make_timestamp",
             Self::DateTrunc => "date_trunc",
             Self::DatePart => "date_part",
             Self::DateDiff => "date_diff",
@@ -360,6 +365,7 @@ impl ScalarFunction {
             Self::RegexpMatches | Self::RegexpFullMatch => (2, 3),
             Self::RegexpExtract => (2, 4),
             Self::EpochMs | Self::ToTimestamp => (1, 1),
+            Self::MakeTimestamp => (1, 6),
             Self::DateTrunc => (2, 2),
             Self::DatePart => (2, 2),
             Self::DateDiff | Self::DateSub => (3, 3),
@@ -514,6 +520,66 @@ impl ScalarFunction {
                         index: 0,
                         ty: argument,
                     })
+                }
+            }
+            Self::MakeTimestamp => {
+                // DuckDB と同じく、マイクロ秒 1 つの版と 6 つの成分版がある。
+                match arguments.len() {
+                    1 => {
+                        let argument = arguments[0];
+                        if matches!(
+                            argument,
+                            Type::Int32 | Type::Int64 | Type::Varchar | Type::Null
+                        ) {
+                            Ok(Type::Timestamp)
+                        } else {
+                            Err(TypeError::UnsupportedScalarArgument {
+                                function: self.name(),
+                                index: 0,
+                                ty: argument,
+                            })
+                        }
+                    }
+                    6 => {
+                        for (index, argument) in arguments[..5].iter().enumerate() {
+                            if !matches!(
+                                argument,
+                                Type::Int32 | Type::Int64 | Type::Varchar | Type::Null
+                            ) {
+                                return Err(TypeError::UnsupportedScalarArgument {
+                                    function: self.name(),
+                                    index,
+                                    ty: *argument,
+                                });
+                            }
+                        }
+                        let seconds = arguments[5];
+                        if matches!(
+                            seconds,
+                            Type::Int32
+                                | Type::Int64
+                                | Type::Int128
+                                | Type::Float32
+                                | Type::Float64
+                                | Type::Decimal { .. }
+                                | Type::Varchar
+                                | Type::Null
+                        ) {
+                            Ok(Type::Timestamp)
+                        } else {
+                            Err(TypeError::UnsupportedScalarArgument {
+                                function: self.name(),
+                                index: 5,
+                                ty: seconds,
+                            })
+                        }
+                    }
+                    actual => Err(TypeError::InvalidScalarArgumentCount {
+                        function: self.name(),
+                        minimum: 1,
+                        maximum: 6,
+                        actual,
+                    }),
                 }
             }
             Self::DateTrunc => {
@@ -894,6 +960,33 @@ impl ScalarFunction {
                 let micros = time::seconds_to_micros(seconds).map_err(time_error)?;
                 Ok(Value::Timestamptz(micros))
             }
+            Self::MakeTimestamp => match arguments.len() {
+                1 => {
+                    if matches!(arguments[0], Value::Null) {
+                        return Ok(Value::Null);
+                    }
+                    let micros = make_timestamp_integer_argument(self, &arguments[0], 0)?;
+                    Ok(Value::Timestamp(micros))
+                }
+                6 => {
+                    if arguments.iter().any(|value| matches!(value, Value::Null)) {
+                        return Ok(Value::Null);
+                    }
+                    let year = make_timestamp_integer_argument(self, &arguments[0], 0)?;
+                    let month = make_timestamp_integer_argument(self, &arguments[1], 1)?;
+                    let day = make_timestamp_integer_argument(self, &arguments[2], 2)?;
+                    let hour = make_timestamp_integer_argument(self, &arguments[3], 3)?;
+                    let minute = make_timestamp_integer_argument(self, &arguments[4], 4)?;
+                    let seconds = make_timestamp_seconds_argument(self, &arguments[5], 5)?;
+                    let micros = time::make_timestamp(year, month, day, hour, minute, seconds)
+                        .map_err(time_error)?;
+                    Ok(Value::Timestamp(micros))
+                }
+                actual => Err(ExecError::new(
+                    ExecErrorKind::InvalidPlan,
+                    format!("make_timestamp argument count is invalid: actual={actual}"),
+                )),
+            },
             Self::DateTrunc => {
                 // ts が NULL なら part を検証する前に NULL を返す。DuckDB も
                 // date_trunc('bogus', CAST(NULL AS TIMESTAMP)) を NULL にする。
@@ -1149,7 +1242,9 @@ impl ScalarFunction {
 /// 時間型の変換エラーを実行時エラーへ直す。
 fn time_error(error: time::TimeError) -> ExecError {
     let kind = match error {
-        time::TimeError::InvalidFormat => ExecErrorKind::InvalidInput,
+        time::TimeError::InvalidFormat | time::TimeError::InvalidDate => {
+            ExecErrorKind::InvalidInput
+        }
         time::TimeError::OutOfRange => ExecErrorKind::Overflow,
     };
     ExecError::new(kind, error.to_string())
@@ -1202,6 +1297,99 @@ fn integer_argument(
                 other.data_type()
             ),
         )),
+    }
+}
+
+/// `make_timestamp` の整数の成分を取り出す。
+///
+/// DuckDB と同じく、整数型と数値文字列を受け付ける。数値文字列の小数部は
+/// 0.5 を 0 から遠い方へ丸める。
+fn make_timestamp_integer_argument(
+    function: ScalarFunction,
+    value: &Value,
+    index: usize,
+) -> Result<i64, ExecError> {
+    match value {
+        Value::Int32(value) => Ok(i64::from(*value)),
+        Value::Int64(value) => Ok(*value),
+        Value::Varchar(text) => parse_rounded_i64_text(text).ok_or_else(|| {
+            ExecError::new(
+                ExecErrorKind::Type,
+                format!("invalid numeric text: value={text}"),
+            )
+        }),
+        other => Err(ExecError::new(
+            ExecErrorKind::Type,
+            format!(
+                "integer argument required: function={}, index={index}, actual={}",
+                function.name(),
+                other.data_type()
+            ),
+        )),
+    }
+}
+
+/// `make_timestamp` の秒の成分を取り出す。
+///
+/// 秒は DOUBLE へ暗黙変換できる数値型と数値文字列を受け付ける。
+fn make_timestamp_seconds_argument(
+    function: ScalarFunction,
+    value: &Value,
+    index: usize,
+) -> Result<f64, ExecError> {
+    match value {
+        Value::Int32(value) => Ok(f64::from(*value)),
+        Value::Int64(value) => Ok(*value as f64),
+        Value::Int128(value) => Ok(*value as f64),
+        Value::Float32(value) => Ok(f64::from(*value)),
+        Value::Float64(value) => Ok(*value),
+        Value::Decimal(decimal) => Ok(decimal.to_f64()),
+        Value::Varchar(text) => text.trim().parse::<f64>().map_err(|_| {
+            ExecError::new(
+                ExecErrorKind::Type,
+                format!("invalid numeric text: value={text}"),
+            )
+        }),
+        other => Err(ExecError::new(
+            ExecErrorKind::Type,
+            format!(
+                "numeric argument required: function={}, index={index}, actual={}",
+                function.name(),
+                other.data_type()
+            ),
+        )),
+    }
+}
+
+/// 数値文字列を `i64` へ変換する。
+///
+/// 整数として読めるときはそのまま使い、小数や指数を含むときは `f64` へ変換して
+/// 0.5 を 0 から遠い方へ丸める。DuckDB の VARCHAR から BIGINT への変換に合わせる。
+fn parse_rounded_i64_text(text: &str) -> Option<i64> {
+    let text = text.trim();
+    if let Ok(value) = text.parse::<i64>() {
+        return Some(value);
+    }
+    if let Ok(value) = text.parse::<i128>() {
+        return i64::try_from(value).ok();
+    }
+    let value = text.parse::<f64>().ok()?;
+    if !value.is_finite() {
+        return None;
+    }
+    // i64::MAX を f64 へすると 2^63 になるため、上限は 2^63 と厳密に比べる。
+    if value < i64::MIN as f64 || value >= 9_223_372_036_854_775_808.0 {
+        return None;
+    }
+    // 0 方向へ切り捨てた整数と小数部に分け、0.5 を 0 から遠い方へ丸める。
+    let truncated = value as i64;
+    let fraction = value - truncated as f64;
+    if fraction >= 0.5 {
+        truncated.checked_add(1)
+    } else if fraction <= -0.5 {
+        truncated.checked_sub(1)
+    } else {
+        Some(truncated)
     }
 }
 

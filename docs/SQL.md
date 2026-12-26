@@ -59,7 +59,7 @@ result.columns[2];
 - `WHERE`、`GROUP BY`、`HAVING`、`QUALIFY`、`ORDER BY`、`LIMIT`、`OFFSET`、`DISTINCT`、`DISTINCT ON (式, ...)`
 - `GROUP BY ALL`、`ORDER BY ALL`、簡易 `UNPIVOT` 文
 - 集計関数: `count`、`sum`、`min`、`max`、`avg`、`mean`、`arg_max` (`argmax`、`max_by`)、`arg_min` (`argmin`、`min_by`)、`DISTINCT`、`FILTER (WHERE ...)`
-- スカラー関数: `COALESCE`、`CAST` / `TRY_CAST`、`lower` (`lcase`)、`upper` (`ucase`)、`length` (`char_length`、`character_length`、`len`)、`split_part`、`json_extract` (`json_extract_path`)、`json_extract_string` (`json_extract_path_text`)、`regexp_matches`、`regexp_full_match`、`regexp_extract`、`epoch_ms`、`to_timestamp`、`date_trunc`、`date_part` (`datepart`)、`date_diff` (`datediff`、`date_sub`、`datesub`)、`strftime`、`strptime`、`try_strptime`
+- スカラー関数: `COALESCE`、`CAST` / `TRY_CAST`、`lower` (`lcase`)、`upper` (`ucase`)、`length` (`char_length`、`character_length`、`len`)、`split_part`、`json_extract` (`json_extract_path`)、`json_extract_string` (`json_extract_path_text`)、`regexp_matches`、`regexp_full_match`、`regexp_extract`、`epoch_ms`、`to_timestamp`、`make_timestamp`、`date_trunc`、`date_part` (`datepart`)、`date_diff` (`datediff`、`date_sub`、`datesub`)、`strftime`、`strptime`、`try_strptime`
 - `TIMESTAMP` / `TIMESTAMPTZ` の型、型リテラル、比較、キャスト、時間型の並び替え・グループ化・集計、`EXTRACT(part FROM ts)`、成分関数 (`year`、`month`、`day`、`hour`、`minute`、`second`、`dayofweek`、`yearweek`、`dayname` など)
 - 式: 算術演算、比較、`AND` / `OR` / `NOT`、`IS NULL` / `IS NOT NULL`、`IN`、`BETWEEN`、`CASE`、`LIKE` / `ILIKE`、`||`、`->` / `->>`、`~` / `!~` / `~*` / `!~*`、括弧
 - `ORDER BY` の `ASC` / `DESC`、`NULLS FIRST` / `NULLS LAST`
@@ -398,6 +398,14 @@ DuckDB 2.0.1 が受理する別名も受け付ける。`m` は分、`w` と `wee
 `%G`、`%V`、`%u` から ISO 週の日付を、`%Y`、`%U` または `%W` と `%w` から日曜始まりまたは月曜始まりの週の日付を、`%j` から年初からの日付を再構成する。週や通算日の指定は DuckDB 2.0.1 と同じ状態機械で優先順位を決める。たとえば `%G %V %Y` では後に出た `%Y` が ISO 年の状態を上書きするため ISO 週は使われず、2024-01-01 になる。`%G %V %m-%d` のように後から `%m` と `%d` が来ると、年は既定の 1900 のまま月日だけを使い、1900-05-19 になる。`%j` は `%m` と `%d` より優先されず、`%Y %V`、`%G %U`、`%j %U` のように互換性のない週の組み合わせは実行時エラーになる。`%Y` だけ、`%j` だけ、`%U` だけのように一部の成分だけを指定した場合も、既定値で補って計算する。
 
 `%z` は `+HH`、`+HHMM`、`+HH:MM`、`+HH:MM:SS` とそれぞれの負号を受け付ける。時、分、秒はそれぞれ 0〜99 の値を読み、分と秒は 60 以上でも繰り上げて計算する。`Z` や `UTC`、`+2`、`+HHMMSS` は受け付けない。DuckDB と同じく、前後の空白を除いた入力が大文字小文字を区別せず `epoch` の場合は、書式に関係なく 1970-01-01 00:00:00 を返す。`infinity` と `-infinity` は未対応の実行時エラーになる。
+
+#### `make_timestamp`
+
+`make_timestamp(year, month, day, hour, minute, seconds)` は、日時の成分から `TIMESTAMP` を作る。`make_timestamp(micros)` は、1970-01-01 00:00:00 からのマイクロ秒数から `TIMESTAMP` を作る。どちらも `TIMESTAMP` を返し、いずれかの引数が NULL なら NULL を返す。引数は 1 個または 6 個で、それ以外はエラーになる。
+
+`year`、`month`、`day`、`hour`、`minute` と 1 引数版の `micros` は、`INTEGER`、`BIGINT`、数値の `VARCHAR`、NULL を受け付ける。`seconds` はそれらに加えて `HUGEINT`、`FLOAT`、`DOUBLE`、`DECIMAL` も受け付ける。整数の成分に数値文字列を渡した場合は、小数部を 0.5 を 0 から遠い方へ丸めて整数にする。真偽値や、1 引数版への浮動小数点と `DECIMAL` は束縛時エラーになる。
+
+`month` は 1〜12、`day` はその年月の日数でなければならない。`hour` は 0〜23、`minute` は 0〜59、`seconds` は整数部が 0〜60 の範囲でなければならない。`hour` が 24 の場合は、分と秒とマイクロ秒がすべて 0 のときだけ `24:00:00` として翌日へ繰り上げる。秒の小数部はマイクロ秒へ、0.5 を 0 から遠い方へ丸める。秒が 60 や、丸めで 1,000,000 マイクロ秒になった場合も、合計が 24 時間を超えなければ繰り上がる。日付や時刻の成分が範囲外、または `TIMESTAMP` で表せない場合は実行時エラーになる。
 
 ### 比較と集計
 

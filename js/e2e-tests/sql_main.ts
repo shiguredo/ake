@@ -812,6 +812,15 @@ async function timestampScenario(): Promise<Readonly<Record<string, unknown>>> {
         ake: "SELECT strptime('epoch', '%Y') AS epoch, strptime(NULL, '%z') AS null_tz, strptime('2024', NULL) AS null_ts FROM events ORDER BY recorded_at",
         duckdb: `SELECT strptime('epoch', '%Y') AS epoch, strptime(NULL, '%z') AS null_tz, strptime('2024', NULL) AS null_ts FROM ${scan} ORDER BY recorded_at`,
       },
+      // make_timestamp は日時の成分とエポックからのマイクロ秒から TIMESTAMP を作る。
+      {
+        ake: "SELECT make_timestamp(2024, 5, 19, 12, 34, 56.789123) AS parts, make_timestamp(2024, 1, 1, 24, 0, 0) AS next_day, make_timestamp(2024, 1, 1, 0, 0, 60.5) AS leap_second FROM events ORDER BY recorded_at",
+        duckdb: `SELECT make_timestamp(2024, 5, 19, 12, 34, 56.789123) AS parts, make_timestamp(2024, 1, 1, 24, 0, 0) AS next_day, make_timestamp(2024, 1, 1, 0, 0, 60.5) AS leap_second FROM ${scan} ORDER BY recorded_at`,
+      },
+      {
+        ake: "SELECT make_timestamp(1000000) AS micros, make_timestamp('1000000.9') AS from_text, make_timestamp('2024.5', 1, 1, 0, 0, 0) AS rounded_year FROM events ORDER BY recorded_at",
+        duckdb: `SELECT make_timestamp(1000000) AS micros, make_timestamp('1000000.9') AS from_text, make_timestamp('2024.5', 1, 1, 0, 0, 0) AS rounded_year FROM ${scan} ORDER BY recorded_at`,
+      },
     ]);
 
     const result = await store.query("SELECT recorded_at FROM events ORDER BY recorded_at");

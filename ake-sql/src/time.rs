@@ -28,6 +28,8 @@ const MICROS_PER_DAY: i64 = 24 * MICROS_PER_HOUR;
 pub(crate) enum TimeError {
     /// 文字列が時刻として解釈できない。
     InvalidFormat,
+    /// 日付または時刻の成分が範囲外。
+    InvalidDate,
     /// 日時が `i64` のマイクロ秒で表せる範囲を超えた。
     OutOfRange,
 }
@@ -36,6 +38,7 @@ impl fmt::Display for TimeError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::InvalidFormat => f.write_str("invalid timestamp format"),
+            Self::InvalidDate => f.write_str("invalid date or time"),
             Self::OutOfRange => f.write_str("timestamp is out of range"),
         }
     }
@@ -1581,6 +1584,67 @@ pub(crate) fn seconds_to_micros(seconds: f64) -> Result<i64, TimeError> {
     round_ties_even(seconds * 1_000_000.0)
 }
 
+/// 日時の成分から 1970-01-01 00:00:00 からのマイクロ秒を作る。
+///
+/// DuckDB 2.0.1 の `make_timestamp(year, month, day, hour, minute, seconds)` に
+/// 合わせる。日付はプロレプティック・グレゴリオ暦で検査し、時は 24 時ちょうどだけを
+/// 翌日へ繰り上げ、分は 0〜59、秒は 0〜60、マイクロ秒は 0〜1,000,000 まで許す。
+/// 秒の整数部は切り捨て、小数部は 0.5 を 0 から遠い方へ丸めてマイクロ秒にする。
+pub(crate) fn make_timestamp(
+    year: i64,
+    month: i64,
+    day: i64,
+    hour: i64,
+    minute: i64,
+    seconds: f64,
+) -> Result<i64, TimeError> {
+    // 暦の計算で `i64` があふれないよう、年を先に制限する。TIMESTAMP で表せる年は
+    // この範囲より狭く、最後の `i64` への変換でも範囲外を判定する。
+    if !(-1_000_000..=1_000_000).contains(&year) {
+        return Err(TimeError::OutOfRange);
+    }
+    let max_day = days_in_month(year, month).ok_or(TimeError::InvalidDate)?;
+    if day < 1 || day > max_day {
+        return Err(TimeError::InvalidDate);
+    }
+    if !seconds.is_finite() || seconds < 0.0 {
+        return Err(TimeError::InvalidDate);
+    }
+    // DuckDB は秒の整数部を 0〜60 に制限し、小数部を丸めた結果が 1,000,000 に
+    // なっても許す。その場合は次の分へ繰り上がる。
+    let second = seconds as i64;
+    if second > 60 {
+        return Err(TimeError::InvalidDate);
+    }
+    // 0 以上 61 未満の秒は、0 方向へ切り捨てた値がそのまま整数部になる。
+    // 小数部は 0.5 を 0 から遠い方へ丸める。正の値なので、0.5 を足して
+    // 0 方向へ切り捨てるだけで同じ結果になる。
+    let fraction = seconds - second as f64;
+    let micros = (fraction * 1_000_000.0 + 0.5) as i64;
+    if (0..24).contains(&hour) {
+        if !(0..60).contains(&minute) {
+            return Err(TimeError::InvalidDate);
+        }
+        if !(0..=60).contains(&second) {
+            return Err(TimeError::InvalidDate);
+        }
+        if !(0..=1_000_000).contains(&micros) {
+            return Err(TimeError::InvalidDate);
+        }
+    } else if !(hour == 24 && minute == 0 && second == 0 && micros == 0) {
+        return Err(TimeError::InvalidDate);
+    }
+    let time_micros = ((i128::from(hour) * 60 + i128::from(minute)) * 60 + i128::from(second))
+        * i128::from(MICROS_PER_SECOND)
+        + i128::from(micros);
+    if time_micros > i128::from(MICROS_PER_DAY) {
+        return Err(TimeError::InvalidDate);
+    }
+    let days = days_from_civil(year, month, day);
+    let total = i128::from(days) * i128::from(MICROS_PER_DAY) + time_micros;
+    i64::try_from(total).map_err(|_| TimeError::OutOfRange)
+}
+
 /// 浮動小数点を最近傍への偶数丸めで `i64` にする。
 ///
 /// `no_std` では `f64::round_ties_even` が使えないため、0 方向への切り捨てと小数部の
@@ -2225,9 +2289,9 @@ mod tests {
     use super::{
         DateDiffUnit, DatePartSpec, DateTruncPart, StrftimeError, StrptimeError, TimeError,
         civil_from_days, day_name, days_from_civil, format_strftime, format_timestamp,
-        format_timestamptz, month_name, nanosecond, parse_strptime, parse_timestamp,
-        parse_timestamptz, seconds_to_micros, strptime_format_is_timestamptz, weekday_from_days,
-        year_week,
+        format_timestamptz, make_timestamp, month_name, nanosecond, parse_strptime,
+        parse_timestamp, parse_timestamptz, seconds_to_micros, strptime_format_is_timestamptz,
+        weekday_from_days, year_week,
     };
 
     #[test]
@@ -3794,6 +3858,91 @@ mod tests {
                 parse_strptime(input, format),
                 Err(StrptimeError::Unsupported),
                 "未対応の指定子: {input} {format}"
+            );
+        }
+    }
+
+    #[test]
+    fn make_timestamp_uses_duckdb_rules() {
+        for (parts, expected) in [
+            ((2024, 5, 19, 12, 34, 56.0), "2024-05-19 12:34:56"),
+            (
+                (2024, 5, 19, 12, 34, 56.789_123),
+                "2024-05-19 12:34:56.789123",
+            ),
+            (
+                (2024, 5, 19, 12, 34, 56.789_123_5),
+                "2024-05-19 12:34:56.789124",
+            ),
+            (
+                (2024, 1, 1, 0, 0, 0.000_000_5),
+                "2024-01-01 00:00:00.000001",
+            ),
+            (
+                (2024, 1, 1, 0, 0, 0.000_001_5),
+                "2024-01-01 00:00:00.000002",
+            ),
+            (
+                (2024, 1, 1, 0, 0, 0.000_002_5),
+                "2024-01-01 00:00:00.000003",
+            ),
+            ((2024, 1, 1, 24, 0, 0.0), "2024-01-02 00:00:00"),
+            ((2024, 1, 1, 24, 0, 0.000_000_4), "2024-01-02 00:00:00"),
+            ((2024, 1, 1, 0, 0, 60.0), "2024-01-01 00:01:00"),
+            ((2024, 1, 1, 0, 0, 60.5), "2024-01-01 00:01:00.5"),
+            ((2024, 1, 1, 0, 0, 60.999_999_9), "2024-01-01 00:01:01"),
+            (
+                (2024, 1, 1, 0, 59, 60.999_999),
+                "2024-01-01 01:00:00.999999",
+            ),
+            (
+                (2024, 1, 1, 0, 0, 59.999_999_4),
+                "2024-01-01 00:00:59.999999",
+            ),
+            ((2024, 1, 1, 0, 0, 59.999_999_5), "2024-01-01 00:01:00"),
+            ((-1, 1, 1, 0, 0, 0.0), "0002-01-01 (BC) 00:00:00"),
+            ((0, 1, 1, 0, 0, 0.0), "0001-01-01 (BC) 00:00:00"),
+            ((10_000, 1, 1, 0, 0, 0.0), "10000-01-01 00:00:00"),
+            ((294_247, 1, 1, 0, 0, 0.0), "294247-01-01 00:00:00"),
+        ] {
+            let (year, month, day, hour, minute, seconds) = parts;
+            let micros =
+                make_timestamp(year, month, day, hour, minute, seconds).expect("作成できる");
+            assert_eq!(format_timestamp(micros), expected, "日時の成分: {parts:?}");
+        }
+        for (year, month, day, hour, minute, seconds) in [
+            (2024, 0, 1, 0, 0, 0.0),
+            (2024, 13, 1, 0, 0, 0.0),
+            (2024, 1, 0, 0, 0, 0.0),
+            (2024, 1, 32, 0, 0, 0.0),
+            (2024, 2, 30, 0, 0, 0.0),
+            (2023, 2, 29, 0, 0, 0.0),
+            (2024, 1, 1, 25, 0, 0.0),
+            (2024, 1, 1, -1, 0, 0.0),
+            (2024, 1, 1, 0, 60, 0.0),
+            (2024, 1, 1, 0, -1, 0.0),
+            (2024, 1, 1, 0, 0, 61.0),
+            (2024, 1, 1, 0, 0, -0.5),
+            (2024, 1, 1, 23, 59, 60.999_999),
+            (2024, 1, 1, 24, 1, 0.0),
+            (2024, 1, 1, 24, 0, 0.5),
+            (2024, 1, 1, 24, 0, 0.000_000_5),
+            (2024, 1, 1, 23, 59, 60.999_999_9),
+            (2024, 1, 1, 0, 0, f64::NAN),
+            (2024, 1, 1, 0, 0, f64::INFINITY),
+            (2024, 1, 1, 0, 0, f64::NEG_INFINITY),
+        ] {
+            assert_eq!(
+                make_timestamp(year, month, day, hour, minute, seconds),
+                Err(TimeError::InvalidDate),
+                "不正な日時の成分: {year}-{month}-{day} {hour}:{minute}:{seconds}"
+            );
+        }
+        for year in [300_000, 294_248, -300_000] {
+            assert_eq!(
+                make_timestamp(year, 1, 1, 0, 0, 0.0),
+                Err(TimeError::OutOfRange),
+                "範囲外の年: {year}"
             );
         }
     }
