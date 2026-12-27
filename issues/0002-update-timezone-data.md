@@ -1,7 +1,7 @@
 # タイムゾーンデータを IANA から自前で生成して更新する
 
 - Created: 2026-12-27
-- Completed: {YYYY-MM-DD}
+- Completed: 2026-12-27
 - Branch: feature/update-timezone-data
 - Polished: {YYYY-MM-DD}
 
@@ -27,3 +27,10 @@
 - `ake-sql/timezone/` のデータとライセンスと README が IANA 由来になっている
 - 週次でタイムゾーンデータの更新を確認する workflow がある
 - 関連するテストと lint が通る
+
+## 解決方法
+
+- `ake-sql/scripts/generate_timezone.py` を追加し、`ake-sql/timezone/` のデータを IANA 2026f から再生成した
+- `ake-sql/timezone/README.md` に生成方法と更新方針を記載し、`ake-sql/src/timezone.rs` と `docs/SQL.md` の記述を IANA 由来に更新した
+- `.github/workflows/tzdata-check.yml` を追加した
+- `cargo test --workspace`、`cargo clippy -p ake-sql --all-targets -- -D warnings`、`cargo doc`、`cargo fmt --all -- --check` で確認した
