@@ -47,6 +47,41 @@ function rowsOf(section: Locator): Promise<string[][]> {
     );
 }
 
+/** 結果の 1 行を、列名からセルを引ける対応にする */
+function recordOf(headers: readonly string[], row: readonly string[]): ReadonlyMap<string, string> {
+  return new Map(headers.map((name, index): readonly [string, string] => [name, row[index] ?? ""]));
+}
+
+/**
+ * プリセットを選び、期待した列の結果が表示されるまで待つ
+ *
+ * 結果の各行は、列名からセルを引ける対応として返す。集計に失敗した場合は、
+ * 結果の列を確かめる前に失敗させる。
+ */
+async function runPreset(
+  page: Page,
+  section: Locator,
+  label: string,
+  headers: readonly string[],
+): Promise<readonly ReadonlyMap<string, string>[]> {
+  await section.getByRole("button", { name: label }).click();
+  const result = await waitUntil(
+    `${label}の結果が表示されること`,
+    async () => ({
+      state: await readTab(page),
+      headers: await headersOf(section),
+      rows: await rowsOf(section),
+    }),
+    (value) =>
+      (value.headers.join(",") === headers.join(",") && value.rows.length > 0) ||
+      value.state.errors.length > 0,
+  );
+  assert.deepEqual(result.state.errors, [], `${label}の実行で失敗している`);
+  assert.deepEqual(result.headers, [...headers]);
+  assert.ok(result.rows.length > 0, `${label}の結果が空である`);
+  return result.rows.map((row) => recordOf(headers, row));
+}
+
 test("Ake SQL のサンプルで統計情報を保存し、集計する", async ({ page }) => {
   test.setTimeout(TEST_TIMEOUT_MS);
 
@@ -146,26 +181,222 @@ test("Ake SQL のサンプルで統計情報を保存し、集計する", async 
     assert.ok(Number(row.at(-1)) > 0, `種類と接続ごとの行数が正の数でない: ${JSON.stringify(row)}`);
   }
 
-  // 型付きのカラムを使うプリセットも実行できる
-  for (const [label, expectedHeaders] of [
-    ["Data Channel の送信量", ["stats_time", "bytes_sent", "messages_sent"]],
-    ["送信した映像", ["stats_time", "frames_encoded", "bytes_sent", "frames_per_second"]],
-  ] as const) {
-    await section.getByRole("button", { name: label }).click();
-    const result = await waitUntil(
-      `${label}の結果が表示されること`,
-      async () => ({
-        state: await readTab(page),
-        headers: await headersOf(section),
-        rows: await rowsOf(section),
-      }),
-      (value) =>
-        (value.headers.join(",") === expectedHeaders.join(",") && value.rows.length > 0) ||
-        value.state.errors.length > 0,
+  // 接続の最新状態は、caller と callee の 2 行になり、それぞれの最新の transport、
+  // candidate-pair、data-channel、outbound-rtp、inbound-rtp の値が 1 行にまとまる
+  const latestHeaders = [
+    "connection",
+    "ice_state",
+    "dtls_state",
+    "candidate_pair_state",
+    "rtt_seconds",
+    "available_outgoing_bitrate",
+    "channel_label",
+    "channel_state",
+    "messages_sent",
+    "messages_received",
+    "outbound_fps",
+    "quality_limitation_reason",
+    "inbound_fps",
+    "inbound_jitter",
+  ] as const;
+  const latest = await runPreset(page, section, "接続の最新状態", latestHeaders);
+  assert.equal(latest.length, 2, "接続の最新状態の行数が 2 でない");
+  const latestByConnection = new Map(latest.map((record) => [record.get("connection"), record]));
+  assert.ok(latestByConnection.has("caller"), "接続の最新状態に caller がない");
+  assert.ok(latestByConnection.has("callee"), "接続の最新状態に callee がない");
+  for (const record of latest) {
+    // ICE は接続が確立した後に connected から completed へ変わる
+    assert.ok(
+      ["connected", "completed"].includes(record.get("ice_state") ?? ""),
+      "ICE の状態が connected でも completed でもない",
     );
-    assert.deepEqual(result.state.errors, [], `${label}の実行で失敗している`);
-    assert.deepEqual(result.headers, [...expectedHeaders]);
-    assert.ok(result.rows.length > 0, `${label}の結果が空である`);
+    assert.equal(record.get("dtls_state"), "connected", "DTLS の状態が connected でない");
+    assert.equal(
+      record.get("candidate_pair_state"),
+      "succeeded",
+      "候補ペアの状態が succeeded でない",
+    );
+    assert.equal(record.get("channel_label"), "ake", "Data Channel のラベルが ake でない");
+    assert.equal(record.get("channel_state"), "open", "Data Channel の状態が open でない");
+  }
+  // Data Channel は caller から送り、callee が受け取る
+  const callerLatest = latestByConnection.get("caller");
+  assert.ok(callerLatest !== undefined, "caller の最新状態がない");
+  assert.ok(
+    Number(callerLatest.get("messages_sent")) > 0,
+    "caller の送信メッセージ数が正の数でない",
+  );
+  assert.equal(callerLatest.get("messages_received"), "0", "caller の受信メッセージ数が 0 でない");
+  const calleeLatest = latestByConnection.get("callee");
+  assert.ok(calleeLatest !== undefined, "callee の最新状態がない");
+  assert.ok(
+    Number(calleeLatest.get("messages_received")) > 0,
+    "callee の受信メッセージ数が正の数でない",
+  );
+  assert.equal(calleeLatest.get("messages_sent"), "0", "callee の送信メッセージ数が 0 でない");
+
+  // Data Channel のスループットは、直前の観測との差分と 1 秒あたりの送信量を新しい順に並べる
+  const throughputHeaders = [
+    "stats_time",
+    "bytes_sent",
+    "delta_bytes",
+    "delta_messages",
+    "bytes_per_second",
+  ] as const;
+  const throughput = await runPreset(
+    page,
+    section,
+    "Data Channel のスループット",
+    throughputHeaders,
+  );
+  for (const record of throughput) {
+    assert.ok(Number(record.get("bytes_sent")) > 0, "bytes_sent が正の数でない");
+    assert.ok(Number(record.get("delta_bytes")) > 0, "delta_bytes が正の数でない");
+    assert.ok(Number(record.get("delta_messages")) > 0, "delta_messages が正の数でない");
+    assert.ok(Number(record.get("bytes_per_second")) > 0, "bytes_per_second が正の数でない");
+  }
+  const statsTimes = throughput.map((record) => Number(record.get("stats_time")));
+  assert.deepEqual(
+    statsTimes,
+    statsTimes.toSorted((left, right) => right - left),
+    "スループットの結果が新しい順に並んでいない",
+  );
+
+  // 送信と受信の突き合わせは、outbound-rtp と inbound-rtp を kind で結合し、
+  // codec の mime_type も左結合で付ける
+  const matchHeaders = [
+    "kind",
+    "mime_type",
+    "bytes_sent",
+    "bytes_received",
+    "packets_sent",
+    "packets_received",
+    "frames_encoded",
+    "frames_decoded",
+    "sent_fps",
+    "received_fps",
+    "frame_width",
+    "frame_height",
+    "jitter",
+    "packets_lost",
+    "total_encode_time",
+    "total_decode_time",
+  ] as const;
+  const matched = await runPreset(page, section, "送信と受信の突き合わせ", matchHeaders);
+  for (const record of matched) {
+    for (const name of [
+      "bytes_sent",
+      "bytes_received",
+      "packets_sent",
+      "packets_received",
+      "frames_encoded",
+      "frames_decoded",
+    ]) {
+      assert.ok(Number(record.get(name)) > 0, `${name} が正の数でない`);
+    }
+  }
+
+  // 送信側の品質は、outbound-rtp の最新の行からエンコードの項目を取り出す
+  const qualityHeaders = [
+    "connection",
+    "kind",
+    "frames_encoded",
+    "key_frames_encoded",
+    "frames_per_second",
+    "frame_width",
+    "frame_height",
+    "target_bitrate",
+    "total_encode_time",
+    "total_packet_send_delay",
+    "retransmitted_bytes_sent",
+    "retransmitted_packets_sent",
+    "nack_count",
+    "pli_count",
+    "fir_count",
+    "quality_limitation_reason",
+  ] as const;
+  const quality = await runPreset(page, section, "送信側の品質", qualityHeaders);
+  const sender = quality.find((record) => record.get("connection") === "caller");
+  assert.ok(sender !== undefined, "caller の送信側の品質がない");
+  assert.ok(Number(sender.get("frames_encoded")) > 0, "frames_encoded が正の数でない");
+
+  // 種類ごとの項目の埋まり具合は、count(カラム) で種類ごとに項目があるかを見る
+  const coverageHeaders = [
+    "type",
+    "rows",
+    "bytes_sent",
+    "bytes_received",
+    "packets_sent",
+    "packets_lost",
+    "frames_encoded",
+    "frames_decoded",
+    "jitter",
+    "rtt",
+    "quality_limit",
+    "candidate_type",
+    "mime_type",
+    "codec_id",
+    "state",
+  ] as const;
+  const coverage = await runPreset(page, section, "種類ごとの項目の埋まり具合", coverageHeaders);
+  const coverageByType = new Map(coverage.map((record) => [record.get("type"), record]));
+  for (const type of ["candidate-pair", "data-channel", "outbound-rtp", "transport"]) {
+    const record = coverageByType.get(type);
+    assert.ok(record !== undefined, `種類 ${type} の行がない`);
+    assert.ok(Number(record.get("rows")) > 0, `種類 ${type} の行数が正の数でない`);
+  }
+  assert.ok(
+    Number(coverageByType.get("candidate-pair")?.get("state")) > 0,
+    "candidate-pair に state がない",
+  );
+  assert.ok(
+    Number(coverageByType.get("data-channel")?.get("state")) > 0,
+    "data-channel に state がない",
+  );
+  assert.ok(Number(coverageByType.get("codec")?.get("mime_type")) > 0, "codec に mime_type がない");
+
+  // 1 秒ごとのスループットは、recorded_at を time_bucket で区切り、秒ごとに数える
+  const perSecondHeaders = [
+    "bucket",
+    "connection",
+    "rows",
+    "types",
+    "packets_sent",
+    "max_bytes_sent",
+  ] as const;
+  const perSecond = await runPreset(page, section, "1 秒ごとのスループット", perSecondHeaders);
+  for (const record of perSecond) {
+    // time_bucket の結果を文字列にした、UTC の秒までの表記である
+    assert.match(
+      record.get("bucket") ?? "",
+      /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\+00$/u,
+      "バケットの表記が UTC の秒まででない",
+    );
+    assert.ok(Number(record.get("rows")) > 0, "rows が正の数でない");
+    assert.ok(Number(record.get("types")) > 0, "types が正の数でない");
+    assert.ok(Number(record.get("packets_sent")) > 0, "packets_sent が正の数でない");
+    assert.ok(Number(record.get("max_bytes_sent")) > 0, "max_bytes_sent が正の数でない");
+  }
+
+  // 送信と受信の一覧は、UNION ALL で outbound-rtp と inbound-rtp の行を縦に並べる
+  const unionHeaders = ["connection", "type", "kind", "bytes", "frames", "packets"] as const;
+  const union = await runPreset(page, section, "送信と受信の一覧", unionHeaders);
+  assert.equal(union.length, 2, "送信と受信の一覧の行数が 2 でない");
+  const unionByType = new Map(union.map((record) => [record.get("type"), record]));
+  assert.equal(
+    unionByType.get("outbound-rtp")?.get("connection"),
+    "caller",
+    "outbound-rtp の接続が caller でない",
+  );
+  assert.equal(
+    unionByType.get("inbound-rtp")?.get("connection"),
+    "callee",
+    "inbound-rtp の接続が callee でない",
+  );
+  for (const record of union) {
+    assert.ok(Number(record.get("bytes")) > 0, "bytes が正の数でない");
+    assert.ok(Number(record.get("frames")) > 0, "frames が正の数でない");
+    assert.ok(Number(record.get("packets")) > 0, "packets が正の数でない");
   }
 
   // 入力した SQL を「今すぐ実行する」で実行できる

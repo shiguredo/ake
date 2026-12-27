@@ -356,7 +356,7 @@ function Query(): JSX.Element {
         ))}
       </div>
       <textarea
-        class="mb-2 h-40 w-full rounded border border-slate-300 p-2 font-mono text-xs"
+        class="mb-2 h-64 w-full rounded border border-slate-300 p-2 font-mono text-xs"
         spellcheck={false}
         value={queryText.value}
         onInput={(event) => {
