@@ -331,6 +331,55 @@ function localFilesOf(record: CatalogRecord): readonly string[] {
   return record.dataFiles.map((file) => file.relativePath).toSorted();
 }
 
+/**
+ * ローカルのデータファイルの同一性を、パスの並びと同じ順序で返す
+ *
+ * 回収後に同じ相対パスへ別の内容のファイルが書かれると、追加時の snapshot ID や
+ * 行 ID が変わる。送信済みのファイルと誤認しないよう、それらをまとめて記録する。
+ */
+function localFileIdentitiesOf(record: CatalogRecord): readonly string[] {
+  return record.dataFiles
+    .toSorted((left, right) => {
+      if (left.relativePath < right.relativePath) {
+        return -1;
+      }
+      if (left.relativePath > right.relativePath) {
+        return 1;
+      }
+      return 0;
+    })
+    .map((file) =>
+      JSON.stringify([
+        file.relativePath,
+        file.addedSnapshotId,
+        file.dataSequenceNumber,
+        file.firstRowId,
+        file.sizeInBytes,
+        file.recordCount,
+      ]),
+    );
+}
+
+/** 前回送信時と同じパスに、別の同一性のファイルが現れたパスを返す */
+export function replacedFilePathsOf(
+  previousFiles: readonly string[],
+  previousIdentities: readonly string[],
+  currentFiles: readonly string[],
+  currentIdentities: readonly string[],
+): readonly string[] {
+  const previous = new Map(
+    previousFiles.map((file, index) => [file, previousIdentities[index]] as const),
+  );
+  const replaced: string[] = [];
+  for (const [index, file] of currentFiles.entries()) {
+    const before = previous.get(file);
+    if (before !== undefined && before !== currentIdentities[index]) {
+      replaced.push(file);
+    }
+  }
+  return replaced;
+}
+
 /** 指定したデータファイルだけを含むスナップショットを作る */
 function snapshotOfFiles(options: PushTableOptions, filePaths: readonly string[]): Snapshot {
   const wanted = new Set(filePaths);
@@ -671,6 +720,7 @@ async function commitPendingPush(
   const completed: CompletedPush = {
     created: pending.created,
     files: pending.files,
+    fileIdentities: pending.fileIdentities,
     localSnapshotId: pending.localSnapshotId,
     tableUuid: pending.tableUuid,
     location: pending.location,
@@ -756,10 +806,24 @@ async function pushTableAttempt(
       );
     }
   }
+  const currentFiles = localFilesOf(record);
+  const currentIdentities = localFileIdentitiesOf(record);
+  if (state.last !== undefined) {
+    const replaced = replacedFilePathsOf(
+      state.last.files,
+      state.last.fileIdentities,
+      currentFiles,
+      currentIdentities,
+    );
+    if (replaced.length > 0) {
+      throw new PushStateResetRequiredError(
+        `local file at the same path was replaced since the last push: table=${options.table}, files=${replaced.join(",")}`,
+      );
+    }
+  }
   if (state.last?.localSnapshotId === localSnapshotId) {
     return pushResultOf(state.last);
   }
-  const currentFiles = localFilesOf(record);
   let newFiles = currentFiles;
   if (state.last !== undefined) {
     const previousFiles = new Set(state.last.files);
@@ -841,6 +905,7 @@ async function pushTableAttempt(
   const pendingPush: PendingPush = {
     created: loaded.created,
     files: currentFiles,
+    fileIdentities: currentIdentities,
     localSnapshotId,
     remoteSnapshotId: snapshot.snapshotId,
     idempotencyKey: uuidV7(),

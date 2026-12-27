@@ -186,11 +186,16 @@ test("push 先との対応が欠けた状態や、別のテーブルの再送要
   const local = await shapeOf(crypto.randomUUID());
   const { identity: binding } = remoteBindingOf(local, remote);
   const snapshot = at(metadata.snapshots, 0);
+  const recordFiles = record.dataFiles.map((file) => file.relativePath);
+  const fileIdentities = record.dataFiles.map((file) =>
+    JSON.stringify([file.relativePath, file.addedSnapshotId, file.firstRowId]),
+  );
   const last = {
     created: true,
     localSnapshotId: snapshot.snapshotId,
     remoteSnapshotId: snapshot.snapshotId,
-    files: record.dataFiles.map((file) => file.relativePath),
+    files: recordFiles,
+    fileIdentities,
     tableUuid: metadata.tableUuid,
     location: metadata.location,
   };
@@ -237,9 +242,18 @@ test("push 先との対応が欠けた状態や、別のテーブルの再送要
   // 空き要素が 1 個ある配列も、正常なファイル 1 個の記録にはならない。
   const sparse: string[] = [];
   sparse.length = 1;
-  for (const files of [[], [...last.files, ...last.files], [""], sparse]) {
-    assertInvalidState({ ...state, last: { ...last, files } });
+  for (const invalidFiles of [[], [...last.files, ...last.files], [""], sparse]) {
+    assertInvalidState({ ...state, last: { ...last, files: invalidFiles } });
   }
+  assertInvalidState({ ...state, last: { ...last, fileIdentities: [] } });
+  assertInvalidState({
+    ...state,
+    last: { ...last, fileIdentities: [...last.fileIdentities, "extra"] },
+  });
+  assertInvalidState({
+    ...state,
+    pending: { ...pending, fileIdentities: pending.fileIdentities.slice(0, -1) },
+  });
   // 再送時にテーブル形式を変更する更新が紛れ込んでいても実行しない。
   const upgrade = {
     ...pending.request,
@@ -327,6 +341,7 @@ test("push 先との対応が欠けた状態や、別のテーブルの再送要
     localSnapshotId: parentId,
     remoteSnapshotId: parentId,
     files: last.files.slice(0, 1),
+    fileIdentities: last.fileIdentities.slice(0, 1),
   };
   const next = { ...pending, created: false, request: valid };
   assertPushState({ ...state, last: previous, pending: next });
@@ -338,6 +353,8 @@ test("push 先との対応が欠けた状態や、別のテーブルの再送要
   for (const change of [
     { files: previous.files },
     { files: [at(last.files, 1), "new.parquet"] },
+    { fileIdentities: previous.fileIdentities },
+    { fileIdentities: ["changed", ...next.fileIdentities.slice(1)] },
     { localSnapshotId: previous.localSnapshotId },
   ]) {
     assertInvalidState({ ...state, last: previous, pending: { ...next, ...change } });
