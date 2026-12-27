@@ -24,7 +24,7 @@ import type {
  * メッセージの互換性を壊す変更では値を上げる。ワーカーの名前にも含めるため、値が
  * 違えば別のワーカーになり、古い版のワーカーと新しい版のタブが接続することはない。
  */
-export const WORKER_PROTOCOL_VERSION = 22;
+export const WORKER_PROTOCOL_VERSION = 23;
 
 /** メンテナンスで使う時計の値 */
 export interface MaintenanceClock {

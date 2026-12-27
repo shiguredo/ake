@@ -107,6 +107,39 @@ function displayCell(column: QueryColumn, row: number): string {
       }
       return String(required(column.values[row], column.name, row));
     }
+    case "timestamp": {
+      if (!(column.values instanceof BigInt64Array)) {
+        throw valuesMismatch(column);
+      }
+      // naive な日時。エポックからのマイクロ秒をそのまま表示する
+      return String(required(column.values[row], column.name, row));
+    }
+    case "timestamptz": {
+      if (!(column.values instanceof BigInt64Array)) {
+        throw valuesMismatch(column);
+      }
+      // UTC の instant。エポックからのマイクロ秒をそのまま表示する
+      return String(required(column.values[row], column.name, row));
+    }
+    case "date": {
+      if (!(column.values instanceof Int32Array)) {
+        throw valuesMismatch(column);
+      }
+      // 1970-01-01 からの日数をそのまま表示する
+      return String(required(column.values[row], column.name, row));
+    }
+    case "time": {
+      if (!(column.values instanceof BigInt64Array)) {
+        throw valuesMismatch(column);
+      }
+      // 真夜中からのマイクロ秒をそのまま表示する
+      return String(required(column.values[row], column.name, row));
+    }
+    case "interval": {
+      const values = stringArrayOf(column);
+      // INTERVAL は DuckDB の文字列表記で返る
+      return required(values[row], column.name, row);
+    }
     case "int128": {
       const values = bigIntArrayOf(column);
       return String(required(values[row], column.name, row));

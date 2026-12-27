@@ -82,6 +82,12 @@ const REPETITION_OPTIONAL: i32 = 1;
 /// `ConvertedType::UTF8` の値。
 const CONVERTED_TYPE_UTF8: i32 = 0;
 
+/// `ConvertedType::DATE` の値。
+const CONVERTED_TYPE_DATE: i32 = 6;
+
+/// `ConvertedType::TIME_MICROS` の値。
+const CONVERTED_TYPE_TIME_MICROS: i32 = 8;
+
 /// `ConvertedType::TIMESTAMP_MICROS` の値。
 const CONVERTED_TYPE_TIMESTAMP_MICROS: i32 = 10;
 
@@ -316,6 +322,12 @@ pub(crate) fn write_file_metadata(
         if field.data_type() == DataType::Timestamp {
             writer.field_i32(6, CONVERTED_TYPE_TIMESTAMP_MICROS);
         }
+        if field.data_type() == DataType::Date {
+            writer.field_i32(6, CONVERTED_TYPE_DATE);
+        }
+        if field.data_type() == DataType::Time {
+            writer.field_i32(6, CONVERTED_TYPE_TIME_MICROS);
+        }
         // 9: optional i32 field_id
         if let Some(id) = field.field_id() {
             writer.field_i32(9, id);
@@ -339,6 +351,38 @@ pub(crate) fn write_file_metadata(
                 {
                     // 1: required bool isAdjustedToUTC (UTC に正規化済みの時刻である)
                     writer.field_bool(1, true);
+                    // 2: required TimeUnit unit
+                    writer.field_struct(2);
+                    {
+                        // union TimeUnit の 2: MicroSeconds MICROS (中身のない構造体)
+                        writer.field_struct(2);
+                        writer.end_struct();
+                    }
+                    writer.end_struct();
+                }
+                writer.end_struct();
+            }
+            writer.end_struct();
+        }
+        if field.data_type() == DataType::Date {
+            // 10: optional LogicalType logicalType
+            writer.field_struct(10);
+            {
+                // union LogicalType の 6: DateType DATE (中身のない構造体)
+                writer.field_struct(6);
+                writer.end_struct();
+            }
+            writer.end_struct();
+        }
+        if field.data_type() == DataType::Time {
+            // 10: optional LogicalType logicalType
+            writer.field_struct(10);
+            {
+                // union LogicalType の 7: TimeType TIME
+                writer.field_struct(7);
+                {
+                    // 1: required bool isAdjustedToUTC (UTC に正規化しない時刻である)
+                    writer.field_bool(1, false);
                     // 2: required TimeUnit unit
                     writer.field_struct(2);
                     {
@@ -644,7 +688,9 @@ fn schema_element_count(field: &Field) -> usize {
         | DataType::Float64
         | DataType::Binary
         | DataType::String
-        | DataType::Timestamp => 1,
+        | DataType::Timestamp
+        | DataType::Date
+        | DataType::Time => 1,
     }
 }
 
@@ -654,9 +700,9 @@ fn schema_element_count(field: &Field) -> usize {
 fn physical_type(data_type: DataType) -> PhysicalType {
     match data_type {
         DataType::Boolean => PhysicalType::Boolean,
-        DataType::Int32 => PhysicalType::Int32,
+        DataType::Int32 | DataType::Date => PhysicalType::Int32,
         // 時刻は論理型で区別し、物理型は 64 bit 整数と共通である
-        DataType::Int64 | DataType::Timestamp => PhysicalType::Int64,
+        DataType::Int64 | DataType::Timestamp | DataType::Time => PhysicalType::Int64,
         DataType::Float32 => PhysicalType::Float,
         DataType::Float64 => PhysicalType::Double,
         // 文字列と Variant は論理型で区別し、物理型はバイト列と共通である
@@ -784,6 +830,10 @@ fn unsupported(reason: &'static str) -> Error {
 enum LogicalType {
     /// UTF-8 文字列。
     String,
+    /// 1970-01-01 からの日数。
+    Date,
+    /// UTC に正規化しない、マイクロ秒の時刻。
+    TimeMicros,
     /// UTC に正規化した、マイクロ秒の時刻。
     TimestampMicros,
     /// Variant。
@@ -852,6 +902,47 @@ fn read_logical_type(reader: &mut ThriftReader<'_>) -> Result<LogicalType, Error
             reader.field_struct(field_type)?;
             expect_empty_struct(reader)?;
             LogicalType::String
+        }
+        // 6: DateType DATE (中身のない構造体)
+        6 => {
+            reader.field_struct(field_type)?;
+            expect_empty_struct(reader)?;
+            LogicalType::Date
+        }
+        // 7: TimeType TIME
+        7 => {
+            reader.field_struct(field_type)?;
+            let mut adjusted_to_utc = None;
+            let mut micros = false;
+            while let Some((id, field_type)) = reader.next_field()? {
+                match id {
+                    // 1: required bool isAdjustedToUTC
+                    1 => adjusted_to_utc = Some(reader.bool(field_type)?),
+                    // 2: required TimeUnit unit
+                    2 => {
+                        reader.field_struct(field_type)?;
+                        let Some((unit, field_type)) = reader.next_field()? else {
+                            return Err(invalid("time unit is empty"));
+                        };
+                        reader.field_struct(field_type)?;
+                        expect_empty_struct(reader)?;
+                        expect_empty_struct(reader)?;
+                        // union TimeUnit の 2: MicroSeconds MICROS
+                        micros = unit == 2;
+                    }
+                    _ => {
+                        return Err(unsupported(
+                            "metadata has a field this reader does not support",
+                        ));
+                    }
+                }
+            }
+            if adjusted_to_utc != Some(false) || !micros {
+                return Err(unsupported(
+                    "time is not in microseconds without utc adjustment",
+                ));
+            }
+            LogicalType::TimeMicros
         }
         // 8: TimestampType TIMESTAMP
         8 => {
@@ -1007,6 +1098,14 @@ fn leaf_data_type(element: &SchemaElement) -> Result<DataType, Error> {
             Some(LogicalType::TimestampMicros),
             None | Some(CONVERTED_TYPE_TIMESTAMP_MICROS),
         ) => Ok(DataType::Timestamp),
+        (PhysicalType::Int32, Some(LogicalType::Date), None | Some(CONVERTED_TYPE_DATE)) => {
+            Ok(DataType::Date)
+        }
+        (
+            PhysicalType::Int64,
+            Some(LogicalType::TimeMicros),
+            None | Some(CONVERTED_TYPE_TIME_MICROS),
+        ) => Ok(DataType::Time),
         _ => Err(unsupported("column type annotation is not supported")),
     }
 }
@@ -1497,7 +1596,9 @@ pub(crate) fn leaf_count(field: &Field) -> usize {
         | DataType::Float64
         | DataType::Binary
         | DataType::String
-        | DataType::Timestamp => 1,
+        | DataType::Timestamp
+        | DataType::Date
+        | DataType::Time => 1,
     }
 }
 
@@ -1843,6 +1944,83 @@ mod tests {
             field_id: field_id.map(|id| (id, 0..0)),
             logical_type: None,
         }
+    }
+
+    /// 物理型と注釈を指定した、必須カラムのスキーマ要素を作る
+    fn annotated_column(
+        physical_type: PhysicalType,
+        logical_type: Option<LogicalType>,
+        converted_type: Option<i32>,
+    ) -> SchemaElement {
+        SchemaElement {
+            physical_type: Some(physical_type as i32),
+            repetition: Some(REPETITION_REQUIRED),
+            name: "value".to_string(),
+            num_children: None,
+            converted_type,
+            field_id: None,
+            logical_type,
+        }
+    }
+
+    /// 日付と時刻の注釈を、想定した組み合わせだけ受け付ける。
+    #[test]
+    fn date_and_time_annotations_must_match_the_expected_shape() {
+        // 日付は DATE 論理型と DATE ConvertedType の両方が付いていること
+        assert_eq!(
+            leaf_data_type(&annotated_column(
+                PhysicalType::Int32,
+                Some(LogicalType::Date),
+                Some(CONVERTED_TYPE_DATE),
+            )),
+            Ok(DataType::Date)
+        );
+        // 古い注釈だけの DATE は、このモジュールが書く形ではないため受け付けない
+        assert_eq!(
+            leaf_data_type(&annotated_column(
+                PhysicalType::Int32,
+                None,
+                Some(CONVERTED_TYPE_DATE),
+            )),
+            Err(unsupported("column type annotation is not supported"))
+        );
+        // 別の ConvertedType が付いた DATE は受け付けない
+        assert_eq!(
+            leaf_data_type(&annotated_column(
+                PhysicalType::Int32,
+                Some(LogicalType::Date),
+                Some(CONVERTED_TYPE_UTF8),
+            )),
+            Err(unsupported("column type annotation is not supported"))
+        );
+
+        // 時刻は TIME 論理型と TIME_MICROS ConvertedType の組み合わせを受け付ける
+        assert_eq!(
+            leaf_data_type(&annotated_column(
+                PhysicalType::Int64,
+                Some(LogicalType::TimeMicros),
+                Some(CONVERTED_TYPE_TIME_MICROS),
+            )),
+            Ok(DataType::Time)
+        );
+        // 新しい注釈だけが付いている場合も受け付ける
+        assert_eq!(
+            leaf_data_type(&annotated_column(
+                PhysicalType::Int64,
+                Some(LogicalType::TimeMicros),
+                None,
+            )),
+            Ok(DataType::Time)
+        );
+        // 別の ConvertedType が付いた TIME は受け付けない
+        assert_eq!(
+            leaf_data_type(&annotated_column(
+                PhysicalType::Int64,
+                Some(LogicalType::TimeMicros),
+                Some(CONVERTED_TYPE_UTF8),
+            )),
+            Err(unsupported("column type annotation is not supported"))
+        );
     }
 
     /// カラムの field ID は、位置と違っても読む。ただし正で、重複してはならない。

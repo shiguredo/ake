@@ -32,6 +32,7 @@ const NULLABLE_ALL_FIELDS: readonly FieldDefinition[] = [
   { name: "flag", type: "boolean", nullable: true },
   { name: "count", type: "int32", nullable: true },
   { name: "sequence", type: "int64", nullable: true },
+  { name: "recorded_at", type: "timestamp", nullable: true },
   { name: "ratio", type: "float32", nullable: true },
   { name: "rtt", type: "float64", nullable: true },
   { name: "blob", type: "binary", nullable: true },
@@ -182,6 +183,114 @@ test("INT64 は bigint だけを受け付け、number からの暗黙の変換�
   assert.equal(buffer.rowCount, 2, "拒否した行が追加されている");
 });
 
+test("TIMESTAMP は UTC のマイクロ秒を bigint で受け付け、i64 の範囲外と number を拒否する", () => {
+  const fields: readonly FieldDefinition[] = [
+    { name: "observed_at", type: "timestamp", nullable: false },
+  ];
+  const buffer = new RowBuffer(fields);
+  buffer.append({ observed_at: -(2n ** 63n) });
+  buffer.append({ observed_at: 2n ** 63n - 1n });
+
+  assert.throws(
+    () => {
+      buffer.append({ observed_at: 1 });
+    },
+    TypeError,
+    "column=observed_at, type=timestamp, expected bigint, actual=number",
+  );
+  assert.throws(
+    () => {
+      buffer.append({ observed_at: 2n ** 63n });
+    },
+    RangeError,
+    "value out of range",
+  );
+  assert.equal(buffer.rowCount, 2, "拒否した行が追加されている");
+
+  // バッチでは BigInt64Array を受け付け、別の型付き配列は拒否する
+  assert.deepEqual(columnsFromBatch(fields, { observed_at: BigInt64Array.of(1n, -1n) }), {
+    rowCount: 2,
+    columns: [{ type: "timestamp", values: BigInt64Array.of(1n, -1n) }],
+  });
+  assert.throws(
+    () => {
+      columnsFromBatch(fields, { observed_at: Float64Array.of(1) });
+    },
+    TypeError,
+    "expected BigInt64Array, actual=Float64Array",
+  );
+});
+
+test("DATE は日数を number で、TIME はマイクロ秒を bigint で受け付け、範囲外を拒否する", () => {
+  const fields: readonly FieldDefinition[] = [
+    { name: "day", type: "date", nullable: false },
+    { name: "clock", type: "time", nullable: false },
+  ];
+  const buffer = new RowBuffer(fields);
+  buffer.append({ day: -2_147_483_648, clock: -(2n ** 63n) });
+  buffer.append({ day: 2_147_483_647, clock: 2n ** 63n - 1n });
+  assert.equal(buffer.rowCount, 2);
+
+  assert.throws(
+    () => {
+      buffer.append({ day: 0.5, clock: 0n });
+    },
+    TypeError,
+    "column=day, type=date, expected an integer number, actual=number",
+  );
+  assert.throws(
+    () => {
+      buffer.append({ day: 2_147_483_648, clock: 0n });
+    },
+    RangeError,
+    "value out of range",
+  );
+  assert.throws(
+    () => {
+      buffer.append({ day: 0, clock: 1 });
+    },
+    TypeError,
+    "column=clock, type=time, expected bigint, actual=number",
+  );
+  assert.throws(
+    () => {
+      buffer.append({ day: 0, clock: 2n ** 63n });
+    },
+    RangeError,
+    "value out of range",
+  );
+  assert.equal(buffer.rowCount, 2, "拒否した行が追加されている");
+
+  // バッチでは date に Int32Array、time に BigInt64Array を受け付ける
+  assert.deepEqual(
+    columnsFromBatch(fields, {
+      day: Int32Array.of(1, -1),
+      clock: BigInt64Array.of(1n, -1n),
+    }),
+    {
+      rowCount: 2,
+      columns: [
+        { type: "date", values: Int32Array.of(1, -1) },
+        { type: "time", values: BigInt64Array.of(1n, -1n) },
+      ],
+    },
+  );
+  assert.throws(
+    () => {
+      columnsFromBatch(fields, { day: BigInt64Array.of(1n), clock: BigInt64Array.of(1n) });
+    },
+    TypeError,
+    "expected Int32Array, actual=BigInt64Array",
+  );
+  assert.throws(
+    () => {
+      columnsFromBatch(fields, { day: Int32Array.of(1), clock: Float64Array.of(1) });
+    },
+    TypeError,
+    "expected BigInt64Array, actual=Float64Array",
+  );
+});
+
 test("後ろのカラムの値が不正な行は、前のカラムも含めて追加されない", () => {
   const buffer = new RowBuffer(FIELDS);
   buffer.append({ count: 1, sequence: 1n });
@@ -248,6 +357,7 @@ test("NULL を許容するカラムでも、NULL の行がなければ有効フ�
     flag: true,
     count: 7,
     sequence: 8n,
+    recorded_at: 1_000_000n,
     ratio: 0.1,
     rtt: 0.1,
     blob: Uint8Array.of(1, 2),
@@ -257,6 +367,7 @@ test("NULL を許容するカラムでも、NULL の行がなければ有効フ�
     flag: false,
     count: -7,
     sequence: -8n,
+    recorded_at: -1_000_000n,
     ratio: -2.5,
     rtt: -0.1,
     blob: Uint8Array.of(),
@@ -275,6 +386,7 @@ test("NULL を許容するカラムでも、NULL の行がなければ有効フ�
     { type: "boolean", values: Uint8Array.of(1, 0) },
     { type: "int32", values: Int32Array.of(7, -7) },
     { type: "int64", values: BigInt64Array.of(8n, -8n) },
+    { type: "timestamp", values: BigInt64Array.of(1_000_000n, -1_000_000n) },
     { type: "float32", values: Float32Array.of(0.1, -2.5) },
     { type: "float64", values: Float64Array.of(0.1, -0.1) },
     { type: "binary", values: [Uint8Array.of(1, 2), Uint8Array.of()] },
@@ -288,6 +400,7 @@ test("NULL の行があるカラムには有効フラグが付き、NULL の行�
     flag: true,
     count: 1,
     sequence: 2n,
+    recorded_at: 3_000_000n,
     ratio: 3.5,
     rtt: 4.5,
     blob: Uint8Array.of(5),
@@ -299,6 +412,7 @@ test("NULL の行があるカラムには有効フラグが付き、NULL の行�
     flag: false,
     count: -1,
     sequence: -2n,
+    recorded_at: -3_000_000n,
     ratio: -3.5,
     rtt: -4.5,
     blob: Uint8Array.of(6),
@@ -310,6 +424,11 @@ test("NULL の行があるカラムには有効フラグが付き、NULL の行�
     { type: "boolean", values: Uint8Array.of(1, 0, 0), validity: Uint8Array.of(1, 0, 1) },
     { type: "int32", values: Int32Array.of(1, 0, -1), validity: Uint8Array.of(1, 0, 1) },
     { type: "int64", values: BigInt64Array.of(2n, 0n, -2n), validity: Uint8Array.of(1, 0, 1) },
+    {
+      type: "timestamp",
+      values: BigInt64Array.of(3_000_000n, 0n, -3_000_000n),
+      validity: Uint8Array.of(1, 0, 1),
+    },
     { type: "float32", values: Float32Array.of(3.5, 0, -3.5), validity: Uint8Array.of(1, 0, 1) },
     { type: "float64", values: Float64Array.of(4.5, 0, -4.5), validity: Uint8Array.of(1, 0, 1) },
     {

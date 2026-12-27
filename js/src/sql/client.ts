@@ -41,6 +41,8 @@ export interface QuerySqlInput {
   readonly sql: string;
   /** 実行のオプション */
   readonly options: QueryOptions;
+  /** クエリで使う現在時刻。エポックからのミリ秒 */
+  readonly nowMs: number;
   /** テーブルが登録済みかどうかを返す */
   readonly isRegisteredTable: (table: string) => boolean;
 }
@@ -157,10 +159,13 @@ async function readPuffinFile(
 
 /** SQL を実行する */
 export async function querySql(input: QuerySqlInput): Promise<QueryResult> {
-  const { snapshot, sql, options, isRegisteredTable } = input;
+  const { snapshot, sql, options, nowMs, isRegisteredTable } = input;
   const { signal } = options;
   if (signal !== undefined && !(signal instanceof AbortSignal)) {
     throw new TypeError(`Store.query.signal must be an AbortSignal: actual=${typeof signal}`);
+  }
+  if (typeof nowMs !== "number" || !Number.isFinite(nowMs)) {
+    throw new TypeError(`Store.query nowMs must be a finite number: actual=${String(nowMs)}`);
   }
   if (signal?.aborted === true) {
     throw abortError(signal);
@@ -287,6 +292,7 @@ export async function querySql(input: QuerySqlInput): Promise<QueryResult> {
         wasmUrl: sqlWasmUrl,
         sql,
         limits,
+        nowMs,
       });
     });
   } finally {

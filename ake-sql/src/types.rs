@@ -28,6 +28,16 @@ pub enum Type {
     Varchar,
     /// バイト列。
     Binary,
+    /// タイムゾーンを持たない日時。1970-01-01 00:00:00 からのマイクロ秒。
+    Timestamp,
+    /// タイムゾーン付きの日時。UTC の 1970-01-01 00:00:00 からのマイクロ秒。
+    Timestamptz,
+    /// 日付。1970-01-01 からの日数。
+    Date,
+    /// 時刻。真夜中からのマイクロ秒。
+    Time,
+    /// 時間間隔。暦月、暦日、マイクロ秒を別々に持つ。
+    Interval,
     /// 型のない NULL。
     Null,
 }
@@ -79,6 +89,11 @@ impl fmt::Display for Type {
             Self::Decimal { precision, scale } => write!(f, "DECIMAL({precision}, {scale})"),
             Self::Varchar => f.write_str("VARCHAR"),
             Self::Binary => f.write_str("BLOB"),
+            Self::Timestamp => f.write_str("TIMESTAMP"),
+            Self::Timestamptz => f.write_str("TIMESTAMP WITH TIME ZONE"),
+            Self::Date => f.write_str("DATE"),
+            Self::Time => f.write_str("TIME"),
+            Self::Interval => f.write_str("INTERVAL"),
             Self::Null => f.write_str("NULL"),
         }
     }
@@ -145,6 +160,23 @@ mod tests {
         );
         assert_eq!(Type::Varchar.to_string(), "VARCHAR", "VARCHAR と表示する");
         assert_eq!(Type::Binary.to_string(), "BLOB", "BLOB と表示する");
+        assert_eq!(
+            Type::Timestamp.to_string(),
+            "TIMESTAMP",
+            "TIMESTAMP と表示する"
+        );
+        assert_eq!(
+            Type::Timestamptz.to_string(),
+            "TIMESTAMP WITH TIME ZONE",
+            "TIMESTAMP WITH TIME ZONE と表示する"
+        );
+        assert_eq!(Type::Date.to_string(), "DATE", "DATE と表示する");
+        assert_eq!(Type::Time.to_string(), "TIME", "TIME と表示する");
+        assert_eq!(
+            Type::Interval.to_string(),
+            "INTERVAL",
+            "INTERVAL と表示する"
+        );
         assert_eq!(Type::Boolean.to_string(), "BOOLEAN", "BOOLEAN と表示する");
         assert_eq!(Type::Null.to_string(), "NULL", "NULL と表示する");
     }

@@ -16,11 +16,37 @@ use super::ops::empty_batch_for_types;
 use super::{BatchSink, ExecContext, eval_plan_into};
 
 /// 重複する行を除く。
-pub(super) fn dedup_batch(batch: Batch, seen: &mut HashSet<ValueKey>) -> Result<Batch, ExecError> {
+///
+/// `keys` が `Some` の場合は、指定した位置のカラムだけで重複を判定する。
+/// `None` の場合はすべてのカラムで重複を判定する。
+pub(super) fn dedup_batch(
+    batch: Batch,
+    keys: Option<&[usize]>,
+    seen: &mut HashSet<ValueKey>,
+) -> Result<Batch, ExecError> {
     let mut kept = Vec::with_capacity(batch.num_rows);
     for index in 0..batch.num_rows {
         let row = batch.row(index)?;
-        if seen.insert(ValueKey(row)) {
+        let key = match keys {
+            Some(keys) => {
+                let mut values = Vec::with_capacity(keys.len());
+                for &key_index in keys {
+                    let Some(value) = row.get(key_index) else {
+                        return Err(ExecError::new(
+                            ExecErrorKind::InvalidPlan,
+                            format!(
+                                "distinct key column out of range: index={key_index}, columns={}",
+                                row.len()
+                            ),
+                        ));
+                    };
+                    values.push(value.clone());
+                }
+                ValueKey(values)
+            }
+            None => ValueKey(row),
+        };
+        if seen.insert(key) {
             kept.push(index);
         }
     }
@@ -114,7 +140,7 @@ pub(super) fn stream_union(
         let mut seen = HashSet::new();
         let mut union_sink = |context: &mut ExecContext, batch: Batch| {
             schema.check(&batch)?;
-            let kept = dedup_batch(batch, &mut seen)?;
+            let kept = dedup_batch(batch, None, &mut seen)?;
             sink(context, kept)
         };
         eval_plan_into(left, context, &mut union_sink, stop)?;

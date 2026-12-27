@@ -1,7 +1,7 @@
 //! 集計の実行。
 
 use alloc::boxed::Box;
-use alloc::vec;
+use alloc::format;
 use alloc::vec::Vec;
 use core::cell::Cell;
 use core::cmp::Ordering;
@@ -11,6 +11,7 @@ use hashbrown::{HashMap, HashSet};
 use crate::aggregate::AggregateFunction;
 use crate::batch::Batch;
 use crate::exec_error::{ExecError, ExecErrorKind};
+use crate::interval::Interval;
 use crate::plan::{AggregateCall, BoundExpr, LogicalPlan};
 use crate::types::Type;
 use crate::value::Value;
@@ -46,14 +47,24 @@ pub(super) fn aggregate_update(
                     continue;
                 }
             }
-            let value = match &call.argument {
-                Some(argument) => Some(eval_expr(argument, &row, context)?),
-                None => None,
-            };
-            state.update(value.as_ref())?;
+            update_aggregate_state(state, call, &row, context)?;
         }
     }
     Ok(())
+}
+
+/// 集計の引数を評価して状態を更新する。
+pub(super) fn update_aggregate_state(
+    state: &mut AggregateState,
+    call: &AggregateCall,
+    row: &[Value],
+    context: &mut ExecContext,
+) -> Result<(), ExecError> {
+    let mut values = Vec::new();
+    for argument in &call.arguments {
+        values.push(eval_expr(argument, row, context)?);
+    }
+    state.update(&values)
 }
 
 /// 集計の結果を出力する。
@@ -130,12 +141,14 @@ pub(super) fn stream_aggregate(
 
 /// 集計の初期状態を作る。
 pub(super) fn aggregate_state(call: &AggregateCall) -> Result<AggregateState, ExecError> {
-    let argument_type = call.argument.as_ref().map(|argument| argument.data_type());
+    let argument_types: Vec<Type> = call
+        .arguments
+        .iter()
+        .map(|argument| argument.data_type())
+        .collect();
+    let argument_type = argument_types.first().copied();
     let state = match call.function {
-        AggregateFunction::Count => Ok(AggregateState::Count {
-            count: 0,
-            count_star: call.argument.is_none(),
-        }),
+        AggregateFunction::Count => Ok(AggregateState::Count { count: 0 }),
         AggregateFunction::Sum => match argument_type {
             Some(Type::Boolean) | Some(Type::Int32) | Some(Type::Int64) | Some(Type::Int128)
             | Some(Type::Null) | None => Ok(AggregateState::SumInt {
@@ -146,9 +159,17 @@ pub(super) fn aggregate_state(call: &AggregateCall) -> Result<AggregateState, Ex
                 sum: 0.0,
                 has_value: false,
             }),
-            Some(Type::Decimal { .. }) | Some(Type::Varchar) | Some(Type::Binary) => Err(
-                ExecError::new(ExecErrorKind::Unsupported, "unsupported sum argument"),
-            ),
+            Some(Type::Decimal { .. })
+            | Some(Type::Varchar)
+            | Some(Type::Binary)
+            | Some(Type::Timestamp)
+            | Some(Type::Timestamptz)
+            | Some(Type::Date)
+            | Some(Type::Time)
+            | Some(Type::Interval) => Err(ExecError::new(
+                ExecErrorKind::Unsupported,
+                "unsupported sum argument",
+            )),
         },
         AggregateFunction::Min => match argument_type {
             None | Some(Type::Decimal { .. }) => Err(ExecError::new(
@@ -173,9 +194,43 @@ pub(super) fn aggregate_state(call: &AggregateCall) -> Result<AggregateState, Ex
             | Some(Type::Decimal { .. })
             | Some(Type::Null)
             | None => Ok(AggregateState::AvgFloat { sum: 0.0, count: 0 }),
-            Some(Type::Boolean) | Some(Type::Varchar) | Some(Type::Binary) => Err(ExecError::new(
+            Some(Type::Interval) => Ok(AggregateState::AvgInterval {
+                sum: Interval::new(0, 0, 0),
+                count: 0,
+            }),
+            Some(Type::Boolean)
+            | Some(Type::Varchar)
+            | Some(Type::Binary)
+            | Some(Type::Timestamp)
+            | Some(Type::Timestamptz)
+            | Some(Type::Date)
+            | Some(Type::Time) => Err(ExecError::new(
                 ExecErrorKind::Unsupported,
                 "unsupported avg argument",
+            )),
+        },
+        AggregateFunction::ArgMax => match argument_types.as_slice() {
+            [arg_type, value_type] if !arg_type.is_decimal() && !value_type.is_decimal() => {
+                Ok(AggregateState::ArgMax {
+                    arg: None,
+                    value: None,
+                })
+            }
+            _ => Err(ExecError::new(
+                ExecErrorKind::Unsupported,
+                "unsupported arg_max argument",
+            )),
+        },
+        AggregateFunction::ArgMin => match argument_types.as_slice() {
+            [arg_type, value_type] if !arg_type.is_decimal() && !value_type.is_decimal() => {
+                Ok(AggregateState::ArgMin {
+                    arg: None,
+                    value: None,
+                })
+            }
+            _ => Err(ExecError::new(
+                ExecErrorKind::Unsupported,
+                "unsupported arg_min argument",
             )),
         },
     }?;
@@ -196,8 +251,6 @@ pub(super) enum AggregateState {
     Count {
         /// 件数。
         count: i64,
-        /// `count(*)` かどうか。
-        count_star: bool,
     },
     /// 整数の sum。
     SumInt {
@@ -223,6 +276,20 @@ pub(super) enum AggregateState {
         /// 現在の最大値。
         value: Option<Value>,
     },
+    /// arg_max。
+    ArgMax {
+        /// 現在の最大値に対応する arg の値。
+        arg: Option<Value>,
+        /// 現在の最大値。
+        value: Option<Value>,
+    },
+    /// arg_min。
+    ArgMin {
+        /// 現在の最小値に対応する arg の値。
+        arg: Option<Value>,
+        /// 現在の最小値。
+        value: Option<Value>,
+    },
     /// 整数の avg。
     AvgInt {
         /// 合計。
@@ -237,6 +304,13 @@ pub(super) enum AggregateState {
         /// 件数。
         count: i64,
     },
+    /// INTERVAL の avg。
+    AvgInterval {
+        /// フィールドごとの合計。
+        sum: Interval,
+        /// 件数。
+        count: i64,
+    },
     /// 重複を除く集計。
     Distinct {
         /// 重複を除く元の状態。
@@ -247,14 +321,17 @@ pub(super) enum AggregateState {
 }
 
 impl AggregateState {
-    /// 1 行分の値で状態を更新する。
-    pub(super) fn update(&mut self, value: Option<&Value>) -> Result<(), ExecError> {
+    /// 1 行分の引数の値で状態を更新する。
+    ///
+    /// `values` は式の引数を評価した結果である。`count(*)` は引数がない
+    /// 空のスライスで表す。
+    pub(super) fn update(&mut self, values: &[Value]) -> Result<(), ExecError> {
         match self {
-            Self::Count { count, count_star } => {
-                let should_count = if *count_star {
-                    true
-                } else {
-                    value.is_some_and(|value| !value.is_null())
+            Self::Count { count } => {
+                // 引数がなければ count(*)、あれば最初の引数が NULL でない行だけ数える
+                let should_count = match values.first() {
+                    Some(value) => !value.is_null(),
+                    None => true,
                 };
                 if should_count {
                     *count = count
@@ -263,7 +340,7 @@ impl AggregateState {
                 }
             }
             Self::SumInt { sum, has_value }
-                if let Some(value) = value
+                if let Some(value) = values.first()
                     && !value.is_null() =>
             {
                 *sum = sum
@@ -272,14 +349,14 @@ impl AggregateState {
                 *has_value = true;
             }
             Self::SumFloat { sum, has_value }
-                if let Some(value) = value
+                if let Some(value) = values.first()
                     && !value.is_null() =>
             {
                 *sum += value_to_f64(value)?;
                 *has_value = true;
             }
             Self::Min { value: current }
-                if let Some(value) = value
+                if let Some(value) = values.first()
                     && !value.is_null() =>
             {
                 let replace = match current {
@@ -291,7 +368,7 @@ impl AggregateState {
                 }
             }
             Self::Max { value: current }
-                if let Some(value) = value
+                if let Some(value) = values.first()
                     && !value.is_null() =>
             {
                 let replace = match current {
@@ -302,8 +379,46 @@ impl AggregateState {
                     *current = Some(value.clone());
                 }
             }
+            Self::ArgMax {
+                arg: current_arg,
+                value: current_value,
+            } => {
+                if let [arg, value] = values
+                    && !arg.is_null()
+                    && !value.is_null()
+                {
+                    let replace = match current_value {
+                        Some(current) => {
+                            compare_non_null_values(value, current) == Ordering::Greater
+                        }
+                        None => true,
+                    };
+                    if replace {
+                        *current_arg = Some(arg.clone());
+                        *current_value = Some(value.clone());
+                    }
+                }
+            }
+            Self::ArgMin {
+                arg: current_arg,
+                value: current_value,
+            } => {
+                if let [arg, value] = values
+                    && !arg.is_null()
+                    && !value.is_null()
+                {
+                    let replace = match current_value {
+                        Some(current) => compare_non_null_values(value, current) == Ordering::Less,
+                        None => true,
+                    };
+                    if replace {
+                        *current_arg = Some(arg.clone());
+                        *current_value = Some(value.clone());
+                    }
+                }
+            }
             Self::AvgInt { sum, count }
-                if let Some(value) = value
+                if let Some(value) = values.first()
                     && !value.is_null() =>
             {
                 *sum = sum
@@ -314,7 +429,7 @@ impl AggregateState {
                     .ok_or_else(|| ExecError::new(ExecErrorKind::Overflow, "avg count overflow"))?;
             }
             Self::AvgFloat { sum, count }
-                if let Some(value) = value
+                if let Some(value) = values.first()
                     && !value.is_null() =>
             {
                 *sum += value_to_f64(value)?;
@@ -322,13 +437,29 @@ impl AggregateState {
                     .checked_add(1)
                     .ok_or_else(|| ExecError::new(ExecErrorKind::Overflow, "avg count overflow"))?;
             }
+            Self::AvgInterval { sum, count }
+                if let Some(value) = values.first()
+                    && !value.is_null() =>
+            {
+                let Value::Interval(value) = value else {
+                    return Err(ExecError::new(
+                        ExecErrorKind::Type,
+                        format!("interval required for avg: actual={}", value.data_type()),
+                    ));
+                };
+                *sum = sum.add(*value).map_err(aggregate_time_error)?;
+                *count = count
+                    .checked_add(1)
+                    .ok_or_else(|| ExecError::new(ExecErrorKind::Overflow, "avg count overflow"))?;
+            }
             Self::Distinct { inner, seen } => {
-                if let Some(value) = value {
-                    if seen.insert(ValueKey(vec![value.clone()])) {
-                        inner.update(Some(value))?;
-                    }
+                if values.is_empty() {
+                    inner.update(values)?;
                 } else {
-                    inner.update(None)?;
+                    let key = ValueKey(values.to_vec());
+                    if seen.insert(key) {
+                        inner.update(values)?;
+                    }
                 }
             }
             _ => {}
@@ -355,6 +486,9 @@ impl AggregateState {
                 }
             }
             Self::Min { value } | Self::Max { value } => value.clone().unwrap_or(Value::Null),
+            Self::ArgMax { arg, .. } | Self::ArgMin { arg, .. } => {
+                arg.clone().unwrap_or(Value::Null)
+            }
             Self::AvgInt { sum, count } => {
                 if *count == 0 {
                     Value::Null
@@ -372,7 +506,56 @@ impl AggregateState {
                     Value::Float64(*sum / *count as f64)
                 }
             }
+            Self::AvgInterval { sum, count } => {
+                if *count == 0 {
+                    Value::Null
+                } else {
+                    Value::Interval(interval_average(*sum, *count))
+                }
+            }
             Self::Distinct { inner, .. } => inner.result(),
+        }
+    }
+}
+
+/// INTERVAL の平均を DuckDB 2.0.1 の手順で計算する。
+///
+/// 月の余りを 30 日として日へ配分し、日の余りをマイクロ秒へ配分する。マイクロ秒の
+/// 余りは件数で割らずにそのまま足す。これは DuckDB の
+/// `IntervalAverageOperation::Finalize` と同じ計算である。
+fn interval_average(sum: Interval, count: i64) -> Interval {
+    let count = i128::from(count);
+    let months = i128::from(sum.months()) / count;
+    let mut months_remainder = i128::from(sum.months()) % count;
+    let days_base = i128::from(sum.days()) / count;
+    let mut days_remainder = i128::from(sum.days()) % count;
+    let micros_base = i128::from(sum.micros()) / count;
+    let mut micros_remainder = i128::from(sum.micros()) % count;
+
+    months_remainder *= 30;
+    let days = days_base + months_remainder / count;
+    days_remainder += months_remainder % count;
+
+    let shifted_days = days_remainder * MICROS_PER_DAY;
+    micros_remainder += shifted_days / count;
+    let micros = micros_base + micros_remainder;
+
+    // DuckDB は結果をそれぞれのフィールドの幅へ代入する。極端な件数では
+    // 桁あふれするが、通常の範囲ではここで切り捨てが起きない。
+    Interval::new(months as i32, days as i32, micros as i64)
+}
+
+/// 1 日のマイクロ秒数。
+const MICROS_PER_DAY: i128 = 86_400_000_000;
+
+/// 集計中の時間計算のエラーを実行エラーへ変換する。
+fn aggregate_time_error(error: crate::time::TimeError) -> ExecError {
+    match error {
+        crate::time::TimeError::OutOfRange => {
+            ExecError::new(ExecErrorKind::Overflow, "interval aggregate overflow")
+        }
+        crate::time::TimeError::InvalidFormat | crate::time::TimeError::InvalidDate => {
+            ExecError::new(ExecErrorKind::Type, "invalid time value in aggregate")
         }
     }
 }

@@ -456,17 +456,16 @@ fn collect_expr_side(
                 && collect_expr_side(high, left_len, seen_left, seen_right)
         }
         BoundExpr::Aggregate {
-            argument, filter, ..
+            arguments, filter, ..
         } => {
-            let argument_valid = match argument {
-                Some(argument) => collect_expr_side(argument, left_len, seen_left, seen_right),
-                None => true,
-            };
-            let filter_valid = match filter {
-                Some(filter) => collect_expr_side(filter, left_len, seen_left, seen_right),
-                None => true,
-            };
-            argument_valid && filter_valid
+            let mut valid = true;
+            for argument in arguments {
+                valid = collect_expr_side(argument, left_len, seen_left, seen_right) && valid;
+            }
+            if let Some(filter) = filter {
+                valid = collect_expr_side(filter, left_len, seen_left, seen_right) && valid;
+            }
+            valid
         }
         BoundExpr::Subquery { .. } | BoundExpr::Exists { .. } => true,
         BoundExpr::InSubquery { expr, .. } => {
@@ -490,6 +489,13 @@ fn collect_expr_side(
             valid
         }
         BoundExpr::Coalesce { arguments, .. } => {
+            let mut valid = true;
+            for argument in arguments {
+                valid = collect_expr_side(argument, left_len, seen_left, seen_right) && valid;
+            }
+            valid
+        }
+        BoundExpr::Function { arguments, .. } => {
             let mut valid = true;
             for argument in arguments {
                 valid = collect_expr_side(argument, left_len, seen_left, seen_right) && valid;
@@ -570,16 +576,17 @@ fn shift_expr(expr: &BoundExpr, offset: usize) -> BoundExpr {
         BoundExpr::Aggregate {
             index,
             function,
-            argument,
+            arguments,
             distinct,
             filter,
             data_type,
         } => BoundExpr::Aggregate {
             index: *index,
             function: *function,
-            argument: argument
-                .as_ref()
-                .map(|argument| Box::new(shift_expr(argument, offset))),
+            arguments: arguments
+                .iter()
+                .map(|argument| shift_expr(argument, offset))
+                .collect(),
             distinct: *distinct,
             filter: filter
                 .as_ref()
@@ -634,6 +641,18 @@ fn shift_expr(expr: &BoundExpr, offset: usize) -> BoundExpr {
             arguments,
             data_type,
         } => BoundExpr::Coalesce {
+            arguments: arguments
+                .iter()
+                .map(|argument| shift_expr(argument, offset))
+                .collect(),
+            data_type: *data_type,
+        },
+        BoundExpr::Function {
+            function,
+            arguments,
+            data_type,
+        } => BoundExpr::Function {
+            function: *function,
             arguments: arguments
                 .iter()
                 .map(|argument| shift_expr(argument, offset))

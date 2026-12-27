@@ -7,15 +7,19 @@
 use alloc::boxed::Box;
 use alloc::format;
 use alloc::string::{String, ToString};
+use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt;
 
 use crate::aggregate::AggregateFunction;
 use crate::ast::{
-    AggregateArgument, Alias, Cte, Expr, Ident, Join, JoinKind, OrderByExpr, SelectExpr,
-    SelectItem, SelectStatement, SetOperation, SetOperationKind, Statement, TableFactor, TableRef,
-    WindowFrame, WindowFrameBound, WindowFrameUnits, WindowFunction,
+    AggregateArgument, Alias, Cte, CurrentTimeKind, Expr, Ident, Join, JoinKind, OrderByAll,
+    OrderByExpr, SelectExpr, SelectItem, SelectStatement, SetOperation, SetOperationKind,
+    Statement, TableFactor, TableRef, WindowFrame, WindowFrameBound, WindowFrameUnits,
+    WindowFunction,
 };
+use crate::function::{DateComponent, ScalarFunction};
+use crate::interval::IntervalUnit;
 use crate::keyword_lists::KeywordInfo;
 use crate::lexer::{self, LexError, LexErrorKind, Token, TokenKind};
 use crate::literal::Literal;
@@ -140,6 +144,16 @@ fn map_lex_error(source: &str, error: LexError) -> ParseError {
     ParseError::new(kind, error.span, message)
 }
 
+/// INTERVAL の文字列解析のエラーを構文エラーへ変換する。
+fn interval_parse_error(error: crate::time::TimeError, span: Span) -> ParseError {
+    let message = match error {
+        crate::time::TimeError::InvalidFormat => "invalid interval format",
+        crate::time::TimeError::InvalidDate => "invalid interval date",
+        crate::time::TimeError::OutOfRange => "interval is out of range",
+    };
+    ParseError::new(ParseErrorKind::Syntax, span, message.to_string())
+}
+
 /// 字句解析の位置の記憶。
 #[derive(Debug, Clone, Copy)]
 struct Checkpoint {
@@ -254,9 +268,39 @@ impl<'src> Parser<'src> {
         }
     }
 
+    /// 現在から n 個先のトークンが指定した語かどうかを返す。
+    ///
+    /// `AT TIME ZONE` のように、キーワード表にない語とある語が混在する構文を
+    /// 先読みするために使う。
+    fn word_at(&self, n: usize, word: &str) -> bool {
+        match self.peek_n(n) {
+            Some(token) => {
+                matches!(token.kind, TokenKind::Identifier | TokenKind::Keyword(_))
+                    && self.text(token.span).eq_ignore_ascii_case(word)
+            }
+            None => false,
+        }
+    }
+
+    /// 現在の位置が `AT TIME ZONE` の始まりかどうかを返す。
+    fn at_time_zone_start(&self) -> bool {
+        self.at_word("AT") && self.word_at(1, "TIME") && self.word_at(2, "ZONE")
+    }
+
     /// 次のトークンがキーワードかどうかを返す。
     fn next_keyword_is(&self, keyword: &str) -> bool {
         match self.peek_n(1) {
+            Some(token) => {
+                matches!(token.kind, TokenKind::Keyword(_))
+                    && self.text(token.span).eq_ignore_ascii_case(keyword)
+            }
+            None => false,
+        }
+    }
+
+    /// 現在から n 個先のトークンが指定したキーワードかどうかを返す。
+    fn keyword_at(&self, n: usize, keyword: &str) -> bool {
+        match self.peek_n(n) {
             Some(token) => {
                 matches!(token.kind, TokenKind::Keyword(_))
                     && self.text(token.span).eq_ignore_ascii_case(keyword)
@@ -458,6 +502,27 @@ impl<'src> Parser<'src> {
         )
     }
 
+    /// 現在の TIMESTAMP が型リテラルの始まりかどうかを返す。
+    ///
+    /// `TIMESTAMP '...'` と `TIMESTAMP WITH TIME ZONE '...'`、`TIMESTAMP WITHOUT TIME ZONE '...'`
+    /// を受け付ける。`TIMESTAMP` はカラム名にも使えるキーワードなので、直後が文字列か
+    /// 型の修飾でない場合は型リテラルとして扱わない。
+    fn at_timestamp_literal_start(&self) -> bool {
+        if matches!(
+            self.peek_n(1).map(|token| token.kind),
+            Some(TokenKind::String)
+        ) {
+            return true;
+        }
+        self.next_keyword_is_any(&["WITH", "WITHOUT"])
+            && self.keyword_at(2, "TIME")
+            && self.keyword_at(3, "ZONE")
+            && matches!(
+                self.peek_n(4).map(|token| token.kind),
+                Some(TokenKind::String)
+            )
+    }
+
     /// 現在のトークンが `()` かどうかを返す。
     fn at_empty_parens(&self) -> bool {
         self.at_kind(TokenKind::LParen)
@@ -624,6 +689,9 @@ impl<'src> Parser<'src> {
         if self.at_keyword("WITH") {
             return self.parse_with_statement();
         }
+        if self.at_keyword("UNPIVOT") {
+            return self.parse_unpivot_statement();
+        }
         if self.at_any_keyword(&[
             "WITH",
             "FROM",
@@ -679,19 +747,81 @@ impl<'src> Parser<'src> {
     /// SELECT 文を解析する。
     fn parse_select_statement(&mut self) -> Result<Statement, ParseError> {
         let mut select = self.parse_union_except()?;
-        let order_by = if self.at_keyword("ORDER") {
-            self.advance();
-            self.expect_keyword("BY")?;
-            self.parse_order_by_list()?
-        } else {
-            Vec::new()
-        };
+        let (order_by, order_by_all) = self.parse_order_by_clause()?;
         let (limit, offset) = self.parse_limit_offset()?;
         select.order_by = order_by;
+        select.order_by_all = order_by_all;
         select.limit = limit;
         select.offset = offset;
         select.span = Span::new(select.span.start(), self.last_end);
         Ok(Statement::Select(select))
+    }
+
+    /// 簡易 UNPIVOT 文を解析する。
+    ///
+    /// `UNPIVOT 数据集 ON カラム, ... INTO NAME 名前 VALUE 値 [ORDER BY ...] [LIMIT ...] [OFFSET ...]`
+    /// を、UNPIVOT のテーブル参照を持つ SELECT 文に変換する。末尾の ORDER BY と
+    /// LIMIT は変換後の SELECT の節として扱う。
+    fn parse_unpivot_statement(&mut self) -> Result<Statement, ParseError> {
+        let start = self.expect_keyword("UNPIVOT")?;
+        let source = self.parse_table_factor()?;
+        self.expect_keyword("ON")?;
+        let on = self.parse_unpivot_columns()?;
+        self.expect_keyword("INTO")?;
+        self.expect_keyword("NAME")?;
+        let name_column = self.parse_ident_with(allow_column_name)?;
+        self.expect_keyword("VALUE")?;
+        let value_column = self.parse_ident_with(allow_column_name)?;
+        let from_end = self.last_end;
+        let (order_by, order_by_all) = self.parse_order_by_clause()?;
+        let (limit, offset) = self.parse_limit_offset()?;
+        let span = Span::new(start.start(), self.last_end);
+        let from = TableFactor::Unpivot {
+            source: Box::new(source),
+            on,
+            name_column,
+            value_column,
+            span: Span::new(start.start(), from_end),
+        };
+        let select = SelectStatement {
+            distinct: false,
+            distinct_on: Vec::new(),
+            select_list: vec![SelectItem {
+                expr: SelectExpr::Wildcard,
+                alias: None,
+                span: start,
+            }],
+            from,
+            joins: Vec::new(),
+            ctes: Vec::new(),
+            set_operations: Vec::new(),
+            where_clause: None,
+            group_by: Vec::new(),
+            group_by_all: false,
+            having: None,
+            qualify: None,
+            order_by,
+            order_by_all,
+            limit,
+            offset,
+            span,
+        };
+        Ok(Statement::Select(select))
+    }
+
+    /// UNPIVOT の ON に並べるカラム名を解析する。
+    fn parse_unpivot_columns(&mut self) -> Result<Vec<Ident>, ParseError> {
+        let mut columns = Vec::new();
+        loop {
+            if self.at_keyword("INTO") {
+                return self.syntax(self.current_span(), "expected UNPIVOT column");
+            }
+            columns.push(self.parse_ident_with(allow_column_name)?);
+            if self.eat_kind(TokenKind::Comma).is_none() {
+                break;
+            }
+        }
+        Ok(columns)
     }
 
     /// WITH 句付きの SELECT 文を解析する。
@@ -813,12 +943,28 @@ impl<'src> Parser<'src> {
         let select_span = self.expect_keyword("SELECT")?;
         let start = select_span.start();
         let mut distinct = false;
+        let mut distinct_on = Vec::new();
         if self.eat_keyword("ALL").is_some() {
             // ALL は既定
         } else if self.eat_keyword("DISTINCT").is_some() {
-            distinct = true;
-            if self.at_keyword("ON") {
-                return self.unsupported_current("DISTINCT ON");
+            if self.eat_keyword("ON").is_some() {
+                // DISTINCT ON は指定した式だけで重複を判定する
+                self.expect_kind(TokenKind::LParen, "(")?;
+                if self.at_kind(TokenKind::RParen) {
+                    return self.syntax(self.current_span(), "empty DISTINCT ON list");
+                }
+                loop {
+                    distinct_on.push(self.parse_expr()?);
+                    if self.eat_kind(TokenKind::Comma).is_none() {
+                        break;
+                    }
+                    if self.at_kind(TokenKind::RParen) {
+                        break;
+                    }
+                }
+                self.expect_kind(TokenKind::RParen, ")")?;
+            } else {
+                distinct = true;
             }
         }
         let select_list = self.parse_select_list()?;
@@ -833,24 +979,41 @@ impl<'src> Parser<'src> {
         } else {
             None
         };
-        let group_by = if self.at_keyword("GROUP") {
+        let (group_by, group_by_all) = if self.at_keyword("GROUP") {
             self.advance();
             self.expect_keyword("BY")?;
-            self.parse_group_by_list()?
+            if self.at_keyword("ALL") {
+                self.advance();
+                if self.at_kind(TokenKind::Comma) {
+                    return self.syntax(
+                        self.current_span(),
+                        "GROUP BY ALL cannot be combined with other expressions",
+                    );
+                }
+                (Vec::new(), true)
+            } else {
+                (self.parse_group_by_list()?, false)
+            }
         } else {
-            Vec::new()
+            (Vec::new(), false)
         };
         let having = if self.eat_keyword("HAVING").is_some() {
             Some(self.parse_expr()?)
         } else {
             None
         };
-        if self.at_keyword("QUALIFY") || self.at_keyword("WINDOW") {
-            return self.unsupported_current("QUALIFY or WINDOW");
+        let qualify = if self.eat_keyword("QUALIFY").is_some() {
+            Some(self.parse_expr()?)
+        } else {
+            None
+        };
+        if self.at_keyword("WINDOW") {
+            return self.unsupported_current("WINDOW");
         }
         let span = Span::new(start, self.last_end);
         Ok(SelectStatement {
             distinct,
+            distinct_on,
             select_list,
             from,
             joins,
@@ -858,8 +1021,11 @@ impl<'src> Parser<'src> {
             set_operations: Vec::new(),
             where_clause,
             group_by,
+            group_by_all,
             having,
+            qualify,
             order_by: Vec::new(),
+            order_by_all: None,
             limit: None,
             offset: None,
             span,
@@ -1135,7 +1301,10 @@ impl<'src> Parser<'src> {
                 break;
             }
             if self.at_keyword("ALL") {
-                return self.unsupported_current("GROUP BY ALL");
+                return self.syntax(
+                    self.current_span(),
+                    "GROUP BY ALL cannot be combined with other expressions",
+                );
             }
             if self.at_any_keyword(&["CUBE", "ROLLUP"]) {
                 return self.unsupported_current("grouping sets");
@@ -1158,10 +1327,73 @@ impl<'src> Parser<'src> {
         Ok(expressions)
     }
 
+    /// ORDER BY 節を解析する。
+    ///
+    /// `ORDER BY ALL` は修飾子だけを持ち、式の並びにはならない。式の並びと
+    /// ORDER BY ALL は同時に指定できない。
+    fn parse_order_by_clause(
+        &mut self,
+    ) -> Result<(Vec<OrderByExpr>, Option<OrderByAll>), ParseError> {
+        if !self.at_keyword("ORDER") {
+            return Ok((Vec::new(), None));
+        }
+        self.advance();
+        self.expect_keyword("BY")?;
+        if self.at_keyword("ALL") {
+            let start = self.current_span();
+            self.advance();
+            let (descending, nulls_first) = self.parse_order_modifiers()?;
+            if self.at_kind(TokenKind::Comma) {
+                return self.syntax(
+                    self.current_span(),
+                    "ORDER BY ALL cannot be combined with other expressions",
+                );
+            }
+            let span = Span::new(start.start(), self.last_end);
+            return Ok((
+                Vec::new(),
+                Some(OrderByAll {
+                    descending,
+                    nulls_first,
+                    span,
+                }),
+            ));
+        }
+        Ok((self.parse_order_by_list()?, None))
+    }
+
+    /// ORDER BY の ASC / DESC と NULLS の指定を解析する。
+    fn parse_order_modifiers(&mut self) -> Result<(bool, Option<bool>), ParseError> {
+        let mut descending = false;
+        if self.at_word("ASC") || self.at_word("ASCENDING") {
+            self.advance();
+        } else if self.at_word("DESC") || self.at_word("DESCENDING") {
+            self.advance();
+            descending = true;
+        }
+        let mut nulls_first = None;
+        if self.at_keyword("NULLS") {
+            self.advance();
+            if self.at_keyword("FIRST") {
+                self.advance();
+                nulls_first = Some(true);
+            } else if self.at_keyword("LAST") {
+                self.advance();
+                nulls_first = Some(false);
+            } else {
+                return self.syntax(self.current_span(), "expected FIRST or LAST after NULLS");
+            }
+        }
+        Ok((descending, nulls_first))
+    }
+
     /// ORDER BY の式の並びを解析する。
     fn parse_order_by_list(&mut self) -> Result<Vec<OrderByExpr>, ParseError> {
         if self.at_keyword("ALL") {
-            return self.unsupported_current("ORDER BY ALL");
+            return self.syntax(
+                self.current_span(),
+                "ORDER BY ALL cannot be combined with other expressions",
+            );
         }
         let mut items = Vec::new();
         loop {
@@ -1169,29 +1401,13 @@ impl<'src> Parser<'src> {
                 break;
             }
             if self.at_keyword("ALL") {
-                return self.unsupported_current("ORDER BY ALL");
+                return self.syntax(
+                    self.current_span(),
+                    "ORDER BY ALL cannot be combined with other expressions",
+                );
             }
             let expr = self.parse_expr()?;
-            let mut descending = false;
-            if self.at_word("ASC") || self.at_word("ASCENDING") {
-                self.advance();
-            } else if self.at_word("DESC") || self.at_word("DESCENDING") {
-                self.advance();
-                descending = true;
-            }
-            let mut nulls_first = None;
-            if self.at_keyword("NULLS") {
-                self.advance();
-                if self.at_keyword("FIRST") {
-                    self.advance();
-                    nulls_first = Some(true);
-                } else if self.at_keyword("LAST") {
-                    self.advance();
-                    nulls_first = Some(false);
-                } else {
-                    return self.syntax(self.current_span(), "expected FIRST or LAST after NULLS");
-                }
-            }
+            let (descending, nulls_first) = self.parse_order_modifiers()?;
             let span = Span::new(expr.span().start(), self.last_end);
             items.push(OrderByExpr {
                 expr,
@@ -1262,7 +1478,7 @@ impl<'src> Parser<'src> {
         if self.at_end() {
             return Ok(());
         }
-        if self.at_any_keyword(&["FETCH", "QUALIFY", "WINDOW"]) {
+        if self.at_any_keyword(&["FETCH", "WINDOW"]) {
             return self.unsupported_current("unsupported clause");
         }
         if saw_semicolon {
@@ -1411,7 +1627,7 @@ impl<'src> Parser<'src> {
 
     /// IN と BETWEEN を解析する。
     fn parse_in_between(&mut self) -> Result<Expr, ParseError> {
-        let mut expr = self.parse_additive()?;
+        let mut expr = self.parse_concat()?;
         loop {
             if self.at_keyword("IN") {
                 self.advance();
@@ -1455,29 +1671,76 @@ impl<'src> Parser<'src> {
             }
         }
         loop {
-            let (negated, not_span) = if self.at_keyword("LIKE") || self.at_keyword("ILIKE") {
-                (false, None)
-            } else if self.at_keyword("NOT") && self.next_keyword_is_any(&["LIKE", "ILIKE"]) {
-                (true, self.advance().map(|token| token.span))
-            } else {
-                break;
-            };
-            let case_insensitive = self.at_keyword("ILIKE");
-            self.advance();
-            let pattern = self.parse_additive()?;
-            if self.at_keyword("ESCAPE") {
-                return self.unsupported_current("LIKE ESCAPE");
+            if self.at_keyword("LIKE") || self.at_keyword("ILIKE") {
+                let case_insensitive = self.at_keyword("ILIKE");
+                self.advance();
+                let pattern = self.parse_concat()?;
+                if self.at_keyword("ESCAPE") {
+                    return self.unsupported_current("LIKE ESCAPE");
+                }
+                let span = Span::new(expr.span().start(), pattern.span().end());
+                expr = Expr::Like {
+                    expr: Box::new(expr),
+                    pattern: Box::new(pattern),
+                    negated: false,
+                    case_insensitive,
+                    span,
+                };
+                continue;
             }
-            let start = not_span
-                .map(|span| span.start())
-                .unwrap_or(expr.span().start());
-            let span = Span::new(start, pattern.span().end());
-            expr = Expr::Like {
-                expr: Box::new(expr),
-                pattern: Box::new(pattern),
-                negated,
-                case_insensitive,
+            if self.at_keyword("NOT") && self.next_keyword_is_any(&["LIKE", "ILIKE"]) {
+                let not_span = self.advance().map(|token| token.span);
+                let case_insensitive = self.at_keyword("ILIKE");
+                self.advance();
+                let pattern = self.parse_concat()?;
+                if self.at_keyword("ESCAPE") {
+                    return self.unsupported_current("LIKE ESCAPE");
+                }
+                let start = not_span
+                    .map(|span| span.start())
+                    .unwrap_or(expr.span().start());
+                let span = Span::new(start, pattern.span().end());
+                expr = Expr::Like {
+                    expr: Box::new(expr),
+                    pattern: Box::new(pattern),
+                    negated: true,
+                    case_insensitive,
+                    span,
+                };
+                continue;
+            }
+            let (negated, case_insensitive) = match self.current().map(|token| token.kind) {
+                Some(TokenKind::Tilde) => (false, false),
+                Some(TokenKind::TildeStar) => (false, true),
+                Some(TokenKind::NotTilde) => (true, false),
+                Some(TokenKind::NotTildeStar) => (true, true),
+                _ => break,
+            };
+            self.advance();
+            let pattern = self.parse_concat()?;
+            let span = Span::new(expr.span().start(), pattern.span().end());
+            let mut arguments = Vec::new();
+            arguments.push(expr);
+            arguments.push(pattern);
+            if case_insensitive {
+                arguments.push(Expr::Literal {
+                    literal: Literal::String(String::from("i")),
+                    span,
+                });
+            }
+            let matched = Expr::Function {
+                function: ScalarFunction::RegexpMatches,
+                arguments,
                 span,
+            };
+            expr = if negated {
+                Expr::Unary {
+                    op: UnaryOp::Not,
+                    expr: Box::new(matched),
+                    span,
+                }
+            } else {
+                matched
             };
         }
         if self.at_any_keyword(&["GLOB", "SIMILAR", "REGEXP", "RLIKE"]) {
@@ -1498,7 +1761,7 @@ impl<'src> Parser<'src> {
     fn try_parse_between(&mut self) -> Option<(Expr, Expr, Span)> {
         let checkpoint = self.checkpoint();
         let between_span = self.advance().map(|token| token.span)?;
-        let low = match self.parse_additive() {
+        let low = match self.parse_concat() {
             Ok(expr) => expr,
             Err(_) => {
                 self.restore(checkpoint);
@@ -1509,7 +1772,7 @@ impl<'src> Parser<'src> {
             self.restore(checkpoint);
             return None;
         }
-        let high = match self.parse_additive() {
+        let high = match self.parse_concat() {
             Ok(expr) => expr,
             Err(_) => {
                 self.restore(checkpoint);
@@ -1599,6 +1862,45 @@ impl<'src> Parser<'src> {
         Ok(expr)
     }
 
+    /// 文字列やバイト列の連結を解析する。
+    fn parse_concat(&mut self) -> Result<Expr, ParseError> {
+        let mut expr = self.parse_arrow()?;
+        while self.at_kind(TokenKind::PipePipe) {
+            self.advance();
+            let right = self.parse_arrow()?;
+            let span = Span::new(expr.span().start(), right.span().end());
+            expr = Expr::Binary {
+                op: BinaryOp::Concat,
+                left: Box::new(expr),
+                right: Box::new(right),
+                span,
+            };
+        }
+        Ok(expr)
+    }
+
+    /// JSON の抽出演算子を解析する。
+    fn parse_arrow(&mut self) -> Result<Expr, ParseError> {
+        let mut expr = self.parse_additive()?;
+        loop {
+            let function = match self.current().map(|token| token.kind) {
+                Some(TokenKind::Arrow) => ScalarFunction::JsonExtract,
+                Some(TokenKind::ArrowText) => ScalarFunction::JsonExtractString,
+                _ => break,
+            };
+            self.advance();
+            let right = self.parse_additive()?;
+            let span = Span::new(expr.span().start(), right.span().end());
+            let arguments = vec![expr, right];
+            expr = Expr::Function {
+                function,
+                arguments,
+                span,
+            };
+        }
+        Ok(expr)
+    }
+
     /// 乗除算を解析する。
     fn parse_multiplicative(&mut self) -> Result<Expr, ParseError> {
         let mut expr = self.parse_unary()?;
@@ -1678,6 +1980,21 @@ impl<'src> Parser<'src> {
                 span: Span::new(span.start(), end),
             };
         }
+        // `AT TIME ZONE` は後置演算子として、加減算や文字列連結より強く結合する。
+        // 右側のタイムゾーン名は基本式だけを読み、`'Asia' || '/Tokyo'` のような
+        // 連結は外側で行う。DuckDB も同じ構文解析をする。
+        while self.at_time_zone_start() {
+            self.advance();
+            self.advance();
+            self.advance();
+            let zone = self.parse_primary()?;
+            let span = Span::new(expr.span().start(), zone.span().end());
+            expr = Expr::Function {
+                function: ScalarFunction::DateComponent(DateComponent::Timezone),
+                arguments: vec![zone, expr],
+                span,
+            };
+        }
         Ok(expr)
     }
 
@@ -1706,6 +2023,28 @@ impl<'src> Parser<'src> {
             TokenKind::LParen => self.parse_parenthesized(),
             TokenKind::Star => self.syntax(token.span, "unexpected `*`"),
             TokenKind::Identifier | TokenKind::QuotedIdentifier => {
+                // DATE はキーワードではないため、引用符なしの識別子で直後が文字列の
+                // ときだけ型リテラルとして扱う。カラム名としても使える。
+                if token.kind == TokenKind::Identifier
+                    && self.text(token.span).eq_ignore_ascii_case("DATE")
+                    && matches!(
+                        self.peek_n(1).map(|token| token.kind),
+                        Some(TokenKind::String)
+                    )
+                {
+                    return self.parse_date_literal();
+                }
+                // TIMESTAMPTZ はキーワードではないため、引用符なしの識別子で直後が文字列の
+                // ときだけ型リテラルとして扱う。カラム名としても使える。
+                if token.kind == TokenKind::Identifier
+                    && self.text(token.span).eq_ignore_ascii_case("TIMESTAMPTZ")
+                    && matches!(
+                        self.peek_n(1).map(|token| token.kind),
+                        Some(TokenKind::String)
+                    )
+                {
+                    return self.parse_timestamp_literal(true);
+                }
                 if self.at_type_literal_start() {
                     return self.unsupported_current("type literal");
                 }
@@ -1758,20 +2097,28 @@ impl<'src> Parser<'src> {
                 if text.eq_ignore_ascii_case("LAMBDA") {
                     return self.unsupported(token.span, "LAMBDA expression");
                 }
-                if text.eq_ignore_ascii_case("INTERVAL") {
-                    let next_kind = self.peek_n(1).map(|token| token.kind);
-                    if matches!(
-                        next_kind,
-                        Some(
-                            TokenKind::String
-                                | TokenKind::Integer
-                                | TokenKind::Decimal
-                                | TokenKind::Float
-                                | TokenKind::LParen
-                        )
-                    ) {
-                        return self.unsupported_current("INTERVAL literal");
+                if text.eq_ignore_ascii_case("INTERVAL")
+                    && let Some(expr) = self.parse_interval_literal()?
+                {
+                    return Ok(expr);
+                }
+                // TIME はカラム名にも使えるキーワードなので、直後が文字列のときだけ
+                // 型リテラルにする。DATE も将来キーワードになった場合に備えて扱う。
+                if (text.eq_ignore_ascii_case("DATE") || text.eq_ignore_ascii_case("TIME"))
+                    && matches!(
+                        self.peek_n(1).map(|token| token.kind),
+                        Some(TokenKind::String)
+                    )
+                {
+                    if text.eq_ignore_ascii_case("DATE") {
+                        return self.parse_date_literal();
                     }
+                    return self.parse_time_literal();
+                }
+                // TIMESTAMP はカラム名にも使えるキーワードなので、直後が文字列か
+                // WITH/WITHOUT TIME ZONE のときだけ型リテラルにする。
+                if text.eq_ignore_ascii_case("TIMESTAMP") && self.at_timestamp_literal_start() {
+                    return self.parse_timestamp_literal(false);
                 }
                 if self.at_type_literal_start() {
                     return self.unsupported_current("type literal");
@@ -1829,6 +2176,162 @@ impl<'src> Parser<'src> {
             select: Box::new(select),
             span: Span::new(start.start(), close.end()),
         })
+    }
+
+    /// TIMESTAMP または TIMESTAMPTZ の型リテラルを解析する。
+    ///
+    /// `time_zone` が `false` のときは `TIMESTAMP` を読んだ直後で、`WITH TIME ZONE` と
+    /// `WITHOUT TIME ZONE` が続くことがある。`true` のときは `TIMESTAMPTZ` を読んだ直後で、
+    /// 修飾は受け付けない。どちらも直後に文字列リテラルが続くことを前提にする。
+    fn parse_timestamp_literal(&mut self, time_zone: bool) -> Result<Expr, ParseError> {
+        let start = self.current_span();
+        // 型名そのものを消費する。
+        self.advance();
+        let mut with_time_zone = time_zone;
+        if !time_zone && self.at_any_keyword(&["WITH", "WITHOUT"]) {
+            let has_time_zone = self.eat_keyword("WITH").is_some();
+            if !has_time_zone {
+                self.expect_keyword("WITHOUT")?;
+            }
+            self.expect_keyword("TIME")?;
+            self.expect_keyword("ZONE")?;
+            with_time_zone = has_time_zone;
+        }
+        let text = self.parse_string_literal_value()?;
+        let span = Span::new(start.start(), self.last_end);
+        let parsed = if with_time_zone {
+            crate::time::parse_timestamptz(&text)
+        } else {
+            crate::time::parse_timestamp(&text)
+        };
+        let micros = parsed
+            .map_err(|error| ParseError::new(ParseErrorKind::Syntax, span, error.to_string()))?;
+        let literal = if with_time_zone {
+            Literal::Timestamptz(micros)
+        } else {
+            Literal::Timestamp(micros)
+        };
+        Ok(Expr::Literal { literal, span })
+    }
+
+    /// DATE の型リテラルを解析する。
+    fn parse_date_literal(&mut self) -> Result<Expr, ParseError> {
+        let start = self.current_span();
+        self.advance();
+        let text = self.parse_string_literal_value()?;
+        let span = Span::new(start.start(), self.last_end);
+        let days = crate::time::parse_date(&text)
+            .map_err(|error| ParseError::new(ParseErrorKind::Syntax, span, error.to_string()))?;
+        Ok(Expr::Literal {
+            literal: Literal::Date(days),
+            span,
+        })
+    }
+
+    /// TIME の型リテラルを解析する。
+    fn parse_time_literal(&mut self) -> Result<Expr, ParseError> {
+        let start = self.current_span();
+        self.advance();
+        let text = self.parse_string_literal_value()?;
+        let span = Span::new(start.start(), self.last_end);
+        let micros = crate::time::parse_time(&text)
+            .map_err(|error| ParseError::new(ParseErrorKind::Syntax, span, error.to_string()))?;
+        Ok(Expr::Literal {
+            literal: Literal::Time(micros),
+            span,
+        })
+    }
+
+    /// 現在のトークンが数値構文の INTERVAL の単位かどうかを返す。
+    fn current_interval_unit(&self) -> Option<IntervalUnit> {
+        let token = self.current()?;
+        if !matches!(token.kind, TokenKind::Identifier | TokenKind::Keyword(_)) {
+            return None;
+        }
+        IntervalUnit::from_numeric_name(self.text(token.span))
+    }
+
+    /// 数値構文の INTERVAL の単位を読む。
+    fn parse_interval_unit(&mut self) -> Result<IntervalUnit, ParseError> {
+        let Some(unit) = self.current_interval_unit() else {
+            return self.syntax(self.current_span(), "expected interval unit");
+        };
+        self.advance();
+        Ok(unit)
+    }
+
+    /// 数値構文の INTERVAL を表す関数呼び出しを作る。
+    fn interval_number_expr(&self, start: Span, value: Expr, unit: IntervalUnit) -> Expr {
+        Expr::Function {
+            function: ScalarFunction::IntervalNumber(unit),
+            arguments: vec![value],
+            span: Span::new(start.start(), self.last_end),
+        }
+    }
+
+    /// INTERVAL のリテラルを解析する。
+    ///
+    /// 直後が文字列、数値、または括弧で始まる場合は INTERVAL として読む。それ以外は
+    /// `INTERVAL` という名前のカラム参照になりうるため `None` を返す。
+    fn parse_interval_literal(&mut self) -> Result<Option<Expr>, ParseError> {
+        let next_kind = match self.peek_n(1) {
+            Some(token) => token.kind,
+            None => return Ok(None),
+        };
+        if !matches!(
+            next_kind,
+            TokenKind::String
+                | TokenKind::Integer
+                | TokenKind::Decimal
+                | TokenKind::Float
+                | TokenKind::LParen
+        ) {
+            return Ok(None);
+        }
+        let start = self.current_span();
+        self.advance();
+        match next_kind {
+            TokenKind::String => {
+                let string_span = self.current_span();
+                let text = self.parse_string_literal_value()?;
+                if self.current_interval_unit().is_some() {
+                    // `INTERVAL '1' DAY` は数値と単位の構文として扱う。
+                    let unit = self.parse_interval_unit()?;
+                    let value = Expr::Literal {
+                        literal: Literal::String(text),
+                        span: string_span,
+                    };
+                    Ok(Some(self.interval_number_expr(start, value, unit)))
+                } else {
+                    let interval = crate::interval::parse_interval(&text).map_err(|error| {
+                        interval_parse_error(error, Span::new(start.start(), self.last_end))
+                    })?;
+                    Ok(Some(Expr::Literal {
+                        literal: Literal::Interval(interval),
+                        span: Span::new(start.start(), self.last_end),
+                    }))
+                }
+            }
+            TokenKind::Integer | TokenKind::Decimal | TokenKind::Float => {
+                let Some(token) = self.current() else {
+                    return self.syntax(start, "expected interval value");
+                };
+                let literal = self.parse_number_literal_span(token.span)?;
+                let value = Expr::Literal {
+                    literal,
+                    span: token.span,
+                };
+                self.advance();
+                let unit = self.parse_interval_unit()?;
+                Ok(Some(self.interval_number_expr(start, value, unit)))
+            }
+            TokenKind::LParen => {
+                let value = self.parse_parenthesized()?;
+                let unit = self.parse_interval_unit()?;
+                Ok(Some(self.interval_number_expr(start, value, unit)))
+            }
+            _ => Ok(None),
+        }
     }
 
     /// CAST または TRY_CAST の式を解析する。
@@ -1916,6 +2419,32 @@ impl<'src> Parser<'src> {
             || name.value.eq_ignore_ascii_case("STRING")
         {
             Type::Varchar
+        } else if name.value.eq_ignore_ascii_case("TIMESTAMP") {
+            // TIMESTAMP [WITH|WITHOUT TIME ZONE] を受け付ける。精度指定は未対応。
+            let with_time_zone = if self.eat_keyword("WITH").is_some() {
+                self.expect_keyword("TIME")?;
+                self.expect_keyword("ZONE")?;
+                true
+            } else if self.eat_keyword("WITHOUT").is_some() {
+                self.expect_keyword("TIME")?;
+                self.expect_keyword("ZONE")?;
+                false
+            } else {
+                false
+            };
+            if with_time_zone {
+                Type::Timestamptz
+            } else {
+                Type::Timestamp
+            }
+        } else if name.value.eq_ignore_ascii_case("TIMESTAMPTZ") {
+            Type::Timestamptz
+        } else if name.value.eq_ignore_ascii_case("DATE") {
+            Type::Date
+        } else if name.value.eq_ignore_ascii_case("TIME") {
+            Type::Time
+        } else if name.value.eq_ignore_ascii_case("INTERVAL") {
+            Type::Interval
         } else {
             return self.unsupported(name.span, format!("cast type: {}", name.value));
         };
@@ -1928,8 +2457,17 @@ impl<'src> Parser<'src> {
     /// 関数呼び出しを解析する。
     fn parse_function_call(&mut self) -> Result<Expr, ParseError> {
         let name = self.parse_ident_with(allow_any_keyword)?;
+        if let Some(kind) = CurrentTimeKind::from_function_name(&name.value) {
+            return self.parse_current_time_function(name, kind);
+        }
         if name.value.eq_ignore_ascii_case("COALESCE") {
             return self.parse_coalesce(name);
+        }
+        if name.value.eq_ignore_ascii_case("EXTRACT") {
+            return self.parse_extract(name);
+        }
+        if let Some(function) = ScalarFunction::from_name(&name.value) {
+            return self.parse_scalar_function_call(name, function);
         }
         let aggregate = AggregateFunction::from_name(&name.value);
         let window = WindowFunction::from_name(&name.value);
@@ -2040,13 +2578,14 @@ impl<'src> Parser<'src> {
             }
             AggregateArgument::Star
         } else {
-            if arguments.len() != 1 {
+            let expected = function.argument_count();
+            if arguments.len() != expected {
                 return self.syntax(
                     name.span,
-                    format!("aggregate takes one argument: {}", name.value),
+                    format!("aggregate takes {} arguments: {}", expected, name.value),
                 );
             }
-            AggregateArgument::Expr(Box::new(arguments.remove(0)))
+            AggregateArgument::Exprs(arguments)
         };
         if self.at_keyword("WITHIN") {
             return self.unsupported_current("aggregate modifier");
@@ -2062,6 +2601,78 @@ impl<'src> Parser<'src> {
             distinct,
             filter,
             span,
+        })
+    }
+
+    /// スカラー関数の呼び出しを解析する。
+    fn parse_scalar_function_call(
+        &mut self,
+        name: Ident,
+        function: ScalarFunction,
+    ) -> Result<Expr, ParseError> {
+        self.expect_kind(TokenKind::LParen, "(")?;
+        let mut arguments = Vec::new();
+        if !self.at_kind(TokenKind::RParen) {
+            if self.at_keyword("DISTINCT") || self.at_keyword("ALL") {
+                return self.unsupported_current("scalar function modifier");
+            }
+            loop {
+                arguments.push(self.parse_expr()?);
+                if self.eat_kind(TokenKind::Comma).is_none() {
+                    break;
+                }
+                if self.at_kind(TokenKind::RParen) {
+                    return self.syntax(self.current_span(), "expected expression after comma");
+                }
+            }
+        }
+        let end = self.expect_kind(TokenKind::RParen, ")")?;
+        if self.at_keyword("FILTER") {
+            return self.unsupported_current("FILTER on a scalar function");
+        }
+        if self.at_keyword("OVER") {
+            return self.unsupported_current("OVER on a scalar function");
+        }
+        let (minimum, maximum) = function.argument_count();
+        if arguments.len() < minimum || arguments.len() > maximum {
+            return self.syntax(
+                name.span,
+                format!("invalid arguments for function: {}", name.value),
+            );
+        }
+        Ok(Expr::Function {
+            function,
+            arguments,
+            span: Span::new(name.span.start(), end.end()),
+        })
+    }
+
+    /// 現在時刻を返す関数を解析する。
+    ///
+    /// `now()` などの現在時刻関数は引数を持たない。DuckDB と同じく、関数の形で
+    /// 使えるものだけをここで扱い、裸の識別子はカラム参照として束縛時に解決する。
+    fn parse_current_time_function(
+        &mut self,
+        name: Ident,
+        kind: CurrentTimeKind,
+    ) -> Result<Expr, ParseError> {
+        self.expect_kind(TokenKind::LParen, "(")?;
+        if !self.at_kind(TokenKind::RParen) {
+            return self.syntax(
+                self.current_span(),
+                "current time function takes no arguments",
+            );
+        }
+        let end = self.expect_kind(TokenKind::RParen, ")")?;
+        if self.at_keyword("FILTER") {
+            return self.unsupported_current("FILTER on a current time function");
+        }
+        if self.at_keyword("OVER") {
+            return self.unsupported_current("OVER on a current time function");
+        }
+        Ok(Expr::CurrentTime {
+            kind,
+            span: Span::new(name.span.start(), end.end()),
         })
     }
 
@@ -2094,6 +2705,33 @@ impl<'src> Parser<'src> {
         })
     }
 
+    /// EXTRACT(part FROM ts) の式を解析する。
+    ///
+    /// part は識別子または文字列リテラルで、結果は `date_part(part, ts)` と同じ式にする。
+    /// 単位の検査は束縛と実行に任せる。
+    fn parse_extract(&mut self, name: Ident) -> Result<Expr, ParseError> {
+        self.expect_kind(TokenKind::LParen, "(")?;
+        let part_span = self.current_span();
+        let part = match self.current().map(|token| token.kind) {
+            Some(TokenKind::String) => self.parse_string_literal_value()?,
+            _ => self.parse_ident_with(allow_any_keyword)?.value,
+        };
+        self.expect_keyword("FROM")?;
+        let timestamp = self.parse_expr()?;
+        let end = self.expect_kind(TokenKind::RParen, ")")?;
+        Ok(Expr::Function {
+            function: ScalarFunction::DatePart,
+            arguments: vec![
+                Expr::Literal {
+                    literal: Literal::String(part),
+                    span: part_span,
+                },
+                timestamp,
+            ],
+            span: Span::new(name.span.start(), end.end()),
+        })
+    }
+
     /// ウィンドウ関数の引数の数を確かめる。
     fn validate_window_arguments(
         &self,
@@ -2107,7 +2745,9 @@ impl<'src> Parser<'src> {
                 !star && argument_count == 0
             }
             WindowFunction::CountStar => star && argument_count == 0,
-            WindowFunction::Aggregate(_) => !star && argument_count == 1,
+            WindowFunction::Aggregate(function) => {
+                !star && argument_count == function.argument_count()
+            }
             WindowFunction::Lag | WindowFunction::Lead => (1..=3).contains(&argument_count),
             WindowFunction::FirstValue | WindowFunction::LastValue => argument_count == 1,
         };
@@ -2143,6 +2783,12 @@ impl<'src> Parser<'src> {
         if self.at_keyword("ORDER") {
             self.advance();
             self.expect_keyword("BY")?;
+            if self.at_keyword("ALL") {
+                return self.syntax(
+                    self.current_span(),
+                    "ORDER BY ALL is not allowed in a window expression",
+                );
+            }
             order_by = self.parse_order_by_list()?;
         }
         let frame = if self.at_any_keyword(&["ROWS", "RANGE", "GROUPS"]) {
@@ -2392,9 +3038,10 @@ mod tests {
     use super::{ParseErrorKind, parse};
     use crate::aggregate::AggregateFunction;
     use crate::ast::{
-        Expr, JoinKind, SelectExpr, SetOperationKind, Statement, WindowFrameBound,
-        WindowFrameUnits, WindowFunction,
+        AggregateArgument, Expr, JoinKind, SelectExpr, SetOperationKind, Statement,
+        WindowFrameBound, WindowFrameUnits, WindowFunction,
     };
+    use crate::function::ScalarFunction;
     use crate::literal::Literal;
     use crate::operator::{BinaryOp, UnaryOp};
     use crate::types::Type;
@@ -2452,8 +3099,140 @@ mod tests {
         // SELECT ALL と SELECT DISTINCT を解析する
         let statement = select("SELECT ALL a FROM t");
         assert!(!statement.distinct, "ALL は DISTINCT ではない");
+        assert!(
+            statement.distinct_on.is_empty(),
+            "ALL は DISTINCT ON ではない"
+        );
         let statement = select("SELECT DISTINCT a FROM t");
         assert!(statement.distinct, "DISTINCT が付く");
+        assert!(
+            statement.distinct_on.is_empty(),
+            "DISTINCT は DISTINCT ON ではない"
+        );
+    }
+
+    #[test]
+    fn parses_distinct_on() {
+        // DISTINCT ON の式の並びを解析する
+        let statement = select("SELECT DISTINCT ON (a, b + 1) a, b FROM t ORDER BY a");
+        assert!(
+            !statement.distinct,
+            "DISTINCT ON は通常の DISTINCT ではない"
+        );
+        assert_eq!(statement.distinct_on.len(), 2, "DISTINCT ON は 2 式");
+        assert!(
+            matches!(&statement.distinct_on[0], Expr::Column { name, .. } if name.value == "a"),
+            "1 つ目はカラム参照"
+        );
+        assert!(
+            matches!(&statement.distinct_on[1], Expr::Binary { .. }),
+            "2 つ目は式"
+        );
+        assert_eq!(statement.order_by.len(), 1, "ORDER BY がある");
+        assert_eq!(
+            error_kind("SELECT DISTINCT ON () a FROM t"),
+            ParseErrorKind::Syntax,
+            "空の DISTINCT ON は構文エラー"
+        );
+    }
+
+    #[test]
+    fn parses_qualify_before_order_by() {
+        // QUALIFY は HAVING の後、ORDER BY の前に書く
+        let statement = select(
+            "SELECT a FROM t HAVING count(*) > 1 QUALIFY row_number() OVER () = 1 ORDER BY a LIMIT 2",
+        );
+        assert!(statement.having.is_some(), "HAVING がある");
+        assert!(statement.qualify.is_some(), "QUALIFY がある");
+        assert_eq!(statement.order_by.len(), 1, "ORDER BY がある");
+        assert!(statement.limit.is_some(), "LIMIT がある");
+        assert_eq!(
+            error_kind("SELECT a FROM t ORDER BY a QUALIFY a = 1"),
+            ParseErrorKind::Syntax,
+            "ORDER BY の後の QUALIFY は構文エラー"
+        );
+    }
+
+    #[test]
+    fn parses_group_by_all() {
+        // GROUP BY ALL は式を持たない
+        let statement = select("SELECT a, count(*) FROM t GROUP BY ALL");
+        assert!(statement.group_by_all, "GROUP BY ALL である");
+        assert!(statement.group_by.is_empty(), "GROUP BY の式は空である");
+        let statement = select("SELECT a FROM t GROUP BY a");
+        assert!(!statement.group_by_all, "通常の GROUP BY である");
+    }
+
+    #[test]
+    fn parses_order_by_all_with_modifiers() {
+        // ORDER BY ALL は式の並びを持たず、方向と NULLS の指定だけを持つ
+        let statement = select("SELECT a, b FROM t ORDER BY ALL DESC NULLS FIRST");
+        assert!(statement.order_by.is_empty(), "ORDER BY の式は空である");
+        let Some(order_by_all) = statement.order_by_all else {
+            panic!("ORDER BY ALL がある");
+        };
+        assert!(order_by_all.descending, "DESC が指定されている");
+        assert_eq!(
+            order_by_all.nulls_first,
+            Some(true),
+            "NULLS FIRST が指定されている"
+        );
+    }
+
+    #[test]
+    fn parses_unpivot_statement_into_select() {
+        // 簡易 UNPIVOT 文は UNPIVOT のテーブル参照を持つ SELECT 文になる
+        let statement =
+            select("UNPIVOT sales ON jan, feb INTO NAME month VALUE amount ORDER BY month LIMIT 5");
+        assert_eq!(statement.select_list.len(), 1, "選択リストは 1 要素");
+        assert!(
+            matches!(statement.select_list[0].expr, SelectExpr::Wildcard),
+            "選択リストはワイルドカード"
+        );
+        assert_eq!(statement.order_by.len(), 1, "ORDER BY がある");
+        assert!(statement.limit.is_some(), "LIMIT がある");
+        let crate::ast::TableFactor::Unpivot {
+            source,
+            on,
+            name_column,
+            value_column,
+            ..
+        } = &statement.from
+        else {
+            panic!("UNPIVOT のテーブル参照である");
+        };
+        match source.as_ref() {
+            crate::ast::TableFactor::Table(table) => {
+                assert_eq!(table.name.value, "sales", "元のテーブル名");
+            }
+            other => panic!("テーブル参照ではない: {other:?}"),
+        }
+        assert_eq!(on.len(), 2, "ON のカラムは 2 つ");
+        assert_eq!(on[0].value, "jan", "1 つ目の ON カラム");
+        assert_eq!(on[1].value, "feb", "2 つ目の ON カラム");
+        assert_eq!(name_column.value, "month", "NAME カラムの名前");
+        assert_eq!(value_column.value, "amount", "VALUE カラムの名前");
+    }
+
+    #[test]
+    fn rejects_invalid_all_and_unpivot_forms() {
+        // ALL を他の式と併用する場合と、UNPIVOT の形が壊れている場合は構文エラー
+        for source in [
+            "SELECT a FROM t GROUP BY ALL, a",
+            "SELECT a FROM t GROUP BY a, ALL",
+            "SELECT a FROM t ORDER BY ALL, a",
+            "SELECT a FROM t ORDER BY a, ALL",
+            "SELECT row_number() OVER (ORDER BY ALL) FROM t",
+            "UNPIVOT t ON a, INTO NAME n VALUE v",
+            "UNPIVOT t ON a INTO NAME n",
+            "UNPIVOT t ON a INTO NAME n VALUE v ORDER BY ALL, a",
+        ] {
+            assert_eq!(
+                error_kind(source),
+                ParseErrorKind::Syntax,
+                "不正な ALL または UNPIVOT を拒否する: {source}"
+            );
+        }
     }
 
     #[test]
@@ -2544,6 +3323,113 @@ mod tests {
     }
 
     #[test]
+    fn parses_concat_arrow_and_regex_operators() {
+        // 連結は加算より弱く、比較より強い
+        let statement = select("SELECT 'a' || 1 + 2 FROM t");
+        let SelectExpr::Expr(Expr::Binary {
+            op, left, right, ..
+        }) = &statement.select_list[0].expr
+        else {
+            panic!("連結が根になる: {:?}", statement.select_list[0].expr);
+        };
+        assert_eq!(*op, BinaryOp::Concat, "連結の演算子");
+        assert!(
+            matches!(left.as_ref(), Expr::Literal { .. }),
+            "左はリテラル"
+        );
+        assert!(
+            matches!(
+                right.as_ref(),
+                Expr::Binary {
+                    op: BinaryOp::Add,
+                    ..
+                }
+            ),
+            "右は加算になる"
+        );
+
+        // 矢印は加算より弱く、連結より強い
+        let statement = select("SELECT a || b -> 'x' FROM t");
+        let SelectExpr::Expr(Expr::Binary { op, right, .. }) = &statement.select_list[0].expr
+        else {
+            panic!("連結が根になる");
+        };
+        assert_eq!(*op, BinaryOp::Concat, "連結の演算子");
+        assert!(
+            matches!(
+                right.as_ref(),
+                Expr::Function {
+                    function: ScalarFunction::JsonExtract,
+                    ..
+                }
+            ),
+            "右は JSON の矢印になる"
+        );
+        let statement = select("SELECT a ->> 'x' + 1 FROM t");
+        let SelectExpr::Expr(Expr::Function {
+            function,
+            arguments,
+            ..
+        }) = &statement.select_list[0].expr
+        else {
+            panic!("矢印が根になる");
+        };
+        assert_eq!(*function, ScalarFunction::JsonExtractString, "矢印の関数");
+        assert!(
+            matches!(
+                &arguments[1],
+                Expr::Binary {
+                    op: BinaryOp::Add,
+                    ..
+                }
+            ),
+            "右オペランドが加算になる"
+        );
+
+        // 正規表現演算子は比較より強く、関数に下ろす
+        let statement = select("SELECT a ~ 'x' = true FROM t");
+        let SelectExpr::Expr(Expr::Binary { op, left, .. }) = &statement.select_list[0].expr else {
+            panic!("比較が根になる");
+        };
+        assert_eq!(*op, BinaryOp::Eq, "比較の演算子");
+        assert!(
+            matches!(
+                left.as_ref(),
+                Expr::Function {
+                    function: ScalarFunction::RegexpMatches,
+                    ..
+                }
+            ),
+            "左は regexp_matches になる"
+        );
+        let statement = select("SELECT a ~* 'x' FROM t");
+        let SelectExpr::Expr(Expr::Function {
+            function,
+            arguments,
+            ..
+        }) = &statement.select_list[0].expr
+        else {
+            panic!("関数が根になる");
+        };
+        assert_eq!(*function, ScalarFunction::RegexpMatches, "関数");
+        assert_eq!(arguments.len(), 3, "大文字小文字のオプションが増える");
+        let statement = select("SELECT a !~ 'x' FROM t");
+        let SelectExpr::Expr(expr) = &statement.select_list[0].expr else {
+            panic!("式がある");
+        };
+        assert!(
+            matches!(
+                expr,
+                Expr::Unary {
+                    op: UnaryOp::Not,
+                    ..
+                }
+            ),
+            "!~ は NOT になる"
+        );
+    }
+
+    #[test]
     fn between_keeps_and_outside_the_bounds() {
         // BETWEEN の AND は外側の AND と区別する
         let statement = select("SELECT a FROM t WHERE a BETWEEN b AND c AND d");
@@ -2600,6 +3486,53 @@ mod tests {
     }
 
     #[test]
+    fn parses_multi_argument_aggregates_and_aliases() {
+        // 2 引数の集計と別名を解析する
+        let statement = select(
+            "SELECT arg_max(kind, value), arg_min(kind, value), argmax(kind, value), max_by(kind, value), argmin(kind, value), min_by(kind, value) FROM t",
+        );
+        let functions = [
+            AggregateFunction::ArgMax,
+            AggregateFunction::ArgMin,
+            AggregateFunction::ArgMax,
+            AggregateFunction::ArgMax,
+            AggregateFunction::ArgMin,
+            AggregateFunction::ArgMin,
+        ];
+        for (item, expected) in statement.select_list.iter().zip(functions) {
+            let SelectExpr::Expr(Expr::Aggregate {
+                function, argument, ..
+            }) = &item.expr
+            else {
+                panic!("集計ではない: {:?}", item.expr);
+            };
+            assert_eq!(*function, expected, "集計関数が一致する");
+            let AggregateArgument::Exprs(exprs) = argument else {
+                panic!("式の引数である: {argument:?}");
+            };
+            assert_eq!(exprs.len(), 2, "2 引数を持つ");
+        }
+    }
+
+    #[test]
+    fn rejects_invalid_aggregate_argument_counts() {
+        // 集計ごとの引数の数に合わない呼び出しを拒否する
+        for source in [
+            "SELECT arg_max(a) FROM t",
+            "SELECT arg_max(a, b, c) FROM t",
+            "SELECT arg_min(a) FROM t",
+            "SELECT sum(a, b) FROM t",
+            "SELECT count() FROM t",
+        ] {
+            assert_eq!(
+                error_kind(source),
+                ParseErrorKind::Syntax,
+                "引数の数が合わない集計を拒否する: {source}"
+            );
+        }
+    }
+
+    #[test]
     fn parses_quoted_identifiers_and_strings() {
         // 引用符付きの識別子と文字列を解析する
         let statement = select("SELECT \"a b\" FROM \"t\"");
@@ -2631,10 +3564,6 @@ mod tests {
     fn rejects_unsupported_clauses() {
         // 未対応の節を拒否する
         for source in [
-            "SELECT DISTINCT ON (a) a FROM t",
-            "SELECT a FROM t GROUP BY ALL",
-            "SELECT a FROM t ORDER BY ALL",
-            "SELECT a FROM t QUALIFY a = 1",
             "SELECT a FROM t WINDOW w AS ()",
             "SELECT a FROM t LIMIT ALL",
             "SELECT a FROM t LIMIT 10%",
@@ -3033,6 +3962,23 @@ mod tests {
         };
         assert_eq!(*function, WindowFunction::Lag, "lag");
         assert_eq!(arguments.len(), 3, "lag の引数");
+
+        let statement =
+            select("SELECT arg_max(kind, value) OVER (PARTITION BY id) AS m FROM events");
+        let SelectExpr::Expr(Expr::Window {
+            function,
+            arguments,
+            ..
+        }) = &statement.select_list[0].expr
+        else {
+            panic!("集計のウィンドウ関数である");
+        };
+        assert_eq!(
+            *function,
+            WindowFunction::Aggregate(AggregateFunction::ArgMax),
+            "arg_max"
+        );
+        assert_eq!(arguments.len(), 2, "arg_max の引数");
     }
 
     #[test]
@@ -3054,6 +4000,9 @@ mod tests {
             "SELECT sum(a, b) OVER () FROM t",
             "SELECT sum(*) OVER () FROM t",
             "SELECT rank(*) OVER () FROM t",
+            "SELECT arg_max(a) OVER () FROM t",
+            "SELECT arg_max(a, b, c) OVER () FROM t",
+            "SELECT arg_min(a) OVER () FROM t",
         ] {
             assert_eq!(
                 error_kind(source),
@@ -3163,14 +4112,10 @@ mod tests {
             "SELECT a FROM t WHERE a = b.c.d",
             "SELECT a FROM t WHERE a = b.c()",
             "SELECT a FROM t WHERE a = (1, 2)",
-            "SELECT a FROM t WHERE a = DATE '2020-01-01'",
-            "SELECT a FROM t WHERE a = INTERVAL '1 day'",
             "SELECT a FROM t WHERE a = DEFAULT",
             "SELECT a FROM t WHERE a = ARRAY[1, 2]",
-            "SELECT a FROM t WHERE a = 1 || 2",
             "SELECT a FROM t WHERE a = b::INT",
             "SELECT a FROM t WHERE a = b[1]",
-            "SELECT a FROM t WHERE a = b -> 'x'",
             "SELECT a FROM t WHERE a = $1",
             "SELECT a FROM t WHERE a = ?",
             "SELECT a FROM t WHERE a = :name",
@@ -3297,6 +4242,242 @@ mod tests {
     }
 
     #[test]
+    fn parses_timestamp_literals_and_casts() {
+        // TIMESTAMP リテラルは naive マイクロ秒になる
+        for (source, expected) in [
+            (
+                "SELECT TIMESTAMP '2024-01-01' FROM t",
+                1_704_067_200_000_000,
+            ),
+            (
+                "SELECT TIMESTAMP '2024-01-01 12:00:00' FROM t",
+                1_704_110_400_000_000,
+            ),
+            // TIMESTAMP はオフセットを無視する
+            (
+                "SELECT TIMESTAMP '2024-01-01 12:00:00+02:00' FROM t",
+                1_704_110_400_000_000,
+            ),
+            // TIMESTAMP WITHOUT TIME ZONE も naive として受け付ける
+            (
+                "SELECT TIMESTAMP WITHOUT TIME ZONE '2024-01-01' FROM t",
+                1_704_067_200_000_000,
+            ),
+        ] {
+            let statement = select(source);
+            let SelectExpr::Expr(Expr::Literal {
+                literal: Literal::Timestamp(actual),
+                ..
+            }) = &statement.select_list[0].expr
+            else {
+                panic!("TIMESTAMP リテラルではない: {source}");
+            };
+            assert_eq!(*actual, expected, "TIMESTAMP の値: {source}");
+        }
+
+        // TIMESTAMPTZ リテラルは UTC のマイクロ秒になる
+        for (source, expected) in [
+            (
+                "SELECT TIMESTAMPTZ '2024-01-01' FROM t",
+                1_704_067_200_000_000,
+            ),
+            (
+                "SELECT TIMESTAMPTZ '2024-01-01 12:00:00+02:00' FROM t",
+                1_704_103_200_000_000,
+            ),
+            (
+                "SELECT TIMESTAMP WITH TIME ZONE '2024-01-01' FROM t",
+                1_704_067_200_000_000,
+            ),
+        ] {
+            let statement = select(source);
+            let SelectExpr::Expr(Expr::Literal {
+                literal: Literal::Timestamptz(actual),
+                ..
+            }) = &statement.select_list[0].expr
+            else {
+                panic!("TIMESTAMPTZ リテラルではない: {source}");
+            };
+            assert_eq!(*actual, expected, "TIMESTAMPTZ の値: {source}");
+        }
+
+        // 直後が文字列でない TIMESTAMP と TIMESTAMPTZ はカラム参照として扱う
+        for (source, name) in [
+            ("SELECT timestamp FROM t", "timestamp"),
+            ("SELECT timestamptz FROM t", "timestamptz"),
+        ] {
+            let statement = select(source);
+            let SelectExpr::Expr(Expr::Column { name: column, .. }) =
+                &statement.select_list[0].expr
+            else {
+                panic!("カラム参照ではない: {source}");
+            };
+            assert_eq!(column.value, name, "カラム名: {source}");
+        }
+
+        // 不正な時刻文字列は構文エラーになる
+        for source in [
+            "SELECT TIMESTAMP '2024-02-30' FROM t",
+            "SELECT TIMESTAMP '2024-01-01 23:59:60' FROM t",
+            "SELECT TIMESTAMPTZ '2024-01-01 12:00:00 Europe/Berlin' FROM t",
+        ] {
+            assert_eq!(
+                error_kind(source),
+                ParseErrorKind::Syntax,
+                "不正な時間リテラルを拒否する: {source}"
+            );
+        }
+
+        // CAST の変換先に TIMESTAMP と TIMESTAMPTZ を追加する
+        for (source, expected) in [
+            ("SELECT CAST(a AS TIMESTAMP) FROM t", Type::Timestamp),
+            ("SELECT CAST(a AS TIMESTAMPTZ) FROM t", Type::Timestamptz),
+            (
+                "SELECT CAST(a AS TIMESTAMP WITH TIME ZONE) FROM t",
+                Type::Timestamptz,
+            ),
+            (
+                "SELECT CAST(a AS TIMESTAMP WITHOUT TIME ZONE) FROM t",
+                Type::Timestamp,
+            ),
+            (
+                "SELECT TRY_CAST(a AS TIMESTAMPTZ) FROM t",
+                Type::Timestamptz,
+            ),
+        ] {
+            let statement = select(source);
+            let SelectExpr::Expr(Expr::Cast { data_type, .. }) = &statement.select_list[0].expr
+            else {
+                panic!("CAST ではない: {source}");
+            };
+            assert_eq!(*data_type, expected, "CAST の変換先: {source}");
+        }
+    }
+
+    #[test]
+    fn parses_date_and_time_literals_and_casts() {
+        // DATE リテラルは 1970-01-01 からの日数になる。時刻が付いていても日付だけを使う。
+        for (source, expected) in [
+            ("SELECT DATE '2024-05-19' FROM t", 19_862),
+            ("SELECT DATE '2024-05-19 24:00:00' FROM t", 19_862),
+            ("SELECT DATE '0001-01-01 (BC)' FROM t", -719_528),
+        ] {
+            let statement = select(source);
+            let SelectExpr::Expr(Expr::Literal {
+                literal: Literal::Date(actual),
+                ..
+            }) = &statement.select_list[0].expr
+            else {
+                panic!("DATE リテラルではない: {source}");
+            };
+            assert_eq!(*actual, expected, "DATE の値: {source}");
+        }
+
+        // TIME リテラルは真夜中からのマイクロ秒になる
+        for (source, expected) in [
+            ("SELECT TIME '12:34:56.789123' FROM t", 45_296_789_123),
+            ("SELECT TIME '12:34' FROM t", 45_240_000_000),
+            ("SELECT TIME '24:00:00' FROM t", 86_400_000_000),
+        ] {
+            let statement = select(source);
+            let SelectExpr::Expr(Expr::Literal {
+                literal: Literal::Time(actual),
+                ..
+            }) = &statement.select_list[0].expr
+            else {
+                panic!("TIME リテラルではない: {source}");
+            };
+            assert_eq!(*actual, expected, "TIME の値: {source}");
+        }
+
+        // 直後が文字列でない DATE と TIME はカラム参照として扱う
+        for (source, name) in [
+            ("SELECT date FROM t", "date"),
+            ("SELECT time FROM t", "time"),
+        ] {
+            let statement = select(source);
+            let SelectExpr::Expr(Expr::Column { name: column, .. }) =
+                &statement.select_list[0].expr
+            else {
+                panic!("カラム参照ではない: {source}");
+            };
+            assert_eq!(column.value, name, "カラム名: {source}");
+        }
+
+        // 不正な DATE と TIME リテラルは構文エラーになる
+        for source in [
+            "SELECT DATE '2024-02-30' FROM t",
+            "SELECT DATE '2024-05-19 25:00:00' FROM t",
+            "SELECT TIME '24:00:00.000001' FROM t",
+            "SELECT TIME '23:59:60' FROM t",
+        ] {
+            assert_eq!(
+                error_kind(source),
+                ParseErrorKind::Syntax,
+                "不正な DATE と TIME リテラル: {source}"
+            );
+        }
+
+        // CAST の変換先に DATE と TIME を追加する
+        for (source, expected) in [
+            ("SELECT CAST(a AS DATE) FROM t", Type::Date),
+            ("SELECT CAST(a AS TIME) FROM t", Type::Time),
+            ("SELECT TRY_CAST(a AS DATE) FROM t", Type::Date),
+            ("SELECT TRY_CAST(a AS TIME) FROM t", Type::Time),
+        ] {
+            let statement = select(source);
+            let SelectExpr::Expr(Expr::Cast { data_type, .. }) = &statement.select_list[0].expr
+            else {
+                panic!("CAST ではない: {source}");
+            };
+            assert_eq!(*data_type, expected, "CAST の変換先: {source}");
+        }
+    }
+
+    #[test]
+    fn parses_extract_and_date_part() {
+        // EXTRACT(part FROM ts) は part を文字列リテラルにした date_part へ展開する
+        for (source, expected_part) in [
+            ("SELECT EXTRACT(year FROM a) FROM t", "year"),
+            ("SELECT EXTRACT('epoch' FROM a) FROM t", "epoch"),
+            ("SELECT date_part('month', a) FROM t", "month"),
+            ("SELECT datepart('day', a) FROM t", "day"),
+        ] {
+            let statement = select(source);
+            let SelectExpr::Expr(Expr::Function {
+                function,
+                arguments,
+                ..
+            }) = &statement.select_list[0].expr
+            else {
+                panic!("関数呼び出しではない: {source}");
+            };
+            assert_eq!(*function, ScalarFunction::DatePart, "date_part: {source}");
+            assert_eq!(arguments.len(), 2, "引数の数: {source}");
+            let Expr::Literal {
+                literal: Literal::String(part),
+                ..
+            } = &arguments[0]
+            else {
+                panic!("part が文字列リテラルではない: {source}");
+            };
+            assert_eq!(part, expected_part, "part: {source}");
+        }
+
+        // FROM のない EXTRACT は構文エラーになる
+        for source in [
+            "SELECT EXTRACT(year, a) FROM t",
+            "SELECT EXTRACT(year FROM) FROM t",
+        ] {
+            assert_eq!(
+                error_kind(source),
+                ParseErrorKind::Syntax,
+                "EXTRACT の構文エラー: {source}"
+            );
+        }
+    }
+
+    #[test]
     fn rejects_invalid_cast_case_and_like() {
         // Ake の型にない CAST の変換先と ESCAPE を拒否する
         for source in [
@@ -3304,6 +4485,8 @@ mod tests {
             "SELECT TRY_CAST(a AS TINYINT) FROM t",
             "SELECT CAST(a AS DECIMAL(10, 2)) FROM t",
             "SELECT CAST(a AS VARCHAR(10)) FROM t",
+            "SELECT CAST(a AS TIMESTAMP(3)) FROM t",
+            "SELECT CAST(a AS TIMESTAMP WITH TIME ZONE(3)) FROM t",
             "SELECT a FROM t WHERE a LIKE 'x' ESCAPE '\\'",
         ] {
             assert_eq!(

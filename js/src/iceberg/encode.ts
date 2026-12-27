@@ -15,7 +15,7 @@ import { UNSUPPORTED_VERSION_PREFIX, UnsupportedFormatError } from "./errors.ts"
 /** 登録とスキーマ照合に使う、JSON テーブルにも対応したカラム定義 */
 export interface IcebergFieldDefinition {
   readonly name: string;
-  readonly type: ValueType | "timestamp" | "variant";
+  readonly type: ValueType | "variant";
   readonly nullable: boolean;
   /** 登録時のスキーマ照合では ID がまだないことがある */
   readonly id?: number;

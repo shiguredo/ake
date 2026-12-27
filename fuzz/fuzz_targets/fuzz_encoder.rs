@@ -29,6 +29,8 @@ enum FuzzValues {
     /// Variant のメタデータと値の組。エンコーダーは中身を解釈しないため、任意のバイト列を渡す
     Variant(Vec<(Vec<u8>, Vec<u8>)>),
     Timestamp(Vec<i64>),
+    Date(Vec<i32>),
+    Time(Vec<i64>),
 }
 
 /// fuzz 入力のカラム 1 つ分のデータ。
@@ -61,7 +63,7 @@ struct FuzzInput {
 
 /// 番号からデータ型を選ぶ。
 fn data_type(code: u8) -> DataType {
-    match code % 8 {
+    match code % 10 {
         0 => DataType::Boolean,
         1 => DataType::Int32,
         2 => DataType::Int64,
@@ -70,6 +72,8 @@ fn data_type(code: u8) -> DataType {
         5 => DataType::Binary,
         6 => DataType::String,
         7 => DataType::Variant,
+        8 => DataType::Date,
+        9 => DataType::Time,
         _ => DataType::Timestamp,
     }
 }
@@ -98,6 +102,8 @@ fn column(input: FuzzColumn) -> Option<Column> {
         FuzzValues::Binary(values) => Column::binary(values),
         FuzzValues::String(values) => Column::string(values),
         FuzzValues::Timestamp(values) => Column::timestamp(values),
+        FuzzValues::Date(values) => Column::date(values),
+        FuzzValues::Time(values) => Column::time(values),
         FuzzValues::Variant(values) => Column::variant(
             values
                 .into_iter()

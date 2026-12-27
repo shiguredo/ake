@@ -7,6 +7,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use crate::aggregate::AggregateFunction;
+use crate::function::ScalarFunction;
 use crate::literal::Literal;
 use crate::operator::{BinaryOp, UnaryOp};
 use crate::span::Span;
@@ -24,6 +25,8 @@ pub enum Statement {
 pub struct SelectStatement {
     /// DISTINCT を指定したかどうか。
     pub distinct: bool,
+    /// DISTINCT ON の式。空でなければ DISTINCT ON である。
+    pub distinct_on: Vec<Expr>,
     /// 選択リスト。
     pub select_list: Vec<SelectItem>,
     /// FROM のテーブル。
@@ -38,10 +41,16 @@ pub struct SelectStatement {
     pub where_clause: Option<Expr>,
     /// GROUP BY の式。
     pub group_by: Vec<Expr>,
+    /// GROUP BY ALL を指定したかどうか。
+    pub group_by_all: bool,
     /// HAVING の条件。
     pub having: Option<Expr>,
+    /// QUALIFY の条件。
+    pub qualify: Option<Expr>,
     /// ORDER BY の並び。
     pub order_by: Vec<OrderByExpr>,
+    /// ORDER BY ALL の指定。指定時は `order_by` が空になる。
+    pub order_by_all: Option<OrderByAll>,
     /// LIMIT の式。
     pub limit: Option<Expr>,
     /// OFFSET の式。
@@ -221,6 +230,22 @@ pub enum TableFactor {
         /// 参照の範囲。
         span: Span,
     },
+    /// UNPIVOT の対象。
+    ///
+    /// 簡易 UNPIVOT 文を SELECT に変換するときに使う。出力は ON に指定しない
+    /// カラム、NAME カラム、VALUE カラムの順になる。
+    Unpivot {
+        /// 展開する元のテーブル参照。
+        source: Box<TableFactor>,
+        /// 展開するカラムの名前。
+        on: Vec<Ident>,
+        /// NAME カラムの名前。
+        name_column: Ident,
+        /// VALUE カラムの名前。
+        value_column: Ident,
+        /// 参照の範囲。
+        span: Span,
+    },
 }
 
 impl TableFactor {
@@ -229,6 +254,7 @@ impl TableFactor {
         match self {
             Self::Table(table) => table.alias.as_ref(),
             Self::Subquery { alias, .. } => alias.as_ref(),
+            Self::Unpivot { .. } => None,
         }
     }
 
@@ -237,6 +263,7 @@ impl TableFactor {
         match self {
             Self::Table(table) => table.span,
             Self::Subquery { span, .. } => *span,
+            Self::Unpivot { span, .. } => *span,
         }
     }
 }
@@ -317,6 +344,19 @@ pub struct OrderByExpr {
     pub span: Span,
 }
 
+/// ORDER BY ALL の指定。
+///
+/// ALL は出力カラムを左から右へすべて並び替える。式としての並びは持たない。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OrderByAll {
+    /// 降順かどうか。
+    pub descending: bool,
+    /// NULL を先にするかどうか。省略時は NULL を後ろにする。
+    pub nulls_first: Option<bool>,
+    /// 指定の範囲。
+    pub span: Span,
+}
+
 /// 式。
 #[derive(Debug, Clone, PartialEq)]
 pub enum Expr {
@@ -333,6 +373,13 @@ pub enum Expr {
     Literal {
         /// リテラル。
         literal: Literal,
+        /// 式の範囲。
+        span: Span,
+    },
+    /// 現在時刻を返す式。
+    CurrentTime {
+        /// 現在時刻の種類。
+        kind: CurrentTimeKind,
         /// 式の範囲。
         span: Span,
     },
@@ -480,6 +527,15 @@ pub enum Expr {
         /// 式の範囲。
         span: Span,
     },
+    /// スカラー関数の呼び出し。
+    Function {
+        /// 関数。
+        function: ScalarFunction,
+        /// 引数。
+        arguments: Vec<Expr>,
+        /// 式の範囲。
+        span: Span,
+    },
     /// パターン一致。
     Like {
         /// 判定する式。
@@ -501,6 +557,7 @@ impl Expr {
         match self {
             Self::Column { span, .. }
             | Self::Literal { span, .. }
+            | Self::CurrentTime { span, .. }
             | Self::Unary { span, .. }
             | Self::Binary { span, .. }
             | Self::IsNull { span, .. }
@@ -515,7 +572,112 @@ impl Expr {
             | Self::Cast { span, .. }
             | Self::Case { span, .. }
             | Self::Coalesce { span, .. }
+            | Self::Function { span, .. }
             | Self::Like { span, .. } => *span,
+        }
+    }
+}
+
+/// 現在時刻を返す式の種類。
+///
+/// 同じ時刻でも、DuckDB は関数名や裸の識別子によって異なる型を返す。関数の
+/// 出力カラム名を DuckDB に合わせるため、別名ごとに種類を分けている。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CurrentTimeKind {
+    /// 裸の `current_timestamp`。
+    Timestamp,
+    /// `now()`。
+    Now,
+    /// `transaction_timestamp()`。
+    TransactionTimestamp,
+    /// `get_current_timestamp()`。
+    GetCurrentTimestamp,
+    /// 裸の `current_date`。
+    Date,
+    /// `current_date()`。
+    CurrentDate,
+    /// `today()`。
+    Today,
+    /// 裸の `localtimestamp`。
+    LocalTimestamp,
+    /// `current_localtimestamp()`。
+    CurrentLocalTimestamp,
+    /// 裸の `localtime`。
+    LocalTime,
+    /// `current_localtime()`。
+    CurrentLocalTime,
+}
+
+impl CurrentTimeKind {
+    /// 関数名から現在時刻の種類を返す。
+    ///
+    /// 大文字小文字を無視する。カッコを伴う関数だけを対象にし、裸の識別子は
+    /// [`CurrentTimeKind::from_bare_name`] で解決する。
+    pub fn from_function_name(name: &str) -> Option<Self> {
+        if name.eq_ignore_ascii_case("now") {
+            Some(Self::Now)
+        } else if name.eq_ignore_ascii_case("transaction_timestamp") {
+            Some(Self::TransactionTimestamp)
+        } else if name.eq_ignore_ascii_case("get_current_timestamp") {
+            Some(Self::GetCurrentTimestamp)
+        } else if name.eq_ignore_ascii_case("current_date") {
+            Some(Self::CurrentDate)
+        } else if name.eq_ignore_ascii_case("today") {
+            Some(Self::Today)
+        } else if name.eq_ignore_ascii_case("current_localtimestamp") {
+            Some(Self::CurrentLocalTimestamp)
+        } else if name.eq_ignore_ascii_case("current_localtime") {
+            Some(Self::CurrentLocalTime)
+        } else {
+            None
+        }
+    }
+
+    /// 裸の識別子から現在時刻の種類を返す。
+    ///
+    /// テーブルのカラム名と一致する場合は、カラム参照が優先される。この解決は
+    /// binder が行う。
+    pub fn from_bare_name(name: &str) -> Option<Self> {
+        if name.eq_ignore_ascii_case("current_timestamp") {
+            Some(Self::Timestamp)
+        } else if name.eq_ignore_ascii_case("current_date") {
+            Some(Self::Date)
+        } else if name.eq_ignore_ascii_case("localtimestamp") {
+            Some(Self::LocalTimestamp)
+        } else if name.eq_ignore_ascii_case("localtime") {
+            Some(Self::LocalTime)
+        } else {
+            None
+        }
+    }
+
+    /// 式の表示に使う名前を返す。関数の場合はカッコを付けずに返す。
+    pub fn expression_name(self) -> &'static str {
+        match self {
+            Self::Timestamp => "current_timestamp",
+            Self::Now => "now",
+            Self::TransactionTimestamp => "transaction_timestamp",
+            Self::GetCurrentTimestamp => "get_current_timestamp",
+            Self::Date => "current_date",
+            Self::CurrentDate => "current_date",
+            Self::Today => "today",
+            Self::LocalTimestamp => "localtimestamp",
+            Self::CurrentLocalTimestamp => "current_localtimestamp",
+            Self::LocalTime => "localtime",
+            Self::CurrentLocalTime => "current_localtime",
+        }
+    }
+
+    /// この式が返す型を返す。
+    pub fn data_type(self) -> Type {
+        match self {
+            Self::Timestamp
+            | Self::Now
+            | Self::TransactionTimestamp
+            | Self::GetCurrentTimestamp => Type::Timestamptz,
+            Self::Date | Self::CurrentDate | Self::Today => Type::Date,
+            Self::LocalTimestamp | Self::CurrentLocalTimestamp => Type::Timestamp,
+            Self::LocalTime | Self::CurrentLocalTime => Type::Time,
         }
     }
 }
@@ -525,8 +687,8 @@ impl Expr {
 pub enum AggregateArgument {
     /// `*`。
     Star,
-    /// 式。
-    Expr(Box<Expr>),
+    /// 式の一覧。
+    Exprs(Vec<Expr>),
 }
 
 #[cfg(test)]

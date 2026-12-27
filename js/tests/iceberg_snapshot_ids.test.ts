@@ -50,6 +50,23 @@ const EMPTY_SNAPSHOT = {
   files: [],
 } as const;
 
+/** metadata の最初のスキーマから、フィールド名と型の組を取り出す。 */
+function schemaFieldTypesOf(
+  snapshot: EncodedIcebergSnapshot,
+): readonly (readonly [unknown, unknown])[] {
+  const metadata = readMetadata(snapshot.metadataBytes);
+  const schemas: unknown = metadata["schemas"];
+  assert.ok(Array.isArray(schemas), "schemas は配列である");
+  const schema: unknown = at(schemas, 0);
+  assert.ok(typeof schema === "object" && schema !== null, "schema はオブジェクトである");
+  const fields: unknown = Reflect.get(schema, "fields");
+  assert.ok(Array.isArray(fields), "fields は配列である");
+  return fields.map((field: unknown): readonly [unknown, unknown] => {
+    assert.ok(typeof field === "object" && field !== null, "field はオブジェクトである");
+    return [Reflect.get(field, "name") as unknown, Reflect.get(field, "type") as unknown];
+  });
+}
+
 test("Wasm は metadata のプロパティ名と値の JSON エスケープを二重にしない", async () => {
   await initialize();
   const key = 'key"\\\n';
@@ -57,6 +74,24 @@ test("Wasm は metadata のプロパティ名と値の JSON エスケープを�
   const snapshot = await encodeIcebergSnapshot({ ...EMPTY_SNAPSHOT, properties: { [key]: value } });
   const properties = stringRecordOf(readMetadata(snapshot.metadataBytes), "properties");
   assert.equal(properties[key], value);
+});
+
+test("date と time のフィールドを Iceberg のスキーマに書き出せる", async () => {
+  await initialize();
+  const snapshot = await encodeIcebergSnapshot({
+    ...EMPTY_SNAPSHOT,
+    fields: [
+      { name: "day", type: "date", nullable: false, id: 1 },
+      { name: "clock", type: "time", nullable: true, id: 2 },
+    ],
+    partitionColumnId: 3,
+  });
+  const types = schemaFieldTypesOf(snapshot);
+  assert.deepEqual(types, [
+    ["day", "date"],
+    ["clock", "time"],
+    ["_ake_partition_start", "timestamptz"],
+  ]);
 });
 
 /** 新形式の ID だけを取り除けば旧ローカル形式になる。別の ID を渡すと不整合を再現できる。 */

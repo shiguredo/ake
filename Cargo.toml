@@ -33,6 +33,9 @@ hashbrown = { version = "0.17", default-features = false, features = ["default-h
 # JSON を Variant の値へ変換するためのパーサー
 # no_std で使うため default-features を無効にする
 nojson = { version = "0.3", default-features = false }
+# 正規表現関数に使う (no_std と alloc で動く)
+# Unicode の大文字小文字と文字クラスを使うため、必要な機能だけを有効にする
+regex = { version = "1.13", default-features = false, features = ["unicode-case", "unicode-gencat", "unicode-perl", "unicode-script"] }
 # JavaScript との境界のコードと TypeScript の型定義の生成
 wasm-bindgen = "0.2"
 

@@ -236,6 +236,24 @@ impl ParquetFile {
         }
     }
 
+    /// DATE のカラムの値を、1970-01-01 からの日数として取り出す。
+    #[wasm_bindgen(js_name = takeColumnDate)]
+    pub fn take_column_date(&mut self, index: usize) -> Result<Vec<i32>, JsError> {
+        match self.take_column(index)?.values {
+            Values::Date(values) => Ok(values),
+            other => Err(unexpected_type(other.data_type(), "date")),
+        }
+    }
+
+    /// TIME のカラムの値を、真夜中からのマイクロ秒として取り出す。
+    #[wasm_bindgen(js_name = takeColumnTime)]
+    pub fn take_column_time(&mut self, index: usize) -> Result<Vec<i64>, JsError> {
+        match self.take_column(index)?.values {
+            Values::Time(values) => Ok(values),
+            other => Err(unexpected_type(other.data_type(), "time")),
+        }
+    }
+
     /// BINARY のカラムの値を、すべての値を連結したバイト列として取り出す。
     ///
     /// 値ごとの長さは [`ParquetFile::take_column_binary_lengths`] で取り出す。
@@ -453,6 +471,8 @@ fn data_type_name(data_type: DataType) -> &'static str {
         DataType::Binary => "binary",
         DataType::String => "string",
         DataType::Timestamp => "timestamp",
+        DataType::Date => "date",
+        DataType::Time => "time",
         DataType::Variant => "variant",
     }
 }

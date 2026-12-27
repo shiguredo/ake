@@ -164,6 +164,8 @@ export const ICEBERG_VALUE_TYPES: ReadonlyMap<string, ResolvedIcebergField["type
   ["binary", "binary"],
   ["string", "string"],
   ["timestamptz", "timestamp"],
+  ["date", "date"],
+  ["time", "time"],
   ["variant", "variant"],
 ]);
 
@@ -562,16 +564,18 @@ export function fieldIdsOfMetadata(metadataBytes: Uint8Array): TableFieldIds | u
   };
 }
 
-/** JSON 固有の型を含むスキーマをスカラーテーブルとして扱わない */
+/**
+ * ユーザーのカラム定義を返す
+ *
+ * JSON 固有の型を含むスキーマをスカラーテーブルとして扱わない。Iceberg の timestamp は
+ * UTC の instant であり、JS の timestamp として扱えるため拒否しない。
+ */
 export function userFieldsOfMetadata(
   metadataBytes: Uint8Array,
 ): readonly ResolvedFieldDefinition[] | undefined {
   const fields = resolvedSchemaOfMetadata(metadataBytes)?.fields;
   return fields !== undefined &&
-    fields.every(
-      (field): field is ResolvedFieldDefinition =>
-        field.type !== "timestamp" && field.type !== "variant",
-    )
+    fields.every((field): field is ResolvedFieldDefinition => field.type !== "variant")
     ? fields
     : undefined;
 }

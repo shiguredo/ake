@@ -4,6 +4,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use crate::decimal::Decimal;
+use crate::interval::Interval;
 use crate::types::Type;
 
 /// SQL の値。
@@ -29,6 +30,16 @@ pub enum Value {
     Varchar(String),
     /// バイト列。
     Binary(Vec<u8>),
+    /// タイムゾーンを持たない日時。1970-01-01 00:00:00 からのマイクロ秒。
+    Timestamp(i64),
+    /// タイムゾーン付きの日時。UTC の 1970-01-01 00:00:00 からのマイクロ秒。
+    Timestamptz(i64),
+    /// 日付。1970-01-01 からの日数。
+    Date(i32),
+    /// 時刻。真夜中からのマイクロ秒。
+    Time(i64),
+    /// 時間間隔。暦月、暦日、マイクロ秒を別々に持つ。
+    Interval(Interval),
 }
 
 impl Value {
@@ -48,6 +59,11 @@ impl Value {
             },
             Self::Varchar(_) => Type::Varchar,
             Self::Binary(_) => Type::Binary,
+            Self::Timestamp(_) => Type::Timestamp,
+            Self::Timestamptz(_) => Type::Timestamptz,
+            Self::Date(_) => Type::Date,
+            Self::Time(_) => Type::Time,
+            Self::Interval(_) => Type::Interval,
         }
     }
 
@@ -118,6 +134,23 @@ mod tests {
             Value::Binary(Vec::from([1u8, 2])).data_type(),
             Type::Binary,
             "バイト列の型は BINARY"
+        );
+        assert_eq!(
+            Value::Timestamp(1).data_type(),
+            Type::Timestamp,
+            "Timestamp の型は TIMESTAMP"
+        );
+        assert_eq!(
+            Value::Timestamptz(1).data_type(),
+            Type::Timestamptz,
+            "Timestamptz の型は TIMESTAMP WITH TIME ZONE"
+        );
+        assert_eq!(Value::Date(1).data_type(), Type::Date, "Date の型は DATE");
+        assert_eq!(Value::Time(1).data_type(), Type::Time, "Time の型は TIME");
+        assert_eq!(
+            Value::Interval(crate::interval::Interval::new(1, 2, 3)).data_type(),
+            Type::Interval,
+            "Interval の型は INTERVAL"
         );
     }
 

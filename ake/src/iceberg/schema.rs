@@ -977,6 +977,8 @@ fn iceberg_type_name(data_type: DataType) -> &'static str {
         DataType::Binary => "binary",
         DataType::String => "string",
         DataType::Timestamp => "timestamptz",
+        DataType::Date => "date",
+        DataType::Time => "time",
         DataType::Variant => "variant",
     }
 }
@@ -992,6 +994,8 @@ fn parquet_data_type(name: &str) -> Option<DataType> {
         "binary" => Some(DataType::Binary),
         "string" => Some(DataType::String),
         "timestamptz" => Some(DataType::Timestamp),
+        "date" => Some(DataType::Date),
+        "time" => Some(DataType::Time),
         "variant" => Some(DataType::Variant),
         _ => None,
     }
@@ -1702,6 +1706,45 @@ mod tests {
         assert_ne!(
             fields.fields().last().map(Field::name),
             Some(PARTITION_COLUMN_NAME)
+        );
+    }
+
+    /// 日付と時刻のカラムも、Iceberg の型名として往復する。
+    #[test]
+    fn parse_fields_round_trips_date_and_time_columns() {
+        let fields = vec![
+            Field::new("day", DataType::Date),
+            Field::nullable("clock", DataType::Time),
+        ];
+        let schema = schema_json(&fields);
+        assert!(
+            schema.contains(r#""name":"day","required":true,"type":"date""#),
+            "日付が date として書かれていない: {schema}"
+        );
+        assert!(
+            schema.contains(r#""name":"clock","required":false,"type":"time""#),
+            "時刻が time として書かれていない: {schema}"
+        );
+        let json = RawJson::parse(&schema).expect("テストの JSON は正しい");
+        let parsed = parse_fields(
+            json.value()
+                .to_member("fields")
+                .expect("fields がある")
+                .required()
+                .expect("fields は必須である"),
+        )
+        .expect("日付と時刻を読み直せる");
+        assert_eq!(parsed, test_schema(&fields));
+        // 日付と時刻は、同じ物理型の整数とは別の schema ID になる
+        assert_ne!(
+            schema_id(&[Field::new("day", DataType::Date)]),
+            schema_id(&[Field::new("day", DataType::Int32)]),
+            "日付と INT32 の schema ID が同じ"
+        );
+        assert_ne!(
+            schema_id(&[Field::new("clock", DataType::Time)]),
+            schema_id(&[Field::new("clock", DataType::Int64)]),
+            "時刻と INT64 の schema ID が同じ"
         );
     }
 

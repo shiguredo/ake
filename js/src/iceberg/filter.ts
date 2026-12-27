@@ -57,11 +57,26 @@ function valueMatchesType(type: ValueType, value: unknown): value is FilterScala
         value <= INT32_MAX
       );
     }
+    case "date": {
+      // date は 1970-01-01 からの日数を表す i32 と同じ範囲の整数を受け付ける
+      return (
+        typeof value === "number" &&
+        Number.isInteger(value) &&
+        value >= INT32_MIN &&
+        value <= INT32_MAX
+      );
+    }
     case "float32":
     case "float64": {
       return typeof value === "number";
     }
-    case "int64": {
+    case "int64":
+    case "timestamp": {
+      // timestamp は UTC のマイクロ秒を表す int64 と同じ範囲の bigint を受け付ける
+      return typeof value === "bigint" && BigInt.asIntN(64, value) === value;
+    }
+    case "time": {
+      // time は真夜中からのマイクロ秒を表す int64 と同じ範囲の bigint を受け付ける
       return typeof value === "bigint" && BigInt.asIntN(64, value) === value;
     }
     case "string": {
@@ -355,7 +370,16 @@ function decodeBound(type: ValueType, bytes: Uint8Array): FilterScalar | undefin
     case "int32": {
       return bytes.byteLength >= 4 ? view.getInt32(0, true) : undefined;
     }
-    case "int64": {
+    case "date": {
+      return bytes.byteLength >= 4 ? view.getInt32(0, true) : undefined;
+    }
+    case "int64":
+    case "timestamp": {
+      // timestamp の統計境界も 8 バイトのリトルエンディアンのマイクロ秒である
+      return bytes.byteLength >= 8 ? view.getBigInt64(0, true) : undefined;
+    }
+    case "time": {
+      // time の統計境界も 8 バイトのリトルエンディアンのマイクロ秒である
       return bytes.byteLength >= 8 ? view.getBigInt64(0, true) : undefined;
     }
     case "float32": {

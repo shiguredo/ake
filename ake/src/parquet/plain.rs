@@ -52,8 +52,10 @@ pub(crate) fn encoded_len(column: &Column) -> usize {
     match column.values() {
         // 1 値 1 bit で詰めるため、8 値ごとに 1 バイトへ切り上げる
         Values::Boolean(_) => valid_rows.div_ceil(8),
-        Values::Int32(_) | Values::Float32(_) => valid_rows * 4,
-        Values::Int64(_) | Values::Float64(_) | Values::Timestamp(_) => valid_rows * 8,
+        Values::Int32(_) | Values::Float32(_) | Values::Date(_) => valid_rows * 4,
+        Values::Int64(_) | Values::Float64(_) | Values::Timestamp(_) | Values::Time(_) => {
+            valid_rows * 8
+        }
         Values::Binary(values) => {
             let mut total = 0;
             for_each_valid(values, validity, |value| {
@@ -105,13 +107,13 @@ pub(crate) fn encode(column: &Column, out: &mut Vec<u8>) {
                 out.push(byte);
             }
         }
-        Values::Int32(values) => {
+        Values::Int32(values) | Values::Date(values) => {
             for_each_valid(values, validity, |value| {
                 out.extend_from_slice(&value.to_le_bytes());
             });
         }
         // 時刻は、マイクロ秒の 64 bit 整数としてそのまま書く
-        Values::Int64(values) | Values::Timestamp(values) => {
+        Values::Int64(values) | Values::Timestamp(values) | Values::Time(values) => {
             for_each_valid(values, validity, |value| {
                 out.extend_from_slice(&value.to_le_bytes());
             });
@@ -243,7 +245,7 @@ pub(crate) fn decode(
             }
             position = bit.div_ceil(8);
         }
-        Values::Int32(out) => {
+        Values::Int32(out) | Values::Date(out) => {
             for row in 0..num_values {
                 out.push(if is_valid(row) {
                     i32::from_le_bytes(take_array(bytes, &mut position)?)
@@ -252,7 +254,7 @@ pub(crate) fn decode(
                 });
             }
         }
-        Values::Int64(out) | Values::Timestamp(out) => {
+        Values::Int64(out) | Values::Timestamp(out) | Values::Time(out) => {
             for row in 0..num_values {
                 out.push(if is_valid(row) {
                     i64::from_le_bytes(take_array(bytes, &mut position)?)

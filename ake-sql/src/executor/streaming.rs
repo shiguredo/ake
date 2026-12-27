@@ -172,9 +172,9 @@ impl StreamingQuery {
                 };
                 updated
             }
-            Stage::Distinct { mut seen } => {
-                let kept = dedup_batch(batch, &mut seen);
-                self.stages[index] = Stage::Distinct { seen };
+            Stage::Distinct { keys, mut seen } => {
+                let kept = dedup_batch(batch, keys.as_deref(), &mut seen);
+                self.stages[index] = Stage::Distinct { keys, seen };
                 let kept = kept?;
                 self.push_stage(index + 1, kept)
             }
@@ -288,8 +288,11 @@ enum Stage {
         initial_states: Vec<AggregateState>,
         groups: HashMap<ValueKey, Vec<AggregateState>>,
     },
-    /// 重複の除去。
-    Distinct { seen: HashSet<ValueKey> },
+    /// 重複の除去。`keys` が `Some` の場合は指定した位置だけで判定する。
+    Distinct {
+        keys: Option<Vec<usize>>,
+        seen: HashSet<ValueKey>,
+    },
     /// 並び替え。入力を溜める。
     Sort {
         keys: Vec<SortKey>,
@@ -327,7 +330,7 @@ fn is_streamable_chain(plan: &LogicalPlan) -> bool {
         | LogicalPlan::Having { input, .. }
         | LogicalPlan::Project { input, .. }
         | LogicalPlan::Aggregate { input, .. }
-        | LogicalPlan::Distinct { input }
+        | LogicalPlan::Distinct { input, .. }
         | LogicalPlan::Sort { input, .. }
         | LogicalPlan::Limit { input, .. }
         | LogicalPlan::Window { input, .. }
@@ -381,9 +384,10 @@ fn build_streaming_stages(
             });
             Ok(scan)
         }
-        LogicalPlan::Distinct { input } => {
+        LogicalPlan::Distinct { input, keys } => {
             let scan = build_streaming_stages(input, stages)?;
             stages.push(Stage::Distinct {
+                keys: keys.clone(),
                 seen: HashSet::new(),
             });
             Ok(scan)

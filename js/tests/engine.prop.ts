@@ -222,6 +222,12 @@ async function readSegment(
     },
     // 論理型のないバイト列を、文字列として解釈させない
     utf8: false,
+    // timestamp はマイクロ秒の bigint のまま受け取り、桁を落とさずに突き合わせる
+    parsers: {
+      timestampFromMicroseconds: (micros) => micros,
+      // date は日数の number のまま受け取り、生成した値と突き合わせる
+      dateFromDays: (days) => days,
+    },
   });
   return rows.map((row) => fields.map((field) => readCellOf(field, row[field.name])));
 }

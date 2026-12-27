@@ -110,6 +110,9 @@ fn collect_table_factor_names(
         TableFactor::Subquery { select, .. } => {
             collect_select_table_names(select, cte_names, names, seen);
         }
+        TableFactor::Unpivot { source, .. } => {
+            collect_table_factor_names(source, cte_names, names, seen);
+        }
     }
 }
 
@@ -128,7 +131,7 @@ fn collect_expr_table_names(
             collect_expr_table_names(expr, cte_names, names, seen);
             collect_select_table_names(select, cte_names, names, seen);
         }
-        Expr::Column { .. } | Expr::Literal { .. } => {}
+        Expr::Column { .. } | Expr::Literal { .. } | Expr::CurrentTime { .. } => {}
         Expr::Unary { expr, .. } | Expr::Parenthesized { expr, .. } => {
             collect_expr_table_names(expr, cte_names, names, seen);
         }
@@ -151,8 +154,10 @@ fn collect_expr_table_names(
             collect_expr_table_names(high, cte_names, names, seen);
         }
         Expr::Aggregate { argument, .. } => {
-            if let AggregateArgument::Expr(expr) = argument {
-                collect_expr_table_names(expr, cte_names, names, seen);
+            if let AggregateArgument::Exprs(exprs) = argument {
+                for expr in exprs {
+                    collect_expr_table_names(expr, cte_names, names, seen);
+                }
             }
         }
         Expr::Window {
@@ -196,6 +201,11 @@ fn collect_expr_table_names(
                 collect_expr_table_names(argument, cte_names, names, seen);
             }
         }
+        Expr::Function { arguments, .. } => {
+            for argument in arguments {
+                collect_expr_table_names(argument, cte_names, names, seen);
+            }
+        }
         Expr::Like { expr, pattern, .. } => {
             collect_expr_table_names(expr, cte_names, names, seen);
             collect_expr_table_names(pattern, cte_names, names, seen);
@@ -229,6 +239,12 @@ fn collect_select_table_names(
         collect_expr_table_names(expr, cte_names, names, seen);
     }
     if let Some(expr) = &select.having {
+        collect_expr_table_names(expr, cte_names, names, seen);
+    }
+    for expr in &select.distinct_on {
+        collect_expr_table_names(expr, cte_names, names, seen);
+    }
+    if let Some(expr) = &select.qualify {
         collect_expr_table_names(expr, cte_names, names, seen);
     }
     for order in &select.order_by {
@@ -281,14 +297,18 @@ pub fn query_has_join(sql: &str) -> Result<bool, JsError> {
 
 /// テーブル参照がサブクエリかどうかを返す。
 fn table_factor_contains_subquery(factor: &TableFactor) -> bool {
-    matches!(factor, TableFactor::Subquery { .. })
+    match factor {
+        TableFactor::Subquery { .. } => true,
+        TableFactor::Table(_) => false,
+        TableFactor::Unpivot { source, .. } => table_factor_contains_subquery(source),
+    }
 }
 
 /// 式がサブクエリを含むかどうかを返す。
 fn expr_contains_subquery(expr: &Expr) -> bool {
     match expr {
         Expr::Subquery { .. } | Expr::InSubquery { .. } | Expr::Exists { .. } => true,
-        Expr::Column { .. } | Expr::Literal { .. } => false,
+        Expr::Column { .. } | Expr::Literal { .. } | Expr::CurrentTime { .. } => false,
         Expr::Unary { expr, .. } | Expr::Parenthesized { expr, .. } => expr_contains_subquery(expr),
         Expr::Binary { left, right, .. } => {
             expr_contains_subquery(left) || expr_contains_subquery(right)
@@ -305,7 +325,7 @@ fn expr_contains_subquery(expr: &Expr) -> bool {
                 || expr_contains_subquery(high)
         }
         Expr::Aggregate { argument, .. } => match argument {
-            AggregateArgument::Expr(expr) => expr_contains_subquery(expr),
+            AggregateArgument::Exprs(exprs) => exprs.iter().any(expr_contains_subquery),
             AggregateArgument::Star => false,
         },
         Expr::Window {
@@ -334,6 +354,7 @@ fn expr_contains_subquery(expr: &Expr) -> bool {
                 || else_expr.as_deref().is_some_and(expr_contains_subquery)
         }
         Expr::Coalesce { arguments, .. } => arguments.iter().any(expr_contains_subquery),
+        Expr::Function { arguments, .. } => arguments.iter().any(expr_contains_subquery),
         Expr::Like { expr, pattern, .. } => {
             expr_contains_subquery(expr) || expr_contains_subquery(pattern)
         }
@@ -366,6 +387,8 @@ fn select_contains_subquery(select: &SelectStatement) -> bool {
         .is_some_and(expr_contains_subquery)
         || select.group_by.iter().any(expr_contains_subquery)
         || select.having.as_ref().is_some_and(expr_contains_subquery)
+        || select.distinct_on.iter().any(expr_contains_subquery)
+        || select.qualify.as_ref().is_some_and(expr_contains_subquery)
         || select
             .order_by
             .iter()
@@ -402,9 +425,38 @@ fn parse_request(input: JsonValue<'_, '_>) -> Result<Scanner, String> {
     let data_files = parse_data_files(member(input, "dataFiles")?)?;
     let delete_files = parse_delete_files(member(input, "deleteFiles")?)?;
     let limits = parse_limits(member(input, "limits")?)?;
+    let now_micros = parse_now_micros(input)?;
     let statement = parse(&sql).map_err(text_error)?;
-    let plan = ake_sql::binder::bind(&schema.table_schema(), &statement).map_err(text_error)?;
+    let plan = ake_sql::binder::bind_with_now(&schema.table_schema(), &statement, now_micros)
+        .map_err(text_error)?;
     Scanner::new(&schema, &plan, data_files, delete_files, limits).map_err(text_error)
+}
+
+/// リクエストの `nowMs` を UTC のマイクロ秒へ変換する。
+///
+/// `nowMs` はエポックからのミリ秒で、省略できる。省略した場合は `None` を返し、
+/// 現在時刻を使う SQL は束縛エラーになる。小数部はマイクロ秒へ丸める。
+fn parse_now_micros(input: JsonValue<'_, '_>) -> Result<Option<i64>, String> {
+    let Some(value) = optional(input, "nowMs")? else {
+        return Ok(None);
+    };
+    let now_ms: f64 = value.try_into().map_err(text_error)?;
+    if !now_ms.is_finite() {
+        return Err(format!(
+            "invalid nowMs: expected a finite number, actual={now_ms}"
+        ));
+    }
+    let micros = (now_ms * 1000.0).round();
+    // i64::MAX を f64 にすると 2^63 になるため、上限は 2^63 と厳密に比べる。
+    if !micros.is_finite()
+        || micros < -9_223_372_036_854_775_808.0
+        || micros >= 9_223_372_036_854_775_808.0
+    {
+        return Err(format!(
+            "invalid nowMs: converted value is out of range, actual={now_ms}"
+        ));
+    }
+    Ok(Some(micros as i64))
 }
 
 /// スキーマの JSON を読む。
@@ -429,6 +481,12 @@ fn parse_schema(input: JsonValue<'_, '_>) -> Result<ScanSchema, String> {
             "float64" => Type::Float64,
             "string" => Type::Varchar,
             "binary" => Type::Binary,
+            // ストレージと Iceberg の timestamp カラムは UTC の instant である。
+            // SQL では naive な TIMESTAMP と区別するため、TIMESTAMPTZ として扱う。
+            "timestamp" | "timestamptz" => Type::Timestamptz,
+            // 保存層の DATE と TIME は、そのまま SQL の DATE と TIME として読む。
+            "date" => Type::Date,
+            "time" => Type::Time,
             _ => {
                 return Err(format!(
                     "unsupported SQL column type: column={name}, type={kind}"
@@ -630,9 +688,13 @@ impl SqlQuery {
     ///   "schema": {"table": "events", "columns": [...]},
     ///   "dataFiles": [...],
     ///   "deleteFiles": [...],
+    ///   "nowMs": 1717245296789.123,
     ///   "limits": {"maxRows": 1000000, "maxBytes": 268435456, "maxPageBytes": 16777216}
     /// }
     /// ```
+    ///
+    /// `nowMs` は省略できる。指定しない場合、`current_timestamp` や `now()` を
+    /// 使うクエリは束縛エラーになる。
     #[wasm_bindgen(constructor)]
     pub fn new(request: &str) -> Result<SqlQuery, JsError> {
         let json = RawJson::parse(request).map_err(js_error)?;
@@ -750,6 +812,7 @@ struct MultiTableRequest {
 fn parse_multi_request(input: JsonValue<'_, '_>) -> Result<MultiTableRequest, String> {
     let sql: String = get(input, "sql")?;
     let limits = parse_limits(member(input, "limits")?)?;
+    let now_micros = parse_now_micros(input)?;
     let mut tables = Vec::new();
     for entry in member(input, "tables")?.to_array().map_err(text_error)? {
         let schema = parse_schema(entry)?;
@@ -766,7 +829,8 @@ fn parse_multi_request(input: JsonValue<'_, '_>) -> Result<MultiTableRequest, St
         .iter()
         .map(|table| table.schema.table_schema())
         .collect();
-    let plan = ake_sql::binder::bind_catalog(&catalog, &statement).map_err(text_error)?;
+    let plan = ake_sql::binder::bind_catalog_with_now(&catalog, &statement, now_micros)
+        .map_err(text_error)?;
     let optimized = ake_sql::optimize::optimize_plan(&plan);
     let projections = optimized.table_projections;
     let predicates = optimized.table_predicates;
@@ -1029,6 +1093,11 @@ impl SqlResult {
             Type::Decimal { .. } => "decimal",
             Type::Varchar => "string",
             Type::Binary => "binary",
+            Type::Timestamp => "timestamp",
+            Type::Timestamptz => "timestamptz",
+            Type::Date => "date",
+            Type::Time => "time",
+            Type::Interval => "interval",
             Type::Null => "null",
         };
         Ok(String::from(name))
@@ -1088,6 +1157,96 @@ impl SqlResult {
             match value {
                 Value::Int64(value) => output.push(value),
                 Value::Null => output.push(0),
+                other => return Err(unexpected_value(&other)),
+            }
+        }
+        Ok(output)
+    }
+
+    /// naive な timestamp のカラムを取り出す。
+    ///
+    /// 値はエポックからのマイクロ秒である。NULL の行には 0 を入れ、
+    /// [`SqlResult::take_column_validity`] の有効フラグで区別する。
+    #[wasm_bindgen(js_name = takeColumnTimestamp)]
+    pub fn take_column_timestamp(&mut self, index: usize) -> Result<Vec<i64>, JsError> {
+        let values = self.take_values(index, Type::Timestamp)?;
+        let mut output = Vec::with_capacity(values.len());
+        for value in values {
+            match value {
+                Value::Timestamp(value) => output.push(value),
+                Value::Null => output.push(0),
+                other => return Err(unexpected_value(&other)),
+            }
+        }
+        Ok(output)
+    }
+
+    /// UTC の instant を表す timestamptz のカラムを取り出す。
+    ///
+    /// 値はエポックからのマイクロ秒である。NULL の行には 0 を入れ、
+    /// [`SqlResult::take_column_validity`] の有効フラグで区別する。
+    #[wasm_bindgen(js_name = takeColumnTimestamptz)]
+    pub fn take_column_timestamptz(&mut self, index: usize) -> Result<Vec<i64>, JsError> {
+        let values = self.take_values(index, Type::Timestamptz)?;
+        let mut output = Vec::with_capacity(values.len());
+        for value in values {
+            match value {
+                Value::Timestamptz(value) => output.push(value),
+                Value::Null => output.push(0),
+                other => return Err(unexpected_value(&other)),
+            }
+        }
+        Ok(output)
+    }
+
+    /// 日付のカラムを取り出す。
+    ///
+    /// 値は 1970-01-01 からの日数である。NULL の行には 0 を入れ、
+    /// [`SqlResult::take_column_validity`] の有効フラグで区別する。
+    #[wasm_bindgen(js_name = takeColumnDate)]
+    pub fn take_column_date(&mut self, index: usize) -> Result<Vec<i32>, JsError> {
+        let values = self.take_values(index, Type::Date)?;
+        let mut output = Vec::with_capacity(values.len());
+        for value in values {
+            match value {
+                Value::Date(value) => output.push(value),
+                Value::Null => output.push(0),
+                other => return Err(unexpected_value(&other)),
+            }
+        }
+        Ok(output)
+    }
+
+    /// 時刻のカラムを取り出す。
+    ///
+    /// 値は真夜中からのマイクロ秒である。NULL の行には 0 を入れ、
+    /// [`SqlResult::take_column_validity`] の有効フラグで区別する。
+    #[wasm_bindgen(js_name = takeColumnTime)]
+    pub fn take_column_time(&mut self, index: usize) -> Result<Vec<i64>, JsError> {
+        let values = self.take_values(index, Type::Time)?;
+        let mut output = Vec::with_capacity(values.len());
+        for value in values {
+            match value {
+                Value::Time(value) => output.push(value),
+                Value::Null => output.push(0),
+                other => return Err(unexpected_value(&other)),
+            }
+        }
+        Ok(output)
+    }
+
+    /// 時間間隔のカラムを取り出す。
+    ///
+    /// 値は DuckDB の INTERVAL 表記の文字列である。NULL の行には空文字列を入れ、
+    /// [`SqlResult::take_column_validity`] の有効フラグで区別する。
+    #[wasm_bindgen(js_name = takeColumnInterval)]
+    pub fn take_column_interval(&mut self, index: usize) -> Result<Vec<String>, JsError> {
+        let values = self.take_values(index, Type::Interval)?;
+        let mut output = Vec::with_capacity(values.len());
+        for value in values {
+            match value {
+                Value::Interval(value) => output.push(value.to_string()),
+                Value::Null => output.push(String::new()),
                 other => return Err(unexpected_value(&other)),
             }
         }
@@ -1204,4 +1363,283 @@ fn unexpected_value(value: &Value) -> JsError {
         "unexpected value type: actual={}",
         value.data_type()
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::string::String;
+    use std::vec;
+    use std::vec::Vec;
+
+    use ake_sql::interval::Interval;
+    use ake_sql::types::Type;
+    use ake_sql::value::Value;
+    use nojson::RawJson;
+
+    use super::{
+        SqlResult, SqlResultColumn, parse_now_micros, parse_schema, query_has_subquery,
+        query_table_names,
+    };
+
+    fn table_names(sql: &str) -> Vec<String> {
+        match query_table_names(sql) {
+            Ok(names) => names,
+            Err(_) => panic!("テーブル名を集められる: {sql}"),
+        }
+    }
+
+    fn has_subquery(sql: &str) -> bool {
+        match query_has_subquery(sql) {
+            Ok(value) => value,
+            Err(_) => panic!("サブクエリの有無を判定できる: {sql}"),
+        }
+    }
+
+    #[test]
+    fn table_names_include_unpivot_source() {
+        // UNPIVOT の元のテーブルと、元の派生テーブルが参照するテーブルを集める
+        assert_eq!(
+            table_names("UNPIVOT sales ON jan, feb INTO NAME month VALUE amount"),
+            vec![String::from("sales")],
+            "UNPIVOT の元のテーブル名"
+        );
+        assert_eq!(
+            table_names("UNPIVOT (SELECT * FROM events) ON kind INTO NAME n VALUE v"),
+            vec![String::from("events")],
+            "UNPIVOT の元の派生テーブルのテーブル名"
+        );
+    }
+
+    #[test]
+    fn subquery_detection_follows_unpivot_source() {
+        // UNPIVOT の元が派生テーブルの場合だけサブクエリを含むと判定する
+        assert!(
+            !has_subquery("UNPIVOT sales ON jan INTO NAME month VALUE amount"),
+            "テーブルだけの UNPIVOT はサブクエリを含まない"
+        );
+        assert!(
+            has_subquery("UNPIVOT (SELECT * FROM sales) ON jan INTO NAME month VALUE amount"),
+            "派生テーブルの UNPIVOT はサブクエリを含む"
+        );
+    }
+
+    #[test]
+    fn schema_maps_storage_timestamp_to_timestamptz() {
+        // ストレージと Iceberg の timestamp は UTC の instant なので、SQL では TIMESTAMPTZ として扱う
+        let json = RawJson::parse(
+            r#"{"table":"events","columns":[{"name":"recorded_at","type":"timestamp","nullable":true,"fieldId":1}]}"#,
+        )
+        .expect("スキーマの JSON を解析できる");
+        let schema = parse_schema(json.value()).expect("timestamp のスキーマを受け付ける");
+        assert_eq!(
+            schema.columns[0].data_type,
+            Type::Timestamptz,
+            "ストレージの timestamp は TIMESTAMPTZ に写す"
+        );
+
+        // "timestamptz" も同じ型として受け付ける
+        let json = RawJson::parse(
+            r#"{"table":"events","columns":[{"name":"recorded_at","type":"timestamptz","nullable":true,"fieldId":1}]}"#,
+        )
+        .expect("スキーマの JSON を解析できる");
+        let schema = parse_schema(json.value()).expect("timestamptz のスキーマを受け付ける");
+        assert_eq!(
+            schema.columns[0].data_type,
+            Type::Timestamptz,
+            "timestamptz は TIMESTAMPTZ に写す"
+        );
+    }
+
+    #[test]
+    fn timestamp_columns_report_types_and_values() {
+        // naive な timestamp と UTC の instant を表す timestamptz を、それぞれの型名と
+        // マイクロ秒の値で取り出す。NULL の行は 0 にし、有効フラグで区別する
+        let mut result = SqlResult {
+            row_count: 2,
+            columns: vec![
+                SqlResultColumn {
+                    name: String::from("recorded_at"),
+                    data_type: Type::Timestamp,
+                    values: vec![Value::Timestamp(1_500_000), Value::Null],
+                    validity: Some(vec![1, 0]),
+                    binary_lengths: None,
+                },
+                SqlResultColumn {
+                    name: String::from("observed_at"),
+                    data_type: Type::Timestamptz,
+                    values: vec![
+                        Value::Timestamptz(-2_000_000),
+                        Value::Timestamptz(3_000_000),
+                    ],
+                    validity: None,
+                    binary_lengths: None,
+                },
+            ],
+        };
+        let timestamp_type = match result.column_type(0) {
+            Ok(value) => value,
+            Err(_) => panic!("timestamp の型名を取り出せる"),
+        };
+        assert_eq!(
+            timestamp_type,
+            String::from("timestamp"),
+            "naive な日時は timestamp と報告する"
+        );
+        let timestamptz_type = match result.column_type(1) {
+            Ok(value) => value,
+            Err(_) => panic!("timestamptz の型名を取り出せる"),
+        };
+        assert_eq!(
+            timestamptz_type,
+            String::from("timestamptz"),
+            "UTC の instant は timestamptz と報告する"
+        );
+        let timestamp_values = match result.take_column_timestamp(0) {
+            Ok(values) => values,
+            Err(_) => panic!("timestamp の値を取り出せる"),
+        };
+        assert_eq!(
+            timestamp_values,
+            vec![1_500_000, 0],
+            "timestamp のマイクロ秒を返し、NULL の行は 0 にする"
+        );
+        let timestamptz_values = match result.take_column_timestamptz(1) {
+            Ok(values) => values,
+            Err(_) => panic!("timestamptz の値を取り出せる"),
+        };
+        assert_eq!(
+            timestamptz_values,
+            vec![-2_000_000, 3_000_000],
+            "timestamptz のマイクロ秒を返す"
+        );
+    }
+
+    #[test]
+    fn schema_maps_date_and_time_to_sql_types() {
+        // 保存層の DATE と TIME を SQL でも同じ型として読む
+        let json = RawJson::parse(
+            r#"{"table":"events","columns":[{"name":"day","type":"date","nullable":true,"fieldId":1},{"name":"clock","type":"time","nullable":true,"fieldId":2}]}"#,
+        )
+        .expect("スキーマの JSON を解析できる");
+        let schema = parse_schema(json.value()).expect("date と time のスキーマを受け付ける");
+        assert_eq!(
+            schema.columns[0].data_type,
+            Type::Date,
+            "date は DATE に写す"
+        );
+        assert_eq!(
+            schema.columns[1].data_type,
+            Type::Time,
+            "time は TIME に写す"
+        );
+    }
+
+    #[test]
+    fn date_and_time_columns_report_types_and_values() {
+        // DATE は 1970-01-01 からの日数、TIME は真夜中からのマイクロ秒で取り出す。
+        // NULL の行は 0 にし、有効フラグで区別する
+        let mut result = SqlResult {
+            row_count: 2,
+            columns: vec![
+                SqlResultColumn {
+                    name: String::from("day"),
+                    data_type: Type::Date,
+                    values: vec![Value::Date(19_732), Value::Null],
+                    validity: Some(vec![1, 0]),
+                    binary_lengths: None,
+                },
+                SqlResultColumn {
+                    name: String::from("clock"),
+                    data_type: Type::Time,
+                    values: vec![Value::Time(45_296_789_123), Value::Time(0)],
+                    validity: None,
+                    binary_lengths: None,
+                },
+            ],
+        };
+        assert_eq!(
+            result.column_type(0).expect("date の型名を取り出せる"),
+            String::from("date"),
+            "DATE は date と報告する"
+        );
+        assert_eq!(
+            result.column_type(1).expect("time の型名を取り出せる"),
+            String::from("time"),
+            "TIME は time と報告する"
+        );
+        assert_eq!(
+            result.take_column_date(0).expect("date の値を取り出せる"),
+            vec![19_732, 0],
+            "date の日数を返し、NULL の行は 0 にする"
+        );
+        assert_eq!(
+            result.take_column_time(1).expect("time の値を取り出せる"),
+            vec![45_296_789_123, 0],
+            "time のマイクロ秒を返す"
+        );
+    }
+
+    #[test]
+    fn interval_columns_report_type_and_string_values() {
+        // INTERVAL は DuckDB の表記の文字列として取り出す。NULL の行は空文字列にする
+        let mut result = SqlResult {
+            row_count: 2,
+            columns: vec![SqlResultColumn {
+                name: String::from("delta"),
+                data_type: Type::Interval,
+                values: vec![Value::Interval(Interval::new(1, 2, 3)), Value::Null],
+                validity: Some(vec![1, 0]),
+                binary_lengths: None,
+            }],
+        };
+        assert_eq!(
+            result.column_type(0).expect("interval の型名を取り出せる"),
+            String::from("interval"),
+            "INTERVAL は interval と報告する"
+        );
+        assert_eq!(
+            result
+                .take_column_interval(0)
+                .expect("interval の値を取り出せる"),
+            vec![
+                String::from("1 month 2 days 00:00:00.000003"),
+                String::new()
+            ],
+            "INTERVAL の表記を返し、NULL の行は空文字列にする"
+        );
+    }
+
+    #[test]
+    fn request_now_ms_is_optional_and_rounds_to_microseconds() {
+        let json = RawJson::parse("{}").expect("空の JSON を解析できる");
+        assert_eq!(
+            parse_now_micros(json.value()),
+            Ok(None),
+            "nowMs がなければ現在時刻は注入しない"
+        );
+        let json = RawJson::parse(r#"{"nowMs":1717245296789.123}"#)
+            .expect("nowMs を含む JSON を解析できる");
+        assert_eq!(
+            parse_now_micros(json.value()),
+            Ok(Some(1_717_245_296_789_123)),
+            "nowMs をマイクロ秒へ丸める"
+        );
+        let json = RawJson::parse(r#"{"nowMs":null}"#).expect("null の JSON を解析できる");
+        assert_eq!(
+            parse_now_micros(json.value()),
+            Ok(None),
+            "nowMs が null なら注入しない"
+        );
+        for source in [
+            r#"{"nowMs":"1717245296789"}"#,
+            r#"{"nowMs":-1e300}"#,
+            r#"{"nowMs":1e300}"#,
+        ] {
+            let json = RawJson::parse(source).expect("JSON を解析できる");
+            assert!(
+                parse_now_micros(json.value()).is_err(),
+                "不正な nowMs を拒否する: {source}"
+            );
+        }
+    }
 }

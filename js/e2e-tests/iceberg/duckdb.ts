@@ -36,6 +36,9 @@ export class DuckDbIceberg {
     await database.instantiate(duckdbWasmUrl);
     const connection = await database.connect();
     await connection.query("LOAD iceberg");
+    // Ake の SQL は UTC 固定なので、比較する DuckDB-Wasm も UTC にそろえる。
+    // 既定のタイムゾーン名は Etc/GMT+0 になり、strftime の %Z が一致しない。
+    await connection.query("SET TimeZone='UTC'");
     this.#database = database;
     this.#connection = connection;
   }

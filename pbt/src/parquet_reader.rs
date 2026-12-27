@@ -28,6 +28,10 @@ pub enum Cell {
     String(String),
     /// 時刻。UTC の 1970-01-01T00:00:00 からのマイクロ秒。
     Timestamp(i64),
+    /// 日付。1970-01-01 からの日数。
+    Date(i32),
+    /// 時刻。真夜中からのマイクロ秒。
+    Time(i64),
     /// Variant。エンコード済みのメタデータと値をそのまま保持する。
     Variant {
         /// エンコード済みのメタデータ。
@@ -103,6 +107,8 @@ pub fn cells(column: &Column) -> Vec<Option<Cell>> {
             .map(|value| Cell::String(value.clone()))
             .collect(),
         Values::Timestamp(values) => values.iter().map(|value| Cell::Timestamp(*value)).collect(),
+        Values::Date(values) => values.iter().map(|value| Cell::Date(*value)).collect(),
+        Values::Time(values) => values.iter().map(|value| Cell::Time(*value)).collect(),
         Values::Variant(values) => values
             .iter()
             .map(|value| Cell::Variant {
@@ -202,6 +208,8 @@ fn inspect_leaf(
 /// グループのカラムは、VARIANT 論理型が付いていて、必須の `metadata` と `value` を
 /// この順に持つものだけを受け付ける。時刻のカラムは、TIMESTAMP 論理型 (UTC に正規化済み、
 /// 単位はマイクロ秒) と、古い Reader 向けの TIMESTAMP_MICROS の両方が付いているものだけを
+/// 受け付ける。日付は DATE 論理型と DATE ConvertedType、時刻は UTC に正規化しない
+/// マイクロ秒の TIME 論理型と TIME_MICROS ConvertedType の両方が付いているものだけを
 /// 受け付ける。
 pub fn read(bytes: Vec<u8>) -> Result<ParquetFile, Box<dyn std::error::Error>> {
     let reader = SerializedFileReader::new(Bytes::from(bytes))?;
@@ -234,6 +242,24 @@ pub fn read(bytes: Vec<u8>) -> Result<ParquetFile, Box<dyn std::error::Error>> {
             if any_timestamp
                 && !(logical_timestamp && info.converted_type() == ConvertedType::TIMESTAMP_MICROS)
             {
+                return Err(format!("時刻の注釈が想定と違う: {}", field.name()).into());
+            }
+            // 日付は DATE 論理型と DATE ConvertedType の両方が付いていること
+            let logical_date = matches!(info.logical_type_ref(), Some(LogicalType::Date));
+            let any_date = logical_date || info.converted_type() == ConvertedType::DATE;
+            if any_date && !(logical_date && info.converted_type() == ConvertedType::DATE) {
+                return Err(format!("日付の注釈が想定と違う: {}", field.name()).into());
+            }
+            // 時刻は、UTC に正規化しないマイクロ秒の TIME 論理型と TIME_MICROS の両方が付いていること
+            let logical_time = match info.logical_type_ref() {
+                Some(LogicalType::Time(time)) => {
+                    !time.is_adjusted_to_u_t_c && time.unit == TimeUnit::MICROS
+                }
+                _ => false,
+            };
+            let any_time = matches!(info.logical_type_ref(), Some(LogicalType::Time(_)))
+                || info.converted_type() == ConvertedType::TIME_MICROS;
+            if any_time && !(logical_time && info.converted_type() == ConvertedType::TIME_MICROS) {
                 return Err(format!("時刻の注釈が想定と違う: {}", field.name()).into());
             }
             leaf_counts.push(1);
@@ -276,6 +302,8 @@ pub fn read(bytes: Vec<u8>) -> Result<ParquetFile, Box<dyn std::error::Error>> {
                     Field::Bytes(value) => Some(Cell::Binary(value.data().to_vec())),
                     Field::Str(value) => Some(Cell::String(value.clone())),
                     Field::TimestampMicros(value) => Some(Cell::Timestamp(*value)),
+                    Field::Date(value) => Some(Cell::Date(*value)),
+                    Field::TimeMicros(value) => Some(Cell::Time(*value)),
                     Field::Group(group) => Some(variant_cell(group)?),
                     other => return Err(format!("想定していない型の値: {other:?}").into()),
                 });
@@ -372,9 +400,9 @@ pub fn expected_min_max(cells: &[Option<Cell>]) -> Option<(Vec<u8>, Vec<u8>)> {
             let max = values.max()?;
             Some((vec![u8::from(min)], vec![u8::from(max)]))
         }
-        Cell::Int32(_) => {
+        Cell::Int32(_) | Cell::Date(_) => {
             let values = present.iter().filter_map(|cell| match cell {
-                Cell::Int32(value) => Some(*value),
+                Cell::Int32(value) | Cell::Date(value) => Some(*value),
                 _ => None,
             });
             let min = values.clone().min()?;
@@ -382,9 +410,9 @@ pub fn expected_min_max(cells: &[Option<Cell>]) -> Option<(Vec<u8>, Vec<u8>)> {
             Some((min.to_le_bytes().to_vec(), max.to_le_bytes().to_vec()))
         }
         // 時刻の順序は、符号付き整数としての順序である
-        Cell::Int64(_) | Cell::Timestamp(_) => {
+        Cell::Int64(_) | Cell::Timestamp(_) | Cell::Time(_) => {
             let values = present.iter().filter_map(|cell| match cell {
-                Cell::Int64(value) | Cell::Timestamp(value) => Some(*value),
+                Cell::Int64(value) | Cell::Timestamp(value) | Cell::Time(value) => Some(*value),
                 _ => None,
             });
             let min = values.clone().min()?;

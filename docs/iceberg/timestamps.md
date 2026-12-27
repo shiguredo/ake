@@ -10,6 +10,12 @@ Ake が扱う時刻はマイクロ秒精度である。
 - Iceberg のスキーマでは `timestamptz` として公開する
 - パーティションの開始時刻、リテンションの期限、スナップショットの時刻はミリ秒で扱う
 
+## SQL と JS の型名
+
+Ake のスカラー API の `timestamp` は、UTC の 1970-01-01T00:00:00 からのマイクロ秒を `bigint` で表す。Parquet では `TIMESTAMP(MICROS, isAdjustedToUTC=true)`、Iceberg では `timestamptz` になる。Ake SQL では `TIMESTAMPTZ` として読む。
+
+SQL の `TIMESTAMP` はタイムゾーンを持たない日時であり、Ake の保存形式にはまだ対応していない。Iceberg の `timestamp` と Parquet の `isAdjustedToUTC=false` のタイムスタンプも未対応である。
+
 ## ブラウザでナノ秒を扱わない理由
 
 ブラウザの時計からナノ秒精度の現在時刻を得ることはできない。

@@ -16,6 +16,7 @@ pub fn format_expr(expr: &Expr, schema: &TableSchema) -> String {
     match expr {
         Expr::Column { name, .. } => resolved_column_name(schema, &name.value).to_string(),
         Expr::Literal { literal, .. } => format_literal(literal),
+        Expr::CurrentTime { kind, .. } => format!("{}()", kind.expression_name()),
         Expr::Unary { op, expr, .. } => match op {
             UnaryOp::Not => format!("(NOT {})", format_expr(expr, schema)),
             UnaryOp::Neg => format!("(-{})", format_expr(expr, schema)),
@@ -85,7 +86,16 @@ pub fn format_expr(expr: &Expr, schema: &TableSchema) -> String {
             }
             let argument = match argument {
                 AggregateArgument::Star => String::from("*"),
-                AggregateArgument::Expr(expr) => format_expr(expr, schema),
+                AggregateArgument::Exprs(exprs) => {
+                    let mut text = String::new();
+                    for (index, expr) in exprs.iter().enumerate() {
+                        if index > 0 {
+                            text.push_str(", ");
+                        }
+                        text.push_str(&format_expr(expr, schema));
+                    }
+                    text
+                }
             };
             let mut text = format!(
                 "{}({}{})",
@@ -136,6 +146,22 @@ pub fn format_expr(expr: &Expr, schema: &TableSchema) -> String {
         }
         Expr::Coalesce { arguments, .. } => {
             let mut text = String::from("coalesce(");
+            for (index, argument) in arguments.iter().enumerate() {
+                if index > 0 {
+                    text.push_str(", ");
+                }
+                text.push_str(&format_expr(argument, schema));
+            }
+            text.push(')');
+            text
+        }
+        Expr::Function {
+            function,
+            arguments,
+            ..
+        } => {
+            let mut text = String::from(function.name());
+            text.push('(');
             for (index, argument) in arguments.iter().enumerate() {
                 if index > 0 {
                     text.push_str(", ");
@@ -268,6 +294,23 @@ fn format_literal(literal: &Literal) -> String {
         Literal::Decimal(decimal) => decimal.to_string(),
         Literal::Float(value) => format!("{value:?}"),
         Literal::String(value) => format_string(value),
+        // DuckDB は型リテラルの出力カラム名を CAST(...) の形にする。
+        Literal::Timestamp(value) => format!(
+            "CAST('{}' AS TIMESTAMP)",
+            crate::time::format_timestamp(*value)
+        ),
+        Literal::Timestamptz(value) => format!(
+            "CAST('{}' AS TIMESTAMPTZ)",
+            crate::time::format_timestamptz(*value)
+        ),
+        Literal::Date(value) => {
+            format!("CAST('{}' AS DATE)", crate::time::format_date(*value))
+        }
+        Literal::Time(value) => {
+            format!("CAST('{}' AS TIME)", crate::time::format_time(*value))
+        }
+        // DuckDB は文字列から作った INTERVAL リテラルの出力カラム名を CAST(...) の形にする。
+        Literal::Interval(value) => format!("CAST('{value}' AS INTERVAL)"),
     }
 }
 
@@ -364,6 +407,19 @@ mod tests {
             "'it''s'",
             "文字列リテラル"
         );
+        assert_eq!(
+            format_expr(&first_expr("SELECT DATE '2024-05-19' FROM events"), &schema),
+            "CAST('2024-05-19' AS DATE)",
+            "DATE リテラル"
+        );
+        assert_eq!(
+            format_expr(
+                &first_expr("SELECT TIME '12:34:56.789123' FROM events"),
+                &schema
+            ),
+            "CAST('12:34:56.789123' AS TIME)",
+            "TIME リテラル"
+        );
     }
 
     #[test]
@@ -407,6 +463,14 @@ mod tests {
             format_expr(&first_expr("SELECT sum(id) FROM events"), &schema),
             "sum(id)",
             "sum"
+        );
+        assert_eq!(
+            format_expr(
+                &first_expr("SELECT arg_max(kind, value) FROM events"),
+                &schema
+            ),
+            "arg_max(kind, value)",
+            "arg_max"
         );
         assert_eq!(
             format_expr(

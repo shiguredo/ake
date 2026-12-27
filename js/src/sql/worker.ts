@@ -124,6 +124,11 @@ function isQueryColumnType(value: string): value is QueryColumnType {
     case "float64":
     case "string":
     case "binary":
+    case "timestamp":
+    case "timestamptz":
+    case "date":
+    case "time":
+    case "interval":
     case "null": {
       return true;
     }
@@ -157,6 +162,31 @@ function serializeResult(result: SqlResult): QueryResult {
       }
       case "int64": {
         values = result.takeColumnInt64(index);
+        break;
+      }
+      case "timestamp": {
+        // naive な日時。値はエポックからのマイクロ秒で、UTC の instant ではない
+        values = result.takeColumnTimestamp(index);
+        break;
+      }
+      case "timestamptz": {
+        // UTC の instant。値はエポックからのマイクロ秒
+        values = result.takeColumnTimestamptz(index);
+        break;
+      }
+      case "date": {
+        // 1970-01-01 からの日数
+        values = result.takeColumnDate(index);
+        break;
+      }
+      case "time": {
+        // 真夜中からのマイクロ秒
+        values = result.takeColumnTime(index);
+        break;
+      }
+      case "interval": {
+        // DuckDB の INTERVAL 表記の文字列
+        values = result.takeColumnInterval(index);
         break;
       }
       case "int128": {
@@ -221,6 +251,7 @@ async function runQuery(message: Extract<SqlMainMessage, { type: "query" }>): Pr
         dataFiles: table.dataFiles,
         deleteFiles: table.deleteFiles,
         limits: message.limits,
+        nowMs: message.nowMs,
       });
       const query = new SqlQuery(requestJson);
       try {
@@ -250,6 +281,7 @@ async function runQuery(message: Extract<SqlMainMessage, { type: "query" }>): Pr
         deleteFiles: table.deleteFiles,
       })),
       limits: message.limits,
+      nowMs: message.nowMs,
     });
     const query = new MultiTableQuery(requestJson);
     try {

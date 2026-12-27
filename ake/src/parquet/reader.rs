@@ -1392,11 +1392,11 @@ fn compare_values(
         // false < true の順序で比べる
         DataType::Boolean => Ok(left.cmp(right)),
         // 符号付き整数として比べる
-        DataType::Int32 => {
+        DataType::Int32 | DataType::Date => {
             Ok(i32::from_le_bytes(fixed(left)?).cmp(&i32::from_le_bytes(fixed(right)?)))
         }
-        // 時刻は、符号付き整数としての順序で比べる
-        DataType::Int64 | DataType::Timestamp => {
+        // 日時は、符号付き整数としての順序で比べる
+        DataType::Int64 | DataType::Timestamp | DataType::Time => {
             Ok(i64::from_le_bytes(fixed(left)?).cmp(&i64::from_le_bytes(fixed(right)?)))
         }
         // 浮動小数点数は全順序で比べる

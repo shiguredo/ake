@@ -10,3 +10,7 @@ publish = false
 [dependencies]
 # 集計と DISTINCT のハッシュ表に使う (no_std + alloc で動く)
 hashbrown.workspace = true
+# JSON 抽出関数で JSON を読む (no_std + alloc で動く)
+nojson.workspace = true
+# 正規表現関数で正規表現を実行する (no_std + alloc で動く)
+regex.workspace = true

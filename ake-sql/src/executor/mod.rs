@@ -309,7 +309,7 @@ fn first_scan_table(plan: &LogicalPlan) -> Option<String> {
         | LogicalPlan::Aggregate { input, .. }
         | LogicalPlan::Having { input, .. }
         | LogicalPlan::Project { input, .. }
-        | LogicalPlan::Distinct { input }
+        | LogicalPlan::Distinct { input, .. }
         | LogicalPlan::Sort { input, .. }
         | LogicalPlan::Limit { input, .. } => first_scan_table(input),
     }
@@ -346,7 +346,7 @@ fn collect_scan_counts(plan: &LogicalPlan, counts: &mut BTreeMap<String, usize>)
         | LogicalPlan::Aggregate { input, .. }
         | LogicalPlan::Having { input, .. }
         | LogicalPlan::Project { input, .. }
-        | LogicalPlan::Distinct { input }
+        | LogicalPlan::Distinct { input, .. }
         | LogicalPlan::Sort { input, .. }
         | LogicalPlan::Limit { input, .. } => collect_scan_counts(input, counts),
     }
@@ -379,7 +379,7 @@ fn plan_output_width(plan: &LogicalPlan) -> usize {
         LogicalPlan::Window { input, windows } => plan_output_width(input) + windows.len(),
         LogicalPlan::Filter { input, .. }
         | LogicalPlan::Having { input, .. }
-        | LogicalPlan::Distinct { input }
+        | LogicalPlan::Distinct { input, .. }
         | LogicalPlan::Sort { input, .. }
         | LogicalPlan::Limit { input, .. } => plan_output_width(input),
         LogicalPlan::Aggregate {
@@ -405,7 +405,7 @@ fn estimate_plan_rows(plan: &LogicalPlan, context: &ExecContext) -> Option<usize
         | LogicalPlan::Project { input, .. }
         | LogicalPlan::Subquery { input }
         | LogicalPlan::Sort { input, .. }
-        | LogicalPlan::Distinct { input }
+        | LogicalPlan::Distinct { input, .. }
         | LogicalPlan::Window { input, .. } => estimate_plan_rows(input, context),
         LogicalPlan::Limit {
             input,
@@ -591,10 +591,10 @@ pub(in crate::executor) fn eval_plan_into(
             };
             eval_plan_into(input, context, &mut project_sink, stop)
         }
-        LogicalPlan::Distinct { input } => {
+        LogicalPlan::Distinct { input, keys } => {
             let mut seen = HashSet::new();
             let mut distinct_sink = |context: &mut ExecContext, batch: Batch| {
-                let kept = dedup_batch(batch, &mut seen)?;
+                let kept = dedup_batch(batch, keys.as_deref(), &mut seen)?;
                 sink(context, kept)
             };
             eval_plan_into(input, context, &mut distinct_sink, stop)

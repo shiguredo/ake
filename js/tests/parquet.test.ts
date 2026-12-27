@@ -168,6 +168,45 @@ async function buildJsonFile(): Promise<Uint8Array<ArrayBuffer>> {
   return new Uint8Array(stored);
 }
 
+/** DATE と TIME のカラムを持つ Parquet ファイルを作る */
+async function buildDateTimeFile(): Promise<Uint8Array<ArrayBuffer>> {
+  const storage = new MemoryStorage();
+  const { runner } = await EngineRunner.start(await loadWasm(), storage, options(), {
+    onSegmentFailed: (path) => {
+      assert.fail(`セグメントが破棄された: ${path}`);
+    },
+  });
+  try {
+    runner.createTable("events", [
+      { name: "day", type: "date", nullable: false },
+      { name: "clock", type: "time", nullable: false },
+    ]);
+    assert.equal(
+      runner.append(
+        "events",
+        [
+          { type: "date", values: Int32Array.of(19_862, -1) },
+          { type: "time", values: BigInt64Array.of(45_296_789_123n, 0n) },
+        ],
+        0,
+      ),
+      "ok",
+    );
+    await runner.commit();
+  } finally {
+    await runner.close();
+  }
+  const [path] = storage.files.keys();
+  if (path === undefined) {
+    assert.fail("DATE と TIME の Parquet ファイルが書き出されなかった");
+  }
+  const stored = storage.files.get(path);
+  if (stored === undefined) {
+    assert.fail(`DATE と TIME の Parquet ファイルの中身が無い: path=${path}`);
+  }
+  return new Uint8Array(stored);
+}
+
 /**
  * NULL を含む VARIANT のカラムを持つ、テスト用の Parquet ファイルを読む
  *
@@ -322,6 +361,30 @@ test("数値型の列を読める", async () => {
   assert.deepEqual(small.values, Int32Array.of(-1, 0, 2_147_483_647));
   assert.deepEqual(ratio32.values, Float32Array.of(0.5, -0, Number.POSITIVE_INFINITY));
   assert.deepEqual(ratio64.values, Float64Array.of(1e-6, Number.NaN, -0));
+});
+
+/** DATE と TIME の列が、対応する型と型付き配列で返る */
+test("DATE と TIME の列を読める", async () => {
+  await ensureTestWasm();
+  const file = await buildDateTimeFile();
+  const footer = await readParquetFooter(file);
+  assert.deepEqual(
+    footer.columns.map((column) => [column.name, column.type]),
+    [
+      ["day", "date"],
+      ["clock", "time"],
+      ["_ake_partition_start", "timestamp"],
+    ],
+  );
+
+  const result = await readParquetColumns(file, { columns: ["day", "clock"] });
+  const [day, clock] = result.columns;
+  assert.isDefined(day);
+  assert.isDefined(clock);
+  assert.equal(day.type, "date");
+  assert.equal(clock.type, "time");
+  assert.deepEqual(day.values, Int32Array.of(19_862, -1));
+  assert.deepEqual(clock.values, BigInt64Array.of(45_296_789_123n, 0n));
 });
 
 /** 列を 1 つも指定しない場合も、行グループの境界で打ち切る */

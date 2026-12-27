@@ -6,6 +6,7 @@ use alloc::vec::Vec;
 
 use crate::aggregate::AggregateFunction;
 use crate::ast::{WindowFrame, WindowFunction};
+use crate::function::ScalarFunction;
 use crate::operator::{BinaryOp, UnaryOp};
 use crate::span::Span;
 use crate::types::Type;
@@ -100,8 +101,8 @@ pub enum BoundExpr {
         index: usize,
         /// 集計関数。
         function: AggregateFunction,
-        /// 引数。`count(*)` の場合は `None`。
-        argument: Option<Box<BoundExpr>>,
+        /// 引数。`count(*)` の場合は空。
+        arguments: Vec<BoundExpr>,
         /// 重複を除いて集計するかどうか。
         distinct: bool,
         /// 集計する行の条件。
@@ -162,6 +163,15 @@ pub enum BoundExpr {
         /// 結果の型。
         data_type: Type,
     },
+    /// スカラー関数の呼び出し。
+    Function {
+        /// 関数。
+        function: ScalarFunction,
+        /// 引数。
+        arguments: Vec<BoundExpr>,
+        /// 結果の型。
+        data_type: Type,
+    },
     /// パターン一致。
     Like {
         /// 判定する式。
@@ -188,7 +198,9 @@ impl BoundExpr {
                 result: data_type, ..
             }
             | Self::Aggregate { data_type, .. } => *data_type,
-            Self::Case { data_type, .. } | Self::Coalesce { data_type, .. } => *data_type,
+            Self::Case { data_type, .. }
+            | Self::Coalesce { data_type, .. }
+            | Self::Function { data_type, .. } => *data_type,
             Self::Literal { value } => value.data_type(),
             Self::Cast { to, .. } => *to,
             Self::Subquery { data_type, .. } => *data_type,
@@ -208,8 +220,8 @@ impl BoundExpr {
 pub struct AggregateCall {
     /// 集計関数。
     pub function: AggregateFunction,
-    /// 引数。`count(*)` の場合は `None`。
-    pub argument: Option<BoundExpr>,
+    /// 引数。`count(*)` の場合は空。
+    pub arguments: Vec<BoundExpr>,
     /// 重複を除いて集計するかどうか。
     pub distinct: bool,
     /// 集計する行の条件。
@@ -348,6 +360,12 @@ pub enum LogicalPlan {
     Distinct {
         /// 入力。
         input: Box<LogicalPlan>,
+        /// 重複の判定に使う入力カラムの位置。
+        ///
+        /// `None` の場合はすべてのカラムで重複を判定する通常の DISTINCT である。
+        /// `Some` の場合は指定したカラムだけで重複を判定し、入力のカラムはそのまま
+        /// 出力する。
+        keys: Option<Vec<usize>>,
     },
     /// 並び替え。
     Sort {
@@ -462,7 +480,7 @@ pub fn collect_subquery_plans<'a>(plan: &'a LogicalPlan, plans: &mut Vec<&'a Que
                 collect_expr_subquery_plans(expr, plans);
             }
             for aggregate in aggregates {
-                if let Some(argument) = &aggregate.argument {
+                for argument in &aggregate.arguments {
                     collect_expr_subquery_plans(argument, plans);
                 }
                 if let Some(filter) = &aggregate.filter {
@@ -482,7 +500,7 @@ pub fn collect_subquery_plans<'a>(plan: &'a LogicalPlan, plans: &mut Vec<&'a Que
                 collect_expr_subquery_plans(expr, plans);
             }
         }
-        LogicalPlan::Distinct { input }
+        LogicalPlan::Distinct { input, .. }
         | LogicalPlan::Sort { input, .. }
         | LogicalPlan::Limit { input, .. } => collect_subquery_plans(input, plans),
     }
@@ -525,9 +543,9 @@ fn collect_expr_subquery_plans<'a>(expr: &'a BoundExpr, plans: &mut Vec<&'a Quer
             collect_expr_subquery_plans(high, plans);
         }
         BoundExpr::Aggregate {
-            argument, filter, ..
+            arguments, filter, ..
         } => {
-            if let Some(argument) = argument {
+            for argument in arguments {
                 collect_expr_subquery_plans(argument, plans);
             }
             if let Some(filter) = filter {
@@ -548,6 +566,11 @@ fn collect_expr_subquery_plans<'a>(expr: &'a BoundExpr, plans: &mut Vec<&'a Quer
             }
         }
         BoundExpr::Coalesce { arguments, .. } => {
+            for argument in arguments {
+                collect_expr_subquery_plans(argument, plans);
+            }
+        }
+        BoundExpr::Function { arguments, .. } => {
             for argument in arguments {
                 collect_expr_subquery_plans(argument, plans);
             }
@@ -601,10 +624,7 @@ pub fn plan_contains_outer_column(plan: &LogicalPlan) -> bool {
             plan_contains_outer_column(input)
                 || group_by.iter().any(expr_contains_outer_column)
                 || aggregates.iter().any(|aggregate| {
-                    aggregate
-                        .argument
-                        .as_ref()
-                        .is_some_and(expr_contains_outer_column)
+                    aggregate.arguments.iter().any(expr_contains_outer_column)
                         || aggregate
                             .filter
                             .as_deref()
@@ -619,7 +639,7 @@ pub fn plan_contains_outer_column(plan: &LogicalPlan) -> bool {
         } => {
             plan_contains_outer_column(input) || expressions.iter().any(expr_contains_outer_column)
         }
-        LogicalPlan::Distinct { input }
+        LogicalPlan::Distinct { input, .. }
         | LogicalPlan::Sort { input, .. }
         | LogicalPlan::Limit { input, .. } => plan_contains_outer_column(input),
     }
@@ -647,9 +667,9 @@ fn expr_contains_outer_column(expr: &BoundExpr) -> bool {
                 || expr_contains_outer_column(high)
         }
         BoundExpr::Aggregate {
-            argument, filter, ..
+            arguments, filter, ..
         } => {
-            argument.as_deref().is_some_and(expr_contains_outer_column)
+            arguments.iter().any(expr_contains_outer_column)
                 || filter.as_deref().is_some_and(expr_contains_outer_column)
         }
         BoundExpr::Subquery { plan, .. } | BoundExpr::Exists { plan, .. } => {
@@ -668,6 +688,7 @@ fn expr_contains_outer_column(expr: &BoundExpr) -> bool {
             }) || else_expr.as_deref().is_some_and(expr_contains_outer_column)
         }
         BoundExpr::Coalesce { arguments, .. } => arguments.iter().any(expr_contains_outer_column),
+        BoundExpr::Function { arguments, .. } => arguments.iter().any(expr_contains_outer_column),
         BoundExpr::Like { expr, pattern, .. } => {
             expr_contains_outer_column(expr) || expr_contains_outer_column(pattern)
         }

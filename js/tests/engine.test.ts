@@ -133,6 +133,161 @@ test("コミットすると、確定済みの名前を持つ完全な Parquet �
   await runner.close();
 });
 
+test("timestamp カラムを書き、Parquet から読み戻せる", async () => {
+  const storage = new MemoryStorage();
+  const runner = await start(storage);
+  runner.createTable("events", [{ name: "recorded_at", type: "timestamp", nullable: false }]);
+  assert.equal(
+    runner.append(
+      "events",
+      [
+        {
+          type: "timestamp",
+          values: BigInt64Array.of(1_700_000_000_123_456n, -1500n),
+        },
+      ],
+      0,
+    ),
+    "ok",
+  );
+  await runner.commit();
+
+  const bytes = storage.files.get("tables/events/p/0/000000.parquet");
+  assert.isDefined(bytes);
+  const rows = await parquetReadObjects({
+    file: new Uint8Array(bytes).buffer,
+    compressors: { ZSTD: decompressZstd },
+  });
+  // Reader はマイクロ秒をミリ秒へ切り捨てる。負の値は床方向へ丸まる
+  assert.deepEqual(rows, [
+    { recorded_at: new Date(1_700_000_000_123), _ake_partition_start: new Date(0) },
+    { recorded_at: new Date(-2), _ake_partition_start: new Date(0) },
+  ]);
+  await runner.close();
+});
+
+test("date と time カラムを書き、Parquet から読み戻せる", async () => {
+  const storage = new MemoryStorage();
+  const runner = await start(storage);
+  runner.createTable("events", [
+    { name: "day", type: "date", nullable: false },
+    { name: "clock", type: "time", nullable: false },
+  ]);
+  assert.equal(
+    runner.append(
+      "events",
+      [
+        { type: "date", values: Int32Array.of(19_862, -1) },
+        { type: "time", values: BigInt64Array.of(45_296_789_123n, 0n) },
+      ],
+      0,
+    ),
+    "ok",
+  );
+  await runner.commit();
+
+  const bytes = storage.files.get("tables/events/p/0/000000.parquet");
+  assert.isDefined(bytes);
+  const rows = await parquetReadObjects({
+    file: new Uint8Array(bytes).buffer,
+    compressors: { ZSTD: decompressZstd },
+  });
+  // Reader は DATE を Date に変換する。TIME は変換せず、マイクロ秒の bigint のまま返す
+  assert.deepEqual(rows, [
+    {
+      day: new Date(19_862 * 86_400_000),
+      clock: 45_296_789_123n,
+      _ake_partition_start: new Date(0),
+    },
+    {
+      day: new Date(-1 * 86_400_000),
+      clock: 0n,
+      _ake_partition_start: new Date(0),
+    },
+  ]);
+  await runner.close();
+});
+
+test("timestamp カラムを追加する書き直しでは、既定値をマイクロ秒として埋める", async () => {
+  const storage = new MemoryStorage();
+  const first = await start(storage);
+  const id: ResolvedFieldDefinition = { name: "id", type: "int64", nullable: false, id: 1 };
+  first.createTable("events", [id]);
+  assert.equal(first.append("events", [{ type: "int64", values: BigInt64Array.of(7n) }], 0), "ok");
+  await first.commit();
+  await first.close();
+  const paths = [...storage.files.keys()];
+
+  const recovered = await start(storage);
+  recovered.createTable("events", [id]);
+  const extended: readonly ResolvedFieldDefinition[] = [
+    id,
+    { name: "recorded_at", type: "timestamp", nullable: false, id: 3 },
+  ];
+  // カタログへ公開する前のセグメントなので、行リネージは渡さない
+  const lineage = undefined;
+  const result = await recovered.rewriteSegments(
+    "events",
+    paths,
+    extended,
+    { recorded_at: "1000000" },
+    lineage,
+  );
+  assert.isDefined(result.path);
+  const bytes = await storage.read(result.path);
+  const rows = await parquetReadObjects({
+    file: bytes.buffer,
+    compressors: { ZSTD: decompressZstd },
+  });
+  assert.deepEqual(rows, [
+    { id: 7n, recorded_at: new Date(1000), _ake_partition_start: new Date(0) },
+  ]);
+  await recovered.close();
+});
+
+test("date と time カラムを追加する書き直しでは、既定値を日数とマイクロ秒として埋める", async () => {
+  const storage = new MemoryStorage();
+  const first = await start(storage);
+  const id: ResolvedFieldDefinition = { name: "id", type: "int64", nullable: false, id: 1 };
+  first.createTable("events", [id]);
+  assert.equal(first.append("events", [{ type: "int64", values: BigInt64Array.of(7n) }], 0), "ok");
+  await first.commit();
+  await first.close();
+  const paths = [...storage.files.keys()];
+
+  const recovered = await start(storage);
+  recovered.createTable("events", [id]);
+  const extended: readonly ResolvedFieldDefinition[] = [
+    id,
+    { name: "day", type: "date", nullable: false, id: 3 },
+    { name: "clock", type: "time", nullable: false, id: 4 },
+  ];
+  // カタログへ公開する前のセグメントなので、行リネージは渡さない
+  const lineage = undefined;
+  const result = await recovered.rewriteSegments(
+    "events",
+    paths,
+    extended,
+    { day: "19862", clock: "1000000" },
+    lineage,
+  );
+  assert.isDefined(result.path);
+  const bytes = await storage.read(result.path);
+  const rows = await parquetReadObjects({
+    file: bytes.buffer,
+    compressors: { ZSTD: decompressZstd },
+  });
+  assert.deepEqual(rows, [
+    {
+      id: 7n,
+      day: new Date(19_862 * 86_400_000),
+      clock: 1_000_000n,
+      _ake_partition_start: new Date(0),
+    },
+  ]);
+  await recovered.close();
+});
+
 test("単調時計は安全な範囲で進む値だけを受け付ける", async () => {
   const storage = new MemoryStorage();
   const runner = await start(storage);

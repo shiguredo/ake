@@ -12,6 +12,7 @@ use ake_sql::batch::Batch;
 use ake_sql::binder::bind;
 use ake_sql::decimal::Decimal;
 use ake_sql::executor::execute;
+use ake_sql::interval::Interval;
 use ake_sql::optimize::optimize;
 use ake_sql::parser::parse;
 use ake_sql::plan::{LogicalPlan, QueryPlan};
@@ -22,7 +23,7 @@ use ake_sql::value::Value;
 /// カラムの型の候補。
 ///
 /// DECIMAL は結果型として扱えないため、直接選択されるカラムには使わない。
-const TYPES: [Type; 8] = [
+const TYPES: [Type; 9] = [
     Type::Boolean,
     Type::Int32,
     Type::Int64,
@@ -31,6 +32,7 @@ const TYPES: [Type; 8] = [
     Type::Float64,
     Type::Varchar,
     Type::Binary,
+    Type::Interval,
 ];
 
 /// プランをたどって最初のスキャンが読むカラムの位置を返す。
@@ -41,7 +43,7 @@ fn scan_columns(plan: &LogicalPlan) -> Option<&[usize]> {
         | LogicalPlan::Aggregate { input, .. }
         | LogicalPlan::Having { input, .. }
         | LogicalPlan::Project { input, .. }
-        | LogicalPlan::Distinct { input }
+        | LogicalPlan::Distinct { input, .. }
         | LogicalPlan::Sort { input, .. }
         | LogicalPlan::Limit { input, .. } => scan_columns(input),
         LogicalPlan::Join { .. } => None,
@@ -117,6 +119,20 @@ fn sample_value(ctx: &mut noprop::TestCaseContext, data_type: Type) -> Value {
         Type::Binary => {
             let len = noprop::sample_usize_in(ctx, 0..=8);
             Value::Binary(noprop::sample_bytes_vec(ctx, len))
+        }
+        Type::Timestamp => Value::Timestamp(noprop::sample_i64(ctx)),
+        Type::Timestamptz => Value::Timestamptz(noprop::sample_i64(ctx)),
+        Type::Date => Value::Date(noprop::sample_i32(ctx)),
+        Type::Time => {
+            // TIME は 24:00:00 までの範囲だけを生成する。
+            Value::Time(noprop::sample_u64_in(ctx, 0..=86_400_000_000) as i64)
+        }
+        Type::Interval => {
+            // 演算で桁あふれしにくい範囲の、正規化されていない値を作る。
+            let months = noprop::sample_i32(ctx);
+            let days = noprop::sample_i32(ctx);
+            let micros = noprop::sample_i64(ctx) % 86_400_000_000;
+            Value::Interval(Interval::new(months, days, micros))
         }
         Type::Null => Value::Null,
     }

@@ -306,6 +306,8 @@ fn parse_schema(input: JsonValue<'_, '_>) -> Result<Schema, String> {
             "binary" => DataType::Binary,
             "string" => DataType::String,
             "timestamp" => DataType::Timestamp,
+            "date" => DataType::Date,
+            "time" => DataType::Time,
             "variant" => DataType::Variant,
             _ => return Err(format!("unsupported iceberg column type: type={kind}")),
         };

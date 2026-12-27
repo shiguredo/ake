@@ -26,6 +26,14 @@ pub enum DataType {
     ///
     /// Parquet の INT64 (TIMESTAMP 論理型、UTC に正規化済み、単位はマイクロ秒) として保存する。
     Timestamp,
+    /// 日付。1970-01-01 からの日数を、符号付き 32 bit 整数で表す。
+    ///
+    /// Parquet の INT32 (DATE 論理型) として保存する。
+    Date,
+    /// 時刻。真夜中からのマイクロ秒を、符号付き 64 bit 整数で表す。
+    ///
+    /// Parquet の INT64 (TIME 論理型、UTC に正規化せず、単位はマイクロ秒) として保存する。
+    Time,
     /// 半構造化データ (JSON のように、行ごとに形の異なる値)。
     ///
     /// Parquet の VARIANT 論理型を付けたグループとして保存する。グループは BYTE_ARRAY の

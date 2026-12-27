@@ -4351,13 +4351,17 @@ export class IcebergStore {
       throw new TypeError(`Store.query.sql must be a string: actual=${typeof sql}`);
     }
     return this.withSnapshot(
-      (snapshot) =>
-        querySql({
+      async (snapshot) => {
+        // 現在時刻は、エンジンがデータに付ける時刻と同じ論理壁時計を使う。
+        const clock = await this.#store.maintenanceClock();
+        return querySql({
           snapshot,
           sql,
           options,
+          nowMs: clock.wallMs + clock.elapsedMs,
           isRegisteredTable: (table) => this.#tables.has(table),
-        }),
+        });
+      },
       { decrypt: true },
     );
   }

@@ -76,6 +76,46 @@ fn column_type_mismatch_is_rejected() {
     encoder.finish().expect("終了できる");
 }
 
+/// 日付と時刻は、同じ物理型の整数とは別のデータ型として扱う。
+#[test]
+fn date_and_time_are_distinct_from_integers() {
+    let schema = Schema::new(vec![
+        Field::new("day", DataType::Int32),
+        Field::new("clock", DataType::Int64),
+    ])
+    .expect("スキーマは正しい");
+    let mut encoder = ParquetEncoder::new(schema, EncoderOptions::default());
+
+    // INT32 のカラムに日付を渡すと、日付として拒否される
+    let batch = ColumnBatch::new(vec![Column::date(vec![0]), Column::int64(vec![0])])
+        .expect("バッチは正しい");
+    assert_eq!(
+        encoder.append_batch(&batch),
+        Err(Error::ColumnTypeMismatch {
+            index: 0,
+            expected: DataType::Int32,
+            actual: DataType::Date,
+        }),
+        "INT32 のカラムに日付を受け付けた"
+    );
+
+    // INT64 のカラムに時刻を渡すと、時刻として拒否される
+    let batch = ColumnBatch::new(vec![Column::int32(vec![0]), Column::time(vec![0])])
+        .expect("バッチは正しい");
+    assert_eq!(
+        encoder.append_batch(&batch),
+        Err(Error::ColumnTypeMismatch {
+            index: 1,
+            expected: DataType::Int64,
+            actual: DataType::Time,
+        }),
+        "INT64 のカラムに時刻を受け付けた"
+    );
+
+    // 拒否したバッチの行は残っていない
+    assert_eq!(encoder.buffered_rows(), 0, "拒否したバッチの行が残っている");
+}
+
 /// ローグループの概算サイズが上限を超える追加は拒否され、ローグループを確定すれば再び追加できる。
 #[test]
 fn row_group_size_limit_is_enforced() {

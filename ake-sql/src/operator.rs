@@ -31,6 +31,8 @@ pub enum BinaryOp {
     IntDiv,
     /// 剰余。
     Mod,
+    /// 文字列またはバイト列の連結。
+    Concat,
 }
 
 impl BinaryOp {
@@ -72,6 +74,7 @@ impl BinaryOp {
             Self::Div => "/",
             Self::IntDiv => "//",
             Self::Mod => "%",
+            Self::Concat => "||",
         }
     }
 }
@@ -150,6 +153,7 @@ mod tests {
         assert_eq!(BinaryOp::Eq.symbol(), "=", "等号の表記");
         assert_eq!(BinaryOp::NotEq.symbol(), "<>", "不等号の表記");
         assert_eq!(BinaryOp::IntDiv.symbol(), "//", "整数除算の表記");
+        assert_eq!(BinaryOp::Concat.symbol(), "||", "連結の表記");
         assert_eq!(UnaryOp::Not.symbol(), "NOT", "論理否定の表記");
         assert_eq!(UnaryOp::Neg.symbol(), "-", "符号反転の表記");
         assert_eq!(UnaryOp::Plus.symbol(), "+", "単項加算の表記");
