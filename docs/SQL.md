@@ -282,7 +282,7 @@ Iceberg と Parquet の `date` と `time` のカラムは SQL の `DATE` と `TI
 
 `ts AT TIME ZONE zone` と `timezone(zone, ts)` は、`TIMESTAMP` または `DATE` を指定したタイムゾーンのローカル時刻とみなして `TIMESTAMPTZ` へ直す。`TIMESTAMPTZ` を渡すと、その瞬間を指定したタイムゾーンのローカル時刻へ直して naive な `TIMESTAMP` を返す。`TIME` と数値は渡せない。`zone` は `VARCHAR` または NULL で、IANA のタイムゾーン名だけを受け付ける。名前は大文字小文字を区別せず、`US/Eastern` のような別名も使える。`Z`、`+05:30`、数値、`INTERVAL` は受け付けない。未知名は実行時エラーになる。
 
-タイムゾーンには同梱した IANA Time Zone Database のデータを使う。夏時間の開始で存在しないローカル時刻は、遷移前のオフセットで解釈する。夏時間の終了で曖昧なローカル時刻は、標準時 (後の instant) を選ぶ。たとえば `TIMESTAMP '2024-03-10 02:30:00' AT TIME ZONE 'America/New_York'` は `2024-03-10 07:30:00+00`、`TIMESTAMP '2024-11-03 01:30:00' AT TIME ZONE 'America/New_York'` は `2024-11-03 06:30:00+00` になる。
+タイムゾーンには Ake に同梱した IANA Time Zone Database のデータを使う。同梱データは Ake のリリースごとに更新されるスナップショットであり、実行時に自動では更新されない。夏時間の開始で存在しないローカル時刻は、遷移前のオフセットで解釈する。夏時間の終了で曖昧なローカル時刻は、標準時 (後の instant) を選ぶ。たとえば `TIMESTAMP '2024-03-10 02:30:00' AT TIME ZONE 'America/New_York'` は `2024-03-10 07:30:00+00`、`TIMESTAMP '2024-11-03 01:30:00' AT TIME ZONE 'America/New_York'` は `2024-11-03 06:30:00+00` になる。
 
 `zone` が NULL なら NULL を返す。`ts` が NULL の場合はタイムゾーン名を検査せずに NULL を返す。`AT TIME ZONE` は加減算や文字列連結より強く結合する。右側のタイムゾーン名には基本式だけを書けるため、`'Asia' || '/Tokyo'` を 1 つの名前として使う場合は括弧を付ける。`AT TIME ZONE` と 2 引数 `timezone` の出力カラム名は `timezone(zone, time)` の形になる。`TIMESTAMP '2024-01-01 00:00:00' + INTERVAL '1 day' AT TIME ZONE 'Asia/Tokyo'` は `INTERVAL` に `AT TIME ZONE` が結合するため束縛できない。加算の結果に適用する場合は括弧を付ける。
 

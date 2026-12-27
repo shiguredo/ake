@@ -1,0 +1,45 @@
+# IANA Time Zone Database の最新リリースを定期確認する
+#
+# - 週に 1 回、https://data.iana.org/time-zones/tzdb/version が返す最新バージョンと
+#   ake-sql/timezone/VERSION の同梱バージョンを比較する
+# - 差があればジョブを失敗させ、タイムゾーンデータの更新が必要であることを知らせる
+# - 更新手順は ake-sql/timezone/README.md を参照する
+# - リポジトリの issues は無効であるため issue は作成せず、失敗の通知と Actions の画面で検知する
+# - curl と標準コマンドだけを使うため runner には ubuntu-slim を使う
+
+name: tzdata-check
+
+on:
+  schedule:
+    # 毎週月曜日の 00:00 UTC (月曜 09:00 JST)
+    - cron: "0 0 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-slim
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: 同梱しているタイムゾーンデータが最新か確かめる
+        run: |
+          set -euo pipefail
+          bundled="$(tr -d '[:space:]' < ake-sql/timezone/VERSION)"
+          latest="$(curl -fsSL https://data.iana.org/time-zones/tzdb/version | tr -d '[:space:]')"
+          echo "bundled=${bundled} latest=${latest}"
+          if [ "${bundled}" = "${latest}" ]; then
+            exit 0
+          fi
+          {
+            echo "## タイムゾーンデータの更新が必要"
+            echo ""
+            echo "同梱: \`${bundled}\`"
+            echo "最新: \`${latest}\`"
+            echo ""
+            echo "更新手順は \`ake-sql/timezone/README.md\` を参照する。"
+          } >> "${GITHUB_STEP_SUMMARY}"
+          echo "timezone data is outdated: bundled=${bundled} latest=${latest}" >&2
+          exit 1
