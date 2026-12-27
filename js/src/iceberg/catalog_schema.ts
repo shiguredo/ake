@@ -567,8 +567,8 @@ export function fieldIdsOfMetadata(metadataBytes: Uint8Array): TableFieldIds | u
 /**
  * ユーザーのカラム定義を返す
  *
- * JSON 固有の型を含むスキーマをスカラーテーブルとして扱わない。Iceberg の timestamp は
- * UTC の instant であり、JS の timestamp として扱えるため拒否しない。
+ * JSON 固有の型を含むスキーマをスカラーテーブルとして扱わない。Iceberg の timestamptz は
+ * UTC の瞬間を表すので、JS の timestamp として扱える。
  */
 export function userFieldsOfMetadata(
   metadataBytes: Uint8Array,

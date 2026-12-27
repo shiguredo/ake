@@ -2,22 +2,36 @@
 
 import { assert, test } from "vite-plus/test";
 
-import type { CatalogDeleteFile } from "../src/iceberg/catalog.ts";
-import { currentSnapshotTotalFilesSizeOfMetadata } from "../src/iceberg/catalog_schema.ts";
+import {
+  currentSnapshotTotalFilesSizeOfMetadata,
+  partitionHistoryOfMetadata,
+} from "../src/iceberg/catalog_schema.ts";
 import {
   capacityWindowKeyOf,
   normalizeIcebergRetention,
+  oldestCapacityWindowOf,
   tableMaxAgeMsOf,
 } from "../src/iceberg/retention.ts";
 import {
+  expiredSegmentPathsOf,
   isRetiredCapacitySegment,
   isUnpublishedSegment,
   normalizeSnapshotRetention,
   normalizeUnsupportedOptions,
+  partitionRetiredCapacityWindows,
   validateDeletionVectors,
 } from "../src/iceberg/store.ts";
-import { Store } from "../src/index.ts";
-import type { SegmentInfo } from "../src/store.ts";
+import { PartitionSpecMismatchError, Store } from "../src/index.ts";
+import type { CatalogDeleteFile, CatalogRecord, SegmentInfo } from "../src/index.ts";
+import { columnsFromBatch, fieldsOf } from "../src/schema.ts";
+import { MemoryStorage } from "../src/storage/memory.ts";
+import {
+  HOUR_MS,
+  TABLE,
+  snapshotOf,
+  snapshotWithCatalog,
+  startTestEngine,
+} from "./helpers/iceberg_records.ts";
 
 /** 設定の検証で拒否されたエラーを取り出す */
 async function errorOf(operation: Promise<unknown>): Promise<unknown> {
@@ -407,6 +421,210 @@ function segmentOf(overrides: Partial<SegmentInfo> = {}): SegmentInfo {
     ...overrides,
   };
 }
+
+/** 一時的な ID や行数を除き、パスから復元する情報だけを比較する */
+function recoveredKeysOf(segments: readonly SegmentInfo[]) {
+  return segments.map((segment) => [
+    segment.path,
+    segment.partitionSpecId,
+    segment.partitionIsTime,
+    segment.partitionStartMs,
+    segment.sequence,
+    segment.lastSequence,
+  ]);
+}
+
+test("復旧直後のテーブル登録前でも、書き込み時の spec で期限と容量の削除対象を分ける", async () => {
+  // 1 月 2 日 00:00 始まりの 2 つの spec では、取り込み用フィールドの位置と幅が異なる。
+  // 最後の spec は発生日と地域だけなので、どの時点でも削除対象にしない。
+  const startMs = 24 * HOUR_MS;
+  const schema = { event_day: "int64?", region: "string" } as const;
+  const fields = fieldsOf(schema);
+  const values = [
+    { column: "event_day", transform: "identity" },
+    { column: "region", transform: "identity" },
+  ] as const;
+  const specs = [
+    [...values, { transform: "hour" }],
+    [{ transform: "day" }, ...values],
+    values,
+  ] as const;
+  const { columns } = columnsFromBatch(fields, {
+    event_day: [-1n, 0n, 0n, 1n, undefined],
+    region: ["東", "東", "西", "東", "東"],
+  });
+  const storage = new MemoryStorage();
+  const runner = await startTestEngine(storage);
+  let written: readonly SegmentInfo[];
+  let record: CatalogRecord;
+  try {
+    const appendAndCommit = async () => {
+      assert.equal(runner.append(TABLE, columns, startMs + HOUR_MS / 2), "ok");
+      await runner.commit();
+    };
+    runner.createTable(TABLE, fields, specs[0]);
+    await appendAndCommit();
+    assert.equal(runner.alterPartition(TABLE, specs[1]), 1);
+    await appendAndCommit();
+    assert.equal(runner.alterPartition(TABLE, specs[2]), 2);
+    await appendAndCommit();
+    const snapshot = await snapshotWithCatalog(runner, storage, schema, specs);
+    try {
+      const current = snapshot.records.get(TABLE);
+      assert.isDefined(current);
+      record = current;
+      written = snapshot.segments;
+    } finally {
+      await snapshot.close();
+    }
+  } finally {
+    await runner.close();
+  }
+
+  const history = partitionHistoryOfMetadata(record.metadataBytes);
+  assert.isDefined(history);
+  assert.deepEqual(history.specs, specs);
+  const pathsOf = (specId: number) =>
+    written.filter((segment) => segment.partitionSpecId === specId).map((segment) => segment.path);
+  const hourly = pathsOf(0);
+  const daily = pathsOf(1);
+  assert.deepEqual([hourly.length, daily.length, pathsOf(2).length], [5, 5, 5]);
+  const dayEnd = BigInt(startMs * 2);
+  const oldest = oldestCapacityWindowOf(
+    [{ table: TABLE, files: record.dataFiles }],
+    (_table, specId) => history.specs[specId],
+    dayEnd,
+    new Set(),
+  );
+  assert.isDefined(oldest);
+  assert.sameMembers(
+    oldest.files.map((file) => file.relativePath),
+    hourly,
+  );
+
+  // 起動時の容量削除の復旧は openTable() を待たない。エンジンに履歴を登録せずに、
+  // パスから復旧したセグメントとカタログから読んだ履歴だけで対象を特定する。
+  const reopened = await startTestEngine(storage);
+  try {
+    const snapshot = snapshotOf(reopened.segments(), storage);
+    try {
+      const { segments } = snapshot;
+      assert.sameDeepMembers(recoveredKeysOf(segments), recoveredKeysOf(written));
+      const histories = new Map([[TABLE, history]]);
+      const expiredAt = (cutoff: bigint) =>
+        expiredSegmentPathsOf(segments, histories, new Map([[TABLE, cutoff]]), new Set());
+      const hourEnd = BigInt(startMs + HOUR_MS);
+      assert.isEmpty(expiredAt(hourEnd - 1n));
+      assert.deepEqual(expiredAt(hourEnd), new Set(hourly));
+      assert.deepEqual(expiredAt(dayEnd), new Set([...hourly, ...daily]));
+      // 時計が戻ったときは、時間の締め切りではなく、容量で落とした組だけを外す。
+      const retired = new Set([capacityWindowKeyOf(oldest)]);
+      assert.deepEqual(
+        expiredSegmentPathsOf(segments, histories, new Map(), retired),
+        new Set(hourly),
+      );
+    } finally {
+      await snapshot.close();
+    }
+  } finally {
+    await reopened.close();
+  }
+});
+
+test("パスが矛盾する未公開のセグメントは削除せず、容量で落とした記録も解除しない", () => {
+  const history = {
+    specs: [[{ transform: "hour" }], [{ transform: "day" }]],
+    currentSpecId: 1,
+  } as const;
+  const histories = new Map([["events", history]]);
+  const deadline = new Map([["events", 86_400_000n]]);
+  const retired = new Set([capacityWindowKeyOf({ table: "events", specId: 0, startMs: 0 })]);
+  for (const path of [
+    "tables/other/p/0/000000.parquet",
+    "tables/events/p/v1_0/000000.parquet",
+    "tables/events/p/3600000/000000.parquet",
+    "tables/events/p/t0.null/000000.parquet",
+    "tables/events/p/0/000000.parquet.tmp",
+  ]) {
+    const segments = [segmentOf({ path })];
+    assert.isEmpty(expiredSegmentPathsOf(segments, histories, deadline, new Set()), path);
+    // ここで空集合を返すと、古いファイルを残したまま削除の記録だけを消してしまう。
+    assert.throws(
+      () => {
+        expiredSegmentPathsOf(segments, histories, new Map(), retired);
+      },
+      PartitionSpecMismatchError,
+      /table=events/u,
+      path,
+    );
+  }
+});
+
+test("時計が戻ったときだけ、再び追記できる容量削除の記録を古いファイルに限定する", () => {
+  const hour = 3_600_000;
+  const earlier = { table: "events", specId: 0, startMs: 9 * hour };
+  const current = { table: "events", specId: 0, startMs: 10 * hour };
+  const future = { table: "events", specId: 0, startMs: 11 * hour };
+  const day = { table: "events", specId: 1, startMs: 0 };
+  const windows = [earlier, current, future, day];
+  // 以前の spec の hour を、現在の spec の day と取り違えると、9 時台の扱いが変わる。
+  const history = {
+    specs: [
+      [{ column: "region", transform: "identity" }, { transform: "hour" }],
+      [{ transform: "day" }],
+    ],
+    currentSpecId: 1,
+  } as const;
+  const histories = new Map([["events", history]]);
+  const wallMs = 10 * hour + hour / 2;
+  const restart = partitionRetiredCapacityWindows(windows, histories, { wallMs, elapsedMs: 0 });
+  assert.deepEqual(restart.completed, [earlier]);
+  assert.deepEqual(
+    restart.reopened,
+    new Set([current, future, day].map((window) => capacityWindowKeyOf(window))),
+  );
+
+  // 同じワーカーに合流したタブでは起動時刻だけで判断しない。終了ちょうどなら、
+  // 未確定のセグメントを後で除外するためにウィンドウの記録を残す。
+  const joined = partitionRetiredCapacityWindows(windows, histories, {
+    wallMs,
+    elapsedMs: hour / 2,
+  });
+  assert.deepEqual(joined.completed, [earlier, current]);
+  assert.deepEqual(
+    joined.reopened,
+    new Set([future, day].map((window) => capacityWindowKeyOf(window))),
+  );
+  const later = partitionRetiredCapacityWindows(windows, histories, {
+    wallMs,
+    elapsedMs: 24 * hour,
+  });
+  assert.deepEqual(later.completed, windows);
+  assert.equal(later.reopened.size, 0);
+});
+
+test("書き込み時の spec で容量削除の記録を復元できない場合は記録を解除しない", () => {
+  const histories = new Map([
+    [
+      "events",
+      {
+        specs: [[{ transform: "hour" }], [{ column: "id", transform: "identity" }]],
+        currentSpecId: 1,
+      } as const,
+    ],
+  ]);
+  const clock = { wallMs: 0, elapsedMs: 0 };
+  for (const window of [
+    { table: "other", specId: 0, startMs: 0 },
+    { table: "events", specId: 2, startMs: 0 },
+    { table: "events", specId: 1, startMs: 0 },
+    { table: "events", specId: 0, startMs: 1 },
+  ]) {
+    assert.throws(() => {
+      partitionRetiredCapacityWindows([window], histories, clock);
+    }, PartitionSpecMismatchError);
+  }
+});
 
 test("容量で落としたウィンドウのセグメントを退役として判定する", () => {
   const retiredKey = capacityWindowKeyOf({ table: "events", specId: 0, startMs: 0 });

@@ -66,6 +66,7 @@ import type {
   IcebergStoreInternalOptions,
   IcebergStoreOptions,
 } from "../src/iceberg/store.ts";
+import { storeLockName } from "../src/lock.ts";
 import { IndexedDbPushStateStore } from "../src/remote/push_state.ts";
 import { fieldsOf } from "../src/schema.ts";
 import {
@@ -5806,6 +5807,308 @@ async function compositePartitionScenario(): Promise<Record<string, unknown>> {
   };
 }
 
+/** 実際に読める行と、カタログ上でその行を公開している取り込みウィンドウを返す。 */
+async function publishedWindowRowsOf(store: IcebergStore, directory: string) {
+  const state = await capacityCatalogStateOf(directory, BASIC_TABLE);
+  return {
+    rows: await store.read(BASIC_TABLE),
+    fileCount: state.dataFileCount,
+    windows: windowStartsOf(state),
+  };
+}
+
+/** カタログにまだ版がないテーブルでも、初回の公開時から保持期限を適用する。 */
+async function expiryBeforeFirstCommitScenario(): Promise<Record<string, unknown>> {
+  const directory = newDirectory("expiry-before-first-commit");
+  const catalogName = catalogNameOf(directory);
+  const hourMs = 3_600_000;
+  const store = await openTestStore({
+    ...capacityTestOptionsOf(directory, catalogName),
+    retention: { maxAgeMs: hourMs },
+    initialWallOffsetMs: 10 * hourMs + hourMs / 2 - Date.now(),
+  });
+  try {
+    const table = await store.openTable(BASIC_TABLE, { id: "int32" });
+    // 10:30 の行をワーカーへ送り、公開せずに 12:30 まで進める。10 時台の保持期限は 12:00。
+    table.append({ id: 1 });
+    table.flush();
+    await storeInternalOperations(store).advanceClock(2 * hourMs);
+    table.append({ id: 2 });
+    await store.commit();
+    return await publishedWindowRowsOf(store, directory);
+  } finally {
+    try {
+      await store.close();
+    } finally {
+      await destroyIcebergStorage(directory, catalogName);
+    }
+  }
+}
+
+/** 容量削除時の退役記録で、時計が戻った後の新しい行を除外しないことを確かめる。 */
+async function capacityRestartClockRollbackScenario(
+  commitAt: "sameWindow" | "nextWindow",
+): Promise<Record<string, unknown>> {
+  const directory = newDirectory("capacity-clock-rollback");
+  const catalogName = catalogNameOf(directory);
+  const hourMs = 3_600_000;
+  const openAtTenThirty = () =>
+    openTestStore({
+      ...capacityTestOptionsOf(directory, catalogName),
+      retention: { maxBytes: 1 },
+      initialWallOffsetMs: 10 * hourMs + hourMs / 2 - Date.now(),
+    });
+  const schema = { id: "int32", region: "string" } as const;
+  const partition = [{ transform: "hour" }, { column: "region", transform: "identity" }] as const;
+  const removeAndStop = async () => {
+    const store = await openAtTenThirty();
+    try {
+      const table = await store.openTable(BASIC_TABLE, schema, { partition });
+      table.append({ id: 1, region: "east" });
+      await store.commit();
+      const beforeCompact = await publishedWindowRowsOf(store, directory);
+      // 11:30 になると、容量上限を超えた 10 時台のファイルを compact() が取り除く。
+      await storeInternalOperations(store).advanceClock(hourMs);
+      await store.compact();
+      const afterCompact = await publishedWindowRowsOf(store, directory);
+      return { beforeCompact, afterCompact };
+    } finally {
+      // 通常の close() は追加の commit で退役記録を整理する。代わりに最後の接続を切り、
+      // ワーカーがエンジンを停止してディレクトリの排他ロックを解放するまで待つ。
+      storeInternalOperations(store).terminate();
+      await navigator.locks.request(storeLockName(directory), () => {
+        // 排他ロックを取得できれば停止済みなので、すぐに解放する。
+      });
+    }
+  };
+  try {
+    const { beforeCompact, afterCompact } = await removeAndStop();
+    const reopened = await openAtTenThirty();
+    try {
+      // 再起動後に一度も commit せず、同じ spec と取り込みウィンドウの別の配置に追記する。
+      const table = await reopened.openTable(BASIC_TABLE, schema, { partition });
+      table.append({ id: 2, region: "west" });
+      if (commitAt === "nextWindow") {
+        // 10 時台に書き込み、公開だけを 11:30 に遅らせる。容量判定時の公開済みファイルは
+        // まだ 0 件なので、現在のウィンドウでなくなっても新しい行は削除の対象にならない。
+        table.flush();
+        await storeInternalOperations(reopened).advanceClock(hourMs);
+      }
+      await reopened.commit();
+      return {
+        beforeCompact,
+        afterCompact,
+        afterRestart: await publishedWindowRowsOf(reopened, directory),
+      };
+    } finally {
+      await reopened.close();
+    }
+  } finally {
+    await destroyIcebergStorage(directory, catalogName);
+  }
+}
+
+/**
+ * 発生日と地域でファイルを分けても、保持期限は取り込んだ時間帯で決まることを確かめる。
+ * 発生日はアプリケーション側で UTC の日数に変換し、identity で配置に使う。
+ */
+async function lateEventRetentionScenario(): Promise<Record<string, unknown>> {
+  const directory = newDirectory("late-events");
+  const hourMs = 3_600_000;
+  const dayMs = 24 * hourMs;
+  const dayUs = 86_400_000_000n;
+  const store = await openTestStore({
+    directory,
+    autoCommit: false,
+    compaction: { automatic: false },
+    unsupportedOptions: { backgroundTaskIntervalMs: hourMs },
+    retention: { maxAgeMs: dayMs },
+    // 1970-01-02 10:30 UTC に起動し、実行時間のぶれで正時をまたがないようにする。
+    initialWallOffsetMs: dayMs + 10 * hourMs + hourMs / 2 - Date.now(),
+  });
+  const duckdb = new DuckDbIceberg();
+  try {
+    const table = await store.openTable(
+      BASIC_TABLE,
+      { id: "int32", event_at: "timestamp?", event_day: "int64?", region: "string" },
+      {
+        partition: [
+          { transform: "hour" },
+          { column: "event_day", transform: "identity" },
+          { column: "region", transform: "identity" },
+        ],
+      },
+    );
+    // このシナリオの発生時刻はすべてエポック以降なので、整数除算で日数を求められる。
+    const append = (id: number, eventAt: bigint | undefined, region: string) => {
+      table.append({
+        id,
+        event_at: eventAt,
+        event_day: eventAt === undefined ? undefined : eventAt / dayUs,
+        region,
+      });
+    };
+    append(1, 1n, "east");
+    append(3, 1n, "west");
+    append(4, dayUs, "east");
+    append(5, 2n * dayUs, "east");
+    append(6, undefined, "east");
+    await store.commit();
+    // id 2 を 2 番目のファイルの先頭に置く。統合後は id 1 の後ろに移るので、
+    // 削除ベクターの行位置を 0 から 1 に移さないと id 1 が消え、id 2 が復活する。
+    append(2, 2n, "east");
+    append(7, 3n, "east");
+    await store.commit();
+    // 次の時間帯に届く同じ発生日、地域の行は統合せずに残す。
+    await storeInternalOperations(store).advanceClock(hourMs);
+    append(8, 1n, "east");
+    await store.commit();
+
+    // 読み取りごとに異なる行順だけをそろえ、キーの欠落や値の型の違いは残す。
+    const byId = (left: unknown, right: unknown) =>
+      readNumber(left, "id") - readNumber(right, "id");
+    await duckdb.open();
+    const capture = async (inspectFiles = false) => {
+      // read() と query() はそれぞれスナップショットを開く。比較中に公開版が変わっていないことも確かめる。
+      const version = await currentVersionOf(store, BASIC_TABLE);
+      const rows = await store.read(BASIC_TABLE);
+      const read = rows.toSorted(byId);
+      const result = await store.query("SELECT id, event_at, event_day, region FROM events");
+      const sqlColumns = result.columns.map(({ name, type }) => [name, type]);
+      const sql = Array.from({ length: result.rowCount }, (_, index) => {
+        const row: Record<string, unknown> = {};
+        for (const column of result.columns) {
+          // NULL は有効フラグから復元する。値の配列にある 0 と区別する。
+          // oxlint-disable-next-line unicorn/no-null -- DuckDB の NULL と比較するため
+          row[column.name] = column.validity?.[index] === 0 ? null : column.values[index];
+        }
+        return row;
+      }).toSorted(byId);
+      return store.withSnapshot(async (snapshot) => {
+        const record = snapshot.records.get(BASIC_TABLE);
+        if (record === undefined || record.version !== version) {
+          throw new Error(
+            `published table version changed during read: expected=${version}, actual=${record?.version}`,
+          );
+        }
+        const deleteFiles = [];
+        for (const file of record.deleteFiles ?? []) {
+          deleteFiles.push({ path: file.puffinPath, file: await snapshot.getDeleteFile(file) });
+        }
+        try {
+          await duckdb.register(
+            record,
+            await filesOfRecord(snapshot, BASIC_TABLE, record),
+            deleteFiles,
+          );
+          // epoch_us はタイムゾーンの有無を区別しないので、変換前の型も一緒に読む。
+          const scanned = await duckdb.scan(
+            record.tablePath,
+            record.version,
+            "id, typeof(event_at) AS event_type, epoch_us(event_at) AS event_at, event_day, region",
+          );
+          const duck = [];
+          for (const row of scanned) {
+            if (typeof row !== "object" || row === null) {
+              throw new Error(`expected a DuckDB row object, got ${String(row)}`);
+            }
+            // Arrow の行を自身のキーだけを持つオブジェクトにしてブラウザから返す。
+            duck.push({ ...row });
+          }
+          duck.sort(byId);
+          const files = [];
+          const lineage = [];
+          if (inspectFiles) {
+            // Iceberg を経由せず、削除ベクターの適用前の行を Parquet の物理位置順に読む。
+            for (const file of record.dataFiles) {
+              const { firstRowId, dataSequenceNumber } = file;
+              if (firstRowId === undefined || dataSequenceNumber === undefined) {
+                throw new Error(
+                  `expected row lineage for ${file.relativePath}, got firstRowId=${firstRowId}, dataSequenceNumber=${dataSequenceNumber}`,
+                );
+              }
+              // 削除と統合の版で新しく加わるのは統合出力だけ。元のファイルでは先頭の
+              // 行 ID と物理位置から来歴を復元し、統合出力では保存された行ごとの値を読む。
+              const rewritten = dataSequenceNumber === record.version;
+              const projection = rewritten ? "id, _row_id, _last_updated_sequence_number" : "id";
+              const physicalRows = await duckdb.query(
+                `SELECT ${projection} FROM read_parquet('${file.path}', file_row_number = true) ORDER BY file_row_number`,
+              );
+              const ids = [];
+              for (const [index, row] of physicalRows.entries()) {
+                const id = readNumber(row, "id");
+                ids.push(id);
+                lineage.push({
+                  id,
+                  rowId: rewritten ? readValue(row, "_row_id") : BigInt(firstRowId) + BigInt(index),
+                  sequence: rewritten
+                    ? readValue(row, "_last_updated_sequence_number")
+                    : BigInt(dataSequenceNumber),
+                });
+              }
+              files.push({
+                start: file.partitionStartMs,
+                fileSequence: dataSequenceNumber,
+                ids,
+              });
+            }
+            files.sort((left, right) => (left.ids[0] ?? 0) - (right.ids[0] ?? 0));
+            lineage.sort(byId);
+          }
+          const metadata: unknown = JSON.parse(new TextDecoder().decode(record.metadataBytes));
+          const nextRowId = readValue(metadata, "next-row-id");
+          return {
+            read,
+            sqlColumns,
+            sql,
+            duck,
+            fileCount: record.dataFiles.length,
+            files,
+            lineage,
+            nextRowId,
+          };
+        } finally {
+          await duckdb.dropRegistered();
+        }
+      });
+    };
+    const beforeDelete = await capture();
+    const deleted = await store.deleteWhere(BASIC_TABLE, (row) => row["id"] === 2);
+    const afterDelete = await capture(true);
+    const { compacted, replaced } = await store.compact();
+    const afterCompact = await capture(true);
+    // 翌日の 10:30、11:30、12:30 に保守を行う。起動後の猶予は最初の時点で過ぎている。
+    const advance = async (hours: number) => {
+      await storeInternalOperations(store).advanceClock(hours * hourMs);
+      await store.commit();
+      return capture();
+    };
+    const beforeExpiry = await advance(23);
+    const firstExpired = await advance(1);
+    const allExpired = await advance(1);
+    return {
+      beforeDelete,
+      deleted,
+      afterDelete,
+      compacted: { compacted, replaced },
+      afterCompact,
+      beforeExpiry,
+      firstExpired,
+      allExpired,
+    };
+  } finally {
+    try {
+      await duckdb.close();
+    } finally {
+      try {
+        await store.close();
+      } finally {
+        await IcebergStore.destroy(directory);
+      }
+    }
+  }
+}
+
 /**
  * NULL を含む値 transform のパーティションを、DuckDB から読めることを確かめるシナリオ
  *
@@ -8150,6 +8453,16 @@ const SCENARIOS: readonly {
   { name: "string_identity_partition", run: stringIdentityPartitionScenario },
   { name: "value_transforms", run: valueTransformsScenario },
   { name: "composite_partition", run: compositePartitionScenario },
+  { name: "expiry_before_first_commit", run: expiryBeforeFirstCommitScenario },
+  {
+    name: "capacity_restart_clock_rollback",
+    run: () => capacityRestartClockRollbackScenario("sameWindow"),
+  },
+  {
+    name: "capacity_restart_clock_rollback_delayed",
+    run: () => capacityRestartClockRollbackScenario("nextWindow"),
+  },
+  { name: "late_event_retention", run: lateEventRetentionScenario },
   { name: "null_partition", run: nullPartitionScenario },
   { name: "partition_evolution", run: partitionEvolutionScenario },
   { name: "empty_schema_evolution", run: emptySchemaEvolutionScenario },
