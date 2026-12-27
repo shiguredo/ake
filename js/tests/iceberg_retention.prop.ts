@@ -110,6 +110,30 @@ test.prop([fc.array(specArbitrary, { minLength: 2, maxLength: 5 }), monthArbitra
           ? undefined
           : { table: "a", specId, startMs: BigInt(startMs), endMs, files: [file] },
       );
+      // 発生日だけに記録が一致し、取り込み日の記録と食い違う場合は、どちらの候補にもしない。
+      if (
+        unit !== undefined &&
+        spec.some(
+          (field) =>
+            field.column !== undefined &&
+            (field.transform === "hour" ||
+              field.transform === "day" ||
+              field.transform === "month"),
+        )
+      ) {
+        const mismatched = { ...file, partitionStartMs: eventMs };
+        assert.isDefined(parseSealedSegmentPath(mismatched.relativePath));
+        assert.isUndefined(partitionEndOf(mismatched, lookup));
+        assert.isFalse(isTimeExpired(mismatched, lookup, deadline));
+        assert.isUndefined(
+          oldestCapacityWindowOf(
+            [{ table: "a", files: [mismatched] }],
+            (_table, id) => lookup(id),
+            deadline,
+            new Set(),
+          ),
+        );
+      }
     }
     // 保持期間の下限だけは、最新の spec に限らず履歴全体を満たす必要がある。
     checkMinimumAge(specs, historyMinimumMs);

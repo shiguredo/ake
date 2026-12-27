@@ -561,10 +561,9 @@ test("パスが矛盾する未公開のセグメントは削除せず、容量�
 });
 
 test("時計が戻ったときだけ、再び追記できる容量削除の記録を古いファイルに限定する", () => {
-  const hour = 3_600_000;
-  const earlier = { table: "events", specId: 0, startMs: 9 * hour };
-  const current = { table: "events", specId: 0, startMs: 10 * hour };
-  const future = { table: "events", specId: 0, startMs: 11 * hour };
+  const earlier = { table: "events", specId: 0, startMs: 9 * HOUR_MS };
+  const current = { table: "events", specId: 0, startMs: 10 * HOUR_MS };
+  const future = { table: "events", specId: 0, startMs: 11 * HOUR_MS };
   const day = { table: "events", specId: 1, startMs: 0 };
   const windows = [earlier, current, future, day];
   // 以前の spec の hour を、現在の spec の day と取り違えると、9 時台の扱いが変わる。
@@ -576,7 +575,7 @@ test("時計が戻ったときだけ、再び追記できる容量削除の記�
     currentSpecId: 1,
   } as const;
   const histories = new Map([["events", history]]);
-  const wallMs = 10 * hour + hour / 2;
+  const wallMs = 10 * HOUR_MS + HOUR_MS / 2;
   const restart = partitionRetiredCapacityWindows(windows, histories, { wallMs, elapsedMs: 0 });
   assert.deepEqual(restart.completed, [earlier]);
   assert.deepEqual(
@@ -588,7 +587,7 @@ test("時計が戻ったときだけ、再び追記できる容量削除の記�
   // 未確定のセグメントを後で除外するためにウィンドウの記録を残す。
   const joined = partitionRetiredCapacityWindows(windows, histories, {
     wallMs,
-    elapsedMs: hour / 2,
+    elapsedMs: HOUR_MS / 2,
   });
   assert.deepEqual(joined.completed, [earlier, current]);
   assert.deepEqual(
@@ -597,7 +596,7 @@ test("時計が戻ったときだけ、再び追記できる容量削除の記�
   );
   const later = partitionRetiredCapacityWindows(windows, histories, {
     wallMs,
-    elapsedMs: 24 * hour,
+    elapsedMs: 24 * HOUR_MS,
   });
   assert.deepEqual(later.completed, windows);
   assert.equal(later.reopened.size, 0);

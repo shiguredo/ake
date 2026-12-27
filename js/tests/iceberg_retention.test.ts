@@ -229,6 +229,87 @@ test.each([
   );
 });
 
+test("二つの day が正しい値でも、記録が発生日だけに一致する場合は期限を求めない", () => {
+  const spec = [{ transform: "day" }, { column: "event_at", transform: "day" }] as const;
+  const lookup = () => spec;
+  const relativePath = "tables/a/p/t86400000.t0/000000.parquet";
+  // 取り込み日の記録がパスと一致するときだけ、取り込みウィンドウの終了を求める。
+  assert.equal(
+    partitionEndOf({ relativePath, partitionStartMs: 86_400_000 }, lookup),
+    BigInt(2 * 86_400_000),
+  );
+  // 記録が発生日の値にだけ一致する場合は、取り込み日の根拠にならない。
+  assert.isUndefined(partitionEndOf({ relativePath, partitionStartMs: 0 }, lookup));
+  assert.isUndefined(partitionEndOf({ relativePath }, lookup));
+});
+
+test("時間 transform の上限と月初の境界を受理し、境界外を拒否する", () => {
+  const hourMax = 2_147_483_647 * HOUR_MS;
+  const hourSpec = [{ transform: "hour" }] as const;
+  assert.equal(
+    partitionEndOf(
+      {
+        relativePath: `tables/a/p/${hourMax}/000000.parquet`,
+        partitionStartMs: hourMax,
+      },
+      () => hourSpec,
+    ),
+    BigInt(hourMax + HOUR_MS),
+  );
+  assert.isUndefined(
+    partitionEndOf(
+      {
+        relativePath: `tables/a/p/${2_147_483_648 * HOUR_MS}/000000.parquet`,
+        partitionStartMs: 2_147_483_648 * HOUR_MS,
+      },
+      () => hourSpec,
+    ),
+  );
+  const monthStart = Date.UTC(2024, 0, 1);
+  const monthSpec = [{ transform: "month" }] as const;
+  assert.equal(
+    partitionEndOf(
+      { relativePath: `tables/a/p/${monthStart}/000000.parquet`, partitionStartMs: monthStart },
+      () => monthSpec,
+    ),
+    BigInt(Date.UTC(2024, 1, 1)),
+  );
+  assert.isUndefined(
+    partitionEndOf(
+      {
+        relativePath: `tables/a/p/${monthStart + HOUR_MS}/000000.parquet`,
+        partitionStartMs: monthStart + HOUR_MS,
+      },
+      () => monthSpec,
+    ),
+  );
+});
+
+test("day の開始時刻は安全整数内の最後の境界だけを受理する", () => {
+  const dayMs = 24 * HOUR_MS;
+  const lastSafeDayStart = Math.floor(Number.MAX_SAFE_INTEGER / dayMs) * dayMs;
+  const daySpec = [{ transform: "day" }] as const;
+  assert.equal(
+    partitionEndOf(
+      {
+        relativePath: `tables/a/p/${lastSafeDayStart}/000000.parquet`,
+        partitionStartMs: lastSafeDayStart,
+      },
+      () => daySpec,
+    ),
+    BigInt(lastSafeDayStart + dayMs),
+  );
+  assert.isUndefined(
+    partitionEndOf(
+      {
+        relativePath: `tables/a/p/${lastSafeDayStart + dayMs}/000000.parquet`,
+        partitionStartMs: lastSafeDayStart + dayMs,
+      },
+      () => daySpec,
+    ),
+  );
+});
+
 test.each([
   { name: "0", specId: 0, hours: 1 },
   { name: "v1_0", specId: 1, hours: 24 },
@@ -383,7 +464,9 @@ test("遅れて届いた行を発生日と地域で分けても、時間と容�
         BigInt(eleven),
         new Set(),
       );
-      assert.deepEqual(oldest?.files, tenFiles);
+      const oldestFiles = oldest?.files;
+      assert.isDefined(oldestFiles);
+      assert.sameDeepMembers([...oldestFiles], tenFiles);
 
       // 保持期間が 24 時間なら翌日の 11:00 ちょうどに 3 ファイル、12:00 に残りの 1 ファイルが期限を迎える。
       const expiredAt = (now: number) => {
@@ -500,6 +583,20 @@ test("コンパクションの前後でパスが変わっても、期限切れ�
       (file: typeof fresh) => file.end <= 1,
     ),
     { retained: [empty, current], expired: [before, after] },
+  );
+});
+
+test("同じパスでも版ごとに記録が矛盾するときは、その版だけ期限切れにしない", () => {
+  const file = dataFile(0, "000000");
+  const mismatched = { ...file, partitionStartMs: HOUR_MS };
+  const first = { dataFiles: [file] };
+  const second = { dataFiles: [mismatched] };
+  const third = { dataFiles: [file] };
+  assert.deepEqual(
+    partitionSnapshotsByData([first, second, third], (candidate: typeof file) =>
+      isTimeExpired(candidate, specOf, BigInt(HOUR_MS)),
+    ),
+    { retained: [second], expired: [first, third] },
   );
 });
 

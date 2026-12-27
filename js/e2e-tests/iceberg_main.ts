@@ -437,6 +437,16 @@ async function capacityCatalogStateOf(
   }
 }
 
+/** カタログに保存されている、容量で落とした時間ウィンドウの記録を返す */
+async function retiredCapacityWindowsOf(directory: string) {
+  const catalog = await openCatalog(catalogNameOf(directory));
+  try {
+    return await catalog.loadRetiredCapacityWindows();
+  } finally {
+    catalog.close();
+  }
+}
+
 /** 時間ウィンドウの開始時刻を昇順で返す */
 function windowStartsOf(state: CapacityCatalogState): readonly number[] {
   return [...state.windows.keys()].toSorted((left, right) => left - right);
@@ -5819,7 +5829,7 @@ async function publishedWindowRowsOf(store: IcebergStore, directory: string) {
 
 /** カタログにまだ版がないテーブルでも、初回の公開時から保持期限を適用する。 */
 async function expiryBeforeFirstCommitScenario(): Promise<Record<string, unknown>> {
-  const directory = newDirectory("expiry-before-first-commit");
+  const directory = newDirectory("expiry-first");
   const catalogName = catalogNameOf(directory);
   const hourMs = 3_600_000;
   const store = await openTestStore({
@@ -5835,7 +5845,60 @@ async function expiryBeforeFirstCommitScenario(): Promise<Record<string, unknown
     await storeInternalOperations(store).advanceClock(2 * hourMs);
     table.append({ id: 2 });
     await store.commit();
-    return await publishedWindowRowsOf(store, directory);
+    const state = await capacityCatalogStateOf(directory, BASIC_TABLE);
+    const catalog = await openCatalog(catalogNameOf(directory));
+    try {
+      const current = await catalog.load(BASIC_TABLE);
+      return {
+        rows: await store.read(BASIC_TABLE),
+        fileCount: state.dataFileCount,
+        windows: windowStartsOf(state),
+        version: current?.version,
+        droppedRows: store.droppedRows,
+      };
+    } finally {
+      catalog.close();
+    }
+  } finally {
+    try {
+      await store.close();
+    } finally {
+      await destroyIcebergStorage(directory, catalogName);
+    }
+  }
+}
+
+/** 初回の公開時に全件が期限切れでも、空のテーブルを公開する。 */
+async function expiryBeforeFirstCommitAllScenario(): Promise<Record<string, unknown>> {
+  const directory = newDirectory("expiry-first-all");
+  const catalogName = catalogNameOf(directory);
+  const hourMs = 3_600_000;
+  const store = await openTestStore({
+    ...capacityTestOptionsOf(directory, catalogName),
+    retention: { maxAgeMs: hourMs },
+    initialWallOffsetMs: 10 * hourMs + hourMs / 2 - Date.now(),
+  });
+  try {
+    const table = await store.openTable(BASIC_TABLE, { id: "int32" });
+    // 10:30 の行だけを公開せずに 12:30 まで進める。10 時台の保持期限は 12:00。
+    table.append({ id: 1 });
+    table.flush();
+    await storeInternalOperations(store).advanceClock(2 * hourMs);
+    await store.commit();
+    const state = await capacityCatalogStateOf(directory, BASIC_TABLE);
+    const catalog = await openCatalog(catalogNameOf(directory));
+    try {
+      const current = await catalog.load(BASIC_TABLE);
+      return {
+        tables: await store.tables(),
+        rows: await store.read(BASIC_TABLE),
+        fileCount: state.dataFileCount,
+        version: current?.version,
+        droppedRows: store.droppedRows,
+      };
+    } finally {
+      catalog.close();
+    }
   } finally {
     try {
       await store.close();
@@ -5849,7 +5912,7 @@ async function expiryBeforeFirstCommitScenario(): Promise<Record<string, unknown
 async function capacityRestartClockRollbackScenario(
   commitAt: "sameWindow" | "nextWindow",
 ): Promise<Record<string, unknown>> {
-  const directory = newDirectory("capacity-clock-rollback");
+  const directory = newDirectory("capacity-rollback");
   const catalogName = catalogNameOf(directory);
   const hourMs = 3_600_000;
   const openAtTenThirty = () =>
@@ -5871,7 +5934,11 @@ async function capacityRestartClockRollbackScenario(
       await storeInternalOperations(store).advanceClock(hourMs);
       await store.compact();
       const afterCompact = await publishedWindowRowsOf(store, directory);
-      return { beforeCompact, afterCompact };
+      return {
+        beforeCompact,
+        afterCompact,
+        retiredAfterCompact: await retiredCapacityWindowsOf(directory),
+      };
     } finally {
       // 通常の close() は追加の commit で退役記録を整理する。代わりに最後の接続を切り、
       // ワーカーがエンジンを停止してディレクトリの排他ロックを解放するまで待つ。
@@ -5882,11 +5949,12 @@ async function capacityRestartClockRollbackScenario(
     }
   };
   try {
-    const { beforeCompact, afterCompact } = await removeAndStop();
+    const { beforeCompact, afterCompact, retiredAfterCompact } = await removeAndStop();
     const reopened = await openAtTenThirty();
     try {
       // 再起動後に一度も commit せず、同じ spec と取り込みウィンドウの別の配置に追記する。
       const table = await reopened.openTable(BASIC_TABLE, schema, { partition });
+      const retiredAfterReopen = await retiredCapacityWindowsOf(directory);
       table.append({ id: 2, region: "west" });
       if (commitAt === "nextWindow") {
         // 10 時台に書き込み、公開だけを 11:30 に遅らせる。容量判定時の公開済みファイルは
@@ -5895,10 +5963,17 @@ async function capacityRestartClockRollbackScenario(
         await storeInternalOperations(reopened).advanceClock(hourMs);
       }
       await reopened.commit();
+      const afterRestart = await publishedWindowRowsOf(reopened, directory);
+      // 公開直後は容量削除を追加しない。次の保守では、完了済みのウィンドウだけを選ぶ。
+      await reopened.compact();
       return {
         beforeCompact,
         afterCompact,
-        afterRestart: await publishedWindowRowsOf(reopened, directory),
+        retiredAfterCompact,
+        retiredAfterReopen,
+        afterRestart,
+        afterRestartCompact: await publishedWindowRowsOf(reopened, directory),
+        droppedRows: reopened.droppedRows,
       };
     } finally {
       await reopened.close();
@@ -5988,7 +6063,7 @@ async function lateEventRetentionScenario(): Promise<Record<string, unknown>> {
         const record = snapshot.records.get(BASIC_TABLE);
         if (record === undefined || record.version !== version) {
           throw new Error(
-            `published table version changed during read: expected=${version}, actual=${record?.version}`,
+            `読み取り中に公開済みテーブルの版が変わった: 期待=${version}, 実際=${record?.version}`,
           );
         }
         const deleteFiles = [];
@@ -6010,7 +6085,7 @@ async function lateEventRetentionScenario(): Promise<Record<string, unknown>> {
           const duck = [];
           for (const row of scanned) {
             if (typeof row !== "object" || row === null) {
-              throw new Error(`expected a DuckDB row object, got ${String(row)}`);
+              throw new Error(`DuckDB の行がオブジェクトではない: 実際=${String(row)}`);
             }
             // Arrow の行を自身のキーだけを持つオブジェクトにしてブラウザから返す。
             duck.push({ ...row });
@@ -6024,7 +6099,7 @@ async function lateEventRetentionScenario(): Promise<Record<string, unknown>> {
               const { firstRowId, dataSequenceNumber } = file;
               if (firstRowId === undefined || dataSequenceNumber === undefined) {
                 throw new Error(
-                  `expected row lineage for ${file.relativePath}, got firstRowId=${firstRowId}, dataSequenceNumber=${dataSequenceNumber}`,
+                  `行来歴が欠けている: パス=${file.relativePath}, firstRowId=${firstRowId}, dataSequenceNumber=${dataSequenceNumber}`,
                 );
               }
               // 削除と統合の版で新しく加わるのは統合出力だけ。元のファイルでは先頭の
@@ -6048,7 +6123,7 @@ async function lateEventRetentionScenario(): Promise<Record<string, unknown>> {
               }
               files.push({
                 start: file.partitionStartMs,
-                fileSequence: dataSequenceNumber,
+                dataSequenceNumber,
                 ids,
               });
             }
@@ -6072,7 +6147,7 @@ async function lateEventRetentionScenario(): Promise<Record<string, unknown>> {
         }
       });
     };
-    const beforeDelete = await capture();
+    const beforeDelete = await capture(true);
     const deleted = await store.deleteWhere(BASIC_TABLE, (row) => row["id"] === 2);
     const afterDelete = await capture(true);
     const { compacted, replaced } = await store.compact();
@@ -8454,6 +8529,7 @@ const SCENARIOS: readonly {
   { name: "value_transforms", run: valueTransformsScenario },
   { name: "composite_partition", run: compositePartitionScenario },
   { name: "expiry_before_first_commit", run: expiryBeforeFirstCommitScenario },
+  { name: "expiry_before_first_commit_all", run: expiryBeforeFirstCommitAllScenario },
   {
     name: "capacity_restart_clock_rollback",
     run: () => capacityRestartClockRollbackScenario("sameWindow"),

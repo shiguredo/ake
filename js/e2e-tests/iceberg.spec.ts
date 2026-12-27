@@ -940,7 +940,26 @@ test("初回の commit までに保持期限を過ぎた取り込みウィンド
   const result = scenarioOf(results, "expiry_before_first_commit");
   assertSucceeded(result);
   // 10 時台の行はすでに期限切れであり、最初の公開版から 12 時台の行だけが見える。
-  assert.deepEqual(result.details, { rows: [{ id: 2 }], fileCount: 1, windows: [12 * 3_600_000] });
+  assert.deepEqual(result.details, {
+    rows: [{ id: 2 }],
+    fileCount: 1,
+    windows: [12 * 3_600_000],
+    version: 1,
+    droppedRows: 0,
+  });
+});
+
+test("初回の公開時に全件が期限切れでも、空のテーブルを公開する", async ({ page }) => {
+  const results = await runScenarios(page, ["expiry_before_first_commit_all"], false);
+  const result = scenarioOf(results, "expiry_before_first_commit_all");
+  assertSucceeded(result);
+  assert.deepEqual(result.details, {
+    tables: ["events"],
+    rows: [],
+    fileCount: 0,
+    version: 1,
+    droppedRows: 0,
+  });
 });
 
 test("容量削除後に時計が戻って再起動しても、同じ時間帯の別の地域への追記を公開できる", async ({
@@ -959,7 +978,14 @@ test("容量削除後に時計が戻って再起動しても、同じ時間帯�
       {
         beforeCompact: { rows: [{ id: 1, region: "east" }], fileCount: 1, windows: [ten] },
         afterCompact: { rows: [], fileCount: 0, windows: [] },
+        retiredAfterCompact: [{ table: "events", specId: 0, startMs: ten }],
+        retiredAfterReopen: [],
         afterRestart: { rows: [{ id: 2, region: "west" }], fileCount: 1, windows: [ten] },
+        afterRestartCompact:
+          name === "capacity_restart_clock_rollback"
+            ? { rows: [{ id: 2, region: "west" }], fileCount: 1, windows: [ten] }
+            : { rows: [], fileCount: 0, windows: [] },
+        droppedRows: 0,
       },
       name,
     );
@@ -1002,7 +1028,7 @@ test("発生日や地域が異なる行も、削除とコンパクションの�
     assert.equal(stage["fileCount"], fileCount, name);
     // 削除、統合、期限切れでは新しい行 ID を消費せず、空になっても再利用しない。
     assert.equal(stage["nextRowId"], 8, name);
-    assert.deepEqual(stage["read"], expected, `${name}: read`);
+    assert.deepEqual(stage["read"], expected, `${name}: 読み取り`);
     // 0 行になっても SQL が返すカラム名、順序、型は変わらない。
     assert.deepEqual(
       stage["sqlColumns"],
@@ -1033,25 +1059,26 @@ test("発生日や地域が異なる行も、削除とコンパクションの�
   }
   // 取り込みウィンドウ、発生日、地域が一致した 2 ファイルだけがまとまる。
   // 削除した id 2 の物理位置は 0 から 1 に変わるが、上の読み取りではどちらも現れない。
-  const { afterDelete, afterCompact } = details;
+  const { beforeDelete, afterDelete, afterCompact } = details;
+  assert.ok(isRecord(beforeDelete));
   assert.ok(isRecord(afterDelete));
   assert.ok(isRecord(afterCompact));
   const hourMs = 3_600_000;
   const ten = (24 + 10) * hourMs;
   const otherFiles = [
-    { start: ten, fileSequence: 1, ids: [3] },
-    { start: ten, fileSequence: 1, ids: [4] },
-    { start: ten, fileSequence: 1, ids: [5] },
-    { start: ten, fileSequence: 1, ids: [6] },
-    { start: ten + hourMs, fileSequence: 3, ids: [8] },
+    { start: ten, dataSequenceNumber: 1, ids: [3] },
+    { start: ten, dataSequenceNumber: 1, ids: [4] },
+    { start: ten, dataSequenceNumber: 1, ids: [5] },
+    { start: ten, dataSequenceNumber: 1, ids: [6] },
+    { start: ten + hourMs, dataSequenceNumber: 3, ids: [8] },
   ];
   assert.deepEqual(afterDelete["files"], [
-    { start: ten, fileSequence: 1, ids: [1] },
-    { start: ten, fileSequence: 2, ids: [2, 7] },
+    { start: ten, dataSequenceNumber: 1, ids: [1] },
+    { start: ten, dataSequenceNumber: 2, ids: [2, 7] },
     ...otherFiles,
   ]);
   assert.deepEqual(afterCompact["files"], [
-    { start: ten, fileSequence: 5, ids: [1, 2, 7] },
+    { start: ten, dataSequenceNumber: 5, ids: [1, 2, 7] },
     ...otherFiles,
   ]);
   // 統合でファイルの連番は変わるが、削除された行も含めて各行の ID と最終更新連番は変わらない。
@@ -1068,6 +1095,8 @@ test("発生日や地域が異なる行も、削除とコンパクションの�
     new Set(lineage.map((row) => row["rowId"])),
     new Set([0n, 1n, 2n, 3n, 4n, 5n, 6n, 7n]),
   );
+  // 削除そのものが、残る行の行 ID と最終更新連番を変えていないことを確認する。
+  assert.deepEqual(recordsOf(beforeDelete["lineage"]), lineage);
   assert.deepEqual(afterCompact["lineage"], lineage);
 });
 

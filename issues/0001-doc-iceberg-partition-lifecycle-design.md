@@ -18,7 +18,7 @@
 - `js/src/partition.ts` の `validatePartition()` と `validatePartitionField()` は、時間 transform を最大 1 つに制限し、アプリケーションが定義したカラムを変換元として受け付けない。これは Iceberg v3 ではなく Ake の制約である
 - `js/src/iceberg/catalog_schema.ts` の `partitionHistoryOfMetadata()` は、合成カラム `_ake_partition_start` を変換元とする時間 transform を、`column` を省略した定義に復元する。アプリケーションが定義したカラムの時間 transform は復元できない
 - `ake/src/engine.rs` の `Engine::append_composite()` は、時間 transform があればウィンドウの開始時刻を、値 transform だけならバッチを受け付けた論理時刻を `_ake_partition_start` に書く
-- `ake-sql-wasm/src/lib.rs` の `parse_schema()` は、入力スキーマの型名 `timestamp` と `timestamptz` をどちらも SQL の `TIMESTAMPTZ` として扱う。JS の `timestamp` は Iceberg の `timestamptz` として保存する。`DATE` と `TIME` は保存できるが、タイムゾーンを持たない `TIMESTAMP` は保存できない
+- `ake-sql-wasm/src/lib.rs` の `parse_schema()` は、入力スキーマの型名 `timestamp` と `timestamptz` をどちらも SQL の `TIMESTAMPTZ` として扱う。JavaScript の `timestamp` は Iceberg の `timestamptz` として保存する。`DATE` と `TIME` は保存できるが、タイムゾーンを持たない `TIMESTAMP` は保存できない
 
 ## 試作と検証
 
@@ -28,19 +28,19 @@
 
 - UTC の 10 時台に取り込んだ 4 行は、昨日の 2 地域分と今日の 1 地域分の 3 ファイルに分かれた。11 時台には、発生日も地域も 10 時台の行と同じでも別の 1 ファイルになった
 - 保持期間を 24 時間にすると、翌日 11 時の 1 ミリ秒前は 0 ファイル、11 時ちょうどは 10 時台の 3 ファイル、12 時は全 4 ファイルが期限切れになった。容量による削除候補も、当日 11 時の時点で 10 時台の 3 ファイルをまとめて選んだ
-- 現行の `partitionWindowOf()` は複合キーのパスだけでは取り込み開始時刻を取得できない。カタログの `partitionStartMs` がなければ、期限を判定できなかった
+- 複合キーでは、パスだけから取り込み開始時刻を特定できない。カタログの `partitionStartMs` がなければ、期限を判定しない
 
 ### 将来の spec で確認したこと
 
 同じテストファイルで、公開 API を通さずに `day(event_at)` を含む spec を保持判定に渡した。従来は時間 transform の数だけを見ていたため、発生日だけならそれを期限の基準にし、取り込み用の `hour` と併用すると期限を求められなかった。
 
-`js/src/iceberg/retention.ts` の `ingestionTimeTransformOf()` で、`column` を省略した時間 transform だけを取り込み用とみなすと、この 2 件を区別できた。発生日と取り込み単位がともに `day` の場合も、書き込み時の spec で終了時刻を求められた。`day(event_at)` を指定して書き込み、履歴を復元する機能はまだない。
+`js/src/iceberg/retention.ts` の `ingestionTimeFieldOf()` で、`column` を省略した時間 transform だけを取り込み用とみなすと、この 2 件を区別できた。発生日と取り込み単位がともに `day` の場合も、書き込み時の spec で終了時刻を求められた。`day(event_at)` を指定して書き込み、履歴を復元する機能はまだない。
 
 ### ブラウザで確認すること
 
 `js/e2e-tests/iceberg_main.ts` の `lateEventRetentionScenario()` と `js/e2e-tests/iceberg.spec.ts` に、現行の `identity(event_day)` を使う E2E を追加した。過去、当日、未来、NULL の発生時刻を含む行を使い、削除前、`deleteWhere()` 後、コンパクション後、翌日の 10 時半、11 時半、12 時半の 6 段階で `read()`、Ake SQL、DuckDB の結果を比較する。統合後は Parquet を直接読み、削除ベクターを適用する前の行の配置も確認する。
 
-GitHub Actions では未実行。ローカルで確認したのはファイルの配置と削除候補の判定までで、ブラウザでの削除後の読み取りや物理ファイルの回収は未確認である。
+GitHub Actions では未実行。ローカルでは、ファイルの配置と削除候補の判定に加え、統合後の行来歴と削除ベクターを手動で確認した。ブラウザでの削除後の読み取りや物理ファイルの回収は未確認である。
 
 ## 設計方針
 

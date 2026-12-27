@@ -24,6 +24,7 @@ test("書き直し元の連番や時間キーをエンジンが復元できな�
   for (const path of [
     "tables/events/p/0/000007-r5-3.parquet",
     "tables/events/p/0/000007-r03-5.parquet",
+    "tables/events/p/0/000007-r3-5-8.parquet",
     "tables/events/p/0/000007-r3-5-r8-6.parquet",
     "tables/events/p/0/000007-r3-18446744073709551616.parquet",
     "tables/events/p/18446744073709551616/000007.parquet",
