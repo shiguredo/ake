@@ -8,6 +8,7 @@ import { assert, test } from "vite-plus/test";
 import {
   fromCatalogStatistics,
   retiredCapacityWindowsOf,
+  storedPartitionHistoryOf,
   toCatalogStatistics,
   withVersionHint,
 } from "../src/iceberg/catalog.ts";
@@ -116,5 +117,27 @@ test("容量で落としたウィンドウの保存値を検証する", () => {
     assert.throws(() => {
       retiredCapacityWindowsOf([{ table: "events", specId: 0, startMs }]);
     }, /field=startMs/u);
+  }
+});
+
+test("初回の公開前に保存した spec の履歴を検証して戻す", () => {
+  const history = {
+    specs: [
+      [{ transform: "hour" }],
+      [{ transform: "day" }, { column: "region", transform: "identity" }],
+    ],
+    currentSpecId: 1,
+  } as const;
+  assert.deepEqual(storedPartitionHistoryOf(history), history);
+  // 履歴が空、現在の spec ID が範囲外、未知の transform は復元しない。
+  for (const invalid of [
+    undefined,
+    {},
+    { specs: [], currentSpecId: 0 },
+    { specs: [[{ transform: "hour" }]], currentSpecId: 1 },
+    { specs: [[{ transform: "unknown" }]], currentSpecId: 0 },
+    { specs: [[{ transform: "hour", column: 1 }]], currentSpecId: 0 },
+  ]) {
+    assert.isUndefined(storedPartitionHistoryOf(invalid));
   }
 });

@@ -1438,6 +1438,16 @@ export class IcebergStore {
   }
   /** このストアで登録したテーブル */
   readonly #tables = new Map<string, RegisteredTable>();
+  /**
+   * 初回の公開前に復旧したが、書き込み時の spec を証明できないテーブル
+   *
+   * 以前の版が確定した未公開セグメントには spec の履歴が残っていない。登録時の spec を
+   * 当て直して期限を判定すると、データを早く削除するおそれがあるため、明示的に解決する
+   * まで自動の回収対象から外す。
+   */
+  readonly #unverifiedPartitionHistories = new Set<string>();
+  /** 初回の公開前に、期限切れで除いた未公開セグメントを持つテーブル */
+  readonly #expiredBeforeFirstPublication = new Set<string>();
   /** スキーマを広げたが、まだカタログを新しいスキーマにしていないテーブル */
   readonly #pendingSchemaChanges = new Set<string>();
   /** 別のタブが公開したスキーマを取り込んだが、未公開セグメントをまだ書き直していないテーブル */
@@ -1768,12 +1778,20 @@ export class IcebergStore {
     }
     // カタログに履歴があれば、それをエンジンへ渡して、古い spec のデータファイルも
     // 作成時の spec のまま読めるようにする
-    const { partitions, fieldIds } = this.#registrationFor(
+    const partitionRegistration = this.#registrationFor(
       name,
       record,
       partition,
       fields,
       recovered?.fieldIds,
+    );
+    const { fieldIds } = partitionRegistration;
+    const partitions = await this.#ensurePartitionHistoryForRegistration(
+      name,
+      record,
+      registered,
+      recovered,
+      partitionRegistration.partitions,
     );
     ensureRetentionCovers(name, partitions.specs, age);
     // 共有しているエンジンの既存の登録とスキーマが合わない場合、ワーカーはエンジンを
@@ -1898,12 +1916,20 @@ export class IcebergStore {
         : undefined;
     // JSON テーブルのパーティションは時間 transform だけであり、カラムを使わないため、
     // spec の検証にフィールドの型は要らない
-    const { partitions, fieldIds } = this.#registrationFor(
+    const partitionRegistration = this.#registrationFor(
       name,
       record,
       partition,
       [],
       recovered?.fieldIds,
+    );
+    const { fieldIds } = partitionRegistration;
+    const partitions = await this.#ensurePartitionHistoryForRegistration(
+      name,
+      record,
+      registered,
+      recovered,
+      partitionRegistration.partitions,
     );
     // JSON テーブルのエンジンは 1 つの spec で作るため、カタログの履歴も 1 つでなければ
     // ならない。2 つ以上あると、古い spec のパスをエンジンが復旧できない
@@ -2581,6 +2607,47 @@ export class IcebergStore {
       throw new PartitionSpecMismatchError(name);
     }
     return { partitions, ...(fieldIds === undefined ? {} : { fieldIds }) };
+  }
+
+  /**
+   * 初回登録時の spec 履歴を永続化し、再登録時には保存した履歴と照合する
+   *
+   * カタログに版が無い間は metadata.json の履歴が使えない。最初の登録で履歴を保存し、
+   * 確定したファイルの書き込み時の spec を再起動後も特定できるようにする。
+   */
+  async #ensurePartitionHistoryForRegistration(
+    name: string,
+    record: CatalogRecord | undefined,
+    registered: RegisteredTable | undefined,
+    recovered: unknown,
+    partitions: PartitionHistory,
+  ): Promise<PartitionHistory> {
+    if (record !== undefined || registered !== undefined) {
+      return partitions;
+    }
+    let stored: PartitionHistory | undefined;
+    if (recovered === undefined) {
+      const ensured = await this.#catalog.ensurePartitionHistory(name, partitions);
+      stored = ensured.history;
+    } else {
+      stored = await this.#catalog.loadPartitionHistory(name);
+    }
+    if (stored === undefined) {
+      // 以前の版が確定したファイルの spec は Footer から復元できない。登録時の spec を
+      // 当て直すと誤った期限で回収するおそれがあるため、自動の回収対象から外す。
+      this.#unverifiedPartitionHistories.add(name);
+      return partitions;
+    }
+    if (
+      stored.currentSpecId !== partitions.currentSpecId ||
+      stored.specs.length !== partitions.specs.length ||
+      !stored.specs.every((spec, index) =>
+        isSamePartitionDefinition(spec, partitions.specs[index] ?? []),
+      )
+    ) {
+      throw new PartitionSpecMismatchError(name);
+    }
+    return stored;
   }
 
   /**
@@ -3348,10 +3415,12 @@ export class IcebergStore {
       histories.set(table, registered.partitions);
     }
     for (const table of await this.#catalog.listTables()) {
-      const current = await this.#catalog.load(table);
-      currents.set(table, current);
-      if (!histories.has(table) && current !== undefined) {
-        histories.set(table, partitionHistoryOfMetadata(current.metadataBytes));
+      if (!this.#unverifiedPartitionHistories.has(table)) {
+        const current = await this.#catalog.load(table);
+        currents.set(table, current);
+        if (!histories.has(table) && current !== undefined) {
+          histories.set(table, partitionHistoryOfMetadata(current.metadataBytes));
+        }
       }
     }
     const specOf = (table: string, specId: number): readonly PartitionDefinition[] | undefined =>
@@ -3360,9 +3429,11 @@ export class IcebergStore {
     // 初回の公開前も含め、起動後の猶予を過ぎたテーブルの締め切りを求める。
     const deadlines = new Map<string, bigint>();
     for (const table of histories.keys()) {
-      const deadline = expiryCutoffOf(ages.get(table) ?? maxAgeMs, clock);
-      if (deadline !== undefined) {
-        deadlines.set(table, deadline);
+      if (!this.#unverifiedPartitionHistories.has(table)) {
+        const deadline = expiryCutoffOf(ages.get(table) ?? maxAgeMs, clock);
+        if (deadline !== undefined) {
+          deadlines.set(table, deadline);
+        }
       }
     }
 
@@ -3387,6 +3458,12 @@ export class IcebergStore {
       deadlines,
       capacityWindows,
     );
+    for (const path of expiredSegments) {
+      const partition = parseSealedSegmentPath(path);
+      if (partition !== undefined && this.#tables.has(partition.table)) {
+        this.#expiredBeforeFirstPublication.add(partition.table);
+      }
+    }
 
     // 時間と容量による削除をテーブルごとに 1 つの版へまとめる。現行版のパスだけでは、
     // 過去版にしかないファイルや、版の間で開始時刻の記録が食い違うファイルを判定できない。
@@ -3803,7 +3880,8 @@ export class IcebergStore {
    * その snapshot が閉じるまでコミットを待たせる。
    *
    * OPFS へのコミットが成功しても、カタログの公開に失敗した場合はリジェクトする。
-   * そのデータは同じセッションの次の自動コミットまたは明示的な commit で公開される。
+   * そのデータは同じセッションの次の自動コミットまたは明示的な commit で、保持対象なら
+   * 公開を再試行する。
    * 公開できていないデータは、ストアを閉じたときや再起動したときの GC で削除されることがある。
    */
   async commit(): Promise<void> {
@@ -3936,7 +4014,9 @@ export class IcebergStore {
           const schemaChanged = this.#pendingSchemaChanges.has(table) && previous !== undefined;
           const partitionChanged =
             this.#pendingPartitionChanges.has(table) && previous !== undefined;
-          if (!unchanged || schemaChanged || partitionChanged) {
+          const expiredBeforeFirstPublication =
+            previous === undefined && this.#expiredBeforeFirstPublication.has(table);
+          if (!unchanged || schemaChanged || partitionChanged || expiredBeforeFirstPublication) {
             const tableSnapshot: Snapshot = {
               segments,
               getFile: snapshot.getFile,
@@ -3956,6 +4036,9 @@ export class IcebergStore {
               ),
             );
           }
+        }
+        for (const { record } of publications) {
+          this.#expiredBeforeFirstPublication.delete(record.table);
         }
         if (publications.length > 0 || supersededPaths.size > 0) {
           // 置き換えた未公開セグメントは、新しい版の公開と同じトランザクションで
