@@ -6104,7 +6104,9 @@ async function lateEventRetentionScenario(): Promise<Record<string, unknown>> {
               }
               // 削除と統合の版で新しく加わるのは統合出力だけ。元のファイルでは先頭の
               // 行 ID と物理位置から来歴を復元し、統合出力では保存された行ごとの値を読む。
-              const rewritten = dataSequenceNumber === record.version;
+              // 初回の版では元のファイルも dataSequenceNumber が版番号と同じになる。
+              // 書き換え出力は 2 版目以降にだけ現れるため、初回の版では保存済みの行来歴を読まない。
+              const rewritten = record.version > 1 && dataSequenceNumber === record.version;
               const projection = rewritten ? "id, _row_id, _last_updated_sequence_number" : "id";
               const physicalRows = await duckdb.query(
                 `SELECT ${projection} FROM read_parquet('${file.path}', file_row_number = true) ORDER BY file_row_number`,

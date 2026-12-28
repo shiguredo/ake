@@ -1786,13 +1786,18 @@ export class IcebergStore {
       recovered?.fieldIds,
     );
     const { fieldIds } = partitionRegistration;
-    const partitions = await this.#ensurePartitionHistoryForRegistration(
-      name,
-      record,
-      registered,
-      recovered,
-      partitionRegistration.partitions,
-    );
+    // 共有エンジンに既存の登録がある場合は、スキーマの不一致を partition spec の
+    // 不一致より先に返すため、エンジンの登録が済んでから履歴を照合する。
+    const deferPartitionHistory = shared.tableType === "createTable";
+    const partitions = deferPartitionHistory
+      ? partitionRegistration.partitions
+      : await this.#ensurePartitionHistoryForRegistration(
+          name,
+          record,
+          registered,
+          recovered,
+          partitionRegistration.partitions,
+        );
     ensureRetentionCovers(name, partitions.specs, age);
     // 共有しているエンジンの既存の登録とスキーマが合わない場合、ワーカーはエンジンを
     // 変更せずに拒否する。末尾への追加でない場合と、NULL を許容しない追加カラムに既定値が
@@ -1808,6 +1813,15 @@ export class IcebergStore {
         ...(fieldIds === undefined ? {} : { fieldIds }),
       })
       .catch((error: unknown) => registrationErrorOf(name, error));
+    if (deferPartitionHistory) {
+      await this.#ensurePartitionHistoryForRegistration(
+        name,
+        record,
+        registered,
+        recovered,
+        partitions,
+      );
+    }
     // 初回公開より先に別のタブが広げた場合、今回の登録自体はスキーマを変更しない。
     // それでも旧セグメントを書き直すため、共有エンジンの追加時の既定値を引き継ぐ。
     // カタログがあるテーブルは公開済みの定義を基準にし、過去の拡張を再適用しない。
@@ -1897,11 +1911,12 @@ export class IcebergStore {
     }
     // このタブにもカタログにも登録が無い初回の登録では、共有エンジンの登録種別を先に
     // 読み、別種別の登録があれば復旧のスキーマ照合より先に拒否する
-    if (record === undefined && registered === undefined) {
-      const shared = await this.#store.inspectTableRegistration(name);
-      if (shared.tableType === "createTable") {
-        throw new TableKindMismatchError(name);
-      }
+    const shared =
+      record === undefined && registered === undefined
+        ? await this.#store.inspectTableRegistration(name)
+        : undefined;
+    if (shared?.tableType === "createTable") {
+      throw new TableKindMismatchError(name);
     }
     // カタログにレコードが無く、このタブでも登録していないテーブルは、再起動で復旧した
     // 未公開セグメントの Footer から field ID を読み取る
@@ -1924,13 +1939,18 @@ export class IcebergStore {
       recovered?.fieldIds,
     );
     const { fieldIds } = partitionRegistration;
-    const partitions = await this.#ensurePartitionHistoryForRegistration(
-      name,
-      record,
-      registered,
-      recovered,
-      partitionRegistration.partitions,
-    );
+    // 共有エンジンに既存の登録がある場合は、スキーマの不一致を partition spec の
+    // 不一致より先に返すため、エンジンの登録が済んでから履歴を照合する。
+    const deferPartitionHistory = shared?.tableType === "createJsonTable";
+    const partitions = deferPartitionHistory
+      ? partitionRegistration.partitions
+      : await this.#ensurePartitionHistoryForRegistration(
+          name,
+          record,
+          registered,
+          recovered,
+          partitionRegistration.partitions,
+        );
     // JSON テーブルのエンジンは 1 つの spec で作るため、カタログの履歴も 1 つでなければ
     // ならない。2 つ以上あると、古い spec のパスをエンジンが復旧できない
     if (partitions.specs.length !== 1) {
@@ -1942,6 +1962,15 @@ export class IcebergStore {
     const table = await this.#store
       .jsonTable(name, schema, { partition, ...(fieldIds === undefined ? {} : { fieldIds }) })
       .catch((error: unknown) => registrationErrorOf(name, error));
+    if (deferPartitionHistory) {
+      await this.#ensurePartitionHistoryForRegistration(
+        name,
+        record,
+        registered,
+        recovered,
+        partitions,
+      );
+    }
     this.#tables.set(name, {
       kind: "json",
       schema,
