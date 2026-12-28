@@ -10,6 +10,7 @@ import {
   retiredCapacityWindowsOf,
   storedPartitionHistoryOf,
   toCatalogStatistics,
+  unverifiedPartitionTablesOf,
   withVersionHint,
 } from "../src/iceberg/catalog.ts";
 import type { CatalogRecord } from "../src/iceberg/catalog.ts";
@@ -139,5 +140,16 @@ test("初回の公開前に保存した spec の履歴を検証して戻す", ()
     { specs: [[{ transform: "hour", column: 1 }]], currentSpecId: 0 },
   ]) {
     assert.isUndefined(storedPartitionHistoryOf(invalid));
+  }
+});
+
+test("自動回収から除外したテーブル名を検証して戻す", () => {
+  const missing: unknown = undefined;
+  assert.deepEqual(unverifiedPartitionTablesOf(missing), []);
+  assert.deepEqual(unverifiedPartitionTablesOf(["events"]), ["events"]);
+  for (const invalid of [["events", ""], [1], "events", {}]) {
+    assert.throws(() => {
+      unverifiedPartitionTablesOf(invalid);
+    }, /unverified partition histories/u);
   }
 });

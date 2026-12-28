@@ -487,6 +487,22 @@ function readValue(row: unknown, column: string): unknown {
   return Reflect.get(row, column);
 }
 
+/** Parquet の物理行に書かれたパーティション開始時刻を、カタログの記録と照合する */
+function assertPhysicalPartitionStart(
+  file: CatalogRecord["dataFiles"][number],
+  row: unknown,
+): void {
+  const physicalStart = readValue(row, "_ake_partition_start");
+  if (
+    file.partitionStartMs !== undefined &&
+    physicalStart !== BigInt(file.partitionStartMs) * 1000n
+  ) {
+    throw new Error(
+      `物理パーティション開始時刻が一致しない: パス=${file.relativePath}, 期待=${BigInt(file.partitionStartMs) * 1000n}, 実際=${String(physicalStart)}`,
+    );
+  }
+}
+
 /** Arrow の行から、数値のカラムを読む */
 function readNumber(row: unknown, column: string): number {
   const value = readValue(row, column);
@@ -5908,6 +5924,87 @@ async function expiryBeforeFirstCommitAllScenario(): Promise<Record<string, unkn
   }
 }
 
+/** 配置履歴を証明できないテーブルは、確認するまで自動回収しない。 */
+async function unverifiedPartitionHistoryScenario(): Promise<Record<string, unknown>> {
+  const directory = newDirectory("unverified");
+  const catalogName = catalogNameOf(directory);
+  const hourMs = 3_600_000;
+  const openAt = (offsetMs: number) =>
+    openTestStore({
+      ...capacityTestOptionsOf(directory, catalogName),
+      retention: { maxAgeMs: hourMs },
+      initialWallOffsetMs: offsetMs - Date.now(),
+    });
+  let store = await openAt(10 * hourMs + hourMs / 2);
+  try {
+    const table = await store.openTable(BASIC_TABLE, { id: "int32" });
+    table.append({ id: 1 });
+    await store.commit();
+    const before = await publishedWindowRowsOf(store, directory);
+    await store.close();
+    // 以前の版が確定した未公開ファイルを再現するため、保存した履歴を未確認にする。
+    const catalog = await openCatalog(catalogName);
+    try {
+      await catalog.setPartitionHistoryUnverified(BASIC_TABLE, true);
+    } finally {
+      catalog.close();
+    }
+    store = await openAt(12 * hourMs + hourMs / 2);
+    await store.openTable(BASIC_TABLE, { id: "int32" });
+    // 再起動後の猶予を過ぎても、未確認のテーブルは自動回収しない。
+    await storeInternalOperations(store).advanceClock(hourMs);
+    await store.commit();
+    const whileUnverified = await publishedWindowRowsOf(store, directory);
+    // 利用者が配置履歴を確認した後は、通常の保持判定に戻す。
+    await store.confirmPartitionHistory(BASIC_TABLE);
+    await store.commit();
+    return {
+      before,
+      whileUnverified,
+      afterConfirm: await publishedWindowRowsOf(store, directory),
+    };
+  } finally {
+    try {
+      await store.close();
+    } finally {
+      await destroyIcebergStorage(directory, catalogName);
+    }
+  }
+}
+
+/** 初回の公開前でも、保存した spec 履歴と異なる指定の再登録を拒否する。 */
+async function partitionHistoryMismatchScenario(): Promise<Record<string, unknown>> {
+  const directory = newDirectory("part-history");
+  const catalogName = catalogNameOf(directory);
+  const hourMs = 3_600_000;
+  const options = {
+    ...capacityTestOptionsOf(directory, catalogName),
+    retention: { maxAgeMs: 24 * hourMs },
+  };
+  let store = await openTestStore(options);
+  try {
+    await store.openTable(BASIC_TABLE, { id: "int32" }, { partition: "hour" });
+  } finally {
+    await store.close();
+  }
+  store = await openTestStore(options);
+  try {
+    let errorName = "none";
+    try {
+      await store.openTable(BASIC_TABLE, { id: "int32" }, { partition: "day" });
+    } catch (error) {
+      errorName = registrationErrorNameOf(error);
+    }
+    return { errorName };
+  } finally {
+    try {
+      await store.close();
+    } finally {
+      await destroyIcebergStorage(directory, catalogName);
+    }
+  }
+}
+
 /** 容量削除時の退役記録で、時計が戻った後の新しい行を除外しないことを確かめる。 */
 async function capacityRestartClockRollbackScenario(
   commitAt: "sameWindow" | "nextWindow",
@@ -6115,13 +6212,16 @@ async function lateEventRetentionScenario(): Promise<Record<string, unknown>> {
               }
               const footer = await readParquetFooter(await snapshot.getFile(segment));
               const rewritten = footer.columns.some((column) => column.name === "_row_id");
-              const projection = rewritten ? "id, _row_id, _last_updated_sequence_number" : "id";
+              const projection = rewritten
+                ? "id, _row_id, _last_updated_sequence_number, _ake_partition_start"
+                : "id, _ake_partition_start";
               const physicalRows = await duckdb.query(
                 `SELECT ${projection} FROM read_parquet('${file.path}', file_row_number = true) ORDER BY file_row_number`,
               );
               const ids = [];
               for (const [index, row] of physicalRows.entries()) {
                 const id = readNumber(row, "id");
+                assertPhysicalPartitionStart(file, row);
                 ids.push(id);
                 lineage.push({
                   id,
@@ -8540,6 +8640,8 @@ const SCENARIOS: readonly {
   { name: "composite_partition", run: compositePartitionScenario },
   { name: "expiry_before_first_commit", run: expiryBeforeFirstCommitScenario },
   { name: "expiry_before_first_commit_all", run: expiryBeforeFirstCommitAllScenario },
+  { name: "unverified_partition_history", run: unverifiedPartitionHistoryScenario },
+  { name: "partition_history_mismatch", run: partitionHistoryMismatchScenario },
   {
     name: "capacity_restart_clock_rollback",
     run: () => capacityRestartClockRollbackScenario("sameWindow"),

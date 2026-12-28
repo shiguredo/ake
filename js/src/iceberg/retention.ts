@@ -305,6 +305,9 @@ function timeWindowEndOf(transform: string, startMs: bigint): bigint | undefined
   switch (transform) {
     case "hour": {
       // ミリ秒が安全な整数でも、エポックからの時間数は Iceberg の int を超え得る。
+      // 根拠: Apache Iceberg Table Spec の "Partition Transforms" 節。hour の結果は
+      // 符号付き 32 bit の int であり、上限は 2,147,483,647 である。仕様はバージョン付きで
+      // 将来変更される可能性がある。
       const hour = BigInt(HOUR_MS);
       return startMs % hour === 0n && startMs / hour <= 2_147_483_647n ? startMs + hour : undefined;
     }

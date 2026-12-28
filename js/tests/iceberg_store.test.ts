@@ -531,7 +531,7 @@ test("復旧直後のテーブル登録前でも、書き込み時の spec で�
   }
 });
 
-test("パスが矛盾する未公開のセグメントは削除せず、容量で落とした記録も解除しない", () => {
+test("パスが矛盾する未公開のセグメントは削除せず、容量で落とした記録も解除せず例外にする", () => {
   const history = {
     specs: [[{ transform: "hour" }], [{ transform: "day" }]],
     currentSpecId: 1,
@@ -602,7 +602,7 @@ test("時計が戻ったときだけ、再び追記できる容量削除の記�
   assert.equal(later.reopened.size, 0);
 });
 
-test("書き込み時の spec で容量削除の記録を復元できない場合は記録を解除しない", () => {
+test("書き込み時の spec で容量削除の記録を復元できない場合は記録を解除せず例外にする", () => {
   const histories = new Map([
     [
       "events",

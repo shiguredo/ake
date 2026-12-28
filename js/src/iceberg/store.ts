@@ -1639,6 +1639,9 @@ export class IcebergStore {
         internal.beforeSchemaRewrite,
       );
       termination.store = icebergStore;
+      for (const table of await catalog.loadUnverifiedPartitionHistories()) {
+        icebergStore.#unverifiedPartitionHistories.add(table);
+      }
       // テスト専用の時計の操作を、包んでいるストアのものとして使えるようにする。配布
       // エントリには含めない
       const runningStore = store;
@@ -2080,6 +2083,20 @@ export class IcebergStore {
     } finally {
       await release();
     }
+  }
+
+  /**
+   * 配置履歴を証明できないとして自動回収から除外したテーブルを、確認済みにする
+   *
+   * 以前の版が確定した未公開ファイルには、書き込み時の partition spec が残っていない。
+   * 利用者が登録時の spec を確認した後に呼ぶと、そのテーブルを通常の保持判定の対象に戻す。
+   */
+  async confirmPartitionHistory(name: string): Promise<void> {
+    if (!this.#tables.has(name)) {
+      throw new RangeError(`unknown table: name=${name}`);
+    }
+    await this.#catalog.setPartitionHistoryUnverified(name, false);
+    this.#unverifiedPartitionHistories.delete(name);
   }
 
   /**
@@ -2665,6 +2682,7 @@ export class IcebergStore {
       // 以前の版が確定したファイルの spec は Footer から復元できない。登録時の spec を
       // 当て直すと誤った期限で回収するおそれがあるため、自動の回収対象から外す。
       this.#unverifiedPartitionHistories.add(name);
+      await this.#catalog.setPartitionHistoryUnverified(name, true);
       return partitions;
     }
     if (
@@ -3489,7 +3507,11 @@ export class IcebergStore {
     );
     for (const path of expiredSegments) {
       const partition = parseSealedSegmentPath(path);
-      if (partition !== undefined && this.#tables.has(partition.table)) {
+      if (
+        partition !== undefined &&
+        this.#tables.has(partition.table) &&
+        !currents.has(partition.table)
+      ) {
         this.#expiredBeforeFirstPublication.add(partition.table);
       }
     }
@@ -3524,6 +3546,8 @@ export class IcebergStore {
       const key = capacityWindowKeyOf(capacityWindow);
       if (!this.#retiredCapacityWindows.has(key)) {
         const startMs = Number(capacityWindow.startMs);
+        // パスと記録の照合で安全な整数に限られているが、壊れた記録で誤った削除を
+        // 避けるよう、ここでも安全な整数であることを確かめる。
         if (!Number.isSafeInteger(startMs)) {
           throw new RangeError(
             `invalid capacity window start time: table=${capacityWindow.table}, specId=${capacityWindow.specId}, startMs=${capacityWindow.startMs}`,

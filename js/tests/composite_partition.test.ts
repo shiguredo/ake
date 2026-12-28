@@ -307,11 +307,13 @@ test("複合キーのパスは、コンポーネントの数と型を厳密に�
     "tables/events/p/t0.unknown/000000.parquet",
     // bucket の値は先頭に 0 を付けない
     "tables/events/p/t0.bucket_01/000000.parquet",
-    // 複合キーでも単一キーと同じ値域と、UTF-8 の正準な表現だけを受け付ける。
+    // 複合キーでも単一キーと同じ値域と、Base64URL の正準な表現だけを受け付ける。
     "tables/events/p/t0.bucket_4294967296/000000.parquet",
     "tables/events/p/t18446744073709551616.null/000000.parquet",
+    // パディングを残した非正準な Base64URL は受け付けない
     "tables/events/p/t0.s_A/000000.parquet",
     "tables/events/p/t0.s_QR/000000.parquet",
+    // 不正な UTF-8 を含む Base64URL は受け付けない
     "tables/events/p/t0.s__w/000000.parquet",
   ]) {
     assert.isUndefined(parseSealedSegmentPath(invalid), `不正なパスを受け入れた: ${invalid}`);

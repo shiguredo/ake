@@ -262,6 +262,24 @@ export function storedPartitionHistoryOf(value: unknown): PartitionHistory | und
   }
 }
 
+/** 保存した、配置履歴を証明できないテーブル名を検証して返す */
+export function unverifiedPartitionTablesOf(value: unknown): readonly string[] {
+  if (value === undefined) {
+    return [];
+  }
+  if (!Array.isArray(value)) {
+    throw new TypeError("invalid unverified partition histories in iceberg catalog");
+  }
+  const tables: string[] = [];
+  for (const table of value) {
+    if (typeof table !== "string" || table === "") {
+      throw new TypeError("invalid unverified partition histories in iceberg catalog");
+    }
+    tables.push(table);
+  }
+  return tables;
+}
+
 /**
  * 容量で落としたウィンドウの保存値を検証して返す
  *
@@ -846,6 +864,46 @@ export class IcebergCatalog {
       throw new TypeError(`invalid partition history in iceberg catalog: table=${table}`);
     }
     return parsed;
+  }
+
+  /** 配置履歴を証明できないとして自動回収から除外したテーブルを読む */
+  async loadUnverifiedPartitionHistories(): Promise<readonly string[]> {
+    const transaction = this.#database.transaction("configuration", "readonly");
+    const value: unknown = await requestResult(
+      transaction.objectStore("configuration").get("unverifiedPartitionHistories"),
+    );
+    await transactionDone(transaction);
+    return unverifiedPartitionTablesOf(value);
+  }
+
+  /** 配置履歴を証明できないテーブルを、自動回収から除外するかどうか保存する */
+  async setPartitionHistoryUnverified(table: string, unverified: boolean): Promise<void> {
+    const key = "unverifiedPartitionHistories";
+    const transaction = this.#database.transaction("configuration", "readwrite", {
+      durability: "strict",
+    });
+    const configuration = transaction.objectStore("configuration");
+    const value: unknown = await requestResult(configuration.get(key));
+    let existing: readonly string[];
+    try {
+      existing = unverifiedPartitionTablesOf(value);
+    } catch (error) {
+      transaction.abort();
+      await transactionDone(transaction).catch(() => {});
+      throw error;
+    }
+    const tables = new Set(existing);
+    if (unverified) {
+      tables.add(table);
+    } else {
+      tables.delete(table);
+    }
+    if (tables.size === 0) {
+      configuration.delete(key);
+    } else {
+      configuration.put([...tables], key);
+    }
+    await transactionDone(transaction);
   }
 
   /**

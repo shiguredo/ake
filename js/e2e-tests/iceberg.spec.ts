@@ -962,6 +962,25 @@ test("初回の公開時に全件が期限切れでも、空のテーブルを�
   });
 });
 
+test("配置履歴を証明できないテーブルは、確認するまで自動回収しない", async ({ page }) => {
+  const results = await runScenarios(page, ["unverified_partition_history"], false);
+  const result = scenarioOf(results, "unverified_partition_history");
+  assertSucceeded(result);
+  const ten = 10 * 3_600_000;
+  assert.deepEqual(result.details, {
+    before: { rows: [{ id: 1 }], fileCount: 1, windows: [ten] },
+    whileUnverified: { rows: [{ id: 1 }], fileCount: 1, windows: [ten] },
+    afterConfirm: { rows: [], fileCount: 0, windows: [] },
+  });
+});
+
+test("初回の公開前でも、保存した spec 履歴と異なる再登録を拒否する", async ({ page }) => {
+  const results = await runScenarios(page, ["partition_history_mismatch"], false);
+  const result = scenarioOf(results, "partition_history_mismatch");
+  assertSucceeded(result);
+  assert.deepEqual(result.details, { errorName: "PartitionSpecMismatchError" });
+});
+
 test("容量削除後に時計が戻って再起動しても、同じ時間帯の別の地域への追記を公開できる", async ({
   page,
 }) => {
@@ -1026,7 +1045,7 @@ test("発生日や地域が異なる行も、削除とコンパクションの�
     const stage = details[name];
     assert.ok(isRecord(stage), name);
     assert.equal(stage["fileCount"], fileCount, name);
-    // 削除、統合、期限切れでは新しい行 ID を消費せず、空になっても再利用しない。
+    // 削除、統合、期限切れでは新しい行 ID を消費せず、空になっても next-row-id は 8 のまま。
     assert.equal(stage["nextRowId"], 8, name);
     assert.deepEqual(stage["read"], expected, `${name}: 読み取り`);
     // 0 行になっても SQL が返すカラム名、順序、型は変わらない。
