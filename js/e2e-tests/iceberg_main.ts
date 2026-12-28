@@ -492,13 +492,10 @@ function assertPhysicalPartitionStart(
   file: CatalogRecord["dataFiles"][number],
   row: unknown,
 ): void {
-  const physicalStart = readValue(row, "_ake_partition_start");
-  if (
-    file.partitionStartMs !== undefined &&
-    physicalStart !== BigInt(file.partitionStartMs) * 1000n
-  ) {
+  const physicalStart = readNumber(row, "physical_partition_start_ms");
+  if (file.partitionStartMs !== undefined && physicalStart !== file.partitionStartMs) {
     throw new Error(
-      `物理パーティション開始時刻が一致しない: パス=${file.relativePath}, 期待=${BigInt(file.partitionStartMs) * 1000n}, 実際=${String(physicalStart)}`,
+      `物理パーティション開始時刻が一致しない: パス=${file.relativePath}, 期待=${file.partitionStartMs}, 実際=${physicalStart}`,
     );
   }
 }
@@ -6213,8 +6210,8 @@ async function lateEventRetentionScenario(): Promise<Record<string, unknown>> {
               const footer = await readParquetFooter(await snapshot.getFile(segment));
               const rewritten = footer.columns.some((column) => column.name === "_row_id");
               const projection = rewritten
-                ? "id, _row_id, _last_updated_sequence_number, _ake_partition_start"
-                : "id, _ake_partition_start";
+                ? "id, _row_id, _last_updated_sequence_number, epoch_ms(_ake_partition_start) AS physical_partition_start_ms"
+                : "id, epoch_ms(_ake_partition_start) AS physical_partition_start_ms";
               const physicalRows = await duckdb.query(
                 `SELECT ${projection} FROM read_parquet('${file.path}', file_row_number = true) ORDER BY file_row_number`,
               );
