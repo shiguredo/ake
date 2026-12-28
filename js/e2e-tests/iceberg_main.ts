@@ -6104,10 +6104,17 @@ async function lateEventRetentionScenario(): Promise<Record<string, unknown>> {
               }
               // 削除と統合の版で新しく加わるのは統合出力だけ。元のファイルでは先頭の
               // 行 ID と物理位置から来歴を復元し、統合出力では保存された行ごとの値を読む。
-              // 書き換え出力は、ファイル名に置き換え元の連番範囲 `-r` を持つ。
-              // 追記しただけのファイルは、版番号と dataSequenceNumber が同じでも行来歴を保存しない。
-              const fileName = file.relativePath.slice(file.relativePath.lastIndexOf("/") + 1);
-              const rewritten = fileName.includes("-r");
+              // 書き換え出力は行来歴の列を持つ。追記しただけのファイルは、版番号と
+              // dataSequenceNumber が同じでも行来歴を保存しないため、実際の列で区別する。
+              const segment = snapshot.segments.find(
+                (candidate) =>
+                  candidate.table === BASIC_TABLE && candidate.path === file.relativePath,
+              );
+              if (segment === undefined) {
+                throw new Error(`行来歴を調べるセグメントが無い: パス=${file.relativePath}`);
+              }
+              const footer = await readParquetFooter(await snapshot.getFile(segment));
+              const rewritten = footer.columns.some((column) => column.name === "_row_id");
               const projection = rewritten ? "id, _row_id, _last_updated_sequence_number" : "id";
               const physicalRows = await duckdb.query(
                 `SELECT ${projection} FROM read_parquet('${file.path}', file_row_number = true) ORDER BY file_row_number`,
