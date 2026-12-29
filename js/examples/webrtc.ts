@@ -107,6 +107,13 @@ function waitForOpen(channel: RTCDataChannel, peer: RTCPeerConnection): Promise<
 export async function startLoopback(): Promise<Loopback> {
   const caller = new RTCPeerConnection();
   const callee = new RTCPeerConnection();
+  const receivedChannels: RTCDataChannel[] = [];
+  // callee 側も Data Channel を受け取り、メッセージを読む。受け取ったチャネルを
+  // 処理しないと、WebKit では統計の受信数が更新されないことがある。
+  callee.addEventListener("datachannel", (event) => {
+    receivedChannels.push(event.channel);
+    event.channel.addEventListener("message", () => {});
+  });
   relayCandidates(caller, callee);
   relayCandidates(callee, caller);
 
@@ -130,6 +137,7 @@ export async function startLoopback(): Promise<Loopback> {
 
   const close = (): void => {
     clearInterval(drawTimer);
+    receivedChannels.length = 0;
     for (const track of stream.getTracks()) {
       track.stop();
     }

@@ -82,6 +82,33 @@ async function runPreset(
   return result.rows.map((row) => recordOf(headers, row));
 }
 
+/**
+ * 次の収集結果を確定してから、接続の最新状態を返す
+ *
+ * WebKit では Data Channel の統計に受信数が反映されるまで時間がかかることがある。
+ * 収集を続け、確定した結果に callee の受信数が入るまで呼び出し側で待つ。
+ */
+async function commitAndRunLatest(
+  page: Page,
+  section: Locator,
+  headers: readonly string[],
+): Promise<readonly ReadonlyMap<string, string>[]> {
+  const before = await readTab(page);
+  await waitUntil(
+    "次の統計情報が追加されること",
+    () => readTab(page),
+    (state) => state.appendedRows > before.appendedRows,
+  );
+  const beforeCommit = await readTab(page);
+  await page.getByRole("button", { name: "今すぐ保存する" }).click();
+  await waitUntil(
+    "最新の統計情報が確定すること",
+    () => readTab(page),
+    (state) => state.segmentPaths.join("\n") !== beforeCommit.segmentPaths.join("\n"),
+  );
+  return runPreset(page, section, "接続の最新状態", headers);
+}
+
 test("Ake SQL のサンプルで統計情報を保存し、集計する", async ({ page }) => {
   test.setTimeout(TEST_TIMEOUT_MS);
 
@@ -136,7 +163,6 @@ test("Ake SQL のサンプルで統計情報を保存し、集計する", async 
 
   const paths = await collectAndCommit(page);
   assert.ok(paths.length > 0, "確定済みのセグメントが表示されていない");
-  await page.getByRole("button", { name: "収集を止める" }).click();
 
   const section = querySectionOf(page);
 
@@ -199,7 +225,15 @@ test("Ake SQL のサンプルで統計情報を保存し、集計する", async 
     "inbound_fps",
     "inbound_jitter",
   ] as const;
-  const latest = await runPreset(page, section, "接続の最新状態", latestHeaders);
+  const latest = await waitUntil(
+    "callee の受信メッセージ数が正になること",
+    () => commitAndRunLatest(page, section, latestHeaders),
+    (rows) => {
+      const callee = rows.find((row) => row.get("connection") === "callee");
+      return callee !== undefined && Number(callee.get("messages_received")) > 0;
+    },
+  );
+  await page.getByRole("button", { name: "収集を止める" }).click();
   assert.equal(latest.length, 2, "接続の最新状態の行数が 2 でない");
   const latestByConnection = new Map(latest.map((record) => [record.get("connection"), record]));
   assert.ok(latestByConnection.has("caller"), "接続の最新状態に caller がない");
