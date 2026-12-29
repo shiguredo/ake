@@ -243,6 +243,23 @@ test("二つの day が正しい値でも、記録が発生日だけに一致す
   assert.isUndefined(partitionEndOf({ relativePath }, lookup));
 });
 
+test("パス構文のキャッシュは spec と記録の照合結果を変えない", () => {
+  const relativePath = "tables/a/p/0/000000.parquet";
+  const hour = [{ transform: "hour" }] as const;
+  const day = [{ transform: "day" }] as const;
+  assert.equal(
+    partitionEndOf({ relativePath, partitionStartMs: 0 }, () => hour),
+    BigInt(HOUR_MS),
+  );
+  // 同じパスでも、spec が異なれば終了時刻は変わる。
+  assert.equal(
+    partitionEndOf({ relativePath, partitionStartMs: 0 }, () => day),
+    BigInt(24 * HOUR_MS),
+  );
+  // 同じパスと spec でも、記録が開始時刻と異なれば対象外にする。
+  assert.isUndefined(partitionEndOf({ relativePath, partitionStartMs: HOUR_MS }, () => hour));
+});
+
 test("時間 transform の上限と月初の境界を受理し、境界外を拒否する", () => {
   const hourMax = 2_147_483_647 * HOUR_MS;
   const hourSpec = [{ transform: "hour" }] as const;

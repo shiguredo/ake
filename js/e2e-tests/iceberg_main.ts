@@ -5948,6 +5948,7 @@ async function unverifiedPartitionHistoryScenario(): Promise<Record<string, unkn
     }
     store = await openAt(12 * hourMs + hourMs / 2);
     await store.openTable(BASIC_TABLE, { id: "int32" });
+    const startupSegments = store.startupExpiryCandidates.segments;
     // 再起動後の猶予を過ぎても、未確認のテーブルは自動回収しない。
     await storeInternalOperations(store).advanceClock(hourMs);
     await store.commit();
@@ -5959,6 +5960,7 @@ async function unverifiedPartitionHistoryScenario(): Promise<Record<string, unkn
       before,
       whileUnverified,
       afterConfirm: await publishedWindowRowsOf(store, directory),
+      startupSegments,
     };
   } finally {
     try {
@@ -5998,6 +6000,58 @@ async function partitionHistoryMismatchScenario(): Promise<Record<string, unknow
       await store.close();
     } finally {
       await destroyIcebergStorage(directory, catalogName);
+    }
+  }
+}
+
+/** 暗号化コピーでも、未検証の配置履歴の記録を引き継ぐ。 */
+async function copyUnverifiedPartitionHistoryScenario(): Promise<Record<string, unknown>> {
+  const sourceDirectory = newDirectory("copy-marker-src");
+  const destinationDirectory = newDirectory("copy-marker-dst");
+  const sourceCatalogName = catalogNameOf(sourceDirectory);
+  const destinationCatalogName = catalogNameOf(destinationDirectory);
+  const key = crypto.getRandomValues(new Uint8Array(32));
+  let source: IcebergStore | undefined;
+  try {
+    source = await openTestStore({
+      directory: sourceDirectory,
+      catalogName: sourceCatalogName,
+      autoCommit: false,
+      compaction: { automatic: false },
+    });
+    const table = await source.openTable(BASIC_TABLE, { id: "int32" });
+    table.append({ id: 1 });
+    await source.commit();
+    await source.close();
+    source = undefined;
+    const catalog = await openCatalog(sourceCatalogName);
+    try {
+      await catalog.setPartitionHistoryUnverified(BASIC_TABLE, true);
+    } finally {
+      catalog.close();
+    }
+    await IcebergStore.copyEncrypted(
+      { directory: sourceDirectory },
+      { directory: destinationDirectory, encryption: key },
+    );
+    const destinationCatalog = await openCatalog(destinationCatalogName);
+    try {
+      return {
+        unverified: await destinationCatalog.loadUnverifiedPartitionHistories(),
+      };
+    } finally {
+      destinationCatalog.close();
+    }
+  } finally {
+    key.fill(0);
+    try {
+      await source?.close();
+    } finally {
+      try {
+        await destroyIcebergStorage(sourceDirectory, sourceCatalogName);
+      } finally {
+        await destroyIcebergStorage(destinationDirectory, destinationCatalogName);
+      }
     }
   }
 }
@@ -8639,6 +8693,7 @@ const SCENARIOS: readonly {
   { name: "expiry_before_first_commit_all", run: expiryBeforeFirstCommitAllScenario },
   { name: "unverified_partition_history", run: unverifiedPartitionHistoryScenario },
   { name: "partition_history_mismatch", run: partitionHistoryMismatchScenario },
+  { name: "copy_unverified_history", run: copyUnverifiedPartitionHistoryScenario },
   {
     name: "capacity_restart_clock_rollback",
     run: () => capacityRestartClockRollbackScenario("sameWindow"),

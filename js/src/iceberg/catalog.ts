@@ -262,22 +262,32 @@ export function storedPartitionHistoryOf(value: unknown): PartitionHistory | und
   }
 }
 
-/** 保存した、配置履歴を証明できないテーブル名を検証して返す */
-export function unverifiedPartitionTablesOf(value: unknown): readonly string[] {
+/** 保存したテーブル名の集合を検証して返す */
+function tableNamesOf(value: unknown, label: string): readonly string[] {
   if (value === undefined) {
     return [];
   }
   if (!Array.isArray(value)) {
-    throw new TypeError("invalid unverified partition histories in iceberg catalog");
+    throw new TypeError(`invalid ${label} in iceberg catalog`);
   }
   const tables: string[] = [];
   for (const table of value) {
     if (typeof table !== "string" || table === "") {
-      throw new TypeError("invalid unverified partition histories in iceberg catalog");
+      throw new TypeError(`invalid ${label} in iceberg catalog`);
     }
     tables.push(table);
   }
   return tables;
+}
+
+/** 保存した、配置履歴を証明できないテーブル名を検証して返す */
+export function unverifiedPartitionTablesOf(value: unknown): readonly string[] {
+  return tableNamesOf(value, "unverified partition histories");
+}
+
+/** 保存した、初回公開前に期限切れで除いたテーブル名を検証して返す */
+export function expiredBeforeFirstPublicationTablesOf(value: unknown): readonly string[] {
+  return tableNamesOf(value, "expired before first publication");
 }
 
 /**
@@ -768,6 +778,7 @@ export class IcebergCatalog {
     directory: string,
     records: readonly CatalogRecord[],
     ages: ReadonlyMap<string, number>,
+    unverifiedPartitionHistories: readonly string[] = [],
   ): Promise<void> {
     const stored = records.map((record) => toStoredRecord(record));
     const transaction = this.#database.transaction(
@@ -783,6 +794,10 @@ export class IcebergCatalog {
       snapshots.add(record);
     }
     configuration.add(ages, "tableRetention");
+    const unverified = unverifiedPartitionTablesOf(unverifiedPartitionHistories);
+    if (unverified.length > 0) {
+      configuration.add(unverified, "unverifiedPartitionHistories");
+    }
     configuration.put(directory, "directory");
     await transactionDone(transaction);
   }
@@ -867,18 +882,54 @@ export class IcebergCatalog {
   }
 
   /** 配置履歴を証明できないとして自動回収から除外したテーブルを読む */
-  async loadUnverifiedPartitionHistories(): Promise<readonly string[]> {
-    const transaction = this.#database.transaction("configuration", "readonly");
-    const value: unknown = await requestResult(
-      transaction.objectStore("configuration").get("unverifiedPartitionHistories"),
-    );
-    await transactionDone(transaction);
-    return unverifiedPartitionTablesOf(value);
+  loadUnverifiedPartitionHistories(): Promise<readonly string[]> {
+    return this.#loadTableNames("unverifiedPartitionHistories", unverifiedPartitionTablesOf);
   }
 
   /** 配置履歴を証明できないテーブルを、自動回収から除外するかどうか保存する */
   async setPartitionHistoryUnverified(table: string, unverified: boolean): Promise<void> {
-    const key = "unverifiedPartitionHistories";
+    await this.#setTableNames(
+      "unverifiedPartitionHistories",
+      table,
+      unverified,
+      unverifiedPartitionTablesOf,
+    );
+  }
+
+  /** 初回公開前に期限切れで除いた未公開セグメントを持つテーブルを読む */
+  loadExpiredBeforeFirstPublication(): Promise<readonly string[]> {
+    return this.#loadTableNames(
+      "expiredBeforeFirstPublication",
+      expiredBeforeFirstPublicationTablesOf,
+    );
+  }
+
+  /** 初回公開前に期限切れで除いた未公開セグメントを持つテーブルを保存する */
+  async setExpiredBeforeFirstPublication(table: string, expired: boolean): Promise<void> {
+    await this.#setTableNames(
+      "expiredBeforeFirstPublication",
+      table,
+      expired,
+      expiredBeforeFirstPublicationTablesOf,
+    );
+  }
+
+  async #loadTableNames(
+    key: string,
+    parse: (value: unknown) => readonly string[],
+  ): Promise<readonly string[]> {
+    const transaction = this.#database.transaction("configuration", "readonly");
+    const value: unknown = await requestResult(transaction.objectStore("configuration").get(key));
+    await transactionDone(transaction);
+    return parse(value);
+  }
+
+  async #setTableNames(
+    key: string,
+    table: string,
+    included: boolean,
+    parse: (value: unknown) => readonly string[],
+  ): Promise<void> {
     const transaction = this.#database.transaction("configuration", "readwrite", {
       durability: "strict",
     });
@@ -886,14 +937,14 @@ export class IcebergCatalog {
     const value: unknown = await requestResult(configuration.get(key));
     let existing: readonly string[];
     try {
-      existing = unverifiedPartitionTablesOf(value);
+      existing = parse(value);
     } catch (error) {
       transaction.abort();
       await transactionDone(transaction).catch(() => {});
       throw error;
     }
     const tables = new Set(existing);
-    if (unverified) {
+    if (included) {
       tables.add(table);
     } else {
       tables.delete(table);

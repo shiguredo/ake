@@ -6,6 +6,7 @@
 import { assert, test } from "vite-plus/test";
 
 import {
+  expiredBeforeFirstPublicationTablesOf,
   fromCatalogStatistics,
   retiredCapacityWindowsOf,
   storedPartitionHistoryOf,
@@ -151,5 +152,16 @@ test("自動回収から除外したテーブル名を検証して戻す", () =>
     assert.throws(() => {
       unverifiedPartitionTablesOf(invalid);
     }, /unverified partition histories/u);
+  }
+});
+
+test("初回公開前に期限切れで除いたテーブル名を検証して戻す", () => {
+  const missing: unknown = undefined;
+  assert.deepEqual(expiredBeforeFirstPublicationTablesOf(missing), []);
+  assert.deepEqual(expiredBeforeFirstPublicationTablesOf(["events"]), ["events"]);
+  for (const invalid of [["events", ""], [1], "events", {}]) {
+    assert.throws(() => {
+      expiredBeforeFirstPublicationTablesOf(invalid);
+    }, /expired before first publication/u);
   }
 });

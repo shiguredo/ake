@@ -971,6 +971,7 @@ test("配置履歴を証明できないテーブルは、確認するまで自�
     before: { rows: [{ id: 1 }], fileCount: 1, windows: [ten] },
     whileUnverified: { rows: [{ id: 1 }], fileCount: 1, windows: [ten] },
     afterConfirm: { rows: [], fileCount: 0, windows: [] },
+    startupSegments: 0,
   });
 });
 
@@ -979,6 +980,13 @@ test("初回の公開前でも、保存した spec 履歴と異なる再登録�
   const result = scenarioOf(results, "partition_history_mismatch");
   assertSucceeded(result);
   assert.deepEqual(result.details, { errorName: "PartitionSpecMismatchError" });
+});
+
+test("暗号化コピーでも、未検証の配置履歴の記録を引き継ぐ", async ({ page }) => {
+  const results = await runScenarios(page, ["copy_unverified_history"], false);
+  const result = scenarioOf(results, "copy_unverified_history");
+  assertSucceeded(result);
+  assert.deepEqual(result.details, { unverified: ["events"] });
 });
 
 test("容量削除後に時計が戻って再起動しても、同じ時間帯の別の地域への追記を公開できる", async ({

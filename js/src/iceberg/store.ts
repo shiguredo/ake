@@ -1629,6 +1629,15 @@ export class IcebergStore {
           },
         },
       );
+      const unverifiedPartitionHistories = await catalog.loadUnverifiedPartitionHistories();
+      const expiredBeforeFirstPublication: string[] = [];
+      for (const table of await catalog.loadExpiredBeforeFirstPublication()) {
+        if ((await catalog.load(table)) === undefined) {
+          expiredBeforeFirstPublication.push(table);
+        } else {
+          await catalog.setExpiredBeforeFirstPublication(table, false);
+        }
+      }
       const icebergStore = new IcebergStore(
         store,
         catalog,
@@ -1639,12 +1648,21 @@ export class IcebergStore {
         compaction,
         snapshotRetention,
         retention,
-        await startupExpiryCandidatesOf(catalog, store, retention.maxAgeMs, tableAges),
+        await startupExpiryCandidatesOf(
+          catalog,
+          store,
+          retention.maxAgeMs,
+          tableAges,
+          new Set(unverifiedPartitionHistories),
+        ),
         internal.beforeSchemaRewrite,
       );
       termination.store = icebergStore;
-      for (const table of await catalog.loadUnverifiedPartitionHistories()) {
+      for (const table of unverifiedPartitionHistories) {
         icebergStore.#unverifiedPartitionHistories.add(table);
+      }
+      for (const table of expiredBeforeFirstPublication) {
+        icebergStore.#expiredBeforeFirstPublication.add(table);
       }
       // テスト専用の時計の操作を、包んでいるストアのものとして使えるようにする。配布
       // エントリには含めない
@@ -3356,6 +3374,7 @@ export class IcebergStore {
     allowCapacity: boolean,
     logicalWallMs: bigint,
     windowOf: PartitionWindowResolver,
+    excludedTables: ReadonlySet<string>,
   ): CapacityWindow<IcebergCatalogDataFile> | undefined {
     if (maxBytes === undefined || !allowCapacity) {
       return;
@@ -3406,7 +3425,9 @@ export class IcebergStore {
     if (remainingDataBytes + remainingPuffinBytes > BigInt(maxBytes)) {
       // 行リネージを持たないテーブルは保守用のスナップショットを組み立てられないため、
       // 容量の候補から外す。候補に残すと、落とせないウィンドウで古い順の選択が止まる
-      const tables = maintainableCapacityTables(currents);
+      const tables = maintainableCapacityTables(currents).filter(
+        ({ table }) => !excludedTables.has(table),
+      );
       return oldestCapacityWindowOf(tables, specOf, logicalWallMs, timeExpiredPaths, windowOf);
     }
     return undefined;
@@ -3480,12 +3501,10 @@ export class IcebergStore {
       histories.set(table, registered.partitions);
     }
     for (const table of await this.#catalog.listTables()) {
-      if (!this.#unverifiedPartitionHistories.has(table)) {
-        const current = await this.#catalog.load(table);
-        currents.set(table, current);
-        if (!histories.has(table) && current !== undefined) {
-          histories.set(table, partitionHistoryOfMetadata(current.metadataBytes));
-        }
+      const current = await this.#catalog.load(table);
+      currents.set(table, current);
+      if (!histories.has(table) && current !== undefined) {
+        histories.set(table, partitionHistoryOfMetadata(current.metadataBytes));
       }
     }
     const specOf = (table: string, specId: number): readonly PartitionDefinition[] | undefined =>
@@ -3523,6 +3542,7 @@ export class IcebergStore {
       allowCapacity,
       logicalWallMs,
       windowOf,
+      this.#unverifiedPartitionHistories,
     );
     // 時間で期限切れにするエンジンのセグメントと、容量で落としたウィンドウのセグメントを
     // 確定済みの一覧から外す。カタログのファイルだけを消すと、次の commit で未公開の
@@ -3537,6 +3557,7 @@ export class IcebergStore {
       capacityWindows,
       windowOf,
     );
+    const newlyExpiredBeforeFirstPublication = new Set<string>();
     for (const path of expiredSegments) {
       const partition = parseSealedSegmentPath(path);
       if (
@@ -3545,7 +3566,11 @@ export class IcebergStore {
         !currents.has(partition.table)
       ) {
         this.#expiredBeforeFirstPublication.add(partition.table);
+        newlyExpiredBeforeFirstPublication.add(partition.table);
       }
+    }
+    for (const table of newlyExpiredBeforeFirstPublication) {
+      await this.#catalog.setExpiredBeforeFirstPublication(table, true);
     }
 
     // 時間と容量による削除をテーブルごとに 1 つの版へまとめる。現行版のパスだけでは、
@@ -3673,6 +3698,17 @@ export class IcebergStore {
   }
 
   /** 参照を外したファイルを削除し、削除が済んだものだけを再試行の対象から外す */
+  /** 初回公開前に期限切れで除いた記録を、空の初版を公開できた後に解除する */
+  async #clearExpiredBeforeFirstPublication(
+    publications: readonly CatalogPublication[],
+  ): Promise<void> {
+    for (const { record } of publications) {
+      if (this.#expiredBeforeFirstPublication.delete(record.table)) {
+        await this.#catalog.setExpiredBeforeFirstPublication(record.table, false);
+      }
+    }
+  }
+
   async #reclaimFiles(): Promise<void> {
     const retiredFiles = await this.#catalog.retiredFiles();
     if (retiredFiles.length === 0) {
@@ -4124,14 +4160,12 @@ export class IcebergStore {
             );
           }
         }
-        for (const { record } of publications) {
-          this.#expiredBeforeFirstPublication.delete(record.table);
-        }
         if (publications.length > 0 || supersededPaths.size > 0) {
           // 置き換えた未公開セグメントは、新しい版の公開と同じトランザクションで
           // 削除待ちに登録する。公開だけ済んで一覧から外す前に落ちても、次の保守で
           // 回収され、どの版も参照しないファイルとして再び公開されることはない
           await this.#publishAndExpire(publications, supersededPaths);
+          await this.#clearExpiredBeforeFirstPublication(publications);
         }
         // 公開したため、書き直して置き換えた未公開のセグメントは一覧から外す。削除待ちへの
         // 登録は公開と同じトランザクションで済んでいる。一覧に残すと、このタブの次の
@@ -5084,6 +5118,7 @@ async function startupExpiryCandidatesOf(
   store: Store,
   maxAgeMs: number,
   tableAges: ReadonlyMap<string, number>,
+  excludedTables: ReadonlySet<string> = new Set(),
 ): Promise<StartupExpiryCandidates> {
   const { wallMs } = await store.maintenanceClock();
   const bootWall = BigInt(wallMs);
@@ -5091,13 +5126,12 @@ async function startupExpiryCandidatesOf(
   let segments = 0;
   let bytes = 0n;
   for (const table of await catalog.listTables()) {
-    const age = tableAges.get(table) ?? maxAgeMs;
-    const record = await catalog.load(table);
+    const record = excludedTables.has(table) ? undefined : await catalog.load(table);
     if (record !== undefined) {
       // パーティションの終了時刻は、カタログに記録した spec の履歴から決める
       const history = partitionHistoryOfMetadata(record.metadataBytes);
       const specOf = (specId: number) => history?.specs[specId];
-      const deadline = bootWall - BigInt(age);
+      const deadline = bootWall - BigInt(tableAges.get(table) ?? maxAgeMs);
       for (const file of record.dataFiles) {
         if (isTimeExpired(file, specOf, deadline, table)) {
           partitions.add(file.relativePath.slice(0, file.relativePath.lastIndexOf("/")));

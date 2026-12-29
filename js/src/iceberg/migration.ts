@@ -157,6 +157,7 @@ export async function copyEncryptedStore(
     await original.verifyComplete(source.directory);
     await reader.verifyIcebergCatalog(source.catalogName, source.key);
     const retention = await original.loadTableRetention();
+    const unverifiedPartitionHistories = await original.loadUnverifiedPartitionHistories();
     const tables = await original.listTables();
     await withStore(destination, "new", async (writer, copy) => {
       await copy.beginCopy(destination.directory);
@@ -175,7 +176,12 @@ export async function copyEncryptedStore(
           await copyTable(record, source.directory, reader, destination.directory, writer),
         );
       }
-      await copy.finishCopy(destination.directory, records, retention);
+      await copy.finishCopy(
+        destination.directory,
+        records,
+        retention,
+        unverifiedPartitionHistories,
+      );
     });
   });
 }
