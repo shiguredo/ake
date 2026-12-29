@@ -4,10 +4,13 @@
 //! DuckDB 2.0.1 と同じ受理型、戻り値型、結果、エラーになることを確かめる。
 //! 期待値は DuckDB 2.0.1 の CLI で確認した。
 
+#[path = "helpers/single.rs"]
+mod single;
+
 use ake_sql::batch::Batch;
 use ake_sql::binder::{BindErrorKind, bind};
 use ake_sql::exec_error::ExecErrorKind;
-use ake_sql::executor::{QueryResult, execute};
+use ake_sql::executor::QueryResult;
 use ake_sql::interval::Interval;
 use ake_sql::parser::parse;
 use ake_sql::schema::{ColumnDef, TableSchema};
@@ -74,7 +77,7 @@ fn input() -> Batch {
 fn run(sql: &str) -> QueryResult {
     let statement = parse(sql).expect("解析できる");
     let plan = bind(&schema(), &statement).expect("束縛できる");
-    execute(&plan, vec![input()]).expect("実行できる")
+    single::execute(&plan, "events", vec![input()], sql).expect("実行できる")
 }
 
 fn assert_single(sql: &str, expected_type: Type, expected_value: Value) {
@@ -120,7 +123,7 @@ fn bind_error(sql: &str) -> BindErrorKind {
 fn run_error(sql: &str) -> ExecErrorKind {
     let statement = parse(sql).expect("解析できる");
     let plan = bind(&schema(), &statement).expect("束縛できる");
-    execute(&plan, vec![input()])
+    single::execute(&plan, "events", vec![input()], sql)
         .expect_err("実行できない")
         .kind
 }

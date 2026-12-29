@@ -3,6 +3,9 @@
 //! 時計を持たない SQL エンジンへ `bind_with_now` で時刻を注入し、DuckDB 2.0.1 と
 //! 同じ型・値・カラム名になることを確かめる。
 
+#[path = "helpers/single.rs"]
+mod single;
+
 use std::collections::BTreeMap;
 
 use ake_sql::batch::Batch;
@@ -93,7 +96,7 @@ fn shadow_input() -> Batch {
 fn run(sql: &str) -> QueryResult {
     let statement = parse(sql).expect("解析できる");
     let plan = bind_with_now(&plain_schema(), &statement, Some(NOW)).expect("束縛できる");
-    execute(&plan, vec![plain_input()]).expect("実行できる")
+    single::execute(&plan, "events", vec![plain_input()], sql).expect("実行できる")
 }
 
 fn select_one(sql: &str) -> (Type, Value) {

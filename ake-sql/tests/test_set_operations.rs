@@ -2,11 +2,14 @@
 //!
 //! UNION、INTERSECT、EXCEPT と ALL、型の統一、NULL の扱い、優先順位を確かめる。
 
+#[path = "helpers/batch.rs"]
+mod batch;
+
 use std::collections::BTreeMap;
 
 use ake_sql::batch::Batch;
 use ake_sql::binder::{BindErrorKind, bind_catalog};
-use ake_sql::executor::{QueryInput, QueryResult, execute_with_tables};
+use ake_sql::executor::QueryResult;
 use ake_sql::parser::parse;
 use ake_sql::schema::{ColumnDef, TableSchema};
 use ake_sql::types::Type;
@@ -84,7 +87,7 @@ fn run(sql: &str) -> QueryResult {
     let mut tables = BTreeMap::new();
     tables.insert(String::from("left_table"), vec![left_batch()]);
     tables.insert(String::from("right_table"), vec![right_batch()]);
-    execute_with_tables(&plan, QueryInput::new(tables)).expect("実行できる")
+    batch::execute(&plan, tables, sql).expect("実行できる")
 }
 
 fn bind_error(sql: &str) -> BindErrorKind {

@@ -3,11 +3,14 @@
 //! 選択リストからのグループキー展開、出力カラム全体の並び替え、行展開と型の統一を
 //! 確かめる。
 
+#[path = "helpers/batch.rs"]
+mod batch;
+
 use std::collections::BTreeMap;
 
 use ake_sql::batch::Batch;
 use ake_sql::binder::{BindErrorKind, bind_catalog};
-use ake_sql::executor::{QueryInput, QueryResult, execute_with_tables};
+use ake_sql::executor::QueryResult;
 use ake_sql::parser::parse;
 use ake_sql::schema::{ColumnDef, TableSchema};
 use ake_sql::types::Type;
@@ -253,7 +256,7 @@ fn tables() -> BTreeMap<String, Vec<Batch>> {
 fn run(sql: &str) -> QueryResult {
     let statement = parse(sql).expect("解析できる");
     let plan = bind_catalog(&catalog(), &statement).expect("束縛できる");
-    execute_with_tables(&plan, QueryInput::new(tables())).expect("実行できる")
+    batch::execute(&plan, tables(), sql).expect("実行できる")
 }
 
 fn bind_error(sql: &str) -> BindErrorKind {

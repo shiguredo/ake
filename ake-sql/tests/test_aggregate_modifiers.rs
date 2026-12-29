@@ -3,9 +3,12 @@
 //! count(DISTINCT) と FILTER (WHERE ...) の結果、型、GROUP BY と HAVING との
 //! 併用を確かめる。
 
+#[path = "helpers/single.rs"]
+mod single;
+
 use ake_sql::batch::Batch;
 use ake_sql::binder::{BindErrorKind, bind};
-use ake_sql::executor::{QueryResult, execute};
+use ake_sql::executor::QueryResult;
 use ake_sql::parser::parse;
 use ake_sql::schema::{ColumnDef, TableSchema};
 use ake_sql::types::Type;
@@ -139,13 +142,13 @@ fn extremes_input() -> Batch {
 fn run(sql: &str) -> QueryResult {
     let statement = parse(sql).expect("解析できる");
     let plan = bind(&schema(), &statement).expect("束縛できる");
-    execute(&plan, vec![input()]).expect("実行できる")
+    single::execute(&plan, "events", vec![input()], sql).expect("実行できる")
 }
 
 fn run_extremes(sql: &str) -> QueryResult {
     let statement = parse(sql).expect("解析できる");
     let plan = bind(&extremes_schema(), &statement).expect("束縛できる");
-    execute(&plan, vec![extremes_input()]).expect("実行できる")
+    single::execute(&plan, "extremes", vec![extremes_input()], sql).expect("実行できる")
 }
 
 fn run_extremes_empty(sql: &str) -> QueryResult {
@@ -153,7 +156,7 @@ fn run_extremes_empty(sql: &str) -> QueryResult {
     let plan = bind(&extremes_schema(), &statement).expect("束縛できる");
     let empty = Batch::from_rows(Vec::new(), &[Type::Int64, Type::Varchar, Type::Int32])
         .expect("空のバッチを作れる");
-    execute(&plan, vec![empty]).expect("実行できる")
+    single::execute(&plan, "extremes", vec![empty], sql).expect("実行できる")
 }
 
 fn bind_error(sql: &str) -> BindErrorKind {
