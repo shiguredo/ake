@@ -1,6 +1,7 @@
 //! IANA タイムゾーン名の変換。
 //!
-//! `jiff-tzdb` 0.1.10 の同梱データを使い、TZif v2+ と POSIX TZ フッターを解析する。
+//! 同梱した IANA Time Zone Database のデータを使い、TZif v2+ と POSIX TZ フッターを解析する。
+//! 同梱データの出所と更新手順は `ake-sql/timezone/README.md` を参照する。
 //! 新しい依存クレートは使わず、時計や I/O も持たない。
 //!
 //! DuckDB 2.0.1 と同じく、存在しないローカル時刻は遷移前のオフセットで解釈し、

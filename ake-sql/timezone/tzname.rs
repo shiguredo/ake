@@ -1,3 +1,7 @@
+//! IANA Time Zone Database のタイムゾーン名と TZif データの範囲の対応表。
+//!
+//! このファイルは `ake-sql/scripts/generate_timezone.py` が生成する。手で編集しない。
+
 pub(super) static TZNAME_TO_OFFSET: &[(&str, core::ops::Range<usize>)] = &[
     (r"Africa/Abidjan", 3982..4112),
     (r"Africa/Accra", 3982..4112),
