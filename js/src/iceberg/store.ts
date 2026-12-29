@@ -149,6 +149,7 @@ import {
   ensureRetentionCovers,
   expiryCutoffOf,
   isTimeExpired,
+  isWindowExpired,
   normalizeIcebergRetention,
   oldestCapacityWindowOf,
   partitionPreviousSnapshots,
@@ -162,6 +163,7 @@ import type {
   CapacityWindow,
   NormalizedRetentionOptions,
   PartitionFile,
+  PartitionWindowResolver,
   RetentionOptions,
   SnapshotHistory,
   TableRetentionOptions,
@@ -1082,10 +1084,11 @@ function collectTimeExpiredFiles(
   deadline: bigint,
   specOf: (specId: number) => readonly PartitionDefinition[] | undefined,
   paths: Set<string>,
+  windowOf: PartitionWindowResolver = partitionWindowOf,
 ): bigint {
   let bytes = 0n;
   for (const file of current.dataFiles) {
-    if (isTimeExpired(file, specOf, deadline, current.table)) {
+    if (isTimeExpired(file, specOf, deadline, current.table, windowOf)) {
       paths.add(file.relativePath);
       bytes += BigInt(file.sizeInBytes);
     }
@@ -1212,6 +1215,7 @@ export function expiredSegmentPathsOf(
   histories: ReadonlyMap<string, PartitionHistory | undefined>,
   deadlines: ReadonlyMap<string, bigint>,
   capacityWindows: RetiredCapacityWindowLookup,
+  windowOf: PartitionWindowResolver = partitionWindowOf,
 ): Set<string> {
   const paths = new Set<string>();
   for (const segment of segments) {
@@ -1219,7 +1223,7 @@ export function expiredSegmentPathsOf(
     const retired = capacityWindows.size > 0 && isRetiredCapacitySegment(segment, capacityWindows);
     if (deadline !== undefined || retired) {
       // 公開済みのファイルと同じ規則で、書き込み時の spec とパスの各フィールドを照合する。
-      const window = partitionWindowOf(
+      const window = windowOf(
         {
           relativePath: segment.path,
           partitionSpecId: segment.partitionSpecId,
@@ -1233,7 +1237,7 @@ export function expiredSegmentPathsOf(
       if (retired && window === undefined) {
         throw new PartitionSpecMismatchError(segment.table);
       }
-      if (retired || (deadline !== undefined && window !== undefined && window.endMs <= deadline)) {
+      if (retired || isWindowExpired(window, deadline)) {
         paths.add(segment.path);
       }
     }
@@ -3329,7 +3333,12 @@ export class IcebergStore {
     }
     // ワーカーを起動し直した時点では、以前の未確定のセグメントはもうない。孤立ファイルの
     // 回収を実行できなかった場合も、復旧したセグメントを次の commit で再公開させない。
-    const paths = await this.#collectExpiredSegmentPaths(histories, new Map(), reopened);
+    const paths = await this.#collectExpiredSegmentPaths(
+      histories,
+      new Map(),
+      reopened,
+      partitionWindowOf,
+    );
     // 途中で停止しても再試行できるよう、削除待ちへの登録とウィンドウの解除を同時に行う。
     await this.#publishAndExpire([], paths, completed);
   }
@@ -3346,6 +3355,7 @@ export class IcebergStore {
     maxBytes: number | undefined,
     allowCapacity: boolean,
     logicalWallMs: bigint,
+    windowOf: PartitionWindowResolver,
   ): CapacityWindow<IcebergCatalogDataFile> | undefined {
     if (maxBytes === undefined || !allowCapacity) {
       return;
@@ -3387,6 +3397,7 @@ export class IcebergStore {
           deadline,
           (specId) => specOf(table, specId),
           timeExpiredPaths,
+          windowOf,
         );
       }
     }
@@ -3396,7 +3407,7 @@ export class IcebergStore {
       // 行リネージを持たないテーブルは保守用のスナップショットを組み立てられないため、
       // 容量の候補から外す。候補に残すと、落とせないウィンドウで古い順の選択が止まる
       const tables = maintainableCapacityTables(currents);
-      return oldestCapacityWindowOf(tables, specOf, logicalWallMs, timeExpiredPaths);
+      return oldestCapacityWindowOf(tables, specOf, logicalWallMs, timeExpiredPaths, windowOf);
     }
     return undefined;
   }
@@ -3411,13 +3422,20 @@ export class IcebergStore {
     histories: ReadonlyMap<string, PartitionHistory | undefined>,
     deadlines: ReadonlyMap<string, bigint>,
     capacityWindows: RetiredCapacityWindowLookup,
+    windowOf: PartitionWindowResolver,
   ): Promise<Set<string>> {
     if (deadlines.size === 0 && capacityWindows.size === 0) {
       return new Set();
     }
     const snapshot = await this.#store.snapshotWithoutLease();
     try {
-      return expiredSegmentPathsOf(snapshot.segments, histories, deadlines, capacityWindows);
+      return expiredSegmentPathsOf(
+        snapshot.segments,
+        histories,
+        deadlines,
+        capacityWindows,
+        windowOf,
+      );
     } finally {
       await snapshot.close();
     }
@@ -3472,6 +3490,18 @@ export class IcebergStore {
     }
     const specOf = (table: string, specId: number): readonly PartitionDefinition[] | undefined =>
       histories.get(table)?.specs[specId];
+    // 同じ保守の中で同じファイルを何度も解析しない。記録と spec ID を含むキーにして、
+    // パスだけの一致で別の spec や記録の食い違いを隠さない。
+    const windowCache = new Map<string, ReturnType<PartitionWindowResolver>>();
+    const windowOf: PartitionWindowResolver = (file, fileSpecOf, table) => {
+      const key = `${table ?? ""}\u0000${file.relativePath}\u0000${file.partitionSpecId ?? ""}\u0000${file.partitionStartMs ?? ""}`;
+      if (windowCache.has(key)) {
+        return windowCache.get(key);
+      }
+      const window = partitionWindowOf(file, fileSpecOf, table);
+      windowCache.set(key, window);
+      return window;
+    };
 
     // 初回の公開前も含め、起動後の猶予を過ぎたテーブルの締め切りを求める。
     const deadlines = new Map<string, bigint>();
@@ -3492,6 +3522,7 @@ export class IcebergStore {
       maxBytes,
       allowCapacity,
       logicalWallMs,
+      windowOf,
     );
     // 時間で期限切れにするエンジンのセグメントと、容量で落としたウィンドウのセグメントを
     // 確定済みの一覧から外す。カタログのファイルだけを消すと、次の commit で未公開の
@@ -3504,6 +3535,7 @@ export class IcebergStore {
       histories,
       deadlines,
       capacityWindows,
+      windowOf,
     );
     for (const path of expiredSegments) {
       const partition = parseSealedSegmentPath(path);
@@ -3525,11 +3557,13 @@ export class IcebergStore {
       if (current !== undefined && (deadline !== undefined || capacity !== undefined)) {
         const history = histories.get(table);
         const expiredFile: ExpiredFilePredicate = (file) => {
-          const window = partitionWindowOf(file, (specId) => history?.specs[specId], table);
+          const window = windowOf(file, (specId) => history?.specs[specId], table);
           return (
-            window !== undefined &&
-            ((deadline !== undefined && window.endMs <= deadline) ||
-              (window.specId === capacity?.specId && window.startMs === capacity.startMs))
+            isWindowExpired(window, deadline) ||
+            (window !== undefined &&
+              capacity !== undefined &&
+              window.specId === capacity.specId &&
+              window.startMs === capacity.startMs)
           );
         };
         const result = await this.#expireTableFiles(table, current, expiredFile, history);

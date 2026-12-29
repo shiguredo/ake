@@ -440,6 +440,14 @@ export function partitionWindowOf(
   return endMs === undefined ? undefined : { specId, startMs, endMs };
 }
 
+/** 取り込みウィンドウの終了時刻が判定の上限以下なら期限切れとする */
+export function isWindowExpired(
+  window: PartitionWindow | undefined,
+  cutoff: bigint | undefined,
+): boolean {
+  return window !== undefined && cutoff !== undefined && window.endMs <= cutoff;
+}
+
 /** カタログのデータファイルが属する取り込みウィンドウの終了時刻を返す */
 export function partitionEndOf(
   file: PartitionFile,
@@ -455,13 +463,17 @@ export function isTimeExpired(
   specOf: (specId: number) => readonly PartitionDefinition[] | undefined,
   cutoff: bigint | undefined,
   table?: string,
+  windowOf: PartitionWindowResolver = partitionWindowOf,
 ): boolean {
-  if (cutoff === undefined) {
-    return false;
-  }
-  const end = partitionEndOf(file, specOf, table);
-  return end !== undefined && end <= cutoff;
+  return isWindowExpired(windowOf(file, specOf, table), cutoff);
 }
+
+/** ファイルと spec の履歴から取り込みウィンドウを求める関数 */
+export type PartitionWindowResolver = (
+  file: PartitionFile,
+  specOf: (specId: number) => readonly PartitionDefinition[] | undefined,
+  table?: string,
+) => PartitionWindow | undefined;
 
 /** 容量の削除の候補にする時間ウィンドウの識別情報 */
 interface CapacityWindowIdentity {
@@ -523,12 +535,13 @@ function addCapacityWindowFile<File extends PartitionFile>(
   specOf: (table: string, specId: number) => readonly PartitionDefinition[] | undefined,
   logicalWallMs: bigint,
   excludedPaths: ReadonlySet<string>,
+  windowOf: PartitionWindowResolver,
 ): void {
   // 時間による期限切れで落とすファイルは、容量の候補にしない
   if (excludedPaths.has(file.relativePath)) {
     return;
   }
-  const window = partitionWindowOf(file, (specId) => specOf(table, specId), table);
+  const window = windowOf(file, (specId) => specOf(table, specId), table);
   // 現在のウィンドウと未来のウィンドウは、書き込み先や読み取りの対象になり得るため残す
   if (window === undefined || window.endMs > logicalWallMs) {
     return;
@@ -565,11 +578,12 @@ export function oldestCapacityWindowOf<File extends PartitionFile>(
   specOf: (table: string, specId: number) => readonly PartitionDefinition[] | undefined,
   logicalWallMs: bigint,
   excludedPaths: ReadonlySet<string>,
+  windowOf: PartitionWindowResolver = partitionWindowOf,
 ): CapacityWindow<File> | undefined {
   const groups = new Map<string, CapacityWindowGroup<File>>();
   for (const { table, files } of tables) {
     for (const file of files) {
-      addCapacityWindowFile(groups, table, file, specOf, logicalWallMs, excludedPaths);
+      addCapacityWindowFile(groups, table, file, specOf, logicalWallMs, excludedPaths, windowOf);
     }
   }
   let oldest: CapacityWindowGroup<File> | undefined;

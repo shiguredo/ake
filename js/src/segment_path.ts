@@ -47,8 +47,8 @@ const MAX_PARTITION_FIELDS = 32;
 /** パーティションのディレクトリ名に付く、spec ID の接頭辞の表現 */
 const SPEC_ID_PREFIX_PATTERN = /^v(?<specId>0|[1-9][0-9]{0,9})_(?<name>.+)$/u;
 
-/** セグメントのパスから読み取ったパーティション */
-interface SegmentPartition extends PartitionComponent {
+/** セグメントのパスから読み取ったパーティションの共通部分 */
+interface SegmentPartitionBase {
   readonly table: string;
   /**
    * パーティションが使う partition spec の ID
@@ -57,25 +57,84 @@ interface SegmentPartition extends PartitionComponent {
    * `v<specId>_` の接頭辞を持ち、その ID がここに入る。
    */
   readonly specId?: number;
-  /** 複合キーの型付きコンポーネント。書き込み時の spec と同じ順序で並ぶ */
-  readonly components?: readonly PartitionComponent[];
+}
+
+/** 単一の値だけを持つパーティションの、値以外の欄 */
+interface NoPartitionValue {
+  readonly partitionStartMs?: never;
+  readonly partitionIdentity?: never;
+  readonly partitionStringIdentity?: never;
+  readonly partitionBucket?: never;
+  readonly partitionVoid?: never;
+  readonly partitionNull?: never;
 }
 
 /** パーティションキーの 1 フィールド。変換結果に対応する値だけを持つ */
-export interface PartitionComponent {
-  /** 時間 transform のパーティションの開始時刻 */
-  readonly partitionStartMs?: bigint;
-  /** Int64 の identity transform のパーティションの値 */
-  readonly partitionIdentity?: bigint;
-  /** String の identity transform のパーティションの値 */
-  readonly partitionStringIdentity?: string;
-  /** bucket transform のパーティションの値 */
-  readonly partitionBucket?: number;
-  /** void transform のパーティションかどうか */
-  readonly partitionVoid?: boolean;
-  /** 値 transform のソースが NULL である行のパーティションかどうか */
-  readonly partitionNull?: boolean;
-}
+export type PartitionComponent =
+  | {
+      readonly partitionStartMs: bigint;
+      readonly partitionIdentity?: never;
+      readonly partitionStringIdentity?: never;
+      readonly partitionBucket?: never;
+      readonly partitionVoid?: never;
+      readonly partitionNull?: never;
+    }
+  | {
+      readonly partitionStartMs?: never;
+      readonly partitionIdentity: bigint;
+      readonly partitionStringIdentity?: never;
+      readonly partitionBucket?: never;
+      readonly partitionVoid?: never;
+      readonly partitionNull?: never;
+    }
+  | {
+      readonly partitionStartMs?: never;
+      readonly partitionIdentity?: never;
+      readonly partitionStringIdentity: string;
+      readonly partitionBucket?: never;
+      readonly partitionVoid?: never;
+      readonly partitionNull?: never;
+    }
+  | {
+      readonly partitionStartMs?: never;
+      readonly partitionIdentity?: never;
+      readonly partitionStringIdentity?: never;
+      readonly partitionBucket: number;
+      readonly partitionVoid?: never;
+      readonly partitionNull?: never;
+    }
+  | {
+      readonly partitionStartMs?: never;
+      readonly partitionIdentity?: never;
+      readonly partitionStringIdentity?: never;
+      readonly partitionBucket?: never;
+      readonly partitionVoid: true;
+      readonly partitionNull?: never;
+    }
+  | {
+      readonly partitionStartMs?: never;
+      readonly partitionIdentity?: never;
+      readonly partitionStringIdentity?: never;
+      readonly partitionBucket?: never;
+      readonly partitionVoid?: never;
+      readonly partitionNull: true;
+    };
+
+/** 単一キーのパーティション。複合キーの欄は持たない */
+type SingleSegmentPartition = SegmentPartitionBase &
+  PartitionComponent & {
+    readonly components?: never;
+  };
+
+/** 複合キーのパーティション。単一キーの値は持たない */
+type CompositeSegmentPartition = SegmentPartitionBase &
+  NoPartitionValue & {
+    /** 複合キーの型付きコンポーネント。書き込み時の spec と同じ順序で並ぶ */
+    readonly components: readonly PartitionComponent[];
+  };
+
+/** セグメントのパスから読み取ったパーティション */
+export type SegmentPartition = SingleSegmentPartition | CompositeSegmentPartition;
 
 /** 確定済みセグメントとして正しい相対パスであれば、そのパーティションを返す */
 export function parseSealedSegmentPath(path: string): SegmentPartition | undefined {
