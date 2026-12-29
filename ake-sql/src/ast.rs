@@ -246,6 +246,22 @@ pub enum TableFactor {
         /// 参照の範囲。
         span: Span,
     },
+    /// UNNEST の対象。
+    ///
+    /// 左側の入力の行ごとに、リストの要素を 1 行ずつ出力する。テーブル関数の
+    /// `UNNEST` としてだけ使う。
+    Unnest {
+        /// 展開するリストの式。
+        expression: Expr,
+        /// テーブルの別名。
+        alias: Option<Alias>,
+        /// 出力カラムの別名。
+        columns: Vec<Ident>,
+        /// WITH ORDINALITY を付けたかどうか。
+        with_ordinality: bool,
+        /// 参照の範囲。
+        span: Span,
+    },
 }
 
 impl TableFactor {
@@ -255,6 +271,7 @@ impl TableFactor {
             Self::Table(table) => table.alias.as_ref(),
             Self::Subquery { alias, .. } => alias.as_ref(),
             Self::Unpivot { .. } => None,
+            Self::Unnest { alias, .. } => alias.as_ref(),
         }
     }
 
@@ -264,6 +281,7 @@ impl TableFactor {
             Self::Table(table) => table.span,
             Self::Subquery { span, .. } => *span,
             Self::Unpivot { span, .. } => *span,
+            Self::Unnest { span, .. } => *span,
         }
     }
 }
@@ -292,6 +310,8 @@ pub struct Join {
     pub using: Vec<Ident>,
     /// NATURAL JOIN かどうか。
     pub natural: bool,
+    /// ASOF JOIN かどうか。
+    pub asof: bool,
     /// 結合の範囲。
     pub span: Span,
 }
@@ -373,6 +393,13 @@ pub enum Expr {
     Literal {
         /// リテラル。
         literal: Literal,
+        /// 式の範囲。
+        span: Span,
+    },
+    /// リストのリテラル。
+    List {
+        /// 要素の式。
+        elements: Vec<Expr>,
         /// 式の範囲。
         span: Span,
     },
@@ -557,6 +584,7 @@ impl Expr {
         match self {
             Self::Column { span, .. }
             | Self::Literal { span, .. }
+            | Self::List { span, .. }
             | Self::CurrentTime { span, .. }
             | Self::Unary { span, .. }
             | Self::Binary { span, .. }

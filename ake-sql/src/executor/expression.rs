@@ -9,13 +9,14 @@ use core::hash::{Hash, Hasher};
 
 use hashbrown::HashSet;
 
-use crate::decimal::Decimal;
+use crate::decimal::{Decimal, DecimalError};
 use crate::exec_error::{ExecError, ExecErrorKind};
 use crate::interval::{self, Interval};
+use crate::json_functions::{self, JsonArrayElement};
 use crate::operator::{BinaryOp, UnaryOp};
 use crate::plan::{BoundExpr, plan_contains_outer_column};
 use crate::time;
-use crate::types::Type;
+use crate::types::{ListElement, Type};
 use crate::value::Value;
 
 use super::subquery::{eval_exists_subquery, eval_in_subquery_set, eval_scalar_subquery};
@@ -60,6 +61,20 @@ pub(super) fn eval_expr(
             })
         }
         BoundExpr::Literal { value } => Ok(value.clone()),
+        BoundExpr::List {
+            elements,
+            element_type,
+            ..
+        } => {
+            let mut values = Vec::with_capacity(elements.len());
+            for element in elements {
+                values.push(eval_expr(element, row, context)?);
+            }
+            Ok(Value::List {
+                element_type: *element_type,
+                values,
+            })
+        }
         BoundExpr::Cast { expr, to, try_cast } => {
             let value = eval_expr(expr, row, context)?;
             if *try_cast {
@@ -69,11 +84,14 @@ pub(super) fn eval_expr(
             }
         }
         BoundExpr::Binary {
-            op, left, right, ..
+            op,
+            left,
+            right,
+            result,
         } => {
             let left = eval_expr(left, row, context)?;
             let right = eval_expr(right, row, context)?;
-            eval_binary(*op, &left, &right)
+            eval_binary(*op, &left, &right, *result)
         }
         BoundExpr::Unary { op, expr, .. } => {
             let value = eval_expr(expr, row, context)?;
@@ -276,7 +294,12 @@ fn like_matches(text: &str, pattern: &str) -> bool {
 }
 
 /// 二項演算を評価する。
-fn eval_binary(op: BinaryOp, left: &Value, right: &Value) -> Result<Value, ExecError> {
+fn eval_binary(
+    op: BinaryOp,
+    left: &Value,
+    right: &Value,
+    result: Type,
+) -> Result<Value, ExecError> {
     match op {
         BinaryOp::And => eval_and_values(left, right),
         BinaryOp::Or => eval_or_values(left, right),
@@ -290,7 +313,7 @@ fn eval_binary(op: BinaryOp, left: &Value, right: &Value) -> Result<Value, ExecE
             if left.is_null() || right.is_null() {
                 Ok(Value::Null)
             } else {
-                eval_arithmetic(op, left, right)
+                eval_arithmetic(op, left, right, result)
             }
         }
         BinaryOp::Div => {
@@ -471,7 +494,12 @@ fn eval_comparison(left: &Value, right: &Value, op: BinaryOp) -> Value {
 }
 
 /// 加算、減算、乗算、剰余を評価する。
-fn eval_arithmetic(op: BinaryOp, left: &Value, right: &Value) -> Result<Value, ExecError> {
+fn eval_arithmetic(
+    op: BinaryOp,
+    left: &Value,
+    right: &Value,
+    result: Type,
+) -> Result<Value, ExecError> {
     match (left, right) {
         // DATE と INTEGER の加減算。整数は INTEGER だけを受け付ける。
         (Value::Date(date), Value::Int32(delta)) => match op {
@@ -704,11 +732,41 @@ fn eval_arithmetic(op: BinaryOp, left: &Value, right: &Value) -> Result<Value, E
                 "unsupported float operator",
             )),
         },
+        (Value::Decimal(left), Value::Decimal(right)) => {
+            let Type::Decimal { precision, .. } = result else {
+                return Err(ExecError::new(
+                    ExecErrorKind::InvalidPlan,
+                    "decimal arithmetic result type is invalid",
+                ));
+            };
+            let result = match op {
+                BinaryOp::Add => left.add(*right, precision),
+                BinaryOp::Sub => left.sub(*right, precision),
+                BinaryOp::Mul => left.mul(*right, precision),
+                BinaryOp::Mod => left.rem(*right, precision),
+                _ => {
+                    return Err(ExecError::new(
+                        ExecErrorKind::Unsupported,
+                        "unsupported decimal operator",
+                    ));
+                }
+            };
+            result.map(Value::Decimal).map_err(decimal_arithmetic_error)
+        }
         _ => Err(ExecError::new(
             ExecErrorKind::Type,
             "arithmetic operand types do not match",
         )),
     }
+}
+
+/// DECIMAL の算術で起きたエラーを実行時エラーにする。
+fn decimal_arithmetic_error(error: DecimalError) -> ExecError {
+    let kind = match error {
+        DecimalError::DivisionByZero => ExecErrorKind::DivisionByZero,
+        _ => ExecErrorKind::Overflow,
+    };
+    ExecError::new(kind, format!("decimal arithmetic error: {error}"))
 }
 
 /// 浮動小数点の除算を評価する。
@@ -1030,6 +1088,22 @@ fn cast_value(value: Value, target: Type) -> Result<Value, ExecError> {
         (Value::Decimal(decimal), Type::Decimal { precision, scale }) => {
             decimal_rescale(decimal, precision, scale)
         }
+        (Value::Decimal(decimal), Type::Varchar) => Ok(Value::Varchar(decimal.to_string())),
+        (Value::Varchar(text), Type::List(element)) => json_array_to_list(&text, element),
+        (Value::List { values, .. }, Type::List(element)) => {
+            let mut casted = Vec::with_capacity(values.len());
+            for value in values {
+                casted.push(if value.is_null() {
+                    Value::Null
+                } else {
+                    cast_value(value, element.to_type())?
+                });
+            }
+            Ok(Value::List {
+                element_type: element,
+                values: casted,
+            })
+        }
         // 文字列からの変換
         (Value::Varchar(text), Type::Boolean) => parse_boolean_text(&text),
         (Value::Varchar(text), Type::Int32) => text
@@ -1227,6 +1301,69 @@ fn invalid_text(expected: &str, text: &str) -> ExecError {
     )
 }
 
+/// JSON の配列を SQL のリストへ変換する。
+fn json_array_to_list(text: &str, element: ListElement) -> Result<Value, ExecError> {
+    let elements = json_functions::extract_array(text)
+        .map_err(|error| ExecError::new(ExecErrorKind::InvalidInput, error.to_string()))?;
+    let mut values = Vec::with_capacity(elements.len());
+    for value in elements {
+        values.push(json_element_to_value(value, element)?);
+    }
+    Ok(Value::List {
+        element_type: element,
+        values,
+    })
+}
+
+/// JSON 配列の 1 要素を、リストの要素型へ変換する。
+fn json_element_to_value(
+    element: JsonArrayElement,
+    target: ListElement,
+) -> Result<Value, ExecError> {
+    match element {
+        JsonArrayElement::Null => Ok(Value::Null),
+        JsonArrayElement::String(text) => match target {
+            ListElement::Varchar => Ok(Value::Varchar(text)),
+            ListElement::Null => Err(ExecError::new(
+                ExecErrorKind::Type,
+                "cannot cast a JSON string to NULL",
+            )),
+            other => cast_value(Value::Varchar(text), other.to_type()),
+        },
+        JsonArrayElement::Number(text) => match target {
+            ListElement::Varchar => Ok(Value::Varchar(text)),
+            ListElement::Int32
+            | ListElement::Int64
+            | ListElement::Int128
+            | ListElement::Float32
+            | ListElement::Float64 => cast_value(Value::Varchar(text), target.to_type()),
+            _ => Err(ExecError::new(
+                ExecErrorKind::Type,
+                format!("cannot cast a JSON number to {}", target.to_type()),
+            )),
+        },
+        JsonArrayElement::Boolean(value) => match target {
+            ListElement::Boolean => Ok(Value::Boolean(value)),
+            ListElement::Varchar => Ok(Value::Varchar(String::from(if value {
+                "true"
+            } else {
+                "false"
+            }))),
+            _ => Err(ExecError::new(
+                ExecErrorKind::Type,
+                format!("cannot cast a JSON boolean to {}", target.to_type()),
+            )),
+        },
+        JsonArrayElement::Json(text) => match target {
+            ListElement::Varchar => Ok(Value::Varchar(text)),
+            _ => Err(ExecError::new(
+                ExecErrorKind::Type,
+                format!("cannot cast a JSON object or array to {}", target.to_type()),
+            )),
+        },
+    }
+}
+
 /// 整数を DECIMAL に変換する。
 fn decimal_from_integer(value: i128, precision: u8, scale: u8) -> Result<Value, ExecError> {
     let scaled = value
@@ -1317,8 +1454,30 @@ pub(super) fn compare_non_null_values(left: &Value, right: &Value) -> Ordering {
         // 混在した比較は束縛で TIMESTAMPTZ にそろえるが、念のためマイクロ秒で比べる。
         (Value::Timestamp(left), Value::Timestamptz(right)) => left.cmp(right),
         (Value::Timestamptz(left), Value::Timestamp(right)) => left.cmp(right),
+        (Value::List { values: left, .. }, Value::List { values: right, .. }) => {
+            compare_lists(left, right)
+        }
         _ => value_type_rank(left).cmp(&value_type_rank(right)),
     }
+}
+
+/// リストの値を位置ごとに比べる。
+///
+/// 入れ子の NULL は他の値より大きいものとして扱い、NULL どうしは等しいとする。
+/// 先頭から共通する位置がすべて等しい場合は、長いリストを後ろに並べる。
+fn compare_lists(left: &[Value], right: &[Value]) -> Ordering {
+    for (left, right) in left.iter().zip(right) {
+        let ordering = match (left.is_null(), right.is_null()) {
+            (true, true) => Ordering::Equal,
+            (true, false) => Ordering::Greater,
+            (false, true) => Ordering::Less,
+            (false, false) => compare_non_null_values(left, right),
+        };
+        if ordering != Ordering::Equal {
+            return ordering;
+        }
+    }
+    left.len().cmp(&right.len())
 }
 
 /// f32 を DuckDB の順序で比べる。
@@ -1358,7 +1517,8 @@ fn value_type_rank(value: &Value) -> u8 {
         Value::Interval(_) => 11,
         Value::Timestamp(_) => 12,
         Value::Timestamptz(_) => 13,
-        Value::Null => 14,
+        Value::List { .. } => 14,
+        Value::Null => 15,
     }
 }
 
@@ -1448,62 +1608,74 @@ impl Hash for ValueKey {
     fn hash<H: Hasher>(&self, state: &mut H) {
         self.0.len().hash(state);
         for value in &self.0 {
-            match value {
-                Value::Null => 0u8.hash(state),
-                Value::Boolean(value) => {
-                    1u8.hash(state);
-                    value.hash(state);
-                }
-                Value::Int32(value) => {
-                    2u8.hash(state);
-                    value.hash(state);
-                }
-                Value::Int64(value) => {
-                    3u8.hash(state);
-                    value.hash(state);
-                }
-                Value::Int128(value) => {
-                    4u8.hash(state);
-                    value.hash(state);
-                }
-                Value::Float32(value) => {
-                    5u8.hash(state);
-                    canonical_f32_bits(*value).hash(state);
-                }
-                Value::Float64(value) => {
-                    6u8.hash(state);
-                    canonical_f64_bits(*value).hash(state);
-                }
-                Value::Decimal(value) => {
-                    7u8.hash(state);
-                    value.hash(state);
-                }
-                Value::Varchar(value) => {
-                    8u8.hash(state);
-                    value.hash(state);
-                }
-                Value::Binary(value) => {
-                    9u8.hash(state);
-                    value.hash(state);
-                }
-                // 混在した値はマイクロ秒が同じなら等しいと比べるため、ハッシュも
-                // 同じタグと同じ値でそろえる。
-                Value::Timestamp(value) | Value::Timestamptz(value) => {
-                    10u8.hash(state);
-                    value.hash(state);
-                }
-                Value::Date(value) => {
-                    11u8.hash(state);
-                    value.hash(state);
-                }
-                Value::Time(value) => {
-                    12u8.hash(state);
-                    value.hash(state);
-                }
-                Value::Interval(value) => {
-                    13u8.hash(state);
-                    value.normalized_hash_key().hash(state);
-                }
+            hash_value(value, state);
+        }
+    }
+}
+
+/// グループ化のキーで使う値のハッシュを計算する。
+fn hash_value<H: Hasher>(value: &Value, state: &mut H) {
+    match value {
+        Value::Null => 0u8.hash(state),
+        Value::Boolean(value) => {
+            1u8.hash(state);
+            value.hash(state);
+        }
+        Value::Int32(value) => {
+            2u8.hash(state);
+            value.hash(state);
+        }
+        Value::Int64(value) => {
+            3u8.hash(state);
+            value.hash(state);
+        }
+        Value::Int128(value) => {
+            4u8.hash(state);
+            value.hash(state);
+        }
+        Value::Float32(value) => {
+            5u8.hash(state);
+            canonical_f32_bits(*value).hash(state);
+        }
+        Value::Float64(value) => {
+            6u8.hash(state);
+            canonical_f64_bits(*value).hash(state);
+        }
+        Value::Decimal(value) => {
+            7u8.hash(state);
+            value.hash(state);
+        }
+        Value::Varchar(value) => {
+            8u8.hash(state);
+            value.hash(state);
+        }
+        Value::Binary(value) => {
+            9u8.hash(state);
+            value.hash(state);
+        }
+        // 混在した値はマイクロ秒が同じなら等しいと比べるため、ハッシュも
+        // 同じタグと同じ値でそろえる。
+        Value::Timestamp(value) | Value::Timestamptz(value) => {
+            10u8.hash(state);
+            value.hash(state);
+        }
+        Value::Date(value) => {
+            11u8.hash(state);
+            value.hash(state);
+        }
+        Value::Time(value) => {
+            12u8.hash(state);
+            value.hash(state);
+        }
+        Value::Interval(value) => {
+            13u8.hash(state);
+            value.normalized_hash_key().hash(state);
+        }
+        Value::List { values, .. } => {
+            14u8.hash(state);
+            values.len().hash(state);
+            for value in values {
+                hash_value(value, state);
             }
         }
     }

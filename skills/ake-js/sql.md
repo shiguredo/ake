@@ -50,6 +50,8 @@ console.log(result.columns.map((column) => column.name));
 | `int32` | `Int32Array` |
 | `int64` | `BigInt64Array` |
 | `int128` | `readonly bigint[]` |
+| `decimal` | `readonly string[]` (スケールを保った 10 進の文字列。NULL の行は空文字列) |
+| `list` | `readonly string[]` (JSON の配列の文字列。NULL の行は空文字列) |
 | `float32` | `Float32Array` |
 | `float64` | `Float64Array` |
 | `string` | `readonly string[]` |
@@ -61,7 +63,7 @@ console.log(result.columns.map((column) => column.name));
 | `interval` | `readonly string[]` (DuckDB の `INTERVAL` 表記) |
 | `null` | `Uint8Array` (すべて NULL、`validity` はすべて 0) |
 
-`validity` は行ごとに 1 が値あり、0 が NULL である。NULL が 1 つもないカラムでは省略する。行ごとの値は `column.values[row]` で読む。`interval` の NULL の行の `values` は空文字列になる。
+`validity` は行ごとに 1 が値あり、0 が NULL である。NULL が 1 つもないカラムでは省略する。行ごとの値は `column.values[row]` で読む。`interval`、`decimal`、`list` の NULL の行の `values` は空文字列になる。
 
 ## オプション
 
@@ -76,7 +78,8 @@ console.log(result.columns.map((column) => column.name));
 ## 使える SQL
 
 - 複数テーブルの `SELECT`、`JOIN`、カンマ結合、自己結合
-- `INNER JOIN`、`LEFT [OUTER] JOIN`、`RIGHT [OUTER] JOIN`、`FULL [OUTER] JOIN`、`CROSS JOIN`
+- `INNER JOIN`、`LEFT [OUTER] JOIN`、`RIGHT [OUTER] JOIN`、`FULL [OUTER] JOIN`、`CROSS JOIN`、`ASOF JOIN`、`ASOF LEFT JOIN`
+- `LIST` 型、配列リテラル、JSON のテキストから `CAST` で作るリスト、`FROM` の `UNNEST`、`WITH ORDINALITY`
 - `UNION`、`UNION ALL`、`INTERSECT`、`INTERSECT ALL`、`EXCEPT`、`EXCEPT ALL`
 - `FROM` の派生テーブル、スカラーサブクエリ、`IN` / `NOT IN` / `EXISTS` / `NOT EXISTS` サブクエリ、相関サブクエリ
 - `WITH` 句による非再帰 CTE、CTE のカラム別名、先行 CTE の参照
@@ -87,8 +90,9 @@ console.log(result.columns.map((column) => column.name));
 - `*`、`table.*`、式、別名
 - `WHERE`、`GROUP BY`、`HAVING`、`QUALIFY`、`ORDER BY`、`LIMIT`、`OFFSET`、`DISTINCT`、`DISTINCT ON (式, ...)`
 - `GROUP BY ALL`、`ORDER BY ALL`、簡易 `UNPIVOT` 文
-- 集計関数: `count`、`sum`、`min`、`max`、`avg`、`mean`、`arg_max` (`argmax`、`max_by`)、`arg_min` (`argmin`、`min_by`)、`DISTINCT`、`FILTER (WHERE ...)`
-- スカラー関数: `COALESCE`、`CAST` / `TRY_CAST`、`lower` (`lcase`)、`upper` (`ucase`)、`length` (`char_length`、`character_length`、`len`)、`split_part`、`json_extract` (`json_extract_path`)、`json_extract_string` (`json_extract_path_text`)、`regexp_matches`、`regexp_full_match`、`regexp_extract`、`epoch_ms`、`to_timestamp`、`make_timestamp`、`make_date`、`make_time`、`last_day`、`date_trunc`、`date_part` (`datepart`)、`date_diff` (`datediff`、`date_sub`、`datesub`)、`strftime`、`strptime`、`try_strptime`、`timezone`、`time_bucket`、`now`、`transaction_timestamp`、`get_current_timestamp`、`current_date`、`today`、`current_localtimestamp`、`current_localtime`
+- 集計関数: `count`、`sum`、`min`、`max`、`avg`、`mean`、`arg_max` (`argmax`、`max_by`)、`arg_min` (`argmin`、`min_by`)、`median`、`quantile_cont`、`quantile_disc` (`quantile`)、`DISTINCT`、`FILTER (WHERE ...)`
+- スカラー関数: `COALESCE`、`CAST` / `TRY_CAST`、`lower` (`lcase`)、`upper` (`ucase`)、`length` (`char_length`、`character_length`、`len`)、`split_part`、`json_extract` (`json_extract_path`)、`json_extract_string` (`json_extract_path_text`)、`regexp_matches`、`regexp_full_match`、`regexp_extract`、`regexp_replace`、`regexp_extract_all`、`epoch_ms`、`to_timestamp`、`make_timestamp`、`make_date`、`make_time`、`last_day`、`date_trunc`、`date_part` (`datepart`)、`date_diff` (`datediff`、`date_sub`、`datesub`)、`strftime`、`strptime`、`try_strptime`、`timezone`、`time_bucket`、`now`、`transaction_timestamp`、`get_current_timestamp`、`current_date`、`today`、`current_localtimestamp`、`current_localtime`
+- `DECIMAL` の加減算・乗算・剰余、`DECIMAL` を結果型にする式、`DECIMAL` を返す集計
 - `TIMESTAMP` / `TIMESTAMPTZ` / `DATE` / `TIME` / `INTERVAL` の型、型リテラル、比較、キャスト、時間型の並び替え・グループ化・集計
 - 裸の `current_timestamp` / `current_date` / `localtimestamp` / `localtime`
 - `DATE` / `TIME` / `TIMESTAMP` / `TIMESTAMPTZ` / `INTERVAL` の `date_part` / `EXTRACT` と成分関数 (`year`、`month`、`day`、`hour`、`minute`、`second`、`dayofweek`、`yearweek`、`dayname` など)
@@ -108,6 +112,21 @@ console.log(result.columns.map((column) => column.name));
 JOIN では、各テーブルに必要なカラムだけを読み、`WHERE` の片側だけを参照する条件をファイルの枝刈りに使う。`INNER JOIN` と `CROSS JOIN` では、片側だけを参照する `WHERE` の条件を結合の入力へ押し下げる。`LEFT JOIN`、`RIGHT JOIN`、`FULL JOIN` では、`WHERE` の条件はファイルの枝刈りにだけ使い、行のフィルタは結合の上に残す。
 
 実行時は、ハッシュ結合の build 側をメモリに載せる。probe 側がスキャンと射影だけなら、バッチごとに流す。それ以外では両側をメモリに載せる。結合の結果はバッチごとに流す。
+
+`ASOF JOIN` は、左側の行ごとに、右側から不等値キーの条件を満たす最も近い行を 1 つだけ選ぶ。`ON` には、左右を分けた等値比較を 0 個以上と、不等号 (`>`、`>=`、`<`、`<=`) をちょうど 1 つ、`AND` で並べて書く。不等号以外の条件は書けない。等しいキーの行が右側に複数ある場合は、右側の入力で最初に出現した行を選ぶ。NULL を含むキーは一致しない。`ASOF LEFT JOIN` は一致しない左側の行を右側 NULL で残す。`ASOF RIGHT JOIN` と `ASOF FULL JOIN` は未対応である。右側は必ずメモリに載せ、左側はバッチごとに流す。右側だけを参照する `WHERE` の条件はファイルの枝刈りに使わない。
+
+### LIST と UNNEST
+
+`BOOLEAN[]`、`INTEGER[]`、`BIGINT[]`、`HUGEINT[]`、`FLOAT[]`、`DOUBLE[]`、`DECIMAL(p, s)[]`、`VARCHAR[]`、`BLOB[]`、`TIMESTAMP[]`、`TIMESTAMPTZ[]`、`DATE[]`、`TIME[]`、`INTERVAL[]` を扱う。要素型はネストできない。リストは `[1, 2, 3]` または `LIST_VALUE(1, 2, 3)` で作り、空のリストは `[]` になる。`CAST(json_text AS T[])` で JSON の配列からリストを作れる。`T` には `VARCHAR`、`BOOLEAN`、整数、浮動小数点、`DATE`、`TIME`、`TIMESTAMP`、`TIMESTAMPTZ`、`INTERVAL` を指定できる。JSON の `null` は SQL の NULL になり、オブジェクトと配列は `VARCHAR` の要素では JSON のテキストになる。入力が配列でない場合と JSON として不正な場合は実行時エラーになり、`TRY_CAST` は NULL を返す。
+
+`UNNEST(list)` は `FROM t, UNNEST(t.list) AS u(x)` または `FROM t CROSS JOIN UNNEST(t.list) AS u(x)` の形で書き、左側の行ごとに要素を 1 行ずつ出力する。式は左側のカラムを参照できる。空のリストと NULL のリストは 0 行を出力する。`WITH ORDINALITY` を付けると 1 始まりの `BIGINT` のカラムが追加される。別名のカラム名を省略すると、要素は `unnest`、番号は `ordinality` になる。カンマ結合と `CROSS JOIN` だけで使い、`ON`、`LEFT JOIN`、`RIGHT JOIN`、`FULL JOIN`、`FROM UNNEST(...)` だけの形、選択リストの `UNNEST`、リストの添字は未対応である。複数の `UNNEST` は直積になる。
+
+```sql
+SELECT u.tag
+FROM events,
+  UNNEST(CAST(json_extract_string(payload, '$.tags') AS VARCHAR[])) AS u(tag)
+ORDER BY u.tag
+```
 
 ### 集合演算
 
@@ -135,9 +154,11 @@ CTE はインライン化され、参照するたびに実行される。同じ 
 
 `||` は、文字列、真偽値、整数、`DECIMAL` を文字列に変換して連結する。どちらかが NULL なら NULL を返す。バイト列どうしはバイト列として連結する。浮動小数点 (`FLOAT` / `DOUBLE`) と、バイト列と文字列などの混在は未対応である。
 
+`DECIMAL` を含む加減算・乗算・剰余は、DuckDB 2.0.1 と同じ桁数とスケールの規則で `DECIMAL` を返す。整数は `INTEGER` を `DECIMAL(10, 0)`、`BIGINT` を `DECIMAL(19, 0)`、`HUGEINT` を `DECIMAL(38, 0)` として扱う。加減算と剰余はスケールの大きい方にそろえ、乗算はスケールを足し合わせる。加減算は結果の桁数を 38 桁に収め、乗算は `INT64` の範囲に収まる場合は 18 桁に、収まらない場合は 38 桁に収める。乗算でスケールの和が 38 を超える場合は束縛時エラーになり、結果の桁数に収まらない値は実行時エラーになる。剰余は結果の桁数が 38 を超える場合に `DOUBLE` で計算する。`/` は `DECIMAL` を含んでいても `DOUBLE` (`FLOAT` どうしの場合は `FLOAT`) を返し、`//` も `DECIMAL` を含む場合は `DOUBLE` を返して小数部を切り捨てない。
+
 `CASE` には検索 CASE と単純 CASE がある。`WHEN` は上から順に評価し、最初に真になった `THEN` の値を返す。`ELSE` を省略した場合は NULL を返す。単純 CASE は対象と `WHEN` の値を `=` で比べる。結果の型は、すべての `THEN` と `ELSE` の共通型に揃える。`COALESCE` は引数を先頭から評価し、最初の NULL でない値を返す。すべて NULL の場合は NULL を返し、結果の型は引数の共通型に揃える。
 
-`CAST` は Ake の型の間で明示的に変換する。変換先には `BOOLEAN`、`INTEGER` (`INT`)、`BIGINT`、`HUGEINT`、`FLOAT`、`DOUBLE`、`VARCHAR` とその別名、`TIMESTAMP`、`TIMESTAMPTZ`、`TIMESTAMP WITH TIME ZONE`、`TIMESTAMP WITHOUT TIME ZONE`、`DATE`、`TIME`、`INTERVAL` を指定できる。`TINYINT`、`SMALLINT`、`DECIMAL`、長さを指定する型、`TIMESTAMP(p)`、`TIME(p)` は未対応である。整数と真偽値から文字列、文字列から数値と真偽値、整数の拡大と縮小、真偽値と整数の相互変換、真偽値から浮動小数点、浮動小数点と整数の相互変換、DECIMAL から整数と浮動小数点への変換、文字列と時間型および `INTERVAL` の相互変換、`TIMESTAMP` と `TIMESTAMPTZ`、`DATE` と `TIMESTAMP` / `TIMESTAMPTZ` の相互変換、`TIMESTAMP` から `TIME` への変換を扱う。`INTERVAL` と数値や日付型の相互変換はできない。浮動小数点から整数への変換は偶数への丸め (half-to-even) で、DECIMAL から整数への変換は 0 から遠い方へ丸める。変換できない文字列や範囲を超える値は実行時エラーになる。`TRY_CAST` は `CAST` と同じ変換を扱い、変換できない文字列や範囲を超える値ではエラーにせず NULL を返す。未対応の型変換は `CAST` と同じく束縛時にエラーになる。浮動小数点と DECIMAL から文字列への変換、バイト列の変換は未対応である。時間型の変換規則は「時間型と時間関数」を参照する。
+`CAST` は Ake の型の間で明示的に変換する。変換先には `BOOLEAN`、`INTEGER` (`INT`)、`BIGINT`、`HUGEINT`、`FLOAT`、`DOUBLE`、`VARCHAR` とその別名、`TIMESTAMP`、`TIMESTAMPTZ`、`TIMESTAMP WITH TIME ZONE`、`TIMESTAMP WITHOUT TIME ZONE`、`DATE`、`TIME`、`INTERVAL` を指定できる。`TINYINT`、`SMALLINT`、`DECIMAL`、長さを指定する型、`TIMESTAMP(p)`、`TIME(p)` は未対応である。整数と真偽値から文字列、文字列から数値と真偽値、整数の拡大と縮小、真偽値と整数の相互変換、真偽値から浮動小数点、浮動小数点と整数の相互変換、DECIMAL から整数と浮動小数点と文字列への変換、文字列と時間型および `INTERVAL` の相互変換、`TIMESTAMP` と `TIMESTAMPTZ`、`DATE` と `TIMESTAMP` / `TIMESTAMPTZ` の相互変換、`TIMESTAMP` から `TIME` への変換を扱う。`INTERVAL` と数値や日付型の相互変換はできない。浮動小数点から整数への変換は偶数への丸め (half-to-even) で、DECIMAL から整数への変換は 0 から遠い方へ丸める。変換できない文字列や範囲を超える値は実行時エラーになる。`TRY_CAST` は `CAST` と同じ変換を扱い、変換できない文字列や範囲を超える値ではエラーにせず NULL を返す。未対応の型変換は `CAST` と同じく束縛時にエラーになる。浮動小数点から文字列への変換、バイト列の変換は未対応である。時間型の変換規則は「時間型と時間関数」を参照する。
 
 `LIKE` と `ILIKE` は `%` (任意の長さの文字列) と `_` (任意の 1 文字) を使ったパターン一致を行う。`LIKE` は大文字と小文字を区別し、`ILIKE` は区別しない。`NOT LIKE` と `NOT ILIKE` も扱う。`ESCAPE`、`GLOB`、`SIMILAR TO`、`REGEXP`、`RLIKE` は未対応である。正規表現のマッチには `~`、`!~`、`~*`、`!~*` を使う。左右の値は文字列でなければならない。パターンが NULL の場合は NULL を返す。
 
@@ -151,7 +172,7 @@ CTE はインライン化され、参照するたびに実行される。同じ 
 
 `json_extract` (`json_extract_path`) と `json_extract_string` (`json_extract_path_text`) は、JSON を含む `VARCHAR` からパスで値を取り出す。JSON 型のカラムは未対応である。JSON テーブルの payload は VARIANT 型であり、Ake SQL ではまだ読めないため、JSON 関数は `VARCHAR` のカラムに対して使う。
 
-パスには、空文字列 (ルート)、`$` で始まる JSONPath (`$.key`、`$."quoted key"`、`$[N]`、`$[#-N]`、`$[-N]`)、`/` で始まる JSON Pointer、それ以外の単一のオブジェクトキーを指定できる。整数をパスとして渡すと配列の添字になり、負の場合は末尾から数える。ワイルドカード (`$.*`、`$[*]`)、再帰 (`$..key`)、スライス、フィルタは未対応である。壊れた JSON と未対応のパスは実行時エラーになる。DuckDB はワイルドカードなどで LIST を返すが、Ake は LIST 型が未対応のためエラーになる。
+パスには、空文字列 (ルート)、`$` で始まる JSONPath (`$.key`、`$."quoted key"`、`$[N]`、`$[#-N]`、`$[-N]`)、`/` で始まる JSON Pointer、それ以外の単一のオブジェクトキーを指定できる。整数をパスとして渡すと配列の添字になり、負の場合は末尾から数える。ワイルドカード (`$.*`、`$[*]`)、再帰 (`$..key`)、スライス、フィルタは未対応である。壊れた JSON と未対応のパスは実行時エラーになる。DuckDB はワイルドカードなどで LIST を返すが、Ake は JSON 抽出関数でワイルドカードを扱わない。配列は `json_extract_string` で JSON のテキストとして取り出し、`CAST(... AS VARCHAR[])` と `UNNEST` で展開する。
 
 `json_extract_string` は、文字列なら引用符を外して返し、数値と真偽値は表記のまま、オブジェクトと配列は空白を除いた JSON 表記で返す。パスがない場合と JSON の `null` を選んだ場合は NULL を返す。
 
@@ -159,9 +180,13 @@ CTE はインライン化され、参照するたびに実行される。同じ 
 
 `regexp_matches(string, pattern[, options])` は文字列のどこかがパターンに一致するかを、`regexp_full_match(string, pattern[, options])` は文字列全体がパターンに一致するかを `BOOLEAN` で返す。`string` と `pattern` が NULL の場合は NULL を返す。`options` が明示的に NULL の場合は実行時エラーになる。パターンやオプションが不正な場合も実行時エラーになる。
 
-`options` には、大文字と小文字を区別する `c`、区別しない `i`、パターンをリテラルとして扱う `l`、`.` を改行に一致させる `s` を指定できる。`m`、`n`、`p` は `.` を改行に一致させない指定で、既定と同じである。`c` と `i`、`s` と `m` / `n` / `p` が両方ある場合は後から書いたものが勝つ。オプションの空白は無視する。`g` と `k` は他の関数専用のため指定できない。
+`options` には、大文字と小文字を区別する `c`、区別しない `i`、パターンをリテラルとして扱う `l`、`.` を改行に一致させる `s` を指定できる。`m`、`n`、`p` は `.` を改行に一致させない指定で、既定と同じである。`c` と `i`、`s` と `m` / `n` / `p` が両方ある場合は後から書いたものが勝つ。オプションの空白は無視する。`g` は `regexp_replace` だけで、`k` は `regexp_extract` だけで使える。それ以外の関数で `g` や `k` を指定すると実行時エラーになる。
 
-`regexp_extract(string, pattern[, group][, options])` は指定したキャプチャグループを `VARCHAR` で返す。`group` を省略した場合は 0 (一致した全体) になる。3 番目の引数が文字列の場合は `options` として扱い、`group` は 0 になる。`group` は 0 から 9 の整数リテラルで指定する。範囲外の場合は実行時エラーになる。一致しない場合と存在しないグループは空文字列を返す。`group` が定数でない場合は束縛時エラーになる。
+`regexp_extract(string, pattern[, group][, options])` は指定したキャプチャグループを `VARCHAR` で返す。`group` を省略した場合は 0 (一致した全体) になる。3 番目の引数が文字列の場合は `options` として扱い、`group` は 0 になる。`group` は 0 から 9 の整数リテラルで指定する。範囲外の場合は実行時エラーになる。一致しない場合と存在しないグループは空文字列を返すが、`options` に `k` を指定した場合は一致しないときに限り入力をそのまま返す。`group` が定数でない場合は束縛時エラーになる。
+
+`regexp_replace(string, pattern, replacement[, options])` は、`replacement` で一致した部分を置き換えて `VARCHAR` で返す。既定では最初の 1 件だけを置換し、`options` に `g` を指定すると一致したすべての箇所を置換する。一致しない場合は入力をそのまま返す。`replacement` では、`\0` から `\9` をキャプチャグループ、`\\` をバックスラッシュ 1 個として扱う。`$` はリテラルであり、`$1` は展開しない。`\` の後ろが数字でも `\` でもない場合、末尾に `\` が残る場合、存在しないグループを参照する場合、パターンが一致しない場合でも実行時エラーになる。`string`、`pattern`、`replacement` のいずれかが NULL の場合は NULL を返し、`options` が明示的に NULL の場合は実行時エラーになる。
+
+`regexp_extract_all(string, pattern[, group][, options])` は、一致したキャプチャグループを `VARCHAR[]` で返す。`group` を省略した場合は 0 (一致した全体) になる。3 番目の引数が文字列の場合は束縛時エラーになる。`group` は列式でもよく、負の場合は空のリスト、存在しないグループは実行時エラーになる。一致しない場合は空のリストを返し、一致に参加しなかったグループの要素は NULL になる。`group`、`string`、`pattern` が NULL の場合は NULL を返し、`options` が明示的に NULL の場合は実行時エラーになる。`g` と `k` は指定できない。省略可能なグループだけからなる空一致の回数は DuckDB と一部異なることがある。
 
 正規表現では Unicode の `\p{...}` クラス、Unicode の大文字と小文字、`\w` / `\d` / `\s` / `\b` を使える。`\w` / `\d` / `\s` / `\b` は Unicode に対応するため、ASCII のみの DuckDB の RE2 と結果が一部異なる。`\p{Alphabetic}` などの対応も DuckDB と一部異なる。
 
@@ -391,11 +416,13 @@ SELECT time_bucket(INTERVAL '1 day', TIMESTAMPTZ '2024-01-15 12:34:56+00', 'Asia
 
 集計関数には `DISTINCT` と `FILTER (WHERE ...)` を付けられる。`DISTINCT` は重複する値を 1 つにまとめてから集計する。NULL は重複の判定に含めず、`count` は数えない。`FILTER` は条件を満たす行だけを集計する。条件は真偽値でなければならず、`FILTER` の中に集計は書けない。
 
-`count(*)` は行数を数え、`count(expr)` は NULL でない値を数える。`count` は `BIGINT` を返す。`sum` は整数と真偽値なら `HUGEINT`、浮動小数点なら `DOUBLE` を返す。`avg` (`mean`) は数値なら `DOUBLE`、`INTERVAL` なら `INTERVAL` を返す。`min` と `max` は引数と同じ型を返す。`sum` は文字列、バイト列、`DECIMAL`、`DATE`、`TIME`、`TIMESTAMP`、`TIMESTAMPTZ`、`INTERVAL` を、`avg` は真偽値、文字列、バイト列、`DATE`、`TIME`、`TIMESTAMP`、`TIMESTAMPTZ` を、`min` と `max` は `DECIMAL` を受け付けない。`DECIMAL` を返す集計は未対応である。
+`count(*)` は行数を数え、`count(expr)` は NULL でない値を数える。`count` は `BIGINT` を返す。`sum` は整数と真偽値なら `HUGEINT`、浮動小数点なら `DOUBLE`、`DECIMAL` なら `DECIMAL(38, 引数のスケール)` を返す。`avg` (`mean`) は数値なら `DOUBLE`、`INTERVAL` なら `INTERVAL` を返す。`min` と `max` は引数と同じ型を返し、`DECIMAL` も受け付ける。`sum` は文字列、バイト列、`DATE`、`TIME`、`TIMESTAMP`、`TIMESTAMPTZ`、`INTERVAL` を、`avg` は真偽値、文字列、バイト列、`DATE`、`TIME`、`TIMESTAMP`、`TIMESTAMPTZ` を受け付けない。
 
-`arg_max(arg, val)` と `arg_min(arg, val)` は、`val` が最大 / 最小の行の `arg` を返す。別名は `arg_max` が `argmax` と `max_by`、`arg_min` が `argmin` と `min_by` である。`arg` と `val` のどちらかが NULL の行は無視する。空のグループや有効な行がない場合は NULL を返す。結果の型は `arg` の型になる。`arg` と `val` に `DECIMAL` は使えない。`val` の並び替えには真偽値、整数、浮動小数点、`VARCHAR`、`BLOB`、`TIMESTAMP`、`TIMESTAMPTZ`、`DATE`、`TIME`、`INTERVAL`、`NULL` を使える。`val` が同じ行が複数ある場合は、最初に出現した行の `arg` を返す。`DISTINCT` を付けると、全引数の組で重複を除く。`FILTER (WHERE ...)` も使える。集計ウィンドウとしても使える。
+`arg_max(arg, val)` と `arg_min(arg, val)` は、`val` が最大 / 最小の行の `arg` を返す。別名は `arg_max` が `argmax` と `max_by`、`arg_min` が `argmin` と `min_by` である。`arg` と `val` のどちらかが NULL の行は無視する。空のグループや有効な行がない場合は NULL を返す。結果の型は `arg` の型になる。`arg` と `val` に `DECIMAL` も使える。`val` の並び替えには真偽値、整数、浮動小数点、`DECIMAL`、`VARCHAR`、`BLOB`、`TIMESTAMP`、`TIMESTAMPTZ`、`DATE`、`TIME`、`INTERVAL`、`NULL` を使える。`val` が同じ行が複数ある場合は、最初に出現した行の `arg` を返す。`DISTINCT` を付けると、全引数の組で重複を除く。`FILTER (WHERE ...)` も使える。集計ウィンドウとしても使える。
 
 `DISTINCT` と `FILTER` は同じ集計に同時に付けられる。`FILTER` の条件が NULL になる行は、条件を満たさないものとして扱う。ウィンドウ関数に `DISTINCT` や `FILTER` は付けられない。集計関数の中の `ORDER BY` と `WITHIN GROUP` は未対応である。
+
+`median(x)` は中央値を、`quantile_cont(x, pos)` は補間ありの分位点を、`quantile_disc(x, pos)` は補間なしの分位点を返す。`quantile` は `quantile_disc` の別名である。入力は整数と浮動小数点で、NULL の行は無視する。空のグループとすべて NULL のグループは NULL を返す。`median` と `quantile_cont` は整数入力を `DOUBLE`、`FLOAT` を入力にした場合は `FLOAT`、それ以外の浮動小数点入力を `DOUBLE` として返す。`quantile_disc` は引数と同じ型を返す。`pos` は数値のリテラルで、-1 から 1 の範囲でなければならない。負の位置は上位からの位置として扱う。`DISTINCT` と `FILTER` を使える。分位点はグループごとに入力値をすべて保持し、グループの行数に比例するメモリを使う。ウィンドウ関数としては未対応である。
 
 ### ウィンドウ関数
 
@@ -442,17 +469,17 @@ SELECT time_bucket(INTERVAL '1 day', TIMESTAMPTZ '2024-01-15 12:34:56+00', 'Asia
 - 再帰 CTE (`WITH RECURSIVE`)、`MATERIALIZED` / `NOT MATERIALIZED`
 - `WHERE` や `HAVING`、`ORDER BY` など、選択リスト・`QUALIFY`・`DISTINCT ON` 以外でのウィンドウ関数
 - 名前付きウィンドウ、ウィンドウ関数の `FILTER` と `DISTINCT`
-- `USING`、`NATURAL JOIN`、`ASOF JOIN`、`SEMI JOIN`、`ANTI JOIN`
+- 分位点集計 (`median`、`quantile_cont`、`quantile_disc`) のウィンドウ関数
+- `USING`、`NATURAL JOIN`、`SEMI JOIN`、`ANTI JOIN`、`ASOF RIGHT JOIN`、`ASOF FULL JOIN`
 - 集合演算のオペランドを括弧で囲む構文、集合演算の `ORDER BY` の式
-- 上記のスカラー関数以外 (`regexp_replace`、`regexp_extract_all` など) と、`iceberg_scan` などのテーブル関数
+- 上記のスカラー関数以外 (`regexp_like` など) と、`iceberg_scan` などのテーブル関数
 - `IS TRUE` / `IS FALSE` / `IS UNKNOWN`、`IS DISTINCT FROM`、`ISNULL` / `NOTNULL`
-- 配列型 (`LIST`) と配列リテラル、`STRUCT` 型、`UNNEST`、`TIMESTAMP(p)` と `TIME(p)` の精度指定
+- `STRUCT` 型、ネストした `LIST`、リストの添字 (`col[1]`)、選択リストの `UNNEST`、`LEFT JOIN UNNEST`、`UNNEST` だけの `FROM`、`TIMESTAMP(p)` と `TIME(p)` の精度指定
 - 書き込み (`INSERT`、`UPDATE`、`DELETE`、`CREATE`)
 - JSON テーブル、JSON 型のカラム、VARIANT 型のカラム、Iceberg の `timestamp` (タイムゾーンなし) のカラム、Ake が書く形式以外の Parquet
 - 過去のスナップショットの指定。読むのは現在のスナップショットだけ
 - 結果のストリーミング。`QueryResult` はすべての行をメモリに載せる
 - 複数テーブルのクエリでのスキャンのストリーミング。スキャン層がすべての入力バッチをメモリに載せる
-- `DECIMAL` を結果型にする式
 - `FROM` のない `SELECT`、`VALUES`、`TABLE`、空の選択リスト、複数の文
 - 集計関数の中の `ORDER BY`、`WITHIN GROUP`
 - `UNPIVOT` のテーブル節 (`FROM t UNPIVOT (...)`)、`INCLUDE NULLS`、`COLUMNS(*)`、`ON` の式と `(a, b) AS 名前` のグループ化、複数の `VALUE` カラム、`WITH` を伴う `UNPIVOT`、サブクエリの中の `UNPIVOT`
@@ -478,8 +505,11 @@ SELECT time_bucket(INTERVAL '1 day', TIMESTAMPTZ '2024-01-15 12:34:56+00', 'Asia
 - 集計関数の外にあるカラム参照は、`GROUP BY` に含める必要がある。`HAVING` は `GROUP BY` または集計関数がある場合だけ書ける
 - `ORDER BY` の NULL の既定の位置は `NULLS LAST` である。`NaN` は `NaN` どうしを等しいものとして扱い、数値より大きいものとして並べる。`-0.0` と `0.0` は等しい
 - 通常の `DISTINCT` と `ORDER BY` を組み合わせる場合は、`ORDER BY` の式が選択リストに含まれている必要がある
-- `DECIMAL` を結果型にする式は未対応である。比較など、途中の計算に `DECIMAL` を使うことはできる
 - `HUGEINT` の結果は `bigint[]` で返す。Ake は Arrow に依存しない。DuckDB-Wasm は `HUGEINT` を Arrow の `DecimalBigNum` で返す
+- `DECIMAL` の結果は、スケールを保った 10 進の文字列を `string[]` で返す。DuckDB-Wasm の Arrow の DECIMAL とは表現が異なる
+- `LIST` の結果は、JSON の配列の文字列を `string[]` で返す。DuckDB-Wasm の Arrow の LIST とは表現が異なる。要素を SQL で扱う場合は `UNNEST` を使う
+- `UNNEST` を含むプランでは、フィルタと `LIMIT` の押し下げを行わない。リストの要素数だけ行が増え、その行数上限はない
+- `DECIMAL` と `FLOAT` の混在は Ake では `DOUBLE` になる。DuckDB 2.0.1 は `FLOAT` と混ぜた場合に `FLOAT` を返す
 - 浮動小数点の集計は、加算の順序の違いにより DuckDB-Wasm と完全には一致しないことがある
 - `lower` / `upper` は Unicode の完全マッピングで変換するため、DuckDB の単純マッピングと一部異なる。例えば `upper('ß')` は DuckDB では `ẞ`、Ake では `SS` になる
 - 正規表現の `\w` / `\d` / `\s` / `\b` (Perl クラス) は Unicode に対応するため、ASCII のみの DuckDB の RE2 と結果が一部異なる。`\p{Alphabetic}` などの `\p{...}` の対応も DuckDB と一部異なる

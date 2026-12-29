@@ -47,7 +47,8 @@ fn scan_columns(plan: &LogicalPlan) -> Option<&[usize]> {
         | LogicalPlan::Project { input, .. }
         | LogicalPlan::Distinct { input, .. }
         | LogicalPlan::Sort { input, .. }
-        | LogicalPlan::Limit { input, .. } => scan_columns(input),
+        | LogicalPlan::Limit { input, .. }
+        | LogicalPlan::Unnest { input, .. } => scan_columns(input),
         LogicalPlan::Join { .. } => None,
         LogicalPlan::SetOperation { left, right, .. } => {
             match (scan_columns(left), scan_columns(right)) {
@@ -137,6 +138,7 @@ fn sample_value(ctx: &mut noprop::TestCaseContext, data_type: Type) -> Value {
             Value::Interval(Interval::new(months, days, micros))
         }
         Type::Null => Value::Null,
+        Type::List(_) => Value::Null,
     }
 }
 

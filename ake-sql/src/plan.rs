@@ -9,7 +9,7 @@ use crate::ast::{WindowFrame, WindowFunction};
 use crate::function::ScalarFunction;
 use crate::operator::{BinaryOp, UnaryOp};
 use crate::span::Span;
-use crate::types::Type;
+use crate::types::{ListElement, Type};
 use crate::value::Value;
 
 /// 束縛済みの式。
@@ -35,6 +35,15 @@ pub enum BoundExpr {
     Literal {
         /// 値。
         value: Value,
+    },
+    /// リストのリテラル。
+    List {
+        /// 要素の式。
+        elements: Vec<BoundExpr>,
+        /// 要素型。
+        element_type: ListElement,
+        /// 結果の型。
+        data_type: Type,
     },
     /// 型変換。
     Cast {
@@ -202,6 +211,7 @@ impl BoundExpr {
             | Self::Coalesce { data_type, .. }
             | Self::Function { data_type, .. } => *data_type,
             Self::Literal { value } => value.data_type(),
+            Self::List { data_type, .. } => *data_type,
             Self::Cast { to, .. } => *to,
             Self::Subquery { data_type, .. } => *data_type,
             Self::IsNull { .. }
@@ -235,6 +245,18 @@ pub(crate) fn map_expr_columns<F: Fn(usize) -> usize>(expr: &BoundExpr, map: &F)
         },
         BoundExpr::Literal { value } => BoundExpr::Literal {
             value: value.clone(),
+        },
+        BoundExpr::List {
+            elements,
+            element_type,
+            data_type,
+        } => BoundExpr::List {
+            elements: elements
+                .iter()
+                .map(|element| map_expr_columns(element, map))
+                .collect(),
+            element_type: *element_type,
+            data_type: *data_type,
         },
         BoundExpr::Cast { expr, to, try_cast } => BoundExpr::Cast {
             expr: Box::new(map_expr_columns(expr, map)),
@@ -387,6 +409,240 @@ pub(crate) fn map_expr_columns<F: Fn(usize) -> usize>(expr: &BoundExpr, map: &F)
     }
 }
 
+/// 結合の側。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum JoinSide {
+    /// 左側。
+    Left,
+    /// 右側。
+    Right,
+}
+
+/// 式が参照するカラムが、左側だけか右側だけかを返す。
+///
+/// カラムを 1 つも参照しない式と、左右両方を参照する式は `None` を返す。
+pub(crate) fn expr_side(expr: &BoundExpr, left_len: usize) -> Option<JoinSide> {
+    let mut seen_left = false;
+    let mut seen_right = false;
+    if !collect_expr_side(expr, left_len, &mut seen_left, &mut seen_right) {
+        return None;
+    }
+    match (seen_left, seen_right) {
+        (true, false) => Some(JoinSide::Left),
+        (false, true) => Some(JoinSide::Right),
+        _ => None,
+    }
+}
+
+/// 式が参照するカラムを、左右に分けて記録する。
+///
+/// サブクエリやウィンドウなど、結合のキーに使えない式を含む場合は `false` を返す。
+fn collect_expr_side(
+    expr: &BoundExpr,
+    left_len: usize,
+    seen_left: &mut bool,
+    seen_right: &mut bool,
+) -> bool {
+    match expr {
+        BoundExpr::Column { index, .. } => {
+            if *index < left_len {
+                *seen_left = true;
+            } else {
+                *seen_right = true;
+            }
+            true
+        }
+        BoundExpr::Literal { .. } => true,
+        BoundExpr::List { elements, .. } => elements
+            .iter()
+            .all(|element| collect_expr_side(element, left_len, seen_left, seen_right)),
+        BoundExpr::Cast { expr, .. } | BoundExpr::Unary { expr, .. } => {
+            collect_expr_side(expr, left_len, seen_left, seen_right)
+        }
+        BoundExpr::IsNull { expr, .. } => collect_expr_side(expr, left_len, seen_left, seen_right),
+        BoundExpr::Binary { left, right, .. } => {
+            collect_expr_side(left, left_len, seen_left, seen_right)
+                && collect_expr_side(right, left_len, seen_left, seen_right)
+        }
+        BoundExpr::InList { expr, list, .. } => {
+            collect_expr_side(expr, left_len, seen_left, seen_right)
+                && list
+                    .iter()
+                    .all(|item| collect_expr_side(item, left_len, seen_left, seen_right))
+        }
+        BoundExpr::Between {
+            expr, low, high, ..
+        } => {
+            collect_expr_side(expr, left_len, seen_left, seen_right)
+                && collect_expr_side(low, left_len, seen_left, seen_right)
+                && collect_expr_side(high, left_len, seen_left, seen_right)
+        }
+        BoundExpr::Aggregate {
+            arguments, filter, ..
+        } => {
+            let mut valid = true;
+            for argument in arguments {
+                valid = collect_expr_side(argument, left_len, seen_left, seen_right) && valid;
+            }
+            if let Some(filter) = filter {
+                valid = collect_expr_side(filter, left_len, seen_left, seen_right) && valid;
+            }
+            valid
+        }
+        BoundExpr::Subquery { .. } | BoundExpr::Exists { .. } => true,
+        BoundExpr::InSubquery { expr, .. } => {
+            collect_expr_side(expr, left_len, seen_left, seen_right)
+        }
+        BoundExpr::Window { .. } | BoundExpr::OuterColumn { .. } => true,
+        BoundExpr::Case {
+            branches,
+            else_expr,
+            ..
+        } => {
+            let mut valid = true;
+            for (condition, result) in branches {
+                valid = collect_expr_side(condition, left_len, seen_left, seen_right)
+                    && collect_expr_side(result, left_len, seen_left, seen_right)
+                    && valid;
+            }
+            if let Some(else_expr) = else_expr {
+                valid = collect_expr_side(else_expr, left_len, seen_left, seen_right) && valid;
+            }
+            valid
+        }
+        BoundExpr::Coalesce { arguments, .. } => {
+            let mut valid = true;
+            for argument in arguments {
+                valid = collect_expr_side(argument, left_len, seen_left, seen_right) && valid;
+            }
+            valid
+        }
+        BoundExpr::Function { arguments, .. } => {
+            let mut valid = true;
+            for argument in arguments {
+                valid = collect_expr_side(argument, left_len, seen_left, seen_right) && valid;
+            }
+            valid
+        }
+        BoundExpr::Like { expr, pattern, .. } => {
+            collect_expr_side(expr, left_len, seen_left, seen_right)
+                && collect_expr_side(pattern, left_len, seen_left, seen_right)
+        }
+    }
+}
+
+/// ASOF JOIN の ON 条件から取り出したキー。
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct AsofJoinKeys {
+    /// 等値条件の左右の式。
+    pub(crate) equalities: Vec<(BoundExpr, BoundExpr)>,
+    /// 不等値条件の左右の式と演算子。左の式は左側、右の式は右側を参照する。
+    pub(crate) inequality: (BoundExpr, BoundExpr, BinaryOp),
+}
+
+/// ASOF JOIN の ON 条件を解釈した結果のエラー。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AsofJoinConditionError {
+    /// 不等号の条件がない。
+    MissingInequality,
+    /// 不等号の条件が 2 つ以上ある。
+    MultipleInequalities,
+    /// 等値と不等値以外の条件を含む。
+    Unsupported,
+}
+
+impl AsofJoinConditionError {
+    /// 利用者に見せる英語のメッセージを返す。
+    pub(crate) fn message(self) -> &'static str {
+        match self {
+            Self::MissingInequality => "ASOF JOIN requires an inequality condition",
+            Self::MultipleInequalities => "ASOF JOIN has multiple inequality conditions",
+            Self::Unsupported => "unsupported ASOF JOIN condition",
+        }
+    }
+}
+
+/// ASOF JOIN の ON 条件を、等値条件と 1 つの不等値条件へ分解する。
+///
+/// 条件は `AND` で結ばれた、左右どちらか一方だけを参照する 2 つの式の比較でなければ
+/// ならない。不等値条件はちょうど 1 つ必要で、等値条件は 0 個以上を許可する。右側の
+/// 式のカラム位置は、右側の入力の中での位置へ写す。
+pub(crate) fn asof_join_condition(
+    condition: &BoundExpr,
+    left_len: usize,
+) -> Result<AsofJoinKeys, AsofJoinConditionError> {
+    let mut conjuncts = Vec::new();
+    collect_conjuncts(condition, &mut conjuncts);
+    let mut equalities = Vec::new();
+    let mut inequality = None;
+    for conjunct in conjuncts {
+        let BoundExpr::Binary {
+            op, left, right, ..
+        } = conjunct
+        else {
+            return Err(AsofJoinConditionError::Unsupported);
+        };
+        let normalized = match (expr_side(left, left_len), expr_side(right, left_len)) {
+            (Some(JoinSide::Left), Some(JoinSide::Right)) => {
+                Some((left.as_ref(), right.as_ref(), *op))
+            }
+            (Some(JoinSide::Right), Some(JoinSide::Left)) => {
+                Some((right.as_ref(), left.as_ref(), reverse_comparison(*op)))
+            }
+            _ => None,
+        };
+        let Some((left_expr, right_expr, op)) = normalized else {
+            return Err(AsofJoinConditionError::Unsupported);
+        };
+        match op {
+            BinaryOp::Eq => {
+                let right_expr = map_expr_columns(right_expr, &|index| index - left_len);
+                equalities.push((left_expr.clone(), right_expr));
+            }
+            BinaryOp::Lt | BinaryOp::Lte | BinaryOp::Gt | BinaryOp::Gte => {
+                if inequality.is_some() {
+                    return Err(AsofJoinConditionError::MultipleInequalities);
+                }
+                let right_expr = map_expr_columns(right_expr, &|index| index - left_len);
+                inequality = Some((left_expr.clone(), right_expr, op));
+            }
+            _ => return Err(AsofJoinConditionError::Unsupported),
+        }
+    }
+    let inequality = inequality.ok_or(AsofJoinConditionError::MissingInequality)?;
+    Ok(AsofJoinKeys {
+        equalities,
+        inequality,
+    })
+}
+
+/// `AND` で結ばれた条件を、演算子の一覧へ分解する。
+fn collect_conjuncts<'a>(expr: &'a BoundExpr, out: &mut Vec<&'a BoundExpr>) {
+    if let BoundExpr::Binary {
+        op: BinaryOp::And,
+        left,
+        right,
+        ..
+    } = expr
+    {
+        collect_conjuncts(left, out);
+        collect_conjuncts(right, out);
+    } else {
+        out.push(expr);
+    }
+}
+
+/// 比較の左右を入れ替えたときの演算子を返す。
+fn reverse_comparison(op: BinaryOp) -> BinaryOp {
+    match op {
+        BinaryOp::Lt => BinaryOp::Gt,
+        BinaryOp::Lte => BinaryOp::Gte,
+        BinaryOp::Gt => BinaryOp::Lt,
+        BinaryOp::Gte => BinaryOp::Lte,
+        other => other,
+    }
+}
+
 /// 集計の呼び出し。
 #[derive(Debug, Clone, PartialEq)]
 pub struct AggregateCall {
@@ -489,6 +745,20 @@ pub enum LogicalPlan {
         /// 内側のプラン。
         input: Box<LogicalPlan>,
     },
+    /// 入力の行ごとにリストの要素を展開する。
+    ///
+    /// 出力は入力のカラムの後ろに要素のカラムを 1 つ追加し、WITH ORDINALITY を
+    /// 指定した場合はさらに 1 始まりの BIGINT のカラムを追加する。
+    Unnest {
+        /// 入力。
+        input: Box<LogicalPlan>,
+        /// 展開するリストの式。入力のカラムを参照する。
+        expression: BoundExpr,
+        /// 要素型。
+        element_type: ListElement,
+        /// WITH ORDINALITY を付けたかどうか。
+        ordinality: bool,
+    },
     /// ウィンドウ関数を計算し、入力のカラムの後ろに結果を追加する。
     Window {
         /// 入力。
@@ -570,6 +840,17 @@ pub enum JoinType {
     Full,
     /// CROSS JOIN。
     Cross,
+    /// ASOF INNER JOIN。
+    AsofInner,
+    /// ASOF LEFT JOIN。
+    AsofLeft,
+}
+
+impl JoinType {
+    /// ASOF JOIN かどうかを返す。
+    pub(crate) fn is_asof(self) -> bool {
+        matches!(self, Self::AsofInner | Self::AsofLeft)
+    }
 }
 
 /// 集合演算の種類。
@@ -624,6 +905,12 @@ pub fn collect_subquery_plans<'a>(plan: &'a LogicalPlan, plans: &mut Vec<&'a Que
             collect_subquery_plans(right, plans);
         }
         LogicalPlan::Subquery { input } => collect_subquery_plans(input, plans),
+        LogicalPlan::Unnest {
+            input, expression, ..
+        } => {
+            collect_subquery_plans(input, plans);
+            collect_expr_subquery_plans(expression, plans);
+        }
         LogicalPlan::Window { input, windows } => {
             collect_subquery_plans(input, plans);
             for window in windows {
@@ -694,6 +981,11 @@ fn collect_expr_subquery_plans<'a>(expr: &'a BoundExpr, plans: &mut Vec<&'a Quer
         | BoundExpr::OuterColumn { .. }
         | BoundExpr::Literal { .. }
         | BoundExpr::Window { .. } => {}
+        BoundExpr::List { elements, .. } => {
+            for element in elements {
+                collect_expr_subquery_plans(element, plans);
+            }
+        }
         BoundExpr::Cast { expr, .. }
         | BoundExpr::Unary { expr, .. }
         | BoundExpr::IsNull { expr, .. } => collect_expr_subquery_plans(expr, plans),
@@ -774,6 +1066,9 @@ pub fn plan_contains_outer_column(plan: &LogicalPlan) -> bool {
             plan_contains_outer_column(left) || plan_contains_outer_column(right)
         }
         LogicalPlan::Subquery { input } => plan_contains_outer_column(input),
+        LogicalPlan::Unnest {
+            input, expression, ..
+        } => plan_contains_outer_column(input) || expr_contains_outer_column(expression),
         LogicalPlan::Window { input, windows } => {
             plan_contains_outer_column(input)
                 || windows.iter().any(|call| {
@@ -822,6 +1117,7 @@ fn expr_contains_outer_column(expr: &BoundExpr) -> bool {
     match expr {
         BoundExpr::OuterColumn { .. } => true,
         BoundExpr::Column { .. } | BoundExpr::Literal { .. } | BoundExpr::Window { .. } => false,
+        BoundExpr::List { elements, .. } => elements.iter().any(expr_contains_outer_column),
         BoundExpr::Cast { expr, .. }
         | BoundExpr::Unary { expr, .. }
         | BoundExpr::IsNull { expr, .. } => expr_contains_outer_column(expr),

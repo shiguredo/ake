@@ -69,6 +69,10 @@ pub(crate) enum TokenKind {
     LParen,
     /// `)`。
     RParen,
+    /// `[`。
+    LBracket,
+    /// `]`。
+    RBracket,
     /// `,`。
     Comma,
     /// `.`。
@@ -291,6 +295,16 @@ impl<'src> Lexer<'src> {
                 self.push(TokenKind::RParen, start);
                 Ok(())
             }
+            b'[' => {
+                self.pos += 1;
+                self.push(TokenKind::LBracket, start);
+                Ok(())
+            }
+            b']' => {
+                self.pos += 1;
+                self.push(TokenKind::RBracket, start);
+                Ok(())
+            }
             b'+' => {
                 self.pos += 1;
                 self.push(TokenKind::Plus, start);
@@ -450,7 +464,7 @@ impl<'src> Lexer<'src> {
                 }
                 Ok(())
             }
-            b'&' | b'^' | b'[' | b']' | b'{' | b'}' | b'?' | b'$' | b'#' | b'@' | b':' => {
+            b'&' | b'^' | b'{' | b'}' | b'?' | b'$' | b'#' | b'@' | b':' => {
                 // DuckDB では使えるが未対応の記号
                 self.advance_char();
                 Err(LexError::new(
@@ -822,8 +836,7 @@ mod tests {
     fn unsupported_and_unexpected_characters_are_rejected() {
         // 未対応の記号と解釈できない文字を拒否する
         for source in [
-            "::", "**", "<<", ">>", "=>", "&", "|", "^", "[", "]", "{", "}", "?", "$", "#", "@",
-            ":",
+            "::", "**", "<<", ">>", "=>", "&", "|", "^", "{", "}", "?", "$", "#", "@", ":",
         ] {
             let error = lex(source).expect_err("未対応の記号");
             assert_eq!(

@@ -267,7 +267,8 @@ fn has_orderless_window(plan: &LogicalPlan) -> bool {
         | LogicalPlan::Distinct { input, .. }
         | LogicalPlan::Sort { input, .. }
         | LogicalPlan::Limit { input, .. }
-        | LogicalPlan::Subquery { input } => has_orderless_window(input),
+        | LogicalPlan::Subquery { input }
+        | LogicalPlan::Unnest { input, .. } => has_orderless_window(input),
         LogicalPlan::Join { left, right, .. } | LogicalPlan::SetOperation { left, right, .. } => {
             has_orderless_window(left) || has_orderless_window(right)
         }

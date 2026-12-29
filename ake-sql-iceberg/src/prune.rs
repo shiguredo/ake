@@ -160,6 +160,7 @@ fn may_match(
         | BoundExpr::Coalesce { .. }
         | BoundExpr::Function { .. }
         | BoundExpr::Like { .. }
+        | BoundExpr::List { .. }
         | BoundExpr::OuterColumn { .. } => true,
     }
 }

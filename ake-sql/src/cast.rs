@@ -4,7 +4,7 @@ use core::fmt;
 
 use crate::decimal::Decimal;
 use crate::operator::{BinaryOp, UnaryOp};
-use crate::types::Type;
+use crate::types::{ListElement, Type};
 
 /// 型の検査で発生するエラー。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -30,6 +30,11 @@ pub enum TypeError {
     UnsupportedResultType {
         /// 未対応の結果型。
         ty: Type,
+    },
+    /// DECIMAL のスケールが範囲外。
+    DecimalScaleOutOfRange {
+        /// 必要なスケール。
+        scale: u16,
     },
     /// 連結できないオペランドの組み合わせ。
     UnsupportedConcatOperands {
@@ -100,6 +105,13 @@ impl fmt::Display for TypeError {
             Self::NotBoolean { ty } => write!(f, "not a boolean type: ty={ty}"),
             Self::UnsupportedResultType { ty } => {
                 write!(f, "unsupported result type: ty={ty}")
+            }
+            Self::DecimalScaleOutOfRange { scale } => {
+                write!(
+                    f,
+                    "decimal scale is out of range: scale={scale}, maximum={}",
+                    Decimal::MAX_PRECISION
+                )
             }
             Self::UnsupportedConcatOperands { left, right } => {
                 write!(
@@ -189,6 +201,7 @@ pub fn implicit_cast(from: Type, to: Type) -> bool {
             to_scale >= from_scale && to_precision >= from_precision + (to_scale - from_scale)
         }
         (Type::Decimal { .. }, Type::Float32 | Type::Float64) => true,
+        (Type::List(from), Type::List(to)) => implicit_cast(from.to_type(), to.to_type()),
         // タイムゾーンなしの日時は UTC 固定のタイムゾーン付き日時へ変換できる。
         // DATE は真夜中の TIMESTAMP として扱う。
         (Type::Timestamp, Type::Timestamptz)
@@ -238,7 +251,12 @@ pub fn explicit_cast(from: Type, to: Type) -> bool {
                 | Type::Float64,
         ) | (
             Type::Decimal { .. },
-            Type::Int32 | Type::Int64 | Type::Int128 | Type::Float32 | Type::Float64,
+            Type::Int32
+                | Type::Int64
+                | Type::Int128
+                | Type::Float32
+                | Type::Float64
+                | Type::Varchar,
         ) | (
             // 文字列と時間型の相互変換は明示変換だけで許可する。
             Type::Varchar,
@@ -258,6 +276,9 @@ pub fn explicit_cast(from: Type, to: Type) -> bool {
             | (Type::Timestamp | Type::Timestamptz, Type::Date)
             // TIME は TIMESTAMP からのみ変換できる。TIMESTAMPTZ からは変換できない。
             | (Type::Timestamp, Type::Time)
+            // JSON のテキストは配列として解釈でき、リストの要素型へ変換できる。
+            | (Type::Varchar, Type::List(_))
+            | (Type::List(_), Type::List(_))
     )
 }
 
@@ -275,6 +296,10 @@ pub fn common_type(left: Type, right: Type) -> Option<Type> {
     }
     if right == Type::Null {
         return Some(left);
+    }
+    if let (Type::List(left_element), Type::List(right_element)) = (left, right) {
+        let common = common_type(left_element.to_type(), right_element.to_type())?;
+        return ListElement::from_type(common).map(Type::List);
     }
     if left.is_numeric() && right.is_numeric() {
         if left.is_decimal() || right.is_decimal() {
@@ -357,23 +382,13 @@ pub fn binary_operation_types(
             if let Some(types) = temporal_add_sub_types(op, left, right)? {
                 return Ok(types);
             }
-            let result = arithmetic_result_type(left, right)?;
-            Ok(BinaryTypes {
-                left: result,
-                right: result,
-                result,
-            })
+            arithmetic_operation_types(op, left, right)
         }
         BinaryOp::Mul => {
             if let Some(types) = interval_multiplication_types(left, right)? {
                 return Ok(types);
             }
-            let result = arithmetic_result_type(left, right)?;
-            Ok(BinaryTypes {
-                left: result,
-                right: result,
-                result,
-            })
+            arithmetic_operation_types(op, left, right)
         }
         BinaryOp::Div => {
             if let Some(types) = interval_division_types(left, right)? {
@@ -386,14 +401,7 @@ pub fn binary_operation_types(
                 result,
             })
         }
-        BinaryOp::Mod => {
-            let result = arithmetic_result_type(left, right)?;
-            Ok(BinaryTypes {
-                left: result,
-                right: result,
-                result,
-            })
-        }
+        BinaryOp::Mod => arithmetic_operation_types(op, left, right),
         BinaryOp::IntDiv => {
             let result = integer_division_result_type(left, right)?;
             Ok(BinaryTypes {
@@ -596,12 +604,7 @@ fn temporal_add_sub_types(
         },
         _ => {
             // 以前と同じエラーの種類を保つため、通常の算術の型検査へ任せる。
-            let result = arithmetic_result_type(left, right)?;
-            return Ok(Some(BinaryTypes {
-                left: result,
-                right: result,
-                result,
-            }));
+            return Ok(Some(arithmetic_operation_types(op, left, right)?));
         }
     };
     Ok(Some(result))
@@ -620,20 +623,18 @@ fn interval_multiplication_types(
     }
     let allowed = |ty: Type| ty == Type::Interval || ty.is_numeric() || ty == Type::Null;
     if !allowed(left) || !allowed(right) {
-        let result = arithmetic_result_type(left, right)?;
-        return Ok(Some(BinaryTypes {
-            left: result,
-            right: result,
-            result,
-        }));
+        return Ok(Some(arithmetic_operation_types(
+            BinaryOp::Mul,
+            left,
+            right,
+        )?));
     }
     if left == Type::Interval && right == Type::Interval {
-        let result = arithmetic_result_type(left, right)?;
-        return Ok(Some(BinaryTypes {
-            left: result,
-            right: result,
-            result,
-        }));
+        return Ok(Some(arithmetic_operation_types(
+            BinaryOp::Mul,
+            left,
+            right,
+        )?));
     }
     Ok(Some(BinaryTypes {
         left: if left == Type::Null {
@@ -750,25 +751,53 @@ pub fn unary_result_type(op: UnaryOp, operand: Type) -> Result<Type, TypeError> 
     }
 }
 
-/// 加算、減算、乗算、剰余の結果型を返す。
-fn arithmetic_result_type(left: Type, right: Type) -> Result<Type, TypeError> {
+/// 加算、減算、乗算、剰余のオペランドの変換先と結果型を返す。
+///
+/// DECIMAL と整数の組み合わせは、共通型の規則とは別に DuckDB の DECIMAL
+/// 算術の規則で型を決める。整数は DECIMAL(10, 0)、DECIMAL(19, 0)、
+/// DECIMAL(38, 0) として扱う。
+fn arithmetic_operation_types(
+    op: BinaryOp,
+    left: Type,
+    right: Type,
+) -> Result<BinaryTypes, TypeError> {
     if left == Type::Null && right == Type::Null {
-        return Ok(Type::Null);
+        return Ok(BinaryTypes {
+            left: Type::Null,
+            right: Type::Null,
+            result: Type::Null,
+        });
     }
     if left == Type::Null {
-        return arithmetic_operand_type(right);
+        let result = arithmetic_operand_type(right)?;
+        return Ok(BinaryTypes {
+            left: result,
+            right: result,
+            result,
+        });
     }
     if right == Type::Null {
-        return arithmetic_operand_type(left);
+        let result = arithmetic_operand_type(left)?;
+        return Ok(BinaryTypes {
+            left: result,
+            right: result,
+            result,
+        });
+    }
+    if (left.is_decimal() && (right.is_decimal() || right.is_integer()))
+        || (right.is_decimal() && left.is_integer())
+    {
+        return decimal_arithmetic_types(op, left, right);
     }
     let common = common_type(left, right).ok_or(TypeError::NoCommonType { left, right })?;
     if !common.is_numeric() {
         return Err(TypeError::NotNumeric { ty: common });
     }
-    if common.is_decimal() {
-        return Err(TypeError::UnsupportedResultType { ty: common });
-    }
-    Ok(common)
+    Ok(BinaryTypes {
+        left: common,
+        right: common,
+        result: common,
+    })
 }
 
 /// NULL と組み合わせたときの算術の型を返す。
@@ -776,10 +805,110 @@ fn arithmetic_operand_type(ty: Type) -> Result<Type, TypeError> {
     if !ty.is_numeric() {
         return Err(TypeError::NotNumeric { ty });
     }
-    if ty.is_decimal() {
-        return Err(TypeError::UnsupportedResultType { ty });
-    }
     Ok(ty)
+}
+
+/// DECIMAL を含む算術のオペランドの変換先と結果型を返す。
+fn decimal_arithmetic_types(
+    op: BinaryOp,
+    left: Type,
+    right: Type,
+) -> Result<BinaryTypes, TypeError> {
+    let (left_width, left_scale) =
+        decimal_dimensions(left).ok_or(TypeError::NoCommonType { left, right })?;
+    let (right_width, right_scale) =
+        decimal_dimensions(right).ok_or(TypeError::NoCommonType { left, right })?;
+    // 整数は DECIMAL(幅, 0) へ変換し、DECIMAL はそのまま使う。
+    let left_type = if left.is_decimal() {
+        left
+    } else {
+        Type::Decimal {
+            precision: left_width,
+            scale: 0,
+        }
+    };
+    let right_type = if right.is_decimal() {
+        right
+    } else {
+        Type::Decimal {
+            precision: right_width,
+            scale: 0,
+        }
+    };
+    let max_precision = u16::from(Decimal::MAX_PRECISION);
+    match op {
+        BinaryOp::Add | BinaryOp::Sub => {
+            // 整数部は大きい方、小数部も大きい方にそろえ、桁あふれの 1 桁を足す。
+            let scale = left_scale.max(right_scale);
+            let integer_digits = (left_width - left_scale).max(right_width - right_scale);
+            let width = (u16::from(scale) + u16::from(integer_digits) + 1).min(max_precision);
+            Ok(BinaryTypes {
+                left: left_type,
+                right: right_type,
+                result: Type::Decimal {
+                    precision: width as u8,
+                    scale,
+                },
+            })
+        }
+        BinaryOp::Mul => {
+            // スケールの和が最大を超えると正確に表せないため、束縛時に拒否する。
+            let scale = u16::from(left_scale) + u16::from(right_scale);
+            if scale > max_precision {
+                return Err(TypeError::DecimalScaleOutOfRange { scale });
+            }
+            let mut width = u16::from(left_width) + u16::from(right_width);
+            // DuckDB は INT64 の範囲に収まる場合は HUGEINT への昇格を避ける。
+            if width > 18 && u16::from(left_width.max(right_width)) <= 18 && scale < 18 {
+                width = 18;
+            }
+            let width = width.min(max_precision);
+            Ok(BinaryTypes {
+                left: left_type,
+                right: right_type,
+                result: Type::Decimal {
+                    precision: width as u8,
+                    scale: scale as u8,
+                },
+            })
+        }
+        BinaryOp::Mod => {
+            // 桁数が最大を超える場合は、DuckDB と同じく DOUBLE で計算する。
+            let scale = left_scale.max(right_scale);
+            let integer_digits = (left_width - left_scale).max(right_width - right_scale);
+            let width = u16::from(scale) + u16::from(integer_digits);
+            if width > max_precision {
+                return Ok(BinaryTypes {
+                    left: Type::Float64,
+                    right: Type::Float64,
+                    result: Type::Float64,
+                });
+            }
+            Ok(BinaryTypes {
+                left: left_type,
+                right: right_type,
+                result: Type::Decimal {
+                    precision: width as u8,
+                    scale,
+                },
+            })
+        }
+        _ => Err(TypeError::UnsupportedResultType { ty: left }),
+    }
+}
+
+/// DECIMAL 算術でオペランドを DECIMAL として扱うときの幅とスケールを返す。
+///
+/// 整数は DuckDB と同じく、INTEGER を 10 桁、BIGINT を 19 桁、HUGEINT を
+/// 38 桁のスケール 0 として扱う。
+fn decimal_dimensions(ty: Type) -> Option<(u8, u8)> {
+    match ty {
+        Type::Decimal { precision, scale } => Some((precision, scale)),
+        Type::Int32 => Some((10, 0)),
+        Type::Int64 => Some((19, 0)),
+        Type::Int128 => Some((38, 0)),
+        _ => None,
+    }
 }
 
 /// 浮動小数点の除算の結果型を返す。
@@ -940,7 +1069,8 @@ fn implicit_cast_cost(from: Type, to: Type) -> Option<u8> {
 #[cfg(test)]
 mod tests {
     use super::{
-        TypeError, binary_result_type, common_type, explicit_cast, implicit_cast, unary_result_type,
+        TypeError, binary_operation_types, binary_result_type, common_type, explicit_cast,
+        implicit_cast, unary_result_type,
     };
     use crate::operator::{BinaryOp, UnaryOp};
     use crate::types::Type;
@@ -1258,8 +1388,82 @@ mod tests {
         );
         assert_eq!(
             binary_result_type(BinaryOp::Add, Type::Int32, decimal(2, 1)),
-            Err(TypeError::UnsupportedResultType { ty: decimal(11, 1) }),
-            "DECIMAL を返す加算は拒否する"
+            Ok(decimal(12, 1)),
+            "INTEGER と DECIMAL の加算は DECIMAL"
+        );
+    }
+
+    #[test]
+    fn decimal_arithmetic_uses_duckdb_rules() {
+        // DECIMAL の算術は DuckDB 2.0.1 の桁数とスケールの規則に合わせる
+        assert_eq!(
+            binary_result_type(BinaryOp::Add, decimal(10, 2), Type::Int64),
+            Ok(decimal(22, 2)),
+            "DECIMAL と BIGINT の加算は整数部の大きい方に 1 桁足す"
+        );
+        assert_eq!(
+            binary_result_type(BinaryOp::Add, decimal(10, 2), Type::Int128),
+            Ok(decimal(38, 2)),
+            "DECIMAL と HUGEINT の加算は 38 桁に収める"
+        );
+        assert_eq!(
+            binary_result_type(BinaryOp::Add, decimal(18, 3), decimal(10, 3)),
+            Ok(decimal(19, 3)),
+            "DECIMAL どうしの加算は整数部とスケールをそろえて 1 桁足す"
+        );
+        assert_eq!(
+            binary_result_type(BinaryOp::Mul, decimal(10, 2), decimal(10, 2)),
+            Ok(decimal(18, 4)),
+            "DECIMAL どうしの乗算は 18 桁クランプ"
+        );
+        assert_eq!(
+            binary_result_type(BinaryOp::Mul, decimal(18, 0), decimal(18, 0)),
+            Ok(decimal(18, 0)),
+            "スケール 0 の乗算は 18 桁クランプ"
+        );
+        assert_eq!(
+            binary_result_type(BinaryOp::Mul, decimal(10, 2), Type::Int128),
+            Ok(decimal(38, 2)),
+            "DECIMAL と HUGEINT の乗算は 38 桁に収める"
+        );
+        assert_eq!(
+            binary_result_type(BinaryOp::Mul, decimal(38, 20), decimal(38, 20)),
+            Err(TypeError::DecimalScaleOutOfRange { scale: 40 }),
+            "スケールの和が 38 を超える乗算は束縛時に拒否する"
+        );
+        assert_eq!(
+            binary_result_type(BinaryOp::Mod, decimal(10, 2), Type::Int64),
+            Ok(decimal(21, 2)),
+            "DECIMAL と BIGINT の剰余"
+        );
+        assert_eq!(
+            binary_result_type(BinaryOp::Mod, decimal(38, 20), Type::Int128),
+            Ok(Type::Float64),
+            "桁数が 38 を超える剰余は DOUBLE にする"
+        );
+        assert_eq!(
+            binary_result_type(BinaryOp::Add, decimal(2, 1), Type::Null),
+            Ok(decimal(2, 1)),
+            "DECIMAL と NULL の加算は DECIMAL の型を保つ"
+        );
+        // 乗算ではオペランドのスケールを保つ。結果型へ変換すると値がずれるため。
+        assert_eq!(
+            binary_operation_types(BinaryOp::Mul, decimal(2, 1), decimal(2, 1)),
+            Ok(super::BinaryTypes {
+                left: decimal(2, 1),
+                right: decimal(2, 1),
+                result: decimal(4, 2),
+            }),
+            "乗算のオペランドは元のスケールのまま"
+        );
+        assert_eq!(
+            binary_operation_types(BinaryOp::Mul, Type::Int64, decimal(2, 1)),
+            Ok(super::BinaryTypes {
+                left: decimal(19, 0),
+                right: decimal(2, 1),
+                result: decimal(21, 1),
+            }),
+            "整数は DECIMAL(幅, 0) へ変換する"
         );
     }
 
@@ -1339,7 +1543,7 @@ mod tests {
     }
 
     #[test]
-    fn modulo_follows_arithmetic_and_rejects_decimal() {
+    fn modulo_follows_arithmetic_and_supports_decimal() {
         // 剰余の型
         assert_eq!(
             binary_result_type(BinaryOp::Mod, Type::Int32, Type::Int32),
@@ -1353,8 +1557,8 @@ mod tests {
         );
         assert_eq!(
             binary_result_type(BinaryOp::Mod, Type::Int32, decimal(2, 1)),
-            Err(TypeError::UnsupportedResultType { ty: decimal(11, 1) }),
-            "DECIMAL を返す剰余は拒否する"
+            Ok(decimal(11, 1)),
+            "INTEGER と DECIMAL の剰余は DECIMAL"
         );
     }
 

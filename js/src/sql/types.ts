@@ -7,12 +7,16 @@
  * 表す。どちらの値もエポックからのマイクロ秒を `BigInt64Array` で返す。
  * `date` は 1970-01-01 からの日数を `Int32Array`、`time` は真夜中からのマイクロ秒を
  * `BigInt64Array` で返す。`interval` は DuckDB の INTERVAL 表記の文字列を返す。
+ * `decimal` はスケールを保った 10 進の文字列を返す。
+ * `list` は JSON の配列の文字列を返す。
  */
 export type QueryColumnType =
   | "boolean"
   | "int32"
   | "int64"
   | "int128"
+  | "decimal"
+  | "list"
   | "float32"
   | "float64"
   | "string"

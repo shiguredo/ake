@@ -25,7 +25,7 @@ use crate::lexer::{self, LexError, LexErrorKind, Token, TokenKind};
 use crate::literal::Literal;
 use crate::operator::{BinaryOp, UnaryOp};
 use crate::span::Span;
-use crate::types::Type;
+use crate::types::{ListElement, Type};
 
 /// 入力の最大バイト数。
 const MAX_INPUT_BYTES: usize = 1024 * 1024;
@@ -1136,7 +1136,80 @@ impl<'src> Parser<'src> {
                 span,
             });
         }
+        if self.at_word("UNNEST")
+            && matches!(
+                self.peek_n(1).map(|token| token.kind),
+                Some(TokenKind::LParen)
+            )
+        {
+            return self.parse_unnest_table_factor();
+        }
         Ok(TableFactor::Table(self.parse_table_ref()?))
+    }
+
+    /// FROM の UNNEST を解析する。
+    fn parse_unnest_table_factor(&mut self) -> Result<TableFactor, ParseError> {
+        let name = self.parse_ident_with(allow_any_keyword)?;
+        self.expect_kind(TokenKind::LParen, "(")?;
+        let expression = self.parse_expr()?;
+        self.expect_kind(TokenKind::RParen, ")")?;
+        let mut alias = None;
+        let mut columns = Vec::new();
+        let mut with_ordinality = false;
+        loop {
+            if !with_ordinality && self.at_keyword("WITH") {
+                self.advance();
+                self.expect_keyword("ORDINALITY")?;
+                with_ordinality = true;
+                continue;
+            }
+            if alias.is_none()
+                && (self.at_keyword("AS")
+                    || (self.at_table_name_token() && !self.at_bare_table_alias_blocker()))
+            {
+                let parsed = self.parse_unnest_alias()?;
+                alias = parsed.0;
+                columns = parsed.1;
+                continue;
+            }
+            break;
+        }
+        let span = Span::new(name.span.start(), self.last_end);
+        Ok(TableFactor::Unnest {
+            expression,
+            alias,
+            columns,
+            with_ordinality,
+            span,
+        })
+    }
+
+    /// UNNEST のテーブル別名とカラム別名を解析する。
+    fn parse_unnest_alias(&mut self) -> Result<(Option<Alias>, Vec<Ident>), ParseError> {
+        let alias = if self.eat_keyword("AS").is_some() {
+            Some(self.parse_alias_after_as()?)
+        } else {
+            let ident = self.parse_ident_with(allow_table_name)?;
+            Some(Alias {
+                value: ident.value,
+                span: ident.span,
+            })
+        };
+        let mut columns = Vec::new();
+        if self.at_kind(TokenKind::LParen) {
+            self.advance();
+            if self.at_kind(TokenKind::RParen) {
+                return self.syntax(self.current_span(), "empty UNNEST column alias list");
+            }
+            loop {
+                columns.push(self.parse_ident_with(allow_column_name)?);
+                if self.eat_kind(TokenKind::Comma).is_none() {
+                    break;
+                }
+            }
+            self.expect_kind(TokenKind::RParen, ")")?;
+        }
+        Ok((alias, columns))
     }
 
     /// FROM のテーブルを解析する。
@@ -1187,12 +1260,13 @@ impl<'src> Parser<'src> {
                     condition: None,
                     using: Vec::new(),
                     natural: false,
+                    asof: false,
                     span,
                 });
                 continue;
             }
             let start = self.current_span().start();
-            let Some((kind, natural)) = self.parse_join_kind()? else {
+            let Some((kind, natural, asof)) = self.parse_join_kind()? else {
                 break;
             };
             let table = self.parse_table_factor()?;
@@ -1222,6 +1296,7 @@ impl<'src> Parser<'src> {
                 condition,
                 using,
                 natural,
+                asof,
                 span,
             });
         }
@@ -1232,8 +1307,14 @@ impl<'src> Parser<'src> {
     }
 
     /// JOIN の種類を解析する。結合でなければ何も消費せずに `None` を返す。
-    fn parse_join_kind(&mut self) -> Result<Option<(JoinKind, bool)>, ParseError> {
-        let natural = if self.at_keyword("NATURAL") {
+    fn parse_join_kind(&mut self) -> Result<Option<(JoinKind, bool, bool)>, ParseError> {
+        let asof = if self.at_keyword("ASOF") {
+            self.advance();
+            true
+        } else {
+            false
+        };
+        let natural = if !asof && self.at_keyword("NATURAL") {
             self.advance();
             true
         } else {
@@ -1264,13 +1345,18 @@ impl<'src> Parser<'src> {
         } else if self.at_keyword("CROSS") {
             self.advance();
             self.expect_keyword("JOIN")?;
+            if asof {
+                return self.unsupported_current("ASOF CROSS JOIN");
+            }
             JoinKind::Cross
         } else if natural {
             return self.syntax(self.current_span(), "expected JOIN after NATURAL");
+        } else if asof {
+            return self.syntax(self.current_span(), "expected JOIN after ASOF");
         } else {
             return Ok(None);
         };
-        Ok(Some((kind, natural)))
+        Ok(Some((kind, natural, asof)))
     }
 
     /// USING のカラムの並びを解析する。
@@ -2021,6 +2107,7 @@ impl<'src> Parser<'src> {
                 })
             }
             TokenKind::LParen => self.parse_parenthesized(),
+            TokenKind::LBracket => self.parse_list_literal(),
             TokenKind::Star => self.syntax(token.span, "unexpected `*`"),
             TokenKind::Identifier | TokenKind::QuotedIdentifier => {
                 // DATE はキーワードではないため、引用符なしの識別子で直後が文字列の
@@ -2137,6 +2224,28 @@ impl<'src> Parser<'src> {
     }
 
     /// 括弧で囲まれた式を解析する。
+    /// リストのリテラルを解析する。
+    fn parse_list_literal(&mut self) -> Result<Expr, ParseError> {
+        let start = self.expect_kind(TokenKind::LBracket, "[")?;
+        let mut elements = Vec::new();
+        if !self.at_kind(TokenKind::RBracket) {
+            loop {
+                elements.push(self.parse_expr()?);
+                if self.eat_kind(TokenKind::Comma).is_none() {
+                    break;
+                }
+                if self.at_kind(TokenKind::RBracket) {
+                    return self.syntax(self.current_span(), "trailing comma in list");
+                }
+            }
+        }
+        let end = self.expect_kind(TokenKind::RBracket, "]")?;
+        Ok(Expr::List {
+            elements,
+            span: Span::new(start.start(), end.end()),
+        })
+    }
+
     fn parse_parenthesized(&mut self) -> Result<Expr, ParseError> {
         let start = self.expect_kind(TokenKind::LParen, "(")?;
         if self.at_kind(TokenKind::RParen) {
@@ -2451,6 +2560,21 @@ impl<'src> Parser<'src> {
         if self.at_kind(TokenKind::LParen) {
             return self.unsupported(self.current_span(), "parameterized cast type");
         }
+        if self.at_kind(TokenKind::LBracket) {
+            self.advance();
+            self.expect_kind(TokenKind::RBracket, "]")?;
+            if self.at_kind(TokenKind::LBracket) {
+                return self.unsupported(self.current_span(), "nested list type");
+            }
+            let element = ListElement::from_type(data_type).ok_or_else(|| {
+                ParseError::new(
+                    ParseErrorKind::Unsupported,
+                    name.span,
+                    format!("list element type: {data_type}"),
+                )
+            })?;
+            return Ok(Type::List(element));
+        }
         Ok(data_type)
     }
 
@@ -2465,6 +2589,9 @@ impl<'src> Parser<'src> {
         }
         if name.value.eq_ignore_ascii_case("EXTRACT") {
             return self.parse_extract(name);
+        }
+        if name.value.eq_ignore_ascii_case("LIST_VALUE") {
+            return self.parse_list_value_function(name);
         }
         if let Some(function) = ScalarFunction::from_name(&name.value) {
             return self.parse_scalar_function_call(name, function);
@@ -2677,6 +2804,25 @@ impl<'src> Parser<'src> {
     }
 
     /// COALESCE の式を解析する。
+    /// `LIST_VALUE(...)` をリストのリテラルとして解析する。
+    fn parse_list_value_function(&mut self, name: Ident) -> Result<Expr, ParseError> {
+        self.expect_kind(TokenKind::LParen, "(")?;
+        let mut elements = Vec::new();
+        if !self.at_kind(TokenKind::RParen) {
+            loop {
+                elements.push(self.parse_expr()?);
+                if self.eat_kind(TokenKind::Comma).is_none() {
+                    break;
+                }
+            }
+        }
+        let close = self.expect_kind(TokenKind::RParen, ")")?;
+        Ok(Expr::List {
+            elements,
+            span: Span::new(name.span.start(), close.end()),
+        })
+    }
+
     fn parse_coalesce(&mut self, name: Ident) -> Result<Expr, ParseError> {
         self.expect_kind(TokenKind::LParen, "(")?;
         if self.at_kind(TokenKind::RParen) {
@@ -3638,13 +3784,40 @@ mod tests {
             "y",
             "結合先の別名"
         );
+
+        for (source, kind) in [
+            ("SELECT a FROM t ASOF JOIN u ON t.a = u.a", JoinKind::Inner),
+            (
+                "SELECT a FROM t ASOF INNER JOIN u ON t.a = u.a",
+                JoinKind::Inner,
+            ),
+            (
+                "SELECT a FROM t ASOF LEFT JOIN u ON t.a = u.a",
+                JoinKind::Left,
+            ),
+            (
+                "SELECT a FROM t ASOF LEFT OUTER JOIN u ON t.a = u.a",
+                JoinKind::Left,
+            ),
+            (
+                "SELECT a FROM t ASOF RIGHT JOIN u ON t.a = u.a",
+                JoinKind::Right,
+            ),
+            (
+                "SELECT a FROM t ASOF FULL JOIN u ON t.a = u.a",
+                JoinKind::Full,
+            ),
+        ] {
+            let statement = select(source);
+            assert!(statement.joins[0].asof, "ASOF JOIN: {source}");
+            assert_eq!(statement.joins[0].kind, kind, "ASOF の結合の種類: {source}");
+        }
     }
 
     #[test]
     fn rejects_unsupported_or_invalid_joins() {
         // 未対応または不正な JOIN を拒否する
         for source in [
-            "SELECT a FROM t ASOF JOIN u ON t.a = u.a",
             "SELECT a FROM t SEMI JOIN u ON t.a = u.a",
             "SELECT a FROM t ANTI JOIN u ON t.a = u.a",
         ] {
@@ -3658,6 +3831,9 @@ mod tests {
             "SELECT a FROM t JOIN u",
             "SELECT a FROM t CROSS JOIN u ON t.a = u.a",
             "SELECT a FROM t JOIN u USING ()",
+            "SELECT a FROM t LEFT ASOF JOIN u ON t.a = u.a",
+            "SELECT a FROM t ASOF JOIN u",
+            "SELECT a FROM t ASOF NATURAL JOIN u ON t.a = u.a",
         ] {
             assert_eq!(
                 error_kind(source),
@@ -3665,6 +3841,11 @@ mod tests {
                 "不正な JOIN を拒否する: {source}"
             );
         }
+        assert_eq!(
+            error_kind("SELECT a FROM t ASOF CROSS JOIN u"),
+            ParseErrorKind::Unsupported,
+            "ASOF CROSS JOIN は未対応"
+        );
     }
 
     #[test]
@@ -4115,7 +4296,6 @@ mod tests {
             "SELECT a FROM t WHERE a = DEFAULT",
             "SELECT a FROM t WHERE a = ARRAY[1, 2]",
             "SELECT a FROM t WHERE a = b::INT",
-            "SELECT a FROM t WHERE a = b[1]",
             "SELECT a FROM t WHERE a = $1",
             "SELECT a FROM t WHERE a = ?",
             "SELECT a FROM t WHERE a = :name",
@@ -4126,6 +4306,11 @@ mod tests {
                 "未対応の式を拒否する: {source}"
             );
         }
+        assert_eq!(
+            error_kind("SELECT a FROM t WHERE a = b[1]"),
+            ParseErrorKind::Syntax,
+            "添字の構文は未対応"
+        );
     }
 
     #[test]

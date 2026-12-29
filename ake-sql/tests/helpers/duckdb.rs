@@ -223,6 +223,18 @@ fn duckdb_literal(value: &Value) -> String {
             decimal.precision(),
             decimal.scale()
         ),
+        Value::List { values, .. } => {
+            // DuckDB のリストリテラルで書く。空のリストも列の型に合わせて解釈される
+            let mut literal = String::from("[");
+            for (index, value) in values.iter().enumerate() {
+                if index > 0 {
+                    literal.push_str(", ");
+                }
+                literal.push_str(&duckdb_literal(value));
+            }
+            literal.push(']');
+            literal
+        }
         Value::Varchar(value) => format!("'{}'", value.replace('\'', "''")),
         Value::Binary(bytes) => {
             let mut hex = String::new();
@@ -503,6 +515,21 @@ fn convert_value(value: RawJsonValue, data_type: &Type, context: &str) -> Value 
                 .to_unquoted_string_str()
                 .unwrap_or_else(|error| panic!("DuckDB の INTERVAL を読める: {context}\n{error}"));
             Value::Varchar(text.into_owned())
+        }
+        Type::List(element_type) => {
+            // リストは JSON の配列になる。要素を要素型に合わせて変換する
+            let element = element_type.to_type();
+            let mut values = Vec::new();
+            for item in value
+                .to_array()
+                .unwrap_or_else(|error| panic!("DuckDB の LIST を読める: {context}\n{error}"))
+            {
+                values.push(convert_value(item, &element, context));
+            }
+            Value::List {
+                element_type: *element_type,
+                values,
+            }
         }
     }
 }

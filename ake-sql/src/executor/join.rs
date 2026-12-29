@@ -4,17 +4,20 @@ use alloc::format;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::cell::Cell;
+use core::cmp::Ordering;
 
 use hashbrown::HashMap;
 
 use crate::batch::Batch;
 use crate::exec_error::{ExecError, ExecErrorKind};
 use crate::operator::BinaryOp;
-use crate::plan::{BoundExpr, JoinType, LogicalPlan, map_expr_columns};
+use crate::plan::{
+    AsofJoinKeys, BoundExpr, JoinSide, JoinType, LogicalPlan, expr_side, map_expr_columns,
+};
 use crate::types::Type;
 use crate::value::Value;
 
-use super::expression::{ValueKey, eval_expr};
+use super::expression::{ValueKey, compare_non_null_values, eval_expr};
 use super::ops::BatchBuilder;
 use super::{BatchSink, ExecContext, OUTPUT_BATCH_ROWS, collect_plan, eval_plan_into};
 
@@ -368,15 +371,6 @@ pub(super) fn stream_hash_join(
     Ok(())
 }
 
-/// 結合の側。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum JoinSide {
-    /// 左側。
-    Left,
-    /// 右側。
-    Right,
-}
-
 /// 結合の条件が、左側と右側の等値比較なら、左右の式を返す。
 pub(super) fn hash_join_condition(
     condition: &BoundExpr,
@@ -401,112 +395,6 @@ pub(super) fn hash_join_condition(
             map_expr_columns(left, &|index| index - left_len),
         )),
         _ => None,
-    }
-}
-
-/// 式が参照するカラムが、左側だけか右側だけかを返す。
-fn expr_side(expr: &BoundExpr, left_len: usize) -> Option<JoinSide> {
-    let mut seen_left = false;
-    let mut seen_right = false;
-    if !collect_expr_side(expr, left_len, &mut seen_left, &mut seen_right) {
-        return None;
-    }
-    match (seen_left, seen_right) {
-        (true, false) => Some(JoinSide::Left),
-        (false, true) => Some(JoinSide::Right),
-        _ => None,
-    }
-}
-
-/// 式が参照するカラムを、左右に分けて記録する。
-fn collect_expr_side(
-    expr: &BoundExpr,
-    left_len: usize,
-    seen_left: &mut bool,
-    seen_right: &mut bool,
-) -> bool {
-    match expr {
-        BoundExpr::Column { index, .. } => {
-            if *index < left_len {
-                *seen_left = true;
-            } else {
-                *seen_right = true;
-            }
-            true
-        }
-        BoundExpr::Literal { .. } => true,
-        BoundExpr::Cast { expr, .. } | BoundExpr::Unary { expr, .. } => {
-            collect_expr_side(expr, left_len, seen_left, seen_right)
-        }
-        BoundExpr::IsNull { expr, .. } => collect_expr_side(expr, left_len, seen_left, seen_right),
-        BoundExpr::Binary { left, right, .. } => {
-            collect_expr_side(left, left_len, seen_left, seen_right)
-                && collect_expr_side(right, left_len, seen_left, seen_right)
-        }
-        BoundExpr::InList { expr, list, .. } => {
-            collect_expr_side(expr, left_len, seen_left, seen_right)
-                && list
-                    .iter()
-                    .all(|item| collect_expr_side(item, left_len, seen_left, seen_right))
-        }
-        BoundExpr::Between {
-            expr, low, high, ..
-        } => {
-            collect_expr_side(expr, left_len, seen_left, seen_right)
-                && collect_expr_side(low, left_len, seen_left, seen_right)
-                && collect_expr_side(high, left_len, seen_left, seen_right)
-        }
-        BoundExpr::Aggregate {
-            arguments, filter, ..
-        } => {
-            let mut valid = true;
-            for argument in arguments {
-                valid = collect_expr_side(argument, left_len, seen_left, seen_right) && valid;
-            }
-            if let Some(filter) = filter {
-                valid = collect_expr_side(filter, left_len, seen_left, seen_right) && valid;
-            }
-            valid
-        }
-        BoundExpr::Subquery { .. } | BoundExpr::Exists { .. } => true,
-        BoundExpr::InSubquery { expr, .. } => {
-            collect_expr_side(expr, left_len, seen_left, seen_right)
-        }
-        BoundExpr::Window { .. } | BoundExpr::OuterColumn { .. } => true,
-        BoundExpr::Case {
-            branches,
-            else_expr,
-            ..
-        } => {
-            let mut valid = true;
-            for (condition, result) in branches {
-                valid = collect_expr_side(condition, left_len, seen_left, seen_right)
-                    && collect_expr_side(result, left_len, seen_left, seen_right)
-                    && valid;
-            }
-            if let Some(else_expr) = else_expr {
-                valid = collect_expr_side(else_expr, left_len, seen_left, seen_right) && valid;
-            }
-            valid
-        }
-        BoundExpr::Coalesce { arguments, .. } => {
-            let mut valid = true;
-            for argument in arguments {
-                valid = collect_expr_side(argument, left_len, seen_left, seen_right) && valid;
-            }
-            valid
-        }
-        BoundExpr::Function { arguments, .. } => {
-            let mut valid = true;
-            for argument in arguments {
-                valid = collect_expr_side(argument, left_len, seen_left, seen_right) && valid;
-            }
-            valid
-        }
-        BoundExpr::Like { expr, pattern, .. } => {
-            collect_expr_side(expr, left_len, seen_left, seen_right)
-                && collect_expr_side(pattern, left_len, seen_left, seen_right)
-        }
     }
 }
 
@@ -609,4 +497,190 @@ fn fill_nested_loop_join(
         }
     }
     Ok(())
+}
+
+/// ASOF JOIN の右側の行。
+struct AsofRightEntry {
+    /// 不等値キーの値。
+    key: Value,
+    /// 右側のバッチの中での行の位置。
+    row: usize,
+}
+
+/// ASOF JOIN を実行する。
+///
+/// 右側を等値キーでグループ化し、グループの中を不等値キーで並べる。左側の行ごとに、
+/// 不等値キーの条件を満たす最も近い右側の行を 1 つ選ぶ。右側は必ず build 側にして
+/// 保持し、左側はバッチごとに流す。
+pub(super) fn asof_join(
+    left: &LogicalPlan,
+    right: &LogicalPlan,
+    join_type: JoinType,
+    keys: &AsofJoinKeys,
+    context: &mut ExecContext,
+    sink: BatchSink<'_>,
+    stop: &Cell<bool>,
+) -> Result<(), ExecError> {
+    let right_batch = collect_plan(right, context, stop)?;
+    if stop.get() {
+        return Ok(());
+    }
+    let mut groups: HashMap<ValueKey, Vec<AsofRightEntry>> = HashMap::new();
+    for row_index in 0..right_batch.num_rows {
+        let row = right_batch.row(row_index)?;
+        let mut key_values = Vec::with_capacity(keys.equalities.len());
+        let mut has_null = false;
+        for (_, right_expr) in &keys.equalities {
+            let value = eval_expr(right_expr, &row, context)?;
+            if value.is_null() {
+                has_null = true;
+                break;
+            }
+            key_values.push(value);
+        }
+        if has_null {
+            continue;
+        }
+        let (_, inequality_right, _) = &keys.inequality;
+        let key = eval_expr(inequality_right, &row, context)?;
+        if key.is_null() {
+            continue;
+        }
+        groups
+            .entry(ValueKey(key_values))
+            .or_default()
+            .push(AsofRightEntry {
+                key,
+                row: row_index,
+            });
+    }
+    for entries in groups.values_mut() {
+        // 等しいキーの行は右側の入力順を保つ。安定ソートなので、同じキーの行は
+        // 最初に出現した行から順に並ぶ。
+        entries.sort_by(|left, right| compare_non_null_values(&left.key, &right.key));
+    }
+    let keep_unmatched_left = join_type == JoinType::AsofLeft;
+    let (left_inequality, _, inequality_op) = &keys.inequality;
+    let mut builder: Option<BatchBuilder> = None;
+    let mut emitted = false;
+    {
+        let mut probe_sink = |context: &mut ExecContext, batch: Batch| {
+            if builder.is_none() {
+                let data_types = batch
+                    .columns
+                    .iter()
+                    .map(|column| column.data_type)
+                    .chain(right_batch.columns.iter().map(|column| column.data_type));
+                builder = Some(BatchBuilder::new(data_types));
+            }
+            for row_index in 0..batch.num_rows {
+                if stop.get() {
+                    return Ok(());
+                }
+                let left_row = batch.row(row_index)?;
+                let mut key_values = Vec::with_capacity(keys.equalities.len());
+                let mut has_null = false;
+                for (left_expr, _) in &keys.equalities {
+                    let value = eval_expr(left_expr, &left_row, context)?;
+                    if value.is_null() {
+                        has_null = true;
+                        break;
+                    }
+                    key_values.push(value);
+                }
+                let left_inequality_value = if has_null {
+                    Value::Null
+                } else {
+                    eval_expr(left_inequality, &left_row, context)?
+                };
+                let matched = if has_null || left_inequality_value.is_null() {
+                    None
+                } else {
+                    groups.get(&ValueKey(key_values)).and_then(|entries| {
+                        asof_match(entries, &left_inequality_value, *inequality_op)
+                    })
+                };
+                let builder = builder.as_mut().expect("asof builder must be initialized");
+                match matched {
+                    Some(entry) => {
+                        let right_row = right_batch.row(entry.row)?;
+                        builder.push_joined_row(&left_row, &right_row);
+                    }
+                    None if keep_unmatched_left => {
+                        builder.push_left_only(&left_row);
+                    }
+                    None => continue,
+                }
+                if builder.len() >= OUTPUT_BATCH_ROWS {
+                    let output = builder.take_batch()?;
+                    emitted = true;
+                    sink(context, output)?;
+                    if stop.get() {
+                        return Ok(());
+                    }
+                }
+            }
+            Ok(())
+        };
+        eval_plan_into(left, context, &mut probe_sink, stop)?;
+    }
+    if stop.get() {
+        return Ok(());
+    }
+    let mut builder = builder.ok_or_else(|| {
+        ExecError::new(
+            ExecErrorKind::InvalidPlan,
+            "ASOF JOIN left side produced no batches",
+        )
+    })?;
+    if builder.len() > 0 || !emitted {
+        sink(context, builder.take_batch()?)?;
+    }
+    Ok(())
+}
+
+/// 不等値キーの条件を満たす最も近い右側の行を返す。
+///
+/// `entries` は不等値キーの昇順に並んでいる。同じキーの行が複数ある場合は、右側の
+/// 入力で最初に出現した行を選ぶ。
+fn asof_match<'a>(
+    entries: &'a [AsofRightEntry],
+    left_key: &Value,
+    op: BinaryOp,
+) -> Option<&'a AsofRightEntry> {
+    match op {
+        BinaryOp::Gte | BinaryOp::Gt => {
+            // 左のキー以下 (または未満) の行のうち、最も大きいキーを持つ行を探す。
+            let count = entries.partition_point(|entry| {
+                let ordering = compare_non_null_values(&entry.key, left_key);
+                if op == BinaryOp::Gte {
+                    ordering != Ordering::Greater
+                } else {
+                    ordering == Ordering::Less
+                }
+            });
+            if count == 0 {
+                return None;
+            }
+            let largest = &entries[count - 1].key;
+            // 同じキーの行の先頭を返す。
+            let start = entries.partition_point(|entry| {
+                compare_non_null_values(&entry.key, largest) == Ordering::Less
+            });
+            Some(&entries[start])
+        }
+        BinaryOp::Lte | BinaryOp::Lt => {
+            // 左のキー以上 (またはより大きい) の行のうち、最小のキーを持つ行を探す。
+            let index = entries.partition_point(|entry| {
+                let ordering = compare_non_null_values(&entry.key, left_key);
+                if op == BinaryOp::Lte {
+                    ordering == Ordering::Less
+                } else {
+                    ordering != Ordering::Greater
+                }
+            });
+            entries.get(index)
+        }
+        _ => None,
+    }
 }

@@ -2,6 +2,7 @@
 
 use alloc::format;
 use alloc::string::{String, ToString};
+use alloc::vec::Vec;
 
 use crate::aggregate::AggregateFunction;
 use crate::ast::{
@@ -16,6 +17,13 @@ pub fn format_expr(expr: &Expr, schema: &TableSchema) -> String {
     match expr {
         Expr::Column { name, .. } => resolved_column_name(schema, &name.value).to_string(),
         Expr::Literal { literal, .. } => format_literal(literal),
+        Expr::List { elements, .. } => {
+            let formatted: Vec<String> = elements
+                .iter()
+                .map(|element| format_expr(element, schema))
+                .collect();
+            format!("list_value({})", formatted.join(", "))
+        }
         Expr::CurrentTime { kind, .. } => format!("{}()", kind.expression_name()),
         Expr::Unary { op, expr, .. } => match op {
             UnaryOp::Not => format!("(NOT {})", format_expr(expr, schema)),

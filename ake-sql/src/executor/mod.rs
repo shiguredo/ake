@@ -16,10 +16,10 @@ use hashbrown::HashSet;
 use crate::batch::Batch;
 use crate::exec_error::{ExecError, ExecErrorKind};
 use crate::plan::{
-    LogicalPlan, OutputColumn, QueryPlan, SetOperator, collect_subquery_plans,
-    plan_contains_outer_column,
+    BoundExpr, LogicalPlan, OutputColumn, QueryPlan, SetOperator, asof_join_condition,
+    collect_subquery_plans, plan_contains_outer_column,
 };
-use crate::types::Type;
+use crate::types::{ListElement, Type};
 use crate::value::Value;
 
 mod aggregate;
@@ -34,9 +34,11 @@ mod window;
 pub use streaming::{StreamingQuery, is_streamable_plan};
 
 use aggregate::stream_aggregate;
-use expression::ValueKey;
-use join::{HashJoinSpec, hash_join_condition, join_batches_into, stream_hash_join};
-use ops::{filter_batch, project_batch, select_scan_columns, sort_batch, stream_limit};
+use expression::{ValueKey, eval_expr};
+use join::{HashJoinSpec, asof_join, hash_join_condition, join_batches_into, stream_hash_join};
+use ops::{
+    BatchBuilder, filter_batch, project_batch, select_scan_columns, sort_batch, stream_limit,
+};
 use sets::{dedup_batch, stream_except, stream_intersect, stream_union};
 use window::window_batch;
 
@@ -311,7 +313,8 @@ fn first_scan_table(plan: &LogicalPlan) -> Option<String> {
         | LogicalPlan::Project { input, .. }
         | LogicalPlan::Distinct { input, .. }
         | LogicalPlan::Sort { input, .. }
-        | LogicalPlan::Limit { input, .. } => first_scan_table(input),
+        | LogicalPlan::Limit { input, .. }
+        | LogicalPlan::Unnest { input, .. } => first_scan_table(input),
     }
 }
 
@@ -348,7 +351,8 @@ fn collect_scan_counts(plan: &LogicalPlan, counts: &mut BTreeMap<String, usize>)
         | LogicalPlan::Project { input, .. }
         | LogicalPlan::Distinct { input, .. }
         | LogicalPlan::Sort { input, .. }
-        | LogicalPlan::Limit { input, .. } => collect_scan_counts(input, counts),
+        | LogicalPlan::Limit { input, .. }
+        | LogicalPlan::Unnest { input, .. } => collect_scan_counts(input, counts),
     }
 }
 
@@ -382,6 +386,9 @@ fn plan_output_width(plan: &LogicalPlan) -> usize {
         | LogicalPlan::Distinct { input, .. }
         | LogicalPlan::Sort { input, .. }
         | LogicalPlan::Limit { input, .. } => plan_output_width(input),
+        LogicalPlan::Unnest {
+            input, ordinality, ..
+        } => plan_output_width(input) + 1 + usize::from(*ordinality),
         LogicalPlan::Aggregate {
             group_by,
             aggregates,
@@ -407,6 +414,7 @@ fn estimate_plan_rows(plan: &LogicalPlan, context: &ExecContext) -> Option<usize
         | LogicalPlan::Sort { input, .. }
         | LogicalPlan::Distinct { input, .. }
         | LogicalPlan::Window { input, .. } => estimate_plan_rows(input, context),
+        LogicalPlan::Unnest { .. } => None,
         LogicalPlan::Limit {
             input,
             limit,
@@ -498,6 +506,14 @@ pub(in crate::executor) fn eval_plan_into(
         } => {
             let left_width = plan_output_width(left);
             let right_width = plan_output_width(right);
+            if join_type.is_asof() {
+                let condition = condition.as_ref().ok_or_else(|| {
+                    ExecError::new(ExecErrorKind::InvalidPlan, "ASOF JOIN condition is missing")
+                })?;
+                let keys = asof_join_condition(condition, left_width)
+                    .map_err(|error| ExecError::new(ExecErrorKind::InvalidPlan, error.message()))?;
+                return asof_join(left, right, *join_type, &keys, context, sink, stop);
+            }
             let left_estimate = estimate_plan_rows(left, context);
             let right_estimate = estimate_plan_rows(right, context);
             if let Some(condition) = condition
@@ -555,6 +571,20 @@ pub(in crate::executor) fn eval_plan_into(
             SetOperator::Except => stream_except(left, right, *all, context, sink, stop),
         },
         LogicalPlan::Subquery { input } => eval_plan_into(input, context, sink, stop),
+        LogicalPlan::Unnest {
+            input,
+            expression,
+            element_type,
+            ordinality,
+        } => stream_unnest(
+            input,
+            expression,
+            *element_type,
+            *ordinality,
+            context,
+            sink,
+            stop,
+        ),
         LogicalPlan::Window { input, windows } => {
             let batch = collect_plan(input, context, stop)?;
             if stop.get() {
@@ -613,4 +643,84 @@ pub(in crate::executor) fn eval_plan_into(
             offset,
         } => stream_limit(input, *limit, *offset, context, sink, stop),
     }
+}
+
+/// 入力の行ごとにリストの要素を展開する。
+fn stream_unnest(
+    input: &LogicalPlan,
+    expression: &BoundExpr,
+    element_type: ListElement,
+    ordinality: bool,
+    context: &mut ExecContext,
+    sink: BatchSink<'_>,
+    stop: &Cell<bool>,
+) -> Result<(), ExecError> {
+    let mut builder: Option<BatchBuilder> = None;
+    let mut emitted = false;
+    {
+        let mut input_sink = |context: &mut ExecContext, batch: Batch| {
+            if builder.is_none() {
+                let data_types = batch
+                    .columns
+                    .iter()
+                    .map(|column| column.data_type)
+                    .chain(core::iter::once(element_type.to_type()))
+                    .chain(if ordinality { Some(Type::Int64) } else { None });
+                builder = Some(BatchBuilder::new(data_types));
+            }
+            for row_index in 0..batch.num_rows {
+                if stop.get() {
+                    return Ok(());
+                }
+                let row = batch.row(row_index)?;
+                let value = eval_expr(expression, &row, context)?;
+                let Value::List { values, .. } = value else {
+                    if value.is_null() {
+                        continue;
+                    }
+                    return Err(ExecError::new(
+                        ExecErrorKind::Type,
+                        format!("UNNEST requires a list: actual={}", value.data_type()),
+                    ));
+                };
+                for (index, element) in values.into_iter().enumerate() {
+                    let builder = builder
+                        .as_mut()
+                        .expect("unnest builder must be initialized");
+                    let mut output = Vec::with_capacity(row.len() + 1 + usize::from(ordinality));
+                    output.extend(row.iter().cloned());
+                    output.push(element);
+                    if ordinality {
+                        output.push(Value::Int64(i64::try_from(index + 1).map_err(|_| {
+                            ExecError::new(ExecErrorKind::Overflow, "unnest ordinality overflow")
+                        })?));
+                    }
+                    builder.push_row(output);
+                    if builder.len() >= OUTPUT_BATCH_ROWS {
+                        let output = builder.take_batch()?;
+                        emitted = true;
+                        sink(context, output)?;
+                        if stop.get() {
+                            return Ok(());
+                        }
+                    }
+                }
+            }
+            Ok(())
+        };
+        eval_plan_into(input, context, &mut input_sink, stop)?;
+    }
+    if stop.get() {
+        return Ok(());
+    }
+    let mut builder = builder.ok_or_else(|| {
+        ExecError::new(
+            ExecErrorKind::InvalidPlan,
+            "UNNEST input produced no batches",
+        )
+    })?;
+    if builder.len() > 0 || !emitted {
+        sink(context, builder.take_batch()?)?;
+    }
+    Ok(())
 }
