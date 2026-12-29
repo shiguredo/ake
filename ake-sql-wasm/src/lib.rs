@@ -1032,30 +1032,48 @@ impl SqlResult {
 
     /// 添字のカラムを取り出す。
     fn column(&self, index: usize) -> Result<&SqlResultColumn, JsError> {
-        self.columns.get(index).ok_or_else(|| {
-            JsError::new(&format!(
-                "column index is out of range: index={index}, columns={}",
-                self.columns.len()
-            ))
-        })
+        self.columns
+            .get(index)
+            .ok_or_else(|| column_index_error(index, self.columns.len()))
+    }
+
+    /// 添字のカラムを可変参照で取り出す。
+    fn column_mut(&mut self, index: usize) -> Result<&mut SqlResultColumn, JsError> {
+        let columns = self.columns.len();
+        self.columns
+            .get_mut(index)
+            .ok_or_else(|| column_index_error(index, columns))
     }
 
     /// 添字のカラムの値を取り出す。
     fn take_values(&mut self, index: usize, expected: Type) -> Result<Vec<Value>, JsError> {
-        let columns = self.columns.len();
-        let column = self.columns.get_mut(index).ok_or_else(|| {
-            JsError::new(&format!(
-                "column index is out of range: index={index}, columns={}",
-                columns
-            ))
-        })?;
+        let column = self.column_mut(index)?;
         if column.data_type != expected {
-            return Err(JsError::new(&format!(
-                "unexpected column type: expected={expected}, actual={}",
-                column.data_type
-            )));
+            return Err(unexpected_column_type(expected, column.data_type));
         }
         Ok(std::mem::take(&mut column.values))
+    }
+
+    /// 添字のカラムの値を取り出し、行ごとに変換する。
+    ///
+    /// NULL の行には `null_value` を入れる。値の型がカラムの型と合わない場合は
+    /// エラーにする。
+    fn take_column_rows<T: Clone>(
+        &mut self,
+        index: usize,
+        expected: Type,
+        null_value: T,
+        convert: impl Fn(Value) -> Result<T, JsError>,
+    ) -> Result<Vec<T>, JsError> {
+        let values = self.take_values(index, expected)?;
+        let mut output = Vec::with_capacity(values.len());
+        for value in values {
+            match value {
+                Value::Null => output.push(null_value.clone()),
+                other => output.push(convert(other)?),
+            }
+        }
+        Ok(output)
     }
 }
 
@@ -1108,59 +1126,34 @@ impl SqlResult {
     /// NULL が 1 つもない場合は `None` を返す。
     #[wasm_bindgen(js_name = takeColumnValidity)]
     pub fn take_column_validity(&mut self, index: usize) -> Result<Option<Vec<u8>>, JsError> {
-        let columns = self.columns.len();
-        let column = self.columns.get_mut(index).ok_or_else(|| {
-            JsError::new(&format!(
-                "column index is out of range: index={index}, columns={}",
-                columns
-            ))
-        })?;
-        Ok(column.validity.take())
+        Ok(self.column_mut(index)?.validity.take())
     }
 
     /// 真偽値のカラムを取り出す。
     #[wasm_bindgen(js_name = takeColumnBoolean)]
     pub fn take_column_boolean(&mut self, index: usize) -> Result<Vec<u8>, JsError> {
-        let values = self.take_values(index, Type::Boolean)?;
-        let mut output = Vec::with_capacity(values.len());
-        for value in values {
-            match value {
-                Value::Boolean(value) => output.push(u8::from(value)),
-                Value::Null => output.push(0),
-                other => return Err(unexpected_value(&other)),
-            }
-        }
-        Ok(output)
+        self.take_column_rows(index, Type::Boolean, 0, |value| match value {
+            Value::Boolean(value) => Ok(u8::from(value)),
+            other => Err(unexpected_value(&other)),
+        })
     }
 
     /// 32 bit 整数のカラムを取り出す。
     #[wasm_bindgen(js_name = takeColumnInt32)]
     pub fn take_column_int32(&mut self, index: usize) -> Result<Vec<i32>, JsError> {
-        let values = self.take_values(index, Type::Int32)?;
-        let mut output = Vec::with_capacity(values.len());
-        for value in values {
-            match value {
-                Value::Int32(value) => output.push(value),
-                Value::Null => output.push(0),
-                other => return Err(unexpected_value(&other)),
-            }
-        }
-        Ok(output)
+        self.take_column_rows(index, Type::Int32, 0, |value| match value {
+            Value::Int32(value) => Ok(value),
+            other => Err(unexpected_value(&other)),
+        })
     }
 
     /// 64 bit 整数のカラムを取り出す。
     #[wasm_bindgen(js_name = takeColumnInt64)]
     pub fn take_column_int64(&mut self, index: usize) -> Result<Vec<i64>, JsError> {
-        let values = self.take_values(index, Type::Int64)?;
-        let mut output = Vec::with_capacity(values.len());
-        for value in values {
-            match value {
-                Value::Int64(value) => output.push(value),
-                Value::Null => output.push(0),
-                other => return Err(unexpected_value(&other)),
-            }
-        }
-        Ok(output)
+        self.take_column_rows(index, Type::Int64, 0, |value| match value {
+            Value::Int64(value) => Ok(value),
+            other => Err(unexpected_value(&other)),
+        })
     }
 
     /// naive な timestamp のカラムを取り出す。
@@ -1169,16 +1162,10 @@ impl SqlResult {
     /// [`SqlResult::take_column_validity`] の有効フラグで区別する。
     #[wasm_bindgen(js_name = takeColumnTimestamp)]
     pub fn take_column_timestamp(&mut self, index: usize) -> Result<Vec<i64>, JsError> {
-        let values = self.take_values(index, Type::Timestamp)?;
-        let mut output = Vec::with_capacity(values.len());
-        for value in values {
-            match value {
-                Value::Timestamp(value) => output.push(value),
-                Value::Null => output.push(0),
-                other => return Err(unexpected_value(&other)),
-            }
-        }
-        Ok(output)
+        self.take_column_rows(index, Type::Timestamp, 0, |value| match value {
+            Value::Timestamp(value) => Ok(value),
+            other => Err(unexpected_value(&other)),
+        })
     }
 
     /// UTC の instant を表す timestamptz のカラムを取り出す。
@@ -1187,16 +1174,10 @@ impl SqlResult {
     /// [`SqlResult::take_column_validity`] の有効フラグで区別する。
     #[wasm_bindgen(js_name = takeColumnTimestamptz)]
     pub fn take_column_timestamptz(&mut self, index: usize) -> Result<Vec<i64>, JsError> {
-        let values = self.take_values(index, Type::Timestamptz)?;
-        let mut output = Vec::with_capacity(values.len());
-        for value in values {
-            match value {
-                Value::Timestamptz(value) => output.push(value),
-                Value::Null => output.push(0),
-                other => return Err(unexpected_value(&other)),
-            }
-        }
-        Ok(output)
+        self.take_column_rows(index, Type::Timestamptz, 0, |value| match value {
+            Value::Timestamptz(value) => Ok(value),
+            other => Err(unexpected_value(&other)),
+        })
     }
 
     /// 日付のカラムを取り出す。
@@ -1205,16 +1186,10 @@ impl SqlResult {
     /// [`SqlResult::take_column_validity`] の有効フラグで区別する。
     #[wasm_bindgen(js_name = takeColumnDate)]
     pub fn take_column_date(&mut self, index: usize) -> Result<Vec<i32>, JsError> {
-        let values = self.take_values(index, Type::Date)?;
-        let mut output = Vec::with_capacity(values.len());
-        for value in values {
-            match value {
-                Value::Date(value) => output.push(value),
-                Value::Null => output.push(0),
-                other => return Err(unexpected_value(&other)),
-            }
-        }
-        Ok(output)
+        self.take_column_rows(index, Type::Date, 0, |value| match value {
+            Value::Date(value) => Ok(value),
+            other => Err(unexpected_value(&other)),
+        })
     }
 
     /// 時刻のカラムを取り出す。
@@ -1223,16 +1198,10 @@ impl SqlResult {
     /// [`SqlResult::take_column_validity`] の有効フラグで区別する。
     #[wasm_bindgen(js_name = takeColumnTime)]
     pub fn take_column_time(&mut self, index: usize) -> Result<Vec<i64>, JsError> {
-        let values = self.take_values(index, Type::Time)?;
-        let mut output = Vec::with_capacity(values.len());
-        for value in values {
-            match value {
-                Value::Time(value) => output.push(value),
-                Value::Null => output.push(0),
-                other => return Err(unexpected_value(&other)),
-            }
-        }
-        Ok(output)
+        self.take_column_rows(index, Type::Time, 0, |value| match value {
+            Value::Time(value) => Ok(value),
+            other => Err(unexpected_value(&other)),
+        })
     }
 
     /// 時間間隔のカラムを取り出す。
@@ -1241,16 +1210,10 @@ impl SqlResult {
     /// [`SqlResult::take_column_validity`] の有効フラグで区別する。
     #[wasm_bindgen(js_name = takeColumnInterval)]
     pub fn take_column_interval(&mut self, index: usize) -> Result<Vec<String>, JsError> {
-        let values = self.take_values(index, Type::Interval)?;
-        let mut output = Vec::with_capacity(values.len());
-        for value in values {
-            match value {
-                Value::Interval(value) => output.push(value.to_string()),
-                Value::Null => output.push(String::new()),
-                other => return Err(unexpected_value(&other)),
-            }
-        }
-        Ok(output)
+        self.take_column_rows(index, Type::Interval, String::new(), |value| match value {
+            Value::Interval(value) => Ok(value.to_string()),
+            other => Err(unexpected_value(&other)),
+        })
     }
 
     /// 128 bit 整数のカラムを取り出す。
@@ -1258,61 +1221,42 @@ impl SqlResult {
     /// JavaScript の BigInt へ変換できるよう、10 進の文字列で返す。
     #[wasm_bindgen(js_name = takeColumnInt128)]
     pub fn take_column_int128(&mut self, index: usize) -> Result<Vec<String>, JsError> {
-        let values = self.take_values(index, Type::Int128)?;
-        let mut output = Vec::with_capacity(values.len());
-        for value in values {
-            match value {
-                Value::Int128(value) => output.push(value.to_string()),
-                Value::Null => output.push(String::from("0")),
-                other => return Err(unexpected_value(&other)),
-            }
-        }
-        Ok(output)
+        self.take_column_rows(
+            index,
+            Type::Int128,
+            String::from("0"),
+            |value| match value {
+                Value::Int128(value) => Ok(value.to_string()),
+                other => Err(unexpected_value(&other)),
+            },
+        )
     }
 
     /// 32 bit 浮動小数点のカラムを取り出す。
     #[wasm_bindgen(js_name = takeColumnFloat32)]
     pub fn take_column_float32(&mut self, index: usize) -> Result<Vec<f32>, JsError> {
-        let values = self.take_values(index, Type::Float32)?;
-        let mut output = Vec::with_capacity(values.len());
-        for value in values {
-            match value {
-                Value::Float32(value) => output.push(value),
-                Value::Null => output.push(0.0),
-                other => return Err(unexpected_value(&other)),
-            }
-        }
-        Ok(output)
+        self.take_column_rows(index, Type::Float32, 0.0, |value| match value {
+            Value::Float32(value) => Ok(value),
+            other => Err(unexpected_value(&other)),
+        })
     }
 
     /// 64 bit 浮動小数点のカラムを取り出す。
     #[wasm_bindgen(js_name = takeColumnFloat64)]
     pub fn take_column_float64(&mut self, index: usize) -> Result<Vec<f64>, JsError> {
-        let values = self.take_values(index, Type::Float64)?;
-        let mut output = Vec::with_capacity(values.len());
-        for value in values {
-            match value {
-                Value::Float64(value) => output.push(value),
-                Value::Null => output.push(0.0),
-                other => return Err(unexpected_value(&other)),
-            }
-        }
-        Ok(output)
+        self.take_column_rows(index, Type::Float64, 0.0, |value| match value {
+            Value::Float64(value) => Ok(value),
+            other => Err(unexpected_value(&other)),
+        })
     }
 
     /// 文字列のカラムを取り出す。
     #[wasm_bindgen(js_name = takeColumnString)]
     pub fn take_column_string(&mut self, index: usize) -> Result<Vec<String>, JsError> {
-        let values = self.take_values(index, Type::Varchar)?;
-        let mut output = Vec::with_capacity(values.len());
-        for value in values {
-            match value {
-                Value::Varchar(value) => output.push(value),
-                Value::Null => output.push(String::new()),
-                other => return Err(unexpected_value(&other)),
-            }
-        }
-        Ok(output)
+        self.take_column_rows(index, Type::Varchar, String::new(), |value| match value {
+            Value::Varchar(value) => Ok(value),
+            other => Err(unexpected_value(&other)),
+        })
     }
 
     /// バイト列のカラムを取り出す。
@@ -1336,25 +1280,29 @@ impl SqlResult {
     /// バイト列のカラムの、値ごとの長さを取り出す。
     #[wasm_bindgen(js_name = takeColumnBinaryLengths)]
     pub fn take_column_binary_lengths(&mut self, index: usize) -> Result<Vec<u32>, JsError> {
-        let columns = self.columns.len();
-        let column = self.columns.get_mut(index).ok_or_else(|| {
-            JsError::new(&format!(
-                "column index is out of range: index={index}, columns={}",
-                columns
-            ))
-        })?;
+        let column = self.column_mut(index)?;
         if column.data_type != Type::Binary {
-            return Err(JsError::new(&format!(
-                "unexpected column type: expected={}, actual={}",
-                Type::Binary,
-                column.data_type
-            )));
+            return Err(unexpected_column_type(Type::Binary, column.data_type));
         }
         column
             .binary_lengths
             .take()
             .ok_or_else(|| JsError::new("binary lengths have already been taken"))
     }
+}
+
+/// カラムの位置が範囲外であることを表すエラーを作る。
+fn column_index_error(index: usize, count: usize) -> JsError {
+    JsError::new(&format!(
+        "column index is out of range: index={index}, columns={count}"
+    ))
+}
+
+/// カラムの型が期待と違うことを表すエラーを作る。
+fn unexpected_column_type(expected: Type, actual: Type) -> JsError {
+    JsError::new(&format!(
+        "unexpected column type: expected={expected}, actual={actual}"
+    ))
 }
 
 /// 値の型が期待と違うことを表すエラーを作る。

@@ -1,10 +1,15 @@
-// セグメントの対応関係を判定する。
+// セグメントの対応関係と、時間パーティションかどうかを判定する。
 //
 // エンジンは、同じテーブルの同じパーティションのセグメントを連番の昇順に連結して
 // 1 つの出力にする。そのため、出力の連番の範囲に入力が含まれるかどうかで、
 // どの入力がどの出力に対応するかが決まる。
 
 import type { SegmentInfo } from "../store.ts";
+
+/** セグメントが時間 transform のコンポーネントを持つパーティションに属するかを返す */
+export function isTimePartitionSegment(segment: SegmentInfo): boolean {
+  return segment.partitionIsTime;
+}
 
 /** 2 つのセグメントが同じテーブルの同じパーティションにあるかを返す */
 export function isSamePartition(left: SegmentInfo, right: SegmentInfo): boolean {

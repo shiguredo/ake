@@ -12,7 +12,7 @@ use alloc::format;
 use core::cmp::Ordering;
 use core::fmt;
 
-use crate::time::TimeError;
+use crate::time::{TimeError, round_ties_even};
 
 /// 1 秒のマイクロ秒数。
 const MICROS_PER_SECOND: i64 = 1_000_000;
@@ -182,7 +182,7 @@ impl Interval {
         // 月の小数部を日に繰り下げる。DuckDB と同じく、1 日未満の桁は
         // マイクロ秒精度へ丸めてから切り捨てる。
         let mut month_remainder = (f64::from(self.months) * factor - f64::from(months)) * 30.0;
-        let rounded = round_ties_even_to_i64(month_remainder * 1_000_000.0)?;
+        let rounded = round_ties_even(month_remainder * 1_000_000.0)?;
         month_remainder = rounded as f64 / 1_000_000.0;
         let day_remainder = month_remainder as i32;
 
@@ -190,7 +190,7 @@ impl Interval {
         let mut sec_remainder = (f64::from(self.days) * factor - f64::from(days) + month_remainder
             - f64::from(day_remainder))
             * 86_400.0;
-        let rounded = round_ties_even_to_i64(sec_remainder * 1_000_000.0)?;
+        let rounded = round_ties_even(sec_remainder * 1_000_000.0)?;
         sec_remainder = rounded as f64 / 1_000_000.0;
 
         // 秒の繰り下げで 1 日を超えた分は日に戻す。
@@ -204,7 +204,7 @@ impl Interval {
             .ok_or(TimeError::OutOfRange)?;
 
         let micros_d = self.micros as f64 * factor + sec_remainder * 1_000_000.0;
-        let micros = round_ties_even_to_i64(micros_d)?;
+        let micros = round_ties_even(micros_d)?;
         Ok(Self::new(months, days, micros))
     }
 
@@ -594,11 +594,11 @@ pub(crate) fn interval_from_number(value: f64, unit: IntervalUnit) -> Result<Int
             Ok(Interval::new(0, 0, micros))
         }
         IntervalUnit::Second => {
-            let micros = round_ties_even_to_i64(value * MICROS_PER_SECOND as f64)?;
+            let micros = round_ties_even(value * MICROS_PER_SECOND as f64)?;
             Ok(Interval::new(0, 0, micros))
         }
         IntervalUnit::Millisecond => {
-            let micros = round_ties_even_to_i64(value * 1_000.0)?;
+            let micros = round_ties_even(value * 1_000.0)?;
             Ok(Interval::new(0, 0, micros))
         }
         IntervalUnit::Microsecond => {
@@ -903,43 +903,6 @@ fn float_to_i32_trunc(value: f64) -> Result<i32, TimeError> {
         return Err(TimeError::OutOfRange);
     }
     Ok(value as i32)
-}
-
-/// 浮動小数点を最近傍の偶数へ丸めて `i64` にする。
-///
-/// `no_std` では `f64::round_ties_even` が使えないため、0 方向への切り捨てと
-/// 小数部の比較で同じ結果を求める。NaN、無限大、範囲外は `OutOfRange` を返す。
-fn round_ties_even_to_i64(value: f64) -> Result<i64, TimeError> {
-    if !value.is_finite() {
-        return Err(TimeError::OutOfRange);
-    }
-    // `i64::MAX` を `f64` にすると 2^63 になるため、上限は 2^63 と厳密に比べる。
-    if value < i64::MIN as f64 || value >= 9_223_372_036_854_775_808.0 {
-        return Err(TimeError::OutOfRange);
-    }
-    let truncated = value as i64;
-    let fraction = value - truncated as f64;
-    let rounded = if fraction > 0.5 {
-        truncated.checked_add(1)
-    } else if fraction < -0.5 {
-        truncated.checked_sub(1)
-    } else if fraction == 0.5 {
-        // ちょうど半分のときは偶数側へ丸める。
-        if truncated % 2 == 0 {
-            Some(truncated)
-        } else {
-            truncated.checked_add(1)
-        }
-    } else if fraction == -0.5 {
-        if truncated % 2 == 0 {
-            Some(truncated)
-        } else {
-            truncated.checked_sub(1)
-        }
-    } else {
-        Some(truncated)
-    };
-    rounded.ok_or(TimeError::OutOfRange)
 }
 
 /// 浮動小数点を 0 から遠い方へ丸めて `i64` にする。

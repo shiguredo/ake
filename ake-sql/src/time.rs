@@ -1685,7 +1685,7 @@ fn weekday_from_days(days: i64) -> i64 {
 /// 閏年かどうかを返す。
 ///
 /// 400 年周期で判定する。1900 年と 2100 年は非閏年、2000 年は閏年になる。
-fn is_leap_year(year: i64) -> bool {
+pub(crate) fn is_leap_year(year: i64) -> bool {
     (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
 }
 
@@ -1914,7 +1914,7 @@ pub(crate) fn make_timestamp(
 ///
 /// `no_std` では `f64::round_ties_even` が使えないため、0 方向への切り捨てと小数部の
 /// 比較で同じ結果を求める。NaN と無限大と範囲外はエラーにする。
-fn round_ties_even(value: f64) -> Result<i64, TimeError> {
+pub(crate) fn round_ties_even(value: f64) -> Result<i64, TimeError> {
     if !value.is_finite() {
         return Err(TimeError::OutOfRange);
     }

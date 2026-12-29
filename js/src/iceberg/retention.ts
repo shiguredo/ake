@@ -1,15 +1,20 @@
-// Iceberg のカタログに対するリテンションの判定。
+// Iceberg のカタログに対するリテンションの判定と、確定済みセグメントの扱い。
 //
 // 書き込み時の partition spec で取り込みウィンドウを決める。次のウィンドウの開始時刻から
 // 保持期間以上が過ぎたら、同じ取り込みウィンドウの全パーティションをまとめて落とす。
 // 取り込みウィンドウがない spec は、時間と容量のどちらでも削除しない。
+// 容量で落としたウィンドウと、確定済みセグメントの一覧から外す対象もここで判定する。
 
 import type { MaintenanceClock } from "../messages.ts";
 import { bucketCountOf, isTimeTransformName } from "../partition.ts";
+import type { PartitionHistory } from "../partition.ts";
 import type { PartitionDefinition } from "../schema.ts";
 import { parseSealedSegmentPath } from "../segment_path.ts";
 import type { PartitionComponent } from "../segment_path.ts";
-import { RetentionShorterThanPartitionUnitError } from "./errors.ts";
+import type { SegmentInfo } from "../store.ts";
+import type { RetiredCapacityWindow } from "./catalog.ts";
+import { PartitionSpecMismatchError, RetentionShorterThanPartitionUnitError } from "./errors.ts";
+import { isTimePartitionSegment, rangesOverlap } from "./segments.ts";
 
 /** 新しい版のメタデータとカタログの更新に使う、同じ時点の保持判定 */
 export interface SnapshotHistory<Version> {
@@ -593,4 +598,119 @@ export function oldestCapacityWindowOf<File extends PartitionFile>(
     }
   }
   return oldest;
+}
+
+/** 容量で落としたウィンドウを判定する集合または対応表 */
+export type RetiredCapacityWindowLookup =
+  | ReadonlySet<string>
+  | ReadonlyMap<string, RetiredCapacityWindow>;
+
+/**
+ * 容量で落としたウィンドウを、完了済みのものと、時計が戻って再び追記できるものに分ける
+ *
+ * 起動済みのワーカーに別のタブが合流する場合、起動時刻ではなく経過時間を加えた時計で
+ * 判定する。同じワーカーの時計は戻らないため、未確定のセグメントに必要な記録は残る。
+ */
+export function partitionRetiredCapacityWindows(
+  windows: readonly RetiredCapacityWindow[],
+  histories: ReadonlyMap<string, PartitionHistory>,
+  clock: MaintenanceClock,
+): { readonly completed: RetiredCapacityWindow[]; readonly reopened: Set<string> } {
+  const now = BigInt(clock.wallMs) + BigInt(clock.elapsedMs);
+  const completed: RetiredCapacityWindow[] = [];
+  const reopened = new Set<string>();
+  for (const window of windows) {
+    const spec = histories.get(window.table)?.specs[window.specId];
+    const end = spec === undefined ? undefined : specPartitionEndOf(spec, BigInt(window.startMs));
+    // 記録を残せば新しい行を消し、解除すれば古い行を再公開するおそれがある。
+    if (end === undefined) {
+      throw new PartitionSpecMismatchError(window.table);
+    }
+    if (end <= now) {
+      completed.push(window);
+    } else {
+      reopened.add(capacityWindowKeyOf(window));
+    }
+  }
+  return { completed, reopened };
+}
+
+/** 容量で落としたウィンドウに属するエンジンのセグメントかを返す */
+export function isRetiredCapacitySegment(
+  segment: SegmentInfo,
+  retiredCapacityWindows: RetiredCapacityWindowLookup,
+): boolean {
+  if (!isTimePartitionSegment(segment)) {
+    return false;
+  }
+  return retiredCapacityWindows.has(
+    capacityWindowKeyOf({
+      table: segment.table,
+      specId: segment.partitionSpecId,
+      startMs: segment.partitionStartMs,
+    }),
+  );
+}
+
+/** 通常の保守と再起動時の復旧で、確定済みの一覧から外すセグメントを選ぶ */
+export function expiredSegmentPathsOf(
+  segments: readonly SegmentInfo[],
+  histories: ReadonlyMap<string, PartitionHistory | undefined>,
+  deadlines: ReadonlyMap<string, bigint>,
+  capacityWindows: RetiredCapacityWindowLookup,
+  windowOf: PartitionWindowResolver = partitionWindowOf,
+): Set<string> {
+  const paths = new Set<string>();
+  for (const segment of segments) {
+    const deadline = isTimePartitionSegment(segment) ? deadlines.get(segment.table) : undefined;
+    const retired = capacityWindows.size > 0 && isRetiredCapacitySegment(segment, capacityWindows);
+    if (deadline !== undefined || retired) {
+      // 公開済みのファイルと同じ規則で、書き込み時の spec とパスの各フィールドを照合する。
+      const window = windowOf(
+        {
+          relativePath: segment.path,
+          partitionSpecId: segment.partitionSpecId,
+          partitionStartMs: segment.partitionStartMs,
+        },
+        (specId) => histories.get(segment.table)?.specs[specId],
+        segment.table,
+      );
+      // 対象のパスを確定できないまま容量削除の記録だけを解除すると、次の commit で
+      // 古い行を再公開しかねない。削除待ちへの登録と記録の解除をどちらも中止する。
+      if (retired && window === undefined) {
+        throw new PartitionSpecMismatchError(segment.table);
+      }
+      if (retired || isWindowExpired(window, deadline)) {
+        paths.add(segment.path);
+      }
+    }
+  }
+  return paths;
+}
+
+/**
+ * 未公開のセグメントとして扱うかを返す
+ *
+ * カタログのどの版も参照せず、容量で落としたウィンドウと削除待ちのファイルに含まれず、
+ * 現在の版のファイルと範囲が重ならないセグメントだけを対象にする。
+ */
+export function isUnpublishedSegment(
+  segment: SegmentInfo,
+  options: {
+    readonly tables: ReadonlySet<string>;
+    readonly retainedPaths: ReadonlySet<string>;
+    readonly supersededPaths: ReadonlySet<string>;
+    readonly retiredCapacityWindows: RetiredCapacityWindowLookup;
+    readonly retiredFiles: ReadonlySet<string>;
+    readonly currentSegments?: readonly SegmentInfo[];
+  },
+): boolean {
+  return (
+    options.tables.has(segment.table) &&
+    !options.retainedPaths.has(segment.path) &&
+    !options.supersededPaths.has(segment.path) &&
+    !isRetiredCapacitySegment(segment, options.retiredCapacityWindows) &&
+    !options.retiredFiles.has(segment.path) &&
+    !(options.currentSegments ?? []).some((current) => rangesOverlap(current, segment))
+  );
 }

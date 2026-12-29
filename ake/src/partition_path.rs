@@ -299,9 +299,20 @@ pub(crate) fn partition_directory(table: &str, partition: &PartitionKey) -> Stri
     )
 }
 
-/// セグメントのファイル名を組み立てる。
-fn segment_file_name(first_sequence: u64, last_sequence: u64, incomplete: bool) -> String {
-    segment_file_name_with_replaced(first_sequence, last_sequence, &[], incomplete)
+/// パーティションのディレクトリとセグメントのファイル名からパスを組み立てる。
+fn segment_path_with(
+    table: &str,
+    partition: &PartitionKey,
+    first_sequence: u64,
+    last_sequence: u64,
+    replaced: &[(u64, u64)],
+    incomplete: bool,
+) -> String {
+    format!(
+        "{}/{}",
+        partition_directory(table, partition),
+        segment_file_name_with_replaced(first_sequence, last_sequence, replaced, incomplete)
+    )
 }
 
 /// 置き換え元の連番の範囲を記録した、セグメントのファイル名を組み立てる。
@@ -325,11 +336,7 @@ fn segment_file_name_with_replaced(
 
 /// 確定済みセグメントのパスを返す。
 pub(crate) fn segment_path(table: &str, partition: &PartitionKey, sequence: u64) -> String {
-    format!(
-        "{}/{}",
-        partition_directory(table, partition),
-        segment_file_name(sequence, sequence, false)
-    )
+    segment_path_with(table, partition, sequence, sequence, &[], false)
 }
 
 /// 単一の入力を書き直した確定済みセグメントのパスを返す。
@@ -339,11 +346,7 @@ pub(crate) fn rewritten_segment_path(
     sequence: u64,
     replaced: &[(u64, u64)],
 ) -> String {
-    format!(
-        "{}/{}",
-        partition_directory(table, partition),
-        segment_file_name_with_replaced(sequence, sequence, replaced, false)
-    )
+    segment_path_with(table, partition, sequence, sequence, replaced, false)
 }
 
 /// 単一の入力を書き直しているセグメントのパスを返す。
@@ -353,11 +356,7 @@ pub(crate) fn incomplete_rewritten_segment_path(
     sequence: u64,
     replaced: &[(u64, u64)],
 ) -> String {
-    format!(
-        "{}/{}",
-        partition_directory(table, partition),
-        segment_file_name_with_replaced(sequence, sequence, replaced, true)
-    )
+    segment_path_with(table, partition, sequence, sequence, replaced, true)
 }
 
 /// 書き込み中のセグメントのパスを返す。
@@ -366,11 +365,7 @@ pub(crate) fn incomplete_segment_path(
     partition: &PartitionKey,
     sequence: u64,
 ) -> String {
-    format!(
-        "{}/{}",
-        partition_directory(table, partition),
-        segment_file_name(sequence, sequence, true)
-    )
+    segment_path_with(table, partition, sequence, sequence, &[], true)
 }
 
 /// 連番が `first` から `last` までのセグメントをまとめたパスを返す。
@@ -386,11 +381,7 @@ pub(crate) fn compacted_segment_path(
         first < last,
         "never happens: a compacted segment covers at least two sequences"
     );
-    format!(
-        "{}/{}",
-        partition_directory(table, partition),
-        segment_file_name(first, last, false)
-    )
+    segment_path_with(table, partition, first, last, &[], false)
 }
 
 /// 置き換え元の連番の範囲を記録した、まとめたセグメントのパスを返す。
@@ -405,11 +396,7 @@ pub(crate) fn compacted_segment_path_with_replaced(
         first < last,
         "never happens: a compacted segment covers at least two sequences"
     );
-    format!(
-        "{}/{}",
-        partition_directory(table, partition),
-        segment_file_name_with_replaced(first, last, replaced, false)
-    )
+    segment_path_with(table, partition, first, last, replaced, false)
 }
 
 /// 置き換え元の連番の範囲を記録した、まとめたセグメントの書き込み中のパスを返す。
@@ -420,11 +407,7 @@ pub(crate) fn incomplete_compacted_segment_path_with_replaced(
     last: u64,
     replaced: &[(u64, u64)],
 ) -> String {
-    format!(
-        "{}/{}",
-        partition_directory(table, partition),
-        segment_file_name_with_replaced(first, last, replaced, true)
-    )
+    segment_path_with(table, partition, first, last, replaced, true)
 }
 
 /// 旧レイアウトのセグメントのパスかどうかを返す。

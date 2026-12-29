@@ -390,160 +390,22 @@ pub fn build_snapshot_with_ids(
     } else {
         schema::partition_field_ids(input.partitions)
     };
-    // 同じ spec ID のまま ID を変更すると、再利用する manifest の Avro 定義や、
-    // 保持するスナップショットが参照する manifest の定義が新しい metadata と食い違う。
-    // Append に限らず、Replace や Delete でも既存 spec の ID は変えてはならない。
-    for entry in input.previous_manifests {
-        // manifest list のエントリーは、manifest の内容を表す集計と来歴を持つ。
-        // 不正な値をそのまま引き継ぐと、次の版の manifest list が壊れるため、
-        // ここで範囲と整合性を確かめる。
-        if entry.content != 0 && entry.content != 1 {
-            return Err(format!(
-                "invalid iceberg previous manifest content: path={}, content={}",
-                entry.manifest_path, entry.content
-            ));
-        }
-        if entry.manifest_length < 0 {
-            return Err(format!(
-                "invalid iceberg previous manifest length: path={}, length={}",
-                entry.manifest_path, entry.manifest_length
-            ));
-        }
-        if entry.sequence_number <= 0 {
-            return Err(format!(
-                "invalid iceberg previous manifest sequence number: path={}, sequence-number={}",
-                entry.manifest_path, entry.sequence_number
-            ));
-        }
-        if entry.added_snapshot_id <= 0 {
-            return Err(format!(
-                "invalid iceberg previous manifest snapshot id: path={}, added-snapshot-id={}",
-                entry.manifest_path, entry.added_snapshot_id
-            ));
-        }
-        if entry.added_data_files < 0
-            || entry.existing_data_files < 0
-            || entry.deleted_data_files < 0
-        {
-            return Err(format!(
-                "invalid iceberg previous manifest file counts: path={}",
-                entry.manifest_path
-            ));
-        }
-        if entry.added_rows < 0 || entry.existing_rows < 0 || entry.deleted_rows < 0 {
-            return Err(format!(
-                "invalid iceberg previous manifest row counts: path={}",
-                entry.manifest_path
-            ));
-        }
-        if entry.min_sequence_number < 0 || entry.min_sequence_number > entry.sequence_number {
-            return Err(format!(
-                "invalid iceberg previous manifest min sequence number: path={}, min-sequence-number={}, sequence-number={}",
-                entry.manifest_path, entry.min_sequence_number, entry.sequence_number
-            ));
-        }
-        if entry.first_row_id.is_some_and(|id| id < 0) {
-            return Err(format!(
-                "invalid iceberg previous manifest first row id: path={}, first-row-id={:?}",
-                entry.manifest_path, entry.first_row_id
-            ));
-        }
-        // 削除 manifest のファイルは行 ID を持たないため、先頭行 ID を持ってはならない。
-        if entry.content == 1 && entry.first_row_id.is_some() {
-            return Err(format!(
-                "iceberg delete manifest must not have a first row id: path={}, first-row-id={:?}",
-                entry.manifest_path, entry.first_row_id
-            ));
-        }
-        let spec_id = entry.partition_spec_id;
-        let actual = usize::try_from(spec_id)
-            .ok()
-            .and_then(|id| partition_field_ids.per_spec().get(id))
-            .ok_or_else(|| {
-                format!("previous iceberg manifest spec is not in the history: spec-id={spec_id}")
-            })?;
-        if actual != entry.partition_field_ids {
-            return Err(format!(
-                "iceberg partition field ids do not match previous manifest: spec-id={spec_id}, expected={:?}, actual={actual:?}",
-                entry.partition_field_ids
-            ));
-        }
-        if !entry.partition_summaries.is_empty()
-            && entry.partition_summaries.len() != entry.partition_field_ids.len()
-        {
-            return Err(format!(
-                "iceberg partition summaries do not match previous manifest: spec-id={spec_id}, expected={}, actual={}",
-                entry.partition_field_ids.len(),
-                entry.partition_summaries.len()
-            ));
-        }
-    }
-    let default_spec_id = usize::try_from(input.default_spec_id)
-        .map_err(|_| String::from("invalid iceberg default partition spec id"))?;
-    input
-        .partitions
-        .get(default_spec_id)
-        .ok_or("iceberg default partition spec id is out of range")?;
+    validate_previous_manifests(input.previous_manifests, &partition_field_ids)?;
+    let default_spec_id = validate_default_spec_id(input.default_spec_id, input.partitions)?;
 
     let (assigned, mut next_row_id) = assign_row_ids(input)?;
+    let resolved = resolve_data_files(input)?;
     let mut added = FileTotals::default();
     let mut deleted = FileTotals::default();
     let mut live = FileTotals::default();
     // 削除ファイルの集計は、summary に書くためデータファイルとは別に数える
     let mut delete_total = DeleteFileTotals::default();
     let mut delete_added = DeleteFileTotals::default();
-    let mut seen_paths = BTreeSet::new();
-    let mut partition_values = Vec::new();
-    let mut paths = Vec::new();
-    let mut spec_ids = Vec::new();
-    for file in input.files {
-        if !seen_paths.insert(file.relative_path) {
-            return Err(format!(
-                "duplicate iceberg data file: path={}",
-                file.relative_path
-            ));
-        }
-        let parsed = parse_segment_path(file.relative_path)
-            .filter(|parsed| !parsed.incomplete && parsed.table == input.table)
-            .ok_or_else(|| format!("invalid iceberg segment path: path={}", file.relative_path))?;
-        // パスに書かれた spec ID から、そのファイルが使った spec を決める。履歴に無い
-        // spec ID のファイルは、どのパーティションの値で書くか決められない
-        let spec_id = usize::try_from(parsed.partition.spec_id())
-            .map_err(|_| String::from("iceberg partition spec id is too large"))?;
-        let spec = input.partitions.get(spec_id).ok_or_else(|| {
-            format!(
-                "iceberg partition spec id is not in the history: path={}",
-                file.relative_path
-            )
-        })?;
-        let values = data_partition_values(spec, &parsed.partition).ok_or_else(|| {
-            format!(
-                "iceberg partition key does not match the partition spec: path={}",
-                file.relative_path
-            )
-        })?;
-        // int で書く transform の値は、i32 の範囲に収まらなければならない
-        for value in &values {
-            if let DataPartitionValue::Value(value) = value
-                && value.kind() == PartitionValueKind::Int
-                && value
-                    .get()
-                    .is_some_and(|value| i32::try_from(value).is_err())
-            {
-                return Err(format!(
-                    "iceberg partition value exceeds the int range: path={}",
-                    file.relative_path
-                ));
-            }
-        }
-        partition_values.push(values);
-        paths.push(format!("{}/{}", input.store_path, file.relative_path));
-        spec_ids.push(spec_id);
-    }
     // 削除ベクターは、このスナップショットで生きているデータファイルだけを参照し、
     // 参照先のパーティションと整合していなければならない。削除 manifest を書く前に
     // 検証し、書くパーティションの値もここで求めておく。
-    let delete_partitions = validate_delete_files(input, &partition_values, &spec_ids)?;
+    let delete_partitions =
+        validate_delete_files(input, &resolved.partition_values, &resolved.spec_ids)?;
 
     // spec ID ごとに manifest を分ける。spec が変わっていると、partition タプルの形も
     // partition spec の ID も異なるため、1 つの manifest に混ぜられない
@@ -554,9 +416,9 @@ pub fn build_snapshot_with_ids(
         .files
         .iter()
         .zip(assigned)
-        .zip(partition_values)
-        .zip(&paths)
-        .zip(&spec_ids)
+        .zip(resolved.partition_values)
+        .zip(&resolved.paths)
+        .zip(&resolved.spec_ids)
     {
         let status = if file.deleted {
             FileStatus::Deleted
@@ -634,29 +496,7 @@ pub fn build_snapshot_with_ids(
             });
         }
     }
-    // 削除したファイルを manifest に書けるのは delete と replace のときである。
-    // 追記だけのスナップショットは、削除を含めない。
-    match input.operation {
-        Operation::Delete => {
-            if deleted.files == 0 && input.delete_files.is_empty() {
-                return Err(String::from(
-                    "iceberg delete snapshot must remove or mark at least one file",
-                ));
-            }
-            if added.files > 0 {
-                return Err(String::from("iceberg delete snapshot must not add files"));
-            }
-        }
-        Operation::Append => {
-            if deleted.files > 0 {
-                return Err(String::from(
-                    "iceberg snapshot operation cannot delete files: only delete snapshots can",
-                ));
-            }
-        }
-        // コンパクションでも、出力へ引き継いだ削除ベクターを加えられる
-        Operation::Replace => {}
-    }
+    validate_operation_totals(input, added, deleted)?;
 
     let schema_id = schema_id.unwrap_or_else(|| schema::schema_id(input.schema.fields()));
     if schema_id < 0 {
@@ -1087,6 +927,223 @@ pub fn build_snapshot_with_ids(
         origins,
         manifest_entries: manifest_entry_records,
     })
+}
+
+/// 前のスナップショットから引き継ぐ manifest list のエントリーを検証する。
+///
+/// 同じ spec ID のまま partition field ID を変更すると、再利用する manifest の Avro 定義や、
+/// 保持するスナップショットが参照する manifest の定義が新しい metadata と食い違う。
+/// Append に限らず、Replace や Delete でも既存 spec の ID は変えてはならない。
+///
+/// manifest list のエントリーは、manifest の内容を表す集計と来歴を持つ。
+/// 不正な値をそのまま引き継ぐと、次の版の manifest list が壊れるため、
+/// ここで範囲と整合性を確かめる。
+fn validate_previous_manifests(
+    previous_manifests: &[PreviousManifestEntry<'_>],
+    partition_field_ids: &schema::PartitionFieldIds,
+) -> Result<(), String> {
+    for entry in previous_manifests {
+        if entry.content != 0 && entry.content != 1 {
+            return Err(format!(
+                "invalid iceberg previous manifest content: path={}, content={}",
+                entry.manifest_path, entry.content
+            ));
+        }
+        if entry.manifest_length < 0 {
+            return Err(format!(
+                "invalid iceberg previous manifest length: path={}, length={}",
+                entry.manifest_path, entry.manifest_length
+            ));
+        }
+        if entry.sequence_number <= 0 {
+            return Err(format!(
+                "invalid iceberg previous manifest sequence number: path={}, sequence-number={}",
+                entry.manifest_path, entry.sequence_number
+            ));
+        }
+        if entry.added_snapshot_id <= 0 {
+            return Err(format!(
+                "invalid iceberg previous manifest snapshot id: path={}, added-snapshot-id={}",
+                entry.manifest_path, entry.added_snapshot_id
+            ));
+        }
+        if entry.added_data_files < 0
+            || entry.existing_data_files < 0
+            || entry.deleted_data_files < 0
+        {
+            return Err(format!(
+                "invalid iceberg previous manifest file counts: path={}",
+                entry.manifest_path
+            ));
+        }
+        if entry.added_rows < 0 || entry.existing_rows < 0 || entry.deleted_rows < 0 {
+            return Err(format!(
+                "invalid iceberg previous manifest row counts: path={}",
+                entry.manifest_path
+            ));
+        }
+        if entry.min_sequence_number < 0 || entry.min_sequence_number > entry.sequence_number {
+            return Err(format!(
+                "invalid iceberg previous manifest min sequence number: path={}, min-sequence-number={}, sequence-number={}",
+                entry.manifest_path, entry.min_sequence_number, entry.sequence_number
+            ));
+        }
+        if entry.first_row_id.is_some_and(|id| id < 0) {
+            return Err(format!(
+                "invalid iceberg previous manifest first row id: path={}, first-row-id={:?}",
+                entry.manifest_path, entry.first_row_id
+            ));
+        }
+        // 削除 manifest のファイルは行 ID を持たないため、先頭行 ID を持ってはならない。
+        if entry.content == 1 && entry.first_row_id.is_some() {
+            return Err(format!(
+                "iceberg delete manifest must not have a first row id: path={}, first-row-id={:?}",
+                entry.manifest_path, entry.first_row_id
+            ));
+        }
+        let spec_id = entry.partition_spec_id;
+        let actual = usize::try_from(spec_id)
+            .ok()
+            .and_then(|id| partition_field_ids.per_spec().get(id))
+            .ok_or_else(|| {
+                format!("previous iceberg manifest spec is not in the history: spec-id={spec_id}")
+            })?;
+        if actual != entry.partition_field_ids {
+            return Err(format!(
+                "iceberg partition field ids do not match previous manifest: spec-id={spec_id}, expected={:?}, actual={actual:?}",
+                entry.partition_field_ids
+            ));
+        }
+        if !entry.partition_summaries.is_empty()
+            && entry.partition_summaries.len() != entry.partition_field_ids.len()
+        {
+            return Err(format!(
+                "iceberg partition summaries do not match previous manifest: spec-id={spec_id}, expected={}, actual={}",
+                entry.partition_field_ids.len(),
+                entry.partition_summaries.len()
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// 既定の partition spec ID を検証し、spec の履歴の添字に変換して返す。
+///
+/// 負の ID は `usize` に変換できないため、履歴にない ID と区別して報告する。
+fn validate_default_spec_id(
+    default_spec_id: i32,
+    partitions: &[schema::PartitionLayout],
+) -> Result<usize, String> {
+    let spec_id = usize::try_from(default_spec_id)
+        .map_err(|_| String::from("invalid iceberg default partition spec id"))?;
+    partitions
+        .get(spec_id)
+        .ok_or("iceberg default partition spec id is out of range")?;
+    Ok(spec_id)
+}
+
+/// 検証して解決したデータファイルの一覧。
+struct ResolvedDataFiles {
+    /// 入力のデータファイルと同じ順の、パスから求めたパーティションの値。
+    partition_values: Vec<Vec<DataPartitionValue>>,
+    /// 入力のデータファイルと同じ順の、ストアのルートから見たデータファイルのパス。
+    paths: Vec<String>,
+    /// 入力のデータファイルと同じ順の、パスに書かれた spec の ID。
+    spec_ids: Vec<usize>,
+}
+
+/// データファイルのパスとパーティションを解決し、検証する。
+///
+/// 重複したパス、テーブルに合わないパスや不完全なパス、履歴に無い spec のパス、
+/// パーティションの値が spec と合わないパス、int の範囲を超える値を持つパスは
+/// エラーにする。検証は入力の順に行い、最初に見つけたエラーを返す。
+fn resolve_data_files(input: &SnapshotInput<'_>) -> Result<ResolvedDataFiles, String> {
+    let mut seen_paths = BTreeSet::new();
+    let mut partition_values = Vec::new();
+    let mut paths = Vec::new();
+    let mut spec_ids = Vec::new();
+    for file in input.files {
+        if !seen_paths.insert(file.relative_path) {
+            return Err(format!(
+                "duplicate iceberg data file: path={}",
+                file.relative_path
+            ));
+        }
+        let parsed = parse_segment_path(file.relative_path)
+            .filter(|parsed| !parsed.incomplete && parsed.table == input.table)
+            .ok_or_else(|| format!("invalid iceberg segment path: path={}", file.relative_path))?;
+        // パスに書かれた spec ID から、そのファイルが使った spec を決める。履歴に無い
+        // spec ID のファイルは、どのパーティションの値で書くか決められない
+        let spec_id = usize::try_from(parsed.partition.spec_id())
+            .map_err(|_| String::from("iceberg partition spec id is too large"))?;
+        let spec = input.partitions.get(spec_id).ok_or_else(|| {
+            format!(
+                "iceberg partition spec id is not in the history: path={}",
+                file.relative_path
+            )
+        })?;
+        let values = data_partition_values(spec, &parsed.partition).ok_or_else(|| {
+            format!(
+                "iceberg partition key does not match the partition spec: path={}",
+                file.relative_path
+            )
+        })?;
+        // int で書く transform の値は、i32 の範囲に収まらなければならない
+        for value in &values {
+            if let DataPartitionValue::Value(value) = value
+                && value.kind() == PartitionValueKind::Int
+                && value
+                    .get()
+                    .is_some_and(|value| i32::try_from(value).is_err())
+            {
+                return Err(format!(
+                    "iceberg partition value exceeds the int range: path={}",
+                    file.relative_path
+                ));
+            }
+        }
+        partition_values.push(values);
+        paths.push(format!("{}/{}", input.store_path, file.relative_path));
+        spec_ids.push(spec_id);
+    }
+    Ok(ResolvedDataFiles {
+        partition_values,
+        paths,
+        spec_ids,
+    })
+}
+
+/// 操作と、追加・削除したファイルの集計が一致することを検証する。
+///
+/// 削除したファイルを manifest に書けるのは delete と replace のときである。
+/// 追記だけのスナップショットは、削除を含めない。
+fn validate_operation_totals(
+    input: &SnapshotInput<'_>,
+    added: FileTotals,
+    deleted: FileTotals,
+) -> Result<(), String> {
+    match input.operation {
+        Operation::Delete => {
+            if deleted.files == 0 && input.delete_files.is_empty() {
+                return Err(String::from(
+                    "iceberg delete snapshot must remove or mark at least one file",
+                ));
+            }
+            if added.files > 0 {
+                return Err(String::from("iceberg delete snapshot must not add files"));
+            }
+        }
+        Operation::Append => {
+            if deleted.files > 0 {
+                return Err(String::from(
+                    "iceberg snapshot operation cannot delete files: only delete snapshots can",
+                ));
+            }
+        }
+        // コンパクションでも、出力へ引き継いだ削除ベクターを加えられる
+        Operation::Replace => {}
+    }
+    Ok(())
 }
 
 fn validate_input(input: &SnapshotInput<'_>) -> Result<(), String> {

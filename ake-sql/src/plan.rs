@@ -215,6 +215,178 @@ impl BoundExpr {
     }
 }
 
+/// 式のカラム位置を、指定した関数で写す。
+///
+/// サブクエリのプランは複製するだけで、中をたどらない。
+pub(crate) fn map_expr_columns<F: Fn(usize) -> usize>(expr: &BoundExpr, map: &F) -> BoundExpr {
+    match expr {
+        BoundExpr::Column { index, data_type } => BoundExpr::Column {
+            index: map(*index),
+            data_type: *data_type,
+        },
+        BoundExpr::OuterColumn {
+            level,
+            index,
+            data_type,
+        } => BoundExpr::OuterColumn {
+            level: *level,
+            index: *index,
+            data_type: *data_type,
+        },
+        BoundExpr::Literal { value } => BoundExpr::Literal {
+            value: value.clone(),
+        },
+        BoundExpr::Cast { expr, to, try_cast } => BoundExpr::Cast {
+            expr: Box::new(map_expr_columns(expr, map)),
+            to: *to,
+            try_cast: *try_cast,
+        },
+        BoundExpr::Binary {
+            op,
+            left,
+            right,
+            result,
+        } => BoundExpr::Binary {
+            op: *op,
+            left: Box::new(map_expr_columns(left, map)),
+            right: Box::new(map_expr_columns(right, map)),
+            result: *result,
+        },
+        BoundExpr::Unary { op, expr, result } => BoundExpr::Unary {
+            op: *op,
+            expr: Box::new(map_expr_columns(expr, map)),
+            result: *result,
+        },
+        BoundExpr::IsNull { expr, negated } => BoundExpr::IsNull {
+            expr: Box::new(map_expr_columns(expr, map)),
+            negated: *negated,
+        },
+        BoundExpr::InList {
+            expr,
+            list,
+            negated,
+        } => BoundExpr::InList {
+            expr: Box::new(map_expr_columns(expr, map)),
+            list: list
+                .iter()
+                .map(|item| map_expr_columns(item, map))
+                .collect(),
+            negated: *negated,
+        },
+        BoundExpr::Between {
+            expr,
+            low,
+            high,
+            negated,
+        } => BoundExpr::Between {
+            expr: Box::new(map_expr_columns(expr, map)),
+            low: Box::new(map_expr_columns(low, map)),
+            high: Box::new(map_expr_columns(high, map)),
+            negated: *negated,
+        },
+        BoundExpr::Aggregate {
+            index,
+            function,
+            arguments,
+            distinct,
+            filter,
+            data_type,
+        } => BoundExpr::Aggregate {
+            index: *index,
+            function: *function,
+            arguments: arguments
+                .iter()
+                .map(|argument| map_expr_columns(argument, map))
+                .collect(),
+            distinct: *distinct,
+            filter: filter
+                .as_ref()
+                .map(|filter| Box::new(map_expr_columns(filter, map))),
+            data_type: *data_type,
+        },
+        BoundExpr::Subquery {
+            plan,
+            data_type,
+            span,
+        } => BoundExpr::Subquery {
+            plan: plan.clone(),
+            data_type: *data_type,
+            span: *span,
+        },
+        BoundExpr::InSubquery {
+            expr,
+            plan,
+            negated,
+            span,
+        } => BoundExpr::InSubquery {
+            expr: Box::new(map_expr_columns(expr, map)),
+            plan: plan.clone(),
+            negated: *negated,
+            span: *span,
+        },
+        BoundExpr::Exists { plan, span } => BoundExpr::Exists {
+            plan: plan.clone(),
+            span: *span,
+        },
+        BoundExpr::Window { index, data_type } => BoundExpr::Window {
+            index: *index,
+            data_type: *data_type,
+        },
+        BoundExpr::Case {
+            branches,
+            else_expr,
+            data_type,
+        } => BoundExpr::Case {
+            branches: branches
+                .iter()
+                .map(|(condition, result)| {
+                    (
+                        map_expr_columns(condition, map),
+                        map_expr_columns(result, map),
+                    )
+                })
+                .collect(),
+            else_expr: else_expr
+                .as_ref()
+                .map(|else_expr| Box::new(map_expr_columns(else_expr, map))),
+            data_type: *data_type,
+        },
+        BoundExpr::Coalesce {
+            arguments,
+            data_type,
+        } => BoundExpr::Coalesce {
+            arguments: arguments
+                .iter()
+                .map(|argument| map_expr_columns(argument, map))
+                .collect(),
+            data_type: *data_type,
+        },
+        BoundExpr::Function {
+            function,
+            arguments,
+            data_type,
+        } => BoundExpr::Function {
+            function: *function,
+            arguments: arguments
+                .iter()
+                .map(|argument| map_expr_columns(argument, map))
+                .collect(),
+            data_type: *data_type,
+        },
+        BoundExpr::Like {
+            expr,
+            pattern,
+            negated,
+            case_insensitive,
+        } => BoundExpr::Like {
+            expr: Box::new(map_expr_columns(expr, map)),
+            pattern: Box::new(map_expr_columns(pattern, map)),
+            negated: *negated,
+            case_insensitive: *case_insensitive,
+        },
+    }
+}
+
 /// 集計の呼び出し。
 #[derive(Debug, Clone, PartialEq)]
 pub struct AggregateCall {

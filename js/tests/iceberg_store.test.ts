@@ -8,17 +8,17 @@ import {
 } from "../src/iceberg/catalog_schema.ts";
 import {
   capacityWindowKeyOf,
-  normalizeIcebergRetention,
-  oldestCapacityWindowOf,
-  tableMaxAgeMsOf,
-} from "../src/iceberg/retention.ts";
-import {
   expiredSegmentPathsOf,
   isRetiredCapacitySegment,
   isUnpublishedSegment,
+  normalizeIcebergRetention,
+  oldestCapacityWindowOf,
+  partitionRetiredCapacityWindows,
+  tableMaxAgeMsOf,
+} from "../src/iceberg/retention.ts";
+import {
   normalizeSnapshotRetention,
   normalizeUnsupportedOptions,
-  partitionRetiredCapacityWindows,
   validateDeletionVectors,
 } from "../src/iceberg/store.ts";
 import { PartitionSpecMismatchError, Store } from "../src/index.ts";

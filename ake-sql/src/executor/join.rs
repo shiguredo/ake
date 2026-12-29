@@ -1,6 +1,5 @@
 //! JOIN の実行。
 
-use alloc::boxed::Box;
 use alloc::format;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -11,7 +10,7 @@ use hashbrown::HashMap;
 use crate::batch::Batch;
 use crate::exec_error::{ExecError, ExecErrorKind};
 use crate::operator::BinaryOp;
-use crate::plan::{BoundExpr, JoinType, LogicalPlan};
+use crate::plan::{BoundExpr, JoinType, LogicalPlan, map_expr_columns};
 use crate::types::Type;
 use crate::value::Value;
 
@@ -393,12 +392,14 @@ pub(super) fn hash_join_condition(
         return None;
     };
     match (expr_side(left, left_len), expr_side(right, left_len)) {
-        (Some(JoinSide::Left), Some(JoinSide::Right)) => {
-            Some(((**left).clone(), shift_expr(right, left_len)))
-        }
-        (Some(JoinSide::Right), Some(JoinSide::Left)) => {
-            Some(((**right).clone(), shift_expr(left, left_len)))
-        }
+        (Some(JoinSide::Left), Some(JoinSide::Right)) => Some((
+            (**left).clone(),
+            map_expr_columns(right, &|index| index - left_len),
+        )),
+        (Some(JoinSide::Right), Some(JoinSide::Left)) => Some((
+            (**right).clone(),
+            map_expr_columns(left, &|index| index - left_len),
+        )),
         _ => None,
     }
 }
@@ -506,170 +507,6 @@ fn collect_expr_side(
             collect_expr_side(expr, left_len, seen_left, seen_right)
                 && collect_expr_side(pattern, left_len, seen_left, seen_right)
         }
-    }
-}
-
-/// 式のカラムの位置を、指定した分だけ後ろへずらす。
-fn shift_expr(expr: &BoundExpr, offset: usize) -> BoundExpr {
-    match expr {
-        BoundExpr::Column { index, data_type } => BoundExpr::Column {
-            index: index - offset,
-            data_type: *data_type,
-        },
-        BoundExpr::OuterColumn {
-            level,
-            index,
-            data_type,
-        } => BoundExpr::OuterColumn {
-            level: *level,
-            index: *index,
-            data_type: *data_type,
-        },
-        BoundExpr::Literal { value } => BoundExpr::Literal {
-            value: value.clone(),
-        },
-        BoundExpr::Cast { expr, to, try_cast } => BoundExpr::Cast {
-            expr: Box::new(shift_expr(expr, offset)),
-            to: *to,
-            try_cast: *try_cast,
-        },
-        BoundExpr::Binary {
-            op,
-            left,
-            right,
-            result,
-        } => BoundExpr::Binary {
-            op: *op,
-            left: Box::new(shift_expr(left, offset)),
-            right: Box::new(shift_expr(right, offset)),
-            result: *result,
-        },
-        BoundExpr::Unary { op, expr, result } => BoundExpr::Unary {
-            op: *op,
-            expr: Box::new(shift_expr(expr, offset)),
-            result: *result,
-        },
-        BoundExpr::IsNull { expr, negated } => BoundExpr::IsNull {
-            expr: Box::new(shift_expr(expr, offset)),
-            negated: *negated,
-        },
-        BoundExpr::InList {
-            expr,
-            list,
-            negated,
-        } => BoundExpr::InList {
-            expr: Box::new(shift_expr(expr, offset)),
-            list: list.iter().map(|item| shift_expr(item, offset)).collect(),
-            negated: *negated,
-        },
-        BoundExpr::Between {
-            expr,
-            low,
-            high,
-            negated,
-        } => BoundExpr::Between {
-            expr: Box::new(shift_expr(expr, offset)),
-            low: Box::new(shift_expr(low, offset)),
-            high: Box::new(shift_expr(high, offset)),
-            negated: *negated,
-        },
-        BoundExpr::Aggregate {
-            index,
-            function,
-            arguments,
-            distinct,
-            filter,
-            data_type,
-        } => BoundExpr::Aggregate {
-            index: *index,
-            function: *function,
-            arguments: arguments
-                .iter()
-                .map(|argument| shift_expr(argument, offset))
-                .collect(),
-            distinct: *distinct,
-            filter: filter
-                .as_ref()
-                .map(|filter| Box::new(shift_expr(filter, offset))),
-            data_type: *data_type,
-        },
-        BoundExpr::Subquery {
-            plan,
-            data_type,
-            span,
-        } => BoundExpr::Subquery {
-            plan: plan.clone(),
-            data_type: *data_type,
-            span: *span,
-        },
-        BoundExpr::InSubquery {
-            expr,
-            plan,
-            negated,
-            span,
-        } => BoundExpr::InSubquery {
-            expr: Box::new(shift_expr(expr, offset)),
-            plan: plan.clone(),
-            negated: *negated,
-            span: *span,
-        },
-        BoundExpr::Exists { plan, span } => BoundExpr::Exists {
-            plan: plan.clone(),
-            span: *span,
-        },
-        BoundExpr::Window { index, data_type } => BoundExpr::Window {
-            index: *index,
-            data_type: *data_type,
-        },
-        BoundExpr::Case {
-            branches,
-            else_expr,
-            data_type,
-        } => BoundExpr::Case {
-            branches: branches
-                .iter()
-                .map(|(condition, result)| {
-                    (shift_expr(condition, offset), shift_expr(result, offset))
-                })
-                .collect(),
-            else_expr: else_expr
-                .as_ref()
-                .map(|else_expr| Box::new(shift_expr(else_expr, offset))),
-            data_type: *data_type,
-        },
-        BoundExpr::Coalesce {
-            arguments,
-            data_type,
-        } => BoundExpr::Coalesce {
-            arguments: arguments
-                .iter()
-                .map(|argument| shift_expr(argument, offset))
-                .collect(),
-            data_type: *data_type,
-        },
-        BoundExpr::Function {
-            function,
-            arguments,
-            data_type,
-        } => BoundExpr::Function {
-            function: *function,
-            arguments: arguments
-                .iter()
-                .map(|argument| shift_expr(argument, offset))
-                .collect(),
-            data_type: *data_type,
-        },
-        BoundExpr::Like {
-            expr,
-            pattern,
-            negated,
-            case_insensitive,
-        } => BoundExpr::Like {
-            expr: Box::new(shift_expr(expr, offset)),
-            pattern: Box::new(shift_expr(pattern, offset)),
-            negated: *negated,
-            case_insensitive: *case_insensitive,
-        },
     }
 }
 

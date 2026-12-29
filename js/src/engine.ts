@@ -11,6 +11,7 @@ import type {
   PartitionSpec,
   TableFieldIds,
 } from "./schema.ts";
+import { SerialQueue } from "./serial_queue.ts";
 import type { StorageBackend } from "./storage/backend.ts";
 import { AkeEngine } from "./wasm.ts";
 import type {
@@ -118,7 +119,7 @@ export class EngineRunner {
   /** 同時に依頼された手動のコンパクションが共有する処理 */
   #compacting: Promise<CompactionResult> | undefined;
   /** 手動のコンパクションと書き換えの依頼を、1 つずつ実行する待ち行列 */
-  #compactionQueue: Promise<void> = Promise.resolve();
+  readonly #compactionQueue = new SerialQueue();
   /** テーブル名からエンジンのテーブル ID への対応 */
   readonly #tables = new Map<string, number>();
   /** 実行中の I/O の処理。実行していない間は undefined */
@@ -468,19 +469,8 @@ export class EngineRunner {
    * 来ると、その依頼の結果を自分の結果として受け取ることがある。書き換えの対象や
    * スキーマは依頼ごとに違うため、結果を共有せず、1 つずつ実行する。
    */
-  async #serializeCompaction<Result>(operation: () => Promise<Result>): Promise<Result> {
-    const previous = this.#compactionQueue;
-    const { promise: release, resolve } = Promise.withResolvers<void>();
-    this.#compactionQueue = (async () => {
-      await previous;
-      await release;
-    })();
-    await previous;
-    try {
-      return await operation();
-    } finally {
-      resolve();
-    }
+  #serializeCompaction<Result>(operation: () => Promise<Result>): Promise<Result> {
+    return this.#compactionQueue.run(operation);
   }
 
   /** 進行中のコンパクションの結末を待つ */

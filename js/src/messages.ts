@@ -3,6 +3,7 @@
 import { jsonColumnsOf, jsonShreddedKeysOf } from "./json.ts";
 import type { JsonColumnDefinition, JsonSchema } from "./json_types.ts";
 import type { RetentionOptions } from "./retention.ts";
+import { isSameFieldDefinitions } from "./schema.ts";
 import type {
   ColumnDefaults,
   FieldDefinition,
@@ -270,16 +271,7 @@ export function fieldsExtend(
   next: readonly FieldDefinition[],
 ): boolean {
   return (
-    next.length > current.length &&
-    current.every((field, index) => {
-      const other = next[index];
-      return (
-        other !== undefined &&
-        field.name === other.name &&
-        field.type === other.type &&
-        field.nullable === other.nullable
-      );
-    })
+    next.length > current.length && isSameFieldDefinitions(current, next.slice(0, current.length))
   );
 }
 

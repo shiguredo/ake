@@ -10,6 +10,7 @@
 
 import { normalizePartitionHistory } from "../partition.ts";
 import type { PartitionHistory, PartitionSpec } from "../partition.ts";
+import { requestResult, transactionDone } from "../storage/indexeddb.ts";
 import type { IcebergTableData } from "./export.ts";
 
 /** IndexedDB に保存するデータファイル 1 つ分の情報 */
@@ -447,53 +448,6 @@ interface StoredCatalogRecord extends CatalogRecord {
 /** カタログのレコードに、スナップショットの識別子を付ける */
 function toStoredRecord(record: CatalogRecord): StoredCatalogRecord {
   return { ...record, id: `${record.table}@${record.version}` };
-}
-
-/** IndexedDB のトランザクションの完了を待つ */
-function transactionDone(transaction: IDBTransaction): Promise<void> {
-  const { promise, resolve, reject } = Promise.withResolvers<void>();
-  transaction.addEventListener(
-    "complete",
-    () => {
-      resolve();
-    },
-    { once: true },
-  );
-  transaction.addEventListener(
-    "error",
-    () => {
-      reject(transaction.error ?? new Error("indexeddb transaction failed"));
-    },
-    { once: true },
-  );
-  transaction.addEventListener(
-    "abort",
-    () => {
-      reject(transaction.error ?? new Error("indexeddb transaction aborted"));
-    },
-    { once: true },
-  );
-  return promise;
-}
-
-/** IndexedDB のリクエストの結果を待つ */
-function requestResult<Value>(request: IDBRequest<Value>): Promise<Value> {
-  const { promise, resolve, reject } = Promise.withResolvers<Value>();
-  request.addEventListener(
-    "success",
-    () => {
-      resolve(request.result);
-    },
-    { once: true },
-  );
-  request.addEventListener(
-    "error",
-    () => {
-      reject(request.error ?? new Error("indexeddb request failed"));
-    },
-    { once: true },
-  );
-  return promise;
 }
 
 /**

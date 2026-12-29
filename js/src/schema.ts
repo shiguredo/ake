@@ -137,6 +137,22 @@ export function isValidFieldId(value: unknown): value is number {
   return typeof value === "number" && Number.isInteger(value) && value > 0 && value <= MAX_FIELD_ID;
 }
 
+/** 2 つのカラム定義の並びが、名前・型・NULL の許容まで同じかどうかを返す */
+export function isSameFieldDefinitions(
+  left: readonly FieldDefinition[],
+  right: readonly FieldDefinition[],
+): boolean {
+  return (
+    left.length === right.length &&
+    left.every(
+      (field, index) =>
+        field.name === right[index]?.name &&
+        field.type === right[index]?.type &&
+        field.nullable === right[index]?.nullable,
+    )
+  );
+}
+
 /**
  * 公開済みと未公開のスキーマで、両方にあるカラムの ID が一致するかを確かめる
  *

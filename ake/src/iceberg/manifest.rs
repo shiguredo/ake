@@ -520,10 +520,35 @@ fn write_statistics_maps(buffer: &mut AvroBuffer, statistics: Option<&ColumnStat
     );
 }
 
+/// union `[null, long]` の値を書く。
+///
+/// 値があれば long を、無ければ null を書く。
+fn write_optional_long(buffer: &mut AvroBuffer, value: Option<i64>) {
+    match value {
+        Some(value) => {
+            buffer.write_long(1);
+            buffer.write_long(value);
+        }
+        None => buffer.write_null(),
+    }
+}
+
+/// union `[null, string]` の値を書く。
+///
+/// 値があれば string を、無ければ null を書く。
+fn write_optional_string(buffer: &mut AvroBuffer, value: Option<&str>) {
+    match value {
+        Some(value) => {
+            buffer.write_long(1);
+            buffer.write_string(value);
+        }
+        None => buffer.write_null(),
+    }
+}
+
 /// manifest のエントリ 1 つを書く。
 ///
-/// `kind` はパーティションのフィールドの Iceberg のデータ型であり、`nullable` はその
-/// フィールドが NULL を取り得るかどうかである。
+/// パーティションの値は `partition` の型に合わせて書く。
 fn write_manifest_entry(
     file: &ManifestDataFile<'_>,
     partition: &PartitionLayout,
@@ -555,23 +580,23 @@ fn write_manifest_entry(
     // sequence number から継承するため null を書く。書き直したファイルは、データが
     // 元の古い sequence number に属するため明示する。根拠: Apache Iceberg Table Spec の
     // "Sequence Number Inheritance" 節
-    if file.status == FileStatus::Added && !file.explicit_first_row_id {
-        buffer.write_null();
+    let sequence_number = if file.status == FileStatus::Added && !file.explicit_first_row_id {
+        None
     } else {
-        buffer.write_long(1);
-        buffer.write_long(file.data_sequence_number);
-    }
+        Some(file.data_sequence_number)
+    };
+    write_optional_long(&mut buffer, sequence_number);
     // file_sequence_number: ファイルを追加したスナップショットの sequence number である。
     // 根拠: Apache Iceberg Table Spec の "Sequence Number Inheritance" 節。追加された
     // ファイルは manifest の sequence number から継承するため null を書き、以前からある
     // ファイルと削除されたファイルは、追加したときの値をそのまま書く。Ake はファイルを
     // 追加した時点の version を data と file の両方に使う
-    if file.status == FileStatus::Added {
-        buffer.write_null();
+    let file_sequence_number = if file.status == FileStatus::Added {
+        None
     } else {
-        buffer.write_long(1);
-        buffer.write_long(file.data_sequence_number);
-    }
+        Some(file.data_sequence_number)
+    };
+    write_optional_long(&mut buffer, file_sequence_number);
 
     buffer.write_int(file.content);
     buffer.write_string(file.path);
@@ -605,37 +630,13 @@ fn write_manifest_entry(
     let first_row_id = file
         .first_row_id
         .filter(|_| file.status != FileStatus::Added || file.explicit_first_row_id);
-    match first_row_id {
-        Some(first_row_id) => {
-            buffer.write_long(1);
-            buffer.write_long(first_row_id);
-        }
-        None => buffer.write_null(),
-    }
+    write_optional_long(&mut buffer, first_row_id);
     // 143: referenced_data_file
-    match file.referenced_data_file {
-        Some(referenced_data_file) => {
-            buffer.write_long(1);
-            buffer.write_string(referenced_data_file);
-        }
-        None => buffer.write_null(),
-    }
+    write_optional_string(&mut buffer, file.referenced_data_file);
     // 144: content_offset
-    match file.content_offset {
-        Some(content_offset) => {
-            buffer.write_long(1);
-            buffer.write_long(content_offset);
-        }
-        None => buffer.write_null(),
-    }
+    write_optional_long(&mut buffer, file.content_offset);
     // 145: content_size_in_bytes
-    match file.content_size_in_bytes {
-        Some(content_size_in_bytes) => {
-            buffer.write_long(1);
-            buffer.write_long(content_size_in_bytes);
-        }
-        None => buffer.write_null(),
-    }
+    write_optional_long(&mut buffer, file.content_size_in_bytes);
 
     Ok(buffer.into_vec())
 }
@@ -759,6 +760,77 @@ fn write_bound_bytes(buffer: &mut AvroBuffer, bytes: &[u8]) {
     buffer.write_bytes(bytes);
 }
 
+/// manifest list の 507: partitions に、パーティションの要約を書く。
+///
+/// partition spec のフィールドごとに、NULL のパーティションを含むかどうかと、NULL でない
+/// 値の範囲を要約する。void transform のフィールドは値が常に NULL であるため、
+/// contains_null を真にして境界を書かない。要約が 1 つも情報を持たない場合は null を書く。
+fn write_partition_summaries(buffer: &mut AvroBuffer, summaries: &[PartitionFieldSummary]) {
+    let has_summary = summaries.iter().any(|summary| {
+        summary.contains_null
+            || summary.bounds.is_some()
+            || summary
+                .bounds
+                .as_ref()
+                .is_some_and(|bounds| bounds.kind() == PartitionValueKind::Void)
+    });
+    if !has_summary {
+        buffer.write_null();
+        return;
+    }
+    buffer.write_long(1);
+    buffer.write_array_start(summaries.len());
+    for summary in summaries {
+        // void transform の値は常に NULL であるため、contains_null を真にする
+        let contains_null = summary.contains_null
+            || summary
+                .bounds
+                .as_ref()
+                .is_some_and(|bounds| bounds.kind() == PartitionValueKind::Void);
+        buffer.write_boolean(contains_null);
+        // 518: contains_nan。NaN を値の比較から外しているため書かない
+        buffer.write_null();
+        match summary.bounds.as_ref() {
+            Some(bounds) => match bounds.kind() {
+                PartitionValueKind::Int => {
+                    let minimum = i32::try_from(bounds.minimum_i64().unwrap_or(0))
+                        .unwrap_or(0)
+                        .to_le_bytes();
+                    let maximum = i32::try_from(bounds.maximum_i64().unwrap_or(0))
+                        .unwrap_or(0)
+                        .to_le_bytes();
+                    write_bound_bytes(buffer, &minimum);
+                    write_bound_bytes(buffer, &maximum);
+                }
+                PartitionValueKind::Long => {
+                    let minimum = bounds.minimum_i64().unwrap_or(0).to_le_bytes();
+                    let maximum = bounds.maximum_i64().unwrap_or(0).to_le_bytes();
+                    write_bound_bytes(buffer, &minimum);
+                    write_bound_bytes(buffer, &maximum);
+                }
+                PartitionValueKind::String => {
+                    // string の境界は UTF-8 のバイト列である
+                    let minimum = bounds.minimum_string().unwrap_or_default().as_bytes();
+                    let maximum = bounds.maximum_string().unwrap_or_default().as_bytes();
+                    write_bound_bytes(buffer, minimum);
+                    write_bound_bytes(buffer, maximum);
+                }
+                // void transform の境界は書かない
+                PartitionValueKind::Void => {
+                    buffer.write_null();
+                    buffer.write_null();
+                }
+            },
+            // NULL のパーティションしか無い場合は境界を書かない
+            None => {
+                buffer.write_null();
+                buffer.write_null();
+            }
+        }
+    }
+    buffer.write_array_end();
+}
+
 /// manifest list を組み立てる。
 pub(crate) fn write_manifest_list(input: &ManifestList<'_>, sync: &[u8; 16]) -> Vec<u8> {
     let records: Vec<Vec<u8>> = input
@@ -784,83 +856,10 @@ pub(crate) fn write_manifest_list(input: &ManifestList<'_>, sync: &[u8; 16]) -> 
             buffer.write_long(manifest.added_rows);
             buffer.write_long(manifest.existing_rows);
             buffer.write_long(manifest.deleted_rows);
-            // 507: partitions。partition spec のフィールドごとに、NULL のパーティションを
-            // 含むかどうかと、NULL でない値の範囲を要約する。void transform のフィールドは
-            // 値が常に NULL であるため、contains_null を真にして境界を書かない。要約が 1 つも
-            // 情報を持たない場合は null を書く
-            let has_summary = manifest.partition_summaries.iter().any(|summary| {
-                summary.contains_null
-                    || summary.bounds.is_some()
-                    || summary
-                        .bounds
-                        .as_ref()
-                        .is_some_and(|bounds| bounds.kind() == PartitionValueKind::Void)
-            });
-            if has_summary {
-                buffer.write_long(1);
-                buffer.write_array_start(manifest.partition_summaries.len());
-                for summary in &manifest.partition_summaries {
-                    // void transform の値は常に NULL であるため、contains_null を真にする
-                    let contains_null = summary.contains_null
-                        || summary
-                            .bounds
-                            .as_ref()
-                            .is_some_and(|bounds| bounds.kind() == PartitionValueKind::Void);
-                    buffer.write_boolean(contains_null);
-                    // 518: contains_nan。NaN を値の比較から外しているため書かない
-                    buffer.write_null();
-                    match summary.bounds.as_ref() {
-                        Some(bounds) => match bounds.kind() {
-                            PartitionValueKind::Int => {
-                                let minimum = i32::try_from(bounds.minimum_i64().unwrap_or(0))
-                                    .unwrap_or(0)
-                                    .to_le_bytes();
-                                let maximum = i32::try_from(bounds.maximum_i64().unwrap_or(0))
-                                    .unwrap_or(0)
-                                    .to_le_bytes();
-                                write_bound_bytes(&mut buffer, &minimum);
-                                write_bound_bytes(&mut buffer, &maximum);
-                            }
-                            PartitionValueKind::Long => {
-                                let minimum = bounds.minimum_i64().unwrap_or(0).to_le_bytes();
-                                let maximum = bounds.maximum_i64().unwrap_or(0).to_le_bytes();
-                                write_bound_bytes(&mut buffer, &minimum);
-                                write_bound_bytes(&mut buffer, &maximum);
-                            }
-                            PartitionValueKind::String => {
-                                // string の境界は UTF-8 のバイト列である
-                                let minimum =
-                                    bounds.minimum_string().unwrap_or_default().as_bytes();
-                                let maximum =
-                                    bounds.maximum_string().unwrap_or_default().as_bytes();
-                                write_bound_bytes(&mut buffer, minimum);
-                                write_bound_bytes(&mut buffer, maximum);
-                            }
-                            // void transform の境界は書かない
-                            PartitionValueKind::Void => {
-                                buffer.write_null();
-                                buffer.write_null();
-                            }
-                        },
-                        // NULL のパーティションしか無い場合は境界を書かない
-                        None => {
-                            buffer.write_null();
-                            buffer.write_null();
-                        }
-                    }
-                }
-                buffer.write_array_end();
-            } else {
-                buffer.write_null();
-            }
+            // 507: partitions
+            write_partition_summaries(&mut buffer, &manifest.partition_summaries);
             // 520: first_row_id
-            match manifest.first_row_id {
-                Some(first_row_id) => {
-                    buffer.write_long(1);
-                    buffer.write_long(first_row_id);
-                }
-                None => buffer.write_null(),
-            }
+            write_optional_long(&mut buffer, manifest.first_row_id);
             buffer.into_vec()
         })
         .collect();

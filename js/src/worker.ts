@@ -53,6 +53,7 @@ import {
 } from "./schema.ts";
 import type { ColumnDefaults, FieldDefinition, PartitionDefinition } from "./schema.ts";
 import { parseSealedSegmentPath } from "./segment_path.ts";
+import { SerialQueue } from "./serial_queue.ts";
 import { OpfsStorage } from "./storage/opfs.ts";
 import { messageOf, nameOf } from "./strings.ts";
 import type { EngineOptions, StartupExpiryCandidates } from "./wasm.ts";
@@ -133,7 +134,7 @@ interface OpenStore {
   /** 作成済みのテーブルの定義 (キーは名前、値は定義を文字列にしたもの) */
   readonly tables: Map<string, TableRegistration>;
   /** 手動のコンパクションと書き換えを 1 つずつ実行するための待ち行列 */
-  compactionQueue: Promise<void>;
+  compactionQueue: SerialQueue;
   /** ワーカーがこのストアを閉じたかどうか */
   closed: boolean;
 }
@@ -319,7 +320,7 @@ async function start(
     timer,
     clients,
     tables: new Map(),
-    compactionQueue: Promise.resolve(),
+    compactionQueue: new SerialQueue(),
     closed: false,
   };
 }
@@ -840,22 +841,11 @@ function alterPartition(current: OpenStore, request: AlterPartitionRequest): num
  * 別のタブからも依頼が来るため、ワーカーで直列化し、それぞれの依頼が自分の結果だけを
  * 受け取るようにする。
  */
-async function serializeCompaction<Result>(
+function serializeCompaction<Result>(
   current: OpenStore,
   operation: () => Promise<Result>,
 ): Promise<Result> {
-  const previous = current.compactionQueue;
-  const { promise: release, resolve } = Promise.withResolvers<void>();
-  current.compactionQueue = (async () => {
-    await previous;
-    await release;
-  })();
-  await previous;
-  try {
-    return await operation();
-  } finally {
-    resolve();
-  }
+  return current.compactionQueue.run(operation);
 }
 
 /**

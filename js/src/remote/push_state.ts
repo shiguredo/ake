@@ -11,6 +11,7 @@
 
 import { isTimeTransform, partitionTransformOf } from "../partition.ts";
 import { isValidFieldId, PARTITION_COLUMN_NAME } from "../schema.ts";
+import { requestResult, transactionDone } from "../storage/indexeddb.ts";
 import { isNonNegativeLong } from "./iceberg_rest_types.ts";
 import type {
   AddSnapshotUpdate,
@@ -116,53 +117,6 @@ export interface PushState {
 interface StoredPushState extends PushState {
   /** push 先を識別するキー */
   readonly id: string;
-}
-
-/** トランザクションの完了を待つ */
-function transactionDone(transaction: IDBTransaction): Promise<void> {
-  const { promise, resolve, reject } = Promise.withResolvers<void>();
-  transaction.addEventListener(
-    "complete",
-    () => {
-      resolve();
-    },
-    { once: true },
-  );
-  transaction.addEventListener(
-    "error",
-    () => {
-      reject(transaction.error ?? new Error("indexeddb transaction failed"));
-    },
-    { once: true },
-  );
-  transaction.addEventListener(
-    "abort",
-    () => {
-      reject(transaction.error ?? new Error("indexeddb transaction aborted"));
-    },
-    { once: true },
-  );
-  return promise;
-}
-
-/** リクエストの結果を待つ */
-function requestResult<Value>(request: IDBRequest<Value>): Promise<Value> {
-  const { promise, resolve, reject } = Promise.withResolvers<Value>();
-  request.addEventListener(
-    "success",
-    () => {
-      resolve(request.result);
-    },
-    { once: true },
-  );
-  request.addEventListener(
-    "error",
-    () => {
-      reject(request.error ?? new Error("indexeddb request failed"));
-    },
-    { once: true },
-  );
-  return promise;
 }
 
 /** 値がオブジェクトかどうかを返す */

@@ -30,7 +30,6 @@ import { jsonColumnsOf, jsonShreddedKeysOf } from "../json.ts";
 import type { JsonSchema, JsonTable } from "../json.ts";
 import { acquireReadLock, acquireWriteLock, catalogLockName } from "../lock.ts";
 import { fieldsExtend, jsonTableSchemaDefinitionOf, missingDefaultsOf } from "../messages.ts";
-import type { MaintenanceClock } from "../messages.ts";
 import {
   currentPartitionOf,
   isSamePartitionDefinition,
@@ -59,6 +58,7 @@ import {
   defaultsOf,
   fieldsOf,
   hasDefaultValue,
+  isSameFieldDefinitions,
   isValidFieldId,
   mergeDefaults,
   PARTITION_COLUMN_NAME,
@@ -74,6 +74,7 @@ import type {
   TableFieldIds,
 } from "../schema.ts";
 import { parseSealedSegmentPath } from "../segment_path.ts";
+import { SerialQueue } from "../serial_queue.ts";
 import { querySql } from "../sql/client.ts";
 import type { QueryOptions, QueryResult } from "../sql/types.ts";
 import {
@@ -81,13 +82,13 @@ import {
   isStorePartitionSpecMismatchError,
   isStoreSchemaMismatchError,
   isStoreTableKindMismatchError,
-  isTimePartitionSegment,
   openConfiguredStore,
   registerStoreInternalOperations,
   storeInternalOperations,
 } from "../store.ts";
 import type { DroppedRows, SegmentInfo, Snapshot, StorageFailure, StoreOptions } from "../store.ts";
 import type { CompactionResult, StartupExpiryCandidates } from "../wasm.ts";
+import { canMaintainRecord, selectCapacityWindow } from "./capacity.ts";
 import { IcebergCatalog, lastUpdatedMsOf, toIcebergCatalogRecord } from "./catalog.ts";
 import type {
   CatalogDeleteFile,
@@ -97,7 +98,6 @@ import type {
 } from "./catalog.ts";
 import {
   catalogFieldsOf,
-  currentSnapshotTotalFilesSizeOfMetadata,
   deletedFilesOf,
   ensureShreddingMatches,
   expectedPartitionSpecs,
@@ -148,22 +148,23 @@ import {
   capacityWindowKeyOf,
   ensureRetentionCovers,
   expiryCutoffOf,
+  expiredSegmentPathsOf,
   isTimeExpired,
+  isUnpublishedSegment,
   isWindowExpired,
   normalizeIcebergRetention,
-  oldestCapacityWindowOf,
   partitionPreviousSnapshots,
+  partitionRetiredCapacityWindows,
   partitionSnapshotsByData,
   partitionWindowOf,
   snapshotAtTime,
-  specPartitionEndOf,
   tableMaxAgeMsOf,
 } from "./retention.ts";
 import type {
-  CapacityWindow,
   NormalizedRetentionOptions,
   PartitionFile,
   PartitionWindowResolver,
+  RetiredCapacityWindowLookup,
   RetentionOptions,
   SnapshotHistory,
   TableRetentionOptions,
@@ -346,22 +347,6 @@ function isSameMetadataPartitionSpec(
         field.fieldId === right[index]?.fieldId &&
         field.name === right[index]?.name &&
         field.transform === right[index]?.transform,
-    )
-  );
-}
-
-/** 2 つのカラム定義の並びが、名前・型・NULL の許容まで同じかどうかを返す */
-function isSameFieldDefinitions(
-  left: readonly FieldDefinition[],
-  right: readonly FieldDefinition[],
-): boolean {
-  return (
-    left.length === right.length &&
-    left.every(
-      (field, index) =>
-        field.name === right[index]?.name &&
-        field.type === right[index]?.type &&
-        field.nullable === right[index]?.nullable,
     )
   );
 }
@@ -1047,141 +1032,6 @@ function dataPathsOf(record: CatalogRecord | undefined): Set<string> {
   return paths;
 }
 
-/**
- * 期限切れや容量による削除で、カタログの版を組み直せるかどうかを返す
- *
- * 行リネージを持たない古いカタログのテーブルは、保守用のスナップショットを組み立てられない。
- * 削除ベクターの来歴が欠けている場合も同じである。コンパクションと同じく対象から外し、
- * ほかのテーブルの保守を止めない。根拠: docs/iceberg/row_lineage.md の「既存カタログとの
- * 互換性」節。この方針は将来変更される可能性がある
- */
-function canMaintainRecord(record: CatalogRecord): boolean {
-  return (
-    record.dataFiles.every(
-      (file) =>
-        file.firstRowId !== undefined &&
-        file.addedSnapshotId !== undefined &&
-        file.dataSequenceNumber !== undefined,
-    ) &&
-    !(record.deleteFiles ?? []).some(
-      (file) => file.addedSnapshotId === undefined || file.dataSequenceNumber === undefined,
-    )
-  );
-}
-
-/** カタログのデータファイルのバイト数の合計を返す。要約が使えないときの予備である */
-function dataBytesOf(record: CatalogRecord): bigint {
-  let bytes = 0n;
-  for (const file of record.dataFiles) {
-    bytes += BigInt(file.sizeInBytes);
-  }
-  return bytes;
-}
-
-/** 時間で期限切れにするデータファイルのパスを集め、そのバイト数の合計を返す */
-function collectTimeExpiredFiles(
-  current: CatalogRecord,
-  deadline: bigint,
-  specOf: (specId: number) => readonly PartitionDefinition[] | undefined,
-  paths: Set<string>,
-  windowOf: PartitionWindowResolver = partitionWindowOf,
-): bigint {
-  let bytes = 0n;
-  for (const file of current.dataFiles) {
-    if (isTimeExpired(file, specOf, deadline, current.table, windowOf)) {
-      paths.add(file.relativePath);
-      bytes += BigInt(file.sizeInBytes);
-    }
-  }
-  return bytes;
-}
-
-/** 容量の判定で使う、Puffin ファイル 1 つ分の情報 */
-interface PuffinReferences {
-  readonly size: bigint;
-  readonly references: Set<string>;
-}
-
-/** 時間で落とすデータファイルの分だけを除いた、残る Puffin の合計バイト数を返す */
-function remainingPuffinBytesOf(
-  puffins: ReadonlyMap<string, PuffinReferences>,
-  timeExpiredPaths: ReadonlySet<string>,
-): bigint {
-  let bytes = 0n;
-  for (const puffin of puffins.values()) {
-    let remains = false;
-    for (const path of puffin.references) {
-      if (!timeExpiredPaths.has(path)) {
-        remains = true;
-        break;
-      }
-    }
-    if (remains) {
-      bytes += puffin.size;
-    }
-  }
-  return bytes;
-}
-
-/** 容量の候補にできるテーブルの、現行版のデータファイルを返す */
-function maintainableCapacityTables(
-  currents: ReadonlyMap<string, CatalogRecord | undefined>,
-): { table: string; files: readonly IcebergCatalogDataFile[] }[] {
-  const tables: { table: string; files: readonly IcebergCatalogDataFile[] }[] = [];
-  for (const [table, current] of currents) {
-    if (current !== undefined && canMaintainRecord(current)) {
-      tables.push({ table, files: current.dataFiles });
-    }
-  }
-  return tables;
-}
-
-/** Puffin ファイルのサイズと、削除ベクターが参照するデータファイルを記録する */
-function addPuffinReferences(
-  puffins: Map<string, PuffinReferences>,
-  file: CatalogDeleteFile,
-): void {
-  let puffin = puffins.get(file.puffinRelativePath);
-  if (puffin === undefined) {
-    puffin = { size: BigInt(file.puffinSizeInBytes), references: new Set() };
-    puffins.set(file.puffinRelativePath, puffin);
-  }
-  puffin.references.add(file.referencedDataFile);
-}
-
-/** 容量で落としたウィンドウを判定する集合または対応表 */
-type RetiredCapacityWindowLookup = ReadonlySet<string> | ReadonlyMap<string, RetiredCapacityWindow>;
-
-/**
- * 容量で落としたウィンドウを、完了済みのものと、時計が戻って再び追記できるものに分ける
- *
- * 起動済みのワーカーに別のタブが合流する場合、起動時刻ではなく経過時間を加えた時計で
- * 判定する。同じワーカーの時計は戻らないため、未確定のセグメントに必要な記録は残る。
- */
-export function partitionRetiredCapacityWindows(
-  windows: readonly RetiredCapacityWindow[],
-  histories: ReadonlyMap<string, PartitionHistory>,
-  clock: MaintenanceClock,
-): { readonly completed: RetiredCapacityWindow[]; readonly reopened: Set<string> } {
-  const now = BigInt(clock.wallMs) + BigInt(clock.elapsedMs);
-  const completed: RetiredCapacityWindow[] = [];
-  const reopened = new Set<string>();
-  for (const window of windows) {
-    const spec = histories.get(window.table)?.specs[window.specId];
-    const end = spec === undefined ? undefined : specPartitionEndOf(spec, BigInt(window.startMs));
-    // 記録を残せば新しい行を消し、解除すれば古い行を再公開するおそれがある。
-    if (end === undefined) {
-      throw new PartitionSpecMismatchError(window.table);
-    }
-    if (end <= now) {
-      completed.push(window);
-    } else {
-      reopened.add(capacityWindowKeyOf(window));
-    }
-  }
-  return { completed, reopened };
-}
-
 /** 未公開セグメントのスキーマ書き換えで使うパスと集合 */
 interface UnpublishedRewritePaths {
   readonly retained: ReadonlySet<string>;
@@ -1190,86 +1040,6 @@ interface UnpublishedRewritePaths {
   readonly output: Set<string>;
   readonly preRetired: Set<string>;
   readonly retired: ReadonlySet<string>;
-}
-
-/** 容量で落としたウィンドウに属するエンジンのセグメントかを返す */
-export function isRetiredCapacitySegment(
-  segment: SegmentInfo,
-  retiredCapacityWindows: RetiredCapacityWindowLookup,
-): boolean {
-  if (!isTimePartitionSegment(segment)) {
-    return false;
-  }
-  return retiredCapacityWindows.has(
-    capacityWindowKeyOf({
-      table: segment.table,
-      specId: segment.partitionSpecId,
-      startMs: segment.partitionStartMs,
-    }),
-  );
-}
-
-/** 通常の保守と再起動時の復旧で、確定済みの一覧から外すセグメントを選ぶ */
-export function expiredSegmentPathsOf(
-  segments: readonly SegmentInfo[],
-  histories: ReadonlyMap<string, PartitionHistory | undefined>,
-  deadlines: ReadonlyMap<string, bigint>,
-  capacityWindows: RetiredCapacityWindowLookup,
-  windowOf: PartitionWindowResolver = partitionWindowOf,
-): Set<string> {
-  const paths = new Set<string>();
-  for (const segment of segments) {
-    const deadline = isTimePartitionSegment(segment) ? deadlines.get(segment.table) : undefined;
-    const retired = capacityWindows.size > 0 && isRetiredCapacitySegment(segment, capacityWindows);
-    if (deadline !== undefined || retired) {
-      // 公開済みのファイルと同じ規則で、書き込み時の spec とパスの各フィールドを照合する。
-      const window = windowOf(
-        {
-          relativePath: segment.path,
-          partitionSpecId: segment.partitionSpecId,
-          partitionStartMs: segment.partitionStartMs,
-        },
-        (specId) => histories.get(segment.table)?.specs[specId],
-        segment.table,
-      );
-      // 対象のパスを確定できないまま容量削除の記録だけを解除すると、次の commit で
-      // 古い行を再公開しかねない。削除待ちへの登録と記録の解除をどちらも中止する。
-      if (retired && window === undefined) {
-        throw new PartitionSpecMismatchError(segment.table);
-      }
-      if (retired || isWindowExpired(window, deadline)) {
-        paths.add(segment.path);
-      }
-    }
-  }
-  return paths;
-}
-
-/**
- * 未公開のセグメントとして扱うかを返す
- *
- * カタログのどの版も参照せず、容量で落としたウィンドウと削除待ちのファイルに含まれず、
- * 現在の版のファイルと範囲が重ならないセグメントだけを対象にする。
- */
-export function isUnpublishedSegment(
-  segment: SegmentInfo,
-  options: {
-    readonly tables: ReadonlySet<string>;
-    readonly retainedPaths: ReadonlySet<string>;
-    readonly supersededPaths: ReadonlySet<string>;
-    readonly retiredCapacityWindows: RetiredCapacityWindowLookup;
-    readonly retiredFiles: ReadonlySet<string>;
-    readonly currentSegments?: readonly SegmentInfo[];
-  },
-): boolean {
-  return (
-    options.tables.has(segment.table) &&
-    !options.retainedPaths.has(segment.path) &&
-    !options.supersededPaths.has(segment.path) &&
-    !isRetiredCapacitySegment(segment, options.retiredCapacityWindows) &&
-    !options.retiredFiles.has(segment.path) &&
-    !(options.currentSegments ?? []).some((current) => rangesOverlap(current, segment))
-  );
 }
 
 /**
@@ -1476,7 +1246,7 @@ export class IcebergStore {
   /** 進行中の close の結果。二重に呼ばれた場合は同じ完了を待つ */
   #closing: Promise<void> | undefined;
   /** このタブ内で、カタログのロック取得を直列化する待ち行列 */
-  #catalogQueue: Promise<void> = Promise.resolve();
+  readonly #catalogQueue = new SerialQueue();
 
   /**
    * 自動コミットや自動コンパクションなどのバックグラウンド処理に失敗したときに呼ばれる関数
@@ -2042,12 +1812,7 @@ export class IcebergStore {
     // エンジンはタブ間で共有される。履歴の読み直しからエンジンの変更までを書き込みロックの
     // 下で行い、別のタブの変更が間に挟まらないようにする。照合の後でエンジンが変わると、
     // 孤立した spec を残す経路ができるためである
-    const release = await this.#withCatalogLockStep(() => {
-      if (hasOpenCatalogReadLock(this.#catalogLock)) {
-        throw new SnapshotOpenError("alter partition");
-      }
-      return acquireWriteLock(this.#catalogLock);
-    });
+    const release = await this.#acquireCatalogWriteLock("alter partition");
     try {
       // 別のタブが公開した spec 履歴と、カタログの現在のスキーマを、変更の前に読み直す。
       // 古い履歴のままエンジンへ渡すと spec ID がずれ、古いスキーマで検証すると、別のタブが
@@ -2158,20 +1923,23 @@ export class IcebergStore {
    * 読み取りと書き込みの要求が同じタブから交差すると、Web Locks の待ち行列で自分自身の
    * 共有ロックを待ち続けることがある。取得の手順だけを直列化して防ぐ。
    */
-  async #withCatalogLockStep<ResultType>(step: () => Promise<ResultType>): Promise<ResultType> {
-    const previous = this.#catalogQueue;
-    const { promise, resolve } = Promise.withResolvers<void>();
-    // 待ち行列の末尾を、前の処理と今の処理が終わったら解決する Promise につなぐ
-    this.#catalogQueue = (async () => {
-      await previous;
-      await promise;
-    })();
-    await previous;
-    try {
-      return await step();
-    } finally {
-      resolve();
-    }
+  #withCatalogLockStep<ResultType>(step: () => Promise<ResultType>): Promise<ResultType> {
+    return this.#catalogQueue.run(step);
+  }
+
+  /**
+   * カタログの書き込みロックを取得する
+   *
+   * スナップショットを開いたまま呼ぶと自分が保持している共有ロックを待ち続けるため、
+   * 待たずにエラーにする。エラーのメッセージには操作名を入れる。
+   */
+  #acquireCatalogWriteLock(operation: string): Promise<() => Promise<void>> {
+    return this.#withCatalogLockStep(() => {
+      if (hasOpenCatalogReadLock(this.#catalogLock)) {
+        throw new SnapshotOpenError(operation);
+      }
+      return acquireWriteLock(this.#catalogLock);
+    });
   }
 
   /** カタログに登録されているテーブルの名前を返す */
@@ -2857,12 +2625,7 @@ export class IcebergStore {
     // 省略時はカタログに書き込まない。スナップショットを開いたままでも利用できる
     let release: (() => Promise<void>) | undefined;
     if (retention !== undefined) {
-      release = await this.#withCatalogLockStep(() => {
-        if (hasOpenCatalogReadLock(this.#catalogLock)) {
-          throw new SnapshotOpenError("change table retention");
-        }
-        return acquireWriteLock(this.#catalogLock);
-      });
+      release = await this.#acquireCatalogWriteLock("change table retention");
     }
     try {
       const ages = await this.#catalog.loadTableRetention();
@@ -3362,78 +3125,6 @@ export class IcebergStore {
   }
 
   /**
-   * 容量の上限を超えていれば、落とす最も古い完了済みの時間ウィンドウを選ぶ
-   *
-   * 時間による期限切れで落とすファイルも同時に集める。上限以下ならファイルを走査しない。
-   */
-  #selectCapacityWindow(
-    currents: ReadonlyMap<string, CatalogRecord | undefined>,
-    deadlines: ReadonlyMap<string, bigint>,
-    specOf: (table: string, specId: number) => readonly PartitionDefinition[] | undefined,
-    maxBytes: number | undefined,
-    allowCapacity: boolean,
-    logicalWallMs: bigint,
-    windowOf: PartitionWindowResolver,
-    excludedTables: ReadonlySet<string>,
-  ): CapacityWindow<IcebergCatalogDataFile> | undefined {
-    if (maxBytes === undefined || !allowCapacity) {
-      return;
-    }
-    let dataBytes = 0n;
-    // Puffin は複数の削除ベクターを 1 ファイルに持つため、パスごとに 1 回だけ数える。
-    // 参照するデータファイルの集合も持ち、時間で落とす分だけで解放されるかを判定する
-    const puffins = new Map<string, PuffinReferences>();
-    for (const current of currents.values()) {
-      if (current !== undefined) {
-        // 現行版のデータファイルの合計は、スナップショットの summary から取る。古い記録や
-        // 読めない記録だけ、ファイルを 1 件ずつ集計する
-        dataBytes +=
-          currentSnapshotTotalFilesSizeOfMetadata(current.metadataBytes) ?? dataBytesOf(current);
-        for (const file of current.deleteFiles ?? []) {
-          addPuffinReferences(puffins, file);
-        }
-      }
-    }
-    // 上限を超えていない場合は、時間で落とす分を差し引く前の時点で既に上限以下である。
-    // データファイルを 1 件ずつ走査せずに、ここで容量の判定を終える
-    let grossPuffinBytes = 0n;
-    for (const puffin of puffins.values()) {
-      grossPuffinBytes += puffin.size;
-    }
-    if (dataBytes + grossPuffinBytes <= BigInt(maxBytes)) {
-      return;
-    }
-    // 時間で期限切れにするデータファイルを先に集める。容量の判定では、この分を差し引いた
-    // 総量と、この分を除いた候補を使う。行リネージを持たないテーブルは実際には落とせない
-    // ため、差し引く対象にしない
-    const timeExpiredPaths = new Set<string>();
-    let timeExpiredDataBytes = 0n;
-    for (const [table, current] of currents) {
-      const deadline = deadlines.get(table);
-      if (current !== undefined && deadline !== undefined && canMaintainRecord(current)) {
-        timeExpiredDataBytes += collectTimeExpiredFiles(
-          current,
-          deadline,
-          (specId) => specOf(table, specId),
-          timeExpiredPaths,
-          windowOf,
-        );
-      }
-    }
-    const remainingDataBytes = dataBytes - timeExpiredDataBytes;
-    const remainingPuffinBytes = remainingPuffinBytesOf(puffins, timeExpiredPaths);
-    if (remainingDataBytes + remainingPuffinBytes > BigInt(maxBytes)) {
-      // 行リネージを持たないテーブルは保守用のスナップショットを組み立てられないため、
-      // 容量の候補から外す。候補に残すと、落とせないウィンドウで古い順の選択が止まる
-      const tables = maintainableCapacityTables(currents).filter(
-        ({ table }) => !excludedTables.has(table),
-      );
-      return oldestCapacityWindowOf(tables, specOf, logicalWallMs, timeExpiredPaths, windowOf);
-    }
-    return undefined;
-  }
-
-  /**
    * 時間で期限切れになるセグメントと、容量で落とすセグメントのパスを集める
    *
    * カタログのファイルだけを消すと、次の commit で未公開のセグメントが再公開される。
@@ -3534,7 +3225,7 @@ export class IcebergStore {
     }
 
     // 容量の上限を超えていれば、最も古い完了済みの時間ウィンドウを 1 つだけ選ぶ
-    const capacityWindow = this.#selectCapacityWindow(
+    const capacityWindow = selectCapacityWindow(
       currents,
       deadlines,
       specOf,
@@ -3758,12 +3449,7 @@ export class IcebergStore {
 
   /** 自動コミットを無効にしている場合も、既存データの回収は進める */
   async #runRetention(): Promise<void> {
-    const release = await this.#withCatalogLockStep(() => {
-      if (hasOpenCatalogReadLock(this.#catalogLock)) {
-        throw new SnapshotOpenError("expire data");
-      }
-      return acquireWriteLock(this.#catalogLock);
-    });
+    const release = await this.#acquireCatalogWriteLock("expire data");
     try {
       // 期限切れの判定に使う spec の履歴を、公開の前に読み直す。別のタブが spec を
       // 公開していると、古い履歴ではパーティションの終了時刻を決められない
@@ -4010,12 +3696,7 @@ export class IcebergStore {
   async commit(): Promise<void> {
     // このストアの snapshot を開いたままだと、自分が保持している共有ロックを待ち続ける。
     // 呼び出し側が閉じられるよう、待たずにエラーにする。検査と取得は直列化する
-    const release = await this.#withCatalogLockStep(() => {
-      if (hasOpenCatalogReadLock(this.#catalogLock)) {
-        throw new SnapshotOpenError("commit");
-      }
-      return acquireWriteLock(this.#catalogLock);
-    });
+    const release = await this.#acquireCatalogWriteLock("commit");
     try {
       // 別のタブが公開した partition spec を、公開の前に取り込む。古い履歴のままだと、
       // 新しい spec のパスを説明できず、このタブの commit が永久に失敗する
@@ -4468,12 +4149,7 @@ export class IcebergStore {
   async #runCompaction(maintainBefore: boolean, minFileCount: number): Promise<CompactionResult> {
     // このストアの snapshot を開いたままだと、自分が保持している共有ロックを待ち続ける。
     // 検査と取得は直列化する
-    const release = await this.#withCatalogLockStep(() => {
-      if (hasOpenCatalogReadLock(this.#catalogLock)) {
-        throw new SnapshotOpenError("compact");
-      }
-      return acquireWriteLock(this.#catalogLock);
-    });
+    const release = await this.#acquireCatalogWriteLock("compact");
     try {
       // コンパクションはカタログのファイル一覧と spec の履歴を突き合わせて組み立てる。
       // 書き込みロックの下で、別のタブが公開した履歴を先に取り込む
@@ -4710,12 +4386,7 @@ export class IcebergStore {
     if (registered === undefined) {
       throw new Error(`table is not registered: table=${tableName}`);
     }
-    const release = await this.#withCatalogLockStep(() => {
-      if (hasOpenCatalogReadLock(this.#catalogLock)) {
-        throw new SnapshotOpenError("deleteWhere");
-      }
-      return acquireWriteLock(this.#catalogLock);
-    });
+    const release = await this.#acquireCatalogWriteLock("deleteWhere");
     try {
       // 別のタブが公開した spec とスキーマを、削除ベクターの組み立ての前に取り込む。
       // 古い履歴のまま組み立てると、古い spec のデータファイルを説明できずに失敗する
@@ -4931,18 +4602,7 @@ export class IcebergStore {
         // 出力が置き換えた元のセグメントを求める
         const replaced = before.segments.filter(
           (input) =>
-            currentPaths.has(input.path) &&
-            outputs.some(
-              (output) =>
-                output.table === input.table &&
-                // 書き換えの入出力は同じパーティションにある。別のパーティションの
-                // セグメントを置き換え済みと誤認しないよう、パーティションのディレクトリ名も
-                // 比べる。複数フィールドのパーティションでも一意な名前である
-                output.partitionStartMs === input.partitionStartMs &&
-                output.partitionName === input.partitionName &&
-                input.sequence >= output.sequence &&
-                input.lastSequence <= output.lastSequence,
-            ),
+            currentPaths.has(input.path) && outputs.some((output) => isInputOf(output, input)),
         );
         const replacedIds = new Set(replaced.map((segment) => segment.id));
         // 過去版と未公開のファイルは引き継がない。現在の版と今回の出力だけを公開する。

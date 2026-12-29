@@ -30,6 +30,7 @@ import {
   ensureRewritableDefaults,
   fieldsOf,
   hasDefaultValue,
+  isSameFieldDefinitions,
   transferablesOf,
   validateName,
   resolvedFieldsOf,
@@ -81,11 +82,6 @@ function encodeStringColumn(column: ColumnData & { readonly type: "string" }): E
  */
 function segmentPartitionKey(segment: WorkerSegmentInfo): string {
   return segment.partitionName;
-}
-
-/** セグメントが時間 transform のコンポーネントを持つパーティションに属するかを返す */
-export function isTimePartitionSegment(segment: SegmentInfo): boolean {
-  return segment.partitionIsTime;
 }
 
 /** worker へ送るカラムの、所有権ごと渡せるバッファを集める */
@@ -469,31 +465,6 @@ function migrationOf(key: string): string {
     return "the session option was removed";
   }
   return "use @shiguredo/ake/api";
-}
-
-/**
- * カラム定義の並びが同じかどうかを返す
- *
- * `tableDefinitionOf` はカラム定義と現在の partition spec をまとめた文字列を返すため、
- * 定義が変わった理由がスキーマの変更なのか partition spec の変更なのかは分からない。
- * `Table` を作り直す必要があるのはスキーマが変わった場合だけである。
- */
-function isSameFieldDefinitions(
-  left: readonly FieldDefinition[],
-  right: readonly FieldDefinition[],
-): boolean {
-  return (
-    left.length === right.length &&
-    left.every((field, index) => {
-      const other = right[index];
-      return (
-        other !== undefined &&
-        field.name === other.name &&
-        field.type === other.type &&
-        field.nullable === other.nullable
-      );
-    })
-  );
 }
 
 /** ワーカーの登録に成功したテーブルと、その定義 */

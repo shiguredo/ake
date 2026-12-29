@@ -9,7 +9,7 @@
 
 use core::cmp::Ordering;
 
-use crate::time::TimeError;
+use crate::time::{TimeError, civil_from_days, days_from_civil, is_leap_year};
 
 #[path = "../timezone/tzname.rs"]
 mod tzname;
@@ -896,47 +896,9 @@ fn parse_posix_rule(bytes: &[u8], index: usize) -> Result<(PosixRule, usize), Ti
     Ok((PosixRule { kind, time }, i))
 }
 
-/// 1970-01-01 からの日数を返す。
-///
-/// Howard Hinnant の `days_from_civil` と同じ式を使う。
-fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
-    let year = if month <= 2 { year - 1 } else { year };
-    let era = (if year >= 0 { year } else { year - 399 }) / 400;
-    let year_of_era = year - era * 400;
-    let month_of_year = month + if month > 2 { -3 } else { 9 };
-    let day_of_year = (153 * month_of_year + 2) / 5 + day - 1;
-    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
-    era * 146_097 + day_of_era - 719_468
-}
-
-/// 1970-01-01 からの日数を年月日に戻す。
-fn civil_from_days(days: i64) -> (i64, i64, i64) {
-    let shifted = days + 719_468;
-    let era = (if shifted >= 0 {
-        shifted
-    } else {
-        shifted - 146_096
-    }) / 146_097;
-    let day_of_era = shifted - era * 146_097;
-    let year_of_era =
-        (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
-    let year = year_of_era + era * 400;
-    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
-    let month_of_year = (5 * day_of_year + 2) / 153;
-    let day = day_of_year - (153 * month_of_year + 2) / 5 + 1;
-    let month = month_of_year + if month_of_year < 10 { 3 } else { -9 };
-    let year = if month <= 2 { year + 1 } else { year };
-    (year, month, day)
-}
-
 /// 1970-01-01 を 0 とする曜日を返す (0 が日曜)。
 fn weekday_from_days(days: i64) -> i64 {
     (days + 4).rem_euclid(7)
-}
-
-/// うるう年かどうかを返す。
-fn is_leap_year(year: i64) -> bool {
-    year % 4 == 0 && (year % 100 != 0 || year % 400 == 0)
 }
 
 /// 指定した年月の日数を返す。
