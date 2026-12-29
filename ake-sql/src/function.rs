@@ -7,7 +7,7 @@ use core::fmt;
 
 use crate::cast::TypeError;
 use crate::exec_error::{ExecError, ExecErrorKind};
-use crate::interval::{self, IntervalUnit};
+use crate::interval::{self, Interval, IntervalUnit};
 use crate::json_functions;
 use crate::regex_functions;
 use crate::time;
@@ -225,6 +225,39 @@ impl DateComponent {
         )
     }
 
+    /// TIME の成分として使える関数かどうかを返す。
+    ///
+    /// DuckDB は TIME に対して時刻の成分とタイムゾーンの成分だけを受け付け、
+    /// 日付の成分は束縛できない。
+    fn accepts_time(self) -> bool {
+        matches!(
+            self,
+            Self::Hour
+                | Self::Minute
+                | Self::Second
+                | Self::Millisecond
+                | Self::Microsecond
+                | Self::Nanosecond
+                | Self::Timezone
+                | Self::TimezoneHour
+                | Self::TimezoneMinute
+                | Self::Epoch
+                | Self::EpochUs
+                | Self::EpochNs
+        )
+    }
+
+    /// INTERVAL の成分として束縛できる関数かどうかを返す。
+    ///
+    /// 曜日名と月名、ユリウス日、有限判定は DuckDB が INTERVAL の引数を受け付けない。
+    /// 週や曜日など、束縛はできても実行時にエラーになる単位はここでは受け付ける。
+    fn accepts_interval(self) -> bool {
+        !matches!(
+            self,
+            Self::DayName | Self::MonthName | Self::Julian | Self::IsFinite
+        )
+    }
+
     /// 整数として取り出す成分に対応する `date_part` の単位を返す。
     fn part_spec(self) -> Option<time::DatePartSpec> {
         use time::DatePartSpec;
@@ -285,6 +318,119 @@ impl DateComponent {
                     .part_spec()
                     .expect("整数の成分は date_part の単位を持つ");
                 Ok(Value::Int64(spec.extract_integer(micros)))
+            }
+        }
+    }
+
+    /// DATE の値から関数の結果を作る。
+    fn evaluate_date(self, days: i32) -> Result<Value, ExecError> {
+        let days_i64 = i64::from(days);
+        match self {
+            Self::Nanosecond => Ok(Value::Int64(0)),
+            Self::Epoch => Ok(Value::Float64(
+                time::DatePartSpec::Epoch
+                    .extract_date(days)
+                    .expect("epoch is supported for DATE"),
+            )),
+            Self::Julian => Ok(Value::Float64(
+                time::DatePartSpec::Julian
+                    .extract_date(days)
+                    .expect("julian is supported for DATE"),
+            )),
+            Self::EpochUs => time::date_epoch_us(days)
+                .map(Value::Int64)
+                .map_err(time_error),
+            Self::EpochNs => time::date_epoch_ns(days)
+                .map(Value::Int64)
+                .map_err(time_error),
+            Self::YearWeek => Ok(Value::Int64(time::year_week_from_days(days_i64))),
+            Self::DayName => Ok(Value::Varchar(String::from(time::day_name_from_days(
+                days_i64,
+            )))),
+            Self::MonthName => Ok(Value::Varchar(String::from(time::month_name_from_days(
+                days_i64,
+            )))),
+            Self::IsFinite => Ok(Value::Boolean(true)),
+            Self::Hour | Self::Minute | Self::Second | Self::Millisecond | Self::Microsecond => {
+                Ok(Value::Int64(0))
+            }
+            Self::Timezone | Self::TimezoneHour | Self::TimezoneMinute => {
+                Err(unsupported_component(self, Type::Date))
+            }
+            _ => {
+                let spec = self
+                    .part_spec()
+                    .expect("integer component has a date_part spec");
+                let value = spec
+                    .extract_date_integer(days_i64)
+                    .expect("component supports DATE");
+                Ok(Value::Int64(value))
+            }
+        }
+    }
+
+    /// TIME の値から関数の結果を作る。
+    fn evaluate_time(self, time_micros: i64) -> Result<Value, ExecError> {
+        match self {
+            Self::Nanosecond => Ok(Value::Int64(time::nanosecond(time_micros))),
+            Self::Epoch => Ok(Value::Float64(
+                time::DatePartSpec::Epoch
+                    .extract_time(time_micros)
+                    .expect("epoch is supported for TIME"),
+            )),
+            Self::EpochUs => Ok(Value::Int64(time_micros)),
+            Self::EpochNs => time_micros
+                .checked_mul(1_000)
+                .map(Value::Int64)
+                .ok_or_else(|| {
+                    ExecError::new(
+                        ExecErrorKind::Overflow,
+                        "epoch_ns is out of range for BIGINT",
+                    )
+                }),
+            Self::Hour
+            | Self::Minute
+            | Self::Second
+            | Self::Millisecond
+            | Self::Microsecond
+            | Self::Timezone
+            | Self::TimezoneHour
+            | Self::TimezoneMinute => {
+                let spec = self
+                    .part_spec()
+                    .expect("time component has a date_part spec");
+                let value = spec
+                    .extract_time(time_micros)
+                    .expect("component supports TIME");
+                Ok(Value::Int64(value as i64))
+            }
+            _ => Err(unsupported_component(self, Type::Time)),
+        }
+    }
+
+    /// INTERVAL の値から関数の結果を作る。
+    fn evaluate_interval(self, interval: &Interval) -> Result<Value, ExecError> {
+        match self {
+            Self::Nanosecond => Ok(Value::Int64(time::interval_nanosecond(interval))),
+            Self::Epoch => Ok(Value::Float64(
+                time::DatePartSpec::Epoch
+                    .extract_interval(interval)
+                    .expect("epoch is supported for INTERVAL"),
+            )),
+            Self::EpochUs => time::interval_epoch_us(interval)
+                .map(Value::Int64)
+                .map_err(time_error),
+            Self::EpochNs => time::interval_epoch_ns(interval)
+                .map(Value::Int64)
+                .map_err(time_error),
+            _ => {
+                let Some(spec) = self.part_spec() else {
+                    return Err(unsupported_component(self, Type::Interval));
+                };
+                let Some(value) = spec.extract_interval(interval) else {
+                    return Err(unsupported_component(self, Type::Interval));
+                };
+                Ok(Value::Int64(value as i64))
             }
         }
     }
@@ -530,7 +676,11 @@ impl ScalarFunction {
                 // TIMESTAMP を返す。NULL は DuckDB と同じく TIMESTAMP を返す。
                 let argument = arguments[0];
                 match argument {
-                    Type::Timestamp | Type::Timestamptz => Ok(Type::Int64),
+                    Type::Timestamp
+                    | Type::Timestamptz
+                    | Type::Date
+                    | Type::Time
+                    | Type::Interval => Ok(Type::Int64),
                     Type::Int32 | Type::Int64 | Type::Null => Ok(Type::Timestamp),
                     _ => Err(TypeError::UnsupportedScalarArgument {
                         function: self.name(),
@@ -698,11 +848,14 @@ impl ScalarFunction {
                         ty: part,
                     });
                 }
-                // 2 つ目の引数は型付きの TIMESTAMP または TIMESTAMPTZ だけを受け付ける。
-                // 型なしの NULL は DuckDB と同じく束縛エラーにする。
+                // 2 つ目の引数は型付きの DATE、TIMESTAMP、TIMESTAMPTZ、INTERVAL を
+                // 受け付ける。DATE は TIMESTAMP へ変換して切り捨てるため結果型も
+                // TIMESTAMP になる。型なしの NULL は DuckDB と同じく束縛エラーにする。
                 let timestamp = arguments[1];
                 match timestamp {
                     Type::Timestamp | Type::Timestamptz => Ok(timestamp),
+                    Type::Date => Ok(Type::Timestamp),
+                    Type::Interval => Ok(Type::Interval),
                     _ => Err(TypeError::UnsupportedScalarArgument {
                         function: self.name(),
                         index: 1,
@@ -746,7 +899,7 @@ impl ScalarFunction {
                 }
                 let start = arguments[1];
                 let end = arguments[2];
-                // 片方が型なしの NULL でも、もう片方が TIMESTAMP なら DuckDB のように
+                // 片方が型なしの NULL でも、もう片方が日時型なら DuckDB のように
                 // 解決できる。両方が型なしの NULL の場合は、DuckDB でも型を決められない。
                 if matches!(start, Type::Null) && matches!(end, Type::Null) {
                     return Err(TypeError::UnsupportedScalarArgument {
@@ -755,12 +908,23 @@ impl ScalarFunction {
                         ty: start,
                     });
                 }
-                for (index, timestamp) in [(1, start), (2, end)] {
-                    if !matches!(timestamp, Type::Timestamp | Type::Timestamptz | Type::Null) {
+                // TIME は TIME どうしの組み合わせだけを受け付ける。DATE と
+                // TIMESTAMP と TIMESTAMPTZ は互いに混ぜられる。
+                let time_family = start == Type::Time || end == Type::Time;
+                for (index, value_type) in [(1, start), (2, end)] {
+                    let accepted = if time_family {
+                        matches!(value_type, Type::Time | Type::Null)
+                    } else {
+                        matches!(
+                            value_type,
+                            Type::Date | Type::Timestamp | Type::Timestamptz | Type::Null
+                        )
+                    };
+                    if !accepted {
                         return Err(TypeError::UnsupportedScalarArgument {
                             function: self.name(),
                             index,
-                            ty: timestamp,
+                            ty: value_type,
                         });
                     }
                 }
@@ -769,19 +933,27 @@ impl ScalarFunction {
             Self::Strftime => {
                 let first = arguments[0];
                 let second = arguments[1];
-                let first_is_timestamp = matches!(first, Type::Timestamp | Type::Timestamptz);
-                let second_is_timestamp = matches!(second, Type::Timestamp | Type::Timestamptz);
-                if (first_is_timestamp && matches!(second, Type::Varchar | Type::Null))
-                    || (second_is_timestamp && matches!(first, Type::Varchar | Type::Null))
+                let is_datetime =
+                    |ty: Type| matches!(ty, Type::Timestamp | Type::Timestamptz | Type::Date);
+                let first_is_datetime = is_datetime(first);
+                let second_is_datetime = is_datetime(second);
+                if (first_is_datetime && matches!(second, Type::Varchar | Type::Null))
+                    || (second_is_datetime && matches!(first, Type::Varchar | Type::Null))
                 {
                     Ok(Type::Varchar)
-                } else if first_is_timestamp {
+                } else if (first == Type::Null && second == Type::Varchar)
+                    || (first == Type::Varchar && second == Type::Null)
+                {
+                    // 型なし NULL は日時の側として解決できる。両方が型なし NULL の
+                    // 場合は下の分岐で束縛エラーになる。
+                    Ok(Type::Varchar)
+                } else if first_is_datetime {
                     Err(TypeError::UnsupportedScalarArgument {
                         function: self.name(),
                         index: 1,
                         ty: second,
                     })
-                } else if second_is_timestamp {
+                } else if second_is_datetime {
                     Err(TypeError::UnsupportedScalarArgument {
                         function: self.name(),
                         index: 0,
@@ -841,6 +1013,9 @@ impl ScalarFunction {
                 let argument = arguments[0];
                 let accepted = match argument {
                     Type::Timestamp | Type::Timestamptz => true,
+                    Type::Date => true,
+                    Type::Time => component.accepts_time(),
+                    Type::Interval => component.accepts_interval(),
                     Type::Null => component.accepts_untyped_null(),
                     _ => false,
                 };
@@ -1179,6 +1354,16 @@ impl ScalarFunction {
                     Value::Timestamp(micros) | Value::Timestamptz(micros) => {
                         Ok(Value::Int64(micros / 1_000))
                     }
+                    Value::Date(days) => i64::from(days)
+                        .checked_mul(86_400_000)
+                        .map(Value::Int64)
+                        .ok_or_else(|| {
+                            ExecError::new(ExecErrorKind::Overflow, "epoch_ms is out of range")
+                        }),
+                    Value::Time(time_micros) => Ok(Value::Int64(time_micros / 1_000)),
+                    Value::Interval(interval) => time::interval_epoch_ms(&interval)
+                        .map(Value::Int64)
+                        .map_err(time_error),
                     Value::Int32(millis) => {
                         let micros =
                             time::millis_to_micros(i64::from(millis)).map_err(time_error)?;
@@ -1295,20 +1480,9 @@ impl ScalarFunction {
             Self::DateTrunc => {
                 // ts が NULL なら part を検証する前に NULL を返す。DuckDB も
                 // date_trunc('bogus', CAST(NULL AS TIMESTAMP)) を NULL にする。
-                let (micros, with_time_zone) = match arguments[1] {
-                    Value::Null => return Ok(Value::Null),
-                    Value::Timestamp(micros) => (micros, false),
-                    Value::Timestamptz(micros) => (micros, true),
-                    ref other => {
-                        return Err(ExecError::new(
-                            ExecErrorKind::Type,
-                            format!(
-                                "date_trunc requires a timestamp: actual={}",
-                                other.data_type()
-                            ),
-                        ));
-                    }
-                };
+                if arguments[1].is_null() {
+                    return Ok(Value::Null);
+                }
                 let part = match arguments[0] {
                     Value::Null => return Ok(Value::Null),
                     Value::Varchar(ref text) => text.as_str(),
@@ -1328,12 +1502,31 @@ impl ScalarFunction {
                         format!("invalid date_trunc part: {part}"),
                     )
                 })?;
-                let truncated = part.truncate(micros).map_err(time_error)?;
-                // 結果の型は入力の日時と同じにする。
-                if with_time_zone {
-                    Ok(Value::Timestamptz(truncated))
-                } else {
-                    Ok(Value::Timestamp(truncated))
+                match &arguments[1] {
+                    Value::Timestamp(micros) => {
+                        let truncated = part.truncate(*micros).map_err(time_error)?;
+                        Ok(Value::Timestamp(truncated))
+                    }
+                    Value::Timestamptz(micros) => {
+                        let truncated = part.truncate(*micros).map_err(time_error)?;
+                        Ok(Value::Timestamptz(truncated))
+                    }
+                    Value::Date(days) => {
+                        // DuckDB は DATE を TIMESTAMP へ変換して切り捨てる。
+                        let micros = time::date_to_micros(*days).map_err(time_error)?;
+                        let truncated = part.truncate(micros).map_err(time_error)?;
+                        Ok(Value::Timestamp(truncated))
+                    }
+                    Value::Interval(interval) => {
+                        Ok(Value::Interval(part.truncate_interval(*interval)))
+                    }
+                    other => Err(ExecError::new(
+                        ExecErrorKind::Type,
+                        format!(
+                            "date_trunc requires a date, timestamp, or interval: actual={}",
+                            other.data_type()
+                        ),
+                    )),
                 }
             }
             Self::DatePart => {
@@ -1406,40 +1599,56 @@ impl ScalarFunction {
                         ));
                     }
                 };
-                let start = match arguments[1] {
-                    Value::Timestamp(micros) | Value::Timestamptz(micros) => micros,
-                    ref other => {
-                        return Err(ExecError::new(
-                            ExecErrorKind::Type,
-                            format!(
-                                "{function} requires timestamps: actual={}",
-                                other.data_type()
-                            ),
-                        ));
-                    }
-                };
-                let end = match arguments[2] {
-                    Value::Timestamp(micros) | Value::Timestamptz(micros) => micros,
-                    ref other => {
-                        return Err(ExecError::new(
-                            ExecErrorKind::Type,
-                            format!(
-                                "{function} requires timestamps: actual={}",
-                                other.data_type()
-                            ),
-                        ));
-                    }
-                };
                 let unit = time::DateDiffUnit::from_name(part).ok_or_else(|| {
                     ExecError::new(
                         ExecErrorKind::InvalidInput,
                         format!("invalid {function} specifier: {part}"),
                     )
                 })?;
-                let difference = if matches!(self, Self::DateSub) {
-                    unit.complete_difference(start, end)
-                } else {
-                    unit.boundary_difference(start, end)
+                let difference = match (&arguments[1], &arguments[2]) {
+                    (
+                        Value::Timestamp(start) | Value::Timestamptz(start),
+                        Value::Timestamp(end) | Value::Timestamptz(end),
+                    ) => {
+                        if matches!(self, Self::DateSub) {
+                            unit.complete_difference(*start, *end)
+                        } else {
+                            unit.boundary_difference(*start, *end)
+                        }
+                    }
+                    (Value::Date(start), Value::Date(end)) => {
+                        if matches!(self, Self::DateSub) {
+                            // DuckDB の date_sub(DATE) は TIMESTAMP へ変換してから数える。
+                            let start = time::date_to_micros(*start).map_err(time_error)?;
+                            let end = time::date_to_micros(*end).map_err(time_error)?;
+                            unit.complete_difference(start, end)
+                        } else {
+                            unit.boundary_difference_date(i64::from(*start), i64::from(*end))
+                        }
+                    }
+                    (Value::Time(start), Value::Time(end)) => {
+                        if !unit.supports_time() {
+                            return Err(ExecError::new(
+                                ExecErrorKind::InvalidInput,
+                                format!("{function} unit is not supported for TIME: part={part}"),
+                            ));
+                        }
+                        if matches!(self, Self::DateSub) {
+                            unit.complete_difference(*start, *end)
+                        } else {
+                            unit.boundary_difference(*start, *end)
+                        }
+                    }
+                    (start, end) => {
+                        return Err(ExecError::new(
+                            ExecErrorKind::Type,
+                            format!(
+                                "{function} requires dates, times, or timestamps: actual=({}, {})",
+                                start.data_type(),
+                                end.data_type()
+                            ),
+                        ));
+                    }
                 }
                 .map_err(time_error)?;
                 Ok(Value::Int64(difference))
@@ -1449,34 +1658,31 @@ impl ScalarFunction {
                 if arguments.iter().any(|value| matches!(value, Value::Null)) {
                     return Ok(Value::Null);
                 }
-                let (micros, is_timestamptz, format) = match (&arguments[0], &arguments[1]) {
-                    (Value::Timestamp(micros), Value::Varchar(format)) => {
-                        (*micros, false, format.as_str())
+                let formatted = match (&arguments[0], &arguments[1]) {
+                    (Value::Timestamp(micros), Value::Varchar(format))
+                    | (Value::Varchar(format), Value::Timestamp(micros)) => {
+                        time::format_strftime(*micros, false, format)
                     }
-                    (Value::Timestamptz(micros), Value::Varchar(format)) => {
-                        (*micros, true, format.as_str())
+                    (Value::Timestamptz(micros), Value::Varchar(format))
+                    | (Value::Varchar(format), Value::Timestamptz(micros)) => {
+                        time::format_strftime(*micros, true, format)
                     }
-                    (Value::Varchar(format), Value::Timestamp(micros)) => {
-                        (*micros, false, format.as_str())
-                    }
-                    (Value::Varchar(format), Value::Timestamptz(micros)) => {
-                        (*micros, true, format.as_str())
+                    (Value::Date(days), Value::Varchar(format))
+                    | (Value::Varchar(format), Value::Date(days)) => {
+                        time::format_strftime_date(*days, format)
                     }
                     _ => {
                         return Err(ExecError::new(
                             ExecErrorKind::Type,
                             format!(
-                                "strftime requires a timestamp and a format string: actual=({}, {})",
+                                "strftime requires a date, timestamp, or format string: actual=({}, {})",
                                 arguments[0].data_type(),
                                 arguments[1].data_type()
                             ),
                         ));
                     }
-                };
-                let formatted =
-                    time::format_strftime(micros, is_timestamptz, format).map_err(|error| {
-                        ExecError::new(ExecErrorKind::InvalidInput, error.to_string())
-                    })?;
+                }
+                .map_err(|error| ExecError::new(ExecErrorKind::InvalidInput, error.to_string()))?;
                 Ok(Value::Varchar(formatted))
             }
             Self::Strptime | Self::TryStrptime => {
@@ -1544,20 +1750,22 @@ impl ScalarFunction {
                 if component == DateComponent::Timezone && arguments.len() == 2 {
                     return evaluate_timezone(&arguments[0], &arguments[1]);
                 }
-                let micros = match arguments[0] {
-                    Value::Null => return Ok(Value::Null),
-                    Value::Timestamp(micros) | Value::Timestamptz(micros) => micros,
-                    ref other => {
-                        return Err(ExecError::new(
-                            ExecErrorKind::Type,
-                            format!(
-                                "date component requires a timestamp: actual={}",
-                                other.data_type()
-                            ),
-                        ));
+                match arguments[0] {
+                    Value::Null => Ok(Value::Null),
+                    Value::Timestamp(micros) | Value::Timestamptz(micros) => {
+                        component.evaluate(micros)
                     }
-                };
-                component.evaluate(micros)
+                    Value::Date(days) => component.evaluate_date(days),
+                    Value::Time(time_micros) => component.evaluate_time(time_micros),
+                    Value::Interval(interval) => component.evaluate_interval(&interval),
+                    ref other => Err(ExecError::new(
+                        ExecErrorKind::Type,
+                        format!(
+                            "date component requires a date, time, interval, or timestamp: actual={}",
+                            other.data_type()
+                        ),
+                    )),
+                }
             }
             Self::IntervalNumber(unit) => {
                 if matches!(arguments[0], Value::Null) {
@@ -1821,6 +2029,17 @@ fn time_error(error: time::TimeError) -> ExecError {
         time::TimeError::OutOfRange => ExecErrorKind::Overflow,
     };
     ExecError::new(kind, error.to_string())
+}
+
+/// 日時の成分関数が、その値の型では扱えない単位のときのエラーを作る。
+fn unsupported_component(component: DateComponent, data_type: Type) -> ExecError {
+    ExecError::new(
+        ExecErrorKind::InvalidInput,
+        format!(
+            "date component is not supported for this value: function={}, type={data_type}",
+            component.name()
+        ),
+    )
 }
 
 /// 文字列の引数を取り出す。

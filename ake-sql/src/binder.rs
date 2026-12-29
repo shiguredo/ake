@@ -2185,6 +2185,29 @@ impl<'a> Binder<'a> {
                         bound.insert(1, cast_to(time_arg, data_type, *span)?);
                     }
                 }
+                // date_diff と date_sub は DATE と TIMESTAMP 系を混ぜられる。
+                // 混ぜた場合は TIMESTAMP 系の共通型へ変換してから実行する。
+                if matches!(
+                    *function,
+                    ScalarFunction::DateDiff | ScalarFunction::DateSub
+                ) && bound.len() == 3
+                {
+                    let target = match (bound[1].data_type(), bound[2].data_type()) {
+                        (Type::Date, Type::Timestamp) | (Type::Timestamp, Type::Date) => {
+                            Some(Type::Timestamp)
+                        }
+                        (Type::Date, Type::Timestamptz) | (Type::Timestamptz, Type::Date) => {
+                            Some(Type::Timestamptz)
+                        }
+                        _ => None,
+                    };
+                    if let Some(target) = target {
+                        let start = bound.remove(1);
+                        let end = bound.remove(1);
+                        bound.insert(1, cast_to(start, target, *span)?);
+                        bound.insert(2, cast_to(end, target, *span)?);
+                    }
+                }
                 // strptime は書式の内容で戻り値型が TIMESTAMP と TIMESTAMPTZ に分かれる。
                 // DuckDB は書式が定数式であることを要求するが、Ake は文字列リテラルと
                 // NULL だけを受け付け、書式の内容を束縛時に確認する。
@@ -3299,10 +3322,15 @@ fn validate_scalar_function_arguments(
             if arguments.len() != 2 {
                 return Ok(());
             }
+            let is_datetime =
+                |ty: Type| matches!(ty, Type::Timestamp | Type::Timestamptz | Type::Date);
             // 日時がどちらの引数かによって、書式の位置が決まる。
             let format_index = match (arguments[0].data_type(), arguments[1].data_type()) {
-                (Type::Timestamp | Type::Timestamptz, _) => 1,
-                (_, Type::Timestamp | Type::Timestamptz) => 0,
+                (first, _) if is_datetime(first) => 1,
+                (_, second) if is_datetime(second) => 0,
+                // 型なし NULL は日時の側として解決できる。
+                (Type::Null, Type::Varchar) => 1,
+                (Type::Varchar, Type::Null) => 0,
                 _ => return Ok(()),
             };
             if !expr_is_constant(&arguments[format_index]) {
