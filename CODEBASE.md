@@ -78,7 +78,8 @@
 - Fuzzing には、nightly と cargo-fuzz が必要である
 
 ```bash
-# Rust のテスト (単体テストと Property-Based Testing)
+# Rust のテスト (単体テスト、Property-Based Testing、DuckDB 2.0.1 との差分テスト)
+# DuckDB CLI が無い環境では差分テストをスキップする。CI では必須にする
 cargo test --workspace
 
 # Fuzzing
@@ -104,3 +105,6 @@ vp run build
   - `ake` と `@shiguredo/ake` のバージョンを同じ値に上げ、コミット、タグ付け、プッシュを行う
   - タグの push で、GitHub Actions が crates.io へ公開し、npm の承認待ちにする
   - npm は、npmjs.com の Staged Packages で承認すると公開される
+- `ake-sql` の DuckDB 差分テストは、DuckDB CLI 2.0.1 をオラクルにする
+  - DuckDB CLI が無い環境や、バージョンが 2.0.1 でない環境では差分テストをスキップする
+  - CI では `AKE_REQUIRE_DUCKDB=1` を設定して、DuckDB CLI が無い場合を失敗にする
