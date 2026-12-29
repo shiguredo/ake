@@ -281,15 +281,17 @@ test("複合キーは型付きのコンポーネントを `.` で結合したパ
 });
 
 test("複合キーのパスは、コンポーネントの数と型を厳密に検証して復元できる", () => {
-  // 正しい複合キーのパスは、時間 transform の開始時刻としても値 transform としても
-  // 読み取らない。リテンションの判定に使う開始時刻は複合キーには無い
+  // spec を参照するまで、どのフィールドが取り込み用かは決められない。
+  // 単一キーの開始時刻に変換せず、型と順序を保ったまま返す。
   assert.deepEqual(parseSealedSegmentPath("tables/events/p/t0.s_YWJj/000000.parquet"), {
     table: "events",
+    components: [{ partitionStartMs: 0n }, { partitionStringIdentity: "abc" }],
   });
   assert.deepEqual(
     parseSealedSegmentPath("tables/events/p/i64_0000000000000001.null/000000-000002.parquet"),
     {
       table: "events",
+      components: [{ partitionIdentity: 1n }, { partitionNull: true }],
     },
   );
   for (const invalid of [
@@ -305,6 +307,14 @@ test("複合キーのパスは、コンポーネントの数と型を厳密に�
     "tables/events/p/t0.unknown/000000.parquet",
     // bucket の値は先頭に 0 を付けない
     "tables/events/p/t0.bucket_01/000000.parquet",
+    // 複合キーでも単一キーと同じ値域と、Base64URL の正準な表現だけを受け付ける。
+    "tables/events/p/t0.bucket_4294967296/000000.parquet",
+    "tables/events/p/t18446744073709551616.null/000000.parquet",
+    // パディングを残した非正準な Base64URL は受け付けない
+    "tables/events/p/t0.s_A/000000.parquet",
+    "tables/events/p/t0.s_QR/000000.parquet",
+    // 不正な UTF-8 を含む Base64URL は受け付けない
+    "tables/events/p/t0.s__w/000000.parquet",
   ]) {
     assert.isUndefined(parseSealedSegmentPath(invalid), `不正なパスを受け入れた: ${invalid}`);
   }

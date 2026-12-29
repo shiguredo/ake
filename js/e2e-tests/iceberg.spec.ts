@@ -935,6 +935,198 @@ test("Iceberg の JSON と削除ベクターを検証する", async ({ page }) =
   assert.equal(precedence.details["count"], 2);
 });
 
+test("初回の commit までに保持期限を過ぎた取り込みウィンドウは公開しない", async ({ page }) => {
+  const results = await runScenarios(page, ["expiry_before_first_commit"], false);
+  const result = scenarioOf(results, "expiry_before_first_commit");
+  assertSucceeded(result);
+  // 10 時台の行はすでに期限切れであり、最初の公開版から 12 時台の行だけが見える。
+  assert.deepEqual(result.details, {
+    rows: [{ id: 2 }],
+    fileCount: 1,
+    windows: [12 * 3_600_000],
+    version: 1,
+    droppedRows: 0,
+  });
+});
+
+test("初回の公開時に全件が期限切れでも、空のテーブルを公開する", async ({ page }) => {
+  const results = await runScenarios(page, ["expiry_before_first_commit_all"], false);
+  const result = scenarioOf(results, "expiry_before_first_commit_all");
+  assertSucceeded(result);
+  assert.deepEqual(result.details, {
+    tables: ["events"],
+    rows: [],
+    fileCount: 0,
+    version: 1,
+    droppedRows: 0,
+  });
+});
+
+test("配置履歴を証明できないテーブルは、確認するまで自動回収しない", async ({ page }) => {
+  const results = await runScenarios(page, ["unverified_partition_history"], false);
+  const result = scenarioOf(results, "unverified_partition_history");
+  assertSucceeded(result);
+  const ten = 10 * 3_600_000;
+  assert.deepEqual(result.details, {
+    before: { rows: [{ id: 1 }], fileCount: 1, windows: [ten] },
+    whileUnverified: { rows: [{ id: 1 }], fileCount: 1, windows: [ten] },
+    afterConfirm: { rows: [], fileCount: 0, windows: [] },
+    startupSegments: 0,
+  });
+});
+
+test("初回の公開前でも、保存した spec 履歴と異なる再登録を拒否する", async ({ page }) => {
+  const results = await runScenarios(page, ["partition_history_mismatch"], false);
+  const result = scenarioOf(results, "partition_history_mismatch");
+  assertSucceeded(result);
+  assert.deepEqual(result.details, { errorName: "PartitionSpecMismatchError" });
+});
+
+test("暗号化コピーでも、未検証の配置履歴の記録を引き継ぐ", async ({ page }) => {
+  const results = await runScenarios(page, ["copy_unverified_history"], false);
+  const result = scenarioOf(results, "copy_unverified_history");
+  assertSucceeded(result);
+  assert.deepEqual(result.details, { unverified: ["events"] });
+});
+
+test("容量削除後に時計が戻って再起動しても、同じ時間帯の別の地域への追記を公開できる", async ({
+  page,
+}) => {
+  const names = ["capacity_restart_clock_rollback", "capacity_restart_clock_rollback_delayed"];
+  const results = await runScenarios(page, names, false);
+  const ten = 10 * 3_600_000;
+  for (const name of names) {
+    const result = scenarioOf(results, name);
+    assertSucceeded(result);
+    // 再起動後の初回 commit が 10:30 でも 11:30 でも、新しい行の取り込みは 10 時台である。
+    // 11 時台のエンジンを使い続けて別の時間帯に書き込むと、退役記録との衝突を検証できない。
+    assert.deepEqual(
+      result.details,
+      {
+        beforeCompact: { rows: [{ id: 1, region: "east" }], fileCount: 1, windows: [ten] },
+        afterCompact: { rows: [], fileCount: 0, windows: [] },
+        retiredAfterCompact: [{ table: "events", specId: 0, startMs: ten }],
+        retiredAfterReopen: [],
+        afterRestart: { rows: [{ id: 2, region: "west" }], fileCount: 1, windows: [ten] },
+        afterRestartCompact:
+          name === "capacity_restart_clock_rollback"
+            ? { rows: [{ id: 2, region: "west" }], fileCount: 1, windows: [ten] }
+            : { rows: [], fileCount: 0, windows: [] },
+        droppedRows: 0,
+      },
+      name,
+    );
+  }
+});
+
+test("発生日や地域が異なる行も、削除とコンパクションの後は取り込んだ時間帯ごとに期限切れになる", async ({
+  page,
+}) => {
+  const results = await runScenarios(page, ["late_event_retention"], false);
+  const result = scenarioOf(results, "late_event_retention");
+  assertSucceeded(result);
+  const { details } = result;
+  assert.equal(details["deleted"], 1);
+  assert.deepEqual(details["compacted"], { compacted: 1, replaced: 2 });
+
+  // 発生時刻 (マイクロ秒) と UTC の発生日 (エポック日数) を bigint のまま比較する。
+  // read() は NULL でもキーを持ち、その値は undefined になる。
+  const rows = [
+    { id: 1, event_at: 1n, event_day: 0n, region: "east" },
+    { id: 2, event_at: 2n, event_day: 0n, region: "east" },
+    { id: 3, event_at: 1n, event_day: 0n, region: "west" },
+    { id: 4, event_at: 86_400_000_000n, event_day: 1n, region: "east" },
+    { id: 5, event_at: 172_800_000_000n, event_day: 2n, region: "east" },
+    { id: 6, event_at: undefined, event_day: undefined, region: "east" },
+    { id: 7, event_at: 3n, event_day: 0n, region: "east" },
+    { id: 8, event_at: 1n, event_day: 0n, region: "east" },
+  ];
+  const retained = rows.filter(({ id }) => id !== 2);
+  for (const [name, fileCount, expected] of [
+    ["beforeDelete", 7, rows],
+    ["afterDelete", 7, retained],
+    ["afterCompact", 6, retained],
+    ["beforeExpiry", 6, retained],
+    ["firstExpired", 1, rows.slice(-1)],
+    ["allExpired", 0, []],
+  ] as const) {
+    const stage = details[name];
+    assert.ok(isRecord(stage), name);
+    assert.equal(stage["fileCount"], fileCount, name);
+    // 削除、統合、期限切れでは新しい行 ID を消費せず、空になっても next-row-id は 8 のまま。
+    assert.equal(stage["nextRowId"], 8, name);
+    assert.deepEqual(stage["read"], expected, `${name}: 読み取り`);
+    // 0 行になっても SQL が返すカラム名、順序、型は変わらない。
+    assert.deepEqual(
+      stage["sqlColumns"],
+      [
+        ["id", "int32"],
+        ["event_at", "timestamptz"],
+        ["event_day", "int64"],
+        ["region", "string"],
+      ],
+      `${name}: SQL のカラム`,
+    );
+    // SQL の有効フラグが 0 の値と、DuckDB が返す null を照合する。
+    // oxlint-disable-next-line unicorn/no-null -- NULL が undefined でなく null であることを確かめる
+    const sqlNull = null;
+    const sqlRows = [];
+    const duckRows = [];
+    for (const row of expected) {
+      const sqlRow = {
+        ...row,
+        event_at: row.event_at ?? sqlNull,
+        event_day: row.event_day ?? sqlNull,
+      };
+      sqlRows.push(sqlRow);
+      duckRows.push({ ...sqlRow, event_type: "TIMESTAMP WITH TIME ZONE" });
+    }
+    assert.deepEqual(stage["sql"], sqlRows, `${name}: SQL`);
+    assert.deepEqual(stage["duck"], duckRows, `${name}: DuckDB`);
+  }
+  // 取り込みウィンドウ、発生日、地域が一致した 2 ファイルだけがまとまる。
+  // 削除した id 2 の物理位置は 0 から 1 に変わるが、上の読み取りではどちらも現れない。
+  const { beforeDelete, afterDelete, afterCompact } = details;
+  assert.ok(isRecord(beforeDelete));
+  assert.ok(isRecord(afterDelete));
+  assert.ok(isRecord(afterCompact));
+  const hourMs = 3_600_000;
+  const ten = (24 + 10) * hourMs;
+  const otherFiles = [
+    { start: ten, dataSequenceNumber: 1, ids: [3] },
+    { start: ten, dataSequenceNumber: 1, ids: [4] },
+    { start: ten, dataSequenceNumber: 1, ids: [5] },
+    { start: ten, dataSequenceNumber: 1, ids: [6] },
+    { start: ten + hourMs, dataSequenceNumber: 3, ids: [8] },
+  ];
+  assert.deepEqual(afterDelete["files"], [
+    { start: ten, dataSequenceNumber: 1, ids: [1] },
+    { start: ten, dataSequenceNumber: 2, ids: [2, 7] },
+    ...otherFiles,
+  ]);
+  assert.deepEqual(afterCompact["files"], [
+    { start: ten, dataSequenceNumber: 5, ids: [1, 2, 7] },
+    ...otherFiles,
+  ]);
+  // 統合でファイルの連番は変わるが、削除された行も含めて各行の ID と最終更新連番は変わらない。
+  const lineage = recordsOf(afterDelete["lineage"]);
+  assert.deepEqual(
+    lineage.map((row) => row["id"]),
+    [1, 2, 3, 4, 5, 6, 7, 8],
+  );
+  assert.deepEqual(
+    lineage.map((row) => row["sequence"]),
+    [1n, 2n, 1n, 1n, 1n, 1n, 2n, 3n],
+  );
+  assert.deepEqual(
+    new Set(lineage.map((row) => row["rowId"])),
+    new Set([0n, 1n, 2n, 3n, 4n, 5n, 6n, 7n]),
+  );
+  // 削除そのものが、残る行の行 ID と最終更新連番を変えていないことを確認する。
+  assert.deepEqual(recordsOf(beforeDelete["lineage"]), lineage);
+  assert.deepEqual(afterCompact["lineage"], lineage);
+});
+
 test("Iceberg のパーティションと変換を検証する", async ({ page }) => {
   const results = await runScenarios(
     page,

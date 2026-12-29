@@ -8,6 +8,8 @@
 // テーブルごとに現在のスナップショットを tables に、バージョンごとのスナップショットを
 // snapshots に保存する。削除が確定したファイルは、OPFS の削除が済むまで retired-files に残す。
 
+import { normalizePartitionHistory } from "../partition.ts";
+import type { PartitionHistory, PartitionSpec } from "../partition.ts";
 import type { IcebergTableData } from "./export.ts";
 
 /** IndexedDB に保存するデータファイル 1 つ分の情報 */
@@ -222,8 +224,9 @@ export interface CatalogRecord {
  *
  * タブ間と再起動をまたいで共有するため、カタログの configuration に保存する。
  * 容量で落としたときに publishMaintenance と同じトランザクションで記録し、commit の
- * 2 回目の期限判定でセグメントを削除待ちにした後に消す。更新に失敗した場合は記録が
- * 残るため、次の保守で再試行する。
+ * 2 回目の期限判定でセグメントを削除待ちにした後に消す。再起動で時計が戻り、再び追記
+ * できる場合は、起動時に復旧したファイルの削除待ちに置き換える。どちらも更新に失敗した
+ * 場合は記録が残るため、再試行できる。
  */
 export interface RetiredCapacityWindow {
   /** ウィンドウが属するテーブル */
@@ -232,6 +235,59 @@ export interface RetiredCapacityWindow {
   readonly specId: number;
   /** 時間 transform のウィンドウの開始時刻 (エポックミリ秒) */
   readonly startMs: number;
+}
+
+/** 保存した partition spec の履歴を検証して返す。壊れている場合は undefined を返す */
+export function storedPartitionHistoryOf(value: unknown): PartitionHistory | undefined {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    return undefined;
+  }
+  const specs: unknown = Reflect.get(value, "specs");
+  const currentSpecId: unknown = Reflect.get(value, "currentSpecId");
+  if (!Array.isArray(specs) || typeof currentSpecId !== "number") {
+    return undefined;
+  }
+  try {
+    const history = normalizePartitionHistory(specs as readonly PartitionSpec[], currentSpecId);
+    for (const spec of history.specs) {
+      for (const field of spec) {
+        if (field.column !== undefined && typeof field.column !== "string") {
+          return undefined;
+        }
+      }
+    }
+    return history;
+  } catch {
+    return undefined;
+  }
+}
+
+/** 保存したテーブル名の集合を検証して返す */
+function tableNamesOf(value: unknown, label: string): readonly string[] {
+  if (value === undefined) {
+    return [];
+  }
+  if (!Array.isArray(value)) {
+    throw new TypeError(`invalid ${label} in iceberg catalog`);
+  }
+  const tables: string[] = [];
+  for (const table of value) {
+    if (typeof table !== "string" || table === "") {
+      throw new TypeError(`invalid ${label} in iceberg catalog`);
+    }
+    tables.push(table);
+  }
+  return tables;
+}
+
+/** 保存した、配置履歴を証明できないテーブル名を検証して返す */
+export function unverifiedPartitionTablesOf(value: unknown): readonly string[] {
+  return tableNamesOf(value, "unverified partition histories");
+}
+
+/** 保存した、初回公開前に期限切れで除いたテーブル名を検証して返す */
+export function expiredBeforeFirstPublicationTablesOf(value: unknown): readonly string[] {
+  return tableNamesOf(value, "expired before first publication");
 }
 
 /**
@@ -722,6 +778,7 @@ export class IcebergCatalog {
     directory: string,
     records: readonly CatalogRecord[],
     ages: ReadonlyMap<string, number>,
+    unverifiedPartitionHistories: readonly string[] = [],
   ): Promise<void> {
     const stored = records.map((record) => toStoredRecord(record));
     const transaction = this.#database.transaction(
@@ -737,6 +794,10 @@ export class IcebergCatalog {
       snapshots.add(record);
     }
     configuration.add(ages, "tableRetention");
+    const unverified = unverifiedPartitionTablesOf(unverifiedPartitionHistories);
+    if (unverified.length > 0) {
+      configuration.add(unverified, "unverifiedPartitionHistories");
+    }
     configuration.put(directory, "directory");
     await transactionDone(transaction);
   }
@@ -768,6 +829,131 @@ export class IcebergCatalog {
       durability: "strict",
     });
     transaction.objectStore("configuration").put(ages, "tableRetention");
+    await transactionDone(transaction);
+  }
+
+  /**
+   * 初回の公開前に使う partition spec の履歴を、まだ無ければ保存する
+   *
+   * 確定したファイルの Footer には書き込み時の spec ID が残らないため、再起動時に
+   * 登録時の spec を当て直すと、時間 transform の幅が違う場合に期限を誤って判定する。
+   * 最初の登録で履歴を永続化し、別の spec で再登録された場合は呼び出し側が拒否する。
+   */
+  async ensurePartitionHistory(
+    table: string,
+    history: PartitionHistory,
+  ): Promise<{ readonly history: PartitionHistory; readonly created: boolean }> {
+    const key = `partitionHistory:${table}`;
+    const transaction = this.#database.transaction("configuration", "readwrite", {
+      durability: "strict",
+    });
+    const configuration = transaction.objectStore("configuration");
+    const value: unknown = await requestResult(configuration.get(key));
+    if (value !== undefined) {
+      const parsed = storedPartitionHistoryOf(value);
+      if (parsed === undefined) {
+        transaction.abort();
+        await transactionDone(transaction).catch(() => {});
+        throw new TypeError(`invalid partition history in iceberg catalog: table=${table}`);
+      }
+      await transactionDone(transaction);
+      return { history: parsed, created: false };
+    }
+    configuration.put(history, key);
+    await transactionDone(transaction);
+    return { history, created: true };
+  }
+
+  /** 初回の公開前に保存した partition spec の履歴を読む。保存されていない場合は undefined */
+  async loadPartitionHistory(table: string): Promise<PartitionHistory | undefined> {
+    const transaction = this.#database.transaction("configuration", "readonly");
+    const value: unknown = await requestResult(
+      transaction.objectStore("configuration").get(`partitionHistory:${table}`),
+    );
+    await transactionDone(transaction);
+    if (value === undefined) {
+      return undefined;
+    }
+    const parsed = storedPartitionHistoryOf(value);
+    if (parsed === undefined) {
+      throw new TypeError(`invalid partition history in iceberg catalog: table=${table}`);
+    }
+    return parsed;
+  }
+
+  /** 配置履歴を証明できないとして自動回収から除外したテーブルを読む */
+  loadUnverifiedPartitionHistories(): Promise<readonly string[]> {
+    return this.#loadTableNames("unverifiedPartitionHistories", unverifiedPartitionTablesOf);
+  }
+
+  /** 配置履歴を証明できないテーブルを、自動回収から除外するかどうか保存する */
+  async setPartitionHistoryUnverified(table: string, unverified: boolean): Promise<void> {
+    await this.#setTableNames(
+      "unverifiedPartitionHistories",
+      table,
+      unverified,
+      unverifiedPartitionTablesOf,
+    );
+  }
+
+  /** 初回公開前に期限切れで除いた未公開セグメントを持つテーブルを読む */
+  loadExpiredBeforeFirstPublication(): Promise<readonly string[]> {
+    return this.#loadTableNames(
+      "expiredBeforeFirstPublication",
+      expiredBeforeFirstPublicationTablesOf,
+    );
+  }
+
+  /** 初回公開前に期限切れで除いた未公開セグメントを持つテーブルを保存する */
+  async setExpiredBeforeFirstPublication(table: string, expired: boolean): Promise<void> {
+    await this.#setTableNames(
+      "expiredBeforeFirstPublication",
+      table,
+      expired,
+      expiredBeforeFirstPublicationTablesOf,
+    );
+  }
+
+  async #loadTableNames(
+    key: string,
+    parse: (value: unknown) => readonly string[],
+  ): Promise<readonly string[]> {
+    const transaction = this.#database.transaction("configuration", "readonly");
+    const value: unknown = await requestResult(transaction.objectStore("configuration").get(key));
+    await transactionDone(transaction);
+    return parse(value);
+  }
+
+  async #setTableNames(
+    key: string,
+    table: string,
+    included: boolean,
+    parse: (value: unknown) => readonly string[],
+  ): Promise<void> {
+    const transaction = this.#database.transaction("configuration", "readwrite", {
+      durability: "strict",
+    });
+    const configuration = transaction.objectStore("configuration");
+    const value: unknown = await requestResult(configuration.get(key));
+    let existing: readonly string[];
+    try {
+      existing = parse(value);
+    } catch (error) {
+      transaction.abort();
+      await transactionDone(transaction).catch(() => {});
+      throw error;
+    }
+    const tables = new Set(existing);
+    if (included) {
+      tables.add(table);
+    } else {
+      tables.delete(table);
+    }
+    if (tables.size === 0) {
+      configuration.delete(key);
+    } else {
+      configuration.put([...tables], key);
+    }
     await transactionDone(transaction);
   }
 

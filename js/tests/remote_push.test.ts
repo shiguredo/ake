@@ -9,6 +9,7 @@ import {
   assertCommitResponse,
   isDefinitiveCommitRejection,
   normalizePushStorePath,
+  replacedFilePathsOf,
   pushStateKeyMatches,
 } from "../src/remote/push.ts";
 import { at, buildTwoPartitionRecord } from "./helpers/iceberg_records.ts";
@@ -94,6 +95,28 @@ test("送信状態のキーは接続先の URL 表記を正規化して照合す
       target,
       stateScope,
     ),
+  );
+});
+
+test("前回送信時と同じパスでも、追加時の情報が変わったファイルを置き換えとして検出する", () => {
+  const files = ["tables/events/p/0/000000.parquet", "tables/events/p/0/000001.parquet"];
+  const previous = ["snapshot-1:row-0", "snapshot-1:row-10"];
+  // 同じパスのまま追加時の snapshot や行 ID が変わったファイルだけを返す。
+  assert.deepEqual(
+    replacedFilePathsOf(files, previous, files, ["snapshot-2:row-20", "snapshot-1:row-10"]),
+    files.slice(0, 1),
+  );
+  // パスも同一性も同じなら、置き換えではない。
+  assert.deepEqual(replacedFilePathsOf(files, previous, files, previous), []);
+  // 新しいパスは追加として扱い、置き換えには含めない。
+  assert.deepEqual(
+    replacedFilePathsOf(
+      files,
+      previous,
+      [...files, "tables/events/p/0/000002.parquet"],
+      [...previous, "snapshot-2:row-30"],
+    ),
+    [],
   );
 });
 

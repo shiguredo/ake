@@ -83,6 +83,13 @@ export interface CompletedPush {
   readonly created: boolean;
   /** このスナップショットに含まれるローカルのデータファイルの相対パス */
   readonly files: readonly string[];
+  /**
+   * `files` と同じ順序の、ファイルの同一性を表す値
+   *
+   * 相対パスは回収後に再利用され得る。同じパスに別の内容が入ったファイルを
+   * 送信済みとみなさないよう、追加時の snapshot ID や行 ID を記録する。
+   */
+  readonly fileIdentities: readonly string[];
   /** push したローカルのスナップショット ID */
   readonly localSnapshotId: bigint;
   /** commit したリモートのスナップショット ID */
@@ -250,9 +257,13 @@ function isCompletedPush(value: unknown, tableUuid: string): value is CompletedP
   if (!isRecord(value)) {
     return false;
   }
+  const files: unknown = value["files"];
+  const fileIdentities: unknown = value["fileIdentities"];
   return (
     typeof value["created"] === "boolean" &&
-    isFileList(value["files"]) &&
+    isFileList(files) &&
+    isFileList(fileIdentities) &&
+    files.length === fileIdentities.length &&
     isNonNegativeLong(value["localSnapshotId"]) &&
     isNonNegativeLong(value["remoteSnapshotId"]) &&
     value["tableUuid"] === tableUuid &&
@@ -501,6 +512,16 @@ export function assertPushState(value: unknown): asserts value is PushState {
     if (files.size <= last.files.length || !last.files.every((file) => files.has(file))) {
       throw new Error(
         `invalid remote push state: pending.files: expected=all ${last.files.length} previous files and new files, actual=${files.size} files without a valid increment`,
+      );
+    }
+    const pendingIdentities = new Map(
+      pending.files.map((file, index) => [file, pending.fileIdentities[index]] as const),
+    );
+    if (
+      !last.files.every((file, index) => pendingIdentities.get(file) === last.fileIdentities[index])
+    ) {
+      throw new Error(
+        "invalid remote push state: pending.fileIdentities: expected=the same identities as last",
       );
     }
     if (

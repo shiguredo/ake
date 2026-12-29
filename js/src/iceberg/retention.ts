@@ -1,14 +1,14 @@
 // Iceberg のカタログに対するリテンションの判定。
 //
-// パーティションの幅は、テーブルの partition spec の時間 transform から決まる。時間 transform
-// のパーティションの終了時刻は「次のウィンドウの開始時刻」であり、パーティションはこの終了
-// 時刻から保持期間以上が過ぎたときに丸ごと落とす。値 transform だけのパーティションは受け付けた
-// 時刻を持たないため、時間では期限切れにしない。
+// 書き込み時の partition spec で取り込みウィンドウを決める。次のウィンドウの開始時刻から
+// 保持期間以上が過ぎたら、同じ取り込みウィンドウの全パーティションをまとめて落とす。
+// 取り込みウィンドウがない spec は、時間と容量のどちらでも削除しない。
 
 import type { MaintenanceClock } from "../messages.ts";
-import { isTimeTransformName } from "../partition.ts";
+import { bucketCountOf, isTimeTransformName } from "../partition.ts";
 import type { PartitionDefinition } from "../schema.ts";
 import { parseSealedSegmentPath } from "../segment_path.ts";
+import type { PartitionComponent } from "../segment_path.ts";
 import { RetentionShorterThanPartitionUnitError } from "./errors.ts";
 
 /** 新しい版のメタデータとカタログの更新に使う、同じ時点の保持判定 */
@@ -228,14 +228,14 @@ export function tableMaxAgeMsOf(
   return age;
 }
 
-/** 過去の spec も含め、保持期間が時間 transform のウィンドウの幅以上であることを確かめる */
+/** 過去の spec も含め、保持期間が取り込みウィンドウの最小幅以上であることを確かめる */
 export function ensureRetentionCovers(
   table: string,
   specs: readonly (readonly PartitionDefinition[])[],
   age: number,
 ): void {
   for (const spec of specs) {
-    const unitMs = minimumWindowMsOf(timeTransformOf(spec));
+    const unitMs = minimumWindowMsOf(ingestionTimeFieldOf(spec)?.transform);
     if (unitMs !== undefined && age < unitMs) {
       throw new RetentionShorterThanPartitionUnitError(table, age, unitMs);
     }
@@ -251,14 +251,24 @@ export function expiryCutoffOf(age: number, clock: MaintenanceClock): bigint | u
 }
 
 /**
- * partition spec に時間 transform のフィールドが 1 つだけある場合に、その transform を返す
+ * 取り込み用の時間 transform が 1 つだけある場合に、そのフィールドを返す
  *
- * 値 transform だけの spec と、時間 transform のフィールドを持たない spec では undefined を
- * 返す。複数フィールドの spec でも、時間 transform のフィールドが 1 つだけあれば返す。
+ * 内部の spec では合成カラムを変換元とするときに column を省略する。アプリケーションが
+ * 定義したカラムの値は、時間 transform であっても配置にだけ使い、削除の基準にはしない。
  */
-export function timeTransformOf(spec: readonly PartitionDefinition[]): string | undefined {
-  const timeFields = spec.filter((field) => isTimeTransformName(field.transform));
-  return timeFields.length === 1 ? timeFields[0]?.transform : undefined;
+function ingestionTimeFieldOf(
+  spec: readonly PartitionDefinition[],
+): PartitionDefinition | undefined {
+  let ingestion: PartitionDefinition | undefined;
+  for (const field of spec) {
+    if (field.column === undefined && isTimeTransformName(field.transform)) {
+      if (ingestion !== undefined) {
+        return;
+      }
+      ingestion = field;
+    }
+  }
+  return ingestion;
 }
 
 /**
@@ -287,20 +297,31 @@ export function minimumWindowMsOf(transform: string | undefined): number | undef
  * 月の長さは 28 日から 31 日まで変わるため、ウィンドウの幅を足すのではなく、UTC の暦から
  * 翌月の 1 日を求める。
  */
-export function timeWindowEndOf(transform: string, startMs: bigint): bigint | undefined {
+function timeWindowEndOf(transform: string, startMs: bigint): bigint | undefined {
+  // パスの時刻も、カタログやエンジンとの間で正確に往復できる範囲に限る。
+  if (startMs < 0n || startMs > BigInt(Number.MAX_SAFE_INTEGER)) {
+    return;
+  }
   switch (transform) {
     case "hour": {
-      return startMs + BigInt(HOUR_MS);
+      // ミリ秒が安全な整数でも、エポックからの時間数は Iceberg の int を超え得る。
+      // 根拠: Apache Iceberg Table Spec の "Partition Transforms" 節。hour の結果は
+      // 符号付き 32 bit の int であり、上限は 2,147,483,647 である。仕様はバージョン付きで
+      // 将来変更される可能性がある。
+      const hour = BigInt(HOUR_MS);
+      return startMs % hour === 0n && startMs / hour <= 2_147_483_647n ? startMs + hour : undefined;
     }
     case "day": {
-      return startMs + BigInt(DAY_MS);
+      return startMs % BigInt(DAY_MS) === 0n ? startMs + BigInt(DAY_MS) : undefined;
     }
     case "month": {
       const start = new Date(Number(startMs));
-      if (Number.isNaN(start.getTime())) {
+      if (startMs % BigInt(DAY_MS) !== 0n || start.getUTCDate() !== 1) {
         return undefined;
       }
-      return BigInt(Date.UTC(start.getUTCFullYear(), start.getUTCMonth() + 1, 1));
+      // 月初を表せても、翌月の 1 日が Date の範囲を超えることがある。
+      const end = Date.UTC(start.getUTCFullYear(), start.getUTCMonth() + 1, 1);
+      return Number.isSafeInteger(end) ? BigInt(end) : undefined;
     }
     default: {
       return undefined;
@@ -308,13 +329,13 @@ export function timeWindowEndOf(transform: string, startMs: bigint): bigint | un
   }
 }
 
-/** partition spec とウィンドウの開始時刻から、時間 transform のウィンドウの終了時刻を返す */
+/** partition spec と取り込みウィンドウの開始時刻から、終了時刻を返す */
 export function specPartitionEndOf(
   spec: readonly PartitionDefinition[],
   startMs: bigint,
 ): bigint | undefined {
-  const transform = timeTransformOf(spec);
-  return transform === undefined ? undefined : timeWindowEndOf(transform, startMs);
+  const ingestion = ingestionTimeFieldOf(spec);
+  return ingestion === undefined ? undefined : timeWindowEndOf(ingestion.transform, startMs);
 }
 
 /** パーティションの時間ウィンドウ。spec ID と開始時刻で識別する */
@@ -327,49 +348,132 @@ interface PartitionWindow {
   readonly endMs: bigint;
 }
 
-/** パーティションの開始時刻を持つデータファイル */
+/** カタログのデータファイルまたはエンジンの確定済みセグメント */
 export interface PartitionFile {
   readonly relativePath: string;
   readonly partitionStartMs?: number;
+  /** エンジンではパスとは別に spec ID も取得できる */
+  readonly partitionSpecId?: number;
+}
+
+/** 複合キーの各値が書き込み時の transform に対応し、取り込み開始が記録と一致するかを調べる */
+function matchesComponent(
+  field: PartitionDefinition,
+  component: PartitionComponent | undefined,
+  startMs: number,
+): boolean {
+  if (component === undefined) {
+    return false;
+  }
+  if (field.column === undefined) {
+    return isTimeTransformName(field.transform) && component.partitionStartMs === BigInt(startMs);
+  }
+  // void は入力が NULL でも必ず void のパーティションに入る。
+  if (field.transform === "void") {
+    return component.partitionVoid === true;
+  }
+  // 列由来の時刻は配置にだけ使う。取り込みの開始時刻とは比較しない。
+  if (isTimeTransformName(field.transform)) {
+    return (
+      component.partitionNull === true ||
+      (component.partitionStartMs !== undefined &&
+        timeWindowEndOf(field.transform, component.partitionStartMs) !== undefined)
+    );
+  }
+  if (field.transform === "identity") {
+    return (
+      component.partitionNull === true ||
+      component.partitionIdentity !== undefined ||
+      component.partitionStringIdentity !== undefined
+    );
+  }
+  const count = bucketCountOf(field.transform);
+  return (
+    count !== undefined &&
+    (component.partitionNull === true ||
+      (component.partitionBucket !== undefined && component.partitionBucket < count))
+  );
 }
 
 /**
- * カタログのデータファイルから、時間 transform のウィンドウを求める
+ * データファイルから、取り込みウィンドウを求める
  *
- * パスから spec ID を復元し、spec の時間 transform から終了時刻を決める。パーティションの
- * 開始時刻は、カタログに記録した値を使う。記録がない古いデータファイルは、パスの名前から
- * 復元する。値 transform だけの spec と、パーティションの開始時刻を復元できないファイルでは
- * undefined を返す。
+ * パスから spec ID を復元し、書き込み時の spec の取り込み単位で終了時刻を決める。
+ * 記録とパスが食い違う場合は削除しない。記録がない場合は単一の時間キーだけを使える。
  */
 export function partitionWindowOf(
   file: PartitionFile,
   specOf: (specId: number) => readonly PartitionDefinition[] | undefined,
+  table?: string,
 ): PartitionWindow | undefined {
-  // 期限の判定に使えないパスは、対象外にする。カタログの壊れた 1 件で保守を止めない
+  // 解析できないパスと、接頭辞を省略した spec 0 を区別する。
   const partition = parseSealedSegmentPath(file.relativePath);
-  const specId = partition?.specId ?? 0;
-  const spec = specOf(specId);
-  if (spec === undefined) {
+  if (partition === undefined || (table !== undefined && partition.table !== table)) {
     return;
   }
-  const startMs =
-    file.partitionStartMs === undefined
-      ? partition?.partitionStartMs
-      : BigInt(file.partitionStartMs);
-  if (startMs === undefined) {
+  const specId = partition.specId ?? 0;
+  if (file.partitionSpecId !== undefined && file.partitionSpecId !== specId) {
+    return;
+  }
+  const spec = specOf(specId);
+  const { components } = partition;
+  if (spec === undefined || spec.length !== (components?.length ?? 1)) {
+    return;
+  }
+  const recorded = file.partitionStartMs;
+  if (recorded !== undefined && !Number.isSafeInteger(recorded)) {
+    return;
+  }
+  let startMs = partition.partitionStartMs;
+  if (components !== undefined) {
+    if (
+      recorded === undefined ||
+      !spec.every((field, index) => matchesComponent(field, components[index], recorded))
+    ) {
+      return;
+    }
+    startMs = BigInt(recorded);
+  } else if (startMs === undefined || (recorded !== undefined && startMs !== BigInt(recorded))) {
     return;
   }
   const endMs = specPartitionEndOf(spec, startMs);
   return endMs === undefined ? undefined : { specId, startMs, endMs };
 }
 
-/** カタログのデータファイルの、時間 transform のパーティションの終了時刻を返す */
+/** 取り込みウィンドウの終了時刻が判定の上限以下なら期限切れとする */
+export function isWindowExpired(
+  window: PartitionWindow | undefined,
+  cutoff: bigint | undefined,
+): boolean {
+  return window !== undefined && cutoff !== undefined && window.endMs <= cutoff;
+}
+
+/** カタログのデータファイルが属する取り込みウィンドウの終了時刻を返す */
 export function partitionEndOf(
   file: PartitionFile,
   specOf: (specId: number) => readonly PartitionDefinition[] | undefined,
+  table?: string,
 ): bigint | undefined {
-  return partitionWindowOf(file, specOf)?.endMs;
+  return partitionWindowOf(file, specOf, table)?.endMs;
 }
+
+/** 取り込みウィンドウの終了時刻が判定の上限以下なら期限切れとする。上限がないときは対象外にする */
+export function isTimeExpired(
+  file: PartitionFile,
+  specOf: (specId: number) => readonly PartitionDefinition[] | undefined,
+  cutoff: bigint | undefined,
+  table?: string,
+  windowOf: PartitionWindowResolver = partitionWindowOf,
+): boolean {
+  return isWindowExpired(windowOf(file, specOf, table), cutoff);
+}
+
+/** ファイルと spec の履歴から取り込みウィンドウを求める関数 */
+export type PartitionWindowResolver = (
+  file: PartitionFile,
+  specOf: (specId: number) => readonly PartitionDefinition[] | undefined,
+  table?: string,
+) => PartitionWindow | undefined;
 
 /** 容量の削除の候補にする時間ウィンドウの識別情報 */
 interface CapacityWindowIdentity {
@@ -431,12 +535,13 @@ function addCapacityWindowFile<File extends PartitionFile>(
   specOf: (table: string, specId: number) => readonly PartitionDefinition[] | undefined,
   logicalWallMs: bigint,
   excludedPaths: ReadonlySet<string>,
+  windowOf: PartitionWindowResolver,
 ): void {
   // 時間による期限切れで落とすファイルは、容量の候補にしない
   if (excludedPaths.has(file.relativePath)) {
     return;
   }
-  const window = partitionWindowOf(file, (specId) => specOf(table, specId));
+  const window = windowOf(file, (specId) => specOf(table, specId), table);
   // 現在のウィンドウと未来のウィンドウは、書き込み先や読み取りの対象になり得るため残す
   if (window === undefined || window.endMs > logicalWallMs) {
     return;
@@ -460,10 +565,9 @@ function addCapacityWindowFile<File extends PartitionFile>(
  * 容量による削除で落とす、最も古い完了済みの時間ウィンドウを返す
  *
  * 削除の単位は、テーブル、spec ID、ウィンドウ開始時刻が同じデータファイルの組である。
- * 1 つの時間フィールドの spec では 1 パーティションに対応し、複合 spec では同じ時間
- * ウィンドウに属する値パーティションをまとめて落とす。現在のウィンドウと未来のウィンドウは
- * 書き込み先や読み取りの対象になり得るため残す。値 transform だけの spec と、開始時刻を
- * 復元できないファイルも対象外にする。
+ * 複合 spec では同じ取り込みウィンドウに属するパーティションをまとめて落とす。
+ * 現在と未来のウィンドウは書き込み先や読み取りの対象になり得るため残す。
+ * 取り込みウィンドウのない spec と、開始時刻を復元できないファイルも対象外にする。
  *
  * 呼び出し側は、時間による期限切れで既に落とすファイルを `excludedPaths` に渡す。
  * 1 回の保守で落とすウィンドウを 1 つに絞ることで、削除するファイルと書き換えるメタデータの
@@ -474,11 +578,12 @@ export function oldestCapacityWindowOf<File extends PartitionFile>(
   specOf: (table: string, specId: number) => readonly PartitionDefinition[] | undefined,
   logicalWallMs: bigint,
   excludedPaths: ReadonlySet<string>,
+  windowOf: PartitionWindowResolver = partitionWindowOf,
 ): CapacityWindow<File> | undefined {
   const groups = new Map<string, CapacityWindowGroup<File>>();
   for (const { table, files } of tables) {
     for (const file of files) {
-      addCapacityWindowFile(groups, table, file, specOf, logicalWallMs, excludedPaths);
+      addCapacityWindowFile(groups, table, file, specOf, logicalWallMs, excludedPaths, windowOf);
     }
   }
   let oldest: CapacityWindowGroup<File> | undefined;

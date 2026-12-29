@@ -4,8 +4,8 @@
 // ユーザーのカラムの値を使う値 transform (identity / bucket[N] / void) である。
 // 時間 transform のソースは Ake が付ける合成の timestamp カラムだけである。値 transform の
 // ソースはユーザーのカラムであり、identity transform は Int64 と String、bucket / void は
-// Int64 だけを受け付ける。ソースのカラムは NULL を許容でき、NULL の行は transform を適用
-// せずにそのフィールドを NULL のコンポーネント (`null`) にする。
+// Int64 だけを受け付ける。ソースが NULL の行は、identity と bucket では `null`、void では
+// ほかのすべての行と同じ `void` のコンポーネントにする。
 //
 // パーティションは 1 つ以上のフィールドからなる。指定は 1 つだけでも、配列でもよい。
 // 配列の場合は、並び順のまま複数フィールドのパーティションになる。時間 transform の
@@ -52,8 +52,8 @@ const MAX_TRANSFORM_PARAMETER = 2_147_483_647;
 /** パーティションのフィールドの最大の数。Rust 側の `MAX_PARTITION_FIELDS` と同じ値である */
 const MAX_PARTITION_FIELDS = 32;
 
-/** transform の名前から、パラメータを取り出すための正規表現 */
-const TRANSFORM_PARAMETER_PATTERN = /^(?<transform>bucket)\[(?<parameter>[^[\]]+)\]$/u;
+/** bucket の分割数は先頭に 0 を付けない 10 進表記である */
+const BUCKET_PATTERN = /^bucket\[(?<count>[1-9][0-9]{0,9})\]$/u;
 
 /** 時間 transform かどうかを返す */
 export function isTimeTransform(transform: PartitionTransform): boolean {
@@ -114,28 +114,22 @@ function isPartitionTransform(value: unknown): value is PartitionTransform {
   if (TIME_TRANSFORMS.some((transform) => transform === value)) {
     return true;
   }
-  const match = TRANSFORM_PARAMETER_PATTERN.exec(value);
-  if (match === null) {
-    return false;
-  }
-  return isTransformParameter(match.groups?.["parameter"]);
+  return bucketCountOf(value) !== undefined;
 }
 
 /**
- * transform のパラメータとして正しい文字列かどうかを返す
+ * bucket transform なら分割数を返す
  *
  * 先頭に 0 を付けない 10 進表記であり、1 以上 32 bit の符号付き整数の最大値以下だけを
  * 受け付ける。Rust 側の `PartitionTransform::from_name` と同じ規則である。
  */
-function isTransformParameter(parameter: string | undefined): boolean {
-  if (parameter === undefined || parameter === "") {
-    return false;
+export function bucketCountOf(transform: string): number | undefined {
+  const count = BUCKET_PATTERN.exec(transform)?.groups?.["count"];
+  if (count === undefined) {
+    return;
   }
-  if (!/^[0-9]+$/u.test(parameter) || (parameter.length > 1 && parameter.startsWith("0"))) {
-    return false;
-  }
-  const value = Number(parameter);
-  return Number.isSafeInteger(value) && value > 0 && value <= MAX_TRANSFORM_PARAMETER;
+  const value = Number(count);
+  return value <= MAX_TRANSFORM_PARAMETER ? value : undefined;
 }
 
 /**
@@ -143,9 +137,9 @@ function isTransformParameter(parameter: string | undefined): boolean {
  *
  * 値 transform のソースはユーザーのカラムでなければならない。identity transform は Int64 か
  * String のカラムを受け付け、bucket / void は Int64 のカラムだけを受け付ける。
- * NULL を許容するカラムも受け付ける (NULL の行は NULL のコンポーネントへ送る)。時間 transform
- * のソースは Ake が付ける合成カラムだけであるため、カラムを指定できない。時間 transform の
- * フィールドは 1 つまでであり、同じソースと transform の組を 2 回指定できない。
+ * いずれも NULL を許容するカラムを指定できる。時間 transform のソースは Ake が付ける合成
+ * カラムだけであるため、カラムを指定できない。時間 transform のフィールドは 1 つまでであり、
+ * 同じソースと transform の組を 2 回指定できない。
  */
 export function validatePartition(
   partition: PartitionSpec,

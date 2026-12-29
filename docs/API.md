@@ -178,6 +178,7 @@ const store = await Store.open({
 | `query(sql, options?)` | DuckDB-Wasm 互換 SQL のほんの一部でテーブルを読み、カラムごとに値をまとめた結果を返す。`FROM` と `JOIN` にはテーブル名を指定する。SQL の Wasm を専用の Worker で読み込み、クエリのたびに取得する。詳細は [SQL リファレンス](SQL.md) を参照 |
 | `deleteWhere(table, predicate)` | 述語に一致する行を削除し、削除した行数を返す。スカラーカラムのテーブルと、JSON テーブルの型付きカラムを対象にする。このストアの `snapshot()` を開いたまま呼ぶと、待たずに `SnapshotOpenError` でリジェクトする |
 | `alterPartition(name, partition)` | テーブルの partition spec を変更し、新しい spec の ID を返す。指定が履歴の既存の spec と同じ場合は、履歴を増やさずにその spec へ切り替える。詳細は「パーティションの変更」を参照 |
+| `confirmPartitionHistory(name)` | 書き込み時の spec を証明できないとして自動回収から除外したテーブルを、利用者が確認済みにする。登録済みのテーブルにだけ使える。以後は通常の保持判定の対象になる |
 | `onDropped` | 行を保存できずに捨てたときに呼ばれる関数を設定する |
 | `onCommitError` | 自動コミットや自動保守に失敗したときに呼ばれる関数を設定する。次の周期で再試行する |
 | `onStorageError` | ストレージの I/O に失敗したときに呼ばれる関数を設定する。`name`、`message`、`path` を受け取る。容量不足は `name` が `QuotaExceededError` になる |
@@ -422,6 +423,7 @@ await store.commit();
 - 変更だけを行い、行を追加しない場合も、次の `commit()` で metadata.json を新しい spec の履歴に更新する。
 - リテンションは、時間 transform のフィールドを持つ spec に適用される。値 transform だけの spec は時間では期限切れにならない。JSON テーブルのパーティションは変更できない
 - 再オープン後は、`openTable()` に現在の spec を渡す。履歴は metadata.json から復元し、古い spec のデータファイルも作成時の spec のまま読む。現在の spec と違う指定を渡すと `PartitionSpecMismatchError` になる。
+- 以前の版が確定した未公開ファイルで、書き込み時の spec を保存した履歴からも metadata.json からも復元できない場合、そのテーブルは自動の回収対象から外れる。登録時の spec を確認した後に `confirmPartitionHistory()` を呼ぶと、通常の保持判定に戻す
 - 同じストアを開いた複数のタブはエンジンを共有する。commit、`deleteWhere()`、`compact()`、リテンションによる新しい版の公開の前にカタログの履歴を読み直し、別のタブが公開した spec を取り込む。`alterPartition()` は、別のタブが spec を変更してまだ公開していない場合、エンジンを変更せずに `PartitionSpecMismatchError` にする
 - 別のタブが spec やスキーマを公開した後に履歴を取り込むと、このタブの低レベルのテーブル登録もカタログの定義に合わせ直る。
   - spec の履歴だけが伸びて現在の spec が変わらない場合は、`Table` をそのまま使い続けられる。`openTable()` を呼び直す必要はない。

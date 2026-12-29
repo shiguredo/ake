@@ -6,9 +6,12 @@
 import { assert, test } from "vite-plus/test";
 
 import {
+  expiredBeforeFirstPublicationTablesOf,
   fromCatalogStatistics,
   retiredCapacityWindowsOf,
+  storedPartitionHistoryOf,
   toCatalogStatistics,
+  unverifiedPartitionTablesOf,
   withVersionHint,
 } from "../src/iceberg/catalog.ts";
 import type { CatalogRecord } from "../src/iceberg/catalog.ts";
@@ -116,5 +119,49 @@ test("容量で落としたウィンドウの保存値を検証する", () => {
     assert.throws(() => {
       retiredCapacityWindowsOf([{ table: "events", specId: 0, startMs }]);
     }, /field=startMs/u);
+  }
+});
+
+test("初回の公開前に保存した spec の履歴を検証して戻す", () => {
+  const history = {
+    specs: [
+      [{ transform: "hour" }],
+      [{ transform: "day" }, { column: "region", transform: "identity" }],
+    ],
+    currentSpecId: 1,
+  } as const;
+  assert.deepEqual(storedPartitionHistoryOf(history), history);
+  // 履歴が空、現在の spec ID が範囲外、未知の transform は復元しない。
+  for (const invalid of [
+    undefined,
+    {},
+    { specs: [], currentSpecId: 0 },
+    { specs: [[{ transform: "hour" }]], currentSpecId: 1 },
+    { specs: [[{ transform: "unknown" }]], currentSpecId: 0 },
+    { specs: [[{ transform: "hour", column: 1 }]], currentSpecId: 0 },
+  ]) {
+    assert.isUndefined(storedPartitionHistoryOf(invalid));
+  }
+});
+
+test("自動回収から除外したテーブル名を検証して戻す", () => {
+  const missing: unknown = undefined;
+  assert.deepEqual(unverifiedPartitionTablesOf(missing), []);
+  assert.deepEqual(unverifiedPartitionTablesOf(["events"]), ["events"]);
+  for (const invalid of [["events", ""], [1], "events", {}]) {
+    assert.throws(() => {
+      unverifiedPartitionTablesOf(invalid);
+    }, /unverified partition histories/u);
+  }
+});
+
+test("初回公開前に期限切れで除いたテーブル名を検証して戻す", () => {
+  const missing: unknown = undefined;
+  assert.deepEqual(expiredBeforeFirstPublicationTablesOf(missing), []);
+  assert.deepEqual(expiredBeforeFirstPublicationTablesOf(["events"]), ["events"]);
+  for (const invalid of [["events", ""], [1], "events", {}]) {
+    assert.throws(() => {
+      expiredBeforeFirstPublicationTablesOf(invalid);
+    }, /expired before first publication/u);
   }
 });
