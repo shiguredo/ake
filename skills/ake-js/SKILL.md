@@ -417,8 +417,12 @@ const deleted = await store.deleteWhere("rtc_stats", (row) => row["kind"] === "a
 | `binary` | BYTE_ARRAY | `Uint8Array` |
 | `string` | BYTE_ARRAY (STRING) | `string` |
 | `timestamp` | INT64 (TIMESTAMP, UTC マイクロ秒) | `bigint` |
+| `date` | INT32 (DATE) | `number` |
+| `time` | INT64 (TIME, マイクロ秒) | `bigint` |
 
-`timestamp` は UTC の 1970-01-01T00:00:00 からのマイクロ秒を `bigint` で表します。Parquet では `TIMESTAMP(MICROS, isAdjustedToUTC=true)`、Iceberg では `timestamptz` になり、SQL では `TIMESTAMPTZ` として読めます。SQL の `TIMESTAMP` (タイムゾーンなし) とは別の型です。Iceberg の `timestamp` (タイムゾーンなし) は未対応です。
+`timestamp` は UTC の 1970-01-01T00:00:00 からのマイクロ秒を `bigint` で表します。Parquet では `TIMESTAMP(MICROS, isAdjustedToUTC=true)`、Iceberg では `timestamptz` になり、SQL では `TIMESTAMPTZ` として読めます。SQL の `TIMESTAMP` (タイムゾーンなし) とは別の型で、Iceberg と Parquet のタイムゾーンなしの `timestamp` は未対応です。
+
+`date` は 1970-01-01 からの日数を `number`、`time` は真夜中からのマイクロ秒を `bigint` で表します。Parquet ではそれぞれ `DATE` と `TIME(MICROS, isAdjustedToUTC=false)`、Iceberg では `date` と `time` になり、SQL では `DATE` と `TIME` として読めます。Iceberg と Parquet の `date` と `time` のカラムは保存して読み出せます。
 
 時刻を JSON の文字列や数値から変換したい場合は、`openJsonTable()` の型付きカラム (`timestampRfc3339` など) も使えます。
 
@@ -436,9 +440,9 @@ const deleted = await store.deleteWhere("rtc_stats", (row) => row["kind"] === "a
 
 - TIMESTAMP は、UTC の 1970-01-01T00:00:00 からのマイクロ秒である。DuckDB では `TIMESTAMP WITH TIME ZONE` として読める
 - VARIANT は、`store.openJsonTable()` の `payload` のカラムで使う。Variant Binary Encoding で書く。`openJsonTable()` の `shredded` に指定したトップレベルのスカラーカラムは、Shredding して `typed_value` に書く
-- TIMESTAMP と VARIANT は、DuckDB 2.0.1 と DuckDB-Wasm で読めることを確認している
-- `store.openTable()` では、TIMESTAMP と VARIANT をまだ指定できない
-- Rust からは、すべてのデータ型をどのテーブルでも使える
+- TIMESTAMP、DATE、TIME、VARIANT は、DuckDB 2.0.1 と DuckDB-Wasm で読めることを確認している
+- `store.openTable()` では `timestamp`、`date`、`time` を指定できる。`timestamp` は UTC の instant を表し、SQL の `TIMESTAMP` (タイムゾーンなし) とは別の型である。VARIANT は指定できず、`store.openJsonTable()` の `payload` で使う
+- Rust の `DataType` には `Date` と `Time` も含まれ、スカラーテーブルで使える。JSON の型付きカラムに使えるデータ型は表の 7 種類である
 
 ## JSON の取り込み
 
@@ -553,7 +557,7 @@ Node.js 24 以上では配布物の `wasmUrl` が `file://` になり `fetch` �
 - `numRows(source)` は行数だけを返す
 - `readParquetColumns(source, options)` は指定した列だけを返す。`columns` を省略するとすべての列を読むが、VARIANT のカラムがある場合は `unsupportedColumn` になる。混在する場合は VARIANT 以外の列名を `columns` に指定する
 - `readParquetVariants(source, options)` は VARIANT のカラムを、行ごとの JSON のテキストとして返す
-- `values` は型ごとの配列である。`timestamp` は UTC マイクロ秒の `BigInt64Array`、`boolean` は 0/1 の `Uint8Array`。`timestampToDate(microseconds)` はマイクロ秒をミリ秒に切り捨てて `Date` に変換する
+- `values` は型ごとの配列である。`timestamp` は UTC マイクロ秒の `BigInt64Array`、`date` は日数の `Int32Array`、`time` は真夜中からのマイクロ秒の `BigInt64Array`、`boolean` は 0/1 の `Uint8Array`。`timestampToDate(microseconds)` はマイクロ秒をミリ秒に切り捨てて `Date` に変換する
 - 列の読み取りの既定の上限は `maxRows` が 100 万行、`maxBytes` が 128 MiB、`maxDecodedBytes` が 256 MiB、`maxPageBytes` と `maxFooterBytes` がそれぞれ 16 MiB。`maxRows` は行グループの境界で打ち切る。`truncated` で打ち切りを判別できる
 - 読み取りの対象は Ake が書いた形式の Parquet である
 - エラーは `ParquetReadError` の `kind` と `isUnsupportedParquetError` などのヘルパで判別できる
@@ -564,12 +568,13 @@ Node.js 24 以上では配布物の `wasmUrl` が `file://` になり `fetch` �
   - フラットなスキーマ。VARIANT のカラムだけは、`metadata` と `value` を持つグループとして書く
   - カラムごとの NULL の許容 (OPTIONAL / REQUIRED)
   - PLAIN エンコーディング
+  - STRING、TIMESTAMP、DATE、TIME、VARIANT の論理型
   - VARIANT の `metadata` の辞書エンコーディング。同じキーを持つ行が続くと、キーの一覧は 1 回だけ書かれる
   - Zstandard によるページの圧縮 (圧縮レベルは 1 種類)、または圧縮なし
   - ローグループ単位のカラム統計情報 (NULL の個数と Min / Max)。Min / Max は、値のある行がない、浮動小数点数の値がすべて NaN、可変長の値が 64 バイトを超える、VARIANT のいずれかの場合に記録しない
 - 対応していないもの
   - VARIANT 以外のネストした型
-  - STRING、TIMESTAMP、VARIANT 以外の論理型 (DATE や DECIMAL など)
+  - 上記以外の論理型 (DECIMAL など)
   - マイクロ秒以外の単位の TIMESTAMP と、UTC に正規化しない TIMESTAMP
   - VARIANT の Shredding (トップレベルのスカラー以外)
   - VARIANT の `metadata` 以外のカラムの辞書エンコーディング
